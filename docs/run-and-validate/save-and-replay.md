@@ -4,8 +4,8 @@ The Golden Harness can persist one run's inputs and expected outputs, then
 load that snapshot during later runs. This is useful when repeated
 performance or profiling iterations preserve the same numerical contract.
 
-Replay does not weaken validation: the new runtime output is still compared
-with the saved expected output.
+By default, replay compares the new runtime output with the saved expected
+output when the snapshot includes a reference.
 
 ## When to use replay
 
@@ -156,8 +156,51 @@ The harness detects the case — `golden_fn` is `None` and the directory has no
 
 The run passes without comparing outputs. If `out/` is expected but was lost
 in a copy, this is the line that reveals it. A directory without `out/` still
-fails when a `golden_fn` is passed, and a directory that has `out/` is always
-validated against it.
+fails when a `golden_fn` is passed.
+
+## Off-device preparation and validation
+
+To keep compilation and comparison outside the device allocation, use the
+same entry, specs and configuration in three steps.
+
+1. **Prepare off device.** Call `run(..., prepare_only=True)` with both dump
+   variables unset. This builds the chip binaries and saves the snapshot
+   under `<work_dir>/data/` even if `save_data=False`. Use the returned
+   `RunResult.work_dir` for replay. Omit `compile_only` and `runtime_dir`.
+   Preparation uses a fresh build directory by default. If you set
+   `save_kernels_dir`, give each run its own directory without existing
+   `data/`. Keep the published snapshot read-only.
+   An [inputs-only snapshot](#inputs-only-snapshots) supports execution but
+   lacks the expected outputs required for step 3.
+2. **Capture on device.** Set `PYPTO_DUMP_ACTUALS=<dump_dir>` and call
+   `run` with `runtime_dir="<work_dir>"` and `golden_data="<work_dir>/data"`.
+   The harness saves the first dispatch's outputs, records the SHA-256
+   digest of each captured `.pt` file in the manifest and publishes
+   `outputs.json` only after all requested benchmark rounds succeed.
+   A `PASS` here confirms capture only. Step 3 checks correctness.
+3. **Compare off device.** Release the device, unset `PYPTO_DUMP_ACTUALS`
+   and set `PYPTO_VALIDATE_DUMP=<dump_dir>`. Repeat the replay call. The
+   harness checks the artifact's parameter metadata and runs
+   `TensorSpec.validate_input` on the saved inputs. It verifies each output
+   against the manifest before loading it. It then compares the
+   captured outputs against `data/out/` using the entry's comparators
+   without compiling or dispatching.
+
+Use a separate dump directory outside the snapshot for each concurrent run.
+A writer needs exclusive access. Reusing a directory invalidates its previous
+completion marker before dispatch. After an interruption, repeat the capture
+successfully before validating it. Both dump modes conflict with `compile_only`.
+
+Use the same snapshot for capture and comparison. The harness checks the
+snapshot ID when present, effective scalar values, file sizes and modification
+times. It does not hash large weights on the device host. Preserve timestamps
+when copying a snapshot. Repeat the capture after changing files or if the
+dump lacks output digests. Copy `outputs.json` and all captured outputs together.
+
+Capture skips reference generation. Without `golden_data`, captured outputs
+are for inspection only. In this mode, `save_data=True` requires a build
+directory without saved inputs or references. To reuse a snapshot, pass
+its path as `golden_data`.
 
 ## Invalidation rules
 
@@ -176,7 +219,7 @@ files.
 
 - `golden_data` skips input generation and golden computation;
 - `runtime_dir` reuses a precompiled work directory and skips PyPTO compile;
-- validation still runs in either case;
+- either option supports validation against a reference;
 - the `golden_data` cache is read-only during replay.
 
 Use `runtime_dir` only while the compiled kernel logic remains compatible with

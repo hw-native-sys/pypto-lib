@@ -21,6 +21,7 @@ TensorSpec(
     shape,
     dtype,
     init_value=None,
+    validate_input=None,
 )
 ```
 
@@ -54,6 +55,17 @@ truth: every `pl.Out` / `pl.InOut` parameter is validated, and a `pl.InOut`
 tensor's `init_value` is uploaded as its initial state. A pure `pl.Out`
 parameter's host buffer is never uploaded, so an `init_value` there reaches only
 the golden reference, not the device.
+
+Use `validate_input=check` for constraints that span inputs, such as agreement
+between a page table and its index map. `check(tensors)` receives host tensors
+keyed by name. Treat them as read-only and raise `ValueError` on invalid input.
+The harness checks initial inputs before worker preparation or resident
+uploads. When building arguments for later dispatches, it rechecks nonresident
+inputs. Offline validation checks the saved inputs, including initial `InOut`
+values, before comparing outputs. During preparation, generated inputs must
+match each spec's logical shape and dtype before packing. Preparation checks
+generated references, including updated `InOut` values, before building chip binaries.
+Replay applies the same checks to cached inputs and references.
 
 ### ScalarSpec
 
@@ -162,8 +174,8 @@ The detailed sequence and the per-phase field tables are documented in
 
 ## Validation
 
-Every `TensorSpec` marked as an output is compared with the corresponding
-golden output. The default is:
+When a reference is available, the harness compares each output with its
+golden value. The default is:
 
 ```python
 torch.allclose(actual, expected, rtol=rtol, atol=atol)
@@ -180,6 +192,16 @@ lists the built-in comparators and the `error_distribution` measurement.
 If neither `golden_fn` nor `golden_data` is provided, the runtime can still
 execute, but validation is explicitly reported as skipped. Such a run is not
 a correctness check.
+
+## Prepare and validate off the device
+
+`run(..., prepare_only=True)` compiles the program, builds the chip binaries
+and publishes a replay snapshot in a fresh build directory after the build
+and input checks succeed. With `golden_fn=None` and
+no cached reference, the snapshot contains only inputs. To defer comparison,
+set `PYPTO_DUMP_ACTUALS` during replay and `PYPTO_VALIDATE_DUMP` in a
+separate process with the saved reference. See
+[Off-device preparation and validation](save-and-replay.md#off-device-preparation-and-validation).
 
 ## Prepare-time options
 

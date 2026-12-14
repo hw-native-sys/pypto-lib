@@ -85,6 +85,9 @@ class TensorSpec:
             only when the compiled parameter matches ``upload_shape``.
         upload_shape: Shape of the packed input. Artifacts compiled for ``shape``
             receive the original tensor. The two shapes must be distinguishable.
+        validate_input: Check the initial host inputs before worker preparation
+            or offline comparison. Nonresident inputs are checked again when
+            building arguments for subsequent dispatches. Raise ValueError on invalid inputs.
         direction: ``"in"`` / ``"out"`` / ``"inout"``, stamped by the harness
             from the compiled artifact's ``ParamDirection`` before any tensor is
             allocated. Not an init argument: the kernel signature owns the
@@ -106,6 +109,7 @@ class TensorSpec:
     resident: int | str | bool | None = None
     pack_for_upload: Callable[[dict[str, torch.Tensor]], torch.Tensor] | None = None
     upload_shape: list[int] | None = None
+    validate_input: Callable[[dict[str, torch.Tensor]], None] | None = None
     direction: str | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:

@@ -14,10 +14,12 @@ so they run without a device.
 """
 
 import ctypes
+import hashlib
+import json
 import struct
 import sys
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -321,6 +323,265 @@ class TestGoldenDataCacheHit:
 
         assert r.passed, f"unexpected failure: {r.error}"
 
+        # A fresh offline process must also check that a mutually consistent
+        # dump and golden still match the current entry.
+        dump = build_dir / "actuals"
+        with patch.dict("os.environ", PYPTO_DUMP_ACTUALS=str(dump)), compile_p, exec_p:
+            assert run(fn=object(), specs=three_kinds_specs, golden_data=str(populated_cache)).passed
+
+        # A valid manifest must not allow comparing the reference files to themselves.
+        reference = populated_cache / "out"
+        (reference / "outputs.json").write_bytes((dump / "outputs.json").read_bytes())
+        alias = build_dir / "alias"
+        alias.symlink_to(reference, target_is_directory=True)
+        linked = build_dir / "linked"
+        linked.mkdir()
+        (linked / "y.pt").hardlink_to(reference / "y.pt")
+        for dest in (reference, alias, linked):
+            with patch.dict("os.environ", PYPTO_DUMP_ACTUALS=str(dest)), compile_p, exec_p as dispatch:
+                result = run(fn=object(), specs=three_kinds_specs, golden_data=str(populated_cache))
+                assert not result.passed and "overlap" in result.error
+                dispatch.assert_not_called()
+        with patch.dict("os.environ", PYPTO_VALIDATE_DUMP=str(alias)):
+            result = run(fn=object(), specs=three_kinds_specs, golden_data=str(populated_cache))
+            assert not result.passed and "overlap" in result.error
+
+        fresh = [TensorSpec(s.name, s.shape, s.dtype) for s in three_kinds_specs]
+        with patch.dict("os.environ", PYPTO_VALIDATE_DUMP=str(dump)):
+            replay = run(fn=object(), specs=fresh, golden_data=str(populated_cache), return_tensors=True)
+            assert replay.passed, replay.error
+            torch.testing.assert_close(replay.tensors["state"], state_out)
+
+            # The current artifact also writes x, which the old dump treats as input only.
+            compiled = _artifact(
+                build_dir,
+                _l3_info("x", shape=[4], dtype=torch.float32, direction=_FakeParamDirection.InOut),
+                _l3_info("y", shape=[4], dtype=torch.float32, direction=_FakeParamDirection.Out),
+                _l3_info("state", shape=[4], dtype=torch.float32, direction=_FakeParamDirection.InOut),
+            )
+            with (
+                _l3_abi_environment(),
+                patch("golden.runner._reload_from_dir", return_value=compiled),
+                patch("golden.runner._setup_runtime_dir") as setup,
+                patch("golden.runner._dispatch") as dispatch,
+            ):
+                unstamped = [TensorSpec(s.name, s.shape, s.dtype) for s in three_kinds_specs]
+                stale = run(
+                    fn=object(), specs=unstamped, runtime_dir=str(build_dir), golden_data=str(populated_cache),
+                )
+                assert not stale.passed and "x" in stale.error and "direction" in stale.error
+                setup.assert_not_called()
+                dispatch.assert_not_called()
+
+            changed = [fresh[0], TensorSpec("y", [4], torch.int32), fresh[2]]
+            stale = run(fn=object(), specs=changed, golden_data=str(populated_cache))
+            assert not stale.passed and "y" in stale.error and "dtype" in stale.error
+            for folder in (dump, populated_cache / "out"):
+                torch.save(torch.ones(1), folder / "y.pt")
+            # Keep the digest valid to exercise the independent shape check.
+            manifest = json.loads((dump / "outputs.json").read_text())
+            manifest["tensors"]["y"]["sha256"] = hashlib.sha256((dump / "y.pt").read_bytes()).hexdigest()
+            (dump / "outputs.json").write_text(json.dumps(manifest))
+            stale = run(fn=object(), specs=fresh, golden_data=str(populated_cache))
+            assert not stale.passed and "y" in stale.error and "shape" in stale.error
+            torch.save(torch.ones(4, dtype=torch.int32), populated_cache / "in" / "x.pt")
+            stale = run(fn=object(), specs=fresh, golden_data=str(populated_cache))
+            assert not stale.passed and "x" in stale.error and "dtype" in stale.error
+
+    def test_fresh_capture_preserves_unmarked_snapshot_and_previous_dump(self, mixed_specs, build_dir):
+        data, dump = build_dir / "data", build_dir / "actuals"
+        mixed_specs[0].init_value = 1.0
+        args = dict(fn=object(), specs=mixed_specs, runtime_dir=str(build_dir))
+
+        def golden_fn(values):
+            values["y"][:] = values["x"] + 1
+
+        _, execute = _patch_compile_and_execute(build_dir, [None, None, torch.full((4,), 2.0)])
+        with _patch_reload(build_dir), execute:
+            assert run(**args, golden_fn=golden_fn, save_data=True).passed
+            assert not (data / "snapshot.json").exists()
+            with patch.dict("os.environ", PYPTO_DUMP_ACTUALS=str(dump)):
+                assert run(**args, golden_data=str(data)).passed
+                original = {p: p.read_bytes() for p in data.rglob("*.pt")}
+                mixed_specs[0].init_value = 10.0
+                with patch("golden.runner._dispatch") as dispatch:
+                    result = run(**args, golden_fn=golden_fn, save_data=True)
+                assert not result.passed and "save_data" in result.error
+                dispatch.assert_not_called()
+        assert {p: p.read_bytes() for p in data.rglob("*.pt")} == original
+        with patch.dict("os.environ", PYPTO_VALIDATE_DUMP=str(dump)):
+            assert run(fn=object(), specs=mixed_specs, golden_data=str(data)).passed
+
+    def test_partial_transfer_rejects_stale_output(self, populated_cache, three_kinds_specs, build_dir):
+        args = dict(fn=object(), specs=three_kinds_specs, golden_data=str(populated_cache))
+        good, bad = build_dir / "good", build_dir / "bad"
+        for dest, y in ((good, torch.arange(2.0, 6.0)), (bad, torch.full((4,), 99.0))):
+            compile_p, exec_p = _patch_compile_and_execute(
+                build_dir, [None, y, torch.tensor([11.0, 22.0, 33.0, 44.0])],
+            )
+            with patch.dict("os.environ", PYPTO_DUMP_ACTUALS=str(dest)), compile_p, exec_p:
+                assert run(**args).passed
+            with patch.dict("os.environ", PYPTO_VALIDATE_DUMP=str(dest)):
+                assert run(**args).passed == (dest == good)
+
+        # The transfer stopped before replacing y.pt. Its old value would pass comparison.
+        for name in ("outputs.json", "state.pt"):
+            (good / name).write_bytes((bad / name).read_bytes())
+        with (
+            patch.dict("os.environ", PYPTO_VALIDATE_DUMP=str(good)),
+            patch("golden.runner.validate_golden") as compare,
+        ):
+            result = run(**args)
+            assert not result.passed and "y.pt" in result.error and "SHA-256" in result.error
+            manifest = json.loads((good / "outputs.json").read_text())
+            del manifest["tensors"]["y"]["sha256"]
+            (good / "outputs.json").write_text(json.dumps(manifest))
+            assert not run(**args).passed
+            compare.assert_not_called()
+
+    @pytest.mark.parametrize("failure", ["dispatch", "second_save"])
+    def test_interrupted_dump_invalidates_previous_capture(
+        self, populated_cache, three_kinds_specs, build_dir, failure,
+    ):
+        dump = build_dir / "actuals"
+        args = dict(fn=object(), specs=three_kinds_specs, golden_data=str(populated_cache))
+        state_out = torch.tensor([11.0, 22.0, 33.0, 44.0])
+        outputs = [None, torch.arange(2.0, 6.0), state_out]
+        compile_p, exec_p = _patch_compile_and_execute(build_dir, outputs)
+        original_save = torch.save
+
+        def fail_second_save(tensor, path):
+            if save.call_count == 2:
+                # A partial write must leave the previous tensor intact.
+                Path(path).write_bytes(b"partial")
+                raise OSError("interrupted write")
+            original_save(tensor, path)
+
+        with patch.dict("os.environ", PYPTO_DUMP_ACTUALS=str(dump)), compile_p, exec_p:
+            assert run(**args).passed
+            assert (dump / "outputs.json").is_file()
+            outputs[2] = torch.full((4,), 99.0)
+            if failure == "dispatch":
+                with (
+                    patch("golden.runner._dispatch", side_effect=RuntimeError("dispatch failed")),
+                    pytest.raises(RuntimeError, match="dispatch failed"),
+                ):
+                    run(**args)
+            else:
+                with (
+                    patch("torch.save", side_effect=fail_second_save) as save,
+                    pytest.raises(OSError, match="interrupted write"),
+                ):
+                    run(**args)
+        assert not (dump / "outputs.json").exists()
+        torch.testing.assert_close(torch.load(dump / "state.pt", weights_only=True), state_out)
+        with patch.dict("os.environ", PYPTO_VALIDATE_DUMP=str(dump)):
+            assert not run(**args).passed
+        outputs[2] = state_out
+        with patch.dict("os.environ", PYPTO_DUMP_ACTUALS=str(dump)), compile_p, exec_p:
+            assert run(**args).passed
+        with patch.dict("os.environ", PYPTO_VALIDATE_DUMP=str(dump)):
+            assert run(**args).passed
+
+    def test_dump_rejects_concurrent_replacement(self, populated_cache, three_kinds_specs, build_dir):
+        dump = build_dir / "actuals"
+        args = dict(fn=object(), specs=three_kinds_specs, golden_data=str(populated_cache))
+        compile_p, exec_p = _patch_compile_and_execute(
+            build_dir, [None, torch.arange(2.0, 6.0), torch.tensor([11.0, 22.0, 33.0, 44.0])],
+        )
+        with patch.dict("os.environ", PYPTO_DUMP_ACTUALS=str(dump)), compile_p, exec_p:
+            assert run(**args).passed
+
+        def try_overwrite(_inputs):
+            with (
+                patch.dict("os.environ", PYPTO_VALIDATE_DUMP="", PYPTO_DUMP_ACTUALS=str(dump)),
+                patch.object(three_kinds_specs[0], "validate_input", None),
+                compile_p, exec_p as dispatch,
+            ):
+                result = run(**args)
+            assert not result.passed and "in use" in result.error
+            dispatch.assert_not_called()
+
+        three_kinds_specs[0].validate_input = try_overwrite
+        with patch.dict("os.environ", PYPTO_VALIDATE_DUMP=str(dump)):
+            assert run(**args).passed
+
+    def test_dump_rejects_changed_snapshot_or_scalar(self, mixed_specs, tmp_path, build_dir):
+        data, dump = tmp_path / "data", tmp_path / "dump"
+        _save_tensors(data / "in", {"x": torch.ones(4), "alpha": torch.tensor(2.0)})
+        _save_tensors(data / "out", {"y": torch.full((4,), 3.0)})
+        args = dict(fn=object(), specs=mixed_specs, golden_data=str(data))
+        compile_p, exec_p = _patch_compile_and_execute(build_dir, [None, None, torch.full((4,), 3.0)])
+        with patch.dict("os.environ", PYPTO_DUMP_ACTUALS=str(dump)), compile_p, exec_p:
+            assert run(**args).passed
+        with patch.dict("os.environ", PYPTO_VALIDATE_DUMP=str(dump)):
+            assert run(**args).passed
+            (data / "snapshot.json").write_text('{"id":"different"}')
+            assert not run(**args).passed
+            (data / "snapshot.json").unlink()
+            torch.save(torch.tensor(1.0), data / "in/alpha.pt")
+            with patch("golden.runner.validate_golden") as compare:
+                result = run(**args)
+            assert not result.passed and "scalar" in result.error
+            compare.assert_not_called()
+
+    @pytest.mark.parametrize("variable", ["PYPTO_DUMP_ACTUALS", "PYPTO_VALIDATE_DUMP"])
+    def test_compile_only_rejects_dump_modes(self, variable, tmp_path, three_kinds_specs, monkeypatch):
+        monkeypatch.setenv(variable, str(tmp_path))
+        result = run(fn=object(), specs=three_kinds_specs, compile_only=True)
+        assert not result.passed and "compile_only" in result.error
+
+    def test_validate_dump_checks_initial_inout_before_comparison(
+        self, populated_cache, three_kinds_specs, build_dir,
+    ):
+        def check_prefix(values):
+            state = values["state"]
+            if ((state[:-1] < 0) & (state[1:] >= 0)).any():
+                raise ValueError("gap in candidate prefix")
+
+        dump = build_dir / "actuals"
+        args = dict(fn=object(), specs=three_kinds_specs, golden_data=str(populated_cache))
+        state_out = torch.tensor([11.0, 22.0, 33.0, 44.0])
+        compile_p, exec_p = _patch_compile_and_execute(build_dir, [None, torch.arange(2.0, 6.0), state_out])
+        with patch.dict("os.environ", PYPTO_DUMP_ACTUALS=str(dump)), compile_p, exec_p:
+            assert run(**args).passed
+
+        three_kinds_specs[2].validate_input = check_prefix
+        with (
+            patch.dict("os.environ", PYPTO_VALIDATE_DUMP=str(dump)),
+            patch("pypto.ir.compile") as compile_fn,
+            patch("golden.runner._dispatch") as dispatch,
+        ):
+            replay = run(**args, return_tensors=True)
+            assert replay.passed, replay.error
+            torch.testing.assert_close(replay.tensors["state"], state_out)
+            torch.save(torch.tensor([-1.0, 0.0, -1.0, -1.0]), populated_cache / "in" / "state.pt")
+            with patch("golden.runner.validate_golden") as compare:
+                result = run(**args)
+            assert not result.passed and "gap in candidate prefix" in result.error
+            compare.assert_not_called()
+            compile_fn.assert_not_called()
+            dispatch.assert_not_called()
+
+    @pytest.mark.parametrize("path,value,prepare_only", [
+        ("in/x.pt", torch.ones(4, dtype=torch.int32), False),
+        ("in/state.pt", torch.ones(1), True),
+        ("out/y.pt", torch.ones(1), False),  # allclose would broadcast a singleton.
+        ("out/state.pt", 1, True),
+    ])
+    def test_rejects_incompatible_cached_tensor_before_build_or_dispatch(
+        self, populated_cache, three_kinds_specs, build_dir, path, value, prepare_only,
+    ):
+        torch.save(value, populated_cache / path)
+        compile_p, exec_p = _patch_compile_and_execute(build_dir)
+        with compile_p, exec_p as dispatch, patch("golden.runner._build_chip_binaries_off_card") as build:
+            result = run(
+                fn=object(), specs=three_kinds_specs, golden_data=str(populated_cache), prepare_only=prepare_only,
+            )
+        assert not result.passed and path in result.error
+        build.assert_not_called()
+        dispatch.assert_not_called()
+
     def test_hit_with_mismatched_device_output_fails(
         self, populated_cache, three_kinds_specs, build_dir,
     ):
@@ -621,8 +882,96 @@ class TestSaveData:
         assert not (build_dir / "data").exists()
 
 
+class TestPreparedTensorValidation:
+    """Reject invalid generated tensors before building and publishing a snapshot."""
+
+    @pytest.mark.parametrize("bad_input", [torch.ones(1), lambda: torch.ones(1)])
+    def test_prepare_rejects_broadcastable_input(self, three_kinds_specs, build_dir, bad_input):
+        three_kinds_specs[0].init_value = bad_input
+        compile_p, exec_p = _patch_compile_and_execute(build_dir)
+        golden_fn = MagicMock()
+        with compile_p, exec_p as dispatch, patch("golden.runner._build_chip_binaries_off_card") as build:
+            result = run(fn=object(), specs=three_kinds_specs, golden_fn=golden_fn, prepare_only=True)
+        assert not result.passed and "x" in result.error and "shape" in result.error
+        golden_fn.assert_not_called()
+        build.assert_not_called()
+        dispatch.assert_not_called()
+        assert not (build_dir / "data").exists()
+
+    @pytest.mark.parametrize("name,value,reason", [
+        ("y", torch.ones(1), "shape"),
+        ("state", torch.ones(4, dtype=torch.float64), "dtype"),
+    ])
+    def test_prepare_rejects_invalid_reference(self, three_kinds_specs, build_dir, name, value, reason):
+        def golden_fn(values):
+            values[name] = value
+
+        compile_p, exec_p = _patch_compile_and_execute(build_dir)
+        with compile_p, exec_p as dispatch, patch("golden.runner._build_chip_binaries_off_card") as build:
+            result = run(fn=object(), specs=three_kinds_specs, golden_fn=golden_fn, prepare_only=True)
+        assert not result.passed and name in result.error and reason in result.error
+        build.assert_not_called()
+        dispatch.assert_not_called()
+        assert not (build_dir / "data").exists()
+
+
 class TestNoValidation:
     """Neither ``golden_fn`` nor ``golden_data`` — validation is skipped."""
+
+    def test_prepare_only_reports_inputs_without_golden(self, three_kinds_specs, build_dir, capsys):
+        compile_p, exec_p = _patch_compile_and_execute(build_dir)
+        with compile_p, exec_p as dispatch, patch("golden.runner._build_chip_binaries_off_card"):
+            result = run(fn=object(), specs=three_kinds_specs, prepare_only=True)
+        assert result.passed, result.error
+        dispatch.assert_not_called()
+        assert (build_dir / "data" / "in" / "x.pt").is_file()
+        assert not (build_dir / "data" / "out").exists()
+        log = capsys.readouterr().out
+        assert "inputs saved" in log and "golden saved" not in log
+
+    def test_prepare_only_isolates_repeated_jit_snapshots(self, mixed_specs, tmp_path, monkeypatch):
+        # A JIT specialization reuses its build unless given a private output directory.
+        def compile_jit(*args, config):
+            directory = Path(config.save_kernels_dir or tmp_path / "cached")
+            directory.mkdir(exist_ok=True)
+            return _FakeCompiled(directory)
+
+        monkeypatch.setenv("PYPTO_PROG_BUILD_DIR", str(tmp_path))
+        args = dict(fn=types.SimpleNamespace(compile=compile_jit), specs=mixed_specs, prepare_only=True)
+        source = tmp_path / "source"
+        _save_tensors(source / "in", {"x": torch.full((4,), 10.0), "alpha": torch.tensor(1.0)})
+        _save_tensors(source / "out", {"y": torch.full((4,), 11.0)})
+        with patch("golden.runner._build_chip_binaries_off_card"):
+            first = run(**args, golden_data=str(source))
+            mixed_specs[0].init_value = 20.0
+            second = run(**args)
+            reuse = run(**args, config={"save_kernels_dir": str(first.work_dir)})
+            assert not reuse.passed and "save_kernels_dir" in reuse.error
+        assert first.passed and second.passed
+        old, new = first.work_dir / "data", second.work_dir / "data"
+        assert old != new and (old / "snapshot.json").read_bytes() != (new / "snapshot.json").read_bytes()
+        assert torch.load(old / "in/alpha.pt", weights_only=True).item() == 1.0
+        assert torch.load(old / "in/x.pt", weights_only=True).eq(10.0).all()
+        assert torch.load(old / "out/y.pt", weights_only=True).eq(11.0).all()
+        assert torch.load(new / "in/x.pt", weights_only=True).eq(20.0).all()
+        assert not (new / "out").exists()
+
+    def test_failed_preparation_does_not_publish_inputs(self, three_kinds_specs, build_dir):
+        args = dict(fn=object(), specs=three_kinds_specs, prepare_only=True)
+        with patch("pypto.ir.compile", return_value=_FakeCompiled(build_dir)):
+            with (
+                patch("golden.runner._build_chip_binaries_off_card", side_effect=RuntimeError("build failed")),
+                pytest.raises(RuntimeError, match="build failed"),
+            ):
+                run(**args)
+            assert not (build_dir / "data").exists()
+            with (
+                patch("golden.runner._build_chip_binaries_off_card"),
+                patch("torch.save", side_effect=OSError("disk full")),
+            ):
+                result = run(**args)
+            assert not result.passed and "disk full" in result.error
+            assert not (build_dir / "data").exists()
 
     def test_skip_validation_passes_even_on_nonsense_outputs(
         self, three_kinds_specs, build_dir,
@@ -1330,6 +1679,25 @@ class TestRuntimeDir:
         # golden_data cache-hit path is read-only: nothing is written under runtime_dir.
         assert not (prebuilt / "data").exists()
 
+        # The runtime's own snapshot stays protected even without golden_data.
+        inputs = prebuilt / "data" / "in"
+        outputs = prebuilt / "data" / "out"
+        _save_tensors(outputs, {"y": torch.ones(4)})
+        linked = tmp_path / "linked"
+        linked.mkdir()
+        (linked / "state.pt").symlink_to(inputs / "state.pt")
+        for dest in (inputs, outputs, linked):
+            with (
+                patch.dict("os.environ", PYPTO_DUMP_ACTUALS=str(dest)),
+                _patch_reload(prebuilt),
+                patch("golden.runner._dispatch") as dispatch,
+            ):
+                result = run(fn=object(), specs=three_kinds_specs, runtime_dir=str(prebuilt), save_data=True)
+                assert not result.passed and "overlap" in result.error
+                dispatch.assert_not_called()
+        assert not inputs.exists()
+        torch.testing.assert_close(torch.load(outputs / "y.pt", weights_only=True), torch.ones(4))
+
 
 class TestPlatformResolution:
     """The normalized RunConfig owns the platform -> backend mapping."""
@@ -1694,6 +2062,20 @@ class TestStageOrder:
 
         assert r.passed, f"unexpected failure: {r.error}"
         assert order == ["golden", "runtime"]
+
+        # CI serializes tensors without their validators. A bad nonresident
+        # input must stop the host before it hands anything to the submitter.
+        submit = MagicMock()
+        ci = types.SimpleNamespace(prepare_dispatch=lambda count: nullcontext(lambda compiled, cfg: submit))
+        three_kinds_specs[0].validate_input = MagicMock(side_effect=ValueError("stale mapping"))
+        with (
+            patch.dict(sys.modules, ci_device=ci),
+            patch.dict("os.environ", PYPTO_CI_DEVICE_COUNT="1"),
+            compile_p,
+        ):
+            result = run(fn=object(), specs=three_kinds_specs)
+        submit.assert_not_called()
+        assert not result.passed and "stale mapping" in result.error
 
     def test_golden_fn_cannot_corrupt_the_dispatch_buffers(
         self, three_kinds_specs, build_dir,
@@ -2665,6 +3047,23 @@ class TestResidentPath:
             TensorSpec("y", [4], torch.float32),             # output
         ]
 
+    def test_bad_nonresident_input_stops_before_prepare_and_upload(self, build_dir, monkeypatch):
+        rt = _ResidentRT()
+        prepared = []
+        dcp = _resident_dcp(rt, prepare_log=prepared)
+        compiled = dcp()
+        compiled.output_dir = build_dir
+        _stub_l3_helpers(monkeypatch)
+        specs = _stamped([
+            TensorSpec("map", [2], torch.int32, validate_input=MagicMock(side_effect=ValueError("stale map"))),
+            TensorSpec("w", [2, 4], torch.float32, resident="stacked"),
+        ], {"map": "in", "w": "in"})
+        with patch.dict(sys.modules, _resident_modules(dcp)), patch("pypto.ir.compile", return_value=compiled):
+            result = run(fn=object(), specs=specs)
+        assert not result.passed and "stale map" in result.error
+        assert prepared == []
+        assert rt.ops == []
+
     def test_resident_routes_to_l3_resident_not_single_chip(self, build_dir):
         """A resident spec dispatches via _run_l3_resident; execute_compiled never runs."""
 
@@ -2748,7 +3147,47 @@ class TestResidentPath:
         assert all(args[0] is state_handle for args, _cfg in dispatched)
         assert torch.equal(rt.payloads("alloc_stacked")[0][2], state_init)
 
-    def test_resident_benchmark_propagates_later_dispatch_failure(self, monkeypatch):
+    @pytest.mark.parametrize("bench,return_tensors", [(False, False), (True, False), (True, True)])
+    def test_resident_dump_preserves_initial_state_for_later_validators(
+        self, build_dir, monkeypatch, bench, return_tensors,
+    ):
+        dump = build_dir / "actuals"
+        monkeypatch.setenv("PYPTO_DUMP_ACTUALS", str(dump))
+        monkeypatch.setenv("PYPTO_BENCH", "1" if bench else "0")
+        monkeypatch.setenv("PYPTO_BENCH_WARMUP", "1")
+        monkeypatch.setenv("PYPTO_BENCH_ROUNDS", "2")
+        _stub_l3_helpers(monkeypatch)
+        anchors = []
+
+        def check_map(values):
+            anchors.append(values["state"][0].item())
+
+        specs = _stamped([
+            TensorSpec("map", [2], torch.int32, validate_input=check_map),
+            TensorSpec("state", [2], torch.int32, init_value=116, resident="stacked"),
+        ], {"map": "in", "state": "inout"})
+        state = torch.full((2,), 116, dtype=torch.int32)
+        rt = _ResidentRT(on_dispatch=lambda _: state.add_(4), readback=state)
+        dcp = _resident_dcp(rt)
+        compiled = dcp()
+        compiled.output_dir = build_dir
+        mods = _resident_modules(
+            dcp, bench_capture=_NullCapture,
+            parse_stats=lambda *_a, **_k: types.SimpleNamespace(host_wall_us=[]),
+        )
+        with patch.dict(sys.modules, mods), patch("pypto.ir.compile", return_value=compiled):
+            result = run(fn=object(), specs=specs, return_tensors=return_tensors)
+
+        assert result.passed, result.error
+        assert len(rt.payloads("dispatch")) == (3 if bench else 1)
+        assert len(rt.payloads("alloc_stacked")) == 1
+        assert len(rt.payloads("readback")) == (2 if return_tensors else 1)
+        assert anchors == [116] * len(rt.payloads("dispatch"))
+        assert torch.load(dump / "state.pt", weights_only=True).tolist() == [120, 120]
+        if return_tensors:
+            assert result.tensors["state"].tolist() == [128, 128]
+
+    def test_resident_benchmark_propagates_later_dispatch_failure(self, monkeypatch, build_dir):
         def _fail_on_second(index):
             if index == 2:
                 raise RuntimeError("persistent dispatch failed")
@@ -2756,23 +3195,28 @@ class TestResidentPath:
         rt = _ResidentRT(on_dispatch=_fail_on_second)
         parse_stats = MagicMock()
 
+        dump = build_dir / "actuals"
+        monkeypatch.setenv("PYPTO_DUMP_ACTUALS", str(dump))
         monkeypatch.setenv("PYPTO_BENCH", "1")
         monkeypatch.setenv("PYPTO_BENCH_ROUNDS", "2")
         monkeypatch.setenv("PYPTO_BENCH_WARMUP", "1")
         _stub_l3_helpers(monkeypatch)
 
         dcp = _resident_dcp(rt)
+        compiled = dcp()
+        compiled.output_dir = build_dir
+        specs = _stamped([TensorSpec("state", [2], torch.int32, resident="stacked")], {"state": "inout"})
         mods = _resident_modules(dcp, bench_capture=_NullCapture, parse_stats=parse_stats)
         with (
             patch.dict(sys.modules, mods),
+            patch("pypto.ir.compile", return_value=compiled),
             pytest.raises(RuntimeError, match="persistent dispatch failed"),
         ):
-            _run_l3_resident(
-                compiled=dcp(), specs=[], tensors={}, scalar_specs_eff={},
-                cfg=_run_config(), golden_outputs=None, rtol=1e-5, atol=1e-5, compare_fn={},
-            )
+            run(fn=object(), specs=specs)
 
         assert len(rt.payloads("dispatch")) == 2
+        assert len(rt.payloads("readback")) == 1
+        assert not (dump / "outputs.json").exists()
         parse_stats.assert_not_called()
 
     def _bench_resident(self, monkeypatch, *, validate_error, golden_outputs):
