@@ -1052,7 +1052,7 @@ def moe_sublayer(
             dispatch_completion[0] = legacy_done
         scatter_done = dispatch_completion[0]
         output_tids = pl.array.create(1, pl.TASK_ID)
-        if not prefill and (TP_SIZE == 1 or TP_SIZE == 2) and all_two_rows != 0:
+        if not prefill and TP_SIZE == 1 and all_two_rows != 0:
             output_tids[0] = combine_scattered(
                 shared_output, ffn_owned, routed_output, combine_arrived, scatter_done,
                 local_num_tokens, ep_rank, moe_epoch, indices, prefill, route_signals, local_experts=local_experts, top_k=top_k,
@@ -1068,7 +1068,7 @@ def moe_sublayer(
         output_ready = output_tids[0]
         round_tids = pl.array.create(1, pl.TASK_ID)
         # The next Decode dispatch waits for all current window readers.
-        if (((TP_SIZE == 1 or TP_SIZE == 2) or (PACKED_ROUTED_WEIGHTS and TP_SIZE == 4 and all_two_rows != 0))
+        if ((TP_SIZE == 1 or (PACKED_ROUTED_WEIGHTS and TP_SIZE == 4 and all_two_rows != 0))
                 and not prefill and local_experts == N_LOCAL_EXPERTS and top_k == TOPK
                 and source_mask == (1 << EP_SIZE) - 1 and moe_epoch < DECODE_MOE_LAYERS):
             round_tids[0] = output_ready
@@ -1103,7 +1103,7 @@ def moe_sublayer(
                             )
             round_tids[0] = released
         round_ready = round_tids[0]
-        if not prefill and (TP_SIZE == 1 or TP_SIZE == 2) and all_two_rows != 0:
+        if not prefill and TP_SIZE == 1 and all_two_rows != 0:
             if moe_epoch >= DECODE_MOE_LAYERS:
                 with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_return_release_anchor",
                            deps=[round_ready], allow_early_resolve=False):
