@@ -187,7 +187,7 @@ def l2_decode_layer(
             window_slots, window_indices,
             window_cache,
             attention_output,
-            attention_num_tokens,
+            attention_num_tokens, None, 0,
         )
     elif c2a_full:
         decode_c2a_full(
@@ -245,10 +245,11 @@ def l2_decode_layer(
             kv_splits,
             compact,
         ) = alloc_sparse_reindex_plan(pl.tensor.dim(pool_block_ids, 0), pl.tensor.dim(pool_block_ids, 1))
+        ready = pl.system.task_invalid()
         prepare_sparse_reindex_plan(
             pool_block_ids, pool_block_counts, compressed_lens, request_ids,
             index_block_table, index_cache,
-            clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, attention_num_tokens,
+            clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, attention_num_tokens, ready,
         )
         decode_c1a_reindex(
             normalized, payload, scales,

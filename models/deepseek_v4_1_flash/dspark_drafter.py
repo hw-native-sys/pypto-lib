@@ -831,16 +831,15 @@ def dspark_query(
     rope_sin = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     pre_mix = pl.reshape(draft_pre_mix, [MOE_TOKENS, HC_MULT])
     x_hc = pl.reshape(draft_x_hc, [MOE_TOKENS, HC_MULT, D])
-    with pl.graph("dspark_query_inputs"):
-        dspark_metadata(
-            slot_ids, generations, state_tokens, state_meta, block_tables, draft_rope_table,
-            anchor_ids, first_query_positions, proposal_row_indices,
-            markov_initial,
-            markov_offsets, markov_slots, markov_stopped, proposal_owner,
-            padded_ids, padded_slots, padded_indices, qkv_positions, rope_cos, rope_sin, pre_mix,
-            submitted_requests,
-        )
-        pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=PACK_X_HC_TILE)
+    dspark_metadata(
+        slot_ids, generations, state_tokens, state_meta, block_tables, draft_rope_table,
+        anchor_ids, first_query_positions, proposal_row_indices,
+        markov_initial,
+        markov_offsets, markov_slots, markov_stopped, proposal_owner,
+        padded_ids, padded_slots, padded_indices, qkv_positions, rope_cos, rope_sin, pre_mix,
+        submitted_requests,
+    )
+    pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=PACK_X_HC_TILE)
 
     batch = pl.tensor.dim(anchor_ids, 0)
     query_tokens = batch * DSPARK_QUERY_WIDTH

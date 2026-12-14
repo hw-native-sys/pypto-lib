@@ -39,6 +39,7 @@ GATE_BIAS_ROW_TILE = 32
 GATE_T_TILE = 4
 GATE_M_TILE = 16
 GATE_GENERAL_N_TILE = 32
+GATE_DRAFT_COLUMNS = 64
 GATE_FALLBACK_N_TILE = 32
 GATE_FALLBACK_K_TILE = 128
 GATE_FALLBACK_PAD_SCORE = float("-inf")
@@ -49,6 +50,7 @@ GATE_SPLITK_CLUSTERS = 32
 GATE_SPLITK_EXPERTS = 384
 GATE_NATIVE_SUPPORTED = D == 5120 and ROUTE_SCALE == 1.5
 GATE_SPLITK_REPLAY_M_TILE = 96
+GATE_SPLITK_PANEL_M_TILE = 64
 GATE_SPLITK_REPLAY_128_M_TILE = 128
 GATE_SPLITK_M_TILE = 256
 GATE_SPLITK_MID_M_TILE = 128
@@ -377,12 +379,21 @@ _gate_replay_128_top3 = _gate_external(
     "_gate_replay_128_top3", mode="Replay", experts=128,
 )
 _gate_replay_48_top6 = _gate_external("_gate_replay_48_top6", mode="Replay", experts=48)
+_gate_replay_48_panel = _gate_external(
+    "_gate_replay_48_panel", mode="Replay", experts=48, replay_m_tile=GATE_SPLITK_PANEL_M_TILE,
+)
 _gate_replay_96_top6 = _gate_external("_gate_replay_96_top6", mode="Replay", experts=96)
 _gate_replay_192_top6 = _gate_external("_gate_replay_192_top6", mode="Replay", experts=192)
 _gate_mid_native = _gate_external("_gate_mid_native", mode="Mid")
 _gate_large_native = _gate_external("_gate_large_native", mode="Large")
 _gate_runtime_replay_384 = _gate_external(
     "_gate_replay_e384_top6_blocks32", mode="Replay", runtime_experts=True,
+)
+_gate_draft_project = _gate_external(
+    "_gate_draft_project", mode="General", experts=GATE_DRAFT_COLUMNS, core_type="aic",
+)
+_gate_draft_top3 = _gate_external(
+    "_gate_draft_top3", mode="General", experts=GATE_DRAFT_COLUMNS, core_type="aiv", topk=DSPARK_NUM_EXPERTS_PER_TOK,
 )
 _gate_general_project = _gate_external("_gate_general_project", mode="General", core_type="aic")
 _gate_general_top6 = _gate_external("_gate_general_top6", mode="General", core_type="aiv")
@@ -408,16 +419,23 @@ def _launch_general_gate(
     row_tiles = (active + GATE_M_TILE - 1) // GATE_M_TILE
     column_tiles = (experts + GATE_GENERAL_N_TILE - 1) // GATE_GENERAL_N_TILE
     cube_workers = pl.min(clusters, row_tiles * column_tiles)
-    logits = pl.create_tensor([row_tiles * GATE_M_TILE, GATE_SPLITK_EXPERTS], dtype=pl.FP32)
-    with pl.spmd(cube_workers, name_hint="gate_project_general"):
-        logits = _gate_general_project(xg_buf, gate_w, logits, active)
     select_tiles = (active + GATE_T_TILE - 1) // GATE_T_TILE
     select_workers = pl.min(aiv_workers, select_tiles)
-    with pl.spmd(select_workers, name_hint="gate_select_general"):
-        if topk == TOPK:
-            indices, weights = _gate_general_top6(bias, logits, indices, weights, active)
-        else:
-            indices, weights = _gate_general_top3(bias, logits, indices, weights, active)
+    if experts <= GATE_DRAFT_COLUMNS and topk == DSPARK_NUM_EXPERTS_PER_TOK:
+        draft_logits = pl.create_tensor([row_tiles * GATE_M_TILE, GATE_DRAFT_COLUMNS], dtype=pl.FP32)
+        with pl.spmd(cube_workers, name_hint="gate_project_draft"):
+            draft_logits = _gate_draft_project(xg_buf, gate_w, draft_logits, active)
+        with pl.spmd(select_workers, name_hint="gate_select_draft"):
+            indices, weights = _gate_draft_top3(bias, draft_logits, indices, weights, active)
+    else:
+        logits = pl.create_tensor([row_tiles * GATE_M_TILE, GATE_SPLITK_EXPERTS], dtype=pl.FP32)
+        with pl.spmd(cube_workers, name_hint="gate_project_general"):
+            logits = _gate_general_project(xg_buf, gate_w, logits, active)
+        with pl.spmd(select_workers, name_hint="gate_select_general"):
+            if topk == TOPK:
+                indices, weights = _gate_general_top6(bias, logits, indices, weights, active)
+            else:
+                indices, weights = _gate_general_top3(bias, logits, indices, weights, active)
     return weights
 
 
@@ -438,19 +456,23 @@ def _launch_compact_replay(
     # Match the native vector score layout while keeping the input expert width.
     padded_experts = (experts + 63) // 64 * 64
     partials = pl.create_tensor([plane_rows, padded_experts * GATE_SPLITK_SHORT_SLICES], dtype=pl.FP32)
-    with pl.spmd(GATE_SPLITK_CLUSTERS, sync_start=True, name_hint="gate_project_select_splitk"):
-        if fused_prefill:
-            _gate_runtime_replay_384(xg_buf, gate_w, bias, partials, indices, weights, active)
-        elif experts == DSPARK_N_ROUTED_EXPERTS:
-            _gate_replay_128_top3(xg_buf, gate_w, bias, partials, indices, weights, active)
-        elif experts == 48:
-            _gate_replay_48_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
-        elif experts == 96:
-            _gate_replay_96_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
-        elif experts == 192:
-            _gate_replay_192_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
-        else:
-            _gate_replay_native(xg_buf, gate_w, bias, partials, indices, weights, active)
+    if experts == 48 and active > GATE_SPLITK_REPLAY_M_TILE:
+        with pl.spmd(GATE_SPLITK_CLUSTERS, sync_start=True, name_hint="gate_project_select_panel"):
+            _gate_replay_48_panel(xg_buf, gate_w, bias, partials, indices, weights, active)
+    else:
+        with pl.spmd(GATE_SPLITK_CLUSTERS, sync_start=True, name_hint="gate_project_select_splitk"):
+            if fused_prefill:
+                _gate_runtime_replay_384(xg_buf, gate_w, bias, partials, indices, weights, active)
+            elif experts == DSPARK_N_ROUTED_EXPERTS:
+                _gate_replay_128_top3(xg_buf, gate_w, bias, partials, indices, weights, active)
+            elif experts == 48:
+                _gate_replay_48_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
+            elif experts == 96:
+                _gate_replay_96_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
+            elif experts == 192:
+                _gate_replay_192_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
+            else:
+                _gate_replay_native(xg_buf, gate_w, bias, partials, indices, weights, active)
     return weights
 
 
@@ -1484,11 +1506,18 @@ if __name__ == "__main__":
             (_PREFILL_VALIDATION_EXPERTS, TOPK, decode_capacity - 1, True, False, False),
             (DSPARK_N_ROUTED_EXPERTS, DSPARK_NUM_EXPERTS_PER_TOK, 17, False, False, False),
             (160, TOPK, 41, False, False, False),
+            (16, DSPARK_NUM_EXPERTS_PER_TOK, decode_capacity, False, False, False),
         ]
         if not args.compile_only:
             decode_cases.extend([
                 (DSPARK_N_ROUTED_EXPERTS, DSPARK_NUM_EXPERTS_PER_TOK, GATE_SPLITK_REPLAY_M_TILE + 1, False, False, False),
                 (48, TOPK, 32, False, False, False),
+                (48, TOPK, GATE_SPLITK_REPLAY_M_TILE, False, False, False),
+                (48, TOPK, GATE_SPLITK_REPLAY_M_TILE + 1, False, False, False),
+                (48, TOPK, decode_capacity - 1, False, False, False),
+                (16, DSPARK_NUM_EXPERTS_PER_TOK, 4, False, True, False),
+                (32, DSPARK_NUM_EXPERTS_PER_TOK, 17, True, False, False),
+                (64, DSPARK_NUM_EXPERTS_PER_TOK, decode_capacity - 1, False, False, False),
                 (_PREFILL_VALIDATION_EXPERTS, TOPK, 4, False, True, False),
                 (_PREFILL_VALIDATION_EXPERTS, TOPK, 4, True, True, False),
                 (_PREFILL_VALIDATION_EXPERTS, TOPK, 4, True, True, True),

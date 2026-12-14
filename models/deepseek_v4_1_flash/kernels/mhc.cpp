@@ -32,6 +32,7 @@ SOFTWARE.
 #include <cstdint>
 #include <utility>
 #include <c_api/asc_simd.h>
+#include <c_api/cache_ctrl/cache_ctrl.h>
 #include <utils/debug/asc_assert.h>
 #include <c_api/cube_compute/cube_compute.h>
 
@@ -3380,6 +3381,10 @@ __aicore__ __attribute__((noinline)) void launch(
     __gm__ int64_t* slots, uint32_t rows, uint32_t worker, uint32_t lane, uint32_t workers
 ) {
     using deep_gemm::mega_mhc::mega_mhc_kernel;
+    // The active row count selects one HC specialization. Prefetch the
+    // next eight 2 KiB instruction blocks of that specialization on A5.
+    const int64_t pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
+    asc_icache_preload(reinterpret_cast<void*>(pc), 8);
     const KernelArgs args = make_kernel_args(slots, rows);
     if (rows % MainM == 0) {
         mega_mhc_kernel<20480, NormH, CoeffStages, kRowMajor, true, true, EpilogueM, MixOnTail, MainM, MixOnTail, true, kFixedWorkers>(
