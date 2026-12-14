@@ -325,8 +325,49 @@ __aicore__ inline void transpose_scales(const Params& p, unsigned worker, unsign
     pipe_barrier(PIPE_ALL);
 }
 
-__aicore__ inline void pad(const Params& p, unsigned worker, unsigned workers, unsigned lane) {
-    const unsigned end = p.padded > p.scale_pitch ? p.padded : p.scale_pitch;
+// One vector lane owns a complete rectangle of scale pairs, including
+// the unused rows of its last 16-row output panel. Input scratch has the
+// order [row, fragment, head, pair]. The destination is [head, fragment,
+// pair, row]. Every fragment contains two uint16 scale pairs per head.
+__aicore__ inline void decode_scales(const Params& p, unsigned worker, unsigned lane) {
+    constexpr unsigned Rows = 16, Groups = 4;
+    constexpr unsigned Heads = Kernel<false>::H_Q;
+    constexpr unsigned Pairs = Kernel<false>::NUM_SCALES_PER_TOKEN / 2;
+    constexpr unsigned HeadCount = Heads / Groups;
+    constexpr unsigned Width = HeadCount * Pairs;
+    static_assert(Heads % Groups == 0 && Width * Rows * 2 <= 4096);
+    const unsigned job = worker * 2 + lane;
+    const unsigned row = job / Groups * Rows;
+    const unsigned first_head = job % Groups * HeadCount;
+    auto* buf = reinterpret_cast<__ubuf__ uint8_t*>(0);
+    if (worker >= p.b) asc_sync_inter_arrive(PIPE_MTE3, 0);
+    asc_set_ndim_loop0_stride(Rows, 1);
+    asc_set_ndim_loop1_stride(Pairs * Rows, 2);
+    asc_set_ndim_loop2_stride(2 * Rows, 2 * Heads);
+    asc_set_ndim_loop3_stride(1, Heads * Pairs);
+    asc_set_ndim_loop4_stride(0, 0);
+    asc_sync_inter_wait(PIPE_MTE2, 0);
+    if (row >= p.b) return;
+    const unsigned count = p.b - row < Rows ? p.b - row : Rows;
+    if (count < Rows) {
+        clear_pad_vf(buf);
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
+    }
+    asc_ndim_copy_dci();
+    asc_ndim_copy_gm2ub(reinterpret_cast<__ubuf__ uint16_t*>(buf),
+                       reinterpret_cast<__gm__ uint16_t*>(p.scratch) + row * Heads * Pairs + first_head * 2,
+                       2, HeadCount, Pairs / 2, count, 1, 0, 0, true,
+                       asc_load_l2_cache_mode::NOTALLOC_CLEAN);
+    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID7);
+    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID7);
+    asc_copy_ub2gm_align(p.scales + (first_head * Pairs * p.scale_pitch + row) * 2, buf, Width, Rows * 2,
+                         asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, p.scale_pitch * 2, Rows * 2);
+    pipe_barrier(PIPE_ALL);
+}
+
+__aicore__ inline void pad(const Params& p, unsigned worker, unsigned workers, unsigned lane, bool padded_scales) {
+    const unsigned end = (padded_scales || p.padded > p.scale_pitch) ? p.padded : p.scale_pitch;
     if (p.b + worker >= end) return;
     // Each AIV owns 32 heads. The accumulator scratch is dead after the final pipeline barrier.
     auto zeros = (__ubuf__ uint8_t*)0;
@@ -339,7 +380,7 @@ __aicore__ inline void pad(const Params& p, unsigned worker, unsigned workers, u
                 auto payload = p.payload + uint64_t(row) * p.stride_o_b + lane * 32 * 512 + frag * 128;
                 asc_copy_ub2gm_align(payload, zeros, 32, 128, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 512, 128);
             }
-            if (row < p.scale_pitch) {
+            if (!padded_scales && row < p.scale_pitch) {
                 auto scales = p.scales + ((lane * 256 + frag * 64) * p.scale_pitch + row) * 2;
                 asc_copy_ub2gm_align(scales, zeros, 64, 2, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, p.scale_pitch * 2, 32);
             }
@@ -1502,9 +1543,10 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                     if constexpr (F::IS_FP4) dst = ub_buf.gathered_kv_fp4[kv_buf_idx][0];
                     else dst = (__ubuf__ uint8_t*)ub_buf.gathered_kv[kv_buf_idx][0];
                     __gm__ uint8_t* kv_base = (__gm__ uint8_t*)(is_extra_kv ? params.extra_kv : params.kv);
+                    // Adjacent decode rows reuse most of the 128-token local window.
                     if (!is_extra_kv && params.topk == 128 && ub_buf.window_is_contiguous) {
                         asc_copy_gm2ub_align(dst, kv_base + cur_ub_global_kv_ptr_offset[0], B_TOPK_PER_V,
-                            F::BYTES_PER_TOKEN, 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                            F::BYTES_PER_TOKEN, 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
                             F::BYTES_PER_TOKEN, UB_TOKEN_BYTES);
                     } else {
                         const uint64_t invalid_offset = uint64_t(is_extra_kv ? params.extra_rows : params.rows) * F::BYTES_PER_TOKEN;
@@ -1513,7 +1555,9 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                             const uint64_t offset = cur_ub_global_kv_ptr_offset[i];
                             if (offset != invalid_offset) {
                                 asc_copy_gm2ub_align(dst, kv_base + offset, 2,
-                                    F::BYTES_PER_TOKEN, 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                                    F::BYTES_PER_TOKEN, 0, 0, false,
+                                    is_extra_kv ? asc_load_l2_cache_mode::NOTALLOC_KEEP
+                                                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
                                     cur_ub_src_stride_in_gather2_ptr[i], UB_TOKEN_BYTES);
                             }
                             dst += 2 * UB_TOKEN_BYTES;
@@ -2334,9 +2378,15 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
     pipe_barrier(PIPE_ALL);
 #if defined(__DAV_VEC__)
-    if (packed) output::transpose_scales<16>(p, worker, workers, get_sub_block_id(args));
-    else output::transpose_scales<32>(p, worker, workers, get_sub_block_id(args));
-    output::pad(p, worker, workers, get_sub_block_id(args));
+    // The decode path needs at most one scale tile per AIV. Use the
+    // original transpose for a different launch size, pitch or row count.
+    const bool striped = packed && workers == 32 && p.b > 0 && p.b <= 256 &&
+                         p.scale_pitch == (p.b + 15) / 16 * 16;
+    const unsigned lane = get_sub_block_id(args);
+    if (striped) output::decode_scales(p, worker, lane);
+    else if (packed) output::transpose_scales<16>(p, worker, workers, lane);
+    else output::transpose_scales<32>(p, worker, workers, lane);
+    output::pad(p, worker, workers, lane, striped);
     pipe_barrier(PIPE_ALL);
 #endif
     set_ctrl(saved_ctrl);

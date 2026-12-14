@@ -97,7 +97,7 @@ def decode_c1a_reindex(
     projected_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH], dtype=pl.BF16)
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, projected_query,
+        window_slots, window_cache, tokens, projected_query, None, 0,
     )
     pack_projected_index_query(
         projected_query, rope_cos, rope_sin, index_query, index_query_scale, num_tokens,
@@ -213,10 +213,11 @@ def l2_decode_c1a_reindex(
     clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, compact = alloc_sparse_reindex_plan(
         mhc_rows, pool_cap,
     )
+    ready = pl.system.task_invalid()
     prepare_sparse_reindex_plan(
         pool_block_ids, pool_block_counts, compressed_lens, request_ids,
         index_block_table, index_cache,
-        clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, num_tokens,
+        clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, num_tokens, ready,
     )
     if validate_reuse:
         # First pass builds compacted NZ KV using negated query RoPE and head weights so the

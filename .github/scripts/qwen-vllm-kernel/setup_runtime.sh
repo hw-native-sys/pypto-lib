@@ -12,6 +12,10 @@ pypto="$(realpath "$1")"
 vllm="$(realpath "$2")"
 ascend="$(realpath "$3")"
 output="$(realpath "$4")"
+adapter="$(realpath "$(dirname "$0")/patches/vllm-ascend-capture.patch")"
+git -C "$ascend" apply --check "$adapter"
+git -C "$ascend" apply "$adapter"
+sha256sum "$adapter" >> "$output/source-revisions.log"
 export TORCH_DEVICE_BACKEND_AUTOLOAD=0 MAX_JOBS="${MAX_JOBS:-2}"
 export PIP_RETRIES=10 PIP_TIMEOUT=120 PIP_RESUME_RETRIES=10
 

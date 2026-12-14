@@ -1748,9 +1748,10 @@ def score_reindex(
         clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, compact = alloc_sparse_reindex_plan(
             tokens, pool_cap,
         )
+        ready = pl.system.task_invalid()
         prepare_sparse_reindex_plan(
             pool_ids, counts, lengths, ids, table, keys,
-            clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, active,
+            clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, active, ready,
         )
         score_sparse_reindex(
             query, query_scale, weights, keys, scales, table, ids, lengths,
