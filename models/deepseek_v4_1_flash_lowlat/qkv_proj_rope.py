@@ -248,7 +248,7 @@ def _window_postprocess(
             partial_mask = pl.reg.active_mask(4, lanes=64)
             total = pl.reg.reduce_sum(partials, partial_mask, reassoc=True)
             total = pl.reg.broadcast(total, lanes=64, dtype=pl.FP32)
-            variance = pl.reg.adds(pl.reg.muls(total, 1.0 / WINDOW_HEAD_DIM, full), 1.0e-6, full)
+            variance = pl.reg.adds(pl.reg.muls(total, 1.0 / WINDOW_HEAD_DIM, full), EPS, full)
             _variance_written = pl.reg.store(inverse_tiles, row * 64, variance, full)
 
     with pl.reg_scope():
