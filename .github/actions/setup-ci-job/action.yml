@@ -675,6 +675,41 @@ runs:
         fi
       working-directory: ${{ inputs.checkout-path }}
 
+    - name: Prepare A2/A3 RDMA headers for Simpler
+      if: ${{ inputs.runtime-platform == 'a2a3' }}
+      shell: bash
+      run: |
+        # Older explicit PyPTO refs predate the onboard RDMA provider.
+        cd "$PYPTO_SRC/runtime"
+        if [[ ! -f tools/ci/prepare_a2a3_rdma.sh ]]; then
+          exit 0
+        fi
+        bash tools/ci/prepare_a2a3_rdma.sh
+        source build/ci-rdma/env.sh
+
+        # Match PyPTO's rdma-core v44.0 headers without changing runner packages.
+        rdma_dir="$PWD/build/ci-rdma"
+        revision=91392a91eb41affee3bd75dc7d03eb86b4854aea
+        digest=ebe631315f12dd1eaae3c7231107a5d16623a948926c08606ca8d3556b888d64
+        curl --fail --location --retry 3 --max-time 120 \
+          "https://codeload.github.com/linux-rdma/rdma-core/tar.gz/$revision" \
+          -o "$rdma_dir/rdma-core.tar.gz"
+        echo "$digest  $rdma_dir/rdma-core.tar.gz" | sha256sum -c -
+        mkdir -p "$rdma_dir/include"/{infiniband,rdma}
+        tar -xzf "$rdma_dir/rdma-core.tar.gz" -C "$rdma_dir/include/infiniband" --strip-components=2 \
+          "rdma-core-$revision/libibverbs/"{verbs,verbs_api}.h
+        tar -xzf "$rdma_dir/rdma-core.tar.gz" -C "$rdma_dir/include/rdma" --strip-components=3 \
+          "rdma-core-$revision/kernel-headers/rdma/"{ib_user_ioctl_verbs,ib_user_verbs}.h
+        mv "$rdma_dir/include/rdma/ib_user_ioctl_verbs.h" "$rdma_dir/include/infiniband/"
+
+        # The Qwen integration rebuilds Simpler in a second venv later in the job.
+        hcomm_revision="$(git -C "$rdma_dir/hcomm" rev-parse HEAD)"
+        {
+          printf 'PTO_HCCP_INCLUDE_DIR=%s\n' "$PTO_HCCP_INCLUDE_DIR"
+          printf 'CMAKE_INCLUDE_PATH=%s\n' "$rdma_dir/include${CMAKE_INCLUDE_PATH:+:$CMAKE_INCLUDE_PATH}"
+          printf 'SIMPLER_RDMA_ID=%s\n' "$(printf '%s-%s' "$hcomm_revision" "$digest" | sha256sum | cut -c1-12)"
+        } >> "$GITHUB_ENV"
+
     - name: Build and install pypto and simpler
       # Reuses the pypto source synced by the resolve step above (same revision
       # the toolchain pins were read from).
@@ -789,7 +824,13 @@ runs:
             # Purge the retrying target's own build trees (scikit-build-core may
             # use either build/ or _skbuild/), so a half-written configure state
             # can't poison the retry.
-            rm -rf "$target/build" "$target/_skbuild"
+            # ci-rdma holds the exact headers used to key the Simpler wheel.
+            if [[ "$target" == "$PYPTO_SRC/runtime" && -d "$target/build/ci-rdma" ]]; then
+              find "$target/build" -mindepth 1 -maxdepth 1 ! -name ci-rdma -exec rm -rf -- {} +
+            else
+              rm -rf "$target/build"
+            fi
+            rm -rf "$target/_skbuild"
             sleep $((attempt * 10))
           done
         }
@@ -912,6 +953,9 @@ runs:
             cann_id="$cann_id-$(sha256sum "$cann_info" | cut -c1-12)"
           fi
           simpler_rt="$RUNTIME_PLATFORM-$cann_id"
+          if [[ "$RUNTIME_PLATFORM" == a2a3 && -n "${SIMPLER_RDMA_ID:-}" ]]; then
+            simpler_rt="$simpler_rt-rdma$SIMPLER_RDMA_ID"
+          fi
         fi
         if [ -z "$pypto_tree" ] || [ -z "$simpler_tree" ] ||
            [ -z "$toolchain_prefix" ] || [ -z "$build_inputs" ]; then

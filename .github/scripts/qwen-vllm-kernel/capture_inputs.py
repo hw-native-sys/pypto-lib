@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Capture input preparation with bounded pinned sources and device ordering."""
+"""Kernel input preparation with bounded pinned sources and device ordering."""
 
 from contextlib import nullcontext
 import sys
@@ -77,10 +77,13 @@ class CaptureInputs:
         self.borrow_allowed = False
         self.counts = {"prepared": 0, "safe": 0, "gather": 0, "identity": 0, "backpressure": 0}
 
+    def decode_ready(self):
+        return self.runner.record_only_verified
+
     def fixed_decode(self, scheduler):
         runner = self.runner
         batch = runner.input_batch
-        return (runner.record_only_verified and batch.num_reqs == 16
+        return (self.decode_ready() and batch.num_reqs == 16
                 and scheduler.total_num_scheduled_tokens == 16
                 and not scheduler.scheduled_new_reqs
                 and not scheduler.scheduled_spec_decode_tokens
@@ -184,7 +187,7 @@ class CaptureInputs:
         runner = self.runner
         metadata = runner.input_batch.sampling_metadata
         safe = (self.slot is not None and self.borrow_allowed
-                and runner.record_only_verified and not runner.with_prefill
+                and self.decode_ready() and not runner.with_prefill
                 and self.proof.matches(indices, 16, self.slot.sequence)
                 and hidden is not None and hidden.dtype == torch.float32
                 and hidden.shape == output.shape and hidden.stride() == output.stride()
@@ -195,7 +198,7 @@ class CaptureInputs:
 
     def finish(self):
         if self.slot is not None and self.slot.leased:
-            raise RuntimeError("prepared capture inputs were never staged")
+            raise RuntimeError("prepared kernel inputs were never staged")
         self.slot = None
         # Staging completes before replay, not after logits production.
         self.logits_ready.record(self.main)
@@ -214,7 +217,14 @@ class CaptureInputs:
             self.consumer_stream = copy_stream
         else:
             self.consumer_stream = torch.npu.current_stream(self.runner.device)
-        self.consumer_done.record(self.consumer_stream)
+        try:
+            self.consumer_done.record(self.consumer_stream)
+        except BaseException as primary:
+            try:
+                self.abort()
+            except BaseException as cleanup:
+                raise primary from cleanup
+            raise
         self.consumer_recorded = True
 
     def abort(self):
@@ -232,13 +242,20 @@ class CaptureInputs:
         self.ring.drain()
         self.slot = None
         self.logits_recorded = False
+        self.consumer_recorded = False
         self.proof.clear()
 
     def reset(self):
         self.abort()
         self.generation += 1
-        self.consumer_recorded = False
 
     def close(self):
         self.abort()
         self.ring.close()
+
+
+class EagerInputs(CaptureInputs):
+    def decode_ready(self):
+        # First decode constructs the kernel on MAIN without a staging lease.
+        kernel = self.runner.model.kernel
+        return kernel is not None and not kernel.closed
