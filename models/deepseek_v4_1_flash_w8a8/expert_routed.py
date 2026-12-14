@@ -1121,6 +1121,24 @@ def _group_activation(
 
 
 @pl.jit.inline(auto_scope=False)
+def _decode_group_range(plan: pl.Tensor, local_experts: pl.constexpr, wave: pl.constexpr):
+    max_groups = local_experts * GROUPS_PER_EXPERT
+    groups = pl.cast(pl.read(plan, [max_groups, 0]), pl.INDEX)
+    if TP_SIZE == 1 or TP_SIZE == 2:
+        half = (groups + 1) // 2
+        first = half * wave
+        if wave == 0:
+            last = half
+        else:
+            last = groups
+    else:
+        first = 0
+        last = groups
+    return first, last
+
+
+@pl.jit.inline(auto_scope=False)
+>>>>>>> bd98d4a9 (Perf: enable grouped return overlap for TP2)
 def _down_nz(
     payload: pl.Tensor,
     scale: pl.Tensor,
@@ -1236,21 +1254,16 @@ def grouped_decode_experts(
     activated = _group_activation(
         source_scale, route_weight, s1, s3, plan, w13, payload, scale, projected, local_experts=local_experts,
     )
-    down = _down(payload, scale, w2, s2, plan, output, activated, local_experts=local_experts)
-    workers = pl.min(max_groups, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="routed_grouped_return", deps=[down]) as returned:
-        worker = pl.tile.get_block_idx()
-        groups = pl.cast(pl.read(plan, [max_groups, 0]), pl.INDEX)
-        for group in pl.range(worker, groups, workers):
-            start = pl.cast(pl.read(plan, [group, 1]), pl.INDEX)
-            live = pl.cast(pl.read(plan, [group, 2]), pl.INDEX)
-            for row in pl.range(live):
-                address = pl.cast(pl.read(recv_route, [0, start + row]), pl.INDEX)
-                pld.tensor.put(
-                    dst=routed_output, peer=address // routes_per_source, src=output,
-                    dst_offsets=[address % routes_per_source, 0],
-                    src_offsets=[group * GROUP_ROW_TILE + row, 0], shape=[1, D],
-                )
+    down = _down(payload, scale, w2, s2, plan, output, activated, 0, local_experts=local_experts)
+    returned = _return_decode_groups(plan, output, recv_route, routed_output, down, routes_per_source, local_experts, 0)
+    if TP_SIZE == 1 or TP_SIZE == 2:
+        # Both waves own distinct group ranges and route slots. Combine waits for
+        # both returns, while the first return can overlap the second W2.
+        down_tail = _down(payload, scale, w2, s2, plan, output, activated, 1, local_experts=local_experts)
+        returned_tail = _return_decode_groups(
+            plan, output, recv_route, routed_output, down_tail, routes_per_source, local_experts, 1,
+        )
+        returned = pl.system.task_dummy(deps=[returned, returned_tail])
     return returned
 
 
