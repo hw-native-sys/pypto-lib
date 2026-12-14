@@ -56,8 +56,11 @@ from .decode_attn_tp import (
     decode_swa,
 )
 from .engram import (
+    ENGRAM_BUFFER_DTYPE,
     ENGRAM_K,
     ENGRAM_LOOKUPS_DYN,
+    ENGRAM_PAYLOAD_ROWS,
+    ENGRAM_SCALE_ROWS,
     ENGRAM_SHARD_ROWS,
     ENGRAM_WINDOW_ROWS,
     KV_OUT_LOCAL,
@@ -126,8 +129,9 @@ def capture_dspark_target_hidden(
 def decode_encoder(
     attn_collapsed: pl.Tensor, attn_sq: pl.Tensor,
     engram_ids: pl.Tensor[[2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_scales: pld.DistributedTensor[[ENGRAM_SCALE_ROWS, 8], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[ENGRAM_PAYLOAD_ROWS, 256], ENGRAM_BUFFER_DTYPE],
+    engram_sidecar_state: pl.Tensor,
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT_LOCAL], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -263,7 +267,7 @@ def decode_encoder(
                     engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
                     engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
                     x_hc, x_hc, engram_kv_window, engram_signal, rank,
-                    previous_engram_gate, previous_mesh_done, mask_zero_rows=False,
+                    previous_engram_gate, previous_mesh_done, mask_zero_rows=False, sidecar_state=engram_sidecar_state,
                 )
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -680,8 +684,9 @@ def decode_decoder(
 @pl.jit.inline(auto_scope=False)
 def decode_fwd(
     engram_ids: pl.Tensor[[2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_scales: pld.DistributedTensor[[ENGRAM_SCALE_ROWS, 8], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[ENGRAM_PAYLOAD_ROWS, 256], ENGRAM_BUFFER_DTYPE],
+    engram_sidecar_state: pl.Tensor,
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT_LOCAL], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -764,7 +769,7 @@ def decode_fwd(
     attn_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
     encoder_hidden, encoder_pre_mix, token_cos, token_sin = decode_encoder(
         attn_collapsed, attn_sq,
-        engram_ids, engram_scales, engram_payload,
+        engram_ids, engram_scales, engram_payload, engram_sidecar_state,
         engram_wkv, engram_wkv_scale, engram_weight, engram_kv_window, engram_signal,
         x_hc, pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base,

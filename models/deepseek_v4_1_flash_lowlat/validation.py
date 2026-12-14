@@ -59,11 +59,14 @@ def exact_fp8_bytes(actual, expected, **kwargs):
     return mismatches == 0, f"{mismatches} packed bytes differ"
 
 
-def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_sources=None):
+def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_sources=None, prefetch=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("--tp", choices=(2, 4, 8), type=int, default=TP_SIZE)
     parser.add_argument("-d", "--device", default=",".join(map(str, range(TP_SIZE))))
+    if prefetch is not None:
+        parser.add_argument("--engram-prefetch", action="store_true")
+        parser.add_argument("--enable-chip-swimlane", type=int, default=0, choices=range(5))
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
     args = parser.parse_args()
@@ -72,6 +75,15 @@ def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_so
         parser.error(f"expected {TP_SIZE} distinct non-negative device IDs")
     config = dict(backend_type="a5", execution_mode=False, distributed_config=DistributedConfig(device_ids=devices))
     torch.manual_seed(71)
+    if prefetch is not None and args.engram_prefetch:
+        config["enable_chip_swimlane"] = args.enable_chip_swimlane
+        return run_prefetched_fixture(
+            entry, specs(), golden, config=config, compile_only=args.compile_only, runtime_dir=args.runtime_dir,
+            engram_tables=prefetch, shard_rows=1, ids_name="ids", window_name="table_buf",
+            rtol=rtol, atol=atol, compare_fn=compare_fn,
+        )
+    if prefetch is not None:
+        config["enable_chip_swimlane"] = args.enable_chip_swimlane
     result = run(
         fn=entry,
         specs=specs(),
@@ -331,3 +343,215 @@ def test_window_publish_bytes():
     torch.testing.assert_close(row[:width], payload)
     torch.testing.assert_close(row[width:], scales)
     assert (cache[0, :-1] == 165).all()
+
+
+def run_prefetched_fixture(
+    entry,
+    specs,
+    golden,
+    *,
+    config,
+    compile_only,
+    runtime_dir,
+    engram_tables,
+    shard_rows,
+    ids_name,
+    window_name,
+    rtol=0,
+    atol=0,
+    compare_fn=None,
+    return_tensors=False,
+):
+    """Run the same resident fixture with the model's mapped Host service."""
+    from contextlib import contextmanager
+    from pathlib import Path
+
+    from pypto.ir import DistributedCompiledProgram
+    from pypto.runtime._prebuilt import BINARY_MANIFEST, BuildKind, load_prebuilt
+
+    from golden.runner import (
+        RunResult,
+        _compute_golden,
+        _prepare_inputs,
+        _run_l3_resident,
+        _validate_compiled_spec_abi,
+        normalize_config,
+    )
+
+    from .engram_sidecar import EngramSidecar, open_engram_tables
+
+    if runtime_dir is None or compile_only:
+        build = run(
+            fn=entry,
+            specs=specs,
+            golden_fn=None,
+            config=config,
+            compile_only=True,
+            a5_default_runtime="host_build_graph",
+        )
+        if compile_only or not build.passed:
+            return build
+        runtime_dir = build.work_dir
+
+    cfg = normalize_config(config)
+    ids_index = entry.param_names.index(ids_name)
+
+    class PrefetchWorker:
+        def __init__(self, worker, service):
+            self.worker = worker
+            self.service = service
+
+        def __getattr__(self, name):
+            return getattr(self.worker, name)
+
+        def __call__(self, *args, config=None):
+            ids = args[ids_index]
+            if ids.ndim == 2:
+                ids = ids.unsqueeze(0).expand(len(engram_tables[0]), -1, -1)
+            self.service.run(self.worker, compiled, *args, ids=ids, config=config)
+
+    class PrefetchProgram(DistributedCompiledProgram):
+        @contextmanager
+        def prepare(self, *args, **kwargs):
+            with (
+                open_engram_tables(*engram_tables, shard_rows) as tables,
+                super().prepare(*args, **kwargs) as worker,
+                EngramSidecar(tables).bind(worker, self, window_name) as service,
+            ):
+                yield PrefetchWorker(worker, service)
+
+    artifact = Path(runtime_dir)
+    compiled = PrefetchProgram.from_dir(artifact, distributed_config=cfg.distributed_config)
+    if (artifact / BINARY_MANIFEST).is_file():
+
+        class PrebuiltFixture:
+            directory = run_directory = artifact.resolve()
+
+            @staticmethod
+            def load():
+                return load_prebuilt(artifact, cfg.platform, BuildKind.DISTRIBUTED)
+
+        compiled._artifact_runtime = PrebuiltFixture()
+    _validate_compiled_spec_abi(compiled, specs)
+    tensors, scalars = _prepare_inputs(specs, specs, [], None, artifact, save_data=False)
+    expected = None
+    if golden is not None:
+        expected = _compute_golden(specs, specs, scalars, tensors, artifact, None, golden, save_data=False)
+    bench = _run_l3_resident(
+        compiled,
+        specs,
+        tensors,
+        scalars,
+        cfg,
+        expected,
+        rtol,
+        atol,
+        compare_fn or {},
+        persistent=True,
+        reset_persistent_windows=False,
+        readback_outputs=return_tensors,
+    )
+    print("[RUN] PASS", flush=True)
+    return RunResult(passed=True, work_dir=artifact, bench=bench, tensors=tensors if return_tensors else None)
+
+
+def test_sidecar_gather_matches_torch():
+    import numpy as np
+
+    from .engram_sidecar import HEAD_DIM, gather_engram_rows, open_engram_tables
+
+    generator = torch.Generator().manual_seed(46)
+    payload = torch.randint(0, 255, (3, 10, HEAD_DIM), generator=generator, dtype=torch.uint8)
+    payload[payload == 127] = 1
+    scales = torch.randint(0, 255, (3, 10, HEAD_DIM // 32), generator=generator, dtype=torch.uint8)
+    codes = torch.arange(0, 255, dtype=torch.int32)
+    factors = torch.ldexp(torch.ones(255), codes - 127)
+    factors[0] = 2.0**-127
+    ids = torch.tensor([12, -1, 4, 10, 0, 5, 12, 9, -3, 1])
+    output = np.empty((ids.numel(), HEAD_DIM), dtype=np.uint16)
+    with open_engram_tables(payload, scales, 5) as tables:
+        for bank in range(2):
+            gather_engram_rows(ids.numpy(), bank, tables, output)
+            index = ids.clamp(min=0)
+            owner, row = index // 5, index % 5 + bank * 5
+            fp8 = payload[owner, row].view(torch.float8_e4m3fn).float()
+            scale = factors[scales[owner, row].long()].repeat_interleave(32, dim=-1)
+            expected = (fp8 * scale).bfloat16()
+            expected[ids < 0] = 0
+            assert torch.equal(torch.from_numpy(output), expected.view(torch.uint16))
+
+
+def test_sidecar_consecutive_epochs_and_failures():
+    from ctypes import addressof, c_char
+    from mmap import mmap
+    from types import SimpleNamespace
+
+    import numpy as np
+    import pytest
+
+    from .engram_sidecar import (
+        CONTROL_ROWS,
+        HEAD_DIM,
+        LOOKUP_ROWS,
+        WINDOW_ROWS,
+        EngramSidecar,
+        open_engram_tables,
+    )
+
+    native = pytest.importorskip("simpler.sidecar")
+    from _task_interface import _SidecarCpuDevice
+
+    payload = (
+        torch.tensor([1, 2, 4, 8], dtype=torch.float8_e4m3fn)
+        .view(torch.uint8)
+        .reshape(1, 4, 1)
+        .expand(1, 4, HEAD_DIM)
+        .contiguous()
+    )
+    scales = torch.full((1, 4, HEAD_DIM // 32), 127, dtype=torch.uint8)
+    with open_engram_tables(payload, scales, 2) as tables, mmap(-1, WINDOW_ROWS * HEAD_DIM * 2) as region:
+        service = EngramSidecar(tables)
+        state = {"entry_fn": None}
+        key = object()
+        worker = SimpleNamespace(_states={key: state})
+        with service.bind(worker, key, "test"):
+            service.mappings = [(SimpleNamespace(buf=region), 0)]
+            rows = np.ndarray(
+                (2, LOOKUP_ROWS, HEAD_DIM), dtype=np.uint16, buffer=region, offset=CONTROL_ROWS * HEAD_DIM * 2
+            )
+            old_epoch = None
+            for step in range(4):
+                service.ids = np.full((1, 2, LOOKUP_ROWS), step % 2, dtype=np.int32)
+                service._arm()
+                ring, _ = service.pending[0]
+                assert ring.epoch != old_epoch
+                old_epoch = ring.epoch
+                device = _SidecarCpuDevice(addressof(c_char.from_buffer(region)))
+                assert device.sidecar_open() == native.SidecarResult.READY
+                tickets = []
+                for bank in range(2):
+                    result, ticket = device.sidecar_submit(bank, b"")
+                    assert result == native.SidecarResult.READY
+                    tickets.append(ticket)
+                assert device.sidecar_submit(0, b"")[0] == native.SidecarResult.BUSY
+                for bank, ticket in enumerate(tickets):
+                    assert device.sidecar_wait(ticket, 0, 100_000_000)[0] == native.SidecarResult.READY
+                    want = (
+                        torch.tensor(float(2 ** (2 * bank + step % 2))).bfloat16().view(torch.uint16).item()
+                    )
+                    assert (rows[bank] == want).all()
+                    assert device.sidecar_consume(ticket) == native.SidecarResult.READY
+                service._retire(check=True)
+
+            service._arm()
+            with pytest.raises(TimeoutError, match="both Engram sidecar replies"):
+                service._retire(check=True)
+            service.ids.fill(2)
+            service._arm()
+            ring, future = service.pending[0]
+            with pytest.raises(ValueError, match="exceeds the table size"):
+                future.result()
+            device = _SidecarCpuDevice(addressof(c_char.from_buffer(region)))
+            assert device.sidecar_open() == native.SidecarResult.CANCELLED
+            with pytest.raises(ValueError, match="exceeds the table size"):
+                service._retire(check=True)

@@ -77,17 +77,23 @@ from .decode_metadata import (
 from .decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
 from .dspark_drafter import MAIN_IN, dspark_drafter
 from .engram import (
+    ENGRAM_BUFFER_DTYPE,
     ENGRAM_K,
     ENGRAM_LOOKUPS_DYN,
-    ENGRAM_ROWS,
-    ENGRAM_SHARD_ROWS,
     ENGRAM_PAYLOAD_INIT,
+    ENGRAM_PAYLOAD_ROWS,
+    ENGRAM_PREFETCH,
+    ENGRAM_ROWS,
     ENGRAM_SCALE_INIT,
+    ENGRAM_SCALE_ROWS,
+    ENGRAM_SCALE_STORAGE,
+    ENGRAM_SHARD_ROWS,
     ENGRAM_STORAGE,
     ENGRAM_WINDOW_ROWS,
     KV_OUT_LOCAL,
     N_HASH_COLS,
     build_random_engram_ids,
+    submit_engram_prefetch,
 )
 from .hc import hc_head_norm, hc_head_norm_store
 from .lm_head import SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals, lm_head
@@ -136,8 +142,8 @@ def decode_fwd_rank(
     target_c2a_table: pl.Tensor[[DECODE_BATCH, FWD_C2A_TABLE_DYN], pl.INT32],
     target_c1a_table: pl.Tensor[[DECODE_BATCH, FWD_C1A_TABLE_DYN], pl.INT32],
     engram_ids: pl.Tensor[[2 * PADDED_ROWS * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_scales: pld.DistributedTensor[[ENGRAM_SCALE_ROWS, 8], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[ENGRAM_PAYLOAD_ROWS, 256], ENGRAM_BUFFER_DTYPE],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT_LOCAL], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -321,6 +327,10 @@ def decode_fwd_rank(
     draft_ids.bind_dynamic(0, B_DYN)
     confidences.bind_dynamic(0, B_DYN)
     sample_row_indices = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
+    if ENGRAM_PREFETCH:
+        engram_sidecar_state = submit_engram_prefetch(engram_payload)
+    else:
+        engram_sidecar_state = engram_ids
     decode_prepare(
         slot_ids, generations, state_tokens, state_meta,
         active_widths, target_embedding_weight,
@@ -331,7 +341,7 @@ def decode_fwd_rank(
     )
     # Device metadata masks unused verification rows in this fixed-capacity graph.
     decode_fwd(
-        engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
+        engram_ids, engram_scales, engram_payload, engram_sidecar_state, engram_wkv, engram_wkv_scale, engram_weight,
         engram_kv_window, engram_signal,
         local_x_hc, local_pre_mix, local_target_hidden_padded, hc_attn_fn,
         hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a,
@@ -608,10 +618,10 @@ def decode_fwd_lowlat(
     draft_ids.bind_dynamic(1, B_DYN)
     confidences.bind_dynamic(1, B_DYN)
     engram_scale_buffer = pld.alloc_window_buffer(
-        [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8, memory_source=ENGRAM_STORAGE, init=ENGRAM_SCALE_INIT,
+        [ENGRAM_SCALE_ROWS, 8], dtype=pl.UINT8, memory_source=ENGRAM_SCALE_STORAGE, init=ENGRAM_SCALE_INIT,
     )
     engram_payload_buffer = pld.alloc_window_buffer(
-        [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8,
+        [ENGRAM_PAYLOAD_ROWS, 256], dtype=ENGRAM_BUFFER_DTYPE,
         memory_source=ENGRAM_STORAGE, init=ENGRAM_PAYLOAD_INIT,
     )
     engram_kv_buf = pld.alloc_window_buffer([ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
@@ -623,9 +633,9 @@ def decode_fwd_lowlat(
     markov_logits_window_buf = pld.alloc_window_buffer([LOGIT_ROWS, VOCAB], dtype=pl.BF16)
     markov_logits_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        engram_scales = pld.window(engram_scale_buffer, [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8)
+        engram_scales = pld.window(engram_scale_buffer, [ENGRAM_SCALE_ROWS, 8], dtype=pl.UINT8)
         engram_payload = pld.window(
-            engram_payload_buffer, [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8,
+            engram_payload_buffer, [ENGRAM_PAYLOAD_ROWS, 256], dtype=ENGRAM_BUFFER_DTYPE,
         )
         engram_kv_window = pld.window(engram_kv_buf, [ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
         engram_signal = pld.window(engram_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
@@ -898,6 +908,7 @@ if __name__ == "__main__":
     parser.add_argument("--draft-weight-bank-size", type=int, choices=(1, DSPARK_DRAFT_LAYERS), default=DRAFT_WEIGHT_BANK_SIZE)
     parser.add_argument("-d", "--device", default=",".join(map(str, range(TP_SIZE))))
     parser.add_argument("--engram-storage", "--engram-lookup", choices=("host", "device"), default="host")
+    parser.add_argument("--engram-prefetch", action="store_true", help="use the A5 Host sidecar ring")
     parser.add_argument("--engram-table-rows", type=int, default=ENGRAM_ROWS)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
@@ -924,21 +935,33 @@ if __name__ == "__main__":
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
     specs = build_tensor_specs(start_pos=args.start_pos, decode_steps=decode_steps)
     verify_outputs = not args.compile_only and not _bench_enabled()
-    with zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources:
-        result = run(
-            a5_default_runtime="host_build_graph",
-            fn=decode_fwd_lowlat,
-            specs=specs,
-            golden_fn=None,
-            return_tensors=verify_outputs,
-            config=config,
-            compile_only=args.compile_only,
-            runtime_dir=args.runtime_dir,
-            window_sources=sources,
-            window_memory_source=ENGRAM_STORAGE,
-            persistent=True,
-            reset_persistent_windows=False,
-        )
+    if ENGRAM_PREFETCH:
+        from .validation import run_prefetched_fixture
+
+        with zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources:
+            tables = (sources["engram_payload"], sources["engram_scale"]) if sources else None
+            result = run_prefetched_fixture(
+                decode_fwd_lowlat, specs, None, config=config, compile_only=args.compile_only,
+                runtime_dir=args.runtime_dir, engram_tables=tables,
+                shard_rows=ENGRAM_SHARD_ROWS, ids_name="engram_ids", window_name="engram_payload_buffer",
+                return_tensors=verify_outputs,
+            )
+    else:
+        with zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources:
+            result = run(
+                a5_default_runtime="host_build_graph",
+                fn=decode_fwd_lowlat,
+                specs=specs,
+                golden_fn=None,
+                return_tensors=verify_outputs,
+                config=config,
+                compile_only=args.compile_only,
+                runtime_dir=args.runtime_dir,
+                window_sources=sources,
+                window_memory_source=ENGRAM_STORAGE,
+                persistent=True,
+                reset_persistent_windows=False,
+            )
     if not result.passed:
         raise SystemExit(result.error or 1)
     if verify_outputs:
