@@ -937,6 +937,9 @@ def _qkv_cube(
                     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
         for slot in pl.unroll(2):
             pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
+        # Release the reused L1 B-scale slot after the last MTE1 read.
+        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 7, core_type=pl.KernelType.AIC)
+        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 7, core_type=pl.KernelType.AIC)
     # Wait for the final output store before this cube returns.
     pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
     pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
@@ -1023,6 +1026,9 @@ def _qkv_vector(
                 weight0, weight1, weight2, weight3, weights,
                 up_full_width + block * up_tail_n, step * FIRST_K, subblock, bank, up_tail_rows, True, query_width,
             )
+    # Consume both outstanding Up weight-free events before the MIX task exits.
+    for bank in pl.unroll(UP_BANKS):
+        pl.system.wait_intra_block(pl.cast(bank + 16 * subblock, pl.INT32), pipe=pl.PipeType.MTE3)
     return cache, qb_payload, qb_scale
 
 
