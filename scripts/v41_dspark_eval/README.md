@@ -125,7 +125,7 @@ source requests per card. Direct chat uses a separate short snapshot.
 |---|---|---|---|---:|---|---:|
 | Accuracy and direct chat | Native EP8 | Real | Off | 1 | Natural | 8 |
 | Performance (opt-in) | Native EP8 | Real | On | 8 | 3.5 per request per step | 1 |
-| Performance (default) | Equivalent EP64 | Forced balanced | Off | 1 | 3.5 per request per step | 1 |
+| Performance (default) | Equivalent EP64 | Forced balanced | On (static) | 1 | 3.5 per request per step | 1 |
 
 The default `perf.ep_mode` is `[64]`. For `prepare`, `perf` and `run`, use
 `--ep-mode 8` for native performance only or `--ep-mode 8,64` for both.
@@ -143,9 +143,14 @@ modes. CLI flags `--routing-mode real|balanced` and `--eplb` or
 {
   "ep_mode": [64],
   "routing_mode": {"8": "real", "64": "balanced"},
-  "eplb": {"8": true, "64": false}
+  "eplb": {"8": true, "64": true}
 }
 ```
+
+To use the default layout with a config that explicitly disables EPLB for
+EP64, pass `--ep-mode 64 --eplb --routing-mode balanced` to both `prepare`
+and `perf` (or `run`). Rebuild the performance programs and use a fresh
+performance output directory. The accuracy snapshot can be reused.
 
 Forced balancing retains the Gate scores and weights and replaces the
 dispatch IDs to spread routes across the eight ranks. Individual experts
@@ -194,14 +199,17 @@ global counts. Filenames continue to use the global count, for example
 
 For accuracy, native EP8 places 48 target and 16 draft experts on each rank.
 For performance, native EP8 uses all 384 target and 128 draft experts.
-Equivalent EP64 uses 48 target and 16 draft logical experts across the eight
-physical cards, six target and two draft experts per card. When selected,
-native EP8 performance adds one replica slot per bank per card (49/17)
-with EPLB enabled. Communication stays within the eight physical devices.
-Throughput is reported per physical card. Use `--no-eplb` for an explicit comparison
-and `--eplb` to enable it. These flags affect only performance. Accuracy always
-uses EP8 with EPLB disabled. Explicit `--ep-mode` and `--batches` overrides
-allow additional diagnostic cases outside the standard sweep.
+With EPLB enabled, native EP8 performance adds one replica slot per bank
+per card (49 target and 17 draft slots).
+
+Equivalent EP64 keeps 48 target and 16 draft logical experts across eight
+physical cards. The default matches the DeepInfer Ascend 950 decode trace:
+each card holds **7 target and 3 draft slots**, including one replica in
+each bank (56 and 24 physical slots in total). EPLB supplies fixed replica
+tables. Balanced routing distributes requests across the physical slots
+without periodically moving experts. Use `--no-eplb` for the previous
+6/2 layout. Both profiles communicate only within the eight physical
+cards and report throughput per physical card.
 
 ### Full checkpoint Engram
 

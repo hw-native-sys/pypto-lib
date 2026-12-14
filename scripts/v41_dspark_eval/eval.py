@@ -15,7 +15,7 @@ Subcommands:
   prepare      Offline CPU prep: prepack real weights + compile & L2-prebuild A5 artifacts.
   dump         Run pypto-serving to dump a real mid-inference 6-pool KV cache + reference trace.
   accuracy     Check standalone pypto-lib continuation (EP8, EPLB OFF, real weights).
-  perf         Benchmark standalone pypto-lib 128K decode (default equivalent EP64, balanced routing, EPLB OFF).
+  perf         Benchmark standalone pypto-lib 128K decode (default equivalent EP64, balanced routing, static EPLB).
   report       Generate a unified timestamped Markdown + JSON + CSV report from existing result artifacts.
   run          End-to-end orchestration (doctor -> prepare -> optional dump -> accuracy -> perf -> report).
 """
@@ -138,6 +138,7 @@ from scripts.v41_dspark_eval.versions import (
 )
 
 REPORT_SCHEMA_VERSION = "v41_dspark_eval_report/v2"
+DEFAULT_PERF_EPLB = True
 EP8_SOURCE_REQUESTS = 8
 EP8_PROMPTS = Path(__file__).with_name("ep8_prompts.txt")
 
@@ -292,7 +293,7 @@ def default_config_template(
         },
         "perf": {
             "ep_mode": list(DEFAULT_PERF_EPS),
-            "eplb": {"8": True, "64": False},
+            "eplb": {"8": DEFAULT_PERF_EPLB, "64": DEFAULT_PERF_EPLB},
             "routing_mode": {"8": "real", "64": "balanced"},
             "ep8_prompts_file": None,
             "per_rank_batches": list(DEFAULT_PER_RANK_BATCHES),
@@ -413,7 +414,7 @@ def _perf_cases(args: argparse.Namespace, perf: dict[str, Any]) -> list[EvalCase
 
     cases = []
     for mode in modes:
-        eplb = per_ep("eplb", mode, mode != 64)
+        eplb = per_ep("eplb", mode, DEFAULT_PERF_EPLB)
         routing = per_ep("routing_mode", mode, "balanced" if mode == 64 else "real")
         if not isinstance(eplb, bool):
             raise ValueError("Expected a boolean EPLB setting for each EP mode")
@@ -1377,7 +1378,7 @@ def run_single_batch_perf(
 ) -> dict[str, Any]:
     """Execute one complete benchmark case for a single global DP8 batch size on 8x A5."""
     if eplb is None:
-        eplb = ep_mode != 64
+        eplb = DEFAULT_PERF_EPLB
     if routing_mode is None:
         routing_mode = "balanced" if ep_mode == 64 else "real"
     _check_perf_acceptance(accept_control, target_accept_rate)
@@ -3017,7 +3018,10 @@ def run_cpu_self_tests(*, model_dir: Path, workdir: Path, serving_dir: Path | No
     ]
     LOG.detail("SELFTEST", t(f"逐项检查 {len(cases)} 种入口与形状组合", f"Checking {len(cases)} entry and shape combinations"))
     for case_no, (ep_mode, eplb, acc, gb, expected_entry, t_log, t_loc, d_log, d_loc) in enumerate(cases, 1):
-        cfg = EvalCaseConfig(ep_mode=ep_mode, eplb=eplb, global_batch=gb, accept_control=acc)
+        cfg = EvalCaseConfig(
+            ep_mode=ep_mode, eplb=eplb, global_batch=gb, accept_control=acc,
+            routing_mode="balanced" if ep_mode == 64 and acc else "real",
+        )
         code = (
             "import sys, json; "
             f"sys.argv = {cfg.build_model_argv()!r}; "
@@ -3070,15 +3074,20 @@ def run_cpu_self_tests(*, model_dir: Path, workdir: Path, serving_dir: Path | No
             ps = int(mapped_real[row, lane].item())
             assert int(p2l[2, ps // 7, ps % 7].item()) == int(logical_ids[row, lane].item())
 
-    counts = torch.zeros(56, dtype=torch.int64)
-    for rank in range(8):
-        mapped_bal = golden_eplb_map_routes(
-            logical_ids, l2p, rc, num_tokens=64, rank=rank, layer_id=2,
-            n_logical=48, n_ranks=8, local_experts=7, bank_layers=4, balanced=True,
-        )
-        for ps in mapped_bal.reshape(-1).tolist():
-            counts[ps] += 1
-    assert counts.min().item() > 0 and (counts.max().item() - counts.min().item()) <= 1
+    # B16 stresses both banks: 64 target rows and 48 draft rows per rank.
+    for logical, slots, topk, width in ((48, 7, 6, DECODE_SEQ), (16, 3, 3, DSPARK_SPEC_TOKENS)):
+        num_tokens = 16 * width
+        l2p, rc, _ = build_eplb_placement(logical, WORLD_SIZE, slots, max_replicas=8, bank_layers=4)
+        ids = torch.arange(num_tokens * topk, dtype=torch.int32).reshape(num_tokens, topk) % logical
+        counts = torch.zeros(WORLD_SIZE * slots, dtype=torch.int64)
+        for rank in range(WORLD_SIZE):
+            mapped = golden_eplb_map_routes(
+                ids, l2p, rc, num_tokens=num_tokens, rank=rank, layer_id=2,
+                n_logical=logical, n_ranks=WORLD_SIZE, local_experts=slots, bank_layers=4, balanced=True,
+            )
+            counts += torch.bincount(mapped.flatten(), minlength=counts.numel())
+        assert counts.min().item() > 0 and (counts.max().item() - counts.min().item()) <= 1
+        assert (counts.view(WORLD_SIZE, slots).sum(1) == num_tokens * topk).all()
     LOG.info("SELFTEST", LOG.text("[通过 3/15] EPLB 专家分配与路由", "[PASS 3/15] EPLB placement & real/balanced routing invariants (56/24 physical slots)"))
 
     # 4) Exact acceptance across the six per-card workloads.
@@ -3368,6 +3377,7 @@ l3_sample_decode._pypto_distributed_entry = True
         with check.assertRaisesRegex(ValueError, "hash identities"):
             generate_timestamped_report(tmp, provenance=prov, accuracy_result=dict(mock_acc, engram_hash_identity="A"),
                                         perf_results=[dict(mock_perf[0], engram_hash_identity="B")])
+        # Retain an EPLB-off EP64 fixture for historical replay and mixed-profile checks.
         matrix = [dict(mock_perf[0], ep_mode=ep, global_batch=batch * WORLD_SIZE, per_rank_batch=batch,
                        compiled_per_rank_batch=batch, per_rank_verify_rows=batch * DECODE_SEQ,
                        measured_active_width=4, mtp_pool_rows_per_rank=max(65, batch + 1) * 3,
@@ -3529,7 +3539,13 @@ def _test_evaluation_pipeline() -> None:
     with check.assertRaisesRegex(ValueError, "global_batches"):
         _perf_cases(parser.parse_args(["perf"]), {"global_batches": [8]})
     assert DSPARK_SPEC_TOKENS == 3 and DECODE_SEQ == 4
-    assert all(not c.eplb for c in _perf_cases(parser.parse_args(["perf", "--no-eplb"]), {}))
+    no_replicas = _perf_cases(parser.parse_args(["perf", "--no-eplb"]), {})
+    assert no_replicas == [replace(c, eplb=False) for c in defaults]
+    for case, legacy in zip(defaults, no_replicas, strict=True):
+        topo = case.expert_topology
+        assert (topo.target_logical_experts, topo.draft_logical_experts) == (48, 16)
+        assert (topo.target_local_physical_slots, topo.draft_local_physical_slots) == (7, 3)
+        assert case.artifact_case_key != legacy.artifact_case_key
     explicit = parser.parse_args(["perf", "--routing-mode", "real", "--eplb"])
     assert all(c.eplb and c.routing_mode == "real" for c in _perf_cases(explicit, {}))
     assert _perf_cases(parser.parse_args(["perf"]), {"routing_mode": "real", "eplb": True}) == _perf_cases(explicit, {})
@@ -3551,10 +3567,9 @@ def _test_evaluation_pipeline() -> None:
         assert argv[argv.index("--engram-parallel-size") + 1] == "8"
         assert argv[argv.index("--engram-table-rows") + 1] == str(ENGRAM_TABLE_ROWS)
         assert case.accept_control
-        assert case.eplb == (case.ep_mode == 8)
+        assert case.eplb and "--eplb" in argv and "--no-eplb" not in argv
         assert case.routing_mode == ("real" if case.ep_mode == 8 else "balanced")
         assert ("--balanced-routing" in argv) == (case.ep_mode == 64)
-        assert ("--no-eplb" in argv) == (case.ep_mode == 64)
         schedule = _accept_schedule(3, 10, case.per_rank_batch, DEFAULT_TARGET_ACCEPT_RATE)
         assert torch.equal(schedule[3:], _accept_schedule(0, 10, case.per_rank_batch, DEFAULT_TARGET_ACCEPT_RATE))
         assert bool((schedule.double().mean(dim=(1, 2)) == 3.5).all())
@@ -3640,6 +3655,10 @@ def _test_evaluation_pipeline() -> None:
         for stage in ("prepare", "perf", "run"):
             args = parser.parse_args([stage])
             assert _perf_cases(args, {}) == _perf_cases(args, cfg["perf"]) == defaults
+            previous = dict(cfg["perf"], eplb={"8": True, "64": False})
+            assert _perf_cases(args, previous) == no_replicas
+            assert _perf_cases(parser.parse_args([stage, "--eplb"]), previous) == defaults
+            assert _perf_cases(parser.parse_args([stage, "--no-eplb"]), cfg["perf"]) == no_replicas
             assert _perf_cases(args, dict(cfg["perf"], ep_mode=[8, 64])) == cases
             assert _perf_cases(parser.parse_args([stage, "--ep-mode", "8,64"]), cfg["perf"]) == cases
             native_only = _perf_cases(parser.parse_args([stage, "--ep-mode", "8"]), cfg["perf"])
@@ -4388,7 +4407,10 @@ def _add_case_options(parser: argparse.ArgumentParser) -> None:
     batches = ",".join(map(str, DEFAULT_PER_RANK_BATCHES))
     parser.add_argument("--batches", help=LOG.text(f"每张物理卡的请求数，默认 {batches}",
                                                   f"Requests per physical card (default {batches})"))
-    parser.add_argument("--eplb", action=argparse.BooleanOptionalAction)
+    parser.add_argument("--eplb", action=argparse.BooleanOptionalAction, help=LOG.text(
+        "性能默认启用静态 EPLB。等效 EP64 每卡目标/草稿槽位为 7/3，关闭后为 6/2。",
+        "Performance defaults to static EPLB. Equivalent EP64 uses 7 target and 3 draft slots per card (6 and 2 with --no-eplb).",
+    ))
     parser.add_argument("--routing-mode", choices=["real", "balanced"])
     parser.add_argument("--accept-control", action="store_true", default=None,
                         help=LOG.text("性能测试固定启用接受数控制", "Acceptance control is always enabled for performance"))
