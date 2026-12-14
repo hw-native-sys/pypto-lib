@@ -189,16 +189,16 @@ def moe_tp(
             shared_payload, shared_backing, shared_nz, shared_s2, partial_bf16,
         )
     if emit_collapse:
-        all_reduce_mesh_hc_post_collapse(
+        mesh_done = all_reduce_mesh_hc_post_collapse(
             partial_bf16, residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
             next_mix, next_collapsed, next_sq, active_only, collapse=True,
         )
     else:
-        all_reduce_mesh_hc_post_collapse(
+        mesh_done = all_reduce_mesh_hc_post_collapse(
             partial_bf16, residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
             next_mix, next_collapsed, next_sq, active_only, collapse=False,
         )
-    return output, active_experts, coefficients, count, shared_backing, scales
+    return output, active_experts, coefficients, count, shared_backing, scales, mesh_done
 
 
 def golden_routes(x, weight, bias, topk):
@@ -280,7 +280,7 @@ def moe_rank(
 ):
     collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     squares = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-    output, ids, coeff, count, shared_scales, routed_scales = moe_tp(
+    output, ids, coeff, count, shared_scales, routed_scales, _ = moe_tp(
         residual, mix, function, scale, base, norm, gate_w, bias, w13, s13, w2, s2,
         shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3, next_mix, output,
         mesh_window, mesh_signal, rank, 1, T, CASE_EXPERTS, TOPK, T, 40,

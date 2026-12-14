@@ -2124,7 +2124,7 @@ def _prefill_full_waves(
     rows: pl.Scalar[pl.INDEX], clusters: pl.Scalar[pl.INT32],
     padded: pl.Scalar[pl.INDEX], split_rows: pl.Scalar[pl.INDEX],
     ROW_MAJOR: pl.constexpr, PACK_QKV: pl.constexpr,
-):
+) -> pl.Scalar[pl.TASK_ID]:
     """Share a slab of projection weights across full prefill waves."""
     # Pair a full wave with a final wave of 513 to 1,024 rows. Pad the
     # projection workspace only. Packed QKV keeps its M16 row alignment.
@@ -2143,7 +2143,7 @@ def _prefill_full_waves(
     else:
         four_rows = (rows + PREFILL_NORM_ROWS - 1) // PREFILL_NORM_ROWS * PREFILL_NORM_ROWS
     if four_rows % (4 * PREFILL_FULL_WAVE_TOKENS) == 0:
-        with pl.spmd(clusters, name_hint="mega_mhc_prefill_four", sync_start=True):
+        with pl.spmd(clusters, name_hint="mega_mhc_prefill_four", sync_start=True) as ready:
             _mega_mhc_prefill_group(
                 padded,
                 previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
@@ -2151,7 +2151,7 @@ def _prefill_full_waves(
                 ROW_MAJOR, 1, 0, 4, PACK_QKV,
             )
     elif paired_rows % pair_rows == 0:
-        with pl.spmd(clusters, name_hint="mega_mhc_prefill_two", sync_start=True):
+        with pl.spmd(clusters, name_hint="mega_mhc_prefill_two", sync_start=True) as ready:
             _mega_mhc_prefill_group(
                 paired_rows,
                 previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
@@ -2159,13 +2159,14 @@ def _prefill_full_waves(
                 ROW_MAJOR, 1, 0, 2, PACK_QKV,
             )
     else:
-        with pl.spmd(clusters, name_hint="mega_mhc_prefill", sync_start=True):
+        with pl.spmd(clusters, name_hint="mega_mhc_prefill", sync_start=True) as ready:
             _mega_mhc_prefill_group(
                 padded,
                 previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
                 prefill_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
                 ROW_MAJOR, 1, 0, 1, PACK_QKV,
             )
+    return ready
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2176,7 +2177,7 @@ def _launch_short(
     payload: pl.Tensor, normalized: pl.Tensor, scales: pl.Tensor,
     SPLITS: pl.constexpr, LANE_ROWS: pl.constexpr, ROW_MAJOR: pl.constexpr, CLIP: pl.constexpr,
     scale_column: pl.Scalar[pl.INDEX], PACK_QKV: pl.constexpr, NAME: pl.constexpr,
-):
+) -> pl.Scalar[pl.TASK_ID]:
     """Assign one projection panel per cluster, with a fixed statistics stride per split."""
     rows = pl.tensor.dim(previous, 0)
     clusters = pl.system.available_cluster_count()
@@ -2187,13 +2188,14 @@ def _launch_short(
     short_partials = pl.create_tensor(
         [SPLITS * (groups * 2 * ROW_TILE + 2 * STATS_TOKEN_STRIDE // MIX_PAD), MIX_PAD], dtype=pl.FP32,
     )
-    with pl.spmd(clusters, name_hint=NAME, sync_start=True):
+    with pl.spmd(clusters, name_hint=NAME, sync_start=True) as ready:
         _mega_mhc_short_group(
             rows, LANE_ROWS,
             previous, residual, pre, post, comb, function, scale, base, norm_weight, short_partials,
             next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
             SPLITS, D // SPLITS, LANE_ROWS, ROW_MAJOR, CLIP, scale_column, PACK_QKV,
         )
+    return ready
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2205,7 +2207,7 @@ def _mega_mhc_impl(
     next_pre_mix: pl.Out[pl.Tensor], next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
     normalized: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], ROW_MAJOR: pl.constexpr,
     PREFILL_CAPABLE: pl.constexpr, scale_column: pl.Scalar[pl.INDEX], split_limit: pl.Scalar[pl.INDEX],
-) -> None:
+) -> pl.Scalar[pl.TASK_ID]:
     """Select a synchronized MIX task for the active rows and available clusters."""
     rows = pl.tensor.dim(previous, 0)
     clusters = pl.system.available_cluster_count()
@@ -2222,13 +2224,13 @@ def _mega_mhc_impl(
     base_row = pl.reshape(base, [1, MIX_HC])
     # The 32-cluster schedules share the same two-lane Post and Cube projection.
     if not PREFILL_CAPABLE and rows == SMALL_DECODE_TOKENS // 2 and clusters == DECODE_CLUSTERS:
-        _launch_short(
+        ready = _launch_short(
             previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
             next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
             SMALL_K_SPLITS, ROW_TILE // 4, ROW_MAJOR, False, 0, False, "mega_mhc_short_4",
         )
     elif rows == SMALL_DECODE_TOKENS and clusters == DECODE_CLUSTERS and scale_column == 0:
-        _launch_short(
+        ready = _launch_short(
             previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
             next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
             SMALL_K_SPLITS, ROW_TILE // 2, ROW_MAJOR, False, 0, False, "mega_mhc_short_8",
@@ -2237,13 +2239,13 @@ def _mega_mhc_impl(
         (rows == MEDIUM_DECODE_TOKENS or (PREFILL_CAPABLE and rows > 0 and rows < MEDIUM_DECODE_TOKENS))
         and clusters == DECODE_CLUSTERS
     ):
-        _launch_short(
+        ready = _launch_short(
             previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
             next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
             SMALL_K_SPLITS, ROW_TILE, ROW_MAJOR, PREFILL_CAPABLE, scale_column, False, "mega_mhc_short_16",
         )
     elif rows == DECODE_TOKENS and clusters == DECODE_CLUSTERS and scale_column == 0:
-        _launch_short(
+        ready = _launch_short(
             previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
             next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
             MHC_PROJECT_SPLITS, DECODE_LANE_ROWS, ROW_MAJOR, False, 0, False, "mega_mhc_single_wave",
@@ -2255,7 +2257,7 @@ def _mega_mhc_impl(
         # A full-width task owns its tokens. Its grid stride supports any cluster count.
         if clusters != DECODE_CLUSTERS:
             local_partials = pl.create_tensor([split_rows, MIX_PAD], dtype=pl.FP32)
-            with pl.spmd(clusters, name_hint="mega_mhc_local", sync_start=True):
+            with pl.spmd(clusters, name_hint="mega_mhc_local", sync_start=True) as ready:
                 _mega_mhc_prefill_group(
                     padded,
                     previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
@@ -2264,7 +2266,7 @@ def _mega_mhc_impl(
                 )
         # Keep both inverse norms local when the wave uses the full hidden dimension.
         elif PREFILL_CAPABLE and rows > split_limit:
-            _prefill_full_waves(
+            ready = _prefill_full_waves(
                 previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
                 next_flat, next_pre, next_post, next_comb, payload, normalized, scales,
                 rows, clusters, padded, split_rows, ROW_MAJOR, False,
@@ -2272,7 +2274,7 @@ def _mega_mhc_impl(
         elif PREFILL_CAPABLE and 3 * PREFILL_WAVE_TOKENS // 4 < rows and rows <= PREFILL_WAVE_TOKENS:
             # A two-way K split covers 385 to 512 rows in one pass on 32 clusters.
             pair_partials = pl.create_tensor([PREFILL_PROJECT_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
-            with pl.spmd(clusters, name_hint="mega_mhc_prefill_pair", sync_start=True):
+            with pl.spmd(clusters, name_hint="mega_mhc_prefill_pair", sync_start=True) as ready:
                 _mega_mhc_prefill_group(
                     padded,
                     previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
@@ -2281,7 +2283,7 @@ def _mega_mhc_impl(
                 )
         elif rows == WIDE_DECODE_TOKENS and scale_column == 0:
             wide_partials = pl.create_tensor([WIDE_DECODE_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
-            with pl.spmd(clusters, name_hint="mega_mhc_wide", sync_start=True):
+            with pl.spmd(clusters, name_hint="mega_mhc_wide", sync_start=True) as ready:
                 _mega_mhc_wave_group(
                     rows,
                     previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
@@ -2292,7 +2294,7 @@ def _mega_mhc_impl(
             or (PREFILL_CAPABLE and (rows % DECODE_PARTIAL_ROWS != 0 or scale_column != 0))
         ):
             clipped_partials = pl.create_tensor([MHC_PROJECT_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
-            with pl.spmd(clusters, name_hint="mega_mhc_clipped", sync_start=True):
+            with pl.spmd(clusters, name_hint="mega_mhc_clipped", sync_start=True) as ready:
                 _mega_mhc_prefill_group(
                     padded,
                     previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
@@ -2301,12 +2303,13 @@ def _mega_mhc_impl(
                 )
         else:
             wave_partials = pl.create_tensor([MHC_PROJECT_SPLITS * split_rows, MIX_PAD], dtype=pl.FP32)
-            with pl.spmd(clusters, name_hint="mega_mhc_waves", sync_start=True):
+            with pl.spmd(clusters, name_hint="mega_mhc_waves", sync_start=True) as ready:
                 _mega_mhc_wave_group(
                     rows,
                     previous, residual_flat, pre, post, comb, function, scale_row, base_row, norm_weight,
                     wave_partials, next_flat, next_pre, next_post, next_comb, payload, normalized, scales, ROW_MAJOR, MHC_PROJECT_SPLITS,
                 )
+    return ready
 
 
 @pl.jit.inline(auto_scope=False)
@@ -2317,13 +2320,14 @@ def mega_mhc(
     next_residual: pl.Out[pl.Tensor],
     next_pre_mix: pl.Out[pl.Tensor], next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
     normalized: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
-) -> None:
-    """Write lazy HC state, BF16 normalization and column-major MXFP8 exponent pairs."""
-    _mega_mhc_impl(
+) -> pl.Scalar[pl.TASK_ID]:
+    """Publish lazy HC state, BF16 normalization and MXFP8 activations, returning the producer task."""
+    ready = _mega_mhc_impl(
         previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload, scales,
         False, False, 0, PREFILL_SPLIT_LIMIT,
     )
+    return ready
 
 
 @pl.jit.inline(auto_scope=False)

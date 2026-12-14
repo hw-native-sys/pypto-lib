@@ -97,9 +97,6 @@ __simd_callee__ inline vector_f32 SqrtSoftplus(vector_f32 logits, vector_f32 zer
 #ifndef FUSED_GATE_REPLAY_M_TILE
 #define FUSED_GATE_REPLAY_M_TILE 96
 #endif
-#ifndef FUSED_GATE_RUNTIME_EXPERTS
-#define FUSED_GATE_RUNTIME_EXPERTS 0
-#endif
 #ifndef FUSED_GATE_TOPK
 #define FUSED_GATE_TOPK 6
 #endif
@@ -124,26 +121,28 @@ struct GateConfig {
     static constexpr bool Mid = Mode == GateMode::Mid;
     static constexpr bool Large = Mode == GateMode::Large;
     static constexpr bool General = Mode == GateMode::General;
-    static constexpr bool DualSplitKAiv = Mid || Large;
-    static constexpr bool RuntimeExperts = FUSED_GATE_RUNTIME_EXPERTS != 0;
     static constexpr int Hidden = 5120;
     static constexpr int InputExperts = FUSED_GATE_REPLAY_EXPERTS;
     static constexpr int Experts = (InputExperts + 63) / 64 * 64;
+    static constexpr bool WholePanel = Replay && InputExperts == 48 && FUSED_GATE_REPLAY_M_TILE == 64;
+    static constexpr bool DualSplitKAiv = Mid || Large;
     static constexpr bool SharedBiasOnly = InputExperts != 384;
     static constexpr int Slices = General ? 1 : (Large ? 2 : 8);
     static constexpr int Routes = General ? FUSED_GATE_TOPK : (InputExperts == 128 ? 3 : 6);
     static constexpr int RoutePitch = 8;
-    static_assert(Replay || InputExperts == 384);
-    static_assert(!RuntimeExperts || Replay);
+    static_assert(Replay || General || InputExperts == 384);
+    // Each of four row panels covers all 48 experts with the original eight K slices.
     static constexpr int TokenTile = General ? 16 : (Replay ? FUSED_GATE_REPLAY_M_TILE : (Large ? 256 : 128));
-    static constexpr int ExpertTile = General ? 32 : (Replay ? Experts / 4 : Experts / 2);
+    static constexpr int ExpertTile = WholePanel ? InputExperts : (General ? 32 : (Replay ? Experts / 4 : Experts / 2));
+    static constexpr int ExpertTiles = WholePanel ? 1 : Experts / ExpertTile;
     static constexpr int CubeWorkers = 32;
-    static_assert(Experts % ExpertTile == 0);
+    static_assert(WholePanel || Experts % ExpertTile == 0);
     static_assert(InputExperts % ExpertTile == 0);
-    static constexpr int TokenTilesPerWave = CubeWorkers / (Experts / ExpertTile * Slices);
+    static constexpr int TokenTilesPerWave = CubeWorkers / (ExpertTiles * Slices);
     static constexpr int WaveRows = TokenTile * TokenTilesPerWave;
-    static constexpr int LoadK = 128;
-    static constexpr int MadK = Replay || General ? LoadK : 64;
+    // Load four consecutive K panels together and preserve the FP32 accumulator order.
+    static constexpr int LoadK = General && InputExperts == 64 ? 512 : 128;
+    static constexpr int MadK = Replay || General ? 128 : 64;
     static constexpr int VectorRows = Replay ? WaveRows / CubeWorkers : (Large ? 8 : 4);
 };
 
@@ -179,7 +178,7 @@ struct CubeGate {
     static constexpr int MadK = Config::MadK;
     static constexpr int SliceWidth = Hidden / Slices;
     static constexpr int Chunks = SliceWidth / LoadK;
-    static constexpr int ExpertTiles = Experts / ExpertTile;
+    static constexpr int ExpertTiles = Config::ExpertTiles;
     static constexpr int PartialStride = Config::Replay ? Experts * Slices : Experts;
     static constexpr int ABytes = TokenTile * LoadK * sizeof(bfloat16_t);
     static constexpr int BBytes = ExpertTile * LoadK * sizeof(bfloat16_t);
@@ -309,7 +308,7 @@ struct CubeGate {
             IssueFragment<1, Slot, SecondOperandSlot, AccSlot, false>(acc, lhs, rhs, rows);
             if constexpr (LoadK == 4 * MadK) {
                 IssueFragment<2, Slot, 0, AccSlot, false>(acc, lhs, rhs, rows);
-                IssueFragment<3, Slot, 0, AccSlot, false>(acc, lhs, rhs, rows);
+                IssueFragment<3, Slot, SecondOperandSlot, AccSlot, false>(acc, lhs, rhs, rows);
             }
         }
     }
@@ -418,15 +417,16 @@ struct CubeGate {
         const int load_rows = Config::Replay || plane_rows < input_rows ? plane_rows : input_rows;
         constexpr int panels_per_wave = TokenTilesPerWave;
         const int waves = (tiles + panels_per_wave - 1) / panels_per_wave;
-        const int panel = Config::Replay ? 0 : worker / (ExpertTiles * Slices);
-        const int column = (Config::Replay ? worker / Slices : worker / Slices % ExpertTiles) * ExpertTile;
+        constexpr bool single_panel = Config::Replay && TokenTilesPerWave == 1;
+        const int panel = single_panel ? 0 : worker / (ExpertTiles * Slices);
+        const int column = (single_panel ? worker / Slices : worker / Slices % ExpertTiles) * ExpertTile;
         const int slice = worker % Slices;
         const int k = slice * SliceWidth;
         // Padded expert panels only participate in the wave rendezvous.
         const bool has_experts = Config::InputExperts == Experts || column < Config::InputExperts;
         auto* w = has_experts ? weight + column * strides.weight + k : weight;
 
-        if (has_experts && (Config::Replay || panel < tiles)) {
+        if (has_experts && (single_panel || panel < tiles)) {
             const int row = panel * TokenTile;
             const int rows = load_rows - row < TokenTile ? load_rows - row : TokenTile;
             Prefetch<Dense, 0, 0, true>(x + row * strides.activation + k, w, rows, strides);
@@ -434,7 +434,7 @@ struct CubeGate {
         }
         for (int wave = 0; wave < waves; ++wave) {
             const int tile = wave * panels_per_wave + panel;
-            if (has_experts && (Config::Replay || tile < tiles)) {
+            if (has_experts && (single_panel || tile < tiles)) {
                 const int row = tile * TokenTile;
                 const int rows = load_rows - row < TokenTile ? load_rows - row : TokenTile;
                 const int next_row = row + panels_per_wave * TokenTile;
@@ -537,6 +537,7 @@ struct CubeGate {
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
     using namespace deepseek_v41_gate;
+    const auto saved_ctrl = get_ctrl();
     set_atomic_none();
     set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
     if constexpr (ActiveConfig::General) {
@@ -545,6 +546,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
         CubeGate<ActiveConfig>::Run(args);
     }
     pipe_barrier(PIPE_ALL);
+    set_ctrl(saved_ctrl);
 }
 
 #elif defined(__DAV_VEC__)
@@ -913,7 +915,8 @@ __aicore__ __attribute__((always_inline)) inline void LoadTokenBias(
 {
     constexpr int Rows = Config::VectorRows;
     constexpr int Experts = Config::Experts;
-    constexpr auto BiasPad = Config::RuntimeExperts ? PadValue::Zero : PadValue::Min;
+    // Missing token rows contribute zero correction. Expert masking is separate.
+    constexpr auto BiasPad = PadValue::Zero;
     using Workspace = VectorWorkspace<Config>;
     const int remaining = bias_rows > row ? bias_rows - row : 0;
     const int bias_valid = remaining < Rows ? remaining : Rows;
@@ -945,7 +948,7 @@ __aicore__ __attribute__((always_inline)) inline void LoadTokenBias(
             set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
             wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         }
-        TEXPANDS(tile, Config::RuntimeExperts ? 0.0f : -__builtin_inff());
+        TEXPANDS(tile, 0.0f);
     }
 }
 
@@ -1124,10 +1127,10 @@ __aicore__ __attribute__((always_inline)) inline void ScoreLargeTile(
         ScoreTile<Rows> token_bias(Rows, Experts);
         TASSIGN(token_bias, Workspace::template BiasSlot<Slot>);
         if (row >= bias_rows) {
-            TEXPANDS(token_bias, -__builtin_inff());
+            TEXPANDS(token_bias, 0.0f);
         } else if (bias_rows - row < Rows) {
             ScoreTile<Rows> loaded(bias_rows - row, Experts);
-            Vec<float, Rows, Experts, PadValue::Min> padded(Rows, Experts);
+            Vec<float, Rows, Experts, PadValue::Zero> padded(Rows, Experts);
             TASSIGN(loaded, Workspace::template BiasSlot<Slot>);
             TASSIGN(padded, Workspace::template BiasSlot<Slot>);
             TFILLPAD<pto::TFillPadMode::InPlace>(padded, loaded);
@@ -1231,8 +1234,7 @@ __aicore__ __attribute__((always_inline)) inline void Route(
         PartialTile<Rows, Config::Replay, Slices> raw(Config::Replay ? Rows : Slices,
                                                       Config::Replay ? PartialColumns : ScoreElements);
         ScoreTile<Rows> scores(Rows, Experts), biased(Rows, Experts);
-        constexpr auto BiasPad = Config::Replay ?
-            (Config::RuntimeExperts ? PadValue::Zero : PadValue::Min) : PadValue::Null;
+        constexpr auto BiasPad = Config::Replay ? PadValue::Zero : PadValue::Null;
         Vec<float, Rows, Experts, BiasPad> route_bias(Rows, Experts);
         TASSIGN(raw, Workspace::PartialAddress);
         TASSIGN(scores, Workspace::ScoreAddress);
@@ -1318,6 +1320,7 @@ __aicore__ __attribute__((always_inline)) inline void Route(
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
     using namespace deepseek_v41_gate;
+    const auto saved_ctrl = get_ctrl();
     set_atomic_none();
     set_mask_norm();
     set_vector_mask(-1, -1);
@@ -1350,6 +1353,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
             RowStride(indices), RowStride(weights));
     }
     pipe_barrier(PIPE_ALL);
+    set_ctrl(saved_ctrl);
 }
 
 #endif
@@ -2288,7 +2292,11 @@ __aicore__ inline void run_mega_gate(
             }
 
             if (pipeline && wave_idx + 2u < num_waves) {
-                set_intra_block(PIPE_V, aiv_id, 2u + flag);
+                // An empty lane has no kScoresFull edge from MTE2 to V.
+                if (row_begin == row_end)
+                    set_intra_block(PIPE_MTE2, aiv_id, 2u + flag);
+                else
+                    set_intra_block(PIPE_V, aiv_id, 2u + flag);
             }
         }
 #endif

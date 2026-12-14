@@ -39,6 +39,7 @@ GATE_BIAS_ROW_TILE = 32
 GATE_T_TILE = 4
 GATE_M_TILE = 16
 GATE_GENERAL_N_TILE = 32
+GATE_DRAFT_COLUMNS = 64
 GATE_FALLBACK_N_TILE = 32
 GATE_FALLBACK_K_TILE = 128
 GATE_FALLBACK_PAD_SCORE = float("-inf")
@@ -49,6 +50,7 @@ GATE_SPLITK_CLUSTERS = 32
 GATE_SPLITK_EXPERTS = 384
 GATE_NATIVE_SUPPORTED = D == 5120 and ROUTE_SCALE == 1.5
 GATE_SPLITK_REPLAY_M_TILE = 96
+GATE_SPLITK_PANEL_M_TILE = 64
 GATE_SPLITK_REPLAY_128_M_TILE = 128
 GATE_SPLITK_M_TILE = 256
 GATE_SPLITK_MID_M_TILE = 128
@@ -280,6 +282,13 @@ def _normalize_gate_weights(scores):
     return scores / denominator * ROUTE_SCALE
 
 
+def _reference_bias(bias, rows, experts):
+    bias = bias.float().reshape(-1, experts)
+    if 1 < len(bias) < rows:
+        return F.pad(bias, (0, 0, 0, rows - len(bias)))
+    return bias[:rows]
+
+
 def golden_gate_reference(
     x: torch.Tensor,
     weight: torch.Tensor,
@@ -288,7 +297,7 @@ def golden_gate_reference(
     """Compute sqrt-softplus routing, with bias affecting selection only."""
     logits = F.linear(x.float(), weight.to(torch.bfloat16).float()) / M.gate_temperature
     scores = _sqrt_softplus_reference(logits)
-    bias = correction_bias.float().reshape(-1, weight.shape[0])[:x.shape[0]]
+    bias = _reference_bias(correction_bias, x.shape[0], weight.shape[0])
     indices = (scores + bias).topk(M.num_experts_per_tok, dim=-1).indices
     weights = _normalize_gate_weights(scores.gather(-1, indices))
     return weights, indices.to(torch.int32)
@@ -338,7 +347,6 @@ def _gate_general_select_abi(
 def _gate_external(
     name: str, *, mode: str, experts: int = GATE_SPLITK_EXPERTS,
     replay_m_tile: int = GATE_SPLITK_REPLAY_M_TILE,
-    runtime_experts: bool = False,
     topk: int = TOPK,
     core_type: str = "mixed",
 ):
@@ -350,8 +358,6 @@ def _gate_external(
         text += f'#define FUSED_GATE_REPLAY_EXPERTS {experts}\n'
     if replay_m_tile != GATE_SPLITK_REPLAY_M_TILE:
         text += f'#define FUSED_GATE_REPLAY_M_TILE {replay_m_tile}\n'
-    if runtime_experts:
-        text += '#define FUSED_GATE_RUNTIME_EXPERTS 1\n'
     if topk != TOPK:
         text += f'#define FUSED_GATE_TOPK {topk}\n'
     text += f'#include "{source_file.name}"\n'
@@ -377,12 +383,18 @@ _gate_replay_128_top3 = _gate_external(
     "_gate_replay_128_top3", mode="Replay", experts=128,
 )
 _gate_replay_48_top6 = _gate_external("_gate_replay_48_top6", mode="Replay", experts=48)
+_gate_replay_48_panel = _gate_external(
+    "_gate_replay_48_panel", mode="Replay", experts=48, replay_m_tile=GATE_SPLITK_PANEL_M_TILE,
+)
 _gate_replay_96_top6 = _gate_external("_gate_replay_96_top6", mode="Replay", experts=96)
 _gate_replay_192_top6 = _gate_external("_gate_replay_192_top6", mode="Replay", experts=192)
 _gate_mid_native = _gate_external("_gate_mid_native", mode="Mid")
 _gate_large_native = _gate_external("_gate_large_native", mode="Large")
-_gate_runtime_replay_384 = _gate_external(
-    "_gate_replay_e384_top6_blocks32", mode="Replay", runtime_experts=True,
+_gate_draft_project = _gate_external(
+    "_gate_draft_project", mode="General", experts=GATE_DRAFT_COLUMNS, core_type="aic",
+)
+_gate_draft_top3 = _gate_external(
+    "_gate_draft_top3", mode="General", experts=GATE_DRAFT_COLUMNS, core_type="aiv", topk=DSPARK_NUM_EXPERTS_PER_TOK,
 )
 _gate_general_project = _gate_external("_gate_general_project", mode="General", core_type="aic")
 _gate_general_top6 = _gate_external("_gate_general_top6", mode="General", core_type="aiv")
@@ -408,16 +420,23 @@ def _launch_general_gate(
     row_tiles = (active + GATE_M_TILE - 1) // GATE_M_TILE
     column_tiles = (experts + GATE_GENERAL_N_TILE - 1) // GATE_GENERAL_N_TILE
     cube_workers = pl.min(clusters, row_tiles * column_tiles)
-    logits = pl.create_tensor([row_tiles * GATE_M_TILE, GATE_SPLITK_EXPERTS], dtype=pl.FP32)
-    with pl.spmd(cube_workers, name_hint="gate_project_general"):
-        logits = _gate_general_project(xg_buf, gate_w, logits, active)
     select_tiles = (active + GATE_T_TILE - 1) // GATE_T_TILE
     select_workers = pl.min(aiv_workers, select_tiles)
-    with pl.spmd(select_workers, name_hint="gate_select_general"):
-        if topk == TOPK:
-            indices, weights = _gate_general_top6(bias, logits, indices, weights, active)
-        else:
-            indices, weights = _gate_general_top3(bias, logits, indices, weights, active)
+    if experts <= GATE_DRAFT_COLUMNS and topk == DSPARK_NUM_EXPERTS_PER_TOK:
+        draft_logits = pl.create_tensor([row_tiles * GATE_M_TILE, GATE_DRAFT_COLUMNS], dtype=pl.FP32)
+        with pl.spmd(cube_workers, name_hint="gate_project_draft"):
+            draft_logits = _gate_draft_project(xg_buf, gate_w, draft_logits, active)
+        with pl.spmd(select_workers, name_hint="gate_select_draft"):
+            indices, weights = _gate_draft_top3(bias, draft_logits, indices, weights, active)
+    else:
+        logits = pl.create_tensor([row_tiles * GATE_M_TILE, GATE_SPLITK_EXPERTS], dtype=pl.FP32)
+        with pl.spmd(cube_workers, name_hint="gate_project_general"):
+            logits = _gate_general_project(xg_buf, gate_w, logits, active)
+        with pl.spmd(select_workers, name_hint="gate_select_general"):
+            if topk == TOPK:
+                indices, weights = _gate_general_top6(bias, logits, indices, weights, active)
+            else:
+                indices, weights = _gate_general_top3(bias, logits, indices, weights, active)
     return weights
 
 
@@ -430,7 +449,6 @@ def _launch_compact_replay(
     weights: pl.Tensor,
     active: pl.Scalar[pl.INDEX],
     experts: pl.constexpr,
-    fused_prefill: pl.constexpr,
 ):
     """Run token-major Split-K with a workspace sized to the live rows."""
     plane_rows = (active + GATE_M_TILE - 1) // GATE_M_TILE * GATE_M_TILE
@@ -438,19 +456,21 @@ def _launch_compact_replay(
     # Match the native vector score layout while keeping the input expert width.
     padded_experts = (experts + 63) // 64 * 64
     partials = pl.create_tensor([plane_rows, padded_experts * GATE_SPLITK_SHORT_SLICES], dtype=pl.FP32)
-    with pl.spmd(GATE_SPLITK_CLUSTERS, sync_start=True, name_hint="gate_project_select_splitk"):
-        if fused_prefill:
-            _gate_runtime_replay_384(xg_buf, gate_w, bias, partials, indices, weights, active)
-        elif experts == DSPARK_N_ROUTED_EXPERTS:
-            _gate_replay_128_top3(xg_buf, gate_w, bias, partials, indices, weights, active)
-        elif experts == 48:
-            _gate_replay_48_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
-        elif experts == 96:
-            _gate_replay_96_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
-        elif experts == 192:
-            _gate_replay_192_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
-        else:
-            _gate_replay_native(xg_buf, gate_w, bias, partials, indices, weights, active)
+    if experts == 48 and active > GATE_SPLITK_REPLAY_M_TILE:
+        with pl.spmd(GATE_SPLITK_CLUSTERS, sync_start=True, name_hint="gate_project_select_panel"):
+            _gate_replay_48_panel(xg_buf, gate_w, bias, partials, indices, weights, active)
+    else:
+        with pl.spmd(GATE_SPLITK_CLUSTERS, sync_start=True, name_hint="gate_project_select_splitk"):
+            if experts == DSPARK_N_ROUTED_EXPERTS:
+                _gate_replay_128_top3(xg_buf, gate_w, bias, partials, indices, weights, active)
+            elif experts == 48:
+                _gate_replay_48_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
+            elif experts == 96:
+                _gate_replay_96_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
+            elif experts == 192:
+                _gate_replay_192_top6(xg_buf, gate_w, bias, partials, indices, weights, active)
+            else:
+                _gate_replay_native(xg_buf, gate_w, bias, partials, indices, weights, active)
     return weights
 
 
@@ -541,7 +561,7 @@ def _gate_prefill_native(
             )
         else:
             _launch_compact_replay(
-                xg_buf, gate_w, bias, indices, weights, active_tokens, GATE_SPLITK_EXPERTS, True,
+                xg_buf, gate_w, bias, indices, weights, active_tokens, GATE_SPLITK_EXPERTS,
             )
     elif active_tokens <= GATE_SPLITK_SHORT_ROWS:
         _gate_splitk(
@@ -791,7 +811,7 @@ def mega_gate(
                 )
             elif native_decode and has_replay_grid and pl.tensor.dim(bias, 0) == 1:
                 _launch_compact_replay(
-                    xg_buf, gate_w, bias, indices, weights, active_tokens, n_experts, False,
+                    xg_buf, gate_w, bias, indices, weights, active_tokens, n_experts,
                 )
             else:
                 _launch_general_gate(
@@ -1019,7 +1039,7 @@ def _golden_gate_scores(tensors, num_tokens):
     gate_bias = tensors["gate_bias"].cpu().float()
     logits = x_norm @ gate_w.T
     scores = _sqrt_softplus_reference(logits)
-    biased = scores + gate_bias.reshape(-1, gate_w.shape[0])[:num_tokens]
+    biased = scores + _reference_bias(gate_bias, num_tokens, gate_w.shape[0])
     return x_norm, scores, biased
 
 
@@ -1059,10 +1079,12 @@ def _golden_active_routes(tensors):
     tensors["weights"][:num_tokens] = weights
 
 
-def _route_specs(num_tokens, capacity, experts, topk, *, token_bias, score_extremes=False):
+def _route_specs(num_tokens, capacity, experts, topk, *, token_bias, score_extremes=False, short_bias=False):
     from golden import ScalarSpec, TensorSpec
 
     bias_rows = capacity if token_bias else 1
+    if short_bias:
+        bias_rows = num_tokens // 2 + 1
 
     def activation():
         if score_extremes:
@@ -1095,7 +1117,7 @@ def _route_specs(num_tokens, capacity, experts, topk, *, token_bias, score_extre
             bias[:, 0] = 1e-5
             return bias.flatten()
         if token_bias:
-            routes = torch.arange(capacity * topk).reshape(capacity, topk) % experts
+            routes = torch.arange(bias_rows * topk).reshape(bias_rows, topk) % experts
         else:
             routes = torch.arange(topk).reshape(1, topk) * (experts // topk)
         # Keep every real score negative when the native expert panel has padding.
@@ -1484,11 +1506,18 @@ if __name__ == "__main__":
             (_PREFILL_VALIDATION_EXPERTS, TOPK, decode_capacity - 1, True, False, False),
             (DSPARK_N_ROUTED_EXPERTS, DSPARK_NUM_EXPERTS_PER_TOK, 17, False, False, False),
             (160, TOPK, 41, False, False, False),
+            (16, DSPARK_NUM_EXPERTS_PER_TOK, decode_capacity, False, False, False),
         ]
         if not args.compile_only:
             decode_cases.extend([
                 (DSPARK_N_ROUTED_EXPERTS, DSPARK_NUM_EXPERTS_PER_TOK, GATE_SPLITK_REPLAY_M_TILE + 1, False, False, False),
                 (48, TOPK, 32, False, False, False),
+                (48, TOPK, GATE_SPLITK_REPLAY_M_TILE, False, False, False),
+                (48, TOPK, GATE_SPLITK_REPLAY_M_TILE + 1, False, False, False),
+                (48, TOPK, decode_capacity - 1, False, False, False),
+                (16, DSPARK_NUM_EXPERTS_PER_TOK, 4, False, True, False),
+                (32, DSPARK_NUM_EXPERTS_PER_TOK, 17, True, False, False),
+                (64, DSPARK_NUM_EXPERTS_PER_TOK, decode_capacity - 1, False, False, False),
                 (_PREFILL_VALIDATION_EXPERTS, TOPK, 4, False, True, False),
                 (_PREFILL_VALIDATION_EXPERTS, TOPK, 4, True, True, False),
                 (_PREFILL_VALIDATION_EXPERTS, TOPK, 4, True, True, True),
@@ -1546,14 +1575,17 @@ if __name__ == "__main__":
             raise SystemExit(result.error or 1)
 
         prefill_counts = [280] if args.compile_only else [280, 512, 513, PREFILL_MAX_TOKENS - 1, PREFILL_MAX_TOKENS]
-        prefill_cases = [(PREFILL_MAX_TOKENS, active, True) for active in prefill_counts]
+        prefill_cases = [(PREFILL_MAX_TOKENS, active, "per-token") for active in prefill_counts]
         if not args.compile_only:
-            prefill_cases.append((PREFILL_MAX_TOKENS, GATE_SPLITK_SHORT_ROWS + 1, False))
-            prefill_cases.append((_PREFILL_FALLBACK_VALIDATION_CAPACITY, PREFILL_MAX_TOKENS + 1, True))
+            prefill_cases.append((PREFILL_MAX_TOKENS, GATE_SPLITK_SHORT_ROWS + 1, "shared"))
+            prefill_cases.append((_PREFILL_FALLBACK_VALIDATION_CAPACITY, PREFILL_MAX_TOKENS + 1, "per-token"))
+            # Replay, Mid and Large each encounter partial and missing bias tiles.
+            for active in (280, GATE_SHORT_ROWS + 1, GATE_SPLITK_SHORT_ROWS + 1):
+                prefill_cases.append((PREFILL_MAX_TOKENS, active, "short"))
         prefill_runtimes = {}
-        for capacity, active_count, token_bias in prefill_cases:
+        for capacity, active_count, bias_mode in prefill_cases:
             torch.manual_seed(args.seed)
-            bias_mode = "per-token" if token_bias else "shared"
+            token_bias = bias_mode != "shared"
             print(
                 f"Prefill Gate validation: num_tokens={active_count}, "
                 f"capacity={capacity}, experts={_PREFILL_VALIDATION_EXPERTS}, bias={bias_mode}",
@@ -1565,7 +1597,10 @@ if __name__ == "__main__":
                     capacity, _PREFILL_VALIDATION_EXPERTS, TOPK, fused_prefill=True,
                     dsl_fallback=capacity > PREFILL_MAX_TOKENS,
                 ),
-                specs=_route_specs(active_count, capacity, _PREFILL_VALIDATION_EXPERTS, TOPK, token_bias=token_bias),
+                specs=_route_specs(
+                    active_count, capacity, _PREFILL_VALIDATION_EXPERTS, TOPK,
+                    token_bias=token_bias, short_bias=bias_mode == "short",
+                ),
                 golden_fn=_golden_active_routes,
                 compile_only=args.compile_only,
                 runtime_dir=prefill_runtimes.get(capacity),

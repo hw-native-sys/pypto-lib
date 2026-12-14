@@ -114,7 +114,7 @@ def all_reduce_mesh_hc_post_collapse(
     row_groups = pl.min(MESH_ROW_GROUPS, rows)
     group_rows = (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS
     strips = D // HC_COL_TILE
-    with pl.spmd(strips * row_groups, name_hint="mesh_reduce_hc_post", allow_early_resolve=True):
+    with pl.spmd(strips * row_groups, name_hint="mesh_reduce_hc_post", allow_early_resolve=True) as completed:
         worker = pl.tile.get_block_idx()
         _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, lane, rows, worker)
         _mesh_wait(mesh_signal, rank, epoch)
@@ -141,7 +141,7 @@ def all_reduce_mesh_hc_post_collapse(
                     zero, 0, residual_rows, post_mix, comb, pre_mix, collapsed, sq_partials, False,
                     output_rows, t, d0, 1, HC_COL_TILE,
                 )
-    return output
+    return completed
 
 
 @pl.jit.inline

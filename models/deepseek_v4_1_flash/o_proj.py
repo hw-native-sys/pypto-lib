@@ -2048,7 +2048,7 @@ def _fused256_pipeline(
     """Fused M=256 decode: Wv, MXFP8 requant and O-B in one 32-cluster launch (rolled O-B loop)."""
     payload = pl.create_tensor([OB_ROWS, LOCAL_O_WIDTH], dtype=pl.FP8E8M0)
     codes = pl.create_tensor([OB_ROWS // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=False, name_hint="mx_o_projection",
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection",
                  deps=[deps[i] for i in range(dep_count)]) as ready:
         payload, codes, y = _fused256_group(
             x, xs,

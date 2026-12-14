@@ -536,7 +536,7 @@ def _engram_gate_unmasked(
 @pl.jit.inline(auto_scope=False)
 def engram_allgather(
     local: pl.Tensor, window: pld.DistributedTensor, signal: pld.DistributedTensor, kv: pl.Tensor,
-    rank: pl.Scalar[pl.INT32], slot: pl.Scalar[pl.INDEX],
+    rank: pl.Scalar[pl.INT32], slot: pl.Scalar[pl.INDEX], comm_ready: pl.Scalar[pl.TASK_ID],
 ):
     """Publish one BF16 column shard per peer and collect shards in logical rank order."""
     tokens = pl.tensor.dim(local, 0)
@@ -550,7 +550,7 @@ def engram_allgather(
         pld.tensor.put(dst=window, peer=peer, src=local, dst_offsets=[start, 0], src_offsets=[0, 0],
                        shape=[tokens, KV_OUT_LOCAL], chunk_rows=GATHER_ROW_TILE, chunk_cols=GATHER_N_TILE)
         pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
-    with pl.spmd(TP_SIZE, name_hint="engram_allgather", deps=[published]):
+    with pl.spmd(TP_SIZE, name_hint="engram_allgather", deps=[published, comm_ready]):
         src = pl.tile.get_block_idx()
         if src != rank:
             pld.system.wait(signal, offsets=[src, 0], expected=pl.cast(slot + 1, pl.INT32), cmp=pld.WaitCmp.Ge)
@@ -579,7 +579,7 @@ def engram(
     x: pl.Tensor,
     out: pl.Tensor,
     window: pld.DistributedTensor, signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
-    ready: pl.Scalar[pl.TASK_ID], mask_zero_rows: pl.constexpr,
+    ready: pl.Scalar[pl.TASK_ID], comm_ready: pl.Scalar[pl.TASK_ID], mask_zero_rows: pl.constexpr,
 ):
     """Look up one layer's rows, gather the projected shards, and gate the residual."""
     lookup_count = pl.tensor.dim(ids, 0) // 2
@@ -616,7 +616,7 @@ def engram(
             )
 
         kv = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
-        kv = engram_allgather(projected, window, signal, kv, rank, layer)
+        kv = engram_allgather(projected, window, signal, kv, rank, layer, comm_ready)
         if mask_zero_rows:
             result = _engram_gate_masked(kv, weight, x, out, lookup)
         else:
@@ -885,7 +885,7 @@ def engram_rank(
     ready = pl.system.task_invalid()
     for bank in pl.unroll(2):
         ready = engram(ids, table, scales, bank, 1, projection, projection_scale, gain, hidden, output[bank],
-                       window, signal, rank, ready, mask_zero_rows=False)
+                       window, signal, rank, ready, pl.system.task_invalid(), mask_zero_rows=False)
     anchor = pl.reshape(output[1], [T_PAD * HC_MULT * D])
     clear_mesh_signals(anchor, signal)
     return output
