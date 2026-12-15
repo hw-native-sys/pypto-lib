@@ -59,11 +59,12 @@ def collect_cohort(llm, sampling, *, batch, cohort):
     return list(rows.values())
 
 
-def run_requests(llm, sampling, *, batch, layers, device, capture, cohorts):
+def run_requests(llm, sampling, *, batch, layers, device, capture, cohorts, async_scheduling=False):
     """Validate requests and worker audits, then retire the Engine on every exit."""
     engine = llm.llm_engine.engine_core
     processes = tuple(engine.resources.engine_manager.processes)
     request_streams = []
+    previous = {"prepared": 0, "identity": 0}
     primary = None
     cleanup = None
     try:
@@ -83,6 +84,15 @@ def run_requests(llm, sampling, *, batch, layers, device, capture, cohorts):
                 raise RuntimeError(f"incomplete per-layer device address audit: {stats}")
             if capture and (stats["captures"], stats["replays"], stats["record_only_verified"]) != (1, steps, True):
                 raise RuntimeError(f"expected one recording after eager warmup and {steps} actual replays, got {stats}")
+            if async_scheduling:
+                mode = "capture" if capture else "eager"
+                counts = stats[f"{mode}_overlap"]
+                for key, prior in previous.items():
+                    if not counts or counts[key] <= prior:
+                        raise RuntimeError(
+                            f"async {mode} cohort {cohort + 1}: {key} did not increase from {prior}: {counts}"
+                        )
+                    previous[key] = counts[key]
     except BaseException as error:
         primary = error
         raise
@@ -175,7 +185,7 @@ def main():
                 "runtime": args.runtime,
                 "cache": str(args.prepared.resolve() / "jit-cache"),
                 f"experimental_async_{args.mode}": args.async_scheduling,
-                "capture_overlap": capture and args.async_scheduling,
+                f"{args.mode}_overlap": args.async_scheduling,
             },
             "ascend_compilation_config": {"enable_npugraph_ex": False},
         },
@@ -186,12 +196,8 @@ def main():
     cohorts = 2 if args.async_scheduling else 1
     acceptance = run_requests(
         llm, sampling, batch=BATCH, layers=LAYERS, device=int(os.environ["TASK_DEVICE"]),
-        capture=capture, cohorts=cohorts,
+        capture=capture, cohorts=cohorts, async_scheduling=args.async_scheduling,
     )
-    if capture and args.async_scheduling:
-        counts = acceptance["capture_overlap"]
-        if not counts or not counts["prepared"] or not counts["identity"]:
-            raise RuntimeError(f"async capture missed stream preparation or identity selection: {counts}")
     result = {
         "mode": args.mode,
         "async_scheduling": args.async_scheduling,
