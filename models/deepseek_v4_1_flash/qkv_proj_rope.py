@@ -1066,11 +1066,7 @@ def _encode_window(rounded_rows: pl.Tile[[WINDOW_ROW_TILE * WINDOW_HEAD_DIM], pl
     with pl.reg_scope():
         encode_mask = pl.reg.full_mask(lanes=64)
         group_mask = pl.reg.full_mask(lanes=2)
-        lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-        parity = pl.reg.bitwise_and(lanes, pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32), encode_mask)
-        group_lanes = pl.reg.shift_lefts(parity, 5, encode_mask)
         for encode_row in pl.hardware_loop(rows):
-            scale_words = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
             for encode_segment in pl.hardware_loop(WINDOW_HEAD_DIM // 64):
                 encode_offset = encode_row * WINDOW_HEAD_DIM + encode_segment * 64
                 rounded_value = pl.reg.load(rounded_rows, encode_offset, lanes=64)
@@ -1079,7 +1075,7 @@ def _encode_window(rounded_rows: pl.Tile[[WINDOW_ROW_TILE * WINDOW_HEAD_DIM], pl
                 # Compute one scale per 32 values before broadcasting it to the payload lanes.
                 group_max = pl.reg.reduce_max(magnitude, encode_mask, group_size=32)
                 group_scale = pl.reg.muls(pl.reg.maximums(group_max, 1.0e-4, group_mask), 1.0 / 448.0, group_mask)
-                scale_exponent_bits = pl.reg.interpret_cast(group_scale, dtype=pl.INT32)
+                scale_exponent_bits = pl.reg.interpret_cast(group_scale, dtype=pl.UINT32)
                 rounded_bits = pl.reg.adds(scale_exponent_bits, 8388607, group_mask)
                 exponent = pl.reg.shift_rights(rounded_bits, 23, group_mask)
                 power_bits = pl.reg.shift_lefts(exponent, 23, group_mask)
@@ -1089,14 +1085,9 @@ def _encode_window(rounded_rows: pl.Tile[[WINDOW_ROW_TILE * WINDOW_HEAD_DIM], pl
                 fp8 = pl.reg.convert(quantized, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
                 bytes8 = pl.reg.interpret_cast(fp8, dtype=pl.UINT8)
                 _packed = pl.reg.store(packed, encode_offset, bytes8)
-                # Select the two UE8M0 exponents directly from this segment's FP32 powers of two.
-                powers = pl.reg.interpret_cast(scale, dtype=pl.UINT32)
-                pair = pl.reg.shift_rights(pl.reg.gather_lanes(powers, group_lanes), 23, encode_mask)
-                before = pl.reg.active_mask(encode_segment * 2, lanes=64)
-                through = pl.reg.active_mask(encode_segment * 2 + 2, lanes=64)
-                scale_words = pl.reg.select(pl.reg.mask_xor(before, through), pair, scale_words)
-            codes = pl.reg.convert(scale_words, dtype=pl.UINT8, saturate=False)
-            _factors = pl.reg.store(factors, encode_row * 32, codes, pl.reg.active_mask(16, lanes=64))
+                # Store each pair of UE8M0 codes in the first 16 bytes of the padded row.
+                codes = pl.reg.convert(exponent, dtype=pl.UINT8, saturate=False)
+                _factors = pl.reg.store(factors, encode_row * 32 + encode_segment * 2, codes)
     return packed, factors
 
 
