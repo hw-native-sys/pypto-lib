@@ -505,6 +505,7 @@ def ordered_specs(entry, specs):
 
 def build_tensor_specs(
     start_pos: int = START_POS, token_count: int = PREFILL_SEQ, checkpoint_end: int = 0, *, state_ring: bool = False,
+    state_paged: bool = False,
 ):
     import torch
     from golden import TensorSpec
@@ -664,9 +665,16 @@ def build_tensor_specs(
     )[0]
     if state_ring:
         state_table = torch.arange(HCA_STATE_MAX_BLOCKS, dtype=torch.int32) % (STATE_STORAGE_LEN // HCA_STATE_BLOCK_SIZE)
+    if state_ring and state_paged:
+        raise ValueError("Select one HCA state fixture layout")
+    state_capacity = HCA_STATE_BLOCK_NUM
+    if state_paged:
+        state_table = torch.arange(HCA_STATE_MAX_BLOCKS, dtype=torch.int32)
+        state_pages = (start_pos + token_count + HCA_STATE_BLOCK_SIZE - 1) // HCA_STATE_BLOCK_SIZE
+        state_capacity = max(state_capacity, state_pages)
     state_table, state_mapping, state_blocks = prefill_state_fixture(
         start_pos, token_count, checkpoint_end, history=COMPRESS_RATIO, block_size=HCA_STATE_BLOCK_SIZE,
-        table=state_table, physical_blocks=HCA_STATE_BLOCK_NUM,
+        table=state_table, physical_blocks=state_capacity,
     )
 
     def init_compress_state_block_table():
@@ -1111,7 +1119,7 @@ def prefill_attention_hca_cp_local(
             kv_local, cmp_values_local, cmp_scores_local, state_checkpoint_ends, cmp_ape, cmp_norm_w,
             cmp_freqs_cos, cmp_freqs_sin, position_ids_full, ori_slot_mapping_full, cmp_slot_mapping_full,
             state_slot_mapping_full, compress_state_block_table, kv_cache, cmp_kv, compress_state,
-            gather_window, gather_signal, group_base, tp_rank,
+            gather_window, gather_signal, group_base, tp_rank, use_owner_cache,
         )
         update[0] = owner_done
     else:
@@ -1494,6 +1502,7 @@ def build_cp_tensor_specs(
     checkpoint_end: int = 0,
     *,
     state_ring: bool = False,
+    state_paged: bool = False,
 ):
     """Replicate layer-boundary state and full inputs while sharding query positions."""
     import torch
@@ -1515,7 +1524,10 @@ def build_cp_tensor_specs(
     full_names = ("ori_slot_mapping", "cmp_slot_mapping", "state_slot_mapping")
 
     specs = []
-    for spec in build_tensor_specs(start_pos, token_count, checkpoint_end, state_ring=state_ring):
+    full_specs = build_tensor_specs(
+        start_pos, token_count, checkpoint_end, state_ring=state_ring, state_paged=state_paged,
+    )
+    for spec in full_specs:
         value = materialize_spec(spec)
         if spec.name == "query_start_loc":
             specs.append(TensorSpec(
@@ -1832,17 +1844,21 @@ if __name__ == "__main__":
         from pypto.ir import DistributedConfig
 
         compact_rows = TP_SIZE * PREFILL_STATE_TILE
-        cases = [(args.start_pos, args.token_count)]
+        cases = [(args.start_pos, args.token_count, True)]
         if default_cp_cases:
             if args.token_count != compact_rows:
-                cases.append((0, compact_rows))
-            cases.append((compact_rows, compact_rows))
-        for start_pos, token_count in cases:
+                cases.append((0, compact_rows, True))
+            cases.append((compact_rows, compact_rows, True))
+            cases.extend(((0, compact_rows, False), (compact_rows, compact_rows, False)))
+        for start_pos, token_count, state_ring in cases:
             owner_case = args.case == "b1" and start_pos % COMPRESS_RATIO == 0 and token_count == compact_rows
             specs = (
                 build_ragged2_cp_tensor_specs(TP_SIZE)
                 if args.case == "ragged2"
-                else build_cp_tensor_specs(start_pos, token_count, TP_SIZE, state_ring=owner_case)
+                else build_cp_tensor_specs(
+                    start_pos, token_count, TP_SIZE,
+                    state_ring=owner_case and state_ring, state_paged=owner_case and not state_ring,
+                )
             )
             cp_cache_compare = {
                 "kv_cache": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
@@ -1862,15 +1878,20 @@ if __name__ == "__main__":
                     for pool, mapping, block_size, atol, rtol in pool_layouts
                 }
                 state_mapping_name = "state_slot_mapping_full"
+                published_rows = torch.arange(token_count - STATE_STORAGE_LEN, token_count)
+                if not state_ring:
+                    published_rows = torch.arange(token_count).reshape(-1, PREFILL_STATE_TILE)
+                    published_rows = published_rows[:, -STATE_STORAGE_LEN:].reshape(-1)
+                state_mapping_shape = (TP_SIZE, len(published_rows))
                 compare_state = mapped_pool_ratio_allclose(
-                    state_mapping_name, mapping_shape=(TP_SIZE, STATE_STORAGE_LEN), block_size=HCA_STATE_BLOCK_SIZE,
+                    state_mapping_name, mapping_shape=state_mapping_shape, block_size=HCA_STATE_BLOCK_SIZE,
                     leading_rank_axis=True, pool_name="compress_state", atol=1e-3, rtol=1e-3,
                 )
 
                 def compare_owner_state(actual, expected, **kwargs):
                     inputs = kwargs["inputs"]
-                    latest = inputs[state_mapping_name][:, -STATE_STORAGE_LEN:]
-                    kwargs["inputs"] = {**inputs, state_mapping_name: latest}
+                    mapped = inputs[state_mapping_name].index_select(1, published_rows)
+                    kwargs["inputs"] = {**inputs, state_mapping_name: mapped}
                     return compare_state(actual, expected, **kwargs)
 
                 cp_cache_compare["compress_state"] = compare_owner_state

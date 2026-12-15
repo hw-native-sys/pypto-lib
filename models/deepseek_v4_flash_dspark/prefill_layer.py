@@ -807,12 +807,14 @@ def _materialize_spec(spec, torch):
     return torch.zeros(spec.shape, dtype=spec.dtype)
 
 
-def build_tensor_specs(layer_id=0, start_pos=0, token_count=GROUP_TOKENS):
+def build_tensor_specs(layer_id=0, start_pos=0, token_count=GROUP_TOKENS, *, paired_w2=False):
     """Build one CP-padded DSA-CP layer boundary from the canonical leaf fixtures."""
     import torch
 
     if layer_id not in SUPPORTED_LAYERS:
         raise ValueError(f"layer_id must be one of {SUPPORTED_LAYERS}, got {layer_id}")
+    if paired_w2 and layer_id != 0:
+        raise ValueError("The paired W2 fixture requires hash-routing layer 0")
     if start_pos < 0:
         raise ValueError(f"start_pos must be non-negative, got {start_pos}")
     if token_count < 1 or token_count > PREFILL_GROUP_CAP:
@@ -907,6 +909,12 @@ def build_tensor_specs(layer_id=0, start_pos=0, token_count=GROUP_TOKENS):
     )
 
     specs_by_name["moe_retired"] = TensorSpec("moe_retired", [N_RANKS, MOE_VALIDATION_ROUNDS, 1], torch.int32)
+    if paired_w2:
+        def init_paired_routes():
+            routes = torch.arange(TOPK, dtype=torch.int32).view(1, 1, TOPK)
+            return routes.expand(N_RANKS, VOCAB, TOPK).contiguous()
+
+        specs_by_name["tid2eid"].init_value = init_paired_routes
     for name in _RESIDENT_WEIGHT_NAMES:
         specs_by_name[name].resident = "stacked"
 
@@ -1162,11 +1170,17 @@ def main():
     if args.ep % args.tp != 0:
         parser.error(f"EP must be divisible by TP/CP, got --ep {args.ep} and --tp {args.tp}")
     token_counts = [GROUP_TOKENS if args.token_count is None else args.token_count]
+    paired_w2_case = (
+        args.token_count is None and TP_SIZE == 2 and args.layer_id == 0 and args.start_pos == 0
+        and not (args.runtime_dir or args.save_data or args.golden_data)
+    )
     if (
         args.token_count is None and TP_SIZE == 2 and args.start_pos == 0
         and not (args.runtime_dir or args.save_data or args.golden_data)
     ):
         token_counts.append(TP_SIZE * (2 * PREFILL_MOE_T_TILE + 1))
+    if paired_w2_case:
+        token_counts.append(481)
     if any(not 1 <= count <= PREFILL_GROUP_CAP for count in token_counts):
         parser.error(f"--token-count must be in [1, {PREFILL_GROUP_CAP}]")
 
@@ -1176,7 +1190,10 @@ def main():
         torch.manual_seed(args.seed)
         result = run(
             fn=l3_prefill_layer,
-            specs=build_tensor_specs(args.layer_id, start_pos=args.start_pos, token_count=token_count),
+            specs=build_tensor_specs(
+                args.layer_id, start_pos=args.start_pos, token_count=token_count,
+                paired_w2=paired_w2_case and token_count == 481,
+            ),
             golden_fn=golden_prefill_layer,
             compile_only=args.compile_only,
             runtime_dir=args.runtime_dir,

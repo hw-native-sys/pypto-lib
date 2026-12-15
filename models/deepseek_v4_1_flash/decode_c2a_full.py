@@ -32,7 +32,8 @@ from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES,
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
-from decode_indexer import c1a_index_projected, decode_c2a_indexer, prepare_score_metadata
+from decode_indexer import decode_c2a_indexer, prepare_score_metadata, project_index_weights
+from lightning_indexer import pack_projected_index_query
 from flashmla import decode_mla
 from o_proj import mx_o_projection
 
@@ -111,12 +112,12 @@ def decode_c2a_full(
     projected_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH], dtype=pl.BF16)
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, projected_query,
+        window_slots, window_cache, tokens, projected_query, None, 0,
     )
-    c1a_index_projected(
-        x_norm, projected_query, index_weights_proj, rope_cos, rope_sin, num_tokens,
-        index_query, index_query_scale, index_weights,
+    pack_projected_index_query(
+        projected_query, rope_cos, rope_sin, index_query, index_query_scale, num_tokens,
     )
+    project_index_weights(x_norm, index_weights_proj, index_weights, num_tokens)
 
     compressor_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
     compressor_score = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)

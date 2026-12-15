@@ -1301,6 +1301,12 @@ def _prefill_index_scores(
     """Score contiguous paged MX index keys."""
     groups = pl.cast((num_tokens + query_tile - 1) // query_tile, pl.INDEX)
     width = pl.tensor.dim(output, 1)
+    score_width = width
+    if ordered_keys:
+        key_limit = pl.tensor.dim(decoded_keys, 0)
+        if packed_pages:
+            key_limit = key_limit // pl.tensor.dim(block_table, 0)
+        score_width = pl.min(width, key_limit)
     table_width = pl.tensor.dim(block_table, 1)
     cache_pages = pl.tensor.dim(decoded_keys, 0) // 128
     if ordered_keys:
@@ -1316,7 +1322,7 @@ def _prefill_index_scores(
             floor = pl.reinterpret_view(floor_bits, pl.FP32)
             for token in pl.range(worker, num_tokens, clear_workers):
                 group = token // query_tile
-                panels = _index_score_panels(lengths, group, width, num_tokens, key_begin, query_tile, tile_n, skip_short)
+                panels = _index_score_panels(lengths, group, score_width, num_tokens, key_begin, query_tile, tile_n, skip_short)
                 for begin in pl.range(panels * tile_n, width, 128):
                     pl.store(pl.set_validshape(floor, 1, pl.min(128, width - begin)), [token, begin], output)
         clear_deps[0] = clear_tid
@@ -1325,7 +1331,7 @@ def _prefill_index_scores(
     query_bf16 = pl.reshape(query, [query_rows, INDEX_DIM])
     requests = pl.tensor.dim(block_table, 0)
     lane_cols = tile_n // 2
-    score_workers = pl.max(1, pl.min(pl.min(groups * ((width + tile_n - 1) // tile_n), INDEX_SCORE_WORKERS), pl.system.available_cluster_count()))
+    score_workers = pl.max(1, pl.min(pl.min(groups * ((score_width + tile_n - 1) // tile_n), INDEX_SCORE_WORKERS), pl.system.available_cluster_count()))
     with pl.spmd(score_workers, name_hint="prefill_index_mx_scores", deps=[clear_deps[0]],
                  optimizations=[pl.cross_core_slot(slot_num=2, local_slot_num=1)]) as score_tid:
         worker = pl.tile.get_block_idx()
@@ -1338,7 +1344,7 @@ def _prefill_index_scores(
             invalid_bits = pl.tile.full([1, tile_n // 2], dtype=pl.INT32, value=-8388608)
             invalid = pl.reinterpret_view(invalid_bits, pl.FP32)
         for group in pl.range(first_group, groups, score_workers):
-            panels = _index_score_panels(lengths, group, width, num_tokens, key_begin, query_tile, tile_n, skip_short)
+            panels = _index_score_panels(lengths, group, score_width, num_tokens, key_begin, query_tile, tile_n, skip_short)
             if panel_lane < panels:
                 token = group * query_tile
                 request = pl.cast(0, pl.INT32)
@@ -1405,7 +1411,7 @@ def _prefill_index_scores(
                             weighted = pl.cast(pl.cast(weighted, pl.BF16, mode="rint"), pl.FP32)
                             for row in pl.unroll(head_rows // INDEX_H):
                                 row_token = token + part * (head_rows // INDEX_H) + row
-                                if row_token < num_tokens and lane_offset < width:
+                                if row_token < num_tokens and lane_offset < score_width:
                                     heads = pl.tile.slice(weighted, [INDEX_H, tile_n // 2], [row * INDEX_H, 0])
                                     sum_tmp = pl.create_tile([INDEX_H, tile_n // 2], dtype=pl.FP32)
                                     sums = pl.cast(pl.col_sum(heads, tmp_tile=sum_tmp), pl.BF16, mode="rint")
@@ -1442,7 +1448,7 @@ def _prefill_index_scores(
                                                 pl.tile.write(peaks, [0, blocks - 1], 1e30)
                                             pl.store(pl.set_validshape(peaks, 1, blocks),
                                                      [row_token, lane_offset // CANDIDATE_BLOCK_SIZE], auxiliary)
-                                    cols = pl.min(lane_cols, width - lane_offset)
+                                    cols = pl.min(lane_cols, score_width - lane_offset)
                                     pl.store(pl.set_validshape(masked, 1, cols), [row_token, lane_offset], output)
     return score_tid
 
@@ -1517,9 +1523,12 @@ def _score_dense_band(
     """Keep query and diagonal weights in L0 while streaming ordered key panels."""
     groups = (count + 3) // 4
     width = pl.tensor.dim(scores, 1)
+    score_width = width
+    if not pool_keys and not packed:
+        score_width = pl.min(width, pl.tensor.dim(keys, 0))
     query_heads = pl.tensor.dim(query, 0) * INDEX_H
     flat = pl.reshape(query, [query_heads, INDEX_DIM])
-    workers = pl.min(pl.min(groups * ((width + 255) // 256), INDEX_SCORE_WORKERS), pl.system.available_cluster_count())
+    workers = pl.min(pl.min(groups * ((score_width + 255) // 256), INDEX_SCORE_WORKERS), pl.system.available_cluster_count())
     entry = pl.array.create(1, pl.TASK_ID)
     entry[0] = ready
     with pl.spmd(workers, name_hint="prefill_index_cube_scores", deps=[entry[0]]) as calculated:
@@ -1533,7 +1542,7 @@ def _score_dense_band(
             if pool_keys:
                 panels = width // 256
             else:
-                panels = _index_score_panels(lengths, group, width, count, key_begin, 4, 256, skip_short)
+                panels = _index_score_panels(lengths, group, score_width, count, key_begin, 4, 256, skip_short)
             if stripe < panels:
                 token = group * 4
                 key_base = pl.cast(0, pl.INDEX)
@@ -2495,7 +2504,10 @@ def _stream_ordered_index(
     bank_rows = rows
     if dense_scores:
         bank_rows = (rows + 3) // 4 * 4
-    scores = pl.create_tensor([2 * bank_rows, INDEX_BAND_TILE], dtype=score_type)
+    band_cols = pl.min(width, INDEX_BAND_TILE)
+    if dense_scores:
+        band_cols = (band_cols + 255) // 256 * 256
+    scores = pl.create_tensor([2 * bank_rows, band_cols], dtype=score_type)
     state = pl.create_tensor([rows, TOPK_PAIR_WIDTH], dtype=pl.FP32)
     block_cols = 1
     pair_cols = 1
@@ -2520,10 +2532,8 @@ def _stream_ordered_index(
     for key_begin in pl.range(0, pl.max(1, maximum_visible), INDEX_BAND_TILE):
         with pl.scope():
             slot = key_begin // INDEX_BAND_TILE % 2
-            cols = pl.min(width - key_begin, INDEX_BAND_TILE)
-            if dense_scores:
-                cols = (cols + 255) // 256 * 256
-            band = pl.slice(scores, [bank_rows, cols], [slot * bank_rows, 0])
+            band = scores[slot * bank_rows : slot * bank_rows + bank_rows, :]
+            active_band = band[:rows, :]
             maxima = pl.slice(block_scores, [rows, block_cols], [slot * rows, 0])
             key_rows = pl.min(INDEX_BAND_TILE, pl.tensor.dim(decoded_keys, 0) - key_begin)
             keys = pl.slice(decoded_keys, [key_rows, INDEX_DIM], [key_begin, 0])
@@ -2536,7 +2546,7 @@ def _stream_ordered_index(
                                            0, band_ready, key_begin, skip_short=c2a, packed=False, paired=False, stagger=False, pool_keys=False)
             else:
                 scored = _score_ordered_index_queries(
-                    query, weights, keys, table, requests, lengths, band, maxima,
+                    query, weights, keys, table, requests, lengths, active_band, maxima,
                     count, band_ready, cache_pages, key_begin, c2a=c2a, collect_blocks=not c2a,
                 )
             next_begin = key_begin + INDEX_BAND_TILE
@@ -2545,7 +2555,7 @@ def _stream_ordered_index(
                 destination = pl.slice(decoded_keys, [next_rows, INDEX_DIM], [next_begin, 0])
                 decode_ready[0] = _decode_index_pages(cache, cache_scale, table, destination, next_begin, cache_ready, 1, request, packed_pages=False, packed_slots=0)
             ranked = _update_stream_topk(
-                pl.slice(band, [rows, cols], [0, 0]), lengths, state, maxima, pool_state, pool_ids, requests, table, output,
+                active_band, lengths, state, maxima, pool_state, pool_ids, requests, table, output,
                 count, key_begin, width, cache_pages, next_begin >= maximum_visible, scored, prior_rank, c2a=c2a,
                 collect=dense_scores and not c2a, bf_scores=dense_scores, variable_band=False, finish_visible=False,
             )
@@ -4443,6 +4453,7 @@ def l2_prefill_indexer_validation(
     pool_counts: pl.InOut[pl.Tensor[[T_DYN], pl.INT32]],
     pool_scores: pl.InOut[pl.Tensor[[T_DYN, INDEX_POOL_SCORE_DYN], pl.FP32]],
     pool_topk: pl.InOut[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
+    stream_c1a: pl.InOut[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
 ):
     entry = pl.system.task_dummy(deps=[])
     raw_weights = pl.create_tensor([pl.tensor.dim(weights, 0), INDEX_H], dtype=pl.BF16)
@@ -4500,7 +4511,22 @@ def l2_prefill_indexer_validation(
         pool_scores, lengths, request_ids, table, pool_ids, pool_counts, pool_topk,
         num_tokens, rescored, pool=True,
     )
-    return query, weights, scores, c1a, c2a, pool_ids, pool_counts, pool_scores, pool_topk
+    stream_pages = pl.tensor.dim(table, 1)
+    stream_width = stream_pages * 128
+    stream_decoded_rows = (stream_pages + 1) // 2 * 256
+    stream_keys = pl.create_tensor([stream_decoded_rows, INDEX_DIM], dtype=pl.BF16)
+    stream_decoded = _decode_index_pages(
+        cache, cache_scale, table, stream_keys, 0, prepared, 1, 0, packed_pages=False, packed_slots=0,
+    )
+    stream_pool_ids = pl.create_tensor([pl.tensor.dim(pool_ids, 0), pl.tensor.dim(pool_ids, 1)], dtype=pl.INT32)
+    stream_pool_counts = pl.create_tensor([pl.tensor.dim(pool_counts, 0)], dtype=pl.INT32)
+    _stream_ordered_index(
+        query, raw_weights, cache, cache_scale, stream_keys, table, request_ids, lengths,
+        stream_pool_ids, stream_pool_counts, stream_c1a,
+        num_tokens, stream_width, stream_width, pl.tensor.dim(cache, 0), 0, stream_width,
+        stream_decoded, prepared, prepared, c2a=False, dense_scores=False, score_type=pl.FP32,
+    )
+    return query, weights, scores, c1a, c2a, pool_ids, pool_counts, pool_scores, pool_topk, stream_c1a
 
 
 @pl.jit
@@ -4550,6 +4576,7 @@ def golden_prefill_indexer_validation(tensors):
         compact = torch.arange(positions.numel())[present]
         tensors["pool_scores"][token, compact] = reference["scores"][token, positions[present]]
     tensors["pool_topk"][:active] = reference["c1a"][:active]
+    tensors["stream_c1a"][:active] = reference["c1a"][:active]
 
 
 # Logical table capacity, followed by (request slot, visible compressed keys) for each query.
@@ -5221,12 +5248,13 @@ elif __name__ == "__main__":
                       pool_ids=torch.full((16, capacity), -1, dtype=torch.int32),
                       pool_counts=torch.zeros(16, dtype=torch.int32),
                       pool_scores=torch.full((16, capacity * 8), 23.5),
-                      pool_topk=torch.full((16, INDEX_TOPK), -1, dtype=torch.int32))
+                      pool_topk=torch.full((16, INDEX_TOPK), -1, dtype=torch.int32),
+                      stream_c1a=torch.full((16, INDEX_TOPK), -1, dtype=torch.int32))
         specs = [ScalarSpec(name, torch.int32, value) if name == "num_tokens"
                  else TensorSpec(name, list(value.shape), value.dtype, init_value=value)
                  for name, value in values.items()]
         exact = ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
-        comparisons = {name: exact for name in ("query", "c1a", "c2a", "pool_ids", "pool_counts", "pool_topk")}
+        comparisons = {name: exact for name in ("query", "c1a", "c2a", "pool_ids", "pool_counts", "pool_topk", "stream_c1a")}
         comparisons.update(weights=ratio_allclose(atol=0.003, rtol=1.0 / 128.0, max_error_ratio=0.0),
                            scores=compare_index_scores, pool_scores=compare_pool_scores)
         result = run(

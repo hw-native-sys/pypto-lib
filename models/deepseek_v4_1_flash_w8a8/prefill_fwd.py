@@ -114,9 +114,9 @@ def _validate_layer_taps(
 
 @pl.jit
 def _validate_decoder_replay(
-    slots: pl.InOut[pl.Tensor[[48, 32], pl.FP32]],
     row_ids: pl.Tensor[[16], pl.INT32],
     first_layer: pl.Scalar[pl.INT32],
+    slots: pl.InOut[pl.Tensor[[48, 32], pl.FP32]],
     output: pl.Out[pl.Tensor[[16, 32], pl.FP32]],
 ):
     encoder = _hidden_slot(20, first_layer, 19, 16)
@@ -127,7 +127,7 @@ def _validate_decoder_replay(
     gather_rows(source, row_ids, target, ready, 32)
     with pl.at(level=pl.Level.CORE_GROUP):
         output[:, :] = target[:, :]
-    return output
+    return slots, output
 
 
 def validate_decoder_replay(device, *, sim=False):
@@ -146,9 +146,9 @@ def validate_decoder_replay(device, *, sim=False):
             tensors["slots"][32:].copy_(expected)
 
         result = run(fn=_validate_decoder_replay, specs=[
-            TensorSpec("slots", [48, 32], torch.float32, init_value=slots.clone()),
             TensorSpec("row_ids", [16], torch.int32, init_value=rows),
             ScalarSpec("first_layer", torch.int32, start),
+            TensorSpec("slots", [48, 32], torch.float32, init_value=slots.clone()),
             TensorSpec("output", [16, 32], torch.float32),
         ], golden_fn=golden, config=dict(backend_type="a2a3", execution_mode=sim, device_id=device),
             rtol=0.0, atol=0.0)

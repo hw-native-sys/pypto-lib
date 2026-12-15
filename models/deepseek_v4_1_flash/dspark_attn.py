@@ -71,7 +71,7 @@ def dspark_attn(
     q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, q,
+        window_slots, window_cache, tokens, q, None, 0,
     )
     attn_payload, attn_scales = decode_mla(
         q, window_indices, window_cache, window_indices, window_cache,
@@ -115,7 +115,7 @@ def l2_dspark_attn(
     next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
     next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
-):
+) -> None:
     previous.bind_dynamic(0, T_DYN)
     qkv_rope_table.bind_dynamic(0, DECODE_ROPE_ROWS_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
@@ -265,7 +265,8 @@ def build_attention_specs(seed: int = 43, *, param_names=None):
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="V4.1 DSpark non-causal SWA validation")
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="V4.1 DSpark non-causal SWA validation")
+    parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)

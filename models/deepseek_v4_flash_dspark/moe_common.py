@@ -14,6 +14,8 @@ import sys
 
 import config
 
+from eplb import EPLB_ABI_VERSION as EPLB_ABI_VERSION
+
 # Sub-kernels freeze EP / n_routed_experts into their shapes at import
 # time. Configure the shared shape contract before either phase imports them.
 _EP_CHOICES = (2, 4, 8, 16)
@@ -70,7 +72,6 @@ N_PHYSICAL_EXPERTS = N_EXPERTS_GLOBAL + NUM_REDUNDANT_EXPERTS
 if NUM_REDUNDANT_EXPERTS < 0 or N_PHYSICAL_EXPERTS % N_RANKS:
     raise ValueError("Physical expert capacity must be non-negative and divisible by EP")
 EPLB_ENABLED = "--enable-eplb" in sys.argv
-EPLB_ABI_VERSION = 1
 EPLB_LAYERS = _parse_int_argv("--weight-bank-size", 1)
 EPLB_BANK_ROWS = EPLB_LAYERS * N_EXPERTS_GLOBAL
 N_LOCAL = N_PHYSICAL_EXPERTS // N_RANKS
@@ -178,11 +179,11 @@ def _golden_moe_single(tensors):
                 slot = int(all_physical[src][t, k].item())
                 send_counts[src, slot // N_LOCAL, slot % N_LOCAL] += 1
     if eplb_on:
-        load = torch.zeros(N_RANKS, EPLB_LAYERS, META_SLOTS, dtype=torch.int32)
         for dst in range(N_RANKS):
-            for loc_e in range(N_LOCAL):
-                load[dst, layer_bank, loc_e] = int(send_counts[:, dst, loc_e].sum().item())
-        tensors["eplb_load"][:] = load
+            if tensors["eplb_control"][dst, 1] != 0:
+                row = tensors["eplb_load"][dst, layer_bank]
+                row.zero_()
+                row[:N_LOCAL] = send_counts[:, dst].sum(dim=0)
 
     # Stages 4-5: dispatch replay + routed expert per dst. Also rank-independent
     # (each recv row's SwiGLU output depends only on that row), so compute once.
@@ -414,7 +415,7 @@ def _shared_weights():
     return weights
 
 
-def _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds):
+def _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds, *, record_eplb=True):
     import torch
     from golden import ScalarSpec, TensorSpec
 
@@ -539,7 +540,7 @@ def _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds):
     def init_eplb_control():
         control = torch.zeros(N_RANKS, 2, dtype=torch.int32)
         control[:, 0] = 1  # route epoch
-        control[:, 1] = 1  # publish per-slot loads
+        control[:, 1] = int(record_eplb)
         return control
 
     specs = [
@@ -570,7 +571,8 @@ def _build_tensor_specs(layer_id, num_tokens, routing, fixture_rounds):
         # Expose unwritten rows in the standalone InOut result.
         TensorSpec("x_next", x_hc_shape, torch.float32, init_value=float("nan") if retain_round_axis else None),
         TensorSpec("eplb_load", [N_RANKS, EPLB_LAYERS, META_SLOTS], torch.int32,
-                   init_value=lambda: torch.zeros(N_RANKS, EPLB_LAYERS, META_SLOTS, dtype=torch.int32)),
+                   init_value=lambda: torch.full((N_RANKS, EPLB_LAYERS, META_SLOTS), -7, dtype=torch.int32),
+                   resident="stacked"),
         ScalarSpec("layer_id",         torch.int32,                      layer_id),
         ScalarSpec("num_tokens",       torch.int32,                      num_tokens),
     ]

@@ -51,6 +51,7 @@ from prefill_o_proj import (
 if TP_SIZE == 1:
     from prefill_o_proj import gather_o_proj_full_weights
 from prefill_sparse_attn import (
+    CSA_COMPRESSED_PAGE_LIMIT as SPARSE_CMP_TABLE_COLS,
     HEAD_TILE as SPARSE_ROPE_HEAD_TILE,
     SPARSE_ROPE_ROWS,
     prepare_sparse_attn_rope,
@@ -204,11 +205,11 @@ def _prefill_attention_swa(
                 valid_block_mask[idx_t : idx_t + 1, 0:VALID_BLOCK_MASK_COLS] = mask_row
 
     request_count = pl.tensor.dim(block_table, 0)
-    cmp_block_table_dummy = pl.create_tensor([request_count, SPARSE_CMP_MAX_BLOCKS], dtype=pl.INT32)
+    cmp_block_table_dummy = pl.create_tensor([request_count, SPARSE_CMP_TABLE_COLS], dtype=pl.INT32)
     cmp_kv_dummy = pl.create_tensor([CMP_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], dtype=pl.BF16)
     cmp_indices_dummy = pl.create_tensor([t_dim, IDX_TOPK], dtype=pl.INT32)
     for request in pl.spmd(request_count, name_hint="prefill_swa_cmp_dummy_init"):
-        cmp_block_table_dummy[request : request + 1, :] = pl.full([1, SPARSE_CMP_MAX_BLOCKS], dtype=pl.INT32, value=0)
+        cmp_block_table_dummy[request : request + 1, :] = pl.full([1, SPARSE_CMP_TABLE_COLS], dtype=pl.INT32, value=0)
     for dummy_block in pl.spmd((t_dim + 7) // 8, name_hint="prefill_swa_cmp_indices_dummy_init"):
         for dummy_offset in pl.range(8):
             dummy_t = dummy_block * 8 + dummy_offset
@@ -301,11 +302,11 @@ def prefill_attention_swa_cp_core(
                 valid_block_mask[idx_t : idx_t + 1, 0:VALID_BLOCK_MASK_COLS] = mask_row
 
     request_count = pl.tensor.dim(block_table, 0)
-    cmp_block_table_dummy = pl.create_tensor([request_count, SPARSE_CMP_MAX_BLOCKS], dtype=pl.INT32)
+    cmp_block_table_dummy = pl.create_tensor([request_count, SPARSE_CMP_TABLE_COLS], dtype=pl.INT32)
     cmp_kv_dummy = pl.create_tensor([CMP_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], dtype=pl.BF16)
     cmp_indices_dummy = pl.create_tensor([q_dim, IDX_TOPK], dtype=pl.INT32)
     for request in pl.spmd(request_count, name_hint="prefill_swa_cp_cmp_dummy_init"):
-        cmp_block_table_dummy[request : request + 1, :] = pl.full([1, SPARSE_CMP_MAX_BLOCKS], dtype=pl.INT32, value=0)
+        cmp_block_table_dummy[request : request + 1, :] = pl.full([1, SPARSE_CMP_TABLE_COLS], dtype=pl.INT32, value=0)
     for dummy_block in pl.spmd((q_dim + 7) // 8, name_hint="prefill_swa_cp_cmp_indices_dummy_init"):
         for dummy_offset in pl.range(8):
             dummy_t = dummy_block * 8 + dummy_offset
