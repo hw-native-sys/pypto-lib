@@ -670,6 +670,8 @@ def _qkv_cube(
     up_full_width = up_full_tasks * UP_N_TILE
     up_tail_n = (query_width - up_full_width) // QKV_CLUSTERS
     up_tasks = up_full_tasks + (up_batch_count - 1) * QKV_CLUSTERS
+    for slot in pl.unroll(2):
+        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
     for up_task in pl.range(cube, up_tasks, cores):
         if up_batch_count == 1:
             is_tail = False
@@ -704,8 +706,6 @@ def _qkv_cube(
         # accumulators, and each 256-wide K panel is consumed in two K128 steps.
         up_acc0 = pl.tile.create([256, UP_N_TILE // 2], dtype=pl.FP32, target_memory=pl.Mem.Acc)
         up_acc1 = pl.tile.create([256, UP_N_TILE // 2], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-        for slot in pl.unroll(2):
-            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
         for phase in pl.unroll(3):
             if phase == 0:
                 begin, end = 0, 1
@@ -935,11 +935,11 @@ def _qkv_cube(
                             acc_phase=pl.AccPhase.Partial,
                         )
                     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-        for slot in pl.unroll(2):
-            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
         # Release the reused L1 B-scale slot after the last MTE1 read.
         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 7, core_type=pl.KernelType.AIC)
         pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 7, core_type=pl.KernelType.AIC)
+    for slot in pl.unroll(2):
+        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
     # Wait for the final output store before this cube returns.
     pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
     pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
