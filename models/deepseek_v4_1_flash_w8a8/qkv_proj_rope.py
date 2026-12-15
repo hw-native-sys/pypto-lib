@@ -18,7 +18,7 @@ from gemm import (
 )
 from quant import (
     _quantize_prefill_rows, _tile_rsqrt_for_norm, normalize_quantize_prefill_projection,
-    normalize_quantize_projection_activation, quantize_projection_activation,
+    normalize_quantize_projection_activation, quantize_projection_activation_5120,
 )
 from rmsnorm import golden_rms_norm, rms_norm
 
@@ -512,7 +512,7 @@ def _bf16_qkv_input(x: pl.Tensor, scale_slot: pl.Tensor, num_tokens: pl.Scalar[p
 
 @pl.jit.inline(auto_scope=False)
 def _int8_qkv_input(x: pl.Tensor, scale_slot: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
-    return quantize_projection_activation(x, num_tokens, D, True, True)
+    return quantize_projection_activation_5120(x, num_tokens, True, True)
 
 
 # Bind the native GEMM before tracing so the compiler only sees one operand dtype.

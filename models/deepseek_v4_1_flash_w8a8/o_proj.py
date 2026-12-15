@@ -432,30 +432,33 @@ def make_native_project_output(*, prefill, b1_rotated):
                 else:
                     combine_reference_partials(partials, output, num_tokens)
         elif TP_SIZE == 2:
-            reference_part(projected, wo_b, output, num_tokens, 0, 0)
-            reference_part(projected, wo_b, output, num_tokens, 2048, D)
-        elif not prefill and num_tokens == 1:
-            project_b(
-                projected, wo_b, output, num_tokens,
-                LOCAL_O_WIDTH, D, DECODE_B1_O_B_N_TILE, K_TILE, 24, "proj_o_b_b1",
-                0, 0, 16, stages=2, weight_offset=0,
-            )
-        elif prefill and num_tokens >= PREFILL_O_M_TILE:
-            prefill_b(
-                projected, wo_b, output, num_tokens,
-                LOCAL_O_WIDTH, D, PREFILL_O_N_TILE, K_TILE, 24, "proj_o_b", 0, 0, PREFILL_O_M_TILE, stages=2, weight_offset=0,
-            )
-        elif num_tokens >= 64:
-            project_b(
-                projected, wo_b, output, num_tokens,
-                LOCAL_O_WIDTH, D, 256, K_TILE, 24, "proj_o_b", 0, 0, 64, stages=1, weight_offset=0,
-            )
+            reference_part(projected, wo_b, pl.slice(output, [tokens, D], [0, 0]), num_tokens, 0, 0)
+            reference_part(projected, wo_b, pl.slice(output, [tokens, D], [0, D]), num_tokens, 2048, 0)
         else:
-            project_b(
-                projected, wo_b, output, num_tokens,
-                LOCAL_O_WIDTH, D, O_B_N_TILE, K_TILE, 24, "proj_o_b",
-                0, 0, 16, stages=1, weight_offset=0,
-            )
+            out_tile = pl.slice(output, [tokens, D], [0, 0])
+            if not prefill and num_tokens == 1:
+                project_b(
+                    projected, wo_b, out_tile, num_tokens,
+                    LOCAL_O_WIDTH, D, DECODE_B1_O_B_N_TILE, K_TILE, 24, "proj_o_b_b1",
+                    0, 0, 16, stages=2, weight_offset=0,
+                )
+            elif prefill and num_tokens >= PREFILL_O_M_TILE:
+                prefill_b(
+                    projected, wo_b, out_tile, num_tokens,
+                    LOCAL_O_WIDTH, D, PREFILL_O_N_TILE, K_TILE, 24, "proj_o_b",
+                    0, 0, PREFILL_O_M_TILE, stages=2, weight_offset=0,
+                )
+            elif num_tokens >= 64:
+                project_b(
+                    projected, wo_b, out_tile, num_tokens,
+                    LOCAL_O_WIDTH, D, 256, K_TILE, 24, "proj_o_b", 0, 0, 64, stages=1, weight_offset=0,
+                )
+            else:
+                project_b(
+                    projected, wo_b, out_tile, num_tokens,
+                    LOCAL_O_WIDTH, D, O_B_N_TILE, K_TILE, 24, "proj_o_b",
+                    0, 0, 16, stages=1, weight_offset=0,
+                )
         return output
 
     return project_output

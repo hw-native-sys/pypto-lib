@@ -227,6 +227,7 @@ def eplb_map_routes(
 ):
     """Map logical top-k expert IDs to physical EP slots via EPLB replica tables."""
     capacity = pl.tensor.dim(logical_ids, 0)
+    replicas = pl.cast(pl.tensor.dim(logical_to_physical, 1), pl.INT32)
     workers = pl.min(capacity, pl.system.available_aiv_count())
     layer_base = (layer_id % bank_layers) * n_logical
     with pl.spmd(workers, name_hint="eplb_select_replica"):
@@ -238,7 +239,7 @@ def eplb_map_routes(
                     logical = pl.read(logical_ids, [row, lane])
                     if logical >= 0 and logical < n_logical:
                         table_row = layer_base + logical
-                        cnt = pl.max(pl.read(replica_count, [table_row]), 1)
+                        cnt = pl.min(pl.max(pl.read(replica_count, [table_row]), 1), replicas)
                         seed = row + lane * 3 + rank * 7 + layer_id * 11
                         replica = seed % cnt
                         phys = pl.read(logical_to_physical, [table_row, replica])
@@ -930,6 +931,10 @@ def _build_eplb_validation_specs():
         for rep_idx, phys in enumerate(replicas):
             logical_to_physical[layer1 + expert, rep_idx] = phys
 
+    # Exercise both bounds with the last bank selected.
+    replica_count[layer1 + 3] = _EPLB_TEST_MAX_REPLICAS + 1
+    replica_count[layer1 + 6] = 0
+
     return [
         TensorSpec("logical_ids", [rows, TOPK], torch.int32, init_value=logical_ids),
         TensorSpec(
@@ -968,7 +973,7 @@ def _golden_eplb_validation(tensors):
             logical = int(logical_ids[row, lane].item())
             if row < num_tokens and 0 <= logical < _EPLB_TEST_LOGICAL:
                 table_row = layer_base + logical
-                cnt = max(int(replica_count[table_row].item()), 1)
+                cnt = min(max(int(replica_count[table_row].item()), 1), logical_to_physical.shape[1])
                 seed = row + lane * 3 + rank * 7 + layer_id * 11
                 phys = int(logical_to_physical[table_row, seed % cnt].item())
                 expected_phys[row, lane] = phys
