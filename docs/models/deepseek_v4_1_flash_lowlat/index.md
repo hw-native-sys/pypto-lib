@@ -49,6 +49,20 @@ The same handoff feeds the next attention layer across ordinary MoE boundaries, 
 
 Each rank runs 88 mesh exchanges per decode across TP2, TP4 and TP8 (two for target and draft embeddings, 43 after `proj_o_b`, and 43 after `mega_moe`).
 
+Compile with `--greedy` when every row of the request uses greedy sampling.
+All ranks then exchange the winning target scores and token IDs and retain the first
+target BF16 logits row. The draft keeps its base logits on the vocabulary
+owner. Each of the five Markov steps exchanges winners after adding the
+predecessor bias. Equal scores select the lowest global token ID.
+
+The default recurrent state includes dense proposal probabilities for
+callers that read those bytes. With `--compact-greedy-proposals`, the state
+encodes a greedy proposal as a point mass at its stored token ID. Stochastic
+verification can consume either representation, including after a change in
+sampling policy. Use the default graph for positive-temperature or mixed
+sampling. It retains the vocabulary distribution and applies top-k and
+top-p filters.
+
 ## Entry points
 
 With the project environment active, run the independent Torch comparisons on CPU with
