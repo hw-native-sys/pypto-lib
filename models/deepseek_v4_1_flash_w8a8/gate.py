@@ -201,6 +201,7 @@ def gate_from_fp32(
         and capacity > PREFILL_GATE_PANEL_TILE
         and capacity % PREFILL_GATE_PANEL_TILE == 0
     ):
+        route_cols = pl.tensor.dim(indices, 1)
         full_rows = capacity // PREFILL_GATE_PANEL_TILE * PREFILL_GATE_PANEL_TILE
         for start in pl.parallel(0, full_rows, PREFILL_GATE_PANEL_TILE):
             with pl.scope():
@@ -208,8 +209,8 @@ def gate_from_fp32(
                 rows = pl.min(PREFILL_GATE_PANEL_TILE, pl.max(num_tokens - start, 0))
                 _route_gate_panel(
                     pl.slice(xg_buf, [PREFILL_GATE_PANEL_TILE, D], [start, 0]), gate_w, gate_bias, rows,
-                    pl.slice(indices, [PREFILL_GATE_PANEL_TILE, top_k], [start, 0]),
-                    pl.slice(weights, [PREFILL_GATE_PANEL_TILE, top_k], [start, 0]),
+                    pl.slice(indices, [PREFILL_GATE_PANEL_TILE, route_cols], [start, 0]),
+                    pl.slice(weights, [PREFILL_GATE_PANEL_TILE, route_cols], [start, 0]),
                     PREFILL_GATE_PANEL_TILE, decode,
                     n_experts=n_experts, top_k=top_k)
     else:
@@ -498,6 +499,8 @@ def _gate_panel_from_fp32(
 
 
 VALIDATION_ROWS = 64
+PREFILL_PANEL_VALIDATION_ROWS = PREFILL_GATE_PANEL_TILE * 2
+PREFILL_ROUTE_WIDTH = 8
 
 
 def make_gate_validation(n_experts=N_EXPERTS, top_k=TOPK):
@@ -523,6 +526,36 @@ def make_gate_validation(n_experts=N_EXPERTS, top_k=TOPK):
 
 
 l2_gate = make_gate_validation()
+
+
+@pl.jit
+def l2_gate_prefill_panel(
+    xg_buf: pl.Tensor[[PREFILL_PANEL_VALIDATION_ROWS, D], pl.FP32],
+    gate_weight: pl.Tensor[[N_EXPERTS, D], pl.FP32],
+    gate_bias: pl.Tensor[[N_EXPERTS], pl.FP32],
+    num_tokens: pl.Scalar[pl.INT32],
+    indices: pl.Out[pl.Tensor[[PREFILL_PANEL_VALIDATION_ROWS, PREFILL_ROUTE_WIDTH], pl.INT32]],
+    weights: pl.Out[pl.Tensor[[PREFILL_PANEL_VALIDATION_ROWS, PREFILL_ROUTE_WIDTH], pl.FP32]],
+):
+    """Exercise multi-panel Prefill routing into an 8-column MoE route buffer."""
+    gate_from_fp32(
+        xg_buf, gate_weight, gate_bias, num_tokens, indices, weights,
+        PREFILL_PANEL_VALIDATION_ROWS, decode=False, n_experts=N_EXPERTS, top_k=TOPK,
+    )
+    return indices, weights
+
+
+def golden_gate_prefill_panel(tensors):
+    """Validate 6-column routes placed at stride 8 across Prefill panels."""
+    active = int(tensors["num_tokens"])
+    tensors["indices"].zero_()
+    tensors["weights"].zero_()
+    if active:
+        weights, indices = golden_gate_reference(
+            tensors["xg_buf"][:active], tensors["gate_weight"], tensors["gate_bias"], top_k=TOPK,
+        )
+        tensors["indices"][:active, :TOPK] = indices
+        tensors["weights"][:active, :TOPK] = weights
 
 
 def golden_gate(tensors):
@@ -600,5 +633,33 @@ if __name__ == "__main__":
         records.append(dict(case=label, count=count, passed=result.passed, work_dir=str(result.work_dir)))
         if not result.passed:
             raise RuntimeError(result.error)
+
+    panel_count = 17 if args.sim else PREFILL_GATE_PANEL_TILE + 17
+    panel_source = torch.zeros(PREFILL_PANEL_VALIDATION_ROWS, D, dtype=torch.float32)
+    panel_rows = torch.randn(
+        panel_count, D, generator=torch.Generator().manual_seed(4104),
+    ).bfloat16().float()
+    panel_source[:panel_count] = panel_rows
+    panel_specs = [
+        TensorSpec("xg_buf", [PREFILL_PANEL_VALIDATION_ROWS, D], torch.float32, init_value=panel_source),
+        TensorSpec("gate_weight", [N_EXPERTS, D], torch.float32, init_value=gate_weight),
+        TensorSpec("gate_bias", [N_EXPERTS], torch.float32, init_value=gate_bias),
+        ScalarSpec("num_tokens", torch.int32, panel_count),
+        TensorSpec("indices", [PREFILL_PANEL_VALIDATION_ROWS, PREFILL_ROUTE_WIDTH], torch.int32),
+        TensorSpec("weights", [PREFILL_PANEL_VALIDATION_ROWS, PREFILL_ROUTE_WIDTH], torch.float32),
+    ]
+    panel_result = run(
+        l2_gate_prefill_panel,
+        panel_specs,
+        golden_fn=golden_gate_prefill_panel,
+        config=dict(backend_type=args.platform, execution_mode=args.sim, device_id=args.device),
+        compare_fn={"indices": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0),
+                    "weights": ratio_allclose(atol=1e-6, rtol=3e-5, max_error_ratio=0.0)},
+        compile_only=args.compile_only,
+    )
+    records.append(dict(case="prefill-panel-8col", count=panel_count, passed=panel_result.passed,
+                        work_dir=str(panel_result.work_dir)))
+    if not panel_result.passed:
+        raise RuntimeError(panel_result.error)
     if args.report:
         args.report.write_text(json.dumps(dict(cases=records), indent=2) + "\n")

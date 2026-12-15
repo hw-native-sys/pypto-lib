@@ -302,8 +302,8 @@ def decode_encoder(
     idle_rank = TP_SIZE == 1 and attention_count == 0 and local_moe_tokens == 0
     use_overlap = TP_SIZE == 1 and all_two_rows == 0
     prior_round = pl.array.create(1, pl.TASK_ID)
+    idle_reuse = pl.array.create(1, pl.TASK_ID)
     if TP_SIZE == 1:
-        idle_reuse = pl.array.create(1, pl.TASK_ID)
         if idle_rank:
             idle_reuse[0] = _idle_round_entry(x_hc)
     ffn_input = pl.create_tensor([tokens, D], dtype=pl.BF16)
@@ -560,8 +560,8 @@ def decode_decoder(
     idle_rank = TP_SIZE == 1 and attention_count == 0 and local_moe_tokens == 0
     use_overlap = TP_SIZE == 1 and all_two_rows == 0
     prior_round = pl.array.create(1, pl.TASK_ID)
+    idle_reuse = pl.array.create(1, pl.TASK_ID)
     if TP_SIZE == 1:
-        idle_reuse = pl.array.create(1, pl.TASK_ID)
         if idle_rank:
             idle_reuse[0] = _idle_round_entry(x_hc)
     ffn_input = pl.create_tensor([tokens, D], dtype=pl.BF16)

@@ -717,9 +717,14 @@ def l2_validate_decode_metadata(
     seed_payload: pl.Tensor[[DSPARK_MAX_REQS, SEED_PAYLOAD_WIDTH], pl.INT64],
     draft_ids: pl.Tensor[[DSPARK_MAX_REQS, DRAFT_QUERY_ROWS], pl.INT32],
     target_sampled_ids: pl.Tensor[[TARGET_CAPACITY, 8], pl.INT32],
+    generations_step2: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    can_speculate_step2: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    seed_payload_step2: pl.Tensor[[DSPARK_MAX_REQS, SEED_PAYLOAD_WIDTH], pl.INT64],
+    draft_ids_step2: pl.Tensor[[DSPARK_MAX_REQS, DRAFT_QUERY_ROWS], pl.INT32],
+    target_sampled_ids_step2: pl.Tensor[[TARGET_CAPACITY, 8], pl.INT32],
     embedding: pl.Tensor[[16, D], pl.BF16],
-    freqs_cos: pl.Tensor[[2, 64, ROPE_HALF], pl.FP32],
-    freqs_sin: pl.Tensor[[2, 64, ROPE_HALF], pl.FP32],
+    freqs_cos: pl.Tensor[[2, 256, ROPE_HALF], pl.FP32],
+    freqs_sin: pl.Tensor[[2, 256, ROPE_HALF], pl.FP32],
     window_table: pl.Tensor[[DSPARK_MAX_REQS, 2], pl.INT32],
     window_ring_lens: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
     c2a_table: pl.Tensor[[DSPARK_MAX_REQS, 2], pl.INT32],
@@ -735,31 +740,25 @@ def l2_validate_decode_metadata(
     proposal_active: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
     anchor_tokens: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
     draft_slots: pl.Out[pl.Tensor[[DRAFT_CAPACITY], pl.INT64]],
+    draft_indices: pl.Out[pl.Tensor[[DRAFT_CAPACITY, DRAFT_ATTENTION_INDICES], pl.INT32]],
     active_widths: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
     position_ids: pl.Out[pl.Tensor[[TARGET_CAPACITY], pl.INT32]],
+    accepted_ids_step1: pl.Out[pl.Tensor[[DSPARK_MAX_REQS, VERIFY_ROWS], pl.INT32]],
+    accepted_counts_step1: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
+    last_sampled_step1: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT64]],
+    ctx_slots_step1: pl.Out[pl.Tensor[[TARGET_CAPACITY], pl.INT64]],
+    ctx_cos_step1: pl.Out[pl.Tensor[[TARGET_CAPACITY, ROPE_HALF], pl.FP32]],
     accepted_ids: pl.Out[pl.Tensor[[DSPARK_MAX_REQS, VERIFY_ROWS], pl.INT32]],
     accepted_counts: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
     last_sampled: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT64]],
+    ctx_slots: pl.Out[pl.Tensor[[TARGET_CAPACITY], pl.INT64]],
+    ctx_cos: pl.Out[pl.Tensor[[TARGET_CAPACITY, ROPE_HALF], pl.FP32]],
 ):
-    """Exercise seed application (cmp_blocks != idx_blocks), propose, verify, and greedy accept."""
-    dspark_apply_seeds(
-        slot_ids, seed_payload, state_tokens, state_meta,
-        window_cache, window_scales, compressed_cache, compressed_scales,
-        index_cache, index_scales,
-    )
+    """Exercise two-step DSpark metadata: page-crossing partial accept, full accept, and slot reuse."""
     draft_x_hc = pl.create_tensor([DRAFT_CAPACITY, HC_MULT, D], dtype=pl.FP32)
     draft_pre_mix = pl.create_tensor([DRAFT_CAPACITY, HC_MULT], dtype=pl.FP32)
     draft_rope_cos = pl.create_tensor([DRAFT_CAPACITY, ROPE_HALF], dtype=pl.FP32)
     draft_rope_sin = pl.create_tensor([DRAFT_CAPACITY, ROPE_HALF], dtype=pl.FP32)
-    draft_indices = pl.create_tensor([DRAFT_CAPACITY, DRAFT_ATTENTION_INDICES], dtype=pl.INT32)
-    dspark_prepare_propose(
-        slot_ids, generations, can_speculate, state_tokens, state_meta,
-        freqs_cos, freqs_sin, embedding,
-        draft_x_hc, draft_pre_mix, draft_rope_cos, draft_rope_sin,
-        draft_slots, draft_indices, proposal_active, anchor_tokens,
-        pl.cast(2 * DRAFT_QUERY_ROWS, pl.INT32),
-        noise_token_id=7,
-    )
     state_block_table = pl.create_tensor([DSPARK_MAX_REQS, 1], dtype=pl.INT32)
     target_x_hc = pl.create_tensor([TARGET_CAPACITY, HC_MULT, D], dtype=pl.FP32)
     target_pre_mix = pl.create_tensor([TARGET_CAPACITY, HC_MULT], dtype=pl.FP32)
@@ -770,6 +769,22 @@ def l2_validate_decode_metadata(
     c1a_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
     query_start_loc = pl.create_tensor([DSPARK_MAX_REQS + 1], dtype=pl.INT32)
     tap_rows = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT32)
+    ctx_sin = pl.create_tensor([TARGET_CAPACITY, ROPE_HALF], dtype=pl.FP32)
+
+    # Step 1: seed slot 0 at anchor=125 (crossing the 128-token page boundary) with cmp_blocks != idx_blocks.
+    dspark_apply_seeds(
+        slot_ids, seed_payload, state_tokens, state_meta,
+        window_cache, window_scales, compressed_cache, compressed_scales,
+        index_cache, index_scales,
+    )
+    dspark_prepare_propose(
+        slot_ids, generations, can_speculate, state_tokens, state_meta,
+        freqs_cos, freqs_sin, embedding,
+        draft_x_hc, draft_pre_mix, draft_rope_cos, draft_rope_sin,
+        draft_slots, draft_indices, proposal_active, anchor_tokens,
+        pl.cast(2 * DRAFT_QUERY_ROWS, pl.INT32),
+        noise_token_id=7,
+    )
     decode_prepare_verify(
         slot_ids, generations, proposal_active, draft_ids, state_tokens, state_meta,
         embedding, window_table, window_ring_lens, c2a_table, c1a_table,
@@ -778,11 +793,37 @@ def l2_validate_decode_metadata(
         c2a_slots, c1a_slots, query_start_loc, tap_rows,
         pl.cast(2 * VERIFY_ROWS, pl.INT32),
     )
-    ctx_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
-    ctx_cos = pl.create_tensor([TARGET_CAPACITY, ROPE_HALF], dtype=pl.FP32)
-    ctx_sin = pl.create_tensor([TARGET_CAPACITY, ROPE_HALF], dtype=pl.FP32)
     decode_accept_greedy(
         slot_ids, generations, active_widths, target_sampled_ids,
+        state_tokens, state_meta, freqs_cos, freqs_sin,
+        accepted_ids_step1, accepted_counts_step1, last_sampled_step1,
+        ctx_slots_step1, ctx_cos_step1, ctx_sin,
+    )
+
+    # Step 2: continue slot 0 from page 1 (anchor=129) to full acceptance while reusing slot 1 at gen=3.
+    dspark_apply_seeds(
+        slot_ids, seed_payload_step2, state_tokens, state_meta,
+        window_cache, window_scales, compressed_cache, compressed_scales,
+        index_cache, index_scales,
+    )
+    dspark_prepare_propose(
+        slot_ids, generations_step2, can_speculate_step2, state_tokens, state_meta,
+        freqs_cos, freqs_sin, embedding,
+        draft_x_hc, draft_pre_mix, draft_rope_cos, draft_rope_sin,
+        draft_slots, draft_indices, proposal_active, anchor_tokens,
+        pl.cast(2 * DRAFT_QUERY_ROWS, pl.INT32),
+        noise_token_id=7,
+    )
+    decode_prepare_verify(
+        slot_ids, generations_step2, proposal_active, draft_ids_step2, state_tokens, state_meta,
+        embedding, window_table, window_ring_lens, c2a_table, c1a_table,
+        active_widths, state_block_table, target_x_hc, target_pre_mix,
+        position_ids, token_to_req, window_slots, window_indices,
+        c2a_slots, c1a_slots, query_start_loc, tap_rows,
+        pl.cast(2 * VERIFY_ROWS, pl.INT32),
+    )
+    decode_accept_greedy(
+        slot_ids, generations_step2, active_widths, target_sampled_ids_step2,
         state_tokens, state_meta, freqs_cos, freqs_sin,
         accepted_ids, accepted_counts, last_sampled,
         ctx_slots, ctx_cos, ctx_sin,
@@ -791,21 +832,19 @@ def l2_validate_decode_metadata(
 
 
 def golden_decode_metadata(tensors):
-    """Reference outputs for seed reset, propose, verify metadata, and greedy accept."""
+    """Reference outputs for two-step seed reset, propose, verify metadata, and greedy accept."""
     import torch
 
-    # Seed slot 0: anchor_tok=3, gen=1, pos=10, limit=64, engram=(1,2,3),
-    # window block=1 first=10, c2a block=1 first=5, c1a block=2 first=10.
-    tensors["state_tokens"][0, 0] = 3
-    tensors["state_meta"][0, :STATE_META_WIDTH] = torch.tensor(
-        [1, 1, 10, 10, 0, 64, 1, 2, 3], dtype=torch.int32
-    )
+    def _ring_row(slot_id: int, pos: int) -> int:
+        return slot_id * DRAFT_SLOT_STRIDE + ((pos // BLOCK_SIZE) % DRAFT_CONTEXT_PAGES) * BLOCK_SIZE + pos % BLOCK_SIZE
+
+    # Step 1 seed reset on slot 0: window block=1 first=125, c2a block=1 first=62, c1a block=2 first=125.
     for layer in range(N_LAYERS):
-        tensors["window_cache"][layer * 2 + 1, 10:, :, :] = 0
-        tensors["window_scales"][layer * 2 + 1, 10:, :, :] = 0
+        tensors["window_cache"][layer * 2 + 1, 125:, :, :] = 0
+        tensors["window_scales"][layer * 2 + 1, 125:, :, :] = 0
     for src in range(KV_SOURCE_COUNT):
         blk = 1 if src < C2A_SOURCE_COUNT else 2
-        first = 5 if src < C2A_SOURCE_COUNT else 10
+        first = 62 if src < C2A_SOURCE_COUNT else 125
         if blk < 2:
             tensors["compressed_cache"][src * 2 + blk, first:, :, :] = 0
             tensors["compressed_scales"][src * 2 + blk, first:, :, :] = 0
@@ -813,47 +852,87 @@ def golden_decode_metadata(tensors):
             tensors["index_cache"][src * 3 + blk, first:, :, :] = 0
             tensors["index_scales"][src * 3 + blk, first:, :, :] = 127
 
-    # Propose: req 0 (slot 0, spec=1) active; req 1 (slot 1, spec=0) inactive; reqs 2.. inactive.
+    # Step 1 greedy accept: req 0 matches drafts 4, 5, 6 then diverges with 9 (4 tokens, 125 -> 129);
+    # req 1 samples 12 (1 token, 20 -> 21).
+    tensors["accepted_ids_step1"].fill_(-1)
+    tensors["accepted_counts_step1"].zero_()
+    tensors["last_sampled_step1"].zero_()
+    tensors["accepted_ids_step1"][0, :4] = torch.tensor([4, 5, 6, 9], dtype=torch.int32)
+    tensors["accepted_counts_step1"][0] = 4
+    tensors["last_sampled_step1"][0] = 9
+    tensors["accepted_ids_step1"][1, 0] = 12
+    tensors["accepted_counts_step1"][1] = 1
+    tensors["last_sampled_step1"][1] = 12
+    tensors["ctx_slots_step1"].fill_(-1)
+    tensors["ctx_cos_step1"].zero_()
+    for offset in range(4):
+        pos = 125 + offset
+        tensors["ctx_slots_step1"][offset] = _ring_row(0, pos)
+        tensors["ctx_cos_step1"][offset] = tensors["freqs_cos"][0, pos]
+    tensors["ctx_slots_step1"][VERIFY_ROWS] = _ring_row(1, 20)
+    tensors["ctx_cos_step1"][VERIFY_ROWS] = tensors["freqs_cos"][0, 20]
+
+    # Step 2 propose: req 0 (slot 0, anchor=129, tok=9) and reused req 1 (slot 1, gen=3, anchor=40, tok=11).
     tensors["proposal_active"].zero_()
     tensors["proposal_active"][0] = 1
+    tensors["proposal_active"][1] = 1
     tensors["anchor_tokens"].zero_()
-    tensors["anchor_tokens"][0] = 3
+    tensors["anchor_tokens"][0] = 9
+    tensors["anchor_tokens"][1] = 11
     tensors["draft_slots"].fill_(-1)
-    for q in range(DRAFT_QUERY_ROWS):
-        pos = 10 + q
-        ring = ((pos // BLOCK_SIZE) % DRAFT_CONTEXT_PAGES) * BLOCK_SIZE + pos % BLOCK_SIZE
-        tensors["draft_slots"][q] = ring
+    tensors["draft_indices"].fill_(-1)
+    for req_id, slot_id, anchor_pos in ((0, 0, 129), (1, 1, 40)):
+        base = req_id * DRAFT_QUERY_ROWS
+        first = max(0, anchor_pos - DRAFT_CONTEXT_ROWS)
+        total_keys = anchor_pos + DRAFT_QUERY_ROWS - first
+        idx_row = torch.full((DRAFT_ATTENTION_INDICES,), -1, dtype=torch.int32)
+        for k in range(total_keys):
+            idx_row[k] = _ring_row(slot_id, first + k)
+        for q in range(DRAFT_QUERY_ROWS):
+            tensors["draft_slots"][base + q] = _ring_row(slot_id, anchor_pos + q)
+            tensors["draft_indices"][base + q] = idx_row
 
-    # Verify: req 0 has width=6 (anchor + 5 drafts [4,5,6,7,8]), req 1 has width=1 (pos=20).
+    # Step 2 verify: both req 0 (129..134) and req 1 (40..45) verify 6 rows.
     tensors["active_widths"].zero_()
     tensors["active_widths"][0] = VERIFY_ROWS
-    tensors["active_widths"][1] = 1
+    tensors["active_widths"][1] = VERIFY_ROWS
     tensors["position_ids"].fill_(-1)
     for o in range(VERIFY_ROWS):
-        tensors["position_ids"][o] = 10 + o
-    tensors["position_ids"][VERIFY_ROWS] = 20
+        tensors["position_ids"][o] = 129 + o
+        tensors["position_ids"][VERIFY_ROWS + o] = 40 + o
 
-    # Greedy accept: req 0 matches drafts 4, 5, 6 then diverges with 9 -> 4 tokens accepted;
-    # req 1 samples 12 -> 1 token accepted.
+    # Step 2 greedy accept: req 0 full accept (5 drafts [10..14] + bonus 15 -> 6 tokens, 129 -> 135);
+    # req 1 partial accept (1 draft [2] + bonus 13 -> 2 tokens, 40 -> 42).
     tensors["accepted_ids"].fill_(-1)
     tensors["accepted_counts"].zero_()
     tensors["last_sampled"].zero_()
-    tensors["accepted_ids"][0, :4] = torch.tensor([4, 5, 6, 9], dtype=torch.int32)
-    tensors["accepted_counts"][0] = 4
-    tensors["last_sampled"][0] = 9
-    tensors["accepted_ids"][1, 0] = 12
-    tensors["accepted_counts"][1] = 1
-    tensors["last_sampled"][1] = 12
+    tensors["accepted_ids"][0, :6] = torch.tensor([10, 11, 12, 13, 14, 15], dtype=torch.int32)
+    tensors["accepted_counts"][0] = 6
+    tensors["last_sampled"][0] = 15
+    tensors["accepted_ids"][1, :2] = torch.tensor([2, 13], dtype=torch.int32)
+    tensors["accepted_counts"][1] = 2
+    tensors["last_sampled"][1] = 13
+    tensors["ctx_slots"].fill_(-1)
+    tensors["ctx_cos"].zero_()
+    for offset in range(6):
+        pos = 129 + offset
+        tensors["ctx_slots"][offset] = _ring_row(0, pos)
+        tensors["ctx_cos"][offset] = tensors["freqs_cos"][0, pos]
+    for offset in range(2):
+        pos = 40 + offset
+        tensors["ctx_slots"][VERIFY_ROWS + offset] = _ring_row(1, pos)
+        tensors["ctx_cos"][VERIFY_ROWS + offset] = tensors["freqs_cos"][0, pos]
 
-    # Post-accept state_tokens & state_meta.
-    tensors["state_tokens"][0, 0] = 9
-    tensors["state_tokens"][0, 1:6] = torch.tensor([4, 5, 6, 7, 8], dtype=torch.int64)
+    # Final post-step-2 persistent state_tokens & state_meta.
+    tensors["state_tokens"][0, 0] = 15
+    tensors["state_tokens"][0, 1:6] = torch.tensor([10, 11, 12, 13, 14], dtype=torch.int64)
     tensors["state_meta"][0, :STATE_META_WIDTH] = torch.tensor(
-        [1, 1, 14, 14, 0, 64, 6, 5, 4], dtype=torch.int32
+        [1, 1, 135, 135, 0, 256, 14, 13, 12], dtype=torch.int32
     )
-    tensors["state_tokens"][1, 0] = 12
+    tensors["state_tokens"][1, 0] = 13
+    tensors["state_tokens"][1, 1:6] = torch.tensor([2, 3, 4, 5, 6], dtype=torch.int64)
     tensors["state_meta"][1, :STATE_META_WIDTH] = torch.tensor(
-        [1, 2, 21, 21, 0, 64, 5, 8, 9], dtype=torch.int32
+        [1, 3, 42, 42, 0, 256, 2, 11, 7], dtype=torch.int32
     )
 
 
@@ -879,7 +958,7 @@ if __name__ == "__main__":
     can_speculate = torch.zeros((DSPARK_MAX_REQS,), dtype=torch.int32)
     can_speculate[0] = 1
     seed_payload = torch.zeros((DSPARK_MAX_REQS, SEED_PAYLOAD_WIDTH), dtype=torch.int64)
-    seed_payload[0, :14] = torch.tensor([1, 3, 1, 10, 64, 1, 2, 3, 1, 10, 1, 5, 2, 10], dtype=torch.int64)
+    seed_payload[0, :14] = torch.tensor([1, 3, 1, 125, 256, 1, 2, 3, 1, 125, 1, 62, 2, 125], dtype=torch.int64)
     draft_ids = torch.zeros((DSPARK_MAX_REQS, DRAFT_QUERY_ROWS), dtype=torch.int32)
     draft_ids[0] = torch.tensor([4, 5, 6, 7, 8], dtype=torch.int32)
     target_sampled_ids = torch.zeros((TARGET_CAPACITY, 8), dtype=torch.int32)
@@ -888,10 +967,34 @@ if __name__ == "__main__":
     target_sampled_ids[2, 0] = 6
     target_sampled_ids[3, 0] = 9
     target_sampled_ids[VERIFY_ROWS, 0] = 12
+
+    generations_step2 = torch.zeros((DSPARK_MAX_REQS,), dtype=torch.int32)
+    generations_step2[0] = 1
+    generations_step2[1] = 3
+    can_speculate_step2 = torch.zeros((DSPARK_MAX_REQS,), dtype=torch.int32)
+    can_speculate_step2[0] = 1
+    can_speculate_step2[1] = 1
+    seed_payload_step2 = torch.zeros((DSPARK_MAX_REQS, SEED_PAYLOAD_WIDTH), dtype=torch.int64)
+    seed_payload_step2[1, :14] = torch.tensor([1, 11, 3, 40, 256, 7, 8, 9, -1, 0, -1, 0, -1, 0], dtype=torch.int64)
+    draft_ids_step2 = torch.zeros((DSPARK_MAX_REQS, DRAFT_QUERY_ROWS), dtype=torch.int32)
+    draft_ids_step2[0] = torch.tensor([10, 11, 12, 13, 14], dtype=torch.int32)
+    draft_ids_step2[1] = torch.tensor([2, 3, 4, 5, 6], dtype=torch.int32)
+    target_sampled_ids_step2 = torch.zeros((TARGET_CAPACITY, 8), dtype=torch.int32)
+    for idx, tok in enumerate((10, 11, 12, 13, 14, 15)):
+        target_sampled_ids_step2[idx, 0] = tok
+    target_sampled_ids_step2[VERIFY_ROWS + 0, 0] = 2
+    target_sampled_ids_step2[VERIFY_ROWS + 1, 0] = 13
+
+    freqs_cos = torch.zeros((2, 256, ROPE_HALF), dtype=torch.float32)
+    freqs_sin = torch.zeros((2, 256, ROPE_HALF), dtype=torch.float32)
+    pos_vals = (torch.arange(1, 257, dtype=torch.float32) * 0.25).unsqueeze(-1)
+    freqs_cos[0] = pos_vals.expand(256, ROPE_HALF)
+    freqs_sin[0] = -pos_vals.expand(256, ROPE_HALF)
+
     state_tokens = torch.zeros((4, STATE_TOKEN_STORAGE), dtype=torch.int64)
     state_tokens[1, 0] = 5
     state_meta = torch.zeros((4, STATE_META_STORAGE), dtype=torch.int32)
-    state_meta[1, :STATE_META_WIDTH] = torch.tensor([1, 2, 20, 20, 0, 64, 8, 9, 10], dtype=torch.int32)
+    state_meta[1, :STATE_META_WIDTH] = torch.tensor([1, 2, 20, 20, 0, 256, 8, 9, 10], dtype=torch.int32)
     window_table = torch.zeros((DSPARK_MAX_REQS, 2), dtype=torch.int32)
     window_ring_lens = torch.full((DSPARK_MAX_REQS,), 2, dtype=torch.int32)
     c2a_table = torch.zeros((DSPARK_MAX_REQS, 2), dtype=torch.int32)
@@ -904,9 +1007,14 @@ if __name__ == "__main__":
         TensorSpec("seed_payload", list(seed_payload.shape), seed_payload.dtype, init_value=seed_payload),
         TensorSpec("draft_ids", list(draft_ids.shape), draft_ids.dtype, init_value=draft_ids),
         TensorSpec("target_sampled_ids", list(target_sampled_ids.shape), target_sampled_ids.dtype, init_value=target_sampled_ids),
+        TensorSpec("generations_step2", list(generations_step2.shape), generations_step2.dtype, init_value=generations_step2),
+        TensorSpec("can_speculate_step2", list(can_speculate_step2.shape), can_speculate_step2.dtype, init_value=can_speculate_step2),
+        TensorSpec("seed_payload_step2", list(seed_payload_step2.shape), seed_payload_step2.dtype, init_value=seed_payload_step2),
+        TensorSpec("draft_ids_step2", list(draft_ids_step2.shape), draft_ids_step2.dtype, init_value=draft_ids_step2),
+        TensorSpec("target_sampled_ids_step2", list(target_sampled_ids_step2.shape), target_sampled_ids_step2.dtype, init_value=target_sampled_ids_step2),
         TensorSpec("embedding", [16, D], torch.bfloat16, init_value=lambda: torch.ones((16, D), dtype=torch.bfloat16)),
-        TensorSpec("freqs_cos", [2, 64, ROPE_HALF], torch.float32, init_value=lambda: torch.ones((2, 64, ROPE_HALF))),
-        TensorSpec("freqs_sin", [2, 64, ROPE_HALF], torch.float32, init_value=lambda: torch.zeros((2, 64, ROPE_HALF))),
+        TensorSpec("freqs_cos", list(freqs_cos.shape), freqs_cos.dtype, init_value=freqs_cos),
+        TensorSpec("freqs_sin", list(freqs_sin.shape), freqs_sin.dtype, init_value=freqs_sin),
         TensorSpec("window_table", list(window_table.shape), window_table.dtype, init_value=window_table),
         TensorSpec("window_ring_lens", list(window_ring_lens.shape), window_ring_lens.dtype, init_value=window_ring_lens),
         TensorSpec("c2a_table", list(c2a_table.shape), c2a_table.dtype, init_value=c2a_table),
@@ -928,19 +1036,30 @@ if __name__ == "__main__":
         TensorSpec("proposal_active", [DSPARK_MAX_REQS], torch.int32),
         TensorSpec("anchor_tokens", [DSPARK_MAX_REQS], torch.int32),
         TensorSpec("draft_slots", [DRAFT_CAPACITY], torch.int64),
+        TensorSpec("draft_indices", [DRAFT_CAPACITY, DRAFT_ATTENTION_INDICES], torch.int32),
         TensorSpec("active_widths", [DSPARK_MAX_REQS], torch.int32),
         TensorSpec("position_ids", [TARGET_CAPACITY], torch.int32),
+        TensorSpec("accepted_ids_step1", [DSPARK_MAX_REQS, VERIFY_ROWS], torch.int32),
+        TensorSpec("accepted_counts_step1", [DSPARK_MAX_REQS], torch.int32),
+        TensorSpec("last_sampled_step1", [DSPARK_MAX_REQS], torch.int64),
+        TensorSpec("ctx_slots_step1", [TARGET_CAPACITY], torch.int64),
+        TensorSpec("ctx_cos_step1", [TARGET_CAPACITY, ROPE_HALF], torch.float32),
         TensorSpec("accepted_ids", [DSPARK_MAX_REQS, VERIFY_ROWS], torch.int32),
         TensorSpec("accepted_counts", [DSPARK_MAX_REQS], torch.int32),
         TensorSpec("last_sampled", [DSPARK_MAX_REQS], torch.int64),
+        TensorSpec("ctx_slots", [TARGET_CAPACITY], torch.int64),
+        TensorSpec("ctx_cos", [TARGET_CAPACITY, ROPE_HALF], torch.float32),
     ]
     exact = ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
     compare = {
         name: exact for name in (
             "state_tokens", "state_meta", "window_cache", "window_scales",
             "compressed_cache", "compressed_scales", "index_cache", "index_scales",
-            "proposal_active", "anchor_tokens", "draft_slots", "active_widths",
-            "position_ids", "accepted_ids", "accepted_counts", "last_sampled",
+            "proposal_active", "anchor_tokens", "draft_slots", "draft_indices",
+            "active_widths", "position_ids",
+            "accepted_ids_step1", "accepted_counts_step1", "last_sampled_step1",
+            "ctx_slots_step1", "ctx_cos_step1",
+            "accepted_ids", "accepted_counts", "last_sampled", "ctx_slots", "ctx_cos",
         )
     }
     result = run(
