@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """Qwen3.8-27B dense SwiGLU MLP, `down(silu(gate(x)) * up(x))`, in W8A8.
 
 Five operators as one program: the per-token quantiser, `gate_proj` and

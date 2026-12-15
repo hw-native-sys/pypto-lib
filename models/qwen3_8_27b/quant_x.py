@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """Per-token INT8 quantization of the hidden states, the A8W8 activation side:
 
     x_scale[t] = max(amax(|x[t]|), amax_eps) / 127

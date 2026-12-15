@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """DeepSeek-V4 Hyper-Connections post-mix (dynamic shape): combines a sublayer
 output with its hc-residual into the next hc-stack via post and comb weights."""
 

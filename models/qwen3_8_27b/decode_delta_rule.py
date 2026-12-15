@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """Gated DeltaNet decode: the single-token recurrence, per value head, with the
 state `S` in FP32 and the value axis leading,
 
@@ -500,7 +501,7 @@ def _check_real_weight_ranges() -> bool:
                     / "build_output/qwen3_8_27b/linear_attn_layer0.pt")
     if not weights_path.exists():
         print(f"  [real weights] SKIP: {weights_path.name} is absent "
-              "(fetch with weights.py --fetch --layer 0)")
+              "(fetch with weights.main() with --fetch --layer 0)")
         return True
 
     w = torch.load(weights_path, weights_only=True)

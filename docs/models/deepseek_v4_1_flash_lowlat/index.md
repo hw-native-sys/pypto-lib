@@ -48,7 +48,7 @@ Each rank runs 88 bulk mesh publishes per decode across TP2, TP4 and TP8 (two fo
 With the project environment active, run the independent Torch comparisons on CPU with
 
 ```bash
-python3 models/deepseek_v4_1_flash_lowlat/cpu_reference.py
+python3 -c 'from models.deepseek_v4_1_flash_lowlat.cpu_reference import check_references; check_references()'
 python3 -m pytest models/deepseek_v4_1_flash_lowlat/validation.py
 ```
 

@@ -87,8 +87,6 @@ CMP_BLOCK_NUM = DECODE_CMP_BLOCK_NUM
 # Each physical rank owns consecutive tokens and computes every head of them.
 N_RANKS = TP
 GROUPS_PER_RANK = O_GROUPS // N_RANKS
-if __name__ == "__main__":
-    assert T == O_GROUPS, "standalone token sharding requires eight queries"
 TOKENS_PER_RANK = max(T // N_RANKS, 1)
 TOKEN_Q_ROWS = TOKENS_PER_RANK * H
 TOKEN_O_ROWS = GROUPS_PER_RANK * T

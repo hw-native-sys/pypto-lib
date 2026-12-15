@@ -90,3 +90,28 @@ def test_import_closure(tmp_path, monkeypatch):
     (package / "config.py").unlink()
     assert detect.select_a5([str(package / "config.py")]) == [str(entry)]
     assert detect.select_runnable([str(entry)], "a2a3") == []
+
+
+@pytest.mark.parametrize(("source", "expected"), [
+    ("# devices: 1", 1), ("# devices: 2", 2),
+])
+def test_device_count(source, expected):
+    assert driver.device_count("case.py", source) == expected
+
+
+@pytest.mark.parametrize("source", [
+    "", "# ci: no-sim\nimport os", "# devices: 0", "# devices: 3", "# devices: 1\n# devices: 2",
+    "# devices:", "# devices=2", "# ci: devices=2", "# ci: no-device",
+    "import os\n# devices: 1", "  # devices: 2",
+])
+def test_invalid_header(source):
+    with pytest.raises(ValueError):
+        driver.device_count("case.py", source)
+
+
+def test_entry_headers():
+    import detect_changes as detect
+
+    for path in detect._iter_source_files():
+        if detect._has_main(path):
+            assert driver.device_count(path, Path(path).read_text()) in (1, 2)

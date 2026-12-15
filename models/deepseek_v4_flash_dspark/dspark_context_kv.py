@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """DeepSeek-V4 DSpark drafter context KV: project target hidden states into the paged sliding-window cache.
 
 One drafter stage's share of ``precompute_and_store_context_kv``. It runs on every

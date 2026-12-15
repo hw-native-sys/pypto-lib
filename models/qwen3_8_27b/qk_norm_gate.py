@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """Gated DeltaNet qk-norm and gate: what the delta rule reads, from the conv output and a/b.
 
     q_out = q * rsqrt(sum(q^2) + eps) * D^-0.5        per (token, head) over the head dim

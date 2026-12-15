@@ -25,7 +25,7 @@ SwiGLU, the residual paths, the final RMSNorm and the LM head, checked against
 `Qwen3_5ForConditionalGeneration` by this file's own entry point, which runs on the host
 and needs no device:
 
-    python models/qwen3_8_27b/reference.py
+    PYTHONPATH=.:models/qwen3_8_27b python -c 'import reference; raise SystemExit(reference.main())'
 
 The references follow the model's natural layout ([T, H, D] values, [T, H] per-token
 scalars, [NCHUNK, H, D, D] states); the kernels take some of those transposed or
@@ -1641,7 +1641,3 @@ def main() -> int:
     torch.backends.mkldnn.enabled = False
     run_text_prefill_goldens(args.seq_len, args.chunk, args.seed, args.tol)
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

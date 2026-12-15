@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """DeepSeek-V4 DSpark drafter attention over the paged sliding-window cache.
 
 One anchor-first draft query block per request. Query rows remain on their DSA-CP

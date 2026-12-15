@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ci: devices=2
+# devices: 2
 # ci: no-sim
 # VPTO register helpers require real A5 device execution.
 """V4.1 inverse RoPE, grouped W8A8 MXFP8 output projection, and HC post."""

@@ -14,9 +14,9 @@ requested question using the relevant [model documentation](../models/index.md).
 Confirm that the file has an executable entry point; validate library-only
 operators through a consuming component or layer.
 
-Before running, inspect the entry's `--help`, source, and `# ci:` markers.
-`# ci: no-sim` requires a real device; `# ci: devices=N` requires N allocated
-cards. Parser acceptance alone does not establish validated platform support.
+Before running, inspect the entry's `--help`, source, and header comments.
+`# ci: no-sim` requires a real device. The device header sets the CI card count.
+Parser acceptance alone does not establish validated platform support.
 Run from the repository root with that root on `PYTHONPATH`, and allocate
 devices through the site's allocator rather than probing for an idle card.
 
@@ -33,9 +33,12 @@ prove numerical correctness. For repeated runs with unchanged numerics, use
 ## CI device coverage
 
 CI selects runnable entries from changed files and all their transitive
-importers. Files ending in `_draft.py` are excluded. Device jobs allocate one
-card per entry by default. Declare `# ci: devices=2` in the file header for a
-two-card entry. Each A5 device sweep can reserve up to four cards across its
+importers. A helper without a main guard still propagates changes to its
+callers. Files ending in `_draft.py` are excluded. Every executable entry must
+declare either `# devices: 1` or `# devices: 2` before its first Python
+statement. CI rejects missing, duplicate, or invalid device headers.
+Keep CPU utilities callable without a main guard. Each A5 device sweep
+can reserve up to four cards across its
 concurrent entries. The site allocator chooses the physical devices.
 
 Golden harness entries prepare binaries and inputs before

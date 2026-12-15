@@ -6,8 +6,8 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 2
 # ci: no-sim
-# ci: devices=2
 """RMSNorm, residual add, and L3 TP2 collective primitives for Qwen3.8-27B BF16."""
 
 import pypto.language as pl

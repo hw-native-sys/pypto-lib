@@ -410,14 +410,14 @@ aligned and whose requests are 256-token aligned. `--weights` takes the
 original floating-point layer, which is what the quantization floor is
 measured against.
 
-The reference checks need no NPU, only `transformers` (5.17.0), and skip with a message if it is absent. Each decode operator runs its own under `--golden-only`, which stops before the device cases; `weights.py --self-test` runs the loader's. `weights.py` needs `--fetch` the first time, since it pulls from the checkpoint:
+The reference checks need no NPU, only `transformers` (5.17.0), and skip with a message if it is absent. Each decode operator runs its own under `--golden-only`, which stops before the device cases; `weights.main()` with `--self-test` runs the loader's. `weights.py` needs `--fetch` the first time, since it pulls from the checkpoint:
 
 ```bash
-python models/qwen3_8_27b/weights.py --self-test
-python models/qwen3_8_27b/reference.py
+PYTHONPATH=.:models/qwen3_8_27b python -c 'import weights; raise SystemExit(weights.main())' --self-test
+PYTHONPATH=.:models/qwen3_8_27b python -c 'import reference; raise SystemExit(reference.main())'
 python models/qwen3_8_27b/decode_delta_rule.py --golden-only
-python models/qwen3_8_27b/weights.py --layer 0 --fetch
-python models/qwen3_8_27b/weights.py --quantize
+PYTHONPATH=.:models/qwen3_8_27b python -c 'import weights; raise SystemExit(weights.main())' --layer 0 --fetch
+PYTHONPATH=.:models/qwen3_8_27b python -c 'import weights; raise SystemExit(weights.main())' --quantize
 python models/qwen3_8_27b/gdn_block.py --golden-only --check-seq-len 8192
 python models/qwen3_8_27b/gdn_block.py --golden-only --check-seq-len 8192 --weights build_output/qwen3_8_27b/linear_attn_layer0.pt
 python models/qwen3_8_27b/gdn_block.py --golden-only --check-seq-len 8192 --weights build_output/qwen3_8_27b/linear_attn_layer0.pt --quant

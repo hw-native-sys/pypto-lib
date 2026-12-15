@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """DeepSeek-V4 Indexer (decode). Mirrors model.py Indexer (line 380-433);
 golden is a port of forward's decode branch (prefill `start_pos == 0` path is omitted).
 The inner Compressor is invoked via golden_compressor (placeholder)."""

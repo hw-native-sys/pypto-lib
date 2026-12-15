@@ -22,15 +22,15 @@ There are two deliberately separate paths:
 
 The whole checkpoint is a large, explicit download:
 
-    python models/qwen3_8_27b/weights.py --fetch-checkpoint
-    python models/qwen3_8_27b/weights.py --validate-checkpoint
+    PYTHONPATH=.:models/qwen3_8_27b python -c 'import weights; raise SystemExit(weights.main())' --fetch-checkpoint
+    PYTHONPATH=.:models/qwen3_8_27b python -c 'import weights; raise SystemExit(weights.main())' --validate-checkpoint
 
 ``--verify-index`` is the cheap third option. It checks :mod:`contract`
 against the *published* checkpoint -- names, every shape and dtype, and the
 byte totals -- from the index and the ten safetensors headers alone, a few
 hundred KiB rather than the checkpoint's 29.92 GiB:
 
-    python models/qwen3_8_27b/weights.py --verify-index
+    PYTHONPATH=.:models/qwen3_8_27b python -c 'import weights; raise SystemExit(weights.main())' --verify-index
 
 With no checkpoint flag the command remains CI-safe and retains the original
 single-layer behavior. Missing data is reported rather than downloaded.
@@ -189,7 +189,7 @@ def layer_paths(layer: int, kind: str, root: str | None = None) -> dict[str, str
         if not path.is_file():
             output = f" --out {shlex.quote(str(path))}" if root is not None else ""
             raise SystemExit(f"[weights] {path} is not on disk; fetch it with\n"
-                             f"  python weights.py --fetch --layer {layer} --mixer {group}{output}")
+                             f"  python -c 'import weights; weights.main()' --fetch --layer {layer} --mixer {group}{output}")
         out[key] = str(path)
     return out
 
@@ -487,7 +487,7 @@ def _check_checkpoint_revision(checkpoint_dir: Path, revision: str) -> None:
         detail = f"revision {stamp[:8]}, not the pinned {revision[:8]}"
     raise RuntimeError(
         f"{checkpoint_dir} holds {detail}; its shards may mix revisions. Rerun "
-        f"`python models/qwen3_8_27b/weights.py --fetch-checkpoint` to complete it"
+        f"`PYTHONPATH=.:models/qwen3_8_27b python -c 'import weights; raise SystemExit(weights.main())' --fetch-checkpoint` to complete it"
     )
 
 
@@ -1433,7 +1433,3 @@ def main() -> int:
         print(f"  {name:<24} {str(tuple(tensor.shape)):<16} {tensor.dtype}")
     print(f"[weights] saved to {out}")
     return 0
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

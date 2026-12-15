@@ -27,8 +27,8 @@ Selection rules
 
 Platform ownership comes from ``.github/ci_platforms.json``. Directory rules
 use the longest matching prefix; an unmapped source directory is an error.
-Runnable entries have a script guard and a platform CLI or a validation entry
-that delegates argument parsing. Golden-only helpers and checkpoint-specific drivers are excluded.
+A top-level script guard identifies a device entry, including entries that
+delegate their command-line parsing to a helper.
 Simulator selection additionally excludes ``# ci: no-sim`` entries.
 
 Resolve sibling, package-relative and repository-rooted imports without
@@ -149,27 +149,19 @@ def _imports(tree, package):
                 yield package + ".*"
 
 
-def has_platform_cli(path):
-    """Recognize the platform argument required by the generic script runners."""
-    try:
-        tree = ast.parse(_read(path))
-    except SyntaxError:
-        return False
-    return any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "add_argument"
-        and any(isinstance(arg, ast.Constant) and arg.value == "--platform" for arg in node.args)
-        for node in ast.walk(tree)
-    )
-
-
 def _has_main(path):
-    source = _read(path)
-    script_guard = "__main__" in source or "if __name__ == _SCRIPT_ENTRY_POINT:" in source
-    return script_guard and (has_platform_cli(path) or bool(
-        re.search(r"^def validate\(", source, re.MULTILINE)
-    ))
+    tree = ast.parse(_read(path), filename=path)
+    for node in tree.body:
+        if not isinstance(node, ast.If):
+            continue
+        test = node.test
+        if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+            test = test.values[0]
+        match test:
+            case ast.Compare(left=ast.Name(id="__name__"), ops=[ast.Eq()],
+                             comparators=[ast.Constant(value="__main__")]):
+                return True
+    return False
 
 
 def build_reverse_graph(changed=()):

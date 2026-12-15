@@ -285,7 +285,3 @@ def main():
     run_expert_golden(expert)
 
     run_quantization_goldens(quantize_per_channel_int8, quantize_per_token_int8, w8a8_dynamic_linear)
-
-
-if __name__ == "__main__":
-    main()

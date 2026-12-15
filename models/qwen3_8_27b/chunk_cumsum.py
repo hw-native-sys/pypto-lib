@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """Gated DeltaNet chunk_cumsum: chunk-local prefix sum of the gate logits,
 g_sum[t, h] = sum over i <= t within the chunk of g[i, h]."""
 import pypto.language as pl

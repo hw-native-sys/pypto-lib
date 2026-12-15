@@ -27,8 +27,8 @@ no denormal path, so values do not move the time. Pass `--data reference` to
 time the pipeline's own data instead; that builds a float64 reference chain on
 the host and is only affordable at small T.
 
-    python models/qwen3_8_27b/bench.py -p a2a3 -d 0
-    python models/qwen3_8_27b/bench.py -p a2a3 -d 0 --seq-len 4096,8192,16384
+    PYTHONPATH=.:models/qwen3_8_27b python -c 'import bench; raise SystemExit(bench.main())' -p a2a3 -d 0
+    PYTHONPATH=.:models/qwen3_8_27b python -c 'import bench; raise SystemExit(bench.main())' -p a2a3 -d 0 --seq-len 4096,8192,16384
 
 This is a manually invoked benchmark. Effective timings require a device.
 """
@@ -233,7 +233,3 @@ def format_table(records: list[dict]) -> str:
         total.append(f"{round(sum(vals), 1) if complete else '-':>{width}}|")
     lines.append(f"| {'TOTAL':<16} |" + "".join(total))
     return "\n".join(lines)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())

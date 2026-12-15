@@ -3270,7 +3270,3 @@ def main(argv=None):
     if selected.check == "reference":
         return run_reference_checks_cli(remaining)
     return run_weight_checks(remaining)
-
-
-if __name__ == "__main__":
-    main()

@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """The attention output gate and the int8 hand-off to `o_proj`:
 
     a = attended * sigmoid(gate) ;  act_q[t] = rint(a * 127 / amax_t) ,  act_scale[t] = amax_t / 127

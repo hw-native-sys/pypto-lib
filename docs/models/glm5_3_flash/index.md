@@ -25,8 +25,9 @@ Symbolic tensor dimensions are declared alongside the kernels that use them.
 The component entries run their bounded cases by default. Use `--component`
 to select a stage, such as `kda.py --component convolution` or
 `attention.py --component prefill`; existing case and checkpoint options apply
-to that stage. `prefill_fwd.py` runs CPU weight checks without a checkpoint;
-`--check reference` runs the independent CPU backbone checks.
+to that stage. Run CPU weight checks without a checkpoint using
+`python -c 'from models.glm5_3_flash.prefill_fwd import main; main()'`.
+Append `--check reference` for the independent CPU backbone checks.
 
 ## Why W8A8, and why a2a3 forces it
 
@@ -988,7 +989,7 @@ python models/glm5_3_flash/lm_head.py -p a2a3 -d 0,1 --compile-only
 
 `decode_fwd.py` exports the complete production decode L3 entry. Component validation stays with the operators in `kda.py`,
 `attention.py`, `indexer.py`, `dense_mlp.py`, `decode_layer.py` and `layer.py`,
-using their Torch references. `prefill_fwd.py --check reference` provides the
+using their Torch references. `prefill_fwd.main(["--check", "reference"])` provides the
 independent CPU backbone checks; its default invocation checks weight loading
 and tensor contracts.
 
@@ -1217,7 +1218,7 @@ Each of these was a compile or simulator failure, not a guess:
 Execution is provided by `pypto-serving`; install that package and set
 `PYPTO_LIB_ROOT` to this checkout. The standalone command uses the same
 `Glm53ModelRunner` and compiled-kernel preparation as the serving worker.
-`prefill_fwd.py --check weights` and `--check reference` remain independent
+The weight and reference checks in `prefill_fwd.main()` remain independent
 CPU checks in this repository.
 
 MTP operators and their standalone Torch references remain in `mtp.py`.
