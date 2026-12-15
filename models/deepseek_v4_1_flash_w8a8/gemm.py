@@ -13,7 +13,10 @@ from pathlib import Path
 import pypto.language as pl
 import torch
 
-from quant import decode_fp8, decode_scale, quantize_activation, quantize_projection_activation
+from quant import (
+    decode_fp8, decode_scale, quantize_activation, quantize_projection_activation_1280,
+    quantize_projection_activation_2304,
+)
 
 
 MM_M_DYN = pl.dynamic("A3_MM_M_DYN")
@@ -667,7 +670,7 @@ def expert_down(
     large_row_tile: pl.constexpr,
 ):
     """Quantize the expert activation and project it back to the model width."""
-    payload, scale = quantize_projection_activation(hidden, count, width, True, prefill)
+    payload, scale = quantize_projection_activation_2304(hidden, count, True, prefill)
     if prefill:
         if count > PREFILL_EXPERT_LARGE_M_TILE:
             _expert_down_panel(
@@ -711,7 +714,7 @@ def gemm_dynamic_int8(
     prefill: pl.constexpr,
 ):
     """Quantize BF16 token rows and project an INT8 weight matrix."""
-    payload, scale = quantize_projection_activation(source, num_tokens, width, True, prefill)
+    payload, scale = quantize_projection_activation_1280(source, num_tokens, True, prefill)
     return gemm_int8(payload, scale, weight, weight_scale, output, num_tokens, width, output_width, name_hint, 128, 256, output_major)
 
 

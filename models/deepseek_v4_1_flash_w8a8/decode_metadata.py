@@ -1,0 +1,669 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Device-side metadata preparation, greedy acceptance, and multi-slot draft helpers for A3 DSpark."""
+
+import pypto.language as pl
+
+import config as C
+from config import BLOCK_SIZE, STATE_BLOCKS_DYN, DSPARK as S, FLASH as M
+from input_pack import VOCAB_DYN, init_identity_pre_mix, pack_x_hc
+from qkv_proj_rope import ROPE_ROWS_DYN
+from sparse_attention import attention_tile
+
+
+# Dynamic table dimensions.
+WINDOW_TABLE_DYN = pl.dynamic("A3_DSPARK_WINDOW_TABLE_DYN")
+C2A_TABLE_DYN = pl.dynamic("A3_DSPARK_C2A_TABLE_DYN")
+C1A_TABLE_DYN = pl.dynamic("A3_DSPARK_C1A_TABLE_DYN")
+DRAFT_CACHE_ROWS_DYN = pl.dynamic("A3_DSPARK_DRAFT_CACHE_ROWS_DYN")
+
+# Per-DP request capacity aligned to C.DECODE_CAPACITY (16 -> 2 reqs, 32 -> 4 reqs).
+DSPARK_MAX_REQS = 2 if C.DECODE_CAPACITY <= 16 else 4
+DRAFT_QUERY_ROWS = S.query_rows  # 5
+VERIFY_ROWS = S.verify_rows  # 6
+DRAFT_ACTIVE_MAX = DSPARK_MAX_REQS * DRAFT_QUERY_ROWS  # 10 or 20
+DRAFT_CAPACITY = C.DECODE_CAPACITY  # 16 or 32
+TARGET_ACTIVE_MAX = DSPARK_MAX_REQS * VERIFY_ROWS  # 12 or 24
+TARGET_CAPACITY = C.DECODE_CAPACITY  # 16 or 32
+
+# Persistent device slot state layout (mirrors A5 decode_metadata).
+STATE_VALID = 0
+STATE_GENERATION = 1
+STATE_ANCHOR = 2
+STATE_COMMITTED = 3
+STATE_DRAFT_COUNT = 4
+STATE_LIMIT = 5
+STATE_ENGRAM_HISTORY_START = 6
+STATE_ENGRAM_HISTORY_WIDTH = 3
+STATE_META_WIDTH = STATE_ENGRAM_HISTORY_START + STATE_ENGRAM_HISTORY_WIDTH  # 9
+STATE_META_STORAGE = 16
+STATE_TOKEN_WIDTH = VERIFY_ROWS  # 6
+STATE_TOKEN_STORAGE = 8
+
+# Model dimensions.
+D = M.hidden_size
+HC_MULT = M.hc_mult
+HEAD_DIM = M.head_dim
+ROPE_HALF = M.qk_rope_head_dim // 2
+WINDOW = M.sliding_window  # 128
+DRAFT_LAYERS = S.layers  # 3
+DRAFT_CONTEXT_ROWS = S.context_rows  # 128
+DRAFT_CONTEXT_PAGES = S.context_pages  # 3
+DRAFT_LAYER_STRIDE = DRAFT_CONTEXT_PAGES * BLOCK_SIZE  # 384
+DRAFT_SLOT_STRIDE = DRAFT_LAYERS * DRAFT_LAYER_STRIDE  # 1152
+DRAFT_ATTENTION_INDICES = S.attention_indices  # 192
+DSPARK_NOISE_TOKEN_ID = 128799
+DRAFT_HEAD_TILE = 16
+DRAFT_KEY_TILE = 64
+DRAFT_LOCAL_H = M.num_attention_heads // C.TP_SIZE
+N_LAYERS = M.num_hidden_layers
+INDEX_DIM = M.index_head_dim
+KV_SOURCE_COUNT = 4
+C2A_SOURCE_COUNT = 3
+
+# Per-request in-graph seed & partial-page reset payload layout (16 x INT64).
+SEED_PAYLOAD_WIDTH = 16
+SEED_VALID = 0
+SEED_ANCHOR_TOKEN = 1
+SEED_GENERATION = 2
+SEED_ANCHOR_POS = 3
+SEED_LIMIT = 4
+SEED_ENGRAM_0 = 5
+SEED_ENGRAM_1 = 6
+SEED_ENGRAM_2 = 7
+SEED_WIN_BLOCK = 8
+SEED_WIN_FIRST = 9
+SEED_C2A_BLOCK = 10
+SEED_C2A_FIRST = 11
+SEED_C1A_BLOCK = 12
+SEED_C1A_FIRST = 13
+
+
+@pl.jit.inline(auto_scope=False)
+def dspark_apply_seeds(
+    slot_ids: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    seed_payload: pl.Tensor[[DSPARK_MAX_REQS, SEED_PAYLOAD_WIDTH], pl.INT64],
+    state_tokens: pl.Tensor[[STATE_BLOCKS_DYN, STATE_TOKEN_STORAGE], pl.INT64],
+    state_meta: pl.Tensor[[STATE_BLOCKS_DYN, STATE_META_STORAGE], pl.INT32],
+    window_cache_pool: pl.Tensor,
+    window_cache_scale_pool: pl.Tensor,
+    compressed_cache_pool: pl.Tensor,
+    compressed_cache_scale_pool: pl.Tensor,
+    index_cache_pool: pl.Tensor,
+    index_cache_scale_pool: pl.Tensor,
+):
+    """Apply in-graph slot seeding and partial-page trailing resets without host device_control drains."""
+    any_seed = pl.cast(0, pl.INT32)
+    any_reset = pl.cast(0, pl.INT32)
+    for req in pl.range(DSPARK_MAX_REQS):
+        if pl.read(seed_payload, [req, SEED_VALID]) != 0:
+            any_seed = pl.cast(1, pl.INT32)
+            if (
+                pl.read(seed_payload, [req, SEED_WIN_BLOCK]) >= 0
+                or pl.read(seed_payload, [req, SEED_C2A_BLOCK]) >= 0
+                or pl.read(seed_payload, [req, SEED_C1A_BLOCK]) >= 0
+            ):
+                any_reset = pl.cast(1, pl.INT32)
+    if any_seed != 0:
+        state_blocks = pl.tensor.dim(state_meta, 0)
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="a3_dspark_seed_state"):
+            for req in pl.range(DSPARK_MAX_REQS):
+                if pl.read(seed_payload, [req, SEED_VALID]) != 0:
+                    slot = pl.read(slot_ids, [req])
+                    if slot >= 0 and slot < state_blocks:
+                        tok_tile = pl.reinterpret_view(
+                            pl.tile.full([1, STATE_TOKEN_STORAGE * 2], dtype=pl.INT32, value=0),
+                            pl.INT64,
+                        )
+                        pl.tile.write(tok_tile, [0, 0], pl.read(seed_payload, [req, SEED_ANCHOR_TOKEN]))
+                        pl.store(tok_tile, [slot, 0], state_tokens)
+                        meta_tile = pl.tile.full([1, STATE_META_STORAGE], dtype=pl.INT32, value=0)
+                        pl.tile.write(meta_tile, [0, STATE_VALID], pl.cast(1, pl.INT32))
+                        pl.tile.write(
+                            meta_tile, [0, STATE_GENERATION],
+                            pl.cast(pl.read(seed_payload, [req, SEED_GENERATION]), pl.INT32),
+                        )
+                        anchor_pos = pl.cast(pl.read(seed_payload, [req, SEED_ANCHOR_POS]), pl.INT32)
+                        pl.tile.write(meta_tile, [0, STATE_ANCHOR], anchor_pos)
+                        pl.tile.write(meta_tile, [0, STATE_COMMITTED], anchor_pos)
+                        pl.tile.write(meta_tile, [0, STATE_DRAFT_COUNT], pl.cast(0, pl.INT32))
+                        pl.tile.write(
+                            meta_tile, [0, STATE_LIMIT],
+                            pl.cast(pl.read(seed_payload, [req, SEED_LIMIT]), pl.INT32),
+                        )
+                        pl.tile.write(
+                            meta_tile, [0, STATE_ENGRAM_HISTORY_START],
+                            pl.cast(pl.read(seed_payload, [req, SEED_ENGRAM_0]), pl.INT32),
+                        )
+                        pl.tile.write(
+                            meta_tile, [0, STATE_ENGRAM_HISTORY_START + 1],
+                            pl.cast(pl.read(seed_payload, [req, SEED_ENGRAM_1]), pl.INT32),
+                        )
+                        pl.tile.write(
+                            meta_tile, [0, STATE_ENGRAM_HISTORY_START + 2],
+                            pl.cast(pl.read(seed_payload, [req, SEED_ENGRAM_2]), pl.INT32),
+                        )
+                        pl.store(meta_tile, [slot, 0], state_meta)
+    if any_reset != 0:
+        win_total = pl.tensor.dim(window_cache_pool, 0)
+        win_blocks = win_total // N_LAYERS
+        cmp_total = pl.tensor.dim(compressed_cache_pool, 0)
+        cmp_blocks = cmp_total // KV_SOURCE_COUNT
+        idx_total = pl.tensor.dim(index_cache_pool, 0)
+        idx_blocks = idx_total // KV_SOURCE_COUNT
+        win_flat = pl.reshape(window_cache_pool, [win_total * BLOCK_SIZE, HEAD_DIM])
+        win_scale_flat = pl.reshape(window_cache_scale_pool, [win_total * BLOCK_SIZE, HEAD_DIM // 32])
+        cmp_flat = pl.reshape(compressed_cache_pool, [cmp_total * BLOCK_SIZE, HEAD_DIM // 2])
+        cmp_scale_flat = pl.reshape(compressed_cache_scale_pool, [cmp_total * BLOCK_SIZE, HEAD_DIM // 16])
+        idx_flat = pl.reshape(index_cache_pool, [idx_total * BLOCK_SIZE, INDEX_DIM // 2])
+        idx_scale_pages = pl.reshape(index_cache_scale_pool, [idx_total, BLOCK_SIZE * 4])
+        reset_workers = pl.max(1, pl.min(N_LAYERS + KV_SOURCE_COUNT, pl.system.available_aiv_count()))
+        with pl.spmd(reset_workers, name_hint="a3_dspark_reset_partial_pages"):
+            worker = pl.tile.get_block_idx()
+            zero_win = pl.reinterpret_view(pl.tile.full([1, HEAD_DIM // 2], dtype=pl.INT16, value=0), pl.UINT8)
+            zero_win_s = pl.tile.full([1, HEAD_DIM // 32], dtype=pl.BF16, value=0.0)
+            zero_cmp = pl.reinterpret_view(pl.tile.full([1, HEAD_DIM // 4], dtype=pl.INT16, value=0), pl.UINT8)
+            zero_cmp_s = pl.tile.full([1, HEAD_DIM // 16], dtype=pl.BF16, value=0.0)
+            zero_idx = pl.reinterpret_view(pl.tile.full([1, INDEX_DIM // 4], dtype=pl.INT16, value=0), pl.UINT8)
+            for req in pl.range(DSPARK_MAX_REQS):
+                if pl.read(seed_payload, [req, SEED_VALID]) != 0:
+                    win_blk = pl.cast(pl.read(seed_payload, [req, SEED_WIN_BLOCK]), pl.INT32)
+                    win_first = pl.cast(pl.read(seed_payload, [req, SEED_WIN_FIRST]), pl.INT32)
+                    c2a_blk = pl.cast(pl.read(seed_payload, [req, SEED_C2A_BLOCK]), pl.INT32)
+                    c2a_first = pl.cast(pl.read(seed_payload, [req, SEED_C2A_FIRST]), pl.INT32)
+                    c1a_blk = pl.cast(pl.read(seed_payload, [req, SEED_C1A_BLOCK]), pl.INT32)
+                    c1a_first = pl.cast(pl.read(seed_payload, [req, SEED_C1A_FIRST]), pl.INT32)
+                    for task_id in pl.range(worker, N_LAYERS + KV_SOURCE_COUNT, reset_workers):
+                        if task_id < N_LAYERS:
+                            if win_blk >= 0 and win_blk < win_blocks and win_first < BLOCK_SIZE:
+                                page_row0 = (task_id * win_blocks + win_blk) * BLOCK_SIZE
+                                for row in pl.range(win_first, BLOCK_SIZE):
+                                    pl.store(zero_win, [page_row0 + row, 0], win_flat)
+                                    pl.store(zero_win_s, [page_row0 + row, 0], win_scale_flat)
+                        else:
+                            src = task_id - N_LAYERS
+                            blk = c2a_blk
+                            first = c2a_first
+                            if src >= C2A_SOURCE_COUNT:
+                                blk = c1a_blk
+                                first = c1a_first
+                            if blk >= 0 and blk < cmp_blocks and first < BLOCK_SIZE:
+                                page_id = src * cmp_blocks + blk
+                                page_row0 = page_id * BLOCK_SIZE
+                                for row in pl.range(first, BLOCK_SIZE):
+                                    pl.store(zero_cmp, [page_row0 + row, 0], cmp_flat)
+                                    pl.store(zero_cmp_s, [page_row0 + row, 0], cmp_scale_flat)
+                                    pl.store(zero_idx, [page_row0 + row, 0], idx_flat)
+                                idx_page_id = src * idx_blocks + blk
+                                scale_u8 = pl.tile.load(idx_scale_pages, [idx_page_id, 0], [1, BLOCK_SIZE * 4])
+                                scale_u16 = pl.reinterpret_view(scale_u8, pl.UINT16)
+                                fill_127 = pl.cast(32639, pl.UINT16)
+                                for row in pl.range(first, BLOCK_SIZE):
+                                    pl.tile.write(scale_u16, [0, row * 2], fill_127)
+                                    pl.tile.write(scale_u16, [0, row * 2 + 1], fill_127)
+                                pl.store(
+                                    pl.reinterpret_view(scale_u16, pl.UINT8), [idx_page_id, 0], idx_scale_pages
+                                )
+
+
+@pl.jit.inline(auto_scope=False)
+def dspark_prepare_propose(
+    slot_ids: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    generations: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    can_speculate: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    state_tokens: pl.Tensor[[STATE_BLOCKS_DYN, STATE_TOKEN_STORAGE], pl.INT64],
+    state_meta: pl.Tensor[[STATE_BLOCKS_DYN, STATE_META_STORAGE], pl.INT32],
+    freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
+    freqs_sin: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
+    draft_embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
+    draft_x_hc: pl.Tensor,
+    draft_pre_mix: pl.Tensor,
+    draft_rope_cos: pl.Tensor[[DRAFT_CAPACITY, ROPE_HALF], pl.FP32],
+    draft_rope_sin: pl.Tensor[[DRAFT_CAPACITY, ROPE_HALF], pl.FP32],
+    draft_slots: pl.Tensor[[DRAFT_CAPACITY], pl.INT64],
+    draft_indices: pl.Tensor[[DRAFT_CAPACITY, DRAFT_ATTENTION_INDICES], pl.INT32],
+    proposal_active: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    anchor_tokens: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    draft_active_tokens: pl.Scalar[pl.INT32],
+):
+    """Build batched drafter inputs, RoPE rows, and slot-indexed draft KV metadata on device."""
+    state_blocks = pl.tensor.dim(state_meta, 0)
+    rope_rows = pl.tensor.dim(freqs_cos, 1)
+    draft_token_ids = pl.create_tensor([DRAFT_CAPACITY], dtype=pl.INT64)
+    flat_token_ids = pl.reshape(draft_token_ids, [1, DRAFT_CAPACITY])
+    flat_slots = pl.reshape(draft_slots, [1, DRAFT_CAPACITY])
+    flat_active = pl.reshape(proposal_active, [1, DSPARK_MAX_REQS])
+    flat_anchors = pl.reshape(anchor_tokens, [1, DSPARK_MAX_REQS])
+    workers = pl.max(1, pl.min(DRAFT_CAPACITY, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="a3_dspark_prepare_propose"):
+        core = pl.tile.get_block_idx()
+        stride = pl.tile.get_block_num()
+        zero_rope = pl.tile.full([1, ROPE_HALF], dtype=pl.FP32, value=0.0)
+        empty_indices = pl.tile.full([1, DRAFT_ATTENTION_INDICES], dtype=pl.INT32, value=-1)
+        for row in pl.range(core, DRAFT_CAPACITY, stride):
+            pl.store(zero_rope, [row, 0], draft_rope_cos)
+            pl.store(zero_rope, [row, 0], draft_rope_sin)
+            pl.store(empty_indices, [row, 0], draft_indices)
+            t_elem = pl.tile.create([1, 4], pl.INT64)
+            pl.tile.write(t_elem, [0, 0], pl.cast(0, pl.INT64))
+            pl.store(pl.set_validshape(t_elem, 1, 1), [0, row], flat_token_ids)
+            s_elem = pl.tile.create([1, 4], pl.INT64)
+            pl.tile.write(s_elem, [0, 0], pl.cast(-1, pl.INT64))
+            pl.store(pl.set_validshape(s_elem, 1, 1), [0, row], flat_slots)
+        for req in pl.range(core, DSPARK_MAX_REQS, stride):
+            active_flag = pl.cast(0, pl.INT32)
+            anchor_tok = pl.cast(0, pl.INT32)
+            slot = pl.read(slot_ids, [req])
+            spec_ok = pl.read(can_speculate, [req])
+            if draft_active_tokens > 0 and spec_ok == 1 and slot >= 0 and slot < state_blocks:
+                header = pl.load(state_meta, [slot, 0], [1, STATE_META_STORAGE], [1, STATE_META_WIDTH])
+                valid = pl.tile.read(header, [0, STATE_VALID])
+                generation = pl.tile.read(header, [0, STATE_GENERATION])
+                expected = pl.read(generations, [req])
+                anchor_pos = pl.tile.read(header, [0, STATE_ANCHOR])
+                limit = pl.tile.read(header, [0, STATE_LIMIT])
+                if (
+                    valid == 1
+                    and generation == expected
+                    and anchor_pos >= 0
+                    and anchor_pos + VERIFY_ROWS <= limit
+                    and anchor_pos + DRAFT_QUERY_ROWS <= rope_rows
+                ):
+                    active_flag = pl.cast(1, pl.INT32)
+                    tok_tile = pl.load(state_tokens, [slot, 0], [1, STATE_TOKEN_STORAGE], [1, STATE_TOKEN_WIDTH])
+                    anchor_tok = pl.cast(pl.tile.read(tok_tile, [0, 0]), pl.INT32)
+                    slot_base = slot * DRAFT_SLOT_STRIDE
+                    first = pl.max(0, anchor_pos - DRAFT_CONTEXT_ROWS)
+                    total_keys = anchor_pos + DRAFT_QUERY_ROWS - first
+                    idx_tile = pl.tile.full([1, DRAFT_ATTENTION_INDICES], dtype=pl.INT32, value=-1)
+                    for k in pl.range(total_keys):
+                        kp = first + k
+                        ring_row = ((kp // BLOCK_SIZE) % DRAFT_CONTEXT_PAGES) * BLOCK_SIZE + kp % BLOCK_SIZE
+                        pl.tile.write(idx_tile, [0, k], pl.cast(slot_base + ring_row, pl.INT32))
+                    base = req * DRAFT_QUERY_ROWS
+                    for q in pl.range(DRAFT_QUERY_ROWS):
+                        row = base + q
+                        qpos = anchor_pos + q
+                        qring = ((qpos // BLOCK_SIZE) % DRAFT_CONTEXT_PAGES) * BLOCK_SIZE + qpos % BLOCK_SIZE
+                        qtok = pl.cast(DSPARK_NOISE_TOKEN_ID, pl.INT64)
+                        if q == 0:
+                            qtok = pl.cast(anchor_tok, pl.INT64)
+                        qt_elem = pl.tile.create([1, 4], pl.INT64)
+                        pl.tile.write(qt_elem, [0, 0], qtok)
+                        pl.store(pl.set_validshape(qt_elem, 1, 1), [0, row], flat_token_ids)
+                        qs_elem = pl.tile.create([1, 4], pl.INT64)
+                        pl.tile.write(qs_elem, [0, 0], pl.cast(slot_base + qring, pl.INT64))
+                        pl.store(pl.set_validshape(qs_elem, 1, 1), [0, row], flat_slots)
+                        pl.store(idx_tile, [row, 0], draft_indices)
+                        cos_row = pl.load(freqs_cos, [0, qpos, 0], [1, 1, ROPE_HALF])
+                        sin_row = pl.load(freqs_sin, [0, qpos, 0], [1, 1, ROPE_HALF])
+                        pl.store(pl.reshape(cos_row, [1, ROPE_HALF]), [row, 0], draft_rope_cos)
+                        pl.store(pl.reshape(sin_row, [1, ROPE_HALF]), [row, 0], draft_rope_sin)
+            af_elem = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(af_elem, [0, 0], active_flag)
+            pl.store(pl.set_validshape(af_elem, 1, 1), [0, req], flat_active)
+            an_elem = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(an_elem, [0, 0], anchor_tok)
+            pl.store(pl.set_validshape(an_elem, 1, 1), [0, req], flat_anchors)
+    if draft_active_tokens > 0:
+        pack_x_hc(draft_token_ids, draft_embedding_weight, draft_x_hc)
+    init_identity_pre_mix(draft_pre_mix)
+    return proposal_active, anchor_tokens
+
+
+@pl.jit.inline(auto_scope=False)
+def decode_prepare_verify(
+    slot_ids: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    generations: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    proposal_active: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    draft_ids: pl.Tensor[[DSPARK_MAX_REQS, DRAFT_QUERY_ROWS], pl.INT32],
+    state_tokens: pl.Tensor[[STATE_BLOCKS_DYN, STATE_TOKEN_STORAGE], pl.INT64],
+    state_meta: pl.Tensor[[STATE_BLOCKS_DYN, STATE_META_STORAGE], pl.INT32],
+    target_embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
+    window_table: pl.Tensor[[DSPARK_MAX_REQS, WINDOW_TABLE_DYN], pl.INT32],
+    window_ring_lens: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    c2a_table: pl.Tensor[[DSPARK_MAX_REQS, C2A_TABLE_DYN], pl.INT32],
+    c1a_table: pl.Tensor[[DSPARK_MAX_REQS, C1A_TABLE_DYN], pl.INT32],
+    active_widths: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    state_block_table: pl.Tensor[[DSPARK_MAX_REQS, 1], pl.INT32],
+    x_hc: pl.Tensor,
+    pre_mix: pl.Tensor,
+    position_ids: pl.Tensor[[TARGET_CAPACITY], pl.INT32],
+    token_to_req_indices: pl.Tensor[[TARGET_CAPACITY], pl.INT32],
+    window_slots: pl.Tensor[[TARGET_CAPACITY], pl.INT64],
+    window_indices: pl.Tensor[[TARGET_CAPACITY, WINDOW], pl.INT32],
+    c2a_compressed_slots: pl.Tensor[[TARGET_CAPACITY], pl.INT64],
+    c1a_compressed_slots: pl.Tensor[[TARGET_CAPACITY], pl.INT64],
+    query_start_loc: pl.Tensor[[DSPARK_MAX_REQS + 1], pl.INT32],
+    tap_row_indices: pl.Tensor[[TARGET_CAPACITY], pl.INT32],
+    verify_active_tokens: pl.Scalar[pl.INT32],
+):
+    """Commit proposed drafts to device state and build target verify metadata + FP32 x_hc."""
+    state_blocks = pl.tensor.dim(state_meta, 0)
+    c2a_pages = pl.tensor.dim(c2a_table, 1)
+    c1a_pages = pl.tensor.dim(c1a_table, 1)
+    padded_ids = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
+    flat_padded_ids = pl.reshape(padded_ids, [1, TARGET_CAPACITY])
+    flat_widths = pl.reshape(active_widths, [1, DSPARK_MAX_REQS])
+    flat_qstarts = pl.reshape(query_start_loc, [1, DSPARK_MAX_REQS + 1])
+    flat_pos = pl.reshape(position_ids, [1, TARGET_CAPACITY])
+    flat_req = pl.reshape(token_to_req_indices, [1, TARGET_CAPACITY])
+    flat_wslots = pl.reshape(window_slots, [1, TARGET_CAPACITY])
+    flat_c2a = pl.reshape(c2a_compressed_slots, [1, TARGET_CAPACITY])
+    flat_c1a = pl.reshape(c1a_compressed_slots, [1, TARGET_CAPACITY])
+    flat_taps = pl.reshape(tap_row_indices, [1, TARGET_CAPACITY])
+    workers = pl.max(1, pl.min(TARGET_CAPACITY, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="a3_decode_prepare_verify"):
+        core = pl.tile.get_block_idx()
+        stride = pl.tile.get_block_num()
+        for req in pl.range(core, DSPARK_MAX_REQS + 1, stride):
+            q_elem = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(q_elem, [0, 0], pl.cast(req * VERIFY_ROWS, pl.INT32))
+            pl.store(pl.set_validshape(q_elem, 1, 1), [0, req], flat_qstarts)
+        for row in pl.range(core, TARGET_CAPACITY, stride):
+            req = row // VERIFY_ROWS
+            offset = row % VERIFY_ROWS
+            token = pl.cast(0, pl.INT64)
+            position = pl.cast(-1, pl.INT32)
+            mapped_req = pl.cast(-1, pl.INT32)
+            tap_row = pl.cast(-1, pl.INT32)
+            w_slot = pl.cast(-1, pl.INT64)
+            c2a_slot = pl.cast(-1, pl.INT64)
+            c1a_slot = pl.cast(-1, pl.INT64)
+            w_indices = pl.tile.full([1, WINDOW], dtype=pl.INT32, value=-1)
+            if row < TARGET_ACTIVE_MAX:
+                width = pl.cast(0, pl.INT32)
+                state_slot = pl.cast(-1, pl.INT32)
+                slot = pl.read(slot_ids, [req])
+                if verify_active_tokens > 0 and slot >= 0 and slot < state_blocks:
+                    header = pl.load(state_meta, [slot, 0], [1, STATE_META_STORAGE], [1, STATE_META_WIDTH])
+                    valid = pl.tile.read(header, [0, STATE_VALID])
+                    generation = pl.tile.read(header, [0, STATE_GENERATION])
+                    expected = pl.read(generations, [req])
+                    anchor = pl.tile.read(header, [0, STATE_ANCHOR])
+                    limit = pl.tile.read(header, [0, STATE_LIMIT])
+                    if valid == 1 and generation == expected and anchor >= 0 and anchor < limit:
+                        state_slot = slot
+                        has_drafts = pl.read(proposal_active, [req])
+                        draft_count = pl.cast(0, pl.INT32)
+                        if has_drafts == 1 and anchor + VERIFY_ROWS <= limit:
+                            draft_count = pl.cast(DRAFT_QUERY_ROWS, pl.INT32)
+                        width = pl.cast(1 + draft_count, pl.INT32)
+                        if offset == 0:
+                            tok_tile = pl.load(state_tokens, [slot, 0], [1, STATE_TOKEN_STORAGE], [1, STATE_TOKEN_WIDTH])
+                            pl.tile.write(header, [0, STATE_DRAFT_COUNT], draft_count)
+                            pl.store(pl.set_validshape(header, 1, STATE_META_WIDTH), [slot, 0], state_meta)
+                            if draft_count > 0:
+                                for step in pl.unroll(DRAFT_QUERY_ROWS):
+                                    pl.tile.write(
+                                        tok_tile, [0, step + 1], pl.cast(pl.read(draft_ids, [req, step]), pl.INT64)
+                                    )
+                                pl.store(pl.set_validshape(tok_tile, 1, STATE_TOKEN_WIDTH), [slot, 0], state_tokens)
+                        if offset < width:
+                            if offset == 0:
+                                tok_tile = pl.load(state_tokens, [slot, 0], [1, STATE_TOKEN_STORAGE], [1, STATE_TOKEN_WIDTH])
+                                token = pl.tile.read(tok_tile, [0, 0])
+                            else:
+                                token = pl.cast(pl.read(draft_ids, [req, offset - 1]), pl.INT64)
+                            position = pl.cast(anchor + offset, pl.INT32)
+                            mapped_req = pl.cast(req, pl.INT32)
+                            tap_row = pl.cast(row, pl.INT32)
+                            ring_len = pl.read(window_ring_lens, [req])
+                            page = position // BLOCK_SIZE
+                            if ring_len > 0:
+                                w_phys = pl.read(window_table, [req, page % ring_len])
+                                if w_phys >= 0:
+                                    w_slot = pl.cast(w_phys * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
+                                visible_length = pl.min(position + 1, WINDOW)
+                                prefix = position - visible_length + 1
+                                for wcol in pl.range(visible_length):
+                                    abs_pos = prefix + wcol
+                                    abs_page = abs_pos // BLOCK_SIZE
+                                    r_phys = pl.read(window_table, [req, abs_page % ring_len])
+                                    if r_phys >= 0:
+                                        pl.tile.write(
+                                            w_indices, [0, wcol], pl.cast(r_phys * BLOCK_SIZE + abs_pos % BLOCK_SIZE, pl.INT32)
+                                        )
+                            if page < c1a_pages:
+                                c1a_phys = pl.read(c1a_table, [req, page])
+                                if c1a_phys >= 0:
+                                    c1a_slot = pl.cast(c1a_phys * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
+                            compressed = position // 2
+                            if (position + 1) % 2 == 0 and compressed // BLOCK_SIZE < c2a_pages:
+                                c2a_phys = pl.read(c2a_table, [req, compressed // BLOCK_SIZE])
+                                if c2a_phys >= 0:
+                                    c2a_slot = pl.cast(c2a_phys * BLOCK_SIZE + compressed % BLOCK_SIZE, pl.INT64)
+                if offset == 0:
+                    w_elem = pl.tile.create([1, 8], pl.INT32)
+                    pl.tile.write(w_elem, [0, 0], width)
+                    pl.store(pl.set_validshape(w_elem, 1, 1), [0, req], flat_widths)
+                    sb_elem = pl.tile.create([1, 8], pl.INT32)
+                    pl.tile.write(sb_elem, [0, 0], state_slot)
+                    pl.store(pl.set_validshape(sb_elem, 1, 1), [req, 0], state_block_table)
+            t_elem = pl.tile.create([1, 4], pl.INT64)
+            pl.tile.write(t_elem, [0, 0], token)
+            pl.store(pl.set_validshape(t_elem, 1, 1), [0, row], flat_padded_ids)
+            p_elem = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(p_elem, [0, 0], position)
+            pl.store(pl.set_validshape(p_elem, 1, 1), [0, row], flat_pos)
+            r_elem = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(r_elem, [0, 0], mapped_req)
+            pl.store(pl.set_validshape(r_elem, 1, 1), [0, row], flat_req)
+            ws_elem = pl.tile.create([1, 4], pl.INT64)
+            pl.tile.write(ws_elem, [0, 0], w_slot)
+            pl.store(pl.set_validshape(ws_elem, 1, 1), [0, row], flat_wslots)
+            c2_elem = pl.tile.create([1, 4], pl.INT64)
+            pl.tile.write(c2_elem, [0, 0], c2a_slot)
+            pl.store(pl.set_validshape(c2_elem, 1, 1), [0, row], flat_c2a)
+            c1_elem = pl.tile.create([1, 4], pl.INT64)
+            pl.tile.write(c1_elem, [0, 0], c1a_slot)
+            pl.store(pl.set_validshape(c1_elem, 1, 1), [0, row], flat_c1a)
+            tp_elem = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(tp_elem, [0, 0], tap_row)
+            pl.store(pl.set_validshape(tp_elem, 1, 1), [0, row], flat_taps)
+            pl.store(w_indices, [row, 0], window_indices)
+    if verify_active_tokens > 0:
+        pack_x_hc(padded_ids, target_embedding_weight, x_hc)
+    init_identity_pre_mix(pre_mix)
+    return active_widths
+
+
+@pl.jit.inline(auto_scope=False)
+def decode_accept_greedy(
+    slot_ids: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    generations: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    active_widths: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    target_sampled_ids: pl.Tensor[[TARGET_CAPACITY, 8], pl.INT32],
+    state_tokens: pl.Tensor[[STATE_BLOCKS_DYN, STATE_TOKEN_STORAGE], pl.INT64],
+    state_meta: pl.Tensor[[STATE_BLOCKS_DYN, STATE_META_STORAGE], pl.INT32],
+    freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
+    freqs_sin: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
+    accepted_ids: pl.Tensor[[DSPARK_MAX_REQS, VERIFY_ROWS], pl.INT32],
+    accepted_counts: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    last_sampled: pl.Tensor[[DSPARK_MAX_REQS], pl.INT64],
+    ctx_slots: pl.Tensor[[TARGET_CAPACITY], pl.INT64],
+    ctx_rope_cos: pl.Tensor[[TARGET_CAPACITY, ROPE_HALF], pl.FP32],
+    ctx_rope_sin: pl.Tensor[[TARGET_CAPACITY, ROPE_HALF], pl.FP32],
+):
+    """Accept greedy verified prefix, advance device state/Engram history, and stage context slots."""
+    state_blocks = pl.tensor.dim(state_meta, 0)
+    rope_rows = pl.tensor.dim(freqs_cos, 1)
+    flat_counts = pl.reshape(accepted_counts, [1, DSPARK_MAX_REQS])
+    flat_last = pl.reshape(last_sampled, [1, DSPARK_MAX_REQS])
+    flat_ctx_slots = pl.reshape(ctx_slots, [1, TARGET_CAPACITY])
+    workers = pl.max(1, pl.min(TARGET_CAPACITY, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="a3_decode_accept_init"):
+        core = pl.tile.get_block_idx()
+        stride = pl.tile.get_block_num()
+        zero_rope = pl.tile.full([1, ROPE_HALF], dtype=pl.FP32, value=0.0)
+        for row in pl.range(core, TARGET_CAPACITY, stride):
+            cs_elem = pl.tile.create([1, 4], pl.INT64)
+            pl.tile.write(cs_elem, [0, 0], pl.cast(-1, pl.INT64))
+            pl.store(pl.set_validshape(cs_elem, 1, 1), [0, row], flat_ctx_slots)
+            pl.store(zero_rope, [row, 0], ctx_rope_cos)
+            pl.store(zero_rope, [row, 0], ctx_rope_sin)
+    accept_workers = pl.max(1, pl.min(DSPARK_MAX_REQS, pl.system.available_aiv_count()))
+    with pl.spmd(accept_workers, name_hint="a3_decode_accept_greedy"):
+        core = pl.tile.get_block_idx()
+        stride = pl.tile.get_block_num()
+        for req in pl.range(core, DSPARK_MAX_REQS, stride):
+            accepted = pl.cast(0, pl.INT32)
+            next_token = pl.cast(0, pl.INT64)
+            ids = pl.tile.full([1, 8], dtype=pl.INT32, value=-1)
+            slot = pl.read(slot_ids, [req])
+            width = pl.read(active_widths, [req])
+            if slot >= 0 and slot < state_blocks and width > 0 and width <= VERIFY_ROWS:
+                meta_row = pl.load(state_meta, [slot, 0], [1, STATE_META_STORAGE], [1, STATE_META_WIDTH])
+                valid = pl.tile.read(meta_row, [0, STATE_VALID])
+                generation = pl.tile.read(meta_row, [0, STATE_GENERATION])
+                expected = pl.read(generations, [req])
+                if valid == 1 and generation == expected:
+                    anchor = pl.tile.read(meta_row, [0, STATE_ANCHOR])
+                    committed = pl.tile.read(meta_row, [0, STATE_COMMITTED])
+                    limit = pl.tile.read(meta_row, [0, STATE_LIMIT])
+                    draft_count = pl.max(pl.min(pl.tile.read(meta_row, [0, STATE_DRAFT_COUNT]), width - 1), 0)
+                    old_tokens = pl.load(state_tokens, [slot, 0], [1, STATE_TOKEN_STORAGE], [1, STATE_TOKEN_WIDTH])
+                    matched = pl.cast(0, pl.INT32)
+                    still_matching = pl.cast(1, pl.INT32)
+                    for offset in pl.range(DRAFT_QUERY_ROWS):
+                        if offset < draft_count and still_matching == 1:
+                            target_tok = pl.read(target_sampled_ids, [req * VERIFY_ROWS + offset, 0])
+                            draft_tok = pl.cast(pl.tile.read(old_tokens, [0, offset + 1]), pl.INT32)
+                            if target_tok == draft_tok and anchor + offset + 1 < limit:
+                                matched = pl.cast(offset + 1, pl.INT32)
+                            else:
+                                still_matching = pl.cast(0, pl.INT32)
+                    accepted = pl.cast(matched + 1, pl.INT32)
+                    next_token = pl.cast(pl.read(target_sampled_ids, [req * VERIFY_ROWS + matched, 0]), pl.INT64)
+                    for offset in pl.range(matched):
+                        pl.tile.write(ids, [0, offset], pl.cast(pl.tile.read(old_tokens, [0, offset + 1]), pl.INT32))
+                    pl.tile.write(ids, [0, matched], pl.cast(next_token, pl.INT32))
+
+                    # Shift newest-first Engram token history and advance anchor/committed in one aligned store.
+                    new_hist = pl.tile.create([1, 8], pl.INT32)
+                    for hist_idx in pl.unroll(STATE_ENGRAM_HISTORY_WIDTH):
+                        if matched >= hist_idx:
+                            ht = pl.cast(pl.tile.read(old_tokens, [0, matched - hist_idx]), pl.INT32)
+                        else:
+                            ht = pl.tile.read(meta_row, [0, STATE_ENGRAM_HISTORY_START + hist_idx - matched - 1])
+                        pl.tile.write(new_hist, [0, hist_idx], ht)
+                    for hist_idx in pl.unroll(STATE_ENGRAM_HISTORY_WIDTH):
+                        pl.tile.write(
+                            meta_row,
+                            [0, STATE_ENGRAM_HISTORY_START + hist_idx],
+                            pl.tile.read(new_hist, [0, hist_idx]),
+                        )
+                    pl.tile.write(meta_row, [0, STATE_ANCHOR], pl.cast(anchor + accepted, pl.INT32))
+                    pl.tile.write(meta_row, [0, STATE_COMMITTED], pl.cast(committed + accepted, pl.INT32))
+                    pl.tile.write(meta_row, [0, STATE_DRAFT_COUNT], pl.cast(0, pl.INT32))
+                    pl.store(pl.set_validshape(meta_row, 1, STATE_META_WIDTH), [slot, 0], state_meta)
+                    pl.tile.write(old_tokens, [0, 0], next_token)
+                    pl.store(pl.set_validshape(old_tokens, 1, STATE_TOKEN_WIDTH), [slot, 0], state_tokens)
+
+                    # Stage context publication slots and RoPE rows only for the accepted prefix.
+                    slot_base = slot * DRAFT_SLOT_STRIDE
+                    ctx_base = req * VERIFY_ROWS
+                    for offset in pl.range(accepted):
+                        pos = anchor + offset
+                        if pos >= 0 and pos < rope_rows:
+                            ring_row = ((pos // BLOCK_SIZE) % DRAFT_CONTEXT_PAGES) * BLOCK_SIZE + pos % BLOCK_SIZE
+                            cs_elem = pl.tile.create([1, 4], pl.INT64)
+                            pl.tile.write(cs_elem, [0, 0], pl.cast(slot_base + ring_row, pl.INT64))
+                            pl.store(pl.set_validshape(cs_elem, 1, 1), [0, ctx_base + offset], flat_ctx_slots)
+                            cos_row = pl.load(freqs_cos, [0, pos, 0], [1, 1, ROPE_HALF])
+                            sin_row = pl.load(freqs_sin, [0, pos, 0], [1, 1, ROPE_HALF])
+                            pl.store(pl.reshape(cos_row, [1, ROPE_HALF]), [ctx_base + offset, 0], ctx_rope_cos)
+                            pl.store(pl.reshape(sin_row, [1, ROPE_HALF]), [ctx_base + offset, 0], ctx_rope_sin)
+            pl.store(pl.set_validshape(ids, 1, VERIFY_ROWS), [req, 0], accepted_ids)
+            ac_elem = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(ac_elem, [0, 0], accepted)
+            pl.store(pl.set_validshape(ac_elem, 1, 1), [0, req], flat_counts)
+            ls_elem = pl.tile.create([1, 4], pl.INT64)
+            pl.tile.write(ls_elem, [0, 0], next_token)
+            pl.store(pl.set_validshape(ls_elem, 1, 1), [0, req], flat_last)
+    return accepted_counts
+
+
+@pl.jit.inline
+def publish_context_layered(
+    source: pl.Tensor,
+    slots: pl.Tensor,
+    cache_flat: pl.Tensor[[DRAFT_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
+    layer_offset: pl.Scalar[pl.INDEX],
+    count: pl.Scalar[pl.INT32],
+):
+    """Publish KV rows into a flat slot-major multi-layer draft_cache using layer_offset."""
+    workers = pl.max(1, pl.min(count, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="a3_dspark_publish_layered"):
+        worker = pl.tile.get_block_idx()
+        for row in pl.range(worker, count, workers):
+            slot = pl.read(slots, [row])
+            if slot >= 0:
+                target = pl.cast(slot, pl.INDEX) + layer_offset
+                cache_flat[target : target + 1, :] = source[row : row + 1, :]
+    return cache_flat
+
+
+@pl.jit.inline(auto_scope=False)
+def draft_attention_layered(
+    query: pl.Tensor,
+    kv: pl.Tensor,
+    slots: pl.Tensor,
+    indices: pl.Tensor,
+    sink: pl.Tensor,
+    cache_flat: pl.Tensor[[DRAFT_CACHE_ROWS_DYN, HEAD_DIM], pl.BF16],
+    output: pl.Tensor,
+    layer_offset: pl.Scalar[pl.INDEX],
+    active: pl.Scalar[pl.INT32],
+):
+    """Run noncausal multi-request drafter attention over a flat slot-major draft_cache."""
+    publish_context_layered(kv, slots, cache_flat, layer_offset, active)
+    rows = pl.tensor.dim(query, 0)
+    selected = pl.create_tensor([rows * DRAFT_ATTENTION_INDICES, HEAD_DIM], dtype=pl.BF16)
+    tiles = active * (DRAFT_ATTENTION_INDICES // 16)
+    workers = pl.max(1, pl.min(tiles, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="a3_dspark_gather_layered") as gathered:
+        worker = pl.tile.get_block_idx()
+        for tile in pl.range(worker, tiles, workers):
+            row = tile // (DRAFT_ATTENTION_INDICES // 16)
+            column = tile % (DRAFT_ATTENTION_INDICES // 16) * 16
+            values = pl.full([16, HEAD_DIM], dtype=pl.BF16, value=0.0)
+            for lane in pl.range(16):
+                slot = pl.read(indices, [row, column + lane])
+                if slot >= 0:
+                    target = pl.cast(slot, pl.INDEX) + layer_offset
+                    value = cache_flat[target : target + 1, :]
+                    values = pl.assemble(values, value, [lane, 0])
+            selected[row * DRAFT_ATTENTION_INDICES + column : row * DRAFT_ATTENTION_INDICES + column + 16, :] = values
+    qflat = pl.reshape(query, [rows * DRAFT_LOCAL_H, HEAD_DIM])
+    oflat = pl.reshape(output, [rows * DRAFT_LOCAL_H, HEAD_DIM])
+    sinks = pl.reshape(sink, [1, DRAFT_LOCAL_H])
+    tasks = active * (DRAFT_LOCAL_H // DRAFT_HEAD_TILE)
+    core_count = pl.max(1, pl.min(tasks, pl.system.available_cluster_count()))
+    with pl.spmd(core_count, name_hint="a3_dspark_attn_layered", deps=[gathered]):
+        worker = pl.tile.get_block_idx()
+        for task in pl.range(worker, tasks, core_count):
+            row = task // (DRAFT_LOCAL_H // DRAFT_HEAD_TILE)
+            head = task % (DRAFT_LOCAL_H // DRAFT_HEAD_TILE) * DRAFT_HEAD_TILE
+            attention_tile(
+                qflat,
+                selected,
+                indices,
+                sinks,
+                oflat,
+                row * DRAFT_LOCAL_H + head,
+                row * DRAFT_ATTENTION_INDICES,
+                row,
+                head,
+                DRAFT_HEAD_TILE,
+                DRAFT_ATTENTION_INDICES,
+                DRAFT_KEY_TILE,
+                False,
+            )
+    return output

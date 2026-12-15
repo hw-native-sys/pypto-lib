@@ -15,8 +15,8 @@ import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
-from config import BF16_QA_KV, SP_T_DYN, T_DYN, FLASH as M
-from quant import DECODE_QUANT_REDUCE_TILE, _checkpoint_codes, _quantize_projection_activation_into
+from config import BF16_QA_KV, DECODE_CAPACITY, LOCAL_T_DYN, SP_T_DYN, T_DYN, FLASH as M
+from quant import DECODE_QUANT_REDUCE_TILE, _checkpoint_codes
 
 
 # model config
@@ -1107,15 +1107,16 @@ def hc_head_norm_adaptive(
 
 @pl.jit.inline(auto_scope=False)
 def hc_head_norm_quantize_decode(
-    x_hc: pl.Tensor,
-    pre_mix: pl.Tensor,
+    x_hc: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
+    pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
     norm_weight: pl.Tensor[[D], pl.BF16],
-    output: pl.Tensor,
+    output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
     zero_padding: pl.constexpr,
 ):
     """Prepare the shared BF16 and W8A8 attention inputs for a Decode slab."""
-    padded_rows = (pl.tensor.dim(output, 0) + 15) // 16 * 16
+    # Decode consumers always use the fixed slab; num_tokens limits active rows.
+    padded_rows = DECODE_CAPACITY
     payload = pl.create_tensor([padded_rows, D], dtype=pl.INT8)
     scale = pl.create_tensor([padded_rows, 1], dtype=pl.FP32)
     if num_tokens == 1:
@@ -1187,14 +1188,42 @@ def hc_head_norm_quantize_decode(
         ready = hc_head_norm_adaptive(x_hc, pre_mix, norm_weight, output, num_tokens)
         if zero_padding:
             zero_bf16_padding(output, pl.min(num_tokens, pl.tensor.dim(output, 0)))
-        _quantize_projection_activation_into(output, payload, scale, num_tokens, padded_rows, D, True, False)
+        workers = pl.max(1, pl.min(pl.system.available_aiv_count(), DECODE_CAPACITY // 8))
+        for worker in pl.spmd(workers, name_hint="dynamic_int8_quant_decode_5120"):
+            for row in pl.range(worker * 8, DECODE_CAPACITY, workers * 8):
+                rows = pl.max(0, pl.min(8, num_tokens - row))
+                batch_maximum = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+                for k0 in pl.range(0, D, DECODE_QUANT_REDUCE_TILE):
+                    cols = pl.min(DECODE_QUANT_REDUCE_TILE, D - k0)
+                    reduce_raw = pl.load(output, [row, k0], [8, DECODE_QUANT_REDUCE_TILE], valid_shape=[rows, cols])
+                    reduce_padded = pl.set_validshape(
+                        pl.fillpad(reduce_raw, pad_value=pl.PadValue.zero), 8, DECODE_QUANT_REDUCE_TILE,
+                    )
+                    reduce_value = pl.cast(reduce_padded, pl.FP32)
+                    tmp = pl.create_tile([8, DECODE_QUANT_REDUCE_TILE], dtype=pl.FP32)
+                    local_maximum = pl.reshape(pl.row_max(pl.abs(reduce_value), tmp_tile=tmp), [1, 8])
+                    batch_maximum = pl.maximum(batch_maximum, local_maximum)
+                factor = pl.reshape(pl.maximum(pl.mul(batch_maximum, 1.0 / 127.0), 1e-30), [8, 1])
+                pl.store(factor, [row, 0], scale)
+                denominator = pl.reshape(pl.mul(pl.maximum(batch_maximum, 127e-30), 1.0 / 128.0), [8, 1])
+                batch_inverse = pl.recip(denominator)
+                for k0 in pl.range(0, D, 256):
+                    raw = pl.load(output, [row, k0], [8, 256], valid_shape=[rows, 256])
+                    padded = pl.set_validshape(pl.fillpad(raw, pad_value=pl.PadValue.zero), 8, 256)
+                    encoded = _checkpoint_codes(pl.cast(padded, pl.FP32), denominator, batch_inverse)
+                    pl.store(encoded, [row, k0], payload)
     return payload, scale, ready
 
 
 @pl.jit.inline(auto_scope=False)
 def _int8_head_norm_qkv_decode(
-    x_hc: pl.Tensor, pre_mix: pl.Tensor, norm_weight: pl.Tensor, output: pl.Tensor,
-    scale_slot: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], zero_padding: pl.constexpr,
+    x_hc: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
+    pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
+    norm_weight: pl.Tensor[[D], pl.BF16],
+    output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
+    scale_slot: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    zero_padding: pl.constexpr,
 ):
     return hc_head_norm_quantize_decode(x_hc, pre_mix, norm_weight, output, num_tokens, zero_padding)
 
