@@ -37,10 +37,16 @@ MESH_REDUCE_TILE = 128
 
 
 @pl.jit.inline(auto_scope=False)
-def _mesh_publish_worker(partial: pl.Tensor, window: pld.DistributedTensor, signal: pld.DistributedTensor,
-                         rank: pl.Scalar[pl.INT32], lane: pl.Scalar[pl.INDEX], rows: pl.constexpr,
-                         worker: pl.Scalar[pl.INDEX]):
-    if worker < TP_SIZE - 1:
+def _mesh_publish(
+    partial: pl.Tensor,
+    window: pld.DistributedTensor,
+    signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32],
+    lane: pl.Scalar[pl.INDEX],
+    rows: pl.constexpr,
+):
+    with pl.spmd(TP_SIZE - 1, name_hint="mesh_publish", allow_early_resolve=True) as published:
+        worker = pl.tile.get_block_idx()
         peer = worker
         if worker >= rank:
             peer = worker + 1
@@ -48,6 +54,7 @@ def _mesh_publish_worker(partial: pl.Tensor, window: pld.DistributedTensor, sign
         pld.tensor.put(dst=window, peer=peer, src=partial, dst_offsets=[my_row, 0], src_offsets=[0, 0],
                        shape=[rows, D], chunk_rows=rows, chunk_cols=MESH_CHUNK_COLS)
         pld.system.notify(target=signal, peer=peer, offsets=[rank, 0], value=MESH_SIGNAL_STEP, op=pld.NotifyOp.AtomicAdd)
+    return published
 
 
 @pl.jit.inline(auto_scope=False)
@@ -87,9 +94,9 @@ def all_reduce_mesh(partial_bf16: pl.Tensor, out_bf16: pl.Tensor, mesh_window: p
                     mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
                     epoch: pl.Scalar[pl.INT32], rows: pl.constexpr):
     lane = pl.cast((epoch - 1) % 2, pl.INDEX) * (TP_SIZE * T_PAD)
-    with pl.spmd(D // MESH_REDUCE_TILE, name_hint="mesh_reduce", allow_early_resolve=True) as completed:
+    published = _mesh_publish(partial_bf16, mesh_window, mesh_signal, rank, lane, rows)
+    with pl.spmd(D // MESH_REDUCE_TILE, name_hint="mesh_reduce", deps=[published], allow_early_resolve=True) as completed:
         worker = pl.tile.get_block_idx()
-        _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, lane, rows, worker)
         _mesh_wait(mesh_signal, rank, epoch)
         d0 = worker * MESH_REDUCE_TILE
         value = _mesh_sum(partial_bf16, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
@@ -114,9 +121,9 @@ def all_reduce_mesh_hc_post_collapse(
     row_groups = pl.min(MESH_ROW_GROUPS, rows)
     group_rows = (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS
     strips = D // HC_COL_TILE
-    with pl.spmd(strips * row_groups, name_hint="mesh_reduce_hc_post", allow_early_resolve=True) as completed:
+    published = _mesh_publish(partial_bf16, mesh_window, mesh_signal, rank, lane, rows)
+    with pl.spmd(strips * row_groups, name_hint="mesh_reduce_hc_post", deps=[published], allow_early_resolve=True) as completed:
         worker = pl.tile.get_block_idx()
-        _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, lane, rows, worker)
         _mesh_wait(mesh_signal, rank, epoch)
         group = worker // strips
         d0 = worker % strips * HC_COL_TILE
