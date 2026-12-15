@@ -158,8 +158,12 @@ def _certify_legacy(acc: dict, snapshot: Path, model: Path) -> TokenCheck:
 
 def select_accuracy(acc: dict, mode: str, snapshot: Path | None = None, model: Path | None = None) -> dict:
     """Select the exit status independently of the step-level developer diagnostics."""
-    result = dict(acc, accuracy_mode=mode, strict_passed=acc.get("strict_passed", acc["passed"]))
+    result = dict(acc, accuracy_mode=mode)
+    if acc.get("accuracy_mode") != "token":
+        result.setdefault("strict_passed", acc["passed"])
     if mode == "strict":
+        if "strict_passed" not in result:
+            raise ValueError("Switching a token summary to strict mode requires the raw accuracy_result.json")
         result["passed"] = result["strict_passed"]
     elif mode == "token":
         if not result.get("token_check"):

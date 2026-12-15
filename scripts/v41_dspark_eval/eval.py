@@ -836,9 +836,7 @@ def run_accuracy_eval(
         t("输入长度", "Input"): f"{geom['prompt_tokens']:,} tokens",
         t("每卡请求", "Requests/card"): reqs_per_rank,
         t("精度判据", "Accuracy mode"): accuracy_mode,
-        t("校验步数", "Steps"): f"{steps_to_run}  ·  conf_atol={conf_atol:.1e}",
-        t("状态覆盖", "State checks"): (t("活跃槽位与 MTP 行", "Live slots and MTP rows") if check_state
-                                       else t("旧快照未记录逐步状态", "Unavailable in legacy trace")),
+        t("解码步数", "Decode steps"): steps_to_run,
         t("快照", "Snapshot"): str(snap_dir), t("编译产物", "Artifact"): str(resolved_art),
         t("设备", "Devices"): list(devices),
     })
@@ -860,12 +858,7 @@ def run_accuracy_eval(
         if context:
             kind = LOG.text("输入末尾", "Prompt tail") if context["prompt_is_excerpt"] else LOG.text("问题", "Question")
             LOG.info("PROMPT", f"rank 0 / {LOG.text('请求', 'request')} 0 · {kind}  {context['prompt']}")
-        LOG.detail("ACCURACY", t("输入已就绪，开始逐步比对 token、草稿和置信度。",
-                                 "Inputs ready. Comparing tokens, proposals and confidences at each step."))
-        if check_state:
-            LOG.detail("ACCURACY", t("每步还会核对活跃槽位和四个 MTP 缓冲区。",
-                                     "Each step also checks active slots and four MTP buffers."))
-        t_steps = time.perf_counter()
+        LOG.detail("ACCURACY", t("开始解码，逐请求收集有效输出 token。", "Decoding and collecting accepted tokens per request."))
 
         for step_idx in range(steps_to_run):
             rec = ref_steps[step_idx]
@@ -917,13 +910,7 @@ def run_accuracy_eval(
                                    ("draft_head_hidden", reqs_per_rank)):
                     if name in ref_out:
                         actual = session.read_device_buffer(name)[:, :rows]
-                        hm = _float_metrics(actual, ref_out[name][:, :rows])
-                        step0_hidden_metrics[name] = hm
-                        LOG.info(
-                            "ACCURACY",
-                            t("首步核对 ", "Step 0 ") + f"{name}  max_abs_err={hm['max_abs_err']:.3e} | "
-                            f"mean_abs_err={hm['mean_abs_err']:.3e} | cosine_sim={hm['cosine_sim']:.8f}",
-                        )
+                        step0_hidden_metrics[name] = _float_metrics(actual, ref_out[name][:, :rows])
             hidden_ok = step_idx != 0 or all(m["exact"] for m in step0_hidden_metrics.values())
             state_mismatches = []
             state_conf_error = 0.0
@@ -980,19 +967,6 @@ def run_accuracy_eval(
                 }
             step_reports.append(step_entry)
 
-            status_str = (t("逐位一致", "EXACT") if step_entry["exact"] else
-                          t("容差内通过", "TOLERATED") if step_ok else t("失败", "FAIL"))
-            LOG.progress(
-                "ACCURACY", step_idx + 1, steps_to_run,
-                t("严格检查 ", "Strict check ") + f"{status_str}  ·  " + t("平均接受数 ", "Accepted ") + f"{step_entry['mean_accepted_tokens']:.3f}"
-                + t("  ·  置信度误差 ", "  ·  Confidence error ") + f"{conf_m['max_abs_err']:.2e}",
-                elapsed_sec=time.perf_counter() - t_steps, extra=f"{step_ms:.2f} ms",
-            )
-            if not step_ok:
-                LOG.info("ERROR" if accuracy_mode == "strict" else "WARNING",
-                         t(f"第 {step_idx + 1} 步严格检查未通过", f"Step {step_idx + 1} failed strict checks")
-                         + f"  ids={ids_ok}  draft={draft_ok}  counts={counts_ok}  state={state_mismatches}")
-
         if answer and all_passed:
             sample = answer.result()
             if sample:
@@ -1043,10 +1017,12 @@ def run_accuracy_eval(
     report_data["environment"] = collect_environment_provenance(model_dir=mdir, workdir=wd)
     report_data["devices"] = list(devices)
     save_json(out_dir / "accuracy_result.json", report_data)
-    save_json(out_dir / "accuracy_report.json", report_data)
+    save_json(out_dir / "accuracy_report.json", _accuracy_summary(report_data))
     LOG.detail("REPORT", t("精度记录已保存  ", "Accuracy result saved  ") + str(out_dir / "accuracy_result.json"))
     LOG.info("RESULT" if report_data["passed"] else "ERROR",
              _accuracy_line(report_data) + "  ·  " + fmt_duration(report_data["elapsed_sec"]))
+    if not report_data["passed"]:
+        LOG.info("ERROR", t("诊断记录  ", "Diagnostics  ") + str(out_dir / "accuracy_result.json"))
     if draft := report_data.get("mtp_draft_topk"):
         LOG.info("WARNING" if draft["warning"] else "ACCURACY", _draft_line(draft))
     if emit_report:
@@ -1199,6 +1175,12 @@ def _test_accuracy() -> None:
         assert relaxed["passed"] and not relaxed["strict_passed"] and relaxed["passed_steps"] == 0
         assert not select_accuracy(relaxed, "strict")["passed"]
         assert relaxed["token_check"]["matched_tokens"] == WORLD_SIZE
+        summary = load_json(root / "accuracy_report.json")
+        assert summary["passed"] and summary["token_check"] == relaxed["token_check"]
+        assert "steps" not in summary and "strict_passed" not in summary
+        assert load_json(root / "accuracy_result.json")["steps"] == relaxed["steps"]
+        assert "max_abs_err" not in str(LOG.method_calls)
+        assert "conf_atol" not in str(LOG.method_calls)
         outputs["accepted_ids"][7, 0, 0] = 2
         failed = evaluate(accuracy_mode="token")
         assert not failed["passed"] and failed["token_check"]["passed_requests"] == 7
@@ -1207,6 +1189,8 @@ def _test_accuracy() -> None:
         # Legacy summaries require complete, ordered ID and count equality evidence.
         from unittest import TestCase
 
+        with TestCase().assertRaisesRegex(ValueError, "accuracy_result.json"):
+            select_accuracy(summary, "strict")
         legacy = {k: v for k, v in tolerated.items() if k not in ("token_check", "accuracy_mode", "strict_passed")}
         legacy.update(checkpoint_identity=checkpoint_identity(root), model_source_identity="test-source")
         manifest.update(engram_hash_identity="test-hash", dump_config={
@@ -1848,25 +1832,25 @@ def _draft_line(row: dict) -> str:
                     f"MTP draft Top-{k} overlap {overlap:.2%} over {count} comparable positions (diagnostic only)")
 
 
+def _accuracy_summary(record: dict[str, Any]) -> dict[str, Any]:
+    """Keep developer-only numerical checks in the raw accuracy_result.json."""
+    diagnostics = {
+        "steps", "passed_steps", "exact_match_steps", "strict_passed", "step0_hidden_metrics",
+        "post_state_checked", "conf_atol",
+    }
+    return {key: value for key, value in record.items() if key not in diagnostics}
+
+
 def _accuracy_line(result: dict[str, Any]) -> str:
     t = LOG.text
     verdict = t("精度通过", "Accuracy passed") if result["passed"] else t("精度失败", "Accuracy failed")
     if _engram_scope(result) == "reduced-16m":
         verdict = t("历史缩表回放一致", "Historical reduced-table replay matched") if result["passed"] else t(
             "历史缩表回放失败", "Historical reduced-table replay failed")
-    n = result["verified_steps"]
-    if "passed_steps" in result:
-        counts = t(f"{result['passed_steps']}/{n} 步通过，{result['exact_match_steps']} 步逐位一致",
-                   f"{result['passed_steps']}/{n} steps passed, {result['exact_match_steps']} bit-exact")
-    else:
-        counts = t(f"按旧版标准通过 {result.get('exact_match_steps', '—')}/{n} 步",
-                   f"{result.get('exact_match_steps', '—')}/{n} passed legacy checks")
-    scope = (t("含循环状态与 MTP", "Includes recurrent state and MTP") if result.get("post_state_checked")
-             else t("旧快照未核验逐步状态", "Legacy trace without post-step state checks"))
-    if result.get("token_check"):
-        return (f"{verdict} ({result['accuracy_mode']})  ·  " + _token_line(result["token_check"])
-                + t("  ·  严格检查 ", "  ·  Strict checks ") + counts)
-    return f"{verdict}  ·  {counts}  ·  {scope}"
+    if check := result.get("token_check"):
+        mode = " (strict)" if result["accuracy_mode"] == "strict" else ""
+        return f"{verdict}{mode}  ·  " + _token_line(check)
+    return verdict + t("  ·  沿用原始判据", "  ·  Original criteria")
 
 
 def _show_rounds(row: dict[str, Any], *, include_medians: bool = True) -> None:
@@ -2021,20 +2005,6 @@ def _show_saved_results(accuracy: dict | None, perf: list, comparison: list) -> 
         LOG.info("ACCURACY", t(f"精度回放  ·  {n} 步  ·  原生 EP8", f"Accuracy replay  ·  {n} steps  ·  native EP8")
                  + f"  ·  {_routing_label(accuracy)}  ·  EPLB {_report_switch(accuracy.get('eplb'))}")
         _saved_stages(accuracy)
-        steps = accuracy.get("steps", [])
-        # Long traces show representative steps and all failures. Full rows remain in the report.
-        stride = max(1, (len(steps) + 15) // 16)
-        for i, step in enumerate(steps):
-            if i % stride and i != len(steps) - 1 and step.get("passed"):
-                continue
-            label = t("未通过", "Failed")
-            if step.get("passed"):
-                label = t("逐位一致", "Exact") if step.get("exact") else t("通过", "Passed")
-            LOG.detail("ACCURACY", t("严格检查 ", "Strict check ") + f"[{i + 1:02d}/{n}] {label}  ·  "
-                       + t("平均接受数 ", "Mean accepted ")
-                       + _report_num(step.get("mean_accepted_tokens"), ".3f") + t("  ·  置信度误差 ", "  ·  Confidence error ")
-                       + _report_num(step.get("confidences_max_abs_err"), ".2e"))
-        LOG.detail("RESULT" if accuracy["passed"] else "ERROR", _accuracy_line(accuracy))
     for rows, kind in ((perf, t("性能回放", "Performance replay")), (comparison, t("对照回放", "Baseline replay"))):
         for index, row in enumerate(rows, 1):
             LOG.detail("PERF", f"{kind}  [{index}/{len(rows)}]  {_perf_profile(row)}  ·  GB {row['global_batch']}"
@@ -2115,9 +2085,6 @@ def show_summary(payload: dict[str, Any]) -> None:
             LOG.info("WARNING" if draft["warning"] else "ACCURACY", _draft_line(draft))
         LOG.info("ACCURACY", f"{_routing_label(acc)}  ·  EPLB {_report_switch(acc.get('eplb'))}"
                  + t("  ·  自然接受", "  ·  Natural acceptance"))
-        if hidden := (acc.get("step0_hidden_metrics") or {}).get("target_hidden_padded"):
-            LOG.info("ACCURACY", t("首步目标隐藏状态最大绝对误差 ", "Initial target hidden max error ")
-                     + _report_num(hidden.get("max_abs_err"), ".6e"))
     for group in _by_ep([*rows, *perf.get("skipped", [])]).values():
         row = group[0]
         LOG.info("CONFIG", _perf_profile(row) + t("  ·  快照 ", "  ·  Snapshot ")
@@ -2471,7 +2438,7 @@ def _report_environments(lines: list[str], result: dict[str, Any]) -> None:
 
 
 def _report_accuracy(lines: list[str], acc: dict[str, Any]) -> None:
-    t, number = LOG.text, _report_num
+    t = LOG.text
     lines.extend([t("## 精度验证", "## Accuracy verification"), ""])
     _report_table(lines, t("项目|记录值", "Setting|Recorded value"), [
         ["EP / EPLB", [_ep_label(acc) if acc.get("ep_mode") else None, _report_switch(acc.get("eplb"))]],
@@ -2481,6 +2448,7 @@ def _report_accuracy(lines: list[str], acc: dict[str, Any]) -> None:
         [t("Engram 哈希指纹", "Engram hash identity"), acc.get("engram_hash_identity")],
         [t("提示词长度（token）", "Prompt tokens"), acc.get("prompt_tokens")],
         [t("快照中的序列长度", "Sequence lengths at capture"), acc.get("dump_seq_lens")],
+        [t("解码步数", "Decode steps"), acc.get("verified_steps")],
         [t("每卡请求数 / 全局请求数", "Requests per card / total"), [acc.get("requests_per_rank"), acc.get("global_active_requests")]],
         [t("KV 快照", "KV snapshot"), acc.get("snapshot_dir")],
         [t("快照标识", "Snapshot ID"), acc.get("snapshot_id")],
@@ -2495,9 +2463,9 @@ def _report_accuracy(lines: list[str], acc: dict[str, Any]) -> None:
                         "and step boundaries. Early EOS must match at the same position and counts as a token. "
                         "A shorter prefix without EOS fails."), ""])
         if check["source"] == "verified_step_equalities":
-            lines.extend([t("本表根据原始记录中每步接受数和接受 ID 完全一致的证据，结合同一快照的参考轨迹离线核算。未重新执行推理。",
-                            "Derived offline from the matching reference trace and exact count and ID checks at every "
-                            "measured step. No inference was rerun."), ""])
+            lines.extend([t("本表根据原始精度记录和同一快照的参考轨迹离线核算。未重新执行推理。",
+                            "Derived offline from the saved accuracy record and matching reference trace. "
+                            "No inference was rerun."), ""])
         _report_table(lines, t("卡号|卡内请求|实测长度|参考长度|一致数 / 应核数|首次差异位置（从 1 开始）|通过",
                                "Rank|Request|Actual length|Reference length|Matched / required|First mismatch (1-based)|Passed"),
                       [[r["rank"], r["request"], r["actual_tokens"], r["reference_tokens"],
@@ -2509,61 +2477,6 @@ def _report_accuracy(lines: list[str], acc: dict[str, Any]) -> None:
                             "该指标来自 MTP 草稿，低于 90% 提示排查，不影响判定。",
                             "Rank published MTP candidates by score and compare sets only for matching output and "
                             "prior draft prefixes within the window. Overlap below 90% is a warning only."), ""])
-        lines.extend([t("### 逐步严格检查", "### Strict step checks"), ""])
-        if acc["accuracy_mode"] == "token":
-            lines.extend([t("本次只按输出 token 判定。以下逐步检查用于定位差异。",
-                            "Only token agreement determines the verdict. Step checks are diagnostic."), ""])
-    if "passed_steps" in acc:
-        if acc.get("post_state_checked"):
-            lines.append(t(
-                "逐步核对活跃请求的解码状态和 MTP 缓存行。committed 表示草稿发布标志。",
-                "Each step checks live request state and MTP cache rows. The committed field checks proposal publication.",
-            ))
-        else:
-            lines.append(t("本次未核对解码后的状态。", "Post-decode state was not checked."))
-        lines.append(t(
-            "输出和 MTP 置信度按绝对误差判定。其余已核对的张量需逐位一致，包括记录的第 0 步隐藏状态。",
-            "Output and MTP confidences use an absolute tolerance. All other checked tensors, including recorded step 0 hidden states, must match bit for bit.",
-        ))
-    else:
-        lines.append(t(
-            "旧版结果仅记录当时的通过步数，隐藏状态指标只供参考。旧版未单独统计逐位一致的步数或验证解码后的状态。",
-            "Legacy results record passing steps only. Hidden-state errors are diagnostic. No bitwise step count or post-decode state check was recorded.",
-        ))
-    if acc.get("conf_atol") is not None:
-        lines.append(t("置信度误差上限 ", "Confidence error limit ") + number(acc["conf_atol"], ".2e"))
-    lines.append("")
-    hidden = acc.get("step0_hidden_metrics") or {}
-    if hidden:
-        lines.extend([t("### 第 0 步隐藏状态", "### Step 0 hidden states"), ""])
-        _report_table(lines, t(
-            "张量|逐位一致|最大绝对误差|平均绝对误差|余弦相似度",
-            "Tensor|Bitwise match|Max absolute error|Mean absolute error|Cosine similarity",
-        ), [
-            [name, m.get("exact"), number(m.get("max_abs_err"), ".6e"),
-             number(m.get("mean_abs_err"), ".6e"), number(m.get("cosine_sim"), ".8f")]
-            for name, m in hidden.items()
-        ], 2)
-    rows = []
-    for step in acc.get("steps") or []:
-        status = {True: t("通过", "PASS"), False: t("失败", "FAIL")}.get(step.get("passed"))
-        if step.get("passed") and step.get("exact") is not None:
-            status = t("逐位一致", "EXACT") if step["exact"] else t("容差内", "Within tolerance")
-        diffs = step.get("post_state_mismatches")
-        if diffs == []:
-            diffs = t("无", "None")
-        rows.append([
-            step.get("step"), status, step.get("active_widths_exact"), step.get("accepted_counts_exact"),
-            step.get("accepted_ids_exact"), step.get("last_sampled_exact"), step.get("draft_ids_exact"),
-            step.get("committed_exact"), number(step.get("confidences_max_abs_err"), ".3e"),
-            number(step.get("mtp_confidences_max_abs_err"), ".3e"), diffs, number(step.get("mean_accepted_tokens")),
-        ])
-    if rows:
-        lines.extend([t("### 逐步核对", "### Step checks"), ""])
-        _report_table(lines, t(
-            "步|结果|验证宽度|接受数|接受 ID|末次采样|草稿 ID|发布标志|置信度最大误差|MTP 最大误差|状态差异|平均接受数",
-            "Step|Result|Width|Counts|Accepted IDs|Last sample|Draft IDs|Committed|Max confidence error|Max MTP error|State differences|Mean accepted",
-        ), rows)
 
 
 def _report_performance(lines: list[str], perf: dict[str, Any]) -> None:
@@ -2838,21 +2751,7 @@ def _report_markdown(payload: dict[str, Any]) -> str:
     if reduced:
         lines.extend(["> **" + _legacy_notice() + "**", ""])
     if acc:
-        n = acc["verified_steps"]
-        if reduced:
-            passed = acc.get("passed_steps", acc.get("exact_match_steps", "—"))
-            lines.append(t(f"- 缩表回放中 {passed}/{n} 步符合原始判据。",
-                           f"- {passed}/{n} reduced-table replay steps met the original criteria."))
-        elif acc.get("token_check"):
-            lines.append("- **" + _accuracy_line(acc) + "**")
-        elif "passed_steps" in acc:
-            passed, exact = acc["passed_steps"], acc.get("exact_match_steps", "—")
-            lines.append(t(f"- **精度{verdict}**。共验证 {n} 步，{passed} 步通过，{exact} 步逐位一致。",
-                           f"- **Accuracy {verdict}**. {passed} of {n} steps passed and {exact} matched bit for bit."))
-        else:
-            passed = acc.get("exact_match_steps", "—")
-            lines.append(t(f"- **精度{verdict}**。按旧版标准，{n} 步中有 {passed} 步通过。",
-                           f"- **Accuracy {verdict}**. {passed} of {n} steps passed the legacy checks."))
+        lines.append("- **" + _accuracy_line(acc) + "**")
     else:
         lines.append(f"- **{verdict}**")
     if rows:
@@ -2914,14 +2813,14 @@ def _report_markdown(payload: dict[str, Any]) -> str:
             mode = f"{mode}  ·  " + t("完整表", "full tables")
         if sample.get("warmup_token_ids"):
             n = len(sample["warmup_token_ids"])
-            note = t(f"服务端生成首个 token 和 {n} 个预热 token。其余内容来自逐步核验的独立解码。",
-                     f"Serving generated the initial token and {n} warmup tokens. The rest comes from verified standalone decode.")
+            note = t(f"服务端生成首个 token 和 {n} 个预热 token。其余内容来自 pypto-lib 独立解码。",
+                     f"Serving generated the initial token and {n} warmup tokens. The rest comes from standalone pypto-lib decode.")
         elif sample.get("prefill_token_id") is None:
             note = t("片段来自预热后精度回放中实际接受的 token。",
                      "This excerpt decodes accepted tokens from the accuracy replay after warmup.")
         else:
-            note = t("首个 token 由预填充生成，其余 token 来自通过精度校验的解码步骤。",
-                     "Prefill supplied the first token. The remaining tokens came from verified decode steps.")
+            note = t("首个 token 由预填充生成，其余 token 来自 pypto-lib 独立解码。",
+                     "Prefill supplied the first token. The remaining tokens came from standalone pypto-lib decode.")
         lines.extend([note, ""])
         _report_table(lines, t("卡序号|请求序号|接受的 token 数|Engram", "Rank|Request|Accepted tokens|Engram"), [[
             sample.get("rank"), sample.get("request"), len(sample["token_ids"]) if "token_ids" in sample else None, mode,
@@ -2986,11 +2885,8 @@ def generate_timestamped_report(
     scope = next(iter(scopes)) if len(scopes) == 1 else ("mixed" if scopes else "unknown")
     from scripts.v41_dspark_eval.serving_dump import sample_enabled, sample_line
 
-    if accuracy_result and not sample_enabled(True) and "steps" in accuracy_result:
-        accuracy_result = dict(accuracy_result, steps=[
-            {key: value for key, value in step.items() if key != "sample_mismatch"}
-            for step in accuracy_result["steps"]
-        ])
+    if accuracy_result:
+        accuracy_result = _accuracy_summary(accuracy_result)
     if accuracy_result and "generation_sample" in accuracy_result:
         sample = accuracy_result["generation_sample"] or {}
         complete = sample.get("stop_reason") == "eos" and sample.get("prompt_kind") == "question"
@@ -3611,6 +3507,8 @@ l3_sample_decode._pypto_distributed_entry = True
                 assert Path(rpaths["markdown"]).name == "v41_dspark_eval_report_20261212_120000.md"
                 report = load_json(rpaths["json"])
                 assert report["overall_status"] == "PASS" and report["language"] == lang
+                assert not {"steps", "exact_match_steps", "step0_hidden_metrics"} & report["accuracy"].keys()
+                assert "steps" in acc and "step0_hidden_metrics" in acc
                 with Path(rpaths["csv"]).open(newline="") as stream:
                     rows = list(csv.DictReader(stream))
                 assert len(rows) == len(SUPPORTED_EP_MODES) * len(DEFAULT_PER_RANK_BATCHES)
@@ -3634,6 +3532,8 @@ l3_sample_decode._pypto_distributed_entry = True
                 for name, value in zip(_WALL_LABELS, ("20.5000", "20.6700"), strict=True):
                     assert all(f"{name} (ms)" in text and value in text for text in (md, terminal))
                     assert f"{name} {value} ms" in _perf_line(other)
+                for text in (md, terminal):
+                    assert t("逐位一致", "bit-exact") not in text and t("隐藏状态", "hidden state") not in text
                 assert t("指标口径", "Metric definitions") in md
                 assert all(t("转测性能", "Device performance") in text for text in (md, terminal))
                 assert all(float(row["device_tpot_ms"]) == round(20.67 / 3.5, 4) for row in rows)

@@ -439,15 +439,11 @@ position completes a shorter request and counts as one ID. Missing IDs
 without EOS fail. Prefill and warmup tokens are excluded. The eight supplied
 questions cover 512 positions when all requests reach 64.
 
-The default `--accuracy-mode strict` keeps the original step verdict.
-Both modes record the token check and strict diagnostics. Only the selected
-criterion controls the accuracy verdict and exit status. Invalid inputs and
-execution errors still stop the run. Strict checks compare the active outputs
-and recorded step-0 hidden tensors. New snapshots
-also check the live slots in `state_tokens`, `state_meta` and four MTP buffers after each step.
-Confidence values allow absolute error up to `--conf-atol` (default 1e-4).
-Reports count passing steps and bit-exact steps separately. Sample text is
-still streamed only while the strict checks pass.
+The default `--accuracy-mode strict` retains the developer checks.
+Only the selected criterion controls the accuracy verdict and exit status.
+Invalid inputs and execution errors still stop the run. Both modes keep
+numerical diagnostics in the raw `accuracy_result.json` for troubleshooting.
+Sample text is streamed only while the developer checks pass.
 
 The draft diagnostic ranks the saved MTP candidates by log probability.
 It averages unordered Top-10 set overlap over published positions with
@@ -455,11 +451,12 @@ matching accepted prefixes shorter than 64 and matching earlier proposals
 before EOS. This describes the draft model only. Overlap below 90% raises
 a warning without changing either verdict.
 
-`report` inherits the measured mode. To switch, supply `--accuracy-mode`.
-In JSON, `accuracy.token_check` gives the request and token counts, prefix
-coverage and first differing position (one-based). The original developer
-verdict is `accuracy.strict_passed`. Look for **Token agreement** in the
-English Markdown or terminal output.
+`report` inherits the measured mode. Use the raw result to switch modes
+with `--accuracy-mode`. The terminal, Markdown and JSON reports summarize
+request and token agreement and MTP draft overlap. Look for **Token
+agreement** in English output. The combined JSON report stores coverage
+and the first differing position (one-based) in `accuracy.token_check`.
+The standalone `accuracy_report.json` stores the same data in `token_check`.
 
 For measurements predating token summaries, use
 `report --accuracy "$ACC" --accuracy-mode token --snapshot-dir "$SNAP" --model-dir "$MODEL_DIR"`.
@@ -567,8 +564,8 @@ The report separates measured and skipped rows in JSON, lists the memory
 breakdown in Markdown and marks the CSV status column. The reader also
 accepts older flat `gbB.json` files.
 `report` reads the per-case files, including completed parts of split sweeps.
-In verbose mode it replays the recorded transfer totals, CRC checks, step
-verdicts and rank timing summaries. Report log timestamps describe the
+In verbose mode it replays the recorded transfer totals, CRC checks,
+request-level results and rank timing summaries. Report log timestamps describe the
 report process. Original measurement times stay in the measurement records.
 Changing verbosity does not rerun a case or change the timing window.
 Timestamped Markdown and JSON include accuracy scope, measured configuration,
