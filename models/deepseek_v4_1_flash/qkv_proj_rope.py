@@ -1251,7 +1251,7 @@ def init_cp_window_projection(
 ):
     """Initialize the global KV projection buffer after the hidden gather completes."""
     kv_projection = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
-    workers = pl.min(64, pl.system.available_aiv_count())
+    workers = pl.min(active, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="prefill_cp_window_begin", deps=[full_ready]):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, active, workers):

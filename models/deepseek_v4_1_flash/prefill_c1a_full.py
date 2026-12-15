@@ -126,10 +126,10 @@ def prefill_publish_decoder_cp(
     cp_rank: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
 ):
-    """Project encoder rows locally and publish the restored main KV and index caches before replay."""
+    """Return cache publication and the earlier completion of the local encoder read."""
     local_rows = pl.tensor.dim(q_hidden, 0)
     local_projection = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.BF16)
-    local = c1a_compressor_project(
+    local, encoder_read = c1a_compressor_project(
         q_hidden, w_compressor_kv, local_projection, local_tokens,
         m_tile=80, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
     )
@@ -139,11 +139,12 @@ def prefill_publish_decoder_cp(
         local, cp_hidden_window, cp_hidden_arrived, kv_restore_indices, global_projection,
         cp_group_base, cp_rank, attention_epoch, CP_SIZE, HEAD_DIM,
     )
-    return publish_decoder_projection(
+    index_ready = publish_decoder_projection(
         restored, w_compressor_norm, w_index_k, w_index_norm,
         compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
         compressed_cache, index_cache, index_cache_scale, num_tokens,
     )
+    return index_ready, encoder_read
 
 
 @pl.jit.inline(auto_scope=False)
@@ -626,7 +627,7 @@ def prefill_c1a_full_cp(
     if kv_token_count >= CP_SIZE:
         window_epoch = attention_epoch
         if publish_compressed:
-            published = prefill_publish_decoder_cp(
+            published, _encoder_read = prefill_publish_decoder_cp(
                 q_hidden, w_compressor_kv, w_compressor_norm, w_index_k, w_index_norm,
                 compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
                 compressed_cache, index_cache, index_cache_scale, q_token_count, kv_token_count,

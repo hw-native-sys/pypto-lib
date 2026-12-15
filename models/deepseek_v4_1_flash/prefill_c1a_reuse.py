@@ -103,7 +103,8 @@ def prefill_c1a_reuse(
             kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.system.available_aiv_count(),
         )
 
-        q = pl.create_tensor([padded_rows, Q_WIDTH], dtype=pl.BF16)
+        q_rows = (kv_token_count + 255) // 256 * 256
+        q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
         _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, kv_token_count, write_latent=False)
         query = qb_proj(
             qb_payload, wq_b, qb_scales, wq_b_scale, q, kv_token_count,

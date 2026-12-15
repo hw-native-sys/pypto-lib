@@ -484,6 +484,7 @@ def prefill_replay_hc(
     group_base: pl.Scalar[pl.INT32],
     cp_rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
+    encoder_read: pl.Scalar[pl.TASK_ID],
 ):
     """Redistribute the first C1A attention input and its lazy HC state."""
     local_hidden = pl.create_tensor([LOCAL_CAPACITY, REPLAY_STREAMS, D], dtype=pl.FP32)
@@ -527,7 +528,8 @@ def prefill_replay_hc(
             for row in pl.range(worker, CAPACITY, 32):
                 encoder_row = pl.reshape(global_hidden[row:row + 1, 0:1, :], [1, D])
                 encoder_normalized[row:row + 1, :] = pl.cast(encoder_row, pl.BF16, mode="rint")
-    with pl.spmd(32, name_hint="prefill_replay_unpack", deps=[copied]):
+    # Unpack overwrites the encoder rows read by the local compressor.
+    with pl.spmd(32, name_hint="prefill_replay_unpack", deps=[copied, encoder_read]):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, LOCAL_CAPACITY, 32):
             decoder_row = pl.read(decoder_rows, [row])
@@ -1008,18 +1010,19 @@ def prefill_fwd(
         if layer == 20:
             hc_epoch = hc_epoch + 1
             if CP_SIZE > 1:
-                # Publish the complete encoder cache before replay overwrites local hidden rows.
-                _encoder_ready = prefill_publish_decoder_cp(
+                _encoder_ready, encoder_read = prefill_publish_decoder_cp(
                     q_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
                     rope_cos[1], rope_sin[1], c1a_compressed_slots, c1a_cache, c1a_index, c1a_scale,
                     local_encoder_active, encoder_count, attention_window, attention_arrived, restore_indices[0],
                     cp_group_base, cp_rank, attention_epoch,
                 )
                 attention_epoch = pl.cast(attention_epoch + 1, pl.INT32)
+            else:
+                encoder_read = pl.system.task_invalid()
             prefill_replay_hc(
                 q_hidden, attn_residual, attn_pre, attn_post, attn_mix,
                 restore_indices[0], q_rows[1], replay_rows, kv_hidden, hc_window, hc_arrived,
-                cp_group_base, cp_rank, hc_epoch,
+                cp_group_base, cp_rank, hc_epoch, encoder_read,
             )
             if CP_SIZE == 1:
                 _encoder_ready = prefill_publish_decoder(

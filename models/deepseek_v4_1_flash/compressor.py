@@ -51,7 +51,7 @@ def c1a_compressor_project(
     """Project NZ weights with full-height Cube tiles and store active rows."""
     row_groups = (num_tokens + 2 * m_tile - 1) // (2 * m_tile)
     workers = pl.max(pl.min(row_groups * (HEAD_DIM // n_tile), pl.system.available_cluster_count()), 1)
-    with pl.spmd(workers, name_hint="proj_cmp"):
+    with pl.spmd(workers, name_hint="proj_cmp") as projected:
         with pl.at(level=pl.Level.CORE_GROUP):
             worker = pl.tile.get_block_idx()
             task_stride = pl.max(workers, 1)
@@ -78,7 +78,7 @@ def c1a_compressor_project(
                     acc = pl.matmul_acc(acc, full_a, b)
                 value = pl.set_validshape(acc, rows, n_tile)
                 output = pl.store(value, [row, col], output)
-    return output
+    return output, projected
 
 
 @pl.jit.inline(auto_scope=False)
