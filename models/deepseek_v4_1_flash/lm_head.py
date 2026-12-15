@@ -581,13 +581,14 @@ def lm_head_project(
     blocks = row_blocks * panels
     workers = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
     with pl.spmd(workers, name_hint="lm_head_matmul"):
+        # Use event synchronization on both peers and drain both pipelines at exit.
         peer = pl.import_peer_buffer(name="local_projection_panels")
         pl.aic_initialize_pipe(
-            c2v_consumer_buf=peer, dir_mask=1, slot_size=slot_bytes, slot_num=1, ptoas_buffer_id_sync=True,
+            c2v_consumer_buf=peer, dir_mask=1, slot_size=slot_bytes, slot_num=1, ptoas_buffer_id_sync=False,
         )
         buffer = pl.reserve_buffer(name="local_projection_panels", size=slot_bytes)
         pl.aiv_initialize_pipe(
-            c2v_consumer_buf=buffer, dir_mask=1, slot_size=slot_bytes, slot_num=1, ptoas_buffer_id_sync=True,
+            c2v_consumer_buf=buffer, dir_mask=1, slot_size=slot_bytes, slot_num=1, ptoas_buffer_id_sync=False,
         )
         pl.system.set_intra_block(LM_HEAD_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
         pl.system.wait_intra_block(LM_HEAD_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)

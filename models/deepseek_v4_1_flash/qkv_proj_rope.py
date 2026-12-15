@@ -396,10 +396,11 @@ def q_norm_quant(
                 pl.store(valid_latent, [first, 0], latent)
 
             with pl.reg_scope():
-                empty_scale_row = pl.reg.broadcast(0, lanes=32, dtype=pl.UINT32)
+                empty_scale_row = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
+                scale_prefix = pl.reg.active_mask(32, lanes=64)
                 for scale_pad in pl.hardware_loop(row_tile - active):
                     scale_row_index = active + scale_pad
-                    _row_scale_zeroed = pl.reg.store(row_scales, scale_row_index * 32, empty_scale_row)
+                    _row_scale_zeroed = pl.reg.store(row_scales, scale_row_index * 32, empty_scale_row, scale_prefix)
                 # Gather eight groups at a time into M16 order. An 8-row
                 # chunk wraps the upper half to initialized rows in its half-tile.
                 transpose_full = pl.reg.full_mask(lanes=128)
