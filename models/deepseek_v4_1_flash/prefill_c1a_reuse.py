@@ -22,7 +22,7 @@ from flashmla import merge_prefill_indices, prefill_attention_projection
 from qkv_proj_rope import (
     prepare_prefill_swa, prepare_prefill_main,
     PREFILL_KV_K_TILE, PREFILL_KV_M_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_N_TILE,
-    PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj, qkv_quant,
+    PREFILL_KV_PREFETCH_FOUR_PANELS, kv_proj, q_proj, q_proj_with_input_rows, qkv_quant,
 )
 from o_proj import retire_prefill_signals
 from hc import mega_mhc, golden_prefill_attention_hc
@@ -51,6 +51,60 @@ INDEX_TOPK = M.index_topk
 # tiling
 Q_TILE = 1024
 WORKER_TILE = 64
+
+
+@pl.jit.inline(auto_scope=False)
+def _prefill_c1a_reuse_active(
+    wq_a: pl.Tensor, wq_a_scale: pl.Tensor, wq_norm: pl.Tensor, wq_b: pl.Tensor, wq_b_scale: pl.Tensor,
+    wkv: pl.Tensor, wkv_scale: pl.Tensor, wkv_norm: pl.Tensor, attn_sink: pl.Tensor,
+    wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
+    history_slots: pl.Tensor, main_slots: pl.Tensor, main_map: pl.Tensor, kv_work: pl.Tensor, merged_work: pl.Tensor, load_main: pl.constexpr,
+    q_window_indices: pl.Tensor, q_compressed_indices: pl.Tensor, kv_rope_cos: pl.Tensor, kv_rope_sin: pl.Tensor,
+    kv_write_slots: pl.Tensor, kv_token_count: pl.Scalar[pl.INT32], window_cache: pl.Tensor, compressed_cache: pl.Tensor, kv_hidden: pl.Tensor, output: pl.Tensor,
+):
+    """Compute CP1 reuse attention for a nonempty batch."""
+    kv_capacity = pl.tensor.dim(kv_hidden, 0)
+    kv_projection = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.BF16)
+    kv_input_payload, kv_input_scales, kv_input_payload_padded_rows = qkv_quant(
+        kv_hidden, kv_token_count, row_tile=256,
+    )
+    kv_proj(
+        kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
+        PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
+    )
+    history_rows = pl.tensor.dim(history_slots, 0)
+    _prepare_prefill_swa = prepare_prefill_swa(window_cache, history_slots, history_rows, kv_projection, wkv_norm,
+                        kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work)
+    main_offset = history_rows + kv_token_count
+    if load_main:
+        _prepare_prefill_main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
+    active = kv_token_count
+    padded_query_rows = (active + 255) // 256 * 256
+    active_rope_cos = pl.slice(kv_rope_cos, [active, ROPE_DIM // 2], [0, 0])
+    active_rope_sin = pl.slice(kv_rope_sin, [active, ROPE_DIM // 2], [0, 0])
+    active_window_indices = pl.slice(q_window_indices, [active, 128], [0, 0])
+    active_compressed_indices = pl.slice(q_compressed_indices, [active, INDEX_TOPK], [0, 0])
+    q_latent = pl.create_tensor([padded_query_rows, Q_LORA], dtype=pl.BF16)
+    q = pl.create_tensor([padded_query_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    q_input_payload = pl.slice(kv_input_payload, [padded_query_rows, D], [0, 0])
+    q_input_scales = pl.slice(kv_input_scales, [1, padded_query_rows * (D // 32)], [0, 0])
+    q_proj_with_input_rows(
+        q_input_payload, q_input_scales,
+        wq_a, wq_a_scale, wq_norm,
+        wq_b, wq_b_scale,
+        q_latent, q,
+        active, 256, 256, 64, 24, 128, 256, 128, 32, pl.cast(padded_query_rows, pl.INDEX),
+    )
+    # Keep the full query and attention output in separate scope-depth rings.
+    with pl.scope():
+        indices = pl.slice(merged_work, [active, 640], [0, 0])
+        if load_main:
+            _merged = merge_prefill_indices(indices, active_window_indices, active_compressed_indices, main_map, main_offset, active)
+        output_view = output[0:active, :]
+        _output, _output_ready = prefill_attention_projection(
+                q, indices, kv_work, attn_sink, active_rope_cos, active_rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
+            output_view, active,
+        )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -90,51 +144,29 @@ def prefill_c1a_reuse(
     # Outputs.
     kv_hidden: pl.Tensor[[T_DYN, D], pl.BF16],
     output: pl.Tensor[[T_DYN, D], pl.BF16],
+    capture_layer: pl.constexpr,
 ):
     q_capacity = pl.tensor.dim(kv_hidden, 0)
     zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
-        kv_capacity = pl.tensor.dim(kv_hidden, 0)
-        kv_projection = pl.create_tensor([kv_capacity, HEAD_DIM], dtype=pl.BF16)
-        kv_input_payload, kv_input_scales, kv_input_payload_padded_rows = qkv_quant(
-            kv_hidden, kv_token_count, row_tile=256,
-        )
-        kv_proj(
-            kv_input_payload, kv_input_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-            PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE, PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
-        )
-        history_rows = pl.tensor.dim(history_slots, 0)
-        _prepare_prefill_swa = prepare_prefill_swa(window_cache, history_slots, history_rows, kv_projection, wkv_norm,
-                            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work)
-        main_offset = history_rows + kv_token_count
-        if load_main:
-            _prepare_prefill_main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
-        active = kv_token_count
-        padded_query_rows = (active + 255) // 256 * 256
-        active_rope_cos = pl.slice(kv_rope_cos, [active, ROPE_DIM // 2], [0, 0])
-        active_rope_sin = pl.slice(kv_rope_sin, [active, ROPE_DIM // 2], [0, 0])
-        active_window_indices = pl.slice(q_window_indices, [active, 128], [0, 0])
-        active_compressed_indices = pl.slice(q_compressed_indices, [active, INDEX_TOPK], [0, 0])
-        q_latent = pl.create_tensor([padded_query_rows, Q_LORA], dtype=pl.BF16)
-        q = pl.create_tensor([padded_query_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-        q_input_payload = pl.slice(kv_input_payload, [padded_query_rows, D], [0, 0])
-        q_input_scales = pl.slice(kv_input_scales, [1, padded_query_rows * (D // 32)], [0, 0])
-        q_proj(
-            q_input_payload, q_input_scales,
-            wq_a, wq_a_scale, wq_norm,
-            wq_b, wq_b_scale,
-            q_latent, q,
-            active, 256, 256, 64, 24, 128, 256, 128, 32,
-        )
-        # Keep the full query and attention output in separate scope-depth rings.
-        with pl.scope():
-            indices = pl.slice(merged_work, [active, 640], [0, 0])
-            if load_main:
-                _merged = merge_prefill_indices(indices, active_window_indices, active_compressed_indices, main_map, main_offset, active)
-            output_view = output[0:active, :]
-            _output, _output_ready = prefill_attention_projection(
-                    q, indices, kv_work, attn_sink, active_rope_cos, active_rope_sin, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                output_view, active,
+        if capture_layer:
+            with pl.graph("prefill_c1a_reuse_attention"):
+                _prefill_c1a_reuse_active(
+                    wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
+                    wkv, wkv_scale, wkv_norm, attn_sink,
+                    wo_a, wo_a_scale, wo_b, wo_b_scale,
+                    history_slots, main_slots, main_map, kv_work, merged_work, load_main,
+                    q_window_indices, q_compressed_indices, kv_rope_cos, kv_rope_sin,
+                    kv_write_slots, kv_token_count, window_cache, compressed_cache, kv_hidden, output,
+                )
+        else:
+            _prefill_c1a_reuse_active(
+                wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
+                wkv, wkv_scale, wkv_norm, attn_sink,
+                wo_a, wo_a_scale, wo_b, wo_b_scale,
+                history_slots, main_slots, main_map, kv_work, merged_work, load_main,
+                q_window_indices, q_compressed_indices, kv_rope_cos, kv_rope_sin,
+                kv_write_slots, kv_token_count, window_cache, compressed_cache, kv_hidden, output,
             )
 
     if kv_token_count < q_capacity:
@@ -224,6 +256,7 @@ def l2_prefill_c1a_reuse(
         compressed_cache,
         kv_hidden,
         output,
+        capture_layer=False,
     )
 
 
