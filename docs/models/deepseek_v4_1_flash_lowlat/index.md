@@ -6,7 +6,7 @@ The target runs all 40 layers. Layers 0 and 1 use sliding-window attention. Laye
 
 ## Tensor ownership
 
-Ranks replicate request state, routing inputs and router weights. The embedding tables and language-model output weights are sharded over vocabulary. Query heads and output-projection groups are contiguous shards. The router selects the same experts on every rank. Each rank evaluates its intermediate slice of the selected experts and shared expert.
+Ranks replicate request state, routing inputs and router weights. The embedding tables and language-model output weights are sharded over vocabulary. Query heads and output-projection groups are contiguous shards. The router selects the same logical experts on every rank. The shared expert and the default routed experts use intermediate-axis sharding.
 
 | Per-rank extent | TP2 | TP4 | TP8 |
 | --- | ---: | ---: | ---: |
@@ -16,6 +16,18 @@ Ranks replicate request state, routing inputs and router weights. The embedding 
 | MoE intermediate channels | 1152 | 576 | 288 |
 | Physical W2 input channels | 1152 | 576 | 320 |
 | Vocabulary entries | 64640 | 32320 | 16160 |
+
+The decode entry accepts `--moe-placement tp|ep|ep_rep2`. The default is `tp`.
+
+| Placement | Target routed weight bank | Draft default |
+| --- | --- | --- |
+| `tp` | One intermediate slice of every expert per rank | `tp` |
+| `ep` | One full expert on rank `expert_id % world_size` | `ep` |
+| `ep_rep2` | A full expert on its primary rank and a second full copy at a rank offset that varies by expert stripe | `full` |
+
+EP requires the expert count to be divisible by the group size. Each local bank stores its primary experts in ascending logical ID order. In `ep_rep2`, the secondary experts follow in ascending order, with unused slots at the end of short shards. Each layer assigns active experts in router order to the less loaded replica, using the expert ID to break ties. A rebalance pass moves experts when their alternate rank has at least two fewer assignments. The selected rank serves every token routed to that expert in the step. With either optional target policy, `--draft-moe-placement ep|full` selects the draft bank layout. The `full` draft bank stores every expert on every rank and assigns active experts in round-robin order starting at a rank derived from the first active expert. The shared expert stays sharded for every placement.
+
+Full routed experts use all 2304 intermediate channels. The mesh rounds rank partials to BF16 before summing. Changing which terms share a rank can change the final rounding.
 
 Each rank owns consecutive output columns of both Engram projection weights and their group-32 scales. The ranks gather BF16 columns in rank order before residual gating. Layer 1 can start its lookup at step entry. Layer 14 can start its lookup once the Layer 1 gate completes. The decode flag `--engram-storage host|device` (alias `--engram-lookup`) selects host-backed lookup tables by default or device HBM.
 
@@ -62,7 +74,7 @@ The distributed A5 operator entries are `comm_mesh.py`, `tp_embedding.py`, `o_pr
 
 The full graph accepts `--weight-bank-size {1,40}` and `--draft-weight-bank-size {1,3}`. The default smoke fixture ties weights within each stack (1 target bank and 1 draft bank). For per-layer checkpoint weights, use `--weight-bank-size 40 --draft-weight-bank-size 3`. The default decode run reads back the recurrent state and checks the committed anchor, accepted IDs, draft tokens, confidences and proposal distributions across ranks.
 
-The Engram operator compares both lookup banks, sharded projection and residual gating with Torch. The mesh test checks normalized rows, the HC inverse RMS, FP8 payloads and packed scale bytes. The projection test checks latent scale bytes. The MoE test checks compacted routes, coefficients and the last scale pair of both the shared expert and the first routed expert. A second MoE step consumes the first collapse and checks the next collapsed row and both sums of squares.
+The Engram operator compares both lookup banks, sharded projection and residual gating with Torch. The mesh test checks normalized rows, the HC inverse RMS, FP8 payloads and packed scale bytes. The projection test checks latent scale bytes. The MoE test checks compacted local weight slots, coefficients and the last scale pair of both the shared expert and the first active routed expert. A second MoE step consumes the first collapse and checks the next collapsed row and both sums of squares. Use `--exact-fixture` to require a bitwise match against Torch for the first output on a controlled eight-expert fixture.
 
 ```bash
 python3 models/deepseek_v4_1_flash_lowlat/comm_mesh.py -p a5 --tp 2

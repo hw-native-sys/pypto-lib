@@ -59,13 +59,15 @@ def exact_fp8_bytes(actual, expected, **kwargs):
     return mismatches == 0, f"{mismatches} packed bytes differ"
 
 
-def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_sources=None):
-    parser = argparse.ArgumentParser()
+def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_sources=None, parser=None):
+    if parser is None:
+        parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("--tp", choices=(2, 4, 8), type=int, default=TP_SIZE)
     parser.add_argument("-d", "--device", default=",".join(map(str, range(TP_SIZE))))
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
+    parser.add_argument("--golden-data")
     args = parser.parse_args()
     devices = [int(value) for value in args.device.split(",")]
     if len(devices) != TP_SIZE or len(set(devices)) != TP_SIZE or min(devices) < 0:
@@ -76,6 +78,7 @@ def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_so
         fn=entry,
         specs=specs(),
         golden_fn=golden,
+        golden_data=args.golden_data,
         rtol=rtol,
         atol=atol,
         compare_fn=compare_fn,
