@@ -23,7 +23,7 @@ import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
 
-from .comm_mesh import MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
+from .comm_mesh import MESH_EPOCHS, MESH_SIGNAL_WIDTH, MESH_WINDOW_ROWS, clear_mesh_epoch_signals, all_reduce_mesh_hc_post_collapse
 from .config import (
     D,
     FLASH,
@@ -307,7 +307,7 @@ def moe_rank(
         next_collapsed[:, :] = decode_collapsed[0:1, :]
         next_sq[:, :, :] = decode_sq[0:1, :, :]
     anchor = pl.reshape(next_collapsed, [D])
-    clear_mesh_signals(anchor, mesh_signal)
+    clear_mesh_epoch_signals(anchor, mesh_signal)
     return route_ids, route_coeff, route_count, tail_scales, next_mix, output, next_collapsed, next_sq
 
 
@@ -341,10 +341,10 @@ def moe_test(
     next_sq: pl.Out[pl.Tensor[[TP_SIZE, 1, D // HC_COL_TILE, HC_PARTIAL_STRIDE], pl.FP32]],
 ):
     mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-    mesh_signal_buf = pld.alloc_window_buffer([TP_SIZE, 32], dtype=pl.INT32)
+    mesh_signal_buf = pld.alloc_window_buffer([MESH_EPOCHS, MESH_SIGNAL_WIDTH], dtype=pl.INT32)
     for rank in pl.range(TP_SIZE):
         mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-        mesh_signal = pld.window(mesh_signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
+        mesh_signal = pld.window(mesh_signal_buf, [MESH_EPOCHS, MESH_SIGNAL_WIDTH], dtype=pl.INT32)
         moe_rank(
             residual, mix, function, scale,
             base, norm, gate_w, bias,

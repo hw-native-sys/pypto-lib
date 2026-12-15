@@ -23,7 +23,7 @@ import pypto.language.distributed as pld
 import torch
 
 from . import decode_metadata as state_ops
-from .comm_mesh import MESH_WINDOW_ROWS, clear_mesh_signals
+from .comm_mesh import MESH_EPOCHS, MESH_SIGNAL_WIDTH, MESH_WINDOW_ROWS, clear_mesh_epoch_signals, clear_mesh_signals
 from .compressor import STATE_WIDTH
 from .config import (
     B_DYN,
@@ -428,7 +428,7 @@ def decode_fwd_rank(
         committed,
     )
 
-    clear_mesh_signals(committed, mesh_signal)
+    clear_mesh_epoch_signals(committed, mesh_signal)
     clear_mesh_signals(committed, engram_signal)
     clear_lm_head_signals(committed, sampling_logits_done, markov_logits_done)
 
@@ -617,7 +617,7 @@ def decode_fwd_lowlat(
     engram_kv_buf = pld.alloc_window_buffer([ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
     engram_signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-    mesh_signal_buf = pld.alloc_window_buffer([TP_SIZE, 32], dtype=pl.INT32)
+    mesh_signal_buf = pld.alloc_window_buffer([MESH_EPOCHS, MESH_SIGNAL_WIDTH], dtype=pl.INT32)
     sample_logits_buffer = pld.alloc_window_buffer([PADDED_ROWS, VOCAB], dtype=pl.BF16)
     sample_logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     markov_logits_window_buf = pld.alloc_window_buffer([LOGIT_ROWS, VOCAB], dtype=pl.BF16)
@@ -630,7 +630,7 @@ def decode_fwd_lowlat(
         engram_kv_window = pld.window(engram_kv_buf, [ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
         engram_signal = pld.window(engram_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
         mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-        mesh_signal = pld.window(mesh_signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
+        mesh_signal = pld.window(mesh_signal_buf, [MESH_EPOCHS, MESH_SIGNAL_WIDTH], dtype=pl.INT32)
         sampling_logits_window = pld.window(sample_logits_buffer, [PADDED_ROWS, VOCAB], dtype=pl.BF16)
         sampling_logits_done = pld.window(sample_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         markov_logits_window = pld.window(markov_logits_window_buf, [LOGIT_ROWS, VOCAB], dtype=pl.BF16)

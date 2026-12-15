@@ -31,9 +31,9 @@ Target and draft routed experts use MXFP4 weights with MXFP8 activations. Each U
 
 The decode entry requests `host_build_graph` by default across TP2, TP4 and TP8. The embedding, HC, projection, MoE and mesh stages use PyPTO, while the target sparse-attention and index-scoring/selection stages call the A5 external vector kernels under `kernels/`.
 
-The embedding, attention output projection and MoE share a BF16 mesh with two alternating epoch lanes. Each producer stores its local BF16 partial. A separate `mesh_publish` task assigns one worker to each remote peer (seven at TP8), copies the active rows at full width, and increments its source signal on that peer once.
+The embedding, attention output projection and MoE share a BF16 mesh. AIV workers store disjoint strips of the local partial in an epoch-private window slot. Once those stores complete, one worker per peer contributes a ready signal to that peer's counter for the epoch.
 
-The reduction depends on the local publish task and waits for every remote source signal to reach the current epoch. It sums BF16 partials in logical rank order in FP32 and rounds once to BF16. Embedding zero-fills the padded rows. Attention and MoE fuse the four-stream FP32 HC residual update into `mesh_reduce_hc_post`. Decode updates the logical rows and initializes residual scratch padding once before reuse; standalone operators also update the padded residual streams with zero sublayer contribution.
+The reduction pulls the peer strips into UB after all ranks have published. It accumulates BF16 partials in logical rank order in FP32 and rounds once to BF16. Embedding zero-fills the padded rows. Attention and MoE fuse the four-stream FP32 HC residual update into `mesh_reduce_hc_post`. Decode updates the logical rows and initializes residual scratch padding once before reuse; standalone operators also update the padded residual streams with zero sublayer contribution.
 
 At each attention-to-MoE boundary, the mesh reduction also collapses the four updated residual streams with the next pre-mix from Sinkhorn and records partial sums of squares for both the rounded collapse and the four FP32 streams. `hc_norm_quant` combines those partials to produce BF16 router inputs, OCP MXFP8 expert inputs, and the residual inverse RMS for Sinkhorn.
 
@@ -41,7 +41,7 @@ The same handoff feeds the next attention layer across ordinary MoE boundaries, 
 
 `proj_o_a_quant` rounds each latent tile to BF16 and quantizes it in the same task for the second projection. `shared_w13` and `shared_swiglu_quant` compute the MXFP8 shared expert in parallel with routing (`gate_select_compact`). `expert_w13_swiglu` runs both AIV lanes to load interleaved FP4 gate/up strips, convert FP4 directly to FP8 NZ (`row_plus_one`) into a multi-slot L1 V2C FIFO, and run a single fused projection followed by SwiGLU and OCP quantization. `expert_w2_combine` runs both AIV lanes to stream routed W2 FP4 panels into an L1 V2C FIFO while overlapping the first expert preload with the shared projection, then accumulates weighted outputs across lanes into BF16 rank partials.
 
-Each rank runs 88 bulk mesh publishes per decode across TP2, TP4 and TP8 (two for target and draft embeddings, 43 after `proj_o_b`, and 43 after `expert_w2_combine`).
+Each rank runs 88 mesh epochs per decode across TP2, TP4 and TP8 (two for target and draft embeddings, 43 after `proj_o_b`, and 43 after `expert_w2_combine`).
 
 ## Entry points
 
