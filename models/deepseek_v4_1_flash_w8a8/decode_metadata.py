@@ -193,23 +193,27 @@ def dspark_apply_seeds(
                             if src >= C2A_SOURCE_COUNT:
                                 blk = c1a_blk
                                 first = c1a_first
-                            if blk >= 0 and blk < cmp_blocks and first < BLOCK_SIZE:
-                                page_id = src * cmp_blocks + blk
-                                page_row0 = page_id * BLOCK_SIZE
-                                for row in pl.range(first, BLOCK_SIZE):
-                                    pl.store(zero_cmp, [page_row0 + row, 0], cmp_flat)
-                                    pl.store(zero_cmp_s, [page_row0 + row, 0], cmp_scale_flat)
-                                    pl.store(zero_idx, [page_row0 + row, 0], idx_flat)
-                                idx_page_id = src * idx_blocks + blk
-                                scale_u8 = pl.tile.load(idx_scale_pages, [idx_page_id, 0], [1, BLOCK_SIZE * 4])
-                                scale_u16 = pl.reinterpret_view(scale_u8, pl.UINT16)
-                                fill_127 = pl.cast(32639, pl.UINT16)
-                                for row in pl.range(first, BLOCK_SIZE):
-                                    pl.tile.write(scale_u16, [0, row * 2], fill_127)
-                                    pl.tile.write(scale_u16, [0, row * 2 + 1], fill_127)
-                                pl.store(
-                                    pl.reinterpret_view(scale_u16, pl.UINT8), [idx_page_id, 0], idx_scale_pages
-                                )
+                            if blk >= 0 and first < BLOCK_SIZE:
+                                if blk < cmp_blocks:
+                                    page_id = src * cmp_blocks + blk
+                                    page_row0 = page_id * BLOCK_SIZE
+                                    for row in pl.range(first, BLOCK_SIZE):
+                                        pl.store(zero_cmp, [page_row0 + row, 0], cmp_flat)
+                                        pl.store(zero_cmp_s, [page_row0 + row, 0], cmp_scale_flat)
+                                if blk < idx_blocks:
+                                    idx_page_id = src * idx_blocks + blk
+                                    idx_page_row0 = idx_page_id * BLOCK_SIZE
+                                    for row in pl.range(first, BLOCK_SIZE):
+                                        pl.store(zero_idx, [idx_page_row0 + row, 0], idx_flat)
+                                    scale_u8 = pl.tile.load(idx_scale_pages, [idx_page_id, 0], [1, BLOCK_SIZE * 4])
+                                    scale_u16 = pl.reinterpret_view(scale_u8, pl.UINT16)
+                                    fill_127 = pl.cast(32639, pl.UINT16)
+                                    for row in pl.range(first, BLOCK_SIZE):
+                                        pl.tile.write(scale_u16, [0, row * 2], fill_127)
+                                        pl.tile.write(scale_u16, [0, row * 2 + 1], fill_127)
+                                    pl.store(
+                                        pl.reinterpret_view(scale_u16, pl.UINT8), [idx_page_id, 0], idx_scale_pages
+                                    )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -240,27 +244,31 @@ def dspark_prepare_propose(
     flat_slots = pl.reshape(draft_slots, [1, DRAFT_CAPACITY])
     flat_active = pl.reshape(proposal_active, [1, DSPARK_MAX_REQS])
     flat_anchors = pl.reshape(anchor_tokens, [1, DSPARK_MAX_REQS])
-    workers = pl.max(1, pl.min(DRAFT_CAPACITY, pl.system.available_aiv_count()))
+    # Give every draft row a single owner block: each request block exclusively initializes
+    # or populates its DRAFT_QUERY_ROWS slice, while core 0 initializes trailing padding rows.
+    workers = pl.max(1, pl.min(DSPARK_MAX_REQS, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="a3_dspark_prepare_propose"):
         core = pl.tile.get_block_idx()
         stride = pl.tile.get_block_num()
         zero_rope = pl.tile.full([1, ROPE_HALF], dtype=pl.FP32, value=0.0)
         empty_indices = pl.tile.full([1, DRAFT_ATTENTION_INDICES], dtype=pl.INT32, value=-1)
-        for row in pl.range(core, DRAFT_CAPACITY, stride):
-            pl.store(zero_rope, [row, 0], draft_rope_cos)
-            pl.store(zero_rope, [row, 0], draft_rope_sin)
-            pl.store(empty_indices, [row, 0], draft_indices)
-            t_elem = pl.tile.create([1, 4], pl.INT64)
-            pl.tile.write(t_elem, [0, 0], pl.cast(0, pl.INT64))
-            pl.store(pl.set_validshape(t_elem, 1, 1), [0, row], flat_token_ids)
-            s_elem = pl.tile.create([1, 4], pl.INT64)
-            pl.tile.write(s_elem, [0, 0], pl.cast(-1, pl.INT64))
-            pl.store(pl.set_validshape(s_elem, 1, 1), [0, row], flat_slots)
+        if core == 0:
+            for row in pl.range(DRAFT_ACTIVE_MAX, DRAFT_CAPACITY):
+                pl.store(zero_rope, [row, 0], draft_rope_cos)
+                pl.store(zero_rope, [row, 0], draft_rope_sin)
+                pl.store(empty_indices, [row, 0], draft_indices)
+                t_elem = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(t_elem, [0, 0], pl.cast(0, pl.INT64))
+                pl.store(pl.set_validshape(t_elem, 1, 1), [0, row], flat_token_ids)
+                s_elem = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(s_elem, [0, 0], pl.cast(-1, pl.INT64))
+                pl.store(pl.set_validshape(s_elem, 1, 1), [0, row], flat_slots)
         for req in pl.range(core, DSPARK_MAX_REQS, stride):
             active_flag = pl.cast(0, pl.INT32)
             anchor_tok = pl.cast(0, pl.INT32)
             slot = pl.read(slot_ids, [req])
             spec_ok = pl.read(can_speculate, [req])
+            base = req * DRAFT_QUERY_ROWS
             if draft_active_tokens > 0 and spec_ok == 1 and slot >= 0 and slot < state_blocks:
                 header = pl.load(state_meta, [slot, 0], [1, STATE_META_STORAGE], [1, STATE_META_WIDTH])
                 valid = pl.tile.read(header, [0, STATE_VALID])
@@ -286,7 +294,6 @@ def dspark_prepare_propose(
                         kp = first + k
                         ring_row = ((kp // BLOCK_SIZE) % DRAFT_CONTEXT_PAGES) * BLOCK_SIZE + kp % BLOCK_SIZE
                         pl.tile.write(idx_tile, [0, k], pl.cast(slot_base + ring_row, pl.INT32))
-                    base = req * DRAFT_QUERY_ROWS
                     for q in pl.range(DRAFT_QUERY_ROWS):
                         row = base + q
                         qpos = anchor_pos + q
@@ -305,6 +312,18 @@ def dspark_prepare_propose(
                         sin_row = pl.load(freqs_sin, [0, qpos, 0], [1, 1, ROPE_HALF])
                         pl.store(pl.reshape(cos_row, [1, ROPE_HALF]), [row, 0], draft_rope_cos)
                         pl.store(pl.reshape(sin_row, [1, ROPE_HALF]), [row, 0], draft_rope_sin)
+            if active_flag == 0:
+                for q in pl.range(DRAFT_QUERY_ROWS):
+                    row = base + q
+                    pl.store(zero_rope, [row, 0], draft_rope_cos)
+                    pl.store(zero_rope, [row, 0], draft_rope_sin)
+                    pl.store(empty_indices, [row, 0], draft_indices)
+                    t_elem = pl.tile.create([1, 4], pl.INT64)
+                    pl.tile.write(t_elem, [0, 0], pl.cast(0, pl.INT64))
+                    pl.store(pl.set_validshape(t_elem, 1, 1), [0, row], flat_token_ids)
+                    s_elem = pl.tile.create([1, 4], pl.INT64)
+                    pl.tile.write(s_elem, [0, 0], pl.cast(-1, pl.INT64))
+                    pl.store(pl.set_validshape(s_elem, 1, 1), [0, row], flat_slots)
             af_elem = pl.tile.create([1, 8], pl.INT32)
             pl.tile.write(af_elem, [0, 0], active_flag)
             pl.store(pl.set_validshape(af_elem, 1, 1), [0, req], flat_active)

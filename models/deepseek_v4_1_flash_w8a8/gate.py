@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from config import EP_SIZE, N_LOCAL_EXPERTS, SLAB_T_DYN, FLASH as M
-from gemm import quantize_activation
+from quant import quantize_projection_activation_5120
 
 
 FP32_NEG_INF = -3.4028234663852886e38
@@ -145,7 +145,7 @@ def gate_normalized(
     if active_tokens > capacity:
         active_tokens = pl.cast(capacity, pl.INDEX)
 
-    quantized, quant_scale = quantize_activation(x_normed, num_tokens, D)
+    quantized, quant_scale = quantize_projection_activation_5120(x_normed, num_tokens, True, False)
     scale_view = pl.reshape(x_norm_scale, [capacity, 1])
     quant_blocks = capacity // 16
     quant_workers = pl.min(pl.min(quant_blocks, GATE_QUANT_WORKERS), pl.system.available_aiv_count())
@@ -208,8 +208,8 @@ def gate_from_fp32(
                 rows = pl.min(PREFILL_GATE_PANEL_TILE, pl.max(num_tokens - start, 0))
                 _route_gate_panel(
                     pl.slice(xg_buf, [PREFILL_GATE_PANEL_TILE, D], [start, 0]), gate_w, gate_bias, rows,
-                    pl.slice(indices, [PREFILL_GATE_PANEL_TILE, TOPK_PAD], [start, 0]),
-                    pl.slice(weights, [PREFILL_GATE_PANEL_TILE, TOPK_PAD], [start, 0]),
+                    pl.slice(indices, [PREFILL_GATE_PANEL_TILE, top_k], [start, 0]),
+                    pl.slice(weights, [PREFILL_GATE_PANEL_TILE, top_k], [start, 0]),
                     PREFILL_GATE_PANEL_TILE, decode,
                     n_experts=n_experts, top_k=top_k)
     else:

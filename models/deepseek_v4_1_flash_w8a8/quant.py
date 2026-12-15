@@ -436,9 +436,9 @@ def _quantize_decode_active_row_2304(
 
 @pl.jit.inline(auto_scope=False)
 def _quantize_decode_wide_row(
-    source: pl.Tensor[[QUANT_SOURCE_ROWS, M.hidden_size], pl.BF16],
-    payload: pl.Tensor[[QUANT_PAYLOAD_ROWS, M.hidden_size], pl.INT8],
-    scale: pl.Tensor[[QUANT_PAYLOAD_ROWS, 1], pl.FP32],
+    source: pl.Tensor,
+    payload: pl.Tensor,
+    scale: pl.Tensor,
     width: pl.constexpr,
 ):
     """Encode two chunks of the active row and clear padding in one Vector task."""
@@ -494,9 +494,9 @@ def _wide_decode_peak(row: pl.Tile[[1, DECODE_HIDDEN_WIDTH], pl.BF16], width: pl
 
 @pl.jit.inline(auto_scope=False)
 def _quantize_decode_wide_pair(
-    source: pl.Tensor[[QUANT_SOURCE_ROWS, M.hidden_size], pl.BF16],
-    payload: pl.Tensor[[QUANT_PAYLOAD_ROWS, M.hidden_size], pl.INT8],
-    scale: pl.Tensor[[QUANT_PAYLOAD_ROWS, 1], pl.FP32],
+    source: pl.Tensor,
+    payload: pl.Tensor,
+    scale: pl.Tensor,
     width: pl.constexpr,
 ):
     """Quantize two live rows and clear the rest of the 16-row slab."""
@@ -545,22 +545,7 @@ def quantize_projection_activation(
     padded_rows = (capacity + 15) // 16 * 16
     payload = pl.create_tensor([padded_rows, width], dtype=pl.INT8)
     scale = pl.create_tensor([padded_rows, 1], dtype=pl.FP32)
-    if prefill and width == 2304:
-        _quantize_prefill_rows(source, payload, scale, num_tokens, padded_rows, width, width)
-    elif prefill and width == 5120:
-        _quantize_prefill_rows_5120(source, payload, scale, num_tokens, padded_rows, width, 1280)
-    elif prefill:
-        _quantize_prefill_rows_1280(source, payload, scale, num_tokens, padded_rows, width, 1280)
-    elif width == 2304:
-        _quantize_projection_activation_into_2304(
-            source, payload, scale, num_tokens, padded_rows, width, dense_query, prefill,
-        )
-    elif width == 5120:
-        _quantize_projection_activation_into_5120(
-            source, payload, scale, num_tokens, padded_rows, width, dense_query, prefill,
-        )
-    else:
-        _quantize_projection_activation_into(source, payload, scale, num_tokens, padded_rows, width, dense_query, prefill)
+    _quantize_projection_activation_into(source, payload, scale, num_tokens, padded_rows, width, dense_query, prefill)
     return payload, scale
 
 
@@ -574,15 +559,12 @@ def _quantize_projection_activation_into(
         if width == 2304:
             _quantize_prefill_rows(source, payload, scale, num_tokens, padded_rows, width, width)
         else:
-            _quantize_prefill_rows_1280(source, payload, scale, num_tokens, padded_rows, width, 1280)
+            _quantize_prefill_rows(source, payload, scale, num_tokens, padded_rows, width, 1280)
     elif num_tokens == 1 and padded_rows == 16:
         if width == 5120:
             _quantize_decode_wide_row(source, payload, scale, width)
         else:
-            if width == 2304:
-                _quantize_decode_active_row_2304(source, payload, scale, width)
-            else:
-                _quantize_decode_active_row(source, payload, scale, width)
+            _quantize_decode_active_row(source, payload, scale, width)
     elif width == 5120 and num_tokens == 2 and padded_rows == 16:
         _quantize_decode_wide_pair(source, payload, scale, width)
     elif padded_rows <= 32:
@@ -984,7 +966,7 @@ def normalize_quantize_projection_activation(
 @pl.jit.inline(auto_scope=False)
 def quantize_activation(source: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], width: pl.constexpr):
     """Quantize A3 checkpoint activations using the matching width and row schedule."""
-    return quantize_projection_activation_5120(source, num_tokens, True, False)
+    return quantize_projection_activation(source, num_tokens, width, True, False)
 
 
 # model config

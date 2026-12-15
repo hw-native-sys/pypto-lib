@@ -2106,7 +2106,16 @@ def _store_index_rows_direct(
     page_valid = pl.tile.cmps(pl.cast(in_cache, pl.FP32), 0.0, cmp_type=5)
     offsets = pl.sub(logical, pl.shls(page_slots, 7))
     physical = pl.add(pl.shls(page_ids, 7), offsets)
-    rows = pl.tile.select(page_valid, pl.tile.select(valid, physical, -1), -1)
+    visible_rows = pl.tile.select(valid, physical, -1)
+    physical_rows = pl.tile.select(page_valid, visible_rows, -1)
+    order_ids = pl.tile.fillpad(logical, pad_value=pl.PadValue.zero)
+    order = pl.mul(pl.cast(order_ids, pl.FP32), -1.0)
+    order = pl.tile.select(valid, order, SORT_FLOOR)
+    order = pl.tile.select(page_valid, order, SORT_FLOOR)
+    sorted_pairs = pl.tile.sort32(order, pl.reinterpret_view(physical_rows, pl.UINT32))
+    sorted_pairs = pl.tile.mrgsort(sorted_pairs, block_len=64)
+    sorted_pairs = pl.tile.mrgsort(sorted_pairs, block_len=256)
+    rows = pl.tile.gather_mask(sorted_pairs, mask_pattern=pl.tile.MaskPattern.P1010, output_dtype=pl.INT32)
     pl.store(rows, [token, 0], output)
 
 
@@ -2193,7 +2202,7 @@ def _select_paged_topk(
                         )
                     else:
                         initial = _rank_paged_topk_leaf(
-                            scores, token, 0, length, leaf_ids, leaf_priority,
+                            scores, score_token, 0, length, leaf_ids, leaf_priority,
                             leaf_size=LEAF, logical_base=0, local_priority=False, bf_scores=bf_scores, pool_pairs=pool_pairs,
                         )
                     for begin, (previous,) in pl.range(LEAF, length, LEAF, init_values=(initial,)):

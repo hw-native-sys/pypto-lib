@@ -1882,7 +1882,7 @@ def l2_hc_pre(
         x_hc, incoming_pre_mix, function, scale, base, output,
         pre_mix, post_mix, residual_mix, prefill=True,
     )
-    return output
+    return output, pre_mix, post_mix, residual_mix
 
 
 def build_l2_hc_pre_specs(batch: int = 33, sequence: int = 1):
@@ -1982,7 +1982,7 @@ def l2_hc_decode_pre(
     num_tokens = pl.cast(pl.tensor.dim(x_hc, 0), pl.INT32)
     hc_decode_mixes(x_hc, function, scale, base, pre_mix, post_mix, residual_mix, num_tokens)
     hc_head_norm_adaptive(x_hc, incoming_pre_mix, attn_norm_weight, output, num_tokens)
-    return output
+    return output, pre_mix, post_mix, residual_mix
 
 
 @pl.jit
@@ -2008,7 +2008,7 @@ def l2_hc_decode_pre_common(
     inv_rms, partials = hc_project(x_hc, function, one_token=False)
     hc_sinkhorn(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, one_token=False)
     hc_head_norm(x_hc, incoming_pre_mix, attn_norm_weight, output, one_token=False)
-    return output
+    return output, pre_mix, post_mix, residual_mix
 
 
 def build_l2_hc_decode_pre_specs(batch: int = 1, sequence: int = 1):
@@ -2135,8 +2135,8 @@ def l2_hc_post_collapse(
     residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     post_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
-    output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     incoming: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
+    output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     collapsed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
 ):
     """Validate both Decode outputs of the fused attention-to-FFN boundary."""
@@ -2144,11 +2144,11 @@ def l2_hc_post_collapse(
     residual.bind_dynamic(0, T_DYN)
     post_mix.bind_dynamic(0, T_DYN)
     residual_mix.bind_dynamic(0, T_DYN)
-    output.bind_dynamic(0, T_DYN)
     incoming.bind_dynamic(0, T_DYN)
+    output.bind_dynamic(0, T_DYN)
     collapsed.bind_dynamic(0, T_DYN)
     hc_post_collapse(sublayer, residual, post_mix, residual_mix, incoming, output, collapsed)
-    return output
+    return output, collapsed
 
 
 def build_l2_hc_post_collapse_specs(batch: int = 1, sequence: int = 1):
@@ -2157,11 +2157,13 @@ def build_l2_hc_post_collapse_specs(batch: int = 1, sequence: int = 1):
 
     tokens = batch * sequence
     generator = torch.Generator().manual_seed(11)
-    return build_l2_hc_post_specs(batch, sequence) + [
+    post_specs = build_l2_hc_post_specs(batch, sequence)
+    return post_specs[:-1] + [
         TensorSpec(
             "incoming", [tokens, HC_MULT], torch.float32,
             init_value=lambda: torch.rand(tokens, HC_MULT, generator=generator),
         ),
+        post_specs[-1],
         TensorSpec("collapsed", [tokens, D], torch.bfloat16),
     ]
 
@@ -2178,20 +2180,22 @@ def l2_prefill_sp_post(
     residual: pl.Tensor[[8, HC_MULT, D], pl.FP32],
     post_mix: pl.Tensor[[8, HC_MULT], pl.FP32],
     residual_mix: pl.Tensor[[8, HC_MULT, HC_MULT], pl.FP32],
-    output: pl.Out[pl.Tensor[[8, HC_MULT, D], pl.FP32]],
     next_pre_mix: pl.InOut[pl.Tensor[[8, HC_MULT], pl.FP32]],
+    output: pl.Out[pl.Tensor[[8, HC_MULT, D], pl.FP32]],
 ):
     """Validate a TP slab with three active rows and five padded rows."""
     prefill_sp_post(sublayer, residual, post_mix, residual_mix, output, next_pre_mix, 1, 11)
-    return output, next_pre_mix
+    return next_pre_mix, output
 
 
 def build_l2_prefill_sp_post_specs(batch=8, sequence=1):
     """Build the fixed partial-slab fixture with nonzero next-layer mixes."""
     from golden import TensorSpec
 
-    return build_l2_hc_post_specs(8, 1) + [
+    post_specs = build_l2_hc_post_specs(8, 1)
+    return post_specs[:-1] + [
         TensorSpec("next_pre_mix", [8, HC_MULT], torch.float32, init_value=1.0),
+        post_specs[-1],
     ]
 
 

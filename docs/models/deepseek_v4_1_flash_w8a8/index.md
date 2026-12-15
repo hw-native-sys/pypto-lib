@@ -60,11 +60,14 @@ for each layer and flatten the hash-column and head dimensions into
 group-32 FP32 scales.
 
 For dense Prefill Engram inputs, fill `engram_lookup` and set the first
-element of `engram_inverse` to zero on each rank. For compact inputs,
-supply unique BF16 rows in `engram_unique`, set the first inverse element
-to the active token count plus one, and append the dictionary row indices
-in layer, token and hash-head order. Prefill restores the active lookup
-and zeroes its padding before the first layer.
+element of `engram_inverse` to zero on each rank. For compact inputs under
+`ENGRAM_STORAGE="host"` (default), supply unique BF16 rows in
+`engram_unique`, set the first inverse element to the active token count
+plus one, and append the dictionary row indices in layer, token and
+hash-head order; Prefill restores the active lookup and zeroes its padding
+before the first layer. When `ENGRAM_STORAGE="device"`, Prefill skips
+compact restoration and expects dense `engram_lookup` populated ahead of
+`l2_prefill_fwd` by `engram_device.l3_device_lookup`.
 
 The optional K=5 DSpark path exposes separate entries for context
 publication (`l3_context`), the three draft layers (`l3_drafter`) and

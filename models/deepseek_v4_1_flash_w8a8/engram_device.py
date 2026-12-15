@@ -149,7 +149,8 @@ def _lookup_rows_hccs(
     table: pld.DistributedTensor,
     scales: pld.DistributedTensor,
     engram_req_ids: pld.DistributedTensor[[EP_SIZE, ENGRAM_CHUNK_IDS], pl.INT32],
-    engram_out_win: pld.DistributedTensor[[2 * ENGRAM_HCCS_CHUNK, ENGRAM_K], pl.BF16],
+    engram_out_win: pld.DistributedTensor[[EP_SIZE * ENGRAM_CHUNK_IDS, HEAD_DIM], pl.BF16],
+    engram_out_slots: pld.DistributedTensor[[EP_SIZE, ENGRAM_CHUNK_IDS], pl.INT32],
     engram_req_arrived: pld.DistributedTensor[[EP_SIZE, ENGRAM_SIGNAL_PAD], pl.INT32],
     engram_resp_arrived: pld.DistributedTensor[[EP_SIZE, ENGRAM_SIGNAL_PAD], pl.INT32],
     engram_done_arrived: pld.DistributedTensor[[EP_SIZE, ENGRAM_SIGNAL_PAD], pl.INT32],
@@ -158,11 +159,12 @@ def _lookup_rows_hccs(
     previous_counts: pl.Tensor[[EP_SIZE], pl.INT32],
     rank: pl.Scalar[pl.INT32],
 ):
-    """Gather BF16 Engram rows using local-only Host MTE reads + HCCS device scatter.
+    """Gather BF16 Engram rows using local-only Host MTE reads + draining HCCS puts.
 
     Each A3 rank maps only its own 12.675 GiB local Host shard (workspace_engines=()),
     avoiding the 16x all-to-all aclrtHostRegister SMMU bloat (~21 GiB HBM/card loss).
-    Cross-rank row lookups are served by the owning rank over existing HCCS windows.
+    Cross-rank row lookups are packed per destination peer and delivered with draining
+    ``pld.tensor.put`` followed by same-core ``pld.system.notify`` to guarantee visibility.
     """
     max_total = pl.cast(0, pl.INT32)
     for r in pl.range(EP_SIZE):
@@ -176,11 +178,14 @@ def _lookup_rows_hccs(
         flat_output = pl.reshape(output, [2 * capacity, ENGRAM_K])
         local_req = pl.create_tensor([1, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
         flat_local_req = pl.reshape(local_req, [1, ENGRAM_CHUNK_IDS])
+        send_vals = pl.create_tensor([EP_SIZE * ENGRAM_CHUNK_IDS, HEAD_DIM], dtype=pl.BF16)
+        send_slots = pl.create_tensor([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
+        send_counts = pl.create_tensor([EP_SIZE, 16], dtype=pl.INT32)
         prev_done = pl.array.create(1, pl.TASK_ID)
         for base in pl.range(0, max_total, ENGRAM_HCCS_CHUNK):
             chunk_tokens = pl.min(pl.cast(ENGRAM_HCCS_CHUNK, pl.INT32), max_total - base)
             chunk_work = chunk_tokens * 2 * N_HASH_COLS
-            # Phase A1: stage this rank's chunk IDs and zero engram_out_win.
+            # Phase A1: stage this rank's chunk IDs and zero this chunk's output slice.
             stage_workers = pl.max(1, pl.min(chunk_work, pl.system.available_aiv_count()))
             with pl.spmd(
                 stage_workers, name_hint="a3_engram_hccs_stage", deps=[prev_done], allow_early_resolve=False
@@ -206,8 +211,9 @@ def _lookup_rows_hccs(
                     local = work % (chunk_tokens * N_HASH_COLS)
                     tok = local // N_HASH_COLS
                     head = local % N_HASH_COLS
-                    pl.store(zero_row, [layer * ENGRAM_HCCS_CHUNK + tok, head * HEAD_DIM], engram_out_win)
-            # Phase A2: clear done signals, broadcast 6 KB ID request vector to all peers, and notify.
+                    if base + tok < capacity:
+                        pl.store(zero_row, [layer * capacity + base + tok, head * HEAD_DIM], flat_output)
+            # Phase A2: clear done signals, broadcast ID request vector to all peers, and notify.
             with pl.at(
                 level=pl.Level.CORE_GROUP, name_hint="a3_engram_hccs_req_pub",
                 deps=[staged], allow_early_resolve=False,
@@ -236,46 +242,70 @@ def _lookup_rows_hccs(
                             signal=engram_req_arrived, offsets=[src, 0],
                             expected=pl.cast(1, pl.INT32), cmp=pld.WaitCmp.Ge,
                         )
-            # Phase B1: serve every peer's lookups owned by this rank via local Host MTE + HCCS scatter.
-            total_items = EP_SIZE * chunk_work
-            serve_workers = pl.max(1, pl.min(total_items, pl.system.available_aiv_count()))
+            # Phase B1: serve each peer's lookups owned by this rank via local Host MTE and pack
+            # remote rows into contiguous per-peer buffers for draining pld.tensor.put delivery.
+            serve_workers = pl.max(1, pl.min(EP_SIZE, pl.system.available_aiv_count()))
             with pl.spmd(
                 serve_workers, name_hint="a3_engram_hccs_serve", deps=[req_synced], allow_early_resolve=False
             ) as served:
                 worker = pl.tile.get_block_idx()
-                for item in pl.range(worker, total_items, serve_workers):
-                    src_rank = item // chunk_work
-                    rem = item % chunk_work
-                    row_id = pl.read(engram_req_ids, [src_rank, rem])
-                    if row_id >= 0:
-                        owner = row_id // ENGRAM_SHARD_ROWS
-                        if owner == rank:
-                            layer = rem // (chunk_tokens * N_HASH_COLS)
-                            local = rem % (chunk_tokens * N_HASH_COLS)
-                            tok = local // N_HASH_COLS
-                            head = local % N_HASH_COLS
-                            decoded = _load_local_row(table, scales, row_id, layer)
-                            if src_rank == rank:
-                                pl.store(
-                                    decoded, [layer * ENGRAM_HCCS_CHUNK + tok, head * HEAD_DIM], engram_out_win
-                                )
-                            else:
-                                pld.tile.remote_store(
-                                    decoded, engram_out_win, peer=src_rank,
-                                    offsets=[layer * ENGRAM_HCCS_CHUNK + tok, head * HEAD_DIM],
-                                )
-            # Phase B2: notify scatter completion.
-            with pl.at(
-                level=pl.Level.CORE_GROUP, name_hint="a3_engram_hccs_resp_pub",
+                for src_rank in pl.range(worker, EP_SIZE, serve_workers):
+                    peer_base = src_rank * ENGRAM_CHUNK_IDS
+                    for rem, (cnt,) in pl.range(0, chunk_work, 1, init_values=(pl.cast(0, pl.INT32),)):
+                        row_id = pl.read(engram_req_ids, [src_rank, rem])
+                        next_cnt = cnt
+                        if row_id >= 0:
+                            owner = row_id // ENGRAM_SHARD_ROWS
+                            if owner == rank:
+                                layer = rem // (chunk_tokens * N_HASH_COLS)
+                                local = rem % (chunk_tokens * N_HASH_COLS)
+                                tok = local // N_HASH_COLS
+                                head = local % N_HASH_COLS
+                                decoded = _load_local_row(table, scales, row_id, layer)
+                                if src_rank == rank:
+                                    if base + tok < capacity:
+                                        pl.store(
+                                            decoded,
+                                            [layer * capacity + base + tok, head * HEAD_DIM],
+                                            flat_output,
+                                        )
+                                else:
+                                    pl.store(decoded, [peer_base + cnt, 0], send_vals)
+                                    s_tile = pl.tile.create([1, 8], pl.INT32)
+                                    pl.tile.write(s_tile, [0, 0], pl.cast(rem, pl.INT32))
+                                    pl.store(pl.set_validshape(s_tile, 1, 1), [src_rank, cnt], send_slots)
+                                    next_cnt = pl.cast(cnt + 1, pl.INT32)
+                        total_cnt = pl.yield_(next_cnt)
+                    c_tile = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+                    pl.tile.write(c_tile, [0, 0], total_cnt)
+                    pl.store(c_tile, [src_rank, 0], send_counts)
+            # Phase B2: draining pld.tensor.put followed by same-core notify (value = cnt + 1).
+            push_workers = pl.max(1, pl.min(EP_SIZE, pl.system.available_aiv_count()))
+            with pl.spmd(
+                push_workers, name_hint="a3_engram_hccs_resp_pub",
                 deps=[served], allow_early_resolve=False,
             ) as resp_pub:
-                for peer in pl.range(EP_SIZE):
+                worker = pl.tile.get_block_idx()
+                for peer in pl.range(worker, EP_SIZE, push_workers):
                     if peer != rank:
+                        cnt = pl.read(send_counts, [peer, 0])
+                        if cnt > 0:
+                            pld.tensor.put(
+                                dst=engram_out_win, peer=peer, src=send_vals,
+                                dst_offsets=[rank * ENGRAM_CHUNK_IDS, 0],
+                                src_offsets=[peer * ENGRAM_CHUNK_IDS, 0],
+                                shape=[pl.cast(cnt, pl.INDEX), HEAD_DIM], chunk_rows=16,
+                            )
+                            pld.tensor.put(
+                                dst=engram_out_slots, peer=peer, src=send_slots,
+                                dst_offsets=[rank, 0], src_offsets=[peer, 0],
+                                shape=[1, ENGRAM_CHUNK_IDS], chunk_rows=1,
+                            )
                         pld.system.notify(
                             target=engram_resp_arrived, peer=peer, offsets=[rank, 0],
-                            value=pl.cast(1, pl.INT32), op=pld.NotifyOp.Set,
+                            value=pl.cast(cnt + 1, pl.INT32), op=pld.NotifyOp.Set,
                         )
-            # Phase B3: registration-only waiter for all peers to finish writing our engram_out_win.
+            # Phase B3: registration-only waiter for all peers to finish delivering rows.
             with pl.at(
                 level=pl.Level.CORE_GROUP, name_hint="a3_engram_hccs_resp_wait",
                 deps=[resp_pub], allow_early_resolve=False,
@@ -286,22 +316,25 @@ def _lookup_rows_hccs(
                             signal=engram_resp_arrived, offsets=[src, 0],
                             expected=pl.cast(1, pl.INT32), cmp=pld.WaitCmp.Ge,
                         )
-            # Phase C1: copy completed engram_out_win into output.
-            copy_workers = pl.max(1, pl.min(chunk_work, pl.system.available_aiv_count()))
+            # Phase C1: scatter received peer rows from engram_out_win into flat_output.
+            copy_workers = pl.max(1, pl.min(EP_SIZE, pl.system.available_aiv_count()))
             with pl.spmd(
                 copy_workers, name_hint="a3_engram_hccs_copy", deps=[resp_synced], allow_early_resolve=False
             ) as copied:
                 worker = pl.tile.get_block_idx()
-                for work in pl.range(worker, chunk_work, copy_workers):
-                    layer = work // (chunk_tokens * N_HASH_COLS)
-                    local = work % (chunk_tokens * N_HASH_COLS)
-                    tok = local // N_HASH_COLS
-                    head = local % N_HASH_COLS
-                    if base + tok < capacity:
-                        tile = pl.load(
-                            engram_out_win, [layer * ENGRAM_HCCS_CHUNK + tok, head * HEAD_DIM], [1, HEAD_DIM]
-                        )
-                        pl.store(tile, [layer * capacity + base + tok, head * HEAD_DIM], flat_output)
+                for src_rank in pl.range(worker, EP_SIZE, copy_workers):
+                    if src_rank != rank:
+                        cnt = pl.read(engram_resp_arrived, [src_rank, 0]) - 1
+                        src_base = src_rank * ENGRAM_CHUNK_IDS
+                        for idx in pl.range(0, cnt):
+                            rem = pl.read(engram_out_slots, [src_rank, idx])
+                            layer = rem // (chunk_tokens * N_HASH_COLS)
+                            local = rem % (chunk_tokens * N_HASH_COLS)
+                            tok = local // N_HASH_COLS
+                            head = local % N_HASH_COLS
+                            if base + tok < capacity:
+                                tile = pl.load(engram_out_win, [src_base + idx, 0], [1, HEAD_DIM])
+                                pl.store(tile, [layer * capacity + base + tok, head * HEAD_DIM], flat_output)
             # Phase C2: clear req/resp signals and notify release barrier.
             with pl.at(
                 level=pl.Level.CORE_GROUP, name_hint="a3_engram_hccs_done_pub",
@@ -338,7 +371,8 @@ def l2_device_lookup(
     table: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, HEAD_DIM], pl.UINT8],
     scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, HEAD_DIM // 32], pl.UINT8],
     engram_req_ids: pld.DistributedTensor[[EP_SIZE, ENGRAM_CHUNK_IDS], pl.INT32],
-    engram_out_win: pld.DistributedTensor[[2 * ENGRAM_HCCS_CHUNK, ENGRAM_K], pl.BF16],
+    engram_out_win: pld.DistributedTensor[[EP_SIZE * ENGRAM_CHUNK_IDS, HEAD_DIM], pl.BF16],
+    engram_out_slots: pld.DistributedTensor[[EP_SIZE, ENGRAM_CHUNK_IDS], pl.INT32],
     engram_req_arrived: pld.DistributedTensor[[EP_SIZE, ENGRAM_SIGNAL_PAD], pl.INT32],
     engram_resp_arrived: pld.DistributedTensor[[EP_SIZE, ENGRAM_SIGNAL_PAD], pl.INT32],
     engram_done_arrived: pld.DistributedTensor[[EP_SIZE, ENGRAM_SIGNAL_PAD], pl.INT32],
@@ -347,11 +381,12 @@ def l2_device_lookup(
     output: pl.Out[pl.Tensor[[2, T_DYN, ENGRAM_K], pl.BF16]],
     rank: pl.Scalar[pl.INT32],
 ):
-    """Materialize one rank's two-layer BF16 Engram lookup wave via local Host MTE + HCCS scatter."""
+    """Materialize one rank's two-layer BF16 Engram lookup wave via local Host MTE + draining HCCS puts."""
     output.bind_dynamic(1, T_DYN)
     return _lookup_rows_hccs(
         ids, table, scales,
-        engram_req_ids, engram_out_win, engram_req_arrived, engram_resp_arrived, engram_done_arrived,
+        engram_req_ids, engram_out_win, engram_out_slots,
+        engram_req_arrived, engram_resp_arrived, engram_done_arrived,
         output, active_counts, previous_counts, rank,
     )
 
@@ -368,19 +403,22 @@ def l3_device_lookup(
     """Dispatch the device lookup on every participating EP rank."""
     output.bind_dynamic(2, T_DYN)
     req_ids_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
-    out_win_buf = pld.alloc_window_buffer([2 * ENGRAM_HCCS_CHUNK, ENGRAM_K], dtype=pl.BF16)
+    out_win_buf = pld.alloc_window_buffer([EP_SIZE * ENGRAM_CHUNK_IDS, HEAD_DIM], dtype=pl.BF16)
+    out_slots_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
     req_arr_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
     resp_arr_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
     done_arr_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
         engram_req_ids = pld.window(req_ids_buf, [EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
-        engram_out_win = pld.window(out_win_buf, [2 * ENGRAM_HCCS_CHUNK, ENGRAM_K], dtype=pl.BF16)
+        engram_out_win = pld.window(out_win_buf, [EP_SIZE * ENGRAM_CHUNK_IDS, HEAD_DIM], dtype=pl.BF16)
+        engram_out_slots = pld.window(out_slots_buf, [EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
         engram_req_arrived = pld.window(req_arr_buf, [EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
         engram_resp_arrived = pld.window(resp_arr_buf, [EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
         engram_done_arrived = pld.window(done_arr_buf, [EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
         l2_device_lookup(
             ids[rank], table, scales,
-            engram_req_ids, engram_out_win, engram_req_arrived, engram_resp_arrived, engram_done_arrived,
+            engram_req_ids, engram_out_win, engram_out_slots,
+            engram_req_arrived, engram_resp_arrived, engram_done_arrived,
             active_counts, previous_counts, output[rank], rank, device=rank,
         )
 

@@ -91,7 +91,6 @@ from dspark_markov import R as MARKOV_RANK, markov_projection
 from engram import ENGRAM_K, KV_OUT
 from engram_device import (
     ENGRAM_CHUNK_IDS,
-    ENGRAM_HCCS_CHUNK,
     ENGRAM_SHARD_ROWS,
     ENGRAM_SIGNAL_PAD,
     HEAD_DIM as ENGRAM_HEAD_DIM,
@@ -877,7 +876,8 @@ def l2_decode_fwd_dspark(
     draft_ffn_window: pld.DistributedTensor[[DRAFT_CAPACITY, D], pl.BF16],
     draft_ffn_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     engram_req_ids: pld.DistributedTensor[[EP_SIZE, ENGRAM_CHUNK_IDS], pl.INT32],
-    engram_out_win: pld.DistributedTensor[[2 * ENGRAM_HCCS_CHUNK, ENGRAM_K], pl.BF16],
+    engram_out_win: pld.DistributedTensor[[EP_SIZE * ENGRAM_CHUNK_IDS, ENGRAM_HEAD_DIM], pl.BF16],
+    engram_out_slots: pld.DistributedTensor[[EP_SIZE, ENGRAM_CHUNK_IDS], pl.INT32],
     engram_req_arrived: pld.DistributedTensor[[EP_SIZE, ENGRAM_SIGNAL_PAD], pl.INT32],
     engram_resp_arrived: pld.DistributedTensor[[EP_SIZE, ENGRAM_SIGNAL_PAD], pl.INT32],
     engram_done_arrived: pld.DistributedTensor[[EP_SIZE, ENGRAM_SIGNAL_PAD], pl.INT32],
@@ -1009,7 +1009,8 @@ def l2_decode_fwd_dspark(
     )
     _lookup_rows_hccs(
         engram_ids, engram_payload, engram_scales,
-        engram_req_ids, engram_out_win, engram_req_arrived, engram_resp_arrived, engram_done_arrived,
+        engram_req_ids, engram_out_win, engram_out_slots,
+        engram_req_arrived, engram_resp_arrived, engram_done_arrived,
         engram_lookup, attention_num_tokens, attention_num_tokens, rank,
     )
 
@@ -1288,7 +1289,8 @@ def l3_decode_fwd_dspark(
     draft_ffn_window_buf = pld.alloc_window_buffer([DRAFT_CAPACITY, D], dtype=pl.BF16)
     draft_ffn_arrived_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     engram_req_ids_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
-    engram_out_win_buf = pld.alloc_window_buffer([2 * ENGRAM_HCCS_CHUNK, ENGRAM_K], dtype=pl.BF16)
+    engram_out_win_buf = pld.alloc_window_buffer([EP_SIZE * ENGRAM_CHUNK_IDS, ENGRAM_HEAD_DIM], dtype=pl.BF16)
+    engram_out_slots_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
     engram_req_arr_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
     engram_resp_arr_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
     engram_done_arr_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
@@ -1322,7 +1324,8 @@ def l3_decode_fwd_dspark(
         draft_ffn_window = pld.window(draft_ffn_window_buf, [DRAFT_CAPACITY, D], dtype=pl.BF16)
         draft_ffn_arrived = pld.window(draft_ffn_arrived_buf, [TP_SIZE, 1], dtype=pl.INT32)
         engram_req_ids = pld.window(engram_req_ids_buf, [EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
-        engram_out_win = pld.window(engram_out_win_buf, [2 * ENGRAM_HCCS_CHUNK, ENGRAM_K], dtype=pl.BF16)
+        engram_out_win = pld.window(engram_out_win_buf, [EP_SIZE * ENGRAM_CHUNK_IDS, ENGRAM_HEAD_DIM], dtype=pl.BF16)
+        engram_out_slots = pld.window(engram_out_slots_buf, [EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
         engram_req_arrived = pld.window(engram_req_arr_buf, [EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
         engram_resp_arrived = pld.window(engram_resp_arr_buf, [EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
         engram_done_arrived = pld.window(engram_done_arr_buf, [EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
@@ -1373,7 +1376,8 @@ def l3_decode_fwd_dspark(
             draft_recv_meta, draft_recv_x, draft_recv_weights, draft_arrived, draft_data_arrived,
             draft_routed_output, draft_combine_arrived,
             draft_output_window, draft_output_arrived, draft_ffn_window, draft_ffn_arrived,
-            engram_req_ids, engram_out_win, engram_req_arrived, engram_resp_arrived, engram_done_arrived,
+            engram_req_ids, engram_out_win, engram_out_slots,
+            engram_req_arrived, engram_resp_arrived, engram_done_arrived,
             state_tokens[rank], state_meta[rank],
             target_x_hc[rank], target_pre_mix[rank], engram_lookup[rank], target_hidden[rank],
             window_cache_pool[rank], window_cache_scale_pool[rank],
