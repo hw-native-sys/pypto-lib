@@ -21,7 +21,7 @@ from config import (
     DECODE_MAX_TOKENS, DSPARK_N_ROUTED_EXPERTS, DSPARK_NUM_EXPERTS_PER_TOK,
     EP_SIZE, FLASH as M, MOE_TOKENS, N_LOCAL_EXPERTS, PREFILL_MAX_TOKENS,
 )
-from utils import materialize_kernel_source
+from utils import is_pr_validation, materialize_kernel_source
 
 
 # model config
@@ -1218,12 +1218,12 @@ if __name__ == "__main__":
             (16, DSPARK_NUM_EXPERTS_PER_TOK, decode_capacity, False, False),
         ]
         if not args.compile_only:
+            # Cover both sides of the 48-expert panel transition on PRs.
+            tile = GATE_SPLITK_REPLAY_M_TILE
+            rows = (tile, tile + 1) if is_pr_validation() else (32, tile, tile + 1, decode_capacity - 1)
             decode_cases.extend([
                 (DSPARK_N_ROUTED_EXPERTS, DSPARK_NUM_EXPERTS_PER_TOK, GATE_SPLITK_REPLAY_M_TILE + 1, False, False),
-                (48, TOPK, 32, False, False),
-                (48, TOPK, GATE_SPLITK_REPLAY_M_TILE, False, False),
-                (48, TOPK, GATE_SPLITK_REPLAY_M_TILE + 1, False, False),
-                (48, TOPK, decode_capacity - 1, False, False),
+                *((48, TOPK, n, False, False) for n in rows),
                 (16, DSPARK_NUM_EXPERTS_PER_TOK, 4, False, True),
                 (32, DSPARK_NUM_EXPERTS_PER_TOK, 17, True, False),
                 (64, DSPARK_NUM_EXPERTS_PER_TOK, decode_capacity - 1, False, False),
