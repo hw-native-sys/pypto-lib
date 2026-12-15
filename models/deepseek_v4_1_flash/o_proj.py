@@ -4075,9 +4075,6 @@ def _task(
             ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 32)
         elif active <= 64:
             ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 64)
-        elif active <= 128:
-            mid_nz = pl.create_tensor([128, 4096], dtype=pl.BF16, layout=pl.NZ)
-            ready = _m128_pipeline(x, xs, wv, wvs, mid_nz, ms, wo, wos, y, deps, dep_count, 128)
         elif active == 192:
             ready = _small_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 192, 192, 3)
         elif active == 256:
@@ -4129,16 +4126,21 @@ def mx_o_projection(
     rows = pl.tensor.dim(y, 0)
     active = pl.cast(active_rows, pl.INDEX)
     padded = pl.max(PAD_ROWS, (rows + PAD_ROWS - 1) // PAD_ROWS * PAD_ROWS)
-    mid = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
-    ms = pl.create_tensor([padded // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
     if active > 0:
+        ms = pl.create_tensor([padded // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
         # Every path stores whole row tiles into the active prefix of y. Naming that prefix as a
         # runtime-shaped window keeps one kernel interface for all callers: a statically shaped y with
         # fewer rows than the largest tile still compiles every dispatch path.
         target = pl.slice(y, [active, D], [0, 0])
         if not prefill and pl.system.available_cluster_count() == WORKERS:
-            done = _task(x, xs, wv, wvs, mid, ms, active, wo, wos, target, True, True, None, 0)
+            if active > 64 and active <= 128:
+                mid_nz = pl.create_tensor([128, 4096], dtype=pl.BF16, layout=pl.NZ)
+                done = _m128_pipeline(x, xs, wv, wvs, mid_nz, ms, wo, wos, target, None, 0, 128)
+            else:
+                mid = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
+                done = _task(x, xs, wv, wvs, mid, ms, active, wo, wos, target, True, True, None, 0)
         else:
+            mid = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
             ready = _task(x, xs, wv, wvs, mid, ms, active, wo, wos, target, False, True, None, 0)
             dep = pl.array.create(1, pl.TASK_ID)
             dep[0] = ready
