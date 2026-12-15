@@ -32,7 +32,7 @@ LOCAL_CAPACITY = max(
 C.set_moe_tokens((LOCAL_CAPACITY + 15) // 16 * 16)
 
 from config import (
-    CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, MAP_DYN,
+    CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN,
     FLASH as M, CP_SIZE, EP_SIZE, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN, CMP_BLOCKS_DYN,
     PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES, MOE_TOKENS,
 )
@@ -149,9 +149,8 @@ def l3_prefill_layer(
     wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 64, D], pl.INT16],
     history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, T_DYN, 128], pl.INT32],
-    q_compressed_indices: pl.Tensor[[RANKS_DYN, T_DYN, INDEX_TOPK], pl.INT32],
+    q_gathered_indices: pl.Tensor[[RANKS_DYN, T_DYN, INDEX_TOPK], pl.INT32],
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -208,8 +207,8 @@ def l3_prefill_layer(
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
-            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
-            q_compressed_indices[rank],
+            history_slots[rank], main_slots[rank], q_window_indices[rank],
+            q_gathered_indices[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
             compressed_cache[rank], window_cache[rank],
             kv_hidden[rank],
@@ -277,9 +276,8 @@ def l3_prefill_layer_cp(
     q_rope_sin: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, 128], pl.INT32],
-    q_compressed_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
+    q_gathered_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
     q_token_count: pl.Tensor[[RANKS_DYN, 1], pl.INT32],
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -345,8 +343,8 @@ def l3_prefill_layer_cp(
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             q_rope_cos[rank], q_rope_sin[rank],
-            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
-            q_compressed_indices[rank], q_token_count[rank],
+            history_slots[rank], main_slots[rank], q_window_indices[rank],
+            q_gathered_indices[rank], q_token_count[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
             compressed_cache[rank],
             cp_hidden_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,

@@ -23,6 +23,7 @@ if __name__ == "__main__":
 
 from config import (
     BLOCK_SIZE,
+    C1A_STORAGE_ROWS,
     C2A_STORAGE_ROWS,
     COMPRESSED_POOL_UNIT_ROWS,
     DECODE_SEQ,
@@ -940,13 +941,212 @@ def _build_fixture_engram_inputs():
     }
 
 
+def _check_page_bindings(target, index, pages, *other_bindings):
+    """Check the source and both families of page tables, including padding, before the first write."""
+    import numpy as np
+    import torch
+
+    if not torch.is_inference_mode_enabled() and (target.is_inference() or index.is_inference()):
+        raise ValueError("Updating an inference page table requires inference mode")
+    if target.device.type != "cpu" or index.device.type != "cpu":
+        raise ValueError("Decode remapping requires host page tables")
+    # Zero-copy views distinguish shared storage from overlapping entries.
+    request_view, index_view = target.numpy(), index.numpy()
+    for other in other_bindings:
+        if other is not None and other.device.type == "cpu":
+            view = other.numpy()
+            if np.shares_memory(request_view, view) or np.shares_memory(index_view, view):
+                raise ValueError("C1A and C2A page table destinations must not overlap")
+    for view in (request_view, index_view):
+        if not view.flags.c_contiguous:
+            for axis in range(view.ndim):
+                # Any overlapping pair can be shifted until one coordinate is zero.
+                rows = view.swapaxes(0, axis)
+                if np.shares_memory(rows[:1], rows[1:]):
+                    raise ValueError("Decode page table entries must not overlap")
+    if not target.is_set_to(index) and np.shares_memory(request_view, index_view):
+        raise ValueError("Decode request and index page tables must not partially overlap")
+    # A strided copy can overwrite its own unread input even after validation.
+    if not pages.is_set_to(target) and np.shares_memory(request_view, pages.numpy()):
+        raise ValueError("Decode remap source must not partially overlap the request table")
+
+
+def remap_decode_pages(tensors, family, pages, *, decode_steps=1):
+    """Validate the proposed map before replacing either binding.
+
+    Each family owns its writable request and index tables. They may
+    alias exactly within a family or use disjoint views. Read-only cache
+    prefixes may be shared across requests.
+
+    Pass the remaining step count and the current state_meta. For a mid-run
+    remap, finish outstanding dispatches and refresh state_meta from the
+    device first. An unchanged resident map needs no per-step readback.
+    """
+    import torch
+
+    if family not in ("c1a", "c2a"):
+        raise ValueError(f"Unknown decode page family: {family}")
+    target = tensors[f"target_{family}_table"]
+    if target.shape != pages.shape or target.dtype != torch.int32 or pages.device.type != "cpu":
+        raise ValueError("Expected one INT32 host page map per rank and request")
+    rows, _ = _checked_decode_rows(family, tensors, pages, _decode_write_ranges(tensors, decode_steps))
+    index = tensors[f"{family}_index_block_table"]
+    other = "c2a" if family == "c1a" else "c1a"
+    _check_page_bindings(
+        target, index, pages, tensors.get(f"target_{other}_table"), tensors.get(f"{other}_index_block_table"),
+    )
+    target.copy_(pages)
+    if not rows.is_set_to(target):
+        rows.copy_(target)
+
+
+def _decode_write_ranges(tensors, decode_steps):
+    """Mirror draft admission and decode_prepare for the submitted request prefix."""
+    import torch
+
+    if decode_steps < 1:
+        raise ValueError("decode_steps must be positive")
+    counts = tensors["attention_num_tokens"]
+    if counts.shape != (EP_SIZE,) or counts.dtype != torch.int32 or ((counts < 0) | (counts > TARGET_ROWS)).any():
+        raise ValueError("Invalid active DSpark row count")
+    slots = tensors["slot_ids"].long()
+    active = torch.arange(0, TARGET_ROWS, ROWS) < counts[:, None]
+    active &= (slots >= 0) & (slots < DECODE_BATCH)
+    ids = slots.clamp(0, DECODE_BATCH - 1)
+    meta = tensors["state_meta"][torch.arange(EP_SIZE)[:, None], ids]
+    active &= meta[..., state_ops.STATE_VALID] == 1
+    active &= meta[..., state_ops.STATE_GENERATION] == tensors["generations"]
+    anchor = meta[..., state_ops.STATE_ANCHOR].long()
+    limit = meta[..., state_ops.STATE_LIMIT].long()
+    if (active & (anchor < 0)).any():
+        raise ValueError("A submitted Decode request has a negative anchor")
+    active &= anchor < limit
+    count = meta[..., state_ops.STATE_DRAFT_COUNT].long()
+    propose = (count == 0) & (anchor > 0) & (anchor + ROWS - 1 <= tensors["draft_rope_table"].shape[1])
+    count = torch.where(propose, ROWS - 1, count.clamp(0, ROWS - 1))
+    end = anchor + 1 + torch.where(anchor + count < limit, count, 0)
+    if decode_steps > 1:
+        # decode_accept visits live requests in order. The first clears the
+        # slot's drafts, so each further owner advances it by one more row.
+        owners = torch.zeros_like(ids).scatter_add_(1, ids, active.long()).gather(1, ids)
+        last_draft = (limit - ROWS).clamp_max(tensors["draft_rope_table"].shape[1] - (ROWS - 1))
+        # Away from either limit, accepting every draft gives the maximum.
+        full_end = end + (decode_steps - 1) * (ROWS - 1 + owners)
+        if not (active & (full_end - ROWS > last_draft)).any():
+            end = full_end
+        else:
+            # Near a limit a shorter acceptance can enable one last full
+            # draft. All anchors from the minimum to the maximum are reachable.
+            lowest = anchor
+            for _ in range(decode_steps - 1):
+                lowest = lowest + owners
+                highest = torch.minimum(end + owners - 1, limit - 1)
+                draft = torch.minimum(highest, last_draft)
+                bound = torch.where(lowest <= draft, torch.maximum(highest + 1, draft + ROWS), highest + 1)
+                end = torch.where(lowest < limit, bound, end)
+    return anchor, torch.where(active, end, 0)
+
+
+def _check_decode_writes(pages, visible, starts, ends, block, capacity):
+    """A write must not intersect any other request's visible prefix on this rank."""
+    import numpy as np
+
+    from utils import validate_cache_write_slots
+
+    if DECODE_BATCH == 1:
+        return
+    starts, ends = starts.numpy(), ends.numpy()
+    if not (np.count_nonzero(ends, axis=1) > 1).any():
+        return
+    # A strictly increasing allocation across the entire rank cannot share pages.
+    ids = pages.numpy()
+    if ids.flags.c_contiguous:
+        flat = ids.reshape(ids.shape[0], -1)
+        if (flat[:, 1:] > flat[:, :-1]).all():
+            return
+    rank, request, column = np.nonzero(visible.numpy())
+    # Each visible page is a prefix [0, hi). Only the suffix [lo, hi) is written.
+    lo = np.maximum(starts[rank, request] - column * block, 0)
+    hi = np.minimum(ends[rank, request] - column * block, block)
+    writes = lo < hi
+    if not writes.any():
+        return
+    base = (rank * capacity + ids[rank, request, column]) * block
+    validate_cache_write_slots(base + hi, base[writes] + lo[writes], block)
+
+
+def _checked_decode_rows(family, tensors, pages, ranges):
+    """Check the request pages against both caches before reading or updating the query rows."""
+    import torch
+
+    from utils import validate_decode_page_ids
+
+    index = tensors[f"{family}_index_block_table"]
+    if pages.dtype != torch.int32 or pages.ndim != 3 or pages.shape[:2] != (EP_SIZE, DECODE_BATCH):
+        raise ValueError(f"Expected a per-rank {family} request page table")
+    if index.dtype != pages.dtype or index.shape != pages.shape:
+        raise ValueError(f"Incompatible per-request {family} index page map")
+    capacity = target_fwd._decode_page_capacity(
+        tensors["compressed_cache_pool"], tensors["index_cache_pool"], tensors["index_cache_scale_pool"],
+    )
+    starts, ends = ranges
+    block = C1A_STORAGE_ROWS
+    if family == "c2a":
+        # Only odd positions complete a pair, including pairs crossing the start boundary.
+        starts, ends, block = starts // 2, ends // 2, C2A_STORAGE_ROWS
+    needed = (ends + block - 1) // block
+    if (needed > pages.shape[-1]).any():
+        raise ValueError(f"{family} page map does not cover the visible history")
+    visible = torch.arange(pages.shape[-1]) < needed.unsqueeze(-1)
+    validate_decode_page_ids(pages, visible, capacity)
+    _check_decode_writes(pages, visible, starts, ends, block, capacity)
+    return index, visible
+
+
+def validate_decode_pages(tensors, *, decode_steps=1):
+    """Check both families before upload with current state_meta and the remaining step count.
+
+    After a resident dispatch, refresh state_meta before validating a replacement map.
+    """
+    ranges = _decode_write_ranges(tensors, decode_steps)
+    for family in ("c1a", "c2a"):
+        pages = tensors[f"target_{family}_table"]
+        rows, visible = _checked_decode_rows(family, tensors, pages, ranges)
+        if (visible & (rows != pages)).any():
+            raise ValueError(f"Stale {family} index page map. Update both tables with remap_decode_pages.")
+
+
+def _check_decode_inputs(specs, golden_data, decode_steps):
+    """Validate only metadata. Never allocate or copy the cache payloads to check their capacity."""
+    import torch
+
+    from utils import load_index_inputs
+
+    names = ("slot_ids", "attention_num_tokens", "state_meta", "generations", "target_c1a_table", "target_c2a_table",
+             "c1a_index_block_table", "c2a_index_block_table")
+    layouts = ("draft_rope_table", "compressed_cache_pool", "index_cache_pool", "index_cache_scale_pool")
+    if golden_data:
+        inputs = load_index_inputs(golden_data, specs, names + layouts)
+    else:
+        by_name = {spec.name: spec for spec in specs}
+        inputs = {name: by_name[name].create_tensor() for name in names}
+        for name in layouts:
+            spec = by_name[name]
+            inputs[name] = torch.empty(spec.shape, dtype=spec.dtype, device="meta")
+    validate_decode_pages(inputs, decode_steps=decode_steps)
+
+
 def configure_decode_workspace(specs, *, decode_steps, host_step_tensors=()):
     """Set workspace placement on caller-owned DSpark TensorSpecs before preparing a worker.
 
     Multi-step calls retain rank-sharded workspace allocations between dispatches.
     List a workspace tensor in ``host_step_tensors`` to update its page map or
-    inspect its model output on the host at each step. All other bindings,
-    including weights, recurrent state, sampling controls and tokens, are preserved.
+    inspect its model output on the host at each step. Request and index tables
+    move together. Use remap_decode_pages to update both before dispatch.
+    A mid-run map change requires a synchronized copy of current device
+    state_meta and the remaining step count, even for host-bound maps.
+    Callers replacing tensors directly must call validate_decode_pages before submitting them.
+    Other bindings, including weights, recurrent state, sampling controls and tokens, are preserved.
     """
     workspace_tensors = {
         "target_window_table", "target_c2a_table", "target_c1a_table", "c2a_index_block_table",
@@ -961,9 +1161,13 @@ def configure_decode_workspace(specs, *, decode_steps, host_step_tensors=()):
     if unknown:
         raise ValueError(f"Unknown DSpark workspace tensors: {sorted(unknown)}")
     if decode_steps > 1:
-        for spec in specs:
-            if spec.name in workspace_tensors:
-                spec.resident = None if spec.name in per_step else "stacked"
+        for family in ("c1a", "c2a"):
+            pair = {f"target_{family}_table", f"{family}_index_block_table"}
+            if pair & per_step:
+                per_step.update(pair)
+    for spec in specs:
+        if decode_steps > 1 and spec.name in workspace_tensors:
+            spec.resident = None if spec.name in per_step else "stacked"
 
 
 def _draft_hc_fixture():
@@ -1054,12 +1258,12 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
         **_build_fixture_engram_inputs(),
         "target_window_table": window_table,
         "target_c2a_table": prefix_table,
-        "target_c1a_table": prefix_table,
-        "c2a_index_block_table": prefix_table,
-        "c1a_index_block_table": prefix_table,
-        "draft_table": window_table[:, None].repeat(1, DSPARK_DRAFT_LAYERS, 1, 1),
+        "target_c1a_table": prefix_table.clone(),
+        "c2a_index_block_table": prefix_table.clone(),
+        "c1a_index_block_table": prefix_table.clone(),
         "index_cache_pool": 0x21,
         "index_cache_scale_pool": 1.0,
+        "draft_table": window_table[:, None].repeat(1, DSPARK_DRAFT_LAYERS, 1, 1),
         "qkv_rope_tables": target_rope_tables.unsqueeze(0).repeat(EP_SIZE, 1, 1, 1),
         "draft_rope_table": draft_rope_table,
         "target_embedding_weight": lambda: target_embedding.expand(-1, VOCAB, -1).contiguous(),
@@ -1228,6 +1432,21 @@ def _validate_published_metadata(tensors, active_requests):
         torch.testing.assert_close(tensors["window_indices"][rank], expected_indices, rtol=0, atol=0)
 
 
+def _validate_fixture_index_cache(tensors):
+    """Check the synthetic zero projection in the host buffers already returned by the smoke run."""
+    data = tensors["index_cache_pool"].view(EP_SIZE, target_fwd.COMPRESSED_SOURCE_UNITS, -1, 64)
+    sf = tensors["index_cache_scale_pool"].view(torch.uint8).view(EP_SIZE, target_fwd.COMPRESSED_SOURCE_UNITS, -1, 4)
+    split = TARGET_FWD_C2A_SOURCE_COUNT
+    for rank in range(EP_SIZE):
+        for family, region, sources in (("c2a", slice(0, split), split), ("c1a", slice(split, None), 1)):
+            slots = tensors[f"{family}_slots"][rank]
+            live = slots[slots >= 0]
+            payload = data[rank, region].view(sources, -1, 64)
+            scales = sf[rank, region].view(sources, -1, 4)
+            # Either FP4 zero sign is valid. The minimum UE8M0 scale has code 1.
+            if (payload[:, live] & 0x77).any() or (scales[:, live] != 1).any():
+                raise AssertionError(f"Rank {rank} {family} index cache differs from the zero projection")
+
 
 def _validate_compact_metadata(tensors, active_requests):
     """Validate the compact pool and the existing state commit on stochastic decode."""
@@ -1325,8 +1544,11 @@ if __name__ == "__main__":
         distributed_config=DistributedConfig(device_ids=list(devices), num_sub_workers=0),
         ring_heap=(ring0_bytes, 2 * 1024**3, 1024**3, 512 * 1024**2), ring_dep_pool=131072,
     )
-    decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
+    benchmark = _bench_enabled()
+    decode_steps = sum(_resident_loop_sizes()) if benchmark else 1
     specs = build_tensor_specs(args.active_requests, start_pos=args.start_pos, decode_steps=decode_steps)
+    if not args.compile_only:
+        _check_decode_inputs(specs, args.golden_data, decode_steps)
     with (
         engram_projection_codegen(),
         zero_engram_window_sources(len(devices), TARGET_FWD_ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources,
@@ -1366,5 +1588,7 @@ if __name__ == "__main__":
                 draft_hidden = result.tensors["draft_head_hidden"][rank, :count]
                 torch.testing.assert_close(draft_hidden, expected_draft.expand_as(draft_hidden), rtol=0, atol=2 ** -8)
         _validate_published_metadata(result.tensors, active_requests)
+        if args.golden_data is None and not benchmark:
+            _validate_fixture_index_cache(result.tensors)
     if not result.passed:
         raise SystemExit(result.error or 1)

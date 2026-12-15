@@ -64,6 +64,51 @@ ranks in both phases, and the vocabulary projection can be sharded independently
 model to propose three tokens. The target model verifies the draft and applies
 rejection sampling.
 
+### Lightning Indexer inputs
+
+The full Prefill, Decode and DSpark forwards accept the Serving layout.
+Standalone attention entries accept the DeepInfer layout. Both use the
+same FP4 scoring, selection and cache publication rules. Serving allocates
+both key and scale buffers in 64-row units. Each C2A page-table entry
+addresses one such unit. Each C1A entry addresses a logical 128-row page
+formed by viewing two consecutive units together. Keep the public buffer
+row dimension at 64 for both families.
+
+| Input | Full forward | Standalone attention |
+| --- | --- | --- |
+| BF16 `index_wk` | NZ `[512, 128]` | Checkpoint `[128, 512]` |
+| BF16 `index_weights_proj` | NZ `[5120, 32]` | Checkpoint `[32, 5120]` |
+| Index pages | Separate FP4 keys and UE8M0 scales | Key bytes followed by scale bytes in each page |
+| Decode page table | One row per request | One row per query, consistent within a request |
+
+Serving loads each projection once as a transposed NZ matrix. To prepare
+standalone attention from separate buffers, use
+[`pack_fused_index_cache`](../../../models/deepseek_v4_1_flash/quant.py).
+Regenerate saved inputs and recompile when changing layouts.
+
+Prefill takes one index page table row per request. For each phase, pack
+the gathered slots in request order, omitting requests with no queries in
+that phase. A replayed request retains its original KV prefix. Top-K entries
+address the gathered rows. The full forward retains `main_map` for Serving
+compatibility and derives ranges from request boundaries and positions.
+Standalone attention takes ranges in query order. Replay with the original
+request lengths, starting positions and DP/CP layout. Reuse accepts gathered
+row indices in each query's causal range and `-1` padding.
+
+DSpark uses the target table for publication and the index table for reads.
+They can be the same view or disjoint views with identical visible pages.
+Keep C1A and C2A writable tables separate. Requests may share read-only
+prefixes. Each write must refer to a slot owned exclusively by its request.
+Before remapping between dispatches, synchronize the current request state
+and pass the remaining step count to
+[`remap_decode_pages`](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py).
+An unchanged mapping needs no per-step readback.
+
+Use a trusted per-user build cache. The compiler reads generated C++
+wrappers from `XDG_CACHE_HOME` (by default `~/.cache`) or falls back to
+`PYPTO_PROG_BUILD_DIR` (by default `build_output`). Only trusted build
+processes should be able to write to these directories.
+
 ### Static EPLB placement for decode
 
 Call [`plan_eplb_layer`](../../../models/deepseek_v4_1_flash/utils.py)

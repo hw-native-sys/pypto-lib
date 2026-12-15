@@ -11,8 +11,12 @@
 """DeepSeek-V4.1-Flash 40-layer decode backbone with retained HC state."""
 
 import argparse
-import pypto.language as pl
+import inspect
+from pathlib import Path
 
+import torch
+
+import pypto.language as pl
 import pypto.language.distributed as pld
 import config as C
 from utils import forward_replay_weight_shapes
@@ -25,20 +29,34 @@ _shape_parser.add_argument("--weight-bank-size", type=int, choices=(1, C.FLASH.n
 _shape_parser.add_argument("--compile-only", action="store_true")
 _shape_parser.add_argument("--packed-routed-weights", action=argparse.BooleanOptionalAction)
 _shape_parser.add_argument("--runtime-dir", default=None)
+_shape_parser.add_argument("--golden-data")
 _shape_options = _shape_parser.parse_known_args()[0]
-_replay_shapes = forward_replay_weight_shapes(_shape_options.runtime_dir) if _shape_options.runtime_dir else {}
+_replay_shapes = {}
+if __name__ == "__main__" and _shape_options.golden_data:
+    # Read only metadata. A DSpark caller owns its own snapshot and flags.
+    _inputs = Path(_shape_options.golden_data) / "in"
+    _saved_weights = {
+        name: torch.load(_inputs / f"{name}.pt", weights_only=True, mmap=True, map_location="meta")
+        for name in ("wqkv", "routed_w1")
+    }
+    if not all(isinstance(value, torch.Tensor) for value in _saved_weights.values()):
+        _shape_parser.error("expected wqkv and routed_w1 tensors in the Decode snapshot")
+    _replay_shapes = {name: value.shape for name, value in _saved_weights.items()}
+if _shape_options.runtime_dir:
+    _replay_shapes = forward_replay_weight_shapes(_shape_options.runtime_dir)
+
 WEIGHT_BANK_SIZE = _shape_options.weight_bank_size
-if WEIGHT_BANK_SIZE is None:
-    if _replay_shapes:
-        if "wqkv" not in _replay_shapes:
-            _shape_parser.error("recompile the runtime artifact for the packed QKV ABI")
-        WEIGHT_BANK_SIZE = 1 if _replay_shapes["wqkv"][1] == 1 else C.FLASH.num_hidden_layers
-    elif __name__ == "__main__" and not _shape_options.compile_only:
-        WEIGHT_BANK_SIZE = 1
-    else:
-        WEIGHT_BANK_SIZE = C.FLASH.num_hidden_layers
-if WEIGHT_BANK_SIZE not in (1, C.FLASH.num_hidden_layers):
-    _shape_parser.error("--weight-bank-size must be 1 or the full layer count")
+if _replay_shapes:
+    _qkv_shape = _replay_shapes.get("wqkv", ())
+    _full_rows = C.FLASH.num_hidden_layers - len(C.FLASH.index_source_layer_ids)
+    if len(_qkv_shape) != 3 or _qkv_shape[1] not in (1, _full_rows):
+        _shape_parser.error("expected a single or full packed QKV bank in Decode replay")
+    _saved_bank = 1 if _qkv_shape[1] == 1 else C.FLASH.num_hidden_layers
+    if WEIGHT_BANK_SIZE is not None and WEIGHT_BANK_SIZE != _saved_bank:
+        _shape_parser.error("--weight-bank-size disagrees with the saved Decode layout")
+    WEIGHT_BANK_SIZE = _saved_bank
+elif WEIGHT_BANK_SIZE is None:
+    WEIGHT_BANK_SIZE = 1 if __name__ == "__main__" and not _shape_options.compile_only else C.FLASH.num_hidden_layers
 
 
 from config import COMPRESSED_POOL_UNIT_ROWS, C2A_STORAGE_ROWS, C1A_STORAGE_ROWS
@@ -52,9 +70,9 @@ from decode_c1a_full import decode_c1a_full
 from decode_c1a_reindex import decode_c1a_reindex
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_reuse_attention
-from lightning_indexer import alloc_sparse_reindex_plan, prepare_sparse_reindex_plan
+from indexer_ops import make_paged_sparse_workspace, prepare_dense_decode
 from decode_swa import decode_swa
-from qkv_proj_rope import NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, zero_qkv_proj_weights
+from qkv_proj_rope import NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, _check_decode_pages, zero_qkv_proj_weights
 from gate import MEGA_GATE_MAX_SPLITS, mega_gate_eplb
 from hc import PROJECT_ROWS, hc_capture, hc_head_norm, hc_post, hc_pre, mega_mhc, mega_mhc_moe, mhc_gate
 from input_pack import prepare_compressed_lens
@@ -111,10 +129,27 @@ PADDED_TARGET_FFN = DECODE_MAX_TOKENS < 16 and MOE_TOKENS == 16
 MX_GROUP = M.weight_block_size[0]
 
 
-if _replay_shapes and _shape_options.packed_routed_weights is None:
-    PACK_ROUTED_WEIGHTS = _replay_shapes["routed_w1"][-1] == FP4_PANEL_ROWS * MX_PACKED_LANE_COLS
+_requested_packing = bool(_shape_options.packed_routed_weights) and use_packed_decode_weights(
+    MOE_TOKENS, N_LOCAL_EXPERTS, TOPK,
+)
+if _replay_shapes:
+    _routed_shape = _replay_shapes.get("routed_w1", ())
+    if _shape_options.runtime_dir:
+        if len(_routed_shape) != 4 or _routed_shape[-1] not in (MX_PACKED_LANE_COLS, FP4_PANEL_ROWS * MX_PACKED_LANE_COLS):
+            _shape_parser.error("invalid routed_w1 shape in Decode runtime")
+        PACK_ROUTED_WEIGHTS = _routed_shape[-1] == FP4_PANEL_ROWS * MX_PACKED_LANE_COLS
+    else:
+        # forward_routed_weight_spec retains a separate 16-column axis for unpacked host inputs.
+        if len(_routed_shape) == 4 and _routed_shape[-1] == MX_PACKED_LANE_COLS:
+            PACK_ROUTED_WEIGHTS = True
+        elif len(_routed_shape) == 5 and _routed_shape[-2:] == (MX_PACKED_LANE_COLS // 16, 16):
+            PACK_ROUTED_WEIGHTS = False
+        else:
+            _shape_parser.error("invalid routed_w1 shape in Decode snapshot")
+    if _shape_options.packed_routed_weights is not None and _requested_packing != PACK_ROUTED_WEIGHTS:
+        _shape_parser.error("routed weight packing disagrees with the saved Decode layout")
 else:
-    PACK_ROUTED_WEIGHTS = bool(_shape_options.packed_routed_weights) and use_packed_decode_weights(MOE_TOKENS, N_LOCAL_EXPERTS, TOPK)
+    PACK_ROUTED_WEIGHTS = _requested_packing
 PANEL_ROWS = FP4_PANEL_ROWS if PACK_ROUTED_WEIGHTS else 1
 WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 W1_DEVICE_ROWS = MX_W1_PACKED_ROWS // PANEL_ROWS
@@ -386,6 +421,7 @@ def decode_encoder(
     )
     c2a_compressed_lens = pl.create_tensor([tokens], dtype=pl.INT32)
     prepare_compressed_lens(position_ids, c2a_compressed_lens, 1)
+    c2a_schedule = prepare_dense_decode(c2a_compressed_lens, token_to_req_indices, attention_count, False)
     window_blocks_per_layer = pl.tensor.dim(window_cache_pool, 0) // N_LAYERS
     compressed_blocks_per_source = pl.tensor.dim(compressed_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
     index_blocks_per_source = pl.tensor.dim(index_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
@@ -419,6 +455,9 @@ def decode_encoder(
     # Only layer 1 creates a second Engram projection. Reuse one no-op
     # predecessor for the other layers instead of creating it in each scope.
     empty_engram = pl.system.task_dummy(deps=[])
+    # Table pitches for the native indexer kernels, evaluated outside the SPMD scopes.
+    c2a_table_stride = pl.tensor.dim(c2a_index_block_table, 1)
+    c2a_table_width = pl.tensor.dim(c2a_index_block_table, 1)
     for layer in pl.range(0, 20):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -514,8 +553,6 @@ def decode_encoder(
                     full_index_norm: pl.Tensor[[INDEX_DIM], pl.BF16] = pl.slice(index_norm_weight, [INDEX_DIM], [full_source_id * INDEX_DIM])
                     full_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[full_source_id]
                     layer_indexed_wqkv = wqkv_indexed[full_source_id]
-                    # The index metadata and slot list use independent inputs.
-                    # Let them run alongside the projection and compression.
                     decode_c2a_full(
                         attn_norm, payload, scales,
                         layer_indexed_wqkv,
@@ -528,7 +565,7 @@ def decode_encoder(
                         layer_window_cache,
                         full_compressed_cache,
                         token_to_req_indices, c2a_compressed_lens,
-                        full_index_cache, full_index_cache_scale,
+                        full_index_cache,
                         c2a_index_block_table, position_ids,
                         c2a_rope_cos, c2a_rope_sin,
                         full_c2a_compressor_wkv, full_c2a_compressor_wgate,
@@ -539,6 +576,8 @@ def decode_encoder(
                         full_index_weights_proj,
                         topk_indices,
                         attention_output, attention_count,
+                        c2a_table_stride, c2a_table_width, c2a_schedule,
+                        index_scales=full_index_cache_scale, serving=True,
                     )
                 else:
                     reuse_source_id = (layer - 2) // 6
@@ -696,24 +735,18 @@ def decode_decoder(
     previous = pl.slice(moe_output, [tokens, D], [0, 0])
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     ordinary_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    pool_blocks_raw = pl.tensor.dim(c1a_index_block_table, 1) * (BLOCK_SIZE // CANDIDATE_BLOCK_SIZE)
-    pool_block_capacity = pl.min(CANDIDATE_TOPK_BLOCKS, pl.max(32, (pool_blocks_raw + 31) // 32 * 32))
-    pool_block_ids = pl.create_tensor([tokens, pool_block_capacity], dtype=pl.INT32)
-    pool_block_counts = pl.create_tensor([tokens], dtype=pl.INT32)
-    (
-        reindex_pool_ids,
-        reindex_pool_counts,
-        reindex_phys_starts,
-        reindex_mapping,
-        reindex_kv_splits,
-        reindex_compact,
-    ) = alloc_sparse_reindex_plan(tokens, pool_block_capacity)
+    # The native sparse prepare reads candidate rows with its compile-time 2048-block pitch, so the pool width is
+    # fixed to CANDIDATE_TOPK_BLOCKS instead of being shrunk to the table size.
+    pool_block_ids = pl.create_tensor([tokens, CANDIDATE_TOPK_BLOCKS], dtype=pl.INT32)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     has_local_work = attention_count > 0 or local_moe_tokens > 0
     active_mhc_rows = pl.min(pl.max(attention_count, local_moe_tokens), tokens)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING and not use_eplb:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
+    mapping, physical, kv_splits, compact, stats, range_costs, compact_lens = make_paged_sparse_workspace(payload, DECODE_MAX_TOKENS)
+    c1a_table_stride = pl.tensor.dim(c1a_index_block_table, 1)
+    c1a_table_width = pl.tensor.dim(c1a_index_block_table, 1)
     for layer in pl.range(20, 40):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -781,17 +814,21 @@ def decode_decoder(
                         layer_window_cache,
                         layer_compressed_cache,
                         token_to_req_indices, c1a_compressed_lens,
-                        full_index_cache, full_index_cache_scale,
+                        full_index_cache,
                         c1a_index_block_table,
                         compressed_token_rope_cos, compressed_token_rope_sin,
                         c1a_compressor_wkv, full_compressor_norm,
                         c1a_compressed_slots,
                         full_index_wk, full_index_norm,
                         full_index_weights_proj,
-                        topk_indices, pool_block_ids, pool_block_counts,
+                        topk_indices, pool_block_ids,
                         attention_output, attention_count,
+                        c1a_table_stride, c1a_table_width,
+                        index_scales=full_index_cache_scale, serving=True,
                     )
                 elif (layer - 20) % 4 == 0:
+                    # Build compact KV at layer 24 and reuse it at 28, 32 and 36.
+                    reindex_first = pl.cast(layer == 24, pl.INT32)
                     reindex_index_source_id = (layer - 24) // 4 + 4
                     reindex_index_cache_units = pl.slice(index_cache_pool, [2 * index_blocks_per_source, COMPRESSED_POOL_UNIT_ROWS, 1, INDEX_DIM // 2], [layer_source_id * index_blocks_per_source, 0, 0, 0])
                     reindex_index_cache = pl.reshape(reindex_index_cache_units, [index_blocks_per_source, C1A_STORAGE_ROWS, 1, INDEX_DIM // 2])
@@ -799,62 +836,32 @@ def decode_decoder(
                     reindex_index_cache_scale = pl.reshape(reindex_index_cache_scale_units, [index_blocks_per_source, C1A_STORAGE_ROWS, 1, INDEX_DIM // INDEX_CACHE_GROUP])
                     reindex_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[reindex_index_source_id]
                     layer_indexed_wqkv = wqkv_indexed[reindex_index_source_id]
-                    if layer == 24:
-                        # Keep short metadata work off the vector cores used by
-                        # preceding layers. Leave a single request and large plans
-                        # free to overlap from the layer 20 pool publication.
-                        index_ready = pl.system.task_invalid()
-                        if attention_count > 4 and attention_count <= 64:
-                            index_ready = hc_ready
-                        prepare_sparse_reindex_plan(
-                            pool_block_ids, pool_block_counts, c1a_compressed_lens, token_to_req_indices,
-                            c1a_index_block_table, reindex_index_cache,
-                            reindex_pool_ids, reindex_pool_counts,
-                            reindex_phys_starts, reindex_mapping, reindex_kv_splits, attention_count, index_ready,
-                        )
-                        decode_c1a_reindex(
-                            attn_norm, payload, scales,
-                            layer_indexed_wqkv,
-                            layer_kv_norm,
-                            layer_sink,
-                            layer_wo_a, layer_wo_a_scale,
-                            layer_wo_b, layer_wo_b_scale,
-                            compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
-                            window_slots, window_indices,
-                            layer_window_cache,
-                            layer_compressed_cache,
-                            token_to_req_indices, c1a_compressed_lens,
-                            reindex_index_cache, reindex_index_cache_scale,
-                            c1a_index_block_table,
-                            reindex_pool_ids, reindex_pool_counts,
-                            reindex_index_weights_proj,
-                            topk_indices,
-                            attention_output,
-                            reindex_phys_starts, reindex_mapping, reindex_kv_splits, reindex_compact,
-                            attention_count, True,
-                        )
-                    else:
-                        decode_c1a_reindex(
-                            attn_norm, payload, scales,
-                            layer_indexed_wqkv,
-                            layer_kv_norm,
-                            layer_sink,
-                            layer_wo_a, layer_wo_a_scale,
-                            layer_wo_b, layer_wo_b_scale,
-                            compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
-                            window_slots, window_indices,
-                            layer_window_cache,
-                            layer_compressed_cache,
-                            token_to_req_indices, c1a_compressed_lens,
-                            reindex_index_cache, reindex_index_cache_scale,
-                            c1a_index_block_table,
-                            reindex_pool_ids, reindex_pool_counts,
-                            reindex_index_weights_proj,
-                            topk_indices,
-                            attention_output,
-                            reindex_phys_starts, reindex_mapping, reindex_kv_splits, reindex_compact,
-                            attention_count, False,
-                        )
+                    # As on main, keep short plans off the preceding layer's vector cores.
+                    index_ready = pl.system.task_invalid()
+                    if attention_count > 4 and attention_count <= 64:
+                        index_ready = hc_ready
+                    decode_c1a_reindex(
+                        attn_norm, payload, scales,
+                        layer_indexed_wqkv,
+                        layer_kv_norm,
+                        layer_sink,
+                        layer_wo_a, layer_wo_a_scale,
+                        layer_wo_b, layer_wo_b_scale,
+                        compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                        window_slots, window_indices,
+                        layer_window_cache,
+                        layer_compressed_cache,
+                        token_to_req_indices, c1a_compressed_lens,
+                        reindex_index_cache,
+                        c1a_index_block_table,
+                        pool_block_ids,
+                        reindex_index_weights_proj,
+                        mapping, physical, kv_splits, compact, stats, range_costs, compact_lens, reindex_first,
+                        topk_indices,
+                        attention_output, attention_count,
+                        c1a_table_stride, c1a_table_width, index_ready,
+                        index_scales=reindex_index_cache_scale, serving=True,
+                    )
             ffn_routed_base = weight_layer * N_LOCAL_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
@@ -1343,8 +1350,8 @@ def l3_decode_fwd(
             routed_w1_scale[rank], routed_w2_scale[rank], routed_w3_scale[rank],
             shared_w1_scale[rank], shared_w2_scale[rank], shared_w3_scale[rank], x_hc[rank],
             pre_mix[rank],
-            window_cache_pool[rank], compressed_cache_pool[rank], index_cache_pool[rank],
-            index_cache_scale_pool[rank], state_cache_pool[rank], dspark_target_hidden[rank],
+            window_cache_pool[rank], compressed_cache_pool[rank], index_cache_pool[rank], index_cache_scale_pool[rank],
+            state_cache_pool[rank], dspark_target_hidden[rank],
             device=rank,
         )
 
@@ -1419,8 +1426,6 @@ def l3_generation_head(
         )
 
 
-import inspect
-import torch
 from rope_tables import prepare_decode_rope_tables
 from utils import paged_slots, window_metadata
 
@@ -1564,6 +1569,85 @@ def _fixture_extent(dim):
     raise ValueError(f"no decode_fwd fixture extent for {dim!r}")
 
 
+def _decode_page_capacity(compressed, index, scales):
+    """Only source-local pages covered by payloads and scales can be addressed."""
+    capacity = []
+    for cache, width, dtype in (
+        (compressed, COMPRESSED_CACHE_BYTES, torch.uint8),
+        (index, INDEX_DIM // 2, torch.uint8),
+        (scales, INDEX_DIM // INDEX_CACHE_GROUP, torch.float8_e8m0fnu),
+    ):
+        if (cache.ndim != 5 or cache.shape[0] != EP_SIZE or cache.dtype != dtype
+                or cache.shape[2:] != (COMPRESSED_POOL_UNIT_ROWS, 1, width)
+                or cache.shape[1] % COMPRESSED_SOURCE_UNITS):
+            raise ValueError("Invalid Decode cache layout")
+        capacity.append(cache.shape[1] // COMPRESSED_SOURCE_UNITS)
+    if index.shape[1] != scales.shape[1]:
+        raise ValueError("Decode index payloads and scales must have the same page count")
+    return min(capacity)
+
+
+def _check_replay_mapping(family, table, slots, requests, positions, active, capacity):
+    ratio, rows = (2, C2A_STORAGE_ROWS) if family == "c2a" else (1, C1A_STORAGE_ROWS)
+    lengths = (positions + 1) // ratio
+    if (table.ndim != 2 or table.dtype != torch.int32 or requests.dtype != torch.int32
+            or ((requests[:active] < 0) | (requests[:active] >= table.shape[0])).any()):
+        raise ValueError("Invalid Decode request page map")
+    # Only the offline checker uses a query view. The scorer reads request rows directly.
+    table = table[requests.long().clamp(0, table.shape[0] - 1)]
+    _check_decode_pages(
+        table, requests, positions.numel(), lengths, capacity, rows, slots=slots, positions=positions, active=active,
+    )
+
+
+def _validate_replay_pages(data_dir):
+    """Check visible reads and live publications against both per-source cache capacities."""
+    def load(name):
+        return torch.load(Path(data_dir) / "in" / f"{name}.pt", mmap=True, weights_only=True)
+
+    requests = load("token_to_req_indices")
+    positions = load("position_ids")
+    counts = load("attention_num_tokens")
+    capacity = _decode_page_capacity(load("compressed_cache_pool"), load("index_cache_pool"), load("index_cache_scale_pool"))
+    if requests.shape != (EP_SIZE, MOE_TOKENS) or positions.shape != requests.shape or positions.dtype != torch.int32:
+        raise ValueError("Expected one request and position per padded Decode row on each rank")
+    if counts.shape != (EP_SIZE,) or counts.dtype != torch.int32 or ((counts < 0) | (counts > DECODE_MAX_TOKENS)).any():
+        raise ValueError("Invalid active Decode row count")
+    for family in ("c2a", "c1a"):
+        table = load(f"{family}_index_block_table")
+        slots = load(f"{family}_compressed_slots")
+        if table.ndim != 3 or table.shape[0] != EP_SIZE:
+            raise ValueError(f"Expected one {family} index table per Decode rank")
+        if slots.shape != positions.shape:
+            raise ValueError(f"Expected one INT64 {family} slot per query or -1 for a suppressed write")
+        for rank in range(EP_SIZE):
+            _check_replay_mapping(
+                family, table[rank], slots[rank], requests[rank], positions[rank], counts[rank], capacity,
+            )
+
+
+def _check_replay_boundaries():
+    """Exercise remapped reads and unequal cache capacities in the existing Decode smoke entry."""
+    requests = torch.tensor([0, 0, 1, 1], dtype=torch.int32)
+    positions = torch.tensor([0, 1, 0, 1], dtype=torch.int32)
+    table = torch.arange(2, dtype=torch.int32)[:, None]
+    compressed = torch.empty(EP_SIZE, COMPRESSED_SOURCE_UNITS, COMPRESSED_POOL_UNIT_ROWS, 1,
+                             COMPRESSED_CACHE_BYTES, dtype=torch.uint8)
+    unit_shape = (EP_SIZE, 2 * COMPRESSED_SOURCE_UNITS, COMPRESSED_POOL_UNIT_ROWS, 1)
+    index = torch.empty(*unit_shape, INDEX_DIM // 2, dtype=torch.uint8)
+    scales = torch.empty(*unit_shape, INDEX_DIM // INDEX_CACHE_GROUP, dtype=torch.float8_e8m0fnu)
+    capacity = _decode_page_capacity(compressed, index, scales)
+    for family, ratio in (("c1a", 1), ("c2a", 2)):
+        slots = paged_slots(positions, requests, table, BLOCK_SIZE // ratio, ratio, True)
+        _check_replay_mapping(family, table, slots, requests, positions, 4, 2)
+        for pages, limit in ((1 - table, 2), (table, capacity)):
+            try:
+                _check_replay_mapping(family, pages, slots, requests, positions, 4, limit)
+            except ValueError:
+                continue
+            raise AssertionError(f"{family} accepted a mismatched read page or a page outside compressed KV")
+
+
 def _fixture_hc_ffn_base():
     return torch.linspace(-1.5, 1.5, HC_MULT, dtype=torch.float32)
 
@@ -1633,7 +1717,7 @@ def build_tensor_specs(*, sparse_zero_routed=False):
             init_value = lambda shape=shape: zero_qkv_proj_weights(shape)
         elif name in ("wo_a_scale", "wo_b_scale"):
             init_value = 0x7F7F
-        elif name.endswith("_scale"):
+        elif name.endswith("_scale") or name == "index_cache_scale_pool":
             init_value = 1.0
         specs.append(forward_routed_weight_spec(
             name, shape, dtype, init_value, PACK_ROUTED_WEIGHTS,
@@ -1654,6 +1738,9 @@ if __name__ == "__main__":
     parser.add_argument("--lm-head-tp", type=int, default=LM_HEAD_TP_SIZE, choices=C.SUPPORTED_LM_HEAD_TP_SIZES)
     parser.add_argument("--ep", type=int, default=EP_SIZE, choices=[2, 4, 8])
     parser.add_argument("--dp", type=int, default=C.DP_SIZE, choices=[2, 4, 8])
+    parser.add_argument("--decode-batch", type=int, default=FIXTURE_BATCH, help="requests per rank (1 to 64, 128 or 256)")
+    parser.add_argument("--decode-seq", type=int, choices=(4, 6), default=FIXTURE_SEQUENCE,
+                        help="query rows per request, fixed at compile time")
     parser.add_argument("--experts-per-rank", type=int, default=N_LOCAL_EXPERTS, help="routed experts on each EP rank")
     parser.add_argument(
         "--weight-bank-size", type=int, default=WEIGHT_BANK_SIZE, choices=[1, N_LAYERS],
@@ -1661,8 +1748,10 @@ if __name__ == "__main__":
     )
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(EP_SIZE)))
     parser.add_argument("--balanced-routing", action="store_true")
-    parser.add_argument("--packed-routed-weights", action=argparse.BooleanOptionalAction, default=False, help="pack resident routed FP4 weights before upload")
+    parser.add_argument("--packed-routed-weights", action=argparse.BooleanOptionalAction, default=PACK_ROUTED_WEIGHTS,
+                        help="pack routed FP4 weights before upload (defaults to the saved layout for replay)")
     parser.add_argument("--runtime-dir", default=None)
+    parser.add_argument("--golden-data", help="replay a prepared data directory containing in/")
     add_engram_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--dump-passes", action="store_true")
@@ -1679,7 +1768,10 @@ if __name__ == "__main__":
     devices = [int(device) for device in args.device.split(",") if device]
     if len(devices) != EP_SIZE or len(set(devices)) != EP_SIZE:
         parser.error(f"need exactly {EP_SIZE} distinct devices, got {devices}")
-    if not args.runtime_dir and not _bench_enabled():
+    if args.golden_data and not args.compile_only:
+        _validate_replay_pages(args.golden_data)
+    if not (args.runtime_dir or args.golden_data or _bench_enabled()):
+        _check_replay_boundaries()
         for label, cache_rows in (("C2A", C2A_STORAGE_ROWS), ("C1A", C1A_STORAGE_ROWS)):
             print(f"[FWD] {label} reuse attention and output projection", flush=True)
             inputs, reference, checks = _reuse_validation(cache_rows)
@@ -1691,6 +1783,13 @@ if __name__ == "__main__":
             if not check.passed:
                 raise SystemExit(check.error or 1)
     specs = build_tensor_specs(sparse_zero_routed=True)
+    if args.golden_data:
+        # A compiled runtime describes the device layout. Check the corresponding host layout before packing.
+        for spec in specs:
+            if spec.name in _saved_weights:
+                saved = _saved_weights[spec.name]
+                if saved.dtype != spec.dtype or tuple(saved.shape) != tuple(spec.shape):
+                    parser.error(f"saved {spec.name} must have dtype {spec.dtype} and shape {spec.shape}")
     config = dict(
         backend_type=args.backend_type,
         execution_mode=args.execution_mode,
@@ -1716,6 +1815,7 @@ if __name__ == "__main__":
             golden_fn=None,
             compile_only=args.compile_only,
             runtime_dir=args.runtime_dir,
+            golden_data=args.golden_data,
             window_sources=sources,
             window_memory_source=ENGRAM_STORAGE,
             persistent=True,
@@ -1726,10 +1826,11 @@ if __name__ == "__main__":
         for name in ("x_hc", "pre_mix", "dspark_target_hidden"):
             if not torch.isfinite(result.tensors[name]).all():
                 raise RuntimeError(f"decode backbone output {name} contains non-finite values")
-        # The smoke fixture uses zero HC projection weights, so only bias enters the final pre-mix.
-        expected_pre = torch.sigmoid(_fixture_hc_ffn_base()) + M.hc_eps
-        actual_pre = result.tensors["pre_mix"][:, :FIXTURE_TOKENS]
-        torch.testing.assert_close(actual_pre, expected_pre.expand_as(actual_pre), rtol=1e-5, atol=1e-6)
-        print("[FWD] Validated the final pre-mix and checked backbone outputs for finite values.", flush=True)
+        if args.golden_data is None:
+            # The smoke fixture uses zero HC projection weights, so only bias enters the final pre-mix.
+            expected_pre = torch.sigmoid(_fixture_hc_ffn_base()) + M.hc_eps
+            actual_pre = result.tensors["pre_mix"][:, :FIXTURE_TOKENS]
+            torch.testing.assert_close(actual_pre, expected_pre.expand_as(actual_pre), rtol=1e-5, atol=1e-6)
+        print("[FWD] Checked backbone outputs for finite values.")
     if not result.passed:
         raise SystemExit(result.error or 1)

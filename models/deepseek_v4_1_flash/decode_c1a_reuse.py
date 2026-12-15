@@ -248,7 +248,6 @@ if __name__ == "__main__":
                 torch.equal(actual, expected), "Compressed cache bytes changed",
             ),
             "index_cache": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0),
-            "index_cache_scale": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0),
         },
     )
     if replay_dir is not None:

@@ -20,7 +20,10 @@ import pypto.language.distributed as pld
 import torch
 
 from prefill_cp_allgather import prefill_cp_gather_rows
-from config import CP_SIZE, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, WINDOW_CACHE_BYTES
+from config import (
+    C1A_STORAGE_ROWS, C2A_STORAGE_ROWS, CP_SIZE, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M,
+    INDEX_CACHE_GROUP, WINDOW_CACHE_BYTES,
+)
 from gemm import (
     MX_M_TILE, MX_K_TILE,
     golden_gemm_bf16_via_mxfp8_to_bf16_sequential, golden_mxfp8_linear_grouped_sum,
@@ -2460,6 +2463,116 @@ def decode_qkv_fixture_names(param_names, *, indexed=False, keep_unpacked=False)
     return names if keep_unpacked else names + list(original)
 
 
+def _check_decode_pages(
+    table, requests, tokens, lengths, capacity, page_rows, *, slots=None, positions=None, active=None,
+):
+    """Match the scorer's first page row with every query used for slot conversion."""
+    from utils import validate_cache_write_slots, validate_decode_page_ids
+
+    if table.ndim != 2 or table.shape[0] != tokens or table.dtype != torch.int32:
+        raise ValueError("Decode replay needs one INT32 index_block_table row per query. Regenerate the saved inputs.")
+    if requests.shape != (tokens,) or requests.dtype != torch.int32:
+        raise ValueError("Decode replay needs one INT32 request ID per query")
+    if lengths.shape != (tokens,) or lengths.dtype != torch.int32 or (lengths < 0).any():
+        raise ValueError("Decode replay needs one nonnegative INT32 compressed length per query")
+    page_counts = (lengths.long() + page_rows - 1) // page_rows
+    if (page_counts > table.shape[1]).any():
+        raise ValueError("Decode history exceeds the index page table width")
+    # The scorer uses the first row even for pages that only later queries can read.
+    ids, order = requests.sort()
+    _, groups, counts = ids.unique_consecutive(return_inverse=True, return_counts=True)
+    visible = torch.zeros_like(counts).scatter_reduce_(0, groups, page_counts[order], "amax")
+    # Check one canonical row per request, ignoring columns beyond its longest visible history.
+    first = order[counts.cumsum(0) - counts]
+    used = torch.arange(table.shape[1]) < visible[:, None]
+    pages = table[first]
+    if ((table[order] != pages[groups]) & used[groups]).any():
+        raise ValueError("Decode queries from the same request must agree on visible index pages")
+    validate_decode_page_ids(pages, used, capacity)
+    if slots is None:  # Reindex reads already published keys.
+        return
+    if slots.shape != (tokens,) or slots.dtype != torch.int64 or (slots < -1).any():
+        raise ValueError("Expected one INT64 Decode slot per query or -1 for a suppressed write")
+    # C1A Full supplies the inclusive length instead of a separate position vector.
+    paired = page_rows == C2A_STORAGE_ROWS
+    if not paired and positions is None:
+        positions = lengths - 1
+    if positions is None or positions.shape != (tokens,) or positions.dtype != torch.int32:
+        raise ValueError("Expected one INT32 position per Decode query")
+    writes = torch.where(slots >= 0)[0]
+    if slots[writes].unique().numel() != writes.numel():
+        raise ValueError("Multiple Decode publications target the same cache slot")
+    pos = positions[writes].long()
+    ratio = 2 if paired else 1
+    limit = tokens if active is None else active
+    live = (requests >= 0) & (torch.arange(tokens) < limit)
+    # An incomplete pair still reads the index. A masked row may see less
+    # history, but even a suppressed writer must never read future pairs.
+    if paired and (lengths[live] > (positions[live].long() + 1) // 2).any():
+        raise ValueError("C2A compressed length exceeds the query's causal prefix")
+    if ((writes >= limit) | (pos < 0) | (requests[writes] < 0)
+            | (pos + 1 != lengths[writes].long() * ratio)).any():
+        raise ValueError("Invalid Decode publication on padding, an incomplete pair or a mismatched length")
+    logical = pos // ratio
+    page = table[writes, logical // page_rows].long()
+    if (slots[writes] != page * page_rows + logical % page_rows).any():
+        raise ValueError("Decode publication slot disagrees with its index page or offset")
+    if pages.shape[0] > 1 and writes.numel():
+        # Reconstruct each request's visible page prefixes, including pages it only reads.
+        ends = torch.zeros_like(counts).scatter_reduce_(0, groups, (lengths * live)[order].long(), "amax")
+        group, column = torch.where(used)
+        extent = (ends[group] - column * page_rows).clamp(0, page_rows)
+        bounds = pages[group, column].long() * page_rows + extent
+        validate_cache_write_slots(bounds[extent > 0].numpy(), slots[writes].numpy(), page_rows)
+    if active is not None:
+        # Composed Decode owns every completed row. Repeated positions can
+        # suppress earlier writes, but the final publisher must still run.
+        live = (requests >= 0) & (positions >= 0) & ((positions + 1) % ratio == 0)
+        rows = torch.where(live & (torch.arange(tokens) < active))[0]
+        logical = positions[rows].long() // ratio
+        pages = table[rows, logical // page_rows].long()
+        expected = pages * page_rows + logical % page_rows
+        ordered, order = expected.sort(stable=True)
+        owners = requests[rows[order]]
+        if ((ordered[1:] == ordered[:-1]) & (owners[1:] != owners[:-1])).any():
+            raise ValueError("Distinct Decode requests cannot publish the same cache slot")
+        _, counts = torch.unique_consecutive(ordered, return_counts=True)
+        last = rows[order[counts.cumsum(0) - 1]]
+        if (slots[last] < 0).any():
+            raise ValueError("Missing final Decode publication for a live cache slot")
+
+
+def _check_decode_index_replay(inputs, tokens):
+    """Validate the already mapped standalone Full / Reindex inputs before dispatch."""
+    paired = "token_to_req_indices" in inputs
+    rows = C2A_STORAGE_ROWS if paired else C1A_STORAGE_ROWS
+    cache, compressed = inputs["index_cache"], inputs["compressed_cache"]
+    index_bytes = M.index_head_dim // 2 + M.index_head_dim // INDEX_CACHE_GROUP
+    if cache.ndim != 4 or cache.dtype != torch.uint8 or cache.shape[1:] != (rows, 1, index_bytes):
+        raise ValueError(f"Decode replay needs a packed index cache with {rows} rows per page")
+    if (compressed.ndim != 4 or compressed.dtype != torch.uint8
+            or compressed.shape[1:] != (rows, 1, COMPRESSED_CACHE_BYTES)):
+        raise ValueError("Decode replay needs matching compressed and index cache page layouts")
+    requests = inputs["token_to_req_indices" if paired else "request_ids"]
+    if paired:
+        starts = inputs["query_start_loc"]
+        state = inputs["state_block_table"]
+        if state.ndim != 2 or state.shape[1] != 1 or state.dtype != torch.int32:
+            raise ValueError("Expected one INT32 C2A state block per request")
+        count = state.shape[0]
+        if (starts.dtype != torch.int32 or starts.shape != (count + 1,) or starts[0] != 0
+                or starts[-1] != tokens or (starts[1:] < starts[:-1]).any()):
+            raise ValueError("Invalid C2A query boundaries")
+        owners = torch.searchsorted(starts[1:], torch.arange(tokens, dtype=torch.int32), right=True)
+        if not torch.equal(owners, requests):
+            raise ValueError("C2A query boundaries disagree with the token request IDs")
+    _check_decode_pages(
+        inputs["index_block_table"], requests, tokens, inputs["compressed_lens"],
+        min(cache.shape[0], compressed.shape[0]), rows,
+        slots=inputs.get("compressed_slots"), positions=inputs.get("position_ids"),
+    )
+
+
 def prepare_decode_qkv_specs(specs, args, param_names, golden_fn, *, indexed=False, keep_unpacked=False):
     """Prepare the native dispatch ABI and retain original weights for the golden."""
     from golden import ScalarSpec, TensorSpec
@@ -2470,10 +2583,15 @@ def prepare_decode_qkv_specs(specs, args, param_names, golden_fn, *, indexed=Fal
     reference_weights = {}
     if source is not None:
         specs = []
+        inputs = {}
         for name in param_names:
             if name == "wqkv":
                 continue
             if name == "num_tokens":
+                count = torch.load(source / "in" / "num_tokens.pt", weights_only=True)
+                if (not isinstance(count, torch.Tensor) or count.ndim != 0
+                        or count.dtype != torch.int32 or count.item() != args.tokens):
+                    raise ValueError("Saved INT32 num_tokens must match the standalone Decode token count")
                 specs.append(ScalarSpec(name, torch.int32, args.tokens))
                 continue
             path = source / "in" / f"{name}.pt"
@@ -2484,7 +2602,18 @@ def prepare_decode_qkv_specs(specs, args, param_names, golden_fn, *, indexed=Fal
                     f"Replay bundle lacks required tensor {name!r}. Regenerate it with --save-data at this revision."
                 )
             value = torch.load(path, mmap=True, weights_only=True)
+            if name in (
+                "index_block_table", "index_cache", "compressed_cache", "request_ids", "token_to_req_indices",
+                "compressed_slots", "position_ids", "compressed_lens", "query_start_loc", "state_block_table",
+            ):
+                inputs[name] = value
+            if name == "pool_block_ids" and (
+                value.dtype != torch.int32 or value.shape != (args.tokens, M.candidate_topk_blocks)
+            ):
+                raise ValueError("Decode replay requires a fixed-width int32 candidate pool. Regenerate the saved inputs.")
             specs.append(TensorSpec(name, list(value.shape), value.dtype))
+        if "index_block_table" in inputs:
+            _check_decode_index_replay(inputs, args.tokens)
     elif not args.compile_only:
         reference_weights = {
             spec.name: spec.create_tensor() for spec in specs if spec.name in weight_names
