@@ -1336,6 +1336,43 @@ def golden_context_kv(values):
 
 
 @pl.jit(auto_scope=False)
+def _validate_context_quant(
+    source: pl.Tensor[[QUANT_M_TILE - 1, MAIN_IN], pl.BF16],
+    payload: pl.Out[pl.Tensor[[QUANT_M_TILE, MAIN_IN], pl.FP8E4M3FN]],
+    scales: pl.Out[pl.Tensor[[QUANT_M_TILE // 16, 16 * (MAIN_IN // MX_GROUP)], pl.FP8E8M0]],
+):
+    tasks = MAIN_IN // QUANT_K_TILE
+    workers = pl.min(pl.min(tasks, 64), pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="dspark_quant"):
+        _quantize_context(source, payload, scales, QUANT_M_TILE - 1, tasks, pl.tile.get_block_idx())
+    return payload, scales
+
+
+def _build_context_quant_specs():
+    from golden import TensorSpec
+
+    # Vary adjacent lanes, paired rows and 32-column groups independently.
+    rows = torch.arange(QUANT_M_TILE - 1)[:, None]
+    cols = torch.arange(MAIN_IN)[None, :]
+    exponent = (rows + cols // MX_GROUP) % 9 - 4
+    source = (torch.exp2(exponent.float()) * ((cols % 9 - 4) / 4)).bfloat16()
+    return [
+        TensorSpec("source", list(source.shape), torch.bfloat16, init_value=source),
+        TensorSpec("payload", [QUANT_M_TILE, MAIN_IN], torch.float8_e4m3fn),
+        TensorSpec("scales", [QUANT_M_TILE // 16, 16 * (MAIN_IN // MX_GROUP)], torch.float8_e8m0fnu, init_value=1),
+    ]
+
+
+def _golden_context_quant(values):
+    from quant import pack_mx_a_scale, quantize_mxfp8_upward_reference
+
+    source = torch.nn.functional.pad(values["source"], (0, 0, 0, 1))
+    payload, codes = quantize_mxfp8_upward_reference(source)
+    values["payload"].copy_(payload)
+    values["scales"].view(torch.uint8).copy_(pack_mx_a_scale(codes).reshape_as(values["scales"]))
+
+
+@pl.jit(auto_scope=False)
 def _validate_draft_metadata(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
@@ -1491,6 +1528,19 @@ if __name__ == "__main__":
         raise SystemExit(1)
 
     if args.runtime_dir is None:
+        quant_result = run(
+            a5_default_runtime="host_build_graph",
+            fn=_validate_context_quant,
+            specs=_build_context_quant_specs(),
+            golden_fn=_golden_context_quant,
+            config=dict(backend_type=args.platform, execution_mode=False, device_id=devices[0]),
+            compile_only=args.compile_only,
+            rtol=0,
+            atol=0,
+        )
+        if not quant_result.passed:
+            raise SystemExit(quant_result.error or 1)
+
         metadata_result = run(
             a5_default_runtime="host_build_graph",
             fn=_validate_draft_metadata,
