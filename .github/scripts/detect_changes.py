@@ -31,14 +31,8 @@ Runnable entries have a script guard and a platform CLI or a validation entry
 that delegates argument parsing. Golden-only helpers and checkpoint-specific drivers are excluded.
 Simulator selection additionally excludes ``# ci: no-sim`` entries.
 
-Imports resolve two ways. A bare module name (``from qkv_proj_rope import ...``)
-resolves against the importer's own directory, so that part of the graph is
-keyed by file basename. A repository-rooted name
-(``from models.deepseek_v4_1_flash.config import ...``, or
-``from models.deepseek_v4_1_flash import config``) resolves against the
-repository root. Both spellings are in use, and a directory written entirely in
-the rooted spelling has no sibling-name edges at all, so ignoring it would
-silently select nothing for every leaf change there.
+Resolve sibling, package-relative and repository-rooted imports without
+executing model code. Changed paths include both sides of a rename.
 
 The selected, deduplicated, sorted file list is printed space-separated on a
 single line to stdout.
@@ -48,6 +42,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from importlib.util import resolve_name
 import json
 import os
 import re
@@ -96,6 +91,7 @@ NON_RUNTIME_FILES = {
     "mkdocs.yml",
     ".github/ISSUE_TEMPLATE/bug_report.yml",
     ".github/workflows/docs.yml",
+    "tests/lint/test_device_ci.py",
     "tests/lint/check_docs_nav.py",
     "tests/lint/check_english_only.py",
     "tests/lint/check_public_docs.py",
@@ -114,11 +110,7 @@ def _iter_source_files():
 
 
 def _read(path):
-    try:
-        with open(path, encoding="utf-8") as fh:
-            return fh.read()
-    except OSError:
-        return ""
+    return Path(path).read_text(encoding="utf-8")
 
 
 def _root_names():
@@ -138,41 +130,23 @@ def _root_names():
     return names
 
 
-def _candidates(dotted):
-    """Resolution candidates for one imported dotted name.
-
-    ``("sibling", head)`` is the importer-directory lookup. ``("rooted", path)``
-    is the repository-root lookup, emitted only under a source root so that
-    third-party imports cost nothing.
-    """
-    head = dotted.partition(".")[0]
-    found = {("sibling", head)}
-    if head in SOURCE_ROOTS:
-        found.add(("rooted", os.path.join(*dotted.split(".")) + ".py"))
-    return found
-
-
-def _imported_names(path):
-    """Resolution candidates for every module ``path`` imports.
-
-    ``from pkg import name`` may name a submodule or an attribute of ``pkg``,
-    so both readings are offered and the caller keeps whichever resolves to a
-    real file.
-    """
-    try:
-        tree = ast.parse(_read(path))
-    except SyntaxError:
-        return set()
-    found = set()
+def _imports(tree, package):
+    """A from-import may reference the module itself or one of its submodules."""
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                found |= _candidates(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            found |= _candidates(node.module)
-            for alias in node.names:
-                found |= _candidates(f"{node.module}.{alias.name}")
-    return found
+            yield from (alias.name for alias in node.names if alias.name != "*")
+        elif isinstance(node, ast.ImportFrom):
+            module = resolve_name("." * node.level + (node.module or ""), package)
+            yield module
+            yield from (f"{module}.{alias.name}" for alias in node.names if alias.name != "*")
+        elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+              and node.func.attr == "import_module" and node.args):
+            name = node.args[0]
+            if isinstance(name, ast.Constant) and isinstance(name.value, str):
+                yield resolve_name(name.value, package)
+            else:
+                # A computed module name can select any sibling in the model.
+                yield package + ".*"
 
 
 def has_platform_cli(path):
@@ -198,31 +172,33 @@ def _has_main(path):
     ))
 
 
-def build_reverse_graph():
-    """Map each source file -> set of files that import it.
-
-    A bare import of ``foo`` from a file in ``dir`` resolves to ``dir/foo.py``;
-    a rooted import of ``models.pkg.foo`` resolves to ``models/pkg/foo.py`` from
-    anywhere in the tree.
-    """
-    files = list(_iter_source_files())
-    # (dir, basename-without-.py) -> file path, for resolving sibling imports.
-    module_of = {
-        (os.path.dirname(f), os.path.splitext(os.path.basename(f))[0]): f
-        for f in files
-    }
-    rooted = set(files)
+def build_reverse_graph(changed=()):
+    """Keep deleted paths resolvable for importers that still reference them."""
+    files = set(_iter_source_files())
+    targets = files.union(changed)
     shadowed = _root_names()
     reverse = defaultdict(set)
-    for f in files:
-        d = os.path.dirname(f)
-        for kind, name in _imported_names(f):
-            if kind == "sibling":
-                target = None if name in shadowed else module_of.get((d, name))
-            else:
-                target = name
-            if target in rooted and target != f:
-                reverse[target].add(f)
+    for path in files:
+        directory = os.path.dirname(path)
+        package = directory.replace("/", ".")
+        tree = ast.parse(_read(path), filename=path)
+        for name in set(_imports(tree, package)):
+            if name == package + ".*":
+                for target in targets:
+                    if target.startswith(directory + "/") and target != path:
+                        reverse[target].add(path)
+                continue
+            head = name.partition(".")[0]
+            if head not in SOURCE_ROOTS:
+                if head in shadowed:
+                    continue
+                name = f"{package}.{name}"
+            module = name.replace(".", "/")
+            while module:
+                for target in (module + ".py", module + "/__init__.py"):
+                    if target in targets and target != path:
+                        reverse[target].add(path)
+                module = os.path.dirname(module)
     return reverse
 
 
@@ -254,9 +230,8 @@ def select_runnable(changed, platform="a2a3"):
     """Select affected entries, then filter by directory platform ownership."""
     changed = [path for path in changed if path]
     seeds = [path for path in changed if path.startswith(SOURCE_PREFIXES)
-             and path.endswith(".py") and not path.endswith("_draft.py")
-             and os.path.isfile(path)]
-    selected = closure(seeds, build_reverse_graph())
+             and path.endswith(".py") and not path.endswith("_draft.py")]
+    selected = closure(seeds, build_reverse_graph(seeds)) if seeds else set()
     for path in changed:
         if path.startswith(SOURCE_PREFIXES) and path.endswith("/conftest.py"):
             selected.update(f for f in _iter_source_files()

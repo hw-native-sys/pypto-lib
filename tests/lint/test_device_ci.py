@@ -70,3 +70,23 @@ def test_disconnected_client(tmp_path, monkeypatch, pending):
             pytest.fail("Reused an unconfirmed reservation")
     else:
         assert not list(tmp_path.glob("*.lease"))
+
+
+def test_import_closure(tmp_path, monkeypatch):
+    import detect_changes as detect
+
+    monkeypatch.chdir(tmp_path)
+    package = Path("models/deepseek_v4_1_flash")
+    (package / "sub").mkdir(parents=True)
+    (package / "sub/helper.py").write_text("from .. import config\n")
+    (package / "config.py").write_text("from .sub import helper\n")
+    (package / "sub/__init__.py").touch()
+    entry = package / "main.py"
+    entry.write_text("from .sub.helper import value\ndef validate(): pass\n"
+                     "if __name__ == '__main__': validate()\n")
+    (package / "skip_draft.py").write_text(entry.read_text())
+    assert detect.select_a5([str(package / "config.py")]) == [str(entry)]
+    assert detect.select_a5([str(package / "sub/__init__.py")]) == [str(entry)]
+    (package / "config.py").unlink()
+    assert detect.select_a5([str(package / "config.py")]) == [str(entry)]
+    assert detect.select_runnable([str(entry)], "a2a3") == []
