@@ -54,6 +54,7 @@ if __name__ == "__main__" and not os.environ.get("V41_EVAL_LOG_FILE") and not {"
 
 import torch
 
+from scripts.v41_dspark_eval.token_check import TokenCheck, select_accuracy
 from scripts.v41_dspark_eval.data_io import (
     BLOCK_SIZE,
     DECODE_SEQ,
@@ -291,6 +292,7 @@ def default_config_template(
             "lm_head_tp": 8,
             "engram_mode": DEFAULT_ENGRAM_MODE,
             "max_steps": 16,
+            "mode": "strict",
             "conf_atol": 1e-4,
         },
         "perf": {
@@ -728,6 +730,7 @@ def run_accuracy_eval(
     packed_routed_weights: bool = True,
     max_steps: int | None = None,
     conf_atol: float = 1e-4,
+    accuracy_mode: str = "strict",
     emit_report: bool = True,
     command_line: str | None = None,
 ) -> dict[str, Any]:
@@ -738,6 +741,8 @@ def run_accuracy_eval(
 
     if max_steps is not None and (type(max_steps) is not int or max_steps <= 0):
         raise ValueError("max_steps must be a positive integer")
+    if accuracy_mode not in ("strict", "token"):
+        raise ValueError(f"Unknown accuracy mode {accuracy_mode}")
     if not 0 <= conf_atol < float("inf"):
         raise ValueError("conf_atol must be finite and nonnegative")
     t0 = time.perf_counter()
@@ -789,6 +794,8 @@ def run_accuracy_eval(
     reqs_per_rank = int(geom["requests_per_rank"])
     if not 1 <= reqs_per_rank <= serving_batch:
         raise ValueError("Snapshot requests per rank must fit the serving batch and be positive")
+    tokens = TokenCheck(reqs_per_rank, load_json(mdir / "config.json").get("eos_token_id"))
+
 
     cfg = EvalCaseConfig(
         ep_mode=8,
@@ -828,6 +835,7 @@ def run_accuracy_eval(
         t("模型配置", "Model"): f"EPLB {_report_switch(False)}  ·  LM-head TP{resolved_tp}  ·  Engram {resolved_engram}",
         t("输入长度", "Input"): f"{geom['prompt_tokens']:,} tokens",
         t("每卡请求", "Requests/card"): reqs_per_rank,
+        t("精度判据", "Accuracy mode"): accuracy_mode,
         t("校验步数", "Steps"): f"{steps_to_run}  ·  conf_atol={conf_atol:.1e}",
         t("状态覆盖", "State checks"): (t("活跃槽位与 MTP 行", "Live slots and MTP rows") if check_state
                                        else t("旧快照未记录逐步状态", "Unavailable in legacy trace")),
@@ -895,6 +903,8 @@ def run_accuracy_eval(
 
             if (ref_counts < 1).any() or (ref_counts > ref_widths).any() or (ref_widths > DECODE_SEQ).any():
                 raise ValueError(f"Reference step {step_idx} has invalid acceptance counts or widths")
+            tokens.append(tokens.actual, act_ids, act_counts)
+            tokens.append(tokens.reference, ref_ids, ref_counts)
             widths_ok = _tensor_exact(act_widths, ref_widths)
             counts_ok = _tensor_exact(act_counts, ref_counts)
             ids_ok = _tensor_exact(act_ids, ref_ids)
@@ -919,6 +929,7 @@ def run_accuracy_eval(
             state_conf_error = 0.0
             if check_state:
                 state = active_decode_state(session.read_device_buffer, inp["slot_ids"], reqs_per_rank)
+                tokens.compare_drafts(rec["post_state"], ref_committed, state, act_committed)
                 for name, actual in state.items():
                     expected = rec["post_state"][name]
                     if name == "mtp_confidence_pool":
@@ -973,12 +984,13 @@ def run_accuracy_eval(
                           t("容差内通过", "TOLERATED") if step_ok else t("失败", "FAIL"))
             LOG.progress(
                 "ACCURACY", step_idx + 1, steps_to_run,
-                f"{status_str}  ·  " + t("平均接受数 ", "Accepted ") + f"{step_entry['mean_accepted_tokens']:.3f}"
+                t("严格检查 ", "Strict check ") + f"{status_str}  ·  " + t("平均接受数 ", "Accepted ") + f"{step_entry['mean_accepted_tokens']:.3f}"
                 + t("  ·  置信度误差 ", "  ·  Confidence error ") + f"{conf_m['max_abs_err']:.2e}",
                 elapsed_sec=time.perf_counter() - t_steps, extra=f"{step_ms:.2f} ms",
             )
             if not step_ok:
-                LOG.info("ERROR", t(f"第 {step_idx + 1} 步未通过", f"Step {step_idx + 1} failed")
+                LOG.info("ERROR" if accuracy_mode == "strict" else "WARNING",
+                         t(f"第 {step_idx + 1} 步严格检查未通过", f"Step {step_idx + 1} failed strict checks")
                          + f"  ids={ids_ok}  draft={draft_ok}  counts={counts_ok}  state={state_mismatches}")
 
         if answer and all_passed:
@@ -992,6 +1004,8 @@ def run_accuracy_eval(
 
     report_data = {
         "passed": all_passed,
+        "token_check": tokens.result(),
+        "mtp_draft_topk": tokens.draft_result(),
         "snapshot_dir": str(snap_dir),
         "artifact_dir": str(resolved_art),
         "prompt_tokens": int(geom["prompt_tokens"]),
@@ -1020,6 +1034,7 @@ def run_accuracy_eval(
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
 
+    report_data = select_accuracy(report_data, accuracy_mode)
     if sample:
         report_data["generation_sample"] = sample
     elif not context:
@@ -1030,8 +1045,10 @@ def run_accuracy_eval(
     save_json(out_dir / "accuracy_result.json", report_data)
     save_json(out_dir / "accuracy_report.json", report_data)
     LOG.detail("REPORT", t("精度记录已保存  ", "Accuracy result saved  ") + str(out_dir / "accuracy_result.json"))
-    LOG.info("RESULT" if all_passed else "ERROR",
+    LOG.info("RESULT" if report_data["passed"] else "ERROR",
              _accuracy_line(report_data) + "  ·  " + fmt_duration(report_data["elapsed_sec"]))
+    if draft := report_data.get("mtp_draft_topk"):
+        LOG.info("WARNING" if draft["warning"] else "ACCURACY", _draft_line(draft))
     if emit_report:
         prov = report_data["environment"]
         report_paths = generate_timestamped_report(
@@ -1052,6 +1069,43 @@ def _test_accuracy() -> None:
     from scripts.v41_dspark_eval.serving_dump import (
         DEFAULT_SAMPLE_QUESTION, _sample_prompt, active_decode_state, load_reference_trace, sample_line,
     )
+
+    # Different step sizes, ignored padding, matching EOS, short prefixes and the 64-ID boundary.
+    def append(check, streams, ids):
+        row = torch.tensor([*ids, *([-1] * (DECODE_SEQ - len(ids)))]).repeat(WORLD_SIZE, 1, 1)
+        check.append(streams, row, torch.full((WORLD_SIZE, 1), len(ids)))
+
+    check = TokenCheck(1, [1, 99])
+    append(check, check.actual, [2])
+    append(check, check.actual, [3, 4])
+    append(check, check.reference, [2, 3, 4])
+    assert not check.result()["passed"]
+    append(check, check.actual, [1, 8])
+    append(check, check.reference, [1, 9])
+    assert check.result()["passed"] and check.result()["matched_tokens"] == WORLD_SIZE * 4
+    check.actual[0][-1] = 99
+    assert check.result()["requests"][0]["first_mismatch"] == 4
+    check = TokenCheck(1, 1)
+    for streams in (check.actual, check.reference):
+        append(check, streams, [2])
+    state = {
+        "mtp_logprobs_pool": torch.arange(12.0).repeat(WORLD_SIZE, 1, 3, 1),
+        "mtp_logprobs_index_pool": torch.arange(12).repeat(WORLD_SIZE, 1, 3, 1),
+        "mtp_token_ids_pool": torch.full((WORLD_SIZE, 1, 3), 11),
+    }
+    published = torch.ones(WORLD_SIZE, 1)
+    actual = {k: v.clone() for k, v in state.items()}
+    actual["mtp_logprobs_index_pool"][..., -2:] += 100
+    actual["mtp_token_ids_pool"][..., 0] = 111
+    check.compare_drafts(state, published, actual, published)
+    assert check.draft_result() == {"k": 10, "rows": WORLD_SIZE, "overlap": 0.8, "warning": True}
+    for streams, extra in ((check.actual, 6), (check.reference, 7)):
+        for _ in range(15):
+            append(check, streams, [3, 4, 5, 6])
+        append(check, streams, [3, 4, 5, extra])
+    assert check.result()["passed"] and check.result()["matched_tokens"] == WORLD_SIZE * 64
+    check.actual[3][63] += 1
+    assert not check.result()["passed"] and check.result()["requests"][3]["first_mismatch"] == 64
 
     geometry = dict.fromkeys((
         "window_pages_per_source", "c2a_pages_per_source", "c1a_pages_per_source", "state_slots_per_source",
@@ -1075,6 +1129,7 @@ def _test_accuracy() -> None:
     outputs = {name: torch.ones(WORLD_SIZE, 2, dtype=torch.int32) for name in (
         "active_widths", "accepted_counts", "accepted_ids", "last_sampled", "draft_ids", "committed",
     )}
+    outputs["accepted_ids"] = torch.ones(WORLD_SIZE, 2, DECODE_SEQ, dtype=torch.int32)
     outputs["confidences"] = torch.ones(WORLD_SIZE, 2, DSPARK_SPEC_TOKENS)
     device = {
         "target_hidden_padded": torch.ones(WORLD_SIZE, 8, 4),
@@ -1098,6 +1153,7 @@ def _test_accuracy() -> None:
         "StandaloneDSparkSession": Mock(return_value=nullcontext(session)),
     }):
         root = Path(tmp)
+        save_json(root / "config.json", {"eos_token_id": 1})
         trace = root / "reference_trace.pt"
         (root / "pools").mkdir()
         for name in CACHE_POOL_NAMES:
@@ -1107,6 +1163,7 @@ def _test_accuracy() -> None:
         save_json(root / "manifest.json", manifest)
 
         def evaluate(**options):
+            options.setdefault("model_dir", root)
             return run_accuracy_eval(snapshot_dir=root, output_dir=root, emit_report=False, **options)
 
         for invalid in ({"steps": [], "verify_steps": 0}, {"steps": [step], "verify_steps": 1}):
@@ -1138,6 +1195,33 @@ def _test_accuracy() -> None:
         tolerated = evaluate()
         assert tolerated["passed"] and tolerated["exact_match_steps"] == 0
         assert not evaluate(conf_atol=0)["passed"]
+        relaxed = evaluate(conf_atol=0, accuracy_mode="token")
+        assert relaxed["passed"] and not relaxed["strict_passed"] and relaxed["passed_steps"] == 0
+        assert not select_accuracy(relaxed, "strict")["passed"]
+        assert relaxed["token_check"]["matched_tokens"] == WORLD_SIZE
+        outputs["accepted_ids"][7, 0, 0] = 2
+        failed = evaluate(accuracy_mode="token")
+        assert not failed["passed"] and failed["token_check"]["passed_requests"] == 7
+        assert failed["token_check"]["requests"][7]["first_mismatch"] == 1
+        outputs["accepted_ids"][7, 0, 0] = 1
+        # Legacy summaries require complete, ordered ID and count equality evidence.
+        from unittest import TestCase
+
+        legacy = {k: v for k, v in tolerated.items() if k not in ("token_check", "accuracy_mode", "strict_passed")}
+        legacy.update(checkpoint_identity=checkpoint_identity(root), model_source_identity="test-source")
+        manifest.update(engram_hash_identity="test-hash", dump_config={
+            "checkpoint_identity": legacy["checkpoint_identity"], "model_source_identity": "test-source",
+        })
+        save_json(root / "manifest.json", manifest)
+        torch.save({"snapshot_id": "test", "engram_hash_identity": "test-hash", "steps": [step], "verify_steps": 1}, trace)
+        assert select_accuracy(legacy, "token", root, root)["token_check"]["passed"]
+        for field in ("accepted_counts_exact", "accepted_ids_exact"):
+            missing = dict(legacy, steps=[dict(legacy["steps"][0], **{field: False})])
+            with TestCase().assertRaisesRegex(ValueError, "Insufficient token"):
+                select_accuracy(missing, "token", root, root)
+        with TestCase().assertRaisesRegex(ValueError, "snapshot_id"):
+            select_accuracy(dict(legacy, snapshot_id="other"), "token", root, root)
+        del manifest["engram_hash_identity"], manifest["dump_config"]
         del manifest["snapshot_id"], step["post_state"]
         save_json(root / "manifest.json", manifest)
         torch.save({"steps": [step], "verify_steps": 1}, trace)
@@ -1149,7 +1233,6 @@ def _test_accuracy() -> None:
         labels = ["<unk>", "<end>", "The", "cache", "avoids", "repeating", "earlier", "work."]
         vocab = {word: index for index, word in enumerate(labels)}
         Tokenizer(models.WordLevel(vocab)).save(str(root / "tokenizer.json"))
-        save_json(root / "config.json", {"eos_token_id": 1})
         assert not sample_line("unsafe\x1b[31m") and not sample_line("unsafe\u202etext")
         assert not _readable_continuation("l-wer__q Text_ xyz_r, BN B GC, DEF K")
         assert _readable_continuation("缓存可以避免对已有内容重复计算。")
@@ -1723,6 +1806,7 @@ def run_single_batch_perf(
     if LOG.verbose:
         _show_rounds(result, include_medians=False)
     LOG.info("SUMMARY", _perf_line(result))
+    _show_device_row(result)
     return result
 
 
@@ -1751,6 +1835,19 @@ def _legacy_notice() -> str:
     )
 
 
+def _token_line(check: dict) -> str:
+    requests = f"{check['passed_requests']}/{check['total_requests']}"
+    tokens = f"{check['matched_tokens']}/{check['required_tokens']}"
+    return LOG.text(f"转测精度  ·  {requests} 条请求一致，{tokens} 个输出 token 一致",
+                    f"Token agreement  ·  {requests} requests, {tokens} matching output tokens")
+
+
+def _draft_line(row: dict) -> str:
+    k, count, overlap = row["k"], row["rows"], row["overlap"]
+    return LOG.text(f"MTP 草稿 Top-{k} 集合重合率 {overlap:.2%}，可比位置 {count} 个（仅诊断）",
+                    f"MTP draft Top-{k} overlap {overlap:.2%} over {count} comparable positions (diagnostic only)")
+
+
 def _accuracy_line(result: dict[str, Any]) -> str:
     t = LOG.text
     verdict = t("精度通过", "Accuracy passed") if result["passed"] else t("精度失败", "Accuracy failed")
@@ -1766,6 +1863,9 @@ def _accuracy_line(result: dict[str, Any]) -> str:
                    f"{result.get('exact_match_steps', '—')}/{n} passed legacy checks")
     scope = (t("含循环状态与 MTP", "Includes recurrent state and MTP") if result.get("post_state_checked")
              else t("旧快照未核验逐步状态", "Legacy trace without post-step state checks"))
+    if result.get("token_check"):
+        return (f"{verdict} ({result['accuracy_mode']})  ·  " + _token_line(result["token_check"])
+                + t("  ·  严格检查 ", "  ·  Strict checks ") + counts)
     return f"{verdict}  ·  {counts}  ·  {scope}"
 
 
@@ -1833,6 +1933,7 @@ def _report_perf_row(record: dict[str, Any]) -> dict[str, Any]:
         if row.get(key) is None and total is not None:
             # Older runs may store only aggregate throughput. Equivalent EP still uses eight cards.
             row[key] = round(total / WORLD_SIZE, 2)
+    row.update(_device_metrics(row))
     return row
 
 
@@ -1863,6 +1964,45 @@ def _wall_times(row: dict[str, Any]) -> dict[str, float | None]:
     }
 
 
+def _device_metrics(row: dict) -> dict[str, float]:
+    """Use only complete Device wall timings and round after all conversions."""
+    from math import isfinite
+
+    wall = _wall_times(row)["device_wall_median_ms"]
+    rate, batch = row.get("measured_accept_rate"), row.get("per_rank_batch")
+    if wall is None or not rate or not isfinite(rate) or rate <= 0 or not batch:
+        return {}
+    tpot = wall / rate
+    user = 1000 / tpot
+    card = user * batch
+    return {
+        "device_wall_median_ms": wall,
+        "device_tpot_ms": round(tpot, 4), "device_tok_s_user": round(user, 2),
+        "device_tok_s_card": round(card, 2), "device_tok_s_8cards": round(card * WORLD_SIZE, 2),
+    }
+
+
+def _device_row(row: dict) -> list:
+    metrics = _device_metrics(row)
+    return [
+        _ep_label(row), row.get("per_rank_batch"), row.get("measured_accept_rate"),
+        _report_num(_wall_times(row)["device_wall_median_ms"], ".4f"),
+        _report_num(metrics.get("device_tpot_ms"), ".4f"),
+        *(_report_num(metrics.get(key), ",.2f") for key in (
+            "device_tok_s_user", "device_tok_s_card", "device_tok_s_8cards",
+        )),
+    ]
+
+
+def _show_device_row(row: dict) -> None:
+    ep, batch, rate, wall, tpot, user, card, total = _device_row(row)
+    if wall == "—":
+        return
+    LOG.info("SUMMARY", LOG.text("转测性能", "Device performance") + f"  ·  {ep} B{batch}  ·  "
+             + LOG.text("接受数 ", "Accepted ") + f"{rate}  ·  Device wall {wall} ms  ·  TPOT {tpot} ms/token  ·  "
+             + LOG.text("单用户 / 单卡 / 八卡 ", "User / card / 8 cards ") + f"{user} / {card} / {total} tok/s")
+
+
 def _wall_line(row: dict[str, Any]) -> str:
     return "  ·  ".join(
         f"{name} {_report_num(value, '.4f')} ms"
@@ -1890,7 +2030,8 @@ def _show_saved_results(accuracy: dict | None, perf: list, comparison: list) -> 
             label = t("未通过", "Failed")
             if step.get("passed"):
                 label = t("逐位一致", "Exact") if step.get("exact") else t("通过", "Passed")
-            LOG.detail("ACCURACY", f"[{i + 1:02d}/{n}] {label}  ·  " + t("平均接受数 ", "Mean accepted ")
+            LOG.detail("ACCURACY", t("严格检查 ", "Strict check ") + f"[{i + 1:02d}/{n}] {label}  ·  "
+                       + t("平均接受数 ", "Mean accepted ")
                        + _report_num(step.get("mean_accepted_tokens"), ".3f") + t("  ·  置信度误差 ", "  ·  Confidence error ")
                        + _report_num(step.get("confidences_max_abs_err"), ".2e"))
         LOG.detail("RESULT" if accuracy["passed"] else "ERROR", _accuracy_line(accuracy))
@@ -1970,6 +2111,8 @@ def show_summary(payload: dict[str, Any]) -> None:
         LOG.info("WARNING", _legacy_notice())
     if acc:
         LOG.info("RESULT" if acc["passed"] else "ERROR", _accuracy_line(acc))
+        if draft := acc.get("mtp_draft_topk"):
+            LOG.info("WARNING" if draft["warning"] else "ACCURACY", _draft_line(draft))
         LOG.info("ACCURACY", f"{_routing_label(acc)}  ·  EPLB {_report_switch(acc.get('eplb'))}"
                  + t("  ·  自然接受", "  ·  Natural acceptance"))
         if hidden := (acc.get("step0_hidden_metrics") or {}).get("target_hidden_padded"):
@@ -1985,6 +2128,8 @@ def show_summary(payload: dict[str, Any]) -> None:
                  + f"{first.get('context_tokens', '—')} tokens  ·  "
                  + t("预热 / 测量 ", "Warmup / measured ") + f"{first.get('warmup', '—')} / {first.get('rounds', '—')}")
         _terminal_performance(rows)
+        for row in rows:
+            _show_device_row(row)
     for row in perf.get("skipped", []):
         LOG.info("HBM", _hbm_skip_line(row))
     for row in (perf.get("comparison") or {}).get("skipped", []):
@@ -2341,6 +2486,33 @@ def _report_accuracy(lines: list[str], acc: dict[str, Any]) -> None:
         [t("快照标识", "Snapshot ID"), acc.get("snapshot_id")],
         [t("验证耗时", "Verification time"), fmt_duration(acc["elapsed_sec"]) if acc.get("elapsed_sec") is not None else None],
     ])
+    if check := acc.get("token_check"):
+        limit = check["limit"]
+        lines.extend([t("### 转测精度", "### Token agreement"), "", _token_line(check), "",
+                      t(f"各请求分别按顺序比较快照后前 {limit} 个有效输出 token ID，忽略填充和每步接受长度差异。"
+                        "提前结束时，双方须在同一位置输出相同的 EOS（计入比较）。未到 EOS 且长度不足时无法通过。",
+                        f"Compare the first {limit} accepted output IDs per request after capture, ignoring padding "
+                        "and step boundaries. Early EOS must match at the same position and counts as a token. "
+                        "A shorter prefix without EOS fails."), ""])
+        if check["source"] == "verified_step_equalities":
+            lines.extend([t("本表根据原始记录中每步接受数和接受 ID 完全一致的证据，结合同一快照的参考轨迹离线核算。未重新执行推理。",
+                            "Derived offline from the matching reference trace and exact count and ID checks at every "
+                            "measured step. No inference was rerun."), ""])
+        _report_table(lines, t("卡号|卡内请求|实测长度|参考长度|一致数 / 应核数|首次差异位置（从 1 开始）|通过",
+                               "Rank|Request|Actual length|Reference length|Matched / required|First mismatch (1-based)|Passed"),
+                      [[r["rank"], r["request"], r["actual_tokens"], r["reference_tokens"],
+                        f"{r['matched_tokens']} / {r['required_tokens']}", r["first_mismatch"], r["passed"]]
+                       for r in check["requests"]], 0)
+        if draft := acc.get("mtp_draft_topk"):
+            lines.extend([t("### 草稿诊断", "### Draft diagnostic"), "", _draft_line(draft), "",
+                          t("仅比较核验窗口内输出历史和此前草稿相同的已发布候选，按分数选取，忽略顺序。"
+                            "该指标来自 MTP 草稿，低于 90% 提示排查，不影响判定。",
+                            "Rank published MTP candidates by score and compare sets only for matching output and "
+                            "prior draft prefixes within the window. Overlap below 90% is a warning only."), ""])
+        lines.extend([t("### 逐步严格检查", "### Strict step checks"), ""])
+        if acc["accuracy_mode"] == "token":
+            lines.extend([t("本次只按输出 token 判定。以下逐步检查用于定位差异。",
+                            "Only token agreement determines the verdict. Step checks are diagnostic."), ""])
     if "passed_steps" in acc:
         if acc.get("post_state_checked"):
             lines.append(t(
@@ -2475,6 +2647,16 @@ def _report_performance(lines: list[str], perf: dict[str, Any]) -> None:
             "GB 8 每卡启用 1 个请求，编译容量为 2，第二个槽位停用。",
             "GB 8 uses one active request per card and leaves the second compiled slot inactive.",
         ), ""])
+    if any(_device_metrics(row) for row in primary):
+        lines.extend([t("### 转测性能（Device wall）", "### Device performance (Device wall)"), "",
+                      t("本表用 Device wall 除以实测接受数得到 TPOT，按未舍入的 TPOT 换算单用户速度、单卡与八卡吞吐。"
+                        "下方详细表沿用原始计时源。",
+                        "This table divides Device wall by measured acceptance and uses unrounded TPOT for all "
+                        "throughputs. The detailed table below retains the original timing source."), ""])
+        _report_table(lines, t(
+            "EP|每卡 B|平均接受长度|Device wall (ms)|TPOT (ms/token)|单用户 (tok/s)|单卡 (tok/s)|八卡 (tok/s)",
+            "EP|B/card|Accepted|Device wall (ms)|TPOT (ms/token)|User (tok/s)|Card (tok/s)|8 cards (tok/s)",
+        ), [_device_row(row) for row in primary], 1)
     lines.extend([t("### 单步时延、TPOT 与吞吐", "### Step latency, TPOT and throughput"), ""])
     host_only = any(r.get("timing_source") == "host_wall_ms" for r in primary)
     if host_only:
@@ -2661,6 +2843,8 @@ def _report_markdown(payload: dict[str, Any]) -> str:
             passed = acc.get("passed_steps", acc.get("exact_match_steps", "—"))
             lines.append(t(f"- 缩表回放中 {passed}/{n} 步符合原始判据。",
                            f"- {passed}/{n} reduced-table replay steps met the original criteria."))
+        elif acc.get("token_check"):
+            lines.append("- **" + _accuracy_line(acc) + "**")
         elif "passed_steps" in acc:
             passed, exact = acc["passed_steps"], acc.get("exact_match_steps", "—")
             lines.append(t(f"- **精度{verdict}**。共验证 {n} 步，{passed} 步通过，{exact} 步逐位一致。",
@@ -2861,6 +3045,7 @@ def generate_timestamped_report(
             "context_tokens", "accept_control", "target_accept_rate", "planned_accept_rate", "measured_accept_rate",
             "timing_source", "fastest_rank_median_ms", "slowest_rank_median_ms",
             "collective_step_median_ms", "aicore_wall_median_ms", "device_wall_median_ms",
+            "device_tpot_ms", "device_tok_s_user", "device_tok_s_card", "device_tok_s_8cards",
             "host_launch_skew_median_ms",
             "tpot_fastest_ms", "tpot_slowest_ms",
             "per_card_tok_per_s_slowest", "per_card_tok_per_s_fastest",
@@ -3361,6 +3546,9 @@ l3_sample_decode._pypto_distributed_entry = True
         measured = mock_perf[0]
         device_times = measured["strace"]["device_wall_per_rank_median_ms"]
         check.assertEqual(tuple(_wall_times(measured).values()), (20.5, max(device_times.values())))
+        device = _device_metrics(measured)
+        assert device["device_tpot_ms"] == round(20.67 / 3.5, 4)
+        assert device["device_tok_s_8cards"] == round(3500 * measured["per_rank_batch"] * WORLD_SIZE / 20.67, 2)
         aggregate = {"ep_mode": 64, "global_tok_per_s_slowest": 800.0, "global_tok_per_s_fastest": 880.0}
         projected = _report_perf_row(aggregate)
         assert projected == {"ep_mode": 64, "per_card_tok_per_s_slowest": 100.0, "per_card_tok_per_s_fastest": 110.0}
@@ -3368,6 +3556,7 @@ l3_sample_decode._pypto_distributed_entry = True
         for partial in (None, {}, {"1": 20.9}, {**device_times, "0": 0}, {**device_times, "1": float("nan")}):
             incomplete = dict(measured, strace={"device_wall_per_rank_median_ms": partial})
             check.assertEqual(tuple(_wall_times(incomplete).values()), (20.5, None))
+            assert not _device_metrics(incomplete)
         fallback = dict(measured, timing_source="device_wall_us", strace={})
         check.assertEqual(tuple(_wall_times(fallback).values()), (None, 20.5))
         for source in ("effective_us", "host_wall_ms", None):
@@ -3446,6 +3635,8 @@ l3_sample_decode._pypto_distributed_entry = True
                     assert all(f"{name} (ms)" in text and value in text for text in (md, terminal))
                     assert f"{name} {value} ms" in _perf_line(other)
                 assert t("指标口径", "Metric definitions") in md
+                assert all(t("转测性能", "Device performance") in text for text in (md, terminal))
+                assert all(float(row["device_tpot_ms"]) == round(20.67 / 3.5, 4) for row in rows)
                 assert all(_ep_label({"ep_mode": ep}) in md for ep in SUPPORTED_EP_MODES)
                 for row in (native, other):
                     assert f"| {_ep_label(row)} | {_routing_label(row)} | {_report_switch(row['eplb'])} |" in md
@@ -4051,6 +4242,7 @@ def _cmd_accuracy(args: argparse.Namespace) -> int:
         lm_head_tp=args.lm_head_tp if args.lm_head_tp is not None else acc_cfg.get("lm_head_tp"),
         engram_mode=args.engram_mode or acc_cfg.get("engram_mode"),
         max_steps=args.max_steps if args.max_steps is not None else acc_cfg.get("max_steps"),
+        accuracy_mode=args.accuracy_mode or acc_cfg.get("mode", "strict"),
         conf_atol=float(args.conf_atol if args.conf_atol is not None else acc_cfg.get("conf_atol", 1e-4)),
         emit_report=not args.no_report,
         command_line=_command_line(),
@@ -4183,6 +4375,7 @@ def _cmd_perf(args: argparse.Namespace) -> int:
         if result is not None:
             LOG.info("PERF", f"[{idx}/{len(cases)}] " + LOG.text("复用已核验结果  ", "Verified cache hit  ")
                      + _perf_line(result))
+            _show_device_row(result)
         else:
             LOG.info("PERF", f"[{idx}/{len(cases)}] " + LOG.text("启动测量  ", "Starting measurement  ")
                      + f"{_ep_label(asdict(case))}  ·  B{case.per_rank_batch} · GB{case.global_batch}")
@@ -4227,6 +4420,12 @@ def _cmd_report(args: argparse.Namespace) -> int:
 
     LOG.info("REPORT", LOG.text("读取已保存的测量数据", "Reading saved measurements"))
     acc_data = _load_accuracy_source(args.accuracy) if args.accuracy is not None else None
+    if args.accuracy_mode or args.snapshot_dir:
+        if acc_data is None:
+            raise ValueError("--accuracy-mode and --snapshot-dir require --accuracy")
+        if args.snapshot_dir and args.accuracy_mode != "token":
+            raise ValueError("Use --snapshot-dir with --accuracy-mode token to certify legacy measurements")
+        acc_data = select_accuracy(acc_data, args.accuracy_mode, args.snapshot_dir, mdir)
     perf_data = _load_perf_dir(args.perf_dir) if args.perf_dir is not None else None
     cmp_data = _load_perf_dir(args.compare_perf_dir) if args.compare_perf_dir is not None else None
     if acc_data is None and perf_data is None:
@@ -4374,6 +4573,7 @@ def _run_with_weights(args: argparse.Namespace, stack: ExitStack) -> int:
             output_dir=run_out_dir / "accuracy", prepacked_dir=args.prepacked_dir,
             lm_head_tp=acc_cfg.get("lm_head_tp"), engram_mode=args.engram_mode or acc_cfg.get("engram_mode"),
             max_steps=args.verify_steps if args.verify_steps is not None else acc_cfg.get("max_steps"),
+            accuracy_mode=args.accuracy_mode or acc_cfg.get("mode", "strict"),
             conf_atol=float(acc_cfg.get("conf_atol", 1e-4)),
             emit_report=False,
         )
@@ -4610,6 +4810,8 @@ def build_parser() -> argparse.ArgumentParser:
     # report
     p_rep = sub.add_parser("report", parents=[common], allow_abbrev=False, help=LOG.text("合并已有结果并生成带时间戳的 Markdown、JSON 和 CSV", "Generate unified timestamped Markdown + JSON + CSV report"))
     p_rep.add_argument("--config", type=Path, default=None)
+    p_rep.add_argument("--snapshot-dir", type=Path, help=LOG.text(
+        "用原始参考轨迹核算旧版精度记录的 token 一致性", "Original snapshot for certifying legacy token results"))
     p_rep.add_argument("--accuracy", type=Path, default=None, help=LOG.text("精度结果目录或 accuracy_result.json 路径", "Path to accuracy result dir or accuracy_result.json"))
     p_rep.add_argument("--perf-dir", type=Path, default=None, help=LOG.text("性能结果目录（包含 gb*.json）", "Primary performance results directory (containing gb*.json)"))
     p_rep.add_argument("--compare-perf-dir", type=Path, default=None, help=LOG.text("对照组性能结果目录", "Optional comparison perf directory"))
@@ -4622,6 +4824,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     # run
     p_run = sub.add_parser("run", parents=[common], allow_abbrev=False, help=LOG.text("一键运行精度、性能评测并生成报告", "One-command end-to-end accuracy + performance evaluation + unified report"))
+    for command in (p_acc, p_rep, p_run):
+        command.add_argument("--accuracy-mode", choices=("strict", "token"), help=LOG.text(
+            "strict 逐步核验，token 只判定各请求前 64 个有效输出 ID。报告默认沿用记录中的判据。",
+            "Strict step checks or the first 64 accepted IDs per request. Reports inherit the recorded mode."))
     p_run.add_argument("--hbm-gib-per-card", type=int, help=hbm_help)
     p_run.add_argument("--config", type=Path, default=None)
     p_run.add_argument("--model-dir", type=Path, default=None)

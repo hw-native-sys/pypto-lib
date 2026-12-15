@@ -428,10 +428,49 @@ Restart old in-progress checkpoints without this information in a new directory.
 The final manifest is published only after the six KV pools, host metadata, device state
 and matching nonempty reference trace are saved.
 
-Accuracy compares the active outputs and recorded step-0 hidden tensors. New snapshots
+### Native EP8 accuracy criteria
+
+For output-token acceptance, add `--accuracy-mode token` to the 40-step
+`accuracy` command above or to `run --verify-steps 40`. Both sides concatenate
+only `accepted_ids[:accepted_counts]` for each active request after capture.
+The first 64 IDs must match in order for every request, independent of
+padding and how many tokens each step accepts. Matching EOS at the same
+position completes a shorter request and counts as one ID. Missing IDs
+without EOS fail. Prefill and warmup tokens are excluded. The eight supplied
+questions cover 512 positions when all requests reach 64.
+
+The default `--accuracy-mode strict` keeps the original step verdict.
+Both modes record the token check and strict diagnostics. Only the selected
+criterion controls the accuracy verdict and exit status. Invalid inputs and
+execution errors still stop the run. Strict checks compare the active outputs
+and recorded step-0 hidden tensors. New snapshots
 also check the live slots in `state_tokens`, `state_meta` and four MTP buffers after each step.
 Confidence values allow absolute error up to `--conf-atol` (default 1e-4).
-Reports count passing steps and bit-exact steps separately.
+Reports count passing steps and bit-exact steps separately. Sample text is
+still streamed only while the strict checks pass.
+
+The draft diagnostic ranks the saved MTP candidates by log probability.
+It averages unordered Top-10 set overlap over published positions with
+matching accepted prefixes shorter than 64 and matching earlier proposals
+before EOS. This describes the draft model only. Overlap below 90% raises
+a warning without changing either verdict.
+
+`report` inherits the measured mode. To switch, supply `--accuracy-mode`.
+In JSON, `accuracy.token_check` gives the request and token counts, prefix
+coverage and first differing position (one-based). The original developer
+verdict is `accuracy.strict_passed`. Look for **Token agreement** in the
+English Markdown or terminal output.
+
+For measurements predating token summaries, use
+`report --accuracy "$ACC" --accuracy-mode token --snapshot-dir "$SNAP" --model-dir "$MODEL_DIR"`.
+This offline conversion requires the original checkpoint, matching snapshot
+metadata and trace, and exact saved ID and count checks for every measured
+step. A passing step total or a single decoded example cannot establish
+token agreement. Derived results identify their source as
+`verified_step_equalities`. Draft overlap also requires exact post-step
+state and publication flags. Replaying the enriched accuracy record
+requires neither the trace nor device access.
+
 A matching hash identity binds each new prefill checkpoint, snapshot and
 reference trace. Both accuracy and performance validate the four saved
 hash tensors against the selected checkpoint before device setup.
@@ -558,6 +597,17 @@ dispatches are verified and no device metric is complete. The report
 records the fallback reason in JSON. Missing wall times, including
 incomplete rank sets in older traces, appear as dashes in the table
 and empty cells in the CSV.
+
+### Device wall results for acceptance
+
+Read **Device performance** in the English report or terminal summary.
+Use `per_rank_batch` and `measured_accept_rate` to identify each row.
+The CSV and JSON fields `device_tpot_ms`, `device_tok_s_user`,
+`device_tok_s_card` and `device_tok_s_8cards` use Device wall only.
+Divide Device wall by measured acceptance, then convert the unrounded
+TPOT to user, card and eight-card rates. These fields remain unavailable
+if Device wall is missing. The detailed primary metrics retain their
+original timing source.
 
 ### Per-card throughput
 
