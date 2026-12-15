@@ -9,6 +9,7 @@
 """V4.1 DSpark five-step Markov sampling."""
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 
 from .config import (
     DECODE_BATCH,
@@ -16,6 +17,7 @@ from .config import (
     DSPARK_MARKOV_RANK,
     DSPARK_QUERY_WIDTH,
     FLASH,
+    VOCAB_PER_TP,
 )
 from .sample import (
     ARGMAX_WIDTH_TILE,
@@ -29,6 +31,8 @@ from .sample import (
     normalize_markov_row,
 )
 
+from .vocab_argmax import NEG_INF_BITS, NO_TOKEN, WINNER_WORDS, exchange_winners, fold_winner_records, merge_winners, vocab_panel_winner
+
 # model config
 D = FLASH.hidden_size
 VOCAB = FLASH.vocab_size
@@ -41,6 +45,9 @@ LOGIT_ROWS = (DECODE_BATCH * DSPARK_QUERY_WIDTH + 15) // 16 * 16
 VOCAB_TILE = 256
 MARKOV_SLOT_BYTES = 8 * VOCAB_TILE * 4
 MARKOV_RING_BYTES = 4 * MARKOV_SLOT_BYTES
+# Align the draft base with the original global Cube panels, including both edges of a TP shard.
+MARKOV_SHARD_PAD = (VOCAB_PER_TP + 2 * VOCAB_TILE - 2) // VOCAB_TILE * VOCAB_TILE
+MARKOV_HALF_TILE = VOCAB_TILE // 2
 
 if (D, MARKOV_RANK, DSPARK_QUERY_WIDTH) != (5120, 256, 5):
     raise ValueError("Markov recurrence requires hidden_size=5120, rank=256, and five steps")
@@ -93,6 +100,15 @@ def _store_markov_confidence(
     return confidence_state
 
 
+@pl.jit.inline(auto_scope=False)
+def _markov_product(
+    left: pl.Tile[[16, MARKOV_RANK], pl.BF16, pl.Mem.Mat], w2: pl.Tensor, col: pl.Scalar[pl.INDEX],
+):
+    right = pl.load(w2, [col, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat,
+                    cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+    return pl.matmul(left, pl.tile.transpose_view(right), out_dtype=pl.FP32)
+
+
 @pl.jit.incore(level=pl.Level.AIC)
 def _markov_score_cube(
     base: pl.Tensor,
@@ -114,8 +130,7 @@ def _markov_score_cube(
         for index in pl.pipeline(0, panels, 1, stage=2):
             panel = block + index * blocks
             col = panel * VOCAB_TILE
-            right = pl.load(w2, [col, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-            product = pl.matmul(left, pl.tile.transpose_view(right), out_dtype=pl.FP32)
+            product = _markov_product(left, w2, col)
             pl.system.tpush_to_aiv(product, split=1, id=0)
     return scores
 
@@ -170,6 +185,114 @@ def _markov_scores(
     scores = _markov_score_cube(base, embedding, w2, scores, step)
     scores = _markov_score_vector(base, embedding, w2, scores, step)
     return scores
+
+
+@pl.jit.incore(level=pl.Level.AIC)
+def _markov_winner_cube(
+    base: pl.Tensor, embedding: pl.Tensor, w2: pl.Tensor, winners: pl.Out[pl.Tensor],
+    step: pl.Scalar[pl.INDEX], first: pl.Scalar[pl.INT32], panels: pl.Scalar[pl.INDEX],
+):
+    pl.func_attr({"split_aiv": True})
+    peer = pl.system.import_peer_buffer(name="markov_winner", peer_func="_markov_winner_vector")
+    pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=MARKOV_SLOT_BYTES, slot_num=4, id=0)
+    block = pl.tile.get_block_idx()
+    blocks = pl.tile.get_block_num()
+    panel_start = first // VOCAB_TILE * VOCAB_TILE
+    count = (panels - block + blocks - 1) // blocks
+    left = pl.load(embedding, [0, 0], [16, MARKOV_RANK], target_memory=pl.Mem.Mat)
+    for index in pl.pipeline(0, count, 1, stage=2):
+        panel = block + index * blocks
+        product = _markov_product(left, w2, panel_start + panel * VOCAB_TILE)
+        pl.system.tpush_to_aiv(product, split=2, id=0)
+    return winners
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _markov_winner_vector(
+    base: pl.Tensor, embedding: pl.Tensor, w2: pl.Tensor, winners: pl.Out[pl.Tensor],
+    step: pl.Scalar[pl.INDEX], first: pl.Scalar[pl.INT32], panels: pl.Scalar[pl.INDEX],
+):
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    ring = pl.system.reserve_buffer(name="markov_winner", size=MARKOV_RING_BYTES)
+    pl.system.aiv_initialize_pipe(ring, dir_mask=1, slot_size=MARKOV_SLOT_BYTES, slot_num=4, id=0)
+    block = pl.tile.get_block_idx()
+    blocks = pl.tile.get_block_num()
+    lane = pl.tile.get_subblock_idx()
+    panel_start = first // VOCAB_TILE * VOCAB_TILE
+    best = pl.tile.full([1, WINNER_WORDS], dtype=pl.INT32, value=0)
+    pl.write(best, [0, 0], pl.cast(NEG_INF_BITS, pl.INT32))
+    pl.write(best, [0, 1], pl.cast(NO_TOKEN, pl.INT32))
+    for panel in pl.range(block, panels, blocks):
+        col = panel * VOCAB_TILE + lane * MARKOV_HALF_TILE
+        bf16 = pl.load(base, [step, col], [1, MARKOV_HALF_TILE], target_memory=pl.Mem.Vec)
+        logit = pl.cast(bf16, pl.FP32)
+        product = pl.system.tpop_from_aic(shape=[16, MARKOV_HALF_TILE], dtype=pl.FP32, split=2, id=0)
+        bias = pl.tile.slice(product, [1, MARKOV_HALF_TILE], [0, 0])
+        score = pl.add(logit, bias)
+        pl.system.tfree_to_aic(product, id=0)
+        candidate = vocab_panel_winner(score, MARKOV_HALF_TILE, panel_start + col, first, first + VOCAB_PER_TP)
+        best = merge_winners(best, candidate)
+    pl.store(best, [block * 2 + lane, 0], winners)
+    return winners
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _markov_winner_panels(
+    base: pl.Tensor, embedding: pl.Tensor, w2: pl.Tensor, winners: pl.Out[pl.Tensor],
+    step: pl.Scalar[pl.INDEX], first: pl.Scalar[pl.INT32], panels: pl.Scalar[pl.INDEX],
+):
+    winners = _markov_winner_cube(base, embedding, w2, winners, step, first, panels)
+    return _markov_winner_vector(base, embedding, w2, winners, step, first, panels)
+
+
+@pl.jit.inline(auto_scope=False)
+def markov_propose_greedy(
+    base: pl.Tensor, head_hidden: pl.Tensor, anchor_ids: pl.Tensor,
+    markov_w1: pl.Tensor, markov_w2: pl.Tensor, confidence_weight: pl.Tensor,
+    draft_ids: pl.Tensor, confidences: pl.Tensor, window: pld.DistributedTensor,
+    signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
+):
+    """Stream rank-local scores and use each joined winner as the next predecessor."""
+    hidden = pl.reshape(head_hidden, [DSPARK_QUERY_WIDTH, D])
+    history = pl.create_tensor([DSPARK_QUERY_WIDTH, WINNER_WORDS], dtype=pl.INT32)
+    confidence_state = pl.create_tensor([1, DSPARK_QUERY_WIDTH * 16], dtype=pl.FP32)
+    first = rank * VOCAB_PER_TP
+    panels = (first % VOCAB_TILE + VOCAB_PER_TP + VOCAB_TILE - 1) // VOCAB_TILE
+    clusters = pl.min(32, pl.system.available_cluster_count())
+
+    for step in pl.unroll(DSPARK_QUERY_WIDTH):
+        embedding = pl.create_tensor([16, MARKOV_RANK], dtype=pl.BF16)
+        for row in pl.spmd(pl.min(16, pl.system.available_aiv_count()), name_hint="markov_greedy_embedding"):
+            if row == 0:
+                if step == 0:
+                    previous = pl.read(anchor_ids, [0])
+                else:
+                    previous = pl.cast(pl.read(history, [step - 1, 1]), pl.INT64)
+                value = pl.load(markov_w1, [previous, 0], [1, MARKOV_RANK])
+                pl.store(value, [0, 0], embedding)
+            else:
+                zero = pl.tile.full([1, MARKOV_RANK], dtype=pl.BF16, value=0.0)
+                pl.store(zero, [row, 0], embedding)
+
+        partials = pl.create_tensor([2 * clusters, WINNER_WORDS], dtype=pl.INT32)
+        with pl.spmd(clusters, name_hint="markov_greedy_scores", sync_start=True):
+            partials = _markov_winner_panels(base, embedding, markov_w2, partials, pl.cast(step, pl.INDEX), first, panels)
+        local = pl.create_tensor([1, WINNER_WORDS], dtype=pl.INT32)
+        for _worker in pl.spmd(1, name_hint="markov_rank_argmax"):
+            records = pl.load(partials, [0, 0], [64, WINNER_WORDS], valid_shape=[clusters * 2, WINNER_WORDS])
+            best = fold_winner_records(pl.set_validshape(records, 64, WINNER_WORDS), 64, clusters * 2)
+            pl.store(best, [0, 0], local)
+
+        # Confidence depends on the predecessor embedding and can run during the winner join.
+        for _worker in pl.spmd(1, name_hint="markov_greedy_confidence"):
+            _conf = _store_markov_confidence(hidden, embedding, confidence_weight, confidence_state, 0, step)
+        exchange_winners(local, window, signal, rank, step, 1, history[step : step + 1, :])
+
+    for _worker in pl.spmd(1, name_hint="markov_greedy_publish"):
+        for step in pl.range(DSPARK_QUERY_WIDTH):
+            pl.write(draft_ids, [0, step], pl.read(history, [step, 1]))
+            pl.write(confidences, [0, step], pl.read(confidence_state, [0, step * 16]))
+    return draft_ids, confidences
 
 
 @pl.jit.inline(auto_scope=False)
