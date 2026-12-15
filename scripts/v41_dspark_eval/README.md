@@ -60,12 +60,16 @@ consistently even if the original KV was wrong.
 
 | Component | Default revision | CLI override |
 |---|---|---|
-| pypto-lib model and golden | `16d15428bfe76ca621795834e00f78704e2ac76c` | `--lib-commit` |
+| pypto-lib model and golden | `c9e13c9a489d78d937b6b530480ee29f86d51b51` | `--pypto-lib-commit` |
 | PyPTO | `0fe61b9c6c0487761a68ef2076e8a5ed836c5b64` | `--pypto-commit` |
 | simpler | `6fd84a3e4271acacba80d0241442b5c7e89fffd4` | `--simpler-commit` |
 | pypto-serving | `e4173a7bc00de475894555ca1ca7e08a06e91ce3` | `--serving-commit` |
 | PTO ISA | `b226bae3f4908b808f460882563df14c4d11b01f` | `--pto-isa-commit` |
 | PTOAS binary | `0.80` | `--ptoas-version` |
+
+The A5 evaluation used CANN 9.3.0. A fresh `init-config` selects the
+revisions above. Existing configuration files retain their explicit pins.
+Regenerate the config or update its model pin to use the new default.
 
 Edit `pins.pypto_lib`, `pins.pypto`, `pins.simpler`, `pins.pypto_serving`,
 `pins.pto_isa` and `pins.ptoas` in the generated config or pass CLI overrides.

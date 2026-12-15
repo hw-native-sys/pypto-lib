@@ -31,13 +31,16 @@ ALIGNED_TEXT_PAIR = (
 
 # The model is pinned separately from the driver, which lives on an experimental PR.
 DEFAULT_PINS = {
-    "pypto_lib": "16d15428bfe76ca621795834e00f78704e2ac76c",
+    "pypto_lib": "c9e13c9a489d78d937b6b530480ee29f86d51b51",
     "pypto": ALIGNED_TEXT_PAIR[0],
     "simpler": ALIGNED_TEXT_PAIR[1],
     "pypto_serving": "e4173a7bc00de475894555ca1ca7e08a06e91ce3",
     "pto_isa": "b226bae3f4908b808f460882563df14c4d11b01f",
     "ptoas": "0.80",
 }
+# Manifests predating source pins were built with the original model.
+# A default revision change must not relabel those binaries or weight packs.
+_LEGACY_PINS = {**DEFAULT_PINS, "pypto_lib": "16d15428bfe76ca621795834e00f78704e2ac76c"}
 REPOS = {
     "pypto_lib": "pypto-lib", "pypto": "pypto", "simpler": "simpler",
     "pypto_serving": "pypto-serving", "pto_isa": "pto-isa",
@@ -93,7 +96,7 @@ def compatible_sources(saved: dict | None, *keys: str) -> bool:
     # artifacts for the original, validated source combination.
     expected = pinned_sources(*keys)
     if saved is None:
-        return all(expected[k] == DEFAULT_PINS[k] for k in keys)
+        return all(expected[k] == _LEGACY_PINS[k] for k in keys)
     return saved == expected
 
 
@@ -389,8 +392,14 @@ def test_versions() -> None:
         requested = {"pins": {"simpler": "a" * 40}}
         assert resolve_pins(argparse.Namespace(), requested)["simpler"] == "a" * 40
         assert resolve_pins(argparse.Namespace(simpler_commit="b" * 40), requested)["simpler"] == "b" * 40
-        assert compatible_sources(None, "pypto_lib", "pypto_serving")
-        os.environ[_PINS_ENV] = json.dumps({"pypto_serving": "0" * 40})
+        keys = ("pypto_lib", "pypto_serving")
+        defaults = pinned_sources(*keys)
+        assert compatible_sources(defaults, *keys)
+        assert not compatible_sources(None, *keys)
+        os.environ[_PINS_ENV] = json.dumps(_LEGACY_PINS)
+        assert compatible_sources(None, *keys)
+        assert not compatible_sources(defaults, *keys)
+        os.environ[_PINS_ENV] = json.dumps({**_LEGACY_PINS, "pypto_serving": "0" * 40})
         assert not compatible_sources(None, "pypto_lib", "pypto_serving")
         os.environ.pop(_PINS_ENV)
         for invalid in ("main", "HEAD", "", "01234567"):
