@@ -43,6 +43,7 @@ NORM_EPS = M.rms_norm_eps
 MIX_PAD = 32
 PRE_NORM_T_TILE = 4
 PRE_NORM_STORE_T_TILE = 2
+PADDING_ROW_TILE = 8
 
 LANES = 64
 PROJECTION_SPLITS = 16
@@ -512,9 +513,15 @@ def zero_bf16_padding(x: pl.Tensor, valid_rows: pl.Scalar[pl.INT32]):
     """Zero padding rows beyond the local active token count."""
     tokens = pl.tensor.dim(x, 0)
     if tokens > 0 and valid_rows < tokens:
-        for row in pl.spmd(tokens, name_hint="zero_bf16_padding"):
-            if row >= valid_rows:
-                x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
+        tiles = (tokens + PADDING_ROW_TILE - 1) // PADDING_ROW_TILE
+        workers = pl.min(pl.min(tiles, 32), pl.system.available_cluster_count())
+        for worker in pl.spmd(workers, name_hint="zero_bf16_padding"):
+            for first in pl.range(worker * PADDING_ROW_TILE, tokens, workers * PADDING_ROW_TILE):
+                if first >= valid_rows and first + PADDING_ROW_TILE <= tokens:
+                    x[first : first + PADDING_ROW_TILE, 0:D] = pl.full([PADDING_ROW_TILE, D], dtype=pl.BF16, value=0.0)
+                elif first + PADDING_ROW_TILE > valid_rows:
+                    for row in pl.range(pl.max(first, valid_rows), pl.min(first + PADDING_ROW_TILE, tokens)):
+                        x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
 
 
 @pl.jit.incore
