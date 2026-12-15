@@ -23,7 +23,7 @@ from prefill_cp_allgather import prefill_cp_input_allgather
 from qkv_proj_rope import (
     NATIVE_CORES, PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE,
     PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
-    qkv_quant, fused_qa_window_kv_proj, qa_proj, kv_proj, prefill_q_norm, qb_proj,
+    qkv_quant, fused_qa_window_kv_proj, qa_proj, kv_proj, prefill_q_norm, _qb_prefill_projection,
     init_cp_window_projection, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
 )
 from quant import MX_GROUP
@@ -52,6 +52,7 @@ Q_WIDTH = LOCAL_H * HEAD_DIM
 
 # tiling
 Q_TILE = 1024
+ATTENTION_TILE = 4096
 CP_ATTENTION_TILE = 512
 
 
@@ -90,8 +91,8 @@ def prefill_c1a_reuse(
     capacity = pl.tensor.dim(kv_hidden, 0)
     zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
-        padded_rows = (capacity + 255) // 256 * 256
-        projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
+        q_rows = (kv_token_count + 255) // 256 * 256
+        projected = pl.create_tensor([q_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
         qkv_payload, qkv_scales, _rows = qkv_quant(kv_hidden, kv_token_count, row_tile=256)
         fused_qa_window_kv_proj(
             qkv_payload, qkv_scales, wq_a, wq_a_scale, wkv, wkv_scale,
@@ -103,27 +104,32 @@ def prefill_c1a_reuse(
             kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.system.available_aiv_count(),
         )
 
-        q_rows = (kv_token_count + 255) // 256 * 256
-        q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
-        _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, kv_token_count, write_latent=False)
-        query = qb_proj(
-            qb_payload, wq_b, qb_scales, wq_b_scale, q, kv_token_count,
-            pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32,
-        )
+        # Reuse Q and the MLA payload only after the preceding O projection completes.
+        q = pl.create_tensor([pl.min(q_rows, ATTENTION_TILE), Q_WIDTH], dtype=pl.BF16)
+        payload = pl.create_tensor([pl.min(kv_token_count, ATTENTION_TILE), Q_WIDTH], dtype=pl.FP8E4M3FN)
+        chunk_done = pl.system.task_invalid()
+        for start in pl.range(0, kv_token_count, ATTENTION_TILE):
+            rows = pl.min(ATTENTION_TILE, kv_token_count - start)
+            end = start + rows
+            _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, rows, write_latent=False)
+            query = _qb_prefill_projection(
+                qb_payload, wq_b, qb_scales, wq_b_scale, q, rows, Q_WIDTH, 0,
+                128, 256, 128, 32, 4, chunk_done,
+            )
 
-        with pl.scope():
-            indices = merged_work[0:kv_token_count, :]
-            payload = pl.create_tensor([pl.max(1, kv_token_count), Q_WIDTH], dtype=pl.FP8E4M3FN)
-            scale_rows = pl.max(16, (kv_token_count + 15) // 16 * 16)
+            indices = merged_work[start:end, :]
+            chunk_payload = payload[0:rows, :]
+            scale_rows = (rows + 15) // 16 * 16
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
             prefill_mla(
-                query[0:kv_token_count, :], indices, kv_work, attn_sink,
-                kv_rope_cos[0:kv_token_count, :], kv_rope_sin[0:kv_token_count, :], payload, scales, kv_token_count,
+                query[0:rows, :], indices, kv_work, attn_sink,
+                kv_rope_cos[start:end, :], kv_rope_sin[start:end, :], chunk_payload, scales, rows,
             )
-            _output, _done = mx_o_projection(
-                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                output[0:kv_token_count, :], kv_token_count, prefill=True,
+            _output, projection_done = mx_o_projection(
+                chunk_payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                output[start:end, :], rows, prefill=True,
             )
+            chunk_done = projection_done
 
     if kv_token_count < capacity:
         padding_workers = pl.min(capacity - kv_token_count, pl.system.available_aiv_count())
@@ -384,29 +390,33 @@ def prefill_c1a_reuse_cp(
             _qa = qa_proj(qa_payload, wq_a, qa_scales, wq_a_scale, projected, q_token_count, 24, 256, 256, 64)
 
     if q_token_count > 0:
-        q_rows = (q_token_count + 255) // 256 * 256
+        chunk_rows = pl.min(q_token_count, CP_ATTENTION_TILE)
+        q_rows = (chunk_rows + 255) // 256 * 256
         q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
-        _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, q_token_count, write_latent=False)
-        query = qb_proj(
-            qb_payload, wq_b, qb_scales, wq_b_scale, q, q_token_count,
-            pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32,
-        )
-
+        payload = pl.create_tensor([chunk_rows, Q_WIDTH], dtype=pl.FP8E4M3FN)
+        chunk_done = pl.system.task_invalid()
         for start in pl.range(0, q_token_count, CP_ATTENTION_TILE):
             rows = pl.min(CP_ATTENTION_TILE, q_token_count - start)
             end = start + rows
+            _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, rows, write_latent=False)
+            query = _qb_prefill_projection(
+                qb_payload, wq_b, qb_scales, wq_b_scale, q, rows, Q_WIDTH, 0,
+                128, 256, 128, 32, 4, chunk_done,
+            )
+
             indices = merged_work[start:end, :]
-            payload = pl.create_tensor([pl.max(1, rows), Q_WIDTH], dtype=pl.FP8E4M3FN)
-            scale_rows = pl.max(16, (rows + 15) // 16 * 16)
+            chunk_payload = payload[0:rows, :]
+            scale_rows = (rows + 15) // 16 * 16
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
             prefill_mla(
-                query[start:end, :], indices, kv_work, attn_sink,
-                q_rope_cos[start:end, :], q_rope_sin[start:end, :], payload, scales, rows,
+                query[0:rows, :], indices, kv_work, attn_sink,
+                q_rope_cos[start:end, :], q_rope_sin[start:end, :], chunk_payload, scales, rows,
             )
-            _output, _done = mx_o_projection(
-                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+            _output, projection_done = mx_o_projection(
+                chunk_payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
                 output[start:end, :], rows, prefill=True,
             )
+            chunk_done = projection_done
 
     if q_token_count < capacity:
         # Padding must not retire peer signals before the gather completes.

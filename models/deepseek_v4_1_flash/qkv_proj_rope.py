@@ -1926,16 +1926,17 @@ def qb_proj(
 ):
     """Project unrotated Q with the same MX pipeline for full and partial row tiles."""
     n_tiles = width // N_TILE
+    no_dependency = pl.system.task_invalid()
     # Narrow outputs spread single panels across workers before grouping four for prefetch.
     if n_tiles % 4 == 0 and n_tiles >= 4 * max_workers:
         output = _qb_prefill_projection(
             payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
-            M_TILE, N_TILE, K_TILE, max_workers, 4,
+            M_TILE, N_TILE, K_TILE, max_workers, 4, no_dependency,
         )
     else:
         output = _qb_prefill_projection(
             payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
-            M_TILE, N_TILE, K_TILE, max_workers, 1,
+            M_TILE, N_TILE, K_TILE, max_workers, 1, no_dependency,
         )
     return output
 
@@ -1947,6 +1948,7 @@ def _qb_prefill_projection(
     width: pl.Scalar[pl.INDEX], row_start: pl.Scalar[pl.INDEX],
     M_TILE: pl.constexpr, N_TILE: pl.constexpr, K_TILE: pl.constexpr,
     max_workers: pl.constexpr, panels_per_wave: pl.constexpr,
+    output_ready: pl.Scalar[pl.TASK_ID],
 ):
     """Divide the M/N grid into contiguous groups of panels, reusing A across each row."""
     weight: pl.Tensor[[Q_LORA, packed_weight.shape[1]], pl.FP8E4M3FN, pl.NZ] = packed_weight[:, :]
@@ -1958,7 +1960,8 @@ def _qb_prefill_projection(
     row_tiles = (rows + M_TILE - 1) // M_TILE
     total_waves = row_tiles * waves_per_row
     workers = pl.max(1, pl.min(total_waves, pl.min(max_workers, pl.system.available_cluster_count())))
-    for worker in pl.spmd(workers, name_hint="proj_q_b_prefill", sync_start=False):
+    with pl.spmd(workers, name_hint="proj_q_b_prefill", sync_start=False, deps=[output_ready]):
+        worker = pl.tile.get_block_idx()
         first = worker * total_waves // workers
         last = (worker + 1) * total_waves // workers
         # The grid may be empty when the requested width contains no complete N tile.
