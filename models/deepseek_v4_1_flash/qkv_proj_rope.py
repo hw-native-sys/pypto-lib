@@ -98,9 +98,9 @@ WINDOW_OWNER_ROWS = 32
 WINDOW_PAGE_SIZE = 128
 WINDOW_SLOT_TILE = 128
 WINDOW_LAST_UINT32_PAGE = (1 << 32) - WINDOW_PAGE_SIZE
-# The bulk classifier recognizes a balanced local prefill chunk or falls back
-# to slot ownership. The ring classifier additionally verifies every physical slot.
-WINDOW_REQUEST_ROWS = 512
+# A request can span multiple groups. Only the final page of each group may be retained on the tail path.
+WINDOW_GROUP_ROWS = 512
+WINDOW_GROUP_PAGES = WINDOW_GROUP_ROWS // WINDOW_PAGE_SIZE
 WINDOW_SLOT_BUFFER_ROWS = 4096
 WINDOW_HALF_PAGE = WINDOW_PAGE_SIZE // 2
 
@@ -1542,8 +1542,7 @@ def _contiguous_window_page(
 @pl.jit.inline(auto_scope=False)
 def _aligned_window_chunk(slot_tile: pl.Tile[[WINDOW_SLOT_BUFFER_ROWS], pl.INT64, pl.Mem.Vec], pages: pl.Scalar[pl.INDEX],
                           tail_only: pl.constexpr):
-    # Every active page must be aligned and contiguous. In the SWA-tail case
-    # also check every skipped slot, including its high 32 bits.
+    # Check both words of every slot. A skipped page must consist entirely of -1.
     words = pl.reinterpret_view(slot_tile, pl.UINT32, shape=[WINDOW_SLOT_BUFFER_ROWS * 2])
     result = pl.tile.create([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     with pl.reg_scope():
@@ -1551,20 +1550,26 @@ def _aligned_window_chunk(slot_tile: pl.Tile[[WINDOW_SLOT_BUFFER_ROWS], pl.INT64
         lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
         zero = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
         one = pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32)
+        missing = pl.reg.broadcast(0xffffffff, lanes=64, dtype=pl.UINT32)
         page_mask = pl.reg.broadcast(WINDOW_LAST_UINT32_PAGE, lanes=64, dtype=pl.UINT32)
         lo = pl.reg.compares(pl.reg.bitwise_and(lanes, one, full), 0, full, predicate="eq")
         offsets = pl.reg.shift_rights(lanes, 1, full)
         diff = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
         for page in pl.hardware_loop(pages):
             first_words = pl.reg.load(words, page * WINDOW_PAGE_SIZE * 2, lanes=64)
-            first = pl.reg.bitwise_and(pl.reg.gather_lanes(first_words, zero), page_mask, full)
+            first_low = pl.reg.gather_lanes(first_words, zero)
+            if tail_only:
+                # A group may be entirely skipped when one request spans several groups.
+                pos = pl.reg.broadcast(pl.cast(page % WINDOW_GROUP_PAGES, pl.UINT32), lanes=64, dtype=pl.UINT32)
+                tail = pl.reg.compares(pos, WINDOW_GROUP_PAGES - 1, full, predicate="eq")
+                marker = pl.reg.select(tail, first_low, missing)
+                skipped = pl.reg.compare(marker, missing, full, predicate="eq")
+            first = pl.reg.bitwise_and(first_low, page_mask, full)
             starts = pl.reg.add(first, offsets, full)
             for chunk in pl.hardware_loop(WINDOW_PAGE_SIZE // 32):
                 expected = pl.reg.select(lo, pl.reg.adds(starts, pl.cast(chunk * 32, pl.UINT32), full), zero)
                 if tail_only:
-                    page_in_request = pl.reg.broadcast(pl.cast(page % (WINDOW_REQUEST_ROWS // WINDOW_PAGE_SIZE), pl.UINT32), lanes=64, dtype=pl.UINT32)
-                    skipped = pl.reg.compares(page_in_request, WINDOW_REQUEST_ROWS // WINDOW_PAGE_SIZE - 1, full, predicate="ne")
-                    expected = pl.reg.select(skipped, pl.reg.broadcast(0xffffffff, lanes=64, dtype=pl.UINT32), expected)
+                    expected = pl.reg.select(skipped, missing, expected)
                 observed = pl.reg.load(words, page * WINDOW_PAGE_SIZE * 2 + chunk * 64, lanes=64)
                 diff = pl.reg.bitwise_or(diff, pl.reg.bitwise_xor(observed, expected, full), full)
         unequal = pl.reg.compares(diff, 0, full, predicate="ne")
@@ -1653,22 +1658,22 @@ def norm_rope_publish(
     regular = False
     if not transformed and num_tokens > 0 and num_tokens <= WINDOW_SLOT_BUFFER_ROWS and num_tokens % WINDOW_PAGE_SIZE == 0:
         pages = num_tokens // WINDOW_PAGE_SIZE
-        requests = num_tokens // WINDOW_REQUEST_ROWS
+        groups = num_tokens // WINDOW_GROUP_ROWS
         table = pl.load(slots, [0], [WINDOW_SLOT_BUFFER_ROWS], valid_shape=[num_tokens], target_memory=pl.Mem.Vec)
         first_slot = pl.tile.read(table, [0])
-        if first_slot < 0 and num_tokens % WINDOW_REQUEST_ROWS == 0:
+        if first_slot < 0 and num_tokens % WINDOW_GROUP_ROWS == 0:
             regular = _aligned_window_chunk(table, pages, True)
             if regular:
-                for tile in pl.range(worker, requests * WINDOW_PAGE_SIZE // WINDOW_FULL_ROW_TILE, workers):
-                    request = tile // (WINDOW_PAGE_SIZE // WINDOW_FULL_ROW_TILE)
-                    page_token = request * WINDOW_REQUEST_ROWS + WINDOW_REQUEST_ROWS - WINDOW_PAGE_SIZE
+                for tile in pl.range(worker, groups * WINDOW_PAGE_SIZE // WINDOW_FULL_ROW_TILE, workers):
+                    group = tile // (WINDOW_PAGE_SIZE // WINDOW_FULL_ROW_TILE)
+                    page_token = group * WINDOW_GROUP_ROWS + WINDOW_GROUP_ROWS - WINDOW_PAGE_SIZE
                     page_slot = pl.tile.read(table, [page_token])
                     last_page = True
-                    for later in pl.range(request + 1, requests):
-                        later_token = (later + 1) * WINDOW_REQUEST_ROWS - WINDOW_PAGE_SIZE
+                    for later in pl.range(group + 1, groups):
+                        later_token = (later + 1) * WINDOW_GROUP_ROWS - WINDOW_PAGE_SIZE
                         if page_slot == pl.tile.read(table, [later_token]):
                             last_page = False
-                    if last_page:
+                    if page_slot >= 0 and last_page:
                         offset = tile % (WINDOW_PAGE_SIZE // WINDOW_FULL_ROW_TILE) * WINDOW_FULL_ROW_TILE
                         _written = _publish_window_run(source, gamma, cosine, sine, cache_bytes, page_token + offset,
                                                     page_slot + offset, source_column, WINDOW_FULL_ROW_TILE)
@@ -1883,7 +1888,10 @@ def prefill_window_kv(
     flat = pl.reshape(window, [pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1), WINDOW_CACHE_BYTES])
     cache_bytes = pl.reshape(window, [1, pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1) * WINDOW_CACHE_BYTES])
     if current_count >= WINDOW_PAGE_SIZE:
-        workers = pl.min((current_count + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE, pl.system.available_aiv_count())
+        # Each worker checks the entire slot table. Keep at least one worker per stripe of a retained page.
+        stripes = WINDOW_PAGE_SIZE // WINDOW_OWNER_ROWS
+        workers = pl.min(pl.max(stripes, (current_count + WINDOW_HALF_PAGE - 1) // WINDOW_HALF_PAGE),
+                         pl.system.available_aiv_count())
     else:
         workers = pl.max(1, pl.min(current_count, pl.min(WINDOW_PUBLISH_WORKER_TILE, pl.system.available_aiv_count())))
     # Publish from this layer's projection even when later layers reuse the attention workspace.
