@@ -1962,15 +1962,18 @@ AICORE inline void store_routed_panel(uint32_t destination, uint32_t zn_base, ui
 #endif
 
 #if defined(__DAV_CUBE__) || defined(__CPU_SIM)
-template <uint32_t BlockK, uint32_t MadK, uint32_t MadN>
+// AIV interleaves W1/W3 into one 256-column panel. W2 retains the two
+// contiguous 128-column subpanels packed by mega_moe.py::_resident_weight.
+template <uint32_t BlockK, uint32_t MadK, uint32_t MadN, uint32_t PanelN>
 AICORE inline void copy_zn_l1_to_l0b(uint32_t destination, uint32_t source, uint32_t k_begin, uint32_t n_begin) {
-    using Mat = pto::Tile<pto::TileType::Mat, float8_e4m3_t, BlockK, 256, pto::BLayout::RowMajor,
-                          BlockK, 256, pto::SLayout::ColMajor, 512>;
+    static_assert(PanelN % MadN == 0);
+    using Mat = pto::Tile<pto::TileType::Mat, float8_e4m3_t, BlockK, PanelN, pto::BLayout::RowMajor,
+                          BlockK, PanelN, pto::SLayout::ColMajor, 512>;
     Mat tile;
     pto::TileRight<float8_e4m3_t, MadK, MadN> right;
-    pto::TASSIGN(tile, source);
+    pto::TASSIGN(tile, source + (n_begin / PanelN) * BlockK * PanelN);
     pto::TASSIGN(right, destination);
-    pto::TEXTRACT(right, tile, k_begin, n_begin);
+    pto::TEXTRACT(right, tile, k_begin, n_begin % PanelN);
 }
 
 // The resident routed scale layout written by mega_moe.py::_resident_weight is
@@ -2795,8 +2798,11 @@ __aicore__ inline void aic_gemm_pipeline(__gm__ uint8_t* buffer, uint32_t num_to
                         #if defined(__DAV_CUBE__)
                         if (is_shared)
                             copy_l1_to_l0b(l0b_stage, shared_l1b[l1_stage_idx], n_idx, k_mad_idx);
+                        else if (is_linear1)
+                            cann_weights::copy_zn_l1_to_l0b<BLOCK_K, MAD_K, MAD_N, BLOCK_N>(
+                                l0b_stage.addr, l1b[l1_stage_idx].addr, k_mad_idx, n_idx);
                         else
-                            cann_weights::copy_zn_l1_to_l0b<BLOCK_K, MAD_K, MAD_N>(
+                            cann_weights::copy_zn_l1_to_l0b<BLOCK_K, MAD_K, MAD_N, BLOCK_N / 2>(
                                 l0b_stage.addr, l1b[l1_stage_idx].addr, k_mad_idx, n_idx);
                         #endif
                         #else
