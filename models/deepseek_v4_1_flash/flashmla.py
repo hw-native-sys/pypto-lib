@@ -53,10 +53,10 @@ PREFILL_KV_ROWS = pl.dynamic("flashmla_kv_rows")
 # Model config
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
 WIDTH = LOCAL_H * HEAD_DIM
-D = FLASH.hidden_size
 WINDOW_KEYS, INDEX_TOPK = FLASH.sliding_window, FLASH.index_topk
 SOFTMAX_SCALE = HEAD_DIM**-0.5
 RESCALE_THRESHOLD = 6.0
+FP32_LOWEST = -3.4028234663852886e38
 SCALE_PAIRS = WIDTH // (2 * MX_GROUP)
 
 # Tiling
@@ -65,14 +65,159 @@ MERGE_MAP_ROWS = 32768
 HEAD_TILE = LOCAL_H // 2
 KEY_TILE = 64
 LANE_WIDTH = HEAD_TILE * HEAD_DIM
+SUM_LANES = 8
+MAX_TRIM_JOBS = 64
+FLAG_OFFSET = HEAD_TILE * (3 + SUM_LANES)
+STATE_SIZE = FLAG_OFFSET + HEAD_TILE
+# TPipe occupies events 0..9 and their second-lane counterparts.
+RESCALE_EVENT = 12
+PANEL_COUNT = (WINDOW_KEYS + INDEX_TOPK) // KEY_TILE
+SUM_BASE = 3 * HEAD_TILE
 
 # V2C slots hold both lanes. C2V slots hold one lane.
 QUERY_BYTES = WIDTH * 2
 KV_BYTES = KEY_TILE * HEAD_DIM * 2
-KV_BUFFER_BYTES = 2 * KV_BYTES
+# Four slots let a QK pair straddle the FIFO credit boundary after an odd tail.
+KV_SLOTS = 4
+KV_BUFFER_BYTES = KV_SLOTS * KV_BYTES
 PROB_BYTES = LOCAL_H * KEY_TILE * 2
 SCORE_BYTES = HEAD_TILE * KEY_TILE * 4
 PV_BYTES = LANE_WIDTH * 4
+
+
+@pl.jit.inline(auto_scope=False)
+def _query_range(active: pl.Scalar[pl.INT32], packed: pl.constexpr):
+    """Decode assigns contiguous runs for window reuse. Prefill stripes queries across cores."""
+    worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    if packed:
+        size = active // workers
+        extra = active % workers
+        first = worker * size + pl.min(worker, extra)
+        last = (worker + 1) * size + pl.min(worker + 1, extra)
+        step = pl.cast(1, pl.INDEX)
+    else:
+        first = worker
+        last = pl.cast(active, pl.INDEX)
+        step = workers
+    return first, last, step
+
+
+@pl.jit.inline(auto_scope=False)
+def _scan_tail_tiles(indices: pl.Tensor, bounds: pl.Tensor, active: pl.Scalar[pl.INT32],
+                     workers: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX]):
+    """Preserve interior holes and the two window panels. Both peers read the same GM bound."""
+    with pl.spmd(workers, name_hint="flash_mla_live_ends"):
+        worker = pl.tile.get_block_idx()
+        limit = pl.cast(rows, pl.UINT32)
+        for token in pl.range(worker, active, workers):
+            end = pl.tile.create([8], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+            if active <= worker + workers * MAX_TRIM_JOBS:
+                raw = pl.tile.create([1, INDEX_TOPK], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+                raw = pl.tile.gather_row(raw, indices, [0, 0], [token, WINDOW_KEYS], [1, INDEX_TOPK],
+                                         valid_shape=[1, pl.tensor.dim(indices, 1) - WINDOW_KEYS])
+                ids = pl.tile.reshape(raw, [INDEX_TOPK])
+                with pl.reg_scope():
+                    mask = pl.reg.full_mask(lanes=KEY_TILE)
+                    last = pl.reg.broadcast(WINDOW_KEYS, lanes=KEY_TILE, dtype=pl.INT32)
+                    for t in pl.unroll(INDEX_TOPK // KEY_TILE):
+                        slots = pl.reg.load(ids, t * KEY_TILE, lanes=KEY_TILE)
+                        idx = pl.reg.interpret_cast(slots, dtype=pl.UINT32)
+                        live = pl.reg.compares(idx, limit, mask, predicate="lt")
+                        bound = pl.cast(WINDOW_KEYS + (t + 1) * KEY_TILE, pl.INT32)
+                        value = pl.reg.broadcast(bound, lanes=KEY_TILE, dtype=pl.INT32)
+                        last = pl.reg.select(live, value, last)
+                    count = pl.reg.reduce_max(last, mask)
+                    _end = pl.reg.store(end, 0, pl.reg.broadcast(count, lanes=8, dtype=pl.INT32))
+            else:
+                with pl.reg_scope():
+                    full = pl.reg.broadcast(WINDOW_KEYS + INDEX_TOPK, lanes=8, dtype=pl.INT32)
+                    _all = pl.reg.store(end, 0, full)
+            pl.store(pl.tile.reshape(end, [1, 8]), [token, 0], bounds)
+    return bounds
+
+
+@pl.jit.inline(auto_scope=False)
+def _key_count(bounds: pl.Tensor, token: pl.Scalar[pl.INDEX], keys: pl.Scalar[pl.INDEX], packed: pl.constexpr):
+    count = keys
+    if not packed:
+        if keys == WINDOW_KEYS + INDEX_TOPK:
+            count = pl.cast(pl.tensor.read(bounds, [token, 0], cache=pl.CachePolicy.DCACHE_BYPASS), pl.INDEX)
+    return count
+
+
+@pl.jit.inline(auto_scope=False)
+def _needs_flush(flags: pl.Tensor, worker: pl.Scalar[pl.INDEX], block: pl.Scalar[pl.INDEX]):
+    a = pl.tensor.read(flags, [worker, block * 2], cache=pl.CachePolicy.DCACHE_BYPASS)
+    b = pl.tensor.read(flags, [worker, block * 2 + 1], cache=pl.CachePolicy.DCACHE_BYPASS)
+    return a + b
+
+
+@pl.jit.inline(auto_scope=False)
+def _cube_qk(
+    query: pl.Tile[[LOCAL_H, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    kv: pl.Tile[[KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    width: pl.constexpr,
+):
+    score = pl.tile.create([LOCAL_H, KEY_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+    keys_t = pl.tile.transpose_view(kv)
+    for col in pl.range(0, HEAD_DIM, width):
+        q = pl.tile.extract(query, 0, col, [LOCAL_H, width], target_memory=pl.Mem.Left)
+        k = pl.tile.extract(keys_t, col, 0, [width, KEY_TILE], target_memory=pl.Mem.Right)
+        score = pl.tile.matmul_acc(score, q, k, init_cond=col == 0)
+    pl.system.tpush_to_aiv(score, split=1, id=3)
+
+
+@pl.jit.inline(auto_scope=False)
+def _cube_pv(
+    acc: pl.Tile[[LOCAL_H, HEAD_DIM], pl.FP32, pl.Mem.Acc],
+    kv: pl.Tile[[KEY_TILE, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    flags: pl.Tensor, worker: pl.Scalar[pl.INDEX], block: pl.Scalar[pl.INDEX], width: pl.constexpr,
+):
+    """Flush L0C before adding a panel in a new reference frame on either AIV."""
+    prob = pl.system.tpop_from_aiv(shape=[LOCAL_H, KEY_TILE], dtype=pl.BF16, split=1, id=2)
+    reset = pl.cast(1, pl.INT32)
+    if block > 0:
+        pl.system.wait_intra_block(RESCALE_EVENT, pipe=pl.PipeType.S)
+        pl.system.wait_intra_block(RESCALE_EVENT + 16, pipe=pl.PipeType.S)
+        reset = _needs_flush(flags, worker, block)
+        pl.system.set_intra_block(RESCALE_EVENT, pipe=pl.PipeType.S)
+        pl.system.set_intra_block(RESCALE_EVENT + 16, pipe=pl.PipeType.S)
+        if reset > 0:
+            pl.system.tpush_to_aiv(acc, split=1, id=4)
+    lhs = pl.tile.move(prob, target_memory=pl.Mem.Left)
+    for col in pl.range(0, HEAD_DIM, width):
+        value = pl.tile.extract(kv, 0, col, [KEY_TILE, width], target_memory=pl.Mem.Right)
+        frag = pl.tile.slice(acc, [LOCAL_H, width], [0, col])
+        _pv = pl.tile.matmul_acc(frag, lhs, value, init_cond=reset > 0)
+    pl.system.tfree_to_aiv(prob, id=2)
+    return acc
+
+
+@pl.jit.inline(auto_scope=False)
+def _cube_panels(
+    query: pl.Tile[[LOCAL_H, HEAD_DIM], pl.BF16, pl.Mem.Mat],
+    count: pl.Scalar[pl.INDEX], flags: pl.Tensor, width: pl.constexpr,
+):
+    worker = pl.tile.get_block_idx()
+    acc = pl.tile.create([LOCAL_H, HEAD_DIM], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+    # Issue QK[k+1] before PV[k]. Each pop and free must refer to the same
+    # SSA value, so keep both KV panels in this iteration and drain an odd tail.
+    for pair in pl.range(count // (2 * KEY_TILE)):
+        left = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
+        _cube_qk(query, left, width)
+        right = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
+        _cube_qk(query, right, width)
+        acc = _cube_pv(acc, left, flags, worker, pair * 2, width)
+        pl.system.tfree_to_aiv(left, id=1)
+        acc = _cube_pv(acc, right, flags, worker, pair * 2 + 1, width)
+        pl.system.tfree_to_aiv(right, id=1)
+    if count % (2 * KEY_TILE) != 0:
+        tail = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
+        _cube_qk(query, tail, width)
+        acc = _cube_pv(acc, tail, flags, worker, count // KEY_TILE - 1, width)
+        pl.system.tfree_to_aiv(tail, id=1)
+    pl.system.tpush_to_aiv(acc, split=1, id=4)
 
 
 @pl.jit.incore(level=pl.Level.AIC)
@@ -80,8 +225,11 @@ def _mla_cube(
     q: pl.Tensor,
     indices: pl.Tensor,
     ci: pl.Tensor,
+    bounds: pl.Tensor,
+    flags: pl.Tensor,
     active: pl.Scalar[pl.INT32],
     keys: pl.Scalar[pl.INDEX],
+    packed: pl.constexpr,
 ):
     """Keep the rotated query and each shared K/V panel in L1 through both products."""
     pl.func_attr({"split_aiv": True})
@@ -91,21 +239,21 @@ def _mla_cube(
     scores = pl.system.import_peer_buffer(name="scores", peer_func="_mla_vector")
     values = pl.system.import_peer_buffer(name="values", peer_func="_mla_vector")
     pl.system.aic_initialize_pipe(v2c_consumer_buf=query_buf, dir_mask=2, slot_size=QUERY_BYTES, slot_num=1, id=0)
-    pl.system.aic_initialize_pipe(v2c_consumer_buf=kv_buf, dir_mask=2, slot_size=KV_BYTES, slot_num=2, id=1)
+    pl.system.aic_initialize_pipe(v2c_consumer_buf=kv_buf, dir_mask=2, slot_size=KV_BYTES, slot_num=KV_SLOTS, id=1)
     pl.system.aic_initialize_pipe(v2c_consumer_buf=prob_buf, dir_mask=2, slot_size=PROB_BYTES, slot_num=1, id=2)
     pl.system.aic_initialize_pipe(scores, dir_mask=1, slot_size=SCORE_BYTES, slot_num=1, id=3)
     pl.system.aic_initialize_pipe(values, dir_mask=1, slot_size=PV_BYTES, slot_num=1, id=4)
-    for token in pl.range(pl.tile.get_block_idx(), active, pl.tile.get_block_num()):
+    first, last, step = _query_range(active, packed)
+    for token in pl.range(first, last, step):
+        count = _key_count(bounds, token, keys, packed)
         query = pl.system.tpop_from_aiv(shape=[LOCAL_H, HEAD_DIM], dtype=pl.BF16, split=1, id=0)
-        for k in pl.range(0, keys, KEY_TILE):
-            kv = pl.system.tpop_from_aiv(shape=[KEY_TILE, HEAD_DIM], dtype=pl.BF16, split=1, id=1)
-            qk = pl.tile.matmul(query, pl.tile.transpose_view(kv))
-            pl.system.tpush_to_aiv(qk, split=1, id=3)
-            prob = pl.system.tpop_from_aiv(shape=[LOCAL_H, KEY_TILE], dtype=pl.BF16, split=1, id=2)
-            pv = pl.tile.matmul(prob, kv)
-            pl.system.tfree_to_aiv(prob, id=2)
-            pl.system.tfree_to_aiv(kv, id=1)
-            pl.system.tpush_to_aiv(pv, split=1, id=4)
+        if packed:
+            _cube_panels(query, count, flags, 128)
+        else:
+            if keys == WINDOW_KEYS:
+                _cube_panels(query, count, flags, 64)
+            else:
+                _cube_panels(query, count, flags, 128)
         pl.system.tfree_to_aiv(query, id=0)
 
 
@@ -135,8 +283,8 @@ def _rotate_tail(
                 real = pl.reg.add(pl.reg.mul(even, c, half), pl.reg.mul(odd, s, half), half)
                 imag = pl.reg.sub(pl.reg.mul(odd, c, half), pl.reg.mul(even, s, half), half)
             else:
-                real = pl.reg.sub(pl.reg.mul(even, c, half), pl.reg.mul(odd, s, half), half)
-                imag = pl.reg.add(pl.reg.mul(odd, c, half), pl.reg.mul(even, s, half), half)
+                real = pl.reg.mula(pl.reg.mul(odd, pl.reg.neg(s, half), half), even, c, half)
+                imag = pl.reg.mula(pl.reg.mul(even, s, half), odd, c, half)
             rotated, _unused = pl.reg.intlv(real, imag)
             if inverse:
                 out = rotated
@@ -164,53 +312,95 @@ def _pack_nz(src: pl.Tile[[LANE_WIDTH], pl.BF16, pl.Mem.Vec]):
 
 
 @pl.jit.inline(auto_scope=False)
+def _sort_indices(
+    ids: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
+    start: pl.Scalar[pl.INDEX], length: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+):
+    """Sort each unsigned pair, retaining both positions even when both indices are invalid."""
+    limit = pl.cast(rows, pl.UINT32)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=KEY_TILE)
+        missing = pl.reg.broadcast(-1, lanes=KEY_TILE, dtype=pl.INT32)
+        for block in pl.hardware_loop(length // KEY_TILE):
+            slot = pl.reg.load(ids, start + block * KEY_TILE, lanes=KEY_TILE)
+            unsigned = pl.reg.interpret_cast(slot, dtype=pl.UINT32)
+            even, odd = pl.reg.dintlv(unsigned, unsigned)
+            small = pl.reg.minimum(even, odd, full)
+            large = pl.reg.maximum(even, odd, full)
+            sorted_ids, _unused = pl.reg.intlv(small, large)
+            valid = pl.reg.compares(sorted_ids, limit, full, predicate="lt")
+            physical = pl.reg.interpret_cast(sorted_ids, dtype=pl.INT32)
+            _ids = pl.reg.store(ids, start + block * KEY_TILE, pl.reg.select(valid, physical, missing))
+    return ids
+
+
+@pl.jit.inline(auto_scope=False)
+def _consecutive_window(ids: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec]):
+    """All 128 sorted indices must be valid and share a common starting offset."""
+    result = pl.tile.create([8], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=KEY_TILE)
+        left = pl.reg.load(ids, 0, lanes=KEY_TILE)
+        right = pl.reg.load(ids, KEY_TILE, lanes=KEY_TILE)
+        lo = pl.reg.sub(left, pl.reg.index_gen(0, lanes=KEY_TILE, dtype=pl.INT32), full)
+        hi = pl.reg.sub(right, pl.reg.index_gen(KEY_TILE, lanes=KEY_TILE, dtype=pl.INT32), full)
+        base = pl.reg.reduce_min(pl.reg.minimum(lo, hi, full), full)
+        end = pl.reg.reduce_max(pl.reg.maximum(lo, hi, full), full)
+        same = pl.reg.compare(base, end, pl.reg.full_mask(lanes=1), predicate="eq")
+        missing = pl.reg.broadcast(-1, lanes=1, dtype=pl.INT32)
+        _first = pl.reg.store(result, 0, pl.reg.select(same, base, missing))
+    return pl.tile.read(result, [0])
+
+
+@pl.jit.inline(auto_scope=False)
 def _gather_panel(
     cache: pl.Tensor,
-    indices: pl.Tensor,
-    ids: pl.Tile[[KEY_TILE], pl.INT32, pl.Mem.Vec],
-    token: pl.Scalar[pl.INDEX],
+    ids: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
     start: pl.Scalar[pl.INDEX],
     lane: pl.Scalar[pl.INDEX],
+    contiguous: pl.Scalar[pl.INT32],
+    stride: pl.constexpr,
+    width: pl.constexpr,
     packed: pl.constexpr,
     fp4: pl.constexpr,
 ):
-    """Gather one lane's physical KV rows and retain the mask for all 64 keys."""
-    slots = pl.load(indices, [token, start], [1, KEY_TILE], target_memory=pl.Mem.Vec)
-    loaded = pl.tile.reshape(slots, [KEY_TILE])
-    limit = pl.cast(pl.tensor.dim(cache, 0), pl.UINT32)
+    """Gather one lane's 32 KV rows with a bulk transfer or strided two-row windows."""
     if packed:
-        raw = pl.tile.create([KEY_TILE // 2, CACHE_ROW_TILE], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-        words = pl.tile.reinterpret_view(raw, pl.UINT16, shape=[KEY_TILE // 2 * CACHE_ROW_TILE // 2])
-        size = KEY_TILE // 2 * CACHE_ROW_TILE // 2
+        raw = pl.tile.create([KEY_TILE // 2, stride], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+        words = pl.tile.reinterpret_view(raw, pl.UINT16, shape=[KEY_TILE // 2 * stride // 2])
+        size = KEY_TILE // 2 * stride // 2
     else:
         raw = pl.tile.create([KEY_TILE // 2, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
         words = pl.tile.reinterpret_view(raw, pl.UINT16, shape=[KEY_TILE // 2 * HEAD_DIM])
         size = KEY_TILE // 2 * HEAD_DIM
-    with pl.reg_scope():
-        full = pl.reg.full_mask(lanes=KEY_TILE)
-        physical = pl.reg.load(loaded, 0, lanes=KEY_TILE)
-        unsigned = pl.reg.interpret_cast(physical, dtype=pl.UINT32)
-        live = pl.reg.compares(unsigned, limit, full, predicate="lt")
-        missing = pl.reg.broadcast(-1, lanes=KEY_TILE, dtype=pl.INT32)
-        _ids = pl.reg.store(ids, 0, pl.reg.select(live, physical, missing))
-        zero = pl.reg.broadcast(0, lanes=128, dtype=pl.UINT16)
-        for chunk in pl.hardware_loop(size // 128):
-            _clear = pl.reg.store(words, chunk * 128, zero)
 
-    for row in pl.range(KEY_TILE // 2):
-        slot = pl.tile.read(ids, [lane * (KEY_TILE // 2) + row])
-        if slot >= 0:
-            src = pl.cast(slot, pl.INDEX)
-            if packed:
-                if fp4:
-                    width = COMPRESSED_CACHE_BYTES
+    slot = start + lane * (KEY_TILE // 2)
+    if contiguous >= 0:
+        src = pl.cast(contiguous, pl.INDEX) + slot
+        raw = pl.tile.gather_row(raw, cache, [0, 0], [src, 0], [KEY_TILE // 2, stride],
+                                 valid_shape=[KEY_TILE // 2, width])
+    else:
+        with pl.reg_scope():
+            zero = pl.reg.broadcast(0, lanes=128, dtype=pl.UINT16)
+            for chunk in pl.hardware_loop(size // 128):
+                _clear = pl.reg.store(words, chunk * 128, zero)
+        for pair in pl.range(KEY_TILE // 4):
+            row = pair * 2
+            first = pl.tile.read(ids, [slot + row])
+            second = pl.tile.read(ids, [slot + row + 1])
+            if first >= 0:
+                src = pl.cast(first, pl.INDEX)
+                if second > first:
+                    step = pl.cast(second - first, pl.INDEX)
+                    view = pl.tensor.view(cache, [2, pl.tensor.dim(cache, 1)], offsets=[src, 0], steps=[step, 1])
+                    raw = pl.tile.gather_row(raw, view, [row, 0], [0, 0], [2, stride], valid_shape=[2, width])
                 else:
-                    width = WINDOW_CACHE_BYTES
-                raw = pl.tile.gather_row(raw, cache, [row, 0], [src, 0], [1, CACHE_ROW_TILE], valid_shape=[1, width])
-            else:
-                raw = pl.tile.gather_row(raw, cache, [row, 0], [src, 0], [1, HEAD_DIM])
+                    # Tensor views require a positive step. Repeat equal rows explicitly.
+                    for dup in pl.unroll(2):
+                        raw = pl.tile.gather_row(raw, cache, [row + dup, 0], [src, 0], [1, stride],
+                                                 valid_shape=[1, width])
     if packed:
-        panel = _unpack_cache_rows(raw, KEY_TILE // 2, fp4, True)
+        panel = _unpack_cache_rows(raw, KEY_TILE // 2, stride, fp4, True)
     else:
         panel = _pack_nz(pl.tile.reshape(raw, [LANE_WIDTH]))
     pl.system.tpush_to_aic(panel, split=1, id=1)
@@ -219,10 +409,11 @@ def _gather_panel(
 @pl.jit.inline(auto_scope=False)
 def _online_softmax(
     scores: pl.Tile[[HEAD_TILE, KEY_TILE], pl.FP32, pl.Mem.Vec],
-    ids: pl.Tile[[KEY_TILE], pl.INT32, pl.Mem.Vec],
-    state: pl.Tile[[4 * HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    ids: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
+    start: pl.Scalar[pl.INDEX],
+    state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
 ):
-    """Track the running maximum, PV reference, denominator and PV correction per head."""
+    """Keep raw QK maxima, the PV reference, the PV correction and eight partial sums per head."""
     probabilities: pl.Tile[
         [HEAD_TILE, KEY_TILE], pl.BF16, pl.Mem.Vec,
         pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
@@ -232,69 +423,100 @@ def _online_softmax(
     with pl.reg_scope():
         cols = pl.reg.full_mask(lanes=KEY_TILE)
         heads = pl.reg.full_mask(lanes=HEAD_TILE)
-        floor = pl.reg.broadcast(-1e30, lanes=KEY_TILE, dtype=pl.FP32)
-        live = pl.reg.compares(pl.reg.load(ids, 0, lanes=KEY_TILE), 0, cols, predicate="ge")
+        floor = pl.reg.broadcast(FP32_LOWEST, lanes=KEY_TILE, dtype=pl.FP32)
+        live = pl.reg.compares(pl.reg.load(ids, start, lanes=KEY_TILE), 0, cols, predicate="ge")
         prev_max = pl.reg.load(state, 0, lanes=HEAD_TILE)
         prev_ref = pl.reg.load(state, HEAD_TILE, lanes=HEAD_TILE)
-        prev_sum = pl.reg.load(state, 2 * HEAD_TILE, lanes=HEAD_TILE)
         for head in pl.hardware_loop(HEAD_TILE):
             qk = pl.reg.load(dots, head * KEY_TILE, lanes=KEY_TILE)
-            logits = pl.reg.muls(qk, SOFTMAX_SCALE, cols)
-            peak = pl.reg.reduce_max(pl.reg.select(live, logits, floor), cols)
+            peak = pl.reg.reduce_max(pl.reg.select(live, qk, floor), cols)
             _peak = pl.reg.store(state, head, peak)
 
         peaks = pl.reg.load(state, 0, lanes=HEAD_TILE)
         running = pl.reg.maximum(peaks, prev_max, heads)
-        delta = pl.reg.reduce_max(pl.reg.sub(running, prev_ref, heads), heads)
+        # FlashMLA scales the difference of raw maxima, including at the threshold.
+        diff = pl.reg.sub(running, prev_ref, heads)
+        delta = pl.reg.reduce_max(pl.reg.muls(diff, SOFTMAX_SCALE, heads), heads)
         increase = pl.reg.broadcast(delta, lanes=HEAD_TILE, dtype=pl.FP32)
         rescale = pl.reg.compares(increase, RESCALE_THRESHOLD, heads, predicate="gt")
         reference = pl.reg.select(rescale, running, prev_ref)
-        alpha = pl.reg.expdif(prev_ref, reference, heads)
+        alpha = pl.reg.exp(pl.reg.muls(pl.reg.sub(prev_ref, reference, heads), SOFTMAX_SCALE, heads), heads)
         _maximum = pl.reg.store(state, 0, running)
         _scale = pl.reg.store(state, HEAD_TILE, reference)
-        _alpha = pl.reg.store(state, 3 * HEAD_TILE, alpha)
+        _alpha = pl.reg.store(state, 2 * HEAD_TILE, alpha)
+        one = pl.reg.broadcast(1, lanes=HEAD_TILE, dtype=pl.INT32)
+        zero = pl.reg.broadcast(0, lanes=HEAD_TILE, dtype=pl.INT32)
+        flag = pl.reg.interpret_cast(pl.reg.select(rescale, one, zero), dtype=pl.FP32)
+        _flag = pl.reg.store(state, FLAG_OFFSET, flag)
 
+        # Each of eight sums receives one adjacent pair per 16-key group.
+        # Keep them separate across panels until the final denominator reduction.
+        first_eight = pl.reg.active_mask(SUM_LANES, lanes=KEY_TILE)
+        pos = pl.reg.index_gen(0, lanes=KEY_TILE, dtype=pl.UINT32)
+        group = pl.reg.bitwise_and(pos, pl.reg.broadcast(7, lanes=KEY_TILE, dtype=pl.UINT32), cols)
         for row in pl.hardware_loop(HEAD_TILE):
             qk = pl.reg.load(dots, row * KEY_TILE, lanes=KEY_TILE)
             logits = pl.reg.muls(qk, SOFTMAX_SCALE, cols)
             ref = pl.reg.load(state, HEAD_TILE + row, lanes=1)
             center = pl.reg.broadcast(ref, lanes=KEY_TILE, dtype=pl.FP32)
-            weights = pl.reg.expdif(logits, center, live)
-            tile_sum = pl.reg.reduce_sum(weights, cols, reassoc=True)
-            _sum = pl.reg.store(state, 2 * HEAD_TILE + row, tile_sum)
+            weights = pl.reg.expdif(logits, pl.reg.muls(center, SOFTMAX_SCALE, cols), live)
+            even, odd = pl.reg.dintlv(weights, weights)
+            pair_sum = pl.reg.add(even, odd, cols)
+            base = SUM_BASE + row * SUM_LANES
+            partial = pl.reg.gather(state, group, first_eight, base_offset=base)
+            corr = pl.reg.load(state, 2 * HEAD_TILE + row, lanes=1)
+            sums = pl.reg.mul(partial, pl.reg.broadcast(corr, lanes=KEY_TILE, dtype=pl.FP32), first_eight)
+            for i in pl.unroll(4):
+                idx = pl.reg.adds(group, pl.cast(i * SUM_LANES, pl.UINT32), cols)
+                sums = pl.reg.add(sums, pl.reg.gather_lanes(pair_sum, idx), first_eight)
+            _sum = pl.reg.store(state, base, sums, first_eight)
             bf = pl.reg.convert(weights, dtype=pl.BF16, rounding="R", saturate=False)
             _prob = pl.reg.store(probabilities, row * 16, bf, block_stride=HEAD_TILE + 1)
-        partial = pl.reg.load(state, 2 * HEAD_TILE, lanes=HEAD_TILE)
-        total = pl.reg.add(pl.reg.mul(prev_sum, alpha, heads), partial, heads)
-        _total = pl.reg.store(state, 2 * HEAD_TILE, total)
     return probabilities
 
 
 @pl.jit.inline(auto_scope=False)
 def _accumulate_pv(
     acc: pl.Tile[[LANE_WIDTH], pl.FP32, pl.Mem.Vec],
-    state: pl.Tile[[4 * HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
+    final: pl.constexpr,
 ):
     pv = pl.system.tpop_from_aic(shape=[HEAD_TILE, HEAD_DIM], dtype=pl.FP32, split=1, id=4)
     partial = pl.tile.reshape(pv, [LANE_WIDTH])
     with pl.reg_scope():
         mask = pl.reg.full_mask(lanes=64)
         for head in pl.hardware_loop(HEAD_TILE):
-            alpha = pl.reg.load(state, 3 * HEAD_TILE + head, lanes=1)
+            alpha = pl.reg.load(state, 2 * HEAD_TILE + head, lanes=1)
             factor = pl.reg.broadcast(alpha, lanes=64, dtype=pl.FP32)
             for col in pl.hardware_loop(HEAD_DIM // 64):
                 offset = head * HEAD_DIM + col * 64
                 prior = pl.reg.load(acc, offset, lanes=64)
                 current = pl.reg.load(partial, offset, lanes=64)
-                update = pl.reg.add(pl.reg.mul(prior, factor, mask), current, mask)
+                merged = pl.reg.add(prior, current, mask)
+                if final:
+                    update = merged
+                else:
+                    update = pl.reg.mul(merged, factor, mask)
                 _acc = pl.reg.store(acc, offset, update)
     pl.system.tfree_to_aic(pv, id=4)
 
 
 @pl.jit.inline(auto_scope=False)
+def _consume_flush(
+    acc: pl.Tile[[LANE_WIDTH], pl.FP32, pl.Mem.Vec],
+    state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
+    flags: pl.Tensor, worker: pl.Scalar[pl.INDEX], block: pl.Scalar[pl.INDEX],
+):
+    pl.system.wait_intra_block(RESCALE_EVENT, pipe=pl.PipeType.S)
+    reset = _needs_flush(flags, worker, block)
+    if reset > 0:
+        _accumulate_pv(acc, state, False)
+
+
+@pl.jit.inline(auto_scope=False)
 def _finish_mla(
     acc: pl.Tile[[LANE_WIDTH], pl.FP32, pl.Mem.Vec],
-    state: pl.Tile[[4 * HEAD_TILE], pl.FP32, pl.Mem.Vec],
+    state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
     sinks: pl.Tile[[HEAD_TILE], pl.FP32, pl.Mem.Vec],
     cosine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
     sine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
@@ -302,14 +524,19 @@ def _finish_mla(
     """Combine the sink once and quantize the inverse-rotated FP32 result."""
     with pl.reg_scope():
         heads = pl.reg.full_mask(lanes=HEAD_TILE)
+        for i in pl.hardware_loop(HEAD_TILE // 8):
+            sums = pl.reg.load(state, SUM_BASE + i * 64, lanes=64)
+            denom8 = pl.reg.reduce_sum(sums, pl.reg.full_mask(lanes=64), reassoc=True, group_size=SUM_LANES)
+            _denom = pl.reg.store(state, 2 * HEAD_TILE + i * 8, denom8)
+        peak = pl.reg.load(state, 0, lanes=HEAD_TILE)
+        live = pl.reg.compares(peak, FP32_LOWEST, heads, predicate="gt")
         ref = pl.reg.load(state, HEAD_TILE, lanes=HEAD_TILE)
         denom = pl.reg.load(state, 2 * HEAD_TILE, lanes=HEAD_TILE)
         sink = pl.reg.load(sinks, 0, lanes=HEAD_TILE)
-        peak = pl.reg.maximum(ref, sink, heads)
-        corr = pl.reg.expdif(ref, peak, heads)
-        mass = pl.reg.expdif(sink, peak, heads)
-        total = pl.reg.add(pl.reg.mul(denom, corr, heads), mass, heads)
-        _normalizer = pl.reg.store(state, 0, pl.reg.div(corr, pl.reg.maximums(total, 1.0, heads), heads))
+        mass = pl.reg.expdif(sink, pl.reg.muls(ref, SOFTMAX_SCALE, heads), live)
+        total = pl.reg.add(denom, mass, heads)
+        ones = pl.reg.broadcast(1.0, lanes=HEAD_TILE, dtype=pl.FP32)
+        _normalizer = pl.reg.store(state, 0, pl.reg.div(ones, total, live))
 
     rotated = _rotate_tail(acc, pl.FP32, cosine, sine, True)
     payload = pl.tile.create([LANE_WIDTH], dtype=pl.INT8, target_memory=pl.Mem.Vec)
@@ -320,25 +547,29 @@ def _finish_mla(
         pair = pl.reg.full_mask(lanes=2)
         for row in pl.hardware_loop(HEAD_TILE):
             factor = pl.reg.load(state, row, lanes=1)
-            norm = pl.reg.broadcast(factor, lanes=64, dtype=pl.FP32)
             for col in pl.hardware_loop(HEAD_DIM // 64):
                 offset = row * HEAD_DIM + col * 64
-                value = pl.reg.mul(pl.reg.load(rotated, offset, lanes=64), norm, mask)
+                value = pl.reg.load(rotated, offset, lanes=64)
                 amax = pl.reg.reduce_max(pl.reg.abs(value, mask), mask, group_size=MX_GROUP)
-                ratio = pl.reg.muls(pl.reg.maximums(amax, 1e-4, pair), 1.0 / 448.0, pair)
-                # Round up by the FP32 mantissa mask before extracting the biased exponent.
+                denorm = pl.reg.broadcast(factor, lanes=2, dtype=pl.FP32)
+                scaled = pl.reg.mul(amax, denorm, pair)
+                ratio = pl.reg.muls(pl.reg.maximums(scaled, 1e-4, pair), 1.0 / 448.0, pair)
                 bits = pl.reg.interpret_cast(ratio, dtype=pl.INT32)
-                exponent = pl.reg.shift_rights(pl.reg.adds(bits, 8388607, pair), 23, pair)
-                _scale = pl.reg.store(exponents, offset // MX_GROUP, exponent)
-                power = pl.reg.interpret_cast(pl.reg.shift_lefts(exponent, 23, pair), dtype=pl.FP32)
-                quant = pl.reg.div(value, pl.reg.group_broadcast(power, lanes=64), mask)
+                exponent = pl.reg.adds(pl.reg.shift_rights(pl.reg.adds(bits, -1, pair), 23, pair), 1, pair)
+                # The C++ scratch order is [token, 128-column fragment, head, 4 scale bytes].
+                sf = (col // 2 * HEAD_TILE + row) * 4 + (col % 2) * 2
+                _scale = pl.reg.store(exponents, sf, exponent)
+                inv = pl.reg.sub(pl.reg.broadcast(254, lanes=2, dtype=pl.INT32), exponent, pair)
+                power = pl.reg.interpret_cast(pl.reg.shift_lefts(inv, 23, pair), dtype=pl.FP32)
+                multiplier = pl.reg.mul(power, denorm, pair)
+                quant = pl.reg.mul(value, pl.reg.group_broadcast(multiplier, lanes=64), mask)
                 fp8 = pl.reg.convert(quant, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
                 _payload = pl.reg.store(payload, offset, pl.reg.interpret_cast(fp8, dtype=pl.INT8))
         for i in pl.hardware_loop(LANE_WIDTH // MX_GROUP // 64):
             words = pl.reg.load(exponents, i * 64, lanes=64)
             _codes = pl.reg.store(codes, i * 64, pl.reg.convert(words, dtype=pl.UINT8, saturate=False))
     data = pl.tile.reinterpret_view(payload, pl.FP8E4M3FN, shape=[1, LANE_WIDTH])
-    pairs = pl.tile.reinterpret_view(codes, pl.INT16, shape=[1, SCALE_PAIRS // 2])
+    pairs = pl.tile.reinterpret_view(codes, pl.INT16, shape=[4, HEAD_TILE * 2])
     return data, pairs
 
 
@@ -352,6 +583,8 @@ def _mla_vector(
     sin: pl.Tensor,
     extra: pl.Tensor,
     ci: pl.Tensor,
+    bounds: pl.Tensor,
+    flags: pl.InOut[pl.Tensor],
     payload: pl.Out[pl.Tensor],
     scratch: pl.Out[pl.Tensor],
     active: pl.Scalar[pl.INT32],
@@ -365,7 +598,7 @@ def _mla_vector(
     scores = pl.system.reserve_buffer(name="scores", size=SCORE_BYTES)
     values = pl.system.reserve_buffer(name="values", size=PV_BYTES)
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=query_buf, dir_mask=2, slot_size=QUERY_BYTES, slot_num=1, id=0)
-    pl.system.aiv_initialize_pipe(v2c_consumer_buf=kv_buf, dir_mask=2, slot_size=KV_BYTES, slot_num=2, id=1)
+    pl.system.aiv_initialize_pipe(v2c_consumer_buf=kv_buf, dir_mask=2, slot_size=KV_BYTES, slot_num=KV_SLOTS, id=1)
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=prob_buf, dir_mask=2, slot_size=PROB_BYTES, slot_num=1, id=2)
     pl.system.aiv_initialize_pipe(scores, dir_mask=1, slot_size=SCORE_BYTES, slot_num=1, id=3)
     pl.system.aiv_initialize_pipe(values, dir_mask=1, slot_size=PV_BYTES, slot_num=1, id=4)
@@ -373,51 +606,79 @@ def _mla_vector(
     stride = pl.tile.get_block_num()
     lane = pl.tile.get_subblock_idx()
     sinks = pl.load(sink, [lane * HEAD_TILE], [HEAD_TILE], target_memory=pl.Mem.Vec)
-    for token in pl.range(worker, active, stride):
+    first, last, step = _query_range(active, packed)
+    for token in pl.range(first, last, step):
+        count = _key_count(bounds, token, keys, packed)
         c = pl.load(cos, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
         s = pl.load(sin, [token, 0], [1, 32], target_memory=pl.Mem.Vec)
         cosine = pl.tile.reshape(c, [32])
         sine = pl.tile.reshape(s, [32])
-        query = pl.load(q, [token, lane * LANE_WIDTH], [1, LANE_WIDTH], target_memory=pl.Mem.Vec)
+        query = pl.load(q, [token, lane * LANE_WIDTH], [1, LANE_WIDTH],
+                        target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
         rotated_q = _rotate_tail(pl.tile.reshape(query, [LANE_WIDTH]), pl.BF16, cosine, sine, False)
         pl.system.tpush_to_aic(_pack_nz(rotated_q), split=1, id=0)
 
-        state = pl.tile.create([4 * HEAD_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        state = pl.tile.create([STATE_SIZE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         acc = pl.tile.create([LANE_WIDTH], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         with pl.reg_scope():
-            floor = pl.reg.broadcast(-1e30, lanes=64, dtype=pl.FP32)
+            floor = pl.reg.broadcast(FP32_LOWEST, lanes=64, dtype=pl.FP32)
             zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
             _max = pl.reg.store(state, 0, floor)
-            _denom = pl.reg.store(state, 2 * HEAD_TILE, zero)
+            for group in pl.hardware_loop(HEAD_TILE * SUM_LANES // 64):
+                _denom = pl.reg.store(state, SUM_BASE + group * 64, zero)
             for chunk in pl.hardware_loop(LANE_WIDTH // 64):
                 _init = pl.reg.store(acc, chunk * 64, zero)
 
-        ids = pl.tile.create([KEY_TILE], dtype=pl.INT32, target_memory=pl.Mem.Vec)
         window_keys = pl.tensor.dim(indices, 1)
+        original = pl.min(count, window_keys)
+        raw = pl.tile.create([1, INDEX_TOPK + WINDOW_KEYS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+        raw = pl.tile.gather_row(raw, indices, [0, 0], [token, 0], [1, INDEX_TOPK + WINDOW_KEYS],
+                                 valid_shape=[1, original])
+        if packed:
+            if count > window_keys:
+                raw = pl.tile.gather_row(raw, ci, [0, WINDOW_KEYS], [token, 0], [1, INDEX_TOPK],
+                                         valid_shape=[1, count - window_keys])
+        ids = pl.tile.reshape(raw, [INDEX_TOPK + WINDOW_KEYS])
+        ids = _sort_indices(ids, 0, original, pl.tensor.dim(kv, 0))
+        contiguous = pl.cast(-1, pl.INT32)
+        if packed:
+            if window_keys == WINDOW_KEYS:
+                contiguous = _consecutive_window(ids)
+            if count > window_keys:
+                ids = _sort_indices(ids, window_keys, count - window_keys, pl.tensor.dim(extra, 0))
         # Publish KV[k] while the cube computes PV[k-1]. Consume the previous
         # correction before softmax replaces it, then drain the last PV.
-        for k in pl.range(0, keys, KEY_TILE):
+        for k in pl.range(0, count, KEY_TILE):
             if packed:
                 if k < window_keys:
-                    _gather_panel(kv, indices, ids, token, k, lane, packed, False)
+                    _gather_panel(kv, ids, k, lane, contiguous, CACHE_ROW_TILE, WINDOW_CACHE_BYTES, packed, False)
                 else:
-                    _gather_panel(extra, ci, ids, token, k - window_keys, lane, packed, True)
+                    _gather_panel(extra, ids, k, lane, -1, COMPRESSED_CACHE_BYTES, COMPRESSED_CACHE_BYTES, packed, True)
             else:
-                _gather_panel(kv, indices, ids, token, k, lane, packed, False)
-            if k > 0:
-                _accumulate_pv(acc, state)
+                _gather_panel(kv, ids, k, lane, contiguous, HEAD_DIM, HEAD_DIM, packed, False)
+            if k > KEY_TILE:
+                _consume_flush(acc, state, flags, worker, k // KEY_TILE - 1)
             qk = pl.system.tpop_from_aic(shape=[HEAD_TILE, KEY_TILE], dtype=pl.FP32, split=1, id=3)
-            prob = _online_softmax(qk, ids, state)
+            prob = _online_softmax(qk, ids, k, state)
             pl.system.tfree_to_aic(qk, id=3)
+            if k > 0:
+                bits = pl.tile.reinterpret_view(state, pl.INT32)
+                trigger = pl.tile.read(bits, [FLAG_OFFSET])
+                pl.tensor.write(flags, [worker, k // KEY_TILE * 2 + lane], trigger, cache=pl.CachePolicy.DCACHE_BYPASS)
+                pl.system.fence()
+                pl.system.set_intra_block(RESCALE_EVENT, pipe=pl.PipeType.S)
             pl.system.tpush_to_aic(prob, split=1, id=2)
-        _accumulate_pv(acc, state)
+        if count > KEY_TILE:
+            _consume_flush(acc, state, flags, worker, count // KEY_TILE - 1)
+        _accumulate_pv(acc, state, True)
 
         data, pairs = _finish_mla(acc, state, sinks, cosine, sine)
-        pl.store(data, [token, lane * LANE_WIDTH], payload)
-        pl.store(pairs, [token, lane * (SCALE_PAIRS // 2)], scratch)
+        pl.store(pairs, [token * 4, lane * HEAD_TILE * 2], scratch, cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
+        pl.store(data, [token, lane * LANE_WIDTH], payload, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
 
     # The payload and O-A scale backing have independent row capacities.
-    for pad in pl.range(active + worker, pl.tensor.dim(scratch, 0), stride):
+    scale_rows = pl.tensor.dim(scratch, 0) // 4
+    for pad in pl.range(active + worker, pl.max(scale_rows, pl.tensor.dim(payload, 0)), stride):
         padding = pl.tile.create([LANE_WIDTH], dtype=pl.INT8, target_memory=pl.Mem.Vec)
         with pl.reg_scope():
             zeros = pl.reg.broadcast(0, lanes=256, dtype=pl.INT8)
@@ -425,10 +686,11 @@ def _mla_vector(
                 _clear = pl.reg.store(padding, part * 256, zeros)
         if pad < pl.tensor.dim(payload, 0):
             blank = pl.tile.reinterpret_view(padding, pl.FP8E4M3FN, shape=[1, LANE_WIDTH])
-            pl.store(blank, [pad, lane * LANE_WIDTH], payload)
-        pair_pad = pl.tile.reinterpret_view(padding, pl.INT16, shape=[1, LANE_WIDTH // 2])
-        pl.store(pl.tile.slice(pair_pad, [1, SCALE_PAIRS // 2], [0, 0]), [pad, lane * (SCALE_PAIRS // 2)], scratch)
-    return payload, scratch
+            pl.store(blank, [pad, lane * LANE_WIDTH], payload, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+        if pad < scale_rows:
+            pair_pad = pl.tile.reinterpret_view(padding, pl.INT16, shape=[LANE_WIDTH // 128, HEAD_TILE * 2])
+            pl.store(pl.tile.slice(pair_pad, [4, HEAD_TILE * 2], [0, 0]), [pad * 4, lane * HEAD_TILE * 2], scratch)
+    return flags, payload, scratch
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
@@ -441,6 +703,8 @@ def _mla_group(
     sin: pl.Tensor,
     extra: pl.Tensor,
     ci: pl.Tensor,
+    bounds: pl.Tensor,
+    flags: pl.InOut[pl.Tensor],
     payload: pl.Out[pl.Tensor],
     scratch: pl.Out[pl.Tensor],
     active: pl.Scalar[pl.INT32],
@@ -448,9 +712,48 @@ def _mla_group(
     packed: pl.constexpr,
 ):
     # The query and index shapes identify the matching vector peer in multi-layer graphs.
-    _mla_cube(q, indices, ci, active, keys)
-    payload, scratch = _mla_vector(q, sink, kv, indices, cos, sin, extra, ci, payload, scratch, active, keys, packed)
-    return payload, scratch
+    _mla_cube(q, indices, ci, bounds, flags, active, keys, packed)
+    flags, payload, scratch = _mla_vector(q, sink, kv, indices, cos, sin, extra, ci, bounds, flags, payload, scratch, active, keys, packed)
+    return flags, payload, scratch
+
+
+@pl.jit.inline(auto_scope=False)
+def _transpose_scales(scratch: pl.Tensor, scales: pl.Tensor, rows: pl.constexpr, heads: pl.constexpr):
+    """Gather [token, fragment, head, pair] into [head, fragment, pair, token]."""
+    pitch = pl.tensor.dim(scales, 1)
+    panels = (pitch + rows - 1) // rows * (LOCAL_H // heads)
+    lanes = pl.min(panels, pl.system.available_aiv_count())
+    for worker in pl.spmd(lanes, name_hint="flash_mla_scales"):
+        for panel in pl.range(worker, panels, lanes):
+            row = panel // (LOCAL_H // heads) * rows
+            head = panel % (LOCAL_H // heads) * heads
+            src = pl.load(scratch, [row * 4, head * 2], [rows * 4, heads * 2],
+                          target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+            src_flat = pl.tile.reshape(src, [rows * heads * 8])
+            dest = pl.tile.create([rows * heads * 8], dtype=pl.INT16, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                mask = pl.reg.full_mask(lanes=128)
+                pos = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+                tokens = pl.reg.bitwise_and(pos, pl.reg.broadcast(rows - 1, lanes=128, dtype=pl.UINT16), mask)
+                if rows == 16:
+                    pairs = pl.reg.shift_rights(pos, 4, mask)
+                else:
+                    pairs = pl.reg.shift_rights(pos, 5, mask)
+                frag = pl.reg.shift_rights(pairs, 1, mask)
+                pair = pl.reg.bitwise_and(pairs, pl.reg.broadcast(1, lanes=128, dtype=pl.UINT16), mask)
+                index = pl.reg.add(pl.reg.muls(tokens, heads * 8, mask), pl.reg.muls(frag, heads * 2, mask), mask)
+                offsets = pl.reg.add(index, pair, mask)
+                for group in pl.hardware_loop(rows * heads * 8 // 128):
+                    if rows == 16:
+                        base = group * 2
+                    else:
+                        base = group // 2 * 2 + group % 2 * (4 * heads)
+                    packed = pl.reg.gather(src_flat, offsets, mask, base_offset=base)
+                    _write = pl.reg.store(dest, group * 128, packed)
+            transposed = pl.tile.reshape(dest, [heads * 8, rows])
+            valid = pl.set_validshape(transposed, heads * 8, pl.min(rows, pitch - row))
+            pl.store(valid, [head * 8, row], scales, cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
+    return scales
 
 
 @pl.jit.inline(auto_scope=False)
@@ -470,34 +773,33 @@ def _flash_mla(
         cache = kv
         compressed = kv
     workers = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
-    workers = pl.max(1, pl.min(workers, active))
+    if packed:
+        bounds = indices
+    else:
+        bounds = pl.create_tensor([pl.max(1, active), 8], dtype=pl.INT32)
+        if keys == WINDOW_KEYS + INDEX_TOPK:
+            _ends = _scan_tail_tiles(indices, bounds, active, workers, pl.tensor.dim(kv, 0))
     pitch = pl.tensor.dim(scales, 1)
-    scratch = pl.create_tensor([pitch, SCALE_PAIRS], dtype=pl.INT16)
-    with pl.spmd(workers, name_hint="flash_mla"):
-        quantized, row_pairs = _mla_group(
-            q, sink, cache, indices, cos, sin, compressed, ci, payload, scratch, active, keys, packed,
+    if packed:
+        capacity = (pitch + 15) // 16 * 16
+    else:
+        capacity = (pitch + 31) // 32 * 32
+    scratch = pl.create_tensor([capacity * 4, LOCAL_H * 2], dtype=pl.INT16)
+    # A5 scalar bypass and mode-4 handshakes substitute for SSBUF control words.
+    flags = pl.create_tensor([workers, 2 * PANEL_COUNT], dtype=pl.INT32)
+    with pl.spmd(workers, sync_start=True, name_hint="flash_mla"):
+        _flags, quantized, row_pairs = _mla_group(
+            q, sink, cache, indices, cos, sin, compressed, ci, bounds, flags, payload, scratch, active, keys, packed,
         )
 
-    # Transpose 16-token panels from [token, head, pair] to [head, pair, token].
-    panels = pitch // 16 * (SCALE_PAIRS // 64)
-    lanes = pl.min(panels, pl.system.available_aiv_count())
-    for worker in pl.spmd(lanes, name_hint="flash_mla_scales"):
-        for panel in pl.range(worker, panels, lanes):
-            row = panel // (SCALE_PAIRS // 64) * 16
-            col = panel % (SCALE_PAIRS // 64) * 64
-            src = pl.load(row_pairs, [row, col], [16, 64], target_memory=pl.Mem.Vec)
-            src_flat = pl.tile.reshape(src, [1024])
-            dest = pl.tile.create([1024], dtype=pl.INT16, target_memory=pl.Mem.Vec)
-            with pl.reg_scope():
-                mask = pl.reg.full_mask(lanes=128)
-                positions = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
-                token = pl.reg.bitwise_and(positions, pl.reg.broadcast(15, lanes=128, dtype=pl.UINT16), mask)
-                token_base = pl.reg.shift_lefts(token, 6, mask)
-                offsets = pl.reg.add(token_base, pl.reg.shift_rights(positions, 4, mask), mask)
-                for group in pl.hardware_loop(8):
-                    pairs = pl.reg.gather(src_flat, offsets, mask, base_offset=group * 8)
-                    _write = pl.reg.store(dest, group * 128, pairs)
-            pl.store(pl.tile.reshape(dest, [64, 16]), [col, row], scales)
+    # The dispatch boundary makes all scratch stores visible before the transpose.
+    if packed:
+        if workers == 32 and active > 0 and active <= 256 and pitch == (active + 15) // 16 * 16:
+            _striped = _transpose_scales(row_pairs, scales, 16, 16)
+        else:
+            _decode = _transpose_scales(row_pairs, scales, 16, LOCAL_H)
+    else:
+        _prefill = _transpose_scales(row_pairs, scales, 32, LOCAL_H)
     return quantized, scales
 
 
@@ -679,6 +981,25 @@ def _rescale_inputs(rows):
     )
 
 
+def _boundary_inputs(rows):
+    """Distinguish scaling a difference from subtracting scaled logits, and exercise an odd tail."""
+    query = torch.zeros(rows, LOCAL_H, HEAD_DIM, dtype=torch.bfloat16)
+    kv = torch.zeros(3, HEAD_DIM, dtype=torch.bfloat16)
+    # FP32 (135.63951110839844 - (-0.125)) * s rounds above 6, but scaling first gives 6.
+    query[0, :, :3] = 1
+    kv[0, 0] = -0.125
+    kv[1, :3] = torch.tensor([136, -0.361328125, 0.0008392333984375])
+    # This live key has a raw score below -1e30. The sink must not hide it.
+    query[1, :, 0] = 2.0**110
+    kv[2, 0] = -1
+    indices = torch.full((rows, WINDOW_KEYS + INDEX_TOPK), -1, dtype=torch.int32)
+    indices[0, 1], indices[0, 128], indices[1, 0] = 0, 1, 2
+    return dict(
+        q=query.flatten(1), indices=indices, kv=kv,
+        sink=torch.full((LOCAL_H,), -1e35), cos=torch.ones(rows, 32), sin=torch.zeros(rows, 32),
+    )
+
+
 def _packed_inputs(rows, active, start, compressed_keys, case):
     from quant import pack_quantized_cache, quantize_mxfp4_cache, quantize_mxfp8_cache
 
@@ -766,6 +1087,8 @@ def build_specs(active, *, prefill=False, case="rope", start=0, compressed_keys=
         values = _rope_inputs(active, prefill)
     elif case == "rescale":
         values = _rescale_inputs(active)
+    elif case == "boundary":
+        values = _boundary_inputs(active)
     else:
         values = _packed_inputs(start + active + 1, active, start, compressed_keys, case)
     padded = max(16, (active + 15) // 16 * 16)
@@ -800,13 +1123,14 @@ def golden_gather_sparse_attention(
     head_dim = query.shape[-1] if query.ndim == 3 else query.shape[-1] // heads
     q = query[:tokens].reshape(tokens, heads, head_dim)
     output = torch.empty_like(q, dtype=torch.float32)
+    scale = head_dim**-0.5
     sources = [(window, window_indices, False)]
     if compressed_keys:
         sources.append((compressed, compressed_indices[:, :compressed_keys], True))
     for token_begin in range(0, tokens, 128):
         token_end = min(token_begin + 128, tokens)
         chunk = q[token_begin:token_end].float()
-        maximum = chunk.new_full(chunk.shape[:-1], -1e30)
+        maximum = chunk.new_full(chunk.shape[:-1], FP32_LOWEST)
         scale_max = maximum
         denominator = torch.zeros_like(maximum)
         numerator = torch.zeros_like(chunk)
@@ -827,25 +1151,24 @@ def golden_gather_sparse_attention(
                     else:
                         values = dequantize_mxfp8_cache(payload, scales)
                 values = values.bfloat16().float().masked_fill(~valid.unsqueeze(-1), 0)
-                scores = torch.einsum("thd,tkd->thk", chunk, values) * head_dim**-0.5
-                scores = scores.masked_fill(~valid.unsqueeze(1), -1e30)
+                scores = torch.einsum("thd,tkd->thk", chunk, values)
+                scores = scores.masked_fill(~valid.unsqueeze(1), FP32_LOWEST)
                 maximum = torch.maximum(maximum, scores.amax(dim=-1))
                 # FlashMLA tracks the running maximum separately from the one used for PV.
                 # Each AIV rescales its 32 heads together when any scaled logit rises by > 6.
-                delta = (maximum - scale_max).unflatten(-1, (-1, head_group))
+                delta = ((maximum - scale_max) * scale).unflatten(-1, (-1, head_group))
                 rescale = (delta.amax(dim=-1, keepdim=True) > 6).expand_as(delta).flatten(-2)
                 next_scale_max = torch.where(rescale, maximum, scale_max)
-                correction = torch.exp(scale_max - next_scale_max)
-                probabilities = torch.exp(scores - next_scale_max.unsqueeze(-1))
+                correction = torch.exp((scale_max - next_scale_max) * scale)
+                probabilities = torch.exp(scores * scale - next_scale_max.unsqueeze(-1) * scale)
                 probabilities = probabilities.masked_fill(~valid.unsqueeze(1), 0)
                 denominator = denominator * correction + probabilities.sum(dim=-1)
                 weighted = torch.einsum("thk,tkd->thd", probabilities.bfloat16().float(), values)
                 numerator = numerator * correction.unsqueeze(-1) + weighted
                 scale_max = next_scale_max
-        final_maximum = torch.maximum(scale_max, sink.float())
-        correction = torch.exp(scale_max - final_maximum)
-        denominator = denominator * correction + torch.exp(sink.float() - final_maximum)
-        output[token_begin:token_end] = numerator * (correction / denominator).unsqueeze(-1)
+        denominator = denominator + torch.exp(sink.float() - scale_max * scale)
+        norm = torch.where(maximum == FP32_LOWEST, 0.0, denominator.reciprocal())
+        output[token_begin:token_end] = numerator * norm.unsqueeze(-1)
     return output.reshape(query[:tokens].shape)
 
 
@@ -919,6 +1242,8 @@ def _cases(phase, rows):
         yield True, "rope", rows or 33, 0, 0
         if rows is None:
             yield True, "rescale", 3, 0, 0
+            yield True, "boundary", 2, 0, 0
+            yield True, "rope", 65, 0, 0
     if phase == "prefill":
         return
     yield False, "rope", rows or 33, 0, INDEX_TOPK
