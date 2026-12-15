@@ -30,6 +30,18 @@ validation summary; exit status alone and `PASS (validation skipped)` do not
 prove numerical correctness. For repeated runs with unchanged numerics, use
 [Save and Replay Golden Data](save-and-replay.md).
 
+## CI device coverage
+
+CI selects runnable entries from changed files and all their transitive
+importers. Files ending in `_draft.py` are excluded. Device jobs allocate one
+card per entry by default. Declare `# ci: devices=2` in the file header for a
+two-card entry. Each A5 device sweep can reserve up to four cards across its
+concurrent entries. The site allocator chooses the physical devices.
+
+Golden harness entries prepare binaries and inputs before
+requesting a device replay. The job summary reports the A5 peak reservation,
+submit-to-replay p95, and replay card-seconds based on completed intervals.
+
 ## CLI shape
 
 A model `__main__` block parses platform, device, and capture flags before
