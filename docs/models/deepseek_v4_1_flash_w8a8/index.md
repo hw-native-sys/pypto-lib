@@ -60,11 +60,14 @@ for each layer and flatten the hash-column and head dimensions into
 group-32 FP32 scales.
 
 For dense Prefill Engram inputs, fill `engram_lookup` and set the first
-element of `engram_inverse` to zero on each rank. For compact inputs,
-supply unique BF16 rows in `engram_unique`, set the first inverse element
-to the active token count plus one, and append the dictionary row indices
-in layer, token and hash-head order. Prefill restores the active lookup
-and zeroes its padding before the first layer.
+element of `engram_inverse` to zero on each rank. For compact inputs under
+`ENGRAM_STORAGE="host"` (default), supply unique BF16 rows in
+`engram_unique`, set the first inverse element to the active token count
+plus one, and append the dictionary row indices in layer, token and
+hash-head order; Prefill restores the active lookup and zeroes its padding
+before the first layer. When `ENGRAM_STORAGE="device"`, Prefill skips
+compact restoration and expects dense `engram_lookup` populated ahead of
+`l2_prefill_fwd` by `engram_device.l3_device_lookup`.
 
 The optional K=5 DSpark path exposes separate entries for context
 publication (`l3_context`), the three draft layers (`l3_drafter`) and
@@ -77,6 +80,26 @@ target taps for committed rows through `l3_context`, starting at the old
 anchor position, and wait for publication before the next `l3_drafter` call.
 Do not publish taps for draft rows that were not committed.
 
+For TP1/DP16/EP16 DSpark K=5 decoding, `decode_fwd_dspark.l3_decode_fwd_dspark`
+fuses in-graph slot seeding (`dspark_apply_seeds`), drafter proposal, batched
+Markov recurrence, target verification, on-device Engram hashing and lookup
+(`engram_device._lookup_rows_hccs`), local TP1 greedy sampling, acceptance and
+accepted-context KV publication into a single L3 dispatch. Configure
+`config.configure(input_dtype="BF16", tp=1, decode_capacity=16|32,
+capture_decode_taps=True, engram_storage="device")` before importing
+`decode_fwd_dspark`. Request slot `req` occupies fixed slices `[req * 5, req * 5 + 5)`
+in the proposal slab and `[req * 6, req * 6 + 6)` in the verification slab, so
+callers must pass slot-end row spans (`(last_active_req + 1) * 5` and
+`(last_active_req + 1) * 6`, or `0` when idle) in `propose_num_tokens` and
+`attention_num_tokens`.
+
+For device-side embedding lookup, `input_pack.l3_input_pack` gathers rows from
+a dynamically sized `embedding` table (`[EP_SIZE, VOCAB_DYN, D]`, BF16) and
+initializes identity `pre_mix`. Both `l3_prefill_fwd` and `l3_drafter` allocate
+32-byte-aligned route buffers (`ROUTE_WIDTH = 8` / `GATE_TOPK = 8`) while
+writing `TOPK` (`6` for target, `4` for drafter) valid columns; their writable
+parameters follow `In -> InOut -> Out` order.
+
 The executable entries use deterministic synthetic inputs. From the repository
 root, set `PYTHONPATH` and pass one allocated A3 device to each command.
 
@@ -86,6 +109,8 @@ model=models/deepseek_v4_1_flash_w8a8
 python "$model/prefill_fwd.py" -p a2a3 -d "$TASK_DEVICE"
 python "$model/decode_fwd.py" -p a2a3 -d "$TASK_DEVICE"
 python "$model/lm_head.py" -p a2a3 -d "$TASK_DEVICE"
+python "$model/engram_device.py" -p a2a3 -d "$TASK_DEVICE"
+python "$model/decode_metadata.py" -p a2a3 -d "$TASK_DEVICE"
 ```
 
 Prefill checks hidden-row replay, tap capture and two successive packed cache updates.

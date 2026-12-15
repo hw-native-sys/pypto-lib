@@ -23,7 +23,7 @@ from o_proj import (
     decode_local_output_post_token, decode_local_tp_post, decode_tp_output_post_token, decode_tp_owned_rows_post,
     prefill_tp_gather_ffn_rows, prefill_tp_output_all_reduce,
 )
-from quant import _quantize_projection_activation_into
+from quant import _quantize_projection_activation_into_5120
 from rmsnorm import decode_ffn_norm_gate_input, decode_rms_norm_owner_row, prefill_ffn_norm_quant, rms_norm_tiled
 
 
@@ -987,7 +987,7 @@ def moe_sublayer(
             hc_ffn_decode_mixes(
                 x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=True,
             )
-        elif not (TP_SIZE == 1 and route_signals and num_tokens == 0):
+        elif not (TP_SIZE == 1 and num_tokens == 0):
             hc_ffn_decode_mixes(
                 x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=False,
             )
@@ -1003,7 +1003,7 @@ def moe_sublayer(
                     gate_input = pl.create_tensor([slab_rows, D], dtype=pl.FP32)
                     decode_ffn_norm_gate_input(ffn_input, ffn_norm_weight, local_ffn_normed, gate_input, tp_rank)
                     row_scales = pl.reshape(x_norm_scale, [slab_rows, 1])
-                    _quantize_projection_activation_into(
+                    _quantize_projection_activation_into_5120(
                         local_ffn_normed, x_norm_mx, row_scales, 1, slab_rows, D, True, False,
                     )
                     gate_from_fp32(gate_input, gate_weight, correction_bias, 1, indices, weights, slab_rows, decode=True, n_experts=local_experts * EP_SIZE, top_k=top_k)
@@ -1152,9 +1152,10 @@ def moe_sublayer(
             # EP window. Local mHC restore and attention can use this result now.
             scatter_deps = pl.array.create(1, pl.TASK_ID)
             scatter_deps[0] = round_ready
-            if not prefill and TP_SIZE == 1 and overlap_round_fence:
+            if not prefill and TP_SIZE == 1:
                 next_round_deps[0] = round_ready
-                scatter_deps[0] = output_ready
+                if overlap_round_fence:
+                    scatter_deps[0] = output_ready
             scatter_ready = scatter_deps[0]
             _scatter_local_tokens(local_ffn_owned, ffn_owned, num_tokens, tp_rank, scatter_ready)
     return ffn_owned, round_counts

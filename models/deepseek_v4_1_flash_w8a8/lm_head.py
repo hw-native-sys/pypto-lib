@@ -148,6 +148,46 @@ def _project_vocab(owner_hiddens: pl.Tensor, lm_head_weight: pl.Tensor, logits_s
 
 
 @pl.jit.inline(auto_scope=False)
+def _project_local_vocab(local_hiddens: pl.Tensor, lm_head_weight: pl.Tensor, logits: pl.Tensor):
+    """Project the TP=1 path without sharing the grouped row specialization.
+
+    PyPTO specializes inline functions by the first static row extent it sees.
+    The distributed path uses ``GROUP_LOGIT_ROWS`` while the local fallback uses
+    ``MAX_LOGIT_ROWS``; keeping separate entry points prevents the parser from
+    conflating those two legal shapes.
+    """
+    matmul_workers = pl.max(1, pl.min(pl.min((VOCAB_PER_TP + FUSED_VOCAB_TILE - 1) // FUSED_VOCAB_TILE, FUSED_LM_HEAD_CORES), pl.system.available_cluster_count()))
+    for lm_core in pl.spmd(matmul_workers, name_hint="lm_head_local_matmul"):
+        for mm_ob in pl.range(lm_core, VOCAB_PER_TP // FUSED_VOCAB_TILE, matmul_workers):
+            mm_o0 = mm_ob * FUSED_VOCAB_TILE
+            mm_hidden0 = local_hiddens[:, 0:FUSED_K_TILE]
+            mm_weight0 = lm_head_weight[mm_o0 : mm_o0 + FUSED_VOCAB_TILE, 0:FUSED_K_TILE]
+            mm_acc = pl.matmul(mm_hidden0, mm_weight0, b_trans=True, out_dtype=pl.FP32)
+            for mm_kb in pl.pipeline(1, D // FUSED_K_TILE, stage=2):
+                mm_k0 = mm_kb * FUSED_K_TILE
+                mm_hidden_tile = local_hiddens[:, mm_k0 : mm_k0 + FUSED_K_TILE]
+                mm_weight_tile = lm_head_weight[mm_o0 : mm_o0 + FUSED_VOCAB_TILE, mm_k0 : mm_k0 + FUSED_K_TILE]
+                mm_acc = pl.matmul_acc(mm_acc, mm_hidden_tile, mm_weight_tile, b_trans=True)
+            logits[:, mm_o0 : mm_o0 + FUSED_VOCAB_TILE] = mm_acc
+
+        if VOCAB_TAIL != 0:
+            if lm_core == (VOCAB_PER_TP // FUSED_VOCAB_TILE) % matmul_workers:
+                mm_tail_o0 = VOCAB_PER_TP // FUSED_VOCAB_TILE * FUSED_VOCAB_TILE
+                mm_hidden_t0 = local_hiddens[:, 0:FUSED_K_TILE]
+                mm_weight_t0 = lm_head_weight[mm_tail_o0 : mm_tail_o0 + VOCAB_TAIL, 0:FUSED_K_TILE]
+                mm_acc_tail = pl.matmul(mm_hidden_t0, mm_weight_t0, b_trans=True, out_dtype=pl.FP32)
+                for mm_tail_kb in pl.pipeline(1, D // FUSED_K_TILE, stage=2):
+                    mm_tail_k0 = mm_tail_kb * FUSED_K_TILE
+                    mm_hidden_tk = local_hiddens[:, mm_tail_k0 : mm_tail_k0 + FUSED_K_TILE]
+                    mm_weight_tk = lm_head_weight[
+                        mm_tail_o0 : mm_tail_o0 + VOCAB_TAIL, mm_tail_k0 : mm_tail_k0 + FUSED_K_TILE
+                    ]
+                    mm_acc_tail = pl.matmul_acc(mm_acc_tail, mm_hidden_tk, mm_weight_tk, b_trans=True)
+                logits[:, mm_tail_o0 : mm_tail_o0 + VOCAB_TAIL] = mm_acc_tail
+    return logits
+
+
+@pl.jit.inline(auto_scope=False)
 def lm_head(
     hidden_states: pl.Tensor,
     lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
@@ -613,7 +653,7 @@ def local_final_output(
     # The only vocabulary shard is local. Project directly into the caller's logits.
     normalized = pl.create_tensor([MAX_LOGIT_ROWS, D], dtype=pl.BF16)
     _prepare_output_rows(x_hc, pre_mix, final_norm_weight, logit_rows, normalized)
-    _project_vocab(normalized, lm_head_weight, logits)
+    _project_local_vocab(normalized, lm_head_weight, logits)
     greedy_sample(logits, sampled_ids)
     return logits, sampled_ids
 
