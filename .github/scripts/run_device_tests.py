@@ -8,7 +8,6 @@
 # -----------------------------------------------------------------------------------------------------------
 """Run selected device entries concurrently, borrowing cards at the dispatch boundary."""
 
-import ast
 import fcntl
 import math
 import os
@@ -67,7 +66,7 @@ def card_slots(directory, count, request):
     """A reservation outlives its client until the queue confirms completion."""
     if count not in (1, 2):
         raise ValueError(f"Invalid card count: {count}")
-    if not directory.is_dir():
+    if directory is None or not directory.is_dir():
         yield
         return
 
@@ -116,30 +115,20 @@ def device_count(file, source):
 def run_case(file, platform, log, slots):
     source = Path(file).read_text()
     devices = device_count(file, source)
-    uses_harness = any(
-        isinstance(node, ast.ImportFrom) and node.module in ("golden", "golden.runner")
-        and any(name.name == "run" for name in node.names)
-        for node in ast.walk(ast.parse(source, filename=file))
-    )
-    args = [file, "-p", platform]
     env = os.environ.copy()
-    build_root = Path(env.get("PYPTO_PROG_BUILD_DIR") or "build_output").resolve()
-    build_root.mkdir(parents=True, exist_ok=True)
-    env["PYPTO_PROG_BUILD_DIR"] = tempfile.mkdtemp(prefix=f"{Path(file).stem}-", dir=build_root)
-    with ExitStack() as admission, log.open("wb") as stream:
-        if uses_harness and not re.search(r"^#\s*ci:\s*direct-device\b", source, re.MULTILINE):
-            env["PYPTO_CI_DEVICE_COUNT"] = str(devices)
-            env["PYPTO_CI_PREPARE_SLOTS"] = str(slots)
-            logical_devices = ",".join(str(rank) for rank in range(devices))
-            cmd = [sys.executable, "-u", *args, "-d", logical_devices]
-        else:
-            admission.enter_context(slot(slots / "inflight"))
-            admission.enter_context(card_slots(slots / "cards", devices, env["PYPTO_PROG_BUILD_DIR"]))
-            cmd = ["bash", ".github/scripts/run_device_tests.sh", "--submit", str(devices), *args]
-        # Bound the whole entry, including host preparation and time in the device queue.
-        return subprocess.run(
-            ["timeout", "-k", "10s", "4500s", *cmd], env=env, stdout=stream, stderr=subprocess.STDOUT,
-        ).returncode
+    root = Path(env.get("PYPTO_PROG_BUILD_DIR") or "build_output").resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    build = Path(tempfile.mkdtemp(prefix=f"{Path(file).stem}-", dir=root))
+    env.update(PYPTO_PROG_BUILD_DIR=str(build), PYPTO_CI_DEVICE_COUNT=str(devices),
+               PYPTO_CI_PREPARE_SLOTS=str(slots))
+    ranks = ",".join(map(str, range(devices)))
+    command = [sys.executable, "-u", file, "-p", platform, "-d", ranks]
+    with log.open("wb") as stream:
+        rc = subprocess.run(["timeout", "-k", "10s", "4500s", *command], env=env,
+                            stdout=stream, stderr=subprocess.STDOUT).returncode
+    if not rc and not (build / "replayed").is_file():
+        raise RuntimeError(f"{file}: no device replay completed")
+    return rc
 
 
 def write_results(results):

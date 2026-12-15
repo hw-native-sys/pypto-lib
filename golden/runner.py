@@ -1572,6 +1572,7 @@ def _run_l3_resident(
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     readback_outputs: bool = False,
+    on_validation: Callable[[], None] | None = None,
 ) -> Any:
     """Dispatch an L3 program keeping resident weights device-resident.
 
@@ -1592,6 +1593,8 @@ def _run_l3_resident(
     fd-level ``[STRACE]`` capture (the forked chip workers inherit fd 2 at fork
     time), then parse the markers into a :class:`BenchmarkStats`.
 
+    The optional on_validation callback snapshots the first dispatch for
+    host-side checks before subsequent launches can overwrite its outputs.
     Validation runs on the first dispatch and propagates its ``AssertionError``;
     a failure in the benchmark rounds that follow is logged, not raised. Returns
     a :class:`BenchmarkStats` or ``None``.
@@ -1803,8 +1806,10 @@ def _run_l3_resident(
             dispatch_index += 1
 
         _run_one()
-        if golden_outputs is not None:
+        if golden_outputs is not None or on_validation is not None:
             _readback_and_validate(rt, resident_handles)
+        if on_validation is not None:
+            on_validation()
         for _ in range(warmup - 1):
             _run_one()
         for _ in range(rounds):

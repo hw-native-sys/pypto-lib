@@ -41,9 +41,16 @@ Keep CPU utilities callable without a main guard. Each A5 device sweep
 can reserve up to four cards across its
 concurrent entries. The site allocator chooses the physical devices.
 
-Golden harness entries prepare binaries and inputs before
-requesting a device replay. The job summary reports the A5 peak reservation,
-submit-to-replay p95, and replay card-seconds based on completed intervals.
+The host prepares binaries, inputs and golden values before submitting a
+device replay. A successful CLI without a replay fails device CI. The job
+summary reports the A5 peak reservation, submit-to-replay p95 and replay
+card-seconds for completed intervals. Submit-to-replay includes launcher
+startup and excludes waiting for the local card budget.
+
+A5 daily performance cases use the same preparation and replay path.
+The replay preserves the validation output before timed rounds overwrite it.
+The host checks this output with the original comparator before reporting
+the measurements. A cache miss during replay fails the case.
 
 ## CLI shape
 

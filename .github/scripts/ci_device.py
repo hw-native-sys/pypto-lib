@@ -22,11 +22,16 @@ from pathlib import Path
 
 import torch
 
+from ci_perf import CASE_TIMEOUT, benchmark_payload, cached_native_only, write_json
 from golden.runner import (
+    _bench_enabled,
+    _bench_loop_sizes,
     _dispatch,
     _is_l3,
     _packed_resident_inputs,
     _reload_from_dir,
+    _run_benchmark,
+    _run_benchmark_l3,
     _run_l3_resident,
     _Stage,
     _validate_compiled_spec_abi,
@@ -34,6 +39,8 @@ from golden.runner import (
 )
 from golden.spec import ScalarSpec, SparseZero, TensorSpec
 from run_device_tests import card_slots, slot
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def _stage_windows(sources, directory):
@@ -77,29 +84,36 @@ def _assemble(compiled, cfg):
 @contextmanager
 def prepare_dispatch(count):
     """Bound compilation, golden generation, and the lifetime of prepared tensors separately."""
-    slots = Path(os.environ["PYPTO_CI_PREPARE_SLOTS"])
-    with slot(slots / "compile") as compiler, ExitStack() as live:
-        def prepare_golden(compiled, cfg):
+    benchmark = "PYPTO_CI_PREPARE_SLOTS" not in os.environ and _bench_enabled()
+    with ExitStack() as live:
+        if not benchmark:
+            slots = Path(os.environ["PYPTO_CI_PREPARE_SLOTS"])
+            compiler = live.enter_context(slot(slots / "compile"))
+
+        def prepare(compiled, cfg):
             distributed = _assemble(compiled, cfg)
+            if benchmark:
+                # Performance cases run serially in their own directories.
+                return partial(submit_dispatch, count, distributed, sampling=_bench_loop_sizes())
             compiler.close()
-            # Take capacity for the tensors before generating any harness inputs.
             live.enter_context(slot(slots / "inflight"))
             golden = live.enter_context(slot(slots / "golden"))
-            return partial(submit_dispatch, slots / "cards", count, golden.close, distributed)
+            return partial(submit_dispatch, count, distributed, cards=slots / "cards", release_golden=golden.close)
 
-        yield prepare_golden
+        yield prepare
 
 
 def submit_dispatch(
-    cards, count, release_golden, distributed, compiled, specs, tensors, scalars, cfg, *,
+    count, distributed, compiled, specs, tensors, scalars, cfg, *,
     readback_outputs, window_sources, window_memory_source="host", persistent, reset_persistent_windows,
+    cards=None, release_golden=None, sampling=None,
 ):
     work_dir = Path(compiled.output_dir).resolve()
     packed = _packed_resident_inputs(compiled, specs, tensors)
     args = []
     for spec in specs:
         if isinstance(spec, ScalarSpec):
-            args.append((spec.name, None, spec.dtype, None, scalars[spec.name].value))
+            args.append(asdict(scalars[spec.name]))
         else:
             value = packed.get(spec.name, tensors[spec.name])
             initial = value if spec.is_input else None
@@ -110,7 +124,7 @@ def submit_dispatch(
     options = asdict(cfg.run_options())
     options.update(options.pop("dfx"))
     # Keep files visible to both the CI runner and task-submit's checkout.
-    scratch = Path.cwd() / "build_output"
+    scratch = ROOT / "build_output"
     scratch.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="ci-dispatch-", dir=scratch) as temp:
         directory = Path(temp)
@@ -120,6 +134,7 @@ def submit_dispatch(
             "options": options,
             "distributed": distributed,
             "count": count,
+            "sampling": sampling,
             "readback_outputs": readback_outputs,
             "windows": _stage_windows(window_sources, directory),
             "window_memory_source": window_memory_source,
@@ -127,10 +142,11 @@ def submit_dispatch(
             "reset_persistent_windows": reset_persistent_windows,
         }
         torch.save(request, directory / "request.pt")
-        release_golden()
+        if release_golden:
+            release_golden()
         print(f"[device] {work_dir.name} ready, requesting {count} device(s)", flush=True)
         with card_slots(cards, count, directory):
-            submit_replay(directory, count)
+            submit_replay(directory, count, CASE_TIMEOUT if sampling else 900)
         # Require the allocated worker's actual outputs before reporting success.
         outputs = torch.load(directory / "outputs.pt", weights_only=True, mmap=True)
         prepared_worker = window_sources is not None or any(
@@ -143,14 +159,18 @@ def submit_dispatch(
                 if prepared_worker:
                     target = tensors[spec.name] = target.contiguous()
                 target.copy_(outputs[spec.name])
+        if sampling:
+            shutil.copyfile(directory / "benchmark.json", "benchmark.json")
+        else:
+            (Path(os.environ["PYPTO_PROG_BUILD_DIR"]) / "replayed").touch()
 
 
-def submit_replay(directory, count):
+def submit_replay(directory, count, limit):
     started = time.time_ns()
     try:
         subprocess.run([
-            "bash", ".github/scripts/run_device_tests.sh", "--submit", str(count), "--replay", str(directory),
-        ], check=True)
+            "bash", ".github/scripts/run_device_tests.sh", "--submit", str(count), str(directory), str(limit),
+        ], cwd=ROOT, check=True)
     finally:
         timing = directory / "replay-times"
         if timing.is_file():
@@ -164,6 +184,11 @@ def submit_replay(directory, count):
 
 def execute(directory, devices):
     request = torch.load(directory / "request.pt", weights_only=True, mmap=True)
+    sampling = request["sampling"]
+    if sampling:
+        rounds, warmup = sampling
+        os.environ.update(PYPTO_BENCH="1", PYPTO_BENCH_ROUNDS=str(rounds), PYPTO_BENCH_WARMUP=str(warmup),
+                          SIMPLER_DEVICE_STRACE_ENABLE="1")
     if len(devices) != request["count"] or len(set(devices)) != len(devices) or any(d < 0 for d in devices):
         raise ValueError(f"expected {request['count']} allocated devices, got {devices}")
 
@@ -186,10 +211,12 @@ def execute(directory, devices):
     cfg = normalize_config(options)
     compiled = _reload_from_dir(Path(request["work_dir"]), cfg)
     specs, tensors, scalars = [], {}, {}
-    for name, shape, dtype, resident, value in request["args"]:
-        if shape is None:
-            spec = scalars[name] = ScalarSpec(name, dtype, value)
+    for arg in request["args"]:
+        if isinstance(arg, dict):
+            spec = ScalarSpec(**arg)
+            scalars[spec.name] = spec
         else:
+            name, shape, dtype, resident, value = arg
             spec = TensorSpec(name, shape, dtype, resident=resident)
             if value is None:
                 value = torch.zeros(shape, dtype=dtype)
@@ -198,6 +225,11 @@ def execute(directory, devices):
             tensors[name] = value
         specs.append(spec)
     _validate_compiled_spec_abi(compiled, specs)
+
+    def save_outputs():
+        outputs = {s.name: tensors[s.name] for s in specs if isinstance(s, TensorSpec) and s.is_output}
+        torch.save(outputs, directory / "outputs.pt")
+
     windows = request["windows"]
     if windows is not None or any(isinstance(s, TensorSpec) and s.is_resident for s in specs):
         with ExitStack() as files:
@@ -207,17 +239,24 @@ def execute(directory, devices):
                         files.enter_context((directory / src).open("rb")) if isinstance(src, str) else src
                         for src in ranks
                     ]
-            _run_l3_resident(
-                compiled, specs, tensors, scalars, cfg, None, 0, 0, {}, benchmark_enabled=False,
+            stats = _run_l3_resident(
+                compiled, specs, tensors, scalars, cfg, None, 0, 0, {}, benchmark_enabled=bool(sampling),
+                on_validation=save_outputs if sampling else None,
                 window_sources=windows, window_memory_source=request.get("window_memory_source", "host"),
                 persistent=request["persistent"],
                 reset_persistent_windows=request["reset_persistent_windows"],
-                readback_outputs=request["readback_outputs"],
+                readback_outputs=request["readback_outputs"] and not sampling,
             )
+        if not sampling:
+            save_outputs()
     else:
         _dispatch(compiled, specs, tensors, scalars, cfg)
-    outputs = {s.name: tensors[s.name] for s in specs if isinstance(s, TensorSpec) and s.is_output}
-    torch.save(outputs, directory / "outputs.pt")
+        save_outputs()
+        if sampling:
+            benchmark = _run_benchmark_l3 if _is_l3(compiled) else _run_benchmark
+            stats = benchmark(compiled, specs, tensors, scalars, cfg, rounds, warmup)
+    if sampling:
+        write_json(directory / "benchmark.json", benchmark_payload(stats))
 
 
 if __name__ == "__main__":
@@ -225,4 +264,5 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("-d", required=True)
     args = parser.parse_args()
-    execute(args.directory, [int(device) for device in args.d.split(",")])
+    with cached_native_only():
+        execute(args.directory, [int(device) for device in args.d.split(",")])

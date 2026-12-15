@@ -115,3 +115,64 @@ def test_entry_headers():
     for path in detect._iter_source_files():
         if detect._has_main(path):
             assert driver.device_count(path, Path(path).read_text()) in (1, 2)
+
+
+def test_indirect_harness_runs_on_host(tmp_path, monkeypatch):
+    entry = tmp_path / "op.py"
+    entry.write_text("# devices: 2\nfrom .validation import run_operator\n")
+    monkeypatch.setenv("PYPTO_PROG_BUILD_DIR", str(tmp_path))
+
+    def run(command, *, env, **kwargs):
+        assert "--submit" not in command
+        assert command[-2:] == ["-d", "0,1"]
+        assert env["PYPTO_CI_DEVICE_COUNT"] == "2"
+        return driver.subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr(driver.subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="no device replay"):
+        driver.run_case(str(entry), "a5", tmp_path / "log", tmp_path)
+
+
+def test_a5_performance_starts_on_host(tmp_path):
+    import ci_perf
+
+    manifest = ci_perf.load_manifest("a5")
+    for case in manifest["cases"]:
+        entry = ci_perf.ROOT / case["entrypoint"]
+        assert driver.device_count(entry, entry.read_text()) == case["device_count"]
+        command = ci_perf.submit_command(case, tmp_path, manifest["sampling"])
+        assert "task-submit" not in command
+        assert "PYPTO_BENCH=1" in command
+
+
+@pytest.mark.parametrize("sampling", [None, (100, 10)])
+def test_replay_preserves_first_output(tmp_path, monkeypatch, sampling):
+    import torch
+    import ci_device as device
+
+    monkeypatch.setattr(device.os, "environ", dict(driver.os.environ))
+    request = dict(count=1, sampling=sampling, options={"device_id": 0, "platform": "a5"},
+                   work_dir=str(tmp_path), windows=None, distributed=None, persistent=False,
+                   reset_persistent_windows=None, readback_outputs=True,
+                   args=[("out", [1], torch.float32, "stacked", None),
+                         dict(name="epoch", dtype=torch.int32, value=1, compile_runtime=True, benchmark_step=2)])
+    torch.save(request, tmp_path / "request.pt")
+    monkeypatch.setattr(device, "normalize_config", lambda options: options)
+    monkeypatch.setattr(device, "_reload_from_dir", lambda work, cfg: cfg)
+    monkeypatch.setattr(device, "_validate_compiled_spec_abi",
+                        lambda _, specs: setattr(specs[0], "direction", "out"))
+    monkeypatch.setattr(device, "benchmark_payload", lambda stats: stats)
+
+    def resident(cfg, specs, tensors, scalars, *args, **kwargs):
+        assert cfg["device_id"] == 5
+        assert scalars["epoch"].benchmark_step == 2
+        tensors["out"].fill_(1)
+        if kwargs["benchmark_enabled"]:
+            kwargs["on_validation"]()
+            tensors["out"].fill_(2)
+            return {"rounds": 100}
+
+    monkeypatch.setattr(device, "_run_l3_resident", resident)
+    device.execute(tmp_path, [5])
+    assert torch.load(tmp_path / "outputs.pt", weights_only=True)["out"].item() == 1
+    assert (tmp_path / "benchmark.json").is_file() == bool(sampling)
