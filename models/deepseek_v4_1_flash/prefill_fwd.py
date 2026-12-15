@@ -30,6 +30,7 @@ _shape_parser.add_argument("--ep", type=int, default=2, choices=[2, 4, 8])
 _shape_parser.add_argument("--capacity", type=int, default=128)
 _shape_parser.add_argument("--max-requests", type=int, default=16)
 _shape_parser.add_argument("--moe-tokens", type=int, default=1024)
+_shape_parser.add_argument("--prefill-megamoe", choices=("pypto", "reference"), default="pypto")
 _shape_parser.add_argument("--dp", type=int)
 _shape_options = _shape_parser.parse_known_args()[0]
 C.EP_SIZE = _shape_options.ep
@@ -76,8 +77,12 @@ from utils import paged_slots, window_metadata
 from lm_head import clear_lm_head_signals, lm_head
 from gate import gather_routing_bias
 from sample import SAMPLING_EPS, sample
-from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
-from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS, prefill_megamoe_slabs
+from mega_moe import (
+    MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+    prefill_reference_workspace_layout, workspace_layout,
+)
+from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS, make_prefill_megamoe
+from prefill_moe import prefill_megamoe_slabs as _default_prefill_megamoe_slabs
 from compressor import STATE_WIDTH
 from prefill_c1a_full import (
     prefill_publish_decoder,
@@ -165,9 +170,19 @@ else:
 REPLAY_STREAMS = HC_MULT + 1
 REPLAY_MIX_WIDTH = HC_MULT * HC_MULT + 2 * HC_MULT
 HC_WINDOW_WIDTH = REPLAY_STREAMS * D + (REPLAY_MIX_WIDTH + 15) // 16 * 16
-MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
-    RANKS, LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=LOCAL_CAPACITY,
-)
+USE_REFERENCE_MEGAMOE = _shape_options.prefill_megamoe == "reference"
+if USE_REFERENCE_MEGAMOE:
+    if RANKS not in (2, 8) or MOE_TOKENS != LOCAL_CAPACITY:
+        _shape_parser.error("reference Prefill MegaMoE requires EP2 or EP8 and one full rank-local slab")
+    MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = prefill_reference_workspace_layout(
+        RANKS, LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER,
+    )
+    _, prefill_megamoe_slabs = make_prefill_megamoe(LOCAL_CAPACITY, LOCAL_EXPERTS, reference=True)
+else:
+    MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
+        RANKS, LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=LOCAL_CAPACITY,
+    )
+    prefill_megamoe_slabs = _default_prefill_megamoe_slabs
 
 SMOKE_RING_HEAP_BYTES = 4 * 1024**3
 DRAFT_CACHE_SENTINEL = 71
@@ -2400,6 +2415,7 @@ if __name__ == "__main__":
     parser.add_argument("--max-requests", type=int, default=PREFILL_REQUEST_CAPACITY)
     parser.add_argument("--max-seq-len", type=int, help="reserved history length per request, shared by all chunks")
     parser.add_argument("--moe-tokens", type=int, default=MOE_TOKENS)
+    parser.add_argument("--prefill-megamoe", choices=("pypto", "reference"), default=_shape_options.prefill_megamoe)
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(RANKS)))
     add_engram_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
