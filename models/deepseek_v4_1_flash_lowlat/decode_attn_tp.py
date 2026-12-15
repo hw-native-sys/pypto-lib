@@ -54,7 +54,7 @@ from .decode_indexer import (
 )
 from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear, hc_sinkhorn
 from .lightning_indexer import prepare_score_metadata
-from .o_proj_tp import o_proj_hc_post, o_proj_hc_post_partials
+from .o_proj_tp import o_proj_hc_post, o_proj_hc_post_compressed
 from .qkv_proj_rope import attention_norm_quant, kv_proj, q_proj_rope, window_publish
 from .sparse_attention import gather_sparse_attention, gather_sparse_attention_partials
 
@@ -271,13 +271,13 @@ def decode_c2a_full(
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post_partials(
+    o_proj_hc_post_compressed(
         attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
         mesh_window, mesh_signal, rank, epoch, T,
         next_pre_mix, moe_collapsed, moe_sq, active_only=True,
         split_partials=split_partials, attn_sink=attn_sink, use_split=use_split, split_parts=5,
+        inv_rms=inv_rms, hc_partials=partials, hc_scale=hc_attn_scale, hc_base=hc_attn_base,
     )
     return output, next_pre_mix
 
@@ -356,13 +356,13 @@ def decode_c2a_reuse(
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post_partials(
+    o_proj_hc_post_compressed(
         attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
         mesh_window, mesh_signal, rank, epoch, T,
         next_pre_mix, moe_collapsed, moe_sq, active_only=True,
         split_partials=split_partials, attn_sink=attn_sink, use_split=use_split, split_parts=5,
+        inv_rms=inv_rms, hc_partials=partials, hc_scale=hc_attn_scale, hc_base=hc_attn_base,
     )
     return output, next_pre_mix
 
@@ -486,13 +486,13 @@ def decode_c1a_full(
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post_partials(
+    o_proj_hc_post_compressed(
         attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
         mesh_window, mesh_signal, rank, epoch, T,
         next_pre_mix, moe_collapsed, moe_sq, active_only=True,
         split_partials=split_partials, attn_sink=attn_sink, use_split=use_split, split_parts=5,
+        inv_rms=inv_rms, hc_partials=partials, hc_scale=hc_attn_scale, hc_base=hc_attn_base,
     )
     return output
 
@@ -593,13 +593,13 @@ def decode_c1a_reindex(
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post_partials(
+    o_proj_hc_post_compressed(
         attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
         mesh_window, mesh_signal, rank, epoch, T,
         next_pre_mix, moe_collapsed, moe_sq, active_only=True,
         split_partials=split_partials, attn_sink=attn_sink, use_split=use_split, split_parts=5,
+        inv_rms=inv_rms, hc_partials=partials, hc_scale=hc_attn_scale, hc_base=hc_attn_base,
     )
     return output
 
@@ -676,12 +676,12 @@ def decode_c1a_reuse(
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post_partials(
+    o_proj_hc_post_compressed(
         attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
         mesh_window, mesh_signal, rank, epoch, T,
         next_pre_mix, moe_collapsed, moe_sq, active_only=True,
         split_partials=split_partials, attn_sink=attn_sink, use_split=use_split, split_parts=5,
+        inv_rms=inv_rms, hc_partials=partials, hc_scale=hc_attn_scale, hc_base=hc_attn_base,
     )
     return output
