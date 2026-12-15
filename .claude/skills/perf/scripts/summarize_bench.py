@@ -26,11 +26,10 @@ METRIC_NAMES = {"eff_us": "Effective", "aicore_wall_us": "AICore wall"}
 SAMPLE_RE = re.compile(
     rf"^\[RUN\]\s+rank\s+(?P<rank>\S+)\s+raw\s+n=(?P<n>\d+)\s+{TIMING_FIELD}=\[(?P<samples>[^\]]*)\]\s*$"
 )
-# The harness's own per-rank summary, printed just above the raw block for an
-# L3 run. Each entry sums that rank's dispatches within a round, so it is the
-# per-round rank latency the raw per-dispatch samples cannot give.
-PER_RANK_RE = re.compile(
-    rf"^\[RUN\]\s+rank\s+(?P<rank>\S+):\s+{TIMING_FIELD}\s+.*?\bmedian=(?P<median>[0-9.]+)"
+# Golden summarizes the per-round maxima before rounding each raw dispatch.
+ROUND_RE = re.compile(
+    r"^\[RUN\]\s+(?P<metric>effective_us|aicore_wall_us) \((?P<rounds>\d+) rounds\)"
+    r"\s+.*?\bmedian=(?P<median>\d+(?:\.\d+)?)\b"
 )
 
 
@@ -60,18 +59,21 @@ class Block:
         self.flattened = flattened
         self.metric = metric
         self.rows: list[tuple[str, int, list[float]]] = []
-        # rank -> median of that rank's per-round totals, from the harness's own
-        # per-rank summary lines. Empty for L2 and the flatten fallback.
-        self.per_rank_median: dict[str, float] = {}
+        self.round_median: float | None = None
 
 
 def _read_blocks(stream: TextIO) -> list[Block]:
     blocks: list[Block] = []
     current: Block | None = None
-    pending_medians: dict[str, dict[str, float]] = {}
+    pending = None
 
     for raw_line in stream:
         line = raw_line.rstrip("\n")
+
+        summary = ROUND_RE.match(line)
+        if summary:
+            pending = summary
+            continue
 
         header = HEADER_RE.match(line)
         if header is not None:
@@ -83,17 +85,12 @@ def _read_blocks(stream: TextIO) -> list[Block]:
                 flattened=fields.get("fallback_flattened", "0") != "0",
                 metric=fields.get("metric", "eff_us"),
             )
-            current.per_rank_median = pending_medians.get(current.metric, {})
-            pending_medians.clear()
+            if pending:
+                metric = "eff_us" if pending["metric"] == "effective_us" else pending["metric"]
+                if metric == current.metric and int(pending["rounds"]) == current.rounds:
+                    current.round_median = float(pending["median"])
+                pending = None
             blocks.append(current)
-            continue
-
-        # Per-rank summaries precede their raw block, so buffer them until the
-        # block opens.
-        per_rank = PER_RANK_RE.match(line)
-        if per_rank is not None:
-            metric = per_rank.group("metric")
-            pending_medians.setdefault(metric, {})[per_rank.group("rank")] = float(per_rank.group("median"))
             continue
 
         match = SAMPLE_RE.match(line)
@@ -101,8 +98,7 @@ def _read_blocks(stream: TextIO) -> list[Block]:
             continue
         if current is None:
             current = Block(None, metric=match.group("metric"))
-            current.per_rank_median = pending_medians.get(current.metric, {})
-            pending_medians.clear()
+            pending = None
             blocks.append(current)
         if match.group("metric") != current.metric:
             raise ValueError("raw sample metric differs from the benchmark block header")
@@ -123,18 +119,8 @@ def _open_input(path: Path | None) -> TextIO:
     return path.open(encoding="utf-8", errors="replace")
 
 
-def _print_headline(
-    block: Block,
-    device_of: dict[str, str],
-    raw_median: dict[str, float],
-    per_dispatch: bool,
-) -> None:
-    """Print the block's headline: the fastest card's median.
-
-    Prefer the harness's per-rank medians, which sum each round's dispatches;
-    the raw samples are per dispatch, so their median is not a round latency
-    whenever a rank issues more than one dispatch per round.
-    """
+def _print_headline(block: Block, device_of: dict[str, str]) -> None:
+    """Report the median of each round's maximum rank total."""
     if block.flattened or block.rounds is None or block.ranks is None:
         print(
             "warning: flattened samples or missing round/rank metadata; "
@@ -143,37 +129,29 @@ def _print_headline(
         )
         return
 
-    if set(raw_median) != set(device_of):
-        print("warning: a rank has no valid timing samples; no headline is available", file=sys.stderr)
-        return
-    if block.per_rank_median and set(block.per_rank_median) != set(raw_median):
-        print("warning: incomplete per-rank summary; no headline is available", file=sys.stderr)
-        return
-    if per_dispatch and not block.per_rank_median:
-        print(
-            "warning: raw samples are per dispatch (n > rounds) without a "
-            "complete per-rank summary; no per-round headline is available",
-            file=sys.stderr,
-        )
+    if any(0.0 in samples for _, _, samples in block.rows):
+        print("warning: missing dispatch timings; no per-round headline is available", file=sys.stderr)
         return
 
-    medians = block.per_rank_median or raw_median
-    source = "per-rank summary" if block.per_rank_median else "raw samples"
-    rank = min(medians, key=lambda key: medians[key])
-    device = device_of.get(rank, "unknown")
+    median = block.round_median
+    source = "benchmark summary"
+    if median is None:
+        # The header and sample counts were validated before printing. Each
+        # rank can issue a different number of serial dispatches per round.
+        totals = []
+        for _, n, samples in block.rows:
+            width = n // block.rounds
+            totals.append([sum(samples[i:i + width]) for i in range(0, n, width)])
+        median = statistics.median(map(max, zip(*totals, strict=True)))
+        source = "raw samples"
+
     print()
-    if len(medians) == 1:
-        print(
-            f"**headline** {medians[rank]:.2f} us — median of device {device} "
-            f"(rank {rank}), from the {source}."
-        )
-        return
-    print(
-        f"**headline** {medians[rank]:.2f} us — fastest-card median: device "
-        f"{device} (rank {rank}) of {len(medians)}, from the {source}. "
-        "This is not end-to-end step latency. Inspect persistent rank gaps "
-        "for load imbalance as well as start skew."
-    )
+    if len(device_of) == 1:
+        rank, device = next(iter(device_of.items()))
+        label = f"median of device {device} (rank {rank})"
+    else:
+        label = f"median of per-round maxima across {len(device_of)} ranks"
+    print(f"**headline** {median:.2f} us — {label}, from the {source}.")
 
 
 def main() -> int:
@@ -231,8 +209,6 @@ def main() -> int:
 
         mapping_is_exact = len(args.devices) == len(block.rows)
         device_of: dict[str, str] = {}
-        raw_median: dict[str, float] = {}
-        per_dispatch = False
         for rank_index, (rank, declared_n, samples) in enumerate(block.rows):
             device = args.devices[rank_index] if mapping_is_exact else "unknown"
             device_of[rank] = device
@@ -252,8 +228,6 @@ def main() -> int:
                 print(f"error: rank {rank} has incomplete rounds", file=sys.stderr)
                 return 1
 
-            if block.rounds is not None and len(samples) > block.rounds:
-                per_dispatch = True
             valid_samples = [sample for sample in samples if sample > 0.0]
             missing = len(samples) - len(valid_samples)
             if missing:
@@ -266,8 +240,6 @@ def main() -> int:
             if not samples:
                 print(f"| {device} | {rank} | 0 | N/A | N/A | N/A | N/A | N/A |")
                 continue
-            if not missing or block.metric == "eff_us":
-                raw_median[rank] = statistics.median(samples)
             stdev = statistics.stdev(samples) if len(samples) > 1 else 0.0
             print(
                 f"| {device} | {rank} | {len(samples)} | "
@@ -276,7 +248,7 @@ def main() -> int:
                 f"{statistics.fmean(samples):.2f} | {stdev:.2f} |"
             )
 
-        _print_headline(block, device_of, raw_median, per_dispatch)
+        _print_headline(block, device_of)
         if block_index != len(blocks):
             print()
 

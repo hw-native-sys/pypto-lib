@@ -129,6 +129,12 @@ bounded FP32 transport slots; normalization, RoPE, pooling, ordered state
 updates, and local cache-page mappings remain rank-local. These settings do
 not change the attention CP8, MoE TP8, or vocabulary TP8 layouts.
 
+For offline projection selection, pair measurements with the same metric.
+`select_projection_degree` accepts `public_submit_to_result_median_us` or
+`per_round_max_device_median_us` for the
+[median of per-round maxima](../../debug-and-tune/performance-tuning.md#multi-card-l3-output).
+Recompute legacy fastest-rank results from aligned samples before using them.
+
 Generated prefill metadata includes `projection_peers` and
 `projection_epoch_bases`. Callers use `prepare_projection_bindings` and bind
 these inputs with the other chunk metadata. Shared degrees require the actual
