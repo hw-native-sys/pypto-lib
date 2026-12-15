@@ -27,6 +27,7 @@ import pypto.language.distributed as pld
 from compressor import STATE_WIDTH
 from config import (
     BLOCK_SIZE,
+    CAPTURE_DECODE_TAPS,
     COMPRESSED_CACHE_GROUP,
     EP_SIZE,
     INDEX_CACHE_GROUP,
@@ -70,6 +71,7 @@ from decode_metadata import (
     DRAFT_LAYER_STRIDE,
     DRAFT_QUERY_ROWS,
     DSPARK_MAX_REQS,
+    DSPARK_NOISE_TOKEN_ID,
     SEED_PAYLOAD_WIDTH,
     STATE_ENGRAM_HISTORY_START,
     STATE_META_STORAGE,
@@ -113,6 +115,13 @@ from rmsnorm import rms_norm_tiled
 
 
 # Model dimensions (TP_SIZE == 1 for A3 fused DSpark decode).
+if TP_SIZE != 1:
+    raise ValueError(f"decode_fwd_dspark requires TP_SIZE == 1, got {TP_SIZE}")
+if not CAPTURE_DECODE_TAPS:
+    raise ValueError("decode_fwd_dspark requires CAPTURE_DECODE_TAPS == True")
+if DECODE_CAPACITY not in (16, 32):
+    raise ValueError(f"decode_fwd_dspark requires DECODE_CAPACITY in (16, 32), got {DECODE_CAPACITY}")
+
 D = M.hidden_size
 HC_MULT = M.hc_mult
 HC_DIM = M.hc_dim
@@ -142,7 +151,6 @@ DRAFT_LOCAL_EXPERTS = S.local_experts
 DRAFT_TOPK = S.top_k
 DRAFT_GATE_TOPK = 8
 DRAFT_MOE_TOKENS = DRAFT_CAPACITY
-DRAFT_ROUTED_RECV_ROWS = EP_SIZE * DRAFT_MOE_TOKENS * DRAFT_TOPK + DRAFT_LOCAL_EXPERTS * 16
 MARKOV_GEMM_CAPACITY = 16
 GREEDY_ROWS_DYN = pl.dynamic("A3_DSPARK_GREEDY_ROWS_DYN")
 LM_HEAD_M_TILE = 16
@@ -570,6 +578,11 @@ def _batched_markov_stage(
     draft_active_tokens: pl.Scalar[pl.INT32],
 ):
     """Run five batched greedy Markov steps with fused add + 32-panel parallel argmax."""
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="a3_markov_init_draft_ids"):
+        zero = pl.cast(0, pl.INT32)
+        for req in pl.range(DSPARK_MAX_REQS):
+            for step in pl.range(DRAFT_QUERY_ROWS):
+                pl.write(draft_ids, [req, step], zero)
     active_reqs = pl.min(
         pl.cast(DSPARK_MAX_REQS, pl.INT32),
         (draft_active_tokens + DRAFT_QUERY_ROWS - 1) // DRAFT_QUERY_ROWS,
@@ -935,6 +948,10 @@ def l2_decode_fwd_dspark(
 
     draft_active_tokens = pl.read(propose_num_tokens, [rank])
     verify_active_tokens = pl.read(attention_num_tokens, [rank])
+    # Slot-end span contract: request req occupies fixed slices
+    # [req*5, req*5+5) in propose and [req*6, req*6+6) in verify, so callers must
+    # pass (last_active_req + 1) * 5 in propose_num_tokens[rank] and
+    # (last_active_req + 1) * 6 in attention_num_tokens[rank] (0 when idle).
 
     # 0. Apply any in-graph slot seeding and partial-page trailing resets for newly handed-off requests.
     dspark_apply_seeds(
@@ -959,6 +976,7 @@ def l2_decode_fwd_dspark(
         freqs_cos, freqs_sin, draft_embedding_weight,
         draft_x_hc, draft_pre_mix, draft_rope_cos, draft_rope_sin,
         draft_slots, draft_indices, proposal_active, anchor_tokens, draft_active_tokens,
+        DSPARK_NOISE_TOKEN_ID,
     )
 
     draft_hidden = pl.create_tensor([DRAFT_CAPACITY, D], dtype=pl.BF16)
@@ -1007,11 +1025,21 @@ def l2_decode_fwd_dspark(
         engram_token_map, engram_multipliers, engram_primes, engram_offsets,
         VERIFY_ROWS, TARGET_ACTIVE_MAX, TARGET_CAPACITY, STATE_TOKEN_WIDTH, STATE_ENGRAM_HISTORY_START,
     )
+    # Clear the full active verify span [0, TARGET_ACTIVE_MAX) on every call so
+    # shrinking request spans never leave stale tail rows in persistent engram_lookup.
+    engram_clear_counts = pl.create_tensor([EP_SIZE], dtype=pl.INT32)
+    engram_clear_counts_2d = pl.reshape(engram_clear_counts, [1, EP_SIZE])
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="a3_engram_clear_counts"):
+        pl.store(
+            pl.tile.full([1, EP_SIZE], dtype=pl.INT32, value=TARGET_ACTIVE_MAX),
+            [0, 0],
+            engram_clear_counts_2d,
+        )
     _lookup_rows_hccs(
         engram_ids, engram_payload, engram_scales,
         engram_req_ids, engram_out_win, engram_out_slots,
         engram_req_arrived, engram_resp_arrived, engram_done_arrived,
-        engram_lookup, attention_num_tokens, attention_num_tokens, rank,
+        engram_lookup, attention_num_tokens, engram_clear_counts, rank,
     )
 
     # 3. 40-layer Target verify forward (capturing L37-39 taps into target_hidden).

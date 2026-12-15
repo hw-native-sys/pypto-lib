@@ -35,7 +35,7 @@ from o_proj import (
     ATTN_PARTIAL_WIDTH, prefill_o_proj_nz as o_proj, prefill_sp_output_reduce_scatter, retire_prefill_signals,
 )
 from prefill_cp_allgather import prefill_sp_input_allgather
-from prefill_indexer import model_prefill_indexer, publish_c2a_index_key
+from prefill_indexer import prefill_fwd_indexer, publish_c2a_index_key
 from qkv_proj_rope import ROPE_ROWS_DYN, kv_proj_rope, materialize_rope_rows, prepare_qkv_input, q_proj_rope
 from rmsnorm import rms_norm_tiled
 from sparse_attention import (
@@ -60,6 +60,95 @@ MIX_HC = M.mix_hc
 INDEX_H = M.index_n_heads
 INDEX_DIM = M.index_head_dim
 INDEX_TOPK = M.index_topk
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_c2a_attend_body(
+    query: pl.Tensor,
+    window_indices: pl.Tensor,
+    window_cache: pl.Tensor,
+    window_cache_scale: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed_cache: pl.Tensor,
+    compressed_cache_scale: pl.Tensor,
+    attn_sink: pl.Tensor,
+    attended: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+    page_storage: pl.Tensor,
+    shared_prefix: pl.Scalar[pl.INT32] = -1,
+    refresh_pages: pl.Scalar[pl.INT32] = 2,
+):
+    """Run packed sparse attention for C2A full and reuse layers."""
+    return attend_packed(
+        query, window_indices, window_cache, window_cache_scale, compressed_indices,
+        compressed_cache, compressed_cache_scale, attn_sink, attended, num_tokens, ready,
+        key_tile=PACKED_KEY_TILE, token_tile=128, shared_prefix=shared_prefix,
+        page_storage=page_storage, refresh_pages=refresh_pages,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_c2a_full_select_and_publish(
+    x: pl.Tensor,
+    qb_payload: pl.Tensor,
+    qb_scales: pl.Tensor,
+    token_to_req_indices: pl.Tensor,
+    compressed_lens: pl.Tensor,
+    compressed_cache: pl.Tensor,
+    compressed_cache_scale: pl.Tensor,
+    index_cache: pl.Tensor,
+    index_cache_scale: pl.Tensor,
+    index_block_table: pl.Tensor,
+    position_ids: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    compressed_rope_cos: pl.Tensor,
+    compressed_rope_sin: pl.Tensor,
+    compressor_wkv: pl.Tensor,
+    compressor_wgate: pl.Tensor,
+    query_start_loc: pl.Tensor,
+    state_block_table: pl.Tensor,
+    state_cache: pl.Tensor,
+    compressor_norm_weight: pl.Tensor,
+    compressed_slots: pl.Tensor,
+    index_wk: pl.Tensor,
+    index_norm_weight: pl.Tensor,
+    index_wq_b: pl.Tensor,
+    index_wq_b_scale: pl.Tensor,
+    index_weights_proj: pl.Tensor,
+    topk_indices: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    window_ready: pl.Scalar[pl.TASK_ID],
+    cache_ready: pl.Scalar[pl.TASK_ID],
+    max_tokens: pl.constexpr = PREFILL_MAX_TOKENS,
+):
+    """Run C2A compression, compressed/index cache publication, and Top-K selection."""
+    tokens = pl.tensor.dim(x, 0)
+    compressor_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
+    compressor_score = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
+    c2a_compressor_project(x, compressor_wkv, compressor_wgate, compressor_kv, compressor_score, num_tokens)
+    latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
+    pool_tid, state_tid = c2a_compressor_pool_state(
+        compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
+        state_block_table, state_cache, compressor_norm_weight, latent, num_tokens, cache_ready,
+    )
+    index_publish_tid = publish_c2a_index_key(
+        latent, index_wk, index_norm_weight, compressed_rope_cos, compressed_rope_sin,
+        compressed_slots, index_cache, index_cache_scale, num_tokens, pool_tid, cache_ready,
+    )
+    compressed_publish_tid = c2a_compressor_publish(
+        latent, compressed_rope_cos, compressed_rope_sin, compressed_slots,
+        compressed_cache, compressed_cache_scale, num_tokens, cache_ready, pool_tid, max_workers=64,
+    )
+    select_tid = prefill_fwd_indexer(
+        x, qb_payload, qb_scales, token_to_req_indices, compressed_lens,
+        index_cache, index_cache_scale, index_block_table,
+        rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
+        topk_indices, compressed_lens, topk_indices, num_tokens, index_publish_tid,
+        pool=False, c2a=True, max_tokens=max_tokens,
+    )
+    return pl.system.task_dummy(deps=[select_tid, state_tid, window_ready, compressed_publish_tid])
 
 
 @pl.jit.inline(auto_scope=False)
@@ -149,40 +238,21 @@ def prefill_c2a_full_attention(
         num_tokens,
     )
     window_publish_tid = prefill_publish_window(window_kv, window_slots, window_cache, window_cache_scale, num_tokens, cache_ready)
-
-    compressor_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
-    compressor_score = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
-    c2a_compressor_project(x, compressor_wkv, compressor_wgate, compressor_kv, compressor_score, num_tokens)
-    latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    pool_tid, state_tid = c2a_compressor_pool_state(
-        compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
-        state_block_table, state_cache, compressor_norm_weight, latent, num_tokens, cache_ready,
-    )
-
-    # Index keys come from the unrotated latent; the compressed cache stores the rotated one.
-    index_publish_tid = publish_c2a_index_key(
-        latent, index_wk, index_norm_weight, compressed_rope_cos, compressed_rope_sin,
-        compressed_slots, index_cache, index_cache_scale, num_tokens, pool_tid, cache_ready,
-    )
-    compressed_publish_tid = c2a_compressor_publish(
-        latent, compressed_rope_cos, compressed_rope_sin, compressed_slots,
-        compressed_cache, compressed_cache_scale, num_tokens, cache_ready, pool_tid, max_workers=64,
-    )
-
-    select_tid = model_prefill_indexer(
+    cache_published = prefill_c2a_full_select_and_publish(
         x, qb_payload, qb_scales, token_to_req_indices, compressed_lens,
-        index_cache, index_cache_scale, index_block_table,
-        rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
-        topk_indices, compressed_lens, topk_indices, num_tokens, index_publish_tid, pool=False, c2a=True,
+        compressed_cache, compressed_cache_scale, index_cache, index_cache_scale, index_block_table,
+        position_ids, rope_cos, rope_sin, compressed_rope_cos, compressed_rope_sin,
+        compressor_wkv, compressor_wgate, query_start_loc, state_block_table, state_cache,
+        compressor_norm_weight, compressed_slots, index_wk, index_norm_weight,
+        index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices,
+        num_tokens, window_publish_tid, cache_ready,
     )
 
     attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    cache_published = pl.system.task_dummy(deps=[select_tid, state_tid, window_publish_tid, compressed_publish_tid])
-    attended = attend_packed(
+    attended = prefill_c2a_attend_body(
         query, window_indices, window_cache, window_cache_scale, topk_indices,
         compressed_cache, compressed_cache_scale, attn_sink, attended, num_tokens, cache_published,
-        key_tile=PACKED_KEY_TILE, token_tile=128, shared_prefix=shared_prefix,
-        page_storage=page_storage, refresh_pages=refresh_pages,
+        page_storage, shared_prefix, refresh_pages,
     )
 
     o_proj(

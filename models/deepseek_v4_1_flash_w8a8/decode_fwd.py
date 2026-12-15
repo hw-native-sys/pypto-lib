@@ -156,19 +156,6 @@ def _idle_round_entry(x_hc: pl.Tensor):
 
 
 @pl.jit.inline(auto_scope=False)
-def _idle_round_complete(
-    x_hc: pl.Tensor,
-    counts: pl.Tensor,
-):
-    # The round counters are written after all ranks have released the window.
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="idle_round_complete", allow_early_resolve=False) as ready:
-        if pl.read(counts, [0]) == 0:
-            anchor = pl.read(x_hc, [0, 0, 0])
-            pl.write(x_hc, [0, 0, 0], anchor)
-    return ready
-
-
-@pl.jit.inline(auto_scope=False)
 def decode_encoder(
     engram_lookup: pl.Tensor[[2, LOCAL_T_DYN, ENGRAM_K], pl.BF16],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT], pl.BF16, pl.NZ],

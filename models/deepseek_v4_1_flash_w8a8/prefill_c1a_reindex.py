@@ -23,13 +23,12 @@ from o_proj import (
     prefill_tp_output_all_reduce, retire_prefill_signals,
 )
 from prefill_c1a_full import COMMON_INPUT_NAMES
+from prefill_c1a_reuse import prefill_c1a_attend_body
 from prefill_cp_allgather import prefill_sp_input_allgather
-from prefill_indexer import model_prefill_indexer
+from prefill_indexer import prefill_fwd_indexer
 from qkv_proj_rope import kv_proj_rope, prepare_qkv_input, q_proj_rope
 from rmsnorm import rms_norm_tiled
-from sparse_attention import (
-    KEY_TILE, TOKEN_TILE, attend_packed, prefill_directory_storage, prefill_publish_window,
-)
+from sparse_attention import prefill_directory_storage, prefill_publish_window
 
 
 # model config
@@ -60,6 +59,41 @@ REINDEX_INPUT_NAMES = COMMON_INPUT_NAMES + (
     "index_wq_b_scale",
     "index_weights_proj",
 )
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_c1a_reindex_select(
+    x: pl.Tensor,
+    qb_payload: pl.Tensor,
+    qb_scales: pl.Tensor,
+    request_ids: pl.Tensor,
+    compressed_lens: pl.Tensor,
+    index_cache: pl.Tensor,
+    index_cache_scale: pl.Tensor,
+    index_block_table: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    index_wq_b: pl.Tensor,
+    index_wq_b_scale: pl.Tensor,
+    index_weights_proj: pl.Tensor,
+    pool_block_ids: pl.Tensor,
+    pool_block_counts: pl.Tensor,
+    topk_indices: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    window_ready: pl.Scalar[pl.TASK_ID],
+    cache_ready: pl.Scalar[pl.TASK_ID],
+    pool: pl.constexpr,
+    max_tokens: pl.constexpr = PREFILL_MAX_TOKENS,
+):
+    """Run ratio-1 Top-K reindexing and join with window cache publication."""
+    indexer_completion = prefill_fwd_indexer(
+        x, qb_payload, qb_scales, request_ids, compressed_lens,
+        index_cache, index_cache_scale, index_block_table,
+        rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
+        pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready,
+        pool=pool, c2a=False, max_tokens=max_tokens,
+    )
+    return pl.system.task_dummy(deps=[window_ready, indexer_completion])
 
 
 @pl.jit.inline(auto_scope=False)
@@ -142,29 +176,28 @@ def prefill_c1a_reindex_attention(
         )
 
         if use_candidates:
-            indexer_completion = model_prefill_indexer(
+            attention_ready = prefill_c1a_reindex_select(
                 x, qb_payload, qb_scales, request_ids, compressed_lens,
                 index_cache, index_cache_scale, index_block_table,
                 rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
-                pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready, pool=True, c2a=False,
+                pool_block_ids, pool_block_counts, topk_indices, num_tokens,
+                window_ready, cache_ready, pool=True,
             )
         else:
-            indexer_completion = model_prefill_indexer(
+            attention_ready = prefill_c1a_reindex_select(
                 x, qb_payload, qb_scales, request_ids, compressed_lens,
                 index_cache, index_cache_scale, index_block_table,
                 rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
-                pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready, pool=False, c2a=False,
+                pool_block_ids, pool_block_counts, topk_indices, num_tokens,
+                window_ready, cache_ready, pool=False,
             )
-        attention_ready = pl.system.task_dummy(deps=[window_ready, indexer_completion])
 
         attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-        attend_packed(
-            query,
-            window_indices, window_cache, window_cache_scale,
+        prefill_c1a_attend_body(
+            query, window_indices, window_cache, window_cache_scale,
             topk_indices, compressed_cache, compressed_cache_scale,
-            attn_sink, attended,
-            num_tokens, attention_ready, KEY_TILE, TOKEN_TILE, shared_prefix=shared_prefix,
-            page_storage=page_storage, refresh_pages=refresh_pages,
+            attn_sink, attended, num_tokens, attention_ready,
+            page_storage, shared_prefix, refresh_pages,
         )
         o_proj(
             attended, wo_a, wo_b, rope_cos, rope_sin, partial, num_tokens,

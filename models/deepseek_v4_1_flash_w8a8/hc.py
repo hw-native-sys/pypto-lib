@@ -15,7 +15,7 @@ import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
-from config import BF16_QA_KV, DECODE_CAPACITY, LOCAL_T_DYN, SP_T_DYN, T_DYN, FLASH as M
+from config import BF16_QA_KV, LOCAL_T_DYN, SP_T_DYN, T_DYN, FLASH as M
 from quant import DECODE_QUANT_REDUCE_TILE, _checkpoint_codes
 
 
@@ -1115,8 +1115,7 @@ def hc_head_norm_quantize_decode(
     zero_padding: pl.constexpr,
 ):
     """Prepare the shared BF16 and W8A8 attention inputs for a Decode slab."""
-    # Decode consumers always use the fixed slab; num_tokens limits active rows.
-    padded_rows = DECODE_CAPACITY
+    padded_rows = (pl.tensor.dim(output, 0) + 15) // 16 * 16
     payload = pl.create_tensor([padded_rows, D], dtype=pl.INT8)
     scale = pl.create_tensor([padded_rows, 1], dtype=pl.FP32)
     if num_tokens == 1:
@@ -1188,9 +1187,9 @@ def hc_head_norm_quantize_decode(
         ready = hc_head_norm_adaptive(x_hc, pre_mix, norm_weight, output, num_tokens)
         if zero_padding:
             zero_bf16_padding(output, pl.min(num_tokens, pl.tensor.dim(output, 0)))
-        workers = pl.max(1, pl.min(pl.system.available_aiv_count(), DECODE_CAPACITY // 8))
+        workers = pl.max(1, pl.min(pl.system.available_aiv_count(), padded_rows // 8))
         for worker in pl.spmd(workers, name_hint="dynamic_int8_quant_decode_5120"):
-            for row in pl.range(worker * 8, DECODE_CAPACITY, workers * 8):
+            for row in pl.range(worker * 8, padded_rows, workers * 8):
                 rows = pl.max(0, pl.min(8, num_tokens - row))
                 batch_maximum = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
                 for k0 in pl.range(0, D, DECODE_QUANT_REDUCE_TILE):
@@ -2206,6 +2205,61 @@ def golden_l2_prefill_sp_post(tensors):
     tensors["next_pre_mix"][3:].zero_()
 
 
+@pl.jit(auto_scope=False)
+def l2_hc_decode_head_norm_quant(
+    x_hc: pl.Tensor[[16, HC_MULT, D], pl.FP32],
+    pre_mix: pl.Tensor[[16, HC_MULT], pl.FP32],
+    norm_weight: pl.Tensor[[D], pl.BF16],
+    output: pl.Out[pl.Tensor[[16, D], pl.BF16]],
+    payload: pl.Out[pl.Tensor[[16, D], pl.INT8]],
+    scale: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
+):
+    """Validate hc_head_norm_quantize_decode on a 16-row slab smaller than DECODE_CAPACITY."""
+    q_payload, q_scale, _ = hc_head_norm_quantize_decode(
+        x_hc, pre_mix, norm_weight, output, pl.cast(5, pl.INT32), True,
+    )
+    with pl.spmd(2, name_hint="copy_decode_head_norm_quant"):
+        worker = pl.tile.get_block_idx()
+        row = worker * 8
+        for k0 in pl.range(0, D, 256):
+            pl.store(pl.load(q_payload, [row, k0], [8, 256]), [row, k0], payload)
+        pl.store(pl.load(q_scale, [row, 0], [8, 1]), [row, 0], scale)
+    return output, payload, scale
+
+
+def build_l2_hc_decode_head_norm_quant_specs(batch: int = 16, sequence: int = 1):
+    """Build a 16-row Decode slab fixture with five active rows."""
+    from golden import TensorSpec
+
+    generator = torch.Generator().manual_seed(17)
+    return [
+        TensorSpec("x_hc", [16, HC_MULT, D], torch.float32,
+                   init_value=lambda: torch.randn(16, HC_MULT, D, generator=generator)),
+        TensorSpec("pre_mix", [16, HC_MULT], torch.float32,
+                   init_value=lambda: torch.sigmoid(torch.randn(16, HC_MULT, generator=generator)) + HC_EPS),
+        TensorSpec("norm_weight", [D], torch.bfloat16,
+                   init_value=lambda: (torch.randn(D, generator=generator) * 0.1 + 1).bfloat16()),
+        TensorSpec("output", [16, D], torch.bfloat16),
+        TensorSpec("payload", [16, D], torch.int8),
+        TensorSpec("scale", [16, 1], torch.float32),
+    ]
+
+
+def golden_l2_hc_decode_head_norm_quant(tensors):
+    """Reference BF16 collapse + RMSNorm + symmetric INT8 quantization on five live rows."""
+    from gemm import golden_activation_int8
+
+    collapsed = golden_hc_collapse(tensors["x_hc"][:5], tensors["pre_mix"][:5]).bfloat16()
+    inverse = torch.rsqrt(collapsed.float().square().mean(dim=-1, keepdim=True) + NORM_EPS)
+    normed = (collapsed.float() * inverse * tensors["norm_weight"].float()).bfloat16()
+    full_out = torch.zeros(16, D, dtype=torch.bfloat16)
+    full_out[:5].copy_(normed)
+    tensors["output"].copy_(full_out)
+    tensors["payload"].copy_(golden_activation_int8(full_out))
+    scales = (full_out.float().abs().amax(dim=-1, keepdim=True) * (1.0 / 127.0)).clamp_min(1e-30)
+    tensors["scale"].copy_(scales)
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -2219,7 +2273,10 @@ if __name__ == "__main__":
     parser.add_argument("--sequence", type=int, default=1)
     parser.add_argument(
         "--op",
-        choices=["pre", "post", "head", "decode_pre", "decode_pre_common", "decode_post", "decode_post_collapse", "prefill_sp_post", "all"],
+        choices=[
+            "pre", "post", "head", "decode_pre", "decode_pre_common", "decode_post",
+            "decode_post_collapse", "prefill_sp_post", "decode_head_norm_quant", "all",
+        ],
         default="all",
     )
     parser.add_argument("--compile-only", action="store_true")
@@ -2240,6 +2297,12 @@ if __name__ == "__main__":
         ("decode_post_collapse", l2_hc_post_collapse, build_l2_hc_post_collapse_specs, golden_l2_hc_post_collapse),
     ]
     cases.append(("prefill_sp_post", l2_prefill_sp_post, build_l2_prefill_sp_post_specs, golden_l2_prefill_sp_post))
+    cases.append((
+        "decode_head_norm_quant",
+        l2_hc_decode_head_norm_quant,
+        build_l2_hc_decode_head_norm_quant_specs,
+        golden_l2_hc_decode_head_norm_quant,
+    ))
     failures = []
     for name, fn, build_specs, golden_fn in cases:
         if args.op != "all" and args.op != name:
@@ -2261,6 +2324,12 @@ if __name__ == "__main__":
             compare_fn = {
                 "output": ratio_allclose(atol=1e-6, rtol=1e-5),
                 "collapsed": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+            }
+        elif name == "decode_head_norm_quant":
+            compare_fn = {
+                "output": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+                "payload": ratio_allclose(atol=1.0, rtol=0.0, max_error_ratio=0.01),
+                "scale": ratio_allclose(atol=1e-5, rtol=1.0 / 128),
             }
         else:
             compare_fn = {"output": ratio_allclose(atol=1e-4, rtol=1.0 / 128)}

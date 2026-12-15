@@ -14,9 +14,7 @@ import argparse
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from compressor import (
-    STATE_WIDTH, c2a_compressor_pool_state, c2a_compressor_project, c2a_compressor_publish,
-)
+from compressor import STATE_WIDTH
 from config import (
     B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
     ORI_BLOCKS_DYN, PREFILL_MAX_TOKENS, Q_START_DYN, QA_KV_DTYPE, ROUTE_T_DYN, ROUTED_DOWN_K, ROUTED_DOWN_N,
@@ -37,13 +35,14 @@ from o_proj import (
     ATTN_PARTIAL_WIDTH, prefill_o_proj_nz as o_proj, prefill_tp_output_all_reduce, retire_prefill_signals,
 )
 from prefill_c1a_full import prefill_publish_decoder
-from prefill_indexer import prefill_fwd_indexer, publish_c2a_index_key, published_pool_covers_history
+from prefill_c1a_reindex import prefill_c1a_reindex_select
+from prefill_c1a_reuse import prefill_c1a_attend_body
+from prefill_c2a_full import prefill_c2a_attend_body, prefill_c2a_full_select_and_publish
+from prefill_indexer import published_pool_covers_history
+from prefill_swa import prefill_swa_attend_body
 from qkv_proj_rope import ROPE_ROWS_DYN, kv_proj_rope, materialize_rope_rows, prepare_qkv_input, q_proj_rope
 from rmsnorm import prefill_rms_norm
-from sparse_attention import (
-    KEY_TILE, PACKED_KEY_TILE, TOKEN_TILE, attend_packed, attend_shared_cache_direct,
-    decode_shared_cache_after_publish, prefill_directory_storage, prefill_publish_window, reuse_prefill_kv,
-)
+from sparse_attention import prefill_directory_storage, prefill_publish_window, reuse_prefill_kv
 
 CAPACITY = C.PREFILL_MAX_TOKENS
 MOE_TOKENS = 2048
@@ -287,82 +286,50 @@ def prefill_attention(
 
     attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     if mode == 0:
-        cache_rows = pl.tensor.dim(window_cache, 0) * 128
-        key_rows = cache_rows + pl.max(1, num_tokens) * 128
-        keys = pl.create_tensor([key_rows, HEAD_DIM], dtype=pl.BF16)
-        zero_row = pl.create_tensor([32, HEAD_DIM], dtype=pl.BF16)
-        decoded_ready = decode_shared_cache_after_publish(
-            window_cache, window_cache_scale, keys, zero_row, window_ready,
-        )
-        attend_shared_cache_direct(
-            query, keys, cache_rows, zero_row,
-            window_indices, attn_sink,
-            attended, num_tokens, decoded_ready,
+        prefill_swa_attend_body(
+            query, window_cache, window_cache_scale, window_indices, attn_sink, attended, num_tokens, window_ready,
         )
     else:
         attention_ready_buf = pl.array.create(1, pl.TASK_ID)
         attention_ready_buf[0] = window_ready
         if mode == 1:
-            compressor_kv = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
-            compressor_score = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
-            c2a_compressor_project(
-                x, compressor_wkv, compressor_wgate, compressor_kv, compressor_score, num_tokens,
-            )
-            latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-            pool_tid, state_tid = c2a_compressor_pool_state(
-                compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
-                state_block_table, state_cache, compressor_norm_weight, latent, num_tokens, cache_ready,
-            )
-            index_publish_tid = publish_c2a_index_key(
-                latent, index_wk, index_norm_weight, compressed_rope_cos, compressed_rope_sin,
-                c2a_compressed_slots, index_cache, index_cache_scale, num_tokens, pool_tid, cache_ready,
-            )
-            compressed_publish_tid = c2a_compressor_publish(
-                latent, compressed_rope_cos, compressed_rope_sin, c2a_compressed_slots,
-                compressed_cache, compressed_cache_scale, num_tokens, cache_ready, pool_tid, max_workers=64,
-            )
-            select_tid = prefill_fwd_indexer(
+            attention_ready_buf[0] = prefill_c2a_full_select_and_publish(
                 x, qb_payload, qb_scales, token_to_req_indices, c2a_compressed_lens,
-                index_cache, index_cache_scale, c2a_index_block_table,
-                rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
-                topk_indices, c2a_compressed_lens, topk_indices, num_tokens, index_publish_tid,
-                pool=False, c2a=True, max_tokens=CAPACITY,
-            )
-            attention_ready_buf[0] = pl.system.task_dummy(
-                deps=[select_tid, state_tid, window_ready, compressed_publish_tid],
+                compressed_cache, compressed_cache_scale, index_cache, index_cache_scale, c2a_index_block_table,
+                position_ids, rope_cos, rope_sin, compressed_rope_cos, compressed_rope_sin,
+                compressor_wkv, compressor_wgate, query_start_loc, state_block_table, state_cache,
+                compressor_norm_weight, c2a_compressed_slots, index_wk, index_norm_weight,
+                index_wq_b, index_wq_b_scale, index_weights_proj, topk_indices,
+                num_tokens, window_ready, cache_ready, max_tokens=CAPACITY,
             )
         elif mode == 3:
-            select_tid = prefill_fwd_indexer(
+            attention_ready_buf[0] = prefill_c1a_reindex_select(
                 x, qb_payload, qb_scales, token_to_req_indices, c1a_compressed_lens,
                 index_cache, index_cache_scale, c1a_index_block_table,
                 rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
-                pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready,
-                pool=False, c2a=False, max_tokens=CAPACITY,
+                pool_block_ids, pool_block_counts, topk_indices, num_tokens,
+                window_ready, cache_ready, pool=False, max_tokens=CAPACITY,
             )
-            attention_ready_buf[0] = pl.system.task_dummy(deps=[window_ready, select_tid])
         elif mode == 4:
-            select_tid = prefill_fwd_indexer(
+            attention_ready_buf[0] = prefill_c1a_reindex_select(
                 x, qb_payload, qb_scales, token_to_req_indices, c1a_compressed_lens,
                 index_cache, index_cache_scale, c1a_index_block_table,
                 rope_cos, rope_sin, index_wq_b, index_wq_b_scale, index_weights_proj,
-                pool_block_ids, pool_block_counts, topk_indices, num_tokens, cache_ready,
-                pool=True, c2a=False, max_tokens=CAPACITY,
+                pool_block_ids, pool_block_counts, topk_indices, num_tokens,
+                window_ready, cache_ready, pool=True, max_tokens=CAPACITY,
             )
-            attention_ready_buf[0] = pl.system.task_dummy(deps=[window_ready, select_tid])
         attention_ready = attention_ready_buf[0]
         if mode <= 2:
-            attend_packed(
+            prefill_c2a_attend_body(
                 query, window_indices, window_cache, window_cache_scale, topk_indices,
                 compressed_cache, compressed_cache_scale, attn_sink, attended, num_tokens, attention_ready,
-                key_tile=PACKED_KEY_TILE, token_tile=128, shared_prefix=shared_prefix,
-                page_storage=page_storage, refresh_pages=refresh_pages,
+                page_storage, shared_prefix, refresh_pages,
             )
         else:
-            attend_packed(
+            prefill_c1a_attend_body(
                 query, window_indices, window_cache, window_cache_scale, topk_indices,
                 compressed_cache, compressed_cache_scale, attn_sink, attended, num_tokens, attention_ready,
-                KEY_TILE, TOKEN_TILE, shared_prefix=shared_prefix,
-                page_storage=page_storage, refresh_pages=refresh_pages,
+                page_storage, shared_prefix, refresh_pages,
             )
 
     o_proj(attended, wo_a, wo_b, rope_cos, rope_sin, partial, num_tokens)

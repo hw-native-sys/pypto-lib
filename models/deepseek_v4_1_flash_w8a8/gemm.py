@@ -14,8 +14,8 @@ import pypto.language as pl
 import torch
 
 from quant import (
-    decode_fp8, decode_scale, quantize_activation, quantize_projection_activation_1280,
-    quantize_projection_activation_2304,
+    _quantize_projection_activation_into_1280, _quantize_projection_activation_into_2304,
+    decode_fp8, decode_scale, quantize_activation,
 )
 
 
@@ -670,7 +670,11 @@ def expert_down(
     large_row_tile: pl.constexpr,
 ):
     """Quantize the expert activation and project it back to the model width."""
-    payload, scale = quantize_projection_activation_2304(hidden, count, True, prefill)
+    capacity = pl.tensor.dim(hidden, 0)
+    padded_rows = (capacity + 15) // 16 * 16
+    payload = pl.create_tensor([padded_rows, width], dtype=pl.INT8)
+    scale = pl.create_tensor([padded_rows, 1], dtype=pl.FP32)
+    _quantize_projection_activation_into_2304(hidden, payload, scale, count, padded_rows, width, True, prefill)
     if prefill:
         if count > PREFILL_EXPERT_LARGE_M_TILE:
             _expert_down_panel(
@@ -714,7 +718,11 @@ def gemm_dynamic_int8(
     prefill: pl.constexpr,
 ):
     """Quantize BF16 token rows and project an INT8 weight matrix."""
-    payload, scale = quantize_projection_activation_1280(source, num_tokens, True, prefill)
+    capacity = pl.tensor.dim(source, 0)
+    padded_rows = (capacity + 15) // 16 * 16
+    payload = pl.create_tensor([padded_rows, width], dtype=pl.INT8)
+    scale = pl.create_tensor([padded_rows, 1], dtype=pl.FP32)
+    _quantize_projection_activation_into_1280(source, payload, scale, num_tokens, padded_rows, width, True, prefill)
     return gemm_int8(payload, scale, weight, weight_scale, output, num_tokens, width, output_width, name_hint, 128, 256, output_major)
 
 

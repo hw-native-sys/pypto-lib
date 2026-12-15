@@ -235,6 +235,7 @@ def dspark_prepare_propose(
     proposal_active: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
     anchor_tokens: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
     draft_active_tokens: pl.Scalar[pl.INT32],
+    noise_token_id: pl.constexpr = DSPARK_NOISE_TOKEN_ID,
 ):
     """Build batched drafter inputs, RoPE rows, and slot-indexed draft KV metadata on device."""
     state_blocks = pl.tensor.dim(state_meta, 0)
@@ -298,7 +299,7 @@ def dspark_prepare_propose(
                         row = base + q
                         qpos = anchor_pos + q
                         qring = ((qpos // BLOCK_SIZE) % DRAFT_CONTEXT_PAGES) * BLOCK_SIZE + qpos % BLOCK_SIZE
-                        qtok = pl.cast(DSPARK_NOISE_TOKEN_ID, pl.INT64)
+                        qtok = pl.cast(noise_token_id, pl.INT64)
                         if q == 0:
                             qtok = pl.cast(anchor_tok, pl.INT64)
                         qt_elem = pl.tile.create([1, 4], pl.INT64)
@@ -377,116 +378,136 @@ def decode_prepare_verify(
     flat_c2a = pl.reshape(c2a_compressed_slots, [1, TARGET_CAPACITY])
     flat_c1a = pl.reshape(c1a_compressed_slots, [1, TARGET_CAPACITY])
     flat_taps = pl.reshape(tap_row_indices, [1, TARGET_CAPACITY])
-    workers = pl.max(1, pl.min(TARGET_CAPACITY, pl.system.available_aiv_count()))
+    workers = pl.max(1, pl.min(DSPARK_MAX_REQS, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="a3_decode_prepare_verify"):
         core = pl.tile.get_block_idx()
         stride = pl.tile.get_block_num()
-        for req in pl.range(core, DSPARK_MAX_REQS + 1, stride):
+        for req in pl.range(core, DSPARK_MAX_REQS, stride):
             q_elem = pl.tile.create([1, 8], pl.INT32)
             pl.tile.write(q_elem, [0, 0], pl.cast(req * VERIFY_ROWS, pl.INT32))
             pl.store(pl.set_validshape(q_elem, 1, 1), [0, req], flat_qstarts)
-        for row in pl.range(core, TARGET_CAPACITY, stride):
-            req = row // VERIFY_ROWS
-            offset = row % VERIFY_ROWS
-            token = pl.cast(0, pl.INT64)
-            position = pl.cast(-1, pl.INT32)
-            mapped_req = pl.cast(-1, pl.INT32)
-            tap_row = pl.cast(-1, pl.INT32)
-            w_slot = pl.cast(-1, pl.INT64)
-            c2a_slot = pl.cast(-1, pl.INT64)
-            c1a_slot = pl.cast(-1, pl.INT64)
-            w_indices = pl.tile.full([1, WINDOW], dtype=pl.INT32, value=-1)
-            if row < TARGET_ACTIVE_MAX:
-                width = pl.cast(0, pl.INT32)
-                state_slot = pl.cast(-1, pl.INT32)
-                slot = pl.read(slot_ids, [req])
-                if verify_active_tokens > 0 and slot >= 0 and slot < state_blocks:
-                    header = pl.load(state_meta, [slot, 0], [1, STATE_META_STORAGE], [1, STATE_META_WIDTH])
-                    valid = pl.tile.read(header, [0, STATE_VALID])
-                    generation = pl.tile.read(header, [0, STATE_GENERATION])
-                    expected = pl.read(generations, [req])
-                    anchor = pl.tile.read(header, [0, STATE_ANCHOR])
-                    limit = pl.tile.read(header, [0, STATE_LIMIT])
-                    if valid == 1 and generation == expected and anchor >= 0 and anchor < limit:
-                        state_slot = slot
-                        has_drafts = pl.read(proposal_active, [req])
-                        draft_count = pl.cast(0, pl.INT32)
-                        if has_drafts == 1 and anchor + VERIFY_ROWS <= limit:
-                            draft_count = pl.cast(DRAFT_QUERY_ROWS, pl.INT32)
-                        width = pl.cast(1 + draft_count, pl.INT32)
-                        if offset == 0:
-                            tok_tile = pl.load(state_tokens, [slot, 0], [1, STATE_TOKEN_STORAGE], [1, STATE_TOKEN_WIDTH])
-                            pl.tile.write(header, [0, STATE_DRAFT_COUNT], draft_count)
-                            pl.store(pl.set_validshape(header, 1, STATE_META_WIDTH), [slot, 0], state_meta)
-                            if draft_count > 0:
-                                for step in pl.unroll(DRAFT_QUERY_ROWS):
-                                    pl.tile.write(
-                                        tok_tile, [0, step + 1], pl.cast(pl.read(draft_ids, [req, step]), pl.INT64)
-                                    )
-                                pl.store(pl.set_validshape(tok_tile, 1, STATE_TOKEN_WIDTH), [slot, 0], state_tokens)
-                        if offset < width:
-                            if offset == 0:
-                                tok_tile = pl.load(state_tokens, [slot, 0], [1, STATE_TOKEN_STORAGE], [1, STATE_TOKEN_WIDTH])
-                                token = pl.tile.read(tok_tile, [0, 0])
-                            else:
-                                token = pl.cast(pl.read(draft_ids, [req, offset - 1]), pl.INT64)
-                            position = pl.cast(anchor + offset, pl.INT32)
-                            mapped_req = pl.cast(req, pl.INT32)
-                            tap_row = pl.cast(row, pl.INT32)
-                            ring_len = pl.read(window_ring_lens, [req])
-                            page = position // BLOCK_SIZE
-                            if ring_len > 0:
-                                w_phys = pl.read(window_table, [req, page % ring_len])
-                                if w_phys >= 0:
-                                    w_slot = pl.cast(w_phys * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
-                                visible_length = pl.min(position + 1, WINDOW)
-                                prefix = position - visible_length + 1
-                                for wcol in pl.range(visible_length):
-                                    abs_pos = prefix + wcol
-                                    abs_page = abs_pos // BLOCK_SIZE
-                                    r_phys = pl.read(window_table, [req, abs_page % ring_len])
-                                    if r_phys >= 0:
-                                        pl.tile.write(
-                                            w_indices, [0, wcol], pl.cast(r_phys * BLOCK_SIZE + abs_pos % BLOCK_SIZE, pl.INT32)
-                                        )
-                            if page < c1a_pages:
-                                c1a_phys = pl.read(c1a_table, [req, page])
-                                if c1a_phys >= 0:
-                                    c1a_slot = pl.cast(c1a_phys * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
-                            compressed = position // 2
-                            if (position + 1) % 2 == 0 and compressed // BLOCK_SIZE < c2a_pages:
-                                c2a_phys = pl.read(c2a_table, [req, compressed // BLOCK_SIZE])
-                                if c2a_phys >= 0:
-                                    c2a_slot = pl.cast(c2a_phys * BLOCK_SIZE + compressed % BLOCK_SIZE, pl.INT64)
-                if offset == 0:
-                    w_elem = pl.tile.create([1, 8], pl.INT32)
-                    pl.tile.write(w_elem, [0, 0], width)
-                    pl.store(pl.set_validshape(w_elem, 1, 1), [0, req], flat_widths)
-                    sb_elem = pl.tile.create([1, 8], pl.INT32)
-                    pl.tile.write(sb_elem, [0, 0], state_slot)
-                    pl.store(pl.set_validshape(sb_elem, 1, 1), [req, 0], state_block_table)
-            t_elem = pl.tile.create([1, 4], pl.INT64)
-            pl.tile.write(t_elem, [0, 0], token)
-            pl.store(pl.set_validshape(t_elem, 1, 1), [0, row], flat_padded_ids)
-            p_elem = pl.tile.create([1, 8], pl.INT32)
-            pl.tile.write(p_elem, [0, 0], position)
-            pl.store(pl.set_validshape(p_elem, 1, 1), [0, row], flat_pos)
-            r_elem = pl.tile.create([1, 8], pl.INT32)
-            pl.tile.write(r_elem, [0, 0], mapped_req)
-            pl.store(pl.set_validshape(r_elem, 1, 1), [0, row], flat_req)
-            ws_elem = pl.tile.create([1, 4], pl.INT64)
-            pl.tile.write(ws_elem, [0, 0], w_slot)
-            pl.store(pl.set_validshape(ws_elem, 1, 1), [0, row], flat_wslots)
-            c2_elem = pl.tile.create([1, 4], pl.INT64)
-            pl.tile.write(c2_elem, [0, 0], c2a_slot)
-            pl.store(pl.set_validshape(c2_elem, 1, 1), [0, row], flat_c2a)
-            c1_elem = pl.tile.create([1, 4], pl.INT64)
-            pl.tile.write(c1_elem, [0, 0], c1a_slot)
-            pl.store(pl.set_validshape(c1_elem, 1, 1), [0, row], flat_c1a)
-            tp_elem = pl.tile.create([1, 8], pl.INT32)
-            pl.tile.write(tp_elem, [0, 0], tap_row)
-            pl.store(pl.set_validshape(tp_elem, 1, 1), [0, row], flat_taps)
-            pl.store(w_indices, [row, 0], window_indices)
+            width = pl.cast(0, pl.INT32)
+            state_slot = pl.cast(-1, pl.INT32)
+            anchor = pl.cast(0, pl.INT32)
+            tok0 = pl.cast(0, pl.INT64)
+            ring_len = pl.cast(0, pl.INT32)
+            slot = pl.read(slot_ids, [req])
+            if verify_active_tokens > 0 and slot >= 0 and slot < state_blocks:
+                header = pl.load(state_meta, [slot, 0], [1, STATE_META_STORAGE], [1, STATE_META_WIDTH])
+                valid = pl.tile.read(header, [0, STATE_VALID])
+                generation = pl.tile.read(header, [0, STATE_GENERATION])
+                expected = pl.read(generations, [req])
+                anchor_val = pl.tile.read(header, [0, STATE_ANCHOR])
+                limit = pl.tile.read(header, [0, STATE_LIMIT])
+                if valid == 1 and generation == expected and anchor_val >= 0 and anchor_val < limit:
+                    state_slot = slot
+                    anchor = anchor_val
+                    ring_len = pl.read(window_ring_lens, [req])
+                    has_drafts = pl.read(proposal_active, [req])
+                    draft_count = pl.cast(0, pl.INT32)
+                    if has_drafts == 1 and anchor + VERIFY_ROWS <= limit:
+                        draft_count = pl.cast(DRAFT_QUERY_ROWS, pl.INT32)
+                    width = pl.cast(1 + draft_count, pl.INT32)
+                    tok_tile = pl.load(state_tokens, [slot, 0], [1, STATE_TOKEN_STORAGE], [1, STATE_TOKEN_WIDTH])
+                    tok0 = pl.tile.read(tok_tile, [0, 0])
+                    pl.tile.write(header, [0, STATE_DRAFT_COUNT], draft_count)
+                    pl.store(pl.set_validshape(header, 1, STATE_META_WIDTH), [slot, 0], state_meta)
+                    if draft_count > 0:
+                        for step in pl.unroll(DRAFT_QUERY_ROWS):
+                            pl.tile.write(
+                                tok_tile, [0, step + 1], pl.cast(pl.read(draft_ids, [req, step]), pl.INT64)
+                            )
+                        pl.store(pl.set_validshape(tok_tile, 1, STATE_TOKEN_WIDTH), [slot, 0], state_tokens)
+            w_elem = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(w_elem, [0, 0], width)
+            pl.store(pl.set_validshape(w_elem, 1, 1), [0, req], flat_widths)
+            sb_elem = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(sb_elem, [0, 0], state_slot)
+            pl.store(pl.set_validshape(sb_elem, 1, 1), [req, 0], state_block_table)
+            for offset in pl.range(VERIFY_ROWS):
+                row = req * VERIFY_ROWS + offset
+                token = pl.cast(0, pl.INT64)
+                position = pl.cast(-1, pl.INT32)
+                mapped_req = pl.cast(-1, pl.INT32)
+                tap_row = pl.cast(-1, pl.INT32)
+                w_slot = pl.cast(-1, pl.INT64)
+                c2a_slot = pl.cast(-1, pl.INT64)
+                c1a_slot = pl.cast(-1, pl.INT64)
+                w_indices = pl.tile.full([1, WINDOW], dtype=pl.INT32, value=-1)
+                if offset < width:
+                    if offset == 0:
+                        token = tok0
+                    else:
+                        token = pl.cast(pl.read(draft_ids, [req, offset - 1]), pl.INT64)
+                    position = pl.cast(anchor + offset, pl.INT32)
+                    mapped_req = pl.cast(req, pl.INT32)
+                    tap_row = pl.cast(row, pl.INT32)
+                    page = position // BLOCK_SIZE
+                    if ring_len > 0:
+                        w_phys = pl.read(window_table, [req, page % ring_len])
+                        if w_phys >= 0:
+                            w_slot = pl.cast(w_phys * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
+                        visible_length = pl.min(position + 1, WINDOW)
+                        prefix = position - visible_length + 1
+                        for wcol in pl.range(visible_length):
+                            abs_pos = prefix + wcol
+                            abs_page = abs_pos // BLOCK_SIZE
+                            r_phys = pl.read(window_table, [req, abs_page % ring_len])
+                            if r_phys >= 0:
+                                pl.tile.write(
+                                    w_indices, [0, wcol], pl.cast(r_phys * BLOCK_SIZE + abs_pos % BLOCK_SIZE, pl.INT32)
+                                )
+                    if page < c1a_pages:
+                        c1a_phys = pl.read(c1a_table, [req, page])
+                        if c1a_phys >= 0:
+                            c1a_slot = pl.cast(c1a_phys * BLOCK_SIZE + position % BLOCK_SIZE, pl.INT64)
+                    compressed = position // 2
+                    if (position + 1) % 2 == 0 and compressed // BLOCK_SIZE < c2a_pages:
+                        c2a_phys = pl.read(c2a_table, [req, compressed // BLOCK_SIZE])
+                        if c2a_phys >= 0:
+                            c2a_slot = pl.cast(c2a_phys * BLOCK_SIZE + compressed % BLOCK_SIZE, pl.INT64)
+                t_elem = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(t_elem, [0, 0], token)
+                pl.store(pl.set_validshape(t_elem, 1, 1), [0, row], flat_padded_ids)
+                p_elem = pl.tile.create([1, 8], pl.INT32)
+                pl.tile.write(p_elem, [0, 0], position)
+                pl.store(pl.set_validshape(p_elem, 1, 1), [0, row], flat_pos)
+                r_elem = pl.tile.create([1, 8], pl.INT32)
+                pl.tile.write(r_elem, [0, 0], mapped_req)
+                pl.store(pl.set_validshape(r_elem, 1, 1), [0, row], flat_req)
+                ws_elem = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(ws_elem, [0, 0], w_slot)
+                pl.store(pl.set_validshape(ws_elem, 1, 1), [0, row], flat_wslots)
+                c2_elem = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(c2_elem, [0, 0], c2a_slot)
+                pl.store(pl.set_validshape(c2_elem, 1, 1), [0, row], flat_c2a)
+                c1_elem = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(c1_elem, [0, 0], c1a_slot)
+                pl.store(pl.set_validshape(c1_elem, 1, 1), [0, row], flat_c1a)
+                tp_elem = pl.tile.create([1, 8], pl.INT32)
+                pl.tile.write(tp_elem, [0, 0], tap_row)
+                pl.store(pl.set_validshape(tp_elem, 1, 1), [0, row], flat_taps)
+                pl.store(w_indices, [row, 0], window_indices)
+        if core == 0:
+            q_end = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(q_end, [0, 0], pl.cast(DSPARK_MAX_REQS * VERIFY_ROWS, pl.INT32))
+            pl.store(pl.set_validshape(q_end, 1, 1), [0, DSPARK_MAX_REQS], flat_qstarts)
+            pad_w_indices = pl.tile.full([1, WINDOW], dtype=pl.INT32, value=-1)
+            pad_t = pl.tile.create([1, 4], pl.INT64)
+            pl.tile.write(pad_t, [0, 0], pl.cast(0, pl.INT64))
+            pad_i32 = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(pad_i32, [0, 0], pl.cast(-1, pl.INT32))
+            pad_i64 = pl.tile.create([1, 4], pl.INT64)
+            pl.tile.write(pad_i64, [0, 0], pl.cast(-1, pl.INT64))
+            for row in pl.range(TARGET_ACTIVE_MAX, TARGET_CAPACITY):
+                pl.store(pl.set_validshape(pad_t, 1, 1), [0, row], flat_padded_ids)
+                pl.store(pl.set_validshape(pad_i32, 1, 1), [0, row], flat_pos)
+                pl.store(pl.set_validshape(pad_i32, 1, 1), [0, row], flat_req)
+                pl.store(pl.set_validshape(pad_i64, 1, 1), [0, row], flat_wslots)
+                pl.store(pl.set_validshape(pad_i64, 1, 1), [0, row], flat_c2a)
+                pl.store(pl.set_validshape(pad_i64, 1, 1), [0, row], flat_c1a)
+                pl.store(pl.set_validshape(pad_i32, 1, 1), [0, row], flat_taps)
+                pl.store(pad_w_indices, [row, 0], window_indices)
     if verify_active_tokens > 0:
         pack_x_hc(padded_ids, target_embedding_weight, x_hc)
     init_identity_pre_mix(pre_mix)
@@ -686,3 +707,249 @@ def draft_attention_layered(
                 False,
             )
     return output
+
+
+@pl.jit(auto_scope=False)
+def l2_validate_decode_metadata(
+    slot_ids: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    generations: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    can_speculate: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    seed_payload: pl.Tensor[[DSPARK_MAX_REQS, SEED_PAYLOAD_WIDTH], pl.INT64],
+    draft_ids: pl.Tensor[[DSPARK_MAX_REQS, DRAFT_QUERY_ROWS], pl.INT32],
+    target_sampled_ids: pl.Tensor[[TARGET_CAPACITY, 8], pl.INT32],
+    embedding: pl.Tensor[[16, D], pl.BF16],
+    freqs_cos: pl.Tensor[[2, 64, ROPE_HALF], pl.FP32],
+    freqs_sin: pl.Tensor[[2, 64, ROPE_HALF], pl.FP32],
+    window_table: pl.Tensor[[DSPARK_MAX_REQS, 2], pl.INT32],
+    window_ring_lens: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    c2a_table: pl.Tensor[[DSPARK_MAX_REQS, 2], pl.INT32],
+    c1a_table: pl.Tensor[[DSPARK_MAX_REQS, 2], pl.INT32],
+    state_tokens: pl.InOut[pl.Tensor[[4, STATE_TOKEN_STORAGE], pl.INT64]],
+    state_meta: pl.InOut[pl.Tensor[[4, STATE_META_STORAGE], pl.INT32]],
+    window_cache: pl.InOut[pl.Tensor[[N_LAYERS * 2, BLOCK_SIZE, 1, HEAD_DIM], pl.UINT8]],
+    window_scales: pl.InOut[pl.Tensor[[N_LAYERS * 2, BLOCK_SIZE, 1, HEAD_DIM // 32], pl.BF16]],
+    compressed_cache: pl.InOut[pl.Tensor[[KV_SOURCE_COUNT * 2, BLOCK_SIZE, 1, HEAD_DIM // 2], pl.UINT8]],
+    compressed_scales: pl.InOut[pl.Tensor[[KV_SOURCE_COUNT * 2, BLOCK_SIZE, 1, HEAD_DIM // 16], pl.BF16]],
+    index_cache: pl.InOut[pl.Tensor[[KV_SOURCE_COUNT * 3, BLOCK_SIZE, 1, INDEX_DIM // 2], pl.UINT8]],
+    index_scales: pl.InOut[pl.Tensor[[KV_SOURCE_COUNT * 3, BLOCK_SIZE, 1, INDEX_DIM // 32], pl.UINT8]],
+    proposal_active: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
+    anchor_tokens: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
+    draft_slots: pl.Out[pl.Tensor[[DRAFT_CAPACITY], pl.INT64]],
+    active_widths: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
+    position_ids: pl.Out[pl.Tensor[[TARGET_CAPACITY], pl.INT32]],
+    accepted_ids: pl.Out[pl.Tensor[[DSPARK_MAX_REQS, VERIFY_ROWS], pl.INT32]],
+    accepted_counts: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT32]],
+    last_sampled: pl.Out[pl.Tensor[[DSPARK_MAX_REQS], pl.INT64]],
+):
+    """Exercise seed application (cmp_blocks != idx_blocks), propose, verify, and greedy accept."""
+    dspark_apply_seeds(
+        slot_ids, seed_payload, state_tokens, state_meta,
+        window_cache, window_scales, compressed_cache, compressed_scales,
+        index_cache, index_scales,
+    )
+    draft_x_hc = pl.create_tensor([DRAFT_CAPACITY, HC_MULT, D], dtype=pl.FP32)
+    draft_pre_mix = pl.create_tensor([DRAFT_CAPACITY, HC_MULT], dtype=pl.FP32)
+    draft_rope_cos = pl.create_tensor([DRAFT_CAPACITY, ROPE_HALF], dtype=pl.FP32)
+    draft_rope_sin = pl.create_tensor([DRAFT_CAPACITY, ROPE_HALF], dtype=pl.FP32)
+    draft_indices = pl.create_tensor([DRAFT_CAPACITY, DRAFT_ATTENTION_INDICES], dtype=pl.INT32)
+    dspark_prepare_propose(
+        slot_ids, generations, can_speculate, state_tokens, state_meta,
+        freqs_cos, freqs_sin, embedding,
+        draft_x_hc, draft_pre_mix, draft_rope_cos, draft_rope_sin,
+        draft_slots, draft_indices, proposal_active, anchor_tokens,
+        pl.cast(2 * DRAFT_QUERY_ROWS, pl.INT32),
+        noise_token_id=7,
+    )
+    state_block_table = pl.create_tensor([DSPARK_MAX_REQS, 1], dtype=pl.INT32)
+    target_x_hc = pl.create_tensor([TARGET_CAPACITY, HC_MULT, D], dtype=pl.FP32)
+    target_pre_mix = pl.create_tensor([TARGET_CAPACITY, HC_MULT], dtype=pl.FP32)
+    token_to_req = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT32)
+    window_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
+    window_indices = pl.create_tensor([TARGET_CAPACITY, WINDOW], dtype=pl.INT32)
+    c2a_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
+    c1a_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
+    query_start_loc = pl.create_tensor([DSPARK_MAX_REQS + 1], dtype=pl.INT32)
+    tap_rows = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT32)
+    decode_prepare_verify(
+        slot_ids, generations, proposal_active, draft_ids, state_tokens, state_meta,
+        embedding, window_table, window_ring_lens, c2a_table, c1a_table,
+        active_widths, state_block_table, target_x_hc, target_pre_mix,
+        position_ids, token_to_req, window_slots, window_indices,
+        c2a_slots, c1a_slots, query_start_loc, tap_rows,
+        pl.cast(2 * VERIFY_ROWS, pl.INT32),
+    )
+    ctx_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
+    ctx_cos = pl.create_tensor([TARGET_CAPACITY, ROPE_HALF], dtype=pl.FP32)
+    ctx_sin = pl.create_tensor([TARGET_CAPACITY, ROPE_HALF], dtype=pl.FP32)
+    decode_accept_greedy(
+        slot_ids, generations, active_widths, target_sampled_ids,
+        state_tokens, state_meta, freqs_cos, freqs_sin,
+        accepted_ids, accepted_counts, last_sampled,
+        ctx_slots, ctx_cos, ctx_sin,
+    )
+    return None
+
+
+def golden_decode_metadata(tensors):
+    """Reference outputs for seed reset, propose, verify metadata, and greedy accept."""
+    import torch
+
+    # Seed slot 0: anchor_tok=3, gen=1, pos=10, limit=64, engram=(1,2,3),
+    # window block=1 first=10, c2a block=1 first=5, c1a block=2 first=10.
+    tensors["state_tokens"][0, 0] = 3
+    tensors["state_meta"][0, :STATE_META_WIDTH] = torch.tensor(
+        [1, 1, 10, 10, 0, 64, 1, 2, 3], dtype=torch.int32
+    )
+    for layer in range(N_LAYERS):
+        tensors["window_cache"][layer * 2 + 1, 10:, :, :] = 0
+        tensors["window_scales"][layer * 2 + 1, 10:, :, :] = 0
+    for src in range(KV_SOURCE_COUNT):
+        blk = 1 if src < C2A_SOURCE_COUNT else 2
+        first = 5 if src < C2A_SOURCE_COUNT else 10
+        if blk < 2:
+            tensors["compressed_cache"][src * 2 + blk, first:, :, :] = 0
+            tensors["compressed_scales"][src * 2 + blk, first:, :, :] = 0
+        if blk < 3:
+            tensors["index_cache"][src * 3 + blk, first:, :, :] = 0
+            tensors["index_scales"][src * 3 + blk, first:, :, :] = 127
+
+    # Propose: req 0 (slot 0, spec=1) active; req 1 (slot 1, spec=0) inactive; reqs 2.. inactive.
+    tensors["proposal_active"].zero_()
+    tensors["proposal_active"][0] = 1
+    tensors["anchor_tokens"].zero_()
+    tensors["anchor_tokens"][0] = 3
+    tensors["draft_slots"].fill_(-1)
+    for q in range(DRAFT_QUERY_ROWS):
+        pos = 10 + q
+        ring = ((pos // BLOCK_SIZE) % DRAFT_CONTEXT_PAGES) * BLOCK_SIZE + pos % BLOCK_SIZE
+        tensors["draft_slots"][q] = ring
+
+    # Verify: req 0 has width=6 (anchor + 5 drafts [4,5,6,7,8]), req 1 has width=1 (pos=20).
+    tensors["active_widths"].zero_()
+    tensors["active_widths"][0] = VERIFY_ROWS
+    tensors["active_widths"][1] = 1
+    tensors["position_ids"].fill_(-1)
+    for o in range(VERIFY_ROWS):
+        tensors["position_ids"][o] = 10 + o
+    tensors["position_ids"][VERIFY_ROWS] = 20
+
+    # Greedy accept: req 0 matches drafts 4, 5, 6 then diverges with 9 -> 4 tokens accepted;
+    # req 1 samples 12 -> 1 token accepted.
+    tensors["accepted_ids"].fill_(-1)
+    tensors["accepted_counts"].zero_()
+    tensors["last_sampled"].zero_()
+    tensors["accepted_ids"][0, :4] = torch.tensor([4, 5, 6, 9], dtype=torch.int32)
+    tensors["accepted_counts"][0] = 4
+    tensors["last_sampled"][0] = 9
+    tensors["accepted_ids"][1, 0] = 12
+    tensors["accepted_counts"][1] = 1
+    tensors["last_sampled"][1] = 12
+
+    # Post-accept state_tokens & state_meta.
+    tensors["state_tokens"][0, 0] = 9
+    tensors["state_tokens"][0, 1:6] = torch.tensor([4, 5, 6, 7, 8], dtype=torch.int64)
+    tensors["state_meta"][0, :STATE_META_WIDTH] = torch.tensor(
+        [1, 1, 14, 14, 0, 64, 6, 5, 4], dtype=torch.int32
+    )
+    tensors["state_tokens"][1, 0] = 12
+    tensors["state_meta"][1, :STATE_META_WIDTH] = torch.tensor(
+        [1, 2, 21, 21, 0, 64, 5, 8, 9], dtype=torch.int32
+    )
+
+
+if __name__ == "__main__":
+    import argparse
+
+    import torch
+    from golden import TensorSpec, ratio_allclose, run
+
+    parser = argparse.ArgumentParser(description="Validate A3 DSpark device metadata helpers.")
+    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3"], default="a2a3")
+    parser.add_argument("--sim", dest="execution_mode", action="store_true")
+    parser.add_argument("-d", "--device", type=int, default=0)
+    parser.add_argument("--compile-only", action="store_true")
+    args = parser.parse_args()
+
+    slot_ids = torch.full((DSPARK_MAX_REQS,), -1, dtype=torch.int32)
+    slot_ids[0] = 0
+    slot_ids[1] = 1
+    generations = torch.zeros((DSPARK_MAX_REQS,), dtype=torch.int32)
+    generations[0] = 1
+    generations[1] = 2
+    can_speculate = torch.zeros((DSPARK_MAX_REQS,), dtype=torch.int32)
+    can_speculate[0] = 1
+    seed_payload = torch.zeros((DSPARK_MAX_REQS, SEED_PAYLOAD_WIDTH), dtype=torch.int64)
+    seed_payload[0, :14] = torch.tensor([1, 3, 1, 10, 64, 1, 2, 3, 1, 10, 1, 5, 2, 10], dtype=torch.int64)
+    draft_ids = torch.zeros((DSPARK_MAX_REQS, DRAFT_QUERY_ROWS), dtype=torch.int32)
+    draft_ids[0] = torch.tensor([4, 5, 6, 7, 8], dtype=torch.int32)
+    target_sampled_ids = torch.zeros((TARGET_CAPACITY, 8), dtype=torch.int32)
+    target_sampled_ids[0, 0] = 4
+    target_sampled_ids[1, 0] = 5
+    target_sampled_ids[2, 0] = 6
+    target_sampled_ids[3, 0] = 9
+    target_sampled_ids[VERIFY_ROWS, 0] = 12
+    state_tokens = torch.zeros((4, STATE_TOKEN_STORAGE), dtype=torch.int64)
+    state_tokens[1, 0] = 5
+    state_meta = torch.zeros((4, STATE_META_STORAGE), dtype=torch.int32)
+    state_meta[1, :STATE_META_WIDTH] = torch.tensor([1, 2, 20, 20, 0, 64, 8, 9, 10], dtype=torch.int32)
+    window_table = torch.zeros((DSPARK_MAX_REQS, 2), dtype=torch.int32)
+    window_ring_lens = torch.full((DSPARK_MAX_REQS,), 2, dtype=torch.int32)
+    c2a_table = torch.zeros((DSPARK_MAX_REQS, 2), dtype=torch.int32)
+    c1a_table = torch.zeros((DSPARK_MAX_REQS, 2), dtype=torch.int32)
+
+    specs = [
+        TensorSpec("slot_ids", list(slot_ids.shape), slot_ids.dtype, init_value=slot_ids),
+        TensorSpec("generations", list(generations.shape), generations.dtype, init_value=generations),
+        TensorSpec("can_speculate", list(can_speculate.shape), can_speculate.dtype, init_value=can_speculate),
+        TensorSpec("seed_payload", list(seed_payload.shape), seed_payload.dtype, init_value=seed_payload),
+        TensorSpec("draft_ids", list(draft_ids.shape), draft_ids.dtype, init_value=draft_ids),
+        TensorSpec("target_sampled_ids", list(target_sampled_ids.shape), target_sampled_ids.dtype, init_value=target_sampled_ids),
+        TensorSpec("embedding", [16, D], torch.bfloat16, init_value=lambda: torch.ones((16, D), dtype=torch.bfloat16)),
+        TensorSpec("freqs_cos", [2, 64, ROPE_HALF], torch.float32, init_value=lambda: torch.ones((2, 64, ROPE_HALF))),
+        TensorSpec("freqs_sin", [2, 64, ROPE_HALF], torch.float32, init_value=lambda: torch.zeros((2, 64, ROPE_HALF))),
+        TensorSpec("window_table", list(window_table.shape), window_table.dtype, init_value=window_table),
+        TensorSpec("window_ring_lens", list(window_ring_lens.shape), window_ring_lens.dtype, init_value=window_ring_lens),
+        TensorSpec("c2a_table", list(c2a_table.shape), c2a_table.dtype, init_value=c2a_table),
+        TensorSpec("c1a_table", list(c1a_table.shape), c1a_table.dtype, init_value=c1a_table),
+        TensorSpec("state_tokens", list(state_tokens.shape), state_tokens.dtype, init_value=state_tokens),
+        TensorSpec("state_meta", list(state_meta.shape), state_meta.dtype, init_value=state_meta),
+        TensorSpec("window_cache", [N_LAYERS * 2, BLOCK_SIZE, 1, HEAD_DIM], torch.uint8,
+                   init_value=lambda: torch.full((N_LAYERS * 2, BLOCK_SIZE, 1, HEAD_DIM), 7, dtype=torch.uint8)),
+        TensorSpec("window_scales", [N_LAYERS * 2, BLOCK_SIZE, 1, HEAD_DIM // 32], torch.bfloat16,
+                   init_value=lambda: torch.ones((N_LAYERS * 2, BLOCK_SIZE, 1, HEAD_DIM // 32), dtype=torch.bfloat16)),
+        TensorSpec("compressed_cache", [KV_SOURCE_COUNT * 2, BLOCK_SIZE, 1, HEAD_DIM // 2], torch.uint8,
+                   init_value=lambda: torch.full((KV_SOURCE_COUNT * 2, BLOCK_SIZE, 1, HEAD_DIM // 2), 9, dtype=torch.uint8)),
+        TensorSpec("compressed_scales", [KV_SOURCE_COUNT * 2, BLOCK_SIZE, 1, HEAD_DIM // 16], torch.bfloat16,
+                   init_value=lambda: torch.ones((KV_SOURCE_COUNT * 2, BLOCK_SIZE, 1, HEAD_DIM // 16), dtype=torch.bfloat16)),
+        TensorSpec("index_cache", [KV_SOURCE_COUNT * 3, BLOCK_SIZE, 1, INDEX_DIM // 2], torch.uint8,
+                   init_value=lambda: torch.full((KV_SOURCE_COUNT * 3, BLOCK_SIZE, 1, INDEX_DIM // 2), 5, dtype=torch.uint8)),
+        TensorSpec("index_scales", [KV_SOURCE_COUNT * 3, BLOCK_SIZE, 1, INDEX_DIM // 32], torch.uint8,
+                   init_value=lambda: torch.full((KV_SOURCE_COUNT * 3, BLOCK_SIZE, 1, INDEX_DIM // 32), 3, dtype=torch.uint8)),
+        TensorSpec("proposal_active", [DSPARK_MAX_REQS], torch.int32),
+        TensorSpec("anchor_tokens", [DSPARK_MAX_REQS], torch.int32),
+        TensorSpec("draft_slots", [DRAFT_CAPACITY], torch.int64),
+        TensorSpec("active_widths", [DSPARK_MAX_REQS], torch.int32),
+        TensorSpec("position_ids", [TARGET_CAPACITY], torch.int32),
+        TensorSpec("accepted_ids", [DSPARK_MAX_REQS, VERIFY_ROWS], torch.int32),
+        TensorSpec("accepted_counts", [DSPARK_MAX_REQS], torch.int32),
+        TensorSpec("last_sampled", [DSPARK_MAX_REQS], torch.int64),
+    ]
+    exact = ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)
+    compare = {
+        name: exact for name in (
+            "state_tokens", "state_meta", "window_cache", "window_scales",
+            "compressed_cache", "compressed_scales", "index_cache", "index_scales",
+            "proposal_active", "anchor_tokens", "draft_slots", "active_widths",
+            "position_ids", "accepted_ids", "accepted_counts", "last_sampled",
+        )
+    }
+    result = run(
+        fn=l2_validate_decode_metadata,
+        specs=specs,
+        golden_fn=golden_decode_metadata,
+        config={"backend_type": args.backend_type, "execution_mode": args.execution_mode, "device_id": args.device},
+        compare_fn=compare,
+        compile_only=args.compile_only,
+    )
+    if not result.passed:
+        raise SystemExit(result.error or 1)

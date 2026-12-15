@@ -29,8 +29,9 @@ ENGRAM_K = N_HASH_COLS * HEAD_DIM
 ENGRAM_SHARD_ROWS = (max(M.engram_num_embeddings) + EP_SIZE - 1) // EP_SIZE
 SCALE_TILE = 32
 ENGRAM_LOOKUPS_DYN = pl.dynamic("V41_ENGRAM_LOOKUPS_DYN")
-ENGRAM_HCCS_CHUNK = 64
-ENGRAM_CHUNK_IDS = 2 * ENGRAM_HCCS_CHUNK * N_HASH_COLS
+ENGRAM_HCCS_TILE = 64
+ENGRAM_HCCS_CHUNK = ENGRAM_HCCS_TILE
+ENGRAM_CHUNK_IDS = 2 * ENGRAM_HCCS_TILE * N_HASH_COLS
 ENGRAM_SIGNAL_PAD = 128
 
 
@@ -68,32 +69,36 @@ def dspark_engram_hash(
                 width = pl.read(active_widths, [request])
                 if offset < width:
                     slot = pl.read(slot_ids, [request])
-                    pad = pl.read(engram_token_map, [ENGRAM_PAD_ID])
-                    tokens = pl.load(state_tokens, [slot, 0], [1, 8], [1, state_token_width])
-                    rolling = pl.cast(0, pl.INT64)
-                    blocked = False
-                    for shift in pl.unroll(ENGRAM_HISTORY + 1):
-                        raw = pl.cast(-1, pl.INT64)
-                        if offset >= shift:
-                            raw = pl.tile.read(tokens, [0, offset - shift])
-                        else:
-                            raw = pl.cast(
-                                pl.read(state_meta, [slot, state_engram_history_start + shift - offset - 1]),
-                                pl.INT64,
-                            )
-                        blocked = blocked or raw < 0
-                        compressed = pad
-                        if not blocked:
-                            compressed = pl.read(engram_token_map, [raw])
-                        multiplier = pl.read(engram_multipliers, [layer, shift])
-                        rolling = rolling ^ (pl.cast(compressed, pl.INT64) * multiplier)
-                        if shift > 0:
-                            for head in pl.range(ENGRAM_HEADS):
-                                column = (shift - 1) * ENGRAM_HEADS + head
-                                prime = pl.read(engram_primes, [layer, column])
-                                hashed = rolling % pl.cast(prime, pl.INT64)
-                                value = pl.cast(hashed, pl.INT32) + pl.read(engram_offsets, [layer, column])
-                                pl.tile.write(result, [0, column], value)
+                    if slot >= 0:
+                        pad = pl.read(engram_token_map, [ENGRAM_PAD_ID])
+                        tokens = pl.load(state_tokens, [slot, 0], [1, 8], [1, state_token_width])
+                        rolling = pl.cast(0, pl.INT64)
+                        blocked = False
+                        for shift in pl.unroll(ENGRAM_HISTORY + 1):
+                            raw = pl.cast(-1, pl.INT64)
+                            if offset >= shift:
+                                raw = pl.tile.read(tokens, [0, offset - shift])
+                            else:
+                                raw = pl.cast(
+                                    pl.read(state_meta, [slot, state_engram_history_start + shift - offset - 1]),
+                                    pl.INT64,
+                                )
+                            blocked = blocked or raw < 0
+                            compressed = pad
+                            if not blocked:
+                                compressed = pl.read(engram_token_map, [raw])
+                            multiplier = pl.read(engram_multipliers, [layer, shift])
+                            rolling = rolling ^ (pl.cast(compressed, pl.INT64) * multiplier)
+                            if shift > 0:
+                                for head in pl.range(ENGRAM_HEADS):
+                                    column = (shift - 1) * ENGRAM_HEADS + head
+                                    prime = pl.read(engram_primes, [layer, column])
+                                    prime64 = pl.cast(prime, pl.INT64)
+                                    hashed = rolling % prime64
+                                    if hashed < 0:
+                                        hashed = hashed + prime64
+                                    value = pl.cast(hashed, pl.INT32) + pl.read(engram_offsets, [layer, column])
+                                    pl.tile.write(result, [0, column], value)
             pl.store(result, [work, 0], engram_hashes)
     return engram_ids
 
@@ -182,8 +187,8 @@ def _lookup_rows_hccs(
         send_slots = pl.create_tensor([EP_SIZE, ENGRAM_CHUNK_IDS], dtype=pl.INT32)
         send_counts = pl.create_tensor([EP_SIZE, 16], dtype=pl.INT32)
         prev_done = pl.array.create(1, pl.TASK_ID)
-        for base in pl.range(0, max_total, ENGRAM_HCCS_CHUNK):
-            chunk_tokens = pl.min(pl.cast(ENGRAM_HCCS_CHUNK, pl.INT32), max_total - base)
+        for base in pl.range(0, max_total, ENGRAM_HCCS_TILE):
+            chunk_tokens = pl.min(pl.cast(ENGRAM_HCCS_TILE, pl.INT32), max_total - base)
             chunk_work = chunk_tokens * 2 * N_HASH_COLS
             # Phase A1: stage this rank's chunk IDs and zero this chunk's output slice.
             stage_workers = pl.max(1, pl.min(chunk_work, pl.system.available_aiv_count()))
@@ -362,6 +367,12 @@ def _lookup_rows_hccs(
                             expected=pl.cast(1, pl.INT32), cmp=pld.WaitCmp.Ge,
                         )
             prev_done[0] = done_synced
+        with pl.at(
+            level=pl.Level.CORE_GROUP, name_hint="a3_engram_hccs_release_anchor",
+            deps=[prev_done[0]], allow_early_resolve=False,
+        ):
+            anchor = pl.read(flat_output, [0, 0])
+            pl.write(flat_output, [0, 0], anchor)
     return output
 
 
@@ -451,6 +462,136 @@ def l2_dspark_engram_hash(
         6,
         6,
     )
-    out_ids[:, :] = ids[:, :]
+    ids_2d = pl.reshape(ids, [2 * 32, N_HASH_COLS])
+    out_2d = pl.reshape(out_ids, [2 * 32, N_HASH_COLS])
+    with pl.spmd(4, name_hint="copy_dspark_engram_hash"):
+        core = pl.tile.get_block_idx()
+        for row in pl.range(core, 2 * 32, 4):
+            pl.store(pl.load(ids_2d, [row, 0], [1, N_HASH_COLS]), [row, 0], out_2d)
     return out_ids
+
+
+def golden_dspark_engram_hash(tensors):
+    """Reference non-negative Engram hash matching engram.engram_hash_rows."""
+    import torch
+
+    state_tokens = tensors["state_tokens"]
+    state_meta = tensors["state_meta"]
+    slot_ids = tensors["slot_ids"]
+    active_widths = tensors["active_widths"]
+    token_map = tensors["engram_token_map"]
+    multipliers = tensors["engram_multipliers"]
+    primes = tensors["engram_primes"]
+    offsets = tensors["engram_offsets"]
+
+    pad = int(token_map[ENGRAM_PAD_ID].item())
+    out = torch.full((2, 32, N_HASH_COLS), -1, dtype=torch.int32)
+    for layer in range(2):
+        for req in range(4):
+            width = int(active_widths[req].item())
+            slot = int(slot_ids[req].item())
+            if width <= 0 or slot < 0:
+                continue
+            for offset in range(min(width, 6)):
+                row = req * 6 + offset
+                rolling = 0
+                blocked = False
+                for shift in range(ENGRAM_HISTORY + 1):
+                    if offset >= shift:
+                        raw = int(state_tokens[slot, offset - shift].item())
+                    else:
+                        raw = int(state_meta[slot, 6 + shift - offset - 1].item())
+                    blocked = blocked or raw < 0
+                    compressed = pad if blocked else int(token_map[raw].item())
+                    mult = int(multipliers[layer, shift].item())
+                    prod = (compressed * mult) & ((1 << 64) - 1)
+                    if prod >= (1 << 63):
+                        prod -= 1 << 64
+                    rolling ^= prod
+                    if shift > 0:
+                        for head in range(ENGRAM_HEADS):
+                            col = (shift - 1) * ENGRAM_HEADS + head
+                            prime = int(primes[layer, col].item())
+                            hashed = rolling % prime
+                            out[layer, row, col] = hashed + int(offsets[layer, col].item())
+    tensors["out_ids"].copy_(out.reshape(-1, 1))
+
+
+if __name__ == "__main__":
+    import argparse
+
+    import torch
+    from golden import TensorSpec, ratio_allclose, run
+
+    parser = argparse.ArgumentParser(description="Validate A3 device Engram hashing.")
+    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3"], default="a2a3")
+    parser.add_argument("--sim", dest="execution_mode", action="store_true")
+    parser.add_argument("-d", "--device", type=int, default=0)
+    parser.add_argument("--compile-only", action="store_true")
+    args = parser.parse_args()
+
+    state_tokens = torch.tensor(
+        [
+            [11, 22, 33, 44, 55, 66, 0, 0],
+            [101, 202, 303, 404, 505, 606, 0, 0],
+            [7, 8, 9, 10, 11, 12, 0, 0],
+            [0, 0, 0, 0, 0, 0, 0, 0],
+        ],
+        dtype=torch.int64,
+    )
+    state_meta = torch.zeros((4, 9), dtype=torch.int32)
+    state_meta[0, 6:9] = torch.tensor([99, 88, 77], dtype=torch.int32)
+    state_meta[1, 6:9] = torch.tensor([55, -1, 44], dtype=torch.int32)
+    slot_ids = torch.tensor([0, 1, 2, -1], dtype=torch.int32)
+    active_widths = torch.tensor([3, 6, 0, 2], dtype=torch.int32)
+    token_map = torch.arange(M.vocab_size, dtype=torch.int32) * 3 + 17
+    # Include bit-63 / large negative INT64 multipliers so rolling < 0 is exercised.
+    base_mults = [
+        -7046029254386353131,
+        5871781006564002453,
+        -49064778989728563,
+        2862933555777941757,
+        -6364136223846793005,
+        -2685821657736338717,
+        1140071481932319848,
+        -8121423175011466109,
+    ]
+    multipliers = torch.tensor(
+        [
+            [base_mults[(layer * M.engram_max_ngram_size + s) % len(base_mults)] for s in range(M.engram_max_ngram_size)]
+            for layer in range(2)
+        ],
+        dtype=torch.int64,
+    )
+    primes = torch.tensor(
+        [[100003 + layer * 100000 + col * 100 for col in range(N_HASH_COLS)] for layer in range(2)],
+        dtype=torch.int32,
+    )
+    offsets = torch.zeros((2, N_HASH_COLS), dtype=torch.int32)
+    for layer in range(2):
+        running_off = 0
+        for col in range(N_HASH_COLS):
+            offsets[layer, col] = running_off
+            running_off += int(primes[layer, col].item())
+    specs = [
+        TensorSpec("state_tokens", list(state_tokens.shape), state_tokens.dtype, init_value=state_tokens),
+        TensorSpec("state_meta", list(state_meta.shape), state_meta.dtype, init_value=state_meta),
+        TensorSpec("slot_ids", list(slot_ids.shape), slot_ids.dtype, init_value=slot_ids),
+        TensorSpec("active_widths", list(active_widths.shape), active_widths.dtype, init_value=active_widths),
+        TensorSpec("engram_token_map", list(token_map.shape), token_map.dtype, init_value=token_map),
+        TensorSpec("engram_multipliers", list(multipliers.shape), multipliers.dtype, init_value=multipliers),
+        TensorSpec("engram_primes", list(primes.shape), primes.dtype, init_value=primes),
+        TensorSpec("engram_offsets", list(offsets.shape), offsets.dtype, init_value=offsets),
+        TensorSpec("out_ids", [2 * 32 * N_HASH_COLS, 1], torch.int32),
+    ]
+    result = run(
+        fn=l2_dspark_engram_hash,
+        specs=specs,
+        golden_fn=golden_dspark_engram_hash,
+        config={"backend_type": args.backend_type, "execution_mode": args.execution_mode, "device_id": args.device},
+        compare_fn={"out_ids": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0)},
+        compile_only=args.compile_only,
+    )
+    if not result.passed:
+        raise SystemExit(result.error or 1)
 
