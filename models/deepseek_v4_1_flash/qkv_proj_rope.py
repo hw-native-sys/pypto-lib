@@ -396,10 +396,10 @@ def q_norm_quant(
                 pl.store(valid_latent, [first, 0], latent)
 
             with pl.reg_scope():
-                empty_scale_row = pl.reg.broadcast(0, lanes=32, dtype=pl.UINT32)
+                empty_scale_row = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT16)
                 for scale_pad in pl.hardware_loop(row_tile - active):
                     scale_row_index = active + scale_pad
-                    _row_scale_zeroed = pl.reg.store(row_scales, scale_row_index * 32, empty_scale_row)
+                    _row_scale_zeroed = pl.reg.store(row_scale_halves, scale_row_index * 64, empty_scale_row)
                 # Gather eight groups at a time into M16 order. An 8-row
                 # chunk wraps the upper half to initialized rows in its half-tile.
                 transpose_full = pl.reg.full_mask(lanes=128)
@@ -1729,11 +1729,12 @@ def qkv_test(
     query_latent: pl.InOut[pl.Tensor],
     query: pl.InOut[pl.Tensor],
     kv_projection: pl.InOut[pl.Tensor],
+    scale_codes: pl.Out[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
 ):
     payload.bind_dynamic(0, QA_INPUT_ROWS)
     scales.bind_dynamic(1, QA_SCALE_COLS)
-    q_proj(
+    _, qb_scales = q_proj(
         payload, scales, wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
         query_latent, query, num_tokens,
         80, 64, 256, NATIVE_VALIDATION_WORKERS,
@@ -1743,7 +1744,13 @@ def qkv_test(
         payload, scales, wkv, wkv_scale, kv_projection, num_tokens,
         m_tile=PROJ_M_TILE, n_tile=KV_N_TILE, k_tile=256, max_workers=NATIVE_VALIDATION_WORKERS, prefetch_four_panels=True,
     )
-    return query_latent, query, kv_projection
+    # Export packed Q-B scale bytes for validation before the Q-B output truncates padding.
+    with pl.spmd(1, name_hint="export_qb_scales"):
+        for block in pl.range(pl.tile.get_block_idx(), pl.tensor.dim(payload, 0) // MX_M_TILE, pl.tile.get_block_num()):
+            offset = block * MX_M_TILE * (Q_LORA // 32)
+            codes = pl.load(qb_scales, [0, offset], [1, MX_M_TILE * (Q_LORA // 32)], target_memory=pl.Mem.Vec)
+            pl.store(pl.reinterpret_view(codes, pl.UINT8), [0, offset], scale_codes)
+    return query_latent, query, kv_projection, scale_codes
 
 
 @pl.jit.extern(core_type="mixed", aic_source=QKV_PROJ_SOURCE,
@@ -1908,6 +1915,7 @@ def build_qkv_test_specs(active, capacity):
              for name, shape, dtype in shapes]
     for name, width in (("query_latent", Q_LORA), ("query", LOCAL_H * HEAD_DIM), ("kv_projection", HEAD_DIM)):
         specs.append(TensorSpec(name, [capacity, width], torch.bfloat16, init_value=13.0))
+    specs.append(TensorSpec("scale_codes", [1, padded * (Q_LORA // 32)], torch.uint8, init_value=255))
     return specs + [ScalarSpec("num_tokens", torch.int32, active)]
 
 
@@ -1938,6 +1946,16 @@ def golden_qkv_test(values):
     query = project(latent, unpack_fp8_nz(values["wq_b"]), values["wq_b_scale"])
     values["query_latent"][:active].copy_(latent)
     values["query"][:active].copy_(query.bfloat16())
+
+
+def compare_qkv_padding(actual, expected, *, inputs, **kwargs):
+    """Check raw E8M0 padding codes after unpacking the M16 layout."""
+    from quant import unpack_mx_a_scale
+
+    rows = unpack_mx_a_scale(actual.reshape(-1, Q_LORA // 32))
+    padding = rows[int(inputs["num_tokens"]):]
+    nonzero = torch.count_nonzero(padding).item()
+    return nonzero == 0, f"{nonzero} nonzero Q-B padding scale bytes"
 
 
 def compare_qkv_output(actual, expected, *, inputs, **kwargs):
@@ -2175,7 +2193,7 @@ if __name__ == "__main__":
             fn=qkv_test,
             specs=build_qkv_test_specs(active, capacity),
             golden_fn=golden_qkv_test,
-            compare_fn={name: compare_qkv_output for name in outputs},
+            compare_fn={**dict.fromkeys(outputs, compare_qkv_output), "scale_codes": compare_qkv_padding},
             config=config,
             compile_only=args.compile_only,
         )
