@@ -52,7 +52,7 @@ Q_WIDTH = LOCAL_H * HEAD_DIM
 
 # tiling
 Q_TILE = 1024
-ATTENTION_TILE = 4096
+ATTENTION_TILE = 2048
 CP_ATTENTION_TILE = 512
 
 
@@ -632,13 +632,31 @@ if __name__ == "__main__":
 
     from utils import parse_prefill_groups
 
+    output_close = ratio_allclose(atol=1e-2, rtol=1.0 / 128)
+
+    def compare_reuse_output(actual, expected, **kwargs):
+        """Check each rank's last live row independently of the whole-output error budget."""
+        passed, detail = output_close(actual, expected, **kwargs)
+        if not passed:
+            return passed, detail
+        count_name = "kv_token_count" if CP_SIZE == 1 else "q_token_count"
+        for rank, count in enumerate(kwargs["inputs"][count_name].flatten().tolist()):
+            if count > 0:
+                row = count - 1
+                ok, error = output_close(actual[rank, row], expected[rank, row], **kwargs)
+                if not ok:
+                    return False, f"rank {rank}, last active row {row}: {error}"
+        return passed, detail
+
+    # CP pairs the first and last segments. One row short gives rank 0 a one-row tail.
+    default_tokens = 2 * ATTENTION_TILE + 1 if CP_SIZE == 1 else CP_SIZE * (CP_ATTENTION_TILE + 2) - 1
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C1A reuse")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=lambda value: [int(part) for part in value.split(",")], help="comma-separated device IDs")
     parser.add_argument("--cp", type=int, default=CP_SIZE, choices=SUPPORTED_CP_SIZES)
     parser.add_argument("--dp", type=int, default=1, choices=[1, 2, 4, 8])
-    parser.add_argument("--tokens", type=int, default=Q_TILE + 1)
+    parser.add_argument("--tokens", type=int, default=default_tokens)
     parser.add_argument("--dp-tokens", type=lambda value: [int(part) for part in value.split(",")], help="active token counts per DP group")
     parser.add_argument("--requests", type=int, default=1, help="request count per DP when query-lens is omitted")
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths, e.g. '17,15;32'")
@@ -683,7 +701,7 @@ if __name__ == "__main__":
             "next_post_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
             "next_residual_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
             "next_residual": ratio_allclose(atol=5e-4, rtol=8e-3),
-            "output": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
+            "output": compare_reuse_output,
             "window_cache": packed_cache_compare(
                 mapped_pool_ratio_allclose(
                     "kv_write_slots", pool_name="window_cache",

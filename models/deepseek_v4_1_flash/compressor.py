@@ -1038,11 +1038,12 @@ def cp_compress_c2(
                     pl.store(pl.reshape(value, [1, HEAD_DIM]), [row, 0], latent)
             else:
                 pl.store(pl.reshape(value, [1, HEAD_DIM]), [row, 0], latent)
-    tail_workers = pl.max(1, pl.min(STATE_CAPACITY, pl.system.available_aiv_count()))
+    tail_rows = pl.min(count, STATE_CAPACITY)
+    tail_workers = pl.max(1, pl.min(tail_rows, pl.system.available_aiv_count()))
     with pl.spmd(tail_workers, name_hint="c2a_cp_commit_tail", deps=[pooled, published]) as committed:
         block = pl.read(state_table, [0, 0])
         worker = pl.tile.get_block_idx()
-        for offset in pl.range(worker, pl.min(count, STATE_CAPACITY), pl.tile.get_block_num()):
+        for offset in pl.range(worker, tail_rows, pl.tile.get_block_num()):
             row = count - 1 - offset
             position = pl.cast(pl.read(positions, [row]), pl.INDEX)
             if position >= 0 and block >= 0 and block < pl.tensor.dim(state, 0):
