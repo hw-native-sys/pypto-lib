@@ -108,14 +108,17 @@ def _dspark_slot_panels(ids: pl.Tensor, token: pl.Scalar[pl.INDEX], width: pl.co
     summary = pl.tile.create([1, 16], dtype=pl.INT32, target_memory=pl.Mem.Vec)
     summary_flat = pl.reshape(summary, [16])
     with pl.reg_scope():
+        # Repeat the same panel in both halves so reductions never cross a panel boundary.
+        panel_mask = pl.reg.full_mask(lanes=64)
+        lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        indices = pl.reg.bitwise_and(lanes, pl.reg.broadcast(31, lanes=64, dtype=pl.UINT32), panel_mask)
+        offsets = pl.reg.interpret_cast(indices, dtype=pl.INT32)
         for panel in pl.hardware_loop(width // 32):
-            panel_mask = pl.reg.full_mask(lanes=32)
-            physical = pl.reg.load(all_slots, panel * 32, lanes=32)
+            physical = pl.reg.gather(all_slots, indices, panel_mask, base_offset=panel * 32)
             highest = pl.reg.reduce_max(physical, panel_mask)
             written_highest = pl.reg.store(summary_flat, panel * 2, highest)
             first_slot = pl.reg.load(all_slots, panel * 32, lanes=1)
-            origin = pl.reg.broadcast(first_slot, lanes=32, dtype=pl.INT32)
-            offsets = pl.reg.index_gen(0, lanes=32, dtype=pl.INT32)
+            origin = pl.reg.broadcast(first_slot, lanes=64, dtype=pl.INT32)
             sequence = pl.reg.add(origin, offsets, panel_mask)
             unequal = pl.reg.bitwise_xor(physical, sequence, panel_mask)
             unsigned = pl.reg.interpret_cast(unequal, dtype=pl.UINT32)
