@@ -76,13 +76,13 @@ TOPK = FLASH.num_experts_per_tok
 @pl.jit.inline(auto_scope=False)
 def _shared_projection(
     x: pl.Tensor, x_scale: pl.Tensor, weight: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], scale: pl.Tensor,
-    col: pl.Scalar[pl.INDEX], output: pl.Tensor,
+    col: pl.Scalar[pl.INDEX], output: pl.Tensor, n_tile: pl.constexpr,
 ):
-    if MOE_INTER_LOCAL % INTER_TILE != 0 and col + INTER_TILE > MOE_INTER_LOCAL:
+    if MOE_INTER_LOCAL % n_tile != 0 and col + n_tile > MOE_INTER_LOCAL:
         tail = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, SHARED_K_TILE, 32, banks=1, batched_nz=False, scale_slot=0)
         pl.store(tail, [0, col], output)
     else:
-        acc = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, SHARED_K_TILE, INTER_TILE, banks=1, batched_nz=False, scale_slot=0)
+        acc = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, SHARED_K_TILE, n_tile, banks=1, batched_nz=False, scale_slot=0)
         pl.store(acc, [0, col], output)
     return output
 
@@ -112,20 +112,22 @@ def _shared_swiglu_tile(
 @pl.jit.inline(auto_scope=False)
 def shared_expert_activations(
     x: pl.Tensor, x_scale: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
+    n_tile: pl.constexpr,
 ):
     columns = W2_K // INTER_TILE
-    workers = pl.min(2 * columns, pl.system.available_cluster_count())
+    projection_columns = (MOE_INTER_LOCAL + n_tile - 1) // n_tile
+    workers = pl.min(pl.system.available_cluster_count(), 2 * projection_columns)
     shared_g = pl.create_tensor([T_PAD, W2_K], dtype=pl.BF16)
     shared_u = pl.create_tensor([T_PAD, W2_K], dtype=pl.BF16)
     w1_nz: pl.Tensor[w1.shape, pl.FP8E4M3FN, pl.NZ] = w1[:]
     w3_nz: pl.Tensor[w3.shape, pl.FP8E4M3FN, pl.NZ] = w3[:]
     for worker in pl.spmd(workers, name_hint="shared_w13", sync_start=True, allow_early_resolve=True):
-        for job in pl.range(worker, 2 * columns, pl.tile.get_block_num()):
-            col = job % columns * INTER_TILE
-            if job < columns:
-                _shared_projection(x, x_scale, w1_nz, s1, col, shared_g)
+        for job in pl.range(worker, 2 * projection_columns, pl.tile.get_block_num()):
+            col = job % projection_columns * n_tile
+            if job < projection_columns:
+                _shared_projection(x, x_scale, w1_nz, s1, col, shared_g, n_tile)
             else:
-                _shared_projection(x, x_scale, w3_nz, s3, col, shared_u)
+                _shared_projection(x, x_scale, w3_nz, s3, col, shared_u, n_tile)
 
     payload = pl.create_tensor([T_PAD, W2_K], dtype=pl.FP8E4M3FN)
     backing = pl.create_tensor([1, T_PAD * (W2_K // 32)], dtype=pl.FP8E8M0)
@@ -175,9 +177,14 @@ def moe_tp(
     else:
         hc_moe_norm(residual, pre_mix, norm, tokens, normalized, inv_rms, active_only=active_only)
         qkv_quant_into(normalized, tokens, x, backing)
-    shared_payload, shared_backing = shared_expert_activations(
-        x, backing, shared_w1, shared_s1, shared_w3, shared_s3,
-    )
+    if resident:
+        shared_payload, shared_backing = shared_expert_activations(
+            x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32,
+        )
+    else:
+        shared_payload, shared_backing = shared_expert_activations(
+            x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE,
+        )
     active_experts = pl.create_tensor([1, slots], dtype=pl.INT32)
     coefficients = pl.create_tensor([slots, T_PAD], dtype=pl.FP32)
     count = pl.create_tensor([1], dtype=pl.INT32)
