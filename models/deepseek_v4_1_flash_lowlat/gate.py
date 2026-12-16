@@ -20,7 +20,8 @@ import pypto.language as pl
 import torch
 
 from .config import FLASH as M
-from .config import DECODE_MAX_TOKENS, MOE_TOKENS, N_EXPERTS
+from .config import DECODE_MAX_TOKENS, MOE_TOKENS, N_EXPERTS, TP_SIZE
+from .moe_placement import EP, EP_REP2, EXPERT_SLOTS_DYN, FULL, TP, assign_replicas, device_local_expert_slot
 
 # model config
 T = MOE_TOKENS
@@ -46,6 +47,7 @@ MX_GROUP = 32
 MX_SCALE_GROUPS = D // MX_GROUP
 QUANT_WORKER_TILE = 64
 ROUTE_WORKER_TILE = 64
+T_PAD_SHIFT = T_PAD.bit_length() - 1
 TOPK_PAD = 8
 SORT_PAD = TOPK_PAD * 2
 
@@ -500,16 +502,111 @@ def route_tokens(
 def route_and_compact(
     xg_buf: pl.Tensor, gate_w: pl.Tensor, gate_bias: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
     active_experts: pl.Tensor, route_weights: pl.Tensor, count: pl.Tensor, slots: pl.constexpr,
-    n_experts: pl.constexpr = N_EXPERTS, topk: pl.constexpr = TOPK,
+    n_experts: pl.constexpr, topk: pl.constexpr, rank: pl.Scalar[pl.INT32], placement: pl.constexpr,
 ):
     active_tokens = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), T))
     bias = pl.reshape(gate_bias, [pl.tensor.dim(gate_bias, 0) // n_experts, n_experts])
-    # Reserve enough Cube workers for the concurrent shared W13 and HC projection.
-    logits = _gate_project(xg_buf, gate_w, active_tokens, n_experts, 32 if n_experts == 384 else GATE_N_TILE)
-    return _select_compact(
-        logits, bias, active_tokens, active_experts, route_weights, count, slots, n_experts, topk,
-        ((n_experts + 127) // 128) * 128,
-    )
+    if placement == TP:
+        # Keep the upstream Cube allocation and parallel compaction for TP.
+        logits = _gate_project(xg_buf, gate_w, active_tokens, n_experts, 32 if n_experts == 384 else GATE_N_TILE)
+        count = _select_compact(
+            logits, bias, active_tokens, active_experts, route_weights, count, slots, n_experts, topk,
+            ((n_experts + 127) // 128) * 128,
+        )
+    else:
+        logits = _gate_project(xg_buf, gate_w, active_tokens, n_experts, GATE_N_TILE)
+        count = _select_placed_experts(
+            logits, bias, active_tokens, active_experts, route_weights, count, slots, n_experts, topk,
+            ((n_experts + 127) // 128) * 128, rank, placement,
+        )
+    return count
+
+
+@pl.jit.inline(auto_scope=False)
+def _compact_coefficients(
+    coefficients: pl.Tile[[EXPERT_SLOTS_DYN, T_PAD], pl.FP32, pl.Mem.Vec],
+    source_slots: pl.Tile[[1, EXPERT_SLOTS_DYN], pl.UINT32, pl.Mem.Vec],
+    count: pl.Scalar[pl.INT32],
+    slots: pl.constexpr,
+):
+    """Gather resident expert rows and zero-fill the unused rows."""
+    source = pl.reshape(coefficients, [slots * T_PAD])
+    mapping = pl.reshape(source_slots, [slots])
+    compacted = pl.create_tile([slots * T_PAD], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=64)
+        lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        columns = pl.reg.bitwise_and(lane, pl.reg.broadcast(T_PAD - 1, lanes=64, dtype=pl.UINT32), full)
+        rows = pl.reg.shift_rights(lane, T_PAD_SHIFT, full)
+        zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        for group in pl.hardware_loop((slots * T_PAD + 63) // 64):
+            offset = group * 64
+            valid = pl.reg.active_mask(pl.min(64, slots * T_PAD - offset), lanes=64)
+            row_ids = pl.reg.adds(rows, pl.cast(offset // T_PAD, pl.UINT32), valid)
+            live = pl.reg.compares(row_ids, pl.cast(count, pl.UINT32), valid, predicate="lt")
+            source_rows = pl.reg.gather(mapping, row_ids, live)
+            source_offsets = pl.reg.add(pl.reg.muls(source_rows, T_PAD, live), columns, live)
+            values = pl.reg.gather(source, source_offsets, live)
+            values = pl.reg.select(live, values, zero)
+            _compacted = pl.reg.store(compacted, offset, values, valid)
+    return pl.reshape(compacted, [slots, T_PAD])
+
+
+@pl.jit.inline(auto_scope=False)
+def _select_placed_experts(
+    logits: pl.Tensor, bias: pl.Tensor, active_tokens: pl.Scalar[pl.INDEX],
+    active_experts: pl.Tensor, route_weights: pl.Tensor, count: pl.Tensor,
+    slots: pl.constexpr, n_experts: pl.constexpr, topk: pl.constexpr, columns: pl.constexpr,
+    rank: pl.Scalar[pl.INT32], placement: pl.constexpr,
+):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="gate_select_compact", allow_early_resolve=True):
+        active = pl.tile.full([1, slots], dtype=pl.INT32, value=-1)
+        slot_map = pl.tile.full([1, (n_experts + 7) // 8 * 8], dtype=pl.INT32, value=-1)
+        coefficients = pl.tile.full([slots, T_PAD], dtype=pl.FP32, value=0.0)
+        used = pl.cast(0, pl.INT32)
+        for start in pl.range(0, active_tokens, GATE_T_TILE):
+            rows = pl.min(GATE_T_TILE, active_tokens - start)
+            raw_tile = pl.load(logits, [start, 0], [GATE_T_TILE, columns], valid_shape=[rows, n_experts])
+            raw = pl.set_validshape(pl.tile.fillpad(raw_tile), GATE_T_TILE, columns)
+            prefixes, scores = _gate_rank_rows(columns, raw, bias, start, 0, n_experts, GATE_T_TILE)
+            selected_ids, selected_weights = _gate_route_tiles(columns, prefixes, scores, topk, GATE_T_TILE)
+            for local in pl.range(rows):
+                for route in pl.unroll(topk):
+                    expert = pl.read(selected_ids, [local, route])
+                    if placement != EP or expert % TP_SIZE == rank:
+                        if placement == EP:
+                            bank = expert // TP_SIZE
+                        else:
+                            bank = expert
+                        slot = pl.read(slot_map, [0, expert])
+                        if slot < 0:
+                            slot = used
+                            pl.write(slot_map, [0, expert], slot)
+                            pl.write(active, [0, slot], pl.cast(bank, pl.INT32))
+                            used = used + pl.cast(1, pl.INT32)
+                        coefficient = pl.read(selected_weights, [local, route])
+                        pl.write(coefficients, [slot, start + local], coefficient)
+        if placement == EP_REP2 or placement == FULL:
+            owners = assign_replicas(active, used, slots, placement, TP_SIZE)
+            local_experts = pl.tile.full([1, slots], dtype=pl.INT32, value=-1)
+            source_slots = pl.create_tile([1, slots], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+            local_count = pl.cast(0, pl.INT32)
+            for slot in pl.range(used):
+                if pl.read(owners, [0, slot]) == rank:
+                    logical_expert = pl.cast(pl.read(active, [0, slot]), pl.INDEX)
+                    local_bank = device_local_expert_slot(logical_expert, pl.cast(rank, pl.INDEX), placement, n_experts, TP_SIZE)
+                    pl.write(local_experts, [0, local_count], pl.cast(local_bank, pl.INT32))
+                    pl.write(source_slots, [0, local_count], pl.cast(slot, pl.UINT32))
+                    local_count = local_count + pl.cast(1, pl.INT32)
+            local_weights = _compact_coefficients(coefficients, source_slots, local_count, slots)
+        else:
+            local_experts = active
+            local_weights = coefficients
+            local_count = used
+        pl.store(local_experts, [0, 0], active_experts)
+        pl.store(local_weights, [0, 0], route_weights)
+        pl.write(count, [0], local_count)
+    return count
 
 
 @pl.jit.inline(auto_scope=False)

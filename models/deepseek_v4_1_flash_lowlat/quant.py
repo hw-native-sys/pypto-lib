@@ -103,6 +103,61 @@ def unpack_fp4_w13_lanes(weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tens
     return split_w13(unpack_fp4_panels(panels))
 
 
+def _pack_fp4_fractals(nd: torch.Tensor, k: int, n: int) -> torch.Tensor:
+    """Pack the two 256-code halves of each K16 x N32 cell into paired bytes."""
+    lead = list(nd.shape[:-2])
+    i = len(lead)
+    prefix = list(range(i))
+    src = nd.reshape(*lead, k // 128, 8, 16, n // 32, 16)
+    codes = torch.stack((src & 15, src >> 4), dim=-1)
+    cells = codes.permute(*prefix, i, i + 3, i + 1, i + 2, i + 4, i + 5)
+    halves = cells.reshape(*lead, k // 128, n // 32, 8, 512)
+    return halves[..., :256] | (halves[..., 256:] << 4)
+
+
+def _unpack_fp4_fractals(packed: torch.Tensor, k: int, n: int) -> torch.Tensor:
+    """Restore adjacent-column FP4 bytes from K128 x N32 fractals."""
+    lead = list(packed.shape[:-4])
+    i = len(lead)
+    prefix = list(range(i))
+    halves = torch.cat((packed & 15, packed >> 4), dim=-1).reshape(*lead, k // 128, n // 32, 8, 16, 16, 2)
+    codes = halves.permute(*prefix, i, i + 2, i + 3, i + 1, i + 4, i + 5)
+    return (codes[..., 0] | (codes[..., 1] << 4)).reshape(*lead, k, n // 2)
+
+
+def pack_routed_w13(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Pack the two full W13 projections separately in K128 x N32 cells."""
+    k, n = gate.shape[-2:]
+    if n != M.moe_intermediate_size:
+        return pack_fp4_w13_lanes(gate, up)
+    leading = gate.shape[:-2]
+    packed = torch.stack((pack_fp4_e2m1(gate), pack_fp4_e2m1(up)), dim=-3)
+    return _pack_fp4_fractals(packed, k, n).reshape(*leading, n // 64, 2, k // 2, 64)
+
+
+def pack_routed_w13_scales(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+    """Pack full W13 MX_B_NN scales per projection."""
+    if gate.shape[-1] != M.moe_intermediate_size:
+        return pack_mx_b_scale_banks(interleave_w13(gate, up))
+    gate_bytes = pack_mx_b_scale_banks(gate).view(torch.uint8)
+    up_bytes = pack_mx_b_scale_banks(up).view(torch.uint8)
+    return torch.cat((gate_bytes, up_bytes), dim=-1).view(gate.dtype)
+
+
+def unpack_routed_w13(payload: torch.Tensor, scales: torch.Tensor):
+    """Recover both W13 projections and their logical scale matrices."""
+    panels, _, half_k, _ = payload.shape[-4:]
+    k = 2 * half_k
+    n = panels * ROUTED_INTER_TILE
+    if n != M.moe_intermediate_size:
+        gate, up = unpack_fp4_w13_lanes(payload)
+        sg, su = split_w13(unpack_mx_b_scale(scales.unflatten(-1, (k // MX_GROUP, 2 * n))))
+        return gate, up, sg, su
+    fractals = payload.reshape(*payload.shape[:-4], 2, k // 128, n // 32, 8, 256)
+    gate, up = _unpack_fp4_fractals(fractals, k, n).unbind(dim=-3)
+    sg, su = scales.unflatten(-1, (2, k // MX_GROUP, n)).unbind(dim=-3)
+    return unpack_fp4_e2m1(gate), unpack_fp4_e2m1(up), unpack_mx_b_scale(sg), unpack_mx_b_scale(su)
+
 def pack_fp8_nz(weight: torch.Tensor) -> torch.Tensor:
     """Pack FP8 [..., K, N] weights into NZ bytes with the same logical shape."""
     *leading, k, n = weight.shape
@@ -254,3 +309,54 @@ def unpack_quantized_cache(
     if not fp4:
         payload = payload.view(torch.float8_e4m3fn)
     return payload, cache[..., width:].view(torch.bfloat16)
+
+
+ROUTED_W2_ZN_FORMAT_VERSION = 1
+
+
+def pack_w2_zn_panels(panels: torch.Tensor) -> torch.Tensor:
+    """Reorder adjacent-column FP4 bytes into K32 x N16 cells for NZ[N, K]."""
+    *leading, k, bytes_n = panels.shape
+    n = bytes_n * 2
+    if k % 128 or n != 160 or panels.dtype != torch.uint8:
+        raise ValueError("The W2 ZN format requires UINT8 K128 x N160 half-packets")
+    pairs = panels.reshape(*leading, k // 128, 4, 32, n // 16, 8)
+    codes = torch.stack((pairs & 15, pairs >> 4), dim=-1)
+    lead = len(leading)
+    cells = codes.permute(*range(lead), lead, lead+1, lead+3, lead+4, lead+5, lead+2)
+    codes = cells.reshape(*leading, k // 128, 4, n // 16, 512)
+    return (codes[..., :256] | (codes[..., 256:] << 4)).reshape(panels.shape)
+
+
+def unpack_w2_zn_panels(panels: torch.Tensor) -> torch.Tensor:
+    """Recover the original adjacent-column FP4 bytes without a floating conversion."""
+    *leading, k, bytes_n = panels.shape
+    n = bytes_n * 2
+    if k % 128 or n != 160 or panels.dtype != torch.uint8:
+        raise ValueError("The W2 ZN format requires UINT8 K128 x N160 half-packets")
+    cells = panels.reshape(*leading, k // 128, 4, n // 16, 256)
+    codes = torch.cat((cells & 15, cells >> 4), dim=-1).reshape(*leading, k // 128, 4, n // 16, 8, 2, 32)
+    lead = len(leading)
+    pairs = codes.permute(*range(lead), lead, lead+1, lead+5, lead+2, lead+3, lead+4)
+    return (pairs[..., 0] | (pairs[..., 1] << 4)).reshape(panels.shape)
+
+
+def pack_routed_w2(weight: torch.Tensor, panel_width: int) -> torch.Tensor:
+    """Pack routed W2 with the physical panel layout selected by its width."""
+    panels = pack_fp4_panels(weight, panel_width)
+    if panel_width == 160:
+        return pack_w2_zn_panels(panels)
+    if panel_width == 256:
+        return panels
+    return _pack_fp4_fractals(panels, panels.shape[-2], panel_width).reshape(panels.shape)
+
+
+def unpack_routed_w2(panels: torch.Tensor, panel_width: int) -> torch.Tensor:
+    """Recover logical W2 values from physical routed panels."""
+    if panel_width == 160:
+        return unpack_fp4_panels(unpack_w2_zn_panels(panels))
+    if panel_width == 256:
+        return unpack_fp4_panels(panels)
+    k = panels.shape[-2]
+    cells = panels.reshape(*panels.shape[:-2], k // 128, panel_width // 32, 8, 256)
+    return unpack_fp4_panels(_unpack_fp4_fractals(cells, k, panel_width))

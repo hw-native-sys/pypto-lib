@@ -28,6 +28,8 @@ from .config import (
     LOCAL_O_GROUPS,
     LOCAL_O_WIDTH,
     MOE_TOKENS,
+    LOCAL_EXPERTS,
+    MOE_PLACEMENT,
     N_EXPERTS,
     Q_START_DYN,
     STATE_CAPACITY,
@@ -38,6 +40,7 @@ from .config import (
     ROUTED_W13_PANEL_BYTES,
     ROUTED_W2_PANELS,
     ROUTED_W2_PANEL_BYTES,
+    SHARED_W2_K,
     W2_K,
     WEIGHT_BANK_SIZE,
     WINDOW_CACHE_BYTES,
@@ -181,10 +184,10 @@ def decode_encoder(
     ffn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32],
-    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
-    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
+    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
+    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
     shared_w1: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN],
+    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, SHARED_W2_K, D], pl.FP8E4M3FN],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
@@ -195,10 +198,10 @@ def decode_encoder(
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     wo_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // MX_GROUP), D], pl.FP8E8M0],
     index_wq_b_scale: pl.Tensor[[INDEX_SOURCE_COUNT * (Q_LORA // MX_GROUP), INDEX_H * INDEX_DIM], pl.FP8E8M0],
-    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
-    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
+    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
+    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (W2_K // MX_GROUP), D], pl.FP8E8M0],
+    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (SHARED_W2_K // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
 ) -> tuple[
     pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
@@ -374,21 +377,21 @@ def decode_encoder(
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
                 )
-            ffn_routed_base = weight_layer * N_EXPERTS
+            ffn_routed_base = weight_layer * LOCAL_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
             ffn_hc_base: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_ffn_base, [MIX_HC], [weight_layer * MIX_HC])
             layer_ffn_norm: pl.Tensor[[D], pl.BF16] = pl.slice(ffn_norm_weight, [D], [weight_layer * D])
             ffn_gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16] = pl.slice(gate_weight, [N_EXPERTS, D], [weight_layer * N_EXPERTS, 0])
             ffn_correction_bias: pl.Tensor[[N_EXPERTS], pl.FP32] = pl.slice(correction_bias, [N_EXPERTS], [weight_layer * N_EXPERTS])
-            ffn_routed_w13: pl.Tensor[[N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [ffn_routed_base, 0, 0, 0, 0])
-            ffn_routed_w13_scale: pl.Tensor[[N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [ffn_routed_base, 0])
-            ffn_routed_w2: pl.Tensor[[N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [ffn_routed_base, 0, 0, 0])
-            ffn_routed_w2_scale: pl.Tensor[[N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [N_EXPERTS, (W2_K // MX_GROUP) * D], [ffn_routed_base, 0])
+            ffn_routed_w13: pl.Tensor[[LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [ffn_routed_base, 0, 0, 0, 0])
+            ffn_routed_w13_scale: pl.Tensor[[LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [ffn_routed_base, 0])
+            ffn_routed_w2: pl.Tensor[[LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [ffn_routed_base, 0, 0, 0])
+            ffn_routed_w2_scale: pl.Tensor[[LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], [ffn_routed_base, 0])
             ffn_shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w1[weight_layer]
             ffn_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w1_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            ffn_shared_w2: pl.Tensor[[W2_K, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
-            ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
+            ffn_shared_w2: pl.Tensor[[SHARED_W2_K, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
+            ffn_shared_w2_scale: pl.Tensor[[SHARED_W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [SHARED_W2_K // MX_GROUP, D], [weight_layer * (SHARED_W2_K // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
             _m_out, _m_ids, _m_coeff, _m_cnt, _m_sh_s, _m_rt_s, previous_mesh_done = moe_tp(
@@ -406,6 +409,7 @@ def decode_encoder(
                 rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, 40,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 != ENGRAM_LAYERS[0] and layer + 1 != ENGRAM_LAYERS[1], active_only=True,
+                placement=MOE_PLACEMENT,
             )
     return x_hc, pre_mix, token_rope_cos, token_rope_sin
 
@@ -460,10 +464,10 @@ def decode_decoder(
     ffn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32],
-    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
-    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
+    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
+    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
     shared_w1: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN],
+    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, SHARED_W2_K, D], pl.FP8E4M3FN],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
@@ -474,10 +478,10 @@ def decode_decoder(
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     wo_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // MX_GROUP), D], pl.FP8E8M0],
     index_wq_b_scale: pl.Tensor[[INDEX_SOURCE_COUNT * (Q_LORA // MX_GROUP), INDEX_H * INDEX_DIM], pl.FP8E8M0],
-    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
-    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
+    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
+    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (W2_K // MX_GROUP), D], pl.FP8E8M0],
+    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (SHARED_W2_K // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
 ):
     x_hc.bind_dynamic(0, T_DYN)
@@ -633,21 +637,21 @@ def decode_decoder(
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
                 )
-            ffn_routed_base = weight_layer * N_EXPERTS
+            ffn_routed_base = weight_layer * LOCAL_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
             ffn_hc_base: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_ffn_base, [MIX_HC], [weight_layer * MIX_HC])
             layer_ffn_norm: pl.Tensor[[D], pl.BF16] = pl.slice(ffn_norm_weight, [D], [weight_layer * D])
             ffn_gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16] = pl.slice(gate_weight, [N_EXPERTS, D], [weight_layer * N_EXPERTS, 0])
             ffn_correction_bias: pl.Tensor[[N_EXPERTS], pl.FP32] = pl.slice(correction_bias, [N_EXPERTS], [weight_layer * N_EXPERTS])
-            ffn_routed_w13: pl.Tensor[[N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [ffn_routed_base, 0, 0, 0, 0])
-            ffn_routed_w13_scale: pl.Tensor[[N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [ffn_routed_base, 0])
-            ffn_routed_w2: pl.Tensor[[N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [ffn_routed_base, 0, 0, 0])
-            ffn_routed_w2_scale: pl.Tensor[[N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [N_EXPERTS, (W2_K // MX_GROUP) * D], [ffn_routed_base, 0])
+            ffn_routed_w13: pl.Tensor[[LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [ffn_routed_base, 0, 0, 0, 0])
+            ffn_routed_w13_scale: pl.Tensor[[LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [ffn_routed_base, 0])
+            ffn_routed_w2: pl.Tensor[[LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [ffn_routed_base, 0, 0, 0])
+            ffn_routed_w2_scale: pl.Tensor[[LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], [ffn_routed_base, 0])
             ffn_shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w1[weight_layer]
             ffn_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w1_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            ffn_shared_w2: pl.Tensor[[W2_K, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
-            ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
+            ffn_shared_w2: pl.Tensor[[SHARED_W2_K, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
+            ffn_shared_w2_scale: pl.Tensor[[SHARED_W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [SHARED_W2_K // MX_GROUP, D], [weight_layer * (SHARED_W2_K // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
             moe_tp(
@@ -665,6 +669,7 @@ def decode_decoder(
                 rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, 40,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 < N_LAYERS, active_only=True,
+                placement=MOE_PLACEMENT,
             )
         # This residual enters the next layer's attention.
         target_layer = layer + 1
@@ -736,10 +741,10 @@ def decode_fwd(
     ffn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32],
-    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
-    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
+    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
+    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
     shared_w1: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN],
+    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, SHARED_W2_K, D], pl.FP8E4M3FN],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
@@ -750,10 +755,10 @@ def decode_fwd(
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     wo_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // MX_GROUP), D], pl.FP8E8M0],
     index_wq_b_scale: pl.Tensor[[INDEX_SOURCE_COUNT * (Q_LORA // MX_GROUP), INDEX_H * INDEX_DIM], pl.FP8E8M0],
-    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
-    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
+    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
+    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (W2_K // MX_GROUP), D], pl.FP8E8M0],
+    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (SHARED_W2_K // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
 ):
     """Run the decode backbone and retain final HC state in the input buffers."""
