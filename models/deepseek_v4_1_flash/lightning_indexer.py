@@ -302,15 +302,16 @@ def prepare_sparse_reindex_plan(
     mapping: pl.Tensor,
     kv_splits: pl.Tensor,
     active: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
 ):
-    """Build cross-layer deduplicated sparse reindex metadata shared by L24/28/32/36."""
+    """Wait for the published pool and an optional scheduling predecessor."""
     tokens = pl.tensor.dim(pool_ids, 0)
     active_rows = pl.cast(active, pl.INT64)
     aiv_workers = pl.max(1, pl.min(WORKERS * 2, pl.system.available_aiv_count()))
     q_block_stats = pl.create_tensor([tokens, 4], dtype=pl.INT32)
     range_costs = pl.create_tensor([64], dtype=pl.INT64)
     scratch = pl.create_tensor([aiv_workers * SPARSE_REINDEX_SCRATCH_WORDS], dtype=pl.INT32)
-    with pl.spmd(aiv_workers, name_hint="sparse_reindex_plan"):
+    with pl.spmd(aiv_workers, name_hint="sparse_reindex_plan", deps=[ready]):
         _sparse_reindex_plan(
             pool_ids, pool_counts, lengths, request_ids, table, key,
             clean_pool_ids, clean_pool_counts, q_block_stats, range_costs,

@@ -67,13 +67,14 @@ def decode_swa(
     window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
+    deps: pl.Array[1, pl.TASK_ID], dep_count: pl.constexpr,
 ):
     """Run native QKV, sparse attention and O projection."""
     tokens = pl.tensor.dim(payload, 0)
     q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, q,
+        window_slots, window_cache, tokens, q, deps, dep_count,
     )
 
     attn_payload, attn_scales = decode_mla(
@@ -135,7 +136,7 @@ def l2_decode_swa(
     decode_swa(
         payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos,
         rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache, output,
-        num_tokens,
+        num_tokens, None, 0,
     )
 
 

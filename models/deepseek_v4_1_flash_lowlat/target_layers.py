@@ -253,6 +253,7 @@ def decode_encoder(
     attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     previous_engram_gate = pl.system.task_invalid()
+    previous_mesh_done = pl.system.task_invalid()
     for layer in pl.range(0, 20):
         if layer == ENGRAM_LAYERS[0] or layer == ENGRAM_LAYERS[1]:
             with pl.scope():
@@ -261,7 +262,8 @@ def decode_encoder(
                 previous_engram_gate = engram(
                     engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
                     engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
-                    x_hc, x_hc, engram_kv_window, engram_signal, rank, previous_engram_gate, mask_zero_rows=False,
+                    x_hc, x_hc, engram_kv_window, engram_signal, rank,
+                    previous_engram_gate, previous_mesh_done, mask_zero_rows=False,
                 )
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -389,7 +391,7 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            moe_tp(
+            _m_out, _m_ids, _m_coeff, _m_cnt, _m_sh_s, _m_rt_s, previous_mesh_done = moe_tp(
                 attention_hidden, attention_pre_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                 layer_ffn_norm,

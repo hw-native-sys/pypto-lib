@@ -28,6 +28,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+// AICore's text-only loader rejects allocated .rodata sections; disable
+// device-side assert strings from asc_assert.h when compiling for AICore.
+#if defined(__CCE_AICORE__) && !defined(NDEBUG)
+#define NDEBUG
+#endif
+
 #ifdef __cpp_concepts
 #undef __cpp_concepts
 #endif
@@ -2950,10 +2956,11 @@ __aicore__ inline void topk_select_run(uint32_t valid_len, uint32_t topk, __gm__
     }
 
     // Reject the row before publishing attention indices or candidate counts.
+    // Do not call AscendC printf here: persistent .text-only kernel images have
+    // no loaded .rodata/.bss, so printf fails extraction or overshoots before trap().
     set_flag(PIPE_V, PIPE_S, event_t(0));
     wait_flag(PIPE_V, PIPE_S, event_t(0));
     if (ub_nan_count[0] != 0) {
-        printf("[topk_select] NaN detected at batch index %u\n", get_block_idx());
         trap();
     }
     const bool restore_index = valid_len > topk;

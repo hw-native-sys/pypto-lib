@@ -43,6 +43,7 @@ NORM_EPS = M.rms_norm_eps
 MIX_PAD = 32
 PRE_NORM_T_TILE = 4
 PRE_NORM_STORE_T_TILE = 2
+PADDING_ROW_TILE = 8
 
 LANES = 64
 PROJECTION_SPLITS = 16
@@ -189,18 +190,19 @@ def mega_mhc(
     next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
     next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
     normalized: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
-) -> None:
-    """Write lazy HC state, BF16 normalization, and native MXFP8 activations."""
+) -> pl.Scalar[pl.TASK_ID]:
+    """Publish lazy HC state, BF16 normalization and MXFP8 activations, returning the producer task."""
     rows = pl.tensor.dim(previous, 0)
     workspace_rows = (rows + 63) // 64 * 64
     workspace = pl.create_tensor([workspace_rows * 8 * (MIX_HC + 2)], dtype=pl.FP32)
     # FFTS notifications need all available clusters to participate.
     workers = pl.system.available_cluster_count()
-    with pl.spmd(workers, sync_start=True, name_hint="mega_mhc"):
+    with pl.spmd(workers, sync_start=True, name_hint="mega_mhc") as ready:
         _mega_mhc(
             previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
             next_residual, next_pre_mix, next_post_mix, next_residual_mix, payload, normalized, workspace, scales, 0, 0,
         )
+    return ready
 
 
 @pl.jit.extern(
@@ -512,11 +514,15 @@ def zero_bf16_padding(x: pl.Tensor, valid_rows: pl.Scalar[pl.INT32]):
     """Zero padding rows beyond the local active token count."""
     tokens = pl.tensor.dim(x, 0)
     if tokens > 0 and valid_rows < tokens:
-        workers = pl.min(tokens - valid_rows, pl.system.available_aiv_count())
-        with pl.spmd(workers, name_hint="zero_bf16_padding"):
-            worker = pl.tile.get_block_idx()
-            for row in pl.range(valid_rows + worker, tokens, workers):
-                x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
+        tiles = (tokens - valid_rows + PADDING_ROW_TILE - 1) // PADDING_ROW_TILE
+        workers = pl.min(pl.min(tiles, 32), pl.system.available_aiv_count())
+        for worker in pl.spmd(workers, name_hint="zero_bf16_padding"):
+            for first in pl.range(valid_rows + worker * PADDING_ROW_TILE, tokens, workers * PADDING_ROW_TILE):
+                if first + PADDING_ROW_TILE <= tokens:
+                    x[first : first + PADDING_ROW_TILE, 0:D] = pl.full([PADDING_ROW_TILE, D], dtype=pl.BF16, value=0.0)
+                else:
+                    for row in pl.range(first, tokens):
+                        x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
 
 
 @pl.jit.incore

@@ -25,6 +25,11 @@ SOFTWARE.
 */
 // PTO-ISA TopK for contiguous target verification rows.
 #define DEEP_SELECT_IS_BUILD_ON_ASCEND 1
+// AICore's text-only loader rejects allocated .rodata sections; disable
+// device-side assert strings from asc_assert.h when compiling for AICore.
+#if defined(__CCE_AICORE__) && !defined(NDEBUG)
+#define NDEBUG
+#endif
 
 #include "tensor.h"
 #include "intrinsic.h"

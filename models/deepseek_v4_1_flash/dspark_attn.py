@@ -71,7 +71,7 @@ def dspark_attn(
     q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, q,
+        window_slots, window_cache, tokens, q, None, 0,
     )
     attn_payload, attn_scales = decode_mla(
         q, window_indices, window_cache, window_indices, window_cache,

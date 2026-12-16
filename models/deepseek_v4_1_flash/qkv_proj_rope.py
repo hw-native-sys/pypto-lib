@@ -2314,6 +2314,7 @@ def qkv_proj(
     payload: pl.Tensor, native_scales: pl.Tensor, kv_norm: pl.Tensor,
     wqkv: pl.Tensor, rope_table: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor,
     window_cache: pl.InOut[pl.Tensor], rows: pl.Scalar[pl.INDEX], query: pl.Out[pl.Tensor],
+    deps: pl.Array[1, pl.TASK_ID], dep_count: pl.constexpr,
 ):
     """Project logical rows using a contiguous INT16 scale backing and native RoPE metadata."""
     qkv = pl.create_tensor([rows, QKV_WIDTH], dtype=pl.BF16)
@@ -2322,7 +2323,9 @@ def qkv_proj(
 
     clusters = pl.system.available_cluster_count()
     workers = pl.min(NATIVE_CORES, pl.min(clusters, pl.max(1, pl.system.available_aiv_count() // 2)))
-    with pl.spmd(workers, sync_start=True, name_hint="qkv_proj"):
+    with pl.spmd(
+        workers, sync_start=True, name_hint="qkv_proj", deps=[deps[i] for i in range(dep_count)],
+    ):
         _qkv_proj(
             payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
             window_cache, qkv, qa, qa_scales, query,

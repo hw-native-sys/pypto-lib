@@ -64,17 +64,26 @@ def _checkpoint_codes(
     return encoded
 
 
-@pl.jit.inline(auto_scope=False)
-def _encode_checkpoint_panel(
-    source: pl.Tensor, payload: pl.Tensor, row: pl.Scalar[pl.INDEX],
-    k0: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
-    denominator: pl.Tile[[8, 1], pl.FP32], inverse: pl.Tile[[8, 1], pl.FP32],
-):
-    raw = pl.load(source, [row, k0], [8, 256], valid_shape=[rows, 256])
-    padded = pl.set_validshape(pl.fillpad(raw, pad_value=pl.PadValue.zero), 8, 256)
-    value = pl.cast(padded, pl.FP32)
-    encoded = _checkpoint_codes(value, denominator, inverse)
-    pl.store(encoded, [row, k0], payload)
+def _make_encode_checkpoint_panel():
+    @pl.jit.inline(auto_scope=False)
+    def encode_panel(
+        source: pl.Tensor, payload: pl.Tensor, row: pl.Scalar[pl.INDEX],
+        k0: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+        denominator: pl.Tile[[8, 1], pl.FP32], inverse: pl.Tile[[8, 1], pl.FP32],
+    ):
+        raw = pl.load(source, [row, k0], [8, 256], valid_shape=[rows, 256])
+        padded = pl.set_validshape(pl.fillpad(raw, pad_value=pl.PadValue.zero), 8, 256)
+        value = pl.cast(padded, pl.FP32)
+        encoded = _checkpoint_codes(value, denominator, inverse)
+        pl.store(encoded, [row, k0], payload)
+
+    return encode_panel
+
+
+_encode_checkpoint_panel = _make_encode_checkpoint_panel()
+_encode_checkpoint_panel_1280 = _make_encode_checkpoint_panel()
+_encode_checkpoint_panel_2304 = _make_encode_checkpoint_panel()
+_encode_checkpoint_panel_5120 = _make_encode_checkpoint_panel()
 
 
 @pl.jit.inline(auto_scope=False)
@@ -133,50 +142,58 @@ def _prefill_quant_params(maximum: pl.Tile[[VEC_M_TILE, 1], pl.FP32]):
     return factor, pl.reshape(biased, [VEC_M_TILE, 1])
 
 
-@pl.jit.inline(auto_scope=False)
-def _quantize_prefill_rows(
-    source: pl.Tensor,
-    payload: pl.Tensor,
-    scales: pl.Tensor,
-    active: pl.Scalar[pl.INT32],
-    padded_rows: pl.Scalar[pl.INDEX],
-    width: pl.constexpr,
-    panel_width: pl.constexpr,
-):
-    """Read BF16 activations once and encode from the cached row tile."""
-    blocks = padded_rows // VEC_M_TILE
-    workers = pl.min(pl.min(blocks, PREFILL_QUANT_WORKERS), pl.system.available_aiv_count())
-    for worker in pl.spmd(workers, name_hint="prefill_activation_quant"):
-        begin = worker * blocks // workers
-        end = (worker + 1) * blocks // workers
-        for block in pl.range(begin, end):
-            row = block * VEC_M_TILE
-            valid = pl.max(0, pl.min(VEC_M_TILE, active - row))
-            raw = pl.load(source, [row, 0], [VEC_M_TILE, width], valid_shape=[valid, width])
-            padded = pl.fillpad(raw, pad_value=pl.PadValue.zero)
-            cached = pl.set_validshape(padded, VEC_M_TILE, width)
-            peak_bits = pl.tile.full([VEC_M_TILE, panel_width], dtype=pl.INT16, value=0)
-            for col in pl.range(0, width, panel_width):
-                panel = pl.tile.slice(cached, [VEC_M_TILE, panel_width], [0, col])
-                panel_bits = pl.reinterpret_view(panel, pl.INT16)
-                magnitude_bits = pl.ands(panel_bits, 32767)
-                peak_bits = pl.maximum(peak_bits, magnitude_bits)
-            peak_bf16 = pl.reinterpret_view(peak_bits, pl.BF16)
-            peak = pl.cast(peak_bf16, pl.FP32)
-            scratch = pl.create_tile([VEC_M_TILE, panel_width], dtype=pl.FP32)
-            maximum = pl.row_max(peak, tmp_tile=scratch)
-            factor, inverse = _prefill_quant_params(maximum)
-            pl.store(factor, [row, 0], scales)
-            for col in pl.range(0, width, panel_width):
-                panel = pl.tile.slice(cached, [VEC_M_TILE, panel_width], [0, col])
-                value = pl.cast(panel, pl.FP32)
-                normalized = pl.row_expand_mul(value, inverse)
-                # Round to integer before converting the exact codes through FP16.
-                rounded = pl.cast(normalized, pl.INT16, mode="rint")
-                exact_fp16 = pl.cast(rounded, pl.FP16, mode="rint")
-                codes = pl.cast(exact_fp16, pl.INT8, mode="trunc")
-                pl.store(codes, [row, col], payload)
-    return payload, scales
+def _make_quantize_prefill_rows(name_hint: str):
+    @pl.jit.inline(auto_scope=False)
+    def quantize_prefill_rows(
+        source: pl.Tensor,
+        payload: pl.Tensor,
+        scales: pl.Tensor,
+        active: pl.Scalar[pl.INT32],
+        padded_rows: pl.Scalar[pl.INDEX],
+        width: pl.constexpr,
+        panel_width: pl.constexpr,
+    ):
+        """Read BF16 activations once and encode from the cached row tile."""
+        blocks = padded_rows // VEC_M_TILE
+        workers = pl.min(pl.min(blocks, PREFILL_QUANT_WORKERS), pl.system.available_aiv_count())
+        for worker in pl.spmd(workers, name_hint=name_hint):
+            begin = worker * blocks // workers
+            end = (worker + 1) * blocks // workers
+            for block in pl.range(begin, end):
+                row = block * VEC_M_TILE
+                valid = pl.max(0, pl.min(VEC_M_TILE, active - row))
+                raw = pl.load(source, [row, 0], [VEC_M_TILE, width], valid_shape=[valid, width])
+                padded = pl.fillpad(raw, pad_value=pl.PadValue.zero)
+                cached = pl.set_validshape(padded, VEC_M_TILE, width)
+                peak_bits = pl.tile.full([VEC_M_TILE, panel_width], dtype=pl.INT16, value=0)
+                for col in pl.range(0, width, panel_width):
+                    panel = pl.tile.slice(cached, [VEC_M_TILE, panel_width], [0, col])
+                    panel_bits = pl.reinterpret_view(panel, pl.INT16)
+                    magnitude_bits = pl.ands(panel_bits, 32767)
+                    peak_bits = pl.maximum(peak_bits, magnitude_bits)
+                peak_bf16 = pl.reinterpret_view(peak_bits, pl.BF16)
+                peak = pl.cast(peak_bf16, pl.FP32)
+                scratch = pl.create_tile([VEC_M_TILE, panel_width], dtype=pl.FP32)
+                maximum = pl.row_max(peak, tmp_tile=scratch)
+                factor, inverse = _prefill_quant_params(maximum)
+                pl.store(factor, [row, 0], scales)
+                for col in pl.range(0, width, panel_width):
+                    panel = pl.tile.slice(cached, [VEC_M_TILE, panel_width], [0, col])
+                    value = pl.cast(panel, pl.FP32)
+                    normalized = pl.row_expand_mul(value, inverse)
+                    # Round to integer before converting the exact codes through FP16.
+                    rounded = pl.cast(normalized, pl.INT16, mode="rint")
+                    exact_fp16 = pl.cast(rounded, pl.FP16, mode="rint")
+                    codes = pl.cast(exact_fp16, pl.INT8, mode="trunc")
+                    pl.store(codes, [row, col], payload)
+        return payload, scales
+
+    return quantize_prefill_rows
+
+
+_quantize_prefill_rows = _make_quantize_prefill_rows("prefill_activation_quant")
+_quantize_prefill_rows_1280 = _make_quantize_prefill_rows("prefill_activation_quant_1280")
+_quantize_prefill_rows_5120 = _make_quantize_prefill_rows("prefill_activation_quant_5120")
 
 
 @pl.jit.inline(auto_scope=False)
@@ -222,51 +239,59 @@ def normalize_quantize_prefill_projection(
 DECODE_QUANT_ENCODE_TILE = 256
 DECODE_QUANT_REDUCE_TILE = 1024
 DECODE_HIDDEN_WIDTH = pl.dynamic("DECODE_HIDDEN_WIDTH")
-@pl.jit.inline(auto_scope=False)
-def _quantize_decode_active_row(
-    source: pl.Tensor,
-    payload: pl.Tensor,
-    scale: pl.Tensor,
-    width: pl.constexpr,
-):
-    """Quantize only the live Decode row while preserving padded-row outputs."""
-    encode_tiles = width // DECODE_QUANT_ENCODE_TILE
-    encode_workers = pl.max(1, pl.min(encode_tiles, pl.system.available_aiv_count()))
-    for encode_worker in pl.spmd(encode_workers, name_hint="quant_decode_active_row"):
-        for panel in pl.range(encode_worker, encode_tiles, encode_workers):
-            col = panel * DECODE_QUANT_ENCODE_TILE
-            whole = pl.reshape(pl.load(source, [0, 0], [1, width]), [8, width // 8])
-            fp32 = pl.cast(whole, pl.FP32)
-            scratch = pl.create_tile([8, width // 8], dtype=pl.FP32)
-            slice_peaks = pl.row_max(pl.abs(fp32), tmp_tile=scratch)
-            zeros = pl.tile.full([8, 8], dtype=pl.FP32, value=0.0)
-            maximum = pl.row_max(
-                pl.col_expand_add(zeros, pl.reshape(slice_peaks, [1, 8])),
-                tmp_tile=zeros,
-            )
-            if panel == 0:
-                active_scale = pl.reshape(pl.maximum(pl.mul(maximum, 1.0 / 127.0), 1e-30), [1, 8])
-                padding_scale = pl.tile.full([1, 8], dtype=pl.FP32, value=1e-30)
-                lanes = pl.cast(pl.tile.arange(0, [1, 8], dtype=pl.INT32), pl.FP32)
-                row_scales = pl.tile.select(pl.tile.cmps(lanes, 0.0, cmp_type=0), active_scale, padding_scale)
-                pl.store(pl.reshape(row_scales, [8, 1]), [0, 0], scale)
-                pl.store(pl.reshape(padding_scale, [8, 1]), [8, 0], scale)
-            denominator = pl.mul(pl.maximum(maximum, 127e-30), 1.0 / 128.0)
-            inverse = pl.recip(denominator)
-            value = pl.cast(
-                pl.reshape(pl.load(source, [0, col], [1, DECODE_QUANT_ENCODE_TILE]), [8, DECODE_QUANT_ENCODE_TILE // 8]),
-                pl.FP32,
-            )
-            codes = _checkpoint_codes(value, denominator, inverse)
-            pl.store(pl.reshape(codes, [1, DECODE_QUANT_ENCODE_TILE]), [0, col], payload)
-            padding = pl.cast(
-                pl.tile.full([8, DECODE_QUANT_ENCODE_TILE], dtype=pl.FP32, value=0.0),
-                pl.INT8,
-                mode="rint",
-            )
-            pl.store(pl.set_validshape(padding, 7, DECODE_QUANT_ENCODE_TILE), [1, col], payload)
-            pl.store(padding, [8, col], payload)
-    return payload, scale
+def _make_quantize_decode_active_row(name_hint: str):
+    @pl.jit.inline(auto_scope=False)
+    def quantize_decode_active_row(
+        source: pl.Tensor,
+        payload: pl.Tensor,
+        scale: pl.Tensor,
+        width: pl.constexpr,
+    ):
+        """Quantize only the live Decode row while preserving padded-row outputs."""
+        encode_tiles = width // DECODE_QUANT_ENCODE_TILE
+        encode_workers = pl.max(1, pl.min(encode_tiles, pl.system.available_aiv_count()))
+        for encode_worker in pl.spmd(encode_workers, name_hint=name_hint):
+            for panel in pl.range(encode_worker, encode_tiles, encode_workers):
+                col = panel * DECODE_QUANT_ENCODE_TILE
+                whole = pl.reshape(pl.load(source, [0, 0], [1, width]), [8, width // 8])
+                fp32 = pl.cast(whole, pl.FP32)
+                scratch = pl.create_tile([8, width // 8], dtype=pl.FP32)
+                slice_peaks = pl.row_max(pl.abs(fp32), tmp_tile=scratch)
+                zeros = pl.tile.full([8, 8], dtype=pl.FP32, value=0.0)
+                maximum = pl.row_max(
+                    pl.col_expand_add(zeros, pl.reshape(slice_peaks, [1, 8])),
+                    tmp_tile=zeros,
+                )
+                if panel == 0:
+                    active_scale = pl.reshape(pl.maximum(pl.mul(maximum, 1.0 / 127.0), 1e-30), [1, 8])
+                    padding_scale = pl.tile.full([1, 8], dtype=pl.FP32, value=1e-30)
+                    lanes = pl.cast(pl.tile.arange(0, [1, 8], dtype=pl.INT32), pl.FP32)
+                    row_scales = pl.tile.select(pl.tile.cmps(lanes, 0.0, cmp_type=0), active_scale, padding_scale)
+                    pl.store(pl.reshape(row_scales, [8, 1]), [0, 0], scale)
+                    pl.store(pl.reshape(padding_scale, [8, 1]), [8, 0], scale)
+                denominator = pl.mul(pl.maximum(maximum, 127e-30), 1.0 / 128.0)
+                inverse = pl.recip(denominator)
+                value = pl.cast(
+                    pl.reshape(pl.load(source, [0, col], [1, DECODE_QUANT_ENCODE_TILE]), [8, DECODE_QUANT_ENCODE_TILE // 8]),
+                    pl.FP32,
+                )
+                codes = _checkpoint_codes(value, denominator, inverse)
+                pl.store(pl.reshape(codes, [1, DECODE_QUANT_ENCODE_TILE]), [0, col], payload)
+                padding = pl.cast(
+                    pl.tile.full([8, DECODE_QUANT_ENCODE_TILE], dtype=pl.FP32, value=0.0),
+                    pl.INT8,
+                    mode="rint",
+                )
+                pl.store(pl.set_validshape(padding, 7, DECODE_QUANT_ENCODE_TILE), [1, col], payload)
+                pl.store(padding, [8, col], payload)
+        return payload, scale
+
+    return quantize_decode_active_row
+
+
+_quantize_decode_active_row = _make_quantize_decode_active_row("quant_decode_active_row")
+_quantize_decode_active_row_1280 = _make_quantize_decode_active_row("quant_decode_active_row_1280")
+_quantize_decode_active_row_2304 = _make_quantize_decode_active_row("quant_decode_active_row_2304")
 
 
 @pl.jit.inline(auto_scope=False)
@@ -329,7 +354,9 @@ def _wide_decode_peak(row: pl.Tile[[1, DECODE_HIDDEN_WIDTH], pl.BF16], width: pl
 
 @pl.jit.inline(auto_scope=False)
 def _quantize_decode_wide_pair(
-    source: pl.Tensor, payload: pl.Tensor, scale: pl.Tensor,
+    source: pl.Tensor,
+    payload: pl.Tensor,
+    scale: pl.Tensor,
     width: pl.constexpr,
 ):
     """Quantize two live rows and clear the rest of the 16-row slab."""
@@ -460,6 +487,144 @@ def _quantize_projection_activation_into(
                 for k0 in pl.range(0, width, 256):
                     _encode_checkpoint_panel(source, payload, row, k0, rows, denominator, inverse)
     return payload, scale
+
+
+def _make_quantize_projection_activation_into(
+    suffix: str,
+    *,
+    panel_encoder,
+    prefill_rows_fn,
+    decode_row_fn,
+    wide_5120: bool = False,
+    allow_cached_1280: bool = False,
+):
+    absmax_hint = f"quant_absmax{suffix}"
+    encode_hint = f"quant_encode{suffix}"
+    dynamic_hint = f"dynamic_int8_quant{suffix}"
+
+    @pl.jit.inline(auto_scope=False)
+    def quantize_into(
+        source: pl.Tensor, payload: pl.Tensor, scale: pl.Tensor,
+        num_tokens: pl.Scalar[pl.INT32], padded_rows: pl.Scalar[pl.INT32],
+        width: pl.constexpr, dense_query: pl.constexpr, prefill: pl.constexpr,
+    ):
+        if prefill:
+            if wide_5120:
+                prefill_rows_fn(source, payload, scale, num_tokens, padded_rows, width, 1280)
+            else:
+                prefill_rows_fn(source, payload, scale, num_tokens, padded_rows, width, width)
+        elif num_tokens == 1 and padded_rows == 16:
+            if wide_5120:
+                _quantize_decode_wide_row(source, payload, scale, width)
+            else:
+                decode_row_fn(source, payload, scale, width)
+        elif wide_5120 and num_tokens == 2 and padded_rows == 16:
+            _quantize_decode_wide_pair(source, payload, scale, width)
+        elif padded_rows <= 32:
+            panels = (width + QUANT_REDUCE_TILE - 1) // QUANT_REDUCE_TILE
+            partials = pl.create_tensor([padded_rows // 8 * panels, 8], dtype=pl.FP32)
+            absmax_tiles = padded_rows // 8 * panels
+            absmax_workers = pl.max(1, pl.min(absmax_tiles, pl.system.available_aiv_count()))
+            with pl.spmd(absmax_workers, name_hint=absmax_hint) as partials_ready:
+                absmax_worker = pl.tile.get_block_idx()
+                for shard in pl.range(absmax_worker, absmax_tiles, absmax_workers):
+                    shard_row = shard // panels * 8
+                    shard_col = shard % panels * QUANT_REDUCE_TILE
+                    shard_rows = pl.max(0, pl.min(8, num_tokens - shard_row))
+                    shard_cols = pl.min(QUANT_REDUCE_TILE, width - shard_col)
+                    raw = pl.tile.load(source, [shard_row, shard_col], [8, QUANT_REDUCE_TILE], valid_shape=[shard_rows, shard_cols])
+                    padded = pl.set_validshape(pl.fillpad(raw, pad_value=pl.PadValue.zero), 8, QUANT_REDUCE_TILE)
+                    absolute = pl.abs(pl.cast(padded, pl.FP32))
+                    scratch = pl.create_tile([8, QUANT_REDUCE_TILE], dtype=pl.FP32)
+                    shard_max = pl.reshape(pl.row_max(absolute, tmp_tile=scratch), [1, 8])
+                    pl.tile.store(shard_max, [shard, 0], partials)
+            tiles = padded_rows // 8 * (width // 256)
+            workers = pl.min(tiles, pl.system.available_aiv_count())
+            with pl.spmd(workers, name_hint=encode_hint, deps=[partials_ready]):
+                worker = pl.tile.get_block_idx()
+                for block in pl.range(worker, tiles, workers):
+                    group = block // (width // 256)
+                    row = group * 8
+                    k0 = block % (width // 256) * 256
+                    rows = pl.max(0, pl.min(8, num_tokens - row))
+                    maximum = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+                    for panel in pl.range(panels):
+                        local = pl.load(partials, [group * panels + panel, 0], [1, 8])
+                        maximum = pl.maximum(maximum, local)
+                    if k0 == 0:
+                        factor = pl.reshape(pl.maximum(pl.mul(maximum, 1.0 / 127.0), 1e-30), [8, 1])
+                        pl.store(factor, [row, 0], scale)
+                    denominator = pl.reshape(pl.mul(pl.maximum(maximum, 127e-30), 1.0 / 128.0), [8, 1])
+                    inverse = pl.recip(denominator)
+                    panel_encoder(source, payload, row, k0, rows, denominator, inverse)
+        elif allow_cached_1280 and dense_query and width == 1280:
+            _quantize_cached_rows(source, payload, scale, num_tokens, padded_rows, width, True)
+        else:
+            workers = pl.max(1, pl.min(pl.system.available_aiv_count(), padded_rows // 8))
+            for worker in pl.spmd(workers, name_hint=dynamic_hint):
+                for row in pl.range(worker * 8, padded_rows, workers * 8):
+                    rows = pl.max(0, pl.min(8, num_tokens - row))
+                    maximum = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+                    for k0 in pl.range(0, width, QUANT_REDUCE_TILE):
+                        cols = pl.min(QUANT_REDUCE_TILE, width - k0)
+                        reduce_raw = pl.load(source, [row, k0], [8, QUANT_REDUCE_TILE], valid_shape=[rows, cols])
+                        reduce_padded = pl.set_validshape(pl.fillpad(reduce_raw, pad_value=pl.PadValue.zero), 8, QUANT_REDUCE_TILE)
+                        reduce_value = pl.cast(reduce_padded, pl.FP32)
+                        tmp = pl.create_tile([8, QUANT_REDUCE_TILE], dtype=pl.FP32)
+                        local_maximum = pl.reshape(pl.row_max(pl.abs(reduce_value), tmp_tile=tmp), [1, 8])
+                        maximum = pl.maximum(maximum, local_maximum)
+                    factor = pl.reshape(pl.maximum(pl.mul(maximum, 1.0 / 127.0), 1e-30), [8, 1])
+                    scale = pl.store(factor, [row, 0], scale)
+                    denominator = pl.reshape(pl.mul(pl.maximum(maximum, 127e-30), 1.0 / 128.0), [8, 1])
+                    inverse = pl.recip(denominator)
+                    for k0 in pl.range(0, width, 256):
+                        panel_encoder(source, payload, row, k0, rows, denominator, inverse)
+        return payload, scale
+
+    return quantize_into
+
+
+_quantize_projection_activation_into_1280 = _make_quantize_projection_activation_into(
+    "_1280",
+    panel_encoder=_encode_checkpoint_panel_1280,
+    prefill_rows_fn=_quantize_prefill_rows_1280,
+    decode_row_fn=_quantize_decode_active_row_1280,
+    allow_cached_1280=True,
+)
+_quantize_projection_activation_into_2304 = _make_quantize_projection_activation_into(
+    "_2304",
+    panel_encoder=_encode_checkpoint_panel_2304,
+    prefill_rows_fn=_quantize_prefill_rows,
+    decode_row_fn=_quantize_decode_active_row_2304,
+)
+_quantize_projection_activation_into_5120 = _make_quantize_projection_activation_into(
+    "_5120",
+    panel_encoder=_encode_checkpoint_panel_5120,
+    prefill_rows_fn=_quantize_prefill_rows_5120,
+    decode_row_fn=_quantize_decode_active_row,
+    wide_5120=True,
+)
+
+
+def _make_fixed_width_quantizer(fixed_width: int, decode_into_fn):
+    @pl.jit.inline(auto_scope=False)
+    def quantize_fixed(
+        source: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], dense_query: pl.constexpr, prefill: pl.constexpr,
+    ):
+        """Quantize fixed-width projection activations via a dedicated specialization."""
+        capacity = pl.tensor.dim(source, 0)
+        padded_rows = (capacity + 15) // 16 * 16
+        payload = pl.create_tensor([padded_rows, fixed_width], dtype=pl.INT8)
+        scale = pl.create_tensor([padded_rows, 1], dtype=pl.FP32)
+        decode_into_fn(source, payload, scale, num_tokens, padded_rows, fixed_width, dense_query, prefill)
+        return payload, scale
+
+    return quantize_fixed
+
+
+quantize_projection_activation_1280 = _make_fixed_width_quantizer(1280, _quantize_projection_activation_into_1280)
+quantize_projection_activation_2304 = _make_fixed_width_quantizer(2304, _quantize_projection_activation_into_2304)
+quantize_projection_activation_5120 = _make_fixed_width_quantizer(5120, _quantize_projection_activation_into_5120)
 
 
 @pl.jit.inline(auto_scope=False)

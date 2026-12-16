@@ -18,7 +18,7 @@ import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
-from quant import quantize_projection_activation
+from quant import quantize_projection_activation_2304
 from config import FLASH as M, SHARED_NZ_PANEL
 from config import SLAB_T_DYN
 from gemm import EXPERT_K_TILE, PREFILL_EXPERT_LARGE_M_TILE, gemm_int8_tiled_nz
@@ -96,7 +96,7 @@ def _run_shared_nz(
     padded_rows = pl.max(16, (num_tokens + 15) // 16 * 16)
     hidden = pl.create_tensor([padded_rows, MOE_INTER], dtype=pl.BF16)
     _shared_swiglu_nz(x_local, source_scales, gate_up, gate_scale, up_scale, hidden, num_tokens, row_tile)
-    payload, scales = quantize_projection_activation(hidden, num_tokens, MOE_INTER, True, prefill)
+    payload, scales = quantize_projection_activation_2304(hidden, num_tokens, True, prefill)
     return gemm_int8_tiled_nz(payload, scales, down, down_scale, output, num_tokens,
                              MOE_INTER, D, "shared_down_nz", down_tile, 256, row_tile)
 

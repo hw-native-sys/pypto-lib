@@ -142,16 +142,17 @@ class AdapterValidation(TestCase):
                             validate_config(config, capture=capture)
                         setattr(config.scheduler_config, field, original)
 
-    def test_capture_overlap_requires_boolean_async_capture(self):
+    def test_overlap_requires_boolean_and_matching_async_mode(self):
         versions = {"vllm": "0.20.2", "vllm-ascend": "0.20.2rc1"}
         with patch("qwen_model.importlib.metadata.version", side_effect=versions.__getitem__):
-            for capture, scheduling, value in product((False, True), (False, True), (False, True, "true", 1, None)):
-                with self.subTest(capture=capture, scheduling=scheduling, value=value):
-                    kernel = {"runtime": "tmr", "cache": "prepared-cache", "capture_overlap": value}
+            flags = (False, True)
+            for mode, capture, scheduling, value in product(("capture", "eager"), flags, flags, (*flags, "true", 1, None)):
+                with self.subTest(mode=mode, capture=capture, scheduling=scheduling, value=value):
+                    kernel = {"runtime": "tmr", "cache": "prepared-cache", f"{mode}_overlap": value}
                     if scheduling:
                         kernel[f"experimental_async_{'capture' if capture else 'eager'}"] = True
                     config = self._config(capture=capture, async_scheduling=scheduling, kernel=kernel)
-                    if type(value) is bool and (not value or (capture and scheduling)):
+                    if type(value) is bool and (not value or ((mode == "capture") == capture and scheduling)):
                         validate_config(config, capture=capture)
                     else:
                         with self.assertRaises(ValueError):
@@ -408,7 +409,9 @@ class RequestValidation(TestCase):
                     raise RuntimeError("close failed")
                 return [{"graph_reset": True, "pypto_reentered": True, "torch_usable": cleanup_fault != "receipt"}]
             steps = (OUTPUT_LENGTH - 1) * engine.rounds
+            counts = {key: 1 if fault == key else engine.rounds for key in ("prepared", "identity")}
             return [{
+                "eager_overlap": counts, "capture_overlap": counts,
                 "device_id": 3, "failed": False, "steps": steps, "audited_steps": steps,
                 "native_prefills": BATCH * engine.rounds,
                 "audited_address_ranges": steps * BATCH * LAYERS * 2,
@@ -453,6 +456,7 @@ class RequestValidation(TestCase):
                     llm = self._llm()
                     result = run_requests(
                         llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=capture, cohorts=cohorts,
+                        async_scheduling=cohorts == 2,
                     )
                     expected = [CASES[i % 2][1] for i in range(BATCH)]
                     self.assertEqual(result["cohort_tokens"], [expected] * cohorts)
@@ -460,6 +464,19 @@ class RequestValidation(TestCase):
                     self.assertEqual(result["engine_exit_code"], 0)
                     self.assertEqual(llm.llm_engine.teardown, ["close_idle", "shutdown"])
                     self.assertTrue(llm.llm_engine.closed)
+
+    def test_second_async_cohort_must_resume_both_paths(self):
+        from smoke import run_requests
+
+        for capture, stalled in product((False, True), ("prepared", "identity")):
+            with self.subTest(capture=capture, stalled=stalled):
+                llm = self._llm(fault=stalled)
+                with self.assertRaisesRegex(RuntimeError, f"cohort 2.*{stalled}"):
+                    run_requests(
+                        llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=capture,
+                        cohorts=2, async_scheduling=True,
+                    )
+                self.assertEqual(llm.llm_engine.teardown, ["abort", "close_idle", "shutdown"])
 
     def test_bad_first_delta_stops_decode_before_capture_reset(self):
         from smoke import run_requests

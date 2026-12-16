@@ -15,8 +15,8 @@ import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
-from config import BF16_QA_KV, SP_T_DYN, T_DYN, FLASH as M
-from quant import DECODE_QUANT_REDUCE_TILE, _checkpoint_codes, _quantize_projection_activation_into
+from config import BF16_QA_KV, LOCAL_T_DYN, SP_T_DYN, T_DYN, FLASH as M
+from quant import DECODE_QUANT_REDUCE_TILE, _checkpoint_codes
 
 
 # model config
@@ -1107,10 +1107,10 @@ def hc_head_norm_adaptive(
 
 @pl.jit.inline(auto_scope=False)
 def hc_head_norm_quantize_decode(
-    x_hc: pl.Tensor,
-    pre_mix: pl.Tensor,
+    x_hc: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
+    pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
     norm_weight: pl.Tensor[[D], pl.BF16],
-    output: pl.Tensor,
+    output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
     zero_padding: pl.constexpr,
 ):
@@ -1187,14 +1187,42 @@ def hc_head_norm_quantize_decode(
         ready = hc_head_norm_adaptive(x_hc, pre_mix, norm_weight, output, num_tokens)
         if zero_padding:
             zero_bf16_padding(output, pl.min(num_tokens, pl.tensor.dim(output, 0)))
-        _quantize_projection_activation_into(output, payload, scale, num_tokens, padded_rows, D, True, False)
+        workers = pl.max(1, pl.min(pl.system.available_aiv_count(), padded_rows // 8))
+        for worker in pl.spmd(workers, name_hint="dynamic_int8_quant_decode_5120"):
+            for row in pl.range(worker * 8, padded_rows, workers * 8):
+                rows = pl.max(0, pl.min(8, num_tokens - row))
+                batch_maximum = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+                for k0 in pl.range(0, D, DECODE_QUANT_REDUCE_TILE):
+                    cols = pl.min(DECODE_QUANT_REDUCE_TILE, D - k0)
+                    reduce_raw = pl.load(output, [row, k0], [8, DECODE_QUANT_REDUCE_TILE], valid_shape=[rows, cols])
+                    reduce_padded = pl.set_validshape(
+                        pl.fillpad(reduce_raw, pad_value=pl.PadValue.zero), 8, DECODE_QUANT_REDUCE_TILE,
+                    )
+                    reduce_value = pl.cast(reduce_padded, pl.FP32)
+                    tmp = pl.create_tile([8, DECODE_QUANT_REDUCE_TILE], dtype=pl.FP32)
+                    local_maximum = pl.reshape(pl.row_max(pl.abs(reduce_value), tmp_tile=tmp), [1, 8])
+                    batch_maximum = pl.maximum(batch_maximum, local_maximum)
+                factor = pl.reshape(pl.maximum(pl.mul(batch_maximum, 1.0 / 127.0), 1e-30), [8, 1])
+                pl.store(factor, [row, 0], scale)
+                denominator = pl.reshape(pl.mul(pl.maximum(batch_maximum, 127e-30), 1.0 / 128.0), [8, 1])
+                batch_inverse = pl.recip(denominator)
+                for k0 in pl.range(0, D, 256):
+                    raw = pl.load(output, [row, k0], [8, 256], valid_shape=[rows, 256])
+                    padded = pl.set_validshape(pl.fillpad(raw, pad_value=pl.PadValue.zero), 8, 256)
+                    encoded = _checkpoint_codes(pl.cast(padded, pl.FP32), denominator, batch_inverse)
+                    pl.store(encoded, [row, k0], payload)
     return payload, scale, ready
 
 
 @pl.jit.inline(auto_scope=False)
 def _int8_head_norm_qkv_decode(
-    x_hc: pl.Tensor, pre_mix: pl.Tensor, norm_weight: pl.Tensor, output: pl.Tensor,
-    scale_slot: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], zero_padding: pl.constexpr,
+    x_hc: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
+    pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
+    norm_weight: pl.Tensor[[D], pl.BF16],
+    output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
+    scale_slot: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    zero_padding: pl.constexpr,
 ):
     return hc_head_norm_quantize_decode(x_hc, pre_mix, norm_weight, output, num_tokens, zero_padding)
 
@@ -1853,7 +1881,7 @@ def l2_hc_pre(
         x_hc, incoming_pre_mix, function, scale, base, output,
         pre_mix, post_mix, residual_mix, prefill=True,
     )
-    return output
+    return output, pre_mix, post_mix, residual_mix
 
 
 def build_l2_hc_pre_specs(batch: int = 33, sequence: int = 1):
@@ -1953,7 +1981,7 @@ def l2_hc_decode_pre(
     num_tokens = pl.cast(pl.tensor.dim(x_hc, 0), pl.INT32)
     hc_decode_mixes(x_hc, function, scale, base, pre_mix, post_mix, residual_mix, num_tokens)
     hc_head_norm_adaptive(x_hc, incoming_pre_mix, attn_norm_weight, output, num_tokens)
-    return output
+    return output, pre_mix, post_mix, residual_mix
 
 
 @pl.jit
@@ -1979,7 +2007,7 @@ def l2_hc_decode_pre_common(
     inv_rms, partials = hc_project(x_hc, function, one_token=False)
     hc_sinkhorn(inv_rms, partials, scale, base, pre_mix, post_mix, residual_mix, one_token=False)
     hc_head_norm(x_hc, incoming_pre_mix, attn_norm_weight, output, one_token=False)
-    return output
+    return output, pre_mix, post_mix, residual_mix
 
 
 def build_l2_hc_decode_pre_specs(batch: int = 1, sequence: int = 1):
@@ -2106,8 +2134,8 @@ def l2_hc_post_collapse(
     residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     post_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
-    output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     incoming: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
+    output: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     collapsed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
 ):
     """Validate both Decode outputs of the fused attention-to-FFN boundary."""
@@ -2115,11 +2143,11 @@ def l2_hc_post_collapse(
     residual.bind_dynamic(0, T_DYN)
     post_mix.bind_dynamic(0, T_DYN)
     residual_mix.bind_dynamic(0, T_DYN)
-    output.bind_dynamic(0, T_DYN)
     incoming.bind_dynamic(0, T_DYN)
+    output.bind_dynamic(0, T_DYN)
     collapsed.bind_dynamic(0, T_DYN)
     hc_post_collapse(sublayer, residual, post_mix, residual_mix, incoming, output, collapsed)
-    return output
+    return output, collapsed
 
 
 def build_l2_hc_post_collapse_specs(batch: int = 1, sequence: int = 1):
@@ -2128,11 +2156,13 @@ def build_l2_hc_post_collapse_specs(batch: int = 1, sequence: int = 1):
 
     tokens = batch * sequence
     generator = torch.Generator().manual_seed(11)
-    return build_l2_hc_post_specs(batch, sequence) + [
+    post_specs = build_l2_hc_post_specs(batch, sequence)
+    return post_specs[:-1] + [
         TensorSpec(
             "incoming", [tokens, HC_MULT], torch.float32,
             init_value=lambda: torch.rand(tokens, HC_MULT, generator=generator),
         ),
+        post_specs[-1],
         TensorSpec("collapsed", [tokens, D], torch.bfloat16),
     ]
 
@@ -2149,20 +2179,22 @@ def l2_prefill_sp_post(
     residual: pl.Tensor[[8, HC_MULT, D], pl.FP32],
     post_mix: pl.Tensor[[8, HC_MULT], pl.FP32],
     residual_mix: pl.Tensor[[8, HC_MULT, HC_MULT], pl.FP32],
-    output: pl.Out[pl.Tensor[[8, HC_MULT, D], pl.FP32]],
     next_pre_mix: pl.InOut[pl.Tensor[[8, HC_MULT], pl.FP32]],
+    output: pl.Out[pl.Tensor[[8, HC_MULT, D], pl.FP32]],
 ):
     """Validate a TP slab with three active rows and five padded rows."""
     prefill_sp_post(sublayer, residual, post_mix, residual_mix, output, next_pre_mix, 1, 11)
-    return output, next_pre_mix
+    return next_pre_mix, output
 
 
 def build_l2_prefill_sp_post_specs(batch=8, sequence=1):
     """Build the fixed partial-slab fixture with nonzero next-layer mixes."""
     from golden import TensorSpec
 
-    return build_l2_hc_post_specs(8, 1) + [
+    post_specs = build_l2_hc_post_specs(8, 1)
+    return post_specs[:-1] + [
         TensorSpec("next_pre_mix", [8, HC_MULT], torch.float32, init_value=1.0),
+        post_specs[-1],
     ]
 
 
@@ -2171,6 +2203,61 @@ def golden_l2_prefill_sp_post(tensors):
     golden_l2_hc_post(tensors)
     tensors["output"][3:].zero_()
     tensors["next_pre_mix"][3:].zero_()
+
+
+@pl.jit(auto_scope=False)
+def l2_hc_decode_head_norm_quant(
+    x_hc: pl.Tensor[[16, HC_MULT, D], pl.FP32],
+    pre_mix: pl.Tensor[[16, HC_MULT], pl.FP32],
+    norm_weight: pl.Tensor[[D], pl.BF16],
+    output: pl.Out[pl.Tensor[[16, D], pl.BF16]],
+    payload: pl.Out[pl.Tensor[[16, D], pl.INT8]],
+    scale: pl.Out[pl.Tensor[[16, 1], pl.FP32]],
+):
+    """Validate hc_head_norm_quantize_decode on a 16-row slab smaller than DECODE_CAPACITY."""
+    q_payload, q_scale, _ = hc_head_norm_quantize_decode(
+        x_hc, pre_mix, norm_weight, output, pl.cast(5, pl.INT32), True,
+    )
+    with pl.spmd(2, name_hint="copy_decode_head_norm_quant"):
+        worker = pl.tile.get_block_idx()
+        row = worker * 8
+        for k0 in pl.range(0, D, 256):
+            pl.store(pl.load(q_payload, [row, k0], [8, 256]), [row, k0], payload)
+        pl.store(pl.load(q_scale, [row, 0], [8, 1]), [row, 0], scale)
+    return output, payload, scale
+
+
+def build_l2_hc_decode_head_norm_quant_specs(batch: int = 16, sequence: int = 1):
+    """Build a 16-row Decode slab fixture with five active rows."""
+    from golden import TensorSpec
+
+    generator = torch.Generator().manual_seed(17)
+    return [
+        TensorSpec("x_hc", [16, HC_MULT, D], torch.float32,
+                   init_value=lambda: torch.randn(16, HC_MULT, D, generator=generator)),
+        TensorSpec("pre_mix", [16, HC_MULT], torch.float32,
+                   init_value=lambda: torch.sigmoid(torch.randn(16, HC_MULT, generator=generator)) + HC_EPS),
+        TensorSpec("norm_weight", [D], torch.bfloat16,
+                   init_value=lambda: (torch.randn(D, generator=generator) * 0.1 + 1).bfloat16()),
+        TensorSpec("output", [16, D], torch.bfloat16),
+        TensorSpec("payload", [16, D], torch.int8),
+        TensorSpec("scale", [16, 1], torch.float32),
+    ]
+
+
+def golden_l2_hc_decode_head_norm_quant(tensors):
+    """Reference BF16 collapse + RMSNorm + symmetric INT8 quantization on five live rows."""
+    from gemm import golden_activation_int8
+
+    collapsed = golden_hc_collapse(tensors["x_hc"][:5], tensors["pre_mix"][:5]).bfloat16()
+    inverse = torch.rsqrt(collapsed.float().square().mean(dim=-1, keepdim=True) + NORM_EPS)
+    normed = (collapsed.float() * inverse * tensors["norm_weight"].float()).bfloat16()
+    full_out = torch.zeros(16, D, dtype=torch.bfloat16)
+    full_out[:5].copy_(normed)
+    tensors["output"].copy_(full_out)
+    tensors["payload"].copy_(golden_activation_int8(full_out))
+    scales = (full_out.float().abs().amax(dim=-1, keepdim=True) * (1.0 / 127.0)).clamp_min(1e-30)
+    tensors["scale"].copy_(scales)
 
 
 if __name__ == "__main__":
@@ -2186,7 +2273,10 @@ if __name__ == "__main__":
     parser.add_argument("--sequence", type=int, default=1)
     parser.add_argument(
         "--op",
-        choices=["pre", "post", "head", "decode_pre", "decode_pre_common", "decode_post", "decode_post_collapse", "prefill_sp_post", "all"],
+        choices=[
+            "pre", "post", "head", "decode_pre", "decode_pre_common", "decode_post",
+            "decode_post_collapse", "prefill_sp_post", "decode_head_norm_quant", "all",
+        ],
         default="all",
     )
     parser.add_argument("--compile-only", action="store_true")
@@ -2207,6 +2297,12 @@ if __name__ == "__main__":
         ("decode_post_collapse", l2_hc_post_collapse, build_l2_hc_post_collapse_specs, golden_l2_hc_post_collapse),
     ]
     cases.append(("prefill_sp_post", l2_prefill_sp_post, build_l2_prefill_sp_post_specs, golden_l2_prefill_sp_post))
+    cases.append((
+        "decode_head_norm_quant",
+        l2_hc_decode_head_norm_quant,
+        build_l2_hc_decode_head_norm_quant_specs,
+        golden_l2_hc_decode_head_norm_quant,
+    ))
     failures = []
     for name, fn, build_specs, golden_fn in cases:
         if args.op != "all" and args.op != name:
@@ -2228,6 +2324,12 @@ if __name__ == "__main__":
             compare_fn = {
                 "output": ratio_allclose(atol=1e-6, rtol=1e-5),
                 "collapsed": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+            }
+        elif name == "decode_head_norm_quant":
+            compare_fn = {
+                "output": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
+                "payload": ratio_allclose(atol=1.0, rtol=0.0, max_error_ratio=0.01),
+                "scale": ratio_allclose(atol=1e-5, rtol=1.0 / 128),
             }
         else:
             compare_fn = {"output": ratio_allclose(atol=1e-4, rtol=1.0 / 128)}
