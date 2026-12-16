@@ -638,9 +638,12 @@ def select_compact_resident(
     with pl.spmd(GATE_T_TILE, name_hint="gate_select_compact_resident", sync_start=True):
         worker = pl.tile.get_block_idx()
         bias_index = pl.min(worker, bias_rows - 1)
-        raw = pl.load(logits, [worker, 0], [1, n_experts])
-        bias_row = pl.load(bias, [bias_index, 0], [1, n_experts])
-        pairs = _gate_top6_row(raw, bias_row)
+        # Draft inlining also checks the guarded call with fewer than 384 experts.
+        raw = pl.load(logits, [worker, 0], [1, 384], valid_shape=[1, n_experts])
+        bias_row = pl.load(bias, [bias_index, 0], [1, 384], valid_shape=[1, n_experts])
+        raw_full = pl.set_validshape(pl.tile.fillpad(raw), 1, 384)
+        bias_full = pl.set_validshape(pl.tile.fillpad(bias_row), 1, 384)
+        pairs = _gate_top6_row(raw_full, bias_full)
         if worker != 0:
             pl.store(pairs, [worker, 0], rows)
             pl.system.barrier(pipe=pl.PipeType.MTE3)
@@ -671,7 +674,12 @@ def select_compact_resident(
                 weight_bits = pl.reg.gather(records, source, live, TOPK_PAD)
                 _ids = pl.reg.store(ids, 0, expert_ids, live)
                 _weights = pl.reg.store(weights, 0, pl.reg.interpret_cast(weight_bits, dtype=pl.FP32), live)
-            active, coefficients, used = _parallel_compact_vf(384, ids, weights, TOPK, slots, GATE_T_TILE)
+            ids_live = pl.tile.slice(pl.reshape(ids, [1, 64]), [1, GATE_T_TILE * TOPK_PAD], [0, 0])
+            weights_live = pl.tile.slice(pl.reshape(weights, [1, 64]), [1, GATE_T_TILE * TOPK_PAD], [0, 0])
+            active, coefficients, used = _parallel_compact_vf(
+                384, pl.reshape(ids_live, [GATE_T_TILE * TOPK_PAD]), pl.reshape(weights_live, [GATE_T_TILE * TOPK_PAD]),
+                TOPK, slots, GATE_T_TILE,
+            )
             pl.store(pl.reshape(active, [1, slots]), [0, 0], active_experts)
             pl.store(pl.reshape(coefficients, [slots, T_PAD]), [0, 0], route_weights)
             pl.system.barrier(pipe=pl.PipeType.MTE3)
@@ -778,6 +786,9 @@ def gate_select_test(
     active_experts: pl.Out[pl.Tensor[[1, 40], pl.INT32]],
     coefficients: pl.Out[pl.Tensor[[40, T_PAD], pl.FP32]],
     count: pl.Out[pl.Tensor[[1], pl.INT32]],
+    resident_experts: pl.Out[pl.Tensor[[1, 40], pl.INT32]],
+    resident_coefficients: pl.Out[pl.Tensor[[40, T_PAD], pl.FP32]],
+    resident_count: pl.Out[pl.Tensor[[1], pl.INT32]],
     target_ids: pl.Out[pl.Tensor[[6, 6], pl.INT32]],
     target_weights: pl.Out[pl.Tensor[[6, 6], pl.FP32]],
     draft_ids: pl.Out[pl.Tensor[[4, 3], pl.INT32]],
@@ -786,7 +797,15 @@ def gate_select_test(
     target_ids, target_weights = _gate_select_routes(target_logits, target_bias, target_ids, target_weights, 6, 6, 384, 384)
     draft_ids, draft_weights = _gate_select_routes(draft_logits, draft_bias, draft_ids, draft_weights, 4, 3, 128, 128)
     count = _select_compact(target_logits, target_bias, 6, active_experts, coefficients, count, 40, 384, 6, 384)
-    return active_experts, coefficients, count, target_ids, target_weights, draft_ids, draft_weights
+    workspace = pl.create_tensor([1, 16], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="gate_resident_counter_init"):
+        pl.store(pl.tile.full([1, 16], dtype=pl.INT32, value=0), [0, 0], workspace)
+    flat_bias = pl.reshape(target_bias, [6 * 384])
+    resident_count = select_compact_resident(
+        target_logits, flat_bias, resident_experts, resident_coefficients, resident_count, workspace, 40, 384,
+    )
+    return (active_experts, coefficients, count, resident_experts, resident_coefficients, resident_count,
+            target_ids, target_weights, draft_ids, draft_weights)
 
 
 def sqrt_softplus_reference(logits):
@@ -841,6 +860,9 @@ def golden_gate_select(tensors):
             tensors["active_experts"][0, slot] = expert
             tensors["coefficients"][slot, token] = weights[token, route]
     tensors["count"].fill_(len(slots))
+    tensors["resident_experts"].copy_(tensors["active_experts"])
+    tensors["resident_coefficients"].copy_(tensors["coefficients"])
+    tensors["resident_count"].copy_(tensors["count"])
 
 
 if __name__ == "__main__":

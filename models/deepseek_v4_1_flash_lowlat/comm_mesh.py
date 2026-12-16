@@ -323,7 +323,7 @@ def comm_rank(
                 pre, collapsed, squares, active_only=False, collapse=True,
             )
             hc_norm_quant_from_collapsed(
-                collapsed, squares, gamma, T, normalized, payload, scales, inverse, write_bf16=True, emit_hc_inv_rms=True,
+                collapsed, squares, gamma, T, normalized, payload, scales, inverse, normalized, write_bf16=True, emit_hc_inv_rms=True, init_gate_counter=False,
             )
         elif step == 2:
             # Reuse the same counter bank for a draft exchange between two target exchanges.

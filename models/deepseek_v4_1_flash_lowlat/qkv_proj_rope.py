@@ -136,8 +136,8 @@ def attention_norm_quant(
     inv_rms = pl.create_tensor([T_PAD, 1], dtype=pl.FP32)
     if use_collapsed:
         hc_norm_quant_from_collapsed(
-            collapsed, sq_partials, weight, num_tokens, normalized, payload, scales, inv_rms,
-            write_bf16, emit_hc_inv_rms=True,
+            collapsed, sq_partials, weight, num_tokens, normalized, payload, scales, inv_rms, normalized,
+            write_bf16, emit_hc_inv_rms=True, init_gate_counter=False,
         )
     else:
         hc_head_norm(residual, pre, weight, normalized, num_tokens, worker_limit=64)

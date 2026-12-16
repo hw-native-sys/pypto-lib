@@ -43,7 +43,7 @@ from .gate import GATE_N_TILE, GATE_T_TILE, _gate_project, reference_routes, rou
 from .gemm import mx_projection_tile
 from .hc import (
     HC_COL_TILE, HC_PARTIAL_STRIDE, MOE_LINEAR_K_TILE, MOE_LINEAR_T_TILE, hc_linear, hc_moe_norm,
-    hc_norm_quant_from_collapsed, hc_norm_quant_with_gate_counter, hc_sinkhorn,
+    hc_norm_quant_from_collapsed, hc_sinkhorn,
 )
 from .qkv_proj_rope import qkv_quant_into
 from .quant import (
@@ -70,15 +70,19 @@ SHARED_K_TILE = 640
 OUT_TILE = ROUTED_W2_N_TILE
 MIX_HC = FLASH.mix_hc
 CASE_EXPERTS = 8
+FRONTEND_EXPERTS = FLASH.n_routed_experts
+FRONTEND_INTERMEDIATE = FLASH.moe_intermediate_size // 8
+FRONTEND_WIDTH = (FRONTEND_INTERMEDIATE + INTER_TILE - 1) // INTER_TILE * INTER_TILE
+FRONTEND_STEPS = 2
 TOPK = FLASH.num_experts_per_tok
 
 
 @pl.jit.inline(auto_scope=False)
 def _shared_projection(
     x: pl.Tensor, x_scale: pl.Tensor, weight: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], scale: pl.Tensor,
-    col: pl.Scalar[pl.INDEX], output: pl.Tensor, n_tile: pl.constexpr,
+    col: pl.Scalar[pl.INDEX], output: pl.Tensor, n_tile: pl.constexpr, intermediate: pl.constexpr,
 ):
-    if MOE_INTER_LOCAL % n_tile != 0 and col + n_tile > MOE_INTER_LOCAL:
+    if intermediate % n_tile != 0 and col + n_tile > intermediate:
         tail = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, SHARED_K_TILE, 32, banks=1, batched_nz=False, scale_slot=0)
         pl.store(tail, [0, col], output)
     else:
@@ -112,32 +116,53 @@ def _shared_swiglu_tile(
 @pl.jit.inline(auto_scope=False)
 def shared_expert_activations(
     x: pl.Tensor, x_scale: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
-    n_tile: pl.constexpr,
+    payload: pl.Tensor, backing: pl.Tensor, n_tile: pl.constexpr, intermediate: pl.constexpr,
 ):
-    columns = W2_K // INTER_TILE
-    projection_columns = (MOE_INTER_LOCAL + n_tile - 1) // n_tile
+    shared_width = (intermediate + INTER_TILE - 1) // INTER_TILE * INTER_TILE
+    columns = shared_width // INTER_TILE
+    projection_columns = (intermediate + n_tile - 1) // n_tile
     workers = pl.min(pl.system.available_cluster_count(), 2 * projection_columns)
-    shared_g = pl.create_tensor([T_PAD, W2_K], dtype=pl.BF16)
-    shared_u = pl.create_tensor([T_PAD, W2_K], dtype=pl.BF16)
+    shared_g = pl.create_tensor([T_PAD, shared_width], dtype=pl.BF16)
+    shared_u = pl.create_tensor([T_PAD, shared_width], dtype=pl.BF16)
     w1_nz: pl.Tensor[w1.shape, pl.FP8E4M3FN, pl.NZ] = w1[:]
     w3_nz: pl.Tensor[w3.shape, pl.FP8E4M3FN, pl.NZ] = w3[:]
     for worker in pl.spmd(workers, name_hint="shared_w13", sync_start=True, allow_early_resolve=True):
         for job in pl.range(worker, 2 * projection_columns, pl.tile.get_block_num()):
             col = job % projection_columns * n_tile
             if job < projection_columns:
-                _shared_projection(x, x_scale, w1_nz, s1, col, shared_g, n_tile)
+                _shared_projection(x, x_scale, w1_nz, s1, col, shared_g, n_tile, intermediate)
             else:
-                _shared_projection(x, x_scale, w3_nz, s3, col, shared_u, n_tile)
+                _shared_projection(x, x_scale, w3_nz, s3, col, shared_u, n_tile, intermediate)
 
-    payload = pl.create_tensor([T_PAD, W2_K], dtype=pl.FP8E4M3FN)
-    backing = pl.create_tensor([1, T_PAD * (W2_K // 32)], dtype=pl.FP8E8M0)
     for block in pl.spmd(columns, name_hint="shared_swiglu_quant", allow_early_resolve=True):
         col = block * INTER_TILE
-        if MOE_INTER_LOCAL % INTER_TILE != 0 and col + INTER_TILE > MOE_INTER_LOCAL:
+        if intermediate % INTER_TILE != 0 and col + INTER_TILE > intermediate:
             _shared_swiglu_tile(shared_g, shared_u, col, 32, payload, backing)
         else:
             _shared_swiglu_tile(shared_g, shared_u, col, INTER_TILE, payload, backing)
     return payload, backing
+
+
+@pl.jit.inline(auto_scope=False)
+def _resident_moe_frontend(
+    collapsed: pl.Tensor, sq_partials: pl.Tensor, norm: pl.Tensor, tokens: pl.Scalar[pl.INT32],
+    gate_w: pl.Tensor, bias: pl.Tensor,
+    w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
+    normalized: pl.Tensor, payload: pl.Tensor, backing: pl.Tensor, inv_rms: pl.Tensor,
+    active_experts: pl.Tensor, coefficients: pl.Tensor, count: pl.Tensor, gate_counter: pl.Tensor,
+    shared_payload: pl.Tensor, shared_backing: pl.Tensor,
+    experts: pl.constexpr, slots: pl.constexpr, intermediate: pl.constexpr,
+):
+    hc_norm_quant_from_collapsed(
+        collapsed, sq_partials, norm, tokens, normalized, payload, backing, inv_rms, gate_counter,
+        True, True, init_gate_counter=True,
+    )
+    shared_expert_activations(
+        payload, backing, w1, s1, w3, s3, shared_payload, shared_backing, 32, intermediate,
+    )
+    logits = _gate_project(normalized, gate_w, pl.cast(tokens, pl.INDEX), experts, GATE_N_TILE)
+    select_compact_resident(logits, bias, active_experts, coefficients, count, gate_counter, slots, experts)
+    return shared_payload, shared_backing
 
 
 @pl.jit.inline(auto_scope=False)
@@ -164,34 +189,32 @@ def moe_tp(
     x = pl.create_tensor([T_PAD, D], dtype=pl.FP8E4M3FN)
     backing = pl.create_tensor([1, T_PAD * (D // 32)], dtype=pl.FP8E8M0)
     inv_rms = pl.create_tensor([T_PAD, 1], dtype=pl.FP32)
-    gate_counter = pl.create_tensor([1, 16], dtype=pl.INT32)
-    if resident:
-        hc_norm_quant_with_gate_counter(
-            collapsed, sq_partials, norm, tokens, normalized, x, backing, inv_rms,
-            True, True, True, gate_counter,
-        )
-    elif active_only:
-        hc_norm_quant_from_collapsed(
-            collapsed, sq_partials, norm, tokens, normalized, x, backing, inv_rms, write_bf16=True, emit_hc_inv_rms=True,
-        )
-    else:
-        hc_moe_norm(residual, pre_mix, norm, tokens, normalized, inv_rms, active_only=active_only)
-        qkv_quant_into(normalized, tokens, x, backing)
-    if resident:
-        shared_payload, shared_backing = shared_expert_activations(
-            x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32,
-        )
-    else:
-        shared_payload, shared_backing = shared_expert_activations(
-            x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE,
-        )
     active_experts = pl.create_tensor([1, slots], dtype=pl.INT32)
     coefficients = pl.create_tensor([slots, T_PAD], dtype=pl.FP32)
     count = pl.create_tensor([1], dtype=pl.INT32)
+    shared_payload = pl.create_tensor([T_PAD, W2_K], dtype=pl.FP8E4M3FN)
+    shared_backing = pl.create_tensor([1, T_PAD * (W2_K // MX_GROUP)], dtype=pl.FP8E8M0)
     if resident:
-        logits = _gate_project(normalized, gate_w, active, experts, GATE_N_TILE)
-        select_compact_resident(logits, bias, active_experts, coefficients, count, gate_counter, slots, experts)
+        gate_counter = pl.create_tensor([1, 16], dtype=pl.INT32)
+        _resident_moe_frontend(
+            collapsed, sq_partials, norm, tokens, gate_w, bias,
+            shared_w1, shared_s1, shared_w3, shared_s3,
+            normalized, x, backing, inv_rms, active_experts, coefficients, count, gate_counter,
+            shared_payload, shared_backing, experts, slots, MOE_INTER_LOCAL,
+        )
     else:
+        if active_only:
+            hc_norm_quant_from_collapsed(
+                collapsed, sq_partials, norm, tokens, normalized, x, backing, inv_rms, normalized,
+                write_bf16=True, emit_hc_inv_rms=True, init_gate_counter=False,
+            )
+        else:
+            hc_moe_norm(residual, pre_mix, norm, tokens, normalized, inv_rms, active_only=active_only)
+            qkv_quant_into(normalized, tokens, x, backing)
+        shared_expert_activations(
+            x, backing, shared_w1, shared_s1, shared_w3, shared_s3,
+            shared_payload, shared_backing, INTER_TILE, MOE_INTER_LOCAL,
+        )
         route_and_compact(normalized, gate_w, bias, tokens, active_experts, coefficients, count, slots, experts, topk)
     mixes = hc_linear(residual, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE)
     post = pl.create_tensor([T_PAD, HC_MULT], dtype=pl.FP32)
@@ -330,8 +353,78 @@ def moe_rank(
     return route_ids, route_coeff, route_count, tail_scales, next_mix, output, next_collapsed, next_sq
 
 
+@pl.jit
+def resident_frontend_test(
+    frontend_x: pl.Tensor[[FRONTEND_STEPS, T_PAD, D], pl.BF16],
+    frontend_sq: pl.Tensor[[FRONTEND_STEPS, T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], pl.FP32],
+    frontend_gate: pl.Tensor[[FRONTEND_EXPERTS, D], pl.BF16],
+    frontend_bias: pl.Tensor[[FRONTEND_EXPERTS], pl.FP32],
+    frontend_w1: pl.Tensor[[D, FRONTEND_INTERMEDIATE], pl.FP8E4M3FN],
+    frontend_s1: pl.Tensor[[D // MX_GROUP, FRONTEND_INTERMEDIATE], pl.FP8E8M0],
+    frontend_w3: pl.Tensor[[D, FRONTEND_INTERMEDIATE], pl.FP8E4M3FN],
+    frontend_s3: pl.Tensor[[D // MX_GROUP, FRONTEND_INTERMEDIATE], pl.FP8E8M0],
+    norm: pl.Tensor[[D], pl.BF16],
+    frontend_ids: pl.Out[pl.Tensor[[FRONTEND_STEPS, 1, 40], pl.INT32]],
+    frontend_coeff: pl.Out[pl.Tensor[[FRONTEND_STEPS, 40, T_PAD], pl.FP32]],
+    frontend_count: pl.Out[pl.Tensor[[FRONTEND_STEPS, 1], pl.INT32]],
+    frontend_credits: pl.Out[pl.Tensor[[FRONTEND_STEPS, 1], pl.INT32]],
+    frontend_shared: pl.Out[pl.Tensor[[FRONTEND_STEPS, T_PAD, FRONTEND_WIDTH], pl.FP8E4M3FN]],
+    frontend_scales: pl.Out[pl.Tensor[[FRONTEND_STEPS, 1, T_PAD * (FRONTEND_WIDTH // MX_GROUP)], pl.FP8E8M0]],
+):
+    gate_counter = pl.create_tensor([1, 16], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="poison_gate_counter"):
+        pl.store(pl.tile.full([1, 16], dtype=pl.INT32, value=23), [0, 0], gate_counter)
+
+    for step in pl.unroll(FRONTEND_STEPS):
+        normalized = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        x = pl.create_tensor([T_PAD, D], dtype=pl.FP8E4M3FN)
+        backing = pl.create_tensor([1, T_PAD * (D // MX_GROUP)], dtype=pl.FP8E8M0)
+        inv_rms = pl.create_tensor([T_PAD, 1], dtype=pl.FP32)
+        shared = pl.create_tensor([T_PAD, FRONTEND_WIDTH], dtype=pl.FP8E4M3FN)
+        scales = pl.create_tensor([1, T_PAD * (FRONTEND_WIDTH // MX_GROUP)], dtype=pl.FP8E8M0)
+        _resident_moe_frontend(
+            frontend_x[step], frontend_sq[step], norm, pl.cast(GATE_T_TILE, pl.INT32),
+            frontend_gate, frontend_bias, frontend_w1, frontend_s1, frontend_w3, frontend_s3,
+            normalized, x, backing, inv_rms, frontend_ids[step], frontend_coeff[step], frontend_count[step],
+            gate_counter, shared, scales, FRONTEND_EXPERTS, 40, FRONTEND_INTERMEDIATE,
+        )
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_resident_frontend"):
+            frontend_shared[step, :, :] = shared[:, :]
+            frontend_scales[step, :, :] = scales[:, :]
+            pl.write(frontend_credits, [step, 0], pl.read(gate_counter, [0, 0]))
+    return frontend_ids, frontend_coeff, frontend_count, frontend_credits, frontend_shared, frontend_scales
+
+
+@pl.jit.host
+def resident_frontend_validation(
+    frontend_x: pl.Tensor[[FRONTEND_STEPS, T_PAD, D], pl.BF16],
+    frontend_sq: pl.Tensor[[FRONTEND_STEPS, T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], pl.FP32],
+    frontend_gate: pl.Tensor[[FRONTEND_EXPERTS, D], pl.BF16],
+    frontend_bias: pl.Tensor[[FRONTEND_EXPERTS], pl.FP32],
+    frontend_w1: pl.Tensor[[D, FRONTEND_INTERMEDIATE], pl.FP8E4M3FN],
+    frontend_s1: pl.Tensor[[D // MX_GROUP, FRONTEND_INTERMEDIATE], pl.FP8E8M0],
+    frontend_w3: pl.Tensor[[D, FRONTEND_INTERMEDIATE], pl.FP8E4M3FN],
+    frontend_s3: pl.Tensor[[D // MX_GROUP, FRONTEND_INTERMEDIATE], pl.FP8E8M0],
+    norm: pl.Tensor[[D], pl.BF16],
+    frontend_ids: pl.Out[pl.Tensor[[TP_SIZE, FRONTEND_STEPS, 1, 40], pl.INT32]],
+    frontend_coeff: pl.Out[pl.Tensor[[TP_SIZE, FRONTEND_STEPS, 40, T_PAD], pl.FP32]],
+    frontend_count: pl.Out[pl.Tensor[[TP_SIZE, FRONTEND_STEPS, 1], pl.INT32]],
+    frontend_credits: pl.Out[pl.Tensor[[TP_SIZE, FRONTEND_STEPS, 1], pl.INT32]],
+    frontend_shared: pl.Out[pl.Tensor[[TP_SIZE, FRONTEND_STEPS, T_PAD, FRONTEND_WIDTH], pl.FP8E4M3FN]],
+    frontend_scales: pl.Out[pl.Tensor[[TP_SIZE, FRONTEND_STEPS, 1, T_PAD * (FRONTEND_WIDTH // MX_GROUP)], pl.FP8E8M0]],
+):
+    for rank in pl.range(TP_SIZE):
+        resident_frontend_test(
+            frontend_x, frontend_sq, frontend_gate, frontend_bias,
+            frontend_w1, frontend_s1, frontend_w3, frontend_s3, norm,
+            frontend_ids[rank], frontend_coeff[rank], frontend_count[rank], frontend_credits[rank],
+            frontend_shared[rank], frontend_scales[rank], device=rank,
+        )
+
+
 @pl.jit.host
 def moe_test(
+
     residual: pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32],
     mix: pl.Tensor[[T_PAD, HC_MULT], pl.FP32],
     function: pl.Tensor[[MIX_HC, HC_MULT * D], pl.FP32],
@@ -374,6 +467,29 @@ def moe_test(
             route_count[rank], tail_scales[rank],
             next_mix[rank], output[rank], next_collapsed[rank], next_sq[rank], rank, device=rank,
         )
+
+
+def golden_resident_frontend(tensors):
+    from .hc import golden_hc_norm
+
+    w1 = _scaled_weight(unpack_fp8_nz(tensors["frontend_w1"]), unpack_mx_b_scale(tensors["frontend_s1"]))
+    w3 = _scaled_weight(unpack_fp8_nz(tensors["frontend_w3"]), unpack_mx_b_scale(tensors["frontend_s3"]))
+    tensors["frontend_ids"].fill_(-1)
+    tensors["frontend_coeff"].zero_()
+    tensors["frontend_credits"].fill_(GATE_T_TILE - 1)
+    for step in range(FRONTEND_STEPS):
+        x = golden_hc_norm(tensors["frontend_x"][step, :GATE_T_TILE], tensors["norm"])
+        ids, weights = golden_routes(x, tensors["frontend_gate"], tensors["frontend_bias"], TOPK)
+        active = list(dict.fromkeys(ids.flatten().tolist()))
+        tensors["frontend_ids"][:, step, 0, :len(active)] = torch.tensor(active)
+        tensors["frontend_count"][:, step].fill_(len(active))
+        for slot, expert in enumerate(active):
+            rows, routes = (ids == expert).nonzero(as_tuple=True)
+            tensors["frontend_coeff"][:, step, slot, rows] = weights[rows, routes]
+        h = golden_swiglu(F.pad(x, (0, 0, 0, T_PAD - GATE_T_TILE)), w1, w3, FRONTEND_WIDTH)
+        activation, _ = _quantize_mxfp8_activation(h, scale_alg=0)
+        tensors["frontend_shared"][:, step].view(torch.uint8).copy_(activation.reshape_as(h).view(torch.uint8))
+        tensors["frontend_scales"][:, step, 0].view(torch.uint8).copy_(golden_mx_a_codes(h))
 
 
 def golden_moe(tensors):
@@ -444,6 +560,40 @@ def compare_decode_collapse(actual, expected, *, actual_outputs, inputs, **kwarg
     return compare(actual, collapsed.expand_as(expected), actual_outputs=actual_outputs, inputs=inputs, **kwargs)
 
 
+def resident_frontend_inputs():
+    from .quant import pack_fp8_nz, pack_mx_b_scale
+
+    signs = torch.where(torch.arange(GATE_T_TILE) % 2 == 0, 1.0, -1.0)
+    collapsed = torch.zeros(FRONTEND_STEPS, T_PAD, D, dtype=torch.bfloat16)
+    collapsed[0, :GATE_T_TILE] = signs[:, None]
+    collapsed[1, :GATE_T_TILE] = -signs[:, None]
+    squares = torch.zeros(FRONTEND_STEPS, T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE)
+    squares[:, :GATE_T_TILE, :, 0] = HC_COL_TILE
+    gate = torch.zeros(FRONTEND_EXPERTS, D, dtype=torch.bfloat16)
+    gate[:, 0] = torch.linspace(-0.75, 0.75, FRONTEND_EXPERTS)
+    bias = torch.linspace(-0.02, 0.02, FRONTEND_EXPERTS)
+    scales = torch.full((D // MX_GROUP, FRONTEND_INTERMEDIATE), 127, dtype=torch.uint8)
+    packed_scales = pack_mx_b_scale(scales).view(torch.float8_e8m0fnu)
+    w1 = torch.zeros(D, FRONTEND_INTERMEDIATE)
+    w3 = torch.zeros_like(w1)
+    columns = torch.arange(FRONTEND_INTERMEDIATE) % 4
+    w1[0, :] = (columns + 1) * 0.25
+    w3[0, :] = (columns + 2) * 0.25
+    return dict(
+        frontend_x=collapsed, frontend_sq=squares, frontend_gate=gate, frontend_bias=bias,
+        frontend_w1=pack_fp8_nz(w1.to(torch.float8_e4m3fn)), frontend_s1=packed_scales,
+        frontend_w3=pack_fp8_nz(w3.to(torch.float8_e4m3fn)), frontend_s3=packed_scales,
+    )
+
+
+def build_resident_frontend_specs():
+    from .validation import operator_specs
+
+    initial = resident_frontend_inputs()
+    initial["norm"] = 1.0
+    return operator_specs(resident_frontend_validation, initial)
+
+
 def build_tensor_specs():
     from functools import cache
 
@@ -493,6 +643,11 @@ def validate():
     run_operator(moe_test, build_tensor_specs, golden_moe, rtol=0.015, atol=0.015,
                  compare_fn={"output": ratio_allclose(atol=0.015, rtol=0.015, max_error_ratio=1e-4),
                              "tail_scales": exact_fp8_bytes, "next_collapsed": compare_decode_collapse})
+    run_operator(
+        resident_frontend_validation, build_resident_frontend_specs, golden_resident_frontend,
+        rtol=0.015, atol=0.015,
+        compare_fn={"frontend_scales": exact_fp8_bytes, "frontend_shared": exact_fp8_bytes},
+    )
 
 
 if __name__ == "__main__":

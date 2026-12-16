@@ -633,20 +633,8 @@ def hc_post_tile_collapse(
 def hc_norm_quant_from_collapsed(
     collapsed: pl.Tensor, sq_partials: pl.Tensor, norm_weight: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
     x_norm: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, hc_inv_rms: pl.Tensor,
-    write_bf16: pl.constexpr, emit_hc_inv_rms: pl.constexpr,
-):
-    return hc_norm_quant_with_gate_counter(
-        collapsed, sq_partials, norm_weight, num_tokens, x_norm, payload, scales, hc_inv_rms,
-        write_bf16, emit_hc_inv_rms, False, x_norm,
-    )
-
-
-@pl.jit.inline(auto_scope=False)
-def hc_norm_quant_with_gate_counter(
-    collapsed: pl.Tensor, sq_partials: pl.Tensor, norm_weight: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
-    x_norm: pl.Tensor, payload: pl.Tensor, scales: pl.Tensor, hc_inv_rms: pl.Tensor,
-    write_bf16: pl.constexpr, emit_hc_inv_rms: pl.constexpr,
-    init_gate_counter: pl.constexpr, gate_counter: pl.Tensor,
+    gate_counter: pl.Tensor, write_bf16: pl.constexpr, emit_hc_inv_rms: pl.constexpr,
+    init_gate_counter: pl.constexpr,
 ):
     strips = D // HC_COL_TILE
     partial_rows = pl.reshape(sq_partials, [T_PAD, HC_PARTIAL_ROW])
