@@ -1798,8 +1798,9 @@ __simd_vf__ inline void vf_score_and_select(
         }
         asc_mem_bar(VST_VLD);
 
-        const bool has_row_bias = bias_is_2d ? (row_idx < valid_bias_rows) : (valid_bias_rows > 0);
-        const auto* row_bias = bias + (bias_is_2d ? row_idx * stride : 0);
+        const uint32_t bias_row = bias_is_2d ? row_idx : 0u;
+        const bool has_row_bias = bias_row < valid_bias_rows;
+        const auto* row_bias = bias + bias_row * stride;
         vector_int32_t selected = select_topk_inreg(row_scores, row_bias, has_row_bias, shape_n, num_topk);
 
         vector_float weights, denominator;
