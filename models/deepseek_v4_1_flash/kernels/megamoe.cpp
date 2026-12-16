@@ -2020,7 +2020,6 @@ constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kL1AEmpty{0}, kSFEmpty{kNumL1AStages};
 static_assert(kNumL1AStages + kNumSFStages <= 8);
 constexpr IntraBlockEvent<0> kL1BFull{0}, kL1BEmpty{0};
 
-constexpr uint32_t kNumFP4Stages = 4;
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kFP4Full{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kFP4Empty{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kNZFull{0};
@@ -2563,11 +2562,19 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
     using ConfigT = layout::Config<kNumTopk>;
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
 
+    // Streaming Prefill overlaps FP4 expansion with the previous NZ tile's UB-to-L1 copy.
+#if defined(MOE_PREFILL)
+    constexpr uint32_t kNumFP4Stages = kLowLatency ? 4 : 2;
+    constexpr uint32_t kNumNZStages = 2;
+#else
+    constexpr uint32_t kNumFP4Stages = 4;
+    constexpr uint32_t kNumNZStages = kLowLatency ? 2 : 1;
+#endif
     constexpr ub_ptr<uint8_t> ub_fp4(1, L0BSizeBytes / 2);
     constexpr ub_ptr<uint8_t> ub_nz(1, L0BSizeBytes, ub_fp4.offset(kNumFP4Stages));
-    constexpr uint32_t kNumNZStages = kLowLatency ? 2 : 1;
-    constexpr auto ub_reduce_inputs = make_reduce_buffer<kNumTopk>(ub_nz.offset(1));
-    static_assert(ub_nz.offset(kNumNZStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0, "AIV0 UB overflow");
+    constexpr auto ub_reduce_inputs = make_reduce_buffer<kNumTopk>(ub_nz.offset(kNumNZStages));
+    static_assert(ub_nz.offset(kNumNZStages) <= UBSizeBytes && (kLowLatency || ub_reduce_inputs.shape_n > 0),
+                  "AIV0 UB overflow");
 
     notify<PIPE_V, PIPE_MTE2, kNumFP4Stages>(kFP4Empty);
     notify<PIPE_MTE3, PIPE_V, kNumNZStages>(kNZEmpty);
@@ -2635,9 +2642,16 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
             fp4_stage_idx = (fp4_stage_idx + 1) % kNumFP4Stages;
             nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
             l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
-            if constexpr (not kLowLatency)
+            if constexpr (not kLowLatency) {
+#if defined(MOE_PREFILL)
+                // Poll once per routed output tile to keep readiness reads off the K-panel stream.
+                // The final combine_reduce drains any rows still waiting for a peer.
+                if (k_idx + BLOCK_K < num_k)
+                    continue;
+#endif
                 advance_combine_reduce<kNumTopk, kLowLatency, kFullTopology>(
                     kWorkspace, buffer, output, num_tokens, reduce, ub_reduce_inputs, topology, hc_args, dummy_parity, 1);
+            }
         }
     }
 
@@ -3462,6 +3476,7 @@ __aicore__ __attribute__((always_inline)) inline void mega_moe_device(
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
 #ifdef __DAV_VEC__
+#if !defined(MOE_SKIP_OUTPUT_TAIL_ZERO)
         if (input_prepared && num_tokens < kConfig.num_max_tokens_per_rank) {
             const uint32_t first_tail = num_tokens + core_idx;
             if (first_tail < kConfig.num_max_tokens_per_rank) {
@@ -3478,6 +3493,7 @@ __aicore__ __attribute__((always_inline)) inline void mega_moe_device(
                 asc_sync_pipe(PIPE_ALL);
             }
         }
+#endif
 #else
         (void)input_prepared;
 #endif
@@ -3702,9 +3718,11 @@ __aicore__ __attribute__((always_inline)) inline void publish(
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
 
+#if !defined(MOE_SKIP_OUTPUT_TAIL_ZERO)
     zero_output_tail(workspace.config.num_max_tokens_per_rank, output, active, aiv_idx, workers);
     pipe_barrier(PIPE_ALL);
     dsb(DSB_DDR);
+#endif
 #else
     (void)workspace;
     (void)buffer;

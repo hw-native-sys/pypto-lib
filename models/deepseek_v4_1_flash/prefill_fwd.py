@@ -29,7 +29,7 @@ _shape_parser.add_argument("--weight-bank-size", type=int, choices=(1, C.FLASH.n
 _shape_parser.add_argument("--ep", type=int, default=2, choices=[2, 4, 8])
 _shape_parser.add_argument("--capacity", type=int, default=128)
 _shape_parser.add_argument("--max-requests", type=int, default=16)
-_shape_parser.add_argument("--moe-tokens", type=int, default=1024)
+_shape_parser.add_argument("--moe-tokens", type=int, default=None)
 _shape_parser.add_argument("--dp", type=int)
 _shape_options = _shape_parser.parse_known_args()[0]
 C.EP_SIZE = _shape_options.ep
@@ -49,7 +49,10 @@ if C.EP_SIZE % C.LM_HEAD_TP_SIZE:
     _shape_parser.error("EP must be divisible by LM head TP")
 if not 16 <= CAPACITY <= C.PREFILL_MAX_TOKENS or CAPACITY % 16:
     _shape_parser.error(f"--capacity must be between 16 and {C.PREFILL_MAX_TOKENS} and a multiple of 16")
-C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, _shape_options.moe_tokens))
+# Cap each slab after CP partitioning and pad short local chunks to 16 rows.
+_default_moe_tokens = 4096 if C.EP_SIZE == 8 else 1024
+_moe_tokens = _default_moe_tokens if _shape_options.moe_tokens is None else _shape_options.moe_tokens
+C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, _moe_tokens))
 
 from utils import make_prefill_plan, prefill_store_tail
 from config import (
@@ -77,7 +80,8 @@ from lm_head import clear_lm_head_signals, lm_head
 from gate import gather_routing_bias
 from sample import SAMPLING_EPS, sample
 from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
-from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS, prefill_megamoe_slabs
+from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS
+from prefill_moe import local_active_rows, prefill_megamoe_slabs, replay_moe_rows
 from compressor import STATE_WIDTH
 from prefill_c1a_full import (
     prefill_publish_decoder,
@@ -641,7 +645,7 @@ def prefill_fwd(
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    counts: pl.Tensor[[2], pl.INT32],
+    counts: pl.Tensor[[RANKS, 2], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -704,8 +708,8 @@ def prefill_fwd(
 
     rope_cos = pl.create_tensor([3, CAPACITY, 32], dtype=pl.FP32)
     rope_sin = pl.create_tensor([3, CAPACITY, 32], dtype=pl.FP32)
-    encoder_count = pl.read(counts, [0])
-    decoder_count = pl.read(counts, [1])
+    encoder_count = pl.read(counts, [rank, 0])
+    decoder_count = pl.read(counts, [rank, 1])
     materialize_rope_rows(
         freqs_cos[0], freqs_sin[0], position_ids[0], encoder_count, rope_cos[0], rope_sin[0], False,
         worker_limit=32,
@@ -831,19 +835,18 @@ def prefill_fwd(
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 1) + CAPACITY + pl.tensor.dim(main_slots, 2), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([LOCAL_CAPACITY, 640], dtype=pl.INT32)
     cp_rank = rank % CP_SIZE
-    enc_cp_chunk = (encoder_count + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
-    enc_cp_head = pl.max(0, pl.min(enc_cp_chunk, encoder_count - cp_rank * enc_cp_chunk))
-    enc_cp_tail = pl.max(0, pl.min(enc_cp_chunk, encoder_count - (2 * CP_SIZE - 1 - cp_rank) * enc_cp_chunk))
-    local_encoder_active = pl.cast(enc_cp_head + enc_cp_tail, pl.INT32)
+    local_encoder_active = local_active_rows(encoder_count, cp_rank)
+    local_decoder_active = local_active_rows(decoder_count, cp_rank)
+    replay_rows_ep = replay_moe_rows(counts, rank_local=False)
     for layer in pl.range(N_LAYERS):
         stage = layer // 20
         active = encoder_count
+        local_active = local_encoder_active
+        moe_rows = pl.cast(LOCAL_CAPACITY, pl.INT32)
         if stage == 1:
             active = decoder_count
-        cp_chunk = (active + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
-        cp_head = pl.max(0, pl.min(cp_chunk, active - cp_rank * cp_chunk))
-        cp_tail = pl.max(0, pl.min(cp_chunk, active - (2 * CP_SIZE - 1 - cp_rank) * cp_chunk))
-        local_active = pl.cast(cp_head + cp_tail, pl.INT32)
+            local_active = local_decoder_active
+            moe_rows = replay_rows_ep
         kv_source = pl.min(pl.max((layer - 2) // 6, 0), 2)
         if layer >= 20:
             kv_source = 3
@@ -1098,9 +1101,9 @@ def prefill_fwd(
             layer_routed_w3, layer_routed_w3_scale,
             layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
             layer_shared_w3, layer_shared_w3_scale,
-            moe_output, moe_workspace, local_active, moe_ready,
+            moe_output, moe_workspace, local_active, moe_rows, moe_ready,
             payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
-            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_mhc_only=True,
+            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_prefix_only=True,
         )
 
     if decoder_count < CAPACITY:
@@ -1125,8 +1128,10 @@ def prefill_fwd(
     else:
         source_hidden = pl.reshape(final_local, [CAPACITY, HC_DIM])
         output_hidden = pl.reshape(x_hc_out, [CAPACITY, HC_DIM])
-        gather_rows(source_hidden, identity_rows, output_hidden, moe_ready, column_tile=D, refresh_row_ids=False, dtype=pl.BF16)
-        gather_rows(final_local_pre, identity_rows, pre_mix_out, moe_ready, column_tile=16, refresh_row_ids=False, dtype=pl.FP32)
+        # Decoder restore IDs are the identity on live rows and -1 on skipped MoE rows.
+        decoder_rows = restore_indices[1]
+        gather_rows(source_hidden, decoder_rows, output_hidden, moe_ready, column_tile=D, refresh_row_ids=False, dtype=pl.BF16)
+        gather_rows(final_local_pre, decoder_rows, pre_mix_out, moe_ready, column_tile=16, refresh_row_ids=False, dtype=pl.FP32)
     if CP_SIZE > 1:
         retire_prefill_signals(
             x_hc_out, attention_arrived,
@@ -1213,7 +1218,7 @@ def l2_prefill_fwd(
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    counts: pl.Tensor[[2], pl.INT32],
+    counts: pl.Tensor[[RANKS, 2], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1396,6 +1401,7 @@ def l3_prefill_fwd(
 
     Pass encoder then decoder metadata with absolute positions and source-local cache slots.
     For full replay, use identical encoder and decoder counts and identity replay rows padded with -1.
+    x_hc_out and pre_mix_out follow decoder order and are zero beyond counts[rank, 1].
     Supply base then compressed RoPE tables covering the retained history. Logit rows index decoder replay.
     Keep cache pages and request slots until completion. Restore or reset cache state before retrying.
     """
@@ -1454,7 +1460,7 @@ def l3_prefill_fwd(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
-            counts[rank], replay_rows[rank],
+            counts, replay_rows[rank],
             position_ids[rank], freqs_cos[rank], freqs_sin[rank],
             window_slots[rank], history_slots[rank], main_slots[rank], main_map[rank], window_indices[rank],
             c2a_compressed_slots[rank], c1a_compressed_slots[rank],
@@ -1530,7 +1536,7 @@ def l2_prefill_fwd_dspark(
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    counts: pl.Tensor[[2], pl.INT32],
+    counts: pl.Tensor[[RANKS, 2], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
     position_ids: pl.Tensor[[2, CAPACITY], pl.INT32],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, 32], pl.FP32],
@@ -1743,6 +1749,7 @@ def l3_prefill_fwd_dspark(
 
     Pass encoder then decoder metadata with absolute positions and source-local cache slots.
     For full replay, use identical encoder and decoder counts and identity replay rows padded with -1.
+    x_hc_out and pre_mix_out follow decoder order and are zero beyond counts[rank, 1].
     Supply base then compressed RoPE tables covering the retained history. Logit rows index decoder replay.
     Provide DSpark context slots and RoPE rows aligned to the decoder replay.
     Keep cache pages and request slots until completion. Restore or reset cache state before retrying.
@@ -1803,7 +1810,7 @@ def l3_prefill_fwd_dspark(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
-            counts[rank], replay_rows[rank],
+            counts, replay_rows[rank],
             position_ids[rank], freqs_cos[rank], freqs_sin[rank],
             window_slots[rank], history_slots[rank], main_slots[rank], main_map[rank], window_indices[rank],
             c2a_compressed_slots[rank], c1a_compressed_slots[rank],
@@ -2092,6 +2099,33 @@ def _smoke_wkv():
     return pack_fp8_nz(weights).unsqueeze(0).expand(RANKS, -1, -1, -1).contiguous()
 
 
+def _pack_replay_fixture(values, lengths, replay_lens):
+    """Pack each request's decoder suffix, keeping the encoder's long-range KV plan."""
+    if len(replay_lens) != len(lengths) or any(not 0 <= n <= size for n, size in zip(replay_lens, lengths)):
+        raise ValueError("each replay length must fit the corresponding encoder request")
+    ends = values["query_start_loc"][0, 1:len(lengths) + 1].tolist()
+    rows = torch.cat([torch.arange(end - n, end) for end, n in zip(ends, replay_lens)])
+    count = rows.numel()
+    values["counts"][1] = count
+    values["replay_rows"].fill_(-1)[:count] = rows
+    offsets = values["query_start_loc"][1]
+    offsets[1:].fill_(count)
+    offsets[1:len(lengths) + 1] = torch.tensor(replay_lens).cumsum(0)
+    for req, n in enumerate(replay_lens):
+        values["logit_rows"][req] = offsets[req + 1] - 1 if n else -1
+    for name in ("position_ids", "token_to_req_indices", "window_slots"):
+        values[name][1].fill_(-1)[:count] = values[name][0, rows]
+
+    # SWA starts at the replay boundary. Remap retained keys to compact workspace rows.
+    history = values["history_slots"][1]
+    history.fill_(-1)
+    base = history.numel()
+    remap = torch.full((base + CAPACITY + 1,), -1, dtype=torch.int32)
+    remap[base + rows] = base + torch.arange(count, dtype=torch.int32)
+    indices = values["window_indices"]
+    indices[1].fill_(-1)[:count] = remap[indices[0, rows].long()]
+
+
 def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_len: int | None = None):
     """Build independent per-DP batches for target or DSpark prefill.
 
@@ -2141,6 +2175,12 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
     if getattr(workload, "query_lens", None) is None:
         workload.dp_tokens = [CAPACITY, CAPACITY // 2, *([0] * max(0, DP_SIZE - 2))][:DP_SIZE]
     lengths, starts = prefill_batch_layout(workload)
+    replay_lens = getattr(args, "replay_lens", None)
+    if replay_lens is not None:
+        if len(replay_lens) == 1:
+            replay_lens = replay_lens * DP_SIZE
+        if len(replay_lens) != DP_SIZE:
+            raise ValueError("replay-lens must provide one list per DP group or one list to broadcast")
     request_capacity = max(map(len, lengths))
     outputs["sampled_ids"] = ([RANKS, request_capacity, 8], torch.int32)
     if max_seq_len is None:
@@ -2168,6 +2208,8 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
             embedding_weight, token_ids, CAPACITY, query_lens=group, start_pos=prefixes,
             request_capacity=request_capacity, max_seq_len=max_seq_len, cache_state=previous,
         )
+        if replay_lens is not None:
+            _pack_replay_fixture(values, group, replay_lens[dp_rank])
         values["engram_ids"][:2 * N_HASH_COLS, 0] = 0
         values["sampling_temperatures"][0] = 0.7 if dp_rank % 2 == 0 else SAMPLING_EPS
         values["sampling_seeds"] = torch.arange(request_capacity, dtype=torch.int64)
@@ -2381,6 +2423,7 @@ def validate_prefill_caches(
 
 if __name__ == "__main__":
     from golden import run
+    from golden.runner import _bench_enabled
     from utils import parse_prefill_groups
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -2395,6 +2438,7 @@ if __name__ == "__main__":
     parser.add_argument("--weight-bank-size", type=int, choices=(1, N_LAYERS), default=WEIGHT_BANK_SIZE, help=bank_help)
     parser.add_argument("--requests", type=int, default=1)
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths per DP, e.g. '17,15;32'")
+    parser.add_argument("--replay-lens", type=parse_prefill_groups, help="decoder suffix lengths per DP, e.g. '128;0'")
     parser.add_argument("--start-pos", type=parse_prefill_groups, help="request prefix lengths per DP")
     parser.add_argument("--capacity", type=int, default=CAPACITY)
     parser.add_argument("--max-requests", type=int, default=PREFILL_REQUEST_CAPACITY)
@@ -2423,6 +2467,10 @@ if __name__ == "__main__":
     max_seq_len = args.max_seq_len
     if max_seq_len is None and args.start_pos is not None:
         max_seq_len = CAPACITY + max(map(max, args.start_pos))
+    if (DP_SIZE == 2 and args.requests == 1 and args.query_lens is None and args.start_pos is None
+            and args.replay_lens is None and not (args.compile_only or args.runtime_dir or _bench_enabled())):
+        # Exercise both a full request and a bounded suffix in the default forward check.
+        args.replay_lens = [[CAPACITY], [CAPACITY // 4]]
     specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)
     config = dict(
         backend_type=args.backend_type, execution_mode=args.execution_mode,
@@ -2471,6 +2519,9 @@ if __name__ == "__main__":
             expected_hc = expected_tap[rank, :count, None, :].expand_as(final_hc)
             if not torch.equal(final_hc, expected_hc):
                 raise AssertionError(f"rank {rank} final HC post differs from the embedding reference")
+            for name in ("x_hc_out", "pre_mix_out"):
+                if torch.count_nonzero(result.tensors[name][rank, count:]):
+                    raise AssertionError(f"rank {rank} {name} has nonzero padding after {count} decoder rows")
             for req_idx, row_id in enumerate(logit_row_ids[rank].tolist()):
                 if row_id < 0:
                     continue
@@ -2488,7 +2539,7 @@ if __name__ == "__main__":
                         f"(expected={expected_logit:.4f}, max_err={max_err:.4f})"
                     )
                 checked_logits += 1
-        if checked_logits == 0:
+        if checked_logits == 0 and any(active_rows):
             raise AssertionError("expected at least one active prefill logit row to verify")
         for tap, layer in enumerate(DSPARK_TARGET_LAYER_IDS):
             tap_rows = target_hidden[:, :, tap * D : (tap + 1) * D]
