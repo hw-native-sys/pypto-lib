@@ -369,6 +369,10 @@ with `--model Qwen3.8-27B` or use `--model both` to include Qwen3.5-0.8B.
 python -m models.qwen3_8_27b.bench_gdn --model Qwen3.8-27B -d "$TASK_DEVICE" --seq-len 4096,8192
 ```
 
+Use `-p a5` to select A5 instead of the default A2/A3 backend.
+With `--model Qwen3.8-27B`, you can also time individual block kernels
+with `--stages quant_x,in_proj_qkv,in_proj_z,in_proj_ab,short_conv,qk_norm_gate,gated_rmsnorm,out_proj`.
+
 From the repository root, run `make bench-27b`
 for this model or use `bench-both` for both. See the linked benchmark
 guide for Makefile options.

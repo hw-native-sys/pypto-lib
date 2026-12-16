@@ -6,14 +6,17 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Benchmark single-sequence GDN prefill stages for Qwen3.5-0.8B and Qwen3.8-27B on Ascend A2/A3."""
+"""Benchmark single-sequence GDN prefill stages for Qwen3.5-0.8B and Qwen3.8-27B on Ascend A2/A3 or A5."""
 
 import argparse
+import importlib
 import json
 import os
 import statistics
 import sys
 import time
+from dataclasses import replace
+from math import gcd
 from pathlib import Path
 
 if __package__ in (None, ""):
@@ -22,6 +25,7 @@ if __package__ in (None, ""):
 import torch
 
 from golden import TensorSpec, run
+from golden.runner import _aicore_wall_us
 from models.qwen3_8_27b.config import QWEN3_5_0_8B, QWEN3_8_27B
 from models.qwen3_8_27b import chunk_cumsum, chunk_h, chunk_o_pipe, gdn_block, scaled_dot_kkt, solve_tril, wy_fast
 from models.qwen3_8_27b import delta_rule_reference as delta
@@ -30,6 +34,35 @@ from models.qwen3_8_27b.reference import flat_state, make_inputs, to_hT
 MODELS = {model.name: model for model in (QWEN3_5_0_8B, QWEN3_8_27B)}
 CHUNK = chunk_cumsum.CHUNK_TILE
 STAGES = ("chunk_cumsum", "scaled_dot_kkt", "solve_tril", "wy_fast", "chunk_h", "chunk_o")
+BLOCK_KERNELS = ("quant_x", "in_proj_qkv", "in_proj_z", "in_proj_ab", "short_conv",
+                 "qk_norm_gate", "gated_rmsnorm", "out_proj")
+
+
+def _block_case(stage, t, data_mode):
+    """Build a standalone 27B kernel using its operator's tensor specs."""
+    module = importlib.import_module(f"models.qwen3_8_27b.{stage}")
+    if stage == "gated_rmsnorm":
+        fn = module.gdn_gated_rmsnorm_bf16_test
+        specs = module.build_tensor_specs(t=t, quant=False)
+    else:
+        if stage in ("in_proj_qkv", "in_proj_z"):
+            fn = module.build_kernel(t=t, m_group=gcd(t // module.M_TILE, module.M_GROUP))
+        elif stage in ("quant_x", "in_proj_ab", "qk_norm_gate"):
+            fn = module.build_kernel()
+        else:
+            fn = module.build_kernel(t=t)
+        specs = module.build_tensor_specs(t=t)
+
+    def random_input(spec):
+        if spec.dtype.is_floating_point:
+            return torch.randn(spec.shape, dtype=spec.dtype) * 0.1
+        return torch.zeros(spec.shape, dtype=spec.dtype)
+
+    if data_mode == "random":
+        for index, spec in enumerate(specs):
+            if isinstance(spec, TensorSpec) and spec.init_value is not None and spec.name != "row_base":
+                specs[index] = replace(spec, init_value=lambda source=spec: random_input(source))
+    return fn, specs
 
 
 def _reference_inputs(t, stages, model):
@@ -125,6 +158,8 @@ def _bench_case(stage, t, data, args, model):
         fn = gdn_block.build_packed_kernel(t, rows=1, config=model)
         specs = gdn_block.build_packed_tensor_specs(t=t, starts=(0,), state_rows=(0,), pool_rows=1, config=model)
         config = gdn_block.run_config(args.backend, args.sim, args.device, t=t)
+    elif stage in BLOCK_KERNELS:
+        fn, specs = _block_case(stage, t, args.data)
     else:
         fn, specs = _stage_case(stage, t, data, model)
         if stage == "chunk_o":
@@ -138,8 +173,15 @@ def _bench_case(stage, t, data, args, model):
     record = dict(model=model.name, stage=stage, t=t, data=data_mode, ok=result.passed,
                   compile_and_run_s=round(time.monotonic() - started, 2))
     samples = []
-    if result.bench is not None:
-        samples = [sample for sample in result.bench.per_round("effective") if sample > 0]
+    stats = result.bench
+    record["metric"] = "effective_us"
+    if stats is not None and not args.sim:
+        samples = [sample for sample in stats.per_round("effective") if sample > 0]
+        if not samples and args.backend == "a5":
+            record["metric"] = "aicore_wall_us"
+            wall = [_aicore_wall_us(inv) for inv in stats.invocations]
+            if len(wall) == stats.rounds and all(value and value > 0 for value in wall):
+                samples = wall
     if samples:
         record.update(samples=len(samples), median_us=round(statistics.median(samples), 1),
                       mean_us=round(statistics.fmean(samples), 1), min_us=round(min(samples), 1),
@@ -148,7 +190,7 @@ def _bench_case(stage, t, data, args, model):
         record["error"] = str(result.error)
         print(f"[bench] {stage} T={t} failed: {result.error}", flush=True)
     elif not args.sim and not samples:
-        print(f"[bench] {stage} T={t} has no Effective device samples", flush=True)
+        print(f"[bench] {stage} T={t} has no device samples", flush=True)
     return record
 
 
@@ -156,16 +198,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", choices=(*MODELS, "both"), default=QWEN3_5_0_8B.name,
                         help="model to benchmark (default: %(default)s)")
-    parser.add_argument("-p", "--backend", choices=["a2a3"], default="a2a3")
+    parser.add_argument("-p", "--backend", choices=["a2a3", "a5"], default="a2a3")
     parser.add_argument("--sim", action="store_true", help="run on the simulator without device timing")
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--seq-len", default="8192", help=f"comma-separated positive multiples of {CHUNK}")
-    available = (*STAGES, "gdn_block")
-    parser.add_argument("--stages", default=",".join(STAGES), help="comma-separated subset of " + ", ".join(available))
+    available = (*STAGES, "gdn_block", *BLOCK_KERNELS)
+    parser.add_argument("--stages", default=",".join(STAGES),
+                        help="comma-separated subset of " + ", ".join((*STAGES, "gdn_block"))
+                        + " or, for Qwen3.8-27B only, " + ", ".join(BLOCK_KERNELS))
     parser.add_argument("--rounds", type=int, default=50)
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--data", choices=["random", "reference"], default="random",
-                        help="input source for the six stages; gdn_block uses generated layer weights")
+                        help="input source for standalone kernels; gdn_block uses generated layer weights")
     parser.add_argument("--json", type=Path, help="write timing records to this file")
     args = parser.parse_args()
 
@@ -178,6 +222,11 @@ def main():
     stages = list(dict.fromkeys(stage.strip() for stage in args.stages.split(",")))
     if any(stage not in available for stage in stages):
         parser.error("--stages must contain valid stage names listed in --help")
+    if args.model != QWEN3_8_27B.name and set(stages).intersection(BLOCK_KERNELS):
+        parser.error(f"standalone block kernels require --model {QWEN3_8_27B.name}")
+    for stage in ("short_conv", "qk_norm_gate"):
+        if stage in stages and any(t % 256 for t in lengths):
+            parser.error(f"{stage} requires --seq-len to be a multiple of 256")
     if "gdn_block" in stages and any(t % gdn_block.PACKED_SEQ_TILE for t in lengths):
         parser.error(f"gdn_block requires --seq-len to be a multiple of {gdn_block.PACKED_SEQ_TILE}")
     if args.rounds < 1 or args.warmup < 0:
@@ -193,19 +242,25 @@ def main():
             data = _reference_inputs(t, stages, model) if args.data == "reference" else {}
             model_records.extend(_bench_case(stage, t, data, args, model) for stage in stages)
 
-        print(f"\n{model.name} median Effective latency (µs)")
-        print("| Stage | " + " | ".join(f"T={t}" for t in lengths) + " |")
-        print("|" + " --- |" * (len(lengths) + 1))
-        by_case = {(record["stage"], record["t"]): record for record in model_records}
-        for stage in stages:
-            cells = [str(by_case[stage, t].get("median_us", "n/a")) for t in lengths]
-            print(f"| {stage} | " + " | ".join(cells) + " |")
+        for metric, label in (("effective_us", "Effective"), ("aicore_wall_us", "AICore wall")):
+            by_case = {(r["stage"], r["t"]): r for r in model_records if r["metric"] == metric}
+            if not by_case:
+                continue
+            print(f"\n{model.name} median {label} latency (µs)")
+            print("| Stage | " + " | ".join(f"T={t}" for t in lengths) + " |")
+            print("|" + " --- |" * (len(lengths) + 1))
+            for stage in stages:
+                if any((stage, t) in by_case for t in lengths):
+                    cells = [str(by_case.get((stage, t), {}).get("median_us", "n/a")) for t in lengths]
+                    print(f"| {stage} | " + " | ".join(cells) + " |")
         records.extend(model_records)
 
     if args.json:
         platform = f"{args.backend}sim" if args.sim else args.backend
+        metrics = {record["metric"] for record in records}
+        metric = metrics.pop() if len(metrics) == 1 else "mixed"
         payload = dict(platform=platform, device=args.device, model=args.model, chunk=CHUNK,
-                       rounds=args.rounds, warmup=args.warmup, data=args.data, metric="effective_us", records=records)
+                       rounds=args.rounds, warmup=args.warmup, data=args.data, metric=metric, records=records)
         for model in models:
             dims = dict(h=model.linear_num_value_heads, hg=model.linear_num_key_heads, d=model.linear_value_head_dim)
             if args.model == "both":
