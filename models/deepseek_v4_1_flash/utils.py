@@ -15,6 +15,7 @@ from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+import numpy as np
 import torch
 
 import config as C
@@ -320,3 +321,187 @@ def prefill_head_tail_rows(query_lengths, cp_size):
                 rows[rank].extend(range(offset + begin, offset + end))
         offset += length
     return [torch.tensor(rank_rows, dtype=torch.int32) for rank_rows in rows]
+
+
+def _eplb_route_histograms(ids, total, prefixes):
+    steps = len(ids)
+    group_offsets = np.arange(steps)[:, None, None, None] * total
+    hist = []
+    for length in prefixes:
+        part = ids[:, :, :length]
+        index = (part + group_offsets)[part >= 0]
+        hist.append(np.bincount(index, minlength=steps * total).reshape(steps, total))
+    return np.stack(hist)
+
+
+def _eplb_work(counts):
+    # Charge one unit for each 16-row Cube block and four per opened
+    # 256-row panel. These are relative costs for placement, not cycles.
+    return 4 * ((counts + 255) // 256) + (counts + 15) // 16
+
+
+def _eplb_replicate_experts(routes, seed, prefixes, experts, ranks, slots, capacity):
+    # Evaluate each additional copy using the decode gate's hash. A copy
+    # can spread hot routes over more ranks but add weight panel reads.
+    copies = np.ones(experts, dtype=np.int32)
+    spare = ranks * slots - experts
+    if not spare:
+        return copies
+    trials = min(capacity, ranks, spare + 1)
+
+    def trial(n):
+        placed = routes * n + seed % n
+        hist = _eplb_route_histograms(placed, experts * n, prefixes)
+        cost = _eplb_work(hist.reshape(len(prefixes), len(routes), experts, n))
+        volume = cost.sum(-1)
+        np.square(cost, out=cost)
+        return volume, cost.sum(-1)
+
+    # Only adjacent copy counts contribute to each marginal cost.
+    volume, squares = trial(1)
+    total = volume.sum(-1, keepdims=True)
+    sq = squares.sum(-1, keepdims=True)
+    delta = np.empty((*volume.shape, trials - 1), dtype=volume.dtype)
+    delta_sq = np.empty_like(delta)
+    for n in range(2, trials + 1):
+        next_volume, next_squares = trial(n)
+        np.subtract(next_volume, volume, out=delta[..., n - 2])
+        np.subtract(next_squares, squares, out=delta_sq[..., n - 2])
+        volume, squares = next_volume, next_squares
+        del next_volume, next_squares
+    del volume, squares
+    normalizer = np.maximum(total.mean(1, keepdims=True), 1)
+    for _ in range(spare):
+        available = np.flatnonzero(copies < trials)
+        key = np.s_[:, :, available, copies[available] - 1]
+        work = total + delta[key]
+        second = sq + delta_sq[key]
+        # A random balanced shard's standard deviation supplies a penalty
+        # for concentration before assigning concrete ranks.
+        variance = np.maximum(second - work**2 / (ranks * slots), 0)
+        score = ((work + 2 * np.sqrt((ranks - 1) * variance)) / normalizer).mean((0, 1))
+        j = int(score.argmin())
+        total, sq = work[:, :, j:j + 1].copy(), second[:, :, j:j + 1].copy()
+        copies[available[j]] += 1
+    return copies
+
+
+def _eplb_balance_copies(hist, logical, ranks, slots):
+    work = _eplb_work(hist).astype(np.float64)
+    work /= np.maximum(work.sum(-1, keepdims=True) / ranks, 1)
+    values = work.reshape(-1, len(logical)).T.copy()
+    positions = np.arange(len(logical))
+    loads = np.zeros((ranks, values.shape[1]))
+    length = np.zeros(ranks, dtype=int)
+    present = np.zeros((int(logical.max()) + 1, ranks), dtype=bool)
+    owner = np.empty(len(logical), dtype=int)
+    # Put copies of one expert on different ranks. Process duplicated
+    # experts first and balance occupied slot counts to stay feasible.
+    order = np.argsort(-np.bincount(logical)[logical], kind="stable")
+    for i in order:
+        valid = ~present[logical[i]] & (length < slots)
+        valid &= length == length[valid].min()
+        rank = int(np.where(valid, loads @ values[i], np.inf).argmin())
+        loads[rank] += values[i]
+        length[rank] += 1
+        owner[i] = rank
+        present[logical[i], rank] = True
+
+    # The change in the sum of squared rank loads after swapping i
+    # and j can be computed from dot products. Each round accepts
+    # independent improvements, at most one swap per rank.
+    gram = values @ values.T
+    diag = gram.diagonal()
+    distance = diag[:, None] + diag[None, :] - 2 * gram
+    same = logical[:, None] == logical[None, :]
+    for _ in range(3 * slots + 4):
+        dot = values @ loads.T
+        gain = dot[positions, owner, None] - dot[:, owner]
+        change = gain + gain.T - distance
+        legal = (~present[logical[:, None], owner[None, :]] | same) & (owner[:, None] != owner[None, :])
+        change[~(legal & legal.T)] = -np.inf
+        improved = False
+        for _ in range(ranks // 2):
+            i, j = np.unravel_index(change.argmax(), change.shape)
+            if change[i, j] < 1e-8:
+                break
+            improved = True
+            a, b = owner[i], owner[j]
+            owner[i], owner[j] = b, a
+            present[logical[i], a] = present[logical[j], b] = False
+            present[logical[i], b] = present[logical[j], a] = True
+            loads[a] += values[j] - values[i]
+            loads[b] += values[i] - values[j]
+            unavailable = (owner == a) | (owner == b)
+            change[unavailable] = -np.inf
+            change[:, unavailable] = -np.inf
+        if not improved:
+            break
+    demand = hist[-1].sum(0)
+    return np.lexsort((-demand, owner)).reshape(ranks, slots)
+
+
+def plan_eplb_layer(
+    routes: torch.Tensor,
+    experts: int,
+    slots_per_rank: int,
+    layer: int,
+    *,
+    prefixes=None,
+    max_replicas: int = 8,
+    replica_count: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Plan a static decode placement from logical routes for one layer.
+
+    ``routes`` is a CPU integer tensor [steps, source ranks, rows, topk].
+    Supply the original lane order and use -1 for inactive rows or lanes.
+    ``layer`` is the layer ID before the weight-bank modulo. Optional
+    ``prefixes`` gives equally weighted active row counts per source rank.
+    Supply ``replica_count`` to retain an existing number of copies per expert.
+
+    Return CPU INT32 tensors ``logical_to_physical[experts, max_replicas]``,
+    ``replica_count[experts]`` and ``physical_to_logical[ranks, slots_per_rank]``.
+    The first table has -1 for unused copies. Use the third to pack all
+    three routed projections and their scales before installing the first two.
+    """
+    integers = (torch.int32, torch.int64)
+    if not isinstance(routes, torch.Tensor) or routes.device.type != "cpu" or routes.dtype not in integers:
+        raise ValueError("routes must be an integer CPU tensor")
+    if routes.ndim != 4 or min(routes.shape) <= 0:
+        raise ValueError("expected nonempty [steps, ranks, rows, topk] routes")
+    _, ranks, rows, topk = routes.shape
+    if any(type(n) is not int for n in (experts, slots_per_rank, layer, max_replicas)):
+        raise ValueError("expert and slot counts, layer and replica limit must be integers")
+    if not (1 <= slots_per_rank <= experts <= M.n_routed_experts and 0 <= layer and 1 <= max_replicas <= 8):
+        raise ValueError("invalid layer, replica limit or expert dimensions")
+    if (ranks - 1) * 7 + rows - 1 + (topk - 1) * 3 + layer * 11 > torch.iinfo(torch.int32).max:
+        raise ValueError("replica seed would overflow int32")
+    if not experts <= ranks * slots_per_rank <= experts * min(ranks, max_replicas):
+        raise ValueError("insufficient or excess slots")
+    seq = [rows] if prefixes is None else list(prefixes)
+    if not seq or any(type(s) is not int or not 1 <= s <= rows for s in seq):
+        raise ValueError("each prefix must be a positive integer within the supplied row count")
+    seq = sorted(set(seq))
+    ids = routes.numpy()
+    if ids.min() < -1 or ids.max() >= experts:
+        raise ValueError("route out of range")
+    seed = 7 * np.arange(ranks)[:, None, None] + np.arange(rows)[:, None] + 3 * np.arange(topk) + 11 * layer
+    if replica_count is None:
+        rc = _eplb_replicate_experts(ids, seed, seq, experts, ranks, slots_per_rank, max_replicas)
+    else:
+        if not isinstance(replica_count, torch.Tensor) or replica_count.device.type != "cpu":
+            raise ValueError("replica_count must be a CPU tensor")
+        if replica_count.shape != (experts,) or replica_count.dtype not in integers:
+            raise ValueError("one integer replica count is required per logical expert")
+        if (replica_count.sum() != ranks * slots_per_rank or replica_count.min() < 1
+                or replica_count.max() > min(ranks, max_replicas)):
+            raise ValueError("infeasible replica counts")
+        rc = replica_count.numpy().astype(np.int32)
+    logical = np.repeat(np.arange(experts, dtype=np.int32), rc)
+    first = np.cumsum(rc) - rc
+    indices = np.where(ids < 0, -1, first[ids] + seed % rc[ids])
+    hist = _eplb_route_histograms(indices, len(logical), seq)
+    order = _eplb_balance_copies(hist, logical, ranks, slots_per_rank)
+    table = np.full((experts, max_replicas), -1, dtype=np.int32)
+    table[logical, np.arange(len(logical)) - first[logical]] = np.argsort(order.ravel())
+    return torch.from_numpy(table), torch.from_numpy(rc), torch.from_numpy(logical[order])

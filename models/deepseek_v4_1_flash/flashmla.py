@@ -17,10 +17,11 @@ import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
 from config import (
-    CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, FLASH, ORI_BLOCKS_DYN, T_DYN,
+    CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH, ORI_BLOCKS_DYN, T_DYN,
     WINDOW_CACHE_BYTES,
 )
 from quant import MX_GROUP
+from utils import materialize_kernel_source
 
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
 WIDTH = LOCAL_H * HEAD_DIM
@@ -33,12 +34,19 @@ PADDED = pl.dynamic("flashmla_padded")
 PREFILL_KV_ROWS = pl.dynamic("flashmla_kv_rows")
 KERNEL_DIR = Path(__file__).parent / "kernels"
 FUSED_SOURCE = KERNEL_DIR / "sparse_attention.cpp"
+# Reuse softmax row values on short decode spans. A larger program
+# keeps the general vector schedule, including its window masks.
+DECODE_SOURCE = FUSED_SOURCE
+if DECODE_MAX_TOKENS <= 512:
+    DECODE_SOURCE = materialize_kernel_source(
+        '#define MLA_REUSE_ROWS\n#include "sparse_attention.cpp"\n', FUSED_SOURCE,
+    )
 CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
 INCLUDES = (pto_isa_include_dir(), KERNEL_DIR, CANN / "asc", CANN / "asc/include",
             CANN / "asc/include/basic_api", CANN / "include")
 
 
-@pl.jit.extern(core_type="mixed", aic_source=FUSED_SOURCE, aiv_source=FUSED_SOURCE,
+@pl.jit.extern(core_type="mixed", aic_source=DECODE_SOURCE, aiv_source=DECODE_SOURCE,
                include_dirs=INCLUDES, dual_aiv_dispatch=True)
 def decode_mla_kernel(
     q: pl.Tensor, sink: pl.Tensor, window: pl.Tensor, wi: pl.Tensor,

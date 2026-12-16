@@ -1389,6 +1389,18 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 #include <c_api/cube_compute/cube_compute.h>
 #include <c_api/cache_ctrl/cache_ctrl.h>
 
+#ifdef MEGA_MHC_FFN
+namespace {
+// A full batch spanning at most two shared-expert tiles benefits
+// from a fixed gate width and paired route reads during combine.
+#ifdef MHC_FIXED_ROWS
+constexpr bool kCompactFfn = kFfnTopK == 6 && kFfnRows <= 512;
+#else
+constexpr bool kCompactFfn = false;
+#endif
+}
+#endif
+
 namespace deep_gemm::mega_gate_pypto {
 
 // Decode-only EPLB routing. The standalone entry is used by draft
@@ -1742,17 +1754,27 @@ __simd_vf__ inline void vf_score_and_select(
     __ubuf__ int32_t* out_indices,
     __ubuf__ float* out_weights,
     uint32_t num_rows,
-    uint32_t shape_n,
+    uint32_t active_columns,
     uint32_t stride,
     uint32_t num_k_splits,
-    uint32_t num_topk,
+    uint32_t active_topk,
     uint32_t valid_bias_rows,
     uint32_t bias_is_2d,
     __ubuf__ int32_t* l2p,
     __ubuf__ int32_t* replica_count,
     int32_t replicas,
-    int32_t seed_base
+    int32_t seed_base,
+    int32_t cursor,
+    int32_t peers,
+    int32_t slots,
+    int32_t peer_recip
 ) {
+#ifdef MEGA_MHC_FFN
+    const uint32_t shape_n = kCompactFfn ? kFfnExperts : active_columns;
+    const uint32_t num_topk = kCompactFfn ? kFfnTopK : active_topk;
+#else
+    const uint32_t shape_n = active_columns, num_topk = active_topk;
+#endif
     constexpr uint32_t kNumVectorElements = sizeof(vector_float) / sizeof(float);
     const auto mask = asc_create_mask_b32(PAT_ALL);
     uint32_t top_count = num_topk;
@@ -1764,8 +1786,8 @@ __simd_vf__ inline void vf_score_and_select(
     asc_duplicate_scalar(route_scale, deepseek_v41_gate_math::RouteScale);
 
     // The seed is reduced modulo lcm(1,...,8) before entering the VF. Including
-    // the token and lane offsets it is below 1400. For d in [1,8], rounding
-    // 65536/d up adds less than 1400/65536 < 1/8 to seed/d, so the integer
+    // the token and lane offsets it is below 2000. For d in [1,8], rounding
+    // 65536/d up adds less than 2000/65536 < 1/8 to seed/d, so the integer
     // quotient is exact even on CANN versions without vector integer division.
     vector_int32_t lanes, multipliers;
     asc_arange(lanes, 0);
@@ -1845,6 +1867,27 @@ __simd_vf__ inline void vf_score_and_select(
             asc_mul_scalar(offset, selected, replicas, top_mask);
             asc_add(offset, offset, replica, top_mask);
             asc_gather(selected, l2p, reinterpret_cast<vector_uint32_t&>(offset), top_mask);
+        }
+        if (slots) {
+            // Match eplb_map_routes. Only valid physical IDs are balanced.
+            // cursor is reduced once per row, so each lane wraps at most once.
+            vector_int32_t pos, local, peer, wrapped, physical;
+            vector_bool wrap, valid;
+            asc_add_scalar(pos, lanes, cursor, top_mask);
+            asc_mul_scalar(local, pos, peer_recip, top_mask);
+            asc_shiftright_scalar(local, local, 16, top_mask);
+            asc_mul_scalar(peer, local, peers, top_mask);
+            asc_sub(peer, pos, peer, top_mask);
+            asc_gt_scalar(wrap, local, slots - 1, top_mask);
+            asc_add_scalar(wrapped, local, -slots, top_mask);
+            asc_select(local, wrapped, local, wrap);
+            asc_mul_scalar(physical, peer, slots, top_mask);
+            asc_add(physical, physical, local, top_mask);
+            asc_gt_scalar(valid, selected, -1, top_mask);
+            asc_select(selected, physical, selected, valid);
+            cursor += int32_t(num_topk);
+            if (cursor >= peers * slots)
+                cursor -= peers * slots;
         }
         asc_storealign(out_indices + row_idx * kOutStride, selected, top_mask);
         asc_storealign(out_weights + row_idx * kOutStride, weights, top_mask);
@@ -1988,6 +2031,9 @@ __aicore__ inline void run_mega_gate(
     __gm__ int32_t* replica_count,
     uint32_t replicas,
     int32_t seed,
+    uint32_t rank,
+    uint32_t peers,
+    uint32_t slots,
     uint32_t block_idx,
     uint32_t num_cores
 ) {
@@ -2025,8 +2071,14 @@ __aicore__ inline void run_mega_gate(
     const uint32_t num_tasks = num_blocks << ks_shift;
     const uint32_t num_waves = pipeline ? ceil_div(num_tasks, num_cores) : 1u;
 
+    // In the fused path the preceding HC just wrote these activation panels.
+#ifdef MEGA_MHC_FFN
+    constexpr auto cache_input = asc_load_l2_cache_mode::NORMAL_LAST_VICTIM;
+#else
+    constexpr auto cache_input = asc_load_l2_cache_mode::NOTALLOC_KEEP;
+#endif
     const auto l2_ctrl_a = (num_n_blocks <= 2u && num_m_blocks > num_n_blocks)
-        ? asc_load_l2_cache_mode::NOTALLOC_KEEP
+        ? cache_input
         : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     const auto l2_ctrl_b = (num_m_blocks <= 2u && num_n_blocks > num_m_blocks)
         ? asc_load_l2_cache_mode::NOTALLOC_KEEP
@@ -2294,12 +2346,15 @@ __aicore__ inline void run_mega_gate(
                 notify<PIPE_MTE2, PIPE_V>(kScoresFull);
                 wait<PIPE_MTE2, PIPE_V>(kScoresFull);
 
+                const uint32_t cursor = slots ? (rank * (active * num_topk + 1) + token_idx * num_topk)
+                    % (peers * slots) : 0;
                 vf_score_and_select<kOutStride>(
                     ub_scores.ptr(), ub_bias.ptr(),
                     ub_out_idx.ptr(), ub_out_w.ptr(),
                     num_rows, shape_n, stride, num_k_splits, num_topk,
                     valid_bias_rows, static_cast<uint32_t>(bias_is_2d),
-                    ub_l2p, ub_counts, int32_t(replicas), seed + int32_t(token_idx));
+                    ub_l2p, ub_counts, int32_t(replicas), seed + int32_t(token_idx),
+                    cursor, peers, slots, slots ? (65535 / peers + 1) : 0);
 
                 notify<PIPE_V, PIPE_MTE3>(kResultFull);
                 wait<PIPE_V, PIPE_MTE3>(kResultFull);
@@ -2346,12 +2401,24 @@ __aicore__ inline int64_t gate_dim(__gm__ int64_t* slots, uint32_t index, uint32
 // 2: bias [bias_rows, n_experts] FP32
 // EPLB adds two inputs before scratch and passes a layer offset and seed after num_tokens.
 
+#ifdef MEGA_MHC_FFN
+// Sharing the output slab and keeping both route arrays at the end
+// of scratch puts the entire target FFN within the 32-tensor core ABI.
+constexpr uint32_t kFfnOutput = kHcWorkspace - 1;
+__aicore__ inline int64_t ffn_scratch_size(__gm__ int64_t* slots) {
+    return gate_dim(slots, kHcWorkspace, 0) - 2 * gate_dim(slots, kFfnOutput, 0) * kFfnTopK;
+}
+__aicore__ inline __gm__ uint32_t* ffn_routes(__gm__ int64_t* slots) {
+    return gate_data<uint32_t>(slots, kHcWorkspace) + ffn_scratch_size(slots);
+}
+#endif
+
 #ifdef MEGA_MHC_GATE
 __aicore__ inline void project_gate(__gm__ int64_t* slots) {
-    constexpr uint32_t normalized = 18, gate_weight = 9, gate_bias = 10;
+    constexpr uint32_t normalized = 14 + kExtraInputs, gate_weight = 9, gate_bias = 10;
     constexpr uint32_t replica_table = 11, counts_table = 12;
     constexpr uint32_t scratch = kHcWorkspace, active_arg = kHcOffsets + 3;
-    static_assert(scratch == 19 && active_arg == 25);
+    static_assert(scratch == normalized + 1 && active_arg == scratch + 4 + kGateResults);
 #else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     constexpr uint32_t normalized = 0, gate_weight = 1, gate_bias = 2;
@@ -2363,10 +2430,34 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     const uint32_t shape_n = static_cast<uint32_t>(gate_dim(slots, gate_weight, 0));
     const uint32_t full_k = static_cast<uint32_t>(gate_dim(slots, gate_weight, 1));
     const int64_t bias_rows_raw = gate_dim(slots, gate_bias, 0);
+#ifdef MEGA_MHC_FFN
+    const int64_t scratch_raw = ffn_scratch_size(slots);
+#ifdef MHC_FIXED_ROWS
+    constexpr uint32_t live_rows = MHC_FIXED_ROWS;
+#else
+    // Short batches consume the live HC rows. Keep route buffers at
+    // full capacity so the expert kernel always finds the same offsets.
+    const uint32_t live_rows = static_cast<uint32_t>(gate_dim(slots, 0, 0));
+#endif
+    if (x_rows != kFfnRows || shape_n != kFfnExperts || full_k != 5120 || bias_rows_raw != 1 ||
+        static_cast<int32_t>(slots[active_arg]) != static_cast<int32_t>(live_rows))
+        trap();
+    constexpr uint32_t capacity = kFfnRows;
+    constexpr uint32_t num_topk = kFfnTopK;
+    auto* out_indices = reinterpret_cast<__gm__ int32_t*>(ffn_routes(slots));
+    auto* out_weights = reinterpret_cast<__gm__ float*>(ffn_routes(slots) + capacity * num_topk);
+#else
     const int64_t scratch_raw = gate_dim(slots, scratch, 0);
     const uint32_t capacity = static_cast<uint32_t>(gate_dim(slots, scratch + 1, 0));
     const uint32_t num_topk = static_cast<uint32_t>(gate_dim(slots, scratch + 1, 1));
+#endif
     const int32_t requested = static_cast<int32_t>(slots[active_arg]);
+    const uint32_t rank = static_cast<uint32_t>(slots[active_arg + 3]);
+    const uint32_t peers = static_cast<uint32_t>(slots[active_arg + 4]);
+    const uint32_t local_slots = static_cast<uint32_t>(slots[active_arg + 5]);
+    if (local_slots && (rank >= peers || peers > 8 || local_slots > 1024 ||
+                        peers * local_slots > 1024 || peers * local_slots < num_topk))
+        trap();
     __gm__ int32_t* l2p = nullptr;
     __gm__ int32_t* counts = nullptr;
     uint32_t replicas = 0;
@@ -2375,7 +2466,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
         const int32_t start = static_cast<int32_t>(slots[active_arg + 1]);
         seed = static_cast<int32_t>(slots[active_arg + 2]);
         replicas = static_cast<uint32_t>(gate_dim(slots, replica_table, 1));
-        if (start < 0 || seed < 0 || capacity > 512 || !replicas || replicas > 8 ||
+        if (start < 0 || seed < 0 || capacity > 1024 || !replicas || replicas > 8 ||
             start + shape_n > gate_dim(slots, replica_table, 0) || start + shape_n > gate_dim(slots, counts_table, 0))
             trap();
         // Reducing by lcm(1,...,8) preserves all replica indices and leaves room for row and lane offsets.
@@ -2405,17 +2496,29 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
         bias_rows,
         gate_data<float>(slots, scratch),
         scratch_elems,
+#ifdef MEGA_MHC_FFN
+        out_indices,
+        out_weights,
+        capacity,
+        live_rows,
+        kFfnExperts,
+        5120,
+#else
         gate_data<int32_t>(slots, scratch + 1),
         gate_data<float>(slots, scratch + 2),
         capacity,
         active,
         shape_n,
         full_k,
+#endif
         num_topk,
         l2p,
         counts,
         replicas,
         seed,
+        rank,
+        peers,
+        local_slots,
         get_block_idx(slots),
         get_block_num(slots));
     asc_sync_pipe(PIPE_ALL);

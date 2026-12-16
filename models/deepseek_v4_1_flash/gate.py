@@ -89,6 +89,7 @@ def _mega_gate_eplb(
     num_tokens: pl.Scalar[pl.INT32],
     table_start: pl.Scalar[pl.INT32],
     replica_seed: pl.Scalar[pl.INT32],
+    rank: pl.Scalar[pl.INT32], peers: pl.Scalar[pl.INT32], balanced_slots: pl.Scalar[pl.INT32],
 ) -> None:
     ...
 
@@ -101,6 +102,7 @@ def mega_gate_eplb(
     num_tokens: pl.Scalar[pl.INT32],
     table_start: pl.Scalar[pl.INT32], replica_seed: pl.Scalar[pl.INT32],
     n_experts: pl.constexpr, capacity: pl.constexpr,
+    rank: pl.Scalar[pl.INT32], peers: pl.constexpr, balanced_slots: pl.Scalar[pl.INT32],
 ):
     """Project gate scores, select top-k and publish physical expert IDs."""
     stride = ((n_experts + 15) // 16) * 16
@@ -108,7 +110,7 @@ def mega_gate_eplb(
     with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mega_gate_eplb"):
         _mega_gate_eplb(
             x, gate_w, bias, l2p, replica_count, scratch, indices, weights,
-            num_tokens, table_start, replica_seed,
+            num_tokens, table_start, replica_seed, rank, peers, balanced_slots,
         )
     return weights
 
@@ -841,6 +843,7 @@ def _eplb_gate_validation(
     num_tokens: pl.Scalar[pl.INT32],
     l2p: pl.Tensor[[2 * _EPLB_VALIDATION_EXPERTS, 8], pl.INT32],
     replica_count: pl.Tensor[[2 * _EPLB_VALIDATION_EXPERTS], pl.INT32],
+    balanced_slots: pl.Scalar[pl.INT32],
     indices: pl.InOut[pl.Tensor[[_EPLB_VALIDATION_CAPACITY, DSPARK_NUM_EXPERTS_PER_TOK], pl.INT32]],
     weights: pl.InOut[pl.Tensor[[_EPLB_VALIDATION_CAPACITY, DSPARK_NUM_EXPERTS_PER_TOK], pl.FP32]],
 ):
@@ -851,6 +854,7 @@ def _eplb_gate_validation(
     mega_gate_eplb(
         x_normed, gate_w, bias, l2p, replica_count, indices, weights,
         num_tokens, table_start, seed, _EPLB_VALIDATION_EXPERTS, _EPLB_VALIDATION_CAPACITY,
+        7, 8, balanced_slots,
     )
     return indices, weights
 
@@ -863,11 +867,17 @@ def _golden_eplb_gate(tensors):
     logical = tensors["indices"][:active].long() + _EPLB_VALIDATION_EXPERTS
     seed = torch.arange(active)[:, None] + 3 * torch.arange(DSPARK_NUM_EXPERTS_PER_TOK) + _EPLB_VALIDATION_SEED
     replica = seed % tensors["replica_count"][logical]
-    tensors["indices"][:active] = tensors["l2p"][logical, replica]
+    physical = tensors["l2p"][logical, replica]
+    slots = int(tensors["balanced_slots"])
+    if slots:
+        routes = active * DSPARK_NUM_EXPERTS_PER_TOK
+        offset = torch.arange(routes).reshape_as(logical) + 7 * (routes + 1)
+        physical = torch.where(physical >= 0, offset % 8 * slots + offset // 8 % slots, physical)
+    tensors["indices"][:active] = physical
 
 
-def _eplb_gate_specs(num_tokens):
-    from golden import TensorSpec
+def _eplb_gate_specs(num_tokens, balanced):
+    from golden import ScalarSpec, TensorSpec
 
     experts = _EPLB_VALIDATION_EXPERTS
     slots = experts // 8 + 1
@@ -880,6 +890,9 @@ def _eplb_gate_specs(num_tokens):
     mapping[5, 1:3] = torch.tensor([0, 7]) * slots + slots - 1
     counts = torch.ones(experts, dtype=torch.int32)
     counts[0], counts[5] = 7, 3
+    if balanced:
+        # A missing replica must retain its sentinel even with forced routing.
+        mapping[5, 2] = -1
     specs = _route_specs(
         num_tokens, _EPLB_VALIDATION_CAPACITY, experts, DSPARK_NUM_EXPERTS_PER_TOK, token_bias=False,
     )
@@ -887,6 +900,7 @@ def _eplb_gate_specs(num_tokens):
         *specs[:-2],
         TensorSpec("l2p", [2 * experts, 8], torch.int32, init_value=torch.cat((torch.full_like(mapping, -1), mapping))),
         TensorSpec("replica_count", [2 * experts], torch.int32, init_value=torch.cat((torch.ones_like(counts), counts))),
+        ScalarSpec("balanced_slots", torch.int32, slots if balanced else 0, compile_runtime=True),
         *specs[-2:],
     ]
 
@@ -1256,19 +1270,23 @@ if __name__ == "__main__":
                 raise SystemExit(1)
             decode_runtimes[runtime_key] = str(result.work_dir)
 
-        torch.manual_seed(args.seed)
-        result = run(
-            a5_default_runtime="host_build_graph",
-            fn=_eplb_gate_validation,
-            specs=_eplb_gate_specs(_EPLB_VALIDATION_CAPACITY - 1),
-            golden_fn=_golden_eplb_gate,
-            compile_only=args.compile_only,
-            config=run_config,
-            rtol=1e-3,
-            atol=1e-3,
-        )
-        if not result.passed:
-            raise SystemExit(result.error or 1)
+        eplb_runtime = None
+        for balanced in ([False] if args.compile_only else [False, True]):
+            torch.manual_seed(args.seed)
+            result = run(
+                a5_default_runtime="host_build_graph",
+                fn=_eplb_gate_validation,
+                specs=_eplb_gate_specs(_EPLB_VALIDATION_CAPACITY - 1, balanced),
+                golden_fn=_golden_eplb_gate,
+                compile_only=args.compile_only,
+                runtime_dir=eplb_runtime,
+                config=run_config,
+                rtol=1e-3,
+                atol=1e-3,
+            )
+            if not result.passed:
+                raise SystemExit(result.error or 1)
+            eplb_runtime = str(result.work_dir)
 
         prefill_counts = [280] if args.compile_only else [280, 512, 513, PREFILL_MAX_TOKENS - 1, PREFILL_MAX_TOKENS]
         prefill_cases = [(PREFILL_MAX_TOKENS, active, "per-token") for active in prefill_counts]

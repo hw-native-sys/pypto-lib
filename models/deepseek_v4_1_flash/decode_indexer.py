@@ -3664,8 +3664,11 @@ if __name__ == "__main__":
             for history in (513, retention, retention + 1):
                 cases.append((page_modes[0], 1, 1, history, [True], [sort_modes[0]]))
         if False in candidate_modes and False in sort_modes:
-            # First active-row count above the small metadata scan's shared-memory budget.
+            # Long runs, four-token decode, and both sides of the compact metadata limit.
             cases.append((page_modes[0], 3, 329, 513, [False], [False]))
+            cases.append((page_modes[0], 256, 4, 513, [False], [False]))
+            cases.append((page_modes[0], 3, 438, 513, [False], [False]))
+            cases.append((page_modes[0], 5, 263, 513, [False], [False]))
     for page_rows, batch, sequence, history, pools, sorts in cases:
         for candidates in pools:
             for sorted_index in sorts:
