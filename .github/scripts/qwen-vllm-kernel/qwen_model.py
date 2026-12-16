@@ -69,6 +69,9 @@ def validate_config(config, *, capture):
             raise ValueError(f"{candidate}_overlap must be boolean and requires asynchronous {candidate}")
     if scheduler.async_scheduling and not kernel.get(f"experimental_async_{mode}", False):
         raise ValueError(f"Kernel {mode} async requires explicit experimental opt-in")
+    timing = kernel.get("eager_timing", False)
+    if type(timing) is not bool or (timing and not kernel.get("eager_overlap", False)):
+        raise ValueError("eager_timing must be boolean and requires eager_overlap")
     if scheduler.enable_chunked_prefill or scheduler.max_num_seqs != BATCH:
         raise ValueError("Kernel smoke requires unchunked B16 requests")
     if kernel.get("runtime") not in ("tmr", "hbg") or not kernel.get("cache"):

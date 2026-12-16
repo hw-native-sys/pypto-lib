@@ -31,7 +31,22 @@ establishes an event after staging the input IDs and KV metadata. Later
 steps can prepare metadata on the separate stream while input IDs stay
 on the main stream. This event does not signal decode completion or
 authorize early successor submission. Eager retains the stock PyPTO call
-and per-step KV checks.
+and, by default, per-step KV checks.
+
+## Timing async eager decode
+
+First qualify the workload with the default checks. For a separate timing
+run with trusted inputs, start a fresh Engine with `async_scheduling=True`
+and set `experimental_async_eager`, `eager_overlap` and `eager_timing` to
+`True` in `additional_config["kernel"]`. Keep the same cache, scheduler,
+runtime and requests. Use a PyPTO revision containing #3879 so retiring a
+completed call does not wait for later work on the same stream.
+
+`eager_timing` skips the host readback and validation of page IDs, slot
+mappings and K/V address ranges on every decode step. Invalid or overlapping
+pages may go undetected. Check output tokens and termination independently.
+Worker stats report `eager_timing=True` and zero audited steps and ranges.
+This mode cannot qualify a smoke run and is rejected for capture and sync.
 
 ## Request acceptance
 
