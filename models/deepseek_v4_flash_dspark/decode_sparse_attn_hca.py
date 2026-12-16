@@ -27,6 +27,7 @@ from config import (
 
 # Dynamic shape variables.
 B_DYN = pl.dynamic("B_DYN")  # per-request axis (block tables)
+ACTIVE_B_DYN = pl.dynamic("HCA_ACTIVE_B_DYN")
 T_DYN = pl.dynamic("T_DYN")  # T = B * S
 ORI_BLOCK_NUM_DYN = pl.dynamic("ORI_BLOCK_NUM_DYN")
 CMP_BLOCK_NUM_DYN = pl.dynamic("CMP_BLOCK_NUM_DYN")
@@ -298,7 +299,7 @@ def sparse_attn_hca_bounded(
     cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     cmp_block_table: pl.Tensor[[B_DYN, CMP_TABLE_BLOCKS_DYN], pl.INT32],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
-    kv_seq_lens: pl.Tensor[[B_DYN], pl.INT32],
+    kv_seq_lens: pl.Tensor[[ACTIVE_B_DYN], pl.INT32],
     attn_sink: pl.Tensor[[H], pl.FP32],
     freqs_cos: pl.Tensor[[T_DYN, ROPE_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[T_DYN, ROPE_DIM], pl.BF16],
@@ -316,7 +317,9 @@ def sparse_attn_hca_bounded(
     ori_kv_flat = pl.reshape(ori_kv, [ori_block_num * BLOCK_SIZE, HEAD_DIM])
     cmp_kv_flat = pl.reshape(cmp_kv, [cmp_block_num * CMP_STORAGE_BLOCK_SIZE, HEAD_DIM])
     q_flat = pl.reshape(q, [t_dim * H, HEAD_DIM])
-    request_count = pl.tensor.dim(cmp_block_table, 0)
+    # TP1 passes the full page table so the gather keeps its dynamic row
+    # stride. Only the sequence-length prefix identifies live requests.
+    request_count = pl.tensor.dim(kv_seq_lens, 0)
     raw_gather_count = request_count
     cmp_gather_count = request_count * cmp_work_count
     cmp_partial_rows = t_dim * H
@@ -827,7 +830,7 @@ def sparse_attn_hca_tp1_bounded(
     cmp_kv: pl.Tensor[[CMP_BLOCK_NUM_DYN, CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16],
     cmp_block_table: pl.Tensor[[B_DYN, CMP_TABLE_BLOCKS_DYN], pl.INT32],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
-    kv_seq_lens: pl.Tensor[[B_DYN], pl.INT32],
+    kv_seq_lens: pl.Tensor[[ACTIVE_B_DYN], pl.INT32],
     attn_sink: pl.Tensor[[H], pl.FP32],
     freqs_cos: pl.Tensor[[T_DYN, ROPE_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[T_DYN, ROPE_DIM], pl.BF16],
