@@ -88,6 +88,38 @@ CANN's `set_env.sh`, e.g.
 sizing is not part of that environment — it is per task now, see
 [Ring Heap and Scope Stats](../debug-and-tune/ring-heap-and-scope-stats.md).
 
+#### Synchronized starts
+
+Golden synchronizes local multi-card hardware tests at each chip dispatch,
+including validation, warmups, benchmark rounds, and swimlane passes. The
+generated host program must submit the same sequence of chip calls to every
+rank in a full-world loop. This includes repeated stages and fixed rounds
+whose outputs use a rank axis or a round and rank axis. When Golden cannot
+prove full participation, a barrier could deadlock. Golden still runs
+correctness checks for these schedules, logs the reason and skips benchmark
+timing. Examples include partial groups, conditional submissions and
+sub-worker tasks. Single-card and simulator runs are unchanged.
+
+The `[RUN] rank start gate` line identifies the synchronization point.
+
+- **A5 host_build_graph** uses Simpler's device pre-START barrier. Each rank
+  publishes its arrival for the current dispatch and waits for the whole
+  group before releasing the first compute tasks. Golden checks the completed
+  epoch after execution. A missing or stale completion fails the run.
+- **TMR on A5 and A2/A3, and A2/A3 host_build_graph** use
+  `HCCL stream release`. Each worker queues a wait on its caller stream,
+  then submits the AICPU and AICore work behind it. Once every rank has
+  submitted, the HCCL barrier on the communication stream allows a local
+  notify to release each caller stream. A late host submission delays
+  release for the whole group. Device scheduling, communication and
+  workload differences can still affect individual durations.
+
+These tests use local mailbox workers so that all participating processes
+load the same start adapter, including on installations with Direct MPI.
+Golden builds the adapter from the installed Simpler and CANN headers with
+`g++` and caches it in the program's build directory. No model changes or
+extra CLI arguments are required.
+
 ## Phases inside the Golden Harness
 
 The harness prints `[RUN] <stage> ...` / `[RUN] <stage> done (Xs)` around
@@ -376,7 +408,9 @@ dispatch. Runs without golden outputs can still collect timing samples.
 rounds and 5 warmups locally. The harness prints raw per-dispatch samples
 and a summary for the selected metric. TMR reports `effective_us`. On A5,
 host-graph runs with device timing enabled report `aicore_wall_us` when
-Effective timing is unavailable. See the
+Effective timing is unavailable. For a multi-card round, the harness takes
+the largest per-rank sum of dispatch durations. The headline mean and median
+summarize these round times. See the
 [performance guide](../debug-and-tune/performance-tuning.md#measuring-the-benchmark-loop-pypto_bench)
 for multi-card reporting and Daily CI sampling.
 

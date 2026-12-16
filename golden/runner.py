@@ -13,12 +13,17 @@ Public entry point: :func:`run`.
 """
 
 import ast
+import hashlib
 import inspect
 import math
 import os
 import re
 import statistics
+import subprocess
+import tempfile
+import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
@@ -488,6 +493,290 @@ def _ordered_args(
     return args
 
 
+def _loop_stop(loop: ast.For) -> int | str | None:
+    """Return the exclusive bound of a zero-based, unit-stride range."""
+    it = loop.iter
+    if loop.orelse or not isinstance(it, ast.Call):
+        return None
+    if not isinstance(it.func, ast.Name) or it.func.id != "range" or it.keywords:
+        return None
+    match it.args:
+        case [stop] | [ast.Constant(value=0), stop] | [ast.Constant(value=0), stop, ast.Constant(value=1)]:
+            if isinstance(stop, ast.Name):
+                return stop.id
+            if isinstance(stop, ast.Constant) and type(stop.value) is int and stop.value > 0:
+                return stop.value
+    return None
+
+
+def _rank_domain_tokens(loop: ast.For, index: str) -> bool:
+    """Recognize the external-window ordering tokens emitted for this rank."""
+    match loop:
+        case ast.For(
+            target=ast.Name(id="__ref"),
+            iter=ast.Call(func=func, args=[ast.Tuple(elts=refs)], keywords=[]),
+            body=[token, ast.Expr(value=ast.Call(func=ast.Attribute(value=ast.Name(id=args)))) as add],
+            orelse=[],
+        ):
+            expected = f"__token = tensors['.domain_tokens'][__ref][{index}].tensor((1,), DataType.INT32)"
+            return (
+                index != "__ref"
+                and ast.unparse(func) == "dict.fromkeys"
+                and bool(refs)
+                and all(isinstance(ref, ast.Name) and re.fullmatch(r"__ref_\d+", ref.id) for ref in refs)
+                and ast.unparse(token) == expected
+                and ast.unparse(add) == f"{args}.add_tensor(__token, TensorArgType.INOUT)"
+            )
+    return False
+
+
+def _rank_tensor_arg(arg: ast.expr, index: str, shards: dict[str, str]) -> bool:
+    """Check direct TaskArgs writes, including local windows and ordering tokens."""
+    match arg:
+        case ast.Call(func=ast.Name(id="make_tensor_arg"), args=[_, tensor]):
+            return ast.unparse(tensor) in shards or (
+                isinstance(tensor, ast.Subscript) and ast.unparse(tensor.slice) == index
+            )
+        case ast.Call(func=ast.Attribute(attr="tensor", value=ast.Subscript(
+            value=ast.Attribute(attr="buffers", value=ast.Subscript(slice=rank))
+        ))):
+            return ast.unparse(rank) == index
+    return False
+
+
+def _rank_submissions(loop: ast.For, index: str, round_index: str | None, columns: dict[str, str]) -> int:
+    """Count direct submissions with rank-local writable host arguments."""
+    submits = 0
+    # Map each local tensor to its expected argument (a view or a prepared wire).
+    shards: dict[str, str] = {}
+    for stmt in loop.body:
+        match stmt:
+            case ast.Assign(targets=[target], value=value) if isinstance(target, (ast.Name, ast.Subscript)):
+                name = ast.unparse(target)
+                shards.pop(name, None)
+                if not isinstance(value, ast.Subscript):
+                    continue
+                key = value.slice
+                axes = key.elts if isinstance(key, ast.Tuple) else [key]
+                # The compiler can unroll the round axis to a literal. Both
+                # [round, rank, ...] and [rank, ...] keep writes rank-local.
+                if not axes:
+                    continue
+                first = axes[0]
+                if (isinstance(first, ast.Name) and first.id == round_index) or (
+                    isinstance(first, ast.Constant) and type(first.value) is int and first.value >= 0
+                ):
+                    axes = axes[1:]
+                if axes and isinstance(axes[0], ast.Name) and axes[0].id == index:
+                    shards[name] = name
+            case ast.If(
+                test=ast.Compare(left=ast.Name(id=col), ops=[ast.Is()], comparators=[ast.Constant(value=None)]),
+                body=[ast.Assign(targets=[target], value=ast.Subscript(value=source, slice=key))],
+                orelse=[ast.Assign(targets=[alias], value=view)],
+            ):
+                # prepare_rank_column returns (views, wires), both indexed by rank.
+                name = ast.unparse(target)
+                axis = key.elts[0] if isinstance(key, ast.Tuple) and key.elts else key
+                if (
+                    columns.get(col) != ast.unparse(source)
+                    or ast.unparse(axis) != index
+                    or ast.unparse(alias) != name
+                    or ast.unparse(view) != f"{col}[0][{index}]"
+                ):
+                    return 0
+                shards[name] = f"{col}[1][{index}] if {col} is not None else {name}"
+            case ast.For() if _rank_domain_tokens(stmt, index):
+                continue
+            case ast.Expr(value=ast.Call(func=ast.Name(id="add_chip_tensor_arg"), args=args)):
+                if len(args) < 4:
+                    return 0
+                arg = args[2]
+                name = ast.unparse(arg.orelse if isinstance(arg, ast.IfExp) else arg)
+                if ast.unparse(args[3]) != "TensorArgType.INPUT" and shards.get(name) != ast.unparse(arg):
+                    return 0
+            case ast.Expr(
+                value=ast.Call(
+                    func=ast.Name(id="_submit_chip"),
+                    args=[ast.Name(id="orch"), _, _, _, ast.Name(id=worker)],
+                )
+            ) if worker == index:
+                submits += 1
+            case ast.Expr(value=ast.Call(func=ast.Attribute(attr="add_tensor"), args=args)):
+                if len(args) != 2 or (
+                    ast.unparse(args[1]) != "TensorArgType.INPUT" and not _rank_tensor_arg(args[0], index, shards)
+                ):
+                    return 0
+            case ast.Expr(value=ast.Call(func=ast.Attribute())):
+                continue
+            case _:
+                # A conditional reassignment can invalidate an earlier shard.
+                return 0
+    return submits
+
+
+def _is_collective_schedule(path: Path, world_size: int) -> bool:
+    """Prove every chip dispatch in the generated entry occurs once on every rank."""
+    if world_size < 2:
+        return False
+    try:
+        tree = ast.parse(path.read_bytes(), filename=str(path))
+    except (OSError, SyntaxError, ValueError):
+        return False
+    entries = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name != "_alloc_intermediates"]
+    if len(entries) != 1:
+        return False
+    entry = entries[0]
+    names = [n for n in ast.walk(entry) if isinstance(n, ast.Name)]
+    writes = Counter(n.id for n in names if isinstance(n.ctx, ast.Store))
+    loop_writes = Counter(
+        n.target.id for n in ast.walk(entry) if isinstance(n, ast.For) and isinstance(n.target, ast.Name)
+    )
+    if any(writes[name] for name in ("world_size", "range", "_submit_chip", "_domain_provider", "orch")):
+        return False
+    if any(n.id == "sub_ids" for n in names) or any(
+        isinstance(n, (ast.Break, ast.Continue, ast.Return, ast.Try, ast.Raise, ast.NamedExpr))
+        or isinstance(n, ast.Attribute)
+        and n.attr.lstrip("_").startswith("submit")
+        for n in ast.walk(entry)
+    ):
+        return False
+
+    sizes = {"world_size"}
+    columns: dict[str, str] = {}
+    submits = 0
+
+    def collect(stmts: list[ast.stmt], round_index: str | None = None) -> None:
+        nonlocal submits
+        for stmt in stmts:
+            match stmt:
+                case ast.With(items=[ast.withitem(context_expr=ast.Call(func=func))]):
+                    if ast.unparse(func) == "_domain_provider or orch.allocate_domain":
+                        collect(stmt.body, round_index)
+                case ast.Assign(targets=[ast.Name(id=target)], value=ast.Name(id=source)):
+                    if source in sizes and writes[target] == 1:
+                        sizes.add(target)
+                case ast.Assign(targets=[ast.Name(id=target)], value=ast.IfExp(
+                    body=ast.Call(func=ast.Name(id="prepare_rank_column"), args=[_, _, _, tensor, _]),
+                    orelse=ast.Constant(value=None),
+                )):
+                    if writes[target] == 1:
+                        columns[target] = ast.unparse(tensor)
+                case ast.For(target=ast.Name(id=index)):
+                    # Separate stages may reuse a rank name, but shadowing a
+                    # live round or reassigning an index breaks the proof.
+                    if index == round_index or writes[index] != loop_writes[index]:
+                        continue
+                    stop = _loop_stop(stmt)
+                    full_world = stop == world_size or (isinstance(stop, str) and stop in sizes)
+                    direct = _rank_submissions(stmt, index, round_index, columns) if full_world else 0
+                    if direct:
+                        submits += direct
+                    elif round_index is None and isinstance(stop, int):
+                        # The static round count may equal world_size. Prove
+                        # coverage at the inner loop that submits the work.
+                        collect(stmt.body, index)
+
+    # Window setup can have its own conditionals and loops. Only count direct,
+    # unconditional submissions, then check that none were hidden elsewhere.
+    collect(entry.body)
+    return submits > 0 and submits == sum(n.id == "_submit_chip" for n in names)
+
+
+_rank_start_lock = threading.RLock()
+
+
+def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) -> Path:
+    """Link against the exact host library selected by Simpler, leaving it unchanged."""
+    from simpler_setup.environment import PROJECT_ROOT
+
+    common = PROJECT_ROOT / "src/common"
+    sdk = Path(os.environ["ASCEND_HOME_PATH"])
+    source = Path(__file__).with_name("rank_start.cpp")
+    stamp = host.stat()
+    key = hashlib.sha256(source.read_bytes())
+    key.update(f"{host}:{stamp.st_mtime_ns}:{stamp.st_size}:{sdk}:{device_gate}".encode())
+    target = work_dir / f"libgolden_rank_start_{key.hexdigest()[:16]}.so"
+    if target.is_file():
+        return target
+    with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
+        output = Path(tmp) / target.name
+        flags = ["-std=c++17", "-shared", "-fPIC", "-O2", f"-DDEVICE_GATE={int(device_gate)}"]
+        headers = [f"-I{common}", f"-I{common / 'platform/include'}", f"-I{sdk / 'include'}"]
+        libs = [f"-L{host.parent}", "-lhost_runtime", f"-L{sdk / 'lib64'}", "-lascendcl", "-ldl"]
+        link = ["-Wl,-z,defs", f"-Wl,-rpath,{host.parent}"]
+        subprocess.run(["g++", *flags, *headers, source, *libs, *link, "-o", output], check=True)
+        output.replace(target)
+    return target
+
+
+def _rank_start_supported(compiled: Any, cfg: Any) -> bool | None:
+    """Return None for single-card or simulated runs, otherwise check all-rank coverage."""
+    target = getattr(compiled, "_distributed_config", None)
+    if target is None or getattr(cfg, "platform", None) not in ("a5", "a2a3") or len(target.device_ids) < 2:
+        return None
+    path = Path(compiled.output_dir) / "orchestration/host_orch.py"
+    return _is_collective_schedule(path, len(target.device_ids))
+
+
+@contextmanager
+def _rank_start(compiled: Any, cfg: Any) -> Iterator[None]:
+    """Select a gated host library only while constructing the participating workers."""
+    supported = _rank_start_supported(compiled, cfg)
+    if supported is None:
+        yield
+        return
+    if not supported:
+        print("[RUN] rank start gate skipped: no uniform all-rank dispatch", flush=True)
+        yield
+        return
+
+    from pypto.runtime import distributed_runner
+
+    target = compiled._distributed_config
+    directory = Path(compiled.output_dir).resolve()
+    # Simpler resolves the binaries inside Worker.init(). Interpose on this
+    # program's local worker only, leaving the installed runtime untouched.
+    with _rank_start_lock:
+        original = distributed_runner._construct_worker
+        owner = threading.get_ident()
+        started = False
+
+        def construct(dc, platform, runtime_name, *args, **kwargs):
+            if dc is not target or threading.get_ident() != owner:
+                return original(dc, platform, runtime_name, *args, **kwargs)
+            # Direct MPI starts its own processes outside the local worker.
+            kwargs["use_direct_mpi"] = False
+            worker = original(dc, platform, runtime_name, *args, **kwargs)
+            device_gate = platform == "a5" and runtime_name == "host_build_graph"
+
+            def start(*start_args, **start_kwargs):
+                nonlocal started
+                del worker._start_hierarchical
+                binaries = worker._l3_bins
+                adapter = _build_rank_start_adapter(binaries.host_path, directory, device_gate=device_gate)
+                worker._l3_bins = replace(binaries, host_path=adapter)
+                worker._start_hierarchical(*start_args, **start_kwargs)
+                # Simpler normally defers this until the first CommDomain.
+                # Independent per-rank workloads need the same barrier.
+                worker._ensure_comm_base()
+                started = True
+                mode = "device pre-START" if device_gate else "HCCL stream release"
+                print(
+                    f"[RUN] rank start gate: {mode}, {len(dc.device_ids)} ranks, {runtime_name}", flush=True
+                )
+
+            worker._start_hierarchical = start
+            return worker
+
+        distributed_runner._construct_worker = construct
+        try:
+            yield
+            if not started:
+                raise RuntimeError("Golden could not install the rank start gate on the distributed worker")
+        finally:
+            distributed_runner._construct_worker = original
+
+
 def _dispatch(
     compiled: Any,
     specs: list[TensorSpec | ScalarSpec],
@@ -505,7 +794,8 @@ def _dispatch(
     ordered = _ordered_args(
         specs, tensors, scalar_specs_eff, ctypes_scalars=not _is_l3(compiled)
     )
-    compiled(*ordered, config=cfg)
+    with _rank_start(compiled, cfg):
+        compiled(*ordered, config=cfg)
 
 
 def _is_l3(compiled: Any) -> bool:
@@ -658,7 +948,7 @@ def _benchmark_and_report(
     # across rounds and let kernels clear their own signal windows.
     persistent = {"persistent": True, "reset_persistent_windows": False} if l3 else {}
     stats = None
-    with _Stage("benchmark"):
+    with _Stage("benchmark"), _rank_start(compiled, cfg):
         try:
             # The benchmark is a second, independent dispatch, so it takes the
             # same config as the correctness run — a program that sizes its
@@ -692,6 +982,7 @@ def _report_bench(stats: Any, compiled: Any, *, l3: bool, resident: bool) -> Non
         _report_effective(stats)
         if l3:
             _report_l3_per_rank(stats)
+            _report_rank_spread(stats.per_rank("effective"), stats.rounds)
     _report_raw_samples(stats, use_aicore=use_aicore)
     _report_task_slots(stats)
     if l3:
@@ -820,6 +1111,22 @@ def _report_aicore_wall(stats: Any, *, l3: bool) -> None:
     if l3:
         for pid, values in sorted(totals.items()):
             print(f"[RUN]     rank {pid}: aicore_wall_us {_eff_summary(values, digits=2)[1]}", flush=True)
+        _report_rank_spread(totals, stats.rounds)
+
+
+def _report_rank_spread(totals: dict[int, list[float]], rounds: int) -> None:
+    """Compare durations within each measured round, even when the slowest rank changes."""
+    if len(totals) < 2 or not rounds or any(
+        len(values) != rounds or not all(math.isfinite(t) and t > 0 for t in values)
+        for values in totals.values()
+    ):
+        return
+    gaps = sorted(max(row) - min(row) for row in zip(*totals.values(), strict=True))
+    print(
+        f"[RUN]   rank_duration_spread_us ({rounds} rounds) median={statistics.median(gaps):.2f} "
+        f"p95={gaps[math.ceil(0.95 * rounds) - 1]:.2f} max={gaps[-1]:.2f}",
+        flush=True,
+    )
 
 
 def _report_raw_samples(stats: Any, *, use_aicore: bool = False) -> None:
@@ -1347,11 +1654,12 @@ def _run_l3_resident(
             prepare_kwargs.update(persistent=True, reset_persistent_windows=reset_persistent_windows)
         if window_sources is not None and not external_windows:
             prepare_kwargs["window_sources"] = window_sources
-        if prepare_kwargs:
-            # Prewarm the runtime arena with the same ring sizing the dispatch uses.
-            prepared = compiled.prepare(run_config, **prepare_kwargs)
-        else:
-            prepared = compiled.prepare()
+        with _rank_start(compiled, run_config):
+            if prepare_kwargs:
+                # Prewarm the runtime arena with the same ring sizing the dispatch uses.
+                prepared = compiled.prepare(run_config, **prepare_kwargs)
+            else:
+                prepared = compiled.prepare()
         with prepared as rt:
             # (name, handle, is_stacked, worker_id) — is_stacked picks the matching
             # free below; worker_id is the card a whole-tensor buffer was allocated on.
@@ -1468,7 +1776,6 @@ def _run_l3_resident(
 
     # Benchmark: mirror pypto.runtime.benchmark's L3 capture around prepare().
     import sys  # noqa: PLC0415
-    import tempfile  # noqa: PLC0415
 
     # Private helpers: this resident path deliberately reuses benchmark()'s own
     # capture/parse rather than reimplementing the [STRACE] wire handling, but
@@ -1809,6 +2116,11 @@ def _run_pipeline(
         )
 
     benchmark_enabled = device_dispatch is None and _bench_enabled()
+    if benchmark_enabled and _rank_start_supported(compiled, cfg) is False:
+        # Keep correctness coverage for partial or dependent rank schedules,
+        # but never publish a multi-card timing without a common start.
+        print("[RUN] benchmark skipped: no uniform all-rank dispatch for the start gate", flush=True)
+        benchmark_enabled = False
     stepped = sorted(n for n, s in scalar_specs_eff.items() if s.has_benchmark_step)
     if benchmark_enabled and runtime_dir is not None and stepped:
         print(

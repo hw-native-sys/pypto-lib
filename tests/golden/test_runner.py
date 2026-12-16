@@ -18,6 +18,7 @@ import struct
 import sys
 import types
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -107,6 +108,189 @@ def test_a5_artifact_runtime_prefers_loaded_single_chip_runtime(tmp_path, capsys
     compiled = types.SimpleNamespace(_runtime_name="tensormap_and_ringbuffer")
     _report_a5_artifact_runtime(compiled, tmp_path, cfg)
     assert "tensormap_and_ringbuffer" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("limit, target, shard, eligible", [
+    ("count", "rank", "rank", True),
+    ("count", "rank", "0, rank", True),  # Unrolled round.
+    ("count", "rank", "2, rank", True),
+    ("count", "rank", "-1, rank", False),
+    ("count", "rank", "dynamic, rank", False),
+    ("count", "rank", "False, rank", False),
+    ("2", "rank", "rank", False),  # Partial group.
+    ("count", "0", "rank", False),  # All work goes to one worker.
+    ("count", "rank", "0", False),  # Writes can serialize ranks.
+])
+def test_rank_start_requires_independent_full_rank_loop(tmp_path, limit, target, shard, eligible):
+    from golden.runner import _is_collective_schedule
+
+    path = tmp_path / "host_orch.py"
+    path.write_text(f"""\
+def entry(orch, world_size):
+    with (_domain_provider or orch.allocate_domain)(workers=[*range(world_size)]):
+        count = world_size
+        for rank in range(0, {limit}, 1):
+            out = tensors["out"][{shard}, :]
+            add_chip_tensor_arg(args, orch._worker, out, TensorArgType.INOUT)
+            _submit_chip(orch, fn, args, config, {target})
+""")
+    assert _is_collective_schedule(path, 4) is eligible
+
+
+@pytest.mark.parametrize("limit, change, eligible", [
+    ("count", "", True),
+    ("2", "", False),
+    ("count", "rank = 0", False),
+    ("count", "if rank: out = tensors['x'][0, 0]", False),
+    ("count", "if rank: add_chip_tensor_arg(args, orch._worker, shared, TensorArgType.INOUT)", False),
+    ("count", "rank and add_chip_tensor_arg(args, orch._worker, shared, TensorArgType.INOUT)", False),
+    ("count", "args.append(out := shared)", False),
+    ("count", "args.add_tensor(make_tensor_arg(orch._worker, out), TensorArgType.INOUT)", True),
+    ("count", "args.add_tensor(make_tensor_arg(orch._worker, shared), TensorArgType.INOUT)", False),
+    ("count", "args.add_tensor(domain[rank].buffers[key].tensor(), TensorArgType.INOUT)", True),
+    ("count", "args.add_tensor(domain[0].buffers[key].tensor(), TensorArgType.INOUT)", False),
+])
+def test_rank_start_checks_each_sibling_rank_loop(tmp_path, limit, change, eligible):
+    from golden.runner import _is_collective_schedule
+
+    path = tmp_path / "host_orch.py"
+    path.write_text(f"""\
+def entry(orch, world_size):
+    for rank in range(world_size):
+        _submit_chip(orch, attention, args, config, rank)
+    count = world_size
+    for rank in range(0, {limit}, 1):
+        out = tensors["x"][0, rank]
+        {change}
+        add_chip_tensor_arg(args, orch._worker, out, TensorArgType.INOUT)
+        _submit_chip(orch, moe, args, config, rank)
+""")
+    assert _is_collective_schedule(path, 4) is eligible
+
+
+@pytest.mark.parametrize("world_size", [2, 4])
+@pytest.mark.parametrize("index, rounds, ranks, shard, eligible", [
+    ("step", "2", "count", "step, rank", True),
+    ("step", "dynamic_rounds", "count", "step, rank", False),
+    ("step", "2", "1", "step, rank", False),
+    ("step", "2", "count", "step, 0", False),
+    ("step", "2", "count", "other, rank", False),
+    ("rank", "2", "count", "rank", False),  # Inner loop shadows the round.
+])
+def test_rank_start_static_rounds(tmp_path, world_size, index, rounds, ranks, shard, eligible):
+    from golden.runner import _is_collective_schedule
+
+    path = tmp_path / "host_orch.py"
+    path.write_text(f"""\
+def entry(orch, world_size):
+    with (_domain_provider or orch.allocate_domain)(workers=[*range(world_size)]):
+        for {index} in range(0, {rounds}, 1):
+            count = world_size
+            for rank in range(0, {ranks}, 1):
+                tensors["out"] = tensors["x_next"][{shard}, :]
+                tensors["state"] = tensors["retired_signals"][rank, :]
+                add_chip_tensor_arg(args, orch._worker, tensors["out"], TensorArgType.INOUT)
+                add_chip_tensor_arg(args, orch._worker, tensors["state"], TensorArgType.INOUT)
+                _submit_chip(orch, fn, args, config, rank)
+""")
+    assert _is_collective_schedule(path, world_size) is eligible
+
+
+@pytest.mark.parametrize("before, after, eligible", [
+    ("(__ref_1,)", "(__ref_1, __ref_2)", True),
+    ("prepare_rank_column", "other", False),
+    ("tensors['x'][r,", "tensors['x'][0,", False),
+    ("tensors['x'][r,", "tensors['other'][r,", False),
+    ("tensors['row'] = __rank", "tensors['other'] = __rank", False),
+    ("[0][r]", "[0][0]", False),
+    ("[1][r]", "[1][0]", False),
+    ("else tensors['row']", "else shared", False),
+    ("[__ref][r]", "[__ref][0]", False),
+    ("add_tensor(__token", "add_tensor(shared", False),
+    ("_submit_chip(", "if r: _submit_chip(", False),
+])
+def test_rank_start_prepared_columns_and_external_windows(tmp_path, before, after, eligible):
+    from golden.runner import _is_collective_schedule
+
+    # DistributedCodegen prepares a host view and its wire descriptor together.
+    source = """\
+def entry(orch, world_size):
+    __rank_column_row = prepare_rank_column(callables, orch._worker, 'host.row', tensors['x'], (2, 4)) if 2 > 0 else None
+    for r in range(0, 2, 1):
+        if __rank_column_row is None:
+            tensors['row'] = tensors['x'][r, 0:4]
+        else:
+            tensors['row'] = __rank_column_row[0][r]
+        _ta_0 = TaskArgs()
+        add_chip_tensor_arg(_ta_0, orch._worker,
+                            __rank_column_row[1][r] if __rank_column_row is not None else tensors['row'],
+                            TensorArgType.INOUT, callables, 'chip', 0)
+        for __ref in dict.fromkeys((__ref_1,)):
+            __token = tensors['.domain_tokens'][__ref][r].tensor((1,), DataType.INT32)
+            _ta_0.add_tensor(__token, TensorArgType.INOUT)
+        _submit_chip(orch, callables['chip'], _ta_0, config, r)
+"""
+    assert source.count(before) == 1
+    path = tmp_path / "host_orch.py"
+    path.write_text(source.replace(before, after))
+    assert _is_collective_schedule(path, 2) is eligible
+
+
+@pytest.mark.parametrize("platform, runtime, device_gate", [
+    ("a5", "host_build_graph", True),
+    ("a5", "tensormap_and_ringbuffer", False),
+    ("a2a3", "tensormap_and_ringbuffer", False),
+])
+def test_rank_start_selects_barrier_and_restores_factory(tmp_path, platform, runtime, device_gate):
+    from golden.runner import _rank_start
+
+    @dataclass
+    class Binaries:
+        host_path: Path
+
+    class Worker:
+        _l3_bins = Binaries(Path("host.so"))
+
+        def _start_hierarchical(self):
+            assert self._l3_bins.host_path == adapter
+
+        def _ensure_comm_base(self):
+            raise RuntimeError("comm init failed")
+
+    dc = types.SimpleNamespace(device_ids=[3, 1])
+    compiled = types.SimpleNamespace(_distributed_config=dc, output_dir=tmp_path)
+    factory = MagicMock(return_value=Worker())
+    distributed_runner = types.SimpleNamespace(_construct_worker=factory)
+    adapter = tmp_path / "adapter.so"
+    with (
+        patch.object(sys.modules["pypto.runtime"], "distributed_runner", distributed_runner, create=True),
+        patch("golden.runner._is_collective_schedule", return_value=True),
+        patch("golden.runner._build_rank_start_adapter", return_value=adapter) as build,
+        pytest.raises(RuntimeError, match="comm init failed"),
+        _rank_start(compiled, types.SimpleNamespace(platform=platform)),
+    ):
+        worker = distributed_runner._construct_worker(dc, platform, runtime)
+        worker._start_hierarchical()
+    build.assert_called_once_with(Path("host.so"), tmp_path, device_gate=device_gate)
+    factory.assert_called_once_with(dc, platform, runtime, use_direct_mpi=False)
+    assert distributed_runner._construct_worker is factory
+
+
+def test_rank_start_rejects_worker_factory_bypass(tmp_path):
+    from golden.runner import _rank_start
+
+    dc = types.SimpleNamespace(device_ids=[0, 1])
+    compiled = types.SimpleNamespace(_distributed_config=dc, output_dir=tmp_path)
+    factory = MagicMock()
+    distributed_runner = types.SimpleNamespace(_construct_worker=factory)
+    with (
+        patch.object(sys.modules["pypto.runtime"], "distributed_runner", distributed_runner, create=True),
+        patch("golden.runner._is_collective_schedule", return_value=True),
+        pytest.raises(RuntimeError, match="could not install the rank start gate"),
+        _rank_start(compiled, types.SimpleNamespace(platform="a2a3")),
+    ):
+        distributed_runner._construct_worker(object(), "a2a3", "tensormap_and_ringbuffer")
+    assert distributed_runner._construct_worker is factory
 
 
 class _FakeCompiled:
@@ -1188,6 +1372,27 @@ class TestRuntimeDir:
         execute.assert_called_once()
         benchmark.assert_called_once()
         assert benchmark.call_args.args[0] is compiled
+
+    def test_unsupported_multi_card_schedule_validates_without_timing(self, tmp_path, monkeypatch, capsys):
+        compiled = _artifact(tmp_path)
+        compiled._distributed_config = types.SimpleNamespace(device_ids=[0, 1])
+        monkeypatch.setenv("PYPTO_BENCH", "1")
+        with (
+            _l3_abi_environment(),
+            patch("golden.runner._reload_from_dir", return_value=compiled),
+            patch("golden.runner._validate_compiled_spec_abi"),
+            patch("golden.runner._run_benchmark_l3") as benchmark,
+            patch("golden.runner._dispatch") as execute,
+        ):
+            result = run(
+                fn=object(), specs=[TensorSpec("x", [1], torch.float32)],
+                runtime_dir=str(tmp_path), config={"backend_type": "a2a3", "execution_mode": False},
+            )
+
+        assert result.passed and result.bench is None
+        execute.assert_called_once()
+        benchmark.assert_not_called()
+        assert "benchmark skipped: no uniform all-rank dispatch" in capsys.readouterr().out
 
     def test_runtime_dir_stepped_scalar_skips_requested_benchmark(
         self, tmp_path, monkeypatch, capsys,
@@ -3143,7 +3348,7 @@ class TestBenchLoopSizes:
     """
 
     def test_defaults_when_unset(self):
-        """Daily CI sets neither, so its perf baseline must stay 100/5."""
+        """Local defaults apply when the caller sets neither knob."""
         assert _bench_loop_sizes() == (100, 5)
 
     def test_env_overrides_both(self, monkeypatch):
@@ -3177,17 +3382,26 @@ class TestBenchReports:
             result.spans = (types.SimpleNamespace(name="chip.run.runner_run.aicore_wall", dur_us=duration),)
             return result
 
+        # Rank 11 is slower in round one, rank 10 in round two after summing its two dispatches.
         stats.rounds_dispatches = (
             {10: [invocation(10, 0, 15.0), invocation(10, 1, 25.0)], 11: [invocation(11, 0, 80.0)]},
-            {10: [invocation(10, 2, 19.0), invocation(10, 3, 27.0)], 11: [invocation(11, 1, 90.0)]},
+            {10: [invocation(10, 2, 49.0), invocation(10, 3, 47.0)], 11: [invocation(11, 1, 90.0)]},
         )
         stats.invocations = tuple(inv for row in stats.rounds_dispatches for invs in row.values() for inv in invs)
         _report_bench(stats, types.SimpleNamespace(), l3=True, resident=True)
         out = capsys.readouterr().out
-        assert "aicore_wall_us (2 rounds) min=80.00 median=85.00" in out
-        assert "rank 10: aicore_wall_us min=40.00 median=43.00" in out
-        assert "rank 10 raw n=4 aicore_wall_us=[15.0, 25.0, 19.0, 27.0]" in out
+        assert "aicore_wall_us (2 rounds) min=80.00 median=88.00 mean=88.00 max=96.00" in out
+        assert "rank 10: aicore_wall_us min=40.00 median=68.00" in out
+        assert "rank_duration_spread_us (2 rounds) median=23.00 p95=40.00 max=40.00" in out
+        assert "rank 10 raw n=4 aicore_wall_us=[15.0, 25.0, 49.0, 47.0]" in out
         assert "eff_us" not in out
+
+    @pytest.mark.parametrize("values", [[51.0], [0.0, 20.0], [float("nan"), 20.0]])
+    def test_rank_spread_requires_complete_rounds(self, values, capsys):
+        from golden.runner import _report_rank_spread
+
+        _report_rank_spread({10: [51.0, 38.0], 11: values}, 2)
+        assert capsys.readouterr().out == ""
 
     def test_raw_samples_omitted_without_invocations(self, capsys):
         _report_raw_samples(types.SimpleNamespace(invocations=()))
@@ -3270,14 +3484,7 @@ class TestBenchReports:
             "[RUN]       raw fin_us=[5.0, 12.0]",
         ]
 
-    def test_report_lines_stay_ci_safe(self, capsys):
-        """Daily CI's pattern selects the headline and only the headline.
-
-        The pattern is .github/workflows/daily_ci.yml's ``extract_perf``: it
-        matches the headline's full ``(N rounds) min=... median=... mean=``
-        shape, so a breakdown line cannot be picked up even if it spelled the
-        metric the same way. device_wall is no longer reported at all.
-        """
+    def test_effective_headline_is_distinct_from_rank_and_slot_summaries(self, capsys):
         import re
 
         # The multi-dispatch fake exercises every reporter, including the nested
@@ -3290,11 +3497,12 @@ class TestBenchReports:
             resident=True,
         )
         out = capsys.readouterr().out
-        ci_pattern = r"effective_us \(\d+ rounds\) min=[0-9.]+ median=[0-9.]+ mean=([0-9.]+)"
+        headline = r"effective_us \(\d+ rounds\) min=[0-9.]+ median=([0-9.]+)"
         assert "raw samples: ranks=2 rounds=2 warmup=1" in out
-        assert re.findall(ci_pattern, out) == ["99.7"]  # mean of [99.0, 100.4]
+        assert re.findall(headline, out) == ["99.7"]
+        assert "rank_duration_spread_us (2 rounds) median=49.20 p95=49.40 max=49.40" in out
         # Even with every breakdown line respelled, the pattern still picks one.
-        assert re.findall(ci_pattern, out.replace("eff_us", "effective_us")) == ["99.7"]
+        assert re.findall(headline, out.replace("eff_us", "effective_us")) == ["99.7"]
         assert "device_wall" not in out
         assert "rank 10: eff_us min=50.0 median=50.5 mean=50.5 max=51.0" in out
         assert "slot 1 (decode_orch): eff_us" in out

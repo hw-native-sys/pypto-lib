@@ -311,19 +311,22 @@ def checked_benchmark(payload, sampling):
 
 
 def rank_median(rows, case, sampling, *, metric, require_positive):
+    """Sum dispatches per rank, then take the median of the round maxima."""
     if not rows or len(rows) != sampling["rounds"] or len(rows[0]) != case["device_count"]:
         raise InvalidTimingError(f"{metric} rounds or ranks are incomplete")
-    totals = {}
+    round_times = []
     for row in rows:
         if set(row) != set(rows[0]):
             raise InvalidTimingError(f"a rank is missing from a measured {metric} round")
+        rank_totals = []
         for pid, dispatches in row.items():
             if require_positive and (
                 not dispatches or any(value is None or not math.isfinite(value) or value <= 0 for value in dispatches)
             ):
                 raise InvalidTimingError(f"{metric} timing missing or invalid for rank {pid}")
-            totals.setdefault(pid, []).append(sum(dispatches))
-    return min(statistics.median(values) for values in totals.values())
+            rank_totals.append(sum(dispatches))
+        round_times.append(max(rank_totals))
+    return statistics.median(round_times)
 
 
 def effective_us(payload, case, sampling):
@@ -333,7 +336,7 @@ def effective_us(payload, case, sampling):
 
 
 def median_timing(payload, case, sampling, platform):
-    """Return the case's metric and lowest median of per-rank round totals."""
+    """Return the case's metric and median round time."""
     bench = checked_benchmark(payload, sampling)
     rows = bench["samples"]
     metric = "Effective"
@@ -368,8 +371,8 @@ def submit_command(case, case_dir, sampling):
 
 
 def render_report(manifest, results):
-    lines = ["Single-card median or lowest per-rank median, after summing dispatches per round.",
-             "Compare only results with the same metric.",
+    lines = ["Each round sums dispatches per rank and uses the longest rank time.",
+             "Compare medians only across runs with the same metric and aggregation.",
              "", "| Case | Metric | Median (us) |", "| --- | --- | --- |"]
     for case in manifest["cases"]:
         metric, value = results.get(case["case_id"], ("-", "-"))

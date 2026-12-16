@@ -185,13 +185,14 @@ def projection_groups(topology, replicas):
 
 
 def select_projection_degree(measurements, *, attention, chunk_size):
-    """Select a qualified paired wall-time winner for one attention and chunk size."""
+    """Compare paired host latencies or medians of the maximum device time in each round."""
     import math
 
     identity = ("metric", "baseline_id", "topology_id", "input_id", "rounds", "warmup")
     rows = [r for r in measurements if r.get("attention") == attention and r.get("chunk_size") == chunk_size]
     rows = [r for r in rows if r.get("qualified") is True and all(key in r for key in identity)]
-    rows = [r for r in rows if r["metric"] in ("public_submit_to_result_median_us", "fastest_rank_device_median_us")]
+    metrics = ("public_submit_to_result_median_us", "per_round_max_device_median_us")
+    rows = [r for r in rows if r["metric"] in metrics]
     rows = [r for r in rows if math.isfinite(float(r.get("wall_median_us", math.nan))) and r["wall_median_us"] > 0]
     baselines = [r for r in rows if r.get("d") == 8]
     winners = []
