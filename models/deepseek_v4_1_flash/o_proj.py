@@ -45,14 +45,19 @@ def _quant_panel(
     rounded: pl.Tile[[tile_rows, 128], pl.BF16, pl.Mem.Vec],  # noqa: F821
     valid_rows: pl.Scalar[pl.INDEX],
     quant_bytes: pl.Tile[[tile_rows * 128], pl.INT8, pl.Mem.Vec],  # noqa: F821
-    scale_pairs: pl.Tile[[tile_rows * 2], pl.UINT16, pl.Mem.Vec],  # noqa: F821
+    scale_pairs: pl.Tile[[(tile_rows + 31) // 32 * 64], pl.UINT16, pl.Mem.Vec],  # noqa: F821
     row_codes: pl.Tile[[tile_rows * 4], pl.UINT16, pl.Mem.Vec],  # noqa: F821
     compact_tail: pl.constexpr,
     full_panel: pl.constexpr,
     pair_unroll: pl.constexpr,
 ):
     flat = pl.reshape(rounded, [tile_rows * 128])
-    scale_bytes = pl.reinterpret_view(scale_pairs, pl.UINT8, shape=[tile_rows * 4])
+    if tile_rows == 16:
+        planes = pl.tile.reshape(scale_pairs, [1, 64])
+        first_plane = pl.tile.slice(planes, [1, 32], [0, 0])
+        scale_bytes = pl.reinterpret_view(first_plane, pl.UINT8, shape=[64])
+    else:
+        scale_bytes = pl.reinterpret_view(scale_pairs, pl.UINT8, shape=[tile_rows * 4])
     quant_words = pl.reinterpret_view(quant_bytes, pl.UINT32, shape=[tile_rows * 32])
     if compact_tail:
         scale_blocks = (valid_rows + 15) // 16
@@ -130,12 +135,19 @@ def _quant_panel_nz(
     tile_rows: pl.constexpr,
     rounded: pl.Tile[[tile_rows, 128], pl.BF16, pl.Mem.Vec],  # noqa: F821
     quant_bytes: pl.Tile[[tile_rows * 128], pl.INT8, pl.Mem.Vec],  # noqa: F821
-    scale_pairs: pl.Tile[[tile_rows * 2], pl.UINT16, pl.Mem.Vec],  # noqa: F821
+    scale_pairs: pl.Tile[[(tile_rows + 31) // 32 * 64], pl.UINT16, pl.Mem.Vec],  # noqa: F821
     row_codes: pl.Tile[[tile_rows * 4], pl.UINT16, pl.Mem.Vec],  # noqa: F821
     nz_output: pl.Tile[[tile_rows, 64], pl.BF16, pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)],  # noqa: F821
 ):
     flat = pl.reshape(rounded, [tile_rows * 128])
-    scale_bytes = pl.reinterpret_view(scale_pairs, pl.UINT8, shape=[tile_rows * 4])
+    # The standalone projection also type-checks this helper for 16 rows.
+    # Keep the 64-lane store capacity and expose only the 32 live pairs.
+    if tile_rows == 16:
+        planes = pl.tile.reshape(scale_pairs, [1, 64])
+        first_plane = pl.tile.slice(planes, [1, 32], [0, 0])
+        scale_bytes = pl.reinterpret_view(first_plane, pl.UINT8, shape=[64])
+    else:
+        scale_bytes = pl.reinterpret_view(scale_pairs, pl.UINT8, shape=[tile_rows * 4])
     quant_words = pl.reinterpret_view(quant_bytes, pl.UINT32, shape=[tile_rows * 32])
     q_bf_flat = pl.tile.reinterpret_view(quant_bytes, pl.BF16, shape=[tile_rows * 64])
     with pl.reg_scope(auto_sync=False):
@@ -558,6 +570,8 @@ def _m128_vector(
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     ROWS: pl.constexpr,
+    READS: pl.constexpr,
+    BANKS: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     worker = pl.tile.get_block_idx()
@@ -567,83 +581,106 @@ def _m128_vector(
         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, stage)
     for stage in pl.unroll(3, 5):
         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, stage)
-    for tick in pl.unroll(2):
-        raw_w: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("m128_epi", slots=4)[tick], pl.Mem.Vec] = pl.tile.load(weight, [worker * 256 + lane * 128, tick * 256], [128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+    pl.static_assert(READS == 2 or READS == 3, "expect two or three Wv reads")
+    pl.static_assert(BANKS == READS + 2, "reserve two Wv packing slots")
+    # Keep separate cursors for raw Wv panels and the two alternating NZ tiles.
+    for tick in pl.unroll(READS):
+        raw_w: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("m128_epi", slots=BANKS)[tick], pl.Mem.Vec] = pl.tile.load(weight, [worker * 256 + lane * 128, tick * 256], [128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 2 + tick)
     for tick in pl.unroll(16):
-        raw_slot = tick % 2
+        raw_slot = tick % READS
+        nz_slot = tick % 2
         l1_slot = tick % 4
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 2 + raw_slot)
-        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 3 + raw_slot)
-        raw: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("m128_epi", slots=4)[raw_slot], pl.Mem.Vec] = pl.tile.create([128, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Vec)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 3 + nz_slot)
+        raw: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("m128_epi", slots=BANKS)[raw_slot], pl.Mem.Vec] = pl.tile.create([128, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Vec)
         packed = pl.tile.reinterpret_view(pl.tile.reinterpret_view(raw, pl.INT8), pl.BF16, shape=[16384])
-        # A dynamic slot index drops the compact TileView at reg.store; select constant slots.
-        if raw_slot == 0:
-            nz: pl.Tile[[128, 128], pl.BF16, pl.MemRef("m128_epi", slots=4)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([128, 128], pl.BF16, target_memory=pl.Mem.Vec)
+        # reg.store needs a constant slot index to retain the compact TileView.
+        if nz_slot == 0:
+            nz: pl.Tile[[128, 128], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[READS], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([128, 128], pl.BF16, target_memory=pl.Mem.Vec)
         else:
-            nz: pl.Tile[[128, 128], pl.BF16, pl.MemRef("m128_epi", slots=4)[3], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([128, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            nz: pl.Tile[[128, 128], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[READS + 1], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([128, 128], pl.BF16, target_memory=pl.Mem.Vec)
         with pl.reg_scope(auto_sync=False):
             for row in pl.hardware_loop(128):
                 words_wv = pl.reg.load(packed, offset=row * 128, lanes=128)
                 written_wv = pl.reg.store(nz, offset=row * 16, value=words_wv, block_stride=129)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 2 + raw_slot)
-        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 3 + raw_slot)
-        if tick + 2 < 16:
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 3 + nz_slot)
+        if tick + READS < 16:
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 2 + raw_slot)
-            next_raw: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("m128_epi", slots=4)[raw_slot], pl.Mem.Vec] = pl.tile.load(weight, [worker * 256 + lane * 128, (tick + 2) * 256], [128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+            next_raw: pl.Tile[[128, 256], pl.FP8E4M3FN, pl.MemRef("m128_epi", slots=BANKS)[raw_slot], pl.Mem.Vec] = pl.tile.load(weight, [worker * 256 + lane * 128, (tick + READS) * 256], [128, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 2 + raw_slot)
         else:
-            o_step = tick + 2 - 16
+            # With three reads the last Wv tile consumes event 2 before
+            # the third O-B read can post to that event again.
+            o_step = tick + READS - 16
             col_k = (worker + o_step) % 32 * 256
-            raw_o: pl.Tile[[80, 256], pl.FP8E4M3FN, pl.MemRef("m128_o_raw", slots=2)[o_step], pl.Mem.Vec] = pl.tile.load(wo, [worker * 160 + lane * 80, col_k], [80, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+            raw_o: pl.Tile[[80, 256], pl.FP8E4M3FN, pl.MemRef("m128_o_raw", slots=READS)[o_step], pl.Mem.Vec] = pl.tile.load(wo, [worker * 160 + lane * 80, col_k], [80, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, o_step)
-        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 3 + raw_slot)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 3 + nz_slot)
         target: pl.Tile[[256, 128], pl.BF16, pl.MemRef("m128_b", slots=4)[l1_slot], pl.Mem.Mat] = pl.tile.create([256, 128], pl.BF16, target_memory=pl.Mem.Mat)
         pl.system.wait_intra_block(pl.cast(lane * 16 + l1_slot, pl.INT32), pipe=pl.PipeType.MTE3)
         pushed = pl.tile.assemble(target, nz, [lane * 128, 0])
         pl.system.set_intra_block(pl.cast(lane * 16 + l1_slot, pl.INT32), pipe=pl.PipeType.MTE3)
-        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 3 + raw_slot)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 3 + nz_slot)
     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+    if READS == 3:
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 4)
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
     # Publish the epilogue UB stage before the last Wv MADs.
     pl.system.set_intra_block(pl.cast(9 + lane * 16, pl.INT32), pipe=pl.PipeType.V)
-    # The quantization mailbox reuses Wv raw slot 0 and the quant scratch reuses slot 1;
-    # both Wv raw slots are drained before the Wv epilogue begins.
-    pool: pl.Tile[[1, ROWS * 128], pl.BF16, pl.MemRef("m128_epi", slots=4)[0], pl.Mem.Vec] = pl.tile.create([1, ROWS * 128], pl.BF16, target_memory=pl.Mem.Vec)
+    # Slots 0 and 1 now hold the mailbox and quantization scratch.
+    # With three reads, all Wv writes to slots 2..4 have drained, so
+    # those slots can stage O-B weights until the final panel.
+    pool: pl.Tile[[1, ROWS * 128], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[0], pl.Mem.Vec] = pl.tile.create([1, ROWS * 128], pl.BF16, target_memory=pl.Mem.Vec)
     mailbox = pl.tile.reshape(pool, [ROWS, 128])
-    scratch: pl.Tile[[1, ROWS * 70], pl.BF16, pl.MemRef("m128_epi", slots=4)[1], pl.Mem.Vec] = pl.tile.create([1, ROWS * 70], pl.BF16, target_memory=pl.Mem.Vec)
+    scratch: pl.Tile[[1, ROWS * 70], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[1], pl.Mem.Vec] = pl.tile.create([1, ROWS * 70], pl.BF16, target_memory=pl.Mem.Vec)
     raw_q = pl.tile.slice(scratch, [1, ROWS * 64], [0, 0])
     raw_c = pl.tile.slice(scratch, [1, ROWS * 4], [0, ROWS * 66])
     quant = pl.tile.reinterpret_view(raw_q, pl.INT8, shape=[ROWS * 128])
-    scale_store: pl.Tile[[1, ROWS * 2], pl.UINT16, pl.MemRef("m128_sf"), pl.Mem.Vec] = pl.tile.create([1, ROWS * 2], pl.UINT16, target_memory=pl.Mem.Vec)
-    pairs = pl.tile.reshape(scale_store, [ROWS * 2])
+    if ROWS == 16:
+        # The permute generates a 64-lane vector even when only 32 lanes are written.
+        pad_store: pl.Tile[[1, 64], pl.UINT16, pl.MemRef("m128_sf"), pl.Mem.Vec] = pl.tile.create([1, 64], pl.UINT16, target_memory=pl.Mem.Vec)
+        pairs = pl.tile.reshape(pad_store, [64])
+    else:
+        scale_store: pl.Tile[[1, ROWS * 2], pl.UINT16, pl.MemRef("m128_sf"), pl.Mem.Vec] = pl.tile.create([1, ROWS * 2], pl.UINT16, target_memory=pl.Mem.Vec)
+        pairs = pl.tile.reshape(scale_store, [ROWS * 2])
     codes_tmp = pl.tile.reinterpret_view(raw_c, pl.UINT16, shape=[ROWS * 4])
     for step in pl.unroll(2):
-        raw_slot = step % 2
+        raw_slot = step % READS
         nz_slot = step % 3
         l1_slot = step % 4
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, raw_slot)
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, nz_slot)
-        pre_raw_o_read: pl.Tile[[80, 256], pl.FP8E4M3FN, pl.MemRef("m128_o_raw", slots=2)[raw_slot], pl.Mem.Vec] = pl.tile.create([80, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Vec)
+        pre_raw_o_read: pl.Tile[[80, 256], pl.FP8E4M3FN, pl.MemRef("m128_o_raw", slots=READS)[raw_slot], pl.Mem.Vec] = pl.tile.create([80, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Vec)
         pre_packed_o = pl.tile.reinterpret_view(pl.tile.reinterpret_view(pre_raw_o_read, pl.INT8), pl.BF16, shape=[10240])
         if nz_slot == 0:
-            pre_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[0], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            if READS == 3:
+                pre_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            else:
+                pre_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[0], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
         elif nz_slot == 1:
-            pre_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[1], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            if READS == 3:
+                pre_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[3], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            else:
+                pre_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[1], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
         else:
-            pre_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            if READS == 3:
+                pre_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[4], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            else:
+                pre_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
         with pl.reg_scope(auto_sync=False):
             for row in pl.hardware_loop(80):
                 pre_words_o = pl.reg.load(pre_packed_o, offset=row * 128, lanes=128)
                 pre_written_o = pl.reg.store(pre_nz_o, offset=row * 16, value=pre_words_o, block_stride=81)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, raw_slot)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, nz_slot)
-        if step + 2 < 32:
+        if step + READS < 32:
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, raw_slot)
-            col_k = (worker + step + 2) % 32 * 256
-            pre_next_o: pl.Tile[[80, 256], pl.FP8E4M3FN, pl.MemRef("m128_o_raw", slots=2)[raw_slot], pl.Mem.Vec] = pl.tile.load(wo, [worker * 160 + lane * 80, col_k], [80, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+            col_k = (worker + step + READS) % 32 * 256
+            pre_next_o: pl.Tile[[80, 256], pl.FP8E4M3FN, pl.MemRef("m128_o_raw", slots=READS)[raw_slot], pl.Mem.Vec] = pl.tile.load(wo, [worker * 160 + lane * 80, col_k], [80, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, raw_slot)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, nz_slot)
         pre_target_o: pl.Tile[[160, 128], pl.BF16, pl.MemRef("m128_b", slots=4)[l1_slot], pl.Mem.Mat] = pl.tile.create([160, 128], pl.BF16, target_memory=pl.Mem.Mat)
@@ -653,7 +690,10 @@ def _m128_vector(
         pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, nz_slot)
     pl.system.wait_intra_block(pl.cast(9 + lane * 16, pl.INT32), pipe=pl.PipeType.V)
     pl.tile.mark_remote_written(mailbox)
-    q_nz: pl.Tile[[ROWS, 64], pl.BF16, pl.MemRef("m128_epi", slots=4)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([ROWS, 64], pl.BF16, target_memory=pl.Mem.Vec)
+    if READS == 3:
+        q_nz: pl.Tile[[ROWS, 64], pl.BF16, pl.MemRef("m128_q_pack"), pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([ROWS, 64], pl.BF16, target_memory=pl.Mem.Vec)
+    else:
+        q_nz: pl.Tile[[ROWS, 64], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([ROWS, 64], pl.BF16, target_memory=pl.Mem.Vec)
     if ROWS == 128:
         q, codes = _quant_panel_nz(ROWS, mailbox, quant, pairs, codes_tmp, q_nz)
     else:
@@ -695,29 +735,38 @@ def _m128_vector(
         ms = pl.store(codes, [0, worker * 128 + lane * 64], ms)
     pl.system.set_intra_block(pl.cast(13 + lane * 16, pl.INT32), pipe=pl.PipeType.MTE3)
     for step in pl.unroll(2, 32):
-        raw_slot = step % 2
+        raw_slot = step % READS
         nz_slot = step % 3
         l1_slot = step % 4
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, raw_slot)
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, nz_slot)
-        post_raw_o_read: pl.Tile[[80, 256], pl.FP8E4M3FN, pl.MemRef("m128_o_raw", slots=2)[raw_slot], pl.Mem.Vec] = pl.tile.create([80, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Vec)
+        post_raw_o_read: pl.Tile[[80, 256], pl.FP8E4M3FN, pl.MemRef("m128_o_raw", slots=READS)[raw_slot], pl.Mem.Vec] = pl.tile.create([80, 256], pl.FP8E4M3FN, target_memory=pl.Mem.Vec)
         post_packed_o = pl.tile.reinterpret_view(pl.tile.reinterpret_view(post_raw_o_read, pl.INT8), pl.BF16, shape=[10240])
         if nz_slot == 0:
-            post_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[0], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            if READS == 3:
+                post_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            else:
+                post_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[0], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
         elif nz_slot == 1:
-            post_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[1], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            if READS == 3:
+                post_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[3], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            else:
+                post_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[1], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
         else:
-            post_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            if READS == 3:
+                post_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_epi", slots=BANKS)[4], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
+            else:
+                post_nz_o: pl.Tile[[80, 128], pl.BF16, pl.MemRef("m128_o_nz", slots=3)[2], pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([80, 128], pl.BF16, target_memory=pl.Mem.Vec)
         with pl.reg_scope(auto_sync=False):
             for row in pl.hardware_loop(80):
                 post_words_o = pl.reg.load(post_packed_o, offset=row * 128, lanes=128)
                 post_written_o = pl.reg.store(post_nz_o, offset=row * 16, value=post_words_o, block_stride=81)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, raw_slot)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, nz_slot)
-        if step + 2 < 32:
+        if step + READS < 32:
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, raw_slot)
-            col_k = (worker + step + 2) % 32 * 256
-            post_next_o: pl.Tile[[80, 256], pl.FP8E4M3FN, pl.MemRef("m128_o_raw", slots=2)[raw_slot], pl.Mem.Vec] = pl.tile.load(wo, [worker * 160 + lane * 80, col_k], [80, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+            col_k = (worker + step + READS) % 32 * 256
+            post_next_o: pl.Tile[[80, 256], pl.FP8E4M3FN, pl.MemRef("m128_o_raw", slots=READS)[raw_slot], pl.Mem.Vec] = pl.tile.load(wo, [worker * 160 + lane * 80, col_k], [80, 256], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, raw_slot)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, nz_slot)
         post_target_o: pl.Tile[[160, 128], pl.BF16, pl.MemRef("m128_b", slots=4)[l1_slot], pl.Mem.Mat] = pl.tile.create([160, 128], pl.BF16, target_memory=pl.Mem.Mat)
@@ -730,6 +779,8 @@ def _m128_vector(
         pl.system.wait_intra_block(pl.cast(4 + lane * 16 + slot, pl.INT32), pipe=pl.PipeType.MTE3)
     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
     pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+    if READS == 3:
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
     pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
@@ -749,9 +800,11 @@ def _m128_group(
     ms: pl.InOut[pl.Tensor],
     y: pl.Out[pl.Tensor],
     ROWS: pl.constexpr,
+    READS: pl.constexpr,
+    BANKS: pl.constexpr,
 ):
     mid, ms, y = _m128_cube(x, xs, wvs, wos, mid, ms, y, ROWS)
-    mid, ms = _m128_vector(wv, wo, mid, ms, ROWS)
+    mid, ms = _m128_vector(wv, wo, mid, ms, ROWS, READS, BANKS)
     return mid, ms, y
 
 
@@ -769,9 +822,11 @@ def _m128_pipeline(
     deps: pl.Array[1, pl.TASK_ID],
     dep_count: pl.constexpr,
     ROWS: pl.constexpr,
+    READS: pl.constexpr,
+    BANKS: pl.constexpr,
 ):
     with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection", deps=[deps[i] for i in range(dep_count)]) as ready:
-        mid, ms, y = _m128_group(x, xs, wv, wvs, wo, wos, mid, ms, y, ROWS)
+        mid, ms, y = _m128_group(x, xs, wv, wvs, wo, wos, mid, ms, y, ROWS, READS, BANKS)
     return ready
 
 
@@ -2530,8 +2585,16 @@ def _tail_cube(
                             k = (panel * 256 + tick * 256) % 8192
                         else:
                             k = tick * 256
-                        ob_a_in: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(mid, [row, k], [OB_ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
-                        pl.tile.set_validshape(ob_a_in, OB_ROWS, 256)
+                        if FULL:
+                            # A contiguous 256 x 256 panel occupies 16,384
+                            # groups of four bytes in the MX transfer view.
+                            pl.static_assert(OB_ROWS == 256, "expected a full O-B panel")
+                            ob_a_in_band = pl.tensor.view(mid, [OB_ROWS, 8192], offsets=[row, 0])
+                            ob_a_in_flat = pl.tensor.view(ob_a_in_band, [524288, 4], layout=pl.MX_A_ZZ)
+                            ob_a_in_nz: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(ob_a_in_flat, [k * 64, 0], [16384, 4], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+                        else:
+                            ob_a_in: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[write], pl.Mem.Mat] = pl.load(mid, [row, k], [OB_ROWS, 256], valid_shape=[live, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+                            pl.tile.set_validshape(ob_a_in, OB_ROWS, 256)
                         if row > 0 or tick >= 3:
                             ob_b_in: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[write], pl.Mem.Mat] = pl.load(wo, [col, k], [160, 256], target_memory=pl.Mem.Mat)
                             pl.tile.set_validshape(ob_b_in, 160, 256)
@@ -2580,8 +2643,13 @@ def _tail_cube(
                             pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
                             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
                             next_k2 = (panel + step - 29) % 32 * 256
-                            ob_next_a: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.load(mid, [row + OB_ROWS, next_k2], [OB_ROWS, 256], valid_shape=[pl.min(OB_ROWS, active - row - OB_ROWS), 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
-                            pl.tile.set_validshape(ob_next_a, OB_ROWS, 256)
+                            if FULL:
+                                ob_next_a_band = pl.tensor.view(mid, [OB_ROWS, 8192], offsets=[row + OB_ROWS, 0])
+                                ob_next_a_flat = pl.tensor.view(ob_next_a_band, [524288, 4], layout=pl.MX_A_ZZ)
+                                ob_next_a_nz: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.load(ob_next_a_flat, [next_k2 * 64, 0], [16384, 4], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+                            else:
+                                ob_next_a: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.load(mid, [row + OB_ROWS, next_k2], [OB_ROWS, 256], valid_shape=[pl.min(OB_ROWS, active - row - OB_ROWS), 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+                                pl.tile.set_validshape(ob_next_a, OB_ROWS, 256)
                             ob_next_b: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.load(wo, [col, next_k2], [160, 256], target_memory=pl.Mem.Mat)
                             pl.tile.set_validshape(ob_next_b, 160, 256)
                             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
@@ -2692,8 +2760,9 @@ def _tail_cube(
                         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
                         pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
                         next_k2 = (panel + step - 29) % 32 * 256
-                        ob_next_a: pl.Tile[[OB_ROWS, 256], pl.FP8E4M3FN, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.load(mid, [row + OB_ROWS, next_k2], [OB_ROWS, 256], valid_shape=[pl.min(OB_ROWS, active - row - OB_ROWS), 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
-                        pl.tile.set_validshape(ob_next_a, OB_ROWS, 256)
+                        ob_next_a_band = pl.tensor.view(mid, [OB_ROWS, 8192], offsets=[row + OB_ROWS, 0])
+                        ob_next_a_flat = pl.tensor.view(ob_next_a_band, [524288, 4], layout=pl.MX_A_ZZ)
+                        ob_next_a_nz: pl.Tile[[16384, 4], pl.FP8E8M0, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.load(ob_next_a_flat, [next_k2 * 64, 0], [16384, 4], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
                         ob_next_b: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.load(wo, [col, next_k2], [160, 256], target_memory=pl.Mem.Mat)
                         pl.tile.set_validshape(ob_next_b, 160, 256)
                         pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
@@ -2746,16 +2815,26 @@ def _tail_vector(
             pl.system.wait_intra_block(1, pipe=pl.PipeType.V)
             pl.tile.mark_remote_written(mailbox)
             if FULL:
-                q, codes = _quant_panel(ROWS, mailbox, live, quant, pairs, codes_tmp, False, True, 4)
+                # Each vector lane packs four NZ columns of 32 bytes.
+                pl.static_assert(ROWS == 256, "expected a full Wv panel")
+                q_nz: pl.Tile[[ROWS, 64], pl.BF16, pl.MemRef("tail_q_pack"), pl.Mem.Vec, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512, compact=pl.CompactMode.row_plus_one)] = pl.tile.create([ROWS, 64], pl.BF16, target_memory=pl.Mem.Vec)
+                q, codes = _quant_panel_nz(ROWS, mailbox, quant, pairs, codes_tmp, q_nz)
             else:
                 q, codes = _quant_panel(ROWS, mailbox, live, quant, pairs, codes_tmp, True, False, 1)
             if row + ROWS < active or panel + pl.tile.get_block_num() < WORKERS:
                 pl.system.set_intra_block(2, pipe=pl.PipeType.V)
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-            q_live = pl.set_validshape(q, live, 128)
             s_live = pl.set_validshape(codes, (live + 15) // 16, 64)
-            mid = pl.store(q_live, [row, panel * 256 + lane * 128], mid)
+            if FULL:
+                packed: pl.Tile[[4, 8224], pl.FP8E8M0, pl.MemRef("tail_q_pack"), pl.Mem.Vec] = pl.tile.create([4, 8224], pl.FP8E8M0, target_memory=pl.Mem.Vec)
+                # Strip the 32-byte UB pad after each 8 KiB column.
+                # The two lanes publish adjacent halves of a 64 KiB panel.
+                band_data = pl.set_validshape(packed, 4, 8192)
+                mid = pl.store(band_data, [row + panel * 8 + lane * 4, 0], mid)
+            else:
+                q_live = pl.set_validshape(q, live, 128)
+                mid = pl.store(q_live, [row, panel * 256 + lane * 128], mid)
             ms = pl.store(s_live, [row // 16, panel * 128 + lane * 64], ms)
             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
@@ -4069,20 +4148,20 @@ def _task(
     # Larger batches overlap O-B with quantization of later Wv panels.
     # Returns the task that completes the launch(es) it issued.
     if fused:
+        # A third outstanding weight read hides latency through 64 rows.
+        # Each setting reserves two more slots for NZ packing.
         if active <= 16:
-            ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 64, 64, False)
+            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 16, 3, 5)
         elif active <= 32:
-            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 32)
+            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 32, 3, 5)
         elif active <= 64:
-            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 64)
+            ready = _m128_pipeline(x, xs, wv, wvs, mid, ms, wo, wos, y, deps, dep_count, 64, 3, 5)
         elif active == 192:
             ready = _small_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 192, 192, 3)
         elif active == 256:
             ready = _fused256_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 256, 256)
         elif active > 256:
-            if active % 256 == 0:
-                ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 256, 256, True)
-            elif active <= 384 or (active > 512 and active <= 576):
+            if active <= 384 or (active > 512 and active <= 576):
                 ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 192, 192, False)
             else:
                 ready = _tail_pipeline(x, xs, wv, wvs, mid, ms, active, wo, wos, y, True, True, deps, dep_count, 256, 256, False)
@@ -4135,7 +4214,15 @@ def mx_o_projection(
         if not prefill and pl.system.available_cluster_count() == WORKERS:
             if active > 64 and active <= 128:
                 mid_nz = pl.create_tensor([128, 4096], dtype=pl.BF16, layout=pl.NZ)
-                done = _m128_pipeline(x, xs, wv, wvs, mid_nz, ms, wo, wos, target, None, 0, 128)
+                done = _m128_pipeline(x, xs, wv, wvs, mid_nz, ms, wo, wos, target, None, 0, 128, 2, 4)
+            elif active > 256 and active % 256 == 0:
+                # Keep each 256-row block in the format O-B consumes.
+                # The MX view transfers the packed bytes without a second transpose.
+                packed_mid = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E8M0)
+                done = _tail_pipeline(
+                    x, xs, wv, wvs, packed_mid, ms, active, wo, wos, target,
+                    True, True, None, 0, 256, 256, True,
+                )
             else:
                 mid = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
                 done = _task(x, xs, wv, wvs, mid, ms, active, wo, wos, target, True, True, None, 0)
@@ -4385,7 +4472,8 @@ if __name__ == "__main__":
     cases = (
         (0, True, False), (1, True, False), (17, True, False), (32, False, False), (64, False, False),
         (72, False, False), (80, False, False), (80, False, True), (81, False, False), (128, False, False),
-        (129, True, False), (129, True, True), (256, False, False), (384, False, False), (1025, False, True),
+        (129, True, False), (129, True, True), (256, False, False), (384, False, False),
+        (512, False, False), (1025, False, True),
     )
     if args.tokens is not None:
         cases = ((args.tokens, not args.unpadded, args.prefill),)

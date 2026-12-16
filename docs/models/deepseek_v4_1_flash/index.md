@@ -64,6 +64,52 @@ ranks in both phases, and the vocabulary projection can be sharded independently
 model to propose three tokens. The target model verifies the draft and applies
 rejection sampling.
 
+### Static EPLB placement for decode
+
+Call [`plan_eplb_layer`](../../../models/deepseek_v4_1_flash/utils.py)
+offline for each target and draft layer. Supply logical expert IDs before
+replica selection in a CPU INT32 or INT64 tensor of shape
+`[steps, source_ranks, rows, topk]`. Preserve row and lane order and mark
+inactive entries with `-1`. Use the layer ID passed to the gate, before
+reducing it modulo the number of weight banks. Optional `prefixes` give
+equally weighted active row counts. Pass `replica_count` to preserve a
+fixed number of copies per expert.
+
+The standard EP8 target layout has 384 logical experts and 48 slots per
+rank, with no replicas. The example below reserves **49 slots per rank**
+(392 physical slots). Configure the EPLB-aware harness with
+`--ep 8 --eplb --experts-per-rank 49 --logical-experts 384` and allocate
+the corresponding weight banks before using this plan. A trace with 256 rows per rank can
+cover several decode batches.
+
+```python
+from utils import plan_eplb_layer
+
+l2p, counts, packed = plan_eplb_layer(
+    routes, experts=384, slots_per_rank=49, layer=layer,
+    prefixes=[4, 8, 16, 32, 64, 128, 256],
+)
+```
+
+Pack logical expert `packed[rank, slot]` into that physical slot for W1,
+W2, W3 and their scales. Keep gate weights and biases in logical order.
+Concatenate `l2p` and `counts` separately in bank order for the EPLB
+routing inputs. The mapping width must match the compiled replica limit.
+All ranks must use the same tables and matching weights. Changing the
+tables alone would select the wrong experts.
+
+The stock decode and DSpark runners disable EPLB. In an EPLB-enabled
+composition, pass the target tables as `eplb_l2p` and `eplb_rc` to
+`decode_fwd`, which forwards them to both `decode_encoder` and
+`decode_decoder`. For DSpark, pass those tables and `draft_eplb_l2p` and
+`draft_eplb_rc` to `_decode_fwd_dspark_body`. Set `use_eplb=True` in the
+composition. Independently planned layers require separate weight banks.
+Layers sharing one bank must share its placement and packed weights.
+
+Leave `--balanced-routing` off for model inference. This benchmark option
+replaces valid physical IDs with synthetic slots independently of the
+selected logical experts.
+
 ### Sampling ABI
 
 Prefill and the ordinary generation head share compact sampling with a fixed

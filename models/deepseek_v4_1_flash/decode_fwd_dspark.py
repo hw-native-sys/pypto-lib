@@ -46,7 +46,7 @@ from engram import (
     add_engram_arguments, dspark_engram_hash, engram_projection_codegen, validate_engram_group,
 )
 from hc import hc_head_norm, hc_head_norm_store
-from lm_head import VOCAB, lm_head
+from lm_head import DECODE_HEAD_ALIGNMENT, VOCAB, lm_head
 import lm_head as head
 from dspark_drafter import DRAFT_WEIGHT_BANK_SIZE, dspark_kv, dspark_query
 from sample import COMPACT_POOL_ROWS as POOL_ROWS, COMPACT_TOPK as COMPACT_K
@@ -270,7 +270,11 @@ def _decode_fwd_dspark_body(
         markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64,
     )
     group_requests = (pl.min(group_rows, TARGET_ROWS) + ROWS - 1) // ROWS
-    markov_panel_rows = (group_requests * MARKOV_DSPARK_QUERY_WIDTH + 15) // 16 * 16
+    # Round only the live work. Both TP windows keep their original capacity.
+    markov_panel_rows = (
+        (group_requests * MARKOV_DSPARK_QUERY_WIDTH + DECODE_HEAD_ALIGNMENT - 1)
+        // DECODE_HEAD_ALIGNMENT * DECODE_HEAD_ALIGNMENT
+    )
     markov_logits = pl.create_tensor([(DECODE_BATCH * MARKOV_DSPARK_QUERY_WIDTH + 15) // 16 * 16, MARKOV_VOCAB], dtype=pl.FP32)
     compact_logits = markov_logits[:MARKOV_COMPACT_ROWS, :]
     if markov_panel_rows < MARKOV_COMPACT_ROWS:
@@ -396,7 +400,10 @@ def _decode_fwd_dspark_body(
         x_hc, pre_mix, target_hidden_padded,
         position_ids, request_ids, window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
     )
-    head_rows = (pl.min(group_rows, TARGET_ROWS) + 15) // 16 * 16
+    head_rows = (
+        (pl.min(group_rows, TARGET_ROWS) + DECODE_HEAD_ALIGNMENT - 1)
+        // DECODE_HEAD_ALIGNMENT * DECODE_HEAD_ALIGNMENT
+    )
     sample_hidden = local_x_hc[:head_rows, :, :]
     sample_pre_mix = local_pre_mix[:head_rows, :]
     sample_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
