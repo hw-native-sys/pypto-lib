@@ -72,12 +72,12 @@ def lm_head(hidden: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.
             start = LAST_TILE * PROJECT_TILE
             tail = _lm_project_tile(selected, weight, start, LAST_WIDTH)
             pl.store(tail, [0, start], shard)
-    with pl.spmd(TP_SIZE, name_hint="lm_head_publish") as published:
+    with pl.spmd(TP_SIZE, name_hint="lm_head_publish", calendar_port="publish_all") as published:
         peer = pl.tile.get_block_idx()
         pld.tensor.put(dst=window, peer=peer, src=shard, dst_offsets=[0, rank * VOCAB_PER_TP],
                        src_offsets=[0, 0], shape=[T_PAD, VOCAB_PER_TP], chunk_rows=T_PAD, chunk_cols=PUBLISH_TILE)
         pld.system.notify(target=signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
-    for worker in pl.spmd(64, name_hint="lm_head_gather", deps=[published]):
+    for worker in pl.spmd(64, name_hint="lm_head_gather", deps=[published], calendar_port="gather_all"):
         for owner in pl.range(TP_SIZE):
             pld.system.wait(signal=signal, offsets=[owner, 0], expected=1, cmp=pld.WaitCmp.Ge)
             for tile in pl.range(worker, VOCAB_PER_TP // VOCAB_TILE, 64):

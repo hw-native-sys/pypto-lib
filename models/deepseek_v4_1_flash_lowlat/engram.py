@@ -541,7 +541,7 @@ def engram_allgather(
     """Publish one BF16 column shard per peer and collect shards in logical rank order."""
     tokens = pl.tensor.dim(local, 0)
     lane = slot * TP_SIZE * T_PAD
-    with pl.spmd(TP_SIZE - 1, name_hint="engram_publish") as published:
+    with pl.spmd(TP_SIZE - 1, name_hint="engram_publish", calendar_port="publish_peers") as published:
         worker = pl.tile.get_block_idx()
         peer = worker
         if worker >= rank:
@@ -550,7 +550,12 @@ def engram_allgather(
         pld.tensor.put(dst=window, peer=peer, src=local, dst_offsets=[start, 0], src_offsets=[0, 0],
                        shape=[tokens, KV_OUT_LOCAL], chunk_rows=GATHER_ROW_TILE, chunk_cols=GATHER_N_TILE)
         pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
-    with pl.spmd(TP_SIZE, name_hint="engram_allgather", deps=[published, comm_ready]):
+    # Only the local publication must complete. Reserve cores for the preceding
+    # Mesh so a peer wait cannot prevent its publication from starting.
+    with pl.spmd(
+        TP_SIZE, name_hint="engram_allgather", deps=[published], resource_deps=[comm_ready],
+        calendar_port="gather_peers",
+    ):
         src = pl.tile.get_block_idx()
         if src != rank:
             pld.system.wait(signal, offsets=[src, 0], expected=pl.cast(slot + 1, pl.INT32), cmp=pld.WaitCmp.Ge)

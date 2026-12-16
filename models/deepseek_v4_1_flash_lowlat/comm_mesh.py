@@ -87,7 +87,10 @@ def all_reduce_mesh(partial_bf16: pl.Tensor, out_bf16: pl.Tensor, mesh_window: p
                     mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
                     epoch: pl.Scalar[pl.INT32], rows: pl.constexpr):
     lane = pl.cast((epoch - 1) % 2, pl.INDEX) * (TP_SIZE * T_PAD)
-    with pl.spmd(D // MESH_REDUCE_TILE, name_hint="mesh_reduce", allow_early_resolve=True) as completed:
+    with pl.spmd(
+        D // MESH_REDUCE_TILE, name_hint="mesh_reduce", sync_start=True, calendar_port="fused_peer_exchange",
+        allow_early_resolve=True,
+    ) as completed:
         worker = pl.tile.get_block_idx()
         _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, lane, rows, worker)
         _mesh_wait(mesh_signal, rank, epoch)
@@ -114,7 +117,10 @@ def all_reduce_mesh_hc_post_collapse(
     row_groups = pl.min(MESH_ROW_GROUPS, rows)
     group_rows = (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS
     strips = D // HC_COL_TILE
-    with pl.spmd(strips * row_groups, name_hint="mesh_reduce_hc_post", allow_early_resolve=True) as completed:
+    with pl.spmd(
+        strips * row_groups, name_hint="mesh_reduce_hc_post", sync_start=True, calendar_port="fused_peer_exchange",
+        allow_early_resolve=True,
+    ) as completed:
         worker = pl.tile.get_block_idx()
         _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, lane, rows, worker)
         _mesh_wait(mesh_signal, rank, epoch)
