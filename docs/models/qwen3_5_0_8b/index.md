@@ -55,7 +55,8 @@ The Python entry `text_forward(prompts, weights, ...)` takes the weights
 returned by `load_checkpoint`. It returns FP32 next-token logits of shape
 `[requests, 248320]` after the last token consumed.
 
-`--check` compares logits at the end of each prefix and after every
+`--check` runs Torch golden checks for each decoder and vocabulary-head
+dispatch. It also compares logits at the end of each prefix and after every
 continuation step against a W8A8 Torch reference, using the original
 checkpoint weights to measure quantization error. It also checks each
 request's final convolution and recurrent state in the first GDN layer and

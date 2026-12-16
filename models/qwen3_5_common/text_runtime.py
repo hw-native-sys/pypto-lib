@@ -25,14 +25,16 @@ from models.qwen3_8_27b.config import KV_PAGE_SIZE, LINEAR_ATTENTION, MAX_DECODE
 from models.qwen3_8_27b.decode_gdn_block import STATE_RTOL
 from models.qwen3_8_27b.decode_projection import padded_batch
 from models.qwen3_8_27b.serving_contract import QWEN3_8_27B_SERVING_CONTRACT
-from models.qwen3_8_27b.utils import rel_frobenius
+from models.qwen3_8_27b.utils import in_place_pool, rel_frobenius
 from models.qwen3_8_27b.weights import TEXT_TENSORS
 
 
 CACHE_NAMES = ("conv_state", "final_state", "k_pages", "v_pages")
+# Relative error bound for outputs after stacked W8A8 layers.
+DECODE_STACK_RTOL = 0.30
 
 
-def _gdn_reference(x, layer, prefix, config):
+def _gdn_reference(x, layer, prefix, config, *, conv_state=None, state=None):
     """Use chunked prefill precision for the prefix and carry its state into recurrent decode."""
     xq, scale = reference.quantize_rows(x)
 
@@ -42,7 +44,9 @@ def _gdn_reference(x, layer, prefix, config):
     qkv, z = project("w_qkv"), project("w_z")
     a, b = reference.linear(x, layer["w_ab"], torch.float32).bfloat16().chunk(2, dim=-1)
     history = config.linear_conv_kernel_dim - 1
-    padded = torch.nn.functional.pad(qkv, (0, 0, history, 0))
+    if conv_state is None:
+        conv_state = qkv.new_zeros(history, qkv.shape[-1])
+    padded = torch.cat((conv_state, qkv))
     convolved = short_conv.golden_y(padded, layer["conv_w"], k=config.linear_conv_kernel_dim)
     key_width = config.linear_num_key_heads * config.linear_key_head_dim
     q, k, v = convolved.split((key_width, key_width, config.value_width), dim=-1)
@@ -51,7 +55,6 @@ def _gdn_reference(x, layer, prefix, config):
     v = v.unflatten(-1, (config.linear_num_value_heads, config.linear_value_head_dim))
     q, k, beta, g = qk_norm_gate.golden_parts(q.bfloat16(), k.bfloat16(), a, b, layer["a_log"], layer["dt_bias"])
     outputs = []
-    state = None
     if prefix:
         pre = slice(0, prefix)
         chunked = reference.delta_rule(q[pre].half(), k[pre].half(), v[pre].half(), beta[pre], g[pre],
@@ -65,6 +68,71 @@ def _gdn_reference(x, layer, prefix, config):
         outputs.append(current.half())
     y = gated_rmsnorm.golden_y(torch.cat(outputs), z, layer["norm_w"]).bfloat16()
     return reference.linear(y, layer["w_out"], torch.float32).bfloat16(), padded[-history:], state
+
+
+def _golden_decode(values, layers, rows, config):
+    """Run one Torch decode step over the input caches in the harness snapshot."""
+    residual, delta = values["residual"][:rows], values["delta"][:rows]
+    padded_rows = values["residual"].shape[0]
+    state_rows = values["state_rows"].reshape(-1, padded_rows)[:, :rows].long()
+    tables = values["block_tables"].unflatten(0, (-1, padded_rows))[:, :rows]
+    seq_lens = values["seq_lens"][:rows]
+    cos, sin = values["rope_cos"][:rows], values["rope_sin"][:rows]
+    conv, state = values["conv_state"], values["final_state"]
+    k_pages, v_pages = values["k_pages"], values["v_pages"]
+    linear_layer = attention_layer = 0
+    for layer, kind in zip(layers, config.layer_types):
+        if kind == LINEAR_ATTENTION:
+            def mixer(x):
+                outputs = []
+                for i, owner in enumerate(state_rows[linear_layer].tolist()):
+                    current, history, recurrence = _gdn_reference(
+                        x[i : i + 1], layer, 0, config,
+                        conv_state=conv[owner], state=state[owner].transpose(-1, -2),
+                    )
+                    conv[owner] = history
+                    state[owner] = recurrence.transpose(-1, -2)
+                    outputs.append(current)
+                return torch.cat(outputs)
+        else:
+            def mixer(x):
+                return reference.attn_w8a8_decode(
+                    x, layer, cos, sin, config, k_pages, v_pages, tables[attention_layer], seq_lens, KV_PAGE_SIZE,
+                )
+
+        out = reference.residual_layer(
+            residual, delta, layer["norm_in_w"], layer["norm_post_w"], mixer, layer, config,
+        )
+        residual, delta = out["residual_out"], out["mlp_out"]
+        linear_layer += kind == LINEAR_ATTENTION
+        attention_layer += kind != LINEAR_ATTENTION
+    values["residual_out"][:rows].copy_(residual)
+    values["mlp_out"][:rows].copy_(delta)
+
+
+def _decode_comparators(rows, padded_rows):
+    def state_mask(inputs, pool_rows):
+        owners = inputs["state_rows"].reshape(-1, padded_rows)[:, :rows]
+        mask = torch.zeros(pool_rows, dtype=torch.bool)
+        mask[owners.long()] = True
+        return mask
+
+    def kv_mask(inputs, pool_rows):
+        table = inputs["block_tables"].reshape(-1, padded_rows, inputs["block_tables"].shape[1])[:, :rows]
+        positions = inputs["seq_lens"][:rows].long() - 1
+        pages = table[:, torch.arange(rows), positions // KV_PAGE_SIZE].long()
+        mask = torch.zeros(pool_rows, dtype=torch.bool)
+        mask[pages * KV_PAGE_SIZE + positions % KV_PAGE_SIZE] = True
+        return mask
+
+    return {
+        "conv_state": in_place_pool("convolution", state_mask, DECODE_STACK_RTOL),
+        "final_state": in_place_pool("recurrence", state_mask, DECODE_STACK_RTOL),
+        "k_pages": in_place_pool("key cache", kv_mask, DECODE_STACK_RTOL),
+        "v_pages": in_place_pool("value cache", kv_mask, DECODE_STACK_RTOL),
+        "residual_out": rel_frobenius(DECODE_STACK_RTOL, "residual"),
+        "mlp_out": rel_frobenius(DECODE_STACK_RTOL, "MLP"),
+    }
 
 
 def _check_request(
@@ -111,8 +179,15 @@ def _check_request(
         raise ValueError(f"Request {request} logits at token positions {positions.tolist()}: {detail}")
 
 
-def _execute(kernel, specs, runtime):
-    result = run(fn=kernel, specs=specs, config=runtime, return_tensors=True)
+def _execute(kernel, specs, runtime, *, golden_fn=None, compare_fn=None):
+    result = run(
+        fn=kernel,
+        specs=specs,
+        config=runtime,
+        golden_fn=golden_fn,
+        compare_fn=compare_fn,
+        return_tensors=True,
+    )
     if not result.passed:
         raise RuntimeError(result.error)
     return result.tensors
@@ -199,6 +274,11 @@ def text_forward(
     lens = torch.ones(m, dtype=torch.int32)
     residual = torch.zeros(m, config.hidden_size, dtype=torch.float32)
     head = rms_lm_head.build_l3_kernel(m, hidden=config.hidden_size)
+    decode_compare = _decode_comparators(rows, m) if check else None
+    head_compare = {"logits": rms_lm_head.compare_logits()} if check else None
+
+    def golden_decode(values):
+        _golden_decode(values, layers, rows, config)
 
     def decode(ids):
         residual[:rows] = embed[ids].float()
@@ -207,7 +287,10 @@ def text_forward(
         specs["residual"].init_value = residual
         specs["rope_cos"].init_value = cos.float()
         specs["rope_sin"].init_value = sin.float()
-        outputs = _execute(decoder, decoder_specs, runtime)
+        outputs = _execute(
+            decoder, decoder_specs, runtime,
+            golden_fn=golden_decode if check else None, compare_fn=decode_compare,
+        )
         for name in CACHE_NAMES:
             specs[name].init_value = outputs[name]
         inputs = dict(residual=outputs["residual_out"], delta=outputs["mlp_out"],
@@ -215,7 +298,11 @@ def text_forward(
         head_specs = [TensorSpec(k, list(v.shape), v.dtype, init_value=v) for k, v in inputs.items()]
         head_specs.append(TensorSpec("logits", [m, config.vocab_size], torch.float32))
         head_specs.append(ScalarSpec("valid_rows", torch.int64, rows))
-        return _execute(head, head_specs, runtime)["logits"][:rows]
+        outputs = _execute(
+            head, head_specs, runtime,
+            golden_fn=rms_lm_head.golden_qwen3_rms_lm_head if check else None, compare_fn=head_compare,
+        )
+        return outputs["logits"][:rows]
 
     if packed:
         logits = _prefill(
