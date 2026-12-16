@@ -1211,6 +1211,9 @@ def _tail_cube(
     weight scales. The complete layout fits in 512 KiB.
     """
     worker = pl.tile.get_block_idx()
+    # Only ordered prefill can reach this pipeline with one row tile.
+    # Wv can prefetch O-B weights, but the activations need the final AIV publication.
+    single = ordered and active <= ROWS
     # Prime both L0 banks once and retire their last releases before the final FIX drain.
     for bank in pl.unroll(2):
         pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
@@ -1336,7 +1339,7 @@ def _tail_cube(
                                         pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
                     # Step 11 finishes the last even scale group. Once every vector lane has
                     # published row zero, reuse the even slot for the first O-B scale tile.
-                    if step == 11 and row + ROWS >= active:
+                    if step == 11 and not single and row + ROWS >= active:
                         pl.system.wait_intra_block(9, pipe=pl.PipeType.MTE2)
                         pl.system.wait_intra_block(25, pipe=pl.PipeType.MTE2)
                         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 4, core_type=pl.KernelType.AIC)
@@ -1367,11 +1370,12 @@ def _tail_cube(
                             start = (origin + read) % 32 * 256
                             ob_start: pl.Tile[[160, 256], pl.FP8E4M3FN, pl.MemRef("proj_b", slots=3)[read], pl.Mem.Mat] = pl.load(wo, [panel * 160, start], [160, 256], target_memory=pl.Mem.Mat)
                             pl.tile.set_validshape(ob_start, 160, 256)
-                            first_band = pl.tensor.view(mid, [ROWS, 8192], offsets=[0, 0])
-                            first_nz = pl.tensor.view(first_band, [ROWS * 2048, 4], layout=pl.MX_A_ZZ)
-                            oa_start: pl.Tile[[ROWS * 64, 4], pl.FP8E8M0, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.load(first_nz, [start // 256 * ROWS * 64, 0], [ROWS * 64, 4], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
-                            pl.tile.set_validshape(oa_start, ROWS * 64, 4)
-                            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
+                            if not single:
+                                first_band = pl.tensor.view(mid, [ROWS, 8192], offsets=[0, 0])
+                                first_nz = pl.tensor.view(first_band, [ROWS * 2048, 4], layout=pl.MX_A_ZZ)
+                                oa_start: pl.Tile[[ROWS * 64, 4], pl.FP8E8M0, pl.MemRef("proj_a", slots=3)[read], pl.Mem.Mat] = pl.load(first_nz, [start // 256 * ROWS * 64, 0], [ROWS * 64, 4], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+                                pl.tile.set_validshape(oa_start, ROWS * 64, 4)
+                                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read, core_type=pl.KernelType.AIC)
             if wv_rows < ROWS:
                 # The shorter tile keeps N256 through the last MAD. Fence it once
                 # before reading both N128 halves with the shorter L0C stride.
@@ -1405,7 +1409,10 @@ def _tail_cube(
         ob_sb: pl.Tile[[256, 160], pl.FP8E8M0, pl.MemRef("ob_scale"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32)] = pl.tile.create([256, 160], pl.FP8E8M0, target_memory=pl.Mem.Mat)
         for row in pl.range(0, active, ROWS):
             live = pl.min(ROWS, active - row)
-            if row > 0:
+            if single:
+                pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2)
+                pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2)
+            if single or row > 0:
                 band = pl.tensor.view(ms, [ROWS // 16, 4096], offsets=[row // 16, 0])
                 obs = pl.tensor.view(band, [ROWS, 256], layout=pl.MX_A_ZZ)
                 ob_sa_in: pl.Tile[[ROWS, 256], pl.FP8E8M0, pl.MemRef("wv_x_even"), pl.Mem.Mat, pl.TileView(blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.row_major, fractal=32)] = pl.load(obs, [0, 0], [ROWS, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
@@ -1413,10 +1420,17 @@ def _tail_cube(
             # All Wv transfers have drained, so O-B can reuse the same L0C allocation.
             ob_acc_raw: pl.Tile[[ROWS, 160], pl.FP32, pl.MemRef("proj_acc"), pl.Mem.Acc, pl.TileView(compact=pl.CompactMode.normal)] = pl.create_tile([ROWS, 160], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
             ob_acc = pl.set_validshape(ob_acc_raw, pl.min((live + 15) // 16 * 16, ROWS), 160)
-            # The vector lanes already stored the packed bytes in L1 order.
-            # Each activation read is one contiguous K256 panel.
-            # The prefetched payload events for later rows predate their scale loads.
-            if row > 0:
+            if single:
+                # Wv left K panels 0, 1 and 2 in the weight ring. Pair their
+                # activations with the same slots after loading the scales.
+                first_band = pl.tensor.view(mid, [ROWS, 8192], offsets=[0, 0])
+                first_nz = pl.tensor.view(first_band, [ROWS * 2048, 4], layout=pl.MX_A_ZZ)
+                for seed in pl.unroll(3):
+                    oa_start: pl.Tile[[ROWS * 64, 4], pl.FP8E8M0, pl.MemRef("proj_a", slots=3)[seed], pl.Mem.Mat] = pl.load(first_nz, [seed * ROWS * 64, 0], [ROWS * 64, 4], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+                    pl.tile.set_validshape(oa_start, ROWS * 64, 4)
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, seed, core_type=pl.KernelType.AIC)
+            elif row > 0:
+                # The previous row prefetched the payload before the scale load.
                 pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 4, core_type=pl.KernelType.AIC)
             # Three panels are resident on entry. Load the next panel two steps ahead.
@@ -1458,7 +1472,7 @@ def _tail_cube(
                             ob_acc = pl.matmul_mx_acc(ob_acc, ob_left, ob_ls, ob_right, ob_rs)
                         pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
                     # The second vector barrier publishes all rows after the first.
-                    if step == 29 and row == 0:
+                    if step == 29 and row == 0 and not single:
                         pl.system.wait_intra_block(10, pipe=pl.PipeType.MTE2)
                         pl.system.wait_intra_block(26, pipe=pl.PipeType.MTE2)
                     if step >= 29 and row + ROWS < active:
@@ -1568,8 +1582,9 @@ def _tail_vector(
             ms = pl.store(s_live, [row // 16, panel * 128 + lane * 64], ms)
             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
-            # An N160 wave needs one row tile. The first 32 N256 tasks span two.
-            if SYNC and ((PACKED and row == 0) or (not PACKED and row == ROWS)):
+            # Publish an early wave only when Wv has more work. N160 needs
+            # one row tile and the first 32 N256 tasks span two.
+            if SYNC and ((PACKED and row == 0 and active > ROWS) or (not PACKED and row == ROWS)):
                 pl.system.syncall(core_type=pl.KernelType.AIV)
                 pl.system.set_intra_block(9, pipe=pl.PipeType.MTE3)
     if SYNC:
@@ -1579,17 +1594,8 @@ def _tail_vector(
     return mid, ms
 
 
-def _make_mixed_kernel(cube=None, vector=None, *, ordered=False):
-    """Bind a single-pass pair or stream multiple row tiles in one launch.
-
-    Only instantiate the single-pass schedules on their 32-row grid.
-    Prefill streams O-B from K zero. Decode rotates the starting K panel.
-    """
-    streamed = cube is None
-    # With a fixed K origin, unrolling a group of O-B panels amortizes
-    # the prefill loop control. Keep the rotating decode loop rolled.
-    ob_unroll = 4 if ordered else 1
-
+def _make_single_kernel(cube, vector):
+    """Bind the two halves of a single-pass kernel before PyPTO specialization."""
     @pl.jit.incore(level=pl.Level.CORE_GROUP)
     def _decode_group(
         x: pl.Tensor,
@@ -1604,15 +1610,38 @@ def _make_mixed_kernel(cube=None, vector=None, *, ordered=False):
         y: pl.Out[pl.Tensor],
         ROWS: pl.constexpr,
     ):
-        if streamed:
-            mid, ms, y = _tail_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS, ordered, ob_unroll)
-            mid, ms = _tail_vector(mid, ms, active, ROWS, True, True)
-        else:
-            mid, ms, y = cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS)
-            mid, ms = vector(wv, wo, mid, ms, active, ROWS)
+        mid, ms, y = cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS)
+        mid, ms = vector(wv, wo, mid, ms, active, ROWS)
         return mid, ms, y
 
     return _decode_group
+
+
+def _make_stream_kernel(*, ordered):
+    """Stream successive row tiles. Prefill starts at K zero and decode rotates the origin."""
+    # Keep this binding separate so the JIT never specializes the stream
+    # quantizer for the single 16-row group used by compact decode.
+    ob_unroll = 4 if ordered else 1
+
+    @pl.jit.incore(level=pl.Level.CORE_GROUP)
+    def _stream_group(
+        x: pl.Tensor,
+        xs: pl.Tensor,
+        wv: pl.Tensor,
+        wvs: pl.Tensor,
+        wo: pl.Tensor,
+        wos: pl.Tensor,
+        mid: pl.InOut[pl.Tensor],
+        ms: pl.InOut[pl.Tensor],
+        active: pl.Scalar[pl.INDEX],
+        y: pl.Out[pl.Tensor],
+        ROWS: pl.constexpr,
+    ):
+        mid, ms, y = _tail_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS, ordered, ob_unroll)
+        mid, ms = _tail_vector(mid, ms, active, ROWS, True, True)
+        return mid, ms, y
+
+    return _stream_group
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1633,10 +1662,10 @@ def _compact_dispatch(
     return mid, ms
 
 
-_compact = _make_mixed_kernel(_compact_cube, _compact_dispatch)
-_wide = _make_mixed_kernel(_wide_cube, _wide_vector)
-_streamed = _make_mixed_kernel()
-_ordered = _make_mixed_kernel(ordered=True)
+_compact = _make_single_kernel(_compact_cube, _compact_dispatch)
+_wide = _make_single_kernel(_wide_cube, _wide_vector)
+_streamed = _make_stream_kernel(ordered=False)
+_ordered = _make_stream_kernel(ordered=True)
 
 
 def _make_row_dispatch(tiles, *, sync_start=True):
@@ -1696,16 +1725,21 @@ def _make_row_dispatch(tiles, *, sync_start=True):
     return select
 
 
-# A single pass can split rows between lanes. Each half needs a full 16-row
-# scale group. A K256 Wv operand fits one 32 KiB L0A bank up to half a tile.
+# Compact splits columns, so a single 16-row scale group is sufficient.
+# Wider tiles split rows and need two groups. A K256 input fits a 32 KiB
+# L0A bank through 128 rows.
 _single_pass = _make_row_dispatch(
-    tuple((m, _compact if m <= ROW_TILE // 2 else _wide) for m in range(32, ROW_TILE + 1, 32))
+    tuple((m, _compact if m <= ROW_TILE // 2 else _wide) for m in (16, *range(32, ROW_TILE + 1, 32)))
 )
 # In a multi-pass projection each lane takes all rows. The average exceeds
 # half a tile, and one 16-row group is the minimum increment.
 _stream_rows = range(ROW_TILE // 2 + 16, ROW_TILE + 1, 16)
 _multi_pass = _make_row_dispatch(tuple((m, _streamed) for m in _stream_rows))
-_ordered_pass = _make_row_dispatch(tuple((m, _ordered) for m in _stream_rows))
+# A single ordered pass uses one small tile for the first two MX row groups.
+# With at least three passes, the average is at least 513 / 3 = 171 rows.
+# Start the regular grid at 176 and round short two-pass chunks up to it.
+_ordered_rows = (32,) + tuple(m for m in _stream_rows if 3 * m > 2 * ROW_TILE)
+_ordered_pass = _make_row_dispatch(tuple((m, _ordered) for m in _ordered_rows))
 
 
 @pl.jit.incore(level=pl.Level.AIC)
@@ -2530,7 +2564,7 @@ def _staged(
     active: pl.Scalar[pl.INDEX],
     rows: pl.Scalar[pl.INDEX],
 ):
-    """Launch Wv and O-B separately on short prefill chunks and smaller grids."""
+    """Launch Wv and O-B separately when the grid cannot synchronize all workers."""
     # The input scale pitch may exceed the active row count. Preserve it in
     # a contiguous storage view for both launches.
     padded = pl.max(ROW_TILE, (rows + ROW_TILE - 1) // ROW_TILE * ROW_TILE)
@@ -2613,16 +2647,16 @@ def mx_o_projection(
 ):
     """Project Wv, requantize to MXFP8 and project O-B. Return y and the completion task.
 
-    A mixed launch synchronizes all 32 clusters. Small prefill chunks and smaller
-    cluster counts use two dependent launches. Nonempty projections keep the suffix of
-    y intact. An empty projection zeroes every row.
+    A mixed launch synchronizes all 32 clusters. Smaller grids use two
+    dependent launches. Nonempty projections keep the suffix of y intact.
+    An empty projection zeroes every row.
     """
     rows = pl.tensor.dim(y, 0)
     active = pl.cast(active_rows, pl.INDEX)
     if active > 0:
         # Limit every schedule to the runtime prefix of the caller's output.
         target = pl.slice(y, [active, D], [0, 0])
-        if pl.system.available_cluster_count() == WORKERS and (not prefill or active > 2 * ROW_TILE):
+        if pl.system.available_cluster_count() == WORKERS:
             done = _mixed(x, xs, wv, wvs, wo, wos, target, active, prefill)
         else:
             done = _staged(x, xs, wv, wvs, wo, wos, target, active, rows)
@@ -2864,9 +2898,10 @@ if __name__ == "__main__":
     if args.tokens is not None and args.tokens < 0:
         parser.error("tokens must be nonnegative")
     cases = (
-        (0, True, False), (1, True, False), (17, True, False), (32, False, False), (64, False, False),
-        (72, False, False), (80, False, False), (80, False, True), (81, False, False), (128, False, False),
-        (129, True, False), (129, True, True), (256, False, False), (257, False, False), (384, False, False),
+        (0, True, False), (1, True, False), (16, False, False), (17, True, False), (32, False, False),
+        (32, False, True), (33, True, True), (64, False, False), (72, False, False), (80, False, False),
+        (80, False, True), (81, False, False), (128, False, False), (129, True, False), (129, True, True),
+        (256, False, False), (256, False, True), (257, False, False), (257, True, True), (384, False, False),
         (1025, False, True), (2049, False, True),
     )
     if args.tokens is not None:
