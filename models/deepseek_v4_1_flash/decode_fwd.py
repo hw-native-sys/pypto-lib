@@ -55,7 +55,7 @@ from decode_c2a_reuse import decode_reuse_attention
 from lightning_indexer import alloc_sparse_reindex_plan, prepare_sparse_reindex_plan
 from decode_swa import decode_swa
 from qkv_proj_rope import NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, zero_qkv_proj_weights
-from gate import GATE_NATIVE_SUPPORTED, mega_gate_eplb
+from gate import MEGA_GATE_MAX_SPLITS, mega_gate_eplb
 from hc import PROJECT_ROWS, hc_capture, hc_head_norm, hc_post, hc_pre, mega_mhc, mega_mhc_moe, mhc_gate
 from input_pack import prepare_compressed_lens
 from lm_head import VOCAB, clear_lm_head_signals, lm_head
@@ -73,8 +73,8 @@ from mega_moe import (
     forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout,
 )
 from decode_moe import (
-    BALANCED_ROUTING, EPLB_MAX_REPLICAS, EP_SIZE, N_LOCAL_EXPERTS,
-    REQUESTED_LOGICAL_EXPERTS, initialize_balanced_routes, resolve_logical_experts,
+    BALANCED_ROUTING, EP_SIZE, N_LOCAL_EXPERTS, NATIVE_EPLB_DECODE,
+    REQUESTED_LOGICAL_EXPERTS, decode_ffn_kernel, initialize_balanced_routes, resolve_logical_experts,
     route_decode_megamoe, route_decode_megamoe_eplb,
 )
 
@@ -102,10 +102,12 @@ CANDIDATE_TOPK_BLOCKS = M.candidate_topk_blocks
 TOPK = M.num_experts_per_tok
 N_EXPERTS = resolve_logical_experts(REQUESTED_LOGICAL_EXPERTS, EP_SIZE * N_LOCAL_EXPERTS, TOPK)
 MOE_INTER = M.moe_intermediate_size
-FUSE_MHC_GATE = (
-    GATE_NATIVE_SUPPORTED and not BALANCED_ROUTING and MOE_TOKENS <= 512
-    and N_EXPERTS <= 384 and TOPK <= 16 and EPLB_MAX_REPLICAS <= 8
-)
+BALANCED_SLOTS = N_LOCAL_EXPERTS if BALANCED_ROUTING else 0
+FUSE_MHC_GATE = NATIVE_EPLB_DECODE and N_EXPERTS <= 384 and TOPK <= 16
+# Fuse local batches in the low-latency dispatch range.
+FUSE_TARGET_FFN = FUSE_MHC_GATE and MOE_TOKENS <= 1024 and MOE_TOKENS % 16 == 0 and TOPK == 6
+# A short batch reserves one expert tile. HC and the gate only process live rows.
+PADDED_TARGET_FFN = DECODE_MAX_TOKENS < 16 and MOE_TOKENS == 16
 MX_GROUP = M.weight_block_size[0]
 
 
@@ -172,12 +174,14 @@ def _ffn_input_and_routes(
                 next_residual, next_pre, next_post, next_mix, normalized, window,
                 MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
                 gate_weight, bias, l2p, counts, indices, weights, active, table_start, seed, N_EXPERTS, MOE_TOKENS,
+                rank, EP_SIZE, BALANCED_SLOTS,
             )
         else:
             # Idle ranks still need zeroed routes for the expert exchange.
             mega_gate_eplb(
                 normalized, gate_weight, bias, l2p, counts, indices, weights,
                 active, table_start, seed, N_EXPERTS, MOE_TOKENS,
+                rank, EP_SIZE, BALANCED_SLOTS,
             )
     else:
         if rows > 0:
@@ -197,6 +201,70 @@ def _ffn_input_and_routes(
                 N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
             )
     return indices, weights
+
+
+# HC and MegaMoE each have private DeepGEMM types. Isolate the HC definitions
+# while compiling the two kernels and the gate as a single native entry.
+_decode_target_ffn = decode_ffn_kernel(
+    "_decode_target_ffn", MOE_TOKENS, N_EXPERTS, N_LOCAL_EXPERTS, TOPK,
+    fixed_rows=0 if PADDED_TARGET_FFN else MOE_TOKENS,
+)
+
+
+@pl.jit.inline(auto_scope=False)
+def _target_ffn(
+    attention: pl.Tensor, residual: pl.Tensor, pre: pl.Tensor, post: pl.Tensor, mix: pl.Tensor,
+    function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
+    next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], window: pl.InOut[pld.DistributedTensor],
+    gate_weight: pl.Tensor, correction_bias: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32], force_topk: pl.Tensor,
+    l2p: pl.Tensor, counts: pl.Tensor, rank: pl.Scalar[pl.INT32], layer: pl.Scalar[pl.INT32],
+    w1: pl.Tensor, w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    w3: pl.Tensor, w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    w2: pl.Tensor, w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
+    output: pl.Out[pl.Tensor], use_eplb: pl.constexpr,
+):
+    """Normalize, route and exchange one target layer on each participating rank."""
+    if (use_eplb and FUSE_TARGET_FFN and rows > 0 and rows == pl.cast(active, pl.INDEX)
+            and (PADDED_TARGET_FFN or rows == MOE_TOKENS) and rows <= MOE_TOKENS
+            and pl.system.available_cluster_count() == 32):
+        # Reuse normalized output storage after the gate and reserve a
+        # disjoint suffix for the six IDs and weights of every routed row.
+        hc_size = (rows + 63) // 64 * 64 * 8 * (MIX_HC + 2)
+        gate_size = MOE_TOKENS * MEGA_GATE_MAX_SPLITS * ((N_EXPERTS + 15) // 16 * 16)
+        scratch_size = pl.max(hc_size, gate_size) + 2 * MOE_TOKENS * TOPK
+        scratch = pl.create_tensor([scratch_size], dtype=pl.FP32)
+        gate_bias = pl.reshape(correction_bias, [1, N_EXPERTS])
+        offset = pl.cast((layer % WEIGHT_BANK_SIZE) * N_EXPERTS, pl.INT32)
+        route_seed = pl.cast(rank * 7 + layer * 11, pl.INT32)
+        live = attention[:rows, :]
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="decode_target_ffn"):
+            _decode_target_ffn(
+                live, residual, pre, post, mix, function, scale, base, norm_weight,
+                gate_weight, gate_bias, l2p, counts,
+                w1, w1_scale, w3, w3_scale, w2, w2_scale,
+                shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+                window, next_residual, next_pre, next_post, next_mix, output, scratch,
+                MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET, 1, active, offset, route_seed,
+                rank, EP_SIZE, BALANCED_SLOTS,
+            )
+    else:
+        indices, weights = _ffn_input_and_routes(
+            attention, residual, pre, post, mix, function, scale, base, norm_weight,
+            next_residual, next_pre, next_post, next_mix, normalized, window,
+            gate_weight, correction_bias, rows, active, force_topk, l2p, counts, rank, layer, use_eplb,
+        )
+        megamoe(
+            indices, normalized, weights, output,
+            w1, w1_scale, w3, w3_scale, w2, w2_scale,
+            shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+            window, active, prepared_input=True,
+        )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -505,18 +573,15 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w2_scale, [MOE_INTER // MX_GROUP, D], [weight_layer * (MOE_INTER // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            moe_indices, moe_weights = _ffn_input_and_routes(
+            _target_ffn(
                 attention_output, layer_residual, attn_pre, attn_post, attn_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
                 moe_residual, moe_pre, moe_post, moe_mix, ffn_input, moe_workspace,
                 ffn_gate_weight, ffn_correction_bias, active_rows, local_moe_tokens, force_topk,
-                eplb_l2p, eplb_rc, rank, layer, use_eplb,
-            )
-            megamoe(
-                moe_indices, ffn_input, moe_weights, moe_output,
+                eplb_l2p, eplb_rc, rank, layer,
                 ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
                 ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
-                moe_workspace, local_moe_tokens, prepared_input=True,
+                moe_output, use_eplb,
             )
     return token_rope_cos, token_rope_sin
 
@@ -812,18 +877,15 @@ def decode_decoder(
             next_pre = moe_pre
             if layer == N_LAYERS - 1:
                 next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
-            moe_indices, moe_weights = _ffn_input_and_routes(
+            _target_ffn(
                 attention_output, attn_residual, attn_pre, attn_post, attn_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
                 moe_residual, next_pre, moe_post, moe_mix, ffn_input, moe_workspace,
                 ffn_gate_weight, ffn_correction_bias, active_mhc_rows, local_moe_tokens, force_topk,
-                eplb_l2p, eplb_rc, rank, layer, use_eplb,
-            )
-            megamoe(
-                moe_indices, ffn_input, moe_weights, moe_output,
+                eplb_l2p, eplb_rc, rank, layer,
                 ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w3, ffn_routed_w3_scale, ffn_routed_w2, ffn_routed_w2_scale,
                 ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
-                moe_workspace, local_moe_tokens, prepared_input=True,
+                moe_output, use_eplb,
             )
     if has_local_work:
         hc_post(

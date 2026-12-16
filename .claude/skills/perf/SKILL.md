@@ -188,9 +188,9 @@ python .claude/skills/perf/scripts/summarize_bench.py \
 The parser reads both AICore wall and legacy Effective sample blocks. If
 rank-to-device mapping is unknown, pass `--devices unknown` and retain
 runtime rank IDs. Keep separate benchmark blocks separate. Report rounds,
-warmup, min/max/median/mean/sample-standard-deviation and the headline:
-single-card median, or lowest per-rank median for multiple cards. For multiple
-dispatches per round, use the harness's per-rank summary of round totals for
-the headline; the raw table is per dispatch. Do not claim a round latency
-from flattened or incomplete samples. Retain persistent rank imbalance in
-the report. Return text and tables, not a chart.
+warmup, the per-rank statistics and the headline median. On multiple cards,
+sum dispatches per rank in each round, take the largest rank total and
+report the median of those round times. Use the same series for the mean.
+The raw table gives min, max, median, mean and sample standard deviation
+per dispatch. Keep persistent rank imbalance visible and do not claim round
+latency from flattened or incomplete samples. Return text and tables.

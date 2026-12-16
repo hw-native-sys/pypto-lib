@@ -5205,7 +5205,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumPagedMQAMetadataThreads) inline voi
     uint32_t num_q_tokens,
     __gm__ uint32_t* context_lens, __gm__ uint32_t* indices,
     __ubuf__ uint32_t* metadata_ub,
-    __ubuf__ uint32_t* prefix, __ubuf__ uint32_t* request_starts,
+    __ubuf__ uint32_t* prefix, __ubuf__ uint16_t* request_starts,
     __ubuf__ uint32_t* warp_sums
 ) {
     const uint32_t thread_idx = threadIdx.x;
@@ -5231,7 +5231,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumPagedMQAMetadataThreads) inline voi
     const uint32_t num_requests = warp_sums[kNumPagedMQAMetadataWarps - 1];
     for (uint32_t q_token_idx = q_token_begin_idx; q_token_idx < q_token_end_idx; ++q_token_idx) {
         if (prefix[q_token_idx])
-            request_starts[request_idx++] = q_token_idx;
+            request_starts[request_idx++] = static_cast<uint16_t>(q_token_idx);
     }
     asc_syncthreads();
     for (uint32_t request_idx = thread_idx; request_idx < num_requests; request_idx += kNumPagedMQAMetadataThreads) {
@@ -5342,12 +5342,16 @@ static __aicore__ __attribute__((noinline)) void prepare_metadata(__gm__ int64_t
     // The persistent AIV SIMT entry provides an 8 KiB shared UB window.
     constexpr uint32_t scratch_bytes = 8 * 1024;
     static_assert(scratch_bytes <= UBSizeBytes, "UB overflow");
-    const uint64_t offset = aligned((2ull * active + kNumPagedMQAMetadataWarps) * sizeof(uint32_t), 32ull);
+    // Only request starts index this short array. Keep cumulative costs
+    // in 32 bits and store row offsets in 16 bits so 1024 rows fit.
+    static_assert(scratch_bytes / sizeof(uint16_t) < (1u << 16));
+    const uint64_t scan_bytes = (uint64_t(active) + kNumPagedMQAMetadataWarps) * sizeof(uint32_t);
+    const uint64_t offset = aligned(scan_bytes + uint64_t(active) * sizeof(uint16_t), 32ull);
     auto metadata_ub = reinterpret_cast<__ubuf__ uint32_t*>(0);
     if (offset + metadata_bytes <= scratch_bytes) {
         auto prefix = reinterpret_cast<__ubuf__ uint32_t*>(0);
-        auto starts = prefix + active;
-        auto sums = starts + active;
+        auto sums = prefix + active;
+        auto starts = reinterpret_cast<__ubuf__ uint16_t*>(sums + kNumPagedMQAMetadataWarps);
         metadata_ub = reinterpret_cast<__ubuf__ uint32_t*>(offset);
         asc_vf_call<paged_mqa_logits_metadata_vf<512, 2, 32>>(
             cce::dim3(kNumPagedMQAMetadataThreads), active, data<uint32_t>(args, 1),
