@@ -512,14 +512,14 @@ def zero_bf16_padding(x: pl.Tensor, valid_rows: pl.Scalar[pl.INT32]):
     """Zero padding rows beyond the local active token count."""
     tokens = pl.tensor.dim(x, 0)
     if tokens > 0 and valid_rows < tokens:
-        tiles = (tokens + PADDING_ROW_TILE - 1) // PADDING_ROW_TILE
-        workers = pl.min(pl.min(tiles, 32), pl.system.available_cluster_count())
+        tiles = (tokens - valid_rows + PADDING_ROW_TILE - 1) // PADDING_ROW_TILE
+        workers = pl.min(pl.min(tiles, 32), pl.system.available_aiv_count())
         for worker in pl.spmd(workers, name_hint="zero_bf16_padding"):
-            for first in pl.range(worker * PADDING_ROW_TILE, tokens, workers * PADDING_ROW_TILE):
-                if first >= valid_rows and first + PADDING_ROW_TILE <= tokens:
+            for first in pl.range(valid_rows + worker * PADDING_ROW_TILE, tokens, workers * PADDING_ROW_TILE):
+                if first + PADDING_ROW_TILE <= tokens:
                     x[first : first + PADDING_ROW_TILE, 0:D] = pl.full([PADDING_ROW_TILE, D], dtype=pl.BF16, value=0.0)
-                elif first + PADDING_ROW_TILE > valid_rows:
-                    for row in pl.range(pl.max(first, valid_rows), pl.min(first + PADDING_ROW_TILE, tokens)):
+                else:
+                    for row in pl.range(pl.max(first, valid_rows), tokens):
                         x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
 
 
