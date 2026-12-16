@@ -39,11 +39,11 @@ from .config import (
     TP_SIZE,
     W2_K,
 )
-from .gate import reference_routes, route_and_compact
+from .gate import GATE_N_TILE, GATE_T_TILE, _gate_project, reference_routes, route_and_compact, select_compact_resident
 from .gemm import mx_projection_tile
 from .hc import (
     HC_COL_TILE, HC_PARTIAL_STRIDE, MOE_LINEAR_K_TILE, MOE_LINEAR_T_TILE, hc_linear, hc_moe_norm,
-    hc_norm_quant_from_collapsed, hc_sinkhorn,
+    hc_norm_quant_from_collapsed, hc_norm_quant_with_gate_counter, hc_sinkhorn,
 )
 from .qkv_proj_rope import qkv_quant_into
 from .quant import (
@@ -152,11 +152,23 @@ def moe_tp(
     collapsed: pl.Tensor, sq_partials: pl.Tensor, next_collapsed: pl.Tensor, next_sq: pl.Tensor,
     emit_collapse: pl.Scalar[pl.BOOL], active_only: pl.constexpr,
 ):
+    resident_target = active_only and TP_SIZE == 8 and experts == 384 and topk == 6
+    active = pl.max(0, pl.min(pl.cast(tokens, pl.INDEX), T_PAD))
+    bias_rows = pl.tensor.dim(bias, 0) // experts
+    resident = resident_target and active == GATE_T_TILE and slots == 40
+    resident = resident and (bias_rows == 1 or bias_rows >= GATE_T_TILE)
+    resident = resident and pl.system.available_aiv_count() >= GATE_T_TILE
     normalized = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     x = pl.create_tensor([T_PAD, D], dtype=pl.FP8E4M3FN)
     backing = pl.create_tensor([1, T_PAD * (D // 32)], dtype=pl.FP8E8M0)
     inv_rms = pl.create_tensor([T_PAD, 1], dtype=pl.FP32)
-    if active_only:
+    gate_counter = pl.create_tensor([1, 16], dtype=pl.INT32)
+    if resident:
+        hc_norm_quant_with_gate_counter(
+            collapsed, sq_partials, norm, tokens, normalized, x, backing, inv_rms,
+            True, True, True, gate_counter,
+        )
+    elif active_only:
         hc_norm_quant_from_collapsed(
             collapsed, sq_partials, norm, tokens, normalized, x, backing, inv_rms, write_bf16=True, emit_hc_inv_rms=True,
         )
@@ -169,7 +181,11 @@ def moe_tp(
     active_experts = pl.create_tensor([1, slots], dtype=pl.INT32)
     coefficients = pl.create_tensor([slots, T_PAD], dtype=pl.FP32)
     count = pl.create_tensor([1], dtype=pl.INT32)
-    route_and_compact(normalized, gate_w, bias, tokens, active_experts, coefficients, count, slots, experts, topk)
+    if resident:
+        logits = _gate_project(normalized, gate_w, active, experts, GATE_N_TILE)
+        select_compact_resident(logits, bias, active_experts, coefficients, count, gate_counter, slots, experts)
+    else:
+        route_and_compact(normalized, gate_w, bias, tokens, active_experts, coefficients, count, slots, experts, topk)
     mixes = hc_linear(residual, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE)
     post = pl.create_tensor([T_PAD, HC_MULT], dtype=pl.FP32)
     comb = pl.create_tensor([T_PAD, HC_MULT, HC_MULT], dtype=pl.FP32)

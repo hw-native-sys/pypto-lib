@@ -497,6 +497,190 @@ def route_tokens(
 
 
 @pl.jit.inline(auto_scope=False)
+def _gate_top6_row(
+    raw: pl.Tile[[1, 384], pl.FP32, pl.Mem.Vec],
+    bias: pl.Tile[[1, 384], pl.FP32, pl.Mem.Vec],
+):
+    """Select six experts in score/ID order and return one 64-byte publication row."""
+    logit_words = pl.reshape(raw, [384])
+    bias_words = pl.reshape(bias, [384])
+    scores = pl.create_tile([384], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    pairs = pl.create_tile([128], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=64)
+        words = pl.reg.active_mask(8, lanes=64)
+        valid = pl.reg.active_mask(TOPK, lanes=64)
+        lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+        neg_inf = pl.reg.interpret_cast(pl.reg.broadcast(-8388608, lanes=64, dtype=pl.INT32), dtype=pl.FP32)
+        ids = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
+        index0 = pl.reg.index_gen(0, lanes=64, dtype=pl.INT32)
+        biased0 = neg_inf
+        index1 = pl.reg.index_gen(64, lanes=64, dtype=pl.INT32)
+        biased1 = neg_inf
+        index2 = pl.reg.index_gen(128, lanes=64, dtype=pl.INT32)
+        biased2 = neg_inf
+        index3 = pl.reg.index_gen(192, lanes=64, dtype=pl.INT32)
+        biased3 = neg_inf
+        index4 = pl.reg.index_gen(256, lanes=64, dtype=pl.INT32)
+        biased4 = neg_inf
+        index5 = pl.reg.index_gen(320, lanes=64, dtype=pl.INT32)
+        biased5 = neg_inf
+        for chunk in pl.unroll(6):
+            part = chunk * 64
+            logits = pl.reg.load(logit_words, part, lanes=64)
+            is_positive = pl.reg.compares(logits, 0.0, full, predicate="gt")
+            absolute = pl.reg.abs(logits, full)
+            half_argument = pl.reg.muls(absolute, -0.5, full)
+            half_exp = pl.reg.exp(half_argument, full)
+            square = pl.reg.mul(half_exp, half_exp, full)
+            t = pl.reg.sub(one, square, full)
+            # Evaluate the native Gate polynomial in Horner order.
+            polynomial = pl.reg.broadcast(0.000471802573883906, lanes=64, dtype=pl.FP32)
+            coefficient = pl.reg.broadcast(-0.0004226923920214176, lanes=64, dtype=pl.FP32)
+            polynomial = pl.reg.mula(coefficient, polynomial, t, full)
+            coefficient = pl.reg.broadcast(-8.536428504157811e-05, lanes=64, dtype=pl.FP32)
+            polynomial = pl.reg.mula(coefficient, polynomial, t, full)
+            coefficient = pl.reg.broadcast(0.002192076062783599, lanes=64, dtype=pl.FP32)
+            polynomial = pl.reg.mula(coefficient, polynomial, t, full)
+            coefficient = pl.reg.broadcast(0.000292900949716568, lanes=64, dtype=pl.FP32)
+            polynomial = pl.reg.mula(coefficient, polynomial, t, full)
+            coefficient = pl.reg.broadcast(0.004986039828509092, lanes=64, dtype=pl.FP32)
+            polynomial = pl.reg.mula(coefficient, polynomial, t, full)
+            coefficient = pl.reg.broadcast(0.011144610121846199, lanes=64, dtype=pl.FP32)
+            polynomial = pl.reg.mula(coefficient, polynomial, t, full)
+            coefficient = pl.reg.broadcast(0.03287079185247421, lanes=64, dtype=pl.FP32)
+            polynomial = pl.reg.mula(coefficient, polynomial, t, full)
+            coefficient = pl.reg.broadcast(0.11599518358707428, lanes=64, dtype=pl.FP32)
+            polynomial = pl.reg.mula(coefficient, polynomial, t, full)
+            coefficient = pl.reg.broadcast(0.8325546383857727, lanes=64, dtype=pl.FP32)
+            polynomial = pl.reg.mula(coefficient, polynomial, t, full)
+            negative = pl.reg.mul(half_exp, polynomial, full)
+            relu = pl.reg.maximum(logits, zero, full)
+            positive_sq = pl.reg.mula(relu, negative, negative, full)
+            positive = pl.reg.sqrt(positive_sq, full)
+            score = pl.reg.select(is_positive, positive, negative)
+            _unbiased = pl.reg.store(scores, part, score)
+            biased = pl.reg.add(score, pl.reg.load(bias_words, part, lanes=64), full)
+            if chunk == 0:
+                biased0 = biased
+            if chunk == 1:
+                biased1 = biased
+            if chunk == 2:
+                biased2 = biased
+            if chunk == 3:
+                biased3 = biased
+            if chunk == 4:
+                biased4 = biased
+            if chunk == 5:
+                biased5 = biased
+        for pick in pl.unroll(TOPK):
+            best = biased0
+            best_ids = index0
+            higher = pl.reg.compare(biased1, best, full, predicate="gt")
+            best = pl.reg.select(higher, biased1, best)
+            best_ids = pl.reg.select(higher, index1, best_ids)
+            higher = pl.reg.compare(biased2, best, full, predicate="gt")
+            best = pl.reg.select(higher, biased2, best)
+            best_ids = pl.reg.select(higher, index2, best_ids)
+            higher = pl.reg.compare(biased3, best, full, predicate="gt")
+            best = pl.reg.select(higher, biased3, best)
+            best_ids = pl.reg.select(higher, index3, best_ids)
+            higher = pl.reg.compare(biased4, best, full, predicate="gt")
+            best = pl.reg.select(higher, biased4, best)
+            best_ids = pl.reg.select(higher, index4, best_ids)
+            higher = pl.reg.compare(biased5, best, full, predicate="gt")
+            best = pl.reg.select(higher, biased5, best)
+            best_ids = pl.reg.select(higher, index5, best_ids)
+            peak = pl.reg.broadcast(pl.reg.reduce_max(best, full), lanes=64, dtype=pl.FP32)
+            ties = pl.reg.compare(best, peak, full, predicate="eq")
+            winner = pl.reg.reduce_min(pl.reg.select(ties, best_ids, 2147483647), full)
+            winner_id = pl.reg.broadcast(winner, lanes=64, dtype=pl.INT32)
+            insert = pl.reg.compares(lane, pl.cast(pick, pl.UINT32), full, predicate="eq")
+            ids = pl.reg.select(insert, winner_id, ids)
+            chosen0 = pl.reg.compare(index0, winner_id, full, predicate="eq")
+            biased0 = pl.reg.select(chosen0, neg_inf, biased0)
+            chosen1 = pl.reg.compare(index1, winner_id, full, predicate="eq")
+            biased1 = pl.reg.select(chosen1, neg_inf, biased1)
+            chosen2 = pl.reg.compare(index2, winner_id, full, predicate="eq")
+            biased2 = pl.reg.select(chosen2, neg_inf, biased2)
+            chosen3 = pl.reg.compare(index3, winner_id, full, predicate="eq")
+            biased3 = pl.reg.select(chosen3, neg_inf, biased3)
+            chosen4 = pl.reg.compare(index4, winner_id, full, predicate="eq")
+            biased4 = pl.reg.select(chosen4, neg_inf, biased4)
+            chosen5 = pl.reg.compare(index5, winner_id, full, predicate="eq")
+            biased5 = pl.reg.select(chosen5, neg_inf, biased5)
+        pl.reg.mem_bar("VST_VLD")
+        value = pl.reg.gather(scores, pl.reg.interpret_cast(ids, dtype=pl.UINT32), valid)
+        value = pl.reg.select(valid, value, zero)
+        total = value
+        for distance in pl.unroll(3):
+            bit = pl.reg.broadcast(pl.cast(4 >> distance, pl.UINT32), lanes=64, dtype=pl.UINT32)
+            index = pl.reg.bitwise_xor(lane, bit, full)
+            total = pl.reg.add(total, pl.reg.gather_lanes(total, index), full)
+        total = pl.reg.select(pl.reg.compares(total, 0.0, full, predicate="gt"), total, one)
+        weights = pl.reg.div(pl.reg.muls(value, ROUTE_SCALE, full), total, full)
+        _ids = pl.reg.store(pairs, 0, ids, words)
+        _weights = pl.reg.store(pairs, TOPK_PAD, pl.reg.interpret_cast(weights, dtype=pl.INT32), words)
+    return pl.tile.slice(pl.reshape(pairs, [1, 128]), [1, 16], [0, 0])
+
+
+@pl.jit.inline(auto_scope=False)
+def select_compact_resident(
+    logits: pl.Tensor, gate_bias: pl.Tensor,
+    active_experts: pl.Tensor, route_weights: pl.Tensor, count: pl.Tensor, workspace: pl.Tensor,
+    slots: pl.constexpr, n_experts: pl.constexpr,
+):
+    rows = pl.create_tensor([GATE_T_TILE, 2 * TOPK_PAD], dtype=pl.INT32)
+    bias_rows = pl.tensor.dim(gate_bias, 0) // n_experts
+    bias = pl.reshape(gate_bias, [bias_rows, n_experts])
+    with pl.spmd(GATE_T_TILE, name_hint="gate_select_compact_resident", sync_start=True):
+        worker = pl.tile.get_block_idx()
+        bias_index = pl.min(worker, bias_rows - 1)
+        raw = pl.load(logits, [worker, 0], [1, n_experts])
+        bias_row = pl.load(bias, [bias_index, 0], [1, n_experts])
+        pairs = _gate_top6_row(raw, bias_row)
+        if worker != 0:
+            pl.store(pairs, [worker, 0], rows)
+            pl.system.barrier(pipe=pl.PipeType.MTE3)
+            pl.system.fence()
+            credit = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+            pl.write(credit, [0, 0], pl.cast(1, pl.INT32))
+            pl.store(credit, [0, 0], workspace, atomic=pl.AtomicType.Add)
+            pl.system.barrier(pipe=pl.PipeType.MTE3)
+        else:
+            observed = pl.read(workspace, [0, 0], cache=pl.CachePolicy.DCACHE_BYPASS)
+            for (credits,) in pl.while_(init_values=(observed,)):
+                pl.cond(credits < GATE_T_TILE - 1)
+                _last_credit = pl.yield_(pl.read(workspace, [0, 0], cache=pl.CachePolicy.DCACHE_BYPASS))
+            pl.system.fence()
+            followers = pl.load(rows, [1, 0], [GATE_T_TILE - 1, 2 * TOPK_PAD])
+            published = pl.create_tile([GATE_T_TILE, 2 * TOPK_PAD], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+            published = pl.tile.assemble(published, pairs, [0, 0])
+            published = pl.tile.assemble(published, followers, [1, 0])
+            records = pl.reshape(published, [GATE_T_TILE * 2 * TOPK_PAD])
+            ids = pl.create_tile([64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+            weights = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                live = pl.reg.active_mask(GATE_T_TILE * TOPK_PAD, lanes=64)
+                lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+                row = pl.reg.shift_rights(lane, 3, live)
+                source = pl.reg.add(pl.reg.muls(row, TOPK_PAD, live), lane, live)
+                expert_ids = pl.reg.gather(records, source, live)
+                weight_bits = pl.reg.gather(records, source, live, TOPK_PAD)
+                _ids = pl.reg.store(ids, 0, expert_ids, live)
+                _weights = pl.reg.store(weights, 0, pl.reg.interpret_cast(weight_bits, dtype=pl.FP32), live)
+            active, coefficients, used = _parallel_compact_vf(384, ids, weights, TOPK, slots, GATE_T_TILE)
+            pl.store(pl.reshape(active, [1, slots]), [0, 0], active_experts)
+            pl.store(pl.reshape(coefficients, [slots, T_PAD]), [0, 0], route_weights)
+            pl.system.barrier(pipe=pl.PipeType.MTE3)
+            pl.system.fence()
+            pl.write(count, [0], used)
+    return count
+
+
+@pl.jit.inline(auto_scope=False)
 def route_and_compact(
     xg_buf: pl.Tensor, gate_w: pl.Tensor, gate_bias: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
     active_experts: pl.Tensor, route_weights: pl.Tensor, count: pl.Tensor, slots: pl.constexpr,
