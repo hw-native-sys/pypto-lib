@@ -100,6 +100,19 @@ python -m models.qwen3_8_27b.bench_gdn -d "$TASK_DEVICE" \
     --seq-len 4096,8192,16384 --json gdn-bench.json
 ```
 
+From the repository root, run `make bench-0.8b`
+for this model or use `bench-both` for both. The Makefile defaults to
+`TASK_DEVICE` when set and device 0 otherwise. Pass extra benchmark
+options through `ARGS`. Relative output paths start in the repository root.
+
+```bash
+make bench-both DEVICE=0 SEQ_LEN=4096,8192 ARGS="--json gdn-bench.json"
+```
+
+The default model is `Qwen3.5-0.8B`. Use `--model Qwen3.8-27B` for the larger
+model or `--model both` to run the same sweep for each model. Each model
+gets a separate table and every JSON record includes the model name.
+
 Use `--stages gdn_block` to time one complete GDN block with generated
 layer weights at the same sequence lengths. Use `--data reference` to
 feed the individual stages from the Torch delta-rule chain. It is

@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Benchmark single-sequence GDN prefill stages for Qwen3.5-0.8B on Ascend A2/A3."""
+"""Benchmark single-sequence GDN prefill stages for Qwen3.5-0.8B and Qwen3.8-27B on Ascend A2/A3."""
 
 import argparse
 import json
@@ -22,24 +22,22 @@ if __package__ in (None, ""):
 import torch
 
 from golden import TensorSpec, run
-from models.qwen3_8_27b.config import QWEN3_5_0_8B as CONFIG
+from models.qwen3_8_27b.config import QWEN3_5_0_8B, QWEN3_8_27B
 from models.qwen3_8_27b import chunk_cumsum, chunk_h, chunk_o_pipe, gdn_block, scaled_dot_kkt, solve_tril, wy_fast
 from models.qwen3_8_27b import delta_rule_reference as delta
 from models.qwen3_8_27b.reference import flat_state, make_inputs, to_hT
 
-H = CONFIG.linear_num_value_heads
-HG = CONFIG.linear_num_key_heads
-D = CONFIG.linear_value_head_dim
+MODELS = {model.name: model for model in (QWEN3_5_0_8B, QWEN3_8_27B)}
 CHUNK = chunk_cumsum.CHUNK_TILE
 STAGES = ("chunk_cumsum", "scaled_dot_kkt", "solve_tril", "wy_fast", "chunk_h", "chunk_o")
 
 
-def _reference_inputs(t, stages):
+def _reference_inputs(t, stages, model):
     """Prepare the reference chain once, through the last selected delta-rule stage's inputs."""
     last = max((i for i, stage in enumerate(STAGES) if stage in stages), default=-1)
     if last < 0:
         return {}
-    data = make_inputs(t, H, D, HG)
+    data = make_inputs(t, model.linear_num_value_heads, model.linear_value_head_dim, model.linear_num_key_heads)
     data["beta_ht"] = to_hT(data["beta"])
     if last >= 1:
         data["g_sum"] = delta.cumsum_ref(data["g"], CHUNK)
@@ -57,8 +55,9 @@ def _reference_inputs(t, stages):
     return data
 
 
-def _stage_case(stage, t, data):
-    """Build the operator and its inputs at the 0.8B head counts."""
+def _stage_case(stage, t, data, model):
+    """Build the operator and its inputs for the selected model."""
+    H, HG, D = model.linear_num_value_heads, model.linear_num_key_heads, model.linear_value_head_dim
     fp16, fp32, i32 = torch.float16, torch.float32, torch.int32
     head_shape = [t, H, D]
     key_shape = [t, HG, D]
@@ -120,22 +119,23 @@ def _stage_case(stage, t, data):
     return chunk_o_pipe.build_kernel(heads=H, key_heads=HG), specs
 
 
-def _bench_case(stage, t, data, args):
+def _bench_case(stage, t, data, args, model):
     config = dict(backend_type=args.backend, execution_mode=args.sim, device_id=args.device)
     if stage == "gdn_block":
-        fn = gdn_block.build_packed_kernel(t, rows=1, config=CONFIG)
-        specs = gdn_block.build_packed_tensor_specs(t=t, starts=(0,), state_rows=(0,), pool_rows=1, config=CONFIG)
+        fn = gdn_block.build_packed_kernel(t, rows=1, config=model)
+        specs = gdn_block.build_packed_tensor_specs(t=t, starts=(0,), state_rows=(0,), pool_rows=1, config=model)
         config = gdn_block.run_config(args.backend, args.sim, args.device, t=t)
     else:
-        fn, specs = _stage_case(stage, t, data)
+        fn, specs = _stage_case(stage, t, data, model)
         if stage == "chunk_o":
             config["ring_heap"] = chunk_o_pipe.PIPE_RING_HEAP
 
-    print(f"[bench] {stage} T={t} H={H} Hg={HG}", flush=True)
+    heads = f"H={model.linear_num_value_heads} Hg={model.linear_num_key_heads}"
+    print(f"[bench] {model.name} {stage} T={t} {heads}", flush=True)
     started = time.monotonic()
     result = run(fn=fn, specs=specs, config=config)
     data_mode = "generated_layer" if stage == "gdn_block" else args.data
-    record = dict(stage=stage, t=t, data=data_mode, ok=result.passed,
+    record = dict(model=model.name, stage=stage, t=t, data=data_mode, ok=result.passed,
                   compile_and_run_s=round(time.monotonic() - started, 2))
     samples = []
     if result.bench is not None:
@@ -154,6 +154,8 @@ def _bench_case(stage, t, data, args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--model", choices=(*MODELS, "both"), default=QWEN3_5_0_8B.name,
+                        help="model to benchmark (default: %(default)s)")
     parser.add_argument("-p", "--backend", choices=["a2a3"], default="a2a3")
     parser.add_argument("--sim", action="store_true", help="run on the simulator without device timing")
     parser.add_argument("-d", "--device", type=int, default=0)
@@ -183,23 +185,33 @@ def main():
 
     os.environ.update(PYPTO_BENCH="0" if args.sim else "1",
                       PYPTO_BENCH_ROUNDS=str(args.rounds), PYPTO_BENCH_WARMUP=str(args.warmup))
+    models = MODELS.values() if args.model == "both" else (MODELS[args.model],)
     records = []
-    for t in lengths:
-        data = _reference_inputs(t, stages) if args.data == "reference" else {}
-        records.extend(_bench_case(stage, t, data, args) for stage in stages)
+    for model in models:
+        model_records = []
+        for t in lengths:
+            data = _reference_inputs(t, stages, model) if args.data == "reference" else {}
+            model_records.extend(_bench_case(stage, t, data, args, model) for stage in stages)
 
-    print("\nMedian Effective latency (µs)")
-    print("| Stage | " + " | ".join(f"T={t}" for t in lengths) + " |")
-    print("|" + " --- |" * (len(lengths) + 1))
-    by_case = {(record["stage"], record["t"]): record for record in records}
-    for stage in stages:
-        cells = [str(by_case[stage, t].get("median_us", "n/a")) for t in lengths]
-        print(f"| {stage} | " + " | ".join(cells) + " |")
+        print(f"\n{model.name} median Effective latency (µs)")
+        print("| Stage | " + " | ".join(f"T={t}" for t in lengths) + " |")
+        print("|" + " --- |" * (len(lengths) + 1))
+        by_case = {(record["stage"], record["t"]): record for record in model_records}
+        for stage in stages:
+            cells = [str(by_case[stage, t].get("median_us", "n/a")) for t in lengths]
+            print(f"| {stage} | " + " | ".join(cells) + " |")
+        records.extend(model_records)
 
     if args.json:
         platform = f"{args.backend}sim" if args.sim else args.backend
-        payload = dict(platform=platform, device=args.device, h=H, hg=HG, d=D, chunk=CHUNK,
+        payload = dict(platform=platform, device=args.device, model=args.model, chunk=CHUNK,
                        rounds=args.rounds, warmup=args.warmup, data=args.data, metric="effective_us", records=records)
+        for model in models:
+            dims = dict(h=model.linear_num_value_heads, hg=model.linear_num_key_heads, d=model.linear_value_head_dim)
+            if args.model == "both":
+                payload.setdefault("dimensions", {})[model.name] = dims
+            else:
+                payload.update(dims)
         args.json.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return 0 if all(record["ok"] and (args.sim or "median_us" in record) for record in records) else 1
 
