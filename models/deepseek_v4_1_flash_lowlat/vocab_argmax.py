@@ -104,21 +104,21 @@ def fold_winner_records(
 
 
 @pl.jit.inline(auto_scope=False)
-def exchange_winners(
+def exchange_winners_subset(
     local: pl.Tensor, window: pld.DistributedTensor, ready: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32], phase: pl.Scalar[pl.INDEX], rows: pl.constexpr, output: pl.Tensor,
+    rank: pl.Scalar[pl.INT32], phase: pl.Scalar[pl.INDEX], rows: pl.constexpr, output: pl.Tensor, ranks: pl.constexpr,
 ):
     """Publish one record per row and rank, then resolve the global winners."""
-    with pl.spmd(TP_SIZE, name_hint="vocab_winner_publish") as published:
+    with pl.spmd(ranks, name_hint="vocab_winner_publish") as published:
         peer = pl.tile.get_block_idx()
-        source = phase * TP_SIZE + rank
+        source = phase * ranks + rank
         pld.tensor.put(dst=window, peer=peer, src=local, dst_offsets=[source * rows, 0],
                        src_offsets=[0, 0], shape=[rows, WINNER_WORDS], chunk_rows=rows, chunk_cols=WINNER_WORDS)
         pld.system.notify(target=ready, peer=peer, offsets=[source, 0], value=1, op=pld.NotifyOp.AtomicAdd)
     for row in pl.spmd(rows, name_hint="vocab_winner_gather", deps=[published]):
         best = pl.load(local, [row, 0], [1, WINNER_WORDS])
-        for peer in pl.range(TP_SIZE):
-            source = phase * TP_SIZE + peer
+        for peer in pl.range(ranks):
+            source = phase * ranks + peer
             pld.system.wait(signal=ready, offsets=[source, 0], expected=1, cmp=pld.WaitCmp.Ge)
             candidate = pl.load(window, [source * rows + row, 0], [1, WINNER_WORDS])
             best = merge_winners(best, candidate)
@@ -127,3 +127,10 @@ def exchange_winners(
             pl.write(best, [0, 1], pl.cast(0, pl.INT32))
         pl.store(best, [row, 0], output)
     return output
+
+@pl.jit.inline(auto_scope=False)
+def exchange_winners(
+    local: pl.Tensor, window: pld.DistributedTensor, ready: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], phase: pl.Scalar[pl.INDEX], rows: pl.constexpr, output: pl.Tensor,
+):
+    return exchange_winners_subset(local, window, ready, rank, phase, rows, output, TP_SIZE)

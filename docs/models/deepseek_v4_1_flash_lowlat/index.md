@@ -63,6 +63,11 @@ sampling policy. Use the default graph for positive-temperature or mixed
 sampling. It retains the vocabulary distribution and applies top-k and
 top-p filters.
 
+Before handing live recurrent state to an older graph, check that no live slot
+has pending point-mass proposals. Drain those proposals with a graph that
+understands the format tag or rebuild the slot from its committed prefix
+before handing it to a dense-only reader.
+
 ## Entry points
 
 With the project environment active, run the independent Torch comparisons on CPU with

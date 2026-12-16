@@ -31,7 +31,7 @@ from .sample import (
     normalize_markov_row,
 )
 
-from .vocab_argmax import NEG_INF_BITS, NO_TOKEN, WINNER_WORDS, exchange_winners, fold_winner_records, merge_winners, vocab_panel_winner
+from .vocab_argmax import NEG_INF_BITS, NO_TOKEN, WINNER_WORDS, exchange_winners_subset, fold_winner_records, merge_winners, vocab_panel_winner
 
 # model config
 D = FLASH.hidden_size
@@ -48,6 +48,7 @@ MARKOV_RING_BYTES = 4 * MARKOV_SLOT_BYTES
 # Align the draft base with the original global Cube panels, including both edges of a TP shard.
 MARKOV_SHARD_PAD = (VOCAB_PER_TP + 2 * VOCAB_TILE - 2) // VOCAB_TILE * VOCAB_TILE
 MARKOV_HALF_TILE = VOCAB_TILE // 2
+MARKOV_EMBED_ROWS = pl.dynamic("MARKOV_EMBED_ROWS")
 
 if (D, MARKOV_RANK, DSPARK_QUERY_WIDTH) != (5120, 256, 5):
     raise ValueError("Markov recurrence requires hidden_size=5120, rank=256, and five steps")
@@ -58,15 +59,16 @@ if VOCAB % VOCAB_TILE != 0:
 @pl.jit.inline(auto_scope=False)
 def _store_markov_confidence(
     hidden: pl.Tensor,
-    embed: pl.Tensor,
+    embed: pl.Tensor[[MARKOV_EMBED_ROWS, MARKOV_RANK], pl.BF16],
     confidence_weight: pl.Tensor,
     confidence_state: pl.Out[pl.Tensor],
     row: pl.Scalar[pl.INDEX],
     step: pl.Scalar[pl.INDEX],
+    embedding_row: pl.Scalar[pl.INDEX],
 ):
     hidden_vec_tile = pl.load(hidden, [row * 5 + step, 0], [1, D], target_memory=pl.Mem.Vec)
     hidden_vec = pl.reshape(hidden_vec_tile, [D])
-    embedding_vec_tile = pl.load(embed, [row, 0], [1, 256], target_memory=pl.Mem.Vec)
+    embedding_vec_tile = pl.load(embed, [embedding_row, 0], [1, 256], target_memory=pl.Mem.Vec)
     embedding_vec = pl.reshape(embedding_vec_tile, [256])
     weight_tile = pl.load(confidence_weight, [0, 0], [1, D + 256], target_memory=pl.Mem.Vec)
     weight = pl.reshape(weight_tile, [D + 256])
@@ -250,15 +252,14 @@ def markov_propose_greedy(
     base: pl.Tensor, head_hidden: pl.Tensor, anchor_ids: pl.Tensor,
     markov_w1: pl.Tensor, markov_w2: pl.Tensor, confidence_weight: pl.Tensor,
     draft_ids: pl.Tensor, confidences: pl.Tensor, window: pld.DistributedTensor,
-    signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
+    signal: pld.DistributedTensor, history: pl.Tensor, rank: pl.Scalar[pl.INT32], ranks: pl.constexpr,
 ):
     """Stream rank-local scores and use each joined winner as the next predecessor."""
     hidden = pl.reshape(head_hidden, [DSPARK_QUERY_WIDTH, D])
-    history = pl.create_tensor([DSPARK_QUERY_WIDTH, WINNER_WORDS], dtype=pl.INT32)
     confidence_state = pl.create_tensor([1, DSPARK_QUERY_WIDTH * 16], dtype=pl.FP32)
     first = rank * VOCAB_PER_TP
     panels = (first % VOCAB_TILE + VOCAB_PER_TP + VOCAB_TILE - 1) // VOCAB_TILE
-    clusters = pl.system.available_cluster_count()
+    clusters = pl.min(32, pl.system.available_cluster_count())
 
     for step in pl.unroll(DSPARK_QUERY_WIDTH):
         embedding = pl.create_tensor([16, MARKOV_RANK], dtype=pl.BF16)
@@ -285,14 +286,182 @@ def markov_propose_greedy(
 
         # Confidence depends on the predecessor embedding and can run during the winner join.
         for _worker in pl.spmd(1, name_hint="markov_greedy_confidence"):
-            _conf = _store_markov_confidence(hidden, embedding, confidence_weight, confidence_state, 0, step)
-        exchange_winners(local, window, signal, rank, step, 1, history[step : step + 1, :])
+            _conf = _store_markov_confidence(hidden, embedding, confidence_weight, confidence_state, 0, step, 0)
+        exchange_winners_subset(local, window, signal, rank, step, 1, history[step : step + 1, :], ranks)
 
     for _worker in pl.spmd(1, name_hint="markov_greedy_publish"):
         for step in pl.range(DSPARK_QUERY_WIDTH):
             pl.write(draft_ids, [0, step], pl.read(history, [step, 1]))
             pl.write(confidences, [0, step], pl.read(confidence_state, [0, step * 16]))
-    return draft_ids, confidences
+    return draft_ids, confidences, history
+
+
+@pl.jit.incore(level=pl.Level.AIC)
+def _markov_resident_cube(
+    base: pl.Tensor, hidden: pl.Tensor, anchor: pl.Tensor,
+    w1: pl.Tensor, w2: pl.Tensor, confidence_weight: pl.Tensor,
+    window: pld.DistributedTensor, signal: pld.DistributedTensor,
+    embedding: pl.InOut[pl.Tensor], partials: pl.InOut[pl.Tensor],
+    history: pl.Out[pl.Tensor], confidence: pl.Out[pl.Tensor],
+    rank: pl.Scalar[pl.INT32], ranks: pl.constexpr, retain: pl.constexpr,
+):
+    pl.func_attr({"split_aiv": True})
+    peer = pl.system.import_peer_buffer(name="markov_resident", peer_func="_markov_resident_vector")
+    pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=MARKOV_SLOT_BYTES, slot_num=4, id=0)
+    block = pl.tile.get_block_idx()
+    first = rank * VOCAB_PER_TP
+    first_col = (first // VOCAB_TILE + block) * VOCAB_TILE
+    second_col = first_col + 32 * VOCAB_TILE
+    if retain:
+        first_panel = pl.load(w2, [first_col, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat,
+                              cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        second_panel = pl.load(w2, [second_col, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat,
+                               cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+    pl.system.syncall(core_type=pl.KernelType.MIX)
+    for step in pl.range(DSPARK_QUERY_WIDTH):
+        left = pl.load(embedding, [step * 16, 0], [16, MARKOV_RANK], target_memory=pl.Mem.Mat)
+        if retain:
+            first_product = pl.matmul(left, pl.tile.transpose_view(first_panel), out_dtype=pl.FP32)
+        else:
+            first_product = _markov_product(left, w2, first_col)
+        pl.system.tpush_to_aiv(first_product, split=2, id=0)
+        if retain:
+            second_product = pl.matmul(left, pl.tile.transpose_view(second_panel), out_dtype=pl.FP32)
+        else:
+            second_product = _markov_product(left, w2, second_col)
+        pl.system.tpush_to_aiv(second_product, split=2, id=0)
+        pl.system.syncall(core_type=pl.KernelType.MIX)
+    return embedding, partials, history, confidence
+
+
+@pl.jit.inline(auto_scope=False)
+def _markov_resident_panel(base: pl.Tensor, step: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
+                           panel_start: pl.Scalar[pl.INT32], first: pl.Scalar[pl.INT32]):
+    bf16 = pl.load(base, [step, col], [1, MARKOV_HALF_TILE], target_memory=pl.Mem.Vec)
+    product = pl.system.tpop_from_aic(shape=[16, MARKOV_HALF_TILE], dtype=pl.FP32, split=2, id=0)
+    score = pl.add(pl.cast(bf16, pl.FP32), pl.tile.slice(product, [1, MARKOV_HALF_TILE], [0, 0]))
+    pl.system.tfree_to_aic(product, id=0)
+    return vocab_panel_winner(score, MARKOV_HALF_TILE, panel_start + col, first, first + VOCAB_PER_TP)
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _markov_resident_vector(
+    base: pl.Tensor, hidden: pl.Tensor, anchor: pl.Tensor,
+    w1: pl.Tensor, w2: pl.Tensor, confidence_weight: pl.Tensor,
+    window: pld.DistributedTensor, signal: pld.DistributedTensor,
+    embedding: pl.InOut[pl.Tensor], partials: pl.InOut[pl.Tensor],
+    history: pl.Out[pl.Tensor], confidence: pl.Out[pl.Tensor],
+    rank: pl.Scalar[pl.INT32], ranks: pl.constexpr, retain: pl.constexpr,
+):
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    ring = pl.system.reserve_buffer(name="markov_resident", size=MARKOV_RING_BYTES)
+    pl.system.aiv_initialize_pipe(ring, dir_mask=1, slot_size=MARKOV_SLOT_BYTES, slot_num=4, id=0)
+    block = pl.tile.get_block_idx()
+    lane = pl.tile.get_subblock_idx()
+    first = rank * VOCAB_PER_TP
+    panel_start = first // VOCAB_TILE * VOCAB_TILE
+    col = block * VOCAB_TILE + lane * MARKOV_HALF_TILE
+    if lane == 1 and block == 0:
+        previous = pl.read(anchor, [0])
+        first_embed = pl.load(w1, [previous, 0], [1, MARKOV_RANK], target_memory=pl.Mem.Vec)
+        embedding = pl.store(first_embed, [0, 0], embedding)
+    if lane == 0 and block > 0 and block < 16:
+        zero = pl.tile.full([1, MARKOV_RANK], dtype=pl.BF16, value=0.0)
+        for step in pl.range(DSPARK_QUERY_WIDTH):
+            embedding = pl.store(zero, [step * 16 + block, 0], embedding)
+    pl.system.syncall(core_type=pl.KernelType.MIX)
+    for step in pl.range(DSPARK_QUERY_WIDTH):
+        first_best = _markov_resident_panel(base, step, col, panel_start, first)
+        second_best = _markov_resident_panel(base, step, col + 32 * VOCAB_TILE, panel_start, first)
+        partials = pl.store(merge_winners(first_best, second_best), [block * 2 + lane, 0], partials)
+        pl.system.syncall(core_type=pl.KernelType.AIV)
+        if lane == 0 and block < ranks and block != rank:
+            outgoing = pl.load(partials, [0, 0], [64, WINNER_WORDS], target_memory=pl.Mem.Vec)
+            local_best = fold_winner_records(outgoing, 64, 64)
+            source = step * ranks + rank
+            outgoing_row = 64 + block
+            partials = pl.store(local_best, [outgoing_row, 0], partials)
+            pl.system.barrier(pipe=pl.PipeType.ALL)
+            pld.tensor.put(
+                dst=window, peer=block, src=partials,
+                dst_offsets=[source, 0], src_offsets=[outgoing_row, 0],
+                shape=[1, WINNER_WORDS], chunk_rows=1, chunk_cols=WINNER_WORDS,
+            )
+            pld.system.notify(target=signal, peer=block, offsets=[source, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+        if lane == 1 and block == 0:
+            local_records = pl.load(partials, [0, 0], [64, WINNER_WORDS], target_memory=pl.Mem.Vec)
+            best = fold_winner_records(local_records, 64, 64)
+            best_score_view = pl.tile.reinterpret_view(best, pl.FP32)
+            best_score = pl.read(best_score_view, [0, 0])
+            token = pl.read(best, [0, 1])
+            for peer in pl.range(ranks):
+                if peer != rank:
+                    source = step * ranks + peer
+                    pld.system.wait(signal=signal, offsets=[source, 0], expected=1, cmp=pld.WaitCmp.Ge)
+                    candidate = pl.load(window, [source, 0], [1, WINNER_WORDS], target_memory=pl.Mem.Vec)
+                    remote_score = pl.read(pl.tile.reinterpret_view(candidate, pl.FP32), [0, 0])
+                    remote_token = pl.read(candidate, [0, 1])
+                    if remote_score > best_score or (remote_score == best_score and remote_token < token):
+                        best_score = remote_score
+                        token = remote_token
+            if token == NO_TOKEN:
+                token = pl.cast(0, pl.INT32)
+            pl.write(best_score_view, [0, 0], best_score)
+            pl.write(best, [0, 1], token)
+            history = pl.store(best, [step, 0], history)
+            if step + 1 < DSPARK_QUERY_WIDTH:
+                next_embed = pl.load(w1, [token, 0], [1, MARKOV_RANK], target_memory=pl.Mem.Vec)
+                embedding = pl.store(next_embed, [(step + 1) * 16, 0], embedding)
+        if lane == 1 and block == 1:
+            confidence = _store_markov_confidence(hidden, embedding, confidence_weight, confidence, 0, step, step * 16)
+        pl.system.syncall(core_type=pl.KernelType.MIX)
+    return embedding, partials, history, confidence
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _markov_resident_group(
+    base: pl.Tensor, hidden: pl.Tensor, anchor: pl.Tensor,
+    w1: pl.Tensor, w2: pl.Tensor, confidence_weight: pl.Tensor,
+    window: pld.DistributedTensor, signal: pld.DistributedTensor,
+    embedding: pl.InOut[pl.Tensor], partials: pl.InOut[pl.Tensor],
+    history: pl.Out[pl.Tensor], confidence: pl.Out[pl.Tensor],
+    rank: pl.Scalar[pl.INT32], ranks: pl.constexpr, retain: pl.constexpr,
+):
+    embedding, partials, history, confidence = _markov_resident_cube(
+        base, hidden, anchor, w1, w2, confidence_weight, window, signal,
+        embedding, partials, history, confidence, rank, ranks, retain,
+    )
+    embedding, partials, history, confidence = _markov_resident_vector(
+        base, hidden, anchor, w1, w2, confidence_weight, window, signal,
+        embedding, partials, history, confidence, rank, ranks, retain,
+    )
+    return embedding, partials, history, confidence
+
+
+@pl.jit.inline(auto_scope=False)
+def markov_propose_resident(
+    base: pl.Tensor, head_hidden: pl.Tensor, anchor: pl.Tensor,
+    w1: pl.Tensor, w2: pl.Tensor, confidence_weight: pl.Tensor,
+    draft_ids: pl.Tensor, confidences: pl.Tensor, window: pld.DistributedTensor,
+    signal: pld.DistributedTensor, history: pl.Tensor, rank: pl.Scalar[pl.INT32],
+    ranks: pl.constexpr, retain: pl.constexpr,
+):
+    """Keep the two aligned TP8 weight panels resident through five greedy steps."""
+    hidden = pl.reshape(head_hidden, [DSPARK_QUERY_WIDTH, D])
+    embedding = pl.create_tensor([DSPARK_QUERY_WIDTH * 16, MARKOV_RANK], dtype=pl.BF16)
+    # The outgoing rows are private to their publishers and follow the local reductions.
+    partials = pl.create_tensor([64 + ranks, WINNER_WORDS], dtype=pl.INT32)
+    confidence_state = pl.create_tensor([1, DSPARK_QUERY_WIDTH * 16], dtype=pl.FP32)
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_resident", sync_start=True):
+        embedding, partials, history, confidence_state = _markov_resident_group(
+            base, hidden, anchor, w1, w2, confidence_weight, window, signal,
+            embedding, partials, history, confidence_state, rank, ranks, retain,
+        )
+    for _worker in pl.spmd(1, name_hint="markov_greedy_publish"):
+        for step in pl.range(DSPARK_QUERY_WIDTH):
+            pl.write(draft_ids, [0, step], pl.read(history, [step, 1]))
+            pl.write(confidences, [0, step], pl.read(confidence_state, [0, step * 16]))
+    return draft_ids, confidences, history
 
 
 @pl.jit.inline(auto_scope=False)
@@ -426,7 +595,7 @@ def markov_propose(
         for worker in pl.spmd(request_workers, name_hint="markov_proposal_confidence"):
             for request in pl.range(worker, batch, request_workers):
                 _confidence = _store_markov_confidence(
-                    hidden, embedding, confidence_weight, confidence_state, request, step,
+                    hidden, embedding, confidence_weight, confidence_state, request, step, request,
                 )
 
         for _worker in pl.spmd(1, name_hint="markov_proposal_publish"):

@@ -97,7 +97,7 @@ from .lm_head import (
     SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals, lm_head, lm_head_greedy, lm_head_project, publish_first_logit,
 )
 from .markov import (
-    LOGIT_ROWS, MARKOV_RANK, MARKOV_SHARD_PAD, markov_propose, markov_propose_greedy,
+    LOGIT_ROWS, MARKOV_RANK, MARKOV_SHARD_PAD, markov_propose, markov_propose_greedy, markov_propose_resident,
 )
 from .markov import VOCAB_TILE as MARKOV_VOCAB_TILE
 from .quant import unpack_quantized_cache
@@ -433,10 +433,19 @@ def decode_fwd_rank(
         draft_base = pl.create_tensor([LOGIT_ROWS, MARKOV_SHARD_PAD], dtype=pl.BF16)
         offset = pl.cast(rank * VOCAB_PER_TP % MARKOV_VOCAB_TILE, pl.INDEX)
         lm_head_project(markov_normalized, markov_lm_head_weight, markov_row_indices, draft_base, offset)
-        markov_propose_greedy(
-            draft_base, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
-            markov_confidence_weight, draft_ids, confidences, markov_winners_window, markov_logits_done, rank,
-        )
+        markov_history = pl.create_tensor([DSPARK_QUERY_WIDTH, WINNER_WORDS], dtype=pl.INT32)
+        if TP_SIZE == 8 and pl.system.available_cluster_count() == 32:
+            markov_propose_resident(
+                draft_base, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+                markov_confidence_weight, draft_ids, confidences, markov_winners_window, markov_logits_done,
+                markov_history, rank, TP_SIZE, True,
+            )
+        else:
+            markov_propose_greedy(
+                draft_base, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+                markov_confidence_weight, draft_ids, confidences, markov_winners_window, markov_logits_done,
+                markov_history, rank, TP_SIZE,
+            )
         if not COMPACT_GREEDY_PROPOSALS:
             store_greedy_proposal_probs(slot_ids, generations, state_meta, draft_ids)
     else:
@@ -857,10 +866,11 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
     meta[..., state_ops.STATE_COMMITTED] = start_pos
     meta[..., state_ops.STATE_DRAFT_COUNT] = ROWS - 1
     meta[..., state_ops.STATE_LIMIT] = limit
-    specs["state_tokens"].init_value[:, :active_requests, 1] = 1
+    first_rejected = 1 if greedy else 0
+    specs["state_tokens"].init_value[:, :active_requests, first_rejected + 1] = 1
     for offset in range(ROWS - 1):
         start = state_ops.STATE_PROPOSAL_START + offset * VOCAB
-        meta[..., start + int(offset == 0)] = torch.tensor(1.0).view(torch.int32)
+        meta[..., start + int(offset == first_rejected)] = torch.tensor(1.0).view(torch.int32)
 
     validate_table_capacities(specs["target_window_table"], specs["draft_table"])
     return [specs[name] for name in entry.param_names]
@@ -889,7 +899,12 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
             raise ValueError(f"decode smoke failed for {field} at {valid.logical_not().nonzero().tolist()}")
     probs = meta[..., state_ops.STATE_PROPOSAL_START:].view(torch.float32).unflatten(-1, (DSPARK_QUERY_WIDTH, VOCAB))
     if greedy:
-        torch.testing.assert_close(accepted, torch.ones_like(accepted), rtol=0, atol=0)
+        torch.testing.assert_close(accepted, torch.full_like(accepted, 2), rtol=0, atol=0)
+        sampled = outputs["last_sampled"][:, :active_requests]
+        torch.testing.assert_close(sampled, torch.zeros_like(sampled), rtol=0, atol=0)
+        if "accepted_ids" in outputs:
+            accepted_ids = outputs["accepted_ids"][:, :active_requests, :2]
+            torch.testing.assert_close(accepted_ids, torch.zeros_like(accepted_ids), rtol=0, atol=0)
         torch.testing.assert_close(drafts, torch.zeros_like(drafts), rtol=0, atol=0)
         expected = torch.zeros_like(probs)
         expected[..., 0] = 1
