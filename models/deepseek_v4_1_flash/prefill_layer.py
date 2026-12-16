@@ -115,9 +115,9 @@ def l2_prefill_layer_ffn(
         gate_weight, correction_bias,
         routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-        output, moe_workspace, active, started,
+        output, moe_workspace, active, LOCAL_CAPACITY, started,
         payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
-        capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS, active_mhc_only=False,
+        capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS, active_prefix_only=False,
     )
 
 
@@ -311,7 +311,7 @@ def l3_prefill_layer_cp(
     shared_w3_scale: pl.Tensor[[RANKS_DYN, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
     window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Outputs.
-    kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, T_DYN, D], pl.BF16]],
+    kv_hidden: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, D], pl.BF16]],
     attn_output: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, D], pl.BF16]],
     attn_residual: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, D], pl.BF16]],
     attn_post_mix: pl.Out[pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, HC_MULT, 1], pl.FP32]],
@@ -453,6 +453,8 @@ class LayerMoeReference:
             count_name = "q_token_count" if CP_SIZE > 1 else "kv_token_count"
             for rank in range(EP_SIZE):
                 count = int(inputs[count_name][rank, 0])
+                if name == "output" and bool(actual[rank, count:].count_nonzero()):
+                    return False, f"rank {rank} has nonzero inactive MoE output"
                 value, target = actual[rank, :count].float(), expected[rank, :count].float()
                 difference = torch.linalg.vector_norm(value - target)
                 relative = difference / torch.linalg.vector_norm(target).clamp_min(1e-12)

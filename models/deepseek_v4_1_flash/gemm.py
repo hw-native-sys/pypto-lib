@@ -162,7 +162,7 @@ def _gemm_bf16_to_bf16(
 ):
     """Project ND activations with NZ weights and store BF16 through Fixpipe."""
     blocks = (num_tokens + 16 - 1) // 16 * (output_width // n_tile)
-    task_workers = pl.max(pl.min(blocks, workers), 1)
+    task_workers = pl.max(1, pl.min(blocks, pl.min(workers, pl.system.available_cluster_count())))
     with pl.spmd(task_workers, name_hint=name_hint):
         worker = pl.tile.get_block_idx()
         active_blocks = blocks
