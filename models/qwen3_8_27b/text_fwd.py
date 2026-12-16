@@ -10,18 +10,23 @@
 
 import argparse
 import json
+import sys
 from itertools import accumulate
 from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import torch
 from pypto.ir import DistributedConfig
 
 from golden import ScalarSpec, TensorSpec, run
-from models.qwen3_5_common import hf_weights
 from models.qwen3_8_27b import (
-    decode_fwd, gated_rmsnorm, prefill_text_fwd, qk_norm_gate, reference, rms_lm_head, short_conv,
+    decode_fwd, gated_rmsnorm, hf_weights, prefill_text_fwd, qk_norm_gate, reference, rms_lm_head, short_conv,
 )
-from models.qwen3_8_27b.config import KV_PAGE_SIZE, LINEAR_ATTENTION, MAX_DECODE_BATCH, PREFILL_REQUEST_ALIGN
+from models.qwen3_8_27b.config import (
+    KV_PAGE_SIZE, LINEAR_ATTENTION, MAX_DECODE_BATCH, PREFILL_REQUEST_ALIGN, QWEN3_5_0_8B,
+)
 from models.qwen3_8_27b.decode_gdn_block import STATE_RTOL
 from models.qwen3_8_27b.decode_projection import padded_batch
 from models.qwen3_8_27b.serving_contract import QWEN3_8_27B_SERVING_CONTRACT
@@ -193,15 +198,15 @@ def _execute(kernel, specs, runtime, *, golden_fn=None, compare_fn=None):
     return result.tensors
 
 
-def _prefill(prompts, weights, stacks, specs, pages, state_rows, block_table, runtime, config, build_prefill):
+def _prefill(prompts, weights, stacks, specs, pages, state_rows, block_table, runtime, config):
     groups = config.num_full_attention_layers
     lengths = [len(row) for row in prompts]
     starts = tuple(accumulate(lengths, initial=0))
     total, rows = starts[-1], len(prompts)
     states = specs["final_state"].shape[0]
     stride = specs["k_pages"].shape[0] // groups
-    kernel = build_prefill(
-        total, rows=rows, max_pages=pages, kv_layer_stride=stride, state_count=states,
+    kernel = prefill_text_fwd.build_l3_kernel(
+        total, rows=rows, max_pages=pages, kv_layer_stride=stride, state_count=states, config=config,
     )
     prepared = dict(stacks, **{name: weights[key] for name, key in TEXT_TENSORS.items()})
     prepared.update({name: specs[name] for name in CACHE_NAMES})
@@ -225,7 +230,7 @@ def _prefill(prompts, weights, stacks, specs, pages, state_rows, block_table, ru
 
 
 def text_forward(
-    prompts, weights, *, config, build_prefill, build_decode,
+    prompts, weights, *, config=QWEN3_5_0_8B,
     device=0, sim=False, packed=False, decode_steps=0, check=False,
 ):
     """Return one final logit row per request after its prefix and optional greedy continuation."""
@@ -251,7 +256,9 @@ def text_forward(
     pages = (capacity + KV_PAGE_SIZE - 1) // KV_PAGE_SIZE
     kv_rows, states = decode_fwd.smoke_pools(rows, groups, pages)
     stride = kv_rows // groups
-    decoder = build_decode(rows, max_pages=pages, kv_rows=kv_rows, state_count=states)
+    decoder = decode_fwd.build_l3_kernel(
+        rows, max_pages=pages, kv_rows=kv_rows, state_count=states, active_rows=rows, config=config,
+    )
     decoder_specs = decode_fwd.build_tensor_specs(rows, groups, max_pages=pages, context=capacity, config=config)
     specs = {spec.name: spec for spec in decoder_specs}
     layers = hf_weights.pack_layers(weights, config)
@@ -306,7 +313,7 @@ def text_forward(
 
     if packed:
         logits = _prefill(
-            prompts, weights, stacks, specs, pages, state_rows, block_table, runtime, config, build_prefill,
+            prompts, weights, stacks, specs, pages, state_rows, block_table, runtime, config,
         )
         lens[:rows] = torch.tensor(lengths)
     else:
@@ -337,9 +344,9 @@ def text_forward(
     return logits
 
 
-def run_cli(description, load_checkpoint, forward):
+def main():
     """Run the model-specific checkpoint loader and text forward."""
-    parser = argparse.ArgumentParser(description=description)
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", type=Path, required=True, help="HF snapshot directory or shard")
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--tokens", type=int, nargs="+", action="append", help="Token IDs for one request")
@@ -352,9 +359,13 @@ def run_cli(description, load_checkpoint, forward):
     args = parser.parse_args()
     prompts = json.loads(args.prompts.read_text()) if args.prompts else args.tokens
     reference.host_torch_setup()
-    weights = load_checkpoint(args.checkpoint)
-    logits = forward(prompts, weights, device=args.device, sim=args.sim, packed=args.packed,
-                     decode_steps=args.decode_steps, check=args.check)
+    weights = hf_weights.load_checkpoint(args.checkpoint, QWEN3_5_0_8B)
+    logits = text_forward(prompts, weights, device=args.device, sim=args.sim, packed=args.packed,
+                          decode_steps=args.decode_steps, check=args.check)
     if args.check:
         print("[GOLDEN] PASS logits and GDN caches")
     print("Top token IDs per request", logits.topk(5).indices.tolist())
+
+
+if __name__ == "__main__":
+    main()

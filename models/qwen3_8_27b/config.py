@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Qwen3.8-27B text-model dimensions, layer schedule and checkpoint quantization."""
+"""Qwen3.5-0.8B and Qwen3.8-27B text-model dimensions, layer schedule and checkpoint quantization."""
 
 from dataclasses import dataclass
 
@@ -59,6 +59,7 @@ class Qwen38Config:
     partial_rotary_factor: float
     rope_theta: float
     attention_bias: bool
+    tie_word_embeddings: bool = False
 
     @property
     def num_linear_layers(self) -> int:
@@ -176,6 +177,30 @@ class GdnQuant:
     weights: tuple[str, ...]
 
 
+QWEN3_5_0_8B = Qwen38Config(
+    name="Qwen3.5-0.8B",
+    hidden_size=1024,
+    intermediate_size=3584,
+    num_hidden_layers=24,
+    vocab_size=248320,
+    max_position_embeddings=262144,
+    rms_norm_eps=1e-06,
+    linear_num_value_heads=16,
+    linear_num_key_heads=16,
+    linear_key_head_dim=128,
+    linear_value_head_dim=128,
+    linear_conv_kernel_dim=4,
+    full_attention_interval=4,
+    num_attention_heads=8,
+    num_key_value_heads=2,
+    head_dim=256,
+    partial_rotary_factor=0.25,
+    rope_theta=10_000_000.0,
+    attention_bias=False,
+    tie_word_embeddings=True,
+)
+
+
 QWEN3_8_27B = Qwen38Config(
     name="Qwen3.8-27B",
     hidden_size=5120,
@@ -196,6 +221,7 @@ QWEN3_8_27B = Qwen38Config(
     partial_rotary_factor=0.25,
     rope_theta=10_000_000.0,
     attention_bias=False,
+    tie_word_embeddings=False,
 )
 
 

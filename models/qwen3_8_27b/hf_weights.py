@@ -24,11 +24,11 @@ from models.qwen3_8_27b.weights import (
 TEXT_PREFIX = "model.language_model."
 
 
-def load_checkpoint(path: Path, config: Qwen38Config, *, tie_word_embeddings: bool) -> dict[str, torch.Tensor]:
+def load_checkpoint(path: Path, config: Qwen38Config) -> dict[str, torch.Tensor]:
     """Load the checkpoint tensors used by the text decoder."""
     path = Path(path)
     specs = [spec for spec in text_weight_specs(config) if not spec.is_zero_offset and spec.role != "weight_scale"]
-    if tie_word_embeddings:
+    if config.tie_word_embeddings:
         specs = [spec for spec in specs if spec.name != TEXT_TENSORS["lm_w"]]
     shards = {}
     if path.is_dir():
@@ -51,7 +51,7 @@ def load_checkpoint(path: Path, config: Qwen38Config, *, tie_word_embeddings: bo
                     raise ValueError(f"{spec.name}: expected {spec.shape} and dtype in {dtypes}, "
                                      f"got {tuple(tensor.shape)} {tensor.dtype}")
                 tensors[spec.name] = tensor
-    if tie_word_embeddings:
+    if config.tie_word_embeddings:
         tensors[TEXT_TENSORS["lm_w"]] = tensors[TEXT_TENSORS["embed_weight"]]
     return tensors
 

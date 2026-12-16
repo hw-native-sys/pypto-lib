@@ -22,7 +22,7 @@ if __package__ in (None, ""):
 import torch
 
 from golden import TensorSpec, run
-from models.qwen3_5_0_8b.config import QWEN3_5_0_8B as CONFIG
+from models.qwen3_8_27b.config import QWEN3_5_0_8B as CONFIG
 from models.qwen3_8_27b import chunk_cumsum, chunk_h, chunk_o_pipe, gdn_block, scaled_dot_kkt, solve_tril, wy_fast
 from models.qwen3_8_27b import delta_rule_reference as delta
 from models.qwen3_8_27b.reference import flat_state, make_inputs, to_hT

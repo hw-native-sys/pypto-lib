@@ -16,7 +16,9 @@ Run the commands below from the repository root with the root on `PYTHONPATH`
 
 [config.py](../../../models/qwen3_8_27b/config.py) carries the values from the
 published `config.json` under their HuggingFace names, so they can be checked
-against it without a translation table.
+against it without a translation table. The prefill and decode factories
+default to `QWEN3_8_27B`. Pass `config=QWEN3_5_0_8B` to use the
+[Qwen3.5-0.8B dimensions](../qwen3_5_0_8b/index.md#serving-interface).
 
 | Property | Value |
 | --- | --- |

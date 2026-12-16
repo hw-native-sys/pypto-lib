@@ -1,6 +1,6 @@
 # Qwen3.5-0.8B
 
-`models/qwen3_5_0_8b/` runs the text decoder from the official Qwen3.5-0.8B
+`models/qwen3_8_27b/` runs the text decoder from the official Qwen3.5-0.8B
 checkpoint on one Ascend A2/A3 device or its simulator. The decoder uses the
 shared Qwen3.8-27B kernels at the 0.8B model dimensions. Each of its six
 groups contains three Gated DeltaNet (GDN) layers followed by one gated
@@ -24,7 +24,7 @@ hardware, replace `--sim` with `-d <device-id>` for your allocated device.
 
 ```bash
 CHECKPOINT=/path/to/Qwen3.5-0.8B
-python -m models.qwen3_5_0_8b.text_fwd \
+python -m models.qwen3_8_27b.text_fwd \
     --checkpoint "$CHECKPOINT" --tokens 9707 1879 --sim --check
 ```
 
@@ -44,7 +44,7 @@ ID to prefill two 1024-token prompts and consume two more tokens per request.
 
 ```bash
 python -c 'import json; print(json.dumps([[9707, 1879, 13, 220] * 256, [785, 35, 279, 25] * 256]))' > prompts.json
-python -m models.qwen3_5_0_8b.text_fwd \
+python -m models.qwen3_8_27b.text_fwd \
     --checkpoint "$CHECKPOINT" --prompts prompts.json \
     --packed --decode-steps 2 -d "$TASK_DEVICE" --check
 ```
@@ -52,7 +52,7 @@ python -m models.qwen3_5_0_8b.text_fwd \
 ## Outputs and validation
 
 The Python entry `text_forward(prompts, weights, ...)` takes the weights
-returned by `load_checkpoint`. It returns FP32 next-token logits of shape
+returned by `hf_weights.load_checkpoint(path, QWEN3_5_0_8B)`. It returns FP32 next-token logits of shape
 `[requests, 248320]` after the last token consumed.
 
 `--check` runs Torch golden checks for each decoder and vocabulary-head
@@ -65,12 +65,14 @@ verifies that inactive recurrent-state rows stay zero. A passing run prints
 
 ## Serving interface
 
-The model exposes two L3/HOST factories for the 24-layer text decoder.
+Import `QWEN3_5_0_8B` from `models.qwen3_8_27b.config` and pass it to both
+L3/HOST factories for the 24-layer text decoder. The factories default to
+`QWEN3_8_27B` when the config is omitted.
 
 | Module | Factory | Output |
 | --- | --- | --- |
-| [prefill_text_fwd.py](../../../models/qwen3_5_0_8b/prefill_text_fwd.py) | `build_l3_kernel(t, rows=..., max_pages=..., kv_layer_stride=..., state_count=...)` | Packed prefill with selected FP32 next-token logits |
-| [decode_fwd.py](../../../models/qwen3_5_0_8b/decode_fwd.py) | `build_l3_kernel(batch, max_pages=..., kv_rows=..., state_count=..., active_rows=...)` | FP32 residual and BF16 MLP output for one token per request |
+| [prefill_text_fwd.py](../../../models/qwen3_8_27b/prefill_text_fwd.py) | `build_l3_kernel(t, rows=..., max_pages=..., kv_layer_stride=..., state_count=..., config=QWEN3_5_0_8B)` | Packed prefill with selected FP32 next-token logits |
+| [decode_fwd.py](../../../models/qwen3_8_27b/decode_fwd.py) | `build_l3_kernel(batch, max_pages=..., kv_rows=..., state_count=..., active_rows=batch, config=QWEN3_5_0_8B)` | FP32 residual and BF16 MLP output for one token per request |
 
 Both use the [shared Qwen serving ABI](../qwen3_8_27b/index.md#serving-interface).
 The caller supplies request metadata, stacked weights and the convolution,
@@ -81,7 +83,7 @@ then send its residual and MLP outputs through the shared
 with `hidden=1024` to obtain logits.
 
 Decode accepts up to 128 requests. Its tensor batch dimension rounds up to
-a multiple of 16, and `active_rows` defaults to the unpadded `batch`
+a multiple of 16, and the text runner sets `active_rows` to the unpadded `batch`
 argument for GDN. The caller supplies one embedded token per live row.
 Full attention also visits the padding rows, which need a valid sequence
 length and private scratch pages. Packed prefill uses the token alignment
@@ -94,7 +96,7 @@ inputs. The benchmark reports median device Effective latency per stage
 and sequence length. Set `TASK_DEVICE` to your allocated device ID.
 
 ```bash
-python -m models.qwen3_5_0_8b.bench -d "$TASK_DEVICE" \
+python -m models.qwen3_8_27b.bench_gdn -d "$TASK_DEVICE" \
     --seq-len 4096,8192,16384 --json gdn-bench.json
 ```
 
@@ -108,7 +110,7 @@ timings. [Benchmark metric](../../debug-and-tune/performance-tuning.md#measuring
 
 | File | Role |
 | --- | --- |
-| [config.py](../../../models/qwen3_5_0_8b/config.py) | Sets the 0.8B dimensions and attention head counts for the shared kernels. |
-| [weights.py](../../../models/qwen3_5_0_8b/weights.py) | Loads the text tensors, ties the vocabulary head to the embedding weight, and packs the mixed W8A8/BF16 decoder weights in memory. |
-| [text_fwd.py](../../../models/qwen3_5_0_8b/text_fwd.py) | Provides the CLI and `text_forward`, manages per-request caches, and checks results against Torch. |
-| [bench.py](../../../models/qwen3_5_0_8b/bench.py) | Sweeps single-sequence GDN prefill shapes and reports per-stage device latency. |
+| [config.py](../../../models/qwen3_8_27b/config.py) | Sets the 0.8B dimensions and attention head counts for the shared kernels. |
+| [hf_weights.py](../../../models/qwen3_8_27b/hf_weights.py) | Loads the text tensors, ties the vocabulary head to the embedding weight, and packs the mixed W8A8/BF16 decoder weights in memory. |
+| [text_fwd.py](../../../models/qwen3_8_27b/text_fwd.py) | Provides the CLI and `text_forward`, manages per-request caches, and checks results against Torch. |
+| [bench_gdn.py](../../../models/qwen3_8_27b/bench_gdn.py) | Sweeps single-sequence GDN prefill shapes and reports per-stage device latency. |

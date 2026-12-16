@@ -284,8 +284,12 @@ def build_l3_kernel(batch: int, *, max_pages: int, kv_rows: int, state_count: in
     HEAD_DIM = config.head_dim
     if groups is None:
         groups = config.num_full_attention_layers
+    if type(batch) is not int or batch < 1:
+        raise ValueError("Decode batch must be a positive integer")
     m = padded_batch(batch)
     check_batch(m)
+    if type(active_rows) is not int or not 0 <= active_rows <= m:
+        raise ValueError("Active GDN rows must be an integer within the padded decode batch")
     if max_pages < 1 or kv_rows < groups * max_pages * PAGE or state_count < groups * GDN_PER_GROUP:
         raise ValueError("decode cache extents must cover every layer")
     layers = groups * INTERVAL
