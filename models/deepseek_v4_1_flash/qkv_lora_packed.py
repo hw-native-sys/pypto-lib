@@ -642,7 +642,8 @@ def _qkv_cube(
     _first_query: pl.Tile[
         [1, 256 * FIRST_K], pl.FP8E4M3FN, pl.MemRef("q_payload", slots=Q_PANELS)[0], pl.Mem.Mat,
     ] = pl.load(activation_bytes, [0, 0], [1, 256 * FIRST_K], target_memory=pl.Mem.Mat)
-    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+    # MTE2 can run ahead of MTE1. Reserve one event per Q panel, then two for scales.
+    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
     scale_bytes = pl.tensor.view(qb_scale, [256 * (Q_LORA // 32)])
     first_scale_bytes = pl.tensor.view(scale_bytes, [256 * (FIRST_K // 32)], offsets=[0])
     tail_scale_bytes = pl.tensor.view(
@@ -661,7 +662,7 @@ def _qkv_cube(
         pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
     ] = pl.tile.create([(Q_LORA - FIRST_K) // 32, 256], dtype=pl.FP8E8M0, target_memory=pl.Mem.Mat)
     # The V2C packet may be ready before the GM loads of Q and its scale.
-    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 6, core_type=pl.KernelType.AIC)
+    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, Q_PANELS, core_type=pl.KernelType.AIC)
     right_bank0 = pl.tile.transpose_view(weight0)
     right_bank1 = pl.tile.transpose_view(weight1)
     right_bank2 = pl.tile.transpose_view(weight2)
@@ -697,7 +698,7 @@ def _qkv_cube(
                     up_wkv_scale, [0, 2 * up_col], [32, UP_N_TILE],
                     valid_shape=[Q_LORA // 64, UP_N_TILE], target_memory=pl.Mem.Mat,
                 )
-            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 6, core_type=pl.KernelType.AIC)
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, Q_PANELS, core_type=pl.KernelType.AIC)
         up_full_sb: pl.Tile[
             [(1280 + 1023) // 1024 * 32, UP_N_TILE], pl.FP8E8M0, pl.MemRef("packed_b_scale"), pl.Mem.Mat,
             pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
@@ -727,7 +728,7 @@ def _qkv_cube(
                             activation_bytes, [step, 0], [1, 256 * FIRST_K],
                             target_memory=pl.Mem.Mat,
                         )
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, step, core_type=pl.KernelType.AIC)
                         if step == 1:
                             tail_nn: pl.Tile[
                                 [(Q_LORA - FIRST_K) // 32, 256], pl.FP8E8M0,
@@ -736,7 +737,7 @@ def _qkv_cube(
                                 tail_scale_gm, [0, 0], [(Q_LORA - FIRST_K) // 32, 256],
                                 target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM,
                             )
-                            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 6, core_type=pl.KernelType.AIC)
+                            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, Q_PANELS + 1, core_type=pl.KernelType.AIC)
                 activation: pl.Tile[
                     [256, FIRST_K], pl.FP8E4M3FN, pl.MemRef("q_payload", slots=Q_PANELS)[step], pl.Mem.Mat,
                 ] = pl.tile.create([256, FIRST_K], pl.FP8E4M3FN, target_memory=pl.Mem.Mat)
@@ -748,7 +749,7 @@ def _qkv_cube(
                     pl.system.wait_intra_block(pl.cast(4 + panel + 16, pl.INT32), pipe=pl.PipeType.MTE1)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
                 if up_task == cube:
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, step, core_type=pl.KernelType.AIC)
                 up_left0: pl.Tile[
                     [256, UP_K_TILE], pl.FP8E4M3FN, pl.MemRef(up_l0a, 0, 32768), pl.Mem.Left,
                 ] = pl.tile.extract(
@@ -769,8 +770,10 @@ def _qkv_cube(
                         right_bank2, k_offset, 0, [UP_K_TILE, UP_N_TILE // 2], target_memory=pl.Mem.Right,
                     )
                 # L0 payload copies can issue before the scale DMA completes.
-                if phase == 0 or (up_task == cube and step == 1):
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 6, core_type=pl.KernelType.AIC)
+                if phase == 0:
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, Q_PANELS, core_type=pl.KernelType.AIC)
+                elif up_task == cube and step == 1:
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, Q_PANELS + 1, core_type=pl.KernelType.AIC)
                 tail_scales = pl.tile.transpose_view(tail_nn)
                 if phase == 0:
                     up_scale0: pl.Tile[
