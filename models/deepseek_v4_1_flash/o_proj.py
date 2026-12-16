@@ -208,7 +208,7 @@ def _quant_panel_nz(
 
 
 @pl.jit.incore(level=pl.Level.AIC)
-def _m128_cube(
+def o_proj_fused_m128_cube(
     x: pl.Tensor,
     xs: pl.Tensor,
     wvs: pl.Tensor,
@@ -564,7 +564,7 @@ def _m128_cube(
 
 
 @pl.jit.incore(level=pl.Level.AIV)
-def _m128_vector(
+def o_proj_fused_m128_vector(
     wv: pl.Tensor,
     wo: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
@@ -789,7 +789,7 @@ def _m128_vector(
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
-def _m128_group(
+def o_proj_fused_m128_group(
     x: pl.Tensor,
     xs: pl.Tensor,
     wv: pl.Tensor,
@@ -803,8 +803,8 @@ def _m128_group(
     READS: pl.constexpr,
     BANKS: pl.constexpr,
 ):
-    mid, ms, y = _m128_cube(x, xs, wvs, wos, mid, ms, y, ROWS)
-    mid, ms = _m128_vector(wv, wo, mid, ms, ROWS, READS, BANKS)
+    mid, ms, y = o_proj_fused_m128_cube(x, xs, wvs, wos, mid, ms, y, ROWS)
+    mid, ms = o_proj_fused_m128_vector(wv, wo, mid, ms, ROWS, READS, BANKS)
     return mid, ms, y
 
 
@@ -825,13 +825,13 @@ def _m128_pipeline(
     READS: pl.constexpr,
     BANKS: pl.constexpr,
 ):
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection", deps=[deps[i] for i in range(dep_count)]) as ready:
-        mid, ms, y = _m128_group(x, xs, wv, wvs, wo, wos, mid, ms, y, ROWS, READS, BANKS)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="o_proj_fused_m128", deps=[deps[i] for i in range(dep_count)]) as ready:
+        mid, ms, y = o_proj_fused_m128_group(x, xs, wv, wvs, wo, wos, mid, ms, y, ROWS, READS, BANKS)
     return ready
 
 
 @pl.jit.incore(level=pl.Level.AIC)
-def _small_cube(
+def o_proj_fused_small_cube(
     x: pl.Tensor,
     xs: pl.Tensor,
     wv: pl.Tensor,
@@ -1249,7 +1249,7 @@ def _small_cube(
 
 
 @pl.jit.incore(level=pl.Level.AIV)
-def _small_vector(
+def o_proj_fused_small_vector(
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
@@ -1318,7 +1318,7 @@ def _small_vector(
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
-def _small_group(
+def o_proj_fused_small_group(
     x: pl.Tensor,
     xs: pl.Tensor,
     wv: pl.Tensor,
@@ -1335,7 +1335,7 @@ def _small_group(
     OB_ROWS: pl.constexpr,
     STAGES: pl.constexpr,
 ):
-    mid, ms, y = _small_cube(
+    mid, ms, y = o_proj_fused_small_cube(
         x, xs,
         wv, wvs, wo, wos,
         mid, ms,
@@ -1343,7 +1343,7 @@ def _small_group(
         y,
         fused, run_wv, ROWS, OB_ROWS, STAGES,
     )
-    mid, ms = _small_vector(mid, ms, active, fused, ROWS)
+    mid, ms = o_proj_fused_small_vector(mid, ms, active, fused, ROWS)
     return mid, ms, y
 
 
@@ -1368,10 +1368,10 @@ def _small_pipeline(
     STAGES: pl.constexpr,
 ):
     """Requantize grouped Wv panels and optionally consume them in the same mixed launch."""
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="o_proj_fused_small",
                  deps=[deps[i] for i in range(dep_count)]) as ready:
         if run_wv:
-            mid, ms, y = _small_group(
+            mid, ms, y = o_proj_fused_small_group(
                 x, xs,
                 wv, wvs, wo, wos,
                 mid, ms,
@@ -1380,7 +1380,7 @@ def _small_pipeline(
                 fused, run_wv, ROWS, OB_ROWS, STAGES,
             )
         else:
-            mid, ms, y = _small_cube(
+            mid, ms, y = o_proj_fused_small_cube(
                 x, xs,
                 wv, wvs, wo, wos,
                 mid, ms,
@@ -1392,7 +1392,7 @@ def _small_pipeline(
 
 
 @pl.jit.incore(level=pl.Level.AIC)
-def _fused256_cube(
+def o_proj_fused_m256_cube(
     x: pl.Tensor,
     xs: pl.Tensor,
     wv: pl.Tensor,
@@ -1877,7 +1877,7 @@ def _fused256_cube(
 
 
 @pl.jit.incore(level=pl.Level.AIV)
-def _fused256_vector(
+def o_proj_fused_m256_vector(
     wv: pl.Tensor,
     wo: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
@@ -2194,7 +2194,7 @@ def _fused256_vector(
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
-def _fused256_group(
+def o_proj_fused_m256_group(
     x: pl.Tensor,
     xs: pl.Tensor,
     wv: pl.Tensor,
@@ -2210,8 +2210,8 @@ def _fused256_group(
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
 ):
-    mid, ms, y = _fused256_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS)
-    mid, ms = _fused256_vector(wv, wo, mid, ms, active, fused, ROWS)
+    mid, ms, y = o_proj_fused_m256_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS)
+    mid, ms = o_proj_fused_m256_vector(wv, wo, mid, ms, active, fused, ROWS)
     return mid, ms, y
 
 
@@ -2237,9 +2237,9 @@ def _fused256_pipeline(
     """Fused M=256 decode: Wv, MXFP8 requant and O-B in one 32-cluster launch (rolled O-B loop)."""
     payload = pl.create_tensor([OB_ROWS, LOCAL_O_WIDTH], dtype=pl.FP8E8M0)
     codes = pl.create_tensor([OB_ROWS // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mx_o_projection",
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="o_proj_fused_m256",
                  deps=[deps[i] for i in range(dep_count)]) as ready:
-        payload, codes, y = _fused256_group(
+        payload, codes, y = o_proj_fused_m256_group(
             x, xs,
             wv, wvs, wo, wos,
             payload, codes,
@@ -2251,7 +2251,7 @@ def _fused256_pipeline(
 
 
 @pl.jit.incore(level=pl.Level.AIC)
-def _tail_cube(
+def o_proj_fused_tail_cube(
     x: pl.Tensor,
     xs: pl.Tensor,
     wv: pl.Tensor,
@@ -2787,7 +2787,7 @@ def _tail_cube(
 
 
 @pl.jit.incore(level=pl.Level.AIV)
-def _tail_vector(
+def o_proj_fused_tail_vector(
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
@@ -2850,7 +2850,7 @@ def _tail_vector(
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
-def _tail_group(
+def o_proj_fused_tail_group(
     x: pl.Tensor,
     xs: pl.Tensor,
     wv: pl.Tensor,
@@ -2867,8 +2867,8 @@ def _tail_group(
     OB_ROWS: pl.constexpr,
     FULL: pl.constexpr,
 ):
-    mid, ms, y = _tail_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS, FULL)
-    mid, ms = _tail_vector(mid, ms, active, fused, ROWS, OB_ROWS, FULL)
+    mid, ms, y = o_proj_fused_tail_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS, FULL)
+    mid, ms = o_proj_fused_tail_vector(mid, ms, active, fused, ROWS, OB_ROWS, FULL)
     return mid, ms, y
 
 
@@ -2893,10 +2893,10 @@ def _tail_pipeline(
     FULL: pl.constexpr,
 ):
     """Requantize grouped Wv panels and optionally consume them in the same mixed launch."""
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="o_proj_fused_tail",
                  deps=[deps[i] for i in range(dep_count)]) as ready:
         if run_wv:
-            mid, ms, y = _tail_group(
+            mid, ms, y = o_proj_fused_tail_group(
                 x, xs,
                 wv, wvs, wo, wos,
                 mid, ms,
@@ -2905,7 +2905,7 @@ def _tail_pipeline(
                 fused, run_wv, ROWS, OB_ROWS, FULL,
             )
         else:
-            mid, ms, y = _tail_cube(
+            mid, ms, y = o_proj_fused_tail_cube(
                 x, xs,
                 wv, wvs, wo, wos,
                 mid, ms,
@@ -2916,8 +2916,8 @@ def _tail_pipeline(
     return ready
 
 
-@pl.jit.incore(level=pl.Level.AIC)
-def _pre_cube(
+@pl.jit.inline(auto_scope=False)
+def _o_proj_prefill_cube(
     x: pl.Tensor,
     scale_storage: pl.Tensor,
     wv: pl.Tensor,
@@ -4021,8 +4021,46 @@ def _pre_cube(
     return mid, ms, y
 
 
+@pl.jit.incore(level=pl.Level.AIC)
+def o_proj_a_cube(
+    x: pl.Tensor,
+    scale_storage: pl.Tensor,
+    wv: pl.Tensor,
+    wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
+    mid: pl.InOut[pl.Tensor],
+    ms: pl.InOut[pl.Tensor],
+    active: pl.Scalar[pl.INDEX],
+    y: pl.Out[pl.Tensor],
+    fused: pl.constexpr,
+    ROWS: pl.constexpr,
+    OB_ROWS: pl.constexpr,
+):
+    return _o_proj_prefill_cube(x, scale_storage, wv, wvs, wo, wos, mid, ms, active, y, fused, True, ROWS, OB_ROWS)
+
+
+@pl.jit.incore(level=pl.Level.AIC)
+def o_proj_b_cube(
+    x: pl.Tensor,
+    scale_storage: pl.Tensor,
+    wv: pl.Tensor,
+    wvs: pl.Tensor,
+    wo: pl.Tensor,
+    wos: pl.Tensor,
+    mid: pl.InOut[pl.Tensor],
+    ms: pl.InOut[pl.Tensor],
+    active: pl.Scalar[pl.INDEX],
+    y: pl.Out[pl.Tensor],
+    fused: pl.constexpr,
+    ROWS: pl.constexpr,
+    OB_ROWS: pl.constexpr,
+):
+    return _o_proj_prefill_cube(x, scale_storage, wv, wvs, wo, wos, mid, ms, active, y, fused, False, ROWS, OB_ROWS)
+
+
 @pl.jit.incore(level=pl.Level.AIV)
-def _pre_vector(
+def o_proj_a_requant(
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
@@ -4064,7 +4102,7 @@ def _pre_vector(
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
-def _pre_group(
+def o_proj_a_group(
     x: pl.Tensor,
     xs: pl.Tensor,
     wv: pl.Tensor,
@@ -4076,12 +4114,11 @@ def _pre_group(
     active: pl.Scalar[pl.INDEX],
     y: pl.Out[pl.Tensor],
     fused: pl.constexpr,
-    run_wv: pl.constexpr,
     ROWS: pl.constexpr,
     OB_ROWS: pl.constexpr,
 ):
-    mid, ms, y = _pre_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, run_wv, ROWS, OB_ROWS)
-    mid, ms = _pre_vector(mid, ms, active, fused, ROWS)
+    mid, ms, y = o_proj_a_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, fused, ROWS, OB_ROWS)
+    mid, ms = o_proj_a_requant(mid, ms, active, fused, ROWS)
     return mid, ms, y
 
 
@@ -4107,25 +4144,27 @@ def _pre_pipeline(
     """Requantize grouped Wv panels and optionally consume them in the same mixed launch."""
     # Different prefill chunks can have different scale pitches. Pass a unit-stride view to the shared Cube kernel.
     scale_storage = pl.reshape(xs, [512 * pl.tensor.dim(xs, 1)])
-    with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="mx_o_projection",
-                 deps=[deps[i] for i in range(dep_count)]) as ready:
-        if run_wv:
-            mid, ms, y = _pre_group(
+    if run_wv:
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="o_proj_a",
+                     deps=[deps[i] for i in range(dep_count)]) as ready:
+            mid, ms, y = o_proj_a_group(
                 x, scale_storage,
                 wv, wvs, wo, wos,
                 mid, ms,
                 active,
                 y,
-                fused, run_wv, ROWS, OB_ROWS,
+                fused, ROWS, OB_ROWS,
             )
-        else:
-            mid, ms, y = _pre_cube(
+    else:
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=fused, name_hint="o_proj_b",
+                     deps=[deps[i] for i in range(dep_count)]) as ready:
+            mid, ms, y = o_proj_b_cube(
                 x, scale_storage,
                 wv, wvs, wo, wos,
                 mid, ms,
                 active,
                 y,
-                fused, run_wv, ROWS, OB_ROWS,
+                fused, ROWS, OB_ROWS,
             )
     return ready
 
@@ -4189,7 +4228,7 @@ def _task(
 
 
 @pl.jit.inline(auto_scope=False)
-def mx_o_projection(
+def o_proj(
     x: pl.Tensor,
     xs: pl.Tensor,
     wv: pl.Tensor,
@@ -4240,7 +4279,7 @@ def mx_o_projection(
     else:
         # The launch count is also the loop stride, so a smaller allocation still clears every row.
         clusters = pl.system.available_cluster_count()
-        with pl.spmd(clusters, name_hint="mx_o_projection_clear") as done:
+        with pl.spmd(clusters, name_hint="o_proj_clear") as done:
             worker = pl.tile.get_block_idx()
             for row in pl.range(worker, rows, clusters):
                 y[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
@@ -4322,7 +4361,7 @@ def retire_prefill_signals(
     projected: pl.constexpr,
 ):
     """Clear ready and consumed signals at a serialized entry boundary."""
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_signal_retire", allow_early_resolve=False):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="o_proj_retire_cp_signals", allow_early_resolve=False):
         if projected:
             anchor = pl.read(completion_anchor, [0, 0])
         else:
@@ -4354,7 +4393,7 @@ def o_proj_validation(
     payload.bind_dynamic(0, O_PAD_ROWS)
     scales.bind_dynamic(1, O_SCALE_ROWS)
     output.bind_dynamic(0, T_DYN)
-    projected, _done = mx_o_projection(
+    projected, _done = o_proj(
         payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill,
     )
     return projected

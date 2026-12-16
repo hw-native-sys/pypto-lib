@@ -22,7 +22,7 @@ from qkv_proj_rope import (
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from o_proj import o_proj
 from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
@@ -81,7 +81,7 @@ def decode_swa(
         q, window_indices, window_cache, window_indices, window_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, 0,
     )
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output
