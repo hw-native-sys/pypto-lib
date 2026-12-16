@@ -521,7 +521,7 @@ def zero_bf16_padding(x: pl.Tensor, valid_rows: pl.Scalar[pl.INT32]):
                 if first + PADDING_ROW_TILE <= tokens:
                     x[first : first + PADDING_ROW_TILE, 0:D] = pl.full([PADDING_ROW_TILE, D], dtype=pl.BF16, value=0.0)
                 else:
-                    for row in pl.range(first, tokens):
+                    for row in pl.range(pl.max(first, valid_rows), tokens):
                         x[row : row + 1, 0:D] = pl.full([1, D], dtype=pl.BF16, value=0.0)
 
 
