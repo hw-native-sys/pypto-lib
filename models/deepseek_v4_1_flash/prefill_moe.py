@@ -32,7 +32,12 @@ def _parse_int_option(flag, default):
 
 
 if __name__ == "__main__":
-    config.set_moe_tokens(_parse_int_option("--tokens", 48))
+    VALIDATION_TOKENS = _parse_int_option("--tokens", 48)
+    if not 1 <= VALIDATION_TOKENS <= config.PREFILL_MAX_TOKENS:
+        raise ValueError(f"--tokens must be in [1, {config.PREFILL_MAX_TOKENS}]")
+    config.set_moe_tokens((VALIDATION_TOKENS + 15) // 16 * 16)
+else:
+    VALIDATION_TOKENS = config.MOE_TOKENS
 _requested_experts = _parse_int_option("--experts-per-rank", None)
 _model_local_experts = config.FLASH.n_routed_experts // config.EP_SIZE
 _default_experts = 12 if __name__ == "__main__" else _model_local_experts
@@ -46,11 +51,12 @@ from config import CP_SIZE, EP_SIZE, SUPPORTED_EP_SIZES
 from config import MOE_TOKENS, MOE_RECV_MAX
 from mega_moe import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
-    forward_routed_weight_spec, megamoe_slab, workspace_layout,
+    MEGAMOE_INCLUDES, MEGAMOE_SOURCE, forward_routed_weight_spec, workspace_layout,
 )
-from gate import gather_routing_bias, prepare_routing_bias, mega_gate
+from gate import prepare_routing_bias, mega_gate
+from utils import materialize_kernel_source
 from hc import (
-    PADDING_ROW_TILE, build_stacked_hc_specs, golden_hc_norm, golden_mega_mhc, mega_mhc_moe, zero_bf16_padding,
+    build_stacked_hc_specs, golden_hc_norm, golden_mega_mhc, mega_mhc_moe,
 )
 
 
@@ -66,16 +72,6 @@ N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
 TOPK = M.num_experts_per_tok
 MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
-
-
-# Standalone validation shapes.
-_entry_parser = argparse.ArgumentParser(add_help=False)
-_entry_parser.add_argument("--entry", choices=("local", "slabs"), default="slabs")
-_entry_parser.add_argument("--slab-capacity", type=int, default=(2 * MOE_TOKENS + 16))
-_entry_options = _entry_parser.parse_known_args()[0]
-VALIDATE_SLABS = _entry_options.entry == "slabs"
-SLAB_CAPACITY = _entry_options.slab_capacity
-VALIDATION_TOKENS = SLAB_CAPACITY if VALIDATE_SLABS else MOE_TOKENS
 
 
 RECV_MAX = MOE_RECV_MAX
@@ -96,52 +92,87 @@ def local_active_rows(count: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32]):
 
 
 @pl.jit.inline(auto_scope=False)
-def replay_moe_rows(counts: pl.Tensor, *, rank_local: pl.constexpr):
+def replay_moe_rows(counts: pl.Tensor):
     """Bound all EP ranks by the same maximum, including ranks with no input."""
     limit = pl.cast(0, pl.INT32)
     for peer in pl.range(EP_SIZE):
-        if rank_local:
-            rows = pl.read(counts, [peer])
-        else:
-            # Forward counts contain the encoder and decoder lengths before CP.
-            rows = pl.read(counts, [peer, 1])
-            if CP_SIZE > 1:
-                rows = local_active_rows(rows, pl.cast(peer % CP_SIZE, pl.INT32))
+        rows = pl.read(counts, [peer, 1])
+        if CP_SIZE > 1:
+            rows = local_active_rows(rows, pl.cast(peer % CP_SIZE, pl.INT32))
         limit = pl.max(limit, rows)
     return limit
 
 
+def _megamoe_abi(
+    indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
+    w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
+    w2: pl.Tensor, w2_scale: pl.Tensor,
+    shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
+    shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
+    shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
+    workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
+    active_tokens: pl.Scalar[pl.INT32],
+    prepared_rows: pl.Scalar[pl.INDEX],
+    source_row: pl.Scalar[pl.INDEX],
+) -> None:
+    ...
+
+
+def _prefill_extern(name, *, skip_tail_zero):
+    """Use the Prefill pipeline for both output contracts."""
+    text = '#define MOE_PREFILL 1\n'
+    if skip_tail_zero:
+        text += '#define MOE_SKIP_OUTPUT_TAIL_ZERO 1\n'
+    source = materialize_kernel_source(text + '#include "megamoe.cpp"\n', MEGAMOE_SOURCE)
+    kernel = pl.jit.extern(
+        core_type="mixed", aic_source=source, aiv_source=source,
+        dual_aiv_dispatch=True, include_dirs=MEGAMOE_INCLUDES,
+    )(_megamoe_abi)
+    kernel.__name__ = name
+    return kernel
+
+
+_megamoe_prefill = _prefill_extern("_megamoe_prefill", skip_tail_zero=False)
+_megamoe_notail = _prefill_extern("_megamoe_notail", skip_tail_zero=True)
+
+
 @pl.jit.inline(auto_scope=False)
 def prefill_megamoe(
-    normalized: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
+    indices: pl.Tensor, normalized: pl.Tensor, weights: pl.Tensor, output: pl.Tensor,
     routed_w1: pl.Tensor, routed_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     routed_w2: pl.Tensor, routed_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     routed_w3: pl.Tensor, routed_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    output: pl.Tensor[[MOE_TOKENS, D], pl.BF16],
     moe_workspace: pld.DistributedTensor, num_tokens: pl.Scalar[pl.INT32],
-    source_row: pl.Scalar[pl.INDEX],
-    capacity: pl.constexpr, local_experts: pl.constexpr, skip_tail_zero: pl.constexpr,
+    prev_ready: pl.Scalar[pl.TASK_ID],
+    capacity: pl.constexpr, skip_tail_zero: pl.constexpr,
 ):
-    indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
-    mega_gate(
-        normalized, gate_weight, correction_bias, num_tokens, indices, weights,
-        n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
-    )
-    return megamoe_slab(
-        indices, normalized, weights, output,
-        routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-        shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-        moe_workspace, num_tokens, source_row, input_rows=capacity,
-        skip_tail_zero=skip_tail_zero,
-    )
+    """Launch native MegaMoE on a prepared Prefill chunk."""
+    # The workspace InOut dependency orders expert reads after MegaMHC.
+    clusters = pl.system.available_cluster_count()
+    if skip_tail_zero:
+        with pl.spmd(clusters, sync_start=True, name_hint="megamoe", deps=[prev_ready]) as ready:
+            _megamoe_notail(
+                indices, normalized, weights,
+                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+                moe_workspace, output, num_tokens, capacity, 0,
+            )
+    else:
+        with pl.spmd(clusters, sync_start=True, name_hint="megamoe", deps=[prev_ready]) as ready:
+            _megamoe_prefill(
+                indices, normalized, weights,
+                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
+                shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
+                moe_workspace, output, num_tokens, capacity, 0,
+            )
+    return ready
 
 
 @pl.jit.inline(auto_scope=False)
-def prefill_megamoe_slabs(
+def prefill_moe(
     previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
     post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
     scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
@@ -155,13 +186,12 @@ def prefill_megamoe_slabs(
     shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     output: pl.Tensor,
     moe_workspace: pld.DistributedTensor, num_tokens: pl.Scalar[pl.INT32],
-    ep_rows: pl.Scalar[pl.INT32], reuse_ready: pl.Scalar[pl.TASK_ID],
+    ep_rows: pl.Scalar[pl.INT32], prev_ready: pl.Scalar[pl.TASK_ID],
     payload_offset: pl.constexpr, scale_offset: pl.constexpr,
     capacity: pl.constexpr, local_experts: pl.constexpr,
     active_prefix_only: pl.constexpr,
 ):
-    """Only the full forward consumes the active prefix of both MHC and MoE outputs."""
-    experts = EP_SIZE * local_experts
+    """Normalize the local chunk and issue one MegaMoE on every participating rank."""
     ffn_rows = pl.tensor.dim(previous, 0)
     normalized = pl.create_tensor([ffn_rows, D], dtype=pl.BF16)
     if active_prefix_only:
@@ -180,68 +210,54 @@ def prefill_megamoe_slabs(
             normalized, moe_workspace, payload_offset, scale_offset,
         )
 
-    round_completion = pl.array.create(1, pl.TASK_ID)
-    round_completion[0] = reuse_ready
-    row_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
-    physical_rows = pl.min(capacity, pl.min(ffn_rows, pl.tensor.dim(output, 0)))
-    # A locally idle rank still serves remote experts. Only skip a suffix empty across EP.
-    for offset in pl.range(0, pl.min(ep_rows, capacity), MOE_TOKENS):
-        rows = pl.max(0, pl.min(MOE_TOKENS, physical_rows - offset))
-        active = pl.max(0, pl.min(rows, num_tokens - offset))
-        full_slab = rows == MOE_TOKENS
+    ready = pl.system.task_invalid()
+    # Locally idle ranks still serve remote experts.
+    if ep_rows > 0:
         with pl.scope():
-            bias_rows = pl.min(pl.tensor.dim(correction_bias, 0) // experts, MOE_TOKENS)
-            bias_tile_rows = bias_rows
-            if bias_rows > 1:
-                active_bias_rows = pl.min(bias_rows, pl.max(2, active))
-                bias_tile_rows = (active_bias_rows + 15) // 16 * 16
-            round_bias = pl.create_tensor([bias_tile_rows * experts], dtype=pl.FP32)
-            slab_ready = round_completion[0]
-            if bias_rows == 1:
-                gather_routing_bias(
-                    correction_bias, row_ids, round_bias, slab_ready, n_experts=EP_SIZE * local_experts, refresh_row_ids=True,
+            rows = pl.min(capacity, pl.min(ffn_rows, pl.tensor.dim(output, 0)))
+            active = pl.max(0, pl.min(rows, num_tokens))
+            indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
+            weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
+            if rows == MOE_TOKENS:
+                mega_gate(
+                    normalized, gate_weight, correction_bias, active, indices, weights,
+                    n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
+                )
+                ready = prefill_megamoe(
+                    indices, normalized, weights, output,
+                    routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
+                    shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+                    moe_workspace, active, prev_ready,
+                    capacity=capacity, skip_tail_zero=active_prefix_only,
                 )
             else:
-                with pl.spmd(1, name_hint="prefill_moe_rows", deps=[slab_ready]) as rows_ready:
-                    writer = pl.tile.get_block_idx()
-                    for row in pl.range(writer, bias_tile_rows):
-                        source_row = pl.cast(-1, pl.INT32)
-                        if row < active:
-                            source_row = pl.cast(offset + row, pl.INT32)
-                        pl.write(row_ids, [row], source_row)
-                gather_routing_bias(
-                    correction_bias, row_ids, round_bias, rows_ready, n_experts=EP_SIZE * local_experts, refresh_row_ids=True,
-                )
-            if full_slab:
-                round_source = pl.slice(normalized, [MOE_TOKENS, D], [offset, 0])
-                round_output = pl.slice(output, [MOE_TOKENS, D], [offset, 0])
-            else:
-                # The gate's fixed M tile reads a full physical slab.
-                round_source = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
-                round_output = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
+                # Pad a short CP chunk to the physical Gate and MegaMoE extent.
+                padded_input = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
+                padded_output = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
                 with pl.spmd(32, name_hint="prefill_moe_tail_input"):
                     worker = pl.tile.get_block_idx()
                     for row in pl.range(worker, MOE_TOKENS, 32):
                         if row < rows:
-                            round_source[row:row + 1, :] = normalized[offset + row:offset + row + 1, :]
+                            padded_input[row:row + 1, :] = normalized[row:row + 1, :]
                         else:
-                            round_source[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
-            ready = prefill_megamoe(
-                round_source, gate_weight, round_bias,
-                routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
-                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-                round_output, moe_workspace, active, offset,
-                capacity=capacity, local_experts=local_experts, skip_tail_zero=active_prefix_only,
-            )
-            if full_slab:
-                round_completion[0] = ready
-            else:
-                with pl.spmd(32, name_hint="prefill_moe_results", deps=[ready]) as copied:
+                            padded_input[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
+                mega_gate(
+                    padded_input, gate_weight, correction_bias, active, indices, weights,
+                    n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
+                )
+                moe_ready = prefill_megamoe(
+                    indices, padded_input, weights, padded_output,
+                    routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
+                    shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+                    moe_workspace, active, prev_ready,
+                    capacity=capacity, skip_tail_zero=active_prefix_only,
+                )
+                with pl.spmd(32, name_hint="prefill_moe_results", deps=[moe_ready]) as copied:
                     worker = pl.tile.get_block_idx()
                     for row in pl.range(worker, rows, 32):
-                        output[offset + row:offset + row + 1, :] = round_output[row:row + 1, :]
-                round_completion[0] = copied
-    return round_completion[0]
+                        output[row:row + 1, :] = padded_output[row:row + 1, :]
+                ready = copied
+    return ready
 
 
 @pl.jit(auto_scope=False)
@@ -280,45 +296,17 @@ def l2_prefill_megamoe(
 ):
     correction_bias.bind_dynamic(0, BIAS_DYN)
     num_active = pl.read(num_tokens, [ep_rank])
-    if VALIDATE_SLABS:
-        ep_rows = replay_moe_rows(num_tokens, rank_local=True)
-        started = pl.system.task_dummy(deps=[])
-        completed = prefill_megamoe_slabs(
-            previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
-            hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
-            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
-            gate_weight, correction_bias,
-            routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
-            shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-            output, moe_workspace, num_active, ep_rows, started,
-            payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
-            capacity=VALIDATION_TOKENS, local_experts=N_LOCAL_EXPERTS, active_prefix_only=False,
-        )
-        # The validator also exposes slabs skipped by every rank.
-        if VALIDATION_TOKENS < PADDING_ROW_TILE:
-            # A single partial slab either writes every row or is skipped by all ranks.
-            if ep_rows == 0:
-                for worker in pl.spmd(1, name_hint="prefill_moe_empty"):
-                    for row in pl.range(worker, VALIDATION_TOKENS):
-                        output[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
-        else:
-            scheduled = (ep_rows + MOE_TOKENS - 1) // MOE_TOKENS * MOE_TOKENS
-            zero_bf16_padding(output, scheduled)
-    else:
-        normalized = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
-        mega_mhc_moe(
-            previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
-            hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
-            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
-            normalized, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
-        )
-        prefill_megamoe(
-            normalized, gate_weight, correction_bias,
-            routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
-            shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-            output, moe_workspace, num_active, 0,
-            capacity=VALIDATION_TOKENS, local_experts=N_LOCAL_EXPERTS, skip_tail_zero=False,
-        )
+    prefill_moe(
+        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+        hc_ffn_fn, hc_ffn_scale, hc_ffn_base, norm_weight,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+        gate_weight, correction_bias,
+        routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
+        shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+        output, moe_workspace, num_active, VALIDATION_TOKENS, pl.system.task_invalid(),
+        payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+        capacity=VALIDATION_TOKENS, local_experts=N_LOCAL_EXPERTS, active_prefix_only=False,
+    )
 
 
 @pl.jit.host
@@ -356,20 +344,13 @@ def l3_prefill_megamoe(
 ):
     correction_bias.bind_dynamic(1, BIAS_DYN)
     moe_workspace_buf = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-
     rank_count = pld.world_size()
     for r in pl.range(rank_count):
         moe_workspace = pld.window(moe_workspace_buf, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         # Per-rank MX_B_NN scale views.
-        routed_w1_scale_r: pl.Tensor[
-            [N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN
-        ] = routed_w1_scale[r]
-        routed_w2_scale_r: pl.Tensor[
-            [N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN
-        ] = routed_w2_scale[r]
-        routed_w3_scale_r: pl.Tensor[
-            [N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN
-        ] = routed_w3_scale[r]
+        routed_w1_scale_r: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w1_scale[r]
+        routed_w2_scale_r: pl.Tensor[[N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN] = routed_w2_scale[r]
+        routed_w3_scale_r: pl.Tensor[[N_LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w3_scale[r]
         shared_w1_scale_r: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w1_scale[r]
         shared_w2_scale_r: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = shared_w2_scale[r]
         shared_w3_scale_r: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w3_scale[r]
@@ -377,12 +358,11 @@ def l3_prefill_megamoe(
             previous[r], residual[r], prev_post_mix[r], prev_residual_mix[r], pre_mix[r],
             hc_ffn_fn[r], hc_ffn_scale[r], hc_ffn_base[r],
             norm_weight[r], gate_weight[r], correction_bias[r],
-            routed_w1[r], routed_w1_scale_r, routed_w2[r], routed_w2_scale_r,
-            routed_w3[r], routed_w3_scale_r, shared_w1[r], shared_w1_scale_r,
-            shared_w2[r], shared_w2_scale_r, shared_w3[r], shared_w3_scale_r,
-            moe_workspace, num_tokens, output[r], next_residual[r], next_post_mix[r],
-            next_residual_mix[r],
-            next_pre_mix[r], r, device=r,
+            routed_w1[r], routed_w1_scale_r, routed_w2[r], routed_w2_scale_r, routed_w3[r], routed_w3_scale_r,
+            shared_w1[r], shared_w1_scale_r, shared_w2[r], shared_w2_scale_r, shared_w3[r], shared_w3_scale_r,
+            moe_workspace, num_tokens,
+            output[r], next_residual[r], next_post_mix[r], next_residual_mix[r], next_pre_mix[r],
+            r, device=r,
         )
 
 
@@ -576,16 +556,16 @@ def build_tensor_specs(num_tokens: int = MOE_TOKENS):
 
 
 
-def build_slab_specs(counts, *, token_bias=False, balanced_routing=False):
+def build_chunk_specs(counts, *, token_bias=False, balanced_routing=False):
     """Build independent nonzero prompt rows per rank with bounded MoE weights."""
     specs = build_tensor_specs(MOE_TOKENS)
     generator = torch.Generator().manual_seed(73)
-    hidden = torch.randn(EP_SIZE, SLAB_CAPACITY, HC_MULT, D, generator=generator).bfloat16().float()
-    pre = torch.sigmoid(torch.randn(EP_SIZE, SLAB_CAPACITY, HC_MULT, generator=generator)) + M.hc_eps
+    hidden = torch.randn(EP_SIZE, VALIDATION_TOKENS, HC_MULT, D, generator=generator).bfloat16().float()
+    pre = torch.sigmoid(torch.randn(EP_SIZE, VALIDATION_TOKENS, HC_MULT, generator=generator)) + M.hc_eps
     token_names = {"x_hc", "pre_mix", "next_pre_mix"}
     for spec in specs:
         if spec.name in token_names:
-            spec.shape[1] = SLAB_CAPACITY
+            spec.shape[1] = VALIDATION_TOKENS
         if spec.name == "x_hc":
             spec.init_value = hidden
         elif spec.name == "pre_mix":
@@ -593,19 +573,19 @@ def build_slab_specs(counts, *, token_bias=False, balanced_routing=False):
         elif spec.name == "num_tokens":
             spec.init_value = counts
         elif spec.name == "correction_bias" and balanced_routing:
-            slots = torch.arange(SLAB_CAPACITY * TOPK).view(1, SLAB_CAPACITY, TOPK)
+            slots = torch.arange(VALIDATION_TOKENS * TOPK).view(1, VALIDATION_TOKENS, TOPK)
             rank_offsets = torch.arange(EP_SIZE).view(EP_SIZE, 1, 1)
             experts = (slots + rank_offsets) % N_EXPERTS
-            bias = torch.full((EP_SIZE, SLAB_CAPACITY, N_EXPERTS), -1.0, dtype=torch.float32)
+            bias = torch.full((EP_SIZE, VALIDATION_TOKENS, N_EXPERTS), -1.0, dtype=torch.float32)
             bias.scatter_(2, experts, 4.0)
-            spec.shape = [EP_SIZE, SLAB_CAPACITY * N_EXPERTS]
+            spec.shape = [EP_SIZE, VALIDATION_TOKENS * N_EXPERTS]
             spec.init_value = bias.flatten(1)
         elif spec.name == "correction_bias" and token_bias:
             text_bias = _route_bias()
             vision_bias = text_bias.roll(TOPK)
-            image_rows = torch.arange(SLAB_CAPACITY) % 3 == 1
-            bias = prepare_routing_bias(text_bias, vision_bias, image_rows, SLAB_CAPACITY)
-            spec.shape = [EP_SIZE, SLAB_CAPACITY * N_EXPERTS]
+            image_rows = torch.arange(VALIDATION_TOKENS) % 3 == 1
+            bias = prepare_routing_bias(text_bias, vision_bias, image_rows, VALIDATION_TOKENS)
+            spec.shape = [EP_SIZE, VALIDATION_TOKENS * N_EXPERTS]
             spec.init_value = bias.repeat(EP_SIZE, 1)
     return specs
 
@@ -741,8 +721,8 @@ def _golden_moe_core(tensors):
     tensors["output"][:] = output
 
 
-def golden_lazy_prefill_moe(tensors):
-    """Apply the incoming lazy HC state and validate each expert slab."""
+def golden_prefill_moe(tensors):
+    """Apply the incoming lazy HC state and validate the MoE chunk."""
     residual = golden_mega_mhc(tensors, ("hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base"))
     # PreApply uses the BF16 post result, and RMS uses the BF16-rounded collapse.
     mix = tensors["pre_mix"].squeeze(-1)
@@ -754,96 +734,20 @@ def golden_lazy_prefill_moe(tensors):
         golden_hc_norm(collapsed[rank], tensors["norm_weight"][rank])
         for rank in range(EP_SIZE)
     ])
-    capacity = normalized.shape[1]
-    tensors["output"].zero_()
-    for offset in range(0, capacity, MOE_TOKENS):
-        rows = min(MOE_TOKENS, capacity - offset)
-        slab = dict(tensors)
-        slab["normalized"] = torch.zeros(EP_SIZE, MOE_TOKENS, D, dtype=torch.bfloat16)
-        slab["normalized"][:, :rows].copy_(normalized[:, offset:offset + rows])
-        slab["num_tokens"] = (tensors["num_tokens"] - offset).clamp(0, rows)
-        slab["output"] = torch.zeros_like(slab["normalized"])
-        if tensors["correction_bias"].shape[1] > N_EXPERTS:
-            bias = torch.zeros(EP_SIZE, MOE_TOKENS, N_EXPERTS)
-            source_bias = tensors["correction_bias"].view(EP_SIZE, capacity, N_EXPERTS)
-            bias[:, :rows].copy_(source_bias[:, offset:offset + rows])
-            slab["correction_bias"] = bias.flatten(1)
-        _golden_moe_core(slab)
-        tensors["output"][:, offset:offset + rows].copy_(slab["output"][:, :rows])
+    rows = normalized.shape[1]
+    chunk = dict(tensors)
+    chunk["normalized"] = torch.zeros(EP_SIZE, MOE_TOKENS, D, dtype=torch.bfloat16)
+    chunk["normalized"][:, :rows].copy_(normalized)
+    chunk["output"] = torch.zeros_like(chunk["normalized"])
+    if tensors["correction_bias"].shape[1] > N_EXPERTS:
+        bias = torch.zeros(EP_SIZE, MOE_TOKENS, N_EXPERTS)
+        bias[:, :rows].copy_(tensors["correction_bias"].view(EP_SIZE, rows, N_EXPERTS))
+        chunk["correction_bias"] = bias.flatten(1)
+    _golden_moe_core(chunk)
+    tensors["output"].copy_(chunk["output"][:, :rows])
 
 
-def _compare_local_moe_output(num_tokens):
-    """Compare the complete local-token output for every EP rank."""
-    from golden.validation import ratio_reldiff
-
-    counts = _normalise_num_tokens(num_tokens)
-    base_compare = ratio_reldiff(diff_thd=3e-3, pct_thd=0.02)
-    max_abs_diff = 0.25
-
-    def compare_region(actual, expected, **kwargs):
-        ok, message = base_compare(actual, expected, **kwargs)
-        if not ok:
-            return False, message
-        actual_f = actual.float()
-        expected_f = expected.float()
-        abs_diff = (actual_f - expected_f).abs()
-        worst_flat = int(abs_diff.flatten().argmax().item())
-        worst_abs = float(abs_diff.flatten()[worst_flat].item())
-        if worst_abs > max_abs_diff:
-            actual_value = float(actual_f.flatten()[worst_flat].item())
-            expected_value = float(expected_f.flatten()[worst_flat].item())
-            return False, (
-                f"    worst absolute diff={worst_abs:.6g} at flat index "
-                f"{worst_flat}: actual={actual_value:.8g}, "
-                f"expected={expected_value:.8g}; exceeds "
-                f"max_abs_diff={max_abs_diff:.6g}"
-            )
-        return True, ""
-
-    def compare(actual, expected, **kwargs):
-        if actual.shape != expected.shape:
-            return False, (
-                f"    output shape mismatch: actual={tuple(actual.shape)} "
-                f"expected={tuple(expected.shape)}"
-            )
-        # Validate the active prefixes against the fixture counts.
-        inputs = kwargs.get("inputs", {})
-        if "num_tokens" in inputs:
-            try:
-                runtime_counts = _normalise_num_tokens(inputs["num_tokens"])
-            except (TypeError, ValueError) as exc:
-                return False, f"    invalid num_tokens: {exc}"
-            if not torch.equal(runtime_counts, counts):
-                return False, (
-                    "    num_tokens changed between fixture and comparator: "
-                    f"expected={counts.tolist()} actual={runtime_counts.tolist()}"
-                )
-        for rank, active in enumerate(counts.tolist()):
-            if active:
-                ok, message = compare_region(actual[rank:rank + 1, :active], expected[rank:rank + 1, :active], **kwargs)
-                if not ok:
-                    return False, (
-                        f"    rank {rank} active rows [:{active}] left the "
-                        f"MoE budget\n{message}"
-                    )
-            for row in range(active, MOE_TOKENS):
-                ok, message = compare_region(
-                    actual[rank:rank + 1, row:row + 1],
-                    expected[rank:rank + 1, row:row + 1],
-                    **kwargs,
-                )
-                if not ok:
-                    return False, (
-                        f"    rank {rank} padded row {row} left the "
-                        f"padding budget\n{message}"
-                    )
-        return True, ""
-
-    compare.__name__ = f"compare_local_moe_output(num_tokens={counts.tolist()})"
-    return compare
-
-
-if __name__ == "__main__":
+def main():
     from golden import ratio_allclose, ratio_reldiff, run
     from golden.runner import _bench_enabled
     from mega_moe import compare_active_moe_rows
@@ -857,14 +761,9 @@ if __name__ == "__main__":
         "--experts-per-rank", type=int, default=N_LOCAL_EXPERTS,
         help="local routed experts; test model has EP times this many total experts",
     )
-    parser.add_argument("--entry", choices=("local", "slabs"), default=_entry_options.entry)
-    parser.add_argument("--slab-capacity", type=int)
     parser.add_argument("--tokens", type=int)
     parser.add_argument("--num-tokens", type=int)
-    parser.add_argument(
-        "--num-tokens-per-rank", type=str, default=None,
-        help="comma-separated local counts (overrides --num-tokens)",
-    )
+    parser.add_argument("--num-tokens-per-rank", help="comma-separated local counts (overrides --num-tokens)")
     parser.add_argument("--moe-epoch", type=int, default=1)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
@@ -876,107 +775,70 @@ if __name__ == "__main__":
     parser.add_argument("--log-level", type=str, default=None)
     parser.add_argument("--seed", type=int, default=0)
     routing = parser.add_mutually_exclusive_group()
-    routing.add_argument("--token-bias", action="store_true", help="mixed text/vision routing in slab validation")
-    routing.add_argument("--balanced-routing", action="store_true", help="spread slab rows evenly across experts")
+    routing.add_argument("--token-bias", action="store_true", help="mixed text/vision routing")
+    routing.add_argument("--balanced-routing", action="store_true", help="spread token routes evenly across experts")
     args = parser.parse_args()
-    if (args.token_bias or args.balanced_routing) and not VALIDATE_SLABS:
-        parser.error("--token-bias and --balanced-routing require --entry slabs")
+    try:
+        devices = [int(device) for device in args.device.split(",") if device]
+        count = args.num_tokens if args.num_tokens is not None else VALIDATION_TOKENS - 1
+        if args.num_tokens_per_rank is not None:
+            count = [int(value) for value in args.num_tokens_per_rank.split(",")]
+        counts = _normalise_num_tokens(count)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if len(devices) != EP_SIZE or len(set(devices)) != EP_SIZE or min(devices) < 0:
+        parser.error(f"provide {EP_SIZE} distinct nonnegative device IDs")
+    if args.ep != EP_SIZE:
+        parser.error("--ep must match the EP size configured before importing the model")
+    if bool((counts > VALIDATION_TOKENS).any()):
+        parser.error("num_tokens must fit the logical input capacity")
 
     torch.manual_seed(args.seed)
-    device_ids = [int(d) for d in args.device.split(",") if d != ""]
-    if len(device_ids) != EP_SIZE:
-        raise SystemExit(f"need exactly {EP_SIZE} device ids for EP{EP_SIZE}, got {device_ids}")
-    if args.ep != EP_SIZE:
-        raise SystemExit(
-            "--ep are parsed by config.py before argparse; run the module "
-            "with the desired values, for example `python models/deepseek_v4_1_flash/prefill_moe.py --ep 8 ...`"
-        )
-
     entry = l3_prefill_megamoe
-    if args.num_tokens_per_rank is None:
-        default_count = SLAB_CAPACITY - 1 if VALIDATE_SLABS else MOE_TOKENS
-        count_value = default_count if args.num_tokens is None else args.num_tokens
-    else:
-        try:
-            count_value = [int(value) for value in args.num_tokens_per_rank.split(",")]
-        except ValueError as exc:
-            raise SystemExit(
-                "--num-tokens-per-rank must be comma-separated integers"
-            ) from exc
-    if VALIDATE_SLABS:
-        if SLAB_CAPACITY <= 0:
-            parser.error("--slab-capacity must be positive")
-        counts = torch.as_tensor(count_value, dtype=torch.int32).reshape(-1)
-        if counts.numel() == 1:
-            counts = counts.expand(EP_SIZE).clone()
-        if counts.numel() != EP_SIZE or bool(((counts < 0) | (counts > SLAB_CAPACITY)).any()):
-            parser.error("slab counts must provide an active prefix in [0, capacity] per rank")
-        specs = build_slab_specs(counts, token_bias=args.token_bias, balanced_routing=args.balanced_routing)
-    else:
-        try:
-            counts = _normalise_num_tokens(count_value)
-        except ValueError as exc:
-            raise SystemExit(str(exc)) from exc
-        specs = build_tensor_specs(counts)
+    specs = build_chunk_specs(counts, token_bias=args.token_bias, balanced_routing=args.balanced_routing)
     specs = build_stacked_hc_specs(specs, entry.param_names, 73, residual_name="x_hc", pre_mix_name="pre_mix")
-    count_cases = [counts]
+    count_spec = next(spec for spec in specs if spec.name == "num_tokens")
     check_boundaries = (
-        VALIDATE_SLABS and EP_SIZE == 2 and args.num_tokens is None and args.num_tokens_per_rank is None
+        EP_SIZE == 2 and args.num_tokens is None and args.num_tokens_per_rank is None
         and not (args.compile_only or args.golden_data or args.runtime_dir or args.save_data or _bench_enabled())
     )
-    if check_boundaries and SLAB_CAPACITY > 2 * MOE_TOKENS:
-        # The idle peer participates on both sides of the first slab boundary.
-        for active in (MOE_TOKENS + 1, MOE_TOKENS):
-            count_cases.append(torch.tensor([active, 0], dtype=torch.int32))
+    cases = [counts]
+    if check_boundaries:
+        cases.append(torch.tensor([VALIDATION_TOKENS, 0], dtype=torch.int32))
+
+    config = dict(
+        backend_type=args.backend_type, execution_mode=args.execution_mode,
+        distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
+        dump_passes=args.dump_passes, log_level=args.log_level,
+        enable_dep_gen=args.enable_dep_gen, enable_chip_swimlane=args.enable_chip_swimlane,
+        ring_heap=2 * 1024**3,
+    )
     compare_fn = {
         "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
         "next_post_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
         "next_residual_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
         "next_residual": ratio_allclose(atol=5e-4, rtol=8e-3),
     }
-
-    run_args = dict(
-        a5_default_runtime="host_build_graph",
-        fn=entry,
-        specs=specs,
-        golden_fn=golden_lazy_prefill_moe,
-        golden_data=args.golden_data,
-        save_data=args.save_data,
-        compile_only=args.compile_only,
-        runtime_dir=args.runtime_dir,
-        config=dict(
-            dump_passes=args.dump_passes,
-            distributed_config=DistributedConfig(
-                device_ids=device_ids,
-                num_sub_workers=0,
-            ),
-            backend_type=args.backend_type,
-            execution_mode=args.execution_mode,
-            enable_dep_gen=args.enable_dep_gen,
-            enable_chip_swimlane=args.enable_chip_swimlane,
-            # Resident prefill heap capacity.
-            ring_heap=2 * 1024**3,
-            log_level=args.log_level,
-        ),
-        rtol=1e-3,
-        atol=1e-3,
-        compare_fn=compare_fn,
-    )
-    count_spec = next(spec for spec in specs if spec.name == "num_tokens")
-    for counts in count_cases:
-        print(f"[Prefill MegaMoE] active rows per rank: {counts.tolist()}", flush=True)
-        count_spec.init_value = counts
-        if VALIDATE_SLABS:
-            check = ratio_reldiff(diff_thd=3e-3, pct_thd=0.02)
-            compare_fn["output"] = compare_active_moe_rows(counts, check, zero_tail=True)
-        else:
-            compare_fn["output"] = _compare_local_moe_output(counts)
-        result = run(**run_args)
+    compare_output = ratio_reldiff(diff_thd=3e-3, pct_thd=0.02)
+    for active_rows in cases:
+        print(f"[Prefill MegaMoE] active rows per rank: {active_rows.tolist()}", flush=True)
+        count_spec.init_value = active_rows
+        compare_fn["output"] = compare_active_moe_rows(active_rows, compare_output, zero_tail=True)
+        result = run(
+            a5_default_runtime="host_build_graph",
+            fn=entry, specs=specs, golden_fn=golden_prefill_moe, compare_fn=compare_fn, config=config,
+            compile_only=args.compile_only, runtime_dir=args.runtime_dir,
+            golden_data=args.golden_data, save_data=args.save_data, rtol=1e-3, atol=1e-3,
+        )
         if not result.passed:
             raise SystemExit(result.error or 1)
 
-    if check_boundaries and args.tokens is None and args.slab_capacity is None:
-        # Static output sizes need fresh specializations. Idle ranks clear the entire output.
+    if check_boundaries and args.tokens is None:
+        # Each static output extent needs its own specialization.
         for capacity in (7, 8, 9):
-            case = ["--tokens", "16", "--slab-capacity", str(capacity), "--num-tokens", "0"]
+            case = ["--tokens", str(capacity), "--num-tokens", "0"]
             subprocess.run([sys.executable, __file__, *sys.argv[1:], *case], check=True)
+
+
+if __name__ == "__main__":
+    main()
