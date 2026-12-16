@@ -115,6 +115,17 @@ PYTHONPATH="$PWD" \
     --golden-data "$GOLDEN_SNAPSHOT"
 ```
 
+For multi-GB replays, **we strongly recommend adding
+[`stage_golden_data()`](#stage-a-snapshot-before-device-allocation) to the CPU
+submitter** before requesting devices. Staging does not require a separate
+prewarm. If staging is unavailable, warm the page cache before `task-submit`
+to reduce disk I/O during the allocation. The OS may evict cached pages
+while the job waits.
+
+```bash
+PYTHONPATH="$PWD" python -m golden --prewarm-golden-data "$GOLDEN_SNAPSHOT"
+```
+
 A replay reports both cache hits:
 
 ```text
@@ -134,6 +145,49 @@ The harness checks that every required file exists before runtime:
 | initialized output / inout tensor | both `in/<name>.pt` and `out/<name>.pt` |
 
 An incomplete snapshot returns a failed `RunResult` with the missing paths.
+
+Each tensor file is replaced atomically. Replay opens each input once, so the
+host tensor and its resident upload refer to the same file even if its path is
+replaced. Keep the snapshot directory stable while replay runs. A save across
+multiple files is not atomic, and overwriting a mapped file in place can change
+its contents during execution.
+
+Large uncompressed, native-endian inputs can use private memory mappings.
+Compressed storage, unknown byte order and shared PyTorch mmap settings use
+ordinary loading. With `return_tensors=True`, disk replay reads eligible dense
+storage in parallel 64 MiB chunks directly into independent host tensors.
+Later changes to snapshot files cannot affect the returned tensors. Budget
+host memory for the full input data when requesting these buffers.
+
+### Stage a snapshot before device allocation
+
+A queued job may start long after a page-cache prewarm. On Linux, a submitter
+with enough host memory can place the frozen snapshot in sealed shared memory
+before requesting devices. Pass the yielded path as `golden_data` to the
+existing replay. The submitter must remain alive until the device job exits.
+
+```python
+from golden import stage_golden_data
+
+# submit_and_wait is the caller's blocking queue wrapper for a prepared run.
+with stage_golden_data(snapshot_dir) as staged:
+    submit_and_wait(runtime_dir=runtime_dir, golden_data=str(staged))
+```
+
+The context copies the `.pt` files in `in/` and, when present, `out/`.
+Keep the source directory stable during this copy. Budget one file descriptor
+per file and RAM for their combined size plus any writable runtime buffers.
+The consumer needs access to the producer's `/proc/<pid>/fd` on the same host.
+If the queue uses a separate temporary directory, pass `temp_dir` pointing
+to a working directory visible to both processes. The context removes the
+temporary links and closes its descriptors on exit.
+Prepare the snapshot only once if several sequential jobs can reuse it.
+
+Eligible resident weights use a read-only shared upload mapping. The host
+result has a separate writable, copy-on-write mapping of the same sealed
+storage. It stays valid after context exit. Writes to returned tensors or
+`InOut` state never change a later replay. The device stage still includes
+page-table setup, worker startup and host-to-device transfers.
 
 ### Inputs-only snapshots
 

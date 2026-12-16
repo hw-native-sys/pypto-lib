@@ -14,9 +14,14 @@ so they run without a device.
 """
 
 import ctypes
+import hashlib
+import mmap
+import os
 import struct
+import subprocess
 import sys
 import types
+import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -2149,7 +2154,7 @@ class TestGeneratedCppCache:
         )
 
     @staticmethod
-    def _compile_sidecar(kernel, platform="a5sim"):
+    def _compile_sidecar(kernel, platform="a5sim", *, cache_dir=None):
         # Exercise the real runtime cache writer with a fake byte producer.
         # This cannot invoke a native compiler or initialize a device.
         from pypto.runtime.device_runner import _compile_single_kernel
@@ -2169,7 +2174,7 @@ class TestGeneratedCppCache:
         struct.pack_into("<IIQQQQIIQQ", image, section_table + 128, 11, 1, 6, 0x1000, 88, len(text), 0, 0, 4, 0)
         compiler = MagicMock()
         compiler.compile_incore.return_value = bytes(image)
-        _compile_single_kernel(kernel, compiler, platform, "", "hbg")
+        _compile_single_kernel(kernel, compiler, platform, "", "hbg", cache_dir=cache_dir)
         compiler.compile_incore.assert_called_once()
 
     @pytest.mark.parametrize("platform", ["a5", "a5sim"])
@@ -2199,6 +2204,25 @@ class TestGeneratedCppCache:
             _set_mtime(old_sidecar, cpp.stat().st_mtime - 100)
         expected = [] if selected_state == "fresh" else [cpp]
         assert _stale_cpps(tmp_path, platform=platform) == expected
+
+    @pytest.mark.parametrize("condition", ["fresh", "stale", "other_platform", "edited"])
+    def test_onboard_replay_checks_assembled_cache(self, tmp_path, condition):
+        kernel = self._kernel(tmp_path)
+        self._config(tmp_path, [kernel])
+        cache = tmp_path / "cache"
+        cache.mkdir()
+        platform = "a2a3" if condition == "other_platform" else "a5"
+        self._compile_sidecar(kernel, platform, cache_dir=cache)
+        cpp = Path(kernel["source"])
+        (binary,) = cache.glob("incore_*.bin")
+        assert not list(cpp.parent.glob("*.o"))
+        if condition == "stale":
+            _set_mtime(binary, cpp.stat().st_mtime - 100)
+        if condition == "edited":
+            cpp.write_text("// edited source\n")
+            _set_mtime(cpp, binary.stat().st_mtime - 100)
+        expected = [] if condition == "fresh" else [cpp]
+        assert _stale_cpps(tmp_path, platform="a5") == expected
 
     def test_sidecar_stays_beside_registered_symlink(self, tmp_path):
         kernel = self._kernel(tmp_path)
@@ -3559,6 +3583,638 @@ def test_jit_entry_compiles_external_distributed_params_from_signature(monkeypat
     compile_scalars = prologue([specs[1]], None)
     assert compile_step("cfg", compile_scalars) == "compiled"
     assert calls == [((), {"config": "cfg", "step": 7})]
+
+
+class TestParallelResidentStagingAndUpload:
+    """Parallel load, pack, shared-memory staging, and resident upload invariants."""
+
+    def test_parallel_share_in_place_interleaves_chunks_waves_and_preserves_identity(self, monkeypatch):
+        import golden.runner as R
+
+        monkeypatch.setattr(R, "_PARALLEL_SHARE_THRESHOLD_BYTES", 64)
+        monkeypatch.setattr(R, "_SHARE_CHUNK_BYTES", 64)
+        monkeypatch.setattr(R, "_SHARE_WAVE_BYTES", 256)
+
+        a = torch.arange(128, dtype=torch.float32)
+        a_expect = a.clone()
+        b = torch.arange(96, dtype=torch.bfloat16).reshape(12, 8).t()
+        c = torch.tensor(42, dtype=torch.int32)
+        d = torch.empty((0, 4), dtype=torch.float32)
+        tensors = {"a": a, "b": b, "c": c, "d": d}
+        _share_in_place(tensors)
+
+        for name in ("a", "b", "c", "d"):
+            assert tensors[name].is_shared() and tensors[name].is_contiguous(), name
+        assert tensors["a"] is a and tensors["c"] is c and tensors["d"] is d
+        assert torch.equal(tensors["a"], a_expect)
+        assert torch.equal(tensors["b"], b.contiguous())
+        assert torch.equal(tensors["c"], torch.tensor(42, dtype=torch.int32))
+        assert tensors["d"].shape == (0, 4)
+
+    @pytest.mark.parametrize("threshold_bytes", [1 << 20, 64])
+    def test_resident_inout_init_value_tensor_carries_state_across_runs(self, monkeypatch, threshold_bytes):
+        import golden.runner as R
+
+        monkeypatch.setattr(R, "_PARALLEL_SHARE_THRESHOLD_BYTES", threshold_bytes)
+        monkeypatch.setattr(R, "_SHARE_CHUNK_BYTES", 64)
+        _stub_l3_helpers(monkeypatch)
+
+        kv = torch.zeros((2, 4), dtype=torch.float32)
+        owner = torch.zeros((3, 4), dtype=torch.float32)
+        detached_owner = torch.zeros_like(kv)
+        owner_nc = torch.zeros((2, 5), dtype=torch.float32)
+        cases = (
+            (kv, True, lambda v: torch.equal(kv, torch.full((2, 4), v))),
+            (detached_owner.detach, False, lambda v: bool((detached_owner == v).all())),
+            (
+                lambda: owner[1:],
+                False,
+                lambda v: (
+                    torch.equal(owner[0], torch.zeros((4,)))
+                    and float(owner[1, 0].item()) == v
+                    and torch.equal(owner[1:], torch.full((2, 4), v))
+                ),
+            ),
+            (
+                lambda: owner_nc[:, 1:],
+                False,
+                lambda v: torch.equal(owner_nc[:, 0], torch.zeros((2,)))
+                and torch.equal(owner_nc[:, 1:], torch.full((2, 4), v)),
+            ),
+        )
+        for init_val, expect_in_place, check_after in cases:
+            specs = _stamped(
+                [
+                    TensorSpec("kv", [2, 4], torch.float32, init_value=init_val, resident="stacked"),
+                    TensorSpec("w", [64], torch.float32, init_value=torch.ones, resident=0),
+                ],
+                {"kv": "inout", "w": "in"},
+            )
+            uploaded: list[float] = []
+
+            class _SnapshotRT(_ResidentRT):
+                def alloc_stacked_tensor(self, host, worker_ids=None):
+                    uploaded.append(float(host.reshape(-1)[0].item()))
+                    return super().alloc_stacked_tensor(host, worker_ids=worker_ids)
+
+            for step_val in (7.0, 9.0):
+                tensors, _ = _prepare_inputs(specs, specs, [], None, Path("unused"), save_data=False)
+                dcp = _resident_dcp(_SnapshotRT(readback=torch.full((2, 4), step_val)))
+                with patch.dict(sys.modules, _resident_modules(dcp)):
+                    _run_l3_resident(
+                        compiled=dcp(), specs=specs, tensors=tensors, scalar_specs_eff={},
+                        readback_outputs=True, **_RESIDENT_KWARGS,
+                    )
+                if expect_in_place:
+                    assert tensors["kv"] is kv
+                assert torch.equal(tensors["kv"], torch.full((2, 4), step_val)) and check_after(step_val)
+            assert uploaded == [0.0, 7.0]
+
+    @pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="requires Linux memfd")
+    def test_staged_replay_uses_one_sealed_input_across_processes(self, tmp_path, monkeypatch):
+        from golden import stage_golden_data, runner as R
+
+        monkeypatch.setattr(R, "_MMAP_LOAD_MIN_BYTES", 64)
+        monkeypatch.setattr(R, "_SHARE_CHUNK_BYTES", mmap.PAGESIZE)
+        ro_cls = type("ReadOnlyHostTensor", (), {"__init__": lambda self, t: setattr(self, "tensor", t)})
+        monkeypatch.setattr(R, "_readonly_host_tensor_cls", lambda: ro_cls)
+        w = torch.arange(4097, dtype=torch.float32)
+        _save_tensors(tmp_path / "in", {"w": w})
+        original = tmp_path / "in/w.pt"
+        spec = TensorSpec("w", [w.numel()], w.dtype, resident=0)
+        spec.direction = "in"
+
+        with stage_golden_data(tmp_path) as staged:
+            assert not (staged / "out").exists()
+            path = staged / "in/w.pt"
+            assert path.read_bytes() == original.read_bytes()
+            torch.save(torch.zeros_like(w), original)
+            subprocess.run([
+                sys.executable, "-c",
+                "import hashlib, pathlib, sys; "
+                "assert hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest() == sys.argv[2]",
+                str(path), hashlib.sha256(path.read_bytes()).hexdigest(),
+            ], check=True)
+            with path.open("r+b") as f:
+                with pytest.raises(PermissionError):
+                    os.pwrite(f.fileno(), b"x", 0)
+                with pytest.raises(PermissionError):
+                    os.ftruncate(f.fileno(), 1)
+            replay = R._ReplayInputs()
+            with patch.object(R, "_read_snapshot_chunk", side_effect=AssertionError("second copy")):
+                tensors, _ = _prepare_inputs(
+                    [spec], [spec], [], staged, tmp_path, False, False, replay=replay, return_tensors=True,
+                )
+            upload = replay.readonly["w"]
+            logical = tensors["w"]
+            maps = Path("/proc/self/maps").read_text().splitlines()
+
+            def mapping(tensor):
+                for line in maps:
+                    span, perm, _, dev, ino, *_ = line.split()
+                    start, end = (int(x, 16) for x in span.split("-"))
+                    if start <= tensor.data_ptr() < end:
+                        return perm, dev, ino
+                raise AssertionError("missing tensor mapping")
+
+            assert mapping(upload)[0] == "r--s"
+            assert mapping(logical)[0] == "rw-p"
+            assert mapping(upload)[1:] == mapping(logical)[1:]
+            assert torch.equal(logical, w) and torch.equal(upload, w)
+
+        assert not staged.exists()
+        logical.add_(1)
+        assert torch.equal(logical, w + 1)
+        assert torch.equal(upload, w)
+
+    @pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="requires Linux memfd")
+    def test_staged_inout_replay_is_independent_per_call(self, tmp_path, monkeypatch):
+        from golden import stage_golden_data
+
+        monkeypatch.setattr("golden.runner._MMAP_LOAD_MIN_BYTES", 64)
+        spec = TensorSpec("state", [128], torch.float32)
+        spec.direction = "inout"
+        _save_tensors(tmp_path / "in", {"state": torch.zeros(128)})
+        _save_tensors(tmp_path / "out", {"state": torch.ones(128)})
+
+        class AddOne:
+            output_dir = tmp_path
+
+            def __call__(self, state, config=None):
+                state.add_(1)
+
+        with stage_golden_data(tmp_path) as staged, patch("pypto.ir.compile", return_value=AddOne()):
+            for mode in (mmap.MAP_PRIVATE, mmap.MAP_SHARED):
+                with torch.serialization.set_default_mmap_options(mode):
+                    result = run(fn=object(), specs=[spec], golden_data=str(staged), return_tensors=True)
+                assert result.passed, result.error
+                assert torch.equal(result.tensors["state"], torch.ones(128))
+            assert torch.equal(torch.load(staged / "in/state.pt", weights_only=True), torch.zeros(128))
+
+    @pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="requires Linux memfd")
+    def test_staging_error_does_not_publish_or_leak_files(self, tmp_path, monkeypatch):
+        from golden import stage_golden_data
+
+        _save_tensors(tmp_path / "in", {"w": torch.ones(256), "x": torch.zeros(256)})
+        monkeypatch.setattr(os, "preadv", lambda *_: 0)
+        created = []
+        create = os.memfd_create
+
+        def track(*args, **kwargs):
+            fd = create(*args, **kwargs)
+            created.append(fd)
+            return fd
+
+        monkeypatch.setattr(os, "memfd_create", track)
+        with pytest.raises(OSError, match="Unexpected EOF"):
+            with stage_golden_data(tmp_path):
+                pytest.fail("published an incomplete snapshot")
+        assert len(created) == 2
+        for fd in created:
+            with pytest.raises(OSError):
+                os.fstat(fd)
+
+    def test_one_large_input_reads_disjoint_chunks_from_one_file(self, tmp_path, monkeypatch):
+        import threading
+        import golden.runner as R
+
+        monkeypatch.setattr(R, "_MMAP_LOAD_MIN_BYTES", 64)
+        monkeypatch.setattr(R, "_SHARE_CHUNK_BYTES", 256)
+        monkeypatch.setattr(R.os, "cpu_count", lambda: 2)
+        w = torch.arange(301, dtype=torch.int32)
+        _save_tensors(tmp_path / "in", {"w": w})
+        spec = TensorSpec("w", [w.numel()], w.dtype)
+        spec.direction = "in"
+        first_pair = threading.Barrier(2, timeout=5)
+        starts = []
+        lock = threading.Lock()
+        read = R.os.preadv
+
+        def short_read(fd, buffers, offset):
+            with lock:
+                index = len(starts)
+                starts.append((offset, len(buffers[0])))
+                if index == 0:
+                    _save_tensors(tmp_path / "in", {"w": torch.zeros_like(w)})
+            if index < 2:
+                first_pair.wait()
+            return read(fd, [buffers[0][:113]], offset)
+
+        monkeypatch.setattr(R.os, "preadv", short_read)
+        tensors, _ = _prepare_inputs([spec], [spec], [], tmp_path, tmp_path, False, False, return_tensors=True)
+        assert torch.equal(tensors["w"], w)
+        assert torch.equal(torch.load(tmp_path / "in/w.pt", weights_only=True), torch.zeros_like(w))
+        assert max(n for _, n in starts) == 256
+        assert sum(min(n, 113) for _, n in starts) == w.nbytes
+
+    def test_incomplete_chunk_cannot_reach_dispatch(self, tmp_path, monkeypatch):
+        import golden.runner as R
+
+        monkeypatch.setattr(R, "_MMAP_LOAD_MIN_BYTES", 64)
+        monkeypatch.setattr(R.os, "preadv", lambda *_: 0)
+        w = torch.arange(128, dtype=torch.float32)
+        _save_tensors(tmp_path / "in", {"w": w})
+        spec = TensorSpec("w", [128], w.dtype)
+        spec.direction = "in"
+        with pytest.raises(OSError, match="w.pt"):
+            _prepare_inputs([spec], [spec], [], tmp_path, tmp_path, False, False, return_tensors=True)
+
+    @pytest.mark.parametrize("option", [mmap.MAP_PRIVATE, mmap.MAP_SHARED])
+    def test_inout_replay_never_writes_snapshot(self, tmp_path, monkeypatch, option):
+        monkeypatch.setattr("golden.runner._MMAP_LOAD_MIN_BYTES", 64)
+        spec = TensorSpec("state", [128], torch.float32)
+        spec.direction = "inout"
+        _save_tensors(tmp_path / "in", {"state": torch.zeros(128)})
+        _save_tensors(tmp_path / "out", {"state": torch.ones(128)})
+
+        class AddOne:
+            output_dir = tmp_path
+
+            def __call__(self, state, config=None):
+                state.add_(1)
+
+        with patch("pypto.ir.compile", return_value=AddOne()), torch.serialization.set_default_mmap_options(option):
+            results = [run(fn=object(), specs=[spec], golden_data=str(tmp_path)) for _ in range(2)]
+        assert all(r.passed for r in results)
+        assert torch.equal(torch.load(tmp_path / "in/state.pt", weights_only=True), torch.zeros(128))
+
+    @pytest.mark.parametrize("kind", ["deflated", "swapped", "missing"])
+    def test_unsupported_storage_uses_ordinary_load(self, tmp_path, monkeypatch, kind):
+        import golden.runner as R
+
+        monkeypatch.setattr(R, "_MMAP_LOAD_MIN_BYTES", 64)
+        monkeypatch.setattr(R, "_readonly_host_tensor_cls", lambda: object)
+        w = torch.arange(128, dtype=torch.float32)
+        torch.save(w, tmp_path / "plain.pt")
+        path = tmp_path / "in/w.pt"
+        path.parent.mkdir()
+        with zipfile.ZipFile(tmp_path / "plain.pt") as src, zipfile.ZipFile(path, "w") as dst:
+            for name in src.namelist():
+                data, method = src.read(name), zipfile.ZIP_STORED
+                if name.endswith("/byteorder"):
+                    if kind == "missing":
+                        continue
+                    if kind == "swapped":
+                        data = b"big" if sys.byteorder == "little" else b"little"
+                if "/data/" in name:
+                    if kind == "deflated":
+                        method = zipfile.ZIP_DEFLATED
+                    if kind == "swapped":
+                        data = w.numpy().byteswap().tobytes()
+                dst.writestr(name, data, compress_type=method)
+        snapshot = path.read_bytes()
+        expected = torch.load(path, weights_only=True)
+        spec = TensorSpec("w", [128], w.dtype, resident=0)
+        spec.direction = "in"
+        for option in (mmap.MAP_PRIVATE, mmap.MAP_SHARED):
+            with torch.serialization.set_default_mmap_options(option):
+                replay = R._ReplayInputs()
+                tensors, _ = _prepare_inputs([spec], [spec], [], tmp_path, tmp_path, False, False, replay=replay)
+            assert not replay.readonly and not replay.mapped
+            assert torch.equal(tensors["w"], expected)
+            assert path.read_bytes() == snapshot
+
+    @pytest.mark.parametrize("extra", [False, True])
+    def test_returned_inputs_are_independent_of_snapshot_size(self, tmp_path, monkeypatch, extra):
+        monkeypatch.setattr("golden.runner._MMAP_LOAD_MIN_BYTES", 64)
+        data = {"w": torch.ones(128)}
+        if extra:
+            # A broadcast view has a large logical size but needs only one byte on disk.
+            data["extra"] = torch.zeros(1, dtype=torch.uint8).expand(256 << 20)
+        _save_tensors(tmp_path / "in", data)
+        specs = [TensorSpec(k, list(t.shape), t.dtype) for k, t in data.items()]
+        _stamped(specs, {k: "in" for k in data})
+        with patch("pypto.ir.compile", return_value=MagicMock(output_dir=tmp_path)):
+            result = run(fn=object(), specs=specs, golden_data=str(tmp_path), return_tensors=True)
+        assert result.passed, result.error
+        torch.save(torch.zeros(128), tmp_path / "in/w.pt")
+        assert torch.equal(result.tensors["w"], data["w"])
+
+    @pytest.mark.parametrize("return_tensors", [False, True])
+    def test_upload_uses_original_file_across_atomic_replacement(self, tmp_path, monkeypatch, return_tensors):
+        import golden.runner as R
+
+        monkeypatch.setattr(R, "_MMAP_LOAD_MIN_BYTES", 64)
+        ro_cls = type("ReadOnlyHostTensor", (), {"__init__": lambda self, t: setattr(self, "tensor", t)})
+        monkeypatch.setattr(R, "_readonly_host_tensor_cls", lambda: ro_cls)
+        w = torch.ones(128)
+        _save_tensors(tmp_path / "in", {"w": w})
+        rt = _ResidentRT()
+        inherited = []
+
+        class Program:
+            output_dir = tmp_path
+
+            def prepare(self, config=None, *, inherited_host_tensors=(), **kwargs):
+                inherited.extend(inherited_host_tensors)
+                return rt
+
+            def _get_metadata(self):
+                return [_l3_info("w", shape=[128], dtype=w.dtype)], None, None
+
+        def replace_after_load(*args, **kwargs):
+            loaded = _prepare_inputs(*args, **kwargs)
+            _save_tensors(tmp_path / "in", {"w": torch.full_like(w, 2)})
+            return loaded
+
+        spec = TensorSpec("w", [128], w.dtype, resident=0)
+        with (
+            _l3_abi_environment(),
+            patch.dict(sys.modules, _resident_modules(Program)),
+            patch.object(R, "_reload_from_dir", return_value=Program()),
+            patch.object(R, "_prepare_inputs", side_effect=replace_after_load),
+        ):
+            result = run(fn=object(), specs=[spec], runtime_dir=str(tmp_path),
+                         golden_data=str(tmp_path), return_tensors=return_tensors)
+        assert result.passed, result.error
+        uploaded = rt.payloads("alloc")[0][2]
+        assert torch.equal(uploaded, w)
+        assert len(inherited) == 1 and isinstance(inherited[0], ro_cls) and inherited[0].tensor is uploaded
+        if return_tensors:
+            assert torch.equal(result.tensors["w"], w)
+            result.tensors["w"].zero_()
+            assert torch.equal(uploaded, w)
+
+    def test_packed_views_release_private_storage_between_waves(self, monkeypatch):
+        from torch.multiprocessing.reductions import StorageWeakRef
+
+        import golden.runner as R
+
+        monkeypatch.setattr(R, "_SHARE_WAVE_BYTES", 256)
+        monkeypatch.setattr(R, "_PARALLEL_SHARE_THRESHOLD_BYTES", 64)
+        _stub_l3_helpers(monkeypatch)
+        owners = []
+
+        def pack(_):
+            owner = torch.ones(64)
+            owners.append(StorageWeakRef(owner.untyped_storage()))
+            return owner.view(8, 8)
+
+        specs = [TensorSpec(f"w{i}", [64], torch.float32, resident=0, upload_shape=[8, 8],
+                            pack_for_upload=pack) for i in range(4)]
+        _stamped(specs, {s.name: "in" for s in specs})
+        infos = [_l3_info(s.name, shape=[8, 8], dtype=s.dtype) for s in specs]
+
+        live_at_allocation = []
+        allocate = torch.UntypedStorage._new_shared
+
+        def record_allocation(nbytes):
+            live_at_allocation.append(sum(not ref.expired() for ref in owners))
+            return allocate(nbytes)
+
+        monkeypatch.setattr(torch.UntypedStorage, "_new_shared", record_allocation)
+        rt = _ResidentRT()
+        dcp = _resident_dcp(rt)
+        dcp._get_metadata = lambda self: (infos, [], 0)
+        with patch.dict(sys.modules, _resident_modules(dcp)):
+            _run_l3_resident(compiled=dcp(), specs=specs, tensors={s.name: torch.zeros(64) for s in specs},
+                             scalar_specs_eff={}, **_RESIDENT_KWARGS)
+        assert live_at_allocation == [4, 3, 2, 1]
+        assert all(ref.expired() for ref in owners)
+        assert all(init.is_shared() and torch.all(init == 1) for _, _, init, _ in rt.payloads("alloc"))
+
+    def test_readonly_shared_pt_stays_private_to_uploader(self, tmp_path, monkeypatch):
+        import golden.runner as R
+
+        for attr in ("_MMAP_LOAD_MIN_BYTES", "_PARALLEL_SHARE_THRESHOLD_BYTES", "_SHARE_CHUNK_BYTES"):
+            monkeypatch.setattr(R, attr, 64)
+        ro_cls = type("_FakeRO", (), {"__init__": lambda s, t: setattr(s, "tensor", t)})
+        dist_mod = types.ModuleType("pypto.runtime.distributed_runner")
+        dist_mod.ReadOnlyHostTensor = ro_cls
+        monkeypatch.setitem(sys.modules, "pypto.runtime.distributed_runner", dist_mod)
+
+        in_dir = tmp_path / "data" / "in"
+        w_ref = torch.ones((2, 32), dtype=torch.float32)
+        io_ref = torch.arange(32, dtype=torch.float32).reshape(2, 16)
+        _save_tensors(in_dir, {"w": w_ref, "state": io_ref})
+
+        specs = _stamped(
+            [TensorSpec("w", [2, 32], torch.float32, resident="stacked"),
+             TensorSpec("state", [2, 16], torch.float32, resident="stacked")],
+            {"w": "in", "state": "inout"},
+        )
+        replay = R._ReplayInputs()
+        tensors, _ = R._prepare_inputs(
+            specs, specs, [], tmp_path / "data", tmp_path / "work", False, require_outputs=False, replay=replay,
+        )
+        assert replay.mapped == {"w", "state"} and set(replay.readonly) == {"w"}
+        _save_tensors(in_dir, {"w": torch.full_like(w_ref, 3.0)})
+        assert torch.equal(tensors["w"], w_ref) and torch.equal(replay.readonly["w"], w_ref)
+
+        prepared: list[tuple] = []
+        _stub_l3_helpers(monkeypatch)
+
+        class _InheritedDCP:
+            def prepare(self, config=None, *, inherited_host_tensors=None, **kwargs):
+                prepared.append((inherited_host_tensors,))
+                return _ResidentRT()
+
+        with patch.dict(sys.modules, _resident_modules(_InheritedDCP)):
+            _run_l3_resident(
+                compiled=_InheritedDCP(), specs=specs, tensors=tensors, scalar_specs_eff={},
+                replay=replay, **_RESIDENT_KWARGS,
+            )
+        (inherited,), = prepared
+        ro_entries = [e for e in inherited if isinstance(e, ro_cls)]
+        rw_entries = [e for e in inherited if isinstance(e, torch.Tensor)]
+        assert len(ro_entries) == 1 and ro_entries[0].tensor is not tensors["w"] and torch.equal(ro_entries[0].tensor, w_ref)
+        assert len(rw_entries) == 1 and rw_entries[0].is_shared() and torch.equal(rw_entries[0], io_ref)
+
+        tensors["w"][0, 0] = -5.0
+        assert float(ro_entries[0].tensor[0, 0]) == 1.0
+
+    def test_private_from_file_mapping_uses_staged_readback_not_inherited_shm(self, tmp_path, monkeypatch):
+        import os
+
+        _stub_l3_helpers(monkeypatch)
+        for name in ("priv.bin", "shar.bin"):
+            (tmp_path / name).write_bytes(b"\x00" * 4096)
+        priv = torch.from_file(str(tmp_path / "priv.bin"), shared=False, size=1024, dtype=torch.float32)
+        shar = torch.from_file(str(tmp_path / "shar.bin"), shared=True, size=1024, dtype=torch.float32)
+        specs = _stamped([TensorSpec("buf", [1024], torch.float32, resident=0)], {"buf": "inout"})
+
+        def _fork_run(child_fn):
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    child_fn()
+                finally:
+                    os._exit(0)
+            os.waitpid(pid, 0)
+
+        def _run_forked_copy_from(buf_tensor: torch.Tensor) -> None:
+            seen: list[tuple] = []
+
+            class _ForkCopyRT(_ResidentRT):
+                def alloc_tensor(self, shape, dtype, *, init=None, worker_id=0):
+                    h = super().alloc_tensor(shape, dtype, init=init, worker_id=worker_id)
+                    h.data_ptr, h.nbytes = 0x1000, 4096
+                    return h
+
+                def copy_from(self, dst_ptr, src_ptr, nbytes, *, worker_id=0):
+                    named = any(isinstance(e, torch.Tensor) and e.data_ptr() == dst_ptr for e in seen[-1])
+                    sevens = torch.full((1024,), 7.0)
+                    if not hasattr(os, "fork"):
+                        ctypes.memmove(dst_ptr, sevens.data_ptr(), nbytes)
+                    elif named:
+                        _fork_run(lambda: ctypes.memmove(dst_ptr, sevens.data_ptr(), nbytes))
+                    else:
+                        stage = torch.empty((1024,), dtype=torch.float32).share_memory_()
+                        _fork_run(lambda: stage.fill_(7.0))
+                        ctypes.memmove(dst_ptr, stage.data_ptr(), nbytes)
+
+            class _ForkDCP:
+                def prepare(self, config=None, *, inherited_host_tensors=(), **kwargs):
+                    seen.append(tuple(inherited_host_tensors or ()))
+                    return _ForkCopyRT()
+
+            with patch.dict(sys.modules, _resident_modules(_ForkDCP)):
+                _run_l3_resident(
+                    compiled=_ForkDCP(), specs=specs, tensors={"buf": buf_tensor}, scalar_specs_eff={},
+                    cfg=_RESIDENT_CFG, golden_outputs={"buf": torch.zeros(1024)}, rtol=1e-5, atol=1e-5, compare_fn={},
+                )
+
+        for buf in (priv, shar):
+            with pytest.raises(AssertionError):
+                _run_forked_copy_from(buf)
+            assert float(buf[0].item()) == 7.0
+
+    def test_parallel_staging_and_packing_preserve_inference_and_grad_modes(self, monkeypatch):
+        import threading
+        import golden.runner as R
+
+        monkeypatch.setattr(R, "_PARALLEL_SHARE_THRESHOLD_BYTES", 64)
+        monkeypatch.setattr(R, "_SHARE_CHUNK_BYTES", 64)
+        outside = torch.arange(64, dtype=torch.float32)
+        with torch.inference_mode():
+            inside = torch.arange(64, dtype=torch.float32) + 1.0
+            tensors = {"inside": inside, "outside": outside}
+            _share_in_place(tensors)
+        assert tensors["inside"] is inside and inside.is_shared() and outside.is_shared()
+        assert torch.equal(inside, torch.arange(64, dtype=torch.float32) + 1.0)
+
+        specs = [
+            TensorSpec(
+                f"w{i}", [4], torch.float32, resident=0, upload_shape=(2, 2),
+                pack_for_upload=lambda ts, k=f"w{i}": torch.from_numpy((ts[k] * 2.0).numpy()).reshape(2, 2),
+            )
+            for i in range(4)
+        ]
+        infos = [types.SimpleNamespace(name=f"w{i}__ssa_v0", shape=(2, 2)) for i in range(4)]
+        compiled = types.SimpleNamespace(_get_metadata=lambda: (infos, [], 0))
+        grad_tensors = {f"w{i}": torch.arange(4, dtype=torch.float32, requires_grad=True) for i in range(4)}
+        with torch.no_grad():
+            packed = R._packed_resident_inputs(compiled, specs, grad_tensors)
+        assert list(packed) == ["w0", "w1", "w2", "w3"]
+        for i in range(4):
+            assert torch.equal(packed[f"w{i}"], (grad_tensors[f"w{i}"].detach() * 2.0).reshape(2, 2))
+
+        seen_modes: list[tuple[bool, bool]] = []
+        mode_mu = threading.Lock()
+
+        def _rec(ts, key: str) -> torch.Tensor:
+            with mode_mu:
+                seen_modes.append((torch.is_inference_mode_enabled(), torch.is_grad_enabled()))
+            return ts[key].detach().reshape(2, 2)
+
+        nested = [
+            TensorSpec(f"w{i}", [4], torch.float32, resident=0, upload_shape=(2, 2), pack_for_upload=lambda ts, k=f"w{i}": _rec(ts, k))
+            for i in range(2)
+        ]
+        for subset in (nested[:1], nested):
+            seen_modes.clear()
+            with torch.inference_mode(), torch.enable_grad():
+                assert len(R._packed_resident_inputs(compiled, subset, grad_tensors)) == len(subset)
+            assert seen_modes == [(True, True)] * len(subset)
+
+    def test_parallel_resident_upload_preserves_arg_order_and_rolls_back_on_error(self, monkeypatch):
+        import threading
+
+        _stub_l3_helpers(monkeypatch)
+        specs = _stamped(
+            [TensorSpec("w0a", [4], torch.float32, resident=0),
+             TensorSpec("w0b", [4], torch.float32, resident=0),
+             TensorSpec("w1", [4], torch.float32, resident=1),
+             TensorSpec("w2", [2, 4], torch.float32, resident="stacked")],
+            {"w0a": "in", "w0b": "in", "w1": "in", "w2": "in"},
+        )
+        tensors = {"w0a": torch.ones(4), "w0b": torch.full((4,), 1.5), "w1": torch.full((4,), 2.0), "w2": torch.full((2, 4), 3.0)}
+        barrier, seen_workers, seen_mu = threading.Barrier(2, timeout=2.0), set(), threading.Lock()
+
+        class _OverlapRT(_ResidentRT):
+            def alloc_tensor(self, shape, dtype, *, init=None, worker_id=0):
+                with seen_mu:
+                    first = worker_id not in seen_workers
+                    seen_workers.add(worker_id)
+                if first:
+                    barrier.wait()
+                return super().alloc_tensor(shape, dtype, init=init, worker_id=worker_id)
+
+        rt_ok = _OverlapRT()
+        dcp_ok = _resident_dcp(rt_ok)
+        with patch.dict(sys.modules, _resident_modules(dcp_ok)):
+            _run_l3_resident(compiled=dcp_ok(), specs=specs, tensors=dict(tensors), scalar_specs_eff={}, **_RESIDENT_KWARGS)
+        (dispatched_args, _cfg), = rt_ok.payloads("dispatch")
+        assert [getattr(arg, "worker_id", None) for arg in dispatched_args] == [0, 0, 1, None]
+        assert dispatched_args[3].full_shape == (2, 4)
+
+        allocated, freed, rec_mu = [], [], threading.Lock()
+
+        first_allocated = threading.Barrier(2, timeout=5)
+
+        class _FailingRT(_ResidentRT):
+            def alloc_tensor(self, shape, dtype, *, init=None, worker_id=0):
+                if worker_id == 0 and init[0].item() == 1.5:
+                    raise RuntimeError("second upload failed")
+                h = super().alloc_tensor(shape, dtype, init=init, worker_id=worker_id)
+                with rec_mu:
+                    allocated.append((h, worker_id))
+                first_allocated.wait()
+                return h
+
+            def free_tensor(self, handle, *, worker_id=0):
+                with rec_mu:
+                    freed.append((handle, worker_id))
+
+        dcp_fail = _resident_dcp(_FailingRT())
+        with (
+            patch.dict(sys.modules, _resident_modules(dcp_fail)),
+            pytest.raises(RuntimeError, match="second upload failed"),
+        ):
+            _run_l3_resident(
+                compiled=dcp_fail(), specs=specs, tensors=dict(tensors), scalar_specs_eff={}, **_RESIDENT_KWARGS,
+            )
+        assert {wid for _, wid in allocated} == {0, 1}
+        assert len(freed) == len(allocated) == 2
+        assert {(id(h), wid) for h, wid in freed} == {(id(h), wid) for h, wid in allocated}
+
+    def test_prewarm_golden_data_skips_warm_files_and_warms_evicted_pages(self, tmp_path, monkeypatch):
+        import os
+        import golden.runner as R
+        from golden import prewarm_golden_data
+
+        monkeypatch.setattr(R, "_MMAP_LOAD_MIN_BYTES", 4096)
+        monkeypatch.setattr(R, "_SHARE_CHUNK_BYTES", 65536)
+        data_dir = tmp_path / "data"
+        _save_tensors(data_dir / "in", {"w": torch.arange(32768, dtype=torch.float32)})
+        w_path = data_dir / "in" / "w.pt"
+        w_size = w_path.stat().st_size
+        with w_path.open("rb+") as fh:
+            os.fsync(fh.fileno())
+
+        if R._LIBC_MINCORE is not None:
+            assert prewarm_golden_data(data_dir) == 0
+            if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+                fd = os.open(w_path, os.O_RDONLY)
+                try:
+                    os.posix_fadvise(fd, 0, w_size, os.POSIX_FADV_DONTNEED)
+                finally:
+                    os.close(fd)
+                if R._cold_file_chunks(w_path):
+                    assert prewarm_golden_data(data_dir) > 0 and prewarm_golden_data(data_dir) == 0
+        monkeypatch.setattr(R, "_LIBC_MINCORE", None)
+        assert prewarm_golden_data(data_dir) == w_size
+        assert R._main(["--prewarm-golden-data", str(data_dir)]) == 0
 
 
 if __name__ == "__main__":

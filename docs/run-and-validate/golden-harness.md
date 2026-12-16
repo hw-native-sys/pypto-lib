@@ -7,6 +7,10 @@ correctness-validation path. Its public entry points are exported from
 - `TensorSpec` and `ScalarSpec` describe ordered kernel arguments;
 - `run` drives a kernel of either form — a module-level `@pl.jit` function or
   a `@pl.program` program;
+- `prewarm_golden_data` warms cold snapshot `.pt` pages into the OS page cache
+  on CPU before device queue submission;
+- [`stage_golden_data`](save-and-replay.md#stage-a-snapshot-before-device-allocation)
+  holds a sealed shared-memory copy for queued replays on the same Linux host;
 - validation helpers provide output-specific comparison policies.
 
 ## Describe the arguments
@@ -192,7 +196,7 @@ accepts these prepared-worker options for that path:
 | `window_sources` | Map each named Host window to per-domain-rank binary files or contiguous CPU tensors, bound when each Host domain is created. The caller owns the sources' lifetime. Host-window entries use the prepared path even without resident specs. |
 | `persistent` | Retain CommDomains across dispatches (`prepare(persistent=True)`). Current PyPTO preserves window contents. Kernels must manage signal counters and data validity across calls. |
 | `reset_persistent_windows` | The default `None` uses the runtime policy. `False` requests retained contents on older runtimes. `True` requires a runtime that supports clearing windows between dispatches. |
-| `return_tensors` | Expose the shared host input/output buffers through `RunResult.tensors`. For prepared L3 runs, requested resident outputs are copied back after the final dispatch, including the last benchmark round. |
+| `return_tensors` | Expose host input/output buffers through `RunResult.tensors`. [Replay](save-and-replay.md) keeps returned inputs independent of subsequent snapshot writes. For prepared L3 runs, requested resident outputs are copied back after the final dispatch, including the last benchmark round. |
 
 ## Handle RunResult
 
