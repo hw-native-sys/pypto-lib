@@ -3265,6 +3265,10 @@ using namespace deep_gemm::layout::mega_mhc;
 #if defined(MHC_QKV)
 constexpr int kExtraInputs = 6;
 constexpr int kGateResults = 0;
+#elif defined(MEGA_MHC_FFN)
+// Twelve expert tensors follow the four gate inputs. Routes stay in scratch.
+constexpr int kExtraInputs = 16;
+constexpr int kGateResults = 0;
 #elif defined(MEGA_MHC_GATE)
 constexpr int kExtraInputs = 4;
 constexpr int kGateResults = 2;
@@ -3381,6 +3385,9 @@ __aicore__ __attribute__((noinline)) void launch(
     __gm__ int64_t* slots, uint32_t rows, uint32_t worker, uint32_t lane, uint32_t workers
 ) {
     using deep_gemm::mega_mhc::mega_mhc_kernel;
+#ifdef MHC_FIXED_ROWS
+    rows = MHC_FIXED_ROWS;
+#endif
     // The active row count selects one HC specialization. Prefetch the
     // next eight 2 KiB instruction blocks of that specialization on A5.
     const int64_t pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
@@ -3454,7 +3461,11 @@ __aicore__ inline void dispatch(
 
 __aicore__ inline void normalize_mhc(__gm__ int64_t* slots, uint32_t rows) {
     constexpr uint32_t hidden = 5120;
+#ifdef MEGA_MHC_FFN
+    constexpr bool moe_input = true;
+#else
     const bool moe_input = is_moe_window(slots);
+#endif
     if (moe_input) {
         // The payload and scale regions belong to a fixed-capacity window.
         const int64_t payload_bytes = slots[kHcOffsets + 1] - slots[kHcOffsets];
@@ -3469,7 +3480,14 @@ __aicore__ inline void normalize_mhc(__gm__ int64_t* slots, uint32_t rows) {
 #if defined(__DAV_VEC__)
     lane = get_sub_block_id(slots);
 #endif
+#ifdef MHC_FIXED_ROWS
+    constexpr uint32_t workers = deep_gemm::kNumAICores;
+    if (rows != MHC_FIXED_ROWS || get_block_num(slots) != workers)
+        trap();
+    rows = MHC_FIXED_ROWS;
+#else
     const uint32_t workers = get_block_num(slots);
+#endif
     const uint32_t compute_workers = workers - workers % kNumKSplits;
     // All lanes require at least one complete K-split group.
     if (compute_workers == 0)
@@ -3527,7 +3545,11 @@ constexpr unsigned kProjectionInputReady = 12;
 #endif
 #endif
 
+#if defined(MEGA_MHC_FFN)
+__aicore__ inline void prepare_ffn_routes(__gm__ int64_t* slots) {
+#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
+#endif
     // Empty launches skip both sides of the normalization-to-projection handoff.
     const auto* prev_tensor = mhc_tensor(slots, 0);
     const auto* res_tensor = mhc_tensor(slots, 1);
@@ -3544,6 +3566,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     asc_sync_inter_wait(PIPE_MTE3, kProjectionRowsReady);
     asc_sync_intra_arrive(PIPE_MTE3, kProjectionInputReady + 16 * get_sub_block_id(slots));
 #endif
+    // Prefetch the projection code after the normalization handoff.
+    const int64_t projection_pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
+    asc_icache_preload(reinterpret_cast<void*>(projection_pc), 4);
 #ifdef MHC_QKV
     project_query(slots);
 #else

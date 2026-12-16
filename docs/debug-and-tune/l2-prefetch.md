@@ -212,8 +212,8 @@ throwaway `pl.read` of the stage's output only when no task id is reachable.
   gives the achieved bandwidth, which is how the one-scope rule above was proved.
 - **Quote median and mean.** A warm can carry a heavy tail — one measured MoE
   configuration kept only −1.04 % of its −1.63 % median once the p90 was included.
-  On multiple cards, take the
-  [fastest rank's median](performance-tuning.md#multi-card-l3-output).
+  On multiple cards, compute both statistics over the
+  [per-round maxima](performance-tuning.md#multi-card-l3-output).
 - **Bound the win with the standalone kernel.** A standalone benchmark keeps
   the layer's weights L2-resident from round to round, so its latency is the
   most a warm can recover inside the full network. Compare it with the stage in

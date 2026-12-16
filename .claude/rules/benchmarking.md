@@ -84,39 +84,25 @@ PYPTO_BENCH=1 PYPTO_BENCH_ROUNDS=20 python <kernel>.py -p a2a3 -d 0 --save-data
 PYPTO_BENCH=1 PYPTO_BENCH_ROUNDS=20 python <kernel>.py -p a2a3 -d 0 --golden-data build_output/<ProgramName>_<ts>/data
 ```
 
-## Distributed (L3) — Drop the Start Skew
+## Distributed (L3) timing
 
-Ranks do not start together. A late-dispatched rank spends the head of its
-window waiting; that wait is not kernel time, it varies round to round, and it
-lands inside the measured window.
+Report the benchmark headline `median=` for both local tuning and Daily CI.
+Sum each rank's dispatch durations within a round, take the maximum across
+ranks in that round, then take the median across measured rounds. If the
+user requests the mean, average the same per-round maxima. The rank with
+the longest total can change from round to round.
 
-**Report the fastest rank's median, not the benchmark headline.** The headline
-uses the per-round **max across ranks** and can carry start skew. For tuning,
-use the lowest per-rank **median** from the matching `eff_us` or
-`aicore_wall_us` breakdown.
-
-When the per-rank breakdown is not enough:
-
-- `PYPTO_BENCH=1` also prints every dispatch's sample per rank in order — use it
-  to spot start-up drift, a bimodal rank, or one card lagging.
-- Capture a per-rank chip swimlane and measure from the first real compute task
-  instead of the window start, subtracting the leading wait explicitly.
-- `host_union_mean_us` is the opposite convention — it *includes* start skew and
-  host dispatch overhead by construction. Never use it as the kernel number.
-
-Keep it honest:
-
-- A persistent gap between ranks that is **not** start skew is a load-balance
-  problem. It belongs in the report, not in the discarded wait.
-- Daily CI sums each rank's dispatch times within each round, takes the
-  median across rounds for each rank, and publishes the lowest of those
-  medians. Label the local headline separately when reporting the slowest
-  rank per round.
-- Warmup discards leading launches; it does not remove per-round start skew.
+- Record the rank start gate reported by Golden. Compare runs with matching
+  synchronization modes, metrics, warmup and measurement counts. Rebuild
+  baselines that only recorded a single rank's summary.
+- Preserve per-rank samples to diagnose startup jitter, imbalance and waits
+  during execution. Do not subtract waits or select a rank for the benchmark.
+- Require complete rank and round data. Flattened samples and individual
+  swimlane spans cannot establish a distributed round time.
+- `host_union_mean_us` includes host dispatch overhead. Keep it separate
+  from device timing.
 
 ## Reporting a Result
 
-Every benchmark number states: platform and device, rounds / warmup, the metric
-and its convention (single-card median vs fastest rank's median), the baseline it is
-compared against, and whether the golden was replayed. A number without those
-cannot be reproduced or trusted.
+Report the platform, devices, rounds, warmup, metric, aggregation, baseline
+and golden replay status. A number without those cannot be reproduced or trusted.

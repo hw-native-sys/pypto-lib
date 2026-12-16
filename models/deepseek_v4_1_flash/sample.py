@@ -388,23 +388,23 @@ def fused_sampling_aiv(
                 filter_zeros = pl.reg.broadcast(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
                 filter_lane = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
                 filter_last = pl.reg.broadcast(COMPACT_LANES_TILE - 1, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                # Ties in lane i contribute to bin 2*i. Non-ties fall outside the 128 cumulative bins.
+                filter_bins = pl.reg.add(filter_lane, filter_lane, filter_mask)
+                filter_skip = pl.reg.broadcast(255, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
                 filter_carry = filter_zeros
                 filter_sum = pl.reg.broadcast(0.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
                 for e in pl.hardware_loop(COMPACT_TOPK // COMPACT_LANES_TILE):
                     filter_off = e * COMPACT_LANES_TILE
                     filter_prob = pl.reg.load(probs, filter_off, lanes=COMPACT_LANES_TILE)
                     filter_equal = pl.reg.compares(filter_prob, lo, filter_mask, predicate='eq')
-                    filter_prefix = pl.reg.select(filter_equal, filter_ones, filter_zeros)
-                    for shift in pl.unroll(6):
-                        distance = pl.cast(1 << shift, pl.INT32)
-                        filter_indices = pl.reg.adds(filter_lane, -distance, filter_mask)
-                        filter_indices = pl.reg.bitwise_and(filter_indices, filter_last, filter_mask)
-                        filter_shuffled = pl.reg.gather_lanes(filter_prefix, filter_indices)
-                        filter_valid = pl.reg.compares(filter_lane, distance, filter_mask, predicate='ge')
-                        filter_delta = pl.reg.select(filter_valid, filter_shuffled, filter_zeros)
-                        filter_prefix = pl.reg.add(filter_prefix, filter_delta, filter_mask)
-                    filter_prefix = pl.reg.add(filter_prefix, filter_carry, filter_mask)
-                    filter_carry = pl.reg.gather_lanes(filter_prefix, filter_last)
+                    filter_ids = pl.reg.select(filter_equal, filter_bins, filter_skip)
+                    filter_bytes = pl.reg.convert(filter_ids, dtype=pl.UINT8, saturate=False)
+                    filter_prior = pl.reg.interpret_cast(filter_carry, dtype=pl.UINT16)
+                    filter_counts = pl.reg.chist(filter_prior, filter_bytes, filter_mask)
+                    # Both halves of each pair hold the inclusive tie count. Carry the last pair to all lanes.
+                    filter_pairs = pl.reg.interpret_cast(filter_counts, dtype=pl.INT32)
+                    filter_prefix = pl.reg.shift_rights(filter_pairs, 16, filter_mask)
+                    filter_carry = pl.reg.gather_lanes(filter_pairs, filter_last)
                     filter_high = pl.reg.compares(filter_prob, lo, filter_mask, predicate='gt')
                     filter_quota = pl.reg.compares(filter_prefix, quota_count, filter_mask, predicate='le')
                     filter_tie = pl.reg.mask_and(filter_equal, filter_quota)
