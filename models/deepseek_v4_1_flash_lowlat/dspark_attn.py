@@ -26,7 +26,7 @@ from .config import (
 )
 from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear, hc_sinkhorn
 from .o_proj_tp import o_proj_hc_post
-from .qkv_proj_rope import attention_norm_quant, kv_proj, q_proj_rope, window_publish
+from .qkv_proj_rope import attention_norm_quant, kv_proj, qkv_proj_rope, window_publish
 
 # model config
 HC_MULT = FLASH.hc_mult
@@ -482,24 +482,14 @@ def dspark_attn(
     )
     qr = pl.create_tensor([MOE_TOKENS, Q_LORA], dtype=pl.BF16)
     q = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    q_proj_rope(
+    kv_projection = pl.create_tensor([MOE_TOKENS, HEAD_DIM], dtype=pl.BF16)
+    qkv_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
+        wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin,
         qr, q,
-        num_tokens,
-    )
-    kv_projection = pl.create_tensor([MOE_TOKENS, HEAD_DIM], dtype=pl.BF16)
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens,
-    )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
+        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
     )
     attention_output = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     dspark_attention(q, window_cache, window_indices, attn_sink, attention_output, num_tokens)

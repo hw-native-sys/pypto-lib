@@ -625,6 +625,19 @@ def _run_benchmark(
     )
 
 
+def _persistent_window_options(target: Callable, reset: bool | None) -> dict[str, bool]:
+    """Retain L3 windows and forward an explicit reset policy only where supported."""
+    options = {"persistent": True}
+    if reset is None:
+        return options
+    params = inspect.signature(target).parameters
+    if "reset_persistent_windows" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        options["reset_persistent_windows"] = reset
+    elif reset:
+        raise ValueError("This PyPTO runtime retains window contents and cannot reset them between dispatches")
+    return options
+
+
 def _benchmark_and_report(
     compiled: Any,
     specs: list[TensorSpec | ScalarSpec],
@@ -656,7 +669,7 @@ def _benchmark_and_report(
     ordered = _ordered_args(specs, tensors, scalar_specs_eff, ctypes_scalars=not l3)
     # Benchmarks model serving's steady-state dispatch: retain CommDomains
     # across rounds and let kernels clear their own signal windows.
-    persistent = {"persistent": True, "reset_persistent_windows": False} if l3 else {}
+    persistent = _persistent_window_options(benchmark, reset=False) if l3 else {}
     stats = None
     with _Stage("benchmark"):
         try:
@@ -1341,10 +1354,9 @@ def _run_l3_resident(
             info for info in param_infos if getattr(info, "is_distributed", False)
         ]
         prepare_kwargs: dict[str, Any] = {}
-        if bench:
-            prepare_kwargs.update(persistent=True, reset_persistent_windows=False)
-        elif persistent:
-            prepare_kwargs.update(persistent=True, reset_persistent_windows=reset_persistent_windows)
+        if bench or persistent:
+            reset = False if bench else reset_persistent_windows
+            prepare_kwargs.update(_persistent_window_options(compiled.prepare, reset))
         if window_sources is not None and not external_windows:
             prepare_kwargs["window_sources"] = window_sources
         if prepare_kwargs:
@@ -2065,12 +2077,11 @@ def run(
             resident specs. The caller owns the sources' lifetime; keep them
             open for the duration of this call.
         persistent: Retain the prepared worker's CommDomains across dispatches
-            (``prepare(persistent=True)``). Requires an artifact built by a
-            PyPTO version that supports the domain-provider hook.
-        reset_persistent_windows: Restore retained communication windows to zero
-            before every reuse. ``None`` keeps the runtime default; pass
-            ``False`` only when the kernels clear all reused window state
-            themselves.
+            (``prepare(persistent=True)``). Current PyPTO retains window contents.
+            Kernels must manage signal counters and data validity across calls.
+        reset_persistent_windows: ``None`` uses the runtime default. ``False``
+            requests retained contents on older runtimes. ``True`` requires a
+            runtime that supports clearing windows between dispatches.
         return_tensors: Include the host input/output buffers in
             :attr:`RunResult.tensors` so callers can run their own post-checks
             (e.g. finite-output smoke checks) without a golden.

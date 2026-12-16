@@ -55,7 +55,7 @@ from .decode_indexer import (
 from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear, hc_sinkhorn
 from .lightning_indexer import prepare_score_metadata
 from .o_proj_tp import o_proj_hc_post, o_proj_hc_post_partials
-from .qkv_proj_rope import attention_norm_quant, kv_proj, q_proj_rope, window_publish
+from .qkv_proj_rope import attention_norm_quant, qkv_proj_rope
 from .sparse_attention import gather_sparse_attention, gather_sparse_attention_partials
 
 # model config
@@ -122,23 +122,13 @@ def decode_swa(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    q_proj_rope(
+    qkv_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
+        wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin,
         qr, q,
-        num_tokens,
-    )
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens,
-    )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
+        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
     )
     attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     gather_sparse_attention(
@@ -223,23 +213,13 @@ def decode_c2a_full(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    qb_payload, qb_scales = q_proj_rope(
+    qb_payload, qb_scales = qkv_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
+        wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin,
         qr, query,
-        num_tokens,
-    )
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens,
-    )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
+        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
     )
     metadata = prepare_score_metadata(token_to_req_indices, compressed_lens, num_tokens)
 
@@ -328,23 +308,13 @@ def decode_c2a_reuse(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    q_proj_rope(
+    qkv_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
+        wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin,
         qr, query,
-        num_tokens,
-    )
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens,
-    )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
+        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=True,
     )
 
 
@@ -429,23 +399,13 @@ def decode_c1a_full(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    qb_payload, qb_scales = q_proj_rope(
+    qb_payload, qb_scales = qkv_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
+        wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin,
         qr, query,
-        num_tokens,
-    )
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens,
-    )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
+        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
     )
     metadata = prepare_score_metadata(request_ids, compressed_lens, num_tokens)
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
@@ -552,23 +512,13 @@ def decode_c1a_reindex(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    qb_payload, qb_scales = q_proj_rope(
+    qb_payload, qb_scales = qkv_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
+        wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin,
         qr, query,
-        num_tokens,
-    )
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens,
-    )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
+        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
     )
     pool_width = pl.tensor.dim(pool_block_ids, 1) * CANDIDATE_BLOCK_SIZE
     runs, dense_width = plan_reindex_pool(
@@ -650,23 +600,13 @@ def decode_c1a_reuse(
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    q_proj_rope(
+    qkv_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
+        wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin,
         qr, query,
-        num_tokens,
-    )
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens,
-    )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
+        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=True,
     )
     attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     use_split, split_partials = gather_sparse_attention_partials(

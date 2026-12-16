@@ -25,8 +25,8 @@ from .sample import (
     PROPOSAL_PANEL_WIDTH,
     SAMPLING_EPS,
     _filter_logits,
-    _row_max,
     sample_markov_proposal_row,
+    normalize_markov_row,
 )
 
 # model config
@@ -197,6 +197,7 @@ def markov_propose(
     aiv_count = pl.system.available_aiv_count()
     embedding_workers = pl.min(padded, aiv_count)
     request_workers = pl.min(batch, aiv_count)
+    weights = pl.create_tensor([batch * DSPARK_QUERY_WIDTH, VOCAB], dtype=pl.FP32)
     previous_selected = pl.create_tensor([batch, 8], dtype=pl.INT32)
     for step in pl.unroll(DSPARK_QUERY_WIDTH):
         embedding = pl.create_tensor([padded, MARKOV_RANK], dtype=pl.BF16)
@@ -210,12 +211,23 @@ def markov_propose(
                         previous = pl.cast(pl.read(previous_selected, [request, 0]), pl.INT64)
                 embedding[request : request + 1, :] = markov_w1[previous : previous + 1, :]
 
-        scores = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
+        scores_out = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
         with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_proposal_scores", sync_start=True):
-            scores = _markov_scores(base, embedding, markov_w2, scores, pl.cast(step, pl.INDEX))
+            scores = _markov_scores(base, embedding, markov_w2, scores_out, pl.cast(step, pl.INDEX))
         filtered = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
-        weights = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
+        scratch = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
         row_stats = pl.create_tensor([batch, 8], dtype=pl.FP32)
+        local_max = pl.create_tensor([batch * 24, 8], dtype=pl.FP32)
+        # Pad the 20 panels to 24 by repeating the first four maxima.
+        max_workers = pl.min(24, aiv_count)
+        for block in pl.spmd(max_workers, name_hint="markov_panel_max"):
+            for worker in pl.range(block, 24, max_workers):
+                for r in pl.range(batch):
+                    start = (worker % 20) * (VOCAB // 20)
+                    values = scores[r : r + 1, start : start + VOCAB // 20]
+                    panel_max = pl.row_max(pl.reshape(values, [8, VOCAB // 160]))
+                    first = r * 24 + worker
+                    local_max[first : first + 1, :] = pl.reshape(panel_max, [1, 8])
         for worker in pl.spmd(request_workers, name_hint="markov_proposal_prepare"):
             for request in pl.range(worker, batch, request_workers):
                 params = request * DECODE_SEQ
@@ -224,10 +236,14 @@ def markov_propose(
                 top_p = pl.read(top_ps, [params])
                 maximum = pl.cast(0.0, pl.FP32)
                 if temperature >= SAMPLING_EPS:
-                    maximum = _row_max(scores, request)
+                    block_max = local_max[request * 24 : request * 24 + 24, :]
+                    reduced = pl.row_max(pl.reshape(block_max, [8, 24]))
+                    maximum = pl.read(reduced, [0, 0])
+                    for lane in pl.unroll(1, 8):
+                        maximum = pl.max(maximum, pl.read(reduced, [lane, 0]))
                     if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
                         _filter_logits(
-                            scores, request, filtered, request, weights,
+                            scores, request, filtered, request, scratch,
                             maximum, temperature, top_k, top_p, True, False,
                         )
                 row_data = pl.full([1, 8], dtype=pl.FP32, value=0.0)
@@ -255,7 +271,7 @@ def markov_propose(
                         raw = scores[request : request + 1, start : start + PROPOSAL_PANEL_WIDTH]
                         scaled = pl.div(pl.sub(raw, maximum), temperature)
                     exp_scores = pl.exp(scaled)
-                    weights[request : request + 1, start : start + PROPOSAL_PANEL_WIDTH] = exp_scores
+                    weights[step * batch + request : step * batch + request + 1, start : start + PROPOSAL_PANEL_WIDTH] = exp_scores
                     grid = pl.reshape(
                         exp_scores, [PROPOSAL_BLOCKS_PER_PANEL * 8, CATEGORICAL_WIDTH_TILE // 8],
                     )
@@ -275,12 +291,17 @@ def markov_propose(
         for worker in pl.spmd(request_workers, name_hint="markov_proposal_sample"):
             for request in pl.range(worker, batch, request_workers):
                 token = sample_markov_proposal_row(
-                    scores_grid, masses, weights, proposal_probs, temperatures,
+                    scores_grid, masses, weights, temperatures,
                     seeds, first_positions, request, step, DECODE_SEQ,
                 )
                 sampled = pl.full([1, 8], dtype=pl.INT32, value=0)
                 pl.write(sampled, [0, 0], token)
                 selected[request : request + 1, :] = sampled
+
+        # Only the sampled token is needed by the next embedding. Run the two
+        # independent reductions alongside it, retaining FP32 accumulation order.
+        for worker in pl.spmd(request_workers, name_hint="markov_proposal_confidence"):
+            for request in pl.range(worker, batch, request_workers):
                 _confidence = _store_markov_confidence(
                     hidden, embedding, confidence_weight, confidence_state, request, step,
                 )
@@ -290,4 +311,12 @@ def markov_propose(
                 pl.write(draft_ids, [request, step], pl.read(selected, [request, 0]))
                 pl.write(confidences, [request, step], pl.read(confidence_state, [request, step * 16]))
         previous_selected = selected
+
+    # Only selected IDs enter the recurrence. Normalize independent rows together.
+    norm_workers = pl.min(batch * DSPARK_QUERY_WIDTH, aiv_count)
+    for worker in pl.spmd(norm_workers, name_hint="markov_normalize_all"):
+        for index in pl.range(worker, batch * DSPARK_QUERY_WIDTH, norm_workers):
+            request = index % batch
+            position = index // batch
+            normalize_markov_row(weights, proposal_probs, temperatures, draft_ids, request, position, DECODE_SEQ)
     return draft_ids, confidences, proposal_probs

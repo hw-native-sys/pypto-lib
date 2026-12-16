@@ -32,6 +32,9 @@ PUBLISH_TILE = 3232
 K_TILE = 256
 # Gather and project the vocabulary with independent column widths.
 PROJECT_TILE = 128
+# Both arms of the device-dependent exchange are lowered. Keep the TP8
+# tail independent of the wider TP2 and TP4 shards.
+TP8_EXCHANGE_TAIL = VOCAB // 8 - 7 * 2048
 # Leave a full last tile when the shard divides evenly, so its static width is always positive.
 LAST_TILE = (VOCAB_PER_TP - 1) // PROJECT_TILE
 LAST_WIDTH = VOCAB_PER_TP - LAST_TILE * PROJECT_TILE
@@ -54,7 +57,7 @@ def _lm_project_tile(
 @pl.jit.inline
 def lm_head(hidden: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
             indices: pl.Tensor, logits: pl.Tensor,
-            window: pld.DistributedTensor, signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32]):
+            window: pld.DistributedTensor, signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], rows: pl.constexpr):
     selected = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     for row in pl.spmd(T_PAD, name_hint="lm_head_select"):
         source = pl.read(indices, [row])
@@ -63,27 +66,52 @@ def lm_head(hidden: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.
             value = pl.load(hidden, [source, 0], [1, D])
         pl.store(value, [row, 0], selected)
     shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
-    for worker in pl.spmd(32, name_hint="lm_head_project"):
-        for tile in pl.range(worker, LAST_TILE, 32):
+    project_workers = pl.min(32, pl.system.available_cluster_count())
+    for worker in pl.spmd(project_workers, name_hint="lm_head_project"):
+        for tile in pl.range(worker, LAST_TILE, pl.tile.get_block_num()):
             col = tile * PROJECT_TILE
             acc = _lm_project_tile(selected, weight, col, PROJECT_TILE)
             pl.store(acc, [0, col], shard)
-        if worker == LAST_TILE % 32:
+        if worker == LAST_TILE % pl.tile.get_block_num():
             start = LAST_TILE * PROJECT_TILE
             tail = _lm_project_tile(selected, weight, start, LAST_WIDTH)
             pl.store(tail, [0, start], shard)
-    with pl.spmd(TP_SIZE, name_hint="lm_head_publish") as published:
-        peer = pl.tile.get_block_idx()
-        pld.tensor.put(dst=window, peer=peer, src=shard, dst_offsets=[0, rank * VOCAB_PER_TP],
-                       src_offsets=[0, 0], shape=[T_PAD, VOCAB_PER_TP], chunk_rows=T_PAD, chunk_cols=PUBLISH_TILE)
-        pld.system.notify(target=signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
-    for worker in pl.spmd(64, name_hint="lm_head_gather", deps=[published]):
-        for owner in pl.range(TP_SIZE):
-            pld.system.wait(signal=signal, offsets=[owner, 0], expected=1, cmp=pld.WaitCmp.Ge)
-            for tile in pl.range(worker, VOCAB_PER_TP // VOCAB_TILE, 64):
-                col = owner * VOCAB_PER_TP + tile * VOCAB_TILE
-                gathered = pl.load(window, [0, col], [T_PAD, VOCAB_TILE])
-                pl.store(pl.cast(gathered, pl.FP32), [0, col], logits)
+
+    gather_workers = pl.min(64, pl.system.available_aiv_count())
+    if rows < T_PAD and TP_SIZE == 8 and pl.system.available_aiv_count() >= 64:
+        # One BF16 row per sender. Each rank owns a single counter in the
+        # destination window. Gather only the rows consumed by this decoder.
+        with pl.spmd(64, name_hint="lm_exchange", sync_start=True):
+            worker = pl.tile.get_block_idx()
+            if worker < TP_SIZE * rows:
+                target = worker // rows
+                row = worker % rows
+                pld.tensor.put(dst=window, peer=target, src=shard, dst_offsets=[row, rank * VOCAB_PER_TP],
+                               src_offsets=[row, 0], shape=[1, VOCAB_PER_TP], chunk_rows=1, chunk_cols=VOCAB_PER_TP)
+                pld.system.notify(target=signal, peer=target, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+            owner = worker // 8
+            strip = worker % 8
+            pld.system.wait(signal=signal, offsets=[owner, 0], expected=rows, cmp=pld.WaitCmp.Ge)
+            col = owner * VOCAB_PER_TP + strip * 2048
+            if strip < 7:
+                data = pl.load(window, [0, col], [rows, 2048])
+                pl.store(pl.cast(data, pl.FP32), [0, col], logits)
+            else:
+                tail_data = pl.load(window, [0, col], [rows, TP8_EXCHANGE_TAIL])
+                pl.store(pl.cast(tail_data, pl.FP32), [0, col], logits)
+    else:
+        with pl.spmd(TP_SIZE, name_hint="lm_head_publish") as published:
+            peer = pl.tile.get_block_idx()
+            pld.tensor.put(dst=window, peer=peer, src=shard, dst_offsets=[0, rank * VOCAB_PER_TP],
+                           src_offsets=[0, 0], shape=[T_PAD, VOCAB_PER_TP], chunk_rows=T_PAD, chunk_cols=PUBLISH_TILE)
+            pld.system.notify(target=signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+        for worker in pl.spmd(gather_workers, name_hint="lm_head_gather", deps=[published]):
+            for owner in pl.range(TP_SIZE):
+                pld.system.wait(signal=signal, offsets=[owner, 0], expected=1, cmp=pld.WaitCmp.Ge)
+                for tile in pl.range(worker, VOCAB_PER_TP // VOCAB_TILE, gather_workers):
+                    col = owner * VOCAB_PER_TP + tile * VOCAB_TILE
+                    gathered = pl.load(window, [0, col], [T_PAD, VOCAB_TILE])
+                    pl.store(pl.cast(gathered, pl.FP32), [0, col], logits)
     return logits
 
 
@@ -107,17 +135,27 @@ def logits_rank(
     w2: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
     window: pld.DistributedTensor,
     signal: pld.DistributedTensor,
+    target_window: pld.DistributedTensor,
+    target_signal: pld.DistributedTensor,
+    draft_window: pld.DistributedTensor,
+    draft_signal: pld.DistributedTensor,
+    target: pl.Out[pl.Tensor[[T_PAD, VOCAB], pl.FP32]],
+    draft: pl.Out[pl.Tensor[[T_PAD, VOCAB], pl.FP32]],
     logits: pl.Out[pl.Tensor[[T_PAD, VOCAB], pl.FP32]],
     scores: pl.Out[pl.Tensor[[T_PAD, VOCAB], pl.FP32]],
     rank: pl.Scalar[pl.INT32],
 ):
     local: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ] = weight[:, :]
-    lm_head(hidden, local, indices, logits, window, signal, rank)
+    lm_head(hidden, local, indices, target, target_window, target_signal, rank, 6)
+    lm_head(hidden, local, indices, draft, draft_window, draft_signal, rank, 5)
+    lm_head(hidden, local, indices, logits, window, signal, rank, T_PAD)
     with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_proposal_scores", sync_start=True):
         scores = _markov_scores(logits, embedding, w2, scores, pl.cast(0, pl.INDEX))
     anchor = pl.reshape(scores, [T_PAD * VOCAB])
-    clear_mesh_signals(anchor, signal)
-    return logits, scores
+    clear_mesh_signals(anchor, signal, TP_SIZE)
+    clear_mesh_signals(pl.reshape(target, [T_PAD * VOCAB]), target_signal, TP_SIZE)
+    clear_mesh_signals(pl.reshape(draft, [T_PAD * VOCAB]), draft_signal, TP_SIZE)
+    return target, draft, logits, scores
 
 
 @pl.jit.host
@@ -127,15 +165,26 @@ def logits_test(
     indices: pl.Tensor[[T_PAD], pl.INT32],
     embedding: pl.Tensor[[T_PAD, MARKOV_RANK], pl.BF16],
     w2: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
+    target: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, VOCAB], pl.FP32]],
+    draft: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, VOCAB], pl.FP32]],
     logits: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, VOCAB], pl.FP32]],
     scores: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, VOCAB], pl.FP32]],
 ):
+    target_buf = pld.alloc_window_buffer([T_PAD, VOCAB], dtype=pl.BF16)
+    target_done = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    draft_buf = pld.alloc_window_buffer([T_PAD, VOCAB], dtype=pl.BF16)
+    draft_done = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     buffer = pld.alloc_window_buffer([T_PAD, VOCAB], dtype=pl.BF16)
     done = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(TP_SIZE):
         window = pld.window(buffer, [T_PAD, VOCAB], dtype=pl.BF16)
         signal = pld.window(done, [TP_SIZE, 1], dtype=pl.INT32)
+        target_window = pld.window(target_buf, [T_PAD, VOCAB], dtype=pl.BF16)
+        target_signal = pld.window(target_done, [TP_SIZE, 1], dtype=pl.INT32)
+        draft_window = pld.window(draft_buf, [T_PAD, VOCAB], dtype=pl.BF16)
+        draft_signal = pld.window(draft_done, [TP_SIZE, 1], dtype=pl.INT32)
         logits_rank(hidden, weight[rank], indices, embedding, w2, window, signal,
+                    target_window, target_signal, draft_window, draft_signal, target[rank], draft[rank],
                     logits[rank], scores[rank], rank, device=rank)
 
 
@@ -151,6 +200,8 @@ def golden_logits(tensors):
         weight = nz.movedim(0, 2).reshape(D, VOCAB_PER_TP)
         shards.append((selected @ weight.float()).bfloat16().float())
     logits = torch.cat(shards, dim=1)
+    tensors["target"][:, :6] = logits[:6]
+    tensors["draft"][:, :5] = logits[:5]
     tensors["logits"][:] = logits
     tensors["scores"][:] = logits + tensors["embedding"].float() @ tensors["w2"].float().T
 
@@ -173,7 +224,15 @@ def logits_specs():
 def validate():
     from .validation import run_operator
 
-    run_operator(logits_test, logits_specs, golden_logits, rtol=0, atol=0)
+    def live_rows(rows):
+        def compare(actual, expected, **kwargs):
+            mismatches = (actual[..., :rows, :] != expected[..., :rows, :]).sum().item()
+            return mismatches == 0, f"{mismatches} live logits differ"
+
+        return compare
+
+    run_operator(logits_test, logits_specs, golden_logits, rtol=0, atol=0,
+                 compare_fn={"target": live_rows(6), "draft": live_rows(5)})
 
 
 if __name__ == "__main__":
