@@ -20,7 +20,6 @@ import config as C
 
 _shape_parser = argparse.ArgumentParser(add_help=False)
 _shape_parser.add_argument("--tokens", type=int, default=512)
-_shape_parser.add_argument("--moe-tokens", type=int, default=512)
 _shape_options = _shape_parser.parse_known_args()[0]
 if C.EP_SIZE % C.CP_SIZE:
     raise ValueError("prefill layer requires EP = DP * CP")
@@ -30,7 +29,7 @@ LOCAL_CAPACITY = max(
     + max(0, min(_chunk, _shape_options.tokens - (2 * C.CP_SIZE - 1 - rank) * _chunk))
     for rank in range(C.CP_SIZE)
 )
-C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, _shape_options.moe_tokens))
+C.set_moe_tokens((LOCAL_CAPACITY + 15) // 16 * 16)
 
 from config import (
     CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, MAP_DYN,
@@ -43,7 +42,7 @@ from prefill_c1a_reuse import (
 from prefill_c2a_full import build_c2a_specs
 from prefill_c2a_full import golden_c2a_prefill
 from prefill_moe import (
-    N_LOCAL_EXPERTS, prefill_megamoe_slabs, build_tensor_specs as build_moe_specs, golden_lazy_prefill_moe,
+    N_LOCAL_EXPERTS, prefill_moe, build_tensor_specs as build_moe_specs, golden_prefill_moe,
 )
 from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
 from hc import golden_prefill_attention_hc
@@ -107,15 +106,14 @@ def l2_prefill_layer_ffn(
 ):
     attn_output.bind_dynamic(0, LOCAL_T_DYN)
     active = pl.read(num_tokens, [0])
-    started = pl.system.task_dummy(deps=[])
-    completed = prefill_megamoe_slabs(
+    completed = prefill_moe(
         attn_output, attn_residual, attn_pre_mix, attn_post_mix, attn_residual_mix,
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, w_ffn_norm,
         next_residual, next_pre_mix, next_post_mix, next_residual_mix,
         gate_weight, correction_bias,
         routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-        output, moe_workspace, active, LOCAL_CAPACITY, started,
+        output, moe_workspace, active, LOCAL_CAPACITY, pl.system.task_invalid(),
         payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
         capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS, active_prefix_only=False,
     )
@@ -424,7 +422,7 @@ def golden_layer(tensors):
         next_pre_mix=tensors["attn_pre_mix"],
     )
     golden_prefill_attention_hc(attention, lambda values: golden_c2a_prefill(values, mode="reuse"))
-    golden_lazy_prefill_moe(layer_moe_tensors(tensors, tensors))
+    golden_prefill_moe(layer_moe_tensors(tensors, tensors))
 
 
 class LayerMoeReference:
@@ -439,7 +437,7 @@ class LayerMoeReference:
             moe = layer_moe_tensors(inputs, actual_outputs)
             for name in ("output", "next_residual", "next_post_mix", "next_residual_mix", "next_pre_mix"):
                 moe[name] = torch.zeros_like(actual_outputs[name])
-            golden_lazy_prefill_moe(moe)
+            golden_prefill_moe(moe)
             self.source, self.values = actual_outputs, moe
         return self.values
 
@@ -478,7 +476,6 @@ if __name__ == "__main__":
     parser.add_argument("--dp", type=int, default=EP_SIZE // CP_SIZE, choices=[1, 2, 4, 8])
     parser.add_argument("--ep", type=int, default=EP_SIZE, choices=[2, 4, 8])
     parser.add_argument("--tokens", type=int, default=_shape_options.tokens, help="token capacity per DP group")
-    parser.add_argument("--moe-tokens", type=int, default=_shape_options.moe_tokens)
     parser.add_argument("--requests", type=int, default=1, help="request count per DP when query-lens is omitted")
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths, e.g. '17,15;32'")
     parser.add_argument("--start-pos", type=parse_prefill_groups, help="request prefix lengths, e.g. '127,0;256'")

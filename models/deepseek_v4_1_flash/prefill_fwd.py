@@ -29,10 +29,11 @@ _shape_parser.add_argument("--weight-bank-size", type=int, choices=(1, C.FLASH.n
 _shape_parser.add_argument("--ep", type=int, default=2, choices=[2, 4, 8])
 _shape_parser.add_argument("--capacity", type=int, default=128)
 _shape_parser.add_argument("--max-requests", type=int, default=16)
-_shape_parser.add_argument("--moe-tokens", type=int, default=None)
+_shape_parser.add_argument("--balanced-routing", action="store_true")
 _shape_parser.add_argument("--dp", type=int)
 _shape_options = _shape_parser.parse_known_args()[0]
 C.EP_SIZE = _shape_options.ep
+BALANCED_PREFILL_ROUTING = _shape_options.balanced_routing
 CAPACITY = _shape_options.capacity
 PREFILL_REQUEST_CAPACITY = _shape_options.max_requests
 PREFILL_LOGIT_ROWS = (PREFILL_REQUEST_CAPACITY + 15) // 16 * 16
@@ -49,10 +50,8 @@ if C.EP_SIZE % C.LM_HEAD_TP_SIZE:
     _shape_parser.error("EP must be divisible by LM head TP")
 if not 16 <= CAPACITY <= C.PREFILL_MAX_TOKENS or CAPACITY % 16:
     _shape_parser.error(f"--capacity must be between 16 and {C.PREFILL_MAX_TOKENS} and a multiple of 16")
-# Cap each slab after CP partitioning and pad short local chunks to 16 rows.
-_default_moe_tokens = 4096 if C.EP_SIZE == 8 else 1024
-_moe_tokens = _default_moe_tokens if _shape_options.moe_tokens is None else _shape_options.moe_tokens
-C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, _moe_tokens))
+# Align the full CP-local chunk for one MegaMoE launch.
+C.set_moe_tokens((LOCAL_CAPACITY + 15) // 16 * 16)
 
 from utils import make_prefill_plan, prefill_store_tail
 from config import (
@@ -77,11 +76,10 @@ from engram import (
 )
 from utils import paged_slots, window_metadata
 from lm_head import clear_lm_head_signals, lm_head
-from gate import gather_routing_bias
 from sample import SAMPLING_EPS, sample
 from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
 from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS
-from prefill_moe import local_active_rows, prefill_megamoe_slabs, replay_moe_rows
+from prefill_moe import local_active_rows, prefill_moe, replay_moe_rows
 from compressor import STATE_WIDTH
 from o_proj import retire_prefill_signals
 from prefill_swa import prefill_swa, prefill_swa_cp
@@ -94,7 +92,6 @@ from prefill_c1a_reuse import prefill_c1a_reuse, prefill_c1a_reuse_cp
 
 # Dynamic shape variables.
 VOCAB_DYN = pl.dynamic("PREFILL_VOCAB_DYN")
-BIAS_DYN = pl.dynamic("PREFILL_FORWARD_BIAS_DYN")
 PAGES = pl.dynamic("PREFILL_HISTORY_PAGES")
 WINDOW_PAGES = pl.dynamic("PREFILL_WINDOW_PAGES")
 C2A_TABLE_DYN = pl.dynamic("PREFILL_C2A_TABLE")
@@ -162,6 +159,11 @@ MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspac
 
 SMOKE_RING_HEAP_BYTES = 4 * 1024**3
 DRAFT_CACHE_SENTINEL = 71
+
+
+STAGE_BIAS_SIZE = MOE_TOKENS * N_EXPERTS if BALANCED_PREFILL_ROUTING else N_EXPERTS
+LAYER_BIAS_SIZE = 2 * STAGE_BIAS_SIZE if BALANCED_PREFILL_ROUTING else STAGE_BIAS_SIZE
+FWD_BIAS_SIZE = WEIGHT_BANK_SIZE * LAYER_BIAS_SIZE
 
 
 @pl.jit.inline(auto_scope=False)
@@ -520,6 +522,7 @@ def prefill_replay_hc(
         copied = prefill_cp_gather_hc(
             local_hidden, local_mix, encoder_restore, global_hidden, global_mix,
             window, arrived, group_base, cp_rank, epoch, packed,
+            pl.system.task_invalid(),
             group_size=CP_SIZE, streams=REPLAY_STREAMS, mix_width=REPLAY_MIX_WIDTH, cast_hidden=False,
         )
     else:
@@ -618,7 +621,7 @@ def prefill_fwd(
     hc_ffn_base: pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
     ffn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
-    correction_bias: pl.Tensor[[BIAS_DYN], pl.FP32],
+    correction_bias: pl.Tensor[[FWD_BIAS_SIZE], pl.FP32],
     routed_w1: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0],
     routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
@@ -678,7 +681,6 @@ def prefill_fwd(
     rank: pl.Scalar[pl.INT32],
 ):
     """Run both CED stages and retire communication signals after the decoder."""
-    correction_bias.bind_dynamic(0, BIAS_DYN)
     compressed_cache.bind_dynamic(1, PAGES)
     index_cache.bind_dynamic(1, PAGES)
     index_scales.bind_dynamic(1, PAGES)
@@ -809,6 +811,7 @@ def prefill_fwd(
     moe_post = pl.create_tensor([LOCAL_CAPACITY, HC_MULT, 1], dtype=pl.FP32)
     moe_mix = pl.create_tensor([LOCAL_CAPACITY, HC_MULT, HC_MULT], dtype=pl.FP32)
     moe_ready = pl.system.task_dummy(deps=[])
+    cp_tap_ready = pl.system.task_invalid()
     # Keep the last collective epoch alive across per-layer attention scopes.
     last_attention_epoch = pl.array.create(1, pl.INT32)
     last_attention_epoch[0] = 0
@@ -827,8 +830,9 @@ def prefill_fwd(
     cp_rank = rank % CP_SIZE
     local_encoder_active = local_active_rows(encoder_count, cp_rank)
     local_decoder_active = local_active_rows(decoder_count, cp_rank)
-    replay_rows_ep = replay_moe_rows(counts, rank_local=False)
+    replay_rows_ep = replay_moe_rows(counts)
     for layer in pl.range(N_LAYERS):
+        prev_ready = pl.system.task_invalid()
         stage = layer // 20
         active = encoder_count
         local_active = local_encoder_active
@@ -897,30 +901,11 @@ def prefill_fwd(
         layer_index_weights: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[index_source]
         gate_offset = weight_layer * N_EXPERTS
         layer_gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16] = gate_weight[gate_offset : gate_offset + N_EXPERTS]
-        bias_rows = pl.tensor.dim(correction_bias, 0) // (WEIGHT_BANK_SIZE * N_EXPERTS)
-        bias_length = bias_rows * N_EXPERTS
-        bias_offset = weight_layer * bias_length
-        source_bias = correction_bias[bias_offset : bias_offset + bias_length]
-        local_bias_rows = pl.min(bias_rows, LOCAL_CAPACITY)
-        layer_gate_bias = pl.create_tensor([local_bias_rows * N_EXPERTS], dtype=pl.FP32)
-        if bias_rows == 1:
-            gather_routing_bias(
-                source_bias, identity_rows, layer_gate_bias,
-                moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
-            )
-        else:
-            stage_rows = identity_rows
-            if stage != 0:
-                stage_rows = replay_rows
-            stage_gate_bias = pl.create_tensor([bias_length], dtype=pl.FP32)
-            gather_routing_bias(
-                source_bias, stage_rows, stage_gate_bias,
-                moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
-            )
-            gather_routing_bias(
-                stage_gate_bias, q_rows[stage], layer_gate_bias,
-                moe_ready, n_experts=N_EXPERTS, refresh_row_ids=False,
-            )
+        bias_offset = gate_offset
+        if BALANCED_PREFILL_ROUTING:
+            # The fixture packs bias in each stage's CP-local token order.
+            bias_offset = (2 * weight_layer + stage) * STAGE_BIAS_SIZE
+        layer_gate_bias = pl.slice(correction_bias, [STAGE_BIAS_SIZE], [bias_offset])
         expert_offset = weight_layer * LOCAL_EXPERTS
         layer_routed_w1: pl.Tensor[[LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8] = routed_w1[expert_offset : expert_offset + LOCAL_EXPERTS]
         expert_up_scale_offset = weight_layer * (LOCAL_EXPERTS * (D // MX_GROUP))
@@ -943,6 +928,7 @@ def prefill_fwd(
                     boundary_ready = prefill_cp_gather_hc(
                         post_hidden, post_pre, restore_indices[0], x_hc_out, pre_mix_out,
                         hc_window, hc_arrived, cp_group_base, cp_rank, hc_epoch, moe_ready,
+                        pl.system.task_invalid(),
                         group_size=CP_SIZE, streams=HC_MULT, mix_width=HC_MULT, cast_hidden=True,
                     )
                 else:
@@ -997,12 +983,14 @@ def prefill_fwd(
             if CP_SIZE > 1:
                 hc_epoch = hc_epoch + 1
                 tap_mix = pl.reshape(attn_pre, [LOCAL_CAPACITY, HC_MULT])
-                tap_ready = prefill_cp_gather_hc(
+                cp_tap_ready = prefill_cp_gather_hc(
                     attn_residual, tap_mix, restore_indices[stage], x_hc_out, pre_mix_out,
                     hc_window, hc_arrived, cp_group_base, cp_rank, hc_epoch, moe_ready,
+                    cp_tap_ready,
                     group_size=CP_SIZE, streams=HC_MULT, mix_width=HC_MULT, cast_hidden=True,
                 )
-                moe_ready = tap_ready
+                # The all-cluster MoE launch must leave room for the peer CP tap to publish.
+                prev_ready = cp_tap_ready
                 restored_residual = pl.reshape(x_hc_out, [CAPACITY, HC_DIM])
                 hc_capture(restored_residual, dspark_target_hidden, active, target_column)
             else:
@@ -1094,7 +1082,7 @@ def prefill_fwd(
                 )
             last_attention_epoch[0] = window_epoch
 
-        moe_ready = prefill_megamoe_slabs(
+        layer_moe_ready = prefill_moe(
             attn_output, attn_residual, attn_pre, attn_post, attn_mix,
             layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm,
             moe_residual, moe_pre, moe_post, moe_mix,
@@ -1103,10 +1091,12 @@ def prefill_fwd(
             layer_routed_w3, layer_routed_w3_scale,
             layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
             layer_shared_w3, layer_shared_w3_scale,
-            moe_output, moe_workspace, local_active, moe_rows, moe_ready,
+            moe_output, moe_workspace, local_active, moe_rows, prev_ready,
             payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
             capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_prefix_only=True,
         )
+        if moe_rows > 0:
+            moe_ready = layer_moe_ready
 
     if decoder_count < CAPACITY:
         padding_workers = pl.min(CAPACITY - decoder_count, pl.system.available_aiv_count())
@@ -1125,6 +1115,7 @@ def prefill_fwd(
         hc_finished = prefill_cp_gather_hc(
             final_local, final_local_pre, restore_indices[1], x_hc_out, pre_mix_out,
             hc_window, hc_arrived, cp_group_base, cp_rank, hc_epoch + 1, moe_ready,
+            cp_tap_ready,
             group_size=CP_SIZE, streams=HC_MULT, mix_width=HC_MULT, cast_hidden=True,
         )
     else:
@@ -1207,7 +1198,7 @@ def l2_prefill_fwd(
     hc_ffn_base: pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
     ffn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
-    correction_bias: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32],
+    correction_bias: pl.Tensor[[FWD_BIAS_SIZE], pl.FP32],
     routed_w1: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0],
     routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
@@ -1350,7 +1341,7 @@ def l3_prefill_fwd(
     hc_ffn_base: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
     ffn_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
-    correction_bias: pl.Tensor[[RANKS, BIAS_DYN], pl.FP32],
+    correction_bias: pl.Tensor[[RANKS, FWD_BIAS_SIZE], pl.FP32],
     routed_w1: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0],
     routed_w2: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
@@ -1408,7 +1399,6 @@ def l3_prefill_fwd(
     Keep cache pages and request slots until completion. Restore or reset cache state before retrying.
     """
     embedding_weight.bind_dynamic(1, VOCAB_DYN)
-    correction_bias.bind_dynamic(1, BIAS_DYN)
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
     compressed_cache.bind_dynamic(2, PAGES)
@@ -1525,7 +1515,7 @@ def l2_prefill_fwd_dspark(
     hc_ffn_base: pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
     ffn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
-    correction_bias: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32],
+    correction_bias: pl.Tensor[[FWD_BIAS_SIZE], pl.FP32],
     routed_w1: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0],
     routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
@@ -1687,7 +1677,7 @@ def l3_prefill_fwd_dspark(
     hc_ffn_base: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
     ffn_norm_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
-    correction_bias: pl.Tensor[[RANKS, BIAS_DYN], pl.FP32],
+    correction_bias: pl.Tensor[[RANKS, FWD_BIAS_SIZE], pl.FP32],
     routed_w1: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * LOCAL_EXPERTS, MX_W1_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
     routed_w1_scale: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * (LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0],
     routed_w2: pl.Tensor[[RANKS, WEIGHT_BANK_SIZE * LOCAL_EXPERTS, MX_W2_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8],
@@ -1757,7 +1747,6 @@ def l3_prefill_fwd_dspark(
     Keep cache pages and request slots until completion. Restore or reset cache state before retrying.
     """
     embedding_weight.bind_dynamic(1, VOCAB_DYN)
-    correction_bias.bind_dynamic(1, BIAS_DYN)
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
     compressed_cache.bind_dynamic(2, PAGES)
@@ -2128,6 +2117,26 @@ def _pack_replay_fixture(values, lengths, replay_lens):
     indices[1].fill_(-1)[:count] = remap[indices[0, rows].long()]
 
 
+def _balanced_prefill_bias(rank_values):
+    """Pack deterministic routing biases by weight layer, stage and CP-local token row."""
+    bias = torch.zeros(RANKS, 2, MOE_TOKENS, N_EXPERTS, dtype=torch.float32)
+    topk_lanes = torch.arange(TOPK)
+    for rank, values in enumerate(rank_values):
+        cp_rank = rank % CP_SIZE
+        orders = (values["identity_rows"], values["replay_rows"])
+        for stage, count in enumerate(values["counts"].tolist()):
+            chunk = (count + 2 * CP_SIZE - 1) // (2 * CP_SIZE)
+            head = cp_rank * chunk
+            tail = (2 * CP_SIZE - 1 - cp_rank) * chunk
+            rows = torch.cat((orders[stage][head : min(head + chunk, count)],
+                              orders[stage][tail : min(tail + chunk, count)]))
+            experts = (rows[:, None] * TOPK + topk_lanes + rank) % N_EXPERTS
+            live_bias = bias[rank, stage, :rows.numel()]
+            live_bias.fill_(-1.0)
+            live_bias.scatter_(1, experts.long(), 4.0)
+    return bias.flatten(1).repeat(1, WEIGHT_BANK_SIZE)
+
+
 def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_len: int | None = None):
     """Build independent per-DP batches for target or DSpark prefill.
 
@@ -2252,7 +2261,11 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
             if name in ("routed_w1", "routed_w2", "routed_w3"):
                 value = None
             elif name == "correction_bias":
-                value = _route_bias(N_EXPERTS).repeat(RANKS, WEIGHT_BANK_SIZE)
+                if BALANCED_PREFILL_ROUTING:
+                    value = _balanced_prefill_bias(rank_values)
+                    shape = list(value.shape)
+                else:
+                    value = _route_bias(N_EXPERTS).repeat(RANKS, WEIGHT_BANK_SIZE)
         elif name in outputs:
             shape, dtype = outputs[name]
             value = None
@@ -2445,7 +2458,7 @@ if __name__ == "__main__":
     parser.add_argument("--capacity", type=int, default=CAPACITY)
     parser.add_argument("--max-requests", type=int, default=PREFILL_REQUEST_CAPACITY)
     parser.add_argument("--max-seq-len", type=int, help="reserved history length per request, shared by all chunks")
-    parser.add_argument("--moe-tokens", type=int, default=MOE_TOKENS)
+    parser.add_argument("--balanced-routing", action="store_true", help="use packed synthetic per-token routes")
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(RANKS)))
     add_engram_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
