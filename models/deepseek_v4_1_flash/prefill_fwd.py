@@ -65,7 +65,7 @@ from config import (
 )
 from dspark_drafter import KV_M_TILE, WINDOW_CONTEXT_ROW_TILE, dspark_kv, dspark_proj_tiling
 from prefill_cp_allgather import prefill_cp_gather_hc
-from hc import hc_capture, hc_head_norm, mega_mhc, hc_post, hc_pre
+from hc import hc_capture, hc_head_norm, mega_mhc, hc_post, hc_pre, zero_bf16_padding
 from input_pack import gather_rows, pack_x_hc
 from rope_tables import ROPE_ROWS_DYN, materialize_rope_rows, prepare_forward_rope_tables
 from engram import (
@@ -82,6 +82,7 @@ from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS
 from prefill_moe import local_active_rows, prefill_moe, replay_moe_rows
 from compressor import STATE_WIDTH
 from o_proj import retire_prefill_signals
+from qkv_proj_rope import PREFILL_QKV_M_TILE
 from prefill_swa import prefill_swa, prefill_swa_cp
 from prefill_c2a_full import prefill_c2a_full, prefill_c2a_full_cp
 from prefill_c1a_full import (
@@ -151,6 +152,7 @@ else:
     # when all other weights share one bank. Imported models keep their layout.
     WKV_BANK_SIZE = N_LAYERS if __name__ == "__main__" else WEIGHT_BANK_SIZE
 REPLAY_STREAMS = HC_MULT + 1
+REPLAY_GLOBAL_ROWS = CAPACITY if CP_SIZE > 1 else 1
 REPLAY_MIX_WIDTH = HC_MULT * HC_MULT + 2 * HC_MULT
 HC_WINDOW_WIDTH = REPLAY_STREAMS * D + (REPLAY_MIX_WIDTH + 15) // 16 * 16
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
@@ -231,6 +233,8 @@ def prefill_attention(
     attention_epoch: pl.Scalar[pl.INT32],
     mode: pl.Scalar[pl.INT32],
     c1a_phase: pl.constexpr,
+    attn_payload: pl.Tensor,
+    attn_scales: pl.Tensor,
 ):
     if not c1a_phase:
         if mode == 0:
@@ -241,6 +245,7 @@ def prefill_attention(
                 history_slots, kv_work, q_window_indices,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 q_hidden, output,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
         elif mode == 1:
             prefill_c2a_full(
@@ -257,6 +262,7 @@ def prefill_attention(
                 compressed_cache, index_cache, index_cache_scale, c2a_index_block_table,
                 q_hidden, output,
                 topk_indices,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
         elif mode == 2:
             prefill_c1a_reuse(
@@ -265,8 +271,10 @@ def prefill_attention(
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 history_slots, kv_work, merged_work,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                q_hidden, output,
+                output,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
+            zero_bf16_padding(output, num_tokens)
     else:
         if mode == 3:
             prefill_c1a_full(
@@ -282,6 +290,7 @@ def prefill_attention(
                 q_hidden, output,
                 topk_indices, pool_block_ids, pool_block_counts,
                 publish_compressed=False,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
         elif mode == 4:
             prefill_c1a_reindex(
@@ -295,15 +304,18 @@ def prefill_attention(
                 index_cache, index_cache_scale, c1a_index_block_table,
                 q_hidden, output,
                 topk_indices,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
         elif mode == 5:
+            # Replay MoE reads only the valid attention rows.
             prefill_c1a_reuse(
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 history_slots, kv_work, merged_work,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                q_hidden, output,
+                output,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
     return output, attention_epoch
 
@@ -373,6 +385,8 @@ def prefill_attention_cp(
     attention_epoch: pl.Scalar[pl.INT32],
     mode: pl.Scalar[pl.INT32],
     c1a_phase: pl.constexpr,
+    attn_payload: pl.Tensor,
+    attn_scales: pl.Tensor,
 ):
     # C2A full returns the last epoch used by its compressor and window collectives.
     window_epoch = attention_epoch
@@ -388,6 +402,7 @@ def prefill_attention_cp(
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 output,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
         elif mode == 1:
             _attn, window_epoch = prefill_c2a_full_cp(
@@ -407,10 +422,10 @@ def prefill_attention_cp(
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 output,
                 topk_indices,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
         elif mode == 2:
             prefill_c1a_reuse_cp(
-                q_hidden,
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -419,6 +434,7 @@ def prefill_attention_cp(
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 output,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
     else:
         if mode == 3:
@@ -438,6 +454,7 @@ def prefill_attention_cp(
                 output,
                 topk_indices, pool_block_ids, pool_block_counts,
                 publish_compressed=False,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
         elif mode == 4:
             prefill_c1a_reindex_cp(
@@ -455,10 +472,10 @@ def prefill_attention_cp(
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 output,
                 topk_indices,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
         elif mode == 5:
             prefill_c1a_reuse_cp(
-                q_hidden,
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -467,6 +484,7 @@ def prefill_attention_cp(
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 output,
+                mhc_payload=attn_payload, mhc_scales=attn_scales,
             )
     return output, window_epoch
 
@@ -476,7 +494,7 @@ prefill_attention_entry = prefill_attention_cp if CP_SIZE > 1 else prefill_atten
 
 @pl.jit.inline(auto_scope=False)
 def prefill_replay_hc(
-    normalized: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
+    previous: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     residual: pl.Tensor[[LOCAL_CAPACITY, HC_MULT, D], pl.BF16],
     pre: pl.Tensor[[LOCAL_CAPACITY, HC_MULT, 1], pl.FP32],
     post: pl.Tensor[[LOCAL_CAPACITY, HC_MULT, 1], pl.FP32],
@@ -484,98 +502,93 @@ def prefill_replay_hc(
     encoder_restore: pl.Tensor[[CAPACITY], pl.INT32],
     decoder_rows: pl.Tensor[[LOCAL_CAPACITY], pl.INT32],
     replay_rows: pl.Tensor[[CAPACITY], pl.INT32],
-    encoder_normalized: pl.Tensor[[CAPACITY, D], pl.BF16],
     window: pld.DistributedTensor[[LOCAL_CAPACITY, HC_WINDOW_WIDTH], pl.FP32],
     arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     group_base: pl.Scalar[pl.INT32],
     cp_rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
-    encoder_read: pl.Scalar[pl.TASK_ID],
+    active: pl.Scalar[pl.INT32],
 ):
-    """Redistribute the first C1A attention input and its lazy HC state."""
-    local_hidden = pl.create_tensor([LOCAL_CAPACITY, REPLAY_STREAMS, D], dtype=pl.FP32)
-    local_mix = pl.create_tensor([LOCAL_CAPACITY, REPLAY_MIX_WIDTH], dtype=pl.FP32)
+    """Compact the previous FFN output and lazy HC state before attention HC."""
     flat_pre = pl.reshape(pre, [LOCAL_CAPACITY, HC_MULT])
     flat_post = pl.reshape(post, [LOCAL_CAPACITY, HC_MULT])
     flat_mix = pl.reshape(mix, [LOCAL_CAPACITY, HC_MULT * HC_MULT])
-    with pl.spmd(32, name_hint="prefill_replay_pack") as hidden_packed:
-        worker = pl.tile.get_block_idx()
-        for row in pl.range(worker, LOCAL_CAPACITY, 32):
-            norm = pl.reshape(normalized[row:row + 1, :], [1, 1, D])
-            local_hidden[row:row + 1, 0:1, :] = pl.cast(norm, pl.FP32)
-            for stream in pl.range(HC_MULT):
-                value = residual[row:row + 1, stream:stream + 1, :]
-                local_hidden[row:row + 1, stream + 1:stream + 2, :] = pl.cast(value, pl.FP32)
-    with pl.spmd(1, name_hint="prefill_replay_pack_mix") as mix_packed:
-        pl.system.cacheinvalid()
-        writer = pl.tile.get_block_idx()
-        for row in pl.range(writer, LOCAL_CAPACITY):
-            for stream in pl.range(HC_MULT):
-                pl.write(local_mix, [row, stream], pl.read(flat_pre, [row, stream]))
-                pl.write(local_mix, [row, HC_MULT + stream], pl.read(flat_post, [row, stream]))
-            for item in pl.range(HC_MULT * HC_MULT):
-                pl.write(local_mix, [row, 2 * HC_MULT + item], pl.read(flat_mix, [row, item]))
-    packed = pl.system.task_dummy(deps=[hidden_packed, mix_packed])
+    copied = pl.system.task_invalid()
+    global_hidden = pl.create_tensor([REPLAY_GLOBAL_ROWS, REPLAY_STREAMS, D], dtype=pl.FP32)
+    global_mix = pl.create_tensor([REPLAY_GLOBAL_ROWS, REPLAY_MIX_WIDTH], dtype=pl.FP32)
     if CP_SIZE > 1:
-        global_hidden = pl.create_tensor([CAPACITY, REPLAY_STREAMS, D], dtype=pl.FP32)
-        global_mix = pl.create_tensor([CAPACITY, REPLAY_MIX_WIDTH], dtype=pl.FP32)
+        local_hidden = pl.create_tensor([LOCAL_CAPACITY, REPLAY_STREAMS, D], dtype=pl.FP32)
+        local_mix = pl.create_tensor([LOCAL_CAPACITY, REPLAY_MIX_WIDTH], dtype=pl.FP32)
+        pack_workers = pl.min(pl.min(LOCAL_CAPACITY, 32), pl.system.available_aiv_count())
+        with pl.spmd(pack_workers, name_hint="prefill_replay_pack") as hidden_packed:
+            worker = pl.tile.get_block_idx()
+            for row in pl.range(worker, LOCAL_CAPACITY, pack_workers):
+                previous_row = pl.reshape(previous[row:row + 1, :], [1, 1, D])
+                local_hidden[row:row + 1, 0:1, :] = pl.cast(previous_row, pl.FP32)
+                for stream in pl.range(HC_MULT):
+                    residual_stream = residual[row:row + 1, stream:stream + 1, :]
+                    local_hidden[row:row + 1, stream + 1:stream + 2, :] = pl.cast(residual_stream, pl.FP32)
+        with pl.spmd(1, name_hint="prefill_replay_pack_mix") as mix_packed:
+            pl.system.cacheinvalid()
+            writer = pl.tile.get_block_idx()
+            for row in pl.range(writer, LOCAL_CAPACITY):
+                for stream in pl.range(HC_MULT):
+                    pl.write(local_mix, [row, stream], pl.read(flat_pre, [row, stream]))
+                    pl.write(local_mix, [row, HC_MULT + stream], pl.read(flat_post, [row, stream]))
+                for item in pl.range(HC_MULT * HC_MULT):
+                    pl.write(local_mix, [row, 2 * HC_MULT + item], pl.read(flat_mix, [row, item]))
+        packed = pl.system.task_dummy(deps=[hidden_packed, mix_packed])
         copied = prefill_cp_gather_hc(
             local_hidden, local_mix, encoder_restore, global_hidden, global_mix,
             window, arrived, group_base, cp_rank, epoch, packed,
             pl.system.task_invalid(),
             group_size=CP_SIZE, streams=REPLAY_STREAMS, mix_width=REPLAY_MIX_WIDTH, cast_hidden=False,
         )
-    else:
-        global_hidden = local_hidden
-        global_mix = local_mix
-        copied = packed
-    if CP_SIZE == 1:
-        with pl.spmd(32, name_hint="prefill_replay_encoder", deps=[copied]):
-            worker = pl.tile.get_block_idx()
-            for row in pl.range(worker, CAPACITY, 32):
-                encoder_row = pl.reshape(global_hidden[row:row + 1, 0:1, :], [1, D])
-                encoder_normalized[row:row + 1, :] = pl.cast(encoder_row, pl.BF16, mode="rint")
-    # Unpack overwrites the encoder rows read by the local compressor.
-    with pl.spmd(32, name_hint="prefill_replay_unpack", deps=[copied, encoder_read]):
-        worker = pl.tile.get_block_idx()
-        for row in pl.range(worker, LOCAL_CAPACITY, 32):
-            decoder_row = pl.read(decoder_rows, [row])
-            source = pl.cast(-1, pl.INT32)
-            if decoder_row >= 0:
-                source = pl.read(replay_rows, [decoder_row])
-            if source >= 0:
-                replay_norm = pl.reshape(global_hidden[source:source + 1, 0:1, :], [1, D])
-                normalized[row:row + 1, :] = pl.cast(replay_norm, pl.BF16, mode="rint")
-                for stream in pl.range(HC_MULT):
-                    replay_stream = global_hidden[source:source + 1, stream + 1:stream + 2, :]
-                    residual[row:row + 1, stream:stream + 1, :] = pl.cast(replay_stream, pl.BF16, mode="rint")
-            else:
-                normalized[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
-                for stream in pl.range(HC_MULT):
-                    zero = pl.full([1, D], dtype=pl.BF16, value=0.0)
-                    residual[row:row + 1, stream:stream + 1, :] = pl.reshape(zero, [1, 1, D])
-    with pl.spmd(1, name_hint="prefill_replay_unpack_mix", deps=[copied]):
-        pl.system.cacheinvalid()
-        writer = pl.tile.get_block_idx()
-        for row in pl.range(writer, LOCAL_CAPACITY):
-            mix_row = pl.read(decoder_rows, [row])
-            mix_source = pl.cast(-1, pl.INT32)
-            if mix_row >= 0:
-                mix_source = pl.read(replay_rows, [mix_row])
-            for stream in pl.range(HC_MULT):
-                replay_pre = pl.cast(0.0, pl.FP32)
-                replay_post = pl.cast(0.0, pl.FP32)
-                if mix_source >= 0:
-                    replay_pre = pl.read(global_mix, [mix_source, stream])
-                    replay_post = pl.read(global_mix, [mix_source, HC_MULT + stream])
-                pl.write(flat_pre, [row, stream], replay_pre)
-                pl.write(flat_post, [row, stream], replay_post)
-            for item in pl.range(HC_MULT * HC_MULT):
-                replay_mix = pl.cast(0.0, pl.FP32)
-                if mix_source >= 0:
-                    replay_mix = pl.read(global_mix, [mix_source, 2 * HC_MULT + item])
-                pl.write(flat_mix, [row, item], replay_mix)
 
+    replay_previous = pl.create_tensor([LOCAL_CAPACITY, D], dtype=pl.BF16)
+    replay_residual = pl.create_tensor([LOCAL_CAPACITY, HC_MULT, D], dtype=pl.BF16)
+    replay_pre = pl.create_tensor([LOCAL_CAPACITY, HC_MULT], dtype=pl.FP32)
+    replay_post = pl.create_tensor([LOCAL_CAPACITY, HC_MULT], dtype=pl.FP32)
+    replay_mix = pl.create_tensor([LOCAL_CAPACITY, HC_MULT * HC_MULT], dtype=pl.FP32)
+    if active > 0:
+        workers = pl.min(active, pl.min(32, pl.system.available_aiv_count()))
+        with pl.spmd(workers, name_hint="prefill_replay_hidden", deps=[copied]):
+            worker = pl.tile.get_block_idx()
+            for row in pl.range(worker, active, workers):
+                decoder_row = pl.read(decoder_rows, [row])
+                source = pl.read(replay_rows, [decoder_row])
+                if CP_SIZE > 1:
+                    restored_row = pl.reshape(global_hidden[source:source + 1, 0:1, :], [1, D])
+                    replay_previous[row:row + 1, :] = pl.cast(restored_row, pl.BF16, mode="rint")
+                    for stream in pl.range(HC_MULT):
+                        restored_stream = global_hidden[source:source + 1, stream + 1:stream + 2, :]
+                        replay_residual[row:row + 1, stream:stream + 1, :] = pl.cast(restored_stream, pl.BF16, mode="rint")
+                else:
+                    replay_previous[row:row + 1, :] = previous[source:source + 1, :]
+                    for stream in pl.range(HC_MULT):
+                        replay_residual[row:row + 1, stream:stream + 1, :] = residual[source:source + 1, stream:stream + 1, :]
+        with pl.spmd(1, name_hint="prefill_replay_mix", deps=[copied]):
+            pl.system.cacheinvalid()
+            writer = pl.tile.get_block_idx()
+            for row in pl.range(writer, active):
+                decoder_row = pl.read(decoder_rows, [row])
+                source = pl.read(replay_rows, [decoder_row])
+                for stream in pl.range(HC_MULT):
+                    if CP_SIZE > 1:
+                        pl.write(replay_pre, [row, stream], pl.read(global_mix, [source, stream]))
+                        pl.write(replay_post, [row, stream], pl.read(global_mix, [source, HC_MULT + stream]))
+                    else:
+                        pl.write(replay_pre, [row, stream], pl.read(flat_pre, [source, stream]))
+                        pl.write(replay_post, [row, stream], pl.read(flat_post, [source, stream]))
+                for item in pl.range(HC_MULT * HC_MULT):
+                    if CP_SIZE > 1:
+                        pl.write(replay_mix, [row, item], pl.read(global_mix, [source, 2 * HC_MULT + item]))
+                    else:
+                        pl.write(replay_mix, [row, item], pl.read(flat_mix, [source, item]))
+    compact_pre = pl.reshape(replay_pre, [LOCAL_CAPACITY, HC_MULT, 1])
+    compact_post = pl.reshape(replay_post, [LOCAL_CAPACITY, HC_MULT, 1])
+    compact_mix = pl.reshape(replay_mix, [LOCAL_CAPACITY, HC_MULT, HC_MULT])
+    return replay_previous, replay_residual, compact_pre, compact_post, compact_mix
 
 
 @pl.jit.inline(auto_scope=False)
@@ -915,6 +928,10 @@ def prefill_fwd(
         layer_routed_w2_scale: pl.Tensor[[LOCAL_EXPERTS * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0, pl.MX_B_NN] = routed_w2_scale[expert_down_scale_offset : expert_down_scale_offset + LOCAL_EXPERTS * (MOE_INTER // MX_GROUP)]
         layer_routed_w3: pl.Tensor[[LOCAL_EXPERTS, MX_W3_PACKED_ROWS, MX_PACKED_LANE_COLS], pl.UINT8] = routed_w3[expert_offset : expert_offset + LOCAL_EXPERTS]
         layer_routed_w3_scale: pl.Tensor[[LOCAL_EXPERTS * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = routed_w3_scale[expert_up_scale_offset : expert_up_scale_offset + LOCAL_EXPERTS * (D // MX_GROUP)]
+        attention_epoch = pl.cast(last_attention_epoch[0] + 1, pl.INT32)
+        attn_rows = (LOCAL_CAPACITY + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
+        attn_payload = pl.create_tensor([attn_rows, D], dtype=pl.FP8E4M3FN)
+        attn_scales = pl.create_tensor([D // 64, attn_rows], dtype=pl.INT16)
         if layer == 0 or layer == 1 or layer == 14:
             boundary_ready = gather_ready
             if layer != 0:
@@ -948,31 +965,53 @@ def prefill_fwd(
             local_flat = pl.reshape(attn_residual, [LOCAL_CAPACITY, HC_DIM])
             gather_rows(boundary_flat, q_rows[0], local_flat, boundary_ready, column_tile=D, refresh_row_ids=False, dtype=pl.BF16)
             gather_rows(pre_mix_out, q_rows[0], local_pre, boundary_ready, column_tile=16, refresh_row_ids=False, dtype=pl.FP32)
-            boundary_payload = pl.create_tensor([LOCAL_CAPACITY, D], dtype=pl.FP8E4M3FN)
-            boundary_scale_pitch = (LOCAL_CAPACITY + 3) // 4 * 4
-            boundary_scales = pl.create_tensor([D // 64, boundary_scale_pitch], dtype=pl.INT16)
             hc_pre(
                 attn_residual, local_pre, layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
-                attn_pre, attn_post, attn_mix, q_hidden, boundary_payload, boundary_scales,
+                attn_pre, attn_post, attn_mix, q_hidden, attn_payload, attn_scales,
                 HC_PRE_ROW_TILE,
             )
         else:
-            attn_rows = pl.tensor.dim(moe_output, 0)
-            attn_payload = pl.create_tensor([attn_rows, D], dtype=pl.FP8E4M3FN)
-            attn_scale_pitch = (attn_rows + 3) // 4 * 4
-            attn_scales = pl.create_tensor([D // 64, attn_scale_pitch], dtype=pl.INT16)
-            # Layer 20 refreshes all encoder rows before prefill_replay_hc and
-            # prefill_publish_decoder pack and publish the encoder extent.
-            mhc_active = local_active
+            mhc_previous = moe_output
+            mhc_residual = moe_residual
+            mhc_pre = moe_pre
+            mhc_post = moe_post
+            mhc_mix = moe_mix
             if layer == 20:
-                mhc_active = local_encoder_active
-            if mhc_active > 0:
-                # Per-layer pl.graph phase boundary lets A5 HBG calendar reuse SoC SRAM
-                # notification counters across layers (staying well under the 2048 HW cap
-                # at 128K+ context) while skipping the O(N^2) whole-calendar barrier solver.
+                # Publish compressed KV from the full encoder rows.
+                encoder_hidden = pl.create_tensor([LOCAL_CAPACITY, D], dtype=pl.BF16)
+                if local_encoder_active > 0:
+                    with pl.graph("prefill_encoder_mhc"):
+                        mega_mhc(
+                            moe_output[:local_encoder_active, :], moe_residual, moe_pre, moe_post, moe_mix,
+                            layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                            attn_residual, attn_pre, attn_post, attn_mix, encoder_hidden,
+                            attn_payload, attn_scales,
+                        )
+                if CP_SIZE > 1:
+                    _encoder_ready, _encoder_read = prefill_publish_decoder_cp(
+                        encoder_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
+                        rope_cos[1], rope_sin[1], c1a_compressed_slots, c1a_cache, c1a_index, c1a_scale,
+                        local_encoder_active, encoder_count, attention_window, attention_arrived, restore_indices[0],
+                        cp_group_base, cp_rank, attention_epoch,
+                    )
+                    attention_epoch = pl.cast(attention_epoch + 1, pl.INT32)
+                else:
+                    _encoder_ready = prefill_publish_decoder(
+                        encoder_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
+                        rope_cos[1], rope_sin[1], c1a_compressed_slots, c1a_cache, c1a_index, c1a_scale, encoder_count,
+                    )
+                hc_epoch = hc_epoch + 1
+                mhc_previous, mhc_residual, mhc_pre, mhc_post, mhc_mix = prefill_replay_hc(
+                    moe_output, moe_residual, moe_pre, moe_post, moe_mix,
+                    restore_indices[0], q_rows[1], replay_rows, hc_window, hc_arrived,
+                    cp_group_base, cp_rank, hc_epoch, local_active,
+                )
+
+            if local_active > 0:
+                # Per-layer graph boundaries reuse A5 calendar notification counters.
                 with pl.graph("prefill_mega_mhc"):
                     mega_mhc(
-                        moe_output[:mhc_active, :], moe_residual, moe_pre, moe_post, moe_mix,
+                        mhc_previous[:local_active, :], mhc_residual, mhc_pre, mhc_post, mhc_mix,
                         layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
                         attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
                         attn_payload, attn_scales,
@@ -996,30 +1035,6 @@ def prefill_fwd(
             else:
                 local_residual = pl.reshape(attn_residual, [CAPACITY, HC_DIM])
                 hc_capture(local_residual, dspark_target_hidden, active, target_column)
-
-        attention_epoch = pl.cast(last_attention_epoch[0] + 1, pl.INT32)
-        if layer == 20:
-            hc_epoch = hc_epoch + 1
-            if CP_SIZE > 1:
-                _encoder_ready, encoder_read = prefill_publish_decoder_cp(
-                    q_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
-                    rope_cos[1], rope_sin[1], c1a_compressed_slots, c1a_cache, c1a_index, c1a_scale,
-                    local_encoder_active, encoder_count, attention_window, attention_arrived, restore_indices[0],
-                    cp_group_base, cp_rank, attention_epoch,
-                )
-                attention_epoch = pl.cast(attention_epoch + 1, pl.INT32)
-            else:
-                encoder_read = pl.system.task_invalid()
-            prefill_replay_hc(
-                q_hidden, attn_residual, attn_pre, attn_post, attn_mix,
-                restore_indices[0], q_rows[1], replay_rows, kv_hidden, hc_window, hc_arrived,
-                cp_group_base, cp_rank, hc_epoch, encoder_read,
-            )
-            if CP_SIZE == 1:
-                _encoder_ready = prefill_publish_decoder(
-                    kv_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
-                    rope_cos[1], rope_sin[1], c1a_compressed_slots, c1a_cache, c1a_index, c1a_scale, encoder_count,
-                )
 
         with pl.scope():
             mode = 0
@@ -1056,7 +1071,7 @@ def prefill_fwd(
                     attention_window, attention_arrived,
                     attn_output,
                     local_active, cp_group_base, cp_rank, active, attention_epoch, mode,
-                    c1a_phase=True,
+                    c1a_phase=True, attn_payload=attn_payload, attn_scales=attn_scales,
                 )
             else:
                 _attn, window_epoch = prefill_attention_entry(
@@ -1078,7 +1093,7 @@ def prefill_fwd(
                     attention_window, attention_arrived,
                     attn_output,
                     local_active, cp_group_base, cp_rank, active, attention_epoch, mode,
-                    c1a_phase=False,
+                    c1a_phase=False, attn_payload=attn_payload, attn_scales=attn_scales,
                 )
             last_attention_epoch[0] = window_epoch
 
@@ -1630,7 +1645,7 @@ def l2_prefill_fwd_dspark(
         draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
         DSPARK_DRAFT_LAYERS, DSPARK_PROJ_M_TILE, DSPARK_PROJ_MAD_N, DSPARK_PROJ_N_PAD, DSPARK_PROJ_SCALE_K,
         DSPARK_PROJ_SINGLE_M, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
-        proj_dynamic=False,
+        proj_dynamic=False, prefill_context=True,
     )
 
 

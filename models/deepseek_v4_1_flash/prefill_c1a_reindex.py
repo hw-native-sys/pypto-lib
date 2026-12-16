@@ -21,15 +21,13 @@ from config import (
 )
 from prefill_indexer import prefill_indexer
 from flashmla import merge_prefill_indices, prefill_mla
-from prefill_cp_allgather import prefill_cp_input_allgather
 from qkv_proj_rope import (
-    NATIVE_CORES, PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE,
-    PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
-    qkv_quant, fused_qa_window_kv_proj, qa_proj, kv_proj, prefill_q_norm, qb_proj,
-    init_cp_window_projection, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
+    NATIVE_CORES,
+    qa_kv_proj, prefill_q_norm, qb_proj,
+    PREFILL_QKV_M_TILE, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
 )
 from quant import MX_GROUP
-from o_proj import mx_o_projection, retire_prefill_signals
+from o_proj import o_proj, retire_prefill_signals
 from hc import golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
 
 
@@ -103,16 +101,17 @@ def prefill_c1a_reindex(
     kv_hidden: pl.Tensor[[T_DYN, D], pl.BF16],
     output: pl.Tensor[[T_DYN, D], pl.BF16],
     q_topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
+    mhc_payload: pl.Tensor,
+    mhc_scales: pl.Tensor,
 ):
     """Recompute top-k indices from the cached C1A candidate pool."""
     zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
         padded_rows = (pl.tensor.dim(kv_hidden, 0) + 255) // 256 * 256
         projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
-        qkv_payload, qkv_scales, _rows = qkv_quant(kv_hidden, kv_token_count, row_tile=256)
-        fused_qa_window_kv_proj(
-            qkv_payload, qkv_scales, wq_a, wq_a_scale, wkv, wkv_scale,
-            projected, kv_token_count, 32,
+        qa_kv_proj(
+            mhc_payload, mhc_scales, wq_a, wq_a_scale, wkv, wkv_scale,
+            projected, kv_token_count, NATIVE_CORES,
         )
         history_rows = pl.tensor.dim(history_slots, 0)
         _window = prefill_window_kv(
@@ -151,7 +150,7 @@ def prefill_c1a_reindex(
                 q, indices, kv_work, attn_sink,
                 chunk_cos, chunk_sin, payload, scales, active,
             )
-            _output, projection_done = mx_o_projection(
+            _output, projection_done = o_proj(
                 payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
                 output[start:end, :], active, prefill=True,
             )
@@ -242,9 +241,9 @@ def l2_prefill_c1a_reindex(
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_hidden, 0) + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
-    mhc_payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
-    mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
-    mhc_scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
+    mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
+    mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
+    mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
     mega_mhc(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
@@ -269,6 +268,7 @@ def l2_prefill_c1a_reindex(
         kv_hidden,
         output,
         q_topk_indices,
+        mhc_payload=mhc_payload, mhc_scales=mhc_scales,
     )
 
 
@@ -429,6 +429,8 @@ def prefill_c1a_reindex_cp(
     # Outputs.
     output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
     q_topk_indices: pl.Tensor[[LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
+    mhc_payload: pl.Tensor,
+    mhc_scales: pl.Tensor,
 ):
     """Reindex local queries against the cached pool and globally restored window."""
     main_offset = pl.tensor.dim(history_slots, 0) + kv_token_count
@@ -441,46 +443,18 @@ def prefill_c1a_reindex_cp(
     chunk_done = pl.system.task_invalid()
     zero_bf16_padding(q_hidden, q_token_count)
 
-    # Every rank selects the same collective from the global count.
-    if kv_token_count >= CP_SIZE:
-        if q_token_count > 0:
-            qkv_payload, qkv_scales, _rows = qkv_quant(q_hidden, q_token_count, row_tile=256)
-            fused_qa_window_kv_proj(
-                qkv_payload, qkv_scales, wq_a, wq_a_scale, wkv, wkv_scale,
-                projected, q_token_count, NATIVE_CORES,
-            )
-        gathered = prefill_cp_window_kv(
-            projected, q_token_count, q_capacity, wkv_norm, q_rope_cos, q_rope_sin,
-            kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
-            cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+    if q_token_count > 0:
+        qa_kv_proj(
+            mhc_payload, mhc_scales, wq_a, wq_a_scale, wkv, wkv_scale,
+            projected, q_token_count, NATIVE_CORES,
         )
-        window_ready[0] = gathered
-    else:
-        # Empty shards still participate in the hidden gather. Only Q-A stays local.
-        kv_capacity = pl.tensor.dim(kv_write_slots, 0)
-        global_hidden = pl.create_tensor([kv_capacity, D], dtype=pl.BF16)
-        restored, full_ready = prefill_cp_input_allgather(
-            q_hidden, cp_hidden_window, cp_hidden_arrived, kv_restore_indices, global_hidden,
-            cp_group_base, cp_rank, attention_epoch, CP_SIZE, D,
-        )
-        if kv_token_count > 0:
-            kv_projection = init_cp_window_projection(kv_capacity, kv_token_count, full_ready)
-            kv_payload, kv_scales, _kv_rows = qkv_quant(restored, kv_token_count, row_tile=256)
-            kv_proj(
-                kv_payload, kv_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-                PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE,
-                PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
-            )
-            history_rows = pl.tensor.dim(history_slots, 0)
-            _window = prefill_window_kv(
-                window_cache, history_slots, history_rows, kv_projection, wkv_norm,
-                kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, 0, pl.system.available_aiv_count(),
-            )
-        window_ready[0] = full_ready
-        chunk_done = full_ready
-        if q_token_count > 0:
-            qa_payload, qa_scales, _qa_rows = qkv_quant(q_hidden, q_token_count, row_tile=256)
-            _qa = qa_proj(qa_payload, wq_a, qa_scales, wq_a_scale, projected, q_token_count, 24, 256, 256, 64)
+    gathered = prefill_cp_window_kv(
+        projected, q_token_count, q_capacity, wkv_norm, q_rope_cos, q_rope_sin,
+        kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
+        cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+    )
+    window_ready[0] = gathered
+
 
     for start in pl.range(0, q_token_count, Q_TILE):
         active = pl.min(Q_TILE, q_token_count - start)
@@ -511,7 +485,7 @@ def prefill_c1a_reindex_cp(
             q, indices, kv_work, attn_sink,
             chunk_cos, chunk_sin, payload, scales, active,
         )
-        _output, projection_done = mx_o_projection(
+        _output, projection_done = o_proj(
             payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
             output[start:end, :], active, prefill=True,
         )
@@ -617,9 +591,9 @@ def l2_prefill_c1a_reindex_cp(
     kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 0) + pl.tensor.dim(kv_write_slots, 0) + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
-    mhc_payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
-    mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
-    mhc_scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
+    mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
+    mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
+    mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
     mega_mhc(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
@@ -640,6 +614,7 @@ def l2_prefill_c1a_reindex_cp(
         index_cache, index_cache_scale, index_block_table,
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
         output, q_topk_indices,
+        mhc_payload=mhc_payload, mhc_scales=mhc_scales,
     )
     retire_prefill_signals(output, cp_hidden_arrived, cp_group_base, cp_rank, group_size=CP_SIZE, projected=True)
 

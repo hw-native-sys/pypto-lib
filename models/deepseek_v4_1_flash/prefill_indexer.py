@@ -2129,6 +2129,7 @@ def compare_compressed_topk(
 ):
     """Check causal membership, ordering, padding and the supplied cutoff budget."""
     from qkv_proj_rope import golden_qkv_proj_rope
+    from quant import quantize_mxfp8_upward_reference
 
     if actual.shape != expected.shape or actual.dtype != expected.dtype:
         return False, "Top-K shape or dtype mismatch"
@@ -2174,6 +2175,7 @@ def compare_compressed_topk(
                     hidden, inputs["wq_a"][rank], inputs["wq_a_scale"][rank], inputs["wq_norm"][rank],
                     inputs["wq_b"][rank], inputs["wq_b_scale"][rank], inputs["wkv"][rank], inputs["wkv_scale"][rank],
                     inputs["wkv_norm"][rank], cos, sin, sequential_query=True,
+                    mhc_quantized_input=quantize_mxfp8_upward_reference(hidden),
                 )
                 keys = dequantize_mxfp4_cache(cache["index_cache"][rank], cache["index_cache_scale"][rank], 32, "e8m0").bfloat16()
                 pool_args = {}

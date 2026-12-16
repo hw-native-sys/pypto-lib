@@ -25,7 +25,7 @@ from decode_indexer import (
 )
 from lightning_indexer import pack_projected_index_query
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from o_proj import o_proj
 from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
@@ -140,7 +140,7 @@ def decode_c1a_full(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
     )
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output

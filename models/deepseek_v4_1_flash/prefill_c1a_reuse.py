@@ -19,15 +19,13 @@ from config import (
     CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
 )
 from flashmla import merge_prefill_indices, prefill_mla
-from prefill_cp_allgather import prefill_cp_input_allgather
 from qkv_proj_rope import (
-    NATIVE_CORES, PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE,
-    PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
-    qkv_quant, fused_qa_window_kv_proj, qa_proj, kv_proj, prefill_q_norm, _qb_prefill_projection,
-    init_cp_window_projection, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
+    NATIVE_CORES,
+    qa_kv_proj, prefill_q_norm, qb_proj,
+    PREFILL_QKV_M_TILE, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
 )
 from quant import MX_GROUP
-from o_proj import mx_o_projection, retire_prefill_signals
+from o_proj import o_proj, retire_prefill_signals
 from hc import golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
 
 
@@ -48,12 +46,6 @@ HC_DIM = M.hc_dim
 MIX_HC = M.mix_hc
 INDEX_TOPK = M.index_topk
 Q_WIDTH = LOCAL_H * HEAD_DIM
-
-
-# tiling
-Q_TILE = 1024
-ATTENTION_TILE = 2048
-CP_ATTENTION_TILE = 512
 
 
 @pl.jit.inline(auto_scope=False)
@@ -84,18 +76,16 @@ def prefill_c1a_reuse(
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     # Outputs.
-    kv_hidden: pl.Tensor[[T_DYN, D], pl.BF16],
     output: pl.Tensor[[T_DYN, D], pl.BF16],
+    mhc_payload: pl.Tensor,
+    mhc_scales: pl.Tensor,
 ):
     """Project Q and window KV and attend to the previously selected main KV rows."""
-    capacity = pl.tensor.dim(kv_hidden, 0)
-    zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
         q_rows = (kv_token_count + 255) // 256 * 256
         projected = pl.create_tensor([q_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
-        qkv_payload, qkv_scales, _rows = qkv_quant(kv_hidden, kv_token_count, row_tile=256)
-        fused_qa_window_kv_proj(
-            qkv_payload, qkv_scales, wq_a, wq_a_scale, wkv, wkv_scale,
+        qa_kv_proj(
+            mhc_payload, mhc_scales, wq_a, wq_a_scale, wkv, wkv_scale,
             projected, kv_token_count, 32,
         )
         history_rows = pl.tensor.dim(history_slots, 0)
@@ -104,39 +94,28 @@ def prefill_c1a_reuse(
             kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.system.available_aiv_count(),
         )
 
-        # Reuse Q and the MLA payload only after the preceding O projection completes.
-        q = pl.create_tensor([pl.min(q_rows, ATTENTION_TILE), Q_WIDTH], dtype=pl.BF16)
-        payload = pl.create_tensor([pl.min(kv_token_count, ATTENTION_TILE), Q_WIDTH], dtype=pl.FP8E4M3FN)
-        chunk_done = pl.system.task_invalid()
-        for start in pl.range(0, kv_token_count, ATTENTION_TILE):
-            rows = pl.min(ATTENTION_TILE, kv_token_count - start)
-            end = start + rows
-            _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, rows, write_latent=False)
-            query = _qb_prefill_projection(
-                qb_payload, wq_b, qb_scales, wq_b_scale, q, rows, Q_WIDTH, 0,
-                128, 256, 128, 32, 4, chunk_done,
-            )
+        q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
+        _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, kv_token_count, write_latent=False)
+        query = qb_proj(
+            qb_payload, wq_b, qb_scales, wq_b_scale, q, kv_token_count, Q_WIDTH, 0,
+            128, 256, 128, 32,
+        )
 
-            indices = merged_work[start:end, :]
-            chunk_payload = payload[0:rows, :]
-            scale_rows = (rows + 15) // 16 * 16
+        # Keep Q and the full MLA payload in separate scope-depth rings.
+        with pl.scope():
+            payload = pl.create_tensor([kv_token_count, Q_WIDTH], dtype=pl.FP8E4M3FN)
+            scale_rows = (kv_token_count + 15) // 16 * 16
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
             prefill_mla(
-                query[0:rows, :], indices, kv_work, attn_sink,
-                kv_rope_cos[start:end, :], kv_rope_sin[start:end, :], chunk_payload, scales, rows,
+                query[:kv_token_count, :], merged_work[:kv_token_count, :], kv_work, attn_sink,
+                kv_rope_cos[:kv_token_count, :], kv_rope_sin[:kv_token_count, :], payload, scales, kv_token_count,
             )
-            _output, projection_done = mx_o_projection(
-                chunk_payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                output[start:end, :], rows, prefill=True,
+            output_rows = pl.cast(kv_token_count, pl.INDEX)
+            o_proj(
+                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                output[:output_rows, :], kv_token_count, prefill=True,
             )
-            chunk_done = projection_done
 
-    if kv_token_count < capacity:
-        padding_workers = pl.min(capacity - kv_token_count, pl.system.available_aiv_count())
-        with pl.spmd(padding_workers, name_hint="prefill_c1a_reuse_zero_padding"):
-            worker = pl.tile.get_block_idx()
-            for row in pl.range(kv_token_count + worker, capacity, padding_workers):
-                output[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
     return output
 
 
@@ -198,9 +177,9 @@ def l2_prefill_c1a_reuse(
     kv_work = pl.create_tensor([window_rows + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
-    mhc_payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
-    mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
-    mhc_scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
+    mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
+    mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
+    mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
     mega_mhc(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
@@ -214,6 +193,7 @@ def l2_prefill_c1a_reuse(
         _merged = merge_prefill_indices(
             merged_work, q_window_indices, q_compressed_indices, main_map, main_offset, active,
         )
+    zero_bf16_padding(kv_hidden, active)
     prefill_c1a_reuse(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -221,8 +201,10 @@ def l2_prefill_c1a_reuse(
         history_slots, kv_work, merged_work,
         kv_rope_cos, kv_rope_sin, kv_write_slots, active,
         window_cache,
-        kv_hidden, output,
+        output,
+        mhc_payload=mhc_payload, mhc_scales=mhc_scales,
     )
+    zero_bf16_padding(output, active)
 
 
 
@@ -303,7 +285,6 @@ def l3_prefill_c1a_reuse(
 
 @pl.jit.inline(auto_scope=False)
 def prefill_c1a_reuse_cp(
-    q_hidden: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
     # Q projection weights.
     wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
     wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
@@ -341,82 +322,50 @@ def prefill_c1a_reuse_cp(
     cp_rank: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
     output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
+    mhc_payload: pl.Tensor,
+    mhc_scales: pl.Tensor,
 ):
-    """Keep Q local, restore window KV in global order, and run MLA and O projection in chunks."""
-    capacity = pl.tensor.dim(q_hidden, 0)
+    """Keep Q local, restore window KV in global order, and attend with all local Q rows."""
+    capacity = pl.tensor.dim(output, 0)
     padded_rows = (capacity + 255) // 256 * 256
     projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
     window_ready = pl.array.create(1, pl.TASK_ID)
-    zero_bf16_padding(q_hidden, q_token_count)
-
-    # Every rank selects the same collective from the global count.
-    if kv_token_count >= CP_SIZE:
-        if q_token_count > 0:
-            qkv_payload, qkv_scales, _rows = qkv_quant(q_hidden, q_token_count, row_tile=256)
-            fused_qa_window_kv_proj(
-                qkv_payload, qkv_scales, wq_a, wq_a_scale, wkv, wkv_scale,
-                projected, q_token_count, NATIVE_CORES,
-            )
-        gathered = prefill_cp_window_kv(
-            projected, q_token_count, capacity, wkv_norm, q_rope_cos, q_rope_sin,
-            kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
-            cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
-        )
-        window_ready[0] = gathered
-    else:
-        # Empty shards still participate in the hidden gather. Only Q-A stays local.
-        kv_capacity = pl.tensor.dim(kv_write_slots, 0)
-        global_hidden = pl.create_tensor([kv_capacity, D], dtype=pl.BF16)
-        restored, full_ready = prefill_cp_input_allgather(
-            q_hidden, cp_hidden_window, cp_hidden_arrived, kv_restore_indices, global_hidden,
-            cp_group_base, cp_rank, attention_epoch, CP_SIZE, D,
-        )
-        if kv_token_count > 0:
-            kv_projection = init_cp_window_projection(kv_capacity, kv_token_count, full_ready)
-            kv_payload, kv_scales, _kv_rows = qkv_quant(restored, kv_token_count, row_tile=256)
-            kv_proj(
-                kv_payload, kv_scales, wkv, wkv_scale, kv_projection, kv_token_count,
-                PREFILL_KV_M_TILE, PREFILL_KV_N_TILE, PREFILL_KV_K_TILE,
-                PREFILL_KV_MAX_WORKERS, PREFILL_KV_PREFETCH_FOUR_PANELS,
-            )
-            history_rows = pl.tensor.dim(history_slots, 0)
-            _window = prefill_window_kv(
-                window_cache, history_slots, history_rows, kv_projection, wkv_norm,
-                kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, 0, pl.system.available_aiv_count(),
-            )
-        window_ready[0] = full_ready
-        if q_token_count > 0:
-            qa_payload, qa_scales, _qa_rows = qkv_quant(q_hidden, q_token_count, row_tile=256)
-            _qa = qa_proj(qa_payload, wq_a, qa_scales, wq_a_scale, projected, q_token_count, 24, 256, 256, 64)
 
     if q_token_count > 0:
-        chunk_rows = pl.min(q_token_count, CP_ATTENTION_TILE)
-        q_rows = (chunk_rows + 255) // 256 * 256
-        q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
-        payload = pl.create_tensor([chunk_rows, Q_WIDTH], dtype=pl.FP8E4M3FN)
-        chunk_done = pl.system.task_invalid()
-        for start in pl.range(0, q_token_count, CP_ATTENTION_TILE):
-            rows = pl.min(CP_ATTENTION_TILE, q_token_count - start)
-            end = start + rows
-            _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, rows, write_latent=False)
-            query = _qb_prefill_projection(
-                qb_payload, wq_b, qb_scales, wq_b_scale, q, rows, Q_WIDTH, 0,
-                128, 256, 128, 32, 4, chunk_done,
-            )
+        qa_kv_proj(
+            mhc_payload, mhc_scales, wq_a, wq_a_scale, wkv, wkv_scale,
+            projected, q_token_count, NATIVE_CORES,
+        )
+    gathered = prefill_cp_window_kv(
+        projected, q_token_count, capacity, wkv_norm, q_rope_cos, q_rope_sin,
+        kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
+        cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+    )
+    window_ready[0] = gathered
 
-            indices = merged_work[start:end, :]
-            chunk_payload = payload[0:rows, :]
-            scale_rows = (rows + 15) // 16 * 16
+    if q_token_count > 0:
+        q_rows = (q_token_count + 255) // 256 * 256
+        q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
+        _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, q_token_count, write_latent=False)
+        query = qb_proj(
+            qb_payload, wq_b, qb_scales, wq_b_scale, q, q_token_count, Q_WIDTH, 0,
+            128, 256, 128, 32,
+        )
+
+        # Keep Q and the full MLA payload in separate scope-depth rings.
+        with pl.scope():
+            payload = pl.create_tensor([q_token_count, Q_WIDTH], dtype=pl.FP8E4M3FN)
+            scale_rows = (q_token_count + 15) // 16 * 16
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
             prefill_mla(
-                query[0:rows, :], indices, kv_work, attn_sink,
-                q_rope_cos[start:end, :], q_rope_sin[start:end, :], chunk_payload, scales, rows,
+                query[:q_token_count, :], merged_work[:q_token_count, :], kv_work, attn_sink,
+                q_rope_cos[:q_token_count, :], q_rope_sin[:q_token_count, :], payload, scales, q_token_count,
             )
-            _output, projection_done = mx_o_projection(
-                chunk_payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                output[start:end, :], rows, prefill=True,
+            output_rows = pl.cast(q_token_count, pl.INDEX)
+            o_proj(
+                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                output[:output_rows, :], q_token_count, prefill=True,
             )
-            chunk_done = projection_done
 
     if q_token_count < capacity:
         # Padding must not retire peer signals before the gather completes.
@@ -500,9 +449,9 @@ def l2_prefill_c1a_reuse_cp(
     kv_work = pl.create_tensor([window_rows + pl.tensor.dim(main_slots, 0), HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([pl.tensor.dim(q_window_indices, 0), 640], dtype=pl.INT32)
     mhc_rows = pl.tensor.dim(previous, 0)
-    mhc_payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
-    mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
-    mhc_scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
+    mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
+    mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
+    mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
     mega_mhc(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
@@ -516,8 +465,9 @@ def l2_prefill_c1a_reuse_cp(
         _merged = merge_prefill_indices(
             merged_work, q_window_indices, q_compressed_indices, main_map, main_offset, local_tokens,
         )
+    zero_bf16_padding(kv_hidden, local_tokens)
     prefill_c1a_reuse_cp(
-        kv_hidden, wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
+        wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale,
         q_rope_cos, q_rope_sin, history_slots, kv_work, merged_work,
@@ -525,6 +475,7 @@ def l2_prefill_c1a_reuse_cp(
         kv_rope_cos, kv_rope_sin, kv_write_slots, global_tokens, window_cache,
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
         output,
+        mhc_payload=mhc_payload, mhc_scales=mhc_scales,
     )
     retire_prefill_signals(output, cp_hidden_arrived, cp_group_base, cp_rank, group_size=CP_SIZE, projected=True)
 
@@ -649,7 +600,7 @@ if __name__ == "__main__":
         return passed, detail
 
     # CP pairs the first and last segments. One row short gives rank 0 a one-row tail.
-    default_tokens = 2 * ATTENTION_TILE + 1 if CP_SIZE == 1 else CP_SIZE * (CP_ATTENTION_TILE + 2) - 1
+    default_tokens = 4097 if CP_SIZE == 1 else CP_SIZE * 514 - 1
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C1A reuse")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
@@ -679,11 +630,12 @@ if __name__ == "__main__":
             parser.error("dp-tokens must contain one count per DP group, each in [0, tokens]")
     torch.set_num_threads(8)
     entry = l3_prefill_c1a_reuse if CP_SIZE == 1 else l3_prefill_c1a_reuse_cp
+    attention_golden = functools.partial(golden_c1a_prefill, mode="reuse")
     result = run(
         a5_default_runtime="host_build_graph",
         fn=entry,
         specs=build_c1a_specs(args, entry, mode="reuse"),
-        golden_fn=lambda tensors: golden_prefill_attention_hc(tensors, functools.partial(golden_c1a_prefill, mode="reuse")),
+        golden_fn=lambda tensors: golden_prefill_attention_hc(tensors, attention_golden),
         compile_only=args.compile_only,
         save_data=args.save_data,
         golden_data=args.golden_data,
