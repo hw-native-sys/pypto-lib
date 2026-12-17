@@ -1165,9 +1165,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     inner_clock<5, 8>(args, tile);
 #endif
     dense::project_b(arg(args, 16), arg(args, 17));
-#if defined(PULL_LOCAL)
-    auto tp = args + 3 * FrameSlots;
-    dense::store<5120, 160>((__gm__ bfloat16_t *)tp[15 + (int)tp[9]], tile);
+#if defined(STRIPE_OUTPUT) || defined(OWNER_OUTPUT)
+    // The activation and partial HC workspaces are below this point
+    // once the output projection starts. Each sibling gets four rows.
+    give_result<160, 8>(down::Total, 0);
+    send2<PIPE_FIX>(5);
 #else
     dense::store<5120, 160>(arg<bfloat16_t>(args, 18), tile);
 #endif

@@ -6,8 +6,8 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-// Terminate the payload on the store pipeline, then use a separate scalar
-// notification. On receipt order the strided flag read ahead of the data.
+// Standalone projections use a row and its separate epoch. A layer chain
+// can also send 4-by-160 tiles with an epoch in each word.
 
 #include "core.hpp"
 namespace fast::mesh {
@@ -142,9 +142,11 @@ __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev,
                 vbr(combine, 0.f);
 #ifdef OWNER_EPILOGUE
                 if constexpr (World == 1) {
-                    vector_bf16 ready;
-                    vlds(ready, values, base, UNPK_B16);
-                    vcvt(total, ready, all, PART_EVEN);
+                    // Low 16 bits are already BF16. The very same
+                    // copy passed the epoch check for every live word.
+                    vector_u32 ready;
+                    vlds(ready, (__ubuf__ uint32_t *)values, base, NORM);
+                    vcvt(total, (vector_bf16 &)ready, all, PART_EVEN);
                 } else {
 #endif
                     for (uint16_t rank = 0; rank < (World ? World : nranks); ++rank) {
@@ -303,20 +305,20 @@ template <bool Store> __aicore__ inline void normalize_row(args_t a, int worker,
 #endif
 
 #ifdef OWNER_EPILOGUE
-// Fused all-reduce for 4x160 W2 tiles. Pack each BF16 in the lower
+// Fused all-reduce for 4x160 tiles. Pack each BF16 in the lower
 // half of a 32-bit word. The receiver consumes a tile only if *every*
 // word carries the requested epoch. Each epoch has a unique writer
 // per word. The intervening TP exchange protects reuse of the page.
 //
-// Each rank uses bytes 3072..5631 and 6144..8703 in its eight padding
-// rows. Neither ordinary TP flags nor the embedding inbox use that area.
+// Each rank uses disjoint intervals of the eight padding rows.
+// Neither ordinary TP flags nor the embedding inbox use that area.
 constexpr int Strip = 160, Per = 4, World = 8, Chunk = Strip * Per * 4;
 constexpr int FirstByte = 3072, SecondByte = 6144, Packet = 0, SumPacket = 4096;
 constexpr int Invalid = 8192, Stage = 80 * 1024;
 static_assert(FirstByte + Chunk <= SecondByte && SecondByte + Chunk <= size_row);
 static_assert(SumPacket + Chunk <= Invalid && Invalid + 256 <= residual);
 static_assert(Stage > rms_inv + 128 && Stage + World * Chunk <= 128 * 1024);
-__aicore__ inline void encode_tile(__ubuf__ bfloat16_t *src, __ubuf__ uint32_t *dst, uint32_t tag) {
+__aicore__ inline void encode_tile(__ubuf__ float *src, __ubuf__ uint32_t *dst, uint32_t tag) {
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
         vector_u32 low, label;
@@ -325,7 +327,11 @@ __aicore__ inline void encode_tile(__ubuf__ bfloat16_t *src, __ubuf__ uint32_t *
         for (uint16_t t = 0; t < 10; ++t) {
             vector_bf16 x;
             vector_u32 w;
-            vlds(x, src, t * 64, UNPK_B16);
+            // W2 and WO_B both finish with four rows of 160 FP32
+            // elements. Round once and attach the epoch in registers.
+            vector_f32 original;
+            vlds(original, src, t * 64, NORM);
+            vcvt(x, original, p, ROUND_R, RS_DISABLE, PART_EVEN);
             vand(w, (vector_u32 &)x, low, p, MODE_ZEROING);
             vor(w, w, label, p, MODE_ZEROING);
             vsts(w, dst, t * 64, NORM_B32, p);
@@ -340,17 +346,16 @@ __aicore__ inline void reduce_tiles(__ubuf__ uint32_t *src, __ubuf__ uint32_t *d
         vector_u32 label, low, diff;
         vbr(label, tag);
         vbr(low, 65535u);
-        vbr(diff, 0u);
+        diff = label;
         for (uint16_t v = 0; v < Blocks; ++v) {
             vector_f32 sum;
             vbr(sum, 0.f);
 #pragma unroll
             for (uint16_t sender = 0; sender < 8; ++sender) {
-                vector_u32 x, bad;
+                vector_u32 x;
                 vector_f32 value;
                 vlds(x, src, sender * (Blocks * 64) + v * 64, NORM);
-                vxor(bad, x, label, p, MODE_ZEROING);
-                vor(diff, diff, bad, p, MODE_ZEROING);
+                vand(diff, diff, x, p, MODE_ZEROING);
                 vcvt(value, (vector_bf16 &)x, p, PART_EVEN);
                 vadd(sum, sum, value, p, MODE_ZEROING);
             }
@@ -361,25 +366,25 @@ __aicore__ inline void reduce_tiles(__ubuf__ uint32_t *src, __ubuf__ uint32_t *d
             vor(both, both, label, p, MODE_ZEROING);
             vsts(both, dst, v * 64, NORM_B32, p);
         }
+        vxor(diff, diff, label, p, MODE_ZEROING);
         vector_s32 wrong;
         vshrs(diff, diff, (uint16_t)16, p, MODE_ZEROING);
         vcmax(wrong, (vector_s32 &)diff, p, MODE_ZEROING);
         vsts((vector_u32 &)wrong, status, 0, ONEPT_B32, pset_b32(PAT_VL1));
     }
 }
-__aicore__ inline void decode_row(__ubuf__ uint32_t *src, __ubuf__ bfloat16_t *dst, __ubuf__ uint32_t *status,
+__aicore__ inline void check_row_tags(__ubuf__ uint32_t *src, __ubuf__ uint32_t *status,
                                   uint32_t tag, uint16_t count) {
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
-        vector_u32 x, label, bad, diff;
+        vector_u32 x, label, diff;
         vbr(label, tag);
-        vbr(diff, 0u);
+        diff = label;
         for (uint16_t v = 0; v < count; ++v) {
             vlds(x, src, v * 64, NORM);
-            vxor(bad, x, label, p, MODE_ZEROING);
-            vor(diff, diff, bad, p, MODE_ZEROING);
-            vsts((vector_bf16 &)x, dst, v * 64, PK_B32, p);
+            vand(diff, diff, x, p, MODE_ZEROING);
         }
+        vxor(diff, diff, label, p, MODE_ZEROING);
         vector_s32 wrong;
         vshrs(diff, diff, (uint16_t)16, p, MODE_ZEROING);
         vcmax(wrong, (vector_s32 &)diff, p, MODE_ZEROING);
@@ -390,8 +395,12 @@ __aicore__ inline bool received_all() {
     order<PIPE_V, PIPE_S>(6);
     return !*((volatile __ubuf__ uint32_t *)Invalid);
 }
+// Every written tag contains exactly one set bit per complementary
+// pair. The AND of all words can contain all eight expected bits only
+// if every tag matches. A cleared window has none of the required bits.
+// The bound TP8 graph uses the distinct exchange numbers 2..81,83..88.
 __aicore__ inline uint32_t data_tag(uint32_t epoch) {
-    return (0x4500U + epoch) << 16;
+    return (epoch << 16) | ((epoch ^ 255u) << 24);
 }
 __aicore__ inline int aggregate_row(int half, int col) {
     return (half * 4 + col / 8) * rank_stride + (8 + col % 8) * size_row + SecondByte;
@@ -404,7 +413,7 @@ __aicore__ inline void share_tile(args_t a, int worker, int data) {
     const int where = (g + 8) * size_row + FirstByte;
     auto probe = (remote)a[23];
     observe(probe, 0);
-    encode_tile((__ubuf__ bfloat16_t *)(uint64_t)data, (__ubuf__ uint32_t *)Packet, tag);
+    encode_tile((__ubuf__ float *)(uint64_t)data, (__ubuf__ uint32_t *)Packet, tag);
     order<PIPE_V, PIPE_MTE3>(5);
     to_gm(outgoing + where, Packet, 1, Chunk, Chunk);
     observe(probe, 1);
@@ -441,17 +450,23 @@ __aicore__ inline bool owned_row(bytes bank, int token, int start, int width, ui
     // the next multiple of eight tiles. At most six tiles are needed.
     const int rest = 8 - first % 8, n = rest < count ? rest : count;
     auto src = bank + (token % Per) * Slice;
+    // Leave the checked words in UB through the HC fold. Each DMA
+    // starts on a 160-element tile boundary. Offset its destination
+    // so the first live value always lands at the same address.
+    constexpr int Live = received + Slice;
+    static_assert(Live + 6 * Slice <= folded);
+    const int stage = Live - 4 * (start - first * Strip);
     auto begin = get_sys_cnt();
     const uint32_t tag = data_tag(epoch);
     for (;;) {
-        copy_gm_to_ubuf_align_v2((row)Stage, src + aggregate_row(half, first), 0, n, Slice, 0, 0, false, 0,
-                                 size_row, Slice);
+        copy_gm_to_ubuf_align_v2((row)(uint64_t)stage, src + aggregate_row(half, first), 0, n, Slice, 0, 0,
+                                 false, 0, size_row, Slice);
         if (n < count)
-            copy_gm_to_ubuf_align_v2((row)(uint64_t)(Stage + n * Slice), src + aggregate_row(half, first + n),
+            copy_gm_to_ubuf_align_v2((row)(uint64_t)(stage + n * Slice), src + aggregate_row(half, first + n),
                                      0, count - n, Slice, 0, 0, false, 0, size_row, Slice);
         order<PIPE_MTE2, PIPE_V>(6);
-        decode_row((__ubuf__ uint32_t *)Stage + (start - first * Strip), (__ubuf__ bfloat16_t *)received,
-                   (__ubuf__ uint32_t *)Invalid, tag, width / 64);
+        check_row_tags((__ubuf__ uint32_t *)Live, (__ubuf__ uint32_t *)Invalid,
+                   tag, width / 64);
         if (received_all())
             return true;
         if (get_sys_cnt() - begin > 10000000u)
@@ -603,9 +618,9 @@ __aicore__ inline void kernel(args_t args, bool primed = false) {
     order<PIPE_MTE2, PIPE_V>();
 #ifdef OWNER_EPILOGUE
     if (owned)
-        update<1>((__ubuf__ bfloat16_t *)received, (__ubuf__ float *)residual, (__ubuf__ float *)coeff,
-                  (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed, (__ubuf__ float *)stats, 1,
-                  blocks);
+        update<1>((__ubuf__ bfloat16_t *)(received + 4 * Strip), (__ubuf__ float *)residual,
+                  (__ubuf__ float *)coeff, (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed,
+                  (__ubuf__ float *)stats, 1, blocks);
     else
 #endif
         update((__ubuf__ bfloat16_t *)received, (__ubuf__ float *)residual, (__ubuf__ float *)coeff,

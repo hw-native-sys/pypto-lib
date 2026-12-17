@@ -40,13 +40,14 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define OWNER_OUTPUT
+#define OWNER_RAW_DATA
 #define OWNER_EPILOGUE
 #define STACK_INDEX_WEIGHT
 #define W13_CURSOR
 #define W2_CURSOR
 #define W2_SEED_PAIR
 #define STACK_DRAFT_CHAIN
-#define PULL_CUBE_ROWS
 #define AO_DENOM_AHEAD
 #define AO_PV_LEAD
 #define AO_EAGER_A
@@ -305,7 +306,7 @@ constexpr int Slots = FrameSlots, Pitch = 48 * 19;
 __aicore__ inline args_t op(args_t frame, int i) {
     return frame + i * Slots;
 }
-#if defined(PULL_CUBE_ROWS) && defined(__DAV_CUBE__)
+#ifdef __DAV_CUBE__
 __aicore__ inline void announce_rows(args_t tp, int group) {
     // The local producer group has completed. Keep the notices for
     // different rows on separate lines and spread them across peers.
@@ -581,11 +582,12 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
             stack_attention(op(frame, 5));
         mark(time, 6);
 #ifdef __DAV_CUBE__
-        barrier<7>();
-        // FIX has retired all columns in this rank's receive window.
-        // Keep one cache line per token and sender on the destination.
-        // Two notifications per Cube cover eight peers and eight rows.
-        announce_rows(op(frame, 8), group);
+        // Draft WO_B keeps its own BF16 output in GM. Its row signals
+        // advance the same words as the standalone draft exchange.
+        if (draft) {
+            barrier<7>();
+            announce_rows(op(frame, 8), group);
+        }
 #else
         // Tile 18 participates in neither WO_A layout. Its two siblings
         // finish about 6 us before the WO_B producers. Use one for HC.
@@ -598,6 +600,9 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         }
         // WO_B continues on the Cube. This lane already owns a free UB.
         mesh::begin_fold(op(frame, 8), worker);
+        if (!draft) {
+            wait_intra_block(PIPE_V, 5);
+        }
 #endif
     }
     mark(time, 7);
@@ -666,9 +671,13 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     }
     recv2<PIPE_S>(4);
 #else
-    // Only W2 sends its tiles to reduction owners. WO_B
-    // keeps the existing Cube-ready signal and rank-ordered pull.
-    mesh::kernel(op(frame, 8), !tail || fresh, op(frame, 9), false, true);
+    // Eight fresh target layers also project WO_B in the chain.
+    // The two external SWA edges and draft zero still use row puts.
+    const bool local = !tail || fresh;
+    const bool owned = local && !draft;
+    if (owned)
+        mesh::share_tile(op(frame, 8), worker, down::Total);
+    mesh::kernel(op(frame, 8), local, op(frame, 9), owned, true);
     barrier<5>();
     if (group >= MixFirst)
         set_intra_block(PIPE_S, 5);
@@ -743,7 +752,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     mark(time, 14);
     // Every lane publishes its tile, including on the seven-row draft.
     // The final fold omits the padded eighth token.
-    mesh::share_tile(op(frame, 18), worker, down::Rounded);
+    mesh::share_tile(op(frame, 18), worker, down::Total);
     mesh::kernel(op(frame, 18), true, next ? op(frame + Pitch, 0) : nullptr, true);
     if (capture)
         save_hidden(op(frame, 15), worker);
