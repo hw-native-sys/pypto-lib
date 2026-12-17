@@ -558,78 +558,6 @@ def clear_hc_padding(output: pl.Tensor, rows: pl.constexpr):
 
 
 @pl.jit.inline(auto_scope=False)
-def hc_post_tile_collapse(
-    x_tile: pl.Tile[[tile_rows, width], pl.BF16, pl.Mem.Vec],  # noqa: F821 - inline constexpr
-    local_row: pl.Scalar[pl.INDEX],
-    residual_rows: pl.Tensor, post_mix: pl.Tensor, residual_mix_flat: pl.Tensor,
-    pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor, collapse: pl.constexpr,
-    output_rows: pl.Tensor, t: pl.Scalar[pl.INDEX], d0: pl.Scalar[pl.INDEX], tile_rows: pl.constexpr, width: pl.constexpr,
-):
-    """Mix one row of the reduced BF16 tile into all four FP32 residual streams."""
-    x_flat = pl.reshape(x_tile, [tile_rows * width])
-    row = t * HC_MULT
-    post = pl.tile.load(post_mix, [t, 0], [1, 8], valid_shape=[1, HC_MULT], target_memory=pl.Mem.Vec)
-    post = pl.tile.reshape(post, [8])
-    mix = pl.tile.load(residual_mix_flat, [t, 0], [1, HC_MULT * HC_MULT], target_memory=pl.Mem.Vec)
-    mix = pl.tile.reshape(mix, [HC_MULT * HC_MULT])
-    residual = pl.tile.load(residual_rows, [row, d0], [HC_MULT, width], target_memory=pl.Mem.Vec)
-    residual = pl.tile.reshape(residual, [HC_MULT * width])
-    output = pl.tile.create([HC_MULT * width], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-    if collapse:
-        pre = pl.load(pre_mix, [t, 0], [1, 8], valid_shape=[1, HC_MULT], target_memory=pl.Mem.Vec)
-        pre = pl.reshape(pre, [8])
-        rounded_tile = pl.create_tile([width], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-        partial_tile = pl.tile.full([HC_PARTIAL_STRIDE], dtype=pl.FP32, value=0.0)
-        partial_tile = pl.tile.move(partial_tile, target_memory=pl.Mem.Vec)
-    with pl.reg_scope(auto_sync=False):
-        mask = pl.reg.full_mask(lanes=64)
-        if collapse:
-            col_sq = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-            hc_sq = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-        for segment in pl.hardware_loop(width // 64):
-            offset = segment * 64
-            x = pl.reg.convert(pl.reg.load(x_flat, local_row * width + offset, lanes=64), dtype=pl.FP32)
-            r0 = pl.reg.load(residual, offset, lanes=64)
-            r1 = pl.reg.load(residual, width + offset, lanes=64)
-            r2 = pl.reg.load(residual, 2 * width + offset, lanes=64)
-            r3 = pl.reg.load(residual, 3 * width + offset, lanes=64)
-            if collapse:
-                combined = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-            for stream in pl.unroll(HC_MULT):
-                h = stream
-                c0 = pl.reg.broadcast(pl.reg.load(post, h, lanes=1), lanes=64, dtype=pl.FP32)
-                c1 = pl.reg.broadcast(pl.reg.load(mix, h, lanes=1), lanes=64, dtype=pl.FP32)
-                c2 = pl.reg.broadcast(pl.reg.load(mix, HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                c3 = pl.reg.broadcast(pl.reg.load(mix, 2 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                c4 = pl.reg.broadcast(pl.reg.load(mix, 3 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                value = pl.reg.mul(x, c0, mask)
-                value = pl.reg.mula(value, r0, c1, mask)
-                value = pl.reg.mula(value, r1, c2, mask)
-                value = pl.reg.mula(value, r2, c3, mask)
-                value = pl.reg.mula(value, r3, c4, mask)
-                written = pl.reg.store(output, stream * width + offset, value)
-                if collapse:
-                    coefficient = pl.reg.broadcast(pl.reg.load(pre, h, lanes=1), lanes=64, dtype=pl.FP32)
-                    combined = pl.reg.add(combined, pl.reg.mul(value, coefficient, mask), mask)
-                    hc_sq = pl.reg.add(hc_sq, pl.reg.mul(value, value, mask), mask)
-            if collapse:
-                rounded = pl.reg.convert(combined, dtype=pl.BF16, rounding="R", saturate=False)
-                _collapsed = pl.reg.store(rounded_tile, offset, rounded, mask)
-                widened = pl.reg.convert(rounded, dtype=pl.FP32)
-                col_sq = pl.reg.add(col_sq, pl.reg.mul(widened, widened, mask), mask)
-        if collapse:
-            _col_sum = pl.reg.store(partial_tile, 0, pl.reg.reduce_sum(col_sq, mask, reassoc=True))
-            _hc_sum = pl.reg.store(partial_tile, 1, pl.reg.reduce_sum(hc_sq, mask, reassoc=True))
-    if collapse:
-        pl.store(pl.reshape(rounded_tile, [1, width]), [t, d0], collapsed)
-        line = pl.reshape(partial_tile, [1, 1, HC_PARTIAL_STRIDE])
-        pl.store(line, [t, d0 // width, 0], sq_partials)
-    output = pl.tile.reshape(output, [HC_MULT, width])
-    pl.tile.store(output, [row, d0], output_rows)
-    return output_rows
-
-
-@pl.jit.inline(auto_scope=False)
 def hc_post_preloaded_collapse(
     x_flat: pl.Tile[[tile_rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821 - inline constexpr
     residual_flat: pl.Tile[[panel_rows * HC_MULT * width], pl.FP32, pl.Mem.Vec],  # noqa: F821 - inline constexpr
@@ -697,6 +625,35 @@ def hc_post_preloaded_collapse(
     output = pl.tile.reshape(output, [HC_MULT, width])
     pl.tile.store(output, [row, d0], output_rows)
     return output_rows
+
+
+@pl.jit.inline(auto_scope=False)
+def hc_post_tile_collapse(
+    x_tile: pl.Tile[[tile_rows, width], pl.BF16, pl.Mem.Vec],  # noqa: F821 - inline constexpr
+    local_row: pl.Scalar[pl.INDEX],
+    residual_rows: pl.Tensor, post_mix: pl.Tensor, residual_mix_flat: pl.Tensor,
+    pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor, collapse: pl.constexpr,
+    output_rows: pl.Tensor, t: pl.Scalar[pl.INDEX], d0: pl.Scalar[pl.INDEX], tile_rows: pl.constexpr, width: pl.constexpr,
+):
+    """Mix one row of the reduced BF16 tile into all four FP32 residual streams."""
+    x_flat = pl.reshape(x_tile, [tile_rows * width])
+    row = t * HC_MULT
+    post = pl.tile.load(post_mix, [t, 0], [1, 8], valid_shape=[1, HC_MULT], target_memory=pl.Mem.Vec)
+    post = pl.tile.reshape(pl.set_validshape(post, 1, 8), [8])
+    mix = pl.tile.load(residual_mix_flat, [t, 0], [1, HC_MULT * HC_MULT], target_memory=pl.Mem.Vec)
+    mix = pl.tile.reshape(mix, [HC_MULT * HC_MULT])
+    residual = pl.tile.load(residual_rows, [row, d0], [HC_MULT, width], target_memory=pl.Mem.Vec)
+    residual = pl.tile.reshape(residual, [HC_MULT * width])
+    if collapse:
+        pre = pl.load(pre_mix, [t, 0], [1, 8], valid_shape=[1, HC_MULT], target_memory=pl.Mem.Vec)
+        pre = pl.reshape(pl.set_validshape(pre, 1, 8), [8])
+    else:
+        pre = post
+    return hc_post_preloaded_collapse(
+        x_flat, residual, post, mix, pre,
+        local_row, 0, collapsed, sq_partials, collapse,
+        output_rows, t, d0, tile_rows, 1, width,
+    )
 
 
 @pl.jit.inline(auto_scope=False)
