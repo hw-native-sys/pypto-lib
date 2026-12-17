@@ -1172,7 +1172,7 @@ __simd_vf__ inline void vf_mqa_logits_reduce(
     static_assert(kNumElems % kNumElemsPerVecReg == 0 && kNumVecRegs >= 1 && kNumVecRegs <= 4);
     static_assert((kNumQueries == 1 || kNumQueries == 2) && kSplitKV == 512);
 #if defined(PREFILL_FP32_HEAD_SUM)
-    if constexpr (kPageSize == 128) {
+    if constexpr (kPageSize == 64 || kPageSize == 128) {
         // Match the prefill expression: each product rounds to BF16, while
         // the head reduction accumulates in FP32 and rounds once at the end.
         constexpr uint32_t lanes = asc_get_vf_len() / sizeof(float);
@@ -1209,9 +1209,11 @@ __simd_vf__ inline void vf_mqa_logits_reduce(
         for (uint32_t q = 0; q < kNumQueries; ++q) {
             #pragma unroll
             for (uint32_t p = 0; p < pieces; ++p) {
-                const uint32_t page = p / 2;
+                // Each FP32 vector holds one C2A page or half a C1A page.
+                constexpr uint32_t vectors_per_page = kPageSize / lanes;
+                const uint32_t page = p / vectors_per_page;
                 const uint32_t reverse = (reversed_pairs >> (page / 2)) & 1u;
-                const uint32_t offset = (page ^ reverse) * kNumElemsPerVecReg + (p % 2) * lanes;
+                const uint32_t offset = (page ^ reverse) * kPageSize + (p % vectors_per_page) * lanes;
                 vector_bfloat16_t rounded;
                 vcvt(rounded, sums[q][p], full, ROUND_R, RS_DISABLE, PART_EVEN);
                 vsts(rounded, line, q * kSplitKV + offset, PK_B32, full);
@@ -3185,6 +3187,12 @@ struct TopkPermGenerator {
     }
 
     __aicore__ inline TopkPage get_page_id(uint32_t logical_page_id) const {
+#if defined(PREFILL_FP32_HEAD_SUM)
+        // Prefill resolves equal scores by the earliest logical key. Preserve
+        // that order across both the warmup and subsequent candidate blocks.
+        const uint32_t start = logical_page_id * kShufflePageSize;
+        return {start, min(kShufflePageSize, valid_len - start)};
+#else
         if (num_pages == 1)
             return {0, valid_len};
 
@@ -3210,6 +3218,7 @@ struct TopkPermGenerator {
         value = reflect(value, seed1, size);
         const uint32_t page_id = (value * 65521u + seed1) % size;
         return {page_id * kShufflePageSize, kShufflePageSize};
+#endif
     }
 };
 
@@ -3644,7 +3653,14 @@ __simd_vf__ inline void topk_select_candidates(
             vector_bool less_equal;
             asc_le(less_equal, value, reinterpret_cast<vector_bfloat16_t&>(threshold_bits),
                     filter_mask_u16);
+#if defined(PREFILL_FP32_HEAD_SUM)
+            // A sequential scan can end at any BF16 lane. Exclude stale UB
+            // values beyond the final logical key before compacting indices.
+            uint32_t remaining_keys = filter_source_count - offset;
+            asc_not(selected, less_equal, asc_update_mask_b16(remaining_keys));
+#else
             asc_not(selected, less_equal, filter_mask_u16);
+#endif
             asc_arange(reinterpret_cast<vector_int16_t&>(index_low),
                 static_cast<int16_t>(virtual_index_base + offset));
             asc_squeeze_and_storeunalign(index_low_output, packed_low, index_low_state, index_low,
