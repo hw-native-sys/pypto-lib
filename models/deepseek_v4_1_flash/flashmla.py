@@ -443,13 +443,26 @@ def _pack_nz(src: pl.Tile[[LANE_WIDTH], pl.BF16, pl.Mem.Vec]):
 @pl.jit.inline(auto_scope=False)
 def _sort_indices(
     ids: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
+    bases: pl.Tile[[BASE_WORDS], pl.INT32, pl.Mem.Vec],
     start: pl.Scalar[pl.INDEX], length: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+    lane: pl.Scalar[pl.INDEX],
 ):
-    """Sort each unsigned pair, retaining both positions even when both indices are invalid."""
+    """Sort each pair and classify this lane's DMA while its indices are in registers."""
     limit = pl.cast(rows, pl.UINT32)
-    with pl.reg_scope():
+    # Each iteration owns one 64-key block and one base. No loop-carried UB dependency.
+    with pl.reg_scope(auto_sync=False):
         full = pl.reg.full_mask(lanes=KEY_TILE)
+        one = pl.reg.full_mask(lanes=1)
         missing = pl.reg.broadcast(-1, lanes=KEY_TILE, dtype=pl.INT32)
+        row_mask = pl.reg.mask_xor(
+            pl.reg.active_mask(lane * (KEY_TILE // 2), lanes=KEY_TILE),
+            pl.reg.active_mask((lane + 1) * (KEY_TILE // 2), lanes=KEY_TILE),
+        )
+        pair_mask = pl.reg.mask_xor(
+            pl.reg.active_mask(lane * (KEY_TILE // 4), lanes=KEY_TILE),
+            pl.reg.active_mask((lane + 1) * (KEY_TILE // 4), lanes=KEY_TILE),
+        )
+        offsets = pl.reg.index_gen(pl.cast(0 - lane * (KEY_TILE // 2), pl.INT32), lanes=KEY_TILE, dtype=pl.INT32)
         for block in pl.hardware_loop(length // KEY_TILE):
             slot = pl.reg.load(ids, start + block * KEY_TILE, lanes=KEY_TILE)
             unsigned = pl.reg.interpret_cast(slot, dtype=pl.UINT32)
@@ -459,41 +472,26 @@ def _sort_indices(
             sorted_ids, _unused = pl.reg.intlv(small, large)
             valid = pl.reg.compares(sorted_ids, limit, full, predicate="lt")
             physical = pl.reg.interpret_cast(sorted_ids, dtype=pl.INT32)
-            _ids = pl.reg.store(ids, start + block * KEY_TILE, pl.reg.select(valid, physical, missing))
-    return ids
+            clean = pl.reg.select(valid, physical, missing)
+            _ids = pl.reg.store(ids, start + block * KEY_TILE, clean)
 
-
-@pl.jit.inline(auto_scope=False)
-def _panel_bases(
-    ids: pl.Tile[[INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
-    count: pl.Scalar[pl.INDEX],
-    lane: pl.Scalar[pl.INDEX],
-):
-    """Return a DMA base or a sentinel for holes (-1), valid rows (-2) or strictly ordered pairs (-3)."""
-    bases = pl.tile.create([BASE_WORDS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-    with pl.reg_scope():
-        full = pl.reg.full_mask(lanes=KEY_TILE // 2)
-        offsets = pl.reg.index_gen(0, lanes=KEY_TILE // 2, dtype=pl.INT32)
-        missing = pl.reg.broadcast(-1, lanes=1, dtype=pl.INT32)
-        for block in pl.hardware_loop(count // KEY_TILE):
-            slot = block * KEY_TILE + lane * (KEY_TILE // 2)
-            rows = pl.reg.load(ids, slot, lanes=KEY_TILE // 2)
-            starts = pl.reg.sub(rows, offsets, full)
-            lo = pl.reg.reduce_min(starts, full)
-            hi = pl.reg.reduce_max(starts, full)
-            same = pl.reg.compare(lo, hi, pl.reg.full_mask(lanes=1), predicate="eq")
-            first = pl.reg.reduce_min(rows, full)
-            valid = pl.reg.compares(first, 0, pl.reg.full_mask(lanes=1), predicate="ge")
-            even, odd = pl.reg.dintlv(rows, rows)
-            gaps = pl.reg.sub(odd, even, full)
-            gap = pl.reg.reduce_min(gaps, full)
-            distinct = pl.reg.compares(gap, 0, pl.reg.full_mask(lanes=1), predicate="gt")
-            sparse = pl.reg.broadcast(-2, lanes=1, dtype=pl.INT32)
+            # A constant row minus its local offset identifies one bulk transfer.
+            starts = pl.reg.sub(clean, offsets, full)
+            lo = pl.reg.reduce_min(starts, row_mask)
+            hi = pl.reg.reduce_max(starts, row_mask)
+            same = pl.reg.compare(lo, hi, one, predicate="eq")
+            # In unsigned order the larger index certifies both members.
+            both = pl.reg.compares(large, limit, full, predicate="lt")
+            gaps = pl.reg.interpret_cast(pl.reg.sub(large, small, full), dtype=pl.INT32)
+            gap = pl.reg.reduce_min(pl.reg.select(both, gaps, missing), pair_mask)
+            complete = pl.reg.compares(gap, 0, one, predicate="ge")
+            distinct = pl.reg.compares(gap, 0, one, predicate="gt")
+            repeated = pl.reg.broadcast(-2, lanes=1, dtype=pl.INT32)
             paired = pl.reg.broadcast(-3, lanes=1, dtype=pl.INT32)
-            sparse = pl.reg.select(distinct, paired, sparse)
-            fallback = pl.reg.select(valid, sparse, missing)
-            _base = pl.reg.store(bases, block, pl.reg.select(same, lo, fallback))
-    return bases
+            holes = pl.reg.broadcast(-1, lanes=1, dtype=pl.INT32)
+            fallback = pl.reg.select(complete, pl.reg.select(distinct, paired, repeated), holes)
+            _base = pl.reg.store(bases, start // KEY_TILE + block, pl.reg.select(same, lo, fallback))
+    return ids, bases
 
 
 @pl.jit.inline(auto_scope=False)
@@ -868,11 +866,11 @@ def _prime_kv(
             rows = pl.tile.gather_row(rows, ci, [0, WINDOW_KEYS], [token, 0], [1, INDEX_TOPK],
                                       valid_shape=[1, keys - window])
     ids = pl.tile.reshape(rows, [INDEX_TOPK + WINDOW_KEYS])
-    ids = _sort_indices(ids, 0, window, pl.tensor.dim(kv, 0))
+    bases = pl.tile.create([BASE_WORDS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+    ids, bases = _sort_indices(ids, bases, 0, window, pl.tensor.dim(kv, 0), lane)
     if packed:
         if keys > window:
-            ids = _sort_indices(ids, window, keys - window, pl.tensor.dim(extra, 0))
-    bases = _panel_bases(ids, keys, lane)
+            ids, bases = _sort_indices(ids, bases, window, keys - window, pl.tensor.dim(extra, 0), lane)
     first_base = pl.tile.read(bases, [0])
     if packed:
         _gather_panel(kv, ids, 0, lane, first_base, CACHE_ROW_TILE, WINDOW_CACHE_BYTES, packed)
