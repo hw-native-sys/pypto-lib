@@ -40,6 +40,7 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define W13_PACK_K
 #define STACK_PUBLISH_HC
 #define STACK_HC_FOUR
 #define OWNER_OUTPUT
@@ -676,7 +677,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         up::prefetch_scales<true>(arg(op(frame, 17), 3), group, 0, arg<int32_t>(op(frame, 14), 0),
                                   draft ? 3 : 6);
         set_ctrl(mxctrl);
-        up::begin_projection();
+        up::begin_projection(group);
     }
     recv2<PIPE_S>(4);
 #else

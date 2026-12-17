@@ -83,12 +83,23 @@ __aicore__ inline void convert13(bytes x, bytes y, int e, int id) {
             order<PIPE_MTE3, PIPE_MTE2>();
             continue;
         }
-        auto off = (int64_t)i * 65536;
-        to_ub(0, x + off, 65536);
+        // The two input ranges are also the two in-place destinations.
+        // Each has four 8 KiB strips. Interleave their strips before
+        // decode so each sibling can send two complete K256 panels.
+        constexpr int Half = 32768, Side = 5 * Half, Sub = Half / 4;
+        const int64_t at = (int64_t)(i / 5) * 2 * Side + (i % 5) * Half;
+        to_ub(0, x + at, Half);
+        to_ub(Half, x + at + Side, Half);
         order<PIPE_MTE2, PIPE_V>();
         tile_group<false>((row)0, (row)65536, 0);
         order<PIPE_V, PIPE_MTE3>();
-        to_gm(y + off, 65536, 1, 65536, 65536);
+#pragma unroll
+        for (int lane = 0; lane < 2; ++lane) {
+            const int input = 65536 + lane * 2 * Sub;
+            auto output = y + at + lane * Side;
+            to_gm(output, input, 2, Sub, 2 * Sub);
+            to_gm(output + Sub, input + Half, 2, Sub, 2 * Sub);
+        }
         order<PIPE_MTE3, PIPE_MTE2>();
     }
 }

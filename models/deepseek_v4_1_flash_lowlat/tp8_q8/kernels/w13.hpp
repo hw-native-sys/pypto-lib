@@ -30,6 +30,11 @@ constexpr int Steps = K / Step, B = Step * N;
 constexpr int Group = W13_GROUP, Depth = Group == 4 ? 3 : 4;
 constexpr int Chunk = Group * B, PerJob = Steps / Group;
 static_assert(Steps % Group == 0 && Depth <= 4);
+#ifdef W13_PACK_K
+static_assert(PerJob == 5 && Group == 4 && Depth == 3 && B == 32768);
+// Lane zero also computes SwiGLU. Give the leading K panels to lane one.
+constexpr int LeadLane = 1;
+#endif
 constexpr int L1B = 0, L1A = Depth * Chunk, L1Sa = L1A + K * 16, L1Sb = L1Sa + 16 * K / 32;
 constexpr int Raw = 0, Expand = Depth * Chunk / 4, Pair = Expand + Chunk;
 constexpr int Hidden = Pair + 2 * 16 * N * 4, Data = Hidden + 16 * H * 4;
@@ -111,13 +116,22 @@ __aicore__ inline void prefetch_scales(bytes sw, int worker, int job, index_list
 }
 #endif
 #ifdef W13_BEGIN_K
+// Full packets arrive as two independent 64 KiB halves. The tail of
+// an expert pair still interleaves both producers in every K panel.
+__aicore__ inline void wait_half(int ring, int sub, bool twin) {
+    if (!sub)
+        wait_intra_block(PIPE_MTE1, ring + 16 * LeadLane);
+    if (sub == (twin ? 0 : 2))
+        wait_intra_block(PIPE_MTE1, ring + 16 * (1 - LeadLane));
+}
 // The first six target slots (three in the draft) are distinct even
 // before compaction. Start only work whose mapping is final. Packets
 // zero and one always have successors in the three-page ring, even if
 // this group has just one job. No credit depends on the final count.
 constexpr int Primed = W13_BEGIN_K;
 static_assert(Primed >= 1 && Primed <= 2 && Group == 4 && Depth == 3 && PerJob == 5);
-__aicore__ inline void begin_projection() {
+__aicore__ inline void begin_projection(int worker) {
+    const bool twin = worker % 9 == 8;
     take<PIPE_MTE2, PIPE_MTE1>(0);
 #pragma unroll
     for (int k = 0; k < Primed * Group; ++k) {
@@ -126,8 +140,7 @@ __aicore__ inline void begin_projection() {
             take<PIPE_M, PIPE_MTE1>(p);
         load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)(uint64_t)L1Sb, 0, k * (Step / 64), N / 16, Step / 64,
                            K / 64, Step / 64);
-        if (!sub)
-            recv2<PIPE_MTE1>(ring);
+        wait_half(ring, sub, twin);
         load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b,
                         (__cbuf__ int8_t *)(uint64_t)(L1B + ring * Chunk + sub * B), 0, 0, N / 16, Step / 32,
                         N / 16, N / 16, false);
@@ -197,6 +210,7 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
             take<PIPE_FIX, PIPE_M>(phase);
 #ifdef W13_SEGMENTS
         static_assert(Group == 4 && Steps == 20 && Depth == 3);
+        const bool twin = work(block_id, job, used) >= 4 * used;
         // Five independently released L1 packets. Each contains four
         // MADs with a fixed alternation of the two L0 banks.
         const int start = (!job && first_ready) ? Primed : 0;
@@ -237,8 +251,12 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
 #endif
                 load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)(uint64_t)sf, 0, k * (Step / 64), N / 16,
                                    Step / 64, K / 64, Step / 64);
+#ifdef W13_PACK_K
+                wait_half(idx, sub, twin);
+#else
                 if (sub == 0)
                     recv2<PIPE_MTE1>(idx);
+#endif
                 load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b,
                                 (__cbuf__ int8_t *)(uint64_t)(L1B + idx * Chunk + sub * B), 0, 0, N / 16,
                                 Step / 32, N / 16, N / 16, false);
@@ -278,6 +296,12 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
 }
 #endif
 #ifdef __DAV_VEC__
+#ifdef W13_PACK_K
+__aicore__ inline void transfer_half(int ring, int lane, int from) {
+    const int target = L1B + ring * Chunk + (lane ^ LeadLane) * (Chunk / 2);
+    copy_ubuf_to_cbuf((block)(uint64_t)target, (row)(uint64_t)from, 0, 1, Chunk / 64, 0, 0);
+}
+#endif
 #ifdef W13_HEAD_START
 // The first row contains K distinct experts and therefore fixes the
 // first K slots before the global deduplication scan. Read nothing for
@@ -290,7 +314,7 @@ __aicore__ inline void begin_weights(bytes w, index_list first, int group, int l
     const int slot = pair * 2 + (twin ? lane : index / 4);
     const int expert = (int)ld_dev((__gm__ uint32_t *)(first + slot), 0);
     const int col = expert * 5 + (twin ? 4 : index % 4);
-    const int slice = twin ? 0 : lane;
+    const int slice = twin ? 0 : (lane ^ LeadLane);
     const int offset = (col * 2 + slice) * PerJob * (Chunk / 4);
     static_assert(EarlyChunks == Depth && Depth == 3 && Group == 4);
     // Both siblings have seen their own Cube's gate completion. L1B
@@ -307,7 +331,7 @@ __aicore__ inline void begin_weights(bytes w, index_list first, int group, int l
     if (twin)
         copy_ubuf_to_cbuf((block)(uint64_t)(L1B + lane * 1024), (row)Expand, 0, Group * 16, 32, 0, 32);
     else
-        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + lane * B / 2), (row)Expand, 0, Group, B / 64, 0, B / 64);
+        transfer_half(0, lane, Expand);
     set_intra_block(PIPE_MTE3, 0);
     signal<PIPE_MTE3, PIPE_V>(0);
     // Once the original second DMA has finished its 64 KiB read, it
@@ -320,8 +344,7 @@ __aicore__ inline void begin_weights(bytes w, index_list first, int group, int l
         copy_ubuf_to_cbuf((block)(uint64_t)(L1B + Chunk + lane * 1024), (row)(Expand + Chunk / 2), 0,
                           Group * 16, 32, 0, 32);
     else
-        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + Chunk + lane * B / 2), (row)(Expand + Chunk / 2), 0, Group,
-                          B / 64, 0, B / 64);
+        transfer_half(1, lane, Expand + Chunk / 2);
     set_intra_block(PIPE_MTE3, 1);
     signal<PIPE_MTE3, PIPE_V>(1);
 }
@@ -523,7 +546,11 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
 #endif
                 if (col < 4 * used) {
                     col = selected(route, col / 4) * 5 + col % 4;
+#ifdef W13_PACK_K
+                    slice = lane ^ LeadLane;
+#else
                     slice = lane;
+#endif
                 } else {
                     int off = (col - 4 * used) * 2;
                     col = selected(route, off + lane < used ? off + lane : off) * 5 + 4;
@@ -606,8 +633,12 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
                 copy_ubuf_to_cbuf((block)(L1B + ring * Chunk + lane * 1024), (row)dst, 0, Group * 16, 32, 0,
                                   32);
             else
+#ifdef W13_PACK_K
+                transfer_half(ring, lane, dst);
+#else
                 copy_ubuf_to_cbuf((block)(L1B + ring * Chunk + lane * B / 2), (row)dst, 0, Group, B / 64, 0,
                                   B / 64);
+#endif
             set_intra_block(PIPE_MTE3, ring);
             if (k + 2 < tiles)
                 signal<PIPE_MTE3, PIPE_V>(buf);
