@@ -3874,6 +3874,18 @@ class TestParallelResidentStagingAndUpload:
             assert torch.equal(tensors["w"], expected)
             assert path.read_bytes() == snapshot
 
+    def test_replay_returns_contiguous_input_with_nonunit_last_stride(self, tmp_path, monkeypatch):
+        monkeypatch.setattr("golden.runner._MMAP_LOAD_MIN_BYTES", 64)
+        w = torch.arange(128, dtype=torch.float32).view(1, -1).t()
+        assert w.is_contiguous() and w.stride(-1) != 1
+        _save_tensors(tmp_path / "in", {"w": w})
+        spec = TensorSpec("w", list(w.shape), w.dtype)
+        spec.direction = "in"
+        with patch("pypto.ir.compile", return_value=MagicMock(output_dir=tmp_path)):
+            result = run(fn=object(), specs=[spec], golden_data=str(tmp_path), return_tensors=True)
+        assert result.passed, result.error
+        assert torch.equal(result.tensors["w"], w)
+
     @pytest.mark.parametrize("extra", [False, True])
     def test_returned_inputs_are_independent_of_snapshot_size(self, tmp_path, monkeypatch, extra):
         monkeypatch.setattr("golden.runner._MMAP_LOAD_MIN_BYTES", 64)
