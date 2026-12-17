@@ -516,21 +516,27 @@ def _gather_rows(
         words = pl.tile.reinterpret_view(raw, pl.UINT16, shape=[KEY_TILE // 2 * HEAD_DIM])
         size = KEY_TILE // 2 * HEAD_DIM
 
-    slot = start + lane * (KEY_TILE // 2)
     if contiguous >= 0:
         src = pl.cast(contiguous, pl.INDEX)
         raw = pl.tile.gather_row(raw, cache, [0, 0], [src, 0], [KEY_TILE // 2, stride],
                                  valid_shape=[KEY_TILE // 2, width])
     else:
+        # Each aligned little-endian word holds two signed 32-bit fields.
+        addresses = pl.tile.reinterpret_view(ids, pl.INT64, shape=[(INDEX_TOPK + WINDOW_KEYS) // 2])
+        pair_base = start // 2 + lane * (KEY_TILE // 4)
         if contiguous == -3:
-            for pair in pl.range(KEY_TILE // 4):
-                row = pair * 2
-                first = pl.tile.read(ids, [slot + row])
-                second = pl.tile.read(ids, [slot + row + 1])
-                src = pl.cast(first, pl.INDEX)
-                step = pl.cast(second - first, pl.INDEX)
-                view = pl.tensor.view(cache, [2, pl.tensor.dim(cache, 1)], offsets=[src, 0], steps=[step, 1])
-                raw = pl.tile.gather_row(raw, view, [row, 0], [0, 0], [2, stride], valid_shape=[2, width])
+            # Four pairs per group keep scalar issue compact on the sparse path.
+            for burst in pl.range(KEY_TILE // 16):
+                for subrow in pl.unroll(4):
+                    pair = burst * 4 + subrow
+                    row = pair * 2
+                    address_pair = pl.tile.read(addresses, [pair_base + pair])
+                    first = pl.cast(address_pair, pl.INT32)
+                    second = pl.cast(address_pair >> pl.cast(32, pl.INT64), pl.INT32)
+                    src = pl.cast(first, pl.INDEX)
+                    step = pl.cast(second - first, pl.INDEX)
+                    view = pl.tensor.view(cache, [2, pl.tensor.dim(cache, 1)], offsets=[src, 0], steps=[step, 1])
+                    raw = pl.tile.gather_row(raw, view, [row, 0], [0, 0], [2, stride], valid_shape=[2, width])
         else:
             # Even duplicate pairs overwrite both rows. Only holes need clearing.
             if contiguous != -2:
@@ -540,8 +546,9 @@ def _gather_rows(
                         _clear = pl.reg.store(words, chunk * 128, zero)
             for pair in pl.range(KEY_TILE // 4):
                 row = pair * 2
-                first = pl.tile.read(ids, [slot + row])
-                second = pl.tile.read(ids, [slot + row + 1])
+                address_pair = pl.tile.read(addresses, [pair_base + pair])
+                first = pl.cast(address_pair, pl.INT32)
+                second = pl.cast(address_pair >> pl.cast(32, pl.INT64), pl.INT32)
                 if first >= 0:
                     src = pl.cast(first, pl.INDEX)
                     if second > first:
@@ -859,12 +866,12 @@ def _finish_mla(
 
 
 @pl.jit.inline(auto_scope=False)
-def _prime_kv(
+def _load_query(
     q: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, rope_positions: pl.Tensor,
-    kv: pl.Tensor, indices: pl.Tensor, extra: pl.Tensor, ci: pl.Tensor, token: pl.Scalar[pl.INDEX],
+    indices: pl.Tensor, ci: pl.Tensor, token: pl.Scalar[pl.INDEX],
     lane: pl.Scalar[pl.INDEX], keys: pl.Scalar[pl.INDEX], packed: pl.constexpr,
 ):
-    """Load indices and query together and publish the query and first KV panel."""
+    """Issue the index, RoPE and query reads together."""
     window = pl.tensor.dim(indices, 1)
     rows = pl.tile.create([1, INDEX_TOPK + WINDOW_KEYS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
     rows = pl.tile.gather_row(rows, indices, [0, 0], [token, 0], [1, INDEX_TOPK + WINDOW_KEYS],
@@ -886,6 +893,20 @@ def _prime_kv(
     sine = pl.tile.reshape(s, [32])
     query = pl.load(q, [token, lane * LANE_WIDTH], [1, LANE_WIDTH],
                     target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+    return rows, cosine, sine, query
+
+
+@pl.jit.inline(auto_scope=False)
+def _publish_query(
+    rows: pl.Tile[[1, INDEX_TOPK + WINDOW_KEYS], pl.INT32, pl.Mem.Vec],
+    cosine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
+    sine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
+    query: pl.Tile[[1, LANE_WIDTH], pl.BF16, pl.Mem.Vec],
+    kv: pl.Tensor, indices: pl.Tensor, extra: pl.Tensor,
+    lane: pl.Scalar[pl.INDEX], keys: pl.Scalar[pl.INDEX], packed: pl.constexpr,
+):
+    """Publish the rotated query and the first window panel."""
+    window = pl.tensor.dim(indices, 1)
     ids = pl.tile.reshape(rows, [INDEX_TOPK + WINDOW_KEYS])
     bases = pl.tile.create([BASE_WORDS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
     ids, bases = _sort_indices(ids, bases, 0, window, pl.tensor.dim(kv, 0), lane)
@@ -900,6 +921,18 @@ def _prime_kv(
         _gather_panel(kv, ids, 0, lane, first_base, CACHE_ROW_TILE, WINDOW_CACHE_BYTES, packed)
     else:
         _gather_panel(kv, ids, 0, lane, first_base, HEAD_DIM, HEAD_DIM, packed)
+    return ids, bases
+
+
+@pl.jit.inline(auto_scope=False)
+def _prime_kv(
+    q: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, rope_positions: pl.Tensor,
+    kv: pl.Tensor, indices: pl.Tensor, extra: pl.Tensor, ci: pl.Tensor, token: pl.Scalar[pl.INDEX],
+    lane: pl.Scalar[pl.INDEX], keys: pl.Scalar[pl.INDEX], packed: pl.constexpr,
+):
+    """Load indices and query together and publish the query and first KV panel."""
+    rows, cosine, sine, query = _load_query(q, cos, sin, rope_positions, indices, ci, token, lane, keys, packed)
+    ids, bases = _publish_query(rows, cosine, sine, query, kv, indices, extra, lane, keys, packed)
     return ids, bases, cosine, sine
 
 
@@ -987,11 +1020,12 @@ def _mla_vector(
                         pending = _gather_rows(extra, ids, k + 2 * KEY_TILE, lane, next_base,
                                                COMPRESSED_CACHE_BYTES, COMPRESSED_CACHE_BYTES, packed)
                 else:
+                    # NZ now owns the data for the push. Refill the consumed BF16 slot first.
                     nz = _pack_nz(pl.tile.reshape(pending_bf, [LANE_WIDTH]))
-                    pl.system.tpush_to_aic(nz, split=1, id=1)
                     if k + 2 * KEY_TILE < count:
                         next_base = pl.tile.read(bases, [k // KEY_TILE + 2])
                         pending_bf = _gather_rows(kv, ids, k + 2 * KEY_TILE, lane, next_base, HEAD_DIM, HEAD_DIM, packed)
+                    pl.system.tpush_to_aic(nz, split=1, id=1)
             qk = pl.system.tpop_from_aic(shape=[HEAD_TILE, KEY_TILE], dtype=pl.FP32, split=1, id=3)
             prob = _online_softmax(qk, ids, k, state)
             pl.system.tfree_to_aic(qk, id=3)
@@ -1010,12 +1044,24 @@ def _mla_vector(
                 pl.system.set_intra_block(RESCALE_EVENT, pipe=pl.PipeType.S)
         # Overlap the next query with the tail PV. Its flags are written only after
         # the current output is consumed, even when the last panel forces a flush.
-        state = _normalize(state, sinks)
-        if token + step < last:
-            if packed:
-                ids, bases, next_cosine, next_sine = _prime_kv(q, cos, sin, rope_positions, kv, indices, extra, ci, token + step, lane, keys, packed)
+        if packed:
+            state = _normalize(state, sinks)
+            if token + step < last:
+                ids, bases, next_cosine, next_sine = _prime_kv(
+                    q, cos, sin, rope_positions, kv, indices, extra, ci, token + step, lane, keys, packed,
+                )
+        else:
+            if token + step < last:
+                # Normalize the current query while MTE2 reads the next one.
+                rows, next_cosine, next_sine, next_query = _load_query(
+                    q, cos, sin, rope_positions, indices, ci, token + step, lane, keys, packed,
+                )
+                state = _normalize(state, sinks)
+                ids, bases = _publish_query(
+                    rows, next_cosine, next_sine, next_query, kv, indices, extra, lane, keys, packed,
+                )
             else:
-                ids, bases, next_cosine, next_sine = _prime_kv(q, cos, sin, rope_positions, kv, indices, extra, ci, token + step, lane, keys, packed)
+                state = _normalize(state, sinks)
         if count > KEY_TILE:
             tail_reset = _consume_flush(acc, state, flags, worker, count // KEY_TILE - 1, flushed, trigger, 1 - lane, 2 * HEAD_TILE)
             flushed = flushed + tail_reset
