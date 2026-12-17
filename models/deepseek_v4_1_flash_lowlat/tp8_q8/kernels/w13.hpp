@@ -449,6 +449,22 @@ __aicore__ inline void activate(int job, int jobs, int id, bytes y, bytes sy, in
     if (job + 1 < jobs)
         signal<PIPE_MTE3, PIPE_V>(4);
 }
+#ifdef W2_SEED_PAIR
+// The last W13 activation uses Pair, Hidden and Data above both
+// expansion buffers. Reclaim buffer zero as two independent W2 tiles
+// during the final W13 FIX. Each W2 lane owns 45 live fractals.
+__aicore__ inline void seed_down() {
+    constexpr int Stride = 320 * 160, Piece = 288 * 160 / 2;
+    static_assert(Expand == 6 * 16384 && Stride <= Chunk / 2);
+    static_assert(Depth == 3 && PerJob == 5);
+    // Wait for both packed reads and the last W13 copy from buffer zero.
+    take<PIPE_MTE2, PIPE_V>(7);
+    take<PIPE_MTE3, PIPE_V>(7);
+#pragma unroll
+    for (int k = 0; k < 2; ++k)
+        unpack<Piece>((row)(uint64_t)(Raw + k * 16384), (row)Table, (row)(uint64_t)(Expand + k * Stride / 2));
+}
+#endif
 template <bool routed = false>
 __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_id, int lane, int jobs,
                                index_list route = nullptr, index_list ready = nullptr, int used = 0,
@@ -538,6 +554,10 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
                         to_ub(Raw + slot * 16384, next_weight + offset, bytes_per_lane, ROUTED_READ_HINT);
                     }
                 }
+#ifdef W2_SEED_PAIR
+                if (!ring && used >= 2)
+                    signal<PIPE_MTE2, PIPE_V>(7);
+#endif
             }
 #endif
             order<PIPE_V, PIPE_MTE3>(buf);
@@ -552,6 +572,10 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
             set_intra_block(PIPE_MTE3, ring);
             if (k + 2 < tiles)
                 signal<PIPE_MTE3, PIPE_V>(buf);
+#ifdef W2_SEED_PAIR
+            else if (!buf && used >= 2)
+                signal<PIPE_MTE3, PIPE_V>(7);
+#endif
             if (launches && k % PerJob == 5 / Group && k >= PerJob) {
                 int job = k / PerJob - 1;
                 activate(job, jobs, work(block_id, job, used), y, sy, used, lane);
@@ -562,6 +586,10 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
             }
         }
     }
+#ifdef W2_SEED_PAIR
+    if (used >= 2)
+        seed_down();
+#endif
     if (launches) {
         activate(jobs - 1, jobs, work(block_id, jobs - 1, used), y, sy, used, lane);
     }

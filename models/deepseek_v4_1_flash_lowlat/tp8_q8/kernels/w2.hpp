@@ -260,6 +260,10 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
     // lanes can issue exactly 45 instead of 50 packed fractal reads.
     constexpr int Piece = 288 * N / 2;
     constexpr int Blank = Table + 256;
+#ifdef W2_SEED_PAIR
+    static_assert(Depth == 6 && Expand == up::Expand && L1B == 0 && RawPitch == 16384);
+    const bool seeded = slots >= 2 && col < 4 * slots + (slots + 1) / 2;
+#endif
     static_assert(Blank + 32 * N <= 240 * 1024);
     if (lane == 1 && slots > 0) {
         __VEC_SCOPE__ {
@@ -320,7 +324,10 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
                 take<PIPE_MTE2, PIPE_V>(ring);
                 if (k >= 2)
                     take<PIPE_MTE3, PIPE_V>(half);
-                unpack<Piece>((row)DOWN_RAW(ring), (row)Table, (row)dest);
+#ifdef W2_SEED_PAIR
+                if (!seeded || k >= 2)
+#endif
+                    unpack<Piece>((row)DOWN_RAW(ring), (row)Table, (row)dest);
                 if (k + Depth < slots)
                     signal<PIPE_V, PIPE_MTE2>(ring);
                 order<PIPE_V, PIPE_MTE3>();

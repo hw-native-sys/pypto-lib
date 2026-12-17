@@ -44,6 +44,8 @@ The first token selects six distinct target experts or three draft experts. Its 
 
 During routed W13, the Cube keeps the first 2,048 activation channels in L0A and rotates the remaining packets through the other half. It loads the next expert's MX scales while the current projection runs. After the final job has copied channels 3,072 through 4,095 to L0A, the shared W2 input and weights can occupy the first 64 KiB of the old L1 activation. The shared projection starts while the Vector lanes finish the last activation. Both lanes acknowledge completion before the shared result is published.
 
+Each Vector lane that handled a W13 job expands the first two routed W2 weight tiles in the former W13 buffer. It waits for both packed reads and the last transfer out of that buffer. The Cube still consumes each W2 input only after the corresponding activation is ready. Groups with no W13 job expand all their W2 tiles in the regular loop.
+
 The target and draft heads move FP32 projection results from L0C into UB. Vector lanes round to BF16 before comparing target logits or adding the recurrent draft scores. Ties select the smallest global vocabulary ID. The draft head performs all seven dependent Markov iterations and publishes the proposal distributions.
 
 The native runner waits briefly for HBM from previous jobs to become available. All eight ranks reserve their tensors before any rank uploads its weights. The runner binds the rank-local tensors and peer window addresses once. The host adapter keeps intermediate allocations live across the recorded steps. The static calendar checks the block count and lane mask of each task before using its timing hints.

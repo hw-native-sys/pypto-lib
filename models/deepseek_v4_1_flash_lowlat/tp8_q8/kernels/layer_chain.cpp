@@ -40,6 +40,7 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define W2_SEED_PAIR
 #define AO_DENOM_AHEAD
 #define AO_PV_LEAD
 #define AO_EAGER_A
