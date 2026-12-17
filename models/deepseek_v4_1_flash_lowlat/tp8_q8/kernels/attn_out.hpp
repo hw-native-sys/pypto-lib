@@ -122,9 +122,16 @@ __aicore__ inline void stripe(args_t args, int id) {
 // The PV producers retain the same five prefix corrections in GM.
 namespace fast::fold {
 #ifdef __DAV_VEC__
+#ifdef AO_DENOM_AHEAD
+constexpr int Broadcast = Stats + 5 * 256;
+static_assert(Broadcast + 5 * 256 <= Sink);
+__aicore__ inline void head_coefficients(__ubuf__ float *state, __ubuf__ float *bias, __ubuf__ float *factors,
+                                         int h) {
+#else
 __aicore__ inline void head_sum(__ubuf__ float *terms, __ubuf__ float *state, __ubuf__ float *bias,
                                 __ubuf__ uint32_t *cos, __ubuf__ uint32_t *sin, row out,
                                 __ubuf__ uint16_t *codes, int h) {
+#endif
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
         vector_f32 mass, old, coef[4], peak, sink, cap, w, extra;
@@ -147,6 +154,36 @@ __aicore__ inline void head_sum(__ubuf__ float *terms, __ubuf__ float *state, __
         vmul(mass, mass, w, p, MODE_ZEROING);
         vadd(mass, mass, extra, p, MODE_ZEROING);
         vdiv(w, w, mass, p, MODE_ZEROING);
+#ifdef AO_DENOM_AHEAD
+#pragma unroll
+        for (uint16_t j = 0; j < 4; ++j)
+            vsts(coef[j], factors, j * 64, NORM_B32, p);
+        vsts(w, factors, 4 * 64, NORM_B32, p);
+    }
+}
+
+// The five online masses and corrections are public before the
+// final PV FIX. Advance the denominator without reading any numerator.
+__aicore__ inline void before_head(args_t args, int token, int h) {
+    auto src = arg<float>(args, 13) + token * 5 * Pitch;
+    copy_gm_to_ubuf_align_v2((row)Stats, (bytes)(src + 4096), 0, 5, 192, 0, 0, false, 0, Pitch * 4, 256);
+    order<PIPE_MTE2, PIPE_V>();
+    head_coefficients((__ubuf__ float *)Stats, (__ubuf__ float *)Sink, (__ubuf__ float *)Broadcast, h);
+    // The numerator DMA is followed by an MTE2-to-V wait. Chain
+    // coefficient storage through it before using the broadcast data.
+    order<PIPE_V, PIPE_MTE2>(4);
+}
+
+__aicore__ inline void head_sum(__ubuf__ float *terms, __ubuf__ float *factors, __ubuf__ uint32_t *cos,
+                                __ubuf__ uint32_t *sin, row out, __ubuf__ uint16_t *codes) {
+    __VEC_SCOPE__ {
+        auto p = pset_b32(PAT_ALL);
+        vector_f32 coef[4], w;
+#pragma unroll
+        for (uint16_t j = 0; j < 4; ++j)
+            vlds(coef[j], factors, j * 64, NORM);
+        vlds(w, factors, 4 * 64, NORM);
+#endif
         vector_s32 row_ids, packed_rows;
         vci(row_ids, 0, INC_ORDER);
         vbr(packed_rows, 0);
@@ -192,6 +229,11 @@ __aicore__ inline void head_sum(__ubuf__ float *terms, __ubuf__ float *state, __
 __aicore__ inline void head(args_t args, int token, int h) {
     auto src = arg<float>(args, 13) + token * 5 * Pitch;
     copy_gm_to_ubuf_align_v2((row)0, (bytes)(src + h * 512), 0, 5, 2048, 0, 0, false, 0, Pitch * 4, 2048);
+#ifdef AO_DENOM_AHEAD
+    order<PIPE_MTE2, PIPE_V>();
+    head_sum((__ubuf__ float *)0, (__ubuf__ float *)Broadcast, (__ubuf__ uint32_t *)Cos,
+             (__ubuf__ uint32_t *)Sin, (row)Data, (__ubuf__ uint16_t *)Scale);
+#else
     copy_gm_to_ubuf_align_v2((row)Stats, (bytes)(src + 4096), 0, 5, 192, 0, 0, false, 0, Pitch * 4, 256);
     to_ub(Sink, (bytes)arg<float>(args, 5), 32);
     to_ub(Cos, (bytes)(arg<float>(args, 6) + token * 32), 128);
@@ -199,6 +241,7 @@ __aicore__ inline void head(args_t args, int token, int h) {
     order<PIPE_MTE2, PIPE_V>();
     head_sum((__ubuf__ float *)0, (__ubuf__ float *)Stats, (__ubuf__ float *)Sink, (__ubuf__ uint32_t *)Cos,
              (__ubuf__ uint32_t *)Sin, (row)Data, (__ubuf__ uint16_t *)Scale, h);
+#endif
     order<PIPE_V, PIPE_MTE3>();
     const int id = token * 8 + h;
     to_gm(arg(args, 14) + id * 512, Data, 1, 512, 512);
@@ -507,8 +550,6 @@ template <int T> __aicore__ inline void pv() {
     constexpr int operand = 16384 + T * 4096;
     auto a = (__ca__ bfloat16_t *)operand;
     auto c = (__cc__ float *)dst;
-    recv2<PIPE_MTE1>(6 + T);
-    load_cbuf_to_ca((__ca__ uint16_t *)a, (__cbuf__ uint16_t *)(W + T * 4096), 0, 0, 1, 8, 1, 1, false);
 #ifdef AO_PV128
     // Each half of L0B can hold 128 keys x 128 independent columns.
     // Keep K=N=128 and the arithmetic of every output unchanged.
@@ -516,12 +557,34 @@ template <int T> __aicore__ inline void pv() {
 #else
     constexpr int Columns = 64;
 #endif
+#ifdef AO_PV_LEAD
+    // Reading the resident values is independent of the ordered
+    // softmax. The final QK, or the preceding PV, releases both banks.
+    static_assert(Columns == 128 && T <= 1);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        take<PIPE_M, PIPE_MTE1>(i);
+        load_cbuf_to_cb((__cb__ uint16_t *)(uint64_t)(i * N * Columns * 2), (__cbuf__ uint16_t *)(uint64_t)k,
+                        0, i * (Columns / 16), 8, Columns / 16, 8, Columns / 16, true);
+    }
+#endif
+    recv2<PIPE_MTE1>(6 + T);
+    load_cbuf_to_ca((__ca__ uint16_t *)a, (__cbuf__ uint16_t *)(W + T * 4096), 0, 0, 1, 8, 1, 1, false);
+#ifdef AO_PV_LEAD
+#pragma unroll
+#endif
     for (int i = 0; i < D / Columns; ++i) {
         int p = i & 1;
         auto b = (__cb__ bfloat16_t *)(uint64_t)(p * N * Columns * 2);
-        take<PIPE_M, PIPE_MTE1>(p);
-        load_cbuf_to_cb((__cb__ uint16_t *)b, (__cbuf__ uint16_t *)(uint64_t)k, 0, i * (Columns / 16), 8,
-                        Columns / 16, 8, Columns / 16, true);
+#ifdef AO_PV_LEAD
+        if (i >= 2) {
+#endif
+            take<PIPE_M, PIPE_MTE1>(p);
+            load_cbuf_to_cb((__cb__ uint16_t *)b, (__cbuf__ uint16_t *)(uint64_t)k, 0, i * (Columns / 16), 8,
+                            Columns / 16, 8, Columns / 16, true);
+#ifdef AO_PV_LEAD
+        }
+#endif
         order<PIPE_MTE1, PIPE_M>(p);
         mad(c + i * 16 * Columns, a, b, 16, N, Columns, 0, false, false, true);
         if (T != 4 || i + 2 < D / Columns)
@@ -743,6 +806,17 @@ template <bool Window> __aicore__ inline void cube_job(args_t args, int token, i
     auto packet = (bytes)(arg<uint16_t>(args, 2) + (token * 4 + k - 1) * 65536);
     read_packet<1>(packet);
 #endif
+#if defined(AO_EAGER_A)
+    if constexpr (!Window) {
+        constexpr int Sw = 4096 * 16 + 4096 / 2, Weight = Sw + 4096 * 64 / 32;
+        static_assert(Weight + 4096 * 64 <= Q);
+        if (k <= 2) {
+            int col = token * 2 + (k - 1);
+            to_l1(Sw, arg(args, 9) + col * (4096 * 64 / 32), 4096 * 64 / 32);
+            to_l1(Weight, arg(args, 8) + col * 4096 * 64, 4096 * 64, 6);
+        }
+    }
+#endif
 #ifdef AO_OVERLAP_B
     dense::cache_b(arg(args, 10), arg(args, 11), token * 4 + k - 1);
 #endif
@@ -904,6 +978,19 @@ __aicore__ inline void lane_job(args_t args, int token, int k, int lane) {
     copy_ubuf_to_cbuf((block)(uint64_t)(W + 4096 + lane * 128), (row)(P + 1280), 0, 8, 4, 1, 12);
     set_intra_block(PIPE_MTE3, 7);
     store_stat<1>(y + k * Pitch, lane);
+#ifdef AO_DENOM_AHEAD
+    // No PV results enter the denominator. Its five input records
+    // have their own release before the two pending FIX notifications.
+    ffts_cross_core_sync(PIPE_MTE3, (8u << 8) | 1u);
+#endif
+#ifdef AO_TRIG_AHEAD
+    // The 34 KiB raw window has already been decoded by Q_B. Preload
+    // the sink and the inverse rotation while both PV results arrive.
+    static_assert(fold::Sin + 128 < Ids && PeakSlot == 12);
+    to_ub(fold::Sink, (bytes)arg<float>(args, 5), 32);
+    to_ub(fold::Cos, (bytes)(arg<float>(args, 6) + token * 32), 128);
+    to_ub(fold::Sin, (bytes)(arg<float>(args, 7) + token * 32), 128);
+#endif
     if constexpr (Window) {
         wait_intra_block(PIPE_MTE3, 11);
         to_gm((bytes)(y + lane * 2048), Value, 1, 8192, 8192);
@@ -920,16 +1007,43 @@ namespace fast::ao {
 constexpr int K = 4096, N = 64, Step = 512;
 constexpr int X = 0, Sx = K * 16, Sw = Sx + K / 2, Weight = Sw + K * N / 32;
 static_assert(Weight + K * N <= dense::StageB);
+#ifdef AO_STAGE_A
+__aicore__ inline void stage_weight(int i) {
+    const int b = (i & 1) * Step * N;
+    load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)Weight, i * (Step / 16), 0, Step / 16,
+                    N / 32, K / 16, N / 16, true);
+    load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)Sw, 0, i * (Step / 64), N / 16, Step / 64, K / 64, Step / 64);
+}
+#endif
 __aicore__ inline void begin(args_t args, int tile) {
+#ifdef AO_STAGE_A
+    // The QK and PV instructions have retired. The mixed blocks that
+    // read WO_A into L1 during attention can fill both L0B banks now,
+    // while the AIVs are reducing and requantizing the five PV strips.
+    if ((tile & 3) < 2) {
+        stage_weight(0);
+        stage_weight(1);
+    }
+#endif
+#if !defined(AO_EAGER_A) && !defined(AO_SHARD)
     if (tile < 16) {
         to_l1(Sw, arg(args, 9) + tile * (K * N / 32), K * N / 32);
         to_l1(Weight, arg(args, 8) + tile * K * N, K * N, 6);
     }
+#endif
 #ifndef AO_OVERLAP_B
-    dense::cache_b(arg(args, 10), arg(args, 11), tile);
+#ifdef AO_DEFER_B
+    if ((tile & 3) >= 2)
+#endif
+        dense::cache_b(arg(args, 10), arg(args, 11), tile);
 #endif
 }
-__aicore__ inline void first(args_t args) {
+__aicore__ inline void first(args_t args
+#ifdef AO_DEFER_B
+                             ,
+                             int tile
+#endif
+) {
     SetLoop3Para();
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
 #ifdef SWA_STAGE
@@ -953,6 +1067,14 @@ __aicore__ inline void first(args_t args) {
 #endif
 #endif
     order<PIPE_MTE2, PIPE_MTE1>();
+#ifdef AO_DEFER_B
+    // B and its scales have disjoint L1 storage. The WO_A activation
+    // above must not wait for the WO_B weights. project_b closes MTE2.
+    dense::cache_b(arg(args, 10), arg(args, 11), tile);
+#endif
+#ifdef AO_STAGE_A
+#pragma unroll
+#endif
     for (int i = 0; i < K / Step; i++) {
         int p = i & 1;
 #ifdef AO_QK_PAIR
@@ -967,10 +1089,15 @@ __aicore__ inline void first(args_t args) {
             take<PIPE_M, PIPE_MTE1>(p);
         a_panel<Step>(a, X + i * Step * 16, Sx + i * Step / 2);
 #endif
+#ifdef AO_STAGE_A
+        if (i >= 2)
+            stage_weight(i);
+#else
         load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)Weight, i * (Step / 16), 0,
                         Step / 16, N / 32, K / 16, N / 16, true);
         load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)Sw, 0, i * (Step / 64), N / 16, Step / 64, K / 64,
                            Step / 64);
+#endif
         order<PIPE_MTE1, PIPE_M>(p);
         dot<Step, N>(0, a, b, !i);
         if (i + 2 < K / Step)
@@ -987,7 +1114,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     using namespace fast;
     auto old = get_ctrl();
     int tile = get_block_idx(args), token = tile / 4, k = tile % 4 + 1;
+#ifdef AO_EAGER_A
+    int col = k <= 2 ? token * 2 + k - 1 : 16;
+#else
     int col = tile;
+#endif
 #ifdef __DAV_CUBE__
     set_ctrl(sbitset0(old, 51));
     if (k == 4)
@@ -1003,8 +1134,13 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
 #ifdef STACK_DETAIL_CLOCKS
     inner_clock<5, 3>(args, tile);
 #endif
+#if defined(AO_DEFER_B)
+    if (col < 16)
+        ao::first(args, tile);
+#else
     if (col < 16)
         ao::first(args);
+#endif
 #ifdef STACK_DETAIL_CLOCKS
     inner_clock<5, 4>(args, tile);
 #endif
@@ -1027,9 +1163,18 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         prefix::lane_job<true, 12>(args, token, k, lane);
     else
         prefix::lane_job<false, 12>(args, token, k, lane);
+#ifdef AO_DENOM_AHEAD
+    ffts_cross_core_sync(PIPE_MTE3, (10u << 8) | 1u);
+    wait_flag_dev(PIPE_S, 8);
+    order<PIPE_S, PIPE_MTE2>(3);
+    fold::before_head(args, token, lane * 4 + tile % 4);
+    wait_flag_dev(PIPE_S, 10);
+    order<PIPE_S, PIPE_MTE2>(3);
+#else
     pipe_barrier(PIPE_ALL);
     ffts_cross_core_sync(PIPE_MTE3, (10u << 8) | 1u);
     wait_flag_dev(PIPE_S, 10);
+#endif
 #ifdef AO_HEAD_FOLD
     fold::head(args, token, lane * 4 + tile % 4);
 #else

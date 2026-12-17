@@ -34,6 +34,8 @@ The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the ne
 
 At all eight index refreshes, the following launch starts by gathering the selected keys while the Cubes project Q_B. Attention and both output projections run in that same launch. For WO_B and W2 inside a layer chain, each rank publishes an epoch after its local contributions have retired. Readers fetch those contributions and accumulate them in rank order.
 
+For each target token on layers 2 through 39, two of the four Cube blocks load WO_A weights during attention. The other two load WO_B first. Each block can read the first two value tiles before the softmax probabilities arrive. The Vector lanes publish the five sets of softmax statistics before the last attention products finish. They fold the denominator with the sink during that wait and combine the numerators in their original order once the products arrive.
+
 The target and draft read the input embedding locally. At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They reset five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
 
 The first token selects six distinct target experts or three draft experts. Its choices keep their positions during token-ordered compaction. The first 27 target groups or nine draft groups can therefore start W13 during the scan. Each group loads the associated MX scales, expands two weight packets and runs the first eight K256 matrix multiplies. The remaining work uses the final compact list. The order of expert accumulation stays unchanged.

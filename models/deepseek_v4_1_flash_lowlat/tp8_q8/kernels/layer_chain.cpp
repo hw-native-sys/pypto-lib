@@ -40,6 +40,13 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define AO_DENOM_AHEAD
+#define AO_PV_LEAD
+#define AO_EAGER_A
+#define AO_QK_PAIR
+#define AO_DEFER_B
+#define AO_TRIG_AHEAD
+#define AO_STAGE_A
 #define W2_STAGE_SHARED
 #define STACK_OPEN_SHARED
 #define W13_BEGIN_K 2
