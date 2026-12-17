@@ -69,7 +69,8 @@ SUM_LANES = 8
 MAX_TRIM_JOBS = 64
 SCAN_ROWS = 32
 FLAG_OFFSET = HEAD_TILE * (3 + SUM_LANES)
-STATE_SIZE = FLAG_OFFSET + HEAD_TILE
+PREV_ALPHA = FLAG_OFFSET + HEAD_TILE
+STATE_SIZE = PREV_ALPHA + HEAD_TILE
 # TPipe occupies events 0..9 and their second-lane counterparts.
 RESCALE_EVENT = 12
 PANEL_COUNT = (WINDOW_KEYS + INDEX_TOPK) // KEY_TILE
@@ -572,7 +573,8 @@ def _unpack_fp4_panel(
     sfbytes = pl.tile.create([HEAD_TILE * 32], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
     sf8 = pl.tile.reinterpret_view(pl.tile.reinterpret_view(sfbytes, pl.INT8), pl.FP8E4M3FN)
     sfwords = pl.tile.create([HEAD_TILE * 32], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
-    with pl.reg_scope():
+    # Disjoint rows need only the explicit barriers between the three passes.
+    with pl.reg_scope(auto_sync=False):
         mask = pl.reg.full_mask(lanes=128)
         for chunk in pl.hardware_loop(HEAD_TILE // 8):
             raw_codes = pl.reg.load(flat, chunk * 8 * COMPRESSED_CACHE_BYTES + 256, lanes=256, block_stride=9)
@@ -621,7 +623,7 @@ def _online_softmax(
     start: pl.Scalar[pl.INDEX],
     state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
 ):
-    """Keep raw QK maxima, the PV reference, the PV correction and eight partial sums per head."""
+    """Keep raw QK maxima, the PV reference, two corrections and eight partial sums per head."""
     probabilities: pl.Tile[
         [HEAD_TILE, KEY_TILE], pl.BF16, pl.Mem.Vec,
         pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
@@ -634,6 +636,8 @@ def _online_softmax(
         heads = pl.reg.full_mask(lanes=HEAD_TILE)
         floor = pl.reg.broadcast(FP32_LOWEST, lanes=KEY_TILE, dtype=pl.FP32)
         live = pl.reg.compares(pl.reg.load(ids, start, lanes=KEY_TILE), 0, cols, predicate="ge")
+        # The previous panel may still require a PV correction after this softmax.
+        old_alpha = pl.reg.load(state, 2 * HEAD_TILE, lanes=HEAD_TILE)
         prev_max = pl.reg.load(state, 0, lanes=HEAD_TILE)
         prev_ref = pl.reg.load(state, HEAD_TILE, lanes=HEAD_TILE)
         # Stage the maxima in the first 32 words of the pair-sum buffer.
@@ -660,6 +664,7 @@ def _online_softmax(
         # Scale once per head, preserving the original FP32 multiplication order.
         scaled = pl.reg.muls(reference, SOFTMAX_SCALE, heads)
         _scaled = pl.reg.store(pair_sums, HEAD_TILE * PAIR_SUM_STRIDE, scaled)
+        _previous = pl.reg.store(state, PREV_ALPHA, old_alpha)
         _alpha = pl.reg.store(state, 2 * HEAD_TILE, alpha)
         one = pl.reg.broadcast(1, lanes=HEAD_TILE, dtype=pl.INT32)
         zero = pl.reg.broadcast(0, lanes=HEAD_TILE, dtype=pl.INT32)
@@ -713,13 +718,14 @@ def _online_softmax(
 def _accumulate_pv(
     acc: pl.Tile[[LANE_WIDTH], pl.FP32, pl.Mem.Vec],
     state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
+    alpha_base: pl.constexpr,
 ):
     pv = pl.system.tpop_from_aic(shape=[HEAD_TILE, HEAD_DIM], dtype=pl.FP32, split=1, id=4)
     partial = pl.tile.reshape(pv, [LANE_WIDTH])
     with pl.reg_scope(auto_sync=False):
         mask = pl.reg.full_mask(lanes=64)
         for head in pl.hardware_loop(HEAD_TILE):
-            alpha = pl.reg.load(state, 2 * HEAD_TILE + head, lanes=1)
+            alpha = pl.reg.load(state, alpha_base + head, lanes=1)
             factor = pl.reg.broadcast(alpha, lanes=64, dtype=pl.FP32)
             for col in pl.hardware_loop(HEAD_DIM // 64):
                 offset = head * HEAD_DIM + col * 64
@@ -737,6 +743,7 @@ def _consume_flush(
     state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
     flags: pl.Tensor, worker: pl.Scalar[pl.INDEX], block: pl.Scalar[pl.INDEX],
     flushed: pl.Scalar[pl.INT32], own_flag: pl.Scalar[pl.INT32], peer: pl.Scalar[pl.INDEX],
+    alpha_base: pl.constexpr,
 ):
     pl.system.wait_intra_block(RESCALE_EVENT, pipe=pl.PipeType.S)
     reset = own_flag + pl.tensor.read(flags, [worker, block * 2 + peer], cache=pl.CachePolicy.DCACHE_BYPASS)
@@ -746,7 +753,7 @@ def _consume_flush(
                 zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
                 for chunk in pl.hardware_loop(LANE_WIDTH // 64):
                     _init = pl.reg.store(acc, chunk * 64, zero)
-        _accumulate_pv(acc, state)
+        _accumulate_pv(acc, state, alpha_base)
     return reset
 
 
@@ -853,10 +860,11 @@ def _finish_mla(
 
 @pl.jit.inline(auto_scope=False)
 def _prime_kv(
+    q: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, rope_positions: pl.Tensor,
     kv: pl.Tensor, indices: pl.Tensor, extra: pl.Tensor, ci: pl.Tensor, token: pl.Scalar[pl.INDEX],
     lane: pl.Scalar[pl.INDEX], keys: pl.Scalar[pl.INDEX], packed: pl.constexpr,
 ):
-    """Keep sorted indices for the next query and publish its first KV panel."""
+    """Load indices and query together and publish the query and first KV panel."""
     window = pl.tensor.dim(indices, 1)
     rows = pl.tile.create([1, INDEX_TOPK + WINDOW_KEYS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
     rows = pl.tile.gather_row(rows, indices, [0, 0], [token, 0], [1, INDEX_TOPK + WINDOW_KEYS],
@@ -865,23 +873,6 @@ def _prime_kv(
         if keys > window:
             rows = pl.tile.gather_row(rows, ci, [0, WINDOW_KEYS], [token, 0], [1, INDEX_TOPK],
                                       valid_shape=[1, keys - window])
-    ids = pl.tile.reshape(rows, [INDEX_TOPK + WINDOW_KEYS])
-    bases = pl.tile.create([BASE_WORDS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-    ids, bases = _sort_indices(ids, bases, 0, window, pl.tensor.dim(kv, 0), lane)
-    if packed:
-        if keys > window:
-            ids, bases = _sort_indices(ids, bases, window, keys - window, pl.tensor.dim(extra, 0), lane)
-    first_base = pl.tile.read(bases, [0])
-    if packed:
-        _gather_panel(kv, ids, 0, lane, first_base, CACHE_ROW_TILE, WINDOW_CACHE_BYTES, packed)
-    else:
-        _gather_panel(kv, ids, 0, lane, first_base, HEAD_DIM, HEAD_DIM, packed)
-    return ids, bases
-
-
-@pl.jit.inline(auto_scope=False)
-def _push_query(q: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, rope_positions: pl.Tensor,
-                token: pl.Scalar[pl.INDEX], lane: pl.Scalar[pl.INDEX], packed: pl.constexpr):
     position = pl.tensor.read(rope_positions, [token], cache=pl.CachePolicy.DCACHE_BYPASS)
     row = pl.cast(pl.max(position, 0), pl.INDEX)
     if packed:
@@ -895,8 +886,21 @@ def _push_query(q: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor, rope_positions: pl
     sine = pl.tile.reshape(s, [32])
     query = pl.load(q, [token, lane * LANE_WIDTH], [1, LANE_WIDTH],
                     target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+    ids = pl.tile.reshape(rows, [INDEX_TOPK + WINDOW_KEYS])
+    bases = pl.tile.create([BASE_WORDS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+    ids, bases = _sort_indices(ids, bases, 0, window, pl.tensor.dim(kv, 0), lane)
+    if packed:
+        if keys > window:
+            ids, bases = _sort_indices(ids, bases, window, keys - window, pl.tensor.dim(extra, 0), lane)
+    # Queue query rotation before the scalar wait for the first KV base.
     rotated_q = _rotate_tail(pl.tile.reshape(query, [LANE_WIDTH]), pl.BF16, cosine, sine, False)
     pl.system.tpush_to_aic(_pack_nz(rotated_q), split=1, id=0)
+    first_base = pl.tile.read(bases, [0])
+    if packed:
+        _gather_panel(kv, ids, 0, lane, first_base, CACHE_ROW_TILE, WINDOW_CACHE_BYTES, packed)
+    else:
+        _gather_panel(kv, ids, 0, lane, first_base, HEAD_DIM, HEAD_DIM, packed)
+    return ids, bases, cosine, sine
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -939,29 +943,23 @@ def _mla_vector(
     window_keys = pl.tensor.dim(indices, 1)
     ids = pl.tile.create([INDEX_TOPK + WINDOW_KEYS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
     bases = pl.tile.create([BASE_WORDS], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-    # Two query slots allow rotation and publication before the previous PV is ready.
+    next_cosine = pl.tile.create([32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    next_sine = pl.tile.create([32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     if first < last:
-        _push_query(q, cos, sin, rope_positions, first, lane, packed)
-        ids, bases = _prime_kv(kv, indices, extra, ci, first, lane, keys, packed)
+        ids, bases, next_cosine, next_sine = _prime_kv(
+            q, cos, sin, rope_positions, kv, indices, extra, ci, first, lane, keys, packed,
+        )
     for token in pl.range(first, last, step):
         count = _key_count(bounds, token, keys, packed)
-        position = pl.tensor.read(rope_positions, [token], cache=pl.CachePolicy.DCACHE_BYPASS)
-        row = pl.cast(pl.max(position, 0), pl.INDEX)
-        if packed:
-            angles = pl.load(cos, [row, 0], [1, 64], target_memory=pl.Mem.Vec)
-            c = pl.tile.slice(angles, [1, 32], [0, 0])
-            s = pl.tile.slice(angles, [1, 32], [0, 32])
-        else:
-            c = pl.load(cos, [row, 0], [1, 32], target_memory=pl.Mem.Vec)
-            s = pl.load(sin, [row, 0], [1, 32], target_memory=pl.Mem.Vec)
-        cosine = pl.tile.reshape(c, [32])
-        sine = pl.tile.reshape(s, [32])
+        cosine = next_cosine
+        sine = next_sine
         state = pl.tile.create([STATE_SIZE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         acc = pl.tile.create([LANE_WIDTH], dtype=pl.FP32, target_memory=pl.Mem.Vec)
         with pl.reg_scope():
             floor = pl.reg.broadcast(FP32_LOWEST, lanes=64, dtype=pl.FP32)
             zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
             _max = pl.reg.store(state, 0, floor)
+            _initial = pl.reg.store(state, 2 * HEAD_TILE, zero)
             for group in pl.hardware_loop(HEAD_TILE * SUM_LANES // 64):
                 _denom = pl.reg.store(state, SUM_BASE + group * 64, zero)
 
@@ -974,7 +972,7 @@ def _mla_vector(
             pending_bf = _gather_rows(kv, ids, KEY_TILE, lane, second, HEAD_DIM, HEAD_DIM, packed)
         # KV[0] is already in L1. Pack KV[k+1] before softmax[k] and start
         # the next DMA into the released buffer. Both modes have two window panels.
-        # Consume the previous correction before softmax overwrites alpha.
+        # Save the previous alpha so the peer-flag wait can overlap the current softmax.
         for k in pl.range(0, count, KEY_TILE):
             if k + KEY_TILE < count:
                 if packed:
@@ -994,12 +992,12 @@ def _mla_vector(
                     if k + 2 * KEY_TILE < count:
                         next_base = pl.tile.read(bases, [k // KEY_TILE + 2])
                         pending_bf = _gather_rows(kv, ids, k + 2 * KEY_TILE, lane, next_base, HEAD_DIM, HEAD_DIM, packed)
-            if k > KEY_TILE:
-                reset = _consume_flush(acc, state, flags, worker, k // KEY_TILE - 1, flushed, trigger, 1 - lane)
-                flushed = flushed + reset
             qk = pl.system.tpop_from_aic(shape=[HEAD_TILE, KEY_TILE], dtype=pl.FP32, split=1, id=3)
             prob = _online_softmax(qk, ids, k, state)
             pl.system.tfree_to_aic(qk, id=3)
+            if k > KEY_TILE:
+                reset = _consume_flush(acc, state, flags, worker, k // KEY_TILE - 1, flushed, trigger, 1 - lane, PREV_ALPHA)
+                flushed = flushed + reset
             pl.system.tpush_to_aic(prob, split=1, id=2)
             if k > 0:
                 # A panel writes both nonzero triggers and the first zero after a flush.
@@ -1014,10 +1012,12 @@ def _mla_vector(
         # the current output is consumed, even when the last panel forces a flush.
         state = _normalize(state, sinks)
         if token + step < last:
-            _push_query(q, cos, sin, rope_positions, token + step, lane, packed)
-            ids, bases = _prime_kv(kv, indices, extra, ci, token + step, lane, keys, packed)
+            if packed:
+                ids, bases, next_cosine, next_sine = _prime_kv(q, cos, sin, rope_positions, kv, indices, extra, ci, token + step, lane, keys, packed)
+            else:
+                ids, bases, next_cosine, next_sine = _prime_kv(q, cos, sin, rope_positions, kv, indices, extra, ci, token + step, lane, keys, packed)
         if count > KEY_TILE:
-            tail_reset = _consume_flush(acc, state, flags, worker, count // KEY_TILE - 1, flushed, trigger, 1 - lane)
+            tail_reset = _consume_flush(acc, state, flags, worker, count // KEY_TILE - 1, flushed, trigger, 1 - lane, 2 * HEAD_TILE)
             flushed = flushed + tail_reset
         clean_end = count
         if flushed > 0:
