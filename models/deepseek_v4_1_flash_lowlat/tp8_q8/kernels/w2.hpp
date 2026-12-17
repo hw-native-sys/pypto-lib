@@ -1,0 +1,388 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+#pragma once
+#include "core.hpp"
+#if defined(STACK_LOCAL_FOLD) && defined(__DAV_VEC__)
+namespace fast::mesh {
+__aicore__ inline void begin_fold(args_t a, int worker);
+}
+#endif
+
+namespace fast::down {
+constexpr int Rows = 8;
+constexpr int Per = Rows / 2;
+constexpr int Depth = DOWN_DEPTH;
+static_assert(Depth >= 3 && Depth <= 8);
+constexpr int SharedEvent = Depth == 8 ? 15 : 2 * Depth;
+constexpr int K = 320, N = 160, Width = 5120, Slots = 48;
+constexpr int B = K * N, A = 16 * K, Sb = B / 32, Sa = A / 32;
+constexpr int LoadSlots = Depth, SharedL1 = (Depth == 8   ? 455
+                                             : Depth == 7 ? 408
+                                             : Depth > 4  ? 352
+                                                          : 256) *
+                                            1024;
+constexpr int L1B = 0, L1A = B * Depth, L1Sb = L1A + LoadSlots * A, L1Sa = L1Sb + Depth * Sb;
+static_assert(L1Sa + LoadSlots * Sa <= SharedL1 && SharedL1 + B + A + Sb + Sa <= 512 * 1024);
+#ifdef PREFETCH_W2_AT_TAIL
+constexpr int RawPitch = 16384;
+static_assert(Depth == 6 && (288 * N / 4) <= RawPitch);
+#else
+constexpr int RawPitch = B / 4;
+#endif
+// In the standalone control keep the original CCEC expression for the
+// compressed offset. Folding the division into a constant changes scalar
+// register assignment in the generated AIV loop. The multi-layer images
+// use the fixed pitch used when they were first profiled.
+#if defined(STATIC_LAYER_FRAME) || defined(PREFETCH_W2_AT_TAIL) || defined(FFN_CLOCKS)
+#define DOWN_RAW(index) (Raw + (index) * RawPitch)
+#else
+static_assert(RawPitch * 4 == B);
+#define DOWN_RAW(index) (Raw + (index) * B / 4)
+#endif
+constexpr int Raw = 0, Expand = Raw + Depth * RawPitch, Result = Expand + 2 * B / 2;
+constexpr int Total = Result + Depth * 8 * N * 4, Rounded = Total + 8 * N * 4;
+constexpr int Factors = Rounded + 8 * N * 2, Table = Factors + Slots * 64;
+static_assert(Table + 256 <= 240 * 1024 && L1Sa + Depth * Sa <= 512 * 1024);
+
+#ifdef __DAV_CUBE__
+__aicore__ inline void read_shared(bytes x, bytes sx, bytes w, bytes sw, int col) {
+    constexpr int W = SharedL1, X = W + B, SW = X + A, SX = SW + Sb;
+    SetLoop3Para();
+    to_l1(W, w + col * B, B);
+    to_l1(SW, sw + col * Sb, Sb);
+    nd_to_l1<K>(X, x);
+    to_l1(SX, sx, Sa);
+}
+__aicore__ inline void shared(bytes x, bytes sx, bytes w, bytes sw, int col, int slots) {
+    // Independent L1 region lets the two vector lanes push expert 0 immediately.
+    constexpr int W = SharedL1, X = W + B, SW = X + A, SX = SW + Sb;
+    constexpr int C = Depth * 16 * N * 4;
+    read_shared(x, sx, w, sw, col);
+    order<PIPE_MTE2, PIPE_MTE1>(6);
+    a_panel<K>(0, X, SX);
+    b_panel<K, N, true>(0, W, SW);
+    order<PIPE_MTE1, PIPE_M>();
+    dot<K, N>(C, 0, 0);
+    if (slots > 0)
+        signal<PIPE_M, PIPE_MTE1>(0);
+    order<PIPE_M, PIPE_FIX>();
+    give_result<N, Rows>(Total, C);
+    send2<PIPE_FIX>(SharedEvent);
+}
+template <bool packed, bool routed = false>
+__aicore__ inline void project(bytes x, bytes sx, bytes w, bytes sw, int col, int slots,
+                               index_list ids = nullptr, index_list ready = nullptr) {
+    SetLoop3Para();
+#ifdef W2_ROW_INPUT
+    static_assert(Rows == 8 && K == 320);
+    set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
+#endif
+    for (int t = 0; t < slots + Depth - 1; ++t) {
+        if (t < slots) {
+            int ring = t % Depth;
+            if (t >= Depth)
+                take<PIPE_MTE1, PIPE_MTE2>(ring);
+            int expert = t;
+            if constexpr (routed)
+                expert = ids[t];
+            if constexpr (!packed)
+                to_l1(L1B + ring * B, w + (expert * 32 + col) * B, B, ROUTED_READ_HINT);
+            to_l1(L1Sb + ring * Sb, sw + (expert * 32 + col) * Sb, Sb);
+            if (slots >= 29 && t == 14)
+                wait_flag_dev(PIPE_S, 12);
+            if (slots >= 15 && slots < 29 && t == 7)
+                wait_flag_dev(PIPE_S, 12);
+#ifdef W2_ROW_INPUT
+            copy_gm_to_cbuf_multi_nd2nz((block)(uint64_t)(L1A + ring * A), x + t * A, 0, K, 0, Rows, K, 0,
+                                        false);
+#else
+            to_l1(L1A + ring * A, x + t * A, A);
+#endif
+            to_l1(L1Sa + ring * Sa, sx + t * Sa, Sa);
+            signal<PIPE_MTE2, PIPE_MTE1>(ring);
+        }
+        if (t >= Depth - 1) {
+            const int i = t - Depth + 1;
+            const int ring = i % Depth;
+            const int acc = ring * 16 * N * 4;
+            take<PIPE_MTE2, PIPE_MTE1>(ring);
+            // The entire 160 x 320 right matrix occupies 50 KiB in L0B.
+            // Two 80-column subpanels allow the next transfer during MAD.
+            static_assert(N == 160 && K == 320 && routed && packed);
+            constexpr int First = N / 2;
+            if (i == 0)
+                take<PIPE_M, PIPE_MTE1>(0);
+            int a = (i & 1) * A;
+            a_panel<K>(a, L1A + (i % LoadSlots) * A, L1Sa + (i % LoadSlots) * Sa);
+            recv2<PIPE_MTE1>(ring);
+            if (i >= Depth)
+                take<PIPE_FIX, PIPE_M>(ring);
+#pragma unroll
+            for (int p = 0; p < 2; p++) {
+                int b = p * First * K;
+                int width = p ? N - First : First;
+                if (i)
+                    take<PIPE_M, PIPE_MTE1>(p);
+                load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)(uint64_t)(L1B + ring * B),
+                                p * (First / 16), 0, width / 16, K / 32, N / 16, width / 16, false);
+                load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)(uint64_t)(L1Sb + ring * Sb + b / 32), 0, 0,
+                                   width / 16, K / 64, K / 64, K / 64);
+                if (p && i + Depth < slots) {
+                    signal<PIPE_MTE1, PIPE_MTE2>(ring);
+                    send2<PIPE_MTE1>(ring);
+                }
+                order<PIPE_MTE1, PIPE_M>(p);
+                if (p)
+                    dot<K, N - First>(acc + 16 * First * 4, a, b);
+                else
+                    dot<K, First>(acc, a, b);
+                if (i + 1 < slots)
+                    signal<PIPE_M, PIPE_MTE1>(p);
+            }
+            order<PIPE_M, PIPE_FIX>();
+            if (i >= Depth)
+                recv2<PIPE_FIX>(Depth + ring);
+            give_result<N, Rows>(Result + ring * 8 * N * 4, acc);
+            send2<PIPE_FIX>(Depth + ring);
+            if (i + Depth < slots)
+                signal<PIPE_FIX, PIPE_M>(ring);
+        }
+    }
+}
+#endif
+
+#ifdef __DAV_VEC__
+#ifdef PAIR_RETIRE
+// Route factors were included before activation quantization. Consume
+// two independent Cube outputs with a single accumulator load and store.
+// Keep the two FP32 additions in chronological order, including odd tails.
+template <bool Second> __aicore__ inline void sum_pair(__ubuf__ float *acc, __ubuf__ float *src) {
+    static_assert(Per == 4 && Per * N == 640 && (Depth == 4 || Depth == 6));
+    __VEC_SCOPE__ {
+        auto full = pset_b32(PAT_ALL);
+        for (uint16_t i = 0; i < 10; ++i) {
+            vector_f32 y, a, b;
+            vlds(y, acc, 64 * i, NORM);
+            vlds(a, src, 64 * i, NORM);
+            if constexpr (Second)
+                vlds(b, src + 8 * N, 64 * i, NORM);
+            vadd(y, y, a, full, MODE_ZEROING);
+            if constexpr (Second)
+                vadd(y, y, b, full, MODE_ZEROING);
+            vsts(y, acc, 64 * i, NORM_B32, full);
+        }
+    }
+}
+#endif
+__aicore__ inline void increment(__ubuf__ float *y, __ubuf__ float *z, __ubuf__ float *coeff, int init) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+#if defined(W2_ROW_INPUT) && defined(WEIGHT_HIDDEN)
+        // Coefficients were folded into the rounded hidden values.
+        // Across the four rows there are exactly ten full vectors.
+        static_assert(N * Per == 640);
+        for (uint16_t j = 0; j < 10; ++j) {
+            vector_f32 p, v;
+            vlds(p, z, j * 64, NORM);
+            if (!init) {
+                vlds(v, y, j * 64, NORM);
+                vadd(p, v, p, all, MODE_ZEROING);
+            }
+            vsts(p, y, j * 64, NORM_B32, all);
+        }
+#else
+        auto last = pset_b32(PAT_VL32);
+        for (uint16_t r = 0; r < Per; ++r) {
+#pragma unroll
+            for (uint16_t j = 0; j < 3; j++) {
+                auto mask = j == 2 ? last : all;
+                vector_f32 a, b, p;
+                int off = r * N + j * 64;
+                vlds(p, z, off, NORM);
+                if (!init) {
+                    vlds(b, y, off, NORM);
+                    vadd(p, b, p, mask, MODE_ZEROING);
+                }
+                vsts(p, y, off, NORM_B32, mask);
+            }
+        }
+#endif
+    }
+}
+__aicore__ inline void round16(__ubuf__ float *y, __ubuf__ bfloat16_t *dst) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        for (uint16_t i = 0; i < Per * N / 64; ++i) {
+            vector_f32 a;
+            vector_bf16 b;
+            vlds(a, y, i * 64, NORM);
+            vcvt(b, a, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vsts(b, dst, i * 64, PK_B32, all);
+        }
+    }
+}
+template <bool packed, bool routed = false>
+__aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int col, int lane, int slots,
+                              index_list ids = nullptr
+#ifdef STACK_LOCAL_FOLD
+                              ,
+                              args_t following = nullptr
+#endif
+) {
+    constexpr int Lead = packed ? Depth - 1 : 0;
+    static_assert(packed && routed && K == 320 && N == 160);
+    // Physical input stride remains K=320. Only 288 channels can be live.
+    // Install the last K stripe once for each L1 stage, then both vector
+    // lanes can issue exactly 45 instead of 50 packed fractal reads.
+    constexpr int Piece = 288 * N / 2;
+    constexpr int Blank = Table + 256;
+    static_assert(Blank + 32 * N <= 240 * 1024);
+    if (lane == 1 && slots > 0) {
+        __VEC_SCOPE__ {
+            vector_u8 z;
+            auto mask = pset_b8(PAT_ALL);
+            vbr(z, (uint8_t)0);
+            for (uint16_t i = 0; i < 20; i++)
+                vsts(z, (row)Blank, i * 256, NORM_B8, mask);
+        }
+        order<PIPE_V, PIPE_MTE3>(6);
+        for (int ring = 0; ring < Depth && ring < slots; ++ring)
+            copy_ubuf_to_cbuf((block)(L1B + ring * B + Piece * 2), (row)Blank, 0, 1, N, 0, 0);
+    }
+    if constexpr (packed && routed)
+        make_lut((row)Table);
+    if constexpr (packed && !routed)
+        to_ub(Table, lut, 256);
+    signal<PIPE_MTE2, PIPE_V>(6);
+    const int count = slots + 2 * Lead;
+    for (int t = 0; t < count; ++t) {
+        if constexpr (packed) {
+            if (t < slots) {
+                const int ring = t % Depth;
+                if (t >= Depth)
+                    take<PIPE_V, PIPE_MTE2>(ring);
+                int expert = t;
+                if constexpr (routed)
+                    expert = ids[t];
+#ifdef PREFETCH_W2_AT_TAIL
+                static_assert(packed && routed && Piece == 288 * 160 / 2);
+                // A worker with no W13 job cannot have handed off its pages.
+                const bool primed = col < 4 * slots + (slots + 1) / 2;
+                if (!primed || t >= Depth)
+#endif
+                    to_ub(DOWN_RAW(ring), w + (expert * 32 + col) * B / 2 + lane * Piece / 2, Piece / 2,
+                          ROUTED_READ_HINT);
+                signal<PIPE_MTE2, PIPE_V>(ring);
+            }
+        }
+        if (!t)
+            take<PIPE_MTE2, PIPE_V>(6);
+        // With eight banks, event 15 first publishes the shared result,
+        // then protects result slot seven. Consume it on the vector pipe
+        // BEFORE expanding input slot seven. V -> MTE3 -> Cube guarantees
+        // the second publication cannot overtake this first wait. Small
+        // slot counts also execute this point before any accumulation.
+        if constexpr (routed && Depth == 8) {
+            static_assert(packed && Lead == 7);
+            if (t == Lead + 3)
+                wait_intra_block(PIPE_V, SharedEvent);
+        }
+        if constexpr (packed) {
+            int k = t - Lead;
+            if (k >= 0 && k < slots) {
+                int ring = k % Depth;
+                int half = k % 2;
+                int dest = Expand + half * B / 2;
+                take<PIPE_MTE2, PIPE_V>(ring);
+                if (k >= 2)
+                    take<PIPE_MTE3, PIPE_V>(half);
+                unpack<Piece>((row)DOWN_RAW(ring), (row)Table, (row)dest);
+                if (k + Depth < slots)
+                    signal<PIPE_V, PIPE_MTE2>(ring);
+                order<PIPE_V, PIPE_MTE3>();
+                if (k >= Depth)
+                    wait_intra_block(PIPE_MTE3, ring);
+                copy_ubuf_to_cbuf((block)(L1B + ring * B + lane * Piece), (row)dest, 0, 1, Piece / 32, 0, 0);
+                set_intra_block(PIPE_MTE3, ring);
+                if (k + 2 < slots)
+                    signal<PIPE_MTE3, PIPE_V>(half);
+#ifdef STACK_LOCAL_FOLD
+                // Only expanded weights and W2 accumulators are live now.
+                // Reuse 13 KiB of the expired packed input pages.
+                static_assert(Depth == 6 && Expand >= 32768);
+                if (k + 1 == slots && following) {
+                    order<PIPE_V, PIPE_MTE2>(6);
+                    mesh::begin_fold(following, 2 * col + lane);
+                }
+#endif
+            }
+        }
+#ifdef PAIR_RETIRE
+        static_assert(packed && routed && (Lead == 3 || Lead == 5));
+        if (t >= 2 * Lead) {
+            int j = t - 2 * Lead;
+            int ring = j % Depth;
+            if (!j)
+                wait_intra_block(PIPE_V, SharedEvent);
+            wait_intra_block(PIPE_V, Depth + ring);
+            if (j & 1) {
+                sum_pair<true>((__ubuf__ float *)Total, (__ubuf__ float *)(Result + (ring - 1) * 8 * N * 4));
+                if (j - 1 + Depth < slots)
+                    set_intra_block(PIPE_V, Depth - 1 + ring);
+                if (j + Depth < slots)
+                    set_intra_block(PIPE_V, Depth + ring);
+            } else if (j + 1 == slots) {
+                sum_pair<false>((__ubuf__ float *)Total, (__ubuf__ float *)(Result + ring * 8 * N * 4));
+            }
+        }
+#else
+        if (t >= 2 * Lead) {
+            const int j = t - 2 * Lead;
+            const int ring = j % Depth;
+            if constexpr (routed && Depth < 8)
+                if (j == 0)
+                    wait_intra_block(PIPE_V, SharedEvent);
+            wait_intra_block(PIPE_V, Depth + ring);
+            increment((__ubuf__ float *)Total, (__ubuf__ float *)(Result + ring * 8 * N * 4),
+                      (__ubuf__ float *)Factors + j * 16 + lane * Per, !routed && j == 0);
+            if (j + Depth < slots)
+                set_intra_block(PIPE_V, Depth + ring);
+        }
+#endif
+    }
+    if constexpr (routed && Depth < 8)
+        if (!slots)
+            wait_intra_block(PIPE_V, SharedEvent);
+    round16((__ubuf__ float *)Total, (__ubuf__ bfloat16_t *)Rounded);
+    order<PIPE_V, PIPE_MTE3>();
+#ifdef PULL_LOCAL
+    // This page remains exclusively owned until the intervening TP
+    // exchange commits, which requires every rank to have moved on.
+    out = (bytes)following[15 + (int)following[9]];
+#endif
+    to_gm(out + (lane * Per * Width + col * N) * 2, Rounded, Per, N * 2, Width * 2);
+}
+#undef DOWN_RAW
+#endif
+template <bool packed> __aicore__ inline void invoke(args_t args) {
+    int col = get_block_idx(args);
+    int slots = (int)args[7];
+    auto ctrl = get_ctrl();
+#ifdef __DAV_CUBE__
+    set_ctrl(sbitset0(ctrl, 51));
+    project<packed>(arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3), col, slots);
+#elif defined(__DAV_VEC__)
+    set_ctrl(sbitset1(ctrl, 60));
+    finish<packed>(arg(args, 2), (bytes)arg<float>(args, 4), arg(args, 5), (bytes)arg<bfloat16_t>(args, 6),
+                   col, get_sub_block_id(args), slots);
+#endif
+    pipe_barrier(PIPE_ALL);
+    set_ctrl(ctrl);
+}
+} // namespace fast::down

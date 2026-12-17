@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""V4.1 DSpark five-step Markov sampling."""
+"""V4.1 DSpark Markov sampling and shared logit dimensions."""
 
 import pypto.language as pl
 
@@ -42,8 +42,8 @@ VOCAB_TILE = 256
 MARKOV_SLOT_BYTES = 8 * VOCAB_TILE * 4
 MARKOV_RING_BYTES = 4 * MARKOV_SLOT_BYTES
 
-if (D, MARKOV_RANK, DSPARK_QUERY_WIDTH) != (5120, 256, 5):
-    raise ValueError("Markov recurrence requires hidden_size=5120, rank=256, and five steps")
+if (D, MARKOV_RANK) != (5120, 256) or DSPARK_QUERY_WIDTH not in (5, 7):
+    raise ValueError("Markov recurrence requires hidden_size=5120, rank=256, and five or seven steps")
 if VOCAB % PROPOSAL_PANEL_WIDTH:
     raise ValueError("Markov probability panels must cover the vocabulary exactly")
 if VOCAB % VOCAB_TILE != 0:
@@ -57,7 +57,7 @@ def _store_markov_confidence(
     row: pl.Scalar[pl.INDEX],
     step: pl.Scalar[pl.INDEX],
 ):
-    hidden_vec_tile = pl.load(hidden, [row * 5 + step, 0], [1, D], target_memory=pl.Mem.Vec)
+    hidden_vec_tile = pl.load(hidden, [row * DSPARK_QUERY_WIDTH + step, 0], [1, D], target_memory=pl.Mem.Vec)
     hidden_vec = pl.reshape(hidden_vec_tile, [D])
     embedding_vec_tile = pl.load(embed, [row, 0], [1, 256], target_memory=pl.Mem.Vec)
     embedding_vec = pl.reshape(embedding_vec_tile, [256])
@@ -287,7 +287,7 @@ def markov_propose(
 
         scores_grid = pl.reshape(scores, [batch * (VOCAB // ARGMAX_WIDTH_TILE), ARGMAX_WIDTH_TILE])
         selected = pl.create_tensor([batch, 8], dtype=pl.INT32)
-        confidence_state = pl.create_tensor([batch, 80], dtype=pl.FP32)
+        confidence_state = pl.create_tensor([batch, DSPARK_QUERY_WIDTH * 16], dtype=pl.FP32)
         for worker in pl.spmd(request_workers, name_hint="markov_proposal_sample"):
             for request in pl.range(worker, batch, request_workers):
                 token = sample_markov_proposal_row(

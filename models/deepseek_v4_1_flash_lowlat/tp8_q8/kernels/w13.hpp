@@ -1,0 +1,462 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+#pragma once
+#include "core.hpp"
+#include "ocp.hpp"
+
+// Every job has 64 adjacent gate and up columns. Their K tiles stay in
+// sequence on one core. The next panel starts at another L0C address.
+namespace fast::up {
+__aicore__ inline int selected(index_list ids, int slot) {
+    return ids[slot];
+}
+constexpr int Rows = 8;
+constexpr int ActRows = Rows;
+constexpr int K = 5120, N = 128, H = 64, Panels = 5, StoragePanels = 5, Step = 256;
+constexpr int Steps = K / Step, B = Step * N;
+// Unpack multiple adjacent K panels per transfer. L0B still ping-pongs
+// two 256x128 panels, with one ready/free event per group in L1.
+constexpr int Group = W13_GROUP, Depth = Group == 4 ? 3 : 4;
+constexpr int Chunk = Group * B, PerJob = Steps / Group;
+static_assert(Steps % Group == 0 && Depth <= 4);
+constexpr int L1B = 0, L1A = Depth * Chunk, L1Sa = L1A + K * 16, L1Sb = L1Sa + 16 * K / 32;
+constexpr int Raw = 0, Expand = Depth * Chunk / 4, Pair = Expand + Chunk;
+constexpr int Hidden = Pair + 2 * 16 * N * 4, Data = Hidden + 16 * H * 4;
+constexpr int Scale = Data + 16 * H, Max = Scale + 256, Inv = Max + 256, Table = Inv + 256;
+static_assert(L1Sb + 2 * K * N / 32 <= 512 * 1024 && Table + 256 <= 248 * 1024);
+// Twin-tail jobs need four scale fragments and two activation stores.
+// Move these to the high-numbered workers of an early full wave. If
+// there is a short final wave these workers have the fewest jobs.
+__aicore__ inline int work(int worker, int j, int used) {
+    int logical = j * 32 + worker;
+#ifdef W13_HEAD_START
+    // Each two consecutive slots use four full panels apiece and one
+    // joint tail. Complete slot 6 by worker 31, so the short-wave W2
+    // release remains valid. An unpaired last slot has only five jobs.
+    const int pair = logical / 9, col = logical % 9;
+    const int tail = (pair == 3 || pair * 2 + 1 == used) ? 4 : 8;
+    if (col == tail)
+        return 4 * used + pair;
+    return pair * 8 + col - int(col > tail);
+#else
+    // Seven complete experts use 28 whole panels and four paired tails.
+    // The last paired tail also produces the eighth expert's last strip.
+    // All 32 workers have at least two jobs at 15 active slots.
+    if (used >= 15 && used < 29) {
+        if (logical < 28)
+            return logical;
+        if (logical < 32)
+            return 4 * used + logical - 28;
+        return logical < 4 * used + 4 ? logical - 4 : logical;
+    }
+    // Cover both panels of each twin tail during the first 63 jobs,
+    // so the first 14 experts are complete after two full waves.
+    if (used >= 29) {
+        if (logical < 63) {
+            int pair = logical / 9, index = logical % 9;
+            return index == 8 ? used * 4 + pair : pair * 8 + index;
+        }
+        return logical < used * 4 + 7 ? logical - 7 : logical;
+    }
+    return logical;
+#endif
+}
+#ifdef __DAV_CUBE__
+template <bool routed = false>
+__aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jobs,
+                               index_list route = nullptr, int used = 0) {
+    SetLoop3Para();
+#ifndef STACK_UP_READY
+    if constexpr (routed)
+        nd_to_l1<K>(L1A, x);
+    else
+        to_l1(L1A, x, K * 16);
+    to_l1(L1Sa, sx, K / 2);
+#endif
+    for (int job = 0; job < jobs; ++job) {
+        int phase = job % 2;
+        int col = work(block_id, job, used);
+        bool tail = col >= 4 * used;
+        int offset = (col - 4 * used) * 2;
+        if (!tail)
+            col = selected(route, col / 4) * 5 + col % 4;
+        int sf = L1Sb + phase * (K * N / 32);
+        int c = phase * 16 * N * 4;
+        if (job >= 2)
+            take<PIPE_MTE1, PIPE_MTE2>(phase);
+        if (tail) {
+            constexpr int Q = K * N / 128;
+            for (int u = 0; u < 2; u++) {
+                auto code =
+                    sw + (selected(route, offset + u < used ? offset + u : offset) * 5 + 4) * (K * N / 32);
+                to_l1(sf + u * Q, code, Q);
+                to_l1(sf + (u + 2) * Q, code + 2 * Q, Q);
+            }
+        } else
+            to_l1(sf, sw + col * (K * N / 32), K * N / 32);
+        order<PIPE_MTE2, PIPE_MTE1>();
+        if (job >= 2)
+            take<PIPE_FIX, PIPE_M>(phase);
+#ifdef W13_SEGMENTS
+        static_assert(Group == 4 && Steps == 20 && Depth == 3);
+        // Five independently released L1 packets. Each contains four
+        // MADs with a fixed alternation of the two L0 banks.
+#pragma unroll 1
+        for (int group = 0; group < PerJob; ++group) {
+            const int idx = (job * PerJob + group) % Depth;
+#pragma unroll
+            for (int sub = 0; sub < Group; ++sub) {
+                const int k = group * Group + sub, p = sub & 1;
+#else
+        for (int k = 0; k < Steps; k++) {
+            int idx = (job * PerJob + k / Group) % Depth, p = k % 2, sub = k % Group;
+#endif
+                int b = p * B;
+                if (job > 0 || k >= 2)
+                    take<PIPE_M, PIPE_MTE1>(p);
+                int a = p * Step * 16;
+                a_panel<Step>(a, L1A + k * Step * 16, L1Sa + k * (Step / 2));
+                load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)(uint64_t)sf, 0, k * (Step / 64), N / 16,
+                                   Step / 64, K / 64, Step / 64);
+                if (sub == 0)
+                    recv2<PIPE_MTE1>(idx);
+                load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b,
+                                (__cbuf__ int8_t *)(uint64_t)(L1B + idx * Chunk + sub * B), 0, 0, N / 16,
+                                Step / 32, N / 16, N / 16, false);
+                if (sub == Group - 1 && (job + 1 < jobs || k + Depth * Group < Steps))
+                    send2<PIPE_MTE1>(idx);
+                order<PIPE_MTE1, PIPE_M>(p);
+                dot<Step, N>(c, a, b, k == 0);
+                if (job + 1 < jobs || k + 2 < Steps)
+                    signal<PIPE_M, PIPE_MTE1>(p);
+            }
+#ifdef W13_SEGMENTS
+        }
+#endif
+        if (job + 2 < jobs)
+            signal<PIPE_MTE1, PIPE_MTE2>(phase);
+        // There are at least four waves on every worker when used>=29.
+        // By wave three, V0 has consumed the previous accumulator and
+        // can independently publish its two finished W13 tiles.
+        if ((used >= 29 && job == 2) || (used >= 15 && used < 29 && job == 1)) {
+            wait_intra_block(PIPE_FIX, 11);
+            ffts_cross_core_sync(PIPE_FIX, (13u << 8) | 1u);
+        }
+        order<PIPE_M, PIPE_FIX>();
+        if (job >= 2)
+            wait_intra_block(PIPE_FIX, 8 + phase);
+        give_result<N, Rows, 0>(Pair + phase * 16 * N * 4, c);
+        set_intra_block(PIPE_FIX, 8 + phase);
+        if (job + 2 < jobs)
+            signal<PIPE_FIX, PIPE_M>(phase);
+    }
+    if (jobs) {
+        send2<PIPE_FIX>(12);
+        recv2<PIPE_S>(13);
+    }
+}
+#endif
+#ifdef __DAV_VEC__
+#ifdef W13_HEAD_START
+// The first row contains K distinct experts and therefore fixes the
+// first K slots before the global deduplication scan. Read nothing for
+// a partially known pair. Raw pages are local to the two siblings.
+constexpr int EarlyChunks = 3;
+static_assert(EarlyChunks <= Depth && Chunk == 131072 && PerJob == 5);
+__aicore__ inline bool prefix_owner(int group, bool draft) {
+    return group < (draft ? 9 : 27);
+}
+__aicore__ inline void begin_weights(bytes w, index_list first, int group, int lane) {
+    const int pair = group / 9, index = group % 9;
+    const bool twin = index == 8;
+    const int slot = pair * 2 + (twin ? lane : index / 4);
+    const int expert = (int)ld_dev((__gm__ uint32_t *)(first + slot), 0);
+    const int col = expert * 5 + (twin ? 4 : index % 4);
+    const int slice = twin ? 0 : lane;
+    const int offset = (col * 2 + slice) * PerJob * (Chunk / 4);
+    static_assert(EarlyChunks == Depth && Depth == 3 && Group == 4);
+    // Both siblings have seen their own Cube's gate completion. L1B
+    // ends before the W13 activation. No Cube can reuse this first
+    // ring page before the normal MTE1 -> MTE3 release on event 0.
+    to_ub(Raw, w + offset, Chunk / 4, ROUTED_READ_HINT);
+    signal<PIPE_MTE2, PIPE_V>(0);
+    to_ub(Raw + Chunk / 4, w + offset + Chunk / 4, Chunk / 2, ROUTED_READ_HINT);
+    make_lut((row)Table);
+    take<PIPE_MTE2, PIPE_V>(0);
+    unpack<Chunk / 2>((row)Raw, (row)Table, (row)Expand);
+    signal<PIPE_V, PIPE_MTE2>(0);
+    order<PIPE_V, PIPE_MTE3>();
+    if (twin)
+        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + lane * 1024), (row)Expand, 0, Group * 16, 32, 0, 32);
+    else
+        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + lane * B / 2), (row)Expand, 0, Group, B / 64, 0, B / 64);
+    set_intra_block(PIPE_MTE3, 0);
+    signal<PIPE_MTE3, PIPE_V>(0);
+}
+#endif
+__aicore__ inline void swiglu(__ubuf__ float *pair, __ubuf__ float *hid, int slot0 = 0, int slot1 = 0) {
+    __VEC_SCOPE__ {
+        auto p = pset_b32(PAT_ALL);
+        vector_f32 one;
+        vbr(one, 1.0f);
+        vector_s32 packed_rows, row_ids;
+        vbr(packed_rows, 0);
+        vci(row_ids, 0, INC_ORDER);
+        for (uint16_t r = 0; r < ActRows; ++r) {
+            vector_f32 g, u, neg, den, h;
+            vector_bf16 gate, up;
+            vlds(g, pair, r * N, NORM);
+            vlds(u, pair, r * N + N / 2, NORM);
+            vcvt(gate, g, p, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(up, u, p, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(g, gate, p, PART_EVEN);
+            vcvt(u, up, p, PART_EVEN);
+            vmins(g, g, 10.0f, p, MODE_ZEROING);
+            vmins(u, u, 10.0f, p, MODE_ZEROING);
+            vmaxs(u, u, -10.0f, p, MODE_ZEROING);
+            vmuls(neg, g, -1.0f, p, MODE_ZEROING);
+            vexp(den, neg, p, MODE_ZEROING);
+            vadd(den, den, one, p, MODE_ZEROING);
+            vdiv(den, one, den, p, MODE_ZEROING);
+            vmul(h, g, den, p, MODE_ZEROING);
+            vmul(h, h, u, p, MODE_ZEROING);
+            // Each half can belong to a different expert. The coefficients
+            // are already zero on rows which did not choose that expert.
+            vector_f32 lo, hi, prob;
+            vlds(lo, hid, slot0 * 16 + r, BRC_B32);
+            vlds(hi, hid, slot1 * 16 + r, BRC_B32);
+            vsel(prob, lo, hi, pset_b32(PAT_VL32));
+            vmul(h, h, prob, p, MODE_ZEROING);
+            vector_bf16 rounded;
+            vcvt(rounded, h, p, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(h, rounded, p, PART_EVEN);
+            QUANT_TWO_GROUPS(h, (row)Data, (row)Scale, r)
+        }
+        vsts((vector_u16 &)packed_rows, (__ubuf__ uint16_t *)Scale, 0, PK_B32, pset_b32(PAT_VL16));
+        // One vector can hold the valid tail of two different experts.
+        // Each half goes to its own packed scale tile, followed by zeros.
+        vector_u32 mask, lower, upper;
+        vbr(mask, 255U);
+        vand(lower, (vector_u32 &)packed_rows, mask, p, MODE_ZEROING);
+        vshrs(upper, (vector_u32 &)packed_rows, (uint16_t)8, p, MODE_ZEROING);
+        // Padded MX group has a zero payload and exponent 105 (-22).
+        vadds(lower, lower, (uint32_t)(105 << 8), p, MODE_ZEROING);
+        vadds(upper, upper, (uint32_t)(105 << 8), p, MODE_ZEROING);
+        vsts((vector_u16 &)lower, (__ubuf__ uint16_t *)(Scale + 32), 0, PK_B32, pset_b32(PAT_VL16));
+        vsts((vector_u16 &)upper, (__ubuf__ uint16_t *)(Scale + 64), 0, PK_B32, pset_b32(PAT_VL16));
+        vector_u8 blank;
+        vbr(blank, (uint8_t)0);
+        vsts(blank, (row)Max, 0, NORM_B8, pset_b8(PAT_ALL));
+    }
+}
+
+__aicore__ inline void quantize() {
+    Tile<TileType::Vec, float, 16, H> x;
+    Tile<TileType::Vec, int8_t, 16, H> q;
+    Tile<TileType::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 32> e;
+    Tile<TileType::Vec, float, 1, 32> mx;
+    Tile<TileType::Vec, float, 1, 64, BLayout::RowMajor, 1, 32> scale;
+    TASSIGN(x, (uint64_t)Hidden);
+    TASSIGN(q, (uint64_t)Data);
+    TASSIGN(mx, (uint64_t)Max);
+    TASSIGN(e, (uint64_t)Scale);
+    TASSIGN(scale, (uint64_t)Inv);
+    TQUANT<1, MxQuantAlg::OcpMxFp8E4M3>(q, x, &e, &mx, &scale);
+}
+__aicore__ inline void activate(int job, int jobs, int id, bytes y, bytes sy, int used = 0, int lane = 0) {
+    int phase = job % 2;
+    constexpr int row0 = 0;
+    if (job)
+        take<PIPE_MTE3, PIPE_V>(4);
+    wait_intra_block(PIPE_V, 8 + phase);
+    int start = id < 4 * used ? id / 4 : (id - 4 * used) * 2;
+    int next = id >= 4 * used && start + 1 < used ? start + 1 : start;
+    swiglu((__ubuf__ float *)(uint64_t)(Pair + phase * 16 * N * 4), (__ubuf__ float *)Hidden + row0, start,
+           next);
+    if (job + 2 < jobs)
+        set_intra_block(PIPE_V, 8 + phase);
+    order<PIPE_V, PIPE_MTE3>(4);
+#ifdef W2_ROW_INPUT
+    // The private W13/W2 interface has one dense eight-row rectangle
+    // at the front of each sixteen-row allocation. Only W2 consumes it.
+    constexpr int Stride = 320, SlotBytes = 16 * Stride;
+    static_assert(Rows == 8 && H == 64 && Panels == 5);
+    if (id >= 4 * used) {
+        const int first = (id - 4 * used) * 2;
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+            if (first + i < used) {
+                const int slot = first + i;
+                auto dst = y + slot * SlotBytes + 256;
+                copy_ubuf_to_gm_align_v2(dst, (row)(uint64_t)(Data + 32 * i), 0, ActRows, 32, 0, Stride, 64);
+                to_gm(dst + 32, Max, ActRows, 32, Stride);
+                to_gm(sy + (slot * 5 + 4) * 32, Scale + 32 + 32 * i, 1, ActRows * 2, ActRows * 2);
+            }
+    } else {
+        to_gm(y + (id / 4) * SlotBytes + (id % 4) * H, Data, ActRows, H, Stride);
+        to_gm(sy + ((id / 4) * 5 + id % 4) * 32, Scale, 1, ActRows * 2, ActRows * 2);
+    }
+#else
+    if (id >= 4 * used) {
+        int first = (id - 4 * used) * 2;
+        for (int i = 0; i < 2; ++i)
+            if (first + i < used) {
+                int col = (first + i) * 5 + 4;
+                auto dst = y + col * 16 * H;
+                copy_ubuf_to_gm_align_v2(dst, (row)(uint64_t)(Data + 32 * i), 0, ActRows, 32, 0, 32, 64);
+                to_gm(dst + 512, Max, 1, ActRows * 32, ActRows * 32);
+                to_gm(sy + col * 32, Scale + 32 + 32 * i, 1, ActRows * 2, ActRows * 2);
+            }
+    } else {
+        id = (id / 4) * 5 + id % 4;
+        copy_ubuf_to_gm_align_v2(y + id * 16 * H, (row)Data, 0, ActRows, 32, 0, 32, 64);
+        copy_ubuf_to_gm_align_v2(y + id * 16 * H + 512, (row)(Data + 32), 0, ActRows, 32, 0, 32, 64);
+        to_gm(sy + id * 32, Scale, 1, ActRows * 2, ActRows * 2);
+    }
+#endif
+    if (job + 1 < jobs)
+        signal<PIPE_MTE3, PIPE_V>(4);
+}
+template <bool routed = false>
+__aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_id, int lane, int jobs,
+                               index_list route = nullptr, index_list ready = nullptr, int used = 0,
+                               bytes coeff = nullptr, bytes next_weight = nullptr
+#ifdef W13_HEAD_START
+                               ,
+                               bool early = false
+#endif
+) {
+    const int tiles = jobs * PerJob;
+    if (!jobs)
+        return;
+    const bool launches = !lane;
+    static_assert(Data - Hidden >= 48 * 64);
+    if (launches)
+        to_ub(Hidden, coeff, used * 64);
+#ifdef W13_PRIME
+    if (!early)
+        make_lut((row)Table);
+#else
+    if constexpr (routed)
+        make_lut((row)Table);
+    else
+        to_ub(Table, lut, 256);
+#endif
+    signal<PIPE_MTE2, PIPE_V>(5);
+    constexpr int Lead = Depth - 1;
+    int col = 0;
+    int slice = 0;
+    for (int t = 0; t < tiles + Lead; ++t) {
+        if (t < tiles) {
+            int ring = t % Depth;
+            if (t % PerJob == 0) {
+                col = work(block_id, t / PerJob, used);
+                if (col < 4 * used) {
+                    col = selected(route, col / 4) * 5 + col % 4;
+                    slice = lane;
+                } else {
+                    int off = (col - 4 * used) * 2;
+                    col = selected(route, off + lane < used ? off + lane : off) * 5 + 4;
+                    slice = 0;
+                }
+            }
+            int packet = t % PerJob;
+            if (t >= Depth)
+                take<PIPE_V, PIPE_MTE2>(ring);
+            int offset = ((col * 2 + slice) * PerJob + packet) * (Chunk / 4);
+#ifdef W13_HEAD_START
+            if (!early || t >= EarlyChunks)
+#endif
+                to_ub(Raw + ring * Chunk / 4, w + offset, Chunk / 4, ROUTED_READ_HINT);
+#ifdef W13_PRIME
+            if (!early || t != 0)
+#endif
+                signal<PIPE_MTE2, PIPE_V>(ring);
+        }
+        if (t == 0)
+            take<PIPE_MTE2, PIPE_V>(5);
+        if (t >= Lead) {
+            int k = t - Lead, ring = k % Depth, buf = k % 2;
+#ifdef W13_PRIME
+            if (early && k == 0)
+                continue;
+#endif
+            int dst = Expand + buf * Chunk / 2;
+            take<PIPE_MTE2, PIPE_V>(ring);
+            if (k >= 2)
+                take<PIPE_MTE3, PIPE_V>(buf);
+            unpack<Chunk / 2>((row)(Raw + ring * Chunk / 4), (row)Table, (row)dst);
+            if (k + Depth < tiles)
+                signal<PIPE_V, PIPE_MTE2>(ring);
+#ifdef PREFETCH_W2_AT_TAIL
+            // An expired 32 KiB W13 slot is exactly two 16 KiB W2 slots.
+            // Keep it disjoint from both expanded inputs, the result pair
+            // and the final activation. Only these last three input slots
+            // are shared. The completion fence precedes the new consumer.
+            else if constexpr (routed) {
+                static_assert(Depth == 3 && Chunk / 4 == 32768 && DOWN_DEPTH == 6);
+                order<PIPE_V, PIPE_MTE2>(ring);
+                constexpr int bytes_per_lane = 288 * 160 / 4;
+#pragma unroll
+                for (int group = 0; group < 2; ++group) {
+                    int slot = 2 * ring + group;
+                    if (slot < used) {
+                        int expert = route[slot];
+                        int offset = (expert * 32 + block_id) * (320 * 160 / 2) + lane * bytes_per_lane;
+                        to_ub(Raw + slot * 16384, next_weight + offset, bytes_per_lane, ROUTED_READ_HINT);
+                    }
+                }
+            }
+#endif
+            order<PIPE_V, PIPE_MTE3>(buf);
+            if (k >= Depth)
+                wait_intra_block(PIPE_MTE3, ring);
+            if (work(block_id, k / PerJob, used) >= used * 4)
+                copy_ubuf_to_cbuf((block)(L1B + ring * Chunk + lane * 1024), (row)dst, 0, Group * 16, 32, 0,
+                                  32);
+            else
+                copy_ubuf_to_cbuf((block)(L1B + ring * Chunk + lane * B / 2), (row)dst, 0, Group, B / 64, 0,
+                                  B / 64);
+            set_intra_block(PIPE_MTE3, ring);
+            if (k + 2 < tiles)
+                signal<PIPE_MTE3, PIPE_V>(buf);
+            if (launches && k % PerJob == 5 / Group && k >= PerJob) {
+                int job = k / PerJob - 1;
+                activate(job, jobs, work(block_id, job, used), y, sy, used, lane);
+                if (used >= 29 && job == 1)
+                    set_intra_block(PIPE_MTE3, 11);
+                if (used >= 15 && used < 29 && job == 0)
+                    set_intra_block(PIPE_MTE3, 11);
+            }
+        }
+    }
+    if (launches) {
+        activate(jobs - 1, jobs, work(block_id, jobs - 1, used), y, sy, used, lane);
+    }
+    wait_intra_block(PIPE_S, 12);
+    pipe_barrier(PIPE_ALL);
+    set_intra_block(PIPE_S, 13);
+}
+#endif
+__aicore__ inline void invoke(args_t args) {
+    int block_id = get_block_idx(args);
+    int slots = (int)args[7];
+    int jobs = (slots * Panels + 31 - block_id) / 32;
+    auto ctrl = get_ctrl();
+#ifdef __DAV_CUBE__
+    set_ctrl(sbitset0(ctrl, 51));
+    project(arg(args, 0), arg(args, 1), arg(args, 3), block_id, jobs);
+#elif defined(__DAV_VEC__)
+    set_ctrl(sbitset1(ctrl, 60));
+    present(arg(args, 2), arg(args, 4), arg(args, 5), arg(args, 6), block_id, get_sub_block_id(args), jobs);
+#endif
+    pipe_barrier(PIPE_ALL);
+    set_ctrl(ctrl);
+}
+} // namespace fast::up

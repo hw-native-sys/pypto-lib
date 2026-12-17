@@ -2,6 +2,8 @@
 
 One Ascend A5 tensor-parallel group serves one request. A step verifies the anchor and up to five proposals, accepts a prefix, runs the three-layer DSpark drafter and commits five Markov proposals. The default group has eight ranks. Groups of two and four use the same entry.
 
+The [resident TP8 entry](resident_tp8.md) supports greedy decode from a 128K prefix with seven DSpark proposals. It uses eight verification rows and the full target and draft weight banks of the 1017 checkpoint. The five-proposal entry remains the default.
+
 The target runs all 40 layers. Layers 0 and 1 use sliding-window attention. Layers 2, 8 and 14 produce fresh C2A caches and indices. Layer 20 produces the C1A cache and indices. Layers 24, 28, 32 and 36 refresh the C1A indices. Intervening layers reuse their family's cache and indices. Engram runs on layers 1 and 14. The drafter consumes the concatenated residual means after layers 36, 37 and 38.
 
 ## Tensor ownership

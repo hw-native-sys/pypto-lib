@@ -180,6 +180,12 @@ class DeepSeekV41Config:
             raise ValueError("candidate_source_layer_id must share the compressed cache it filters")
 
 
+# The resident entry selects the checkpoint epsilon and sequence width
+# before the shared shapes and tile counts are evaluated.
+_shape_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+_shape_parser.add_argument("--resident-q8", action="store_true")
+RESIDENT_Q8 = _shape_parser.parse_known_args()[0].resident_q8
+
 FLASH = DeepSeekV41Config(
     name="deepseek_v4_1_flash",
     vocab_size=129280,
@@ -193,7 +199,7 @@ FLASH = DeepSeekV41Config(
     o_lora_rank=1024,
     o_groups=8,
     sliding_window=128,
-    rms_norm_eps=1e-6,
+    rms_norm_eps=1e-20 if RESIDENT_Q8 else 1e-6,
     max_position_embeddings=1048576,
     rope_theta=10000.0,
     compress_rope_theta=160000.0,
@@ -239,7 +245,7 @@ FLASH = DeepSeekV41Config(
 
 
 DECODE_BATCH = 1
-DSPARK_SPEC_TOKENS = 5
+DSPARK_SPEC_TOKENS = 7 if RESIDENT_Q8 else 5
 DECODE_SEQ = DSPARK_SPEC_TOKENS + 1
 BLOCK_SIZE = 128
 C2A_STORAGE_ROWS = 64
@@ -286,6 +292,10 @@ _parser.add_argument("--num-routed-experts", type=int, default=FLASH.n_routed_ex
 _parser.add_argument("--draft-routed-experts", type=int, default=DSPARK_N_ROUTED_EXPERTS)
 _parser.add_argument("--weight-bank-size", type=int, choices=(1, FLASH.num_hidden_layers), default=1)
 _parser.add_argument("--draft-weight-bank-size", type=int, choices=(1, DSPARK_DRAFT_LAYERS), default=1)
+if RESIDENT_Q8:
+    _parser.set_defaults(
+        tp=8, weight_bank_size=FLASH.num_hidden_layers, draft_weight_bank_size=DSPARK_DRAFT_LAYERS
+    )
 _options = _parser.parse_known_args()[0]
 WEIGHT_BANK_SIZE = _options.weight_bank_size
 DRAFT_WEIGHT_BANK_SIZE = _options.draft_weight_bank_size
@@ -294,6 +304,10 @@ WORLD_SIZE = TP_SIZE
 LM_HEAD_TP_SIZE = TP_SIZE
 N_EXPERTS = _options.num_routed_experts
 DRAFT_EXPERTS = _options.draft_routed_experts
+if RESIDENT_Q8 and (
+    TP_SIZE, WEIGHT_BANK_SIZE, DRAFT_WEIGHT_BANK_SIZE, N_EXPERTS, DRAFT_EXPERTS
+) != (8, 40, 3, 384, 128):
+    _parser.error("--resident-q8 requires TP8 and the full target and draft weight banks")
 if not FLASH.num_experts_per_tok <= N_EXPERTS <= FLASH.n_routed_experts:
     _parser.error("--num-routed-experts must be in [6, 384]")
 if not DSPARK_NUM_EXPERTS_PER_TOK <= DRAFT_EXPERTS <= DSPARK_N_ROUTED_EXPERTS:
