@@ -31,6 +31,8 @@ module does not register a worker or change the default executor.
   Include the first token. For a 128-token output cap and 128 writable KV
   positions with five reserved for lookahead, use `min(128, 128 - 5 + 1)`.
   vLLM already includes outstanding placeholders in its output counts.
+  Even a rank without room for the first replay must enter the window.
+  Its stop vote sends all ranks to handoff without scheduling a step.
 
 ## Worker integration
 
@@ -64,22 +66,27 @@ reach nine, so the caller collects the first result without scheduling again.
 The V1 queue collects the oldest future after the second submission. Each
 slot owns pinned host buffers and one event. When the window ends, the
 caller pauses scheduling, runs the same queue until empty and passes each
-nonempty engine response to `deliver` once. The caller then closes the window,
-restores the original worker and scheduler, and returns `handoff(engine_core)`.
+nonempty engine response to `deliver` once. Each rank closes the window
+and restores the original worker and scheduler. All ranks must confirm
+that these operations succeeded before calling `handoff(engine_core)`.
 The tail owner must reconcile device KV, token and draft state with the
 restored worker before resuming decoding. Neither callback may reenter the
 replay loop.
 
 The three output views may share storage only if their byte ranges are
-disjoint. Ranks agree on entry before replacing the worker. A failed
+disjoint. Worker construction is local. If setup fails on any rank,
+stop all ranks before calling `run_replay_window`. Inside the call,
+ranks agree on entry before replacing the worker. A failed
 entry leaves the existing queue and pause state intact. If scheduling
 fails before execution, the rank rejects the same admission vote as its
 peers. Ranks also agree on drain readiness before delivering the last
 result. Discard a failed process group without retrying collectives.
 
-After entry, an abort fences local stream work, drops queued replay
-futures and restores the original worker. The scheduler stays paused
-and cannot enter another replay window. Outstanding placeholders, KV
+After entry, a delivery cancellation or other failure rejects the pending
+vote. An abort fences the original replay stream even if the callback
+changed the current stream. It drops queued replay futures, restores the
+original worker and pauses the scheduler on every rank. The scheduler
+cannot enter another replay window. Outstanding placeholders, KV
 updates and partially delivered tokens cannot be rolled back safely.
 Shut down all ranks and rebuild the scheduler, queue and affected
 device state before resuming any decoding. Do not manually unpause.

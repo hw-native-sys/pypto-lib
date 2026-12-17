@@ -10,6 +10,7 @@
 """Exercise the vLLM 0.34 V1 queue on two CPU ranks with deferred graph copies."""
 
 import unittest
+from asyncio import CancelledError
 from collections import deque
 from contextlib import nullcontext
 from copy import deepcopy
@@ -150,6 +151,12 @@ class QueueTests(ReplayFixture):
     def test_no_room_for_first_step(self):
         self.check_window(8, 4, 5, 5, 0)
 
+    def test_short_output_limit_on_one_rank_skips_the_window(self):
+        for size, width, limit in ((8, 4, 4), (5, 6, 6), (5, 6, 0)):
+            with self.subTest(width=width, limit=limit):
+                self.check_window(size, width, limit if dist.get_rank() else 128, 5, 0)
+                self.graph.replay.assert_not_called()
+
     def test_failed_delivery_blocks_tail_on_both_ranks(self):
         core = self.make_core()
         window = self.open(stop_before=13, group=dist.group.WORLD)
@@ -166,14 +173,15 @@ class QueueTests(ReplayFixture):
         self.assertEqual(len(self.received), 1)
         self.assertIs(core.model_executor.driver_worker, self.original)
 
-    def check_rejection(self, core, reason, *, steps=1, fail_delivery=False):
+    def check_rejection(self, core, reason, *, steps=1, on_delivery=None):
         window = self.open(group=dist.group.WORLD)
-        deliver, handoff = Mock(), Mock()
-        if fail_delivery and dist.get_rank():
-            deliver.side_effect = RuntimeError("delivery failed")
-        with self.assertRaisesRegex((ValueError, RuntimeError), reason):
+        deliver = Mock(side_effect=on_delivery if dist.get_rank() else None)
+        handoff = Mock()
+        with self.assertRaisesRegex((ValueError, RuntimeError, CancelledError), reason) as raised:
             run_replay_window(core, window, max_steps=steps, deliver=deliver, handoff=handoff)
-        self.assertEqual(deliver.call_count, int(fail_delivery))
+        if dist.get_rank() and isinstance(on_delivery, BaseException):
+            self.assertIs(raised.exception, on_delivery)
+        self.assertEqual(deliver.call_count, window.retired)
         handoff.assert_not_called()
         self.assertIs(core.model_executor.driver_worker, self.original)
         return window
@@ -242,15 +250,56 @@ class QueueTests(ReplayFixture):
     def test_failed_delivery_discards_inflight_result_and_blocks_reuse(self):
         self.set_batch(5, 4)
         core = self.make_core()
-        window = self.check_rejection(core, "delivery failed|Peer rejected", steps=2, fail_delivery=True)
+
+        def fail_delivery(_rows):
+            self.npu.current_stream = Mock(return_value=object())
+            raise RuntimeError("delivery failed")
+
+        window = self.check_rejection(
+            core, "delivery failed|Peer rejected", steps=2, on_delivery=fail_delivery
+        )
         self.assertTrue(window.closed and window.failed)
         self.assertEqual((window.issued, window.retired), (2, 1))
+        self.assertEqual(self.stream.cursor, len(self.stream.commands))
         self.assertFalse(core.batch_queue)
         self.assertEqual(core.scheduler.pause_state, PauseState.PAUSED_ALL)
         self.assertTrue(all(r.num_output_placeholders == self.width for r in core.scheduler.running))
         core.scheduler.set_pause_state(PauseState.UNPAUSED)
         self.check_rejection(core, "Expected a fresh window")
         self.assertEqual(len(self.schedules), 2)
+
+    def test_cancelled_final_delivery_rejects_handoff(self):
+        core = self.make_core()
+        window = self.check_rejection(
+            core, "delivery cancelled|Peer rejected", on_delivery=CancelledError("delivery cancelled")
+        )
+        self.assertTrue(window.closed and window.failed)
+        self.assertEqual(core.scheduler.pause_state, PauseState.PAUSED_ALL)
+
+    def test_stream_change_after_final_delivery_rejects_handoff(self):
+        core = self.make_core()
+
+        def change_stream(_rows):
+            self.npu.current_stream = Mock(return_value=object())
+
+        window = self.check_rejection(core, "stream changed|Peer rejected", on_delivery=change_stream)
+        self.assertTrue(window.closed and window.failed)
+        self.assertEqual(core.scheduler.pause_state, PauseState.PAUSED_ALL)
+
+    def test_one_sided_resume_failure_rejects_handoff(self):
+        core = self.make_core()
+        pause = core.scheduler.set_pause_state
+
+        def fail_resume(state):
+            if state == PauseState.UNPAUSED:
+                raise RuntimeError("resume failed")
+            pause(state)
+
+        if dist.get_rank():
+            core.scheduler.set_pause_state = fail_resume
+        window = self.check_rejection(core, "resume failed|Peer rejected")
+        self.assertTrue(window.closed and window.failed)
+        self.assertEqual(core.scheduler.pause_state, PauseState.PAUSED_ALL)
 
     def test_abort_on_peer_rejection(self):
         core = self.make_core()

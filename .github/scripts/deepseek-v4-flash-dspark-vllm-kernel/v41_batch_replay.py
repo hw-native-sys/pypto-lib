@@ -72,8 +72,8 @@ class PipelinedWorker:
         self.sources = tuple(values[name] for name in _FIELDS)
         self.device = self.sources[0].device
         self.width = self.sources[2].size(-1)
-        if self.device.type != "npu" or self.width < 2 or stop_before <= self.width:
-            raise ValueError("Expected an NPU DSpark graph and room for a full step")
+        if self.device.type != "npu" or self.width < 2:
+            raise ValueError("Expected an NPU DSpark graph with at least one draft token")
         self.shapes = ((batch,), (batch,), (batch, self.width))
         self.addresses = tuple(t.data_ptr() for t in self.sources)
         self.owner = threading.get_ident()
@@ -136,7 +136,7 @@ class PipelinedWorker:
                 raise RuntimeError("Replay request order changed before scheduling")
             counts = [req.num_output_tokens + req.num_output_placeholders for req in scheduler.running]
             decision = self.issued < max_steps and max(counts) + self.width < self.stop_before
-        except Exception as exc:
+        except BaseException as exc:
             error = exc
         return self._agree(decision, error)
 
@@ -202,7 +202,7 @@ class PipelinedWorker:
         error = None
         try:
             self._admit(scheduler_output)
-        except Exception as exc:
+        except BaseException as exc:
             error = exc
         self._vote_admission(error)
 
@@ -252,14 +252,18 @@ class PipelinedWorker:
 
     def close(self, *, abort=False):
         """Drain partial copies on failure before releasing the graph or host slots."""
+        if abort:
+            # A peer can reject handoff after this rank has already closed.
+            self.failed = True
         if self.closed:
             return
-        self._check_device()
         if abort:
-            self.failed = True
+            # A callback may have changed the current stream before failing.
             self.stream.synchronize()
-        elif self.failed or self.issued != self.retired:
-            raise RuntimeError("Retire outstanding outputs or abort the replay window")
+        else:
+            self._check_device()
+            if self.failed or self.issued != self.retired:
+                raise RuntimeError("Retire outstanding outputs or abort the replay window")
         self.pending = None
         self.closed = True
         self.slots.clear()
@@ -284,7 +288,7 @@ def run_replay_window(core, window, *, max_steps, deliver, handoff):
         error = None
         try:
             check()
-        except Exception as exc:
+        except BaseException as exc:
             error = exc
         window._agree(True, error)
 
@@ -314,6 +318,11 @@ def run_replay_window(core, window, *, max_steps, deliver, handoff):
         if len(core.batch_queue) != window.issued - window.retired or len(core.batch_queue) > 1:
             raise RuntimeError("Unexpected outstanding replay results")
 
+    def prepare_handoff():
+        window.close()
+        executor.driver_worker = original
+        scheduler.set_pause_state(PauseState.UNPAUSED)
+
     def step(*, draining=False):
         window._next_vote = _NextVote.BOUNDARY if draining else _NextVote.ADMISSION
         try:
@@ -323,7 +332,8 @@ def run_replay_window(core, window, *, max_steps, deliver, handoff):
             core.post_step(executed)
             if outputs is not None:
                 deliver(outputs)
-        except Exception as exc:
+        except BaseException as exc:
+            # Cancellation must also reject the pending vote before propagating.
             if window._next_vote == _NextVote.ADMISSION:
                 # The peer may already be waiting in execute_model.
                 window._vote_admission(exc)
@@ -340,19 +350,16 @@ def run_replay_window(core, window, *, max_steps, deliver, handoff):
         agree_ready(prepare_drain)
         if core.batch_queue:
             step(draining=True)
-        window._agree(True)
-        window.close()
+        agree_ready(prepare_handoff)
     except BaseException:
         # The queue was empty on entry. Dropping our futures cannot roll back
         # the scheduler's reservations or device state, even on the peer.
         scheduler._v41_replay_aborted = True
         core.batch_queue.clear()
+        executor.driver_worker = original
         try:
             scheduler.set_pause_state(PauseState.PAUSED_ALL)
         finally:
             window.close(abort=True)
         raise
-    finally:
-        executor.driver_worker = original
-    scheduler.set_pause_state(PauseState.UNPAUSED)
     return handoff(core)
