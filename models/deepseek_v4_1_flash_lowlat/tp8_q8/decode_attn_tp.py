@@ -64,12 +64,9 @@ from ..decode_indexer import (
 from ..hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_sinkhorn
 from ..lightning_indexer import prepare_score_metadata
 from ..sparse_attention import gather_sparse_attention
-from .compressor import c1a_compressor_publish, c2a_compressor_publish
-from .decode_indexer import c1a_index, decode_c2a_indexer
-from .hc import hc_linear
-from .mesh import mesh_post
-from .o_proj_tp import o_proj_hc_post
-from .prefix_ops import attn_output, indexed_output
+from .comm_mesh import hc_linear, mesh_post
+from .compressor import c1a_compressor_publish, c1a_index, c2a_compressor_publish, decode_c2a_indexer
+from .o_proj_tp import attn_output, indexed_output, o_proj_hc_post
 from .qkv_proj_rope import attention_norm_quant, project_combined, seed_project, window_publish
 
 

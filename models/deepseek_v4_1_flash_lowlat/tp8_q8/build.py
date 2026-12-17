@@ -17,6 +17,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
+import pypto.language as pl
 from pypto.ir import DistributedConfig
 from pypto.ir.compiled_program import _to_torch_dtype
 from pypto.runtime import device_runner
@@ -24,11 +25,41 @@ from pypto.runtime._prebuilt import BuildKind, prepare_prebuilt
 
 from golden import TensorSpec, run
 
-from ..config import RESIDENT_Q8
+from ..config import RESIDENT_Q8, TP_SIZE
+from . import INCLUDES, KERNELS
 from . import decode_fwd_lowlat as decode
-from .link import link
-from .pack_weights import prepare_weights
-from .toolchain import compile_host
+from .link import compile_host, link
+
+TARGET_EXPERTS = 15360
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "pack_weights.cpp", include_dirs=INCLUDES)
+def repack(a: pl.InOut[pl.Tensor], b: pl.InOut[pl.Tensor], n: pl.Scalar[pl.INT32]): ...
+
+
+@pl.jit(auto_scope=False)
+def placement(
+    u: pl.InOut[pl.Tensor[[TARGET_EXPERTS, 5, 2, 2560, 64], pl.UINT8]],
+    d: pl.InOut[pl.Tensor[[TARGET_EXPERTS, 20, 320, 128], pl.UINT8]],
+    p: pl.InOut[pl.Tensor[[384, 5, 2, 2560, 64], pl.UINT8]],
+    q: pl.InOut[pl.Tensor[[3, 128, 20, 320, 128], pl.UINT8]],
+):
+    with pl.spmd(64, name_hint="init_main"):
+        repack(u, d, pl.cast(TARGET_EXPERTS, pl.INT32))
+    with pl.spmd(64, name_hint="init_probe"):
+        repack(p, q, pl.cast(384, pl.INT32))
+    return u, d, p, q
+
+
+@pl.jit.host
+def prepare_weights(
+    u: pl.InOut[pl.Tensor[[TP_SIZE, TARGET_EXPERTS, 5, 2, 2560, 64], pl.UINT8]],
+    d: pl.InOut[pl.Tensor[[TP_SIZE, TARGET_EXPERTS, 20, 320, 128], pl.UINT8]],
+    p: pl.InOut[pl.Tensor[[TP_SIZE, 384, 5, 2, 2560, 64], pl.UINT8]],
+    q: pl.InOut[pl.Tensor[[TP_SIZE, 3, 128, 20, 320, 128], pl.UINT8]],
+):
+    for r in pl.range(TP_SIZE):
+        placement(u[r], d[r], p[r], q[r], device=r)
 
 
 def compile_graph(destination, function, specs, *, recurrent=False):

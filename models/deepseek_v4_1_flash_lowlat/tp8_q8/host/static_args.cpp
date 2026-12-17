@@ -6,9 +6,7 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-// Optional specialization of the single-caller, one-live-model path.
-// Preserve invocation headers, task descriptors and all completion state.
-// The fan-in, tensor and scalar arrays are read-only for this fixed graph.
+
 #include "host_build_graph/runtime.h"
 #include "common/host_api.h"
 #include "host_build_graph/shared_memory.h"
@@ -17,8 +15,37 @@
 #include <cstdio>
 #include <cstring>
 #include <vector>
-#include "keep_temps.hpp"
+#include "host_build_graph/host/heap_planner.h"
+#include <cstdlib>
 #include "reuse_layout.hpp"
+
+// Optional specialization of the single-caller, one-live-model path.
+// Preserve invocation headers, task descriptors and all completion state.
+// The fan-in, tensor and scalar arrays are read-only for this fixed graph.
+// The layer descriptors keep raw HBG tensor addresses for all eight
+// sequential steps. The fallback allocator must retain every tensor.
+using Options = simpler::hbg::HeapPlanOptions;
+using Stats = simpler::hbg::HeapPlanStats;
+static uint64_t retained_bytes = 0;
+extern "C" bool normal_heap(OrchestratorState &, int32_t, const Options &,
+                            Stats *) __asm__("__real_" HEAP_PLANNER_NAME);
+extern "C" bool observed_heap(OrchestratorState &, int32_t, const Options &,
+                              Stats *) __asm__("__wrap_" HEAP_PLANNER_NAME);
+extern "C" bool observed_heap(OrchestratorState &state, int32_t total, const Options &flags, Stats *out) {
+    Options keep = flags;
+    keep.max_host_bytes = 1;
+    Stats fallback{};
+    if (!normal_heap(state, total, keep, &fallback))
+        return false;
+    if (fallback.planned_heap_bytes != fallback.raw_heap_bytes || fallback.reused_buffer_count)
+        return false;
+    retained_bytes = fallback.raw_heap_bytes;
+    std::fprintf(stderr, "Observed heap tasks=%d retained=%llu\n", int(total),
+                 (unsigned long long)fallback.raw_heap_bytes);
+    if (out)
+        *out = fallback;
+    return true;
+}
 
 namespace {
 const uint8_t *bound = nullptr;

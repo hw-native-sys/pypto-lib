@@ -7,6 +7,273 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 #pragma once
+
+// Call only after stream completion. One digest per live field, with an
+// independent line per rank. Private activations stay on this machine.
+template <class Lookup>
+void hash_activations(Lookup field, const path &folder, int request, int stop, bool terminal) {
+    int32_t width = 0;
+    field("active_widths").device->read(&width, 4);
+    if (width != 8)
+        throw std::logic_error("invalid activation width");
+    std::ofstream log(folder / "integrity.tsv", std::ios::app);
+    log << request << " " << stop << " " << width;
+    auto add = [&](const char *key, size_t n) {
+        auto &t = field(key);
+        if (!t.device || t.nbytes < n)
+            throw std::logic_error("digest field extent");
+        blob data(n);
+        t.device->read(data.data(), n);
+        unsigned char digest[SHA256_DIGEST_LENGTH];
+        if (!SHA256(data.data(), n, digest))
+            throw std::runtime_error("activation digest");
+        static const char alphabet[] = "0123456789abcdef";
+        log << " " << key << "=";
+        for (auto c : digest)
+            log << alphabet[c >> 4] << alphabet[c & 15];
+    };
+    add("state_tokens", 64);
+    add("state_meta", 9 * 4);
+    add("position_ids", width * 4);
+    add("pre_mix", width * 4 * 4);
+    add("x_hc", width * 4 * 5120 * 4);
+    add("target_hidden_padded", width * 15360 * 2);
+    add("draft_head_hidden", 7 * 5120 * 2);
+    add("draft_ids", 7 * 4);
+    add("confidences", 7 * 4);
+    add("state_cache_pool", 3 * 8 * 1024 * 4);
+    if (terminal) {
+        add("window_cache_pool", field("window_cache_pool").nbytes);
+        add("draft_window_cache", field("draft_window_cache").nbytes);
+    }
+    log << "\n";
+    if (!log.good())
+        throw std::runtime_error("integrity report");
+}
+
+// Included inside namespace host. The shadow stores every byte of every
+// mutable *input*, including all history, the original draft and six pools.
+// One writer per rank on the inference stream. No background host thread.
+class Snapshot {
+    struct Piece {
+        void *live;
+        std::unique_ptr<Allocation> saved;
+    };
+    std::vector<Piece> pieces;
+    int every = 0;
+    int prior = 0;
+    int32_t position = 0;
+    uint64_t bytes = 0;
+    void move(Bound &op, bool reverse) {
+        for (auto &p : pieces) {
+            auto n = p.saved->n;
+            auto a = p.live;
+            auto b = p.saved->ptr;
+            if (reverse)
+                std::swap(a, b);
+            CHECK(aclrtMemcpyAsync(b, n, a, n, ACL_MEMCPY_DEVICE_TO_DEVICE, op.env.stream));
+        }
+    }
+
+  public:
+    Snapshot(const std::vector<TensorArg> &args, bool active) {
+        if (!active)
+            return;
+        every = 1;
+        for (const auto &t : args)
+            if (t.action == "state") {
+                if (!t.device || t.device->ptr != t.ptr || t.device->n != t.nbytes)
+                    throw std::logic_error("checkpoint state view");
+                pieces.push_back({t.ptr, std::make_unique<Allocation>(t.nbytes)});
+                bytes += t.nbytes;
+            }
+        if (pieces.size() != 8 || bytes != 140833920ull)
+            throw std::logic_error("checkpoint shape " + std::to_string(bytes));
+        std::fprintf(stderr, "checkpoint every %d groups, %zu state inputs, %llu bytes\n", every,
+                     pieces.size(), (unsigned long long)bytes);
+    }
+    void begin_request() {
+        prior = 0;
+        position = 0;
+    }
+    void save(Bound &op, int group, int32_t delivered) {
+        // Group zero can always start from the immutable host snapshot.
+        if (!every || !group || group % every)
+            return;
+        move(op, false);
+        prior = group;
+        position = delivered;
+    }
+    int group() const { return prior; }
+    void restore(Bound &op, int rank, const TensorArg &state) {
+        if (!prior)
+            throw std::logic_error("no recovery image");
+        move(op, true);
+        op.env.sync();
+        int32_t header[5]{};
+        state.device->read(header, sizeof(header));
+        if (header[2] != header[3] || header[4] != 7 || (!rank && header[2] != position))
+            throw std::runtime_error("restored cursor mismatch");
+    }
+};
+
+// Included in namespace host. A request can replay at most once. A new
+// response may only be appended after checking *every* previous delivery.
+// In particular, the start/ready timestamps of previous deliveries are
+// retained. Restoring the original snapshot and replaying the prefix are
+// fully charged to the gap preceding the next new delivery.
+namespace recovery {
+inline void require_prefix(const Receipt &old, const Receipt &rebuilt, int j) {
+    const int off = j * 16;
+    const int n = old.count[off];
+    if (n < 1 || n > 8 || n != rebuilt.count[off] ||
+        std::memcmp(old.ids + off, rebuilt.ids + off, n * sizeof(int32_t)))
+        throw std::runtime_error("cannot recover: committed prefix changed");
+}
+
+// Returns the number of correct per-step publications in the invocation.
+// A zero-length publication is a negative replica vote. Any other protocol
+// or position error is fatal, including a duplicated delivery.
+template <class Inbox>
+int receive(Inbox &mailbox, int period, int32_t &delivered, Receipt &attempt, const Receipt &original,
+            int compare, bool active) {
+    for (int j = 0; j < period; ++j) {
+        int off = 16 * j;
+        int next = mailbox.wait(j, delivered, attempt.ids + off, attempt.count + off, active);
+        int n = attempt.count[off];
+        if (!n)
+            return j;
+        if (n < 1 || n > 8 || next != delivered + n)
+            throw std::runtime_error("invalid published stream");
+        if (j < compare)
+            require_prefix(original, attempt, j);
+        delivered = next;
+        attempt.ready[j] = time_ns();
+    }
+    return period;
+}
+
+inline void merge(Receipt &live, const Receipt &attempt, int first, int period, int eos, uint32_t *stop,
+                  uint32_t request) {
+    for (int j = first; j < period; ++j) {
+        const int off = 16 * j;
+        live.count[off] = attempt.count[off];
+        std::memcpy(live.ids + off, attempt.ids + off, 8 * sizeof(int32_t));
+        for (int k = 0; k < live.count[off]; ++k)
+            if (live.ids[off + k] == eos)
+                __atomic_store_n(stop, request, __ATOMIC_RELEASE);
+        live.ready[j] = attempt.ready[j];
+    }
+}
+
+template <class Op, class Fence, class Inbox, class Reset>
+void transaction(Op &op, Fence &barrier, Inbox &mailbox, std::vector<Receipt> &history, int count, int period,
+                 int32_t &delivered, int32_t start, int rank, uint32_t *stop, int eos, int request,
+                 bool &used, Reset reset) {
+    auto &rec = history.at(count);
+    auto *failed = barrier.flags + 16 * (barrier.size + 3);
+    int prefix = 0;
+    for (;;) {
+        op.enqueue();
+        if (!prefix && !rec.queued)
+            rec.queued = time_ns();
+        if (!rank) {
+            Receipt attempt{};
+            int ok = receive(mailbox, period, delivered, attempt, rec, prefix, true);
+            merge(rec, attempt, prefix, ok, eos, stop, request + 1);
+            __atomic_store_n(failed, uint32_t(ok), __ATOMIC_RELEASE);
+        }
+        barrier.after_receipt(period);
+        int ok = __atomic_load_n(failed, __ATOMIC_ACQUIRE);
+        if (ok == period)
+            return;
+        op.env.sync();
+        barrier.wait();
+        if (used || ok < 0 || ok >= period || (count == 0 && ok == 0))
+            throw std::runtime_error("replica verification failed at first q8 or after recovery");
+        used = true;
+        prefix = ok;
+        const auto failure_stamp = time_ns();
+        const int resume = reset(count * period + ok, failure_stamp);
+        if (resume < 0 || resume > count)
+            throw std::logic_error("invalid restart group");
+        if (!rank)
+            mailbox.reset();
+        delivered = start;
+        if (!rank)
+            for (int i = 0; i < resume; ++i)
+                for (int j = 0; j < period; ++j)
+                    delivered += history[i].count[16 * j];
+        barrier.wait();
+        for (int i = resume; i < count; ++i) {
+            op.enqueue();
+            op.env.sync();
+            if (!rank) {
+                Receipt replay{};
+                int n = receive(mailbox, period, delivered, replay, history[i], period, false);
+                if (n != period)
+                    throw std::runtime_error("replica verification failed in prefix replay");
+            }
+            barrier.wait();
+        }
+        if (!rank)
+            std::fprintf(
+                stderr, "Recovery request %d before q8 %d verified %d prior full groups in %.3f ms\n",
+                request, count * period + ok, count - resume, double(time_ns() - failure_stamp) / 1e6);
+    }
+}
+} // namespace recovery
+
+// Record the duration of one already prepared device graph on its own
+// stream. Natural request timing never creates or records these events.
+class DeviceClock {
+    aclrtEvent first = nullptr, last = nullptr;
+    std::ofstream trace;
+    bool active = false;
+    bool ok(int rc, const char *op) {
+        if (!rc)
+            return true;
+        std::fprintf(stderr, "No device event measurement for %s, status %d\n", op, rc);
+        active = false;
+        return false;
+    }
+
+  public:
+    DeviceClock() = default;
+    DeviceClock(const DeviceClock &) = delete;
+    void open(const path &folder) {
+        if (!ok(aclrtCreateEventWithFlag(&first, ACL_EVENT_TIME_LINE), "create start") ||
+            !ok(aclrtCreateEventWithFlag(&last, ACL_EVENT_TIME_LINE), "create end"))
+            return;
+        trace.open(folder / "device.tsv");
+        trace.precision(10);
+        active = true;
+    }
+    void begin(Bound &op) {
+        if (active)
+            ok(aclrtRecordEvent(first, op.env.stream), "start");
+    }
+    void finish(Bound &op) {
+        if (active)
+            ok(aclrtRecordEvent(last, op.env.stream), "end");
+    }
+    void observe(int request, int ordinal) {
+        if (!active)
+            return;
+        // The caller already synchronized the stream. Do not synchronize
+        // here or in any recovery transaction.
+        float ms = 0.f;
+        if (ok(aclrtEventElapsedTime(&ms, first, last), "elapsed"))
+            trace << request << " " << ordinal << " " << double(ms) * 1000. << "\n";
+    }
+    ~DeviceClock() {
+        if (last)
+            aclrtDestroyEvent(last);
+        if (first)
+            aclrtDestroyEvent(first);
+    }
+};
+
 // Included inside namespace host. Same persistent weight allocations and
 // graph, one independent request at a time. Every verified step publishes
 // a receipt at the commit rendezvous.

@@ -6,22 +6,149 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Compact active experts and evaluate intermediate-sharded MXFP4 routed and MXFP8 shared projections."""
+"""Router, stable expert compaction and the interleaved shared and routed FFN."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from ..config import T_PAD, W2_K, D
+from ..config import N_EXPERTS, T_PAD, W2_K, D
+from ..gate import TOPK, T
 from ..hc import MOE_LINEAR_K_TILE, MOE_LINEAR_T_TILE, hc_moe_norm, hc_sinkhorn
 from ..moe_tp import HC_MULT, INTER_TILE
 from ..quant import MX_GROUP
-from .active import one_ffn
-from .checkpoint import up_shared
-from .gate import route_and_compact
-from .hc import hc_linear, hc_norm_quant_from_collapsed
-from .mesh import mesh_post
+from . import INCLUDES, KERNELS
+from .comm_mesh import hc_linear, hc_norm_quant_from_collapsed, mesh_post
 from .qkv_proj_rope import qkv_quant_into
-from .route import SHARED_BLOCKS, shared_columns
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "routed_expert.hpp",
+    aiv_source=KERNELS / "routed_expert.hpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def expert_chain(
+    x: pl.Tensor,
+    sx: pl.Tensor,
+    w13: pl.Tensor,
+    s13: pl.Tensor,
+    w2: pl.Tensor,
+    s2: pl.Tensor,
+    ids: pl.Tensor,
+    count: pl.Tensor,
+    coeff: pl.Tensor,
+    b: pl.Tensor,
+    sb: pl.Tensor,
+    shared: pl.Tensor,
+    ss: pl.Tensor,
+    h: pl.Out[pl.Tensor],
+    sh: pl.Out[pl.Tensor],
+    y: pl.Out[pl.Tensor],
+): ...
+
+
+@pl.jit.inline(auto_scope=False)
+def one_ffn(
+    x: pl.Tensor,
+    sx: pl.Tensor,
+    w13: pl.Tensor,
+    s13: pl.Tensor,
+    w2: pl.Tensor,
+    s2: pl.Tensor,
+    ids: pl.Tensor,
+    count: pl.Tensor,
+    coeff: pl.Tensor,
+    b: pl.Tensor,
+    sb: pl.Tensor,
+    shared: pl.Tensor,
+    ss: pl.Tensor,
+    h: pl.Tensor,
+    sh: pl.Tensor,
+    y: pl.Tensor,
+):
+    with pl.spmd(32, name_hint="ffn_pair", sync_start=True, allow_early_resolve=True):
+        expert_chain(x, sx, w13, s13, w2, s2, ids, count, coeff, b, sb, shared, ss, h, sh, y)
+    return y
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "mx_hidden.hpp", include_dirs=INCLUDES)
+def up_shared(a: pl.Tensor, b: pl.Tensor, y: pl.Out[pl.Tensor], sy: pl.Out[pl.Tensor]): ...
+
+
+SHARED_BLOCKS = 16
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "select_experts.hpp", include_dirs=INCLUDES)
+def select_gate(x: pl.Tensor, bias: pl.Tensor, pairs: pl.Out[pl.Tensor], n: pl.Scalar[pl.INT32]): ...
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "scan_slots.hpp", include_dirs=INCLUDES)
+def compact_gate(
+    pairs: pl.Tensor,
+    ids: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    count: pl.Out[pl.Tensor],
+    rows: pl.Scalar[pl.INT32],
+    n: pl.Scalar[pl.INT32],
+): ...
+
+
+@pl.jit.inline(auto_scope=False)
+def compact(
+    x: pl.Tensor,
+    bias: pl.Tensor,
+    ids: pl.Tensor,
+    weights: pl.Tensor,
+    count: pl.Tensor,
+    rows: pl.Scalar[pl.INT32],
+    n: pl.constexpr,
+):
+    pairs = pl.create_tensor([8, 16], dtype=pl.INT32)
+    with pl.spmd(8, name_hint="rank_rows", allow_early_resolve=True):
+        select_gate(x, bias, pairs, pl.cast(n, pl.INT32))
+    with pl.spmd(1, name_hint="compress_experts", allow_early_resolve=True):
+        compact_gate(pairs, ids, weights, count, rows, pl.cast(n, pl.INT32))
+    return count
+
+
+@pl.jit.extern(core_type="aic", source=KERNELS / "stream_gate.cpp", include_dirs=INCLUDES)
+def raw_scores(x: pl.Tensor, w: pl.Tensor, scores: pl.Out[pl.Tensor], n: pl.Scalar[pl.INT32]): ...
+
+
+@pl.jit.extern(core_type="aic", source=KERNELS / "even_shared.cpp", include_dirs=INCLUDES)
+def shared_columns(
+    x: pl.Tensor,
+    s: pl.Tensor,
+    g: pl.Tensor,
+    sg: pl.Tensor,
+    u: pl.Tensor,
+    su: pl.Tensor,
+    gate: pl.Out[pl.Tensor],
+    up: pl.Out[pl.Tensor],
+): ...
+
+
+@pl.jit.inline(auto_scope=False)
+def route_and_compact(
+    xg_buf: pl.Tensor,
+    gate_w: pl.Tensor,
+    gate_bias: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    active_experts: pl.Tensor,
+    route_weights: pl.Tensor,
+    count: pl.Tensor,
+    slots: pl.constexpr,
+    n_experts: pl.constexpr = N_EXPERTS,
+    topk: pl.constexpr = TOPK,
+):
+    active_tokens = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), T))
+    logits = pl.create_tensor([8, n_experts], dtype=pl.FP32)
+    with pl.spmd(n_experts // 32, name_hint="raw_gate", allow_early_resolve=True):
+        raw_scores(xg_buf, gate_w, logits, pl.cast(n_experts, pl.INT32))
+    return compact(
+        logits, gate_bias, active_experts, route_weights, count, pl.cast(active_tokens, pl.INT32), n_experts
+    )
 
 
 @pl.jit.inline(auto_scope=False)

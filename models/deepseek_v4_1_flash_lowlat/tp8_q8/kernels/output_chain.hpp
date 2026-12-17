@@ -6,6 +6,9 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
+#if !defined(OUTPUT_COMPONENTS)
+#define MX_UPWARD
+#endif
 // A fixed full-cluster cohort. Half of the cube lanes project 64 columns
 // of WO_A, all 32 prefetch WO_B in parallel. No K reductions are split.
 #define CHAIN_O

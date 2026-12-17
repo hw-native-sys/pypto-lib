@@ -23,3 +23,11 @@ The model compiles from PyPTO and the C++ files registered with `@pl.jit.extern`
 | Gate reference, Torch code generation | The Torch backend lacks `tile.mrgsort_format2`, so the CPU validation suite skips this emulation test. | Run the compiled `gate.py` case on A5 and compare target Top6 and draft Top3 with Torch. |
 | CCU AllGather, experimental host graph | The generated CCU task requests an asynchronous context but its launch descriptor omits `may_defer`. | Use PyPTO mesh puts and completion counters. No change to the runtime descriptors is required. |
 | Explicit incore rank-three store and indexed argument to an SPMD wrapper, experimental lowering | Storing a reshaped `[2, 1, 16]` tile can omit one partition size. Passing `x[i]` directly to an explicit incore call in an SPMD context can fail argument mapping. | The mesh uses inline PyPTO helpers. For explicit incore probes use a two-dimensional view and bind the input slice before opening the SPMD region. |
+
+## Resident TP8
+
+The [seven-proposal entry](index.md#resident-tp8-decode-with-seven-dspark-proposals) specializes the 1017 handoff. Its CCEC sources live in `tp8_q8/kernels`. PyPTO can compile a reusable header as a standalone entry or include the same implementation in `layer_chain.cpp`. The MX activation variants select different layouts at compile time.
+
+The CPU evaluates PyPTO's emitted tensor views and records all dependencies. Each step contains 16 mixed layer launches. A launch can begin at the first TP exchange of a layer and continue through the following attention-reuse layers. The longest group covers six layers. The original index generation and DSpark hidden-state captures stay outside these groups. Each mixed launch uses 32 Cube blocks and 64 Vector lanes. A producer writes local BF16 contributions into its own receive window, publishes an epoch after the writes retire and reads the peer contributions in rank order.
+
+The native runner binds the rank-local tensors and peer window addresses once. The host adapter keeps intermediate allocations live across the recorded steps. The static calendar checks the block count and lane mask of each task before using its timing hints.

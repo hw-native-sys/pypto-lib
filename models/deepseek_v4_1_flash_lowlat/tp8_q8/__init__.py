@@ -6,4 +6,15 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Static TP8 resident decode for the DeepSeek V4.1 Flash 1017 checkpoint."""
+"""Static TP8 decode with one resident graph per A5 rank."""
+
+from pathlib import Path
+
+import simpler_setup
+from pypto.runtime import pto_isa_include_dir
+
+HOST = Path(__file__).resolve().parent / "host"
+KERNELS = HOST.parent / "kernels"
+INCLUDES = (pto_isa_include_dir(), KERNELS)
+ASSETS = Path(simpler_setup.__file__).resolve().parent / "_assets"
+STACK = ASSETS / "build/lib/a5"

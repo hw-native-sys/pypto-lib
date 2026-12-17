@@ -10,7 +10,24 @@
 // payloads. Wait for every rank to retire its cross-rank signals before
 // the *next* autoregressive step can send any new notifications.
 #include "core.hpp"
-#include "receipt.hpp"
+
+namespace fast {
+#ifdef __DAV_VEC__
+using words = __gm__ uint32_t *;
+// Tag every aligned 64-bit value with the same positive, increasing state
+// position. The host checks every value. It never infers visibility of all
+// eight token IDs from observing just one notification on a separate line.
+__aicore__ inline void publish_tokens(words dst, words src, uint32_t count, uint32_t pos) {
+    const uint64_t tag = uint64_t(pos) << 32;
+    auto slot = (__gm__ uint64_t *)dst;
+#pragma unroll
+    for (int j = 0; j < 8; ++j)
+        st_dev(tag | uint64_t(ld_dev(src + j, 0)), slot + j, 0);
+    st_dev(tag | uint64_t(count), slot + 8, 0);
+    dsb(DSB_DDR);
+}
+#endif
+} // namespace fast
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
 #ifdef __DAV_VEC__
     using namespace fast;

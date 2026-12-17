@@ -6,25 +6,99 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-// Rank-local native replay of one PyPTO HBG chip program. All ranks run in
-// separate processes on the same host. Disk and H2D are outside the loop.
+
 #include "hbg.hpp"
-#include "mailbox.hpp"
+#include <thread>
+#include <array>
+#include <sys/mman.h>
 #include "platform_comm/comm.h"
 #include "platform_comm/comm_context.h"
 #include <fcntl.h>
-#include <sys/mman.h>
 #include <unistd.h>
 #include <sys/syscall.h>
 #include <linux/futex.h>
-#include <array>
 #include <map>
 #include <sstream>
 #include <cerrno>
 #include <openssl/sha.h>
 #include <sched.h>
 
+// Rank-local native replay of one PyPTO HBG chip program. All ranks run in
+// separate processes on the same host. Disk and H2D are outside the loop.
 namespace host {
+constexpr int MaxReceipts = 8;
+// A single page per request, allocated only for rank zero. The device
+// writes to it after all input, draft and communication state has committed.
+class Mailbox {
+    uint32_t *cpu = nullptr;
+    void *dev = nullptr;
+    static constexpr size_t N = 4096;
+
+  public:
+    void open(int device) {
+        if (cpu)
+            throw std::logic_error("mailbox already open");
+        aclrtHostMemMapCapability capability{};
+        CHECK(aclrtHostMemMapCapabilities(device, ACL_RT_HAC_TYPE_AIV, &capability));
+        if (capability != ACL_RT_HOST_MEM_MAP_SUPPORTED)
+            throw std::runtime_error("AIV mapping of host memory is unavailable");
+        auto mem = mmap(nullptr, N, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mem == MAP_FAILED)
+            throw std::runtime_error("shared receipt memory");
+        cpu = (uint32_t *)mem;
+        std::memset(cpu, 0, N);
+        CHECK(aclrtHostRegister(cpu, N, ACL_HOST_REGISTER_MAPPED, &dev));
+        if (!dev)
+            throw std::runtime_error("mailbox register returned null");
+    }
+    void *address() const { return dev; }
+    void reset() {
+        // Caller has synchronized the previous graph and all ranks.
+        if (cpu)
+            std::memset(cpu, 0, N);
+    }
+    void close() {
+        if (!cpu)
+            return;
+        if (dev)
+            CHECK(aclrtHostUnregister(cpu));
+        if (munmap(cpu, N))
+            throw std::runtime_error("receipt memory release");
+        dev = nullptr;
+        cpu = nullptr;
+    }
+    int32_t wait(int row, int32_t prev, int32_t *ids, int32_t *n, bool active = false) const {
+        static_assert(MaxReceipts * 128 <= N);
+        if (!cpu || row < 0 || row >= MaxReceipts)
+            throw std::logic_error("mailbox index");
+        auto p = reinterpret_cast<uint64_t *>(cpu + 32 * row);
+        int64_t stop = time_ns() + 15000000000LL;
+        auto read = [&](int id, uint32_t previous) {
+            for (uint32_t spin = 1;; spin++) {
+                uint64_t current = __atomic_load_n(p + id, __ATOMIC_ACQUIRE);
+                if (uint32_t(current >> 32) > previous)
+                    return current;
+                if (!(spin & 4095)) {
+                    if (time_ns() >= stop)
+                        throw std::runtime_error("timed out waiting for committed tokens");
+                    if (!active)
+                        std::this_thread::yield();
+                }
+            }
+        };
+        uint64_t item = read(8, uint32_t(prev));
+        const uint32_t tag = uint32_t(item >> 32);
+        *n = int32_t(item);
+        for (int j = 0; j < 8; ++j) {
+            uint64_t value = read(j, uint32_t(prev));
+            if (uint32_t(value >> 32) != tag)
+                throw std::runtime_error("inconsistent token tags");
+            ids[j] = int32_t(value);
+        }
+        return int32_t(tag);
+    }
+};
+
 struct Barrier {
     uint32_t *flags;
     int size;
@@ -196,10 +270,6 @@ struct Receipt {
     int64_t actual_launch = 0;
     int64_t queued = 0, synced = 0, barrier_entry = 0;
 };
-#include "activation_hash.hpp"
-#include "checkpoint.hpp"
-#include "recovery.hpp"
-#include "device_time.hpp"
 #include "request_set.hpp"
 
 int dispatch(int device, int rank, path stack, path folder, path target, int repeats, bool diagnostics) {

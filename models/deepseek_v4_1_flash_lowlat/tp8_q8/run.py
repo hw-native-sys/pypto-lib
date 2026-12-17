@@ -18,8 +18,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import STACK
 from .layout import ENGRAM, RANKS, STEPS
-from .toolchain import STACK
 
 EOS = 1
 

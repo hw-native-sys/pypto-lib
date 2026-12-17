@@ -10,13 +10,12 @@
 
 The CPU first executes the original PyPTO builder with symbolic addresses.
 A chain can then forward all dependencies outside its interval while each
-operation keeps its original, fully evaluated tensor views and scalars.
-"""
+operation keeps its original, fully evaluated tensor views and scalars."""
 
 import re
 
+from . import HOST
 from .layout import RANKS, STEPS
-from .toolchain import HOST
 
 
 def canonical(name):

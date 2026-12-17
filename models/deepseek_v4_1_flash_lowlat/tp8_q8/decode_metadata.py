@@ -48,7 +48,7 @@ from ..decode_metadata import (
     D,
 )
 from ..lm_head import SAMPLED_IDS_PAD
-from .tp_embedding import tp_embedding
+from .comm_mesh import tp_embedding
 
 STATE_META_WIDTH = 9
 

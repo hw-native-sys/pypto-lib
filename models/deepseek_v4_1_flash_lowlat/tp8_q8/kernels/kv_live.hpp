@@ -6,7 +6,9 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-#pragma once
+#if !defined(POOL_LATENT) && !defined(STATIC_LAYER_FRAME)
+#define MX_UPWARD
+#endif
 // One live target row per AIV. The eight window slots are distinct at
 // q_seq_len=8. Keep the four rounded partial sums and the compensated
 // inverse root, then round before RoPE and again before the group-32 map.
@@ -157,3 +159,11 @@ template <bool Preloaded = false> __aicore__ inline void run(args_t args, int ro
 }
 #endif
 } // namespace fast::live_kv
+
+#if !defined(POOL_LATENT) && !defined(STATIC_LAYER_FRAME)
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
+#ifdef __DAV_VEC__
+    fast::live_kv::run(args, get_block_idx(args));
+#endif
+}
+#endif

@@ -49,14 +49,7 @@ from ..config import (
     WEIGHT_BANK_SIZE,
     WINDOW_CACHE_BYTES,
 )
-from ..decode_fwd_lowlat import (
-    HC_MULT,
-    PADDED_ROWS,
-    TARGET_ROWS,
-    WINDOW,
-    D,
-    _torch_dtype,
-)
+from ..decode_fwd_lowlat import HC_MULT, PADDED_ROWS, TARGET_ROWS, WINDOW, D, _torch_dtype
 from ..decode_metadata import (
     REJECTION_STATE_META_WIDTH,
     ROPE_HALF,
@@ -69,11 +62,7 @@ from ..decode_metadata import (
 )
 from ..decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
 from ..dspark_drafter import MAIN_IN
-from ..engram import (
-    ENGRAM_K,
-    ENGRAM_WINDOW_ROWS,
-    KV_OUT_LOCAL,
-)
+from ..engram import ENGRAM_K, ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL
 from ..hc import hc_head_norm, hc_head_norm_store
 from ..lm_head import SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals
 from ..markov import LOGIT_ROWS, MARKOV_RANK
@@ -100,12 +89,11 @@ from ..target_layers import (
     Q_LORA,
     ROPE_DIM,
 )
-from .choose import greedy_propose, verify_rows
 from .comm_mesh import clear_mesh_signals
 from .decode_metadata import decode_accept, decode_prepare
 from .dspark_drafter import dspark_drafter
-from .lm_head import local_lm
-from .lookup import COLUMNS, MAP, N0, N1, fetch_ngrams
+from .engram import COLUMNS, MAP, N0, N1, fetch_ngrams
+from .lm_head import greedy_propose, local_lm, verify_rows
 from .target_layers import decode_fwd
 
 

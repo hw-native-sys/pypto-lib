@@ -27,9 +27,91 @@ from ..qkv_proj_rope import (
     D,
     _window_slot_owner,
 )
-from .checkpoint import up_input, up_query
-from .hc import hc_norm_quant_from_collapsed
-from .linears import index_seed, latent_kv, query_rotate
+from . import INCLUDES, KERNELS
+from .comm_mesh import hc_norm_quant_from_collapsed
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "index_seed.cpp",
+    aiv_source=KERNELS / "index_seed.cpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def index_seed(
+    projected: pl.Tensor,
+    total: pl.Tensor,
+    gamma: pl.Tensor,
+    w: pl.Tensor,
+    sw: pl.Tensor,
+    cos: pl.Tensor,
+    sin: pl.Tensor,
+    latent: pl.Out[pl.Tensor],
+    q: pl.Out[pl.Tensor],
+    sq: pl.Out[pl.Tensor],
+    idx: pl.Out[pl.Tensor],
+    sidx: pl.Out[pl.Tensor],
+): ...
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "stream_query_a.cpp",
+    aiv_source=KERNELS / "stream_query_a.cpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def latent_kv(
+    x: pl.Tensor,
+    s: pl.Tensor,
+    w: pl.Tensor,
+    sw: pl.Tensor,
+    v: pl.Tensor,
+    sv: pl.Tensor,
+    latent: pl.Out[pl.Tensor],
+    sums: pl.Out[pl.Tensor],
+    key: pl.Out[pl.Tensor],
+): ...
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "stream_query_b.cpp",
+    aiv_source=KERNELS / "stream_query_b.cpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def query_rotate(
+    q: pl.Tensor,
+    sq: pl.Tensor,
+    w: pl.Tensor,
+    sw: pl.Tensor,
+    cos: pl.Tensor,
+    sin: pl.Tensor,
+    y: pl.Out[pl.Tensor],
+): ...
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "mx_query.hpp", include_dirs=INCLUDES)
+def up_query(
+    x: pl.Tensor,
+    sums: pl.Tensor,
+    gamma: pl.Tensor,
+    bf: pl.Out[pl.Tensor],
+    y: pl.Out[pl.Tensor],
+    sy: pl.Out[pl.Tensor],
+    count: pl.Scalar[pl.INT32],
+): ...
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "mx_rows.hpp", include_dirs=INCLUDES)
+def up_input(
+    x: pl.Tensor,
+    y: pl.Out[pl.Tensor],
+    sy: pl.Out[pl.Tensor],
+    width: pl.Scalar[pl.INT32],
+    count: pl.Scalar[pl.INT32],
+): ...
 
 
 @pl.jit.inline(auto_scope=False)

@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""V4.1 inverse RoPE, grouped W8A8 MXFP8 output projection, and HC post."""
+"""Attention, inverse RoPE and the two TP8 output projections."""
 
 from __future__ import annotations
 
@@ -15,9 +15,104 @@ import pypto.language.distributed as pld
 
 from ..config import LOCAL_O_GROUPS, LOCAL_O_WIDTH, T_PAD
 from ..o_proj_tp import O_GROUP_IN, D
-from .checkpoint import up_rotate
-from .linears import both_outputs
-from .mesh import mesh_post
+from . import INCLUDES, KERNELS
+from .comm_mesh import mesh_post
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "output_chain.hpp",
+    aiv_source=KERNELS / "output_chain.hpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def both_outputs(
+    x: pl.Tensor,
+    s: pl.Tensor,
+    w: pl.Tensor,
+    sw: pl.Tensor,
+    v: pl.Tensor,
+    sv: pl.Tensor,
+    y: pl.Out[pl.Tensor],
+    sy: pl.Out[pl.Tensor],
+    out: pl.Out[pl.Tensor],
+): ...
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "mx_rotate.cpp", include_dirs=INCLUDES)
+def up_rotate(
+    x: pl.Tensor,
+    c: pl.Tensor,
+    s: pl.Tensor,
+    y: pl.Out[pl.Tensor],
+    sy: pl.Out[pl.Tensor],
+    count: pl.Scalar[pl.INT32],
+): ...
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "indexed_out.cpp",
+    aiv_source=KERNELS / "indexed_out.cpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def indexed_output(
+    pool: pl.Tensor,
+    x: pl.Tensor,
+    sx: pl.Tensor,
+    qb: pl.Tensor,
+    sqb: pl.Tensor,
+    win: pl.Tensor,
+    wi: pl.Tensor,
+    ci: pl.Tensor,
+    sink: pl.Tensor,
+    co: pl.Tensor,
+    sn: pl.Tensor,
+    wa: pl.Tensor,
+    sa: pl.Tensor,
+    wb: pl.Tensor,
+    sb: pl.Tensor,
+    q: pl.Out[pl.Tensor],
+    keys: pl.Out[pl.Tensor],
+    maxima: pl.Out[pl.Tensor],
+    partial: pl.Out[pl.Tensor],
+    mx: pl.Out[pl.Tensor],
+    sf: pl.Out[pl.Tensor],
+    bx: pl.Out[pl.Tensor],
+    bs: pl.Out[pl.Tensor],
+    out: pl.Out[pl.Tensor],
+): ...
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "attn_out.hpp",
+    aiv_source=KERNELS / "attn_out.hpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def attn_output(
+    q: pl.Tensor,
+    win: pl.Tensor,
+    keys: pl.Tensor,
+    wi: pl.Tensor,
+    ci: pl.Tensor,
+    sink: pl.Tensor,
+    co: pl.Tensor,
+    sn: pl.Tensor,
+    wa: pl.Tensor,
+    sa: pl.Tensor,
+    wb: pl.Tensor,
+    sb: pl.Tensor,
+    maxima: pl.Out[pl.Tensor],
+    partial: pl.Out[pl.Tensor],
+    mx: pl.Out[pl.Tensor],
+    sf: pl.Out[pl.Tensor],
+    bx: pl.Out[pl.Tensor],
+    bs: pl.Out[pl.Tensor],
+    out: pl.Out[pl.Tensor],
+): ...
 
 
 @pl.jit.inline(auto_scope=False)
