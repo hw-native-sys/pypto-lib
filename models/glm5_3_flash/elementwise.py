@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """Compensated FP32 arithmetic for GLM decode gates and reductions.
 
 These model primitives retain extra product/reduction bits before the FP32

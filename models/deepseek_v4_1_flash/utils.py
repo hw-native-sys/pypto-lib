@@ -25,6 +25,11 @@ from config import BLOCK_SIZE, FLASH as M
 DECODE_FIXTURE_PREFIX = 8192
 
 
+def is_pr_validation() -> bool:
+    """Limit default parameter sweeps only during pull request device validation."""
+    return os.environ.get("GITHUB_EVENT_NAME") == "pull_request" and "PYPTO_CI_PREPARE_SLOTS" in os.environ
+
+
 def materialize_kernel_source(text: str, *dependencies: Path) -> Path:
     """Cache an extern entry by its compile-time defines and included kernel sources."""
     digest = hashlib.sha256(text.encode())

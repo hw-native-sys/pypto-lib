@@ -14,9 +14,9 @@ requested question using the relevant [model documentation](../models/index.md).
 Confirm that the file has an executable entry point; validate library-only
 operators through a consuming component or layer.
 
-Before running, inspect the entry's `--help`, source, and `# ci:` markers.
-`# ci: no-sim` requires a real device; `# ci: devices=N` requires N allocated
-cards. Parser acceptance alone does not establish validated platform support.
+Before running, inspect the entry's `--help`, source, and header comments.
+`# ci: no-sim` requires a real device. The device header sets the CI card count.
+Parser acceptance alone does not establish validated platform support.
 Run from the repository root with that root on `PYTHONPATH`, and allocate
 devices through the site's allocator rather than probing for an idle card.
 
@@ -29,6 +29,32 @@ output. Require a passing golden comparison or the entry's own forward
 validation summary; exit status alone and `PASS (validation skipped)` do not
 prove numerical correctness. For repeated runs with unchanged numerics, use
 [Save and Replay Golden Data](save-and-replay.md).
+
+## CI device coverage
+
+CI selects runnable entries from changed files and all their transitive
+importers. A helper without a main guard still propagates changes to its
+callers. Files ending in `_draft.py` are excluded. Every executable entry must
+declare either `# devices: 1` or `# devices: 2` before its first Python
+statement. CI rejects missing, duplicate, or invalid device headers.
+Keep CPU utilities callable without a main guard. Each A5 device sweep
+can reserve up to four cards across concurrent entries. The site allocator
+chooses the physical devices.
+
+On A5, PRs run the affected V4.1 Flash entries with fewer row counts for
+Gate, FlashMLA and O-Proj. These cases retain the panel and tile transitions.
+Daily CI and local runs exercise the complete parameter sweeps.
+
+The host prepares binaries, inputs and golden values before submitting a
+device replay. A successful CLI without a replay fails device CI. The job
+summary reports the A5 peak reservation, submit-to-replay p95 and replay
+card-seconds for completed intervals. Submit-to-replay includes launcher
+startup and excludes waiting for the local card budget.
+
+A5 daily performance cases use the same preparation and replay path.
+The replay preserves the validation output before timed rounds overwrite it.
+The host checks this output with the original comparator before reporting
+the measurements. A cache miss during replay fails the case.
 
 ## CLI shape
 

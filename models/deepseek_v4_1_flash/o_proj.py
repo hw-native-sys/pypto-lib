@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 # ci: no-sim
 # VPTO register helpers require real A5 device execution.
 """MX32 output projection for DeepSeek V4.1 Flash."""
@@ -2943,6 +2944,7 @@ if __name__ == "__main__":
     import argparse
     import functools
     from golden import ratio_allclose, run
+    from utils import is_pr_validation
 
     parser = argparse.ArgumentParser(description="V4.1 MX32 output projection validation")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -2968,6 +2970,9 @@ if __name__ == "__main__":
         cases = ((args.tokens, not args.unpadded, args.prefill),)
     elif args.prefill:
         cases = tuple(case for case in cases if case[2])
+    elif is_pr_validation():
+        # Keep the 80/81 and 128/129 transitions and all prefill cases.
+        cases = tuple(case for case in cases if case[0] not in (64, 72, 256))
     if args.runtime_dir is not None and len(cases) != 1:
         parser.error("--runtime-dir replays one case; combine it with --tokens")
     for active, padded, prefill in cases:

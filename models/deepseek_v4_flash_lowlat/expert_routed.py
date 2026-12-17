@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """DeepSeek-V4 MoE routed expert compute over a TP slice of the intermediate dim.
 
 Every rank holds every expert and a 1/TP slice of the intermediate dim, so

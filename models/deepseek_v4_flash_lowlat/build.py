@@ -414,7 +414,3 @@ def main():
     args.report.parent.mkdir(parents=True, exist_ok=True)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps({k: v for k, v in report.items() if k != "sources"}), flush=True)
-
-
-if __name__ == "__main__":
-    main()

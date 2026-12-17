@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """`in_proj_z` in A8W8: hidden -> the gated RMSNorm's gate.
 
     z = x @ W^T            [T, 5120] -> [T, 6144], INT8 both sides, bf16 out

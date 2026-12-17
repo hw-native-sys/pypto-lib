@@ -363,7 +363,7 @@ continues to exercise one eight-head group.
 
 This model uses A2/A3 device CI with at most two devices per entry. Sixteen
 standalone entries use one device; nine distributed entries use TP2 by default
-and declare `# ci: devices=2`. Only the multi-layer `decode_fwd.py` and
+and declare `# devices: 2`. Only the multi-layer `decode_fwd.py` and
 `decode_layer.py` entries retain `# ci: no-sim`. The other twenty-three entries
 run with `-p a2a3 --sim`, including their original golden and state comparisons.
 Both pull-request and daily selectors honor these markers.
@@ -371,10 +371,10 @@ Both pull-request and daily selectors honor these markers.
 PR and daily device sweeps use the same runner, command defaults, logging
 environment, disabled benchmarking, 3600-second queue wait and 900-second
 per-entry execution budget. Entry device counts remain declared by
-`# ci: devices` markers.
+`# devices:` markers.
 
 The composed `decode_swa.py`, `decode_hca.py`, and `decode_csa.py` entries use
-two physical TP ranks by default and declare `# ci: devices=2`. Each rank
+two physical TP ranks by default and declare `# devices: 2`. Each rank
 processes its consecutive head groups. CSA assigns four logical tokens per
 rank and exchanges their query and output rows before projection. Their standalone
 `decode_sparse_attn_swa.py` and `decode_sparse_attn_hca.py` entries use one
@@ -629,7 +629,7 @@ actual overlap and wall-time benefit still require device measurements.
 Generate the chunk artifact without a Worker using:
 
 ```bash
-python -m models.deepseek_v4_flash_lowlat.build \
+python -c 'from models.deepseek_v4_flash_lowlat.build import main; main()' \
   --profile prefill --cache build_output/prefill-cache \
   --report ../experiments/lowlat-prefill/pr1747/builds/prefill-generated.json
 ```
@@ -743,7 +743,7 @@ persist and drain during normal Worker cleanup.
 From the repository root, in the configured PyPTO environment:
 
 ```bash
-python -m models.deepseek_v4_flash_lowlat.build \
+python -c 'from models.deepseek_v4_flash_lowlat.build import main; main()' \
   --profile rsag --devices 0,1,2,3,4,5,6,7 \
   --cache build_output/dspark-bs1-cache \
   --report build_output/dspark-bs1-rsag-generated.json

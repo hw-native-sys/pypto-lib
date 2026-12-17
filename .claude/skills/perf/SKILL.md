@@ -60,9 +60,9 @@ sections for measurement and capture semantics.
    machine's configured pool or `npu-smi info`; never infer it from CPU
    architecture. A simulator cannot provide device performance numbers.
 4. Determine the device count from the requested EP/TP/world size and the
-   target's distributed configuration. Use `# ci: devices=N` for its default
-   case, not as a replacement for explicit world-size arguments. A supplied
-   device list must match the requested workload.
+   target's distributed configuration. Read the default CI allocation
+   from `# devices: 1` or `# devices: 2`. Explicit world-size arguments
+   take precedence. A supplied device list must match the requested workload.
 5. Use the active Python environment and selected PyPTO checkout. Follow
    [setup-env](../setup-env/SKILL.md) when dependencies are missing. Verify
    PTOAS against that checkout's `toolchain/versions.env`; check the actual

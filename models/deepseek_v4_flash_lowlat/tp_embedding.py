@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ci: devices=2
+# devices: 2
 """DeepSeek-V4 Flash token embedding over a TP vocab shard.
 
 Rank r holds embedding rows [r * VOCAB_PER_TP, (r+1) * VOCAB_PER_TP), the same split

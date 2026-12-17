@@ -6,7 +6,6 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ci: no-sim
 """Regeneration source for ``kernels/paged_attention_cce/kernel/rope_qkv_generated.hpp``.
 
 The fused ``paged_attention_rope_cce`` extern embeds a pypto/ptoas-GENERATED
@@ -25,7 +24,7 @@ arithmetic exactly, so the header can be regenerated on demand.
 
 Regenerate with::
 
-    python models/qwen3_14b/rope_qkv_regen.py -p a2a3
+    PYTHONPATH=.:models/qwen3_14b python -c 'import rope_qkv_regen; rope_qkv_regen.regenerate()' -p a2a3
 
 then follow the extraction steps printed at the end of the run.
 
@@ -367,17 +366,12 @@ def _backend_type(platform: str) -> BackendType:
     return BackendType.Ascend910
 
 
-if __name__ == "__main__":
+def regenerate():
     from golden import normalize_config
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3"], default="a2a3")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
-    # CI runs every changed model file as `python <file> -p <platform> -d <device>`,
-    # so the device flag must parse even though this program is compile-only and
-    # never reaches a device.
-    parser.add_argument("-d", "--device", type=int, default=0,
-                        help="accepted for CI-harness uniformity; compile-only, unused.")
     parser.add_argument("-b", "--batch", type=int, default=BATCH_PAD,
                         help="batch used for the dummy seq_lens/slot_mapping shapes; with "
                              "DYNAMIC_BATCH the compiled body is batch-independent, so this "
@@ -396,7 +390,7 @@ if __name__ == "__main__":
     # build_output/_jit_rope_qkv_regen_*/kernels/aiv/rope_qkv.cpp). lower() is
     # codegen-free and artifact-free by contract, so it would leave the header
     # regeneration with nothing to read -- and silently, since the run itself
-    # succeeds and CI never passes --emit-header.
+    # succeeds.
     #
     # The platform goes in explicitly so compile() cannot fall back to the
     # DEFAULT backend and collide with the set_backend_type above.

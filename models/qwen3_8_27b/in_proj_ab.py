@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """`in_proj_a` and `in_proj_b`, fused: the two per-head scalars the gate is made of.
 
     a_proj, b_proj = split(x @ W_ab^T)     [T, 5120] -> two [T, 48], bf16 throughout

@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """The per-token INT8 quantization `down_proj` reads, over the MLP's activation:
 
     act_q[t] = rint(act[t] * 127 / amax_t) ,  act_scale[t] = amax_t / 127

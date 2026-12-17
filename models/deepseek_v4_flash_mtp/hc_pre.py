@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """DeepSeek-V4 hc_pre -- hyper-connection pre-mix, unified over decode and prefill.
 
 x[T, hc, D] holds hc streams of the hidden state (x_flat = x.reshape(T, hc*D)). With the

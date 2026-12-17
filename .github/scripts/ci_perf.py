@@ -83,7 +83,7 @@ def cached_native_only():
     from pypto.runtime.debug import pto_rebuild
 
     def forbidden(*_args, **_kwargs):
-        raise RuntimeError("prepared performance case requires native compilation; prepare it again on CPU")
+        raise RuntimeError("prepared replay requires native compilation; prepare it again on CPU")
 
     # Registration wrappers also load cached sidecars. Guard the common native
     # compiler/linker subprocess boundary, not those cache-aware wrappers.
@@ -261,7 +261,8 @@ def make_capture(original_run, output, selected, case):
         result = original_run(**kwargs)
         payload = {"passed": result.passed, "error": result.error}
         if result.passed:
-            payload["benchmark"] = benchmark_payload(result.bench)
+            payload["benchmark"] = (read_json(output.parent / "benchmark.json")
+                                    if case.get("platform") == "a5" else benchmark_payload(result.bench))
         write_json(output, payload)
         return result
 
@@ -271,7 +272,14 @@ def make_capture(original_run, output, selected, case):
 def run_case(args):
     manifest = load_manifest()
     case = next(case for case in manifest["cases"] if case["case_id"] == args.case)
-    selected = [int(item) for item in os.environ["TASK_DEVICE"].split(",")]
+    entry = ROOT / case["entrypoint"]
+    if case.get("platform") == "a5":
+        from run_device_tests import device_count
+
+        selected = list(range(device_count(entry, entry.read_text())))
+        os.environ["PYPTO_CI_DEVICE_COUNT"] = str(len(selected))
+    else:
+        selected = [int(item) for item in os.environ["TASK_DEVICE"].split(",")]
     if len(selected) != case["device_count"]:
         raise ValueError(f"allocated {len(selected)} devices, case needs {case['device_count']}")
     sys.argv = model_argv(manifest, case, selected)
@@ -283,7 +291,6 @@ def run_case(args):
     import golden
 
     golden.run = make_capture(golden.run, args.output, selected, case)
-    entry = ROOT / case["entrypoint"]
     sys.path.insert(0, str(entry.parent))
     runpy.run_path(str(entry), run_name="__main__")
     if not args.output.is_file():
@@ -357,6 +364,10 @@ def submit_command(case, case_dir, sampling):
                 if key in os.environ})
     capture = [sys.executable, str(ROOT / ".github/scripts/ci_perf.py"), "case",
                "--case", case["case_id"], "--output", str(case_dir / "raw-result.json")]
+    if case.get("platform") == "a5":
+        # The model prepares inputs on the host and submits just the compiled replay.
+        return ["timeout", "-k", "10s", str(PREPARE_TIMEOUT + QUEUE_TIMEOUT),
+                "env", *(f"{key}={value}" for key, value in env.items()), *capture]
     if case.get("suite") == "glm5.3-flash":
         capture += ["--prepared", str(case_dir / "prepared.json")]
         env.update(OMP_NUM_THREADS="8", OPENBLAS_NUM_THREADS="8", MKL_NUM_THREADS="8")
@@ -408,7 +419,7 @@ def run_ci(output, platform="a2a3"):
                 if prepared.returncode:
                     raise ValueError(f"CPU preparation exited {prepared.returncode}; see prepare.log")
             with (case_dir / "run.log").open("w", encoding="utf-8") as log, \
-                 subprocess.Popen(submit_command(case, case_dir, sampling), env=env,
+                 subprocess.Popen(submit_command(case, case_dir, sampling), env=env, cwd=case_dir,
                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                    text=True, encoding="utf-8", errors="replace", bufsize=1) as proc:
                 for line in proc.stdout:
@@ -417,7 +428,7 @@ def run_ci(output, platform="a2a3"):
                 sys.stdout.flush()
             rc = proc.returncode
             if rc != 0:
-                raise ValueError(f"task-submit exited {rc}")
+                raise ValueError(f"performance case exited {rc}")
             metric, median = median_timing(read_json(case_dir / "raw-result.json"), case, sampling, platform)
             results[case_id] = (metric, median)
             print(f"[perf] {case_id}: {median:.2f} us ({metric})", flush=True)
@@ -447,7 +458,7 @@ def main(argv=None):
     prepare = commands.add_parser("prepare", help="Prepare and freeze one GLM case on CPU")
     prepare.add_argument("--case", required=True)
     prepare.add_argument("--output", required=True, type=Path)
-    capture = commands.add_parser("case", help="Capture one model inside its task-submit allocation")
+    capture = commands.add_parser("case", help="Capture one performance case")
     capture.add_argument("--case", required=True)
     capture.add_argument("--output", required=True, type=Path)
     capture.add_argument("--prepared", type=Path)

@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 # ci: no-sim
 """Ascend 950 sparse prefill and decode with inverse RoPE and MXFP8 output."""
 import os
@@ -21,7 +22,7 @@ from config import (
     WINDOW_CACHE_BYTES,
 )
 from quant import MX_GROUP
-from utils import materialize_kernel_source
+from utils import is_pr_validation, materialize_kernel_source
 
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
 WIDTH = LOCAL_H * HEAD_DIM
@@ -476,8 +477,9 @@ def _cases(phase, rows):
     yield False, "rope", rows or 33, 0, INDEX_TOPK
     if rows is not None:
         return
+    row_counts = (0, 1, 33, 128, 129) if is_pr_validation() else (0, 1, 3, 33, 64, 96, 128, 129)
     for keys in (0, INDEX_TOPK):
-        for n in (0, 1, 3, 33, 64, 96, 128, 129):
+        for n in row_counts:
             yield False, "normal", n, 0, keys
         yield False, "normal", 7, 3, keys
         yield False, "normal", 72, 1, keys

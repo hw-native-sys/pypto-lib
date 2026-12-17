@@ -6,8 +6,8 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 2
 # ci: no-sim
-# ci: devices=2
 """MTP3 speculative drafter forward, cache seeding, and fused verify-to-draft bridge."""
 
 import pypto.language as pl

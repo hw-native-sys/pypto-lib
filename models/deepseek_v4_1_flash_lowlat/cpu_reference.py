@@ -8,14 +8,6 @@
 # -----------------------------------------------------------------------------------------------------------
 """Compare tensor-parallel operator references with independent dense CPU Torch computations."""
 
-if __name__ == "__main__" and not __package__:
-    import sys
-    from pathlib import Path
-
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-    __package__ = "models.deepseek_v4_1_flash_lowlat"
-
-
 import torch
 import torch.nn.functional as F
 
@@ -230,7 +222,7 @@ def check_moe():
             torch.testing.assert_close(golden_hc_post(actual, residual, post, comb), ref_hc, rtol=0.008, atol=0.007)
 
 
-if __name__ == "__main__":
+def check_references():
     torch.manual_seed(41)
     for size in (2, 4, 8):
         check_collectives(size)

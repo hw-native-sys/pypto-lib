@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# devices: 1
 """Qwen3.8-27B causal GQA attention core: `o = softmax(q k^T + causal mask) v`, per query head.
 
 `q` arrives already scaled by `head_dim ** -0.5`. Query head `h` reads KV head
