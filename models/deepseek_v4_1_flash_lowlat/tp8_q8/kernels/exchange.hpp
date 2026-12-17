@@ -61,9 +61,16 @@ __aicore__ inline bytes send_payload(bytes partial, bytes bank, int token, int e
     return dst;
 }
 __aicore__ inline void publish(bytes dst, int epoch, int me, int token) {
+#ifdef BOUND_LAYER_VIEWS
+    auto notice = dst + 8 * size_row;
+#endif
     order<PIPE_MTE3, PIPE_S>();
     dsb(DSB_DDR);
+#ifdef BOUND_LAYER_VIEWS
+    st_dev((uint32_t)epoch, (remote)notice, 0);
+#else
     st_dev((uint32_t)epoch, (remote)(dst + 8 * size_row), 0);
+#endif
     dsb(DSB_DDR);
 }
 

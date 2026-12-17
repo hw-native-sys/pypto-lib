@@ -494,11 +494,33 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
     constexpr int Lead = Depth - 1;
     int col = 0;
     int slice = 0;
+#ifdef W13_CURSOR
+    // The reader is two packets ahead of the unpacker. Keep the last
+    // two logical job IDs, including the tail of the last job, so the
+    // consumer never needs a second route lookup or division by five.
+    static_assert(Depth == 3 && Lead == 2 && PerJob == 5);
+    int next_ring = 0, next_packet = 0, next_job = 0, issued = 0, prior = 0, base = 0;
+#endif
     for (int t = 0; t < tiles + Lead; ++t) {
+#ifdef W13_CURSOR
+        const int packet = next_packet, cursor = next_ring, read_job = next_job;
+        next_ring = cursor == 2 ? 0 : cursor + 1;
+        next_packet = packet == 4 ? 0 : packet + 1;
+        next_job += packet == 4;
+        if (!packet)
+            prior = issued;
+#endif
         if (t < tiles) {
+#ifdef W13_CURSOR
+            const int ring = cursor;
+            if (!packet) {
+                issued = work(block_id, read_job, used);
+                col = issued;
+#else
             int ring = t % Depth;
             if (t % PerJob == 0) {
                 col = work(block_id, t / PerJob, used);
+#endif
                 if (col < 4 * used) {
                     col = selected(route, col / 4) * 5 + col % 4;
                     slice = lane;
@@ -507,11 +529,20 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
                     col = selected(route, off + lane < used ? off + lane : off) * 5 + 4;
                     slice = 0;
                 }
+#ifdef W13_CURSOR
+                base = (col * 2 + slice) * PerJob * (Chunk / 4);
+#endif
             }
+#ifndef W13_CURSOR
             int packet = t % PerJob;
+#endif
             if (t >= Depth)
                 take<PIPE_V, PIPE_MTE2>(ring);
+#ifdef W13_CURSOR
+            int offset = base + packet * (Chunk / 4);
+#else
             int offset = ((col * 2 + slice) * PerJob + packet) * (Chunk / 4);
+#endif
 #if defined(W13_HEAD_START)
             if (!early || t >= EarlyChunks)
 #endif
@@ -524,7 +555,11 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
         if (t == 0)
             take<PIPE_MTE2, PIPE_V>(5);
         if (t >= Lead) {
+#ifdef W13_CURSOR
+            const int k = t - Lead, ring = next_ring, buf = k & 1;
+#else
             int k = t - Lead, ring = k % Depth, buf = k % 2;
+#endif
 #ifdef W13_BEGIN_SECOND
             if (early && k < 2)
                 continue;
@@ -563,7 +598,11 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
             order<PIPE_V, PIPE_MTE3>(buf);
             if (k >= Depth)
                 wait_intra_block(PIPE_MTE3, ring);
+#ifdef W13_CURSOR
+            if ((packet < Lead ? prior : issued) >= used * 4)
+#else
             if (work(block_id, k / PerJob, used) >= used * 4)
+#endif
                 copy_ubuf_to_cbuf((block)(L1B + ring * Chunk + lane * 1024), (row)dst, 0, Group * 16, 32, 0,
                                   32);
             else
@@ -576,9 +615,16 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
             else if (!buf && used >= 2)
                 signal<PIPE_MTE3, PIPE_V>(7);
 #endif
+#ifdef W13_CURSOR
+            constexpr int Drain = Lead + 1;
+            if (launches && packet == Drain && read_job) {
+                const int job = read_job - 1;
+                activate(job, jobs, prior, y, sy, used, lane);
+#else
             if (launches && k % PerJob == 5 / Group && k >= PerJob) {
                 int job = k / PerJob - 1;
                 activate(job, jobs, work(block_id, job, used), y, sy, used, lane);
+#endif
                 if (used >= 29 && job == 1)
                     set_intra_block(PIPE_MTE3, 11);
                 if (used >= 15 && used < 29 && job == 0)
@@ -591,7 +637,11 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
         seed_down();
 #endif
     if (launches) {
+#ifdef W13_CURSOR
+        activate(jobs - 1, jobs, issued, y, sy, used, lane);
+#else
         activate(jobs - 1, jobs, work(block_id, jobs - 1, used), y, sy, used, lane);
+#endif
     }
     wait_intra_block(PIPE_S, 12);
     pipe_barrier(PIPE_ALL);

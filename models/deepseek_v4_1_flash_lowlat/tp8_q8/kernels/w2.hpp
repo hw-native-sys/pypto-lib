@@ -283,10 +283,25 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
         to_ub(Table, lut, 256);
     signal<PIPE_MTE2, PIPE_V>(6);
     const int count = slots + 2 * Lead;
+#ifdef W2_CURSOR
+    // With a five-packet lead each successive consumer is on the
+    // next page of a six-page ring. Advance once per loop, including
+    // the drain iterations, without scalar division on the hot path.
+    static_assert(Depth == 6 && Lead == 5 && packed && routed);
+    int next = 0;
+#endif
     for (int t = 0; t < count; ++t) {
+#ifdef W2_CURSOR
+        const int index = next;
+        next = index + 1 == Depth ? 0 : index + 1;
+#endif
         if constexpr (packed) {
             if (t < slots) {
+#ifdef W2_CURSOR
+                const int ring = index;
+#else
                 const int ring = t % Depth;
+#endif
                 if (t >= Depth)
                     take<PIPE_V, PIPE_MTE2>(ring);
                 int expert = t;
@@ -318,7 +333,11 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
         if constexpr (packed) {
             int k = t - Lead;
             if (k >= 0 && k < slots) {
+#ifdef W2_CURSOR
+                int ring = next;
+#else
                 int ring = k % Depth;
+#endif
                 int half = k % 2;
                 int dest = Expand + half * B / 2;
                 take<PIPE_MTE2, PIPE_V>(ring);
@@ -352,7 +371,7 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
         static_assert(packed && routed && (Lead == 3 || Lead == 5));
         if (t >= 2 * Lead) {
             int j = t - 2 * Lead;
-            int ring = j % Depth;
+            int ring = next + 1 == Depth ? 0 : next + 1;
             if (!j)
                 wait_intra_block(PIPE_V, SharedEvent);
             wait_intra_block(PIPE_V, Depth + ring);

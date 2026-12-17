@@ -40,6 +40,8 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define W13_CURSOR
+#define W2_CURSOR
 #define W2_SEED_PAIR
 #define STACK_DRAFT_CHAIN
 #define AO_DENOM_AHEAD
