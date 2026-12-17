@@ -293,7 +293,8 @@ def _c1a_publish_body(
         for lane in pl.range(count):
             token = base + lane
             slot = pl.tile.read(slot_tile, [lane])
-            owner = pl.cast(slot // 128, pl.INDEX) % workers
+            # Two cache rows occupy nine 64-byte lines, so keep each pair on one worker.
+            owner = pl.cast(slot // 2, pl.INDEX) % workers
             if slot < 0:
                 owner = token // 8 % workers
             if owner == worker:
@@ -356,7 +357,7 @@ def c1a_compressor_publish(
     """Normalize and publish MXFP4 rows while retaining the unrotated latent."""
     active_tokens = pl.cast(num_tokens, pl.INT32)
     row_groups = (active_tokens + 2 * C1A_PROJ_M_TILE - 1) // (2 * C1A_PROJ_M_TILE)
-    workers = pl.max(pl.min(pl.min(active_tokens, row_groups * 8), pl.system.available_cluster_count()), 1)
+    workers = pl.max(pl.min(pl.min(active_tokens, row_groups * 8), pl.system.available_aiv_count()), 1)
     flat_cache = pl.reshape(cache, [pl.tensor.dim(cache, 0) * 128, COMPRESSED_CACHE_BYTES])
     # Both fields share the physical cache row pitch.
     scale_cache = flat_cache
@@ -645,6 +646,7 @@ def _c2a_compress(
     token_to_req_indices: pl.Tensor,
     state_block_table: pl.Tensor,
     slots: pl.Tensor,
+    slot_last: pl.Tensor,
     cosine: pl.Tensor,
     sine: pl.Tensor,
     state_cache: pl.InOut[pl.Tensor],
@@ -726,28 +728,37 @@ def _c2a_compress(
                             latent_row = pl.reshape(pooled, [1, 512])
                             pl.store(latent_row, [token, 0], latent)
                             target = pl.tensor.read(slots, [token])
-                            for future in pl.range(token + 1, num_tokens):
-                                future_slot = pl.tensor.read(slots, [future])
-                                same_slot = future_slot == target
-                                if same_slot and target >= 0:
-                                    future_req = pl.tensor.read(token_to_req_indices, [future])
-                                    future_pos = pl.tensor.read(position_ids, [future])
-                                    if (
-                                        future_req >= 0
-                                        and future_req < requests
-                                        and (future_pos >= 0)
-                                        and (future_pos % 2 == 1)
-                                    ):
-                                        future_block = pl.tensor.read(state_block_table, [future_req, 0])
-                                        future_start = pl.tensor.read(query_start_loc, [future_req])
-                                        future_end = pl.tensor.read(query_start_loc, [future_req + 1])
-                                        if (
-                                            future_block >= 0
-                                            and future_block < num_state_blocks
-                                            and (future >= future_start)
-                                            and (future < future_end)
-                                        ):
+                            if partition == "token":
+                                if target >= 0:
+                                    if target < pl.tensor.dim(slot_last, 0):
+                                        last = pl.tensor.read(slot_last, [target])
+                                        if last != pl.cast(token, pl.INT32):
                                             target = pl.cast(-1, pl.INT64)
+                                    else:
+                                        target = pl.cast(-1, pl.INT64)
+                            else:
+                                for future in pl.range(token + 1, num_tokens):
+                                    future_slot = pl.tensor.read(slots, [future])
+                                    same_slot = future_slot == target
+                                    if same_slot and target >= 0:
+                                        future_req = pl.tensor.read(token_to_req_indices, [future])
+                                        future_pos = pl.tensor.read(position_ids, [future])
+                                        if (
+                                            future_req >= 0
+                                            and future_req < requests
+                                            and (future_pos >= 0)
+                                            and (future_pos % 2 == 1)
+                                        ):
+                                            future_block = pl.tensor.read(state_block_table, [future_req, 0])
+                                            future_start = pl.tensor.read(query_start_loc, [future_req])
+                                            future_end = pl.tensor.read(query_start_loc, [future_req + 1])
+                                            if (
+                                                future_block >= 0
+                                                and future_block < num_state_blocks
+                                                and (future >= future_start)
+                                                and (future < future_end)
+                                            ):
+                                                target = pl.cast(-1, pl.INT64)
                             if target >= 0:
                                 _store_c2a_latent(rotated, cosine, sine, token, target, cache_flat)
                         else:
@@ -833,12 +844,41 @@ def c2a_compressor_publish(
     cache_flat = pl.reshape(cache, [cache_rows, COMPRESSED_CACHE_BYTES])
     completed = pl.system.task_invalid()
     if partition == "token":
-        token_workers = pl.max(1, pl.min((active_tokens + 15) // 16, 64))
-        with pl.spmd(token_workers, name_hint="c2a_compress") as pooled:
+        token_workers = pl.max(1, pl.min(pl.min((active_tokens + 15) // 16, 64), pl.system.available_aiv_count()))
+        slot_last = pl.create_tensor([cache_rows], dtype=pl.INT32)
+        with pl.spmd(1, name_hint="c2a_slot_last") as slot_ready:
+            slot_worker = pl.tile.get_block_idx()
+            for request in pl.range(slot_worker, requests):
+                start = pl.max(pl.min(pl.read(query_start_loc, [request]), active_tokens), 0)
+                end = pl.max(pl.min(pl.read(query_start_loc, [request + 1]), active_tokens), start)
+                block = pl.read(state_block_table, [request, 0])
+                valid_block = block >= 0 and block < blocks
+                if valid_block and start < end:
+                    first_position = pl.read(position_ids, [start])
+                    last_position = pl.read(position_ids, [end - 1])
+                    if (
+                        first_position >= 0
+                        and last_position - first_position == end - start - 1
+                    ):
+                        first_odd = start + (first_position + 1) % 2
+                        for token in pl.range(first_odd, end, 2):
+                            if pl.read(token_to_req_indices, [token]) == request:
+                                target = pl.read(slots, [token])
+                                if target >= 0 and target < cache_rows:
+                                    pl.write(slot_last, [target], pl.cast(token, pl.INT32))
+                    else:
+                        for token in pl.range(start, end):
+                            token_position = pl.read(position_ids, [token])
+                            req = pl.read(token_to_req_indices, [token])
+                            if req == request and token_position >= 0 and token_position % 2 == 1:
+                                target = pl.read(slots, [token])
+                                if target >= 0 and target < cache_rows:
+                                    pl.write(slot_last, [target], pl.cast(token, pl.INT32))
+        with pl.spmd(token_workers, name_hint="c2a_compress", deps=[slot_ready]) as pooled:
             pooled_state, pooled_latent, pooled_cache = _c2a_compress(
                 kv_proj, score_proj, position_ids, norm_weight,
                 mapped_starts, mapped_requests, mapped_blocks,
-                slots, cosine, sine,
+                slots, slot_last, cosine, sine,
                 native_flat, latent,
                 cache_flat, active_tokens, native_count,
                 phase_begin=0, phase_end=1, partition="token",
@@ -873,7 +913,7 @@ def c2a_compressor_publish(
             _c2a_compress(
                 kv_proj, score_proj, position_ids, norm_weight,
                 mapped_starts, mapped_requests, mapped_blocks,
-                slots, cosine, sine,
+                slots, slots, cosine, sine,
                 native_flat, latent,
                 cache_flat, active_tokens, native_count,
                 phase_begin=0, phase_end=2, partition="request",
