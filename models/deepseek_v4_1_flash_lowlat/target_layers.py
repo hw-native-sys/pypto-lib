@@ -47,7 +47,7 @@ from .config import (
     FLASH as M,
 )
 from .config import MOE_INTER_LOCAL as MOE_INTER
-from .decode_attn_tp import (
+from models.deepseek_v4_1_flash_lowlat.decode_attn_tp import (
     decode_c1a_full,
     decode_c1a_reindex,
     decode_c1a_reuse,

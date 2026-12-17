@@ -95,7 +95,7 @@ from .markov import LOGIT_ROWS, MARKOV_RANK, markov_propose
 from .quant import unpack_quantized_cache
 from .rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
 from .sample import PROPOSAL_STREAM, dspark_rejection_sample, golden_uniform
-from .target_layers import (
+from models.deepseek_v4_1_flash_lowlat.target_layers import (
     C2A_SOURCE_COUNT,
     COMPRESSED_SOURCE_UNITS,
     DSPARK_MAIN_IN,
