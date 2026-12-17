@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from .comm_mesh import golden_comm, golden_mesh, mesh_case_inputs
-from .config import FLASH, ROUTED_INTER_TILE, ROUTED_W13_N_TILE, ROUTED_W2_N_TILE, T_PAD, D, T
+from .config import D, DRAFT_T, FLASH, ROUTED_INTER_TILE, ROUTED_W13_N_TILE, ROUTED_W2_N_TILE, T, T_PAD
 from .hc import golden_hc_post
 from .moe_tp import golden_moe_partial, golden_routes
 from .o_proj_tp import golden_o_partial
@@ -72,7 +72,7 @@ def check_collectives(tp):
     post = torch.rand(T_PAD, FLASH.hc_mult)
     comb = torch.rand(T_PAD, FLASH.hc_mult, FLASH.hc_mult)
     golden_comm(dict(inputs=inputs, outputs=outputs, states=states, residual=residual, post=post, comb=comb))
-    for step in range(4):
+    for step, hc_rows in enumerate((T, T, DRAFT_T, T)):
         local = inputs[:, step].float()
         if step:
             local = (local + residual[:, 0]).bfloat16().float()
@@ -81,7 +81,7 @@ def check_collectives(tp):
         torch.testing.assert_close(outputs[:, step], summed.expand(tp, -1, -1), rtol=0, atol=0)
         hc_partials = (inputs[:, step].float() + summed.float()).bfloat16()
         hc_sum = sum(hc_partials.float().unbind(0)).bfloat16()
-        hc_sum[T:] = 0
+        hc_sum[hc_rows:] = 0
         value = hc_sum.float()[:, None] * post[:, :, None]
         for k in range(FLASH.hc_mult):
             value = torch.addcmul(value.double(), residual[:, k:k + 1].double(), comb[:, k, :, None].double()).float()

@@ -887,7 +887,7 @@ def engram_rank(
         ready = engram(ids, table, scales, bank, 1, projection, projection_scale, gain, hidden, output[bank],
                        window, signal, rank, ready, pl.system.task_invalid(), mask_zero_rows=False)
     anchor = pl.reshape(output[1], [T_PAD * HC_MULT * D])
-    clear_mesh_signals(anchor, signal)
+    clear_mesh_signals(anchor, signal, TP_SIZE)
     return output
 
 
