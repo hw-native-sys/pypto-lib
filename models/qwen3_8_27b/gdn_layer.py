@@ -17,13 +17,15 @@
 
 The layer reads and updates a caller-owned recurrent state row and returns O.
 """
+from functools import cache
+
 from models.qwen3_8_27b import chunk_cumsum, scaled_dot_kkt, wy_fast, chunk_h, chunk_o_pipe
 import pypto.language as pl
 import torch
 
 from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE, DISPATCH_TOKENS, cumsum_ref
 from models.qwen3_8_27b.chunk_h import FSTATE_DYN, chunk_h_ref, compare_final_state, row_base_table
-from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_5_0_8B, QWEN3_8_27B
 from models.qwen3_8_27b.delta_rule_reference import chunk_o_ref
 from models.qwen3_8_27b.reference import frob_ok, make_inputs, to_hT
 from models.qwen3_8_27b.scaled_dot_kkt import kkt_ref
@@ -41,8 +43,7 @@ D = QWEN3_8_27B.linear_value_head_dim       # head dimension
 VAL_WIDTH = H * D
 
 # validation
-# The minimum dispatch, then two of them. One chunk is below DISPATCH_TOKENS, so this
-# entry has no single-chunk case.
+# The minimum 27B dispatch and twice that length.
 DEFAULT_CASES = (512, 1024)
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
@@ -152,22 +153,19 @@ def delta_rule_ref(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     return st
 
 
-_INPUTS: dict = {}
-
-
-def _inputs(t: int) -> dict:
-    """The drawn q, k, v, beta and g, memoised so the five specs pay for them once."""
-    key = t
-    if key not in _INPUTS:
-        _INPUTS[key] = make_inputs(t, H, D, HG)
-    return _INPUTS[key]
-
-
 def build_tensor_specs(t: int = BENCH_SEQ, resume: bool = False,
                        starts: tuple[int, ...] = (0,),
                        owner_starts: tuple[int, ...] = (0,),
-                       state_rows: tuple[int, ...] = (2,), pool_rows: int = 4):
+                       state_rows: tuple[int, ...] = (2,), pool_rows: int = 4, *,
+                       config=QWEN3_8_27B):
     from golden import TensorSpec
+
+    heads, key_heads = config.linear_num_value_heads, config.linear_num_key_heads
+    head_dim = config.linear_value_head_dim
+
+    @cache
+    def inputs():
+        return make_inputs(t, heads, head_dim, key_heads)
 
     def init_tril():
         return torch.tril(torch.ones(CHUNK_TILE, CHUNK_TILE, dtype=torch.float32))
@@ -179,7 +177,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, resume: bool = False,
 
     def draw(key, transform=None):
         def make():
-            value = _inputs(t)[key]
+            value = inputs()[key]
             return transform(value) if transform is not None else value
 
         return make
@@ -192,18 +190,18 @@ def build_tensor_specs(t: int = BENCH_SEQ, resume: bool = False,
     ends = owner_starts[1:] + (t,)
 
     def pool():
-        rows = torch.full((pool_rows, H, D, D), -1.0, dtype=torch.float32)
+        rows = torch.full((pool_rows, heads, head_dim, head_dim), -1.0, dtype=torch.float32)
         for owner, row in enumerate(state_rows):
             gen = torch.Generator().manual_seed(91 + owner)
-            rows[row] = (torch.randn(H, D, D, generator=gen) * 0.02 if resume else 0.0)
+            rows[row] = (torch.randn(heads, head_dim, head_dim, generator=gen) * 0.02 if resume else 0.0)
         return rows
 
     return [
-        TensorSpec("q", [t, HG, D], torch.float16, init_value=draw("q")),
-        TensorSpec("k", [t, HG, D], torch.float16, init_value=draw("k")),
-        TensorSpec("v", [t, H, D], torch.float16, init_value=draw("v")),
-        TensorSpec("g", [t, H], torch.float32, init_value=draw("g")),
-        TensorSpec("beta", [H, t], torch.float32,
+        TensorSpec("q", [t, key_heads, head_dim], torch.float16, init_value=draw("q")),
+        TensorSpec("k", [t, key_heads, head_dim], torch.float16, init_value=draw("k")),
+        TensorSpec("v", [t, heads, head_dim], torch.float16, init_value=draw("v")),
+        TensorSpec("g", [t, heads], torch.float32, init_value=draw("g")),
+        TensorSpec("beta", [heads, t], torch.float32,
                    init_value=draw("beta", to_hT)),
         TensorSpec("tril", [CHUNK_TILE, CHUNK_TILE], torch.float32, init_value=init_tril),
         TensorSpec("mask_strict", [CHUNK_TILE, CHUNK_TILE], torch.float32,
@@ -220,8 +218,8 @@ def build_tensor_specs(t: int = BENCH_SEQ, resume: bool = False,
                    init_value=lambda: torch.tensor(state_rows, dtype=torch.int32)),
         TensorSpec("row_ends", [len(ends)], torch.int32,
                    init_value=lambda: torch.tensor(ends, dtype=torch.int32)),
-        TensorSpec("final_state", [pool_rows, H, D, D], torch.float32, init_value=pool),
-        TensorSpec("o_out", [t, H, D], torch.float16),
+        TensorSpec("final_state", [pool_rows, heads, head_dim, head_dim], torch.float32, init_value=pool),
+        TensorSpec("o_out", [t, heads, head_dim], torch.float16),
     ]
 
 
@@ -265,13 +263,17 @@ if __name__ == "__main__":
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
     args = parser.parse_args()
-    cases = [args.seq_len] if args.seq_len else list(DEFAULT_CASES)
+    lengths = [args.seq_len] if args.seq_len else DEFAULT_CASES
+    cases = [(QWEN3_8_27B, t) for t in lengths]
+    # Explicit lengths and saved fixtures use the 27B shapes for replay.
+    if args.seq_len is None and not args.save_data:
+        cases.append((QWEN3_5_0_8B, DISPATCH_TOKENS))
     if args.seq_len and args.seq_len % DISPATCH_TOKENS:
         parser.error(f"--seq-len must be a multiple of DISPATCH_TOKENS={DISPATCH_TOKENS}")
     if len(cases) > 1 and (args.golden_data or args.runtime_dir):
         parser.error("--golden-data and --runtime-dir carry one shape; name it with --seq-len")
 
-    for t in cases:
+    for config, t in cases:
         if args.packed:
             starts = tuple(int(value) for value in args.row_starts.split(","))
             owner_starts = starts
@@ -284,12 +286,13 @@ if __name__ == "__main__":
             starts = (0, 256) if t >= 512 else (0,)
             owner_starts, state_rows, pool_rows = (0,), (2,), 4
             label = f" starts={starts}"
-        print(f"[case] gdn_layer T={t}{label} resume={args.resume}", flush=True)
+        print(f"[case] gdn_layer {config.name} T={t}{label} resume={args.resume}", flush=True)
         result = run(
-            fn=build_kernel(rows=len(state_rows)),
+            fn=build_kernel(rows=len(state_rows), heads=config.linear_num_value_heads,
+                            key_heads=config.linear_num_key_heads),
             specs=build_tensor_specs(t=t, resume=args.resume, starts=starts,
                                      owner_starts=owner_starts, state_rows=state_rows,
-                                     pool_rows=pool_rows),
+                                     pool_rows=pool_rows, config=config),
             golden_fn=golden_gdn_layer,
             golden_data=args.golden_data,
             runtime_dir=args.runtime_dir,
@@ -304,4 +307,4 @@ if __name__ == "__main__":
                 print(result.error)
             # Stop at the first failure: one device failure poisons the chip run lane, so
             # every later case in this process reports a failure it did not cause.
-            raise SystemExit(f"FAILED at T={t}")
+            raise SystemExit(f"FAILED at {config.name} T={t}")
