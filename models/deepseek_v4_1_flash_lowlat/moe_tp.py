@@ -61,7 +61,7 @@ from .quant import (
     unpack_mx_b_scale,
 )
 
-from .routed_expert import mega_moe
+from models.deepseek_v4_1_flash_lowlat.routed_expert import mega_moe
 
 HC_MULT = FLASH.hc_mult
 LIMIT = FLASH.swiglu_limit
