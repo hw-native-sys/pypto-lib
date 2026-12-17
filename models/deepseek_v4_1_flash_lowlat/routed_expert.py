@@ -9,6 +9,7 @@
 """Dual-AIV MXFP4 routed expert projections and MXFP8 activation epilogues."""
 
 import pypto.language as pl
+import pypto.language.distributed as pld
 
 from .config import (
     D, FLASH, MX_GROUP, ROUTED_INTER_TILE, ROUTED_W13_K_TILE, ROUTED_W13_N_TILE, ROUTED_W13_PANELS,
@@ -208,7 +209,7 @@ def _mega_moe_cube(
     x: pl.Tensor, sx: pl.Tensor, w13: pl.Tensor, s13: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor,
     ids: pl.Tensor, count: pl.Tensor, coeff: pl.Tensor, shared_x: pl.Tensor, shared_sx: pl.Tensor,
     shared_w: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], shared_sw: pl.Tensor,
-    payload: pl.Out[pl.Tensor], backing: pl.Out[pl.Tensor], partial: pl.Out[pl.Tensor],
+    partial: pl.InOut[pld.DistributedTensor], payload: pl.Out[pl.Tensor], backing: pl.Out[pl.Tensor],
 ):
     pl.func_attr({"split_aiv": True})
     w13_ring = pl.system.reserve_buffer(name="w13_weights", size=W13_WEIGHT_RING)
@@ -308,7 +309,7 @@ def _mega_moe_cube(
                     acc = _w2_mx_step(a, sa, b, sb, acc, packet + 128, 128, W2_PACKET - 128)
                     pl.system.tfree_to_aiv(b, id=2)
                 pl.system.tpush_to_aiv(acc, split=1, id=3)
-    return payload, backing, partial
+    return partial, payload, backing
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -316,7 +317,8 @@ def _mega_moe_vector(
     x: pl.Tensor, sx: pl.Tensor, w13: pl.Tensor, s13: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor,
     ids: pl.Tensor, count: pl.Tensor, coeff: pl.Tensor, shared_x: pl.Tensor, shared_sx: pl.Tensor,
     shared_w: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], shared_sw: pl.Tensor,
-    payload: pl.Out[pl.Tensor], backing: pl.Out[pl.Tensor], partial: pl.Out[pl.Tensor],
+    partial: pl.InOut[pld.DistributedTensor], payload: pl.Out[pl.Tensor], backing: pl.Out[pl.Tensor],
+    wire_row: pl.Scalar[pl.INDEX],
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     w13_peer = pl.system.import_peer_buffer(name="w13_weights", peer_func="_mega_moe_cube")
@@ -391,8 +393,8 @@ def _mega_moe_vector(
             weighted = pl.row_expand_mul(acc, factors)
             pl.system.tfree_to_aic(acc, id=3)
             total = pl.add(total, weighted)
-        partial = pl.store(pl.cast(total, pl.BF16, mode="rint"), [row, panel * W2_N], partial)
-    return payload, backing, partial
+        partial = pl.store(pl.cast(total, pl.BF16, mode="rint"), [wire_row + row, panel * W2_N], partial)
+    return partial, payload, backing
 
 
 @pl.jit.incore(level=pl.Level.CORE_GROUP)
@@ -400,12 +402,15 @@ def mega_moe(
     x: pl.Tensor, sx: pl.Tensor, w13: pl.Tensor, s13: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor,
     ids: pl.Tensor, count: pl.Tensor, coeff: pl.Tensor, shared_x: pl.Tensor, shared_sx: pl.Tensor,
     shared_w: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], shared_sw: pl.Tensor,
-    payload: pl.Out[pl.Tensor], backing: pl.Out[pl.Tensor], partial: pl.Out[pl.Tensor],
+    partial: pl.InOut[pld.DistributedTensor], payload: pl.Out[pl.Tensor], backing: pl.Out[pl.Tensor],
+    wire_row: pl.Scalar[pl.INDEX],
 ):
-    payload, backing, partial = _mega_moe_cube(
-        x, sx, w13, s13, w2, s2, ids, count, coeff, shared_x, shared_sx, shared_w, shared_sw, payload, backing, partial,
+    partial, payload, backing = _mega_moe_cube(
+        x, sx, w13, s13, w2, s2, ids, count, coeff, shared_x, shared_sx, shared_w, shared_sw,
+        partial, payload, backing,
     )
-    payload, backing, partial = _mega_moe_vector(
-        x, sx, w13, s13, w2, s2, ids, count, coeff, shared_x, shared_sx, shared_w, shared_sw, payload, backing, partial,
+    partial, payload, backing = _mega_moe_vector(
+        x, sx, w13, s13, w2, s2, ids, count, coeff, shared_x, shared_sx, shared_w, shared_sw,
+        partial, payload, backing, wire_row,
     )
-    return payload, backing, partial
+    return partial, payload, backing

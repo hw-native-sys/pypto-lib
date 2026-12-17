@@ -25,7 +25,13 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
+from .comm_mesh import (
+    MESH_SIGNAL_ROWS,
+    MESH_WINDOW_ROWS,
+    clear_mesh_signals,
+    mesh_pull_hc_post_collapse,
+    mesh_wire_row,
+)
 from .config import (
     FLASH as M,
 )
@@ -444,9 +450,9 @@ def _project_hc_post(
             pl.store(data, [0, tile * 64], quant)
             pl.store(pl.reshape(scale, [1, 32]), [0, tile * 32], scales_b)
 
-    partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     wb: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wo_b[:, :]
     out_workers = pl.min(D // O_OUT_TILE, pl.system.available_cluster_count())
+    wire_row = mesh_wire_row(rank, epoch)
     for worker in pl.spmd(out_workers, name_hint="proj_o_b", allow_early_resolve=True):
         for block in pl.range(worker, D // O_OUT_TILE, pl.tile.get_block_num()):
             col = block * O_OUT_TILE
@@ -454,9 +460,9 @@ def _project_hc_post(
                 quant, scales_b, wb, wo_b_scale, 0, 0, col, LOCAL_O_WIDTH, 256, O_OUT_TILE,
                 banks=1, batched_nz=False, scale_slot=0,
             )
-            pl.store(partial_tile, [0, col], partial)
-    all_reduce_mesh_hc_post_collapse(
-        partial, residual, post_mix, residual_mix, output, mesh_window, mesh_signal, rank, epoch, rows,
+            pl.store(partial_tile, [wire_row, col], mesh_window)
+    mesh_pull_hc_post_collapse(
+        residual, post_mix, residual_mix, output, mesh_window, mesh_signal, rank, epoch, rows,
         pre_mix, collapsed, sq_partials, active_only, collapse=active_only,
     )
     return output, scales_b

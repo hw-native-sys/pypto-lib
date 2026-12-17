@@ -9,7 +9,7 @@ The model compiles from PyPTO and the C++ files registered with `@pl.jit.extern`
 | Q-A and KV, Q-B and window publication | PyPTO in `qkv_proj_rope.py` | On reuse layers the first mixed launch handles Q-A and KV. After normalization a second mixed launch computes Q-B and publishes KV on separate vector lanes. Other layers retain independent work. |
 | Router | PyPTO in `gate.py` | The 384-expert target uses narrower projection tiles and parallel row selection followed by ordered compaction. The draft keeps its own Top3 selection. |
 | Shared and routed experts | PyPTO in `moe_tp.py` and `routed_expert.py` | The shared projection overlaps routing. The mixed routed kernel streams expanded FP4 panels to the Cube and combines the results with the shared contribution. |
-| Mesh and HC | PyPTO in `comm_mesh.py` | Each rank publishes all outgoing rows before its reducers wait for peers. For six-row HC, each reducer waits only for its own pair of rows. |
+| Mesh and HC | PyPTO in `comm_mesh.py` | Embeddings push outgoing rows before reduction; attention output projection and MoE write directly to `mesh_window` and pull peer slices while preloading residual and HC tiles behind the bank wait. |
 | LM head, Markov and rejection sampling | PyPTO in `lm_head.py`, `markov.py` and `sample.py` | TP8 exchanges active logit rows when 64 AIVs are available. Markov reduces panel maxima in parallel. Categorical sampling retains the order of block sums. |
 | Sparse gather, index scoring and selection | Existing C++ externs in `sparse_attention.py`, `decode_indexer.py` and `lightning_indexer.py` | The index query projection is PyPTO. The model retains the existing A5 attention and selection kernels. |
 

@@ -23,7 +23,13 @@ import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
 
-from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
+from .comm_mesh import (
+    MESH_SIGNAL_ROWS,
+    MESH_WINDOW_ROWS,
+    clear_mesh_signals,
+    mesh_pull_hc_post_collapse,
+    mesh_wire_row,
+)
 from .config import (
     D,
     FLASH,
@@ -177,21 +183,21 @@ def moe_tp(
 
     payload = pl.create_tensor([slots * T_PAD, W2_K], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([slots, T_PAD * (W2_K // MX_GROUP)], dtype=pl.FP8E8M0)
-    partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     shared_nz: pl.Tensor[shared_w2.shape, pl.FP8E4M3FN, pl.NZ] = shared_w2[:]
+    wire_row = mesh_wire_row(rank, epoch)
     with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_moe", sync_start=True, allow_early_resolve=True):
-        payload, scales, partial_bf16 = mega_moe(
+        mesh_window, payload, scales = mega_moe(
             x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
-            shared_payload, shared_backing, shared_nz, shared_s2, payload, scales, partial_bf16,
+            shared_payload, shared_backing, shared_nz, shared_s2, mesh_window, payload, scales, wire_row,
         )
     if emit_collapse:
-        mesh_done = all_reduce_mesh_hc_post_collapse(
-            partial_bf16, residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
+        mesh_done = mesh_pull_hc_post_collapse(
+            residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
             next_mix, next_collapsed, next_sq, active_only, collapse=True,
         )
     else:
-        mesh_done = all_reduce_mesh_hc_post_collapse(
-            partial_bf16, residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
+        mesh_done = mesh_pull_hc_post_collapse(
+            residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
             next_mix, next_collapsed, next_sq, active_only, collapse=False,
         )
     return output, active_experts, coefficients, count, shared_backing, scales, mesh_done

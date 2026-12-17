@@ -10,6 +10,8 @@
 # ci: no-sim
 """Single-hop BF16 mesh reduction and fused HC residual update."""
 
+from __future__ import annotations
+
 if __name__ == "__main__" and not __package__:
     import sys
     from pathlib import Path
@@ -24,7 +26,7 @@ import pypto.language.distributed as pld
 from .config import D, DRAFT_T, FLASH, T, T_PAD, TP_SIZE
 from .hc import (
     HC_COL_TILE, HC_PARTIAL_STRIDE, NORM_EPS, ZERO_INV_RMS, golden_hc_head_norm, golden_hc_post,
-    hc_norm_quant_from_collapsed, hc_post_tile_collapse,
+    hc_norm_quant_from_collapsed, hc_post_preloaded_collapse, hc_post_tile_collapse,
 )
 from .quant import _quantize_mxfp8_activation, golden_mx_a_codes
 
@@ -32,63 +34,57 @@ HC_MULT = FLASH.hc_mult
 MESH_WINDOW_ROWS = 2 * TP_SIZE * T_PAD
 MESH_CHUNK_COLS = 2560
 MESH_ROW_GROUPS = 3
-# Each data bank has one completion counter per pair of active rows.
-MESH_SIGNAL_ROWS = 2 * MESH_ROW_GROUPS
+# One completion counter per alternating data bank.
+MESH_SIGNAL_ROWS = 2
 MESH_REDUCE_TILE = 128
+if TP_SIZE not in (1, 2, 4, 8):
+    raise ValueError(f"Unsupported TP_SIZE={TP_SIZE} for mesh reduction")
 
 
 @pl.jit.inline(auto_scope=False)
 def _mesh_publish(
     partial: pl.Tensor, window: pld.DistributedTensor, signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32], lane: pl.Scalar[pl.INDEX], rows: pl.constexpr, groups: pl.constexpr,
+    rank: pl.Scalar[pl.INT32], lane: pl.Scalar[pl.INDEX], rows: pl.constexpr,
 ):
     # Complete every outbound put and notify before any local worker waits for peers.
-    sends = groups * (TP_SIZE - 1)
+    sends = TP_SIZE - 1
     workers = pl.min(sends, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="mesh_publish") as published:
         for send in pl.range(pl.tile.get_block_idx(), sends, pl.tile.get_block_num()):
-            peer = send % (TP_SIZE - 1)
+            peer = send
             if peer >= rank:
                 peer = peer + 1
             bank = lane // (TP_SIZE * T_PAD)
             my_row = lane + pl.cast(rank, pl.INDEX) * T_PAD
-            if groups == MESH_ROW_GROUPS:
-                group = send // (TP_SIZE - 1)
-                start = 2 * group
-                pld.tensor.put(
-                    dst=window, peer=peer, src=partial, dst_offsets=[my_row + start, 0], src_offsets=[start, 0],
-                    shape=[2, D], chunk_rows=2, chunk_cols=D,
-                )
-                counter = bank * MESH_ROW_GROUPS + group
-                pld.system.notify(target=signal, peer=peer, offsets=[counter, 0], value=1, op=pld.NotifyOp.AtomicAdd)
-            else:
-                pld.tensor.put(
-                    dst=window, peer=peer, src=partial, dst_offsets=[my_row, 0], src_offsets=[0, 0],
-                    shape=[rows, D], chunk_rows=rows, chunk_cols=MESH_CHUNK_COLS,
-                )
-                for index in pl.unroll(MESH_ROW_GROUPS):
-                    slot = bank * MESH_ROW_GROUPS + index
-                    pld.system.notify(target=signal, peer=peer, offsets=[slot, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+            pld.tensor.put(
+                dst=window, peer=peer, src=partial, dst_offsets=[my_row, 0], src_offsets=[0, 0],
+                shape=[rows, D], chunk_rows=rows, chunk_cols=MESH_CHUNK_COLS,
+            )
+            pld.system.notify(target=signal, peer=peer, offsets=[bank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
     return published
 
 
 @pl.jit.inline(auto_scope=False)
-def _mesh_wait(mesh_signal: pld.DistributedTensor, epoch: pl.Scalar[pl.INT32], group: pl.Scalar[pl.INDEX]):
+def _mesh_wait(mesh_signal: pld.DistributedTensor, epoch: pl.Scalar[pl.INT32]):
     bank = pl.cast((epoch - 1) % 2, pl.INDEX)
     expected = pl.cast(((epoch + 1) // 2) * (TP_SIZE - 1), pl.INT32)
-    counter = bank * MESH_ROW_GROUPS + group
-    pld.system.wait(signal=mesh_signal, offsets=[counter, 0], expected=expected, cmp=pld.WaitCmp.Ge)
+    pld.system.wait(signal=mesh_signal, offsets=[bank, 0], expected=expected, cmp=pld.WaitCmp.Ge)
 
 
 @pl.jit.inline(auto_scope=False)
-def _mesh_sum(partial: pl.Tensor, window: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
-              lane: pl.Scalar[pl.INDEX], t: pl.Scalar[pl.INDEX], d0: pl.Scalar[pl.INDEX], rows: pl.constexpr,
-              width: pl.constexpr, valid_rows: pl.Scalar[pl.INDEX]):
+def _mesh_sum_from_local(
+    local: pl.Tile[[rows, width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    window: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
+    lane: pl.Scalar[pl.INDEX], t: pl.Scalar[pl.INDEX], d0: pl.Scalar[pl.INDEX], rows: pl.constexpr,
+    width: pl.constexpr, valid_rows: pl.Scalar[pl.INDEX],
+):
     # Gather all rank strips together. The local rank never sends to itself.
     banks = pl.tensor.view(window, [2 * TP_SIZE, T_PAD, D])
-    strips = pl.load(banks, [lane // T_PAD, t, d0], [TP_SIZE, rows, width], target_memory=pl.Mem.Vec)
+    strips = pl.load(
+        banks, [lane // T_PAD, t, d0], [TP_SIZE, rows, width], target_memory=pl.Mem.Vec,
+        cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+    )
     packed = pl.reshape(strips, [TP_SIZE * rows, width])
-    local = pl.load(partial, [t, d0], [rows, width], target_memory=pl.Mem.Vec)
     packed = pl.tile.assemble(packed, local, [pl.cast(rank, pl.INDEX) * rows, 0])
     values = pl.reshape(packed, [TP_SIZE * rows * width])
     result = pl.create_tile([rows * width], dtype=pl.BF16, target_memory=pl.Mem.Vec)
@@ -106,15 +102,31 @@ def _mesh_sum(partial: pl.Tensor, window: pld.DistributedTensor, rank: pl.Scalar
 
 
 @pl.jit.inline(auto_scope=False)
+def _mesh_sum(partial: pl.Tensor, window: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
+              lane: pl.Scalar[pl.INDEX], t: pl.Scalar[pl.INDEX], d0: pl.Scalar[pl.INDEX], rows: pl.constexpr,
+              width: pl.constexpr, valid_rows: pl.Scalar[pl.INDEX]):
+    local = pl.load(partial, [t, d0], [rows, width], target_memory=pl.Mem.Vec)
+    return _mesh_sum_from_local(local, window, rank, lane, t, d0, rows, width, valid_rows)
+
+
+@pl.jit.inline(auto_scope=False)
 def all_reduce_mesh(partial_bf16: pl.Tensor, out_bf16: pl.Tensor, mesh_window: pld.DistributedTensor,
                     mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
                     epoch: pl.Scalar[pl.INT32], rows: pl.constexpr):
     lane = pl.cast((epoch - 1) % 2, pl.INDEX) * (TP_SIZE * T_PAD)
-    published = _mesh_publish(partial_bf16, mesh_window, mesh_signal, rank, lane, rows, 1)
+    published = _mesh_publish(partial_bf16, mesh_window, mesh_signal, rank, lane, rows)
     workers = pl.min(D // MESH_REDUCE_TILE, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="mesh_reduce", deps=[published], allow_early_resolve=False) as completed:
-        _mesh_wait(mesh_signal, epoch, MESH_ROW_GROUPS - 1)
-        for tile in pl.range(pl.tile.get_block_idx(), D // MESH_REDUCE_TILE, pl.tile.get_block_num()):
+        worker = pl.tile.get_block_idx()
+        first_d0 = worker * MESH_REDUCE_TILE
+        local = pl.load(partial_bf16, [0, first_d0], [rows, MESH_REDUCE_TILE], target_memory=pl.Mem.Vec)
+        _mesh_wait(mesh_signal, epoch)
+        value = _mesh_sum_from_local(local, mesh_window, rank, lane, 0, first_d0, rows, MESH_REDUCE_TILE, rows)
+        pl.store(value, [0, first_d0], out_bf16)
+        if rows < T_PAD:
+            zero = pl.tile.full([T_PAD - rows, MESH_REDUCE_TILE], dtype=pl.BF16, value=0.0)
+            pl.store(zero, [rows, first_d0], out_bf16)
+        for tile in pl.range(worker + pl.tile.get_block_num(), D // MESH_REDUCE_TILE, pl.tile.get_block_num()):
             d0 = tile * MESH_REDUCE_TILE
             value = _mesh_sum(partial_bf16, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
             pl.store(value, [0, d0], out_bf16)
@@ -125,143 +137,292 @@ def all_reduce_mesh(partial_bf16: pl.Tensor, out_bf16: pl.Tensor, mesh_window: p
 
 
 @pl.jit.inline(auto_scope=False)
-def _mesh_hc_pair(
-    partial_bf16: pl.Tensor, residual_rows: pl.Tensor, post_mix: pl.Tensor, comb: pl.Tensor, output_rows: pl.Tensor,
-    mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
-    epoch: pl.Scalar[pl.INT32], pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor,
-    collapse: pl.constexpr, lane: pl.Scalar[pl.INDEX], start: pl.Scalar[pl.INDEX], d0: pl.Scalar[pl.INDEX],
-    width: pl.constexpr,
-):
-    # Each worker owns two adjacent active rows and a strip of the hidden dimension.
-    row = start * HC_MULT
-    residual = pl.load(residual_rows, [row, d0], [2 * HC_MULT, width], target_memory=pl.Mem.Vec)
-    residual = pl.reshape(residual, [2 * HC_MULT * width])
-    post = pl.load(post_mix, [start, 0], [2, 8], valid_shape=[2, HC_MULT], target_memory=pl.Mem.Vec)
-    post = pl.reshape(pl.set_validshape(post, 2, 8), [16])
-    mix = pl.load(comb, [start, 0], [2, HC_MULT * HC_MULT], target_memory=pl.Mem.Vec)
-    mix = pl.reshape(mix, [2 * HC_MULT * HC_MULT])
-    if collapse:
-        pre = pl.load(pre_mix, [start, 0], [2, 8], valid_shape=[2, HC_MULT], target_memory=pl.Mem.Vec)
-        pre = pl.reshape(pl.set_validshape(pre, 2, 8), [16])
-        rounded_tile = pl.create_tile([2 * width], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-        partial_tile = pl.tile.full([2 * HC_PARTIAL_STRIDE], dtype=pl.FP32, value=0.0)
-        partial_tile = pl.tile.move(partial_tile, target_memory=pl.Mem.Vec)
-    output = pl.tile.create([2 * HC_MULT * width], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-    local = pl.load(partial_bf16, [start, d0], [2, width], target_memory=pl.Mem.Vec)
-    _mesh_wait(mesh_signal, epoch, start // 2)
-    banks = pl.tensor.view(mesh_window, [2 * TP_SIZE, T_PAD, D])
-    strips = pl.load(banks, [lane // T_PAD, start, d0], [TP_SIZE, 2, width], target_memory=pl.Mem.Vec)
-    packed = pl.reshape(strips, [TP_SIZE * 2, width])
-    packed = pl.tile.assemble(packed, local, [pl.cast(rank, pl.INDEX) * 2, 0])
-    values = pl.reshape(packed, [TP_SIZE * 2 * width])
-    with pl.reg_scope(auto_sync=False):
-        mask = pl.reg.full_mask(lanes=64)
-        for local_row in pl.unroll(2):
-            if collapse:
-                col_sq = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-                hc_sq = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-            for segment in pl.hardware_loop(width // 64):
-                offset = segment * 64
-                total = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-                for src in pl.unroll(TP_SIZE):
-                    part = pl.reg.load(values, (2 * src + local_row) * width + offset, lanes=64)
-                    total = pl.reg.add(total, pl.reg.convert(part, dtype=pl.FP32), mask)
-                bf = pl.reg.convert(total, dtype=pl.BF16, rounding="R", saturate=False)
-                x = pl.reg.convert(bf, dtype=pl.FP32)
-                r0 = pl.reg.load(residual, local_row * HC_MULT * width + offset, lanes=64)
-                r1 = pl.reg.load(residual, local_row * HC_MULT * width + width + offset, lanes=64)
-                r2 = pl.reg.load(residual, local_row * HC_MULT * width + 2 * width + offset, lanes=64)
-                r3 = pl.reg.load(residual, local_row * HC_MULT * width + 3 * width + offset, lanes=64)
-                if collapse:
-                    combined = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-                for stream in pl.unroll(HC_MULT):
-                    h = stream
-                    c0 = pl.reg.broadcast(pl.reg.load(post, local_row * 8 + h, lanes=1), lanes=64, dtype=pl.FP32)
-                    c1 = pl.reg.broadcast(pl.reg.load(mix, local_row * HC_MULT * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                    c2 = pl.reg.broadcast(pl.reg.load(mix, local_row * HC_MULT * HC_MULT + HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                    c3 = pl.reg.broadcast(pl.reg.load(mix, local_row * HC_MULT * HC_MULT + 2 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                    c4 = pl.reg.broadcast(pl.reg.load(mix, local_row * HC_MULT * HC_MULT + 3 * HC_MULT + h, lanes=1), lanes=64, dtype=pl.FP32)
-                    value = pl.reg.mul(x, c0, mask)
-                    value = pl.reg.mula(value, r0, c1, mask)
-                    value = pl.reg.mula(value, r1, c2, mask)
-                    value = pl.reg.mula(value, r2, c3, mask)
-                    value = pl.reg.mula(value, r3, c4, mask)
-                    written = pl.reg.store(output, local_row * HC_MULT * width + stream * width + offset, value)
-                    if collapse:
-                        coefficient = pl.reg.broadcast(pl.reg.load(pre, local_row * 8 + h, lanes=1), lanes=64, dtype=pl.FP32)
-                        combined = pl.reg.add(combined, pl.reg.mul(value, coefficient, mask), mask)
-                        hc_sq = pl.reg.add(hc_sq, pl.reg.mul(value, value, mask), mask)
-                if collapse:
-                    rounded = pl.reg.convert(combined, dtype=pl.BF16, rounding="R", saturate=False)
-                    _collapsed = pl.reg.store(rounded_tile, local_row * width + offset, rounded, mask)
-                    widened = pl.reg.convert(rounded, dtype=pl.FP32)
-                    col_sq = pl.reg.add(col_sq, pl.reg.mul(widened, widened, mask), mask)
-            if collapse:
-                _col_sum = pl.reg.store(partial_tile, local_row * HC_PARTIAL_STRIDE + 0, pl.reg.reduce_sum(col_sq, mask, reassoc=True))
-                _hc_sum = pl.reg.store(partial_tile, local_row * HC_PARTIAL_STRIDE + 1, pl.reg.reduce_sum(hc_sq, mask, reassoc=True))
-    if collapse:
-        pl.store(pl.reshape(rounded_tile, [2, width]), [start, d0], collapsed)
-        line = pl.reshape(partial_tile, [2, 1, HC_PARTIAL_STRIDE])
-        pl.store(line, [start, d0 // width, 0], sq_partials)
-    pl.store(pl.reshape(output, [2 * HC_MULT, width]), [row, d0], output_rows)
+def mesh_wire_row(rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32]):
+    """Compute the alternating 2-bank local wire row offset for direct producer writes."""
+    bank = pl.cast((epoch - 1) % 2, pl.INDEX)
+    return bank * (TP_SIZE * T_PAD) + pl.cast(rank, pl.INDEX) * T_PAD
 
 
 @pl.jit.inline(auto_scope=False)
-def all_reduce_mesh_hc_post_collapse(
-    partial_bf16: pl.Tensor, residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor, output: pl.Tensor,
+def _mesh_notify_pull(
+    signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
+    bank: pl.Scalar[pl.INDEX], worker: pl.Scalar[pl.INDEX],
+):
+    """Emit all TP_SIZE-1 peer completion notifies in ring order."""
+    for send in pl.range(worker, TP_SIZE - 1, pl.tile.get_block_num()):
+        peer = pl.cast((rank + 1 + send) % TP_SIZE, pl.INT32)
+        pld.system.notify(
+            target=signal, peer=peer, offsets=[bank, 0], value=1, op=pld.NotifyOp.AtomicAdd,
+        )
+
+
+@pl.jit.inline(auto_scope=False)
+def _mesh_sum_8_canon(
+    a0: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a1: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a2: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a3: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a4: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a5: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a6: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a7: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    result: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    rows: pl.constexpr, width: pl.constexpr,
+):
+    with pl.reg_scope():
+        mask = pl.reg.full_mask(lanes=64)
+        for segment in pl.hardware_loop(rows * width // 64):
+            off = segment * 64
+            total = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a0, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a1, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a2, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a3, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a4, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a5, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a6, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a7, off, lanes=64), dtype=pl.FP32), mask)
+            rounded = pl.reg.convert(total, dtype=pl.BF16, rounding="R", saturate=False)
+            _written = pl.reg.store(result, off, rounded, mask)
+    return result
+
+
+@pl.jit.inline(auto_scope=False)
+def _mesh_sum_4_canon(
+    a0: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a1: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a2: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a3: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    result: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    rows: pl.constexpr, width: pl.constexpr,
+):
+    with pl.reg_scope():
+        mask = pl.reg.full_mask(lanes=64)
+        for segment in pl.hardware_loop(rows * width // 64):
+            off = segment * 64
+            total = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a0, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a1, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a2, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a3, off, lanes=64), dtype=pl.FP32), mask)
+            rounded = pl.reg.convert(total, dtype=pl.BF16, rounding="R", saturate=False)
+            _written = pl.reg.store(result, off, rounded, mask)
+    return result
+
+
+@pl.jit.inline(auto_scope=False)
+def _mesh_sum_2_canon(
+    a0: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    a1: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    result: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    rows: pl.constexpr, width: pl.constexpr,
+):
+    with pl.reg_scope():
+        mask = pl.reg.full_mask(lanes=64)
+        for segment in pl.hardware_loop(rows * width // 64):
+            off = segment * 64
+            total = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a0, off, lanes=64), dtype=pl.FP32), mask)
+            total = pl.reg.add(total, pl.reg.convert(pl.reg.load(a1, off, lanes=64), dtype=pl.FP32), mask)
+            rounded = pl.reg.convert(total, dtype=pl.BF16, rounding="R", saturate=False)
+            _written = pl.reg.store(result, off, rounded, mask)
+    return result
+
+
+@pl.jit.inline(auto_scope=False)
+def _mesh_pull_sum_par(
+    s_local: pl.Tile[[rows, width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    window: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
+    lane: pl.Scalar[pl.INDEX], first: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
+    rows: pl.constexpr, width: pl.constexpr, valid_rows: pl.Scalar[pl.INDEX],
+):
+    """Issue all peer remote loads back-to-back in ring order and sum in canonical rank order."""
+    f0 = pl.reshape(pl.set_validshape(s_local, rows, width), [rows * width])
+    if TP_SIZE == 8:
+        p1 = pl.cast((rank + 1) % 8, pl.INT32)
+        p2 = pl.cast((rank + 2) % 8, pl.INT32)
+        p3 = pl.cast((rank + 3) % 8, pl.INT32)
+        p4 = pl.cast((rank + 4) % 8, pl.INT32)
+        p5 = pl.cast((rank + 5) % 8, pl.INT32)
+        p6 = pl.cast((rank + 6) % 8, pl.INT32)
+        p7 = pl.cast((rank + 7) % 8, pl.INT32)
+        s1 = pld.tile.remote_load(window, p1, [lane + pl.cast(p1, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        s2 = pld.tile.remote_load(window, p2, [lane + pl.cast(p2, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        s3 = pld.tile.remote_load(window, p3, [lane + pl.cast(p3, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        s4 = pld.tile.remote_load(window, p4, [lane + pl.cast(p4, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        s5 = pld.tile.remote_load(window, p5, [lane + pl.cast(p5, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        s6 = pld.tile.remote_load(window, p6, [lane + pl.cast(p6, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        s7 = pld.tile.remote_load(window, p7, [lane + pl.cast(p7, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        f1 = pl.reshape(pl.set_validshape(pl.tile.move(s1, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        f2 = pl.reshape(pl.set_validshape(pl.tile.move(s2, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        f3 = pl.reshape(pl.set_validshape(pl.tile.move(s3, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        f4 = pl.reshape(pl.set_validshape(pl.tile.move(s4, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        f5 = pl.reshape(pl.set_validshape(pl.tile.move(s5, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        f6 = pl.reshape(pl.set_validshape(pl.tile.move(s6, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        f7 = pl.reshape(pl.set_validshape(pl.tile.move(s7, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        result = pl.create_tile([rows * width], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+        if rank == 0:
+            result = _mesh_sum_8_canon(f0, f1, f2, f3, f4, f5, f6, f7, result, rows, width)
+        elif rank == 1:
+            result = _mesh_sum_8_canon(f7, f0, f1, f2, f3, f4, f5, f6, result, rows, width)
+        elif rank == 2:
+            result = _mesh_sum_8_canon(f6, f7, f0, f1, f2, f3, f4, f5, result, rows, width)
+        elif rank == 3:
+            result = _mesh_sum_8_canon(f5, f6, f7, f0, f1, f2, f3, f4, result, rows, width)
+        elif rank == 4:
+            result = _mesh_sum_8_canon(f4, f5, f6, f7, f0, f1, f2, f3, result, rows, width)
+        elif rank == 5:
+            result = _mesh_sum_8_canon(f3, f4, f5, f6, f7, f0, f1, f2, result, rows, width)
+        elif rank == 6:
+            result = _mesh_sum_8_canon(f2, f3, f4, f5, f6, f7, f0, f1, result, rows, width)
+        else:
+            result = _mesh_sum_8_canon(f1, f2, f3, f4, f5, f6, f7, f0, result, rows, width)
+        return result
+    elif TP_SIZE == 4:
+        p1 = pl.cast((rank + 1) % 4, pl.INT32)
+        p2 = pl.cast((rank + 2) % 4, pl.INT32)
+        p3 = pl.cast((rank + 3) % 4, pl.INT32)
+        s1 = pld.tile.remote_load(window, p1, [lane + pl.cast(p1, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        s2 = pld.tile.remote_load(window, p2, [lane + pl.cast(p2, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        s3 = pld.tile.remote_load(window, p3, [lane + pl.cast(p3, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        f1 = pl.reshape(pl.set_validshape(pl.tile.move(s1, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        f2 = pl.reshape(pl.set_validshape(pl.tile.move(s2, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        f3 = pl.reshape(pl.set_validshape(pl.tile.move(s3, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        result = pl.create_tile([rows * width], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+        if rank == 0:
+            result = _mesh_sum_4_canon(f0, f1, f2, f3, result, rows, width)
+        elif rank == 1:
+            result = _mesh_sum_4_canon(f3, f0, f1, f2, result, rows, width)
+        elif rank == 2:
+            result = _mesh_sum_4_canon(f2, f3, f0, f1, result, rows, width)
+        else:
+            result = _mesh_sum_4_canon(f1, f2, f3, f0, result, rows, width)
+        return result
+    elif TP_SIZE == 2:
+        p1 = pl.cast(1 - rank, pl.INT32)
+        s1 = pld.tile.remote_load(window, p1, [lane + pl.cast(p1, pl.INDEX) * T_PAD + first, col],
+                                  [rows, width], valid_shape=[valid_rows, width])
+        f1 = pl.reshape(pl.set_validshape(pl.tile.move(s1, target_memory=pl.Mem.Vec), rows, width), [rows * width])
+        result = pl.create_tile([rows * width], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+        if rank == 0:
+            result = _mesh_sum_2_canon(f0, f1, result, rows, width)
+        else:
+            result = _mesh_sum_2_canon(f1, f0, result, rows, width)
+        return result
+    else:
+        return f0
+
+
+@pl.jit.inline(auto_scope=False)
+def _mesh_pull_hc_post_worker(
+    residual_rows: pl.Tensor, post_mix: pl.Tensor, comb: pl.Tensor,
+    output_rows: pl.Tensor, mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], rows: pl.constexpr, group_rows: pl.constexpr,
+    pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor, active_only: pl.constexpr, collapse: pl.constexpr,
+    worker: pl.Scalar[pl.INDEX],
+):
+    bank = pl.cast((epoch - 1) % 2, pl.INDEX)
+    lane = bank * (TP_SIZE * T_PAD)
+    row_groups = pl.min(MESH_ROW_GROUPS, rows)
+    strips = D // HC_COL_TILE
+    tiles = strips * row_groups
+    if TP_SIZE > 1:
+        _mesh_notify_pull(mesh_signal, rank, bank, worker)
+    for tile in pl.range(worker, tiles, pl.tile.get_block_num()):
+        group = tile // strips
+        d0 = (tile % strips) * HC_COL_TILE
+        start = group * group_rows
+        count = pl.max(0, pl.min(group_rows, rows - start))
+        if count > 0:
+            # Preload local partial, residual, and HC coefficients to hide load latency behind inter-rank wait.
+            s_local = pl.load(
+                mesh_window, [lane + pl.cast(rank, pl.INDEX) * T_PAD + start, d0],
+                [group_rows, HC_COL_TILE],
+                target_memory=pl.Mem.Vec,
+            )
+            residual_panel = pl.load(
+                residual_rows, [start * HC_MULT, d0],
+                [group_rows * HC_MULT, HC_COL_TILE],
+                target_memory=pl.Mem.Vec,
+            )
+            post_panel = pl.load(
+                post_mix, [start, 0], [group_rows, 8],
+                valid_shape=[group_rows, HC_MULT], target_memory=pl.Mem.Vec,
+            )
+            mix_panel = pl.load(
+                comb, [start, 0], [group_rows, HC_MULT * HC_MULT],
+                target_memory=pl.Mem.Vec,
+            )
+            residual_flat = pl.reshape(residual_panel, [group_rows * HC_MULT * HC_COL_TILE])
+            post_flat = pl.reshape(
+                pl.set_validshape(post_panel, group_rows, 8),
+                [group_rows * 8],
+            )
+            mix_flat = pl.reshape(mix_panel, [group_rows * HC_MULT * HC_MULT])
+            if collapse:
+                pre_panel = pl.load(
+                    pre_mix, [start, 0], [group_rows, 8],
+                    valid_shape=[group_rows, HC_MULT], target_memory=pl.Mem.Vec,
+                )
+                pre_flat = pl.reshape(
+                    pl.set_validshape(pre_panel, group_rows, 8),
+                    [group_rows * 8],
+                )
+            else:
+                pre_flat = post_flat
+            if TP_SIZE > 1:
+                _mesh_wait(mesh_signal, epoch)
+            reduced_flat = _mesh_pull_sum_par(
+                s_local, mesh_window, rank, lane, start, d0,
+                group_rows, HC_COL_TILE, count,
+            )
+            for local in pl.unroll(group_rows):
+                if local < count:
+                    hc_post_preloaded_collapse(
+                        reduced_flat, residual_flat, post_flat, mix_flat, pre_flat,
+                        local, local, collapsed, sq_partials, collapse,
+                        output_rows, start + local, d0,
+                        group_rows, group_rows, HC_COL_TILE,
+                    )
+        if not active_only:
+            zero = pl.tile.full([1, HC_COL_TILE], dtype=pl.BF16, value=0.0)
+            for t in pl.range(rows + group, T_PAD, row_groups):
+                hc_post_tile_collapse(
+                    zero, 0, residual_rows, post_mix, comb, pre_mix, collapsed, sq_partials, False,
+                    output_rows, t, d0, 1, HC_COL_TILE,
+                )
+
+
+@pl.jit.inline(auto_scope=False)
+def mesh_pull_hc_post_collapse(
+    residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor, output: pl.Tensor,
     mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32], rows: pl.constexpr, pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor,
     active_only: pl.constexpr, collapse: pl.constexpr = True,
 ):
-    lane = pl.cast((epoch - 1) % 2, pl.INDEX) * (TP_SIZE * T_PAD)
-    if rows == 2 * MESH_ROW_GROUPS:
-        published = _mesh_publish(partial_bf16, mesh_window, mesh_signal, rank, lane, rows, MESH_ROW_GROUPS)
-    else:
-        published = _mesh_publish(partial_bf16, mesh_window, mesh_signal, rank, lane, rows, 1)
-
     residual_rows = pl.reshape(residual, [T_PAD * HC_MULT, D])
     comb = pl.reshape(residual_mix, [T_PAD, HC_MULT * HC_MULT])
     output_rows = pl.reshape(output, [T_PAD * HC_MULT, D])
     row_groups = pl.min(MESH_ROW_GROUPS, rows)
-    group_rows = (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS
     strips = D // HC_COL_TILE
     workers = pl.min(strips * row_groups, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="mesh_reduce_hc_post", deps=[published], allow_early_resolve=False) as completed:
-        if rows != 2 * MESH_ROW_GROUPS:
-            _mesh_wait(mesh_signal, epoch, MESH_ROW_GROUPS - 1)
-        for tile in pl.range(pl.tile.get_block_idx(), strips * row_groups, pl.tile.get_block_num()):
-            group = tile // strips
-            d0 = tile % strips * HC_COL_TILE
-            start = group * group_rows
-            if rows == 2 * MESH_ROW_GROUPS:
-                _mesh_hc_pair(
-                    partial_bf16, residual_rows, post_mix, comb, output_rows, mesh_window, mesh_signal,
-                    rank, epoch, pre_mix, collapsed, sq_partials, collapse, lane, start, d0, HC_COL_TILE,
-                )
-            else:
-                count = group_rows
-                if rows % MESH_ROW_GROUPS != 0:
-                    count = pl.max(0, pl.min(group_rows, rows - start))
-                if count > 0:
-                    reduced = _mesh_sum(
-                        partial_bf16, mesh_window, rank, lane, start, d0,
-                        (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS, HC_COL_TILE, count,
-                    )
-                    # Register offsets use the physical stride. Only valid rows are consumed.
-                    reduced = pl.set_validshape(reduced, group_rows, HC_COL_TILE)
-                    for local in pl.range(count):
-                        hc_post_tile_collapse(
-                            reduced, local, residual_rows, post_mix, comb, pre_mix, collapsed, sq_partials, collapse,
-                            output_rows, start + local, d0,
-                            (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS, HC_COL_TILE,
-                        )
-            if not active_only:
-                zero = pl.tile.full([1, HC_COL_TILE], dtype=pl.BF16, value=0.0)
-                for t in pl.range(rows + group, T_PAD, row_groups):
-                    hc_post_tile_collapse(
-                        zero, 0, residual_rows, post_mix, comb, pre_mix, collapsed, sq_partials, False,
-                        output_rows, t, d0, 1, HC_COL_TILE,
-                    )
+    with pl.spmd(workers, name_hint="mesh_pull_hc_post", allow_early_resolve=True) as completed:
+        worker = pl.tile.get_block_idx()
+        _mesh_pull_hc_post_worker(
+            residual_rows, post_mix, comb, output_rows, mesh_window, mesh_signal, rank, epoch,
+            rows, (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS,
+            pre_mix, collapsed, sq_partials, active_only, collapse, worker,
+        )
     return completed
 
 
@@ -311,15 +472,15 @@ def comm_rank(
                 value = pl.cast(pl.add(pl.cast(value, pl.FP32), previous), pl.BF16, mode="rint")
             pl.store(value, [row, 0], partial)
         all_reduce_mesh(partial, outputs[step], mesh_window, mesh_signal, rank, 2 * step + 1, T)
-        hc_partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        wire_row = mesh_wire_row(rank, 2 * step + 2)
         for row in pl.spmd(T_PAD, name_hint="hc_epoch_input"):
             source = pl.reshape(pl.load(inputs, [step, row, 0], [1, 1, D]), [1, D])
             result = pl.reshape(pl.load(outputs, [step, row, 0], [1, 1, D]), [1, D])
             combined = pl.add(pl.cast(source, pl.FP32), pl.cast(result, pl.FP32))
-            pl.store(pl.cast(combined, pl.BF16, mode="rint"), [row, 0], hc_partial)
+            pl.store(pl.cast(combined, pl.BF16, mode="rint"), [wire_row + row, 0], mesh_window)
         if step == 0:
-            all_reduce_mesh_hc_post_collapse(
-                hc_partial, residual, post, comb, states[step], mesh_window, mesh_signal, rank, 2 * step + 2, T,
+            mesh_pull_hc_post_collapse(
+                residual, post, comb, states[step], mesh_window, mesh_signal, rank, 2 * step + 2, T,
                 pre, collapsed, squares, active_only=False, collapse=True,
             )
             hc_norm_quant_from_collapsed(
@@ -327,13 +488,13 @@ def comm_rank(
             )
         elif step == 2:
             # Reuse the same counter bank for a draft exchange between two target exchanges.
-            all_reduce_mesh_hc_post_collapse(
-                hc_partial, states[step - 1], post, comb, states[step], mesh_window, mesh_signal, rank,
+            mesh_pull_hc_post_collapse(
+                states[step - 1], post, comb, states[step], mesh_window, mesh_signal, rank,
                 2 * step + 2, DRAFT_T, pre, collapsed, squares, active_only=False, collapse=False,
             )
         else:
-            all_reduce_mesh_hc_post_collapse(
-                hc_partial, states[step - 1], post, comb, states[step], mesh_window, mesh_signal, rank,
+            mesh_pull_hc_post_collapse(
+                states[step - 1], post, comb, states[step], mesh_window, mesh_signal, rank,
                 2 * step + 2, T, pre, collapsed, squares, active_only=False, collapse=False,
             )
     anchor = pl.reshape(states[3], [T_PAD * HC_MULT * D])
@@ -420,7 +581,7 @@ def build_tensor_specs():
     return operator_specs(comm_test, dict(inputs=lambda: mesh_case_inputs(TP_SIZE), residual=torch.randn, post=torch.rand, comb=torch.rand, pre=torch.rand, gamma=torch.randn))
 
 
-if __name__ == "__main__":
+def validate():
     from golden.validation import ratio_allclose
 
     from .validation import exact_fp8_bytes, run_operator
@@ -428,3 +589,7 @@ if __name__ == "__main__":
     comparisons = dict(payload=exact_fp8_bytes, scales=exact_fp8_bytes,
                        inverse=ratio_allclose(atol=0.0, rtol=2e-7, max_error_ratio=0))
     run_operator(comm_test, build_tensor_specs, golden_comm_boundary, rtol=0.0, atol=0.0, compare_fn=comparisons)
+
+
+if __name__ == "__main__":
+    validate()
