@@ -669,6 +669,34 @@ def _restore_kernel_layouts(record: dict, text_type: type) -> None:
 
 
 @contextmanager
+def worker_capacity_at_init():
+    """Translate the pinned compiler's L3 startup contract to simpler 376e79ae."""
+    from pypto.runtime import distributed_runner
+    from simpler import task_interface
+
+    original_config = task_interface.CallConfig
+    original_init = distributed_runner._init_local_worker
+
+    class StartupConfig(original_config):
+        # PyPTO populates this object before starting the worker. The AICPU
+        # thread count is now selected automatically by simpler.
+        def __init__(self):
+            super().__init__()
+            self.runtime_env = task_interface.RuntimeEnv()
+
+    def initialize(worker, prewarm_config):
+        worker.init(runtime_env=prewarm_config.runtime_env)
+
+    try:
+        task_interface.CallConfig = StartupConfig
+        distributed_runner._init_local_worker = initialize
+        yield
+    finally:
+        distributed_runner._init_local_worker = original_init
+        task_interface.CallConfig = original_config
+
+
+@contextmanager
 def a5_kernel_alignment():
     """Bridge PyPTO 0fe61b9c's bytes-only loader to simpler's aligned kernel ABI.
 
@@ -1964,9 +1992,29 @@ def _test_runtime() -> None:
     from unittest import TestCase
     from unittest.mock import patch
 
-    from scripts.v41_dspark_eval.versions import pinned_sources
+    from scripts.v41_dspark_eval.versions import WORKER_CAPACITY_PAIR, active_versions, pinned_sources
 
     check = TestCase()
+    active = active_versions()
+    pair = active.get("pypto", {}).get("actual"), active.get("simpler", {}).get("native_commit")
+    if pair == WORKER_CAPACITY_PAIR:
+        from unittest.mock import Mock
+
+        from pypto.ir import DistributedConfig
+        from pypto.runtime import RunConfig, distributed_runner
+
+        dc = DistributedConfig(device_ids=list(range(WORLD_SIZE)), runtime="host_build_graph", num_sub_workers=0)
+        heaps = (2**31, 2**31, 2**30, 2**29)
+        run = RunConfig(platform="a5", distributed_config=dc, ring_heap=heaps, ring_dep_pool=131072)
+        config = distributed_runner._make_call_config(dc, run)
+        worker = Mock()
+        distributed_runner._init_local_worker(worker, config)
+        worker.init.assert_called_once_with(runtime_env=config.runtime_env)
+        check.assertEqual(config.runtime_env.ring_heap, list(heaps))
+        check.assertEqual(config.runtime_env.ring_dep_pool, [131072] * 4)
+        config.runtime_env.validate()
+        config.validate()
+
     # The same code bytes may be registered twice with different ELF alignments.
     binary = b"test kernel"
     metadata = {str(i): [a, _text_digest(i, a, binary)] for i, a in ((3, 16), (7, 64))}

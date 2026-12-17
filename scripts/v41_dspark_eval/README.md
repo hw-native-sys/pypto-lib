@@ -60,24 +60,31 @@ consistently even if the original KV was wrong.
 
 | Component | Default revision | CLI override |
 |---|---|---|
-| pypto-lib model and golden | `c9e13c9a489d78d937b6b530480ee29f86d51b51` | `--pypto-lib-commit` |
+| pypto-lib model and golden | `c13c8208020db68176ab7450be3e689adb61833b` | `--pypto-lib-commit` |
 | PyPTO | `0fe61b9c6c0487761a68ef2076e8a5ed836c5b64` | `--pypto-commit` |
-| simpler | `6fd84a3e4271acacba80d0241442b5c7e89fffd4` | `--simpler-commit` |
+| simpler | `376e79aea27eeddfdc229483d07ec1e67e56cc7a` | `--simpler-commit` |
 | pypto-serving | `e4173a7bc00de475894555ca1ca7e08a06e91ce3` | `--serving-commit` |
 | PTO ISA | `b226bae3f4908b808f460882563df14c4d11b01f` | `--pto-isa-commit` |
 | PTOAS binary | `0.80` | `--ptoas-version` |
 
 The A5 evaluation used CANN 9.3.0. A fresh `init-config` selects the
 revisions above. Existing configuration files retain their explicit pins.
-Regenerate the config or update its model pin to use the new default.
+Regenerate the config or update both `pins.pypto_lib` and `pins.simpler` to use the new defaults.
+
+To evaluate the explicit decode graphs in [#2278](https://github.com/hw-native-sys/pypto-lib/pull/2278),
+set `pins.pypto_lib` to `5d3e0eeb8d6f8efd57ad4b36412ab07449eb236b`
+in a separate config before `sync`. Its parent is the default model revision.
+Keep the same runtime pin and use separate build, snapshot and result directories.
 
 Edit `pins.pypto_lib`, `pins.pypto`, `pins.simpler`, `pins.pypto_serving`,
 `pins.pto_isa` and `pins.ptoas` in the generated config or pass CLI overrides.
 Use full 40-digit Git SHAs. Branches, tags and abbreviated revisions are
 rejected. Keep the ISA pin aligned with the selected simpler revision.
 The default PyPTO commit records `ceb99e6a` for its runtime submodule.
-This suite explicitly selects `6fd84a3e` for simpler. Build the selected
+This suite explicitly selects `376e79ae` for simpler. Build the selected
 runtime under the selected PyPTO tree and use the same pair for all steps.
+For this pair, the suite passes the ring capacities to the worker at
+startup. Simpler selects the AICPU thread count automatically.
 A recursive submodule update would restore PyPTO's recorded runtime.
 Initialize the other submodules separately, preserving the runtime checkout.
 The native extension must match the selected runtime even when PyPTO emits
@@ -85,7 +92,7 @@ a warning about the submodule revision. For a different pair use a separate
 work directory and rebuild the programs.
 
 PyPTO `0fe61b9c` normally caches code bytes without the ELF section alignment
-required by simpler `6fd84a3e`. For this pair the CLI checks that both ELF
+required by simpler `376e79ae` and `6fd84a3e`. For both pairs the CLI checks that the ELF
 readers extract identical code, retains the original alignment per function
 in the prebuilt manifest and verifies it against the code digest on load.
 For `sample_topk.cpp`, `lightning_indexer.cpp` and its prefill entry

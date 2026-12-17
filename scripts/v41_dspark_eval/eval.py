@@ -119,6 +119,7 @@ from scripts.v41_dspark_eval.runtime import (
     PoolAllocationGeometry,
     StandaloneDSparkSession,
     a5_kernel_alignment,
+    worker_capacity_at_init,
     compile_case_subprocess,
     compile_single_in_process,
     extract_per_rank_device_ms,
@@ -135,7 +136,7 @@ from scripts.v41_dspark_eval.serving_dump import (
     DEFAULT_SAMPLE_QUESTION, prompts_file_digest, run_serving_dump, run_serving_precompile, snapshot_ready,
 )
 from scripts.v41_dspark_eval.versions import (
-    ALIGNED_TEXT_PAIR, DEFAULT_PINS, active_versions, add_version_args, configure_versions, resolve_pins,
+    ALIGNED_TEXT_PAIRS, DEFAULT_PINS, WORKER_CAPACITY_PAIR, active_versions, add_version_args, configure_versions, resolve_pins,
 )
 from scripts.v41_dspark_eval.weight_cache import cache_path, logical_path, prepare_cached_weights, read_weights
 
@@ -4874,8 +4875,10 @@ def main(argv: list[str] | None = None) -> int:
     records = active_versions()
     pair = records.get("pypto", {}).get("actual"), records.get("simpler", {}).get("native_commit")
     with ExitStack() as stack:
-        if pair == ALIGNED_TEXT_PAIR:
+        if pair in ALIGNED_TEXT_PAIRS:
             stack.enter_context(a5_kernel_alignment())
+        if pair == WORKER_CAPACITY_PAIR:
+            stack.enter_context(worker_capacity_at_init())
         if (args.command in ("doctor", "accuracy", "perf", "dump")
                 and not getattr(args, "synthetic_weights", False) and not getattr(args, "precompile_only", False)):
             paths = config.get("paths", {})

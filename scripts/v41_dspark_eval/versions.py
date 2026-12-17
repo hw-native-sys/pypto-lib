@@ -23,24 +23,27 @@ import warnings
 
 from scripts.v41_dspark_eval.data_io import LOG, bootstrap_python_paths, default_serving_dir, default_workdir, question_snapshot_dir
 
-# Native hardware alignment is required by this independently selected pair.
-ALIGNED_TEXT_PAIR = (
-    "0fe61b9c6c0487761a68ef2076e8a5ed836c5b64",
-    "6fd84a3e4271acacba80d0241442b5c7e89fffd4",
-)
-
 # The model is pinned separately from the driver, which lives on an experimental PR.
 DEFAULT_PINS = {
-    "pypto_lib": "c9e13c9a489d78d937b6b530480ee29f86d51b51",
-    "pypto": ALIGNED_TEXT_PAIR[0],
-    "simpler": ALIGNED_TEXT_PAIR[1],
+    "pypto_lib": "c13c8208020db68176ab7450be3e689adb61833b",
+    "pypto": "0fe61b9c6c0487761a68ef2076e8a5ed836c5b64",
+    "simpler": "376e79aea27eeddfdc229483d07ec1e67e56cc7a",
     "pypto_serving": "e4173a7bc00de475894555ca1ca7e08a06e91ce3",
     "pto_isa": "b226bae3f4908b808f460882563df14c4d11b01f",
     "ptoas": "0.80",
 }
-# Manifests predating source pins were built with the original model.
-# A default revision change must not relabel those binaries or weight packs.
-_LEGACY_PINS = {**DEFAULT_PINS, "pypto_lib": "16d15428bfe76ca621795834e00f78704e2ac76c"}
+# Manifests predating source pins were built with the original model and runtime.
+_LEGACY_PINS = {
+    **DEFAULT_PINS,
+    "pypto_lib": "16d15428bfe76ca621795834e00f78704e2ac76c",
+    "simpler": "6fd84a3e4271acacba80d0241442b5c7e89fffd4",
+}
+# Both runtime revisions require the original ELF text alignment.
+WORKER_CAPACITY_PAIR = (DEFAULT_PINS["pypto"], DEFAULT_PINS["simpler"])
+ALIGNED_TEXT_PAIRS = {
+    WORKER_CAPACITY_PAIR,
+    (_LEGACY_PINS["pypto"], _LEGACY_PINS["simpler"]),
+}
 REPOS = {
     "pypto_lib": "pypto-lib", "pypto": "pypto", "simpler": "simpler",
     "pypto_serving": "pypto-serving", "pto_isa": "pto-isa",
@@ -392,12 +395,15 @@ def test_versions() -> None:
         requested = {"pins": {"simpler": "a" * 40}}
         assert resolve_pins(argparse.Namespace(), requested)["simpler"] == "a" * 40
         assert resolve_pins(argparse.Namespace(simpler_commit="b" * 40), requested)["simpler"] == "b" * 40
+        assert not compatible_sources(None, "simpler")
+        assert (DEFAULT_PINS["pypto"], DEFAULT_PINS["simpler"]) in ALIGNED_TEXT_PAIRS
+        assert (_LEGACY_PINS["pypto"], _LEGACY_PINS["simpler"]) in ALIGNED_TEXT_PAIRS
         keys = ("pypto_lib", "pypto_serving")
         defaults = pinned_sources(*keys)
         assert compatible_sources(defaults, *keys)
         assert not compatible_sources(None, *keys)
         os.environ[_PINS_ENV] = json.dumps(_LEGACY_PINS)
-        assert compatible_sources(None, *keys)
+        assert compatible_sources(None, *keys, "simpler")
         assert not compatible_sources(defaults, *keys)
         os.environ[_PINS_ENV] = json.dumps({**_LEGACY_PINS, "pypto_serving": "0" * 40})
         assert not compatible_sources(None, "pypto_lib", "pypto_serving")
