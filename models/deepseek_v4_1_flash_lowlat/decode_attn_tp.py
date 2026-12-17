@@ -114,6 +114,7 @@ def decode_swa(
 ):
     """Run one SWA attention sublayer and emit the staggered mix for the next sublayer."""
     tokens = pl.tensor.dim(x_hc, 0)
+    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, incoming_pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, False,
@@ -135,7 +136,6 @@ def decode_swa(
         q, window_indices, window_cache, window_indices, window_cache,
         attn_sink, attn_out, num_tokens, compressed_keys=0,
     )
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
@@ -206,6 +206,7 @@ def decode_c2a_full(
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
+    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, True,
@@ -248,7 +249,6 @@ def decode_c2a_full(
         query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
     )
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
@@ -300,6 +300,7 @@ def decode_c2a_reuse(
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
+    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, False,
@@ -323,7 +324,6 @@ def decode_c2a_reuse(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
         attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
     )
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
@@ -392,6 +392,7 @@ def decode_c1a_full(
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
+    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, True,
@@ -443,7 +444,6 @@ def decode_c1a_full(
         query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
     )
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
@@ -505,6 +505,7 @@ def decode_c1a_reindex(
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
+    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, True,
@@ -540,7 +541,6 @@ def decode_c1a_reindex(
         query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
     )
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
@@ -592,6 +592,7 @@ def decode_c1a_reuse(
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
+    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, False,
@@ -613,7 +614,6 @@ def decode_c1a_reuse(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
         attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
     )
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
