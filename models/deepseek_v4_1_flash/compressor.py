@@ -702,7 +702,7 @@ def _c2a_compress(
             if owner == worker:
                 begin = start
                 if phase == 1:
-                    begin = pl.max(start, end - 4)
+                    begin = pl.max(start, end - STATE_CAPACITY)
                 for token in pl.range(begin, end):
                     position = pl.tensor.read(position_ids, [token])
                     req = pl.tensor.read(token_to_req_indices, [token])
@@ -724,7 +724,7 @@ def _c2a_compress(
                                 )
                                 ps = pl.reshape(previous_score_row, [512])
                             else:
-                                history = block * 4 + (position - 1) % 4
+                                history = block * STATE_CAPACITY + (position - 1) % STATE_CAPACITY
                                 history_kv_row = pl.load(state_flat, [history, 0], [1, 512], target_memory=pl.Mem.Vec)
                                 pk = pl.reshape(history_kv_row, [512])
                                 history_score_row = pl.load(
@@ -765,7 +765,7 @@ def _c2a_compress(
                             zero = pl.tile.full([1, 512], dtype=pl.BF16, value=0.0)
                             pl.store(zero, [token, 0], latent)
                     elif valid:
-                        row = block * 4 + position % 4
+                        row = block * STATE_CAPACITY + position % STATE_CAPACITY
                         kv = pl.load(kv_proj, [token, 0], [1, 512], target_memory=pl.Mem.Vec)
                         score = pl.load(score_proj, [token, 0], [1, 512], target_memory=pl.Mem.Vec)
                         pl.store(kv, [row, 0], state_flat)
@@ -796,60 +796,18 @@ def c2a_compressor_publish(
     active_tokens = pl.cast(num_tokens, pl.INT32)
     blocks = pl.cast(pl.tensor.dim(state_cache, 0), pl.INT32)
     requests = pl.tensor.dim(state_block_table, 0)
-    tokens = pl.tensor.dim(kv_proj, 0)
-    # Each request can add both a leading and a trailing partial four-position span.
-    groups = (tokens + 3) // 4 + 2 * requests
-    mapped_starts = pl.create_tensor([groups + 1], dtype=pl.INT32)
-    mapped_requests = pl.create_tensor([tokens], dtype=pl.INT32)
-    mapped_blocks = pl.create_tensor([groups, 1], dtype=pl.INT32)
-    native_blocks = pl.tensor.dim(state_cache, 0) * (STATE_CAPACITY // 4)
-    native_state = pl.reshape(state_cache, [native_blocks, 4, STATE_WIDTH])
-    with pl.spmd(1, name_hint="c2a_four_slot_requests"):
-        worker = pl.tile.get_block_idx()
-        for row in pl.range(worker, tokens):
-            pl.write(mapped_requests, [row], pl.cast(-1, pl.INT32))
-        for group in pl.range(groups):
-            pl.write(mapped_starts, [group], active_tokens)
-            pl.write(mapped_blocks, [group, 0], pl.cast(-1, pl.INT32))
-        pl.write(mapped_starts, [groups], active_tokens)
-        count = pl.cast(0, pl.INT32)
-        for request in pl.range(requests):
-            start = pl.max(pl.min(pl.read(query_start_loc, [request]), active_tokens), 0)
-            end = pl.max(pl.min(pl.read(query_start_loc, [request + 1]), active_tokens), start)
-            if start < end:
-                first_position = pl.max(pl.read(position_ids, [start]), 0)
-                offset = first_position % 4
-                chunks = (end - start + offset + 3) // 4
-                block = pl.read(state_block_table, [request, 0])
-                for chunk in pl.range(chunks):
-                    begin = start + pl.max(chunk * 4 - offset, 0)
-                    limit = pl.min(start + (chunk + 1) * 4 - offset, end)
-                    position = first_position + begin - start
-                    native_block = pl.cast(-1, pl.INT32)
-                    if block >= 0 and block < blocks:
-                        ring_group = position // 4 % (STATE_CAPACITY // 4)
-                        native_block = pl.cast(block * (STATE_CAPACITY // 4) + ring_group, pl.INT32)
-                    pl.write(mapped_starts, [count], pl.cast(begin, pl.INT32))
-                    pl.write(mapped_starts, [count + 1], pl.cast(limit, pl.INT32))
-                    pl.write(mapped_blocks, [count, 0], native_block)
-                    for token in pl.range(begin, limit):
-                        if pl.read(token_to_req_indices, [token]) == request:
-                            pl.write(mapped_requests, [token], count)
-                    count = pl.cast(count + 1, pl.INT32)
-    workers = pl.max(pl.min(pl.tensor.dim(state_block_table, 0), pl.system.available_cluster_count()), 1)
-    native_count = pl.cast(native_blocks, pl.INT32)
-    native_rows = native_blocks * 4
-    native_flat = pl.reshape(native_state, [native_rows, STATE_WIDTH])
+    workers = pl.max(1, pl.min(requests, pl.system.available_aiv_count()))
+    state_rows = pl.tensor.dim(state_cache, 0) * STATE_CAPACITY
+    state_flat = pl.reshape(state_cache, [state_rows, STATE_WIDTH])
     cache_blocks = pl.tensor.dim(cache, 0)
     cache_rows = cache_blocks * C2A_STORAGE_ROWS
     cache_flat = pl.reshape(cache, [cache_rows, COMPRESSED_CACHE_BYTES])
     with pl.spmd(workers, name_hint="c2a_compress") as completed:
         _c2a_compress(
             kv_proj, score_proj, position_ids, norm_weight,
-            mapped_starts, mapped_requests, mapped_blocks,
+            query_start_loc, token_to_req_indices, state_block_table,
             slots, cosine, sine, rope_positions,
-            native_flat, latent,
-            cache_flat, active_tokens, native_count,
+            state_flat, latent, cache_flat, active_tokens, blocks,
             rope_position_offset=rope_position_offset,
         )
     return completed
