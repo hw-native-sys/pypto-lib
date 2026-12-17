@@ -1031,7 +1031,7 @@ INACTIVE_ROW_SENTINEL = 1.5
 
 
 @pl.jit
-def single_group_preload_test(
+def single_group_preload_rank(
     attended: pl.Tensor[[T_PAD, SINGLE_GROUP_HEADS * HEAD_DIM], pl.BF16],
     wa: pl.Tensor[[O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
     sa: pl.Tensor[[O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
@@ -1039,10 +1039,18 @@ def single_group_preload_test(
     sb: pl.Tensor[[SINGLE_GROUP_WIDTH // 32, D], pl.FP8E8M0],
     cos: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
     sin: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
+    residual: pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32],
+    post: pl.Tensor[[T_PAD, HC_MULT], pl.FP32],
+    comb: pl.Tensor[[T_PAD, HC_MULT, HC_MULT], pl.FP32],
+    mesh_window: pld.DistributedTensor,
+    mesh_signal: pld.DistributedTensor,
     partial: pl.InOut[pl.Tensor[[T_PAD, D], pl.BF16]],
     latent_scales: pl.Out[pl.Tensor[[1, T_PAD * (SINGLE_GROUP_WIDTH // 32)], pl.FP8E8M0]],
+    output: pl.Out[pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32]],
+    used_fused: pl.Out[pl.Tensor[[1], pl.INT32]],
+    rank: pl.Scalar[pl.INT32],
 ):
-    """Exercise the single-group TP8 two-stage L1 preload and active-row writeback on one device."""
+    """Exercise the single-group TP8 two-stage L1 preload, active-row writeback, and HC post."""
     if pl.system.available_cluster_count() >= D // O_OUT_TILE:
         dummy_partials = pl.create_tensor([T_PAD, SPARSE_COMPACT_STAT_OFFSET + 128], dtype=pl.FP32)
         dummy_sink = pl.create_tensor([LOCAL_H], dtype=pl.FP32)
@@ -1052,6 +1060,8 @@ def single_group_preload_test(
             1, SINGLE_GROUP_STAGE1_TILE, SINGLE_GROUP_HEADS,
             SINGLE_GROUP_SLOT_BYTES, SINGLE_GROUP_FIFO_BYTES,
         )
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="record_fused_preload"):
+            pl.write(used_fused, [0], pl.cast(1, pl.INT32))
     else:
         payload = pl.create_tensor([T_PAD, O_GROUP_IN], dtype=pl.FP8E4M3FN)
         scales = pl.create_tensor([1, T_PAD * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
@@ -1060,21 +1070,67 @@ def single_group_preload_test(
         partial = _project_local_o_stages(
             payload, scales, wa, sa, wb, sb, partial, latent_scales, TEST_TOKENS, 1,
         )
-    return partial, latent_scales
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="record_fallback_preload"):
+            pl.write(used_fused, [0], pl.cast(0, pl.INT32))
+    all_reduce_mesh_hc_post_collapse(
+        partial, residual, post, comb, output, mesh_window, mesh_signal, rank, 1, TEST_TOKENS,
+        post, attended, comb, False, collapse=False,
+    )
+    anchor = pl.reshape(output, [T_PAD * HC_MULT * D])
+    clear_mesh_signals(anchor, mesh_signal, MESH_SIGNAL_ROWS)
+    return partial, latent_scales, output, used_fused
+
+
+@pl.jit.host
+def single_group_preload_test(
+    attended: pl.Tensor[[TP_SIZE, T_PAD, SINGLE_GROUP_HEADS * HEAD_DIM], pl.BF16],
+    wa: pl.Tensor[[TP_SIZE, O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
+    sa: pl.Tensor[[TP_SIZE, O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
+    wb: pl.Tensor[[TP_SIZE, SINGLE_GROUP_WIDTH, D], pl.FP8E4M3FN],
+    sb: pl.Tensor[[TP_SIZE, SINGLE_GROUP_WIDTH // 32, D], pl.FP8E8M0],
+    cos: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
+    sin: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
+    residual: pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32],
+    post: pl.Tensor[[T_PAD, HC_MULT], pl.FP32],
+    comb: pl.Tensor[[T_PAD, HC_MULT, HC_MULT], pl.FP32],
+    partial: pl.InOut[pl.Tensor[[TP_SIZE, T_PAD, D], pl.BF16]],
+    latent_scales: pl.Out[pl.Tensor[[TP_SIZE, 1, T_PAD * (SINGLE_GROUP_WIDTH // 32)], pl.FP8E8M0]],
+    output: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, HC_MULT, D], pl.FP32]],
+    used_fused: pl.Out[pl.Tensor[[TP_SIZE, 1], pl.INT32]],
+):
+    mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
+    mesh_signal_buf = pld.alloc_window_buffer([MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
+    for rank in pl.range(TP_SIZE):
+        mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
+        mesh_signal = pld.window(mesh_signal_buf, [MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
+        single_group_preload_rank(
+            attended[rank], wa[rank], sa[rank], wb[rank], sb[rank], cos, sin, residual, post, comb,
+            mesh_window, mesh_signal, partial[rank], latent_scales[rank], output[rank], used_fused[rank],
+            rank, device=rank,
+        )
 
 
 def golden_single_group_preload(tensors):
+    from .comm_mesh import golden_mesh
+    from .hc import golden_hc_post
     from .quant import golden_mx_a_codes
 
-    heads = tensors["attended"].unflatten(-1, (SINGLE_GROUP_HEADS, HEAD_DIM)).clone()
-    heads[TEST_TOKENS:] = 0
-    latent = golden_o_latent(heads, tensors["cos"], tensors["sin"], tensors["wa"], tensors["sa"])
-    latent[TEST_TOKENS:] = 0
-    tensors["latent_scales"].view(torch.uint8)[:] = golden_mx_a_codes(latent)
-    partial = golden_mxfp8_linear_grouped_sum(
-        latent, unpack_fp8_nz(tensors["wb"]), tensors["sb"], output_dtype=torch.bfloat16,
-    )
-    tensors["partial"][:TEST_TOKENS] = partial[:TEST_TOKENS]
+    partials = []
+    for rank, heads_flat in enumerate(tensors["attended"]):
+        heads = heads_flat.unflatten(-1, (SINGLE_GROUP_HEADS, HEAD_DIM)).clone()
+        heads[TEST_TOKENS:] = 0
+        latent = golden_o_latent(heads, tensors["cos"], tensors["sin"], tensors["wa"][rank], tensors["sa"][rank])
+        latent[TEST_TOKENS:] = 0
+        tensors["latent_scales"][rank].view(torch.uint8)[:] = golden_mx_a_codes(latent)
+        rank_partial = golden_mxfp8_linear_grouped_sum(
+            latent, unpack_fp8_nz(tensors["wb"][rank]), tensors["sb"][rank], output_dtype=torch.bfloat16,
+        )
+        tensors["partial"][rank, :TEST_TOKENS] = rank_partial[:TEST_TOKENS]
+        partials.append(rank_partial)
+    summed = golden_mesh(partials)
+    summed[TEST_TOKENS:] = 0
+    tensors["output"][:] = golden_hc_post(summed, tensors["residual"], tensors["post"], tensors["comb"])
+    tensors["used_fused"].fill_(1)
 
 
 def build_single_group_preload_specs():
@@ -1086,51 +1142,36 @@ def build_single_group_preload_specs():
     sin = torch.tensor([0.0, 1.0, 0.0, -1.0])[turns]
     initial = dict(
         attended=torch.randn,
-        wa=lambda: small_fp8((O_GROUP_IN, O_LORA)),
-        sa=lambda: small_scale((O_GROUP_IN // 32, O_LORA)),
-        wb=lambda: small_fp8((SINGLE_GROUP_WIDTH, D)),
-        sb=lambda: small_scale((SINGLE_GROUP_WIDTH // 32, D)),
+        wa=lambda: small_fp8((TP_SIZE, O_GROUP_IN, O_LORA)),
+        sa=lambda: small_scale((TP_SIZE, O_GROUP_IN // 32, O_LORA)),
+        wb=lambda: small_fp8((TP_SIZE, SINGLE_GROUP_WIDTH, D)),
+        sb=lambda: small_scale((TP_SIZE, SINGLE_GROUP_WIDTH // 32, D)),
         cos=cos,
         sin=sin,
-        partial=lambda: torch.full((T_PAD, D), INACTIVE_ROW_SENTINEL, dtype=torch.bfloat16),
+        residual=torch.randn,
+        post=torch.rand,
+        comb=torch.rand,
+        partial=lambda: torch.full((TP_SIZE, T_PAD, D), INACTIVE_ROW_SENTINEL, dtype=torch.bfloat16),
     )
     return operator_specs(single_group_preload_test, initial)
 
 
-def validate():
-    import argparse
+def _exact_fused_flag(actual, expected, **kwargs):
+    matched = (actual == expected).all().item()
+    return matched, f"expected fused preload flag {expected.tolist()}, got {actual.tolist()}"
 
-    import golden
+
+def validate():
+    import sys
 
     from .validation import exact_fp8_bytes, run_operator
 
     run_operator(projection_test, build_tensor_specs, golden_projection, rtol=0.012, atol=0.012,
                  compare_fn={"latent_scales": exact_fp8_bytes})
-
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
-    parser.add_argument("--tp", choices=(2, 4, 8), type=int, default=TP_SIZE)
-    parser.add_argument("-d", "--device", default=",".join(map(str, range(TP_SIZE))))
-    parser.add_argument("--compile-only", action="store_true")
-    parser.add_argument("--runtime-dir", type=str, default=None)
-    args = parser.parse_args()
-    if args.runtime_dir is not None:
-        return
-    device_id = int(args.device.split(",")[0])
-    torch.manual_seed(73)
-    result = golden.run(
-        fn=single_group_preload_test,
-        specs=build_single_group_preload_specs(),
-        golden_fn=golden_single_group_preload,
-        rtol=0.012,
-        atol=0.012,
-        compare_fn={"latent_scales": exact_fp8_bytes},
-        config=dict(backend_type="a5", execution_mode=False, device_id=device_id),
-        compile_only=args.compile_only,
-        a5_default_runtime="host_build_graph",
-    )
-    if not result.passed:
-        raise SystemExit(result.error or 1)
+    if not any(arg == "--runtime-dir" or arg.startswith("--runtime-dir=") for arg in sys.argv[1:]):
+        run_operator(single_group_preload_test, build_single_group_preload_specs, golden_single_group_preload,
+                     rtol=0.012, atol=0.012,
+                     compare_fn={"latent_scales": exact_fp8_bytes, "used_fused": _exact_fused_flag})
 
 
 if __name__ == "__main__":
