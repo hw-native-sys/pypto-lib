@@ -71,10 +71,18 @@ restored worker before resuming decoding. Neither callback may reenter the
 replay loop.
 
 The three output views may share storage only if their byte ranges are
-disjoint. Any admission or execution error aborts the interval and fences
-local stream work, including partial copies. An abort does not roll back
-device state. Coordinate shutdown across ranks and rebuild affected state
-before running another window.
+disjoint. Ranks agree on entry before replacing the worker. A failed
+entry leaves the existing queue and pause state intact. If scheduling
+fails before execution, the rank rejects the same admission vote as its
+peers. Ranks also agree on drain readiness before delivering the last
+result. Discard a failed process group without retrying collectives.
+
+After entry, an abort fences local stream work, drops queued replay
+futures and restores the original worker. The scheduler stays paused
+and cannot enter another replay window. Outstanding placeholders, KV
+updates and partially delivered tokens cannot be rolled back safely.
+Shut down all ranks and rebuild the scheduler, queue and affected
+device state before resuming any decoding. Do not manually unpause.
 
 ## Host validation
 
@@ -89,5 +97,5 @@ python -m torch.distributed.run --standalone --nproc-per-node 2 validate_v41_que
 The queue tests use V1 EngineCore queue logic, UniProcExecutor, real output
 classes and scheduler placeholder accounting. They supply synthetic schedules
 and simulate NPU commands. They cover B8/W4 and B5/W6, rank disagreement,
-ordered delivery and the tail handoff. A device trace is still required to
-measure overlap.
+ordered delivery, one-sided failures and the tail handoff. A device trace
+is still required to measure overlap.

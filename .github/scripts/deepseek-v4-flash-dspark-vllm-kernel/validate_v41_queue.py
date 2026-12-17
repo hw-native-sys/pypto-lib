@@ -15,7 +15,7 @@ from contextlib import nullcontext
 from copy import deepcopy
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch.distributed as dist
 from vllm import SamplingParams
@@ -165,6 +165,92 @@ class QueueTests(ReplayFixture):
         self.assertTrue(window.closed and window.failed)
         self.assertEqual(len(self.received), 1)
         self.assertIs(core.model_executor.driver_worker, self.original)
+
+    def check_rejection(self, core, reason, *, steps=1, fail_delivery=False):
+        window = self.open(group=dist.group.WORLD)
+        deliver, handoff = Mock(), Mock()
+        if fail_delivery and dist.get_rank():
+            deliver.side_effect = RuntimeError("delivery failed")
+        with self.assertRaisesRegex((ValueError, RuntimeError), reason):
+            run_replay_window(core, window, max_steps=steps, deliver=deliver, handoff=handoff)
+        self.assertEqual(deliver.call_count, int(fail_delivery))
+        handoff.assert_not_called()
+        self.assertIs(core.model_executor.driver_worker, self.original)
+        return window
+
+    def test_one_sided_schedule_failure(self):
+        self.set_batch(5, 4)
+        core = self.make_core()
+        if dist.get_rank():
+            core.scheduler.schedule = Mock(side_effect=RuntimeError("schedule failed"))
+        window = self.check_rejection(core, "schedule failed|Ranks rejected")
+        self.graph.replay.assert_not_called()
+        self.assertTrue(window.closed and window.failed)
+
+    def test_failed_admission_collective_is_not_retried(self):
+        core = self.make_core()
+        votes = []
+        reduce = dist.all_reduce
+
+        def fail_admission(vote, **kwargs):
+            votes.append(vote.numel())
+            if vote.numel() == 7:
+                raise RuntimeError("admission collective failed")
+            return reduce(vote, **kwargs)
+
+        with patch.object(dist, "all_reduce", side_effect=fail_admission):
+            self.check_rejection(core, "admission collective failed")
+        self.assertEqual(votes[votes.index(7) :], [7])
+        self.graph.replay.assert_not_called()
+
+    def test_one_sided_busy_queue(self):
+        core = self.make_core()
+        if dist.get_rank():
+            core.batch_queue.append(object())
+        before = core.batch_queue.copy()
+        self.check_rejection(core, "Expected a fresh window|Peer rejected")
+        self.assertEqual(core.batch_queue, before)
+        self.assertEqual(core.scheduler.pause_state, PauseState.UNPAUSED)
+        self.assertFalse(self.schedules)
+
+    def test_one_sided_pause(self):
+        core = self.make_core()
+        if dist.get_rank():
+            core.scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        before = core.scheduler.pause_state
+        self.check_rejection(core, "Expected a fresh window|Peer rejected")
+        self.assertEqual(core.scheduler.pause_state, before)
+        self.assertFalse(self.schedules)
+
+    def test_one_sided_drain_failure(self):
+        core = self.make_core()
+        scheduler = core.scheduler
+        pause = scheduler.set_pause_state
+
+        def inject_completion(state):
+            pause(state)
+            if state == PauseState.PAUSED_ALL:
+                scheduler.finished_req_ids.add(self.ids[0])
+
+        if dist.get_rank():
+            scheduler.set_pause_state = inject_completion
+        window = self.check_rejection(core, "Unexpected scheduler work|Peer rejected")
+        self.assertEqual(window.issued, 1)
+        self.assertFalse(self.received)
+        self.assertTrue(window.closed and window.failed)
+
+    def test_failed_delivery_discards_inflight_result_and_blocks_reuse(self):
+        self.set_batch(5, 4)
+        core = self.make_core()
+        window = self.check_rejection(core, "delivery failed|Peer rejected", steps=2, fail_delivery=True)
+        self.assertTrue(window.closed and window.failed)
+        self.assertEqual((window.issued, window.retired), (2, 1))
+        self.assertFalse(core.batch_queue)
+        self.assertEqual(core.scheduler.pause_state, PauseState.PAUSED_ALL)
+        self.assertTrue(all(r.num_output_placeholders == self.width for r in core.scheduler.running))
+        core.scheduler.set_pause_state(PauseState.UNPAUSED)
+        self.check_rejection(core, "Expected a fresh window")
+        self.assertEqual(len(self.schedules), 2)
 
     def test_abort_on_peer_rejection(self):
         core = self.make_core()

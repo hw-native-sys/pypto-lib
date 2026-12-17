@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from enum import Enum, auto
 
 import torch
 import torch.distributed as dist
@@ -20,6 +21,12 @@ from vllm.v1.outputs import AsyncModelRunnerOutput, DraftTokenIds, ModelRunnerOu
 
 _FIELDS = ("accepted_counts", "active_widths", "accepted_ids")
 _VOCAB_SIZE = 129280
+
+
+class _NextVote(Enum):
+    ADMISSION = auto()
+    BOUNDARY = auto()
+    NONE = auto()
 
 
 @dataclass
@@ -95,6 +102,7 @@ class PipelinedWorker:
         self.issued = self.retired = 0
         self.pending = None
         self.closed = self.failed = False
+        self._next_vote = _NextVote.NONE
 
     def _check_device(self):
         if (
@@ -175,13 +183,9 @@ class PipelinedWorker:
         if len(counts) != len(self.ids) or any(n < 0 or n + self.width >= self.stop_before for n in counts):
             raise ValueError("Replay might reach the stop or KV boundary")
 
-    def execute_model(self, scheduler_output):
-        """Vote before enqueue, then record the slot event after every copy."""
-        error = None
-        try:
-            self._admit(scheduler_output)
-        except Exception as exc:
-            error = exc
+    def _vote_admission(self, error):
+        # Neither a rejection nor a failed collective permits a follow-up vote.
+        self._next_vote = _NextVote.NONE
         self.failed = True
         # A single MIN reduction checks both admission and a common step and shape.
         self.vote[0], self.vote[1], self.vote[2] = int(error is None), self.issued, -self.issued
@@ -191,6 +195,16 @@ class PipelinedWorker:
         ok, *bounds = self.vote.tolist()
         if not ok or bounds[::2] != [-n for n in bounds[1::2]]:
             raise RuntimeError("Ranks rejected the batch or disagreed on the replay step")
+        self._next_vote = _NextVote.BOUNDARY
+
+    def execute_model(self, scheduler_output):
+        """Vote before enqueue, then record the slot event after every copy."""
+        error = None
+        try:
+            self._admit(scheduler_output)
+        except Exception as exc:
+            error = exc
+        self._vote_admission(error)
 
         slot = self.slots[self.issued % 2]
         self.graph.replay()
@@ -265,49 +279,80 @@ def run_replay_window(core, window, *, max_steps, deliver, handoff):
 
     executor = core.model_executor
     scheduler = core.scheduler
-    if (
-        not isinstance(executor, UniProcExecutor)
-        or not core.async_scheduling
-        or core.batch_queue_size != 2
-        or core.batch_queue is None
-        or core.batch_queue
-        or scheduler.pause_state != PauseState.UNPAUSED
-        or type(max_steps) is not int
-        or max_steps < 0
-        or window.issued
-        or window.closed
-        or window.failed
-    ):
-        raise ValueError("Expected a fresh window, idle two-slot async UniProc queue and step budget")
 
-    def step():
+    def agree_ready(check):
+        error = None
+        try:
+            check()
+        except Exception as exc:
+            error = exc
+        window._agree(True, error)
+
+    def check_entry():
+        if (
+            not isinstance(executor, UniProcExecutor)
+            or not core.async_scheduling
+            or core.batch_queue_size != 2
+            or core.batch_queue is None
+            or core.batch_queue
+            or scheduler.pause_state != PauseState.UNPAUSED
+            or getattr(scheduler, "_v41_replay_aborted", False)
+            or any(req.num_output_placeholders for req in scheduler.running)
+            or type(max_steps) is not int
+            or max_steps < 0
+            or window.issued
+            or window.closed
+            or window.failed
+        ):
+            raise ValueError("Expected a fresh window, idle two-slot async UniProc queue and step budget")
+
+    def prepare_drain():
+        # PAUSED_ALL hides unfinished requests without consuming a schedule.
+        scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        if scheduler.has_requests():
+            raise RuntimeError("Unexpected scheduler work during replay drain")
+        if len(core.batch_queue) != window.issued - window.retired or len(core.batch_queue) > 1:
+            raise RuntimeError("Unexpected outstanding replay results")
+
+    def step(*, draining=False):
+        window._next_vote = _NextVote.BOUNDARY if draining else _NextVote.ADMISSION
         try:
             outputs, executed = core.step_with_batch_queue()
+            if window._next_vote == _NextVote.ADMISSION:
+                raise RuntimeError("Scheduler skipped replay admission")
             core.post_step(executed)
             if outputs is not None:
                 deliver(outputs)
         except Exception as exc:
-            # Meet the other ranks at their next admission or handoff vote.
-            window._agree(False, exc)
+            if window._next_vote == _NextVote.ADMISSION:
+                # The peer may already be waiting in execute_model.
+                window._vote_admission(exc)
+            elif window._next_vote == _NextVote.BOUNDARY:
+                window._agree(False, exc)
+            raise
 
+    agree_ready(check_entry)
     original = executor.driver_worker
     try:
         executor.driver_worker = window
         while window.can_schedule(scheduler, max_steps):
             step()
-        # PAUSED_ALL hides unfinished requests from the V1 queue without
-        # consuming another schedule or mutating the remaining token budget.
-        scheduler.set_pause_state(PauseState.PAUSED_ALL)
-        while core.batch_queue:
-            if scheduler.has_requests():
-                raise RuntimeError("Unexpected scheduler work during replay drain")
-            step()
+        agree_ready(prepare_drain)
+        if core.batch_queue:
+            step(draining=True)
         window._agree(True)
         window.close()
     except BaseException:
-        window.close(abort=True)
+        # The queue was empty on entry. Dropping our futures cannot roll back
+        # the scheduler's reservations or device state, even on the peer.
+        scheduler._v41_replay_aborted = True
+        core.batch_queue.clear()
+        try:
+            scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        finally:
+            window.close(abort=True)
         raise
     finally:
         executor.driver_worker = original
-        scheduler.set_pause_state(PauseState.UNPAUSED)
+    scheduler.set_pause_state(PauseState.UNPAUSED)
     return handoff(core)
