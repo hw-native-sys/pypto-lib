@@ -29,7 +29,7 @@ from models.qwen3_8_27b.config import (
 )
 from models.qwen3_8_27b.decode_gdn_block import STATE_RTOL
 from models.qwen3_8_27b.decode_projection import padded_batch
-from models.qwen3_8_27b.serving_contract import QWEN3_8_27B_SERVING_CONTRACT
+from models.qwen3_8_27b.serving_contract import make_serving_contract
 from models.qwen3_8_27b.utils import in_place_pool, rel_frobenius
 from models.qwen3_8_27b.weights import TEXT_TENSORS
 
@@ -248,7 +248,7 @@ def text_forward(
     if packed:
         if any(n % PREFILL_REQUEST_ALIGN for n in lengths):
             raise ValueError(f"Each packed prompt must be aligned to {PREFILL_REQUEST_ALIGN} tokens")
-        QWEN3_8_27B_SERVING_CONTRACT.validate_prefill_tokens(sum(lengths))
+        make_serving_contract(config).validate_prefill_tokens(sum(lengths))
     elif len(set(lengths)) > 1:
         raise ValueError("Stepwise decode expects equal prefix lengths")
     groups = config.num_full_attention_layers

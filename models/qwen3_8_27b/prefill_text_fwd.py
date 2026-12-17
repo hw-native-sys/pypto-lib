@@ -198,7 +198,7 @@ def build_kernel(t: int = BENCH_SEQ, groups: int | None = None, chunk: int = CHU
 def build_l3_kernel(t: int, *, rows: int, max_pages: int, kv_layer_stride: int,
                     state_count: int, groups: int | None = None, config=QWEN3_8_27B):
     """Build a HOST prefill entry with concrete request and resident-cache extents."""
-    from models.qwen3_8_27b.serving_contract import QWEN3_8_27B_SERVING_CONTRACT
+    from models.qwen3_8_27b.serving_contract import make_serving_contract
 
     C = config.hidden_size
     INTER = config.intermediate_size
@@ -210,7 +210,7 @@ def build_l3_kernel(t: int, *, rows: int, max_pages: int, kv_layer_stride: int,
     QG_WIDTH = 2 * config.attention_q_width
     if groups is None:
         groups = config.num_full_attention_layers
-    QWEN3_8_27B_SERVING_CONTRACT.validate_prefill_tokens(t)
+    make_serving_contract(config).validate_prefill_tokens(t)
     if not 1 <= rows <= t // prefill_fwd.KV_TILE:
         raise ValueError("each prefill request must own at least one complete attention tile")
     gdn_layers = groups * prefill_fwd.LINEAR_PER_GROUP

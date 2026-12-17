@@ -31,12 +31,12 @@ python -m models.qwen3_8_27b.text_fwd \
 ## Batch inputs and continue decoding
 
 Pass one `--tokens` argument per request or use `--prompts` with a JSON array
-of token-ID arrays. Both modes accept 1 to 128 nonempty requests.
+of token-ID arrays. Each request must be nonempty.
 
 | Prefix mode | Prompt lengths | Execution |
 | --- | --- | --- |
-| Stepwise (default) | All prompts have the same length. | Decode consumes one token per request at each step. The host looks up the embeddings and the device runs the decoder and vocabulary head. |
-| Packed (`--packed`) | Each length is a multiple of 256. The batch total is a multiple of 2048, from 2048 through 32768. | One prefill processes the batch. Each request keeps its own GDN state and paged KV cache for subsequent decode steps. |
+| Stepwise (default) | Up to 128 prompts, all of the same length. | Decode consumes one token per request at each step. The host looks up the embeddings and the device runs the decoder and vocabulary head. |
+| Packed (`--packed`) | Each length is a multiple of 256. The batch total must be 2048 or 4096 tokens. | One prefill processes the batch. Each request keeps its own GDN state and paged KV cache for subsequent decode steps. |
 
 `--decode-steps N` consumes N greedy continuation tokens per request after
 the prefix. The default is zero. Set `TASK_DEVICE` to your allocated device
@@ -93,20 +93,12 @@ and extent limits above.
 
 Run the six delta-rule stages on one Ascend A2/A3 device using synthetic
 inputs. The benchmark reports median device Effective latency per stage
-and sequence length. Set `TASK_DEVICE` to your allocated device ID.
+and sequence length. Set `TASK_DEVICE` to your allocated device ID and run
+the benchmark from the repository root.
 
 ```bash
 python -m models.qwen3_8_27b.bench_gdn -d "$TASK_DEVICE" \
     --seq-len 4096,8192,16384 --json gdn-bench.json
-```
-
-From the repository root, run `make bench-0.8b`
-for this model or use `bench-both` for both. The Makefile defaults to
-`TASK_DEVICE` when set and device 0 otherwise. Pass extra benchmark
-options through `ARGS`. Relative output paths start in the repository root.
-
-```bash
-make bench-both DEVICE=0 SEQ_LEN=4096,8192 ARGS="--json gdn-bench.json"
 ```
 
 The default model is `Qwen3.5-0.8B`. Use `--model Qwen3.8-27B` for the larger

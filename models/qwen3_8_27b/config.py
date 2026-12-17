@@ -60,6 +60,7 @@ class Qwen38Config:
     rope_theta: float
     attention_bias: bool
     tie_word_embeddings: bool = False
+    max_packed_prefill_tokens: int = MAX_PREFILL_TOKENS
 
     @property
     def num_linear_layers(self) -> int:
@@ -198,6 +199,7 @@ QWEN3_5_0_8B = Qwen38Config(
     rope_theta=10_000_000.0,
     attention_bias=False,
     tie_word_embeddings=True,
+    max_packed_prefill_tokens=4096,  # largest extent using the 2048-token text ring reservation
 )
 
 

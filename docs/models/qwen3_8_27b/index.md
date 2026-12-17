@@ -362,7 +362,7 @@ kernel changes.
 
 ## Validating and benchmarking
 
-Run the [GDN prefill benchmark](../qwen3_5_0_8b/index.md#benchmark-gated-deltanet-prefill)
+From the repository root, run the [GDN prefill benchmark](../qwen3_5_0_8b/index.md#benchmark-gated-deltanet-prefill)
 with `--model Qwen3.8-27B` or use `--model both` to include Qwen3.5-0.8B.
 
 ```bash
@@ -372,10 +372,6 @@ python -m models.qwen3_8_27b.bench_gdn --model Qwen3.8-27B -d "$TASK_DEVICE" --s
 Use `-p a5` to select A5 instead of the default A2/A3 backend.
 With `--model Qwen3.8-27B`, you can also time individual block kernels
 with `--stages quant_x,in_proj_qkv,in_proj_z,in_proj_ab,short_conv,qk_norm_gate,gated_rmsnorm,out_proj`.
-
-From the repository root, run `make bench-27b`
-for this model or use `bench-both` for both. See the linked benchmark
-guide for Makefile options.
 
 Each operator file provides a golden and validation entry. The delta-rule
 entries share the Torch stage operations in

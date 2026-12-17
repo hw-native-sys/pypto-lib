@@ -17,7 +17,7 @@ if not __package__:
 
 from models.qwen3_8_27b.config import (
     DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH,
-    MAX_PREFILL_TOKENS, PREFILL_REQUEST_ALIGN, PREFILL_TILE_TOKENS,
+    PREFILL_REQUEST_ALIGN, PREFILL_TILE_TOKENS, QWEN3_8_27B, Qwen38Config,
 )
 
 
@@ -49,14 +49,18 @@ class Qwen38ServingContract:
 
 
 # `config` owns the capacities; this carries them to serving under the ABI's own names.
-QWEN3_8_27B_SERVING_CONTRACT = Qwen38ServingContract(
-    schema_version="1",
-    prefill_tile_tokens=PREFILL_TILE_TOKENS,
-    prefill_request_alignment=PREFILL_REQUEST_ALIGN,
-    max_prefill_tokens_per_request=MAX_PREFILL_TOKENS,
-    decode_batch_tile=DECODE_BATCH_TILE,
-    max_decode_batch_size=MAX_DECODE_BATCH,
-    kv_page_tokens=KV_PAGE_SIZE,
-    requires_homogeneous_prefill_decode=True,
-    preserve_prefill_chunks=True,
-)
+def make_serving_contract(config: Qwen38Config) -> Qwen38ServingContract:
+    return Qwen38ServingContract(
+        schema_version="1",
+        prefill_tile_tokens=PREFILL_TILE_TOKENS,
+        prefill_request_alignment=PREFILL_REQUEST_ALIGN,
+        max_prefill_tokens_per_request=config.max_packed_prefill_tokens,
+        decode_batch_tile=DECODE_BATCH_TILE,
+        max_decode_batch_size=MAX_DECODE_BATCH,
+        kv_page_tokens=KV_PAGE_SIZE,
+        requires_homogeneous_prefill_decode=True,
+        preserve_prefill_chunks=True,
+    )
+
+
+QWEN3_8_27B_SERVING_CONTRACT = make_serving_contract(QWEN3_8_27B)
