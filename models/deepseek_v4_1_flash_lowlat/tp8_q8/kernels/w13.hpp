@@ -280,10 +280,20 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
             ffts_cross_core_sync(PIPE_FIX, (13u << 8) | 1u);
         }
         order<PIPE_M, PIPE_FIX>();
+        const int tag = 8 + phase;
         if (job >= 2)
-            wait_intra_block(PIPE_FIX, 8 + phase);
-        give_result<N, Rows, 0>(Pair + phase * 16 * N * 4, c);
-        set_intra_block(PIPE_FIX, 8 + phase);
+            wait_intra_block(PIPE_FIX, tag);
+        const int address = Pair + phase * 16 * N * 4;
+#ifdef BOUND_LAYER_VIEWS
+        // One lane computes SwiGLU. Round both projections to BF16
+        // in the single-destination FIX transfer before activation.
+        pto_copy_matrix_cc_to_ub((__ubuf__ bfloat16_t *)(uint64_t)address, (__cc__ float *)(uint64_t)c, 0, N,
+                                 Rows, N, 16, 0, false, 0, 0, QuantMode_t::F322BF16, 0, false, true, 0, 0,
+                                 false, false, 0, false, false, false, false, false, false);
+#else
+        give_result<N, Rows, 0>(address, c);
+#endif
+        set_intra_block(PIPE_FIX, tag);
         if (job + 2 < jobs)
             signal<PIPE_FIX, PIPE_M>(phase);
     }
@@ -360,10 +370,15 @@ __aicore__ inline void swiglu(__ubuf__ float *pair, __ubuf__ float *hid, int slo
         for (uint16_t r = 0; r < ActRows; ++r) {
             vector_f32 g, u, neg, den, h;
             vector_bf16 gate, up;
+#ifdef BOUND_LAYER_VIEWS
+            vlds(gate, (__ubuf__ bfloat16_t *)pair, r * N, UNPK_B16);
+            vlds(up, (__ubuf__ bfloat16_t *)pair, r * N + N / 2, UNPK_B16);
+#else
             vlds(g, pair, r * N, NORM);
             vlds(u, pair, r * N + N / 2, NORM);
             vcvt(gate, g, p, ROUND_R, RS_DISABLE, PART_EVEN);
             vcvt(up, u, p, ROUND_R, RS_DISABLE, PART_EVEN);
+#endif
             vcvt(g, gate, p, PART_EVEN);
             vcvt(u, up, p, PART_EVEN);
             vmins(g, g, 10.0f, p, MODE_ZEROING);
