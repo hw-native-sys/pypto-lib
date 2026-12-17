@@ -111,6 +111,28 @@ orchestrations, and the same `hc_head → rms_norm → lm_head` tail. Prompt
 sequence lengths that do not divide the CP group are padded rather than
 rejected, so one program serves an arbitrary chunk against a resident prefix.
 
+#### Prefill expert placement
+
+Native and MoonEP share the 104-argument `l3_prefill_fwd` entry. To borrow
+experts during prefill, set `--enable-moonep` before importing `moe_common`.
+Decode and `l3_prefill_layer` keep their Native windows. MoonEP requires one
+home per expert and at most 256 routed experts. It excludes `--enable-eplb`
+and positive `--num-redundant-experts`. Use the original backend and topology
+with `--runtime-dir`.
+
+Pass `prefill_fwd.MOONEP_CONFIG` to
+[`moonep_windows`](../../../models/deepseek_v4_flash_dspark/prefill_moonep.py)
+for the first eight windows in allocation order. At EP16 with 16 home experts
+per rank, `moonep_window_byte_breakdown` reports 1,220,681,728 communication
+bytes and 1,083,583,488 cache bytes per rank. The 2,304,265,216-byte total
+excludes allocator padding and the ten shared windows.
+
+Retain all eight windows together across successful forwards. Cached expert
+IDs carry no weight version. Stop all ranks and recreate all eight windows
+with zeroed state after a weight reload, placement or rank change, failed
+forward or partial window loss, and before `2^31 - 1` signal clears.
+
+#### Prefill state checkpoints
 Prefill also takes `state_checkpoint_ends`, an INT32
 `[requests, checkpoint_tiles, 6]` tensor (rank-stacked in L3).
 Checkpoint tiles follow each request's own 512-token projection tiles. Each
@@ -320,6 +342,7 @@ with is rejected rather than silently ignored.
 | Output projection and CP transport | [decode_o_proj.py](../../../models/deepseek_v4_flash_dspark/decode_o_proj.py), [prefill_o_proj.py](../../../models/deepseek_v4_flash_dspark/prefill_o_proj.py), [decode_cp_allgather.py](../../../models/deepseek_v4_flash_dspark/decode_cp_allgather.py), [prefill_cp_token_allgather.py](../../../models/deepseek_v4_flash_dspark/prefill_cp_token_allgather.py) |
 | Shared transforms | [rmsnorm.py](../../../models/deepseek_v4_flash_dspark/rmsnorm.py), [qkv_proj_rope.py](../../../models/deepseek_v4_flash_dspark/qkv_proj_rope.py), [hc_pre.py](../../../models/deepseek_v4_flash_dspark/hc_pre.py), [hc_post.py](../../../models/deepseek_v4_flash_dspark/hc_post.py), [hc_head.py](../../../models/deepseek_v4_flash_dspark/hc_head.py), [rope_interleave.py](../../../models/deepseek_v4_flash_dspark/rope_interleave.py), [lookup_embedding.py](../../../models/deepseek_v4_flash_dspark/lookup_embedding.py) |
 | MoE and output | [prefill_moe.py](../../../models/deepseek_v4_flash_dspark/prefill_moe.py), [decode_moe.py](../../../models/deepseek_v4_flash_dspark/decode_moe.py), [gate.py](../../../models/deepseek_v4_flash_dspark/gate.py), [expert_shared.py](../../../models/deepseek_v4_flash_dspark/expert_shared.py), [expert_routed.py](../../../models/deepseek_v4_flash_dspark/expert_routed.py), [lm_head.py](../../../models/deepseek_v4_flash_dspark/lm_head.py) |
+| MoonEP prefill transport and route planning | [prefill_moonep.py](../../../models/deepseek_v4_flash_dspark/prefill_moonep.py), [prefill_moonep_plan.py](../../../models/deepseek_v4_flash_dspark/prefill_moonep_plan.py) |
 | Metadata and host helpers | [decode_prepare.py](../../../models/deepseek_v4_flash_dspark/decode_prepare.py), [prefill_metadata.py](../../../models/deepseek_v4_flash_dspark/prefill_metadata.py), [config.py](../../../models/deepseek_v4_flash_dspark/config.py), [utils.py](../../../models/deepseek_v4_flash_dspark/utils.py) |
 
 `config.py`, `utils.py`, `rope_interleave.py`, and `prefill_o_proj.py` have no

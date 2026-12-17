@@ -21,6 +21,7 @@ from pypto.ir import DistributedConfig
 from moe_common import (
     EPLB_ABI_VERSION as EPLB_ABI_VERSION,
     EPLB_ENABLED as EPLB_ENABLED,
+    MOONEP_ENABLED,
     NUM_REDUNDANT_EXPERTS,
     D,
     EXPERTS_PER_RANK,
@@ -43,8 +44,7 @@ from prefill_moe import (
     PREFILL_MOE_FORWARD_SLOTS,
     PREFILL_MOE_SCALE_PAD,
     PREFILL_MOE_TOTAL_CAP,
-    clear_prefill_moe_signals,
-    prefill_moe_local,
+    PREFILL_MOE_T_TILE,
 )
 from config import FLASH as MODEL_CONFIG
 from qkv_proj_rope import prepare_prefill_query_rope
@@ -306,6 +306,29 @@ def _expand_prefill_hc(
                         x_hc_local[token : token + 1, lane : lane + 1, 0:D] = lane_hidden
 
 
+# PyPTO discovers JIT callees before folding the backend branches.
+if MOONEP_ENABLED:
+    from prefill_moonep import (
+        check_moonep_layout, clear_moonep_signals, make_prefill_moonep_local, moonep_windows,
+    )
+    from prefill_moonep_plan import MoonEPConfig
+
+    check_moonep_layout(EPLB_ENABLED, NUM_REDUNDANT_EXPERTS)
+    MOONEP_CONFIG = MoonEPConfig(
+        capacity=PREFILL_MOE_T_TILE, ranks=N_RANKS, experts_per_rank=N_LOCAL,
+        topk=TOPK, num_layers=FWD_NUM_LAYERS,
+    )
+    prefill_moonep_local = make_prefill_moonep_local(MOONEP_CONFIG)
+    (
+        MOONEP_HIST_SHAPE, MOONEP_X_SHAPE, MOONEP_Y_SHAPE, MOONEP_SIGNALS_SHAPE,
+        MOONEP_SLOT_W13_SHAPE, MOONEP_SLOT_SCALES_SHAPE, MOONEP_SLOT_W2_SHAPE, MOONEP_RESIDENT_TABLE_SHAPE,
+    ) = (shape for _, shape, _ in moonep_windows(MOONEP_CONFIG))
+else:
+    from prefill_moe import clear_prefill_moe_signals, prefill_moe_local
+
+    MOONEP_CONFIG = None
+
+
 @pl.jit(auto_scope=False)
 def prefill_fwd(
     embedding: pl.Tensor[[FWD_GROUP_TOKENS_DYN, D], pl.BF16],
@@ -392,14 +415,15 @@ def prefill_fwd(
     lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16, pl.NZ],
     logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     grammar_mask: pl.Tensor[[MAX_LOGIT_ROWS, GREEDY_GRID_ROWS, GRAMMAR_SEGMENT_WORDS], pl.INT16],
-    recv_meta: pld.DistributedTensor[[PREFILL_MOE_FORWARD_SLOTS * N_RANKS, META_SLOTS], pl.INT32],
-    recv_x: pld.DistributedTensor[[PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, D], pl.INT8],
-    recv_aux: pld.DistributedTensor[[PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, PREFILL_MOE_SCALE_PAD], pl.FP32],
-    arrived: pld.DistributedTensor[[PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], pl.INT32],
-    data_arrived: pld.DistributedTensor[[PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], pl.INT32],
-    routed_y_buf: pld.DistributedTensor[[PREFILL_MOE_TOTAL_CAP, D], pl.BF16],
-    combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
-    stage_done: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    # The Host binds the eight ordered windows for the selected expert backend.
+    ep0: pld.DistributedTensor,
+    ep1: pld.DistributedTensor,
+    ep2: pld.DistributedTensor,
+    ep3: pld.DistributedTensor,
+    ep4: pld.DistributedTensor,
+    ep5: pld.DistributedTensor,
+    ep6: pld.DistributedTensor,
+    ep7: pld.DistributedTensor,
     gather_window: pld.DistributedTensor[[PREFILL_GROUP_CAP, D], pl.BF16],
     gather_signal: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     o_proj_wo_a_window: pld.DistributedTensor[[O_PROJ_WO_A_WINDOW_ROWS, O_PROJ_WO_A_WINDOW_COLS], pl.BF16],
@@ -441,6 +465,25 @@ def prefill_fwd(
     Query boundaries must agree across each TP/CP group. Empty groups retain
     the physical token shape and participate in every EP MoE wave.
     """
+    if MOONEP_ENABLED:
+        moonep_hist = ep0
+        moonep_x = ep1
+        moonep_y = ep2
+        moonep_signals = ep3
+        moonep_slot_w13 = ep4
+        moonep_slot_scales = ep5
+        moonep_slot_w2 = ep6
+        moonep_resident_table = ep7
+    else:
+        recv_meta = ep0
+        recv_x = ep1
+        recv_aux = ep2
+        arrived = ep3
+        data_arrived = ep4
+        routed_y_buf = ep5
+        combine_arrived = ep6
+        stage_done = ep7
+
     x_hc.bind_dynamic(0, FWD_GROUP_TOKENS_DYN)
     query_start_loc.bind_dynamic(0, QUERY_START_LOC_DYN)
     state_checkpoint_ends.bind_dynamic(0, REQUESTS_DYN)
@@ -641,21 +684,37 @@ def prefill_fwd(
                 )
 
         with pl.scope():
-            prefill_moe_local(
-                attn_stage_local,
-                hc_ffn_fn_l0, hc_ffn_scale_l0, hc_ffn_base_l0,
-                norm_w_l0, gate_w_l0, gate_bias_l0, tid2eid_l0, input_ids,
-                routed_w1_l0, routed_w1_scale_l0, routed_w3_l0, routed_w3_scale_l0,
-                routed_w2_l0, routed_w2_scale_l0,
-                shared_w1_l0, shared_w1_scale_l0, shared_w3_l0, shared_w3_scale_l0,
-                shared_w2_l0, shared_w2_scale_l0,
-                x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
-                recv_meta, recv_x, recv_aux,
-                arrived, data_arrived, routed_y_buf, combine_arrived,
-                stage_done, stage_token, layer_completion,
-                eplb_mapping, eplb_replicas, eplb_load, eplb_control,
-                layer_l0, my_rank, group_tokens, group_local_base,
-            )
+            if MOONEP_ENABLED:
+                prefill_moonep_local(
+                    attn_stage_local,
+                    hc_ffn_fn_l0, hc_ffn_scale_l0, hc_ffn_base_l0,
+                    norm_w_l0, gate_w_l0, gate_bias_l0, tid2eid_l0, input_ids,
+                    routed_w1_l0, routed_w1_scale_l0, routed_w3_l0, routed_w3_scale_l0,
+                    routed_w2_l0, routed_w2_scale_l0,
+                    shared_w1_l0, shared_w1_scale_l0, shared_w3_l0, shared_w3_scale_l0,
+                    shared_w2_l0, shared_w2_scale_l0,
+                    x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
+                    moonep_hist, moonep_x, moonep_y, moonep_signals,
+                    moonep_slot_w13, moonep_slot_scales, moonep_slot_w2, moonep_resident_table,
+                    stage_token, layer_completion,
+                    layer_l0, my_rank, group_tokens, group_local_base,
+                )
+            else:
+                prefill_moe_local(
+                    attn_stage_local,
+                    hc_ffn_fn_l0, hc_ffn_scale_l0, hc_ffn_base_l0,
+                    norm_w_l0, gate_w_l0, gate_bias_l0, tid2eid_l0, input_ids,
+                    routed_w1_l0, routed_w1_scale_l0, routed_w3_l0, routed_w3_scale_l0,
+                    routed_w2_l0, routed_w2_scale_l0,
+                    shared_w1_l0, shared_w1_scale_l0, shared_w3_l0, shared_w3_scale_l0,
+                    shared_w2_l0, shared_w2_scale_l0,
+                    x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
+                    recv_meta, recv_x, recv_aux, arrived, data_arrived,
+                    routed_y_buf, combine_arrived, stage_done,
+                    stage_token, layer_completion,
+                    eplb_mapping, eplb_replicas, eplb_load, eplb_control,
+                    layer_l0, my_rank, group_tokens, group_local_base,
+                )
 
     # Layer 1: SWA.
     with pl.scope():
@@ -735,21 +794,37 @@ def prefill_fwd(
                 )
 
         with pl.scope():
-            prefill_moe_local(
-                attn_stage_local,
-                hc_ffn_fn_l1, hc_ffn_scale_l1, hc_ffn_base_l1,
-                norm_w_l1, gate_w_l1, gate_bias_l1, tid2eid_l1, input_ids,
-                routed_w1_l1, routed_w1_scale_l1, routed_w3_l1, routed_w3_scale_l1,
-                routed_w2_l1, routed_w2_scale_l1,
-                shared_w1_l1, shared_w1_scale_l1, shared_w3_l1, shared_w3_scale_l1,
-                shared_w2_l1, shared_w2_scale_l1,
-                x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
-                recv_meta, recv_x, recv_aux,
-                arrived, data_arrived, routed_y_buf, combine_arrived,
-                stage_done, stage_token, layer_completion,
-                eplb_mapping, eplb_replicas, eplb_load, eplb_control,
-                layer_l1, my_rank, group_tokens, group_local_base,
-            )
+            if MOONEP_ENABLED:
+                prefill_moonep_local(
+                    attn_stage_local,
+                    hc_ffn_fn_l1, hc_ffn_scale_l1, hc_ffn_base_l1,
+                    norm_w_l1, gate_w_l1, gate_bias_l1, tid2eid_l1, input_ids,
+                    routed_w1_l1, routed_w1_scale_l1, routed_w3_l1, routed_w3_scale_l1,
+                    routed_w2_l1, routed_w2_scale_l1,
+                    shared_w1_l1, shared_w1_scale_l1, shared_w3_l1, shared_w3_scale_l1,
+                    shared_w2_l1, shared_w2_scale_l1,
+                    x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
+                    moonep_hist, moonep_x, moonep_y, moonep_signals,
+                    moonep_slot_w13, moonep_slot_scales, moonep_slot_w2, moonep_resident_table,
+                    stage_token, layer_completion,
+                    layer_l1, my_rank, group_tokens, group_local_base,
+                )
+            else:
+                prefill_moe_local(
+                    attn_stage_local,
+                    hc_ffn_fn_l1, hc_ffn_scale_l1, hc_ffn_base_l1,
+                    norm_w_l1, gate_w_l1, gate_bias_l1, tid2eid_l1, input_ids,
+                    routed_w1_l1, routed_w1_scale_l1, routed_w3_l1, routed_w3_scale_l1,
+                    routed_w2_l1, routed_w2_scale_l1,
+                    shared_w1_l1, shared_w1_scale_l1, shared_w3_l1, shared_w3_scale_l1,
+                    shared_w2_l1, shared_w2_scale_l1,
+                    x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
+                    recv_meta, recv_x, recv_aux, arrived, data_arrived,
+                    routed_y_buf, combine_arrived, stage_done,
+                    stage_token, layer_completion,
+                    eplb_mapping, eplb_replicas, eplb_load, eplb_control,
+                    layer_l1, my_rank, group_tokens, group_local_base,
+                )
 
     target_l41_start = pl.cast(local_tokens, pl.INDEX)
     target_hc_rows = 2 * local_tokens
@@ -902,21 +977,37 @@ def prefill_fwd(
                     )
 
             with pl.scope():
-                prefill_moe_local(
-                    attn_stage_local,
-                    hc_ffn_fn_csa, hc_ffn_scale_csa, hc_ffn_base_csa,
-                    norm_w_csa, gate_w_csa, gate_bias_csa, tid2eid_csa, input_ids,
-                    routed_w1_csa, routed_w1_scale_csa, routed_w3_csa, routed_w3_scale_csa,
-                    routed_w2_csa, routed_w2_scale_csa,
-                    shared_w1_csa, shared_w1_scale_csa, shared_w3_csa, shared_w3_scale_csa,
-                    shared_w2_csa, shared_w2_scale_csa,
-                    x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
-                    recv_meta, recv_x, recv_aux,
-                    arrived, data_arrived, routed_y_buf, combine_arrived,
-                    stage_done, stage_token, layer_completion,
-                    eplb_mapping, eplb_replicas, eplb_load, eplb_control,
-                    csa_layer, my_rank, group_tokens, group_local_base,
-                )
+                if MOONEP_ENABLED:
+                    prefill_moonep_local(
+                        attn_stage_local,
+                        hc_ffn_fn_csa, hc_ffn_scale_csa, hc_ffn_base_csa,
+                        norm_w_csa, gate_w_csa, gate_bias_csa, tid2eid_csa, input_ids,
+                        routed_w1_csa, routed_w1_scale_csa, routed_w3_csa, routed_w3_scale_csa,
+                        routed_w2_csa, routed_w2_scale_csa,
+                        shared_w1_csa, shared_w1_scale_csa, shared_w3_csa, shared_w3_scale_csa,
+                        shared_w2_csa, shared_w2_scale_csa,
+                        x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
+                        moonep_hist, moonep_x, moonep_y, moonep_signals,
+                        moonep_slot_w13, moonep_slot_scales, moonep_slot_w2, moonep_resident_table,
+                        stage_token, layer_completion,
+                        csa_layer, my_rank, group_tokens, group_local_base,
+                    )
+                else:
+                    prefill_moe_local(
+                        attn_stage_local,
+                        hc_ffn_fn_csa, hc_ffn_scale_csa, hc_ffn_base_csa,
+                        norm_w_csa, gate_w_csa, gate_bias_csa, tid2eid_csa, input_ids,
+                        routed_w1_csa, routed_w1_scale_csa, routed_w3_csa, routed_w3_scale_csa,
+                        routed_w2_csa, routed_w2_scale_csa,
+                        shared_w1_csa, shared_w1_scale_csa, shared_w3_csa, shared_w3_scale_csa,
+                        shared_w2_csa, shared_w2_scale_csa,
+                        x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
+                        recv_meta, recv_x, recv_aux, arrived, data_arrived,
+                        routed_y_buf, combine_arrived, stage_done,
+                        stage_token, layer_completion,
+                        eplb_mapping, eplb_replicas, eplb_load, eplb_control,
+                        csa_layer, my_rank, group_tokens, group_local_base,
+                    )
                 if group_tokens > 0:
                     if pair_order == HCA_NUM_LAYERS - 1:
                         target_x_hc_l40 = x_hc_local
@@ -1035,21 +1126,37 @@ def prefill_fwd(
                     )
 
             with pl.scope():
-                prefill_moe_local(
-                    attn_stage_local,
-                    hc_ffn_fn_hca, hc_ffn_scale_hca, hc_ffn_base_hca,
-                    norm_w_hca, gate_w_hca, gate_bias_hca, tid2eid_hca, input_ids,
-                    routed_w1_hca, routed_w1_scale_hca, routed_w3_hca, routed_w3_scale_hca,
-                    routed_w2_hca, routed_w2_scale_hca,
-                    shared_w1_hca, shared_w1_scale_hca, shared_w3_hca, shared_w3_scale_hca,
-                    shared_w2_hca, shared_w2_scale_hca,
-                    x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
-                    recv_meta, recv_x, recv_aux,
-                    arrived, data_arrived, routed_y_buf, combine_arrived,
-                    stage_done, stage_token, layer_completion,
-                    eplb_mapping, eplb_replicas, eplb_load, eplb_control,
-                    hca_layer, my_rank, group_tokens, group_local_base,
-                )
+                if MOONEP_ENABLED:
+                    prefill_moonep_local(
+                        attn_stage_local,
+                        hc_ffn_fn_hca, hc_ffn_scale_hca, hc_ffn_base_hca,
+                        norm_w_hca, gate_w_hca, gate_bias_hca, tid2eid_hca, input_ids,
+                        routed_w1_hca, routed_w1_scale_hca, routed_w3_hca, routed_w3_scale_hca,
+                        routed_w2_hca, routed_w2_scale_hca,
+                        shared_w1_hca, shared_w1_scale_hca, shared_w3_hca, shared_w3_scale_hca,
+                        shared_w2_hca, shared_w2_scale_hca,
+                        x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
+                        moonep_hist, moonep_x, moonep_y, moonep_signals,
+                        moonep_slot_w13, moonep_slot_scales, moonep_slot_w2, moonep_resident_table,
+                        stage_token, layer_completion,
+                        hca_layer, my_rank, group_tokens, group_local_base,
+                    )
+                else:
+                    prefill_moe_local(
+                        attn_stage_local,
+                        hc_ffn_fn_hca, hc_ffn_scale_hca, hc_ffn_base_hca,
+                        norm_w_hca, gate_w_hca, gate_bias_hca, tid2eid_hca, input_ids,
+                        routed_w1_hca, routed_w1_scale_hca, routed_w3_hca, routed_w3_scale_hca,
+                        routed_w2_hca, routed_w2_scale_hca,
+                        shared_w1_hca, shared_w1_scale_hca, shared_w3_hca, shared_w3_scale_hca,
+                        shared_w2_hca, shared_w2_scale_hca,
+                        x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
+                        recv_meta, recv_x, recv_aux, arrived, data_arrived,
+                        routed_y_buf, combine_arrived, stage_done,
+                        stage_token, layer_completion,
+                        eplb_mapping, eplb_replicas, eplb_load, eplb_control,
+                        hca_layer, my_rank, group_tokens, group_local_base,
+                    )
                 if group_tokens > 0:
                     if pair_order == HCA_NUM_LAYERS - 1:
                         target_x_hc_l41 = x_hc_local
@@ -1205,23 +1312,42 @@ def prefill_fwd(
                 )
 
         with pl.scope():
-            prefill_moe_local(
-                attn_stage_local,
-                hc_ffn_fn_last, hc_ffn_scale_last, hc_ffn_base_last,
-                norm_w_last, gate_w_last, gate_bias_last, tid2eid_last, input_ids,
-                routed_w1_last, routed_w1_scale_last, routed_w3_last, routed_w3_scale_last,
-                routed_w2_last, routed_w2_scale_last,
-                shared_w1_last, shared_w1_scale_last, shared_w3_last, shared_w3_scale_last,
-                shared_w2_last, shared_w2_scale_last,
-                x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
-                recv_meta, recv_x, recv_aux,
-                arrived, data_arrived, routed_y_buf, combine_arrived,
-                stage_done, stage_token, layer_completion,
-                eplb_mapping, eplb_replicas, eplb_load, eplb_control,
-                layer_last, my_rank, group_tokens, group_local_base,
-            )
+            if MOONEP_ENABLED:
+                prefill_moonep_local(
+                    attn_stage_local,
+                    hc_ffn_fn_last, hc_ffn_scale_last, hc_ffn_base_last,
+                    norm_w_last, gate_w_last, gate_bias_last, tid2eid_last, input_ids,
+                    routed_w1_last, routed_w1_scale_last, routed_w3_last, routed_w3_scale_last,
+                    routed_w2_last, routed_w2_scale_last,
+                    shared_w1_last, shared_w1_scale_last, shared_w3_last, shared_w3_scale_last,
+                    shared_w2_last, shared_w2_scale_last,
+                    x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
+                    moonep_hist, moonep_x, moonep_y, moonep_signals,
+                    moonep_slot_w13, moonep_slot_scales, moonep_slot_w2, moonep_resident_table,
+                    stage_token, layer_completion,
+                    layer_last, my_rank, group_tokens, group_local_base,
+                )
+            else:
+                prefill_moe_local(
+                    attn_stage_local,
+                    hc_ffn_fn_last, hc_ffn_scale_last, hc_ffn_base_last,
+                    norm_w_last, gate_w_last, gate_bias_last, tid2eid_last, input_ids,
+                    routed_w1_last, routed_w1_scale_last, routed_w3_last, routed_w3_scale_last,
+                    routed_w2_last, routed_w2_scale_last,
+                    shared_w1_last, shared_w1_scale_last, shared_w3_last, shared_w3_scale_last,
+                    shared_w2_last, shared_w2_scale_last,
+                    x_hc_local, x_mixed_local, post_ffn_local, comb_ffn_local, ffn_out,
+                    recv_meta, recv_x, recv_aux, arrived, data_arrived,
+                    routed_y_buf, combine_arrived, stage_done,
+                    stage_token, layer_completion,
+                    eplb_mapping, eplb_replicas, eplb_load, eplb_control,
+                    layer_last, my_rank, group_tokens, group_local_base,
+                )
 
-    moe_retired_tid = clear_prefill_moe_signals(stage_token, arrived, data_arrived, combine_arrived, stage_done)
+    if MOONEP_ENABLED:
+        moe_retired_tid = clear_moonep_signals(moonep_signals, my_rank, N_RANKS)
+    else:
+        moe_retired_tid = clear_prefill_moe_signals(stage_token, arrived, data_arrived, combine_arrived, stage_done)
     with pl.scope():
         if group_tokens > 0:
             retire_o_proj_weight_signals(
@@ -1465,14 +1591,27 @@ def l3_prefill_fwd(
     csa_state_slot_mapping_full.bind_dynamic(1, FWD_GROUP_TOKENS_DYN)
     csa_inner_state_slot_mapping_full.bind_dynamic(1, FWD_GROUP_TOKENS_DYN)
 
-    recv_meta_buf = pld.alloc_window_buffer([PREFILL_MOE_FORWARD_SLOTS * N_RANKS, META_SLOTS], dtype=pl.INT32)
-    recv_x_buf = pld.alloc_window_buffer([PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, D], dtype=pl.INT8)
-    recv_aux_buf = pld.alloc_window_buffer([PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, PREFILL_MOE_SCALE_PAD], dtype=pl.FP32)
-    arrived_buf = pld.alloc_window_buffer([PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], dtype=pl.INT32)
-    data_arrived_buf = pld.alloc_window_buffer([PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], dtype=pl.INT32)
-    routed_y_buf_buf = pld.alloc_window_buffer([PREFILL_MOE_TOTAL_CAP, D], dtype=pl.BF16)
-    combine_arrived_buf = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
-    stage_done_buf = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
+    if MOONEP_ENABLED:
+        # MoonEP communication scratch.
+        moonep_hist_buf = pld.alloc_window_buffer(MOONEP_HIST_SHAPE, dtype=pl.INT32)
+        moonep_x_buf = pld.alloc_window_buffer(MOONEP_X_SHAPE, dtype=pl.INT8)
+        moonep_y_buf = pld.alloc_window_buffer(MOONEP_Y_SHAPE, dtype=pl.BF16)
+        moonep_signals_buf = pld.alloc_window_buffer(MOONEP_SIGNALS_SHAPE, dtype=pl.INT32)
+
+        # Persistent per-layer weight cache and resident expert IDs.
+        moonep_slot_w13_buf = pld.alloc_window_buffer(MOONEP_SLOT_W13_SHAPE, dtype=pl.INT8)
+        moonep_slot_scales_buf = pld.alloc_window_buffer(MOONEP_SLOT_SCALES_SHAPE, dtype=pl.FP32)
+        moonep_slot_w2_buf = pld.alloc_window_buffer(MOONEP_SLOT_W2_SHAPE, dtype=pl.INT8)
+        moonep_resident_table_buf = pld.alloc_window_buffer(MOONEP_RESIDENT_TABLE_SHAPE, dtype=pl.INT32)
+    else:
+        recv_meta_buf = pld.alloc_window_buffer([PREFILL_MOE_FORWARD_SLOTS * N_RANKS, META_SLOTS], dtype=pl.INT32)
+        recv_x_buf = pld.alloc_window_buffer([PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, D], dtype=pl.INT8)
+        recv_aux_buf = pld.alloc_window_buffer([PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, PREFILL_MOE_SCALE_PAD], dtype=pl.FP32)
+        arrived_buf = pld.alloc_window_buffer([PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], dtype=pl.INT32)
+        data_arrived_buf = pld.alloc_window_buffer([PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], dtype=pl.INT32)
+        routed_y_buf_buf = pld.alloc_window_buffer([PREFILL_MOE_TOTAL_CAP, D], dtype=pl.BF16)
+        combine_arrived_buf = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
+        stage_done_buf = pld.alloc_window_buffer([N_RANKS, 1], dtype=pl.INT32)
     gather_window_buf = pld.alloc_window_buffer([PREFILL_GROUP_CAP, D], dtype=pl.BF16)
     gather_signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     o_proj_wo_a_window_buf = pld.alloc_window_buffer([O_PROJ_WO_A_WINDOW_ROWS, O_PROJ_WO_A_WINDOW_COLS], dtype=pl.BF16)
@@ -1485,14 +1624,24 @@ def l3_prefill_fwd(
     lm_head_logits_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
 
     for r in pl.range(pld.world_size()):
-        recv_meta = pld.window(recv_meta_buf, [PREFILL_MOE_FORWARD_SLOTS * N_RANKS, META_SLOTS], dtype=pl.INT32)
-        recv_x = pld.window(recv_x_buf, [PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, D], dtype=pl.INT8)
-        recv_aux = pld.window(recv_aux_buf, [PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, PREFILL_MOE_SCALE_PAD], dtype=pl.FP32)
-        arrived = pld.window(arrived_buf, [PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], dtype=pl.INT32)
-        data_arrived = pld.window(data_arrived_buf, [PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], dtype=pl.INT32)
-        routed_y_buf = pld.window(routed_y_buf_buf, [PREFILL_MOE_TOTAL_CAP, D], dtype=pl.BF16)
-        combine_arrived = pld.window(combine_arrived_buf, [N_RANKS, 1], dtype=pl.INT32)
-        stage_done = pld.window(stage_done_buf, [N_RANKS, 1], dtype=pl.INT32)
+        if MOONEP_ENABLED:
+            ep0 = pld.window(moonep_hist_buf, MOONEP_HIST_SHAPE, dtype=pl.INT32)
+            ep1 = pld.window(moonep_x_buf, MOONEP_X_SHAPE, dtype=pl.INT8)
+            ep2 = pld.window(moonep_y_buf, MOONEP_Y_SHAPE, dtype=pl.BF16)
+            ep3 = pld.window(moonep_signals_buf, MOONEP_SIGNALS_SHAPE, dtype=pl.INT32)
+            ep4 = pld.window(moonep_slot_w13_buf, MOONEP_SLOT_W13_SHAPE, dtype=pl.INT8)
+            ep5 = pld.window(moonep_slot_scales_buf, MOONEP_SLOT_SCALES_SHAPE, dtype=pl.FP32)
+            ep6 = pld.window(moonep_slot_w2_buf, MOONEP_SLOT_W2_SHAPE, dtype=pl.INT8)
+            ep7 = pld.window(moonep_resident_table_buf, MOONEP_RESIDENT_TABLE_SHAPE, dtype=pl.INT32)
+        else:
+            ep0 = pld.window(recv_meta_buf, [PREFILL_MOE_FORWARD_SLOTS * N_RANKS, META_SLOTS], dtype=pl.INT32)
+            ep1 = pld.window(recv_x_buf, [PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, D], dtype=pl.INT8)
+            ep2 = pld.window(recv_aux_buf, [PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP, PREFILL_MOE_SCALE_PAD], dtype=pl.FP32)
+            ep3 = pld.window(arrived_buf, [PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], dtype=pl.INT32)
+            ep4 = pld.window(data_arrived_buf, [PREFILL_MOE_FORWARD_SLOTS * N_RANKS, 1], dtype=pl.INT32)
+            ep5 = pld.window(routed_y_buf_buf, [PREFILL_MOE_TOTAL_CAP, D], dtype=pl.BF16)
+            ep6 = pld.window(combine_arrived_buf, [N_RANKS, 1], dtype=pl.INT32)
+            ep7 = pld.window(stage_done_buf, [N_RANKS, 1], dtype=pl.INT32)
         gather_window = pld.window(gather_window_buf, [PREFILL_GROUP_CAP, D], dtype=pl.BF16)
         gather_signal = pld.window(gather_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
         o_proj_wo_a_window = pld.window(
@@ -1547,9 +1696,7 @@ def l3_prefill_fwd(
             hc_head_fn[r], hc_head_scale[r], hc_head_base[r],
             final_norm_w[r], lm_head_weight[r], logit_row_indices[r],
             grammar_mask[r],
-            recv_meta, recv_x, recv_aux,
-            arrived, data_arrived, routed_y_buf, combine_arrived,
-            stage_done,
+            ep0, ep1, ep2, ep3, ep4, ep5, ep6, ep7,
             gather_window, gather_signal,
             o_proj_wo_a_window, o_proj_wo_b_window,
             o_proj_weight_ready, o_proj_weight_consumed,
@@ -1842,6 +1989,17 @@ def l3_prefill_fwd_eplb(
             device=r,
         )
 
+
+if MOONEP_ENABLED:
+    class _IncompatibleEplbEntry:
+        param_names = l3_prefill_fwd_eplb.param_names
+
+        def __call__(self, *args, **kwargs):
+            check_moonep_layout(True, NUM_REDUNDANT_EXPERTS)
+
+        compile = __call__
+
+    l3_prefill_fwd_eplb = _IncompatibleEplbEntry()
 
 
 # Kernel-only smoke fixtures.
@@ -2163,6 +2321,8 @@ def build_tensor_specs(
     import torch
     from golden import TensorSpec
 
+    if MOONEP_ENABLED:
+        check_moonep_layout(eplb, NUM_REDUNDANT_EXPERTS)
     inactive_dp_groups = tuple(inactive_dp_groups)
     if any(group < 0 or group >= N_RANKS // TP_SIZE for group in inactive_dp_groups):
         raise ValueError(f"inactive DP group ids must be in [0, {N_RANKS // TP_SIZE})")
@@ -2794,6 +2954,115 @@ def compare_functions():
     return compare
 
 
+def _check_runtime_windows(runtime_dir, *, moonep: bool):
+    """Check the generated Host window layout without executing the replay artifact."""
+    import ast
+    import json
+    import re
+    import warnings
+    from math import prod
+    from pathlib import Path
+
+    # EPLB and Native share window sizes but have different positional Host arguments.
+    metadata = Path(runtime_dir) / "distributed_meta.json"
+    if metadata.is_file():
+        entry = l3_prefill_fwd_eplb if EPLB_ENABLED else l3_prefill_fwd
+        try:
+            params = json.loads(metadata.read_text())["params"]
+            names = [re.sub(r"__ssa_v\d+$", "", param["name"]) for param in params]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise ValueError(f"Cannot read --runtime-dir Host parameters in {metadata}") from error
+        if names != list(entry.param_names):
+            raise ValueError("--runtime-dir Host arguments do not match the selected prefill entry")
+
+    host = Path(runtime_dir) / "orchestration" / "host_orch.py"
+    if not host.is_file():
+        warnings.warn(f"Cannot verify the --runtime-dir MoE backend without {host}", stacklevel=2)
+        return
+
+    try:
+        tree = ast.parse(host.read_text(), filename=str(host))
+    except (OSError, SyntaxError) as error:
+        raise ValueError(f"Cannot read --runtime-dir window declarations in {host}") from error
+    specs = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+             and isinstance(node.func, ast.Name) and node.func.id == "CommBufferSpec"]
+    actual = []
+    for spec in sorted(specs, key=lambda node: (node.lineno, node.col_offset)):
+        # count is the logical byte length. nbytes includes allocator padding.
+        fields = {kw.arg: kw.value.value for kw in spec.keywords if isinstance(kw.value, ast.Constant)}
+        name, count = fields.get("name"), fields.get("count")
+        if not isinstance(name, str) or type(count) is not int:
+            raise ValueError(f"Invalid --runtime-dir CommBufferSpec at {host}:{spec.lineno}")
+        actual.append((re.sub(r"__ssa_v\d+$", "", name), count))
+
+    if moonep:
+        if MOONEP_CONFIG is None:
+            raise ValueError("MoonEP windows require --enable-moonep at import time")
+        windows = moonep_windows(MOONEP_CONFIG)
+        outputs = {"moonep_x", "moonep_slot_w13", "moonep_slot_w2", "moonep_resident_table"}
+    else:
+        outputs = {"recv_meta", "recv_x", "recv_aux"}
+        ranks = PREFILL_MOE_FORWARD_SLOTS * N_RANKS
+        rows = PREFILL_MOE_FORWARD_SLOTS * PREFILL_MOE_TOTAL_CAP
+        windows = (
+            ("recv_meta", [ranks, META_SLOTS], "INT32"),
+            ("recv_x", [rows, D], "INT8"),
+            ("recv_aux", [rows, PREFILL_MOE_SCALE_PAD], "FP32"),
+            ("arrived", [ranks, 1], "INT32"),
+            ("data_arrived", [ranks, 1], "INT32"),
+            ("routed_y_buf", [PREFILL_MOE_TOTAL_CAP, D], "BF16"),
+            ("combine_arrived", [N_RANKS, 1], "INT32"),
+            ("stage_done", [N_RANKS, 1], "INT32"),
+        )
+    directions = {f"{name}_buf": "OUTPUT_EXISTING" if name in outputs else "INOUT" for name, _, _ in windows}
+    windows += (
+        ("gather_window", [PREFILL_GROUP_CAP, D], "BF16"),
+        ("gather_signal", [TP_SIZE, 1], "INT32"),
+        ("o_proj_wo_a_window", [O_PROJ_WO_A_WINDOW_ROWS, O_PROJ_WO_A_WINDOW_COLS], "BF16"),
+        ("o_proj_wo_b_window", [O_PROJ_WO_B_WINDOW_ROWS, O_PROJ_WO_B_WINDOW_COLS], "INT8"),
+        ("o_proj_weight_ready", [TP_SIZE, 1], "INT32"),
+        ("o_proj_weight_consumed", [TP_SIZE, 1], "INT32"),
+        ("lm_head_hidden_window", [GROUP_LOGIT_ROWS, D], "BF16"),
+        ("lm_head_hidden_done", [LM_HEAD_TP_SIZE, 1], "INT32"),
+        ("lm_head_logits_window", [MAX_LOGIT_ROWS, LM_HEAD_VOCAB], "FP32"),
+        ("lm_head_logits_done", [LM_HEAD_TP_SIZE, 1], "INT32"),
+    )
+    backend = "MoonEP" if moonep else "Native"
+    names = [name for name, _ in actual]
+    expected = [f"{name}_buf" for name, _, _ in windows]
+    if len(names) != len(expected) or set(names) != set(expected):
+        raise ValueError(f"--runtime-dir windows do not match {backend}, got {names}")
+    if names != expected:
+        raise ValueError(f"--runtime-dir {backend} windows are out of order")
+    sizes = {"INT8": 1, "BF16": 2, "INT32": 4, "FP32": 4}
+    for (name, count), (_, shape, dtype) in zip(actual, windows, strict=True):
+        size = prod(shape) * sizes[dtype]
+        if count != size:
+            raise ValueError(f"--runtime-dir window {name} has {count} bytes, expected {size} for {backend}")
+
+    # Generated calls bind each window through buffers["<name>__ssa_vN"].tensor(...).
+    bindings = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute) and node.func.attr == "add_tensor"]
+    seen = set()
+    for call in bindings:
+        if len(call.args) < 2:
+            continue
+        for node in ast.walk(call.args[0]):
+            if not isinstance(node, ast.Subscript) or not isinstance(node.slice, ast.Constant):
+                continue
+            if not isinstance(node.slice.value, str):
+                continue
+            name = re.sub(r"__ssa_v\d+$", "", node.slice.value)
+            if name in directions:
+                direction = ast.unparse(call.args[1])
+                expected_dir = f"TensorArgType.{directions[name]}"
+                if direction != expected_dir:
+                    raise ValueError(f"--runtime-dir window {name} expected {expected_dir}, got {direction}")
+                seen.add(name)
+    if bindings and seen != directions.keys():
+        raise ValueError(f"--runtime-dir missing window directions for {sorted(directions.keys() - seen)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description="DeepSeek-V4 Flash DSA-CP 43-layer prefill-forward driver.")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")
@@ -2816,6 +3085,7 @@ def main():
         "-d", "--device", type=str, default=default_devices,
         help=f"comma-separated device ids; need at least {N_RANKS}",
     )
+    parser.add_argument("--enable-moonep", action="store_true", help="use MoonEP for prefill routed experts")
     parser.add_argument("--start-pos", type=int, default=0)
     parser.add_argument(
         "--enable-eplb", action="store_true", default=False,
@@ -2855,6 +3125,8 @@ def main():
     parser.add_argument("--save-data", action="store_true", default=False)
     parser.add_argument("--golden-data", type=str, default=None)
     args = parser.parse_args()
+    if args.enable_moonep != MOONEP_ENABLED:
+        parser.error("--enable-moonep must match the import-time MoE backend")
     if args.execution_mode:
         parser.error("this entry requires hardware; --sim is unsupported")
 
@@ -2885,6 +3157,12 @@ def main():
         parser.error("--case ragged2 has a fixed logical extent and requires --num-tokens 7")
     if args.num_tokens < 1 or args.num_tokens > PREFILL_GROUP_CAP:
         parser.error(f"--num-tokens must be in [1, {PREFILL_GROUP_CAP}]")
+
+    if args.runtime_dir is not None:
+        try:
+            _check_runtime_windows(args.runtime_dir, moonep=args.enable_moonep)
+        except ValueError as exc:
+            parser.error(str(exc))
 
     import torch
 
