@@ -110,9 +110,42 @@ __aicore__ inline void prefetch_scales(bytes sw, int worker, int job, index_list
     signal<PIPE_MTE2, PIPE_MTE1>(phase);
 }
 #endif
+#ifdef W13_BEGIN_K
+// The first six target slots (three in the draft) are distinct even
+// before compaction. Start only work whose mapping is final. Packets
+// zero and one always have successors in the three-page ring, even if
+// this group has just one job. No credit depends on the final count.
+constexpr int Primed = W13_BEGIN_K;
+static_assert(Primed >= 1 && Primed <= 2 && Group == 4 && Depth == 3 && PerJob == 5);
+__aicore__ inline void begin_projection() {
+    take<PIPE_MTE2, PIPE_MTE1>(0);
+#pragma unroll
+    for (int k = 0; k < Primed * Group; ++k) {
+        const int p = k & 1, b = p * B, ring = k / Group, sub = k % Group;
+        if (k >= 2)
+            take<PIPE_M, PIPE_MTE1>(p);
+        load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)(uint64_t)L1Sb, 0, k * (Step / 64), N / 16, Step / 64,
+                           K / 64, Step / 64);
+        if (!sub)
+            recv2<PIPE_MTE1>(ring);
+        load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b,
+                        (__cbuf__ int8_t *)(uint64_t)(L1B + ring * Chunk + sub * B), 0, 0, N / 16, Step / 32,
+                        N / 16, N / 16, false);
+        if (sub + 1 == Group)
+            send2<PIPE_MTE1>(ring);
+        order<PIPE_MTE1, PIPE_M>(p);
+        dot<Step, N>(0, k * Step * 16, b, k == 0);
+        signal<PIPE_M, PIPE_MTE1>(p);
+    }
+}
+#endif
 template <bool routed = false>
 __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jobs,
                                index_list route = nullptr, int used = 0
+#ifdef W13_EARLY_SCALES
+                               ,
+                               bool first_ready = false
+#endif
 #ifdef W2_STAGE_SHARED
                                ,
                                args_t layer = nullptr
@@ -127,7 +160,7 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
     to_l1(L1Sa, sx, K / 2);
 #endif
 #ifdef OVERLAP_SCALES
-    if (jobs)
+    if (!first_ready && jobs)
         prefetch_scales(sw, block_id, 0, route, used);
 #endif
     for (int job = 0; job < jobs; ++job) {
@@ -136,7 +169,8 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
         if (job + 1 < jobs)
             prefetch_scales(sw, block_id, job + 1, route, used);
         const int sf = L1Sb + phase * (K * N / 32), c = phase * 16 * N * 4;
-        take<PIPE_MTE2, PIPE_MTE1>(phase);
+        if (job || !first_ready)
+            take<PIPE_MTE2, PIPE_MTE1>(phase);
 #else
         int col = work(block_id, job, used);
         bool tail = col >= 4 * used;
@@ -165,8 +199,9 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
         static_assert(Group == 4 && Steps == 20 && Depth == 3);
         // Five independently released L1 packets. Each contains four
         // MADs with a fixed alternation of the two L0 banks.
+        const int start = (!job && first_ready) ? Primed : 0;
 #pragma unroll 1
-        for (int group = 0; group < PerJob; ++group) {
+        for (int group = start; group < PerJob; ++group) {
             const int idx = (job * PerJob + group) % Depth;
 #pragma unroll
             for (int sub = 0; sub < Group; ++sub) {
@@ -275,6 +310,20 @@ __aicore__ inline void begin_weights(bytes w, index_list first, int group, int l
         copy_ubuf_to_cbuf((block)(uint64_t)(L1B + lane * B / 2), (row)Expand, 0, Group, B / 64, 0, B / 64);
     set_intra_block(PIPE_MTE3, 0);
     signal<PIPE_MTE3, PIPE_V>(0);
+    // Once the original second DMA has finished its 64 KiB read, it
+    // also covers the raw input of packet two. Keep that input in UB.
+    order<PIPE_MTE2, PIPE_V>(1);
+    unpack<Chunk / 2>((row)(Raw + Chunk / 4), (row)Table, (row)(Expand + Chunk / 2));
+    signal<PIPE_V, PIPE_MTE2>(1);
+    order<PIPE_V, PIPE_MTE3>(1);
+    if (twin)
+        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + Chunk + lane * 1024), (row)(Expand + Chunk / 2), 0,
+                          Group * 16, 32, 0, 32);
+    else
+        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + Chunk + lane * B / 2), (row)(Expand + Chunk / 2), 0, Group,
+                          B / 64, 0, B / 64);
+    set_intra_block(PIPE_MTE3, 1);
+    signal<PIPE_MTE3, PIPE_V>(1);
 }
 #endif
 __aicore__ inline void swiglu(__ubuf__ float *pair, __ubuf__ float *hid, int slot0 = 0, int slot1 = 0) {
@@ -447,12 +496,12 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
             if (t >= Depth)
                 take<PIPE_V, PIPE_MTE2>(ring);
             int offset = ((col * 2 + slice) * PerJob + packet) * (Chunk / 4);
-#ifdef W13_HEAD_START
+#if defined(W13_HEAD_START)
             if (!early || t >= EarlyChunks)
 #endif
                 to_ub(Raw + ring * Chunk / 4, w + offset, Chunk / 4, ROUTED_READ_HINT);
-#ifdef W13_PRIME
-            if (!early || t != 0)
+#ifdef W13_BEGIN_SECOND
+            if (!early || t >= 2)
 #endif
                 signal<PIPE_MTE2, PIPE_V>(ring);
         }
@@ -460,8 +509,8 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
             take<PIPE_MTE2, PIPE_V>(5);
         if (t >= Lead) {
             int k = t - Lead, ring = k % Depth, buf = k % 2;
-#ifdef W13_PRIME
-            if (early && k == 0)
+#ifdef W13_BEGIN_SECOND
+            if (early && k < 2)
                 continue;
 #endif
             int dst = Expand + buf * Chunk / 2;

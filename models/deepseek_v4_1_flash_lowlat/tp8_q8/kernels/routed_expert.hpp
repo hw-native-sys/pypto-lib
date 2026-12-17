@@ -34,8 +34,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
 #ifdef __DAV_CUBE__
     set_ctrl(sbitset0(old, 51));
     up::project<true>(arg(args, 0), arg(args, 1), arg(args, 3), worker, jobs, ids, used
-#ifdef W2_STAGE_SHARED
+#ifdef W13_EARLY_SCALES
                       ,
+                      up::prefix_owner(worker, args[5 - 3 * FrameSlots] == 128)
+#endif
+#ifdef W2_STAGE_SHARED
+                          ,
                       args
 #endif
     );

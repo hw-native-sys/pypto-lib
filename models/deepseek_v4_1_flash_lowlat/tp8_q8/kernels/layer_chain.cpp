@@ -42,6 +42,9 @@
 
 #define W2_STAGE_SHARED
 #define STACK_OPEN_SHARED
+#define W13_BEGIN_K 2
+#define W13_BEGIN_SECOND
+#define W13_EARLY_SCALES
 #define W13_KEEP_A
 #define OVERLAP_SCALES
 #define STACK_SELECTED
@@ -618,6 +621,16 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     // through the normal MTE1 consumer path.
     order<PIPE_MTE2, PIPE_MTE1>(7);
     a_packets<up::Step, 8>(0, up::L1A, up::L1Sa);
+    // The first six target IDs or three draft IDs cannot be reordered
+    // by later token rows. Start the independent scales at the same
+    // release as the matching FP4 payload on the two vector siblings.
+    if (up::prefix_owner(group, draft)) {
+        recv2<PIPE_S>(7);
+        up::prefetch_scales<true>(arg(op(frame, 17), 3), group, 0, arg<int32_t>(op(frame, 14), 0),
+                                  draft ? 3 : 6);
+        set_ctrl(mxctrl);
+        up::begin_projection();
+    }
     recv2<PIPE_S>(4);
 #else
     mesh::kernel(op(frame, 8), !tail || fresh, op(frame, 9));
@@ -674,6 +687,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     // activation. No other group consumes the first private packet.
     ffts_cross_core_sync(PIPE_MTE3, (15u << 8) | 1u);
     if (up::prefix_owner(group, draft)) {
+        set_intra_block(PIPE_S, 7);
         up::begin_weights(arg(op(frame, 17), 2), arg<int32_t>(op(frame, 14), 0), group, lane);
     }
     wait_flag_dev(PIPE_S, 15);
@@ -686,6 +700,9 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     if (next)
         warm_start(frame + Pitch, false);
     stack_expert(op(frame, 17));
+#if defined(W13_BEGIN_K) && defined(__DAV_CUBE__)
+    set_ctrl(ctrl);
+#endif
     mark(time, 13);
 #ifdef __DAV_VEC__
     barrier<1>();
