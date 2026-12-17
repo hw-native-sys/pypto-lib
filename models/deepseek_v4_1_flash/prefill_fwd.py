@@ -961,10 +961,12 @@ def prefill_fwd(
             local_flat = pl.reshape(attn_residual, [LOCAL_CAPACITY, HC_DIM])
             gather_rows(boundary_flat, q_rows[0], local_flat, boundary_ready, column_tile=D, refresh_row_ids=False, dtype=pl.BF16)
             gather_rows(pre_mix_out, q_rows[0], local_pre, boundary_ready, column_tile=16, refresh_row_ids=False, dtype=pl.FP32)
+            # The first layer starts from an embedding and its identity mix.
+            # Engram boundaries use the mix carried forward by the preceding layer.
             hc_pre(
                 attn_residual, local_pre, layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
                 attn_pre, attn_post, attn_mix, q_hidden, attn_payload, attn_scales,
-                HC_PRE_ROW_TILE,
+                HC_PRE_ROW_TILE, layer == 0,
             )
         else:
             mhc_previous = moe_output
@@ -1407,6 +1409,7 @@ def l3_prefill_fwd(
 ):
     """Append a packed CED chunk. Each DP group owns its requests and caches across calls.
 
+    Supply [1, 0, 0, 0] in initial_pre for each new embedding row.
     Pass encoder then decoder metadata with absolute positions and source-local cache slots.
     Both compressed families gather from the encoder's main_slots. Replay can omit requests.
     For full replay, use identical encoder and decoder counts and identity replay rows padded with -1.
@@ -1755,6 +1758,7 @@ def l3_prefill_fwd_dspark(
 ):
     """Append a packed CED chunk. Each DP group owns its requests and caches across calls.
 
+    Supply [1, 0, 0, 0] in initial_pre for each new embedding row.
     Pass encoder then decoder metadata with absolute positions and source-local cache slots.
     Both compressed families gather from the encoder's main_slots. Replay can omit requests.
     For full replay, use identical encoder and decoder counts and identity replay rows padded with -1.

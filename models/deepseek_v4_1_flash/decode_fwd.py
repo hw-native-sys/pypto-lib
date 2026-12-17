@@ -477,7 +477,7 @@ def decode_encoder(
                     hc_pre(
                         layer_residual, boundary_pre, layer_hc_fn, layer_hc_scale, layer_hc_base,
                         layer_norm_weight, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
-                        HC_PRE_ROW_TILE,
+                        HC_PRE_ROW_TILE, layer == 0,
                     )
                 elif (layer - 2) % 6 == 0:
                     mega_mhc(
