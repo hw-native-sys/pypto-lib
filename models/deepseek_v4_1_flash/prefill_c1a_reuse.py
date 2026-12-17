@@ -577,6 +577,19 @@ def l3_prefill_c1a_reuse_cp(
         )
 
 
+def prefill_reuse_bytes(specs, args):
+    """C1A and C2A Reuse share this kernel and its standalone workspace."""
+    from utils import PrefillAttentionInputs, prefill_attention_peak
+
+    inputs = PrefillAttentionInputs(specs, args, "main_slots")
+    peak = 0
+    for count, active in inputs.workloads:
+        projected = active if CP_SIZE == 1 else inputs.local
+        work = prefill_attention_peak(inputs.local, projected, count, full_rows=active)
+        peak = max(peak, inputs.entry + work)
+    return peak
+
+
 if __name__ == "__main__":
     import argparse
     import functools
@@ -584,11 +597,11 @@ if __name__ == "__main__":
 
     from config import SUPPORTED_CP_SIZES
     from golden import mapped_pool_ratio_allclose, ratio_allclose, run
-    from prefill_c1a_full import golden_c1a_prefill, build_c1a_specs
+    from prefill_c1a_full import build_c1a_specs, golden_c1a_prefill
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_attention_ring_heap
+    from utils import check_prefill_heaps, parse_prefill_groups, prefill_ring_heap
 
     output_close = ratio_allclose(atol=1e-2, rtol=1.0 / 128)
 
@@ -638,8 +651,27 @@ if __name__ == "__main__":
             parser.error("dp-tokens must contain one count per DP group, each in [0, tokens]")
     torch.set_num_threads(8)
     entry = l3_prefill_c1a_reuse if CP_SIZE == 1 else l3_prefill_c1a_reuse_cp
+
+    config = dict(
+        backend_type=args.backend_type,
+        execution_mode=args.execution_mode,
+        distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
+        enable_chip_swimlane=args.enable_chip_swimlane,
+        enable_dep_gen=args.enable_dep_gen,
+    )
     attention_golden = functools.partial(golden_c1a_prefill, mode="reuse")
-    specs = build_c1a_specs(args, entry, mode="reuse")
+
+    def launch(case):
+        specs = build_c1a_specs(case, entry, mode="reuse")
+        return specs, dict(config, ring_heap=prefill_ring_heap(prefill_reuse_bytes(specs, case)))
+
+    check_prefill_heaps(args, launch, (
+        (2048, [2048], 817151, (1,) * 4), (2049, [2049], 817151, (1,) * 4), (2049, [2049], 821247, (2,) * 4),
+        (8192, [4096, 4096], 61440, (1,) * 4), (8192, [4096, 4096], 126976, (2,) * 4),
+        (8192, [64] * 8, 120000, (1,) * 4), (8192, [64] * 8, 120125, (1,) * 4),
+        (8192, [64] * 8, 120126, (2,) * 4), (8192, [64] * 8, 120832, (2,) * 4),
+    ))
+    specs, config = launch(args)
     result = run(
         a5_default_runtime="host_build_graph",
         fn=entry,
@@ -649,14 +681,7 @@ if __name__ == "__main__":
         runtime_dir=args.runtime_dir,
         save_data=args.save_data,
         golden_data=args.golden_data,
-        config=dict(
-            backend_type=args.backend_type,
-            execution_mode=args.execution_mode,
-            distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
-            enable_chip_swimlane=args.enable_chip_swimlane,
-            enable_dep_gen=args.enable_dep_gen,
-            ring_heap=prefill_attention_ring_heap(specs),
-        ),
+        config=config,
         compare_fn={
             "kv_hidden": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
             "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),

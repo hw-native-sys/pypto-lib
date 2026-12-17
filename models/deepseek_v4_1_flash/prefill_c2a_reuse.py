@@ -12,7 +12,7 @@
 
 from hc import golden_prefill_attention_hc
 from config import CP_SIZE, PREFILL_MAX_TOKENS
-from prefill_c1a_reuse import l3_prefill_c1a_reuse, l3_prefill_c1a_reuse_cp
+from prefill_c1a_reuse import l3_prefill_c1a_reuse, l3_prefill_c1a_reuse_cp, prefill_reuse_bytes
 
 
 if __name__ == "__main__":
@@ -26,7 +26,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_attention_ring_heap
+    from utils import parse_prefill_groups, prefill_ring_heap
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C2A reuse")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -72,7 +72,7 @@ if __name__ == "__main__":
             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
             enable_chip_swimlane=args.enable_chip_swimlane,
             enable_dep_gen=args.enable_dep_gen,
-            ring_heap=prefill_attention_ring_heap(specs),
+            ring_heap=prefill_ring_heap(prefill_reuse_bytes(specs, args)),
         ),
         compare_fn={
             "kv_hidden": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
