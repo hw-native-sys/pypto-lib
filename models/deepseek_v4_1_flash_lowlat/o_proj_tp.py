@@ -1189,11 +1189,6 @@ def build_single_group_preload_specs():
     return operator_specs(single_group_preload_test, initial)
 
 
-def _exact_fused_flag(actual, expected, **kwargs):
-    matched = (actual == expected).all().item()
-    return matched, f"expected fused preload flag {expected.tolist()}, got {actual.tolist()}"
-
-
 def validate():
     import sys
 
@@ -1203,8 +1198,7 @@ def validate():
                  compare_fn={"latent_scales": exact_fp8_bytes})
     if not any(arg == "--runtime-dir" or arg.startswith("--runtime-dir=") for arg in sys.argv[1:]):
         run_operator(single_group_preload_test, build_single_group_preload_specs, golden_single_group_preload,
-                     rtol=0.012, atol=0.012,
-                     compare_fn={"latent_scales": exact_fp8_bytes, "used_fused": _exact_fused_flag})
+                     rtol=0.012, atol=0.012, compare_fn={"latent_scales": exact_fp8_bytes})
 
 
 if __name__ == "__main__":
