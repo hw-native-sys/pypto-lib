@@ -99,8 +99,11 @@ def engram_lookup(
                     owner = row // shard_rows
                     source = first_payload + row % shard_rows
                     if owner == rank:
-                        payload = pl.load(table, [source, 0], [1, HEAD_DIM])
-                        scale_codes = pl.load(scales, [source, 0], [1, SCALE_TILE], valid_shape=[1, HEAD_DIM // 32])
+                        payload = pl.load(table, [source, 0], [1, HEAD_DIM], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                        scale_codes = pl.load(
+                            scales, [source, 0], [1, SCALE_TILE], valid_shape=[1, HEAD_DIM // 32],
+                            cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+                        )
                     else:
                         payload = pld.tile.remote_load(table, peer=owner, offsets=[source, 0], shape=[1, HEAD_DIM])
                         scale_codes = pld.tile.remote_load(
@@ -172,7 +175,10 @@ def engram_proj(
                 if (row * col_tiles + col) % block_num == worker:
                     n0 = col * n_tile
                     sa_l1 = pl.load(activation_scale, [m0, 0], [row_tile, scale_groups], target_memory=pl.Mem.Mat)
-                    sb_l1 = pl.load(packed_weight_scale, [0, n0], [scale_groups, n_tile], target_memory=pl.Mem.Mat)
+                    sb_l1 = pl.load(
+                        packed_weight_scale, [0, n0], [scale_groups, n_tile],
+                        target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+                    )
                     acc = pl.create_tile([row_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
                     # Load the initial activation panels into L1.
                     a_even = pl.load(payload, [m0, 0], [row_tile, k_tile], target_memory=pl.Mem.Mat)
@@ -561,7 +567,10 @@ def engram_allgather(
                     shard = pl.load(local, [row, col], [GATHER_ROW_TILE, GATHER_N_TILE], valid_shape=[rows, GATHER_N_TILE])
                 else:
                     start = lane + src * T_PAD + row
-                    shard = pl.load(window, [start, col], [GATHER_ROW_TILE, GATHER_N_TILE], valid_shape=[rows, GATHER_N_TILE])
+                    shard = pl.load(
+                        window, [start, col], [GATHER_ROW_TILE, GATHER_N_TILE],
+                        valid_shape=[rows, GATHER_N_TILE], cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+                    )
                 pl.store(shard, [row, src * KV_OUT_LOCAL + col], kv)
     return kv
 

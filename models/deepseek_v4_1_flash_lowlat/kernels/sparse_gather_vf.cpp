@@ -740,7 +740,11 @@ __aicore__ inline void gather_rows(__gm__ uint8_t* cache, __gm__ const int32_t* 
         GlobalTensor<uint8_t, RowsShape, RowsStride> input(
             cache + (int64_t)first_index * row_bytes, RowsShape(),
             RowsStride(1, 1, 1, (int64_t)index_step * row_bytes, 1));
-        TLOAD(rows, input);
+        if constexpr (row_bytes == 320) {
+            TLOAD<pto::TLoadL2Hint::NormalLastVictim>(rows, input);
+        } else {
+            TLOAD(rows, input);
+        }
         return;
     }
     for (int row = 0; row < VEC_KEYS; row += 2) {
@@ -756,7 +760,11 @@ __aicore__ inline void gather_rows(__gm__ uint8_t* cache, __gm__ const int32_t* 
             GlobalTensor<uint8_t, PairShape, PairStride> input(
                 cache + (int64_t)first * row_bytes, PairShape(),
                 PairStride(1, 1, 1, (int64_t)(second - first) * row_bytes, 1));
-            TLOAD(pair, input);
+            if constexpr (row_bytes == 320) {
+                TLOAD<pto::TLoadL2Hint::NormalLastVictim>(pair, input);
+            } else {
+                TLOAD(pair, input);
+            }
         } else {
             for (int index = 0; index < 2; ++index) {
                 const int physical = index == 0 ? a : b;
@@ -764,7 +772,11 @@ __aicore__ inline void gather_rows(__gm__ uint8_t* cache, __gm__ const int32_t* 
                 Vec<uint8_t, 1, row_bytes> value;
                 TASSIGN(value, raw_base + (row + index) * 544);
                 GM<uint8_t, 1, row_bytes> input(cache + (int64_t)physical * row_bytes);
-                TLOAD(value, input);
+                if constexpr (row_bytes == 320) {
+                    TLOAD<pto::TLoadL2Hint::NormalLastVictim>(value, input);
+                } else {
+                    TLOAD(value, input);
+                }
             }
         }
     }

@@ -1240,8 +1240,8 @@ namespace {
                                          : reinterpret_cast<__gm__ S*>(ring + 32768);
                         GM<F4, 128, 512, 128, 512, Layout::DN> kg(kp);
                         GM<S, 4, 512, 4, 512, Layout::MX_B_DN> sg(sp);
-                        TLOAD(key, kg);
-                        TLOAD(key_scale, sg);
+                        TLOAD<TLoadL2Hint::NotAllocKeep>(key, kg);
+                        TLOAD<TLoadL2Hint::NotAllocKeep>(key_scale, sg);
                     } else {
                         for (int piece = 0; piece < 4; ++piece) {
                             using KeyPart =
@@ -1257,8 +1257,8 @@ namespace {
                                              : reinterpret_cast<__gm__ S*>(ring + 32768 + piece * 512);
                             GM<F4, 128, 128, 128, 128, Layout::DN> kg(kp);
                             GM<S, 4, 128, 4, 128, Layout::MX_B_DN> sg(sp);
-                            TLOAD(part, kg);
-                            TLOAD(part_scale, sg);
+                            TLOAD<TLoadL2Hint::NotAllocKeep>(part, kg);
+                            TLOAD<TLoadL2Hint::NotAllocKeep>(part_scale, sg);
                         }
                     }
                     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);

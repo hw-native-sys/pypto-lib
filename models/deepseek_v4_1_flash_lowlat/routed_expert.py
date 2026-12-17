@@ -41,7 +41,7 @@ def _scale_panel(scales: pl.Tensor, bank: pl.Scalar[pl.INDEX], col: pl.Scalar[pl
     origin = bank * scales.shape[1] + col * groups
     panel = pl.tensor.view(flat, [groups * n_tile], offsets=[origin])
     nn = pl.tensor.view(panel, [groups, n_tile], layout=pl.MX_B_NN)
-    return pl.load(nn, [0, 0], [groups, n_tile], target_memory=pl.Mem.Mat)
+    return pl.load(nn, [0, 0], [groups, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_DROP)
 
 
 @pl.jit.inline(auto_scope=False)

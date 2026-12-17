@@ -46,7 +46,9 @@ def tp_embedding(
             local = pl.read(input_ids, [row]) - rank * VOCAB_PER_TP
             value = pl.tile.full([1, HIDDEN_TILE], dtype=pl.BF16, value=0.0)
             if local >= 0 and local < VOCAB_PER_TP:
-                value = pl.load(embed_weight, [local, column], [1, HIDDEN_TILE])
+                value = pl.load(
+                    embed_weight, [local, column], [1, HIDDEN_TILE], cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+                )
             pl.store(value, [row, column], partial)
     embedding = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     ready = all_reduce_mesh(partial, embedding, mesh_window, mesh_signal,
