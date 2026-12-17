@@ -572,7 +572,9 @@ def _output_projection_cube(
 
         pl.system.syncall(core_type=pl.KernelType.AIC)
 
-        # Stage 3: second-stage projection computed purely from L1-resident weights.
+        # Stage 3: second-stage projection computed purely from L1-resident weights,
+        # with a tail loop reusing stage2 L1 slots when fewer than D // O_OUT_TILE
+        # clusters are allocated (0 iterations on 32-cluster Ascend 950DT cards).
         if block < D // O_OUT_TILE:
             col_b = block * O_OUT_TILE
             raw_ab = pl.tensor.view(scales_b, [scales_b.shape[0] * scales_b.shape[1]], layout=pl.ND)
@@ -609,6 +611,34 @@ def _output_projection_cube(
             out_acc = pl.matmul_mx_acc(out_acc, xb3, sxb3, wb3, sb3)
             active_out = pl.set_validshape(out_acc, rows, O_OUT_TILE)
             pl.store(active_out, [0, col_b], partial)
+        for tile in pl.range(block + workers, D // O_OUT_TILE, workers):
+            col_t = tile * O_OUT_TILE
+            col_panel_t = pl.tensor.view(raw_sb, [(local_o_groups * O_LORA // 32) * O_OUT_TILE],
+                                         offsets=[col_t * (local_o_groups * O_LORA // 32)])
+            scales_nn_t = pl.tensor.view(col_panel_t, [local_o_groups * O_LORA // 32, O_OUT_TILE], layout=pl.MX_B_NN)
+            raw_abt = pl.tensor.view(scales_b, [scales_b.shape[0] * scales_b.shape[1]], layout=pl.ND)
+            scale_band_bt = pl.tensor.view(raw_abt, [16 * (local_o_groups * O_LORA // 32)], offsets=[0])
+            scales_zz_bt = pl.tensor.view(scale_band_bt, [16, local_o_groups * O_LORA // 32], layout=pl.MX_A_ZZ)
+            tail_acc = pl.tile.create([16, O_OUT_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            for ki in pl.unroll(4):
+                k = ki * 256
+                wt: pl.Tile[
+                    [256, O_OUT_TILE], pl.FP8E4M3FN, pl.MemRef("stage2_w", slots=4)[ki], pl.Mem.Mat,
+                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512),
+                ] = pl.load(wb, [k, col_t], [256, O_OUT_TILE], target_memory=pl.Mem.Mat,
+                            cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                st: pl.Tile[
+                    [8, O_OUT_TILE], pl.FP8E8M0, pl.MemRef("stage2_s", slots=4)[ki], pl.Mem.Mat,
+                    pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.col_major, fractal=32),
+                ] = pl.load(scales_nn_t, [ki * 8, 0], [8, O_OUT_TILE], target_memory=pl.Mem.Mat,
+                            cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                xt = pl.load(quant, [0, k], [16, 256], target_memory=pl.Mem.Mat)
+                sxt = pl.load(scales_zz_bt, [0, ki * 8], [16, 8], target_memory=pl.Mem.Mat)
+                if ki == 0:
+                    tail_acc = pl.matmul_mx(xt, sxt, wt, st)
+                else:
+                    tail_acc = pl.matmul_mx_acc(tail_acc, xt, sxt, wt, st)
+            pl.store(pl.set_validshape(tail_acc, rows, O_OUT_TILE), [0, col_t], partial)
     else:
         pl.system.wait_intra_block(O_MERGE_READY, pipe=pl.PipeType.MTE2)
         pl.system.wait_intra_block(O_MERGE_READY + 16, pipe=pl.PipeType.MTE2)
@@ -646,15 +676,18 @@ def _output_projection_vec(
     block = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
     worker = 2 * block + lane
+    total_aiv = 2 * pl.tile.get_block_num()
     if split_parts != 0:
         if use_split != 0:
-            if worker < LOCAL_H * MERGE_STRIPS_PER_HEAD:
+            for merge_worker in pl.range(worker, LOCAL_H * MERGE_STRIPS_PER_HEAD, total_aiv):
                 _merge_o_worker(split_partials, attn_sink, cosine, sine, num_tokens, payload, scales,
-                                worker, split_parts)
-        elif worker < local_h:
-            _inverse_rope_head(attended, cosine, sine, num_tokens, payload, scales, worker)
-    elif worker < local_h:
-        _inverse_rope_head(attended, cosine, sine, num_tokens, payload, scales, worker)
+                                merge_worker, split_parts)
+        else:
+            for head in pl.range(worker, local_h, total_aiv):
+                _inverse_rope_head(attended, cosine, sine, num_tokens, payload, scales, head)
+    else:
+        for head in pl.range(worker, local_h, total_aiv):
+            _inverse_rope_head(attended, cosine, sine, num_tokens, payload, scales, head)
     pl.system.barrier(pipe=pl.PipeType.MTE3)
     pl.system.fence()
     pl.system.set_intra_block(O_MERGE_READY, pipe=pl.PipeType.MTE3)
@@ -752,7 +785,7 @@ def o_proj_hc_post_partials(
     split_partials: pl.Tensor, attn_sink: pl.Tensor, use_split: pl.Scalar[pl.INT32], split_parts: pl.constexpr,
 ):
     scales_b = pl.create_tensor([1, T_PAD * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
-    if pl.system.available_cluster_count() >= D // O_OUT_TILE:
+    if pl.system.available_cluster_count() >= O_LORA // 64:
         partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
         partial = _fused_output_projection(
             attended, split_partials, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -1051,7 +1084,7 @@ def single_group_preload_rank(
     rank: pl.Scalar[pl.INT32],
 ):
     """Exercise the single-group TP8 two-stage L1 preload, active-row writeback, and HC post."""
-    if pl.system.available_cluster_count() >= D // O_OUT_TILE:
+    if pl.system.available_cluster_count() >= SINGLE_GROUP_WIDTH // SINGLE_GROUP_STAGE1_TILE:
         dummy_partials = pl.create_tensor([T_PAD, SPARSE_COMPACT_STAT_OFFSET + 128], dtype=pl.FP32)
         dummy_sink = pl.create_tensor([LOCAL_H], dtype=pl.FP32)
         partial = _fused_output_projection(
