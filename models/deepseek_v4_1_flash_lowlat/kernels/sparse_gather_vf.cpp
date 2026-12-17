@@ -80,6 +80,8 @@ __aicore__ inline __gm__ uint32_t* ready_flags_split(__gm__ int64_t* args) {
 
 constexpr int DIM = 512;
 constexpr int CUBE_HEADS = 64;
+constexpr int SMALL_CUBE_HEADS = 16;
+constexpr int SMALL_LIVE_HEADS = 8;
 constexpr int VEC_HEADS = 32;
 constexpr int TILE_KEYS = 128;
 constexpr int KEY_HALF = 64;
@@ -212,13 +214,9 @@ using QTailView = Mat<VEC_HEADS, 128>;
 using KVTile = Mat<KEY_HALF, DIM>;
 using KVTranspose = TransposedMat<DIM, KEY_HALF>;
 using PTile = Mat<CUBE_HEADS, TILE_KEYS>;
-using QKLeft = Left<CUBE_HEADS, 64>;
 using QKRight = Right<64, TILE_KEYS>;
-using QKAcc = Acc<CUBE_HEADS, TILE_KEYS>;
-using PVLeft = Left<CUBE_HEADS, TILE_KEYS>;
 using PVRightHalf = Right<KEY_HALF, KEY_CHUNK>;
 using PVRight = Right<TILE_KEYS, KEY_CHUNK>;
-using PVAcc = Acc<CUBE_HEADS, KEY_CHUNK>;
 using Score = Vec<float, VEC_HEADS, TILE_KEYS>;
 using Channel = Vec<float, CUBE_HEADS, 256>;
 using ChannelHalf = Vec<float, VEC_HEADS, 256>;
@@ -420,19 +418,24 @@ __tf__ PTO_INTERNAL void extract_qk_right_half(DstTile& dst, SrcTile& src, int k
     pto_load_cbuf_to_cb<false>(dst_addr, src_addr, 0, d_chunk * 4, 4, 4, 4, 8);
 }
 
+template <typename QKAcc>
 __tf__ __aicore__ inline void store_qk_final(
-    Score::TileDType __out__ dst, QKAcc::TileDType __in__ src) {
+    Score::TileDType __out__ dst, typename QKAcc::TileDType __in__ src) {
     SetLoop3Para();
     auto output = (__ubuf__ float*)__cce_get_tile_ptr(dst);
     auto input = (__cc__ float*)__cce_get_tile_ptr(src);
-    constexpr uint8_t dual = GetDualDstCtl<Score, QKAcc, AccToVecMode::DualModeSplitM, QuantMode_t::NoQuant>();
+    constexpr auto mode = QKAcc::Rows == CUBE_HEADS ? AccToVecMode::DualModeSplitM : AccToVecMode::SingleModeVec0;
+    constexpr uint8_t dual = GetDualDstCtl<Score, QKAcc, mode, QuantMode_t::NoQuant>();
     constexpr uint32_t stride = GetTmovAccDstStride<Score, QKAcc>();
     pto_copy_matrix_cc_to_ub(
-        output, input, 0, TILE_KEYS, CUBE_HEADS, stride, CUBE_HEADS, dual, false, 0, 3,
+        output, input, 0, TILE_KEYS, QKAcc::Rows, stride, QKAcc::Rows, dual, false, 0, 3,
         QuantMode_t::NoQuant, 0, false, true, 0, 0, false, false, 0, false, false, false, false, false, false);
 }
 
+template <int CubeHeads>
 __aicore__ inline void compute_qk(__gm__ int64_t* args, const TileTask& task) {
+    using QKLeft = Left<CubeHeads, 64>;
+    using QKAcc = Acc<CubeHeads, TILE_KEYS>;
     set_ctrl(sbitset0(get_ctrl(), 51));
     const int slot = task.ordinal % KV_SLOTS;
     const int q_slot = task.query_slot;
@@ -464,11 +467,19 @@ __aicore__ inline void compute_qk(__gm__ int64_t* args, const TileTask& task) {
         const int stage = chunk & 3;
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(stage));
         if (chunk < 6) {
-            extract_qk_left_half(a[stage], wide_lo, 0, chunk);
-            extract_qk_left_half(a[stage], wide_hi, 1, chunk);
+            if constexpr (CubeHeads == SMALL_CUBE_HEADS) {
+                TEXTRACT(a[stage], wide_lo, 0, chunk * KEY_CHUNK);
+            } else {
+                extract_qk_left_half(a[stage], wide_lo, 0, chunk);
+                extract_qk_left_half(a[stage], wide_hi, 1, chunk);
+            }
         } else {
-            extract_qk_left_half(a[stage], tail_lo, 0, chunk - 6);
-            extract_qk_left_half(a[stage], tail_hi, 1, chunk - 6);
+            if constexpr (CubeHeads == SMALL_CUBE_HEADS) {
+                TEXTRACT(a[stage], tail_lo, 0, (chunk - 6) * KEY_CHUNK);
+            } else {
+                extract_qk_left_half(a[stage], tail_lo, 0, chunk - 6);
+                extract_qk_left_half(a[stage], tail_hi, 1, chunk - 6);
+            }
         }
         set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(stage));
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>((EV_L0B_BASE + stage)));
@@ -494,12 +505,16 @@ __aicore__ inline void compute_qk(__gm__ int64_t* args, const TileTask& task) {
     wait_both<PIPE_FIX>(FLAG_SCORE_FREE);
     Score score;
     TASSIGN(score, SCORE_UB);
-    store_qk_final(score.data(), acc.data());
+    store_qk_final<QKAcc>(score.data(), acc.data());
     signal_both<PIPE_FIX>(FLAG_SCORE_READY);
     set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EV_FIX_QK));
 }
 
+template <int CubeHeads>
 __aicore__ inline void compute_pv(__gm__ int64_t* args, const TileTask& task) {
+    using PVLeft = Left<CubeHeads, TILE_KEYS>;
+    using PVAcc = Acc<CubeHeads, KEY_CHUNK>;
+    constexpr auto mode = CubeHeads == CUBE_HEADS ? AccToVecMode::DualModeSplitM : AccToVecMode::SingleModeVec0;
     set_ctrl(sbitset1(get_ctrl(), 51));
     const int slot = task.ordinal % KV_SLOTS;
     const int p_stage = task.ordinal & 3;
@@ -545,7 +560,7 @@ __aicore__ inline void compute_pv(__gm__ int64_t* args, const TileTask& task) {
             set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>((EV_L0B_BASE + stage)));
             if (index == 0) wait_both<PIPE_FIX>(FLAG_PV_FREE + group);
             get_buf(PIPE_FIX, accumulator_lock, false);
-            TINSERT<Channel, PVAcc, AccToVecMode::DualModeSplitM>(channel, acc[chunk], rows,
+            TINSERT<Channel, PVAcc, mode>(channel, acc[chunk], rows,
                                                                   index * KEY_CHUNK);
             rls_buf(PIPE_FIX, accumulator_lock, false);
         }
@@ -555,7 +570,7 @@ __aicore__ inline void compute_pv(__gm__ int64_t* args, const TileTask& task) {
     set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(p_stage));
 }
 
-template <int Parts, bool Balanced, bool Compact = false>
+template <int Parts, bool Balanced, bool Compact = false, int CubeHeads = CUBE_HEADS>
 __aicore__ inline void attend_cube(__gm__ int64_t* args) {
     const WorkPlan plan = work_plan<Parts, Balanced, Compact>(args);
     const int queries = plan.queries;
@@ -576,17 +591,17 @@ __aicore__ inline void attend_cube(__gm__ int64_t* args) {
     // Prologue QK(0), then QK(next) before PV(current), including query boundaries.
     load_q_wide(args, plan.first_token, 0);
     load_q_tail(args, plan.first_token);
-    compute_qk(args, make_task<Parts, Balanced, Compact>(args, plan, 0));
+    compute_qk<CubeHeads>(args, make_task<Parts, Balanced, Compact>(args, plan, 0));
     for (int ordinal = 0; ordinal < tiles; ++ordinal) {
         const TileTask task = make_task<Parts, Balanced, Compact>(args, plan, ordinal);
         if (task.first && task.query + 1 < queries) load_q_wide(args, task.token + (Balanced ? 1 : plan.workers), (task.query + 1) & 1);
         if (!task.last) {
-            compute_qk(args, make_task<Parts, Balanced, Compact>(args, plan, ordinal + 1));
+            compute_qk<CubeHeads>(args, make_task<Parts, Balanced, Compact>(args, plan, ordinal + 1));
         } else if (task.query + 1 < queries) {
             load_q_tail(args, task.token + (Balanced ? 1 : plan.workers));
-            compute_qk(args, make_task<Parts, Balanced, Compact>(args, plan, ordinal + 1));
+            compute_qk<CubeHeads>(args, make_task<Parts, Balanced, Compact>(args, plan, ordinal + 1));
         }
-        compute_pv(args, task);
+        compute_pv<CubeHeads>(args, task);
     }
     for (int stage = 0; stage < 4; ++stage) {
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(stage));
@@ -1031,21 +1046,33 @@ __aicore__ inline void attend_vector(__gm__ int64_t* args) {
     set_intra_block(PIPE_V, FLAG_PV_FREE);
     set_intra_block(PIPE_V, FLAG_PV_FREE + 1);
     if constexpr (!FullSplit) load_sink(args);
-    for (int tick = 0; tick < tiles + 4; ++tick) {
-        const bool has_current = tick < tiles;
-        const bool has_previous = tick >= 1 && tick - 1 < tiles;
-        const bool has_softmax = tick >= 3 && tick - 3 < tiles;
-        const bool has_update = tick >= 4 && tick - 4 < tiles;
-        // One KV ring slot is filled by both halves of both AIVs per tile, so the slot
-        // free/ready handshake is hoisted out of the two dequant_half calls.
-        if (has_previous) wait_intra_block(PIPE_MTE3, FLAG_KV_FREE + (tick - 1) % KV_SLOTS);
-        if (has_current) gather_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick), 0);
-        if (has_previous) dequant_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 1), 0);
-        if (has_softmax) softmax_publish(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 3), tick);
-        if (has_current) gather_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick), 1);
-        if (has_previous) dequant_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 1), 1);
-        if (has_previous) set_intra_block(PIPE_MTE3, FLAG_KV_READY + (tick - 1) % KV_SLOTS);
-        if (has_update) update_pv<FullSplit, SignalReady>(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 4), tick);
+    if (FullSplit && tiles == 1) {
+        const auto task = make_task<Parts, Balanced, Compact, FullSplit>(args, plan, 0);
+        gather_half(args, task, 0);
+        gather_half(args, task, 1);
+        wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
+        dequant_half(args, task, 0);
+        dequant_half(args, task, 1);
+        set_intra_block(PIPE_MTE3, FLAG_KV_READY);
+        softmax_publish(args, task, 3);
+        update_pv<FullSplit, SignalReady>(args, task, 4);
+    } else {
+        for (int tick = 0; tick < tiles + 4; ++tick) {
+            const bool has_current = tick < tiles;
+            const bool has_previous = tick >= 1 && tick - 1 < tiles;
+            const bool has_softmax = tick >= 3 && tick - 3 < tiles;
+            const bool has_update = tick >= 4 && tick - 4 < tiles;
+            // One KV ring slot is filled by both halves of both AIVs per tile, so the slot
+            // free/ready handshake is hoisted out of the two dequant_half calls.
+            if (has_previous) wait_intra_block(PIPE_MTE3, FLAG_KV_FREE + (tick - 1) % KV_SLOTS);
+            if (has_current) gather_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick), 0);
+            if (has_previous) dequant_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 1), 0);
+            if (has_softmax) softmax_publish(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 3), tick);
+            if (has_current) gather_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick), 1);
+            if (has_previous) dequant_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 1), 1);
+            if (has_previous) set_intra_block(PIPE_MTE3, FLAG_KV_READY + (tick - 1) % KV_SLOTS);
+            if (has_update) update_pv<FullSplit, SignalReady>(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 4), tick);
+        }
     }
     // Retirement: consume exactly one credit per still-outstanding flag, no more.
     //   MTE3->V P staging : 1 seed  - 1 per softmax consume + 1 per softmax publish = 1
@@ -1197,8 +1224,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         attend_cube<5, false>(args);
     }
 #else
-    // All split modes use the same balanced cube work plan.
-    if (args[ARG_BALANCED]) {
+    const int heads = valid_heads_of(args);
+    if ((args[ARG_BALANCED] == 3 || args[ARG_BALANCED] == 4) && parts == 5 &&
+        heads > 0 && heads <= SMALL_LIVE_HEADS) {
+        // AIV0 owns every live head and keeps the existing UB pitches. Both lanes still stage KV.
+        attend_cube<5, true, false, SMALL_CUBE_HEADS>(args);
+    } else if (args[ARG_BALANCED]) {
         if (parts == 5) attend_cube<5, true>(args);
         else attend_cube<0, true>(args);
     } else {
