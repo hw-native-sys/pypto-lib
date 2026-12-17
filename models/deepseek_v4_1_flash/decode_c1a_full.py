@@ -307,8 +307,9 @@ def golden_c1a(tensors, mode="full", *, qa_scale_alg=0, input_scale_alg=0):
     from compressor import golden_c1a_compressor
     from qkv_proj_rope import golden_qkv_proj_rope, golden_rope_tail
     from o_proj import golden_o_proj
+    from lightning_indexer import golden_index_key
     from decode_indexer import (
-        golden_index_key, golden_c1a_index_scores,
+        golden_c1a_index_scores,
         golden_pool_index_scores, golden_c1a_index_topk,
     )
     from flashmla import golden_gather_sparse_attention

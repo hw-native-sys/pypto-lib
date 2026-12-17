@@ -94,13 +94,19 @@ def prefill_index_validation_cases(args, ratio, *, reindex=False):
 
     scored = copy.copy(args)
     if reindex:
-        # The first request has 65 candidate blocks and the last has one.
+        # Both requests must discard candidates, including after alternating blocks are removed.
         scored.query_lens = [[1, 7]]
-        scored.start_pos = [[2 * M.index_topk, 0]]
-        return [args, scored]
+        scored.start_pos = [[2 * M.index_topk, 4 * M.index_topk]]
+        scored.sparse_pool = True
+        # Several equally scored pages force DeepSelect to break ties across its shuffled scan.
+        tied = copy.copy(args)
+        tied.query_lens = [[1]]
+        tied.start_pos = [[8193]]
+        tied.tied_scores = True
+        return [args, scored, tied]
     scored.query_lens = [[8]]
-    scored.start_pos = [[ratio * (M.index_topk + 32)]]
     if ratio == 2:
+        scored.start_pos = [[ratio * (M.index_topk + 32)]]
         single = copy.copy(scored)
         single.query_lens = [[1]]
         # The first C2A chunk maps keys. The four live rows in the next chunk score.
@@ -110,6 +116,8 @@ def prefill_index_validation_cases(args, ratio, *, reindex=False):
         mixed.query_lens = [[mapping_rows + 4]]
         mixed.start_pos = [[0]]
         return [args, scored, single, mixed]
+    # C1A Full must drop lower-scoring blocks while retaining the newest one.
+    scored.start_pos = [[M.candidate_topk_blocks * M.candidate_block_size + 128]]
     return [args, scored]
 
 
@@ -238,7 +246,6 @@ def make_prefill_plan(window_indices, query_lens, starts, history_capacity, bloc
         raise ValueError("expected matching requests and a V4.1 cache compression ratio")
     history = torch.full((history_capacity,), -1, dtype=torch.int32)
     main = torch.full((main_capacity,), -1, dtype=torch.int32)
-    inverse = torch.full((pool_rows,), -1, dtype=torch.int32)
     indices = torch.full_like(window_indices, -1)
     row = h = c = 0
     for req, (n, start) in enumerate(zip(query_lens, starts)):
@@ -273,11 +280,61 @@ def make_prefill_plan(window_indices, query_lens, starts, history_capacity, bloc
             if (ids < 0).any() or (physical >= pool_rows).any() or c + count > main_capacity:
                 raise ValueError("compressed cache plan exceeds its page table or workspace")
             main[c:c + count] = physical.int()
-            inverse[physical] = torch.arange(c, c + count, dtype=torch.int32)
             c += count
         row += n
         h += retained
-    return indices, history, main, inverse
+    return indices, history, main
+
+
+def prefill_index_metadata(query_lens, starts, ratio, capacity):
+    """Return gathered key starts, exclusive ends and visible lengths in packed query order."""
+    import torch
+
+    ks, ke, klen = torch.zeros((3, capacity), dtype=torch.int32)
+    row = base = 0
+    for count, prefix in zip(query_lens, starts, strict=True):
+        if not count:
+            continue
+        rows = slice(row, row + count)
+        ks[rows] = base
+        klen[rows] = (torch.arange(1, count + 1, dtype=torch.int32) + prefix) // ratio
+        ke[rows] = base + klen[rows]
+        base += (prefix + count) // ratio
+        row += count
+    return ks, ke, klen
+
+
+def index_candidate_pool_fixture(lengths: torch.Tensor) -> torch.Tensor:
+    """Build a sorted Reindex input with Full's valid prefix, newest block and -1 padding."""
+    block_size, capacity = M.candidate_block_size, M.candidate_topk_blocks
+    counts = (lengths.clamp_min(0) + block_size - 1) // block_size
+    blocks = torch.arange(capacity, dtype=torch.int32, device=lengths.device)
+    pool = blocks.expand(lengths.numel(), -1).masked_fill(blocks >= counts[:, None], -1)
+    # Once the pool fills, keep the first capacity - 1 blocks and the causal tail.
+    pool[:, -1] = torch.where(counts >= capacity, counts - 1, -1)
+    return pool
+
+
+def prefill_index_ring_heap(specs, default, *, reindex=False):
+    """Budget the whole HBG graph and the shared Prefill entry scope in TMR."""
+    sizes = {
+        spec.name: spec.shape[1] for spec in specs
+        if spec.name in ("history_slots", "main_slots", "kv_write_slots", "index_ks")
+    }
+    rows = sizes["history_slots"] + sizes["main_slots"] + sizes["kv_write_slots"]
+    width = (min(sizes["main_slots"], M.max_position_embeddings) + 255) // 256 * 256
+    if reindex:
+        width = M.candidate_topk_blocks * M.candidate_block_size
+    # KV, merged INT32 indices, the FP8 mHC payload and its INT16 scale
+    # pairs stay live together. Round up the row pitch and allow alignment
+    # space for each allocation even at an exact power-of-two boundary.
+    queries = sizes["index_ks"]
+    pitch = (max(queries, sizes["kv_write_slots"]) + 3) // 4 * 4
+    entry = 2 * rows * M.head_dim + 4 * queries * (M.sliding_window + M.index_topk)
+    entry += pitch * (M.hidden_size + 2 * (M.hidden_size // 64)) + 4 * 512
+    # HBG allocates the graph in ring zero. TMR assigns scopes by depth.
+    graph = entry + 2 * queries * (width + 2 * M.num_attention_heads * M.head_dim)
+    return (max(default[0], 1 << graph.bit_length()), *(max(size, 1 << entry.bit_length()) for size in default[1:]))
 
 
 def prefill_store_tail(slots, query_lens, window=128):
@@ -303,7 +360,6 @@ def compact_window_table(prefixes, lengths):
         table[request, first:end] = torch.arange(next_page, next_page + count, dtype=torch.int32)
         next_page += count
     return table, next_page + 1
-
 
 
 def prefill_head_tail_rows(query_lengths, cp_size):
