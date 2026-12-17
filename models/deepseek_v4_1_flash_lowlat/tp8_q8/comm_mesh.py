@@ -13,73 +13,9 @@ from __future__ import annotations
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from ..comm_mesh import MESH_CHUNK_COLS, MESH_REDUCE_TILE, _mesh_sum
-from ..config import T_PAD, TP_SIZE, VOCAB_PER_TP, D
-from ..tp_embedding import HC_MULT, HIDDEN_TILE
+from ..config import TP_SIZE
+from ..hc import HC_DIM
 from . import INCLUDES, KERNELS
-
-MESH_SIGNAL_STEP = 1
-
-
-@pl.jit.inline(auto_scope=False)
-def _mesh_publish_worker(
-    partial: pl.Tensor,
-    window: pld.DistributedTensor,
-    signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32],
-    lane: pl.Scalar[pl.INDEX],
-    rows: pl.constexpr,
-    worker: pl.Scalar[pl.INDEX],
-):
-    if worker < TP_SIZE - 1:
-        peer = worker
-        if worker >= rank:
-            peer = worker + 1
-        my_row = lane + pl.cast(rank, pl.INDEX) * T_PAD
-        pld.tensor.put(
-            dst=window,
-            peer=peer,
-            src=partial,
-            dst_offsets=[my_row, 0],
-            src_offsets=[0, 0],
-            shape=[rows, D],
-            chunk_rows=rows,
-            chunk_cols=MESH_CHUNK_COLS,
-        )
-        pld.system.notify(
-            target=signal, peer=peer, offsets=[rank, 0], value=MESH_SIGNAL_STEP, op=pld.NotifyOp.AtomicAdd
-        )
-
-
-@pl.jit.inline(auto_scope=False)
-def _mesh_wait(mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32]):
-    for src in pl.range(TP_SIZE):
-        if src != rank:
-            pld.system.wait(signal=mesh_signal, offsets=[src, 0], expected=epoch, cmp=pld.WaitCmp.Ge)
-
-
-@pl.jit.inline(auto_scope=False)
-def all_reduce_mesh(
-    partial_bf16: pl.Tensor,
-    out_bf16: pl.Tensor,
-    mesh_window: pld.DistributedTensor,
-    mesh_signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32],
-    epoch: pl.Scalar[pl.INT32],
-    rows: pl.constexpr,
-):
-    lane = pl.cast((epoch - 1) % 2, pl.INDEX) * (TP_SIZE * T_PAD)
-    with pl.spmd(D // MESH_REDUCE_TILE, name_hint="mesh_reduce", allow_early_resolve=True) as completed:
-        worker = pl.tile.get_block_idx()
-        _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, lane, rows, worker)
-        _mesh_wait(mesh_signal, rank, epoch)
-        d0 = worker * MESH_REDUCE_TILE
-        value = _mesh_sum(partial_bf16, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
-        pl.store(value, [0, d0], out_bf16)
-        if rows < T_PAD:
-            zero = pl.tile.full([T_PAD - rows, MESH_REDUCE_TILE], dtype=pl.BF16, value=0.0)
-            pl.store(zero, [rows, d0], out_bf16)
-    return completed
 
 
 @pl.jit.inline
@@ -152,6 +88,19 @@ def mesh_post(
     return done
 
 
+@pl.jit.extern(core_type="aiv", source=KERNELS / "token_row.cpp", include_dirs=INCLUDES)
+def token_row(
+    ids: pl.Tensor,
+    table: pl.Tensor,
+    window: pl.InOut[pld.DistributedTensor],
+    hidden: pl.Out[pl.Tensor],
+    mix: pl.Out[pl.Tensor],
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    rows: pl.Scalar[pl.INT32],
+): ...
+
+
 @pl.jit.inline
 def tp_embedding(
     input_ids: pl.Tensor,
@@ -164,29 +113,8 @@ def tp_embedding(
     epoch: pl.Scalar[pl.INT32],
     rows: pl.constexpr,
 ):
-    partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    tiles = rows * (D // HIDDEN_TILE)
-    workers = pl.max(1, pl.min(tiles, 64))
-    for worker in pl.spmd(workers, name_hint="embedding_lookup"):
-        for block in pl.range(worker, tiles, workers):
-            row = block // (D // HIDDEN_TILE)
-            column = block % (D // HIDDEN_TILE) * HIDDEN_TILE
-            local = pl.read(input_ids, [row]) - rank * VOCAB_PER_TP
-            value = pl.tile.full([1, HIDDEN_TILE], dtype=pl.BF16, value=0.0)
-            if local >= 0 and local < VOCAB_PER_TP:
-                value = pl.load(embed_weight, [local, column], [1, HIDDEN_TILE])
-            pl.store(value, [row, column], partial)
-    embedding = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    ready = all_reduce_mesh(partial, embedding, mesh_window, mesh_signal, rank, epoch, rows)
-    flat = pl.reshape(x_hc, [T_PAD * HC_MULT, D])
-    with pl.spmd(T_PAD, name_hint="embedding_pack_hc", deps=[ready]):
-        row = pl.tile.get_block_idx()
-        stream = pl.cast(embedding[row : row + 1, :], pl.FP32)
-        for lane in pl.unroll(HC_MULT):
-            flat[row * HC_MULT + lane : row * HC_MULT + lane + 1, :] = stream
-        mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
-        pl.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
-        pl.store(pl.set_validshape(mix, 1, HC_MULT), [row, 0], pre_mix)
+    with pl.spmd(64, name_hint="embed_direct", sync_start=True, allow_early_resolve=True):
+        token_row(input_ids, embed_weight, mesh_window, x_hc, pre_mix, rank, epoch, pl.cast(rows, pl.INT32))
     return x_hc, pre_mix
 
 
@@ -241,3 +169,18 @@ def hc_norm_quant_from_collapsed(
     with pl.spmd(41, name_hint="up_hc_quant", allow_early_resolve=True):
         up_hc(collapsed, sq_partials, norm_weight, x_norm, payload, scales, hc_inv_rms, num_tokens, store)
     return payload, scales
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "plane_rms.cpp", include_dirs=INCLUDES)
+def plane_rms(x: pl.Tensor, y: pl.Out[pl.Tensor], rows: pl.Scalar[pl.INT32]): ...
+
+
+@pl.jit.inline
+def hc_rms(x_hc: pl.Tensor, inv_rms: pl.Tensor, rms_worker_limit: pl.constexpr):
+    """Compute FP32 inverse RMS across the residual streams."""
+    t_dim = pl.tensor.dim(x_hc, 0)
+    x_flat = pl.reshape(x_hc, [t_dim, HC_DIM])
+
+    with pl.spmd(16, name_hint="rms_rows", allow_early_resolve=True):
+        plane_rms(x_flat, inv_rms, pl.cast(t_dim, pl.INT32))
+    return inv_rms

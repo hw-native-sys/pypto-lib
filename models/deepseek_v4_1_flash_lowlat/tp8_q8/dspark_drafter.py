@@ -66,8 +66,8 @@ from .qkv_proj_rope import (
 
 @pl.jit.extern(
     core_type="mixed",
-    aic_source=KERNELS / "spark_out.cpp",
-    aiv_source=KERNELS / "spark_out.cpp",
+    aic_source=KERNELS / "spark_out.hpp",
+    aiv_source=KERNELS / "spark_out.hpp",
     include_dirs=INCLUDES,
     dual_aiv_dispatch=True,
 )

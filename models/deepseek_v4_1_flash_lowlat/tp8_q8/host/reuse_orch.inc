@@ -41,6 +41,21 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         deps[n++]=history[v-1];
     }
     const int kept=retained[loc]-1;
+    if(kept<-1) {
+        const int prior=-kept-2;
+        checked(prior>=36 && prior<=38 && !n && args.tensor_count()==2 && args.scalar_count()==2);
+        uint64_t* row=frame_base+(prior*Ops+15)*Slots;
+        const auto& output=args.tensor(1).ref();
+        checked(row[44]==3 && !row[45] && output.buffer.addr && !output.start_offset);
+        uint64_t limits[2]{};
+        args.pack_scalars(limits);
+        checked(limits[0]==8 && limits[1]==uint64_t(prior-36)*5120);
+        row[3]=output.buffer.addr;
+        row[4]=limits[1];
+        row[44]=4;
+        row[45]=1;
+        return remember(TaskOutputTensors());
+    }
     if(kept<0) {
         if(n) {
             checked(n+args.explicit_dep_count()<=128);
@@ -69,7 +84,7 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
     row[45]=ns;
     row[46]=mk.aic_kernel_id>=0?mk.aic_kernel_id:mk.aiv0_kernel_id;
     row[47]=OpMagic+kept;
-    checked(idx>=8 || !starts_at_exchange(layer));
+    checked(idx>=8 || !starts_at_exchange(layer) || index_prologue(layer,idx));
     if(idx==17) {
         // Expose the six independent count handles needed by post-DFX
         // inspection. Unused handles reference this frame's own temporaries.
@@ -86,12 +101,14 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         checked(n==0);
         return remember(TaskOutputTensors());
     }
-    checked(idx==18 && total==local+1 && total>=1 && total<=6 && n>0);
+    const bool adjacent=idx==4 && index_prologue(layer,idx);
+    const int first=layer-local-int(adjacent);
+    checked((idx==18 || adjacent) && total==local+1 && total>=1 && total<=6 && n>0);
     CoreTaskArgs packet;
     for(const auto& tensor:counts)packet.add_inout(tensor);
-    packet.add_scalar(device_table+8*(Header+seq*StepWords+(layer-local)*LayerWords));
+    packet.add_scalar(device_table+8*(Header+seq*StepWords+first*LayerWords));
     packet.add_scalar(int32_t(total));
-    packet.add_scalar(int32_t(layer-local));
+    packet.add_scalar(int32_t(first));
     packet.launch_spec.set_block_num(32);
     packet.launch_spec.set_require_sync_start(true);
     packet.set_allow_early_resolve(true);

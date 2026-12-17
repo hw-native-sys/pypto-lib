@@ -30,6 +30,11 @@ constexpr int Raw = 0, Expand = Depth * Chunk / 4, Pair = Expand + Chunk;
 constexpr int Hidden = Pair + 2 * 16 * N * 4, Data = Hidden + 16 * H * 4;
 constexpr int Scale = Data + 16 * H, Max = Scale + 256, Inv = Max + 256, Table = Inv + 256;
 static_assert(L1Sb + 2 * K * N / 32 <= 512 * 1024 && Table + 256 <= 248 * 1024);
+#ifdef W13_HEAD_START
+__aicore__ inline bool prefix_owner(int group, bool draft) {
+    return group < (draft ? 9 : 27);
+}
+#endif
 // Twin-tail jobs need four scale fragments and two activation stores.
 // Move these to the high-numbered workers of an early full wave. If
 // there is a short final wave these workers have the fewest jobs.
@@ -169,9 +174,6 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
 // a partially known pair. Raw pages are local to the two siblings.
 constexpr int EarlyChunks = 3;
 static_assert(EarlyChunks <= Depth && Chunk == 131072 && PerJob == 5);
-__aicore__ inline bool prefix_owner(int group, bool draft) {
-    return group < (draft ? 9 : 27);
-}
 __aicore__ inline void begin_weights(bytes w, index_list first, int group, int lane) {
     const int pair = group / 9, index = group % 9;
     const bool twin = index == 8;

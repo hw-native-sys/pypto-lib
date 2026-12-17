@@ -40,6 +40,8 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define STACK_INDEX_BRIDGE
+#define STACK_CAPTURE
 #define kernel_entry inline stack_expert
 #include "routed_expert.hpp"
 #undef kernel_entry
@@ -228,6 +230,7 @@ __aicore__ inline void finish_q(args_t a, int group, int lane, args_t attention)
 #include "mx_query.hpp"
 #undef kernel_entry
 #undef MX_QNORM
+#include "index_seed.hpp"
 #undef mx
 #define mx stack_shared
 #define kernel_entry inline stack_up_shared
@@ -312,9 +315,60 @@ __aicore__ inline void warm_start(args_t frame, bool tail) {
 
 // Keep this option local to a binary. Outlining limits how many vector
 // call descriptors the scalar compiler can hoist across layer iterations.
-#define LAYER_ARGS , bool tail, bool draft, bool warm, bool next
-#define LAYER_VALUES , tail && !i, draft, i > 0, i + 1 < n
+#define LAYER_ARGS , bool tail, bool draft, bool warm, bool next, bool capture
+#define LAYER_VALUES , tail && !i, draft, i > 0, i + 1 < n || adjacent, first == 36 && i < 3
 __attribute__((noinline)) __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS);
+// A layer with new sparse indices consumes exactly the same initial
+// Q/KV and HC projections. Keep its producer-resident W2 collapse in
+// UB and its preloaded weights in L1. The indexer still publishes all
+// tensors used by score, compression, selection and attention.
+__attribute__((noinline)) __aicore__ inline void index_front(args_t frame, int group, int lane) {
+    auto ctrl = get_ctrl();
+    auto time = (stamps)frame[23];
+#ifdef __DAV_CUBE__
+    if (time)
+        time += group * 16;
+    mark(time, 1);
+    auto mxctrl = sbitset0(ctrl, 51);
+    if (group < 28) {
+        auto qkv = op(frame, 1);
+        bool q = group < 20;
+        set_ctrl(mxctrl);
+        panel<5120, 64, 512, 6>(arg(qkv, 0), arg(qkv, 1), arg(qkv, q ? 2 : 4), arg(qkv, q ? 3 : 5),
+                                q ? group : group - 20, true);
+        dense::post<64>();
+    } else {
+        auto hc = op(frame, 6);
+        set_ctrl(sbitset1(sbitset1(mxctrl, 46), 47));
+        early_hc::project(arg<uint32_t>(hc, 0), arg<uint32_t>(hc, 1), arg<float>(hc, 2), group - 28, true);
+        pipe_barrier(PIPE_ALL);
+        send2<PIPE_S>(5);
+    }
+    pipe_barrier(PIPE_ALL);
+    mark(time, 3);
+    set_ctrl(mxctrl);
+    index_seed::project(op(frame, 2), group);
+#else
+    const int worker = group * 2 + lane;
+    if (time)
+        time += (32 + worker) * 16;
+    mark(time, 1);
+    mesh::normalize_row<true>(op(frame, 0), worker, 8);
+    barrier<1>();
+    mark(time, 2);
+    if (group < 28)
+        finish_latent(op(frame, 1), group, lane);
+    else
+        wait_intra_block(PIPE_S, 5);
+    barrier<2>();
+    mark(time, 3);
+    set_ctrl(sbitset1(ctrl, 60));
+    index_seed::serve(op(frame, 2), group, lane);
+#endif
+    pipe_barrier(PIPE_ALL);
+    mark(time, 6);
+    set_ctrl(ctrl);
+}
 } // namespace fast::stacked
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
@@ -329,13 +383,51 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
 #ifdef __DAV_VEC__
     lane = get_sub_block_id(args);
 #endif
+    const int end = first + n;
+    const bool adjacent = end == 2 || end == 8 || (end >= 20 && end <= 36);
 #pragma unroll 1
     for (int i = 0; i < n; ++i)
         stacked::layer(frame + i * stacked::Pitch, group, lane LAYER_VALUES);
+    if (adjacent)
+        stacked::index_front(frame + n * stacked::Pitch, group, lane);
     pipe_barrier(PIPE_ALL);
 }
 
 namespace fast::stacked {
+#if defined(STACK_CAPTURE) && defined(__DAV_VEC__)
+__aicore__ inline void save_hidden(args_t views, int worker) {
+    // The preceding TP fold left four FP32 streams in this AIV's UB.
+    // Keep the A5 TCOLSUM order x0 + (x1 + x2) + x3 and CAST_RINT.
+    using namespace mesh;
+    const int lane = worker % 8, token = worker / 8;
+    const int width = lane < 4 ? 768 : 512;
+    const int start = (lane < 4 ? lane * 3 : lane * 2 + 4) * 256;
+    auto dst = arg<bfloat16_t>(views, 3) + views[4] + token * 15360 + start;
+    auto x = (__ubuf__ float *)folded;
+    auto y = (__ubuf__ bfloat16_t *)rms_bf;
+    const uint16_t n = width / 64;
+    pipe_barrier(PIPE_ALL);
+    __VEC_SCOPE__ {
+        auto mask = pset_b32(PAT_ALL);
+        for (uint16_t s = 0; s < n; ++s) {
+            vector_f32 a, b, c, d;
+            vlds(a, x, s * 64, NORM);
+            vlds(b, x, s * 64 + P, NORM);
+            vlds(c, x, s * 64 + 2 * P, NORM);
+            vlds(d, x, s * 64 + 3 * P, NORM);
+            vadd(b, b, c, mask, MODE_ZEROING);
+            vadd(a, a, b, mask, MODE_ZEROING);
+            vadd(a, a, d, mask, MODE_ZEROING);
+            vmuls(a, a, .25f, mask, MODE_ZEROING);
+            vector_bf16 value;
+            vcvt(value, a, mask, ROUND_R, RS_DISABLE, PART_EVEN);
+            vsts(value, y, s * 64, PK_B32, mask);
+        }
+    }
+    order<PIPE_V, PIPE_MTE3>();
+    to_gm((bytes)dst, rms_bf, 1, width * 2, width * 2);
+}
+#endif
 __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     auto ctrl = get_ctrl();
     auto time = (stamps)frame[23];
@@ -553,8 +645,9 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     // Publish all input edges, including slot metadata and the shared
     // activation. No other group consumes the first private packet.
     ffts_cross_core_sync(PIPE_MTE3, (15u << 8) | 1u);
-    if (up::prefix_owner(group, draft))
+    if (up::prefix_owner(group, draft)) {
         up::begin_weights(arg(op(frame, 17), 2), arg<int32_t>(op(frame, 14), 0), group, lane);
+    }
     wait_flag_dev(PIPE_S, 15);
     set_intra_block(PIPE_S, 4);
 #endif
@@ -570,6 +663,8 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     barrier<1>();
     mark(time, 14);
     mesh::kernel(op(frame, 18), true, next ? op(frame + Pitch, 0) : nullptr);
+    if (capture)
+        save_hidden(op(frame, 15), worker);
     barrier<2>();
     set_intra_block(PIPE_S, 3);
 #else

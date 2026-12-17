@@ -333,7 +333,8 @@ __aicore__ inline void kernel(args_t args, bool primed = false
     auto dest = (bytes)0;
     bool remote_service = peer >= 0;
 #ifdef PULL_LOCAL
-    if (primed) {
+    const bool pull = primed;
+    if (pull) {
         // WO_B or W2 wrote its TP contribution into the local receive
         // window before the producer barrier. Issue only a notification.
         auto dst = (bytes)args[15 + peer] + (token + 8) * size_row;
@@ -354,7 +355,9 @@ __aicore__ inline void kernel(args_t args, bool primed = false
         );
         publish(dest, epoch, rank, token);
     }
-#ifdef STACK_MESH_TRACE
+#if defined(STACK_MESH_TRACE) && !defined(MESH_OVERLAP)
+    // The TP8 read path has a publisher on every active lane. Avoid a
+    // liveness branch on the profiling pointer and peer in every layer.
     observe(probe, 1);
 #endif
     const int blocks = lane < 4 ? 3 : 2;
@@ -382,12 +385,14 @@ __aicore__ inline void kernel(args_t args, bool primed = false
         return;
     }
 #ifdef STACK_MESH_TRACE
-    observe(probe, 2);
-    observe(probe, 3);
+    {
+        observe(probe, 2);
+        observe(probe, 3);
+    }
     observe(probe, 4);
 #endif
 #ifdef PULL_LOCAL
-    if (primed) {
+    if (pull) {
         // Distribute the requests across the links. Land each segment
         // in rank order for the original FP32 fold and BF16 rounding.
 #pragma unroll

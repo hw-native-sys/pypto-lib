@@ -14,7 +14,7 @@ import pypto.language as pl
 
 from ..config import T_PAD
 from ..gemm import mx_projection_tile
-from ..hc import hc_head_norm, hc_rms
+from ..hc import hc_head_norm
 from ..qkv_proj_rope import (
     HEAD_DIM,
     KV_PROJ_K_TILE,
@@ -28,13 +28,13 @@ from ..qkv_proj_rope import (
     _window_slot_owner,
 )
 from . import INCLUDES, KERNELS
-from .comm_mesh import hc_norm_quant_from_collapsed
+from .comm_mesh import hc_norm_quant_from_collapsed, hc_rms
 
 
 @pl.jit.extern(
     core_type="mixed",
-    aic_source=KERNELS / "index_seed.cpp",
-    aiv_source=KERNELS / "index_seed.cpp",
+    aic_source=KERNELS / "index_seed.hpp",
+    aiv_source=KERNELS / "index_seed.hpp",
     include_dirs=INCLUDES,
     dual_aiv_dispatch=True,
 )

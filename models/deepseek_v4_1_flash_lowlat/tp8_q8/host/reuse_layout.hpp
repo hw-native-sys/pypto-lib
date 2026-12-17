@@ -32,6 +32,11 @@ constexpr bool starts_at_exchange(int layer) {
         return false;
     }
 }
+constexpr bool index_prologue(int layer, int op) {
+    const bool indexed = layer == 2 || layer == 8 || layer == 20 || layer == 24 || layer == 28 ||
+                         layer == 32 || layer == 36;
+    return indexed && (op == 0 || op == 1 || op == 2 || op == 4 || op == 6 || op == 7);
+}
 constexpr int RowWords = Slots * Ops;
 constexpr int LayerWords = RowWords;
 constexpr int StepWords = Layers * LayerWords;

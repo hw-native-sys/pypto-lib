@@ -28,6 +28,12 @@ The model compiles from PyPTO and the C++ files registered with `@pl.jit.extern`
 
 The [seven-proposal entry](index.md#resident-tp8-decode-with-seven-dspark-proposals) specializes the 1017 handoff. Its CCEC sources live in `tp8_q8/kernels`. PyPTO can compile a reusable header as a standalone entry or include the same implementation in `layer_chain.cpp`. The MX activation variants select different layouts at compile time.
 
-The CPU evaluates PyPTO's emitted tensor views and records all dependencies. Each step contains 16 mixed layer launches. A launch can begin at the first TP exchange of a layer and continue through the following attention-reuse layers. The longest group covers six layers. The original index generation and DSpark hidden-state captures stay outside these groups. Each mixed launch uses 32 Cube blocks and 64 Vector lanes. A producer writes local BF16 contributions into its own receive window, publishes an epoch after the writes retire and reads the peer contributions in rank order.
+The CPU evaluates PyPTO's tensor views and records the dependencies between tasks. Each decode step uses 13 mixed layer launches, each with 32 Cube blocks and 64 Vector lanes. A launch starts at a layer's first TP exchange and covers up to six layers. The final four target layers run together and save the three intermediate DSpark inputs before reusing the residual buffers.
+
+The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the next index query. The Vector lanes keep the collapsed W2 result in UB while the Cubes prefetch weights into L1. They compute the next normalization, Q and KV projections, HC mix and index projection before the launch ends. Layer 14 retains a separate path because its input depends on Engram. Score computation, top-k selection and the attention operation that consumes new indices retain their own tasks.
+
+For the input embedding, the rank that owns a token assembles its BF16 row locally before notifying readers. For WO_B and W2 inside a layer chain, each rank publishes an epoch after its local contributions have retired. Readers fetch those contributions and accumulate them in rank order.
+
+The target and draft heads move FP32 projection results from L0C into UB. Vector lanes round to BF16 before comparing target logits or adding the recurrent draft scores. Ties select the smallest global vocabulary ID. The draft head performs all seven dependent Markov iterations and publishes the proposal distributions.
 
 The native runner binds the rank-local tensors and peer window addresses once. The host adapter keeps intermediate allocations live across the recorded steps. The static calendar checks the block count and lane mask of each task before using its timing hints.

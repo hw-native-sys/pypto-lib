@@ -6,47 +6,36 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Attention, inverse RoPE and the two TP8 output projections."""
-
-from __future__ import annotations
+"""Fused sliding-window, indexed and shared-index output projections."""
 
 import pypto.language as pl
-import pypto.language.distributed as pld
 
-from ..config import LOCAL_O_GROUPS, LOCAL_O_WIDTH, T_PAD
-from ..o_proj_tp import O_GROUP_IN, D
 from . import INCLUDES, KERNELS
-from .comm_mesh import mesh_post
 
 
 @pl.jit.extern(
     core_type="mixed",
-    aic_source=KERNELS / "output_chain.hpp",
-    aiv_source=KERNELS / "output_chain.hpp",
+    aic_source=KERNELS / "swa_out.cpp",
+    aiv_source=KERNELS / "swa_out.cpp",
     include_dirs=INCLUDES,
     dual_aiv_dispatch=True,
 )
-def both_outputs(
-    x: pl.Tensor,
-    s: pl.Tensor,
-    w: pl.Tensor,
-    sw: pl.Tensor,
-    v: pl.Tensor,
-    sv: pl.Tensor,
-    y: pl.Out[pl.Tensor],
-    sy: pl.Out[pl.Tensor],
-    out: pl.Out[pl.Tensor],
-): ...
-
-
-@pl.jit.extern(core_type="aiv", source=KERNELS / "mx_rotate.cpp", include_dirs=INCLUDES)
-def up_rotate(
-    x: pl.Tensor,
-    c: pl.Tensor,
-    s: pl.Tensor,
-    y: pl.Out[pl.Tensor],
-    sy: pl.Out[pl.Tensor],
-    count: pl.Scalar[pl.INT32],
+def swa_out(
+    q: pl.Tensor,
+    cache: pl.Tensor,
+    indices: pl.Tensor,
+    sink: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    wa: pl.Tensor,
+    sa: pl.Tensor,
+    wb: pl.Tensor,
+    sb: pl.Tensor,
+    payload: pl.Out[pl.Tensor],
+    scale: pl.Out[pl.Tensor],
+    latent: pl.Out[pl.Tensor],
+    sf: pl.Out[pl.Tensor],
+    partial: pl.Out[pl.Tensor],
 ): ...
 
 
@@ -113,113 +102,3 @@ def attn_output(
     bs: pl.Out[pl.Tensor],
     out: pl.Out[pl.Tensor],
 ): ...
-
-
-@pl.jit.inline(auto_scope=False)
-def _inverse_rope_quant(
-    attended: pl.Tensor,
-    cosine: pl.Tensor,
-    sine: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    payload: pl.Tensor,
-    scales: pl.Tensor,
-):
-    with pl.spmd(64, name_hint="reverse_then_quant", allow_early_resolve=True):
-        up_rotate(attended, cosine, sine, payload, scales, num_tokens)
-
-
-@pl.jit.inline(auto_scope=False)
-def o_proj_hc_post(
-    attended: pl.Tensor,
-    wo_a: pl.Tensor,
-    wo_a_scale: pl.Tensor,
-    wo_b: pl.Tensor,
-    wo_b_scale: pl.Tensor,
-    cosine: pl.Tensor,
-    sine: pl.Tensor,
-    residual: pl.Tensor,
-    post_mix: pl.Tensor,
-    residual_mix: pl.Tensor,
-    output: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    mesh_window: pld.DistributedTensor,
-    mesh_signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32],
-    epoch: pl.Scalar[pl.INT32],
-    rows: pl.constexpr,
-    pre_mix: pl.Tensor,
-    collapsed: pl.Tensor,
-    sq_partials: pl.Tensor,
-    active_only: pl.constexpr,
-):
-    payload = pl.create_tensor([LOCAL_O_GROUPS * T_PAD, O_GROUP_IN], dtype=pl.FP8E4M3FN)
-    scales = pl.create_tensor([LOCAL_O_GROUPS, T_PAD * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
-    _inverse_rope_quant(attended, cosine, sine, num_tokens, payload, scales)
-    return _project_hc_post(
-        payload,
-        scales,
-        wo_a,
-        wo_a_scale,
-        wo_b,
-        wo_b_scale,
-        residual,
-        post_mix,
-        residual_mix,
-        output,
-        mesh_window,
-        mesh_signal,
-        rank,
-        epoch,
-        rows,
-        pre_mix,
-        collapsed,
-        sq_partials,
-        active_only,
-    )
-
-
-@pl.jit.inline(auto_scope=False)
-def _project_hc_post(
-    payload: pl.Tensor,
-    scales: pl.Tensor,
-    wo_a: pl.Tensor,
-    wo_a_scale: pl.Tensor,
-    wo_b: pl.Tensor,
-    wo_b_scale: pl.Tensor,
-    residual: pl.Tensor,
-    post_mix: pl.Tensor,
-    residual_mix: pl.Tensor,
-    output: pl.Tensor,
-    mesh_window: pld.DistributedTensor,
-    mesh_signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32],
-    epoch: pl.Scalar[pl.INT32],
-    rows: pl.constexpr,
-    pre_mix: pl.Tensor,
-    collapsed: pl.Tensor,
-    sq_partials: pl.Tensor,
-    active_only: pl.constexpr,
-):
-    quant = pl.create_tensor([T_PAD, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
-    scales_b = pl.create_tensor([1, T_PAD * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
-    partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    with pl.spmd(32, name_hint="both_output_projections", sync_start=True, allow_early_resolve=True):
-        both_outputs(payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, quant, scales_b, partial)
-    mesh_post(
-        partial,
-        residual,
-        post_mix,
-        residual_mix,
-        output,
-        mesh_window,
-        mesh_signal,
-        rank,
-        epoch,
-        rows,
-        pre_mix,
-        collapsed,
-        sq_partials,
-        active_only,
-        collapse=active_only,
-    )
-    return output, scales_b

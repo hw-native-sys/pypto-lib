@@ -122,8 +122,8 @@ def repeat_step(code, signal, fid, mail_index):
 
 
 # Run the exchange and FFN of an indexing layer in the same launch as
-# the following reuse layers. Keep each DSpark hidden snapshot in PyPTO,
-# and start the next full layer only after its actual producer has retired.
+# the following reuse layers. Layers 36..39 retain the three intermediate
+# DSpark snapshots in the same launch, before the next HC update.
 CHAINS = (
     (0, 0),
     (1, 1),
@@ -134,15 +134,12 @@ CHAINS = (
     (24, 27),
     (28, 31),
     (32, 35),
-    (36, 36),
-    (37, 37),
-    (38, 38),
-    (39, 39),
+    (36, 39),
     (40, 40),
     (41, 41),
     (42, 42),
 )
-TAILS = {a for a, _ in CHAINS if a not in (37, 38, 39)}
+TAILS = {a for a, _ in CHAINS}
 
 OPERATIONS = (
     "up_hc",
@@ -192,6 +189,35 @@ def _check_layer(layer, first, series):
             raise ValueError(f"unexpected scalars in layer {layer}, operation {op}")
 
 
+# The preceding exchange produces the next layer's normalized input.
+# Layer 14 runs the Engram lookup first, so it retains the standalone path.
+INDEX_LAYERS = {2, 8, 20, 24, 28, 32, 36}
+
+
+def _index_prologue(step, ends, layer):
+    """Use spare descriptor slots before the indexed layer's first TP."""
+    producer = step[ends[layer - 1]]
+    section = step[ends[layer - 1] + 1 : ends[layer] - 10]
+    tasks = [t for t in section if t["name"] != "-"]
+    start = next(i for i, t in enumerate(tasks) if t["name"] == "up_hc")
+    group = tasks[start : start + 4] + tasks[-2:]
+    names = tuple(canonical(t["name"].split("+")[0]) for t in group)
+    expected = ("up_hc", "latent_kv", "index_seed", "norm_rope_publish", "hc_four", "mhc_sinkhorn")
+    if names != expected or group[0]["scalars"] != [8, 1] or group[3]["scalars"] != [8]:
+        raise ValueError(f"unsupported index prologue at layer {layer}")
+    if (
+        group[0]["tensors"][:2] != producer["tensors"][7:9]
+        or group[-2]["tensors"][0] != producer["tensors"][6]
+    ):
+        raise ValueError(f"index producer changed at layer {layer}")
+    slots = (0, 1, 2, 4, 6, 7)
+    for op, task in zip(slots, group, strict=True):
+        layout = (12, 0) if op == 2 else (TENSOR_COUNTS[op], NSCALARS[op])
+        if (len(task["tensors"]), len(task["scalars"])) != layout:
+            raise ValueError(f"invalid arguments for {task['name']} at layer {layer}")
+    return group[3]["t"], zip(slots, group, strict=True)
+
+
 def contract(graph):
     """Return the retained view indices and external incoming edges."""
     n = next(t["t"] + 1 for t in graph if t["name"] == "step_gate")
@@ -226,6 +252,17 @@ def contract(graph):
             if layer in (37, 38, 39):
                 if len(whole) != OPS + 1 or canonical(whole[0]["name"]) != "capture_dspark_target_hidden":
                     raise ValueError(f"missing DSpark capture before layer {layer}")
+                capture = whole[0]
+                prior = step[all_ends[layer - 1]]
+                if (
+                    capture["scalars"] != [8, (layer - 37) * 5120]
+                    or capture["tensors"][0] != prior["tensors"][6]
+                ):
+                    raise ValueError(f"unexpected DSpark capture layout at layer {layer}")
+                # Negative indices add the hidden buffer to the previous
+                # layer's HC record for relocation during binding.
+                keep[capture["t"]] = -layer
+                selected.append(capture["t"])
             elif not first and len(whole) != OPS:
                 raise ValueError(f"unexpected prologue for reuse layer {layer}")
             _check_layer(layer, first, series)
@@ -236,10 +273,23 @@ def contract(graph):
                 keep[loc] = layer * OPS + op + 1
                 finish[loc] = (layer - a) * 16
                 selected.append(loc)
-        finish[selected[-1]] += b - a + 1
-        boundaries[selected[-1]] = selected
+        anchor = selected[-1]
+        if b + 1 in INDEX_LAYERS:
+            # The KV publish call follows all input allocations. The
+            # two HC records are bound later during graph construction,
+            # before any descriptor is copied to the device.
+            anchor, front = _index_prologue(step, all_ends, b + 1)
+            for op, task in front:
+                loc = task["t"]
+                if keep[loc]:
+                    raise ValueError(f"overlapping index prologue at layer {b + 1}")
+                keep[loc] = (b + 1) * OPS + op + 1
+                selected.append(loc)
+                finish[loc] = (b - a) * 16
+        finish[anchor] += b - a + 1
+        boundaries[anchor] = selected
         for i in selected:
-            contraction[i] = selected[-1]
+            contraction[i] = anchor
     fans = [[] for _ in range(n)]
     for i, selected in boundaries.items():
         external = {contraction.get(d, d) for j in selected for d in step[j]["deps"] if d not in selected}

@@ -36,8 +36,12 @@
 namespace host {
 inline unsigned element_width(int op, int arg) {
     switch (op) {
-    case 0:
     case 2:
+        // The indexed front also supplies the FP8 weight and E8M0 scale.
+        if (arg == 3 || arg == 4)
+            return 1;
+        [[fallthrough]];
+    case 0:
     case 9:
         if (arg == 2)
             return 2;
@@ -228,7 +232,8 @@ struct Bound {
                 throw std::runtime_error("missing layer descriptors");
             for (int i = 0; i < frame_layers * Ops; ++i) {
                 auto *entry = frames.data() + Header + seq * LayerWords * frame_layers + i * Slots;
-                const bool missing = starts_at_exchange(i / Ops) && i % Ops < 8;
+                const bool missing = starts_at_exchange(i / Ops) && i % Ops < 8 &&
+                                     !index_prologue(i / Ops, i % Ops);
                 if (missing) {
                     if (entry[47] || entry[44])
                         throw std::runtime_error("unexpected layer prologue");

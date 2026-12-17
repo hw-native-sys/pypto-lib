@@ -150,7 +150,12 @@ __aicore__ inline void probabilities(__ubuf__ float *logits, __ubuf__ int32_t *i
     }
 }
 __aicore__ inline void complete(__ubuf__ float *values, __ubuf__ float *state, __ubuf__ uint32_t *cosine,
-                                __ubuf__ uint32_t *sine, row dst, __ubuf__ uint16_t *scales) {
+                                __ubuf__ uint32_t *sine, row dst, __ubuf__ uint16_t *scales
+#ifdef SWA_STAGE
+                                ,
+                                __ubuf__ float *bias
+#endif
+) {
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
         vector_s32 row_ids, packed_rows;
@@ -167,13 +172,33 @@ __aicore__ inline void complete(__ubuf__ float *values, __ubuf__ float *state, _
         vgather2((vector_u32 &)sn, sine, idx, p);
         for (uint16_t h = 0; h < 4; ++h) {
             vector_f32 c1, c2, inv;
+#ifdef SWA_STAGE
+            // A target SWA query has one 128-key block. Do not apply
+            // the draft's correction, denominator clamp or VEXPDIF.
+            vector_f32 peak, den, s, cap, m;
+            vlds(peak, state, h, BRC_B32);
+            vlds(den, state, h + 64, BRC_B32);
+            vlds(s, bias, h, BRC_B32);
+            vmax(cap, peak, s, p, MODE_ZEROING);
+            vsub(m, peak, cap, p, MODE_ZEROING);
+            vsub(s, s, cap, p, MODE_ZEROING);
+            vexp(m, m, p, MODE_ZEROING);
+            vexp(s, s, p, MODE_ZEROING);
+            vmul(den, den, m, p, MODE_ZEROING);
+            vadd(den, den, s, p, MODE_ZEROING);
+            vdiv(inv, m, den, p, MODE_ZEROING);
+#else
             vlds(inv, state, h, BRC_B32);
             vlds(c1, state, 64 + h, BRC_B32);
             vlds(c2, state, 128 + h, BRC_B32);
+#endif
             for (uint16_t j = 0; j < 8; ++j) {
                 int off = h * 512 + j * 64;
                 vector_f32 a, b, c, u, y;
                 vlds(a, values, off, NORM);
+#ifdef SWA_STAGE
+                vmul(y, a, inv, p, MODE_ZEROING);
+#else
                 vlds(b, values, 2048 + off, NORM);
                 vlds(c, values, 4096 + off, NORM);
                 vmul(u, a, c1, p, MODE_ZEROING);
@@ -181,6 +206,7 @@ __aicore__ inline void complete(__ubuf__ float *values, __ubuf__ float *state, _
                 vmul(u, y, c2, p, MODE_ZEROING);
                 vadd(y, u, c, p, MODE_ZEROING);
                 vmul(y, y, inv, p, MODE_ZEROING);
+#endif
                 vector_bf16 z;
                 vcvt(z, y, p, ROUND_R, RS_DISABLE, PART_EVEN);
                 vcvt(y, z, p, PART_EVEN);
@@ -201,6 +227,7 @@ __aicore__ inline void complete(__ubuf__ float *values, __ubuf__ float *state, _
         vsts((vector_u16 &)packed_rows, scales, 0, PK_B32, pset_b32(PAT_VL32));
     }
 }
+#ifndef SWA_STAGE
 __aicore__ inline void attend(args_t a, int token, int lane) {
     set_intra_block(PIPE_S, 0);
     to_ub(Ids, (bytes)(arg<int32_t>(a, 2) + token * 192), 768);
@@ -225,8 +252,10 @@ __aicore__ inline void attend(args_t a, int token, int lane) {
     to_gm(arg(a, 12) + (2 * token + lane) * 64, Scale, 1, 64, 64);
 }
 #endif
+#endif
 } // namespace fast::spark
 
+#ifndef SWA_STAGE
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     using namespace fast;
     const int tile = get_block_idx(args);
@@ -271,3 +300,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     pipe_barrier(PIPE_ALL);
     set_ctrl(ctrl);
 }
+#endif

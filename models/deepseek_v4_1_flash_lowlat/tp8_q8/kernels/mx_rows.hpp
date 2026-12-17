@@ -37,14 +37,6 @@ __aicore__ inline void run(__ubuf__ bfloat16_t *x, __ubuf__ bfloat16_t *u, __ubu
         vlds(weight, w, 0, UNPK_B16);
         vcvt(gain, weight, all, PART_EVEN);
 #endif
-#ifdef MX_ROPE
-        vector_u32 flip, idx, pair;
-        vbr(flip, 1U);
-        vxor(idx, (vector_u32 &)row_ids, flip, all, MODE_ZEROING);
-        vshrs(pair, (vector_u32 &)row_ids, (uint16_t)1, all, MODE_ZEROING);
-        MaskReg real;
-        vcmp_lt(real, (vector_u32 &)row_ids, idx, all);
-#endif
 #ifdef MX_SHARED
         vector_f32 one, blank;
         vbr(one, 1.f);
@@ -69,21 +61,6 @@ __aicore__ inline void run(__ubuf__ bfloat16_t *x, __ubuf__ bfloat16_t *u, __ubu
             vcvt(b, xrow, all, ROUND_R, RS_DISABLE, PART_EVEN);
             vsts(b, latent, t * 64, PK_B32, all);
             vcvt(xrow, b, all, PART_EVEN);
-#endif
-#ifdef MX_ROPE
-            if constexpr (Tail) {
-                vector_f32 cs, sn, other, prod, a, re, im;
-                vgather2((vector_u32 &)cs, (__ubuf__ uint32_t *)u + t * 32, pair, all);
-                vgather2((vector_u32 &)sn, (__ubuf__ uint32_t *)ss + t * 32, pair, all);
-                vselr((vector_u32 &)other, (vector_u32 &)xrow, idx);
-                vmul(prod, xrow, cs, all, MODE_ZEROING);
-                vmul(a, other, sn, all, MODE_ZEROING);
-                vadd(re, prod, a, all, MODE_ZEROING);
-                vsub(im, prod, a, all, MODE_ZEROING);
-                vsel(xrow, re, im, real);
-                vcvt(b, xrow, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vcvt(xrow, b, all, PART_EVEN);
-            }
 #endif
 #ifdef MX_SHARED
             vector_f32 up, z;
@@ -117,9 +94,6 @@ template <bool Tail> __aicore__ inline void compute(args_t args, int col) {
     constexpr int NP = 4, D = 1280;
     int n = (int)args[6];
 #endif
-#elif defined(MX_ROPE)
-    constexpr int NP = 3, D = 4096;
-    int n = (int)args[5];
 #elif defined(MX_SHARED)
     constexpr int NP = 2, D = 320;
     int n = 8;
@@ -134,12 +108,6 @@ template <bool Tail> __aicore__ inline void compute(args_t args, int col) {
 #ifdef MX_QNORM
     to_ub(Stat, (bytes)arg<float>(args, 1), 20 * 16 * 4);
     to_ub(W, (bytes)(arg<bfloat16_t>(args, 2) + col * 64), 128);
-#endif
-#ifdef MX_ROPE
-    if constexpr (Tail) {
-        to_ub(Other, (bytes)arg<float>(args, 1), n * 128);
-        to_ub(Stat, (bytes)arg<float>(args, 2), n * 128);
-    }
 #endif
 #ifdef MX_SHARED
     rows(Other, arg<bfloat16_t>(args, 1), col, D, n);
@@ -165,11 +133,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     int i = get_block_idx(args);
 #if defined(MX_QNORM)
     mx::compute<false>(args, i);
-#elif defined(MX_ROPE)
-    if (i % 8 == 7)
-        mx::compute<true>(args, i);
-    else
-        mx::compute<false>(args, i);
 #elif defined(MX_SHARED)
     if (i == 4)
         mx::compute<true>(args, i);

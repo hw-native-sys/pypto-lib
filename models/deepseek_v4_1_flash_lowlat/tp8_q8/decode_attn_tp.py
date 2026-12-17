@@ -63,10 +63,9 @@ from ..decode_indexer import (
 )
 from ..hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_sinkhorn
 from ..lightning_indexer import prepare_score_metadata
-from ..sparse_attention import gather_sparse_attention
 from .comm_mesh import hc_linear, mesh_post
 from .compressor import c1a_compressor_publish, c1a_index, c2a_compressor_publish, decode_c2a_indexer
-from .o_proj_tp import attn_output, indexed_output, o_proj_hc_post
+from .o_proj_tp import attn_output, indexed_output, swa_out
 from .qkv_proj_rope import attention_norm_quant, project_combined, seed_project, window_publish
 
 
@@ -154,35 +153,39 @@ def decode_swa(
         window_cache,
         num_tokens,
     )
-    attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    gather_sparse_attention(
-        q,
-        window_indices,
-        window_cache,
-        window_indices,
-        window_cache,
-        attn_sink,
-        attn_out,
-        num_tokens,
-        compressed_keys=0,
-    )
+    payload = pl.create_tensor([16, 4096], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([1, 2048], dtype=pl.FP8E8M0)
+    latent_o = pl.create_tensor([16, 1024], dtype=pl.FP8E4M3FN)
+    latent_s = pl.create_tensor([1, 512], dtype=pl.FP8E8M0)
+    partial_out = pl.create_tensor([16, 5120], dtype=pl.BF16)
+    with pl.spmd(32, name_hint="swa_output", sync_start=True, allow_early_resolve=True):
+        swa_out(
+            q,
+            window_cache,
+            window_indices,
+            attn_sink,
+            rope_cos,
+            rope_sin,
+            wo_a,
+            wo_a_scale,
+            wo_b,
+            wo_b_scale,
+            payload,
+            scales,
+            latent_o,
+            latent_s,
+            partial_out,
+        )
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post(
-        attn_out,
-        wo_a,
-        wo_a_scale,
-        wo_b,
-        wo_b_scale,
-        rope_cos,
-        rope_sin,
+    mesh_post(
+        partial_out,
         x_hc,
         post_mix,
         residual_mix,
         attention_hidden,
-        num_tokens,
         mesh_window,
         mesh_signal,
         rank,
@@ -192,6 +195,7 @@ def decode_swa(
         moe_collapsed,
         moe_sq,
         active_only=True,
+        collapse=True,
     )
     return attention_hidden, attention_pre_mix
 

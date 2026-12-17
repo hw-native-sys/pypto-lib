@@ -10,8 +10,10 @@
 // the later attention projection. Issue the 32 index head panels during
 // that reduction. The four live rows on each sibling stay in registers
 // from the FP32 result through the rotary transform and FP4 packing.
+#ifndef STACK_INDEX_BRIDGE
 #define QUERY_CHAIN
 #include "mx_query.hpp"
+#endif
 namespace fast::index_seed {
 constexpr int K = 1280, N = 128, Heads = 32, Step = 256;
 constexpr int Result = 0, Cos = 16384, Sin = 17408, Data = 18432, Scale = 18944;
@@ -151,6 +153,16 @@ __aicore__ inline void serve(args_t a, int head, int lane) {
     if (head < 20)
         normalize(a, head, lane);
     ffts_cross_core_sync(PIPE_MTE3, (14u << 8) | 1u);
+#ifdef STACK_INDEX_BRIDGE
+    // Only the twenty Q_A shards produce index activations. Carry out
+    // the window publication and the 4x4 HC mix on the spare workers.
+    // The FIX store for this block cannot start before release 4.
+    const int worker = 2 * head + lane;
+    if (worker >= 40 && worker < 48)
+        live_kv::run(a + 2 * FrameSlots, worker - 40);
+    if (worker == 48)
+        live_hc::run(a + 5 * FrameSlots);
+#endif
     wait_flag_dev(PIPE_S, 14);
     set_intra_block(PIPE_S, 4);
     order<PIPE_MTE2, PIPE_V>();
@@ -164,6 +176,7 @@ __aicore__ inline void serve(args_t a, int head, int lane) {
 }
 #endif
 } // namespace fast::index_seed
+#ifndef STACK_INDEX_BRIDGE
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *a) {
     const int head = get_block_idx(a);
     const auto old = get_ctrl();
@@ -177,3 +190,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *a) {
     pipe_barrier(PIPE_ALL);
     set_ctrl(old);
 }
+#endif

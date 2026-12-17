@@ -58,7 +58,6 @@ from ..decode_metadata import (
     commit_drafts,
     decode_publish,
     prepare_rejection_proposals,
-    store_proposal_probs,
 )
 from ..decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
 from ..dspark_drafter import MAIN_IN
@@ -93,7 +92,7 @@ from .comm_mesh import clear_mesh_signals
 from .decode_metadata import decode_accept, decode_prepare
 from .dspark_drafter import dspark_drafter
 from .engram import COLUMNS, MAP, N0, N1, fetch_ngrams
-from .lm_head import greedy_propose, local_lm, verify_rows
+from .lm_head import draft_head, select_for_head, target_head
 from .target_layers import decode_fwd
 
 
@@ -450,11 +449,20 @@ def decode_fwd_rank(
     hc_head_norm(
         sample_hidden, sample_pre_mix, final_norm_weight, sample_normalized, TARGET_ROWS, worker_limit=64
     )
-    sample_local = pl.create_tensor([PADDED_ROWS, VOCAB_PER_TP], dtype=pl.BF16)
-    local_lm(sample_normalized, lm_head_weight, sample_row_indices, sample_local)
+    sample_rows = select_for_head(sample_normalized, sample_row_indices)
     proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
     prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
-    verify_rows(sample_local, proposals, local_position_ids, sampling_logits_window, target_sampled_ids, rank)
+    with pl.spmd(32, name_hint="verify_vocab", sync_start=True):
+        target_head(
+            sample_rows,
+            lm_head_weight,
+            proposals,
+            local_position_ids,
+            sampling_logits_window,
+            target_sampled_ids,
+            rank,
+            pl.cast(TP_SIZE, pl.INT32),
+        )
     markov_row_indices = pl.create_tensor([LOGIT_ROWS], dtype=pl.INT32)
     target_hidden = decode_accept(
         slot_ids,
@@ -554,24 +562,26 @@ def decode_fwd_rank(
         markov_rows,
         worker_limit=64,
     )
-    markov_local = pl.create_tensor([LOGIT_ROWS, VOCAB_PER_TP], dtype=pl.BF16)
-    local_lm(markov_normalized, markov_lm_head_weight, markov_row_indices, markov_local)
-    proposal_probs = pl.create_tensor([markov_batch, DSPARK_QUERY_WIDTH * VOCAB], dtype=pl.FP32)
-    greedy_propose(
-        markov_local,
-        draft_head_hidden,
-        anchor_ids,
-        markov_markov_w1,
-        markov_markov_w2,
-        markov_confidence_weight,
-        first_query_positions,
-        markov_logits_window,
-        rank,
-        draft_ids,
-        confidences,
-        proposal_probs,
-    )
-    store_proposal_probs(slot_ids, generations, state_meta, proposal_probs)
+    selected_rows = select_for_head(markov_normalized, markov_row_indices)
+    with pl.spmd(32, name_hint="propose_vocab", sync_start=True):
+        draft_head(
+            markov_lm_head_weight,
+            draft_head_hidden,
+            markov_confidence_weight,
+            slot_ids,
+            generations,
+            selected_rows,
+            anchor_ids,
+            markov_markov_w1,
+            markov_markov_w2,
+            first_query_positions,
+            markov_logits_window,
+            state_meta,
+            draft_ids,
+            confidences,
+            rank,
+            pl.cast(TP_SIZE, pl.INT32),
+        )
     commit_drafts(
         slot_ids,
         generations,
@@ -1007,9 +1017,8 @@ def build_tensor_specs():
     """Describe the compiled ABI without allocating a checkpoint or KV tensors."""
     import inspect
 
-    from pypto.ir.param_info import block_nz_shape
-
     from golden import TensorSpec
+    from pypto.ir.param_info import block_nz_shape
 
     # The prefilled cursor can advance past the original 128K prompt.
     # Use the target and draft rope/cache capacities of the TP8 handoff.

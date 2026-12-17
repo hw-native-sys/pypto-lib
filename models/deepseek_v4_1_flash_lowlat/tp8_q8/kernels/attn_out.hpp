@@ -11,7 +11,6 @@
 // 0..4 Q and two key sources/indices, 5..7 sink and rotation, 8..11 O
 // weights, 12..13 prefix state, 14..17 two MX pairs, 18 TP partial.
 
-#define OUTPUT_COMPONENTS
 // Continue the original FP32 numerator and denominator in 128-key order.
 // Each vector pipeline owns a fixed 64 channels across all eight tokens.
 #define MX_UPWARD
@@ -428,6 +427,11 @@ constexpr int N = 128, D = 512, H = 8;
 constexpr int Bank = 2 * N * D, Q = 336 * 1024, W = Q + 16 * D * 2;
 constexpr int BankStride = 384 * 1024;
 static_assert(W + 5 * 4096 <= BankStride && BankStride + Bank <= 512 * 1024);
+#elif defined(AO_OVERLAP_B)
+// The fused prefix algorithm uses only banks 0 and 1. Reserve the
+// remaining 172 KiB at the top of L1 for the WO_B panel and its scales.
+constexpr int Bank = 2 * N * D, Q = 2 * Bank, W = Q + 16 * D * 2;
+static_assert(W + 5 * 4096 <= 340 * 1024);
 #else
 constexpr int Bank = 2 * N * D, Q = 3 * Bank, W = Q + 16 * D * 2;
 #endif
@@ -461,6 +465,22 @@ template <int T, bool First = false> __aicore__ inline void qk() {
     else
         recv2<PIPE_MTE1>(0);
 #endif
+#ifdef AO_QK_PAIR
+    // A single 32 KiB transfer fills one L0B bank. Retain both
+    // consecutive K=64 MADs and their original FP32 accumulator.
+    for (int pair = 0; pair < 4; ++pair) {
+        int p = pair & 1;
+        auto b = (__cb__ bfloat16_t *)(uint64_t)(p * 32768);
+        if (!First || pair >= 2)
+            take<PIPE_M, PIPE_MTE1>(p);
+        load_cbuf_to_cb((__cb__ uint16_t *)b, (__cbuf__ uint16_t *)(uint64_t)k, 0, pair * 8, 8, 8, 8, 8,
+                        false);
+        order<PIPE_MTE1, PIPE_M>(p);
+        mad(c, a + pair * 16 * 128, b, 16, 64, N, 0, false, false, !pair);
+        mad(c, a + (pair * 2 + 1) * 16 * 64, b + 64 * N, 16, 64, N, 0, false, false, false);
+        signal<PIPE_M, PIPE_MTE1>(p);
+    }
+#else
     for (int i = 0; i < 8; ++i) {
         int p = i & 1;
 #ifdef AO_PV128
@@ -476,6 +496,7 @@ template <int T, bool First = false> __aicore__ inline void qk() {
         mad(c, a + i * 16 * 64, b, 16, 64, N, 0, false, false, i == 0);
         signal<PIPE_M, PIPE_MTE1>(p);
     }
+#endif
     order<PIPE_M, PIPE_FIX>();
     give_result<N, 8>(Score + T * 2048, T * 8192);
     send2<PIPE_FIX>(1 + T);
@@ -722,6 +743,9 @@ template <bool Window> __aicore__ inline void cube_job(args_t args, int token, i
     auto packet = (bytes)(arg<uint16_t>(args, 2) + (token * 4 + k - 1) * 65536);
     read_packet<1>(packet);
 #endif
+#ifdef AO_OVERLAP_B
+    dense::cache_b(arg(args, 10), arg(args, 11), token * 4 + k - 1);
+#endif
 #ifdef STACK_CACHED_KEYS
     // Start the causal prefix first. The vector sibling can compute
     // its row maxima/exponentials while the other QK is in flight.
@@ -763,6 +787,7 @@ template <int Address> __aicore__ inline void read_window(bytes pool, index_list
     } else
         attn::collect<64, Line>(pool, ids, Address);
 }
+#ifdef STACK_WINDOW_AHEAD
 // The fourth Q_B tile has a unique sliding-window consumer. Its two
 // vector siblings can prepare that window while Q_B uses the cube. Keep
 // every byte away from the pending Q_B FIX output and the rotary buffers.
@@ -779,6 +804,7 @@ __aicore__ inline void window_ahead(args_t args, int token, int lane) {
     pipe_barrier(PIPE_ALL);
     set_ctrl(saved);
 }
+#endif
 #endif
 __aicore__ inline void tile_max(__ubuf__ float *score, __ubuf__ int32_t *ids, __ubuf__ float *dst) {
     __VEC_SCOPE__ {
@@ -842,7 +868,11 @@ __aicore__ inline void lane_job(args_t args, int token, int k, int lane) {
 #else
         auto wi = arg<int32_t>(args, 3) + token * 128;
         to_ub(Ids, (bytes)wi, 512);
+#ifdef WINDOW_PAGES
+        read_window<Raw>(arg(args, 1), wi + lane * 64);
+#else
         attn::collect<64, 544>(arg(args, 1), wi + lane * 64, Raw);
+#endif
         order<PIPE_MTE2, PIPE_V>();
         attn::decode<false, 64>((row)0, (__ubuf__ uint16_t *)Temp, (__ubuf__ int32_t *)Ids + 64 * lane);
         order<PIPE_V, PIPE_MTE3>();
@@ -895,12 +925,19 @@ __aicore__ inline void begin(args_t args, int tile) {
         to_l1(Sw, arg(args, 9) + tile * (K * N / 32), K * N / 32);
         to_l1(Weight, arg(args, 8) + tile * K * N, K * N, 6);
     }
+#ifndef AO_OVERLAP_B
     dense::cache_b(arg(args, 10), arg(args, 11), tile);
+#endif
 }
 __aicore__ inline void first(args_t args) {
     SetLoop3Para();
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
-#if defined(SPARK_STAGE)
+#ifdef SWA_STAGE
+    copy_gm_to_cbuf_multi_nd2nz((block)X, arg(args, 10), 0, K, 0, 8, K, 0, false);
+    set_mte2_nz_para((uint64_t(K / 64) << 32) | (1ULL << 16) | 1);
+    copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)Sx, (__gm__ uint16_t *)arg(args, 11), 0, K / 32, 0,
+                                K / 64, 8, 0, false);
+#elif defined(SPARK_STAGE)
     copy_gm_to_cbuf_multi_nd2nz((block)X, arg(args, 11), 0, K, 0, 7, K, 0, false);
     set_mte2_nz_para((uint64_t(K / 64) << 32) | (1ULL << 16) | 1);
     copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)Sx, (__gm__ uint16_t *)arg(args, 12), 0, K / 32, 0,
@@ -918,10 +955,18 @@ __aicore__ inline void first(args_t args) {
     order<PIPE_MTE2, PIPE_MTE1>();
     for (int i = 0; i < K / Step; i++) {
         int p = i & 1;
+#ifdef AO_QK_PAIR
+        int a = i * Step * 16, b = p * Step * N;
+        if (!(i % 4))
+            a_packets<Step, 4>(a, X + i * Step * 16, Sx + i * Step / 2);
+        if (i >= 2)
+            take<PIPE_M, PIPE_MTE1>(p);
+#else
         int a = p * Step * 16, b = p * Step * N;
         if (i >= 2)
             take<PIPE_M, PIPE_MTE1>(p);
         a_panel<Step>(a, X + i * Step * 16, Sx + i * Step / 2);
+#endif
         load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)Weight, i * (Step / 16), 0,
                         Step / 16, N / 32, K / 16, N / 16, true);
         load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)Sw, 0, i * (Step / 64), N / 16, Step / 64, K / 64,
