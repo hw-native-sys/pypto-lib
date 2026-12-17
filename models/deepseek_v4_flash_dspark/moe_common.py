@@ -100,7 +100,9 @@ def _golden_moe_single(tensors):
     from expert_routed import golden_expert_routed
 
     x_next_out = torch.zeros(N_RANKS, T, HC_MULT, D, dtype=torch.float32)
-    num_tokens = max(0, min(T, int(tensors.get("num_tokens", T))))
+    # Decode uses one count, prefill can have a different live prefix on each CP rank.
+    counts = torch.as_tensor(tensors.get("num_tokens", T)).reshape(-1).expand(N_RANKS).clamp(0, T).tolist()
+    output_counts = torch.as_tensor(tensors.get("output_tokens", -1)).reshape(-1).expand(N_RANKS).tolist()
 
     # Stages 1-2: hc_pre + gate per rank. Rank-independent, so compute once and
     # reuse for both the dispatch replay and each rank's local stages.
@@ -133,7 +135,7 @@ def _golden_moe_single(tensors):
             "gate_w":       tensors["gate_w"][src],
             "gate_bias":    tensors["gate_bias"][src],
             "layer_id":     tensors["layer_id"],
-            "num_tokens":   tensors["num_tokens"],
+            "num_tokens":   counts[src],
             "tid2eid":      tensors["tid2eid"][src],
             "input_ids":    tensors["input_ids"][src],
             "x_norm_i8":    src_x_norm_i8,
@@ -143,6 +145,8 @@ def _golden_moe_single(tensors):
         })
         all_post.append(src_post)
         all_comb.append(src_comb)
+        if "route_indices" in tensors:
+            tensors["route_indices"][src].copy_(src_indices)
         all_indices.append(src_indices)
         all_x_i8.append(src_x_norm_i8)
         all_scale.append(src_x_norm_scale)
@@ -166,7 +170,7 @@ def _golden_moe_single(tensors):
     all_physical = []
     for src in range(N_RANKS):
         physical = torch.zeros(T, TOPK, dtype=torch.int32)
-        for t in range(num_tokens):
+        for t in range(counts[src]):
             for k in range(TOPK):
                 physical[t, k] = physical_route(src, t, k, int(all_indices[src][t, k].item()))
         all_physical.append(physical)
@@ -174,7 +178,7 @@ def _golden_moe_single(tensors):
     # Route counts per (src, dst, physical slot); drives the per-source lane cumsum.
     send_counts = torch.zeros(N_RANKS, N_RANKS, N_LOCAL, dtype=torch.int32)
     for src in range(N_RANKS):
-        for t in range(num_tokens):
+        for t in range(counts[src]):
             for k in range(TOPK):
                 slot = int(all_physical[src][t, k].item())
                 send_counts[src, slot // N_LOCAL, slot % N_LOCAL] += 1
@@ -204,7 +208,7 @@ def _golden_moe_single(tensors):
             d_recv_count[e, 0] = int(d_running[e].item())
         for src in range(N_RANKS):
             cursor = torch.zeros(N_LOCAL, dtype=torch.int32)
-            for t in range(num_tokens):
+            for t in range(counts[src]):
                 for k in range(TOPK):
                     slot = int(all_physical[src][t, k].item())
                     if slot // N_LOCAL != dst:
@@ -242,7 +246,7 @@ def _golden_moe_single(tensors):
         golden_expert_shared({
             "x_local_i8":       x_norm_i8,
             "x_local_scale_dq": x_norm_scale,
-            "num_tokens":       tensors["num_tokens"],
+            "num_tokens":       counts[r],
             "shared_w1":        tensors["shared_w1"][r],
             "shared_w1_scale":  tensors["shared_w1_scale"][r],
             "shared_w3":        tensors["shared_w3"][r],
@@ -256,7 +260,7 @@ def _golden_moe_single(tensors):
         # rank, find the (loc_e, slot) on rank dst where the SwiGLU result
         # landed, then accumulate by r_route = t*TOPK+k.
         my_routes = []
-        for t in range(num_tokens):
+        for t in range(counts[r]):
             for k in range(TOPK):
                 slot = int(all_physical[r][t, k].item())
                 dst = slot // N_LOCAL
@@ -278,7 +282,7 @@ def _golden_moe_single(tensors):
         # Stage 7: reduce + sh + hc_post
         acc = sh.float().clone()
         for k in range(TOPK):
-            for t in range(num_tokens):
+            for t in range(counts[r]):
                 acc[t, :] += routed_y_buf_r[t * TOPK + k, :].float()
         ffn_out = acc.to(torch.bfloat16)
         if "ffn_out" in tensors:
@@ -290,7 +294,7 @@ def _golden_moe_single(tensors):
             "post":     post_t,
             "comb":     comb_t,
             "y":        x_next_r,
-            "num_tokens": tensors.get("output_tokens", -1),
+            "num_tokens": output_counts[r],
         })
         x_next_out[r] = x_next_r
 
