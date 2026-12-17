@@ -53,8 +53,9 @@ HBG_HEAP_BYTES = 384 * 1024 * 1024
 
 
 class KernelDecode:
-    def __init__(self, runtime, weights, caches, device, model_config):
+    def __init__(self, runtime, weights, caches, device, model_config, *, eager_timing=False):
         self.device = device
+        self.eager_timing = eager_timing
         configure_layer_graph(runtime == "hbg")
         self.page_count = caches[0].shape[1]
         self.closed = False
@@ -87,7 +88,9 @@ class KernelDecode:
         table = self.stage(input_ids, metadata)
         if policy is not None:
             policy.stage_complete()
-        self.check_kv(table)
+        # Reading device metadata back to the host serializes adjacent submissions.
+        if not self.eager_timing:
+            self.check_kv(table)
         return self.submit()
 
     def warm_capture(self):
@@ -186,6 +189,7 @@ class KernelModel(Qwen3ForCausalLM):
             self.kernel_caches,
             device,
             self.vllm_config.model_config.hf_config,
+            eager_timing=config.get("eager_timing", False),
         )
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
@@ -392,6 +396,7 @@ class KernelWorker(NPUWorker):
             "steps": model.kernel_steps,
             "native_prefills": self.model_runner.native_prefills,
             "failed": self.kernel_failed,
+            "eager_timing": backend.eager_timing,
             "audited_steps": backend.audited_steps,
             "audited_address_ranges": backend.audited_address_ranges,
             "device_id": self.device.index,
