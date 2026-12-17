@@ -46,14 +46,18 @@ def build_kernel(heads: int = H, *, inline: bool = False):
         g.bind_dynamic(0, T_DYN)
         g_sum.bind_dynamic(1, T_DYN)
         t_dim = pl.tensor.dim(g, 0)
-        for c0 in pl.spmd(t_dim // DISPATCH_TOKENS, name_hint="chunk_cumsum"):
-            t0 = c0 * DISPATCH_TOKENS
+        groups = t_dim // DISPATCH_TOKENS
+        blocks = pl.min(groups, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        for blk in pl.spmd(blocks, name_hint="chunk_cumsum"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             tl = tril[:, :]                        # constant, held for the whole scope
-            for c in pl.unroll(GROUP_TILE):
-                s0 = t0 + c * CHUNK_TILE
-                # [heads, CHUNK_TILE] = (tril @ g_chunk)^T; the cube absorbs both transposes
-                g_chunk = pl.matmul(g[s0 : s0 + CHUNK_TILE, :], tl, a_trans=True, b_trans=True)
-                g_sum[:, s0 : s0 + CHUNK_TILE] = g_chunk
+            for group in pl.range(blk, groups, workers):
+                t0 = group * DISPATCH_TOKENS
+                for c in pl.unroll(GROUP_TILE):
+                    s0 = t0 + c * CHUNK_TILE
+                    # [heads, CHUNK_TILE] = (tril @ g_chunk)^T; the cube absorbs both transposes
+                    g_chunk = pl.matmul(g[s0 : s0 + CHUNK_TILE, :], tl, a_trans=True, b_trans=True)
+                    g_sum[:, s0 : s0 + CHUNK_TILE] = g_chunk
         return g_sum
 
     return _gdn_chunk_cumsum
