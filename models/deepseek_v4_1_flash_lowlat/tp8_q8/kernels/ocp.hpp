@@ -37,7 +37,12 @@ namespace fast {
     vadds(dst, dst, -8, mask, MODE_ZEROING);
 #endif
 #define QUANT_TWO_GROUPS(source, data_out, scale_out, index) QUANT_AND_MAP(source, data_out, index, index)
+// The HC path places the two maxima in elements zero and one.
+// Use one exponent calculation and repeat bytes 0,4,2,3 of the result.
+// Bytes two and three are zero because the first code fits in one byte.
 #define QUANT_AND_MAP(source, data_out, index, scale_slot)                                                   \
+    QUANT_GROUPS(source, data_out, index, scale_slot, false)
+#define QUANT_GROUPS(source, data_out, index, scale_slot, paired)                                            \
     {                                                                                                        \
         const auto p = pset_b32(PAT_ALL);                                                                    \
         auto left = pset_b32(PAT_VL32);                                                                      \
@@ -50,11 +55,24 @@ namespace fast {
         vabs(magnitude, source, p, MODE_ZEROING);                                                            \
         vcmax(ml, magnitude, left, MODE_ZEROING);                                                            \
         vcmax(mr, magnitude, right, MODE_ZEROING);                                                           \
-        MX_CODE(e0, ml, p)                                                                                   \
-        MX_CODE(e1, mr, p)                                                                                   \
-        vdup(elo, e0, p, POS_LOWEST, MODE_ZEROING);                                                          \
-        vdup(ehi, e1, p, POS_LOWEST, MODE_ZEROING);                                                          \
-        vsel(e, elo, ehi, left);                                                                             \
+        if constexpr (paired) {                                                                              \
+            vector_f32 peaks, unused;                                                                        \
+            vector_s32 codes;                                                                                \
+            vector_u32 which, bytesel;                                                                       \
+            vintlv(peaks, unused, ml, mr);                                                                   \
+            MX_CODE(codes, peaks, p)                                                                         \
+            vci((vector_s32 &)which, 0, INC_ORDER);                                                          \
+            vshrs(which, which, (uint16_t)5, p, MODE_ZEROING);                                               \
+            vselr((vector_u32 &)e, (vector_u32 &)codes, which);                                              \
+            vbr(bytesel, 0x03020400u);                                                                       \
+            vselr((vector_u8 &)packed, (vector_u8 &)codes, (vector_u8 &)bytesel);                            \
+        } else {                                                                                             \
+            MX_CODE(e0, ml, p)                                                                               \
+            MX_CODE(e1, mr, p)                                                                               \
+            vdup(elo, e0, p, POS_LOWEST, MODE_ZEROING);                                                      \
+            vdup(ehi, e1, p, POS_LOWEST, MODE_ZEROING);                                                      \
+            vsel(e, elo, ehi, left);                                                                         \
+        }                                                                                                    \
         vbr(bias, 254);                                                                                      \
         vsub(inv, bias, e, p, MODE_ZEROING);                                                                 \
         vshls(inv, inv, (uint16_t)23, p, MODE_ZEROING);                                                      \
@@ -63,9 +81,11 @@ namespace fast {
         vmaxs(v, v, -448.f, p, MODE_ZEROING);                                                                \
         vcvt(q, v, p, ROUND_R, RS_ENABLE, PART_P0);                                                          \
         vsts((vector_u8 &)q, (data_out), 64 * (index), PK4_B32, p);                                          \
-        vshls(e1, e1, (uint16_t)8, p, MODE_ZEROING);                                                         \
-        vor(packed, e0, e1, p, MODE_ZEROING);                                                                \
-        vdup(packed, packed, p, POS_LOWEST, MODE_ZEROING);                                                   \
+        if constexpr (!paired) {                                                                             \
+            vshls(e1, e1, (uint16_t)8, p, MODE_ZEROING);                                                     \
+            vor(packed, e0, e1, p, MODE_ZEROING);                                                            \
+            vdup(packed, packed, p, POS_LOWEST, MODE_ZEROING);                                               \
+        }                                                                                                    \
         vcmps_eq(select_row, row_ids, (int32_t)(scale_slot), p);                                             \
         vsel(packed_rows, packed, packed_rows, select_row);                                                  \
     }

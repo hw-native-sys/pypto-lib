@@ -14,8 +14,8 @@
 #define STACK_MESH_TRACE
 #define STACK_DETAIL_CLOCKS
 
-// Write WO_B and W2 to the local receive window. After publication, read
-// peer contributions in parallel and fold them in their original rank order.
+// The local draft WO_B publishes row notices. Target WO_B and W2
+// send labeled tiles to a peer for a rank-ordered reduction.
 #define PULL_LOCAL
 #define STACK_LOCAL_FOLD
 #define STACK_SHORT_RMS
@@ -40,6 +40,8 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define STACK_PUBLISH_HC
+#define STACK_HC_FOUR
 #define OWNER_OUTPUT
 #define OWNER_RAW_DATA
 #define OWNER_EPILOGUE
@@ -294,7 +296,14 @@ __aicore__ inline void mark(stamps base, int pos) {
 }
 
 template <int Tag> __aicore__ inline void barrier() {
+#ifdef __DAV_VEC__
+    // The folds retire on MTE3. All vectors request their FFTS
+    // generation on that pipe, including the lanes without a live row.
+    if constexpr (Tag != 1 && Tag != 2 && Tag != 5 && Tag != 6)
+        pipe_barrier(PIPE_ALL);
+#else
     pipe_barrier(PIPE_ALL);
+#endif
 #ifdef __DAV_CUBE__
     ffts_cross_core_sync(PIPE_FIX, (Tag << 8) | 1u);
 #else

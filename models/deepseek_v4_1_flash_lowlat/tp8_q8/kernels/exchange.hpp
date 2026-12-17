@@ -166,6 +166,40 @@ __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev,
                 vlds(b, prev, base + P, NORM);
                 vlds(c, prev, base + P * 2, NORM);
                 vlds(d, prev, base + P * 3, NORM);
+#ifdef STACK_HC_FOUR
+                // Four independent outputs from the same residual.
+                // Interleave the MACs, preserving each dependency chain
+                // as well as the final lane-ordered sums.
+                vector_f32 current[4];
+#pragma unroll
+                for (uint16_t lane = 0; lane < 4; ++lane) {
+                    vector_f32 p;
+                    vlds(p, co, lane, BRC_B32);
+                    vmul(current[lane], total, p, all, MODE_ZEROING);
+                }
+#pragma unroll
+                for (uint16_t lane = 0; lane < 4; ++lane)
+                    vmula(current[lane], a, m0[lane], all);
+#pragma unroll
+                for (uint16_t lane = 0; lane < 4; ++lane)
+                    vmula(current[lane], b, m1[lane], all);
+#pragma unroll
+                for (uint16_t lane = 0; lane < 4; ++lane)
+                    vmula(current[lane], c, m2[lane], all);
+#pragma unroll
+                for (uint16_t lane = 0; lane < 4; ++lane)
+                    vmula(current[lane], d, m3[lane], all);
+#pragma unroll
+                for (uint16_t lane = 0; lane < 4; ++lane) {
+                    vector_f32 m, s, vpre;
+                    vlds(vpre, co, 32 + lane, BRC_B32);
+                    vsts(current[lane], out, lane * P + base, NORM_B32, all);
+                    vmul(m, current[lane], vpre, all, MODE_ZEROING);
+                    vadd(combine, combine, m, all, MODE_ZEROING);
+                    vmul(s, current[lane], current[lane], all, MODE_ZEROING);
+                    vadd(hc2, hc2, s, all, MODE_ZEROING);
+                }
+#else
 #pragma unroll
                 for (uint16_t lane = 0; lane < 4; ++lane) {
                     vector_f32 x, m, s;
@@ -183,6 +217,7 @@ __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev,
                     vmul(s, x, x, all, MODE_ZEROING);
                     vadd(hc2, hc2, s, all, MODE_ZEROING);
                 }
+#endif
                 vector_bf16 lower;
                 vcvt(lower, combine, all, ROUND_R, RS_DISABLE, PART_EVEN);
                 vsts(lower, reduced, base, PK_B32, all);
@@ -266,7 +301,7 @@ __aicore__ inline void map_row(__ubuf__ bfloat16_t *x, __ubuf__ bfloat16_t *gamm
                 vcvt(before, value, all, ROUND_R, RS_DISABLE, PART_EVEN);
                 vsts(before, out, i * 64, PK_B32, all);
                 vcvt(value, before, all, PART_EVEN);
-                QUANT_AND_MAP(value, payload, i, i)
+                QUANT_GROUPS(value, payload, i, i, true)
             }
         }
         vsts((vector_u16 &)packed_rows, codes, 0, PK_B32, pset_b32(PAT_VL16));
@@ -299,7 +334,9 @@ template <bool Store> __aicore__ inline void normalize_row(args_t a, int worker,
         to_gm((bytes)(arg<float>(a, 6) + token), rms_inv, 1, 4, 4);
     if (worker == 1)
         to_gm((bytes)(arg<float>(a, 6) + rows), rms_inv + 64, 1, (16 - rows) * 4, (16 - rows) * 4);
-    pipe_barrier(PIPE_ALL);
+    // The Vector control register can be restored once quantization
+    // has finished. The FFTS handoff still waits for all GM writes.
+    order<PIPE_V, PIPE_S>(4);
     set_ctrl(ctrl);
 }
 #endif
@@ -642,7 +679,9 @@ __aicore__ inline void kernel(args_t args, bool primed = false) {
         copy_ubuf_to_gm_align_v2((bytes)(arg<float>(args, 8) + (token * 20 + strip) * 16), (row)stats, 0,
                                  blocks, 8, 0, 64, 64);
     }
+#ifndef STACK_PUBLISH_HC
     pipe_barrier(PIPE_ALL);
+#endif
 #ifdef STACK_MESH_TRACE
     if (probe) {
         order<PIPE_MTE3, PIPE_S>(7);
