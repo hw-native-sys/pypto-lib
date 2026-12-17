@@ -126,8 +126,12 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
     `amax`; the clamp commutes with it; and the rescale applies the same
     `recip(amax) * SCALE_MAX` to the same values.
 
-    **`col_groups` must divide `INTER // 128 = 136`, so that every INT8 store covers whole
-    128-element groups.** A partial group was observed to write wrong values into the leading
+    The default of 17 column groups is for `intermediate=17408`. For any other width, pass
+    `col_groups` explicitly. The width must be a multiple of 128, and `col_groups` must divide
+    `intermediate // 128` so each task stores whole 128-element groups. For example,
+    `intermediate=3584, col_groups=4` gives each task seven such groups (896 columns).
+
+    A partial group was observed to write wrong values into the leading
     half of the remainder, deterministically and with no compiler diagnostic, with the errors
     at or past the last whole group in its leading `(width % 128) / 2` columns; only the INT8
     cast and store were affected, an FP32 store of the same tile being exact at the same
@@ -140,8 +144,8 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
     sweep has never scored.
 
     `col_groups` also sets the per-task tile: the apply pass holds `[tok_tile, width]` as
-    FP32 twice plus the INT8 result, so 8 groups overflows the vector buffer and is refused
-    at build rather than left to die in `MemoryReuse`.
+    FP32 twice plus the INT8 result. At the default width and token tile, 8 groups overflow
+    the vector buffer and the builder rejects that configuration.
     """
     INTER = intermediate
     if m % tok_tile:
