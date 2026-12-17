@@ -493,19 +493,24 @@ def _online_softmax(
                     fractal=512, compact=pl.CompactMode.row_plus_one),
     ] = pl.tile.create([HEAD_TILE, KEY_TILE], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     dots = pl.tile.reshape(scores, [HEAD_TILE * KEY_TILE])
-    with pl.reg_scope():
+    pair_sums = pl.tile.create([HEAD_TILE * KEY_TILE // 2], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope(auto_sync=False):
         cols = pl.reg.full_mask(lanes=KEY_TILE)
         heads = pl.reg.full_mask(lanes=HEAD_TILE)
         floor = pl.reg.broadcast(FP32_LOWEST, lanes=KEY_TILE, dtype=pl.FP32)
         live = pl.reg.compares(pl.reg.load(ids, start, lanes=KEY_TILE), 0, cols, predicate="ge")
         prev_max = pl.reg.load(state, 0, lanes=HEAD_TILE)
         prev_ref = pl.reg.load(state, HEAD_TILE, lanes=HEAD_TILE)
-        for head in pl.hardware_loop(HEAD_TILE):
-            qk = pl.reg.load(dots, head * KEY_TILE, lanes=KEY_TILE)
-            peak = pl.reg.reduce_max(pl.reg.select(live, qk, floor), cols)
-            _peak = pl.reg.store(state, head, peak)
+        # Stage the maxima in the first 32 words of the pair-sum buffer.
+        for group in pl.hardware_loop(HEAD_TILE // 4):
+            for i in pl.unroll(4):
+                head = group * 4 + i
+                qk = pl.reg.load(dots, head * KEY_TILE, lanes=KEY_TILE)
+                peak = pl.reg.reduce_max(pl.reg.select(live, qk, floor), cols)
+                _peak = pl.reg.store(pair_sums, head, peak)
 
-        peaks = pl.reg.load(state, 0, lanes=HEAD_TILE)
+        pl.reg.mem_bar("VST_VLD")
+        peaks = pl.reg.load(pair_sums, 0, lanes=HEAD_TILE)
         running = pl.reg.maximum(peaks, prev_max, heads)
         # FlashMLA scales the difference of raw maxima, including at the threshold.
         diff = pl.reg.sub(running, prev_ref, heads)
@@ -514,6 +519,7 @@ def _online_softmax(
         rescale = pl.reg.compares(increase, RESCALE_THRESHOLD, heads, predicate="gt")
         reference = pl.reg.select(rescale, running, prev_ref)
         alpha = pl.reg.exp(pl.reg.muls(pl.reg.sub(prev_ref, reference, heads), SOFTMAX_SCALE, heads), heads)
+        pl.reg.mem_bar("VLD_VST")
         _maximum = pl.reg.store(state, 0, running)
         _scale = pl.reg.store(state, HEAD_TILE, reference)
         _alpha = pl.reg.store(state, 2 * HEAD_TILE, alpha)
@@ -522,29 +528,39 @@ def _online_softmax(
         flag = pl.reg.interpret_cast(pl.reg.select(rescale, one, zero), dtype=pl.FP32)
         _flag = pl.reg.store(state, FLAG_OFFSET, flag)
 
-        # Each of eight sums receives one adjacent pair per 16-key group.
-        # Keep them separate across panels until the final denominator reduction.
-        first_eight = pl.reg.active_mask(SUM_LANES, lanes=KEY_TILE)
-        pos = pl.reg.index_gen(0, lanes=KEY_TILE, dtype=pl.UINT32)
-        group = pl.reg.bitwise_and(pos, pl.reg.broadcast(7, lanes=KEY_TILE, dtype=pl.UINT32), cols)
-        for row in pl.hardware_loop(HEAD_TILE):
-            qk = pl.reg.load(dots, row * KEY_TILE, lanes=KEY_TILE)
-            logits = pl.reg.muls(qk, SOFTMAX_SCALE, cols)
-            ref = pl.reg.load(state, HEAD_TILE + row, lanes=1)
-            center = pl.reg.broadcast(ref, lanes=KEY_TILE, dtype=pl.FP32)
-            weights = pl.reg.expdif(logits, pl.reg.muls(center, SOFTMAX_SCALE, cols), live)
-            even, odd = pl.reg.dintlv(weights, weights)
-            pair_sum = pl.reg.add(even, odd, cols)
-            base = SUM_BASE + row * SUM_LANES
-            partial = pl.reg.gather(state, group, first_eight, base_offset=base)
-            corr = pl.reg.load(state, 2 * HEAD_TILE + row, lanes=1)
-            sums = pl.reg.mul(partial, pl.reg.broadcast(corr, lanes=KEY_TILE, dtype=pl.FP32), first_eight)
+        # Each pair of heads contributes 64 adjacent-key sums in one register.
+        pl.reg.mem_bar("VST_VLD")
+        for group in pl.hardware_loop(HEAD_TILE // 4):
+            for i in pl.unroll(2):
+                pair = group * 2 + i
+                row = pair * 2
+                q0 = pl.reg.load(dots, row * KEY_TILE, lanes=KEY_TILE)
+                q1 = pl.reg.load(dots, (row + 1) * KEY_TILE, lanes=KEY_TILE)
+                ref0 = pl.reg.load(state, HEAD_TILE + row, lanes=1)
+                ref1 = pl.reg.load(state, HEAD_TILE + row + 1, lanes=1)
+                c0 = pl.reg.broadcast(ref0, lanes=KEY_TILE, dtype=pl.FP32)
+                c1 = pl.reg.broadcast(ref1, lanes=KEY_TILE, dtype=pl.FP32)
+                w0 = pl.reg.expdif(pl.reg.muls(q0, SOFTMAX_SCALE, cols), pl.reg.muls(c0, SOFTMAX_SCALE, cols), live)
+                w1 = pl.reg.expdif(pl.reg.muls(q1, SOFTMAX_SCALE, cols), pl.reg.muls(c1, SOFTMAX_SCALE, cols), live)
+                even, odd = pl.reg.dintlv(w0, w1)
+                _pair = pl.reg.store(pair_sums, pair * KEY_TILE, pl.reg.add(even, odd, cols))
+                bf0 = pl.reg.convert(w0, dtype=pl.BF16, rounding="R", saturate=False)
+                bf1 = pl.reg.convert(w1, dtype=pl.BF16, rounding="R", saturate=False)
+                _p0 = pl.reg.store(probabilities, row * 16, bf0, block_stride=HEAD_TILE + 1)
+                _p1 = pl.reg.store(probabilities, (row + 1) * 16, bf1, block_stride=HEAD_TILE + 1)
+
+        # Accumulate eight heads in parallel in the original order of 16-key groups.
+        pl.reg.mem_bar("VST_VLD")
+        for group in pl.hardware_loop(HEAD_TILE // 8):
+            base = SUM_BASE + group * 64
+            old = pl.reg.load(state, base, lanes=64)
+            corr = pl.reg.load(state, 2 * HEAD_TILE + group * 8, lanes=8)
+            sums = pl.reg.mul(old, pl.reg.group_broadcast(corr, lanes=64), cols)
             for i in pl.unroll(4):
-                idx = pl.reg.adds(group, pl.cast(i * SUM_LANES, pl.UINT32), cols)
-                sums = pl.reg.add(sums, pl.reg.gather_lanes(pair_sum, idx), first_eight)
-            _sum = pl.reg.store(state, base, sums, first_eight)
-            bf = pl.reg.convert(weights, dtype=pl.BF16, rounding="R", saturate=False)
-            _prob = pl.reg.store(probabilities, row * 16, bf, block_stride=HEAD_TILE + 1)
+                offset = group * 256 + i * SUM_LANES
+                pairs = pl.reg.load(pair_sums, offset, lanes=64, block_stride=4)
+                sums = pl.reg.add(sums, pairs, cols)
+            _sum = pl.reg.store(state, base, sums)
     return probabilities
 
 
@@ -552,11 +568,10 @@ def _online_softmax(
 def _accumulate_pv(
     acc: pl.Tile[[LANE_WIDTH], pl.FP32, pl.Mem.Vec],
     state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
-    final: pl.constexpr,
 ):
     pv = pl.system.tpop_from_aic(shape=[HEAD_TILE, HEAD_DIM], dtype=pl.FP32, split=1, id=4)
     partial = pl.tile.reshape(pv, [LANE_WIDTH])
-    with pl.reg_scope():
+    with pl.reg_scope(auto_sync=False):
         mask = pl.reg.full_mask(lanes=64)
         for head in pl.hardware_loop(HEAD_TILE):
             alpha = pl.reg.load(state, 2 * HEAD_TILE + head, lanes=1)
@@ -566,10 +581,7 @@ def _accumulate_pv(
                 prior = pl.reg.load(acc, offset, lanes=64)
                 current = pl.reg.load(partial, offset, lanes=64)
                 merged = pl.reg.add(prior, current, mask)
-                if final:
-                    update = merged
-                else:
-                    update = pl.reg.mul(merged, factor, mask)
+                update = pl.reg.mul(merged, factor, mask)
                 _acc = pl.reg.store(acc, offset, update)
     pl.system.tfree_to_aic(pv, id=4)
 
@@ -579,11 +591,18 @@ def _consume_flush(
     acc: pl.Tile[[LANE_WIDTH], pl.FP32, pl.Mem.Vec],
     state: pl.Tile[[STATE_SIZE], pl.FP32, pl.Mem.Vec],
     flags: pl.Tensor, worker: pl.Scalar[pl.INDEX], block: pl.Scalar[pl.INDEX],
+    flushed: pl.Scalar[pl.INT32],
 ):
     pl.system.wait_intra_block(RESCALE_EVENT, pipe=pl.PipeType.S)
     reset = _needs_flush(flags, worker, block)
     if reset > 0:
-        _accumulate_pv(acc, state, False)
+        if flushed == 0:
+            with pl.reg_scope():
+                zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+                for chunk in pl.hardware_loop(LANE_WIDTH // 64):
+                    _init = pl.reg.store(acc, chunk * 64, zero)
+        _accumulate_pv(acc, state)
+    return reset
 
 
 @pl.jit.inline(auto_scope=False)
@@ -613,34 +632,59 @@ def _finish_mla(
 
     rotated = _rotate_tail(acc, pl.FP32, cosine, sine, True)
     payload = pl.tile.create([LANE_WIDTH], dtype=pl.INT8, target_memory=pl.Mem.Vec)
-    exponents = pl.tile.create([LANE_WIDTH // MX_GROUP], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+    # Four 128-column fragments, with four UE8M0 scale bytes per head and fragment.
+    maxima = pl.tile.create([LANE_WIDTH // 16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    factors = pl.tile.create([LANE_WIDTH // MX_GROUP], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     codes = pl.tile.create([LANE_WIDTH // MX_GROUP], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-    with pl.reg_scope():
+    with pl.reg_scope(auto_sync=False):
         mask = pl.reg.full_mask(lanes=64)
-        pair = pl.reg.full_mask(lanes=2)
-        for row in pl.hardware_loop(HEAD_TILE):
-            factor = pl.reg.load(state, row, lanes=1)
-            for col in pl.hardware_loop(HEAD_DIM // 64):
-                offset = row * HEAD_DIM + col * 64
-                value = pl.reg.load(rotated, offset, lanes=64)
-                amax = pl.reg.reduce_max(pl.reg.abs(value, mask), mask, group_size=MX_GROUP)
-                denorm = pl.reg.broadcast(factor, lanes=2, dtype=pl.FP32)
-                scaled = pl.reg.mul(amax, denorm, pair)
-                ratio = pl.reg.muls(pl.reg.maximums(scaled, 1e-4, pair), 1.0 / 448.0, pair)
+        for frag in pl.hardware_loop(HEAD_DIM // 128):
+            for row in pl.hardware_loop(HEAD_TILE):
+                offset = row * HEAD_DIM + frag * 128
+                lo = pl.reg.load(rotated, offset, lanes=64)
+                hi = pl.reg.load(rotated, offset + 64, lanes=64)
+                even, odd = pl.reg.dintlv(lo, hi)
+                pair_max = pl.reg.maximum(pl.reg.abs(even, mask), pl.reg.abs(odd, mask), mask)
+                max16 = pl.reg.reduce_max(pair_max, mask, group_size=8)
+                _max = pl.reg.store(maxima, (frag * HEAD_TILE + row) * 8, max16)
+
+        # Combine adjacent 16-element maxima and compute 64 scale codes at a time.
+        pl.reg.mem_bar("VST_VLD")
+        normalizers = pl.reg.load(state, 0, lanes=64)
+        lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        heads_lo = pl.reg.shift_rights(lanes, 2, mask)
+        for frag in pl.hardware_loop(HEAD_DIM // 128):
+            for half in pl.unroll(2):
+                sf = frag * HEAD_TILE * 4 + half * 64
+                a = pl.reg.load(maxima, sf * 2, lanes=64)
+                b = pl.reg.load(maxima, sf * 2 + 64, lanes=64)
+                even_max, odd_max = pl.reg.dintlv(a, b)
+                amax = pl.reg.maximum(even_max, odd_max, mask)
+                head_ids = pl.reg.adds(heads_lo, pl.cast(half * 16, pl.UINT32), mask)
+                denorm = pl.reg.gather_lanes(normalizers, head_ids)
+                scaled = pl.reg.mul(amax, denorm, mask)
+                ratio = pl.reg.muls(pl.reg.maximums(scaled, 1e-4, mask), 1.0 / 448.0, mask)
                 bits = pl.reg.interpret_cast(ratio, dtype=pl.INT32)
-                exponent = pl.reg.adds(pl.reg.shift_rights(pl.reg.adds(bits, -1, pair), 23, pair), 1, pair)
-                # The C++ scratch order is [token, 128-column fragment, head, 4 scale bytes].
-                sf = (col // 2 * HEAD_TILE + row) * 4 + (col % 2) * 2
-                _scale = pl.reg.store(exponents, sf, exponent)
-                inv = pl.reg.sub(pl.reg.broadcast(254, lanes=2, dtype=pl.INT32), exponent, pair)
-                power = pl.reg.interpret_cast(pl.reg.shift_lefts(inv, 23, pair), dtype=pl.FP32)
-                multiplier = pl.reg.mul(power, denorm, pair)
-                quant = pl.reg.mul(value, pl.reg.group_broadcast(multiplier, lanes=64), mask)
-                fp8 = pl.reg.convert(quant, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
-                _payload = pl.reg.store(payload, offset, pl.reg.interpret_cast(fp8, dtype=pl.INT8))
-        for i in pl.hardware_loop(LANE_WIDTH // MX_GROUP // 64):
-            words = pl.reg.load(exponents, i * 64, lanes=64)
-            _codes = pl.reg.store(codes, i * 64, pl.reg.convert(words, dtype=pl.UINT8, saturate=False))
+                exponent = pl.reg.adds(pl.reg.shift_rights(pl.reg.adds(bits, -1, mask), 23, mask), 1, mask)
+                _codes = pl.reg.store(codes, sf, pl.reg.convert(exponent, dtype=pl.UINT8, saturate=False))
+                inv = pl.reg.sub(pl.reg.broadcast(254, lanes=64, dtype=pl.INT32), exponent, mask)
+                power = pl.reg.interpret_cast(pl.reg.shift_lefts(inv, 23, mask), dtype=pl.FP32)
+                _factors = pl.reg.store(factors, sf, pl.reg.mul(power, denorm, mask))
+
+        pl.reg.mem_bar("VST_VLD")
+        for frag in pl.hardware_loop(HEAD_DIM // 128):
+            for row in pl.hardware_loop(HEAD_TILE):
+                offset = row * HEAD_DIM + frag * 128
+                lo = pl.reg.load(rotated, offset, lanes=64)
+                hi = pl.reg.load(rotated, offset + 64, lanes=64)
+                even, odd = pl.reg.dintlv(lo, hi)
+                mul = pl.reg.load(factors, (frag * HEAD_TILE + row) * 4, lanes=4)
+                wide = pl.reg.group_broadcast(mul, lanes=64)
+                q0, q1 = pl.reg.intlv(pl.reg.mul(even, wide, mask), pl.reg.mul(odd, wide, mask))
+                f0 = pl.reg.convert(q0, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
+                f1 = pl.reg.convert(q1, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
+                _lo = pl.reg.store(payload, offset, pl.reg.interpret_cast(f0, dtype=pl.INT8))
+                _hi = pl.reg.store(payload, offset + 64, pl.reg.interpret_cast(f1, dtype=pl.INT8))
     data = pl.tile.reinterpret_view(payload, pl.FP8E4M3FN, shape=[1, LANE_WIDTH])
     pairs = pl.tile.reinterpret_view(codes, pl.INT16, shape=[4, HEAD_TILE * 2])
     return data, pairs
@@ -707,8 +751,6 @@ def _mla_vector(
             _max = pl.reg.store(state, 0, floor)
             for group in pl.hardware_loop(HEAD_TILE * SUM_LANES // 64):
                 _denom = pl.reg.store(state, SUM_BASE + group * 64, zero)
-            for chunk in pl.hardware_loop(LANE_WIDTH // 64):
-                _init = pl.reg.store(acc, chunk * 64, zero)
 
         window_keys = pl.tensor.dim(indices, 1)
         original = pl.min(count, window_keys)
@@ -727,6 +769,7 @@ def _mla_vector(
                 contiguous = _consecutive_window(ids)
             if count > window_keys:
                 ids = _sort_indices(ids, window_keys, count - window_keys, pl.tensor.dim(extra, 0))
+        flushed = pl.cast(0, pl.INT32)
         # Publish KV[k] while the cube computes PV[k-1]. Consume the previous
         # correction before softmax replaces it, then drain the last PV.
         for k in pl.range(0, count, KEY_TILE):
@@ -738,7 +781,8 @@ def _mla_vector(
             else:
                 _gather_panel(kv, ids, k, lane, contiguous, HEAD_DIM, HEAD_DIM, packed, False)
             if k > KEY_TILE:
-                _consume_flush(acc, state, flags, worker, k // KEY_TILE - 1)
+                reset = _consume_flush(acc, state, flags, worker, k // KEY_TILE - 1, flushed)
+                flushed = flushed + reset
             qk = pl.system.tpop_from_aic(shape=[HEAD_TILE, KEY_TILE], dtype=pl.FP32, split=1, id=3)
             prob = _online_softmax(qk, ids, k, state)
             pl.system.tfree_to_aic(qk, id=3)
@@ -750,10 +794,21 @@ def _mla_vector(
                 pl.system.set_intra_block(RESCALE_EVENT, pipe=pl.PipeType.S)
             pl.system.tpush_to_aic(prob, split=1, id=2)
         if count > KEY_TILE:
-            _consume_flush(acc, state, flags, worker, count // KEY_TILE - 1)
-        _accumulate_pv(acc, state, True)
+            tail_reset = _consume_flush(acc, state, flags, worker, count // KEY_TILE - 1, flushed)
+            flushed = flushed + tail_reset
 
-        data, pairs = _finish_mla(acc, state, sinks, cosine, sine)
+        # Use the final C2V tile directly unless a prior frame contributed to the output.
+        pv = pl.system.tpop_from_aic(shape=[HEAD_TILE, HEAD_DIM], dtype=pl.FP32, split=1, id=4)
+        output = pl.tile.reshape(pv, [LANE_WIDTH])
+        if flushed > 0:
+            with pl.reg_scope(auto_sync=False):
+                mask = pl.reg.full_mask(lanes=64)
+                for block in pl.hardware_loop(LANE_WIDTH // 64):
+                    prior = pl.reg.load(acc, block * 64, lanes=64)
+                    current = pl.reg.load(output, block * 64, lanes=64)
+                    _merged = pl.reg.store(output, block * 64, pl.reg.add(prior, current, mask))
+        data, pairs = _finish_mla(output, state, sinks, cosine, sine)
+        pl.system.tfree_to_aic(pv, id=4)
         pl.store(pairs, [token * 4, lane * HEAD_TILE * 2], scratch, cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
         pl.store(data, [token, lane * LANE_WIDTH], payload, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
 
