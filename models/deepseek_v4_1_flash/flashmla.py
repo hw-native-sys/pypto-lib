@@ -73,6 +73,9 @@ STATE_SIZE = FLAG_OFFSET + HEAD_TILE
 # TPipe occupies events 0..9 and their second-lane counterparts.
 RESCALE_EVENT = 12
 PANEL_COUNT = (WINDOW_KEYS + INDEX_TOPK) // KEY_TILE
+# Four 32-byte blocks of FP32 pair sums per head, plus a pad block.
+PAIR_SUM_PAD = 8
+PAIR_SUM_STRIDE = KEY_TILE // 2 + PAIR_SUM_PAD
 BASE_WORDS = (PANEL_COUNT + 7) // 8 * 8
 SUM_BASE = 3 * HEAD_TILE
 
@@ -554,7 +557,7 @@ def _online_softmax(
                     fractal=512, compact=pl.CompactMode.row_plus_one),
     ] = pl.tile.create([HEAD_TILE, KEY_TILE], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     dots = pl.tile.reshape(scores, [HEAD_TILE * KEY_TILE])
-    pair_sums = pl.tile.create([HEAD_TILE * KEY_TILE // 2 + HEAD_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    pair_sums = pl.tile.create([HEAD_TILE * PAIR_SUM_STRIDE + HEAD_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     with pl.reg_scope(auto_sync=False):
         cols = pl.reg.full_mask(lanes=KEY_TILE)
         heads = pl.reg.full_mask(lanes=HEAD_TILE)
@@ -585,7 +588,7 @@ def _online_softmax(
         _scale = pl.reg.store(state, HEAD_TILE, reference)
         # Scale once per head, preserving the original FP32 multiplication order.
         scaled = pl.reg.muls(reference, SOFTMAX_SCALE, heads)
-        _scaled = pl.reg.store(pair_sums, HEAD_TILE * KEY_TILE // 2, scaled)
+        _scaled = pl.reg.store(pair_sums, HEAD_TILE * PAIR_SUM_STRIDE, scaled)
         _alpha = pl.reg.store(state, 2 * HEAD_TILE, alpha)
         one = pl.reg.broadcast(1, lanes=HEAD_TILE, dtype=pl.INT32)
         zero = pl.reg.broadcast(0, lanes=HEAD_TILE, dtype=pl.INT32)
@@ -594,20 +597,27 @@ def _online_softmax(
 
         # Each pair of heads contributes 64 adjacent-key sums in one register.
         pl.reg.mem_bar("VST_VLD")
+        # Place each half-register in its own padded row. The high mask
+        # already skips the first 32 lanes, so only add the pad to its base.
+        lanes = pl.reg.index_gen(0, lanes=KEY_TILE, dtype=pl.UINT32)
+        lower = pl.reg.compares(lanes, KEY_TILE // 2, cols, predicate="lt")
+        upper = pl.reg.compares(lanes, KEY_TILE // 2, cols, predicate="ge")
         for group in pl.hardware_loop(HEAD_TILE // 4):
             for i in pl.unroll(2):
                 pair = group * 2 + i
                 row = pair * 2
                 q0 = pl.reg.load(dots, row * KEY_TILE, lanes=KEY_TILE)
                 q1 = pl.reg.load(dots, (row + 1) * KEY_TILE, lanes=KEY_TILE)
-                ref0 = pl.reg.load(pair_sums, HEAD_TILE * KEY_TILE // 2 + row, lanes=1)
-                ref1 = pl.reg.load(pair_sums, HEAD_TILE * KEY_TILE // 2 + row + 1, lanes=1)
+                ref0 = pl.reg.load(pair_sums, HEAD_TILE * PAIR_SUM_STRIDE + row, lanes=1)
+                ref1 = pl.reg.load(pair_sums, HEAD_TILE * PAIR_SUM_STRIDE + row + 1, lanes=1)
                 c0 = pl.reg.broadcast(ref0, lanes=KEY_TILE, dtype=pl.FP32)
                 c1 = pl.reg.broadcast(ref1, lanes=KEY_TILE, dtype=pl.FP32)
                 w0 = pl.reg.expdif(pl.reg.muls(q0, SOFTMAX_SCALE, cols), c0, live)
                 w1 = pl.reg.expdif(pl.reg.muls(q1, SOFTMAX_SCALE, cols), c1, live)
                 even, odd = pl.reg.dintlv(w0, w1)
-                _pair = pl.reg.store(pair_sums, pair * KEY_TILE, pl.reg.add(even, odd, cols))
+                values = pl.reg.add(even, odd, cols)
+                _lo = pl.reg.store(pair_sums, row * PAIR_SUM_STRIDE, values, lower)
+                _hi = pl.reg.store(pair_sums, row * PAIR_SUM_STRIDE + PAIR_SUM_PAD, values, upper)
                 bf0 = pl.reg.convert(w0, dtype=pl.BF16, rounding="R", saturate=False)
                 bf1 = pl.reg.convert(w1, dtype=pl.BF16, rounding="R", saturate=False)
                 _p0 = pl.reg.store(probabilities, row * 16, bf0, block_stride=HEAD_TILE + 1)
@@ -621,8 +631,8 @@ def _online_softmax(
             corr = pl.reg.load(state, 2 * HEAD_TILE + group * 8, lanes=8)
             sums = pl.reg.mul(old, pl.reg.group_broadcast(corr, lanes=64), cols)
             for i in pl.unroll(4):
-                offset = group * 256 + i * SUM_LANES
-                pairs = pl.reg.load(pair_sums, offset, lanes=64, block_stride=4)
+                offset = group * 8 * PAIR_SUM_STRIDE + i * SUM_LANES
+                pairs = pl.reg.load(pair_sums, offset, lanes=64, block_stride=PAIR_SUM_STRIDE // 8)
                 sums = pl.reg.add(sums, pairs, cols)
             _sum = pl.reg.store(state, base, sums)
     return probabilities
