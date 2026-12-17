@@ -1120,7 +1120,11 @@ def qa_kv_proj(
     kv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN], kv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
     projected: pl.Tensor, active: pl.Scalar[pl.INT32], worker_limit: pl.Scalar[pl.INDEX],
 ):
-    tiles = ((active + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE) * (QKV_WIDTH // 224)
+    # Keep the HC allocation pitch. Only the projection grid changes for short inputs.
+    if active <= 160:
+        tiles = ((active + 79) // 80) * (QKV_WIDTH // 128)
+    else:
+        tiles = ((active + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE) * (QKV_WIDTH // 224)
     workers = pl.min(tiles, pl.min(worker_limit, pl.system.available_cluster_count()))
     scale_pitch = pl.cast(pl.tensor.dim(scales, 1), pl.INT32)
     with pl.spmd(workers, name_hint="qa_kv_proj"):
