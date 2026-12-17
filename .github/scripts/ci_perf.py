@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import argparse
 import copy
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import importlib
 import json
 import math
@@ -194,7 +194,7 @@ def prepare_case(args):
     return 0
 
 
-def replay_prepared(case, selected, output, prepared):
+def replay_prepared(case, selected, output, prepared, golden_data):
     """Replay the CPU-prepared inputs and original precision callbacks."""
     import cloudpickle
     import golden
@@ -202,8 +202,7 @@ def replay_prepared(case, selected, output, prepared):
     metadata = read_json(prepared)
     if metadata["case_id"] != case["case_id"] or len(selected) != 1:
         raise ValueError("prepared GLM case or device count differs from the requested workload")
-    data = prepared.parent / "frozen/data"
-    if not any((data / "out").glob("*.pt")):
+    if not any((golden_data / "out").glob("*.pt")):
         raise ValueError("prepared case has no correctness reference")
     module = importlib.import_module(case["entrypoint"].removesuffix(".py").replace("/", "."))
     fn = getattr(module, metadata["function"])
@@ -212,7 +211,7 @@ def replay_prepared(case, selected, output, prepared):
     payload["config"].update(device_id=selected[0], execution_mode=False, enable_chip_swimlane=0)
     with cached_native_only():
         result = make_capture(golden.run, output, selected, case)(
-            fn=fn, golden_fn=None, golden_data=str(data), runtime_dir=metadata["runtime_dir"], **payload,
+            fn=fn, golden_fn=None, golden_data=str(golden_data), runtime_dir=metadata["runtime_dir"], **payload,
         )
     if not result.passed:
         raise ValueError(f"correctness failed: {result.error}")
@@ -276,9 +275,9 @@ def run_case(args):
         raise ValueError(f"allocated {len(selected)} devices, case needs {case['device_count']}")
     sys.argv = model_argv(manifest, case, selected)
     if case.get("suite") == "glm5.3-flash":
-        if args.prepared is None:
-            raise ValueError("GLM performance must be prepared on CPU before device allocation")
-        replay_prepared(case, selected, args.output, args.prepared.resolve())
+        if args.prepared is None or args.golden_data is None:
+            raise ValueError("GLM performance requires CPU preparation and staged golden data")
+        replay_prepared(case, selected, args.output, args.prepared.resolve(), args.golden_data)
         return 0
     import golden
 
@@ -347,7 +346,7 @@ def median_timing(payload, case, sampling, platform):
     return metric, rank_median(rows, case, sampling, metric=metric, require_positive=True)
 
 
-def submit_command(case, case_dir, sampling):
+def submit_command(case, case_dir, sampling, golden_data):
     count = case["device_count"]
     env = {"PYTHONPATH": str(ROOT), "PYPTO_BENCH": "1",
            "PYPTO_BENCH_ROUNDS": str(sampling["rounds"]), "PYPTO_BENCH_WARMUP": str(sampling["warmup"]),
@@ -358,7 +357,7 @@ def submit_command(case, case_dir, sampling):
     capture = [sys.executable, str(ROOT / ".github/scripts/ci_perf.py"), "case",
                "--case", case["case_id"], "--output", str(case_dir / "raw-result.json")]
     if case.get("suite") == "glm5.3-flash":
-        capture += ["--prepared", str(case_dir / "prepared.json")]
+        capture += ["--prepared", str(case_dir / "prepared.json"), "--golden-data", str(golden_data)]
         env.update(OMP_NUM_THREADS="8", OPENBLAS_NUM_THREADS="8", MKL_NUM_THREADS="8")
     payload = (f"cd {shlex.quote(str(ROOT))} && source activate.sh && cd {shlex.quote(str(case_dir))} && "
                + shlex.join(["env", *(f"{key}={value}" for key, value in env.items()), *capture]))
@@ -397,6 +396,7 @@ def run_ci(output, platform="a2a3"):
         print(f"[perf] {case_id}: running on {case['device_count']} device(s)", flush=True)
         print(f"::group::{case_id}", flush=True)
         try:
+            staging = nullcontext()
             if case.get("suite") == "glm5.3-flash":
                 command = [sys.executable, str(ROOT / ".github/scripts/ci_perf.py"), "prepare",
                            "--case", case_id, "--output", str(case_dir / "prepared.json")]
@@ -407,10 +407,18 @@ def run_ci(output, platform="a2a3"):
                                               stdout=log, stderr=subprocess.STDOUT, timeout=PREPARE_TIMEOUT)
                 if prepared.returncode:
                     raise ValueError(f"CPU preparation exited {prepared.returncode}; see prepare.log")
-            with (case_dir / "run.log").open("w", encoding="utf-8") as log, \
-                 subprocess.Popen(submit_command(case, case_dir, sampling), env=env,
-                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                   text=True, encoding="utf-8", errors="replace", bufsize=1) as proc:
+                from golden import stage_golden_data  # noqa: PLC0415
+
+                staging = stage_golden_data(case_dir / "frozen/data", temp_dir=case_dir)
+            with (
+                staging as golden_data,
+                (case_dir / "run.log").open("w", encoding="utf-8") as log,
+                subprocess.Popen(
+                    submit_command(case, case_dir, sampling, golden_data), env=env,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, encoding="utf-8", errors="replace", bufsize=1,
+                ) as proc,
+            ):
                 for line in proc.stdout:
                     sys.stdout.write(line)
                     log.write(line)
@@ -451,6 +459,7 @@ def main(argv=None):
     capture.add_argument("--case", required=True)
     capture.add_argument("--output", required=True, type=Path)
     capture.add_argument("--prepared", type=Path)
+    capture.add_argument("--golden-data", type=Path, help="Staged snapshot for a CPU-prepared case")
     args = parser.parse_args(argv)
     if args.mode == "ci":
         return run_ci(args.output_dir.resolve(), args.platform)

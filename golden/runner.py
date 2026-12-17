@@ -13,19 +13,26 @@ Public entry point: :func:`run`.
 """
 
 import ast
+import bisect
+import ctypes
 import hashlib
 import inspect
 import math
+import mmap
 import os
 import re
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import warnings
+import zipfile
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager, nullcontext
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -57,16 +64,397 @@ class RunResult:
         return msg + time_str
 
 
+def _host_io_workers(task_count: int) -> int:
+    return max(1, min(_MAX_HOST_IO_WORKERS, os.cpu_count() or 1, task_count))
+
+
+def _map_parallel(fn: Callable[[Any], Any], items: Sequence[Any]) -> list[Any]:
+    if len(items) <= 1:
+        return [fn(item) for item in items]
+    with ThreadPoolExecutor(max_workers=_host_io_workers(len(items))) as pool:
+        return list(pool.map(fn, items))
+
+
+def _save_one_tensor(dest_dir: Path, name: str, tensor: torch.Tensor) -> None:
+    """Atomically write ``dest_dir/{name}.pt`` without truncating a mapped inode."""
+    fd, tmp = tempfile.mkstemp(dir=dest_dir, prefix=f".{name}.", suffix=".pt.tmp")
+    tmp_path = Path(tmp)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            torch.save(tensor, fh)
+        os.replace(tmp_path, dest_dir / f"{name}.pt")
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _save_tensors(dest_dir: Path, tensors: dict[str, torch.Tensor]) -> None:
     """Save a ``{name: tensor}`` dict as ``dest_dir/{name}.pt``."""
     dest_dir.mkdir(parents=True, exist_ok=True)
-    for name, tensor in tensors.items():
-        torch.save(tensor, dest_dir / f"{name}.pt")
+    _map_parallel(lambda pair: _save_one_tensor(dest_dir, pair[0], pair[1]), list(tensors.items()))
 
 
-def _load_tensors(src_dir: Path, subdir: str, names: list[str]) -> dict[str, torch.Tensor]:
-    """Load ``src_dir/subdir/{name}.pt`` for each name."""
-    return {n: torch.load(src_dir / subdir / f"{n}.pt", weights_only=True) for n in names}
+_MMAP_LOAD_MIN_BYTES = 1 << 20
+_SHARE_CHUNK_BYTES = 64 << 20
+_SHARE_WAVE_BYTES = 2 << 30
+_PARALLEL_SHARE_THRESHOLD_BYTES = 16 << 20
+_MAX_HOST_IO_WORKERS = 32
+_MAX_RESIDENT_UPLOAD_WORKERS = 8
+
+
+class _ReplayInputs:
+    """Per-run file mappings. Only the upload worker may see the read-only tensors."""
+
+    def __init__(self) -> None:
+        self.mapped: set[str] = set()
+        self.readonly: dict[str, torch.Tensor] = {}
+
+
+def _proc_writable_shared_vmas() -> list[tuple[int, int]] | None:
+    """Return merged ``(start, end)`` intervals mapped ``rw?s`` in ``/proc/self/maps``."""
+    try:
+        lines = Path("/proc/self/maps").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    merged: list[tuple[int, int]] = []
+    for line in lines:
+        parts = line.split(None, 2)
+        if len(parts) < 2 or "w" not in parts[1] or "s" not in parts[1]:
+            continue
+        lo_s, _, hi_s = parts[0].partition("-")
+        try:
+            lo, hi = int(lo_s, 16), int(hi_s, 16)
+        except ValueError:
+            continue
+        if merged and merged[-1][1] == lo:
+            merged[-1] = (merged[-1][0], hi)
+        else:
+            merged.append((lo, hi))
+    return merged
+
+
+def _vmas_cover_range(vmas: list[tuple[int, int]] | None, start: int, nbytes: int) -> bool:
+    if not vmas or nbytes <= 0:
+        return False
+    idx = bisect.bisect_right(vmas, (start, sys.maxsize)) - 1
+    return idx >= 0 and vmas[idx][0] <= start and start + nbytes <= vmas[idx][1]
+
+
+def _init_libc_fn(name: str, argtypes: tuple[Any, ...]) -> Callable[..., int] | None:
+    if not hasattr(mmap, "PAGESIZE"):
+        return None
+    try:
+        fn = getattr(ctypes.CDLL(None), name)
+        fn.argtypes = argtypes
+        fn.restype = ctypes.c_int
+        return fn
+    except (AttributeError, OSError):
+        return None
+
+
+_LIBC_MADVISE = (
+    _init_libc_fn("madvise", (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int))
+    if hasattr(mmap, "MADV_WILLNEED")
+    else None
+)
+_LIBC_MINCORE = _init_libc_fn("mincore", (ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p))
+
+
+def _madvise_willneed(ptr: int, nbytes: int) -> None:
+    if _LIBC_MADVISE is not None and ptr > 0 and nbytes > 0:
+        aligned = (ptr // mmap.PAGESIZE) * mmap.PAGESIZE
+        _LIBC_MADVISE(aligned, (ptr + nbytes) - aligned, mmap.MADV_WILLNEED)
+
+
+def _cold_file_chunks(path: Path) -> list[tuple[Path, int, int]]:
+    """Return ``(path, offset, length)`` chunks whose pages are not resident in OS page cache."""
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return []
+    if size < _MMAP_LOAD_MIN_BYTES:
+        return []
+    chunks = [
+        (path, off, min(_SHARE_CHUNK_BYTES, size - off))
+        for off in range(0, size, _SHARE_CHUNK_BYTES)
+    ]
+    if _LIBC_MINCORE is None or not hasattr(mmap, "MAP_SHARED") or not hasattr(mmap, "PROT_READ"):
+        return chunks
+    ps = mmap.PAGESIZE
+    vec = torch.empty((size + ps - 1) // ps, dtype=torch.uint8)
+    try:
+        with path.open("rb") as fh, mmap.mmap(fh.fileno(), size, mmap.MAP_SHARED, mmap.PROT_READ) as mm:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                ptr = int(torch.frombuffer(memoryview(mm), dtype=torch.uint8, count=1).data_ptr())
+            if _LIBC_MINCORE(ptr, size, int(vec.data_ptr())) != 0:
+                return chunks
+    except OSError:
+        return chunks
+    resident = (vec & 1) != 0
+    if bool(resident.all().item()):
+        return []
+    return [
+        (p, off, length)
+        for p, off, length in chunks
+        if not bool(resident[off // ps : (off + length + ps - 1) // ps].all().item())
+    ]
+
+
+def prewarm_golden_data(data_dir: str | Path) -> int:
+    """Populate OS page cache on CPU for any cold ``.pt`` files under *data_dir*."""
+    root = Path(data_dir)
+    if not root.is_dir():
+        raise ValueError(f"golden_data directory does not exist: {root}")
+    candidates: list[Path] = []
+    seen: set[Path] = set()
+    for scan_dir in (root / "in", root / "out", root):
+        if not scan_dir.is_dir():
+            continue
+        for entry in sorted(scan_dir.iterdir()):
+            if entry.is_file() and (entry.suffix == ".pt" or entry.name.startswith("window-")):
+                resolved = entry.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    candidates.append(entry)
+    cold_chunks = [c for group in _map_parallel(_cold_file_chunks, candidates) for c in group]
+    if not cold_chunks:
+        return 0
+
+    def _read_cold_chunk(item: tuple[Path, int, int]) -> int:
+        p, off, length = item
+        fd = os.open(p, os.O_RDONLY)
+        try:
+            os.pread(fd, length, off)
+        finally:
+            os.close(fd)
+        return length
+
+    t0 = time.perf_counter()
+    warmed = sum(_map_parallel(_read_cold_chunk, cold_chunks))
+    print(
+        f"[RUN] prewarmed {warmed / (1 << 30):.2f} GiB across {len(cold_chunks)} cold chunk(s) "
+        f"in {time.perf_counter() - t0:.2f}s",
+        flush=True,
+    )
+    return warmed
+
+
+def _readonly_host_tensor_cls() -> Any | None:
+    try:
+        from pypto.runtime.distributed_runner import ReadOnlyHostTensor  # noqa: PLC0415
+    except ImportError:
+        return None
+    return ReadOnlyHostTensor
+
+
+def _snapshot_payload(fh: BinaryIO) -> tuple[int, int] | None:
+    """Return the offset and size of a single uncompressed, native-endian storage."""
+    if os.fstat(fh.fileno()).st_size < _MMAP_LOAD_MIN_BYTES:
+        return None
+    with zipfile.ZipFile(fh) as archive:
+        records = [info for info in archive.infolist() if not info.is_dir()]
+        orders = [info for info in records if info.filename.endswith("/byteorder")]
+        if len(orders) != 1 or archive.read(orders[0]) != sys.byteorder.encode("ascii"):
+            return None
+        entries = [info for info in records if "/data/" in info.filename]
+        if len(entries) != 1 or entries[0].compress_type != zipfile.ZIP_STORED:
+            return None
+        info = entries[0]
+    fh.seek(info.header_offset)
+    header = fh.read(30)
+    if len(header) != 30 or header[:4] != b"PK\x03\x04":
+        return None
+    name_len = int.from_bytes(header[26:28], "little")
+    extra_len = int.from_bytes(header[28:30], "little")
+    offset = info.header_offset + len(header) + name_len + extra_len
+    return offset, info.file_size
+
+
+def _matches_payload(value: torch.Tensor, offset: int, size: int) -> bool:
+    return (
+        value.device.type == "cpu"
+        and value.is_contiguous()
+        and not value.is_conj()
+        and not value.is_neg()
+        and value.storage_offset() == 0
+        and value.nbytes == size
+        and size >= _MMAP_LOAD_MIN_BYTES
+        and offset % value.element_size() == 0
+    )
+
+
+def _readonly_upload(fh: BinaryIO, value: torch.Tensor, offset: int, size: int) -> torch.Tensor | None:
+    """The buffer protocol keeps the mapping alive for the lifetime of the tensor."""
+    if _readonly_host_tensor_cls() is None:
+        return None
+    try:
+        mm = mmap.mmap(fh.fileno(), offset + size, mmap.MAP_SHARED, mmap.PROT_READ)
+    except (OSError, ValueError):
+        return None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return torch.frombuffer(mm, dtype=value.dtype, count=value.numel(), offset=offset).reshape(value.shape)
+
+
+@dataclass
+class _ReplayInput:
+    value: torch.Tensor
+    mapped: bool = False
+    upload: torch.Tensor | None = None
+    read_offset: int | None = None
+
+
+def _load_replay_input(fh: BinaryIO, *, materialize: bool, readonly: bool) -> _ReplayInput:
+    """Resolve the logical input and optional upload from the same open snapshot file."""
+    fd_path = Path(f"/proc/self/fd/{fh.fileno()}")
+    eligible = (
+        hasattr(mmap, "MAP_PRIVATE")
+        and torch.serialization.get_default_mmap_options() == mmap.MAP_PRIVATE
+        and fd_path.exists()
+        and (not materialize or hasattr(os, "preadv"))
+    )
+    try:
+        payload = _snapshot_payload(fh) if eligible else None
+        if payload is not None:
+            value = torch.load(fd_path, weights_only=True, mmap=True)
+            if _matches_payload(value, *payload):
+                upload = _readonly_upload(fh, value, *payload) if readonly else None
+                # A private mapping over sealed storage stays independent of future snapshot writes.
+                if materialize and (upload is None or not _is_sealed(fh)):
+                    target = torch.empty_like(value, requires_grad=value.requires_grad)
+                    return _ReplayInput(target, upload=upload, read_offset=payload[0])
+                return _ReplayInput(value, mapped=True, upload=upload)
+    except (OSError, RuntimeError, zipfile.BadZipFile, NotImplementedError):
+        pass
+    fh.seek(0)
+    return _ReplayInput(torch.load(fh, weights_only=True))
+
+
+def _read_snapshot_chunk(item: tuple[BinaryIO, int, memoryview]) -> None:
+    """Fill an independent destination range without changing the shared file position."""
+    fh, offset, dst = item
+    with dst:
+        pos = 0
+        while pos < len(dst):
+            n = os.preadv(fh.fileno(), [dst[pos:]], offset + pos)
+            if not n:
+                raise OSError(f"Unexpected EOF reading {fh.name} at byte {offset + pos}")
+            pos += n
+
+
+def _is_sealed(fh: BinaryIO) -> bool:
+    if not hasattr(os, "memfd_create"):
+        return False
+    import fcntl
+
+    required = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+    try:
+        return fcntl.fcntl(fh, fcntl.F_GET_SEALS) & required == required
+    except OSError:
+        return False
+
+
+def _stage_chunk(item: tuple[BinaryIO, int, int, int]) -> None:
+    source, fd, offset, length = item
+    with mmap.mmap(fd, length, offset=offset) as target:
+        _read_snapshot_chunk((source, offset, memoryview(target)))
+
+
+@contextmanager
+def _sealed_input(target: Path, live: ExitStack) -> Iterator[BinaryIO]:
+    """Publish the completed file read-only and keep its descriptor in the submitter."""
+    import fcntl
+
+    fd = os.memfd_create("golden", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+    live.callback(os.close, fd)
+    with os.fdopen(fd, "wb", closefd=False) as stream:
+        yield stream
+    seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
+    fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals)
+    target.symlink_to(f"/proc/{os.getpid()}/fd/{fd}")
+
+
+@contextmanager
+def stage_golden_data(data_dir: str | Path, *, temp_dir: str | Path | None = None) -> Iterator[Path]:
+    """Stage a frozen snapshot in sealed Linux shared memory before device allocation.
+
+    Keep the context open until all consumers have finished. Consumers must be
+    able to open the producer's /proc/<pid>/fd entries on the same host.
+    Set temp_dir to place the temporary links in a shared working directory.
+    """
+    if not hasattr(os, "memfd_create") or not hasattr(os, "preadv"):
+        raise RuntimeError("staging golden data requires Linux memfd and preadv")
+    root = Path(data_dir)
+    if not (root / "in").is_dir():
+        raise ValueError(f"golden_data input directory does not exist: {root / 'in'}")
+    # Remove the links before allowing any of their descriptor numbers to be reused.
+    with ExitStack() as live, tempfile.TemporaryDirectory(prefix="golden-stage-", dir=temp_dir) as tmp:
+        dest = Path(tmp)
+        for subdir in ("in", "out"):
+            if not (root / subdir).is_dir():
+                continue
+            (dest / subdir).mkdir()
+            paths = sorted((root / subdir).glob("*.pt"))
+            for start in range(0, len(paths), _MAX_HOST_IO_WORKERS):
+                with ExitStack() as sources:
+                    pending = []
+                    groups = []
+                    for path in paths[start : start + _MAX_HOST_IO_WORKERS]:
+                        source = sources.enter_context(path.open("rb"))
+                        stamp = os.fstat(source.fileno())
+                        size = stamp.st_size
+                        target = sources.enter_context(_sealed_input(dest / subdir / path.name, live))
+                        fd = target.fileno()
+                        os.posix_fallocate(fd, 0, size)
+                        pending.append((source, stamp))
+                        groups.append([
+                            (source, fd, off, min(_SHARE_CHUNK_BYTES, size - off))
+                            for off in range(0, size, _SHARE_CHUNK_BYTES)
+                        ])
+                    _map_parallel(_stage_chunk, _interleave_chunks(groups))
+                    for source, stamp in pending:
+                        current = os.fstat(source.fileno())
+                        if (current.st_size, current.st_mtime_ns) != (stamp.st_size, stamp.st_mtime_ns):
+                            raise OSError(f"Snapshot changed during staging: {source.name}")
+        yield dest
+
+
+def _load_replay_inputs(
+    directory: Path, specs: list[TensorSpec], replay: _ReplayInputs | None, materialize: bool,
+) -> dict[str, torch.Tensor]:
+    tensors = {}
+    # Bound the number of pinned files independently of the number of storage chunks.
+    for start in range(0, len(specs), _MAX_HOST_IO_WORKERS):
+        batch = specs[start : start + _MAX_HOST_IO_WORKERS]
+        with ExitStack() as files:
+            opened = {s.name: files.enter_context((directory / f"{s.name}.pt").open("rb")) for s in batch}
+
+            def load(spec: TensorSpec) -> _ReplayInput:
+                return _load_replay_input(
+                    opened[spec.name], materialize=materialize,
+                    readonly=replay is not None and spec.is_resident and not spec.is_output,
+                )
+
+            workers = _host_io_workers(_MAX_HOST_IO_WORKERS if materialize else len(batch))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                groups = []
+                for spec, item in zip(batch, pool.map(load, batch), strict=True):
+                    name = spec.name
+                    tensors[name] = item.value
+                    if replay is not None:
+                        if item.mapped:
+                            replay.mapped.add(name)
+                        if item.upload is not None:
+                            replay.readonly[name] = item.upload
+                    if item.read_offset is not None:
+                        buf = memoryview(item.value.detach().reshape(-1).view(torch.uint8).numpy())
+                        groups.append([
+                            (opened[name], item.read_offset + off, buf[off : off + _SHARE_CHUNK_BYTES])
+                            for off in range(0, len(buf), _SHARE_CHUNK_BYTES)
+                        ])
+                list(pool.map(_read_snapshot_chunk, _interleave_chunks(groups)))
+    return tensors
 
 
 def _required_files(spec: TensorSpec | ScalarSpec) -> list[tuple[str, str]]:
@@ -260,10 +648,10 @@ def _stale_cpps(work_dir: Path, *, platform: str) -> list[Path]:
     """Find missing or outdated generated binaries using registered code identities.
 
     Generated kernels may have several registrations sharing one content-keyed
-    binary. Require a fresh sidecar for every distinct code contract and the
-    replay platform, using PyPTO's own identity function. Plain kernels and
-    orchestration retain their legacy sibling naming. External, builtin and VPTO helper caches
-    belong to the runtime.
+    binary. Check each code contract and platform against the paths used by
+    PyPTO. Onboard assembly may store the linked ELF only in the build cache.
+    The runtime verifies the binary context and content before use. External,
+    builtin and VPTO helper caches belong to the runtime.
     """
     stale: list[Path] = []
     # L3 artifacts contain one complete chip build per next_levels/{rank}.
@@ -275,6 +663,7 @@ def _stale_cpps(work_dir: Path, *, platform: str) -> list[Path]:
         sidecars: dict[Path, set[tuple[Path, ...]]] = {}
         config_path = base / "kernel_config.py"
         if config_path.is_file():
+            from pypto._external_source import kernel_binary_cache_path
             from pypto.runtime._artifact_sources import read_kernel_config
             from pypto.runtime.device_runner import (
                 _generated_cache_identity,
@@ -290,9 +679,16 @@ def _stale_cpps(work_dir: Path, *, platform: str) -> list[Path]:
                     continue
                 stem = source.stem
                 if _generated_code_key(kernel) is not None:
-                    stem += f"_{_generated_cache_identity(kernel)}"
-                    suffix = ".so" if platform.endswith("sim") else ".o"
-                    expected.add((source.with_name(stem + suffix),))
+                    identity = _generated_cache_identity(kernel)
+                    stem += f"_{identity}"
+                    if platform.endswith("sim"):
+                        expected.add((source.with_name(stem + ".so"),))
+                    else:
+                        binary = kernel_binary_cache_path(
+                            base / "cache", source=source, core_type=kernel["core_type"],
+                            func_id=identity, platform=platform, external=False,
+                        )
+                        expected.add((binary, source.with_name(stem + ".o")))
                 else:
                     expected.add((source.with_name(stem + ".so"), source.with_name(stem + ".o")))
 
@@ -398,6 +794,9 @@ def _prepare_inputs(
     work_dir: Path,
     save_data: bool = True,
     require_outputs: bool = True,
+    *,
+    replay: _ReplayInputs | None = None,
+    return_tensors: bool = False,
 ) -> tuple[dict[str, torch.Tensor], dict[str, ScalarSpec]]:
     """Build the dispatch buffers and effective scalars for the runtime stage.
 
@@ -442,8 +841,9 @@ def _prepare_inputs(
     # Load inputs + inout initial values from {dir}/in/. A pure output carries
     # no input data, so its host buffer -- the read-back destination -- stays
     # zero-init rather than re-running the spec's init_value.
-    input_names = [s.name for s in tensor_specs if s.is_input]
-    tensors = _load_tensors(data_dir, "in", input_names)
+    inputs = [s for s in tensor_specs if s.is_input]
+
+    tensors = _load_replay_inputs(data_dir / "in", inputs, replay, return_tensors)
     for spec in tensor_specs:
         if not spec.is_input:
             tensors[spec.name] = torch.zeros(spec.shape, dtype=spec.dtype)
@@ -952,10 +1352,14 @@ def _benchmark_and_report(
     """
     from pypto.runtime import benchmark
 
+    pre_share_outputs: dict[str, torch.Tensor] = {}
     if l3:
         # The forked workers read these buffers through the inherited mapping;
         # validation (already done) read the device outputs back from them.
-        _share_in_place(tensors)
+        pre_share_outputs = {n: tensors[n] for n in _output_spec_names(specs) if n in tensors}
+        _share_in_place(tensors, preserve_storage=set(pre_share_outputs))
+    caller_output_views = {n: orig for n, orig in pre_share_outputs.items() if tensors.get(n) is not orig}
+    del pre_share_outputs
     ordered = _ordered_args(specs, tensors, scalar_specs_eff, ctypes_scalars=not l3)
     # Benchmarks model serving's steady-state dispatch: retain CommDomains
     # across rounds and let kernels clear their own signal windows.
@@ -978,6 +1382,7 @@ def _benchmark_and_report(
                 raise
             print(f"[RUN]   benchmark unavailable: {e}", flush=True)
             stats = None
+    _sync_caller_outputs(caller_output_views, tensors)
     if stats is None:
         return None
     _report_bench(stats, compiled, l3=l3, resident=False)
@@ -1277,21 +1682,191 @@ def _run_benchmark_l3(
     )
 
 
-def _share_in_place(tensors: dict[str, torch.Tensor]) -> None:
-    """Make every tensor shared-memory in place (required by the prepared L3 worker).
+def _output_spec_names(specs: Sequence[TensorSpec | ScalarSpec]) -> set[str]:
+    return {
+        s.name for s in specs if isinstance(s, TensorSpec) and s.direction is not None and s.is_output
+    }
 
-    A prepared :class:`~pypto.runtime.distributed_runner.DistributedWorker` reads
-    per-call IO and resident-weight upload sources through the shared mapping the
-    forked chip worker inherits at ``prepare()``, so each buffer must be CPU,
-    contiguous and ``share_memory_()`` *before* the fork. Replaces any
-    non-contiguous / non-shared tensor with a contiguous shared copy in the same
-    dict, so the caller's later :func:`_validate` reads the device-written
-    outputs back from these same buffers.
-    """
-    for name, t in list(tensors.items()):
-        if t.is_shared() and t.is_contiguous():
-            continue
-        tensors[name] = t.cpu().contiguous().share_memory_()
+
+def _covers_full_cpu_storage(tensor: torch.Tensor) -> bool:
+    return (
+        tensor.device.type == "cpu"
+        and tensor.is_contiguous()
+        and tensor._base is None
+        and tensor.storage_offset() == 0
+        and tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
+    )
+
+
+def _sync_caller_outputs(
+    caller_outputs: Mapping[str, torch.Tensor],
+    tensors: Mapping[str, torch.Tensor],
+) -> None:
+    if not caller_outputs:
+        return
+    caller_inf = torch.is_inference_mode_enabled()
+    for name, orig in caller_outputs.items():
+        cur = tensors.get(name)
+        if cur is not None and cur is not orig:
+            with torch.inference_mode(caller_inf or orig.is_inference()), torch.no_grad():
+                orig.copy_(cur)
+
+
+def _interleave_chunks(groups: list[list[Any]]) -> list[Any]:
+    max_len = max((len(g) for g in groups), default=0)
+    return [g[i] for i in range(max_len) for g in groups if i < len(g)]
+
+
+def _share_in_place(
+    tensors: dict[str, torch.Tensor],
+    *,
+    overrides: dict[str, torch.Tensor] | None = None,
+    readonly: Set[str] = frozenset(),
+    mapped: Set[str] = frozenset(),
+    preserve_storage: Set[str] = frozenset(),
+) -> None:
+    """Stage each upload in its owning dictionary, releasing private copies wave by wave."""
+    owners = dict.fromkeys(tensors, tensors)
+    if overrides:
+        owners.update(dict.fromkeys(overrides, overrides))
+    pending_names: list[str] = []
+    readonly_prefault: list[torch.Tensor] = []
+    total_bytes = 0
+    for name, owner in owners.items():
+        t = owner[name]
+        if t.device.type == "cpu" and t.is_contiguous():
+            if name in readonly:
+                if t.nbytes > 0:
+                    readonly_prefault.append(t)
+                continue
+            if t.is_shared():
+                continue
+            # detach() and pre-existing views can alias a full tensor even with _base=None.
+            # share_memory_ moves the storage for all aliases, set_ only moves one tensor.
+            if name in preserve_storage and _covers_full_cpu_storage(t):
+                t.share_memory_()
+                continue
+        pending_names.append(name)
+        total_bytes += t.numel() * t.element_size()
+
+    if not pending_names and not readonly_prefault:
+        return
+    if not readonly_prefault and total_bytes < _PARALLEL_SHARE_THRESHOLD_BYTES:
+        for name in pending_names:
+            orig = owners[name][name]
+            src = orig.cpu() if orig.device.type != "cpu" else orig
+            shared = (src if src.is_contiguous() else src.contiguous()).share_memory_()
+            if shared is not orig:
+                owners[name][name] = shared
+        return
+
+    caller_inf = torch.is_inference_mode_enabled()
+
+    def _run_share_task(item: tuple[torch.Tensor | None, torch.Tensor, int, int]) -> None:
+        dst_chunk, src_chunk, madv_ptr, madv_len = item
+        if madv_len > 0:
+            _madvise_willneed(madv_ptr, madv_len)
+        with torch.inference_mode(caller_inf), torch.no_grad():
+            if dst_chunk is None:
+                _ = int(src_chunk.sum().item())
+            else:
+                dst_chunk.copy_(src_chunk)
+
+    waves: list[list[str]] = []
+    cur_wave: list[str] = []
+    cur_bytes = 0
+    for name in pending_names:
+        item_bytes = owners[name][name].nbytes
+        if cur_wave and cur_bytes + item_bytes > _SHARE_WAVE_BYTES:
+            waves.append(cur_wave)
+            cur_wave, cur_bytes = [], 0
+        cur_wave.append(name)
+        cur_bytes += item_bytes
+    if cur_wave:
+        waves.append(cur_wave)
+
+    prefault_groups = [
+        [
+            (None, ro_u8[off:end:4096], base_ptr + off, end - off)
+            for off in range(0, ro.nbytes, _SHARE_CHUNK_BYTES)
+            for end in (min(off + _SHARE_CHUNK_BYTES, ro.nbytes),)
+        ]
+        for ro in readonly_prefault
+        for ro_u8 in (ro.detach().reshape(-1).view(torch.uint8),)
+        for base_ptr in (int(ro_u8.data_ptr()),)
+    ]
+    prefault_tasks = _interleave_chunks(prefault_groups)
+    est_chunks = sum(
+        max(1, (owners[n][n].nbytes + _SHARE_CHUNK_BYTES - 1) // _SHARE_CHUNK_BYTES)
+        for n in pending_names
+    ) + len(prefault_tasks)
+
+    def _exec(
+        tasks: list[tuple[torch.Tensor | None, torch.Tensor, int, int]],
+        pool: ThreadPoolExecutor | None,
+    ) -> None:
+        if pool is None or len(tasks) <= 1:
+            for task in tasks:
+                _run_share_task(task)
+        else:
+            list(pool.map(_run_share_task, tasks))
+
+    def _run_wave(wave: list[str], pool: ThreadPoolExecutor | None) -> None:
+        wave_groups: list[list[tuple[torch.Tensor | None, torch.Tensor, int, int]]] = []
+        commits: list[tuple[str, torch.Tensor, bool, torch.UntypedStorage, tuple[int, ...], torch.Tensor]] = []
+        for name in wave:
+            orig = owners[name][name]
+            if orig.device.type == "cpu" and orig.is_contiguous() and orig.is_shared():
+                continue
+            is_cpu_contig = orig.device.type == "cpu" and orig.is_contiguous()
+            rebind = _covers_full_cpu_storage(orig)
+            src = orig if is_cpu_contig else orig.cpu().contiguous()
+            is_mmap = is_cpu_contig and name in mapped
+            nbytes = src.nbytes
+            storage = torch.UntypedStorage._new_shared(max(1, nbytes))
+            shape = tuple(src.shape)
+            with torch.inference_mode(False):
+                dst = torch.empty((0,), dtype=src.dtype).set_(storage, 0, shape)
+                if nbytes > 0:
+                    src_u8 = src.detach().reshape(-1).view(torch.uint8)
+                    dst_u8 = dst.reshape(-1).view(torch.uint8)
+                    base_ptr = int(src_u8.data_ptr())
+                    wave_groups.append(
+                        [
+                            (
+                                dst_u8[off:end],
+                                src_u8[off:end],
+                                base_ptr + off if is_mmap else 0,
+                                end - off if is_mmap else 0,
+                            )
+                            for off in range(0, nbytes, _SHARE_CHUNK_BYTES)
+                            for end in (min(off + _SHARE_CHUNK_BYTES, nbytes),)
+                        ]
+                    )
+            commits.append((name, orig, rebind, storage, shape, dst))
+        _exec(_interleave_chunks(wave_groups), pool)
+        for name, orig, rebind, storage, shape, dst in commits:
+            if rebind:
+                with torch.inference_mode(caller_inf or orig.is_inference()), torch.no_grad():
+                    orig.set_(storage, 0, shape)
+            else:
+                owners[name][name] = dst
+
+    def _run_all(pool: ThreadPoolExecutor | None) -> None:
+        for wave in waves:
+            _run_wave(wave, pool)
+        _exec(prefault_tasks, pool)
+
+    if est_chunks <= 1:
+        _run_all(None)
+        return
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        with ThreadPoolExecutor(max_workers=_host_io_workers(est_chunks)) as pool:
+            _run_all(pool)
+    finally:
+        torch.set_num_threads(prev_threads)
 
 
 def _strip_ssa_suffix(name: str) -> str:
@@ -1557,16 +2132,146 @@ def _packed_resident_inputs(
         return {}
     infos, _, _ = compiled._get_metadata()
     shapes = {_strip_ssa_suffix(info.name): info.shape for info in infos}
-    packed = {}
+    active: list[TensorSpec] = []
     for spec in candidates:
         assert spec.upload_shape is not None and spec.pack_for_upload is not None
-        if not _matches_shape(tuple(shapes[spec.name]), spec.upload_shape):
-            continue
-        value = spec.pack_for_upload(tensors)
+        if _matches_shape(tuple(shapes[spec.name]), spec.upload_shape):
+            active.append(spec)
+    if not active:
+        return {}
+
+    caller_inf = torch.is_inference_mode_enabled()
+    caller_grad = torch.is_grad_enabled()
+
+    def _pack_one(spec: TensorSpec) -> tuple[str, torch.Tensor]:
+        assert spec.upload_shape is not None and spec.pack_for_upload is not None
+        with torch.inference_mode(caller_inf), torch.set_grad_enabled(caller_grad):
+            value = spec.pack_for_upload(tensors)
         if tuple(value.shape) != tuple(spec.upload_shape) or value.dtype != spec.dtype:
-            raise ValueError(f"packed tensor {spec.name!r} must have shape {spec.upload_shape} and dtype {spec.dtype}")
-        packed[spec.name] = value
-    return packed
+            raise ValueError(
+                f"packed tensor {spec.name!r} must have shape {spec.upload_shape} and dtype {spec.dtype}"
+            )
+        return spec.name, value
+
+    if len(active) == 1:
+        name, value = _pack_one(active[0])
+        return {name: value}
+
+    workers = _host_io_workers(len(active))
+    prev_threads = torch.get_num_threads()
+    torch.set_num_threads(max(1, prev_threads // workers))
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            pairs = list(pool.map(_pack_one, active))
+    finally:
+        torch.set_num_threads(prev_threads)
+    return dict(pairs)
+
+
+def _prepare_accepts_inherited_host_tensors(compiled: Any) -> bool:
+    """Return True when *compiled.prepare* supports ``inherited_host_tensors``."""
+    prepare_fn = getattr(compiled, "prepare", None)
+    if not callable(prepare_fn):
+        return False
+    try:
+        params = inspect.signature(inspect.unwrap(prepare_fn)).parameters
+    except (TypeError, ValueError):
+        return False
+    if "inherited_host_tensors" in params:
+        return True
+    has_varkw = any(param.kind == inspect.Parameter.VAR_KEYWORD for param in params.values())
+    return has_varkw and getattr(type(compiled), "__module__", "").startswith("pypto.")
+
+
+def _inherited_upload_entries(
+    upload: dict[str, torch.Tensor], readonly: set[str],
+) -> tuple[Any, ...]:
+    """Build ``inherited_host_tensors`` entries with verified cross-process ``MAP_SHARED`` backing."""
+    ro_cls = _readonly_host_tensor_cls()
+    vmas: list[tuple[int, int]] | None = None
+    vmas_loaded = False
+    entries: list[Any] = []
+    for name in sorted(upload):
+        t = upload[name]
+        if t.device.type != "cpu" or not t.is_contiguous() or t.nbytes <= 0:
+            continue
+        if name in readonly:
+            if ro_cls is not None:
+                entries.append(ro_cls(t))
+            continue
+        if not t.is_shared():
+            continue
+        if not vmas_loaded:
+            vmas = _proc_writable_shared_vmas()
+            vmas_loaded = True
+        if _vmas_cover_range(vmas, int(t.data_ptr()), int(t.nbytes)):
+            entries.append(t)
+    return tuple(entries)
+
+
+def _upload_resident_specs(
+    rt: Any,
+    resident_specs: list[TensorSpec],
+    pure_out_names: set[str],
+    upload: dict[str, torch.Tensor],
+    packed_names: set[str],
+    resident_handles: list[tuple[str, Any, bool, int]],
+) -> None:
+    """Allocate and upload *resident_specs*, grouping single-card uploads into one ordered task per worker."""
+    if not resident_specs:
+        return
+    for s in resident_specs:
+        if s.resident == "stacked" and s.name not in pure_out_names and not hasattr(rt, "alloc_stacked_tensor"):
+            raise ValueError(
+                f"TensorSpec {s.name!r}: resident=\"stacked\" needs a pypto runtime "
+                f"exposing DistributedWorker.alloc_stacked_tensor; this runtime lacks it."
+            )
+
+    def _alloc_single(s: TensorSpec) -> tuple[str, Any, bool, int]:
+        wid = int(s.resident)
+        shape = tuple(upload[s.name].shape if s.name in packed_names else s.shape)
+        init = None if s.name in pure_out_names else upload[s.name]
+        return (s.name, rt.alloc_tensor(shape, s.dtype, init=init, worker_id=wid), False, wid)
+
+    def _flush_single_batch(batch: list[TensorSpec]) -> None:
+        if not batch:
+            return
+        groups: dict[int, list[int]] = {}
+        for idx, spec in enumerate(batch):
+            groups.setdefault(int(spec.resident), []).append(idx)
+        if len(groups) <= 1:
+            resident_handles.extend(_alloc_single(s) for s in batch)
+            return
+        lock = threading.Lock()
+        slots: list[tuple[str, Any, bool, int] | None] = [None] * len(batch)
+        start_idx = len(resident_handles)
+
+        def _run_group(indices: list[int]) -> None:
+            for idx in indices:
+                entry = _alloc_single(batch[idx])
+                with lock:
+                    slots[idx] = entry
+                    resident_handles.append(entry)
+
+        with ThreadPoolExecutor(max_workers=min(_MAX_RESIDENT_UPLOAD_WORKERS, len(groups))) as pool:
+            list(pool.map(_run_group, groups.values()))
+        with lock:
+            resident_handles[start_idx:] = [e for e in slots if e is not None]
+
+    single_batch: list[TensorSpec] = []
+    for s in resident_specs:
+        if s.resident == "stacked":
+            _flush_single_batch(single_batch)
+            single_batch.clear()
+            handle = (
+                _alloc_empty_stacked_tensor(rt, s)
+                if s.name in pure_out_names
+                else rt.alloc_stacked_tensor(upload[s.name])
+            )
+            resident_handles.append((s.name, handle, True, 0))
+        else:
+            single_batch.append(s)
+    _flush_single_batch(single_batch)
 
 
 def _run_l3_resident(
@@ -1585,6 +2290,7 @@ def _run_l3_resident(
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     readback_outputs: bool = False,
+    replay: _ReplayInputs | None = None,
 ) -> Any:
     """Dispatch an L3 program keeping resident weights device-resident.
 
@@ -1623,17 +2329,31 @@ def _run_l3_resident(
         )
 
     # Per-call IO + resident upload sources must be shared memory before prepare().
-    packed = _packed_resident_inputs(compiled, specs, tensors)
-    upload = {**tensors, **packed} if packed else tensors
-    _share_in_place(upload)
-    if packed:
-        # Preserve logical inputs for comparisons and expose shared outputs to the caller.
-        tensors.update((name, value) for name, value in upload.items() if name not in packed)
-
     pure_out_names = _l3_pure_out_names(compiled)
     run_config = cfg
     tensor_specs = [spec for spec in specs if isinstance(spec, TensorSpec)]
     resident_specs = [spec for spec in tensor_specs if spec.is_resident]
+    pre_share_outputs = {n: tensors[n] for n in _output_spec_names(tensor_specs) if n in tensors}
+    resident_out_names = _output_spec_names(resident_specs)
+    overrides = _packed_resident_inputs(compiled, specs, tensors)
+    packed_names = set(overrides)
+    readonly = set()
+    mapped = set()
+    if replay is not None:
+        readonly = replay.readonly.keys() - packed_names
+        overrides.update((name, replay.readonly[name]) for name in readonly)
+        mapped = replay.mapped - packed_names
+    caller_outputs = {
+        s.name for s in tensor_specs
+        if replay is None and s.name in pre_share_outputs and s.init_value is not None
+    }
+    _share_in_place(
+        tensors, overrides=overrides, readonly=readonly, mapped=mapped, preserve_storage=caller_outputs,
+    )
+    upload = {**tensors, **overrides} if overrides else tensors
+    res_views = {n: o for n, o in pre_share_outputs.items() if n in resident_out_names and tensors.get(n) is not o}
+    io_views = {n: o for n, o in pre_share_outputs.items() if n not in resident_out_names and tensors.get(n) is not o}
+    del pre_share_outputs
     bench = _bench_enabled() if benchmark_enabled is None else benchmark_enabled
 
     def _dispatch_resident(
@@ -1666,6 +2386,10 @@ def _run_l3_resident(
             prepare_kwargs.update(_persistent_window_options(compiled.prepare, reset))
         if window_sources is not None and not external_windows:
             prepare_kwargs["window_sources"] = window_sources
+        if upload and _prepare_accepts_inherited_host_tensors(compiled):
+            inherited = _inherited_upload_entries(upload, readonly)
+            if inherited:
+                prepare_kwargs["inherited_host_tensors"] = inherited
         with _rank_start(compiled, run_config):
             if prepare_kwargs:
                 # Prewarm the runtime arena with the same ring sizing the dispatch uses.
@@ -1699,31 +2423,9 @@ def _run_l3_resident(
                     external_tensors = {
                         buf.name: external_domain.tensor(buf.name) for buf in buffers
                     }
-                for s in resident_specs:
-                    if s.resident == "stacked":
-                        # Leading-dim sharded: shard i of a [world_size, *tail] weight
-                        # placed on card i (identity worker_ids), matching a
-                        # ``for r: child(x[r], device=r)`` orchestrator.
-                        if s.name in pure_out_names:
-                            handle = _alloc_empty_stacked_tensor(rt, s)
-                        elif not hasattr(rt, "alloc_stacked_tensor"):
-                            raise ValueError(
-                                f"TensorSpec {s.name!r}: resident=\"stacked\" needs a pypto runtime "
-                                f"exposing DistributedWorker.alloc_stacked_tensor; this runtime lacks it."
-                            )
-                        else:
-                            handle = rt.alloc_stacked_tensor(upload[s.name])
-                        resident_handles.append((s.name, handle, True, 0))
-                    else:
-                        # Whole-tensor resident on a single card: resident is the int
-                        # worker id (0, 1, ...) the consuming kernel is dispatched to.
-                        wid = int(s.resident)
-                        init = None if s.name in pure_out_names else upload[s.name]
-                        handle = rt.alloc_tensor(
-                            tuple(packed[s.name].shape if s.name in packed else s.shape),
-                            s.dtype, init=init, worker_id=wid,
-                        )
-                        resident_handles.append((s.name, handle, False, wid))
+                _upload_resident_specs(
+                    rt, resident_specs, pure_out_names, upload, packed_names, resident_handles
+                )
                 # Resident weights replace their host buffer in the arg list;
                 # everything else stays per-call IO / scalars.
                 nz_names = {
@@ -1769,8 +2471,12 @@ def _run_l3_resident(
                     except Exception as e:  # noqa: BLE001 — best-effort cleanup
                         print(f"[RUN] warning: failed to free resident tensor {name}: {e}", flush=True)
 
-    def _readback_and_validate(rt: Any, resident_handles: list[tuple[str, Any, bool, int]]) -> None:
+    def _readback_and_sync(rt: Any, resident_handles: list[tuple[str, Any, bool, int]]) -> None:
         _readback_resident_outputs(rt, resident_specs, resident_handles, tensors)
+        _sync_caller_outputs(res_views, tensors)
+
+    def _readback_and_validate(rt: Any, resident_handles: list[tuple[str, Any, bool, int]]) -> None:
+        _readback_and_sync(rt, resident_handles)
         if golden_outputs is not None:
             _validate(
                 tensor_specs, tensors, golden_outputs, rtol, atol, compare_fn, scalar_specs_eff,
@@ -1780,6 +2486,7 @@ def _run_l3_resident(
     if not bench:
         def _plain_dispatch(rt: Any, ordered_args: Callable, resident_handles: list) -> None:
             rt(*ordered_args(None), config=run_config)
+            _sync_caller_outputs(io_views, tensors)
             if golden_outputs is not None or readback_outputs:
                 _readback_and_validate(rt, resident_handles)
 
@@ -1815,14 +2522,16 @@ def _run_l3_resident(
             dispatch_index += 1
 
         _run_one()
+        _sync_caller_outputs(io_views, tensors)
         if golden_outputs is not None:
             _readback_and_validate(rt, resident_handles)
         for _ in range(warmup - 1):
             _run_one()
         for _ in range(rounds):
             _run_one()
+        _sync_caller_outputs(io_views, tensors)
         if readback_outputs:
-            _readback_resident_outputs(rt, resident_specs, resident_handles, tensors)
+            _readback_and_sync(rt, resident_handles)
 
     prior_level = current_level()
     configure_log(_STRACE_LOG_LEVEL)
@@ -1920,7 +2629,10 @@ def _compute_golden(
         if data_dir is not None:
             print(f"[RUN]   cache hit: {data_dir / 'out'}", flush=True)
             output_names = [s.name for s in tensor_specs if s.is_output]
-            return _load_tensors(data_dir, "out", output_names)
+            outputs = _map_parallel(
+                lambda name: torch.load(data_dir / "out" / f"{name}.pt", weights_only=True), output_names
+            )
+            return dict(zip(output_names, outputs, strict=True))
 
         scratch: dict[str, Any] = {}
         for spec in specs:
@@ -2111,11 +2823,12 @@ def _run_pipeline(
     if inputs_only_replay:
         print("[RUN]   golden_data has no out/: reusing inputs only", flush=True)
 
+    replay = _ReplayInputs() if data_dir is not None else None
     try:
         with _Stage("generate inputs"):
             tensors, scalar_specs_eff = _prepare_inputs(
                 specs, tensor_specs, scalar_specs, data_dir, work_dir, save_data,
-                require_outputs=not inputs_only_replay,
+                require_outputs=not inputs_only_replay, replay=replay, return_tensors=return_tensors,
             )
     except ValueError as e:
         return _fail(str(e))
@@ -2175,6 +2888,7 @@ def _run_pipeline(
                     persistent=persistent,
                     reset_persistent_windows=reset_persistent_windows,
                     readback_outputs=return_tensors,
+                    replay=replay,
                 )
             except (AssertionError, ValueError) as e:
                 return _fail(str(e))
@@ -2433,3 +3147,22 @@ def run(
             return_tensors=return_tensors,
             prepare_device_dispatch=prepare_device_dispatch,
         )
+
+
+def _main(argv: Sequence[str] | None = None) -> int:
+    import argparse  # noqa: PLC0415
+
+    parser = argparse.ArgumentParser(description="Golden harness off-device utilities.")
+    parser.add_argument(
+        "--prewarm-golden-data",
+        type=Path,
+        required=True,
+        help="Populate OS page cache on CPU for any cold .pt files before device submission.",
+    )
+    args = parser.parse_args(argv)
+    prewarm_golden_data(args.prewarm_golden_data)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

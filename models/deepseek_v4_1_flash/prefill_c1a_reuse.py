@@ -14,7 +14,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 from config import (
-    CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, MAP_DYN,
+    CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN,
     CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
 )
@@ -149,9 +149,8 @@ def l2_prefill_c1a_reuse(
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    q_compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
+    q_gathered_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -191,7 +190,7 @@ def l2_prefill_c1a_reuse(
         _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
     if active > 0:
         _merged = merge_prefill_indices(
-            merged_work, q_window_indices, q_compressed_indices, main_map, main_offset, active,
+            merged_work, q_window_indices, q_gathered_indices, main_offset, active,
         )
     zero_bf16_padding(kv_hidden, active)
     prefill_c1a_reuse(
@@ -205,7 +204,6 @@ def l2_prefill_c1a_reuse(
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
     )
     zero_bf16_padding(output, active)
-
 
 
 @pl.jit.host
@@ -238,9 +236,8 @@ def l3_prefill_c1a_reuse(
     wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 64, D], pl.INT16],
     history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, T_DYN, 128], pl.INT32],
-    q_compressed_indices: pl.Tensor[[RANKS_DYN, T_DYN, INDEX_TOPK], pl.INT32],
+    q_gathered_indices: pl.Tensor[[RANKS_DYN, T_DYN, INDEX_TOPK], pl.INT32],
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -272,8 +269,8 @@ def l3_prefill_c1a_reuse(
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
-            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
-            q_compressed_indices[rank],
+            history_slots[rank], main_slots[rank], q_window_indices[rank],
+            q_gathered_indices[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
             compressed_cache[rank],
             window_cache[rank],
@@ -410,9 +407,8 @@ def l2_prefill_c1a_reuse_cp(
     q_rope_sin: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[LOCAL_T_DYN, 128], pl.INT32],
-    q_compressed_indices: pl.Tensor[[LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
+    q_gathered_indices: pl.Tensor[[LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
     q_token_count: pl.Tensor[[1], pl.INT32],
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -463,7 +459,7 @@ def l2_prefill_c1a_reuse_cp(
         _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
     if local_tokens > 0:
         _merged = merge_prefill_indices(
-            merged_work, q_window_indices, q_compressed_indices, main_map, main_offset, local_tokens,
+            merged_work, q_window_indices, q_gathered_indices, main_offset, local_tokens,
         )
     zero_bf16_padding(kv_hidden, local_tokens)
     prefill_c1a_reuse_cp(
@@ -478,7 +474,6 @@ def l2_prefill_c1a_reuse_cp(
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
     )
     retire_prefill_signals(output, cp_hidden_arrived, cp_group_base, cp_rank, group_size=CP_SIZE, projected=True)
-
 
 
 @pl.jit.host
@@ -514,9 +509,8 @@ def l3_prefill_c1a_reuse_cp(
     q_rope_sin: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, 128], pl.INT32],
-    q_compressed_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
+    q_gathered_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
     q_token_count: pl.Tensor[[RANKS_DYN, 1], pl.INT32],
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -557,8 +551,8 @@ def l3_prefill_c1a_reuse_cp(
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             q_rope_cos[rank], q_rope_sin[rank],
-            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
-            q_compressed_indices[rank], q_token_count[rank],
+            history_slots[rank], main_slots[rank], q_window_indices[rank],
+            q_gathered_indices[rank], q_token_count[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
             compressed_cache[rank],
             cp_hidden_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
@@ -567,7 +561,6 @@ def l3_prefill_c1a_reuse_cp(
             output[rank], next_residual[rank], next_post_mix[rank], next_residual_mix[rank], next_pre_mix[rank],
             device=rank,
         )
-
 
 
 if __name__ == "__main__":
@@ -616,6 +609,7 @@ if __name__ == "__main__":
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--save-data", action="store_true")
+    parser.add_argument("--runtime-dir", help="pre-compiled build_output directory to replay without recompiling")
     parser.add_argument("--golden-data", help="replay a compatible data directory containing in/ and out/")
     parser.add_argument("--enable-chip-swimlane", type=int, default=0, choices=range(5))
     parser.add_argument("--enable-dep-gen", action="store_true")
@@ -637,6 +631,7 @@ if __name__ == "__main__":
         specs=build_c1a_specs(args, entry, mode="reuse"),
         golden_fn=lambda tensors: golden_prefill_attention_hc(tensors, attention_golden),
         compile_only=args.compile_only,
+        runtime_dir=args.runtime_dir,
         save_data=args.save_data,
         golden_data=args.golden_data,
         config=dict(

@@ -99,7 +99,8 @@ Python directly. A queue error is not a reason to bypass its device locks.
 
 ### With task-submit
 
-- Read `task-submit --help` and `task-submit --devices status` for this host.
+- Before the first submission on this host, read `task-submit --help`, then
+  `task-submit --skill`. Check the pool with `task-submit --devices status`.
   Use `--device auto --device-num N`, or an explicit device list when supplied
   by the user. Preserve the pool's whitelist, blacklist, and fixed sequences.
 - Pass the allocated device list through the target's device argument using
@@ -108,6 +109,44 @@ Python directly. A queue error is not a reason to bypass its device locks.
 - Preserve the selected Python, CANN, PyPTO, and pinned `PTOAS_ROOT` environment
   in the job. In particular, an inherited `PTOAS_ROOT` takes precedence over
   `task-submit --ptoas`.
+
+#### Prepare Golden replay inputs before reserving devices
+
+**We strongly recommend adding `golden.stage_golden_data()` to the CPU
+submitter for large model replays.** Stage the snapshot before `task-submit`
+so the job can use sealed shared memory even after a long queue wait. This
+keeps bulk disk reads outside the NPU reservation.
+
+1. Check the [staging requirements](../../../docs/run-and-validate/save-and-replay.md#stage-a-snapshot-before-device-allocation).
+   The job needs same-host access to the submitter's `/proc/<pid>/fd`, enough
+   RAM for the snapshot and runtime buffers, and a descriptor per file.
+   If the entry lacks replay support, add `--golden-data` and forward it to
+   `golden.run` when editing the entry is in scope.
+2. Pass the yielded directory as `--golden-data` (or `golden_data` in Python).
+   Use this path in place of the original snapshot path. Keep the submitter
+   and context alive through queueing and execution.
+   Returning a task ID is too early to release the snapshot.
+3. If staging is unavailable, prewarm the original snapshot on CPU with
+   `PYTHONPATH="$PWD" python -m golden --prewarm-golden-data <dir>` and pass
+   the original directory. Cached pages can be evicted while queued.
+
+The queue calls below stand for the submitter's own submission and monitoring
+logic. Keep both inside the context, including for asynchronous submission.
+
+```python
+import golden
+
+with golden.stage_golden_data(snapshot_dir) as staged:
+    task_id = submit_replay(runtime_dir=runtime_dir, golden_data=str(staged))
+    monitor_until_finished(task_id)
+```
+
+Staging needs no prior page-cache prewarm. For a cold-source measurement,
+skip prewarming and verify the source cache state before staging. Keep device
+benchmark warmups independent. Report CPU preparation, queue wait, device
+reservation time and per-round device latency separately.
+
+#### Submit the prepared case
 
 Benchmark submission shape for the default case (substitute the resolved paths and
 platform; shell-quote each path and literal argument):

@@ -15,7 +15,7 @@ import pypto.language.distributed as pld
 
 from utils import make_prefill_plan, prefill_store_tail
 from config import (
-    HIST_DYN, MAIN_DYN, MAP_DYN,
+    HIST_DYN, MAIN_DYN,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN,
     CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES,
 )
@@ -161,7 +161,6 @@ def l2_prefill_swa(
     # Query indices.
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
     # Token metadata and cache.
     kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -202,7 +201,6 @@ def l2_prefill_swa(
     )
 
 
-
 @pl.jit.host
 def l3_prefill_swa(
     # HC input and weights.
@@ -234,7 +232,6 @@ def l3_prefill_swa(
     # Query indices.
     history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, T_DYN, 128], pl.INT32],
     # Token metadata and cache.
     kv_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -263,12 +260,11 @@ def l3_prefill_swa(
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
-            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
+            history_slots[rank], main_slots[rank], q_window_indices[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank], window_cache[rank],
             kv_hidden[rank], output[rank], next_residual[rank], next_post_mix[rank], next_residual_mix[rank], next_pre_mix[rank],
             device=rank,
         )
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -398,7 +394,6 @@ def l2_prefill_swa_cp(
     q_rope_sin: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[LOCAL_T_DYN, 128], pl.INT32],
     q_token_count: pl.Tensor[[1], pl.INT32],
     # Global KV metadata and cache.
@@ -452,7 +447,6 @@ def l2_prefill_swa_cp(
     retire_prefill_signals(output, cp_hidden_arrived, cp_group_base, cp_rank, group_size=CP_SIZE, projected=True)
 
 
-
 @pl.jit.host
 def l3_prefill_swa_cp(
     # HC input and weights.
@@ -486,7 +480,6 @@ def l3_prefill_swa_cp(
     q_rope_sin: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, 128], pl.INT32],
     q_token_count: pl.Tensor[[RANKS_DYN, 1], pl.INT32],
     # Global KV metadata and cache.
@@ -527,7 +520,7 @@ def l3_prefill_swa_cp(
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             q_rope_cos[rank], q_rope_sin[rank],
-            history_slots[rank], main_slots[rank], main_map[rank],
+            history_slots[rank], main_slots[rank],
             q_window_indices[rank], q_token_count[rank],
             kv_rope_cos[rank], kv_rope_sin[rank],
             kv_write_slots[rank], kv_token_count[rank], cp_hidden_window,
@@ -535,7 +528,6 @@ def l3_prefill_swa_cp(
             kv_hidden[rank], output[rank], next_residual[rank], next_post_mix[rank], next_residual_mix[rank], next_pre_mix[rank],
             device=rank,
         )
-
 
 
 def build_swa_specs(args, entry):
@@ -644,7 +636,7 @@ def build_swa_specs(args, entry):
                 plan = make_prefill_plan(inputs["window_indices"], query_lengths[dp_rank], starts[dp_rank],
                                          history_capacity, None, 0,
                                          main_capacity, 1)
-                inputs["window_indices"], inputs["history_slots"], inputs["main_slots"], inputs["main_map"] = plan
+                inputs["window_indices"], inputs["history_slots"], inputs["main_slots"] = plan
                 inputs["kv_token_count"] = torch.tensor([active], dtype=torch.int32)
                 restore = torch.full((tokens,), -1, dtype=torch.int32)
                 for cp_rank, rows in enumerate(group_rows):
@@ -696,7 +688,6 @@ def build_swa_specs(args, entry):
         TensorSpec("q_rope_sin", [ranks, local_tokens, ROPE_DIM // 2], torch.float32),
         TensorSpec("history_slots", [ranks, history_capacity], torch.int32),
         TensorSpec("main_slots", [ranks, main_capacity], torch.int32),
-        TensorSpec("main_map", [ranks, 1], torch.int32),
         TensorSpec("q_window_indices", [ranks, local_tokens, 128], torch.int32),
         TensorSpec("q_token_count", [ranks, 1], torch.int32),
         TensorSpec("kv_rope_cos", [ranks, tokens, ROPE_DIM // 2], torch.float32),
