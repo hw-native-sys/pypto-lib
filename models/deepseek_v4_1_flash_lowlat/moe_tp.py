@@ -179,7 +179,8 @@ def moe_tp(
     scales = pl.create_tensor([slots, T_PAD * (W2_K // MX_GROUP)], dtype=pl.FP8E8M0)
     partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     shared_nz: pl.Tensor[shared_w2.shape, pl.FP8E4M3FN, pl.NZ] = shared_w2[:]
-    with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_moe", sync_start=True, allow_early_resolve=True):
+    workers = pl.system.available_cluster_count()
+    with pl.spmd(workers, name_hint="mega_moe", sync_start=True, allow_early_resolve=True) as partial_ready:
         payload, scales, partial_bf16 = mega_moe(
             x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
             shared_payload, shared_backing, shared_nz, shared_s2, payload, scales, partial_bf16,
@@ -194,7 +195,7 @@ def moe_tp(
             partial_bf16, residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
             next_mix, next_collapsed, next_sq, active_only, collapse=False,
         )
-    return output, active_experts, coefficients, count, shared_backing, scales, mesh_done
+    return output, active_experts, coefficients, count, shared_backing, scales, mesh_done, partial_ready
 
 
 def golden_routes(x, weight, bias, topk):
@@ -276,7 +277,7 @@ def moe_rank(
 ):
     collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     squares = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-    output, ids, coeff, count, shared_scales, routed_scales, _ = moe_tp(
+    output, ids, coeff, count, shared_scales, routed_scales, _mesh_done, _partial_ready = moe_tp(
         residual, mix, function, scale, base, norm, gate_w, bias, w13, s13, w2, s2,
         shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3, next_mix, output,
         mesh_window, mesh_signal, rank, 1, T, CASE_EXPERTS, TOPK, T, 40,

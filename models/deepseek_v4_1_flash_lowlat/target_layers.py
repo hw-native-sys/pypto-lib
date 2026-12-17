@@ -68,6 +68,7 @@ from .input_pack import prepare_compressed_lens
 from .hc import HC_COL_TILE, HC_PARTIAL_STRIDE, clear_hc_padding
 from .moe_tp import moe_tp
 from .rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
+from .weight_prime import prime_next_qkv_prefix
 
 # model config
 D = M.hidden_size
@@ -391,7 +392,8 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            _m_out, _m_ids, _m_coeff, _m_cnt, _m_sh_s, _m_rt_s, previous_mesh_done = moe_tp(
+            (_m_out, _m_ids, _m_coeff, _m_cnt, _m_sh_s, _m_rt_s,
+             previous_mesh_done, partial_ready) = moe_tp(
                 attention_hidden, attention_pre_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                 layer_ffn_norm,
@@ -407,6 +409,8 @@ def decode_encoder(
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 != ENGRAM_LAYERS[0] and layer + 1 != ENGRAM_LAYERS[1], active_only=True,
             )
+            if TP_SIZE == 8 and T == 6:
+                prime_next_qkv_prefix(partial_ready, layer + 1, wq_a, wq_a_scale, wkv, wkv_scale)
     return x_hc, pre_mix, token_rope_cos, token_rope_sin
 
 
@@ -650,7 +654,8 @@ def decode_decoder(
             ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            moe_tp(
+            (_m_out, _m_ids, _m_coeff, _m_cnt, _m_sh_s, _m_rt_s,
+             _mesh_done, partial_ready) = moe_tp(
                 attention_hidden, attention_pre_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                 layer_ffn_norm,
@@ -666,6 +671,8 @@ def decode_decoder(
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 < N_LAYERS, active_only=True,
             )
+            if TP_SIZE == 8 and T == 6:
+                prime_next_qkv_prefix(partial_ready, layer + 1, wq_a, wq_a_scale, wkv, wkv_scale)
         # This residual enters the next layer's attention.
         target_layer = layer + 1
         if target_layer >= DSPARK_TARGET_LAYER_IDS[0] and target_layer <= DSPARK_LAST_TARGET_LAYER:
