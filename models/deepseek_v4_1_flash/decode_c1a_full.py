@@ -15,6 +15,7 @@ import pypto.language as pl
 
 from quant import pack_quantized_cache, unpack_quantized_cache
 
+from rope_tables import rope_row_ids
 from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES,
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
@@ -118,10 +119,12 @@ def decode_c1a_full(
         weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
     latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
+    rope_positions = rope_row_ids(tokens)
     c1a_compressor_publish(
         projected, compressor_norm_weight, latent, compressed_rope_cos, compressed_rope_sin,
         compressed_slots, compressed_cache,
         num_tokens,
+        positions=rope_positions,
     )
     projected_key = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
     project_index_key(latent, index_wk, projected_key, num_tokens, max_workers=8)

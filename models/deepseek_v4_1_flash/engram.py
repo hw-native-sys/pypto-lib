@@ -202,6 +202,8 @@ def _engram_gate_masked(
     x: pl.Tensor,
     out: pl.Tensor,
     lookup: pl.Tensor[[T_DYN, ENGRAM_K], pl.BF16],
+    pre_mix: pl.Tensor,
+    active_rows: pl.Scalar[pl.INDEX],
 ):
     """Run PyPTO gating and preserve zero-lookup BF16 residual rows."""
     tokens = pl.tensor.dim(x, 0)
@@ -249,6 +251,13 @@ def _engram_gate_masked(
             restored = pl.cast(pl.tile.select(active, updated_fp32, saved_fp32), pl.BF16)
             restored_rows = pl.set_validshape(restored, valid_rows, 512)
             pl.store(restored_rows, [row, column], output)
+        padding_start = pl.max(row, active_rows)
+        for padding_row in pl.range(padding_start, row + valid_rows):
+            zero = pl.tile.full([1, 512], dtype=pl.BF16, value=0.0)
+            for column in pl.range(0, HC_MULT * D, 512):
+                pl.store(zero, [padding_row, column], output)
+            coeff_zero = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+            pl.store(pl.set_validshape(coeff_zero, 1, HC_MULT), [padding_row, 0], pre_mix)
     return out
 
 
@@ -2010,24 +2019,18 @@ def engram(
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
     x: pl.Tensor,
     out: pl.Tensor,
-    mask_zero_rows: pl.constexpr,
+    pre_mix: pl.Tensor,
+    active_rows: pl.Scalar[pl.INDEX],
 ):
     """Look up one layer's embeddings, project them, and gate the residual."""
     tokens = pl.tensor.dim(x, 0)
     if tokens > 0:
         kv = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
-        if mask_zero_rows:
-            # Prefill restores original BF16 residuals for zero BF16 lookup rows.
-            lookup = pl.create_tensor([tokens, ENGRAM_K], dtype=pl.BF16)
-        else:
-            lookup = pl.slice(kv, [tokens, ENGRAM_K], [0, 0])
+        lookup = pl.create_tensor([tokens, ENGRAM_K], dtype=pl.BF16)
         projected = engram_pipelined_projection(
-            ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale, kv, lookup, mask_zero_rows, tokens,
+            ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale, kv, lookup, True, tokens,
         )
-        if mask_zero_rows:
-            result = _engram_gate_masked(projected, weight, x, out, lookup)
-        else:
-            result = _engram_gate_unmasked(projected, weight, x, out, tokens)
+        result = _engram_gate_masked(projected, weight, x, out, lookup, pre_mix, active_rows)
     else:
         result = out
     return result

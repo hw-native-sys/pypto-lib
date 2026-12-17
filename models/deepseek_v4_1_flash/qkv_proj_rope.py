@@ -20,6 +20,7 @@ import pypto.language.distributed as pld
 import torch
 
 from prefill_cp_allgather import prefill_cp_gather_rows
+from rope_tables import rope_row_ids
 from config import CP_SIZE, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH as M, WINDOW_CACHE_BYTES
 from gemm import (
     MX_M_TILE, MX_K_TILE,
@@ -1149,6 +1150,7 @@ def prefill_cp_window_kv(
     kv_active: pl.Scalar[pl.INT32], history_slots: pl.Tensor, window_cache: pl.Tensor, kv_work: pl.Tensor,
     cp_window: pld.DistributedTensor, cp_arrived: pld.DistributedTensor, restore: pl.Tensor,
     group_base: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
+    rope_positions: pl.Tensor,
 ):
     """Normalize and rotate local KV, restore global token order, and publish the window cache."""
     history_rows = pl.tensor.dim(history_slots, 0)
@@ -1156,7 +1158,8 @@ def prefill_cp_window_kv(
     local_kv = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
     _current = kv_norm_rope(
         projected, wkv_norm, local_rope_cos, local_rope_sin,
-        local_kv, local_kv, 0, active, Q_LORA, pl.system.available_aiv_count(), False,
+        local_kv, local_kv, 0, active, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX), False,
+        rope_positions=rope_positions,
     )
     if active < capacity:
         workers = pl.max(1, pl.min(capacity - active, pl.system.available_aiv_count()))
@@ -1686,6 +1689,7 @@ def kv_norm_rope(
     projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
     current_kv: pl.Tensor, workspace: pl.Tensor, offset: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX],
     source_column: pl.constexpr, worker_limit: pl.Scalar[pl.INDEX], write_workspace: pl.constexpr,
+    rope_positions: pl.Tensor,
 ):
     """Stage the transformed current rows before window cache quantization."""
     tiles = (count + WINDOW_ROW_TILE - 1) // WINDOW_ROW_TILE
@@ -1698,11 +1702,14 @@ def kv_norm_rope(
             n = pl.min(WINDOW_ROW_TILE, count - row)
             a = pl.load(projection, [row, source_column], [WINDOW_ROW_TILE, HEAD_DIM],
                         valid_shape=[n, HEAD_DIM], target_memory=pl.Mem.Vec)
-            c = pl.load(cos, [row, 0], [WINDOW_ROW_TILE, 32], valid_shape=[n, 32], target_memory=pl.Mem.Vec)
-            s = pl.load(sin, [row, 0], [WINDOW_ROW_TILE, 32], valid_shape=[n, 32], target_memory=pl.Mem.Vec)
+            c = pl.tile.full([WINDOW_ROW_TILE, 32], dtype=pl.FP32, value=1.0)
+            s = pl.tile.full([WINDOW_ROW_TILE, 32], dtype=pl.FP32, value=0.0)
+            for lane in pl.range(n):
+                position = pl.read(rope_positions, [row + lane])
+                if position >= 0:
+                    c = pl.tile.gather_row(c, cos, [lane, 0], [position, 0], [1, 32])
+                    s = pl.tile.gather_row(s, sin, [lane, 0], [position, 0], [1, 32])
             a = pl.set_validshape(a, WINDOW_ROW_TILE, HEAD_DIM)
-            c = pl.set_validshape(c, WINDOW_ROW_TILE, 32)
-            s = pl.set_validshape(s, WINDOW_ROW_TILE, 32)
             values = _window_transform(pl.tile.reshape(a, [WINDOW_ROW_TILE * HEAD_DIM]), gamma,
                                        pl.tile.reshape(c, [WINDOW_ROW_TILE * 32]),
                                        pl.tile.reshape(s, [WINDOW_ROW_TILE * 32]), n, WINDOW_ROW_TILE)
@@ -1719,6 +1726,7 @@ def prefill_window_kv(
     projection: pl.Tensor, weight: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
     store_slots: pl.Tensor, current_count: pl.Scalar[pl.INDEX], kv: pl.Tensor,
     source_column: pl.constexpr, worker_limit: pl.Scalar[pl.INDEX],
+    rope_positions: pl.Tensor,
 ):
     """Snapshot history and stage current rows before overwriting overlapping ring slots."""
     history_loaded = load_kv_cache_page(window, history_slots, kv, 0, history_count, False)
@@ -1727,6 +1735,7 @@ def prefill_window_kv(
     current_ready = kv_norm_rope(
         projection, weight, cos, sin, current_kv, kv, history_count, current_count,
         source_column, worker_limit, True,
+        rope_positions=rope_positions,
     )
     flat = pl.reshape(window, [pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1), WINDOW_CACHE_BYTES])
     cache_bytes = pl.reshape(window, [1, pl.tensor.dim(window, 0) * pl.tensor.dim(window, 1) * WINDOW_CACHE_BYTES])
@@ -2566,8 +2575,10 @@ def packed_q_window_test(projected: pl.Tensor, q_weight: pl.Tensor, kv_weight: p
                          payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], active: pl.Scalar[pl.INT32]):
     _q_norm_with_outputs(projected, q_weight, latent, payload, scales, active, False)
     workspace = pl.create_tensor([pl.tensor.dim(projected, 0), HEAD_DIM], dtype=pl.BF16)
+    positions = rope_row_ids(pl.tensor.dim(projected, 0))
     _staged = prefill_window_kv(
         cache, slots, 0, projected, kv_weight, cos, sin, slots, active, workspace, Q_LORA, pl.system.available_aiv_count(),
+        rope_positions=positions,
     )
     return latent, cache, payload, scales
 

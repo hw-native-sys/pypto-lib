@@ -65,43 +65,21 @@ def prepare_decode_rope_tables(sequence_length: int) -> torch.Tensor:
 ROPE_ROWS_DYN = pl.dynamic("ROPE_ROWS_DYN")
 
 
-@pl.jit.inline
-def materialize_rope_rows(
-    freqs_cos: pl.Tensor[[ROPE_ROWS_DYN, ROPE_DIM // 2], pl.FP32],
-    freqs_sin: pl.Tensor[[ROPE_ROWS_DYN, ROPE_DIM // 2], pl.FP32],
-    position_ids: pl.Tensor[[T_DYN], pl.INT32],
-    num_tokens: pl.Scalar[pl.INT32],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    pair_start: pl.constexpr,
-    worker_limit: pl.constexpr,
-) -> pl.Scalar[pl.TASK_ID]:
-    """Gather active token rows from serving-owned full tables inside the graph.
-
-    Tables are read-only FP32 half-width arrays for one RoPE profile. The caller
-    provides 0 <= num_tokens <= T and positions below table capacity. Negative
-    positions produce identity rotation for unpublished compressed tokens.
-    pair_start selects p-1 for completed C2A pairs and identity otherwise.
-    Padding rows are untouched. Return the producer TaskId for consumers that
-    use explicit dependencies, as the attention entries do with cache_ready.
-    """
-    # A fixed worker grid also supports idle ranks: never submit core_num=0.
-    with pl.spmd(worker_limit, name_hint="v41_rope_rows") as rope_ready:
+@pl.jit.inline(auto_scope=False)
+def rope_row_ids(rows: pl.Scalar[pl.INDEX]):
+    """Index an already token-aligned RoPE table through the common lookup interface."""
+    positions = pl.create_tensor([rows], dtype=pl.INT32)
+    flat = pl.reshape(positions, [1, rows])
+    tiles = (rows + 127) // 128
+    workers = pl.max(1, pl.min(tiles, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="rope_row_ids"):
         worker = pl.tile.get_block_idx()
-        for token in pl.range(worker, num_tokens, worker_limit):
-            position = pl.cast(pl.read(position_ids, [token]), pl.INDEX)
-            if pair_start:
-                if position >= 0 and (position + 1) % 2 == 0:
-                    position = position - 1
-                else:
-                    position = -1
-            if position >= 0:
-                rope_cos[token : token + 1, :] = freqs_cos[position : position + 1, :]
-                rope_sin[token : token + 1, :] = freqs_sin[position : position + 1, :]
-            else:
-                rope_cos[token : token + 1, :] = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=1.0)
-                rope_sin[token : token + 1, :] = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
-    return rope_ready
+        for tile in pl.range(worker, tiles, workers):
+            start = tile * 128
+            valid = pl.min(rows - start, 128)
+            ids = pl.tile.arange(pl.cast(start, pl.INT32), [1, 128], dtype=pl.INT32)
+            pl.store(pl.set_validshape(ids, 1, valid), [0, start], flat)
+    return positions
 
 
 @pl.jit.inline

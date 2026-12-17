@@ -28,6 +28,7 @@ from compressor import c2a_compressor_publish
 from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
+from rope_tables import rope_row_ids
 from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES,
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
@@ -127,10 +128,12 @@ def decode_c2a_full(
         n_tile=64, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
     latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
+    rope_positions = rope_row_ids(tokens)
     c2a_compressor_publish(
         compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
         state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
         compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache, partition="request",
+        rope_positions=rope_positions,
     )
 
     decode_c2a_indexer(
