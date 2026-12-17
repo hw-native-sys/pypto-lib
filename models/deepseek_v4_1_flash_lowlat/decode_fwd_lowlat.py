@@ -28,6 +28,7 @@ from .compressor import STATE_WIDTH
 from .config import (
     B_DYN,
     BLOCK_SIZE,
+    COMPACT_GREEDY_PROPOSALS,
     COMPRESSED_CACHE_BYTES,
     COMPRESSED_POOL_UNIT_ROWS,
     DECODE_BATCH,
@@ -37,6 +38,7 @@ from .config import (
     DSPARK_DRAFT_LAYERS,
     DSPARK_QUERY_WIDTH,
     FLASH,
+    GREEDY_DECODE,
     INDEX_CACHE_GROUP,
     LM_HEAD_TP_SIZE,
     LOCAL_H,
@@ -72,6 +74,7 @@ from .decode_metadata import (
     decode_prepare,
     decode_publish,
     prepare_rejection_proposals,
+    store_greedy_proposal_probs,
     store_proposal_probs,
 )
 from .decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
@@ -90,11 +93,17 @@ from .engram import (
     build_random_engram_ids,
 )
 from .hc import hc_head_norm, hc_head_norm_store
-from .lm_head import SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals, lm_head
-from .markov import LOGIT_ROWS, MARKOV_RANK, markov_propose
+from .lm_head import (
+    SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals, lm_head, lm_head_greedy, lm_head_project, publish_first_logit,
+)
+from .markov import (
+    LOGIT_ROWS, MARKOV_RANK, MARKOV_SHARD_PAD, markov_propose, markov_propose_greedy, markov_propose_resident,
+)
+from .markov import VOCAB_TILE as MARKOV_VOCAB_TILE
 from .quant import unpack_quantized_cache
 from .rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
-from .sample import PROPOSAL_STREAM, dspark_rejection_sample, golden_uniform
+from .sample import PROPOSAL_STREAM, dspark_rejection_sample, dspark_verify_greedy, golden_uniform
+from .vocab_argmax import WINNER_WORDS
 from models.deepseek_v4_1_flash_lowlat.target_layers import (
     C2A_SOURCE_COUNT,
     COMPRESSED_SOURCE_UNITS,
@@ -244,9 +253,11 @@ def decode_fwd_rank(
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
     markov_logits_window: pld.DistributedTensor[[LOGIT_ROWS, VOCAB], pl.BF16],
-    markov_logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+    markov_logits_done: pld.DistributedTensor[[DSPARK_QUERY_WIDTH * LM_HEAD_TP_SIZE, 1], pl.INT32],
     sampling_logits_window: pld.DistributedTensor[[PADDED_ROWS, VOCAB], pl.BF16],
     sampling_logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+    target_winners_window: pld.DistributedTensor[[TARGET_ROWS * TP_SIZE, WINNER_WORDS], pl.INT32],
+    markov_winners_window: pld.DistributedTensor[[DSPARK_QUERY_WIDTH * TP_SIZE, WINNER_WORDS], pl.INT32],
     engram_kv_window: pl.InOut[pld.DistributedTensor[[ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], pl.BF16]],
     engram_signal: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
     state_tokens: pl.InOut[pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64]],
@@ -362,17 +373,25 @@ def decode_fwd_rank(
     sample_pre_mix = local_pre_mix[:TARGET_ROWS, :]
     sample_normalized = pl.create_tensor([TARGET_ROWS, D], dtype=pl.BF16)
     hc_head_norm(sample_hidden, sample_pre_mix, final_norm_weight, sample_normalized, TARGET_ROWS, worker_limit=64)
-    sample_logits = pl.create_tensor([PADDED_ROWS, VOCAB], dtype=pl.FP32)
-    lm_head(
-        sample_normalized, lm_head_weight, sample_row_indices, sample_logits,
-        sampling_logits_window, sampling_logits_done, rank, TARGET_ROWS,
-    )
     proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
     prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
-    dspark_rejection_sample(
-        sample_logits[:TARGET_ROWS, :], active_widths, proposals, state_meta, sampling_temperatures, sampling_top_ks, sampling_top_ps,
-        sampling_seeds, sampling_positions, target_sampled_ids,
-    )
+    if GREEDY_DECODE:
+        shard = pl.create_tensor([PADDED_ROWS, VOCAB_PER_TP], dtype=pl.BF16)
+        lm_head_project(sample_normalized, lm_head_weight, sample_row_indices, shard, pl.cast(0, pl.INDEX))
+        publish_first_logit(shard, sampling_logits_window, rank)
+        winners = pl.create_tensor([TARGET_ROWS, WINNER_WORDS], dtype=pl.INT32)
+        lm_head_greedy(shard, target_winners_window, sampling_logits_done, rank, TARGET_ROWS, winners)
+        dspark_verify_greedy(winners, active_widths, proposals, target_sampled_ids, TARGET_ROWS)
+    else:
+        sample_logits = pl.create_tensor([PADDED_ROWS, VOCAB], dtype=pl.FP32)
+        lm_head(
+            sample_normalized, lm_head_weight, sample_row_indices, sample_logits,
+            sampling_logits_window, sampling_logits_done, rank, TARGET_ROWS,
+        )
+        dspark_rejection_sample(
+            sample_logits[:TARGET_ROWS, :], active_widths, proposals, state_meta,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions, target_sampled_ids,
+        )
     markov_row_indices = pl.create_tensor([LOGIT_ROWS], dtype=pl.INT32)
     target_hidden = decode_accept(
         slot_ids, generations, active_widths, target_sampled_ids,
@@ -410,22 +429,42 @@ def decode_fwd_rank(
         markov_hidden, markov_pre_mix, markov_final_norm_weight,
         markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64,
     )
-    markov_logits = pl.create_tensor([LOGIT_ROWS, VOCAB], dtype=pl.FP32)
-    lm_head(
-        markov_normalized, markov_lm_head_weight, markov_row_indices, markov_logits,
-        markov_logits_window, markov_logits_done, rank, DSPARK_QUERY_WIDTH,
-    )
-    markov_base_logits = pl.reshape(markov_logits[:markov_rows, :], [markov_batch, DSPARK_QUERY_WIDTH, VOCAB])
-    proposal_probs = pl.create_tensor([markov_batch, DSPARK_QUERY_WIDTH * VOCAB], dtype=pl.FP32)
-    markov_propose(
-        markov_base_logits, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
-        markov_confidence_weight, sampling_temperatures, sampling_top_ks, sampling_top_ps,
-        sampling_seeds, first_query_positions, draft_ids, confidences, proposal_probs,
-    )
-    store_proposal_probs(slot_ids, generations, state_meta, proposal_probs)
+    if GREEDY_DECODE:
+        draft_base = pl.create_tensor([LOGIT_ROWS, MARKOV_SHARD_PAD], dtype=pl.BF16)
+        offset = pl.cast(rank * VOCAB_PER_TP % MARKOV_VOCAB_TILE, pl.INDEX)
+        lm_head_project(markov_normalized, markov_lm_head_weight, markov_row_indices, draft_base, offset)
+        markov_history = pl.create_tensor([DSPARK_QUERY_WIDTH, WINNER_WORDS], dtype=pl.INT32)
+        if TP_SIZE == 8 and pl.system.available_cluster_count() == 32:
+            markov_propose_resident(
+                draft_base, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+                markov_confidence_weight, draft_ids, confidences, markov_winners_window, markov_logits_done,
+                markov_history, rank, TP_SIZE, True,
+            )
+        else:
+            markov_propose_greedy(
+                draft_base, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+                markov_confidence_weight, draft_ids, confidences, markov_winners_window, markov_logits_done,
+                markov_history, rank, TP_SIZE,
+            )
+        if not COMPACT_GREEDY_PROPOSALS:
+            store_greedy_proposal_probs(slot_ids, generations, state_meta, draft_ids)
+    else:
+        markov_logits = pl.create_tensor([LOGIT_ROWS, VOCAB], dtype=pl.FP32)
+        lm_head(
+            markov_normalized, markov_lm_head_weight, markov_row_indices, markov_logits,
+            markov_logits_window, markov_logits_done, rank, DSPARK_QUERY_WIDTH,
+        )
+        markov_base_logits = pl.reshape(markov_logits[:markov_rows, :], [markov_batch, DSPARK_QUERY_WIDTH, VOCAB])
+        proposal_probs = pl.create_tensor([markov_batch, DSPARK_QUERY_WIDTH * VOCAB], dtype=pl.FP32)
+        markov_propose(
+            markov_base_logits, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+            markov_confidence_weight, sampling_temperatures, sampling_top_ks, sampling_top_ps,
+            sampling_seeds, first_query_positions, draft_ids, confidences, proposal_probs,
+        )
+        store_proposal_probs(slot_ids, generations, state_meta, proposal_probs)
     commit_drafts(
-        slot_ids, generations, draft_ids, state_tokens, state_meta,
-        committed,
+        slot_ids, generations, draft_ids, state_tokens, state_meta, committed,
+        GREEDY_DECODE and COMPACT_GREEDY_PROPOSALS,
     )
 
     clear_mesh_signals(committed, mesh_signal, MESH_SIGNAL_ROWS)
@@ -621,7 +660,9 @@ def decode_fwd_lowlat(
     sample_logits_buffer = pld.alloc_window_buffer([PADDED_ROWS, VOCAB], dtype=pl.BF16)
     sample_logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     markov_logits_window_buf = pld.alloc_window_buffer([LOGIT_ROWS, VOCAB], dtype=pl.BF16)
-    markov_logits_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+    markov_logits_done_buf = pld.alloc_window_buffer([DSPARK_QUERY_WIDTH * TP_SIZE, 1], dtype=pl.INT32)
+    target_winners_buf = pld.alloc_window_buffer([TARGET_ROWS * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
+    markov_winners_buf = pld.alloc_window_buffer([DSPARK_QUERY_WIDTH * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
         engram_scales = pld.window(engram_scale_buffer, [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8)
         engram_payload = pld.window(
@@ -634,7 +675,9 @@ def decode_fwd_lowlat(
         sampling_logits_window = pld.window(sample_logits_buffer, [PADDED_ROWS, VOCAB], dtype=pl.BF16)
         sampling_logits_done = pld.window(sample_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         markov_logits_window = pld.window(markov_logits_window_buf, [LOGIT_ROWS, VOCAB], dtype=pl.BF16)
-        markov_logits_done = pld.window(markov_logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+        markov_logits_done = pld.window(markov_logits_done_buf, [DSPARK_QUERY_WIDTH * TP_SIZE, 1], dtype=pl.INT32)
+        target_winners = pld.window(target_winners_buf, [TARGET_ROWS * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
+        markov_winners = pld.window(markov_winners_buf, [DSPARK_QUERY_WIDTH * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
         decode_fwd_rank(
             slot_ids[rank], generations[rank], target_embedding_weight[rank], target_window_table[rank],
             target_c2a_table[rank], target_c1a_table[rank],
@@ -669,7 +712,7 @@ def decode_fwd_lowlat(
             draft_shared_w2_scale[rank], draft_shared_w3[rank], draft_shared_w3_scale[rank], markov_final_norm_weight[rank],
             markov_lm_head_weight[rank], markov_markov_w1[rank], markov_markov_w2[rank], markov_confidence_weight[rank],
             mesh_window, mesh_signal, markov_logits_window, markov_logits_done,
-            sampling_logits_window, sampling_logits_done, engram_kv_window, engram_signal,
+            sampling_logits_window, sampling_logits_done, target_winners, markov_winners, engram_kv_window, engram_signal,
             state_tokens[rank], state_meta[rank],
             window_cache_pool[rank], compressed_cache_pool[rank], index_cache_pool[rank], index_cache_scale_pool[rank],
             state_cache_pool[rank], draft_window_cache[rank], active_widths[rank], x_hc[rank],
@@ -709,7 +752,7 @@ def validate_table_capacities(target_window_table, draft_table):
             raise ValueError(f"{name} needs at least {minimum} pages per request, got {table.shape[-1]}")
 
 
-def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
+def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy=GREEDY_DECODE):
     """Build a recurrent DSpark decode fixture with room for every dispatch."""
     import inspect
 
@@ -770,7 +813,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
         "draft_main_norm_weight": 1.0,
         "markov_final_norm_weight": 1.0,
         "final_norm_weight": 1.0,
-        "sampling_temperatures": torch.full((DECODE_BATCH,), 0.7).repeat_interleave(DECODE_SEQ).repeat(TP_SIZE, 1),
+        "sampling_temperatures": torch.full((TP_SIZE, TARGET_ROWS), 0.0 if greedy else 0.7),
         "sampling_seeds": torch.arange(DECODE_BATCH, dtype=torch.int32).repeat_interleave(DECODE_SEQ).repeat(TP_SIZE, 1),
         "sampling_positions": torch.arange(DECODE_SEQ, dtype=torch.int32).repeat(DECODE_BATCH).repeat(TP_SIZE, 1),
     }
@@ -823,16 +866,17 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1):
     meta[..., state_ops.STATE_COMMITTED] = start_pos
     meta[..., state_ops.STATE_DRAFT_COUNT] = ROWS - 1
     meta[..., state_ops.STATE_LIMIT] = limit
-    specs["state_tokens"].init_value[:, :active_requests, 1] = 1
+    first_rejected = 1 if greedy else 0
+    specs["state_tokens"].init_value[:, :active_requests, first_rejected + 1] = 1
     for offset in range(ROWS - 1):
         start = state_ops.STATE_PROPOSAL_START + offset * VOCAB
-        meta[..., start + int(offset == 0)] = torch.tensor(1.0).view(torch.int32)
+        meta[..., start + int(offset == first_rejected)] = torch.tensor(1.0).view(torch.int32)
 
     validate_table_capacities(specs["target_window_table"], specs["draft_table"])
     return [specs[name] for name in entry.param_names]
 
 
-def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2):
+def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, greedy=False):
     """Check the published state of each smoke-fixture request on every rank."""
     meta = outputs["state_meta"][:, :active_requests]
     tokens = outputs["state_tokens"][:, :active_requests]
@@ -854,9 +898,25 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2):
         if not valid.all():
             raise ValueError(f"decode smoke failed for {field} at {valid.logical_not().nonzero().tolist()}")
     probs = meta[..., state_ops.STATE_PROPOSAL_START:].view(torch.float32).unflatten(-1, (DSPARK_QUERY_WIDTH, VOCAB))
-    # The zero-weight fixture emits uniform proposals, replacing the initial one-hot distributions.
-    torch.testing.assert_close(probs, torch.full_like(probs, 1 / VOCAB), rtol=1e-4, atol=0,
-                               msg="Stored proposals differ from the expected uniform smoke distribution")
+    if greedy:
+        torch.testing.assert_close(accepted, torch.full_like(accepted, 2), rtol=0, atol=0)
+        sampled = outputs["last_sampled"][:, :active_requests]
+        torch.testing.assert_close(sampled, torch.zeros_like(sampled), rtol=0, atol=0)
+        if "accepted_ids" in outputs:
+            accepted_ids = outputs["accepted_ids"][:, :active_requests, :2]
+            torch.testing.assert_close(accepted_ids, torch.zeros_like(accepted_ids), rtol=0, atol=0)
+        torch.testing.assert_close(drafts, torch.zeros_like(drafts), rtol=0, atol=0)
+        expected = torch.zeros_like(probs)
+        expected[..., 0] = 1
+        if COMPACT_GREEDY_PROPOSALS:
+            if not (meta[..., state_ops.STATE_PROPOSAL_FORMAT] == state_ops.PROPOSAL_POINT_MASS).all():
+                raise ValueError("Greedy proposals are missing the point-mass state tag")
+            probs = expected
+        torch.testing.assert_close(probs, expected, rtol=0, atol=0)
+    else:
+        # The zero-weight fixture emits uniform proposals, replacing the initial one-hot distributions.
+        torch.testing.assert_close(probs, torch.full_like(probs, 1 / VOCAB), rtol=1e-4, atol=0,
+                                   msg="Stored proposals differ from the expected uniform smoke distribution")
     totals = probs.sum(dim=-1)
     torch.testing.assert_close(totals, torch.ones_like(totals), rtol=1e-4, atol=0)
 
@@ -874,6 +934,9 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2):
         check_replicated(field, meta[..., getattr(state_ops, field)])
     check_replicated("confidences", confidences, rtol=1e-4, atol=1e-6)
     check_replicated("stored proposals", probs, rtol=1e-4, atol=1e-6)
+
+    if greedy:
+        return
 
     # With uniform proposals the FP32 threshold directly indexes the vocabulary.
     for request, count in enumerate(accepted[0].tolist()):
@@ -899,10 +962,14 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", default=",".join(map(str, range(TP_SIZE))))
     parser.add_argument("--engram-storage", "--engram-lookup", choices=("host", "device"), default="host")
     parser.add_argument("--engram-table-rows", type=int, default=ENGRAM_ROWS)
+    parser.add_argument("--greedy", action="store_true", help="compile greedy decode and use zero temperatures in the smoke fixture")
+    parser.add_argument("--compact-greedy-proposals", action="store_true", help="store greedy proposals as point masses")
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--enable-chip-swimlane", type=int, default=0, choices=range(5))
     args = parser.parse_args()
+    if args.compact_greedy_proposals and not args.greedy:
+        parser.error("--compact-greedy-proposals requires --greedy")
     devices = tuple(int(value) for value in args.device.split(","))
     if args.execution_mode:
         parser.error("DSpark decode requires A5 hardware")
@@ -922,7 +989,7 @@ if __name__ == "__main__":
         ring_heap=(2 * 1024**3, 2 * 1024**3, 1024**3, 512 * 1024**2), ring_dep_pool=131072,
     )
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
-    specs = build_tensor_specs(start_pos=args.start_pos, decode_steps=decode_steps)
+    specs = build_tensor_specs(start_pos=args.start_pos, decode_steps=decode_steps, greedy=args.greedy)
     verify_outputs = not args.compile_only and not _bench_enabled()
     with zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources:
         result = run(
@@ -945,5 +1012,5 @@ if __name__ == "__main__":
             raise RuntimeError("Decode smoke output readback is missing")
         if "accepted_ids" not in result.tensors:
             raise RuntimeError("Decode smoke accepted_ids readback is missing")
-        verify_decode_state_outputs(result.tensors, start_pos=args.start_pos)
+        verify_decode_state_outputs(result.tensors, start_pos=args.start_pos, greedy=args.greedy)
         print("[DSPARK] Recurrent state and draft publication checks passed.", flush=True)

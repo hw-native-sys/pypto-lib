@@ -623,9 +623,12 @@ def _verify_stochastic_row(
     column = pl.cast(proposal, pl.INDEX)
     block_start = column // 8 * 8
     block_offset = column % 8
-    draft_word = pl.load(proposal_state, [slot, proposal_start + block_start], [1, 8])
-    draft_tile = pl.reinterpret_view(draft_word, pl.FP32)
-    draft_scaled = normalizer * pl.read(draft_tile, [0, block_offset])
+    # A negative offset represents a point mass at the stored proposal token.
+    draft_scaled = normalizer
+    if proposal_start >= 0:
+        draft_word = pl.load(proposal_state, [slot, proposal_start + block_start], [1, 8])
+        draft_tile = pl.reinterpret_view(draft_word, pl.FP32)
+        draft_scaled = normalizer * pl.read(draft_tile, [0, block_offset])
     # Reload vector-written scratch through the tile pipeline.
     target_tile = pl.load(correction_logits, [worker, block_start], [1, 8])
     target_weight = pl.read(target_tile, [0, block_offset])
@@ -638,10 +641,16 @@ def _verify_stochastic_row(
             )
             target = pl.reshape(target_block, [ARGMAX_BLOCK_TILE])
             draft_start = proposal_start + start
-            words = pl.load(
-                proposal_state, [slot, draft_start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec,
-            )
-            draft = pl.reshape(pl.reinterpret_view(words, pl.FP32), [ARGMAX_BLOCK_TILE])
+            if proposal_start >= 0:
+                words = pl.load(
+                    proposal_state, [slot, draft_start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec,
+                )
+                draft_block = pl.reinterpret_view(words, pl.FP32)
+            else:
+                draft_block = pl.tile.full([1, ARGMAX_BLOCK_TILE], dtype=pl.FP32, value=0.0)
+                if column >= start and column < start + ARGMAX_BLOCK_TILE:
+                    pl.write(draft_block, [0, column - start], 1.0)
+            draft = pl.reshape(draft_block, [ARGMAX_BLOCK_TILE])
             out = pl.create_tile([ARGMAX_BLOCK_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
             with pl.reg_scope():
                 full = pl.reg.full_mask(lanes=64)
@@ -801,6 +810,27 @@ def normalize_markov_row(
 
 
 @pl.jit.inline
+def dspark_verify_greedy(
+    winners: pl.Tensor, active_widths: pl.Tensor, row_proposals: pl.Tensor,
+    decisions: pl.Tensor, rows: pl.constexpr,
+):
+    for row in pl.spmd(rows, name_hint="dspark_verify_greedy"):
+        if row < pl.max(1, pl.read(active_widths, [0])):
+            token = pl.read(winners, [row, 1])
+            flag = pl.cast(0, pl.INT32)
+            if pl.read(row_proposals, [row, 1]) >= 0:
+                proposal = pl.read(row_proposals, [row, 0])
+                flag = pl.cast(-1, pl.INT32)
+                if token == proposal:
+                    flag = pl.cast(1, pl.INT32)
+            decision = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
+            pl.write(decision, [0, 0], token)
+            pl.write(decision, [0, 1], flag)
+            decisions[row : row + 1, :] = decision
+    return decisions
+
+
+@pl.jit.inline
 def dspark_rejection_sample(
     logits: pl.Tensor,
     active_widths: pl.Tensor,
@@ -878,25 +908,28 @@ def golden_uniform(seed, position, stream):
     return (bits + 0.5) * UINT23_SCALE
 
 
+SAMPLING_TEST_ROWS = 4
+
+
 @pl.jit
 def sampling_test(
-    logits: pl.Tensor[[3, VOCAB], pl.FP32],
+    logits: pl.Tensor[[SAMPLING_TEST_ROWS, VOCAB], pl.FP32],
     widths: pl.Tensor[[1], pl.INT32],
-    proposals: pl.Tensor[[3, SAMPLED_IDS_PAD], pl.INT32],
+    proposals: pl.Tensor[[SAMPLING_TEST_ROWS, SAMPLED_IDS_PAD], pl.INT32],
     state: pl.Tensor[[1, 2 * VOCAB], pl.INT32],
-    temperatures: pl.Tensor[[3], pl.FP32],
-    top_ks: pl.Tensor[[3], pl.INT32],
-    top_ps: pl.Tensor[[3], pl.FP32],
-    seeds: pl.Tensor[[3], pl.INT32],
-    positions: pl.Tensor[[3], pl.INT32],
-    decisions: pl.Out[pl.Tensor[[3, SAMPLED_IDS_PAD], pl.INT32]],
-    weights: pl.Out[pl.Tensor[[3, VOCAB], pl.FP32]],
-    totals: pl.Out[pl.Tensor[[3, 8], pl.FP32]],
+    temperatures: pl.Tensor[[SAMPLING_TEST_ROWS], pl.FP32],
+    top_ks: pl.Tensor[[SAMPLING_TEST_ROWS], pl.INT32],
+    top_ps: pl.Tensor[[SAMPLING_TEST_ROWS], pl.FP32],
+    seeds: pl.Tensor[[SAMPLING_TEST_ROWS], pl.INT32],
+    positions: pl.Tensor[[SAMPLING_TEST_ROWS], pl.INT32],
+    decisions: pl.Out[pl.Tensor[[SAMPLING_TEST_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    weights: pl.Out[pl.Tensor[[SAMPLING_TEST_ROWS, VOCAB], pl.FP32]],
+    totals: pl.Out[pl.Tensor[[SAMPLING_TEST_ROWS, 8], pl.FP32]],
 ):
     dspark_rejection_sample(logits, widths, proposals, state, temperatures, top_ks, top_ps, seeds, positions, decisions)
-    filtered = pl.create_tensor([3, VOCAB], dtype=pl.FP32)
-    scratch = pl.create_tensor([3, VOCAB], dtype=pl.FP32)
-    for row in pl.spmd(3, name_hint="inspect_filter"):
+    filtered = pl.create_tensor([SAMPLING_TEST_ROWS, VOCAB], dtype=pl.FP32)
+    scratch = pl.create_tensor([SAMPLING_TEST_ROWS, VOCAB], dtype=pl.FP32)
+    for row in pl.spmd(SAMPLING_TEST_ROWS, name_hint="inspect_filter"):
         maximum = _row_max(logits, row)
         temperature = pl.read(temperatures, [row])
         k = pl.read(top_ks, [row])
@@ -932,7 +965,11 @@ def golden_sampling(tensors):
         flag = 0
         stream = TARGET_STREAM
         if slot >= 0:
-            draft = tensors["state"][slot, start:start + VOCAB].view(torch.float32)
+            if start < 0:
+                draft = torch.zeros_like(probs)
+                draft[proposal] = 1.0
+            else:
+                draft = tensors["state"][slot, start:start + VOCAB].view(torch.float32)
             draw = golden_uniform(seed, position, ACCEPT_STREAM)
             if draw * draft[proposal] < probs[proposal]:
                 tensors["decisions"][row, :2] = torch.tensor([proposal, 1])
@@ -960,18 +997,18 @@ if __name__ == "__main__":
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir")
     args = parser.parse_args()
-    logits = torch.full((3, VOCAB), -40.0)
+    logits = torch.full((SAMPLING_TEST_ROWS, VOCAB), -40.0)
     logits[:, [83, 1279, 1280, VOCAB - 1]] = torch.tensor([
-        [0.5, 1.25, 0.75, 1.0], [0.5, 1.0, 0.75, 1.25], [0.5, 0.75, 1.25, 1.0],
+        [0.5, 1.25, 0.75, 1.0], [0.5, 1.0, 0.75, 1.25], [0.5, 0.75, 1.25, 1.0], [0.5, 0.75, 1.25, 1.0],
     ])
-    proposals = torch.zeros(3, SAMPLED_IDS_PAD, dtype=torch.int32)
-    proposals[:, :3] = torch.tensor([[1279, 0, 0], [VOCAB - 1, 0, VOCAB], [0, -1, 0]])
+    proposals = torch.zeros(SAMPLING_TEST_ROWS, SAMPLED_IDS_PAD, dtype=torch.int32)
+    proposals[:, :3] = torch.tensor([[1279, 0, 0], [VOCAB - 1, 0, -1], [0, -1, 0], [1, 0, -1]])
     draft = torch.zeros(2, VOCAB)
     draft[0, 1279:1281] = torch.tensor([0.125, 0.875])
     draft[1, -1] = 1.0
-    positions = torch.tensor([131072, 131076, 131074], dtype=torch.int32)
-    initial = dict(logits=logits, widths=3, proposals=proposals, state=draft.view(torch.int32).reshape(1, -1),
-                   temperatures=1.0, top_ks=3, top_ps=torch.tensor([0.95, 0.95, 0.6]), seeds=71, positions=positions)
+    positions = torch.tensor([131072, 131076, 131074, 131075], dtype=torch.int32)
+    initial = dict(logits=logits, widths=SAMPLING_TEST_ROWS, proposals=proposals, state=draft.view(torch.int32).reshape(1, -1),
+                   temperatures=1.0, top_ks=3, top_ps=torch.tensor([0.95, 0.95, 0.6, 0.95]), seeds=71, positions=positions)
     result = run(fn=sampling_test, specs=operator_specs(sampling_test, initial), golden_fn=golden_sampling,
                  rtol=0, atol=1e-5,
                  config=dict(backend_type="a5", execution_mode=False, device_id=args.device),
