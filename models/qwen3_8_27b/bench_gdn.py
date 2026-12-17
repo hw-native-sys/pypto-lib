@@ -201,7 +201,9 @@ def main():
     parser.add_argument("-p", "--backend", choices=["a2a3", "a5"], default="a2a3")
     parser.add_argument("--sim", action="store_true", help="run on the simulator without device timing")
     parser.add_argument("-d", "--device", type=int, default=0)
-    parser.add_argument("--seq-len", default="8192", help=f"comma-separated positive multiples of {CHUNK}")
+    parser.add_argument("--seq-len", default="8192",
+                        help=f"comma-separated positive multiples of {CHUNK}; chunk_cumsum requires "
+                             f"multiples of {chunk_cumsum.DISPATCH_TOKENS}")
     available = (*STAGES, "gdn_block", *BLOCK_KERNELS)
     parser.add_argument("--stages", default=",".join(STAGES),
                         help="comma-separated subset of " + ", ".join((*STAGES, "gdn_block"))
@@ -224,11 +226,15 @@ def main():
         parser.error("--stages must contain valid stage names listed in --help")
     if args.model != QWEN3_8_27B.name and set(stages).intersection(BLOCK_KERNELS):
         parser.error(f"standalone block kernels require --model {QWEN3_8_27B.name}")
-    for stage in ("short_conv", "qk_norm_gate"):
-        if stage in stages and any(t % 256 for t in lengths):
-            parser.error(f"{stage} requires --seq-len to be a multiple of 256")
-    if "gdn_block" in stages and any(t % gdn_block.PACKED_SEQ_TILE for t in lengths):
-        parser.error(f"gdn_block requires --seq-len to be a multiple of {gdn_block.PACKED_SEQ_TILE}")
+    stage_alignment = {
+        "chunk_cumsum": chunk_cumsum.DISPATCH_TOKENS,
+        "short_conv": 256,
+        "qk_norm_gate": 256,
+        "gdn_block": gdn_block.PACKED_SEQ_TILE,
+    }
+    for stage, alignment in stage_alignment.items():
+        if stage in stages and any(t % alignment for t in lengths):
+            parser.error(f"{stage} requires --seq-len to be a multiple of {alignment}")
     if args.rounds < 1 or args.warmup < 0:
         parser.error("--rounds must be positive and --warmup must be nonnegative")
 
