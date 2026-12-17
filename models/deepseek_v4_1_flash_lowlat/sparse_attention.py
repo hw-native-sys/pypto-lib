@@ -263,7 +263,7 @@ def build_tp8_test_specs():
     import torch
 
     from .quant import pack_fp4_e2m1, unpack_quantized_cache
-    from .validation import operator_specs
+    from .utils import operator_specs
 
     rows = torch.arange(TP8_TEST_TOKENS)[:, None]
     heads = torch.arange(TP8_TEST_HEADS)[None, :]
@@ -318,7 +318,7 @@ def build_tp8_test_specs():
 
 
 def compare_tp8_partials(actual, expected, **kwargs):
-    import torch
+    from golden import ratio_allclose
 
     den_offset = TP8_TEST_STAT_OFFSET + TP8_TEST_STAT_HEADS
     slices = (
@@ -327,11 +327,11 @@ def compare_tp8_partials(actual, expected, **kwargs):
         ("denominators", slice(den_offset, den_offset + TP8_TEST_HEADS), 1e-3, 1e-4),
     )
     for name, cols, rtol, atol in slices:
-        try:
-            torch.testing.assert_close(actual[:, cols], expected[:, cols], rtol=rtol, atol=atol)
-        except AssertionError as exc:
-            return False, f"{name} mismatch: {exc}"
-    return True, "live numerators, maxima, and denominators match"
+        comparator = ratio_allclose(atol=atol, rtol=rtol, max_error_ratio=0.0)
+        passed, message = comparator(actual[:, cols], expected[:, cols], **kwargs)
+        if not passed:
+            return False, f"{name} mismatch:\n{message}"
+    return True, ""
 
 
 def validate():

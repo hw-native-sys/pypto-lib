@@ -9,7 +9,6 @@
 """Build static operator fixtures and run their distributed A5 goldens."""
 
 import argparse
-import inspect
 
 if not __package__:
     __package__ = "models.deepseek_v4_1_flash_lowlat"
@@ -19,20 +18,13 @@ import torch
 import torch.nn.functional as F
 from pypto.ir import DistributedConfig
 
-from golden import TensorSpec, run
+from golden import run
 
 from .config import C1A_STORAGE_ROWS, C2A_STORAGE_ROWS, TP_SIZE
 from .engram import KV_OUT, golden_engram_projection
 from .input_pack import prepare_compressed_lens
 from .quant import pack_fp4_panels, pack_fp8_nz, pack_mx_b_scale
-
-
-def operator_specs(entry, initial):
-    types = {pl.UINT8: torch.uint8, pl.BF16: torch.bfloat16, pl.FP32: torch.float32, pl.INT32: torch.int32, pl.INT64: torch.int64,
-             pl.FP8E4M3FN: torch.float8_e4m3fn, pl.FP8E8M0: torch.float8_e8m0fnu}
-    annotations = inspect.get_annotations(entry._func, eval_str=True)
-    return [TensorSpec(name, list(annotations[name].shape), types[annotations[name].dtype],
-                       init_value=initial.get(name)) for name in entry.param_names]
+from .utils import operator_specs
 
 
 def small_fp8(shape):
