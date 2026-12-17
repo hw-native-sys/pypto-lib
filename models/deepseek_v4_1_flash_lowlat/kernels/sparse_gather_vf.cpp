@@ -8,7 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 // Packed-cache gather, dual KV rings, and sink-aware sparse attention.
 //
-// Deep pipeline:
+// General pipeline (TP8 full splits halve the Q and P head dimensions):
 //   * 512 KiB L1: double-buffered Q [32, 384] and shared Q [32, 128] tails per
 //     head half, two depth-3 64-row KV rings, and one P [64, 128] slot.
 //   * 240 KiB UB: two PV result channels (accumulator + partial halves), one QK score
@@ -79,8 +79,14 @@ __aicore__ inline __gm__ uint32_t* ready_flags_split(__gm__ int64_t* args) {
 }
 
 constexpr int DIM = 512;
+// The partial row ABI reserves 64 floats each for maxima and denominators.
+constexpr int STAT_HEADS = 64;
+#if defined(SPARSE_SPLIT_TP8)
+constexpr int CUBE_HEADS = 32;
+#else
 constexpr int CUBE_HEADS = 64;
-constexpr int VEC_HEADS = 32;
+#endif
+constexpr int VEC_HEADS = CUBE_HEADS / 2;
 constexpr int TILE_KEYS = 128;
 constexpr int KEY_HALF = 64;
 constexpr int VEC_KEYS = 32;
@@ -179,8 +185,8 @@ static_assert((Q_WIDE_UPPER_BASE + Q_WIDE_STRIDE) + 24576 == Q_TAIL_UPPER, "uppe
 static_assert(Q_TAIL_UPPER + 8192 == L1_SIZE, "Q tail must close the exact 512 KiB map");
 static_assert(UB_USED == 240 * 1024, "UB map must use 240 KiB");
 static_assert(UB_USED + 16384 == UB_SIZE, "UB map must leave exactly 16 KiB free");
-static_assert(SCORE_UB + SCORE_BYTES == P_STAGING_UB, "score tile must precede P staging");
-static_assert(P_STAGING_UB + P_STAGING_BYTES == MAX_STATE_UB, "P staging must precede state slots");
+static_assert(SCORE_UB + SCORE_BYTES <= P_STAGING_UB, "score tile must precede P staging");
+static_assert(P_STAGING_UB + P_STAGING_BYTES <= MAX_STATE_UB, "P staging must precede state slots");
 static_assert(ALPHA_STATE_UB + 2 * STATE_SLOT_STRIDE == SINK_UB, "alpha slots must precede sink");
 static_assert(SINK_UB + 128 == FINAL_MAX_UB, "sink must precede final max");
 static_assert(FINAL_MAX_UB + 128 == RAW_UB, "final max must precede raw slots");
@@ -188,7 +194,7 @@ static_assert(RAW_UB + RAW_SLOTS * RAW_STRIDE == NZ_UB, "raw slots must precede 
 static_assert(NZ_UB + NZ_SLOTS * NZ_STRIDE == GATHER_ID_UB, "NZ slots must precede gather IDs");
 static_assert(GATHER_ID_UB + RAW_SLOTS * GATHER_ID_STRIDE == SOFTMAX_ID_UB, "gather IDs must precede softmax IDs");
 static_assert(SOFTMAX_ID_UB + TILE_KEYS * sizeof(int32_t) == FINAL_CORRECTION_UB, "softmax IDs must precede final correction");
-static_assert(FINAL_CORRECTION_UB + VEC_HEADS * sizeof(float) == UB_USED, "final correction must close the used UB");
+static_assert(FINAL_CORRECTION_UB + VEC_HEADS * sizeof(float) <= UB_USED, "final correction must fit in the reserved UB");
 static_assert(PV_CHANNEL_BYTES + PV_CHANNEL_BYTES == SCORE_UB, "PV channels must precede the score tile");
 
 template <int R, int C>
@@ -405,12 +411,13 @@ __aicore__ inline void load_q_tail(__gm__ int64_t* args, int query) {
     load_q_component<128>(args, query, 384, Q_TAIL_LOWER, Q_TAIL_UPPER, EV_Q_TAIL);
 }
 
-// Preserve the destination [64,64] pitch: TEXTRACT(Left<32,64>) would compact at dstStride=2.
+// Keep the full Cube tile pitch when extracting each half of the query heads.
 template <typename DstTile, typename SrcTile>
 __tf__ PTO_INTERNAL void extract_qk_left_half(DstTile& dst, SrcTile& src, int head_half, int q_chunk) {
-    __ca__ bfloat16_t* dst_addr = (__ca__ bfloat16_t*)__cce_get_tile_ptr(dst.data()) + head_half * 512;
+    __ca__ bfloat16_t* dst_addr = (__ca__ bfloat16_t*)__cce_get_tile_ptr(dst.data()) + head_half * VEC_HEADS * 16;
     __cbuf__ bfloat16_t* src_addr = (__cbuf__ bfloat16_t*)__cce_get_tile_ptr(src.data());
-    load_cbuf_to_ca(dst_addr, src_addr, 0, q_chunk * 4, 2, 4, 2, 4, 0);
+    constexpr int blocks = VEC_HEADS / 16;
+    load_cbuf_to_ca(dst_addr, src_addr, 0, q_chunk * 4, blocks, 4, blocks, 2 * blocks, 0);
 }
 // Each 64-key half retains the destination Right<64,128> N-panel pitch (dstStride=8).
 template <typename DstTile, typename SrcTile>
@@ -439,9 +446,11 @@ __aicore__ inline void compute_qk(__gm__ int64_t* args, const TileTask& task) {
     QWideView wide_lo, wide_hi;
     QTailView tail_lo, tail_hi;
     TASSIGN(wide_lo, (Q_WIDE_LOWER_BASE + q_slot * Q_WIDE_STRIDE));
-    TASSIGN(wide_hi, (Q_WIDE_UPPER_BASE + q_slot * Q_WIDE_STRIDE));
+    // TP8 only loads the lower half. Reuse it for the inactive rows of the Cube tile.
+    constexpr int high_base = CUBE_HEADS == 32 ? Q_WIDE_LOWER_BASE : Q_WIDE_UPPER_BASE;
+    TASSIGN(wide_hi, (high_base + q_slot * Q_WIDE_STRIDE));
     TASSIGN(tail_lo, Q_TAIL_LOWER);
-    TASSIGN(tail_hi, Q_TAIL_UPPER);
+    TASSIGN(tail_hi, (CUBE_HEADS == 32 ? Q_TAIL_LOWER : Q_TAIL_UPPER));
     KVTranspose key_lo, key_hi;
     TASSIGN(key_lo, (KV_LOWER_BASE + slot * KV_STRIDE));
     TASSIGN(key_hi, (KV_UPPER_BASE + slot * KV_STRIDE));
@@ -921,7 +930,7 @@ __aicore__ inline void store_partial_channel(
     }
     if (channel == 0) {
         GM<float, 1, VEC_HEADS> max_gm(base + stat_base + head);
-        GM<float, 1, VEC_HEADS> den_gm(base + stat_base + CUBE_HEADS + head);
+        GM<float, 1, VEC_HEADS> den_gm(base + stat_base + STAT_HEADS + head);
         TSTORE(max_gm, maximum);
         TSTORE(den_gm, denominator);
     }
@@ -1031,21 +1040,34 @@ __aicore__ inline void attend_vector(__gm__ int64_t* args) {
     set_intra_block(PIPE_V, FLAG_PV_FREE);
     set_intra_block(PIPE_V, FLAG_PV_FREE + 1);
     if constexpr (!FullSplit) load_sink(args);
-    for (int tick = 0; tick < tiles + 4; ++tick) {
-        const bool has_current = tick < tiles;
-        const bool has_previous = tick >= 1 && tick - 1 < tiles;
-        const bool has_softmax = tick >= 3 && tick - 3 < tiles;
-        const bool has_update = tick >= 4 && tick - 4 < tiles;
-        // One KV ring slot is filled by both halves of both AIVs per tile, so the slot
-        // free/ready handshake is hoisted out of the two dequant_half calls.
-        if (has_previous) wait_intra_block(PIPE_MTE3, FLAG_KV_FREE + (tick - 1) % KV_SLOTS);
-        if (has_current) gather_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick), 0);
-        if (has_previous) dequant_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 1), 0);
-        if (has_softmax) softmax_publish(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 3), tick);
-        if (has_current) gather_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick), 1);
-        if (has_previous) dequant_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 1), 1);
-        if (has_previous) set_intra_block(PIPE_MTE3, FLAG_KV_READY + (tick - 1) % KV_SLOTS);
-        if (has_update) update_pv<FullSplit, SignalReady>(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 4), tick);
+    if constexpr (CUBE_HEADS == 32 && FullSplit && !SignalReady && Parts == 5) {
+        // A single partition has no previous or next tile. Use the same ring slots and credits.
+        const TileTask task = make_task<Parts, Balanced, Compact, FullSplit>(args, plan, 0);
+        gather_half(args, task, 0);
+        gather_half(args, task, 1);
+        wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
+        dequant_half(args, task, 0);
+        dequant_half(args, task, 1);
+        set_intra_block(PIPE_MTE3, FLAG_KV_READY);
+        softmax_publish(args, task, 3);
+        update_pv<true, false>(args, task, 4);
+    } else {
+        for (int tick = 0; tick < tiles + 4; ++tick) {
+            const bool has_current = tick < tiles;
+            const bool has_previous = tick >= 1 && tick - 1 < tiles;
+            const bool has_softmax = tick >= 3 && tick - 3 < tiles;
+            const bool has_update = tick >= 4 && tick - 4 < tiles;
+            // One KV ring slot is filled by both halves of both AIVs per tile, so the slot
+            // free/ready handshake is hoisted out of the two dequant_half calls.
+            if (has_previous) wait_intra_block(PIPE_MTE3, FLAG_KV_FREE + (tick - 1) % KV_SLOTS);
+            if (has_current) gather_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick), 0);
+            if (has_previous) dequant_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 1), 0);
+            if (has_softmax) softmax_publish(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 3), tick);
+            if (has_current) gather_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick), 1);
+            if (has_previous) dequant_half(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 1), 1);
+            if (has_previous) set_intra_block(PIPE_MTE3, FLAG_KV_READY + (tick - 1) % KV_SLOTS);
+            if (has_update) update_pv<FullSplit, SignalReady>(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, tick - 4), tick);
+        }
     }
     // Retirement: consume exactly one credit per still-outstanding flag, no more.
     //   MTE3->V P staging : 1 seed  - 1 per softmax consume + 1 per softmax publish = 1
@@ -1225,8 +1247,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
 #else
     if (args[ARG_BALANCED] == 4) {
-        if (parts == 5) attend_vector<5, true, false, true, false>(args);
-        else attend_vector<0, true, false, true, false>(args);
+        if (parts == 5 && (CUBE_HEADS != 32 || get_block_num(args) == args[ARG_TOKENS] * parts)) {
+            attend_vector<5, true, false, true, false>(args);
+        } else {
+            attend_vector<0, true, false, true, false>(args);
+        }
         return;
     }
     if (args[ARG_BALANCED] == 3) {

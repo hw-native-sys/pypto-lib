@@ -27,7 +27,7 @@ from decode_metadata import (
     REJECTION_STATE_META_WIDTH, ROPE_ROWS_DYN, STATE_ANCHOR, STATE_DRAFT_COUNT, STATE_GENERATION, STATE_LIMIT,
     STATE_TOKEN_WIDTH, STATE_VALID,
 )
-from rmsnorm import rms_norm
+from rmsnorm import _rms_norm_rows, rms_norm
 from mega_moe import (
     FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
     megamoe, use_packed_decode_weights, workspace_layout,
@@ -1111,6 +1111,66 @@ def _dspark_proj_dynamic(
         dspark_proj(target_hidden, weight, scales, projected, rows, PROJ_MAX_M_TILE, 80, 96, 64, False)
 
 
+PREFILL_CONTEXT_SCALE_ROWS = 16
+PREFILL_CONTEXT_SCALE_GROUPS = D // MX_GROUP
+PREFILL_CONTEXT_SCALE_BYTES = PREFILL_CONTEXT_SCALE_ROWS * PREFILL_CONTEXT_SCALE_GROUPS
+
+
+@pl.jit.inline(auto_scope=False)
+def _prefill_context_norm_quant(
+    projected: pl.Tensor, weight: pl.Tensor, active: pl.Scalar[pl.INT32], row_tile: pl.constexpr,
+):
+    """Normalize and quantize draft context directly into the packed KV projection input."""
+    capacity = (active + row_tile - 1) // row_tile * row_tile
+    payload = pl.create_tensor([capacity, D], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([1, capacity * PREFILL_CONTEXT_SCALE_GROUPS], dtype=pl.FP8E8M0)
+    tasks = capacity // PREFILL_CONTEXT_SCALE_ROWS
+    workers = pl.min(tasks, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="dspark_prefill_context_norm_quant"):
+        worker = pl.tile.get_block_idx()
+        gamma = pl.load(weight, [0], [D], target_memory=pl.Mem.Vec)
+        for tile in pl.range(worker, tasks, workers):
+            first = tile * PREFILL_CONTEXT_SCALE_ROWS
+            live = pl.max(0, pl.min(PREFILL_CONTEXT_SCALE_ROWS, active - first))
+            codes = pl.tile.full([1, PREFILL_CONTEXT_SCALE_BYTES], dtype=pl.UINT8, value=0)
+            for row in pl.range(live):
+                source = pl.load(projected, [first + row, 0], [1, D], target_memory=pl.Mem.Vec)
+                normalized = _rms_norm_rows(source, gamma, D, 1, D * 4 // 5)
+                fp8_row = pl.create_tile([1, D], dtype=pl.INT8, target_memory=pl.Mem.Vec)
+                fp8_words = pl.reinterpret_view(fp8_row, pl.UINT32, shape=[D // 4])
+                codes_flat = pl.reshape(codes, [PREFILL_CONTEXT_SCALE_BYTES])
+                with pl.reg_scope():
+                    full = pl.reg.full_mask(lanes=256)
+                    groups = pl.reg.full_mask(lanes=8)
+                    for chunk in pl.hardware_loop(D // 256):
+                        values = pl.reg.convert(pl.reg.load(normalized, chunk * 256, lanes=256), dtype=pl.FP32)
+                        maxima = pl.reg.reduce_max(pl.reg.abs(values, full), full, group_size=MX_GROUP)
+                        bits = pl.reg.interpret_cast(maxima, dtype=pl.INT32)
+                        exponent = pl.reg.adds(pl.reg.shift_rights(bits, 23, groups), -8, groups)
+                        exponent = pl.reg.maximums(exponent, 0, groups)
+                        nonzero = pl.reg.minimums(exponent, 1, groups)
+                        inverse = pl.reg.adds(pl.reg.muls(exponent, -1, groups), 254, groups)
+                        inverse = pl.reg.mul(inverse, nonzero, groups)
+                        inverse = pl.reg.interpret_cast(pl.reg.shift_lefts(inverse, 23, groups), dtype=pl.FP32)
+                        scaled = pl.reg.mul(values, pl.reg.group_broadcast(inverse, lanes=256), full)
+                        bounded = pl.reg.minimums(pl.reg.maximums(scaled, -448.0, full), 448.0, full)
+                        fp8 = pl.reg.convert(bounded, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+                        _data = pl.reg.store(fp8_words, chunk * 64, pl.reg.interpret_cast(fp8, dtype=pl.UINT32))
+                        bytes_out = pl.reg.convert(exponent, dtype=pl.UINT8, saturate=False)
+                        _codes = pl.reg.store(codes_flat, row * PREFILL_CONTEXT_SCALE_GROUPS + chunk * 8, bytes_out, groups)
+                quantized = pl.reinterpret_view(fp8_row, pl.FP8E4M3FN)
+                pl.store(quantized, [first + row, 0], payload)
+            if live < PREFILL_CONTEXT_SCALE_ROWS:
+                for row in pl.range(live, PREFILL_CONTEXT_SCALE_ROWS):
+                    zero = pl.tile.full([1, D], dtype=pl.INT8, value=0)
+                    pl.store(pl.reinterpret_view(zero, pl.FP8E4M3FN), [first + row, 0], payload)
+            scratch = pl.create_tile([1, 64 + PREFILL_CONTEXT_SCALE_GROUPS], dtype=pl.UINT8)
+            packed = pl.tmov_x2zz(codes, scratch, group_axis=1, dst_rows=PREFILL_CONTEXT_SCALE_ROWS, dst_cols=PREFILL_CONTEXT_SCALE_GROUPS)
+            packed_bytes = pl.reshape(packed, [1, PREFILL_CONTEXT_SCALE_BYTES])
+            pl.store(pl.reinterpret_view(packed_bytes, pl.FP8E8M0), [0, first * PREFILL_CONTEXT_SCALE_GROUPS], scales)
+    return payload, scales
+
+
 @pl.jit.inline(auto_scope=False)
 def dspark_kv(
     target_hidden: pl.Tensor[[T_DYN, MAIN_IN], pl.BF16],
@@ -1136,6 +1196,7 @@ def dspark_kv(
     kv_n_tile: pl.constexpr,
     kv_publish_row_tile: pl.constexpr,
     proj_dynamic: pl.constexpr,
+    prefill_context: pl.constexpr,
 ):
     target_hidden.bind_dynamic(0, T_DYN)
     context_slots.bind_dynamic(1, T_DYN)
@@ -1163,9 +1224,12 @@ def dspark_kv(
                 target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens,
                 proj_m_tile, proj_mad_n_tile, proj_n_pad_tile, proj_scale_k_tile, proj_single_m_block,
             )
-        main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
-        rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
-        payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=kv_m_tile)
+        if prefill_context:
+            payload, scales = _prefill_context_norm_quant(projected, main_norm_weight, context_tokens, kv_m_tile)
+        else:
+            main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
+            rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
+            payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=kv_m_tile)
         _cache = dspark_context_kv_layers(payload, scales, wkv, wkv_scale, kv_norm_weight, context_slots,
                                          context_rope_cos, context_rope_sin, window_cache, context_tokens,
                                          weight_bank_size, kv_m_tile, kv_n_tile, kv_publish_row_tile)
@@ -1234,7 +1298,7 @@ def _dspark_prefill_context_kv_rank(
         num_tokens, context_slots, context_rope_cos, context_rope_sin,
         wkv, wkv_scale, kv_norm_weight, window_cache,
         DSPARK_DRAFT_LAYERS, PROJ_MAX_M_TILE, 80, 96, 64, False, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
-        proj_dynamic=True,
+        proj_dynamic=True, prefill_context=True,
     )
 
 
@@ -1306,7 +1370,7 @@ def build_context_kv_specs():
         dtype = dtypes[str(annotation.dtype)]
         if annotation.layout == pl.NZ:
             shape = block_nz_shape(shape, dtype)
-        initial = 1 if dtype == torch.float8_e8m0fnu or name in ("main_norm_weight", "context_rope_cos") else None
+        initial = 1 if dtype == torch.float8_e8m0fnu or name == "context_rope_cos" else None
         specs.append(TensorSpec(name, shape, dtype, init_value=initial))
     params = {spec.name: spec for spec in specs}
     rows = params["target_hidden"].shape[1]
@@ -1317,14 +1381,17 @@ def build_context_kv_specs():
     signs = 1 - 2 * ((torch.arange(EP_SIZE)[:, None] + torch.arange(rows)) % 2)
     hidden = signs[:, :, None].expand(-1, -1, MAIN_IN)
     params["target_hidden"].init_value = hidden.to(torch.bfloat16).contiguous()
-    # The shared main projection produces constant signed rows. Distinct bank
-    # signs, magnitudes and output-group scales survive RMS normalization.
+    # Each K group receives a distinct scale from its neighbors. Mix K and N
+    # in the weights so a scale-pair swap changes the normalized cache values.
     params["main_proj_weight"].init_value = 1
+    norm_groups = torch.exp2(torch.arange(D // MX_GROUP, dtype=torch.float32) % 5 - 2)
+    main_norm = norm_groups.repeat_interleave(MX_GROUP).bfloat16()
+    params["main_norm_weight"].init_value = main_norm.expand(*params["main_norm_weight"].shape).contiguous()
     layer = torch.arange(DSPARK_DRAFT_LAYERS)[:, None, None]
     k_group = torch.arange(D // MX_GROUP)[None, :, None]
     n_group = (torch.arange(HEAD_DIM) // MX_GROUP)[None, None, :]
     sign = 1 - 2 * ((n_group + layer) % (layer + 2) == 0).to(torch.int32)
-    sign = sign * (1 - 2 * ((k_group + layer) % 17 == 0).to(torch.int32))
+    sign = sign * (1 - 2 * ((k_group + n_group + layer) % 17 == 0).to(torch.int32))
     magnitude = 1 + (k_group + layer) % 2
     weight = (sign * magnitude).repeat_interleave(MX_GROUP, dim=1).to(torch.float8_e4m3fn)
     weight = weight.unsqueeze(0).expand(EP_SIZE, -1, -1, -1).contiguous()
@@ -1364,12 +1431,13 @@ def golden_context_kv(values):
     cache = values["window_cache"]
     for rank, count in enumerate(values["num_tokens"].flatten().tolist()):
         if count:
-            # All-one main projection and unit normalization produce signed unit rows.
+            # Signed unit rows scaled by powers of two survive OCP quantization exactly.
             signs = values["target_hidden"][rank, :count, :1].float()
+            activation = signs * values["main_norm_weight"][rank].float()
             for layer in range(DSPARK_DRAFT_LAYERS):
                 weight = unpack_fp8_nz(values["wkv"][rank, layer]).float()
                 scale = decode_e8m0(unpack_mx_b_scale(values["wkv_scale"][rank, layer]))
-                projected = signs * (weight * scale.repeat_interleave(MX_GROUP, dim=0)).sum(dim=0)
+                projected = activation @ (weight * scale.repeat_interleave(MX_GROUP, dim=0))
                 normalized = golden_rms_norm(projected.bfloat16(), values["kv_norm_weight"][rank, layer])
                 cos = values["context_rope_cos"][rank, :count]
                 sin = values["context_rope_sin"][rank, :count]

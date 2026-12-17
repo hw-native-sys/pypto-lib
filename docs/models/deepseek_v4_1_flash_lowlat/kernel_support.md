@@ -1,0 +1,25 @@
+# V4.1 lowlat decode kernel coverage
+
+The model compiles from PyPTO and the C++ files registered with `@pl.jit.extern`. Build artifacts, generated orchestration and kernel metadata need no edits. The observations below apply to PyPTO `2f2e3290d`, Simpler `0a640a44c`, PTOAS 0.80 and PTO-ISA `b226bae3` on A5.
+
+## Source implementations
+
+| Stage | Implementation | Scope |
+| --- | --- | --- |
+| Q-A and KV, Q-B and window publication | PyPTO in `qkv_proj_rope.py` | On reuse layers the first mixed launch handles Q-A and KV. After normalization a second mixed launch computes Q-B and publishes KV on separate vector lanes. Other layers retain independent work. |
+| Router | PyPTO in `gate.py` | The 384-expert target uses narrower projection tiles and parallel row selection followed by ordered compaction. The draft keeps its own Top3 selection. |
+| Shared and routed experts | PyPTO in `moe_tp.py` and `routed_expert.py` | The shared projection overlaps routing. The mixed routed kernel streams expanded FP4 panels to the Cube and combines the results with the shared contribution. |
+| Mesh and HC | PyPTO in `comm_mesh.py` | Each rank publishes all outgoing rows before its reducers wait for peers. For six-row HC, each reducer waits only for its own pair of rows. |
+| LM head, Markov and rejection sampling | PyPTO in `lm_head.py`, `markov.py` and `sample.py` | TP8 exchanges active logit rows when 64 AIVs are available. Markov reduces panel maxima in parallel. Categorical sampling retains the order of block sums. |
+| Sparse gather, index scoring and selection | Existing C++ externs in `sparse_attention.py`, `decode_indexer.py` and `lightning_indexer.py` | The index query projection is PyPTO. The model retains the existing A5 attention and selection kernels. |
+
+## Language and compiler limits
+
+| Area | Evidence or reproduction | Current implementation |
+| --- | --- | --- |
+| Dynamic while loop with a Cube-to-vector FIFO, code generation failure | A data-dependent vector loop in the mixed Q-B launch produces an uninitialized C++ `auto` declaration for a pipe. The A5 C++ compiler rejects it. | `_publish_lane` scans the bounded token range with `pl.range` and flushes buffered slots in PyPTO. |
+| Masked register store in a pipelined loop, PTOAS limitation | Adding `live` as the fourth argument to `pl.reg.store(block_masses, first, sums)` in `_categorical_sample` fails during native object assembly. PTOAS cannot prove alignment for `pto.vmi.masked_store` even though the offset advances in units of 64 FP32 elements. | Allocate 512 FP32 entries, write complete 64-lane groups and read only the 505 valid masses. The gather stays masked. |
+| Q-B and index TopK on sibling AIVs, launch interface limit | The mixed extern interface accepts one AIC source and one AIV source. Dual dispatch runs the same AIV program on both lanes. It has no separate slot for an external TopK beside a generated PyPTO vector function. | Refresh layers schedule PyPTO Q-B and the existing C++ selection extern separately. The experimental sibling launch is omitted. |
+| Gate reference, Torch code generation | The Torch backend lacks `tile.mrgsort_format2`, so the CPU validation suite skips this emulation test. | Run the compiled `gate.py` case on A5 and compare target Top6 and draft Top3 with Torch. |
+| CCU AllGather, experimental host graph | The generated CCU task requests an asynchronous context but its launch descriptor omits `may_defer`. | Use PyPTO mesh puts and completion counters. No change to the runtime descriptors is required. |
+| Explicit incore rank-three store and indexed argument to an SPMD wrapper, experimental lowering | Storing a reshaped `[2, 1, 16]` tile can omit one partition size. Passing `x[i]` directly to an explicit incore call in an SPMD context can fail argument mapping. | The mesh uses inline PyPTO helpers. For explicit incore probes use a two-dimensional view and bind the input slice before opening the SPMD region. |

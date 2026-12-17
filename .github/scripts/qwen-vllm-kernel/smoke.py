@@ -72,6 +72,8 @@ def run_requests(llm, sampling, *, batch, layers, device, capture, cohorts, asyn
             rows = collect_cohort(llm, sampling, batch=batch, cohort=cohort)
             request_streams.append(rows)
             (stats,) = llm.collective_rpc("kernel_stats")
+            if stats["eager_timing"]:
+                raise RuntimeError("eager timing cannot qualify a Kernel smoke run")
             if stats["device_id"] != device:
                 raise RuntimeError(f"worker did not use the allocated physical device: {stats}")
             if stats["native_prefills"] != batch * (cohort + 1):

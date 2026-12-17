@@ -48,7 +48,6 @@ if __name__ == "__main__":
 from config import FLASH as M
 from config import EP_SIZE as EP_WORLD_SIZE, MOE_RECV_MAX as RECV_MAX
 from config import MOE_TOKENS
-from utils import materialize_kernel_source
 
 
 N_LOCAL_EXPERTS = args.experts_per_rank if __name__ == "__main__" else M.n_routed_experts // EP_WORLD_SIZE
@@ -281,39 +280,6 @@ def _megamoe_includes():
 MEGAMOE_INCLUDES = _megamoe_includes()
 
 
-def _megamoe_abi(
-    indices: pl.Tensor, x: pl.Tensor, weights: pl.Tensor,
-    w1: pl.Tensor, w1_scale: pl.Tensor, w3: pl.Tensor, w3_scale: pl.Tensor,
-    w2: pl.Tensor, w2_scale: pl.Tensor,
-    shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor,
-    shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
-    shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
-    workspace: pl.InOut[pld.DistributedTensor], output: pl.Out[pl.Tensor],
-    active_tokens: pl.Scalar[pl.INT32],
-    prepared_rows: pl.Scalar[pl.INDEX],
-    source_row: pl.Scalar[pl.INDEX],
-) -> None:
-    ...
-
-
-def _prefill_extern(name, *, skip_tail_zero):
-    """Use the Prefill pipeline for both output contracts."""
-    text = '#define MOE_PREFILL 1\n'
-    if skip_tail_zero:
-        text += '#define MOE_SKIP_OUTPUT_TAIL_ZERO 1\n'
-    source = materialize_kernel_source(text + '#include "megamoe.cpp"\n', MEGAMOE_SOURCE)
-    kernel = pl.jit.extern(
-        core_type="mixed", aic_source=source, aiv_source=source,
-        dual_aiv_dispatch=True, include_dirs=MEGAMOE_INCLUDES,
-    )(_megamoe_abi)
-    kernel.__name__ = name
-    return kernel
-
-
-_megamoe_prefill = _prefill_extern("_megamoe_prefill", skip_tail_zero=False)
-_megamoe_notail = _prefill_extern("_megamoe_notail", skip_tail_zero=True)
-
-
 @pl.jit.extern(
     core_type="mixed", aic_source=MEGAMOE_SOURCE, aiv_source=MEGAMOE_SOURCE,
     dual_aiv_dispatch=True, include_dirs=MEGAMOE_INCLUDES,
@@ -368,51 +334,6 @@ def megamoe(
             shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
             workspace, output, num_tokens, prepared_rows, 0,
         )
-    return ready
-
-
-@pl.jit.inline(auto_scope=False)
-def megamoe_slab(
-    indices: pl.Tensor,
-    normalized: pl.Tensor,
-    weights: pl.Tensor,
-    output: pl.Tensor,
-    w1: pl.Tensor,
-    w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    w3: pl.Tensor,
-    w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    w2: pl.Tensor,
-    w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    shared_w1: pl.Tensor,
-    shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    shared_w3: pl.Tensor,
-    shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    shared_w2: pl.Tensor,
-    shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    workspace: pld.DistributedTensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    source_row: pl.Scalar[pl.INDEX],
-    input_rows: pl.constexpr,
-    skip_tail_zero: pl.constexpr = False,
-):
-    """Launch the mixed-core MegaMoE kernel on one slab of a prepared chunk input."""
-    # The workspace InOut dependency orders both expert reads after MegaMHC.
-    if skip_tail_zero:
-        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="megamoe") as ready:
-            _megamoe_notail(
-                indices, normalized, weights,
-                w1, w1_scale, w3, w3_scale, w2, w2_scale,
-                shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                workspace, output, num_tokens, input_rows, source_row,
-            )
-    else:
-        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="megamoe") as ready:
-            _megamoe_prefill(
-                indices, normalized, weights,
-                w1, w1_scale, w3, w3_scale, w2, w2_scale,
-                shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                workspace, output, num_tokens, input_rows, source_row,
-            )
     return ready
 
 

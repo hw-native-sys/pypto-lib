@@ -161,7 +161,7 @@ def test_gate_negative_tail_and_underflow():
     inputs = gate_test_inputs()
     for prefix, topk in (("target", 6), ("draft", 3)):
         logits, bias = inputs[f"{prefix}_logits"], inputs[f"{prefix}_bias"]
-        ids, weights = golden_routes(torch.eye(4), logits.T, bias, topk)
+        ids, weights = golden_routes(torch.eye(logits.shape[0]), logits.T, bias, topk)
         torch.testing.assert_close(weights[0], torch.full((topk,), 1.5 / topk), rtol=0, atol=0)
         torch.testing.assert_close(weights[1], torch.zeros(topk), rtol=0, atol=0)
         assert ids[2].tolist() == list(range(topk, 0, -1))
@@ -189,6 +189,9 @@ def test_gate_routing_ir():
     expected = {name: value.clone() for name, value in tensors.items()}
     golden_gate_select(expected)
     functions["gate_select_test"](*(tensors[name] for name in gate_select_test.param_names))
+    for name in ("active_experts", "count"):
+        torch.testing.assert_close(tensors[name], expected[name], rtol=0, atol=0)
+    torch.testing.assert_close(tensors["coefficients"], expected["coefficients"], rtol=1e-5, atol=0)
     for prefix in ("target", "draft"):
         torch.testing.assert_close(tensors[f"{prefix}_ids"], expected[f"{prefix}_ids"], rtol=0, atol=0)
         weights = tensors[f"{prefix}_weights"]

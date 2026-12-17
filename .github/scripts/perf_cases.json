@@ -540,11 +540,7 @@
       "arguments": [
         "--ep",
         "2",
-        "--entry",
-        "slabs",
         "--tokens",
-        "2048",
-        "--slab-capacity",
         "2048",
         "--num-tokens",
         "2048",

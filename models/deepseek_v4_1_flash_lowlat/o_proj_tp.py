@@ -25,7 +25,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from .comm_mesh import MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
+from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
 from .config import (
     FLASH as M,
 )
@@ -531,7 +531,7 @@ def projection_rank(
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_latent_scales"):
         latent_scales[:, :] = scales[:, :]
     anchor = pl.reshape(output, [T_PAD * HC_MULT * D])
-    clear_mesh_signals(anchor, mesh_signal)
+    clear_mesh_signals(anchor, mesh_signal, MESH_SIGNAL_ROWS)
     return merged, latent_scales, output
 
 
@@ -557,10 +557,10 @@ def projection_test(
     output: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, HC_MULT, D], pl.FP32]],
 ):
     mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-    mesh_signal_buf = pld.alloc_window_buffer([TP_SIZE, 32], dtype=pl.INT32)
+    mesh_signal_buf = pld.alloc_window_buffer([MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
     for rank in pl.range(TP_SIZE):
         mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-        mesh_signal = pld.window(mesh_signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
+        mesh_signal = pld.window(mesh_signal_buf, [MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
         projection_rank(
             query[rank], sink[rank], window, compressed, window_ids, compressed_ids, wa[rank], sa[rank], wb[rank],
             sb[rank], cos, sin, residual,
