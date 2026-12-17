@@ -55,19 +55,34 @@ __aicore__ inline void scan(__ubuf__ uint32_t *pairs, __ubuf__ uint32_t *first, 
         vsel(prefix, ones, zeros, head);
         vcadd(total, prefix, full, MODE_ZEROING);
         vsts(total, count, 0, ONEPT_B32, single);
+#ifdef BOUND_LAYER_VIEWS
+        // A nonempty row starts with a valid top-k ID. That ID owns
+        // slot zero. Exclude its contribution only after recording
+        // the total. Index zero now supplies the additive identity to
+        // every short prefix without a per-round predicate and select.
+        vsel(prefix, zeros, prefix, single);
+#endif
 #pragma unroll
         for (uint16_t t = 0; t < 6; t++) {
             vector_s32 idx, prev;
+#ifndef BOUND_LAYER_VIEWS
             MaskReg valid;
+#endif
             int step = 1 << t;
             vadds(idx, lane, -step, full, MODE_ZEROING);
+#ifndef BOUND_LAYER_VIEWS
             vcmps_ge(valid, idx, 0, full);
+#endif
             vmaxs(idx, idx, 0, full, MODE_ZEROING);
             vselr((vector_u32 &)prev, (vector_u32 &)prefix, (vector_u32 &)idx);
+#ifndef BOUND_LAYER_VIEWS
             vsel(prev, prev, zeros, valid);
+#endif
             vadd(prefix, prefix, prev, full, MODE_ZEROING);
         }
+#ifndef BOUND_LAYER_VIEWS
         vadds(prefix, prefix, -1, full, MODE_ZEROING);
+#endif
         vector_s32 location;
         vselr((vector_u32 &)location, (vector_u32 &)prefix, earliest);
         vscatter(expert, ids, (vector_u32 &)prefix, head);

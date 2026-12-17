@@ -701,6 +701,10 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     // release this barrier before their own shared and HC work starts.
     if (worker >= 8)
         ffts_cross_core_sync(PIPE_MTE3, (14u << 8) | 1u);
+    // These eight lanes have finished normalization and have no HC
+    // assignment. The router bias is immutable across token rows.
+    if (worker < 8)
+        to_ub(route::Bias, arg(op(frame, 13), 1), draft ? 128 * 4 : 384 * 4);
     // The norm above has published all eight inverse roots. Only the
     // four HC planes remain to be waited on, independently of top-k.
     if (group == 28) {

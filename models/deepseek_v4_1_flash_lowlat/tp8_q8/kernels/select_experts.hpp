@@ -27,37 +27,55 @@ __aicore__ inline void rank_row(__ubuf__ float *logits, __ubuf__ float *bias, __
         vbr(chosen, 0);
         // Match the backend's rounding of sqrt(softplus(x)). Horner
         // coefficients are part of the reference gate's numerical recipe.
-        for (uint16_t j = 0; j < Panels; ++j) {
-            vector_f32 x, h, u, a, t, y, v, g, adjustment;
-            vlds(x, logits, j * 64, NORM);
-            vlds(adjustment, bias, j * 64, NORM);
-            vabs(a, x, all, MODE_ZEROING);
-            vmuls(u, a, -.5f, all, MODE_ZEROING);
-            vexp(h, u, all, MODE_ZEROING);
-            vmul(v, h, h, all, MODE_ZEROING);
-            vsub(t, one, v, all, MODE_ZEROING);
-#define TERM(dst, src, num)                                                                                  \
-    vbr(dst, num);                                                                                           \
-    vmula(dst, src, t, all)
-            vbr(y, 0.000471802573883906f);
-            TERM(v, y, -0.0004226923920214176f);
-            TERM(y, v, -8.536428504157811e-05f);
-            TERM(v, y, 0.002192076062783599f);
-            TERM(y, v, 0.000292900949716568f);
-            TERM(v, y, 0.004986039828509092f);
-            TERM(y, v, 0.011144610121846199f);
-            TERM(v, y, 0.03287079185247421f);
-            TERM(y, v, 0.11599518358707428f);
-            TERM(v, y, 0.8325546383857727f);
-#undef TERM
-            vmul(y, h, v, all, MODE_ZEROING);
-            vmax(g, x, zero, all, MODE_ZEROING);
-            vmula(g, y, y, all);
-            vsqrt(g, g, all, MODE_ZEROING);
-            MaskReg pos;
-            vcmps_gt(pos, x, 0.f, all);
-            vsel(v, g, y, pos);
-            vsts(v, raw, j * 64, NORM_B32, all);
+#ifdef BOUND_LAYER_VIEWS
+        // Interleave two independent panels at each polynomial degree.
+        // Reload the logits for the positive branch after the last FMA.
+        constexpr int Width = 2;
+#else
+        constexpr int Width = 1;
+#endif
+        static_assert(Panels % Width == 0);
+        for (uint16_t base = 0; base < Panels; base += Width) {
+            vector_f32 h[Width], t[Width], y[Width], v[Width];
+#pragma unroll
+            for (uint16_t j = 0; j < Width; ++j) {
+                vector_f32 x, a, u, z;
+                vlds(x, logits, (base + j) * 64, NORM);
+                vabs(a, x, all, MODE_ZEROING);
+                vmuls(u, a, -.5f, all, MODE_ZEROING);
+                vexp(h[j], u, all, MODE_ZEROING);
+                vmul(z, h[j], h[j], all, MODE_ZEROING);
+                vsub(t[j], one, z, all, MODE_ZEROING);
+                vbr(y[j], 0.000471802573883906f);
+            }
+#define GATE_UPDATE(dst, src, coef)                                                                          \
+    _Pragma("unroll") for (uint16_t j = 0; j < Width; ++j) {                                                 \
+        vbr(dst[j], coef);                                                                                   \
+        vmula(dst[j], src[j], t[j], all);                                                                    \
+    }
+            GATE_UPDATE(v, y, -0.0004226923920214176f)
+            GATE_UPDATE(y, v, -8.536428504157811e-05f)
+            GATE_UPDATE(v, y, 0.002192076062783599f)
+            GATE_UPDATE(y, v, 0.000292900949716568f)
+            GATE_UPDATE(v, y, 0.004986039828509092f)
+            GATE_UPDATE(y, v, 0.011144610121846199f)
+            GATE_UPDATE(v, y, 0.03287079185247421f)
+            GATE_UPDATE(y, v, 0.11599518358707428f)
+            GATE_UPDATE(v, y, 0.8325546383857727f)
+#undef GATE_UPDATE
+#pragma unroll
+            for (uint16_t j = 0; j < Width; ++j) {
+                vector_f32 x, z, g, score;
+                MaskReg pos;
+                vlds(x, logits, (base + j) * 64, NORM);
+                vmul(z, h[j], v[j], all, MODE_ZEROING);
+                vmax(g, x, zero, all, MODE_ZEROING);
+                vmula(g, z, z, all);
+                vsqrt(g, g, all, MODE_ZEROING);
+                vcmps_gt(pos, x, 0.f, all);
+                vsel(score, g, z, pos);
+                vsts(score, raw, (base + j) * 64, NORM_B32, all);
+            }
         }
         mem_bar(VST_VLD);
 #pragma unroll
@@ -72,14 +90,42 @@ __aicore__ inline void rank_row(__ubuf__ float *logits, __ubuf__ float *bias, __
         // lowest vocabulary-independent expert ID. No full sort is needed.
         for (uint16_t k = 0; k < Terms; ++k) {
             vector_f32 mx, level, top;
+#ifdef BOUND_LAYER_VIEWS
+            // Pairwise maxima shorten the dependency chain. Ties
+            // still go to the lowest global ID across all panels.
+            static_assert(Panels == 6 || Panels == 2);
+            vmax(mx, values[0], values[1], all, MODE_ZEROING);
+            if constexpr (Panels == 6) {
+                vector_f32 b, c;
+                vmax(b, values[2], values[3], all, MODE_ZEROING);
+                vmax(c, values[4], values[5], all, MODE_ZEROING);
+                vmax(b, b, c, all, MODE_ZEROING);
+                vmax(mx, mx, b, all, MODE_ZEROING);
+            }
+#else
             vbr(mx, -3.402823466e+38f);
 #pragma unroll
             for (uint16_t j = 0; j < Panels; ++j)
                 vmax(mx, mx, values[j], all, MODE_ZEROING);
+#endif
             vcmax(level, mx, all, MODE_ZEROING);
             vdup(top, level, all, POS_LOWEST, MODE_ZEROING);
             vector_s32 index, red, id;
             vbr(index, Experts);
+#ifdef BOUND_LAYER_VIEWS
+            vector_s32 odd;
+            vbr(odd, Experts);
+#pragma unroll
+            for (uint16_t q = 0; q < Panels / 2; ++q) {
+                int j = Panels - 2 - 2 * q;
+                MaskReg a, b;
+                vcmp_eq(a, values[j], top, all);
+                vcmp_eq(b, values[j + 1], top, all);
+                vsel(index, ids[j], index, a);
+                vsel(odd, ids[j + 1], odd, b);
+            }
+            vmin(index, index, odd, all, MODE_ZEROING);
+#else
 #pragma unroll
             for (uint16_t q = 0; q < Panels; ++q) {
                 int j = Panels - 1 - q;
@@ -87,6 +133,7 @@ __aicore__ inline void rank_row(__ubuf__ float *logits, __ubuf__ float *bias, __
                 vcmp_eq(match, values[j], top, all);
                 vsel(index, ids[j], index, match);
             }
+#endif
             vcmin(red, index, all, MODE_ZEROING);
             vdup(id, red, all, POS_LOWEST, MODE_ZEROING);
             MaskReg spot;
@@ -123,7 +170,9 @@ __aicore__ inline void rank_row(__ubuf__ float *logits, __ubuf__ float *bias, __
 }
 template <int Experts, int Terms> __aicore__ inline void use(args_t args, int token) {
     to_ub(0, (bytes)(arg<float>(args, 0) + token * Experts), 4 * Experts);
+#ifndef BOUND_LAYER_VIEWS
     to_ub(Bias, (bytes)arg<float>(args, 1), 4 * Experts);
+#endif
     order<PIPE_MTE2, PIPE_V>();
     rank_row<Experts, Terms>((__ubuf__ float *)0, (__ubuf__ float *)Bias, (__ubuf__ int32_t *)Selected,
                              (__ubuf__ float *)Raw);

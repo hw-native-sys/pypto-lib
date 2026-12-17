@@ -54,7 +54,9 @@ For each target token on layers 2 through 39, two of the four Cube blocks load W
 
 The target and draft read the input embedding locally. At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They reset five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
 
-The first token selects six distinct target experts or three draft experts. Its choices keep their positions during token-ordered compaction. The first 27 target groups or nine draft groups can therefore start W13 during the scan. Each group loads the associated MX scales, expands two weight packets and runs the first eight K256 matrix multiplies. The remaining work uses the final compact list. The order of expert accumulation stays unchanged.
+During the gate projection, eight Vector lanes preload the router bias. Each lane interleaves the polynomial for two panels of 64 experts, preserving the order of the terms within each panel. A tree finds the maximum, and ties go to the lowest expert ID.
+
+The first token selects six distinct target experts or three draft experts. Its choices keep their positions during token-ordered compaction. After counting the distinct IDs, the scan uses the first valid ID as slot zero. The first 27 target groups or nine draft groups can therefore start W13 during the scan. Each group loads the associated MX scales, expands two weight packets and runs the first eight K256 matrix multiplies. The remaining work uses the final compact list. The order of expert accumulation stays unchanged.
 
 Build the weight packer and the decode program together. Before decoding, the packer interleaves two 32 KiB ranges in place in strips of 8 KiB. For a full W13 packet, Vector lane 1 expands the first two K256 panels and lane 0 expands the next two. Each lane transfers a contiguous 64 KiB to L1. The Cube waits for each half at its first use and releases the whole packet after its final read. Lane 0 also computes SwiGLU. A packet joining the tails of two experts retains the original interleaved layout and waits for both lanes before the first multiply.
 
