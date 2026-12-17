@@ -41,7 +41,11 @@ from .config import (
 from .gemm import golden_mxfp8_linear_grouped_sum, mx_projection_tile
 from .qkv_proj_rope import golden_rope_interleave
 from .quant import unpack_fp8_nz, unstack_mx_b_banks
-from .sparse_attention import SPARSE_COMPACT_STAT_OFFSET, WINDOW_KEYS, gather_sparse_attention_partials
+from models.deepseek_v4_1_flash_lowlat.sparse_attention import (
+    SPARSE_COMPACT_STAT_OFFSET,
+    WINDOW_KEYS,
+    gather_sparse_attention_partials,
+)
 
 # model config
 D = M.hidden_size

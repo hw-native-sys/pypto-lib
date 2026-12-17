@@ -56,7 +56,10 @@ from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear, hc_sinkhor
 from .lightning_indexer import prepare_score_metadata
 from .o_proj_tp import o_proj_hc_post, o_proj_hc_post_partials
 from .qkv_proj_rope import attention_norm_quant, qkv_proj_rope
-from .sparse_attention import gather_sparse_attention, gather_sparse_attention_partials
+from models.deepseek_v4_1_flash_lowlat.sparse_attention import (
+    gather_sparse_attention,
+    gather_sparse_attention_partials,
+)
 
 # model config
 D = M.hidden_size

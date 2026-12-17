@@ -87,6 +87,8 @@ constexpr int CUBE_HEADS = 32;
 constexpr int CUBE_HEADS = 64;
 #endif
 constexpr int VEC_HEADS = CUBE_HEADS / 2;
+constexpr int SMALL_CUBE_HEADS = 16;
+constexpr int SMALL_LIVE_HEADS = 8;
 constexpr int TILE_KEYS = 128;
 constexpr int KEY_HALF = 64;
 constexpr int VEC_KEYS = 32;
@@ -266,7 +268,7 @@ struct WorkPlan {
     int planned_queries;
 };
 
-template <int Parts, bool Balanced, bool Compact = false>
+template <int Parts, bool Balanced, bool Compact = false, bool FullSplit = false>
 __aicore__ inline WorkPlan work_plan(__gm__ int64_t* args) {
     const int workers = get_block_num(args);
     const int block = get_block_idx(args);
@@ -275,6 +277,27 @@ __aicore__ inline WorkPlan work_plan(__gm__ int64_t* args) {
     WorkPlan plan;
     plan.workers = workers;
     plan.block = block;
+    if constexpr (FullSplit) {
+        const int total_tiles = tokens * parts;
+        if (workers >= total_tiles) {
+            if (block < total_tiles) {
+                plan.begin = block;
+                plan.end = block + 1;
+                plan.first_token = block / parts;
+                plan.tiles = 1;
+                plan.queries = 1;
+            } else {
+                plan.begin = 0;
+                plan.end = 0;
+                plan.first_token = 0;
+                plan.tiles = 0;
+                plan.queries = 0;
+            }
+            plan.planned_tiles = 0;
+            plan.planned_queries = 0;
+            return plan;
+        }
+    }
     if constexpr (Compact) {
         const int capacity = (tokens + workers - 1) / workers * Parts;
         const int stride = 128 + (capacity + 127) / 128 * 128;
@@ -418,6 +441,13 @@ __tf__ PTO_INTERNAL void extract_qk_left_half(DstTile& dst, SrcTile& src, int he
     __cbuf__ bfloat16_t* src_addr = (__cbuf__ bfloat16_t*)__cce_get_tile_ptr(src.data());
     constexpr int blocks = VEC_HEADS / 16;
     load_cbuf_to_ca(dst_addr, src_addr, 0, q_chunk * 4, blocks, 4, blocks, 2 * blocks, 0);
+}
+// Extract one 64-key half directly into a compact Right<64,64> tile (dstStride=4).
+template <typename DstTile, typename SrcTile>
+__tf__ PTO_INTERNAL void extract_qk_right_64(DstTile& dst, SrcTile& src, int d_chunk) {
+    __cb__ bfloat16_t* dst_addr = (__cb__ bfloat16_t*)__cce_get_tile_ptr(dst.data());
+    __cbuf__ bfloat16_t* src_addr = (__cbuf__ bfloat16_t*)__cce_get_tile_ptr(src.data());
+    pto_load_cbuf_to_cb<false>(dst_addr, src_addr, 0, d_chunk * 4, 4, 4, 4, 4);
 }
 // Each 64-key half retains the destination Right<64,128> N-panel pitch (dstStride=8).
 template <typename DstTile, typename SrcTile>
@@ -564,9 +594,9 @@ __aicore__ inline void compute_pv(__gm__ int64_t* args, const TileTask& task) {
     set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(p_stage));
 }
 
-template <int Parts, bool Balanced, bool Compact = false>
+template <int Parts, bool Balanced, bool Compact = false, bool FullSplit = false>
 __aicore__ inline void attend_cube(__gm__ int64_t* args) {
-    const WorkPlan plan = work_plan<Parts, Balanced, Compact>(args);
+    const WorkPlan plan = work_plan<Parts, Balanced, Compact, FullSplit>(args);
     const int queries = plan.queries;
     const int tiles = plan.tiles;
     if (tiles == 0) return;
@@ -585,15 +615,15 @@ __aicore__ inline void attend_cube(__gm__ int64_t* args) {
     // Prologue QK(0), then QK(next) before PV(current), including query boundaries.
     load_q_wide(args, plan.first_token, 0);
     load_q_tail(args, plan.first_token);
-    compute_qk(args, make_task<Parts, Balanced, Compact>(args, plan, 0));
+    compute_qk(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, 0));
     for (int ordinal = 0; ordinal < tiles; ++ordinal) {
-        const TileTask task = make_task<Parts, Balanced, Compact>(args, plan, ordinal);
+        const TileTask task = make_task<Parts, Balanced, Compact, FullSplit>(args, plan, ordinal);
         if (task.first && task.query + 1 < queries) load_q_wide(args, task.token + (Balanced ? 1 : plan.workers), (task.query + 1) & 1);
         if (!task.last) {
-            compute_qk(args, make_task<Parts, Balanced, Compact>(args, plan, ordinal + 1));
+            compute_qk(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, ordinal + 1));
         } else if (task.query + 1 < queries) {
             load_q_tail(args, task.token + (Balanced ? 1 : plan.workers));
-            compute_qk(args, make_task<Parts, Balanced, Compact>(args, plan, ordinal + 1));
+            compute_qk(args, make_task<Parts, Balanced, Compact, FullSplit>(args, plan, ordinal + 1));
         }
         compute_pv(args, task);
     }
@@ -613,6 +643,159 @@ __aicore__ inline void attend_cube(__gm__ int64_t* args) {
     wait_both<PIPE_MTE1>(FINISH_ACK);
     pipe_barrier(PIPE_ALL);
     signal_both<PIPE_FIX>(FINISH_READY);
+}
+
+// Fast single-tile AIC path for full-split partial output with at most SMALL_LIVE_HEADS live heads:
+// - Pre-extracts all 8 Q chunks (16 KiB) into L0A while AIVs gather KV rows.
+// - Splits QK into 64-key halves so lower-half QK overlaps with upper-half AIV dequantization.
+// - Uses default AccPhase::Unspecified with explicit PIPE_M->PIPE_FIX sync for TINSERT (unitFlagCtrl=0).
+// - Communicates with AIV0 only for score, probability, and PV stages (AIV1 exits after KV_READY).
+template <int Parts>
+__aicore__ inline void attend_cube_single_small(__gm__ int64_t* args) {
+    const WorkPlan plan = work_plan<Parts, true, false, true>(args);
+    if (plan.tiles == 0) return;
+    const TileTask task = make_task<Parts, true, false, true>(args, plan, 0);
+    constexpr int CubeHeads = SMALL_CUBE_HEADS;
+    constexpr int FLAG_KV_LO_READY = FLAG_KV_READY + 1;
+
+    set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(0));
+    set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(EV_Q_TAIL));
+    for (int stage = 0; stage < 4; ++stage) {
+        set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+    }
+
+    // 1. Load Q into L1 and immediately pre-extract all 8 chunks into L0A (16 KiB).
+    set_ctrl(sbitset0(get_ctrl(), 51));
+    load_q_wide(args, task.token, 0);
+    load_q_tail(args, task.token);
+    QWideView wide_lo;
+    QTailView tail_lo;
+    TASSIGN(wide_lo, Q_WIDE_LOWER_BASE);
+    TASSIGN(tail_lo, Q_TAIL_LOWER);
+    using SmallQKLeft = Left<CubeHeads, 64>;
+    using QKRightHalf = Right<64, 64>;
+    using QKAccHalf = Acc<CubeHeads, 64>;
+    SmallQKLeft a[QK_CHUNKS];
+    for (int chunk = 0; chunk < QK_CHUNKS; ++chunk) {
+        TASSIGN(a[chunk], chunk * 2048);
+    }
+    wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(0));
+    for (int chunk = 0; chunk < 6; ++chunk) {
+        TEXTRACT(a[chunk], wide_lo, 0, chunk * KEY_CHUNK);
+    }
+    wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(EV_Q_TAIL));
+    for (int chunk = 6; chunk < QK_CHUNKS; ++chunk) {
+        TEXTRACT(a[chunk], tail_lo, 0, (chunk - 6) * KEY_CHUNK);
+    }
+    set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
+    wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
+
+    KVTranspose key_lo, key_hi;
+    TASSIGN(key_lo, KV_LOWER_BASE);
+    TASSIGN(key_hi, KV_UPPER_BASE);
+    QKRightHalf b[4];
+    for (int stage = 0; stage < 4; ++stage) {
+        TASSIGN(b[stage], stage * 8192);
+    }
+    QKAccHalf acc_lo, acc_hi;
+    TASSIGN(acc_lo, QK_ACC_BASE);
+    TASSIGN(acc_hi, QK_ACC_BASE + 4096);
+    Score score;
+    TASSIGN(score, SCORE_UB);
+
+    // 2. Lower 64 keys: starts as soon as half 0 is ready, overlapping AIV half 1 dequantization.
+    wait_both<PIPE_MTE1>(FLAG_KV_LO_READY);
+    for (int chunk = 0; chunk < QK_CHUNKS; ++chunk) {
+        const int stage = chunk & 3;
+        wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+        extract_qk_right_64(b[stage], key_lo, chunk);
+        set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+        wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+        if (chunk == 0) {
+            TMATMUL(acc_lo, a[chunk], b[stage]);
+        } else {
+            TMATMUL_ACC(acc_lo, a[chunk], b[stage]);
+        }
+        set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+    }
+    set_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(0));
+    wait_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(0));
+    TINSERT<Score, QKAccHalf, AccToVecMode::SingleModeVec0>(score, acc_lo, 0, 0);
+
+    // 3. Upper 64 keys: reuses a[0..7] already resident in L0A.
+    wait_both<PIPE_MTE1>(FLAG_KV_READY);
+    for (int chunk = 0; chunk < QK_CHUNKS; ++chunk) {
+        const int stage = chunk & 3;
+        wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+        extract_qk_right_64(b[stage], key_hi, chunk);
+        set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+        wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+        if (chunk == 0) {
+            TMATMUL(acc_hi, a[chunk], b[stage]);
+        } else {
+            TMATMUL_ACC(acc_hi, a[chunk], b[stage]);
+        }
+        set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+    }
+    set_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(1));
+    wait_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(1));
+    TINSERT<Score, QKAccHalf, AccToVecMode::SingleModeVec0>(score, acc_hi, 0, 64);
+    set_intra_block(PIPE_FIX, FLAG_SCORE_READY);
+
+    // 4. PV (AIV0 only): waits only on AIV0 FLAG_P_READY and writes channels 0 and 1 to AIV0 UB.
+    using SmallPVLeft = Left<CubeHeads, TILE_KEYS>;
+    using SmallPVAcc = Acc<CubeHeads, KEY_CHUNK>;
+    set_ctrl(sbitset1(get_ctrl(), 51));
+    PTile p_l1;
+    KVTile kv_lo, kv_hi;
+    TASSIGN(p_l1, P_L1);
+    TASSIGN(kv_lo, KV_LOWER_BASE);
+    TASSIGN(kv_hi, KV_UPPER_BASE);
+    SmallPVLeft p;
+    TASSIGN(p, 0);
+    PVRightHalf v_lo[4], v_hi[4];
+    for (int stage = 0; stage < 4; ++stage) {
+        TASSIGN(v_lo[stage], stage * 16384);
+        TASSIGN(v_hi[stage], stage * 16384 + 8192);
+    }
+    SmallPVAcc pv_acc[PV_CHUNKS];
+    for (int i = 0; i < PV_CHUNKS; ++i) TASSIGN(pv_acc[i], i * PV_ACC_STRIDE);
+
+    // Wait for QK L0A reads to finish before reusing L0A[0..4096) for P.
+    set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(0));
+    wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(0));
+    wait_intra_block(PIPE_MTE1, FLAG_P_READY);
+    TEXTRACT(p, p_l1, 0, 0);
+    set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
+    wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
+    for (int group = 0; group < 2; ++group) {
+        Channel channel;
+        TASSIGN(channel, group * PV_CHANNEL_BYTES);
+        for (int index = 0; index < 4; ++index) {
+            const int chunk = group * 4 + index;
+            const int stage = chunk & 3;
+            wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+            TEXTRACT(v_lo[stage], kv_lo, 0, chunk * KEY_CHUNK);
+            TEXTRACT(v_hi[stage], kv_hi, 0, chunk * KEY_CHUNK);
+            set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+            wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+            PVRight v;
+            TASSIGN(v, stage * 16384);
+            const int accumulator_lock = PV_ACC_LOCK_BASE + chunk;
+            get_buf(PIPE_M, accumulator_lock, false);
+            TMATMUL(pv_acc[chunk], p, v);
+            rls_buf(PIPE_M, accumulator_lock, false);
+            set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+            get_buf(PIPE_FIX, accumulator_lock, false);
+            TINSERT<Channel, SmallPVAcc, AccToVecMode::SingleModeVec0>(channel, pv_acc[chunk], 0, index * KEY_CHUNK);
+            rls_buf(PIPE_FIX, accumulator_lock, false);
+        }
+        set_intra_block(PIPE_FIX, FLAG_PV_READY + group);
+    }
+    for (int stage = 0; stage < 4; ++stage) {
+        wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+    }
+    pipe_barrier(PIPE_ALL);
 }
 #endif
 
@@ -1026,7 +1209,7 @@ __aicore__ inline void load_sink(__gm__ int64_t* args) {
 
 template <int Parts, bool Balanced, bool Compact = false, bool FullSplit = false, bool SignalReady = true>
 __aicore__ inline void attend_vector(__gm__ int64_t* args) {
-    const WorkPlan plan = work_plan<Parts, Balanced, Compact>(args);
+    const WorkPlan plan = work_plan<Parts, Balanced, Compact, FullSplit>(args);
     const int tiles = plan.tiles;
     if (tiles == 0) return;
     set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_SOFTMAX_ID));
@@ -1093,6 +1276,198 @@ __aicore__ inline void attend_vector(__gm__ int64_t* args) {
     pipe_barrier(PIPE_ALL);
     set_intra_block(PIPE_MTE3, FINISH_ACK);
     wait_intra_block(PIPE_V, FINISH_READY);
+    pipe_barrier(PIPE_ALL);
+}
+
+template <bool FP4>
+__aicore__ inline void gather_rows_nodcci(__gm__ uint8_t* cache, __gm__ const int32_t* indices, int raw_base) {
+    constexpr int row_bytes = FP4 ? 320 : 544;
+    const int first_index = indices[0];
+    const int64_t index_step = static_cast<int64_t>(indices[1]) - first_index;
+    bool strided = first_index >= 0 && index_step > 0;
+    for (int row = 2; row < VEC_KEYS && strided; ++row) {
+        strided = indices[row] == (int64_t)first_index + (int64_t)row * index_step;
+    }
+    if (strided) {
+        Tile<TileType::Vec, uint8_t, VEC_KEYS, 544, BLayout::RowMajor, VEC_KEYS, row_bytes> rows;
+        TASSIGN(rows, raw_base);
+        using RowsStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
+        using RowsShape = Shape<1, 1, 1, VEC_KEYS, row_bytes>;
+        GlobalTensor<uint8_t, RowsShape, RowsStride> input(
+            cache + (int64_t)first_index * row_bytes, RowsShape(),
+            RowsStride(1, 1, 1, (int64_t)index_step * row_bytes, 1));
+        if constexpr (FP4) TLOAD<pto::TLoadL2Hint::NormalLastVictim>(rows, input);
+        else TLOAD(rows, input);
+        return;
+    }
+    for (int row = 0; row < VEC_KEYS; row += 2) {
+        const int a = indices[row];
+        const int b = indices[row + 1];
+        const int first = a < b ? a : b;
+        const int second = a < b ? b : a;
+        if (first >= 0 && second > first) {
+            Tile<TileType::Vec, uint8_t, 2, 544, BLayout::RowMajor, 2, row_bytes> pair;
+            TASSIGN(pair, raw_base + row * 544);
+            using PairStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
+            using PairShape = Shape<1, 1, 1, 2, row_bytes>;
+            GlobalTensor<uint8_t, PairShape, PairStride> input(
+                cache + (int64_t)first * row_bytes, PairShape(),
+                PairStride(1, 1, 1, (int64_t)(second - first) * row_bytes, 1));
+            if constexpr (FP4) TLOAD<pto::TLoadL2Hint::NormalLastVictim>(pair, input);
+            else TLOAD(pair, input);
+        } else {
+            for (int index = 0; index < 2; ++index) {
+                const int physical = index == 0 ? a : b;
+                if (physical < 0) continue;
+                Vec<uint8_t, 1, row_bytes> value;
+                TASSIGN(value, raw_base + (row + index) * 544);
+                GM<uint8_t, 1, row_bytes> input(cache + (int64_t)physical * row_bytes);
+                if constexpr (FP4) TLOAD<pto::TLoadL2Hint::NormalLastVictim>(value, input);
+                else TLOAD(value, input);
+            }
+        }
+    }
+}
+
+__aicore__ inline void dequant_half_interleaved(__gm__ int64_t* args, const TileTask& task, int half) {
+    const int lane = get_sub_block_id(args);
+    const int ring = half;
+    const int raw_base = RAW_UB + ring * RAW_STRIDE;
+    const int id_base = GATHER_ID_UB + ring * GATHER_ID_STRIDE;
+    const int kv_base = half == 0 ? KV_LOWER_BASE : KV_UPPER_BASE;
+    NzChunk nz[2];
+    TASSIGN(nz[0], NZ_UB + 0 * NZ_STRIDE);
+    TASSIGN(nz[1], NZ_UB + 1 * NZ_STRIDE);
+    Mat<KEY_HALF, DIM> kv;
+    TASSIGN(kv, kv_base);
+    wait_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW0 + ring));
+    for (int chunk = 0; chunk < 2; ++chunk) {
+        ChunkIds ids;
+        Vec<uint8_t, 16, 544> packed_rows;
+        TASSIGN(ids, id_base + chunk * 16 * (int)sizeof(int32_t));
+        TASSIGN(packed_rows, raw_base + chunk * 16 * 544);
+        if (half == 1) wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ0 + chunk));
+        if (task.compressed) {
+            sparse_dequant::decode_nz<true, NzChunk, decltype(packed_rows), ChunkIds>(
+                nz[chunk].data(), packed_rows.data(), ids.data());
+        } else {
+            sparse_dequant::decode_nz<false, NzChunk, decltype(packed_rows), ChunkIds>(
+                nz[chunk].data(), packed_rows.data(), ids.data());
+        }
+        set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(EV_NZ0 + chunk));
+        wait_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(EV_NZ0 + chunk));
+        TINSERT(kv, nz[chunk], lane * VEC_KEYS + chunk * 16, 0);
+        if (half == 0) set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ0 + chunk));
+    }
+}
+
+template <int Parts>
+__aicore__ inline void attend_vector_single_small(__gm__ int64_t* args) {
+    const WorkPlan plan = work_plan<Parts, true, false, true>(args);
+    if (plan.tiles == 0) return;
+    const TileTask task = make_task<Parts, true, false, true>(args, plan, 0);
+    const int lane = get_sub_block_id(args);
+    constexpr int FLAG_KV_LO_READY = FLAG_KV_READY + 1;
+
+    // 1. One fused dcci + dsb(DSB_DDR) covering both halves' scalar index cache lines.
+    const int source = task.compressed ? ARG_COMPRESSED_INDICES : ARG_WINDOW_INDICES;
+    const int base_col = task.compressed ? task.part * TILE_KEYS - args[ARG_WINDOW_KEYS] : task.part * TILE_KEYS;
+    auto base_indices = data<int32_t>(args, source) + (int64_t)task.token * row_stride(args, source) + base_col;
+    auto idx0 = base_indices + lane * VEC_KEYS;
+    auto idx1 = base_indices + KEY_HALF + lane * VEC_KEYS;
+    constexpr uint64_t cache_line_bytes = 64;
+    const uint64_t first_line = reinterpret_cast<uint64_t>(idx0) & ~(cache_line_bytes - 1);
+    const uint64_t last_line = reinterpret_cast<uint64_t>(idx1 + VEC_KEYS - 1) & ~(cache_line_bytes - 1);
+    for (uint64_t line = first_line; line <= last_line; line += cache_line_bytes) {
+        dcci(reinterpret_cast<__gm__ void*>(line), cache_line_t::SINGLE_CACHE_LINE);
+    }
+    dsb(DSB_DDR);
+
+    // 2. Issue half 0 gather, half 1 gather, and (on AIV0) softmax IDs back-to-back on PIPE_MTE2.
+    GatherIds ids0, ids1;
+    TASSIGN(ids0, GATHER_ID_UB + 0 * GATHER_ID_STRIDE);
+    TASSIGN(ids1, GATHER_ID_UB + 1 * GATHER_ID_STRIDE);
+    GM<int32_t, 1, VEC_KEYS> gm_ids0(idx0);
+    GM<int32_t, 1, VEC_KEYS> gm_ids1(idx1);
+    TLOAD(ids0, gm_ids0);
+    if (task.compressed) gather_rows_nodcci<true>(data<uint8_t>(args, ARG_COMPRESSED), idx0, RAW_UB + 0 * RAW_STRIDE);
+    else gather_rows_nodcci<false>(data<uint8_t>(args, ARG_WINDOW), idx0, RAW_UB + 0 * RAW_STRIDE);
+    set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW0));
+
+    TLOAD(ids1, gm_ids1);
+    if (task.compressed) gather_rows_nodcci<true>(data<uint8_t>(args, ARG_COMPRESSED), idx1, RAW_UB + 1 * RAW_STRIDE);
+    else gather_rows_nodcci<false>(data<uint8_t>(args, ARG_WINDOW), idx1, RAW_UB + 1 * RAW_STRIDE);
+    set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW1));
+
+    if (lane == 0) {
+        SoftmaxIds sm_ids;
+        TASSIGN(sm_ids, SOFTMAX_ID_UB);
+        GM<int32_t, 1, TILE_KEYS> sm_ids_gm(base_indices);
+        TLOAD(sm_ids, sm_ids_gm);
+        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_SOFTMAX_ID));
+    }
+
+    // 3. Dequantize half 0 and wake AIC for lower-half QK.
+    dequant_half_interleaved(args, task, 0);
+    set_intra_block(PIPE_MTE3, FLAG_KV_LO_READY);
+
+    // 4. Dequantize half 1 (overlapped with lower-half QK) and wake AIC for upper-half QK.
+    dequant_half_interleaved(args, task, 1);
+    set_intra_block(PIPE_MTE3, FLAG_KV_READY);
+
+    // 5. AIV1 owns no live heads when valid_heads <= SMALL_LIVE_HEADS; exit immediately.
+    if (lane != 0) {
+        pipe_barrier(PIPE_ALL);
+        return;
+    }
+
+    // 6. AIV0: single-pass softmax -> P_L1 -> pipelined channel 0 and 1 partial stores.
+    Score score;
+    TASSIGN(score, SCORE_UB);
+    SoftmaxIds sm_ids;
+    TASSIGN(sm_ids, SOFTMAX_ID_UB);
+    State maximum, denominator;
+    TASSIGN(maximum, MAX_STATE_UB);
+    TASSIGN(denominator, DEN_STATE_UB);
+    PStaging weights;
+    TASSIGN(weights, P_STAGING_UB);
+    wait_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_SOFTMAX_ID));
+    wait_intra_block(PIPE_V, FLAG_SCORE_READY);
+    const uint16_t active_heads = local_heads(args);
+    sparse_softmax::update_single_tile<decltype(weights), decltype(score), decltype(sm_ids), decltype(maximum)>(
+        weights.data(), maximum.data(), denominator.data(), score.data(), sm_ids.data(), active_heads);
+    set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(EV_P_STAGE));
+    PTile p_l1;
+    TASSIGN(p_l1, P_L1);
+    wait_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(EV_P_STAGE));
+    TINSERT(p_l1, weights, 0, 0);
+    set_intra_block(PIPE_MTE3, FLAG_P_READY);
+
+    // Store channel 0 (with maxima/denominators) and channel 1 back-to-back.
+    const int64_t slot_stride = row_stride(args, ARG_PARTIALS);
+    const int64_t stat_base = slot_stride - 128;
+    auto base = data<float>(args, ARG_PARTIALS) + (int64_t)task.partial_slot * slot_stride;
+    using Base = BaseShape2D<float, CUBE_HEADS, DIM>;
+    using Shape256 = TileShape2D<float, DYNAMIC, 256>;
+    wait_intra_block(PIPE_MTE3, FLAG_PV_READY);
+    {
+        Tile<TileType::Vec, float, VEC_HEADS, 256, BLayout::RowMajor, DYNAMIC, 256> ch0(active_heads);
+        TASSIGN(ch0, 0 * PV_CHANNEL_BYTES);
+        GlobalTensor<float, Shape256, Base> num0(base, Shape256(active_heads, 256));
+        TSTORE(num0, ch0);
+        GM<float, 1, VEC_HEADS> max_gm(base + stat_base);
+        GM<float, 1, VEC_HEADS> den_gm(base + stat_base + STAT_HEADS);
+        TSTORE(max_gm, maximum);
+        TSTORE(den_gm, denominator);
+    }
+    wait_intra_block(PIPE_MTE3, FLAG_PV_READY + 1);
+    {
+        Tile<TileType::Vec, float, VEC_HEADS, 256, BLayout::RowMajor, DYNAMIC, 256> ch1(active_heads);
+        TASSIGN(ch1, 1 * PV_CHANNEL_BYTES);
+        GlobalTensor<float, Shape256, Base> num1(base + 256, Shape256(active_heads, 256));
+        TSTORE(num1, ch1);
+    }
+    pipe_barrier(PIPE_MTE3);
     pipe_barrier(PIPE_ALL);
 }
 #endif
@@ -1219,8 +1594,21 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         attend_cube<5, false>(args);
     }
 #else
-    // All split modes use the same balanced cube work plan.
-    if (args[ARG_BALANCED]) {
+    // Full-split modes share the one-tile-per-worker plan when workers cover all tiles.
+    const int heads = valid_heads_of(args);
+    if (args[ARG_BALANCED] == 4) {
+        if (parts == 5 && heads > 0 && heads <= SMALL_LIVE_HEADS &&
+            args[ARG_TOKENS] * 5 <= get_block_num(args)) {
+            attend_cube_single_small<5>(args);
+        } else if (parts == 5) {
+            attend_cube<5, true, false, true>(args);
+        } else {
+            attend_cube<0, true, false, true>(args);
+        }
+    } else if (args[ARG_BALANCED] == 3) {
+        if (parts == 5) attend_cube<5, true, false, true>(args);
+        else attend_cube<0, true, false, true>(args);
+    } else if (args[ARG_BALANCED]) {
         if (parts == 5) attend_cube<5, true>(args);
         else attend_cube<0, true>(args);
     } else {
@@ -1247,7 +1635,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
 #else
     if (args[ARG_BALANCED] == 4) {
-        if (parts == 5 && (CUBE_HEADS != 32 || get_block_num(args) == args[ARG_TOKENS] * parts)) {
+        const int heads = valid_heads_of(args);
+        if (parts == 5 && heads > 0 && heads <= SMALL_LIVE_HEADS &&
+            args[ARG_TOKENS] * 5 <= get_block_num(args)) {
+            attend_vector_single_small<5>(args);
+        } else if (parts == 5 && (CUBE_HEADS != 32 || get_block_num(args) >= args[ARG_TOKENS] * parts)) {
             attend_vector<5, true, false, true, false>(args);
         } else {
             attend_vector<0, true, false, true, false>(args);
