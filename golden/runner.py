@@ -448,7 +448,7 @@ def _load_replay_inputs(
                         if item.upload is not None:
                             replay.readonly[name] = item.upload
                     if item.read_offset is not None:
-                        buf = memoryview(item.value.detach().view(torch.uint8).reshape(-1).numpy())
+                        buf = memoryview(item.value.detach().reshape(-1).view(torch.uint8).numpy())
                         groups.append([
                             (opened[name], item.read_offset + off, buf[off : off + _SHARE_CHUNK_BYTES])
                             for off in range(0, len(buf), _SHARE_CHUNK_BYTES)
