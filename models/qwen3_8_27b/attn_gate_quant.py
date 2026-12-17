@@ -38,7 +38,7 @@ DEFAULT_CASES = ((16, False), (32, False), (64, True))
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 # tiling
-TOK_TILE = 16           # tokens per block; 16 scalar scale writes fill one 64-byte line
+TOK_TILE = 16           # tokens per tile; 16 scalar scale writes fill one 64-byte line
 # The fanned decode launch below is vector-only, so it takes this allocation's AIVs.
 # One task is one token, so the task count is the padded decode batch, up to 128; above
 # the launch's width the blocks walk the rest by stride, and each task writes its own
@@ -64,7 +64,7 @@ def build_kernel(heads: int = HQ, *, inline: bool = False):
         act_q: pl.Out[pl.Tensor[[T_DYN, ATT_WIDTH], pl.INT8]],
         act_scale: pl.Out[pl.Tensor[[1, T_DYN], pl.FP32]],
     ):
-        """The token count must be a multiple of TOK_TILE; a block walks one whole tile."""
+        """Each worker owns whole token tiles. The token count must be a multiple of TOK_TILE."""
         attended.bind_dynamic(0, T_DYN)
         qg.bind_dynamic(0, T_DYN)
         act_q.bind_dynamic(0, T_DYN)
@@ -74,31 +74,35 @@ def build_kernel(heads: int = HQ, *, inline: bool = False):
         att_heads = pl.reshape(attended, [head_rows, D])
         qg_heads = pl.reshape(qg, [head_rows, 2 * D])
         q_heads = pl.reshape(act_q, [head_rows, D])
-        for blk in pl.spmd(t_dim // TOK_TILE, name_hint="attn_gate_quant"):
-            t0 = blk * TOK_TILE
+        tiles = t_dim // TOK_TILE
+        blocks = pl.min(tiles, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks, name_hint="attn_gate_quant"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             ones_col = pl.full([heads, 8], dtype=pl.FP32, value=1.0)
-            for i in pl.pipeline(TOK_TILE, stage=1):
-                r0 = t0 + i
-                h0 = r0 * heads
-                att = pl.cast(att_heads[h0 : h0 + heads, :], target_type=pl.FP32)
-                gate = pl.cast(qg_heads[h0 : h0 + heads, D : 2 * D], target_type=pl.FP32)
-                # sigmoid as a divide: the reciprocal would be used once
-                act = pl.div(att, pl.add(pl.exp(pl.neg(gate)), 1.0))
+            for tile in pl.range(blk, tiles, workers):
+                t0 = tile * TOK_TILE
+                for i in pl.pipeline(TOK_TILE, stage=1):
+                    r0 = t0 + i
+                    h0 = r0 * heads
+                    att = pl.cast(att_heads[h0 : h0 + heads, :], target_type=pl.FP32)
+                    gate = pl.cast(qg_heads[h0 : h0 + heads, D : 2 * D], target_type=pl.FP32)
+                    # sigmoid as a divide: the reciprocal would be used once
+                    act = pl.div(att, pl.add(pl.exp(pl.neg(gate)), 1.0))
 
-                # fold the token's maximum to [1, 8], clamp it there, then
-                # broadcast down the row axis so row_max lands it in every row
-                col_amax = pl.reshape(pl.col_max(pl.abs(act)), [D // 8, 8])
-                part_8 = pl.maximum(pl.col_max(col_amax), pl.full([1, 8], dtype=pl.FP32, value=AMAX_EPS))
-                amax = pl.row_max(pl.col_expand_mul(ones_col, part_8))
-                pl.write(act_scale, [0, r0], pl.read(amax, [0, 0]) / SCALE_MAX)
+                    # fold the token's maximum to [1, 8], clamp it there, then
+                    # broadcast down the row axis so row_max lands it in every row
+                    col_amax = pl.reshape(pl.col_max(pl.abs(act)), [D // 8, 8])
+                    part_8 = pl.maximum(pl.col_max(col_amax), pl.full([1, 8], dtype=pl.FP32, value=AMAX_EPS))
+                    amax = pl.row_max(pl.col_expand_mul(ones_col, part_8))
+                    pl.write(act_scale, [0, r0], pl.read(amax, [0, 0]) / SCALE_MAX)
 
-                # no clamp: amax is the row's own maximum, so |a| * SCALE_MAX / amax <= 127
-                q = pl.row_expand_mul(act, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
-                # INT32 then INT8, not FP32 straight to INT8: the direct cast rounds through
-                # FP16, whose spacing at 127 is a sixteenth of an INT8 step, and that moves
-                # 0.9% of the output by one step. `quant_x` carries the measurement.
-                q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
-                q_heads[h0 : h0 + heads, :] = pl.cast(q32, target_type=pl.INT8, mode="trunc")
+                    # no clamp: amax is the row's own maximum, so |a| * SCALE_MAX / amax <= 127
+                    q = pl.row_expand_mul(act, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
+                    # INT32 then INT8, not FP32 straight to INT8: the direct cast rounds through
+                    # FP16, whose spacing at 127 is a sixteenth of an INT8 step, and that moves
+                    # 0.9% of the output by one step. `quant_x` carries the measurement.
+                    q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
+                    q_heads[h0 : h0 + heads, :] = pl.cast(q32, target_type=pl.INT8, mode="trunc")
         return act_q, act_scale
 
     return _qwen3_attn_gate_quant
