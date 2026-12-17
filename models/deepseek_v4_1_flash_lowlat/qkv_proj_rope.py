@@ -23,7 +23,7 @@ import torch
 
 from .config import FLASH as M
 from .config import LOCAL_H, T_PAD, WINDOW_CACHE_BYTES
-from .gemm import (
+from models.deepseek_v4_1_flash_lowlat.gemm import (
     MX_K_TILE,
     MX_M_TILE,
     mx_projection_tile,
