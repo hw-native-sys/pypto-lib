@@ -51,9 +51,10 @@ __aicore__ inline void compare(uint16_t tiles) {
 
 __aicore__ inline void run(args_t args) {
     const int i = get_block_idx(args);
-    auto ctx = (__gm__ uint64_t *)args[13];
-    const int rank = args[14], world = args[15];
-    const uint64_t signal = args[16];
+    constexpr int Context = 19;
+    auto ctx = (__gm__ uint64_t *)args[Context];
+    const int rank = args[Context + 1], world = args[Context + 2];
+    const uint64_t signal = args[Context + 3];
     // Each worker must still visit every rank. An odd stride is relatively
     // prime to each of the supported group sizes (2, 4, 8).
     const int peer = (rank + 1 + 2 * i) & (world - 1);
@@ -83,6 +84,25 @@ __aicore__ inline void run(args_t args) {
     }
     to_ub(cursor, arg(args, 3) + i * 1536, 1536); // whole compressor state pool
     cursor += 1536;
+    // Jobs 56..60 have no draft rows to compare. Each owns one of
+    // five local signal planes. The check already follows draft commit,
+    // and its existing MTE3 retirement precedes the receipt rendezvous.
+    if (i >= 56 && i < 61) {
+        constexpr int Pad = Flag + 256;
+        __VEC_SCOPE__ {
+            vector_u32 zero;
+            vbr(zero, 0u);
+            vsts(zero, (__ubuf__ uint32_t *)Pad, 0, NORM_B32, pset_b32(PAT_ALL));
+        }
+        order<PIPE_V, PIPE_MTE3>(4);
+        auto p = arg(args, 14 + i - 56);
+        if (i == 56 || i == 58) {
+            // Mesh and lookup use a 32-word pitch. Leave their other
+            // columns intact, as in the original per-peer assignments.
+            copy_ubuf_to_gm_align_v2(p, (row)Pad, 0, 8, 4, 0, 128, 32);
+        } else
+            to_gm(p, Pad, 1, 32, 32);
+    }
     if (i < 56) {
         to_ub(cursor, arg(args, 4) + i * 1280, 1280); // seven draft head rows
         cursor += 1280;

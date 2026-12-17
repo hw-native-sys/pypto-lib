@@ -41,8 +41,8 @@ def swa_out(
 
 @pl.jit.extern(
     core_type="mixed",
-    aic_source=KERNELS / "indexed_out.cpp",
-    aiv_source=KERNELS / "indexed_out.cpp",
+    aic_source=KERNELS / "indexed_out.hpp",
+    aiv_source=KERNELS / "indexed_out.hpp",
     include_dirs=INCLUDES,
     dual_aiv_dispatch=True,
 )

@@ -10,6 +10,7 @@
 // their Q_B tile on Cube while the two siblings read and convert the
 // selected FP4 rows, then use the resident keys for both QK and PV.
 // A second copy into the persistent selection packet feeds later layers.
+#ifndef STACK_SELECTED
 #define INDEX_FRONT
 #define WINDOW_PAGES
 #define STACK_WINDOW_AHEAD
@@ -19,8 +20,18 @@
 #define kernel_entry inline selected_attention
 #include "attn_out.hpp"
 #undef kernel_entry
+#endif
 
 namespace fast::indexed {
+__aicore__ inline bytes input(args_t a, int i) {
+#ifdef STACK_SELECTED
+    // Descriptor 3 holds the five inputs specific to refresh layers.
+    // Descriptor 5 uses the same attention view as all subsequent layers.
+    return arg(a - 2 * FrameSlots, i);
+#else
+    return arg(a, 19 + i);
+#endif
+}
 #ifdef __DAV_CUBE__
 __aicore__ inline void query(args_t a, int tile) {
     constexpr int K = 1280, N = 128, Step = 256;
@@ -28,10 +39,10 @@ __aicore__ inline void query(args_t a, int tile) {
     static_assert(Weight + K * N < online::BankStride);
     SetLoop3Para();
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
-    copy_gm_to_cbuf_multi_nd2nz((block)X, arg(a, 20), 0, K, 0, 8, K, 0, false);
-    to_l1(Sx, arg(a, 21), K / 2);
-    to_l1(Sw, arg(a, 23) + tile * (K * N / 32), K * N / 32);
-    to_l1(Weight, arg(a, 22) + tile * K * N, K * N, 6);
+    copy_gm_to_cbuf_multi_nd2nz((block)X, input(a, 1), 0, K, 0, 8, K, 0, false);
+    to_l1(Sx, input(a, 2), K / 2);
+    to_l1(Sw, input(a, 4) + tile * (K * N / 32), K * N / 32);
+    to_l1(Weight, input(a, 3) + tile * K * N, K * N, 6);
     order<PIPE_MTE2, PIPE_MTE1>();
     a_packets<Step, K / Step>(0, X, Sx);
 #pragma unroll
@@ -65,7 +76,7 @@ __aicore__ inline void stage(args_t a, int tile, int lane) {
     const bool window = (tile & 3) == 3;
     auto ci = arg<int32_t>(a, 4) + tile * 128;
     to_ub(Ids + 512, (bytes)ci, 512);
-    attn::collect<64, 320>(arg(a, 19), ci + 64 * lane, RawC);
+    attn::collect<64, 320>(input(a, 0), ci + 64 * lane, RawC);
     order<PIPE_MTE2, PIPE_V>();
     if (window) {
         auto wi = arg<int32_t>(a, 3) + token * 128;
@@ -102,6 +113,7 @@ __aicore__ inline void stage(args_t a, int tile, int lane) {
 }
 #endif
 } // namespace fast::indexed
+#ifndef STACK_SELECTED
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *a) {
     const int tile = get_block_idx(a);
     const auto saved = get_ctrl();
@@ -115,3 +127,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *a) {
     selected_attention(a);
     set_ctrl(saved);
 }
+#endif

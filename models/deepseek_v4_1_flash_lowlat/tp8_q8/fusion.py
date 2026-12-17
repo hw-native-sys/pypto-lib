@@ -75,6 +75,30 @@ def repeat_step(code, signal, fid, mail_index):
         raise ValueError("unexpected TP8 orchestration layout")
     if not (inner.rstrip().endswith(");") and "clear_lm_head_signals" in inner[-640:]):
         raise ValueError("unexpected TP8 orchestration layout")
+    # The four clear tasks preserve the committed flag and write
+    # five signal arrays. The comparison can reset those arrays after
+    # reading the same commit edge and before publishing its vote.
+    first_clear = re.search(r"    // Task \d+: clear_mesh_signals\n", inner)
+    if not first_clear:
+        raise ValueError("missing terminal signal resets")
+    tail = inner[first_clear.start() :]
+    names = re.findall(r"// Task \d+: (\w+)", tail)
+    writes = re.findall(r"\.add_(?:output|inout)\(ext_(\w+)\)", tail)
+    if names != ["clear_mesh_signals", "clear_mesh_signals_0", "clear_mesh_signals", "clear_lm_head_signals"]:
+        raise ValueError("unexpected handoff task order")
+    if writes != [
+        "committed",
+        "mesh_signal",
+        "committed",
+        "engram_signal",
+        "committed",
+        "lookup_signal",
+        "committed",
+        "sampling_logits_done",
+        "markov_logits_done",
+    ]:
+        raise ValueError("unexpected handoff signal arguments")
+    inner = inner[: first_clear.start()]
     body, n = re.subn(r"(expected_arg_count = )(\d+)", lambda m: m[1] + str(int(m[2]) + 1), body)
     if n != 1:
         raise ValueError("unexpected TP8 orchestration layout")
@@ -87,6 +111,12 @@ def repeat_step(code, signal, fid, mail_index):
     check.launch_spec.set_require_sync_start(true);
     check.set_dependencies(&emitted_step,1);
     {fields}
+    check.add_input(ext_committed);
+    check.add_output(ext_mesh_signal);
+    check.add_inout(ext_engram_signal);
+    check.add_inout(ext_lookup_signal);
+    check.add_output(ext_sampling_logits_done);
+    check.add_output(ext_markov_logits_done);
     check.add_scalar(mesh_signal_ctx);
     check.add_scalar(rank);
     check.add_scalar(int32_t({world}));
@@ -218,6 +248,17 @@ def _index_prologue(step, ends, layer):
     return group[3]["t"], zip(slots, group, strict=True)
 
 
+def _selected_call(whole, exchange):
+    """Find the Q_B and selected attention producer for an indexed layer."""
+    matches = [t for t in whole if canonical(t["name"].split("+")[0]) == "indexed_output"]
+    if len(matches) != 1:
+        raise ValueError("expected one indexed output before TP")
+    op = matches[0]
+    if len(op["tensors"]) != 24 or op["scalars"] or op["tensors"][23] != exchange["tensors"][0]:
+        raise ValueError("unexpected indexed attention signature")
+    return op["t"]
+
+
 def contract(graph):
     """Return the retained view indices and external incoming edges."""
     n = next(t["t"] + 1 for t in graph if t["name"] == "step_gate")
@@ -265,6 +306,12 @@ def contract(graph):
                 selected.append(capture["t"])
             elif not first and len(whole) != OPS:
                 raise ValueError(f"unexpected prologue for reuse layer {layer}")
+            if layer in INDEX_LAYERS or layer == 14:
+                # Reserve a distinct negative range for the two views of
+                # indexed attention, including the Engram-dependent layer.
+                call = _selected_call(whole, series[0])
+                keep[call] = -100 - layer
+                selected.append(call)
             _check_layer(layer, first, series)
             for op, item in enumerate(series, first):
                 loc = item["t"]

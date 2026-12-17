@@ -40,6 +40,7 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define STACK_SELECTED
 #define STACK_INDEX_BRIDGE
 #define STACK_CAPTURE
 #define kernel_entry inline stack_expert
@@ -48,6 +49,7 @@
 #define kernel_entry inline stack_attention
 #include "attn_out.hpp"
 #undef kernel_entry
+#include "indexed_out.hpp"
 #define kernel_entry inline stack_hc
 #include "mix_whole.hpp"
 #undef kernel_entry
@@ -315,8 +317,9 @@ __aicore__ inline void warm_start(args_t frame, bool tail) {
 
 // Keep this option local to a binary. Outlining limits how many vector
 // call descriptors the scalar compiler can hoist across layer iterations.
-#define LAYER_ARGS , bool tail, bool draft, bool warm, bool next, bool capture
-#define LAYER_VALUES , tail && !i, draft, i > 0, i + 1 < n || adjacent, first == 36 && i < 3
+#define LAYER_ARGS , bool tail, bool draft, bool warm, bool next, bool capture, bool fresh
+#define LAYER_VALUES                                                                                         \
+    , tail && !i, draft, i > 0, i + 1 < n || adjacent, first == 36 && i < 3, !i && first > 1 && first < 40
 __attribute__((noinline)) __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS);
 // A layer with new sparse indices consumes exactly the same initial
 // Q/KV and HC projections. Keep its producer-resident W2 collapse in
@@ -328,7 +331,6 @@ __attribute__((noinline)) __aicore__ inline void index_front(args_t frame, int g
 #ifdef __DAV_CUBE__
     if (time)
         time += group * 16;
-    mark(time, 1);
     auto mxctrl = sbitset0(ctrl, 51);
     if (group < 28) {
         auto qkv = op(frame, 1);
@@ -345,7 +347,6 @@ __attribute__((noinline)) __aicore__ inline void index_front(args_t frame, int g
         send2<PIPE_S>(5);
     }
     pipe_barrier(PIPE_ALL);
-    mark(time, 3);
     set_ctrl(mxctrl);
     index_seed::project(op(frame, 2), group);
 #else
@@ -366,7 +367,9 @@ __attribute__((noinline)) __aicore__ inline void index_front(args_t frame, int g
     index_seed::serve(op(frame, 2), group, lane);
 #endif
     pipe_barrier(PIPE_ALL);
-    mark(time, 6);
+#ifdef __DAV_VEC__
+    mark(time, 4);
+#endif
     set_ctrl(ctrl);
 }
 } // namespace fast::stacked
@@ -443,77 +446,91 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         time += (32 + worker) * 16;
     mark(time, 0);
 #endif
-    if (!tail) {
-        warm_record<3>(frame);
-        warm_record<5, 19>(frame);
+    if (!tail || fresh) {
+        if (fresh) {
+            // Once both the original indices and the pre-normalized Q_A
+            // are ready, gather into the same L1 layout used by the steady
+            // layers. Keep the original persistent packet for their reads.
+#ifdef __DAV_CUBE__
+            set_ctrl(mxctrl);
+            indexed::query(op(frame, 5), group);
+#else
+            set_ctrl(sbitset1(ctrl, 60));
+            indexed::stage(op(frame, 5), group, lane);
+#endif
+            set_ctrl(ctrl);
+        } else {
+            warm_record<3>(frame);
+            warm_record<5, 19>(frame);
 #ifdef __DAV_VEC__
-        warm_record<2>(frame);
-        warm_record<4>(frame);
-        warm_record<7>(frame);
+            warm_record<2>(frame);
+            warm_record<4>(frame);
+            warm_record<7>(frame);
 #endif
 #ifdef __DAV_CUBE__
-        if (group < 28) {
-            auto qkv = op(frame, 1);
-            bool q = group < 20;
+            if (group < 28) {
+                auto qkv = op(frame, 1);
+                bool q = group < 20;
+                set_ctrl(mxctrl);
+                panel<5120, 64, 512, 6>(arg(qkv, 0), arg(qkv, 1), arg(qkv, q ? 2 : 4), arg(qkv, q ? 3 : 5),
+                                        q ? group : group - 20, warm);
+                dense::post<64>();
+            } else {
+                set_ctrl(hfctrl);
+                if (warm) {
+                    auto stage = op(frame, 6);
+                    early_hc::project(arg<uint32_t>(stage, 0), arg<uint32_t>(stage, 1), arg<float>(stage, 2),
+                                      group - 28, true);
+                } else
+                    hc::partial<0, 24>(op(frame, 6), group - 28);
+                pipe_barrier(PIPE_ALL);
+                send2<PIPE_S>(5);
+            }
+            pipe_barrier(PIPE_ALL);
+            mark(time, 2);
+            auto query = op(frame, 3);
             set_ctrl(mxctrl);
-            panel<5120, 64, 512, 6>(arg(qkv, 0), arg(qkv, 1), arg(qkv, q ? 2 : 4), arg(qkv, q ? 3 : 5),
-                                    q ? group : group - 20, warm);
-            dense::post<64>();
-        } else {
-            set_ctrl(hfctrl);
-            if (warm) {
-                auto stage = op(frame, 6);
-                early_hc::project(arg<uint32_t>(stage, 0), arg<uint32_t>(stage, 1), arg<float>(stage, 2),
-                                  group - 28, true);
-            } else
-                hc::partial<0, 24>(op(frame, 6), group - 28);
+            panel<1280, 128, 256, 4>(arg(query, 0), arg(query, 1), arg(query, 2), arg(query, 3), group, false,
+                                     op(frame, 5));
+            dense::post<128>();
             pipe_barrier(PIPE_ALL);
-            send2<PIPE_S>(5);
-        }
-        pipe_barrier(PIPE_ALL);
-        mark(time, 2);
-        auto query = op(frame, 3);
-        set_ctrl(mxctrl);
-        panel<1280, 128, 256, 4>(arg(query, 0), arg(query, 1), arg(query, 2), arg(query, 3), group, false,
-                                 op(frame, 5));
-        dense::post<128>();
-        pipe_barrier(PIPE_ALL);
-        recv2<PIPE_S>(3);
-        set_ctrl(ctrl);
-#else
-        if (warm)
-            mesh::normalize_row<false>(op(frame, 0), worker, 8);
-        else if (worker < 41)
-            stack_norm(op(frame, 0));
-        barrier<1>();
-        mark(time, 1);
-        // HC planes are consumed by the later residual. Only Q and KV
-        // producers need to close the first normalization barrier.
-        if (group < 28) {
-            finish_latent(op(frame, 1), group, lane);
-            ffts_cross_core_sync(PIPE_MTE3, (2u << 8) | 1u);
-        } else {
-            ffts_cross_core_sync(PIPE_MTE3, (2u << 8) | 1u);
-            wait_intra_block(PIPE_S, 5);
-        }
-        wait_flag_dev(PIPE_S, 2);
-        mark(time, 2);
-        if (worker < 20) {
-            set_ctrl(sbitset1(ctrl, 60));
-            stack_query::compute<false>(op(frame, 2), worker);
-            pipe_barrier(PIPE_ALL);
+            recv2<PIPE_S>(3);
             set_ctrl(ctrl);
-        } else if (worker < 28)
-            live_kv::run(op(frame, 4), worker - 20);
-        mark(time, 3);
-        barrier<3>();
-        mark(time, 4);
-        finish_q(op(frame, 3), group, lane, op(frame, 5));
-        barrier<4>();
-        if (worker != 36)
-            ffts_cross_core_sync(PIPE_MTE3, (13u << 8) | 1u);
-        set_intra_block(PIPE_S, 3);
+#else
+            if (warm)
+                mesh::normalize_row<false>(op(frame, 0), worker, 8);
+            else if (worker < 41)
+                stack_norm(op(frame, 0));
+            barrier<1>();
+            mark(time, 1);
+            // HC planes are consumed by the later residual. Only Q and KV
+            // producers need to close the first normalization barrier.
+            if (group < 28) {
+                finish_latent(op(frame, 1), group, lane);
+                ffts_cross_core_sync(PIPE_MTE3, (2u << 8) | 1u);
+            } else {
+                ffts_cross_core_sync(PIPE_MTE3, (2u << 8) | 1u);
+                wait_intra_block(PIPE_S, 5);
+            }
+            wait_flag_dev(PIPE_S, 2);
+            mark(time, 2);
+            if (worker < 20) {
+                set_ctrl(sbitset1(ctrl, 60));
+                stack_query::compute<false>(op(frame, 2), worker);
+                pipe_barrier(PIPE_ALL);
+                set_ctrl(ctrl);
+            } else if (worker < 28)
+                live_kv::run(op(frame, 4), worker - 20);
+            mark(time, 3);
+            barrier<3>();
+            mark(time, 4);
+            finish_q(op(frame, 3), group, lane, op(frame, 5));
+            barrier<4>();
+            if (worker != 36)
+                ffts_cross_core_sync(PIPE_MTE3, (13u << 8) | 1u);
+            set_intra_block(PIPE_S, 3);
 #endif
+        }
         mark(time, 5);
 #ifdef __DAV_CUBE__
         warm_record<10>(frame);
@@ -531,11 +548,13 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
 #else
         // Tile 18 participates in neither WO_A layout. Its two siblings
         // finish about 6 us before the WO_B producers. Use one for HC.
-        if (worker == 36) {
-            live_hc::run(op(frame, 7));
-            ffts_cross_core_sync(PIPE_MTE3, (13u << 8) | 1u);
+        if (!fresh) {
+            if (worker == 36) {
+                live_hc::run(op(frame, 7));
+                ffts_cross_core_sync(PIPE_MTE3, (13u << 8) | 1u);
+            }
+            wait_flag_dev(PIPE_S, 13);
         }
-        wait_flag_dev(PIPE_S, 13);
         // WO_B continues on the Cube. This lane already owns a free UB.
         mesh::begin_fold(op(frame, 8), worker);
         wait_intra_block(PIPE_S, 5);
@@ -592,7 +611,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     read_row_scales(up::L1Sa, arg(op(frame, 17), 1));
     recv2<PIPE_S>(4);
 #else
-    mesh::kernel(op(frame, 8), !tail, op(frame, 9));
+    mesh::kernel(op(frame, 8), !tail || fresh, op(frame, 9));
     barrier<5>();
     if (group >= MixFirst)
         set_intra_block(PIPE_S, 5);

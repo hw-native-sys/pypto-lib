@@ -87,7 +87,7 @@ Recurrent state advances continuously across the 10 warmup and 100 timed dispatc
 
 ## Resident TP8 decode with seven DSpark proposals
 
-One group of eight A5 ranks serves one prefilled DeepSeek V4.1 Flash 1017 request. Each rank owns eight attention heads, one output group, 288 intermediate channels per expert and 16,160 vocabulary entries. The target verifies the anchor and seven proposed tokens. Greedy acceptance determines the next anchor, the committed history and the cursor. The three-layer drafter and seven Markov iterations produce the next proposal set.
+One group of eight A5 ranks serves one prefilled DeepSeek V4.1 Flash 1017 request. Each rank owns eight attention heads, one output group, 288 intermediate channels per expert and 16,160 output vocabulary entries. Each rank also holds a complete input embedding table. The target verifies the anchor and seven proposed tokens. Greedy acceptance determines the next anchor, the committed history and the cursor. The three-layer drafter and seven Markov iterations produce the next proposal set.
 
 The entry uses the 1017 checkpoint's RMSNorm epsilon of `1e-20`. It keeps the HC Sinkhorn regularizer at `1e-6`. It requires all 40 target and three draft weight banks, the model's packed MX formats and the complete prefix state. Prefill, tokenization and serving transport are outside the entry.
 
@@ -108,6 +108,8 @@ Choose a fresh directory for `BUILD`. The command needs neither weights nor an N
 ### Bind the prefix
 
 Use the original 1017 checkpoint for the two Engram table shards and rank-major TP8 weights in the [model layouts](#tensor-ownership). Put one flat binary per input in `INPUTS`, named by the storage column in `rank0.layout`. The loader also accepts `WEIGHTS/<storage>.bin` for fields absent from `INPUTS`. The draft embedding and Markov vocabulary projection share the target embedding and language-model head.
+
+Supply `target_embedding_weight` once as the eight contiguous vocabulary shards in rank order, forming a 129,280 by 5,120 BF16 matrix. Every rank loads the same file at offset zero. The target and draft share the allocation on that rank. This uses about 1.08 GiB of additional HBM per rank compared with keeping one input shard and removes two embedding exchanges per step. The output vocabulary projection remains sharded.
 
 Each layout row after the header contains the argument mode, tensor name, storage name, byte offset, byte count, Simpler dtype, number of dimensions and the physical dimensions. Use the offsets for all eight ranks. The runner allocates outputs and windows. Supply the following additional data.
 

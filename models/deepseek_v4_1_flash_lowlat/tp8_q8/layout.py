@@ -115,7 +115,9 @@ def _view(parameter, shapes):
     if name in ENGRAM:
         # Neighboring ranks overlap by the tail of their last hash table.
         stride = ENGRAM_STRIDE * shape[-1] * size
-    if name == "hash_params":
+    # Read the same contiguous rank-major embedding bank on every
+    # device. The two input views share a single HBM allocation.
+    if storage in ("hash_params", "target_embedding_weight"):
         stride = 0
     return View(name, shape, dtype, mode, storage, stride=stride)
 

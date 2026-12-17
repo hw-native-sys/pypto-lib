@@ -219,7 +219,12 @@ def link(output, specs):
         raise ValueError("no free CCEC function IDs")
     additions = [
         ("step_gate", "publish_step.cpp", "aiv", ["INOUT", "INOUT", "IN", "IN"]),
-        ("compare_replicas", "compare_replicas.cpp", "aiv", ["IN"] * len(fusion.REPLICA_FIELDS)),
+        (
+            "compare_replicas",
+            "compare_replicas.cpp",
+            "aiv",
+            ["IN"] * len(fusion.REPLICA_FIELDS) + ["IN", "OUT", "INOUT", "INOUT", "OUT", "OUT"],
+        ),
         ("reuse_stack_aic", "layer_chain.cpp", "aic", ["INOUT"] * 6),
         ("reuse_stack_aiv", "layer_chain.cpp", "aiv", ["INOUT"] * 6),
     ]
@@ -269,8 +274,6 @@ LANE_NS = {
     "c1a_compress_python/8": 7594,
     "clear_hc_padding/32": 890,
     "clear_hc_padding/36": 1406,
-    "clear_lm_head_signals/1": 4101,
-    "clear_mesh_signals/1": 2227,
     "compare_replicas/64": 41686,
     "decode_fwd_rank_incore/16": 5697,
     "decode_prepare/16": 6882,
@@ -296,7 +299,6 @@ LANE_NS = {
     "idx_plan_reindex/1": 1381,
     "idx_score_topk/96": 17402,
     "index_seed/96": 5400,
-    "indexed_output/96": 20000,
     "latent_kv/84": 4726,
     "lm_head_select/16": 1632,
     "lookup_collect/32": 3645,
@@ -324,8 +326,8 @@ LANE_NS = {
     "spark_window/7": 1400,
     "step_gate/1": 4628,
     "swa_out/96": 13500,
+    "table_row/64": 3200,
     "target_head/96": 60500,
-    "token_row/64": 7300,
     "up_hc/41": 2308,
     "up_input/64": 2243,
     "up_query/20": 1849,

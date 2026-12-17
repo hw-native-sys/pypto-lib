@@ -88,33 +88,23 @@ def mesh_post(
     return done
 
 
-@pl.jit.extern(core_type="aiv", source=KERNELS / "token_row.cpp", include_dirs=INCLUDES)
-def token_row(
+@pl.jit.extern(core_type="aiv", source=KERNELS / "table_row.cpp", include_dirs=INCLUDES)
+def table_row(
     ids: pl.Tensor,
     table: pl.Tensor,
-    window: pl.InOut[pld.DistributedTensor],
     hidden: pl.Out[pl.Tensor],
     mix: pl.Out[pl.Tensor],
-    rank: pl.Scalar[pl.INT32],
-    epoch: pl.Scalar[pl.INT32],
     rows: pl.Scalar[pl.INT32],
 ): ...
 
 
 @pl.jit.inline
 def tp_embedding(
-    input_ids: pl.Tensor,
-    embed_weight: pl.Tensor,
-    x_hc: pl.Tensor,
-    pre_mix: pl.Tensor,
-    mesh_window: pld.DistributedTensor,
-    mesh_signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32],
-    epoch: pl.Scalar[pl.INT32],
-    rows: pl.constexpr,
+    input_ids: pl.Tensor, embed_weight: pl.Tensor, x_hc: pl.Tensor, pre_mix: pl.Tensor, rows: pl.constexpr
 ):
-    with pl.spmd(64, name_hint="embed_direct", sync_start=True, allow_early_resolve=True):
-        token_row(input_ids, embed_weight, mesh_window, x_hc, pre_mix, rank, epoch, pl.cast(rows, pl.INT32))
+    # One shared full input table on each rank for the target and draft.
+    with pl.spmd(64, name_hint="embed_table", allow_early_resolve=True):
+        table_row(input_ids, embed_weight, x_hc, pre_mix, pl.cast(rows, pl.INT32))
     return x_hc, pre_mix
 
 

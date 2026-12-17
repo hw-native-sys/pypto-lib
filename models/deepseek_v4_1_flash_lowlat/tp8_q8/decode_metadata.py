@@ -17,10 +17,10 @@ from ..config import (
     DECODE_BATCH,
     DSPARK_DRAFT_LAYERS,
     DSPARK_QUERY_WIDTH,
+    FLASH,
     MIN_DRAFT_TABLE_PAGES,
     MIN_WINDOW_TABLE_PAGES,
     TABLE_DYN,
-    VOCAB_PER_TP,
 )
 from ..decode_metadata import (
     ACCEPT_ROW_WORK,
@@ -60,7 +60,7 @@ def decode_prepare(
     state_tokens: pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64],
     state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
     active_widths: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    embedding_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
+    embedding_weight: pl.Tensor[[FLASH.vocab_size, D], pl.BF16],
     window_table: pl.Tensor[[DECODE_BATCH, WINDOW_TABLE_DYN], pl.INT32],
     c2a_table: pl.Tensor[[DECODE_BATCH, C2A_TABLE_DYN], pl.INT32],
     c1a_table: pl.Tensor[[DECODE_BATCH, C1A_TABLE_DYN], pl.INT32],
@@ -194,7 +194,7 @@ def decode_prepare(
                             delta = pl.sub(slots, indices)
                             indices = pl.add(indices, pl.mul(mask, delta))
             window_indices[row : row + 1, :] = indices
-    tp_embedding(padded_ids, embedding_weight, x_hc, pre_mix, mesh_window, mesh_signal, rank, 1, TARGET_ROWS)
+    tp_embedding(padded_ids, embedding_weight, x_hc, pre_mix, TARGET_ROWS)
     return x_hc, pre_mix, active_widths
 
 

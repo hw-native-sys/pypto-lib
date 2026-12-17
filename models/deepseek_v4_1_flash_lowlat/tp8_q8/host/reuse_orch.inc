@@ -41,6 +41,29 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         deps[n++]=history[v-1];
     }
     const int kept=retained[loc]-1;
+    if(kept<-100) {
+        // Reuse the ordinary attention signature in slot 5 and put
+        // the selected-cache and query inputs in the vacant slot 3.
+        const int layer=-kept-101;
+        checked(layer>1 && layer<40 && starts_at_exchange(layer) && !n);
+        checked(args.tensor_count()==24 && !args.scalar_count() && !args.has_error());
+        constexpr int order[]={15,5,16,6,7,8,9,10,11,12,13,14,17,18,19,20,21,22,23};
+        for(int op=3;op<=5;op+=2) {
+            uint64_t* row=frame_base+(layer*Ops+op)*Slots;
+            const int nt=op==3?5:19;
+            for(int t=0;t<nt;++t) {
+                const auto& item=args.tensor(op==3?t:order[t]).ref();
+                checked(item.buffer.addr && item.numel() && item.nbytes()<=item.buffer.size);
+                row[t]=item.buffer.addr;
+                row[24+t]=item.start_offset;
+            }
+            row[44]=nt;
+            row[45]=0;
+            row[46]=mk.aic_kernel_id;
+            row[47]=OpMagic+layer*Ops+op;
+        }
+        return remember(TaskOutputTensors());
+    }
     if(kept<-1) {
         const int prior=-kept-2;
         checked(prior>=36 && prior<=38 && !n && args.tensor_count()==2 && args.scalar_count()==2);

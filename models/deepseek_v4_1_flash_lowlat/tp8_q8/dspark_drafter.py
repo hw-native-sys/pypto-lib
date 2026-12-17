@@ -22,6 +22,7 @@ from ..config import (
     DSPARK_DRAFT_LAYERS,
     DSPARK_QUERY_WIDTH,
     DSPARK_SWA_INDEX_WIDTH,
+    FLASH,
     LOCAL_H,
     LOCAL_O_GROUPS,
     LOCAL_O_WIDTH,
@@ -33,7 +34,6 @@ from ..config import (
     ROUTED_W13_PANELS,
     T_PAD,
     TABLE_DYN,
-    VOCAB_PER_TP,
     W2_K,
     WINDOW_CACHE_BYTES,
 )
@@ -317,7 +317,7 @@ def dspark_drafter(
     context_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     query_rope_cos: pl.Tensor[[DSPARK_QUERY_T_DYN, ROPE_DIM // 2], pl.FP32],
     query_rope_sin: pl.Tensor[[DSPARK_QUERY_T_DYN, ROPE_DIM // 2], pl.FP32],
-    embedding_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
+    embedding_weight: pl.Tensor[[FLASH.vocab_size, D], pl.BF16],
     hc_attn_fn: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, 3], pl.FP32],
     hc_attn_base: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, MIX_HC], pl.FP32],
@@ -428,7 +428,7 @@ def dspark_drafter(
         rope_sin,
     )
     x_hc = pl.reshape(draft_x_hc, [MOE_TOKENS, HC_MULT, D])
-    tp_embedding(padded_ids, embedding_weight, x_hc, pre_mix, mesh_window, mesh_signal, rank, 2, DRAFT_T)
+    tp_embedding(padded_ids, embedding_weight, x_hc, pre_mix, DRAFT_T)
 
     batch = pl.tensor.dim(num_sampled, 0)
     attention_hidden = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)

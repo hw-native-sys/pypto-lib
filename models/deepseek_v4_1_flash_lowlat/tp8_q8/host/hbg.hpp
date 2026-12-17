@@ -46,8 +46,11 @@ inline unsigned element_width(int op, int arg) {
         if (arg == 2)
             return 2;
         break;
-    case 1:
     case 3:
+        if (arg == 0)
+            return 1;
+        [[fallthrough]];
+    case 1:
     case 10:
         if (arg >= 2 && arg < 6)
             return 1;
@@ -232,7 +235,8 @@ struct Bound {
                 throw std::runtime_error("missing layer descriptors");
             for (int i = 0; i < frame_layers * Ops; ++i) {
                 auto *entry = frames.data() + Header + seq * LayerWords * frame_layers + i * Slots;
-                const bool missing = starts_at_exchange(i / Ops) && i % Ops < 8 &&
+                const bool selected = i / Ops >= 2 && i / Ops < 40 && (i % Ops == 3 || i % Ops == 5);
+                const bool missing = starts_at_exchange(i / Ops) && i % Ops < 8 && !selected &&
                                      !index_prologue(i / Ops, i % Ops);
                 if (missing) {
                     if (entry[47] || entry[44])
