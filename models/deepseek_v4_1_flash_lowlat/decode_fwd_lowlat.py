@@ -23,7 +23,7 @@ import pypto.language.distributed as pld
 import torch
 
 from . import decode_metadata as state_ops
-from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, clear_mesh_signals
+from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS
 from .compressor import STATE_WIDTH
 from .config import (
     B_DYN,
@@ -94,7 +94,7 @@ from .engram import (
 )
 from .hc import hc_head_norm, hc_head_norm_store
 from .lm_head import (
-    SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals, lm_head, lm_head_greedy, lm_head_project, publish_first_logit,
+    SAMPLED_IDS_PAD, VOCAB, clear_all_decode_signals, lm_head, lm_head_greedy, lm_head_project, publish_first_logit,
 )
 from .markov import (
     LOGIT_ROWS, MARKOV_RANK, MARKOV_SHARD_PAD, markov_propose, markov_propose_greedy, markov_propose_resident,
@@ -467,9 +467,9 @@ def decode_fwd_rank(
         GREEDY_DECODE and COMPACT_GREEDY_PROPOSALS,
     )
 
-    clear_mesh_signals(committed, mesh_signal, MESH_SIGNAL_ROWS)
-    clear_mesh_signals(committed, engram_signal, TP_SIZE)
-    clear_lm_head_signals(committed, sampling_logits_done, markov_logits_done)
+    clear_all_decode_signals(
+        committed, mesh_signal, MESH_SIGNAL_ROWS, engram_signal, sampling_logits_done, markov_logits_done,
+    )
 
 
 @pl.jit.host

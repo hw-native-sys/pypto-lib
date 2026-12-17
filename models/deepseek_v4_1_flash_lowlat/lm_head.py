@@ -20,8 +20,8 @@ if __name__ == "__main__" and not __package__:
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from .comm_mesh import clear_mesh_signals
-from .config import D, DSPARK_QUERY_WIDTH, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP
+from .comm_mesh import MESH_SIGNAL_ROWS
+from .config import D, DSPARK_QUERY_WIDTH, FLASH, LM_HEAD_TP_SIZE, T_PAD, TP_SIZE, VOCAB_PER_TP
 from .markov import MARKOV_RANK, _markov_scores
 from .vocab_argmax import WINNER_WORDS, exchange_winners, fold_winner_records, vocab_panel_winner
 
@@ -30,7 +30,8 @@ SAMPLED_IDS_PAD = 8
 VOCAB_TILE = 160
 # A 16-row BF16 publish tile occupies 101 KiB and covers 1/5 of a TP8 shard.
 PUBLISH_TILE = 3232
-K_TILE = 256
+LM_K_L1_TILE = 512
+LM_K_L0_TILE = 64
 # Gather and project the vocabulary with independent column widths.
 PROJECT_TILE = 128
 # Both arms of the device-dependent exchange are lowered. Keep the TP8
@@ -45,16 +46,18 @@ ARGMAX_PANEL = (VOCAB_PER_TP + ARGMAX_SHARDS * 64 - 1) // (ARGMAX_SHARDS * 64) *
 
 
 @pl.jit.inline
-def _lm_project_tile(
-    selected: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+def _lm_project_tile_pinned(
+    a_full: pl.Tile[[T_PAD, D], pl.BF16, pl.Mem.Mat], weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
     col: pl.Scalar[pl.INDEX], width: pl.constexpr,
 ):
-    """Project one contiguous panel of the local NZ weight shard."""
+    """Project one NZ vocab panel using L1-pinned activations, K=512 L1 tiles, and K=64 L0 slices."""
     acc = pl.create_tile([T_PAD, width], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-    for k in pl.pipeline(0, D, K_TILE, stage=2):
-        a = pl.load(selected, [0, k], [T_PAD, K_TILE], target_memory=pl.Mem.Mat)
-        b = pl.load(weight, [k, col], [K_TILE, width], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-        acc = pl.tile.matmul_acc(acc, a, b, init_cond=k == 0)
+    for k in pl.pipeline(0, D, LM_K_L1_TILE, stage=2):
+        b_l1 = pl.load(weight, [k, col], [LM_K_L1_TILE, width], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        for k_l0 in pl.pipeline(0, LM_K_L1_TILE, LM_K_L0_TILE, stage=2):
+            left = pl.tile.extract(a_full, 0, k + k_l0, [T_PAD, LM_K_L0_TILE], target_memory=pl.Mem.Left)
+            right = pl.tile.extract(b_l1, k_l0, 0, [LM_K_L0_TILE, width], target_memory=pl.Mem.Right)
+            acc = pl.tile.matmul_acc(acc, left, right, init_cond=(k == 0 and k_l0 == 0))
     return acc
 
 
@@ -70,13 +73,14 @@ def lm_head_project(hidden: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.B
         pl.store(value, [row, 0], selected)
     project_workers = pl.min(32, pl.system.available_cluster_count())
     for worker in pl.spmd(project_workers, name_hint="lm_head_project"):
+        a_full = pl.load(selected, [0, 0], [T_PAD, D], target_memory=pl.Mem.Mat)
         for tile in pl.range(worker, LAST_TILE, pl.tile.get_block_num()):
             col = tile * PROJECT_TILE
-            acc = _lm_project_tile(selected, weight, col, PROJECT_TILE)
+            acc = _lm_project_tile_pinned(a_full, weight, col, PROJECT_TILE)
             pl.store(acc, [0, offset + col], shard)
         if worker == LAST_TILE % pl.tile.get_block_num():
             start = LAST_TILE * PROJECT_TILE
-            tail = _lm_project_tile(selected, weight, start, LAST_WIDTH)
+            tail = _lm_project_tile_pinned(a_full, weight, start, LAST_WIDTH)
             pl.store(tail, [0, offset + start], shard)
 
     return shard
@@ -180,10 +184,22 @@ def publish_first_logit(shard: pl.Tensor, window: pld.DistributedTensor, rank: p
 
 
 @pl.jit.inline
-def clear_lm_head_signals(committed: pl.Tensor, target: pld.DistributedTensor, draft: pld.DistributedTensor):
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_lm_head_signals"):
+def clear_all_decode_signals(
+    committed: pl.Tensor,
+    mesh_signal: pld.DistributedTensor,
+    mesh_signal_rows: pl.constexpr,
+    engram_signal: pld.DistributedTensor,
+    target: pld.DistributedTensor,
+    draft: pld.DistributedTensor,
+):
+    """Reset mesh, Engram, and LM-head completion signals in one core-group task."""
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_all_decode_signals"):
         anchor = pl.read(committed, [0])
+        for counter in pl.range(mesh_signal_rows):
+            pl.write(mesh_signal, [counter, 0], pl.cast(0, pl.INT32))
         for peer in pl.range(TP_SIZE):
+            pl.write(engram_signal, [peer, 0], pl.cast(0, pl.INT32))
+        for peer in pl.range(LM_HEAD_TP_SIZE):
             pl.write(target, [peer, 0], pl.cast(0, pl.INT32))
         for slot in pl.range(DSPARK_QUERY_WIDTH * TP_SIZE):
             pl.write(draft, [slot, 0], pl.cast(0, pl.INT32))
@@ -198,8 +214,10 @@ def logits_rank(
     indices: pl.Tensor[[T_PAD], pl.INT32],
     embedding: pl.Tensor[[T_PAD, MARKOV_RANK], pl.BF16],
     w2: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
+    committed_seed: pl.Tensor[[1], pl.INT32],
     window: pld.DistributedTensor,
     signal: pld.DistributedTensor,
+    mesh_signal: pld.DistributedTensor,
     target_window: pld.DistributedTensor,
     target_signal: pld.DistributedTensor,
     draft_window: pld.DistributedTensor,
@@ -211,6 +229,11 @@ def logits_rank(
     logits: pl.Out[pl.Tensor[[T_PAD, VOCAB], pl.FP32]],
     scores: pl.Out[pl.Tensor[[T_PAD, VOCAB], pl.FP32]],
     winners: pl.Out[pl.Tensor[[VALIDATION_ROWS, WINNER_WORDS], pl.INT32]],
+    committed: pl.Out[pl.Tensor[[1], pl.INT32]],
+    mesh_cleared: pl.Out[pl.Tensor[[MESH_SIGNAL_ROWS], pl.INT32]],
+    engram_cleared: pl.Out[pl.Tensor[[TP_SIZE], pl.INT32]],
+    target_cleared: pl.Out[pl.Tensor[[LM_HEAD_TP_SIZE], pl.INT32]],
+    draft_cleared: pl.Out[pl.Tensor[[DSPARK_QUERY_WIDTH * TP_SIZE], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ):
     local: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ] = weight[:, :]
@@ -222,16 +245,39 @@ def logits_rank(
     lm_head_greedy(shard, winner_window, winner_signal, rank, VALIDATION_ROWS, winners)
     with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_proposal_scores", sync_start=True):
         scores = _markov_scores(logits, embedding, w2, scores, pl.cast(0, pl.INDEX))
-    anchor = pl.reshape(scores, [T_PAD * VOCAB])
-    clear_mesh_signals(anchor, signal, TP_SIZE)
-    clear_mesh_signals(pl.reshape(target, [T_PAD * VOCAB]), target_signal, TP_SIZE)
-    clear_mesh_signals(pl.reshape(draft, [T_PAD * VOCAB]), draft_signal, TP_SIZE)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="seed_decode_signals"):
+        t0 = pl.read(target, [0, 0])
+        d0 = pl.read(draft, [0, 0])
+        s0 = pl.read(scores, [0, 0])
+        pl.write(target, [0, 0], t0)
+        pl.write(draft, [0, 0], d0)
+        pl.write(scores, [0, 0], s0)
+        for counter in pl.range(MESH_SIGNAL_ROWS):
+            pl.write(mesh_signal, [counter, 0], pl.cast(counter + 1, pl.INT32))
+        for slot in pl.range(TP_SIZE, DSPARK_QUERY_WIDTH * TP_SIZE):
+            pl.write(draft_signal, [slot, 0], pl.cast(slot + 1, pl.INT32))
+        pl.write(committed, [0], pl.read(committed_seed, [0]))
+    clear_all_decode_signals(committed, mesh_signal, MESH_SIGNAL_ROWS, signal, target_signal, draft_signal)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="read_cleared_signals"):
+        anchor = pl.read(committed, [0])
+        for counter in pl.range(MESH_SIGNAL_ROWS):
+            pl.write(mesh_cleared, [counter], pl.read(mesh_signal, [counter, 0]))
+        for peer in pl.range(TP_SIZE):
+            pl.write(engram_cleared, [peer], pl.read(signal, [peer, 0]))
+        for peer in pl.range(LM_HEAD_TP_SIZE):
+            pl.write(target_cleared, [peer], pl.read(target_signal, [peer, 0]))
+        for slot in pl.range(DSPARK_QUERY_WIDTH * TP_SIZE):
+            pl.write(draft_cleared, [slot], pl.read(draft_signal, [slot, 0]))
+        pl.write(committed, [0], anchor)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_winner_signals"):
         winner = pl.read(winners, [0, 1])
         for peer in pl.range(TP_SIZE):
             pl.write(winner_signal, [peer, 0], pl.cast(0, pl.INT32))
         pl.write(winners, [0, 1], winner)
-    return target, draft, logits, scores, winners
+    return (
+        target, draft, logits, scores, winners,
+        committed, mesh_cleared, engram_cleared, target_cleared, draft_cleared,
+    )
 
 
 @pl.jit.host
@@ -241,33 +287,44 @@ def logits_test(
     indices: pl.Tensor[[T_PAD], pl.INT32],
     embedding: pl.Tensor[[T_PAD, MARKOV_RANK], pl.BF16],
     w2: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
+    committed_seed: pl.Tensor[[1], pl.INT32],
     target: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, VOCAB], pl.FP32]],
     draft: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, VOCAB], pl.FP32]],
     logits: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, VOCAB], pl.FP32]],
     scores: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, VOCAB], pl.FP32]],
     winners: pl.Out[pl.Tensor[[TP_SIZE, VALIDATION_ROWS, WINNER_WORDS], pl.INT32]],
+    committed: pl.Out[pl.Tensor[[TP_SIZE, 1], pl.INT32]],
+    mesh_cleared: pl.Out[pl.Tensor[[TP_SIZE, MESH_SIGNAL_ROWS], pl.INT32]],
+    engram_cleared: pl.Out[pl.Tensor[[TP_SIZE, TP_SIZE], pl.INT32]],
+    target_cleared: pl.Out[pl.Tensor[[TP_SIZE, LM_HEAD_TP_SIZE], pl.INT32]],
+    draft_cleared: pl.Out[pl.Tensor[[TP_SIZE, DSPARK_QUERY_WIDTH * TP_SIZE], pl.INT32]],
 ):
     target_buf = pld.alloc_window_buffer([T_PAD, VOCAB], dtype=pl.BF16)
-    target_done = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    target_done = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     draft_buf = pld.alloc_window_buffer([T_PAD, VOCAB], dtype=pl.BF16)
-    draft_done = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    draft_done = pld.alloc_window_buffer([DSPARK_QUERY_WIDTH * TP_SIZE, 1], dtype=pl.INT32)
     buffer = pld.alloc_window_buffer([T_PAD, VOCAB], dtype=pl.BF16)
     done = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    mesh_done = pld.alloc_window_buffer([MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
     compact = pld.alloc_window_buffer([TP_SIZE * VALIDATION_ROWS, WINNER_WORDS], dtype=pl.INT32)
     compact_done = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(TP_SIZE):
         window = pld.window(buffer, [T_PAD, VOCAB], dtype=pl.BF16)
         signal = pld.window(done, [TP_SIZE, 1], dtype=pl.INT32)
+        mesh_signal = pld.window(mesh_done, [MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
         target_window = pld.window(target_buf, [T_PAD, VOCAB], dtype=pl.BF16)
-        target_signal = pld.window(target_done, [TP_SIZE, 1], dtype=pl.INT32)
+        target_signal = pld.window(target_done, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         draft_window = pld.window(draft_buf, [T_PAD, VOCAB], dtype=pl.BF16)
-        draft_signal = pld.window(draft_done, [TP_SIZE, 1], dtype=pl.INT32)
+        draft_signal = pld.window(draft_done, [DSPARK_QUERY_WIDTH * TP_SIZE, 1], dtype=pl.INT32)
         winner_window = pld.window(compact, [TP_SIZE * VALIDATION_ROWS, WINNER_WORDS], dtype=pl.INT32)
         winner_signal = pld.window(compact_done, [TP_SIZE, 1], dtype=pl.INT32)
         logits_rank(
-            hidden, weight[rank], indices, embedding, w2,
-            window, signal, target_window, target_signal, draft_window, draft_signal, winner_window, winner_signal,
-            target[rank], draft[rank], logits[rank], scores[rank], winners[rank], rank, device=rank,
+            hidden, weight[rank], indices, embedding, w2, committed_seed,
+            window, signal, mesh_signal, target_window, target_signal,
+            draft_window, draft_signal, winner_window, winner_signal,
+            target[rank], draft[rank], logits[rank], scores[rank], winners[rank],
+            committed[rank], mesh_cleared[rank], engram_cleared[rank], target_cleared[rank], draft_cleared[rank],
+            rank, device=rank,
         )
 
 
@@ -291,6 +348,11 @@ def golden_logits(tensors):
     tensors["winners"].zero_()
     tensors["winners"][..., 0] = values.contiguous().view(torch.int32)
     tensors["winners"][..., 1] = ids.to(torch.int32)
+    tensors["committed"][:] = tensors["committed_seed"]
+    tensors["mesh_cleared"].zero_()
+    tensors["engram_cleared"].zero_()
+    tensors["target_cleared"].zero_()
+    tensors["draft_cleared"].zero_()
 
 
 def logits_specs():
@@ -316,8 +378,16 @@ def logits_specs():
         shards[-1, VALIDATION_ROWS - 1, -1] = 1
         return pack_bf16_nz(shards)
 
-    initial = dict(hidden=hidden, indices=indices, embedding=values(T_PAD, MARKOV_RANK),
-                   w2=values(VOCAB, MARKOV_RANK), weight=weights)
+    initial = dict(
+        hidden=hidden, indices=indices, embedding=values(T_PAD, MARKOV_RANK),
+        w2=values(VOCAB, MARKOV_RANK), weight=weights,
+        committed_seed=torch.tensor([17], dtype=torch.int32),
+        committed=torch.full((TP_SIZE, 1), -1, dtype=torch.int32),
+        mesh_cleared=torch.full((TP_SIZE, MESH_SIGNAL_ROWS), -1, dtype=torch.int32),
+        engram_cleared=torch.full((TP_SIZE, TP_SIZE), -1, dtype=torch.int32),
+        target_cleared=torch.full((TP_SIZE, LM_HEAD_TP_SIZE), -1, dtype=torch.int32),
+        draft_cleared=torch.full((TP_SIZE, DSPARK_QUERY_WIDTH * TP_SIZE), -1, dtype=torch.int32),
+    )
     return operator_specs(logits_test, initial)
 
 
