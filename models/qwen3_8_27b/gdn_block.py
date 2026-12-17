@@ -14,21 +14,14 @@ from pathlib import Path
 
 import pypto.language as pl
 
-import out_proj
-from gated_rmsnorm import gdn_gated_rmsnorm_bf16
-import gdn_layer
-from in_proj_ab import gdn_in_proj_ab
-from qk_norm_gate import gdn_qk_norm_gate
-from quant_x import gdn_quant_x
-import in_proj_qkv
-import in_proj_z
-import short_conv
-import solve_tril
-import utils
-from chunk_h import FSTATE_DYN
-from chunk_cumsum import CHUNK_TILE
-from config import GDN_QUANT, QWEN3_8_27B
-from utils import _check, _report
+from models.qwen3_8_27b import (
+    gated_rmsnorm, gdn_layer, in_proj_ab, in_proj_qkv, in_proj_z, out_proj,
+    qk_norm_gate, quant_x as quant_x_op, short_conv, solve_tril, utils,
+)
+from models.qwen3_8_27b.chunk_h import FSTATE_DYN
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
+from models.qwen3_8_27b.config import GDN_QUANT, QWEN3_8_27B
+from models.qwen3_8_27b.utils import _check, _report
 
 # model config
 C = QWEN3_8_27B.hidden_size                 # the residual stream
@@ -78,6 +71,10 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int
     c, cqkv, cv, k = C, CQKV, CV, KCONV
     key_width = hg * d
 
+    op_quant = quant_x_op.gdn_quant_x
+    op_ab = in_proj_ab.gdn_in_proj_ab
+    op_gate = qk_norm_gate.gdn_qk_norm_gate
+    op_norm = gated_rmsnorm.gdn_gated_rmsnorm_bf16
     op_qkv = in_proj_qkv.build_kernel(t=t, inline=True, row_off=k - 1)
     z_m_group = gcd(t // in_proj_z.M_TILE, in_proj_z.M_GROUP)
     op_z = in_proj_z.build_kernel(t=t, m_group=z_m_group, inline=True)
@@ -123,7 +120,7 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int
         state_row = pl.cast(pl.read(state_rows, [0]), pl.INDEX)
         x_q = pl.create_tensor([t, c], dtype=pl.INT8)
         x_scale = pl.create_tensor([1, t], dtype=pl.FP32)
-        gdn_quant_x(x, x_q, x_scale)
+        op_quant(x, x_q, x_scale)
 
         # The convolution's first window reads the previous chunk's K-1 projected
         # tokens from the same pool decode consumes. New sequences own a zero row.
@@ -142,7 +139,7 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int
 
         a_proj = pl.create_tensor([t, h], dtype=pl.BF16)
         b_proj = pl.create_tensor([t, h], dtype=pl.BF16)
-        gdn_in_proj_ab(x, w_ab, a_proj, b_proj)
+        op_ab(x, w_ab, a_proj, b_proj)
 
         q_conv = pl.create_tensor([t, hg, d], dtype=pl.BF16)
         k_conv = pl.create_tensor([t, hg, d], dtype=pl.BF16)
@@ -155,14 +152,14 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int
         k_n = pl.create_tensor([t, hg, d], dtype=pl.FP16)
         beta = pl.create_tensor([h, t], dtype=pl.FP32)
         g = pl.create_tensor([t, h], dtype=pl.FP32)
-        gdn_qk_norm_gate(q_conv, k_conv, a_proj, b_proj, a_log, dt_bias, q_n, k_n, beta, g)
+        op_gate(q_conv, k_conv, a_proj, b_proj, a_log, dt_bias, q_n, k_n, beta, g)
 
         o = pl.create_tensor([t, h, d], dtype=pl.FP16)
         op_layer(q_n, k_n, v_conv, g, beta, tril, mask_strict, eye,
                  m_diag, m_low, row_base, state_rows, row_ends, final_state, o)
 
         y = pl.create_tensor([t, cv], dtype=pl.BF16)
-        gdn_gated_rmsnorm_bf16(o, z, norm_w, y)
+        op_norm(o, z, norm_w, y)
 
         op_out(y, w_out, out)
         return conv_state, final_state, out
@@ -170,17 +167,22 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int
     return gdn_block
 
 
-def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool = False):
+def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool = False, *, config=QWEN3_8_27B):
     """Full GDN block with separate convolution and recurrent cache owners per row."""
     if t % PACKED_SEQ_TILE or rows < 1 or rows > t // 256:
         raise ValueError(f"packed GDN block needs a {PACKED_SEQ_TILE}-token total and "
                          "complete 256-token rows")
-    c, cqkv, cv, k = C, CQKV, CV, KCONV
-    op_qkv = in_proj_qkv.build_kernel(t=t, inline=True, row_off=k - 1)
+    c, cqkv, cv, k = config.hidden_size, config.qkv_width, config.value_width, config.linear_conv_kernel_dim
+    H, HG = config.linear_num_value_heads, config.linear_num_key_heads
+    op_quant = quant_x_op.build_kernel(hidden=c, inline=True)
+    op_ab = in_proj_ab.build_kernel(hidden=c, heads=H, inline=True)
+    op_gate = qk_norm_gate.build_kernel(heads=H, key_heads=HG, inline=True)
+    op_norm = gated_rmsnorm.build_bf16_kernel(H, inline=True)
+    op_qkv = in_proj_qkv.build_kernel(t=t, k=c, n=cqkv, inline=True, row_off=k - 1)
     # `in_proj_z` walks a wider patch, so its group comes down to what the shape fills --
     # the same adaptation the unpacked builder above makes.
     z_m_group = gcd(t // in_proj_z.M_TILE, in_proj_z.M_GROUP)
-    op_z = in_proj_z.build_kernel(t=t, m_group=z_m_group, inline=True)
+    op_z = in_proj_z.build_kernel(t=t, k=c, n=cv, m_group=z_m_group, inline=True)
     conv = dict(t=t, c=cqkv, k=k, inline=True)
     op_conv_q = short_conv.build_packed_kernel(**conv, rows=rows, c_off=0, c_out=HG * D,
                                                out_heads=HG, name="conv_q_packed")
@@ -192,7 +194,7 @@ def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool
                                                out_dtype=pl.FP16, name="conv_v_packed")
     op_state = short_conv.build_packed_state_swap_kernel(t=t, rows=rows, c=cqkv, k=k,
                                                           inline=True)
-    op_layer = gdn_layer.build_kernel(rows=rows, inline=True)
+    op_layer = gdn_layer.build_kernel(rows=rows, heads=H, key_heads=HG, inline=True)
     op_out = out_proj.build_kernel(t, cv, c, inline=True)
 
     @(pl.jit.inline if inline else pl.jit)
@@ -225,7 +227,7 @@ def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool
         final_state.bind_dynamic(0, FSTATE_DYN)
         x_q = pl.create_tensor([t, c], dtype=pl.INT8)
         x_scale = pl.create_tensor([1, t], dtype=pl.FP32)
-        gdn_quant_x(x, x_q, x_scale)
+        op_quant(x, x_q, x_scale)
         qkv_pad = pl.create_tensor([t + k - 1, cqkv], dtype=pl.BF16)
         for blk in pl.spmd(cqkv // HALO_TILE, name_hint="conv_halo_packed"):
             c0 = blk * HALO_TILE
@@ -238,7 +240,7 @@ def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool
         op_z(x_q, x_scale, w_z, w_z_scale, z)
         a_proj = pl.create_tensor([t, H], dtype=pl.BF16)
         b_proj = pl.create_tensor([t, H], dtype=pl.BF16)
-        gdn_in_proj_ab(x, w_ab, a_proj, b_proj)
+        op_ab(x, w_ab, a_proj, b_proj)
         q_conv = pl.create_tensor([t, HG, D], dtype=pl.BF16)
         k_conv = pl.create_tensor([t, HG, D], dtype=pl.BF16)
         v_conv = pl.create_tensor([t, H, D], dtype=pl.FP16)
@@ -249,28 +251,31 @@ def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool
         k_n = pl.create_tensor([t, HG, D], dtype=pl.FP16)
         beta = pl.create_tensor([H, t], dtype=pl.FP32)
         g = pl.create_tensor([t, H], dtype=pl.FP32)
-        gdn_qk_norm_gate(q_conv, k_conv, a_proj, b_proj, a_log, dt_bias, q_n, k_n, beta, g)
+        op_gate(q_conv, k_conv, a_proj, b_proj, a_log, dt_bias, q_n, k_n, beta, g)
         o = pl.create_tensor([t, H, D], dtype=pl.FP16)
         op_layer(q_n, k_n, v_conv, g, beta, tril, mask_strict, eye,
                  m_diag, m_low, row_base, state_rows, row_ends, final_state, o)
         y = pl.create_tensor([t, cv], dtype=pl.BF16)
-        gdn_gated_rmsnorm_bf16(o, z, norm_w, y)
+        op_norm(o, z, norm_w, y)
         op_out(y, w_out, out)
         return conv_state, final_state, out
 
     return gdn_block_packed
 
 
-def _cache_pools(resume: bool):
+def _cache_pools(resume: bool, config=QWEN3_8_27B):
     """The decode pools with one owned row; new sequences start at zero."""
     import torch
 
-    conv = torch.full((4, KCONV - 1, CQKV), -99.0, dtype=torch.bfloat16)
-    state = torch.full((4, H, D, D), -1.0, dtype=torch.float32)
+    conv_shape = (config.linear_conv_kernel_dim - 1, config.qkv_width)
+    d = config.linear_value_head_dim
+    state_shape = (config.linear_num_value_heads, d, d)
+    conv = torch.full((4, *conv_shape), -99.0, dtype=torch.bfloat16)
+    state = torch.full((4, *state_shape), -1.0, dtype=torch.float32)
     if resume:
         gen = torch.Generator().manual_seed(91)
-        conv[2] = (torch.randn(KCONV - 1, CQKV, generator=gen) * 0.1).to(torch.bfloat16)
-        state[2] = torch.randn(H, D, D, generator=gen) * 0.02
+        conv[2] = (torch.randn(conv_shape, generator=gen) * 0.1).to(torch.bfloat16)
+        state[2] = torch.randn(state_shape, generator=gen) * 0.02
     else:
         conv[2] = 0.0
         state[2] = 0.0
@@ -301,9 +306,9 @@ def loader_block_weights() -> dict:
 
     import torch
 
-    import reference
-    from contract import make_text_contract
-    from weights import modelslim_quantize_rows, prepare_memory_tensors
+    from models.qwen3_8_27b import reference
+    from models.qwen3_8_27b.contract import make_text_contract
+    from models.qwen3_8_27b.weights import modelslim_quantize_rows, prepare_memory_tensors
 
     config = dataclasses.replace(QWEN3_8_27B, name="Qwen3.8-27B-one-gdn-layer",
                                  num_hidden_layers=1, vocab_size=FIXTURE_VOCAB,
@@ -339,19 +344,24 @@ def loader_block_weights() -> dict:
     return layer
 
 
-def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int = D,
+def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int | None = None, hg: int = HG, d: int | None = None,
                        chunk: int = CHUNK_TILE, weights: str | None = None,
-                       resume: bool = False, checkpoint: bool = False):
+                       resume: bool = False, checkpoint: bool = False, *, config=QWEN3_8_27B):
     """Every weight the block reads, plus the delta rule's three constants."""
     import torch
     from golden import TensorSpec
 
-    import reference
-    from weights import load_weights, stacked_ab_weight
+    from models.qwen3_8_27b import reference
+    from models.qwen3_8_27b.weights import load_weights, stacked_ab_weight
+
+    c, cqkv, cv, k = config.hidden_size, config.qkv_width, config.value_width, config.linear_conv_kernel_dim
+    state_h, state_d = config.linear_num_value_heads, config.linear_value_head_dim
+    h = state_h if h is None else h
+    d = state_d if d is None else d
 
     @cache
     def block_weights():
-        return loader_block_weights() if checkpoint else load_weights(QWEN3_8_27B, weights)
+        return loader_block_weights() if checkpoint else load_weights(config, weights)
 
     def projection(module: str):
         """One INT8 projection and its flat scales, whichever source drew the layer.
@@ -375,7 +385,7 @@ def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, 
         return stacked_ab_weight(block_weights())
 
     def taps():
-        return block_weights()["conv1d.weight"].reshape(CQKV, KCONV).t().contiguous().float()
+        return block_weights()["conv1d.weight"].reshape(cqkv, k).t().contiguous().float()
 
     def param(name):
         return lambda: block_weights()[name].to(torch.bfloat16)
@@ -389,18 +399,17 @@ def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, 
         return (rows > cols).float()
 
     return [
-        TensorSpec("x", [t, C], torch.bfloat16,
-                   init_value=lambda: reference.make_block_inputs(t, QWEN3_8_27B)),
-        TensorSpec("w_qkv", [CQKV, C], torch.int8, init_value=w_qkv),
-        TensorSpec("w_qkv_scale", [CQKV], torch.float32, init_value=w_qkv_scale),
-        TensorSpec("w_z", [CV, C], torch.int8, init_value=w_z),
-        TensorSpec("w_z_scale", [CV], torch.float32, init_value=w_z_scale),
-        TensorSpec("w_ab", [2 * h, C], torch.bfloat16, init_value=stacked_ab),
-        TensorSpec("conv_w", [KCONV, CQKV], torch.float32, init_value=taps),
+        TensorSpec("x", [t, c], torch.bfloat16, init_value=lambda: reference.make_block_inputs(t, config)),
+        TensorSpec("w_qkv", [cqkv, c], torch.int8, init_value=w_qkv),
+        TensorSpec("w_qkv_scale", [cqkv], torch.float32, init_value=w_qkv_scale),
+        TensorSpec("w_z", [cv, c], torch.int8, init_value=w_z),
+        TensorSpec("w_z_scale", [cv], torch.float32, init_value=w_z_scale),
+        TensorSpec("w_ab", [2 * h, c], torch.bfloat16, init_value=stacked_ab),
+        TensorSpec("conv_w", [k, cqkv], torch.float32, init_value=taps),
         TensorSpec("a_log", [h], torch.bfloat16, init_value=param("A_log")),
         TensorSpec("dt_bias", [h], torch.bfloat16, init_value=param("dt_bias")),
         TensorSpec("norm_w", [d], torch.bfloat16, init_value=param("norm.weight")),
-        TensorSpec("w_out", [C, CV], torch.bfloat16, init_value=param("out_proj.weight")),
+        TensorSpec("w_out", [c, cv], torch.bfloat16, init_value=param("out_proj.weight")),
         TensorSpec("tril", [chunk, chunk], torch.float32, init_value=init_tril),
         TensorSpec("mask_strict", [chunk, chunk], torch.float32, init_value=init_mask_strict),
         TensorSpec("eye", [chunk, chunk], torch.float16,
@@ -412,11 +421,11 @@ def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, 
         TensorSpec("row_base", [t], torch.int32, init_value=lambda: torch.zeros(t, dtype=torch.int32)),
         TensorSpec("state_rows", [1], torch.int32, init_value=lambda: torch.tensor([2], dtype=torch.int32)),
         TensorSpec("row_ends", [1], torch.int32, init_value=lambda: torch.tensor([t], dtype=torch.int32)),
-        TensorSpec("conv_state", [4, KCONV - 1, CQKV], torch.bfloat16,
-                   init_value=lambda: _cache_pools(resume)[0]),
-        TensorSpec("final_state", [4, H, D, D], torch.float32,
-                   init_value=lambda: _cache_pools(resume)[1]),
-        TensorSpec("out", [t, C], torch.bfloat16),
+        TensorSpec("conv_state", [4, k - 1, cqkv], torch.bfloat16,
+                   init_value=lambda: _cache_pools(resume, config)[0]),
+        TensorSpec("final_state", [4, state_h, state_d, state_d], torch.float32,
+                   init_value=lambda: _cache_pools(resume, config)[1]),
+        TensorSpec("out", [t, c], torch.bfloat16),
     ]
 
 
@@ -457,8 +466,8 @@ def _truth_weights(quantized, weights_path):
     """
     import torch
 
-    import reference
-    from weights import load_weights, modelslim_quantize_rows
+    from models.qwen3_8_27b import reference
+    from models.qwen3_8_27b.weights import load_weights, modelslim_quantize_rows
 
     originals = load_weights(QWEN3_8_27B, weights_path)
     truth = quantized.copy()
@@ -481,7 +490,7 @@ def _truth_weights(quantized, weights_path):
 
 
 def _block_reference(inputs, weights, conv, state, *, quant: bool):
-    import reference
+    from models.qwen3_8_27b import reference
 
     reference.host_torch_setup()
     chunk = inputs["tril"].shape[0]
@@ -502,7 +511,7 @@ def golden_gdn_block(tensors):
 def build_packed_tensor_specs(t: int = 2048, starts: tuple[int, ...] = (0, 256),
                               state_rows: tuple[int, ...] = (1, 3),
                               pool_rows: int = 5, weights: str | None = None,
-                              resume: bool = False):
+                              resume: bool = False, *, config=QWEN3_8_27B):
     import torch
     from golden import TensorSpec
 
@@ -514,22 +523,25 @@ def build_packed_tensor_specs(t: int = 2048, starts: tuple[int, ...] = (0, 256),
             or any(row < 0 or row >= pool_rows for row in state_rows)):
         raise ValueError("packed GDN block needs complete rows and distinct cache owners")
     ends = starts[1:] + (t,)
+    h, d = config.linear_num_value_heads, config.linear_value_head_dim
+    conv_shape = (config.linear_conv_kernel_dim - 1, config.qkv_width)
+    state_shape = (h, d, d)
 
     def pools():
-        conv = torch.full((pool_rows, KCONV - 1, CQKV), -99.0, dtype=torch.bfloat16)
-        final = torch.full((pool_rows, H, D, D), -1.0, dtype=torch.float32)
+        conv = torch.full((pool_rows, *conv_shape), -99.0, dtype=torch.bfloat16)
+        final = torch.full((pool_rows, *state_shape), -1.0, dtype=torch.float32)
         for owner, row in enumerate(state_rows):
             gen = torch.Generator().manual_seed(91 + owner)
             if resume:
-                conv[row] = (torch.randn(KCONV - 1, CQKV, generator=gen) * 0.1).to(torch.bfloat16)
-                final[row] = torch.randn(H, D, D, generator=gen) * 0.02
+                conv[row] = (torch.randn(conv_shape, generator=gen) * 0.1).to(torch.bfloat16)
+                final[row] = torch.randn(state_shape, generator=gen) * 0.02
             else:
                 conv[row] = 0.0
                 final[row] = 0.0
         return conv, final
 
     conv, final = pools()
-    base = build_tensor_specs(t=t, weights=weights, resume=resume)
+    base = build_tensor_specs(t=t, weights=weights, resume=resume, config=config)
     row_base = torch.empty(t, dtype=torch.int32)
     row_owner = torch.empty(t, dtype=torch.int32)
     for owner, (start, end) in enumerate(zip(starts, ends)):
@@ -545,10 +557,8 @@ def build_packed_tensor_specs(t: int = 2048, starts: tuple[int, ...] = (0, 256),
                    init_value=lambda: torch.tensor(ends, dtype=torch.int32)),
         TensorSpec("state_rows", [len(starts)], torch.int32,
                    init_value=lambda: torch.tensor(state_rows, dtype=torch.int32)),
-        TensorSpec("conv_state", [pool_rows, KCONV - 1, CQKV], torch.bfloat16,
-                   init_value=lambda: conv),
-        TensorSpec("final_state", [pool_rows, H, D, D], torch.float32,
-                   init_value=lambda: final),
+        TensorSpec("conv_state", list(conv.shape), torch.bfloat16, init_value=lambda: conv),
+        TensorSpec("final_state", list(final.shape), torch.float32, init_value=lambda: final),
     ] + [spec for spec in base if spec.name == "out"]
 
 
@@ -558,7 +568,7 @@ _PACKED_TRUTH: dict[str, object] = {}
 def golden_gdn_block_packed(tensors, *, weights_path=None):
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     weights = block_weights(tensors)
     truth_weights = _truth_weights(weights, weights_path)
@@ -849,7 +859,7 @@ def _block_quant_table(t, x, w, truth, bf16_out) -> None:
     """Every variant of the W8A8 scheme against the truth (and the bf16 module, if run)."""
     import time
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     print(f"\n[quant] W8A8 chain, T={t}: relative Frobenius against the float64 truth"
           + ("; last column against the bf16 module" if bf16_out is not None else ""))
@@ -882,8 +892,8 @@ def run_block_goldens(t: int = BLOCK_CHECK_SEQ, weights_path: str | None = None,
 
     import torch
 
-    import reference
-    import weights as weights_mod
+    from models.qwen3_8_27b import reference
+    from models.qwen3_8_27b import weights as weights_mod
 
     if importlib.util.find_spec("transformers") is None:
         print("[gdn_block] SKIP: transformers is not installed; the block reference check "

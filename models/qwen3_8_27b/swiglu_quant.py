@@ -13,9 +13,11 @@
 One token at a time, the intermediate row viewed as `[ROW_TILE, COL_TILE]`: a
 `[1, 1]` reduction result is a 4-byte tile ptoas will not allocate.
 """
+from math import gcd
+
 import pypto.language as pl
 
-from config import GDN_QUANT, QWEN3_8_27B
+from models.qwen3_8_27b.config import GDN_QUANT, QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -41,51 +43,58 @@ COL_TILE = 128          # the intermediate row viewed as (INTER // COL_TILE) x C
 ROW_TILE = INTER // COL_TILE            # the activation row's other axis
 
 
-def _qwen3_swiglu_quant(
-    gate: pl.Tensor[[T_DYN, INTER], pl.BF16],
-    up: pl.Tensor[[T_DYN, INTER], pl.BF16],
-    act_q: pl.Out[pl.Tensor[[T_DYN, INTER], pl.INT8]],
-    act_scale: pl.Out[pl.Tensor[[1, T_DYN], pl.FP32]],
-):
-    """The token count must be a multiple of TOK_TILE; a block walks one whole tile."""
-    gate.bind_dynamic(0, T_DYN)
-    up.bind_dynamic(0, T_DYN)
-    act_q.bind_dynamic(0, T_DYN)
-    act_scale.bind_dynamic(1, T_DYN)
-    t_dim = pl.tensor.dim(gate, 0)
-    for blk in pl.spmd(t_dim // TOK_TILE, name_hint="swiglu_quant"):
-        t0 = blk * TOK_TILE
-        ones_col = pl.full([ROW_TILE, 8], dtype=pl.FP32, value=1.0)
-        for i in pl.pipeline(TOK_TILE, stage=1):
-            r0 = t0 + i
-            gate_run = pl.cast(gate[r0 : r0 + 1, :], target_type=pl.FP32)
-            gate_tile = pl.reshape(gate_run, [ROW_TILE, COL_TILE])
-            # silu as a divide: the reciprocal would be used once
-            gate_act = pl.div(gate_tile, pl.add(pl.exp(pl.neg(gate_tile)), 1.0))
-            up_run = pl.cast(up[r0 : r0 + 1, :], target_type=pl.FP32)
-            up_tile = pl.reshape(up_run, [ROW_TILE, COL_TILE])
-            act = pl.mul(gate_act, up_tile)
+def build_kernel(intermediate: int = INTER, *, inline: bool = False):
+    col_tile = gcd(COL_TILE, intermediate // 8)
+    ROW_TILE = intermediate // col_tile
 
-            # fold the token's maximum to [1, 8], clamp it there, then
-            # broadcast down the row axis so row_max lands it in every row
-            col_amax = pl.reshape(pl.col_max(pl.abs(act)), [COL_TILE // 8, 8])
-            part_8 = pl.maximum(pl.col_max(col_amax), pl.full([1, 8], dtype=pl.FP32, value=AMAX_EPS))
-            amax = pl.row_max(pl.col_expand_mul(ones_col, part_8))
-            pl.write(act_scale, [0, r0], pl.read(amax, [0, 0]) / SCALE_MAX)
+    @(pl.jit.inline if inline else pl.jit)
+    def _qwen3_swiglu_quant(
+        gate: pl.Tensor[[T_DYN, intermediate], pl.BF16],
+        up: pl.Tensor[[T_DYN, intermediate], pl.BF16],
+        act_q: pl.Out[pl.Tensor[[T_DYN, intermediate], pl.INT8]],
+        act_scale: pl.Out[pl.Tensor[[1, T_DYN], pl.FP32]],
+    ):
+        """The token count must be a multiple of TOK_TILE; a block walks one whole tile."""
+        gate.bind_dynamic(0, T_DYN)
+        up.bind_dynamic(0, T_DYN)
+        act_q.bind_dynamic(0, T_DYN)
+        act_scale.bind_dynamic(1, T_DYN)
+        t_dim = pl.tensor.dim(gate, 0)
+        for blk in pl.spmd(t_dim // TOK_TILE, name_hint="swiglu_quant"):
+            t0 = blk * TOK_TILE
+            ones_col = pl.full([ROW_TILE, 8], dtype=pl.FP32, value=1.0)
+            for i in pl.pipeline(TOK_TILE, stage=1):
+                r0 = t0 + i
+                gate_run = pl.cast(gate[r0 : r0 + 1, :], target_type=pl.FP32)
+                gate_tile = pl.reshape(gate_run, [ROW_TILE, col_tile])
+                # silu as a divide: the reciprocal would be used once
+                gate_act = pl.div(gate_tile, pl.add(pl.exp(pl.neg(gate_tile)), 1.0))
+                up_run = pl.cast(up[r0 : r0 + 1, :], target_type=pl.FP32)
+                up_tile = pl.reshape(up_run, [ROW_TILE, col_tile])
+                act = pl.mul(gate_act, up_tile)
 
-            # no clamp: amax is the row's own maximum, so |a| * SCALE_MAX / amax <= 127
-            q = pl.row_expand_mul(act, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
-            # INT32 then INT8, not FP32 straight to INT8: the direct cast rounds through
-            # FP16, whose spacing at 127 is a sixteenth of an INT8 step, and that moves
-            # 0.9% of the output by one step. `quant_x` carries the measurement.
-            q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
-            q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
-            act_q[r0 : r0 + 1, :] = pl.reshape(q_i8, [1, INTER])
-    return act_q, act_scale
+                # fold the token's maximum to [1, 8], clamp it there, then
+                # broadcast down the row axis so row_max lands it in every row
+                col_amax = pl.reshape(pl.col_max(pl.abs(act)), [col_tile // 8, 8])
+                part_8 = pl.maximum(pl.col_max(col_amax), pl.full([1, 8], dtype=pl.FP32, value=AMAX_EPS))
+                amax = pl.row_max(pl.col_expand_mul(ones_col, part_8))
+                pl.write(act_scale, [0, r0], pl.read(amax, [0, 0]) / SCALE_MAX)
+
+                # no clamp: amax is the row's own maximum, so |a| * SCALE_MAX / amax <= 127
+                q = pl.row_expand_mul(act, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
+                # INT32 then INT8, not FP32 straight to INT8: the direct cast rounds through
+                # FP16, whose spacing at 127 is a sixteenth of an INT8 step, and that moves
+                # 0.9% of the output by one step. `quant_x` carries the measurement.
+                q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
+                q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
+                act_q[r0 : r0 + 1, :] = pl.reshape(q_i8, [1, intermediate])
+        return act_q, act_scale
+
+    return _qwen3_swiglu_quant
 
 
-qwen3_swiglu_quant = pl.jit.inline(_qwen3_swiglu_quant)
-qwen3_swiglu_quant_test = pl.jit(_qwen3_swiglu_quant)
+qwen3_swiglu_quant = build_kernel(inline=True)
+qwen3_swiglu_quant_test = build_kernel()
 
 
 
@@ -110,7 +119,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, inter: int = INTER):
 
 
 def golden_qwen3_swiglu_quant(tensors):
-    import reference
+    from models.qwen3_8_27b import reference
 
     act = reference.swiglu_act(tensors["gate"], tensors["up"])
     act_q, scale = reference.quantize_rows(act)
@@ -123,7 +132,7 @@ if __name__ == "__main__":
 
     from golden import run
 
-    from utils import int8_step_and_exact
+    from models.qwen3_8_27b.utils import int8_step_and_exact
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")

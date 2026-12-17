@@ -31,7 +31,7 @@ builds the control that adds no rounding and saves no storage.
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_8_27B
 
 # model config
 HIDDEN = QWEN3_8_27B.hidden_size
@@ -231,7 +231,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, hidden: int = HIDDEN, inter: int = IN
     import torch
     from golden import TensorSpec
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def draw(name):
         def make():
@@ -258,7 +258,7 @@ MAX_ROW_REL = 2e-2
 
 
 def golden_gdn_gate_up_swiglu(tensors):
-    import reference
+    from models.qwen3_8_27b import reference
 
     ref = reference.gate_up_swiglu(
         tensors["a_q"], tensors["a_scale"],

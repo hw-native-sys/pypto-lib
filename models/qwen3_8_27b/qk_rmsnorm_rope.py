@@ -20,7 +20,7 @@ passes the decode value.
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -57,8 +57,12 @@ EARLY_RESOLVE = True
 
 
 def build_kernel(tok_tile: int = TOK_TILE, spmd_blocks: int = SPMD_BLOCKS,
-                 inline: bool = False):
+                 inline: bool = False, *, heads: int = HQ, kv_heads: int = HKV):
     """Norm and RoPE at a given token tile; `t` must be a multiple of `tok_tile`."""
+
+    HQ, HKV = heads, kv_heads
+    Q_WIDTH, KV_WIDTH = HQ * D, HKV * D
+    QG_WIDTH = 2 * Q_WIDTH
 
     @(pl.jit.inline if inline else pl.jit)
     def _qwen3_qk_rmsnorm_rope(
@@ -123,13 +127,12 @@ def build_kernel(tok_tile: int = TOK_TILE, spmd_blocks: int = SPMD_BLOCKS,
 
 def build_fused_kernel(tok_tile: int = TOK_TILE, q_blocks: int = Q_BLOCKS,
                        k_blocks: int = K_BLOCKS, stage: int = HEAD_STAGE,
-                       inline: bool = False):
+                       inline: bool = False, *, heads: int = HQ, kv_heads: int = HKV):
     """The decode form: q and k out of one fused projection output, fanned over heads.
 
     The decode projection emits q, its gate, k and v as one `[T, ATTN_QKV_WIDTH]` tensor. q
     and its gate occupy the leading columns, so every q offset here is the one `build_kernel`
-    uses; k sits at `QKV_K_BASE` and v above it, unread. The offsets come from
-    `decode_projection` so that one module names the layout.
+    uses. K starts after the query/gate columns and V follows K.
 
     **The fan-out is over heads, because at a decode batch the token axis is gone.**
     `build_kernel` spreads token tiles across 48 blocks with the heads serial inside; here the
@@ -142,7 +145,12 @@ def build_fused_kernel(tok_tile: int = TOK_TILE, q_blocks: int = Q_BLOCKS,
     which is what catches an index slip in the flattening or in the pipelined loop's tail
     dispatch.
     """
-    from decode_projection import ATTN_QKV_WIDTH, QKV_K_BASE
+    HQ = heads
+    HKV = kv_heads
+    Q_WIDTH = HQ * D
+    KV_WIDTH = HKV * D
+    QKV_K_BASE = 2 * Q_WIDTH
+    ATTN_QKV_WIDTH = QKV_K_BASE + 2 * KV_WIDTH
 
     @(pl.jit.inline if inline else pl.jit)
     def _qwen3_qk_rmsnorm_rope_fused(
@@ -219,7 +227,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, hq: int = HQ, hkv: int = HKV, d: int 
     import torch
     from golden import TensorSpec
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def draw(seed, shape, scale=1.0):
         def make():
@@ -291,7 +299,7 @@ def golden_qwen3_qk_rmsnorm_rope(eps: float = EPS):
     """The oracle at one `eps`, which must be the `eps` the kernel was built with."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def golden(tensors):
         q, k = reference.attn_qk_norm_rope(

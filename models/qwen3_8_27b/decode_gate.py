@@ -28,8 +28,8 @@ One task per `tok_tile` tokens, and the tile defaults to the padded decode batch
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
-from decode_projection import M_FRACTAL
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.decode_projection import M_FRACTAL
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # decode tokens, one per sequence
@@ -52,8 +52,10 @@ DEFAULT_CASES = (16, 32)
 TOK_TILE = M_FRACTAL    # tokens per task; the padded decode batch is a multiple of it
 
 
-def build_kernel(tok_tile: int = TOK_TILE, inline: bool = False):
+def build_kernel(tok_tile: int = TOK_TILE, inline: bool = False, *, heads: int = H):
     """The gate at a given token tile; `t` must be a multiple of `tok_tile`."""
+
+    H = heads
 
     @(pl.jit.inline if inline else pl.jit)
     def _gdn_decode_gate(
@@ -116,7 +118,7 @@ def build_tensor_specs(t: int = M_FRACTAL, h: int = H):
 def golden_gdn_decode_gate(tensors):
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     # The shared oracle, not a local copy of the two formulas: `qk_norm_gate` also
     # normalises q and k, which this kernel does not compute, so they are passed as a

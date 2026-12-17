@@ -9,15 +9,11 @@
 """Qwen3.8-27B packed text prefill from token IDs to logits and updated hybrid caches."""
 import pypto.language as pl
 
-import embedding
-import prefill_fwd
-import rms_lm_head
-import short_conv
-from chunk_h import FSTATE_DYN
-from chunk_cumsum import CHUNK_TILE
-from config import KV_PAGE_SIZE, QWEN3_8_27B
-from embedding import qwen3_embedding
-from prefill_kv_write import KVROWS_DYN
+from models.qwen3_8_27b import embedding, prefill_fwd, rms_lm_head, short_conv
+from models.qwen3_8_27b.chunk_h import FSTATE_DYN
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
+from models.qwen3_8_27b.config import KV_PAGE_SIZE, QWEN3_8_27B
+from models.qwen3_8_27b.prefill_kv_write import KVROWS_DYN
 
 # model config, read off the stack so the two signatures cannot drift
 C = prefill_fwd.C
@@ -61,9 +57,9 @@ def text_ring_heap(t: int = DEFAULT_SEQ) -> list[int]:
     return heap
 
 
-def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TILE,
+def build_kernel(t: int = BENCH_SEQ, groups: int | None = None, chunk: int = CHUNK_TILE,
                  logit_rows: int = LOGIT_ROWS, inline: bool = False,
-                 max_pages: int | None = None, kv_layer_stride: int | None = None, rows: int = 1):
+                 max_pages: int | None = None, kv_layer_stride: int | None = None, rows: int = 1, config=QWEN3_8_27B):
     """The whole text prefill at one shape. `logit_rows` is how many rows the head scores.
 
     **Every FP32 residual-stream tensor is a parameter, not one created here.** The GDN
@@ -75,6 +71,16 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
     created tensor and the residual does not. `residual_out` and `mlp_out` are outputs
     rather than internals for that reason, and gating them costs nothing.
     """
+    C = config.hidden_size
+    INTER = config.intermediate_size
+    CQKV = config.qkv_width
+    CV = config.value_width
+    H = config.linear_num_value_heads
+    O_WIDTH = config.attention_q_width
+    KV_WIDTH = config.attention_kv_width
+    QG_WIDTH = 2 * config.attention_q_width
+    if groups is None:
+        groups = config.num_full_attention_layers
     layers = groups * INTERVAL
     gdn_layers = groups * prefill_fwd.LINEAR_PER_GROUP
     # Both come from `prefill_fwd.kv_layout`, with the fixture, rather than from a
@@ -84,8 +90,9 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
                          "fixture's pools; take both from `prefill_fwd.kv_layout`")
     rows_pad = rms_lm_head.padded_rows(logit_rows)
     stack = prefill_fwd.build_kernel(t=t, groups=groups, chunk=chunk, inline=True,
-                                     max_pages=max_pages, kv_layer_stride=kv_layer_stride, rows=rows)
-    head = rms_lm_head.build_kernel(inline=True)
+                                     max_pages=max_pages, kv_layer_stride=kv_layer_stride, rows=rows, config=config)
+    embed = embedding.build_kernel(C, inline=True)
+    head = rms_lm_head.build_kernel(inline=True, hidden=C)
 
     @(pl.jit.inline if inline else pl.jit)
     def qwen3_prefill_text_fwd(
@@ -153,7 +160,7 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
         k_pages.bind_dynamic(0, KVROWS_DYN)
         v_pages.bind_dynamic(0, KVROWS_DYN)
         hidden = pl.create_tensor([t, C], dtype=pl.BF16)
-        qwen3_embedding(input_ids, embed_weight, hidden)
+        embed(input_ids, embed_weight, hidden)
 
         stack(
             residual, hidden,
@@ -189,11 +196,21 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
 
 
 def build_l3_kernel(t: int, *, rows: int, max_pages: int, kv_layer_stride: int,
-                    state_count: int, groups: int = GROUPS):
+                    state_count: int, groups: int | None = None, config=QWEN3_8_27B):
     """Build a HOST prefill entry with concrete request and resident-cache extents."""
-    from serving_contract import QWEN3_8_27B_SERVING_CONTRACT
+    from models.qwen3_8_27b.serving_contract import make_serving_contract
 
-    QWEN3_8_27B_SERVING_CONTRACT.validate_prefill_tokens(t)
+    C = config.hidden_size
+    INTER = config.intermediate_size
+    CQKV = config.qkv_width
+    CV = config.value_width
+    H = config.linear_num_value_heads
+    O_WIDTH = config.attention_q_width
+    KV_WIDTH = config.attention_kv_width
+    QG_WIDTH = 2 * config.attention_q_width
+    if groups is None:
+        groups = config.num_full_attention_layers
+    make_serving_contract(config).validate_prefill_tokens(t)
     if not 1 <= rows <= t // prefill_fwd.KV_TILE:
         raise ValueError("each prefill request must own at least one complete attention tile")
     gdn_layers = groups * prefill_fwd.LINEAR_PER_GROUP
@@ -205,7 +222,7 @@ def build_l3_kernel(t: int, *, rows: int, max_pages: int, kv_layer_stride: int,
     logit_rows = rms_lm_head.padded_rows(rows)
     kernel = build_kernel(
         t=t, groups=groups, rows=rows, logit_rows=rows,
-        max_pages=max_pages, kv_layer_stride=kv_layer_stride,
+        max_pages=max_pages, kv_layer_stride=kv_layer_stride, config=config,
     )
 
     @pl.jit.host
@@ -316,7 +333,8 @@ def build_tensor_specs(t: int = DEFAULT_SEQ, groups: int = GROUPS, chunk: int = 
                        weights_dir: str | None = None, seed: int = SEED,
                        page_base: int = 0, max_pages: int | None = None,
                        kv_layer_stride: int | None = None, resume: bool = False,
-                       starts: tuple[int, ...] = (0,), bases: tuple[int, ...] | None = None):
+                       starts: tuple[int, ...] = (0,), bases: tuple[int, ...] | None = None,
+                       config=QWEN3_8_27B, prepared=None):
     """The stack's fixtures and cache pools, plus the text input and head tensors.
 
     The stacked weights, the shared tables and `row_base` are `prefill_fwd`'s unchanged and
@@ -332,13 +350,14 @@ def build_tensor_specs(t: int = DEFAULT_SEQ, groups: int = GROUPS, chunk: int = 
     import torch
     from golden import TensorSpec
 
-    import weights as weights_mod
+    from models.qwen3_8_27b import weights as weights_mod
 
+    C = config.hidden_size
     stack_specs = prefill_fwd.build_tensor_specs(t=t, groups=groups, chunk=chunk, real=real,
                                                  weights_dir=weights_dir, seed=seed,
                                                  page_base=page_base, max_pages=max_pages,
                                                  kv_layer_stride=kv_layer_stride, resume=resume,
-                                                 starts=starts, bases=bases)
+                                                 starts=starts, bases=bases, config=config, prepared=prepared)
     # The head's tensors are In, so they declare before the stack's mutable caches and the
     # signature stays In, InOut, Out.
     caches = ("conv_state", "final_state", "k_pages", "v_pages")
@@ -355,7 +374,9 @@ def build_tensor_specs(t: int = DEFAULT_SEQ, groups: int = GROUPS, chunk: int = 
     embed_init = embed_specs["embed_weight"].init_value
     norm_init = head_specs["norm_w"].init_value
     lm_init = head_specs["lm_w"].init_value
-    if real:
+    if prepared is not None:
+        embed_init, norm_init, lm_init = (prepared[name] for name in ("embed_weight", "final_norm_w", "lm_w"))
+    elif real:
         path = weights_mod.text_path(weights_dir)
         if not path.is_file():
             raise SystemExit(f"[prefill_text_fwd] {path} is not on disk; fetch it with\n"
@@ -396,8 +417,7 @@ def golden_prefill_text_fwd(t: int, groups: int = GROUPS, chunk: int = CHUNK_TIL
     """
     import torch
 
-    import prefill_layer
-    import reference
+    from models.qwen3_8_27b import prefill_layer, reference
 
     def norm_and_head(resid, delta, norm_w, lm_w, rows, shape):
         out = torch.zeros(shape, dtype=reference.REF_DTYPE)
@@ -448,7 +468,7 @@ def compare_fns(groups: int = GROUPS, t: int = BENCH_SEQ) -> dict:
     cost nothing -- the oracle computes them on the way to the logits -- and they say
     whether a failure is the stack's or this file's three stages.
     """
-    import prefill_layer
+    from models.qwen3_8_27b import prefill_layer
 
     result = prefill_fwd.compare_fns(groups, t)
     result["logits"] = prefill_layer.compare_vs_floor(

@@ -14,12 +14,12 @@
 import pypto.language as pl
 import torch
 
-from chunk_cumsum import cumsum_ref
-from config import QWEN3_8_27B
-from delta_rule_reference import wy_fast_ref
-from reference import frob_ok, make_inputs, to_hT
-from scaled_dot_kkt import kkt_ref
-from solve_tril import CHUNK_TILE, solve_tril_ref
+from models.qwen3_8_27b.chunk_cumsum import cumsum_ref
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.delta_rule_reference import wy_fast_ref
+from models.qwen3_8_27b.reference import frob_ok, make_inputs, to_hT
+from models.qwen3_8_27b.scaled_dot_kkt import kkt_ref
+from models.qwen3_8_27b.solve_tril import CHUNK_TILE, solve_tril_ref
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -42,54 +42,63 @@ DEFAULT_CASES = (128, 256, 1024)
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 
-def _gdn_wy_fast(
-    k: pl.Tensor[[T_DYN, HG, D], pl.FP16],
-    v: pl.Tensor[[T_DYN, H, D], pl.FP16],
-    a_in: pl.Tensor[[T_DYN, H, CHUNK_TILE], pl.FP16],
-    beta: pl.Tensor[[H, T_DYN], pl.FP32],
-    g_sum: pl.Tensor[[H, T_DYN], pl.FP32],
-    w_out: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
-    u_out: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
-):
-    """The token count must be a multiple of CHUNK_TILE; a block walks one whole chunk."""
-    k.bind_dynamic(0, T_DYN)
-    v.bind_dynamic(0, T_DYN)
-    a_in.bind_dynamic(0, T_DYN)
-    beta.bind_dynamic(1, T_DYN)
-    g_sum.bind_dynamic(1, T_DYN)
-    w_out.bind_dynamic(0, T_DYN)
-    u_out.bind_dynamic(0, T_DYN)
-    t_dim = pl.tensor.dim(k, 0)
-    k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
-    v_flat = pl.reshape(v, [t_dim, VAL_WIDTH])
-    a_flat = pl.reshape(a_in, [t_dim, A_WIDTH])
-    w_flat = pl.reshape(w_out, [t_dim, VAL_WIDTH])
-    u_flat = pl.reshape(u_out, [t_dim, VAL_WIDTH])
-    for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="wy_fast"):
-        t0 = c0 * CHUNK_TILE
-        for hh in pl.range(H):
-            col = hh * CHUNK_TILE
-            a_chunk = a_flat[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE]
-            beta_row = beta[hh : hh + 1, t0 : t0 + CHUNK_TILE]
-            g_row = g_sum[hh : hh + 1, t0 : t0 + CHUNK_TILE]
-            beta16 = pl.cast(beta_row, target_type=pl.FP16, mode="rint")
-            gate = pl.mul(pl.exp(g_row), beta_row)
-            gate16 = pl.cast(gate, target_type=pl.FP16, mode="rint")
-            a2 = pl.col_expand_mul(a_chunk, beta16)
-            a1 = pl.col_expand_mul(a_chunk, gate16)
-            d0 = hh * D
-            # GQA: W reads key head hh // GRP, U reads value head hh.
-            dg0 = (hh // GRP) * D
-            v_blk = v_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D]
-            k_blk = k_flat[t0 : t0 + CHUNK_TILE, dg0 : dg0 + D]
-            # FP16 operands promote to an FP16 result, accumulated FP32 in the cube
-            u_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D] = pl.matmul(a2, v_blk)
-            w_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D] = pl.matmul(a1, k_blk)
-    return w_out, u_out
+def build_kernel(heads: int = H, key_heads: int = HG, *, inline: bool = False):
+    GRP = heads // key_heads
+    KEY_WIDTH = key_heads * D
+    VAL_WIDTH = heads * D
+    A_WIDTH = heads * CHUNK_TILE
+
+    @(pl.jit.inline if inline else pl.jit)
+    def _gdn_wy_fast(
+        k: pl.Tensor[[T_DYN, key_heads, D], pl.FP16],
+        v: pl.Tensor[[T_DYN, heads, D], pl.FP16],
+        a_in: pl.Tensor[[T_DYN, heads, CHUNK_TILE], pl.FP16],
+        beta: pl.Tensor[[heads, T_DYN], pl.FP32],
+        g_sum: pl.Tensor[[heads, T_DYN], pl.FP32],
+        w_out: pl.Out[pl.Tensor[[T_DYN, heads, D], pl.FP16]],
+        u_out: pl.Out[pl.Tensor[[T_DYN, heads, D], pl.FP16]],
+    ):
+        """The token count must be a multiple of CHUNK_TILE; a block walks one whole chunk."""
+        k.bind_dynamic(0, T_DYN)
+        v.bind_dynamic(0, T_DYN)
+        a_in.bind_dynamic(0, T_DYN)
+        beta.bind_dynamic(1, T_DYN)
+        g_sum.bind_dynamic(1, T_DYN)
+        w_out.bind_dynamic(0, T_DYN)
+        u_out.bind_dynamic(0, T_DYN)
+        t_dim = pl.tensor.dim(k, 0)
+        k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
+        v_flat = pl.reshape(v, [t_dim, VAL_WIDTH])
+        a_flat = pl.reshape(a_in, [t_dim, A_WIDTH])
+        w_flat = pl.reshape(w_out, [t_dim, VAL_WIDTH])
+        u_flat = pl.reshape(u_out, [t_dim, VAL_WIDTH])
+        for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="wy_fast"):
+            t0 = c0 * CHUNK_TILE
+            for hh in pl.range(heads):
+                col = hh * CHUNK_TILE
+                a_chunk = a_flat[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE]
+                beta_row = beta[hh : hh + 1, t0 : t0 + CHUNK_TILE]
+                g_row = g_sum[hh : hh + 1, t0 : t0 + CHUNK_TILE]
+                beta16 = pl.cast(beta_row, target_type=pl.FP16, mode="rint")
+                gate = pl.mul(pl.exp(g_row), beta_row)
+                gate16 = pl.cast(gate, target_type=pl.FP16, mode="rint")
+                a2 = pl.col_expand_mul(a_chunk, beta16)
+                a1 = pl.col_expand_mul(a_chunk, gate16)
+                d0 = hh * D
+                # GQA: W reads key head hh // GRP, U reads value head hh.
+                dg0 = (hh // GRP) * D
+                v_blk = v_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D]
+                k_blk = k_flat[t0 : t0 + CHUNK_TILE, dg0 : dg0 + D]
+                # FP16 operands promote to an FP16 result, accumulated FP32 in the cube
+                u_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D] = pl.matmul(a2, v_blk)
+                w_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D] = pl.matmul(a1, k_blk)
+        return w_out, u_out
+
+    return _gdn_wy_fast
 
 
-gdn_wy_fast = pl.jit.inline(_gdn_wy_fast)
-gdn_wy_fast_test = pl.jit(_gdn_wy_fast)
+gdn_wy_fast = build_kernel(inline=True)
+gdn_wy_fast_test = build_kernel()
 
 
 _INPUTS: dict = {}

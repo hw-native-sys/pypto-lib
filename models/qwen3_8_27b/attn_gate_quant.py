@@ -15,7 +15,7 @@ One token at a time, its row viewed as `[HQ, D]`, one head per row.
 """
 import pypto.language as pl
 
-from config import GDN_QUANT, QWEN3_8_27B
+from models.qwen3_8_27b.config import GDN_QUANT, QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -38,7 +38,7 @@ DEFAULT_CASES = ((16, False), (32, False), (64, True))
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 # tiling
-TOK_TILE = 16           # tokens per block; 16 scalar scale writes fill one 64-byte line
+TOK_TILE = 16           # tokens per tile; 16 scalar scale writes fill one 64-byte line
 # The fanned decode launch below is vector-only, so it takes this allocation's AIVs.
 # One task is one token, so the task count is the padded decode batch, up to 128; above
 # the launch's width the blocks walk the rest by stride, and each task writes its own
@@ -53,55 +53,66 @@ ATT_WIDTH = HQ * D
 QG_WIDTH = 2 * HQ * D
 
 
-def _qwen3_attn_gate_quant(
-    attended: pl.Tensor[[T_DYN, ATT_WIDTH], pl.BF16],
-    qg: pl.Tensor[[T_DYN, QG_WIDTH], pl.BF16],
-    act_q: pl.Out[pl.Tensor[[T_DYN, ATT_WIDTH], pl.INT8]],
-    act_scale: pl.Out[pl.Tensor[[1, T_DYN], pl.FP32]],
-):
-    """The token count must be a multiple of TOK_TILE; a block walks one whole tile."""
-    attended.bind_dynamic(0, T_DYN)
-    qg.bind_dynamic(0, T_DYN)
-    act_q.bind_dynamic(0, T_DYN)
-    act_scale.bind_dynamic(1, T_DYN)
-    t_dim = pl.tensor.dim(attended, 0)
-    head_rows = t_dim * HQ
-    att_heads = pl.reshape(attended, [head_rows, D])
-    qg_heads = pl.reshape(qg, [head_rows, 2 * D])
-    q_heads = pl.reshape(act_q, [head_rows, D])
-    for blk in pl.spmd(t_dim // TOK_TILE, name_hint="attn_gate_quant"):
-        t0 = blk * TOK_TILE
-        ones_col = pl.full([HQ, 8], dtype=pl.FP32, value=1.0)
-        for i in pl.pipeline(TOK_TILE, stage=1):
-            r0 = t0 + i
-            h0 = r0 * HQ
-            att = pl.cast(att_heads[h0 : h0 + HQ, :], target_type=pl.FP32)
-            gate = pl.cast(qg_heads[h0 : h0 + HQ, D : 2 * D], target_type=pl.FP32)
-            # sigmoid as a divide: the reciprocal would be used once
-            act = pl.div(att, pl.add(pl.exp(pl.neg(gate)), 1.0))
+def build_kernel(heads: int = HQ, *, inline: bool = False):
+    ATT_WIDTH = heads * D
+    QG_WIDTH = 2 * ATT_WIDTH
 
-            # fold the token's maximum to [1, 8], clamp it there, then
-            # broadcast down the row axis so row_max lands it in every row
-            col_amax = pl.reshape(pl.col_max(pl.abs(act)), [D // 8, 8])
-            part_8 = pl.maximum(pl.col_max(col_amax), pl.full([1, 8], dtype=pl.FP32, value=AMAX_EPS))
-            amax = pl.row_max(pl.col_expand_mul(ones_col, part_8))
-            pl.write(act_scale, [0, r0], pl.read(amax, [0, 0]) / SCALE_MAX)
+    @(pl.jit.inline if inline else pl.jit)
+    def _qwen3_attn_gate_quant(
+        attended: pl.Tensor[[T_DYN, ATT_WIDTH], pl.BF16],
+        qg: pl.Tensor[[T_DYN, QG_WIDTH], pl.BF16],
+        act_q: pl.Out[pl.Tensor[[T_DYN, ATT_WIDTH], pl.INT8]],
+        act_scale: pl.Out[pl.Tensor[[1, T_DYN], pl.FP32]],
+    ):
+        """Each worker owns whole token tiles. The token count must be a multiple of TOK_TILE."""
+        attended.bind_dynamic(0, T_DYN)
+        qg.bind_dynamic(0, T_DYN)
+        act_q.bind_dynamic(0, T_DYN)
+        act_scale.bind_dynamic(1, T_DYN)
+        t_dim = pl.tensor.dim(attended, 0)
+        head_rows = t_dim * heads
+        att_heads = pl.reshape(attended, [head_rows, D])
+        qg_heads = pl.reshape(qg, [head_rows, 2 * D])
+        q_heads = pl.reshape(act_q, [head_rows, D])
+        tiles = t_dim // TOK_TILE
+        blocks = pl.min(tiles, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks, name_hint="attn_gate_quant"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            ones_col = pl.full([heads, 8], dtype=pl.FP32, value=1.0)
+            for tile in pl.range(blk, tiles, workers):
+                t0 = tile * TOK_TILE
+                for i in pl.pipeline(TOK_TILE, stage=1):
+                    r0 = t0 + i
+                    h0 = r0 * heads
+                    att = pl.cast(att_heads[h0 : h0 + heads, :], target_type=pl.FP32)
+                    gate = pl.cast(qg_heads[h0 : h0 + heads, D : 2 * D], target_type=pl.FP32)
+                    # sigmoid as a divide: the reciprocal would be used once
+                    act = pl.div(att, pl.add(pl.exp(pl.neg(gate)), 1.0))
 
-            # no clamp: amax is the row's own maximum, so |a| * SCALE_MAX / amax <= 127
-            q = pl.row_expand_mul(act, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
-            # INT32 then INT8, not FP32 straight to INT8: the direct cast rounds through
-            # FP16, whose spacing at 127 is a sixteenth of an INT8 step, and that moves
-            # 0.9% of the output by one step. `quant_x` carries the measurement.
-            q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
-            q_heads[h0 : h0 + HQ, :] = pl.cast(q32, target_type=pl.INT8, mode="trunc")
-    return act_q, act_scale
+                    # fold the token's maximum to [1, 8], clamp it there, then
+                    # broadcast down the row axis so row_max lands it in every row
+                    col_amax = pl.reshape(pl.col_max(pl.abs(act)), [D // 8, 8])
+                    part_8 = pl.maximum(pl.col_max(col_amax), pl.full([1, 8], dtype=pl.FP32, value=AMAX_EPS))
+                    amax = pl.row_max(pl.col_expand_mul(ones_col, part_8))
+                    pl.write(act_scale, [0, r0], pl.read(amax, [0, 0]) / SCALE_MAX)
+
+                    # no clamp: amax is the row's own maximum, so |a| * SCALE_MAX / amax <= 127
+                    q = pl.row_expand_mul(act, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
+                    # INT32 then INT8, not FP32 straight to INT8: the direct cast rounds through
+                    # FP16, whose spacing at 127 is a sixteenth of an INT8 step, and that moves
+                    # 0.9% of the output by one step. `quant_x` carries the measurement.
+                    q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
+                    q_heads[h0 : h0 + heads, :] = pl.cast(q32, target_type=pl.INT8, mode="trunc")
+        return act_q, act_scale
+
+    return _qwen3_attn_gate_quant
 
 
-qwen3_attn_gate_quant = pl.jit.inline(_qwen3_attn_gate_quant)
-qwen3_attn_gate_quant_test = pl.jit(_qwen3_attn_gate_quant)
+qwen3_attn_gate_quant = build_kernel(inline=True)
+qwen3_attn_gate_quant_test = build_kernel()
 
 
-def build_fanned_kernel(m: int, inline: bool = False):
+def build_fanned_kernel(m: int, inline: bool = False, *, heads: int = HQ):
     """The decode form: one task per token, and the scale written by a task that owns its line.
 
     The body above gives one task a whole token tile and walks its 16 rows, which is right at
@@ -116,6 +127,10 @@ def build_fanned_kernel(m: int, inline: bool = False):
     **Bit-identical to the body above**: the same operations per token in the same order, with
     the amax reassociated from 8 lanes to 16, and a maximum is exact under any association.
     """
+    HQ = heads
+    ATT_WIDTH = HQ * D
+    QG_WIDTH = 2 * ATT_WIDTH
+
     @(pl.jit.inline if inline else pl.jit)
     def _qwen3_attn_gate_quant_fanned(
         attended: pl.Tensor[[m, ATT_WIDTH], pl.BF16],
@@ -180,7 +195,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, hq: int = HQ, d: int = D):
 
 
 def golden_qwen3_attn_gate_quant(tensors):
-    import reference
+    from models.qwen3_8_27b import reference
 
     hq = tensors["qg"].shape[1] // (2 * D)
     act = reference.attn_gate(tensors["attended"], tensors["qg"], hq, D)
@@ -194,7 +209,7 @@ if __name__ == "__main__":
 
     from golden import run
 
-    from utils import int8_step_and_exact
+    from models.qwen3_8_27b.utils import int8_step_and_exact
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")

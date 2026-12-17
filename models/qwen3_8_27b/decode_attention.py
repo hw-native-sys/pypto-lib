@@ -46,9 +46,9 @@ serial online-softmax chain against a merge pass. It is **1**: at every batch
 """
 import pypto.language as pl
 
-import utils
-from config import KV_PAGE_SIZE, QWEN3_8_27B
-from utils import _check, _report
+from models.qwen3_8_27b import utils
+from models.qwen3_8_27b.config import KV_PAGE_SIZE, QWEN3_8_27B
+from models.qwen3_8_27b.utils import _check, _report
 
 # Dynamic shape variables.
 B_DYN = pl.dynamic("B_DYN")                     # decode sequences, one query row each
@@ -97,7 +97,7 @@ EARLY_RESOLVE = True
 
 
 def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
-                 inline: bool = False):
+                 inline: bool = False, *, heads: int = HQ, kv_heads: int = HKV):
     """Decode attention for a cache of at most `max_pages` pages per sequence.
 
     `splits` partitions each sequence's pages across that many tasks, which is the only
@@ -107,12 +107,18 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
     `(m, l, acc)` and a second pass merges them, which is exact: the online-softmax
     state composes, so the merge is the same rescale the loop already does.
     """
+    HQ = heads
+    HKV = kv_heads
+    GROUP = heads // kv_heads
+    Q_WIDTH = heads * D
+    KV_WIDTH = kv_heads * D
+
     if page % 16:
         raise ValueError(f"page={page} must be a multiple of 16, the cube's fractal")
     if splits < 1:
         raise ValueError(f"splits={splits} must be at least 1")
     if splits > 1:
-        return _build_split_kernel(max_pages, page, splits, inline)
+        return _build_split_kernel(max_pages, page, splits, inline, heads=heads, kv_heads=kv_heads)
 
     def _gdn_decode_attention(
         q: pl.Tensor[[B_DYN, Q_WIDTH], pl.BF16],
@@ -197,7 +203,7 @@ def build_kernel(max_pages: int, page: int = PAGE, splits: int = SPLITS,
             else pl.jit(_gdn_decode_attention))
 
 
-def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool):
+def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool, *, heads: int = HQ, kv_heads: int = HKV):
     """Two passes: partial softmax states per page range, then an exact merge.
 
     The partial `m` and `l` are `[Q_PAD, 1]` columns, and a one-column FP32 store has a
@@ -211,6 +217,12 @@ def _build_split_kernel(max_pages: int, page: int, splits: int, inline: bool):
     weights it by `exp(MASK_NEG - m*)`, which underflows to zero, so an empty split
     contributes nothing and needs no guard.
     """
+    HQ = heads
+    HKV = kv_heads
+    GROUP = heads // kv_heads
+    Q_WIDTH = heads * D
+    KV_WIDTH = kv_heads * D
+
     def _gdn_decode_attention_split(
         q: pl.Tensor[[B_DYN, Q_WIDTH], pl.BF16],
         k_pages: pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16],
@@ -338,7 +350,7 @@ def golden_fn(tensors):
 
     `q` already carries the `head_dim ** -0.5` scale, so the reference takes scale 1.
     """
-    import reference
+    from models.qwen3_8_27b import reference
 
     out = reference.decode_gqa_attention(
         tensors["q"], tensors["k_pages"], tensors["v_pages"], tensors["block_table"],
@@ -486,7 +498,7 @@ def _check_banded_attention() -> bool:
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     t = CHECK_CONTEXT
     gen = torch.Generator().manual_seed(43)
@@ -518,7 +530,7 @@ def _check_paged_decode() -> bool:
     """Paged decode attention must equal the chunked causal form's last row."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     t, scale = CHECK_CONTEXT, D ** -0.5
     gen = torch.Generator().manual_seed(17)
@@ -579,7 +591,7 @@ if __name__ == "__main__":
     import torch
     from golden import run
 
-    from utils import rel_frobenius
+    from models.qwen3_8_27b.utils import rel_frobenius
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")

@@ -18,12 +18,9 @@ tensors and the activation are new here.
 """
 import pypto.language as pl
 
-import a8w8_linear
-import gate_up_swiglu
-from act_quant import qwen3_act_quant
-from config import QWEN3_8_27B
-from quant_x import gdn_quant_x
-from swiglu_quant import qwen3_swiglu_quant
+from models.qwen3_8_27b import a8w8_linear, gate_up_swiglu, act_quant
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b import quant_x, swiglu_quant
 
 # model config
 HIDDEN = QWEN3_8_27B.hidden_size
@@ -129,6 +126,7 @@ def build_kernel(t: int = BENCH_SEQ, hidden: int = HIDDEN, inter: int = INTER,
     Static shape only: a packed varlen caller needs a tail, which every
     operator in this directory still owes.
     """
+    op_quant = quant_x.build_kernel(hidden=hidden, inline=True)
     up_m_group = _patch(t // UP_M_TILE, UP_M_PREFER)
     up_n_group = _patch(inter // UP_N_TILE, UP_N_PREFER)
     # One M tile per patch at the 2048-token serving shape.
@@ -145,7 +143,7 @@ def build_kernel(t: int = BENCH_SEQ, hidden: int = HIDDEN, inter: int = INTER,
                                                  n_group=fused_n_group,
                                                  k_stagger=K_STAGGER,
                                                  ring_slots=RING_SLOTS)
-        op_act = qwen3_act_quant
+        op_act = act_quant.build_kernel(inter, inline=True)
     else:
         op_gate = a8w8_linear.build_kernel(m=t, k=hidden, n=inter, name="gate_proj", inline=True,
                                            m_tile=UP_M_TILE, n_tile=UP_N_TILE, k_tile=UP_K_TILE,
@@ -153,7 +151,7 @@ def build_kernel(t: int = BENCH_SEQ, hidden: int = HIDDEN, inter: int = INTER,
         op_up = a8w8_linear.build_kernel(m=t, k=hidden, n=inter, name="up_proj", inline=True,
                                          m_tile=UP_M_TILE, n_tile=UP_N_TILE, k_tile=UP_K_TILE,
                                          m_group=up_m_group, n_group=up_n_group)
-        op_act = qwen3_swiglu_quant
+        op_act = swiglu_quant.build_kernel(inter, inline=True)
     op_down = a8w8_linear.build_kernel(m=t, k=inter, n=hidden, name="down_proj", inline=True,
                                        m_tile=DOWN_M_TILE, n_tile=DOWN_N_TILE, k_tile=DOWN_K_TILE,
                                        m_group=down_m_group, n_group=down_n_group,
@@ -178,7 +176,7 @@ def build_kernel(t: int = BENCH_SEQ, hidden: int = HIDDEN, inter: int = INTER,
     ):
         x_q = pl.create_tensor([t, hidden], dtype=pl.INT8)
         x_scale = pl.create_tensor([1, t], dtype=pl.FP32)
-        gdn_quant_x(x, x_q, x_scale)
+        op_quant(x, x_q, x_scale)
 
         act_q = pl.create_tensor([t, inter], dtype=pl.INT8)
         act_scale = pl.create_tensor([1, t], dtype=pl.FP32)
@@ -203,7 +201,7 @@ def build_kernel(t: int = BENCH_SEQ, hidden: int = HIDDEN, inter: int = INTER,
     ):
         x_q = pl.create_tensor([t, hidden], dtype=pl.INT8)
         x_scale = pl.create_tensor([1, t], dtype=pl.FP32)
-        gdn_quant_x(x, x_q, x_scale)
+        op_quant(x, x_q, x_scale)
 
         act_q = pl.create_tensor([t, inter], dtype=pl.INT8)
         act_scale = pl.create_tensor([1, t], dtype=pl.FP32)
@@ -230,7 +228,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, hidden: int = HIDDEN, inter: int = IN
     import torch
     from golden import TensorSpec
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def draw(name):
         def make():
@@ -270,7 +268,7 @@ def compare_out():
     replayed with `--golden-data` is scored against the tensors it was
     captured from.
     """
-    import reference
+    from models.qwen3_8_27b import reference
 
     def compare(actual, expected, inputs=None, **_kwargs):
         dev, fq = actual.double(), expected.double()
@@ -319,7 +317,7 @@ def golden_qwen3_mlp(fused: bool = True):
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def golden(tensors):
         ref = reference.mlp_w8a8(

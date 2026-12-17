@@ -14,11 +14,11 @@ T[i,j] = -T[i,i] @ sum(A[i,k] @ T[k,j], k=j..i-1).
 import pypto.language as pl
 import torch
 
-from chunk_cumsum import cumsum_ref
-from config import QWEN3_8_27B
-from delta_rule_reference import solve_tril_ref
-from reference import REF_DTYPE, frob_ok, make_inputs
-from scaled_dot_kkt import CHUNK_TILE, kkt_ref
+from models.qwen3_8_27b.chunk_cumsum import cumsum_ref
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.delta_rule_reference import solve_tril_ref
+from models.qwen3_8_27b.reference import REF_DTYPE, frob_ok, make_inputs
+from models.qwen3_8_27b.scaled_dot_kkt import CHUNK_TILE, kkt_ref
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -45,84 +45,90 @@ if BLOCK_TILE & (BLOCK_TILE - 1) or BLOCK_TILE < 4 or CHUNK_TILE % BLOCK_TILE or
 ND_IN = BLOCK_TILE.bit_length() - 2          # X updates for (I + D)^-1, since D^BLOCK_TILE = 0
 
 
-def _gdn_solve_tril(
-    a_in: pl.Tensor[[T_DYN, H, CHUNK_TILE], pl.FP16],
-    eye: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
-    m_diag: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
-    m_low: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
-    t_out: pl.Out[pl.Tensor[[T_DYN, H, CHUNK_TILE], pl.FP16]],
-):
-    """The token count must be a multiple of CHUNK_TILE; a block walks one whole chunk."""
-    a_in.bind_dynamic(0, T_DYN)
-    t_out.bind_dynamic(0, T_DYN)
-    t_dim = pl.tensor.dim(a_in, 0)
-    a_flat = pl.reshape(a_in, [t_dim, A_WIDTH])
-    t_flat = pl.reshape(t_out, [t_dim, A_WIDTH])
-    # FP32 scratch holds the diagonal inverses and successive lower block distances.
-    inverse = pl.create_tensor([t_dim, A_WIDTH], dtype=pl.FP32)
-    for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_zero"):
-        t0 = c0 * CHUNK_TILE
-        for hh in pl.range(H):
-            col = hh * CHUNK_TILE
-            zeros = pl.full([CHUNK_TILE, CHUNK_TILE], dtype=pl.FP32, value=0.0)
-            inverse[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE] = zeros
-    for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_diag", optimizations=[pl.cross_core_slot(slot_num=32)]):
-        t0 = c0 * CHUNK_TILE
-        for hh in pl.range(H):
-            col = hh * CHUNK_TILE
-            for b0 in pl.range(0, CHUNK_TILE, BLOCK_TILE):
-                ident32 = pl.cast(eye[:BLOCK_TILE, :BLOCK_TILE], target_type=pl.FP32)
-                row0 = t0 + b0
-                col0 = col + b0
-                block16 = a_flat[row0 : row0 + BLOCK_TILE, col0 : col0 + BLOCK_TILE]
-                dm16 = pl.mul(block16, m_diag[:BLOCK_TILE, :BLOCK_TILE])
-                dm = pl.cast(dm16, target_type=pl.FP32)
-                nd = pl.matmul(dm, ident32, out_dtype=pl.FP32)
-                xa = pl.matmul_acc(nd, ident32, ident32)
-                xc = pl.add(xa, 0.0)
-                yb = pl.matmul(dm, dm, out_dtype=pl.FP32)
-                yc = pl.add(yb, 0.0)
-                for _ in pl.unroll(ND_IN - 1):
-                    xa = pl.matmul_acc(xa, xc, yc)
-                    xc = pl.add(xa, 0.0)
-                    yb = pl.matmul(yc, yc, out_dtype=pl.FP32)
-                    yc = pl.add(yb, 0.0)
-                xd = pl.matmul_acc(xa, xc, yc)
-                inverse[row0 : row0 + BLOCK_TILE, col0 : col0 + BLOCK_TILE] = xd
-    # Block distances are expanded before SPMD dispatch.
-    for distance in pl.unroll(1, CHUNK_TILE // BLOCK_TILE):
-        for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_lower", optimizations=[pl.cross_core_slot(slot_num=4)]):
+def build_kernel(heads: int = H, *, inline: bool = False):
+    A_WIDTH = heads * CHUNK_TILE
+
+    @(pl.jit.inline if inline else pl.jit)
+    def _gdn_solve_tril(
+        a_in: pl.Tensor[[T_DYN, heads, CHUNK_TILE], pl.FP16],
+        eye: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
+        m_diag: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
+        m_low: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP16],
+        t_out: pl.Out[pl.Tensor[[T_DYN, heads, CHUNK_TILE], pl.FP16]],
+    ):
+        """The token count must be a multiple of CHUNK_TILE; a block walks one whole chunk."""
+        a_in.bind_dynamic(0, T_DYN)
+        t_out.bind_dynamic(0, T_DYN)
+        t_dim = pl.tensor.dim(a_in, 0)
+        a_flat = pl.reshape(a_in, [t_dim, A_WIDTH])
+        t_flat = pl.reshape(t_out, [t_dim, A_WIDTH])
+        # FP32 scratch holds the diagonal inverses and successive lower block distances.
+        inverse = pl.create_tensor([t_dim, A_WIDTH], dtype=pl.FP32)
+        for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_zero"):
             t0 = c0 * CHUNK_TILE
-            for hh in pl.range(H):
+            for hh in pl.range(heads):
                 col = hh * CHUNK_TILE
-                for jj in pl.range(CHUNK_TILE // BLOCK_TILE - distance):
-                    ii = jj + distance
-                    i0 = ii * BLOCK_TILE
-                    j0 = jj * BLOCK_TILE
-                    row0 = t0 + i0
-                    diag_col = col + i0
-                    target_col = col + j0
-                    a_row_half = a_flat[row0 : row0 + BLOCK_TILE, col : col + CHUNK_TILE]
-                    a_row = pl.cast(a_row_half, target_type=pl.FP32)
-                    inv_col = inverse[t0 : t0 + CHUNK_TILE, target_col : target_col + BLOCK_TILE]
-                    # Unwritten lower blocks and block-upper entries are zero.
-                    accum = pl.matmul(a_row, inv_col, out_dtype=pl.FP32)
-                    neg_sum = pl.mul(accum, -1.0)
-                    inv_ii = inverse[row0 : row0 + BLOCK_TILE, diag_col : diag_col + BLOCK_TILE]
-                    inv_ij = pl.matmul(inv_ii, neg_sum, out_dtype=pl.FP32)
-                    inverse[row0 : row0 + BLOCK_TILE, target_col : target_col + BLOCK_TILE] = inv_ij
-    for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_store"):
-        t0 = c0 * CHUNK_TILE
-        for hh in pl.range(H):
-            col = hh * CHUNK_TILE
-            inv32 = inverse[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE]
-            inv16 = pl.cast(inv32, target_type=pl.FP16, mode="rint")
-            t_flat[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE] = inv16
-    return t_out
+                zeros = pl.full([CHUNK_TILE, CHUNK_TILE], dtype=pl.FP32, value=0.0)
+                inverse[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE] = zeros
+        for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_diag", optimizations=[pl.cross_core_slot(slot_num=32)]):
+            t0 = c0 * CHUNK_TILE
+            for hh in pl.range(heads):
+                col = hh * CHUNK_TILE
+                for b0 in pl.range(0, CHUNK_TILE, BLOCK_TILE):
+                    ident32 = pl.cast(eye[:BLOCK_TILE, :BLOCK_TILE], target_type=pl.FP32)
+                    row0 = t0 + b0
+                    col0 = col + b0
+                    block16 = a_flat[row0 : row0 + BLOCK_TILE, col0 : col0 + BLOCK_TILE]
+                    dm16 = pl.mul(block16, m_diag[:BLOCK_TILE, :BLOCK_TILE])
+                    dm = pl.cast(dm16, target_type=pl.FP32)
+                    nd = pl.matmul(dm, ident32, out_dtype=pl.FP32)
+                    xa = pl.matmul_acc(nd, ident32, ident32)
+                    xc = pl.add(xa, 0.0)
+                    yb = pl.matmul(dm, dm, out_dtype=pl.FP32)
+                    yc = pl.add(yb, 0.0)
+                    for _ in pl.unroll(ND_IN - 1):
+                        xa = pl.matmul_acc(xa, xc, yc)
+                        xc = pl.add(xa, 0.0)
+                        yb = pl.matmul(yc, yc, out_dtype=pl.FP32)
+                        yc = pl.add(yb, 0.0)
+                    xd = pl.matmul_acc(xa, xc, yc)
+                    inverse[row0 : row0 + BLOCK_TILE, col0 : col0 + BLOCK_TILE] = xd
+        # Block distances are expanded before SPMD dispatch.
+        for distance in pl.unroll(1, CHUNK_TILE // BLOCK_TILE):
+            for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_lower", optimizations=[pl.cross_core_slot(slot_num=4)]):
+                t0 = c0 * CHUNK_TILE
+                for hh in pl.range(heads):
+                    col = hh * CHUNK_TILE
+                    for jj in pl.range(CHUNK_TILE // BLOCK_TILE - distance):
+                        ii = jj + distance
+                        i0 = ii * BLOCK_TILE
+                        j0 = jj * BLOCK_TILE
+                        row0 = t0 + i0
+                        diag_col = col + i0
+                        target_col = col + j0
+                        a_row_half = a_flat[row0 : row0 + BLOCK_TILE, col : col + CHUNK_TILE]
+                        a_row = pl.cast(a_row_half, target_type=pl.FP32)
+                        inv_col = inverse[t0 : t0 + CHUNK_TILE, target_col : target_col + BLOCK_TILE]
+                        # Unwritten lower blocks and block-upper entries are zero.
+                        accum = pl.matmul(a_row, inv_col, out_dtype=pl.FP32)
+                        neg_sum = pl.mul(accum, -1.0)
+                        inv_ii = inverse[row0 : row0 + BLOCK_TILE, diag_col : diag_col + BLOCK_TILE]
+                        inv_ij = pl.matmul(inv_ii, neg_sum, out_dtype=pl.FP32)
+                        inverse[row0 : row0 + BLOCK_TILE, target_col : target_col + BLOCK_TILE] = inv_ij
+        for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="solve_store"):
+            t0 = c0 * CHUNK_TILE
+            for hh in pl.range(heads):
+                col = hh * CHUNK_TILE
+                inv32 = inverse[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE]
+                inv16 = pl.cast(inv32, target_type=pl.FP16, mode="rint")
+                t_flat[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE] = inv16
+        return t_out
+
+    return _gdn_solve_tril
 
 
-gdn_solve_tril = pl.jit.inline(_gdn_solve_tril)
-gdn_solve_tril_test = pl.jit(_gdn_solve_tril)
+gdn_solve_tril = build_kernel(inline=True)
+gdn_solve_tril_test = build_kernel()
 
 
 def blk_masks(chunk: int = CHUNK_TILE, block: int = BLOCK_TILE):

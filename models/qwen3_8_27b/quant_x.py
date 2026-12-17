@@ -17,8 +17,8 @@ nothing. The decode callers pass their own values.
 """
 import pypto.language as pl
 
-from chunk_cumsum import CHUNK_TILE
-from config import GDN_QUANT, QWEN3_8_27B
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
+from models.qwen3_8_27b.config import GDN_QUANT, QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -43,9 +43,12 @@ STORE_GROUP = 128       # elements per INT8 store group
 DEFAULT_CASES = (128, 1024, TOK_TILE * GROUP + 1, TOK_TILE * (GROUP + 1) - 1)
 
 
-def build_kernel(tok_tile: int = TOK_TILE, ch_tile: int = CH_TILE, group: int = GROUP,
-                 inline: bool = False):
+def build_kernel(tok_tile: int = TOK_TILE, ch_tile: int | None = None, group: int = GROUP,
+                 inline: bool = False, *, hidden: int = C):
     """Quantize token rows with disjoint scale cache lines and a masked tail."""
+    C = hidden
+    if ch_tile is None:
+        ch_tile = min(CH_TILE, hidden // 2)
     if tok_tile <= 0 or tok_tile % TOK_TILE or group <= 0:
         raise ValueError(f"tok_tile must be a positive multiple of {TOK_TILE} and group must be positive")
     if ch_tile <= 0 or C % ch_tile or ch_tile % STORE_GROUP:
@@ -125,7 +128,7 @@ EARLY_RESOLVE = True
 
 
 def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TOK_TILE,
-                        inline: bool = False):
+                        inline: bool = False, *, hidden: int = C):
     """The decode form: the per-token reduction split across the column axis.
 
     Same shape of fix as `act_quant.build_fanned_kernel`, and the same reason. The body above
@@ -150,6 +153,7 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
     capacity-bound from the other side: 2 groups needs 327808 B of the 188416 B vector
     buffer, which leaves 4, 5, 8, 10, 20 and 40.
     """
+    C = hidden
     if m % tok_tile:
         raise ValueError(f"m={m} must be a multiple of tok_tile={tok_tile}")
     if C % col_groups:
@@ -222,7 +226,7 @@ gdn_quant_x_test = build_kernel()
 
 def golden_gdn_quant_x(tensors):
     """`reference.quantize_rows` verbatim: it is already the kernel's arithmetic."""
-    import reference
+    from models.qwen3_8_27b import reference
 
     q, scale = reference.quantize_rows(tensors["x"])
     tensors["x_q"].copy_(q)
@@ -234,7 +238,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, c: int = C, chunk: int = CHUNK_TILE,
     import torch
     from golden import TensorSpec
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     return [
         TensorSpec("x", [t, c], torch.bfloat16,

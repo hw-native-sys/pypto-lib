@@ -17,8 +17,8 @@ The two bf16 narrowings are the model's own cast sequence (`Qwen3_5RMSNormGated`
 """
 import pypto.language as pl
 
-from chunk_cumsum import CHUNK_TILE
-from config import GDN_QUANT, QWEN3_8_27B
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
+from models.qwen3_8_27b.config import GDN_QUANT, QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -217,49 +217,55 @@ def build_fanned_kernel(m: int, inline: bool = False):
     return _gdn_gated_rmsnorm_fanned
 
 
-def _gdn_gated_rmsnorm_bf16(
-    o: pl.Tensor[[T_DYN, H, D], pl.FP16],
-    z: pl.Tensor[[T_DYN, VAL_WIDTH], pl.BF16],
-    norm_w: pl.Tensor[[D], pl.BF16],
-    y: pl.Out[pl.Tensor[[T_DYN, VAL_WIDTH], pl.BF16]],
-):
-    """Any token count. A block walks one whole tile; the last one repeats its last token.
+def build_bf16_kernel(heads: int = H, *, inline: bool = False):
+    VAL_WIDTH = heads * D
 
-    **The block count is a ceiling and the row index is clamped** so a ragged token count is
-    correct: a floor division dropped the final partial tile silently, leaving up to
-    `TOK_TILE - 1` tokens with their outputs untouched and no error, and below `TOK_TILE` it
-    launched no tasks at all. The last tile repeats its last token up to 15 times,
-    which is idempotent -- the body is a pure function of its own row -- and a full tile is
-    untouched, so `pl.pipeline` keeps its compile-time trip count and its overlap.
-    """
-    o.bind_dynamic(0, T_DYN)
-    z.bind_dynamic(0, T_DYN)
-    y.bind_dynamic(0, T_DYN)
-    t_dim = pl.tensor.dim(o, 0)
-    o_flat = pl.reshape(o, [t_dim, VAL_WIDTH])
-    for blk in pl.spmd((t_dim + TOK_TILE - 1) // TOK_TILE, name_hint="gated_rmsnorm_bf16"):
-        t0 = blk * TOK_TILE
-        w_row = pl.cast(pl.reshape(norm_w[:], [1, D]), target_type=pl.FP32)
-        for i in pl.pipeline(TOK_TILE, stage=2):
-            r0 = pl.min(t0 + i, t_dim - 1)
-            of_run = pl.cast(o_flat[r0 : r0 + 1, :], target_type=pl.FP32)
-            of = pl.reshape(of_run, [H, D])
-            inv_rms = pl.rsqrt(pl.add(pl.mul(pl.row_sum(pl.mul(of, of)), 1.0 / D), EPS),
-                               high_precision=True)
-            normed_bf = pl.cast(pl.row_expand_mul(of, inv_rms), target_type=pl.BF16, mode="rint")
-            normed = pl.cast(normed_bf, target_type=pl.FP32)
-            weighted_bf = pl.cast(pl.col_expand_mul(normed, w_row), target_type=pl.BF16, mode="rint")
+    @(pl.jit.inline if inline else pl.jit)
+    def _gdn_gated_rmsnorm_bf16(
+        o: pl.Tensor[[T_DYN, heads, D], pl.FP16],
+        z: pl.Tensor[[T_DYN, VAL_WIDTH], pl.BF16],
+        norm_w: pl.Tensor[[D], pl.BF16],
+        y: pl.Out[pl.Tensor[[T_DYN, VAL_WIDTH], pl.BF16]],
+    ):
+        """Any token count. A block walks one whole tile; the last one repeats its last token.
 
-            zf_run = pl.cast(z[r0 : r0 + 1, :], target_type=pl.FP32)
-            zf = pl.reshape(zf_run, [H, D])
-            gate = pl.div(zf, pl.add(pl.exp(pl.neg(zf)), 1.0))
-            y_bf = pl.cast(pl.mul(pl.cast(weighted_bf, target_type=pl.FP32), gate),
-                           target_type=pl.BF16, mode="rint")
-            y[r0 : r0 + 1, :] = pl.reshape(y_bf, [1, VAL_WIDTH])
-    return y
+        **The block count is a ceiling and the row index is clamped** so a ragged token count is
+        correct: a floor division dropped the final partial tile silently, leaving up to
+        `TOK_TILE - 1` tokens with their outputs untouched and no error, and below `TOK_TILE` it
+        launched no tasks at all. The last tile repeats its last token up to 15 times,
+        which is idempotent -- the body is a pure function of its own row -- and a full tile is
+        untouched, so `pl.pipeline` keeps its compile-time trip count and its overlap.
+        """
+        o.bind_dynamic(0, T_DYN)
+        z.bind_dynamic(0, T_DYN)
+        y.bind_dynamic(0, T_DYN)
+        t_dim = pl.tensor.dim(o, 0)
+        o_flat = pl.reshape(o, [t_dim, VAL_WIDTH])
+        for blk in pl.spmd((t_dim + TOK_TILE - 1) // TOK_TILE, name_hint="gated_rmsnorm_bf16"):
+            t0 = blk * TOK_TILE
+            w_row = pl.cast(pl.reshape(norm_w[:], [1, D]), target_type=pl.FP32)
+            for i in pl.pipeline(TOK_TILE, stage=2):
+                r0 = pl.min(t0 + i, t_dim - 1)
+                of_run = pl.cast(o_flat[r0 : r0 + 1, :], target_type=pl.FP32)
+                of = pl.reshape(of_run, [heads, D])
+                inv_rms = pl.rsqrt(pl.add(pl.mul(pl.row_sum(pl.mul(of, of)), 1.0 / D), EPS),
+                                   high_precision=True)
+                normed_bf = pl.cast(pl.row_expand_mul(of, inv_rms), target_type=pl.BF16, mode="rint")
+                normed = pl.cast(normed_bf, target_type=pl.FP32)
+                weighted_bf = pl.cast(pl.col_expand_mul(normed, w_row), target_type=pl.BF16, mode="rint")
+
+                zf_run = pl.cast(z[r0 : r0 + 1, :], target_type=pl.FP32)
+                zf = pl.reshape(zf_run, [heads, D])
+                gate = pl.div(zf, pl.add(pl.exp(pl.neg(zf)), 1.0))
+                y_bf = pl.cast(pl.mul(pl.cast(weighted_bf, target_type=pl.FP32), gate),
+                               target_type=pl.BF16, mode="rint")
+                y[r0 : r0 + 1, :] = pl.reshape(y_bf, [1, VAL_WIDTH])
+        return y
+
+    return _gdn_gated_rmsnorm_bf16
 
 
-def build_fanned_bf16_kernel(m: int, inline: bool = False):
+def build_fanned_bf16_kernel(m: int, inline: bool = False, *, heads: int = H):
     """The decode form of the bf16-output variant: one task per token, and nothing else.
 
     `build_fanned_kernel` needs a scratch and a second `pl.spmd` group only because of its
@@ -268,6 +274,9 @@ def build_fanned_bf16_kernel(m: int, inline: bool = False):
 
     Bit-identical to the body above: the same operations on the same token in the same order.
     """
+    H = heads
+    VAL_WIDTH = H * D
+
     @(pl.jit.inline if inline else pl.jit)
     def _gdn_gated_rmsnorm_bf16_fanned(
         o: pl.Tensor[[m, H, D], pl.FP16],
@@ -304,8 +313,8 @@ def build_fanned_bf16_kernel(m: int, inline: bool = False):
     return _gdn_gated_rmsnorm_bf16_fanned
 
 
-gdn_gated_rmsnorm_bf16 = pl.jit.inline(_gdn_gated_rmsnorm_bf16)
-gdn_gated_rmsnorm_bf16_test = pl.jit(_gdn_gated_rmsnorm_bf16)
+gdn_gated_rmsnorm_bf16 = build_bf16_kernel(inline=True)
+gdn_gated_rmsnorm_bf16_test = build_bf16_kernel()
 
 
 def golden_y(o, z, norm_w, eps: float = EPS):
@@ -365,7 +374,7 @@ def _draw(key: str, t: int, chunk: int, weights: str | None):
     production nothing hands it a ragged count either -- packed prefill aligns each row to
     a multiple of 256.
     """
-    import reference
+    from models.qwen3_8_27b import reference
 
     t_pad = -(-t // chunk) * chunk
     src = reference.block_inputs(key, t_pad, QWEN3_8_27B, chunk, weights=weights)
@@ -378,7 +387,7 @@ def _norm_weight(weights: str | None):
     """`norm.weight` of the weight set the inputs were drawn from."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     if weights is None:
         return reference.make_block_weights(QWEN3_8_27B)["norm.weight"]
@@ -411,7 +420,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, h: int = H, d: int = D, chunk: int = 
 
 
 def _reference_y(inputs):
-    import reference
+    from models.qwen3_8_27b import reference
 
     o = inputs["o"]
     z = inputs["z"].reshape(o.shape)
@@ -437,7 +446,7 @@ def compare_y_q():
 
     from golden import ratio_allclose
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     golden_gate = ratio_allclose(atol=1, rtol=0, max_error_ratio=0.005)
     ref_gate = ratio_allclose(atol=1, rtol=0, max_error_ratio=1e-4)

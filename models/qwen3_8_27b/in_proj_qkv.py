@@ -15,9 +15,9 @@ shape, the tiles, and where the weight and the references come from. The
 output is the short convolution's input, so it leaves as bf16 rather than
 staying quantized.
 """
-import a8w8_linear
+from models.qwen3_8_27b import a8w8_linear
 
-from config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_8_27B
 
 # model config
 K = QWEN3_8_27B.hidden_size                 # contraction: the block's input width
@@ -51,7 +51,7 @@ def build_kernel(t: int = BENCH_SEQ, k: int = K, n: int = N, inline: bool = Fals
 
 def build_tensor_specs(t: int = BENCH_SEQ, k: int = K, n: int = N, weights: str | None = None,
                        **_):
-    from weights import quantized_weight
+    from models.qwen3_8_27b.weights import quantized_weight
 
     act = a8w8_linear.hidden_activation(QWEN3_8_27B, t, weights)
     w_q, w_scale = quantized_weight(QWEN3_8_27B, MODULE, weights)

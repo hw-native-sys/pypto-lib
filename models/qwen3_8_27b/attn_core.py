@@ -32,7 +32,7 @@ starts are multiples of `KV_TILE`; an all-zero table is one sequence.
 
 import pypto.language as pl
 
-from config import KV_PAGE_SIZE, QWEN3_8_27B
+from models.qwen3_8_27b.config import KV_PAGE_SIZE, QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -164,180 +164,189 @@ def row_owner_table(t: int, rows: int = 1):
     ])
 
 
-def _qwen3_attn_core(
-    q: pl.Tensor[[T_DYN, Q_WIDTH], pl.BF16],
-    k: pl.Tensor[[K_DYN, KV_WIDTH], pl.BF16],
-    v: pl.Tensor[[K_DYN, KV_WIDTH], pl.BF16],
-    mask_bias: pl.Tensor[[ROW_TILE, BIAS_WIDTH], pl.FP32],
-    row_base: pl.Tensor[[T_DYN], pl.INT32],
-    row_owner: pl.Tensor[[T_DYN], pl.INT32],
-    page_bases: pl.Tensor[[ROW_DYN], pl.INT32],
-    out: pl.Out[pl.Tensor[[T_DYN, Q_WIDTH], pl.BF16]],
-):
-    """Every row and the cached prefix must be KV_TILE aligned; a step walks one whole tile."""
-    q.bind_dynamic(0, T_DYN)
-    k.bind_dynamic(0, K_DYN)
-    v.bind_dynamic(0, K_DYN)
-    row_base.bind_dynamic(0, T_DYN)
-    row_owner.bind_dynamic(0, T_DYN)
-    page_bases.bind_dynamic(0, ROW_DYN)
-    out.bind_dynamic(0, T_DYN)
-    t_dim = pl.tensor.dim(q, 0)
-    key_stride = pl.tensor.dim(k, 0) // pl.tensor.dim(page_bases, 0)
-    # GM mailboxes: one disjoint slot ring per query head, so no two cores
-    # and no two steps in flight share rows. A slot holds the pair's rows.
-    score_mb = pl.create_tensor([MAILBOX_ROWS, KV_TILE], dtype=pl.FP32)
-    prob_mb = pl.create_tensor([MAILBOX_ROWS, KV_TILE], dtype=pl.BF16)
-    pv_mb = pl.create_tensor([MAILBOX_ROWS, D], dtype=pl.FP32)
-    ffts = pl.create_tensor([256], dtype=pl.INT64)
+def build_kernel(heads: int = HQ, kv_heads: int = HKV, *, inline: bool = False):
+    GROUP = heads // kv_heads
+    Q_WIDTH = heads * D
+    KV_WIDTH = kv_heads * D
+    MAILBOX_ROWS = heads * SLOTS * PAIR_ROWS
 
-    for hh in pl.spmd(HQ, name_hint="attn_core"):
-        pl.system.set_ffts(ffts)
-        qd0 = hh * D
-        kd0 = (hh // GROUP) * D
-        head_row = hh * SLOTS * PAIR_ROWS
+    @(pl.jit.inline if inline else pl.jit)(auto_scope=False)
+    def _qwen3_attn_core(
+        q: pl.Tensor[[T_DYN, Q_WIDTH], pl.BF16],
+        k: pl.Tensor[[K_DYN, KV_WIDTH], pl.BF16],
+        v: pl.Tensor[[K_DYN, KV_WIDTH], pl.BF16],
+        mask_bias: pl.Tensor[[ROW_TILE, BIAS_WIDTH], pl.FP32],
+        row_base: pl.Tensor[[T_DYN], pl.INT32],
+        row_owner: pl.Tensor[[T_DYN], pl.INT32],
+        page_bases: pl.Tensor[[ROW_DYN], pl.INT32],
+        out: pl.Out[pl.Tensor[[T_DYN, Q_WIDTH], pl.BF16]],
+    ):
+        """Every row and the cached prefix must be KV_TILE aligned; a step walks one whole tile."""
+        q.bind_dynamic(0, T_DYN)
+        k.bind_dynamic(0, K_DYN)
+        v.bind_dynamic(0, K_DYN)
+        row_base.bind_dynamic(0, T_DYN)
+        row_owner.bind_dynamic(0, T_DYN)
+        page_bases.bind_dynamic(0, ROW_DYN)
+        out.bind_dynamic(0, T_DYN)
+        t_dim = pl.tensor.dim(q, 0)
+        key_stride = pl.tensor.dim(k, 0) // pl.tensor.dim(page_bases, 0)
+        # GM mailboxes: one disjoint slot ring per query head, so no two cores
+        # and no two steps in flight share rows. A slot holds the pair's rows.
+        score_mb = pl.create_tensor([MAILBOX_ROWS, KV_TILE], dtype=pl.FP32)
+        prob_mb = pl.create_tensor([MAILBOX_ROWS, KV_TILE], dtype=pl.BF16)
+        pv_mb = pl.create_tensor([MAILBOX_ROWS, D], dtype=pl.FP32)
+        ffts = pl.create_tensor([256], dtype=pl.INT64)
 
-        for qp in pl.range(t_dim // PAIR_ROWS):
-            r0 = qp * PAIR_ROWS
-            r1 = r0 + ROW_TILE
-            # This pair's row starts at `base`, and the keys before it belong to
-            # another sequence. Row starts are multiples of KV_TILE, so `r0 - base`
-            # stays on the pair grid and the mask is read at the same columns.
-            base = pl.cast(pl.read(row_base, [r0]), pl.INDEX)
-            owner = pl.cast(pl.read(row_owner, [r0]), pl.INDEX)
-            prefix = pl.cast(pl.read(page_bases, [owner]), pl.INDEX) * KV_PAGE_SIZE
-            key_base = owner * key_stride
-            # The diagonal tile is the last step, and the only masked one. Both
-            # blocks of the pair share it, RATIO being a multiple of PAIR.
-            position = prefix + r0 - base
-            n_below = position // KV_TILE
-            n_kv = n_below + 1
-            c_diag = n_below * KV_TILE
-            bias_c0 = KV_TILE - ROW_TILE - (position - c_diag)
-            bias_c1 = bias_c0 - ROW_TILE
+        for hh in pl.spmd(heads, name_hint="attn_core"):
+            pl.system.set_ffts(ffts)
+            qd0 = hh * D
+            kd0 = (hh // GROUP) * D
+            head_row = hh * SLOTS * PAIR_ROWS
 
-            # ---- cube: QK for step `tick`, PV for step `tick - PRE_LAUNCH`
-            q_pair = pl.load(q, [r0, qd0], [PAIR_ROWS, D], target_memory=pl.MemorySpace.Mat)
-            for tick in pl.range(n_kv + PRE_LAUNCH):
-                if tick < n_kv:
-                    qk_row = head_row + (tick % SLOTS) * PAIR_ROWS
-                    k_tile = pl.load(k, [key_base + tick * KV_TILE, kd0], [KV_TILE, D],
-                                     target_memory=pl.MemorySpace.Mat)
-                    scores = pl.matmul(q_pair, pl.tile.transpose_view(k_tile), out_dtype=pl.FP32)
-                    pl.store(scores, [qk_row, 0], score_mb)
-                    pl.system.sync_set(SCORE_READY, pipe=pl.PipeType.FIX, ffts_mode=2,
-                                       core_type=pl.KernelType.AIC)
-                if tick >= PRE_LAUNCH:
-                    step = tick - PRE_LAUNCH
-                    pv_row = head_row + (step % SLOTS) * PAIR_ROWS
-                    # V does not depend on the softmax, so its load overlaps it.
-                    v_tile = pl.load(v, [key_base + step * KV_TILE, kd0], [KV_TILE, D],
-                                     target_memory=pl.MemorySpace.Mat)
-                    pl.system.sync_wait(PROB_READY, pipe=pl.PipeType.MTE2,
-                                        core_type=pl.KernelType.AIC)
-                    p_pair = pl.load(prob_mb, [pv_row, 0], [PAIR_ROWS, KV_TILE],
-                                     target_memory=pl.MemorySpace.Mat)
-                    pv = pl.matmul(p_pair, v_tile, out_dtype=pl.FP32)
-                    pl.store(pv, [pv_row, 0], pv_mb)
-                    pl.system.sync_set(PV_READY, pipe=pl.PipeType.FIX, ffts_mode=2,
-                                       core_type=pl.KernelType.AIC)
+            for qp in pl.range(t_dim // PAIR_ROWS):
+                r0 = qp * PAIR_ROWS
+                r1 = r0 + ROW_TILE
+                # This pair's row starts at `base`, and the keys before it belong to
+                # another sequence. Row starts are multiples of KV_TILE, so `r0 - base`
+                # stays on the pair grid and the mask is read at the same columns.
+                base = pl.cast(pl.read(row_base, [r0]), pl.INDEX)
+                owner = pl.cast(pl.read(row_owner, [r0]), pl.INDEX)
+                prefix = pl.cast(pl.read(page_bases, [owner]), pl.INDEX) * KV_PAGE_SIZE
+                key_base = owner * key_stride
+                # The diagonal tile is the last step, and the only masked one. Both
+                # blocks of the pair share it, RATIO being a multiple of PAIR.
+                position = prefix + r0 - base
+                n_below = position // KV_TILE
+                n_kv = n_below + 1
+                c_diag = n_below * KV_TILE
+                bias_c0 = KV_TILE - ROW_TILE - (position - c_diag)
+                bias_c1 = bias_c0 - ROW_TILE
 
-            # ---- vector: softmax for step `tick`, output update for `tick - PRE_LAUNCH`
-            for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
-                pl.system.set_ffts(ffts)
-                lane_row = lane * LANE_ROWS
-                red_tmp = pl.create_tile([LANE_ROWS, KV_TILE], dtype=pl.FP32,
-                                         target_memory=pl.MemorySpace.Vec)
-                zero_scores = pl.tile.full([LANE_ROWS, KV_TILE], dtype=pl.FP32, value=0.0)
-                zrow = pl.row_max(zero_scores, red_tmp)
-                # Each loop-carried tile needs its own initial tile: two seeded
-                # from one share a buffer, and an iteration cannot preserve both.
-                m_seed = pl.tile.adds(zrow, M_SEED)
-                l_seed = pl.tile.move(zrow, target_memory=pl.MemorySpace.Vec)
-                o_seed = pl.tile.full([LANE_ROWS, D], dtype=pl.FP32, value=0.0)
-                # Two-entry rescale queue: step i's rescale is consumed
-                # PRE_LAUNCH steps later, so it is held for that long.
-                pend0_seed = pl.tile.adds(zrow, 1.0)
-                pend1_seed = pl.tile.adds(zrow, 1.0)
-                m_seed_b = pl.tile.adds(zrow, M_SEED)
-                l_seed_b = pl.tile.move(zrow, target_memory=pl.MemorySpace.Vec)
-                o_seed_b = pl.tile.full([LANE_ROWS, D], dtype=pl.FP32, value=0.0)
-                pend0_seed_b = pl.tile.adds(zrow, 1.0)
-                pend1_seed_b = pl.tile.adds(zrow, 1.0)
-
-                for tick, (m_a, l_a, o_a, p0_a, p1_a,
-                           m_b, l_b, o_b, p0_b, p1_b) in pl.range(
-                        n_kv + PRE_LAUNCH,
-                        init_values=(m_seed, l_seed, o_seed, pend0_seed, pend1_seed,
-                                     m_seed_b, l_seed_b, o_seed_b, pend0_seed_b, pend1_seed_b)):
+                # ---- cube: QK for step `tick`, PV for step `tick - PRE_LAUNCH`
+                q_pair = pl.load(q, [r0, qd0], [PAIR_ROWS, D], target_memory=pl.MemorySpace.Mat)
+                for tick in pl.range(n_kv + PRE_LAUNCH):
                     if tick < n_kv:
-                        sm_row = head_row + (tick % SLOTS) * PAIR_ROWS + lane_row
-                        sb_row = sm_row + ROW_TILE
-                        pl.system.sync_wait(SCORE_READY, pipe=pl.PipeType.MTE2,
-                                            core_type=pl.KernelType.AIV)
-                        sc_a = pl.load(score_mb, [sm_row, 0], [LANE_ROWS, KV_TILE],
-                                       target_memory=pl.MemorySpace.Vec)
-                        if tick == n_kv - 1:
-                            bias_a = pl.load(mask_bias, [lane_row, bias_c0], [LANE_ROWS, KV_TILE],
-                                             target_memory=pl.MemorySpace.Vec)
-                            sc_a = pl.add(sc_a, bias_a)
-                        mc_a = pl.row_max(sc_a, red_tmp)
-                        mn_a = pl.maximum(m_a, mc_a)
-                        rs_a = pl.exp(pl.sub(m_a, mn_a))
-                        pr_a = pl.exp(pl.row_expand_sub(sc_a, mn_a))
-                        ln_a = pl.add(pl.mul(l_a, rs_a), pl.row_sum(pr_a, red_tmp))
-                        pl.store(pl.cast(pr_a, target_type=pl.BF16, mode="rint"), [sm_row, 0], prob_mb)
-                        sc_b = pl.load(score_mb, [sb_row, 0], [LANE_ROWS, KV_TILE],
-                                       target_memory=pl.MemorySpace.Vec)
-                        if tick == n_kv - 1:
-                            bias_b = pl.load(mask_bias, [lane_row, bias_c1], [LANE_ROWS, KV_TILE],
-                                             target_memory=pl.MemorySpace.Vec)
-                            sc_b = pl.add(sc_b, bias_b)
-                        mc_b = pl.row_max(sc_b, red_tmp)
-                        mn_b = pl.maximum(m_b, mc_b)
-                        rs_b = pl.exp(pl.sub(m_b, mn_b))
-                        pr_b = pl.exp(pl.row_expand_sub(sc_b, mn_b))
-                        ln_b = pl.add(pl.mul(l_b, rs_b), pl.row_sum(pr_b, red_tmp))
-                        pl.store(pl.cast(pr_b, target_type=pl.BF16, mode="rint"), [sb_row, 0], prob_mb)
-                        # one event for the pair: both blocks' probabilities are down
-                        pl.system.sync_set(PROB_READY, pipe=pl.PipeType.MTE3, ffts_mode=2,
-                                           core_type=pl.KernelType.AIV)
-                        mt_a, lt_a, rt_a, mt_b, lt_b, rt_b = pl.yield_(mn_a, ln_a, rs_a, mn_b, ln_b, rs_b)
-                    else:
-                        mt_a, lt_a, rt_a, mt_b, lt_b, rt_b = pl.yield_(m_a, l_a, p1_a, m_b, l_b, p1_b)
-
+                        qk_row = head_row + (tick % SLOTS) * PAIR_ROWS
+                        k_tile = pl.load(k, [key_base + tick * KV_TILE, kd0], [KV_TILE, D],
+                                         target_memory=pl.MemorySpace.Mat)
+                        scores = pl.matmul(q_pair, pl.tile.transpose_view(k_tile), out_dtype=pl.FP32)
+                        pl.store(scores, [qk_row, 0], score_mb)
+                        pl.system.sync_set(SCORE_READY, pipe=pl.PipeType.FIX, ffts_mode=2,
+                                           core_type=pl.KernelType.AIC)
                     if tick >= PRE_LAUNCH:
                         step = tick - PRE_LAUNCH
-                        up_row = head_row + (step % SLOTS) * PAIR_ROWS + lane_row
-                        pl.system.sync_wait(PV_READY, pipe=pl.PipeType.MTE2,
-                                            core_type=pl.KernelType.AIV)
-                        part_a = pl.load(pv_mb, [up_row, 0], [LANE_ROWS, D],
-                                         target_memory=pl.MemorySpace.Vec)
-                        up_a = pl.add(pl.row_expand_mul(o_a, p0_a), part_a)
-                        part_b = pl.load(pv_mb, [up_row + ROW_TILE, 0], [LANE_ROWS, D],
-                                         target_memory=pl.MemorySpace.Vec)
-                        up_b = pl.add(pl.row_expand_mul(o_b, p0_b), part_b)
-                        ot_a, ot_b = pl.yield_(up_a, up_b)
-                    else:
-                        ot_a, ot_b = pl.yield_(o_a, o_b)
+                        pv_row = head_row + (step % SLOTS) * PAIR_ROWS
+                        # V does not depend on the softmax, so its load overlaps it.
+                        v_tile = pl.load(v, [key_base + step * KV_TILE, kd0], [KV_TILE, D],
+                                         target_memory=pl.MemorySpace.Mat)
+                        pl.system.sync_wait(PROB_READY, pipe=pl.PipeType.MTE2,
+                                            core_type=pl.KernelType.AIC)
+                        p_pair = pl.load(prob_mb, [pv_row, 0], [PAIR_ROWS, KV_TILE],
+                                         target_memory=pl.MemorySpace.Mat)
+                        pv = pl.matmul(p_pair, v_tile, out_dtype=pl.FP32)
+                        pl.store(pv, [pv_row, 0], pv_mb)
+                        pl.system.sync_set(PV_READY, pipe=pl.PipeType.FIX, ffts_mode=2,
+                                           core_type=pl.KernelType.AIC)
 
-                    p0n_a = pl.tile.move(p1_a, target_memory=pl.MemorySpace.Vec)
-                    p1n_a = pl.tile.move(rt_a, target_memory=pl.MemorySpace.Vec)
-                    p0n_b = pl.tile.move(p1_b, target_memory=pl.MemorySpace.Vec)
-                    p1n_b = pl.tile.move(rt_b, target_memory=pl.MemorySpace.Vec)
-                    (me_a, le_a, oe_a, q0_a, q1_a,
-                     me_b, le_b, oe_b, q0_b, q1_b) = pl.yield_(mt_a, lt_a, ot_a, p0n_a, p1n_a,
-                                                               mt_b, lt_b, ot_b, p0n_b, p1n_b)
+                # ---- vector: softmax for step `tick`, output update for `tick - PRE_LAUNCH`
+                for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                    pl.system.set_ffts(ffts)
+                    lane_row = lane * LANE_ROWS
+                    red_tmp = pl.create_tile([LANE_ROWS, KV_TILE], dtype=pl.FP32,
+                                             target_memory=pl.MemorySpace.Vec)
+                    zero_scores = pl.tile.full([LANE_ROWS, KV_TILE], dtype=pl.FP32, value=0.0)
+                    zrow = pl.row_max(zero_scores, red_tmp)
+                    # Each loop-carried tile needs its own initial tile: two seeded
+                    # from one share a buffer, and an iteration cannot preserve both.
+                    m_seed = pl.tile.adds(zrow, M_SEED)
+                    l_seed = pl.tile.move(zrow, target_memory=pl.MemorySpace.Vec)
+                    o_seed = pl.tile.full([LANE_ROWS, D], dtype=pl.FP32, value=0.0)
+                    # Two-entry rescale queue: step i's rescale is consumed
+                    # PRE_LAUNCH steps later, so it is held for that long.
+                    pend0_seed = pl.tile.adds(zrow, 1.0)
+                    pend1_seed = pl.tile.adds(zrow, 1.0)
+                    m_seed_b = pl.tile.adds(zrow, M_SEED)
+                    l_seed_b = pl.tile.move(zrow, target_memory=pl.MemorySpace.Vec)
+                    o_seed_b = pl.tile.full([LANE_ROWS, D], dtype=pl.FP32, value=0.0)
+                    pend0_seed_b = pl.tile.adds(zrow, 1.0)
+                    pend1_seed_b = pl.tile.adds(zrow, 1.0)
 
-                ctx_a = pl.row_expand_mul(oe_a, pl.recip(le_a, high_precision=True))
-                pl.store(pl.cast(ctx_a, target_type=pl.BF16, mode="rint"), [r0 + lane_row, qd0], out)
-                ctx_b = pl.row_expand_mul(oe_b, pl.recip(le_b, high_precision=True))
-                pl.store(pl.cast(ctx_b, target_type=pl.BF16, mode="rint"), [r1 + lane_row, qd0], out)
-    return out
+                    for tick, (m_a, l_a, o_a, p0_a, p1_a,
+                               m_b, l_b, o_b, p0_b, p1_b) in pl.range(
+                            n_kv + PRE_LAUNCH,
+                            init_values=(m_seed, l_seed, o_seed, pend0_seed, pend1_seed,
+                                         m_seed_b, l_seed_b, o_seed_b, pend0_seed_b, pend1_seed_b)):
+                        if tick < n_kv:
+                            sm_row = head_row + (tick % SLOTS) * PAIR_ROWS + lane_row
+                            sb_row = sm_row + ROW_TILE
+                            pl.system.sync_wait(SCORE_READY, pipe=pl.PipeType.MTE2,
+                                                core_type=pl.KernelType.AIV)
+                            sc_a = pl.load(score_mb, [sm_row, 0], [LANE_ROWS, KV_TILE],
+                                           target_memory=pl.MemorySpace.Vec)
+                            if tick == n_kv - 1:
+                                bias_a = pl.load(mask_bias, [lane_row, bias_c0], [LANE_ROWS, KV_TILE],
+                                                 target_memory=pl.MemorySpace.Vec)
+                                sc_a = pl.add(sc_a, bias_a)
+                            mc_a = pl.row_max(sc_a, red_tmp)
+                            mn_a = pl.maximum(m_a, mc_a)
+                            rs_a = pl.exp(pl.sub(m_a, mn_a))
+                            pr_a = pl.exp(pl.row_expand_sub(sc_a, mn_a))
+                            ln_a = pl.add(pl.mul(l_a, rs_a), pl.row_sum(pr_a, red_tmp))
+                            pl.store(pl.cast(pr_a, target_type=pl.BF16, mode="rint"), [sm_row, 0], prob_mb)
+                            sc_b = pl.load(score_mb, [sb_row, 0], [LANE_ROWS, KV_TILE],
+                                           target_memory=pl.MemorySpace.Vec)
+                            if tick == n_kv - 1:
+                                bias_b = pl.load(mask_bias, [lane_row, bias_c1], [LANE_ROWS, KV_TILE],
+                                                 target_memory=pl.MemorySpace.Vec)
+                                sc_b = pl.add(sc_b, bias_b)
+                            mc_b = pl.row_max(sc_b, red_tmp)
+                            mn_b = pl.maximum(m_b, mc_b)
+                            rs_b = pl.exp(pl.sub(m_b, mn_b))
+                            pr_b = pl.exp(pl.row_expand_sub(sc_b, mn_b))
+                            ln_b = pl.add(pl.mul(l_b, rs_b), pl.row_sum(pr_b, red_tmp))
+                            pl.store(pl.cast(pr_b, target_type=pl.BF16, mode="rint"), [sb_row, 0], prob_mb)
+                            # one event for the pair: both blocks' probabilities are down
+                            pl.system.sync_set(PROB_READY, pipe=pl.PipeType.MTE3, ffts_mode=2,
+                                               core_type=pl.KernelType.AIV)
+                            mt_a, lt_a, rt_a, mt_b, lt_b, rt_b = pl.yield_(mn_a, ln_a, rs_a, mn_b, ln_b, rs_b)
+                        else:
+                            mt_a, lt_a, rt_a, mt_b, lt_b, rt_b = pl.yield_(m_a, l_a, p1_a, m_b, l_b, p1_b)
+
+                        if tick >= PRE_LAUNCH:
+                            step = tick - PRE_LAUNCH
+                            up_row = head_row + (step % SLOTS) * PAIR_ROWS + lane_row
+                            pl.system.sync_wait(PV_READY, pipe=pl.PipeType.MTE2,
+                                                core_type=pl.KernelType.AIV)
+                            part_a = pl.load(pv_mb, [up_row, 0], [LANE_ROWS, D],
+                                             target_memory=pl.MemorySpace.Vec)
+                            up_a = pl.add(pl.row_expand_mul(o_a, p0_a), part_a)
+                            part_b = pl.load(pv_mb, [up_row + ROW_TILE, 0], [LANE_ROWS, D],
+                                             target_memory=pl.MemorySpace.Vec)
+                            up_b = pl.add(pl.row_expand_mul(o_b, p0_b), part_b)
+                            ot_a, ot_b = pl.yield_(up_a, up_b)
+                        else:
+                            ot_a, ot_b = pl.yield_(o_a, o_b)
+
+                        p0n_a = pl.tile.move(p1_a, target_memory=pl.MemorySpace.Vec)
+                        p1n_a = pl.tile.move(rt_a, target_memory=pl.MemorySpace.Vec)
+                        p0n_b = pl.tile.move(p1_b, target_memory=pl.MemorySpace.Vec)
+                        p1n_b = pl.tile.move(rt_b, target_memory=pl.MemorySpace.Vec)
+                        (me_a, le_a, oe_a, q0_a, q1_a,
+                         me_b, le_b, oe_b, q0_b, q1_b) = pl.yield_(mt_a, lt_a, ot_a, p0n_a, p1n_a,
+                                                                   mt_b, lt_b, ot_b, p0n_b, p1n_b)
+
+                    ctx_a = pl.row_expand_mul(oe_a, pl.recip(le_a, high_precision=True))
+                    pl.store(pl.cast(ctx_a, target_type=pl.BF16, mode="rint"), [r0 + lane_row, qd0], out)
+                    ctx_b = pl.row_expand_mul(oe_b, pl.recip(le_b, high_precision=True))
+                    pl.store(pl.cast(ctx_b, target_type=pl.BF16, mode="rint"), [r1 + lane_row, qd0], out)
+        return out
+
+    return _qwen3_attn_core
 
 
-qwen3_attn_core = pl.jit.inline(auto_scope=False)(_qwen3_attn_core)
-qwen3_attn_core_test = pl.jit(auto_scope=False)(_qwen3_attn_core)
+qwen3_attn_core = build_kernel(inline=True)
+qwen3_attn_core_test = build_kernel()
 
 
 
@@ -408,7 +417,7 @@ def compare_out(actual, expected, **_kwargs):
 def golden_qwen3_attn_core(tensors):
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     q, k, v = tensors["q"], tensors["k"], tensors["v"]
     hkv = k.shape[1] // D

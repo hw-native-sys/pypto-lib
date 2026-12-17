@@ -11,9 +11,9 @@ g_sum[t, h] = sum over i <= t within the chunk of g[i, h]."""
 import pypto.language as pl
 import torch
 
-from config import QWEN3_8_27B
-from delta_rule_reference import cumsum_ref
-from reference import make_inputs, to_hT
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.delta_rule_reference import cumsum_ref
+from models.qwen3_8_27b.reference import make_inputs, to_hT
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -35,28 +35,36 @@ DEFAULT_CASES = (512, 1024)
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 
-def _gdn_chunk_cumsum(
-    g: pl.Tensor[[T_DYN, H], pl.FP32],
-    tril: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
-    g_sum: pl.Out[pl.Tensor[[H, T_DYN], pl.FP32]],
-):
-    """The token count must be a multiple of DISPATCH_TOKENS; `pl.unroll` needs a static group."""
-    g.bind_dynamic(0, T_DYN)
-    g_sum.bind_dynamic(1, T_DYN)
-    t_dim = pl.tensor.dim(g, 0)
-    for c0 in pl.spmd(t_dim // DISPATCH_TOKENS, name_hint="chunk_cumsum"):
-        t0 = c0 * DISPATCH_TOKENS
-        tl = tril[:, :]                        # constant, held for the whole scope
-        for c in pl.unroll(GROUP_TILE):
-            s0 = t0 + c * CHUNK_TILE
-            # [H, CHUNK_TILE] = (tril @ g_chunk)^T; the cube absorbs both transposes
-            g_chunk = pl.matmul(g[s0 : s0 + CHUNK_TILE, :], tl, a_trans=True, b_trans=True)
-            g_sum[:, s0 : s0 + CHUNK_TILE] = g_chunk
-    return g_sum
+def build_kernel(heads: int = H, *, inline: bool = False):
+    @(pl.jit.inline if inline else pl.jit)
+    def _gdn_chunk_cumsum(
+        g: pl.Tensor[[T_DYN, heads], pl.FP32],
+        tril: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
+        g_sum: pl.Out[pl.Tensor[[heads, T_DYN], pl.FP32]],
+    ):
+        """The token count must be a multiple of DISPATCH_TOKENS; `pl.unroll` needs a static group."""
+        g.bind_dynamic(0, T_DYN)
+        g_sum.bind_dynamic(1, T_DYN)
+        t_dim = pl.tensor.dim(g, 0)
+        groups = t_dim // DISPATCH_TOKENS
+        blocks = pl.min(groups, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
+        for blk in pl.spmd(blocks, name_hint="chunk_cumsum"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            tl = tril[:, :]                        # constant, held for the whole scope
+            for group in pl.range(blk, groups, workers):
+                t0 = group * DISPATCH_TOKENS
+                for c in pl.unroll(GROUP_TILE):
+                    s0 = t0 + c * CHUNK_TILE
+                    # [heads, CHUNK_TILE] = (tril @ g_chunk)^T; the cube absorbs both transposes
+                    g_chunk = pl.matmul(g[s0 : s0 + CHUNK_TILE, :], tl, a_trans=True, b_trans=True)
+                    g_sum[:, s0 : s0 + CHUNK_TILE] = g_chunk
+        return g_sum
+
+    return _gdn_chunk_cumsum
 
 
-gdn_chunk_cumsum = pl.jit.inline(_gdn_chunk_cumsum)
-gdn_chunk_cumsum_test = pl.jit(_gdn_chunk_cumsum)
+gdn_chunk_cumsum = build_kernel(inline=True)
+gdn_chunk_cumsum_test = build_kernel()
 
 
 _INPUTS: dict = {}

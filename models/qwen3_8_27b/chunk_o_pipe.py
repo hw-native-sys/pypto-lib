@@ -18,18 +18,19 @@ mailboxes and three events:
 
     AIC  Q@S, Q@K^T  --qs,qk-->  AIV gate  --gated-->  AIC gated@V  --intra-->  AIV out
 
-One chunk per block; the pipeline runs over the 48 independent value heads, the
-cube `PRE_LAUNCH` heads ahead of the vector. `inter` is rebuilt at the consume
-step from the `qs` mailbox slot, which the ring holds until then.
+Each worker strides over chunks. Within each chunk the pipeline runs over the
+value heads, with the cube `PRE_LAUNCH` heads ahead of the vector. The vector
+rebuilds `inter` from the `qs` mailbox slot at the consume step.
 """
 import pypto.language as pl
 import torch
 
-from chunk_cumsum import CHUNK_TILE
-from config import QWEN3_8_27B
-from delta_rule_reference import (chunk_h_ref, chunk_o_ref, cumsum_ref, kkt_ref,
-                                  solve_tril_ref, wy_fast_ref)
-from reference import flat_state, frob_ok, make_inputs, to_hT
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.delta_rule_reference import (
+    chunk_h_ref, chunk_o_ref, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref,
+)
+from models.qwen3_8_27b.reference import flat_state, frob_ok, make_inputs, to_hT
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -78,124 +79,137 @@ if CHUNK_TILE % AIV_LANES:
 if H % HG:
     raise ValueError(f"H={H} must be a multiple of HG={HG}")
 LANE_ROWS = CHUNK_TILE // AIV_LANES
-MAILBOX_STRIDE = SLOTS * CHUNK_TILE          # mailbox rows one chunk block owns
+MAILBOX_STRIDE = SLOTS * CHUNK_TILE          # mailbox rows per logical chunk
 
 
-def _gdn_chunk_o_pipe(
-    q: pl.Tensor[[T_DYN, HG, D], pl.FP16],
-    k: pl.Tensor[[T_DYN, HG, D], pl.FP16],
-    v: pl.Tensor[[T_DYN, H, D], pl.FP16],
-    state: pl.Tensor[[STATE_DYN, D], pl.FP16],
-    g_sum: pl.Tensor[[H, T_DYN], pl.FP32],
-    mask: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
-    o_out: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
-):
-    """The token count must be a multiple of CHUNK_TILE, and `state` hold (T // CHUNK_TILE) * H * D rows."""
-    q.bind_dynamic(0, T_DYN)
-    k.bind_dynamic(0, T_DYN)
-    v.bind_dynamic(0, T_DYN)
-    state.bind_dynamic(0, STATE_DYN)
-    g_sum.bind_dynamic(1, T_DYN)
-    o_out.bind_dynamic(0, T_DYN)
-    t_dim = pl.tensor.dim(q, 0)
-    nchunk = t_dim // CHUNK_TILE                # state snapshots, one per chunk
-    mailbox_rows = nchunk * MAILBOX_STRIDE
-    q_flat = pl.reshape(q, [t_dim, KEY_WIDTH])
-    k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
-    v_flat = pl.reshape(v, [t_dim, VAL_WIDTH])
-    o_flat = pl.reshape(o_out, [t_dim, VAL_WIDTH])
+def build_kernel(heads: int = H, key_heads: int = HG, *, inline: bool = False):
+    GRP = heads // key_heads
+    KEY_WIDTH = key_heads * D
+    VAL_WIDTH = heads * D
 
-    # GM mailboxes: one disjoint slot ring per chunk block, so no two cores
-    # and no two heads in flight share rows.
-    qs_mb = pl.create_tensor([mailbox_rows, D], dtype=pl.FP32)
-    qk_mb = pl.create_tensor([mailbox_rows, CHUNK_TILE], dtype=pl.FP32)
-    gated_mb = pl.create_tensor([mailbox_rows, CHUNK_TILE], dtype=pl.FP16)
-    intra_mb = pl.create_tensor([mailbox_rows, D], dtype=pl.FP32)
-    ffts = pl.create_tensor([256], dtype=pl.INT64)
+    @(pl.jit.inline if inline else pl.jit)(auto_scope=False)
+    def _gdn_chunk_o_pipe(
+        q: pl.Tensor[[T_DYN, key_heads, D], pl.FP16],
+        k: pl.Tensor[[T_DYN, key_heads, D], pl.FP16],
+        v: pl.Tensor[[T_DYN, heads, D], pl.FP16],
+        state: pl.Tensor[[STATE_DYN, D], pl.FP16],
+        g_sum: pl.Tensor[[heads, T_DYN], pl.FP32],
+        mask: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
+        o_out: pl.Out[pl.Tensor[[T_DYN, heads, D], pl.FP16]],
+    ):
+        """The token count must be a multiple of CHUNK_TILE, and `state` hold (T // CHUNK_TILE) * heads * D rows."""
+        q.bind_dynamic(0, T_DYN)
+        k.bind_dynamic(0, T_DYN)
+        v.bind_dynamic(0, T_DYN)
+        state.bind_dynamic(0, STATE_DYN)
+        g_sum.bind_dynamic(1, T_DYN)
+        o_out.bind_dynamic(0, T_DYN)
+        t_dim = pl.tensor.dim(q, 0)
+        nchunk = t_dim // CHUNK_TILE                # state snapshots, one per chunk
+        mailbox_rows = nchunk * MAILBOX_STRIDE
+        q_flat = pl.reshape(q, [t_dim, KEY_WIDTH])
+        k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
+        v_flat = pl.reshape(v, [t_dim, VAL_WIDTH])
+        o_flat = pl.reshape(o_out, [t_dim, VAL_WIDTH])
 
-    for c0 in pl.spmd(nchunk, name_hint="chunk_o_pipe"):
-        pl.system.set_ffts(ffts)
-        t0 = c0 * CHUNK_TILE
-        block_row = c0 * MAILBOX_STRIDE
+        # GM mailboxes: one disjoint slot ring per logical chunk, so no two cores
+        # and no two heads in flight share rows.
+        qs_mb = pl.create_tensor([mailbox_rows, D], dtype=pl.FP32)
+        qk_mb = pl.create_tensor([mailbox_rows, CHUNK_TILE], dtype=pl.FP32)
+        gated_mb = pl.create_tensor([mailbox_rows, CHUNK_TILE], dtype=pl.FP16)
+        intra_mb = pl.create_tensor([mailbox_rows, D], dtype=pl.FP32)
+        ffts = pl.create_tensor([256], dtype=pl.INT64)
 
-        # ---- cube: Q@S and Q@K^T for head `tick`, gated@V for `tick - pre_launch`
-        for tick in pl.range(H + PRE_LAUNCH):
-            if tick < H:
-                prod_row = block_row + (tick % SLOTS) * CHUNK_TILE
-                dg0 = (tick // GRP) * D
-                qc = pl.load(q_flat, [t0, dg0], [CHUNK_TILE, D], target_memory=pl.MemorySpace.Mat)
-                s_row = c0 * VAL_WIDTH + tick * D
-                s_blk = pl.load(state, [s_row, 0], [D, D], target_memory=pl.MemorySpace.Mat)
-                qs = pl.matmul(qc, s_blk, out_dtype=pl.FP32)
-                pl.store(qs, [prod_row, 0], qs_mb)
-                kc = pl.load(k_flat, [t0, dg0], [CHUNK_TILE, D], target_memory=pl.MemorySpace.Mat)
-                qk = pl.matmul(qc, pl.tile.transpose_view(kc), out_dtype=pl.FP32)
-                pl.store(qk, [prod_row, 0], qk_mb)
-                pl.system.sync_set(QK_READY, pipe=pl.PipeType.FIX, ffts_mode=2,
-                                   core_type=pl.KernelType.AIC)
-            if tick >= PRE_LAUNCH:
-                step = tick - PRE_LAUNCH
-                cons_row = block_row + (step % SLOTS) * CHUNK_TILE
-                # V does not depend on the gate, so its load overlaps it.
-                vc = pl.load(v_flat, [t0, step * D], [CHUNK_TILE, D],
-                             target_memory=pl.MemorySpace.Mat)
-                pl.system.sync_wait(GATED_READY, pipe=pl.PipeType.MTE2,
-                                    core_type=pl.KernelType.AIC)
-                gated = pl.load(gated_mb, [cons_row, 0], [CHUNK_TILE, CHUNK_TILE],
-                                target_memory=pl.MemorySpace.Mat)
-                intra = pl.matmul(gated, vc, out_dtype=pl.FP32)
-                pl.store(intra, [cons_row, 0], intra_mb)
-                pl.system.sync_set(INTRA_READY, pipe=pl.PipeType.FIX, ffts_mode=2,
-                                   core_type=pl.KernelType.AIC)
-
-        # ---- vector: gate for head `tick`, output for `tick - pre_launch`
-        for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+        clusters = pl.cast(pl.system.available_cluster_count(), pl.INDEX)
+        aivs = pl.cast(pl.system.available_aiv_count(), pl.INDEX)
+        blocks = pl.min(nchunk, pl.min(clusters, aivs // AIV_LANES))
+        for blk in pl.spmd(blocks, name_hint="chunk_o_pipe"):
             pl.system.set_ffts(ffts)
-            lane_row = lane * LANE_ROWS
-            lane_t0 = t0 + lane_row
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for c0 in pl.range(blk, nchunk, workers):
+                t0 = c0 * CHUNK_TILE
+                mailbox_row = c0 * MAILBOX_STRIDE
 
-            for tick in pl.range(H + PRE_LAUNCH):
-                if tick < H:
-                    prod_row = block_row + (tick % SLOTS) * CHUNK_TILE + lane_row
-                    pl.system.sync_wait(QK_READY, pipe=pl.PipeType.MTE2,
-                                        core_type=pl.KernelType.AIV)
-                    qk_tile = pl.load(qk_mb, [prod_row, 0], [LANE_ROWS, CHUNK_TILE],
-                                      target_memory=pl.MemorySpace.Vec)
-                    # gate[i, j] = exp(min(g_i - g_j, 0)) * causal, the rows this
-                    # lane owns against every column of the chunk.
-                    g_full = pl.load(g_sum, [tick, t0], [1, CHUNK_TILE],
-                                     target_memory=pl.MemorySpace.Vec)
-                    g_lane = pl.load(g_sum, [tick, lane_t0], [1, LANE_ROWS],
-                                     target_memory=pl.MemorySpace.Vec)
-                    g_col = pl.reshape(g_lane, [LANE_ROWS, 1])
-                    zero = pl.tile.full([LANE_ROWS, CHUNK_TILE], dtype=pl.FP32, value=0.0)
-                    diff = pl.col_expand_sub(pl.row_expand_add(zero, g_col), g_full)
-                    decay = pl.exp(pl.minimum(diff, 0.0))
-                    mask_tile = pl.load(mask, [lane_row, 0], [LANE_ROWS, CHUNK_TILE],
-                                        target_memory=pl.MemorySpace.Vec)
-                    gate = pl.mul(decay, mask_tile)
-                    gate_scores = pl.cast(pl.mul(qk_tile, gate), target_type=pl.FP16,
-                                          mode="rint")
-                    pl.store(gate_scores, [prod_row, 0], gated_mb)
-                    pl.system.sync_set(GATED_READY, pipe=pl.PipeType.MTE3, ffts_mode=2,
-                                       core_type=pl.KernelType.AIV)
-                if tick >= PRE_LAUNCH:
-                    step = tick - PRE_LAUNCH
-                    cons_row = block_row + (step % SLOTS) * CHUNK_TILE + lane_row
-                    pl.system.sync_wait(INTRA_READY, pipe=pl.PipeType.MTE2,
-                                        core_type=pl.KernelType.AIV)
-                    intra_tile = pl.load(intra_mb, [cons_row, 0], [LANE_ROWS, D],
-                                         target_memory=pl.MemorySpace.Vec)
-                    qs_tile = pl.load(qs_mb, [cons_row, 0], [LANE_ROWS, D],
-                                      target_memory=pl.MemorySpace.Vec)
-                    g_step = pl.load(g_sum, [step, lane_t0], [1, LANE_ROWS],
-                                     target_memory=pl.MemorySpace.Vec)
-                    eg = pl.exp(pl.reshape(g_step, [LANE_ROWS, 1]))
-                    inter = pl.row_expand_mul(qs_tile, eg)
-                    o_tile = pl.cast(pl.add(inter, intra_tile), target_type=pl.FP16,
-                                     mode="rint")
-                    pl.store(o_tile, [lane_t0, step * D], o_flat)
-    return o_out
+                # ---- cube: Q@S and Q@K^T for head `tick`, gated@V for `tick - pre_launch`
+                for tick in pl.range(heads + PRE_LAUNCH):
+                    if tick < heads:
+                        prod_row = mailbox_row + (tick % SLOTS) * CHUNK_TILE
+                        dg0 = (tick // GRP) * D
+                        qc = pl.load(q_flat, [t0, dg0], [CHUNK_TILE, D], target_memory=pl.MemorySpace.Mat)
+                        s_row = c0 * VAL_WIDTH + tick * D
+                        s_blk = pl.load(state, [s_row, 0], [D, D], target_memory=pl.MemorySpace.Mat)
+                        qs = pl.matmul(qc, s_blk, out_dtype=pl.FP32)
+                        pl.store(qs, [prod_row, 0], qs_mb)
+                        kc = pl.load(k_flat, [t0, dg0], [CHUNK_TILE, D], target_memory=pl.MemorySpace.Mat)
+                        qk = pl.matmul(qc, pl.tile.transpose_view(kc), out_dtype=pl.FP32)
+                        pl.store(qk, [prod_row, 0], qk_mb)
+                        pl.system.sync_set(QK_READY, pipe=pl.PipeType.FIX, ffts_mode=2,
+                                           core_type=pl.KernelType.AIC)
+                    if tick >= PRE_LAUNCH:
+                        step = tick - PRE_LAUNCH
+                        cons_row = mailbox_row + (step % SLOTS) * CHUNK_TILE
+                        # V does not depend on the gate, so its load overlaps it.
+                        vc = pl.load(v_flat, [t0, step * D], [CHUNK_TILE, D],
+                                     target_memory=pl.MemorySpace.Mat)
+                        pl.system.sync_wait(GATED_READY, pipe=pl.PipeType.MTE2,
+                                            core_type=pl.KernelType.AIC)
+                        gated = pl.load(gated_mb, [cons_row, 0], [CHUNK_TILE, CHUNK_TILE],
+                                        target_memory=pl.MemorySpace.Mat)
+                        intra = pl.matmul(gated, vc, out_dtype=pl.FP32)
+                        pl.store(intra, [cons_row, 0], intra_mb)
+                        pl.system.sync_set(INTRA_READY, pipe=pl.PipeType.FIX, ffts_mode=2,
+                                           core_type=pl.KernelType.AIC)
+
+                # ---- vector: gate for head `tick`, output for `tick - pre_launch`
+                for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                    pl.system.set_ffts(ffts)
+                    lane_row = lane * LANE_ROWS
+                    lane_t0 = t0 + lane_row
+
+                    for tick in pl.range(heads + PRE_LAUNCH):
+                        if tick < heads:
+                            prod_row = mailbox_row + (tick % SLOTS) * CHUNK_TILE + lane_row
+                            pl.system.sync_wait(QK_READY, pipe=pl.PipeType.MTE2,
+                                                core_type=pl.KernelType.AIV)
+                            qk_tile = pl.load(qk_mb, [prod_row, 0], [LANE_ROWS, CHUNK_TILE],
+                                              target_memory=pl.MemorySpace.Vec)
+                            # gate[i, j] = exp(min(g_i - g_j, 0)) * causal, the rows this
+                            # lane owns against every column of the chunk.
+                            g_full = pl.load(g_sum, [tick, t0], [1, CHUNK_TILE],
+                                             target_memory=pl.MemorySpace.Vec)
+                            g_lane = pl.load(g_sum, [tick, lane_t0], [1, LANE_ROWS],
+                                             target_memory=pl.MemorySpace.Vec)
+                            g_col = pl.reshape(g_lane, [LANE_ROWS, 1])
+                            zero = pl.tile.full([LANE_ROWS, CHUNK_TILE], dtype=pl.FP32, value=0.0)
+                            diff = pl.col_expand_sub(pl.row_expand_add(zero, g_col), g_full)
+                            decay = pl.exp(pl.minimum(diff, 0.0))
+                            mask_tile = pl.load(mask, [lane_row, 0], [LANE_ROWS, CHUNK_TILE],
+                                                target_memory=pl.MemorySpace.Vec)
+                            gate = pl.mul(decay, mask_tile)
+                            gate_scores = pl.cast(pl.mul(qk_tile, gate), target_type=pl.FP16,
+                                                  mode="rint")
+                            pl.store(gate_scores, [prod_row, 0], gated_mb)
+                            pl.system.sync_set(GATED_READY, pipe=pl.PipeType.MTE3, ffts_mode=2,
+                                               core_type=pl.KernelType.AIV)
+                        if tick >= PRE_LAUNCH:
+                            step = tick - PRE_LAUNCH
+                            cons_row = mailbox_row + (step % SLOTS) * CHUNK_TILE + lane_row
+                            pl.system.sync_wait(INTRA_READY, pipe=pl.PipeType.MTE2,
+                                                core_type=pl.KernelType.AIV)
+                            intra_tile = pl.load(intra_mb, [cons_row, 0], [LANE_ROWS, D],
+                                                 target_memory=pl.MemorySpace.Vec)
+                            qs_tile = pl.load(qs_mb, [cons_row, 0], [LANE_ROWS, D],
+                                              target_memory=pl.MemorySpace.Vec)
+                            g_step = pl.load(g_sum, [step, lane_t0], [1, LANE_ROWS],
+                                             target_memory=pl.MemorySpace.Vec)
+                            eg = pl.exp(pl.reshape(g_step, [LANE_ROWS, 1]))
+                            inter = pl.row_expand_mul(qs_tile, eg)
+                            o_tile = pl.cast(pl.add(inter, intra_tile), target_type=pl.FP16,
+                                             mode="rint")
+                            pl.store(o_tile, [lane_t0, step * D], o_flat)
+        return o_out
+
+    return _gdn_chunk_o_pipe
 
 
 # The explicit pipeline keeps GM mailboxes and the rescale queue live at once, so the task
@@ -209,8 +223,8 @@ def _gdn_chunk_o_pipe(
 PIPE_RING_HEAP = [0, 1024 * 1024 * 1024, 0, 0]
 
 
-gdn_chunk_o_pipe = pl.jit.inline(auto_scope=False)(_gdn_chunk_o_pipe)
-gdn_chunk_o_pipe_test = pl.jit(auto_scope=False)(_gdn_chunk_o_pipe)
+gdn_chunk_o_pipe = build_kernel(inline=True)
+gdn_chunk_o_pipe_test = build_kernel()
 
 
 _INPUTS: dict = {}

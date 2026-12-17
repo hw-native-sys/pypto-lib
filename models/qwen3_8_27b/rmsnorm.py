@@ -19,7 +19,7 @@ doing nothing. `decode_layer` passes the decode value.
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")  # T = B * S
@@ -107,7 +107,7 @@ qwen3_rmsnorm = build_kernel(inline=True)
 qwen3_rmsnorm_test = build_kernel()
 
 
-def build_residual_kernel(tok_tile: int = TOK_TILE, k_tile: int = K_TILE, inline: bool = False):
+def build_residual_kernel(tok_tile: int = TOK_TILE, k_tile: int = K_TILE, inline: bool = False, *, hidden: int = HIDDEN):
     """`s = residual + delta` in FP32, then `y = rmsnorm(s)` in BF16, as one stage.
 
     A decoder layer adds a residual twice and norms twice, and the two always pair: the
@@ -123,6 +123,9 @@ def build_residual_kernel(tok_tile: int = TOK_TILE, k_tile: int = K_TILE, inline
     of mantissa left. The mixer and MLP deltas stay BF16 -- they are matmul outputs and
     each is added once.
     """
+
+    HIDDEN = hidden
+    HIDDEN_INV = 1.0 / hidden
 
     @(pl.jit.inline if inline else pl.jit)
     def _qwen3_residual_rmsnorm(
@@ -172,7 +175,7 @@ qwen3_residual_rmsnorm_test = build_residual_kernel()
 
 
 def build_fanned_residual_kernel(m: int, col_groups: int = COL_GROUPS,
-                                 tok_tile: int = DECODE_TOK_TILE, inline: bool = False):
+                                 tok_tile: int = DECODE_TOK_TILE, inline: bool = False, *, hidden: int = HIDDEN):
     """The decode form of the stage above: the per-token reduction split across the columns.
 
     The body above gives one task every token and walks the hidden axis twice, which is right
@@ -206,6 +209,8 @@ def build_fanned_residual_kernel(m: int, col_groups: int = COL_GROUPS,
     The token axis is not fanned: this form puts every token tile in one task and splits the
     columns instead, so its per-task work grows with the batch.
     """
+    HIDDEN = hidden
+    HIDDEN_INV = 1.0 / hidden
     if m % tok_tile:
         raise ValueError(f"m={m} must be a multiple of tok_tile={tok_tile}")
     if HIDDEN % col_groups:
@@ -317,7 +322,7 @@ def golden_qwen3_residual_rmsnorm(tensors):
     """The addition in fp32, as the kernel stores it, and the norm of what it stored."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     total = (tensors["residual"].double() + tensors["delta"].double()).float()
     tensors["residual_out"].copy_(total)
@@ -369,7 +374,7 @@ def compare_y():
 def golden_qwen3_rmsnorm(tensors):
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     ref = reference.rmsnorm(tensors["x"], tensors["norm_w"], EPS)
     tensors["y"].copy_(ref.to(torch.bfloat16))

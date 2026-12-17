@@ -180,11 +180,10 @@ def golden_y(a_q, a_scale, w_q, w_scale):
     under the bf16 rounding the output takes, and an int32 matmul of this size
     has no BLAS path on the host.
     """
-    from reference import host_torch_setup
+    from models.qwen3_8_27b.reference import host_torch_setup, w8a8_linear
 
     host_torch_setup()
-    acc = a_q.float() @ w_q.float().t()
-    return acc * w_scale.float()[None, :] * a_scale.float().reshape(-1, 1)
+    return w8a8_linear(a_q, a_scale, w_q, w_scale)
 
 
 def golden_fn(tensors):
@@ -237,7 +236,7 @@ def hidden_activation(cfg, t: int, weights: str | None = None):
     as a `[1, T]` row -- the layout `quant_x` writes and the kernel reads. The
     cache is module-level so the specs and the comparison share one draw.
     """
-    import reference
+    from models.qwen3_8_27b import reference
 
     def load():
         key = (cfg.name, t, weights)
@@ -257,8 +256,8 @@ def references(cfg, module: str, act_fn, weights: str | None):
     *act_fn* returns the same cache :func:`hidden_activation` does: `x` for the
     truth, `q` and `scale` for the chain the kernel implements.
     """
-    import reference
-    from weights import load_weights
+    from models.qwen3_8_27b import reference
+    from models.qwen3_8_27b.weights import load_weights
 
     cache = {}
 

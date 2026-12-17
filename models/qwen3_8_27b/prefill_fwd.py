@@ -7,17 +7,19 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 """Qwen3.8-27B decoder stack over packed prefill requests and their cache pools."""
+import sys
+from pathlib import Path
+
+if __package__ in (None, ""):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 import pypto.language as pl
 
-import gated_attention
-import gdn_block
-import prefill_layer
-import short_conv
-import utils
-from chunk_h import FSTATE_DYN
-from chunk_cumsum import CHUNK_TILE
-from config import FULL_ATTENTION, KV_PAGE_SIZE, LINEAR_ATTENTION, QWEN3_8_27B
-from prefill_kv_write import KVROWS_DYN
+from models.qwen3_8_27b import gated_attention, gdn_block, prefill_layer, short_conv, utils
+from models.qwen3_8_27b.chunk_h import FSTATE_DYN
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
+from models.qwen3_8_27b.config import FULL_ATTENTION, KV_PAGE_SIZE, LINEAR_ATTENTION, QWEN3_8_27B
+from models.qwen3_8_27b.prefill_kv_write import KVROWS_DYN
 
 # model config
 C = QWEN3_8_27B.hidden_size                 # the residual stream
@@ -132,12 +134,22 @@ def kv_layout(t: int, starts: tuple[int, ...] = (0,),
     return max_pages, (len(starts) * max_pages + FIRST_PHYS) * KV_PAGE_SIZE
 
 
-def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TILE,
+def build_kernel(t: int = BENCH_SEQ, groups: int | None = None, chunk: int = CHUNK_TILE,
                  inline: bool = False, max_pages: int | None = None,
-                 kv_layer_stride: int | None = None, rows: int = 1):
+                 kv_layer_stride: int | None = None, rows: int = 1, config=QWEN3_8_27B):
     """The stack at one shape. `groups` is how many `LLLA` groups the loop runs."""
-    if not 1 <= groups <= GROUPS:
-        raise ValueError(f"groups={groups} must be in [1, {GROUPS}]")
+    C = config.hidden_size
+    INTER = config.intermediate_size
+    CQKV = config.qkv_width
+    CV = config.value_width
+    H = config.linear_num_value_heads
+    O_WIDTH = config.attention_q_width
+    KV_WIDTH = config.attention_kv_width
+    QG_WIDTH = 2 * config.attention_q_width
+    if groups is None:
+        groups = config.num_full_attention_layers
+    if not 1 <= groups <= config.num_full_attention_layers:
+        raise ValueError(f"groups={groups} must be in [1, {config.num_full_attention_layers}]")
     if rows < 1 or t < rows * KV_TILE:
         raise ValueError("each packed request needs at least one complete KV tile")
     if t % SEED_ROWS:
@@ -154,10 +166,10 @@ def build_kernel(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CHUNK_TI
         raise ValueError("KV layer stride must hold all physical pages and be page aligned")
     # One build per call site: an inlined layer is spliced where it is called, and the
     # three linear slots differ only in which rows of the stacks they read.
-    linear_0 = prefill_layer.build_packed_gdn_kernel(t=t, rows=rows, chunk=chunk, inline=True)
-    linear_1 = prefill_layer.build_packed_gdn_kernel(t=t, rows=rows, chunk=chunk, inline=True)
-    linear_2 = prefill_layer.build_packed_gdn_kernel(t=t, rows=rows, chunk=chunk, inline=True)
-    full = prefill_layer.build_packed_attn_kernel(t=t, rows=rows, max_pages=max_pages, inline=True)
+    linear_0 = prefill_layer.build_packed_gdn_kernel(t=t, rows=rows, chunk=chunk, inline=True, config=config)
+    linear_1 = prefill_layer.build_packed_gdn_kernel(t=t, rows=rows, chunk=chunk, inline=True, config=config)
+    linear_2 = prefill_layer.build_packed_gdn_kernel(t=t, rows=rows, chunk=chunk, inline=True, config=config)
+    full = prefill_layer.build_packed_attn_kernel(t=t, rows=rows, max_pages=max_pages, inline=True, config=config)
 
     # A scope is a reclaim boundary and `ring_idx = min(scope_depth, 3)`. Left to the
     # compiler, one AUTO scope spans the whole group, so four layers' live set is retained
@@ -455,12 +467,12 @@ def layer_fixture(mixer: str, glb: int, local: int, t: int, real: bool,
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     layer = {}
     paths = {}
     if real:
-        import weights as weights_mod
+        from models.qwen3_8_27b import weights as weights_mod
         kind = "gdn" if mixer == LINEAR_ATTENTION else "attn"
         paths = weights_mod.layer_paths(glb, kind, weights_dir)
 
@@ -512,7 +524,7 @@ def stacks(t: int, groups: int, real: bool, weights_dir: str | None, seed: int) 
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     key = (t, groups, real, weights_dir, seed)
     held = _STACKS.get(key)
@@ -555,7 +567,8 @@ def build_tensor_specs(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CH
                        real: bool = False, weights_dir: str | None = None, seed: int = SEED,
                        page_base: int = 0, max_pages: int | None = None,
                        kv_layer_stride: int | None = None, resume: bool = False,
-                       starts: tuple[int, ...] = (0,), bases: tuple[int, ...] | None = None):
+                       starts: tuple[int, ...] = (0,), bases: tuple[int, ...] | None = None,
+                       config=QWEN3_8_27B, prepared=None):
     """The stacked weights, the shared tables, the chunk's two inputs and the two outputs.
 
     `residual` and `delta` are drawn at the same scale, as a layer's fixtures are: a real
@@ -565,9 +578,12 @@ def build_tensor_specs(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CH
     import torch
     from golden import TensorSpec
 
-    import reference
-    import solve_tril
+    from models.qwen3_8_27b import reference, solve_tril
 
+    C, KV_WIDTH = config.hidden_size, config.attention_kv_width
+    H, CQKV = config.linear_num_value_heads, config.qkv_width
+    if config != QWEN3_8_27B and prepared is None:
+        raise ValueError("Supply the prepared weight stacks for this model configuration")
     bases = bases if bases is not None else (page_base,) * len(starts)
     ends = starts[1:] + (t,)
     if (not starts or starts[0] != 0 or len(starts) != len(bases)
@@ -580,28 +596,42 @@ def build_tensor_specs(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CH
     if max_pages < max(visible):
         raise ValueError("page table cannot hold a request's prefix and current tokens")
     rows = len(starts)
-    # Derived from the page table this call settled on, not from `kv_layout` again: a
-    # caller that widens `max_pages` alone still gets a stride that holds it.
-    minimum_stride = (rows * max_pages + FIRST_PHYS) * KV_PAGE_SIZE
-    kv_layer_stride = kv_layer_stride if kv_layer_stride is not None else minimum_stride
-    if kv_layer_stride < minimum_stride or kv_layer_stride % KV_PAGE_SIZE:
-        raise ValueError("KV layer stride cannot hold the fixture's physical pages")
-    gen = torch.Generator().manual_seed(seed + 101)
-    block_table = (torch.randperm(rows * max_pages, generator=gen) + FIRST_PHYS).reshape(rows, -1).int()
-    k_pool = torch.randn(groups * kv_layer_stride, KV_WIDTH, generator=gen).to(torch.bfloat16)
-    v_pool = torch.randn(groups * kv_layer_stride, KV_WIDTH, generator=gen).to(torch.bfloat16)
     owned = groups * LINEAR_PER_GROUP * rows
-    state_rows = 2 * torch.randperm(owned, generator=gen).int() + 1
-    conv_pool = torch.full((2 * owned + 1, KCONV - 1, CQKV), -99.0, dtype=torch.bfloat16)
-    state_pool = torch.full((2 * owned + 1, H, DV, DV), -1.0, dtype=torch.float32)
-    for offset, state_row in enumerate(state_rows.tolist()):
-        owner = offset % rows
-        if resume and (rows == 1 or bases[owner] > 0):
-            conv_pool[state_row] = (torch.randn(KCONV - 1, CQKV, generator=gen) * 0.1).to(torch.bfloat16)
-            state_pool[state_row] = torch.randn(H, DV, DV, generator=gen) * 0.02
-        else:
-            conv_pool[state_row] = 0.0
-            state_pool[state_row] = 0.0
+    if prepared is not None:
+        state_rows, block_table = prepared["state_rows"], prepared["block_table"]
+        cache_specs = [prepared[name] for name in ("conv_state", "final_state", "k_pages", "v_pages")]
+    else:
+        # Derived from the page table this call settled on, not from `kv_layout` again: a
+        # caller that widens `max_pages` alone still gets a stride that holds it.
+        minimum_stride = (rows * max_pages + FIRST_PHYS) * KV_PAGE_SIZE
+        kv_layer_stride = kv_layer_stride if kv_layer_stride is not None else minimum_stride
+        if kv_layer_stride < minimum_stride or kv_layer_stride % KV_PAGE_SIZE:
+            raise ValueError("KV layer stride cannot hold the fixture's physical pages")
+        gen = torch.Generator().manual_seed(seed + 101)
+        block_table = (torch.randperm(rows * max_pages, generator=gen) + FIRST_PHYS).reshape(rows, -1).int()
+        k_pool = torch.randn(groups * kv_layer_stride, KV_WIDTH, generator=gen).to(torch.bfloat16)
+        v_pool = torch.randn(groups * kv_layer_stride, KV_WIDTH, generator=gen).to(torch.bfloat16)
+        state_rows = 2 * torch.randperm(owned, generator=gen).int() + 1
+        conv_pool = torch.full((2 * owned + 1, KCONV - 1, CQKV), -99.0, dtype=torch.bfloat16)
+        state_pool = torch.full((2 * owned + 1, H, DV, DV), -1.0, dtype=torch.float32)
+        for offset, state_row in enumerate(state_rows.tolist()):
+            owner = offset % rows
+            if resume and (rows == 1 or bases[owner] > 0):
+                conv_pool[state_row] = (torch.randn(KCONV - 1, CQKV, generator=gen) * 0.1).to(torch.bfloat16)
+                state_pool[state_row] = torch.randn(H, DV, DV, generator=gen) * 0.02
+            else:
+                conv_pool[state_row] = 0.0
+                state_pool[state_row] = 0.0
+        cache_specs = [
+            TensorSpec("conv_state", list(conv_pool.shape), torch.bfloat16,
+                       init_value=lambda: conv_pool),
+            TensorSpec("final_state", list(state_pool.shape), torch.float32,
+                       init_value=lambda: state_pool),
+            TensorSpec("k_pages", list(k_pool.shape), torch.bfloat16,
+                       init_value=lambda: k_pool),
+            TensorSpec("v_pages", list(v_pool.shape), torch.bfloat16,
+                       init_value=lambda: v_pool),
+        ]
     row_base = torch.empty(t, dtype=torch.int32)
     row_owner = torch.empty(t, dtype=torch.int32)
     for owner, (start, end) in enumerate(zip(starts, ends)):
@@ -609,6 +639,9 @@ def build_tensor_specs(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CH
         row_owner[start:end] = owner
 
     def stacked(name, rows, tail, dtype, index):
+        if prepared is not None:
+            value = prepared[name]
+            return TensorSpec(name, list(value.shape), value.dtype, init_value=value)
         counts = {GLOBAL: groups * INTERVAL, LINEAR_ATTENTION: groups * LINEAR_PER_GROUP,
                   FULL_ATTENTION: groups}
         shape = [counts[index] * rows] + tail
@@ -627,7 +660,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CH
                 torch.arange(base * KV_PAGE_SIZE, base * KV_PAGE_SIZE + end - start)
                 for base, start, end in zip(bases, starts, ends)
             ])
-            cos, sin = reference.rotary_cos_sin(positions, QWEN3_8_27B)
+            cos, sin = reference.rotary_cos_sin(positions, config)
             return (cos if part == "cos" else sin).float()
         return make
 
@@ -657,14 +690,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, groups: int = GROUPS, chunk: int = CH
         TensorSpec("page_bases", [rows], torch.int32, init_value=lambda: torch.tensor(bases, dtype=torch.int32)),
         TensorSpec("visible_pages", [rows], torch.int32, init_value=lambda: torch.tensor(visible, dtype=torch.int32)),
         TensorSpec("block_table", [rows, max_pages], torch.int32, init_value=lambda: block_table),
-        TensorSpec("conv_state", list(conv_pool.shape), torch.bfloat16,
-                   init_value=lambda: conv_pool),
-        TensorSpec("final_state", list(state_pool.shape), torch.float32,
-                   init_value=lambda: state_pool),
-        TensorSpec("k_pages", list(k_pool.shape), torch.bfloat16,
-                   init_value=lambda: k_pool),
-        TensorSpec("v_pages", list(v_pool.shape), torch.bfloat16,
-                   init_value=lambda: v_pool),
+    ] + cache_specs + [
         TensorSpec("residual_out", [t, C], torch.float32),
         TensorSpec("mlp_out", [t, C], torch.bfloat16),
     ])
@@ -680,7 +706,7 @@ def stack_chains(tensors: dict, residual, delta, t: int, groups: int = GROUPS,
     """Independent float64 and fake-quant stack chains for each packed request."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     reference.host_torch_setup()
     cache_names = ("conv_state", "final_state", "k_pages", "v_pages")
@@ -785,7 +811,7 @@ def cache_regions(name: str, inputs: dict, groups: int, pool_rows: int):
     """Owned cache rows, separated by layer and request."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     ends = inputs["row_ends"].tolist()
     starts = [0] + ends[:-1]
@@ -838,7 +864,7 @@ def compare_decode_handoff(inputs, actual_outputs, expected_outputs, groups: int
     """Consume each request's published caches and compare with a zero-cache control."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     if actual_outputs is None or expected_outputs is None:
         return False, "decode consumer gate needs all published cache outputs"

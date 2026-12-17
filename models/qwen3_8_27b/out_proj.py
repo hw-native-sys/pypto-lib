@@ -11,7 +11,7 @@ from math import gcd
 
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_8_27B
 
 # model config
 K = QWEN3_8_27B.value_width                 # contraction: H value heads of D
@@ -119,7 +119,7 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, k: int = K, n: int = N,
 
 def golden_y(a, w):
     """The kernel's arithmetic in float64, in its order. -> float64 [M, N]."""
-    from reference import host_torch_setup
+    from models.qwen3_8_27b.reference import host_torch_setup
 
     host_torch_setup()
     return a.double() @ w.double().t()
@@ -169,7 +169,7 @@ def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, k: int = K, n: int = N, we
     import torch
     from golden import TensorSpec
 
-    from weights import load_weights
+    from models.qwen3_8_27b.weights import load_weights
 
     def draw(shape, seed, scale):
         def make():

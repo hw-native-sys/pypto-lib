@@ -37,15 +37,12 @@ The batch must be a positive multiple of 16 (`decode_projection.check_batch`).
 """
 import pypto.language as pl
 
-import attn_gate_quant
-import decode_attention
-import decode_kv_append
-import decode_projection
-import qk_rmsnorm_rope
-import quant_x
-from config import QWEN3_8_27B
-from utils import _check, _report
-from decode_projection import check_batch, check_tile, padded_batch
+from models.qwen3_8_27b import (
+    attn_gate_quant, decode_attention, decode_kv_append, decode_projection, qk_rmsnorm_rope, quant_x,
+)
+from models.qwen3_8_27b.config import QWEN3_8_27B, Qwen38Config
+from models.qwen3_8_27b.utils import _check, _report
+from models.qwen3_8_27b.decode_projection import check_batch, check_tile, padded_batch
 
 # model config
 C = QWEN3_8_27B.hidden_size                 # the residual stream
@@ -78,7 +75,7 @@ GATE_QUANT_FANNED = True
 PAGE = decode_kv_append.PAGE
 
 
-def _qg_copy_tile(m: int) -> int:
+def _qg_copy_tile(m: int, qg_width: int) -> int:
     """The widest column tile of `qg` the narrowing copy can hold at this batch.
 
     The copy keeps one `[m, tile]` BF16 tile live, so the bound moves with the batch rather
@@ -91,8 +88,8 @@ def _qg_copy_tile(m: int) -> int:
     tile = QG_COPY_TILE
     while tile > 64 and m * tile * 2 > VEC_BUFFER_BYTES:
         tile //= 2
-    if QG_WIDTH % tile or m * tile * 2 > VEC_BUFFER_BYTES:
-        raise ValueError(f"batch {m} leaves no column tile of {QG_WIDTH} that fits the "
+    if qg_width % tile or m * tile * 2 > VEC_BUFFER_BYTES:
+        raise ValueError(f"batch {m} leaves no column tile of {qg_width} that fits the "
                          f"{VEC_BUFFER_BYTES} B vector buffer")
     return tile
 
@@ -105,26 +102,35 @@ def run_config(backend_type: str = "a2a3", sim: bool = False, device: int = 0,
 
 
 def build_kernel(batch: int, max_pages: int, splits: int | None = None,
-                 inline: bool = False):
+                 inline: bool = False, *, config: Qwen38Config = QWEN3_8_27B):
     """The mixer at one decode batch and cache depth, composing seven operators."""
+    C = config.hidden_size
+    D = config.head_dim
+    ATT_WIDTH = config.attention_q_width
+    KV_WIDTH = config.attention_kv_width
+    QKV_WIDTH = config.attention_qkv_width
+    ROT = config.rotary_dim
+    QG_WIDTH = 2 * ATT_WIDTH
+    heads = config.num_attention_heads
+    kv_heads = config.num_key_value_heads
     m = padded_batch(batch)
     check_batch(m)
     check_tile("ROPE_TOK_TILE", ROPE_TOK_TILE, m)
 
-    qg_copy_tile = _qg_copy_tile(m)
-    quant = quant_x.build_fanned_kernel(m, col_groups=QUANT_GROUPS, inline=True)
-    op_qkv = decode_projection.build_kernel("qkv_proj", m, inline=True)
-    rope = qk_rmsnorm_rope.build_fused_kernel(tok_tile=ROPE_TOK_TILE, inline=True)
-    append = decode_kv_append.build_fused_kernel(max_pages=max_pages, inline=True)
-    attend_kwargs = dict(max_pages=max_pages, inline=True)
+    qg_copy_tile = _qg_copy_tile(m, QG_WIDTH)
+    quant = quant_x.build_fanned_kernel(m, col_groups=QUANT_GROUPS, inline=True, hidden=C)
+    op_qkv = decode_projection.build_kernel("qkv_proj", m, inline=True, config=config)
+    rope = qk_rmsnorm_rope.build_fused_kernel(tok_tile=ROPE_TOK_TILE, inline=True, heads=heads, kv_heads=kv_heads)
+    append = decode_kv_append.build_fused_kernel(max_pages, inline=True, q_width=ATT_WIDTH, kv_width=KV_WIDTH)
+    attend_kwargs = dict(max_pages=max_pages, inline=True, heads=heads, kv_heads=kv_heads)
     if splits is not None:
         attend_kwargs["splits"] = splits
     attend = decode_attention.build_kernel(**attend_kwargs)
     # `o_proj`, not `out_proj`: the same matmul shape, but this one is int8 in the
     # checkpoint while the GDN projection is not.
-    op_out = decode_projection.build_kernel("o_proj", m, inline=True)
-    gate_quant = (attn_gate_quant.build_fanned_kernel(m, inline=True) if GATE_QUANT_FANNED
-                  else attn_gate_quant.qwen3_attn_gate_quant)
+    op_out = decode_projection.build_kernel("o_proj", m, inline=True, config=config)
+    gate_quant = (attn_gate_quant.build_fanned_kernel(m, inline=True, heads=heads) if GATE_QUANT_FANNED
+                  else attn_gate_quant.build_kernel(heads, inline=True))
 
     @(pl.jit.inline if inline else pl.jit)
     def decode_gated_attention(
@@ -193,7 +199,7 @@ def build_tensor_specs(batch: int = 16, context: int = 320, max_pages: int = 8,
     import torch
     from golden import TensorSpec
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     m = padded_batch(batch)
     lens, table_rows, pool, owned = decode_attention.page_layout(m, context, max_pages, pool_pages)
@@ -280,7 +286,7 @@ def golden_decode_gated_attention(tensors):
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     w = attn_weights(tensors)
     _TRUTH["out"] = reference.attn_truth_decode(
@@ -364,7 +370,7 @@ def run_gated_attention_goldens(seq_len: int = CHECK_SEQ, seed: int = 42) -> Non
     """The flat-layout chain against the module-checked mixer, and the W8A8 floor."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     cfg = QWEN3_8_27B
     w = {name: reference.attn_inputs(name, seq_len, cfg, seed=seed)

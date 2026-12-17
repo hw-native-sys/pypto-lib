@@ -25,13 +25,13 @@ contiguous axis.
 import pypto.language as pl
 import torch
 
-from chunk_cumsum import cumsum_ref
-from config import QWEN3_8_27B
-from delta_rule_reference import chunk_h_ref
-from reference import flat_state, frob_ok, make_inputs, to_hT
-from scaled_dot_kkt import kkt_ref
-from solve_tril import solve_tril_ref
-from wy_fast import CHUNK_TILE, wy_fast_ref
+from models.qwen3_8_27b.chunk_cumsum import cumsum_ref
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.delta_rule_reference import chunk_h_ref
+from models.qwen3_8_27b.reference import flat_state, frob_ok, make_inputs, to_hT
+from models.qwen3_8_27b.scaled_dot_kkt import kkt_ref
+from models.qwen3_8_27b.solve_tril import solve_tril_ref
+from models.qwen3_8_27b.wy_fast import CHUNK_TILE, wy_fast_ref
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -60,139 +60,158 @@ DEFAULT_CASES = ((128, (0,)), (256, (0,)), (512, (0, 256)))
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 
-def _gdn_chunk_h_final(
-    k: pl.Tensor[[T_DYN, HG, D], pl.FP16],
-    w: pl.Tensor[[T_DYN, H, D], pl.FP16],
-    u: pl.Tensor[[T_DYN, H, D], pl.FP16],
-    g_sum: pl.Tensor[[H, T_DYN], pl.FP32],
-    row_base: pl.Tensor[[T_DYN], pl.INT32],
-    state_rows: pl.Tensor[[ROWS_DYN], pl.INT32],
-    row_ends: pl.Tensor[[ROWS_DYN], pl.INT32],
-    final_state: pl.InOut[pl.Tensor[[FSTATE_DYN, H, D, D], pl.FP32]],
-    state: pl.Out[pl.Tensor[[STATE_DYN, D], pl.FP16]],
-    v_new: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
-):
-    """Resume and publish the recurrent state for every cache owner this call carries.
+def build_kernel(heads: int = H, key_heads: int = HG, *, inline: bool = False):
+    GRP = heads // key_heads
+    KEY_WIDTH = key_heads * D
+    VAL_WIDTH = heads * D
 
-    One program serves a single-request call and a packed one: `row_ends` and
-    `state_rows` name the owners, one entry each, and a single-request call is the
-    one-owner case rather than a second kernel.
+    @(pl.jit.inline if inline else pl.jit)
+    def _gdn_chunk_h_final(
+        k: pl.Tensor[[T_DYN, key_heads, D], pl.FP16],
+        w: pl.Tensor[[T_DYN, heads, D], pl.FP16],
+        u: pl.Tensor[[T_DYN, heads, D], pl.FP16],
+        g_sum: pl.Tensor[[heads, T_DYN], pl.FP32],
+        row_base: pl.Tensor[[T_DYN], pl.INT32],
+        state_rows: pl.Tensor[[ROWS_DYN], pl.INT32],
+        row_ends: pl.Tensor[[ROWS_DYN], pl.INT32],
+        final_state: pl.InOut[pl.Tensor[[FSTATE_DYN, heads, D, D], pl.FP32]],
+        state: pl.Out[pl.Tensor[[STATE_DYN, D], pl.FP16]],
+        v_new: pl.Out[pl.Tensor[[T_DYN, heads, D], pl.FP16]],
+    ):
+        """Resume and publish the recurrent state for every cache owner this call carries.
 
-    `row_base` marks where each sequence begins, which is where the recurrence resets. A
-    row whose span is one sequence never sees it fire -- inside a row `row_base[t0]` is
-    the row's own start, which only equals `t0` at the chunk this loop starts from, and
-    that chunk is excluded. It is read so that one program serves a single packed call
-    and a multi-row one alike.
-    """
-    k.bind_dynamic(0, T_DYN)
-    w.bind_dynamic(0, T_DYN)
-    u.bind_dynamic(0, T_DYN)
-    g_sum.bind_dynamic(1, T_DYN)
-    row_base.bind_dynamic(0, T_DYN)
-    state_rows.bind_dynamic(0, ROWS_DYN)
-    row_ends.bind_dynamic(0, ROWS_DYN)
-    state.bind_dynamic(0, STATE_DYN)
-    v_new.bind_dynamic(0, T_DYN)
-    final_state.bind_dynamic(0, FSTATE_DYN)
-    t_dim = pl.tensor.dim(k, 0)
-    rows = pl.tensor.dim(state_rows, 0)
-    k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
-    w_flat = pl.reshape(w, [t_dim, VAL_WIDTH])
-    u_flat = pl.reshape(u, [t_dim, VAL_WIDTH])
-    v_flat = pl.reshape(v_new, [t_dim, VAL_WIDTH])
-    fs_2d = pl.reshape(final_state, [pl.tensor.dim(final_state, 0) * H * D, D])
-    seeds = pl.create_tensor([rows * H * D, D], dtype=pl.FP32)
-    published = pl.create_tensor([rows * H * D, D], dtype=pl.FP32)
-    for seed_idx in pl.spmd(rows * H, name_hint="chunk_h_resume"):
-        owner = seed_idx // H
-        hh0 = seed_idx % H
-        state_row = pl.cast(pl.read(state_rows, [owner]), pl.INDEX)
-        crow = seed_idx * D
-        frow = (state_row * H + hh0) * D
-        for v0 in pl.range(0, D, HANDOFF_TILE):
-            seed_band = fs_2d[frow + v0 : frow + v0 + HANDOFF_TILE, 0:D]
-            seeds[crow : crow + D, v0 : v0 + HANDOFF_TILE] = pl.transpose(seed_band, 0, 1)
+        One program serves a single-request call and a packed one: `row_ends` and
+        `state_rows` name the owners, one entry each, and a single-request call is the
+        one-owner case rather than a second kernel.
 
-    for work in pl.spmd(rows * H, name_hint="chunk_h",
-                      optimizations=[pl.cross_core_slot(slot_num=1)]):
-        owner = work // H
-        hh = work % H
-        end = pl.cast(pl.read(row_ends, [owner]), pl.INDEX)
-        if owner == 0:
-            start = 0
-        else:
-            start = pl.cast(pl.read(row_ends, [owner - 1]), pl.INDEX)
-        for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
-            row_start = work * D + lane * STATE_TILE
-            s0 = seeds[row_start : row_start + STATE_TILE, 0:D]
-        for c, (s_cur,) in pl.range((end - start) // CHUNK_TILE, init_values=(s0,)):
-            t0 = start + c * CHUNK_TILE
-            if c > 0 and pl.read(row_base, [t0]) == t0:
-                keep = 0.0
-            else:
-                keep = 1.0
-            row = ((t0 // CHUNK_TILE) * H + hh) * D
-            d0 = hh * D
-            dg0 = (hh // GRP) * D
-            g_last = pl.read(g_sum, [hh, t0 + CHUNK_TILE - 1])
+        `row_base` marks where each sequence begins, which is where the recurrence resets. A
+        row whose span is one sequence never sees it fire -- inside a row `row_base[t0]` is
+        the row's own start, which only equals `t0` at the chunk this loop starts from, and
+        that chunk is excluded. It is read so that one program serves a single packed call
+        and a multi-row one alike.
+        """
+        k.bind_dynamic(0, T_DYN)
+        w.bind_dynamic(0, T_DYN)
+        u.bind_dynamic(0, T_DYN)
+        g_sum.bind_dynamic(1, T_DYN)
+        row_base.bind_dynamic(0, T_DYN)
+        state_rows.bind_dynamic(0, ROWS_DYN)
+        row_ends.bind_dynamic(0, ROWS_DYN)
+        state.bind_dynamic(0, STATE_DYN)
+        v_new.bind_dynamic(0, T_DYN)
+        final_state.bind_dynamic(0, FSTATE_DYN)
+        t_dim = pl.tensor.dim(k, 0)
+        rows = pl.tensor.dim(state_rows, 0)
+        k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
+        w_flat = pl.reshape(w, [t_dim, VAL_WIDTH])
+        u_flat = pl.reshape(u, [t_dim, VAL_WIDTH])
+        v_flat = pl.reshape(v_new, [t_dim, VAL_WIDTH])
+        fs_2d = pl.reshape(final_state, [pl.tensor.dim(final_state, 0) * heads * D, D])
+        pairs = rows * heads
+        seeds = pl.create_tensor([pairs * D, D], dtype=pl.FP32)
+        published = pl.create_tensor([pairs * D, D], dtype=pl.FP32)
+        aivs = pl.cast(pl.system.available_aiv_count(), pl.INDEX)
+        vector_blocks = pl.min(pairs, aivs)
+        for blk in pl.spmd(vector_blocks, name_hint="chunk_h_resume"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for seed_idx in pl.range(blk, pairs, workers):
+                owner = seed_idx // heads
+                hh0 = seed_idx % heads
+                state_row = pl.cast(pl.read(state_rows, [owner]), pl.INDEX)
+                crow = seed_idx * D
+                frow = (state_row * heads + hh0) * D
+                for v0 in pl.range(0, D, HANDOFF_TILE):
+                    seed_band = fs_2d[frow + v0 : frow + v0 + HANDOFF_TILE, 0:D]
+                    seeds[crow : crow + D, v0 : v0 + HANDOFF_TILE] = pl.transpose(seed_band, 0, 1)
 
-            for state_aiv in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                sr0 = state_aiv * STATE_TILE
-                # The reset scales before the cast: a scalar multiply widens its
-                # tensor to the scalar's FP32, which the cube refuses against FP16 W.
-                s_keep = pl.mul(s_cur, keep)
-                s16 = pl.cast(s_keep, target_type=pl.FP16, mode="rint")
-                state[row + sr0 : row + sr0 + STATE_TILE, 0:D] = s16   # state ENTERING this chunk
-                s16_full = pl.aic_gather(s16)                          # the cube needs both halves
-            wc = w_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D]
-            ws = pl.matmul(wc, s16_full, out_dtype=pl.FP32)
+        clusters = pl.cast(pl.system.available_cluster_count(), pl.INDEX)
+        mixed_blocks = pl.min(pairs, pl.min(clusters, aivs // AIV_LANES))
+        for blk in pl.spmd(mixed_blocks, name_hint="chunk_h",
+                           optimizations=[pl.cross_core_slot(slot_num=1)]):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for work in pl.range(blk, pairs, workers):
+                owner = work // heads
+                hh = work % heads
+                end = pl.cast(pl.read(row_ends, [owner]), pl.INDEX)
+                if owner == 0:
+                    start = 0
+                else:
+                    start = pl.cast(pl.read(row_ends, [owner - 1]), pl.INDEX)
+                for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                    row_start = work * D + lane * STATE_TILE
+                    s0 = seeds[row_start : row_start + STATE_TILE, 0:D]
+                for c, (s_cur,) in pl.range((end - start) // CHUNK_TILE, init_values=(s0,)):
+                    t0 = start + c * CHUNK_TILE
+                    if c > 0 and pl.read(row_base, [t0]) == t0:
+                        keep = 0.0
+                    else:
+                        keep = 1.0
+                    row = ((t0 // CHUNK_TILE) * heads + hh) * D
+                    d0 = hh * D
+                    dg0 = (hh // GRP) * D
+                    g_last = pl.read(g_sum, [hh, t0 + CHUNK_TILE - 1])
 
-            # S = exp(g_last) * S + K^T @ (coeff * V_new). The decay goes on V, not
-            # on K: K^T (V c) == (K c)^T V. A matmul whose transposed operand came
-            # from the vector unit cannot be lowered (pypto#2902).
-            for v_aiv in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                r0 = v_aiv * ROW_TILE
-                # coeff[i] = exp(g_last - g_i), argument <= 0
-                g_lane = g_sum[hh : hh + 1, t0 + r0 : t0 + r0 + ROW_TILE]
-                zero_row = pl.full([1, ROW_TILE], dtype=pl.FP32, value=0.0)
-                neg_g = pl.sub(zero_row, g_lane)
-                # exp before the [1,C]->[C,1] reshape, not after (pypto#2947)
-                coeff = pl.reshape(pl.exp(pl.add(neg_g, g_last)), [ROW_TILE, 1])
-                uc = u_flat[t0 + r0 : t0 + r0 + ROW_TILE, d0 : d0 + D]
-                vc = pl.sub(pl.cast(uc, target_type=pl.FP32), pl.aiv_shard(ws))   # V_new = U - W @ S
-                vc16 = pl.cast(vc, target_type=pl.FP16, mode="rint")
-                v_flat[t0 + r0 : t0 + r0 + ROW_TILE, d0 : d0 + D] = vc16
-                vs = pl.row_expand_mul(vc, coeff)
-                vs16 = pl.cast(vs, target_type=pl.FP16, mode="rint")
-                vs16_full = pl.aic_gather(vs16)
-            kc = k_flat[t0 : t0 + CHUNK_TILE, dg0 : dg0 + D]
-            kv = pl.matmul(kc, vs16_full, a_trans=True, out_dtype=pl.FP32)
+                    for state_aiv in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                        sr0 = state_aiv * STATE_TILE
+                        # The reset scales before the cast: a scalar multiply widens its
+                        # tensor to the scalar's FP32, which the cube refuses against FP16 W.
+                        s_keep = pl.mul(s_cur, keep)
+                        s16 = pl.cast(s_keep, target_type=pl.FP16, mode="rint")
+                        state[row + sr0 : row + sr0 + STATE_TILE, 0:D] = s16   # state ENTERING this chunk
+                        s16_full = pl.aic_gather(s16)                          # the cube needs both halves
+                    wc = w_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D]
+                    ws = pl.matmul(wc, s16_full, out_dtype=pl.FP32)
 
-            for _ in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                # decay = exp(g_last) on every row, so the lane builds its own width
-                zero_d = pl.full([1, STATE_TILE], dtype=pl.FP32, value=0.0)
-                decay = pl.reshape(pl.exp(pl.add(zero_d, g_last)), [STATE_TILE, 1])
-                decay = pl.mul(decay, keep)
-                s_next = pl.add(pl.row_expand_mul(s_cur, decay), pl.aiv_shard(kv))
-            s_end, = pl.yield_(s_next)
-        for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
-            row_start = work * D + lane * STATE_TILE
-            published[row_start : row_start + STATE_TILE, 0:D] = s_end
+                    # S = exp(g_last) * S + K^T @ (coeff * V_new). The decay goes on V, not
+                    # on K: K^T (V c) == (K c)^T V. A matmul whose transposed operand came
+                    # from the vector unit cannot be lowered (pypto#2902).
+                    for v_aiv in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                        r0 = v_aiv * ROW_TILE
+                        # coeff[i] = exp(g_last - g_i), argument <= 0
+                        g_lane = g_sum[hh : hh + 1, t0 + r0 : t0 + r0 + ROW_TILE]
+                        zero_row = pl.full([1, ROW_TILE], dtype=pl.FP32, value=0.0)
+                        neg_g = pl.sub(zero_row, g_lane)
+                        # exp before the [1,C]->[C,1] reshape, not after (pypto#2947)
+                        coeff = pl.reshape(pl.exp(pl.add(neg_g, g_last)), [ROW_TILE, 1])
+                        uc = u_flat[t0 + r0 : t0 + r0 + ROW_TILE, d0 : d0 + D]
+                        vc = pl.sub(pl.cast(uc, target_type=pl.FP32), pl.aiv_shard(ws))   # V_new = U - W @ S
+                        vc16 = pl.cast(vc, target_type=pl.FP16, mode="rint")
+                        v_flat[t0 + r0 : t0 + r0 + ROW_TILE, d0 : d0 + D] = vc16
+                        vs = pl.row_expand_mul(vc, coeff)
+                        vs16 = pl.cast(vs, target_type=pl.FP16, mode="rint")
+                        vs16_full = pl.aic_gather(vs16)
+                    kc = k_flat[t0 : t0 + CHUNK_TILE, dg0 : dg0 + D]
+                    kv = pl.matmul(kc, vs16_full, a_trans=True, out_dtype=pl.FP32)
 
-    for out_idx in pl.spmd(rows * H, name_hint="chunk_h_handoff"):
-        owner = out_idx // H
-        hh2 = out_idx % H
-        state_row = pl.cast(pl.read(state_rows, [owner]), pl.INDEX)
-        crow = out_idx * D
-        frow = (state_row * H + hh2) * D
-        for v0 in pl.range(0, D, HANDOFF_TILE):
-            band = pl.slice(published, [D, HANDOFF_TILE], [crow, v0])
-            fs_2d[frow + v0 : frow + v0 + HANDOFF_TILE, 0:D] = pl.transpose(band, 0, 1)
-    return final_state, state, v_new
+                    for _ in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                        # decay = exp(g_last) on every row, so the lane builds its own width
+                        zero_d = pl.full([1, STATE_TILE], dtype=pl.FP32, value=0.0)
+                        decay = pl.reshape(pl.exp(pl.add(zero_d, g_last)), [STATE_TILE, 1])
+                        decay = pl.mul(decay, keep)
+                        s_next = pl.add(pl.row_expand_mul(s_cur, decay), pl.aiv_shard(kv))
+                    s_end, = pl.yield_(s_next)
+                for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                    row_start = work * D + lane * STATE_TILE
+                    published[row_start : row_start + STATE_TILE, 0:D] = s_end
+
+        for blk in pl.spmd(vector_blocks, name_hint="chunk_h_handoff"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for out_idx in pl.range(blk, pairs, workers):
+                owner = out_idx // heads
+                hh2 = out_idx % heads
+                state_row = pl.cast(pl.read(state_rows, [owner]), pl.INDEX)
+                crow = out_idx * D
+                frow = (state_row * heads + hh2) * D
+                for v0 in pl.range(0, D, HANDOFF_TILE):
+                    band = pl.slice(published, [D, HANDOFF_TILE], [crow, v0])
+                    fs_2d[frow + v0 : frow + v0 + HANDOFF_TILE, 0:D] = pl.transpose(band, 0, 1)
+        return final_state, state, v_new
+
+    return _gdn_chunk_h_final
 
 
-gdn_chunk_h_final = pl.jit.inline(_gdn_chunk_h_final)
-gdn_chunk_h_final_test = pl.jit(_gdn_chunk_h_final)
+gdn_chunk_h_final = build_kernel(inline=True)
+gdn_chunk_h_final_test = build_kernel()
 
 
 _INPUTS: dict = {}

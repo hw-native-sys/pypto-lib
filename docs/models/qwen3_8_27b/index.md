@@ -9,11 +9,16 @@ Qwen3.8-27B interleaves three Gated DeltaNet layers with one gated-attention
 layer, `LLLA` repeated sixteen times over 64 layers, so 48 of its layers run the
 operators in this directory.
 
+Run the commands below from the repository root with the root on `PYTHONPATH`
+(for example, `export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"`).
+
 ## Model configuration
 
 [config.py](../../../models/qwen3_8_27b/config.py) carries the values from the
 published `config.json` under their HuggingFace names, so they can be checked
-against it without a translation table.
+against it without a translation table. The prefill and decode factories
+default to `QWEN3_8_27B`. Pass `config=QWEN3_5_0_8B` to use the
+[Qwen3.5-0.8B dimensions](../qwen3_5_0_8b/index.md#serving-interface).
 
 | Property | Value |
 | --- | --- |
@@ -356,6 +361,17 @@ performance against the default vendor configuration must be remeasured after
 kernel changes.
 
 ## Validating and benchmarking
+
+From the repository root, run the [GDN prefill benchmark](../qwen3_5_0_8b/index.md#benchmark-gated-deltanet-prefill)
+with `--model Qwen3.8-27B` or use `--model both` to include Qwen3.5-0.8B.
+
+```bash
+python -m models.qwen3_8_27b.bench_gdn --model Qwen3.8-27B -d "$TASK_DEVICE" --seq-len 4096,8192
+```
+
+Use `-p a5` to select A5 instead of the default A2/A3 backend.
+With `--model Qwen3.8-27B`, you can also time individual block kernels
+with `--stages quant_x,in_proj_qkv,in_proj_z,in_proj_ab,short_conv,qk_norm_gate,gated_rmsnorm,out_proj`.
 
 Each operator file provides a golden and validation entry. The delta-rule
 entries share the Torch stage operations in

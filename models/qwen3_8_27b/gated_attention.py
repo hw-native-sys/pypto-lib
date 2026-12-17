@@ -18,16 +18,11 @@ four shapes; the other three operators are this stage's own.
 """
 import pypto.language as pl
 
-import a8w8_linear
-import attn_core
-import prefill_kv_read
-import prefill_kv_write
-import utils
-from attn_core import qwen3_attn_core
-from attn_gate_quant import qwen3_attn_gate_quant
-from qk_rmsnorm_rope import qwen3_qk_rmsnorm_rope
-from quant_x import gdn_quant_x
-from config import KV_PAGE_SIZE, QWEN3_8_27B
+from models.qwen3_8_27b import (
+    a8w8_linear, attn_core, prefill_kv_read, prefill_kv_write, utils, attn_gate_quant, qk_rmsnorm_rope,
+    quant_x,
+)
+from models.qwen3_8_27b.config import KV_PAGE_SIZE, QWEN3_8_27B
 
 # model config
 HIDDEN = QWEN3_8_27B.hidden_size
@@ -66,13 +61,21 @@ def _patch(blocks: int, cap: int = MAX_GROUP) -> int:
     return 1
 
 
-def build_kernel(t: int, max_pages: int, rows: int = 1, inline: bool = False):
+def build_kernel(t: int, max_pages: int, rows: int = 1, inline: bool = False, *, config=QWEN3_8_27B):
     """The mixer at one shape, over `rows` requests packed into one token extent.
 
     Eight operators as inlined callees. Each request owns its own paged cache; one
     request is the same program with a one-entry descriptor set, so there is no separate
     single-owner builder and standalone validation runs the composed implementation.
     """
+    HIDDEN = config.hidden_size
+    HQ, HKV = config.num_attention_heads, config.num_key_value_heads
+    O_WIDTH, KV_WIDTH = config.attention_q_width, config.attention_kv_width
+    QG_WIDTH = 2 * O_WIDTH
+    op_quant = quant_x.build_kernel(hidden=HIDDEN, inline=True)
+    op_rope = qk_rmsnorm_rope.build_kernel(heads=HQ, kv_heads=HKV, inline=True)
+    op_attn = attn_core.build_kernel(HQ, HKV, inline=True)
+    op_gate = attn_gate_quant.build_kernel(HQ, inline=True)
     if t % attn_core.KV_TILE or rows < 1 or rows * max_pages < t // KV_PAGE_SIZE:
         raise ValueError("packed attention needs whole KV tiles and sufficient cache pages")
     if attn_core.KV_TILE % KV_PAGE_SIZE:
@@ -96,8 +99,8 @@ def build_kernel(t: int, max_pages: int, rows: int = 1, inline: bool = False):
     op_o = a8w8_linear.build_kernel(m=t, k=O_WIDTH, n=HIDDEN, name="o_proj", inline=True,
                                     m_tile=M_TILE, n_tile=N_TILE, k_tile=K_TILE,
                                     m_group=m_group, n_group=2, ring_slots=RING_SLOTS)
-    kv_write = prefill_kv_write.build_kernel(t=t, rows=rows, max_pages=max_pages, inline=True)
-    kv_read = prefill_kv_read.build_kernel(rows=rows, max_pages=max_pages, inline=True)
+    kv_write = prefill_kv_write.build_kernel(t=t, rows=rows, max_pages=max_pages, kv_width=KV_WIDTH, inline=True)
+    kv_read = prefill_kv_read.build_kernel(rows=rows, max_pages=max_pages, kv_width=KV_WIDTH, inline=True)
     bias_width = 2 * attn_core.KV_TILE - attn_core.ROW_TILE
 
     @(pl.jit.inline if inline else pl.jit)
@@ -130,7 +133,7 @@ def build_kernel(t: int, max_pages: int, rows: int = 1, inline: bool = False):
         v_pages.bind_dynamic(0, prefill_kv_write.KVROWS_DYN)
         x_q = pl.create_tensor([t, HIDDEN], dtype=pl.INT8)
         x_scale = pl.create_tensor([1, t], dtype=pl.FP32)
-        gdn_quant_x(x, x_q, x_scale)
+        op_quant(x, x_q, x_scale)
         qg = pl.create_tensor([t, QG_WIDTH], dtype=pl.BF16)
         k = pl.create_tensor([t, KV_WIDTH], dtype=pl.BF16)
         v = pl.create_tensor([t, KV_WIDTH], dtype=pl.BF16)
@@ -139,7 +142,7 @@ def build_kernel(t: int, max_pages: int, rows: int = 1, inline: bool = False):
         op_v(x_q, x_scale, w_v, w_v_scale, v)
         q_rot = pl.create_tensor([t, O_WIDTH], dtype=pl.BF16)
         k_rot = pl.create_tensor([t, KV_WIDTH], dtype=pl.BF16)
-        qwen3_qk_rmsnorm_rope(qg, k, q_norm_w, k_norm_w, rope_cos, rope_sin, q_rot, k_rot)
+        op_rope(qg, k, q_norm_w, k_norm_w, rope_cos, rope_sin, q_rot, k_rot)
         kv_write(k_rot, v, row_base, row_owner, page_bases,
                  block_table, layer_base, k_pages, v_pages)
         scratch_rows = rows * max_pages * KV_PAGE_SIZE
@@ -147,11 +150,11 @@ def build_kernel(t: int, max_pages: int, rows: int = 1, inline: bool = False):
         v_all = pl.create_tensor([scratch_rows, KV_WIDTH], dtype=pl.BF16)
         kv_read(k_pages, v_pages, block_table, visible_pages, layer_base, k_all, v_all)
         attended = pl.create_tensor([t, O_WIDTH], dtype=pl.BF16)
-        qwen3_attn_core(q_rot, k_all, v_all, mask_bias, row_base, row_owner,
+        op_attn(q_rot, k_all, v_all, mask_bias, row_base, row_owner,
                         page_bases, attended)
         act_q = pl.create_tensor([t, O_WIDTH], dtype=pl.INT8)
         act_scale = pl.create_tensor([1, t], dtype=pl.FP32)
-        qwen3_attn_gate_quant(attended, qg, act_q, act_scale)
+        op_gate(attended, qg, act_q, act_scale)
         op_o(act_q, act_scale, w_o, w_o_scale, out)
         return k_pages, v_pages, out
 
@@ -179,7 +182,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, starts: tuple[int, ...] = (0,),
     import torch
     from golden import ScalarSpec, TensorSpec
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     if not starts or len(starts) != len(bases):
         raise ValueError("packed attention needs one page base per row start")
@@ -249,7 +252,7 @@ def row_spans(tensors, t: int | None = None):
 
 def owner_prefix(tensors, pool, owner: int, first: int):
     """The cache rows an owner held before this chunk, read from the pool the gate holds."""
-    import reference
+    from models.qwen3_8_27b import reference
 
     if not first:
         return None, None
@@ -262,7 +265,7 @@ def golden_qwen3_gated_attention(tensors):
     """Each packed request as an independent sequence over its own paged cache."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     weights = {name: tensors[name] for name in INPUT_NAMES}
     base = int(tensors["layer_base"])
@@ -289,7 +292,7 @@ def compare_out(actual, expected, inputs=None, expected_outputs=None, **_kwargs)
     cancel, so an element-wise bound calls a correct kernel wrong. The truth ratio is a
     diagnostic -- gating on it alone accepts an output mirrored across the truth.
     """
-    import reference
+    from models.qwen3_8_27b import reference
 
     if inputs is None or expected_outputs is None:
         return False, "packed attention needs its input cache to score every owner"
@@ -327,7 +330,7 @@ def compare_cache(name: str):
     def compare(actual, expected, inputs=None, expected_outputs=None, **_kwargs):
         import torch
 
-        import reference
+        from models.qwen3_8_27b import reference
 
         if inputs is None or expected_outputs is None:
             return False, f"{name}: packed cache ownership descriptors are missing"
