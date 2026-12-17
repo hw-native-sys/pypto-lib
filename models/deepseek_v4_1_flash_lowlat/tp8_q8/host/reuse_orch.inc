@@ -1,0 +1,151 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+// Executed by the native HOST builder on the caller's thread. Static
+// reuse ranges and the original data-flow references are generated on
+// the CPU from the verified unmodified HBG. All intermediate allocation
+// requests still go to Simpler. The streaming runner requires its retained
+// heap mode so those addresses never move after binding.
+const auto device_table=orch_args.scalar<uint64_t>(@DEVICE_INDEX@);
+auto host_words=reinterpret_cast<uint64_t*>(orch_args.scalar<uint64_t>(@HOST_INDEX@));
+auto checked=[](bool condition) { if(!condition)__builtin_trap(); };
+checked(host_words!=nullptr && device_table!=0 && seq<q8frame::Steps);
+auto frame_base=host_words+q8frame::Header+seq*q8frame::StepWords;
+static constexpr int16_t retained[@TOTAL@]={@PICKS@};
+static constexpr int16_t finish[@TOTAL@]={@FINISH@};
+static constexpr int16_t fans[@TOTAL@][@FANIN@]={@FANS@};
+TaskId history[@TOTAL@];
+Tensor counts[6];
+int offset=0;
+auto remember=[&](TaskOutputTensors values) {
+    checked(offset<@TOTAL@);
+    history[offset++]=values.task_id();
+    return values;
+};
+auto allocate=[&](const auto&... list) {return remember(alloc_tensors(list...));};
+auto dummy=[&](const CoreTaskArgs& p) {return remember(rt_submit_dummy_task(p));};
+auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
+    using namespace q8frame;
+    const int loc=offset;
+    checked(loc<@TOTAL@);
+    TaskId deps[128];
+    unsigned n=0;
+    for(int v:fans[loc]) {
+        if(!v)break;
+        checked(v>0 && v-1<loc && history[v-1].is_valid());
+        deps[n++]=history[v-1];
+    }
+    const int kept=retained[loc]-1;
+    if(kept<-100) {
+        // Reuse the ordinary attention signature in slot 5 and put
+        // the selected-cache and query inputs in the vacant slot 3.
+        const int layer=-kept-101;
+        checked(layer>1 && layer<40 && starts_at_exchange(layer) && !n);
+        checked(args.tensor_count()==24 && !args.scalar_count() && !args.has_error());
+        constexpr int order[]={15,5,16,6,7,8,9,10,11,12,13,14,17,18,19,20,21,22,23};
+        for(int op=3;op<=5;op+=2) {
+            uint64_t* row=frame_base+(layer*Ops+op)*Slots;
+            const int nt=op==3?5:19;
+            for(int t=0;t<nt;++t) {
+                const auto& item=args.tensor(op==3?t:order[t]).ref();
+                checked(item.buffer.addr && item.numel() && item.nbytes()<=item.buffer.size);
+                row[t]=item.buffer.addr;
+                row[24+t]=item.start_offset;
+            }
+            row[44]=nt;
+            row[45]=0;
+            row[46]=mk.aic_kernel_id;
+            row[47]=OpMagic+layer*Ops+op;
+        }
+        return remember(TaskOutputTensors());
+    }
+    if(kept<-1) {
+        const int prior=-kept-2;
+        checked(prior>=36 && prior<=38 && !n && args.tensor_count()==2 && args.scalar_count()==2);
+        uint64_t* row=frame_base+(prior*Ops+15)*Slots;
+        const auto& output=args.tensor(1).ref();
+        checked(row[44]==3 && !row[45] && output.buffer.addr && !output.start_offset);
+        uint64_t limits[2]{};
+        args.pack_scalars(limits);
+        checked(limits[0]==8 && limits[1]==uint64_t(prior-36)*5120);
+        row[3]=output.buffer.addr;
+        row[4]=limits[1];
+        row[44]=4;
+        row[45]=1;
+        return remember(TaskOutputTensors());
+    }
+    if(kept<0) {
+        if(n) {
+            checked(n+args.explicit_dep_count()<=128);
+            for(unsigned d=0;d<args.explicit_dep_count();++d)deps[n++]=args.explicit_dep(d);
+            args.set_dependencies(nullptr,0);
+            args.set_dependencies(deps,n);
+        }
+        return remember(rt_submit_task(mk,args));
+    }
+    const int idx=kept%Ops;
+    const int layer=kept/Ops;
+    const int local=finish[loc]>>4;
+    const int total=finish[loc]&15;
+    checked(kept<Layers*Ops && local>=0 && local<int(sizeof(counts)/sizeof(counts[0])));
+    uint64_t* row=frame_base+kept*Slots;
+    const int nt=args.tensor_count(),ns=args.scalar_count();
+    checked(nt>0 && nt<=20 && nt+ns<=24 && !args.has_error());
+    for(int t=0;t<nt;++t) {
+        const auto& tensor=args.tensor(t).ref();
+        checked(tensor.buffer.addr && tensor.numel() && tensor.nbytes()<=tensor.buffer.size);
+        row[t]=tensor.buffer.addr;
+        row[t+24]=tensor.start_offset;
+    }
+    args.pack_scalars(row+nt);
+    row[44]=nt;
+    row[45]=ns;
+    row[46]=mk.aic_kernel_id>=0?mk.aic_kernel_id:mk.aiv0_kernel_id;
+    row[47]=OpMagic+kept;
+    checked(idx>=8 || !starts_at_exchange(layer) || index_prologue(layer,idx));
+    if(idx==17) {
+        // Expose the six independent count handles needed by post-DFX
+        // inspection. Unused handles reference this frame's own temporaries.
+        if(!local) {
+            counts[1]=args.tensor(6).ref();
+            counts[2]=args.tensor(8).ref();
+            counts[3]=args.tensor(13).ref();
+            counts[4]=args.tensor(14).ref();
+            counts[5]=args.tensor(15).ref();
+        }
+        counts[local]=args.tensor(7).ref();
+    }
+    if(total==0) {
+        checked(n==0);
+        return remember(TaskOutputTensors());
+    }
+    const bool adjacent=idx==4 && index_prologue(layer,idx);
+    const int first=layer-local-int(adjacent);
+    checked((idx==18 || adjacent) && total==local+1 && total>=1 && total<=6 && n>0);
+    CoreTaskArgs packet;
+    for(const auto& tensor:counts)packet.add_inout(tensor);
+    packet.add_scalar(device_table+8*(Header+seq*StepWords+first*LayerWords));
+    packet.add_scalar(int32_t(total));
+    packet.add_scalar(int32_t(first));
+    packet.launch_spec.set_block_num(32);
+    packet.launch_spec.set_require_sync_start(true);
+    packet.set_allow_early_resolve(true);
+    packet.set_dependencies(deps,n);
+    MixedKernels entry={@CUBE@,@VECTOR@,@VECTOR@};
+    return remember(rt_submit_task(entry,packet));
+};
+auto launch_aiv=[&](int id,CoreTaskArgs& a) {
+    MixedKernels single;
+    single.aiv0_kernel_id=id;
+    return launch(single,a);
+};
+auto launch_aic=[&](int id,CoreTaskArgs& a) {
+    MixedKernels single;
+    single.aic_kernel_id=id;
+    return launch(single,a);
+};

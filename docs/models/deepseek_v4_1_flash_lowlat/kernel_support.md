@@ -23,3 +23,29 @@ The model compiles from PyPTO and the C++ files registered with `@pl.jit.extern`
 | Gate reference, Torch code generation | The Torch backend lacks `tile.mrgsort_format2`, so the CPU validation suite skips this emulation test. | Run the compiled `gate.py` case on A5 and compare target Top6 and draft Top3 with Torch. |
 | CCU AllGather, experimental host graph | The generated CCU task requests an asynchronous context but its launch descriptor omits `may_defer`. | Use PyPTO mesh puts and completion counters. No change to the runtime descriptors is required. |
 | Explicit incore rank-three store and indexed argument to an SPMD wrapper, experimental lowering | Storing a reshaped `[2, 1, 16]` tile can omit one partition size. Passing `x[i]` directly to an explicit incore call in an SPMD context can fail argument mapping. | The mesh uses inline PyPTO helpers. For explicit incore probes use a two-dimensional view and bind the input slice before opening the SPMD region. |
+
+## Resident TP8
+
+The [seven-proposal entry](index.md#resident-tp8-decode-with-seven-dspark-proposals) specializes the 1017 handoff. Its CCEC sources live in `tp8_q8/kernels`. PyPTO can compile a reusable header as a standalone entry or include the same implementation in `layer_chain.cpp`. The MX activation variants select different layouts at compile time.
+
+The CPU evaluates PyPTO's tensor views and records the dependencies between tasks. Each decode step uses 13 mixed layer launches, each with 32 Cube blocks and 64 Vector lanes. A launch covers up to six layers. The final four target layers run together and save the three intermediate DSpark inputs before reusing the residual buffers.
+
+The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the next index query. The Vector lanes keep the collapsed W2 result in UB while the Cubes prefetch weights into L1. They compute the next normalization, Q and KV projections, HC mix and index projection before the launch ends. Layer 14 prepares its query after Engram. Score computation and top-k selection retain their own tasks.
+
+At all eight index refreshes, the following launch starts by gathering the selected keys while the Cubes project Q_B. Attention and both output projections run in that same launch. For WO_B and W2 inside a layer chain, each rank publishes an epoch after its local contributions have retired. Readers fetch those contributions and accumulate them in rank order.
+
+On target layers 2 through 39, the Cubes publish WO_B completion directly after the FIX barrier. Each of the 32 Cubes notifies one peer for two token rows, four rows apart. The Vector lanes can start polling while the projection finishes. Each reader waits for every rank, including its own, before fetching the contributions. After W2 the Vector lanes still publish the epochs themselves.
+
+For each target token on layers 2 through 39, two of the four Cube blocks load WO_A weights during attention. The other two load WO_B first. Each block can read the first two value tiles before the softmax probabilities arrive. The Vector lanes publish the five sets of softmax statistics before the last attention products finish. They fold the denominator with the sink during that wait and combine the numerators in their original order once the products arrive.
+
+The target and draft read the input embedding locally. At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They reset five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
+
+The first token selects six distinct target experts or three draft experts. Its choices keep their positions during token-ordered compaction. The first 27 target groups or nine draft groups can therefore start W13 during the scan. Each group loads the associated MX scales, expands two weight packets and runs the first eight K256 matrix multiplies. The remaining work uses the final compact list. The order of expert accumulation stays unchanged.
+
+During routed W13, the Cube keeps the first 2,048 activation channels in L0A and rotates the remaining packets through the other half. It loads the next expert's MX scales while the current projection runs. After the final job has copied channels 3,072 through 4,095 to L0A, the shared W2 input and weights can occupy the first 64 KiB of the old L1 activation. The shared projection starts while the Vector lanes finish the last activation. Both lanes acknowledge completion before the shared result is published.
+
+Each Vector lane that handled a W13 job expands the first two routed W2 weight tiles in the former W13 buffer. It waits for both packed reads and the last transfer out of that buffer. The Cube still consumes each W2 input only after the corresponding activation is ready. Groups with no W13 job expand all their W2 tiles in the regular loop.
+
+The target and draft heads move FP32 projection results from L0C into UB. Vector lanes round to BF16 before comparing target logits or adding the recurrent draft scores. Ties select the smallest global vocabulary ID. The draft head performs all seven dependent Markov iterations and publishes the proposal distributions.
+
+The native runner waits briefly for HBM from previous jobs to become available. All eight ranks reserve their tensors before any rank uploads its weights. The runner binds the rank-local tensors and peer window addresses once. The host adapter keeps intermediate allocations live across the recorded steps. The static calendar checks the block count and lane mask of each task before using its timing hints.

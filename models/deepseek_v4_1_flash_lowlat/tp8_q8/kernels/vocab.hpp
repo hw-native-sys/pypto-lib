@@ -1,0 +1,105 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+// BF16 16 x 5120 by 5120 x 16160 NZ. One contiguous vocabulary
+// segment per cube. Hold all selected rows in L1 and stripe each K
+// pair over four independent output tiles before advancing K.
+#include "core.hpp"
+namespace fast::vocab {
+constexpr int K = 5120, Shard = 16160, Columns = 512, Last = Shard - 31 * Columns;
+constexpr int TileN = 128, TileK = 256, Panel = TileN * TileK * 2;
+constexpr int Pages = 5, B = 16 * K * 2;
+static_assert(Last == 288 && B + Pages * Panel <= 512 * 1024);
+#ifdef __DAV_CUBE__
+template <int Tiles> __aicore__ inline void blocks(bytes weight) {
+    constexpr int Count = K / TileK * Tiles;
+    static_assert(Tiles == 2 || Tiles == 4);
+    // Five independently fenced 64 KiB panels. Each 16-column NZ
+    // strip is contiguous for two 128-wide K contributions.
+    for (int t = 0; t < Count + Pages - 1; ++t) {
+        if (t < Count) {
+            const int page = t % Pages, n = t % Tiles, k = t / Tiles;
+            if (t >= Pages)
+                take<PIPE_MTE1, PIPE_MTE2>(page);
+            auto src = weight + n * (K * TileN * 2) + k * (TileK * 32);
+            copy_gm_to_cbuf_align_v2((block)(uint64_t)(B + page * Panel), src, 0, 8, 8192, 0, 0, false, 6,
+                                     K * 32, 8192);
+            signal<PIPE_MTE2, PIPE_MTE1>(page);
+        }
+        if (t >= Pages - 1) {
+            const int i = t - Pages + 1, page = i % Pages, n = i % Tiles, k = i / Tiles;
+            if (i)
+                take<PIPE_M, PIPE_MTE1>(0);
+            if (i % (4 * Tiles) == 0) {
+                auto a = (__ca__ uint16_t *)(uint64_t)((k & 4) * 8192);
+                auto x = (__cbuf__ uint16_t *)(uint64_t)(k * 8192);
+                load_cbuf_to_ca(a, x, 0, 0, 1, 64, 1, 1, false);
+            }
+            take<PIPE_MTE2, PIPE_MTE1>(page);
+            auto w = (__cbuf__ uint16_t *)(uint64_t)(B + page * Panel);
+#pragma unroll
+            for (int p = 0; p < 2; ++p) {
+                if (p && i)
+                    take<PIPE_M, PIPE_MTE1>(1);
+                auto b = (__cb__ uint16_t *)(uint64_t)(p * 32768);
+                load_cbuf_to_cb(b, w, p * 8, 0, 8, 8, 16, 8, true);
+                if (p && i + Pages < Count)
+                    signal<PIPE_MTE1, PIPE_MTE2>(page);
+                order<PIPE_MTE1, PIPE_M>(p);
+                auto a = (__ca__ bfloat16_t *)(uint64_t)((k & 7) * 8192 + p * 4096);
+                auto c = (__cc__ float *)(uint64_t)(n * 16 * TileN * 4);
+                mad(c, a, (__cb__ bfloat16_t *)b, 16, 128, TileN, 0, false, false, k == 0 && !p);
+                if (i + 1 < Count)
+                    signal<PIPE_M, PIPE_MTE1>(p);
+            }
+        }
+    }
+}
+__aicore__ inline void last32(bytes w) {
+    // The original 32-column tail uses 20 K=256 contributions.
+    pipe_barrier(PIPE_ALL);
+    to_l1(B, w, 32 * K * 2, 6);
+    order<PIPE_MTE2, PIPE_MTE1>();
+    for (int k = 0; k < K / TileK; ++k) {
+        const int p = k & 1;
+        auto a = (__ca__ uint16_t *)(uint64_t)(p * 8192);
+        auto b = (__cb__ uint16_t *)(uint64_t)(p * 16384);
+        if (k >= 2)
+            take<PIPE_M, PIPE_MTE1>(p);
+        load_cbuf_to_ca(a, (__cbuf__ uint16_t *)0, 0, k * 16, 1, 16, 1, 1, false);
+        load_cbuf_to_cb(b, (__cbuf__ uint16_t *)B, k * 16, 0, 16, 2, K / 16, 2, true);
+        order<PIPE_MTE1, PIPE_M>(p);
+        mad((__cc__ float *)(16 * 256 * 4), (__ca__ bfloat16_t *)a, (__cb__ bfloat16_t *)b, 16, 256, 32, 0,
+            false, false, !k);
+        if (k + 2 < K / TileK)
+            signal<PIPE_M, PIPE_MTE1>(p);
+    }
+}
+__aicore__ inline void project(bytes x, bytes w, int tile) {
+    SetLoop3Para();
+    set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
+    copy_gm_to_cbuf_multi_nd2nz((__cbuf__ uint16_t *)0, (__gm__ uint16_t *)x, 0, K * 2, 0, 16, K, 0, false);
+    order<PIPE_MTE2, PIPE_MTE1>();
+    auto local = w + tile * (Columns * K * 2);
+    if (tile != 31)
+        blocks<4>(local);
+    else {
+        blocks<2>(local);
+        last32(local + 256 * K * 2);
+    }
+    order<PIPE_M, PIPE_FIX>();
+}
+__aicore__ inline void store(__gm__ bfloat16_t *y, int tile) {
+    const uint64_t width = tile == 31 ? Last : Columns;
+    const uint64_t shape = (uint64_t(Shard) << 32) | (16ULL << 16) | (width << 4);
+    constexpr uint64_t mode = (uint64_t)QuantMode_t::F322BF16;
+    constexpr uint64_t ctrl = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | 16;
+    copy_matrix_cc_to_gm(y + tile * Columns, (__cc__ float *)0, shape, ctrl);
+}
+#endif
+} // namespace fast::vocab
