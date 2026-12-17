@@ -11,8 +11,10 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
+import re
 from pathlib import Path
 
 import pypto.language as pl
@@ -49,6 +51,16 @@ LANES = 64
 PROJECTION_SPLITS = 16
 PROJECTION_K_TILE = 256
 PROJECTION_L0_K_TILE = 64
+
+EMBEDDING_NORM_ROW_TILE = 16
+EMBEDDING_NORM_MIN_ROWS = 64 * EMBEDDING_NORM_ROW_TILE
+EMBEDDING_NORM_SCALE_TILE = 192  # 160 scale bytes per row padded to three 64-lane registers.
+CHUNKED_PROJECTION_M_TILE = 128
+CHUNKED_PROJECTION_STAGES = HC_DIM // PROJECTION_SPLITS // PROJECTION_K_TILE
+CHUNKED_PROJECTION_ROWS = 4096
+CHUNKED_PROJECTION_TILES_PER_CORE = CHUNKED_PROJECTION_ROWS // (2 * CHUNKED_PROJECTION_M_TILE)
+CHUNKED_PROJECTION_L1_SLOTS = 3
+CHUNKED_PROJECTION_LANE_ROWS = CHUNKED_PROJECTION_M_TILE // 2
 
 
 MHC_SOURCE = Path(__file__).parent / "kernels" / "mhc.cpp"
@@ -314,9 +326,9 @@ def mega_mhc_moe(
 def _hc_pre_reduce_mix(
     partials: pl.Tensor, squares: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
     pre: pl.Out[pl.Tensor], post: pl.Out[pl.Tensor], mix: pl.Out[pl.Tensor],
+    rows: pl.Scalar[pl.INDEX],
 ):
     """Reduce split-K projection and compute all three HC mixes in registers."""
-    rows = pl.tensor.dim(mix, 0)
     pre_flat = pl.tensor.view(pre, [1, rows * 4])
     post_flat = pl.tensor.view(post, [1, rows * 4])
     out = pl.tensor.view(mix, [rows, 16])
@@ -878,7 +890,7 @@ def _hc_pre_projection_aic(
                     if stage + 2 < (HC_DIM // PROJECTION_SPLITS // PROJECTION_K_TILE):
                         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, w_slot + 4, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot, core_type=pl.KernelType.AIC)
-                acc = pl.tile.matmul_acc(acc, left, right, init_cond=(stage == 0 and inner == 0), tf32_mode="round_away")
+                acc = pl.tile.matmul_acc(acc, left, right, init_cond=(stage == 0 and inner == 0), tf32_mode="round_even")
                 if stage < (HC_DIM // PROJECTION_SPLITS // PROJECTION_K_TILE) - 1 or inner < 2:
                     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot, core_type=pl.KernelType.AIC)
         pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 7, core_type=pl.KernelType.AIC)
@@ -1011,14 +1023,649 @@ def _hc_pre_projection(
     return partials, squares
 
 
-@pl.jit.inline(auto_scope=False)
-def hc_pre(
-    x: pl.Tensor, incoming: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
-    weight: pl.Tensor, pre: pl.Out[pl.Tensor], post: pl.Out[pl.Tensor], mix: pl.Out[pl.Tensor],
-    norm: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
-    projection_row_tile: pl.constexpr,
+@pl.jit.inline
+def _normalize_pair(
+    source: pl.Tile[[2, D], pl.BF16, pl.Mem.Vec], gamma: pl.Tile[[D], pl.BF16, pl.Mem.Vec],
+    destination: pl.Tile[[2, D], pl.BF16, pl.Mem.Vec],
 ):
-    """Produce HC mixes and native QKV activations in three SPMD tasks."""
+    """Reduce two rows, refine both inverse RMS values, then apply the shared gamma."""
+    x = pl.reshape(source, [2 * D])
+    x_bits = pl.reinterpret_view(x, pl.UINT32, shape=[D])
+    out = pl.reshape(destination, [2 * D])
+    rstd: pl.Tile[[64], pl.FP32, pl.MemRef("h_rstd"), pl.Mem.Vec] = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope(auto_sync=False):
+        for row in pl.hardware_loop(2):
+            full = pl.reg.full_mask(lanes=64)
+            upper_mask = pl.reg.broadcast(4294901760, lanes=64, dtype=pl.UINT32)
+            zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+            for part, (sum0, sum1, sum2, sum3) in pl.hardware_loop(D // 256, init_values=(zero, zero, zero, zero)):
+                offset = row * (D // 2) + part * 128
+                lo = pl.reg.load(x_bits, offset, lanes=64)
+                hi = pl.reg.load(x_bits, offset + 64, lanes=64)
+                x0 = pl.reg.interpret_cast(pl.reg.shift_lefts(lo, 16, full), dtype=pl.FP32)
+                x1 = pl.reg.interpret_cast(pl.reg.bitwise_and(lo, upper_mask, full), dtype=pl.FP32)
+                x2 = pl.reg.interpret_cast(pl.reg.shift_lefts(hi, 16, full), dtype=pl.FP32)
+                x3 = pl.reg.interpret_cast(pl.reg.bitwise_and(hi, upper_mask, full), dtype=pl.FP32)
+                sum0 = pl.reg.mula(sum0, x0, x0, full)
+                sum1 = pl.reg.mula(sum1, x1, x1, full)
+                sum2 = pl.reg.mula(sum2, x2, x2, full)
+                sum3 = pl.reg.mula(sum3, x3, x3, full)
+                sum0, sum1, sum2, sum3 = pl.yield_(sum0, sum1, sum2, sum3)
+            accum = pl.reg.add(pl.reg.add(pl.reg.add(sum0, sum1, full), sum2, full), sum3, full)
+            reduced = pl.reg.reduce_sum(accum, full, reassoc=True)
+            _ss = pl.reg.store(rstd, row, reduced)
+        pl.reg.mem_bar("VST_VLD")
+        full = pl.reg.full_mask(lanes=64)
+        one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+        total = pl.reg.load(rstd, 0, lanes=64)
+        # Compensated sum / 5120 + 1e-6, including the FP32 rounding residual of each constant.
+        inv_d_hi = pl.reg.broadcast(0.00019531250291038305, lanes=64, dtype=pl.FP32)
+        inv_d_lo = pl.reg.broadcast(-2.9103830348313486e-12, lanes=64, dtype=pl.FP32)
+        product = pl.reg.muls(total, 0.00019531250291038305, full)
+        variance = pl.reg.adds(product, 9.999999974752427e-07, full)
+        virtual_eps = pl.reg.sub(variance, product, full)
+        product_sum_error = pl.reg.sub(product, pl.reg.sub(variance, virtual_eps, full), full)
+        eps_sum_error = pl.reg.adds(pl.reg.neg(virtual_eps, full), 9.999999974752427e-07, full)
+        sum_error = pl.reg.add(product_sum_error, eps_sum_error, full)
+        product_error = pl.reg.mula(pl.reg.neg(product, full), total, inv_d_hi, full)
+        variance_error = pl.reg.add(product_error, sum_error, full)
+        variance_error = pl.reg.mula(variance_error, total, inv_d_lo, full)
+        variance_error = pl.reg.adds(variance_error, 2.5247572468697606e-15, full)
+        # Select the nearest quotient using the three fused division residuals.
+        denominator = pl.reg.sqrt(variance, full)
+        z = pl.reg.div(one, denominator, full)
+        sign = pl.reg.broadcast(2147483648, lanes=64, dtype=pl.UINT32)
+        encoded = pl.reg.bitwise_or(pl.reg.interpret_cast(z, dtype=pl.UINT32), sign, full)
+        is_zero = pl.reg.compares(z, 0.0, full, predicate="eq")
+        is_nonfinite = pl.reg.compares(encoded, 4286578688, full, predicate="ge")
+        special = pl.reg.mask_or(is_nonfinite, is_zero, full)
+        opposite = pl.reg.muls(denominator, -1.0, full)
+        signed = pl.reg.interpret_cast(z, dtype=pl.INT32)
+        previous = pl.reg.interpret_cast(pl.reg.adds(signed, -1, full), dtype=pl.FP32)
+        following = pl.reg.interpret_cast(pl.reg.adds(signed, 1, full), dtype=pl.FP32)
+        error = pl.reg.abs(pl.reg.mula(one, z, opposite, full), full)
+        previous_error = pl.reg.abs(pl.reg.mula(one, previous, opposite, full), full)
+        following_error = pl.reg.abs(pl.reg.mula(one, following, opposite, full), full)
+        lower = pl.reg.compare(error, previous_error, full, predicate="lt")
+        selected_error = pl.reg.select(lower, error, previous_error)
+        selected = pl.reg.select(lower, z, previous)
+        upper = pl.reg.compare(following_error, selected_error, full, predicate="lt")
+        rounded = pl.reg.select(upper, following, selected)
+        estimate = pl.reg.select(special, z, rounded)
+        squared = pl.reg.mul(estimate, estimate, full)
+        square_error = pl.reg.mula(pl.reg.neg(squared, full), estimate, estimate, full)
+        neg_v = pl.reg.neg(variance, full)
+        neg_err = pl.reg.neg(variance_error, full)
+        residual = pl.reg.mula(one, neg_v, squared, full)
+        residual = pl.reg.mula(residual, neg_v, square_error, full)
+        residual = pl.reg.mula(residual, neg_err, squared, full)
+        residual = pl.reg.mula(residual, neg_err, square_error, full)
+        refined = pl.reg.mula(estimate, pl.reg.muls(estimate, 0.5, full), residual, full)
+        _write_rstd = pl.reg.store(rstd, 0, refined, full)
+        pl.reg.mem_bar("VST_VLD")
+        for column in pl.hardware_loop(D // 128):
+            col = column * 128
+            w0 = pl.reg.convert(pl.reg.load(gamma, col, lanes=64), dtype=pl.FP32)
+            w1 = pl.reg.convert(pl.reg.load(gamma, col + 64, lanes=64), dtype=pl.FP32)
+            off_row0 = col
+            inv_row0 = pl.reg.broadcast(pl.reg.load(rstd, 0, lanes=1), lanes=64, dtype=pl.FP32)
+            v0_row0 = pl.reg.convert(pl.reg.load(x, off_row0, lanes=64), dtype=pl.FP32)
+            v1_row0 = pl.reg.convert(pl.reg.load(x, off_row0 + 64, lanes=64), dtype=pl.FP32)
+            scaled0_row0 = pl.reg.mul(pl.reg.mul(v0_row0, inv_row0, full), w0, full)
+            scaled1_row0 = pl.reg.mul(pl.reg.mul(v1_row0, inv_row0, full), w1, full)
+            bf0_row0 = pl.reg.convert(scaled0_row0, dtype=pl.BF16, rounding="R", saturate=True)
+            bf1_row0 = pl.reg.convert(scaled1_row0, dtype=pl.BF16, rounding="R", saturate=True)
+            _bf0_row0 = pl.reg.store(out, off_row0, bf0_row0, full)
+            _bf1_row0 = pl.reg.store(out, off_row0 + 64, bf1_row0, full)
+            off_row1 = D + col
+            inv_row1 = pl.reg.broadcast(pl.reg.load(rstd, 1, lanes=1), lanes=64, dtype=pl.FP32)
+            v0_row1 = pl.reg.convert(pl.reg.load(x, off_row1, lanes=64), dtype=pl.FP32)
+            v1_row1 = pl.reg.convert(pl.reg.load(x, off_row1 + 64, lanes=64), dtype=pl.FP32)
+            scaled0_row1 = pl.reg.mul(pl.reg.mul(v0_row1, inv_row1, full), w0, full)
+            scaled1_row1 = pl.reg.mul(pl.reg.mul(v1_row1, inv_row1, full), w1, full)
+            bf0_row1 = pl.reg.convert(scaled0_row1, dtype=pl.BF16, rounding="R", saturate=True)
+            bf1_row1 = pl.reg.convert(scaled1_row1, dtype=pl.BF16, rounding="R", saturate=True)
+            _bf0_row1 = pl.reg.store(out, off_row1, bf0_row1, full)
+            _bf1_row1 = pl.reg.store(out, off_row1 + 64, bf1_row1, full)
+        pl.reg.mem_bar("VST_VLD")
+    return pl.reshape(out, [2, D])
+
+
+@pl.jit.inline
+def _quantize_pair(
+    normalized: pl.Tile[[2, D], pl.BF16, pl.Mem.Vec], packet: pl.Tile[[2, D], pl.INT8, pl.Mem.Vec],
+    packed: pl.Tile[[16 * EMBEDDING_NORM_SCALE_TILE], pl.UINT8, pl.Mem.Vec], pair: pl.Scalar[pl.INDEX],
+):
+    """Store eight maxima per tile, compute 64 scales at once and convert the two rows to E4M3."""
+    src = pl.reshape(normalized, [2 * D])
+    words = pl.reinterpret_view(pl.reshape(packet, [2 * D]), pl.UINT32, shape=[2 * D // 4])
+    peaks: pl.Tile[[2 * EMBEDDING_NORM_SCALE_TILE], pl.FP32, pl.MemRef("g_peaks"), pl.Mem.Vec] = pl.create_tile([2 * EMBEDDING_NORM_SCALE_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    inverses = pl.reinterpret_view(peaks, pl.UINT16, shape=[4 * EMBEDDING_NORM_SCALE_TILE])
+    with pl.reg_scope(auto_sync=False):
+        wide = pl.reg.full_mask(lanes=256)
+        signless = pl.reg.broadcast(32767, lanes=256, dtype=pl.UINT16)
+        for row in pl.hardware_loop(2):
+            for part in pl.hardware_loop(D // 256):
+                values = pl.reg.load(src, row * D + part * 256, lanes=256)
+                bits = pl.reg.interpret_cast(values, dtype=pl.UINT16)
+                absolute = pl.reg.bitwise_and(bits, signless, wide)
+                maximum = pl.reg.reduce_max(absolute, wide, group_size=32)
+                amax = pl.reg.convert(pl.reg.interpret_cast(maximum, dtype=pl.BF16), dtype=pl.FP32)
+                _amax = pl.reg.store(peaks, row * EMBEDDING_NORM_SCALE_TILE + part * 8, amax)
+        pl.reg.mem_bar("VST_VLD")
+        full = pl.reg.full_mask(lanes=64)
+        # Encode the upward-rounded power of two with an E8M0 exponent and its reciprocal.
+        mask = pl.reg.broadcast(2139095040, lanes=64, dtype=pl.UINT32)
+        inv_bias = pl.reg.broadcast(2130706432, lanes=64, dtype=pl.UINT32)
+        for token in pl.hardware_loop(2):
+            for batch in pl.hardware_loop(3):
+                offset = token * EMBEDDING_NORM_SCALE_TILE + batch * 64
+                peak = pl.reg.load(peaks, offset, lanes=64)
+                clamped = pl.reg.maximums(peak, 0.0001, full)
+                rounded = pl.reg.adds(pl.reg.interpret_cast(clamped, dtype=pl.UINT32), 4229955583, full)
+                shared = pl.reg.bitwise_and(rounded, mask, full)
+                inv = pl.reg.interpret_cast(pl.reg.sub(inv_bias, shared, full), dtype=pl.FP32)
+                code = pl.reg.shift_rights(shared, 23, full)
+                reciprocal = pl.reg.convert(inv, dtype=pl.BF16, rounding="R", saturate=True)
+                byte_codes = pl.reg.convert(code, dtype=pl.UINT8, saturate=False)
+                _inv = pl.reg.store(inverses, offset, pl.reg.interpret_cast(reciprocal, dtype=pl.UINT16))
+                _codes = pl.reg.store(packed, pair * (2 * EMBEDDING_NORM_SCALE_TILE) + offset, byte_codes)
+        pl.reg.mem_bar("VST_VLD")
+        for local in pl.hardware_loop(2):
+            for step in pl.hardware_loop(D // 256):
+                base = local * D + step * 256
+                raw = pl.reg.load(src, base, lanes=256)
+                factors = pl.reg.load(inverses, local * EMBEDDING_NORM_SCALE_TILE + step * 8, lanes=8)
+                weights = pl.reg.interpret_cast(pl.reg.group_broadcast(factors, lanes=256), dtype=pl.BF16)
+                scaled = pl.reg.mul(raw, weights)
+                dense = pl.reg.convert(scaled, dtype=pl.FP32)
+                bytes_out = pl.reg.convert(dense, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
+                data = pl.reg.interpret_cast(bytes_out, dtype=pl.UINT32)
+                _payload = pl.reg.store(words, local * (D // 4) + step * 64, data)
+    return packet
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def hc_embedding_norm_quant(
+    x: pl.Tensor, weight: pl.Tensor,
+    norm: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+):
+    """Read the first D columns of each flattened HC row. Each block covers 16 whole rows."""
+    rows = pl.tensor.dim(x, 0)
+    blocks = rows // 16
+    workers = pl.tile.get_block_num()
+    worker = pl.tile.get_block_idx()
+    for bank in pl.unroll(4):
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, bank)
+    for bank in pl.unroll(4):
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, bank)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+    indices: pl.Tile[[128], pl.UINT16, pl.MemRef("i_indices"), pl.Mem.Vec] = pl.create_tile([128], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope(auto_sync=False):
+        lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+        mask = pl.reg.full_mask(lanes=128)
+        select = pl.reg.broadcast(15, lanes=128, dtype=pl.UINT16)
+        token = pl.reg.bitwise_and(lane, select, mask)
+        field = pl.reg.shift_rights(lane, 4, mask)
+        index = pl.reg.add(pl.reg.muls(token, EMBEDDING_NORM_SCALE_TILE // 2, mask), field, mask)
+        _index = pl.reg.store(indices, 0, index, mask)
+        pl.reg.mem_bar("VST_VLD")
+    gamma: pl.Tile[[D], pl.BF16, pl.MemRef("d_gamma"), pl.Mem.Vec] = pl.load(weight, [0], [D], target_memory=pl.Mem.Vec)
+    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 4)
+    for block in pl.range(worker, blocks, workers):
+        first = block * 16
+        packed: pl.Tile[[16 * EMBEDDING_NORM_SCALE_TILE], pl.UINT8, pl.MemRef("e_scale_codes"), pl.Mem.Vec] = pl.tile.create(
+            [16 * EMBEDDING_NORM_SCALE_TILE], pl.UINT8, target_memory=pl.Mem.Vec,
+        )
+        for group in pl.range(2):
+            for bank in pl.unroll(4):
+                pair = group * 4 + bank
+                row = first + pair * 2
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, bank)
+                raw: pl.Tile[[2, D], pl.BF16, pl.MemRef("a_input", slots=4)[bank], pl.Mem.Vec] = pl.load(
+                    x, [row, 0], [2, D], target_memory=pl.Mem.Vec,
+                )
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, bank)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, bank)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, bank)
+                bf: pl.Tile[[2, D], pl.BF16, pl.MemRef("b_normalized", slots=4)[bank], pl.Mem.Vec] = pl.tile.create(
+                    [2, D], pl.BF16, target_memory=pl.Mem.Vec,
+                )
+                packet: pl.Tile[[2, D], pl.INT8, pl.MemRef("c_payload", slots=4)[bank], pl.Mem.Vec] = pl.tile.create(
+                    [2, D], pl.INT8, target_memory=pl.Mem.Vec,
+                )
+                bf = _normalize_pair(raw, gamma, bf)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, bank)
+                packet = _quantize_pair(bf, packet, packed, pair)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, bank)
+                pl.system.barrier(pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, bank)
+                fp8 = pl.reinterpret_view(packet, pl.FP8E4M3FN)
+                pl.store(fp8, [row, 0], payload, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                pl.system.barrier(pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
+                pl.store(bf, [row, 0], norm, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, bank)
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+        # Transpose packed scale pairs into the column-major layout consumed by QA/KV.
+        src = pl.reinterpret_view(packed, pl.UINT16, shape=[16 * EMBEDDING_NORM_SCALE_TILE // 2])
+        dst: pl.Tile[[1536], pl.UINT16, pl.MemRef("f_scale_words"), pl.Mem.Vec] = pl.tile.create(
+            [1536], pl.UINT16, target_memory=pl.Mem.Vec,
+        )
+        with pl.reg_scope(auto_sync=False):
+            gather_index = pl.reg.load(indices, 0, lanes=128)
+            all_lanes = pl.reg.full_mask(lanes=128)
+            for step in pl.hardware_loop(10):
+                values = pl.reg.gather(src, gather_index, all_lanes, base_offset=step * 8)
+                _packed = pl.reg.store(dst, step * 128, values, all_lanes)
+        scales_out = pl.reinterpret_view(pl.slice(pl.reshape(dst, [EMBEDDING_NORM_SCALE_TILE // 2, 16]), [D // 64, 16], [0, 0]), pl.INT16)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 4)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 4)
+        pl.store(scales_out, [0, first], scales, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+    for bank in pl.unroll(4):
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, bank)
+    for bank in pl.unroll(4):
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, bank)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 4)
+    return norm, payload, scales
+
+
+@pl.jit.inline
+def _extract_activation(slot: pl.Scalar[pl.INDEX], inner: pl.Scalar[pl.INDEX]):
+    l0_slot = inner % 2
+    l1: pl.Tile[[CHUNKED_PROJECTION_M_TILE, PROJECTION_K_TILE], pl.FP32, pl.MemRef("activation_l1", slots=CHUNKED_PROJECTION_L1_SLOTS)[slot], pl.Mem.Mat] = pl.tile.create(
+        [CHUNKED_PROJECTION_M_TILE, PROJECTION_K_TILE], pl.FP32, target_memory=pl.Mem.Mat,
+    )
+    left: pl.Tile[[CHUNKED_PROJECTION_M_TILE, 64], pl.FP32, pl.MemRef("activation_l0", slots=2)[l0_slot], pl.Mem.Left] = pl.tile.extract(
+        l1, 0, inner * 64, [CHUNKED_PROJECTION_M_TILE, 64], target_memory=pl.Mem.Left,
+    )
+    return pl.set_validshape(left, CHUNKED_PROJECTION_M_TILE, 64)
+
+
+@pl.jit.inline
+def _accumulator(tile_idx: pl.Scalar[pl.INDEX]):
+    acc: pl.Tile[[CHUNKED_PROJECTION_M_TILE, 32], pl.FP32, pl.MemRef("token_acc", slots=CHUNKED_PROJECTION_TILES_PER_CORE)[tile_idx], pl.Mem.Acc] = pl.tile.create(
+        [CHUNKED_PROJECTION_M_TILE, 32], pl.FP32, target_memory=pl.Mem.Acc,
+    )
+    return pl.set_validshape(acc, CHUNKED_PROJECTION_M_TILE, MIX_HC)
+
+
+@pl.jit.inline
+def _final_tile(
+    tile_idx: pl.Scalar[pl.INDEX], start_slot: pl.Scalar[pl.INDEX],
+    right0: pl.Tile[[64, 32], pl.FP32, pl.Mem.Right], right1: pl.Tile[[64, 32], pl.FP32, pl.Mem.Right],
+    right2: pl.Tile[[64, 32], pl.FP32, pl.Mem.Right], right3: pl.Tile[[64, 32], pl.FP32, pl.Mem.Right],
+):
+    """Issue the last four MADs for one tile and pass its Final value to FIX."""
+    slot = (start_slot + tile_idx) % CHUNKED_PROJECTION_L1_SLOTS
+    acc = _accumulator(tile_idx)
+    pl.system.wait_intra_block(pl.cast(slot + CHUNKED_PROJECTION_L1_SLOTS + 16, pl.INT32), pipe=pl.PipeType.MTE1)
+    pl.system.wait_intra_block(pl.cast(slot + CHUNKED_PROJECTION_L1_SLOTS, pl.INT32), pipe=pl.PipeType.MTE1)
+    l0_slot = 0
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
+    left = _extract_activation(slot, 0)
+    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+    rhs = pl.set_validshape(right0, 64, MIX_HC)
+    _updated = pl.tile.matmul_acc(acc, left, rhs, tf32_mode="round_even", acc_phase=pl.AccPhase.Partial)
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
+    l0_slot = 1
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
+    left = _extract_activation(slot, 1)
+    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+    rhs = pl.set_validshape(right1, 64, MIX_HC)
+    _updated = pl.tile.matmul_acc(acc, left, rhs, tf32_mode="round_even", acc_phase=pl.AccPhase.Partial)
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
+    l0_slot = 0
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
+    left = _extract_activation(slot, 2)
+    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+    rhs = pl.set_validshape(right2, 64, MIX_HC)
+    _updated = pl.tile.matmul_acc(acc, left, rhs, tf32_mode="round_even", acc_phase=pl.AccPhase.Partial)
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
+    l0_slot = 1
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
+    left = _extract_activation(slot, 3)
+    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+    pl.system.set_intra_block(pl.cast(slot, pl.INT32), pipe=pl.PipeType.MTE1)
+    pl.system.set_intra_block(pl.cast(slot + 16, pl.INT32), pipe=pl.PipeType.MTE1)
+    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+    rhs = pl.set_validshape(right3, 64, MIX_HC)
+    finished = pl.tile.matmul_acc(acc, left, rhs, tf32_mode="round_even", acc_phase=pl.AccPhase.Final)
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
+    return finished
+
+
+@pl.jit.incore(level=pl.Level.AIC)
+def _project_cube(weight: pl.Tensor, partials: pl.Out[pl.Tensor], rows: pl.Scalar[pl.INDEX]):
+    worker = pl.tile.get_block_idx()
+    split = worker // 2
+    parity = worker % 2
+    flat = pl.tensor.view(partials, [PROJECTION_SPLITS * rows, MIX_HC])
+    # Prime the three L1 activation slots on both AIV lanes.
+    pl.system.set_intra_block(pl.cast(0, pl.INT32), pipe=pl.PipeType.MTE1)
+    pl.system.set_intra_block(pl.cast(1, pl.INT32), pipe=pl.PipeType.MTE1)
+    pl.system.set_intra_block(pl.cast(2, pl.INT32), pipe=pl.PipeType.MTE1)
+    pl.system.set_intra_block(pl.cast(16, pl.INT32), pipe=pl.PipeType.MTE1)
+    pl.system.set_intra_block(pl.cast(17, pl.INT32), pipe=pl.PipeType.MTE1)
+    pl.system.set_intra_block(pl.cast(18, pl.INT32), pipe=pl.PipeType.MTE1)
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 2)
+    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 3)
+    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1)
+    for chunk in pl.range((rows + CHUNKED_PROJECTION_ROWS - 1) // CHUNKED_PROJECTION_ROWS):
+        chunk_row = chunk * CHUNKED_PROJECTION_ROWS
+        live_tiles = pl.min(CHUNKED_PROJECTION_TILES_PER_CORE, (rows - chunk_row) // (CHUNKED_PROJECTION_M_TILE * 2))
+        for stage in pl.range(CHUNKED_PROJECTION_STAGES):
+            w_slot = (chunk * CHUNKED_PROJECTION_STAGES + stage) % 2
+            w_event = w_slot + 2
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, w_slot)
+            weight_panel: pl.Tile[[32, PROJECTION_K_TILE], pl.FP32, pl.MemRef("weight_l1", slots=2)[w_slot], pl.Mem.Mat] = pl.load(
+                weight, [0, (split * CHUNKED_PROJECTION_STAGES + stage) * PROJECTION_K_TILE], [32, PROJECTION_K_TILE],
+                valid_shape=[MIX_HC, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
+            )
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, w_slot)
+            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, w_event)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, w_slot)
+            transposed = pl.tile.transpose_view(weight_panel)
+            for inner in pl.range(PROJECTION_K_TILE // 64):
+                _right_panel: pl.Tile[[64, 32], pl.FP32, pl.MemRef("weight_l0", slots=8)[w_slot * 4 + inner], pl.Mem.Right] = pl.tile.extract(
+                    transposed, inner * 64, 0, [64, 32], target_memory=pl.Mem.Right,
+                )
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, w_event)
+            pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, w_slot)
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, w_event)
+
+            if stage < CHUNKED_PROJECTION_STAGES - 1:
+                for tile_idx in pl.range(live_tiles):
+                    slot = (chunk * CHUNKED_PROJECTION_STAGES * CHUNKED_PROJECTION_TILES_PER_CORE + stage * live_tiles + tile_idx) % CHUNKED_PROJECTION_L1_SLOTS
+                    pl.system.wait_intra_block(pl.cast(slot + CHUNKED_PROJECTION_L1_SLOTS + 16, pl.INT32), pipe=pl.PipeType.MTE1)
+                    pl.system.wait_intra_block(pl.cast(slot + CHUNKED_PROJECTION_L1_SLOTS, pl.INT32), pipe=pl.PipeType.MTE1)
+                    acc = _accumulator(tile_idx)
+                    for inner in pl.range(4):
+                        l0_slot = inner % 2
+                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
+                        left = _extract_activation(slot, inner)
+                        right: pl.Tile[[64, 32], pl.FP32, pl.MemRef("weight_l0", slots=8)[w_slot * 4 + inner], pl.Mem.Right] = pl.tile.create(
+                            [64, 32], pl.FP32, target_memory=pl.Mem.Right,
+                        )
+                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+                        if inner == 3:
+                            pl.system.set_intra_block(pl.cast(slot, pl.INT32), pipe=pl.PipeType.MTE1)
+                            pl.system.set_intra_block(pl.cast(slot + 16, pl.INT32), pipe=pl.PipeType.MTE1)
+                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, l0_slot)
+                        rhs = pl.set_validshape(right, 64, MIX_HC)
+                        init = stage == 0 and inner == 0
+                        _updated = pl.tile.matmul_acc(acc, left, rhs, init_cond=init, tf32_mode="round_even", acc_phase=pl.AccPhase.Partial)
+                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, l0_slot)
+                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, w_event)
+            else:
+                right0: pl.Tile[[64, 32], pl.FP32, pl.MemRef("weight_l0", slots=8)[w_slot * 4 + 0], pl.Mem.Right] = pl.tile.create(
+                    [64, 32], pl.FP32, target_memory=pl.Mem.Right,
+                )
+                right1: pl.Tile[[64, 32], pl.FP32, pl.MemRef("weight_l0", slots=8)[w_slot * 4 + 1], pl.Mem.Right] = pl.tile.create(
+                    [64, 32], pl.FP32, target_memory=pl.Mem.Right,
+                )
+                right2: pl.Tile[[64, 32], pl.FP32, pl.MemRef("weight_l0", slots=8)[w_slot * 4 + 2], pl.Mem.Right] = pl.tile.create(
+                    [64, 32], pl.FP32, target_memory=pl.Mem.Right,
+                )
+                right3: pl.Tile[[64, 32], pl.FP32, pl.MemRef("weight_l0", slots=8)[w_slot * 4 + 3], pl.Mem.Right] = pl.tile.create(
+                    [64, 32], pl.FP32, target_memory=pl.Mem.Right,
+                )
+                start_slot = chunk * CHUNKED_PROJECTION_STAGES * CHUNKED_PROJECTION_TILES_PER_CORE + stage * live_tiles
+                first = split * rows + chunk_row + parity * CHUNKED_PROJECTION_M_TILE
+                # Keep the Final producers and their FIX consumers in one straight-line region.
+                if live_tiles == 8:
+                    finished0 = _final_tile(0, start_slot, right0, right1, right2, right3)
+                    finished1 = _final_tile(1, start_slot, right0, right1, right2, right3)
+                    finished2 = _final_tile(2, start_slot, right0, right1, right2, right3)
+                    finished3 = _final_tile(3, start_slot, right0, right1, right2, right3)
+                    finished4 = _final_tile(4, start_slot, right0, right1, right2, right3)
+                    finished5 = _final_tile(5, start_slot, right0, right1, right2, right3)
+                    finished6 = _final_tile(6, start_slot, right0, right1, right2, right3)
+                    finished7 = _final_tile(7, start_slot, right0, right1, right2, right3)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, w_event)
+                    pl.store(finished0, [first, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished1, [first + 2 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished2, [first + 4 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished3, [first + 6 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished4, [first + 8 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished5, [first + 10 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished6, [first + 12 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished7, [first + 14 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                else:
+                    finished0 = _final_tile(0, start_slot, right0, right1, right2, right3)
+                    finished1 = _final_tile(1, start_slot, right0, right1, right2, right3)
+                    finished2 = _final_tile(2, start_slot, right0, right1, right2, right3)
+                    finished3 = _final_tile(3, start_slot, right0, right1, right2, right3)
+                    finished4 = _final_tile(4, start_slot, right0, right1, right2, right3)
+                    finished5 = _final_tile(5, start_slot, right0, right1, right2, right3)
+                    finished6 = _final_tile(6, start_slot, right0, right1, right2, right3)
+                    finished7 = _final_tile(7, start_slot, right0, right1, right2, right3)
+                    finished8 = _final_tile(8, start_slot, right0, right1, right2, right3)
+                    finished9 = _final_tile(9, start_slot, right0, right1, right2, right3)
+                    finished10 = _final_tile(10, start_slot, right0, right1, right2, right3)
+                    finished11 = _final_tile(11, start_slot, right0, right1, right2, right3)
+                    finished12 = _final_tile(12, start_slot, right0, right1, right2, right3)
+                    finished13 = _final_tile(13, start_slot, right0, right1, right2, right3)
+                    finished14 = _final_tile(14, start_slot, right0, right1, right2, right3)
+                    finished15 = _final_tile(15, start_slot, right0, right1, right2, right3)
+                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, w_event)
+                    pl.store(finished0, [first, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished1, [first + 2 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished2, [first + 4 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished3, [first + 6 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished4, [first + 8 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished5, [first + 10 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished6, [first + 12 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished7, [first + 14 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished8, [first + 16 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished9, [first + 18 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished10, [first + 20 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished11, [first + 22 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished12, [first + 24 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished13, [first + 26 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished14, [first + 28 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+                    pl.store(finished15, [first + 30 * CHUNKED_PROJECTION_M_TILE, 0], flat, st_phase=pl.STPhase.Final)
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 2)
+    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 3)
+    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
+    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1)
+    return partials
+
+
+@pl.jit.inline
+def _convert_panel_first(
+    raw: pl.Tile[[CHUNKED_PROJECTION_LANE_ROWS * PROJECTION_K_TILE], pl.BF16, pl.Mem.Vec],
+    packed: pl.Tile[[(CHUNKED_PROJECTION_LANE_ROWS + 1) * PROJECTION_K_TILE], pl.FP32, pl.Mem.Vec],
+    sums: pl.Tile[[CHUNKED_PROJECTION_TILES_PER_CORE * CHUNKED_PROJECTION_LANE_ROWS], pl.FP32, pl.Mem.Vec],
+    token_tile: pl.Scalar[pl.INDEX],
+):
+    with pl.reg_scope(auto_sync=False):
+        mask = pl.reg.full_mask(lanes=64)
+        zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        zero_bf16 = pl.reg.broadcast(0.0, lanes=128, dtype=pl.BF16)
+        row_indices = pl.reg.index_gen(0.0, lanes=64, dtype=pl.FP32)
+        one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+        for row, (row_squares, current_row) in pl.hardware_loop(CHUNKED_PROJECTION_LANE_ROWS, init_values=(zero, zero)):
+            for panel, (squared,) in pl.hardware_loop(2, init_values=(zero,)):
+                offset = row * PROJECTION_K_TILE + panel * 128
+                values = pl.reg.load(raw, offset, lanes=128)
+                low, high = pl.reg.intlv(zero_bf16, values)
+                x0 = pl.reg.interpret_cast(low, dtype=pl.FP32)
+                x1 = pl.reg.interpret_cast(high, dtype=pl.FP32)
+                squared = pl.reg.add(squared, pl.reg.mul(x0, x0, mask), mask)
+                squared = pl.reg.add(squared, pl.reg.mul(x1, x1, mask), mask)
+                dest = panel * 128 * (CHUNKED_PROJECTION_LANE_ROWS + 1) + row * 8
+                _low = pl.reg.store(packed, dest, x0, block_stride=CHUNKED_PROJECTION_LANE_ROWS + 1)
+                _high = pl.reg.store(packed, dest + 64 * (CHUNKED_PROJECTION_LANE_ROWS + 1), x1, block_stride=CHUNKED_PROJECTION_LANE_ROWS + 1)
+                squared = pl.yield_(squared)
+            row_sum = pl.reg.reduce_sum(squared, mask, reassoc=True)
+            broadcast = pl.reg.broadcast(row_sum, lanes=64, dtype=pl.FP32)
+            active = pl.reg.compare(row_indices, current_row, mask, predicate="eq")
+            updated = pl.reg.select(active, broadcast, row_squares)
+            next_row = pl.reg.add(current_row, one, mask)
+            row_squares, current_row = pl.yield_(updated, next_row)
+        bounded_tile = pl.min(CHUNKED_PROJECTION_TILES_PER_CORE - 1, pl.max(0, token_tile))
+        square_offset = bounded_tile * CHUNKED_PROJECTION_LANE_ROWS
+        _sums = pl.reg.store(sums, square_offset, row_squares, mask)
+    return packed
+
+
+@pl.jit.inline
+def _convert_panel(
+    raw: pl.Tile[[CHUNKED_PROJECTION_LANE_ROWS * PROJECTION_K_TILE], pl.BF16, pl.Mem.Vec],
+    packed: pl.Tile[[(CHUNKED_PROJECTION_LANE_ROWS + 1) * PROJECTION_K_TILE], pl.FP32, pl.Mem.Vec],
+    sums: pl.Tile[[CHUNKED_PROJECTION_TILES_PER_CORE * CHUNKED_PROJECTION_LANE_ROWS], pl.FP32, pl.Mem.Vec],
+    token_tile: pl.Scalar[pl.INDEX],
+):
+    with pl.reg_scope(auto_sync=False):
+        pl.reg.mem_bar("VST_VLD")
+        mask = pl.reg.full_mask(lanes=64)
+        zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        zero_bf16 = pl.reg.broadcast(0.0, lanes=128, dtype=pl.BF16)
+        row_indices = pl.reg.index_gen(0.0, lanes=64, dtype=pl.FP32)
+        one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+        for row, (row_squares, current_row) in pl.hardware_loop(CHUNKED_PROJECTION_LANE_ROWS, init_values=(zero, zero)):
+            for panel, (squared,) in pl.hardware_loop(2, init_values=(zero,)):
+                offset = row * PROJECTION_K_TILE + panel * 128
+                values = pl.reg.load(raw, offset, lanes=128)
+                low, high = pl.reg.intlv(zero_bf16, values)
+                x0 = pl.reg.interpret_cast(low, dtype=pl.FP32)
+                x1 = pl.reg.interpret_cast(high, dtype=pl.FP32)
+                squared = pl.reg.add(squared, pl.reg.mul(x0, x0, mask), mask)
+                squared = pl.reg.add(squared, pl.reg.mul(x1, x1, mask), mask)
+                dest = panel * 128 * (CHUNKED_PROJECTION_LANE_ROWS + 1) + row * 8
+                _low = pl.reg.store(packed, dest, x0, block_stride=CHUNKED_PROJECTION_LANE_ROWS + 1)
+                _high = pl.reg.store(packed, dest + 64 * (CHUNKED_PROJECTION_LANE_ROWS + 1), x1, block_stride=CHUNKED_PROJECTION_LANE_ROWS + 1)
+                squared = pl.yield_(squared)
+            row_sum = pl.reg.reduce_sum(squared, mask, reassoc=True)
+            broadcast = pl.reg.broadcast(row_sum, lanes=64, dtype=pl.FP32)
+            active = pl.reg.compare(row_indices, current_row, mask, predicate="eq")
+            updated = pl.reg.select(active, broadcast, row_squares)
+            next_row = pl.reg.add(current_row, one, mask)
+            row_squares, current_row = pl.yield_(updated, next_row)
+        bounded_tile = pl.min(CHUNKED_PROJECTION_TILES_PER_CORE - 1, pl.max(0, token_tile))
+        square_offset = bounded_tile * CHUNKED_PROJECTION_LANE_ROWS
+        previous = pl.reg.load(sums, square_offset, lanes=64)
+        combined = pl.reg.add(row_squares, previous, mask)
+        _sums = pl.reg.store(sums, square_offset, combined, mask)
+    return packed
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _project_vector(x: pl.Tensor, squares: pl.Out[pl.Tensor], rows: pl.Scalar[pl.INDEX]):
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    worker = pl.tile.get_block_idx()
+    split = worker // 2
+    parity = worker % 2
+    lane = pl.tile.get_subblock_idx()
+    # Three raw slots feed two NZ slots. Event 2 on MTE3 to V protects the square sums.
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
+    for chunk in pl.range((rows + CHUNKED_PROJECTION_ROWS - 1) // CHUNKED_PROJECTION_ROWS):
+        chunk_row = chunk * CHUNKED_PROJECTION_ROWS
+        live_tiles = pl.min(CHUNKED_PROJECTION_TILES_PER_CORE, (rows - chunk_row) // (2 * CHUNKED_PROJECTION_M_TILE))
+        pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
+        sum_tiles: pl.Tile[[CHUNKED_PROJECTION_TILES_PER_CORE, CHUNKED_PROJECTION_LANE_ROWS], pl.FP32, pl.MemRef("sum_tiles"), pl.Mem.Vec] = pl.tile.create(
+            [CHUNKED_PROJECTION_TILES_PER_CORE, CHUNKED_PROJECTION_LANE_ROWS], pl.FP32, target_memory=pl.Mem.Vec,
+        )
+        sums = pl.reshape(sum_tiles, [CHUNKED_PROJECTION_TILES_PER_CORE * CHUNKED_PROJECTION_LANE_ROWS])
+        for stage in pl.range(CHUNKED_PROJECTION_STAGES):
+            column = (split * CHUNKED_PROJECTION_STAGES + stage) * PROJECTION_K_TILE
+            for tile_idx in pl.range(live_tiles):
+                sequence = chunk * CHUNKED_PROJECTION_STAGES * CHUNKED_PROJECTION_TILES_PER_CORE + stage * live_tiles + tile_idx
+                raw_slot = sequence % 3
+                nz_slot = sequence % 2
+                row = chunk_row + (2 * tile_idx + parity) * CHUNKED_PROJECTION_M_TILE + lane * CHUNKED_PROJECTION_LANE_ROWS
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, raw_slot)
+                _incoming: pl.Tile[[CHUNKED_PROJECTION_LANE_ROWS, PROJECTION_K_TILE], pl.BF16, pl.MemRef("raw", slots=3)[raw_slot], pl.Mem.Vec] = pl.load(
+                    x, [row, column], [CHUNKED_PROJECTION_LANE_ROWS, PROJECTION_K_TILE], target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+                )
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, raw_slot)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, nz_slot)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, raw_slot)
+                # Six static VF capture pairs cover the repeating 3-input, 2-output ring.
+                for phase in pl.unroll(6):
+                    if sequence % 6 == phase:
+                        raw: pl.Tile[[CHUNKED_PROJECTION_LANE_ROWS, PROJECTION_K_TILE], pl.BF16, pl.MemRef("raw", slots=3)[phase % 3], pl.Mem.Vec] = pl.tile.create(
+                            [CHUNKED_PROJECTION_LANE_ROWS, PROJECTION_K_TILE], pl.BF16, target_memory=pl.Mem.Vec,
+                        )
+                        packed: pl.Tile[[(CHUNKED_PROJECTION_LANE_ROWS + 1) * PROJECTION_K_TILE], pl.FP32, pl.MemRef("nz", slots=2)[phase % 2], pl.Mem.Vec] = pl.tile.create(
+                            [(CHUNKED_PROJECTION_LANE_ROWS + 1) * PROJECTION_K_TILE], pl.FP32, target_memory=pl.Mem.Vec,
+                        )
+                        flat = pl.reshape(raw, [CHUNKED_PROJECTION_LANE_ROWS * PROJECTION_K_TILE])
+                        if stage == 0:
+                            _initial = _convert_panel_first(flat, packed, sums, tile_idx)
+                        else:
+                            _updated = _convert_panel(flat, packed, sums, tile_idx)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, nz_slot)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, raw_slot)
+                pl.system.wait_intra_block(pl.cast(raw_slot, pl.INT32), pipe=pl.PipeType.MTE3)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, nz_slot)
+                l1: pl.Tile[[CHUNKED_PROJECTION_M_TILE, 2 * PROJECTION_K_TILE], pl.BF16, pl.MemRef("activation_l1", slots=CHUNKED_PROJECTION_L1_SLOTS)[raw_slot], pl.Mem.Mat] = pl.tile.create(
+                    [CHUNKED_PROJECTION_M_TILE, 2 * PROJECTION_K_TILE], pl.BF16, target_memory=pl.Mem.Mat,
+                )
+                # Transfer the FP32 NZ bytes through RowPlusOne BF16 views of the same slots.
+                packed0: pl.Tile[[CHUNKED_PROJECTION_LANE_ROWS, 2 * PROJECTION_K_TILE], pl.BF16, pl.MemRef("nz", slots=2)[0], pl.Mem.Vec, pl.TileView(
+                    blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512,
+                    compact=pl.CompactMode.row_plus_one,
+                )] = pl.tile.create([CHUNKED_PROJECTION_LANE_ROWS, 2 * PROJECTION_K_TILE], pl.BF16, target_memory=pl.Mem.Vec)
+                packed1: pl.Tile[[CHUNKED_PROJECTION_LANE_ROWS, 2 * PROJECTION_K_TILE], pl.BF16, pl.MemRef("nz", slots=2)[1], pl.Mem.Vec, pl.TileView(
+                    blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major, fractal=512,
+                    compact=pl.CompactMode.row_plus_one,
+                )] = pl.tile.create([CHUNKED_PROJECTION_LANE_ROWS, 2 * PROJECTION_K_TILE], pl.BF16, target_memory=pl.Mem.Vec)
+                if nz_slot == 0:
+                    _sent0 = pl.tile.assemble(l1, packed0, [lane * CHUNKED_PROJECTION_LANE_ROWS, 0])
+                else:
+                    _sent1 = pl.tile.assemble(l1, packed1, [lane * CHUNKED_PROJECTION_LANE_ROWS, 0])
+                pl.system.set_intra_block(pl.cast(raw_slot + CHUNKED_PROJECTION_L1_SLOTS, pl.INT32), pipe=pl.PipeType.MTE3)
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, nz_slot)
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 2)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 2)
+        for tile_idx in pl.range(live_tiles):
+            row = chunk_row + (2 * tile_idx + parity) * CHUNKED_PROJECTION_M_TILE + lane * CHUNKED_PROJECTION_LANE_ROWS
+            row_sums = pl.slice(sum_tiles, [1, CHUNKED_PROJECTION_LANE_ROWS], [tile_idx, 0])
+            pl.store(row_sums, [split, row], squares)
+        pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
+    for slot in pl.unroll(CHUNKED_PROJECTION_L1_SLOTS):
+        pl.system.wait_intra_block(pl.cast(slot, pl.INT32), pipe=pl.PipeType.MTE3)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
+    return squares
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def hc_pre_projection_chunk(
+    x: pl.Tensor, weight: pl.Tensor, partials: pl.Out[pl.Tensor], squares: pl.Out[pl.Tensor],
+    rows: pl.Scalar[pl.INDEX],
+):
+    """Project a positive multiple of 2048 HC rows on 32 AICs and 64 AIVs."""
+    partials = _project_cube(weight, partials, rows)
+    squares = _project_vector(x, squares, rows)
+    return partials, squares
+
+
+@pl.jit.inline(auto_scope=False)
+def _hc_pre_weighted_norm(
+    x: pl.Tensor, incoming: pl.Tensor, weight: pl.Tensor, norm: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+):
     rows = pl.tensor.dim(x, 0)
     norm_row_tile = 4
     if rows <= 64:
@@ -1028,26 +1675,75 @@ def hc_pre(
     with pl.spmd(norm_workers, name_hint="hc_pre_apply_norm_quant"):
         norm, payload, scales = _hc_pre_apply_norm_quant(x, incoming, weight, norm, payload, scales, norm_row_tile)
 
-    blocks = (rows + projection_row_tile - 1) // projection_row_tile
-    pitch = blocks * projection_row_tile
-    partials = pl.create_tensor([PROJECTION_SPLITS, pitch, MIX_HC], dtype=pl.FP32)
-    squares = pl.create_tensor([PROJECTION_SPLITS, pitch], dtype=pl.FP32)
-    project_workers = pl.min(blocks * PROJECTION_SPLITS, pl.system.available_cluster_count())
-    project_workers = pl.min(project_workers, pl.system.available_aiv_count() // 2)
-    with pl.spmd(project_workers, name_hint="hc_pre_projection"):
-        project_partials, project_squares = _hc_pre_projection(
-            x, function, partials, squares, blocks, projection_row_tile, 4 - projection_row_tile // 128,
-        )
 
+@pl.jit.inline(auto_scope=False)
+def _hc_pre_reduce(
+    partials: pl.Tensor, squares: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
+    pre: pl.Out[pl.Tensor], post: pl.Out[pl.Tensor], mix: pl.Out[pl.Tensor],
+):
+    # Limit output stores to the live rows, independently of the split-K scratch pitch.
+    rows = pl.tensor.dim(pre, 0)
     reduce_workers = pl.min((rows + 3) // 4, pl.system.available_aiv_count())
     with pl.spmd(reduce_workers, name_hint="hc_pre_reduce_mix"):
-        pre, post, mix = _hc_pre_reduce_mix(project_partials, project_squares, scale, base, pre, post, mix)
+        pre, post, mix = _hc_pre_reduce_mix(partials, squares, scale, base, pre, post, mix, rows)
 
 
-def _round_hf32(value: torch.Tensor) -> torch.Tensor:
-    """Round finite FP32 values to E8M10, with halfway values away from zero."""
+@pl.jit.inline(auto_scope=False)
+def _hc_pre_project_mix(
+    x: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
+    pre: pl.Out[pl.Tensor], post: pl.Out[pl.Tensor], mix: pl.Out[pl.Tensor],
+    projection_row_tile: pl.constexpr,
+):
+    rows = pl.tensor.dim(x, 0)
+    blocks = (rows + projection_row_tile - 1) // projection_row_tile
+    project_workers = pl.min(blocks * PROJECTION_SPLITS, pl.system.available_cluster_count())
+    project_workers = pl.min(project_workers, pl.system.available_aiv_count() // 2)
+    # Each split uses two workers and a whole or half chunk of row tiles.
+    half_chunk = CHUNKED_PROJECTION_ROWS // 2
+    if rows >= half_chunk and rows % half_chunk == 0 and project_workers >= 32:
+        flat_x = pl.reshape(x, [rows, HC_DIM])
+        chunks = pl.create_tensor([PROJECTION_SPLITS, rows, MIX_HC], dtype=pl.FP32)
+        sums = pl.create_tensor([PROJECTION_SPLITS, rows], dtype=pl.FP32)
+        with pl.spmd(32, sync_start=True, name_hint="hc_pre_projection_chunk"):
+            partials, squares = hc_pre_projection_chunk(flat_x, function, chunks, sums, rows)
+        _hc_pre_reduce(partials, squares, scale, base, pre, post, mix)
+    else:
+        pitch = blocks * projection_row_tile
+        padded = pl.create_tensor([PROJECTION_SPLITS, pitch, MIX_HC], dtype=pl.FP32)
+        padded_sums = pl.create_tensor([PROJECTION_SPLITS, pitch], dtype=pl.FP32)
+        with pl.spmd(project_workers, name_hint="hc_pre_projection"):
+            partial_tiles, square_tiles = _hc_pre_projection(
+                x, function, padded, padded_sums, blocks, projection_row_tile, 4 - projection_row_tile // 128,
+            )
+        _hc_pre_reduce(partial_tiles, square_tiles, scale, base, pre, post, mix)
+
+
+@pl.jit.inline(auto_scope=False)
+def hc_pre(
+    x: pl.Tensor, incoming: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
+    weight: pl.Tensor, pre: pl.Out[pl.Tensor], post: pl.Out[pl.Tensor], mix: pl.Out[pl.Tensor],
+    norm: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+    projection_row_tile: pl.constexpr, identity_mix: pl.Scalar[pl.BOOL],
+):
+    """Produce HC mixes and QKV activations. Identity mix selects residual stream zero."""
+    rows = pl.tensor.dim(x, 0)
+    # Use the embedding schedule when there are enough full row tiles to fill the vector cores.
+    if identity_mix and rows >= EMBEDDING_NORM_MIN_ROWS and rows % EMBEDDING_NORM_ROW_TILE == 0:
+        flat_embedding = pl.reshape(x, [rows, HC_DIM])
+        norm_workers = pl.min(rows // EMBEDDING_NORM_ROW_TILE, pl.system.available_aiv_count())
+        with pl.spmd(norm_workers, name_hint="hc_embedding_norm_quant"):
+            _norm, _payload, _scales = hc_embedding_norm_quant(flat_embedding, weight, norm, payload, scales)
+    else:
+        _hc_pre_weighted_norm(x, incoming, weight, norm, payload, scales)
+
+    _hc_pre_project_mix(x, function, scale, base, pre, post, mix, projection_row_tile)
+
+
+def _round_hf32(value: torch.Tensor, *, ties_to_even: bool = False) -> torch.Tensor:
+    """Round finite FP32 values to E8M10 using the requested halfway rule."""
     bits = value.contiguous().view(torch.int32)
-    rounded = ((bits + 4096) & -8192).view(torch.float32)
+    bias = 4095 + ((bits >> 13) & 1) if ties_to_even else 4096
+    rounded = ((bits + bias) & -8192).view(torch.float32)
     return torch.where(torch.isfinite(value), rounded, value)
 
 
@@ -1057,12 +1753,14 @@ def golden_hc_mixes(
     scale: torch.Tensor,
     base: torch.Tensor,
     iterations: int = M.hc_sinkhorn_iters,
+    *,
+    ties_to_even: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Project one HC stream into pre, post, and doubly-stochastic residual mixes."""
     flat = x_hc.flatten(-2).float()
     inverse_rms = torch.rsqrt(flat.square().mean(dim=-1, keepdim=True) + M.rms_norm_eps)
-    projection_input = _round_hf32(flat)
-    projection_weight = _round_hf32(function.float())
+    projection_input = _round_hf32(flat, ties_to_even=ties_to_even)
+    projection_weight = _round_hf32(function.float(), ties_to_even=ties_to_even)
     mixes = F.linear(projection_input, projection_weight) * inverse_rms
     hc = M.hc_mult
     pre_raw, post_raw, residual_raw = mixes.split((hc, hc, hc * hc), dim=-1)
@@ -1249,7 +1947,7 @@ def golden_prefill_attention_hc(tensors, reference_fn):
 def golden_l2_hc_pre(tensors):
     """Compute the four outputs with the incoming mix independent of the next mix."""
     pre_mix, post_mix, residual_mix = golden_hc_mixes(
-        tensors["x_hc"], tensors["function"], tensors["scale"], tensors["base"],
+        tensors["x_hc"], tensors["function"], tensors["scale"], tensors["base"], ties_to_even=True,
     )
     tensors["pre_mix"][:] = pre_mix
     tensors["post_mix"][:] = post_mix
@@ -1273,9 +1971,6 @@ def golden_l2_hc_post(tensors):
 def golden_l2_hc_head_norm(tensors):
     """Fill the expected normalized HC head output."""
     tensors["output"][:] = golden_hc_head_norm(tensors["x_hc"], tensors["pre_mix"], tensors["norm_weight"])
-
-
-HC_INPUT_NAMES = ("x_hc", "pre_mix", "hc_attn_fn", "hc_attn_scale", "hc_attn_base", "attn_norm_weight")
 
 
 def make_hc_inputs(tokens, seed, case):
@@ -1758,6 +2453,7 @@ def l2_hc_pre(
     residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
     payload: pl.Out[pl.Tensor[[T_DYN, D], pl.FP8E4M3FN]],
     scales: pl.Out[pl.Tensor[[D // 64, HC_SCALE_PITCH_DYN], pl.INT16]],
+    prefill_layer: pl.constexpr = -1,
 ) -> None:
     """Validate the shared HcPre computation."""
     x_hc.bind_dynamic(0, T_DYN)
@@ -1769,19 +2465,27 @@ def l2_hc_pre(
     payload.bind_dynamic(0, T_DYN)
     scales.bind_dynamic(1, HC_SCALE_PITCH_DYN)
     if pl.tensor.dim(x_hc, 0) <= 128:
-        hc_pre(x_hc, incoming_pre_mix, function, scale, base, norm_weight, pre_mix, post_mix, residual_mix,
-               output, payload, scales, 64)
+        hc_pre(
+            x_hc, incoming_pre_mix, function, scale, base, norm_weight, pre_mix, post_mix, residual_mix,
+            output, payload, scales, 64, prefill_layer == 0,
+        )
     else:
-        hc_pre(x_hc, incoming_pre_mix, function, scale, base, norm_weight, pre_mix, post_mix, residual_mix,
-               output, payload, scales, 128)
+        hc_pre(
+            x_hc, incoming_pre_mix, function, scale, base, norm_weight, pre_mix, post_mix, residual_mix,
+            output, payload, scales, 128, prefill_layer == 0,
+        )
 
 
-def build_l2_hc_pre_specs(batch: int = 33, sequence: int = 1):
+def build_l2_hc_pre_specs(batch: int = 33, sequence: int = 1, prefill_layer: int = -1):
     """Build coefficient and independent incoming-mix fixtures."""
     from golden import TensorSpec
 
     tokens = batch * sequence
     inputs = make_hc_inputs(tokens, seed=3, case="normal")
+    if prefill_layer == 0:
+        inputs["x_hc"] = inputs["x_hc"][:, :1].expand(-1, HC_MULT, -1).contiguous()
+        inputs["pre_mix"].zero_()
+        inputs["pre_mix"][:, 0] = 1.0
     pitch = (tokens + 3) // 4 * 4
     return [
         TensorSpec("x_hc", [tokens, HC_MULT, D], torch.bfloat16, init_value=inputs["x_hc"].bfloat16()),
@@ -1885,6 +2589,23 @@ def build_l2_hc_head_norm_specs(batch: int = 33, sequence: int = 1):
     ]
 
 
+def _check_hc_pre_fast_paths(work_dir, prior_traces):
+    """Verify the two optimized schedules from this run's device trace."""
+    traces = (Path(work_dir) / "dfx_outputs").glob("merged_swimlane_*.json")
+    fresh = [(p.stat().st_mtime_ns, p) for p in traces if p.stat().st_mtime_ns != prior_traces.get(p)]
+    if not fresh:
+        return "No fresh HCPre device trace was captured"
+    _, trace = max(fresh)
+    events = json.loads(trace.read_text())["traceEvents"]
+    names = {e["name"].split("_spmd(", 1)[0] for e in events if e.get("ph") == "X"}
+    expected = {"hc_embedding_norm_quant", "_project_cube", "_project_vector"}
+    missing = expected - names
+    if missing:
+        return f"HCPre fast-path dispatch missing: {', '.join(sorted(missing))}"
+    print(f"[HC] Verified embedding Norm and chunked Projection dispatch in {trace}", flush=True)
+    return None
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -1897,17 +2618,51 @@ if __name__ == "__main__":
     parser.add_argument("--batch", type=int, default=None)
     parser.add_argument("--sequence", type=int, default=None)
     parser.add_argument("--op", choices=["megamhc", "pre", "post", "head", "all"], default="all")
+    parser.add_argument("--prefill-layer", type=int, choices=[0, 1, 14], help="prefill HC boundary for --op pre")
+    parser.add_argument(
+        "--expect-fast-paths", action="store_true", help="verify both HCPre fast paths in a device trace",
+    )
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--save-data", action="store_true")
     parser.add_argument("--golden-data")
     parser.add_argument("--runtime-dir")
     parser.add_argument("--enable-chip-swimlane", type=int, choices=[1, 2, 3, 4], default=0)
     args = parser.parse_args()
+    if args.prefill_layer is not None and args.op != "pre":
+        parser.error("--prefill-layer requires --op pre")
     explicit_shape = args.batch is not None or args.sequence is not None
     args.batch = 33 if args.batch is None else args.batch
     args.sequence = 1 if args.sequence is None else args.sequence
+    if args.expect_fast_paths:
+        rows = args.batch * args.sequence
+        half_chunk = CHUNKED_PROJECTION_ROWS // 2
+        if args.op != "pre" or args.prefill_layer != 0 or rows < half_chunk or rows % half_chunk:
+            parser.error("--expect-fast-paths requires --op pre --prefill-layer 0 and a positive multiple of 2048 rows")
+        if args.compile_only:
+            parser.error("--expect-fast-paths requires a device run")
+        args.enable_chip_swimlane = max(1, args.enable_chip_swimlane)
     if args.op == "all" and (args.golden_data or args.runtime_dir):
         parser.error("replay requires selecting one --op")
+    if args.op == "pre" and args.runtime_dir:
+        manifest = Path(args.runtime_dir) / "kernel_config.py"
+        if not manifest.is_file():
+            parser.error(f"missing HCPre runtime manifest: {manifest}")
+        identity_kernel = re.search(
+            r"""["']name["']\s*:\s*["']hc_embedding_norm_quant(?:__\d+)?["']""", manifest.read_text(),
+        )
+        if bool(identity_kernel) != (args.prefill_layer == 0):
+            parser.error("HCPre runtime artifact and --prefill-layer disagree on identity mix")
+    if args.op == "pre" and args.prefill_layer == 0 and args.golden_data:
+        mix_file = Path(args.golden_data) / "in" / "incoming_pre_mix.pt"
+        if not mix_file.is_file():
+            parser.error(f"missing HCPre replay input: {mix_file}")
+        incoming = torch.load(mix_file, map_location="cpu", weights_only=True)
+        if not isinstance(incoming, torch.Tensor) or incoming.ndim != 2 or incoming.shape[1] != HC_MULT:
+            parser.error(f"invalid HCPre replay mix shape: {mix_file}")
+        expected = torch.zeros_like(incoming)
+        expected[:, 0] = 1
+        if not torch.equal(incoming, expected):
+            parser.error("--prefill-layer 0 requires identity incoming_pre_mix in every golden replay row")
     cases = [
         ("megamhc", l2_mega_mhc, build_l2_mega_mhc_specs, golden_l2_mega_mhc),
         ("pre", l2_hc_pre, build_l2_hc_pre_specs, golden_l2_hc_pre),
@@ -1934,6 +2689,8 @@ if __name__ == "__main__":
                 "scales": compare_mega_mhc_scales,
             }
         elif name == "pre":
+            if args.prefill_layer is not None:
+                fn = fn.specialize(prefill_layer=args.prefill_layer)
             compare_fn = {
                 "pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
                 "post_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
@@ -1959,11 +2716,16 @@ if __name__ == "__main__":
             for active_rows in active_cases:
                 label = f"rows={batch * sequence}" if active_rows < 0 else f"rows={active_rows}/{batch * sequence}"
                 print(f"[HC] {name} {label}", flush=True)
-                specs = (
-                    build_specs(batch, sequence, active_rows=active_rows)
-                    if name == "megamhc"
-                    else build_specs(batch, sequence)
-                )
+                if name == "megamhc":
+                    specs = build_specs(batch, sequence, active_rows=active_rows)
+                elif name == "pre" and args.prefill_layer is not None:
+                    specs = build_specs(batch, sequence, prefill_layer=args.prefill_layer)
+                else:
+                    specs = build_specs(batch, sequence)
+                prior_traces = {}
+                if args.expect_fast_paths and args.runtime_dir:
+                    traces = (Path(args.runtime_dir) / "dfx_outputs").glob("merged_swimlane_*.json")
+                    prior_traces = {trace: trace.stat().st_mtime_ns for trace in traces}
                 result = run(
                     a5_default_runtime="host_build_graph",
                     fn=fn,
@@ -1980,6 +2742,10 @@ if __name__ == "__main__":
                 )
                 if not result.passed:
                     failures.append(f"{name}[{label}]: {result.error or 'validation failed'}")
+                elif args.expect_fast_paths:
+                    failure = _check_hc_pre_fast_paths(result.work_dir, prior_traces)
+                    if failure:
+                        failures.append(f"{name}[{label}]: {failure}")
                 if args.compile_only:
                     break
         if default_mhc:
