@@ -716,7 +716,6 @@ def prefill_fwd(
     head_logits: pld.DistributedTensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.BF16],
     head_logits_done: pld.DistributedTensor[[C.LM_HEAD_TP_SIZE, 1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
-    initial_pre_is_identity: pl.constexpr,
 ):
     """Run both CED stages and retire communication signals after the decoder."""
     compressed_cache.bind_dynamic(1, PAGES)
@@ -962,10 +961,12 @@ def prefill_fwd(
             local_flat = pl.reshape(attn_residual, [LOCAL_CAPACITY, HC_DIM])
             gather_rows(boundary_flat, q_rows[0], local_flat, boundary_ready, column_tile=D, refresh_row_ids=False, dtype=pl.BF16)
             gather_rows(pre_mix_out, q_rows[0], local_pre, boundary_ready, column_tile=16, refresh_row_ids=False, dtype=pl.FP32)
+            # The first layer starts from an embedding and its identity mix.
+            # Engram boundaries use the mix carried forward by the preceding layer.
             hc_pre(
                 attn_residual, local_pre, layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
                 attn_pre, attn_post, attn_mix, q_hidden, attn_payload, attn_scales,
-                HC_PRE_ROW_TILE, initial_pre_is_identity and layer == 0,
+                HC_PRE_ROW_TILE, layer == 0,
             )
         else:
             mhc_previous = moe_output
@@ -1272,7 +1273,6 @@ def l2_prefill_fwd(
     logits: pl.Out[pl.Tensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[B_DYN, 8], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
-    initial_pre_is_identity: pl.constexpr,
 ) -> None:
     prefill_fwd(
         embedding_weight,
@@ -1311,7 +1311,7 @@ def l2_prefill_fwd(
         moe_workspace,
         attention_window, attention_arrived, hc_window, hc_arrived,
         head_hidden, head_hidden_done, head_logits, head_logits_done,
-        rank, initial_pre_is_identity,
+        rank,
     )
 
 
@@ -1406,12 +1406,10 @@ def l3_prefill_fwd(
     dspark_target_hidden: pl.Out[pl.Tensor[[RANKS, CAPACITY, DSPARK_MAIN_IN], pl.BF16]],
     logits: pl.Out[pl.Tensor[[RANKS, PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[RANKS, B_DYN, 8], pl.INT32]],
-    initial_pre_is_identity: pl.constexpr = False,
 ):
     """Append a packed CED chunk. Each DP group owns its requests and caches across calls.
 
-    Set initial_pre_is_identity only if the producer supplies [1, 0, 0, 0] for every row.
-    By default, preserve the caller's initial_pre coefficients.
+    Supply [1, 0, 0, 0] in initial_pre for each new embedding row.
     Pass encoder then decoder metadata with absolute positions and source-local cache slots.
     Both compressed families gather from the encoder's main_slots. Replay can omit requests.
     For full replay, use identical encoder and decoder counts and identity replay rows padded with -1.
@@ -1489,7 +1487,7 @@ def l3_prefill_fwd(
             index_cache[rank], index_scales[rank], state_cache[rank],
             x_hc_out[rank], pre_mix_out[rank], dspark_target_hidden[rank],
             logits[rank], sampled_ids[rank],
-            rank, initial_pre_is_identity, device=rank,
+            rank, device=rank,
         )
 
 
@@ -1605,7 +1603,6 @@ def l2_prefill_fwd_dspark(
     logits: pl.Out[pl.Tensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[B_DYN, 8], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
-    initial_pre_is_identity: pl.constexpr,
 ) -> None:
     prefill_fwd(
         embedding_weight,
@@ -1644,7 +1641,7 @@ def l2_prefill_fwd_dspark(
         moe_workspace,
         attention_window, attention_arrived, hc_window, hc_arrived,
         head_hidden, head_hidden_done, head_logits, head_logits_done,
-        rank, initial_pre_is_identity,
+        rank,
     )
     dspark_kv(
         dspark_target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
@@ -1758,12 +1755,10 @@ def l3_prefill_fwd_dspark(
     dspark_target_hidden: pl.Out[pl.Tensor[[RANKS, CAPACITY, DSPARK_MAIN_IN], pl.BF16]],
     logits: pl.Out[pl.Tensor[[RANKS, PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[RANKS, B_DYN, 8], pl.INT32]],
-    initial_pre_is_identity: pl.constexpr = False,
 ):
     """Append a packed CED chunk. Each DP group owns its requests and caches across calls.
 
-    Set initial_pre_is_identity only if the producer supplies [1, 0, 0, 0] for every row.
-    By default, preserve the caller's initial_pre coefficients.
+    Supply [1, 0, 0, 0] in initial_pre for each new embedding row.
     Pass encoder then decoder metadata with absolute positions and source-local cache slots.
     Both compressed families gather from the encoder's main_slots. Replay can omit requests.
     For full replay, use identical encoder and decoder counts and identity replay rows padded with -1.
@@ -1848,17 +1843,13 @@ def l3_prefill_fwd_dspark(
             draft_window_cache[rank],
             x_hc_out[rank], pre_mix_out[rank], dspark_target_hidden[rank],
             logits[rank], sampled_ids[rank],
-            rank, initial_pre_is_identity, device=rank,
+            rank, device=rank,
         )
 
 
 _ENGRAM_WINDOWS = ("engram_scales", "engram_payload")
-PREFILL_TENSORS = tuple(
-    name for name in l3_prefill_fwd.param_names if name not in _ENGRAM_WINDOWS and name != "initial_pre_is_identity"
-)
-DSPARK_PREFILL_TENSORS = tuple(
-    name for name in l3_prefill_fwd_dspark.param_names if name not in _ENGRAM_WINDOWS and name != "initial_pre_is_identity"
-)
+PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd.param_names if name not in _ENGRAM_WINDOWS)
+DSPARK_PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd_dspark.param_names if name not in _ENGRAM_WINDOWS)
 
 
 def forward_weight_layouts(local_experts: int, *, layers: int, wkv_layers: int | None = None):
@@ -2531,17 +2522,13 @@ if __name__ == "__main__":
         ring_heap=(SMOKE_RING_HEAP_BYTES,) * 4, ring_dep_pool=131072,
         distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
     )
-    # The standalone fixture initializes every incoming row to the identity mix.
-    prefill_entry = l3_prefill_fwd_dspark
-    if not args.runtime_dir:
-        prefill_entry = prefill_entry.specialize(initial_pre_is_identity=True)
     with (
         engram_projection_codegen(),
         zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources,
     ):
         result = run(
             a5_default_runtime="host_build_graph",
-            fn=prefill_entry,
+            fn=l3_prefill_fwd_dspark if args.runtime_dir else l3_prefill_fwd_dspark.specialize(),
             specs=specs,
             golden_fn=None,
             config=config,
