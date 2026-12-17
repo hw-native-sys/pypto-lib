@@ -9,8 +9,10 @@
 // B1 draft attention, seven live queries, eight local heads. The seven
 // queries in this request see the same 128 context + 7 draft keys. All
 // three 64-key recurrences and the per-query masks remain independent.
+#ifndef STACK_DRAFT_CHAIN
 #define SPARK_STAGE
 #include "attn_out.hpp"
+#endif
 
 namespace fast::spark {
 constexpr int Heads = 8, D = 512, Positions = 192, Span = 64, Line = 544;
@@ -256,7 +258,11 @@ __aicore__ inline void attend(args_t a, int token, int lane) {
 } // namespace fast::spark
 
 #ifndef SWA_STAGE
+#ifdef STACK_DRAFT_CHAIN
+__aicore__ inline void chained_spark(__gm__ int64_t *args) {
+#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
+#endif
     using namespace fast;
     const int tile = get_block_idx(args);
     auto ctrl = get_ctrl();
@@ -270,13 +276,36 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     dense::cache_b(arg(args, 8), arg(args, 9), tile);
     if (tile >= 16 && tile < 23)
         spark::attention(args, tile - 16);
+#ifdef STACK_DRAFT_CHAIN
+    inner_clock<5, 1>(args, tile);
+    if (tile < 16) {
+        order<PIPE_MTE2, PIPE_MTE1>(7);
+        ao::stage_weight(0);
+        ao::stage_weight(1);
+    }
+#endif
     recv2<PIPE_S>(4);
+#ifdef STACK_DRAFT_CHAIN
+    inner_clock<5, 3>(args, tile);
+    if (tile < 16)
+        ao::first<true>(args, tile);
+    inner_clock<5, 4>(args, tile);
+#else
     if (tile < 16)
         ao::first(args);
+#endif
     ffts_cross_core_sync(PIPE_FIX, (12u << 8) | 1u);
     wait_flag_dev(PIPE_S, 12);
+#ifdef STACK_DRAFT_CHAIN
+    inner_clock<5, 8>(args, tile);
+#endif
     dense::project_b(arg(args, 13), arg(args, 14));
+#ifdef STACK_DRAFT_CHAIN
+    auto tp = args + 3 * FrameSlots;
+    dense::store<5120, 160>((__gm__ bfloat16_t *)tp[15 + (int)tp[9]], tile);
+#else
     dense::store<5120, 160>(arg<bfloat16_t>(args, 15), tile);
+#endif
 #else
     int lane = get_sub_block_id(args);
     set_ctrl(sbitset1(ctrl, 60));

@@ -28,13 +28,15 @@ The model compiles from PyPTO and the C++ files registered with `@pl.jit.extern`
 
 The [seven-proposal entry](index.md#resident-tp8-decode-with-seven-dspark-proposals) specializes the 1017 handoff. Its CCEC sources live in `tp8_q8/kernels`. PyPTO can compile a reusable header as a standalone entry or include the same implementation in `layer_chain.cpp`. The MX activation variants select different layouts at compile time.
 
-The CPU evaluates PyPTO's tensor views and records the dependencies between tasks. Each decode step uses 13 mixed layer launches, each with 32 Cube blocks and 64 Vector lanes. A launch covers up to six layers. The final four target layers run together and save the three intermediate DSpark inputs before reusing the residual buffers.
+The CPU evaluates PyPTO's tensor views and records the dependencies between tasks. Each decode step uses 11 mixed layer launches, each with 32 Cube blocks and 64 Vector lanes. A launch covers up to six layers. The final four target layers run together and save the three intermediate DSpark inputs before reusing the residual buffers.
+
+The last launch starts at the TP exchange after attention in the first draft layer. It finishes that layer and runs both subsequent draft layers. At each transition the Vector lanes keep the collapsed W2 result in UB while the Cubes load the next projection weights. The two draft attention calls publish seven KV rows each and retain the three ordered 64-key reductions and the original query masks.
 
 The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the next index query. The Vector lanes keep the collapsed W2 result in UB while the Cubes prefetch weights into L1. They compute the next normalization, Q and KV projections, HC mix and index projection before the launch ends. Layer 14 prepares its query after Engram. Score computation and top-k selection retain their own tasks.
 
 At all eight index refreshes, the following launch starts by gathering the selected keys while the Cubes project Q_B. Attention and both output projections run in that same launch. For WO_B and W2 inside a layer chain, each rank publishes an epoch after its local contributions have retired. Readers fetch those contributions and accumulate them in rank order.
 
-On target layers 2 through 39, the Cubes publish WO_B completion directly after the FIX barrier. Each of the 32 Cubes notifies one peer for two token rows, four rows apart. The Vector lanes can start polling while the projection finishes. Each reader waits for every rank, including its own, before fetching the contributions. After W2 the Vector lanes still publish the epochs themselves.
+On target layers 2 through 39 and the last two draft layers, the Cubes publish WO_B completion directly after the FIX barrier. Each of the 32 Cubes notifies one peer for two token rows, four rows apart. The Vector lanes can start polling while the projection finishes. Each reader waits for every rank, including its own, before fetching the contributions. After W2 the Vector lanes still publish the epochs themselves.
 
 For each target token on layers 2 through 39, two of the four Cube blocks load WO_A weights during attention. The other two load WO_B first. Each block can read the first two value tiles before the softmax probabilities arrive. The Vector lanes publish the five sets of softmax statistics before the last attention products finish. They fold the denominator with the sink during that wait and combine the numerators in their original order once the products arrive.
 

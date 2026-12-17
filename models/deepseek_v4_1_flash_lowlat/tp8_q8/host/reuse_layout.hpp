@@ -25,8 +25,6 @@ constexpr bool starts_at_exchange(int layer) {
     case 32:
     case 36:
     case 40:
-    case 41:
-    case 42:
         return true;
     default:
         return false;

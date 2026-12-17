@@ -165,9 +165,7 @@ CHAINS = (
     (28, 31),
     (32, 35),
     (36, 39),
-    (40, 40),
-    (41, 41),
-    (42, 42),
+    (40, 42),
 )
 TAILS = {a for a, _ in CHAINS}
 
@@ -201,17 +199,24 @@ OPS = len(OPERATIONS)
 def _check_layer(layer, first, series):
     """Match the tensor layout and scalar fields consumed by layer_chain.cpp."""
     names = tuple(canonical(t["name"].split("+")[0]) for t in series)
-    if names != OPERATIONS[first:]:
+    # The first draft layer starts at its exchange. The other two
+    # publish seven KV rows and perform draft attention in the chain.
+    ops, tensors, scalars = OPERATIONS, TENSOR_COUNTS, NSCALARS
+    if layer in (41, 42):
+        ops = ops[:4] + ("spark_window", "spark_out") + ops[6:]
+        tensors = tensors[:5] + (16,) + tensors[6:]
+        scalars = scalars[:4] + (0,) + scalars[5:]
+    if names != ops[first:]:
         raise ValueError(f"unexpected operations in layer {layer}: {names}")
     draft = layer >= 40
     rows, experts = (7, 128) if draft else (8, 384)
     epoch = 2 * layer + 2 + int(draft)
     collapse = int(layer not in (0, 13, 39, 42))
-    expected = {0: [8, 0], 9: [rows, 1], 12: [experts], 13: [experts], 14: [rows, experts]}
+    expected = {0: [rows, 0], 2: [rows], 9: [rows, 1], 12: [experts], 13: [experts], 14: [rows, experts]}
     exchanges = {8: [epoch, rows, 8, 1], 18: [epoch + 1, rows, 8, collapse]}
     for op, task in enumerate(series, first):
         fields = task["scalars"]
-        if (len(task["tensors"]), len(fields)) != (TENSOR_COUNTS[op], NSCALARS[op]):
+        if (len(task["tensors"]), len(fields)) != (tensors[op], scalars[op]):
             raise ValueError(f"invalid argument count in layer {layer}, operation {op}")
         if op in exchanges and fields[1:5] != exchanges[op]:
             raise ValueError(f"invalid TP exchange in layer {layer}, operation {op}")
@@ -313,6 +318,14 @@ def contract(graph):
                 keep[call] = -100 - layer
                 selected.append(call)
             _check_layer(layer, first, series)
+            if layer in (41, 42):
+                prior = step[all_ends[layer - 1]]["tensors"]
+                if (
+                    series[0]["tensors"][:2] != prior[7:9]
+                    or series[6]["tensors"][0] != prior[6]
+                    or series[4]["tensors"][5] != series[5]["tensors"][1]
+                ):
+                    raise ValueError(f"invalid draft layer handoff at {layer}")
             for op, item in enumerate(series, first):
                 loc = item["t"]
                 if keep[loc]:

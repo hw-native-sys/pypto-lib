@@ -41,6 +41,7 @@
 #define STACK_UP_READY
 
 #define W2_SEED_PAIR
+#define STACK_DRAFT_CHAIN
 #define AO_DENOM_AHEAD
 #define AO_PV_LEAD
 #define AO_EAGER_A
@@ -64,6 +65,7 @@
 #define kernel_entry inline stack_attention
 #include "attn_out.hpp"
 #undef kernel_entry
+#include "spark_out.hpp"
 #include "indexed_out.hpp"
 #define kernel_entry inline stack_hc
 #include "mix_whole.hpp"
@@ -110,7 +112,8 @@ __aicore__ inline void panel(bytes x, bytes sx, bytes w, bytes sw, int tile, boo
     // still retire before Q_B publishes the rotated queries.
     if constexpr (K == 1280) {
         static_assert(N == 128 && Weight + K * N <= online::BankStride);
-        to_l1(online::BankStride, (bytes)(arg<uint16_t>(attention, 2) + tile * 65536), online::Bank);
+        if (attention)
+            to_l1(online::BankStride, (bytes)(arg<uint16_t>(attention, 2) + tile * 65536), online::Bank);
     }
     for (int i = 0; i < K / Step; ++i) {
         int p = i & 1;
@@ -215,7 +218,7 @@ __aicore__ inline void finish_q(args_t a, int group, int lane, args_t attention)
     using namespace dense;
     bool rope = (group & 3) == 3;
     set_intra_block(PIPE_S, 4);
-    if (rope)
+    if (attention && rope)
         prefix::window_ahead(attention, group / 4, lane);
     if (rope) {
         to_ub(Cos, (bytes)(arg<float>(a, 4) + lane * 128), 512);
@@ -223,7 +226,7 @@ __aicore__ inline void finish_q(args_t a, int group, int lane, args_t attention)
         order<PIPE_MTE2, PIPE_V>();
     }
     wait_intra_block(PIPE_V, 1);
-    if (rope) {
+    if (attention && rope) {
         // The Q_B FIX result releases the old matrix in low L1. Write
         // both window halves before the existing Q_B store barrier.
         order<PIPE_V, PIPE_MTE3>(1);
@@ -518,14 +521,14 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
             auto query = op(frame, 3);
             set_ctrl(mxctrl);
             panel<1280, 128, 256, 4>(arg(query, 0), arg(query, 1), arg(query, 2), arg(query, 3), group, false,
-                                     op(frame, 5));
+                                     draft ? nullptr : op(frame, 5));
             dense::post<128>();
             pipe_barrier(PIPE_ALL);
             recv2<PIPE_S>(3);
             set_ctrl(ctrl);
 #else
             if (warm)
-                mesh::normalize_row<false>(op(frame, 0), worker, 8);
+                mesh::normalize_row<false>(op(frame, 0), worker, draft ? 7 : 8);
             else if (worker < 41)
                 stack_norm(op(frame, 0));
             barrier<1>();
@@ -546,12 +549,12 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
                 stack_query::compute<false>(op(frame, 2), worker);
                 pipe_barrier(PIPE_ALL);
                 set_ctrl(ctrl);
-            } else if (worker < 28)
+            } else if (worker < (draft ? 27 : 28))
                 live_kv::run(op(frame, 4), worker - 20);
             mark(time, 3);
             barrier<3>();
             mark(time, 4);
-            finish_q(op(frame, 3), group, lane, op(frame, 5));
+            finish_q(op(frame, 3), group, lane, draft ? nullptr : op(frame, 5));
             barrier<4>();
             if (worker != 36)
                 ffts_cross_core_sync(PIPE_MTE3, (13u << 8) | 1u);
@@ -567,7 +570,10 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         warm_record<8, 23>(frame);
         warm_record<9, 9>(frame);
 #endif
-        stack_attention(op(frame, 5));
+        if (draft)
+            chained_spark(op(frame, 5));
+        else
+            stack_attention(op(frame, 5));
         mark(time, 6);
 #ifdef __DAV_CUBE__
         barrier<7>();

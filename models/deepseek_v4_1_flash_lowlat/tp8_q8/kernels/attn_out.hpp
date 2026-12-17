@@ -1038,6 +1038,9 @@ __aicore__ inline void begin(args_t args, int tile) {
         dense::cache_b(arg(args, 10), arg(args, 11), tile);
 #endif
 }
+#ifdef STACK_DRAFT_CHAIN
+template <bool Draft = false>
+#endif
 __aicore__ inline void first(args_t args
 #ifdef AO_DEFER_B
                              ,
@@ -1046,11 +1049,19 @@ __aicore__ inline void first(args_t args
 ) {
     SetLoop3Para();
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
+#ifdef STACK_DRAFT_CHAIN
+    if constexpr (Draft) {
+        copy_gm_to_cbuf_multi_nd2nz((block)X, arg(args, 11), 0, K, 0, 7, K, 0, false);
+        set_mte2_nz_para((uint64_t(K / 64) << 32) | (1ULL << 16) | 1);
+        copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)Sx, (__gm__ uint16_t *)arg(args, 12), 0, K / 32, 0,
+                                    K / 64, 7, 0, false);
+    } else {
+#endif
 #ifdef SWA_STAGE
-    copy_gm_to_cbuf_multi_nd2nz((block)X, arg(args, 10), 0, K, 0, 8, K, 0, false);
-    set_mte2_nz_para((uint64_t(K / 64) << 32) | (1ULL << 16) | 1);
-    copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)Sx, (__gm__ uint16_t *)arg(args, 11), 0, K / 32, 0,
-                                K / 64, 8, 0, false);
+        copy_gm_to_cbuf_multi_nd2nz((block)X, arg(args, 10), 0, K, 0, 8, K, 0, false);
+        set_mte2_nz_para((uint64_t(K / 64) << 32) | (1ULL << 16) | 1);
+        copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)Sx, (__gm__ uint16_t *)arg(args, 11), 0, K / 32, 0,
+                                    K / 64, 8, 0, false);
 #elif defined(SPARK_STAGE)
     copy_gm_to_cbuf_multi_nd2nz((block)X, arg(args, 11), 0, K, 0, 7, K, 0, false);
     set_mte2_nz_para((uint64_t(K / 64) << 32) | (1ULL << 16) | 1);
@@ -1066,11 +1077,15 @@ __aicore__ inline void first(args_t args
     to_l1(Sx, arg(args, 15), K / 2);
 #endif
 #endif
+#ifdef STACK_DRAFT_CHAIN
+    }
+#endif
     order<PIPE_MTE2, PIPE_MTE1>();
 #ifdef AO_DEFER_B
     // B and its scales have disjoint L1 storage. The WO_A activation
     // above must not wait for the WO_B weights. project_b closes MTE2.
-    dense::cache_b(arg(args, 10), arg(args, 11), tile);
+    if constexpr (!Draft)
+        dense::cache_b(arg(args, 10), arg(args, 11), tile);
 #endif
 #ifdef AO_STAGE_A
 #pragma unroll

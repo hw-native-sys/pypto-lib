@@ -34,7 +34,17 @@
 // capture. Offsets are in the units of the original CCEC arg<T> access.
 
 namespace host {
-inline unsigned element_width(int op, int arg) {
+inline unsigned element_width(int op, int arg, bool draft) {
+    if (draft) {
+        // Window slots are int64. Draft attention takes the index and
+        // sink before its FP8 projection weights and paired scales.
+        if (op == 4 && arg == 4)
+            return 8;
+        if (op == 5 && (arg == 2 || arg == 3))
+            return 4;
+        if (op == 5 && (arg == 6 || arg == 7))
+            return 1;
+    }
     switch (op) {
     case 2:
         // The indexed front also supplies the FP8 weight and E8M0 scale.
@@ -95,12 +105,13 @@ inline void pack_layer(uint64_t *frame, const uint64_t *windows, uint64_t capaci
     constexpr uint64_t stride = 16u * 5120 * 2;
     using namespace q8frame;
     static_assert(Slots == 2 * Short);
+    const bool draft = frame[5 * Slots + 44] == 16;
     for (int op = 0; op < Ops; ++op) {
         uint64_t *d = frame + op * Slots;
         for (unsigned a = 0; a < d[44]; ++a) {
             uint64_t off = d[24 + a];
             if (off)
-                d[a] += element_width(op, a) * off;
+                d[a] += element_width(op, a, draft) * off;
         }
         if (op == 8 || op == 18) {
             int rank = int(d[9]);
