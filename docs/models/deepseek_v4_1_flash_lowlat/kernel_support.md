@@ -38,9 +38,13 @@ At layer 20, the attention and candidate-pool selectors share a score producer a
 
 At layers 24, 28, 32 and 36, Cubes 25 and 26 project the 32 index head weights during query normalization. Each Cube forms four FP32 partial sums, with four K320 products per sum. Its first Vector lane adds the four partials in order and rounds to BF16. The two bound views for the weights and result live in the index query record. This removes two standalone tasks per rescore.
 
-At all eight index refreshes, the following launch starts by gathering the selected keys while the Cubes project Q_B. Attention and both output projections run in that same launch. For WO_B and W2 inside a layer chain, each rank publishes an epoch after its local contributions have retired. Readers fetch those contributions and accumulate them in rank order.
+At all eight index refreshes, the following launch starts by gathering the selected keys while the Cubes project Q_B. Attention and both output projections run in that same launch.
 
-On target layers 2 through 39 and the last two draft layers, the Cubes publish WO_B completion directly after the FIX barrier. Each of the 32 Cubes notifies one peer for two token rows, four rows apart. The Vector lanes can start polling while the projection finishes. Each reader waits for every rank, including its own, before fetching the contributions. After W2 the Vector lanes still publish the epochs themselves.
+On target layers 2 through 39 and the last two draft layers, the Cubes publish WO_B completion directly after the FIX barrier. Each of the 32 Cubes notifies one peer for two token rows, four rows apart. The Vector lanes can start polling while the projection finishes. Each reader waits for every rank, including its own, before fetching and adding the contributions in rank order.
+
+After W2, each Vector lane sends its four rows of 160 BF16 values to one reduction owner as soon as its own tile is ready. A 32-bit word carries the BF16 bits and the exchange epoch. Eight lanes on the owner read the same group of eight contributions. Each accumulates in rank order in FP32, rounds to BF16 and sends the tile to a different rank.
+
+Both stages check the epoch of every word in the local copy used for the calculation. They occupy separate parts of the padding rows in the existing TP windows. The intervening exchange protects each page before reuse. The draft sends all tiles and excludes the padding row from the HC update.
 
 For each target token on layers 2 through 39, two of the four Cube blocks load WO_A weights during attention. The other two load WO_B first. Each block can read the first two value tiles before the softmax probabilities arrive. The Vector lanes publish the five sets of softmax statistics before the last attention products finish. They fold the denominator with the sink during that wait and combine the numerators in their original order once the products arrive.
 

@@ -140,16 +140,26 @@ __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev,
                 vector_f32 total, combine, a, b, c, d;
                 vbr(total, 0.f);
                 vbr(combine, 0.f);
-                for (uint16_t rank = 0; rank < (World ? World : nranks); ++rank) {
-                    vector_bf16 part;
-                    vector_f32 fp;
-                    vlds(part, values, rank * P + base, UNPK_B16);
-                    vcvt(fp, part, all, PART_EVEN);
-                    vadd(total, total, fp, all, MODE_ZEROING);
+#ifdef OWNER_EPILOGUE
+                if constexpr (World == 1) {
+                    vector_bf16 ready;
+                    vlds(ready, values, base, UNPK_B16);
+                    vcvt(total, ready, all, PART_EVEN);
+                } else {
+#endif
+                    for (uint16_t rank = 0; rank < (World ? World : nranks); ++rank) {
+                        vector_bf16 part;
+                        vector_f32 fp;
+                        vlds(part, values, rank * P + base, UNPK_B16);
+                        vcvt(fp, part, all, PART_EVEN);
+                        vadd(total, total, fp, all, MODE_ZEROING);
+                    }
+                    vector_bf16 r;
+                    vcvt(r, total, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                    vcvt(total, r, all, PART_EVEN);
+#ifdef OWNER_EPILOGUE
                 }
-                vector_bf16 r;
-                vcvt(r, total, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vcvt(total, r, all, PART_EVEN);
+#endif
                 vlds(a, prev, base, NORM);
                 vlds(b, prev, base + P, NORM);
                 vlds(c, prev, base + P * 2, NORM);
@@ -291,6 +301,165 @@ template <bool Store> __aicore__ inline void normalize_row(args_t a, int worker,
     set_ctrl(ctrl);
 }
 #endif
+
+#ifdef OWNER_EPILOGUE
+// Fused all-reduce for 4x160 W2 tiles. Pack each BF16 in the lower
+// half of a 32-bit word. The receiver consumes a tile only if *every*
+// word carries the requested epoch. Each epoch has a unique writer
+// per word. The intervening TP exchange protects reuse of the page.
+//
+// Each rank uses bytes 3072..5631 and 6144..8703 in its eight padding
+// rows. Neither ordinary TP flags nor the embedding inbox use that area.
+constexpr int Strip = 160, Per = 4, World = 8, Chunk = Strip * Per * 4;
+constexpr int FirstByte = 3072, SecondByte = 6144, Packet = 0, SumPacket = 4096;
+constexpr int Invalid = 8192, Stage = 80 * 1024;
+static_assert(FirstByte + Chunk <= SecondByte && SecondByte + Chunk <= size_row);
+static_assert(SumPacket + Chunk <= Invalid && Invalid + 256 <= residual);
+static_assert(Stage > rms_inv + 128 && Stage + World * Chunk <= 128 * 1024);
+__aicore__ inline void encode_tile(__ubuf__ bfloat16_t *src, __ubuf__ uint32_t *dst, uint32_t tag) {
+    __VEC_SCOPE__ {
+        auto p = pset_b32(PAT_ALL);
+        vector_u32 low, label;
+        vbr(low, 65535u);
+        vbr(label, tag);
+        for (uint16_t t = 0; t < 10; ++t) {
+            vector_bf16 x;
+            vector_u32 w;
+            vlds(x, src, t * 64, UNPK_B16);
+            vand(w, (vector_u32 &)x, low, p, MODE_ZEROING);
+            vor(w, w, label, p, MODE_ZEROING);
+            vsts(w, dst, t * 64, NORM_B32, p);
+        }
+    }
+}
+__aicore__ inline void reduce_tiles(__ubuf__ uint32_t *src, __ubuf__ uint32_t *dst, __ubuf__ uint32_t *status,
+                                    uint32_t tag) {
+    constexpr int Blocks = Chunk / 256;
+    __VEC_SCOPE__ {
+        auto p = pset_b32(PAT_ALL);
+        vector_u32 label, low, diff;
+        vbr(label, tag);
+        vbr(low, 65535u);
+        vbr(diff, 0u);
+        for (uint16_t v = 0; v < Blocks; ++v) {
+            vector_f32 sum;
+            vbr(sum, 0.f);
+#pragma unroll
+            for (uint16_t sender = 0; sender < 8; ++sender) {
+                vector_u32 x, bad;
+                vector_f32 value;
+                vlds(x, src, sender * (Blocks * 64) + v * 64, NORM);
+                vxor(bad, x, label, p, MODE_ZEROING);
+                vor(diff, diff, bad, p, MODE_ZEROING);
+                vcvt(value, (vector_bf16 &)x, p, PART_EVEN);
+                vadd(sum, sum, value, p, MODE_ZEROING);
+            }
+            vector_bf16 rounded;
+            vector_u32 both;
+            vcvt(rounded, sum, p, ROUND_R, RS_DISABLE, PART_EVEN);
+            vand(both, (vector_u32 &)rounded, low, p, MODE_ZEROING);
+            vor(both, both, label, p, MODE_ZEROING);
+            vsts(both, dst, v * 64, NORM_B32, p);
+        }
+        vector_s32 wrong;
+        vshrs(diff, diff, (uint16_t)16, p, MODE_ZEROING);
+        vcmax(wrong, (vector_s32 &)diff, p, MODE_ZEROING);
+        vsts((vector_u32 &)wrong, status, 0, ONEPT_B32, pset_b32(PAT_VL1));
+    }
+}
+__aicore__ inline void decode_row(__ubuf__ uint32_t *src, __ubuf__ bfloat16_t *dst, __ubuf__ uint32_t *status,
+                                  uint32_t tag, uint16_t count) {
+    __VEC_SCOPE__ {
+        auto p = pset_b32(PAT_ALL);
+        vector_u32 x, label, bad, diff;
+        vbr(label, tag);
+        vbr(diff, 0u);
+        for (uint16_t v = 0; v < count; ++v) {
+            vlds(x, src, v * 64, NORM);
+            vxor(bad, x, label, p, MODE_ZEROING);
+            vor(diff, diff, bad, p, MODE_ZEROING);
+            vsts((vector_bf16 &)x, dst, v * 64, PK_B32, p);
+        }
+        vector_s32 wrong;
+        vshrs(diff, diff, (uint16_t)16, p, MODE_ZEROING);
+        vcmax(wrong, (vector_s32 &)diff, p, MODE_ZEROING);
+        vsts((vector_u32 &)wrong, status, 0, ONEPT_B32, pset_b32(PAT_VL1));
+    }
+}
+__aicore__ inline bool received_all() {
+    order<PIPE_V, PIPE_S>(6);
+    return !*((volatile __ubuf__ uint32_t *)Invalid);
+}
+__aicore__ inline uint32_t data_tag(uint32_t epoch) {
+    return (0x4500U + epoch) << 16;
+}
+__aicore__ inline int aggregate_row(int half, int col) {
+    return (half * 4 + col / 8) * rank_stride + (8 + col % 8) * size_row + SecondByte;
+}
+__aicore__ inline void share_tile(args_t a, int worker, int data) {
+    const int g = worker / 8, peer = worker % 8, owner = (int)a[9], epoch = (int)a[10];
+    const uint32_t tag = data_tag(epoch);
+    auto outgoing = (bytes)a[15 + peer];
+    auto incoming = arg(a, 5) + ((epoch - 1) & 1) * World * rank_stride;
+    const int where = (g + 8) * size_row + FirstByte;
+    auto probe = (remote)a[23];
+    observe(probe, 0);
+    encode_tile((__ubuf__ bfloat16_t *)(uint64_t)data, (__ubuf__ uint32_t *)Packet, tag);
+    order<PIPE_V, PIPE_MTE3>(5);
+    to_gm(outgoing + where, Packet, 1, Chunk, Chunk);
+    observe(probe, 1);
+    auto begin = get_sys_cnt();
+    for (;;) {
+        copy_gm_to_ubuf_align_v2((row)Stage, incoming + where, 0, World, Chunk, 0, 0, false, 0, rank_stride,
+                                 Chunk);
+        order<PIPE_MTE2, PIPE_V>(6);
+        reduce_tiles((__ubuf__ uint32_t *)Stage, (__ubuf__ uint32_t *)SumPacket, (__ubuf__ uint32_t *)Invalid,
+                     tag);
+        if (received_all())
+            break;
+        if (get_sys_cnt() - begin > 10000000u)
+            return;
+        order<PIPE_S, PIPE_MTE2>(6);
+    }
+    observe(probe, 2);
+    // Eight lanes read the same group and each sends the ordered
+    // result to one peer. Reconstruct the original W2 producer ID
+    // to recover the four-row half and its 160-column strip.
+    const int producer = g * 8 + owner;
+    auto target = outgoing - owner * rank_stride + aggregate_row(producer & 1, producer / 2);
+    order<PIPE_S, PIPE_MTE3>(6);
+    to_gm(target, SumPacket, 1, Chunk, Chunk);
+    order<PIPE_S, PIPE_MTE2>(6);
+    observe(probe, 3);
+}
+__aicore__ inline bool owned_row(bytes bank, int token, int start, int width, uint32_t epoch) {
+    constexpr int Slice = Strip * 4;
+    const int half = token / Per;
+    const int first = start / Strip;
+    const int count = (start + width + Strip - 1) / Strip - first;
+    // Across a boundary between two rank slots, split the MTE2 at
+    // the next multiple of eight tiles. At most six tiles are needed.
+    const int rest = 8 - first % 8, n = rest < count ? rest : count;
+    auto src = bank + (token % Per) * Slice;
+    auto begin = get_sys_cnt();
+    const uint32_t tag = data_tag(epoch);
+    for (;;) {
+        copy_gm_to_ubuf_align_v2((row)Stage, src + aggregate_row(half, first), 0, n, Slice, 0, 0, false, 0,
+                                 size_row, Slice);
+        if (n < count)
+            copy_gm_to_ubuf_align_v2((row)(uint64_t)(Stage + n * Slice), src + aggregate_row(half, first + n),
+                                     0, count - n, Slice, 0, 0, false, 0, size_row, Slice);
+        order<PIPE_MTE2, PIPE_V>(6);
+        decode_row((__ubuf__ uint32_t *)Stage + (start - first * Strip), (__ubuf__ bfloat16_t *)received,
+                   (__ubuf__ uint32_t *)Invalid, tag, width / 64);
+        if (received_all())
+            return true;
+        if (get_sys_cnt() - begin > 10000000u)
+            return false;
+        order<PIPE_S, PIPE_MTE2>(6);
+    }
+}
+#endif
 #ifdef STACK_LOCAL_FOLD
 __aicore__ inline void begin_fold(args_t args, int worker) {
     const int token = worker / 8, lane = worker % 8;
@@ -308,7 +477,7 @@ __aicore__ inline void begin_fold(args_t args, int worker) {
 }
 #endif
 #ifdef STACK_ROW_MX
-__aicore__ inline void kernel(args_t args, bool primed, args_t following, bool from_cube = false) {
+__aicore__ inline void kernel(args_t args, bool primed, args_t following, bool owned, bool from_cube = false) {
 #else
 __aicore__ inline void kernel(args_t args, bool primed = false) {
 #endif
@@ -334,12 +503,13 @@ __aicore__ inline void kernel(args_t args, bool primed = false) {
     auto partial = (bytes)arg<bfloat16_t>(args, 0);
 #ifdef STACK_MESH_TRACE
     auto probe = (remote)args[23];
-    observe(probe, 0);
+    if (!owned)
+        observe(probe, 0);
 #endif
     auto dest = (bytes)0;
     bool remote_service = peer >= 0;
 #ifdef PULL_LOCAL
-    const bool pull = primed;
+    const bool pull = primed && !owned;
     if (pull) {
         // WO_B or W2 wrote its TP contribution into the local receive
         // window before the producer barrier. Issue only a notification.
@@ -354,6 +524,9 @@ __aicore__ inline void kernel(args_t args, bool primed = false) {
         remote_service = false;
     }
 #endif
+#ifdef OWNER_EPILOGUE
+    remote_service = remote_service && !owned;
+#endif
     if (remote_service) {
         dest = send_payload(partial, bank, token, epoch, rank, peer, ctx
 #ifdef BOUND_LAYER_VIEWS
@@ -364,9 +537,8 @@ __aicore__ inline void kernel(args_t args, bool primed = false) {
         publish(dest, epoch, rank, token);
     }
 #if defined(STACK_MESH_TRACE) && !defined(MESH_OVERLAP)
-    // The TP8 read path has a publisher on every active lane. Avoid a
-    // liveness branch on the profiling pointer and peer in every layer.
-    observe(probe, 1);
+    if (remote_service || pull)
+        observe(probe, 1);
 #endif
     const int blocks = lane < 4 ? 3 : 2;
     const int strip = lane < 4 ? lane * 3 : lane * 2 + 4;
@@ -386,41 +558,59 @@ __aicore__ inline void kernel(args_t args, bool primed = false) {
     if (following)
         to_ub(rms_g, (bytes)(arg<bfloat16_t>(following, 2) + start), width * 2);
 #endif
+#ifdef OWNER_EPILOGUE
+    bool ok = owned ? owned_row(bank, token, start, width, epoch) : arrived(bank, token, size, epoch, rank);
+#else
     bool ok = arrived(bank, token, size, epoch, rank);
+#endif
     if (!ok) {
         st_dev(0x7fc00000u, (remote)(arg<float>(args, window_index + 1) + pos), 0);
         pipe_barrier(PIPE_ALL);
         return;
     }
 #ifdef STACK_MESH_TRACE
-    {
+    if (remote_service || pull) {
         observe(probe, 2);
         observe(probe, 3);
     }
     observe(probe, 4);
 #endif
-#ifdef PULL_LOCAL
-    if (pull) {
-        // Distribute the requests across the links. Land each segment
-        // in rank order for the original FP32 fold and BF16 rounding.
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int from = (j + rank + lane) & 7;
-            auto source = (bytes)args[15 + from] + (from - rank) * rank_stride;
-            to_ub(received + from * P * 2, source + token * size_row + start * 2, width * 2);
-        }
-    } else
+#ifdef OWNER_EPILOGUE
+    if (!owned) {
 #endif
-        copy_gm_to_ubuf_align_v2((row)received, bank + token * size_row + 2 * start, 0, size, width * 2, 0, 0,
-                                 false, 0, rank_stride, P * 2);
+#ifdef PULL_LOCAL
+        if (pull) {
+            // Distribute the requests across the links. Land each segment
+            // in rank order for the original FP32 fold and BF16 rounding.
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const int from = (j + rank + lane) & 7;
+                auto source = (bytes)args[15 + from] + (from - rank) * rank_stride;
+                to_ub(received + from * P * 2, source + token * size_row + start * 2, width * 2);
+            }
+        } else
+#endif
+            copy_gm_to_ubuf_align_v2((row)received, bank + token * size_row + 2 * start, 0, size, width * 2,
+                                     0, 0, false, 0, rank_stride, P * 2);
+#ifdef OWNER_EPILOGUE
+    }
+#endif
 #ifdef STACK_MESH_TRACE
     if (probe)
         order<PIPE_MTE2, PIPE_S>(7);
     observe(probe, 5);
 #endif
     order<PIPE_MTE2, PIPE_V>();
-    update((__ubuf__ bfloat16_t *)received, (__ubuf__ float *)residual, (__ubuf__ float *)coeff,
-           (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed, (__ubuf__ float *)stats, size, blocks);
+#ifdef OWNER_EPILOGUE
+    if (owned)
+        update<1>((__ubuf__ bfloat16_t *)received, (__ubuf__ float *)residual, (__ubuf__ float *)coeff,
+                  (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed, (__ubuf__ float *)stats, 1,
+                  blocks);
+    else
+#endif
+        update((__ubuf__ bfloat16_t *)received, (__ubuf__ float *)residual, (__ubuf__ float *)coeff,
+               (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed, (__ubuf__ float *)stats, size,
+               blocks);
 #ifdef STACK_MESH_TRACE
     if (probe)
         order<PIPE_V, PIPE_S>(7);

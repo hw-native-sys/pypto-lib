@@ -40,11 +40,13 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define OWNER_EPILOGUE
 #define STACK_INDEX_WEIGHT
 #define W13_CURSOR
 #define W2_CURSOR
 #define W2_SEED_PAIR
 #define STACK_DRAFT_CHAIN
+#define PULL_CUBE_ROWS
 #define AO_DENOM_AHEAD
 #define AO_PV_LEAD
 #define AO_EAGER_A
@@ -303,7 +305,7 @@ constexpr int Slots = FrameSlots, Pitch = 48 * 19;
 __aicore__ inline args_t op(args_t frame, int i) {
     return frame + i * Slots;
 }
-#ifdef __DAV_CUBE__
+#if defined(PULL_CUBE_ROWS) && defined(__DAV_CUBE__)
 __aicore__ inline void announce_rows(args_t tp, int group) {
     // The local producer group has completed. Keep the notices for
     // different rows on separate lines and spread them across peers.
@@ -664,7 +666,9 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     }
     recv2<PIPE_S>(4);
 #else
-    mesh::kernel(op(frame, 8), !tail || fresh, op(frame, 9), true);
+    // Only W2 sends its tiles to reduction owners. WO_B
+    // keeps the existing Cube-ready signal and rank-ordered pull.
+    mesh::kernel(op(frame, 8), !tail || fresh, op(frame, 9), false, true);
     barrier<5>();
     if (group >= MixFirst)
         set_intra_block(PIPE_S, 5);
@@ -736,9 +740,11 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
 #endif
     mark(time, 13);
 #ifdef __DAV_VEC__
-    barrier<1>();
     mark(time, 14);
-    mesh::kernel(op(frame, 18), true, next ? op(frame + Pitch, 0) : nullptr);
+    // Every lane publishes its tile, including on the seven-row draft.
+    // The final fold omits the padded eighth token.
+    mesh::share_tile(op(frame, 18), worker, down::Rounded);
+    mesh::kernel(op(frame, 18), true, next ? op(frame + Pitch, 0) : nullptr, true);
     if (capture)
         save_hidden(op(frame, 15), worker);
     barrier<2>();

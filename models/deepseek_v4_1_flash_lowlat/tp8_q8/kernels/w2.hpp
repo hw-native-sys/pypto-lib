@@ -405,12 +405,9 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
             wait_intra_block(PIPE_V, SharedEvent);
     round16((__ubuf__ float *)Total, (__ubuf__ bfloat16_t *)Rounded);
     order<PIPE_V, PIPE_MTE3>();
-#ifdef PULL_LOCAL
-    // This page remains exclusively owned until the intervening TP
-    // exchange commits, which requires every rank to have moved on.
-    out = (bytes)following[15 + (int)following[9]];
-#endif
+#ifndef OWNER_EPILOGUE
     to_gm(out + (lane * Per * Width + col * N) * 2, Rounded, Per, N * 2, Width * 2);
+#endif
 }
 #undef DOWN_RAW
 #endif
