@@ -65,6 +65,40 @@ def _w2_mx_step(
 
 
 @pl.jit.inline(auto_scope=False)
+def _w2_operands(
+    payload: pl.Tensor, backing: pl.Tensor, s2: pl.Tensor, ids: pl.Tensor,
+    slot: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
+):
+    row = pl.max(0, slot) * T_PAD
+    expert = pl.cast(pl.read(ids, [0, slot]), pl.INDEX)
+    a = pl.load(payload, [row, 0], [T_PAD, W2_K], target_memory=pl.Mem.Mat)
+    scales = pl.tensor.view(backing, [backing.shape[0] * T_PAD, W2_K // MX_GROUP], layout=pl.MX_A_ZZ)
+    sa = pl.load(scales, [row, 0], [T_PAD, W2_K // MX_GROUP], target_memory=pl.Mem.Mat)
+    sb = _scale_panel(s2, expert, col, W2_K // MX_GROUP, W2_N)
+    return a, sa, sb
+
+
+@pl.jit.inline(auto_scope=False)
+def _w2_project_slot(
+    a: pl.Tile[[T_PAD, W2_K], pl.FP8E4M3FN, pl.Mem.Mat],
+    sa: pl.Tile[[T_PAD, W2_K // MX_GROUP], pl.FP8E8M0, pl.Mem.Mat],
+    sb: pl.Tile[[W2_K // MX_GROUP, W2_N], pl.FP8E8M0, pl.Mem.Mat],
+    bank: pl.constexpr,
+):
+    b = pl.system.tpop_from_aiv(shape=[W2_PACKET, W2_N], dtype=pl.FP8E4M3FN, split=1, id=2)
+    a0 = pl.tile.extract(a, 0, 0, [T_PAD, 128], target_memory=pl.Mem.Left)
+    sa0 = pl.tile.extract(sa, 0, 0, [T_PAD, 128 // MX_GROUP], target_memory=pl.Mem.LeftScale)
+    b0 = pl.tile.extract(b, 0, 0, [128, W2_N], target_memory=pl.Mem.Right)
+    sb0 = pl.tile.extract(sb, 0, 0, [128 // MX_GROUP, W2_N], target_memory=pl.Mem.RightScale)
+    acc: pl.Tile[[T_PAD, W2_N], pl.FP32, pl.MemRef("w2_acc", slots=2)[bank], pl.Mem.Acc] = pl.matmul_mx(
+        a0, sa0, b0, sb0,
+    )
+    acc = _w2_mx_step(a, sa, b, sb, acc, 128, 128, W2_PACKET - 128)
+    pl.system.tfree_to_aiv(b, id=2)
+    pl.system.tpush_to_aiv(acc, split=1, id=3)
+
+
+@pl.jit.inline(auto_scope=False)
 def _w13_start(ids: pl.Tensor, job: pl.Scalar[pl.INDEX], lane: pl.Scalar[pl.INDEX]):
     expert = pl.cast(pl.read(ids, [0, job // ROUTED_W13_PANELS]), pl.INDEX)
     panel = expert * ROUTED_W13_PANELS + job % ROUTED_W13_PANELS
@@ -235,22 +269,45 @@ def _mega_moe_cube(
             shared = _w2_mx_step(shared_a, shared_sa, shared_b, shared_sb, shared, packet, 0, 128)
             shared = _w2_mx_step(shared_a, shared_sa, shared_b, shared_sb, shared, packet + 128, 128, W2_PACKET - 128)
         pl.system.tpush_to_aiv(shared, split=1, id=3)
-        zz = pl.tensor.view(backing, [backing.shape[0] * T_PAD, W2_K // MX_GROUP], layout=pl.MX_A_ZZ)
-        for slot in pl.range(used):
-            if slot == ready_slots:
-                _publish_expert_tiles()
-            expert = pl.cast(pl.read(ids, [0, slot]), pl.INDEX)
-            a = pl.load(payload, [slot * T_PAD, 0], [T_PAD, W2_K], target_memory=pl.Mem.Mat)
-            sa = pl.load(zz, [slot * T_PAD, 0], [T_PAD, W2_K // MX_GROUP], target_memory=pl.Mem.Mat)
-            sb = _scale_panel(s2, expert, col, W2_K // MX_GROUP, W2_N)
-            acc = pl.tile.create([T_PAD, W2_N], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-            for packet in pl.unroll(0, W2_K, W2_PACKET):
-                b = pl.system.tpop_from_aiv(shape=[W2_PACKET, W2_N], dtype=pl.FP8E4M3FN, split=1, id=2)
-                # Split each K320 or K192 packet into two MX operations at the K128 boundary.
-                acc = _w2_mx_step(a, sa, b, sb, acc, packet, 0, 128)
-                acc = _w2_mx_step(a, sa, b, sb, acc, packet + 128, 128, W2_PACKET - 128)
-                pl.system.tfree_to_aiv(b, id=2)
-            pl.system.tpush_to_aiv(acc, split=1, id=3)
+        if W2_PACKET == W2_K:
+            # Prefetch within each published range. The first incomplete W13 slot
+            # still waits for the MIX barrier before issuing any activation load.
+            for phase in pl.range(2):
+                start = pl.cast(0, pl.INDEX)
+                stop = ready_slots
+                if phase == 1:
+                    start = ready_slots
+                    stop = pl.cast(used, pl.INDEX)
+                    if start < stop:
+                        _publish_expert_tiles()
+                if start < stop:
+                    a_even, sa_even, sb_even = _w2_operands(payload, backing, s2, ids, start, col)
+                    paired = start + (stop - start) // 2 * 2
+                    for slot in pl.range(start, paired, 2):
+                        a_odd, sa_odd, sb_odd = _w2_operands(payload, backing, s2, ids, slot + 1, col)
+                        _w2_project_slot(a_even, sa_even, sb_even, 0)
+                        if slot + 2 < stop:
+                            a_even, sa_even, sb_even = _w2_operands(payload, backing, s2, ids, slot + 2, col)
+                        _w2_project_slot(a_odd, sa_odd, sb_odd, 1)
+                    if paired < stop:
+                        _w2_project_slot(a_even, sa_even, sb_even, 0)
+        else:
+            zz = pl.tensor.view(backing, [backing.shape[0] * T_PAD, W2_K // MX_GROUP], layout=pl.MX_A_ZZ)
+            for slot in pl.range(used):
+                if slot == ready_slots:
+                    _publish_expert_tiles()
+                expert = pl.cast(pl.read(ids, [0, slot]), pl.INDEX)
+                a = pl.load(payload, [slot * T_PAD, 0], [T_PAD, W2_K], target_memory=pl.Mem.Mat)
+                sa = pl.load(zz, [slot * T_PAD, 0], [T_PAD, W2_K // MX_GROUP], target_memory=pl.Mem.Mat)
+                sb = _scale_panel(s2, expert, col, W2_K // MX_GROUP, W2_N)
+                acc = pl.tile.create([T_PAD, W2_N], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+                for packet in pl.unroll(0, W2_K, W2_PACKET):
+                    b = pl.system.tpop_from_aiv(shape=[W2_PACKET, W2_N], dtype=pl.FP8E4M3FN, split=1, id=2)
+                    # Split each K320 or K192 packet into two MX operations at the K128 boundary.
+                    acc = _w2_mx_step(a, sa, b, sb, acc, packet, 0, 128)
+                    acc = _w2_mx_step(a, sa, b, sb, acc, packet + 128, 128, W2_PACKET - 128)
+                    pl.system.tfree_to_aiv(b, id=2)
+                pl.system.tpush_to_aiv(acc, split=1, id=3)
     return payload, backing, partial
 
 
