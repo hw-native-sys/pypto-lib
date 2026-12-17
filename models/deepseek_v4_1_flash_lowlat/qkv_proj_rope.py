@@ -217,7 +217,7 @@ def qkv_proj_rope(
         wkv_nz: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wkv[:, :]
         panels = (Q_LORA + HEAD_DIM) // Q_PROJ_TILE
         workers = pl.min(panels, pl.system.available_cluster_count())
-        for worker in pl.spmd(workers, name_hint="mega_qkv", allow_early_resolve=True):
+        for worker in pl.spmd(workers, name_hint="mega_qkv", sync_start=True, allow_early_resolve=True):
             for panel in pl.range(worker, panels, pl.tile.get_block_num()):
                 if panel < Q_LORA // Q_PROJ_TILE:
                     _project_q_a_tile(payload, scales, wq_a_nz, wq_a_scale, projected, q_sq_partials, panel, active)

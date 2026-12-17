@@ -114,13 +114,13 @@ def shared_expert_activations(
     x: pl.Tensor, x_scale: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
 ):
     columns = W2_K // INTER_TILE
-    workers = pl.min(32, 2 * columns)
+    workers = pl.min(2 * columns, pl.system.available_cluster_count())
     shared_g = pl.create_tensor([T_PAD, W2_K], dtype=pl.BF16)
     shared_u = pl.create_tensor([T_PAD, W2_K], dtype=pl.BF16)
     w1_nz: pl.Tensor[w1.shape, pl.FP8E4M3FN, pl.NZ] = w1[:]
     w3_nz: pl.Tensor[w3.shape, pl.FP8E4M3FN, pl.NZ] = w3[:]
-    for worker in pl.spmd(workers, name_hint="shared_w13", allow_early_resolve=True):
-        for job in pl.range(worker, 2 * columns, workers):
+    for worker in pl.spmd(workers, name_hint="shared_w13", sync_start=True, allow_early_resolve=True):
+        for job in pl.range(worker, 2 * columns, pl.tile.get_block_num()):
             col = job % columns * INTER_TILE
             if job < columns:
                 _shared_projection(x, x_scale, w1_nz, s1, col, shared_g)
