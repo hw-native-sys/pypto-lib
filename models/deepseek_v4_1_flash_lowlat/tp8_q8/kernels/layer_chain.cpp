@@ -40,6 +40,10 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define W2_STAGE_SHARED
+#define STACK_OPEN_SHARED
+#define W13_KEEP_A
+#define OVERLAP_SCALES
 #define STACK_SELECTED
 #define STACK_INDEX_BRIDGE
 #define STACK_CAPTURE
@@ -609,6 +613,11 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     SetLoop3Para();
     nd_to_l1<up::K>(up::L1A, arg(op(frame, 17), 0));
     read_row_scales(up::L1Sa, arg(op(frame, 17), 1));
+    // The first two K packets never move again until W2. The other
+    // half of L0A is a two-packet ring. All three packet reloads run
+    // through the normal MTE1 consumer path.
+    order<PIPE_MTE2, PIPE_MTE1>(7);
+    a_packets<up::Step, 8>(0, up::L1A, up::L1Sa);
     recv2<PIPE_S>(4);
 #else
     mesh::kernel(op(frame, 8), !tail || fresh, op(frame, 9));

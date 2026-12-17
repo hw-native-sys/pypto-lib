@@ -303,6 +303,17 @@ int dispatch(int device, int rank, path stack, path folder, path target, int rep
     progress.log("group ready");
     {
         std::map<std::string, std::shared_ptr<Allocation>> allocated;
+        std::vector<TensorArg *> upload;
+        // A previous job may still be returning HBM to the driver.
+        // A complete TP8 shard needs at least 64 GiB before replay.
+        size_t available = 0, capacity = 0;
+        for (int retry = 0; retry < 12; ++retry) {
+            if (aclrtGetMemInfo(ACL_HBM_MEM, &available, &capacity) != 0 || !capacity ||
+                available >= (64UL << 30))
+                break;
+            usleep(250000);
+        }
+        std::string failure;
         for (auto &arg : args) {
             if (arg.action == "window") {
                 if (arg.offset + arg.nbytes > size)
@@ -315,13 +326,34 @@ int dispatch(int device, int rank, path stack, path folder, path target, int rep
                     if (arg.device->n != arg.nbytes)
                         throw std::runtime_error("alias size");
                 } else {
-                    arg.device = std::make_shared<Allocation>(arg.nbytes + arg.last_offset(model));
-                    arg.upload();
+                    try {
+                        arg.device = std::make_shared<Allocation>(arg.nbytes + arg.last_offset(model));
+                    } catch (const std::exception &e) {
+                        failure = arg.name + " (" + std::to_string(arg.nbytes) + " bytes) " + e.what();
+                        break;
+                    }
+                    upload.push_back(&arg);
                     allocated.emplace(key, arg.device);
                 }
                 arg.ptr = arg.device->ptr;
             }
         }
+        // Use a separate part of the shared page for this one-time vote.
+        // Do not stream a shard if any peer failed to reserve its buffers.
+        auto *votes = barrier.flags + 512;
+        __atomic_store_n(votes + rank, failure.empty() ? 1u : 2u, __ATOMIC_RELEASE);
+        barrier.wait();
+        for (int peer = 0; peer < tp; ++peer) {
+            if (__atomic_load_n(votes + peer, __ATOMIC_ACQUIRE) == 1u)
+                continue;
+            group.shutdown(env);
+            args.clear();
+            allocated.clear();
+            env.close();
+            throw std::runtime_error(failure.empty() ? "peer could not reserve model buffers" : failure);
+        }
+        for (auto *arg : upload)
+            arg->upload();
     }
     progress.log("resident");
     for (const auto &t : args)

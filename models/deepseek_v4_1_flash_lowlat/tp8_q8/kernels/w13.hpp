@@ -9,6 +9,11 @@
 #pragma once
 #include "core.hpp"
 #include "ocp.hpp"
+#if defined(W2_STAGE_SHARED) && defined(__DAV_CUBE__)
+namespace fast::down {
+__aicore__ inline void read_shared(bytes x, bytes sx, bytes w, bytes sw, int col);
+}
+#endif
 
 // Every job has 64 adjacent gate and up columns. Their K tiles stay in
 // sequence on one core. The next panel starts at another L0C address.
@@ -73,9 +78,46 @@ __aicore__ inline int work(int worker, int j, int used) {
 #endif
 }
 #ifdef __DAV_CUBE__
+#ifdef OVERLAP_SCALES
+template <bool initial> __aicore__ inline int scale_expert(index_list route, int index) {
+    // The before-scan path observes the raw top-k outputs through the
+    // bypass load. The compact route uses the normal list invalidation.
+    if constexpr (initial)
+        return (int)ld_dev((__gm__ uint32_t *)(route + index), 0);
+    return route[index];
+}
+template <bool initial = false>
+__aicore__ inline void prefetch_scales(bytes sw, int worker, int job, index_list route, int used) {
+    const int phase = job & 1;
+    const int col = work(worker, job, used);
+    const int sf = L1Sb + phase * (K * N / 32);
+    if (job >= 2)
+        take<PIPE_MTE1, PIPE_MTE2>(phase);
+    if (col < used * 4) {
+        const int expert = scale_expert<initial>(route, col / 4);
+        to_l1(sf, sw + (expert * 5 + col % 4) * (K * N / 32), K * N / 32);
+    } else {
+        constexpr int Q = K * N / 128;
+        int offset = (col - used * 4) * 2;
+#pragma unroll
+        for (int u = 0; u < 2; u++) {
+            const int expert = scale_expert<initial>(route, offset + u < used ? offset + u : offset);
+            auto code = sw + (expert * 5 + 4) * (K * N / 32);
+            to_l1(sf + u * Q, code, Q);
+            to_l1(sf + (u + 2) * Q, code + 2 * Q, Q);
+        }
+    }
+    signal<PIPE_MTE2, PIPE_MTE1>(phase);
+}
+#endif
 template <bool routed = false>
 __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jobs,
-                               index_list route = nullptr, int used = 0) {
+                               index_list route = nullptr, int used = 0
+#ifdef W2_STAGE_SHARED
+                               ,
+                               args_t layer = nullptr
+#endif
+) {
     SetLoop3Para();
 #ifndef STACK_UP_READY
     if constexpr (routed)
@@ -84,8 +126,18 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
         to_l1(L1A, x, K * 16);
     to_l1(L1Sa, sx, K / 2);
 #endif
+#ifdef OVERLAP_SCALES
+    if (jobs)
+        prefetch_scales(sw, block_id, 0, route, used);
+#endif
     for (int job = 0; job < jobs; ++job) {
         int phase = job % 2;
+#ifdef OVERLAP_SCALES
+        if (job + 1 < jobs)
+            prefetch_scales(sw, block_id, job + 1, route, used);
+        const int sf = L1Sb + phase * (K * N / 32), c = phase * 16 * N * 4;
+        take<PIPE_MTE2, PIPE_MTE1>(phase);
+#else
         int col = work(block_id, job, used);
         bool tail = col >= 4 * used;
         int offset = (col - 4 * used) * 2;
@@ -106,6 +158,7 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
         } else
             to_l1(sf, sw + col * (K * N / 32), K * N / 32);
         order<PIPE_MTE2, PIPE_MTE1>();
+#endif
         if (job >= 2)
             take<PIPE_FIX, PIPE_M>(phase);
 #ifdef W13_SEGMENTS
@@ -125,8 +178,28 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
                 int b = p * B;
                 if (job > 0 || k >= 2)
                     take<PIPE_M, PIPE_MTE1>(p);
-                int a = p * Step * 16;
-                a_panel<Step>(a, L1A + k * Step * 16, L1Sa + k * (Step / 2));
+#ifdef W13_KEEP_A
+                static_assert(Group == 4 && Step == 256 && K == 5120);
+                // L0A packets 0,1 are invariant. Packet 4 can reuse the
+                // footprint of packet 2 after the wait for MAD 14 above.
+                // Each load includes all four adjacent K panels and scales.
+                int a = (k >= 16 ? k - 8 : k) * Step * 16;
+                if (!sub && k >= 8)
+                    a_packets<Step, 4>(a, L1A + k * Step * 16, L1Sa + k * (Step / 2));
+                if constexpr (routed) {
+                    // Packet 3 has now copied K=3072..4095 into L0A.
+                    // Only K=4096..5119 remains live in L1. The first 64 KiB
+                    // can receive the shared W2 operands during eight MADs.
+                    if (!sub && k == 12 && job + 1 == jobs) {
+                        order<PIPE_MTE1, PIPE_MTE2>(7);
+                        down::read_shared(arg(layer, 9), arg(layer, 10), arg(layer, 11), arg(layer, 12),
+                                          block_id);
+                    }
+                }
+#else
+            int a = p * Step * 16;
+            a_panel<Step>(a, L1A + k * Step * 16, L1Sa + k * (Step / 2));
+#endif
                 load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)(uint64_t)sf, 0, k * (Step / 64), N / 16,
                                    Step / 64, K / 64, Step / 64);
                 if (sub == 0)
@@ -163,7 +236,9 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
     }
     if (jobs) {
         send2<PIPE_FIX>(12);
+#ifndef STACK_OPEN_SHARED
         recv2<PIPE_S>(13);
+#endif
     }
 }
 #endif

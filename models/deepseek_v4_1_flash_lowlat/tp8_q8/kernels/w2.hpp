@@ -22,13 +22,20 @@ static_assert(Depth >= 3 && Depth <= 8);
 constexpr int SharedEvent = Depth == 8 ? 15 : 2 * Depth;
 constexpr int K = 320, N = 160, Width = 5120, Slots = 48;
 constexpr int B = K * N, A = 16 * K, Sb = B / 32, Sa = A / 32;
+#if defined(W2_STAGE_SHARED)
+constexpr int LoadSlots = Depth, SharedL1 = 384 * 1024;
+#else
 constexpr int LoadSlots = Depth, SharedL1 = (Depth == 8   ? 455
                                              : Depth == 7 ? 408
                                              : Depth > 4  ? 352
                                                           : 256) *
                                             1024;
+#endif
 constexpr int L1B = 0, L1A = B * Depth, L1Sb = L1A + LoadSlots * A, L1Sa = L1Sb + Depth * Sb;
 static_assert(L1Sa + LoadSlots * Sa <= SharedL1 && SharedL1 + B + A + Sb + Sa <= 512 * 1024);
+#ifdef W2_STAGE_SHARED
+static_assert(SharedL1 == up::L1A && B + A + Sb + Sa <= 16 * 4096);
+#endif
 #ifdef PREFETCH_W2_AT_TAIL
 constexpr int RawPitch = 16384;
 static_assert(Depth == 6 && (288 * N / 4) <= RawPitch);
@@ -59,11 +66,17 @@ __aicore__ inline void read_shared(bytes x, bytes sx, bytes w, bytes sw, int col
     nd_to_l1<K>(X, x);
     to_l1(SX, sx, Sa);
 }
+#ifdef W2_STAGE_SHARED
+__aicore__ inline void start_shared(int slots) {
+#else
 __aicore__ inline void shared(bytes x, bytes sx, bytes w, bytes sw, int col, int slots) {
+#endif
     // Independent L1 region lets the two vector lanes push expert 0 immediately.
     constexpr int W = SharedL1, X = W + B, SW = X + A, SX = SW + Sb;
     constexpr int C = Depth * 16 * N * 4;
+#ifndef STACK_OPEN_SHARED
     read_shared(x, sx, w, sw, col);
+#endif
     order<PIPE_MTE2, PIPE_MTE1>(6);
     a_panel<K>(0, X, SX);
     b_panel<K, N, true>(0, W, SW);
@@ -72,6 +85,11 @@ __aicore__ inline void shared(bytes x, bytes sx, bytes w, bytes sw, int col, int
     if (slots > 0)
         signal<PIPE_M, PIPE_MTE1>(0);
     order<PIPE_M, PIPE_FIX>();
+#ifdef W2_STAGE_SHARED
+}
+__aicore__ inline void publish_shared() {
+    constexpr int C = Depth * 16 * N * 4;
+#endif
     give_result<N, Rows>(Total, C);
     send2<PIPE_FIX>(SharedEvent);
 }

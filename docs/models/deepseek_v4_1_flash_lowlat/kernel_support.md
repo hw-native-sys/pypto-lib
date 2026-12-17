@@ -36,6 +36,8 @@ At all eight index refreshes, the following launch starts by gathering the selec
 
 The target and draft read the input embedding locally. At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They reset five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
 
+During routed W13, the Cube keeps the first 2,048 activation channels in L0A and rotates the remaining packets through the other half. It loads the next expert's MX scales while the current projection runs. After the final job has copied channels 3,072 through 4,095 to L0A, the shared W2 input and weights can occupy the first 64 KiB of the old L1 activation. The shared projection starts while the Vector lanes finish the last activation. Both lanes acknowledge completion before the shared result is published.
+
 The target and draft heads move FP32 projection results from L0C into UB. Vector lanes round to BF16 before comparing target logits or adding the recurrent draft scores. Ties select the smallest global vocabulary ID. The draft head performs all seven dependent Markov iterations and publishes the proposal distributions.
 
-The native runner binds the rank-local tensors and peer window addresses once. The host adapter keeps intermediate allocations live across the recorded steps. The static calendar checks the block count and lane mask of each task before using its timing hints.
+The native runner waits briefly for HBM from previous jobs to become available. All eight ranks reserve their tensors before any rank uploads its weights. The runner binds the rank-local tensors and peer window addresses once. The host adapter keeps intermediate allocations live across the recorded steps. The static calendar checks the block count and lane mask of each task before using its timing hints.

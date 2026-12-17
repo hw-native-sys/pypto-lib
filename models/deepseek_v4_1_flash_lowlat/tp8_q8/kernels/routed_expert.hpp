@@ -33,13 +33,33 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     auto y = arg(args, 13), sy = arg(args, 14);
 #ifdef __DAV_CUBE__
     set_ctrl(sbitset0(old, 51));
-    up::project<true>(arg(args, 0), arg(args, 1), arg(args, 3), worker, jobs, ids, used);
+    up::project<true>(arg(args, 0), arg(args, 1), arg(args, 3), worker, jobs, ids, used
+#ifdef W2_STAGE_SHARED
+                      ,
+                      args
+#endif
+    );
     pipe_barrier(PIPE_ALL);
+#ifdef STACK_OPEN_SHARED
+    // The last W13 MAD has consumed both siblings' L1 packets. Reuse
+    // the pages for the shared projection during the last activation.
+    // W2's shared FIX still follows both acknowledgements so signal
+    // 12 cannot be reused until both siblings have consumed it.
+    if (!jobs)
+        down::read_shared(arg(args, 9), arg(args, 10), arg(args, 11), arg(args, 12), worker);
+    down::start_shared(used);
+    if (jobs)
+        recv2<PIPE_S>(13);
+#endif
 #ifdef STACK_DETAIL_CLOCKS
     inner_clock<17, 11>(args, worker);
 #endif
     ffts_cross_core_sync(PIPE_FIX, (12u << 8) | 1u);
+#ifdef W2_STAGE_SHARED
+    down::publish_shared();
+#else
     down::shared(arg(args, 9), arg(args, 10), arg(args, 11), arg(args, 12), worker, used);
+#endif
     if (used >= 15)
         wait_flag_dev(PIPE_S, 13);
     else
