@@ -73,8 +73,12 @@ class PipelinedWorker:
         self.stream = torch.npu.current_stream()
         self._check_device()
         self._check_outputs()
-        if len(set(self.addresses)) != len(self.sources):
-            raise ValueError("Captured outputs must be distinct")
+        spans = sorted(
+            (start, start + tensor.numel() * tensor.element_size())
+            for start, tensor in zip(self.addresses, self.sources, strict=True)
+        )
+        if any(end > start for (_, end), (start, _) in zip(spans, spans[1:])):
+            raise ValueError("Captured output byte ranges overlap")
         self.stop_before = stop_before
         self.group = group
         self.vote = torch.tensor(
@@ -113,6 +117,31 @@ class PipelinedWorker:
                 or not tensor.is_contiguous()
             ):
                 raise ValueError(f"Invalid or rebound captured output {name}")
+
+    def can_schedule(self, scheduler, max_steps):
+        """Agree on the boundary before V1 reserves another batch of placeholders."""
+        error = None
+        decision = False
+        try:
+            self._check_device()
+            if tuple(req.request_id for req in scheduler.running) != self.ids:
+                raise RuntimeError("Replay request order changed before scheduling")
+            counts = [req.num_output_tokens + req.num_output_placeholders for req in scheduler.running]
+            decision = self.issued < max_steps and max(counts) + self.width < self.stop_before
+        except Exception as exc:
+            error = exc
+        return self._agree(decision, error)
+
+    def _agree(self, proceed, error=None):
+        # A peer's shorter window is a normal drain. A broken binding is fatal.
+        vote = torch.tensor(-1 if error is not None else int(proceed), dtype=torch.int32, device="cpu")
+        dist.all_reduce(vote, op=dist.ReduceOp.MIN, group=self.group)
+        if error is not None:
+            raise error
+        decision = vote.item()
+        if decision < 0:
+            raise RuntimeError("Peer rejected the replay window")
+        return bool(decision)
 
     def _admit(self, batch):
         self._check_device()
@@ -222,3 +251,63 @@ class PipelinedWorker:
         self.slots.clear()
         self.sources = ()
         self.graph = self.values = None
+
+
+def run_replay_window(core, window, *, max_steps, deliver, handoff):
+    """Drive an exclusive V1 UniProc decode interval and return the tail owner's result.
+
+    Call between engine iterations, after the first token, with an empty queue.
+    Each rank supplies a safe step budget for its current KV pages. The owner
+    must transfer the resident state before continuing ordinary decoding.
+    """
+    from vllm.v1.core.sched.interface import PauseState
+    from vllm.v1.executor.uniproc_executor import UniProcExecutor
+
+    executor = core.model_executor
+    scheduler = core.scheduler
+    if (
+        not isinstance(executor, UniProcExecutor)
+        or not core.async_scheduling
+        or core.batch_queue_size != 2
+        or core.batch_queue is None
+        or core.batch_queue
+        or scheduler.pause_state != PauseState.UNPAUSED
+        or type(max_steps) is not int
+        or max_steps < 0
+        or window.issued
+        or window.closed
+        or window.failed
+    ):
+        raise ValueError("Expected a fresh window, idle two-slot async UniProc queue and step budget")
+
+    def step():
+        try:
+            outputs, executed = core.step_with_batch_queue()
+            core.post_step(executed)
+            if outputs is not None:
+                deliver(outputs)
+        except Exception as exc:
+            # Meet the other ranks at their next admission or handoff vote.
+            window._agree(False, exc)
+
+    original = executor.driver_worker
+    try:
+        executor.driver_worker = window
+        while window.can_schedule(scheduler, max_steps):
+            step()
+        # PAUSED_ALL hides unfinished requests from the V1 queue without
+        # consuming another schedule or mutating the remaining token budget.
+        scheduler.set_pause_state(PauseState.PAUSED_ALL)
+        while core.batch_queue:
+            if scheduler.has_requests():
+                raise RuntimeError("Unexpected scheduler work during replay drain")
+            step()
+        window._agree(True)
+        window.close()
+    except BaseException:
+        window.close(abort=True)
+        raise
+    finally:
+        executor.driver_worker = original
+        scheduler.set_pause_state(PauseState.UNPAUSED)
+    return handoff(core)

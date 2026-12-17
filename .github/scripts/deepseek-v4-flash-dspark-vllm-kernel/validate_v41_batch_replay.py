@@ -18,9 +18,14 @@ import torch
 
 _EMPTY = torch.empty
 
-# The host checks do not require an Ascend driver or a vLLM installation.
-outputs = NS(AsyncModelRunnerOutput=object, ModelRunnerOutput=NS, DraftTokenIds=lambda ids, rows: (ids, rows))
-with patch.dict(sys.modules, {"vllm.v1.outputs": outputs}):
+if __name__ == "__main__":
+    # The standalone delayed-copy checks need only PyTorch.
+    outputs = NS(
+        AsyncModelRunnerOutput=object, ModelRunnerOutput=NS, DraftTokenIds=lambda ids, rows: (ids, rows)
+    )
+    with patch.dict(sys.modules, {"vllm.v1.outputs": outputs}):
+        import v41_batch_replay as replay
+else:
     import v41_batch_replay as replay
 
 
@@ -77,11 +82,16 @@ class _Stream:
 
 
 def _tensor(*shape):
-    data = torch.empty(shape, dtype=torch.int32)
+    return _view(torch.empty(shape, dtype=torch.int32))
+
+
+def _view(data):
     return NS(
         data=data,
         shape=data.shape,
         data_ptr=data.data_ptr,
+        element_size=data.element_size,
+        numel=data.numel,
         size=data.size,
         dtype=data.dtype,
         device=NS(type="npu", index=0),
@@ -89,12 +99,11 @@ def _tensor(*shape):
     )
 
 
-class BatchReplayTests(unittest.TestCase):
+class ReplayFixture(unittest.TestCase):
     def setUp(self):
         self.stream = _Stream()
         self.npu = NS(current_device=lambda: 0, current_stream=lambda: self.stream, Event=_Event)
         self.enter_patch(patch.object(replay.torch, "npu", self.npu, create=True))
-        self.enter_patch(patch.object(replay.dist, "all_reduce"))
         self.set_batch(5, 6)
 
     def enter_patch(self, context):
@@ -130,12 +139,16 @@ class BatchReplayTests(unittest.TestCase):
             scheduled_spec_decode_tokens=dict.fromkeys(self.ids, [-1] * (width - 1)),
         )
 
-    def open(self, stop_before=128):
+    def open(self, stop_before=128, group=None):
         self.graph = Mock()
         self.graph.replay.side_effect = self.enqueue_step
         with patch.object(torch, "empty", side_effect=self.pinned):
             return replay.PipelinedWorker(
-                self.graph, self.values, self.ids, stop_before=stop_before, group=object()
+                self.graph,
+                self.values,
+                self.ids,
+                stop_before=stop_before,
+                group=object() if group is None else group,
             )
 
     def pinned(self, shape, **kwargs):
@@ -155,6 +168,12 @@ class BatchReplayTests(unittest.TestCase):
     def submit(self, worker):
         self.assertIsNone(worker.execute_model(self.batch))
         return worker.sample_tokens()
+
+
+class BatchReplayTests(ReplayFixture):
+    def setUp(self):
+        super().setUp()
+        self.enter_patch(patch.object(replay.dist, "all_reduce"))
 
     def test_replay_next_before_wait_and_drain_odd_tail(self):
         worker = self.open()
@@ -276,6 +295,22 @@ class BatchReplayTests(unittest.TestCase):
                         self.submit(worker)
                 self.graph.replay.assert_not_called()
                 worker.close(abort=True)
+
+    def test_intersecting_and_adjacent_output_views(self):
+        for width in (4, 6):
+            for offset in (0, 4, 5):
+                with self.subTest(width=width, offset=offset):
+                    self.set_batch(5, width)
+                    buf = torch.empty(5 + 5 * width, dtype=torch.int32)
+                    self.values["accepted_counts"] = _view(buf[:5])
+                    self.values["accepted_ids"] = _view(buf[offset : offset + 5 * width].view(5, width))
+                    if offset < 5:
+                        with self.assertRaisesRegex(ValueError, "overlap"):
+                            self.open()
+                    else:
+                        worker = self.open()
+                        self.assertEqual(self.submit(worker).get_output().sampled_token_ids[0], [0])
+                        worker.close()
 
     def test_pending_result_counts_toward_stop_boundary(self):
         # The first full-width step fits, the second could reach 1 + 6 + 6.

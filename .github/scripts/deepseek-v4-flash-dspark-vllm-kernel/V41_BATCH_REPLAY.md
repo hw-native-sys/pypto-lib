@@ -34,52 +34,60 @@ module does not register a worker or change the default executor.
 
 ## Worker integration
 
-Construct the delegate once per fixed interval. Route the worker's
-`execute_model`, `sample_tokens` and `take_draft_token_ids` methods to the
-delegate during that interval. For example, the following shows the call
-order when two consecutive scheduler outputs are available.
+Call `run_replay_window` on the engine thread with the V1 batch queue empty.
+It temporarily routes the UniProc executor to the replay worker. The owner
+must have exclusive access to the engine and keep the original worker and
+its captured state alive throughout the call. The schedule must contain
+exactly the fixed running requests with no pending completions or transfers.
 
 ```python
-from v41_batch_replay import PipelinedWorker
+from v41_batch_replay import PipelinedWorker, run_replay_window
 
 window = PipelinedWorker(graph, values, request_ids, stop_before=124, group=cpu_group)
-try:
-    window.execute_model(batch_0)
-    first = window.sample_tokens()
-    window.execute_model(batch_1)
-    second = window.sample_tokens()
-    result_0 = first.get_output()
-    result_1 = second.get_output()
-    window.close()
-except BaseException:
-    window.close(abort=True)
-    raise
+result = run_replay_window(
+    engine_core,
+    window,
+    max_steps=steps_before_page_change,
+    deliver=publish_engine_outputs,
+    handoff=resume_tail,
+)
 ```
 
-In the engine, return each deferred sample directly to the executor.
-EngineCore collects the oldest result when its batch queue fills. Each
-replay queues three nonblocking copies into one of two pinned slots and
-records an event after the copies. The next replay can overwrite the
-device outputs in stream order. Collecting the first result waits only
-for its event and copies the accepted prefixes into independent Python
-lists. Step 2 can then reuse slot 0 while step 1 remains outstanding.
+Set `max_steps` to a safe local bound on replays before any change of KV
+pages, request set or graph bindings. The shortest budget wins. Before V1
+schedules each step, the ranks vote on the current output lengths including
+uncollected placeholders. If any request could reach the exclusive bound,
+all ranks stop submitting. For example, one delivered token and width four
+allow one replay before a bound of nine. The second reservation would
+reach nine, so the caller collects the first result without scheduling again.
 
-Stop new submissions and drain the queue before closing normally. An
-admission failure on any rank prevents that step from launching. After
-an exception, the owner must coordinate shutdown across ranks and abort
-the window before releasing storage. Abort fences local stream work,
-including partial copies. It cannot roll back device state or recover a
-lost peer. Rebuild the affected state before starting another interval.
+The V1 queue collects the oldest future after the second submission. Each
+slot owns pinned host buffers and one event. When the window ends, the
+caller pauses scheduling, runs the same queue until empty and passes each
+nonempty engine response to `deliver` once. The caller then closes the window,
+restores the original worker and scheduler, and returns `handoff(engine_core)`.
+The tail owner must reconcile device KV, token and draft state with the
+restored worker before resuming decoding. Neither callback may reenter the
+replay loop.
+
+The three output views may share storage only if their byte ranges are
+disjoint. Any admission or execution error aborts the interval and fences
+local stream work, including partial copies. An abort does not roll back
+device state. Coordinate shutdown across ranks and rebuild affected state
+before running another window.
 
 ## Host validation
 
-Run the following from the repository root with PyTorch installed.
+From this directory, run the delayed-copy tests with PyTorch. The second
+command also needs vLLM 0.34.0 and two Gloo processes.
 
 ```sh
-python .github/scripts/deepseek-v4-flash-dspark-vllm-kernel/validate_v41_batch_replay.py
+python validate_v41_batch_replay.py
+python -m torch.distributed.run --standalone --nproc-per-node 2 validate_v41_queue.py
 ```
 
-The CPU tests defer stream commands until an event wait and simulate
-peer votes and the vLLM output types. They check submission order, slot
-lifetimes, output contents and rejection paths. A device trace is needed
-to measure overlap on a particular graph and executor.
+The queue tests use V1 EngineCore queue logic, UniProcExecutor, real output
+classes and scheduler placeholder accounting. They supply synthetic schedules
+and simulate NPU commands. They cover B8/W4 and B5/W6, rank disagreement,
+ordered delivery and the tail handoff. A device trace is still required to
+measure overlap.
