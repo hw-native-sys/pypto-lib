@@ -300,12 +300,11 @@ __aicore__ inline void begin_fold(args_t args, int worker) {
     to_ub(pre, (bytes)(arg<float>(args, 4) + token * 4), 16);
 }
 #endif
-__aicore__ inline void kernel(args_t args, bool primed = false
 #ifdef STACK_ROW_MX
-                              ,
-                              args_t following = nullptr
+__aicore__ inline void kernel(args_t args, bool primed, args_t following, bool from_cube = false) {
+#else
+__aicore__ inline void kernel(args_t args, bool primed = false) {
 #endif
-) {
 #ifdef MESH_FRONT
     int worker = get_block_idx(args) * 2 + get_sub_block_id(args);
     int token = worker / 8, lane = worker % 8;
@@ -337,12 +336,14 @@ __aicore__ inline void kernel(args_t args, bool primed = false
     if (pull) {
         // WO_B or W2 wrote its TP contribution into the local receive
         // window before the producer barrier. Issue only a notification.
-        auto dst = (bytes)args[15 + peer] + (token + 8) * size_row;
-        *(__ubuf__ uint32_t *)(stats + 1024) = epoch;
-        order<PIPE_S, PIPE_MTE3>(5);
-        to_gm(dst, stats + 1024, 1, 4, 4);
-        order<PIPE_MTE3, PIPE_S>(6);
-        dsb(DSB_DDR);
+        if (!from_cube) {
+            auto dst = (bytes)args[15 + peer] + (token + 8) * size_row;
+            *(__ubuf__ uint32_t *)(stats + 1024) = epoch;
+            order<PIPE_S, PIPE_MTE3>(5);
+            to_gm(dst, stats + 1024, 1, 4, 4);
+            order<PIPE_MTE3, PIPE_S>(6);
+            dsb(DSB_DDR);
+        }
         remote_service = false;
     }
 #endif

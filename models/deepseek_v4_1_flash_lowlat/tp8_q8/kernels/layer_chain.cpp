@@ -296,6 +296,18 @@ constexpr int Slots = FrameSlots, Pitch = 48 * 19;
 __aicore__ inline args_t op(args_t frame, int i) {
     return frame + i * Slots;
 }
+#ifdef __DAV_CUBE__
+__aicore__ inline void announce_rows(args_t tp, int group) {
+    // The local producer group has completed. Keep the notices for
+    // different rows on separate lines and spread them across peers.
+    const int peer = group & 7;
+    auto ready = (__gm__ uint32_t *)(tp[15 + peer] + (8 + group / 8) * 10240);
+    const uint32_t epoch = tp[10];
+    st_dev(epoch, ready, 0);
+    st_dev(epoch, ready + 4 * 2560, 0);
+    dsb(DSB_DDR);
+}
+#endif
 // Preload just the immutable addresses, never a token, expert ID or
 // other input whose producer may still be running.
 template <int Row, int Count = 8> __aicore__ inline void warm_record(args_t frame) {
@@ -558,7 +570,10 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         mark(time, 6);
 #ifdef __DAV_CUBE__
         barrier<7>();
-        send2<PIPE_S>(5);
+        // FIX has retired all columns in this rank's receive window.
+        // Keep one cache line per token and sender on the destination.
+        // Two notifications per Cube cover eight peers and eight rows.
+        announce_rows(op(frame, 8), group);
 #else
         // Tile 18 participates in neither WO_A layout. Its two siblings
         // finish about 6 us before the WO_B producers. Use one for HC.
@@ -571,7 +586,6 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         }
         // WO_B continues on the Cube. This lane already owns a free UB.
         mesh::begin_fold(op(frame, 8), worker);
-        wait_intra_block(PIPE_S, 5);
 #endif
     }
     mark(time, 7);
@@ -640,7 +654,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     }
     recv2<PIPE_S>(4);
 #else
-    mesh::kernel(op(frame, 8), !tail || fresh, op(frame, 9));
+    mesh::kernel(op(frame, 8), !tail || fresh, op(frame, 9), true);
     barrier<5>();
     if (group >= MixFirst)
         set_intra_block(PIPE_S, 5);

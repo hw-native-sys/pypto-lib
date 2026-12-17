@@ -34,6 +34,8 @@ The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the ne
 
 At all eight index refreshes, the following launch starts by gathering the selected keys while the Cubes project Q_B. Attention and both output projections run in that same launch. For WO_B and W2 inside a layer chain, each rank publishes an epoch after its local contributions have retired. Readers fetch those contributions and accumulate them in rank order.
 
+On target layers 2 through 39, the Cubes publish WO_B completion directly after the FIX barrier. Each of the 32 Cubes notifies one peer for two token rows, four rows apart. The Vector lanes can start polling while the projection finishes. Each reader waits for every rank, including its own, before fetching the contributions. After W2 the Vector lanes still publish the epochs themselves.
+
 For each target token on layers 2 through 39, two of the four Cube blocks load WO_A weights during attention. The other two load WO_B first. Each block can read the first two value tiles before the softmax probabilities arrive. The Vector lanes publish the five sets of softmax statistics before the last attention products finish. They fold the denominator with the sink during that wait and combine the numerators in their original order once the products arrive.
 
 The target and draft read the input embedding locally. At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They reset five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
