@@ -29,6 +29,7 @@ from models.deepseek_v4_1_flash_lowlat.gemm import (
     mx_projection_tile,
 )
 from .hc import hc_head_norm, hc_norm_quant_from_collapsed, hc_rms
+from .quant import MX_GROUP
 from .rmsnorm import EPS
 
 # model config
@@ -40,6 +41,11 @@ Q_LORA = M.q_lora_rank
 QKV_SCALE_TILE = MX_M_TILE * MX_K_TILE // 32
 WINDOW_PUBLISH_WORKER_TILE = 12
 Q_PROJ_TILE = 64
+QUERY_PROJ_N_TILE = 2 * ROPE_DIM
+QUERY_PROJ_K_TILE = 512
+QUERY_ROPE_SLOT_BYTES = T_PAD * QUERY_PROJ_N_TILE * 4
+QUERY_ROPE_FIFO_SLOTS = 2
+QUERY_ROPE_FIFO_BYTES = QUERY_ROPE_SLOT_BYTES * QUERY_ROPE_FIFO_SLOTS
 KV_PROJ_N_TILE = 32
 KV_PROJ_K_TILE = 640
 Q_NORM_TILE = 128
@@ -189,6 +195,62 @@ def _project_kv_tile(
     pl.store(value, [0, col], output)
 
 
+@pl.jit.inline
+def _project_query_b_panel(
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    weight: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ],
+    weight_scale: pl.Tensor,
+    col: pl.Scalar[pl.INDEX],
+):
+    """Project one 128-column query panel with K512 main tiles and K256 tail."""
+    k_groups = Q_LORA // MX_GROUP
+    full_k = (Q_LORA // QUERY_PROJ_K_TILE) * QUERY_PROJ_K_TILE
+    tail_k = Q_LORA - full_k
+    scales_a = pl.tensor.view(scales, [T_PAD, k_groups], layout=pl.MX_A_ZZ)
+    raw_b = pl.tensor.view(weight_scale, [weight_scale.shape[0] * weight_scale.shape[1]], layout=pl.ND)
+    weight_panel = pl.tensor.view(
+        raw_b, [k_groups * QUERY_PROJ_N_TILE], offsets=[col * k_groups],
+    )
+    scales_b = pl.tensor.view(weight_panel, [k_groups, QUERY_PROJ_N_TILE], layout=pl.MX_B_NN)
+    acc = pl.tile.create([T_PAD, QUERY_PROJ_N_TILE], pl.FP32, target_memory=pl.Mem.Acc)
+    for k in pl.range(0, full_k, QUERY_PROJ_K_TILE):
+        a = pl.load(payload, [0, k], [T_PAD, QUERY_PROJ_K_TILE], target_memory=pl.Mem.Mat)
+        sa = pl.load(
+            scales_a, [0, k // MX_GROUP], [T_PAD, QUERY_PROJ_K_TILE // MX_GROUP], target_memory=pl.Mem.Mat,
+        )
+        b = pl.load(
+            weight, [k, col], [QUERY_PROJ_K_TILE, QUERY_PROJ_N_TILE],
+            target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+        )
+        sb = pl.load(
+            scales_b, [k // MX_GROUP, 0], [QUERY_PROJ_K_TILE // MX_GROUP, QUERY_PROJ_N_TILE],
+            target_memory=pl.Mem.Mat,
+        )
+        if k == 0:
+            acc = pl.matmul_mx(a, sa, b, sb)
+        else:
+            acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
+    if tail_k > 0:
+        tail_a = pl.load(payload, [0, full_k], [T_PAD, tail_k], target_memory=pl.Mem.Mat)
+        tail_sa = pl.load(
+            scales_a, [0, full_k // MX_GROUP], [T_PAD, tail_k // MX_GROUP], target_memory=pl.Mem.Mat,
+        )
+        tail_b = pl.load(
+            weight, [full_k, col], [tail_k, QUERY_PROJ_N_TILE],
+            target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+        )
+        tail_sb = pl.load(
+            scales_b, [full_k // MX_GROUP, 0], [tail_k // MX_GROUP, QUERY_PROJ_N_TILE],
+            target_memory=pl.Mem.Mat,
+        )
+        if full_k == 0:
+            acc = pl.matmul_mx(tail_a, tail_sa, tail_b, tail_sb)
+        else:
+            acc = pl.matmul_mx_acc(acc, tail_a, tail_sa, tail_b, tail_sb)
+    return acc
+
+
 @pl.jit.inline(auto_scope=False)
 def qkv_proj_rope(
     payload: pl.Tensor,
@@ -235,25 +297,38 @@ def qkv_proj_rope(
     if reuse:
         cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
         flat_cache = pl.reshape(cache, [cache_rows, 544])
-        with pl.spmd(pl.min(32, pl.system.available_cluster_count()), name_hint="query_publish", allow_early_resolve=True):
+        workers = pl.min(LOCAL_H * HEAD_DIM // QUERY_PROJ_N_TILE, pl.system.available_cluster_count())
+        with pl.spmd(workers, name_hint="query_publish", sync_start=True, allow_early_resolve=True):
             _cache_result, _query_result = _qb_window(
                 qb_payload, qb_scales, wq_b_nz, wq_b_scale, rope_cos, rope_sin,
-                kv_projection, kv_norm, slots, num_tokens, flat_cache, query,
+                kv_projection, kv_norm, slots, num_tokens, active, flat_cache, query,
             )
     else:
-        for worker in pl.spmd(pl.min(32, pl.system.available_cluster_count()), name_hint="proj_q_b", allow_early_resolve=True):
-            for block in pl.range(worker, LOCAL_H * HEAD_DIM // ROPE_DIM, pl.tile.get_block_num()):
-                col = block * ROPE_DIM
-                acc = mx_projection_tile(qb_payload, qb_scales, wq_b_nz, wq_b_scale, 0, 0, col,
-                                         Q_LORA, 320, ROPE_DIM, banks=1, batched_nz=False, scale_slot=0)
-                valid = pl.cast(num_tokens, pl.INDEX)
-                if col % HEAD_DIM == HEAD_DIM - ROPE_DIM:
-                    cosine = pl.load(rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
-                    sine = pl.load(rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
-                    _store_q_b_rope_tail(acc, cosine, sine, query, 0, col, valid, T_PAD)
+        workers = pl.min(LOCAL_H * HEAD_DIM // QUERY_PROJ_N_TILE, pl.system.available_cluster_count())
+        for worker in pl.spmd(workers, name_hint="proj_q_b", allow_early_resolve=True):
+            for panel in pl.range(worker, LOCAL_H * HEAD_DIM // QUERY_PROJ_N_TILE, pl.tile.get_block_num()):
+                col = panel * QUERY_PROJ_N_TILE
+                acc = _project_query_b_panel(qb_payload, qb_scales, wq_b_nz, wq_b_scale, col)
+                if col % HEAD_DIM == HEAD_DIM - QUERY_PROJ_N_TILE:
+                    cosine = pl.load(
+                        rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2],
+                        valid_shape=[active, ROPE_DIM // 2], target_memory=pl.Mem.Vec,
+                    )
+                    sine = pl.load(
+                        rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2],
+                        valid_shape=[active, ROPE_DIM // 2], target_memory=pl.Mem.Vec,
+                    )
+                    raw = pl.tile.move(
+                        acc, target_memory=pl.Mem.Vec,
+                        blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box,
+                    )
+                    rounded = pl.tile.cast(raw, pl.BF16, mode="rint")
+                    first = pl.tile.slice(rounded, [T_PAD, ROPE_DIM], [0, 0], valid_shape=[active, ROPE_DIM])
+                    pl.store(first, [0, col], query)
+                    rotated = _rotate_query_tail(rounded, cosine, sine, active, T_PAD, QUERY_PROJ_N_TILE)
+                    pl.store(rotated, [0, col + ROPE_DIM], query)
                 else:
-                    rounded = pl.cast(acc, pl.BF16, mode="rint")
-                    pl.store(pl.set_validshape(rounded, valid, ROPE_DIM), [0, col], query)
+                    pl.store(pl.set_validshape(acc, active, QUERY_PROJ_N_TILE), [0, col], query)
         kv_proj(payload, scales, wkv, wkv_scale, kv_projection, num_tokens)
         window_publish(kv_projection, kv_norm, rope_cos, rope_sin, slots, cache, num_tokens)
     return qb_payload, qb_scales
@@ -533,24 +608,6 @@ def window_publish(
 
 
 @pl.jit.inline(auto_scope=False)
-def _store_q_b_rope_tail(
-    tail: pl.Tile[[M_TILE, ROPE_DIM], pl.FP32, pl.Mem.Acc],  # noqa: F821 - inline constexpr
-    cos_tile: pl.Tile[[M_TILE, 32], pl.FP32, pl.Mem.Vec],  # noqa: F821
-    sin_tile: pl.Tile[[M_TILE, 32], pl.FP32, pl.Mem.Vec],  # noqa: F821
-    output: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    col: pl.Scalar[pl.INDEX],
-    valid_rows: pl.Scalar[pl.INDEX],
-    M_TILE: pl.constexpr,
-):
-    """Round the full FIFO tile to BF16 and rotate each active row on AIV0."""
-    raw = pl.tile.move(tail, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box)
-    rounded = pl.tile.cast(raw, pl.BF16, mode="rint")
-    result = _rotate_query_tail(rounded, cos_tile, sin_tile, valid_rows, M_TILE, ROPE_DIM)
-    return pl.store(result, [row, col], output)
-
-
-@pl.jit.inline(auto_scope=False)
 def _rotate_query_tail(
     rounded: pl.Tile[[M_TILE, width], pl.BF16, pl.Mem.Vec],  # noqa: F821
     cos_tile: pl.Tile[[M_TILE, 32], pl.FP32, pl.Mem.Vec],  # noqa: F821
@@ -596,17 +653,23 @@ def _rotate_query_tail(
 def _qb_cube(
     qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
     rope_cos: pl.Tensor, rope_sin: pl.Tensor, kv_projection: pl.Tensor, kv_norm: pl.Tensor, slots: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32], cache: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32], active: pl.Scalar[pl.INDEX],
+    cache: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
 ):
     pl.func_attr({"split_aiv": True})
     peer = pl.system.import_peer_buffer(name="query_tile", peer_func="_qb_vector")
-    pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=8192, slot_num=2, id=0)
+    pl.system.aic_initialize_pipe(
+        peer, dir_mask=1, slot_size=QUERY_ROPE_SLOT_BYTES, slot_num=QUERY_ROPE_FIFO_SLOTS, id=0,
+    )
     worker = pl.tile.get_block_idx()
-    for block in pl.range(worker, LOCAL_H * HEAD_DIM // 128, pl.tile.get_block_num()):
-        col = block * 128
-        acc = mx_projection_tile(qb_payload, qb_scales, wq_b, wq_b_scale, 0, 0, col,
-                                 Q_LORA, 320, 128, banks=1, batched_nz=False, scale_slot=0)
-        pl.system.tpush_to_aiv(acc, split=0, id=0)
+    workers = pl.tile.get_block_num()
+    for panel in pl.range(worker, LOCAL_H * HEAD_DIM // QUERY_PROJ_N_TILE, workers):
+        col = panel * QUERY_PROJ_N_TILE
+        acc = _project_query_b_panel(qb_payload, qb_scales, wq_b, wq_b_scale, col)
+        if col % HEAD_DIM == HEAD_DIM - QUERY_PROJ_N_TILE:
+            pl.system.tpush_to_aiv(acc, split=0, id=0)
+        else:
+            query = pl.store(pl.set_validshape(acc, active, QUERY_PROJ_N_TILE), [0, col], query)
     return cache, query
 
 
@@ -614,29 +677,36 @@ def _qb_cube(
 def _qb_vector(
     qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
     rope_cos: pl.Tensor, rope_sin: pl.Tensor, kv_projection: pl.Tensor, kv_norm: pl.Tensor, slots: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32], cache: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32], active: pl.Scalar[pl.INDEX],
+    cache: pl.InOut[pl.Tensor], query: pl.InOut[pl.Tensor],
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
-    ring = pl.system.reserve_buffer(name="query_tile", size=16384)
-    pl.system.aiv_initialize_pipe(ring, dir_mask=1, slot_size=8192, slot_num=2, id=0)
+    ring = pl.system.reserve_buffer(name="query_tile", size=QUERY_ROPE_FIFO_BYTES)
+    pl.system.aiv_initialize_pipe(
+        ring, dir_mask=1, slot_size=QUERY_ROPE_SLOT_BYTES, slot_num=QUERY_ROPE_FIFO_SLOTS, id=0,
+    )
     worker = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
     lane = pl.tile.get_subblock_idx()
     if lane == 0:
-        for block in pl.range(worker, LOCAL_H * HEAD_DIM // 128, pl.tile.get_block_num()):
-            col = block * 128
-            valid = pl.cast(num_tokens, pl.INDEX)
-            acc = pl.system.tpop_from_aic(shape=[T_PAD, 128], dtype=pl.FP32, split=0, id=0)
-            rounded_query = pl.tile.cast(acc, pl.BF16, mode="rint")
-            pl.system.tfree_to_aic(acc, id=0)
-            if col % HEAD_DIM == HEAD_DIM - 128:
-                first = pl.tile.slice(rounded_query, [T_PAD, ROPE_DIM], [0, 0], valid_shape=[valid, ROPE_DIM])
+        for panel in pl.range(worker, LOCAL_H * HEAD_DIM // QUERY_PROJ_N_TILE, workers):
+            col = panel * QUERY_PROJ_N_TILE
+            if col % HEAD_DIM == HEAD_DIM - QUERY_PROJ_N_TILE:
+                cosine = pl.load(
+                    rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2],
+                    valid_shape=[active, ROPE_DIM // 2], target_memory=pl.Mem.Vec,
+                )
+                sine = pl.load(
+                    rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2],
+                    valid_shape=[active, ROPE_DIM // 2], target_memory=pl.Mem.Vec,
+                )
+                acc = pl.system.tpop_from_aic(shape=[T_PAD, QUERY_PROJ_N_TILE], dtype=pl.FP32, split=0, id=0)
+                rounded_query = pl.tile.cast(acc, pl.BF16, mode="rint")
+                pl.system.tfree_to_aic(acc, id=0)
+                first = pl.tile.slice(rounded_query, [T_PAD, ROPE_DIM], [0, 0], valid_shape=[active, ROPE_DIM])
                 query = pl.store(first, [0, col], query)
-                cosine = pl.load(rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2], target_memory=pl.Mem.Vec)
-                sine = pl.load(rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2], target_memory=pl.Mem.Vec)
-                result = _rotate_query_tail(rounded_query, cosine, sine, valid, T_PAD, 128)
+                result = _rotate_query_tail(rounded_query, cosine, sine, active, T_PAD, QUERY_PROJ_N_TILE)
                 query = pl.store(result, [0, col + ROPE_DIM], query)
-            else:
-                query = pl.store(pl.set_validshape(rounded_query, valid, 128), [0, col], query)
     else:
         cache = _publish_lane(kv_projection, kv_norm, rope_cos, rope_sin, slots, cache, num_tokens)
     return cache, query
@@ -646,10 +716,17 @@ def _qb_vector(
 def _qb_window(
     qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
     rope_cos: pl.Tensor, rope_sin: pl.Tensor, kv_projection: pl.Tensor, kv_norm: pl.Tensor, slots: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32], cache: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32], active: pl.Scalar[pl.INDEX],
+    cache: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
 ):
-    cache, query = _qb_cube(qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin, kv_projection, kv_norm, slots, num_tokens, cache, query)
-    cache, query = _qb_vector(qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin, kv_projection, kv_norm, slots, num_tokens, cache, query)
+    cache, query = _qb_cube(
+        qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin,
+        kv_projection, kv_norm, slots, num_tokens, active, cache, query,
+    )
+    cache, query = _qb_vector(
+        qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin,
+        kv_projection, kv_norm, slots, num_tokens, active, cache, query,
+    )
     return cache, query
 
 
