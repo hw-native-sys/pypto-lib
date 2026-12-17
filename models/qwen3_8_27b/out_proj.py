@@ -26,7 +26,7 @@ K_TILE = 256            # contraction step; 256 BF16 columns is one L2 line
 M_GROUP = 8             # output tiles a block walks down the token axis
 N_GROUP = 2             # and across the channel axis
 K_STAGGER = 1           # rotate each block's K start; see `a8w8_linear`
-RING_SLOTS = 2          # GM transport depth; the on-chip reserve stays at 1
+RING_SLOTS = 2
 
 
 def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, k: int = K, n: int = N,
@@ -64,18 +64,13 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, k: int = K, n: int = N,
         w: pl.Tensor[[n, k], pl.BF16],
         y: pl.Out[pl.Tensor[[t, n], pl.BF16]],
     ):
-        # The tile crossing cube to vector is the FP32 accumulator, and two slots of
-        # it do not fit the vector buffer (pypto#2903). `local_slot_num` holds that
-        # reserve at one slot while `ring_slots` buys depth in GM, so the cube need
-        # not wait for the vector to free a slot before pushing the next tile.
         if cluster_capped:
             # Bound, not inline: a launch width holding a call fails codegen.
             blocks = pl.min(patches, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
         else:
             blocks = patches
         for blk in pl.spmd(blocks, name_hint=name,
-                           optimizations=[pl.cross_core_slot(slot_num=ring_slots,
-                                                             local_slot_num=1)]):
+                           optimizations=[pl.cross_core_slot(slot_num=ring_slots)]):
             if cluster_capped:
                 stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
             else:

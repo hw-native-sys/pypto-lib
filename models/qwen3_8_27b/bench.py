@@ -28,6 +28,7 @@ time the pipeline's own data instead; that builds a float64 reference chain on
 the host and is only affordable at small T.
 
     python models/qwen3_8_27b/bench.py -p a2a3 -d 0
+    python models/qwen3_8_27b/bench.py -p a5 -d 0
     python models/qwen3_8_27b/bench.py -p a2a3 -d 0 --seq-len 4096,8192,16384
 
 This is a manually invoked benchmark. Effective timings require a device.
@@ -109,7 +110,6 @@ def bench_stage(stage: str, t: int, backend_type: str, device: int,
     elif stage == "chunk_o":
         fn = mod.gdn_chunk_o_pipe_test
         specs = mod.build_tensor_specs(t=t)
-        config["ring_heap"] = mod.PIPE_RING_HEAP
     elif stage == "chunk_h":
         # The recurrence also resumes and publishes the cache hand-off, so the stage
         # carries the owner specs. One owner spanning the call, as a prefill issues it.
@@ -177,9 +177,6 @@ def main() -> int:
 
     seq_lens = [int(x) for x in args.seq_len.split(",") if x]
     stages = [s for s in args.stages.split(",") if s]
-    if args.backend_type == "a5" and "chunk_o" in stages:
-        parser.error("the chunk_o stage times chunk_o_pipe, whose authored cross-core "
-                     "events have no a5 path; drop it from --stages")
 
     records = []
     for t in seq_lens:

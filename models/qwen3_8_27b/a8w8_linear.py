@@ -104,19 +104,13 @@ def build_kernel(m: int, k: int, n: int, name: str = "a8w8_linear",
         w_scale: pl.Tensor[[n], pl.FP32],
         y: pl.Out[pl.Tensor[[m + row_off, n], pl.BF16]],
     ):
-        # The ring is sized by the tile crossing cube to vector, here the INT32
-        # accumulator, and two on-chip slots of it exceed the vector buffer
-        # (pypto#2903). `local_slot_num` keeps that reserve at one slot while
-        # `ring_slots` buys transport depth in GM, so the cube need not wait for
-        # the vector to free a slot before pushing the next tile.
         if cluster_capped:
             # Bound, not inline: a launch width holding a call fails codegen.
             blocks = pl.min(patches, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
         else:
             blocks = patches
         for blk in pl.spmd(blocks, name_hint=name,
-                           optimizations=[pl.cross_core_slot(slot_num=ring_slots,
-                                                             local_slot_num=1)],
+                           optimizations=[pl.cross_core_slot(slot_num=ring_slots)],
                            allow_early_resolve=EARLY_RESOLVE):
             if cluster_capped:
                 stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
