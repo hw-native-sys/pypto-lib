@@ -47,6 +47,8 @@ inline unsigned element_width(int op, int arg, bool draft) {
     }
     switch (op) {
     case 2:
+        if (arg == 12 || arg == 13)
+            return 2;
         // The indexed front also supplies the FP8 weight and E8M0 scale.
         if (arg == 3 || arg == 4)
             return 1;

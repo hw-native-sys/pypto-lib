@@ -40,6 +40,7 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define STACK_INDEX_WEIGHT
 #define W13_CURSOR
 #define W2_CURSOR
 #define W2_SEED_PAIR

@@ -34,6 +34,10 @@ The last launch starts at the TP exchange after attention in the first draft lay
 
 The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the next index query. The Vector lanes keep the collapsed W2 result in UB while the Cubes prefetch weights into L1. They compute the next normalization, Q and KV projections, HC mix and index projection before the launch ends. Layer 14 prepares its query after Engram. Score computation and top-k selection retain their own tasks.
 
+At layer 20, the attention and candidate-pool selectors share a score producer and write separate outputs. The host assigns 16 Vector lanes to each selector so they can run together. Each selector covers eight live rows and the eight padding rows.
+
+At layers 24, 28, 32 and 36, Cubes 25 and 26 project the 32 index head weights during query normalization. Each Cube forms four FP32 partial sums, with four K320 products per sum. Its first Vector lane adds the four partials in order and rounds to BF16. The two bound views for the weights and result live in the index query record. This removes two standalone tasks per rescore.
+
 At all eight index refreshes, the following launch starts by gathering the selected keys while the Cubes project Q_B. Attention and both output projections run in that same launch. For WO_B and W2 inside a layer chain, each rank publishes an epoch after its local contributions have retired. Readers fetch those contributions and accumulate them in rank order.
 
 On target layers 2 through 39 and the last two draft layers, the Cubes publish WO_B completion directly after the FIX barrier. Each of the 32 Cubes notifies one peer for two token rows, four rows apart. The Vector lanes can start polling while the projection finishes. Each reader waits for every rank, including its own, before fetching the contributions. After W2 the Vector lanes still publish the epochs themselves.

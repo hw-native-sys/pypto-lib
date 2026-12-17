@@ -41,6 +41,20 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         deps[n++]=history[v-1];
     }
     const int kept=retained[loc]-1;
+    if(kept<-200) {
+        const int layer=(-kept-1)%100;
+        const bool output=kept<-300;
+        checked(index_prologue(layer,2) && !n && !args.has_error() && !args.scalar_count());
+        checked(args.tensor_count()==(output?2:3));
+        uint64_t *row=frame_base+(layer*Ops+2)*Slots;
+        const int slot=output?13:12;
+        const auto& item=args.tensor(1).ref();
+        checked(row[44]==uint64_t(slot) && !row[45] && item.buffer.addr && item.numel());
+        row[slot]=item.buffer.addr;
+        row[slot+24]=item.start_offset;
+        row[44]++;
+        return remember(TaskOutputTensors());
+    }
     if(kept<-100) {
         // Reuse the ordinary attention signature in slot 5 and put
         // the selected-cache and query inputs in the vacant slot 3.
@@ -80,6 +94,17 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         return remember(TaskOutputTensors());
     }
     if(kept<0) {
+        // The attention selector and the pool selector each process
+        // one 16-row tensor, including the eight padding rows. They
+        // have the same predecessor and disjoint output tensors.
+        if(finish[loc]<0) {
+            checked(!args.has_error() && args.tensor_count()==6 && args.scalar_count()==4);
+            uint64_t select[4]{};
+            args.pack_scalars(select);
+            checked((select[0]==1 || select[0]==3) && select[1]==8 && select[3]==128);
+            checked(args.launch_spec.block_num()==64);
+            args.launch_spec.set_block_num(-finish[loc]);
+        }
         if(n) {
             checked(n+args.explicit_dep_count()<=128);
             for(unsigned d=0;d<args.explicit_dep_count();++d)deps[n++]=args.explicit_dep(d);

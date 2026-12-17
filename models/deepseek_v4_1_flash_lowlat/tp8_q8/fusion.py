@@ -264,6 +264,24 @@ def _selected_call(whole, exchange):
     return op["t"]
 
 
+def _index_weights(step, start, stop, norm):
+    """Bind the two weight-projection handles beside the index query."""
+    section = step[start + 1 : stop - 10]
+    (project,) = [t for t in section if canonical(t["name"].split("+")[0]) == "proj_idx_w"]
+    (reduce,) = [t for t in section if canonical(t["name"].split("+")[0]) == "reduce_idx_w"]
+    if (
+        len(project["tensors"]) != 3
+        or len(reduce["tensors"]) != 2
+        or project["scalars"]
+        or reduce["scalars"]
+        or project["tensors"][0] != norm["tensors"][3]
+        or reduce["tensors"][0] != project["tensors"][2]
+        or project["t"] >= reduce["t"]
+    ):
+        raise ValueError("invalid weight projection at index refresh")
+    return project["t"], reduce["t"]
+
+
 def contract(graph):
     """Return the retained view indices and external incoming edges."""
     n = next(t["t"] + 1 for t in graph if t["name"] == "step_gate")
@@ -339,6 +357,12 @@ def contract(graph):
             # two HC records are bound later during graph construction,
             # before any descriptor is copied to the device.
             anchor, front = _index_prologue(step, all_ends, b + 1)
+            if b + 1 in (24, 28, 32, 36):
+                front = list(front)
+                projection, output = _index_weights(step, anchor, all_ends[b + 1], front[0][1])
+                keep[projection] = -200 - (b + 1)
+                keep[output] = -300 - (b + 1)
+                selected.extend((projection, output))
             for op, task in front:
                 loc = task["t"]
                 if keep[loc]:
@@ -361,6 +385,21 @@ def contract(graph):
                 raise ValueError("an allocation cannot wait on a contracted task")
         if any(d > i for d in fans[i]) or len(fans[i]) >= 128:
             raise ValueError("unexpected TP8 orchestration layout")
+    # Both row selectors follow the same C1A score kernel. With 16
+    # rows including padding, neither task needs all 64 Vector lanes.
+    # Negative finish entries are block counts for unfused tasks.
+    (pool,) = [r["t"] for r in step if canonical(r["name"]) == "deepseek_select_pool"]
+    left, right = step[pool - 1 : pool + 1]
+    if (
+        canonical(left["name"]) != "deepseek_select"
+        or left["scalars"] != [1, 8, 0, 128]
+        or right["scalars"] != [3, 8, 1, 128]
+        or left["tensors"][1] != right["tensors"][1]
+        or left["tensors"][5] in right["tensors"][4:]
+        or any(r["blocks"] != 64 or len(r["tensors"]) != 6 or r["t"] in contraction for r in (left, right))
+    ):
+        raise ValueError("unexpected C1A selector layout")
+    finish[pool - 1] = finish[pool] = -16
     return keep, finish, fans, contraction
 
 
@@ -423,7 +462,7 @@ def fuse(code, fid, mail_index, layout):
 
 def check_dependencies(before, after, layout):
     """Reject any contraction that loses an ordering edge or step gate."""
-    keep, _, _, owners = layout
+    keep, finish, _, owners = layout
     index = {}
     j = 0
     base = len(keep)
@@ -437,7 +476,9 @@ def check_dependencies(before, after, layout):
                 continue
             if after[j]["name"] != "reuse_stack_aic+reuse_stack_aiv" or after[j]["blocks"] != 32:
                 raise ValueError("expected a 32-cluster mixed chain")
-        elif any(row[k] != after[j][k] for k in ("kind", "name", "blocks", "tensors", "scalars")):
+        elif after[j]["blocks"] != (-finish[local] if finish[local] < 0 else row["blocks"]) or any(
+            row[k] != after[j][k] for k in ("kind", "name", "tensors", "scalars")
+        ):
             raise ValueError(f"changed unfused operation {row['name']}")
         j += 1
     if j != len(after):

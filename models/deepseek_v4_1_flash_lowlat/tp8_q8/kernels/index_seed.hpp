@@ -14,6 +14,80 @@
 #define QUERY_CHAIN
 #include "mx_query.hpp"
 #endif
+#ifdef STACK_INDEX_WEIGHT
+// Send one half of the 32 per-head weights directly to the first
+// vector lane. Keep four separate 1280-channel partial sums. The
+// generated BF16 projection uses four K320 operations per partial.
+namespace fast::index_weight {
+constexpr int Dim = 5120, Cols = 16, Step = 320, Parts = 4, Width = Cols * Parts;
+constexpr int X = 192 * 1024, B = X + Dim * 16 * 2, Acc = 64 * 1024;
+constexpr int Sum = 32 * 1024, Rounded = Sum + 8 * Width * 4;
+static_assert(B + Dim * Cols * 2 <= 512 * 1024);
+#ifdef __DAV_CUBE__
+__aicore__ inline void project(args_t seed, int tile) {
+    static_assert(Dim == Parts * 4 * Step);
+    auto inp = arg<uint16_t>(seed - 2 * FrameSlots, 3);
+    auto w = arg(seed, 12) + tile * Dim * Cols * 2;
+    set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
+    copy_gm_to_cbuf_multi_nd2nz((__cbuf__ uint16_t *)X, inp, 0, Dim * 2, 0, 8, Dim, 0, false);
+    to_l1(B, w, Dim * Cols * 2, 6);
+    order<PIPE_MTE2, PIPE_MTE1>(5);
+#pragma unroll 1
+    for (int split = 0; split < Parts; ++split) {
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const int p = k & 1, start = (split * 4 + k) * (Step / 16);
+            auto a = (__ca__ uint16_t *)(uint64_t)(p * 16 * Step * 2);
+            auto b = (__cb__ uint16_t *)(uint64_t)(p * Cols * Step * 2);
+            if (split || k >= 2)
+                take<PIPE_M, PIPE_MTE1>(p);
+            load_cbuf_to_ca(a, (__cbuf__ uint16_t *)X, 0, start, 1, Step / 16, 1, 1, false);
+            load_cbuf_to_cb(b, (__cbuf__ uint16_t *)B, start, 0, Step / 16, 1, Dim / 16, 1, true);
+            order<PIPE_MTE1, PIPE_M>(p);
+            auto c = (__cc__ float *)(uint64_t)(Acc + split * 16 * Cols * 4);
+            mad(c, (__ca__ bfloat16_t *)a, (__cb__ bfloat16_t *)b, 16, Step, Cols, 0, false, false, !k);
+            if (split + 1 < Parts || k < 2)
+                signal<PIPE_M, PIPE_MTE1>(p);
+        }
+    }
+    order<PIPE_M, PIPE_MTE1>(5);
+    order<PIPE_M, PIPE_FIX>();
+    give_result<Width, 8, 0>(Sum, Acc);
+    set_intra_block(PIPE_FIX, 7);
+}
+#else
+__aicore__ inline void finish(args_t seed, int tile) {
+    wait_intra_block(PIPE_V, 7);
+    __VEC_SCOPE__ {
+        auto p = pset_b32(PAT_ALL);
+        vector_s32 id, idx, within, mask;
+        vci(id, 0, INC_ORDER);
+        vbr(mask, 15);
+        vand(within, id, mask, p, MODE_ZEROING);
+        vshrs(idx, id, (uint16_t)4, p, MODE_ZEROING);
+        vshls(idx, idx, (uint16_t)6, p, MODE_ZEROING);
+        vadd(idx, idx, within, p, MODE_ZEROING);
+#pragma unroll
+        for (uint16_t page = 0; page < 2; ++page) {
+            auto a = (__ubuf__ uint32_t *)Sum + page * 256;
+            vector_f32 total, next;
+            vgather2((vector_u32 &)total, a, (vector_u32 &)idx, p);
+#pragma unroll
+            for (uint16_t part = 1; part < Parts; ++part) {
+                vgather2((vector_u32 &)next, a + part * Cols, (vector_u32 &)idx, p);
+                vadd(total, total, next, p, MODE_ZEROING);
+            }
+            vector_bf16 y;
+            vcvt(y, total, p, ROUND_R, RS_DISABLE, PART_EVEN);
+            vsts(y, (__ubuf__ bfloat16_t *)Rounded, page * 64, PK_B32, p);
+        }
+    }
+    order<PIPE_V, PIPE_MTE3>(5);
+    to_gm(arg(seed, 13) + tile * Cols * 2, Rounded, 8, Cols * 2, 32 * 2);
+}
+#endif
+} // namespace fast::index_weight
+#endif
 namespace fast::index_seed {
 constexpr int K = 1280, N = 128, Heads = 32, Step = 256;
 constexpr int Result = 0, Cos = 16384, Sin = 17408, Data = 18432, Scale = 18944;
@@ -23,6 +97,11 @@ __aicore__ inline void project(args_t a, int head) {
     SetLoop3Para();
     to_l1(SB, arg(a, 4) + head * K * N / 32, K * N / 32);
     to_l1(W, arg(a, 3) + head * K * N, K * N, 6);
+#ifdef STACK_INDEX_WEIGHT
+    static_assert(W + K * N <= index_weight::X);
+    if (head >= 25 && head < 27 && a[12])
+        index_weight::project(a, head - 25);
+#endif
     recv2<PIPE_MTE2>(4);
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
     copy_gm_to_cbuf_multi_nd2nz((block)X, arg(a, 8), 0, K, 0, 8, K, 0, false);
@@ -165,6 +244,11 @@ __aicore__ inline void serve(args_t a, int head, int lane) {
 #endif
     wait_flag_dev(PIPE_S, 14);
     set_intra_block(PIPE_S, 4);
+#ifdef STACK_INDEX_WEIGHT
+    static_assert(Scale + 256 <= index_weight::Sum);
+    if (!lane && head >= 25 && head < 27 && a[12])
+        index_weight::finish(a, head - 25);
+#endif
     order<PIPE_MTE2, PIPE_V>();
     wait_intra_block(PIPE_V, 1);
     encode((__ubuf__ float *)Result, (__ubuf__ float *)Cos, (__ubuf__ float *)Sin, (row)Data,
