@@ -21,18 +21,14 @@ VOCAB = QWEN3_8_27B.vocab_size
 DEFAULT_CASES = (64, 128)
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
-# tiling
-# The whole row in one piece. A table row is 10240 bytes and the gather is
-# scattered across 2.54 GiB, so splitting it costs: at 512 the same work
-# measures 755.5 us against 122.3, ten 1024-byte reads per token rather than
-# one. Narrower pieces only help if a row stops fitting.
-SPMD_BLOCKS = 48        # one per vector core
-
 # host only: rows per band of the input draw
 INIT_ROW_BAND = 16384
 
 
-
+# The whole row in one piece. A table row is 10240 bytes and the gather is
+# scattered across 2.54 GiB, so splitting it costs: at 512 the same work
+# measures 755.5 us against 122.3, ten 1024-byte reads per token rather than
+# one. Narrower pieces only help if a row stops fitting.
 def build_kernel(hidden: int = HIDDEN, *, inline: bool = False):
     @(pl.jit.inline if inline else pl.jit)
     def _qwen3_embedding(
@@ -44,8 +40,10 @@ def build_kernel(hidden: int = HIDDEN, *, inline: bool = False):
         input_ids.bind_dynamic(0, T_DYN)
         out.bind_dynamic(0, T_DYN)
         t_dim = pl.tensor.dim(input_ids, 0)
-        for core in pl.spmd(SPMD_BLOCKS, name_hint="embedding"):
-            for ti in pl.range(core, t_dim, SPMD_BLOCKS):
+        blocks = pl.min(t_dim, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for core in pl.spmd(blocks, name_hint="embedding"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for ti in pl.range(core, t_dim, workers):
                 token_id = pl.tensor.read(input_ids, [ti])
                 token_row = pl.cast(token_id, target_type=pl.INDEX)
                 out[ti : ti + 1, :] = pl.slice(embed_weight, [1, hidden], [token_row, 0])
