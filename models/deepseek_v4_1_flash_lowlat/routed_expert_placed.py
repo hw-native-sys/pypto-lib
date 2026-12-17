@@ -56,7 +56,8 @@ W13_RAW_SLOTS = 4
 W13_NZ_SLOTS = 2
 W13_RAW_STRIDE = W13_PACKET_K_TILE * W13_E4_LARGE_N_TILE // 2
 W13_NZ_STRIDE = (W13_PACKET_K_TILE + 1) * W13_E4_LARGE_N_TILE
-W13_L1_LANE_COLUMNS = W13_NZ_SLOTS * W13_E4_LARGE_N_TILE
+# Each of two banks carries both K128 fragments before publishing.
+W13_L1_LANE_COLUMNS = 2 * W13_NZ_SLOTS * W13_E4_LARGE_N_TILE
 W13_L1_COLUMNS = 2 * W13_L1_LANE_COLUMNS
 W13_L1_BYTES = W13_PACKET_K_TILE * W13_L1_COLUMNS
 W13_L0B_STRIDE = W13_WIDE_K_TILE * W13_E4_LARGE_N_TILE
@@ -159,50 +160,52 @@ def _expert_w13_wide_cube(
             su_large = _scale_panel(s13, expert, W2_K + col, D // MX_GROUP, W13_E4_LARGE_N_TILE)
             gate_large = pl.tile.create([T_PAD, W13_E4_LARGE_N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
             up_large = pl.tile.create([T_PAD, W13_E4_LARGE_N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-            for pair_large in pl.range(D // (2 * W13_PACKET_K_TILE)):
-                for stage_large in pl.unroll(W13_NZ_SLOTS):
-                    for sub_large in pl.unroll(2):
-                        local_k_large = sub_large * W13_WIDE_K_TILE
-                        k_large = (2 * pair_large + stage_large) * W13_PACKET_K_TILE + local_k_large
-                        sk_large = k_large // MX_GROUP
-                        left_large = pl.tile.extract(a, 0, k_large, [T_PAD, W13_WIDE_K_TILE], target_memory=pl.Mem.Left)
-                        left_s_large = pl.tile.extract(
-                            sa, 0, sk_large, [T_PAD, W13_WIDE_K_TILE // MX_GROUP], target_memory=pl.Mem.LeftScale,
-                        )
-                        for lane_large in pl.unroll(2):
-                            lane_origin_large = lane_large * W13_L1_LANE_COLUMNS + stage_large * W13_E4_LARGE_N_TILE
-                            event_offset_large = lane_large * W13_LANE_EVENT_OFFSET
-                            if sub_large == 0:
-                                pl.system.wait_intra_block(pl.cast(W13_WEIGHT_READY + stage_large + event_offset_large, pl.INT32), pipe=pl.PipeType.MTE1)
-                            right_large: pl.Tile[
-                                [W13_WIDE_K_TILE, W13_E4_LARGE_N_TILE], pl.FP8E4M3FN, pl.MemRef("w13_rhs", slots=2)[lane_large], pl.Mem.Right,
-                            ] = pl.tile.extract(
-                                weight_l1, local_k_large, lane_origin_large, [W13_WIDE_K_TILE, W13_E4_LARGE_N_TILE], target_memory=pl.Mem.Right,
+            for batch_large in pl.range(D // (4 * W13_PACKET_K_TILE)):
+                for bank_large in pl.unroll(2):
+                    pair_large = 2 * batch_large + bank_large
+                    for stage_large in pl.unroll(W13_NZ_SLOTS):
+                        for sub_large in pl.unroll(2):
+                            local_k_large = sub_large * W13_WIDE_K_TILE
+                            k_large = (2 * pair_large + stage_large) * W13_PACKET_K_TILE + local_k_large
+                            sk_large = k_large // MX_GROUP
+                            left_large = pl.tile.extract(a, 0, k_large, [T_PAD, W13_WIDE_K_TILE], target_memory=pl.Mem.Left)
+                            left_s_large = pl.tile.extract(
+                                sa, 0, sk_large, [T_PAD, W13_WIDE_K_TILE // MX_GROUP], target_memory=pl.Mem.LeftScale,
                             )
-                            if sub_large == 1:
-                                pl.system.set_intra_block(pl.cast(W13_WEIGHT_FREE + stage_large + event_offset_large, pl.INT32), pipe=pl.PipeType.MTE1)
-                            if lane_large == 0:
-                                scale_large: pl.Tile[
-                                    [W13_WIDE_K_TILE // MX_GROUP, W13_E4_LARGE_N_TILE], pl.FP8E8M0,
-                                    pl.Mem.RightScale,
+                            for lane_large in pl.unroll(2):
+                                lane_origin_large = lane_large * W13_L1_LANE_COLUMNS + (2 * bank_large + stage_large) * W13_E4_LARGE_N_TILE
+                                event_offset_large = lane_large * W13_LANE_EVENT_OFFSET + bank_large
+                                if stage_large == 0 and sub_large == 0:
+                                    pl.system.wait_intra_block(pl.cast(W13_WEIGHT_READY + event_offset_large, pl.INT32), pipe=pl.PipeType.MTE1)
+                                right_large: pl.Tile[
+                                    [W13_WIDE_K_TILE, W13_E4_LARGE_N_TILE], pl.FP8E4M3FN, pl.MemRef("w13_rhs", slots=2)[lane_large], pl.Mem.Right,
                                 ] = pl.tile.extract(
-                                    sg_large, sk_large, 0, [W13_WIDE_K_TILE // MX_GROUP, W13_E4_LARGE_N_TILE], target_memory=pl.Mem.RightScale,
+                                    weight_l1, local_k_large, lane_origin_large, [W13_WIDE_K_TILE, W13_E4_LARGE_N_TILE], target_memory=pl.Mem.Right,
                                 )
-                                if k_large == 0:
-                                    gate_large = pl.matmul_mx(left_large, left_s_large, right_large, scale_large)
+                                if stage_large == 1 and sub_large == 1:
+                                    pl.system.set_intra_block(pl.cast(W13_WEIGHT_FREE + event_offset_large, pl.INT32), pipe=pl.PipeType.MTE1)
+                                if lane_large == 0:
+                                    scale_large: pl.Tile[
+                                        [W13_WIDE_K_TILE // MX_GROUP, W13_E4_LARGE_N_TILE], pl.FP8E8M0,
+                                        pl.Mem.RightScale,
+                                    ] = pl.tile.extract(
+                                        sg_large, sk_large, 0, [W13_WIDE_K_TILE // MX_GROUP, W13_E4_LARGE_N_TILE], target_memory=pl.Mem.RightScale,
+                                    )
+                                    if k_large == 0:
+                                        gate_large = pl.matmul_mx(left_large, left_s_large, right_large, scale_large)
+                                    else:
+                                        gate_large = pl.matmul_mx_acc(gate_large, left_large, left_s_large, right_large, scale_large)
                                 else:
-                                    gate_large = pl.matmul_mx_acc(gate_large, left_large, left_s_large, right_large, scale_large)
-                            else:
-                                scale_large: pl.Tile[
-                                    [W13_WIDE_K_TILE // MX_GROUP, W13_E4_LARGE_N_TILE], pl.FP8E8M0,
-                                    pl.Mem.RightScale,
-                                ] = pl.tile.extract(
-                                    su_large, sk_large, 0, [W13_WIDE_K_TILE // MX_GROUP, W13_E4_LARGE_N_TILE], target_memory=pl.Mem.RightScale,
-                                )
-                                if k_large == 0:
-                                    up_large = pl.matmul_mx(left_large, left_s_large, right_large, scale_large)
-                                else:
-                                    up_large = pl.matmul_mx_acc(up_large, left_large, left_s_large, right_large, scale_large)
+                                    scale_large: pl.Tile[
+                                        [W13_WIDE_K_TILE // MX_GROUP, W13_E4_LARGE_N_TILE], pl.FP8E8M0,
+                                        pl.Mem.RightScale,
+                                    ] = pl.tile.extract(
+                                        su_large, sk_large, 0, [W13_WIDE_K_TILE // MX_GROUP, W13_E4_LARGE_N_TILE], target_memory=pl.Mem.RightScale,
+                                    )
+                                    if k_large == 0:
+                                        up_large = pl.matmul_mx(left_large, left_s_large, right_large, scale_large)
+                                    else:
+                                        up_large = pl.matmul_mx_acc(up_large, left_large, left_s_large, right_large, scale_large)
             if W13_E4_LARGE_N_TILE == W13_E4_LARGE_N_TILE:
                 # Two FIX windows give the second lane_large the middle 128 and final 64 columns.
                 # The first lane_large only consumes its first 128 columns.
@@ -224,50 +227,52 @@ def _expert_w13_wide_cube(
             su_small = _scale_panel(s13, expert, W2_K + col, D // MX_GROUP, W13_E4_SMALL_N_TILE)
             gate_small = pl.tile.create([T_PAD, W13_E4_SMALL_N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
             up_small = pl.tile.create([T_PAD, W13_E4_SMALL_N_TILE], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-            for pair_small in pl.range(D // (2 * W13_PACKET_K_TILE)):
-                for stage_small in pl.unroll(W13_NZ_SLOTS):
-                    for sub_small in pl.unroll(2):
-                        local_k_small = sub_small * W13_WIDE_K_TILE
-                        k_small = (2 * pair_small + stage_small) * W13_PACKET_K_TILE + local_k_small
-                        sk_small = k_small // MX_GROUP
-                        left_small = pl.tile.extract(a, 0, k_small, [T_PAD, W13_WIDE_K_TILE], target_memory=pl.Mem.Left)
-                        left_s_small = pl.tile.extract(
-                            sa, 0, sk_small, [T_PAD, W13_WIDE_K_TILE // MX_GROUP], target_memory=pl.Mem.LeftScale,
-                        )
-                        for lane_small in pl.unroll(2):
-                            lane_origin_small = lane_small * W13_L1_LANE_COLUMNS + stage_small * W13_E4_LARGE_N_TILE
-                            event_offset_small = lane_small * W13_LANE_EVENT_OFFSET
-                            if sub_small == 0:
-                                pl.system.wait_intra_block(pl.cast(W13_WEIGHT_READY + stage_small + event_offset_small, pl.INT32), pipe=pl.PipeType.MTE1)
-                            right_small: pl.Tile[
-                                [W13_WIDE_K_TILE, W13_E4_SMALL_N_TILE], pl.FP8E4M3FN, pl.MemRef("w13_rhs", slots=2)[lane_small], pl.Mem.Right,
-                            ] = pl.tile.extract(
-                                weight_l1, local_k_small, lane_origin_small, [W13_WIDE_K_TILE, W13_E4_SMALL_N_TILE], target_memory=pl.Mem.Right,
+            for batch_small in pl.range(D // (4 * W13_PACKET_K_TILE)):
+                for bank_small in pl.unroll(2):
+                    pair_small = 2 * batch_small + bank_small
+                    for stage_small in pl.unroll(W13_NZ_SLOTS):
+                        for sub_small in pl.unroll(2):
+                            local_k_small = sub_small * W13_WIDE_K_TILE
+                            k_small = (2 * pair_small + stage_small) * W13_PACKET_K_TILE + local_k_small
+                            sk_small = k_small // MX_GROUP
+                            left_small = pl.tile.extract(a, 0, k_small, [T_PAD, W13_WIDE_K_TILE], target_memory=pl.Mem.Left)
+                            left_s_small = pl.tile.extract(
+                                sa, 0, sk_small, [T_PAD, W13_WIDE_K_TILE // MX_GROUP], target_memory=pl.Mem.LeftScale,
                             )
-                            if sub_small == 1:
-                                pl.system.set_intra_block(pl.cast(W13_WEIGHT_FREE + stage_small + event_offset_small, pl.INT32), pipe=pl.PipeType.MTE1)
-                            if lane_small == 0:
-                                scale_small: pl.Tile[
-                                    [W13_WIDE_K_TILE // MX_GROUP, W13_E4_SMALL_N_TILE], pl.FP8E8M0,
-                                    pl.Mem.RightScale,
+                            for lane_small in pl.unroll(2):
+                                lane_origin_small = lane_small * W13_L1_LANE_COLUMNS + (2 * bank_small + stage_small) * W13_E4_LARGE_N_TILE
+                                event_offset_small = lane_small * W13_LANE_EVENT_OFFSET + bank_small
+                                if stage_small == 0 and sub_small == 0:
+                                    pl.system.wait_intra_block(pl.cast(W13_WEIGHT_READY + event_offset_small, pl.INT32), pipe=pl.PipeType.MTE1)
+                                right_small: pl.Tile[
+                                    [W13_WIDE_K_TILE, W13_E4_SMALL_N_TILE], pl.FP8E4M3FN, pl.MemRef("w13_rhs", slots=2)[lane_small], pl.Mem.Right,
                                 ] = pl.tile.extract(
-                                    sg_small, sk_small, 0, [W13_WIDE_K_TILE // MX_GROUP, W13_E4_SMALL_N_TILE], target_memory=pl.Mem.RightScale,
+                                    weight_l1, local_k_small, lane_origin_small, [W13_WIDE_K_TILE, W13_E4_SMALL_N_TILE], target_memory=pl.Mem.Right,
                                 )
-                                if k_small == 0:
-                                    gate_small = pl.matmul_mx(left_small, left_s_small, right_small, scale_small)
+                                if stage_small == 1 and sub_small == 1:
+                                    pl.system.set_intra_block(pl.cast(W13_WEIGHT_FREE + event_offset_small, pl.INT32), pipe=pl.PipeType.MTE1)
+                                if lane_small == 0:
+                                    scale_small: pl.Tile[
+                                        [W13_WIDE_K_TILE // MX_GROUP, W13_E4_SMALL_N_TILE], pl.FP8E8M0,
+                                        pl.Mem.RightScale,
+                                    ] = pl.tile.extract(
+                                        sg_small, sk_small, 0, [W13_WIDE_K_TILE // MX_GROUP, W13_E4_SMALL_N_TILE], target_memory=pl.Mem.RightScale,
+                                    )
+                                    if k_small == 0:
+                                        gate_small = pl.matmul_mx(left_small, left_s_small, right_small, scale_small)
+                                    else:
+                                        gate_small = pl.matmul_mx_acc(gate_small, left_small, left_s_small, right_small, scale_small)
                                 else:
-                                    gate_small = pl.matmul_mx_acc(gate_small, left_small, left_s_small, right_small, scale_small)
-                            else:
-                                scale_small: pl.Tile[
-                                    [W13_WIDE_K_TILE // MX_GROUP, W13_E4_SMALL_N_TILE], pl.FP8E8M0,
-                                    pl.Mem.RightScale,
-                                ] = pl.tile.extract(
-                                    su_small, sk_small, 0, [W13_WIDE_K_TILE // MX_GROUP, W13_E4_SMALL_N_TILE], target_memory=pl.Mem.RightScale,
-                                )
-                                if k_small == 0:
-                                    up_small = pl.matmul_mx(left_small, left_s_small, right_small, scale_small)
-                                else:
-                                    up_small = pl.matmul_mx_acc(up_small, left_small, left_s_small, right_small, scale_small)
+                                    scale_small: pl.Tile[
+                                        [W13_WIDE_K_TILE // MX_GROUP, W13_E4_SMALL_N_TILE], pl.FP8E8M0,
+                                        pl.Mem.RightScale,
+                                    ] = pl.tile.extract(
+                                        su_small, sk_small, 0, [W13_WIDE_K_TILE // MX_GROUP, W13_E4_SMALL_N_TILE], target_memory=pl.Mem.RightScale,
+                                    )
+                                    if k_small == 0:
+                                        up_small = pl.matmul_mx(left_small, left_s_small, right_small, scale_small)
+                                    else:
+                                        up_small = pl.matmul_mx_acc(up_small, left_small, left_s_small, right_small, scale_small)
             if W13_E4_SMALL_N_TILE == W13_E4_LARGE_N_TILE:
                 # Two FIX windows give the second lane_small the middle 128 and final 64 columns.
                 # The first lane_small only consumes its first 128 columns.
@@ -414,7 +419,7 @@ def _expert_w13_wide_vector(
                     pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
                                 fractal=512, compact=pl.CompactMode.row_plus_one),
                 ] = pl.tile.create([W13_PACKET_K_TILE, W13_E4_LARGE_N_TILE // 2], pl.BF16, target_memory=pl.Mem.Vec)
-                if packet_large_0 >= W13_NZ_SLOTS:
+                if packet_large_0 >= 2 * W13_NZ_SLOTS:
                     pl.system.wait_intra_block(pl.cast(W13_WEIGHT_FREE + 0, pl.INT32), pipe=pl.PipeType.MTE3)
                 if lane == 0:
                     weight_l1 = pl.tile.assemble(weight_l1, nz_large_0, [0, 0 * (W13_E4_LARGE_N_TILE // 2)])
@@ -422,7 +427,6 @@ def _expert_w13_wide_vector(
                     weight_l1 = pl.tile.assemble(
                         weight_l1, nz_large_0, [0, W13_L1_LANE_COLUMNS // 2 + 0 * (W13_E4_LARGE_N_TILE // 2)],
                     )
-                pl.system.set_intra_block(pl.cast(W13_WEIGHT_READY + 0, pl.INT32), pipe=pl.PipeType.MTE3)
                 packet_large_1 = batch_large * W13_RAW_SLOTS + 1
                 raw_large_1: pl.Tile[[1, (W13_PACKET_K_TILE * W13_E4_LARGE_N_TILE // 2)], pl.UINT8, pl.MemRef("w13_raw", slots=W13_RAW_SLOTS)[1], pl.Mem.Vec] = (
                     pl.tile.create([1, (W13_PACKET_K_TILE * W13_E4_LARGE_N_TILE // 2)], pl.UINT8, target_memory=pl.Mem.Vec)
@@ -445,15 +449,13 @@ def _expert_w13_wide_vector(
                     pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
                                 fractal=512, compact=pl.CompactMode.row_plus_one),
                 ] = pl.tile.create([W13_PACKET_K_TILE, W13_E4_LARGE_N_TILE // 2], pl.BF16, target_memory=pl.Mem.Vec)
-                if packet_large_1 >= W13_NZ_SLOTS:
-                    pl.system.wait_intra_block(pl.cast(W13_WEIGHT_FREE + 1, pl.INT32), pipe=pl.PipeType.MTE3)
                 if lane == 0:
                     weight_l1 = pl.tile.assemble(weight_l1, nz_large_1, [0, 1 * (W13_E4_LARGE_N_TILE // 2)])
                 else:
                     weight_l1 = pl.tile.assemble(
                         weight_l1, nz_large_1, [0, W13_L1_LANE_COLUMNS // 2 + 1 * (W13_E4_LARGE_N_TILE // 2)],
                     )
-                pl.system.set_intra_block(pl.cast(W13_WEIGHT_READY + 1, pl.INT32), pipe=pl.PipeType.MTE3)
+                pl.system.set_intra_block(pl.cast(W13_WEIGHT_READY + 0, pl.INT32), pipe=pl.PipeType.MTE3)
                 packet_large_2 = batch_large * W13_RAW_SLOTS + 2
                 raw_large_2: pl.Tile[[1, (W13_PACKET_K_TILE * W13_E4_LARGE_N_TILE // 2)], pl.UINT8, pl.MemRef("w13_raw", slots=W13_RAW_SLOTS)[2], pl.Mem.Vec] = (
                     pl.tile.create([1, (W13_PACKET_K_TILE * W13_E4_LARGE_N_TILE // 2)], pl.UINT8, target_memory=pl.Mem.Vec)
@@ -476,15 +478,14 @@ def _expert_w13_wide_vector(
                     pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
                                 fractal=512, compact=pl.CompactMode.row_plus_one),
                 ] = pl.tile.create([W13_PACKET_K_TILE, W13_E4_LARGE_N_TILE // 2], pl.BF16, target_memory=pl.Mem.Vec)
-                if packet_large_2 >= W13_NZ_SLOTS:
-                    pl.system.wait_intra_block(pl.cast(W13_WEIGHT_FREE + 0, pl.INT32), pipe=pl.PipeType.MTE3)
+                if packet_large_2 >= 2 * W13_NZ_SLOTS:
+                    pl.system.wait_intra_block(pl.cast(W13_WEIGHT_FREE + 1, pl.INT32), pipe=pl.PipeType.MTE3)
                 if lane == 0:
-                    weight_l1 = pl.tile.assemble(weight_l1, nz_large_2, [0, 0 * (W13_E4_LARGE_N_TILE // 2)])
+                    weight_l1 = pl.tile.assemble(weight_l1, nz_large_2, [0, 2 * (W13_E4_LARGE_N_TILE // 2)])
                 else:
                     weight_l1 = pl.tile.assemble(
-                        weight_l1, nz_large_2, [0, W13_L1_LANE_COLUMNS // 2 + 0 * (W13_E4_LARGE_N_TILE // 2)],
+                        weight_l1, nz_large_2, [0, W13_L1_LANE_COLUMNS // 2 + 2 * (W13_E4_LARGE_N_TILE // 2)],
                     )
-                pl.system.set_intra_block(pl.cast(W13_WEIGHT_READY + 0, pl.INT32), pipe=pl.PipeType.MTE3)
                 packet_large_3 = batch_large * W13_RAW_SLOTS + 3
                 raw_large_3: pl.Tile[[1, (W13_PACKET_K_TILE * W13_E4_LARGE_N_TILE // 2)], pl.UINT8, pl.MemRef("w13_raw", slots=W13_RAW_SLOTS)[3], pl.Mem.Vec] = (
                     pl.tile.create([1, (W13_PACKET_K_TILE * W13_E4_LARGE_N_TILE // 2)], pl.UINT8, target_memory=pl.Mem.Vec)
@@ -507,13 +508,11 @@ def _expert_w13_wide_vector(
                     pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
                                 fractal=512, compact=pl.CompactMode.row_plus_one),
                 ] = pl.tile.create([W13_PACKET_K_TILE, W13_E4_LARGE_N_TILE // 2], pl.BF16, target_memory=pl.Mem.Vec)
-                if packet_large_3 >= W13_NZ_SLOTS:
-                    pl.system.wait_intra_block(pl.cast(W13_WEIGHT_FREE + 1, pl.INT32), pipe=pl.PipeType.MTE3)
                 if lane == 0:
-                    weight_l1 = pl.tile.assemble(weight_l1, nz_large_3, [0, 1 * (W13_E4_LARGE_N_TILE // 2)])
+                    weight_l1 = pl.tile.assemble(weight_l1, nz_large_3, [0, 3 * (W13_E4_LARGE_N_TILE // 2)])
                 else:
                     weight_l1 = pl.tile.assemble(
-                        weight_l1, nz_large_3, [0, W13_L1_LANE_COLUMNS // 2 + 1 * (W13_E4_LARGE_N_TILE // 2)],
+                        weight_l1, nz_large_3, [0, W13_L1_LANE_COLUMNS // 2 + 3 * (W13_E4_LARGE_N_TILE // 2)],
                     )
                 pl.system.set_intra_block(pl.cast(W13_WEIGHT_READY + 1, pl.INT32), pipe=pl.PipeType.MTE3)
             for stage in pl.unroll(W13_NZ_SLOTS):
@@ -580,7 +579,7 @@ def _expert_w13_wide_vector(
                     pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
                                 fractal=512, compact=pl.CompactMode.row_plus_one),
                 ] = pl.tile.create([W13_PACKET_K_TILE, W13_E4_SMALL_N_TILE // 2], pl.BF16, target_memory=pl.Mem.Vec)
-                if packet_small_0 >= W13_NZ_SLOTS:
+                if packet_small_0 >= 2 * W13_NZ_SLOTS:
                     pl.system.wait_intra_block(pl.cast(W13_WEIGHT_FREE + 0, pl.INT32), pipe=pl.PipeType.MTE3)
                 if lane == 0:
                     weight_l1 = pl.tile.assemble(weight_l1, nz_small_0, [0, 0 * (W13_E4_LARGE_N_TILE // 2)])
@@ -588,7 +587,6 @@ def _expert_w13_wide_vector(
                     weight_l1 = pl.tile.assemble(
                         weight_l1, nz_small_0, [0, W13_L1_LANE_COLUMNS // 2 + 0 * (W13_E4_LARGE_N_TILE // 2)],
                     )
-                pl.system.set_intra_block(pl.cast(W13_WEIGHT_READY + 0, pl.INT32), pipe=pl.PipeType.MTE3)
                 packet_small_1 = batch_small * W13_RAW_SLOTS + 1
                 raw_small_1: pl.Tile[[1, (W13_PACKET_K_TILE * W13_E4_SMALL_N_TILE // 2)], pl.UINT8, pl.MemRef("w13_raw", slots=W13_RAW_SLOTS)[1], pl.Mem.Vec] = (
                     pl.tile.create([1, (W13_PACKET_K_TILE * W13_E4_SMALL_N_TILE // 2)], pl.UINT8, target_memory=pl.Mem.Vec)
@@ -611,15 +609,13 @@ def _expert_w13_wide_vector(
                     pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
                                 fractal=512, compact=pl.CompactMode.row_plus_one),
                 ] = pl.tile.create([W13_PACKET_K_TILE, W13_E4_SMALL_N_TILE // 2], pl.BF16, target_memory=pl.Mem.Vec)
-                if packet_small_1 >= W13_NZ_SLOTS:
-                    pl.system.wait_intra_block(pl.cast(W13_WEIGHT_FREE + 1, pl.INT32), pipe=pl.PipeType.MTE3)
                 if lane == 0:
                     weight_l1 = pl.tile.assemble(weight_l1, nz_small_1, [0, 1 * (W13_E4_LARGE_N_TILE // 2)])
                 else:
                     weight_l1 = pl.tile.assemble(
                         weight_l1, nz_small_1, [0, W13_L1_LANE_COLUMNS // 2 + 1 * (W13_E4_LARGE_N_TILE // 2)],
                     )
-                pl.system.set_intra_block(pl.cast(W13_WEIGHT_READY + 1, pl.INT32), pipe=pl.PipeType.MTE3)
+                pl.system.set_intra_block(pl.cast(W13_WEIGHT_READY + 0, pl.INT32), pipe=pl.PipeType.MTE3)
                 packet_small_2 = batch_small * W13_RAW_SLOTS + 2
                 raw_small_2: pl.Tile[[1, (W13_PACKET_K_TILE * W13_E4_SMALL_N_TILE // 2)], pl.UINT8, pl.MemRef("w13_raw", slots=W13_RAW_SLOTS)[2], pl.Mem.Vec] = (
                     pl.tile.create([1, (W13_PACKET_K_TILE * W13_E4_SMALL_N_TILE // 2)], pl.UINT8, target_memory=pl.Mem.Vec)
@@ -642,15 +638,14 @@ def _expert_w13_wide_vector(
                     pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
                                 fractal=512, compact=pl.CompactMode.row_plus_one),
                 ] = pl.tile.create([W13_PACKET_K_TILE, W13_E4_SMALL_N_TILE // 2], pl.BF16, target_memory=pl.Mem.Vec)
-                if packet_small_2 >= W13_NZ_SLOTS:
-                    pl.system.wait_intra_block(pl.cast(W13_WEIGHT_FREE + 0, pl.INT32), pipe=pl.PipeType.MTE3)
+                if packet_small_2 >= 2 * W13_NZ_SLOTS:
+                    pl.system.wait_intra_block(pl.cast(W13_WEIGHT_FREE + 1, pl.INT32), pipe=pl.PipeType.MTE3)
                 if lane == 0:
-                    weight_l1 = pl.tile.assemble(weight_l1, nz_small_2, [0, 0 * (W13_E4_LARGE_N_TILE // 2)])
+                    weight_l1 = pl.tile.assemble(weight_l1, nz_small_2, [0, 2 * (W13_E4_LARGE_N_TILE // 2)])
                 else:
                     weight_l1 = pl.tile.assemble(
-                        weight_l1, nz_small_2, [0, W13_L1_LANE_COLUMNS // 2 + 0 * (W13_E4_LARGE_N_TILE // 2)],
+                        weight_l1, nz_small_2, [0, W13_L1_LANE_COLUMNS // 2 + 2 * (W13_E4_LARGE_N_TILE // 2)],
                     )
-                pl.system.set_intra_block(pl.cast(W13_WEIGHT_READY + 0, pl.INT32), pipe=pl.PipeType.MTE3)
                 packet_small_3 = batch_small * W13_RAW_SLOTS + 3
                 raw_small_3: pl.Tile[[1, (W13_PACKET_K_TILE * W13_E4_SMALL_N_TILE // 2)], pl.UINT8, pl.MemRef("w13_raw", slots=W13_RAW_SLOTS)[3], pl.Mem.Vec] = (
                     pl.tile.create([1, (W13_PACKET_K_TILE * W13_E4_SMALL_N_TILE // 2)], pl.UINT8, target_memory=pl.Mem.Vec)
@@ -673,13 +668,11 @@ def _expert_w13_wide_vector(
                     pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
                                 fractal=512, compact=pl.CompactMode.row_plus_one),
                 ] = pl.tile.create([W13_PACKET_K_TILE, W13_E4_SMALL_N_TILE // 2], pl.BF16, target_memory=pl.Mem.Vec)
-                if packet_small_3 >= W13_NZ_SLOTS:
-                    pl.system.wait_intra_block(pl.cast(W13_WEIGHT_FREE + 1, pl.INT32), pipe=pl.PipeType.MTE3)
                 if lane == 0:
-                    weight_l1 = pl.tile.assemble(weight_l1, nz_small_3, [0, 1 * (W13_E4_LARGE_N_TILE // 2)])
+                    weight_l1 = pl.tile.assemble(weight_l1, nz_small_3, [0, 3 * (W13_E4_LARGE_N_TILE // 2)])
                 else:
                     weight_l1 = pl.tile.assemble(
-                        weight_l1, nz_small_3, [0, W13_L1_LANE_COLUMNS // 2 + 1 * (W13_E4_LARGE_N_TILE // 2)],
+                        weight_l1, nz_small_3, [0, W13_L1_LANE_COLUMNS // 2 + 3 * (W13_E4_LARGE_N_TILE // 2)],
                     )
                 pl.system.set_intra_block(pl.cast(W13_WEIGHT_READY + 1, pl.INT32), pipe=pl.PipeType.MTE3)
             for stage in pl.unroll(W13_NZ_SLOTS):
