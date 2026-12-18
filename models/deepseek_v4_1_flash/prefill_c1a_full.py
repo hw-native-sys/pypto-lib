@@ -48,7 +48,7 @@ from rope_tables import precompute_rope_tables
 from flashmla import merge_prefill_indices, prefill_mla
 from rope_tables import rope_row_ids
 from utils import prefill_batch_layout, prefill_fixture_lengths, prefill_window_pages
-from utils import paged_slots, prefill_c1a_store_slots, prefill_head_tail_rows
+from utils import paged_slots, prefill_head_tail_rows
 
 
 # model config
@@ -1150,6 +1150,24 @@ def golden_c1a_prefill(tensors, *, mode="full"):
                 tensors["q_pool_block_ids"][rank].fill_(-1)
                 if active:
                     tensors["q_pool_block_ids"][rank, :indices.numel()] = result["pool_block_ids"][indices.long()]
+
+
+def prefill_c1a_store_slots(slots: torch.Tensor, cache_rows: int) -> torch.Tensor:
+    """Pack one rank's INT32 write slots for both main KV and Index K in full encoder order.
+
+    Mask inactive tokens with -1 before calling. Only the last active writer of each
+    physical cache row keeps its slot, even when the decoder replays only a suffix.
+    """
+    if slots.ndim != 1 or slots.dtype not in (torch.int32, torch.int64):
+        raise ValueError("C1A write slots must be an integer vector")
+    if not 0 < cache_rows <= 1 << 31:
+        raise ValueError("C1A physical rows must fit signed INT32 slots")
+    # Check bounds before narrowing. Skip the sort for sequential page tables.
+    writers = torch.where((slots >= 0) & (slots <= cache_rows - 1), slots, -1).to(torch.int32)
+    if (writers[1:] <= writers[:-1]).any():
+        ordered, indices = writers.sort(stable=True)
+        writers[indices[:-1][ordered[:-1] == ordered[1:]]] = -1
+    return writers
 
 
 def build_c1a_specs(args, entry, *, mode="full"):

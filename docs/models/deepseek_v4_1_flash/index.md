@@ -64,20 +64,6 @@ ranks in both phases, and the vocabulary projection can be sharded independently
 model to propose three tokens. The target model verifies the draft and applies
 rejection sampling.
 
-### C1A prefill cache writes
-
-Main KV and Index K share an INT32 slot vector in full encoder token order,
-including when the decoder replays only a suffix. The full model calls this
-input `c1a_compressed_slots`. Standalone C1A Full uses `compressed_write_slots`.
-`prepare_prefill_inputs` prepares the mapping once per batch.
-
-For custom inputs, mask inactive tokens with `-1` and pass each rank's vector
-and physical cache row count to
-[`prefill_c1a_store_slots`](../../../models/deepseek_v4_1_flash/utils.py).
-Only the last active writer for each slot keeps its index. Repack saved INT64
-vectors and recompile prefill artifacts that use the old signature. C2A and
-decode slot formats are unchanged.
-
 ### Static EPLB placement for decode
 
 Call [`plan_eplb_layer`](../../../models/deepseek_v4_1_flash/utils.py)
