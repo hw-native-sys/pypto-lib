@@ -619,9 +619,9 @@ __aicore__ inline void compute_pv(__gm__ int64_t* args, const TileTask& task) {
     set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(p_stage));
 }
 
-template <int Parts, bool Balanced, bool Compact = false, int CubeHeads = CUBE_HEADS>
+template <int Parts, bool Balanced, bool Compact = false, int CubeHeads = CUBE_HEADS, bool FullSplit = false>
 __aicore__ inline void attend_cube(__gm__ int64_t* args) {
-    const WorkPlan plan = work_plan<Parts, Balanced, Compact>(args);
+    const WorkPlan plan = work_plan<Parts, Balanced, Compact, FullSplit>(args);
     const int queries = plan.queries;
     const int tiles = plan.tiles;
     if (tiles == 0) return;
@@ -1243,7 +1243,7 @@ __aicore__ inline void load_sink(__gm__ int64_t* args) {
 
 template <int Parts, bool Balanced, bool Compact = false, bool FullSplit = false, bool SignalReady = true>
 __aicore__ inline void attend_vector(__gm__ int64_t* args) {
-    const WorkPlan plan = work_plan<Parts, Balanced, Compact>(args);
+    const WorkPlan plan = work_plan<Parts, Balanced, Compact, FullSplit>(args);
     const int tiles = plan.tiles;
     if (tiles == 0) return;
     set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_SOFTMAX_ID));
@@ -1642,7 +1642,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     } else if ((args[ARG_BALANCED] == 3 || args[ARG_BALANCED] == 4) && parts == 5 &&
         heads > 0 && heads <= SMALL_LIVE_HEADS) {
         // AIV0 owns every live head and keeps the existing UB pitches. Both lanes still stage KV.
-        attend_cube<5, true, false, SMALL_CUBE_HEADS>(args);
+        attend_cube<5, true, false, SMALL_CUBE_HEADS, true>(args);
+    } else if (args[ARG_BALANCED] == 3 || args[ARG_BALANCED] == 4) {
+        if (parts == 5) attend_cube<5, true, false, CUBE_HEADS, true>(args);
+        else attend_cube<0, true, false, CUBE_HEADS, true>(args);
     } else if (args[ARG_BALANCED]) {
         if (parts == 5) attend_cube<5, true>(args);
         else attend_cube<0, true>(args);
@@ -1687,7 +1690,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         const int block = get_block_idx(args);
         const int half = get_sub_block_id(args);
         const int head = half * VEC_HEADS;
-        if (block % parts == 0 && head < args[ARG_HEADS]) {
+        if (block < args[ARG_TOKENS] * parts && block % parts == 0 && head < args[ARG_HEADS]) {
             auto flags = ready_flags_split(args);
             for (int p = 1; p < parts; ++p) {
                 auto ready = flags + 2 * (block + p) + half;

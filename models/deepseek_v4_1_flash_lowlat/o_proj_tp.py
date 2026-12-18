@@ -576,14 +576,23 @@ def _fused_output_projection(
     partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     wa: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = wo_a[:, :]
     wb: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wo_b[:, :]
-    tokens = pl.tensor.dim(pre_mix, 0)
-    flat_mix = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
+    if fuse_hc:
+        tokens = pl.tensor.dim(pre_mix, 0)
+        hc_inv_rms, hc_part, hc_sc, hc_b = inv_rms, hc_partials, hc_scale, hc_base
+        out_pre, out_post = pre_mix, post_mix
+        out_res = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
+    else:
+        hc_inv_rms = pl.create_tensor([1, 1], dtype=pl.FP32)
+        hc_part, hc_sc, hc_b = hc_inv_rms, hc_inv_rms, hc_inv_rms
+        out_pre = pl.create_tensor([1, 1], dtype=pl.FP32)
+        out_post = pl.create_tensor([1, 1], dtype=pl.FP32)
+        out_res = pl.create_tensor([1, 1], dtype=pl.FP32)
     with pl.spmd(pl.system.available_cluster_count(), name_hint="output_projection", sync_start=True):
         _output_projection(
             attended, split_partials, attn_sink, wa, wo_a_scale, wb, wo_b_scale,
             cosine, sine, num_tokens, use_split, split_parts,
-            inv_rms, hc_partials, hc_scale, hc_base, payload, scales, quant, scales_b,
-            pre_mix, post_mix, flat_mix, partial, fuse_hc,
+            hc_inv_rms, hc_part, hc_sc, hc_b, payload, scales, quant, scales_b,
+            out_pre, out_post, out_res, partial, fuse_hc,
         )
     return partial
 
@@ -818,13 +827,22 @@ def _fused_output_projection_wire(
     quant = pl.create_tensor([T_PAD, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     wa: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = wo_a[:, :]
     wb: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wo_b[:, :]
-    tokens = pl.tensor.dim(pre_mix, 0)
-    flat_mix = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
+    if fuse_hc:
+        tokens = pl.tensor.dim(pre_mix, 0)
+        hc_inv_rms, hc_part, hc_sc, hc_b = inv_rms, hc_partials, hc_scale, hc_base
+        out_pre, out_post = pre_mix, post_mix
+        out_res = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
+    else:
+        hc_inv_rms = pl.create_tensor([1, 1], dtype=pl.FP32)
+        hc_part, hc_sc, hc_b = hc_inv_rms, hc_inv_rms, hc_inv_rms
+        out_pre = pl.create_tensor([1, 1], dtype=pl.FP32)
+        out_post = pl.create_tensor([1, 1], dtype=pl.FP32)
+        out_res = pl.create_tensor([1, 1], dtype=pl.FP32)
     with pl.spmd(pl.system.available_cluster_count(), name_hint="output_projection", sync_start=True) as wire_done:
         _output_projection_wire(
             attended, split_partials, attn_sink, wa, wo_a_scale, wb, wo_b_scale,
             cosine, sine, num_tokens, use_split, split_parts,
-            inv_rms, hc_partials, hc_scale, hc_base, pre_mix, post_mix, flat_mix,
+            hc_inv_rms, hc_part, hc_sc, hc_b, out_pre, out_post, out_res,
             payload, scales, quant, scales_b, partial, wire_row, fuse_hc, rows,
         )
     return wire_done
