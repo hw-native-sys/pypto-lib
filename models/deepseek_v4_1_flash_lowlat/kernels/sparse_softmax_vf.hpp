@@ -112,6 +112,68 @@ __tf__ __aicore__ inline void update(
     }
 }
 
+template <typename Weights, typename Scores, typename Indices, typename State>
+__tf__ __aicore__ inline void update_single_tile(
+    typename Weights::TileDType __out__ weights, typename State::TileDType __out__ maximum,
+    typename State::TileDType __out__ denominator,
+    typename Scores::TileDType __in__ scores, typename Indices::TileDType __in__ indices,
+    uint16_t active_heads) {
+    auto p = (__ubuf__ uint16_t*)__cce_get_tile_ptr(weights);
+    auto m = (__ubuf__ float*)__cce_get_tile_ptr(maximum);
+    auto l = (__ubuf__ float*)__cce_get_tile_ptr(denominator);
+    auto qk = (__ubuf__ float*)__cce_get_tile_ptr(scores);
+    auto ids = (__ubuf__ int32_t*)__cce_get_tile_ptr(indices);
+    constexpr int aligned_rows = (Weights::Rows + 15) / 16 * 16;
+    constexpr int store_rows = aligned_rows + (Weights::Compact == CompactMode::RowPlusOne ? 1 : 0);
+    __VEC_SCOPE__ {
+        MaskReg all = pset_b32(PAT_ALL);
+        MaskReg all16 = pset_b16(PAT_ALL);
+        uint32_t one_count = 1;
+        MaskReg one = CreatePredicate<float>(one_count);
+        RegTensor<int32_t> i0, i1;
+        RegTensor<uint32_t> first;
+        RegTensor<float> zero, invalid;
+        vdup(first, 0u, all, MODE_ZEROING);
+        vdup(zero, 0.0f, all, MODE_ZEROING);
+        vdup(invalid, -1e30f, all, MODE_ZEROING);
+        vlds(i0, ids, 0, NORM);
+        vlds(i1, ids, 64, NORM);
+        MaskReg valid0, valid1;
+        vcmps_ge(valid0, i0, 0, all);
+        vcmps_ge(valid1, i1, 0, all);
+        for (uint16_t row = 0; row < active_heads; ++row) {
+            RegTensor<float> x0, x1, mx, sum0, sum1;
+            vlds(x0, qk, row * 128, NORM);
+            vlds(x1, qk, row * 128 + 64, NORM);
+            vmuls(x0, x0, 0.0441941731f, all, MODE_ZEROING);
+            vmuls(x1, x1, 0.0441941731f, all, MODE_ZEROING);
+            vsel(x0, x0, invalid, valid0);
+            vsel(x1, x1, invalid, valid1);
+            vmax(mx, x0, x1, all, MODE_ZEROING);
+            vcmax(mx, mx, all, MODE_ZEROING);
+            vselr((RegTensor<uint32_t>&)mx, (RegTensor<uint32_t>&)mx, first);
+            vmax(mx, mx, invalid, all, MODE_ZEROING);
+            vsts(mx, m, row, ONEPT_B32, one);
+            vsub(x0, x0, mx, all, MODE_ZEROING);
+            vsub(x1, x1, mx, all, MODE_ZEROING);
+            vexp(x0, x0, all, MODE_ZEROING);
+            vexp(x1, x1, all, MODE_ZEROING);
+            vsel(x0, x0, zero, valid0);
+            vsel(x1, x1, zero, valid1);
+            vcadd(sum0, x0, all, MODE_ZEROING);
+            vcadd(sum1, x1, all, MODE_ZEROING);
+            vadd(sum0, sum0, sum1, one, MODE_ZEROING);
+            vsts(sum0, l, row, ONEPT_B32, one);
+            RegTensor<bfloat16_t> b0, b1, packed, unused;
+            vcvt(b0, x0, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(b1, x1, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vdintlv(packed, unused, b0, b1);
+            auto target = p + row * 16;
+            vsstb((RegTensor<uint16_t>&)packed, target, (uint32_t)(store_rows << 16), all16, POST_UPDATE);
+        }
+    }
+}
+
 template <typename Values, typename State>
 __tf__ __aicore__ inline void accumulate(
     typename Values::TileDType __out__ result, typename Values::TileDType __in__ previous,

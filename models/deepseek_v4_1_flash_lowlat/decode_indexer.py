@@ -392,6 +392,16 @@ def _plan_index_runs(
     return run_count
 
 
+@pl.jit.extern(core_type="aiv", source=Path(__file__).parent / "kernels" / "index_pool_early_prepare.cpp",
+               include_dirs=(pto_isa_include_dir(),))
+def _idx_plan_pool_prepared(
+    table: pl.Tensor, request_ids: pl.Tensor, lengths: pl.Tensor, pool_ids: pl.Tensor,
+    pool_counts: pl.Tensor, runs: pl.InOut[pl.Tensor], flags: pl.Out[pl.Tensor],
+    cache_pages: pl.Scalar[pl.INDEX], stride: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX],
+):
+    ...
+
+
 @pl.jit.inline(auto_scope=False)
 def plan_reindex_pool(
     index_cache: pl.Tensor,
@@ -409,55 +419,73 @@ def plan_reindex_pool(
     request_count = pl.tensor.dim(block_table, 0)
     cache_pages = pl.tensor.dim(index_cache, 0)
     flags = pl.create_tensor([32, 32], dtype=pl.INT32)
-    with pl.spmd(32, name_hint="idx_plan_pool"):
-        worker = pl.tile.get_block_idx()
-        dense = pl.cast(1, pl.INT32)
-        mismatch = pl.tile.full([1, 64], dtype=pl.FP32, value=0.0)
-        for token in pl.range(worker, num_tokens, 32):
-            if dense == 1:
-                count = pl.max(0, pl.min(pl.read(pool_block_counts, [token]), capacity))
-                visible = pl.max(0, pl.read(lengths, [token]))
-                request = pl.read(request_ids, [token])
-                complete = count == (visible + 7) // 8 and visible <= width and visible <= table_width * 128
-                if not complete or request < 0 or request >= request_count:
-                    dense = pl.cast(0, pl.INT32)
-                else:
-                    for start in pl.range(0, count, 1024):
-                        active = pl.min(1024, count - start)
-                        raw = pl.load(pool_block_ids, [token, start], [1, 1024], valid_shape=[1, active])
-                        ids = pl.tile.fillpad(raw, pad_value=pl.PadValue.zero)
-                        lanes = pl.tile.arange(0, [1, 1024], dtype=pl.INT32)
-                        expected = pl.add(lanes, pl.cast(start, pl.INT32))
-                        error = pl.abs(pl.cast(pl.sub(ids, expected), pl.FP32))
-                        valid = pl.tile.cmps(lanes, pl.cast(active, pl.INT32), cmp_type=2)
-                        error = pl.tile.select(valid, error, 0.0)
-                        mismatch = pl.add(mismatch, pl.col_sum(pl.reshape(error, [16, 64])))
-                    page_count = (visible + 127) // 128
-                    for start in pl.range(0, page_count, 128):
-                        active = pl.min(128, page_count - start)
-                        raw_pages = pl.load(block_table, [request, start], [1, 128], valid_shape=[1, active])
-                        pages = pl.tile.fillpad(raw_pages, pad_value=pl.PadValue.zero)
-                        bad = pl.tile.cmps(pages, pl.cast(cache_pages, pl.INT32), cmp_type=5)
-                        page_errors = pl.tile.select(bad, pl.tile.full([1, 128], dtype=pl.FP32, value=1.0), 0.0)
-                        mismatch = pl.add(mismatch, pl.col_sum(pl.reshape(page_errors, [2, 64])))
-        sums = pl.col_sum(pl.reshape(mismatch, [8, 8]))
-        for lane in pl.unroll(8):
-            if pl.tile.read(sums, [0, lane]) != 0.0:
-                dense = pl.cast(0, pl.INT32)
-        pl.write(flags, [worker, 0], dense)
     tokens = pl.tensor.dim(pool_block_ids, 0)
     stride = tokens + 1
     dense_width = pl.min(width, table_width * 128)
     # Rows 0-3 describe dense runs. Row 4 selects the path for every MIX core.
-    runs = pl.create_tensor([5, stride], dtype=pl.INT32)
+    available = pl.system.available_cluster_count()
+    prepared = (capacity > 0 and capacity <= 2048 and table_width > 0 and table_width <= 16384
+                and request_count > 0 and num_tokens > 0 and num_tokens <= available)
+    extra = pl.cast(0, pl.INDEX)
+    if prepared:
+        extra = pl.cast((num_tokens * 5120 + stride - 1) // stride, pl.INDEX)
+    runs = pl.create_tensor([5 + extra, stride], dtype=pl.INT32)
+    flag_count = pl.cast(32, pl.INT32)
+    if prepared:
+        flag_count = num_tokens
+        with pl.spmd(num_tokens, name_hint="idx_plan_pool_prepared", allow_early_resolve=True):
+            _idx_plan_pool_prepared(block_table, request_ids, lengths, pool_block_ids, pool_block_counts,
+                                    runs, flags, cache_pages, stride, width)
+    else:
+        with pl.spmd(32, name_hint="idx_plan_pool"):
+            worker = pl.tile.get_block_idx()
+            dense = pl.cast(1, pl.INT32)
+            mismatch = pl.tile.full([1, 64], dtype=pl.FP32, value=0.0)
+            for token in pl.range(worker, num_tokens, 32):
+                if dense == 1:
+                    count = pl.max(0, pl.min(pl.read(pool_block_counts, [token]), capacity))
+                    visible = pl.max(0, pl.read(lengths, [token]))
+                    request = pl.read(request_ids, [token])
+                    complete = count == (visible + 7) // 8 and visible <= width and visible <= table_width * 128
+                    if not complete or request < 0 or request >= request_count:
+                        dense = pl.cast(0, pl.INT32)
+                    else:
+                        for start in pl.range(0, count, 1024):
+                            active = pl.min(1024, count - start)
+                            raw = pl.load(pool_block_ids, [token, start], [1, 1024], valid_shape=[1, active])
+                            ids = pl.tile.fillpad(raw, pad_value=pl.PadValue.zero)
+                            lanes = pl.tile.arange(0, [1, 1024], dtype=pl.INT32)
+                            expected = pl.add(lanes, pl.cast(start, pl.INT32))
+                            error = pl.abs(pl.cast(pl.sub(ids, expected), pl.FP32))
+                            valid = pl.tile.cmps(lanes, pl.cast(active, pl.INT32), cmp_type=2)
+                            error = pl.tile.select(valid, error, 0.0)
+                            mismatch = pl.add(mismatch, pl.col_sum(pl.reshape(error, [16, 64])))
+                        page_count = (visible + 127) // 128
+                        for start in pl.range(0, page_count, 128):
+                            active = pl.min(128, page_count - start)
+                            raw_pages = pl.load(block_table, [request, start], [1, 128], valid_shape=[1, active])
+                            pages = pl.tile.fillpad(raw_pages, pad_value=pl.PadValue.zero)
+                            bad = pl.tile.cmps(pages, pl.cast(cache_pages, pl.INT32), cmp_type=5)
+                            page_errors = pl.tile.select(bad, pl.tile.full([1, 128], dtype=pl.FP32, value=1.0), 0.0)
+                            mismatch = pl.add(mismatch, pl.col_sum(pl.reshape(page_errors, [2, 64])))
+            sums = pl.col_sum(pl.reshape(mismatch, [8, 8]))
+            for lane in pl.unroll(8):
+                if pl.tile.read(sums, [0, lane]) != 0.0:
+                    dense = pl.cast(0, pl.INT32)
+            pl.write(flags, [worker, 0], dense)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="idx_plan_reindex"):
         dense = pl.read(flags, [0, 0])
         if dense != 0:
-            for worker in pl.range(1, 32):
+            for worker in pl.range(1, flag_count):
                 dense = dense * pl.read(flags, [worker, 0])
-        pl.write(runs, [4, 0], dense)
         if dense != 0:
+            pl.write(runs, [4, 0], dense)
             _plan_index_runs(request_ids, lengths, runs, num_tokens, dense_width, "score", "dense")
+        else:
+            mode = pl.cast(0, pl.INT32)
+            if prepared:
+                mode = pl.cast(-1, pl.INT32)
+            pl.write(runs, [4, 0], mode)
     return runs, dense_width
 
 

@@ -1082,7 +1082,7 @@ namespace {
 
         // Each worker owns two 34 KiB gather slots and 12 KiB of sanitized pool metadata.
         // AIV0 gathers the first 256 tokens; AIV1 gathers the second half and reduces scores.
-        __aicore__ inline void run_pool(__gm__ int64_t* args) {
+        __aicore__ inline void run_pool(__gm__ int64_t* args, bool prepared) {
             int worker = get_block_idx(args), workers = get_block_num(args);
             int capacity = reinterpret_cast<__gm__ Tensor*>(args[9])->shapes[1];
             int tokens = args[18], table_width = args[17];
@@ -1116,7 +1116,8 @@ namespace {
                 }
                 last_panel = minimum(last_panel, (count + 63) / 64);
                 int panels = last_panel > first_panel ? last_panel - first_panel : 0;
-                auto metadata = data<int32_t>(args, 14) + worker * 20480 + 17408;
+                auto metadata = prepared ? data<int32_t>(args, 8) + 5 * args[16] + token * 5120
+                                         : data<int32_t>(args, 14) + worker * 20480 + 17408;
                 bool gathered_slot0 = false, gathered_slot1 = false;
 #if defined(__DAV_CUBE__)
                 Tile<TileType::Mat, F4, 32, 128, BLayout::ColMajor, 32, 128, SLayout::RowMajor> query;
@@ -1140,67 +1141,95 @@ namespace {
                 TEXTRACT(left_scale, query_scale, 0, 0);
 #else
                 prepare_weights(args, token, 1);
-                if (get_subblockid() == 0) {
-                    Tile<TileType::Vec, int32_t, 1, 16384, BLayout::RowMajor, 1, DYNAMIC> pages(table_width);
-                    TASSIGN(pages, 73728);
-                    load_value(pages, (GM<int32_t, 1, DYNAMIC, 1, DYNAMIC>(
-                                          data<int32_t>(args, 5) + request * table_width,
-                                          TileShape2D<int32_t, 1, DYNAMIC>(1, table_width),
-                                          BaseShape2D<int32_t, 1, DYNAMIC>(1, table_width))));
+                if (prepared) {
+                    const bool lane0 = get_subblockid() == 0;
+                    Vec<int32_t, 1, 1024> direct;
+                    Vec<uint32_t, 1, 2048> physical;
+                    TASSIGN(direct, lane0 ? 40960 : 212992);
+                    TASSIGN(physical, lane0 ? 49152 : 82944);
+                    load_value(direct, (GM<int32_t, 1, 1024, 1, 1024>(metadata + 2048)));
+                    load_value(physical, (GM<uint32_t, 1, 2048, 1, 2048>(
+                                              reinterpret_cast<__gm__ uint32_t*>(metadata + 3072))));
+                    if (!lane0) {
+                        Vec<int32_t, 1, 2048> ids;
+                        Tile<TileType::Vec, int32_t, 1, 16384, BLayout::RowMajor, 1, DYNAMIC> pages(table_width);
+                        TASSIGN(ids, 134656);
+                        TASSIGN(pages, 143360);
+                        load_value(ids, (GM<int32_t, 1, 2048, 1, 2048>(metadata)));
+                        load_value(pages, (GM<int32_t, 1, DYNAMIC, 1, DYNAMIC>(
+                            data<int32_t>(args, 5) + request * table_width,
+                            TileShape2D<int32_t, 1, DYNAMIC>(1, table_width),
+                            BaseShape2D<int32_t, 1, DYNAMIC>(1, table_width))));
+                    }
                     set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
                     wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-                    Tile<TileType::Vec, int32_t, 1, 2048, BLayout::RowMajor, 1, DYNAMIC> ids(capacity);
-                    TASSIGN(ids, 32768);
-                    Vec<int32_t, 1, 2048> padded_ids;
-                    TASSIGN(padded_ids, 32768);
-                    TEXPANDS(padded_ids, int32_t(-1));
-                    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-                    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-                    load_value(ids, (GM<int32_t, 1, DYNAMIC, 1, DYNAMIC>(
-                                        data<int32_t>(args, 9) + token * capacity,
-                                        TileShape2D<int32_t, 1, DYNAMIC>(1, capacity),
-                                        BaseShape2D<int32_t, 1, DYNAMIC>(1, capacity))));
                     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
                     wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                    prepare_pool_metadata(ids.data(), pages.data(), ub<int32_t>(40960), padded_capacity,
-                                          count, visible, table_width,
-                                          reinterpret_cast<__gm__ Tensor*>(args[3])->shapes[0]);
-                    pool_physical_rows(ids.data(), pages.data(), ub<uint32_t>(49152), padded_capacity);
-                    Vec<int32_t, 1, 1024> direct;
-                    TASSIGN(direct, 40960);
-                    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                    store_value((GM<int32_t, 1, 2048, 1, 2048>(metadata)), padded_ids);
-                    store_value((GM<int32_t, 1, 1024, 1, 1024>(metadata + 2048)), direct);
-                    set_intra_block(PIPE_MTE3, 7);
-                    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-                    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
                 } else {
-                    wait_intra_block(PIPE_MTE2, 7);
-                    Tile<TileType::Vec, int32_t, 1, 2048, BLayout::RowMajor, 1, DYNAMIC> ids(padded_capacity);
-                    TASSIGN(ids, 134656);
-                    load_value(ids, (GM<int32_t, 1, DYNAMIC, 1, DYNAMIC>(
-                                        metadata, TileShape2D<int32_t, 1, DYNAMIC>(1, padded_capacity),
-                                        BaseShape2D<int32_t, 1, DYNAMIC>(1, padded_capacity))));
-                    Tile<TileType::Vec, int32_t, 1, 16384, BLayout::RowMajor, 1, DYNAMIC> pages(table_width);
-                    Vec<int32_t, 1, 1024> direct;
-                    TASSIGN(pages, 143360);
-                    TASSIGN(direct, 212992);
-                    load_value(pages, (GM<int32_t, 1, DYNAMIC, 1, DYNAMIC>(
-                                          data<int32_t>(args, 5) + request * table_width,
-                                          TileShape2D<int32_t, 1, DYNAMIC>(1, table_width),
-                                          BaseShape2D<int32_t, 1, DYNAMIC>(1, table_width))));
-                    load_value(direct, (GM<int32_t, 1, 1024, 1, 1024>(metadata + 2048)));
-                    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                    pool_physical_rows(ids.data(), pages.data(), ub<uint32_t>(82944), padded_capacity);
-                    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
-                    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+                    if (get_subblockid() == 0) {
+                        Tile<TileType::Vec, int32_t, 1, 16384, BLayout::RowMajor, 1, DYNAMIC> pages(table_width);
+                        TASSIGN(pages, 73728);
+                        load_value(pages, (GM<int32_t, 1, DYNAMIC, 1, DYNAMIC>(
+                                              data<int32_t>(args, 5) + request * table_width,
+                                              TileShape2D<int32_t, 1, DYNAMIC>(1, table_width),
+                                              BaseShape2D<int32_t, 1, DYNAMIC>(1, table_width))));
+                        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+                        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+                        Tile<TileType::Vec, int32_t, 1, 2048, BLayout::RowMajor, 1, DYNAMIC> ids(capacity);
+                        TASSIGN(ids, 32768);
+                        Vec<int32_t, 1, 2048> padded_ids;
+                        TASSIGN(padded_ids, 32768);
+                        TEXPANDS(padded_ids, int32_t(-1));
+                        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+                        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+                        load_value(ids, (GM<int32_t, 1, DYNAMIC, 1, DYNAMIC>(
+                                            data<int32_t>(args, 9) + token * capacity,
+                                            TileShape2D<int32_t, 1, DYNAMIC>(1, capacity),
+                                            BaseShape2D<int32_t, 1, DYNAMIC>(1, capacity))));
+                        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                        prepare_pool_metadata(ids.data(), pages.data(), ub<int32_t>(40960), padded_capacity,
+                                              count, visible, table_width,
+                                              reinterpret_cast<__gm__ Tensor*>(args[3])->shapes[0]);
+                        pool_physical_rows(ids.data(), pages.data(), ub<uint32_t>(49152), padded_capacity);
+                        Vec<int32_t, 1, 1024> direct;
+                        TASSIGN(direct, 40960);
+                        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                        store_value((GM<int32_t, 1, 2048, 1, 2048>(metadata)), padded_ids);
+                        store_value((GM<int32_t, 1, 1024, 1, 1024>(metadata + 2048)), direct);
+                        set_intra_block(PIPE_MTE3, 7);
+                        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+                    } else {
+                        wait_intra_block(PIPE_MTE2, 7);
+                        Tile<TileType::Vec, int32_t, 1, 2048, BLayout::RowMajor, 1, DYNAMIC> ids(padded_capacity);
+                        TASSIGN(ids, 134656);
+                        load_value(ids, (GM<int32_t, 1, DYNAMIC, 1, DYNAMIC>(
+                                            metadata, TileShape2D<int32_t, 1, DYNAMIC>(1, padded_capacity),
+                                            BaseShape2D<int32_t, 1, DYNAMIC>(1, padded_capacity))));
+                        Tile<TileType::Vec, int32_t, 1, 16384, BLayout::RowMajor, 1, DYNAMIC> pages(table_width);
+                        Vec<int32_t, 1, 1024> direct;
+                        TASSIGN(pages, 143360);
+                        TASSIGN(direct, 212992);
+                        load_value(pages, (GM<int32_t, 1, DYNAMIC, 1, DYNAMIC>(
+                                              data<int32_t>(args, 5) + request * table_width,
+                                              TileShape2D<int32_t, 1, DYNAMIC>(1, table_width),
+                                              BaseShape2D<int32_t, 1, DYNAMIC>(1, table_width))));
+                        load_value(direct, (GM<int32_t, 1, 1024, 1, 1024>(metadata + 2048)));
+                        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                        pool_physical_rows(ids.data(), pages.data(), ub<uint32_t>(82944), padded_capacity);
+                        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+                        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+                    }
                 }
 #endif
 #if defined(__DAV_CUBE__)
-                wait_intra_block(PIPE_S, 7);
-                set_intra_block(PIPE_S, 23);
+                if (!prepared) {
+                    wait_intra_block(PIPE_S, 7);
+                    set_intra_block(PIPE_S, 23);
+                }
 #endif
                 for (int local_panel = 0; local_panel < panels; ++local_panel) {
                     int panel = first_panel + local_panel;
@@ -1240,8 +1269,8 @@ namespace {
                                          : reinterpret_cast<__gm__ S*>(ring + 32768);
                         GM<F4, 128, 512, 128, 512, Layout::DN> kg(kp);
                         GM<S, 4, 512, 4, 512, Layout::MX_B_DN> sg(sp);
-                        TLOAD(key, kg);
-                        TLOAD(key_scale, sg);
+                        TLOAD<TLoadL2Hint::NotAllocKeep>(key, kg);
+                        TLOAD<TLoadL2Hint::NotAllocKeep>(key_scale, sg);
                     } else {
                         for (int piece = 0; piece < 4; ++piece) {
                             using KeyPart =
@@ -1257,8 +1286,8 @@ namespace {
                                              : reinterpret_cast<__gm__ S*>(ring + 32768 + piece * 512);
                             GM<F4, 128, 128, 128, 128, Layout::DN> kg(kp);
                             GM<S, 4, 128, 4, 128, Layout::MX_B_DN> sg(sp);
-                            TLOAD(part, kg);
-                            TLOAD(part_scale, sg);
+                            TLOAD<TLoadL2Hint::NotAllocKeep>(part, kg);
+                            TLOAD<TLoadL2Hint::NotAllocKeep>(part_scale, sg);
                         }
                     }
                     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
@@ -1746,6 +1775,104 @@ namespace {
     // namespace fused
 }
 // namespace
+#if defined(DSPARK_INDEX_POOL_EARLY_PREPARE)
+namespace {
+__tf__ __aicore__ void check_identity_prefix(__ubuf__ int32_t* ids, __ubuf__ uint32_t* mismatch, int count) {
+    __VEC_SCOPE__ {
+        vector_u32 actual, expected, difference, accumulated;
+        const auto all = pset_b32(PAT_ALL);
+        const auto scalar = pset_b32(PAT_VL1);
+        vbr(accumulated, uint32_t(0));
+        uint32_t remaining = count;
+        for (uint16_t chunk = 0; chunk < (count + 63) / 64; ++chunk) {
+            const auto live = CreatePredicate<uint32_t>(remaining);
+            vlds(actual, (__ubuf__ uint32_t*)ids, chunk * 64, NORM);
+            vci((vector_s32&)expected, int32_t(chunk * 64), INC_ORDER);
+            vxor(difference, actual, expected, live, MODE_ZEROING);
+            vor(accumulated, accumulated, difference, all, MODE_ZEROING);
+        }
+        vcmax(difference, accumulated, all, MODE_ZEROING);
+        vsts(difference, mismatch, 0, NORM_B32, scalar);
+    }
+}
+}
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+#if defined(__DAV_VEC__)
+    set_atomic_none();
+    set_mask_norm();
+    set_vector_mask(-1, -1);
+    const int cache_pages = args[7];
+    const int stride = args[8];
+    const int width = args[9];
+    auto* runs = data<int32_t>(args, 5);
+
+    const int token = get_block_idx(args);
+    const auto* pool = reinterpret_cast<__gm__ Tensor*>(args[3]);
+    const auto* table = reinterpret_cast<__gm__ Tensor*>(args[0]);
+    const int capacity = pool->shapes[1];
+    const int padded = (capacity + 63) / 64 * 64;
+    const int pages_per_request = table->shapes[1];
+    int request = read(data<int32_t>(args, 1) + token);
+    int count = minimum(capacity, read(data<int32_t>(args, 4) + token));
+    const bool request_ok = request >= 0 && request < table->shapes[0];
+    if (!request_ok) { request = 0; count = 0; }
+    if (count < 0) count = 0;
+    int visible = read(data<int32_t>(args, 2) + token);
+    if (visible < 0) visible = 0;
+
+    using Pages = Tile<TileType::Vec, int32_t, 1, 16384, BLayout::RowMajor, 1, DYNAMIC>;
+    using LiveIds = Tile<TileType::Vec, int32_t, 1, 2048, BLayout::RowMajor, 1, DYNAMIC>;
+    Pages pages(pages_per_request);
+    LiveIds live_ids(capacity);
+    Vec<int32_t, 1, 2048> ids;
+    Vec<int32_t, 1, 1024> direct;
+    Vec<uint32_t, 1, 2048> physical;
+    TASSIGN(ids, 0);
+    TASSIGN(live_ids, 0);
+    TASSIGN(direct, 8192);
+    TASSIGN(physical, 12288);
+    TASSIGN(pages, 20480);
+    Vec<int32_t, 1, 8> flag;
+    constexpr int FlagUb = 86016;
+    TASSIGN(flag, FlagUb);
+    TEXPANDS(ids, int32_t(-1));
+    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+    using Dynamic = GM<int32_t, 1, DYNAMIC, 1, DYNAMIC>;
+    fused::load_value(live_ids, Dynamic(data<int32_t>(args, 3) + token * capacity,
+        TileShape2D<int32_t, 1, DYNAMIC>(1, capacity), BaseShape2D<int32_t, 1, DYNAMIC>(1, capacity)));
+    fused::load_value(pages, Dynamic(data<int32_t>(args, 0) + request * pages_per_request,
+        TileShape2D<int32_t, 1, DYNAMIC>(1, pages_per_request),
+        BaseShape2D<int32_t, 1, DYNAMIC>(1, pages_per_request)));
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    fused::prepare_pool_metadata(ids.data(), pages.data(), fused::ub<int32_t>(8192), padded, count, visible,
+                                 pages_per_request, cache_pages);
+    pipe_barrier(PIPE_ALL);
+    fused::pool_physical_rows(ids.data(), pages.data(), fused::ub<uint32_t>(12288), padded);
+    check_identity_prefix(ids.data(), fused::ub<uint32_t>(FlagUb), count);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    const bool dense = request_ok && visible <= width && visible <= pages_per_request * 128
+                       && count == (visible + 7) / 8 && flag.GetValue(0) == 0;
+    flag.SetValue(0, dense ? 1 : 0);
+    for (int i = 1; i < 8; ++i) flag.SetValue(i, 0);
+    set_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
+    wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID1);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    auto* row = runs + 5 * stride + token * 5120;
+    fused::store_value((GM<int32_t, 1, 2048, 1, 2048>(row)), ids);
+    fused::store_value((GM<int32_t, 1, 1024, 1, 1024>(row + 2048)), direct);
+    fused::store_value((GM<uint32_t, 1, 2048, 1, 2048>(reinterpret_cast<__gm__ uint32_t*>(row + 3072))), physical);
+    fused::store_value((GM<int32_t, 1, 8, 1, 8>(data<int32_t>(args, 6) + token * 32)), flag);
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+#endif
+}
+
+#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
 #if defined(__DAV_VEC__)
@@ -1756,8 +1883,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
     int gathered_rows = args[19];
     // Reindex publishes the batch-wide mode after the four dense run rows.
-    if (gathered_rows < 0 && read(data<int32_t>(args, 8) + 4 * args[16]) == 0) {
-        fused::run_pool(args);
+    const int mode = gathered_rows < 0 ? read(data<int32_t>(args, 8) + 4 * args[16]) : 1;
+    if (mode <= 0) {
+        fused::run_pool(args, mode < 0);
         SYNCALL<SyncCoreType::AIVOnly>();
 #if defined(__DAV_VEC__)
         fused::merge_pool(args);
@@ -1775,3 +1903,5 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     fused::merge(args, gathered_rows);
 #endif
 }
+
+#endif

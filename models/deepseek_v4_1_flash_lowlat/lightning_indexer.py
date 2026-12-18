@@ -162,7 +162,7 @@ def _project_index_query_tiles(
             block = wave * block_num + worker
             if block < INDEX_H // INDEX_Q_HEADS_TILE:
                 full_b = pl.tile.load(nz_weight, [0, block * INDEX_Q_N_TILE], [Q_LORA, INDEX_Q_N_TILE], target_memory=pl.MemorySpace.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                full_sb = pl.tile.load(b_scale, [0, block * INDEX_Q_N_TILE], [scale_width, INDEX_Q_N_TILE], target_memory=pl.MemorySpace.Mat)
+                full_sb = pl.tile.load(b_scale, [0, block * INDEX_Q_N_TILE], [scale_width, INDEX_Q_N_TILE], target_memory=pl.MemorySpace.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 for begin in pl.range(0, num_tokens, row_tile):
                     full_a = pl.tile.load(payload, [begin, 0], [row_tile, Q_LORA], target_memory=pl.MemorySpace.Mat)
                     # Each M-aligned row tile is contiguous in the packed activation scale stream.

@@ -52,11 +52,11 @@ from .decode_indexer import (
     score_reindex_pool,
     select_qli,
 )
-from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear, hc_sinkhorn
+from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear, hc_linear_pinned, hc_sinkhorn
 from .lightning_indexer import prepare_score_metadata
-from .o_proj_tp import o_proj_hc_post, o_proj_hc_post_partials
-from .qkv_proj_rope import attention_norm_quant, qkv_proj_rope
-from .sparse_attention import gather_sparse_attention, gather_sparse_attention_partials
+from .o_proj_tp import attend_o_proj_hc_post_fused, o_proj_hc_post
+from .qkv_proj_rope import attention_norm_quant, qkv_proj_rope, qkv_proj_rope_l1
+from .sparse_attention import gather_sparse_attention
 
 # model config
 D = M.hidden_size
@@ -114,7 +114,6 @@ def decode_swa(
 ):
     """Run one SWA attention sublayer and emit the staggered mix for the next sublayer."""
     tokens = pl.tensor.dim(x_hc, 0)
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, incoming_pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, False,
@@ -122,20 +121,19 @@ def decode_swa(
 
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     qkv_proj_rope(
         proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale, wkv, wkv_scale,
-        rope_cos, rope_sin,
-        qr, q,
-        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
+        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+        wkv, wkv_scale, kv_norm_weight,
+        rope_cos, rope_sin, window_slots, window_cache,
+        qr, q, num_tokens,
     )
     attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     gather_sparse_attention(
         q, window_indices, window_cache, window_indices, window_cache,
         attn_sink, attn_out, num_tokens, compressed_keys=0,
     )
+    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
@@ -204,23 +202,23 @@ def decode_c2a_full(
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
     collapsed: pl.Tensor, sq_partials: pl.Tensor, use_collapsed: pl.Scalar[pl.BOOL],
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
+    use_l1_prime: pl.Scalar[pl.BOOL] = None,
+    prime_qakv_tid: pl.Scalar[pl.TASK_ID] = None,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, True,
     )
+    partials = hc_linear_pinned(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE, 28)
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    qb_payload, qb_scales = qkv_proj_rope(
+    qb_payload, qb_scales = qkv_proj_rope_l1(
         proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale, wkv, wkv_scale,
-        rope_cos, rope_sin,
-        qr, query,
-        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
+        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+        wkv, wkv_scale, kv_norm_weight,
+        rope_cos, rope_sin, window_slots, window_cache,
+        qr, query, num_tokens, use_l1_prime, prime_qakv_tid,
     )
     metadata = prepare_score_metadata(token_to_req_indices, compressed_lens, num_tokens)
 
@@ -244,20 +242,16 @@ def decode_c2a_full(
         compressed_lens, metadata, topk_indices, num_tokens,
     )
 
-    attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    use_split, split_partials = gather_sparse_attention_partials(
-        query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
-    )
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post_partials(
-        attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+    attend_o_proj_hc_post_fused(
+        query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink,
+        wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
         mesh_window, mesh_signal, rank, epoch, T,
         next_pre_mix, moe_collapsed, moe_sq, active_only=True,
-        split_partials=split_partials, attn_sink=attn_sink, use_split=use_split, split_parts=5,
+        inv_rms=inv_rms, hc_partials=partials, hc_scale=hc_attn_scale, hc_base=hc_attn_base,
+        tokens=tokens, compressed_keys=INDEX_TOPK,
     )
     return output, next_pre_mix
 
@@ -298,41 +292,37 @@ def decode_c2a_reuse(
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
     collapsed: pl.Tensor, sq_partials: pl.Tensor, use_collapsed: pl.Scalar[pl.BOOL],
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
+    use_l1_prime: pl.Scalar[pl.BOOL] = None,
+    prime_qakv_tid: pl.Scalar[pl.TASK_ID] = None,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, False,
     )
+    partials = hc_linear_pinned(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE, 28)
 
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    qkv_proj_rope(
+    qkv_proj_rope_l1(
         proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale, wkv, wkv_scale,
-        rope_cos, rope_sin,
-        qr, query,
-        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=True,
+        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+        wkv, wkv_scale, kv_norm_weight,
+        rope_cos, rope_sin, window_slots, window_cache,
+        qr, query, num_tokens, use_l1_prime, prime_qakv_tid,
     )
 
 
-    attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    use_split, split_partials = gather_sparse_attention_partials(
-        query, window_indices, window_cache, compressed_indices, compressed_cache,
-        attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
-    )
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post_partials(
-        attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+    attend_o_proj_hc_post_fused(
+        query, window_indices, window_cache, compressed_indices, compressed_cache, attn_sink,
+        wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
         mesh_window, mesh_signal, rank, epoch, T,
         next_pre_mix, moe_collapsed, moe_sq, active_only=True,
-        split_partials=split_partials, attn_sink=attn_sink, use_split=use_split, split_parts=5,
+        inv_rms=inv_rms, hc_partials=partials, hc_scale=hc_attn_scale, hc_base=hc_attn_base,
+        tokens=tokens, compressed_keys=INDEX_TOPK,
     )
     return output, next_pre_mix
 
@@ -390,23 +380,23 @@ def decode_c1a_full(
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
     collapsed: pl.Tensor, sq_partials: pl.Tensor, use_collapsed: pl.Scalar[pl.BOOL],
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
+    use_l1_prime: pl.Scalar[pl.BOOL] = None,
+    prime_qakv_tid: pl.Scalar[pl.TASK_ID] = None,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, True,
     )
+    partials = hc_linear_pinned(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE, 28)
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    qb_payload, qb_scales = qkv_proj_rope(
+    qb_payload, qb_scales = qkv_proj_rope_l1(
         proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale, wkv, wkv_scale,
-        rope_cos, rope_sin,
-        qr, query,
-        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
+        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+        wkv, wkv_scale, kv_norm_weight,
+        rope_cos, rope_sin, window_slots, window_cache,
+        qr, query, num_tokens, use_l1_prime, prime_qakv_tid,
     )
     metadata = prepare_score_metadata(request_ids, compressed_lens, num_tokens)
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
@@ -439,20 +429,16 @@ def decode_c1a_full(
         topk_indices, pool_block_ids, pool_block_counts,
         num_tokens, True, False,
     )
-    attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    use_split, split_partials = gather_sparse_attention_partials(
-        query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
-    )
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post_partials(
-        attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+    attend_o_proj_hc_post_fused(
+        query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink,
+        wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
         mesh_window, mesh_signal, rank, epoch, T,
         next_pre_mix, moe_collapsed, moe_sq, active_only=True,
-        split_partials=split_partials, attn_sink=attn_sink, use_split=use_split, split_parts=5,
+        inv_rms=inv_rms, hc_partials=partials, hc_scale=hc_attn_scale, hc_base=hc_attn_base,
+        tokens=tokens, compressed_keys=INDEX_TOPK,
     )
     return output
 
@@ -503,23 +489,23 @@ def decode_c1a_reindex(
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
     collapsed: pl.Tensor, sq_partials: pl.Tensor, use_collapsed: pl.Scalar[pl.BOOL],
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
+    use_l1_prime: pl.Scalar[pl.BOOL] = None,
+    prime_qakv_tid: pl.Scalar[pl.TASK_ID] = None,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, True,
     )
+    partials = hc_linear_pinned(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE, 28)
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    qb_payload, qb_scales = qkv_proj_rope(
+    qb_payload, qb_scales = qkv_proj_rope_l1(
         proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale, wkv, wkv_scale,
-        rope_cos, rope_sin,
-        qr, query,
-        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
+        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+        wkv, wkv_scale, kv_norm_weight,
+        rope_cos, rope_sin, window_slots, window_cache,
+        qr, query, num_tokens, use_l1_prime, prime_qakv_tid,
     )
     pool_width = pl.tensor.dim(pool_block_ids, 1) * CANDIDATE_BLOCK_SIZE
     runs, dense_width = plan_reindex_pool(
@@ -536,20 +522,16 @@ def decode_c1a_reindex(
         index_block_table, request_ids, compressed_lens, pool_block_ids, pool_block_counts,
         runs, dense_width, topk_indices, num_tokens,
     )
-    attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    use_split, split_partials = gather_sparse_attention_partials(
-        query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
-    )
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post_partials(
-        attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+    attend_o_proj_hc_post_fused(
+        query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink,
+        wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
         mesh_window, mesh_signal, rank, epoch, T,
         next_pre_mix, moe_collapsed, moe_sq, active_only=True,
-        split_partials=split_partials, attn_sink=attn_sink, use_split=use_split, split_parts=5,
+        inv_rms=inv_rms, hc_partials=partials, hc_scale=hc_attn_scale, hc_base=hc_attn_base,
+        tokens=tokens, compressed_keys=INDEX_TOPK,
     )
     return output
 
@@ -590,38 +572,34 @@ def decode_c1a_reuse(
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
     collapsed: pl.Tensor, sq_partials: pl.Tensor, use_collapsed: pl.Scalar[pl.BOOL],
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
+    use_l1_prime: pl.Scalar[pl.BOOL] = None,
+    prime_qakv_tid: pl.Scalar[pl.TASK_ID] = None,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
         x_hc, pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, False,
     )
+    partials = hc_linear_pinned(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE, 28)
 
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    kv_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    qkv_proj_rope(
+    qkv_proj_rope_l1(
         proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale, wkv, wkv_scale,
-        rope_cos, rope_sin,
-        qr, query,
-        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=True,
-    )
-    attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    use_split, split_partials = gather_sparse_attention_partials(
-        query, window_indices, window_cache, compressed_indices, compressed_cache,
-        attn_sink, attn_out, num_tokens, compressed_keys=INDEX_TOPK,
+        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+        wkv, wkv_scale, kv_norm_weight,
+        rope_cos, rope_sin, window_slots, window_cache,
+        qr, query, num_tokens, use_l1_prime, prime_qakv_tid,
     )
     post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post_partials(
-        attn_out, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+    attend_o_proj_hc_post_fused(
+        query, window_indices, window_cache, compressed_indices, compressed_cache, attn_sink,
+        wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, output, num_tokens,
         mesh_window, mesh_signal, rank, epoch, T,
         next_pre_mix, moe_collapsed, moe_sq, active_only=True,
-        split_partials=split_partials, attn_sink=attn_sink, use_split=use_split, split_parts=5,
+        inv_rms=inv_rms, hc_partials=partials, hc_scale=hc_attn_scale, hc_base=hc_attn_base,
+        tokens=tokens, compressed_keys=INDEX_TOPK,
     )
     return output

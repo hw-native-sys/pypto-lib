@@ -24,9 +24,9 @@ from .config import (
     ORI_BLOCKS_DYN,
     WINDOW_CACHE_BYTES,
 )
-from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear, hc_sinkhorn
+from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear_after, hc_sinkhorn
 from .o_proj_tp import o_proj_hc_post
-from .qkv_proj_rope import attention_norm_quant, kv_proj, qkv_proj_rope, window_publish
+from .qkv_proj_rope import attention_norm_quant, kv_proj, qkv_proj_rope_padded, window_publish
 
 # model config
 HC_MULT = FLASH.hc_mult
@@ -42,7 +42,20 @@ ROPE_DIM = FLASH.qk_rope_head_dim
 SOFTMAX_SCALE = HEAD_DIM**-0.5
 
 # tiling
-QUERY_HEAD_TILE = 64
+M16_DRAFT_ENABLED = LOCAL_H == 8
+QUERY_HEAD_TILE = 16 if M16_DRAFT_ENABLED else 64
+DSPARK_HEAD_SPLIT = 0 if M16_DRAFT_ENABLED else 1
+DSPARK_SCORE_SLOT = 4096 if M16_DRAFT_ENABLED else 8192
+DSPARK_SCORE_SLOTS = 3 if M16_DRAFT_ENABLED else 1
+DSPARK_SCORE_BYTES = DSPARK_SCORE_SLOT * DSPARK_SCORE_SLOTS
+DSPARK_PROB_BYTES = 6144 if M16_DRAFT_ENABLED else 24576
+DSPARK_VALUE_SLOT = 32768 if M16_DRAFT_ENABLED else 65536
+DSPARK_VALUE_SLOTS = 2 if M16_DRAFT_ENABLED else 1
+DSPARK_VALUE_BYTES = DSPARK_VALUE_SLOT * DSPARK_VALUE_SLOTS
+DSPARK_LANE_HEADS = 8 if M16_DRAFT_ENABLED else 32
+DSPARK_SCORE_PANEL_ROWS = 16 if M16_DRAFT_ENABLED else 32
+DSPARK_SCORE_PANEL_STRIDE = DSPARK_SCORE_PANEL_ROWS * 64
+DSPARK_STATE_COLS = 16 if M16_DRAFT_ENABLED else 32
 
 
 @pl.jit.incore(level=pl.Level.AIC)
@@ -57,13 +70,13 @@ def dspark_cube(
 ):
     pl.func_attr({"split_aiv": True})
     kv_buf = pl.system.reserve_buffer(name="kv", size=196608)
-    p_buf = pl.system.reserve_buffer(name="prob", size=24576)
+    p_buf = pl.system.reserve_buffer(name="prob", size=DSPARK_PROB_BYTES)
     s_peer = pl.system.import_peer_buffer(name="scores", peer_func="dspark_vector")
     v_peer = pl.system.import_peer_buffer(name="values", peer_func="dspark_vector")
-    pl.system.aic_initialize_pipe(s_peer, dir_mask=1, slot_size=8192, slot_num=1, id=0)
+    pl.system.aic_initialize_pipe(s_peer, dir_mask=1, slot_size=DSPARK_SCORE_SLOT, slot_num=DSPARK_SCORE_SLOTS, id=0)
     pl.system.aic_initialize_pipe(v2c_consumer_buf=kv_buf, dir_mask=2, slot_size=65536, slot_num=3, id=1)
-    pl.system.aic_initialize_pipe(v2c_consumer_buf=p_buf, dir_mask=2, slot_size=24576, slot_num=1, id=2)
-    pl.system.aic_initialize_pipe(v_peer, dir_mask=1, slot_size=65536, slot_num=1, id=3)
+    pl.system.aic_initialize_pipe(v2c_consumer_buf=p_buf, dir_mask=2, slot_size=DSPARK_PROB_BYTES, slot_num=1, id=2)
+    pl.system.aic_initialize_pipe(v_peer, dir_mask=1, slot_size=DSPARK_VALUE_SLOT, slot_num=DSPARK_VALUE_SLOTS, id=3)
     # Each mixed worker owns a cyclic sequence of query tokens.
     worker = pl.tile.get_block_idx()
     stride = pl.max(1, pl.min(n, 32))
@@ -73,29 +86,29 @@ def dspark_cube(
         kv_0 = pl.system.tpop_from_aiv(shape=[64, 512], dtype=pl.BF16, split=1, id=1)
         kt_0 = pl.tile.transpose_view(kv_0)
         scores_0 = pl.tile.matmul(query, kt_0)
-        pl.system.tpush_to_aiv(scores_0, split=1, id=0)
+        pl.system.tpush_to_aiv(scores_0, split=DSPARK_HEAD_SPLIT, id=0)
         kv_1 = pl.system.tpop_from_aiv(shape=[64, 512], dtype=pl.BF16, split=1, id=1)
         kt_1 = pl.tile.transpose_view(kv_1)
         scores_1 = pl.tile.matmul(query, kt_1)
-        pl.system.tpush_to_aiv(scores_1, split=1, id=0)
+        pl.system.tpush_to_aiv(scores_1, split=DSPARK_HEAD_SPLIT, id=0)
         kv_2 = pl.system.tpop_from_aiv(shape=[64, 512], dtype=pl.BF16, split=1, id=1)
         kt_2 = pl.tile.transpose_view(kv_2)
         scores_2 = pl.tile.matmul(query, kt_2)
-        pl.system.tpush_to_aiv(scores_2, split=1, id=0)
-        all_probs = pl.system.tpop_from_aiv(shape=[64, 192], dtype=pl.BF16, split=1, id=2)
-        prob_0 = pl.tile.slice(all_probs, [64, 64], [0, 0])
+        pl.system.tpush_to_aiv(scores_2, split=DSPARK_HEAD_SPLIT, id=0)
+        all_probs = pl.system.tpop_from_aiv(shape=[QUERY_HEAD_TILE, 192], dtype=pl.BF16, split=DSPARK_HEAD_SPLIT, id=2)
+        prob_0 = pl.tile.slice(all_probs, [QUERY_HEAD_TILE, 64], [0, 0])
         pv_0 = pl.tile.matmul(prob_0, kv_0)
         # Return KV credit before sending PV so the vector lanes can publish the next token.
         pl.system.tfree_to_aiv(kv_0, id=1)
-        pl.system.tpush_to_aiv(pv_0, split=1, id=3)
-        prob_1 = pl.tile.slice(all_probs, [64, 64], [0, 64])
+        pl.system.tpush_to_aiv(pv_0, split=DSPARK_HEAD_SPLIT, id=3)
+        prob_1 = pl.tile.slice(all_probs, [QUERY_HEAD_TILE, 64], [0, 64])
         pv_1 = pl.tile.matmul(prob_1, kv_1)
         pl.system.tfree_to_aiv(kv_1, id=1)
-        pl.system.tpush_to_aiv(pv_1, split=1, id=3)
-        prob_2 = pl.tile.slice(all_probs, [64, 64], [0, 128])
+        pl.system.tpush_to_aiv(pv_1, split=DSPARK_HEAD_SPLIT, id=3)
+        prob_2 = pl.tile.slice(all_probs, [QUERY_HEAD_TILE, 64], [0, 128])
         pv_2 = pl.tile.matmul(prob_2, kv_2)
         pl.system.tfree_to_aiv(kv_2, id=1)
-        pl.system.tpush_to_aiv(pv_2, split=1, id=3)
+        pl.system.tpush_to_aiv(pv_2, split=DSPARK_HEAD_SPLIT, id=3)
         pl.system.tfree_to_aiv(all_probs, id=2)
     return out
 
@@ -200,14 +213,14 @@ def dspark_vector(
     heads: pl.Scalar[pl.INT32],
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
-    s_buf = pl.system.reserve_buffer(name="scores", size=8192)
-    v_buf = pl.system.reserve_buffer(name="values", size=65536)
+    s_buf = pl.system.reserve_buffer(name="scores", size=DSPARK_SCORE_BYTES)
+    v_buf = pl.system.reserve_buffer(name="values", size=DSPARK_VALUE_BYTES)
     kv_peer = pl.system.import_peer_buffer(name="kv", peer_func="dspark_cube")
     p_peer = pl.system.import_peer_buffer(name="prob", peer_func="dspark_cube")
-    pl.system.aiv_initialize_pipe(s_buf, dir_mask=1, slot_size=8192, slot_num=1, id=0)
+    pl.system.aiv_initialize_pipe(s_buf, dir_mask=1, slot_size=DSPARK_SCORE_SLOT, slot_num=DSPARK_SCORE_SLOTS, id=0)
     pl.system.aiv_initialize_pipe(v2c_consumer_buf=kv_peer, dir_mask=2, slot_size=65536, slot_num=3, id=1)
-    pl.system.aiv_initialize_pipe(v2c_consumer_buf=p_peer, dir_mask=2, slot_size=24576, slot_num=1, id=2)
-    pl.system.aiv_initialize_pipe(v_buf, dir_mask=1, slot_size=65536, slot_num=1, id=3)
+    pl.system.aiv_initialize_pipe(v2c_consumer_buf=p_peer, dir_mask=2, slot_size=DSPARK_PROB_BYTES, slot_num=1, id=2)
+    pl.system.aiv_initialize_pipe(v_buf, dir_mask=1, slot_size=DSPARK_VALUE_SLOT, slot_num=DSPARK_VALUE_SLOTS, id=3)
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
     stride = pl.max(1, pl.min(n, 32))
@@ -232,141 +245,159 @@ def dspark_vector(
         for stage in pl.range(3):
             if token == worker or stage > 0:
                 _dspark_publish_kv(cache, token_ids, summary, table_flat, stage * 2 + lane, 192)
-        score_tile = pl.tile.create([96, 64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-        for panel in pl.range(3):
-            score_in = pl.system.tpop_from_aic(shape=[32, 64], dtype=pl.FP32, split=1, id=0)
-            score_tile[panel * 32 : panel * 32 + 32, :] = score_in
-            pl.system.tfree_to_aic(score_in, id=0)
-        scores_flat = pl.reshape(score_tile, [6144])
-        probabilities = pl.tile.create([32, 192], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-        probs_flat = pl.reshape(probabilities, [6144])
         # Rows hold the final normalization and the two online-softmax numerator corrections.
-        state = pl.tile.create([3, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-        state_flat = pl.reshape(state, [96])
-        if LOCAL_H < QUERY_HEAD_TILE:
-            sinks = pl.tile.full([1, 32], dtype=pl.FP32, value=0.0)
-            sink_count = pl.max(0, pl.min(32, LOCAL_H - lane * 32))
-            for sink_head in pl.range(sink_count):
-                head_sink = pl.tensor.read(sink, [0, lane * 32 + sink_head])
-                pl.tile.write(sinks, [0, sink_head], head_sink)
-        else:
-            sinks = pl.tile.load(sink, [0, lane * 32], [1, 32], target_memory=pl.Mem.Vec)
-        sink_flat = pl.reshape(sinks, [32])
-        with pl.reg_scope():
-            cols = pl.reg.full_mask(lanes=64)
-            one = pl.reg.full_mask(lanes=1)
-            floor = pl.reg.broadcast(-1e30, lanes=64, dtype=pl.FP32)
-            indices_0 = pl.reg.load(all_slots, 0, lanes=64)
-            valid_0 = pl.reg.compares(indices_0, 0, cols, predicate="ge")
-            indices_1 = pl.reg.load(all_slots, 64, lanes=64)
-            valid_1 = pl.reg.compares(indices_1, 0, cols, predicate="ge")
-            indices_2 = pl.reg.load(all_slots, 128, lanes=64)
-            valid_2 = pl.reg.compares(indices_2, 0, cols, predicate="ge")
-            for head in pl.hardware_loop(32):
-                dots_0 = pl.reg.load(scores_flat, head * 64, lanes=64)
-                logits_0 = pl.reg.muls(dots_0, SOFTMAX_SCALE, cols)
-                masked_0 = pl.reg.select(valid_0, logits_0, floor)
-                peak_0 = pl.reg.reduce_max(masked_0, cols)
-                dots_1 = pl.reg.load(scores_flat, 2048 + head * 64, lanes=64)
-                logits_1 = pl.reg.muls(dots_1, SOFTMAX_SCALE, cols)
-                masked_1 = pl.reg.select(valid_1, logits_1, floor)
-                peak_1 = pl.reg.reduce_max(masked_1, cols)
-                dots_2 = pl.reg.load(scores_flat, 4096 + head * 64, lanes=64)
-                logits_2 = pl.reg.muls(dots_2, SOFTMAX_SCALE, cols)
-                masked_2 = pl.reg.select(valid_2, logits_2, floor)
-                peak_2 = pl.reg.reduce_max(masked_2, cols)
-                peak_floor = pl.reg.broadcast(-1e30, lanes=1, dtype=pl.FP32)
-                running_0 = pl.reg.maximum(peak_floor, peak_0, one)
-                max_0 = pl.reg.broadcast(running_0, lanes=64, dtype=pl.FP32)
-                weight_0 = pl.reg.expdif(logits_0, max_0, valid_0)
-                sum_0 = pl.reg.reduce_sum(weight_0, cols, reassoc=True)
-                prob_0 = pl.reg.convert(weight_0, dtype=pl.BF16, rounding="R", saturate=False)
-                write_p_0 = pl.reg.store(probs_flat, head * 192, prob_0)
-                running_1 = pl.reg.maximum(running_0, peak_1, one)
-                max_1 = pl.reg.broadcast(running_1, lanes=64, dtype=pl.FP32)
-                weight_1 = pl.reg.expdif(logits_1, max_1, valid_1)
-                sum_1 = pl.reg.reduce_sum(weight_1, cols, reassoc=True)
-                prob_1 = pl.reg.convert(weight_1, dtype=pl.BF16, rounding="R", saturate=False)
-                write_p_1 = pl.reg.store(probs_flat, head * 192 + 64, prob_1)
-                corr_1 = pl.reg.expdif(running_0, running_1, one)
-                write_c_1 = pl.reg.store(state_flat, 32 + head, corr_1)
-                scaled_1 = pl.reg.mul(sum_0, corr_1, one)
-                den_1 = pl.reg.add(scaled_1, sum_1, one)
-                running_2 = pl.reg.maximum(running_1, peak_2, one)
-                max_2 = pl.reg.broadcast(running_2, lanes=64, dtype=pl.FP32)
-                weight_2 = pl.reg.expdif(logits_2, max_2, valid_2)
-                sum_2 = pl.reg.reduce_sum(weight_2, cols, reassoc=True)
-                prob_2 = pl.reg.convert(weight_2, dtype=pl.BF16, rounding="R", saturate=False)
-                write_p_2 = pl.reg.store(probs_flat, head * 192 + 128, prob_2)
-                corr_2 = pl.reg.expdif(running_1, running_2, one)
-                write_c_2 = pl.reg.store(state_flat, 64 + head, corr_2)
-                scaled_2 = pl.reg.mul(den_1, corr_2, one)
-                den_2 = pl.reg.add(scaled_2, sum_2, one)
-                sink_value = pl.reg.load(sink_flat, head, lanes=1)
-                final_peak = pl.reg.maximum(running_2, sink_value, one)
-                weight_scale = pl.reg.expdif(running_2, final_peak, one)
-                sink_weight = pl.reg.expdif(sink_value, final_peak, one)
-                scaled_sum = pl.reg.mul(den_2, weight_scale, one)
-                final_sum = pl.reg.add(scaled_sum, sink_weight, one)
-                safe_sum = pl.reg.maximums(final_sum, 1.0, one)
-                ratio = pl.reg.div(weight_scale, safe_sum, one)
-                norm_written = pl.reg.store(state_flat, head, ratio)
-        pl.system.tpush_to_aic(probabilities, split=1, id=2)
+        state = pl.tile.create([3, DSPARK_STATE_COLS], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+        state_flat = pl.reshape(state, [3 * DSPARK_STATE_COLS])
+        if (not M16_DRAFT_ENABLED) or lane == 0:
+            score_tile = pl.tile.create([3 * DSPARK_SCORE_PANEL_ROWS, 64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            for panel in pl.range(3):
+                score_in = pl.system.tpop_from_aic(
+                    shape=[DSPARK_SCORE_PANEL_ROWS, 64], dtype=pl.FP32, split=DSPARK_HEAD_SPLIT, id=0,
+                )
+                score_tile[panel * DSPARK_SCORE_PANEL_ROWS : panel * DSPARK_SCORE_PANEL_ROWS + DSPARK_SCORE_PANEL_ROWS, :] = score_in
+                pl.system.tfree_to_aic(score_in, id=0)
+            scores_flat = pl.reshape(score_tile, [3 * DSPARK_SCORE_PANEL_STRIDE])
+            probabilities = pl.tile.full([DSPARK_SCORE_PANEL_ROWS, 192], dtype=pl.BF16, value=0.0)
+            probabilities = pl.tile.move(probabilities, target_memory=pl.Mem.Vec)
+            probs_flat = pl.reshape(probabilities, [DSPARK_SCORE_PANEL_ROWS * 192])
+            if M16_DRAFT_ENABLED:
+                sinks = pl.tile.full([1, DSPARK_STATE_COLS], dtype=pl.FP32, value=0.0)
+                for sink_head in pl.range(DSPARK_LANE_HEADS):
+                    head_sink = pl.tensor.read(sink, [0, sink_head])
+                    pl.tile.write(sinks, [0, sink_head], head_sink)
+            elif LOCAL_H < QUERY_HEAD_TILE:
+                sinks = pl.tile.full([1, DSPARK_STATE_COLS], dtype=pl.FP32, value=0.0)
+                sink_count = pl.max(0, pl.min(DSPARK_LANE_HEADS, LOCAL_H - lane * DSPARK_LANE_HEADS))
+                for sink_head in pl.range(sink_count):
+                    head_sink = pl.tensor.read(sink, [0, lane * DSPARK_LANE_HEADS + sink_head])
+                    pl.tile.write(sinks, [0, sink_head], head_sink)
+            else:
+                sinks = pl.tile.load(sink, [0, lane * DSPARK_LANE_HEADS], [1, DSPARK_STATE_COLS], target_memory=pl.Mem.Vec)
+            sink_flat = pl.reshape(sinks, [DSPARK_STATE_COLS])
+            with pl.reg_scope():
+                cols = pl.reg.full_mask(lanes=64)
+                one = pl.reg.full_mask(lanes=1)
+                floor = pl.reg.broadcast(-1e30, lanes=64, dtype=pl.FP32)
+                indices_0 = pl.reg.load(all_slots, 0, lanes=64)
+                valid_0 = pl.reg.compares(indices_0, 0, cols, predicate="ge")
+                indices_1 = pl.reg.load(all_slots, 64, lanes=64)
+                valid_1 = pl.reg.compares(indices_1, 0, cols, predicate="ge")
+                indices_2 = pl.reg.load(all_slots, 128, lanes=64)
+                valid_2 = pl.reg.compares(indices_2, 0, cols, predicate="ge")
+                for head in pl.hardware_loop(DSPARK_LANE_HEADS):
+                    dots_0 = pl.reg.load(scores_flat, head * 64, lanes=64)
+                    logits_0 = pl.reg.muls(dots_0, SOFTMAX_SCALE, cols)
+                    masked_0 = pl.reg.select(valid_0, logits_0, floor)
+                    peak_0 = pl.reg.reduce_max(masked_0, cols)
+                    dots_1 = pl.reg.load(scores_flat, DSPARK_SCORE_PANEL_STRIDE + head * 64, lanes=64)
+                    logits_1 = pl.reg.muls(dots_1, SOFTMAX_SCALE, cols)
+                    masked_1 = pl.reg.select(valid_1, logits_1, floor)
+                    peak_1 = pl.reg.reduce_max(masked_1, cols)
+                    dots_2 = pl.reg.load(scores_flat, 2 * DSPARK_SCORE_PANEL_STRIDE + head * 64, lanes=64)
+                    logits_2 = pl.reg.muls(dots_2, SOFTMAX_SCALE, cols)
+                    masked_2 = pl.reg.select(valid_2, logits_2, floor)
+                    peak_2 = pl.reg.reduce_max(masked_2, cols)
+                    peak_floor = pl.reg.broadcast(-1e30, lanes=1, dtype=pl.FP32)
+                    running_0 = pl.reg.maximum(peak_floor, peak_0, one)
+                    max_0 = pl.reg.broadcast(running_0, lanes=64, dtype=pl.FP32)
+                    weight_0 = pl.reg.expdif(logits_0, max_0, valid_0)
+                    sum_0 = pl.reg.reduce_sum(weight_0, cols, reassoc=True)
+                    prob_0 = pl.reg.convert(weight_0, dtype=pl.BF16, rounding="R", saturate=False)
+                    write_p_0 = pl.reg.store(probs_flat, head * 192, prob_0)
+                    running_1 = pl.reg.maximum(running_0, peak_1, one)
+                    max_1 = pl.reg.broadcast(running_1, lanes=64, dtype=pl.FP32)
+                    weight_1 = pl.reg.expdif(logits_1, max_1, valid_1)
+                    sum_1 = pl.reg.reduce_sum(weight_1, cols, reassoc=True)
+                    prob_1 = pl.reg.convert(weight_1, dtype=pl.BF16, rounding="R", saturate=False)
+                    write_p_1 = pl.reg.store(probs_flat, head * 192 + 64, prob_1)
+                    corr_1 = pl.reg.expdif(running_0, running_1, one)
+                    write_c_1 = pl.reg.store(state_flat, DSPARK_STATE_COLS + head, corr_1)
+                    scaled_1 = pl.reg.mul(sum_0, corr_1, one)
+                    den_1 = pl.reg.add(scaled_1, sum_1, one)
+                    running_2 = pl.reg.maximum(running_1, peak_2, one)
+                    max_2 = pl.reg.broadcast(running_2, lanes=64, dtype=pl.FP32)
+                    weight_2 = pl.reg.expdif(logits_2, max_2, valid_2)
+                    sum_2 = pl.reg.reduce_sum(weight_2, cols, reassoc=True)
+                    prob_2 = pl.reg.convert(weight_2, dtype=pl.BF16, rounding="R", saturate=False)
+                    write_p_2 = pl.reg.store(probs_flat, head * 192 + 128, prob_2)
+                    corr_2 = pl.reg.expdif(running_1, running_2, one)
+                    write_c_2 = pl.reg.store(state_flat, 2 * DSPARK_STATE_COLS + head, corr_2)
+                    scaled_2 = pl.reg.mul(den_1, corr_2, one)
+                    den_2 = pl.reg.add(scaled_2, sum_2, one)
+                    sink_value = pl.reg.load(sink_flat, head, lanes=1)
+                    final_peak = pl.reg.maximum(running_2, sink_value, one)
+                    weight_scale = pl.reg.expdif(running_2, final_peak, one)
+                    sink_weight = pl.reg.expdif(sink_value, final_peak, one)
+                    scaled_sum = pl.reg.mul(den_2, weight_scale, one)
+                    final_sum = pl.reg.add(scaled_sum, sink_weight, one)
+                    safe_sum = pl.reg.maximums(final_sum, 1.0, one)
+                    ratio = pl.reg.div(weight_scale, safe_sum, one)
+                    norm_written = pl.reg.store(state_flat, head, ratio)
+            pl.system.tpush_to_aic(probabilities, split=DSPARK_HEAD_SPLIT, id=2)
         # Stage the next K64 while the cube computes the current PV products.
         if token + stride < n:
             next_ids, next_summary = _dspark_slot_panels(ids, token + stride, 64)
             _dspark_publish_kv(cache, next_ids, next_summary, table_flat, lane, 64)
-        first = pl.system.tpop_from_aic(shape=[32, 512], dtype=pl.FP32, split=1, id=3)
-        numerator = pl.tile.move(first, pl.Mem.Vec)
-        pl.system.tfree_to_aic(first, id=3)
-        numerator_flat = pl.reshape(numerator, [16384])
-        with pl.reg_scope():
-            mask = pl.reg.full_mask(lanes=64)
-            for head in pl.hardware_loop(32):
-                correction = pl.reg.load(state_flat, 32 + head, lanes=1)
-                factor = pl.reg.broadcast(correction, lanes=64, dtype=pl.FP32)
-                for chunk in pl.hardware_loop(8):
-                    offset = head * 512 + chunk * 64
-                    initial = pl.reg.load(numerator_flat, offset, lanes=64)
-                    weighted = pl.reg.mul(initial, factor, mask)
-                    stored = pl.reg.store(numerator_flat, offset, weighted)
-        second = pl.system.tpop_from_aic(shape=[32, 512], dtype=pl.FP32, split=1, id=3)
-        pair = pl.tile.add(numerator, second)
-        pl.system.tfree_to_aic(second, id=3)
-        pair_flat = pl.reshape(pair, [16384])
-        with pl.reg_scope():
-            pair_mask = pl.reg.full_mask(lanes=64)
-            for pair_head in pl.hardware_loop(32):
-                pair_correction = pl.reg.load(state_flat, 64 + pair_head, lanes=1)
-                pair_factor = pl.reg.broadcast(pair_correction, lanes=64, dtype=pl.FP32)
-                for pair_chunk in pl.hardware_loop(8):
-                    pair_offset = pair_head * 512 + pair_chunk * 64
-                    pair_initial = pl.reg.load(pair_flat, pair_offset, lanes=64)
-                    pair_weighted = pl.reg.mul(pair_initial, pair_factor, pair_mask)
-                    pair_stored = pl.reg.store(pair_flat, pair_offset, pair_weighted)
-        third = pl.system.tpop_from_aic(shape=[32, 512], dtype=pl.FP32, split=1, id=3)
-        total = pl.tile.add(pair, third)
-        pl.system.tfree_to_aic(third, id=3)
-        total_flat = pl.reshape(total, [16384])
-        res = pl.tile.create([32, 512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-        output_flat = pl.reshape(res, [16384])
-        with pl.reg_scope():
-            final_mask = pl.reg.full_mask(lanes=64)
-            for final_head in pl.hardware_loop(32):
-                inv = pl.reg.load(state_flat, final_head, lanes=1)
-                norm = pl.reg.broadcast(inv, lanes=64, dtype=pl.FP32)
-                for final_chunk in pl.hardware_loop(8):
-                    final_offset = final_head * 512 + final_chunk * 64
-                    accumulated = pl.reg.load(total_flat, final_offset, lanes=64)
-                    normalized = pl.reg.mul(accumulated, norm, final_mask)
-                    rounded_out = pl.reg.convert(normalized, dtype=pl.BF16, rounding="R", saturate=False)
-                    stored_out = pl.reg.store(output_flat, final_offset, rounded_out)
-        if heads == 64:
-            pl.tile.store(res, [token * LOCAL_H + lane * 32, 0], out)
-        elif heads > lane * 32:
-            valid_heads = pl.min(pl.cast(heads, pl.INDEX) - lane * 32, 32)
-            active_result = pl.tile.set_validshape(res, valid_heads, 512)
-            pl.tile.store(active_result, [token * LOCAL_H + lane * 32, 0], out)
+        if (not M16_DRAFT_ENABLED) or lane == 0:
+            first = pl.system.tpop_from_aic(
+                shape=[DSPARK_SCORE_PANEL_ROWS, 512], dtype=pl.FP32, split=DSPARK_HEAD_SPLIT, id=3,
+            )
+            numerator = pl.tile.move(first, pl.Mem.Vec)
+            pl.system.tfree_to_aic(first, id=3)
+            numerator_flat = pl.reshape(numerator, [DSPARK_SCORE_PANEL_ROWS * 512])
+            with pl.reg_scope():
+                mask = pl.reg.full_mask(lanes=64)
+                for head in pl.hardware_loop(DSPARK_LANE_HEADS):
+                    correction = pl.reg.load(state_flat, DSPARK_STATE_COLS + head, lanes=1)
+                    factor = pl.reg.broadcast(correction, lanes=64, dtype=pl.FP32)
+                    for chunk in pl.hardware_loop(8):
+                        offset = head * 512 + chunk * 64
+                        initial = pl.reg.load(numerator_flat, offset, lanes=64)
+                        weighted = pl.reg.mul(initial, factor, mask)
+                        stored = pl.reg.store(numerator_flat, offset, weighted)
+            second = pl.system.tpop_from_aic(
+                shape=[DSPARK_SCORE_PANEL_ROWS, 512], dtype=pl.FP32, split=DSPARK_HEAD_SPLIT, id=3,
+            )
+            pair = pl.tile.add(numerator, second)
+            pl.system.tfree_to_aic(second, id=3)
+            pair_flat = pl.reshape(pair, [DSPARK_SCORE_PANEL_ROWS * 512])
+            with pl.reg_scope():
+                pair_mask = pl.reg.full_mask(lanes=64)
+                for pair_head in pl.hardware_loop(DSPARK_LANE_HEADS):
+                    pair_correction = pl.reg.load(state_flat, 2 * DSPARK_STATE_COLS + pair_head, lanes=1)
+                    pair_factor = pl.reg.broadcast(pair_correction, lanes=64, dtype=pl.FP32)
+                    for pair_chunk in pl.hardware_loop(8):
+                        pair_offset = pair_head * 512 + pair_chunk * 64
+                        pair_initial = pl.reg.load(pair_flat, pair_offset, lanes=64)
+                        pair_weighted = pl.reg.mul(pair_initial, pair_factor, pair_mask)
+                        pair_stored = pl.reg.store(pair_flat, pair_offset, pair_weighted)
+            third = pl.system.tpop_from_aic(
+                shape=[DSPARK_SCORE_PANEL_ROWS, 512], dtype=pl.FP32, split=DSPARK_HEAD_SPLIT, id=3,
+            )
+            total = pl.tile.add(pair, third)
+            pl.system.tfree_to_aic(third, id=3)
+            total_flat = pl.reshape(total, [DSPARK_SCORE_PANEL_ROWS * 512])
+            res = pl.tile.create([DSPARK_LANE_HEADS, 512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+            output_flat = pl.reshape(res, [DSPARK_LANE_HEADS * 512])
+            with pl.reg_scope():
+                final_mask = pl.reg.full_mask(lanes=64)
+                for final_head in pl.hardware_loop(DSPARK_LANE_HEADS):
+                    inv = pl.reg.load(state_flat, final_head, lanes=1)
+                    norm = pl.reg.broadcast(inv, lanes=64, dtype=pl.FP32)
+                    for final_chunk in pl.hardware_loop(8):
+                        final_offset = final_head * 512 + final_chunk * 64
+                        accumulated = pl.reg.load(total_flat, final_offset, lanes=64)
+                        normalized = pl.reg.mul(accumulated, norm, final_mask)
+                        rounded_out = pl.reg.convert(normalized, dtype=pl.BF16, rounding="R", saturate=False)
+                        stored_out = pl.reg.store(output_flat, final_offset, rounded_out)
+            if M16_DRAFT_ENABLED:
+                pl.tile.store(res, [token * LOCAL_H, 0], out)
+            elif heads == 64:
+                pl.tile.store(res, [token * LOCAL_H + lane * 32, 0], out)
+            elif heads > lane * 32:
+                valid_heads = pl.min(pl.cast(heads, pl.INDEX) - lane * 32, 32)
+                active_result = pl.tile.set_validshape(res, valid_heads, 512)
+                pl.tile.store(active_result, [token * LOCAL_H + lane * 32, 0], out)
     return out
 
 
@@ -401,9 +432,21 @@ def dspark_attention(
             active_query = query[row : row + 1, :]
             padded[:, :LOCAL_H * HEAD_DIM] = active_query
             padded_query[row : row + 1, :] = padded
-        query_heads = pl.reshape(padded_query, [MOE_TOKENS * QUERY_HEAD_TILE, HEAD_DIM])
+        dspark_attention_padded(padded_query, cache, indices, sink, output, num_tokens)
     else:
-        query_heads = pl.reshape(query, [MOE_TOKENS * QUERY_HEAD_TILE, HEAD_DIM])
+        dspark_attention_padded(query, cache, indices, sink, output, num_tokens)
+
+
+@pl.jit.inline(auto_scope=False)
+def dspark_attention_padded(
+    padded_query: pl.Tensor[[MOE_TOKENS, QUERY_HEAD_TILE * HEAD_DIM], pl.BF16],
+    cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    indices: pl.Tensor[[MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
+    sink: pl.Tensor[[LOCAL_H], pl.FP32],
+    output: pl.Tensor[[MOE_TOKENS, LOCAL_H * HEAD_DIM], pl.BF16],
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    query_heads = pl.reshape(padded_query, [MOE_TOKENS * QUERY_HEAD_TILE, HEAD_DIM])
     cache_row_count = pl.tensor.dim(cache, 0) * 128
     cache_rows = pl.reshape(cache, [cache_row_count, WINDOW_CACHE_BYTES])
     output_heads = pl.reshape(output, [MOE_TOKENS * LOCAL_H, HEAD_DIM])
@@ -484,20 +527,18 @@ def dspark_attn(
         x_hc, incoming_pre_mix, attn_norm_weight, x_norm, num_tokens, collapsed, sq_partials, use_collapsed, False,
     )
     qr = pl.create_tensor([MOE_TOKENS, Q_LORA], dtype=pl.BF16)
-    q = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    kv_projection = pl.create_tensor([MOE_TOKENS, HEAD_DIM], dtype=pl.BF16)
-    qkv_proj_rope(
+    q = pl.create_tensor([MOE_TOKENS, QUERY_HEAD_TILE * HEAD_DIM], dtype=pl.BF16)
+    _qb_p, _qb_s, q_b_ready = qkv_proj_rope_padded(
         proj_payload, proj_scales,
-        wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale, wkv, wkv_scale,
-        rope_cos, rope_sin,
-        qr, q,
-        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
+        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
+        wkv, wkv_scale, kv_norm_weight,
+        rope_cos, rope_sin, window_slots, window_cache,
+        qr, q, num_tokens,
     )
     attention_output = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    dspark_attention(q, window_cache, window_indices, attn_sink, attention_output, num_tokens)
+    dspark_attention_padded(q, window_cache, window_indices, attn_sink, attention_output, num_tokens)
 
-    partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
+    partials = hc_linear_after(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE, q_b_ready)
 
     post_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([MOE_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
