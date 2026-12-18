@@ -42,6 +42,10 @@ At layer 20, the attention and candidate-pool selectors share a score producer a
 
 At layers 24, 28, 32 and 36, Cubes 25 and 26 project the 32 index head weights during query normalization. Each Cube forms four FP32 partial sums, with four K320 products per sum. Its first Vector lane adds the four partials in order and rounds to BF16. The two bound views for the weights and result live in the index query record. This removes two standalone tasks per rescore.
 
+Layers 2, 8, 14 and 20 also update the compressed cache. In `pool_eight.cpp`, each of four Cubes shares L1 with two Vector lanes. Each lane normalizes one row, sends it to L1 in BF16 and writes its compressed cache entry if the slot is live. The Cube projects both 512-column rows to 128 columns and sends one row back to each lane through FIX. The lanes then normalize, rotate and pack the index keys. This removes two task boundaries per update.
+
+For C2A, the first lane reads the previous row from the ring before writing the replacement at the same offset. A lane without a live pair still participates in the two L1 and FIX handoffs. C2A cache magnitudes use strict thresholds. C1A cache magnitudes and both kinds of index keys round E2M1 ties to even.
+
 At all eight index refreshes, the following launch starts by gathering the selected keys while the Cubes project Q_B. Attention and both output projections run in that same launch.
 
 The first two target layers and the first draft layer broadcast WO_B by row. On the last two draft layers, the Cubes publish WO_B completion directly after the FIX barrier. Each of the 32 Cubes notifies one peer for two token rows, four rows apart. Each reader waits for every rank, including its own, before fetching and adding the contributions in rank order.

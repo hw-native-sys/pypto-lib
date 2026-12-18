@@ -56,17 +56,64 @@ from ..decode_attn_tp import (
 )
 from ..decode_indexer import (
     plan_reindex_pool,
-    project_index_key,
-    publish_index_rows,
+    project_index_weights,
     score_reindex_pool,
     select_qli,
 )
 from ..hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_sinkhorn
 from ..lightning_indexer import prepare_score_metadata
+from . import INCLUDES, KERNELS
 from .comm_mesh import hc_linear, mesh_post
-from .compressor import c1a_compressor_publish, c1a_index, c2a_compressor_publish, decode_c2a_indexer
 from .o_proj_tp import attn_output, indexed_output, swa_out
 from .qkv_proj_rope import attention_norm_quant, project_combined, seed_project, window_publish
+
+
+# Both entry points publish a compressed row and its index key. Each
+# of the four Cube blocks handles the two rows of its Vector siblings.
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "pool_eight.cpp",
+    aiv_source=KERNELS / "pool_eight.cpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def pool_eight(
+    source: pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32],
+    gamma: pl.Tensor,
+    slots: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
+    index_gain: pl.Tensor,
+    score: pl.Tensor,
+    positions: pl.Tensor,
+    blocks: pl.Tensor,
+    state: pl.InOut[pl.Tensor],
+    cache: pl.InOut[pl.Tensor],
+    index_cache: pl.InOut[pl.Tensor],
+    index_scale: pl.InOut[pl.Tensor],
+): ...
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "pool_eight.cpp",
+    aiv_source=KERNELS / "pool_eight.cpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def pool_single(
+    source: pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16],
+    gamma: pl.Tensor,
+    slots: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
+    index_gain: pl.Tensor,
+    cache: pl.InOut[pl.Tensor],
+    index_cache: pl.InOut[pl.Tensor],
+    index_scale: pl.InOut[pl.Tensor],
+): ...
 
 
 @pl.jit.inline(auto_scope=False)
@@ -322,40 +369,29 @@ def decode_c2a_full(
         n_tile=32,
         weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
-    latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    c2a_compressor_publish(
-        compressor_kv,
-        compressor_score,
-        query_start_loc,
-        position_ids,
-        token_to_req_indices,
-        state_block_table,
-        state_cache,
-        compressor_norm_weight,
-        latent,
-        num_tokens,
-        compressed_rope_cos,
-        compressed_rope_sin,
-        compressed_slots,
-        compressed_cache,
-        partition="request",
-    )
-
-    decode_c2a_indexer(
-        x_norm,
+    with pl.spmd(4, name_hint="paired_keys", allow_early_resolve=True):
+        pool_eight(
+            compressor_kv,
+            compressor_norm_weight,
+            compressed_slots,
+            compressed_rope_cos,
+            compressed_rope_sin,
+            index_wk,
+            index_norm_weight,
+            compressor_score,
+            position_ids,
+            state_block_table,
+            state_cache,
+            compressed_cache,
+            index_cache,
+            index_cache_scale,
+        )
+    raw_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
+    project_index_weights(x_norm, index_weights_proj, raw_weights, num_tokens)
+    select_qli(
         seed_bytes,
         seed_scales,
-        latent,
-        index_wk,
-        index_norm_weight,
-        index_wq_b,
-        index_wq_b_scale,
-        index_weights_proj,
-        rope_cos,
-        rope_sin,
-        compressed_rope_cos,
-        compressed_rope_sin,
-        compressed_slots,
+        raw_weights,
         index_cache,
         index_cache_scale,
         index_block_table,
@@ -363,7 +399,11 @@ def decode_c2a_full(
         compressed_lens,
         metadata,
         topk_indices,
+        compressed_lens,
+        compressed_lens,
         num_tokens,
+        False,
+        False,
     )
 
     payload = pl.create_tensor([16, 4096], dtype=pl.FP8E4M3FN)
@@ -680,44 +720,25 @@ def decode_c1a_full(
         n_tile=C1A_PROJ_N_TILE,
         weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
-    latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    c1a_compressor_publish(
-        projected,
-        compressor_norm_weight,
-        latent,
-        compressed_rope_cos,
-        compressed_rope_sin,
-        compressed_slots,
-        compressed_cache,
-        num_tokens,
-    )
-    projected_key = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
-    project_index_key(latent, index_wk, projected_key, num_tokens, max_workers=8)
-    publish_index_rows(
-        projected_key,
-        index_norm_weight,
-        compressed_rope_cos,
-        compressed_rope_sin,
-        compressed_slots,
-        index_cache,
-        index_cache_scale,
-        num_tokens,
-    )
+    with pl.spmd(4, name_hint="single_keys", allow_early_resolve=True):
+        pool_single(
+            projected,
+            compressor_norm_weight,
+            compressed_slots,
+            compressed_rope_cos,
+            compressed_rope_sin,
+            index_wk,
+            index_norm_weight,
+            compressed_cache,
+            index_cache,
+            index_cache_scale,
+        )
     # Index query projection and selection.
-    index_query, index_query_scale, index_weights = c1a_index(
-        x_norm,
-        index_wq_b,
-        index_wq_b_scale,
-        index_weights_proj,
-        rope_cos,
-        rope_sin,
-        num_tokens,
+    index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
+    project_index_weights(x_norm, index_weights_proj, index_weights, num_tokens)
+    select_qli(
         seed_bytes,
         seed_scales,
-    )
-    select_qli(
-        index_query,
-        index_query_scale,
         index_weights,
         index_cache,
         index_cache_scale,
@@ -899,20 +920,11 @@ def decode_c1a_reindex(
         pool_width,
         num_tokens,
     )
-    index_query, index_query_scale, index_weights = c1a_index(
-        x_norm,
-        index_wq_b,
-        index_wq_b_scale,
-        index_weights_proj,
-        rope_cos,
-        rope_sin,
-        num_tokens,
+    index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
+    project_index_weights(x_norm, index_weights_proj, index_weights, num_tokens)
+    score_reindex_pool(
         seed_bytes,
         seed_scales,
-    )
-    score_reindex_pool(
-        index_query,
-        index_query_scale,
         index_weights,
         index_cache,
         index_cache_scale,
