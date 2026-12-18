@@ -281,7 +281,7 @@ def link(output, specs, *, placement=None):
 # calendar also checks the block mask and block count for every launch.
 # Chain estimates account for the missing prologue of an indexing layer.
 LANE_NS = {
-    "accept_rows/64": 5177,
+    "accept_rows/16": 5177,
     "accept_state/1": 5474,
     "clear_hc_padding/32": 890,
     "clear_hc_padding/36": 1406,
@@ -295,7 +295,7 @@ LANE_NS = {
     "draft_head/96": 125000,
     "dspark_commit_drafts/1": 1301,
     "dspark_metadata/48": 3619,
-    "dspark_proj/32": 29822,
+    "draft_exchange/16": 11300,
     "dspark_rejection_proposals/8": 1637,
     "engram_allgather/8": 3646,
     "engram_gate/64": 5314,
@@ -330,7 +330,6 @@ LANE_NS = {
     "reuse_stack_short_3/96": 260000,
     "reuse_stack_short_4/96": 360000,
     "reuse_stack_short_6/96": 560000,
-    "rms_norm/1": 8480,
     "sample_draft/96": 306797,
     "sample_target/96": 93007,
     "score/96": 10970,

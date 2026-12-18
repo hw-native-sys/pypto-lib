@@ -51,6 +51,15 @@ def repeat_step(code, signal, fid, mail_index):
     if not ending.rstrip().endswith(end):
         raise ValueError("unexpected TP8 orchestration layout")
     inner = ending.rstrip()[: -len(end)]
+    # The scratch row survives request restores. Join completed graph
+    # replays as 1..8, 1..8, ... independently of token acceptance.
+    draft = re.search(r"// Spmd draft_context: draft_exchange\n    CoreTaskArgs (params_t\d+);", inner)
+    if not draft or groups < 2 or groups > 255:
+        raise ValueError("missing TP8 draft exchange phase")
+    phase = f"{draft[1]}.add_scalar((uint64_t)static_cast<int32_t>(1));"
+    if inner.count(phase) != 1:
+        raise ValueError("unexpected TP8 draft exchange arguments")
+    inner = inner.replace(phase, f"{draft[1]}.add_scalar(uint32_t(seq+1));")
     for output in ("ext_accepted_counts", "ext_accepted_ids"):
         exp = rf"const Tensor& {output} = (orch_args.tensor\(\d+\).ref\(\));"
         inner, n = re.subn(exp, rf"Tensor {output} = \1;\n    {output}.buffer.addr += 64UL * seq;", inner)

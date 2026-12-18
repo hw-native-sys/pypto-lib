@@ -90,7 +90,7 @@ from ..target_layers import (
 )
 from .comm_mesh import clear_mesh_signals
 from .decode_metadata import decode_accept, decode_prepare
-from .dspark_drafter import dspark_drafter
+from .dspark_drafter import CONTEXT_COLUMNS, dspark_drafter
 from .engram import COLUMNS, MAP, N0, N1, fetch_ngrams
 from .layout import DEFAULT_CAPACITY
 from .lm_head import draft_head, sample_draft, sample_target, select_for_head, target_head
@@ -454,6 +454,12 @@ def decode_fwd_rank(
     sample_rows = select_for_head(sample_normalized, sample_row_indices)
     proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
     prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
+    # While the Cubes project the verification vocabulary, the Vector
+    # lanes quantize the same eight captured rows used by the draft KV.
+    context_bytes = pl.create_tensor([PADDED_ROWS, MAIN_IN], dtype=pl.FP8E4M3FN)
+    context_codes = pl.create_tensor([1, PADDED_ROWS * (MAIN_IN // MX_GROUP)], dtype=pl.FP8E8M0)
+    draft_columns = pl.create_tensor([PADDED_ROWS, CONTEXT_COLUMNS], dtype=pl.BF16)
+    projection: pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN, pl.NZ] = draft_main_proj_weight[:, :]
     if full_distributions:
         candidate_weights = pl.create_tensor([TARGET_ROWS, VOCAB], dtype=pl.FP32)
         with pl.spmd(32, name_hint="sample_verify", sync_start=True):
@@ -467,10 +473,16 @@ def decode_fwd_rank(
                 sampling_top_ps,
                 sampling_seeds,
                 state_meta,
+                local_target_hidden_padded,
+                projection,
+                draft_main_proj_scale,
                 sampling_logits_window,
                 sampling_logits_done,
                 candidate_weights,
                 target_sampled_ids,
+                context_bytes,
+                context_codes,
+                draft_columns,
                 rank,
                 pl.cast(TP_SIZE, pl.INT32),
             )
@@ -481,13 +493,19 @@ def decode_fwd_rank(
                 lm_head_weight,
                 proposals,
                 local_position_ids,
+                local_target_hidden_padded,
+                projection,
+                draft_main_proj_scale,
                 sampling_logits_window,
                 target_sampled_ids,
+                context_bytes,
+                context_codes,
+                draft_columns,
                 rank,
                 pl.cast(TP_SIZE, pl.INT32),
             )
     markov_row_indices = pl.create_tensor([LOGIT_ROWS], dtype=pl.INT32)
-    target_hidden = decode_accept(
+    decode_accept(
         slot_ids,
         generations,
         active_widths,
@@ -500,7 +518,6 @@ def decode_fwd_rank(
         last_sampled,
         anchor_ids,
         first_query_positions,
-        local_target_hidden_padded,
         draft_table,
         draft_cos,
         draft_sin,
@@ -514,9 +531,7 @@ def decode_fwd_rank(
     draft_x_hc = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
     draft_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     dspark_drafter(
-        target_hidden,
-        draft_main_proj_weight,
-        draft_main_proj_scale,
+        draft_columns,
         draft_main_norm_weight,
         num_sampled,
         last_sampled,
@@ -566,6 +581,8 @@ def decode_fwd_rank(
         draft_shared_w3_scale,
         draft_x_hc,
         draft_pre_mix,
+        markov_logits_window,
+        markov_logits_done,
         mesh_window,
         mesh_signal,
         rank,

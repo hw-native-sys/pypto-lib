@@ -34,14 +34,14 @@ from ..config import (
     ROUTED_W13_PANELS,
     T_PAD,
     TABLE_DYN,
+    TP_SIZE,
     W2_K,
     WINDOW_CACHE_BYTES,
 )
 from ..config import DRAFT_EXPERTS as N_EXPERTS
 from ..config import MOE_INTER_LOCAL as MOE_INTER
 from ..dspark_attn import HC_DIM, HC_MULT, HEAD_DIM, MIX_HC, O_GROUP_IN, O_LORA, Q_LORA, ROPE_DIM, D
-from ..dspark_drafter import DSPARK_QUERY_T_DYN, MAIN_IN, MX_GROUP, T_DYN, TOPK, dspark_metadata
-from ..gemm import _mx_projection_tile
+from ..dspark_drafter import DSPARK_QUERY_T_DYN, MX_GROUP, TOPK, dspark_metadata
 from ..hc import (
     HC_COL_TILE,
     HC_PARTIAL_STRIDE,
@@ -50,7 +50,6 @@ from ..hc import (
     clear_hc_padding,
     hc_sinkhorn,
 )
-from ..rmsnorm import rms_norm
 from . import INCLUDES, KERNELS
 from .comm_mesh import hc_linear, mesh_post, tp_embedding
 from .moe_tp import moe_tp
@@ -58,10 +57,11 @@ from .qkv_proj_rope import (
     attention_norm_quant,
     kv_proj,
     project_combined,
-    qkv_quant,
-    up_input,
     window_publish,
 )
+
+CONTEXT_COLUMNS = D // TP_SIZE
+CONTEXT_ROWS = C.DECODE_BATCH * C.DECODE_SEQ
 
 
 @pl.jit.extern(
@@ -266,45 +266,22 @@ def dspark_attn(
     return attention_hidden, attention_pre_mix, window_cache
 
 
-@pl.jit.inline(auto_scope=False)
-def dspark_proj(
-    target_hidden: pl.Tensor[[T_DYN, MAIN_IN], pl.BF16],
-    main_proj_weight: pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN],
-    main_proj_scale: pl.Tensor[[MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
-    projected: pl.Tensor[[T_PAD, D], pl.BF16],
-    num_tokens: pl.Scalar[pl.INT32],
-):
-    payload = pl.create_tensor([16, MAIN_IN], dtype=pl.FP8E4M3FN)
-    scales = pl.create_tensor([1, 16 * (MAIN_IN // 32)], dtype=pl.FP8E8M0)
-    with pl.spmd(64, name_hint="draft_quant", allow_early_resolve=True):
-        up_input(target_hidden, payload, scales, pl.cast(MAIN_IN, pl.INT32), num_tokens)
-    weight_nz: pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN, pl.NZ] = main_proj_weight[:, :]
-    for block in pl.spmd(D // 160, name_hint="dspark_proj"):
-        acc = _mx_projection_tile(
-            payload,
-            scales,
-            weight_nz,
-            main_proj_scale,
-            0,
-            0,
-            block * 160,
-            MAIN_IN,
-            384,
-            160,
-            banks=1,
-            batched_nz=False,
-            scale_slot=0,
-            stream_weight=True,
-        )
-        pl.store(acc, [0, block * 160], projected)
-    return projected
+@pl.jit.extern(core_type="aiv", source=KERNELS / "draft_exchange.hpp", include_dirs=INCLUDES)
+def draft_exchange(
+    local: pl.Tensor,
+    gamma: pl.Tensor,
+    window: pl.InOut[pld.DistributedTensor],
+    status: pl.InOut[pld.DistributedTensor],
+    data: pl.Out[pl.Tensor],
+    scales: pl.Out[pl.Tensor],
+    rank: pl.Scalar[pl.INT32],
+    phase: pl.Scalar[pl.INT32],
+): ...
 
 
 @pl.jit.inline(auto_scope=False)
 def dspark_drafter(
-    target_hidden: pl.Tensor[[T_DYN, MAIN_IN], pl.BF16],
-    main_proj_weight: pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN],
-    main_proj_scale: pl.Tensor[[MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
+    projected: pl.Tensor[[T_PAD, CONTEXT_COLUMNS], pl.BF16],
     main_norm_weight: pl.Tensor[[D], pl.BF16],
     num_sampled: pl.Tensor[[B_DYN], pl.INT32],
     last_sampled: pl.Tensor[[B_DYN], pl.INT64],
@@ -312,9 +289,9 @@ def dspark_drafter(
     anchor_ids: pl.Tensor[[B_DYN], pl.INT64],
     first_query_positions: pl.Tensor[[B_DYN], pl.INT32],
     block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, B_DYN, TABLE_DYN], pl.INT32],
-    context_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, T_DYN], pl.INT64],
-    context_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    context_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    context_slots: pl.Tensor[[DSPARK_DRAFT_LAYERS, CONTEXT_ROWS], pl.INT64],
+    context_rope_cos: pl.Tensor[[CONTEXT_ROWS, ROPE_DIM // 2], pl.FP32],
+    context_rope_sin: pl.Tensor[[CONTEXT_ROWS, ROPE_DIM // 2], pl.FP32],
     query_rope_cos: pl.Tensor[[DSPARK_QUERY_T_DYN, ROPE_DIM // 2], pl.FP32],
     query_rope_sin: pl.Tensor[[DSPARK_QUERY_T_DYN, ROPE_DIM // 2], pl.FP32],
     embedding_weight: pl.Tensor[[FLASH.vocab_size, D], pl.BF16],
@@ -364,15 +341,13 @@ def dspark_drafter(
     shared_w3_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
     draft_x_hc: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
     draft_pre_mix: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32]],
+    context_window: pld.DistributedTensor,
+    context_status: pld.DistributedTensor,
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
 ):
     """Compose three draft layers and publish their final HC state and coefficients."""
-    target_hidden.bind_dynamic(0, T_DYN)
-    context_slots.bind_dynamic(1, T_DYN)
-    context_rope_cos.bind_dynamic(0, T_DYN)
-    context_rope_sin.bind_dynamic(0, T_DYN)
     query_rope_cos.bind_dynamic(0, DSPARK_QUERY_T_DYN)
     query_rope_sin.bind_dynamic(0, DSPARK_QUERY_T_DYN)
     num_sampled.bind_dynamic(0, B_DYN)
@@ -383,13 +358,22 @@ def dspark_drafter(
     block_tables.bind_dynamic(1, B_DYN)
     block_tables.bind_dynamic(2, TABLE_DYN)
     window_cache.bind_dynamic(1, C.ORI_BLOCKS_DYN)
-    context_tokens = pl.tensor.dim(target_hidden, 0)
-    main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
-    projected = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    dspark_proj(target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens)
-    rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
-
-    context_payload, context_scales = qkv_quant(main_x, context_tokens)
+    context_tokens = pl.cast(CONTEXT_ROWS, pl.INT32)
+    context_payload = pl.create_tensor([T_PAD, D], dtype=pl.FP8E4M3FN)
+    context_scales = pl.create_tensor([1, T_PAD * (D // MX_GROUP)], dtype=pl.FP8E8M0)
+    # The recurrent builder assigns a different phase to each of the
+    # eight steps. A restored request can reuse a sequence position.
+    with pl.spmd(16, name_hint="draft_context", sync_start=True):
+        draft_exchange(
+            projected,
+            main_norm_weight,
+            context_window,
+            context_status,
+            context_payload,
+            context_scales,
+            rank,
+            pl.cast(1, pl.INT32),
+        )
     for layer in pl.range(DSPARK_DRAFT_LAYERS):
         weight_layer = layer % DRAFT_WEIGHT_BANK_SIZE
         layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = wkv_scale[weight_layer]

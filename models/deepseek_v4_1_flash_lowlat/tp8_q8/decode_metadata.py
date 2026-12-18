@@ -27,7 +27,6 @@ from ..decode_metadata import (
     C1A_TABLE_DYN,
     C2A_TABLE_DYN,
     HC_MULT,
-    MAIN_IN,
     PADDED_ROWS,
     PREPARE_STARTS,
     QUERY_ROWS,
@@ -212,7 +211,6 @@ def decode_accept(
     last_sampled: pl.Tensor[[DECODE_BATCH], pl.INT64],
     anchor_ids: pl.Tensor[[DECODE_BATCH], pl.INT64],
     first_query_positions: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    target_hidden_padded: pl.Tensor[[PADDED_ROWS, MAIN_IN], pl.BF16],
     block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, DECODE_BATCH, TABLE_DYN], pl.INT32],
     rope_cos_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
     rope_sin_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
@@ -313,7 +311,9 @@ def decode_accept(
                 first = pl.cast((anchor + accepted) * can_draft, pl.INT32)
                 pl.write(first_query_positions, [request], first)
                 pl.write(original_anchors, [request], anchor)
-    for core in pl.spmd(64, name_hint="accept_rows"):
+    # The eight target rows and seven draft queries all fit in the
+    # first sixteen lanes of one 64-lane wave.
+    for core in pl.spmd(16, name_hint="accept_rows"):
         for work in pl.range(core, ACCEPT_ROW_WORK, 64):
             if work < TARGET_ROWS:
                 request = work // ROWS
@@ -360,4 +360,3 @@ def decode_accept(
                     sin = rope_sin_table[position : position + 1, :]
                 query_rope_cos[row : row + 1, :] = cos
                 query_rope_sin[row : row + 1, :] = sin
-    return target_hidden_padded[:TARGET_ROWS, :]

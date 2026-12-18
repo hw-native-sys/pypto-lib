@@ -84,6 +84,14 @@ The layer chain advances the Vector buffers once per iteration, including the dr
 
 For greedy decoding, the target and draft heads move FP32 projection results from L0C into UB. Vector lanes round to BF16 before comparing target logits or adding the recurrent draft scores. Ties select the smallest global vocabulary ID. The draft head performs all seven dependent Markov iterations and publishes one-hot proposal distributions.
 
+### Projecting the draft context during verification
+
+The input to the three draft KV layers consists of the captured target rows from layers 36 through 38. These rows are available before acceptance. The Vector lanes quantize all 15,360 columns while the Cubes project the verification logits. After sending the logits to UB, twenty Cubes per rank project 32 columns apiece. Each rank owns 640 of the 5,120 output columns, with the full K reduction on one Cube.
+
+The two heads use the same CCEC implementation in `draft_exchange.hpp`. Two Vector lanes per token send the BF16 shard to the eight ranks. Both lanes check every word in their local copy before computing RMSNorm. Each quantizes half the row and writes the MX data and scales used by all three KV projections. Sixteen other Vector lanes can prepare the accepted rows and the positions of the seven new queries concurrently.
+
+The exchange uses the unused end of the Markov window. Its ticket is the one-based step within the recorded group. Slots 1 through 8 remain distinct across the boundary from one group to the next, even when a request restores a previous token position. A missing shard marks a fault for the final vote.
+
 ### Full-distribution sampling
 
 `sample_target.cpp` projects each rank's vocabulary shard and rounds the logits to BF16. The rank sends each segment once to the rank that owns its verification row. That owner uses all 64 Vector lanes for one distribution. It sends each peer a single 64-bit value containing the position ticket, decision flag and chosen token. The eight rows belong to the same request.

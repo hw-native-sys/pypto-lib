@@ -11,6 +11,8 @@
 // lowest global ID settling exact ties. Keep the original acceptance.
 
 #include "vocab.hpp"
+#define PROJECT_DRAFT_CONTEXT
+#include "draft_exchange.hpp"
 #include "score_inbox.hpp"
 
 namespace fast::scores {
@@ -54,17 +56,36 @@ template <int Count> __aicore__ inline void stripe(__ubuf__ Logit *data, __ubuf_
 }
 #endif
 } // namespace fast::scores
+namespace fast::target_arg {
+enum : int {
+    Selected,
+    Weight,
+    Proposals,
+    Positions,
+    Hidden,
+    Projection,
+    ProjectionScales,
+    Window,
+    Decisions,
+    Payload,
+    Codes,
+    Columns,
+    Rank,
+    Size,
+    Context
+};
+} // namespace fast::target_arg
 namespace fast::head {
 #ifdef __DAV_VEC__
 constexpr int Candidates = 8192, Partial = 16384;
 __aicore__ inline void select(args_t a, int tile, int lane) {
     using namespace scores;
-    int i = 2 * tile + lane, token = i / 8, peer = i & 7, me = (int)a[6];
-    auto win = (__gm__ uint64_t *)arg<bfloat16_t>(a, 4);
-    auto ctx = (__gm__ uint64_t *)a[8];
+    int i = 2 * tile + lane, token = i / 8, peer = i & 7, me = (int)a[target_arg::Rank];
+    auto win = (__gm__ uint64_t *)arg<bfloat16_t>(a, target_arg::Window);
+    auto ctx = (__gm__ uint64_t *)a[target_arg::Context];
     auto remote = (__gm__ uint64_t *)(ctx[2 + peer] - ctx[2 + me] + (uint64_t)win);
     const int first = me * Shard + tile * vocab::Columns;
-    int pos = fresh_count(arg<int32_t>(a, 3));
+    int pos = fresh_count(arg<int32_t>(a, target_arg::Positions));
     uint32_t tag = (((uint32_t(pos) * 8 + 1) % 32767) + 1) << 17;
     if (!peer)
         zero_pad();
@@ -92,13 +113,13 @@ __aicore__ inline void select(args_t a, int tile, int lane) {
     dsb(DSB_DDR);
     if (!peer) {
         const int id = receive(win + token * 64, tag);
-        auto proposal = arg<int32_t>(a, 2) + token * 8;
+        auto proposal = arg<int32_t>(a, target_arg::Proposals) + token * 8;
         dcci((__gm__ void *)proposal, cache_line_t::SINGLE_CACHE_LINE);
         auto answer = (__ubuf__ int32_t *)Zeros;
         answer[0] = id;
         answer[1] = proposal[1] < 0 ? 0 : (id == proposal[0] ? 1 : -1);
         order<PIPE_S, PIPE_MTE3>();
-        to_gm((bytes)(arg<int32_t>(a, 5) + token * 8), Zeros, 1, 32, 32);
+        to_gm((bytes)(arg<int32_t>(a, target_arg::Decisions) + token * 8), Zeros, 1, 32, 32);
     }
 }
 #endif
@@ -109,15 +130,19 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *a) {
 #ifdef __DAV_CUBE__
     auto ctrl = get_ctrl();
     set_ctrl(sbitset0(ctrl, 51));
-    vocab::project(arg(a, 0), arg(a, 1), tile);
+    vocab::project(arg(a, target_arg::Selected), arg(a, target_arg::Weight), tile);
     // Each AIV receives four contiguous rows. The last tile's inactive
     // columns are masked by stripe before they enter the reduction.
     give_result<vocab::Columns, 8, 1>(0, 0);
     send2<PIPE_FIX>(1);
     pipe_barrier(PIPE_ALL);
+    draft_context::project<target_arg::Hidden, target_arg::Payload>(a, tile);
+    pipe_barrier(PIPE_ALL);
     set_ctrl(ctrl);
 #else
-    head::select(a, tile, get_sub_block_id(a));
+    int lane = get_sub_block_id(a);
+    draft_context::pack<target_arg::Hidden, target_arg::Payload>(a, tile, lane);
+    head::select(a, tile, lane);
     pipe_barrier(PIPE_ALL);
 #endif
 }

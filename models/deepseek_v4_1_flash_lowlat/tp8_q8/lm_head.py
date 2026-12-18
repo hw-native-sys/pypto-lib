@@ -12,6 +12,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 from ..config import T_PAD, D
+from ..dspark_drafter import MAIN_IN
 from . import INCLUDES, KERNELS
 
 
@@ -27,8 +28,14 @@ def target_head(
     weight: pl.Tensor,
     proposals: pl.Tensor,
     pos: pl.Tensor,
+    captured: pl.Tensor,
+    projection: pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN, pl.NZ],
+    projection_scales: pl.Tensor,
     win: pl.InOut[pld.DistributedTensor],
     out: pl.Out[pl.Tensor],
+    context_bytes: pl.Out[pl.Tensor],
+    context_codes: pl.Out[pl.Tensor],
+    draft_columns: pl.Out[pl.Tensor],
     rank: pl.Scalar[pl.INT32],
     size: pl.Scalar[pl.INT32],
 ): ...
@@ -90,10 +97,16 @@ def sample_target(
     top_ps: pl.Tensor,
     seeds: pl.Tensor,
     state: pl.Tensor,
+    captured: pl.Tensor,
+    projection: pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN, pl.NZ],
+    projection_scales: pl.Tensor,
     win: pl.InOut[pld.DistributedTensor],
     done: pl.InOut[pld.DistributedTensor],
     scratch: pl.Out[pl.Tensor],
     decisions: pl.Out[pl.Tensor],
+    context_bytes: pl.Out[pl.Tensor],
+    context_codes: pl.Out[pl.Tensor],
+    draft_columns: pl.Out[pl.Tensor],
     rank: pl.Scalar[pl.INT32],
     size: pl.Scalar[pl.INT32],
 ): ...

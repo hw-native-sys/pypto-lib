@@ -9,6 +9,8 @@
 // One full target projection, eight independent filtered distributions,
 // and the exact speculative acceptance and correction for every row.
 #include "vocab.hpp"
+#define PROJECT_DRAFT_CONTEXT
+#include "draft_exchange.hpp"
 #include "sampling.hpp"
 
 namespace fast::target_arg {
@@ -23,10 +25,16 @@ enum : int {
     TopP,
     Seeds,
     State,
+    Hidden,
+    Projection,
+    ProjectionScales,
     Window,
     Status,
     Scratch,
     Decisions,
+    Payload,
+    Codes,
+    Columns,
     Rank,
     Size,
     Context
@@ -312,8 +320,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *a) {
     vocab::project(arg(a, target_arg::Selected), arg(a, target_arg::Weight), tile);
     give_result<vocab::Columns, 8, 1>(0, 0);
     send2<PIPE_FIX>(1);
+    pipe_barrier(PIPE_ALL);
+    draft_context::project<target_arg::Hidden, target_arg::Payload>(a, tile);
 #else
     int lane = get_sub_block_id(a);
+    draft_context::pack<target_arg::Hidden, target_arg::Payload>(a, tile, lane);
     auto win = (bytes)arg<bfloat16_t>(a, target_arg::Window);
     verify::publish(a, win, tile, lane);
     verify::verify(a, win, tile * 2 + lane);
