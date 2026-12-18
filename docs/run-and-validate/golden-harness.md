@@ -15,7 +15,8 @@ correctness-validation path. Its public entry points are exported from
 
 ## Describe the arguments
 
-The `specs` list must use the same order and names as the kernel parameters.
+The `specs` list must use the same order and names as the kernel's runtime
+parameters. Supply compile-time arguments separately through `constexpr`.
 
 ### TensorSpec
 
@@ -66,12 +67,11 @@ represents a scalar kernel argument. The harness stores it as a
 zero-dimensional PyTorch tensor and converts it to the runtime ABI form during
 dispatch. The name and position must still match the kernel signature.
 
-A `@pl.jit` kernel normally specializes scalar values into the artifact. Set
-`compile_runtime=True` when dispatches must supply different values to the same
-artifact. If any scalar is marked, `run` compiles from the JIT function's
-fully annotated signature, passes marked scalars as `pl.RUNTIME`, and keeps
-unmarked scalars specialized to their `value`. Every tensor parameter therefore
-needs a complete `pl.Tensor[[shape...], dtype]` annotation on this path.
+Set `compile_runtime=True` to pass a scalar as `pl.RUNTIME` during JIT
+compilation and supply its value at dispatch. If any scalar is marked, `run`
+compiles from the JIT function's fully annotated signature and forwards
+unmarked scalar values by name. Every tensor parameter therefore needs a
+complete `pl.Tensor[[shape...], dtype]` annotation on this path.
 
 For an L3 benchmark that retains persistent windows, set `benchmark_step` when
 the scalar must advance with every physical dispatch. Dispatch `i`, including
@@ -96,6 +96,34 @@ that generated task arguments forward it.
 
 See [`golden/spec.py`](../../golden/spec.py) for the complete dtype and
 resident-tensor contract.
+
+### Compile-time arguments
+
+Pass the `@pl.jit` function directly to `run` and bind its `pl.constexpr`
+parameters by name. Golden forwards these values to `fn.compile`. They have
+no slot in the runtime argument list or the golden function's input dictionary.
+
+```python
+result = run(
+    fn=o_proj_validation,
+    specs=build_o_proj_specs(active, pad_to_tile=padded, prefill=prefill),
+    constexpr={"prefill": prefill},
+    config={"backend_type": "a5"},
+    a5_default_runtime="host_build_graph",
+    compile_only=True,
+)
+```
+
+In the [output projection example](../../models/deepseek_v4_1_flash/o_proj.py),
+`num_tokens` is a runtime scalar and the token dimensions are dynamic. With
+the same compile settings, the JIT can reuse one program per `prefill` value
+in the same process. Golden checks each case against the compiled signature,
+including cache hits. An IR program is already specialized, so `run` rejects
+compile-time arguments for it. When replaying with `runtime_dir`, select an
+artifact built with the desired constants because replay skips compilation.
+The example requests a separate build directory for each case when saving
+multiple snapshots with `--save-data`, so each case keeps its own inputs and
+reference outputs.
 
 ## Write the golden function
 

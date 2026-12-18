@@ -2892,7 +2892,7 @@ def build_o_proj_specs(
              for name, shape, dtype in shapes]
     return specs + [
         TensorSpec("output", [tokens, D], torch.bfloat16, init_value=13.0),
-        ScalarSpec("num_tokens", torch.int32, active_tokens),
+        ScalarSpec("num_tokens", torch.int32, active_tokens, compile_runtime=True),
     ]
 
 
@@ -2975,17 +2975,22 @@ if __name__ == "__main__":
         parser.error("--runtime-dir replays one case; combine it with --tokens")
     for active, padded, prefill in cases:
         print(f"[O_PROJ] active={active}, padded={padded}, prefill={prefill}", flush=True)
+        config = dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device)
+        if args.save_data and not args.compile_only and len(cases) > 1:
+            from pypto.ir.compile import make_default_output_dir
+
+            # Each saved input and golden snapshot lives under its own build directory.
+            config["save_kernels_dir"] = make_default_output_dir("o_proj_validation")
         result = run(
             a5_default_runtime="host_build_graph",
-            fn=o_proj_validation.specialize(num_tokens=pl.RUNTIME, prefill=prefill),
+            fn=o_proj_validation,
+            constexpr={"prefill": prefill},
             specs=build_o_proj_specs(active, pad_to_tile=padded, prefill=prefill),
             golden_fn=golden_o_proj_validation,
             compare_fn={
                 "output": functools.partial(compare_o_proj, compare=ratio_allclose(atol=1e-2, rtol=1.0 / 128)),
             },
-            config={
-                "backend_type": args.backend_type, "execution_mode": args.execution_mode, "device_id": args.device,
-            },
+            config=config,
             compile_only=args.compile_only,
             runtime_dir=args.runtime_dir,
             save_data=args.save_data,

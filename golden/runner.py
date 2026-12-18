@@ -2969,7 +2969,9 @@ def _has_distributed_param(fn: Any) -> bool:
 
 
 def _jit_entry(
-    fn: Any, specs: list[TensorSpec | ScalarSpec]
+    fn: Any,
+    specs: list[TensorSpec | ScalarSpec],
+    constexpr: Mapping[str, Any] | None = None,
 ) -> tuple[
     Callable[[Any, Any], Any],
     Callable[[list[ScalarSpec], Path | None], Any],
@@ -2977,13 +2979,23 @@ def _jit_entry(
 ]:
     """``(compile_step, prologue, label)`` for a ``@pl.jit`` callable.
 
-    The prologue resolves the scalar values the specialization key needs and
-    hands them to the compile step.
+    The prologue resolves scalar inputs. Only the compile step consumes
+    the separate constexpr bindings.
     """
+    constants = constexpr or {}
 
     def _prologue(
         scalar_specs: list[ScalarSpec], data_dir: Path | None
     ) -> dict[str, ScalarSpec]:
+        if constants:
+            # Signature compilation can silently ignore an unknown keyword.
+            names = getattr(fn, "param_names", None)
+            spec_names = {spec.name for spec in specs}
+            for name in constants:
+                if name == "config" or name in spec_names:
+                    raise ValueError(f"constexpr argument {name!r} conflicts with config or specs")
+                if names is not None and name not in names:
+                    raise ValueError(f"unknown constexpr argument {name!r}")
         compile_scalars = _effective_scalar_specs(scalar_specs, data_dir)
         # A stepped scalar must survive specialization as a runtime parameter;
         # a literal-specialized one would bake dispatch 0's value into the code.
@@ -3001,8 +3013,7 @@ def _jit_entry(
 
             # pl.RUNTIME and external DistributedTensor parameters require
             # annotation-driven signature compilation: omit every tensor sample
-            # and provide all scalar parameters by name. Unmarked scalars retain
-            # their literal specialization semantics.
+            # and provide all scalar parameters by name.
             scalar_compile_args = {
                 spec.name: (
                     pl.RUNTIME
@@ -3011,16 +3022,18 @@ def _jit_entry(
                 )
                 for spec in scalar_specs
             }
-            return fn.compile(config=cfg, **scalar_compile_args)
-        # Dummy args carry shape/dtype and scalar values into the specialization
-        # key; real tensors of the same shape hit the same JIT cache entry at
-        # dispatch.
+            return fn.compile(config=cfg, **scalar_compile_args, **constants)
+        # Sample tensors supply the shapes and dtypes for argument binding.
         dummy_args = [
             compile_scalars[spec.name].to_python()
             if isinstance(spec, ScalarSpec)
             else torch.empty(spec.upload_shape if spec.upload_shape is not None else spec.shape, dtype=spec.dtype)
             for spec in specs
         ]
+        if constants:
+            # A constexpr can appear between runtime parameters in the signature.
+            samples = {spec.name: arg for spec, arg in zip(specs, dummy_args, strict=True)}
+            return fn.compile(config=cfg, **samples, **constants)
         return fn.compile(*dummy_args, config=cfg)
 
     return _compile, _prologue, "JIT compile"
@@ -3044,6 +3057,7 @@ def run(
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
+    constexpr: Mapping[str, Any] | None = None,
 ) -> RunResult:
     """Compile *fn*, run it on device, and validate against golden.
 
@@ -3058,7 +3072,10 @@ def run(
             An explicit PassContext or PYPTO_LIB_A5_RUNTIME overrides this default.
             When omitted, PyPTO selects its usual runtime.
         specs: :class:`TensorSpec` / :class:`ScalarSpec` list in *fn*'s
-            parameter order. A mismatched order is rejected, never reordered.
+            runtime parameter order. A mismatched order is rejected, never reordered.
+        constexpr: Named ``pl.constexpr`` arguments for fresh JIT compilation.
+            Omit these parameters from *specs*. Replay uses the values already
+            compiled into *runtime_dir*.
         golden_fn: ``golden_fn(values)`` that fills outputs in-place; *values*
             maps spec name to tensor clone or Python scalar. Ignored when
             *golden_data* is set; if neither is given, validation is skipped.
@@ -3115,10 +3132,16 @@ def run(
     Returns:
         :class:`RunResult`.
     """
+    if constexpr is not None and not isinstance(constexpr, Mapping):
+        return RunResult(passed=False, error="constexpr must map parameter names to compile-time values")
     # A JITFunction exposes compile(); a @pl.program class evaluates to an
     # ir.Program, which does not.
-    entry = _jit_entry if callable(getattr(fn, "compile", None)) else _program_entry
-    compile_step, prologue, compile_label = entry(fn, specs)
+    if callable(getattr(fn, "compile", None)):
+        compile_step, prologue, compile_label = _jit_entry(fn, specs, constexpr)
+    elif constexpr:
+        return RunResult(passed=False, error="constexpr arguments require a JIT function")
+    else:
+        compile_step, prologue, compile_label = _program_entry(fn, specs)
     preparation = nullcontext()
     if count := os.environ.get("PYPTO_CI_DEVICE_COUNT"):
         from ci_device import prepare_dispatch
