@@ -47,7 +47,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= config.EP_SIZ
 
 
 from config import FLASH as M
-from config import CP_SIZE, EP_SIZE, SUPPORTED_EP_SIZES
+from config import CP_SIZE, EP_SIZE, SUPPORTED_EP_SIZES, T_DYN
 from config import MOE_TOKENS, MOE_RECV_MAX
 from mega_moe import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
@@ -262,7 +262,7 @@ def prefill_moe(
 
 @pl.jit(auto_scope=False)
 def l2_prefill_megamoe(
-    previous: pl.Tensor[[VALIDATION_TOKENS, D], pl.BF16],
+    previous: pl.Tensor[[T_DYN, D], pl.BF16],
     residual: pl.Tensor[[VALIDATION_TOKENS, HC_MULT, D], pl.BF16],
     prev_post_mix: pl.Tensor[[VALIDATION_TOKENS, HC_MULT, 1], pl.FP32],
     prev_residual_mix: pl.Tensor[[VALIDATION_TOKENS, HC_MULT, HC_MULT], pl.FP32],
@@ -294,6 +294,8 @@ def l2_prefill_megamoe(
     next_pre_mix: pl.Out[pl.Tensor[[VALIDATION_TOKENS, HC_MULT, 1], pl.FP32]],
     ep_rank: pl.Scalar[pl.INT32],
 ):
+    # Keep the HC schedule dynamic for partial tiles and empty ranks.
+    previous.bind_dynamic(0, T_DYN)
     correction_bias.bind_dynamic(0, BIAS_DYN)
     num_active = pl.read(num_tokens, [ep_rank])
     prefill_moe(
@@ -311,7 +313,7 @@ def l2_prefill_megamoe(
 
 @pl.jit.host
 def l3_prefill_megamoe(
-    previous: pl.Tensor[[EP_SIZE, VALIDATION_TOKENS, D], pl.BF16],
+    previous: pl.Tensor[[EP_SIZE, T_DYN, D], pl.BF16],
     residual: pl.Tensor[[EP_SIZE, VALIDATION_TOKENS, HC_MULT, D], pl.BF16],
     prev_post_mix: pl.Tensor[[EP_SIZE, VALIDATION_TOKENS, HC_MULT, 1], pl.FP32],
     prev_residual_mix: pl.Tensor[[EP_SIZE, VALIDATION_TOKENS, HC_MULT, HC_MULT], pl.FP32],
@@ -342,6 +344,7 @@ def l3_prefill_megamoe(
     next_pre_mix: pl.Out[pl.Tensor[[EP_SIZE, VALIDATION_TOKENS, HC_MULT, 1], pl.FP32]],
     moe_epoch: pl.Scalar[pl.INT32],
 ):
+    previous.bind_dynamic(1, T_DYN)
     correction_bias.bind_dynamic(1, BIAS_DYN)
     moe_workspace_buf = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     rank_count = pld.world_size()

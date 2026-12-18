@@ -982,28 +982,17 @@ __aicore__ __forceinline__ void qkv_projection(
     constexpr bool kSameN = !kSingleMBlock && kFullWorkers;
     static_assert(!kSameN || (BLOCK_N == 112 && SHAPE_N == 16 * BLOCK_N &&
                   kNumAICores % (SHAPE_N / BLOCK_N) == 0));
-#ifdef MHC_QKV
-    // One down-projection tile per active cluster. N64 fits the full
-    // K5120 weight panel and its scales alongside the activation ring.
-    // For N112, stage the first 12 K256 panels and stream the rest.
-    constexpr bool kKeepWeight = kOneTask && kTileM <= 128;
-    constexpr uint32_t kEarlyBlocks = kKeepWeight ? kNumKBlocks :
-        (kSameN ? 9u : (kOneTask && kTileM == 256 ? 12u : 0u));
-#else
-    constexpr bool kKeepWeight = false;
     constexpr uint32_t kEarlyBlocks = kSameN ? 9u : 0u;
-#endif
-    constexpr uint32_t kNumL0Stages = 2, kNumL1SFStages = kWideK || kKeepWeight ? 1 : 2;
+    constexpr uint32_t kNumL0Stages = 2, kNumL1SFStages = kWideK ? 1 : 2;
     constexpr uint32_t kNumL1Stages = kWideK ? 5 : 4, kSFPairsPerKBlock = BLOCK_K / MX_SF_DIVISOR;
-    constexpr uint32_t kScaleBlocks = kWideK || kKeepWeight ? kNumKBlocks : kNumL1Stages;
-    constexpr uint32_t kWeightStages = kSameN ? kEarlyBlocks + kNumL1Stages :
-        (kEarlyBlocks ? kEarlyBlocks : kNumL1Stages);
+    constexpr uint32_t kScaleBlocks = kWideK ? kNumKBlocks : kNumL1Stages;
+    constexpr uint32_t kWeightStages = kEarlyBlocks + kNumL1Stages;
     // Each activation credit retires its paired weight read on MTE1.
     // A longer weight ring therefore cannot overwrite a live panel.
     static_assert(kWeightStages >= kNumL1Stages && kWeightStages <= kNumKBlocks);
     constexpr uint32_t kChunkSFK = kScaleBlocks * kSFPairsPerKBlock;
     static_assert(kNumKBlocks % kNumL1Stages == 0 && kNumKBlocks % kScaleBlocks == 0);
-    constexpr bool kDirectWeight = kSameN || kKeepWeight || (kOneTask && (kTileM <= 32 || kTileM == 256));
+    constexpr bool kDirectWeight = kSameN || (kOneTask && (kTileM <= 32 || kTileM == 256));
     constexpr auto kL2CtrlA = asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlB = kSingleMBlock ? asc_load_l2_cache_mode::NOTALLOC_KEEP : asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM;
     constexpr auto kL2CtrlStoreCd = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
@@ -1047,16 +1036,8 @@ __aicore__ __forceinline__ void qkv_projection(
                 const uint32_t first_column = peek.get_global_n_idx(n_block_idx);
                 load_nd_panel<BLOCK_N, kEarlyBlocks * BLOCK_K>(
                     l1b.addr, gm_b.index(first_column, 0).ptr(), BLOCK_N, gm_b.stride_outer);
-                if constexpr (kKeepWeight)
-                    load_mx_scales<kChunkSFK, kL2CtrlB>(
-                        l1_sfb.addr, gm_sfb.index(first_column, 0), BLOCK_N, kChunkSFK);
             }
         }
-#ifdef MHC_QKV
-        // Retire both credits even if this worker has no down projection.
-        wait_intra_block(PIPE_MTE2, 0, kProjectionInputReady);
-        wait_intra_block(PIPE_MTE2, 1, kProjectionInputReady);
-#endif
 
         for (bool has_task = scheduler.get_next_block(m_block_idx, n_block_idx); has_task;
              has_task = not kOneTask and scheduler.get_next_block(m_block_idx, n_block_idx)) {
@@ -1079,7 +1060,7 @@ __aicore__ __forceinline__ void qkv_projection(
                 const uint32_t weight_stage = kSameN ?
                     (k_block_idx < kEarlyBlocks ? k_block_idx : kEarlyBlocks + l1_stage_idx) :
                     k_block_idx % kWeightStages;
-                if constexpr (kDirectWeight && !kKeepWeight) {
+                if constexpr (kDirectWeight) {
                     if (k_block_idx >= kEarlyBlocks)
                         load_nd_panel<BLOCK_N, BLOCK_K>(
                             l1b[weight_stage].addr, gm_b.index(n_idx, k_idx).ptr(), BLOCK_N, gm_b.stride_outer);
@@ -1089,9 +1070,8 @@ __aicore__ __forceinline__ void qkv_projection(
                     wait<PIPE_MTE1, PIPE_MTE2>(kSFEmpty, sf_stage_idx);
                     load_mx_scales<kChunkSFK, kL2CtrlA>(
                         l1_sfa[sf_stage_idx].addr, sfa.index(0, k_block_idx * kSFPairsPerKBlock), actual_m, kChunkSFK);
-                    if constexpr (!kKeepWeight)
-                        load_mx_scales<kChunkSFK, kL2CtrlB>(
-                            l1_sfb[sf_stage_idx].addr, sfb.index(0, k_block_idx * kSFPairsPerKBlock), BLOCK_N, kChunkSFK);
+                    load_mx_scales<kChunkSFK, kL2CtrlB>(
+                        l1_sfb[sf_stage_idx].addr, sfb.index(0, k_block_idx * kSFPairsPerKBlock), BLOCK_N, kChunkSFK);
                     notify<PIPE_MTE2, PIPE_MTE1>(kSFFull, sf_stage_idx);
                 }
 
@@ -1475,17 +1455,8 @@ constexpr uint32_t kUpOffset = kDownScaleOffset + kQKVDim * (kHidden / 32);
 
 
 namespace qkv_args {
-#ifdef MHC_QKV
-// The down projection uses the dead BF16 activation buffer. Its
-// all-core FIX barrier precedes the writes to the latent buffers,
-// so those can reuse the FP8 payload and its scale storage.
-constexpr int kWeights = 9, kNorm = 10, kRope = 11, kRows = 12, kSlots = 13, kWindow = 14;
-constexpr int kInput = 19, kDown = 20, kInputScale = 22, kQuery = 23;
-constexpr int kLatent = kInput, kLatentScale = kInputScale;
-#else
 constexpr int kInput = 0, kInputScale = 1, kWeights = 2, kNorm = 3, kRope = 4, kRows = 5, kSlots = 6;
 constexpr int kWindow = 7, kDown = 8, kLatent = 9, kLatentScale = 10, kQuery = 11;
-#endif
 }  // namespace qkv_args
 
 __aicore__ inline __gm__ Tensor* tensor(__gm__ int64_t* args, uint32_t index) {
@@ -1562,13 +1533,7 @@ template<uint32_t QueryWidth, bool FullWorkers>
 __aicore__ inline void dispatch_qkv(
     __gm__ int64_t* args, __gm__ Tensor* scale_desc, __gm__ Tensor* query_desc, uint32_t core, uint32_t workers, uint32_t lane
 ) {
-#ifdef MHC_FIXED_ROWS
-    constexpr uint32_t rows = MHC_FIXED_ROWS;
-    if (query_desc->shapes[0] != rows)
-        trap();
-#else
     const uint32_t rows = query_desc->shapes[0];
-#endif
     if (rows <= kNarrowTileRows) {
         qkv<QueryWidth, kNarrowTileRows, true, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
     } else if (rows <= kCompactTileRows) {
@@ -1589,31 +1554,18 @@ __aicore__ inline void project(__gm__ int64_t* args, uint32_t core, uint32_t wor
     const uint32_t workers = FullWorkers ? kNumAICores : worker_count;
     auto* scale_desc = tensor(args, qkv_args::kInputScale);
     auto* query_desc = tensor(args, qkv_args::kQuery);
-#ifdef MHC_QKV
-    if (query_desc->shapes[1] != kQWidth)
-        trap();
-#else
     if (query_desc->shapes[1] == kIndexedQWidth) {
         dispatch_qkv<kIndexedQWidth, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
         return;
     }
-#endif
     dispatch_qkv<kQWidth, FullWorkers>(args, scale_desc, query_desc, core, workers, lane);
 }
 
 }  // namespace
 
-#ifdef MHC_QKV
-__aicore__ inline void project_query(__gm__ int64_t* args) {
-#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
-#endif
     const auto core = get_block_idx(args);
-#ifdef MHC_FIXED_ROWS
-    constexpr uint32_t workers = kNumAICores;
-#else
     const auto workers = get_block_num(args);
-#endif
     const auto ctrl = get_ctrl();
     asc_init();
 #if defined(__DAV_VEC__)

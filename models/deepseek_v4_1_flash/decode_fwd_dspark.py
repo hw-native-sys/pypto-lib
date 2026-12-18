@@ -613,6 +613,8 @@ def l2_decode_fwd_dspark(
     committed: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ) -> None:
+    # Keep the unused EPLB maps two-dimensional for the route kernels.
+    unused_l2p = pl.reshape(slot_ids, [DECODE_BATCH, 1])
     _decode_fwd_dspark_body(
         slot_ids, generations, wqkv, wqkv_indexed, draft_wqkv,
         target_embedding_weight, target_window_table, target_c2a_table, target_c1a_table,
@@ -655,7 +657,7 @@ def l2_decode_fwd_dspark(
         context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
         draft_head_hidden, draft_ids, confidences, committed,
         rank,
-        slot_ids, slot_ids, slot_ids, slot_ids, slot_ids,
+        unused_l2p, slot_ids, unused_l2p, slot_ids, slot_ids,
         use_eplb=False, use_accept_control=False,
     )
 
