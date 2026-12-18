@@ -75,8 +75,11 @@ from golden import TensorSpec
 specs = prefill_fwd.build_tensor_specs(num_tokens=64, active_ranks=2)
 assert all(isinstance(s, TensorSpec) for s in specs)
 assert [s.name for s in specs] == prefill_fwd.l3_prefill_fwd._param_names()
-assert prefill_fwd.l3_prefill_fwd._param_names()[-2:] == ['num_tokens_per_owner', 'logit_row_indices']
-assert decode_fwd.l3_decode_fwd._param_names()[-2:] == ['num_tokens_per_owner', 'logit_row_indices']
+for entry in (prefill_fwd.l3_prefill_fwd, decode_fwd.l3_decode_fwd):
+    names = entry._param_names()
+    first_cache = names.index('kv_cache')
+    assert names[first_cache - 2:first_cache] == ['num_tokens_per_owner', 'logit_row_indices']
+    assert names.index('attn_sink') < first_cache < names.index('pre_hc_hidden_out')
 assert decode_fwd.l2_decode_fwd._param_names()[-2:] == ['num_tokens', 'my_rank']
 """
     result = subprocess.run(
