@@ -405,40 +405,116 @@ __aicore__ inline void swiglu(__ubuf__ float *pair, __ubuf__ float *hid, int slo
         vector_s32 packed_rows, row_ids;
         vbr(packed_rows, 0);
         vci(row_ids, 0, INC_ORDER);
-        for (uint16_t r = 0; r < ActRows; ++r) {
-            vector_f32 g, u, neg, den, h;
-            vector_bf16 gate, up;
 #ifdef BOUND_LAYER_VIEWS
-            vlds(gate, (__ubuf__ bfloat16_t *)pair, r * N, UNPK_B16);
-            vlds(up, (__ubuf__ bfloat16_t *)pair, r * N + N / 2, UNPK_B16);
+        // Keep the producer loop explicit. Folding the one full group
+        // into a single straight-line VF changes CCEC scheduling.
+        constexpr int Bundle = 8;
+        static_assert(ActRows == Bundle);
+        // One exponent for every 32 BF16-rounded activations.
+        // Keep the eight rows resident until all 16 peaks are ready.
+        auto low = pset_b32(PAT_VL32);
+        MaskReg high;
+        pnot(high, low, p);
+        vector_u32 half_offset, high_index;
+        vshrs(half_offset, (vector_u32 &)row_ids, (uint16_t)5, p, MODE_ZEROING);
+        vshls(half_offset, half_offset, (uint16_t)3, p, MODE_ZEROING);
+        vadds(high_index, (vector_u32 &)row_ids, (uint32_t)Bundle, p, MODE_ZEROING);
 #else
-            vlds(g, pair, r * N, NORM);
-            vlds(u, pair, r * N + N / 2, NORM);
-            vcvt(gate, g, p, ROUND_R, RS_DISABLE, PART_EVEN);
-            vcvt(up, u, p, ROUND_R, RS_DISABLE, PART_EVEN);
+        constexpr int Bundle = 1;
 #endif
-            vcvt(g, gate, p, PART_EVEN);
-            vcvt(u, up, p, PART_EVEN);
-            vmins(g, g, 10.0f, p, MODE_ZEROING);
-            vmins(u, u, 10.0f, p, MODE_ZEROING);
-            vmaxs(u, u, -10.0f, p, MODE_ZEROING);
-            vmuls(neg, g, -1.0f, p, MODE_ZEROING);
-            vexp(den, neg, p, MODE_ZEROING);
-            vadd(den, den, one, p, MODE_ZEROING);
-            vdiv(den, one, den, p, MODE_ZEROING);
-            vmul(h, g, den, p, MODE_ZEROING);
-            vmul(h, h, u, p, MODE_ZEROING);
-            // Each half can belong to a different expert. The coefficients
-            // are already zero on rows which did not choose that expert.
-            vector_f32 lo, hi, prob;
-            vlds(lo, hid, slot0 * 16 + r, BRC_B32);
-            vlds(hi, hid, slot1 * 16 + r, BRC_B32);
-            vsel(prob, lo, hi, pset_b32(PAT_VL32));
-            vmul(h, h, prob, p, MODE_ZEROING);
-            vector_bf16 rounded;
-            vcvt(rounded, h, p, ROUND_R, RS_DISABLE, PART_EVEN);
-            vcvt(h, rounded, p, PART_EVEN);
-            QUANT_TWO_GROUPS(h, (row)Data, (row)Scale, r)
+        for (uint16_t base = 0; base < ActRows; base += Bundle) {
+#ifdef BOUND_LAYER_VIEWS
+            vector_f32 activations[Bundle], peaks[Bundle], unused;
+#endif
+#pragma unroll
+            for (uint16_t j = 0; j < Bundle; ++j) {
+                uint16_t r = base + j;
+                vector_f32 g, u, neg, den, h;
+                vector_bf16 gate, up;
+#ifdef BOUND_LAYER_VIEWS
+                vlds(gate, (__ubuf__ bfloat16_t *)pair, r * N, UNPK_B16);
+                vlds(up, (__ubuf__ bfloat16_t *)pair, r * N + N / 2, UNPK_B16);
+#else
+                vlds(g, pair, r * N, NORM);
+                vlds(u, pair, r * N + N / 2, NORM);
+                vcvt(gate, g, p, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(up, u, p, ROUND_R, RS_DISABLE, PART_EVEN);
+#endif
+                vcvt(g, gate, p, PART_EVEN);
+                vcvt(u, up, p, PART_EVEN);
+                vmins(g, g, 10.0f, p, MODE_ZEROING);
+                vmins(u, u, 10.0f, p, MODE_ZEROING);
+                vmaxs(u, u, -10.0f, p, MODE_ZEROING);
+                vmuls(neg, g, -1.0f, p, MODE_ZEROING);
+                vexp(den, neg, p, MODE_ZEROING);
+                vadd(den, den, one, p, MODE_ZEROING);
+                vdiv(den, one, den, p, MODE_ZEROING);
+                vmul(h, g, den, p, MODE_ZEROING);
+                vmul(h, h, u, p, MODE_ZEROING);
+                // Each half can belong to a different expert. The coefficients
+                // are already zero on rows that did not choose that expert.
+                vector_f32 lo, hi, prob;
+                vlds(lo, hid, slot0 * 16 + r, BRC_B32);
+                vlds(hi, hid, slot1 * 16 + r, BRC_B32);
+                vsel(prob, lo, hi, pset_b32(PAT_VL32));
+                vmul(h, h, prob, p, MODE_ZEROING);
+                vector_bf16 rounded;
+                vcvt(rounded, h, p, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(h, rounded, p, PART_EVEN);
+#ifdef BOUND_LAYER_VIEWS
+                activations[j] = h;
+                vector_f32 magnitude, lower_peak, upper_peak;
+                vabs(magnitude, h, p, MODE_ZEROING);
+                vcmax(lower_peak, magnitude, low, MODE_ZEROING);
+                vcmax(upper_peak, magnitude, high, MODE_ZEROING);
+                vintlv(peaks[j], unused, lower_peak, upper_peak);
+#else
+                QUANT_TWO_GROUPS(h, (row)Data, (row)Scale, r)
+#endif
+            }
+#ifdef BOUND_LAYER_VIEWS
+            // Each pair starts as [lower peak, upper peak]. Interleaving
+            // by strides 4, 2 and 1 leaves all eight lower peaks first,
+            // followed by the eight upper peaks in the same row order.
+            vintlv(peaks[0], unused, peaks[0], peaks[4]);
+            vintlv(peaks[1], unused, peaks[1], peaks[5]);
+            vintlv(peaks[2], unused, peaks[2], peaks[6]);
+            vintlv(peaks[3], unused, peaks[3], peaks[7]);
+            vintlv(peaks[0], unused, peaks[0], peaks[2]);
+            vintlv(peaks[1], unused, peaks[1], peaks[3]);
+            vintlv(peaks[0], unused, peaks[0], peaks[1]);
+            vector_s32 codes, bias, inverse;
+            MX_CODE(codes, peaks[0], p)
+            vbr(bias, 254);
+            vsub(inverse, bias, codes, p, MODE_ZEROING);
+            vshls(inverse, inverse, (uint16_t)23, p, MODE_ZEROING);
+#pragma unroll
+            for (uint16_t j = 0; j < Bundle; ++j) {
+                vector_u32 index;
+                vector_f32 factor, v;
+                vector_f8e4m3 q;
+                vadds(index, half_offset, (uint32_t)j, p, MODE_ZEROING);
+                vselr((vector_u32 &)factor, (vector_u32 &)inverse, index);
+                vmul(v, activations[j], factor, p, MODE_ZEROING);
+                vmins(v, v, 448.f, p, MODE_ZEROING);
+                vmaxs(v, v, -448.f, p, MODE_ZEROING);
+                vcvt(q, v, p, ROUND_R, RS_ENABLE, PART_P0);
+                vsts((vector_u8 &)q, (row)Data, 64 * (base + j), PK4_B32, p);
+            }
+            vector_u32 hi, word;
+            vselr(hi, (vector_u32 &)codes, high_index);
+            vshls(hi, hi, (uint16_t)8, p, MODE_ZEROING);
+            vor(word, hi, (vector_u32 &)codes, p, MODE_ZEROING);
+            // Place each packed exponent pair in its own row. Leave
+            // the eight unused rows of the scale tile zero.
+            vector_s32 local;
+            vector_u32 out;
+            vadds(local, row_ids, -(int32_t)base, p, MODE_ZEROING);
+            MaskReg select;
+            vcmps_lt(select, (vector_u32 &)local, (uint32_t)Bundle, p);
+            vselr(out, word, (vector_u32 &)local);
+            vsel(packed_rows, (vector_s32 &)out, packed_rows, select);
+#endif
         }
         vsts((vector_u16 &)packed_rows, (__ubuf__ uint16_t *)Scale, 0, PK_B32, pset_b32(PAT_VL16));
         // One vector can hold the valid tail of two different experts.
