@@ -54,6 +54,8 @@ Every WO_B and W2 reduction in the layer chains uses the same four-row, 160-colu
 
 Each lane attaches the exchange epoch in registers and sends its tile to one reduction owner. Eight lanes on that rank read the same group of eight contributions. Each accumulates in rank order in FP32, rounds to BF16 and sends the tile to a different rank. The standalone PyPTO exchange retains its complete-row transport.
 
+Within each group of eight senders, the destination is the lane number XOR the group number. Applying the same XOR on the owner recovers the original producer. Both the first send and the return use an MTE3-to-MTE2 event before the local receive loop. This orders each lane's own transfers. The tag checks still establish arrival from the other ranks.
+
 Each aligned 32-bit word holds the BF16 value in the low half and an eight-bit epoch and its complement in the high half. Each valid tag has exactly eight bits set. Both stages AND the expected tag with the words in the local copy used for computation. A different tag or a cleared word removes at least one expected bit. HC reads the low halves directly from that checked copy. The two stages occupy separate parts of the padding rows in the existing TP windows. The intervening exchange protects each page before reuse. The draft sends all tiles and excludes the padding row from the HC update.
 
 The reduction owner interleaves two 64-element vectors. Each vector sums the eight ranks in the same order. For a given sender, combine both tag vectors before updating one of four independent accumulators. Merge those four before testing the tile. This lets the tag checks overlap the floating-point sums and checks both input vectors even with the sender loop unrolled.
@@ -71,6 +73,8 @@ The lane packs the 768 value bytes and 24 scale bytes into an 896-byte record. E
 Each projection publishes to its own range of the Engram window. The gather waits for the projection and the peer notifications. It can overlap the preceding layer's residual update. The gate consumes both the gathered data and that residual, so it still waits for both producers.
 
 At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They check for missing Engram or vocabulary shards before resetting five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
+
+The router stages its first two BF16 weight blocks in L0B while the shared experts stage their own FP8 weights and MX scales. These loads precede the wait on tag 6. The original activation reads, matrix multiply order and rounding points are unchanged.
 
 The router and shared projections publish their last FIX stores on tag 8. HC has a separate rendezvous on tag 9. The four HC Cubes contribute to tag 8 before starting their projection and the other Cubes contribute to tag 9 before theirs. Top-k can therefore start while the HC planes are still being written. The Vector lanes wait on MTE2 before reading the projection outputs.
 

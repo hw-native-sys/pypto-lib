@@ -423,7 +423,10 @@ __aicore__ inline int aggregate_row(int half, int col) {
     return (half * 4 + col / 8) * rank_stride + (8 + col % 8) * size_row + SecondByte;
 }
 __aicore__ inline void share_tile(args_t a, int worker, int data, bool from_gm = false) {
-    const int g = worker / 8, peer = worker % 8, owner = (int)a[9], epoch = (int)a[10];
+    // Permute the owners within each group of eight senders. The inverse
+    // below restores the producer's original row half and column strip.
+    const int g = worker / 8, peer = (worker % 8) ^ g;
+    const int owner = (int)a[9], epoch = (int)a[10];
     const uint32_t tag = data_tag(epoch);
     auto outgoing = (bytes)a[15 + peer];
     auto incoming = arg(a, 5) + ((epoch - 1) & 1) * World * rank_stride;
@@ -445,6 +448,9 @@ __aicore__ inline void share_tile(args_t a, int worker, int data, bool from_gm =
     order<PIPE_V, PIPE_MTE3>(5);
     to_gm(outgoing + where, Packet, 1, Chunk, Chunk);
     observe(probe, 1);
+    // Do not start either poll while this lane's outgoing tile is
+    // still queued. Incoming tiles still require the full tag check.
+    order<PIPE_MTE3, PIPE_MTE2>(5);
     auto begin = get_sys_cnt();
     for (;;) {
         copy_gm_to_ubuf_align_v2((row)Stage, incoming + where, 0, World, Chunk, 0, 0, false, 0, rank_stride,
@@ -460,13 +466,13 @@ __aicore__ inline void share_tile(args_t a, int worker, int data, bool from_gm =
     }
     observe(probe, 2);
     // Eight lanes read the same group and each sends the ordered
-    // result to one peer. Reconstruct the original W2 producer ID
+    // result to one peer. Reconstruct the original producer ID
     // to recover the four-row half and its 160-column strip.
-    const int producer = g * 8 + owner;
+    const int producer = g * 8 + (owner ^ g);
     auto target = outgoing - owner * rank_stride + aggregate_row(producer & 1, producer / 2);
     order<PIPE_S, PIPE_MTE3>(6);
     to_gm(target, SumPacket, 1, Chunk, Chunk);
-    order<PIPE_S, PIPE_MTE2>(6);
+    order<PIPE_MTE3, PIPE_MTE2>(6);
     observe(probe, 3);
 }
 __aicore__ inline bool owned_row(bytes bank, int token, int start, int width, uint32_t epoch) {

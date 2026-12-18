@@ -102,10 +102,9 @@ __aicore__ inline void panel(bytes x, bytes sx, bytes w, bytes sw, int tile, boo
         to_l1(Sw, sw + tile * (K * N / 32), K * N / 32);
         to_l1(Weight, w + tile * K * N, K * N, 6);
     }
-    // Q_A and KV own both L0B banks during the previous TP fold.
-    // Move their first two weight panels and scales out of L1 before
-    // waiting for the eight normalized rows.
-    constexpr bool Ahead = K == 5120 && !TileFromGate;
+    // Q_A, KV and both shared expert projections can fill L0B from
+    // their own weights while waiting for the normalized rows.
+    constexpr bool Ahead = K == 5120;
     if constexpr (Ahead) {
         static_assert(K / Step >= 2 && 2 * N * Step <= 65536);
         order<PIPE_MTE2, PIPE_MTE1>(5);
@@ -175,6 +174,14 @@ template <int Experts = 384> __aicore__ inline void gate(args_t a, int tile) {
     set_mte2_nz_para((32ULL << 32) | (1ULL << 16) | 1);
     copy_gm_to_cbuf_multi_nd2nz((__cbuf__ uint16_t *)B, arg<uint16_t>(a, 1) + tile * K * N, 0, K * 2, 0, N, K,
                                 0, false);
+    // The router can also stage both BF16 blocks before tag 6.
+    static_assert(2 * N * Step * sizeof(uint16_t) <= 65536);
+    order<PIPE_MTE2, PIPE_MTE1>(5);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        auto w = (__cb__ uint16_t *)(uint64_t)(i * N * Step * 2);
+        load_cbuf_to_cb(w, (__cbuf__ uint16_t *)B, 0, i * 32, 2, 32, 2, 2, false);
+    }
     recv2<PIPE_MTE2>(6);
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
     copy_gm_to_cbuf_multi_nd2nz((__cbuf__ uint16_t *)0, arg<uint16_t>(a, 0), 0, K * 2, 0, 8, K, 0, false);
@@ -186,7 +193,8 @@ template <int Experts = 384> __aicore__ inline void gate(args_t a, int tile) {
         if (i >= 2)
             take<PIPE_M, PIPE_MTE1>(p);
         load_cbuf_to_ca(x, (__cbuf__ uint16_t *)0, 0, i * 32, 1, 32, 1, 1, false);
-        load_cbuf_to_cb(w, (__cbuf__ uint16_t *)B, 0, i * 32, 2, 32, 2, 2, false);
+        if (i >= 2)
+            load_cbuf_to_cb(w, (__cbuf__ uint16_t *)B, 0, i * 32, 2, 32, 2, 2, false);
         order<PIPE_MTE1, PIPE_M>(p);
         mad((__cc__ float *)0, (__ca__ bfloat16_t *)x, (__cb__ bfloat16_t *)w, 16, Step, N, 0, false, false,
             i == 0);
