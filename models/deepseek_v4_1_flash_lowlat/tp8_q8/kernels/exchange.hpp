@@ -105,8 +105,8 @@ __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev,
                 vbr(combine, 0.f);
 #ifdef MESH_LIBRARY
                 {
-                    // Low 16 bits are already BF16. The very same
-                    // copy passed the epoch check for every live word.
+                    // Use the low BF16 half of the same local words
+                    // being checked. Only a successful copy is published.
                     vector_u32 ready;
                     vlds(ready, (__ubuf__ uint32_t *)values, base, NORM);
                     vcvt(total, (vector_bf16 &)ready, all, PART_EVEN);
@@ -310,7 +310,7 @@ __aicore__ inline void normalize_row(args_t a, int worker, int rows, bool save) 
 }
 
 // Fused all-reduce for 4x160 tiles. Pack each BF16 in the lower
-// half of a 32-bit word. The receiver consumes a tile only if *every*
+// half of a 32-bit word. The receiver accepts a tile only if *every*
 // word carries the requested epoch. Each epoch has a unique writer
 // per word. The intervening TP exchange protects reuse of the page.
 //
@@ -404,17 +404,28 @@ __aicore__ inline void reduce_tiles(__ubuf__ uint32_t *src, __ubuf__ uint32_t *d
         vsts((vector_u32 &)wrong, status, 0, ONEPT_B32, pset_b32(PAT_VL1));
     }
 }
+// Each HC lane reads 512 or 768 elements in groups of four vectors.
+// Fold independent pairs before merging the two partial checks.
 __aicore__ inline void check_row_tags(__ubuf__ uint32_t *src, __ubuf__ uint32_t *status,
-                                  uint32_t tag, uint16_t count) {
+                                      uint32_t tag, uint16_t count) {
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
-        vector_u32 x, label, diff;
+        vector_u32 label, diff, c0, c1;
         vbr(label, tag);
-        diff = label;
-        for (uint16_t v = 0; v < count; ++v) {
-            vlds(x, src, v * 64, NORM);
-            vand(diff, diff, x, p, MODE_ZEROING);
+        c0 = label;
+        c1 = label;
+        for (uint16_t k = 0; k < count; k += 4) {
+            vector_u32 a, b, c, d, ab, cd;
+            vlds(a, src, (k + 0) * 64, NORM);
+            vlds(b, src, (k + 1) * 64, NORM);
+            vlds(c, src, (k + 2) * 64, NORM);
+            vlds(d, src, (k + 3) * 64, NORM);
+            vand(ab, a, b, p, MODE_ZEROING);
+            vand(cd, c, d, p, MODE_ZEROING);
+            vand(c0, c0, ab, p, MODE_ZEROING);
+            vand(c1, c1, cd, p, MODE_ZEROING);
         }
+        vand(diff, c0, c1, p, MODE_ZEROING);
         vxor(diff, diff, label, p, MODE_ZEROING);
         vector_s32 wrong;
         vshrs(diff, diff, (uint16_t)16, p, MODE_ZEROING);
@@ -489,7 +500,7 @@ __aicore__ inline void share_tile(args_t a, int worker, int data, bool from_gm =
     order<PIPE_MTE3, PIPE_MTE2>(6);
     observe(probe, 3);
 }
-__aicore__ inline bool owned_row(bytes bank, int token, int start, int width, uint32_t epoch) {
+__aicore__ inline bool owned_row(bytes bank, int token, int start, int width, uint32_t epoch, uint16_t pitch) {
     constexpr int Slice = Strip * 4;
     const int half = token / Per;
     const int first = start / Strip;
@@ -498,28 +509,45 @@ __aicore__ inline bool owned_row(bytes bank, int token, int start, int width, ui
     // the next multiple of eight tiles. At most six tiles are needed.
     const int rest = 8 - first % 8, n = rest < count ? rest : count;
     auto src = bank + (token % Per) * Slice;
-    // Leave the checked words in UB through the HC fold. Each DMA
-    // starts on a 160-element tile boundary. Offset its destination
-    // so the first live value always lands at the same address.
-    constexpr int Live = received + Slice;
-    static_assert(Live + 6 * Slice <= folded);
-    const int stage = Live - 4 * (start - first * Strip);
+    // Alternate two disjoint UB buffers. Each DMA begins at a
+    // 160-element tile boundary. Reserve a leading tile so every
+    // lane can place its first live column at the same offset.
+    constexpr int Live = received + Slice, Shift = 6144;
+    static_assert(7 * Slice <= Shift && Live + Shift + 6 * Slice <= folded);
+    int alternate = 0;
+    bool retry = false;
     auto begin = get_sys_cnt();
     const uint32_t tag = data_tag(epoch);
     for (;;) {
+        const int stage = Live + alternate - 4 * (start - first * Strip);
         copy_gm_to_ubuf_align_v2((row)(uint64_t)stage, src + aggregate_row(half, first), 0, n, Slice, 0, 0,
                                  false, 0, size_row, Slice);
         if (n < count)
             copy_gm_to_ubuf_align_v2((row)(uint64_t)(stage + n * Slice), src + aggregate_row(half, first + n),
                                      0, count - n, Slice, 0, 0, false, 0, size_row, Slice);
+        // On retry the new DMA can run during the rejected fold.
+        // Retire that fold before reusing its private HC outputs.
+        if (retry)
+            take<PIPE_V, PIPE_S>(5);
         order<PIPE_MTE2, PIPE_V>(6);
-        check_row_tags((__ubuf__ uint32_t *)Live, (__ubuf__ uint32_t *)Invalid,
+        check_row_tags((__ubuf__ uint32_t *)(uint64_t)(Live + alternate), (__ubuf__ uint32_t *)Invalid,
                        tag, width / 64);
-        if (received_all())
+        // The scalar pipe can inspect the status while the Vector
+        // pipe folds the row. The caller orders all stores after a
+        // successful check and the completion of this Vector work.
+        signal<PIPE_V, PIPE_S>(6);
+        update((__ubuf__ bfloat16_t *)(uint64_t)(Live + alternate), (__ubuf__ float *)residual,
+               (__ubuf__ float *)coeff, (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed,
+               (__ubuf__ float *)stats, World, width / 256, pitch);
+        take<PIPE_V, PIPE_S>(6);
+        if (!*((volatile __ubuf__ uint32_t *)Invalid))
             return true;
         if (get_sys_cnt() - begin > 10000000u)
             return false;
         order<PIPE_S, PIPE_MTE2>(6);
+        alternate = Shift - alternate;
+        signal<PIPE_V, PIPE_S>(5);
+        retry = true;
     }
 }
 #endif
@@ -568,7 +596,7 @@ __aicore__ inline void kernel(args_t args) {
 #ifdef MESH_LIBRARY
     if (following)
         to_ub(rms_g, (bytes)(arg<bfloat16_t>(following, 2) + start), width * 2);
-    bool ok = owned_row(bank, token, start, width, epoch);
+    bool ok = owned_row(bank, token, start, width, epoch, following ? 2 : 16);
 #else
     bool ok = arrived(bank, token, size, epoch);
 #endif
@@ -579,27 +607,24 @@ __aicore__ inline void kernel(args_t args) {
     }
 #ifdef MESH_LIBRARY
     const bool compact = following != nullptr;
-    constexpr int source = received + 4 * Strip;
-#else
-    copy_gm_to_ubuf_align_v2((row)received, bank + token * size_row + 2 * start, 0, size, width * 2, 0, 0,
-                             false, 0, rank_stride, P * 2);
-    constexpr bool compact = false;
-    constexpr int source = received;
-#endif
 #ifdef STACK_MESH_TRACE
     observe(probe, 4);
     if (probe)
         order<PIPE_MTE2, PIPE_S>(7);
     observe(probe, 5);
+    if (probe)
+        order<PIPE_V, PIPE_S>(7);
+    observe(probe, 6);
 #endif
+#else
+    copy_gm_to_ubuf_align_v2((row)received, bank + token * size_row + 2 * start, 0, size, width * 2, 0, 0,
+                             false, 0, rank_stride, P * 2);
+    constexpr bool compact = false;
+    constexpr int source = received;
     order<PIPE_MTE2, PIPE_V>();
     update((__ubuf__ bfloat16_t *)source, (__ubuf__ float *)residual, (__ubuf__ float *)coeff,
            (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed, (__ubuf__ float *)stats, size, blocks,
            compact ? 2 : 16);
-#ifdef STACK_MESH_TRACE
-    if (probe)
-        order<PIPE_V, PIPE_S>(7);
-    observe(probe, 6);
 #endif
     order<PIPE_V, PIPE_MTE3>();
 #ifdef MESH_LIBRARY
