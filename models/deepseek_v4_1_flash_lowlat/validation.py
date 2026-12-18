@@ -80,28 +80,31 @@ def run_operator(
     config = dict(backend_type="a5", execution_mode=False, distributed_config=DistributedConfig(device_ids=devices))
     torch.manual_seed(71)
     if prefetch is not None and args.engram_prefetch:
+        if args.golden_data is not None:
+            parser.error("--golden-data is not supported with --engram-prefetch")
         config["enable_chip_swimlane"] = args.enable_chip_swimlane
-        return run_prefetched_fixture(
+        result = run_prefetched_fixture(
             entry, specs(), golden, config=config, compile_only=args.compile_only, runtime_dir=args.runtime_dir,
             engram_tables=prefetch, shard_rows=1, ids_name="ids", window_name="table_buf",
             rtol=rtol, atol=atol, compare_fn=compare_fn,
         )
-    if prefetch is not None:
-        config["enable_chip_swimlane"] = args.enable_chip_swimlane
-    result = run(
-        fn=entry,
-        specs=specs(),
-        golden_fn=golden,
-        golden_data=args.golden_data,
-        rtol=rtol,
-        atol=atol,
-        compare_fn=compare_fn,
-        window_sources=window_sources,
-        config=config,
-        compile_only=args.compile_only,
-        runtime_dir=args.runtime_dir,
-        a5_default_runtime="host_build_graph",
-    )
+    else:
+        if prefetch is not None:
+            config["enable_chip_swimlane"] = args.enable_chip_swimlane
+        result = run(
+            fn=entry,
+            specs=specs(),
+            golden_fn=golden,
+            golden_data=args.golden_data,
+            rtol=rtol,
+            atol=atol,
+            compare_fn=compare_fn,
+            window_sources=window_sources,
+            config=config,
+            compile_only=args.compile_only,
+            runtime_dir=args.runtime_dir,
+            a5_default_runtime="host_build_graph",
+        )
     if not result.passed:
         raise SystemExit(result.error or 1)
 
@@ -395,6 +398,9 @@ def run_prefetched_fixture(
     )
 
     from .engram_sidecar import EngramSidecar, open_engram_tables
+
+    if compile_only and runtime_dir is not None:
+        return RunResult(passed=False, error="runtime_dir is incompatible with compile_only")
 
     if runtime_dir is None or compile_only:
         build = run(

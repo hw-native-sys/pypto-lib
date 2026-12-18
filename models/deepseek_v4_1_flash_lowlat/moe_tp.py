@@ -32,6 +32,7 @@ from .comm_mesh import (
 from .config import (
     D,
     FLASH,
+    HAS_BIND_RESERVED_MAT,
     MOE_INTER_LOCAL,
     MOE_PLACEMENT,
     ROUTED_INTER_TILE,
@@ -63,15 +64,16 @@ from .quant import (
     _quantize_mxfp8_activation,
     decode_e8m0,
     golden_mx_a_codes,
-    interleave_w13,
     pack_fp4_panels,
-    pack_fp4_w13_lanes,
     pack_mx_b_scale_banks,
-    split_w13,
-    unpack_fp4_w13_lanes,
+    pack_routed_w13,
+    pack_routed_w13_scales,
+    pack_w2_zn_panels,
     unpack_fp4_panels,
     unpack_fp8_nz,
     unpack_mx_b_scale,
+    unpack_routed_w13,
+    unpack_w2_zn_panels,
 )
 
 from models.deepseek_v4_1_flash_lowlat.routed_expert import (
@@ -475,11 +477,11 @@ def _shared_weights(shared):
     return [_scaled_weight(unpack_fp8_nz(w), unpack_mx_b_scale(s)) for w, s in zip(shared[::2], shared[1::2])]
 
 
-def _routed_weights(routed, expert):
+def _routed_weights(routed, expert, *, w2_zn: bool = False):
     w13, s13, w2, s2 = (bank[expert] for bank in routed)
-    gate, up = unpack_fp4_w13_lanes(w13)
-    k, n = gate.shape
-    sg, su = split_w13(unpack_mx_b_scale(s13.reshape(k // MX_GROUP, 2 * n)))
+    gate, up, sg, su = unpack_routed_w13(w13, s13)
+    if w2_zn:
+        w2 = unpack_w2_zn_panels(w2)
     down = unpack_fp4_panels(w2)
     sd = unpack_mx_b_scale(s2.reshape(down.shape[0] // MX_GROUP, down.shape[1]))
     return _scaled_weight(gate, sg), _scaled_weight(down, sd), _scaled_weight(up, su)
@@ -499,11 +501,11 @@ def golden_expert_partial(x, w1, w2, w3):
     return (h8.float() * scale.unsqueeze(-1)).flatten(-2) @ w2
 
 
-def golden_moe_partial(x, indices, weights, routed, shared):
+def golden_moe_partial(x, indices, weights, routed, shared, *, w2_zn: bool = False):
     result = golden_expert_partial(x, *_shared_weights(shared))
     for expert in _active_experts(indices):
         rows, routes = (indices == expert).nonzero(as_tuple=True)
-        contribution = golden_expert_partial(x[rows], *_routed_weights(routed, expert))
+        contribution = golden_expert_partial(x[rows], *_routed_weights(routed, expert, w2_zn=w2_zn))
         result.index_add_(0, rows, contribution * weights[rows, routes, None])
     return result.bfloat16()
 
@@ -667,11 +669,11 @@ def golden_moe(tensors):
         shared_h = golden_swiglu(padded, sw1, sw3, SHARED_W2_K)
         routed_h = shared_h
         if active:
-            rw1, _, rw3 = _routed_weights(routed, active[0])
+            rw1, _, rw3 = _routed_weights(routed, active[0], w2_zn=OUT_TILE == 160)
             routed_h = golden_swiglu(padded, rw1, rw3, W2_K)
         for bank, h in enumerate((shared_h, routed_h)):
             tensors["tail_scales"][rank, bank].view(torch.uint8)[:] = golden_mx_a_codes(h[:, -INTER_TILE:])
-        partials.append(golden_moe_partial(normalized, local, weights, routed, shared))
+        partials.append(golden_moe_partial(normalized, local, weights, routed, shared, w2_zn=OUT_TILE == 160))
     summed = F.pad(golden_mesh(partials), (0, 0, 0, T_PAD - T))
     pre, post, comb = golden_hc_mixes(x, tensors["function"], tensors["scale"], tensors["base"])
     tensors["next_mix"][:] = pre
@@ -696,7 +698,7 @@ def golden_decode_step(tensors, x, pre):
         local = local_route_indices(indices, MOE_PLACEMENT, CASE_EXPERTS, TP_SIZE, rank)
         routed = [tensors[name][rank] for name in ("w13", "s13", "w2", "s2")]
         shared = [tensors[f"shared_{kind}{i}"][rank] for i in (1, 2, 3) for kind in ("w", "s")]
-        partials.append(golden_moe_partial(normalized, local, weights, routed, shared))
+        partials.append(golden_moe_partial(normalized, local, weights, routed, shared, w2_zn=OUT_TILE == 160))
     pre, post, comb = golden_hc_mixes(x, tensors["function"], tensors["scale"], tensors["base"])
     updated = golden_hc_post(golden_mesh(partials), x, post, comb)
     collapsed = golden_hc_collapse(updated, pre).bfloat16()
@@ -747,6 +749,8 @@ def build_tensor_specs(*, exact=False):
                 down[(*bank, channel, D - 1 - expert)] = 2
             w3 = w1
             w2 = pack_fp4_panels(down, OUT_TILE)
+            if OUT_TILE == 160:
+                w2 = pack_w2_zn_panels(w2)
             s1 = s3 = torch.full((*prefix, D // MX_GROUP, W2_K), 127, dtype=torch.uint8)
             s2 = torch.full((*prefix, W2_K // MX_GROUP, D), 127, dtype=torch.uint8)
         else:
@@ -757,12 +761,14 @@ def build_tensor_specs(*, exact=False):
 
             w1, s1 = gate_up()
             w2 = small_fp4_panels((*prefix, inter, D), OUT_TILE, (0, 0, 0, pad))
+            if OUT_TILE == 160:
+                w2 = pack_w2_zn_panels(w2)
             s2 = torch.randint(119, 123, (*prefix, inter // MX_GROUP, D), dtype=torch.uint8)
             s2 = F.pad(s2, (0, 0, 0, pad // MX_GROUP), value=127)
             w3, s3 = gate_up()
         banks = {
-            "w13": pack_fp4_w13_lanes(w1, w3),
-            "s13": pack_mx_b_scale_banks(interleave_w13(s1, s3)),
+            "w13": pack_routed_w13(w1, w3),
+            "s13": pack_routed_w13_scales(s1, s3),
             "w2": w2,
             "s2": pack_mx_b_scale_banks(s2),
         }
@@ -791,6 +797,11 @@ def validate():
     parser.add_argument("--exact-fixture", action="store_true")
     exact = parser.parse_known_args()[0].exact_fixture
     output_atol = output_rtol = 0.0 if exact else 0.015
+
+    if W13_WIDE_ENABLED and not HAS_BIND_RESERVED_MAT:
+        raise RuntimeError(
+            "Wide routed MoE placements require pl.tile.bind_reserved_mat (companion pypto PR #3948)"
+        )
 
     run_operator(moe_test, lambda: build_tensor_specs(exact=exact), golden_moe, rtol=0.015, atol=0.015, parser=parser,
                  compare_fn={"output": ratio_allclose(atol=output_atol, rtol=output_rtol, max_error_ratio=0 if exact else 1e-4),

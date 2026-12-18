@@ -565,14 +565,21 @@ def _flush_window(
                 next_slot = pl.tile.read(targets, [next_row])
                 if next_row == row + count and next_slot == slot + count:
                     count = count + 1
-            value = pl.tile.slice(
-                payload_rows, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM], [row, 0], valid_shape=[count, WINDOW_HEAD_DIM],
-            )
-            factor = pl.tile.slice(
-                factor_rows, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM // 16], [row, 0], valid_shape=[count, WINDOW_HEAD_DIM // 16],
-            )
-            pl.store(value, [slot, 0], cache)
-            pl.store(factor, [slot, WINDOW_HEAD_DIM], cache)
+            if row == 0:
+                value = pl.tile.slice(
+                    payload_rows, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM], [0, 0], valid_shape=[count, WINDOW_HEAD_DIM],
+                )
+                factor = pl.tile.slice(
+                    factor_rows, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM // 16], [0, 0], valid_shape=[count, WINDOW_HEAD_DIM // 16],
+                )
+                pl.store(value, [slot, 0], cache)
+                pl.store(factor, [slot, WINDOW_HEAD_DIM], cache)
+            else:
+                for offset in pl.range(count):
+                    row_value = pl.tile.slice(payload_rows, [1, WINDOW_HEAD_DIM], [row + offset, 0])
+                    row_factor = pl.tile.slice(factor_rows, [1, WINDOW_HEAD_DIM // 16], [row + offset, 0])
+                    pl.store(row_value, [slot + offset, 0], cache)
+                    pl.store(row_factor, [slot + offset, WINDOW_HEAD_DIM], cache)
             end = row + count
     return cache
 

@@ -355,3 +355,4 @@ HAS_CLUSTER_LEASE = (
     hasattr(pl.system, "set_task_cluster_pin")
     and hasattr(pl.system, "set_task_cluster_lease")
 )
+HAS_BIND_RESERVED_MAT = hasattr(pl.tile, "bind_reserved_mat")

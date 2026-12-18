@@ -1008,6 +1008,13 @@ if __name__ == "__main__":
         parser.error("DSpark decode requires A5 hardware")
     if len(devices) != TP_SIZE or len(set(devices)) != TP_SIZE or min(devices) < 0:
         parser.error(f"need {TP_SIZE} distinct non-negative device IDs")
+    from .config import HAS_BIND_RESERVED_MAT
+    from .routed_expert import W13_WIDE_ENABLED
+
+    if W13_WIDE_ENABLED and not HAS_BIND_RESERVED_MAT:
+        raise RuntimeError(
+            "Wide routed MoE placements require pl.tile.bind_reserved_mat (companion pypto PR #3948)"
+        )
     from pypto.ir import DistributedConfig
 
     from golden import run

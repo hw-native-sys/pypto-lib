@@ -286,8 +286,9 @@ def _check_placed_moe(world, experts, dim, inter, rows, topk, exact):
                 bank = list(local_expert_ids(placement, experts, world, rank))
                 local_weights = [(data[bank], scales[bank]) for data, scales in routed]
             (w1, s1), (w2, s2), (w3, s3) = local_weights
+            w2_panel = ROUTED_W2_N_TILE if dim % ROUTED_W2_N_TILE == 0 else 256
             packed_routed = (pack_fp4_w13_lanes(w1, w3), pack_mx_b_scale_banks(interleave_w13(s1, s3)),
-                             pack_fp4_panels(w2, ROUTED_W2_N_TILE), pack_mx_b_scale_banks(s2))
+                             pack_fp4_panels(w2, w2_panel), pack_mx_b_scale_banks(s2))
             packed_shared = [tensor for pair in shard(shared, rank) for tensor in packed(pair)]
             local = local_route_indices(indices, placement, experts, world, rank)
             partials.append(golden_moe_partial(x, local, coefficients, packed_routed, packed_shared))

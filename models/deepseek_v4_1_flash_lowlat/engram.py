@@ -69,7 +69,9 @@ _shape_options = _shape_parser.parse_known_args()[0]
 if _shape_options.engram_table_rows <= 0:
     _shape_parser.error("--engram-table-rows must be positive")
 ENGRAM_STORAGE = _shape_options.engram_storage
-ENGRAM_PREFETCH = _shape_options.engram_prefetch and ENGRAM_STORAGE == "host"
+if _shape_options.engram_prefetch and ENGRAM_STORAGE != "host":
+    _shape_parser.error("--engram-prefetch requires --engram-storage host")
+ENGRAM_PREFETCH = _shape_options.engram_prefetch
 ENGRAM_BUFFER_DTYPE = pl.BF16 if ENGRAM_PREFETCH else pl.UINT8
 ENGRAM_PAYLOAD_INIT = "engram_payload" if ENGRAM_STORAGE == "host" and not ENGRAM_PREFETCH else None
 ENGRAM_SCALE_INIT = "engram_scale" if ENGRAM_STORAGE == "host" and not ENGRAM_PREFETCH else None
