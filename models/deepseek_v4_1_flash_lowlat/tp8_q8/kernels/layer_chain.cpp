@@ -301,6 +301,26 @@ template <int Tag> __aicore__ inline void barrier() {
 #endif
     wait_flag_dev(PIPE_S, Tag);
 }
+#ifdef __DAV_VEC__
+// The first consumer of a TP fold is the DMA for the twenty pairs of
+// partial sums. Wait before issuing that DMA. The same pipe also releases
+// the Cube lanes that read the four FP32 residual planes. Drain the last
+// Vector operation before changing CTRL, independently of the global wait.
+template <int Tag, int Token> __aicore__ inline void fold_release(bool reader, bool cube) {
+    ffts_cross_core_sync(PIPE_MTE3, (Tag << 8) | 1u);
+    if (reader) {
+        wait_flag_dev(PIPE_MTE2, Tag);
+        if (cube)
+            set_intra_block(PIPE_MTE2, Token);
+        order<PIPE_V, PIPE_S>(4);
+    } else {
+        // The padded draft token has no following MTE2 or Vector work.
+        wait_flag_dev(PIPE_S, Tag);
+        if (cube)
+            set_intra_block(PIPE_S, Token);
+    }
+}
+#endif
 constexpr int Slots = FrameSlots, Pitch = 48 * 19;
 __aicore__ inline args_t op(args_t frame, int i) {
     return frame + i * Slots;
@@ -687,9 +707,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     if (owned)
         mesh::share_tile(op(frame, 8), worker, down::Total);
     mesh::kernel(op(frame, 8), local, op(frame, 9), owned, true);
-    barrier<5>();
-    if (group >= MixFirst)
-        set_intra_block(PIPE_S, 5);
+    fold_release<5, 5>(!draft || worker < 56, group >= MixFirst);
     mark(time, 8);
     mesh::normalize_row(op(frame, 9), worker, draft ? 7 : 8, true);
     barrier<6>();
@@ -769,8 +787,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     mesh::kernel(op(frame, 18), true, next ? op(frame + Pitch, 0) : nullptr, true);
     if (capture)
         save_hidden(op(frame, 15), worker);
-    barrier<2>();
-    set_intra_block(PIPE_S, 3);
+    fold_release<2, 3>(next && (!draft || worker < 56), true);
 #else
     if (next)
         next_panel(op(frame + Pitch, 1), op(frame + Pitch, 6), group);

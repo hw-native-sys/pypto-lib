@@ -52,7 +52,7 @@ Each aligned 32-bit word holds the BF16 value in the low half and an eight-bit e
 
 The four HC outputs share a residual tile. The Vector lanes interleave their multiply-add chains and sum the results in the original order. During normalization, one vector computes the MX exponents for two independent groups of 32 values. Each group retains its own maximum and exponent.
 
-The fold and normalization stores follow a Vector-to-MTE3 event. At the four handoffs on tags 1, 2, 5 and 6, each Vector lane posts the FFTS signal on that same store pipe. Even the lanes with no live row participate. Readers wait for the full cohort. A separate Vector-to-scalar event protects the control register restore after quantization.
+The fold and normalization stores follow a Vector-to-MTE3 event. At the four handoffs on tags 1, 2, 5 and 6, each Vector lane posts the FFTS signal on that same store pipe. For both residual folds, MTE2 waits for all producers before reading the row statistics and releasing the Cubes that consume the residual planes. The padded draft row and a fold without a following reader wait on the scalar pipe. A separate Vector-to-scalar event protects the control register restore.
 
 For each target token on layers 2 through 39, two of the four Cube blocks load WO_A weights during attention. The other two load WO_B first. Each block can read the first two value tiles before the softmax probabilities arrive. The Vector lanes publish the five sets of softmax statistics before the last attention products finish. They fold the denominator with the sink during that wait and combine the numerators in their original order once the products arrive.
 
