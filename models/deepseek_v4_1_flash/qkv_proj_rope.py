@@ -1625,44 +1625,149 @@ def store_swa_kv_cache(
 
 
 # DeepInfer v4_modules/attn.py: stage history before publishing overlapping window slots.
+@pl.jit.incore(level=pl.Level.AIV)
+def _materialize_main_pages(
+    cache: pl.Tensor, slots: pl.Tensor, kv: pl.InOut[pl.Tensor],
+    offset: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    """Gather 32 packed rows and dequantize each group of 16 E2M1 values with its E4M3 scale."""
+    lane = pl.tile.get_block_idx()
+    width = pl.tile.get_block_num()
+    pages = (count + 63) // 64
+    # The FP4 byte alias spans a static ring. Each input bank has a guard row for the last scale load.
+    payload: pl.Tile[
+        [132, 256], pl.UINT8, pl.MemRef("b_payload"), pl.Mem.Vec,
+    ] = pl.create_tile([132, 256], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+    scales: pl.Tile[
+        [132, 32], pl.UINT8, pl.MemRef("c_scale"), pl.Mem.Vec,
+    ] = pl.create_tile([132, 32], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+    result: pl.Tile[
+        [128, HEAD_DIM], pl.BF16, pl.MemRef("a_result"), pl.Mem.Vec,
+    ] = pl.create_tile([128, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    # Literal initial events mark the four banks as manually synchronized in PTOAS.
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+    values = pl.tensor.view(kv, [1, pl.tensor.dim(kv, 0) * HEAD_DIM])
+    next_input = pl.cast(0, pl.INDEX)
+    next_output = pl.cast(0, pl.INDEX)
+    for task in pl.range(lane, pages * 2, width):
+        page = task % pages
+        chunk = task // pages * 32
+        start = page * 64 + chunk
+        room = pl.min(32, count - start)
+        if room > 0:
+            parts = room
+            n = pl.cast(1, pl.INDEX)
+            first = pl.read(slots, [start])
+            # Coalesce only fully contiguous groups. A negative run is padding.
+            if room == 32:
+                step = pl.cast(first >= 0, pl.INT32)
+                mismatch = pl.cast(0, pl.INT32)
+                for k in pl.unroll(1, 32):
+                    expected = first + pl.cast(k, pl.INT32) * step
+                    mismatch = mismatch | pl.cast(pl.read(slots, [start + k]) != expected, pl.INT32)
+                if mismatch == 0:
+                    parts = pl.cast(step, pl.INDEX)
+                    n = pl.cast(32, pl.INDEX)
+            # Mixed runs and tails preserve individual physical slots and skip inactive rows.
+            for part in pl.range(parts):
+                current = pl.read(slots, [start + part])
+                if current >= 0:
+                    dst = offset + start + part
+                    src = pl.cast(current, pl.INDEX)
+                    in_slot = next_input % 4
+                    out_slot = next_output % 4
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, in_slot)
+                    bank = in_slot * 33
+                    payload = pl.tile.gather_row(
+                        payload, cache, [bank, 0], [src, 0], [32, 256], valid_shape=[n, 256],
+                    )
+                    scales = pl.tile.gather_row(
+                        scales, cache, [bank, 0], [src, 256], [32, 32], valid_shape=[n, 32],
+                    )
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, in_slot)
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, out_slot)
+                    flat_output = pl.reshape(result, [128 * HEAD_DIM])
+                    flat_scale = pl.reshape(scales, [132 * 32])
+                    flat_value = pl.reshape(payload, [1, 132 * 256])
+                    packed = pl.tile.reinterpret_view(flat_value, pl.FP4E2M1X2)
+                    signed_scale = pl.tile.reinterpret_view(flat_scale, pl.INT8)
+                    fp8 = pl.tile.reinterpret_view(signed_scale, pl.FP8E4M3FN)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, in_slot)
+                    with pl.reg_scope(auto_sync=False):
+                        mask = pl.reg.full_mask(lanes=128)
+                        lanes = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+                        groups = pl.reg.shift_lefts(pl.reg.shift_rights(lanes, 4, mask), 1, mask)
+                        for row in pl.hardware_loop(n):
+                            source_row = in_slot * 33 + row
+                            sf = pl.reg.load(fp8, source_row * 32, lanes=64)
+                            sf32 = pl.reg.convert(sf, dtype=pl.FP32)
+                            sf16 = pl.reg.convert(sf32, dtype=pl.BF16, rounding="R", saturate=True)
+                            # The 64 converted scales occupy the even lanes of the 128-lane gather.
+                            words = pl.reg.interpret_cast(sf16, dtype=pl.UINT16)
+                            expanded = pl.reg.convert(words, dtype=pl.UINT32)
+                            codes = pl.reg.interpret_cast(expanded, dtype=pl.UINT16)
+                            for frag in pl.unroll(4):
+                                raw_codes = pl.reg.load(packed, source_row * 256 + frag * 64, lanes=64)
+                                v = pl.reg.convert(raw_codes, dtype=pl.BF16)
+                                g = pl.reg.adds(groups, pl.cast(frag * 16, pl.UINT16), mask)
+                                gathered = pl.reg.gather_lanes(codes, g)
+                                factors = pl.reg.interpret_cast(gathered, dtype=pl.BF16)
+                                dest = (out_slot * 32 + row) * HEAD_DIM + frag * 128
+                                scaled = pl.reg.mul(v, factors, mask)
+                                _stored = pl.reg.store(flat_output, dest, scaled, mask)
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, out_slot)
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, in_slot)
+                    next_input = next_input + 1
+                    pl.system.barrier(pipe=pl.PipeType.MTE3)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, out_slot)
+                    raw = pl.reshape(result, [1, 128 * HEAD_DIM])
+                    out = pl.tile.slice(
+                        raw, [1, 32 * HEAD_DIM], [0, out_slot * 32 * HEAD_DIM],
+                        valid_shape=[1, n * HEAD_DIM],
+                    )
+                    pl.store(out, [0, dst * HEAD_DIM], values, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, out_slot)
+                    next_output = next_output + 1
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+    return kv
+
+
 @pl.jit.inline(auto_scope=False)
-def _materialize_row(cache: pl.Tensor, slot: pl.Scalar[pl.INDEX], kv: pl.Tensor,
-                     dest: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
-    # Both formats fit one aligned UB row. Pad only the tile, never the GM record.
-    if fp4:
-        nbytes = COMPRESSED_CACHE_BYTES
-    else:
-        nbytes = WINDOW_CACHE_BYTES
+def _materialize_window_row(
+    cache: pl.Tensor, slot: pl.Scalar[pl.INDEX], kv: pl.Tensor, dest: pl.Scalar[pl.INDEX],
+):
+    # Pad only the tile, never the GM record.
     raw = pl.tile.create([1, 544], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-    raw = pl.tile.gather_row(raw, cache, [0, 0], [slot, 0], [1, 544], valid_shape=[1, nbytes])
+    raw = pl.tile.gather_row(raw, cache, [0, 0], [slot, 0], [1, 544], valid_shape=[1, WINDOW_CACHE_BYTES])
     flat = pl.tile.reshape(raw, [544])
     fp8 = pl.tile.reinterpret_view(pl.tile.reinterpret_view(flat, pl.INT8), pl.FP8E4M3FN)
     out = pl.tile.create([512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-    if fp4:
-        packed = pl.tile.reinterpret_view(raw, pl.FP4E2M1X2)
     with pl.reg_scope():
         mask = pl.reg.full_mask(lanes=128)
         lanes = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
-        if fp4:
-            sf = pl.reg.load(fp8, 256, lanes=128)
-            sf32 = pl.reg.convert(sf, dtype=pl.FP32)
-            codes = pl.reg.interpret_cast(pl.reg.convert(sf32, dtype=pl.BF16, rounding="R", saturate=False), dtype=pl.UINT16)
-            groups = pl.reg.shift_rights(lanes, 4, mask)
-            for frag in pl.unroll(4):
-                v = pl.reg.convert(pl.reg.load(packed, frag * 64, lanes=64), dtype=pl.BF16)
-                g = pl.reg.adds(groups, pl.cast(frag * 8, pl.UINT16), mask)
-                scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
-                _stored = pl.reg.store(out, frag * 128, pl.reg.mul(v, scales, mask), mask)
-        else:
-            raw_sf = pl.reg.load(flat, 416, lanes=128)
-            codes = pl.reg.shift_lefts(pl.reg.convert(raw_sf, dtype=pl.UINT16), 7, mask)
-            groups = pl.reg.shift_rights(lanes, 5, mask)
-            for frag in pl.unroll(4):
-                v32 = pl.reg.convert(pl.reg.load(fp8, frag * 128, lanes=128), dtype=pl.FP32)
-                v = pl.reg.convert(v32, dtype=pl.BF16, rounding="R", saturate=False)
-                g = pl.reg.adds(groups, pl.cast(96 + frag * 4, pl.UINT16), mask)
-                scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
-                _stored = pl.reg.store(out, frag * 128, pl.reg.mul(v, scales, mask), mask)
+        raw_sf = pl.reg.load(flat, 416, lanes=128)
+        codes = pl.reg.shift_lefts(pl.reg.convert(raw_sf, dtype=pl.UINT16), 7, mask)
+        groups = pl.reg.shift_rights(lanes, 5, mask)
+        for frag in pl.unroll(4):
+            v32 = pl.reg.convert(pl.reg.load(fp8, frag * 128, lanes=128), dtype=pl.FP32)
+            v = pl.reg.convert(v32, dtype=pl.BF16, rounding="R", saturate=False)
+            g = pl.reg.adds(groups, pl.cast(96 + frag * 4, pl.UINT16), mask)
+            scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
+            _stored = pl.reg.store(out, frag * 128, pl.reg.mul(v, scales, mask), mask)
     pl.store(pl.tile.reshape(out, [1, 512]), [dest, 0], kv)
 
 
@@ -1670,17 +1775,26 @@ def _materialize_row(cache: pl.Tensor, slot: pl.Scalar[pl.INDEX], kv: pl.Tensor,
 def load_kv_cache_page(pool: pl.Tensor, slots: pl.Tensor, kv: pl.Tensor, offset: pl.Scalar[pl.INDEX],
                        count: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
     """Slots are ordered physical source rows for this segment, not per-query top-k."""
-    flat = pl.reshape(pool, [pl.tensor.dim(pool, 0) * pl.tensor.dim(pool, 1), pl.tensor.dim(pool, 3)])
-    workers = pl.max(1, pl.min(count, 2 * pl.system.available_cluster_count()))
-    with pl.spmd(workers, name_hint="load_kv_cache_page") as loaded:
-        lane = pl.tile.get_block_idx()
-        for row in pl.range(lane, count, workers):
-            slot = pl.read(slots, [row])
-            if slot >= 0:
-                _materialize_row(flat, pl.cast(slot, pl.INDEX), kv, offset + row, fp4)
-            elif not fp4:
-                # This SWA slice may still contain a previous layer's history.
-                kv[offset + row:offset + row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+    rows = pl.tensor.dim(pool, 0) * pl.tensor.dim(pool, 1)
+
+    if fp4:
+        main_pool = pl.reshape(pool, [rows, COMPRESSED_CACHE_BYTES])
+        tiles = (count + 31) // 32
+        workers = pl.max(1, pl.min(tiles, pl.system.available_aiv_count()))
+        with pl.spmd(workers, name_hint="load_kv_cache_page") as loaded:
+            _main = _materialize_main_pages(main_pool, slots, kv, offset, count)
+    else:
+        window_pool = pl.reshape(pool, [rows, WINDOW_CACHE_BYTES])
+        workers = pl.max(1, pl.min(count, pl.system.available_aiv_count()))
+        with pl.spmd(workers, name_hint="load_kv_cache_page") as loaded:
+            lane = pl.tile.get_block_idx()
+            for row in pl.range(lane, count, workers):
+                slot = pl.read(slots, [row])
+                if slot >= 0:
+                    _materialize_window_row(window_pool, pl.cast(slot, pl.INDEX), kv, offset + row)
+                else:
+                    # This SWA slice may still contain a previous layer's history.
+                    kv[offset + row:offset + row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
     return loaded
 
 

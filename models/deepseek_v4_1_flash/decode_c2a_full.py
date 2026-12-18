@@ -126,7 +126,7 @@ def decode_c2a_full(
     c2a_compressor_publish(
         compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
         state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
-        qkv_rope_table, qkv_rope_table, compressed_slots, compressed_cache, partition="request",
+        qkv_rope_table, qkv_rope_table, compressed_slots, compressed_cache,
         rope_positions=position_ids, rope_position_offset=-1,
     )
 
