@@ -72,6 +72,8 @@ The lane packs the 768 value bytes and 24 scale bytes into an 896-byte record. E
 
 The first lookup in each replay is the first place the eight ranks must meet after their separate host submissions. Its timeout allows 250 ms for a late submitter. After the first step, the previous replica vote bounds arrival skew and the lookup uses a 10 ms timeout. A matching snapshot is consumed as soon as it arrives. A timeout still vetoes the receipt.
 
+The Cube entry in `engram.cpp` projects the same 16 rows in 25 independent tiles of 128 output columns. Each Cube holds the input and group scales in L1. It rotates three 1,024-row weight panels through L1 and accumulates each panel in four consecutive K256 products. FIX rounds the result to BF16. The Calendar cost for this projection comes from the time a Cube spends on one tile.
+
 Each projection publishes to its own range of the Engram window. The gather waits for the projection and the peer notifications. It can overlap the preceding layer's residual update. The gate consumes both the gathered data and that residual, so it still waits for both producers.
 
 At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They check for missing Engram or vocabulary shards before resetting five local signal arrays during the replica check. All lanes finish their writes before the next step can start.

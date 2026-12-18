@@ -299,7 +299,7 @@ LANE_NS = {
     "dspark_rejection_proposals/8": 1637,
     "engram_allgather/8": 3646,
     "engram_gate/64": 5314,
-    "engram_proj/25": 19490,
+    "engram_proj/25": 13936,
     "engram_publish/7": 5805,
     "hc_collapse_norm/4": 5534,
     "hc_collapse_norm/7": 2387,

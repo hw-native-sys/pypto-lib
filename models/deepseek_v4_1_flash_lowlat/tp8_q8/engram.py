@@ -16,11 +16,9 @@ from ..engram import (
     HC_MULT,
     KV_OUT,
     KV_OUT_LOCAL,
-    PROJECTION_N_TILE,
     D,
     _engram_gate_unmasked,
     engram_allgather,
-    engram_proj,
 )
 from . import INCLUDES, KERNELS
 
@@ -72,6 +70,16 @@ def fetch_ngrams(
     return payload, scales
 
 
+@pl.jit.extern(core_type="aic", source=KERNELS / "engram.cpp", include_dirs=INCLUDES)
+def engram_proj(
+    activation_scale: pl.Tensor,
+    weight_scale: pl.Tensor,
+    payload: pl.Tensor,
+    weight: pl.Tensor,
+    projected: pl.Out[pl.Tensor],
+): ...
+
+
 @pl.jit.inline(auto_scope=False)
 def engram(
     source: pl.Tensor[[32, ENGRAM_K], pl.FP8E4M3FN],
@@ -93,29 +101,12 @@ def engram(
     tokens = pl.tensor.dim(x, 0)
     if tokens > 0:
         local = pl.create_tensor([tokens, KV_OUT_LOCAL], dtype=pl.BF16)
-        projected = engram_proj(
-            payload,
-            wkv_weight,
-            scales,
-            wkv_scale,
-            local,
-            tokens,
-            16,
-            PROJECTION_N_TILE,
-            256,
-            8,
-            False,
-            2,
-            2,
-            1,
-            3,
-            2,
-            k_tile=1024,
-        )
+        with pl.spmd(KV_OUT_LOCAL // 128, name_hint="project_ngrams"):
+            engram_proj(scales, wkv_scale, payload, wkv_weight, local)
         kv = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
         # The two projections publish to disjoint windows. Only the
         # gate reads x, which orders it after the previous TP result.
-        kv = engram_allgather(projected, window, signal, kv, rank, layer, pl.system.task_invalid())
+        kv = engram_allgather(local, window, signal, kv, rank, layer, pl.system.task_invalid())
         result = _engram_gate_unmasked(kv, weight, x, out, tokens)
     else:
         result = ready

@@ -6,13 +6,75 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
+#ifdef __DAV_CUBE__
+// Twenty-five independent 128-column tiles consume the same 16
+// activation rows. Keep X in L1 and stream full ND weight panels.
+#include "core.hpp"
+namespace fast::engram_proj {
+constexpr int K = 6144, Width = 3200, N = 128, Step = 256, Span = 1024;
+constexpr int Count = K / Span, Stages = 3072 / Span, Iterations = Span / Step;
+constexpr int X = 0, Sx = K * 16, Sw = Sx + K / 2, B = Sw + K * N / 32;
+static_assert(B + Stages * Span * N <= 512 * 1024 && Stages <= 6 && Stages >= 2);
+static_assert(Iterations % 2 == 0 && K % Span == 0 && Width == 25 * N);
+__aicore__ inline void run(args_t args, int tile) {
+    auto weight = arg(args, 3) + tile * N;
+    SetLoop3Para();
+    nd_to_l1<K>(X, arg(args, 2));
+    // Two E8M0 bytes per K64 group. The source uses row-major scales.
+    set_mte2_nz_para((uint64_t(K / 64) << 32) | (1ULL << 16) | 1);
+    copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)Sx, (__gm__ uint16_t *)arg(args, 0),
+                                0, K / 32, 0, K / 64, 16, 0, false);
+    to_l1(Sw, arg(args, 1) + tile * N * K / 32, N * K / 32);
+    set_mte2_nz_para((uint64_t(Span) << 32) | (1ULL << 16) | 1);
+    for (int t = 0; t < Count + Stages - 1; ++t) {
+        if (t < Count) {
+            int dst = t % Stages;
+            if (t >= Stages)
+                take<PIPE_MTE1, PIPE_MTE2>(dst);
+            // Read N bytes in each row, advancing over all Width columns.
+            copy_gm_to_cbuf_multi_nd2nz((block)(uint64_t)(B + dst * Span * N),
+                                        weight + t * Span * Width, 0, Width, 4, Span, N, 0, false);
+            signal<PIPE_MTE2, PIPE_MTE1>(dst);
+        }
+        if (t < Stages - 1)
+            continue;
+        const int index = t + 1 - Stages, slot = index % Stages;
+        take<PIPE_MTE2, PIPE_MTE1>(slot);
+#pragma unroll
+        for (int sub = 0; sub < Iterations; ++sub) {
+            int i = index * Iterations + sub, phase = sub & 1;
+            int a = (i % 16) * Step * 16, b = phase * Step * N;
+            if (i >= 2)
+                take<PIPE_M, PIPE_MTE1>(phase);
+            if (!sub)
+                a_packets<Step, Iterations>(a, X + i * Step * 16, Sx + i * Step / 2);
+            load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b,
+                            (__cbuf__ int8_t *)(uint64_t)(B + slot * Span * N),
+                            sub * (Step / 16), 0, Step / 16, N / 32, Span / 16, N / 16, true);
+            load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)Sw, 0, i * (Step / 64), N / 16, Step / 64,
+                               K / 64, Step / 64);
+            if (sub + 1 == Iterations && index + Stages < Count)
+                signal<PIPE_MTE1, PIPE_MTE2>(slot);
+            order<PIPE_MTE1, PIPE_M>(phase);
+            dot<Step, N>(0, a, b, i == 0);
+            if (i + 2 < K / Step)
+                signal<PIPE_M, PIPE_MTE1>(phase);
+        }
+    }
+    order<PIPE_M, PIPE_FIX>();
+    constexpr uint64_t shape = (uint64_t(Width) << 32) | (16ULL << 16) | (uint64_t(N) << 4);
+    constexpr uint64_t mode = (uint64_t)QuantMode_t::F322BF16;
+    constexpr uint64_t ctrl = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | 16;
+    copy_matrix_cc_to_gm(arg<bfloat16_t>(args, 4) + tile * N, (__cc__ float *)0, shape, ctrl);
+}
+} // namespace fast::engram_proj
+#else
 #define MX_UPWARD
 #include "ocp.hpp"
 
 namespace fast::engram {
 constexpr int H = 256, V = 129280;
 constexpr int Raw = 0, Codes = 1024, Decoded = 1152;
-#ifdef __DAV_VEC__
 __aicore__ inline void decode(row x, __ubuf__ uint32_t *scale, __ubuf__ bfloat16_t *y) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
@@ -217,10 +279,17 @@ __aicore__ inline void work(args_t args) {
     copy_ubuf_to_gm_align_v2(codes, (row)(Merged + Width), 0, World, ScaleBytes, 0, ScaleBytes, Shard);
     pipe_barrier(PIPE_ALL);
 }
-#endif
 } // namespace fast::engram
+#endif
+
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
-#ifdef __DAV_VEC__
+#ifdef __DAV_CUBE__
+    auto ctrl = get_ctrl();
+    set_ctrl(sbitset0(ctrl, 51));
+    fast::engram_proj::run(args, get_block_idx(args));
+    pipe_barrier(PIPE_ALL);
+    set_ctrl(ctrl);
+#else
     fast::engram::work(args);
 #endif
 }
