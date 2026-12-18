@@ -108,20 +108,23 @@ def compressor_ratio4(
         idx = pl.tile.get_block_idx()
         global_row0 = (idx // (OUT_DIM // OUT_TILE)) * MM_B_TILE
         o0 = (idx % (OUT_DIM // OUT_TILE)) * OUT_TILE
-        kv_acc = pl.create_tensor([MM_B_TILE, OUT_TILE], dtype=pl.FP32)
-        score_acc = pl.create_tensor([MM_B_TILE, OUT_TILE], dtype=pl.FP32)
-        for kb in pl.pipeline(0, D // K_TILE, stage=2):
+        x_rows = pl.min(MM_B_TILE, B * S - global_row0)
+        x_first = pl.slice(x_flat, [MM_B_TILE, K_TILE], [global_row0, 0], valid_shape=[x_rows, K_TILE])
+        # Weights stored transposed [OUT_DIM, D] and consumed via b_trans=True so the
+        # GM->L1 load is a DN2ZN (each [OUT_TILE, K_TILE] row is K-contiguous = long
+        # bursts) instead of ND2NZ on [K_TILE, OUT_TILE] (K strided = many short
+        # bursts). Cuts the transaction-bound MTE2 cost ~14% busy / ~7% compressor wall.
+        wkv_first = wkv[o0 : o0 + OUT_TILE, 0:K_TILE]
+        wgate_first = wgate[o0 : o0 + OUT_TILE, 0:K_TILE]
+        kv_acc = pl.matmul(x_first, wkv_first, b_trans=True, out_dtype=pl.FP32)
+        score_acc = pl.matmul(x_first, wgate_first, b_trans=True, out_dtype=pl.FP32)
+        for kb in pl.pipeline(1, D // K_TILE, stage=2):
             k0 = kb * K_TILE
-            x_rows = pl.min(MM_B_TILE, B * S - global_row0)
             x_tile = pl.slice(x_flat, [MM_B_TILE, K_TILE], [global_row0, k0], valid_shape=[x_rows, K_TILE])
-            # Weights stored transposed [OUT_DIM, D] and consumed via b_trans=True so the
-            # GM->L1 load is a DN2ZN (each [OUT_TILE, K_TILE] row is K-contiguous = long
-            # bursts) instead of ND2NZ on [K_TILE, OUT_TILE] (K strided = many short
-            # bursts). Cuts the transaction-bound MTE2 cost ~14% busy / ~7% compressor wall.
             wkv_tile = wkv[o0 : o0 + OUT_TILE, k0 : k0 + K_TILE]
             wgate_tile = wgate[o0 : o0 + OUT_TILE, k0 : k0 + K_TILE]
-            kv_acc = pl.matmul_acc(kv_acc, x_tile, wkv_tile, b_trans=True, init_cond=(k0 == 0))
-            score_acc = pl.matmul_acc(score_acc, x_tile, wgate_tile, b_trans=True, init_cond=(k0 == 0))
+            kv_acc = pl.matmul_acc(kv_acc, x_tile, wkv_tile, b_trans=True)
+            score_acc = pl.matmul_acc(score_acc, x_tile, wgate_tile, b_trans=True)
 
         cmp4_kv_proj_pad[global_row0 : global_row0 + MM_B_TILE, o0 : o0 + OUT_TILE] = kv_acc
         cmp4_score_proj_pad[global_row0 : global_row0 + MM_B_TILE, o0 : o0 + OUT_TILE] = score_acc

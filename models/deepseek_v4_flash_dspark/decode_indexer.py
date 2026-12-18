@@ -1245,12 +1245,14 @@ def indexer_weights_partials(
             w_r0 = w_rb * MM_ROW_TILE
             w_rows = pl.min(MM_ROW_TILE, bs - w_r0)
             k_base = kb * WEIGHTS_K_TILE
-            weights_acc = pl.create_tensor([MM_ROW_TILE, IDX_N_HEADS], dtype=pl.FP32)
-            for db in pl.range(WEIGHTS_K_TILE // D_TILE):
+            x_first = pl.slice(x_flat, [MM_ROW_TILE, D_TILE], [w_r0, k_base], valid_shape=[w_rows, D_TILE])
+            weights_proj_first = weights_proj[k_base : k_base + D_TILE, :]
+            weights_acc = pl.matmul(x_first, weights_proj_first, out_dtype=pl.FP32)
+            for db in pl.range(1, WEIGHTS_K_TILE // D_TILE):
                 d0 = k_base + db * D_TILE
                 x_tile = pl.slice(x_flat, [MM_ROW_TILE, D_TILE], [w_r0, d0], valid_shape=[w_rows, D_TILE])
                 weights_proj_tile = weights_proj[d0 : d0 + D_TILE, :]
-                weights_acc = pl.matmul_acc(weights_acc, x_tile, weights_proj_tile, init_cond=(db == 0))
+                weights_acc = pl.matmul_acc(weights_acc, x_tile, weights_proj_tile)
             weights_partial[kb * T_PAD + w_r0 : kb * T_PAD + w_r0 + MM_ROW_TILE, :] = weights_acc
 
     return weights_partial
