@@ -254,14 +254,31 @@ __aicore__ inline void run_cube(__gm__ int64_t* args) {
     const int tokens = static_cast<int>(args[ARG_TOKENS]);
     const int active_attend = tokens * MergeParts;  // 30 for tokens=6
 
-    // Stage 0: Attend on clusters 0..29 (which triggers preload_after_q into [176,440) KiB)
-    //          || Idle clusters 30..31 skip Attend and preload O-B into [176, 342) KiB immediately.
-    if (block < active_attend) {
-        attend_cube_single_small<MergeParts>(args);
-        set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
+    // Stage 0: Attend (1 tile per cluster when active_attend <= workers, strided otherwise)
+    //          overlapped with weight preload into [176, 440) KiB.
+    if (active_attend <= workers) {
+        if (block < active_attend) {
+            attend_cube_single_small<MergeParts>(args);
+            set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
+        } else {
+            set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
+            preload_after_q(args);
+        }
     } else {
+        #pragma clang loop unroll(disable)
+        for (int tile = block; tile < active_attend; tile += workers) {
+            attend_cube_single_small<MergeParts>(args, tile, tile == block);
+            if (tile + workers < active_attend) {
+                pipe_barrier(PIPE_ALL);
+                wait_intra_block(PIPE_S, FLAG_OLATENT_READY);
+                set_intra_block(PIPE_S, FLAG_OA_READY);
+                set_intra_block(PIPE_S, FLAG_OA_READY + 16);
+            }
+        }
         set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
-        preload_after_q(args);
+        if (block >= active_attend) {
+            preload_after_q(args);
+        }
     }
 
     // Wait for both AIV0 (flag 1) and AIV1 (flag 17) to finish Merge + InvRoPE + OCP Quant
@@ -332,6 +349,39 @@ __aicore__ inline void run_cube(__gm__ int64_t* args) {
         set_intra_block(PIPE_S, FLAG_OA_READY);
 
         wait_intra_block(PIPE_S, FLAG_OLATENT_READY);
+
+        // Strided O-A tail for allocations with fewer than 16 clusters (not taken when workers >= 16).
+        #pragma clang loop unroll(disable)
+        for (int panel = block + workers; panel < OaOwners; panel += workers) {
+            pipe_barrier(PIPE_ALL);
+            preload_oa_weights(args, panel);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            MxCubePipeline tail_oa;
+            tail_oa.start();
+            for (int slot = 0; slot < 4; ++slot) {
+                const int act_base = L1_ACT_BASE + slot * L1_OA_ACT_STRIDE;
+                const int w_base = L1_OA_W_BASE + slot * L1_OA_W_STRIDE;
+                MatNZ<F, M, OaChunk> a;
+                MatAS<OaChunk> as;
+                MatNZ<F, OaChunk, OaTile> w;
+                ProjectBS<OaTile, OaChunk> ws;
+                TASSIGN(a, act_base);
+                TASSIGN(as, act_base + 16384);
+                TASSIGN(w, w_base);
+                TASSIGN(ws, w_base + 65536);
+                tail_oa.multiply<OaTile, OaChunk, 512>(acc_a, a, as, w, ws, 0);
+                tail_oa.multiply<OaTile, OaChunk, 512>(acc_a, a, as, w, ws, 512);
+            }
+            tail_oa.drain();
+            set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+            TEXTRACT<OAPanel, TileAcc<float, M, OaTile>, AccToVecMode::SingleModeVec0>(oa_panel, acc_a, 0, 0);
+            set_flag(PIPE_FIX, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_FIX, PIPE_S, EVENT_ID0);
+            set_intra_block(PIPE_S, FLAG_OA_READY);
+            wait_intra_block(PIPE_S, FLAG_OLATENT_READY);
+        }
     }
 
     pto::SYNCALL<pto::SyncCoreType::AICOnly>();
@@ -636,9 +686,27 @@ __aicore__ inline void run_vec(__gm__ int64_t* args) {
     const int tokens = static_cast<int>(args[ARG_TOKENS]);
     const int active_attend = tokens * MergeParts;  // 30 for tokens=6
 
-    // Stage 0: Exact arm-c18v2 Attend on clusters 0..29 (uses single-slot L1 [0, 176) KiB!)
-    if (block < active_attend) {
-        attend_vector_single_small<MergeParts>(args);
+    // Stage 0: Single-slot Attend (1 tile per cluster when active_attend <= workers, strided otherwise)
+    if (active_attend <= workers) {
+        if (block < active_attend) {
+            attend_vector_single_small<MergeParts>(args);
+            if (lane == 0) {
+                dsb(DSB_DDR);
+            }
+        }
+    } else {
+        #pragma clang loop unroll(disable)
+        for (int tile = block; tile < active_attend; tile += workers) {
+            attend_vector_single_small<MergeParts>(args, tile);
+            if (tile + workers < active_attend) {
+                pipe_barrier(PIPE_ALL);
+                if (lane == 0) {
+                    dsb(DSB_DDR);
+                    set_intra_block(PIPE_S, FLAG_OLATENT_READY);
+                }
+                wait_intra_block(PIPE_S, FLAG_OA_READY);
+            }
+        }
         if (lane == 0) {
             dsb(DSB_DDR);
         }
@@ -783,50 +851,56 @@ __aicore__ inline void run_vec(__gm__ int64_t* args) {
     dsb(DSB_DDR);
     set_intra_block(PIPE_S, FLAG_MERGE_READY);
 
-    // Stage 2: AIV0 0..15 quantize O-A [16, 64] BF16 delivered directly to UB by AIC Fixpipe TEXTRACT!
+    // Stage 2: AIV0 quantize O-A [16, 64] BF16 delivered directly to UB by AIC Fixpipe TEXTRACT!
     if (lane == 0 && block < OaOwners) {
-        wait_intra_block(PIPE_V, FLAG_OA_READY);
+        #pragma clang loop unroll(disable)
+        for (int panel = block; panel < OaOwners; panel += workers) {
+            wait_intra_block(PIPE_V, FLAG_OA_READY);
 
-        Tile<TileType::Vec, bfloat16_t, M, OaTile, BLayout::RowMajor, M, OaTile, SLayout::NoneBox, 512> oa_in;
-        TASSIGN(oa_in, OA_PANEL_UB);  // [65536..67584)
-        Tile<TileType::Vec, bfloat16_t, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 512> tq_max;
-        TASSIGN(tq_max, 68096);
-        Tile<TileType::Vec, bfloat16_t, 1, 128, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 512> tq_scaling;
-        TASSIGN(tq_scaling, 68608);
-        Tile<TileType::Vec, int8_t, M, OaTile, BLayout::RowMajor, M, OaTile, SLayout::NoneBox, 512> tq_dst;
-        TASSIGN(tq_dst, 69120);       // [69120..70144)
-        Tile<TileType::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 32> tq_exp;
-        TASSIGN(tq_exp, 70656);
-        Tile<TileType::Vec, uint8_t, 1, 96, BLayout::RowMajor, 1, 96, SLayout::NoneBox, 512> x2zz_tmp;
-        TASSIGN(x2zz_tmp, 71168);
-        Tile<TileType::Vec, uint8_t, M, 2, BLayout::RowMajor, M, 2, SLayout::RowMajor, 32> exp_zz;
-        TASSIGN(exp_zz, 71680);
+            Tile<TileType::Vec, bfloat16_t, M, OaTile, BLayout::RowMajor, M, OaTile, SLayout::NoneBox, 512> oa_in;
+            TASSIGN(oa_in, OA_PANEL_UB);  // [65536..67584)
+            Tile<TileType::Vec, bfloat16_t, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 512> tq_max;
+            TASSIGN(tq_max, 68096);
+            Tile<TileType::Vec, bfloat16_t, 1, 128, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 512> tq_scaling;
+            TASSIGN(tq_scaling, 68608);
+            Tile<TileType::Vec, int8_t, M, OaTile, BLayout::RowMajor, M, OaTile, SLayout::NoneBox, 512> tq_dst;
+            TASSIGN(tq_dst, 69120);       // [69120..70144)
+            Tile<TileType::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 32> tq_exp;
+            TASSIGN(tq_exp, 70656);
+            Tile<TileType::Vec, uint8_t, 1, 96, BLayout::RowMajor, 1, 96, SLayout::NoneBox, 512> x2zz_tmp;
+            TASSIGN(x2zz_tmp, 71168);
+            Tile<TileType::Vec, uint8_t, M, 2, BLayout::RowMajor, M, 2, SLayout::RowMajor, 32> exp_zz;
+            TASSIGN(exp_zz, 71680);
 
-        TQUANT<1, pto::MxQuantAlg::OcpMxFp8E4M3>(tq_dst, oa_in, &tq_exp, &tq_max, &tq_scaling);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
-        TMOV(exp_zz, tq_exp, x2zz_tmp);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+            TQUANT<1, pto::MxQuantAlg::OcpMxFp8E4M3>(tq_dst, oa_in, &tq_exp, &tq_max, &tq_scaling);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            TMOV(exp_zz, tq_exp, x2zz_tmp);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
 
-        Tile<TileType::Vec, F, M, OaTile, BLayout::RowMajor, M, OaTile, SLayout::NoneBox, 512> q_out;
-        TASSIGN(q_out, 69120);
-        GlobalTensor<F, TileShape2D<F, M, OaTile>, BaseShape2D<F, M, OWidth>> q_gm(
-            ptr_arg<F>(args, ARG_QUANT) + block * OaTile,
-            TileShape2D<F, M, OaTile>(), BaseShape2D<F, M, OWidth>());
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
-        TSTORE(q_gm, q_out);
+            Tile<TileType::Vec, F, M, OaTile, BLayout::RowMajor, M, OaTile, SLayout::NoneBox, 512> q_out;
+            TASSIGN(q_out, 69120);
+            GlobalTensor<F, TileShape2D<F, M, OaTile>, BaseShape2D<F, M, OWidth>> q_gm(
+                ptr_arg<F>(args, ARG_QUANT) + panel * OaTile,
+                TileShape2D<F, M, OaTile>(), BaseShape2D<F, M, OWidth>());
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            TSTORE(q_gm, q_out);
 
-        Tile<TileType::Vec, S, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 512> sb_out;
-        TASSIGN(sb_out, 71680);
-        GlobalTensor<S, TileShape2D<S, 1, 32>, BaseShape2D<S, 1, 512>> sb_gm(
-            ptr_arg<S>(args, ARG_SCALES_B) + block * 32,
-            TileShape2D<S, 1, 32>(), BaseShape2D<S, 1, 512>());
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
-        TSTORE(sb_gm, sb_out);
+            Tile<TileType::Vec, S, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 512> sb_out;
+            TASSIGN(sb_out, 71680);
+            GlobalTensor<S, TileShape2D<S, 1, 32>, BaseShape2D<S, 1, 512>> sb_gm(
+                ptr_arg<S>(args, ARG_SCALES_B) + panel * 32,
+                TileShape2D<S, 1, 32>(), BaseShape2D<S, 1, 512>());
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID2);
+            TSTORE(sb_gm, sb_out);
 
-        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-        dsb(DSB_DDR);
-        set_intra_block(PIPE_S, FLAG_OLATENT_READY);
+            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+            dsb(DSB_DDR);
+            set_intra_block(PIPE_S, FLAG_OLATENT_READY);
+            if (panel + workers < OaOwners) {
+                pipe_barrier(PIPE_ALL);
+            }
+        }
     }
 }
 

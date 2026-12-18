@@ -1440,7 +1440,7 @@ def fused_wire_rank(
         for panel in pl.range(worker, D // O_OUT_TILE, stride):
             pl.store(sentinel, [wire_row, panel * O_OUT_TILE], mesh_window)
     padded_partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    if clusters >= O_A_OWNERS and aivs >= 2 * clusters and TEST_TOKENS * 5 <= clusters:
+    if clusters >= 1 and aivs >= 2 * clusters:
         partials = pl.create_tensor([30, SPARSE_COMPACT_PARTIAL_STRIDE], dtype=pl.FP32)
         payload = pl.create_tensor([T_PAD, FUSED_WIRE_GROUP_IN], dtype=pl.FP8E4M3FN)
         scales = pl.create_tensor([1, T_PAD * (FUSED_WIRE_GROUP_IN // 32)], dtype=pl.FP8E8M0)

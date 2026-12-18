@@ -675,15 +675,31 @@ __aicore__ inline void attend_cube(__gm__ int64_t* args) {
 // - Splits QK into 64-key halves so QK_lo runs overlapped with AIV dequant_half(1).
 // - Communicates with AIV0 only for SCORE/P/PV (AIV1 exits right after KV_READY).
 template <int Parts>
-__aicore__ inline void attend_cube_single_small(__gm__ int64_t* args) {
-    const WorkPlan plan = work_plan<Parts, true, false, true>(args);
-    if (plan.tiles == 0) {
+__aicore__ inline void attend_cube_single_small(__gm__ int64_t* args, int forced_tile = -1, bool run_hook = true) {
+    TileTask task;
+    if (forced_tile >= 0) {
+        constexpr int parts = Parts;
+        task.ordinal = 0;
+        task.token = forced_tile / parts;
+        task.part = forced_tile - task.token * parts;
+        task.query = 0;
+        task.query_slot = 0;
+        task.first = true;
+        task.last = true;
+        task.compressed = task.part * TILE_KEYS >= args[ARG_WINDOW_KEYS];
+        task.partial_slot = forced_tile;
+    } else {
+        const WorkPlan plan = work_plan<Parts, true, false, true>(args);
+        if (plan.tiles == 0) {
 #ifdef SPARSE_AFTER_Q_LOAD_HOOK
-        SPARSE_AFTER_Q_LOAD_HOOK(args);
+            if (run_hook) {
+                SPARSE_AFTER_Q_LOAD_HOOK(args);
+            }
 #endif
-        return;
+            return;
+        }
+        task = make_task<Parts, true, false, true>(args, plan, 0);
     }
-    const TileTask task = make_task<Parts, true, false, true>(args, plan, 0);
     constexpr int CubeHeads = SMALL_CUBE_HEADS;
     constexpr int FLAG_KV_LO_READY = FLAG_KV_READY + 1;
 
@@ -698,7 +714,9 @@ __aicore__ inline void attend_cube_single_small(__gm__ int64_t* args) {
     load_q_wide(args, task.token, 0);
     load_q_tail(args, task.token);
 #ifdef SPARSE_AFTER_Q_LOAD_HOOK
-    SPARSE_AFTER_Q_LOAD_HOOK(args);
+    if (run_hook) {
+        SPARSE_AFTER_Q_LOAD_HOOK(args);
+    }
 #endif
     QWideView wide_lo;
     QTailView tail_lo;
@@ -1415,15 +1433,29 @@ __aicore__ inline void dequant_half_interleaved(__gm__ int64_t* args, const Tile
 }
 
 template <int Parts>
-__aicore__ inline void attend_vector_single_small(__gm__ int64_t* args) {
-    const WorkPlan plan = work_plan<Parts, true, false, true>(args);
-    if (plan.tiles == 0) {
+__aicore__ inline void attend_vector_single_small(__gm__ int64_t* args, int forced_tile = -1) {
+    TileTask task;
+    if (forced_tile >= 0) {
+        constexpr int parts = Parts;
+        task.ordinal = 0;
+        task.token = forced_tile / parts;
+        task.part = forced_tile - task.token * parts;
+        task.query = 0;
+        task.query_slot = 0;
+        task.first = true;
+        task.last = true;
+        task.compressed = task.part * TILE_KEYS >= args[ARG_WINDOW_KEYS];
+        task.partial_slot = forced_tile;
+    } else {
+        const WorkPlan plan = work_plan<Parts, true, false, true>(args);
+        if (plan.tiles == 0) {
 #ifdef SPARSE_AFTER_Q_LOAD_HOOK
-        SPARSE_AFTER_Q_LOAD_HOOK(args);
+            SPARSE_AFTER_Q_LOAD_HOOK(args);
 #endif
-        return;
+            return;
+        }
+        task = make_task<Parts, true, false, true>(args, plan, 0);
     }
-    const TileTask task = make_task<Parts, true, false, true>(args, plan, 0);
     const int lane = get_sub_block_id(args);
     constexpr int FLAG_KV_LO_READY = FLAG_KV_READY + 1;
 
