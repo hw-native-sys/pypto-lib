@@ -59,6 +59,7 @@ INCLUDES = tuple(path for path in INCLUDE_CANDIDATES if path.is_dir())
 
 
 # tiling
+CACHE_ROW_TILE = (WINDOW_CACHE_BYTES + 31) // 32 * 32
 Q_B_N_TILE = 256
 KV_N_TILE = 64
 KV_BALANCED_M_TILE = 96
@@ -1620,46 +1621,91 @@ def store_swa_kv_cache(
     return cache, cache_bytes
 
 
-# DeepInfer v4_modules/attn.py: stage history before publishing overlapping window slots.
 @pl.jit.inline(auto_scope=False)
-def _materialize_row(cache: pl.Tensor, slot: pl.Scalar[pl.INDEX], kv: pl.Tensor,
-                     dest: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
-    # Both formats fit one aligned UB row. Pad only the tile, never the GM record.
-    if fp4:
-        nbytes = COMPRESSED_CACHE_BYTES
-    else:
-        nbytes = WINDOW_CACHE_BYTES
-    raw = pl.tile.create([1, 544], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-    raw = pl.tile.gather_row(raw, cache, [0, 0], [slot, 0], [1, 544], valid_shape=[1, nbytes])
-    flat = pl.tile.reshape(raw, [544])
+def _unpack_cache_rows(
+    raw: pl.Tile[[rows, stride], pl.UINT8, pl.Mem.Vec],  # noqa: F821
+    rows: pl.constexpr,
+    stride: pl.constexpr,
+    fp4: pl.constexpr,
+    attention: pl.constexpr,
+):
+    """Decode aligned E2M1/E4M3 or E4M3/UE8M0 cache rows into BF16."""
+    flat = pl.tile.reshape(raw, [rows * stride])
     fp8 = pl.tile.reinterpret_view(pl.tile.reinterpret_view(flat, pl.INT8), pl.FP8E4M3FN)
-    out = pl.tile.create([512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    if attention:
+        out: pl.Tile[
+            [rows, HEAD_DIM], pl.BF16, pl.Mem.Vec,
+            pl.TileView(blayout=pl.TileLayout.col_major, slayout=pl.TileLayout.row_major,
+                        fractal=512, compact=pl.CompactMode.row_plus_one),
+        ] = pl.tile.create([rows, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    else:
+        out = pl.tile.create([rows * HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     if fp4:
         packed = pl.tile.reinterpret_view(raw, pl.FP4E2M1X2)
     with pl.reg_scope():
         mask = pl.reg.full_mask(lanes=128)
         lanes = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
         if fp4:
-            sf = pl.reg.load(fp8, 256, lanes=128)
-            sf32 = pl.reg.convert(sf, dtype=pl.FP32)
-            codes = pl.reg.interpret_cast(pl.reg.convert(sf32, dtype=pl.BF16, rounding="R", saturate=False), dtype=pl.UINT16)
             groups = pl.reg.shift_rights(lanes, 4, mask)
-            for frag in pl.unroll(4):
-                v = pl.reg.convert(pl.reg.load(packed, frag * 64, lanes=64), dtype=pl.BF16)
-                g = pl.reg.adds(groups, pl.cast(frag * 8, pl.UINT16), mask)
-                scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
-                _stored = pl.reg.store(out, frag * 128, pl.reg.mul(v, scales, mask), mask)
+            for row in pl.hardware_loop(rows):
+                base = row * stride
+                # Keep the complete load within the 288-byte FP4 record.
+                sf = pl.reg.load(fp8, base + 160, lanes=128)
+                sf32 = pl.reg.convert(sf, dtype=pl.FP32)
+                sf16 = pl.reg.convert(sf32, dtype=pl.BF16, rounding="R", saturate=False)
+                codes = pl.reg.interpret_cast(sf16, dtype=pl.UINT16)
+                for frag in pl.unroll(4):
+                    values = pl.reg.load(packed, base + frag * 64, lanes=64)
+                    v = pl.reg.convert(values, dtype=pl.BF16)
+                    g = pl.reg.adds(groups, pl.cast(96 + frag * 8, pl.UINT16), mask)
+                    scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
+                    scaled = pl.reg.mul(v, scales, mask)
+                    if attention:
+                        offset = row * 16 + frag * 128 * (rows + 1)
+                        _stored = pl.reg.store(out, offset, scaled, mask, block_stride=rows + 1)
+                    else:
+                        _stored = pl.reg.store(out, row * HEAD_DIM + frag * 128, scaled, mask)
         else:
-            raw_sf = pl.reg.load(flat, 416, lanes=128)
-            codes = pl.reg.shift_lefts(pl.reg.convert(raw_sf, dtype=pl.UINT16), 7, mask)
             groups = pl.reg.shift_rights(lanes, 5, mask)
-            for frag in pl.unroll(4):
-                v32 = pl.reg.convert(pl.reg.load(fp8, frag * 128, lanes=128), dtype=pl.FP32)
-                v = pl.reg.convert(v32, dtype=pl.BF16, rounding="R", saturate=False)
-                g = pl.reg.adds(groups, pl.cast(96 + frag * 4, pl.UINT16), mask)
-                scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
-                _stored = pl.reg.store(out, frag * 128, pl.reg.mul(v, scales, mask), mask)
-    pl.store(pl.tile.reshape(out, [1, 512]), [dest, 0], kv)
+            for row in pl.hardware_loop(rows):
+                base = row * stride
+                # The 16 UE8M0 codes occupy lanes 96..111 of the last aligned load.
+                raw_sf = pl.reg.load(flat, base + 416, lanes=128)
+                exponents = pl.reg.convert(raw_sf, dtype=pl.UINT16)
+                if attention:
+                    exponents = pl.reg.minimums(exponents, 224, mask)
+                codes = pl.reg.shift_lefts(exponents, 7, mask)
+                for frag in pl.unroll(4):
+                    values = pl.reg.load(fp8, base + frag * 128, lanes=128)
+                    v32 = pl.reg.convert(values, dtype=pl.FP32)
+                    v = pl.reg.convert(v32, dtype=pl.BF16, rounding="R", saturate=False)
+                    g = pl.reg.adds(groups, pl.cast(96 + frag * 4, pl.UINT16), mask)
+                    scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
+                    scaled = pl.reg.mul(v, scales, mask)
+                    if attention:
+                        offset = row * 16 + frag * 128 * (rows + 1)
+                        _stored = pl.reg.store(out, offset, scaled, mask, block_stride=rows + 1)
+                    else:
+                        _stored = pl.reg.store(out, row * HEAD_DIM + frag * 128, scaled, mask)
+    if attention:
+        result = out
+    else:
+        result = pl.tile.reshape(out, [rows, HEAD_DIM])
+    return result
+
+
+@pl.jit.inline(auto_scope=False)
+def _materialize_row(cache: pl.Tensor, slot: pl.Scalar[pl.INDEX], kv: pl.Tensor,
+                     dest: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
+    # Stage prefill history at the original scale before publishing overlapping window slots.
+    if fp4:
+        nbytes = COMPRESSED_CACHE_BYTES
+    else:
+        nbytes = WINDOW_CACHE_BYTES
+    raw = pl.tile.create([1, CACHE_ROW_TILE], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+    raw = pl.tile.gather_row(raw, cache, [0, 0], [slot, 0], [1, CACHE_ROW_TILE], valid_shape=[1, nbytes])
+    values = _unpack_cache_rows(raw, 1, CACHE_ROW_TILE, fp4, attention=False)
+    pl.store(values, [dest, 0], kv)
 
 
 @pl.jit.inline(auto_scope=False)
