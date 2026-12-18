@@ -1059,11 +1059,14 @@ def golden_prefetch_sync(tensors):
     tensors["ok_out"].fill_(1)
 
 
-def _engram_parser():
+def _engram_parser(*, add_help: bool = True, include_prefetch: bool = False):
     import argparse
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(add_help=add_help)
     parser.add_argument("--case", choices=("all", "engram", "prefetch-sync"), default="all")
+    if include_prefetch:
+        parser.add_argument("--engram-prefetch", action="store_true")
+        parser.add_argument("--enable-chip-swimlane", type=int, default=0, choices=range(5))
     return parser
 
 
@@ -1072,7 +1075,7 @@ def validate():
 
     from .validation import operator_specs, run_operator
 
-    case_parser = _engram_parser()
+    case_parser = _engram_parser(add_help=False)
     case_parser.add_argument("--runtime-dir", type=str, default=None)
     case_parser.add_argument("--golden-data")
     case_args, _ = case_parser.parse_known_args()
@@ -1107,7 +1110,7 @@ def validate():
                      prefetch=(list(payload), list(scales)), parser=_engram_parser())
     if case_args.case in ("all", "prefetch-sync"):
         run_operator(engram_prefetch_sync_test, build_prefetch_sync_specs, golden_prefetch_sync,
-                     rtol=0, atol=0, parser=_engram_parser())
+                     rtol=0, atol=0, parser=_engram_parser(include_prefetch=True))
 
 
 if __name__ == "__main__":

@@ -1388,6 +1388,9 @@ def build_tensor_specs():
     indices = torch.full((T_PAD, 5, WINDOW_KEYS), -1, dtype=torch.int32)
     for part, count in enumerate((1, 3, 0, 2, 4)):
         indices[:, part, :count] = rows + part * T_PAD
+    # Place distinct keys in the upper KV half (col >= 64) on tiles 18 and 19 (token 3, parts 3 and 4).
+    indices[TEST_TOKENS - 1, 3, 64] = (TEST_TOKENS - 1) + 3 * T_PAD + 4
+    indices[TEST_TOKENS - 1, 4, 65] = (TEST_TOKENS - 1) + 4 * T_PAD + 4
     sink = torch.linspace(-0.75, 0.75, TP_SIZE * LOCAL_H).reshape(TP_SIZE, LOCAL_H)
     initial = dict(query=query, sink=sink, window=window, compressed=compressed, window_ids=indices[:, 0].contiguous(),
                    compressed_ids=indices[:, 1:].flatten(1).contiguous(), cos=cos, sin=sin,
@@ -1424,7 +1427,7 @@ def fused_wire_rank(
     comb: pl.Tensor[[T_PAD, HC_MULT, HC_MULT], pl.FP32],
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
-    wire_partial: pl.Out[pl.Tensor[[TEST_TOKENS, D], pl.BF16]],
+    wire_partial: pl.Out[pl.Tensor[[T_PAD, D], pl.BF16]],
     reduced_output: pl.Out[pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32]],
     exercised: pl.Out[pl.Tensor[[1], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
@@ -1436,7 +1439,7 @@ def fused_wire_rank(
     with pl.spmd(pl.min(D // O_OUT_TILE, aivs), name_hint="seed_wire_sentinel") as seeded:
         worker = pl.tile.get_block_idx()
         stride = pl.tile.get_block_num()
-        sentinel = pl.tile.full([TEST_TOKENS, O_OUT_TILE], dtype=pl.BF16, value=7.0)
+        sentinel = pl.tile.full([T_PAD, O_OUT_TILE], dtype=pl.BF16, value=7.0)
         for panel in pl.range(worker, D // O_OUT_TILE, stride):
             pl.store(sentinel, [wire_row, panel * O_OUT_TILE], mesh_window)
     padded_partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
@@ -1464,9 +1467,10 @@ def fused_wire_rank(
             zero_pad = pl.tile.full([T_PAD - TEST_TOKENS, O_OUT_TILE], dtype=pl.BF16, value=0.0)
             for panel in pl.range(worker, D // O_OUT_TILE, stride):
                 col = panel * O_OUT_TILE
-                tile = pl.load(mesh_window, [wire_row, col], [TEST_TOKENS, O_OUT_TILE])
-                pl.store(tile, [0, col], wire_partial)
-                pl.store(tile, [0, col], padded_partial)
+                full_tile = pl.load(mesh_window, [wire_row, col], [T_PAD, O_OUT_TILE])
+                active_tile = pl.load(mesh_window, [wire_row, col], [TEST_TOKENS, O_OUT_TILE])
+                pl.store(full_tile, [0, col], wire_partial)
+                pl.store(active_tile, [0, col], padded_partial)
                 pl.store(zero_pad, [TEST_TOKENS, col], padded_partial)
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="mark_fused_wire_ran"):
             pl.write(exercised, [0], pl.cast(1, pl.INT32))
@@ -1475,10 +1479,9 @@ def fused_wire_rank(
             worker = pl.tile.get_block_idx()
             stride = pl.tile.get_block_num()
             zeros = pl.tile.full([T_PAD, O_OUT_TILE], dtype=pl.BF16, value=0.0)
-            zeros_active = pl.tile.full([TEST_TOKENS, O_OUT_TILE], dtype=pl.BF16, value=0.0)
             for panel in pl.range(worker, D // O_OUT_TILE, stride):
                 col = panel * O_OUT_TILE
-                pl.store(zeros_active, [0, col], wire_partial)
+                pl.store(zeros, [0, col], wire_partial)
                 pl.store(zeros, [0, col], padded_partial)
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="mark_fused_wire_skipped"):
             pl.write(exercised, [0], pl.cast(0, pl.INT32))
@@ -1510,7 +1513,7 @@ def fused_wire_test(
     residual: pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32],
     post: pl.Tensor[[T_PAD, HC_MULT], pl.FP32],
     comb: pl.Tensor[[T_PAD, HC_MULT, HC_MULT], pl.FP32],
-    wire_partial: pl.Out[pl.Tensor[[TP_SIZE, TEST_TOKENS, D], pl.BF16]],
+    wire_partial: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, D], pl.BF16]],
     reduced_output: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, HC_MULT, D], pl.FP32]],
     exercised: pl.Out[pl.Tensor[[TP_SIZE, 1], pl.INT32]],
 ):
@@ -1549,6 +1552,9 @@ def build_fused_wire_specs():
     indices = torch.full((T_PAD, 5, WINDOW_KEYS), -1, dtype=torch.int32)
     for part, count in enumerate((1, 3, 0, 2, 4)):
         indices[:, part, :count] = rows + part * T_PAD
+    # Place distinct keys in the upper KV half (col >= 64) on tiles 18 and 19 (token 3, parts 3 and 4).
+    indices[TEST_TOKENS - 1, 3, 64] = (TEST_TOKENS - 1) + 3 * T_PAD + 4
+    indices[TEST_TOKENS - 1, 4, 65] = (TEST_TOKENS - 1) + 4 * T_PAD + 4
     sink = torch.linspace(-0.75, 0.75, TP_SIZE * FUSED_WIRE_HEADS).reshape(TP_SIZE, FUSED_WIRE_HEADS)
     initial = dict(
         query=query, sink=sink, window=window, compressed=compressed,
@@ -1592,7 +1598,8 @@ def golden_fused_wire(tensors):
         latent = golden_o_latent(padded_att, tensors["cos"], tensors["sin"], wa, sa)
         latent[TEST_TOKENS:] = 0
         partial = golden_mxfp8_linear_grouped_sum(latent, unpack_fp8_nz(wb), sb, output_dtype=torch.bfloat16)
-        tensors["wire_partial"][rank] = partial[:TEST_TOKENS]
+        tensors["wire_partial"][rank, :TEST_TOKENS] = partial[:TEST_TOKENS]
+        tensors["wire_partial"][rank, TEST_TOKENS:] = 7.0
         partials.append(partial)
     summed = golden_mesh(partials)
     summed[TEST_TOKENS:] = 0
@@ -1603,7 +1610,7 @@ def golden_fused_wire(tensors):
 def _compare_fused_wire_output(actual, expected, *, actual_outputs, rtol=0.012, atol=0.012, **kwargs):
     if not actual_outputs["exercised"].eq(1).all():
         return False, f"fused wire extern was not exercised on all ranks: {actual_outputs['exercised'].tolist()}"
-    if actual.abs().max().item() == 0:
+    if actual[:, :TEST_TOKENS].abs().max().item() == 0:
         return False, "fused wire output is unexpectedly zero"
     if not torch.allclose(actual.float(), expected.float(), rtol=rtol, atol=atol):
         max_diff = (actual.float() - expected.float()).abs().max().item()
@@ -1617,10 +1624,10 @@ def _compare_fused_wire_exercised(actual, expected, **kwargs):
     return False, f"expected exercised=1 on all ranks, got {actual.tolist()}"
 
 
-def _o_proj_parser():
+def _o_proj_parser(*, add_help: bool = True):
     import argparse
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(add_help=add_help)
     parser.add_argument("--case", choices=("all", "projection", "fused-wire"), default="all")
     return parser
 
@@ -1628,7 +1635,7 @@ def _o_proj_parser():
 def validate():
     from .validation import exact_fp8_bytes, run_operator
 
-    case_parser = _o_proj_parser()
+    case_parser = _o_proj_parser(add_help=False)
     case_parser.add_argument("--runtime-dir", type=str, default=None)
     case_parser.add_argument("--golden-data")
     case_args, _ = case_parser.parse_known_args()
