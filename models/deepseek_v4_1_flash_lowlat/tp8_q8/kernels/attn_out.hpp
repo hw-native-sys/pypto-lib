@@ -319,8 +319,79 @@ __aicore__ inline void cube(args_t args, int token) {
 }
 #endif
 #ifdef __DAV_VEC__
+#ifdef BOUND_LAYER_VIEWS
+__aicore__ inline void decode_window(row in, __ubuf__ uint16_t *out, __ubuf__ int32_t *ids) {
+    constexpr int Num = 64, Pitch = Num + 1, Line = WBytes;
+    __VEC_SCOPE__ {
+        auto a8 = pset_b8(PAT_ALL);
+        auto a16 = pset_b16(PAT_ALL);
+        auto a32 = pset_b32(PAT_ALL);
+        vector_u16 group;
+        vci((vector_s16 &)group, (int16_t)0, INC_ORDER);
+        vshrs(group, group, (uint16_t)5, a16, MODE_ZEROING);
+        vector_u32 zero;
+        vbr(zero, 0u);
+        // Convert all 256 FP8 encodings once, with the same rounding
+        // and arithmetic controls as the per-line conversion.
+        vector_s32 id, i1, i2, i3;
+        vci(id, 0, INC_ORDER);
+        vadds(i1, id, 64, a32, MODE_ZEROING);
+        vadds(i2, id, 128, a32, MODE_ZEROING);
+        vadds(i3, id, 192, a32, MODE_ZEROING);
+        vector_f32 x0, x1, x2, x3;
+        vcvt(x0, (vector_f8e4m3 &)id, a8, PART_P0);
+        vcvt(x1, (vector_f8e4m3 &)i1, a8, PART_P0);
+        vcvt(x2, (vector_f8e4m3 &)i2, a8, PART_P0);
+        vcvt(x3, (vector_f8e4m3 &)i3, a8, PART_P0);
+        vector_bf16 v0, v1, v2, v3, a, b, unused0, unused1;
+        vcvt(v0, x0, a32, ROUND_R, RS_DISABLE, PART_EVEN);
+        vcvt(v1, x1, a32, ROUND_R, RS_DISABLE, PART_EVEN);
+        vcvt(v2, x2, a32, ROUND_R, RS_DISABLE, PART_EVEN);
+        vcvt(v3, x3, a32, ROUND_R, RS_DISABLE, PART_EVEN);
+        vdintlv(a, unused0, v0, v1);
+        vdintlv(b, unused1, v2, v3);
+        // One register indexes the low BF16 bytes, the other the high
+        // bytes. Interleave the results before applying the MX scales.
+        vector_u8 table_lo, table_hi;
+        vdintlv(table_lo, table_hi, (vector_u8 &)a, (vector_u8 &)b);
+        for (uint16_t key = 0; key < Num; ++key) {
+            vector_s32 key_id;
+            MaskReg valid;
+            vlds(key_id, ids, key, BRC_B32);
+            vcmps_ge(valid, key_id, 0, a32);
+#pragma unroll
+            for (uint16_t k = 0; k < 2; ++k) {
+                vector_u8 raw, low, high, pair[2];
+                vlds(raw, in, key * Line + k * 256, NORM);
+                vselr(low, table_lo, raw);
+                vselr(high, table_hi, raw);
+                vintlv(pair[0], pair[1], low, high);
+#pragma unroll
+                for (uint16_t half = 0; half < 2; ++half) {
+                    int i = 2 * k + half;
+                    vector_bf16 fields = (vector_bf16 &)pair[half];
+                    vector_bf16 factor, value;
+                    auto scale = (__ubuf__ uint16_t *)in + key * (Line / 2) + 256 + i * 4;
+                    vgather2((vector_u16 &)factor, scale, group, a16);
+                    vmul(value, fields, factor, a16, MODE_ZEROING);
+                    vsel((vector_u32 &)value, (vector_u32 &)value, zero, valid);
+                    auto ptr = out + i * Pitch * 128 + key * 16;
+                    vsstb((vector_u16 &)value, ptr, uint32_t(Pitch << 16), a16, POST_UPDATE);
+                }
+            }
+        }
+    }
+}
+#endif
+
 template <bool compressed, int Num = (compressed ? 64 : 16)>
 __aicore__ inline void decode(row in, __ubuf__ uint16_t *out, __ubuf__ int32_t *ids) {
+#ifdef BOUND_LAYER_VIEWS
+    if constexpr (!compressed && Num == 64) {
+        decode_window(in, out, ids);
+        return;
+    }
+#endif
     constexpr int Pitch = Num + 1;
     constexpr int Line = compressed ? CBytes : WBytes;
     __VEC_SCOPE__ {

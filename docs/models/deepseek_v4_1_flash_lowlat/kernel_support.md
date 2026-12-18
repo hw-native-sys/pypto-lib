@@ -54,6 +54,8 @@ For C2A, the first lane reads the previous row from the ring before writing the 
 
 At all eight index refreshes, the following launch starts by gathering the selected keys while the Cubes project Q_B. Attention and both output projections run in that same launch.
 
+For a 64-key half of the sliding window, each Vector lane converts all 256 E4M3 codes through FP32 to BF16 once. Two registers hold the low and high bytes of those BF16 values. The lane looks up both bytes for each of the 32,768 entries and interleaves them before multiplying by the original per-group scales. The validity mask and order of the five online attention updates are unchanged.
+
 Every WO_B and W2 reduction in the layer chains uses the same four-row, 160-column tiles. For the first two target layers and the first draft layer, the previous launch has already stored the WO_B result in BF16. Each Vector lane reads its four rows at a stride of 5,120 elements. In all other layers FIX sends the FP32 result straight to the two Vector lanes next to the Cube. The lanes round once to BF16. W2 uses the same rounding after the last expert addition.
 
 Each lane attaches the exchange epoch in registers and sends its tile to one reduction owner. Eight lanes on that rank read the same group of eight contributions. Each accumulates in rank order in FP32, rounds to BF16 and sends the tile to a different rank. The standalone PyPTO exchange retains its complete-row transport.
