@@ -6,6 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+# ci: devices=16
 # ci: no-sim
 """Single-layer EP16 A3 W8A8 Decode MoE validation and benchmark entry."""
 
@@ -45,9 +46,11 @@ if __name__ == "__main__":
     mode.add_argument("--prepare", action="store_true", help="also build chip binaries without dispatch")
     args = parser.parse_args()
     if args.runtime_dir:
-        config = args.runtime_dir / "next_levels/l2_decode_moe/kernel_config.py"
-        if ("fusedmoe_aic" in config.read_text()) != args.fused:
+        cfg_text = (args.runtime_dir / "next_levels/l2_decode_moe/kernel_config.py").read_text()
+        if ("fusedmoe_aic" in cfg_text) != args.fused:
             parser.error("The selected artifact and --fused must match")
+        if not args.fused and ("dispatch_pair" in cfg_text) != (args.rows == 2 * args.tp):
+            parser.error("The selected artifact row mode and --rows must match")
     devices = [int(device) for device in args.device.split(",")]
     if len(devices) != 16 or len(set(devices)) != 16 or min(devices) < 0:
         parser.error("EP16 requires sixteen distinct nonnegative device IDs")

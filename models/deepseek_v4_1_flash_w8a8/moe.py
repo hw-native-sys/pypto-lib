@@ -978,6 +978,7 @@ def moe_sublayer(
     all_two_rows: pl.Scalar[pl.INDEX] = 0,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
+    packed_routed_weights: pl.constexpr = PACKED_ROUTED_WEIGHTS,
 ):
     """Collapse mHC streams, normalize compact TP owner rows, and run the EP MoE."""
     if not hc_precomputed:
@@ -1077,6 +1078,7 @@ def moe_sublayer(
                 routed_output, input_ready, prefill, slab_rows * top_k,
                 EP_SIZE * slab_rows * top_k + local_experts * RECV_TILE,
                 combine_arrived, ep_rank, moe_epoch, route_signals, local_experts=local_experts,
+                packed=packed_routed_weights,
             )
             dispatch_completion[0] = legacy_done
         scatter_done = dispatch_completion[0]
@@ -1400,6 +1402,7 @@ def _fused_moe_sublayer(
     all_two_rows: pl.Scalar[pl.INDEX] = 0,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
+    packed_routed_weights: pl.constexpr = PACKED_ROUTED_WEIGHTS,
 ):
     """Fused Decode MoE sublayer with the same interface and mHC side outputs as moe_sublayer."""
     # 1. Update mHC decode mixes (skip TP1 idle ranks with uninitialized attention_hidden).
@@ -1433,18 +1436,20 @@ def _fused_moe_sublayer(
     # 3. Concatenate gate/up dequant scales into [gate, up] halves; weights stay in native NZ layout.
     s13 = pl.create_tensor([N_LOCAL_EXPERTS, 2 * MOE_INTER], dtype=pl.FP32)
     ss13 = pl.create_tensor([1, 2 * MOE_INTER], dtype=pl.FP32)
-    with pl.spmd(N_LOCAL_EXPERTS, name_hint="fdm_scales"):
-        i = pl.tile.get_block_idx()
-        pl.tile.store(pl.tile.load(routed_w1_scale, [i, 0], [1, MOE_INTER]), [i, 0], s13)
-        pl.tile.store(pl.tile.load(routed_w3_scale, [i, 0], [1, MOE_INTER]), [i, MOE_INTER], s13)
-        if i == 0:
-            pl.tile.store(pl.tile.load(shared_w1_scale, [0, 0], [1, MOE_INTER]), [0, 0], ss13)
-            pl.tile.store(pl.tile.load(shared_w3_scale, [0, 0], [1, MOE_INTER]), [0, MOE_INTER], ss13)
+    scale_workers = pl.min(N_LOCAL_EXPERTS, pl.system.available_aiv_count())
+    with pl.spmd(scale_workers, name_hint="fdm_scales"):
+        worker = pl.tile.get_block_idx()
+        for i in pl.range(worker, N_LOCAL_EXPERTS, scale_workers):
+            pl.tile.store(pl.tile.load(routed_w1_scale, [i, 0], [1, MOE_INTER]), [i, 0], s13)
+            pl.tile.store(pl.tile.load(routed_w3_scale, [i, 0], [1, MOE_INTER]), [i, MOE_INTER], s13)
+            if i == 0:
+                pl.tile.store(pl.tile.load(shared_w1_scale, [0, 0], [1, MOE_INTER]), [0, 0], ss13)
+                pl.tile.store(pl.tile.load(shared_w3_scale, [0, 0], [1, MOE_INTER]), [0, MOE_INTER], ss13)
 
     # 4. Reset per-launch counters, launch the fused Dispatch+GEMM+Combine kernel, then fence the EP round.
     actual_rows = pl.cast(local_tokens, pl.INT32)
     max_rows = pl.const(FDM_MAX_OWNED, pl.INT32)
-    routed = pl.create_tensor([FDM_MAX_OWNED, D], dtype=pl.BF16)
+    routed = pl.create_tensor([FDM_MAX_OWNED, D], dtype=pl.FP32)
     shared = pl.create_tensor([FDM_MAX_OWNED, D], dtype=pl.BF16)
     with pl.spmd(4, name_hint="fdm_clear_recv", deps=[reuse_deps]) as cleared:
         _clear_fdm_workspace(recv_meta)
@@ -1480,7 +1485,7 @@ def _fused_moe_sublayer(
             if row < local_tokens:
                 routed_row = pl.tile.load(routed, [row, 0], [1, D])
                 shared_row = pl.tile.load(shared, [row, 0], [1, D])
-                total = pl.add(pl.cast(routed_row, pl.FP32), pl.cast(shared_row, pl.FP32))
+                total = pl.add(routed_row, pl.cast(shared_row, pl.FP32))
                 pl.tile.store(pl.cast(total, pl.BF16, mode="rint"), [row * TP_SIZE + tp_rank, 0], ffn_owned)
 
     # Record idle-rank completion and write one dead counter slot after release to order the next layer's reset.

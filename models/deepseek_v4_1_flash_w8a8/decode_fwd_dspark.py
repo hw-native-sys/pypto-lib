@@ -548,7 +548,7 @@ def _dspark_drafter_stage(
                     local_tokens, rank, pl.cast(0, pl.INT32), layer + 1, ffn_reuse_deps, prior_round,
                     False, False, DRAFT_MOE_TOKENS, route_payload, route_scales, source_mask,
                     False, not idle and layer + 1 < DRAFT_LAYERS, pl.const(0, pl.INDEX),
-                    local_experts=DRAFT_LOCAL_EXPERTS, top_k=DRAFT_TOPK,
+                    local_experts=DRAFT_LOCAL_EXPERTS, top_k=DRAFT_TOPK, packed_routed_weights=False,
                 )
                 if not idle:
                     prefill_ffn_restore(

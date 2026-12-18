@@ -434,7 +434,7 @@ private:
     GlobalTensor<ExpandIdxType> expandIdxGM_;
     GlobalTensor<ExpandIdxType> epSendCountGM_;
     GlobalTensor<float> expandScalesGM_;
-    GlobalTensor<ExpandXType> expandOutGlobal_;
+    GlobalTensor<float> expandOutGlobal_;
     GlobalTensor<float> epStatusSpaceGlobalTensor_;
     GlobalTensor<ExpandXType> rowTmpGlobal_;
     GM_ADDR workspaceGM_;
@@ -511,7 +511,7 @@ __aicore__ inline void CamMoeDistributeCombine<TemplateMC2TypeFunc>::Init(GM_ADD
     expandIdxGM_.SetGlobalBuffer((__gm__ ExpandIdxType *)expandIdx);
     epSendCountGM_.SetGlobalBuffer((__gm__ int32_t *)epSendCount);
     expandScalesGM_.SetGlobalBuffer((__gm__ float *)scales);
-    expandOutGlobal_.SetGlobalBuffer((__gm__ ExpandXType *)XOut);
+    expandOutGlobal_.SetGlobalBuffer((__gm__ float *)XOut);
     axisBS_ = tilingData->fusedDeepMoeInfo.bs;
     activeMaskBsCnt_ = axisBS_;
     axisH_ = tilingData->fusedDeepMoeInfo.h;
@@ -829,12 +829,9 @@ __aicore__ inline void CamMoeDistributeCombine<TemplateMC2TypeFunc>::LocalWindow
                 SPIN_WAIT_CYCLES();
             }
         }
-        LocalTensor<ExpandXType> rowTmpLocal = tokenBuf_.Get<ExpandXType>();
-        AscendC::PipeBarrier<PIPE_V>();
-        LocalTensor<ExpandXType> sumBufLocal = tokenBuf_.Get<ExpandXType>();
-        Cast(sumBufLocal, sumFloatBufLocal, AscendC::RoundMode::CAST_RINT, processLen);
+        // Write FP32 routed sum directly; _fused_moe_sublayer adds shared before the single BF16 round.
         SyncFunc<AscendC::HardEvent::V_MTE3>();
-        DataCopy(expandOutGlobal_[tokenIndex * axisH_ + tokenOffset], sumBufLocal, processLen);
+        DataCopy(expandOutGlobal_[tokenIndex * axisH_ + tokenOffset], sumFloatBufLocal, processLen);
     }
 }
 
@@ -5243,7 +5240,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     FusedDeepMoe<bfloat16_t, float, float, int32_t, flags> op;
     op.Init(data<bfloat16_t>(args, 0), data<int32_t>(args, 1), data<int8_t>(args, 3), data<float>(args, 5),
             data<int8_t>(args, 6), data<float>(args, 7), data<float>(args, 2), data<int8_t>(args, 8),
-            data<float>(args, 9), data<int8_t>(args, 10), data<float>(args, 11), data<bfloat16_t>(args, 13),
+            data<float>(args, 9), data<int8_t>(args, 10), data<float>(args, 11), data<float>(args, 13),
             data<bfloat16_t>(args, 14), windowBase + layout.expertNumsOffset, windowBase + layout.scratchOffset,
             nullptr, &tiling);
     op.Process();
