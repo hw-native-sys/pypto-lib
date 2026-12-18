@@ -20,6 +20,7 @@ from config import (
     CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES,
 )
 from flashmla import prefill_mla
+from rope_tables import rope_row_ids
 from qkv_proj_rope import (
     NATIVE_CORES,
     qa_kv_proj, prefill_q_norm, qb_proj,
@@ -73,8 +74,8 @@ def prefill_swa(
     kv_work: pl.Tensor,
     q_window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
     # Token metadata and cache.
-    kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    kv_rope_cos: pl.Tensor,
+    kv_rope_sin: pl.Tensor,
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
@@ -83,6 +84,7 @@ def prefill_swa(
     output: pl.Tensor[[T_DYN, D], pl.BF16],
     mhc_payload: pl.Tensor,
     mhc_scales: pl.Tensor,
+    rope_positions: pl.Tensor,
 ):
     """Project Q and window KV, then attend to the sliding window."""
     active = kv_token_count
@@ -97,7 +99,8 @@ def prefill_swa(
         history_rows = pl.tensor.dim(history_slots, 0)
         _window = prefill_window_kv(
             window_cache, history_slots, history_rows, projected, wkv_norm,
-            kv_rope_cos, kv_rope_sin, kv_write_slots, active, kv_work, Q_LORA, pl.system.available_aiv_count(),
+            kv_rope_cos, kv_rope_sin, kv_write_slots, active, kv_work, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX),
+            rope_positions=rope_positions,
         )
         q_rows = (active + 255) // 256 * 256
         q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
@@ -113,7 +116,7 @@ def prefill_swa(
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
             prefill_mla(
                 q, q_window_indices[0:active, :], kv_work, attn_sink,
-                kv_rope_cos[0:active, :], kv_rope_sin[0:active, :], payload, scales, active,
+                kv_rope_cos, kv_rope_sin, rope_positions, payload, scales, active,
             )
             o_proj(
                 payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -190,6 +193,7 @@ def l2_prefill_swa(
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
         mhc_payload, mhc_scales,
     )
+    rope_positions = rope_row_ids(pl.tensor.dim(kv_rope_cos, 0))
     prefill_swa(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -198,6 +202,7 @@ def l2_prefill_swa(
         kv_rope_cos, kv_rope_sin, kv_write_slots, active_tokens, window_cache,
         kv_hidden, output,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
+        rope_positions=rope_positions,
     )
 
 
@@ -287,15 +292,15 @@ def prefill_swa_cp(
     wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Local Q metadata.
-    q_rope_cos: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
-    q_rope_sin: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
+    q_rope_cos: pl.Tensor,
+    q_rope_sin: pl.Tensor,
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     kv_work: pl.Tensor,
     q_window_indices: pl.Tensor[[LOCAL_T_DYN, 128], pl.INT32],
     q_token_count: pl.Scalar[pl.INT32],
     # Global KV metadata and cache.
-    kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    kv_rope_cos: pl.Tensor,
+    kv_rope_sin: pl.Tensor,
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
@@ -309,6 +314,7 @@ def prefill_swa_cp(
     output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
     mhc_payload: pl.Tensor,
     mhc_scales: pl.Tensor,
+    q_positions: pl.Tensor,
 ):
     """Restore global window KV and attend with local queries."""
     q_capacity = pl.tensor.dim(q_hidden, 0)
@@ -326,6 +332,7 @@ def prefill_swa_cp(
         projected, q_token_count, q_capacity, wkv_norm, q_rope_cos, q_rope_sin,
         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+        rope_positions=q_positions,
     )
     window_ready[0] = gathered
 
@@ -341,9 +348,12 @@ def prefill_swa_cp(
             payload = pl.create_tensor([pl.max(1, q_token_count), Q_WIDTH], dtype=pl.FP8E4M3FN)
             scale_rows = pl.max(16, (q_token_count + 15) // 16 * 16)
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+            cos = q_rope_cos
+            sin = q_rope_sin
+            chunk_positions = q_positions[0:0 + q_token_count]
             prefill_mla(
                 q, q_window_indices[0:q_token_count, :], kv_work, attn_sink,
-                q_rope_cos[0:q_token_count, :], q_rope_sin[0:q_token_count, :], payload, scales, q_token_count,
+                cos, sin, chunk_positions, payload, scales, q_token_count,
             )
             o_proj(
                 payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -435,6 +445,7 @@ def l2_prefill_swa_cp(
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
         mhc_payload, mhc_scales,
     )
+    q_positions = rope_row_ids(pl.tensor.dim(q_rope_cos, 0))
     prefill_swa_cp(
         kv_hidden, wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -443,6 +454,7 @@ def l2_prefill_swa_cp(
         q_window_indices, q_tokens, kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokens, window_cache,
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch, output,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
+        q_positions=q_positions,
     )
     retire_prefill_signals(output, cp_hidden_arrived, cp_group_base, cp_rank, group_size=CP_SIZE, projected=True)
 

@@ -56,8 +56,6 @@ def dspark_attn(
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
     wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
@@ -76,7 +74,7 @@ def dspark_attn(
     )
     attn_payload, attn_scales = decode_mla(
         q, window_indices, window_cache, window_indices, window_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, 0,
+        attn_sink, qkv_rope_table, qkv_positions, num_tokens, 0,
     )
 
     o_proj(
@@ -132,8 +130,8 @@ def l2_dspark_attn(
         normalized, payload, scales,
     )
     dspark_attn(
-        payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos,
-        rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache, output,
+        payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+        qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache, output,
         num_tokens,
     )
 

@@ -2282,8 +2282,10 @@ __tf__ __aicore__ inline void quantize_query_heads(
 }
 
 __aicore__ inline void publish_query(__gm__ int64_t* args) {
-    const int tokens = args[5], workers = get_block_num(args);
-    auto sf = reinterpret_cast<__gm__ Tensor*>(args[4]);
+    constexpr int payload_arg = 4;
+    const int tokens = args[payload_arg + 2], workers = get_block_num(args);
+    const int64_t row_stride = args[payload_arg + 3];
+    auto sf = reinterpret_cast<__gm__ Tensor*>(args[payload_arg + 1]);
     const bool dense = sf->shapes[1] == 2;
     // A dense scale plane has two bytes per head. Give each 32-byte
     // segment a single writer even when a chunk has only one query.
@@ -2308,9 +2310,13 @@ __aicore__ inline void publish_query(__gm__ int64_t* args) {
         auto codes = scale_bytes[slot];
         wait_flag(PIPE_V, PIPE_MTE2, ready);
         const int token = work / groups, head = work % groups * heads;
-        deep_gemm::copy_gm_to_ub(src, data<bfloat16_t>(args, 0) + token * args[6] + head * 128, 1, heads * 128, 0);
-        deep_gemm::copy_gm_to_ub(cosine, data<float>(args, 1) + token * 32, 1, 32, 0);
-        deep_gemm::copy_gm_to_ub(sine, data<float>(args, 2) + token * 32, 1, 32, 0);
+        auto position_addr = data<int32_t>(args, 3) + token;
+        dcci(position_addr, cache_line_t::SINGLE_CACHE_LINE);
+        const int32_t position = *position_addr;
+        const int32_t rope_row = position >= 0 ? position : 0;
+        deep_gemm::copy_gm_to_ub(src, data<bfloat16_t>(args, 0) + token * row_stride + head * 128, 1, heads * 128, 0);
+        deep_gemm::copy_gm_to_ub(cosine, data<float>(args, 1) + rope_row * 32, 1, 32, 0);
+        deep_gemm::copy_gm_to_ub(sine, data<float>(args, 2) + rope_row * 32, 1, 32, 0);
         set_flag(PIPE_MTE2, PIPE_V, ready);
         wait_flag(PIPE_MTE2, PIPE_V, ready);
         wait_flag(PIPE_MTE3, PIPE_V, ready);
@@ -2324,11 +2330,11 @@ __aicore__ inline void publish_query(__gm__ int64_t* args) {
         set_flag(PIPE_V, PIPE_MTE3, ready);
         wait_flag(PIPE_V, PIPE_MTE3, ready);
         const int row = token * 32 + head;
-        deep_gemm::copy_ub_to_gm(data<uint8_t>(args, 3) + row * 64, packed, 1, heads * 64, 0);
+        deep_gemm::copy_ub_to_gm(data<uint8_t>(args, payload_arg) + row * 64, packed, 1, heads * 64, 0);
         // One AIV owns both half-heads, including the full sparse scale row.
         for (int pair = 0; pair < (dense ? 2 : 1); ++pair) {
             const auto offset = indexer_metadata::scale_pair_byte_offset(sf, row, pair, tokens * 32);
-            deep_gemm::copy_ub_to_gm(data<uint8_t>(args, 4) + offset, codes + pair * 32, 1, heads * (dense ? 2 : 4), 0);
+            deep_gemm::copy_ub_to_gm(data<uint8_t>(args, payload_arg + 1) + offset, codes + pair * 32, 1, heads * (dense ? 2 : 4), 0);
         }
         set_flag(PIPE_MTE3, PIPE_V, ready);
     }
@@ -2527,6 +2533,8 @@ __tf__ __aicore__ inline void postprocess(
 #endif
 }
 
+constexpr int kPublishScaleArg = 6;
+
 __aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8>& targets) {
     Batch<bfloat16_t, 128> input;
     Batch<float, 32> cosine, sine;
@@ -2544,9 +2552,9 @@ __aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8
     postprocess(packed.data(), scales.data(), input.data(), weight.data(), cosine.data(), sine.data(), rows);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    const int64_t page_rows = args[8];
-    auto cache = data<uint8_t>(args, 6);
-    auto cache_sf = data<uint8_t>(args, 5);
+    const int64_t page_rows = args[kPublishScaleArg + 3];
+    auto cache = data<uint8_t>(args, kPublishScaleArg + 1);
+    auto cache_sf = data<uint8_t>(args, kPublishScaleArg);
     for (int row = 0; row < rows;) {
         const int64_t slot = targets.GetValue(row);
         // Never span a page or reorder duplicate slots. Each scale word is
@@ -2597,8 +2605,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     TASSIGN(weight, 4864);
     GM<bfloat16_t, 128> weight_gm(data<bfloat16_t>(args, 1));
     TLOAD(weight, weight_gm);
-    int tokens = args[7];
-    int page_rows = args[8];
+    int tokens = args[kPublishScaleArg + 2];
+    int page_rows = args[kPublishScaleArg + 3];
     int worker = get_block_idx(args);
     int workers = get_block_num(args);
     const bool power_of_two = (workers & (workers - 1)) == 0;
@@ -2624,9 +2632,14 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
             TASSIGN(input, pending * 256);
             TASSIGN(cosine, 2048 + pending * 128);
             TASSIGN(sine, 3072 + pending * 128);
-            GM<bfloat16_t, 128> input_gm(data<bfloat16_t>(args, 0) + (int64_t)(base + lane) * 128);
-            GM<float, 32> cos_gm(data<float>(args, 2) + (int64_t)(base + lane) * 32);
-            GM<float, 32> sin_gm(data<float>(args, 3) + (int64_t)(base + lane) * 32);
+            const int64_t token = base + lane;
+            auto position_addr = data<int32_t>(args, 5) + token;
+            dcci(position_addr, cache_line_t::SINGLE_CACHE_LINE);
+            const int32_t position = *position_addr;
+            const int64_t rope_row = position >= 0 ? position : 0;
+            GM<bfloat16_t, 128> input_gm(data<bfloat16_t>(args, 0) + token * 128);
+            GM<float, 32> cos_gm(data<float>(args, 2) + rope_row * 32);
+            GM<float, 32> sin_gm(data<float>(args, 3) + rope_row * 32);
             TLOAD(input, input_gm);
             TLOAD(cosine, cos_gm);
             TLOAD(sine, sin_gm);
@@ -5466,6 +5479,7 @@ namespace {
 __simt_vf__ __launch_bounds__(256) inline void prefill_rows(
     __gm__ int32_t* positions, __gm__ int32_t* replay, __gm__ int32_t* starts,
     __gm__ int32_t* queries, __gm__ int32_t* restore, __gm__ int32_t* ranges,
+    __gm__ int32_t* query_positions, __gm__ int32_t* c2a_positions,
     int32_t capacity, int32_t local, int32_t boundaries, int32_t count, int32_t phase,
     int32_t rank, int32_t cp, int32_t worker, int32_t workers
 ) {
@@ -5486,12 +5500,15 @@ __simt_vf__ __launch_bounds__(256) inline void prefill_rows(
             packed = owner * local + (second ? chunk : 0) + row % chunk;
         }
         restore[row] = packed;
+        const int32_t position = row < count ? positions[phase * capacity + row] : 0;
+        c2a_positions[row] = position > 0 && position % 2 == 1 ? position - 1 : 0;
         if (row >= local)
             continue;
         int32_t source = row < width ? head + row : tail + row - width;
         if (source >= count || row >= width + chunk)
             source = -1;
         queries[row] = source;
+        query_positions[row] = source >= 0 ? positions[phase * capacity + source] : -1;
         int32_t base = 0, length = 0;
         if (source >= 0) {
             const int32_t encoder_row = phase ? replay[source] : source;
@@ -5522,9 +5539,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     const int32_t local = reinterpret_cast<__gm__ Tensor*>(args[5])->strides[0];
     const int32_t boundaries = reinterpret_cast<__gm__ Tensor*>(args[2])->shapes[1];
     cce::async_invoke<prefill_rows>(
-        cce::dim3(256), data(0), data(1), data(2), data(3), data(4), data(5), capacity, local, boundaries,
-        static_cast<int32_t>(args[6]), static_cast<int32_t>(args[7]), static_cast<int32_t>(args[8]),
-        static_cast<int32_t>(args[9]), get_block_idx(args), get_block_num(args));
+        cce::dim3(256), data(0), data(1), data(2), data(3), data(4), data(5), data(6), data(7),
+        capacity, local, boundaries,
+        static_cast<int32_t>(args[8]), static_cast<int32_t>(args[9]), static_cast<int32_t>(args[10]),
+        static_cast<int32_t>(args[11]), get_block_idx(args), get_block_num(args));
     asc_sync_pipe(PIPE_ALL);
 }
 #endif

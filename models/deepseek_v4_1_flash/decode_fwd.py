@@ -61,7 +61,7 @@ from hc import PROJECT_ROWS, hc_capture, hc_head_norm, hc_post, hc_pre, mega_mhc
 from input_pack import prepare_compressed_lens
 from lm_head import VOCAB, clear_lm_head_signals, lm_head
 from sample import sample
-from rope_tables import ROPE_ROWS_DYN, materialize_packed_rope_rows
+from rope_tables import ROPE_ROWS_DYN
 from engram import (
     ENGRAM_STORAGE,
     KV_OUT,
@@ -299,8 +299,6 @@ def decode_encoder(
     wo_a_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
     wo_b: pl.Tensor[[WEIGHT_BANK_SIZE, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
     qkv_rope_tables: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
-    token_rope_cos: pl.Out[pl.Tensor[[DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], pl.FP32]],
-    token_rope_sin: pl.Out[pl.Tensor[[DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], pl.FP32]],
     moe_output: pl.Tensor[[MOE_TOKENS, D], pl.BF16],
     moe_residual_storage: pl.Tensor[[DECODE_INPUT_MAX_TOKENS, HC_MULT, D], pl.BF16],
     moe_pre_storage: pl.Tensor[[DECODE_INPUT_MAX_TOKENS, HC_MULT, 1], pl.FP32],
@@ -374,25 +372,6 @@ def decode_encoder(
     qkv_rope_tables.bind_dynamic(1, ROPE_ROWS_DYN)
     base_angles = qkv_rope_tables[0]
     compressed_angles = qkv_rope_tables[1]
-    compressed_token_rope_cos = pl.slice(token_rope_cos, [tokens, ROPE_DIM // 2], [0, 0])
-    compressed_token_rope_sin = pl.slice(token_rope_sin, [tokens, ROPE_DIM // 2], [0, 0])
-    base_rope_cos = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
-    base_rope_sin = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
-    c2a_rope_cos = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
-    c2a_rope_sin = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
-    materialize_packed_rope_rows(
-        base_angles, position_ids, attention_count, base_rope_cos, base_rope_sin, False,
-        worker_limit=32,
-    )
-    materialize_packed_rope_rows(
-        compressed_angles, position_ids, attention_count,
-        compressed_token_rope_cos, compressed_token_rope_sin, False,
-        worker_limit=32,
-    )
-    materialize_packed_rope_rows(
-        compressed_angles, position_ids, attention_count, c2a_rope_cos, c2a_rope_sin, True,
-        worker_limit=32,
-    )
     c2a_compressed_lens = pl.create_tensor([tokens], dtype=pl.INT32)
     prepare_compressed_lens(position_ids, c2a_compressed_lens, 1)
     window_blocks_per_layer = pl.tensor.dim(window_cache_pool, 0) // N_LAYERS
@@ -514,7 +493,7 @@ def decode_encoder(
                             layer_sink,
                             layer_wo_a, layer_wo_a_scale,
                             layer_wo_b, layer_wo_b_scale,
-                            base_rope_cos, base_rope_sin, base_angles, position_ids,
+                            base_angles, position_ids,
                             window_slots, window_indices,
                             layer_window_cache,
                             attention_output, attention_count, None, 0,
@@ -540,14 +519,13 @@ def decode_encoder(
                             layer_sink,
                             layer_wo_a, layer_wo_a_scale,
                             layer_wo_b, layer_wo_b_scale,
-                            compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                            compressed_angles, position_ids,
                             window_slots, window_indices,
                             layer_window_cache,
                             full_compressed_cache,
                             token_to_req_indices, c2a_compressed_lens,
                             full_index_cache, full_index_cache_scale,
                             c2a_index_block_table, position_ids,
-                            c2a_rope_cos, c2a_rope_sin,
                             full_c2a_compressor_wkv, full_c2a_compressor_wgate,
                             query_start_loc, state_block_table,
                             full_state_cache, full_compressor_norm,
@@ -568,7 +546,7 @@ def decode_encoder(
                             attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
                             layer_wqkv, layer_kv_norm, layer_sink,
                             layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
-                            compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                            compressed_angles, position_ids,
                             window_slots, window_indices, layer_window_cache, reuse_compressed_cache, topk_indices,
                             ordinary_query, attention_output, attention_count,
                         )
@@ -602,7 +580,6 @@ def decode_encoder(
                     ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w3, ffn_shared_w3_scale, ffn_shared_w2, ffn_shared_w2_scale,
                     moe_output, use_eplb, native_layer,
                 )
-    return token_rope_cos, token_rope_sin
 
 
 @pl.jit.inline(auto_scope=False)
@@ -621,8 +598,6 @@ def decode_decoder(
     wo_a: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
     wo_a_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
     wo_b: pl.Tensor[[WEIGHT_BANK_SIZE, D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
-    token_rope_cos: pl.Tensor[[DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], pl.FP32],
-    token_rope_sin: pl.Tensor[[DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], pl.FP32],
     moe_output: pl.Tensor[[MOE_TOKENS, D], pl.BF16],
     moe_residual_storage: pl.Tensor[[DECODE_INPUT_MAX_TOKENS, HC_MULT, D], pl.BF16],
     moe_pre_storage: pl.Tensor[[DECODE_INPUT_MAX_TOKENS, HC_MULT, 1], pl.FP32],
@@ -695,8 +670,6 @@ def decode_decoder(
     moe_post = pl.slice(moe_post_storage, [tokens, HC_MULT, 1], [0, 0, 0])
     moe_mix = pl.slice(moe_mix_storage, [tokens, HC_MULT, HC_MULT], [0, 0, 0])
     position_ids.bind_dynamic(0, T_DYN)
-    compressed_token_rope_cos = pl.slice(token_rope_cos, [tokens, ROPE_DIM // 2], [0, 0])
-    compressed_token_rope_sin = pl.slice(token_rope_sin, [tokens, ROPE_DIM // 2], [0, 0])
     c1a_compressed_lens = pl.create_tensor([tokens], dtype=pl.INT32)
     prepare_compressed_lens(position_ids, c1a_compressed_lens, 0)
     window_blocks_per_layer = pl.tensor.dim(window_cache_pool, 0) // N_LAYERS
@@ -771,7 +744,7 @@ def decode_decoder(
                             attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
                             layer_wqkv, layer_kv_norm, layer_sink,
                             layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
-                            compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                            compressed_angles, position_ids,
                             window_slots, window_indices, layer_window_cache, layer_compressed_cache, topk_indices,
                             ordinary_query, attention_output, attention_count,
                         )
@@ -799,14 +772,13 @@ def decode_decoder(
                             layer_sink,
                             layer_wo_a, layer_wo_a_scale,
                             layer_wo_b, layer_wo_b_scale,
-                            compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                            compressed_angles, position_ids,
                             window_slots, window_indices,
                             layer_window_cache,
                             layer_compressed_cache,
                             token_to_req_indices, c1a_compressed_lens,
                             full_index_cache, full_index_cache_scale,
                             c1a_index_block_table,
-                            compressed_token_rope_cos, compressed_token_rope_sin,
                             c1a_compressor_wkv, full_compressor_norm,
                             c1a_compressed_slots,
                             full_index_wk, full_index_norm,
@@ -841,7 +813,7 @@ def decode_decoder(
                                 layer_sink,
                                 layer_wo_a, layer_wo_a_scale,
                                 layer_wo_b, layer_wo_b_scale,
-                                compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                                compressed_angles, position_ids,
                                 window_slots, window_indices,
                                 layer_window_cache,
                                 layer_compressed_cache,
@@ -864,7 +836,7 @@ def decode_decoder(
                                 layer_sink,
                                 layer_wo_a, layer_wo_a_scale,
                                 layer_wo_b, layer_wo_b_scale,
-                                compressed_token_rope_cos, compressed_token_rope_sin, compressed_angles, position_ids,
+                                compressed_angles, position_ids,
                                 window_slots, window_indices,
                                 layer_window_cache,
                                 layer_compressed_cache,
@@ -1009,14 +981,12 @@ def decode_fwd(
 ):
     """Run the decode backbone and retain final HC state in the input buffers."""
     engram_ids.bind_dynamic(0, ENGRAM_LOOKUPS_DYN)
-    compressed_token_rope_cos = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
-    compressed_token_rope_sin = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     moe_output = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
     moe_residual = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, HC_MULT, D], dtype=pl.BF16)
     moe_pre = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, HC_MULT, 1], dtype=pl.FP32)
     moe_post = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, HC_MULT, 1], dtype=pl.FP32)
     moe_mix = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
-    token_cos, token_sin = decode_encoder(
+    decode_encoder(
         engram_ids, engram_window_scales, engram_window_payload,
         engram_scales, engram_payload, engram_scales_layer14, engram_payload_layer14, native_engram,
         engram_wkv, engram_wkv_scale, engram_weight,
@@ -1028,7 +998,6 @@ def decode_fwd(
         attn_sink,
         wo_a, wo_a_scale, wo_b,
         qkv_rope_tables,
-        compressed_token_rope_cos, compressed_token_rope_sin,
         moe_output, moe_residual, moe_pre, moe_post, moe_mix,
         window_slots, window_indices,
         window_cache_pool,
@@ -1060,7 +1029,6 @@ def decode_fwd(
         kv_norm_weight,
         attn_sink,
         wo_a, wo_a_scale, wo_b,
-        token_cos, token_sin,
         moe_output, moe_residual, moe_pre, moe_post, moe_mix,
         qkv_rope_tables[1], window_slots, window_indices,
         window_cache_pool,
@@ -1476,8 +1444,6 @@ def _validate_reuse_attention(
     ci: pl.Tensor[[PROJECT_ROWS, INDEX_TOPK], pl.INT32],
     extra: pl.Tensor[[1, C.CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    cos: pl.Tensor[[PROJECT_ROWS, ROPE_DIM // 2], pl.FP32],
-    sin: pl.Tensor[[PROJECT_ROWS, ROPE_DIM // 2], pl.FP32],
     wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
     wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
@@ -1502,7 +1468,7 @@ def _validate_reuse_attention(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, norm, x, xs,
-        wqkv, kv_norm, sink, wo_a, wo_a_scale, wo_b, wo_b_scale, cos, sin, rope, positions,
+        wqkv, kv_norm, sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope, positions,
         window_slots, wi, window, extra, ci, query, output, active,
     )
     # Only the fixture publishes these two intermediate buffers.
@@ -1526,8 +1492,6 @@ def _reuse_validation(cache_rows):
 
     specs = build_mhc_project_specs()
     fields = {spec.name: spec for spec in specs}
-    angles = fields["rope"].init_value[fields["positions"].init_value.long()]
-    cos, sin = angles.chunk(2, dim=1)
     wi = torch.full((PROJECT_ROWS, BLOCK_SIZE), -1, dtype=torch.int32)
     ci = torch.full((PROJECT_ROWS, INDEX_TOPK), -1, dtype=torch.int32)
     wi[::2, 0] = fields["window_slots"].init_value[::2]
@@ -1536,8 +1500,7 @@ def _reuse_validation(cache_rows):
     signs = torch.randint(2, (1, cache_rows, 1, HEAD_DIM), generator=generator).bfloat16() * 2 - 1
     extra = pack_quantized_cache(*quantize_mxfp4_cache(signs, 16, "e4m3"))
     # One visible key and a negligible sink keep both MX encodings exact.
-    values = dict(wi=wi, ci=ci, extra=extra, sink=torch.full((LOCAL_H,), -1000.0),
-                  cos=cos.contiguous(), sin=sin.contiguous())
+    values = dict(wi=wi, ci=ci, extra=extra, sink=torch.full((LOCAL_H,), -1000.0))
     for name, value in values.items():
         fields[name] = TensorSpec(name, list(value.shape), value.dtype, init_value=value)
     for spec in build_o_proj_specs(PROJECT_ROWS, pad_to_tile=True, prefill=False):
@@ -1549,7 +1512,7 @@ def _reuse_validation(cache_rows):
 
     def reference(tensors):
         golden_mhc_project(tensors)
-        attention(dict(tensors, q=tensors["query"], compressed_keys=INDEX_TOPK))
+        attention(dict(tensors, q=tensors["query"], angles=tensors["rope"], compressed_keys=INDEX_TOPK))
         golden_o_proj_validation(dict(tensors, num_tokens=PROJECT_ROWS))
 
     mix = ratio_allclose(atol=2.5e-5, rtol=5e-3)

@@ -3027,14 +3027,12 @@ __simd_vf__ inline void vf_index_q_rope_fp4_16heads(
 
 static __aicore__ __attribute__((noinline)) void run_index_q_rope_fp4(__gm__ int64_t* args) {
     auto* proj_t = tensor_desc(args, 0);
-    auto* cos_t = tensor_desc(args, 1);
-    auto* sin_t = tensor_desc(args, 2);
     auto* out_t = tensor_desc(args, 3);
     auto* sf_t = tensor_desc(args, 4);
 
     auto* proj = data<bfloat16_t>(args, 0);
-    auto* cosine = data<float>(args, 1);
-    auto* sine = data<float>(args, 2);
+    auto* angles = data<float>(args, 1);
+    auto* positions = data<int32_t>(args, 2);
     auto* out = data<uint8_t>(args, 3);
     auto* out_sf = data<uint8_t>(args, 4);
 
@@ -3048,8 +3046,6 @@ static __aicore__ __attribute__((noinline)) void run_index_q_rope_fp4(__gm__ int
     const int32_t worker = get_block_idx(args);
     const int32_t workers = get_block_num(args);
     const int64_t proj_stride = proj_t->strides[0];
-    const int64_t cos_stride = cos_t->strides[0];
-    const int64_t sin_stride = sin_t->strides[0];
     const int64_t out_stride = out_t->strides[0];
     const int64_t sf_stride = sf_t->strides[0];
 
@@ -3090,9 +3086,13 @@ static __aicore__ __attribute__((noinline)) void run_index_q_rope_fp4(__gm__ int
         asc_copy_gm2ub_align(ub_x, proj + t * proj_stride + col_offset + half * 2048,
                              1, kXBytes, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM,
                              kXBytes, kXBytes);
-        asc_copy_gm2ub_align(ub_cos + 32, cosine + t * cos_stride,
+        auto* position_addr = positions + t;
+        dcci(position_addr, cache_line_t::SINGLE_CACHE_LINE);
+        const int32_t position = *position_addr;
+        auto* row = angles + static_cast<int64_t>(position >= 0 ? position : 0) * 64;
+        asc_copy_gm2ub_align(ub_cos + 32, row,
                              1, 128, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 128, 128);
-        asc_copy_gm2ub_align(ub_sin + 32, sine + t * sin_stride,
+        asc_copy_gm2ub_align(ub_sin + 32, row + 32,
                              1, 128, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 128, 128);
         asc_sync_notify(PIPE_MTE2, PIPE_V, ev);
 
