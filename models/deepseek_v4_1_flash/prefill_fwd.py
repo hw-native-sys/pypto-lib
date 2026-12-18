@@ -66,7 +66,7 @@ from config import (
     LM_HEAD_TP_SIZE, MOE_TOKENS, PREFILL_MAX_TOKENS,
     DSPARK_DRAFT_LAYERS, DSPARK_LAST_TARGET_LAYER, DSPARK_TARGET_LAYER_IDS,
 )
-from dspark_drafter import KV_M_TILE, WINDOW_CONTEXT_ROW_TILE, dspark_kv, dspark_proj_tiling
+from dspark_attn import prefill_dspark_kv
 from prefill_cp_allgather import prefill_cp_gather_hc
 from hc import hc_capture, hc_head_norm, mega_mhc, mega_mhc_replay, hc_post, hc_pre, zero_bf16_padding
 from input_pack import pack_c2a_metadata, pack_cp_prefill_inputs, pack_x_hc, prepare_prefill_query_ranges
@@ -106,8 +106,6 @@ C1A_TABLE_DYN = pl.dynamic("PREFILL_C1A_TABLE")
 RANKS = C.EP_SIZE
 D = M.hidden_size
 DSPARK_MAIN_IN = DSPARK_DRAFT_LAYERS * D
-DSPARK_PROJ_M_TILE, DSPARK_PROJ_MAD_N, DSPARK_PROJ_N_PAD, DSPARK_PROJ_SCALE_K = dspark_proj_tiling(CAPACITY)
-DSPARK_PROJ_SINGLE_M = CAPACITY <= DSPARK_PROJ_M_TILE
 HC_MULT = M.hc_mult
 VOCAB = M.vocab_size
 N_LAYERS = M.num_hidden_layers
@@ -1167,14 +1165,6 @@ def prefill_fwd(
         if moe_rows > 0:
             moe_ready = layer_moe_ready
 
-    if decoder_count < CAPACITY:
-        padding_workers = pl.min(CAPACITY - decoder_count, pl.system.available_aiv_count())
-        with pl.spmd(padding_workers, name_hint="prefill_capture_padding"):
-            worker = pl.tile.get_block_idx()
-            zero = pl.full([1, DSPARK_MAIN_IN], dtype=pl.BF16, value=0.0)
-            for row in pl.range(decoder_count + worker, CAPACITY, padding_workers):
-                dspark_target_hidden[row:row + 1, :] = zero
-
     decoder_rows = pl.cast(decoder_count, pl.INDEX)
     local_mix = pl.reshape(moe_pre, [LOCAL_CAPACITY, HC_MULT])
     if CP_SIZE > 1:
@@ -1462,6 +1452,7 @@ def l3_prefill_fwd(
     For full replay, use identical encoder and decoder counts and identity replay rows padded with -1.
     hidden_states receives normalized BF16 rows in decoder order up to counts[rank, 1].
     Allocate at least max(1, max(counts[:, 1])) rows per rank. Extra rows are unspecified.
+    Only the first counts[rank, 1] rows of dspark_target_hidden are defined.
     Supply base then compressed RoPE tables covering the retained history. Logit rows index decoder replay.
     Keep cache pages and request slots until completion. Restore or reset cache state before retrying.
     """
@@ -1691,13 +1682,12 @@ def l2_prefill_fwd_dspark(
         head_hidden, head_hidden_done, head_logits, head_logits_done,
         rank,
     )
-    dspark_kv(
+    # A previous, longer replay may have left stale rows beyond the captured prefix.
+    draft_rows = pl.min(pl.read(draft_num_tokens, [0]), pl.read(counts, [rank, 1]))
+    prefill_dspark_kv(
         dspark_target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
-        draft_num_tokens, draft_context_slots, draft_context_rope_cos, draft_context_rope_sin,
+        draft_rows, draft_context_slots, draft_context_rope_cos, draft_context_rope_sin,
         draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
-        DSPARK_DRAFT_LAYERS, DSPARK_PROJ_M_TILE, DSPARK_PROJ_MAD_N, DSPARK_PROJ_N_PAD, DSPARK_PROJ_SCALE_K,
-        DSPARK_PROJ_SINGLE_M, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
-        proj_dynamic=False, prefill_context=True,
     )
 
 
@@ -1811,8 +1801,10 @@ def l3_prefill_fwd_dspark(
     For full replay, use identical encoder and decoder counts and identity replay rows padded with -1.
     hidden_states receives normalized BF16 rows in decoder order up to counts[rank, 1].
     Allocate at least max(1, max(counts[:, 1])) rows per rank. Extra rows are unspecified.
+    Only the first counts[rank, 1] rows of dspark_target_hidden are defined.
     Supply base then compressed RoPE tables covering the retained history. Logit rows index decoder replay.
     Provide DSpark context slots and RoPE rows aligned to the decoder replay.
+    draft_num_tokens selects a prefix of the replay and is bounded by the decoder count.
     Keep cache pages and request slots until completion. Restore or reset cache state before retrying.
     """
     embedding_weight.bind_dynamic(1, VOCAB_DYN)
@@ -2595,9 +2587,6 @@ if __name__ == "__main__":
         target_hidden = result.tensors["dspark_target_hidden"]
         if not torch.isfinite(result.tensors["logits"]).all():
             raise AssertionError("prefill logits contain non-finite values")
-        if not torch.isfinite(target_hidden.float()).all():
-            raise AssertionError("DSpark prefill target hidden contains non-finite values")
-        expected_tap = torch.zeros((RANKS, CAPACITY, D), dtype=torch.bfloat16)
         active_rows = specs[DSPARK_PREFILL_TENSORS.index("counts")].init_value[:, 1].tolist()
         replay = specs[DSPARK_PREFILL_TENSORS.index("replay_rows")].init_value
         emb_table = specs[DSPARK_PREFILL_TENSORS.index("embedding_weight")].init_value
@@ -2605,9 +2594,15 @@ if __name__ == "__main__":
         logit_row_ids = specs[DSPARK_PREFILL_TENSORS.index("logit_rows")].init_value
         checked_logits = 0
         for rank, count in enumerate(active_rows):
-            expected_tap[rank, :count] = emb_table[rank, emb_ids[rank, replay[rank, :count].long()]]
+            captured = target_hidden[rank, :count]
+            if not torch.isfinite(captured).all():
+                raise AssertionError(f"rank {rank} DSpark prefill target hidden contains non-finite values")
+            expected_tap = emb_table[rank, emb_ids[rank, replay[rank, :count].long()]]
+            for tap, layer in enumerate(DSPARK_TARGET_LAYER_IDS):
+                if not torch.equal(captured[:, tap * D : (tap + 1) * D], expected_tap):
+                    raise AssertionError(f"rank {rank} DSpark layer {layer} tap differs from the embedding reference")
             # The zero-weight HC projection gives sigmoid(0) + eps for each stream.
-            collapsed = (expected_tap[rank, :count].float() * (HC_MULT * (0.5 + M.hc_eps))).bfloat16().float()
+            collapsed = (expected_tap.float() * (HC_MULT * (0.5 + M.hc_eps))).bfloat16().float()
             normed = (collapsed * torch.rsqrt(collapsed.square().mean(dim=-1, keepdim=True) + M.rms_norm_eps))
             expected_hidden = normed.bfloat16()
             hidden = result.tensors["hidden_states"][rank, :count]
@@ -2627,18 +2622,16 @@ if __name__ == "__main__":
                 checked_logits += 1
         if checked_logits == 0 and any(active_rows):
             raise AssertionError("expected at least one active prefill logit row to verify")
-        for tap, layer in enumerate(DSPARK_TARGET_LAYER_IDS):
-            tap_rows = target_hidden[:, :, tap * D : (tap + 1) * D]
-            if not torch.equal(tap_rows, expected_tap):
-                raise AssertionError(f"DSpark prefill layer {layer} tap differs from the embedding reference")
         from quant import quantize_mxfp8_cache, unpack_quantized_cache
 
         _, expected_scales = quantize_mxfp8_cache(torch.zeros((1, HEAD_DIM), dtype=torch.bfloat16))
         cache = result.tensors["draft_window_cache"].reshape(RANKS, DSPARK_DRAFT_LAYERS, -1, WINDOW_CACHE_BYTES)
         slots = specs[DSPARK_PREFILL_TENSORS.index("draft_context_slots")].init_value
+        draft_counts = specs[DSPARK_PREFILL_TENSORS.index("draft_num_tokens")].init_value.flatten().tolist()
         for rank, count in enumerate(active_rows):
+            draft_rows = max(0, min(count, draft_counts[rank]))
             for layer in range(DSPARK_DRAFT_LAYERS):
-                rows = slots[rank, layer, :count]
+                rows = slots[rank, layer, :draft_rows]
                 written = torch.zeros(cache.shape[2], dtype=torch.bool)
                 written[rows[rows >= 0]] = True
                 payload, scales = unpack_quantized_cache(cache[rank, layer, written], False)
