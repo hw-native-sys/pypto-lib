@@ -763,7 +763,7 @@ def prefill_hidden_a8w8(
     lm_head_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
     out: pl.Out[pl.Tensor[[BATCH_DYN, VOCAB], pl.FP32]],
     hidden_out: pl.Out[pl.Tensor[[PREFILL_TOKENS_DYN, HIDDEN], pl.BF16]],
-) -> pl.Tensor[[PREFILL_TOKENS_DYN, HIDDEN], pl.BF16]:
+) -> None:
     hidden_states.bind_dynamic(0, PREFILL_TOKENS_DYN)
     seq_lens.bind_dynamic(0, BATCH_DYN)
     chunk_lens.bind_dynamic(0, BATCH_DYN)
@@ -837,5 +837,3 @@ def prefill_hidden_a8w8(
                     valid_shape=[valid_tok, K_CHUNK],
                 )
                 hidden_out = pl.assemble(hidden_out, hidden_out_chunk, [p0, store_hidden_k0])
-
-    return hidden_out

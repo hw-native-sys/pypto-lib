@@ -73,13 +73,13 @@ def l2_prefill_head(
     lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
     logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     grammar_mask: pl.Tensor[[MAX_LOGIT_ROWS, GREEDY_GRID_ROWS, GRAMMAR_SEGMENT_WORDS], pl.INT16],
-    x_out: pl.Out[pl.Tensor[[PREFILL_ROWS, D], pl.BF16]],
-    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
     hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
     hidden_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
     logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    x_out: pl.Out[pl.Tensor[[PREFILL_ROWS, D], pl.BF16]],
+    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ):
     x_hc.bind_dynamic(0, PREFILL_ROWS)
@@ -92,7 +92,7 @@ def l2_prefill_head(
             hidden_window, hidden_done, logits_window, logits_done,
             pl.const(0, pl.INT32), rank, pl.const(1, pl.INT32), ready)
     greedy_sample(logits, logit_row_indices, grammar_mask, sampled_ids)
-    return x_out
+    return x_out, logits, sampled_ids
 
 
 @pl.jit.host
@@ -122,6 +122,6 @@ def l3_prefill_head(
         logits_done = pld.window(logits_done_buf, [TP_SIZE, 1], dtype=pl.INT32)
         l2_prefill_head(x_hc[rank], hc_head_fn[rank], hc_head_scale[rank], hc_head_base[rank],
                         final_norm_w[rank], lm_head_weight[rank], logit_row_indices[rank], grammar_mask[rank],
-                        x_out[rank], logits[rank], sampled_ids[rank], hidden_window, hidden_done,
-                        logits_window, logits_done, rank, device=rank)
-    return x_out
+                        hidden_window, hidden_done, logits_window, logits_done, x_out[rank],
+                        logits[rank], sampled_ids[rank], rank, device=rank)
+    return x_out, logits, sampled_ids

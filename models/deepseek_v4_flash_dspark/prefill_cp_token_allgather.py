@@ -524,13 +524,13 @@ def prefill_cp_materialize_ffn_coeffs(
 @pl.jit
 def prefill_cp_token_allgather_fixture(
     hidden_local: pl.Tensor[[CP_Q_T_DYN, D], pl.BF16],
-    group_out: pl.Out[pl.Tensor[[CP_KV_T_DYN, D], pl.BF16]],
     hc_local: pl.Tensor[[CP_Q_T_DYN, HC_MULT, D], pl.FP32],
-    hc_full: pl.Out[pl.Tensor[[CP_KV_T_DYN, HC_MULT, D], pl.FP32]],
     gather_window: pl.InOut[pld.DistributedTensor[[PREFILL_GROUP_CAP, D], pl.BF16]],
     gather_signal: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
+    group_out: pl.Out[pl.Tensor[[CP_KV_T_DYN, D], pl.BF16]],
+    hc_full: pl.Out[pl.Tensor[[CP_KV_T_DYN, HC_MULT, D], pl.FP32]],
     tp_rank: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Gather BF16 rows, then reuse the window for FP32 HC rows."""
     input_ready_tid = pl.system.task_dummy(deps=[])
     group_base = pl.const(0, pl.INT32)
@@ -540,16 +540,15 @@ def prefill_cp_token_allgather_fixture(
     prefill_cp_materialize_hc_full(
         hc_local, hc_full, gather_window, gather_signal, group_base, tp_rank, bf16_ready_tid,
     )
-    return group_out, hc_full, gather_signal
 
 
 @pl.jit.host
 def l3_prefill_cp_token_allgather_fixture(
     hidden_local: pl.Tensor[[FIXTURE_ROUNDS, TP_SIZE, CP_Q_T_DYN, D], pl.BF16],
-    group_out: pl.Out[pl.Tensor[[FIXTURE_ROUNDS, TP_SIZE, CP_KV_T_DYN, D], pl.BF16]],
     hc_local: pl.Tensor[[FIXTURE_ROUNDS, TP_SIZE, CP_Q_T_DYN, HC_MULT, D], pl.FP32],
+    group_out: pl.Out[pl.Tensor[[FIXTURE_ROUNDS, TP_SIZE, CP_KV_T_DYN, D], pl.BF16]],
     hc_full: pl.Out[pl.Tensor[[FIXTURE_ROUNDS, TP_SIZE, CP_KV_T_DYN, HC_MULT, D], pl.FP32]],
-):
+) -> None:
     """Gather BF16 token rows and materialize FP32 HC rows in two rounds."""
     hidden_local.bind_dynamic(2, CP_Q_T_DYN)
     group_out.bind_dynamic(2, CP_KV_T_DYN)
@@ -563,9 +562,12 @@ def l3_prefill_cp_token_allgather_fixture(
             gather_window = pld.window(gather_window_buf, [PREFILL_GROUP_CAP, D], dtype=pl.BF16)
             gather_signal = pld.window(gather_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
             prefill_cp_token_allgather_fixture(
-                hidden_local[round_id, rank], group_out[round_id, rank],
-                hc_local[round_id, rank], hc_full[round_id, rank],
-                gather_window, gather_signal, rank, device=rank,
+                hidden_local[round_id, rank],
+                hc_local[round_id, rank],
+                gather_window, gather_signal,
+                group_out[round_id, rank],
+                hc_full[round_id, rank],
+                rank, device=rank,
             )
 
 
@@ -614,8 +616,8 @@ def build_tensor_specs(local_t=FIXTURE_LOCAL_T):
 
     return [
         TensorSpec("hidden_local", [FIXTURE_ROUNDS, TP_SIZE, local_t, D], torch.bfloat16, init_value=init_hidden_local),
-        TensorSpec("group_out", [FIXTURE_ROUNDS, TP_SIZE, group_t, D], torch.bfloat16),
         TensorSpec("hc_local", [FIXTURE_ROUNDS, TP_SIZE, local_t, HC_MULT, D], torch.float32, init_value=init_hc_local),
+        TensorSpec("group_out", [FIXTURE_ROUNDS, TP_SIZE, group_t, D], torch.bfloat16),
         TensorSpec("hc_full", [FIXTURE_ROUNDS, TP_SIZE, group_t, HC_MULT, D], torch.float32),
     ]
 

@@ -37,11 +37,9 @@ kernel start to the last business kernel finish on a rank. Device wall is
 available in the Daily CI raw samples. Direct A5 benchmarks can enable the
 device timing spans with `SIMPLER_DEVICE_STRACE_ENABLE=1`. Host-graph runs
 then print an `aicore_wall_us` summary and per-rank raw samples. TMR continues
-to emit `effective_us` summaries and `eff_us` raw samples. Rebuild baselines
-when the reported metric changes. Older multi-card Daily CI reports used the
-fastest rank's mean. Recompute those baselines from their raw samples before
-comparing them with medians. For multi-card tuning, use the fastest rank's
-median as described below.
+to emit `effective_us` summaries and `eff_us` raw samples. Use the headline
+`median=` for tuning on either runtime. Rebuild baselines when the metric
+or synchronization mode changes.
 
 Requirements: a real device — a `*sim` platform prints
 `effective_us unavailable: no device-domain spans` — and a runtime built
@@ -50,6 +48,20 @@ build, so a hand-edited `.cpp` can be timed without recompiling; only a spec
 with a stepped scalar skips it, with a `[RUN] benchmark skipped` note.
 
 ### Multi-card (L3) output
+
+Check the [rank start gate](../run-and-validate/compile-runtime-workflow.md#synchronized-starts)
+line before comparing runs. On A5 host_build_graph, waiting for all ranks
+precedes the first business kernel and falls outside AICore wall time.
+With `HCCL stream release`, both compute streams wait until every rank has
+submitted its work. Compare runs using the same synchronization mode.
+
+For complete multi-rank measurements, `rank_duration_spread_us` reports
+the median, nearest-rank p95 and maximum of the difference between the
+longest and shortest rank duration **within each round**. Each duration
+sums that rank's dispatches using the headline metric. This catches cases
+where the slowest rank changes between rounds. Communication waits and
+unequal work affect this spread. To measure the actual start offset, use
+device start events with clocks calibrated to a common time base.
 
 A distributed program adds a per-rank breakdown and a context line:
 
@@ -60,13 +72,16 @@ A distributed program adds a per-rank breakdown and a context line:
 [RUN] benchmark kernel=moe_ep2 l3_resident=1 rounds=100 ranks=2 host_union_mean_us=900 host_mean_us=950
 ```
 
-- For either metric, the headline uses the **per-round max across ranks**.
-  The rank lines expose persistent imbalance that the headline can hide.
-- For tuning comparisons, report the **lowest per-rank median** from the
-  rank lines for the reported metric to reduce the effect of start skew. This is not
-  end-to-end step latency; identify the convention explicitly and compare
-  like for like. Retain persistent rank imbalance in the report; a faster
-  rank alone does not prove an improvement in the whole distributed step.
+- For each measured round, sum the dispatch durations on each rank and take
+  the largest rank total. The headline `median=` and `mean=` summarize these
+  **per-round maxima**. Daily CI and tuning comparisons use the median.
+- The slowest rank can change between rounds. If the rank totals in microseconds
+  are `[80, 120, 90]` and `[100, 80, 110]`, the round times are `[100, 120, 110]`
+  and the benchmark median is **110 µs**. Individual rank medians lose that
+  ordering. Keep the rank lines to diagnose imbalance.
+- Older reports selected the fastest rank's mean or median. Recompute from
+  complete, round-aligned samples only when metric and synchronization mode
+  match. Otherwise, measure a fresh baseline.
 - A `rank N: eff_us` line **sums** that card's dispatches within a round (a card
   runs them serially). When a card dispatches more than once per round, each rank
   line gains a nested `slot` line per dispatch so you can see which dispatch owns
@@ -114,8 +129,7 @@ A malformed or out-of-range value warns and falls back to the local default.
 Compare runs with matching rounds and warmup. For a Daily CI comparison, use
 the [performance case manifest](../../.github/scripts/perf_cases.json) from
 the revision being measured. It currently specifies 100 measured rounds
-and 10 warmups. Its multi-card result is the lowest per-rank median after
-summing each rank's dispatches within each round.
+and 10 warmups.
 
 ```bash
 # Quick CSA decode iteration, with the raw per-dispatch samples.

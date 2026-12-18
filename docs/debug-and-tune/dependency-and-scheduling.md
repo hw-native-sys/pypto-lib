@@ -137,7 +137,7 @@ Four opt-outs, from narrowest to widest. Each is an assertion the compiler
 |-----------|--------------------|-------------------|
 | `pl.at(..., no_dep_args=[t])` | One tensor, one task | the `gate_up_dual_proj` scope in `models/qwen3_14b/decode_layer_a8w8.py` |
 | `pl.no_dep(t)` at a call argument | One tensor, one task (`@pl.program` form) | — |
-| `pl.create_tensor(..., manual_dep=True)` | One tensor, its whole lifetime | `post_ffn` in `models/deepseek_v4_flash_dspark/moe.py` |
+| `pl.create_tensor(..., manual_dep=True)` | One tensor, its whole lifetime | `post_ffn` in `models/deepseek_v4_flash_dspark/decode_moe.py` |
 | `with pl.manual_scope():` | Every task in the region | `_decode_layer` in `models/qwen3_14b/decode_fwd.py` |
 
 Prefer the narrowest one that expresses the claim. `manual_scope` says "I own
@@ -601,7 +601,7 @@ comes from `deps=` and nothing else, for the tensor's whole lifetime. Removing
 one `deps=[tid]` to re-anchor a wait silently dropped the only edge ordering a
 cumsum before its consumer — no compile error, stale reads. The restored form
 is visible as the two-element dependency on the `dispatch_gather` scope of
-`models/deepseek_v4_flash_dspark/moe.py`. Before cutting an explicit edge,
+`models/deepseek_v4_flash_dspark/decode_moe.py`. Before cutting an explicit edge,
 check whether any task it transitively orders reads a `manual_dep` tensor.
 
 **A conservative overlap that was not a dependency.** A `pl.range` loop whose

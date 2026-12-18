@@ -37,6 +37,10 @@
 
 #include "rope_qkv_generated.hpp"
 
+// Packed slots from paged_attention_cce and paged_attention_rope_cce.
+constexpr int32_t kAttentionMetadataArg = 5;
+constexpr int32_t kRopeMetadataArg = 15;
+
 constexpr uint64_t kQwenFaiHeadDim = 128;
 // The generated RoPE body is specialized to the standalone 32-lane dispatch.
 constexpr uint32_t kQwenRopeCores = 32;
@@ -160,7 +164,7 @@ run_qwen_fai(__gm__ int64_t *args, __gm__ int32_t *barrier_state = nullptr) {
                                FaiKernel::inputLayout::TND>;
   using Kernel = std::conditional_t<IsFlashDecode, FdKernel, NonFdKernel>;
 
-  GM_ADDR metadata = tensor_data<uint8_t>(args, 6);
+  GM_ADDR metadata = tensor_data<uint8_t>(args, WithRope ? kRopeMetadataArg : kAttentionMetadataArg);
   __gm__ const FAInferTilingData *tiling =
       reinterpret_cast<__gm__ const FAInferTilingData *>(
           metadata + qwen_fai_metadata::kTilingOffset);
@@ -179,11 +183,11 @@ run_qwen_fai(__gm__ int64_t *args, __gm__ int32_t *barrier_state = nullptr) {
   // for the attention-only ABI, which has no chunking caller. (Reading `tiling`
   // is safe on both: each entry.cpp invalidates the metadata lines first.)
   uint64_t batch_offset = WithRope ? static_cast<uint64_t>(args[18]) : 0;
-  constexpr int32_t query_arg = WithRope ? 1 : 0;
-  constexpr int32_t key_arg = WithRope ? 2 : 1;
-  constexpr int32_t value_arg = WithRope ? 3 : 2;
-  constexpr int32_t block_table_arg = WithRope ? 4 : 3;
-  constexpr int32_t out_arg = WithRope ? 0 : 4;
+  constexpr int32_t query_arg = WithRope ? 11 : 0;
+  constexpr int32_t key_arg = WithRope ? 12 : 1;
+  constexpr int32_t value_arg = WithRope ? 13 : 2;
+  constexpr int32_t block_table_arg = WithRope ? 0 : 3;
+  constexpr int32_t out_arg = WithRope ? 16 : 6;
   GM_ADDR key = tensor_data<uint16_t>(args, key_arg) + cache_byte_offset;
   GM_ADDR value = tensor_data<uint16_t>(args, value_arg) + cache_byte_offset;
   // BYTES. GM_ADDR is a byte pointer, so every displacement applied to one is a
@@ -205,7 +209,7 @@ run_qwen_fai(__gm__ int64_t *args, __gm__ int32_t *barrier_state = nullptr) {
                          metadata + qwen_fai_metadata::kKvLengthsOffset,
                          tensor_data<uint16_t>(args, out_arg),
                          nullptr,
-                         tensor_data<uint8_t>(args, 5),
+                         tensor_data<uint8_t>(args, WithRope ? 14 : 4),
                          metadata + qwen_fai_metadata::kTilingOffset,
                          nullptr};
 
@@ -238,7 +242,7 @@ run_qwen_fai(__gm__ int64_t *args, __gm__ int32_t *barrier_state = nullptr) {
         "rope_qkv signature drifted from the arg mapping below -- re-derive it "
         "from the launcher's forwarding call in rope_qkv_generated.hpp's preamble");
     // Drive the golden-correct pypto-generated rope_qkv. The fused ABI packs 17
-    // tensors then the sole scalar; map them to the generated parameter order,
+    // tensors then two scalars; map them to the generated parameter order,
     // which is reproduced verbatim in rope_qkv_generated.hpp's preamble:
     //   0-12 k_cache, q_tnd, v_cache, seq_lens, inv_rms, slot_mapping,
     //        rope_cos, rope_sin, k_proj, k_norm_w, v_proj, q_proj, q_norm_w
@@ -261,27 +265,27 @@ run_qwen_fai(__gm__ int64_t *args, __gm__ int32_t *barrier_state = nullptr) {
     uint32_t rope_lane = block_idx * 2 + sub_block_idx;
     if (rope_lane < kQwenRopeCores) {
       qwen_rope_gen::rope_qkv(
-          reinterpret_cast<__gm__ bfloat16_t *>(tensor_data<uint16_t>(args, 2)),
-          reinterpret_cast<__gm__ bfloat16_t *>(tensor_data<uint16_t>(args, 1)),
-          reinterpret_cast<__gm__ bfloat16_t *>(tensor_data<uint16_t>(args, 3)),
+          reinterpret_cast<__gm__ bfloat16_t *>(tensor_data<uint16_t>(args, 12)),
+          reinterpret_cast<__gm__ bfloat16_t *>(tensor_data<uint16_t>(args, 11)),
+          reinterpret_cast<__gm__ bfloat16_t *>(tensor_data<uint16_t>(args, 13)),
           // seq_lens and slot_mapping are WHOLE-BATCH, so they start at the
           // window's first row; inv_rms_states and the projections below are
           // chunk-local buffers the caller already sliced, so they start at 0.
           // ELEMENTS: these are typed int32 pointers holding one entry per row,
           // so `+ batch_offset` advances rows directly -- no sizeof(), unlike
           // the byte arithmetic on the GM_ADDR values above.
-          reinterpret_cast<__gm__ int32_t *>(tensor_data<int32_t>(args, 16)) +
+          reinterpret_cast<__gm__ int32_t *>(tensor_data<int32_t>(args, 10)) +
               batch_offset,
-          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 14)),
-          reinterpret_cast<__gm__ int32_t *>(tensor_data<int32_t>(args, 15)) +
-              batch_offset,
-          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 12)),
-          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 13)),
           reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 8)),
-          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 11)),
-          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 9)),
+          reinterpret_cast<__gm__ int32_t *>(tensor_data<int32_t>(args, 9)) +
+              batch_offset,
+          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 6)),
           reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 7)),
-          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 10)),
+          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 2)),
+          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 5)),
+          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 3)),
+          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 1)),
+          reinterpret_cast<__gm__ float *>(tensor_data<float>(args, 4)),
           kUnusedCapturedScalar, static_cast<int64_t>(args[17]), rope_batch,
           static_cast<int32_t>(rope_lane),
           static_cast<int32_t>(kQwenRopeCores));

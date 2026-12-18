@@ -11,6 +11,7 @@
 
 import argparse
 import fcntl
+import mmap
 import os
 import shutil
 import subprocess
@@ -29,6 +30,7 @@ from golden.runner import (
     _packed_resident_inputs,
     _reload_from_dir,
     _run_l3_resident,
+    _sealed_input,
     _Stage,
     _validate_compiled_spec_abi,
     normalize_config,
@@ -36,7 +38,7 @@ from golden.runner import (
 from golden.spec import ScalarSpec, SparseZero, TensorSpec
 
 
-def _stage_windows(sources, directory):
+def _stage_windows(sources, directory, live):
     if sources is None:
         return None
     from pypto.runtime.window_sources import normalize_window_sources
@@ -52,7 +54,7 @@ def _stage_windows(sources, directory):
             position = source.tell()
             try:
                 source.seek(0)
-                with path.open("wb") as stream:
+                with _sealed_input(path, live) as stream:
                     shutil.copyfileobj(source, stream, length=1024 * 1024)
             finally:
                 source.seek(position)
@@ -107,7 +109,7 @@ def prepare_dispatch(count):
 
 def submit_dispatch(
     count, release_golden, distributed, compiled, specs, tensors, scalars, cfg, *,
-    readback_outputs, window_sources, persistent, reset_persistent_windows,
+    readback_outputs, window_sources, window_memory_source="host", persistent, reset_persistent_windows,
 ):
     work_dir = Path(compiled.output_dir).resolve()
     packed = _packed_resident_inputs(compiled, specs, tensors)
@@ -127,7 +129,7 @@ def submit_dispatch(
     # Keep files visible to both the CI runner and task-submit's checkout.
     scratch = Path.cwd() / "build_output"
     scratch.mkdir(exist_ok=True)
-    with tempfile.TemporaryDirectory(prefix="ci-dispatch-", dir=scratch) as temp:
+    with ExitStack() as live, tempfile.TemporaryDirectory(prefix="ci-dispatch-", dir=scratch) as temp:
         directory = Path(temp)
         request = {
             "work_dir": str(work_dir),
@@ -136,11 +138,13 @@ def submit_dispatch(
             "distributed": distributed,
             "count": count,
             "readback_outputs": readback_outputs,
-            "windows": _stage_windows(window_sources, directory),
+            "windows": _stage_windows(window_sources, directory, live),
+            "window_memory_source": window_memory_source,
             "persistent": persistent,
             "reset_persistent_windows": reset_persistent_windows,
         }
-        torch.save(request, directory / "request.pt")
+        with _sealed_input(directory / "request.pt", live) as stream:
+            torch.save(request, stream)
         release_golden()
         print(f"[device] {work_dir.name} ready, requesting {count} device(s)", flush=True)
         subprocess.run([
@@ -162,7 +166,8 @@ def submit_dispatch(
 
 
 def execute(directory, devices):
-    request = torch.load(directory / "request.pt", weights_only=True, mmap=True)
+    private = torch.serialization.get_default_mmap_options() == mmap.MAP_PRIVATE
+    request = torch.load(directory / "request.pt", weights_only=True, mmap=private)
     if len(devices) != request["count"] or len(set(devices)) != len(devices) or any(d < 0 for d in devices):
         raise ValueError(f"expected {request['count']} allocated devices, got {devices}")
 
@@ -208,7 +213,8 @@ def execute(directory, devices):
                     ]
             _run_l3_resident(
                 compiled, specs, tensors, scalars, cfg, None, 0, 0, {}, benchmark_enabled=False,
-                window_sources=windows, persistent=request["persistent"],
+                window_sources=windows, window_memory_source=request.get("window_memory_source", "host"),
+                persistent=request["persistent"],
                 reset_persistent_windows=request["reset_persistent_windows"],
                 readback_outputs=request["readback_outputs"],
             )

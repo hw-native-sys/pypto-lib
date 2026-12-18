@@ -52,7 +52,7 @@ from config import (
     QWEN3_14B as M,
 )
 
-BATCH = M.batch
+BATCH = M.batch_pad
 MAX_SEQ = M.max_seq
 NUM_HEADS = M.num_heads
 NUM_KV_HEADS = M.num_kv_heads
@@ -149,7 +149,7 @@ def build_qwen3_14b_decode_program():
                         s1_x_half = pl.tile.set_validshape(s1_x_half_pre, BATCH, VEC_W)
                         s1_x = pl.tile.cast(s1_x_half, target_type=pl.FP32)
                         s1_sq = pl.tile.mul(s1_x, s1_x)
-                        s1_part_pre_tmp = pl.tile.full([BATCH, 1], value=0.0, dtype=pl.FP32)
+                        s1_part_pre_tmp = pl.tile.full([BATCH, VEC_W], value=0.0, dtype=pl.FP32)
                         s1_part_pre = pl.tile.row_sum(s1_sq, s1_part_pre_tmp)
                         s1_part = pl.tile.set_validshape(s1_part_pre, BATCH, 1)
                         s1_sumsq_acc = pl.tile.add(s1_sumsq, s1_part)
@@ -253,11 +253,11 @@ def build_qwen3_14b_decode_program():
                     qn_x_hi_blk = pl.tile.load(q_proj, [qn_b_lo + 1, 0, 0, 0], [1, 1, BATCH, VEC_W])
                     qn_x_hi = pl.tile.reshape(qn_x_hi_blk, [BATCH, VEC_W])
                     qn_sq_lo = pl.tile.mul(qn_x_lo, qn_x_lo)
-                    qn_sumsq_pre_tmp = pl.tile.full([BATCH, 1], value=0.0, dtype=pl.FP32)
+                    qn_sumsq_pre_tmp = pl.tile.full([BATCH, VEC_W], value=0.0, dtype=pl.FP32)
                     qn_sumsq_pre = pl.tile.row_sum(qn_sq_lo, qn_sumsq_pre_tmp)
                     qn_sumsq = pl.tile.set_validshape(qn_sumsq_pre, BATCH, 1)
                     qn_sq_hi = pl.tile.mul(qn_x_hi, qn_x_hi)
-                    qn_part_pre_tmp = pl.tile.full([BATCH, 1], value=0.0, dtype=pl.FP32)
+                    qn_part_pre_tmp = pl.tile.full([BATCH, VEC_W], value=0.0, dtype=pl.FP32)
                     qn_part_pre = pl.tile.row_sum(qn_sq_hi, qn_part_pre_tmp)
                     qn_part = pl.tile.set_validshape(qn_part_pre, BATCH, 1)
                     qn_sumsq_acc = pl.tile.add(qn_sumsq, qn_part)
@@ -290,11 +290,11 @@ def build_qwen3_14b_decode_program():
                     kn_x_hi_blk = pl.tile.load(k_proj, [kn_b_lo + 1, 0, 0, 0], [1, 1, BATCH, VEC_W])
                     kn_x_hi = pl.tile.reshape(kn_x_hi_blk, [BATCH, VEC_W])
                     kn_sq_lo = pl.tile.mul(kn_x_lo, kn_x_lo)
-                    kn_sumsq_pre_tmp = pl.tile.full([BATCH, 1], value=0.0, dtype=pl.FP32)
+                    kn_sumsq_pre_tmp = pl.tile.full([BATCH, VEC_W], value=0.0, dtype=pl.FP32)
                     kn_sumsq_pre = pl.tile.row_sum(kn_sq_lo, kn_sumsq_pre_tmp)
                     kn_sumsq = pl.tile.set_validshape(kn_sumsq_pre, BATCH, 1)
                     kn_sq_hi = pl.tile.mul(kn_x_hi, kn_x_hi)
-                    kn_part_pre_tmp = pl.tile.full([BATCH, 1], value=0.0, dtype=pl.FP32)
+                    kn_part_pre_tmp = pl.tile.full([BATCH, VEC_W], value=0.0, dtype=pl.FP32)
                     kn_part_pre = pl.tile.row_sum(kn_sq_hi, kn_part_pre_tmp)
                     kn_part = pl.tile.set_validshape(kn_part_pre, BATCH, 1)
                     kn_sumsq_acc = pl.tile.add(kn_sumsq, kn_part)
@@ -482,7 +482,7 @@ def build_qwen3_14b_decode_program():
                             fa_scores_scaled = pl.tile.mul(fa_scores, ATTN_SCALE)
                             fa_scores_valid = pl.tile.set_validshape(fa_scores_scaled, Q_HEAD_PAD, fa_valid_seq)
                             fa_scores_pad = pl.tile.fillpad(fa_scores_valid, pad_value=pl.PadValue.min)
-                            fa_cur_mi_pre_tmp = pl.tile.full([Q_HEAD_PAD, 1], value=0.0, dtype=pl.FP32)
+                            fa_cur_mi_pre_tmp = pl.tile.full([Q_HEAD_PAD, ATT_SEQ], value=0.0, dtype=pl.FP32)
                             fa_cur_mi_pre = pl.tile.row_max(fa_scores_pad, fa_cur_mi_pre_tmp)
                             fa_cur_mi = pl.tile.set_validshape(fa_cur_mi_pre, Q_HEAD_PAD, 1)
                             fa_shifted = pl.tile.row_expand_sub(fa_scores_pad, fa_cur_mi)
@@ -490,7 +490,7 @@ def build_qwen3_14b_decode_program():
                             fa_exp_bf16_pre = pl.tile.cast(fa_exp_scores, target_type=pl.BF16)
                             fa_exp_bf16 = pl.tile.set_validshape(fa_exp_bf16_pre, Q_HEAD_PAD, ATT_SEQ)
                             fa_exp_fp32 = pl.tile.cast(fa_exp_bf16, target_type=pl.FP32)
-                            fa_cur_li_pre_tmp = pl.tile.full([Q_HEAD_PAD, 1], value=0.0, dtype=pl.FP32)
+                            fa_cur_li_pre_tmp = pl.tile.full([Q_HEAD_PAD, ATT_SEQ], value=0.0, dtype=pl.FP32)
                             fa_cur_li_pre = pl.tile.row_sum(fa_exp_fp32, fa_cur_li_pre_tmp)
                             fa_cur_li = pl.tile.set_validshape(fa_cur_li_pre, Q_HEAD_PAD, 1)
 
@@ -586,7 +586,7 @@ def build_qwen3_14b_decode_program():
                     s3_x_blk = pl.tile.load(resid1, [kb, 0, 0, 0], [1, 1, BATCH, VEC_W])
                     s3_x = pl.tile.reshape(s3_x_blk, [BATCH, VEC_W])
                     s3_sq = pl.tile.mul(s3_x, s3_x)
-                    s3_part_pre_tmp = pl.tile.full([BATCH, 1], value=0.0, dtype=pl.FP32)
+                    s3_part_pre_tmp = pl.tile.full([BATCH, VEC_W], value=0.0, dtype=pl.FP32)
                     s3_part_pre = pl.tile.row_sum(s3_sq, s3_part_pre_tmp)
                     s3_part = pl.tile.set_validshape(s3_part_pre, BATCH, 1)
                     s3_sumsq_acc = pl.tile.add(s3_sumsq, s3_part)

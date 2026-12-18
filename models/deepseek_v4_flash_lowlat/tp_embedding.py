@@ -117,7 +117,7 @@ def tp_lookup_embedding(input_ids: pl.Tensor[[T], pl.INT64], embed_weight: pl.Te
 
 
 @pl.jit
-def tp_embedding_test(input_ids: pl.Tensor[[T], pl.INT64], embed_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16], hidden_states: pl.Out[pl.Tensor[[T, D], pl.BF16]], gather_window: pld.DistributedTensor[[T, D], pl.BF16], gather_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32], my_rank: pl.Scalar[pl.INT32], gather_epoch: pl.Scalar[pl.INT32]) -> pl.Tensor[[T, D], pl.BF16]:
+def tp_embedding_test(input_ids: pl.Tensor[[T], pl.INT64], embed_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16], gather_window: pld.DistributedTensor[[T, D], pl.BF16], gather_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32], hidden_states: pl.Out[pl.Tensor[[T, D], pl.BF16]], my_rank: pl.Scalar[pl.INT32], gather_epoch: pl.Scalar[pl.INT32]) -> pl.Tensor[[T, D], pl.BF16]:
     tp_lookup_embedding(input_ids, embed_weight, hidden_states, gather_window, gather_signal, my_rank, gather_epoch, defer_clear=False)
     return hidden_states
 
@@ -135,8 +135,8 @@ def l3_tp_embedding(
         gather_window = pld.window(gather_window_buf, [T, D], dtype=pl.BF16)
         gather_signal = pld.window(gather_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
         tp_embedding_test(
-            input_ids[r], embed_weight[r], hidden_states[r],
-            gather_window, gather_signal,
+            input_ids[r], embed_weight[r], gather_window,
+            gather_signal, hidden_states[r],
             r, pl.const(1, pl.INT32),
             device=r,
         )

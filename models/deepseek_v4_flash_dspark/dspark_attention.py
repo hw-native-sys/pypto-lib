@@ -415,11 +415,11 @@ def build_attention_test(query_requests, num_query_tokens):
         freqs_cos: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.BF16],
         freqs_sin: pl.Tensor[[KV_T_DYN, ROPE_DIM], pl.BF16],
         position_ids: pl.Tensor[[T], pl.INT32],
-        kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
         slot_mapping: pl.Tensor[[T], pl.INT64],
         swa_indices: pl.Tensor[[B, INDEX_WIDTH], pl.INT32],
         swa_lens: pl.Tensor[[B], pl.INT32],
         attn_sink: pl.Tensor[[H], pl.FP32],
+        kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
         o_packed_heads: pl.Out[
             pl.Tensor[[O_GROUPS, LOCAL_T_PAD * HEADS_PER_GROUP, HEAD_DIM], pl.BF16]
         ],
@@ -644,16 +644,16 @@ def build_tensor_specs(start_pos=None, *, num_query_tokens=T):
         TensorSpec("freqs_cos", [T, ROPE_DIM], torch.bfloat16, init_value=init_group_freqs_cos),
         TensorSpec("freqs_sin", [T, ROPE_DIM], torch.bfloat16, init_value=init_group_freqs_sin),
         TensorSpec("position_ids", [T], torch.int32, init_value=init_position_ids),
+        TensorSpec("slot_mapping", [T], torch.int64, init_value=init_slot_mapping),
+        TensorSpec("swa_indices", [B, INDEX_WIDTH], torch.int32, init_value=init_swa_indices),
+        TensorSpec("swa_lens", [B], torch.int32, init_value=init_swa_lens),
+        TensorSpec("attn_sink", [H], torch.float32, init_value=lambda: torch.zeros(H)),
         TensorSpec(
             "kv_cache",
             [KV_ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM],
             torch.bfloat16,
             init_value=init_kv_cache,
         ),
-        TensorSpec("slot_mapping", [T], torch.int64, init_value=init_slot_mapping),
-        TensorSpec("swa_indices", [B, INDEX_WIDTH], torch.int32, init_value=init_swa_indices),
-        TensorSpec("swa_lens", [B], torch.int32, init_value=init_swa_lens),
-        TensorSpec("attn_sink", [H], torch.float32, init_value=lambda: torch.zeros(H)),
         TensorSpec(
             "o_packed_heads",
             [O_GROUPS, LOCAL_T_PAD * HEADS_PER_GROUP, HEAD_DIM],

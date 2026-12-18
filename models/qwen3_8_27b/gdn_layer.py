@@ -112,9 +112,9 @@ def build_kernel(rows: int = 1, inline: bool = False):
         state = pl.create_tensor([nchunk * VAL_WIDTH, D], dtype=pl.FP16)
         v_new = pl.create_tensor([t_dim, H, D], dtype=pl.FP16)
         gdn_chunk_h_final(k, w, u, g_sum, row_base, state_rows, row_ends,
-                          state, v_new, final_state)
+                          final_state, state, v_new)
         gdn_chunk_o_pipe(q, k, v_new, state, g_sum, tril, o_out)
-        return o_out, final_state
+        return final_state, o_out
 
     return gdn_layer
 

@@ -209,10 +209,13 @@ In backbone layers 0–2, the [gate](../../../models/deepseek_v4_flash_dspark/ga
 reads six expert IDs from the layer's `tid2eid` table using the input token ID.
 Later layers select the six highest bias-adjusted router scores. Both paths
 normalize the selected experts' unbiased scores and multiply by the routing
-scale to obtain their weights. The [MoE](../../../models/deepseek_v4_flash_dspark/moe.py)
-dispatches and combines routed FFN work across the EP group alongside the shared
-expert. At TP4 each rank contributes up to 128 input rows, so the EP16 receive
-buffers allow up to 2,048 rows per expert.
+scale to obtain their weights. [Prefill MoE](../../../models/deepseek_v4_flash_dspark/prefill_moe.py)
+exchanges routed token waves and groups expert FFN work across the EP group.
+[Decode MoE](../../../models/deepseek_v4_flash_dspark/decode_moe.py) owns the
+decode dispatch and combine path used by both the backbone and the drafter.
+At TP4 each decode rank contributes up to 128 input rows, so the EP16 receive
+buffers allow up to 2,048 rows per expert. Both paths reuse the gate and the
+shared expert.
 
 `hc_head` folds the hyper-connection stack back to one hidden row, the final
 `rms_norm` normalizes it, and [lm_head.py](../../../models/deepseek_v4_flash_dspark/lm_head.py)
@@ -316,7 +319,7 @@ with is rejected rather than silently ignored.
 | Prefill attention and cache | [prefill_swa.py](../../../models/deepseek_v4_flash_dspark/prefill_swa.py), [prefill_csa.py](../../../models/deepseek_v4_flash_dspark/prefill_csa.py), [prefill_hca.py](../../../models/deepseek_v4_flash_dspark/prefill_hca.py), [prefill_sparse_attn.py](../../../models/deepseek_v4_flash_dspark/prefill_sparse_attn.py), [prefill_compressor_ratio4.py](../../../models/deepseek_v4_flash_dspark/prefill_compressor_ratio4.py), [prefill_compressor_ratio128.py](../../../models/deepseek_v4_flash_dspark/prefill_compressor_ratio128.py), [prefill_indexer.py](../../../models/deepseek_v4_flash_dspark/prefill_indexer.py), [prefill_indexer_compressor.py](../../../models/deepseek_v4_flash_dspark/prefill_indexer_compressor.py) |
 | Output projection and CP transport | [decode_o_proj.py](../../../models/deepseek_v4_flash_dspark/decode_o_proj.py), [prefill_o_proj.py](../../../models/deepseek_v4_flash_dspark/prefill_o_proj.py), [decode_cp_allgather.py](../../../models/deepseek_v4_flash_dspark/decode_cp_allgather.py), [prefill_cp_token_allgather.py](../../../models/deepseek_v4_flash_dspark/prefill_cp_token_allgather.py) |
 | Shared transforms | [rmsnorm.py](../../../models/deepseek_v4_flash_dspark/rmsnorm.py), [qkv_proj_rope.py](../../../models/deepseek_v4_flash_dspark/qkv_proj_rope.py), [hc_pre.py](../../../models/deepseek_v4_flash_dspark/hc_pre.py), [hc_post.py](../../../models/deepseek_v4_flash_dspark/hc_post.py), [hc_head.py](../../../models/deepseek_v4_flash_dspark/hc_head.py), [rope_interleave.py](../../../models/deepseek_v4_flash_dspark/rope_interleave.py), [lookup_embedding.py](../../../models/deepseek_v4_flash_dspark/lookup_embedding.py) |
-| MoE and output | [moe.py](../../../models/deepseek_v4_flash_dspark/moe.py), [gate.py](../../../models/deepseek_v4_flash_dspark/gate.py), [expert_shared.py](../../../models/deepseek_v4_flash_dspark/expert_shared.py), [expert_routed.py](../../../models/deepseek_v4_flash_dspark/expert_routed.py), [lm_head.py](../../../models/deepseek_v4_flash_dspark/lm_head.py) |
+| MoE and output | [prefill_moe.py](../../../models/deepseek_v4_flash_dspark/prefill_moe.py), [decode_moe.py](../../../models/deepseek_v4_flash_dspark/decode_moe.py), [gate.py](../../../models/deepseek_v4_flash_dspark/gate.py), [expert_shared.py](../../../models/deepseek_v4_flash_dspark/expert_shared.py), [expert_routed.py](../../../models/deepseek_v4_flash_dspark/expert_routed.py), [lm_head.py](../../../models/deepseek_v4_flash_dspark/lm_head.py) |
 | Metadata and host helpers | [decode_prepare.py](../../../models/deepseek_v4_flash_dspark/decode_prepare.py), [prefill_metadata.py](../../../models/deepseek_v4_flash_dspark/prefill_metadata.py), [config.py](../../../models/deepseek_v4_flash_dspark/config.py), [utils.py](../../../models/deepseek_v4_flash_dspark/utils.py) |
 
 `config.py`, `utils.py`, `rope_interleave.py`, and `prefill_o_proj.py` have no

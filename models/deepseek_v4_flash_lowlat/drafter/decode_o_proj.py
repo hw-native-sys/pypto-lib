@@ -163,8 +163,8 @@ if T_PAD % PROJ_B_MM_T_TILE != 0:
 
 @pl.jit.incore
 def o_group_a2a_gather(
-    local_groups_out: pl.Out[pl.Tensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16]],
     exchange_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
+    local_groups_out: pl.Out[pl.Tensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16]],
     group_t: pl.Scalar[pl.INT32],
 ):
     """Copy exchanged attention groups into the local projection buffer."""
@@ -207,11 +207,11 @@ def o_group_a2a(
     # Specialize the explicit SPMD callee on a scratch output.
     if False:
         gather_specialize = pl.create_tensor([ATTENTION_WINDOW_ROWS, O_GROUP_IN], dtype=pl.BF16)
-        o_group_a2a_gather(gather_specialize, exchange_window, group_t)
+        o_group_a2a_gather(exchange_window, gather_specialize, group_t)
     local_groups_out, gather_tid = pl.spmd_submit(
         self.o_group_a2a_gather,  # noqa: F821 - materialized by @pl.jit
-        local_groups_out,
         pl.no_dep(exchange_window),
+        local_groups_out,
         group_t,
         core_num=ATTENTION_PUBLISH_WORKERS,
         deps=[wait_tid],
@@ -261,8 +261,8 @@ def o_group_a2a(
 
 @pl.jit.incore
 def tp_o_rs_reduce(
-    local_out: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     reduce_window: pld.DistributedTensor[[O_WINDOW_ROWS, D], pl.BF16],
+    local_out: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     local_t: pl.Scalar[pl.INT32],
 ):
     """Sum the received O-projection partials for the local tokens."""
@@ -493,11 +493,11 @@ def o_proj_reduce_scatter(
     if False:
         reduce_output_rows = pl.tensor.dim(local_out, 0)
         reduce_specialize = pl.create_tensor([reduce_output_rows, D], dtype=pl.BF16)
-        tp_o_rs_reduce(reduce_specialize, reduce_window, local_t)
+        tp_o_rs_reduce(reduce_window, reduce_specialize, local_t)
     local_out, reduce_tid = pl.spmd_submit(
         self.tp_o_rs_reduce,  # noqa: F821 - materialized by @pl.jit
-        local_out,
         pl.no_dep(reduce_window),
+        local_out,
         local_t,
         core_num=O_RS_REDUCE_WORKERS,
         deps=[wait_tid],

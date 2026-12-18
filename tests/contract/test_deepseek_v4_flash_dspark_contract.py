@@ -297,19 +297,6 @@ def test_prefill_logits_oracle_uses_head_group_not_attention_group() -> None:
     )[0]
 
 
-def test_prefill_signal_retirement_exports_its_completion() -> None:
-    tree = ast.parse((MODEL_DIR / "moe.py").read_text())
-    function = next(node for node in tree.body
-                    if isinstance(node, ast.FunctionDef) and node.name == "clear_prefill_moe_signals")
-    scope = next(node for node in function.body if isinstance(node, ast.With))
-    assert isinstance(scope.items[0].optional_vars, ast.Name)
-    returned = next(node for node in function.body if isinstance(node, ast.Return))
-    assert returned.value.id == scope.items[0].optional_vars.id
-    assert any(isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
-               and node.func.attr == "read" and isinstance(node.args[0], ast.Name)
-               and node.args[0].id == "stage_token" for node in ast.walk(scope))
-
-
 def test_prefill_head_waits_for_final_moe_retirement() -> None:
     tree = ast.parse((MODEL_DIR / "prefill_fwd.py").read_text())
     function = next(node for node in tree.body

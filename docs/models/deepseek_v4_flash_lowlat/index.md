@@ -129,6 +129,12 @@ bounded FP32 transport slots; normalization, RoPE, pooling, ordered state
 updates, and local cache-page mappings remain rank-local. These settings do
 not change the attention CP8, MoE TP8, or vocabulary TP8 layouts.
 
+For offline projection selection, pair measurements with the same metric.
+`select_projection_degree` accepts `public_submit_to_result_median_us` or
+`per_round_max_device_median_us` for the
+[median of per-round maxima](../../debug-and-tune/performance-tuning.md#multi-card-l3-output).
+Recompute legacy fastest-rank results from aligned samples before using them.
+
 Generated prefill metadata includes `projection_peers` and
 `projection_epoch_bases`. Callers use `prepare_projection_bindings` and bind
 these inputs with the other chunk metadata. Shared degrees require the actual
@@ -155,6 +161,11 @@ expose 153. They consume the group-sharded O-proj weights directly; the unused
 replicated `wo_a` and `wo_b` inputs have been removed. Callers bind the actual
 generated metadata and regenerate older native artifacts. The standalone
 forward's golden-facing entry retains its full-weight reference inputs.
+
+Decode and prefill entrypoints group tensor parameters as inputs, then inouts,
+then outputs. Regenerate positional argument tables from the matching artifact's
+parameter metadata when moving between signature versions. The golden fixtures
+use the corresponding entrypoint order.
 
 The experimental prefill option `--prefill-oproj-b-batched` groups independent
 O-projection B output slabs in one grid while retaining the existing GEMM

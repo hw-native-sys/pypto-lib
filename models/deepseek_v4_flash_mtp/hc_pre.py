@@ -275,7 +275,7 @@ def _hc_pre(
     x_mixed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     post: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     comb: pl.Out[pl.Tensor[[T_DYN, HC_MULT * HC_MULT], pl.FP32]],
-):
+) -> None:
     x.bind_dynamic(0, T_DYN)
     x_mixed.bind_dynamic(0, T_DYN)
     post.bind_dynamic(0, T_DYN)
@@ -315,7 +315,6 @@ def _hc_pre(
             y_tile = pl.add(pl.add(y0, y1), pl.add(y2, y3))
             y_bf16 = pl.cast(y_tile, target_type=pl.BF16, mode="rint")
             x_mixed[t0:t0 + T_TILE, d0:d0 + D_TILE] = y_bf16
-    return x_mixed
 
 hc_pre = pl.jit.inline(_hc_pre)
 hc_pre_test = pl.jit(_hc_pre)

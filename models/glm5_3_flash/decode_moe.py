@@ -404,13 +404,13 @@ def l2_decode_moe(
     w_gate_up_scale: pl.Tensor[[N_LOCAL_EXPERTS, 2 * MOE_INTER], pl.FP32],
     w_down: pl.Tensor[[N_LOCAL_EXPERTS, D, MOE_INTER], pl.INT8],
     w_down_scale: pl.Tensor[[N_LOCAL_EXPERTS, D], pl.FP32],
-    y: pl.Out[pl.Tensor[[T, D], pl.FP32]],
     lane_x: pld.DistributedTensor[[LANE_ROWS_DYN, D], pl.INT8],
     lane_aux: pld.DistributedTensor[[LANE_ROWS_DYN, AUX_PAD], pl.FP32],
     lane_count: pld.DistributedTensor[[N_RANKS, COUNT_PAD], pl.INT32],
     lane_ready: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     slot_out: pld.DistributedTensor[[ROUTE_ROWS_DYN, D], pl.FP32],
     return_ready: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    y: pl.Out[pl.Tensor[[T, D], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
     num_ranks: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
@@ -460,8 +460,11 @@ def l3_decode_moe(
             return_ready = pld.window(return_ready_buf, [N_RANKS, 1], dtype=pl.INT32)
             l2_decode_moe(
                 route_indices[r], route_weights[r], x_int8[r], x_scale[r], w_gate_up[r], w_gate_up_scale[r],
-                w_down[r], w_down_scale[r], y[r], lane_x, lane_aux, lane_count, lane_ready, slot_out,
-                return_ready, num_tokens, num_ranks, r, pl.cast(call + 1, pl.INT32), device=r,
+                w_down[r],
+                w_down_scale[r],
+                lane_x, lane_aux, lane_count, lane_ready, slot_out, return_ready,
+                y[r],
+                num_tokens, num_ranks, r, pl.cast(call + 1, pl.INT32), device=r,
             )
 
 

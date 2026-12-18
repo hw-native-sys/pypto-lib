@@ -43,7 +43,7 @@ def l3_allreduce(
     for r in pl.range(pld.world_size()):
         data = pld.window(data_buf, [1, SIZE], dtype=pl.FP32)
         signal = pld.window(signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-        allreduce(inputs[r], outputs[r], data, signal, r, device=r)
+        allreduce(inputs[r], data, signal, outputs[r], r, device=r)
 ```
 
 Three rules follow from that loop:
@@ -366,7 +366,7 @@ result = run(
   algorithm allows, which keeps the reference independent of the device's
   packing order.
 
-Per-rank timing, start skew, and the fastest-rank convention are in
+Per-rank timing, synchronized starts, and the median of per-round maxima are in
 [Performance Tuning](../debug-and-tune/performance-tuning.md#multi-card-l3-output).
 
 ---

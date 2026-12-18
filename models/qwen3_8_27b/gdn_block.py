@@ -24,9 +24,11 @@ import in_proj_qkv
 import in_proj_z
 import short_conv
 import solve_tril
+import utils
 from chunk_h import FSTATE_DYN
 from chunk_cumsum import CHUNK_TILE
 from config import GDN_QUANT, QWEN3_8_27B
+from utils import _check, _report
 
 # model config
 C = QWEN3_8_27B.hidden_size                 # the residual stream
@@ -36,9 +38,13 @@ H = QWEN3_8_27B.linear_num_value_heads
 HG = QWEN3_8_27B.linear_num_key_heads
 D = QWEN3_8_27B.linear_value_head_dim
 KCONV = QWEN3_8_27B.linear_conv_kernel_dim  # convolution taps
+# The token multiple a packed total fills whole: `in_proj_qkv` keeps its patch at any
+# shape, so its `M_TILE * M_GROUP` is the floor. `in_proj_z`'s group adapts, so it does
+# not raise this.
+PACKED_SEQ_TILE = in_proj_qkv.M_TILE * in_proj_qkv.M_GROUP
 # validation
 DEFAULT_TEST_SEQ_LEN = 512
-DEFAULT_CASES = (2048, 4096)
+DEFAULT_CASES = (PACKED_SEQ_TILE, 2 * PACKED_SEQ_TILE)
 # The one-layer contract `loader_block_weights` prepares against: everything the block
 # reads keeps the model's dimensions, and the two the text contract carries but the
 # block never reads shrink to their smallest legal widths.
@@ -159,18 +165,22 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int
         gdn_gated_rmsnorm_bf16(o, z, norm_w, y)
 
         op_out(y, w_out, out)
-        return out, conv_state, final_state
+        return conv_state, final_state, out
 
     return gdn_block
 
 
 def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool = False):
     """Full GDN block with separate convolution and recurrent cache owners per row."""
-    if t % 2048 or rows < 1 or rows > t // 256:
-        raise ValueError("packed GDN block needs 2048-token total and complete 256-token rows")
+    if t % PACKED_SEQ_TILE or rows < 1 or rows > t // 256:
+        raise ValueError(f"packed GDN block needs a {PACKED_SEQ_TILE}-token total and "
+                         "complete 256-token rows")
     c, cqkv, cv, k = C, CQKV, CV, KCONV
     op_qkv = in_proj_qkv.build_kernel(t=t, inline=True, row_off=k - 1)
-    op_z = in_proj_z.build_kernel(t=t, inline=True)
+    # `in_proj_z` walks a wider patch, so its group comes down to what the shape fills --
+    # the same adaptation the unpacked builder above makes.
+    z_m_group = gcd(t // in_proj_z.M_TILE, in_proj_z.M_GROUP)
+    op_z = in_proj_z.build_kernel(t=t, m_group=z_m_group, inline=True)
     conv = dict(t=t, c=cqkv, k=k, inline=True)
     op_conv_q = short_conv.build_packed_kernel(**conv, rows=rows, c_off=0, c_out=HG * D,
                                                out_heads=HG, name="conv_q_packed")
@@ -246,7 +256,7 @@ def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool
         y = pl.create_tensor([t, cv], dtype=pl.BF16)
         gdn_gated_rmsnorm_bf16(o, z, norm_w, y)
         op_out(y, w_out, out)
-        return out, conv_state, final_state
+        return conv_state, final_state, out
 
     return gdn_block_packed
 
@@ -279,7 +289,7 @@ def loader_block_weights() -> dict:
 
     No checkpoint is written and the safetensors package is not needed: the file
     format -- the index, the shard headers, the revision stamp -- is the host's to
-    cover, and `test_weights_contract.py` owns it. What is covered here instead is
+    cover, and `weights.py`'s loader checks own it. What is covered here instead is
     the one thing a host check cannot reach, the prepared tensors arriving at a
     kernel.
 
@@ -496,7 +506,8 @@ def build_packed_tensor_specs(t: int = 2048, starts: tuple[int, ...] = (0, 256),
     import torch
     from golden import TensorSpec
 
-    if (len(starts) != len(state_rows) or starts[0] != 0 or t % 2048
+    if (len(starts) != len(state_rows) or starts[0] != 0
+            or t % PACKED_SEQ_TILE
             or any(start % 256 for start in starts)
             or any(b - a < 256 for a, b in zip(starts, starts[1:] + (t,)))
             or len(set(state_rows)) != len(state_rows)
@@ -606,25 +617,13 @@ def compare_packed_cache(name: str, state_rows: tuple[int, ...]):
     fill = -99.0 if name == "conv_state" else -1.0
 
     def compare(actual, expected, **_kwargs):
-        import torch
-
         if name not in _PACKED_TRUTH:
             return False, f"{name}: missing packed golden truth"
         for row in state_rows:
             dev = actual[row].double()
             fq = expected[row].double()
             truth = _PACKED_TRUTH[name][row].double()
-            den = torch.linalg.vector_norm(truth)
-            floor = float(torch.linalg.vector_norm(fq - truth) / den)
-            over = float(torch.linalg.vector_norm(dev - truth) / den) / floor
-            near = float(torch.linalg.vector_norm(dev - fq) / den) / floor
-            peak = torch.linalg.vector_norm(truth.reshape(truth.shape[0], -1), dim=1).max()
-            row_floor = float(torch.linalg.vector_norm(
-                (fq - truth).reshape(truth.shape[0], -1), dim=1).max() / peak)
-            row_over = float(torch.linalg.vector_norm(
-                (dev - truth).reshape(truth.shape[0], -1), dim=1).max() / peak) / row_floor
-            row_near = float(torch.linalg.vector_norm(
-                (dev - fq).reshape(truth.shape[0], -1), dim=1).max() / peak) / row_floor
+            _, over, near, _, row_over, row_near = utils.floor_ratios(dev, fq, truth)
             if not (over <= 1.15 and row_over <= 1.25 and near <= 0.50 and row_near <= 0.75):
                 return False, (f"{name} row {row}: truth {over:.3f}x floor, worst row "
                                f"{row_over:.3f}x; fake-quant {near:.3f}x, "
@@ -738,9 +737,212 @@ def block_comparators(weights_path: str | None, resume: bool, golden_data: str |
             "final_state": compare_cache("final_state", 1)}
 
 
+
+# ---------------------------------------------------------------------------
+# Reference self-check: `reference.block` against the model's own `Qwen3_5GatedDeltaNet`.
+#
+# `reference.block` is what every kernel of this block is scored against, so it has to be
+# right before anything rests on it. The check runs the `transformers` module on the same
+# hidden states and weights and compares the two chains at every point a forward hook can
+# reach: the four projections, the delta rule's output, the gated norm's output and the
+# block's output.
+#
+# What "match" can mean here. Our chain is float64 end to end. The module, even with
+# float64 parameters and inputs, computes the gate `g`, the whole delta rule and the
+# norm's statistics in fp32 by its own code (`.float()` and `.to(torch.float32)` in
+# `modeling_qwen3_5.py`), so the projections agree to float64 rounding and everything
+# after the gate agrees to fp32 rounding. The gate sits just above that floor: dropping
+# the qk-norm eps moves a real layer's output by 2.5e-6 and dropping `D ** -0.5` by 0.27,
+# so it sits between the floor and the smallest mistake it is for.
+#
+# `--module-dtype bfloat16` runs the module the way the model is served; that number is
+# reported, not gated. `--quant` adds the W8A8 ablation: nothing to gate there either,
+# the numbers are the finding.
+#
+# Needs `transformers`, and runs the module's pure-torch path -- with `fla` or
+# `causal_conv1d` installed the module would call those instead, and the check says so.
+# ---------------------------------------------------------------------------
+
+BLOCK_CHECK_SEQ = 1024      # the comparison is per-element, so a short sequence checks the same thing
+BLOCK_CHECK_TOL = 1e-6
+
+# Comparison points, in data-flow order: our key, the module's, and how ours is laid out
+# to match. The module's z is `[T, H*D]` at the projection and `[T*H, D]` at the norm;
+# ours is `[T, H, D]` throughout.
+BLOCK_POINTS = (
+    ("qkv", "in_proj_qkv", lambda st, t: st["qkv"]),
+    ("z", "in_proj_z", lambda st, t: st["z"].reshape(t, -1)),
+    ("a", "in_proj_a", lambda st, t: st["a_proj"]),
+    ("b", "in_proj_b", lambda st, t: st["b_proj"]),
+    ("o", "delta rule", lambda st, t: st["o"].reshape(-1, st["o"].shape[-1])),
+    ("y", "norm", lambda st, t: st["y"].reshape(-1, st["y"].shape[-1])),
+    ("out", "out_proj", lambda st, t: st["out"]),
+)
+
+# The W8A8 ablation: what is int8 in each variant. The second element names the weight set
+# to quantise, or None for bf16.
+QUANT_VARIANTS = (
+    ("int8 weights only, activations exact", GDN_QUANT.weights, False, False),
+    ("per-token int8 x only, weights exact", None, True, False),
+    ("per-token int8 y only, weights exact", None, False, True),
+    ("W8A8 -- the scheme", GDN_QUANT.weights, True, False),
+    ("W8A8 with out_proj int8 too, which the checkpoint does not do",
+     GDN_QUANT.weights + ("out_proj.weight",), True, True),
+    ("W8A8 with in_proj_a/b int8 too",
+     GDN_QUANT.weights + ("in_proj_a.weight", "in_proj_b.weight"), True, False),
+)
+
+
+def _block_module_forward(x, w, dtype):
+    """`Qwen3_5GatedDeltaNet` on `x[None]`, with every comparison point captured."""
+    from transformers.models.qwen3_5.configuration_qwen3_5 import Qwen3_5TextConfig
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5GatedDeltaNet
+
+    import torch
+
+    cfg = QWEN3_8_27B
+    text_config = Qwen3_5TextConfig(
+        hidden_size=cfg.hidden_size,
+        num_hidden_layers=cfg.num_hidden_layers,
+        rms_norm_eps=cfg.rms_norm_eps,
+        hidden_act="silu",
+        linear_num_value_heads=cfg.linear_num_value_heads,
+        linear_num_key_heads=cfg.linear_num_key_heads,
+        linear_key_head_dim=cfg.linear_key_head_dim,
+        linear_value_head_dim=cfg.linear_value_head_dim,
+        linear_conv_kernel_dim=cfg.linear_conv_kernel_dim,
+        full_attention_interval=cfg.full_attention_interval,
+    )
+    module = Qwen3_5GatedDeltaNet(text_config, layer_idx=0)
+    module.load_state_dict(w)
+    module = module.to(dtype).eval()
+
+    got = {}
+
+    def keep(name):
+        def hook(_mod, _inputs, output):
+            got[name] = output.detach()[0]
+        return hook
+
+    def keep_norm(_mod, inputs, output):
+        got["o"] = inputs[0].detach()
+        got["y"] = output.detach()
+
+    for name in ("qkv", "z", "a", "b"):
+        getattr(module, "in_proj_" + name).register_forward_hook(keep(name))
+    module.norm.register_forward_hook(keep_norm)
+    with torch.no_grad():
+        got["out"] = module(x[None].to(dtype))[0]
+    return got
+
+
+def _block_compare(ours, theirs):
+    """Relative Frobenius distance and max absolute difference, in float64."""
+    import torch
+
+    a = ours.to(torch.float64)
+    b = theirs.to(torch.float64)
+    return float((a - b).norm() / b.norm()), float((a - b).abs().max())
+
+
+def _block_quant_table(t, x, w, truth, bf16_out) -> None:
+    """Every variant of the W8A8 scheme against the truth (and the bf16 module, if run)."""
+    import time
+
+    import reference
+
+    print(f"\n[quant] W8A8 chain, T={t}: relative Frobenius against the float64 truth"
+          + ("; last column against the bf16 module" if bf16_out is not None else ""))
+    head = f"  {'variant':<42} {'o (delta rule)':>15} {'out':>10}"
+    print(head + (f" {'out vs bf16':>12}" if bf16_out is not None else ""))
+    for name, names, quant_x, quant_y in QUANT_VARIANTS:
+        started = time.time()
+        wq = reference.quantize_weights(w, names) if names else w
+        st = reference.block(x, wq, QWEN3_8_27B, CHUNK_TILE, quant_x=quant_x, quant_y=quant_y)
+        row = (f"  {name:<42} {_block_compare(st['o'], truth['o'])[0]:>15.3e} "
+               f"{_block_compare(st['out'], truth['out'])[0]:>10.3e}")
+        if bf16_out is not None:
+            row += f" {_block_compare(st['out'], bf16_out)[0]:>12.3e}"
+        print(row + f"   ({time.time() - started:.0f}s)")
+    y = truth["y"].reshape(t, -1)
+    by_channel = y.abs().amax(dim=0)
+    by_token = y.abs().amax(dim=1)
+    print(f"  y before out_proj: rms {float(y.pow(2).mean().sqrt()):.3g}; amax per channel "
+          f"median {float(by_channel.median()):.3g}, max {float(by_channel.max()):.3g}; "
+          f"amax per token median {float(by_token.median()):.3g} -- the per-token step is "
+          f"amax/{GDN_QUANT.scale_max:g}")
+
+
+def run_block_goldens(t: int = BLOCK_CHECK_SEQ, weights_path: str | None = None,
+                          dtypes: tuple = (), seed: int = 42,
+                      tol: float = BLOCK_CHECK_TOL, quant: bool = False) -> None:
+    """`reference.block` against `Qwen3_5GatedDeltaNet` at every hookable point."""
+    import importlib.util
+    import time
+
+    import torch
+
+    import reference
+    import weights as weights_mod
+
+    if importlib.util.find_spec("transformers") is None:
+        print("[gdn_block] SKIP: transformers is not installed; the block reference check "
+              "compares against Qwen3_5GatedDeltaNet and has nothing to run without it")
+        return
+    for name in ("fla", "causal_conv1d", "kernels"):
+        if importlib.util.find_spec(name) is not None:
+            print(f"[gdn_block] warn: `{name}` is installed, so the module may not run its "
+                  "pure-torch path and this compares against whatever it runs")
+
+    if weights_path:
+        w = weights_mod.load_weights(QWEN3_8_27B, weights_path)
+        print(f"[gdn_block] block reference, real layer from {weights_path}")
+    else:
+        # Under the module's own init every chunk's decay underflows, so a random set never
+        # carries state from one chunk to the next; a trained layer's `A_log` and `dt_bias`
+        # keep `g` in a range where about a third of the chunks do.
+        w = reference.make_block_weights(QWEN3_8_27B, seed)
+        print(f"[gdn_block] block reference, random weights from the module's init, seed {seed}")
+
+    x = reference.make_block_inputs(t, QWEN3_8_27B, seed)
+    started = time.time()
+    ours = reference.block(x, w, QWEN3_8_27B, CHUNK_TILE)
+    print(f"  float64 block at T={t}: {time.time() - started:.1f}s; "
+          f"g in [{float(ours['g'].min()):.3g}, {float(ours['g'].max()):.3g}], "
+          f"chunk g_sum min {float(ours['g_sum'].min()):.3g}, "
+          f"|out| max {float(ours['out'].abs().max()):.3g}")
+
+    passed = True
+    bf16_out = None
+    for dtype in (dtypes or (torch.float64,)):
+        started = time.time()
+        theirs = _block_module_forward(x, w, dtype)
+        if dtype == torch.bfloat16:
+            bf16_out = theirs["out"]
+        gated = dtype != torch.bfloat16
+        print(f"  module {str(dtype).removeprefix('torch.')}: {time.time() - started:.1f}s"
+              + (f"; gate rel-frob <= {tol:g} on o, y, out" if gated
+                 else "; the model's own dtype, reported not gated"))
+        print(f"    {'point':<6} {'module op':<12} {'rel frob':>10} {'max |diff|':>12}")
+        for key, op, layout in BLOCK_POINTS:
+            frob, max_diff = _block_compare(layout(ours, t), theirs[key])
+            verdict = ""
+            if gated and key in ("o", "y", "out"):
+                ok = frob <= tol
+                passed &= ok
+                verdict = "  ok" if ok else "  FAIL"
+            print(f"    {key:<6} {op:<12} {frob:>10.3e} {max_diff:>12.3e}{verdict}")
+    if quant:
+        _block_quant_table(t, x, w, ours, bf16_out)
+    _check(passed, "the block reference disagrees with the module; see the table above")
+    _report("gdn_block reference")
+
+
 if __name__ == "__main__":
     import argparse
     import os
+
+    import torch
 
     from golden import run
 
@@ -765,8 +967,30 @@ if __name__ == "__main__":
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0,
                         choices=range(5))
     parser.add_argument("--compile-only", action="store_true", default=False)
+    parser.add_argument("--check-seq-len", type=int, default=BLOCK_CHECK_SEQ,
+                        help="tokens the block reference check compares over")
+    parser.add_argument("--module-dtype", type=str, default="float64",
+                        help="comma-separated dtypes to run the module in for the reference "
+                             "check; float64 and float32 are gated, bfloat16 is reported")
+    parser.add_argument("--check-tol", type=float, default=BLOCK_CHECK_TOL,
+                        help="the block reference check's relative Frobenius gate")
+    parser.add_argument("--quant", action="store_true",
+                        help="also report the W8A8 chain's variants against the truth")
+    parser.add_argument("--golden-only", action="store_true",
+                        help="stop after the block reference check; it needs no device")
     args = parser.parse_args()
-    seq_tile = 2048 if args.packed else DEFAULT_TEST_SEQ_LEN
+
+    # The host goldens are CPU-only and gated behind `--golden-only`: the device CI
+    # runner's time belongs to the device, and the cases below score their own output
+    # against this operator's Torch golden anyway.
+    if args.golden_only:
+        run_block_goldens(
+            t=args.check_seq_len, weights_path=args.weights,
+            dtypes=tuple(getattr(torch, name.strip()) for name in args.module_dtype.split(",")),
+            tol=args.check_tol, quant=args.quant)
+        raise SystemExit(0)
+
+    seq_tile = PACKED_SEQ_TILE if args.packed else DEFAULT_TEST_SEQ_LEN
     cases = [args.seq_len] if args.seq_len is not None else (DEFAULT_CASES if args.packed else (DEFAULT_TEST_SEQ_LEN,))
     if any(t < seq_tile or t % seq_tile for t in cases):
         parser.error(f"--seq-len must be a positive multiple of {seq_tile}")

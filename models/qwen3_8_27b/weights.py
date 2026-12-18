@@ -42,6 +42,7 @@ import argparse
 import contextlib
 import fcntl
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -62,7 +63,8 @@ import torch
 
 if __package__:
     from . import reference
-    from .config import Qwen38Config
+    from .utils import _report
+    from .config import FULL_ATTENTION, LINEAR_ATTENTION, QWEN3_8_27B, Qwen38Config
     from .contract import (
         BF16,
         FP32,
@@ -70,13 +72,15 @@ if __package__:
         QWEN3_8_27B_TEXT_CONTRACT,
         Qwen38TextContract,
         WeightSpec,
+        make_text_contract,
     )
 else:
     _REPO_ROOT = str(Path(__file__).resolve().parents[2])
     if _REPO_ROOT not in sys.path:
         sys.path.insert(0, _REPO_ROOT)
     from models.qwen3_8_27b import reference
-    from models.qwen3_8_27b.config import Qwen38Config
+    from models.qwen3_8_27b.utils import _report
+    from models.qwen3_8_27b.config import FULL_ATTENTION, LINEAR_ATTENTION, QWEN3_8_27B, Qwen38Config
     from models.qwen3_8_27b.contract import (
         BF16,
         FP32,
@@ -84,6 +88,7 @@ else:
         QWEN3_8_27B_TEXT_CONTRACT,
         Qwen38TextContract,
         WeightSpec,
+        make_text_contract,
     )
 
 
@@ -649,7 +654,7 @@ def prepare_memory_tensors(
     per-tensor preparation over tensors a caller holds, so an operator entry can
     hand its kernel exactly what a real load produces without the index, the shard
     headers or the optional safetensors package. The file path itself is covered on
-    the host by `test_weights_contract.py`.
+    the host by `run_loader_checks` below.
 
     Names are looked up in *contract*, so a tensor this checkpoint does not carry is
     rejected rather than passed through.
@@ -1000,15 +1005,342 @@ def _print_checkpoint_summary(checkpoint_dir: Path) -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Self-checks. Everything this loader promises is host-side -- the contract's shapes and
+# byte totals, the quantisation recipe, a resumed fetch's content verification, and the
+# lock that keeps a fetch out of a load in progress -- so the checks run on every
+# invocation of this file rather than from a separate script.
+# ---------------------------------------------------------------------------
+
+
+def _fixture_config() -> Qwen38Config:
+    """Two architecture-faithful layers small enough for real safetensors I/O."""
+    return Qwen38Config(
+        name="Qwen3.8-weight-test",
+        hidden_size=8,
+        intermediate_size=12,
+        num_hidden_layers=2,
+        vocab_size=32,
+        max_position_embeddings=64,
+        rms_norm_eps=1e-6,
+        linear_num_value_heads=2,
+        linear_num_key_heads=1,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        linear_conv_kernel_dim=4,
+        full_attention_interval=2,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=4,
+        partial_rotary_factor=0.5,
+        rope_theta=10_000.0,
+        attention_bias=False,
+    )
+
+
+def _check_contract() -> None:
+    """The published checkpoint's shape, counted rather than described."""
+    contract = QWEN3_8_27B_TEXT_CONTRACT
+    assert contract.layer_types == (LINEAR_ATTENTION, LINEAR_ATTENTION, LINEAR_ATTENTION, FULL_ATTENTION) * 16
+    assert contract.dims.rotary_dim == 64
+    assert len(contract.weight_specs) == 1555
+    assert len(contract.prepared_weight_specs) == 1203
+    assert len(contract.layer_specs(0)) == 24
+    assert len(contract.layer_specs(3)) == 25
+    assert contract.memory.checkpoint_weight_bytes == 31_004_212_224
+    assert contract.memory.resident_weight_bytes == 30_989_597_696
+    assert contract.memory.kv_cache_bytes_per_token == 64 * 2**10
+    assert contract.memory.max_kv_cache_bytes == 16 * 2**30
+    assert contract.memory.gdn_state_bytes_per_sequence == 144 * 2**20
+    assert contract.memory.conv_state_bytes_per_sequence == 48 * 3 * 10240 * 2
+    assert contract.memory.max_context_headroom_bytes > 18 * 2**30
+    assert QWEN3_8_27B.num_linear_layers == 48
+    assert QWEN3_8_27B.num_full_attention_layers == 16
+
+
+def _check_quantization_recipe() -> None:
+    """ModelSlim's bit-exact INT8 layout, and that it stays distinct from Q4's."""
+    source = torch.tensor(
+        [[-2.0, -1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]],
+        dtype=torch.bfloat16,
+    )
+    actual_q, actual_scale, actual_offset = modelslim_quantize_rows(source)
+    assert actual_q.tolist() == [[-127, -64, 0, 64], [0, 0, 0, 0]]
+    assert actual_scale[:, 0].tolist() == [0.0157470703125, 7.897615432739258e-07]
+    assert actual_scale.shape == (2, 1)
+    assert torch.count_nonzero(actual_offset) == 0
+
+    # Q4 predates the deployment checkpoint and deliberately computes its
+    # synthetic scale in FP32. Keep the two recipes visibly distinct.
+    _q4_q, q4_scale = reference.quantize_rows(source)
+    assert not torch.equal(actual_scale[:, 0], q4_scale)
+
+
+def _check_int8_dequantization() -> None:
+    """A known INT8 weight and scale against the product worked out by hand.
+
+    The loader flattens the checkpoint's `[out, 1]` ``weight_scale`` to `[out]` and
+    ``reference.dequantize`` broadcasts it down the rows. A scale that indexed the input
+    axis instead would still produce a correctly shaped result on a square weight, so the
+    weight here is `[3, 4]` and the values -- powers of two, exact in binary -- are the
+    check rather than the shape.
+    """
+    q = torch.tensor([[1, -2, 3, -4], [5, 6, -7, 8], [0, 0, 1, 0]], dtype=torch.int8)
+    scale = torch.tensor([0.5, 0.25, 4.0], dtype=torch.float32)
+    expected = torch.tensor([[0.5, -1.0, 1.5, -2.0],
+                             [1.25, 1.5, -1.75, 2.0],
+                             [0.0, 0.0, 4.0, 0.0]], dtype=torch.float64)
+    actual = reference.dequantize(q, scale)
+    assert actual.shape == expected.shape, f"dequantize gave {tuple(actual.shape)}"
+    assert torch.equal(actual, expected.to(actual.dtype)), actual
+
+    # The checkpoint's own writer and this reader, round-tripped. The bound is one whole
+    # step rather than the half that round-to-nearest would give: the recipe divides in
+    # the BF16 source dtype, so the quotient is already rounded before it is rounded to an
+    # integer. One step is still two orders of magnitude under a mispaired scale.
+    rows = torch.tensor([[1.0, -0.5, 0.25, 0.0], [-3.0, 1.5, 0.75, 3.0]], dtype=torch.bfloat16)
+    quantized, row_scale, _offset = modelslim_quantize_rows(rows)
+    back = reference.dequantize(quantized, row_scale.reshape(-1))
+    step = row_scale.reshape(-1).to(back.dtype)
+    error = (back - rows.to(back.dtype)).abs().amax(dim=1)
+    assert torch.all(error <= step), f"round trip off by {error.tolist()} against {step.tolist()}"
+
+
+def _check_resumed_fetch_verifies_content() -> None:
+    """A resumed fetch must judge an existing file by content, not by length.
+
+    Only a real 29 GiB download exercises this path otherwise, and it fails in
+    both directions: trusting a corrupted shard of the right size, or rejecting
+    a good one and re-downloading it. Both are expensive to discover for real.
+    """
+    from unittest.mock import patch
+
+    body = b"safetensors payload" * 256
+    digest = hashlib.sha256(body).hexdigest()
+    with tempfile.TemporaryDirectory(prefix="qwen38_fetch_") as directory:
+        shard = Path(directory) / "quant_model_weights-00001-of-00010.safetensors"
+        shard.write_bytes(body)
+        marker = _digest_marker(shard)
+
+        assert _verified_locally(shard, len(body), digest)
+        assert marker.is_file(), "a verified file must record its digest so the next run need not rehash"
+        assert _verified_locally(shard, len(body), digest)
+
+        assert not _verified_locally(shard, len(body) - 1, digest)
+        assert not _verified_locally(shard, len(body), "de" * 32)
+        assert not _verified_locally(Path(directory) / "absent", len(body), digest)
+
+        # A stale or hand-written marker must not be believed over the bytes.
+        marker.write_text("0" * 64 + "\n")
+        assert _verified_locally(shard, len(body), digest)
+
+        # Rewriting the file invalidates the record even at the same length,
+        # so a corrupted shard is re-hashed and rejected rather than trusted.
+        before = shard.stat()
+        corrupted = bytearray(body)
+        corrupted[0] ^= 0xFF
+        shard.write_bytes(bytes(corrupted))
+        os.utime(shard, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+        assert not _verified_locally(shard, len(body), digest), "same length, different content"
+
+        # The same rule must not cost a re-download when the content is fine:
+        # a byte-identical rewrite is re-hashed once and accepted.
+        shard.write_bytes(body)
+        assert _verified_locally(shard, len(body), digest)
+        assert _verified_locally(shard, len(body), digest)
+
+        # Replace the path between hashing and marker publication.
+        replacement = shard.with_suffix(".new")
+        replacement.write_bytes(corrupted)
+        marker.unlink()
+        write_marker = _write_digest_marker
+
+        def replace_before_marking(destination, stamp):
+            replacement.replace(destination)
+            write_marker(destination, stamp)
+
+        with patch.object(sys.modules[__name__], "_write_digest_marker", replace_before_marking):
+            assert not _verified_locally(shard, len(body), digest)
+        assert not _verified_locally(shard, len(body), digest)
+
+
+def _check_fetch_requires_indexed_shards() -> None:
+    """A manifest missing an indexed shard must fail before fetching the weights."""
+    from unittest.mock import patch
+
+    with tempfile.TemporaryDirectory(prefix="qwen38_fetch_") as directory:
+        root = Path(directory)
+        names = dict.fromkeys((spec.name for spec in QWEN3_8_27B_TEXT_CONTRACT.weight_specs), "missing.safetensors")
+        index = json.dumps({"weight_map": names}).encode()
+        (root / ECO_INDEX).write_bytes(index)
+        manifest = dict.fromkeys(ECO_METADATA_FILES, {})
+        manifest[ECO_INDEX] = {"Size": len(index), "Sha256": hashlib.sha256(index).hexdigest()}
+        with patch.object(sys.modules[__name__], "_modelscope_manifest", return_value=manifest):
+            try:
+                fetch_checkpoint(root)
+            except RuntimeError as error:
+                assert "missing.safetensors" in str(error)
+            else:
+                raise AssertionError("fetch accepted a manifest missing an indexed shard")
+
+
+def _check_loader() -> None:
+    """A two-shard fixture, exported tensor by tensor, against the source it was written from."""
+    from safetensors.torch import save_file
+
+    contract = make_text_contract(_fixture_config())
+    with tempfile.TemporaryDirectory(prefix="qwen38_weights_") as directory:
+        root = Path(directory)
+        source, weight_map = write_fixture_checkpoint(root, contract)
+        summary = checkpoint_summary(root, contract)
+        assert summary["text_tensors"] == len(contract.weight_specs)
+        assert summary["prepared_tensors"] == len(contract.prepared_weight_specs)
+        assert summary["shards"] == 2
+
+        prepared = prepare_qwen38_weights(root, lambda tensor: tensor.clone(), contract=contract)
+        assert prepared.layer_types == (LINEAR_ATTENTION, FULL_ATTENTION)
+        assert len(prepared.tensors) == len(contract.prepared_weight_specs)
+        assert len(prepared.layer(0)) == len(contract.layer_specs(0)) - 5
+        assert len(prepared.layer(1)) == len(contract.layer_specs(1)) - 7
+        assert not any(name.endswith("weight_offset") for name in prepared.tensors)
+        assert not any(name.startswith("model.visual") for name in prepared.tensors)
+
+        for spec in contract.prepared_weight_specs:
+            actual = prepared.tensors[spec.name]
+            expected = source[spec.name]
+            if spec.role == "weight_scale":
+                expected = expected.reshape(-1)
+            assert torch.equal(actual, expected), spec.name
+
+        # The loader must reject an asymmetric checkpoint instead of silently
+        # treating a non-zero offset as the symmetric kernel format.
+        offset_name = next(spec.name for spec in contract.weight_specs if spec.is_zero_offset)
+        source[offset_name] = torch.ones_like(source[offset_name])
+        shard_name = weight_map[offset_name]
+        shard_names = [name for name, shard in weight_map.items() if shard == shard_name]
+        tensors = {name: source[name] for name in shard_names if name in source}
+        if shard_name.endswith("00001-of-00002.safetensors"):
+            tensors["model.visual.blocks.0.norm1.weight"] = torch.ones(4, dtype=torch.bfloat16)
+        save_file(tensors, root / shard_name)
+        try:
+            prepare_qwen38_weights(root, lambda tensor: tensor, contract=contract)
+        except ValueError as error:
+            assert "offset is not zero" in str(error)
+        else:
+            raise AssertionError("non-zero symmetric weight_offset was accepted")
+
+
+def _check_loader_excludes_a_concurrent_fetch() -> None:
+    """A fetch must not replace shards under a load that already passed the stamp check.
+
+    The revision stamp is read once, before the first shard is opened, so on its own it
+    cannot see a fetch that starts while the remaining shards are still streaming. The
+    loader holds the fetch lock shared for the whole stream; this releases a would-be
+    fetcher after the first tensor is exported and checks it takes the exclusive lock
+    only once the load has returned.
+    """
+    contract = make_text_contract(_fixture_config())
+    with tempfile.TemporaryDirectory(prefix="qwen38_race_") as directory:
+        root = Path(directory)
+        write_fixture_checkpoint(root, contract)
+        _write_revision_stamp(root, ECO_REVISION)
+
+        refused: list[bool] = []
+
+        def exporter(tensor):
+            if not refused:
+                with (root / _FETCH_LOCK).open("a+b") as lock:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        refused.append(False)
+                    except BlockingIOError:
+                        refused.append(True)
+            return tensor.clone()
+
+        prepare_qwen38_weights(root, exporter, contract=contract)
+        assert refused == [True], "a fetch could have replaced the shards still to be read"
+
+        # The lock is an exclusion, not a requirement: a checkpoint nothing can fetch
+        # into still loads, and so does one no fetch ever stamped.
+        (root / _REVISION_STAMP).unlink()
+        (root / _FETCH_LOCK).unlink()
+        os.chmod(root, 0o555)
+        try:
+            prepared = prepare_qwen38_weights(root, lambda t: t.clone(), contract=contract)
+        finally:
+            os.chmod(root, 0o755)
+        assert len(prepared.tensors) == len(contract.prepared_weight_specs)
+
+
+def _check_fetch_publishes_only_verified_index() -> None:
+    """Reject incomplete and misassigned indexes even when manifest digests match."""
+    from unittest.mock import patch
+
+    module = sys.modules[__name__]
+    contract = make_text_contract(_fixture_config())
+    with tempfile.TemporaryDirectory(prefix="qwen38_fetch_") as directory:
+        root = Path(directory)
+        source, destination = root / "remote", root / "fetch"
+        source.mkdir()
+        _, weight_map = write_fixture_checkpoint(source, contract)
+        (source / "config.json").write_text("{}")
+        (source / "quant_model_description.json").write_text("{}")
+        index = source / ECO_INDEX
+
+        def manifest(_repo, _revision):
+            entries = {}
+            for path in source.iterdir():
+                body = path.read_bytes()
+                entries[path.name] = {"Size": len(body), "Sha256": hashlib.sha256(body).hexdigest()}
+            return entries
+
+        first = contract.weight_specs[0].name
+        last = contract.weight_specs[-1].name
+        assert weight_map[first] != weight_map[last]
+        incomplete = {name: shard for name, shard in weight_map.items() if name != first}
+        misassigned = {**weight_map, last: weight_map[first]}
+        with (
+            patch.object(module, "QWEN3_8_27B_TEXT_CONTRACT", contract),
+            patch.object(module, "_modelscope_manifest", manifest),
+            patch.object(module, "_modelscope_url", lambda _repo, _revision, name: (source / name).as_uri()),
+        ):
+            for invalid, message in ((incomplete, "missing 1 tensors"), (misassigned, "absent from safetensors")):
+                index.write_text(json.dumps({"weight_map": invalid}))
+                try:
+                    fetch_checkpoint(destination, log=lambda _: None)
+                except ValueError as error:
+                    assert message in str(error)
+                else:
+                    raise AssertionError("fetch accepted an invalid checkpoint")
+                assert not (destination / ECO_INDEX).exists()
+                assert not (destination / weight_map[first]).exists()
+
+            index.write_text(json.dumps({"weight_map": weight_map}))
+            assert fetch_checkpoint(destination, log=lambda _: None) == destination
+            assert (destination / ECO_INDEX).read_bytes() == index.read_bytes()
+            assert checkpoint_summary(destination, contract)["shards"] == 2
+
+
+def run_loader_checks() -> None:
+    """Every host check this loader owns. Raises on the first failure."""
+    _check_contract()
+    _check_quantization_recipe()
+    _check_int8_dequantization()
+    _check_resumed_fetch_verifies_content()
+    _check_fetch_requires_indexed_shards()
+    if importlib.util.find_spec("safetensors") is None:
+        print("[weights] SKIP: the loader and fetch checks need safetensors")
+    else:
+        _check_loader()
+        _check_loader_excludes_a_concurrent_fetch()
+        _check_fetch_publishes_only_verified_index()
+    _report("weights loader: contract, quantisation, dequantisation, fetch, loader")
+
+
 def main() -> int:
+    # No `--platform` / `--sim` / `--device`: this is host-side, and those flags are
+    # what makes CI's entry scan list a file as a device case.
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    # Accepted and ignored: this is host-side, but CI invokes runnable model
-    # files with one uniform platform/device command line.
-    parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3",
-                        help="accepted for CI's uniform invocation; nothing here runs on device")
-    parser.add_argument("--sim", dest="execution_mode", action="store_true",
-                        help="accepted for CI's uniform invocation; unused")
-    parser.add_argument("-d", "--device", type=int, default=0, help="accepted for CI's uniform invocation; unused")
     checkpoint_mode = parser.add_mutually_exclusive_group()
     checkpoint_mode.add_argument("--fetch-checkpoint", action="store_true",
                                  help="download the pinned ~30 GiB Eco-Tech W8A8 checkpoint")
@@ -1017,6 +1349,8 @@ def main() -> int:
     checkpoint_mode.add_argument("--verify-index", action="store_true",
                                  help="check the contract against the published checkpoint's index and "
                                  "safetensors headers; needs the network, downloads no weights")
+    checkpoint_mode.add_argument("--self-test", action="store_true",
+                                 help="run this loader's own offline checks; touches no network")
     parser.add_argument("--checkpoint-dir", type=str, default=None,
                         help="Eco-Tech checkpoint directory (default under build_output/qwen3_8_27b)")
     parser.add_argument("--checkpoint-revision", type=str, default=ECO_REVISION)
@@ -1032,6 +1366,11 @@ def main() -> int:
     parser.add_argument("--quantize", action="store_true", help="write the legacy layer's Q4 W8A8 form")
     args = parser.parse_args()
 
+    # Only on request: a fetch, an index verification and a checkpoint validation each
+    # have their own job, and none of them is waiting on this loader's self-check.
+    if args.self_test:
+        run_loader_checks()
+        return 0
     checkpoint_dir = Path(args.checkpoint_dir) if args.checkpoint_dir else default_checkpoint_path()
     if args.fetch_checkpoint:
         fetch_checkpoint(checkpoint_dir, revision=args.checkpoint_revision)

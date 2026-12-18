@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4.1-Flash model, deployment, parallel, and shared shape configuration."""
 
+import os
 import sys
 from dataclasses import dataclass
 from typing import Literal, Optional, Tuple
@@ -238,9 +239,10 @@ FLASH = DeepSeekV41Config(
 )
 
 
-DECODE_BATCH = 12
-DSPARK_SPEC_TOKENS = 5
-DECODE_SEQ = DSPARK_SPEC_TOKENS + 1
+DECODE_BATCH = 16
+MAX_DECODE_BATCH = 256
+DECODE_SEQ = 4
+DSPARK_SPEC_TOKENS = DECODE_SEQ - 1
 BLOCK_SIZE = 128
 C2A_STORAGE_ROWS = 64
 C1A_STORAGE_ROWS = 128
@@ -261,8 +263,9 @@ PREFILL_MAX_TOKENS = 8192
 WINDOW_CACHE_GROUP = 32
 COMPRESSED_CACHE_GROUP = 16
 INDEX_CACHE_GROUP = 32
-WINDOW_CACHE_BYTES = FLASH.head_dim + 2 * (FLASH.head_dim // WINDOW_CACHE_GROUP)
-COMPRESSED_CACHE_BYTES = FLASH.head_dim // 2 + 2 * (FLASH.head_dim // COMPRESSED_CACHE_GROUP)
+# Shared prefill/decode cache: E4M3 + UE8M0 and E2M1 + E4M3 respectively.
+WINDOW_CACHE_BYTES = FLASH.head_dim + FLASH.head_dim // WINDOW_CACHE_GROUP
+COMPRESSED_CACHE_BYTES = FLASH.head_dim // 2 + FLASH.head_dim // COMPRESSED_CACHE_GROUP
 
 
 # Shared symbolic dimensions
@@ -274,6 +277,9 @@ B_DYN = pl.dynamic("B_DYN")
 STATE_BLOCKS_DYN = pl.dynamic("STATE_BLOCKS_DYN")
 Q_START_DYN = pl.dynamic("Q_START_DYN")
 TABLE_DYN = pl.dynamic("TABLE_DYN")
+HIST_DYN = pl.dynamic("prefill_history_capacity")
+MAIN_DYN = pl.dynamic("prefill_main_capacity")
+MAP_DYN = pl.dynamic("prefill_physical_row_capacity")
 ORI_BLOCKS_DYN = pl.dynamic("ORI_BLOCKS_DYN")
 CMP_BLOCKS_DYN = pl.dynamic("CMP_BLOCKS_DYN")
 INDEX_BLOCKS_DYN = pl.dynamic("INDEX_BLOCKS_DYN")
@@ -324,3 +330,33 @@ MOE_TOKENS = (DECODE_MAX_TOKENS + 15) // 16 * 16
 MOE_RECV_MAX = EP_SIZE * MOE_TOKENS
 # Input gather publishes each rank's complete padded physical slab.
 DECODE_INPUT_MAX_TOKENS = max(DECODE_MAX_TOKENS, MOE_TOKENS)
+
+
+def _apply_runtime_decode_batch() -> None:
+    """Allow CLI/env override of per-rank DECODE_BATCH without altering AST defaults."""
+    requested = None
+    for index, argument in enumerate(sys.argv):
+        if argument == "--decode-batch":
+            if index + 1 == len(sys.argv):
+                raise ValueError("--decode-batch requires an integer")
+            requested = int(sys.argv[index + 1])
+        elif argument.startswith("--decode-batch="):
+            requested = int(argument.split("=", 1)[1])
+    if requested is None:
+        env_batch = os.environ.get("PYPTO_V41_DECODE_BATCH")
+        if env_batch not in (None, ""):
+            requested = int(env_batch)
+    if requested is None or requested == DECODE_BATCH:
+        return
+    if not 1 <= requested <= 64 and requested not in (128, MAX_DECODE_BATCH):
+        raise ValueError(f"--decode-batch must be in [1, 64] or one of 128, {MAX_DECODE_BATCH}, got {requested}")
+    max_tokens = requested * DECODE_SEQ
+    moe_tokens = (max_tokens + 15) // 16 * 16
+    globals()["DECODE_BATCH"] = requested
+    globals()["DECODE_MAX_TOKENS"] = max_tokens
+    globals()["MOE_TOKENS"] = moe_tokens
+    globals()["MOE_RECV_MAX"] = EP_SIZE * moe_tokens
+    globals()["DECODE_INPUT_MAX_TOKENS"] = max(max_tokens, moe_tokens)
+
+
+_apply_runtime_decode_batch()

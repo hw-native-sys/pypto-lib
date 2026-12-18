@@ -240,7 +240,7 @@ def rmsnorm_quant_test(
     output_int8.bind_dynamic(0, T_DYN)
     output_scale.bind_dynamic(0, T_DYN)
     rmsnorm_quant(x, weight, output, output_int8, output_scale, num_tokens)
-    return output
+    return output, output_int8, output_scale
 
 
 @pl.jit
@@ -256,7 +256,7 @@ def add_rmsnorm_test(
     output.bind_dynamic(0, T_DYN)
     updated_residual.bind_dynamic(0, T_DYN)
     add_rmsnorm(x, residual, weight, output, updated_residual)
-    return output
+    return output, updated_residual
 
 
 def rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float = FLASH.rms_norm_eps) -> torch.Tensor:

@@ -214,10 +214,10 @@ def echo_prefetch_kv(
             causal_specialize_echo_prefetch_paged_kv_prefetched = pl.create_tensor([ECHO_QUERY_TILE * ECHO_TOPK, ECHO_HEAD_DIM], dtype=pl.BF16)
             causal_specialize_echo_prefetch_paged_kv_logical_map = pl.create_tensor([ECHO_QUERY_TILE, ECHO_MAX_CANDIDATES], dtype=pl.INT32)
             causal_specialize_echo_prefetch_paged_kv_counts = pl.create_tensor([ECHO_QUERY_TILE, 16], dtype=pl.INT32)
-            _causal_reader_echo_prefetch_paged_kv(request_ids, query_base, causal_specialize_echo_prefetch_paged_kv_counts, indices, cmp_table, blocks, cache, causal_specialize_echo_prefetch_paged_kv_prefetched, causal_specialize_echo_prefetch_paged_kv_logical_map)
+            _causal_reader_echo_prefetch_paged_kv(request_ids, query_base, indices, cmp_table, blocks, cache, causal_specialize_echo_prefetch_paged_kv_prefetched, causal_specialize_echo_prefetch_paged_kv_logical_map, causal_specialize_echo_prefetch_paged_kv_counts)
         (prefetched, logical_map, counts), ready_causal = pl.spmd_submit(
             self._causal_reader_echo_prefetch_paged_kv,  # noqa: F821 - materialized by @pl.jit
-            request_ids, query_base, counts, indices, cmp_table, blocks, pl.no_dep(cache), prefetched, logical_map,
+            request_ids, query_base, indices, cmp_table, blocks, pl.no_dep(cache), prefetched, logical_map, counts,
             core_num=query_rows, deps=[plan_ready],
         )
         causal_ready_choices[0] = ready_causal
@@ -456,13 +456,13 @@ def _causal_echo_prefetch_paged_kv_body(
 def _causal_reader_echo_prefetch_paged_kv(
     request_ids: pl.Tensor,
     query_base: pl.Scalar[pl.INDEX],
-    counts: pl.InOut[pl.Tensor[[ECHO_QUERY_TILE, 16], pl.INT32]],
     indices: pl.Tensor,
     cmp_table: pl.Tensor,
     blocks: pl.Scalar[pl.INDEX],
     cache: pl.Tensor,
     prefetched: pl.InOut[pl.Tensor[[ECHO_QUERY_TILE * ECHO_TOPK, ECHO_HEAD_DIM], pl.BF16]],
     logical_map: pl.InOut[pl.Tensor[[ECHO_QUERY_TILE, ECHO_MAX_CANDIDATES], pl.INT32]],
+    counts: pl.InOut[pl.Tensor[[ECHO_QUERY_TILE, 16], pl.INT32]],
 ):
     """Read persistent caches with explicit NoDep directions."""
     _causal_echo_prefetch_paged_kv_body(request_ids, query_base, counts, indices, cmp_table, blocks, cache, prefetched, logical_map)

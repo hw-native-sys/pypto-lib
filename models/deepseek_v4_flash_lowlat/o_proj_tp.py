@@ -444,10 +444,10 @@ def o_proj_tp_test(
     wo_b_scale: pl.Tensor[[D], pl.FP32],
     l2_evict: pl.Tensor[[EVICT_BLOCKS, EVICT_PER_BLOCK], pl.INT8],
     l2_evict_sink: pl.Tensor[[EVICT_BLOCKS, EVICT_CHUNK], pl.INT8],
-    attn_out: pl.Out[pl.Tensor[[T, D], pl.BF16]],
     reduce_window: pld.DistributedTensor[[REDUCE_WINDOW_ROWS, D], pl.FP32],
     reduce_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     sync_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    attn_out: pl.Out[pl.Tensor[[T, D], pl.BF16]],
     my_rank: pl.Scalar[pl.INT32],
     oproj_epoch: pl.Scalar[pl.INT32],
 ):
@@ -471,7 +471,7 @@ def l3_o_proj_tp(
         reduce_window = pld.window(reduce_window_buf, [REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
         reduce_signal = pld.window(reduce_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
         sync_signal = pld.window(sync_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-        o_proj_tp_test(o_packed[r], wo_a_shard[r], wo_b_shard[r], wo_b_scale[r], l2_evict[r], l2_evict_sink[r], attn_out[r], reduce_window, reduce_signal, sync_signal, r, FIRST_EPOCH, device=r)
+        o_proj_tp_test(o_packed[r], wo_a_shard[r], wo_b_shard[r], wo_b_scale[r], l2_evict[r], l2_evict_sink[r], reduce_window, reduce_signal, sync_signal, attn_out[r], r, FIRST_EPOCH, device=r)
 
 
 @pl.jit
@@ -483,11 +483,11 @@ def o_proj_tp_reuse_test(
     wo_b_scale: pl.Tensor[[D], pl.FP32],
     l2_evict: pl.Tensor[[EVICT_BLOCKS, EVICT_PER_BLOCK], pl.INT8],
     l2_evict_sink: pl.Tensor[[EVICT_BLOCKS, EVICT_CHUNK], pl.INT8],
-    attn_out: pl.Out[pl.Tensor[[T, D], pl.BF16]],
-    attn_out_epoch2: pl.Out[pl.Tensor[[T, D], pl.BF16]],
     reduce_window: pld.DistributedTensor[[REDUCE_WINDOW_ROWS, D], pl.FP32],
     reduce_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     sync_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    attn_out: pl.Out[pl.Tensor[[T, D], pl.BF16]],
+    attn_out_epoch2: pl.Out[pl.Tensor[[T, D], pl.BF16]],
     my_rank: pl.Scalar[pl.INT32],
 ):
     evict_tid = _evict_l2(l2_evict, l2_evict_sink)
@@ -520,7 +520,7 @@ def o_proj_tp_reuse_test(
         FIRST_EPOCH + 1,
     )
     clear_oproj_signals(attn_out_epoch2, reduce_signal, sync_signal)
-    return attn_out_epoch2
+    return attn_out, attn_out_epoch2
 
 
 @pl.jit.host
@@ -542,7 +542,7 @@ def l3_o_proj_tp_reuse(
         reduce_window = pld.window(reduce_window_buf, [REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
         reduce_signal = pld.window(reduce_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
         sync_signal = pld.window(sync_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-        o_proj_tp_reuse_test(o_packed[r], o_packed_epoch2[r], wo_a_shard[r], wo_b_shard[r], wo_b_scale[r], l2_evict[r], l2_evict_sink[r], attn_out[r], attn_out_epoch2[r], reduce_window, reduce_signal, sync_signal, r, device=r)
+        o_proj_tp_reuse_test(o_packed[r], o_packed_epoch2[r], wo_a_shard[r], wo_b_shard[r], wo_b_scale[r], l2_evict[r], l2_evict_sink[r], reduce_window, reduce_signal, sync_signal, attn_out[r], attn_out_epoch2[r], r, device=r)
 
 
 # === Golden =================================================================

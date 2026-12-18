@@ -426,7 +426,7 @@ def mhc_mixes_test(
     post_mix.bind_dynamic(0, T_DYN)
     residual_mix.bind_dynamic(0, T_DYN)
     mhc_mixes(x_hc, function, scale, base, pre_mix, post_mix, residual_mix)
-    return residual_mix
+    return pre_mix, post_mix, residual_mix
 
 
 @pl.jit
@@ -448,7 +448,7 @@ def mhc_pre_full_test(
     output.bind_dynamic(0, T_DYN)
     mhc_mixes(x_hc, function, scale, base, pre_mix, post_mix, residual_mix)
     mhc_pre(x_hc, pre_mix, output)
-    return output
+    return pre_mix, post_mix, residual_mix, output
 
 
 @pl.jit.inline

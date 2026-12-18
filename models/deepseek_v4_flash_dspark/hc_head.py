@@ -44,7 +44,7 @@ HC_VPAD = 8
 T_TILE = 16
 LINEAR_T_TILE = 16
 RMS_T_TILE = 64
-RMS_K_TILE = 256
+RMS_K_TILE = 128
 LINEAR_K_TILE = 256
 D_TILE = 256
 # The vector array is 48 cores wide. RMS_T_TILE and D_SPMD are sized so the rms

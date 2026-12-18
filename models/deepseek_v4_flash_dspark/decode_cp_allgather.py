@@ -93,9 +93,9 @@ if DECODE_GROUP_CAP % TP_SIZE != 0:
 
 @pl.jit.incore
 def cp_hca_projection_allgather_readback(
-    group_out: pl.Out[pl.Tensor[[KV_T_DYN, 2560], pl.BF16]],
     gather_window: pld.DistributedTensor[[DECODE_GROUP_CAP, D], pl.BF16],
     gather_signal: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    group_out: pl.Out[pl.Tensor[[KV_T_DYN, 2560], pl.BF16]],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     group_rows: pl.Scalar[pl.INDEX],
@@ -186,11 +186,14 @@ def decode_cp_hca_projection_allgather_step(
     if False:
         readback_specialize = pl.create_tensor([group_rows, 2560], dtype=pl.BF16)
         cp_hca_projection_allgather_readback(
-            readback_specialize, gather_window, gather_signal, group_base, tp_rank, group_rows, full_rows,
+            gather_window, gather_signal,
+            readback_specialize,
+            group_base, tp_rank, group_rows, full_rows,
         )
     group_out, _readback_tid = pl.spmd_submit(
         self.cp_hca_projection_allgather_readback,  # noqa: F821 - materialized by @pl.jit
-        group_out, pl.no_dep(gather_window), pl.no_dep(gather_signal),
+        pl.no_dep(gather_window), pl.no_dep(gather_signal),
+        group_out,
         group_base, tp_rank, group_rows, full_rows,
         core_num=READBACK_WORKERS, deps=[_payload_wait_tid],
     )
@@ -658,12 +661,12 @@ FIXTURE_WIDTH, FIXTURE_ALLGATHER_STEP = _PAYLOAD_FIXTURES[FIXTURE_KIND]
 @pl.jit
 def decode_cp_allgather_fixture(
     payload_local: pl.Tensor[[Q_T_DYN, FIXTURE_WIDTH], pl.BF16],
-    group_out: pl.Out[pl.Tensor[[KV_T_DYN, FIXTURE_WIDTH], pl.BF16]],
     gather_window: pl.InOut[pld.DistributedTensor[[DECODE_GROUP_CAP, D], pl.BF16]],
     gather_signal: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
+    group_out: pl.Out[pl.Tensor[[KV_T_DYN, FIXTURE_WIDTH], pl.BF16]],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Run one rank of the decode payload all-gather."""
     payload_local.bind_dynamic(0, Q_T_DYN)
     group_out.bind_dynamic(0, KV_T_DYN)
@@ -674,7 +677,6 @@ def decode_cp_allgather_fixture(
         group_base, tp_rank,
         input_ready_dep,
     )
-    return group_out, gather_signal
 
 
 @pl.jit.host
@@ -693,8 +695,9 @@ def l3_decode_cp_allgather_fixture(
             gather_window = pld.window(gather_window_buf, [DECODE_GROUP_CAP, D], dtype=pl.BF16)
             gather_signal = pld.window(gather_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
             decode_cp_allgather_fixture(
-                payload_local[round_id, rank], group_out[round_id, rank],
+                payload_local[round_id, rank],
                 gather_window, gather_signal,
+                group_out[round_id, rank],
                 0, rank,
                 device=rank,
             )

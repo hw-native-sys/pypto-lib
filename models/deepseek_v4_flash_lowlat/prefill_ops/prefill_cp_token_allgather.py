@@ -157,7 +157,18 @@ def _prefill_cp_token_allgather_step(
 
 
 prefill_cp_token_allgather_step = pl.jit.inline(_prefill_cp_token_allgather_step)
-prefill_cp_token_allgather_fixture = pl.jit(_prefill_cp_token_allgather_step)
+
+
+@pl.jit
+def prefill_cp_token_allgather_fixture(
+    hidden_local: pl.Tensor[[CP_Q_T_DYN, D], pl.BF16],
+    gather_window: pl.InOut[pld.DistributedTensor[[PREFILL_GROUP_CAP, D], pl.BF16]],
+    gather_signal: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
+    group_out: pl.Out[pl.Tensor[[CP_KV_T_DYN, D], pl.BF16]],
+    group_base: pl.Scalar[pl.INT32],
+    tp_rank: pl.Scalar[pl.INT32],
+) -> None:
+    prefill_cp_token_allgather_step(hidden_local, group_out, gather_window, gather_signal, group_base, tp_rank)
 
 
 @pl.jit.host
@@ -176,8 +187,8 @@ def l3_prefill_cp_token_allgather_fixture(
             gather_window = pld.window(gather_window_buf, [PREFILL_GROUP_CAP, D], dtype=pl.BF16)
             gather_signal = pld.window(gather_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
             prefill_cp_token_allgather_fixture(
-                hidden_local[round_id, rank], group_out[round_id, rank],
-                gather_window, gather_signal,
+                hidden_local[round_id, rank], gather_window,
+                gather_signal, group_out[round_id, rank],
                 0, rank,
                 device=rank,
             )

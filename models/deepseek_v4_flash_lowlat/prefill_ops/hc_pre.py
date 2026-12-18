@@ -406,7 +406,7 @@ def _hc_pre(
                 x_mixed_tail_store[0:T_TILE, d0:d0 + D_TILE] = y_bf16
                 y_out = pl.load(x_mixed_tail_store, [0, d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE], target_memory=pl.MemorySpace.Vec)
                 pl.store(y_out, [t0, d0], x_mixed)
-    return x_mixed
+    return x_mixed, post, comb
 
 
 hc_pre = pl.jit.inline(_hc_pre)

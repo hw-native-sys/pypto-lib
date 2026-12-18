@@ -158,14 +158,17 @@ request and head buffers have distinct tensor contracts. Composed KDA and
 sparse-attention operators derive query, request and state-pool extents from
 their input tensor dimensions; active-token counts remain runtime values.
 This requires PyPTO commit
-[`ff2e0a4`](https://github.com/hw-native-sys/pypto/commit/ff2e0a4ec3015c7bead91ca123ead3282f09f81e)
-or a later revision containing the dependent-shape parameter cloning fix from
-[PyPTO #3271](https://github.com/hw-native-sys/pypto/pull/3271).
+[`7229b8b27`](https://github.com/hw-native-sys/pypto/commit/7229b8b274dfecc9144ea2663797aad31dc2a6b5)
+or a later revision with the void-return support from
+[PyPTO #3654](https://github.com/hw-native-sys/pypto/pull/3654).
 
 `forward_parameter_names()` defines argument order, `forward_tensor_layouts()`
 provides per-rank shapes and dtypes, and `forward_geometry()` records ABI version
-11 and capacities. Each invocation takes one `forward_epoch`; the four phases
-own independent communication windows and counters. Decode gathers embeddings
+12 and capacities. Version 12 groups tensor arguments in input, inout, then
+output order. Recompile version 11 artifacts before using this order. Forward
+entries write their results to the supplied buffers and return no values. Each
+invocation takes one `forward_epoch`. The four phases own independent
+communication windows and counters. Decode gathers embeddings
 from resident BF16 vocabulary shards on the NPU before entering the backbone.
 Prefill keeps host-provided embeddings.
 
@@ -194,7 +197,7 @@ row for each 16-token recurrence chunk. A negative destination skips publication
 At completed 128-token boundaries, the convolution and recurrent kernels write
 the assigned checkpoint rows. A prefix hit reads those rows without modifying
 them; the new request continues in its private working row. All supported
-prefill/decode entries use this same metadata contract, recorded by forward ABI
+prefill/decode entries use this same metadata contract introduced in forward ABI
 version 11. Earlier runtime artifacts require recompilation.
 
 

@@ -162,7 +162,7 @@ def _gemm_bf16_to_bf16(
 ):
     """Project ND activations with NZ weights and store BF16 through Fixpipe."""
     blocks = (num_tokens + 16 - 1) // 16 * (output_width // n_tile)
-    task_workers = pl.max(pl.min(blocks, workers), 1)
+    task_workers = pl.max(1, pl.min(blocks, pl.min(workers, pl.system.available_cluster_count())))
     with pl.spmd(task_workers, name_hint=name_hint):
         worker = pl.tile.get_block_idx()
         active_blocks = blocks
@@ -209,13 +209,20 @@ def golden_mxfp8_linear_grouped_sum(
     packed_weight_scale: torch.Tensor | None,
     *,
     output_dtype: torch.dtype | None = None,
+    scale_alg: int = 0,
+    quantized_input: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Evaluate a linear projection with an optional explicit output dtype."""
+    """Evaluate grouped FP8 or unscaled linear projection with an optional output dtype."""
     if packed_weight_scale is None:
         if output_dtype is not None:
             return torch.matmul(x.float(), weight.float()).to(output_dtype)
         return torch.matmul(x, weight)
-    activation, activation_scale = _quantize_mxfp8_activation(x, scale_alg=0)
+    if quantized_input is None:
+        activation, activation_scale = _quantize_mxfp8_activation(x, scale_alg=scale_alg)
+    else:
+        payload, codes = quantized_input
+        activation = payload.unflatten(-1, (-1, MX_GROUP))
+        activation_scale = decode_e8m0(codes)
     logical_scale = unpack_mx_b_scale(packed_weight_scale)
     weight_scale = decode_e8m0(logical_scale)
     weight_groups = weight.float().unflatten(0, (-1, MX_GROUP))
@@ -224,10 +231,17 @@ def golden_mxfp8_linear_grouped_sum(
     return partials.sum(dim=-2).to(output_dtype or x.dtype)
 
 
-def golden_gemm_bf16_via_mxfp8_to_bf16_sequential(x, weight, packed_scale):
-    """Apply OCP activation quantization and sequential group-32 FP32 accumulation."""
-    payload, scale_a = _quantize_mxfp8_activation(x, scale_alg=0)
-    activation, weights = payload.flatten(-2).float(), weight.float()
+def golden_gemm_bf16_via_mxfp8_to_bf16_sequential(
+    x, weight, packed_scale, *, scale_alg=0, quantized_input=None,
+):
+    """Apply sequential group-32 FP32 accumulation with optional native FP8 inputs."""
+    if quantized_input is None:
+        grouped_payload, scale_a = _quantize_mxfp8_activation(x, scale_alg=scale_alg)
+        payload = grouped_payload.flatten(-2)
+    else:
+        payload, codes = quantized_input
+        scale_a = decode_e8m0(codes)
+    activation, weights = payload.float(), weight.float()
     scale_b = decode_e8m0(unpack_mx_b_scale(packed_scale))
     result = torch.zeros(x.shape[0], weight.shape[1], dtype=torch.float32)
     for group in range(weight.shape[0] // MX_GROUP):

@@ -163,7 +163,7 @@ def prefill_cp_zigzag_kv_tail_exchange_core(
     logical_tails_out: pl.Out[pl.Tensor[[EPOCHS * CP_TAIL_WINDOW_ROWS, HEAD_DIM], pl.BF16]],
     decode_raw_window_out: pl.Out[pl.Tensor[[TAIL_ROWS, HEAD_DIM], pl.BF16]],
     my_rank: pl.Scalar[pl.INT32],
-) -> pl.Tensor[[EPOCHS * CP_TAIL_WINDOW_ROWS, HEAD_DIM], pl.BF16]:
+) -> None:
     """Exchange two local tails and assemble the final decode window."""
     for epoch in pl.range(EPOCHS):
         epoch_value = pl.cast(epoch + 1, pl.INT32)
@@ -213,7 +213,6 @@ def prefill_cp_zigzag_kv_tail_exchange_core(
             win_row = pl.load(logical_tails_out, [source_row, 0], [1, HEAD_DIM])
             pl.store(win_row, [j, 0], decode_raw_window_out)
 
-    return logical_tails_out
 
 
 @pl.jit
@@ -229,8 +228,8 @@ def prefill_cp_zigzag_kv_tail_exchange(
     logical_tails_out: pl.Out[pl.Tensor[[EPOCHS * CP_TAIL_WINDOW_ROWS, HEAD_DIM], pl.BF16]],
     decode_raw_window_out: pl.Out[pl.Tensor[[TAIL_ROWS, HEAD_DIM], pl.BF16]],
     my_rank: pl.Scalar[pl.INT32],
-):
-    return prefill_cp_zigzag_kv_tail_exchange_core(
+) -> None:
+    prefill_cp_zigzag_kv_tail_exchange_core(
         local_kv_tail, reverse_index, owner_rank_table,
         final_win_seg_src, final_win_row_src,
         kv_tail_window, ready, consumed,

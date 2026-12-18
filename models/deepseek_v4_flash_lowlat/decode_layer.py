@@ -157,7 +157,6 @@ def decode_layer(
     gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     block_table: pl.Tensor[[B, ORI_TABLE_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[T], pl.INT64],
     window_swa_indices: pl.Tensor[[T, SWA_WIN], pl.INT32],
@@ -230,7 +229,6 @@ def decode_layer(
     routed_w3_scale: pl.Tensor[[N_BANK, MOE_INTER], pl.FP32],
     routed_w2: pl.Tensor[[N_BANK, D, MOE_INTER], pl.INT8],
     routed_w2_scale: pl.Tensor[[N_BANK, D], pl.FP32],
-    x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     reduce_window: pld.DistributedTensor[[REDUCE_WINDOW_ROWS, D], pl.FP32],
     reduce_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     oproj_reduce_window: pld.DistributedTensor[[CSA_OPROJ_REDUCE_ROWS, D], pl.FP32],
@@ -240,9 +238,11 @@ def decode_layer(
     tok_q_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     tok_o_window: pld.DistributedTensor[[TOK_O_ROWS, TOK_O_COLS], pl.BF16],
     tok_o_signal: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    x_next: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
     layer_id: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
-) -> pl.Tensor[[T, HC_MULT, D], pl.FP32]:
+) -> None:
     x_attn = pl.create_tensor([T, HC_MULT, D], dtype=pl.FP32)
     if layer_id < 2:
         rope_cos_t = pl.create_tensor([T, ROPE_HEAD_DIM], dtype=pl.BF16)
@@ -516,7 +516,6 @@ def decode_layer(
         pl.const(1, pl.INT32),
     )
     clear_moe_signals(x_next, reduce_signal)
-    return x_next
 
 
 
@@ -535,7 +534,6 @@ def l3_decode_layer(
     gamma_ckv: pl.Tensor[[N_RANKS, HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[N_RANKS, MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[N_RANKS, MAX_SEQ_LEN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     block_table: pl.Tensor[[N_RANKS, B, ORI_TABLE_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[N_RANKS, T], pl.INT64],
     window_swa_indices: pl.Tensor[[N_RANKS, T, SWA_WIN], pl.INT32],
@@ -609,6 +607,7 @@ def l3_decode_layer(
     routed_w3_scale: pl.Tensor[[N_RANKS, N_BANK, MOE_INTER], pl.FP32],
     routed_w2: pl.Tensor[[N_RANKS, N_BANK, D, MOE_INTER], pl.INT8],
     routed_w2_scale: pl.Tensor[[N_RANKS, N_BANK, D], pl.FP32],
+    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     x_next: pl.Out[pl.Tensor[[N_RANKS, T, HC_MULT, D], pl.FP32]],
     layer_id: pl.Scalar[pl.INT32],
 ):
@@ -631,7 +630,7 @@ def l3_decode_layer(
         tok_q_signal = pld.window(tok_q_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
         tok_o_window = pld.window(tok_o_window_buf, [TOK_O_ROWS, TOK_O_COLS], dtype=pl.BF16)
         tok_o_signal = pld.window(tok_o_signal_buf, [N_RANKS, 1], dtype=pl.INT32)
-        decode_layer(x_hc[r], hc_attn_fn[r], hc_attn_scale[r], hc_attn_base[r], attn_norm_w[r], wq_a[r], wq_b[r], wq_b_scale[r], wkv[r], gamma_cq[r], gamma_ckv[r], freqs_cos[r], freqs_sin[r], kv_cache[r], block_table[r], ori_slot_mapping[r], window_swa_indices[r], window_swa_lens[r], swa_slot_mapping[r], swa_indices[r], swa_lens[r], hca_cmp_slot_mapping[r], hca_state_slot_mapping[r], csa_cmp_slot_mapping[r], csa_idx_slot_mapping[r], csa_state_slot_mapping[r], csa_inner_state_slot_mapping[r], position_ids[r], kv_seq_lens[r], attn_sink[r], wo_a[r], wo_b[r], wo_b_scale[r], wo_a_shard[r], wo_b_shard[r], hca_cmp_wkv[r], hca_cmp_wgate[r], hca_cmp_ape[r], hca_cmp_norm_w[r], hca_compress_state[r], hca_compress_state_block_table[r], csa_cmp_wkv[r], csa_cmp_wgate[r], csa_cmp_ape[r], csa_cmp_norm_w[r], csa_compress_state[r], csa_compress_state_block_table[r], csa_idx_wq_b[r], csa_idx_wq_b_scale[r], csa_weights_proj[r], csa_hadamard_idx[r], csa_inner_wkv[r], csa_inner_wgate[r], csa_inner_ape[r], csa_inner_norm_w[r], csa_inner_compress_state[r], csa_inner_compress_state_block_table[r], hca_cmp_kv[r], csa_cmp_kv[r], hca_cmp_block_table[r], csa_cmp_block_table[r], idx_kv_cache[r], idx_kv_scale[r], idx_block_table[r], hc_ffn_fn[r], hc_ffn_scale[r], hc_ffn_base[r], norm_w[r], gate_w[r], gate_bias[r], tid2eid[r], input_ids[r], routed_w1[r], routed_w1_scale[r], routed_w3[r], routed_w3_scale[r], routed_w2[r], routed_w2_scale[r], x_next[r], reduce_window, reduce_signal, oproj_reduce_window, oproj_reduce_signal, oproj_sync_signal, tok_q_window, tok_q_signal, tok_o_window, tok_o_signal, layer_id, r, device=r)
+        decode_layer(x_hc[r], hc_attn_fn[r], hc_attn_scale[r], hc_attn_base[r], attn_norm_w[r], wq_a[r], wq_b[r], wq_b_scale[r], wkv[r], gamma_cq[r], gamma_ckv[r], freqs_cos[r], freqs_sin[r], block_table[r], ori_slot_mapping[r], window_swa_indices[r], window_swa_lens[r], swa_slot_mapping[r], swa_indices[r], swa_lens[r], hca_cmp_slot_mapping[r], hca_state_slot_mapping[r], csa_cmp_slot_mapping[r], csa_idx_slot_mapping[r], csa_state_slot_mapping[r], csa_inner_state_slot_mapping[r], position_ids[r], kv_seq_lens[r], attn_sink[r], wo_a[r], wo_b[r], wo_b_scale[r], wo_a_shard[r], wo_b_shard[r], hca_cmp_wkv[r], hca_cmp_wgate[r], hca_cmp_ape[r], hca_cmp_norm_w[r], hca_compress_state[r], hca_compress_state_block_table[r], csa_cmp_wkv[r], csa_cmp_wgate[r], csa_cmp_ape[r], csa_cmp_norm_w[r], csa_compress_state[r], csa_compress_state_block_table[r], csa_idx_wq_b[r], csa_idx_wq_b_scale[r], csa_weights_proj[r], csa_hadamard_idx[r], csa_inner_wkv[r], csa_inner_wgate[r], csa_inner_ape[r], csa_inner_norm_w[r], csa_inner_compress_state[r], csa_inner_compress_state_block_table[r], hca_cmp_kv[r], csa_cmp_kv[r], hca_cmp_block_table[r], csa_cmp_block_table[r], idx_kv_cache[r], idx_kv_scale[r], idx_block_table[r], hc_ffn_fn[r], hc_ffn_scale[r], hc_ffn_base[r], norm_w[r], gate_w[r], gate_bias[r], tid2eid[r], input_ids[r], routed_w1[r], routed_w1_scale[r], routed_w3[r], routed_w3_scale[r], routed_w2[r], routed_w2_scale[r], reduce_window, reduce_signal, oproj_reduce_window, oproj_reduce_signal, oproj_sync_signal, tok_q_window, tok_q_signal, tok_o_window, tok_o_signal, kv_cache[r], x_next[r], layer_id, r, device=r)
 
 
 def golden_decode_layer(tensors):
@@ -1119,7 +1118,8 @@ def build_tensor_specs(start_pos=DECODE_START_POS, layer_id=10):
             ScalarSpec("layer_id", torch.int32, layer_id),
         ]
     )
-    return specs
+    by_name = {spec.name: spec for spec in specs}
+    return [by_name[name] for name in l3_decode_layer.param_names]
 
 
 def decode_layer_compare_fn():

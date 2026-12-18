@@ -77,10 +77,10 @@ assert RECV_MAX % RECV_TILE == 0, "RECV_MAX must be a whole number of RECV_TILE 
 @pl.jit.incore
 def _gate_up_python(
     x: pl.Tensor,
-    gate: pl.Out[pl.Tensor],
-    up: pl.Out[pl.Tensor],
     w1: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8, pl.NZ],
     w3: pl.Tensor[[N_LOCAL_EXPERTS, MOE_INTER, D], pl.INT8, pl.NZ],
+    gate: pl.Out[pl.Tensor],
+    up: pl.Out[pl.Tensor],
     row: pl.Scalar[pl.INDEX],
     expert: pl.Scalar[pl.INDEX],
     ROW_TILE: pl.constexpr,
@@ -283,15 +283,19 @@ def make_expert_routed_tile(local_experts: int):
             if ROW_TILE <= 64 and expert_rows <= RECV_TILE:
                 with pl.spmd(GROUP_TILE * MOE_INTER // (MM_GATE_INNER * MM_INTER_TILE), name_hint="exp_gate_up_mm", deps=[inputs_ready]):
                     gate_tile_i32, up_tile_i32 = _gate_up_python(
-                        recv_x_tile, gate_tile_i32, up_tile_i32,
-                        routed_w1, routed_w3, 0, local_e, ROW_TILE, GROUP_TILE, True,
+                        recv_x_tile,
+                        routed_w1, routed_w3,
+                        gate_tile_i32, up_tile_i32,
+                        0, local_e, ROW_TILE, GROUP_TILE, True,
                     )
 
             else:
                 with pl.spmd(GROUP_TILE * MOE_INTER // (MM_GATE_INNER * MM_INTER_TILE), name_hint="exp_gate_up_mm", deps=[inputs_ready]):
                     gate_tile_i32, up_tile_i32 = _gate_up_python(
-                        recv_x_tile, gate_tile_i32, up_tile_i32,
-                        routed_w1, routed_w3, 0, local_e, ROW_TILE, GROUP_TILE, False,
+                        recv_x_tile,
+                        routed_w1, routed_w3,
+                        gate_tile_i32, up_tile_i32,
+                        0, local_e, ROW_TILE, GROUP_TILE, False,
                     )
 
             with pl.spmd(GROUP_TILE * ROW_TILE // QUANT_ROW_TILE, name_hint="exp_gate_up_act_q") as quant_tid:

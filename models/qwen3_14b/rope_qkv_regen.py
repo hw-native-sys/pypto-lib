@@ -106,9 +106,6 @@ _SEQ_DIM = BATCH_DYN if DYNAMIC_BATCH else BATCH_PAD
 
 @pl.jit
 def rope_qkv_regen(  # noqa: PLR0913 -- mirrors the extern's packed arg list
-    k_cache: pl.InOut[pl.Tensor[[CACHE_ROWS, HEAD_DIM], pl.BF16]],
-    v_cache: pl.InOut[pl.Tensor[[CACHE_ROWS, HEAD_DIM], pl.BF16]],
-    q_tnd_flat: pl.Out[pl.Tensor[[BATCH_PAD * NUM_HEADS, HEAD_DIM], pl.BF16]],
     seq_lens: pl.Tensor[[_SEQ_DIM], pl.INT32],
     inv_rms_states: pl.Tensor[[BATCH_PAD, 1], pl.FP32],
     slot_mapping: pl.Tensor[[BATCH_PAD], pl.INT32],
@@ -119,7 +116,10 @@ def rope_qkv_regen(  # noqa: PLR0913 -- mirrors the extern's packed arg list
     v_proj: pl.Tensor[[BATCH_PAD, KV_HIDDEN], pl.FP32],
     q_norm_w: pl.Tensor[[1, HEAD_DIM], pl.FP32],
     k_norm_w: pl.Tensor[[1, HEAD_DIM], pl.FP32],
-):
+    k_cache: pl.InOut[pl.Tensor[[CACHE_ROWS, HEAD_DIM], pl.BF16]],
+    v_cache: pl.InOut[pl.Tensor[[CACHE_ROWS, HEAD_DIM], pl.BF16]],
+    q_tnd_flat: pl.Out[pl.Tensor[[BATCH_PAD * NUM_HEADS, HEAD_DIM], pl.BF16]],
+) -> None:
     # The batch comes from the seq_lens annotation alone -- no bind_dynamic call.
     # The frontend rejects both plain `if` statements (traced as IR control flow)
     # and arbitrary Python helper calls inside a jit body, so the DYNAMIC_BATCH
@@ -254,7 +254,6 @@ def rope_qkv_regen(  # noqa: PLR0913 -- mirrors the extern's packed arg list
                         ),
                         [q_row, 0],
                     )
-    return q_tnd_flat
 
 
 def _dummy_inputs(batch: int):
@@ -271,9 +270,6 @@ def _dummy_inputs(batch: int):
             "padded buffers cannot address more rows than BATCH_PAD"
         )
     return (
-        torch.zeros([CACHE_ROWS, HEAD_DIM], dtype=torch.bfloat16),
-        torch.zeros([CACHE_ROWS, HEAD_DIM], dtype=torch.bfloat16),
-        torch.zeros([BATCH_PAD * NUM_HEADS, HEAD_DIM], dtype=torch.bfloat16),
         torch.ones([batch], dtype=torch.int32),
         torch.ones([BATCH_PAD, 1], dtype=torch.float32),
         torch.zeros([BATCH_PAD], dtype=torch.int32),
@@ -284,6 +280,9 @@ def _dummy_inputs(batch: int):
         torch.zeros([BATCH_PAD, KV_HIDDEN], dtype=torch.float32),
         torch.ones([1, HEAD_DIM], dtype=torch.float32),
         torch.ones([1, HEAD_DIM], dtype=torch.float32),
+        torch.zeros([CACHE_ROWS, HEAD_DIM], dtype=torch.bfloat16),
+        torch.zeros([CACHE_ROWS, HEAD_DIM], dtype=torch.bfloat16),
+        torch.zeros([BATCH_PAD * NUM_HEADS, HEAD_DIM], dtype=torch.bfloat16),
     )
 
 

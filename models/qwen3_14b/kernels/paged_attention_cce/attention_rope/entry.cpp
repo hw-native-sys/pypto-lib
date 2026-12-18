@@ -30,7 +30,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) { (void)args; }
 #include "../kernel/fai_body.hpp"
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
-  GM_ADDR metadata = tensor_data<uint8_t>(args, 6);
+  GM_ADDR metadata = tensor_data<uint8_t>(args, kRopeMetadataArg);
   acquire_qwen_fai_metadata(metadata);
   __gm__ const FAInferTilingData *tiling =
       reinterpret_cast<__gm__ const FAInferTilingData *>(metadata);
