@@ -46,11 +46,9 @@ __aicore__ inline void encode(__ubuf__ bfloat16_t *x, __ubuf__ bfloat16_t *weigh
         vcadd(tmp, sums, pset_b32(PAT_VL4), MODE_ZEROING);
         vdup(variance, tmp, full, POS_LOWEST, MODE_ZEROING);
         vmuls(variance, variance, 1.f / 512.f, full, MODE_ZEROING);
-#ifdef POOL_LATENT
-        vadds(variance, variance, 1.e-6f, full, MODE_ZEROING);
-#else
+        // Both the 1017 compressor and window KV use the checkpoint
+        // RMSNorm epsilon. The HC Sinkhorn regularizer is independent.
         vadds(variance, variance, 1.e-20f, full, MODE_ZEROING);
-#endif
         vector_f32 recip, inv, root, correction, error, scale;
         vdiv(recip, one, variance, full, MODE_ZEROING);
         vsqrt(root, recip, full, MODE_ZEROING);

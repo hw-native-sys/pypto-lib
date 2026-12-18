@@ -89,7 +89,7 @@ Recurrent state advances continuously across the 10 warmup and 100 timed dispatc
 
 One group of eight A5 ranks serves one prefilled DeepSeek V4.1 Flash 1017 request. Each rank owns eight attention heads, one output group, 288 intermediate channels per expert and 16,160 output vocabulary entries. Each rank also holds a complete input embedding table. The target verifies the anchor and seven proposed tokens. Acceptance determines the next anchor, the committed history and the cursor. The three-layer drafter and seven Markov iterations produce the next proposal set.
 
-The entry uses the 1017 checkpoint's RMSNorm epsilon of `1e-20`. The C2A compressor normalization and the HC Sinkhorn regularizer each use `1e-6`. The entry requires all 40 target and three draft weight banks, the model's packed MX formats and the complete prefix state. Prefill, tokenization and serving transport are outside the entry.
+The entry uses the 1017 checkpoint's RMSNorm epsilon of `1e-20`, including the C2A compressor and window KV. The HC Sinkhorn regularizer uses `1e-6`. The entry requires all 40 target and three draft weight banks, the model's packed MX formats and the complete prefix state. Prefill, tokenization and serving transport are outside the entry.
 
 ### Build on the host
 
