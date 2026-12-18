@@ -669,7 +669,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     recv_x_out, recv_scale_out, recv_w_out,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     recv_count_out, grouped_y_mid,
-                    group_start, 0, group_max, group_inputs_ready,
+                    group_start, 0, group_max, group_inputs_ready, group_inputs_ready,
                     MID_TILE, MID_K_TILE, MID_D_TILE, MID_D_ACT_TILE, EXPERT_GROUP_TILE, MID_TILE,
                 )
                 for member in pl.parallel(EXPERT_GROUP_TILE):
@@ -689,7 +689,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     recv_x_out, recv_scale_out, recv_w_out,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     recv_count_out, grouped_y,
-                    group_start, 0, group_max, group_inputs_ready,
+                    group_start, 0, group_max, group_inputs_ready, group_inputs_ready,
                     RECV_TILE, INTER_K, D_OUT_TILE, D_OUT_TILE_ACT, EXPERT_GROUP_TILE, RECV_TILE,
                 )
                 for member in pl.parallel(EXPERT_GROUP_TILE):
@@ -709,7 +709,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     recv_x_out, recv_scale_out, recv_w_out,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     recv_count_out, grouped_y_tail,
-                    group_start, 0, group_max, group_inputs_ready,
+                    group_start, 0, group_max, group_inputs_ready, group_inputs_ready,
                     TAIL_TILE, TAIL_INTER_K, TAIL_D_OUT_TILE, TAIL_D_OUT_TILE_ACT, EXPERT_GROUP_TILE, TAIL_TILE,
                 )
                 for member in pl.parallel(EXPERT_GROUP_TILE):
@@ -735,7 +735,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                                 recv_x_out, recv_scale_out, recv_w_out,
                                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                                 recv_count_out, recv_y_small,
-                                local_e, tile_row, valid_rows, tile_inputs_ready,
+                                local_e, tile_row, valid_rows, tile_inputs_ready, tile_inputs_ready,
                                 16, TAIL_INTER_K, TAIL_D_OUT_TILE, TAIL_D_OUT_TILE_ACT, 1, 16,
                             )
                             tile_completion_tids[tile] = scatter_expert_tile(
@@ -748,7 +748,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                                 recv_x_out, recv_scale_out, recv_w_out,
                                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                                 recv_count_out, recv_y_mid,
-                                local_e, tile_row, valid_rows, tile_inputs_ready,
+                                local_e, tile_row, valid_rows, tile_inputs_ready, tile_inputs_ready,
                                 MID_TILE, MID_K_TILE, MID_D_TILE, MID_D_ACT_TILE, 1, MID_TILE,
                             )
                             tile_completion_tids[tile] = scatter_expert_tile(
@@ -761,7 +761,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                                 recv_x_out, recv_scale_out, recv_w_out,
                                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                                 recv_count_out, recv_y_tile,
-                                local_e, tile_row, valid_rows, tile_inputs_ready,
+                                local_e, tile_row, valid_rows, tile_inputs_ready, tile_inputs_ready,
                                 RECV_TILE, INTER_K, D_OUT_TILE, D_OUT_TILE_ACT, 1, RECV_TILE,
                             )
                             tile_completion_tids[tile] = scatter_expert_tile(
@@ -774,7 +774,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                                 recv_x_out, recv_scale_out, recv_w_out,
                                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                                 recv_count_out, recv_y_tail,
-                                local_e, tile_row, valid_rows, tile_inputs_ready,
+                                local_e, tile_row, valid_rows, tile_inputs_ready, tile_inputs_ready,
                                 TAIL_TILE, TAIL_INTER_K, TAIL_D_OUT_TILE, TAIL_D_OUT_TILE_ACT, 1, TAIL_TILE,
                             )
                             tile_completion_tids[tile] = scatter_expert_tile(

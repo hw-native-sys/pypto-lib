@@ -73,6 +73,9 @@ MID_D_ACT_TILE = 512 if MOE_TOKENS <= 8 else 256
 
 assert RECV_MAX % RECV_TILE == 0, "RECV_MAX must be a whole number of RECV_TILE row-tiles"
 
+W2_ACT_INNER = min(W2_ACT_INNER, 4)
+EXPERT_GROUP_TILE = 1
+
 
 @pl.jit.incore
 def _gate_up_python(
@@ -257,6 +260,7 @@ def make_expert_routed_tile(local_experts: int):
         tile_row: pl.Scalar[pl.INDEX],
         valid_rows: pl.Scalar[pl.INDEX],
         inputs_ready: pl.Scalar[pl.TASK_ID],
+        clear_done: pl.Scalar[pl.TASK_ID],
         ROW_TILE: pl.constexpr,
         INTER_K: pl.constexpr,
         D_OUT_TILE: pl.constexpr,
@@ -283,19 +287,15 @@ def make_expert_routed_tile(local_experts: int):
             if ROW_TILE <= 64 and expert_rows <= RECV_TILE:
                 with pl.spmd(GROUP_TILE * MOE_INTER // (MM_GATE_INNER * MM_INTER_TILE), name_hint="exp_gate_up_mm", deps=[inputs_ready]):
                     gate_tile_i32, up_tile_i32 = _gate_up_python(
-                        recv_x_tile,
-                        routed_w1, routed_w3,
-                        gate_tile_i32, up_tile_i32,
-                        0, local_e, ROW_TILE, GROUP_TILE, True,
+                        recv_x_tile, routed_w1, routed_w3,
+                        gate_tile_i32, up_tile_i32, 0, local_e, ROW_TILE, GROUP_TILE, True,
                     )
 
             else:
                 with pl.spmd(GROUP_TILE * MOE_INTER // (MM_GATE_INNER * MM_INTER_TILE), name_hint="exp_gate_up_mm", deps=[inputs_ready]):
                     gate_tile_i32, up_tile_i32 = _gate_up_python(
-                        recv_x_tile,
-                        routed_w1, routed_w3,
-                        gate_tile_i32, up_tile_i32,
-                        0, local_e, ROW_TILE, GROUP_TILE, False,
+                        recv_x_tile, routed_w1, routed_w3,
+                        gate_tile_i32, up_tile_i32, 0, local_e, ROW_TILE, GROUP_TILE, False,
                     )
 
             with pl.spmd(GROUP_TILE * ROW_TILE // QUANT_ROW_TILE, name_hint="exp_gate_up_act_q") as quant_tid:
@@ -398,7 +398,7 @@ def make_expert_routed_tile(local_experts: int):
         with pl.spmd(
             GROUP_TILE * D // (W2_ACT_INNER * D_OUT_TILE_ACT),
             name_hint="exp_w2_act",
-            deps=[w2_tid],
+            deps=[w2_tid, clear_done],
             allow_early_resolve=True,
         ) as w2_act_tid:
             group_block = pl.tile.get_block_idx()
@@ -447,13 +447,16 @@ def expert_routed_test(
     d_tiles = D // ZERO_D_TILE
     # Rows past an expert's receive count are never written by a tile; zero them
     # so the whole recv_y slab matches the golden.
-    with pl.spmd(ZERO_WORKERS, name_hint="expert_recv_y_zero") as inputs_ready:
+    with pl.spmd(ZERO_WORKERS, name_hint="expert_recv_y_zero") as clear_done:
         worker = pl.tile.get_block_idx()
         zero_tile = pl.full([RECV_TILE, ZERO_D_TILE], dtype=pl.BF16, value=0.0)
         for block in pl.range(worker, N_LOCAL_EXPERTS * TILES_PER_EXPERT * d_tiles, ZERO_WORKERS):
             zero_row = (block // d_tiles) * RECV_TILE
             zero_col = (block % d_tiles) * ZERO_D_TILE
             recv_y_flat[zero_row : zero_row + RECV_TILE, zero_col : zero_col + ZERO_D_TILE] = zero_tile
+    # Tile inputs are kernel arguments (ready at launch); only the final write of
+    # each tile must be ordered after the recv_y zeroing above.
+    inputs_ready = pl.system.task_dummy(deps=[])
     for group_start in pl.parallel(0, N_LOCAL_EXPERTS, EXPERT_GROUP_TILE):
         group_min = pl.cast(RECV_MAX, pl.INDEX)
         group_max = pl.cast(0, pl.INDEX)
@@ -469,7 +472,7 @@ def expert_routed_test(
                     recv_x, recv_scale_dq, recv_weights,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     recv_expert_count, grouped_y_mid,
-                    group_start, 0, group_max, inputs_ready,
+                    group_start, 0, group_max, inputs_ready, clear_done,
                     MID_TILE, MID_K_TILE, MID_D_TILE, MID_D_ACT_TILE, EXPERT_GROUP_TILE, RECV_MAX,
                 )
         elif group_min > MID_TILE and group_max <= RECV_TILE:
@@ -480,7 +483,7 @@ def expert_routed_test(
                     recv_x, recv_scale_dq, recv_weights,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     recv_expert_count, grouped_y,
-                    group_start, 0, group_max, inputs_ready,
+                    group_start, 0, group_max, inputs_ready, clear_done,
                     RECV_TILE, INTER_K, D_OUT_TILE, D_OUT_TILE_ACT, EXPERT_GROUP_TILE, RECV_MAX,
                 )
         elif group_min > 0 and group_max <= TAIL_TILE:
@@ -491,7 +494,7 @@ def expert_routed_test(
                     recv_x, recv_scale_dq, recv_weights,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     recv_expert_count, grouped_y_tail,
-                    group_start, 0, group_max, inputs_ready,
+                    group_start, 0, group_max, inputs_ready, clear_done,
                     TAIL_TILE, TAIL_INTER_K, TAIL_D_OUT_TILE, TAIL_D_OUT_TILE_ACT, EXPERT_GROUP_TILE, RECV_MAX,
                 )
         else:
@@ -509,7 +512,7 @@ def expert_routed_test(
                                 recv_x, recv_scale_dq, recv_weights,
                                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                                 recv_expert_count, recv_y_mid,
-                                local_e, tile_row, valid_rows, inputs_ready,
+                                local_e, tile_row, valid_rows, inputs_ready, clear_done,
                                 MID_TILE, MID_K_TILE, MID_D_TILE, MID_D_ACT_TILE, 1, MID_TILE,
                             )
                             recv_y_flat[flat_tile_row : flat_tile_row + MID_TILE, :] = recv_y_mid
@@ -520,7 +523,7 @@ def expert_routed_test(
                                 recv_x, recv_scale_dq, recv_weights,
                                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                                 recv_expert_count, recv_y_tile,
-                                local_e, tile_row, valid_rows, inputs_ready,
+                                local_e, tile_row, valid_rows, inputs_ready, clear_done,
                                 RECV_TILE, INTER_K, D_OUT_TILE, D_OUT_TILE_ACT, 1, RECV_TILE,
                             )
                             recv_y_flat[flat_tile_row : flat_tile_row + RECV_TILE, :] = recv_y_tile
@@ -531,7 +534,7 @@ def expert_routed_test(
                                 recv_x, recv_scale_dq, recv_weights,
                                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                                 recv_expert_count, recv_y_tail,
-                                local_e, tile_row, valid_rows, inputs_ready,
+                                local_e, tile_row, valid_rows, inputs_ready, clear_done,
                                 TAIL_TILE, TAIL_INTER_K, TAIL_D_OUT_TILE, TAIL_D_OUT_TILE_ACT, 1, TAIL_TILE,
                             )
                             recv_y_flat[flat_tile_row : flat_tile_row + TAIL_TILE, :] = recv_y_tail
