@@ -297,6 +297,184 @@ def _q_norm_quant_rows(
 
 
 @pl.jit.inline(auto_scope=False)
+def norm_projection_tile(
+    input_flat: pl.Tile[[rows * width], pl.BF16, pl.Mem.Vec],  # noqa: F821 - inline constexpr
+    gamma: pl.Tile[[width], pl.BF16, pl.Mem.Vec],  # noqa: F821 - inline constexpr
+    rows: pl.constexpr,
+    width: pl.constexpr,
+):
+    """Normalize a 16 x 1280 Q tile or a 4 x 5120 draft context tile in BF16."""
+    fold_chunks = width // 5 // 64
+    partial_count = 4 * fold_chunks
+    partials = pl.create_tile([rows * (width * 4 // 5 // 64)], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    inverse_rows = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    rounded = pl.create_tile([rows * width], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        mask64 = pl.reg.full_mask(lanes=64)
+        # Fold the final fifth onto the first fifth before reducing the 64-lane partial sums.
+        for row_idx in pl.hardware_loop(rows):
+            base_offset = row_idx * width
+            for fold_chunk in pl.hardware_loop(fold_chunks):
+                low = pl.reg.convert(
+                    pl.reg.load(input_flat, base_offset + fold_chunk * 64, lanes=64), dtype=pl.FP32
+                )
+                high = pl.reg.convert(
+                    pl.reg.load(input_flat, base_offset + partial_count * 64 + fold_chunk * 64, lanes=64),
+                    dtype=pl.FP32,
+                )
+                squares = pl.reg.add(
+                    pl.reg.mul(low, low, mask64), pl.reg.mul(high, high, mask64), mask64
+                )
+                partial_sum = pl.reg.reduce_sum(squares, mask64, reassoc=True)
+                _fold = pl.reg.store(partials, row_idx * partial_count + fold_chunk, partial_sum)
+            for body_chunk in pl.hardware_loop(3 * fold_chunks):
+                x = pl.reg.convert(
+                    pl.reg.load(input_flat, base_offset + (body_chunk + fold_chunks) * 64, lanes=64),
+                    dtype=pl.FP32,
+                )
+                square_sum = pl.reg.reduce_sum(pl.reg.mul(x, x, mask64), mask64, reassoc=True)
+                _sum64 = pl.reg.store(partials, row_idx * partial_count + body_chunk + fold_chunks, square_sum)
+        pl.reg.mem_bar("VST_VLD")
+        partial_mask = pl.reg.full_mask(lanes=width * 4 // 5 // 64)
+        for row in pl.hardware_loop(rows):
+            row_partial = pl.reg.load(partials, row * partial_count, lanes=width * 4 // 5 // 64)
+            total = pl.reg.reduce_sum(row_partial, partial_mask, reassoc=True)
+            _sum = pl.reg.store(inverse_rows, row, total)
+        pl.reg.mem_bar("VST_VLD")
+        inverse_store_mask = pl.reg.full_mask(lanes=64)
+        row_sums = pl.reg.load(inverse_rows, 0, lanes=64)
+        # Correct the reciprocal square root for all active rows together.
+        active_mask = pl.reg.active_mask(rows, lanes=64)
+        one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+        half = pl.reg.broadcast(0.5, lanes=64, dtype=pl.FP32)
+        three_halves = pl.reg.broadcast(1.5, lanes=64, dtype=pl.FP32)
+        variances_scaled = pl.reg.muls(row_sums, 1.0 / width, active_mask)
+        adjusted = pl.reg.adds(variances_scaled, EPS, active_mask)
+        reciprocal = pl.reg.div(one, adjusted, active_mask)
+        root = pl.reg.sqrt(reciprocal, active_mask)
+        negative_half = pl.reg.muls(adjusted, -0.5, active_mask)
+        product = pl.reg.mul(negative_half, root, active_mask)
+        factor = pl.reg.mula(three_halves, product, root, active_mask)
+        inverses = pl.reg.mul(root, factor, active_mask)
+        negative_variance = pl.reg.muls(adjusted, -1.0, active_mask)
+        correction = pl.reg.mula(one, negative_variance, reciprocal, active_mask)
+        negative_inverse = pl.reg.muls(inverses, -1.0, active_mask)
+        error = pl.reg.mula(reciprocal, negative_inverse, inverses, active_mask)
+        correction = pl.reg.mula(correction, adjusted, error, active_mask)
+        correction = pl.reg.mul(correction, inverses, active_mask)
+        inverses = pl.reg.mula(inverses, correction, half, active_mask)
+        variance_bits = pl.reg.interpret_cast(adjusted, dtype=pl.UINT32)
+        is_infinite = pl.reg.compares(variance_bits, 0x7F800000, active_mask, predicate="eq")
+        is_zero = pl.reg.compares(variance_bits, 0, active_mask, predicate="eq")
+        zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        infinity_bits = pl.reg.broadcast(0x7F800000, lanes=64, dtype=pl.UINT32)
+        infinity = pl.reg.interpret_cast(infinity_bits, dtype=pl.FP32)
+        inverses = pl.reg.select(is_infinite, zero, inverses)
+        inverses = pl.reg.select(is_zero, infinity, inverses)
+
+        _inverses_written = pl.reg.store(inverse_rows, 0, inverses, inverse_store_mask)
+
+        pl.reg.mem_bar("VST_VLD")
+        channel_mask = pl.reg.full_mask(lanes=64)
+        # Round once to BF16 so both output paths quantize the same values.
+        for channel_chunk in pl.hardware_loop(width // 64):
+            weight_part = pl.reg.convert(
+                pl.reg.load(gamma, channel_chunk * 64, lanes=64), dtype=pl.FP32
+            )
+            for row in pl.hardware_loop(rows):
+                offset = row * width + channel_chunk * 64
+                row_inverse = pl.reg.load(inverse_rows, row, lanes=1)
+                inverse = pl.reg.broadcast(row_inverse, lanes=64, dtype=pl.FP32)
+                normalize_input = pl.reg.convert(
+                    pl.reg.load(input_flat, offset, lanes=64), dtype=pl.FP32
+                )
+                result = pl.reg.mul(
+                    pl.reg.mul(normalize_input, inverse, channel_mask), weight_part, channel_mask
+                )
+                normalized_bf16 = pl.reg.convert(result, dtype=pl.BF16, rounding="R", saturate=False)
+                _rounded = pl.reg.store(rounded, offset, normalized_bf16)
+    return rounded
+
+
+@pl.jit.inline(auto_scope=False)
+def quantize_projection_tile(rounded: pl.Tile[[MX_M_TILE * Q_LORA], pl.BF16, pl.Mem.Vec]):
+    """Encode 20,480 BF16 elements into MXFP8 payload words and row-major group exponents."""
+    code_bytes = pl.create_tile([640], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+    group_maxima = pl.create_tile([1280], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    reciprocal_bits = pl.create_tile([640], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    payload_words = pl.create_tile([5120], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        max_mask = pl.reg.full_mask(lanes=256)
+        # Absolute BF16 bit patterns preserve exponent ordering, including non-finite inputs.
+        signless = pl.reg.broadcast(0x7FFF, lanes=256, dtype=pl.UINT16)
+        for window in pl.hardware_loop(80):
+            abs_source = pl.reg.interpret_cast(
+                pl.reg.load(rounded, window * 256, lanes=256), dtype=pl.UINT16
+            )
+            maxima = pl.reg.reduce_max(
+                pl.reg.bitwise_and(abs_source, signless), max_mask, group_size=32
+            )
+            _mx = pl.reg.store(group_maxima, window * 16, maxima)
+        pl.reg.mem_bar("VST_VLD")
+        m128 = pl.reg.full_mask(lanes=128)
+        # For exponent E > 8, encode E - 8 and scale by the BF16 power with exponent 262 - E.
+        bias = pl.reg.broadcast(262, lanes=128, dtype=pl.UINT16)
+        lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+        # Eight group maxima occupy the low eight lanes of each 16-lane result.
+        select_index = pl.reg.add(
+            lane, pl.reg.bitwise_and(lane, pl.reg.broadcast(0xFFF8, lanes=128, dtype=pl.UINT16)), m128
+        )
+        for segment_idx in pl.hardware_loop(5):
+            group_exp = pl.reg.shift_rights(
+                pl.reg.gather(group_maxima, select_index, m128, base_offset=segment_idx * 256),
+                7,
+                m128,
+            )
+            needs_scale = pl.reg.compares(group_exp, 8, m128, predicate="gt")
+            inverse_bits = pl.reg.shift_lefts(pl.reg.sub(bias, group_exp, needs_scale), 7, m128)
+            code = pl.reg.adds(group_exp, 0xFFF8, needs_scale)
+            _code = pl.reg.store(
+                code_bytes, segment_idx * 128, pl.reg.convert(code, dtype=pl.UINT8, saturate=False)
+            )
+            _reci = pl.reg.store(reciprocal_bits, segment_idx * 128, inverse_bits)
+        pl.reg.mem_bar("VST_VLD")
+        mask256 = pl.reg.full_mask(lanes=256)
+        for window_idx in pl.hardware_loop(80):
+            scale_bits = pl.reg.load(reciprocal_bits, window_idx * 8, lanes=8)
+            gain = pl.reg.interpret_cast(pl.reg.group_broadcast(scale_bits, lanes=256), dtype=pl.BF16)
+            values = pl.reg.load(rounded, window_idx * 256, lanes=256)
+            scaled_values = pl.reg.mul(values, gain, mask256)
+            scaled_fp32 = pl.reg.convert(scaled_values, dtype=pl.FP32)
+            encoded = pl.reg.convert(scaled_fp32, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
+            _enc = pl.reg.store(
+                payload_words, window_idx * 64, pl.reg.interpret_cast(encoded, dtype=pl.UINT32)
+            )
+    return payload_words, code_bytes
+
+
+@pl.jit.inline(auto_scope=False)
+def pack_projection_scales(
+    code_bytes: pl.Tile[[MX_M_TILE * Q_LORA // MX_GROUP], pl.UINT8, pl.Mem.Vec],
+    rows: pl.constexpr,
+    width: pl.constexpr,
+):
+    """Pack scale pairs in M16 order. Smaller tiles only publish the first rows of each pair."""
+    pairs = pl.reinterpret_view(code_bytes, pl.UINT16, shape=[rows * (width // 64)])
+    packed = pl.create_tile([width // 64 * MX_M_TILE], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=128)
+        lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+        row = pl.reg.bitwise_and(lane, pl.reg.broadcast(rows - 1, lanes=128, dtype=pl.UINT16))
+        index = pl.reg.add(pl.reg.muls(row, width // 64, full), pl.reg.shift_rights(lane, 4, full), full)
+        for segment in pl.hardware_loop((width // 64 + 7) // 8):
+            mask = pl.reg.active_mask(pl.min(128, width // 64 * MX_M_TILE - segment * 128), lanes=128)
+            values = pl.reg.gather(pairs, index, mask, base_offset=segment * 8)
+            _written = pl.reg.store(packed, segment * 128, values, mask)
+    packed_bytes = pl.reinterpret_view(packed, pl.UINT8, shape=[width // 64, MX_M_TILE * 2])
+    return pl.reinterpret_view(packed_bytes, pl.FP8E8M0)
+
+
+@pl.jit.inline(auto_scope=False)
 def q_norm_full(
     projected: pl.Tensor,
     weight: pl.Tensor,
@@ -321,171 +499,16 @@ def q_norm_full(
             first_row = tile * MX_M_TILE
             input_rows = pl.load(projected, [first_row, 0], [MX_M_TILE, Q_LORA], target_memory=pl.Mem.Vec)
             input_flat = pl.reshape(input_rows, [MX_M_TILE * Q_LORA])
-            partials = pl.create_tile([16 * 16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-            inverse_rows = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-            rounded = pl.create_tile([MX_M_TILE * Q_LORA], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            packed_scales = pl.create_tile(
-                [Q_NORM_SCALE_PAIRS * MX_M_TILE], dtype=pl.UINT16, target_memory=pl.Mem.Vec
-            )
-            with pl.reg_scope():
-                mask64 = pl.reg.full_mask(lanes=64)
-                # Fold columns 1024..1279 onto 0..255 before reducing to 16 partials per row.
-                for row_idx in pl.hardware_loop(MX_M_TILE):
-                    base_offset = row_idx * Q_LORA
-                    for fold_chunk in pl.hardware_loop(4):
-                        low = pl.reg.convert(
-                            pl.reg.load(input_flat, base_offset + fold_chunk * 64, lanes=64), dtype=pl.FP32
-                        )
-                        high = pl.reg.convert(
-                            pl.reg.load(input_flat, base_offset + 1024 + fold_chunk * 64, lanes=64),
-                            dtype=pl.FP32,
-                        )
-                        squares = pl.reg.add(
-                            pl.reg.mul(low, low, mask64), pl.reg.mul(high, high, mask64), mask64
-                        )
-                        partial_sum = pl.reg.reduce_sum(squares, mask64, reassoc=True)
-                        _fold = pl.reg.store(partials, row_idx * 16 + fold_chunk, partial_sum)
-                    for body_chunk in pl.hardware_loop(12):
-                        x = pl.reg.convert(
-                            pl.reg.load(input_flat, base_offset + (body_chunk + 4) * 64, lanes=64),
-                            dtype=pl.FP32,
-                        )
-                        square_sum = pl.reg.reduce_sum(pl.reg.mul(x, x, mask64), mask64, reassoc=True)
-                        _sum64 = pl.reg.store(partials, row_idx * 16 + body_chunk + 4, square_sum)
-                pl.reg.mem_bar("VST_VLD")
-                mask16 = pl.reg.full_mask(lanes=16)
-                for row in pl.hardware_loop(MX_M_TILE):
-                    row_partial = pl.reg.load(partials, row * 16, lanes=16)
-                    total = pl.reg.reduce_sum(row_partial, mask16, reassoc=True)
-                    _sum = pl.reg.store(inverse_rows, row, total)
-                pl.reg.mem_bar("VST_VLD")
-                inverse_store_mask = pl.reg.full_mask(lanes=64)
-                row_sums = pl.reg.load(inverse_rows, 0, lanes=64)
-                # Correct the reciprocal square root for all active rows together.
-                active_mask = pl.reg.active_mask(16, lanes=64)
-                one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
-                half = pl.reg.broadcast(0.5, lanes=64, dtype=pl.FP32)
-                three_halves = pl.reg.broadcast(1.5, lanes=64, dtype=pl.FP32)
-                variances_scaled = pl.reg.muls(row_sums, 1.0 / Q_LORA, active_mask)
-                adjusted = pl.reg.adds(variances_scaled, EPS, active_mask)
-                reciprocal = pl.reg.div(one, adjusted, active_mask)
-                root = pl.reg.sqrt(reciprocal, active_mask)
-                negative_half = pl.reg.muls(adjusted, -0.5, active_mask)
-                product = pl.reg.mul(negative_half, root, active_mask)
-                factor = pl.reg.mula(three_halves, product, root, active_mask)
-                inverses = pl.reg.mul(root, factor, active_mask)
-                negative_variance = pl.reg.muls(adjusted, -1.0, active_mask)
-                correction = pl.reg.mula(one, negative_variance, reciprocal, active_mask)
-                negative_inverse = pl.reg.muls(inverses, -1.0, active_mask)
-                error = pl.reg.mula(reciprocal, negative_inverse, inverses, active_mask)
-                correction = pl.reg.mula(correction, adjusted, error, active_mask)
-                correction = pl.reg.mul(correction, inverses, active_mask)
-                inverses = pl.reg.mula(inverses, correction, half, active_mask)
-                variance_bits = pl.reg.interpret_cast(adjusted, dtype=pl.UINT32)
-                is_infinite = pl.reg.compares(variance_bits, 0x7F800000, active_mask, predicate="eq")
-                is_zero = pl.reg.compares(variance_bits, 0, active_mask, predicate="eq")
-                zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-                infinity_bits = pl.reg.broadcast(0x7F800000, lanes=64, dtype=pl.UINT32)
-                infinity = pl.reg.interpret_cast(infinity_bits, dtype=pl.FP32)
-                inverses = pl.reg.select(is_infinite, zero, inverses)
-                inverses = pl.reg.select(is_zero, infinity, inverses)
-
-                _inverses_written = pl.reg.store(inverse_rows, 0, inverses, inverse_store_mask)
-
-                pl.reg.mem_bar("VST_VLD")
-                channel_mask = pl.reg.full_mask(lanes=64)
-                # Round once to BF16 so both output paths quantize the same values.
-                for channel_chunk in pl.hardware_loop(20):
-                    weight_part = pl.reg.convert(
-                        pl.reg.load(gamma, channel_chunk * 64, lanes=64), dtype=pl.FP32
-                    )
-                    for row in pl.hardware_loop(MX_M_TILE):
-                        offset = row * Q_LORA + channel_chunk * 64
-                        row_inverse = pl.reg.load(inverse_rows, row, lanes=1)
-                        inverse = pl.reg.broadcast(row_inverse, lanes=64, dtype=pl.FP32)
-                        normalize_input = pl.reg.convert(
-                            pl.reg.load(input_flat, offset, lanes=64), dtype=pl.FP32
-                        )
-                        result = pl.reg.mul(
-                            pl.reg.mul(normalize_input, inverse, channel_mask), weight_part, channel_mask
-                        )
-                        normalized_bf16 = pl.reg.convert(result, dtype=pl.BF16, rounding="R", saturate=False)
-                        _rounded = pl.reg.store(rounded, offset, normalized_bf16)
+            rounded = norm_projection_tile(input_flat, gamma, MX_M_TILE, Q_LORA)
             if write_latent:
                 pl.store(pl.reshape(rounded, [MX_M_TILE, Q_LORA]), [first_row, 0], latent)
 
-            code_bytes = pl.create_tile([640], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-            group_maxima = pl.create_tile([1280], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
-            reciprocal_bits = pl.create_tile([640], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
-            payload_words = pl.create_tile([5120], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
-            scale_pairs = pl.reinterpret_view(code_bytes, pl.UINT16, shape=[320])
-            with pl.reg_scope():
-                max_mask = pl.reg.full_mask(lanes=256)
-                # Absolute BF16 bit patterns preserve exponent ordering, including non-finite inputs.
-                signless = pl.reg.broadcast(0x7FFF, lanes=256, dtype=pl.UINT16)
-                for window in pl.hardware_loop(80):
-                    abs_source = pl.reg.interpret_cast(
-                        pl.reg.load(rounded, window * 256, lanes=256), dtype=pl.UINT16
-                    )
-                    maxima = pl.reg.reduce_max(
-                        pl.reg.bitwise_and(abs_source, signless), max_mask, group_size=32
-                    )
-                    _mx = pl.reg.store(group_maxima, window * 16, maxima)
-                pl.reg.mem_bar("VST_VLD")
-                m128 = pl.reg.full_mask(lanes=128)
-                # For exponent E > 8, encode E - 8 and scale by the BF16 power with exponent 262 - E.
-                bias = pl.reg.broadcast(262, lanes=128, dtype=pl.UINT16)
-                lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
-                # Eight group maxima occupy the low eight lanes of each 16-lane result.
-                select_index = pl.reg.add(
-                    lane, pl.reg.bitwise_and(lane, pl.reg.broadcast(0xFFF8, lanes=128, dtype=pl.UINT16)), m128
-                )
-                for segment_idx in pl.hardware_loop(5):
-                    group_exp = pl.reg.shift_rights(
-                        pl.reg.gather(group_maxima, select_index, m128, base_offset=segment_idx * 256),
-                        7,
-                        m128,
-                    )
-                    needs_scale = pl.reg.compares(group_exp, 8, m128, predicate="gt")
-                    inverse_bits = pl.reg.shift_lefts(pl.reg.sub(bias, group_exp, needs_scale), 7, m128)
-                    code = pl.reg.adds(group_exp, 0xFFF8, needs_scale)
-                    _code = pl.reg.store(
-                        code_bytes, segment_idx * 128, pl.reg.convert(code, dtype=pl.UINT8, saturate=False)
-                    )
-                    _reci = pl.reg.store(reciprocal_bits, segment_idx * 128, inverse_bits)
-                pl.reg.mem_bar("VST_VLD")
-                mask256 = pl.reg.full_mask(lanes=256)
-                for window_idx in pl.hardware_loop(80):
-                    scale_bits = pl.reg.load(reciprocal_bits, window_idx * 8, lanes=8)
-                    gain = pl.reg.interpret_cast(pl.reg.group_broadcast(scale_bits, lanes=256), dtype=pl.BF16)
-                    values = pl.reg.load(rounded, window_idx * 256, lanes=256)
-                    scaled_values = pl.reg.mul(values, gain, mask256)
-                    scaled_fp32 = pl.reg.convert(scaled_values, dtype=pl.FP32)
-                    encoded = pl.reg.convert(scaled_fp32, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
-                    _enc = pl.reg.store(
-                        payload_words, window_idx * 64, pl.reg.interpret_cast(encoded, dtype=pl.UINT32)
-                    )
-            with pl.reg_scope():
-                # Store adjacent scale bytes as pairs, with the 16 rows as the inner axis.
-                pair_mask = pl.reg.full_mask(lanes=128)
-                out_lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
-                out_row = pl.reg.bitwise_and(out_lane, pl.reg.broadcast(15, lanes=128, dtype=pl.UINT16))
-                pair_indices = pl.reg.add(
-                    pl.reg.muls(out_row, 20, pair_mask),
-                    pl.reg.shift_rights(out_lane, 4, pair_mask),
-                    pair_mask,
-                )
-                for segment in pl.hardware_loop(3):
-                    active = pl.reg.active_mask(pl.min(128, 320 - segment * 128), lanes=128)
-                    packed = pl.reg.gather(scale_pairs, pair_indices, active, base_offset=segment * 8)
-                    _pack = pl.reg.store(packed_scales, segment * 128, packed, active)
+            payload_words, code_bytes = quantize_projection_tile(rounded)
+            scale_bytes = pack_projection_scales(code_bytes, MX_M_TILE, Q_LORA)
             payload_tile = pl.reinterpret_view(
                 pl.reinterpret_view(payload_words, pl.INT8, shape=[MX_M_TILE, Q_LORA]), pl.FP8E4M3FN
             )
             pl.store(payload_tile, [first_row, 0], payload)
-            scale_bytes = pl.reinterpret_view(
-                pl.reinterpret_view(packed_scales, pl.UINT8, shape=[Q_NORM_SCALE_PAIRS, MX_M_TILE * 2]), pl.FP8E8M0
-            )
             pl.store(scale_bytes, [tile * Q_NORM_SCALE_PAIRS, 0], scale_matrix)
     return latent, payload, scales
 
@@ -1625,44 +1648,149 @@ def store_swa_kv_cache(
 
 
 # DeepInfer v4_modules/attn.py: stage history before publishing overlapping window slots.
+@pl.jit.incore(level=pl.Level.AIV)
+def _materialize_main_pages(
+    cache: pl.Tensor, slots: pl.Tensor, kv: pl.InOut[pl.Tensor],
+    offset: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX],
+) -> pl.Tensor:
+    """Gather 32 packed rows and dequantize each group of 16 E2M1 values with its E4M3 scale."""
+    lane = pl.tile.get_block_idx()
+    width = pl.tile.get_block_num()
+    pages = (count + 63) // 64
+    # The FP4 byte alias spans a static ring. Each input bank has a guard row for the last scale load.
+    payload: pl.Tile[
+        [132, 256], pl.UINT8, pl.MemRef("b_payload"), pl.Mem.Vec,
+    ] = pl.create_tile([132, 256], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+    scales: pl.Tile[
+        [132, 32], pl.UINT8, pl.MemRef("c_scale"), pl.Mem.Vec,
+    ] = pl.create_tile([132, 32], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+    result: pl.Tile[
+        [128, HEAD_DIM], pl.BF16, pl.MemRef("a_result"), pl.Mem.Vec,
+    ] = pl.create_tile([128, HEAD_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    # Literal initial events mark the four banks as manually synchronized in PTOAS.
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
+    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+    values = pl.tensor.view(kv, [1, pl.tensor.dim(kv, 0) * HEAD_DIM])
+    next_input = pl.cast(0, pl.INDEX)
+    next_output = pl.cast(0, pl.INDEX)
+    for task in pl.range(lane, pages * 2, width):
+        page = task % pages
+        chunk = task // pages * 32
+        start = page * 64 + chunk
+        room = pl.min(32, count - start)
+        if room > 0:
+            parts = room
+            n = pl.cast(1, pl.INDEX)
+            first = pl.read(slots, [start])
+            # Coalesce only fully contiguous groups. A negative run is padding.
+            if room == 32:
+                step = pl.cast(first >= 0, pl.INT32)
+                mismatch = pl.cast(0, pl.INT32)
+                for k in pl.unroll(1, 32):
+                    expected = first + pl.cast(k, pl.INT32) * step
+                    mismatch = mismatch | pl.cast(pl.read(slots, [start + k]) != expected, pl.INT32)
+                if mismatch == 0:
+                    parts = pl.cast(step, pl.INDEX)
+                    n = pl.cast(32, pl.INDEX)
+            # Mixed runs and tails preserve individual physical slots and skip inactive rows.
+            for part in pl.range(parts):
+                current = pl.read(slots, [start + part])
+                if current >= 0:
+                    dst = offset + start + part
+                    src = pl.cast(current, pl.INDEX)
+                    in_slot = next_input % 4
+                    out_slot = next_output % 4
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, in_slot)
+                    bank = in_slot * 33
+                    payload = pl.tile.gather_row(
+                        payload, cache, [bank, 0], [src, 0], [32, 256], valid_shape=[n, 256],
+                    )
+                    scales = pl.tile.gather_row(
+                        scales, cache, [bank, 0], [src, 256], [32, 32], valid_shape=[n, 32],
+                    )
+                    pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, in_slot)
+                    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, out_slot)
+                    flat_output = pl.reshape(result, [128 * HEAD_DIM])
+                    flat_scale = pl.reshape(scales, [132 * 32])
+                    flat_value = pl.reshape(payload, [1, 132 * 256])
+                    packed = pl.tile.reinterpret_view(flat_value, pl.FP4E2M1X2)
+                    signed_scale = pl.tile.reinterpret_view(flat_scale, pl.INT8)
+                    fp8 = pl.tile.reinterpret_view(signed_scale, pl.FP8E4M3FN)
+                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, in_slot)
+                    with pl.reg_scope(auto_sync=False):
+                        mask = pl.reg.full_mask(lanes=128)
+                        lanes = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+                        groups = pl.reg.shift_lefts(pl.reg.shift_rights(lanes, 4, mask), 1, mask)
+                        for row in pl.hardware_loop(n):
+                            source_row = in_slot * 33 + row
+                            sf = pl.reg.load(fp8, source_row * 32, lanes=64)
+                            sf32 = pl.reg.convert(sf, dtype=pl.FP32)
+                            sf16 = pl.reg.convert(sf32, dtype=pl.BF16, rounding="R", saturate=True)
+                            # The 64 converted scales occupy the even lanes of the 128-lane gather.
+                            words = pl.reg.interpret_cast(sf16, dtype=pl.UINT16)
+                            expanded = pl.reg.convert(words, dtype=pl.UINT32)
+                            codes = pl.reg.interpret_cast(expanded, dtype=pl.UINT16)
+                            for frag in pl.unroll(4):
+                                raw_codes = pl.reg.load(packed, source_row * 256 + frag * 64, lanes=64)
+                                v = pl.reg.convert(raw_codes, dtype=pl.BF16)
+                                g = pl.reg.adds(groups, pl.cast(frag * 16, pl.UINT16), mask)
+                                gathered = pl.reg.gather_lanes(codes, g)
+                                factors = pl.reg.interpret_cast(gathered, dtype=pl.BF16)
+                                dest = (out_slot * 32 + row) * HEAD_DIM + frag * 128
+                                scaled = pl.reg.mul(v, factors, mask)
+                                _stored = pl.reg.store(flat_output, dest, scaled, mask)
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, out_slot)
+                    pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, in_slot)
+                    next_input = next_input + 1
+                    pl.system.barrier(pipe=pl.PipeType.MTE3)
+                    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, out_slot)
+                    raw = pl.reshape(result, [1, 128 * HEAD_DIM])
+                    out = pl.tile.slice(
+                        raw, [1, 32 * HEAD_DIM], [0, out_slot * 32 * HEAD_DIM],
+                        valid_shape=[1, n * HEAD_DIM],
+                    )
+                    pl.store(out, [0, dst * HEAD_DIM], values, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+                    pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, out_slot)
+                    next_output = next_output + 1
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
+    pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 3)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 2)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 3)
+    return kv
+
+
 @pl.jit.inline(auto_scope=False)
-def _materialize_row(cache: pl.Tensor, slot: pl.Scalar[pl.INDEX], kv: pl.Tensor,
-                     dest: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
-    # Both formats fit one aligned UB row. Pad only the tile, never the GM record.
-    if fp4:
-        nbytes = COMPRESSED_CACHE_BYTES
-    else:
-        nbytes = WINDOW_CACHE_BYTES
+def _materialize_window_row(
+    cache: pl.Tensor, slot: pl.Scalar[pl.INDEX], kv: pl.Tensor, dest: pl.Scalar[pl.INDEX],
+):
+    # Pad only the tile, never the GM record.
     raw = pl.tile.create([1, 544], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-    raw = pl.tile.gather_row(raw, cache, [0, 0], [slot, 0], [1, 544], valid_shape=[1, nbytes])
+    raw = pl.tile.gather_row(raw, cache, [0, 0], [slot, 0], [1, 544], valid_shape=[1, WINDOW_CACHE_BYTES])
     flat = pl.tile.reshape(raw, [544])
     fp8 = pl.tile.reinterpret_view(pl.tile.reinterpret_view(flat, pl.INT8), pl.FP8E4M3FN)
     out = pl.tile.create([512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-    if fp4:
-        packed = pl.tile.reinterpret_view(raw, pl.FP4E2M1X2)
     with pl.reg_scope():
         mask = pl.reg.full_mask(lanes=128)
         lanes = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
-        if fp4:
-            sf = pl.reg.load(fp8, 256, lanes=128)
-            sf32 = pl.reg.convert(sf, dtype=pl.FP32)
-            codes = pl.reg.interpret_cast(pl.reg.convert(sf32, dtype=pl.BF16, rounding="R", saturate=False), dtype=pl.UINT16)
-            groups = pl.reg.shift_rights(lanes, 4, mask)
-            for frag in pl.unroll(4):
-                v = pl.reg.convert(pl.reg.load(packed, frag * 64, lanes=64), dtype=pl.BF16)
-                g = pl.reg.adds(groups, pl.cast(frag * 8, pl.UINT16), mask)
-                scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
-                _stored = pl.reg.store(out, frag * 128, pl.reg.mul(v, scales, mask), mask)
-        else:
-            raw_sf = pl.reg.load(flat, 416, lanes=128)
-            codes = pl.reg.shift_lefts(pl.reg.convert(raw_sf, dtype=pl.UINT16), 7, mask)
-            groups = pl.reg.shift_rights(lanes, 5, mask)
-            for frag in pl.unroll(4):
-                v32 = pl.reg.convert(pl.reg.load(fp8, frag * 128, lanes=128), dtype=pl.FP32)
-                v = pl.reg.convert(v32, dtype=pl.BF16, rounding="R", saturate=False)
-                g = pl.reg.adds(groups, pl.cast(96 + frag * 4, pl.UINT16), mask)
-                scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
-                _stored = pl.reg.store(out, frag * 128, pl.reg.mul(v, scales, mask), mask)
+        raw_sf = pl.reg.load(flat, 416, lanes=128)
+        codes = pl.reg.shift_lefts(pl.reg.convert(raw_sf, dtype=pl.UINT16), 7, mask)
+        groups = pl.reg.shift_rights(lanes, 5, mask)
+        for frag in pl.unroll(4):
+            v32 = pl.reg.convert(pl.reg.load(fp8, frag * 128, lanes=128), dtype=pl.FP32)
+            v = pl.reg.convert(v32, dtype=pl.BF16, rounding="R", saturate=False)
+            g = pl.reg.adds(groups, pl.cast(96 + frag * 4, pl.UINT16), mask)
+            scales = pl.reg.interpret_cast(pl.reg.gather_lanes(codes, g), dtype=pl.BF16)
+            _stored = pl.reg.store(out, frag * 128, pl.reg.mul(v, scales, mask), mask)
     pl.store(pl.tile.reshape(out, [1, 512]), [dest, 0], kv)
 
 
@@ -1670,17 +1798,26 @@ def _materialize_row(cache: pl.Tensor, slot: pl.Scalar[pl.INDEX], kv: pl.Tensor,
 def load_kv_cache_page(pool: pl.Tensor, slots: pl.Tensor, kv: pl.Tensor, offset: pl.Scalar[pl.INDEX],
                        count: pl.Scalar[pl.INDEX], fp4: pl.constexpr):
     """Slots are ordered physical source rows for this segment, not per-query top-k."""
-    flat = pl.reshape(pool, [pl.tensor.dim(pool, 0) * pl.tensor.dim(pool, 1), pl.tensor.dim(pool, 3)])
-    workers = pl.max(1, pl.min(count, 2 * pl.system.available_cluster_count()))
-    with pl.spmd(workers, name_hint="load_kv_cache_page") as loaded:
-        lane = pl.tile.get_block_idx()
-        for row in pl.range(lane, count, workers):
-            slot = pl.read(slots, [row])
-            if slot >= 0:
-                _materialize_row(flat, pl.cast(slot, pl.INDEX), kv, offset + row, fp4)
-            elif not fp4:
-                # This SWA slice may still contain a previous layer's history.
-                kv[offset + row:offset + row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
+    rows = pl.tensor.dim(pool, 0) * pl.tensor.dim(pool, 1)
+
+    if fp4:
+        main_pool = pl.reshape(pool, [rows, COMPRESSED_CACHE_BYTES])
+        tiles = (count + 31) // 32
+        workers = pl.max(1, pl.min(tiles, pl.system.available_aiv_count()))
+        with pl.spmd(workers, name_hint="load_kv_cache_page") as loaded:
+            _main = _materialize_main_pages(main_pool, slots, kv, offset, count)
+    else:
+        window_pool = pl.reshape(pool, [rows, WINDOW_CACHE_BYTES])
+        workers = pl.max(1, pl.min(count, pl.system.available_aiv_count()))
+        with pl.spmd(workers, name_hint="load_kv_cache_page") as loaded:
+            lane = pl.tile.get_block_idx()
+            for row in pl.range(lane, count, workers):
+                slot = pl.read(slots, [row])
+                if slot >= 0:
+                    _materialize_window_row(window_pool, pl.cast(slot, pl.INDEX), kv, offset + row)
+                else:
+                    # This SWA slice may still contain a previous layer's history.
+                    kv[offset + row:offset + row + 1, :] = pl.full([1, HEAD_DIM], dtype=pl.BF16, value=0.0)
     return loaded
 
 
@@ -1956,20 +2093,22 @@ def kv_proj(
     k_tile: pl.constexpr,
     max_workers: pl.constexpr,
     prefetch_four_panels: pl.constexpr,
+    heads: pl.constexpr,
+    name_hint: pl.constexpr,
 ):
-    """Project active tokens with full input tiles and distribute output tiles across the available AICs."""
+    """Project packed KV weights, writing each head to its own contiguous token range."""
     panel_k = 2 * k_tile
     groups = k_tile // 32
     scale_width = D // 32
     activation_bytes = pl.tensor.dim(scales, 1)
     a_bytes = pl.tensor.view(scales, [activation_bytes], layout=pl.ND)
-    b_bytes = pl.tensor.view(wkv_scale, [scale_width * HEAD_DIM], layout=pl.ND)
-    nz_weight: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wkv[:, :]
-    columns = HEAD_DIM // n_tile
+    b_bytes = pl.tensor.view(wkv_scale, [scale_width * heads * HEAD_DIM], layout=pl.ND)
+    nz_weight: pl.Tensor[[D, heads * HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wkv[:, :]
+    columns = heads * HEAD_DIM // n_tile
     tasks = ((tokens + m_tile - 1) // m_tile) * columns
     workers = pl.max(pl.min(tasks, pl.min(max_workers, pl.system.available_cluster_count())), 1)
     # Assign row-major tiles round-robin across the group.
-    for worker in pl.spmd(workers, name_hint="proj_kv"):
+    for worker in pl.spmd(workers, name_hint=name_hint):
         for task in pl.range(worker, tasks, pl.tile.get_block_num()):
             row = task // columns * m_tile
             col = task % columns * n_tile
@@ -2104,7 +2243,11 @@ def kv_proj(
                 pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
             valid = pl.set_validshape(acc, valid_rows, n_tile)
-            kv_projection = pl.store(valid, [row, col], kv_projection)
+            if heads > 1:
+                layer_row = col // HEAD_DIM * tokens + row
+                kv_projection = pl.store(valid, [layer_row, col % HEAD_DIM], kv_projection)
+            else:
+                kv_projection = pl.store(valid, [row, col], kv_projection)
             # Finish this tile before loading the next tile into the same L1 banks.
             if task + pl.tile.get_block_num() < tasks:
                 pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
@@ -2143,6 +2286,7 @@ def qkv_test(
     kv_proj(
         payload, scales, wkv, wkv_scale, kv_projection, num_tokens,
         m_tile=PROJ_M_TILE, n_tile=KV_N_TILE, k_tile=256, max_workers=NATIVE_VALIDATION_WORKERS, prefetch_four_panels=True,
+        heads=1, name_hint="proj_kv",
     )
     # Export packed Q-B scale bytes for validation before the Q-B output truncates padding.
     with pl.spmd(1, name_hint="export_qb_scales"):

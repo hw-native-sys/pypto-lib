@@ -97,6 +97,10 @@
 
 // Each extern compiles one stage of the prefill indexer. The score and
 // projection stages share the same FP4 block layout and memory primitives.
+#if defined(INDEXER_C1A_SCORE)
+#define INDEXER_SCORE
+#endif
+
 #if defined(INDEXER_PROJECTION) || defined(INDEXER_QUERY)
 #include <cstdint>
 #if defined(__CPU_SIM)
@@ -2535,6 +2539,94 @@ __tf__ __aicore__ inline void postprocess(
 
 constexpr int kPublishScaleArg = 6;
 
+template <typename Slot>
+__aicore__ inline void store_index_rows(
+    __gm__ int64_t* args, int rows, Vec<Slot, 8>& targets, Batch<uint8_t, 64>& packed, Batch<uint8_t, 32>& scales) {
+    const int64_t page_rows = args[kPublishScaleArg + 3];
+    auto cache = data<uint8_t>(args, kPublishScaleArg + 1);
+    auto cache_sf = data<uint8_t>(args, kPublishScaleArg);
+    for (int row = 0; row < rows;) {
+        const int64_t slot = targets.GetValue(row);
+        if (slot < 0) {
+            ++row;
+            continue;
+        }
+        // Never span a page or reorder duplicate slots. Each scale word is
+        // produced in its own 32-byte UB row; pack those rows on the DMA.
+        const int64_t remaining = page_rows - slot % page_rows;
+        int run = 1;
+        while (row + run < rows && run < remaining && targets.GetValue(row + run) == slot + run)
+            ++run;
+        deep_gemm::copy_ub_to_gm(cache + slot * 64, packed.data() + row * 64, 1, run * 64, 0);
+        asc_copy_ub2gm_align(cache_sf + slot * 4, scales.data() + row * 32, run, 4,
+                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 4, 32);
+        pipe_barrier(PIPE_MTE3);
+        row += run;
+    }
+}
+
+// Compact rows carry one final writer per valid physical slot. Assign successive
+// groups to different AIVs and rotate the input, slot and output buffers independently.
+__aicore__ inline void publish_compact_rows(__gm__ int64_t* args, Vec<bfloat16_t, 128>& weight) {
+    const int count = args[kPublishScaleArg + 2];
+    const int width = count < 512 ? 1 : count < 8192 ? 4 : 8;
+    const int stages = count < 512 ? 3 : 4;
+    const int workers = get_block_num(args);
+    const auto positions = data<int32_t>(args, 5);
+    dcci(reinterpret_cast<__gm__ void*>(positions), cache_line_t::ENTIRE_DATA_CACHE);
+    for (int i = 0; i < stages; ++i) {
+        set_flag(PIPE_V, PIPE_MTE2, event_t(i));
+        set_flag(PIPE_S, PIPE_MTE2, event_t(i));
+        set_flag(PIPE_MTE3, PIPE_V, event_t(i));
+    }
+    int bank = 0;
+    for (int first = get_block_idx(args) * width; first < count; first += workers * width) {
+        const int rows = count - first < width ? count - first : width;
+        const event_t event = event_t(bank);
+        const int offset = 8192 + bank * 5120;
+        Batch<bfloat16_t, 128> input;
+        Batch<float, 32> cosine, sine;
+        Batch<uint8_t, 64> packed;
+        Batch<uint8_t, 32> scales;
+        Vec<int32_t, 8> targets;
+        TASSIGN(input, offset);
+        TASSIGN(cosine, offset + 2048);
+        TASSIGN(sine, offset + 3072);
+        TASSIGN(packed, offset + 4096);
+        TASSIGN(scales, offset + 4608);
+        TASSIGN(targets, offset + 4864);
+        wait_flag(PIPE_S, PIPE_MTE2, event);
+        deep_gemm::copy_gm_to_ub(targets.data(), data<int32_t>(args, 4) + first, 1, rows, 0);
+        set_flag(PIPE_MTE2, PIPE_S, event);
+        wait_flag(PIPE_V, PIPE_MTE2, event);
+        deep_gemm::copy_gm_to_ub(input.data(), data<bfloat16_t>(args, 0) + first * 128,
+                                 1, rows * 128, 0, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+        for (int i = 0; i < rows; ++i) {
+            const int position = positions[first + i];
+            const int64_t rope_row = position >= 0 ? position : 0;
+            deep_gemm::copy_gm_to_ub(cosine.data() + i * 32, data<float>(args, 2) + rope_row * 32, 1, 32, 0);
+            deep_gemm::copy_gm_to_ub(sine.data() + i * 32, data<float>(args, 3) + rope_row * 32, 1, 32, 0);
+        }
+        set_flag(PIPE_MTE2, PIPE_V, event);
+        wait_flag(PIPE_MTE3, PIPE_V, event);
+        wait_flag(PIPE_MTE2, PIPE_V, event);
+        postprocess(packed.data(), scales.data(), input.data(), weight.data(), cosine.data(), sine.data(), rows);
+        set_flag(PIPE_V, PIPE_MTE2, event);
+        set_flag(PIPE_V, PIPE_MTE3, event);
+        wait_flag(PIPE_MTE2, PIPE_S, event);
+        wait_flag(PIPE_V, PIPE_MTE3, event);
+        store_index_rows(args, rows, targets, packed, scales);
+        set_flag(PIPE_S, PIPE_MTE2, event);
+        set_flag(PIPE_MTE3, PIPE_V, event);
+        bank = bank + 1 == stages ? 0 : bank + 1;
+    }
+    for (int i = 0; i < stages; ++i) {
+        wait_flag(PIPE_V, PIPE_MTE2, event_t(i));
+        wait_flag(PIPE_S, PIPE_MTE2, event_t(i));
+        wait_flag(PIPE_MTE3, PIPE_V, event_t(i));
+    }
+}
+
 __aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8>& targets) {
     Batch<bfloat16_t, 128> input;
     Batch<float, 32> cosine, sine;
@@ -2552,23 +2644,7 @@ __aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8
     postprocess(packed.data(), scales.data(), input.data(), weight.data(), cosine.data(), sine.data(), rows);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    const int64_t page_rows = args[kPublishScaleArg + 3];
-    auto cache = data<uint8_t>(args, kPublishScaleArg + 1);
-    auto cache_sf = data<uint8_t>(args, kPublishScaleArg);
-    for (int row = 0; row < rows;) {
-        const int64_t slot = targets.GetValue(row);
-        // Never span a page or reorder duplicate slots. Each scale word is
-        // produced in its own 32-byte UB row; pack those rows on the DMA.
-        const int64_t remaining = page_rows - slot % page_rows;
-        int run = 1;
-        while (row + run < rows && run < remaining && targets.GetValue(row + run) == slot + run)
-            ++run;
-        deep_gemm::copy_ub_to_gm(cache + slot * 64, packed.data() + row * 64, 1, run * 64, 0);
-        asc_copy_ub2gm_align(cache_sf + slot * 4, scales.data() + row * 32, run, 4,
-                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 4, 32);
-        pipe_barrier(PIPE_MTE3);
-        row += run;
-    }
+    store_index_rows(args, rows, targets, packed, scales);
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
 }
@@ -2605,6 +2681,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     TASSIGN(weight, 4864);
     GM<bfloat16_t, 128> weight_gm(data<bfloat16_t>(args, 1));
     TLOAD(weight, weight_gm);
+    // Prepared C1A and C2A mappings have one INT32 writer per slot. Raw INT64 slots may alias across tiles.
+    if (reinterpret_cast<__gm__ Tensor*>(args[4])->dtype == DataType::INT32) {
+        publish_compact_rows(args, weight);
+        pipe_barrier(PIPE_ALL);
+        return;
+    }
     int tokens = args[kPublishScaleArg + 2];
     int page_rows = args[kPublishScaleArg + 3];
     int worker = get_block_idx(args);
@@ -4697,6 +4779,49 @@ struct MQALogitsScheduler {
     }
 };
 
+#if defined(INDEXER_C1A_SCORE)
+// A C1A replay can have very few queries against a long KV history. Assign contiguous
+// portions of that history to spare groups, weighting the last Q block by its live rows.
+template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV>
+struct SplitKVMQALogitsScheduler : MQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV> {
+    using Base = MQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV>;
+    uint32_t begin, end, groups;
+
+    __aicore__ SplitKVMQALogitsScheduler(
+        uint32_t core_id, uint32_t queries, uint32_t keys, __gm__ uint32_t* ks, __gm__ uint32_t* ke,
+        uint32_t heads, uint32_t worker_count
+    ):
+        Base(core_id, queries, keys, ks, ke, heads, worker_count),
+        begin(core_id * queries), end(begin + queries), groups(worker_count) {
+        if (groups > this->num_q_blocks) {
+            this->current_q_block_idx = begin / (groups * kNumQTokensPerBlock);
+            this->workers = 1;
+        }
+    }
+
+    __aicore__ bool next_q_block(uint32_t& block, uint32_t& kv_base, uint32_t& splits) {
+        if (groups <= this->num_q_blocks)
+            return Base::next_q_block(block, kv_base, splits);
+
+        // Measure positions in units of 1/groups of a query. Intersect the worker's
+        // [begin, end) with each Q block and snap both boundaries to whole KV tiles.
+        while (this->get_q_base(this->current_q_block_idx) * groups < end &&
+               Base::next_q_block(block, kv_base, splits)) {
+            const uint32_t base = this->get_q_base(block) * groups;
+            const uint32_t width = this->get_num_q_tokens_in_block(block) * groups;
+            const uint32_t first = (max(begin, base) - base) * splits / width;
+            const uint32_t last = min(end - base, width) * splits / width;
+            if (first == last)
+                continue;
+            kv_base += first * SPLIT_KV;
+            splits = last - first;
+            return true;
+        }
+        return false;
+    }
+};
+#endif
+
 } // namespace deep_gemm
 
 namespace deep_gemm {
@@ -4720,7 +4845,11 @@ __aicore__ inline void mqa_logits_impl(
     dcci(reinterpret_cast<__gm__ void*>(cu_seq_len_k_start), cache_line_t::ENTIRE_DATA_CACHE);
     constexpr uint32_t kNumQTokensPerBlock = 8 * kMadM / kNumHeads;
     const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
+#if defined(INDEXER_C1A_SCORE)
+        return SplitKVMQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV>(
+#else
         return MQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV>(
+#endif
             core_id, num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, kNumHeads, workers);
     };
     mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, kMadM, kNumCDStages,
@@ -5219,9 +5348,14 @@ __aicore__ inline __attribute__((always_inline)) void candidate_block_max(__gm__
     auto output = reinterpret_cast<__gm__ Tensor*>(args[2]);
     const uint32_t max_len = static_cast<uint32_t>(scores->shapes[1]);
     const uint32_t workers = get_block_num(args);
-    __ubuf__ bfloat16_t logits[kMaxTokens];
-    __ubuf__ float maxima[kMaxBlocks];
-    __ubuf__ bfloat16_t packed[kMaxBlocks];
+    // Pipeline 16K-token chunks. Each 44 KiB stage owns its input, reduction scratch and output
+    // until MTE3 finishes the write, so other stages can load and reduce without a pipe barrier.
+    constexpr uint32_t kStages = 4;
+    __ubuf__ bfloat16_t logits[kStages][kMaxTokens];
+    __ubuf__ float maxima[kStages][kMaxBlocks];
+    __ubuf__ bfloat16_t packed[kStages][kMaxBlocks];
+    uint32_t stage = 0;
+    set_flags<PIPE_MTE3, PIPE_MTE2, kStages>();
     for (uint32_t row = get_block_idx(args); row < active; row += workers) {
         const uint32_t raw_len = data<uint32_t>(args, 1)[row];
         const uint32_t valid_len = raw_len < max_len ? raw_len : max_len;
@@ -5230,24 +5364,53 @@ __aicore__ inline __attribute__((always_inline)) void candidate_block_max(__gm__
         for (uint32_t token_begin = 0; token_begin < valid_len; token_begin += kMaxTokens) {
             const uint32_t tokens = valid_len - token_begin < kMaxTokens ? valid_len - token_begin : kMaxTokens;
             const uint32_t block_begin = token_begin >> kBlockSizeBits;
-            copy_gm_to_ub(logits, data<bfloat16_t>(args, 0) + row * scores->strides[0] + token_begin,
+            const auto event = static_cast<event_t>(stage);
+            asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event);
+            copy_gm_to_ub(logits[stage], data<bfloat16_t>(args, 0) + row * scores->strides[0] + token_begin,
                           1, tokens, 0);
-            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            block_max_8(packed, logits, maxima, tokens, block_begin, last_block);
-            asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, event);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, event);
+            block_max_8(packed[stage], logits[stage], maxima[stage], tokens, block_begin, last_block);
+            asc_sync_notify(PIPE_V, PIPE_MTE3, event);
+            asc_sync_wait(PIPE_V, PIPE_MTE3, event);
             copy_ub_to_gm(data<bfloat16_t>(args, 2) + row * output->strides[0] + block_begin,
-                          packed, 1, (tokens + kBlockSize - 1) >> kBlockSizeBits, 0);
-            // The next chunk reuses both the logits and packed output buffers.
-            asc_sync();
+                          packed[stage], 1, (tokens + kBlockSize - 1) >> kBlockSizeBits, 0);
+            asc_sync_notify(PIPE_MTE3, PIPE_MTE2, event);
+            stage = (stage + 1) % kStages;
         }
+    }
+    wait_flags<PIPE_MTE3, PIPE_MTE2, kStages>();
+}
+
+// Convert compact TopK positions to gathered KV indices, preserving -1 padding.
+__simd_vf__ inline void restore_candidate_row(
+    __ubuf__ int32_t* indices, __ubuf__ int32_t* blocks, uint32_t width, uint32_t capacity, int32_t offset
+) {
+    const auto full = pset_b32(PAT_ALL);
+    vector_int32_t invalid, low_bits;
+    vdup(invalid, -1, full, MODE_ZEROING);
+    vdup(low_bits, static_cast<int32_t>(kBlockSize - 1), full, MODE_ZEROING);
+    uint32_t remaining = width;
+    for (uint16_t i = 0; i < (width + 63) / 64; ++i) {
+        const auto live = plt_b32(remaining, POST_UPDATE);
+        vector_int32_t compact, candidate, within, restored;
+        vector_uint32_t slot;
+        vector_bool in_bounds, valid;
+        vlds(compact, indices, i * 64, NORM);
+        // The unsigned range check also rejects negative compact positions.
+        vshrs(slot, reinterpret_cast<vector_uint32_t&>(compact), kBlockSizeBits, live, MODE_ZEROING);
+        vcmps_lt(in_bounds, slot, capacity, live);
+        vgather2(candidate, blocks, slot, in_bounds);
+        vand(within, compact, low_bits, live, MODE_ZEROING);
+        vcmps_ge(valid, candidate, 0, in_bounds);
+        vshls(restored, candidate, kBlockSizeBits, valid, MODE_ZEROING);
+        vadd(restored, restored, within, valid, MODE_ZEROING);
+        vadds(restored, restored, offset, valid, MODE_ZEROING);
+        vsel(restored, restored, invalid, valid);
+        vsts(restored, indices, i * 64, NORM_B32, live);
     }
 }
 
-// DeepInfer pools are sorted, unique prefixes followed by -1. Only the last
-// visible block can be partial; find its rank without scanning the padded row.
-// Map compact indices through the candidate pool and add the optional gathered KV base.
 __aicore__ inline __attribute__((always_inline)) void restore_candidate_indices(__gm__ int64_t* args) {
     auto indices_tensor = reinterpret_cast<__gm__ Tensor*>(args[0]);
     auto restored_tensor = reinterpret_cast<__gm__ Tensor*>(args[3]);
@@ -5256,41 +5419,75 @@ __aicore__ inline __attribute__((always_inline)) void restore_candidate_indices(
     const uint32_t block_size = static_cast<uint32_t>(args[5]);
     const bool has_offset = args[4] != 0;
     const uint32_t workers = get_block_num(args);
-    __ubuf__ int32_t indices[kIndexWidth];
-    __ubuf__ int32_t blocks[kMaxBlocks];
-    for (uint32_t row = get_block_idx(args); row < active; row += workers) {
-        const uint32_t capacity = min(kMaxBlocks, static_cast<uint32_t>(candidates->shapes[1]));
-        const uint32_t width = indices_tensor->shapes[1] < kIndexWidth ? indices_tensor->shapes[1] : kIndexWidth;
-        copy_gm_to_ub(indices, data<int32_t>(args, 0) + row * indices_tensor->strides[0], 1, width, 0);
-        copy_gm_to_ub(blocks, data<int32_t>(args, 1) + row * candidates->strides[0], 1, capacity, 0);
-        asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
-        asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    if (block_size != kBlockSize)
+        return;
+    const uint32_t capacity = min(kMaxBlocks, static_cast<uint32_t>(candidates->shapes[1]));
+    const uint32_t width = min(kIndexWidth, static_cast<uint32_t>(indices_tensor->shapes[1]));
+    // Double-buffer rows so the next candidate pool can load during the current gather.
+    __ubuf__ int32_t indices[2][kIndexWidth];
+    __ubuf__ int32_t blocks[2][kMaxBlocks];
+    const uint32_t first = get_block_idx(args);
+    for (uint32_t row = first, stage = 0; row < active; row += workers, stage ^= 1) {
+        const auto event = static_cast<event_t>(stage);
+        if (row >= first + 2 * workers)
+            asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event);
+        copy_gm_to_ub(indices[stage], data<int32_t>(args, 0) + row * indices_tensor->strides[0], 1, width, 0);
+        copy_gm_to_ub(blocks[stage], data<int32_t>(args, 1) + row * candidates->strides[0], 1, capacity, 0);
+        asc_sync_notify(PIPE_MTE2, PIPE_V, event);
         const int32_t offset = has_offset ? data<int32_t>(args, 2)[row] : 0;
-        const int32_t signed_block_size = static_cast<int32_t>(block_size);
-        const int32_t signed_capacity = static_cast<int32_t>(capacity);
-        for (uint32_t i = 0; i < width; ++i) {
-            const int32_t compact = indices[i];
-            if (compact >= 0 && compact < signed_capacity * signed_block_size) {
-                const int32_t block = compact / signed_block_size;
-                const int32_t candidate = blocks[block];
-                indices[i] = candidate < 0 ? -1
-                    : candidate * signed_block_size + compact % signed_block_size + offset;
-            } else {
-                indices[i] = -1;
-            }
-        }
-        asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
-        copy_ub_to_gm(data<int32_t>(args, 3) + row * restored_tensor->strides[0], indices, 1, width, 0);
-        // The next row's load reuses indices while this store is in flight.
-        if (row + workers < active) {
-            asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-            asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        }
+        asc_sync_wait(PIPE_MTE2, PIPE_V, event);
+        restore_candidate_row(indices[stage], blocks[stage], width, capacity, offset);
+        asc_sync_notify(PIPE_V, PIPE_MTE3, event);
+        asc_sync_wait(PIPE_V, PIPE_MTE3, event);
+        copy_ub_to_gm(data<int32_t>(args, 3) + row * restored_tensor->strides[0], indices[stage], 1, width, 0);
+        if (row + 2 * workers < active)
+            asc_sync_notify(PIPE_MTE3, PIPE_MTE2, event);
     }
 }
 
-// Translate the strictly increasing prefix once. Metadata and TopK share its exact token count.
+// A non-increasing or out-of-range ID ends the prefix before that block.
+// The last visible block can also end the prefix partway through its eight tokens.
+__simd_vf__ inline void prepare_candidate_row(
+    __ubuf__ int32_t* blocks, __ubuf__ int32_t* absolute, __ubuf__ int32_t* count,
+    uint32_t limit, uint32_t length, int32_t base
+) {
+    const auto full = pset_b32(PAT_ALL);
+    const uint32_t last = (length - 1) >> kBlockSizeBits;
+    const int32_t tail = length - last * kBlockSize;
+    vector_int32_t lanes, negative, end, bound;
+    vci(lanes, 0, INC_ORDER);
+    vdup(negative, -1, full, MODE_ZEROING);
+    vdup(bound, static_cast<int32_t>(limit * kBlockSize), full, MODE_ZEROING);
+    end = bound;
+    uint32_t remaining = limit;
+    for (uint16_t i = 0; i < (limit + 63) / 64; ++i) {
+        const auto live = plt_b32(remaining, POST_UPDATE);
+        vector_int32_t ids, column, prev_column, previous, translated, pos, stop;
+        vector_bool has_previous, in_range, valid, is_last;
+        vlds(ids, blocks, i * 64, NORM);
+        vadds(column, lanes, static_cast<int32_t>(i * 64), full, MODE_ZEROING);
+        vcmps_gt(has_previous, column, 0, live);
+        vadds(prev_column, column, -1, has_previous, MODE_ZEROING);
+        vgather2(previous, blocks, reinterpret_cast<vector_uint32_t&>(prev_column), has_previous);
+        vsel(previous, previous, negative, has_previous);
+        vcmps_le(in_range, reinterpret_cast<vector_uint32_t&>(ids), last, live);
+        vcmp_gt(valid, ids, previous, in_range);
+        vadds(translated, ids, base, valid, MODE_ZEROING);
+        vsts(translated, absolute, i * 64, NORM_B32, live);
+
+        vshls(pos, column, kBlockSizeBits, full, MODE_ZEROING);
+        vcmps_eq(is_last, ids, static_cast<int32_t>(last), valid);
+        vadds(stop, pos, tail, full, MODE_ZEROING);
+        vsel(stop, stop, bound, is_last);
+        vsel(stop, stop, pos, valid);
+        vmin(end, end, stop, full, MODE_ZEROING);
+    }
+    vector_int32_t minimum;
+    vcmin(minimum, end, full, MODE_ZEROING);
+    vsts(minimum, count, 0, NORM_B32, pset_b32(PAT_VL1));
+}
+
+// Metadata and TopK share the compact token count, which bounds all reads of absolute blocks.
 __aicore__ inline void prepare_candidate_blocks(__gm__ int64_t* args) {
     const auto candidates = reinterpret_cast<__gm__ Tensor*>(args[0]);
     const auto output = reinterpret_cast<__gm__ Tensor*>(args[4]);
@@ -5298,38 +5495,33 @@ __aicore__ inline void prepare_candidate_blocks(__gm__ int64_t* args) {
     const uint32_t total_k = static_cast<uint32_t>(args[7]);
     const uint32_t workers = get_block_num(args);
     const uint32_t capacity = min(kMaxBlocks, static_cast<uint32_t>(candidates->shapes[1]));
-    __ubuf__ int32_t blocks[kMaxBlocks];
-    for (uint32_t row = get_block_idx(args); row < active; row += workers) {
+    __ubuf__ int32_t blocks[2][kMaxBlocks];
+    __ubuf__ int32_t absolute[2][kMaxBlocks];
+    __ubuf__ int32_t count[2][64];
+    const uint32_t first = get_block_idx(args);
+    for (uint32_t row = first, stage = 0; row < active; row += workers, stage ^= 1) {
+        const auto event = static_cast<event_t>(stage);
+        if (row >= first + 2 * workers)
+            asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event);
         const uint32_t start = data<uint32_t>(args, 1)[row];
         const uint32_t end = min(total_k, data<uint32_t>(args, 2)[row]);
         const uint32_t length = end > start ? min(end - start, data<uint32_t>(args, 3)[row]) : 0;
         const uint32_t limit = min(capacity, (length + kBlockSize - 1) / kBlockSize);
-        uint32_t count = 0;
-        if (limit) {
-            copy_gm_to_ub(blocks, data<int32_t>(args, 0) + row * candidates->strides[0], 1, limit, 0);
-            asc_sync_notify(PIPE_MTE2, PIPE_S, EVENT_ID0);
-            asc_sync_wait(PIPE_MTE2, PIPE_S, EVENT_ID0);
-            int32_t previous = -1;
-            uint32_t valid = 0;
-            for (; valid < limit; ++valid) {
-                const int32_t id = blocks[valid];
-                if (id <= previous || static_cast<uint32_t>(id) > (length - 1) / kBlockSize)
-                    break;
-                blocks[valid] = start / kBlockSize + id;
-                previous = id;
-            }
-            if (valid) {
-                count = (valid - 1) * kBlockSize + min(kBlockSize, length - previous * kBlockSize);
-                asc_sync_notify(PIPE_S, PIPE_MTE3, EVENT_ID0);
-                asc_sync_wait(PIPE_S, PIPE_MTE3, EVENT_ID0);
-                copy_ub_to_gm(data<int32_t>(args, 4) + row * output->strides[0], blocks, 1, valid, 0);
-                if (row + workers < active) {
-                    asc_sync_notify(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-                    asc_sync_wait(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-                }
-            }
-        }
-        publish_count(data<int32_t>(args, 5) + row, count);
+        if (limit)
+            copy_gm_to_ub(blocks[stage], data<int32_t>(args, 0) + row * candidates->strides[0], 1, limit, 0);
+        asc_sync_notify(PIPE_MTE2, PIPE_V, event);
+        asc_sync_wait(PIPE_MTE2, PIPE_V, event);
+        if (limit)
+            prepare_candidate_row(blocks[stage], absolute[stage], count[stage], limit, length, start / kBlockSize);
+        else
+            fill_count(count[stage], 0);
+        asc_sync_notify(PIPE_V, PIPE_MTE3, event);
+        asc_sync_wait(PIPE_V, PIPE_MTE3, event);
+        if (limit)
+            copy_ub_to_gm(data<int32_t>(args, 4) + row * output->strides[0], absolute[stage], 1, limit, 0);
+        copy_ub_to_gm(data<int32_t>(args, 5) + row, count[stage], 1, 1, 0);
+        if (row + 2 * workers < active)
+            asc_sync_notify(PIPE_MTE3, PIPE_MTE2, event);
     }
 }
 
@@ -5416,20 +5608,56 @@ __aicore__ inline __gm__ T* data(__gm__ int64_t* args, int slot) {
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
+constexpr uint32_t kKeyWords = 16;
+constexpr uint32_t kRun = 64;  // One vector of slots fits both 64- and 128-row cache pages.
+constexpr uint32_t kTile = 1024;
+
+// Validate each run independently. Pages may be scattered, and a request boundary
+// or a padded slot can interrupt a run even when its endpoints look contiguous.
+__simd_vf__ inline void check_runs(__ubuf__ int32_t* slots, __ubuf__ int32_t* irregular, uint32_t rows) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    vector_int32_t lane, bad, one;
+    asc_arange(lane, 0);
+    asc_duplicate_scalar(bad, 0);
+    asc_duplicate_scalar(one, 1);
+    for (uint32_t row = 0; row < rows; row += kRun) {
+        vector_int32_t ids, base, expected;
+        vector_bool negative, mismatch;
+        asc_loadalign(ids, slots + row);
+        asc_duplicate(base, ids, all);
+        asc_add(expected, base, lane, all);
+        asc_lt_scalar(negative, ids, 0, all);
+        asc_ne(mismatch, ids, expected, all);
+        asc_or(mismatch, mismatch, negative, all);
+        asc_select(bad, one, bad, mismatch);
+    }
+    asc_reduce_max(bad, bad, all);
+    asc_storealign_1st(irregular, bad);
+}
+
+__simd_vf__ inline void split_scale_pairs(__ubuf__ uint32_t* pairs, __ubuf__ uint16_t* planes, uint32_t rows) {
+    const auto all = asc_create_mask_b32(PAT_ALL);
+    for (uint32_t row = 0; row < rows; row += kRun) {
+        vector_uint32_t low, high;
+        asc_loadalign(low, pairs + row);
+        asc_shiftright_scalar(high, low, 16, all);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ uint32_t*>(planes + row), low, all);
+        asc_storealign_pack(reinterpret_cast<__ubuf__ uint32_t*>(planes + kTile + row), high, all);
+    }
+}
+
 // Sixteen lanes move one 64-byte key. Lane zero also publishes its two scale pairs.
 __simt_vf__ __launch_bounds__(256) inline void gather_index_rows(
     __gm__ int32_t* slots, __gm__ uint32_t* cache, __gm__ uint32_t* cache_sf,
-    __gm__ uint32_t* keys, __gm__ uint16_t* scales,
-    uint32_t rows, uint32_t scale_stride, uint32_t pair_stride,
-    uint32_t worker, uint32_t workers
+    __gm__ uint32_t* keys, __gm__ uint16_t* scales, __gm__ uint32_t* sparse_copy,
+    uint32_t rows, uint32_t scale_stride, uint32_t pair_stride
 ) {
     if (threadIdx.x == 0)
         asc_dcci_entire(slots);
     asc_syncthreads();
-    constexpr uint32_t kKeyWords = 16;
     constexpr uint32_t kRows = 256 / kKeyWords;
     const uint32_t word = threadIdx.x % kKeyWords;
-    for (uint32_t row = worker * kRows + threadIdx.x / kKeyWords; row < rows; row += workers * kRows) {
+    for (uint32_t row = threadIdx.x / kKeyWords; row < rows; row += kRows) {
         const int32_t slot = slots[row];
         uint32_t payload = 0;
         uint32_t sf = 0;
@@ -5442,6 +5670,8 @@ __simt_vf__ __launch_bounds__(256) inline void gather_index_rows(
         if (word == 0) {
             scales[row * scale_stride] = static_cast<uint16_t>(sf);
             scales[row * scale_stride + pair_stride] = static_cast<uint16_t>(sf >> 16);
+            if (sparse_copy)
+                sparse_copy[row] = sf;
         }
     }
     asc_threadfence();
@@ -5459,12 +5689,67 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* launch_args) {
     // Dense has two planes of scale pairs. Sparse interleaves the pairs in each row.
     const uint32_t stride = sf->strides[0] / sizeof(uint16_t);
     const uint32_t pair_stride = sf->shapes[1] == 2 ? rows * stride : 1;
-    cce::async_invoke<gather_index_rows>(
-        cce::dim3(256), data<int32_t>(args, 0), reinterpret_cast<__gm__ uint32_t*>(data<uint8_t>(args, 1)), cache_sf,
-        reinterpret_cast<__gm__ uint32_t*>(data<uint8_t>(args, 2)),
-        reinterpret_cast<__gm__ uint16_t*>(data<uint8_t>(args, 3)),
-        rows, stride, pair_stride, get_block_idx(launch_args), get_block_num(launch_args));
-    asc_sync_pipe(PIPE_ALL);
+    auto slots = data<int32_t>(args, 0);
+    auto cache = reinterpret_cast<__gm__ uint32_t*>(data<uint8_t>(args, 1));
+    auto keys = reinterpret_cast<__gm__ uint32_t*>(data<uint8_t>(args, 2));
+    auto scales = reinterpret_cast<__gm__ uint16_t*>(data<uint8_t>(args, 3));
+    // C1A Full reserves a second four bytes per key after the dense planes.
+    // Keep the original interleaved scales there for every sparse reindex layer.
+    const bool share = sf->shapes[1] == 2 && sf->shapes[0] == 4 * rows;
+    const uint32_t worker = get_block_idx(launch_args), workers = get_block_num(launch_args);
+    const uint32_t runs = (rows + kRun - 1) / kRun;
+    uint32_t begin = runs * worker / workers * kRun;
+    const uint32_t end = worker + 1 == workers ? rows : runs * (worker + 1) / workers * kRun;
+    __ubuf__ int32_t ids[kTile], irregular[8];
+    __ubuf__ uint32_t values[kTile * kKeyWords], pairs[kTile];
+    __ubuf__ uint16_t planes[2 * kTile];
+    while (begin < end) {
+        const uint32_t remaining = end - begin;
+        uint32_t count = remaining > kTile ? kTile : remaining;
+        bool contiguous = count >= kRun && sf->strides[0] == sf->shapes[1];
+        if (contiguous) {
+            count = count / kRun * kRun;
+            asc_copy_gm2ub_align(ids, slots + begin, count * sizeof(int32_t));
+            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            check_runs(ids, irregular, count);
+            asc_sync_notify(PIPE_V, PIPE_S, EVENT_ID0);
+            asc_sync_wait(PIPE_V, PIPE_S, EVENT_ID0);
+            contiguous = irregular[0] == 0;
+        }
+        auto dst = keys + static_cast<uint64_t>(begin) * kKeyWords;
+        auto dst_sf = scales + begin * stride;
+        auto sparse_copy = share ? reinterpret_cast<__gm__ uint32_t*>(scales) + rows + begin : nullptr;
+        if (contiguous) {
+            // Gather whole runs into UB, then write one contiguous tile.
+            for (uint32_t row = 0; row < count; row += kRun) {
+                const uint64_t slot = ids[row];
+                asc_copy_gm2ub_align(values + row * kKeyWords, cache + slot * kKeyWords, kRun * 64);
+                asc_copy_gm2ub_align(pairs + row, cache_sf + slot, kRun * sizeof(uint32_t));
+            }
+            asc_sync_notify(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            asc_sync_wait(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            asc_copy_ub2gm_align(dst, values, count * 64);
+            if (sparse_copy)
+                asc_copy_ub2gm_align(sparse_copy, pairs, count * sizeof(uint32_t));
+            if (sf->shapes[1] == 2) {
+                asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                split_scale_pairs(pairs, planes, count);
+                asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                asc_copy_ub2gm_align(dst_sf, planes, count * sizeof(uint16_t));
+                asc_copy_ub2gm_align(dst_sf + pair_stride, planes + kTile, count * sizeof(uint16_t));
+            } else {
+                asc_copy_ub2gm_align(reinterpret_cast<__gm__ uint32_t*>(dst_sf), pairs, count * sizeof(uint32_t));
+            }
+        } else {
+            cce::async_invoke<gather_index_rows>(
+                cce::dim3(256), slots + begin, cache, cache_sf, dst, dst_sf, sparse_copy, count, stride, pair_stride);
+        }
+        asc_sync_pipe(PIPE_ALL);
+        begin += count;
+    }
 }
 #endif
 
