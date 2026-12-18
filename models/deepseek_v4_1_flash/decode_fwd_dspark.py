@@ -48,13 +48,14 @@ from engram import (
 from hc import hc_head_norm, hc_head_norm_store
 from lm_head import DECODE_HEAD_ALIGNMENT, VOCAB, lm_head
 import lm_head as head
-from dspark_drafter import DRAFT_WEIGHT_BANK_SIZE, dspark_kv, dspark_query
+from dspark_attn import MAIN_IN as DRAFT_MAIN_IN, decode_dspark_kv
+from dspark_drafter import DRAFT_WEIGHT_BANK_SIZE, dspark_query
 from sample import COMPACT_POOL_ROWS as POOL_ROWS, COMPACT_TOPK as COMPACT_K
 from sample import dspark_rejection_sample, pad_logits
 from markov import markov_propose, pad_proposal_hidden
 
 from qkv_proj_rope import (
-    KV_BALANCED_M_TILE, NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, PROJ_M_TILE, zero_qkv_proj_weights,
+    NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, zero_qkv_proj_weights,
 )
 from input_pack import VOCAB_DYN
 from decode_metadata import (
@@ -66,12 +67,6 @@ from decode_metadata import (
 ROWS = DECODE_SEQ
 TARGET_ROWS = DECODE_BATCH * ROWS
 PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
-DRAFT_PROJ_M_TILE, DRAFT_PROJ_MAD_N, DRAFT_PROJ_N_PAD, DRAFT_PROJ_SCALE_K = draft.dspark_proj_tiling(TARGET_ROWS)
-DRAFT_PROJ_SINGLE_M = TARGET_ROWS <= DRAFT_PROJ_M_TILE
-DRAFT_CONTEXT_KV_M_TILE = draft.CONTEXT_DECODE_M_TILE if TARGET_ROWS <= 256 else (
-    KV_BALANCED_M_TILE if 4 * PROJ_M_TILE < TARGET_ROWS <= 4 * KV_BALANCED_M_TILE else PROJ_M_TILE
-)
-DRAFT_CONTEXT_KV_N_TILE = draft.CONTEXT_DECODE_N_TILE if TARGET_ROWS <= 256 else 64
 D = FLASH.hidden_size
 HC_MULT = FLASH.hc_mult
 DRAFT_MOE_TOKENS = draft.MOE_TOKENS
@@ -133,7 +128,6 @@ STATE_OPS_ROPE_ROWS_DYN = state_ops.ROPE_ROWS_DYN
 STATE_OPS_ROPE_HALF = state_ops.ROPE_HALF
 STATE_OPS_DSPARK_QUERY_WIDTH = state_ops.DSPARK_QUERY_WIDTH
 DRAFT_EP_SIZE = draft.C.EP_SIZE
-DRAFT_MAIN_IN = draft.MAIN_IN
 DRAFT_B_DYN = draft.B_DYN
 DRAFT_VOCAB = draft.VOCAB
 DRAFT_MIX_HC = draft.MIX_HC
@@ -435,13 +429,11 @@ def _decode_fwd_dspark_body(
     )
 
     # Write draft KV for the accepted context.
-    dspark_kv(
+    decode_dspark_kv(
         target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
-        attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin,
+        submitted_rows, context_slots, context_rope_cos, context_rope_sin,
         draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
-        DRAFT_WEIGHT_BANK_SIZE, DRAFT_PROJ_M_TILE, DRAFT_PROJ_MAD_N, DRAFT_PROJ_N_PAD, DRAFT_PROJ_SCALE_K,
-        DRAFT_PROJ_SINGLE_M, DRAFT_CONTEXT_KV_M_TILE, DRAFT_CONTEXT_KV_N_TILE, draft.CONTEXT_DECODE_PUBLISH_ROW_TILE,
-        proj_dynamic=False, prefill_context=False,
+        DRAFT_WEIGHT_BANK_SIZE,
     )
     if LM_HEAD_TP_SIZE > 1:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):
