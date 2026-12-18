@@ -25,6 +25,7 @@ from gemm import (
     MX_M_TILE, MX_K_TILE,
     golden_gemm_bf16_via_mxfp8_to_bf16_sequential, golden_mxfp8_linear_grouped_sum,
 )
+from qkv_lora_packed import QKV_CLUSTERS, QKV_TILE_ROWS, qkv_lora_incore
 from rmsnorm import EPS, golden_rms_norm
 
 
@@ -2160,21 +2161,33 @@ def qkv_proj(
     wqkv: pl.Tensor, rope_table: pl.Tensor, positions: pl.Tensor, slots: pl.Tensor,
     window_cache: pl.InOut[pl.Tensor], rows: pl.Scalar[pl.INDEX], query: pl.Out[pl.Tensor],
     deps: pl.Array[1, pl.TASK_ID], dep_count: pl.constexpr,
+    query_width: pl.constexpr,
 ):
     """Project logical rows using a contiguous INT16 scale backing and native RoPE metadata."""
-    qkv = pl.create_tensor([rows, QKV_WIDTH], dtype=pl.BF16)
-    qa = pl.create_tensor([rows, Q_LORA], dtype=pl.FP8E4M3FN)
-    qa_scales = pl.create_tensor([rows, Q_LORA // 64], dtype=pl.INT16)
-
     clusters = pl.system.available_cluster_count()
     workers = pl.min(NATIVE_CORES, pl.min(clusters, pl.max(1, pl.system.available_aiv_count() // 2)))
-    with pl.spmd(
-        workers, sync_start=True, name_hint="qkv_proj", deps=[deps[i] for i in range(dep_count)],
-    ):
-        _qkv_proj(
-            payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
-            window_cache, qkv, qa, qa_scales, query,
-        )
+    if rows == QKV_TILE_ROWS and workers == QKV_CLUSTERS:
+        if query_width == QUERY_WIDTH:
+            query, window_cache = qkv_lora_incore(
+                payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
+                query, window_cache, QKV_TILE_ROWS, 128, 256, QUERY_WIDTH, 1, 64, deps, dep_count,
+            )
+        else:
+            query, window_cache = qkv_lora_incore(
+                payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
+                query, window_cache, QKV_TILE_ROWS, 128, 256, QUERY_WIDTH + INDEX_QUERY_WIDTH, 2, 64, deps, dep_count,
+            )
+    else:
+        qkv = pl.create_tensor([rows, QKV_WIDTH], dtype=pl.BF16)
+        qa = pl.create_tensor([rows, Q_LORA], dtype=pl.FP8E4M3FN)
+        qa_scales = pl.create_tensor([rows, Q_LORA // 64], dtype=pl.INT16)
+        with pl.spmd(
+            workers, sync_start=True, name_hint="qkv_proj", deps=[deps[i] for i in range(dep_count)],
+        ):
+            _qkv_proj(
+                payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
+                window_cache, qkv, qa, qa_scales, query,
+            )
     return query
 
 
