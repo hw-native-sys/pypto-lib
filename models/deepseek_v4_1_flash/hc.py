@@ -1478,6 +1478,7 @@ def _project_cube(weight: pl.Tensor, partials: pl.Out[pl.Tensor], rows: pl.Scala
     pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 3)
     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return partials
 
 
