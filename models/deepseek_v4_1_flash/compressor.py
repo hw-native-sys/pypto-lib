@@ -36,6 +36,8 @@ C1A_PROJ_N_TILE = 64
 C1A_PROJ_K_TILE = 512
 C2A_PROJ_M_TILE = 80
 C2A_PROJ_K_TILE = 256
+# Both large prefill tiles produce 32 output blocks per 2048 active rows.
+PREFILL_PROJ_WAVE_ROWS = 2048
 
 
 @pl.jit.inline(auto_scope=False)
@@ -46,10 +48,13 @@ def c1a_compressor_project(
     num_tokens: pl.Scalar[pl.INT32],
     m_tile: pl.constexpr,
     n_tile: pl.constexpr,
+    k_tile: pl.constexpr,
+    row_tiles_per_group: pl.constexpr,
     weight_cache: pl.constexpr,
 ):
     """Project NZ weights with full-height Cube tiles and store active rows."""
-    row_groups = (num_tokens + 2 * m_tile - 1) // (2 * m_tile)
+    group_rows = row_tiles_per_group * m_tile
+    row_groups = (num_tokens + group_rows - 1) // group_rows
     workers = pl.max(pl.min(row_groups * (HEAD_DIM // n_tile), pl.system.available_cluster_count()), 1)
     with pl.spmd(workers, name_hint="proj_cmp") as projected:
         with pl.at(level=pl.Level.CORE_GROUP):
@@ -62,19 +67,19 @@ def c1a_compressor_project(
                 row = row_block * m_tile
                 rows = pl.max(pl.min(m_tile, num_tokens - row), 0)
                 a = pl.load(
-                    source, [row, 0], [m_tile, C1A_PROJ_K_TILE],
-                    valid_shape=[rows, C1A_PROJ_K_TILE], target_memory=pl.Mem.Mat,
+                    source, [row, 0], [m_tile, k_tile],
+                    valid_shape=[rows, k_tile], target_memory=pl.Mem.Mat,
                 )
-                b = pl.load(weight, [0, col], [C1A_PROJ_K_TILE, n_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
-                full_a = pl.set_validshape(a, m_tile, C1A_PROJ_K_TILE)
+                b = pl.load(weight, [0, col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
+                full_a = pl.set_validshape(a, m_tile, k_tile)
                 acc = pl.matmul(full_a, b)
-                for k in pl.pipeline(C1A_PROJ_K_TILE, D, C1A_PROJ_K_TILE, stage=2):
+                for k in pl.pipeline(k_tile, D, k_tile, stage=2):
                     a = pl.load(
-                        source, [row, k], [m_tile, C1A_PROJ_K_TILE],
-                        valid_shape=[rows, C1A_PROJ_K_TILE], target_memory=pl.Mem.Mat,
+                        source, [row, k], [m_tile, k_tile],
+                        valid_shape=[rows, k_tile], target_memory=pl.Mem.Mat,
                     )
-                    b = pl.load(weight, [k, col], [C1A_PROJ_K_TILE, n_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
-                    full_a = pl.set_validshape(a, m_tile, C1A_PROJ_K_TILE)
+                    b = pl.load(weight, [k, col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
+                    full_a = pl.set_validshape(a, m_tile, k_tile)
                     acc = pl.matmul_acc(acc, full_a, b)
                 value = pl.set_validshape(acc, rows, n_tile)
                 output = pl.store(value, [row, col], output)
@@ -293,7 +298,8 @@ def _c1a_publish_body(
         for lane in pl.range(count):
             token = base + lane
             slot = pl.tile.read(slot_tile, [lane])
-            owner = pl.cast(slot // 128, pl.INDEX) % workers
+            # Two cache rows occupy nine 64-byte lines, so keep each pair on one worker.
+            owner = pl.cast(slot // 2, pl.INDEX) % workers
             if slot < 0:
                 owner = token // 8 % workers
             if owner == worker:
@@ -356,7 +362,7 @@ def c1a_compressor_publish(
     """Normalize and publish MXFP4 rows while retaining the unrotated latent."""
     active_tokens = pl.cast(num_tokens, pl.INT32)
     row_groups = (active_tokens + 2 * C1A_PROJ_M_TILE - 1) // (2 * C1A_PROJ_M_TILE)
-    workers = pl.max(pl.min(pl.min(active_tokens, row_groups * 8), pl.system.available_cluster_count()), 1)
+    workers = pl.max(pl.min(pl.min(active_tokens, row_groups * 8), pl.system.available_aiv_count()), 1)
     flat_cache = pl.reshape(cache, [pl.tensor.dim(cache, 0) * 128, COMPRESSED_CACHE_BYTES])
     # Both fields share the physical cache row pitch.
     scale_cache = flat_cache
@@ -378,23 +384,24 @@ def _c2a_compressor_project_tile(
     row: pl.Scalar[pl.INDEX],
     col: pl.Scalar[pl.INDEX],
     rows: pl.Scalar[pl.INDEX],
+    m_tile: pl.constexpr,
     n_tile: pl.constexpr,
     weight_cache: pl.constexpr,
 ):
     a = pl.load(
-        x, [row, 0], [C2A_PROJ_M_TILE, C2A_PROJ_K_TILE],
+        x, [row, 0], [m_tile, C2A_PROJ_K_TILE],
         valid_shape=[rows, C2A_PROJ_K_TILE], target_memory=pl.Mem.Mat,
     )
     b = pl.load(weight, [0, col], [C2A_PROJ_K_TILE, n_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
-    a_full = pl.set_validshape(a, C2A_PROJ_M_TILE, C2A_PROJ_K_TILE)
+    a_full = pl.set_validshape(a, m_tile, C2A_PROJ_K_TILE)
     acc = pl.matmul(a_full, b)
     for k in pl.pipeline(C2A_PROJ_K_TILE, D, C2A_PROJ_K_TILE, stage=2):
         a = pl.load(
-            x, [row, k], [C2A_PROJ_M_TILE, C2A_PROJ_K_TILE],
+            x, [row, k], [m_tile, C2A_PROJ_K_TILE],
             valid_shape=[rows, C2A_PROJ_K_TILE], target_memory=pl.Mem.Mat,
         )
         b = pl.load(weight, [k, col], [C2A_PROJ_K_TILE, n_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
-        a_full = pl.set_validshape(a, C2A_PROJ_M_TILE, C2A_PROJ_K_TILE)
+        a_full = pl.set_validshape(a, m_tile, C2A_PROJ_K_TILE)
         acc = pl.matmul_acc(acc, a_full, b)
     value = pl.set_validshape(acc, rows, n_tile)
     output = pl.store(value, [row, col], output)
@@ -409,24 +416,29 @@ def c2a_compressor_project(
     kv_out: pl.Tensor,
     score_out: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
+    m_tile: pl.constexpr,
     n_tile: pl.constexpr,
     weight_cache: pl.constexpr,
 ):
     """Project KV and gate with NZ BF16 weights and FP32 Cube output."""
-    blocks = (num_tokens + C2A_PROJ_M_TILE - 1) // C2A_PROJ_M_TILE * (2 * HEAD_DIM // n_tile)
+    blocks = (num_tokens + m_tile - 1) // m_tile * (2 * HEAD_DIM // n_tile)
     workers = pl.max(pl.min(blocks, pl.system.available_cluster_count()), 1)
     with pl.spmd(workers, name_hint="proj_cmp"):
         worker = pl.tile.get_block_idx()
         for block in pl.range(worker, blocks, workers):
-            row = block // (2 * HEAD_DIM // n_tile) * C2A_PROJ_M_TILE
-            rows = pl.min(C2A_PROJ_M_TILE, num_tokens - row)
+            row = block // (2 * HEAD_DIM // n_tile) * m_tile
+            rows = pl.min(m_tile, num_tokens - row)
             for panel in pl.unroll(2 * HEAD_DIM // n_tile):
                 if block % (2 * HEAD_DIM // n_tile) == panel:
                     col = panel % (HEAD_DIM // n_tile) * n_tile
                     if panel < HEAD_DIM // n_tile:
-                        kv_out = _c2a_compressor_project_tile(x, wkv, kv_out, row, col, rows, n_tile, weight_cache)
+                        kv_out = _c2a_compressor_project_tile(
+                            x, wkv, kv_out, row, col, rows, m_tile, n_tile, weight_cache,
+                        )
                     else:
-                        score_out = _c2a_compressor_project_tile(x, wgate, score_out, row, col, rows, n_tile, weight_cache)
+                        score_out = _c2a_compressor_project_tile(
+                            x, wgate, score_out, row, col, rows, m_tile, n_tile, weight_cache,
+                        )
     return kv_out, score_out
 
 
@@ -645,6 +657,7 @@ def _c2a_compress(
     token_to_req_indices: pl.Tensor,
     state_block_table: pl.Tensor,
     slots: pl.Tensor,
+    slot_last: pl.Tensor,
     cosine: pl.Tensor,
     sine: pl.Tensor,
     state_cache: pl.InOut[pl.Tensor],
@@ -726,28 +739,37 @@ def _c2a_compress(
                             latent_row = pl.reshape(pooled, [1, 512])
                             pl.store(latent_row, [token, 0], latent)
                             target = pl.tensor.read(slots, [token])
-                            for future in pl.range(token + 1, num_tokens):
-                                future_slot = pl.tensor.read(slots, [future])
-                                same_slot = future_slot == target
-                                if same_slot and target >= 0:
-                                    future_req = pl.tensor.read(token_to_req_indices, [future])
-                                    future_pos = pl.tensor.read(position_ids, [future])
-                                    if (
-                                        future_req >= 0
-                                        and future_req < requests
-                                        and (future_pos >= 0)
-                                        and (future_pos % 2 == 1)
-                                    ):
-                                        future_block = pl.tensor.read(state_block_table, [future_req, 0])
-                                        future_start = pl.tensor.read(query_start_loc, [future_req])
-                                        future_end = pl.tensor.read(query_start_loc, [future_req + 1])
-                                        if (
-                                            future_block >= 0
-                                            and future_block < num_state_blocks
-                                            and (future >= future_start)
-                                            and (future < future_end)
-                                        ):
+                            if partition == "token":
+                                if target >= 0:
+                                    if target < pl.tensor.dim(slot_last, 0):
+                                        last = pl.tensor.read(slot_last, [target])
+                                        if last != pl.cast(token, pl.INT32):
                                             target = pl.cast(-1, pl.INT64)
+                                    else:
+                                        target = pl.cast(-1, pl.INT64)
+                            else:
+                                for future in pl.range(token + 1, num_tokens):
+                                    future_slot = pl.tensor.read(slots, [future])
+                                    same_slot = future_slot == target
+                                    if same_slot and target >= 0:
+                                        future_req = pl.tensor.read(token_to_req_indices, [future])
+                                        future_pos = pl.tensor.read(position_ids, [future])
+                                        if (
+                                            future_req >= 0
+                                            and future_req < requests
+                                            and (future_pos >= 0)
+                                            and (future_pos % 2 == 1)
+                                        ):
+                                            future_block = pl.tensor.read(state_block_table, [future_req, 0])
+                                            future_start = pl.tensor.read(query_start_loc, [future_req])
+                                            future_end = pl.tensor.read(query_start_loc, [future_req + 1])
+                                            if (
+                                                future_block >= 0
+                                                and future_block < num_state_blocks
+                                                and (future >= future_start)
+                                                and (future < future_end)
+                                            ):
+                                                target = pl.cast(-1, pl.INT64)
                             if target >= 0:
                                 _store_c2a_latent(rotated, cosine, sine, token, target, cache_flat)
                         else:
@@ -833,12 +855,41 @@ def c2a_compressor_publish(
     cache_flat = pl.reshape(cache, [cache_rows, COMPRESSED_CACHE_BYTES])
     completed = pl.system.task_invalid()
     if partition == "token":
-        token_workers = pl.max(1, pl.min((active_tokens + 15) // 16, 64))
-        with pl.spmd(token_workers, name_hint="c2a_compress") as pooled:
+        token_workers = pl.max(1, pl.min(pl.min((active_tokens + 15) // 16, 64), pl.system.available_aiv_count()))
+        slot_last = pl.create_tensor([cache_rows], dtype=pl.INT32)
+        with pl.spmd(1, name_hint="c2a_slot_last") as slot_ready:
+            slot_worker = pl.tile.get_block_idx()
+            for request in pl.range(slot_worker, requests):
+                start = pl.max(pl.min(pl.read(query_start_loc, [request]), active_tokens), 0)
+                end = pl.max(pl.min(pl.read(query_start_loc, [request + 1]), active_tokens), start)
+                block = pl.read(state_block_table, [request, 0])
+                valid_block = block >= 0 and block < blocks
+                if valid_block and start < end:
+                    first_position = pl.read(position_ids, [start])
+                    last_position = pl.read(position_ids, [end - 1])
+                    if (
+                        first_position >= 0
+                        and last_position - first_position == end - start - 1
+                    ):
+                        first_odd = start + (first_position + 1) % 2
+                        for token in pl.range(first_odd, end, 2):
+                            if pl.read(token_to_req_indices, [token]) == request:
+                                target = pl.read(slots, [token])
+                                if target >= 0 and target < cache_rows:
+                                    pl.write(slot_last, [target], pl.cast(token, pl.INT32))
+                    else:
+                        for token in pl.range(start, end):
+                            token_position = pl.read(position_ids, [token])
+                            req = pl.read(token_to_req_indices, [token])
+                            if req == request and token_position >= 0 and token_position % 2 == 1:
+                                target = pl.read(slots, [token])
+                                if target >= 0 and target < cache_rows:
+                                    pl.write(slot_last, [target], pl.cast(token, pl.INT32))
+        with pl.spmd(token_workers, name_hint="c2a_compress", deps=[slot_ready]) as pooled:
             pooled_state, pooled_latent, pooled_cache = _c2a_compress(
                 kv_proj, score_proj, position_ids, norm_weight,
                 mapped_starts, mapped_requests, mapped_blocks,
-                slots, cosine, sine,
+                slots, slot_last, cosine, sine,
                 native_flat, latent,
                 cache_flat, active_tokens, native_count,
                 phase_begin=0, phase_end=1, partition="token",
@@ -873,7 +924,7 @@ def c2a_compressor_publish(
             _c2a_compress(
                 kv_proj, score_proj, position_ids, norm_weight,
                 mapped_starts, mapped_requests, mapped_blocks,
-                slots, cosine, sine,
+                slots, slots, cosine, sine,
                 native_flat, latent,
                 cache_flat, active_tokens, native_count,
                 phase_begin=0, phase_end=2, partition="request",
@@ -894,7 +945,15 @@ def prefill_c2a_compressor(
     full_hidden = pl.reshape(hidden, [capacity, D])
     values = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.FP32)
     scores = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.FP32)
-    c2a_compressor_project(full_hidden, wkv, wgate, values, scores, count, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT)
+    if count > 0 and count % PREFILL_PROJ_WAVE_ROWS == 0:
+        c2a_compressor_project(
+            full_hidden, wkv, wgate, values, scores, count, m_tile=256, n_tile=256, weight_cache=pl.CachePolicy.DEFAULT,
+        )
+    else:
+        c2a_compressor_project(
+            full_hidden, wkv, wgate, values, scores, count,
+            m_tile=C2A_PROJ_M_TILE, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
+        )
     latent = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.BF16)
     published = c2a_compressor_publish(
         values, scores, query_start, positions, request_ids, state_table, state, gamma, latent, count,
@@ -946,8 +1005,10 @@ def cp_compress_c2(
     local_hidden = pl.reshape(hidden, [local_rows, D])
     values = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.FP32)
     scores = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.FP32)
-    c2a_compressor_project(local_hidden, wkv, wgate, values, scores, local_count, n_tile=128,
-                           weight_cache=pl.CachePolicy.DEFAULT)
+    c2a_compressor_project(
+        local_hidden, wkv, wgate, values, scores, local_count,
+        m_tile=C2A_PROJ_M_TILE, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
+    )
     local_tails = pl.create_tensor([2 * STATE_CAPACITY, 4 * HEAD_DIM], dtype=pl.BF16)
     with pl.spmd(pl.min(2 * STATE_CAPACITY, pl.system.available_aiv_count()), name_hint="c2a_pack_cp_tails"):
         worker = pl.tile.get_block_idx()
@@ -1075,7 +1136,7 @@ def c1a_compressor_test(
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_project(
         x, weight, projected, num_tokens, m_tile=C1A_PROJ_M_TILE, n_tile=C1A_PROJ_N_TILE,
-        weight_cache=pl.CachePolicy.DEFAULT,
+        k_tile=C1A_PROJ_K_TILE, row_tiles_per_group=2, weight_cache=pl.CachePolicy.DEFAULT,
     )
     c1a_compressor_publish(projected, norm_weight, latent, cosine, sine, slots, cache, num_tokens)
     return latent, cache

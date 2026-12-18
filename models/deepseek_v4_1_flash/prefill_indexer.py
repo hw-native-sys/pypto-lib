@@ -257,7 +257,7 @@ def dense_prefill_tile(keys: pl.Scalar[pl.INDEX]):
     """Budget 512 MiB for BF16 scores, keeping query slices aligned to the M256 projection."""
     width = pl.max(256, (pl.min(keys, MAX_REQUEST_KEYS) + 255) // 256 * 256)
     tiles = (512 * 1024 * 1024 // (256 * 2)) // width
-    return 256 * pl.min(4, pl.max(1, tiles))
+    return 256 * pl.min(8, pl.max(1, tiles))
 
 
 @pl.jit.inline(auto_scope=False)
