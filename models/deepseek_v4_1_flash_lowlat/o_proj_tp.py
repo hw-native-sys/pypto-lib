@@ -1612,8 +1612,15 @@ def _compare_fused_wire_output(actual, expected, *, actual_outputs, rtol=0.012, 
         return False, f"fused wire extern was not exercised on all ranks: {actual_outputs['exercised'].tolist()}"
     if actual[:, :TEST_TOKENS].abs().max().item() == 0:
         return False, "fused wire output is unexpectedly zero"
-    if not torch.allclose(actual.float(), expected.float(), rtol=rtol, atol=atol):
-        max_diff = (actual.float() - expected.float()).abs().max().item()
+    if actual.ndim == 3:
+        if not torch.equal(actual[:, TEST_TOKENS:], expected[:, TEST_TOKENS:]):
+            max_diff = (actual[:, TEST_TOKENS:].float() - expected[:, TEST_TOKENS:].float()).abs().max().item()
+            return False, f"fused wire inactive sentinel modified (max_diff={max_diff:.6f})"
+        active_actual, active_expected = actual[:, :TEST_TOKENS], expected[:, :TEST_TOKENS]
+    else:
+        active_actual, active_expected = actual, expected
+    if not torch.allclose(active_actual.float(), active_expected.float(), rtol=rtol, atol=atol):
+        max_diff = (active_actual.float() - active_expected.float()).abs().max().item()
         return False, f"fused wire output mismatch (max_diff={max_diff:.6f})"
     return True, "ok"
 
