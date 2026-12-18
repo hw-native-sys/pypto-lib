@@ -24,6 +24,7 @@ from config import (
     WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, C2A_STORAGE_ROWS,
 )
 from compressor import STATE_WIDTH, c2a_compressor_project, c2a_pool_normalize, prefill_c2a_compressor, store_c2a_latent
+from input_pack import pack_c2a_metadata, prepare_c2a_metadata
 from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
     make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
@@ -186,7 +187,7 @@ def prefill_c2a_full(
     # Compressed cache publication.
     compressed_rope_cos: pl.Tensor,
     compressed_rope_sin: pl.Tensor,
-    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    pair_metadata: pl.Tensor,
     kv_request_ids: pl.Tensor[[T_DYN], pl.INT32],
     kv_position_ids: pl.Tensor[[T_DYN], pl.INT32],
     kv_query_start: pl.Tensor[[Q_START_DYN], pl.INT32],
@@ -204,7 +205,6 @@ def prefill_c2a_full(
     mhc_scales: pl.Tensor,
     index_scales: pl.Tensor,
     rope_positions: pl.Tensor,
-    compressed_positions: pl.Tensor,
 ):
     """Publish the window, compressed KV and index keys, then select and attend to each query chunk."""
     capacity = pl.tensor.dim(kv_hidden, 0)
@@ -228,17 +228,15 @@ def prefill_c2a_full(
             kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX),
             rope_positions=rope_positions,
         )
-        latent, compressed = prefill_c2a_compressor(
+        latent, pair_count, compressed = prefill_c2a_compressor(
             kv_hidden, w_compressor_kv, w_compressor_gate, w_compressor_norm,
             kv_query_start, kv_position_ids, kv_request_ids, state_block_table, state_cache,
-            compressed_write_slots, compressed_rope_cos, compressed_rope_sin, compressed_cache, kv_token_count,
-            rope_positions=compressed_positions,
+            pair_metadata, compressed_rope_cos, compressed_rope_sin, compressed_cache, kv_token_count,
         )
         published = publish_c2a_index_key(
-            latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
-            index_cache, kv_token_count, compressed,
-            index_scales=index_scales,
-            positions=compressed_positions,
+            latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin, pair_metadata[3],
+            index_cache, pair_count, compressed,
+            index_scales=index_scales, positions=pair_metadata[2],
         )
         _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
 
@@ -392,6 +390,11 @@ def l2_prefill_c2a_full(
         mhc_payload, mhc_scales,
     )
     rope_positions = rope_row_ids(pl.tensor.dim(kv_rope_cos, 0))
+    pair_metadata = prepare_c2a_metadata(
+        kv_query_start, kv_position_ids, kv_request_ids, state_block_table, compressed_write_slots,
+        rope_positions, kv_tokenactive, pl.cast(pl.tensor.dim(state_cache, 0), pl.INT32),
+        pl.tensor.dim(compressed_cache, 0) * C2A_STORAGE_ROWS,
+    )
     prefill_c2a_full(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -403,7 +406,7 @@ def l2_prefill_c2a_full(
         index_ks, index_ke, index_klen,
         kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive,
         window_cache,
-        compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
+        compressed_rope_cos, compressed_rope_sin, pair_metadata,
         kv_request_ids, kv_position_ids, kv_query_start,
         state_block_table, state_cache,
         compressed_cache,
@@ -414,7 +417,7 @@ def l2_prefill_c2a_full(
         q_topk_indices,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
         index_scales=index_cache_scale,
-        rope_positions=rope_positions, compressed_positions=rope_positions,
+        rope_positions=rope_positions,
     )
 
 
@@ -817,17 +820,22 @@ def prefill_c2a_full_cp(
             cp_group_base, cp_rank, attention_epoch, CP_SIZE, D,
         )
         window_epoch = pl.cast(attention_epoch + 1, pl.INT32)
-        full_latent, full_published = prefill_c2a_compressor(
+        # Fewer than CP_SIZE tokens remain. One aligned tile covers all possible carry-in pairs.
+        pair_metadata = pl.create_tensor([4, (CP_SIZE + 7) // 8 * 8], dtype=pl.INT32)
+        _prepared = pack_c2a_metadata(
+            kv_query_start, kv_position_ids, kv_request_ids, state_block_table, compressed_write_slots,
+            compressed_positions, kv_token_count, pl.cast(pl.tensor.dim(state_cache, 0), pl.INT32),
+            pl.tensor.dim(compressed_cache, 0) * C2A_STORAGE_ROWS, pair_metadata,
+        )
+        full_latent, pair_count, full_published = prefill_c2a_compressor(
             restored, w_compressor_kv, w_compressor_gate, w_compressor_norm,
             kv_query_start, kv_position_ids, kv_request_ids, state_block_table, state_cache,
-            compressed_write_slots, compressed_rope_cos, compressed_rope_sin, compressed_cache, kv_token_count,
-            rope_positions=compressed_positions,
+            pair_metadata, compressed_rope_cos, compressed_rope_sin, compressed_cache, kv_token_count,
         )
         full_index_ready = publish_c2a_index_key(
             full_latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
-            compressed_write_slots, index_cache, kv_token_count, full_published,
-            index_scales=index_scales,
-            positions=compressed_positions,
+            pair_metadata[3], index_cache, pair_count, full_published,
+            index_scales=index_scales, positions=pair_metadata[2],
         )
         cache_ready[0] = full_index_ready
     if q_token_count > 0:

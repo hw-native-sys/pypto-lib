@@ -2535,6 +2535,94 @@ __tf__ __aicore__ inline void postprocess(
 
 constexpr int kPublishScaleArg = 6;
 
+template <typename Slot>
+__aicore__ inline void store_index_rows(
+    __gm__ int64_t* args, int rows, Vec<Slot, 8>& targets, Batch<uint8_t, 64>& packed, Batch<uint8_t, 32>& scales) {
+    const int64_t page_rows = args[kPublishScaleArg + 3];
+    auto cache = data<uint8_t>(args, kPublishScaleArg + 1);
+    auto cache_sf = data<uint8_t>(args, kPublishScaleArg);
+    for (int row = 0; row < rows;) {
+        const int64_t slot = targets.GetValue(row);
+        if (slot < 0) {
+            ++row;
+            continue;
+        }
+        // Never span a page or reorder duplicate slots. Each scale word is
+        // produced in its own 32-byte UB row; pack those rows on the DMA.
+        const int64_t remaining = page_rows - slot % page_rows;
+        int run = 1;
+        while (row + run < rows && run < remaining && targets.GetValue(row + run) == slot + run)
+            ++run;
+        deep_gemm::copy_ub_to_gm(cache + slot * 64, packed.data() + row * 64, 1, run * 64, 0);
+        asc_copy_ub2gm_align(cache_sf + slot * 4, scales.data() + row * 32, run, 4,
+                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 4, 32);
+        pipe_barrier(PIPE_MTE3);
+        row += run;
+    }
+}
+
+// Compact rows carry one final writer per valid physical slot. Assign successive
+// groups to different AIVs and rotate the input, slot and output buffers independently.
+__aicore__ inline void publish_compact_rows(__gm__ int64_t* args, Vec<bfloat16_t, 128>& weight) {
+    const int count = args[kPublishScaleArg + 2];
+    const int width = count < 512 ? 1 : count < 8192 ? 4 : 8;
+    const int stages = count < 512 ? 3 : 4;
+    const int workers = get_block_num(args);
+    const auto positions = data<int32_t>(args, 5);
+    dcci(reinterpret_cast<__gm__ void*>(positions), cache_line_t::ENTIRE_DATA_CACHE);
+    for (int i = 0; i < stages; ++i) {
+        set_flag(PIPE_V, PIPE_MTE2, event_t(i));
+        set_flag(PIPE_S, PIPE_MTE2, event_t(i));
+        set_flag(PIPE_MTE3, PIPE_V, event_t(i));
+    }
+    int bank = 0;
+    for (int first = get_block_idx(args) * width; first < count; first += workers * width) {
+        const int rows = count - first < width ? count - first : width;
+        const event_t event = event_t(bank);
+        const int offset = 8192 + bank * 5120;
+        Batch<bfloat16_t, 128> input;
+        Batch<float, 32> cosine, sine;
+        Batch<uint8_t, 64> packed;
+        Batch<uint8_t, 32> scales;
+        Vec<int32_t, 8> targets;
+        TASSIGN(input, offset);
+        TASSIGN(cosine, offset + 2048);
+        TASSIGN(sine, offset + 3072);
+        TASSIGN(packed, offset + 4096);
+        TASSIGN(scales, offset + 4608);
+        TASSIGN(targets, offset + 4864);
+        wait_flag(PIPE_S, PIPE_MTE2, event);
+        deep_gemm::copy_gm_to_ub(targets.data(), data<int32_t>(args, 4) + first, 1, rows, 0);
+        set_flag(PIPE_MTE2, PIPE_S, event);
+        wait_flag(PIPE_V, PIPE_MTE2, event);
+        deep_gemm::copy_gm_to_ub(input.data(), data<bfloat16_t>(args, 0) + first * 128,
+                                 1, rows * 128, 0, asc_load_l2_cache_mode::NOTALLOC_KEEP);
+        for (int i = 0; i < rows; ++i) {
+            const int position = positions[first + i];
+            const int64_t rope_row = position >= 0 ? position : 0;
+            deep_gemm::copy_gm_to_ub(cosine.data() + i * 32, data<float>(args, 2) + rope_row * 32, 1, 32, 0);
+            deep_gemm::copy_gm_to_ub(sine.data() + i * 32, data<float>(args, 3) + rope_row * 32, 1, 32, 0);
+        }
+        set_flag(PIPE_MTE2, PIPE_V, event);
+        wait_flag(PIPE_MTE3, PIPE_V, event);
+        wait_flag(PIPE_MTE2, PIPE_V, event);
+        postprocess(packed.data(), scales.data(), input.data(), weight.data(), cosine.data(), sine.data(), rows);
+        set_flag(PIPE_V, PIPE_MTE2, event);
+        set_flag(PIPE_V, PIPE_MTE3, event);
+        wait_flag(PIPE_MTE2, PIPE_S, event);
+        wait_flag(PIPE_V, PIPE_MTE3, event);
+        store_index_rows(args, rows, targets, packed, scales);
+        set_flag(PIPE_S, PIPE_MTE2, event);
+        set_flag(PIPE_MTE3, PIPE_V, event);
+        bank = bank + 1 == stages ? 0 : bank + 1;
+    }
+    for (int i = 0; i < stages; ++i) {
+        wait_flag(PIPE_V, PIPE_MTE2, event_t(i));
+        wait_flag(PIPE_S, PIPE_MTE2, event_t(i));
+        wait_flag(PIPE_MTE3, PIPE_V, event_t(i));
+    }
+}
+
 __aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8>& targets) {
     Batch<bfloat16_t, 128> input;
     Batch<float, 32> cosine, sine;
@@ -2552,23 +2640,7 @@ __aicore__ inline void flush_rows(__gm__ int64_t* args, int rows, Vec<int64_t, 8
     postprocess(packed.data(), scales.data(), input.data(), weight.data(), cosine.data(), sine.data(), rows);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    const int64_t page_rows = args[kPublishScaleArg + 3];
-    auto cache = data<uint8_t>(args, kPublishScaleArg + 1);
-    auto cache_sf = data<uint8_t>(args, kPublishScaleArg);
-    for (int row = 0; row < rows;) {
-        const int64_t slot = targets.GetValue(row);
-        // Never span a page or reorder duplicate slots. Each scale word is
-        // produced in its own 32-byte UB row; pack those rows on the DMA.
-        const int64_t remaining = page_rows - slot % page_rows;
-        int run = 1;
-        while (row + run < rows && run < remaining && targets.GetValue(row + run) == slot + run)
-            ++run;
-        deep_gemm::copy_ub_to_gm(cache + slot * 64, packed.data() + row * 64, 1, run * 64, 0);
-        asc_copy_ub2gm_align(cache_sf + slot * 4, scales.data() + row * 32, run, 4,
-                             asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 4, 32);
-        pipe_barrier(PIPE_MTE3);
-        row += run;
-    }
+    store_index_rows(args, rows, targets, packed, scales);
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
 }
@@ -2605,6 +2677,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     TASSIGN(weight, 4864);
     GM<bfloat16_t, 128> weight_gm(data<bfloat16_t>(args, 1));
     TLOAD(weight, weight_gm);
+    // C2A compact metadata uses INT32. Token-ordered INT64 slots may alias across tiles.
+    if (reinterpret_cast<__gm__ Tensor*>(args[4])->dtype == DataType::INT32) {
+        publish_compact_rows(args, weight);
+        pipe_barrier(PIPE_ALL);
+        return;
+    }
     int tokens = args[kPublishScaleArg + 2];
     int page_rows = args[kPublishScaleArg + 3];
     int worker = get_block_idx(args);

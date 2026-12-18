@@ -24,6 +24,8 @@ VOCAB_DYN = pl.dynamic("PACK_X_HC_VOCAB_DYN")
 HIDDEN_TILE = 512
 LENGTH_TILE = 128
 QUERY_RANGE_TILE = 128
+PAIR_THREADS = 64
+OWNER_TILE = 1024
 
 assert D % HIDDEN_TILE == 0
 
@@ -46,6 +48,138 @@ def prepare_compressed_lens(
             compressed = pl.shrs(visible, compression_shift)
             pl.store(compressed, [0, row], lengths_row)
     return lengths
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _compressed_rows(
+    starts: pl.Tensor, positions: pl.Tensor, requests: pl.Tensor, table: pl.Tensor,
+    slots: pl.Tensor, rope_ids: pl.Tensor, offsets: pl.Tensor, blocks: pl.Scalar[pl.INT32],
+    owners: pl.InOut[pl.Tensor], plan: pl.InOut[pl.Tensor],
+):
+    """Map each compressed row to a request, request offset, RoPE row and physical slot."""
+    worker = pl.tile.get_block_idx()
+    stride = pl.tile.get_block_num() * PAIR_THREADS
+    rows = pl.tensor.dim(plan, 1)
+    batches = pl.cast(pl.tensor.dim(table, 0), pl.INT32)
+    limit = pl.cast(pl.tensor.dim(owners, 1), pl.INT64)
+    waves = (rows + stride - 1) // stride
+    with pl.simt_scope(dims=(PAIR_THREADS, 1, 1)):
+        tid = pl.simt.thread_idx(pl.simt.Axis.X)
+        for wave in pl.range(waves):
+            row = wave * stride + worker * PAIR_THREADS + tid
+            if row < rows:
+                index = pl.cast(row, pl.INT32)
+                lo = pl.cast(0, pl.INT32)
+                hi = batches
+                while lo < hi:
+                    mid = pl.cast((lo + hi) // 2, pl.INT32)
+                    boundary = pl.simt.load(offsets, (mid + 1,), l1cache="uncache")
+                    if index < boundary:
+                        hi = mid
+                    else:
+                        lo = mid + pl.const(1, pl.INT32)
+                request = pl.cast(-1, pl.INT32)
+                relative = pl.cast(0, pl.INT32)
+                angle = pl.cast(0, pl.INT32)
+                target = pl.cast(-1, pl.INT32)
+                if lo < batches:
+                    start = pl.simt.load(starts, (lo,), l1cache="uncache")
+                    base = pl.simt.load(offsets, (lo,), l1cache="uncache")
+                    prefix = pl.simt.load(positions, (start,), l1cache="uncache")
+                    block = pl.simt.load(table, (lo, 0), l1cache="uncache")
+                    relative = index - base
+                    token = pl.cast(start + 2 * relative + 1 - (prefix & 1), pl.INT32)
+                    pos = pl.simt.load(positions, (token,), l1cache="uncache")
+                    owner = pl.simt.load(requests, (token,), l1cache="uncache")
+                    if block >= 0 and block < blocks and owner == lo and pos >= 0 and (pos & 1) == 1:
+                        request = lo
+                        angle = pl.simt.load(rope_ids, (token,), l1cache="uncache")
+                        slot = pl.simt.load(slots, (token,), l1cache="uncache")
+                        if slot >= 0 and slot < limit:
+                            target = pl.cast(slot, pl.INT32)
+                            pl.simt.atomic_max(owners, (0, target), index)
+                pl.simt.store(plan, (0, row), request, l1cache="uncache")
+                pl.simt.store(plan, (1, row), relative, l1cache="uncache")
+                pl.simt.store(plan, (2, row), angle, l1cache="uncache")
+                pl.simt.store(plan, (3, row), target, l1cache="uncache")
+        pl.simt.threadfence()
+    pl.system.barrier(pipe=pl.PipeType.ALL)
+    return owners, plan
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _compressed_writers(owners: pl.Tensor, plan: pl.InOut[pl.Tensor]):
+    """Share the last valid writer of each slot between the main and index caches."""
+    worker = pl.tile.get_block_idx()
+    stride = pl.tile.get_block_num() * PAIR_THREADS
+    rows = pl.tensor.dim(plan, 1)
+    waves = (rows + stride - 1) // stride
+    with pl.simt_scope(dims=(PAIR_THREADS, 1, 1)):
+        tid = pl.simt.thread_idx(pl.simt.Axis.X)
+        for wave in pl.range(waves):
+            row = wave * stride + worker * PAIR_THREADS + tid
+            if row < rows:
+                slot = pl.simt.load(plan, (3, row), l1cache="uncache")
+                if slot >= 0:
+                    owner = pl.simt.load(owners, (0, slot), l1cache="uncache")
+                    if owner != pl.cast(row, pl.INT32):
+                        pl.simt.store(plan, (3, row), pl.cast(-1, pl.INT32), l1cache="uncache")
+        pl.simt.threadfence()
+    pl.system.barrier(pipe=pl.PipeType.ALL)
+    return plan
+
+
+@pl.jit.inline(auto_scope=False)
+def prepare_c2a_metadata(
+    starts: pl.Tensor, positions: pl.Tensor, requests: pl.Tensor, table: pl.Tensor, slots: pl.Tensor,
+    rope_ids: pl.Tensor, count: pl.Scalar[pl.INT32], blocks: pl.Scalar[pl.INT32], cache_rows: pl.Scalar[pl.INDEX],
+):
+    """Prepare compact C2A metadata once per prefill. Each request can complete one carry-in pair."""
+    batches = pl.tensor.dim(table, 0)
+    capacity = pl.tensor.dim(positions, 0)
+    pair_capacity = (pl.min(capacity, (capacity + batches) // 2) + 7) // 8 * 8
+    plan = pl.create_tensor([4, pair_capacity], dtype=pl.INT32)
+    prepared = pack_c2a_metadata(starts, positions, requests, table, slots, rope_ids, count, blocks, cache_rows, plan)
+    return prepared
+
+
+@pl.jit.inline(auto_scope=False)
+def pack_c2a_metadata(
+    starts: pl.Tensor, positions: pl.Tensor, requests: pl.Tensor, table: pl.Tensor, slots: pl.Tensor,
+    rope_ids: pl.Tensor, count: pl.Scalar[pl.INT32], blocks: pl.Scalar[pl.INT32], cache_rows: pl.Scalar[pl.INDEX],
+    plan: pl.Tensor,
+):
+    """Populate caller-owned rows shared by every C2A source layer."""
+    batches = pl.tensor.dim(table, 0)
+    pair_capacity = pl.tensor.dim(plan, 1)
+    offsets = pl.create_tensor([batches + 1], dtype=pl.INT32)
+    owners = pl.create_tensor([1, cache_rows], dtype=pl.INT32)
+    cores = pl.system.available_aiv_count()
+    workers = pl.max(1, pl.min(cores, (cache_rows + OWNER_TILE - 1) // OWNER_TILE))
+    with pl.spmd(workers, name_hint="c2a_compressed_offsets"):
+        worker = pl.tile.get_block_idx()
+        if worker == 0:
+            end = pl.cast(0, pl.INT32)
+            pl.write(offsets, [0], end)
+            for request in pl.range(batches):
+                first = pl.read(starts, [request])
+                stop = pl.min(count, pl.read(starts, [request + 1]))
+                if first >= 0 and first < stop:
+                    prefix = pl.read(positions, [first])
+                    end = end + pl.cast((stop - first + (prefix & 1)) // 2, pl.INT32)
+                pl.write(offsets, [request + 1], end)
+        for start in pl.range(worker * OWNER_TILE, cache_rows, workers * OWNER_TILE):
+            valid = pl.min(OWNER_TILE, cache_rows - start)
+            empty = pl.tile.full([1, OWNER_TILE], dtype=pl.INT32, value=-1)
+            pl.store(pl.set_validshape(empty, 1, valid), [0, start], owners)
+    lanes = pl.min(cores, (pair_capacity + PAIR_THREADS - 1) // PAIR_THREADS)
+    with pl.spmd(lanes, name_hint="compressed_rows"):
+        last, packed = _compressed_rows(
+            starts, positions, requests, table, slots, rope_ids, offsets, blocks, owners, plan,
+        )
+    with pl.spmd(lanes, name_hint="compressed_writers"):
+        resolved = _compressed_writers(last, packed)
+    return resolved
 
 
 @pl.jit.inline(auto_scope=False)
