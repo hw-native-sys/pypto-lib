@@ -192,6 +192,10 @@ __aicore__ inline void work(args_t args) {
     auto codes = arg(args, 10) + index * World * ScaleBytes;
     to_gm(payload + Rows * World * Width, Empty, 1, World * Width, World * Width);
     to_gm(codes + Rows * World * ScaleBytes, EmptyCodes, 1, World * ScaleBytes, World * ScaleBytes);
+    // The first lookup is also the first cross-rank operation after
+    // eight independent host submissions. Later lookups follow a
+    // device-side vote in the same replay. A5 counts at 1 GHz.
+    const uint64_t timeout = phase == 1 ? 250000000ULL : 10000000ULL;
     const auto start = get_sys_cnt();
     for (;;) {
         to_ub(Inbox, local, World * Wire);
@@ -200,7 +204,7 @@ __aicore__ inline void work(args_t args) {
         order<PIPE_V, PIPE_S>(4);
         if (!*((volatile __ubuf__ uint32_t *)Valid))
             break;
-        if (get_sys_cnt() - start > 10000000u) {
+        if (get_sys_cnt() - start > timeout) {
             st_dev(0x80000000u, arg<uint32_t>(args, 8), 0);
             dsb(DSB_DDR);
             pipe_barrier(PIPE_ALL);
