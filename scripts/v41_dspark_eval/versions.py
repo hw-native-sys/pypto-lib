@@ -25,8 +25,8 @@ from scripts.v41_dspark_eval.data_io import LOG, bootstrap_python_paths, default
 
 # The model is pinned separately from the driver, which lives on an experimental PR.
 DEFAULT_PINS = {
-    "pypto_lib": "c13c8208020db68176ab7450be3e689adb61833b",
-    "pypto": "0fe61b9c6c0487761a68ef2076e8a5ed836c5b64",
+    "pypto_lib": "4c1cebccacf7f08a7afcdc7ae221a0492370439a",
+    "pypto": "6cf29c34128ea5af279380c4303e745a6012d746",
     "simpler": "376e79aea27eeddfdc229483d07ec1e67e56cc7a",
     "pypto_serving": "e4173a7bc00de475894555ca1ca7e08a06e91ce3",
     "pto_isa": "b226bae3f4908b808f460882563df14c4d11b01f",
@@ -35,13 +35,19 @@ DEFAULT_PINS = {
 # Manifests predating source pins were built with the original model and runtime.
 _LEGACY_PINS = {
     **DEFAULT_PINS,
+    "pypto": "0fe61b9c6c0487761a68ef2076e8a5ed836c5b64",
     "pypto_lib": "16d15428bfe76ca621795834e00f78704e2ac76c",
     "simpler": "6fd84a3e4271acacba80d0241442b5c7e89fffd4",
 }
-# Both runtime revisions require the original ELF text alignment.
-WORKER_CAPACITY_PAIR = (DEFAULT_PINS["pypto"], DEFAULT_PINS["simpler"])
-ALIGNED_TEXT_PAIRS = {
-    WORKER_CAPACITY_PAIR,
+# Only the old compiler strips ELF alignment. Both compilers need the
+# worker startup adapter when paired with the independently pinned runtime.
+_PREVIOUS_PAIR = (_LEGACY_PINS["pypto"], DEFAULT_PINS["simpler"])
+WORKER_CAPACITY_PAIRS = {
+    (DEFAULT_PINS["pypto"], DEFAULT_PINS["simpler"]),
+    _PREVIOUS_PAIR,
+}
+LEGACY_ALIGNMENT_PAIRS = {
+    _PREVIOUS_PAIR,
     (_LEGACY_PINS["pypto"], _LEGACY_PINS["simpler"]),
 }
 REPOS = {
@@ -396,8 +402,11 @@ def test_versions() -> None:
         assert resolve_pins(argparse.Namespace(), requested)["simpler"] == "a" * 40
         assert resolve_pins(argparse.Namespace(simpler_commit="b" * 40), requested)["simpler"] == "b" * 40
         assert not compatible_sources(None, "simpler")
-        assert (DEFAULT_PINS["pypto"], DEFAULT_PINS["simpler"]) in ALIGNED_TEXT_PAIRS
-        assert (_LEGACY_PINS["pypto"], _LEGACY_PINS["simpler"]) in ALIGNED_TEXT_PAIRS
+        current = (DEFAULT_PINS["pypto"], DEFAULT_PINS["simpler"])
+        legacy = (_LEGACY_PINS["pypto"], _LEGACY_PINS["simpler"])
+        assert current in WORKER_CAPACITY_PAIRS and current not in LEGACY_ALIGNMENT_PAIRS
+        assert _PREVIOUS_PAIR in WORKER_CAPACITY_PAIRS & LEGACY_ALIGNMENT_PAIRS
+        assert legacy in LEGACY_ALIGNMENT_PAIRS and legacy not in WORKER_CAPACITY_PAIRS
         keys = ("pypto_lib", "pypto_serving")
         defaults = pinned_sources(*keys)
         assert compatible_sources(defaults, *keys)

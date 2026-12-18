@@ -50,9 +50,10 @@ These source pins are independent of upstream branch movement. The earlier
 128K measurements used reduced Engram tables and are historical only. The driver can live on a different
 PR commit as long as the selected model and golden trees match the lib pin.
 The report records both the checkout revision and the requested source pin.
-The default model pin includes the sliding-window cache publication fix,
-native support for 128 and 256 requests per card, and fused A5 decode
-attention and EPLB routing.
+The default model pin is the mainline commit that restored explicit
+DSpark decode graphs in [#2278](https://github.com/hw-native-sys/pypto-lib/pull/2278).
+It includes the sliding-window cache publication fix, native support for
+128 and 256 requests per card, and fused A5 decode attention and EPLB routing.
 Run `sync` once to fetch the model revision in its own directory when it differs
 from the suite checkout. Use a new snapshot directory and repeat prefill after
 updating the model. A saved prompt and KV from an earlier model can replay
@@ -60,8 +61,8 @@ consistently even if the original KV was wrong.
 
 | Component | Default revision | CLI override |
 |---|---|---|
-| pypto-lib model and golden | `c13c8208020db68176ab7450be3e689adb61833b` | `--pypto-lib-commit` |
-| PyPTO | `0fe61b9c6c0487761a68ef2076e8a5ed836c5b64` | `--pypto-commit` |
+| pypto-lib model and golden | `4c1cebccacf7f08a7afcdc7ae221a0492370439a` | `--pypto-lib-commit` |
+| PyPTO | `6cf29c34128ea5af279380c4303e745a6012d746` | `--pypto-commit` |
 | simpler | `376e79aea27eeddfdc229483d07ec1e67e56cc7a` | `--simpler-commit` |
 | pypto-serving | `e4173a7bc00de475894555ca1ca7e08a06e91ce3` | `--serving-commit` |
 | PTO ISA | `b226bae3f4908b808f460882563df14c4d11b01f` | `--pto-isa-commit` |
@@ -69,19 +70,20 @@ consistently even if the original KV was wrong.
 
 The A5 evaluation used CANN 9.3.0. A fresh `init-config` selects the
 revisions above. Existing configuration files retain their explicit pins.
-Regenerate the config or update both `pins.pypto_lib` and `pins.simpler` to use the new defaults.
+Regenerate the config or update `pins.pypto_lib`, `pins.pypto` and
+`pins.simpler` together. The model uses the three-argument form of
+`pl.reg.mask_or`, which requires the newer compiler.
 
-To evaluate the explicit decode graphs in [#2278](https://github.com/hw-native-sys/pypto-lib/pull/2278),
-set `pins.pypto_lib` to `5d3e0eeb8d6f8efd57ad4b36412ab07449eb236b`
-in a separate config before `sync`. Its parent is the default model revision.
-Keep the same runtime pin and use a separate work directory. Both revisions
-can replay the same [site performance snapshot](#shared-a5-cache).
+Use a fresh work directory for the mainline pin. Run `sync` and `prepare`
+to build its programs, then capture matching KV with `dump` or
+`run --dump-if-missing`. The [shared A5 cache](#shared-a5-cache) still
+provides packed weights for this revision.
 
 Edit `pins.pypto_lib`, `pins.pypto`, `pins.simpler`, `pins.pypto_serving`,
 `pins.pto_isa` and `pins.ptoas` in the generated config or pass CLI overrides.
 Use full 40-digit Git SHAs. Branches, tags and abbreviated revisions are
 rejected. Keep the ISA pin aligned with the selected simpler revision.
-The default PyPTO commit records `ceb99e6a` for its runtime submodule.
+The default PyPTO commit records `0a640a44` for its runtime submodule.
 This suite explicitly selects `376e79ae` for simpler. Build the selected
 runtime under the selected PyPTO tree and use the same pair for all steps.
 For this pair, the suite passes the ring capacities to the worker at
@@ -92,8 +94,10 @@ The native extension must match the selected runtime even when PyPTO emits
 a warning about the submodule revision. For a different pair use a separate
 work directory and rebuild the programs.
 
-PyPTO `0fe61b9c` normally caches code bytes without the ELF section alignment
-required by simpler `376e79ae` and `6fd84a3e`. For both pairs the CLI checks that the ELF
+PyPTO `6cf29c34` retains full ELF images in prebuilt programs and restores
+text alignment when loading them. The older PyPTO `0fe61b9c` caches code
+bytes without the ELF section alignment required by simpler `376e79ae`
+and `6fd84a3e`. For those two older pairs the CLI checks that the ELF
 readers extract identical code, retains the original alignment per function
 in the prebuilt manifest and verifies it against the code digest on load.
 For `sample_topk.cpp`, `lightning_indexer.cpp` and its prefill entry
@@ -321,10 +325,17 @@ is needed. After the usual setup, check the inputs and prepare on CPU.
 
 ```bash
 python "$EVAL" doctor --config eval_config.json
-python "$EVAL" prepare --config eval_config.json --skip-accuracy --ep-mode 64
+python "$EVAL" prepare --config eval_config.json --skip-accuracy --ep-mode 64 --serving-precompile
 # Run inside an eight-device allocation.
-python "$EVAL" perf --config eval_config.json --ep-mode 64 --batches 8,16,32,64,128,256
+python "$EVAL" run --config eval_config.json --skip-prepare --skip-accuracy --ep-mode 64 --dump-if-missing
 ```
+
+To reproduce the earlier comparison with the shared KV and prebuilt
+programs, use separate work directories. Before `sync`, set `pins.pypto`
+to `0fe61b9c6c0487761a68ef2076e8a5ed836c5b64` in both configs and keep
+the default simpler pin. Set `pins.pypto_lib` to
+`c13c8208020db68176ab7450be3e689adb61833b` without explicit graphs or
+`5d3e0eeb8d6f8efd57ad4b36412ab07449eb236b` with explicit graphs.
 
 - `weights/<checkpoint>/current` holds the backbone and routed weights.
   A full hit maps the files directly. For a partial hit, `prepare` links

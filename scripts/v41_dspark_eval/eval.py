@@ -120,6 +120,7 @@ from scripts.v41_dspark_eval.runtime import (
     PoolAllocationGeometry,
     StandaloneDSparkSession,
     a5_kernel_alignment,
+    a5_text_only_assertions,
     worker_capacity_at_init,
     compile_case_subprocess,
     import_site_program,
@@ -138,7 +139,8 @@ from scripts.v41_dspark_eval.serving_dump import (
     DEFAULT_SAMPLE_QUESTION, prompts_file_digest, run_serving_dump, run_serving_precompile, snapshot_ready,
 )
 from scripts.v41_dspark_eval.versions import (
-    ALIGNED_TEXT_PAIRS, DEFAULT_PINS, WORKER_CAPACITY_PAIR, active_versions, add_version_args, configure_versions, resolve_pins,
+    DEFAULT_PINS, LEGACY_ALIGNMENT_PAIRS, WORKER_CAPACITY_PAIRS,
+    active_versions, add_version_args, configure_versions, resolve_pins,
 )
 from scripts.v41_dspark_eval.weight_cache import cache_path, logical_path, prepare_cached_weights, public_weights, read_weights
 
@@ -4951,9 +4953,11 @@ def main(argv: list[str] | None = None) -> int:
     records = active_versions()
     pair = records.get("pypto", {}).get("actual"), records.get("simpler", {}).get("native_commit")
     with ExitStack() as stack:
-        if pair in ALIGNED_TEXT_PAIRS:
+        if pair in LEGACY_ALIGNMENT_PAIRS or pair in WORKER_CAPACITY_PAIRS:
+            stack.enter_context(a5_text_only_assertions())
+        if pair in LEGACY_ALIGNMENT_PAIRS:
             stack.enter_context(a5_kernel_alignment())
-        if pair == WORKER_CAPACITY_PAIR:
+        if pair in WORKER_CAPACITY_PAIRS:
             stack.enter_context(worker_capacity_at_init())
         if (args.command in ("doctor", "accuracy", "perf", "dump")
                 and not getattr(args, "synthetic_weights", False) and not getattr(args, "precompile_only", False)):

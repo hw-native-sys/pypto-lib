@@ -700,14 +700,9 @@ def worker_capacity_at_init():
 
 
 @contextmanager
-def a5_kernel_alignment():
-    """Bridge PyPTO 0fe61b9c's bytes-only loader to simpler's aligned kernel ABI.
-
-    The suite runs each compilation and device session in an isolated process.
-    Scope the adapter to this invocation and keep both checkouts unchanged.
-    """
-    from pypto.runtime import _prebuilt, device_runner
-    from simpler_setup.elf_parser import ExtractedText, extract_text_section
+def a5_text_only_assertions():
+    """Keep assertion checks in the text-only A5 image on both compiler revisions."""
+    from pypto.runtime import device_runner
 
     from scripts.v41_dspark_eval.data_io import repo_root
 
@@ -716,10 +711,6 @@ def a5_kernel_alignment():
     sources = ("sample_topk.cpp", "lightning_indexer.cpp", "prefill_lightning_indexer.cpp")
     text_only = {(model_kernels / name).resolve() for name in sources}
     original_run = device_runner.KernelCompiler._run
-    original_extract = device_runner.extract_text_section
-    original_load = device_runner._load_binary
-    original_write = _prebuilt.write_chip_binaries
-    original_read = _prebuilt._read_chip
 
     def run(compiler, cmd, output, label, **kwargs):
         # PyPTO uses a private temporary directory per incore compilation.
@@ -731,6 +722,28 @@ def a5_kernel_alignment():
         elif compiler.platform == "a5" and label == "Incore-link" and header.is_file():
             cmd = [cmd[0], "--gc-sections", *cmd[1:]]
         return original_run(compiler, cmd, output, label, **kwargs)
+
+    try:
+        device_runner.KernelCompiler._run = run
+        yield
+    finally:
+        device_runner.KernelCompiler._run = original_run
+
+
+@contextmanager
+def a5_kernel_alignment():
+    """Bridge PyPTO 0fe61b9c's bytes-only loader to simpler's aligned kernel ABI.
+
+    The suite runs each compilation and device session in an isolated process.
+    Scope the adapter to this invocation and keep both checkouts unchanged.
+    """
+    from pypto.runtime import _prebuilt, device_runner
+    from simpler_setup.elf_parser import ExtractedText, extract_text_section
+
+    original_extract = device_runner.extract_text_section
+    original_load = device_runner._load_binary
+    original_write = _prebuilt.write_chip_binaries
+    original_read = _prebuilt._read_chip
 
     def extract(raw):
         text = extract_text_section(raw)
@@ -764,14 +777,12 @@ def a5_kernel_alignment():
         return record
 
     try:
-        device_runner.KernelCompiler._run = run
         device_runner.extract_text_section = extract
         device_runner._load_binary = load
         _prebuilt.write_chip_binaries = write
         _prebuilt._read_chip = read
         yield
     finally:
-        device_runner.KernelCompiler._run = original_run
         device_runner.extract_text_section = original_extract
         device_runner._load_binary = original_load
         _prebuilt.write_chip_binaries = original_write
@@ -2047,12 +2058,12 @@ def _test_runtime() -> None:
     from unittest import TestCase
     from unittest.mock import patch
 
-    from scripts.v41_dspark_eval.versions import WORKER_CAPACITY_PAIR, active_versions, pinned_sources
+    from scripts.v41_dspark_eval.versions import WORKER_CAPACITY_PAIRS, active_versions, pinned_sources
 
     check = TestCase()
     active = active_versions()
     pair = active.get("pypto", {}).get("actual"), active.get("simpler", {}).get("native_commit")
-    if pair == WORKER_CAPACITY_PAIR:
+    if pair in WORKER_CAPACITY_PAIRS:
         from unittest.mock import Mock
 
         from pypto.ir import DistributedConfig
