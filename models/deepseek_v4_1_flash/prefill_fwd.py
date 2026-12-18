@@ -91,7 +91,7 @@ from prefill_c2a_full import prefill_c2a_full, prefill_c2a_full_cp
 from prefill_c1a_full import (
     prefill_c1a_full, prefill_c1a_full_cp, prefill_publish_decoder, prefill_publish_decoder_cp,
 )
-from prefill_c1a_reindex import prefill_c1a_reindex, prefill_c1a_reindex_cp
+from prefill_c1a_reindex import allocate_reindex_metadata, prefill_c1a_reindex, prefill_c1a_reindex_cp
 from prefill_c1a_reuse import prefill_c1a_reuse, prefill_c1a_reuse_cp
 
 # Dynamic shape variables.
@@ -221,7 +221,11 @@ def prefill_attention(
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
     index_cache_scale: pl.Tensor,
     c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
-    c1a_index_block_table: pl.Tensor[[B_DYN, C1A_TABLE_DYN], pl.INT32],
+    c1a_keys: pl.Tensor,
+    c1a_key_scales: pl.Tensor,
+    sparse_metadata: pl.Tensor,
+    compact_lens: pl.Tensor,
+    prepare_candidates: pl.Scalar[pl.INT32],
     position_ids: pl.Tensor[[CAPACITY], pl.INT32],
     compressed_rope_cos: pl.Tensor,
     compressed_rope_sin: pl.Tensor,
@@ -311,29 +315,33 @@ def prefill_attention(
                 index_ks, index_ke, index_klen,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 compressed_rope_cos, compressed_rope_sin, compressed_slots,
-                compressed_cache, index_cache, c1a_index_block_table,
+                compressed_cache, index_cache, c1a_keys, c1a_key_scales,
                 q_hidden, output,
                 topk_indices, pool_block_ids,
                 publish_compressed=False,
+                pad_outputs=False,
                 mhc_payload=attn_payload, mhc_scales=attn_scales,
                 index_scales=index_cache_scale,
                 positions=position_ids,
             )
         elif mode == 4:
+            index_rows = pl.tensor.dim(c1a_keys, 0)
+            scale_rows = pl.reshape(c1a_key_scales, [2 * index_rows, 4])
+            sparse_sf = pl.slice(scale_rows, [index_rows, 4], [index_rows, 0])
             prefill_c1a_reindex(
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 index_wq_b, index_wq_b_scale, index_weights_proj,
-                history_slots, main_slots, kv_work, merged_work, q_window_indices,
+                history_slots, kv_work, merged_work, q_window_indices,
                 index_ks, index_ke, index_klen,
                 pool_block_ids,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                index_cache, c1a_index_block_table,
+                c1a_keys, sparse_sf, sparse_metadata, compact_lens, prepare_candidates,
                 q_hidden, output,
                 topk_indices,
+                pad_outputs=False,
                 mhc_payload=attn_payload, mhc_scales=attn_scales,
-                index_scales=index_cache_scale,
                 positions=position_ids,
             )
         elif mode == 5:
@@ -386,7 +394,11 @@ def prefill_attention_cp(
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
     index_cache_scale: pl.Tensor,
     c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
-    c1a_index_block_table: pl.Tensor[[B_DYN, C1A_TABLE_DYN], pl.INT32],
+    c1a_keys: pl.Tensor,
+    c1a_key_scales: pl.Tensor,
+    sparse_metadata: pl.Tensor,
+    compact_lens: pl.Tensor,
+    prepare_candidates: pl.Scalar[pl.INT32],
     position_ids: pl.Tensor[[CAPACITY], pl.INT32],
     compressed_rope_cos: pl.Tensor,
     compressed_rope_sin: pl.Tensor,
@@ -486,35 +498,39 @@ def prefill_attention_cp(
                 index_ks, index_ke, index_klen, local_tokens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 compressed_rope_cos, compressed_rope_sin, compressed_slots,
-                compressed_cache, index_cache, c1a_index_block_table,
+                compressed_cache, index_cache, c1a_keys, c1a_key_scales,
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 output,
                 topk_indices, pool_block_ids,
                 publish_compressed=False,
+                pad_outputs=False,
                 mhc_payload=attn_payload, mhc_scales=attn_scales,
                 index_scales=index_cache_scale,
                 q_positions=q_positions, global_positions=position_ids,
             )
         elif mode == 4:
+            index_rows = pl.tensor.dim(c1a_keys, 0)
+            scale_rows = pl.reshape(c1a_key_scales, [2 * index_rows, 4])
+            sparse_sf = pl.slice(scale_rows, [index_rows, 4], [index_rows, 0])
             prefill_c1a_reindex_cp(
                 q_hidden,
                 wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
                 wkv, wkv_scale, kv_norm_weight, attn_sink,
                 wo_a, wo_a_scale, wo_b, wo_b_scale,
                 index_wq_b, index_wq_b_scale, index_weights_proj,
-                rope_cos, rope_sin, history_slots, main_slots, kv_work, merged_work, q_window_indices,
+                rope_cos, rope_sin, history_slots, kv_work, merged_work, q_window_indices,
                 index_ks, index_ke, index_klen,
                 pool_block_ids,
                 local_tokens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                index_cache, c1a_index_block_table,
+                c1a_keys, sparse_sf, sparse_metadata, compact_lens, prepare_candidates,
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 output,
                 topk_indices,
+                pad_outputs=False,
                 mhc_payload=attn_payload, mhc_scales=attn_scales,
-                index_scales=index_cache_scale,
                 q_positions=q_positions,
             )
         elif mode == 5:
@@ -813,6 +829,8 @@ def prefill_fwd(
                     else:
                         q_window_indices[stage_index, row:row + 1, :] = pl.full([1, 128], dtype=pl.INT32, value=-1)
 
+    # Decoder attention uses only active rows of these local buffers. The selector
+    # merges live indices per chunk and the following MoE reads only the same prefix.
     topk_indices = pl.create_tensor([LOCAL_CAPACITY, INDEX_TOPK], dtype=pl.INT32)
     # DeepInfer's fixed 2048-block pool width is shared by every layer and query chunk.
     pool_block_ids = pl.create_tensor([LOCAL_CAPACITY, INDEX_POOL_BLOCKS], dtype=pl.INT32)
@@ -858,6 +876,12 @@ def prefill_fwd(
     cp_rank = rank % CP_SIZE
     local_encoder_active = local_active_rows(encoder_count, cp_rank)
     local_decoder_active = local_active_rows(decoder_count, cp_rank)
+    # L20 gathers the shared keys once. The dense pair planes are followed by
+    # the same scales in token order for sparse scoring at L24, L28, L32 and L36.
+    index_rows = pl.tensor.dim(main_slots, 2)
+    c1a_keys = pl.create_tensor([index_rows, INDEX_DIM // 2], dtype=pl.UINT8)
+    c1a_key_scales = pl.create_tensor([4 * index_rows, 2], dtype=pl.UINT8)
+    sparse_metadata, compact_lens = allocate_reindex_metadata(local_decoder_active)
     replay_rows_ep = replay_moe_rows(counts)
     for layer in pl.range(N_LAYERS):
         prev_ready = pl.system.task_invalid()
@@ -1087,7 +1111,8 @@ def prefill_fwd(
                     q_positions[stage],
                     q_index_metadata[stage, 0], q_index_metadata[stage, 1], q_index_metadata[stage, 2],
                     attention_restore, window_cache[layer], c1a_cache, token_to_req_indices[stage],
-                    c1a_index, c1a_scale, c2a_index_block_table, c1a_index_block_table,
+                    c1a_index, c1a_scale, c2a_index_block_table,
+                    c1a_keys, c1a_key_scales, sparse_metadata, compact_lens, pl.cast(layer == 24, pl.INT32),
                     position_ids[stage], compressed_cos, compressed_sin, c2a_metadata,
                     c1a_compressor_wkv, layer_compressor_wgate,
                     query_start_loc[stage], state_block_table, state_cache[c2a_source], layer_compressor_norm,
@@ -1111,7 +1136,8 @@ def prefill_fwd(
                     q_index_metadata[stage, 0], q_index_metadata[stage, 1], q_index_metadata[stage, 2],
                     attention_restore, window_cache[layer], compressed_cache[c2a_source],
                     token_to_req_indices[stage],
-                    index_cache[c2a_source], index_scales[c2a_source], c2a_index_block_table, c1a_index_block_table,
+                    index_cache[c2a_source], index_scales[c2a_source], c2a_index_block_table,
+                    c1a_keys, c1a_key_scales, sparse_metadata, compact_lens, pl.cast(layer == 24, pl.INT32),
                     position_ids[stage], compressed_cos, compressed_sin, c2a_metadata,
                     layer_compressor_wkv, layer_compressor_wgate,
                     query_start_loc[stage], state_block_table, state_cache[c2a_source], layer_compressor_norm,

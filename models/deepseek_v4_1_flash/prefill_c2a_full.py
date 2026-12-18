@@ -241,7 +241,7 @@ def prefill_c2a_full(
         _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
 
         index_kv, index_kv_sf = load_prefill_kv_native(
-            main_slots, index_cache, index_total_k, sparse=False, pool=False,
+            main_slots, index_cache, index_total_k, sparse=False,
             index_scales=index_scales,
         )
         query_tile = dense_prefill_tile(index_total_k)
@@ -856,7 +856,7 @@ def prefill_c2a_full_cp(
 
     if q_token_count > 0:
         index_kv, index_kv_sf = load_prefill_kv_native(
-            main_slots, index_cache, index_total_k, sparse=False, pool=False,
+            main_slots, index_cache, index_total_k, sparse=False,
             index_scales=index_scales,
         )
         query_tile = dense_prefill_tile(index_total_k)
