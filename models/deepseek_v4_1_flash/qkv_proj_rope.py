@@ -320,7 +320,7 @@ def q_norm_full(
             first_row = tile * MX_M_TILE
             input_rows = pl.load(projected, [first_row, 0], [MX_M_TILE, Q_LORA], target_memory=pl.Mem.Vec)
             input_flat = pl.reshape(input_rows, [MX_M_TILE * Q_LORA])
-            partials = pl.create_tile([16 * 16], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            partials = pl.create_tile([MX_M_TILE * 16 + 64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
             inverse_rows = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
             rounded = pl.create_tile([MX_M_TILE * Q_LORA], dtype=pl.BF16, target_memory=pl.Mem.Vec)
             packed_scales = pl.create_tile(
@@ -328,6 +328,9 @@ def q_norm_full(
             )
             with pl.reg_scope():
                 mask64 = pl.reg.full_mask(lanes=64)
+                # Pad the last row for the full-width load of its 16 partials.
+                zeros = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+                _pad = pl.reg.store(partials, MX_M_TILE * 16, zeros)
                 # Fold columns 1024..1279 onto 0..255 before reducing to 16 partials per row.
                 for row_idx in pl.hardware_loop(MX_M_TILE):
                     base_offset = row_idx * Q_LORA
@@ -352,10 +355,10 @@ def q_norm_full(
                         square_sum = pl.reg.reduce_sum(pl.reg.mul(x, x, mask64), mask64, reassoc=True)
                         _sum64 = pl.reg.store(partials, row_idx * 16 + body_chunk + 4, square_sum)
                 pl.reg.mem_bar("VST_VLD")
-                mask16 = pl.reg.full_mask(lanes=16)
+                partial_mask = pl.reg.active_mask(16, lanes=64)
                 for row in pl.hardware_loop(MX_M_TILE):
-                    row_partial = pl.reg.load(partials, row * 16, lanes=16)
-                    total = pl.reg.reduce_sum(row_partial, mask16, reassoc=True)
+                    row_partial = pl.reg.load(partials, row * 16, lanes=64)
+                    total = pl.reg.reduce_sum(row_partial, partial_mask, reassoc=True)
                     _sum = pl.reg.store(inverse_rows, row, total)
                 pl.reg.mem_bar("VST_VLD")
                 inverse_store_mask = pl.reg.full_mask(lanes=64)
@@ -2579,6 +2582,8 @@ def packed_q_window_specs(rows, active):
     row = torch.arange(rows)[:, None]
     column = torch.arange(QKV_WIDTH)[None, :]
     values = torch.exp2(((row + column // 32) % 5 - 2).float())
+    # Give all 16 rows in each Q tile distinct sums of squares to expose cross-row reductions.
+    values[:, :Q_LORA] *= (row % MX_M_TILE + 1).float()
     sign = torch.randint(2, values.shape, generator=torch.Generator().manual_seed(31)) * 2 - 1
     slots = torch.arange(rows)
     slots = torch.where(slots % 512 >= 384, slots // 512 * 128 + slots % 128, -1)
