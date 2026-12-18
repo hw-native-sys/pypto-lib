@@ -870,7 +870,6 @@ def expert_routed_scatter(
     moe_epoch: pl.Scalar[pl.INT32],
     route_signals: pl.Scalar[pl.BOOL],
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
-    packed: pl.constexpr = PACKED_ROUTED_WEIGHTS,
 ):
     """Compute compact INT8 expert rows and return weighted outputs to their owners."""
     scales = pl.reshape(recv_mx_scale, [recv_capacity, 1])
@@ -888,7 +887,7 @@ def expert_routed_scatter(
             output = pl.create_tensor([padded_count, D], dtype=pl.BF16)
             scale2 = pl.slice(routed_w2_scale, [1, D], [expert, 0])
             route_weights = pl.slice(recv_weights, [1, padded_count], [0, offset])
-            if packed:
+            if PACKED_ROUTED_WEIGHTS and local_experts == N_LOCAL_EXPERTS:
                 _expert_routed_nz(
                     source, source_scale, route_weights,
                     routed_w1[expert], scale1, routed_w3[expert], scale3, routed_w2[expert], scale2,

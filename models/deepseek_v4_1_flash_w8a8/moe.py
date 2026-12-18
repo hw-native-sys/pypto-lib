@@ -978,7 +978,6 @@ def moe_sublayer(
     all_two_rows: pl.Scalar[pl.INDEX] = 0,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
-    packed_routed_weights: pl.constexpr = PACKED_ROUTED_WEIGHTS,
 ):
     """Collapse mHC streams, normalize compact TP owner rows, and run the EP MoE."""
     if not hc_precomputed:
@@ -1078,7 +1077,6 @@ def moe_sublayer(
                 routed_output, input_ready, prefill, slab_rows * top_k,
                 EP_SIZE * slab_rows * top_k + local_experts * RECV_TILE,
                 combine_arrived, ep_rank, moe_epoch, route_signals, local_experts=local_experts,
-                packed=packed_routed_weights,
             )
             dispatch_completion[0] = legacy_done
         scatter_done = dispatch_completion[0]
@@ -1402,7 +1400,6 @@ def _fused_moe_sublayer(
     all_two_rows: pl.Scalar[pl.INDEX] = 0,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
-    packed_routed_weights: pl.constexpr = PACKED_ROUTED_WEIGHTS,
 ):
     """Fused Decode MoE sublayer with the same interface and mHC side outputs as moe_sublayer."""
     # 1. Update mHC decode mixes (skip TP1 idle ranks with uninitialized attention_hidden).
