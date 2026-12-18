@@ -226,7 +226,7 @@ __aicore__ inline void finish_latent(args_t a, int group, int lane) {
 __aicore__ inline void finish_q(args_t a, int group, int lane, args_t attention) {
     using namespace dense;
     bool rope = (group & 3) == 3;
-    set_intra_block(PIPE_S, 4);
+    set_intra_block(PIPE_MTE2, 4);
     if (attention && rope)
         prefix::window_ahead(attention, group / 4, lane);
     if (rope) {
@@ -558,7 +558,11 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
                 ffts_cross_core_sync(PIPE_MTE3, (2u << 8) | 1u);
                 wait_intra_block(PIPE_S, 5);
             }
-            wait_flag_dev(PIPE_S, 2);
+            // Only MTE2 consumes the latent rows. Drain the prior VF before
+            // any lane changes CTRL for normalization, without waiting for GM.
+            wait_flag_dev(PIPE_MTE2, 2);
+            if (worker < 28)
+                order<PIPE_V, PIPE_S>(4);
             mark(time, 2);
             if (worker < 20) {
                 set_ctrl(sbitset1(ctrl, 60));
@@ -568,13 +572,19 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
             } else if (worker < (draft ? 27 : 28))
                 live_kv::run(op(frame, 4), worker - 20);
             mark(time, 3);
-            barrier<3>();
+            // The first consumers are Q_B on Cube and the window on MTE2.
+            // Retain the local drain to allow the scratch area to change use.
+            pipe_barrier(PIPE_ALL);
+            ffts_cross_core_sync(PIPE_MTE3, (3u << 8) | 1u);
+            wait_flag_dev(PIPE_MTE2, 3);
             mark(time, 4);
             finish_q(op(frame, 3), group, lane, draft ? nullptr : op(frame, 5));
-            barrier<4>();
+            pipe_barrier(PIPE_ALL);
+            ffts_cross_core_sync(PIPE_MTE3, (4u << 8) | 1u);
+            wait_flag_dev(PIPE_MTE3, 4);
             if (worker != 36)
                 ffts_cross_core_sync(PIPE_MTE3, (13u << 8) | 1u);
-            set_intra_block(PIPE_S, 3);
+            set_intra_block(PIPE_MTE3, 3);
 #endif
         }
         mark(time, 5);
