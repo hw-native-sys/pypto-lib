@@ -207,6 +207,7 @@ def clear_all_decode_signals(
         anchor = pl.read(committed, [0])
         for peer in pl.range(TP_SIZE):
             pl.write(mesh_signal, [peer, 0], pl.cast(0, pl.INT32))
+            pl.write(mesh_signal, [peer, 8], pl.cast(0, pl.INT32))
             if TP_SIZE == 8:
                 pl.write(mesh_signal, [peer, 16], pl.cast(0, pl.INT32))
                 pl.write(mesh_signal, [peer, 24], pl.cast(0, pl.INT32))

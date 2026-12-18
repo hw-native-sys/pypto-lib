@@ -546,7 +546,12 @@ def dspark_attn(
     post_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([MOE_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
-    if TP_SIZE == 8 and DRAFT_T == 5 and pl.system.available_cluster_count() >= D // O_OUT_TILE:
+    if (
+        TP_SIZE == 8
+        and DRAFT_T == 5
+        and pl.system.available_cluster_count() >= D // O_OUT_TILE
+        and pl.system.available_aiv_count() >= 2 * pl.system.available_cluster_count()
+    ):
         payload = pl.create_tensor([LOCAL_O_GROUPS * T_PAD, O_GROUP_IN], dtype=pl.FP8E4M3FN)
         scales = pl.create_tensor([LOCAL_O_GROUPS, T_PAD * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
         latent = pl.create_tensor([T_PAD, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)

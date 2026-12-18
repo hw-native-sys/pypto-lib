@@ -29,6 +29,7 @@ import torch
 from .comm_mesh import clear_counter_signals
 from .config import FLASH as M
 from .config import T_DYN, T_PAD, TP_SIZE
+from .decode_metadata import sync_engram_prefetch_status
 from .engram_sidecar import CONTROL_ROWS, LOOKUP_ROWS, STATUS_OFFSET, WINDOW_ROWS, sidecar_include_dirs
 from .quant import pack_mx_b_scale, unpack_mx_b_scale
 
@@ -1001,10 +1002,82 @@ def golden_engram_update(tensors, payload, scales):
     tensors["output"][:] = (x + value * gate[..., None]).bfloat16().float()
 
 
+@pl.jit
+def engram_prefetch_sync_rank(
+    asym_in: pl.Tensor[[32], pl.INT64],
+    ok_in: pl.Tensor[[32], pl.INT64],
+    mesh_signal: pld.DistributedTensor,
+    asym_out: pl.Out[pl.Tensor[[2], pl.INT64]],
+    ok_out: pl.Out[pl.Tensor[[2], pl.INT64]],
+    rank: pl.Scalar[pl.INT32],
+):
+    asym_state = pl.create_tensor([32], dtype=pl.UINT64)
+    ok_state = pl.create_tensor([32], dtype=pl.UINT64)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="init_engram_sync_states"):
+        for bank in pl.range(2):
+            pl.write(asym_state, [STATUS_OFFSET + bank], pl.cast(pl.read(asym_in, [STATUS_OFFSET + bank]), pl.UINT64))
+            pl.write(ok_state, [STATUS_OFFSET + bank], pl.cast(pl.read(ok_in, [STATUS_OFFSET + bank]), pl.UINT64))
+    asym_state = sync_engram_prefetch_status(asym_state, mesh_signal, rank, signal_col=8)
+    ok_state = sync_engram_prefetch_status(ok_state, mesh_signal, rank, signal_col=12)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="read_engram_sync_states"):
+        for bank in pl.range(2):
+            pl.write(asym_out, [bank], pl.cast(pl.read(asym_state, [STATUS_OFFSET + bank]), pl.INT64))
+            pl.write(ok_out, [bank], pl.cast(pl.read(ok_state, [STATUS_OFFSET + bank]), pl.INT64))
+        for peer in pl.range(TP_SIZE):
+            pl.write(mesh_signal, [peer, 8], pl.cast(0, pl.INT32))
+            pl.write(mesh_signal, [peer, 12], pl.cast(0, pl.INT32))
+    return asym_out, ok_out
+
+
+@pl.jit.host
+def engram_prefetch_sync_test(
+    asym_in: pl.Tensor[[TP_SIZE, 32], pl.INT64],
+    ok_in: pl.Tensor[[TP_SIZE, 32], pl.INT64],
+    asym_out: pl.Out[pl.Tensor[[TP_SIZE, 2], pl.INT64]],
+    ok_out: pl.Out[pl.Tensor[[TP_SIZE, 2], pl.INT64]],
+):
+    signal_buf = pld.alloc_window_buffer([TP_SIZE, 32], dtype=pl.INT32)
+    for rank in pl.range(TP_SIZE):
+        mesh_signal = pld.window(signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
+        engram_prefetch_sync_rank(asym_in[rank], ok_in[rank], mesh_signal, asym_out[rank], ok_out[rank], rank, device=rank)
+
+
+def build_prefetch_sync_specs():
+    from .validation import operator_specs
+
+    asym = torch.zeros((TP_SIZE, 32), dtype=torch.int64)
+    asym[:, STATUS_OFFSET : STATUS_OFFSET + 2] = 1
+    asym[TP_SIZE - 1, STATUS_OFFSET + 1] = 0
+    ok = torch.zeros((TP_SIZE, 32), dtype=torch.int64)
+    ok[:, STATUS_OFFSET : STATUS_OFFSET + 2] = 1
+    return operator_specs(engram_prefetch_sync_test, dict(asym_in=asym, ok_in=ok))
+
+
+def golden_prefetch_sync(tensors):
+    # A missing bank on any single rank must clear readiness on every rank.
+    tensors["asym_out"].zero_()
+    tensors["ok_out"].fill_(1)
+
+
+def _engram_parser():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--case", choices=("all", "engram", "prefetch-sync"), default="all")
+    return parser
+
+
 def validate():
     from functools import partial
 
     from .validation import operator_specs, run_operator
+
+    case_parser = _engram_parser()
+    case_parser.add_argument("--runtime-dir", type=str, default=None)
+    case_parser.add_argument("--golden-data")
+    case_args, _ = case_parser.parse_known_args()
+    if case_args.case == "all" and (case_args.runtime_dir is not None or case_args.golden_data is not None):
+        case_parser.error("--runtime-dir and --golden-data require --case engram or --case prefetch-sync")
 
     # Each rank owns one row per bank. Alternating owners exercise remote reads on every rank.
     ids = (torch.arange(T_PAD) + torch.arange(2)[:, None]) % TP_SIZE
@@ -1028,9 +1101,13 @@ def validate():
         return operator_specs(engram_test, dict(ids=ids, projection=projection, projection_scale=packed,
                                                 gain=torch.rand, hidden=torch.randn))
 
-    run_operator(engram_test, specs, partial(golden_engram_update, payload=payload, scales=scales),
-                 rtol=0.008, atol=0.001, window_sources={"payload": list(payload), "scales": list(scales)},
-                 prefetch=(list(payload), list(scales)))
+    if case_args.case in ("all", "engram"):
+        run_operator(engram_test, specs, partial(golden_engram_update, payload=payload, scales=scales),
+                     rtol=0.008, atol=0.001, window_sources={"payload": list(payload), "scales": list(scales)},
+                     prefetch=(list(payload), list(scales)), parser=_engram_parser())
+    if case_args.case in ("all", "prefetch-sync"):
+        run_operator(engram_prefetch_sync_test, build_prefetch_sync_specs, golden_prefetch_sync,
+                     rtol=0, atol=0, parser=_engram_parser())
 
 
 if __name__ == "__main__":

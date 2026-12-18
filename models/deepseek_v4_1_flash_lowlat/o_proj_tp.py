@@ -1102,7 +1102,10 @@ def o_proj_hc_post_partials(
     fuse_hc: pl.constexpr,
 ):
     scales_b = pl.create_tensor([1, T_PAD * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
-    if pl.system.available_cluster_count() >= D // O_OUT_TILE:
+    if (
+        pl.system.available_cluster_count() >= D // O_OUT_TILE
+        and pl.system.available_aiv_count() >= 2 * pl.system.available_cluster_count()
+    ):
         if PULL_ATTENTION_MESH:
             wire_row = mesh_wire_row(rank, epoch)
             wire_done = _fused_output_projection_wire(
@@ -1598,8 +1601,8 @@ def golden_fused_wire(tensors):
 
 
 def _compare_fused_wire_output(actual, expected, *, actual_outputs, rtol=0.012, atol=0.012, **kwargs):
-    if actual_outputs["exercised"].eq(0).all():
-        return True, "skipped on allocation below 32 clusters / 64 AIVs"
+    if not actual_outputs["exercised"].eq(1).all():
+        return False, f"fused wire extern was not exercised on all ranks: {actual_outputs['exercised'].tolist()}"
     if actual.abs().max().item() == 0:
         return False, "fused wire output is unexpectedly zero"
     if not torch.allclose(actual.float(), expected.float(), rtol=rtol, atol=atol):
@@ -1609,24 +1612,41 @@ def _compare_fused_wire_output(actual, expected, *, actual_outputs, rtol=0.012, 
 
 
 def _compare_fused_wire_exercised(actual, expected, **kwargs):
-    if actual.eq(0).all() or actual.eq(1).all():
-        return True, f"exercised={actual[0].item()}"
-    return False, f"inconsistent exercised flags across ranks: {actual.tolist()}"
+    if actual.eq(1).all():
+        return True, "exercised=1"
+    return False, f"expected exercised=1 on all ranks, got {actual.tolist()}"
+
+
+def _o_proj_parser():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--case", choices=("all", "projection", "fused-wire"), default="all")
+    return parser
 
 
 def validate():
     from .validation import exact_fp8_bytes, run_operator
 
-    run_operator(projection_test, build_tensor_specs, golden_projection, rtol=0.012, atol=0.012,
-                 compare_fn={"latent_scales": exact_fp8_bytes})
-    run_operator(
-        fused_wire_test, build_fused_wire_specs, golden_fused_wire, rtol=0.012, atol=0.012,
-        compare_fn={
-            "wire_partial": _compare_fused_wire_output,
-            "reduced_output": _compare_fused_wire_output,
-            "exercised": _compare_fused_wire_exercised,
-        },
-    )
+    case_parser = _o_proj_parser()
+    case_parser.add_argument("--runtime-dir", type=str, default=None)
+    case_parser.add_argument("--golden-data")
+    case_args, _ = case_parser.parse_known_args()
+    if case_args.case == "all" and (case_args.runtime_dir is not None or case_args.golden_data is not None):
+        case_parser.error("--runtime-dir and --golden-data require --case projection or --case fused-wire")
+    if case_args.case in ("all", "projection"):
+        run_operator(projection_test, build_tensor_specs, golden_projection, rtol=0.012, atol=0.012,
+                     compare_fn={"latent_scales": exact_fp8_bytes}, parser=_o_proj_parser())
+    if case_args.case in ("all", "fused-wire"):
+        run_operator(
+            fused_wire_test, build_fused_wire_specs, golden_fused_wire, rtol=0.012, atol=0.012,
+            compare_fn={
+                "wire_partial": _compare_fused_wire_output,
+                "reduced_output": _compare_fused_wire_output,
+                "exercised": _compare_fused_wire_exercised,
+            },
+            parser=_o_proj_parser(),
+        )
 
 
 if __name__ == "__main__":

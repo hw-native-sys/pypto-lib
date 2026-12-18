@@ -30,6 +30,7 @@ from .config import (
     MIN_WINDOW_TABLE_PAGES,
     FLASH,
     TABLE_DYN,
+    TP_SIZE,
     VOCAB_PER_TP,
 )
 from .engram_sidecar import STATUS_OFFSET as ENGRAM_STATUS_OFFSET
@@ -229,6 +230,40 @@ def _engram_prefetch_ready(
         ):
             ready = pl.cast(0, pl.INT32)
     return ready
+
+
+@pl.jit.inline(auto_scope=False)
+def sync_engram_prefetch_status(
+    engram_sidecar_state: pl.Tensor,
+    mesh_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32],
+    signal_col: pl.constexpr = 8,
+):
+    """Reduce Engram prefetch readiness across all ranks before recurrent state writes."""
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="sync_engram_prefetch_status"):
+        local_ok = _engram_prefetch_ready(engram_sidecar_state, True)
+        # Encode 1 = failed, 2 = ready so 0 remains the unreceived sentinel.
+        vote = local_ok + pl.cast(1, pl.INT32)
+        for distance in pl.range(1, TP_SIZE):
+            peer = pl.cast((rank + distance) % TP_SIZE, pl.INT32)
+            pld.system.notify(
+                target=mesh_signal, peer=peer, offsets=[rank, signal_col],
+                value=vote, op=pld.NotifyOp.Set,
+            )
+        all_ok = local_ok
+        for distance in pl.range(1, TP_SIZE):
+            peer = pl.cast((rank + distance) % TP_SIZE, pl.INT32)
+            pld.system.wait(
+                signal=mesh_signal, offsets=[peer, signal_col],
+                expected=pl.cast(1, pl.INT32), cmp=pld.WaitCmp.Ge,
+            )
+            peer_vote = pl.read(mesh_signal, [peer, signal_col], cache=pl.CachePolicy.DCACHE_BYPASS)
+            if peer_vote != 2:
+                all_ok = pl.cast(0, pl.INT32)
+        if all_ok == 0:
+            pl.write(engram_sidecar_state, [ENGRAM_STATUS_OFFSET], pl.cast(0, pl.UINT64))
+            pl.write(engram_sidecar_state, [ENGRAM_STATUS_OFFSET + 1], pl.cast(0, pl.UINT64))
+    return engram_sidecar_state
 
 
 @pl.jit.inline(auto_scope=False)
@@ -613,7 +648,7 @@ def _run_prefetch_gate_case(
         for bank in pl.range(2):
             val = pl.cast(pl.read(sidecar, [ENGRAM_STATUS_OFFSET + bank]), pl.UINT64)
             pl.write(sidecar_u64, [ENGRAM_STATUS_OFFSET + bank], val)
-    decode_accept(
+    _target_hidden = decode_accept(
         slot_ids, generations, active_widths, sampled_ids, tokens, meta,
         accepted_ids, acc, num_sampled, last_sampled, anchor_ids, first_query,
         target_hidden_padded, block_tables, rope_cos_table, rope_sin_table,
@@ -621,11 +656,11 @@ def _run_prefetch_gate_case(
         markov_rows, sampled_ids, sampled_ids, False,
         engram_sidecar_state=sidecar_u64, check_engram_prefetch=True,
     )
-    store_greedy_proposal_probs(
+    meta = store_greedy_proposal_probs(
         slot_ids, generations, meta, draft_ids,
         engram_sidecar_state=sidecar_u64, check_engram_prefetch=True,
     )
-    commit_drafts(
+    tokens, meta, comm = commit_drafts(
         slot_ids, generations, draft_ids, tokens, meta, comm, False,
         engram_sidecar_state=sidecar_u64, check_engram_prefetch=True,
     )
@@ -633,6 +668,23 @@ def _run_prefetch_gate_case(
         for req in pl.range(DECODE_BATCH):
             pl.write(accepted_counts_out, [case_idx, req], pl.read(acc, [req]))
             pl.write(committed_out, [case_idx, req], pl.read(comm, [req]))
+
+
+@pl.jit.inline(auto_scope=False)
+def _run_stochastic_proposal_gate_case(
+    slot_ids: pl.Tensor, generations: pl.Tensor, proposal_probs: pl.Tensor,
+    sidecar: pl.Tensor, meta: pl.Tensor,
+):
+    sidecar_u64 = pl.create_tensor([32], dtype=pl.UINT64)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="init_stochastic_sidecar_status"):
+        for bank in pl.range(2):
+            val = pl.cast(pl.read(sidecar, [ENGRAM_STATUS_OFFSET + bank]), pl.UINT64)
+            pl.write(sidecar_u64, [ENGRAM_STATUS_OFFSET + bank], val)
+    meta = store_proposal_probs(
+        slot_ids, generations, meta, proposal_probs,
+        engram_sidecar_state=sidecar_u64, check_engram_prefetch=True,
+    )
+    return meta
 
 
 @pl.jit
@@ -647,6 +699,7 @@ def prefetch_gate_test(
     rope_cos_table: pl.Tensor[[64, ROPE_HALF], pl.FP32],
     rope_sin_table: pl.Tensor[[64, ROPE_HALF], pl.FP32],
     draft_ids: pl.Tensor[[DECODE_BATCH, DSPARK_QUERY_WIDTH], pl.INT32],
+    proposal_probs: pl.Tensor[[DECODE_BATCH, DSPARK_QUERY_WIDTH * VOCAB], pl.FP32],
     sidecar_fail0: pl.Tensor[[32], pl.INT64],
     sidecar_fail1: pl.Tensor[[32], pl.INT64],
     sidecar_ok: pl.Tensor[[32], pl.INT64],
@@ -660,10 +713,13 @@ def prefetch_gate_test(
     meta_invalid: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
     tokens_ok: pl.InOut[pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64]],
     meta_ok: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
+    meta_stoch_fail0: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
+    meta_stoch_fail1: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
+    meta_stoch_ok: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
     accepted_counts_out: pl.Out[pl.Tensor[[5, DECODE_BATCH], pl.INT32]],
     committed_out: pl.Out[pl.Tensor[[5, DECODE_BATCH], pl.INT32]],
 ):
-    """Exercise Engram sidecar status gating on decode_accept, proposal storage, and commit_drafts."""
+    """Exercise Engram sidecar status gating on decode_accept, greedy/stochastic proposal storage, and commit_drafts."""
     accepted_ids = pl.create_tensor([DECODE_BATCH, ROWS], dtype=pl.INT32)
     num_sampled = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
     last_sampled = pl.create_tensor([DECODE_BATCH], dtype=pl.INT64)
@@ -705,9 +761,19 @@ def prefetch_gate_test(
         accepted_ids, num_sampled, last_sampled, anchor_ids, first_query, context_slots,
         context_cos, context_sin, query_cos, query_sin, markov_rows, accepted_counts_out, committed_out, 4,
     )
+    meta_stoch_fail0 = _run_stochastic_proposal_gate_case(
+        slot_ids, generations, proposal_probs, sidecar_fail0, meta_stoch_fail0,
+    )
+    meta_stoch_fail1 = _run_stochastic_proposal_gate_case(
+        slot_ids, generations, proposal_probs, sidecar_fail1, meta_stoch_fail1,
+    )
+    meta_stoch_ok = _run_stochastic_proposal_gate_case(
+        slot_ids, generations, proposal_probs, sidecar_ok, meta_stoch_ok,
+    )
     return (
         tokens_fail0, meta_fail0, tokens_fail1, meta_fail1,
         tokens_bad_gen, meta_bad_gen, tokens_invalid, meta_invalid, tokens_ok, meta_ok,
+        meta_stoch_fail0, meta_stoch_fail1, meta_stoch_ok,
         accepted_counts_out, committed_out,
     )
 
@@ -738,6 +804,11 @@ def _prefetch_gate_inputs():
     sampled[0, 1] = 1
     sampled[1, 0] = 43
     tokens_init = torch.tensor([[11, 12, 13, 14, 15, 16]], dtype=torch.int64)
+    proposal_probs = torch.zeros((DECODE_BATCH, DSPARK_QUERY_WIDTH * VOCAB), dtype=torch.float32)
+    for step in range(DSPARK_QUERY_WIDTH):
+        base = step * VOCAB
+        proposal_probs[0, base + 7 + step] = 0.25
+        proposal_probs[0, base + 19 + step] = 0.75
     return dict(
         slot_ids=torch.zeros((DECODE_BATCH,), dtype=torch.int32),
         generations=torch.ones((DECODE_BATCH,), dtype=torch.int32),
@@ -749,6 +820,7 @@ def _prefetch_gate_inputs():
         rope_cos_table=torch.ones((64, ROPE_HALF), dtype=torch.float32),
         rope_sin_table=torch.zeros((64, ROPE_HALF), dtype=torch.float32),
         draft_ids=torch.tensor([[101, 102, 103, 104, 105]], dtype=torch.int32),
+        proposal_probs=proposal_probs,
         sidecar_fail0=make_sidecar(0, 1),
         sidecar_fail1=make_sidecar(1, 0),
         sidecar_ok=make_sidecar(1, 1),
@@ -762,10 +834,15 @@ def _prefetch_gate_inputs():
         meta_invalid=make_meta(1, valid=0),
         tokens_ok=tokens_init.clone(),
         meta_ok=make_meta(1),
+        meta_stoch_fail0=make_meta(0),
+        meta_stoch_fail1=make_meta(0),
+        meta_stoch_ok=make_meta(0),
     )
 
 
 def golden_prefetch_gate(tensors):
+    import torch
+
     tensors["accepted_counts_out"].zero_()
     tensors["committed_out"].zero_()
     # Only case 4 (both banks ready, live slot, and matching generation) commits recurrent state.
@@ -781,6 +858,8 @@ def golden_prefetch_gate(tensors):
     meta[0, STATE_PROPOSAL_START:] = 0
     for step, token in enumerate(tensors["draft_ids"][0].tolist()):
         meta[0, STATE_PROPOSAL_START + step * VOCAB + token] = 1065353216
+    # Stochastic proposal storage writes only when both Engram banks succeed.
+    tensors["meta_stoch_ok"][:, STATE_PROPOSAL_START:] = tensors["proposal_probs"].view(torch.int32)
 
 
 if __name__ == "__main__":

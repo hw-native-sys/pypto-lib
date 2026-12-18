@@ -646,29 +646,13 @@ def _gate_top6_row(
     logit_words = pl.reshape(raw, [384])
     bias_words = pl.reshape(bias, [384])
     scores = pl.create_tile([384], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    biased_words = pl.create_tile([384], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     pairs = pl.create_tile([128], dtype=pl.INT32, target_memory=pl.Mem.Vec)
     with pl.reg_scope():
         full = pl.reg.full_mask(lanes=64)
-        words = pl.reg.active_mask(8, lanes=64)
-        valid = pl.reg.active_mask(TOPK, lanes=64)
-        lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
         zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
         one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
-        neg_inf = pl.reg.interpret_cast(pl.reg.broadcast(-8388608, lanes=64, dtype=pl.INT32), dtype=pl.FP32)
-        ids = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
-        index0 = pl.reg.index_gen(0, lanes=64, dtype=pl.INT32)
-        biased0 = neg_inf
-        index1 = pl.reg.index_gen(64, lanes=64, dtype=pl.INT32)
-        biased1 = neg_inf
-        index2 = pl.reg.index_gen(128, lanes=64, dtype=pl.INT32)
-        biased2 = neg_inf
-        index3 = pl.reg.index_gen(192, lanes=64, dtype=pl.INT32)
-        biased3 = neg_inf
-        index4 = pl.reg.index_gen(256, lanes=64, dtype=pl.INT32)
-        biased4 = neg_inf
-        index5 = pl.reg.index_gen(320, lanes=64, dtype=pl.INT32)
-        biased5 = neg_inf
-        for chunk in pl.unroll(6):
+        for chunk in pl.hardware_loop(6):
             part = chunk * 64
             logits = pl.reg.load(logit_words, part, lanes=64)
             is_positive = pl.reg.compares(logits, 0.0, full, predicate="gt")
@@ -704,55 +688,59 @@ def _gate_top6_row(
             score = pl.reg.select(is_positive, positive, negative)
             _unbiased = pl.reg.store(scores, part, score)
             biased = pl.reg.add(score, pl.reg.load(bias_words, part, lanes=64), full)
-            if chunk == 0:
-                biased0 = biased
-            if chunk == 1:
-                biased1 = biased
-            if chunk == 2:
-                biased2 = biased
-            if chunk == 3:
-                biased3 = biased
-            if chunk == 4:
-                biased4 = biased
-            if chunk == 5:
-                biased5 = biased
+            _biased = pl.reg.store(biased_words, part, biased)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=64)
+        words = pl.reg.active_mask(8, lanes=64)
+        valid = pl.reg.active_mask(TOPK, lanes=64)
+        lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        lane_i32 = pl.reg.index_gen(0, lanes=64, dtype=pl.INT32)
+        zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+        neg_inf = pl.reg.interpret_cast(pl.reg.broadcast(-8388608, lanes=64, dtype=pl.INT32), dtype=pl.FP32)
+        ids = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
+        biased0 = pl.reg.load(biased_words, 0, lanes=64)
+        biased1 = pl.reg.load(biased_words, 64, lanes=64)
+        biased2 = pl.reg.load(biased_words, 128, lanes=64)
+        biased3 = pl.reg.load(biased_words, 192, lanes=64)
+        biased4 = pl.reg.load(biased_words, 256, lanes=64)
+        biased5 = pl.reg.load(biased_words, 320, lanes=64)
         for pick in pl.unroll(TOPK):
             best = biased0
-            best_ids = index0
+            best_ids = lane_i32
             higher = pl.reg.compare(biased1, best, full, predicate="gt")
             best = pl.reg.select(higher, biased1, best)
-            best_ids = pl.reg.select(higher, index1, best_ids)
+            best_ids = pl.reg.select(higher, pl.reg.adds(lane_i32, 64, full), best_ids)
             higher = pl.reg.compare(biased2, best, full, predicate="gt")
             best = pl.reg.select(higher, biased2, best)
-            best_ids = pl.reg.select(higher, index2, best_ids)
+            best_ids = pl.reg.select(higher, pl.reg.adds(lane_i32, 128, full), best_ids)
             higher = pl.reg.compare(biased3, best, full, predicate="gt")
             best = pl.reg.select(higher, biased3, best)
-            best_ids = pl.reg.select(higher, index3, best_ids)
+            best_ids = pl.reg.select(higher, pl.reg.adds(lane_i32, 192, full), best_ids)
             higher = pl.reg.compare(biased4, best, full, predicate="gt")
             best = pl.reg.select(higher, biased4, best)
-            best_ids = pl.reg.select(higher, index4, best_ids)
+            best_ids = pl.reg.select(higher, pl.reg.adds(lane_i32, 256, full), best_ids)
             higher = pl.reg.compare(biased5, best, full, predicate="gt")
             best = pl.reg.select(higher, biased5, best)
-            best_ids = pl.reg.select(higher, index5, best_ids)
+            best_ids = pl.reg.select(higher, pl.reg.adds(lane_i32, 320, full), best_ids)
             peak = pl.reg.broadcast(pl.reg.reduce_max(best, full), lanes=64, dtype=pl.FP32)
             ties = pl.reg.compare(best, peak, full, predicate="eq")
             winner = pl.reg.reduce_min(pl.reg.select(ties, best_ids, 2147483647), full)
             winner_id = pl.reg.broadcast(winner, lanes=64, dtype=pl.INT32)
             insert = pl.reg.compares(lane, pl.cast(pick, pl.UINT32), full, predicate="eq")
             ids = pl.reg.select(insert, winner_id, ids)
-            chosen0 = pl.reg.compare(index0, winner_id, full, predicate="eq")
+            chosen0 = pl.reg.compare(lane_i32, winner_id, full, predicate="eq")
             biased0 = pl.reg.select(chosen0, neg_inf, biased0)
-            chosen1 = pl.reg.compare(index1, winner_id, full, predicate="eq")
+            chosen1 = pl.reg.compare(pl.reg.adds(lane_i32, 64, full), winner_id, full, predicate="eq")
             biased1 = pl.reg.select(chosen1, neg_inf, biased1)
-            chosen2 = pl.reg.compare(index2, winner_id, full, predicate="eq")
+            chosen2 = pl.reg.compare(pl.reg.adds(lane_i32, 128, full), winner_id, full, predicate="eq")
             biased2 = pl.reg.select(chosen2, neg_inf, biased2)
-            chosen3 = pl.reg.compare(index3, winner_id, full, predicate="eq")
+            chosen3 = pl.reg.compare(pl.reg.adds(lane_i32, 192, full), winner_id, full, predicate="eq")
             biased3 = pl.reg.select(chosen3, neg_inf, biased3)
-            chosen4 = pl.reg.compare(index4, winner_id, full, predicate="eq")
+            chosen4 = pl.reg.compare(pl.reg.adds(lane_i32, 256, full), winner_id, full, predicate="eq")
             biased4 = pl.reg.select(chosen4, neg_inf, biased4)
-            chosen5 = pl.reg.compare(index5, winner_id, full, predicate="eq")
+            chosen5 = pl.reg.compare(pl.reg.adds(lane_i32, 320, full), winner_id, full, predicate="eq")
             biased5 = pl.reg.select(chosen5, neg_inf, biased5)
-        pl.reg.mem_bar("VST_VLD")
         value = pl.reg.gather(scores, pl.reg.interpret_cast(ids, dtype=pl.UINT32), valid)
         value = pl.reg.select(valid, value, zero)
         total = value

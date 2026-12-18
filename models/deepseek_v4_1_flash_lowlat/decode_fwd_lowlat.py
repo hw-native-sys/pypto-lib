@@ -423,6 +423,8 @@ def decode_fwd_rank(
             sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions, target_sampled_ids,
         )
     markov_row_indices = pl.create_tensor([LOGIT_ROWS], dtype=pl.INT32)
+    if ENGRAM_PREFETCH and TP_SIZE > 1:
+        engram_sidecar_state = state_ops.sync_engram_prefetch_status(engram_sidecar_state, mesh_signal, rank)
     target_hidden = decode_accept(
         slot_ids, generations, active_widths, target_sampled_ids,
         state_tokens, state_meta, accepted_ids, accepted_counts,

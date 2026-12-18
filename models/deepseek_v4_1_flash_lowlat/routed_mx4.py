@@ -127,13 +127,22 @@ def routed_mx4_rank(
     out_single: pl.Out[pl.Tensor[[_ACTIVE_TOKENS, _D], pl.BF16]],
     out_single_strided: pl.Out[pl.Tensor[[_ACTIVE_TOKENS, _D], pl.BF16]],
     out_reduced: pl.Out[pl.Tensor[[_ACTIVE_TOKENS, _D], pl.BF16]],
+    worker_counts: pl.Out[pl.Tensor[[2], pl.INT32]],
 ):
     lut = pl.create_tensor([1, MX4_LUT_BYTES], dtype=pl.UINT8)
     routed_mx4_lut(lut)
     shared_nz: pl.Tensor[[_SHARED_W2_K, _D], pl.FP8E4M3FN, pl.NZ] = shared_w[:, :]
     mixed_capacity = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
     full_workers = pl.min(_W2_PANELS, mixed_capacity)
-    reduced_workers = pl.min(_REDUCED_WORKERS, mixed_capacity)
+    reduced_workers = pl.cast(1, pl.INDEX)
+    if full_workers > 1:
+        candidate = pl.min(_REDUCED_WORKERS, full_workers - 1)
+        if candidate % 2 == 0:
+            candidate = pl.max(1, candidate - 1)
+        reduced_workers = candidate
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="record_mx4_workers"):
+        pl.write(worker_counts, [0], pl.cast(full_workers, pl.INT32))
+        pl.write(worker_counts, [1], pl.cast(reduced_workers, pl.INT32))
     _run_routed_mx4_case(
         lut, x, sx, w13, s13, w2, s2, ids_single, count_single, coeff_single,
         shared_x, shared_sx, shared_nz, shared_s2, wire, pl.cast(0, pl.INDEX), full_workers, out_single,
@@ -148,7 +157,7 @@ def routed_mx4_rank(
         shared_x, shared_sx, shared_nz, shared_s2, wire, pl.cast(2 * _T_PAD, pl.INDEX), reduced_workers,
         out_reduced,
     )
-    return out_single, out_single_strided, out_reduced
+    return out_single, out_single_strided, out_reduced, worker_counts
 
 
 @pl.jit.host
@@ -172,6 +181,7 @@ def routed_mx4_test(
     out_single: pl.Out[pl.Tensor[[1, _ACTIVE_TOKENS, _D], pl.BF16]],
     out_single_strided: pl.Out[pl.Tensor[[1, _ACTIVE_TOKENS, _D], pl.BF16]],
     out_reduced: pl.Out[pl.Tensor[[1, _ACTIVE_TOKENS, _D], pl.BF16]],
+    worker_counts: pl.Out[pl.Tensor[[1, 2], pl.INT32]],
 ):
     wire_buf = pld.alloc_window_buffer([3 * _T_PAD, _D], dtype=pl.BF16)
     for rank in pl.range(1):
@@ -181,7 +191,7 @@ def routed_mx4_test(
             ids_single[rank], count_single[rank], coeff_single[rank],
             ids_reduced[rank], count_reduced[rank], coeff_reduced[rank],
             shared_x[rank], shared_sx[rank], shared_w[rank], shared_s2[rank],
-            wire, out_single[rank], out_single_strided[rank], out_reduced[rank], device=rank,
+            wire, out_single[rank], out_single_strided[rank], out_reduced[rank], worker_counts[rank], device=rank,
         )
 
 
@@ -239,7 +249,7 @@ def build_routed_mx4_specs():
 
     initial = dict(
         x=x_fp8.flatten(-2).unsqueeze(0),
-        sx=sx.unsqueeze(0),
+        sx=sx.reshape(1, 1, -1),
         w13=w13.unsqueeze(0),
         s13=s13.unsqueeze(0),
         w2=w2.unsqueeze(0),
@@ -251,7 +261,7 @@ def build_routed_mx4_specs():
         count_reduced=count_reduced.unsqueeze(0),
         coeff_reduced=coeff_reduced.unsqueeze(0),
         shared_x=shared_fp8.flatten(-2).unsqueeze(0),
-        shared_sx=shared_sx.unsqueeze(0),
+        shared_sx=shared_sx.reshape(1, 1, -1),
         shared_w=small_fp8((_SHARED_W2_K, _D)).unsqueeze(0),
         shared_s2=small_scale((_SHARED_W2_K // _MX_GROUP, _D)).unsqueeze(0),
     )
@@ -313,6 +323,17 @@ def golden_routed_mx4(tensors):
         assert (expected.float() - shared_out[:_ACTIVE_TOKENS].bfloat16().float()).abs().max().item() > 0.05
         for name in out_names:
             tensors[name][0] = expected
+    tensors["worker_counts"][0, 0] = _W2_PANELS
+    tensors["worker_counts"][0, 1] = _REDUCED_WORKERS
+
+
+def _compare_worker_counts(actual, expected, **kwargs):
+    full_w, reduced_w = (int(v) for v in actual[0].tolist())
+    if full_w < 1 or full_w > _W2_PANELS or reduced_w < 1 or reduced_w > full_w:
+        return False, f"invalid worker counts full={full_w} reduced={reduced_w}"
+    if full_w > 1 and (reduced_w >= full_w or reduced_w % 2 == 0):
+        return False, f"expected strictly smaller odd reduced_workers than full={full_w}, got {reduced_w}"
+    return True, f"full_workers={full_w}, reduced_workers={reduced_w}"
 
 
 def validate():
@@ -339,7 +360,12 @@ def validate():
         golden_fn=golden_routed_mx4,
         rtol=0.015,
         atol=0.015,
-        compare_fn={"out_single": cmp, "out_single_strided": cmp, "out_reduced": cmp},
+        compare_fn={
+            "out_single": cmp,
+            "out_single_strided": cmp,
+            "out_reduced": cmp,
+            "worker_counts": _compare_worker_counts,
+        },
         config=config,
         compile_only=args.compile_only,
         runtime_dir=args.runtime_dir,
@@ -349,9 +375,14 @@ def validate():
     if not result.passed:
         raise SystemExit(result.error or 1)
     if not args.compile_only:
-        torch.testing.assert_close(
-            result.tensors["out_single"], result.tensors["out_single_strided"], rtol=0, atol=0,
-        )
+        full_w, reduced_w = (int(v) for v in result.tensors["worker_counts"][0].tolist())
+        if full_w > 1:
+            assert reduced_w < full_w and reduced_w % 2 == 1
+            torch.testing.assert_close(
+                result.tensors["out_single"], result.tensors["out_single_strided"], rtol=0, atol=0,
+            )
+        else:
+            print("[routed_mx4] cross-grid parity not checked on 1 mixed block; golden comparison passed.")
 
 
 if __name__ == "__main__":
