@@ -54,6 +54,7 @@ if __name__ == "__main__" and not os.environ.get("V41_EVAL_LOG_FILE") and not {"
 
 import torch
 
+from scripts.v41_dspark_eval import public_cache
 from scripts.v41_dspark_eval.token_check import TokenCheck, select_accuracy
 from scripts.v41_dspark_eval.data_io import (
     BLOCK_SIZE,
@@ -121,6 +122,7 @@ from scripts.v41_dspark_eval.runtime import (
     a5_kernel_alignment,
     worker_capacity_at_init,
     compile_case_subprocess,
+    import_site_program,
     compile_single_in_process,
     extract_per_rank_device_ms,
     optimize_host_orch_file,
@@ -138,7 +140,7 @@ from scripts.v41_dspark_eval.serving_dump import (
 from scripts.v41_dspark_eval.versions import (
     ALIGNED_TEXT_PAIRS, DEFAULT_PINS, WORKER_CAPACITY_PAIR, active_versions, add_version_args, configure_versions, resolve_pins,
 )
-from scripts.v41_dspark_eval.weight_cache import cache_path, logical_path, prepare_cached_weights, read_weights
+from scripts.v41_dspark_eval.weight_cache import cache_path, logical_path, prepare_cached_weights, public_weights, read_weights
 
 REPORT_SCHEMA_VERSION = "v41_dspark_eval_report/v2"
 DEFAULT_PERF_EPLB = True
@@ -681,13 +683,44 @@ def _check_decode_positions(manifest: dict, state: dict, host: dict) -> None:
         raise ValueError("Snapshot decode positions do not match the prepared KV and sequence lengths")
 
 
+def _compatible_snapshot(directory: Path | None, manifest: dict, model_dir: Path) -> bool:
+    source = manifest.get("dump_config", {}).get("model_source_identity")
+    consumer = source_tree_identity(repo_root() / "models/deepseek_v4_1_flash")
+    if source and source == consumer:
+        return True
+    if directory is None or directory != public_cache.snapshot(checkpoint_identity(model_dir)):
+        return False
+    return public_cache.verified_replay(directory, manifest, consumer)
+
+
+def _snapshot_input(args, config: dict, wd: Path, model_dir: Path, *, perf_only: bool) -> Path:
+    """Prefer explicit or existing captures. Never redirect a dump into the site cache."""
+    default = wd / "snapshots" / "full_128k_r1"
+    explicit = getattr(args, "snapshot_dir", None)
+    local = Path(explicit or config.get("paths", {}).get("snapshot_dir") or default).resolve()
+    dump = _dump_options(args, config)
+    if (explicit or local != default or local.exists() or dump.get("sample_question")
+            or dump.get("question_only") or not model_dir.is_dir()):
+        return local
+    shared = public_cache.snapshot(checkpoint_identity(model_dir))
+    if snapshot_ready(shared, require_trace=not perf_only):
+        manifest = load_json(shared / "manifest.json")
+        try:
+            _check_request_config(dump, manifest, performance=perf_only)
+        except ValueError:
+            return local
+        if _compatible_snapshot(shared if perf_only else None, manifest, model_dir):
+            LOG.info("KVCACHE", LOG.text("复用公共快照  ", "Using site snapshot  ") + str(shared))
+            return shared
+    return local
+
+
 def _snapshot_tables(
-    model_dir: Path, manifest: dict, host_meta: dict, mode: str,
+    model_dir: Path, manifest: dict, host_meta: dict, mode: str, *, perf_dir: Path | None = None,
 ) -> tuple[EngramHashTables, str]:
     """Validate the lookup contract before any device is initialized."""
     snapshot_engram_mode(manifest)
-    source = manifest.get("dump_config", {}).get("model_source_identity")
-    if not source or source != source_tree_identity(repo_root() / "models/deepseek_v4_1_flash"):
+    if not _compatible_snapshot(perf_dir, manifest, model_dir):
         raise ValueError(LOG.text("快照缺少模型源码指纹或指纹不匹配，请用新目录重新采集。",
                                   "Missing or mismatched model source identity. Capture fresh KV in a new directory."))
     expected = manifest.get("dump_config", {}).get("checkpoint_identity")
@@ -702,7 +735,9 @@ def _snapshot_tables(
     return tables, digest
 
 
-def _check_existing_snapshot(directory: Path, model_dir: Path, dump: dict, *, performance: bool) -> None:
+def _check_existing_snapshot(
+    directory: Path, model_dir: Path, dump: dict, *, performance: bool, accuracy: bool = False,
+) -> None:
     """Reject incompatible snapshots before compiling a sweep or accepting a cached result."""
     if not (directory / "manifest.json").is_file():
         _check_request_config(dump, None, performance=performance)
@@ -713,7 +748,7 @@ def _check_existing_snapshot(directory: Path, model_dir: Path, dump: dict, *, pe
     if (directory / "host_meta.pt").is_file() and (directory / "dspark_state.pt").is_file():
         _, state, host = load_snapshot_metadata(directory)
         _check_decode_positions(manifest, state, host)
-        _snapshot_tables(model_dir, manifest, host, mode)
+        _snapshot_tables(model_dir, manifest, host, mode, perf_dir=directory if performance and not accuracy else None)
 
 
 def run_accuracy_eval(
@@ -1515,7 +1550,9 @@ def run_single_batch_perf(
         required = {"requests_per_rank": EP8_SOURCE_REQUESTS} if ep_mode == 8 else {}
         _check_request_config(required, manifest, performance=True)
         _check_decode_positions(manifest, dspark_state, host_meta)
-        tables, hash_identity = _snapshot_tables(mdir, manifest, host_meta, engram_mode)
+        tables, hash_identity = _snapshot_tables(
+            mdir, manifest, host_meta, engram_mode, perf_dir=snap_resolved if ep_mode != WORLD_SIZE else None,
+        )
         LOG.detail("KVCACHE", LOG.text(f"规划每卡 {per_rank_batch} 个请求的独立 KV 页面",
                                        f"Planning disjoint KV pages for {per_rank_batch} requests per card"))
         expanded_plan = build_expanded_batch_plan(
@@ -3698,7 +3735,9 @@ def _test_evaluation_pipeline() -> None:
 
     with tempfile.TemporaryDirectory() as tmp:
         wd = Path(tmp)
-        cfg = default_config_template(workdir=wd)
+        # Keep the cold-cache and paused-dump checks independent of any site installation.
+        cfg = default_config_template(workdir=wd, model_dir=wd / "model")
+        cfg["paths"]["weight_cache_dir"] = str(wd / "weights")
         save_json(wd / "config.json", cfg)
         _check_accuracy_options(cfg["accuracy"])
         for invalid in ({"ep_mode": 64}, {"eplb": True}, {"routing_mode": "balanced"}):
@@ -3739,6 +3778,28 @@ def _test_evaluation_pipeline() -> None:
         recorded = dict(geometry, prompts_file_sha256=prompts_file_digest(prompts, WORLD_SIZE))
         manifest = {"pool_geometry": geometry, "dump_config": recorded}
         _check_request_config(options, manifest, performance=True)
+        with (
+            patch.object(public_cache, "ROOT", wd / "site"),
+            patch.object(public_cache, "model_revision", return_value="tested"),
+            patch.dict(globals(), {"snapshot_ready": Mock(return_value=True), "checkpoint_identity": Mock(return_value="id"),
+                                   "source_tree_identity": Mock(return_value="consumer")}),
+        ):
+            released = public_cache.snapshot("id")
+            local = Path(cfg["paths"]["snapshot_dir"])
+            capture = released / "manifest.json"
+            save_json(capture, dict(manifest, dump_config=dict(recorded, model_source_identity="producer")))
+            replay = dict(consumers={"tested": "consumer"}, manifest_sha256=hashlib.sha256(capture.read_bytes()).hexdigest())
+            with patch.object(public_cache, "catalog", return_value={"replay": replay}):
+                def choose(*flags, perf_only=True):
+                    return _snapshot_input(parser.parse_args(["perf", *flags]), cfg, wd, wd, perf_only=perf_only)
+
+                assert choose() == released and choose(perf_only=False) == local
+                assert choose("--snapshot-dir", str(local)) == local
+                assert not _compatible_snapshot(local, load_json(capture), wd)
+                with patch.object(public_cache, "model_revision", return_value="untested"):
+                    assert choose() == local
+                capture.write_bytes(capture.read_bytes() + b" ")
+                assert choose() == local
         prompts.write_text("Request C\n", encoding="utf-8")
         with check.assertRaises(ValueError):
             _check_request_config(options, manifest, performance=True)
@@ -3890,10 +3951,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
         status = t("首卡缓存 ", "Rank 0 in page cache ") + f"{pct:.0f}%" if pct is not None else "—"
         LOG.info("ASSETS", f"{manifest.parent.name}  ·  {status}")
     artifacts = list((wd / "artifacts").glob("*/ready.txt"))
-    LOG.info("ASSETS", t(f"检测到 {len(artifacts)} 个编译标记，使用前将核验版本。",
-                         f"Found {len(artifacts)} build markers. Versions are checked before use."))
+    revision = public_cache.model_revision()
+    archives = public_cache.catalog()["programs"].get(revision, {}).get("archives", {})
+    installed = sum((public_cache.ROOT / "artifacts" / revision / (key + ".zip")).is_file() for key in archives)
+    LOG.info("ASSETS", t(f"本地编译标记 {len(artifacts)} 个，公共预编译包 {installed} 个，使用前将核验版本。",
+                         f"Found {len(artifacts)} local build markers and {installed} site programs. Checked before use."))
     snapshots = sorted(p.parent.name for p in (wd / "snapshots").glob("*/manifest.json"))
-    LOG.info("ASSETS", t("KV 快照  ", "KV snapshots  ") + (", ".join(snapshots) or "—"))
+    LOG.info("ASSETS", t("本地 KV 快照  ", "Local KV snapshots  ") + (", ".join(snapshots) or "—"))
+    _snapshot_input(args, cfg_file, wd, mdir, perf_only=True)
 
     if args.self_test:
         if not __debug__:
@@ -3960,17 +4025,24 @@ def _cmd_prepare(args: argparse.Namespace, *, readers: ExitStack | None = None) 
             for topo in profiles.values():
                 prepack_routed_profile(mdir, pp_dir, topo, force=args.force)
         else:
-            pp_dir = prepare_cached_weights(mdir, pp_dir, list(profiles.values()), force=args.force, readers=readers)
+            pp_dir = prepare_cached_weights(
+                mdir, pp_dir, list(profiles.values()), force=args.force, readers=readers,
+                public=public_weights(args, paths_cfg, pp_dir.parent.name),
+            )
         if readers is not None:
             args.prepacked_dir = pp_dir
 
     if not args.skip_compile:
+        public_cache.private_output(art_root)
         for idx, case in enumerate(compile_cases.values(), 1):
             LOG.info("PREPARE", f"[{idx}/{len(compile_cases)}] " + t("核验编译产物  ", "Checking program  ")
                      + case.artifact_case_key)
+            optimize = _option(args, perf_cfg, "optimize_host_orch", True)
+            if not args.artifacts_root and not args.force and args.prebuild_l2:
+                import_site_program(art_root / case.artifact_case_key, case, optimize_host_orch=optimize)
             compile_case_subprocess(
                 case, art_root, force=args.force, prebuild_l2=args.prebuild_l2,
-                optimize_host_orch=_option(args, perf_cfg, "optimize_host_orch", True),
+                optimize_host_orch=optimize,
             )
 
     if args.serving_precompile:
@@ -3997,7 +4069,7 @@ def _cmd_prepare(args: argparse.Namespace, *, readers: ExitStack | None = None) 
                 rdir = packed / "routed" / profile
                 warm_files.extend(sorted(rdir.glob("rank*.safetensors")))
             if not args.skip_accuracy or any(c.ep_mode != WORLD_SIZE for c in cases):
-                snap_dir = args.snapshot_dir or paths_cfg.get("snapshot_dir") or wd / "snapshots" / "full_128k_r1"
+                snap_dir = _snapshot_input(args, cfg_file, wd, mdir, perf_only=args.skip_accuracy)
                 warm_files.extend(sorted((Path(snap_dir) / "pools").glob("*.lz4b")))
             if any(c.ep_mode == WORLD_SIZE for c in cases):
                 warm_files.extend(sorted((_ep8_snapshot(args, cfg_file, wd) / "pools").glob("*.lz4b")))
@@ -4076,6 +4148,7 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         raise ValueError("--question-only requires --sample-question")
     if question_only and not args.output_dir:
         out_dir = question_snapshot_dir(wd, question)
+    public_cache.private_output(out_dir)
     if question_only and args.prompt_tokens is not None:
         raise ValueError("--question-only determines the prompt length. Omit --prompt-tokens.")
     if question:
@@ -4119,7 +4192,7 @@ def _cmd_accuracy(args: argparse.Namespace) -> int:
 
     mdir = Path(args.model_dir or paths_cfg.get("model_dir") or default_model_dir()).resolve()
     wd = Path(args.workdir or paths_cfg.get("workdir") or default_workdir()).resolve()
-    snap = args.snapshot_dir or (Path(paths_cfg["snapshot_dir"]) if paths_cfg.get("snapshot_dir") else (wd / "snapshots" / "full_128k_r1"))
+    snap = _snapshot_input(args, cfg_file, wd, mdir, perf_only=False)
 
     _check_accuracy_options(acc_cfg)
     dump = cfg_file.get("dump", {})
@@ -4212,8 +4285,8 @@ def _cmd_perf(args: argparse.Namespace) -> int:
     snapshots = {}
     if not args.synthetic_kv:
         if any(c.ep_mode != WORLD_SIZE for c in cases):
-            shared = args.snapshot_dir or paths.get("snapshot_dir") or wd / "snapshots" / "full_128k_r1"
-            snapshots[False] = (Path(shared).resolve(), _dump_options(args, config))
+            shared = _snapshot_input(args, config, wd, mdir, perf_only=True)
+            snapshots[False] = (shared, _dump_options(args, config))
         if any(c.ep_mode == WORLD_SIZE for c in cases):
             snapshots[True] = (_ep8_snapshot(args, config, wd), _ep8_dump_options(args, config))
         for snap, expected in snapshots.values():
@@ -4263,7 +4336,10 @@ def _cmd_perf(args: argparse.Namespace) -> int:
         if not args.synthetic_weights and profile not in routed:
             routed[profile] = _file_identity(pp_dir / "routed" / profile, logical=stable_root / "routed" / profile)
         artifact = art_root / case.artifact_case_key
-        validate_artifact(artifact, case, optimize_host_orch=_option(args, perf, "optimize_host_orch", None))
+        optimize = _option(args, perf, "optimize_host_orch", None)
+        if not args.artifacts_root:
+            import_site_program(artifact, case, optimize_host_orch=optimize)
+        validate_artifact(artifact, case, optimize_host_orch=optimize)
         request = {**asdict(case), **options, "snapshot_dir": str(snap) if snap else None}
         key = {
             **inputs, "request": dict(request, prepacked_dir=str(stable_root)), "routed": routed.get(profile),
@@ -4365,7 +4441,7 @@ def _run_with_weights(args: argparse.Namespace, stack: ExitStack) -> int:
     sdir_raw = args.serving_dir or paths_cfg.get("serving_dir")
     sdir = Path(sdir_raw).resolve() if sdir_raw else default_serving_dir(wd)
     device = str(args.device or hw_cfg.get("devices", "0,1,2,3,4,5,6,7"))
-    snap_dir = Path(args.snapshot_dir or paths_cfg.get("snapshot_dir") or (wd / "snapshots" / "full_128k_r1")).resolve()
+    snap_dir = _snapshot_input(args, cfg_file, wd, mdir, perf_only=args.skip_accuracy)
     dump = _dump_options(args, cfg_file)
     if not args.snapshot_dir and dump.get("question_only") and dump.get("sample_question"):
         snap_dir = question_snapshot_dir(wd, dump["sample_question"])
@@ -4407,7 +4483,7 @@ def _run_with_weights(args: argparse.Namespace, stack: ExitStack) -> int:
     LOG.detail("RUN", "  →  ".join(stages))
     if need_shared:
         LOG.info("ASSETS", t("精度或等效 EP 快照  ", "Accuracy or equivalent EP snapshot  ") + str(snap_dir))
-        _check_existing_snapshot(snap_dir, mdir, dump, performance=shared_perf)
+        _check_existing_snapshot(snap_dir, mdir, dump, performance=shared_perf, accuracy=not args.skip_accuracy)
     if need_ep8:
         ep8_dir = _ep8_snapshot(args, cfg_file, wd)
         if ep8_dir == snap_dir:
@@ -4436,7 +4512,7 @@ def _run_with_weights(args: argparse.Namespace, stack: ExitStack) -> int:
             if not args.dump_if_missing:
                 raise FileNotFoundError(t("KV 快照缺失或不完整，可用 --dump-if-missing 生成  ",
                                           "Missing or incomplete KV snapshot. Use --dump-if-missing  ") + str(path))
-            flags = ["--output-dir", str(path), "-d", device]
+            flags = ["--output-dir", str(public_cache.private_output(path)), "-d", device]
             if args.engram_mode:
                 flags.extend(["--engram-mode", args.engram_mode])
             if dedicated:

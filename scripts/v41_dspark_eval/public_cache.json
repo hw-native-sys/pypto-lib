@@ -1,0 +1,33 @@
+{
+  "programs": {
+    "5d3e0eeb8d6f8efd57ad4b36412ab07449eb236b": {
+      "archives": {
+        "ep64_eplb1_gb1024_rb128_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "ae484c27f51ee98af99dcf1c349c37ab1cd2de200c3fae6f50d2fc490e8add64",
+        "ep64_eplb1_gb128_rb16_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "2260c0befd08063b4fb14a2925601fe8f1ecd73a15945fb1ca3731df1cf49dbc",
+        "ep64_eplb1_gb2048_rb256_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "fb22d8e77c6f0ecaa5a55de5d512bcf1e46a42285e92824ca21998f824f00ba4",
+        "ep64_eplb1_gb256_rb32_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "965ea0bcc00448de4a273182ec8ad94b0f972574a22ba345ae0ca0c0d5db1251",
+        "ep64_eplb1_gb512_rb64_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "efc8f8e24757faa151b6ad2d9a1139cc48905a2281b13a7b4a79acf2a6bec835",
+        "ep64_eplb1_gb64_rb8_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "0e56d6eb49821b9d16bddf549d1183d4f9a2a56052f2b1d2c5dbe73c6ab88b9b"
+      },
+      "identity": "df60f48e72185ce0061a2b5a8ed3446dcbada24809ea0612bbd37563b4acbbc8"
+    },
+    "c13c8208020db68176ab7450be3e689adb61833b": {
+      "archives": {
+        "ep64_eplb1_gb1024_rb128_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "6a46b46d92bab6f76db1e5cd4c180942f9a656110d41e98baa3f2747d4f6f717",
+        "ep64_eplb1_gb128_rb16_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "40880e1bc42db25886af7ab9982145ca2c015011d5b47cc7c217247dc331f371",
+        "ep64_eplb1_gb2048_rb256_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "b20fe4fa7edb940e722fe8dd57e24ceb9b1f6326ce4293c3443dd99f9c4d9ee9",
+        "ep64_eplb1_gb256_rb32_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "af3a8012696aaebf13459990afbddff2592f02a7ea4ad193fd4c726b22136983",
+        "ep64_eplb1_gb512_rb64_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "755b125ea65acfe0e23d8dfb58f5a3696ade6ad05a28ccd6afdda0613b21e248",
+        "ep64_eplb1_gb64_rb8_balanced_acc1_tp1_wb40_db3_pk1_eng-device-full_p8_rows384016682": "0381fce53733fadb7c57cebb8b103fc933fb39996bed6d608fdc4d54d9d6fc49"
+      },
+      "identity": "9163e2050e534def07d8731bd696c0abd485123d438ee49b6d1bf422174cb9dc"
+    }
+  },
+  "replay": {
+    "consumers": {
+      "5d3e0eeb8d6f8efd57ad4b36412ab07449eb236b": "5784d452b559377a5fe69fcef780958662e3583c6d81f5f50d95c21bb9d777de",
+      "c13c8208020db68176ab7450be3e689adb61833b": "0a8e4e4c0e7ccfba19bc1476116ce3ca1747efbe516a2ff9311b54e459a79334"
+    },
+    "manifest_sha256": "3983f46080bce0f55424f3d01e0aff1bac1678ee3c1b734ad360438b8fdfd587"
+  }
+}

@@ -74,7 +74,8 @@ Regenerate the config or update both `pins.pypto_lib` and `pins.simpler` to use 
 To evaluate the explicit decode graphs in [#2278](https://github.com/hw-native-sys/pypto-lib/pull/2278),
 set `pins.pypto_lib` to `5d3e0eeb8d6f8efd57ad4b36412ab07449eb236b`
 in a separate config before `sync`. Its parent is the default model revision.
-Keep the same runtime pin and use separate build, snapshot and result directories.
+Keep the same runtime pin and use a separate work directory. Both revisions
+can replay the same [site performance snapshot](#shared-a5-cache).
 
 Edit `pins.pypto_lib`, `pins.pypto`, `pins.simpler`, `pins.pypto_serving`,
 `pins.pto_isa` and `pins.ptoas` in the generated config or pass CLI overrides.
@@ -310,9 +311,51 @@ Old standalone artifacts lack the required source and toolchain identity.
 Rerun `prepare` to rebuild them. Use a separate `--artifacts-root` to preserve
 old builds. The suite validates the entry, compile options and build identity before reuse.
 
-### Shared packed weights
+### Shared A5 cache
 
-By default, `prepare` and `run` share CPU-packed weights across work directories
+On hosts with `/data/disk2/models/pypto-lib/v41_dspark_eval`, the suite
+looks for read-only assets there automatically. Keep the default model path
+`/data/disk2/models/DeepSeek-V4.1-Flash-1017`. Use your own work directory,
+source checkouts and environment. No access to the publisher's home directory
+is needed. After the usual setup, check the inputs and prepare on CPU.
+
+```bash
+python "$EVAL" doctor --config eval_config.json
+python "$EVAL" prepare --config eval_config.json --skip-accuracy --ep-mode 64
+# Run inside an eight-device allocation.
+python "$EVAL" perf --config eval_config.json --ep-mode 64 --batches 8,16,32,64,128,256
+```
+
+- `weights/<checkpoint>/current` holds the backbone and routed weights.
+  A full hit maps the files directly. For a partial hit, `prepare` links
+  verified payloads into a private generation and builds only missing
+  profiles. The site installation includes native EP8, equivalent EP32
+  with EPLB, and equivalent EP64 with EPLB on and off.
+- `snapshots/<checkpoint>/full_128k_r1` holds the eight real 128K requests
+  from `requests.txt`. An explicit snapshot path, an existing local capture,
+  a custom question or a different request file takes precedence. The
+  capture from `c9e13c9a` is approved for equivalent-EP performance replay
+  with the exact model sources of `c13c8208` and `5d3e0eeb` only. Accuracy
+  requires matching model sources. Native EP8 performance still needs a
+  separate eight-request-per-card capture. Dumps always use private storage.
+- `artifacts/<model revision>` holds fully prebuilt A5 programs for the
+  six equivalent EP64 batches on each of those two revisions. For a missing
+  local case, `prepare` and `perf` check the archive SHA-256 against
+  `public_cache.json`, the source hashes, pinned versions and toolchain
+  before installing in `<workdir>/artifacts`. The local manifest records
+  the producer and the verified local environment. Explicit artifact roots
+  bypass automatic imports.
+
+The suite never publishes private captures, logs or results. Missing or
+incompatible assets can be built locally with `prepare` or captured with
+`dump`. Use `prepare --force` for a private rebuild. Keep explicit cache
+paths unset to use automatic discovery. CPU page residency is transient.
+For a cold host, add `--warm-cache` to the offline preparation before
+requesting devices.
+
+### Private packed weights
+
+By default, `prepare` and `run` share locally built weights across work directories
 under `$XDG_CACHE_HOME/pypto-lib/v41_dspark_eval/weights` (usually
 `~/.cache/pypto-lib/v41_dspark_eval/weights`). Select a volume with enough
 space for about 330 GiB for the default profiles and temporary space for the
@@ -351,7 +394,7 @@ interrupted builds.
 
 `--prepacked-dir` selects a standalone directory outside this mechanism.
 For existing installations, readers also fall back to `<workdir>/prepacked`
-if no shared cache was configured or prepared. Legacy manifests require a
+if no managed or site cache is available. Legacy manifests require a
 checkpoint fingerprint and matching original packer pins. Run `prepare`
 without `--prepacked-dir` to populate the shared cache. Use `--skip-prepack`
 to skip weight updates.

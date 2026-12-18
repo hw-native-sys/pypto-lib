@@ -42,6 +42,7 @@ import torch
 # Constants & Portable Environment Discovery
 # ---------------------------------------------------------------------------
 
+SITE_MODELS = Path("/data/disk2/models")
 WORLD_SIZE = 8
 DSPARK_SPEC_TOKENS = 3
 DECODE_SEQ = DSPARK_SPEC_TOKENS + 1  # 4
@@ -146,7 +147,7 @@ def default_model_dir() -> Path:
         val = os.environ.get(env_key)
         if val:
             return Path(val)
-    common = Path("/data/disk2/models/DeepSeek-V4.1-Flash-1017")
+    common = SITE_MODELS / "DeepSeek-V4.1-Flash-1017"
     if common.is_dir():
         return common
     return Path("./DeepSeek-V4.1-Flash")

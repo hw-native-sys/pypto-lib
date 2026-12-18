@@ -23,11 +23,14 @@ import shutil
 from statistics import mean, median
 import subprocess
 import sys
+import tempfile
 import time
+import zipfile
 from typing import Any
 
 import torch
 
+from scripts.v41_dspark_eval import public_cache
 from scripts.v41_dspark_eval.data_io import (
     CACHE_POOL_NAMES,
     DECODE_SEQ,
@@ -787,7 +790,7 @@ def source_tree_identity(path: Path) -> str:
     return digest.hexdigest()
 
 
-def suite_build_identity() -> str:
+def suite_build_identity(*, portable: bool = False) -> str:
     """Bind cached programs to the model, entry, and effective A5 build tools."""
     root = bootstrap_python_paths()
     from pypto.jit._toolchain import capture_toolchain
@@ -795,13 +798,29 @@ def suite_build_identity() -> str:
     tools = capture_toolchain("a5", "host_build_graph")
     if not tools.usable:
         raise RuntimeError(f"Cannot verify A5 toolchain for artifact reuse: {tools.failures}")
+    tool_id = tools.digest
+    if portable:
+        # Native READY packages contain no JIT work. The compiler and runtime
+        # checkout paths can differ. Keep their source hashes and exact pins,
+        # the A5 tools, interpreter ABI and the model/entry inputs below.
+        import pypto
+        import simpler
+        import simpler_setup
+
+        from scripts.v41_dspark_eval.versions import pinned_sources
+
+        tool_id = (
+            pinned_sources(*_BUILD_INPUTS), tools.schema, tools.pto_isa, tools.ptoas, tools.device_toolchain,
+            sys.implementation.cache_tag, os.uname().machine, torch.__version__,
+            *(source_tree_identity(Path(pkg.__file__).resolve().parent) for pkg in (pypto, simpler, simpler_setup)),
+        )
     inputs = (
         source_tree_identity(root / "models/deepseek_v4_1_flash"),
         hashlib.sha256(Path(__file__).with_name("entries.py").read_bytes()).hexdigest(),
         OPT_MARKER,
         _TEXT_LAYOUT,
         _TEXT_ONLY_ASSERT,
-        tools.digest,
+        tool_id,
     )
     return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
 
@@ -1037,6 +1056,42 @@ def compile_single_in_process(
         f"编译产物就绪，总用时 {fmt_duration(time.perf_counter() - t0)}  ·  {artifact_dir}",
         f"Artifact READY: {artifact_dir} (total {fmt_duration(time.perf_counter() - t0)})",
     ))
+
+
+def import_site_program(artifact: Path, cfg: EvalCaseConfig, *, optimize_host_orch: bool | None) -> None:
+    """Install an authenticated, fully prebuilt program in an empty private case directory."""
+    revision = public_cache.model_revision()
+    if not revision or artifact.exists():
+        return
+    key = cfg.artifact_case_key
+    release = public_cache.catalog()["programs"].get(revision, {})
+    checksum = release.get("archives", {}).get(key)
+    if not checksum:
+        return
+    archive = public_cache.ROOT / "artifacts" / revision / (key + ".zip")
+    if not archive.is_file() or release["identity"] != suite_build_identity(portable=True):
+        return
+    public_cache.private_output(artifact)
+    try:
+        data = archive.read_bytes()
+        if hashlib.sha256(data).hexdigest() != checksum:
+            raise ValueError(f"SHA-256 mismatch for {archive}")
+        artifact.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=artifact.parent) as tmp:
+            stage = Path(tmp) / key
+            with zipfile.ZipFile(io.BytesIO(data)) as bundle:
+                bundle.extractall(stage)
+            manifest = load_json(stage / "manifest.json")
+            manifest["site_archive_sha256"] = checksum
+            manifest["producer_build_identity"] = manifest["build_identity"]
+            manifest["build_identity"] = suite_build_identity()
+            save_json(stage / "manifest.json", manifest)
+            validate_artifact(stage, cfg, prebuild_l2=True, optimize_host_orch=optimize_host_orch)
+            stage.rename(artifact)
+    except (OSError, ValueError, zipfile.BadZipFile) as exc:
+        LOG.info("COMPILE", LOG.text("跳过公共编译缓存  ", "Skipping site program  ") + str(exc))
+        return
+    LOG.info("COMPILE", LOG.text("复用公共编译产物  ", "Using site program  ") + str(archive))
 
 
 def compile_case_subprocess(
@@ -2081,6 +2136,34 @@ def _test_runtime() -> None:
         manifest["param_names"] = [item["name"] for item in manifest["param_meta"]]
         save_json(root / "manifest.json", manifest)
         check.assertEqual(validate_artifact(root, cfg), validate_artifact(root, cfg16))
+        with (
+            patch.object(public_cache, "ROOT", Path(tmp) / "site"),
+            patch.object(public_cache, "model_revision", return_value="test"),
+            patch.object(LOG, "info"),
+        ):
+            archive = public_cache.ROOT / "artifacts/test" / (cfg.artifact_case_key + ".zip")
+            archive.parent.mkdir(parents=True)
+            with zipfile.ZipFile(archive, "w") as bundle:
+                for file in root.rglob("*"):
+                    if file.is_file() and file.name != "manifest.json":
+                        bundle.write(file, file.relative_to(root))
+                bundle.writestr("manifest.json", json.dumps(dict(manifest, l2_prebuilt=True, build_identity="producer")))
+                for folder in (compiled, chip):
+                    bundle.writestr(str(folder.relative_to(root) / "binary_manifest.json"), "{}")
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            release = dict(identity="other", archives={cfg.artifact_case_key: digest})
+            output = Path(tmp) / "private" / cfg.artifact_case_key
+            with patch.object(public_cache, "catalog", return_value={"programs": {"test": release}}):
+                import_site_program(output, cfg, optimize_host_orch=True)
+                check.assertFalse(output.exists())
+                release["identity"] = identity.return_value
+                import_site_program(output, cfg, optimize_host_orch=False)
+                check.assertFalse(output.exists())
+                import_site_program(output, cfg, optimize_host_orch=True)
+                check.assertEqual(validate_artifact(output, cfg)["producer_build_identity"], "producer")
+                archive.write_bytes(b"unverified")
+                import_site_program(output.parent / "bad", cfg, optimize_host_orch=True)
+                check.assertFalse((output.parent / "bad").exists())
         for param in manifest["param_meta"][:-2]:
             param["shape"][1] += 1
             save_json(root / "manifest.json", manifest)

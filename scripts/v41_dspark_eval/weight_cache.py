@@ -23,7 +23,7 @@ import tempfile
 
 import torch
 
-from scripts.v41_dspark_eval import data_io as io
+from scripts.v41_dspark_eval import data_io as io, public_cache
 from scripts.v41_dspark_eval.data_io import LOG, ExpertTopology
 from scripts.v41_dspark_eval.versions import pinned_sources
 
@@ -36,6 +36,17 @@ _PACKERS = {
 }
 
 
+def _override(args, paths: dict):
+    return getattr(args, "weight_cache_dir", None) or paths.get("weight_cache_dir") or os.getenv("V41_EVAL_WEIGHT_CACHE")
+
+
+def public_weights(args, paths: dict, identity: str) -> Path | None:
+    if _override(args, paths) or getattr(args, "prepacked_dir", None):
+        return None
+    root = public_cache.ROOT / "weights" / identity / "current"
+    return root if (root / "shared_backbone/manifest.json").is_file() else None
+
+
 def cache_path(args, paths: dict, model_dir: Path, workdir: Path, *, writing: bool = False) -> Path:
     """Keep explicit prepacked directories usable, including old work directories."""
     direct = getattr(args, "prepacked_dir", None)
@@ -46,14 +57,20 @@ def cache_path(args, paths: dict, model_dir: Path, workdir: Path, *, writing: bo
         directory = Path(direct).expanduser().absolute()
         if writing and directory.resolve().name.startswith(_GENERATION):
             raise ValueError("Use --weight-cache-dir to update managed weights")
-        return directory
-    configured = override or paths.get("weight_cache_dir") or os.getenv("V41_EVAL_WEIGHT_CACHE")
+        return public_cache.private_output(directory) if writing else directory
+    configured = _override(args, paths)
     base = Path(os.getenv("XDG_CACHE_HOME") or "~/.cache") / "pypto-lib/v41_dspark_eval/weights"
     root = Path(configured or base).expanduser().resolve()
     current = root / io.checkpoint_identity(model_dir) / "current"
-    legacy = workdir / "prepacked"
-    if not writing and not configured and not current.exists() and (legacy / "shared_backbone/manifest.json").is_file():
-        return legacy
+    if writing:
+        return public_cache.private_output(current)
+    if not configured and not current.exists():
+        shared = public_weights(args, paths, current.parent.name)
+        if shared:
+            return shared
+        legacy = workdir / "prepacked"
+        if (legacy / "shared_backbone/manifest.json").is_file():
+            return legacy
     return current
 
 
@@ -229,12 +246,25 @@ def _copy_pack(src: str, dst: str) -> None:
         shutil.copy2(src, dst)
 
 
+def _reference_profile(src: Path, dst: Path, files: set[str], *, include_tables: bool) -> None:
+    # A private generation can span filesystems. Keep manifests and tables
+    # private so a later repair can only replace links to immutable payloads.
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True)
+    for name in files:
+        (dst / name).symlink_to(src / name)
+    shutil.copyfile(src / "manifest.json", dst / "manifest.json")
+    if include_tables:
+        shutil.copyfile(src / "eplb_tables.pt", dst / "eplb_tables.pt")
+
+
 def prepare_cached_weights(
     model_dir: Path, current: Path, profiles: list[ExpertTopology], *,
-    force: bool = False, readers: ExitStack | None = None,
+    force: bool = False, readers: ExitStack | None = None, public: Path | None = None,
 ) -> Path:
     """Serialize builders per checkpoint and atomically publish complete generations."""
-    entry = current.parent
+    entry = public_cache.private_output(current).parent
     entry.mkdir(parents=True, exist_ok=True, mode=0o700)
     t = LOG.text
     LOG.info("PREPACK", t("核验共享权重缓存，同一模型的打包任务将排队。", "Checking shared weights. Concurrent builders wait here."))
@@ -242,12 +272,13 @@ def prepare_cached_weights(
         if current.exists() and (not current.is_symlink() or current.resolve().parent != entry
                                  or not current.resolve().name.startswith(_GENERATION)):
             raise ValueError(f"Unexpected managed cache directory: {current}")
-        _update(model_dir, current, profiles, force)
+        selected = _update(model_dir, current, profiles, force, None if force else public)
         # Pin run's selection before releasing the writer lock, including during compilation.
-        return readers.enter_context(read_weights(current)) if readers is not None else current
+        return readers.enter_context(read_weights(selected)) if readers is not None else selected
 
 
-def _update(model_dir: Path, current: Path, profiles: list[ExpertTopology], force: bool) -> None:
+def _update(model_dir: Path, current: Path, profiles: list[ExpertTopology], force: bool,
+            public: Path | None) -> Path:
     entry = current.parent
     t = LOG.text
     identity = io.checkpoint_identity(model_dir)
@@ -256,22 +287,38 @@ def _update(model_dir: Path, current: Path, profiles: list[ExpertTopology], forc
     _retire(current)
     previous = current.resolve()
     profiles = list(dict.fromkeys(io.backing_topology(topo) for topo in profiles))
+    references = {}
     pending = []
     for topo in [None, *profiles]:
         folder = _directory(previous, topo)
         valid, ready = (set(), False) if force else _inspect(folder, model_dir, identity, topo)
         if ready:
             LOG.info("PREPACK", t("复用已核验的权重  ", "Reusing verified weights  ") + folder.name)
-        else:
-            pending.append((topo, valid, _contract(bool(topo))))
-    if not pending:
-        return
+            continue
+        if public:
+            source = _directory(public, topo)
+            files, complete = _inspect(source, model_dir, identity, topo)
+            # Keep a single source per profile. Even an incomplete routed
+            # profile may save most of a large pack when repairing one rank.
+            if complete or (topo and len(files) > len(valid)):
+                references[topo] = (source, files, complete)
+                LOG.info("PREPACK", t("复用公共权重  ", "Using site weights  ") + str(source))
+                if complete:
+                    continue
+                valid = files
+        pending.append((topo, valid, _contract(bool(topo))))
+    if not pending and not references:
+        return current
+    if public and not pending and not current.exists():
+        return public
 
     stage = Path(tempfile.mkdtemp(dir=entry, prefix=_GENERATION))
     link = entry / ".next"
     try:
         if previous.is_dir():
-            shutil.copytree(previous, stage, copy_function=_copy_pack, dirs_exist_ok=True)
+            shutil.copytree(previous, stage, copy_function=_copy_pack, dirs_exist_ok=True, symlinks=True)
+        for topo, (source, files, complete) in references.items():
+            _reference_profile(source, _directory(stage, topo), files, include_tables=bool(complete and topo and topo.eplb))
         layers = dict(num_layers=io.N_TARGET_LAYERS, num_draft_layers=io.N_DRAFT_LAYERS)
         for topo, valid, contract in pending:
             folder = _directory(stage, topo)
@@ -295,6 +342,7 @@ def _update(model_dir: Path, current: Path, profiles: list[ExpertTopology], forc
         link.symlink_to(stage.name, target_is_directory=True)
         link.replace(current)
         LOG.info("PREPACK", t("共享权重缓存已更新  ", "Shared weights published  ") + str(current))
+        return current
     finally:
         link.unlink(missing_ok=True)
         _retire(current)
@@ -374,6 +422,38 @@ def test_weight_cache() -> None:
         prepare_cached_weights(model, current, [topo])
         assert not writes
         io.validate_prepacked_model(current.resolve(), model, topo)
+        with patch.object(public_cache, "ROOT", root):
+            os.environ.pop("V41_EVAL_WEIGHT_CACHE", None)
+            os.environ["XDG_CACHE_HOME"] = str(root / "xdg")
+            auto = SimpleNamespace()
+            identity = current.parent.name
+            assert public_weights(auto, {}, identity) == current
+            assert public_weights(args, {}, identity) is None
+            assert cache_path(auto, {}, model, root) == current
+            with check.assertRaisesRegex(ValueError, "read-only"):
+                cache_path(args, {}, model, root, writing=True)
+        with patch.object(public_cache, "ROOT", root / "weights"):
+            private = root / "private" / identity / "current"
+            public = current.resolve()
+            assert prepare_cached_weights(model, private, [topo], public=public) == public
+            assert not writes and not private.exists()
+            other = io.resolve_expert_topology(32, True)
+            prepare_cached_weights(model, private, [topo, other], public=public)
+            assert writes == _names(other)
+            shard = _directory(private, topo) / _names(topo)[0]
+            assert shard.is_symlink() and shard.samefile(_directory(public, topo) / shard.name)
+            prepare_cached_weights(model, private, [other], force=True, public=public)
+            assert shard.is_symlink()
+            prepare_cached_weights(model, private, [topo], force=True, public=public)
+            assert not shard.is_symlink()
+            io.validate_prepacked_model(public, model, topo)
+            missing = _directory(public, topo) / "rank3.safetensors"
+            missing.unlink()
+            writes.clear()
+            repaired = root / "repair" / identity / "current"
+            prepare_cached_weights(model, repaired, [topo], public=public)
+            assert writes == [missing.name] and not missing.exists()
+            io.validate_prepacked_model(repaired, model, topo)
         (model / "config.json").write_text("{}")
         assert cache_path(args, {}, model, root) != current
         with check.assertRaises(ValueError):
