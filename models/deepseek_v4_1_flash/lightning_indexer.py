@@ -244,8 +244,8 @@ def _deepseek_reindex_select(
 @pl.jit.extern(core_type="aiv", aiv_source=LI_SOURCE, include_dirs=LI_INCLUDES)
 def _index_q_rope_fp4(
     projected: pl.Tensor,
-    cosine: pl.Tensor,
-    sine: pl.Tensor,
+    angles: pl.Tensor,
+    positions: pl.Tensor,
     output: pl.Out[pl.Tensor],
     output_scale: pl.Out[pl.Tensor],
     mode: pl.Scalar[pl.INT64],
@@ -366,7 +366,7 @@ def score_sparse_reindex(
 
 @pl.jit.inline(auto_scope=False)
 def pack_projected_index_query(
-    projected: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
+    projected: pl.Tensor, angles: pl.Tensor, positions: pl.Tensor,
     output: pl.Tensor, output_scale: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
 ):
     """Apply index RoPE and MXFP4 quantization directly to the appended BF16 Q_B slice."""
@@ -376,7 +376,7 @@ def pack_projected_index_query(
     workers = pl.max(1, pl.min(tokens * 2, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_q_rope_fp4"):
         _index_q_rope_fp4(
-            projected, cosine, sine, output, output_scale,
+            projected, angles, positions, output, output_scale,
             INDEX_Q_ROPE_FP4, active_rows, col_offset,
         )
     return output, output_scale
@@ -420,6 +420,7 @@ def publish_index_rows(
     cosine: pl.Tensor,
     sine: pl.Tensor,
     slots: pl.Tensor,
+    positions: pl.Tensor,
     index_scales: pl.InOut[pl.Tensor],
     index_cache: pl.InOut[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
@@ -433,6 +434,7 @@ def _index_q_publish(
     source: pl.Tensor,
     cosine: pl.Tensor,
     sine: pl.Tensor,
+    positions: pl.Tensor,
     output: pl.Out[pl.Tensor],
     output_scale: pl.Out[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
@@ -450,15 +452,14 @@ def index_q_postprocess(
     output_scale: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     q_b_row_stride: pl.Scalar[pl.INDEX],
+    positions: pl.Tensor,
 ):
     """Trailing RoPE on the index-Q second half-head, group-32 UE8M0 scaling, and FP4 publication."""
     # Each group owns 16 heads and a full 32-byte segment of each dense scale plane.
     groups = num_tokens * (INDEX_H // 16)
     workers = pl.max(1, pl.min(groups, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_q_publish"):
-        _index_q_publish(
-            q_b, cosine, sine, output, output_scale, num_tokens, q_b_row_stride,
-        )
+        _index_q_publish(q_b, cosine, sine, positions, output, output_scale, num_tokens, q_b_row_stride)
 
 
 @pl.jit.extern(core_type="aiv", aiv_source=SELECT, include_dirs=LI_INCLUDES)
