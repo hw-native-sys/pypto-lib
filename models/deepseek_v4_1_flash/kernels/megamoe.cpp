@@ -1792,7 +1792,7 @@ __simd_vf__ inline void vf_zero_bf16_row(__ubuf__ bfloat16_t* dst) {
 
 template <uint32_t BlockK>
 AICORE inline void load_routed_panel(uint32_t raw_address, __gm__ const uint8_t* first,
-                                     __gm__ const uint8_t* up, bool linear1,
+                                     __gm__ const uint8_t* up, bool linear1, bool native_w13,
                                      uint32_t expert, uint32_t input_k, uint32_t output_n,
                                      uint32_t n_block, uint32_t k_begin,
                                      asc_load_l2_cache_mode cache_hint) {
@@ -1803,6 +1803,20 @@ AICORE inline void load_routed_panel(uint32_t raw_address, __gm__ const uint8_t*
         return;
     }
     const uint32_t column = n_block * 128;
+    if (native_w13) {
+        // Physical NZ [expert, K/32, gate+up, 16]. Each DMA fills one half of the existing UB panel.
+        constexpr uint32_t pitch = 2 * layout::kV41IntermediateHidden * 16;
+        constexpr uint32_t row = 128 * 16;
+        constexpr uint32_t blocks = BlockK / 32;
+        const uint64_t block = static_cast<uint64_t>(expert) * (layout::kV41Hidden / 32) + k_begin / 32;
+        const uint64_t begin = block * pitch + static_cast<uint64_t>(column) * 16;
+        auto* dst = reinterpret_cast<__ubuf__ uint8_t*>(raw_address);
+        asc_copy_gm2ub_align(dst, const_cast<__gm__ uint8_t*>(first) + begin,
+                            blocks, row, 0, 0, false, cache_hint, pitch, row);
+        asc_copy_gm2ub_align(dst + blocks * row, const_cast<__gm__ uint8_t*>(up) + begin,
+                            blocks, row, 0, 0, false, cache_hint, pitch, row);
+        return;
+    }
     load_zn_tile<BlockK, 128>(raw_address, first, expert, input_k, output_n,
                               0, column, k_begin, cache_hint);
     load_zn_tile<BlockK, 128>(raw_address, up, expert, input_k, output_n,
@@ -2592,7 +2606,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
                                             __gm__ uint8_t* buffer, __gm__ bfloat16_t* output,
                                             uint32_t num_tokens, CombineReduceState<kLowLatency, kFullTopology>& reduce,
                                             uint32_t num_routed_m_blocks, const layout::Weights& weights,
-                                            uint32_t core_idx, CoreTopology<kFullTopology> topology,
+                                            bool native_w13, uint32_t core_idx, CoreTopology<kFullTopology> topology,
                                             const hc_epilogue::HcPostArgs& hc_args) {
     using ConfigT = layout::Config<kNumTopk>;
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
@@ -2648,7 +2662,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
             wait<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
 #ifdef __DAV_VEC__
             cann_weights::load_routed_panel<BLOCK_K>(
-                ub_fp4[fp4_stage_idx].addr, first_weight, up_weight, is_linear1,
+                ub_fp4[fp4_stage_idx].addr, first_weight, up_weight, is_linear1, native_w13,
                 weight_expert, num_k, output_n, n_block_idx, k_idx, weight_l2_hint);
 #else
             (void)weight_l2_hint;
@@ -3436,7 +3450,7 @@ __aicore__ __attribute__((always_inline)) inline void mega_moe_device(
                                        __gm__ const uint32_t* local_route_weights,
                                        const hc_epilogue::HcPostArgs& hc_args,
                                        const layout::FP8Buffer& input_acts,
-                                       bool input_prepared,
+                                       bool input_prepared, bool native_w13,
                                        bool low_latency = kLowLatency) {
     using ConfigT = layout::Config<kNumTopk>;
     const auto& kConfig = kWorkspace.config;
@@ -3500,7 +3514,8 @@ __aicore__ __attribute__((always_inline)) inline void mega_moe_device(
         notify_intra_block<PIPE_S, 0>(kMetadataFull);
 
         aiv0_weight_pipeline<kNumTopk, kLowLatency>(
-            kWorkspace, buffer, output, num_tokens, reduce, num_routed_m_blocks, weights, core_idx, topology, hc_args);
+            kWorkspace, buffer, output, num_tokens, reduce, num_routed_m_blocks, weights,
+            native_w13, core_idx, topology, hc_args);
         if constexpr (kLowLatency and kFullTopology)
             asc_sync_inter_arrive(PIPE_MTE3, kCombinePushRetiredID);
 
@@ -3832,7 +3847,7 @@ constexpr uint32_t kActiveTokensArg = 19;
 #else
 // Unified MegaMoE signature:
 // 0: indices, 1: x, 2: weights, 3..14: expert/shared weights (12), 15: workspace, 16: output,
-// 17: active_tokens, 18: prepared_rows, 19: source_row, 20: peer_table
+// 17: active_tokens, 18: prepared_rows, 19: source_row, 20: native_w13_layer, 21: peer_table
 constexpr uint32_t kRouteWeightsArg = 2;
 constexpr uint32_t kFirstWeightArg = 3;
 constexpr uint32_t kWorkspaceArg = 15;
@@ -3842,7 +3857,13 @@ constexpr uint32_t kActiveTokensArg = 17;
 #if !defined(MEGA_MHC_FFN)
 constexpr uint32_t kPreparedRowsArg = kActiveTokensArg + 1;
 constexpr uint32_t kSourceRowArg = kPreparedRowsArg + 1;
+#if defined(MOE_HC_POST) || defined(MOE_PREFILL)
 constexpr uint32_t kPeerTableArg = kSourceRowArg + 1;
+#else
+// Zero selects ordinary banks. A one-based layer selects the immutable W13 descriptor pair.
+constexpr uint32_t kNativeLayerArg = kSourceRowArg + 1;
+constexpr uint32_t kPeerTableArg = kNativeLayerArg + 1;
+#endif
 #endif
 
 template <typename T>
@@ -3991,9 +4012,38 @@ __aicore__ __attribute__((always_inline)) inline void run_variant(
 #endif
         v41_official_input::publication_fence(workspace, buffer_ptr, sym.rank_idx, core, lane, topology);
     }
+    auto* gate = data<uint8_t>(args, kFirstWeightArg);
+    auto* up = data<uint8_t>(args, kFirstWeightArg + 2);
+    bool native_w13 = false;
+#if defined(__DAV_VEC__) && !defined(MOE_HC_POST) && !defined(MEGA_MHC_FFN) && !defined(MOE_PREFILL)
+    const uint64_t layer = args[kNativeLayerArg];
+    native_w13 = layer != 0;
+    if (native_w13 != (dimension(args, kFirstWeightArg, 1) == 1) ||
+        native_w13 != (dimension(args, kFirstWeightArg + 2, 1) == 1))
+        trap();
+    if (native_w13) {
+        if (layer > 40 || kNumTopk != 6 || num_ranks != 8 || local_experts != 48 || max_tokens != 64 ||
+            dimension(args, kFirstWeightArg + 2, 0) != 48 ||
+            dimension(args, kFirstWeightArg, 2) != 128 || dimension(args, kFirstWeightArg + 2, 2) != 128)
+            trap();
+        // Only the first row of each 48-row layer slice carries a descriptor.
+        auto* g = reinterpret_cast<__gm__ uint64_t*>(gate);
+        auto* u = reinterpret_cast<__gm__ uint64_t*>(up);
+        const auto ptr = asc_load_dev(g);
+        constexpr uint64_t up_offset = kV41IntermediateHidden * 16;
+        constexpr uint64_t bytes = 48ULL * (kV41Hidden / 2) * (2 * kV41IntermediateHidden);
+        if (ptr == 0 || (ptr & 31) != 0 || ptr + bytes < ptr || asc_load_dev(u) != ptr + up_offset ||
+            asc_load_dev(g + 1) != 0x4453504b57313301ULL || asc_load_dev(u + 1) != 0x4453504b57313303ULL ||
+            asc_load_dev(g + 2) != bytes || asc_load_dev(u + 2) != bytes ||
+            asc_load_dev(g + 3) != layer - 1 || asc_load_dev(u + 3) != layer - 1)
+            trap();
+        gate = reinterpret_cast<__gm__ uint8_t*>(ptr);
+        up = gate + up_offset;
+    }
+#endif
     const auto weights = deep_gemm::mega_moe::layout::make_original_weights(
-        data<uint8_t>(args, kFirstWeightArg), data<uint8_t>(args, kFirstWeightArg + 1),
-        data<uint8_t>(args, kFirstWeightArg + 2), data<uint8_t>(args, kFirstWeightArg + 3),
+        gate, data<uint8_t>(args, kFirstWeightArg + 1),
+        up, data<uint8_t>(args, kFirstWeightArg + 3),
         data<uint8_t>(args, kFirstWeightArg + 4), data<uint8_t>(args, kFirstWeightArg + 5),
         data<uint8_t>(args, kFirstWeightArg + 6), data<uint8_t>(args, kFirstWeightArg + 7),
         data<uint8_t>(args, kFirstWeightArg + 8), data<uint8_t>(args, kFirstWeightArg + 9),
@@ -4012,7 +4062,7 @@ __aicore__ __attribute__((always_inline)) inline void run_variant(
 #endif
     deep_gemm::mega_moe::mega_moe_device<kNumTopk, kLowLatency>(
         workspace, output, nullptr, weights, active, 10.0f, sym, core, lane, topology,
-        route_ids, route_weights, hc_args, input_acts, input_prepared, low_latency);
+        route_ids, route_weights, hc_args, input_acts, input_prepared, native_w13, low_latency);
 #ifdef __DAV_VEC__
     constexpr uint64_t unit_loop = (uint64_t{1} << 21) | 1;
     set_loop_size_ubtoout(unit_loop);

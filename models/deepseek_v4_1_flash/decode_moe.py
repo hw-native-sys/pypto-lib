@@ -255,7 +255,7 @@ def decode_megamoe(
         indices, normalized, weights, output,
         w1, w1_scale, w3, w3_scale, w2, w2_scale,
         shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-        workspace, num_tokens, prepared_input=True,
+        workspace, num_tokens, prepared_input=True, native_w13_layer=0,
     )
 
 
@@ -1095,7 +1095,7 @@ def _compare_ffn_paths(
     )
     megamoe(
         indices, normalized, weights, split, w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
-        window, active, prepared_input=True,
+        window, active, prepared_input=True, native_w13_layer=0,
     )
     # Match target and draft dispatch. The fused kernel requires all 32
     # clusters. On smaller devices compare HC-prepared MXFP8 with MegaMoE's
@@ -1123,7 +1123,7 @@ def _compare_ffn_paths(
     else:
         megamoe(
             indices, normalized, weights, fused, w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
-            window, active, prepared_input=False,
+            window, active, prepared_input=False, native_w13_layer=0,
         )
 
 

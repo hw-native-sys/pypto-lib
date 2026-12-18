@@ -183,6 +183,66 @@ Recompile when changing lookup backing, `--engram-parallel-size`, or
 `--engram-table-rows`.
 Lookup IDs are relative to each contiguous Engram group when grouping is enabled.
 
+### DSpark rank kernel on A5
+
+The `l2_decode_fwd_dspark_kernel` entry shares decoding and sampling with
+`l2_decode_fwd_dspark`. It accepts scalar counts for the local rank and the two
+complete Engram tables for layers 1 and 14. Its configuration is EP8, CP1,
+LM-head TP1, 16 request slots, four rows per slot and three draft layers.
+The PROGRAM entry keeps its per-rank count vectors and sharded Engram windows.
+
+Prepare the HBG kernel on the host in an environment with PyPTO, Simpler,
+PTOAS and the A5 toolchain. Run each specialization in a fresh process from
+the repository root.
+
+```bash
+recipe=.github/scripts/deepseek-v4-flash-dspark-vllm-kernel
+export PYTHONPATH="$PWD/models/deepseek_v4_1_flash:$PWD${PYTHONPATH:+:$PYTHONPATH}"
+python "$recipe/prepare_v41.py" --output build/banked
+python "$recipe/prepare_v41.py" --output build/native --routed-w13-layout native_w13
+```
+
+The default `banked` layout passes W1 and W3 as matrices. Only
+`native_w13` accepts two local read-only UINT8 descriptor tables of shape
+`[1920, 1, 128]`. The first row in each 48-row layer stores four 64-bit
+words. They hold the projection address, the tag `0x4453504b57313300`
+plus the projection number (1 or 3), the layer extent in bytes, and the
+zero-based layer number. The two addresses refer to a single contiguous
+MXFP4 format-50 allocation with 48 local experts. W3 starts 36,864 bytes
+after W1. Bind these tables in the owning process and keep the allocations
+alive through the last replay. W2, scales, shared experts and draft experts
+keep their matrix layouts.
+
+The command writes `decode/kernel.json` below the output directory and
+prints the manifest SHA-256. Keep this digest separately and verify it
+before loading a graph. Device addresses are never part of the artifact.
+
+To check native panel loads on eight A5 devices, run the bounded expert case
+from the same environment. Add `--compile-only` for a host code generation
+check.
+
+```bash
+python models/deepseek_v4_1_flash/mega_moe.py -p a5 --ep 8 --experts-per-rank 48 --case native_w13
+```
+
+Each rank routes 15 and 16 rows to experts 0 and 47 on its peer. The case
+uses distinct, nonzero W1 and W3 weights and binds the last layer's two
+descriptors after upload. The reference uses the original split weights.
+It compares active rows with the existing expert error budget and checks
+that every inactive row retains its sentinel. The default two-device cases
+continue to use banked weights.
+
+Check the layer-local Engram path with two bounded tables per rank. By
+default this command exercises 16, 32 and 64 physical rows. Each rank has
+four active rows with a mix of valid and negative head IDs. A negative ID
+contributes zero without reading either table. The case compares the
+residual of layers 1 and 14 separately and requires all padded rows to keep
+their original values.
+
+```bash
+python models/deepseek_v4_1_flash/engram.py -p a5 -d 0,1 --native-tables
+```
+
 ## Vision
 
 The [vision encoder](../../../models/deepseek_v4_1_flash/vision.py) is a BF16 ViT
