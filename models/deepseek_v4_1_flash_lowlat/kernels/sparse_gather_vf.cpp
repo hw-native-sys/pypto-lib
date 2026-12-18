@@ -776,7 +776,25 @@ __aicore__ inline void attend_cube_single_small(__gm__ int64_t* args) {
 
     // 4. PV (AIV0 only): waits ONLY on AIV0 FLAG_P_READY, writes channels 0 & 1 directly to AIV0 UB!
     using PVLeft = Left<CubeHeads, TILE_KEYS>;
+#ifdef SPARSE_WIDE_PV_128
+    constexpr int PvN = 128;
+    constexpr int PvStages = 2;
+    constexpr int PvChunks = DIM / PvN;
+    constexpr int PvGroupChunks = PvChunks / 2;
+    constexpr int PvL0bStride = 32768;
+    using PVRightTileHalf = Right<KEY_HALF, PvN>;
+    using PVRightTile = Right<TILE_KEYS, PvN>;
+    using PVAcc = Acc<CubeHeads, PvN>;
+#else
+    constexpr int PvN = KEY_CHUNK;
+    constexpr int PvStages = 4;
+    constexpr int PvChunks = PV_CHUNKS;
+    constexpr int PvGroupChunks = 4;
+    constexpr int PvL0bStride = 16384;
+    using PVRightTileHalf = PVRightHalf;
+    using PVRightTile = PVRight;
     using PVAcc = Acc<CubeHeads, KEY_CHUNK>;
+#endif
     set_ctrl(sbitset1(get_ctrl(), 51));
     PTile p_l1;
     KVTile kv_lo, kv_hi;
@@ -785,13 +803,13 @@ __aicore__ inline void attend_cube_single_small(__gm__ int64_t* args) {
     TASSIGN(kv_hi, KV_UPPER_BASE);
     PVLeft p;
     TASSIGN(p, 0);
-    PVRightHalf v_lo[4], v_hi[4];
-    for (int stage = 0; stage < 4; ++stage) {
-        TASSIGN(v_lo[stage], stage * 16384);
-        TASSIGN(v_hi[stage], stage * 16384 + 8192);
+    PVRightTileHalf v_lo[PvStages], v_hi[PvStages];
+    for (int stage = 0; stage < PvStages; ++stage) {
+        TASSIGN(v_lo[stage], stage * PvL0bStride);
+        TASSIGN(v_hi[stage], stage * PvL0bStride + PvL0bStride / 2);
     }
-    PVAcc pv_acc[PV_CHUNKS];
-    for (int i = 0; i < PV_CHUNKS; ++i) TASSIGN(pv_acc[i], i * PV_ACC_STRIDE);
+    PVAcc pv_acc[PvChunks];
+    for (int i = 0; i < PvChunks; ++i) TASSIGN(pv_acc[i], i * PV_ACC_STRIDE);
 
     // Wait for QK L0A reads to finish before reusing L0A[0..4096) for P.
     set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(0));
@@ -803,23 +821,23 @@ __aicore__ inline void attend_cube_single_small(__gm__ int64_t* args) {
     for (int group = 0; group < 2; ++group) {
         Channel channel;
         TASSIGN(channel, group * PV_CHANNEL_BYTES);
-        for (int index = 0; index < 4; ++index) {
-            const int chunk = group * 4 + index;
-            const int stage = chunk & 3;
+        for (int index = 0; index < PvGroupChunks; ++index) {
+            const int chunk = group * PvGroupChunks + index;
+            const int stage = chunk & (PvStages - 1);
             wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
-            TEXTRACT(v_lo[stage], kv_lo, 0, chunk * KEY_CHUNK);
-            TEXTRACT(v_hi[stage], kv_hi, 0, chunk * KEY_CHUNK);
+            TEXTRACT(v_lo[stage], kv_lo, 0, chunk * PvN);
+            TEXTRACT(v_hi[stage], kv_hi, 0, chunk * PvN);
             set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
             wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
-            PVRight v;
-            TASSIGN(v, stage * 16384);
+            PVRightTile v;
+            TASSIGN(v, stage * PvL0bStride);
             const int accumulator_lock = PV_ACC_LOCK_BASE + chunk;
             get_buf(PIPE_M, accumulator_lock, false);
             TMATMUL(pv_acc[chunk], p, v);
             rls_buf(PIPE_M, accumulator_lock, false);
             set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
             get_buf(PIPE_FIX, accumulator_lock, false);
-            TINSERT<Channel, PVAcc, AccToVecMode::SingleModeVec0>(channel, pv_acc[chunk], 0, index * KEY_CHUNK);
+            TINSERT<Channel, PVAcc, AccToVecMode::SingleModeVec0>(channel, pv_acc[chunk], 0, index * PvN);
             rls_buf(PIPE_FIX, accumulator_lock, false);
         }
         set_intra_block(PIPE_FIX, FLAG_PV_READY + group);

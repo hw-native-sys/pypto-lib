@@ -1024,7 +1024,12 @@ def attend_o_proj_hc_post_fused(
         and compressed_keys == 512
     )
     if fused_attend_supported:
-        if clusters >= D // O_OUT_TILE and num_tokens > 0 and num_tokens * 5 <= clusters:
+        if (
+            clusters >= D // O_OUT_TILE
+            and pl.system.available_aiv_count() >= 2 * (D // O_OUT_TILE)
+            and num_tokens > 0
+            and num_tokens * 5 <= pl.min(clusters, 30)
+        ):
             hc_sinkhorn(inv_rms, hc_partials, hc_scale, hc_base, pre_mix, post_mix, residual_mix)
             partials = pl.create_tensor([30, SPARSE_COMPACT_PARTIAL_STRIDE], dtype=pl.FP32)
             payload = pl.create_tensor([T_PAD, O_GROUP_IN], dtype=pl.FP8E4M3FN)

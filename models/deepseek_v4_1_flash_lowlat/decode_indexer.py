@@ -425,7 +425,7 @@ def plan_reindex_pool(
     # Rows 0-3 describe dense runs. Row 4 selects the path for every MIX core.
     available = pl.system.available_cluster_count()
     prepared = (capacity > 0 and capacity <= 2048 and table_width > 0 and table_width <= 16384
-                and request_count > 0 and num_tokens > 0 and num_tokens <= available)
+                and request_count > 0 and num_tokens > 0 and num_tokens <= pl.min(available, 32))
     extra = pl.cast(0, pl.INDEX)
     if prepared:
         extra = pl.cast((num_tokens * 5120 + stride - 1) // stride, pl.INDEX)

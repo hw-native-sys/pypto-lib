@@ -225,15 +225,6 @@ def shared_expert_activations_into(
 
 
 @pl.jit.inline(auto_scope=False)
-def shared_expert_activations_local(
-    x: pl.Tensor, sx: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
-):
-    payload = pl.create_tensor([T_PAD, SHARED_W2_K], dtype=pl.FP8E4M3FN)
-    backing = pl.create_tensor([1, T_PAD * (SHARED_W2_K // 32)], dtype=pl.FP8E8M0)
-    return shared_expert_activations_local_into(x, sx, w1, s1, w3, s3, payload, backing)
-
-
-@pl.jit.inline(auto_scope=False)
 def shared_expert_activations(
     x: pl.Tensor, sx: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
     n_tile: pl.constexpr,
@@ -324,46 +315,46 @@ def _moe_tp_impl(
             logits, bias, active, active_experts, coefficients, count, slots, experts, topk,
             32 if experts <= 32 else ((experts + 127) // 128) * 128, rank, placement,
         )
+    shared_payload = pl.create_tensor([T_PAD, SHARED_W2_K], dtype=pl.FP8E4M3FN)
+    shared_backing = pl.create_tensor([1, T_PAD * (SHARED_W2_K // 32)], dtype=pl.FP8E8M0)
     if resident_target and MOE_INTER_LOCAL == 288:
         if partition_ffn:
-            shared_payload = pl.create_tensor([T_PAD, SHARED_W2_K], dtype=pl.FP8E4M3FN)
-            shared_backing = pl.create_tensor([1, T_PAD * (SHARED_W2_K // 32)], dtype=pl.FP8E8M0)
             shared_expert_activations_pinned_into(
                 x, backing, shared_w1, shared_s1, shared_w3, shared_s3, shared_payload, shared_backing,
             )
         elif resident:
-            shared_payload, shared_backing = shared_expert_activations(
-                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32,
+            shared_expert_activations_into(
+                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32, shared_payload, shared_backing,
             )
         else:
-            shared_payload, shared_backing = shared_expert_activations(
-                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE,
+            shared_expert_activations_into(
+                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE, shared_payload, shared_backing,
             )
     elif draft_target and MOE_INTER_LOCAL == 288:
         if draft_gate and pl.system.available_cluster_count() == 32:
-            shared_payload, shared_backing = shared_expert_activations_local(
-                x, backing, shared_w1, shared_s1, shared_w3, shared_s3,
+            shared_expert_activations_local_into(
+                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, shared_payload, shared_backing,
             )
         else:
-            shared_payload, shared_backing = shared_expert_activations(
-                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32,
+            shared_expert_activations_into(
+                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32, shared_payload, shared_backing,
             )
     elif draft_target:
-        shared_payload, shared_backing = shared_expert_activations(
-            x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32,
+        shared_expert_activations_into(
+            x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32, shared_payload, shared_backing,
         )
     elif resident_target:
         if resident:
-            shared_payload, shared_backing = shared_expert_activations(
-                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32,
+            shared_expert_activations_into(
+                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32, shared_payload, shared_backing,
             )
         else:
-            shared_payload, shared_backing = shared_expert_activations(
-                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE,
+            shared_expert_activations_into(
+                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE, shared_payload, shared_backing,
             )
     else:
-        shared_payload, shared_backing = shared_expert_activations(
-            x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE,
+        shared_expert_activations_into(
+            x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE, shared_payload, shared_backing,
         )
     mixes = hc_linear_ffn_partition(residual, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE, partition_ffn)
     post = pl.create_tensor([T_PAD, HC_MULT], dtype=pl.FP32)
@@ -372,22 +363,18 @@ def _moe_tp_impl(
 
     payload = pl.create_tensor([slots * T_PAD, W2_K], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([slots, T_PAD * (W2_K // MX_GROUP)], dtype=pl.FP8E8M0)
-    use_pull_mesh = TP_SIZE == 8 and active_only and rows == 6 and placement == EP_REP2 and experts == 384 and topk == 6
-    fuse_mx4 = native_mx4 and use_pull_mesh and W13_WIDE_ENABLED and W2_N == 160 and ROUTED_W2_PANELS == 32
-    if not fuse_mx4:
-        if draft_target:
-            draft_workers = pl.min(pl.system.available_cluster_count(), slots * 18)
-            with pl.spmd(draft_workers, name_hint="draft_expert_w13_swiglu", allow_early_resolve=True):
-                payload, scales = draft_expert_w13_swiglu(x, backing, w13, s13, active_experts, count, payload, scales)
-        else:
-            workers = pl.min(pl.system.available_cluster_count(), slots * ROUTED_W13_PANELS)
-            with pl.spmd(workers, name_hint="expert_w13_swiglu", sync_start=True, allow_early_resolve=True):
-                payload, scales = expert_w13_swiglu(x, backing, w13, s13, active_experts, count, payload, scales)
     shared_nz: pl.Tensor[shared_w2.shape, pl.FP8E4M3FN, pl.NZ] = shared_w2[:]
     w2_workers = pl.min(ROUTED_W2_PANELS, pl.system.available_cluster_count())
+    use_pull_mesh = TP_SIZE == 8 and active_only and rows == 6 and placement == EP_REP2 and experts == 384 and topk == 6
+    fuse_mx4_supported = native_mx4 and use_pull_mesh and W13_WIDE_ENABLED and W2_N == 160 and ROUTED_W2_PANELS == 32
     wire_ready = pl.system.task_invalid()
     if use_pull_mesh:
         wire_row = mesh_wire_row(rank, epoch)
+        fuse_mx4 = (
+            fuse_mx4_supported
+            and pl.system.available_cluster_count() >= ROUTED_W2_PANELS
+            and pl.system.available_aiv_count() >= 2 * ROUTED_W2_PANELS
+        )
         if fuse_mx4:
             x4 = pl.create_tensor([MX4_ROWS, D // 2], dtype=pl.UINT8)
             sx4 = pl.create_tensor([MX4_ROWS, D // MX_GROUP], dtype=pl.UINT8)
@@ -400,6 +387,9 @@ def _moe_tp_impl(
                     payload, scales, mesh_window, wire_row, x4, sx4, h4, sh4,
                 )
         else:
+            workers = pl.min(pl.system.available_cluster_count(), slots * ROUTED_W13_PANELS)
+            with pl.spmd(workers, name_hint="expert_w13_swiglu", sync_start=True, allow_early_resolve=True):
+                payload, scales = expert_w13_swiglu(x, backing, w13, s13, active_experts, count, payload, scales)
             with pl.spmd(w2_workers, name_hint="expert_w2_combine", sync_start=True,
                          allow_early_resolve=True) as wire_ready:
                 mesh_window = expert_w2_combine_wire(
@@ -425,8 +415,17 @@ def _moe_tp_impl(
                 draft_hidden=next_collapsed, draft_column=0, draft_rows=0, emit_draft=False,
             )
     else:
+        if draft_target:
+            draft_workers = pl.min(pl.system.available_cluster_count(), slots * 18)
+            with pl.spmd(draft_workers, name_hint="draft_expert_w13_swiglu", allow_early_resolve=True):
+                payload, scales = draft_expert_w13_swiglu(x, backing, w13, s13, active_experts, count, payload, scales)
+        else:
+            workers = pl.min(pl.system.available_cluster_count(), slots * ROUTED_W13_PANELS)
+            with pl.spmd(workers, name_hint="expert_w13_swiglu", sync_start=True, allow_early_resolve=True):
+                payload, scales = expert_w13_swiglu(x, backing, w13, s13, active_experts, count, payload, scales)
         partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-        with pl.spmd(w2_workers, name_hint="expert_w2_combine", sync_start=True, allow_early_resolve=True):
+        with pl.spmd(w2_workers, name_hint="expert_w2_combine", sync_start=True,
+                     allow_early_resolve=True) as wire_ready:
             partial_bf16 = expert_w2_combine(
                 payload, scales, w2, s2, active_experts, count, coefficients,
                 shared_payload, shared_backing, shared_nz, shared_s2, partial_bf16,
