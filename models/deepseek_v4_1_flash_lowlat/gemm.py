@@ -141,7 +141,12 @@ def mx_projection_tile(
         scale_k = weight_k
         if batched_nz:
             scale_k = k
-        sw = pl.load(scales_nn, [scale_k // MX_GROUP, 0], [k_tile // MX_GROUP, n_tile], target_memory=pl.Mem.Mat)
+            sw = pl.load(scales_nn, [scale_k // MX_GROUP, 0], [k_tile // MX_GROUP, n_tile], target_memory=pl.Mem.Mat)
+        else:
+            sw = pl.load(
+                scales_nn, [scale_k // MX_GROUP, 0], [k_tile // MX_GROUP, n_tile],
+                target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+            )
         if k == 0:
             acc = pl.matmul_mx(x, sx, w, sw)
         else:
