@@ -126,10 +126,9 @@ __aicore__ inline void weights(fp data, fp out, int count, float peak, bool samp
 }
 
 __aicore__ inline void write_weights(args_t a, bytes win, int worker, int step, float peak, bool sample) {
-    int lane = worker % 8, team = worker / 8;
-    int extra = lane < 2 ? 2 : 1;
-    int begin = team * 3 + (team < extra ? team : extra);
-    int count = 3 + (team < extra);
+    const int lane = worker % 8;
+    const auto part = filter::stripe(worker);
+    const int begin = part.begin, count = part.count;
     int origin = 8 * begin + lane;
     int ub = filter::X + begin * Block * 4;
     order<PIPE_V, PIPE_S>();

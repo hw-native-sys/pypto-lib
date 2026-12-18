@@ -501,6 +501,48 @@ template <bool Tally> __aicore__ inline void ties(tile data, tile dst, int block
     }
 }
 
+// Count only discrete vocabulary entries in parallel. Their sum is
+// bounded by 129280, so every intermediate integer is exact in FP32.
+// Bit j marks a pair of 640-element blocks with at least one cutoff tie.
+// The scalar consumer still visits all nonempty pairs in original order.
+constexpr int Pairs = Blocks / 2, Groups = (Pairs + 15) / 16;
+static_assert(Blocks % 2 == 0 && Groups < 16 && Local + 128 <= Answers);
+template <bool Count> __aicore__ inline void tie_groups() {
+    __VEC_SCOPE__ {
+        auto lanes = pset_b32(PAT_VL16);
+        auto first = pset_b32(PAT_VL1);
+        vector_s32 id, offset, bit, one;
+        vci(id, 0, INC_ORDER);
+        vshls(offset, id, (uint16_t)4, lanes, MODE_ZEROING);
+        vbr(one, 1);
+        vshl(bit, one, id, lanes, MODE_ZEROING);
+        vector_f32 total;
+        vbr(total, 0.f);
+        for (uint16_t group = 0; group < Groups; ++group) {
+            auto row = (__ubuf__ uint32_t *)Rows + group * 16 * 16;
+            MaskReg live, active;
+            vcmps_lt(live, id, Pairs - 16 * (int32_t)group, lanes);
+            vector_f32 a, b, n;
+            vgather2((vector_u32 &)a, row + 4, (vector_u32 &)offset, live);
+            vgather2((vector_u32 &)b, row + 12, (vector_u32 &)offset, live);
+            vadd(n, a, b, live, MODE_ZEROING);
+            vcmps_gt(active, n, 0.f, live);
+            vector_s32 word;
+            vcadd(word, bit, active, MODE_ZEROING);
+            vsts(word, (__ubuf__ int32_t *)Local, group, ONEPT_B32, first);
+            if constexpr (!Count) {
+                vgather2((vector_u32 &)a, row + 5, (vector_u32 &)offset, live);
+                vgather2((vector_u32 &)b, row + 13, (vector_u32 &)offset, live);
+                vadd(n, a, b, live, MODE_ZEROING);
+                vcadd(n, n, live, MODE_ZEROING);
+                vadd(total, total, n, first, MODE_ZEROING);
+            }
+        }
+        if constexpr (!Count)
+            vsts(total, (tile)Local, 16, ONEPT_B32, first);
+    }
+}
+
 template <bool Count> __aicore__ inline int keep_until(int lane, float threshold, float limit) {
     auto top = (scalar)Answers;
     auto info = (scalar)Rows;
@@ -508,44 +550,45 @@ template <bool Count> __aicore__ inline int keep_until(int lane, float threshold
     float used = 0.f;
     for (int i = 0; i < 8; ++i)
         used += top[i * 8];
-    for (int i = 0; i < Blocks; i += 2) {
-        if (used >= limit)
-            return i * Block;
-        int left = int(info[i * 8 + 4]);
-        int total = left + int(info[i * 8 + 12]);
-        if (!total)
-            continue;
-        float amount = float(total);
-        if constexpr (!Count) {
-            amount = 0.f;
-            for (int j = 0; j < 4; ++j)
-                amount += info[i * 8 + j];
-            for (int j = 0; j < 4; ++j)
-                amount += info[i * 8 + 8 + j];
+    auto pairs = (volatile __ubuf__ uint32_t *)Local;
+    for (int j = 0; j < Groups; ++j)
+        for (uint32_t mask = pairs[j]; mask; mask &= mask - 1) {
+            int i = 2 * (16 * j + __builtin_ctz(mask));
+            if (used >= limit)
+                return i * Block;
+            int left = int(info[i * 8 + 4]);
+            int total = left + int(info[i * 8 + 12]);
+            float amount = float(total);
+            if constexpr (!Count) {
+                amount = 0.f;
+                for (int j = 0; j < 4; ++j)
+                    amount += info[i * 8 + j];
+                for (int j = 0; j < 4; ++j)
+                    amount += info[i * 8 + 8 + j];
+            }
+            if (used + amount <= limit) {
+                used += amount;
+                continue;
+            }
+            int keep = 0;
+            while (used < limit && keep < total) {
+                used += Count ? 1.f : threshold;
+                ++keep;
+            }
+            if (keep == total)
+                continue;
+            const int part = i + int(keep >= left);
+            if (keep >= left)
+                keep -= left;
+            // Only one lane owns the crossing block. All other lanes have
+            // no entries in it and can use its first address as the split.
+            if (!keep || part % 8 != lane)
+                return part * Block;
+            for (int j = 0; j < Block; ++j) {
+                if (data[part / 8 * Block + j] == threshold && --keep == 0)
+                    return part * Block + j + 1;
+            }
         }
-        if (used + amount <= limit) {
-            used += amount;
-            continue;
-        }
-        int keep = 0;
-        while (used < limit && keep < total) {
-            used += Count ? 1.f : threshold;
-            ++keep;
-        }
-        if (keep == total)
-            continue;
-        const int part = i + int(keep >= left);
-        if (keep >= left)
-            keep -= left;
-        // Only one lane owns the crossing block. All other lanes have
-        // no entries in it and can use its first address as the split.
-        if (!keep || part % 8 != lane)
-            return part * Block;
-        for (int j = 0; j < Block; ++j) {
-            if (data[part / 8 * Block + j] == threshold && --keep == 0)
-                return part * Block + j + 1;
-        }
-    }
     return Vocab;
 }
 
@@ -579,35 +622,56 @@ __aicore__ inline void apply(tile scores, tile data, int lane, int blocks, float
     }
 }
 
-template <bool Count> __aicore__ inline int filter(bytes space, int worker, int blocks, float limit) {
+// Each of the eight teams has a copy of the same eight residue classes.
+// After the last filter exactly one team needs to write each block.
+struct Stripe {
+    int begin;
+    int count;
+};
+__aicore__ inline Stripe stripe(int worker) {
+    const int team = worker / 8, lane = worker % 8;
+    const int extra = lane < 2 ? 2 : 1;
+    return {3 * team + (team < extra ? team : extra), 3 + int(team < extra)};
+}
+__aicore__ inline void finish_filter(tile data, int worker, float pivot, int keep) {
+    auto part = stripe(worker);
+    const int offset = part.begin * Block;
+    apply((tile)X + offset, data + offset, worker % 8, part.count, pivot, keep - 8 * offset);
+}
+
+template <bool Count> __aicore__ inline int filter(bytes space, int worker, int blocks, float limit, int k = 0) {
     const int lane = worker % 8;
     const float pivot = window_cutoff<Count>(space, worker, blocks, limit);
     auto src = (tile)(Count ? X : Prob);
     auto above = space + 12288;
+    // Above-cutoff mass and boundary statistics are independent.
+    // Both teams work on the same eight residue classes.
     if (worker < 8) {
-        mass<Count, true>(src, (tile)Local, blocks, pivot);
         ties<!Count>(src, (tile)Work, blocks, pivot);
         order<PIPE_V, PIPE_MTE3>();
-        to_gm(above + lane * Pitch, Local, 1, 4, 4);
         to_gm(space + lane * Pitch, Work, blocks, Pitch, 8 * Pitch);
+    } else if (worker < 16) {
+        mass<Count, true>(src, (tile)Local, blocks, pivot);
+        order<PIPE_V, PIPE_MTE3>();
+        to_gm(above + lane * Pitch, Local, 1, 4, 4);
     }
     join();
     to_ub(Answers, above, 8 * Pitch);
     to_ub(Rows, space, Blocks * Pitch);
-    order<PIPE_MTE2, PIPE_S>();
+    order<PIPE_MTE2, PIPE_V>();
+    tie_groups<Count>();
+    order<PIPE_V, PIPE_S>();
     if (Count || pivot > 0.f) {
-        int keep = keep_until<Count>(lane, pivot, limit);
-        apply((tile)X, src, lane, blocks, pivot, keep);
-        // Include all boundary ties in the upper bound. Once at most
-        // k logits remain, top-k cannot remove another live entry.
-        if constexpr (!Count) {
-            int upper = 0;
-            for (int i = 0; i < Blocks; ++i)
-                upper += int(((scalar)Rows)[i * 8 + 5]);
-            order<PIPE_V, PIPE_S>();
-            return upper;
-        }
+        const int keep = keep_until<Count>(lane, pivot, limit);
+        // The upper bound includes all ties. If a top-k pass could
+        // still discard a token, all eight copies must stay complete.
+        const int upper = Count ? Vocab : int(((scalar)Local)[16]);
+        if (!Count && k > 0 && k < upper)
+            apply((tile)X, src, lane, blocks, pivot, keep);
+        else
+            finish_filter(src, worker, pivot, keep);
         order<PIPE_V, PIPE_S>();
+        return upper;
     }
     return Vocab;
 }
@@ -629,9 +693,9 @@ struct RowResult {
     bool singleton;
 };
 template <bool Packed>
-__aicore__ inline RowResult process(int wid, bytes src, bytes space, __gm__ float *ts, __gm__ int32_t *ks,
+__aicore__ inline RowResult process(int worker, bytes src, bytes space, __gm__ float *ts, __gm__ int32_t *ks,
                                     __gm__ float *ps) {
-    const int worker = wid, lane = wid % 8;
+    const int lane = worker % 8;
     const int blocks = 25 + int(lane < 2);
     constexpr int Width = Packed ? 2 : 4;
     copy_gm_to_ubuf_align_v2((row)(Packed ? Prob : X), src, 0, blocks, Block * Width, 0, 0, false, 0,
@@ -685,10 +749,10 @@ __aicore__ inline RowResult process(int wid, bytes src, bytes space, __gm__ floa
             divide_row((tile)Prob, blocks);
         }
         if (singleton) {
-            apply((tile)X, (tile)Prob, lane, blocks, peak_prob, Vocab);
+            finish_filter((tile)Prob, worker, peak_prob, Vocab);
             retained = 1;
         } else {
-            retained = filter<false>(space, worker, blocks, p);
+            retained = filter<false>(space, worker, blocks, p, k);
         }
     }
     if (live && k > 0 && k < retained) {

@@ -228,9 +228,8 @@ __aicore__ inline void verify(args_t a, bytes win, int worker) {
     const bool stochastic = ts[0] >= 1.e-5f;
     order<PIPE_V, PIPE_S>();
     if (stochastic) {
-        const int extra = lane < 2 ? 2 : 1, team = worker / 8;
-        const int begin = team * 3 + (team < extra ? team : extra);
-        const int blocks = 3 + (team < extra);
+        const auto part = filter::stripe(worker);
+        const int begin = part.begin, blocks = part.count;
         const int ub = filter::X + begin * filter::Block * 4;
         prepare((fp)(uint64_t)ub, lane, blocks, peak, true);
         order<PIPE_V, PIPE_MTE3>();

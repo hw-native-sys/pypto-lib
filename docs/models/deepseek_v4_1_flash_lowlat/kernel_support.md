@@ -94,6 +94,8 @@ The target accepts a proposal with probability `min(1, p / q)` using the stored 
 
 `sampling.hpp` shares temperature scaling, nucleus filtering, top-k and categorical sampling. Eight groups probe different cutoffs for the same row. Each probe accumulates the 640-element segments in the original FP32 order. It also finds the smallest included and largest excluded values. These neighbors tighten the next search interval without skipping a possible cutoff. The final boundary pass resolves ties in vocabulary order.
 
+Two teams compute the mass strictly above the cutoff and the statistics for ties in parallel. A bit per pair of 640-token blocks marks which pairs contain ties. The scalar pass visits these pairs in vocabulary order and retains the original FP32 addition order. Each of the 64 workers owns three or four blocks for the final filter and draw. If a top-k pass may still remove a live token, the preceding top-p pass updates all eight copies of the row.
+
 A token with probability greater than one half that reaches top-p is the unique nucleus member. The draft head tests this using the original FP32 denominator before dividing the entire vocabulary. The lane with the maximum publishes its ID. The head stores the resulting one-hot row alongside the other proposal distributions. Later draws use their own counter positions.
 
 If the number of tokens at or above the nucleus boundary fits top-k, the second filter has no effect. For top-k from 1 through 128, bit masks let the scalar sampler skip exactly zero masses while still visiting every positive mass in order.
