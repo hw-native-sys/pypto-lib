@@ -23,11 +23,13 @@ from .config import (
     DSPARK_DRAFT_LAYERS,
     DSPARK_LAST_TARGET_LAYER,
     DSPARK_TARGET_LAYER_IDS,
+    HAS_CLUSTER_LEASE,
     INDEX_CACHE_GROUP,
     LOCAL_H,
     LOCAL_O_GROUPS,
     LOCAL_O_WIDTH,
-    MOE_TOKENS,
+    LOCAL_EXPERTS,
+    MOE_PLACEMENT,
     N_EXPERTS,
     Q_START_DYN,
     STATE_CAPACITY,
@@ -38,6 +40,7 @@ from .config import (
     ROUTED_W13_PANEL_BYTES,
     ROUTED_W2_PANELS,
     ROUTED_W2_PANEL_BYTES,
+    SHARED_W2_K,
     W2_K,
     WEIGHT_BANK_SIZE,
     WINDOW_CACHE_BYTES,
@@ -56,8 +59,11 @@ from models.deepseek_v4_1_flash_lowlat.decode_attn_tp import (
     decode_swa,
 )
 from .engram import (
+    ENGRAM_BUFFER_DTYPE,
     ENGRAM_K,
     ENGRAM_LOOKUPS_DYN,
+    ENGRAM_PAYLOAD_ROWS,
+    ENGRAM_SCALE_ROWS,
     ENGRAM_SHARD_ROWS,
     ENGRAM_WINDOW_ROWS,
     KV_OUT_LOCAL,
@@ -66,7 +72,9 @@ from .engram import (
 )
 from .input_pack import prepare_compressed_lens
 from .hc import HC_COL_TILE, HC_PARTIAL_STRIDE, clear_hc_padding
-from .moe_tp import moe_tp
+from .moe_tp import moe_tp_with_wire
+from .routed_mx4 import MX4_LUT_BYTES, routed_mx4_lut
+from .qkv_proj_rope import prime_next_mk1_qakv
 from .rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
 
 # model config
@@ -106,28 +114,13 @@ FWD_C2A_TABLE_DYN = pl.dynamic("FWD_C2A_TABLE_DYN")
 FWD_C1A_TABLE_DYN = pl.dynamic("FWD_C1A_TABLE_DYN")
 
 
-@pl.jit.incore
-def capture_dspark_target_hidden(
-    x_hc: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
-    target_hidden: pl.InOut[pl.Tensor[[T_DYN, DSPARK_MAIN_IN], pl.BF16]],
-    active_rows: pl.Scalar[pl.INT32],
-    target_column: pl.Scalar[pl.INDEX],
-):
-    """Register the residual as InOut so the next layer waits for this snapshot."""
-    block = pl.tile.get_block_idx()
-    for token in pl.range(block, pl.min(active_rows, MOE_TOKENS), 64):
-        hc_row = x_hc[token : token + 1, 0:HC_MULT, 0:D]
-        hc_mean = pl.mul(pl.col_sum(pl.reshape(hc_row, [HC_MULT, D])), 1.0 / HC_MULT)
-        target_hidden[token : token + 1, target_column : target_column + D] = pl.cast(hc_mean, pl.BF16, mode="rint")
-    return x_hc, target_hidden
-
-
 @pl.jit.inline(auto_scope=False)
 def decode_encoder(
     attn_collapsed: pl.Tensor, attn_sq: pl.Tensor,
     engram_ids: pl.Tensor[[2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_scales: pld.DistributedTensor[[ENGRAM_SCALE_ROWS, 8], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[ENGRAM_PAYLOAD_ROWS, 256], ENGRAM_BUFFER_DTYPE],
+    engram_sidecar_state: pl.Tensor,
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT_LOCAL], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -181,10 +174,10 @@ def decode_encoder(
     ffn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32],
-    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
-    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
+    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
+    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
     shared_w1: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN],
+    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, SHARED_W2_K, D], pl.FP8E4M3FN],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
@@ -195,10 +188,10 @@ def decode_encoder(
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     wo_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // MX_GROUP), D], pl.FP8E8M0],
     index_wq_b_scale: pl.Tensor[[INDEX_SOURCE_COUNT * (Q_LORA // MX_GROUP), INDEX_H * INDEX_DIM], pl.FP8E8M0],
-    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
-    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
+    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
+    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (W2_K // MX_GROUP), D], pl.FP8E8M0],
+    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (SHARED_W2_K // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
 ) -> tuple[
     pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
@@ -254,6 +247,9 @@ def decode_encoder(
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     previous_engram_gate = pl.system.task_invalid()
     previous_mesh_done = pl.system.task_invalid()
+    prime_qakv_tid = pl.system.task_invalid()
+    mx4_lut = pl.create_tensor([1, MX4_LUT_BYTES], dtype=pl.UINT8)
+    routed_mx4_lut(mx4_lut)
     for layer in pl.range(0, 20):
         if layer == ENGRAM_LAYERS[0] or layer == ENGRAM_LAYERS[1]:
             with pl.scope():
@@ -263,7 +259,7 @@ def decode_encoder(
                     engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
                     engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
                     x_hc, x_hc, engram_kv_window, engram_signal, rank,
-                    previous_engram_gate, previous_mesh_done, mask_zero_rows=False,
+                    previous_engram_gate, previous_mesh_done, mask_zero_rows=False, sidecar_state=engram_sidecar_state,
                 )
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -349,6 +345,7 @@ def decode_encoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, layer != ENGRAM_LAYERS[1], moe_collapsed, moe_sq,
+                    layer != ENGRAM_LAYERS[1], prime_qakv_tid,
                 )
             else:
                 reuse_source_id = (layer - 2) // 6
@@ -373,25 +370,26 @@ def decode_encoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                    layer >= 2, prime_qakv_tid,
                 )
-            ffn_routed_base = weight_layer * N_EXPERTS
+            ffn_routed_base = weight_layer * LOCAL_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
             ffn_hc_base: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_ffn_base, [MIX_HC], [weight_layer * MIX_HC])
             layer_ffn_norm: pl.Tensor[[D], pl.BF16] = pl.slice(ffn_norm_weight, [D], [weight_layer * D])
             ffn_gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16] = pl.slice(gate_weight, [N_EXPERTS, D], [weight_layer * N_EXPERTS, 0])
             ffn_correction_bias: pl.Tensor[[N_EXPERTS], pl.FP32] = pl.slice(correction_bias, [N_EXPERTS], [weight_layer * N_EXPERTS])
-            ffn_routed_w13: pl.Tensor[[N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [ffn_routed_base, 0, 0, 0, 0])
-            ffn_routed_w13_scale: pl.Tensor[[N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [ffn_routed_base, 0])
-            ffn_routed_w2: pl.Tensor[[N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [ffn_routed_base, 0, 0, 0])
-            ffn_routed_w2_scale: pl.Tensor[[N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [N_EXPERTS, (W2_K // MX_GROUP) * D], [ffn_routed_base, 0])
+            ffn_routed_w13: pl.Tensor[[LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [ffn_routed_base, 0, 0, 0, 0])
+            ffn_routed_w13_scale: pl.Tensor[[LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [ffn_routed_base, 0])
+            ffn_routed_w2: pl.Tensor[[LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [ffn_routed_base, 0, 0, 0])
+            ffn_routed_w2_scale: pl.Tensor[[LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], [ffn_routed_base, 0])
             ffn_shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w1[weight_layer]
             ffn_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w1_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            ffn_shared_w2: pl.Tensor[[W2_K, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
-            ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
+            ffn_shared_w2: pl.Tensor[[SHARED_W2_K, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
+            ffn_shared_w2_scale: pl.Tensor[[SHARED_W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [SHARED_W2_K // MX_GROUP, D], [weight_layer * (SHARED_W2_K // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            _m_out, _m_ids, _m_coeff, _m_cnt, _m_sh_s, _m_rt_s, previous_mesh_done = moe_tp(
+            _m_out, _m_ids, _m_coeff, _m_cnt, _m_sh_s, _m_rt_s, previous_mesh_done, wire_ready = moe_tp_with_wire(
                 attention_hidden, attention_pre_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                 layer_ffn_norm,
@@ -406,8 +404,22 @@ def decode_encoder(
                 rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, 40,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 != ENGRAM_LAYERS[0] and layer + 1 != ENGRAM_LAYERS[1], active_only=True,
+                placement=MOE_PLACEMENT,
+                draft_hidden=moe_collapsed, draft_column=0, capture_draft=False,
+                mx4_lut=mx4_lut, native_mx4=True,
             )
-    return x_hc, pre_mix, token_rope_cos, token_rope_sin
+            prime_qakv_tid = pl.system.task_invalid()
+            if HAS_CLUSTER_LEASE:
+                if layer + 1 != ENGRAM_LAYERS[0] and layer + 1 != ENGRAM_LAYERS[1]:
+                    next_wl = (layer + 1) % WEIGHT_BANK_SIZE
+                    next_wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN] = wq_a[next_wl]
+                    next_wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0] = pl.slice(wq_a_scale, [D // MX_GROUP, Q_LORA], [next_wl * (D // MX_GROUP), 0])
+                    next_wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN] = wkv[next_wl]
+                    next_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = pl.slice(wkv_scale, [D // MX_GROUP, HEAD_DIM], [next_wl * (D // MX_GROUP), 0])
+                    prime_qakv_tid = prime_next_mk1_qakv(
+                        next_wq_a, next_wq_a_scale, next_wkv, next_wkv_scale, wire_ready,
+                    )
+    return x_hc, pre_mix, token_rope_cos, token_rope_sin, prime_qakv_tid
 
 
 @pl.jit.inline(auto_scope=False)
@@ -460,10 +472,10 @@ def decode_decoder(
     ffn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32],
-    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
-    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
+    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
+    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
     shared_w1: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN],
+    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, SHARED_W2_K, D], pl.FP8E4M3FN],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
@@ -474,11 +486,12 @@ def decode_decoder(
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     wo_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // MX_GROUP), D], pl.FP8E8M0],
     index_wq_b_scale: pl.Tensor[[INDEX_SOURCE_COUNT * (Q_LORA // MX_GROUP), INDEX_H * INDEX_DIM], pl.FP8E8M0],
-    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
-    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
+    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
+    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (W2_K // MX_GROUP), D], pl.FP8E8M0],
+    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (SHARED_W2_K // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
+    init_prime_qakv_tid: pl.Scalar[pl.TASK_ID],
 ):
     x_hc.bind_dynamic(0, T_DYN)
     pre_mix.bind_dynamic(0, T_DYN)
@@ -511,6 +524,9 @@ def decode_decoder(
     pool_block_capacity = pl.min(CANDIDATE_TOPK_BLOCKS, pl.max(32, (pool_blocks_raw + 31) // 32 * 32))
     pool_block_ids = pl.create_tensor([tokens, pool_block_capacity], dtype=pl.INT32)
     pool_block_counts = pl.create_tensor([tokens], dtype=pl.INT32)
+    prime_qakv_tid = init_prime_qakv_tid
+    mx4_lut = pl.create_tensor([1, MX4_LUT_BYTES], dtype=pl.UINT8)
+    routed_mx4_lut(mx4_lut)
     for layer in pl.range(20, 40):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -575,6 +591,7 @@ def decode_decoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                    layer >= 20, prime_qakv_tid,
                 )
             elif (layer - 20) % 4 == 0:
                 reindex_index_source_id = (layer - 24) // 4 + 4
@@ -610,6 +627,7 @@ def decode_decoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                    layer >= 20, prime_qakv_tid,
                 )
             else:
                 decode_c1a_reuse(
@@ -632,25 +650,30 @@ def decode_decoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                    layer >= 20, prime_qakv_tid,
                 )
-            ffn_routed_base = weight_layer * N_EXPERTS
+            ffn_routed_base = weight_layer * LOCAL_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
             ffn_hc_base: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_ffn_base, [MIX_HC], [weight_layer * MIX_HC])
             layer_ffn_norm: pl.Tensor[[D], pl.BF16] = pl.slice(ffn_norm_weight, [D], [weight_layer * D])
             ffn_gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16] = pl.slice(gate_weight, [N_EXPERTS, D], [weight_layer * N_EXPERTS, 0])
             ffn_correction_bias: pl.Tensor[[N_EXPERTS], pl.FP32] = pl.slice(correction_bias, [N_EXPERTS], [weight_layer * N_EXPERTS])
-            ffn_routed_w13: pl.Tensor[[N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [ffn_routed_base, 0, 0, 0, 0])
-            ffn_routed_w13_scale: pl.Tensor[[N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [ffn_routed_base, 0])
-            ffn_routed_w2: pl.Tensor[[N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [ffn_routed_base, 0, 0, 0])
-            ffn_routed_w2_scale: pl.Tensor[[N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [N_EXPERTS, (W2_K // MX_GROUP) * D], [ffn_routed_base, 0])
+            ffn_routed_w13: pl.Tensor[[LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [ffn_routed_base, 0, 0, 0, 0])
+            ffn_routed_w13_scale: pl.Tensor[[LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [ffn_routed_base, 0])
+            ffn_routed_w2: pl.Tensor[[LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [ffn_routed_base, 0, 0, 0])
+            ffn_routed_w2_scale: pl.Tensor[[LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], [ffn_routed_base, 0])
             ffn_shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w1[weight_layer]
             ffn_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w1_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            ffn_shared_w2: pl.Tensor[[W2_K, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
-            ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
+            ffn_shared_w2: pl.Tensor[[SHARED_W2_K, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
+            ffn_shared_w2_scale: pl.Tensor[[SHARED_W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [SHARED_W2_K // MX_GROUP, D], [weight_layer * (SHARED_W2_K // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            moe_tp(
+            target_layer = layer + 1
+            target_column = -1
+            if target_layer >= DSPARK_TARGET_LAYER_IDS[0] and target_layer <= DSPARK_LAST_TARGET_LAYER:
+                target_column = (target_layer - DSPARK_TARGET_LAYER_IDS[0]) * D
+            _dm_out, _dm_ids, _dm_coeff, _dm_cnt, _dm_sh_s, _dm_rt_s, _dm_md, wire_ready = moe_tp_with_wire(
                 attention_hidden, attention_pre_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                 layer_ffn_norm,
@@ -665,23 +688,30 @@ def decode_decoder(
                 rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, 40,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 < N_LAYERS, active_only=True,
+                placement=MOE_PLACEMENT,
+                draft_hidden=dspark_target_hidden, draft_column=target_column, capture_draft=True,
+                mx4_lut=mx4_lut, native_mx4=True,
             )
-        # This residual enters the next layer's attention.
-        target_layer = layer + 1
-        if target_layer >= DSPARK_TARGET_LAYER_IDS[0] and target_layer <= DSPARK_LAST_TARGET_LAYER:
-            target_column = (target_layer - DSPARK_TARGET_LAYER_IDS[0]) * D
-            (x_hc, dspark_target_hidden), _capture_tid = pl.spmd_submit(
-                capture_dspark_target_hidden, x_hc, dspark_target_hidden, active_tokens,
-                target_column, core_num=pl.min(MOE_TOKENS, 64),
-            )
+            prime_qakv_tid = pl.system.task_invalid()
+            if HAS_CLUSTER_LEASE:
+                if layer + 1 < N_LAYERS:
+                    next_wl = (layer + 1) % WEIGHT_BANK_SIZE
+                    next_wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN] = wq_a[next_wl]
+                    next_wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0] = pl.slice(wq_a_scale, [D // MX_GROUP, Q_LORA], [next_wl * (D // MX_GROUP), 0])
+                    next_wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN] = wkv[next_wl]
+                    next_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = pl.slice(wkv_scale, [D // MX_GROUP, HEAD_DIM], [next_wl * (D // MX_GROUP), 0])
+                    prime_qakv_tid = prime_next_mk1_qakv(
+                        next_wq_a, next_wq_a_scale, next_wkv, next_wkv_scale, wire_ready,
+                    )
     return x_hc
 
 
 @pl.jit.inline(auto_scope=False)
 def decode_fwd(
     engram_ids: pl.Tensor[[2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_scales: pld.DistributedTensor[[ENGRAM_SCALE_ROWS, 8], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[ENGRAM_PAYLOAD_ROWS, 256], ENGRAM_BUFFER_DTYPE],
+    engram_sidecar_state: pl.Tensor,
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT_LOCAL], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -736,10 +766,10 @@ def decode_fwd(
     ffn_norm_weight: pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32],
-    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
-    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
+    routed_w13: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
+    routed_w2: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
     shared_w1: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN],
+    shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, SHARED_W2_K, D], pl.FP8E4M3FN],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
@@ -750,10 +780,10 @@ def decode_fwd(
     wkv_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
     wo_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // MX_GROUP), D], pl.FP8E8M0],
     index_wq_b_scale: pl.Tensor[[INDEX_SOURCE_COUNT * (Q_LORA // MX_GROUP), INDEX_H * INDEX_DIM], pl.FP8E8M0],
-    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
-    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
+    routed_w13_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
+    routed_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (W2_K // MX_GROUP), D], pl.FP8E8M0],
+    shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (SHARED_W2_K // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
 ):
     """Run the decode backbone and retain final HC state in the input buffers."""
@@ -762,9 +792,9 @@ def decode_fwd(
     compressed_token_rope_sin = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     attn_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     attn_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-    encoder_hidden, encoder_pre_mix, token_cos, token_sin = decode_encoder(
+    encoder_hidden, encoder_pre_mix, token_cos, token_sin, enc_prime_qakv_tid = decode_encoder(
         attn_collapsed, attn_sq,
-        engram_ids, engram_scales, engram_payload,
+        engram_ids, engram_scales, engram_payload, engram_sidecar_state,
         engram_wkv, engram_wkv_scale, engram_weight, engram_kv_window, engram_signal,
         x_hc, pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
@@ -828,5 +858,6 @@ def decode_fwd(
         index_wq_b_scale,
         routed_w13_scale, routed_w2_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        enc_prime_qakv_tid,
     )
     return result, encoder_pre_mix
