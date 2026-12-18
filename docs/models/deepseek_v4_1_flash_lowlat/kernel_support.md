@@ -50,6 +50,8 @@ On target layers 2 through 39, each WO_B Cube sends its FP32 result to the two a
 
 Each aligned 32-bit word holds the BF16 value in the low half and an eight-bit epoch and its complement in the high half. Each valid tag has exactly eight bits set. Both stages AND the expected tag with the words in the local copy used for computation. A different tag or a cleared word removes at least one expected bit. HC reads the low halves directly from that checked copy. The two stages occupy separate parts of the padding rows in the existing TP windows. The intervening exchange protects each page before reuse. The draft sends all tiles and excludes the padding row from the HC update.
 
+The reduction owner interleaves two 64-element vectors. Each vector sums the eight ranks in the same order. For a given sender, combine both tag vectors before updating one of four independent accumulators. Merge those four before testing the tile. This lets the tag checks overlap the floating-point sums and checks both input vectors even with the sender loop unrolled.
+
 The four HC outputs share a residual tile. The Vector lanes interleave their multiply-add chains and sum the results in the original order. During normalization, one vector computes the MX exponents for two independent groups of 32 values. Each group retains its own maximum and exponent.
 
 The fold and normalization stores follow a Vector-to-MTE3 event. At the four handoffs on tags 1, 2, 5 and 6, each Vector lane posts the FFTS signal on that same store pipe. For both residual folds, MTE2 waits for all producers before reading the row statistics and releasing the Cubes that consume the residual planes. The padded draft row and a fold without a following reader wait on the scalar pipe. A separate Vector-to-scalar event protects the control register restore.
@@ -57,6 +59,8 @@ The fold and normalization stores follow a Vector-to-MTE3 event. At the four han
 For each target token on layers 2 through 39, two of the four Cube blocks load WO_A weights during attention. The other two load WO_B first. Each block can read the first two value tiles before the softmax probabilities arrive. The Vector lanes publish the five sets of softmax statistics before the last attention products finish. They fold the denominator with the sink during that wait and combine the numerators in their original order once the products arrive.
 
 The target and draft read the input embedding locally. At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They reset five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
+
+The router and shared projections publish their last FIX stores on tag 8. HC has a separate rendezvous on tag 9. The four HC Cubes contribute to tag 8 before starting their projection and the other Cubes contribute to tag 9 before theirs. Top-k can therefore start while the HC planes are still being written. The Vector lanes wait on MTE2 before reading the projection outputs.
 
 During the gate projection, eight Vector lanes preload the router bias. Each lane interleaves the polynomial for two panels of 64 experts, preserving the order of the terms within each panel. A tree finds the maximum, and ties go to the lowest expert ID.
 

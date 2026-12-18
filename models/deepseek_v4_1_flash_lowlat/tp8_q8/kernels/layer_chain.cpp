@@ -644,10 +644,12 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     warm_record<16>(frame);
 #endif
 #ifdef __DAV_CUBE__
-    // Contribute all non-HC groups before the large gate and shared
-    // projections. The HC planes close the same rendezvous.
+    // Tag 8 covers the router and shared expert. Tag 9 covers HC.
+    // Each Cube contributes to the other group before its own work.
     if (group < MixFirst)
         ffts_cross_core_sync(PIPE_FIX, (9u << 8) | 1u);
+    else
+        ffts_cross_core_sync(PIPE_FIX, (8u << 8) | 1u);
     if (group < MixFirst) {
         set_ctrl(mxctrl);
         if (draft && group < 12) {
@@ -664,6 +666,9 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         auto ffhc = op(frame, 15);
         early_hc::project(arg<uint32_t>(ffhc, 0), arg<uint32_t>(ffhc, 1), arg<float>(ffhc, 2), group - 28);
     }
+    // FIX publishes the final store before releasing the first readers.
+    if (group < MixFirst)
+        ffts_cross_core_sync(PIPE_FIX, (8u << 8) | 1u);
     pipe_barrier(PIPE_ALL);
     set_ctrl(ctrl);
     mark(time, 9);
@@ -673,9 +678,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         if (group == 28)
             send2<PIPE_S>(5);
     }
-    barrier<8>();
-    if (group < MixFirst)
-        wait_flag_dev(PIPE_S, 9);
+    wait_flag_dev(PIPE_S, 8);
     send2<PIPE_S>(4);
     mark(time, 10);
     // Handoff 6 and the cube barrier prove the full quantized input has
@@ -698,6 +701,9 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         set_ctrl(mxctrl);
         up::begin_projection(group);
     }
+    // Retire this generation even on Cubes that never read the HC planes.
+    if (group < MixFirst)
+        wait_flag_dev(PIPE_S, 9);
     recv2<PIPE_S>(4);
 #else
     // Eight fresh target layers also project WO_B in the chain.
@@ -729,7 +735,9 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         if (!lane)
             live_hc::run(op(frame, 16));
     }
-    wait_intra_block(PIPE_S, 4);
+    // Both the router and shared expert consume the projected rows
+    // through MTE2. Scalar address preparation can run ahead.
+    wait_intra_block(PIPE_MTE2, 4);
     mark(time, 10);
     if (worker < 8) {
         if (draft)

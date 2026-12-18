@@ -383,26 +383,50 @@ __aicore__ inline void reduce_tiles(__ubuf__ uint32_t *src, __ubuf__ uint32_t *d
         vector_u32 label, low, diff;
         vbr(label, tag);
         vbr(low, 65535u);
-        diff = label;
-        for (uint16_t v = 0; v < Blocks; ++v) {
-            vector_f32 sum;
-            vbr(sum, 0.f);
+        // Interleave two independent columns. Keep the original rank
+        // order for each FP32 sum and split only the tag dependencies.
+        constexpr int Width = 2, Chains = 4;
+        static_assert(Blocks % Width == 0 && World % Chains == 0);
+        vector_u32 tags[Chains];
 #pragma unroll
-            for (uint16_t sender = 0; sender < 8; ++sender) {
-                vector_u32 x;
-                vector_f32 value;
-                vlds(x, src, sender * (Blocks * 64) + v * 64, NORM);
-                vand(diff, diff, x, p, MODE_ZEROING);
-                vcvt(value, (vector_bf16 &)x, p, PART_EVEN);
-                vadd(sum, sum, value, p, MODE_ZEROING);
+        for (uint16_t c = 0; c < Chains; ++c)
+            tags[c] = label;
+        for (uint16_t v = 0; v < Blocks; v += Width) {
+            vector_f32 partial[Width];
+#pragma unroll
+            for (uint16_t j = 0; j < Width; ++j)
+                vbr(partial[j], 0.f);
+#pragma unroll
+            for (uint16_t sender = 0; sender < World; ++sender) {
+                vector_u32 word[Width];
+#pragma unroll
+                for (uint16_t j = 0; j < Width; ++j)
+                    vlds(word[j], src, (sender * Blocks + v + j) * 64, NORM);
+                // Combine both words explicitly. Two updates to the same
+                // indexed register in an unrolled loop can lose a column.
+                vector_u32 pair;
+                vand(pair, word[0], word[1], p, MODE_ZEROING);
+                vand(tags[sender % Chains], tags[sender % Chains], pair, p, MODE_ZEROING);
+#pragma unroll
+                for (uint16_t j = 0; j < Width; ++j) {
+                    vector_f32 value;
+                    vcvt(value, (vector_bf16 &)word[j], p, PART_EVEN);
+                    vadd(partial[j], partial[j], value, p, MODE_ZEROING);
+                }
             }
-            vector_bf16 rounded;
-            vector_u32 both;
-            vcvt(rounded, sum, p, ROUND_R, RS_DISABLE, PART_EVEN);
-            vand(both, (vector_u32 &)rounded, low, p, MODE_ZEROING);
-            vor(both, both, label, p, MODE_ZEROING);
-            vsts(both, dst, v * 64, NORM_B32, p);
+#pragma unroll
+            for (uint16_t j = 0; j < Width; ++j) {
+                vector_bf16 rounded;
+                vector_u32 both;
+                vcvt(rounded, partial[j], p, ROUND_R, RS_DISABLE, PART_EVEN);
+                vand(both, (vector_u32 &)rounded, low, p, MODE_ZEROING);
+                vor(both, both, label, p, MODE_ZEROING);
+                vsts(both, dst, (v + j) * 64, NORM_B32, p);
+            }
         }
+        vand(tags[0], tags[0], tags[1], p, MODE_ZEROING);
+        vand(tags[2], tags[2], tags[3], p, MODE_ZEROING);
+        vand(diff, tags[0], tags[2], p, MODE_ZEROING);
         vxor(diff, diff, label, p, MODE_ZEROING);
         vector_s32 wrong;
         vshrs(diff, diff, (uint16_t)16, p, MODE_ZEROING);
