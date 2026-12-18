@@ -15,7 +15,7 @@ import torch
 import torch.nn.functional as F
 
 from config import EP_SIZE, N_LOCAL_EXPERTS, SLAB_T_DYN, FLASH as M
-from gemm import quantize_activation
+from quant import quantize_projection_activation_5120
 
 
 FP32_NEG_INF = -3.4028234663852886e38
@@ -69,17 +69,18 @@ if M.name == "flash":
     ) -> pl.Tensor[[1, TOPK_PAD], pl.INT32]:
         """Sort one Flash router row and return its leading expert ids."""
 
-        sorted_32 = pl.sort32(score_row, idx_init)
-        sorted_64 = pl.mrgsort(sorted_32, block_len=64)
+        sorted_32 = pl.tensor.sort32(score_row, idx_init)
+        sorted_64 = pl.tensor.mrgsort(sorted_32, block_len=64)
         prefix = SORT_PAD
-        sorted_pairs = pl.mrgsort(
+        sorted_pairs = pl.tensor.mrgsort(
             sorted_64[:, 0:prefix], sorted_64[:, 256 : 256 + prefix],
         )
-        return pl.gather(
+        selected = pl.tensor.gather_mask(
             sorted_pairs[:, 0:SORT_PAD],
             mask_pattern=pl.tile.MaskPattern.P1010,
             output_dtype=pl.INT32,
         )
+        return selected
 else:
     @pl.jit.inline
     def route_topk_row(
@@ -88,19 +89,20 @@ else:
     ) -> pl.Tensor[[1, TOPK_PAD], pl.INT32]:
         """Sort one Pro router row and return its leading expert ids."""
 
-        sorted_32 = pl.sort32(score_row, idx_init)
-        sorted_64 = pl.mrgsort(sorted_32, block_len=64)
+        sorted_32 = pl.tensor.sort32(score_row, idx_init)
+        sorted_64 = pl.tensor.mrgsort(sorted_32, block_len=64)
         prefix = SORT_PAD
-        sorted_pairs = pl.mrgsort(
+        sorted_pairs = pl.tensor.mrgsort(
             sorted_64[:, 0:prefix],
             sorted_64[:, 256 : 256 + prefix],
             sorted_64[:, 512 : 512 + prefix],
         )
-        return pl.gather(
+        selected = pl.tensor.gather_mask(
             sorted_pairs[:, 0:SORT_PAD],
             mask_pattern=pl.tile.MaskPattern.P1010,
             output_dtype=pl.INT32,
         )
+        return selected
 
 
 def golden_gate_reference(
@@ -143,7 +145,7 @@ def gate_normalized(
     if active_tokens > capacity:
         active_tokens = pl.cast(capacity, pl.INDEX)
 
-    quantized, quant_scale = quantize_activation(x_normed, num_tokens, D)
+    quantized, quant_scale = quantize_projection_activation_5120(x_normed, num_tokens, True, False)
     scale_view = pl.reshape(x_norm_scale, [capacity, 1])
     quant_blocks = capacity // 16
     quant_workers = pl.min(pl.min(quant_blocks, GATE_QUANT_WORKERS), pl.system.available_aiv_count())
@@ -193,23 +195,24 @@ def gate_from_fp32(
     top_k: pl.constexpr = TOPK,
 ):
     """Route independent owner panels, including a partial final panel."""
-    if not decode and n_experts == SCORE_PAD and capacity > PREFILL_GATE_PANEL_TILE:
+    if (
+        not decode
+        and n_experts == SCORE_PAD
+        and capacity > PREFILL_GATE_PANEL_TILE
+        and capacity % PREFILL_GATE_PANEL_TILE == 0
+    ):
+        route_cols = pl.tensor.dim(indices, 1)
         full_rows = capacity // PREFILL_GATE_PANEL_TILE * PREFILL_GATE_PANEL_TILE
         for start in pl.parallel(0, full_rows, PREFILL_GATE_PANEL_TILE):
             with pl.scope():
                 stop = start + PREFILL_GATE_PANEL_TILE
                 rows = pl.min(PREFILL_GATE_PANEL_TILE, pl.max(num_tokens - start, 0))
                 _route_gate_panel(
-                    xg_buf[start:stop, :], gate_w, gate_bias, rows,
-                    indices[start:stop, :], weights[start:stop, :], PREFILL_GATE_PANEL_TILE, decode,
+                    pl.slice(xg_buf, [PREFILL_GATE_PANEL_TILE, D], [start, 0]), gate_w, gate_bias, rows,
+                    pl.slice(indices, [PREFILL_GATE_PANEL_TILE, route_cols], [start, 0]),
+                    pl.slice(weights, [PREFILL_GATE_PANEL_TILE, route_cols], [start, 0]),
+                    PREFILL_GATE_PANEL_TILE, decode,
                     n_experts=n_experts, top_k=top_k)
-        if capacity % PREFILL_GATE_PANEL_TILE != 0:
-            tail_rows = pl.max(num_tokens - full_rows, 0)
-            _route_gate_panel(
-                xg_buf[full_rows:capacity, :], gate_w, gate_bias, tail_rows,
-                indices[full_rows:capacity, :], weights[full_rows:capacity, :],
-                capacity % PREFILL_GATE_PANEL_TILE, decode,
-                n_experts=n_experts, top_k=top_k)
     else:
         _route_gate_panel(xg_buf, gate_w, gate_bias, num_tokens, indices, weights, capacity, decode, n_experts=n_experts, top_k=top_k)
     return weights
@@ -429,9 +432,12 @@ def _gate_panel_from_fp32(
                     decode_padded = pl.fillpad(pl.set_validshape(decode_padded, 8, top_k), pad_value=pl.PadValue.zero)
                     decode_denom = pl.add(pl.row_sum(decode_padded), 1e-20)
                     decode_all_weights = pl.mul(pl.row_expand_div(decode_padded, decode_denom), ROUTE_SCALE)
-                    decode_normalized = pl.slice(decode_all_weights, [1, TOPK_PAD], [0, 0], valid_shape=[1, top_k])
+                    # Keep the physical route tile aligned to 32 bytes on A3.
+                    # The destination only exposes ``top_k`` valid columns.
                     indices[decode_row : decode_row + 1, :] = pl.set_validshape(decode_chosen, 1, top_k)
-                    weights[decode_row : decode_row + 1, :] = decode_normalized
+                    weights[decode_row : decode_row + 1, :] = pl.set_validshape(
+                        decode_all_weights, 1, top_k,
+                    )
     else:
         # V4.1 uses score-only top-k: the V4 hash-route loop is dropped so that PTOAS
         # does not emit an invalid function for a route_hash path that does no work.
@@ -443,11 +449,11 @@ def _gate_panel_from_fp32(
                 # ptoas pto.tmrgsort requires a single source row. Keep the
                 # row-wise sort inside a larger worker tile to amortize launch and
                 # synchronization overhead across the prefill batch.
-                topk_idx_tile = pl.create_tensor([sort_tile, TOPK_PAD], dtype=pl.INT32)
+                topk_idx_tensor = pl.create_tensor([sort_tile, TOPK_PAD], dtype=pl.INT32)
                 rows_to_sort = pl.cast(sort_tile, pl.INDEX)
                 if decode:
                     rows_to_sort = pl.max(0, pl.min(sort_tile, active_tokens - t1))
-                    topk_idx_tile[:, :] = pl.full([sort_tile, TOPK_PAD], dtype=pl.INT32, value=0)
+                    topk_idx_tensor[:, :] = pl.full([sort_tile, TOPK_PAD], dtype=pl.INT32, value=0)
                 dense_scores = pl.create_tensor([sort_tile, SCORE_PAD], dtype=pl.FP32)
                 biased_panel = pl.create_tensor([sort_tile, SCORE_PAD], dtype=pl.FP32)
                 if dense_prefill:
@@ -467,14 +473,14 @@ def _gate_panel_from_fp32(
                         sr_t = t1 + sr_tt
                         sr_row = pl.slice(biased_scores_buf, [1, SCORE_PAD], [sr_t, 0])
                     sr_i = route_topk_row(sr_row, sr_idx_init)
-                    topk_idx_tile[sr_tt : sr_tt + 1, :] = sr_i
+                    topk_idx_tensor[sr_tt : sr_tt + 1, :] = sr_i
 
                 local_scores = pl.create_tensor([sort_tile, SCORE_PAD], dtype=pl.FP32)
                 if dense_prefill:
                     local_scores[:, :] = dense_scores
                 else:
                     local_scores[:, :] = route_scores_buf[t1 : t1 + sort_tile, :]
-                gather_all = pl.gather(local_scores, dim=-1, index=topk_idx_tile)
+                gather_all = pl.gather(local_scores, dim=-1, index=topk_idx_tensor)
                 gather_valid = pl.set_validshape(gather_all, sort_tile, top_k)
                 topk_vals_pad = pl.fillpad(gather_valid, pad_value=pl.PadValue.zero)
                 topk_sum = pl.row_sum(topk_vals_pad)
@@ -484,9 +490,7 @@ def _gate_panel_from_fp32(
                 normalized_weights = pl.mul(topk_normalized, ROUTE_SCALE)
                 valid_rows = pl.min(sort_tile, active_tokens - t1)
                 if valid_rows > 0:
-                    indices[t1 : t1 + sort_tile, :] = pl.set_validshape(
-                        topk_idx_tile, valid_rows, top_k,
-                    )
+                    indices[t1 : t1 + sort_tile, :] = pl.set_validshape(topk_idx_tensor, valid_rows, top_k)
                     weights[t1 : t1 + sort_tile, :] = pl.set_validshape(
                         normalized_weights, valid_rows, top_k,
                     )
@@ -495,6 +499,8 @@ def _gate_panel_from_fp32(
 
 
 VALIDATION_ROWS = 64
+PREFILL_PANEL_VALIDATION_ROWS = PREFILL_GATE_PANEL_TILE * 2
+PREFILL_ROUTE_WIDTH = 8
 
 
 def make_gate_validation(n_experts=N_EXPERTS, top_k=TOPK):
@@ -520,6 +526,36 @@ def make_gate_validation(n_experts=N_EXPERTS, top_k=TOPK):
 
 
 l2_gate = make_gate_validation()
+
+
+@pl.jit
+def l2_gate_prefill_panel(
+    xg_buf: pl.Tensor[[PREFILL_PANEL_VALIDATION_ROWS, D], pl.FP32],
+    gate_weight: pl.Tensor[[N_EXPERTS, D], pl.FP32],
+    gate_bias: pl.Tensor[[N_EXPERTS], pl.FP32],
+    num_tokens: pl.Scalar[pl.INT32],
+    indices: pl.Out[pl.Tensor[[PREFILL_PANEL_VALIDATION_ROWS, PREFILL_ROUTE_WIDTH], pl.INT32]],
+    weights: pl.Out[pl.Tensor[[PREFILL_PANEL_VALIDATION_ROWS, PREFILL_ROUTE_WIDTH], pl.FP32]],
+):
+    """Exercise multi-panel Prefill routing into an 8-column MoE route buffer."""
+    gate_from_fp32(
+        xg_buf, gate_weight, gate_bias, num_tokens, indices, weights,
+        PREFILL_PANEL_VALIDATION_ROWS, decode=False, n_experts=N_EXPERTS, top_k=TOPK,
+    )
+    return indices, weights
+
+
+def golden_gate_prefill_panel(tensors):
+    """Validate 6-column routes placed at stride 8 across Prefill panels."""
+    active = int(tensors["num_tokens"])
+    tensors["indices"].zero_()
+    tensors["weights"].zero_()
+    if active:
+        weights, indices = golden_gate_reference(
+            tensors["xg_buf"][:active], tensors["gate_weight"], tensors["gate_bias"], top_k=TOPK,
+        )
+        tensors["indices"][:active, :TOPK] = indices
+        tensors["weights"][:active, :TOPK] = weights
 
 
 def golden_gate(tensors):
@@ -597,5 +633,33 @@ if __name__ == "__main__":
         records.append(dict(case=label, count=count, passed=result.passed, work_dir=str(result.work_dir)))
         if not result.passed:
             raise RuntimeError(result.error)
+
+    panel_count = 17 if args.sim else PREFILL_GATE_PANEL_TILE + 17
+    panel_source = torch.zeros(PREFILL_PANEL_VALIDATION_ROWS, D, dtype=torch.float32)
+    panel_rows = torch.randn(
+        panel_count, D, generator=torch.Generator().manual_seed(4104),
+    ).bfloat16().float()
+    panel_source[:panel_count] = panel_rows
+    panel_specs = [
+        TensorSpec("xg_buf", [PREFILL_PANEL_VALIDATION_ROWS, D], torch.float32, init_value=panel_source),
+        TensorSpec("gate_weight", [N_EXPERTS, D], torch.float32, init_value=gate_weight),
+        TensorSpec("gate_bias", [N_EXPERTS], torch.float32, init_value=gate_bias),
+        ScalarSpec("num_tokens", torch.int32, panel_count),
+        TensorSpec("indices", [PREFILL_PANEL_VALIDATION_ROWS, PREFILL_ROUTE_WIDTH], torch.int32),
+        TensorSpec("weights", [PREFILL_PANEL_VALIDATION_ROWS, PREFILL_ROUTE_WIDTH], torch.float32),
+    ]
+    panel_result = run(
+        l2_gate_prefill_panel,
+        panel_specs,
+        golden_fn=golden_gate_prefill_panel,
+        config=dict(backend_type=args.platform, execution_mode=args.sim, device_id=args.device),
+        compare_fn={"indices": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0),
+                    "weights": ratio_allclose(atol=1e-6, rtol=3e-5, max_error_ratio=0.0)},
+        compile_only=args.compile_only,
+    )
+    records.append(dict(case="prefill-panel-8col", count=panel_count, passed=panel_result.passed,
+                        work_dir=str(panel_result.work_dir)))
+    if not panel_result.passed:
+        raise RuntimeError(panel_result.error)
     if args.report:
         args.report.write_text(json.dumps(dict(cases=records), indent=2) + "\n")

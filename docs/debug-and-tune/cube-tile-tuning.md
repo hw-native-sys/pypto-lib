@@ -165,9 +165,9 @@ improve the running best beyond the noise band.
 - Use identical, seeded inputs for every candidate.
 - Revalidate numerical output for every shape; tiling must not change results.
 - Take every candidate's number from one `PYPTO_BENCH` run with the same
-  rounds / warmup. Compare the headline `median=` for single-card tuning or
-  the [lowest per-rank median](performance-tuning.md#multi-card-l3-output)
-  for multi-card tuning. Repeating the whole script to collect samples only
+  rounds / warmup. Compare the headline `median=`, which uses
+  [per-round maxima](performance-tuning.md#multi-card-l3-output) on multiple
+  cards. Repeating the whole script to collect samples only
   re-pays for compile, input generation, and the torch golden.
 - Use the chip swimlane and PMU data to confirm that the expected pipe changed.
 - Record compile failures as evidence: a `Mat buffer usage ... exceeds` error

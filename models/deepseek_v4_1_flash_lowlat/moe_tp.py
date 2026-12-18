@@ -23,7 +23,7 @@ import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
 
-from .comm_mesh import MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
+from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
 from .config import (
     D,
     FLASH,
@@ -61,11 +61,12 @@ from .quant import (
     unpack_mx_b_scale,
 )
 
-from .routed_expert import expert_w13_swiglu, expert_w2_combine
+from models.deepseek_v4_1_flash_lowlat.routed_expert import mega_moe
 
 HC_MULT = FLASH.hc_mult
 LIMIT = FLASH.swiglu_limit
 INTER_TILE = ROUTED_INTER_TILE
+SHARED_K_TILE = 640
 OUT_TILE = ROUTED_W2_N_TILE
 MIX_HC = FLASH.mix_hc
 CASE_EXPERTS = 8
@@ -78,10 +79,10 @@ def _shared_projection(
     col: pl.Scalar[pl.INDEX], output: pl.Tensor,
 ):
     if MOE_INTER_LOCAL % INTER_TILE != 0 and col + INTER_TILE > MOE_INTER_LOCAL:
-        tail = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, 256, 32, banks=1, batched_nz=False, scale_slot=0)
+        tail = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, SHARED_K_TILE, 32, banks=1, batched_nz=False, scale_slot=0)
         pl.store(tail, [0, col], output)
     else:
-        acc = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, 256, INTER_TILE, banks=1, batched_nz=False, scale_slot=0)
+        acc = mx_projection_tile(x, x_scale, weight, scale, 0, 0, col, D, SHARED_K_TILE, INTER_TILE, banks=1, batched_nz=False, scale_slot=0)
         pl.store(acc, [0, col], output)
     return output
 
@@ -113,13 +114,13 @@ def shared_expert_activations(
     x: pl.Tensor, x_scale: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
 ):
     columns = W2_K // INTER_TILE
-    workers = pl.min(32, 2 * columns)
+    workers = pl.min(2 * columns, pl.system.available_cluster_count())
     shared_g = pl.create_tensor([T_PAD, W2_K], dtype=pl.BF16)
     shared_u = pl.create_tensor([T_PAD, W2_K], dtype=pl.BF16)
     w1_nz: pl.Tensor[w1.shape, pl.FP8E4M3FN, pl.NZ] = w1[:]
     w3_nz: pl.Tensor[w3.shape, pl.FP8E4M3FN, pl.NZ] = w3[:]
-    for worker in pl.spmd(workers, name_hint="shared_w13", allow_early_resolve=True):
-        for job in pl.range(worker, 2 * columns, workers):
+    for worker in pl.spmd(workers, name_hint="shared_w13", sync_start=True, allow_early_resolve=True):
+        for job in pl.range(worker, 2 * columns, pl.tile.get_block_num()):
             col = job % columns * INTER_TILE
             if job < columns:
                 _shared_projection(x, x_scale, w1_nz, s1, col, shared_g)
@@ -176,28 +177,24 @@ def moe_tp(
 
     payload = pl.create_tensor([slots * T_PAD, W2_K], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([slots, T_PAD * (W2_K // MX_GROUP)], dtype=pl.FP8E8M0)
-    workers = pl.min(pl.system.available_cluster_count(), slots * ROUTED_W13_PANELS)
-    with pl.spmd(workers, name_hint="expert_w13_swiglu", sync_start=True, allow_early_resolve=True):
-        payload, scales = expert_w13_swiglu(x, backing, w13, s13, active_experts, count, payload, scales)
     partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     shared_nz: pl.Tensor[shared_w2.shape, pl.FP8E4M3FN, pl.NZ] = shared_w2[:]
-    w2_workers = pl.min(pl.system.available_cluster_count(), ROUTED_W2_PANELS)
-    with pl.spmd(w2_workers, name_hint="expert_w2_combine", sync_start=True, allow_early_resolve=True):
-        partial_bf16 = expert_w2_combine(
-            payload, scales, w2, s2, active_experts, count, coefficients,
-            shared_payload, shared_backing, shared_nz, shared_s2, partial_bf16,
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_moe", sync_start=True, allow_early_resolve=True):
+        payload, scales, partial_bf16 = mega_moe(
+            x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
+            shared_payload, shared_backing, shared_nz, shared_s2, payload, scales, partial_bf16,
         )
     if emit_collapse:
-        all_reduce_mesh_hc_post_collapse(
+        mesh_done = all_reduce_mesh_hc_post_collapse(
             partial_bf16, residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
             next_mix, next_collapsed, next_sq, active_only, collapse=True,
         )
     else:
-        all_reduce_mesh_hc_post_collapse(
+        mesh_done = all_reduce_mesh_hc_post_collapse(
             partial_bf16, residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
             next_mix, next_collapsed, next_sq, active_only, collapse=False,
         )
-    return output, active_experts, coefficients, count, shared_backing, scales
+    return output, active_experts, coefficients, count, shared_backing, scales, mesh_done
 
 
 def golden_routes(x, weight, bias, topk):
@@ -279,7 +276,7 @@ def moe_rank(
 ):
     collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     squares = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-    output, ids, coeff, count, shared_scales, routed_scales = moe_tp(
+    output, ids, coeff, count, shared_scales, routed_scales, _ = moe_tp(
         residual, mix, function, scale, base, norm, gate_w, bias, w13, s13, w2, s2,
         shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3, next_mix, output,
         mesh_window, mesh_signal, rank, 1, T, CASE_EXPERTS, TOPK, T, 40,
@@ -306,7 +303,7 @@ def moe_rank(
         next_collapsed[:, :] = decode_collapsed[0:1, :]
         next_sq[:, :, :] = decode_sq[0:1, :, :]
     anchor = pl.reshape(next_collapsed, [D])
-    clear_mesh_signals(anchor, mesh_signal)
+    clear_mesh_signals(anchor, mesh_signal, MESH_SIGNAL_ROWS)
     return route_ids, route_coeff, route_count, tail_scales, next_mix, output, next_collapsed, next_sq
 
 
@@ -340,10 +337,10 @@ def moe_test(
     next_sq: pl.Out[pl.Tensor[[TP_SIZE, 1, D // HC_COL_TILE, HC_PARTIAL_STRIDE], pl.FP32]],
 ):
     mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-    mesh_signal_buf = pld.alloc_window_buffer([TP_SIZE, 32], dtype=pl.INT32)
+    mesh_signal_buf = pld.alloc_window_buffer([MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
     for rank in pl.range(TP_SIZE):
         mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-        mesh_signal = pld.window(mesh_signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
+        mesh_signal = pld.window(mesh_signal_buf, [MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
         moe_rank(
             residual, mix, function, scale,
             base, norm, gate_w, bias,
@@ -358,7 +355,7 @@ def moe_test(
 
 def golden_moe(tensors):
     from .comm_mesh import golden_mesh
-    from .hc import golden_hc_collapse, golden_hc_head_norm, golden_hc_mixes, golden_hc_post
+    from .hc import golden_hc_head_norm, golden_hc_mixes, golden_hc_post
 
     x = tensors["residual"]
     normalized = golden_hc_head_norm(x[:T], tensors["mix"][:T], tensors["norm"])
@@ -389,8 +386,18 @@ def golden_moe(tensors):
     updated = golden_hc_post(summed, x, post, comb)
     tensors["output"][:] = updated
 
-    x = updated[:1]
-    normalized = golden_hc_head_norm(x, pre[:1], tensors["norm"])
+    collapsed, updated = golden_decode_step(tensors, updated[:1], pre[:1])
+    tensors["next_collapsed"][:] = collapsed
+    tensors["next_sq"].zero_()
+    tensors["next_sq"][..., 0] = collapsed.float().reshape(1, -1, HC_COL_TILE).square().sum(-1)
+    tensors["next_sq"][..., 1] = updated.reshape(1, HC_MULT, -1, HC_COL_TILE).square().sum((1, 3))
+
+
+def golden_decode_step(tensors, x, pre):
+    from .comm_mesh import golden_mesh
+    from .hc import golden_hc_collapse, golden_hc_head_norm, golden_hc_mixes, golden_hc_post
+
+    normalized = golden_hc_head_norm(x, pre, tensors["norm"])
     indices, weights = golden_routes(normalized, tensors["gate_w"], tensors["bias"], TOPK)
     partials = []
     for rank in range(TP_SIZE):
@@ -400,10 +407,18 @@ def golden_moe(tensors):
     pre, post, comb = golden_hc_mixes(x, tensors["function"], tensors["scale"], tensors["base"])
     updated = golden_hc_post(golden_mesh(partials), x, post, comb)
     collapsed = golden_hc_collapse(updated, pre).bfloat16()
-    tensors["next_collapsed"][:] = collapsed
-    tensors["next_sq"].zero_()
-    tensors["next_sq"][..., 0] = collapsed.float().reshape(1, -1, HC_COL_TILE).square().sum(-1)
-    tensors["next_sq"][..., 1] = updated.reshape(1, HC_MULT, -1, HC_COL_TILE).square().sum((1, 3))
+    return collapsed, updated
+
+
+def compare_decode_collapse(actual, expected, *, actual_outputs, inputs, **kwargs):
+    """Check the second quantized step at its validated input, retaining end-to-end square checks."""
+    from golden import ratio_allclose
+
+    x = actual_outputs["output"][0, :1]
+    pre = actual_outputs["next_mix"][0, :1]
+    collapsed, _ = golden_decode_step(inputs, x, pre)
+    compare = ratio_allclose(max_error_ratio=0)
+    return compare(actual, collapsed.expand_as(expected), actual_outputs=actual_outputs, inputs=inputs, **kwargs)
 
 
 def build_tensor_specs():
@@ -454,7 +469,7 @@ def validate():
 
     run_operator(moe_test, build_tensor_specs, golden_moe, rtol=0.015, atol=0.015,
                  compare_fn={"output": ratio_allclose(atol=0.015, rtol=0.015, max_error_ratio=1e-4),
-                             "tail_scales": exact_fp8_bytes})
+                             "tail_scales": exact_fp8_bytes, "next_collapsed": compare_decode_collapse})
 
 
 if __name__ == "__main__":

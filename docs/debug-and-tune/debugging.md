@@ -102,10 +102,12 @@ a generated kernel or the orchestration — and re-testing in seconds:
        --runtime-dir build_output/_jit_attention_csa_test_20260602_020256
    ```
 
-   The harness flags every `.cpp` whose `.so`/`.o` is **missing or older
-   than the `.cpp`**, drops the cached binaries for the build, and the
-   runtime rebuilds them. You do **not** need to `rm` the `.o`/`.so`
-   yourself — editing the `.cpp` (mtime bump) is the signal.
+   For generated onboard kernels, the harness checks the exact
+   `cache/incore_*.bin` for the registered code and platform or the matching
+   `.o` next to the source. Simulation uses the matching `.so`. A missing
+   binary or one older than the `.cpp` invalidates the build cache. PyPTO
+   checks the runtime and toolchain context before reuse. Rebuild on CPU
+   before queueing a prepared performance case.
 
 The log states which path it took:
 

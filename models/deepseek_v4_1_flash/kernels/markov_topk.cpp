@@ -28,6 +28,11 @@ SOFTWARE.
 //   mode 1: Split-N stage 1 (per-shard Top-1024 -> GM)
 //   mode 2: Split-N stage 2 (merge shard Top-1024 in UB + Sample + Pool + Next W1 Gather)
 #define DEEP_SELECT_IS_BUILD_ON_ASCEND 1
+// AICore's text-only loader rejects allocated .rodata sections; disable
+// device-side assert strings from asc_assert.h when compiling for AICore.
+#if defined(__CCE_AICORE__) && !defined(NDEBUG)
+#define NDEBUG
+#endif
 
 #include "tensor.h"
 #include "intrinsic.h"
@@ -2056,7 +2061,6 @@ inline constexpr uint32_t TOPK = 1024;
 inline constexpr uint32_t LANES = 64;
 inline constexpr uint32_t VOCAB = 129280;
 inline constexpr uint32_t MARKOV_RANK = 256;
-inline constexpr uint32_t POOL_SLOTS = 65;
 inline constexpr uint32_t QUERY_WIDTH = 3;
 inline constexpr uint64_t SEED_OFFSET = 1000000007ULL;
 inline constexpr int64_t POSITION_STEP = 10000019LL;
@@ -2065,6 +2069,10 @@ template <typename T>
 __aicore__ inline __gm__ T* sampling_data(__gm__ int64_t* args, uint32_t index) {
     auto* tensor = reinterpret_cast<__gm__ Tensor*>(args[index]);
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
+}
+
+__aicore__ inline uint32_t sampling_rows(__gm__ int64_t* args, uint32_t index) {
+    return reinterpret_cast<__gm__ Tensor*>(args[index])->shapes[0];
 }
 
 template <typename T>
@@ -2136,13 +2144,14 @@ __aicore__ inline void sample_publish_gather_ub(
     __gm__ int32_t* index_pool,
     __gm__ float* prob_pool,
     __gm__ uint16_t* next_emb,
+    uint32_t pool_slots,
     uint32_t row,
     uint32_t step) {
     __ubuf__ Ub* ub_ptr = reinterpret_cast<__ubuf__ Ub*>(0);
     __ubuf__ Ub& ub = *ub_ptr;
 
     const int32_t slot = read_gm_coherent(slots + row);
-    const bool write_pool = (slot > 0 && slot < static_cast<int32_t>(POOL_SLOTS));
+    const bool write_pool = slot > 0 && static_cast<uint32_t>(slot) < pool_slots;
     const float temperature = read_gm_coherent(temperatures + row);
     const float target = read_gm_coherent(top_ps + row);
     const float inv_temp = 1.0f / temperature;
@@ -2236,10 +2245,10 @@ __aicore__ inline void sample_publish_gather_ub(
 
 namespace markov_fused {
 
-static __aicore__ __attribute__((noinline)) void run_direct(__gm__ int64_t* args) {
+static __aicore__ __attribute__((noinline)) void run_direct(
+    __gm__ int64_t* args, uint32_t row, uint32_t pool_slots) {
     using namespace topk_select_ascend_fp32;
 
-    const uint32_t row = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
 
     RowArgs r;
@@ -2270,14 +2279,14 @@ static __aicore__ __attribute__((noinline)) void run_direct(__gm__ int64_t* args
         sampling_data<int32_t>(args, 11),  // index_pool
         sampling_data<float>(args, 12),    // prob_pool
         sampling_data<uint16_t>(args, 13), // next_emb
+        pool_slots,
         row,
         step);
 }
 
-static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args) {
+static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args, uint32_t worker) {
     using namespace topk_select_ascend_fp32;
 
-    const uint32_t worker = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
     const uint32_t shards = static_cast<uint32_t>(args[17]);
     const uint32_t row = worker / shards;
@@ -2300,10 +2309,10 @@ static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args)
     Kernel<SAMPLING_CONFIG>::run(r);
 }
 
-static __aicore__ __attribute__((noinline)) void run_merge(__gm__ int64_t* args) {
+static __aicore__ __attribute__((noinline)) void run_merge(
+    __gm__ int64_t* args, uint32_t row, uint32_t pool_slots) {
     using namespace topk_select_ascend_fp32;
 
-    const uint32_t row = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
     const uint32_t shards = static_cast<uint32_t>(args[17]);
     const uint32_t total_cand = shards * TOPK;
@@ -2327,6 +2336,7 @@ static __aicore__ __attribute__((noinline)) void run_merge(__gm__ int64_t* args)
         sampling_data<int32_t>(args, 11),  // index_pool
         sampling_data<float>(args, 12),    // prob_pool
         sampling_data<uint16_t>(args, 13), // next_emb
+        pool_slots,
         row,
         step);
 }
@@ -2338,13 +2348,28 @@ static __aicore__ void markov_topk_dispatch(__gm__ int64_t* args) {
     asc_init();
     const int64_t pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
     asc_icache_preload(reinterpret_cast<void*>(pc), 8);
+    using namespace markov_fused;
     const uint32_t mode = static_cast<uint32_t>(args[18]);
-    if (mode == 0u) {
-        markov_fused::run_direct(args);
-    } else if (mode == 1u) {
-        markov_fused::run_shard(args);
-    } else {
-        markov_fused::run_merge(args);
+    const uint32_t shards = static_cast<uint32_t>(args[17]);
+    const uint32_t batch = sampling_rows(args, 6);
+    const uint32_t pool_rows = sampling_rows(args, 10);
+    const uint32_t pool_slots = pool_rows / QUERY_WIDTH;
+    if (static_cast<uint64_t>(args[16]) >= QUERY_WIDTH || mode > 2 || shards == 0 || shards > 8 ||
+        batch >= pool_slots || sampling_rows(args, 0) != batch * QUERY_WIDTH ||
+        pool_rows % QUERY_WIDTH != 0 || sampling_rows(args, 11) != pool_rows || sampling_rows(args, 12) != pool_rows) {
+        trap();
     }
-    asc_sync_pipe(PIPE_ALL);
+    const uint32_t work = mode == 1u ? batch * shards : batch;
+    const uint32_t workers = get_block_num(args);
+    for (uint32_t item = get_block_idx(args); item < work; item += workers) {
+        if (mode == 0u) {
+            run_direct(args, item, pool_slots);
+        } else if (mode == 1u) {
+            run_shard(args, item);
+        } else {
+            run_merge(args, item, pool_slots);
+        }
+        // Retire the previous row's stores before reusing the UB for the next scan.
+        asc_sync_pipe(PIPE_ALL);
+    }
 }

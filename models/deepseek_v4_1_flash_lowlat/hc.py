@@ -33,9 +33,9 @@ ZERO_INV_RMS = NORM_EPS**-0.5
 MIX_PAD = 32
 T_TILE = 8
 LINEAR_T_TILE = 16
-HF32_LINEAR_T_TILE = 80
+HF32_LINEAR_T_TILE = LINEAR_T_TILE
 HF32_LINEAR_K_L1_TILE = 512
-HF32_LINEAR_K_L0_TILE = 64
+HF32_LINEAR_K_L0_TILE = 256
 SINKHORN_T_TILE = 6
 SINKHORN_WORKER_TILE = 12
 RMS_K_TILE = 1024
@@ -667,7 +667,7 @@ def hc_norm_quant_from_collapsed(
                 total = pl.reg.mula(remainder, origin, strip_count, mask)
                 variance = pl.reg.adds(pl.reg.muls(total, 1.0 / D, mask), NORM_EPS, mask)
                 inverse = pl.reg.sqrt(pl.reg.div(one, variance, mask), mask)
-                for chunk in pl.hardware_loop(HC_COL_TILE // 64):
+                for chunk in pl.unroll(HC_COL_TILE // 64):
                     offset = row * HC_COL_TILE + chunk * 64
                     value = pl.reg.convert(pl.reg.load(source, offset, lanes=64), dtype=pl.FP32)
                     gain = pl.reg.convert(pl.reg.load(gamma, chunk * 64, lanes=64), dtype=pl.FP32)

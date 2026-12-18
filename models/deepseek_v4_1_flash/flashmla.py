@@ -17,11 +17,11 @@ import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
 from config import (
-    CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, FLASH, ORI_BLOCKS_DYN, T_DYN,
+    CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, DECODE_MAX_TOKENS, FLASH, ORI_BLOCKS_DYN, T_DYN,
     WINDOW_CACHE_BYTES,
 )
-from o_proj import mx_o_projection
 from quant import MX_GROUP
+from utils import materialize_kernel_source
 
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
 WIDTH = LOCAL_H * HEAD_DIM
@@ -29,17 +29,23 @@ D = FLASH.hidden_size
 WINDOW_KEYS, INDEX_TOPK = FLASH.sliding_window, FLASH.index_topk
 
 MERGE_ROWS = 16
-MERGE_MAP_ROWS = 32768
 PADDED = pl.dynamic("flashmla_padded")
 PREFILL_KV_ROWS = pl.dynamic("flashmla_kv_rows")
 KERNEL_DIR = Path(__file__).parent / "kernels"
 FUSED_SOURCE = KERNEL_DIR / "sparse_attention.cpp"
+# Reuse softmax row values on short decode spans. A larger program
+# keeps the general vector schedule, including its window masks.
+DECODE_SOURCE = FUSED_SOURCE
+if DECODE_MAX_TOKENS <= 512:
+    DECODE_SOURCE = materialize_kernel_source(
+        '#define MLA_REUSE_ROWS\n#include "sparse_attention.cpp"\n', FUSED_SOURCE,
+    )
 CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
 INCLUDES = (pto_isa_include_dir(), KERNEL_DIR, CANN / "asc", CANN / "asc/include",
             CANN / "asc/include/basic_api", CANN / "include")
 
 
-@pl.jit.extern(core_type="mixed", aic_source=FUSED_SOURCE, aiv_source=FUSED_SOURCE,
+@pl.jit.extern(core_type="mixed", aic_source=DECODE_SOURCE, aiv_source=DECODE_SOURCE,
                include_dirs=INCLUDES, dual_aiv_dispatch=True)
 def decode_mla_kernel(
     q: pl.Tensor, sink: pl.Tensor, window: pl.Tensor, wi: pl.Tensor,
@@ -89,72 +95,37 @@ def prefill_mla(
 
 
 @pl.jit.inline(auto_scope=False)
-def merge_prefill_indices(merged: pl.Tensor, window: pl.Tensor, selected: pl.Tensor, main_map: pl.Tensor,
+def merge_prefill_indices(merged: pl.Tensor, window: pl.Tensor, selected: pl.Tensor,
                           main_offset: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INT32]):
-    """Join workspace SWA indices with the dynamically selected physical compressed slots."""
-    # DeepInfer's Ascend kv_index_cat uses separate strided window and main
-    # stores. Our indexer returns physical slots, so remap before adding the offset.
-    map_size = pl.tensor.dim(main_map, 0)
+    """Join workspace SWA indices with the selected gathered compressed positions.
+
+    The native DeepInfer TopK already returns positions in the gathered compressed KV (``ks + idx``) with -1
+    for missing entries, so the main part is ``selected + main_offset`` without any physical remap.
+    """
     blocks = (active + MERGE_ROWS - 1) // MERGE_ROWS
     workers = pl.max(1, pl.min(blocks, 2 * pl.system.available_cluster_count()))
-    if map_size <= MERGE_MAP_ROWS:
-        with pl.spmd(workers, name_hint="prefill_merge_indices"):
-            worker = pl.tile.get_block_idx()
-            mapping = pl.load(main_map, [0], [MERGE_MAP_ROWS], valid_shape=[map_size], target_memory=pl.Mem.Vec)
-            limit = pl.cast(map_size, pl.UINT32)
-            offset = pl.cast(main_offset, pl.INT32)
-            for block in pl.range(worker, blocks, workers):
-                row = block * MERGE_ROWS
-                count = pl.min(MERGE_ROWS, active - row)
-                swa = pl.load(window, [row, 0], [MERGE_ROWS, 128], valid_shape=[count, 128], target_memory=pl.Mem.Vec)
-                pl.store(swa, [row, 0], merged)
-                src = pl.load(selected, [row, 0], [MERGE_ROWS, 512], valid_shape=[count, 512], target_memory=pl.Mem.Vec)
-                slots = pl.tile.reshape(pl.set_validshape(src, MERGE_ROWS, 512), [MERGE_ROWS * 512])
-                out = pl.tile.create([MERGE_ROWS * 512], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-                with pl.reg_scope():
-                    full = pl.reg.full_mask(lanes=64)
-                    missing = pl.reg.broadcast(-1, lanes=64, dtype=pl.INT32)
-                    for step in pl.hardware_loop(count * 8):
-                        slot = pl.reg.load(slots, step * 64, lanes=64)
-                        idx = pl.reg.interpret_cast(slot, dtype=pl.UINT32)
-                        live = pl.reg.compares(idx, limit, full, predicate="lt")
-                        relative = pl.reg.gather(mapping, idx, live)
-                        mapped = pl.reg.compares(relative, 0, live, predicate="ge")
-                        absolute = pl.reg.adds(relative, offset, full)
-                        _write = pl.reg.store(out, step * 64, pl.reg.select(mapped, absolute, missing))
-                panel = pl.set_validshape(pl.tile.reshape(out, [MERGE_ROWS, 512]), count, 512)
-                pl.store(panel, [row, 128], merged)
-    else:
-        # A large physical pool need not fit in UB even for a short query chunk.
-        lanes = pl.max(1, pl.min(active, 2 * pl.system.available_cluster_count()))
-        with pl.spmd(lanes, name_hint="prefill_merge_large_map"):
-            worker = pl.tile.get_block_idx()
-            for row in pl.range(worker, active, lanes):
-                merged[row:row + 1, 0:128] = window[row:row + 1, :]
-                scalar_slots = pl.load(selected, [row, 0], [1, 512], target_memory=pl.Mem.Vec)
-                for col in pl.range(512):
-                    scalar_slot = pl.tile.read(scalar_slots, [0, col])
-                    scalar_index = pl.cast(-1, pl.INT32)
-                    if scalar_slot >= 0 and scalar_slot < pl.tensor.dim(main_map, 0):
-                        scalar_relative = pl.read(main_map, [scalar_slot])
-                        if scalar_relative >= 0:
-                            scalar_index = scalar_relative + pl.cast(main_offset, pl.INT32)
-                    scalar_write = pl.tile.write(scalar_slots, [0, col], scalar_index)
-                pl.store(scalar_slots, [row, 128], merged)
+    with pl.spmd(workers, name_hint="prefill_merge_indices"):
+        worker = pl.tile.get_block_idx()
+        offset = pl.cast(main_offset, pl.INT32)
+        for block in pl.range(worker, blocks, workers):
+            row = block * MERGE_ROWS
+            count = pl.min(MERGE_ROWS, active - row)
+            swa = pl.load(window, [row, 0], [MERGE_ROWS, 128], valid_shape=[count, 128], target_memory=pl.Mem.Vec)
+            pl.store(swa, [row, 0], merged)
+            src = pl.load(selected, [row, 0], [MERGE_ROWS, 512], valid_shape=[count, 512], target_memory=pl.Mem.Vec)
+            slots = pl.tile.reshape(pl.set_validshape(src, MERGE_ROWS, 512), [MERGE_ROWS * 512])
+            out = pl.tile.create([MERGE_ROWS * 512], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+            with pl.reg_scope():
+                full = pl.reg.full_mask(lanes=64)
+                missing = pl.reg.broadcast(-1, lanes=64, dtype=pl.INT32)
+                for step in pl.hardware_loop(count * 8):
+                    slot = pl.reg.load(slots, step * 64, lanes=64)
+                    live = pl.reg.compares(slot, 0, full, predicate="ge")
+                    absolute = pl.reg.adds(slot, offset, full)
+                    _write = pl.reg.store(out, step * 64, pl.reg.select(live, absolute, missing))
+            panel = pl.set_validshape(pl.tile.reshape(out, [MERGE_ROWS, 512]), count, 512)
+            pl.store(panel, [row, 128], merged)
     return merged
-
-
-@pl.jit.inline(auto_scope=False)
-def prefill_attention_projection(
-    q: pl.Tensor, indices: pl.Tensor, kv: pl.Tensor, sink: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-    wa: pl.Tensor, sa: pl.Tensor, wb: pl.Tensor, sb: pl.Tensor,
-    output: pl.Tensor, active: pl.Scalar[pl.INT32],
-):
-    payload = pl.create_tensor([pl.max(1, active), WIDTH], dtype=pl.FP8E4M3FN)
-    scale_rows = pl.max(16, (active + 15) // 16 * 16)
-    scales = pl.create_tensor([WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
-    prefill_mla(q, indices, kv, sink, cos, sin, payload, scales, active)
-    return mx_o_projection(payload, scales, wa, sa, wb, sb, output, active, prefill=True)
 
 
 @pl.jit(auto_scope=False)

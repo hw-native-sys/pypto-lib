@@ -23,7 +23,7 @@ import torch
 
 from .config import FLASH as M
 from .config import LOCAL_H, T_PAD, WINDOW_CACHE_BYTES
-from .gemm import (
+from models.deepseek_v4_1_flash_lowlat.gemm import (
     MX_K_TILE,
     MX_M_TILE,
     mx_projection_tile,
@@ -40,6 +40,9 @@ Q_LORA = M.q_lora_rank
 QKV_SCALE_TILE = MX_M_TILE * MX_K_TILE // 32
 WINDOW_PUBLISH_WORKER_TILE = 12
 Q_PROJ_TILE = 64
+KV_PROJ_N_TILE = 32
+KV_PROJ_K_TILE = 640
+Q_NORM_TILE = 128
 WINDOW_HEAD_DIM = 512
 
 # Window tiling.
@@ -58,17 +61,17 @@ def q_norm_quant_from_partials(
     active: pl.Scalar[pl.INDEX],
 ):
     """Normalize and quantize one query strip per worker using row sum-of-squares partials."""
-    for block in pl.spmd(Q_LORA // Q_PROJ_TILE, name_hint="q_norm_quant", allow_early_resolve=True):
-        col = block * Q_PROJ_TILE
+    for block in pl.spmd(Q_LORA // Q_NORM_TILE, name_hint="q_norm_quant", allow_early_resolve=True):
+        col = block * Q_NORM_TILE
         source = pl.load(
-            projected, [0, col], [T_PAD, Q_PROJ_TILE], valid_shape=[active, Q_PROJ_TILE], target_memory=pl.Mem.Vec,
+            projected, [0, col], [T_PAD, Q_NORM_TILE], valid_shape=[active, Q_NORM_TILE], target_memory=pl.Mem.Vec,
         )
-        source = pl.set_validshape(source, T_PAD, Q_PROJ_TILE)
-        source = pl.reshape(source, [T_PAD * Q_PROJ_TILE])
+        source = pl.set_validshape(source, T_PAD, Q_NORM_TILE)
+        source = pl.reshape(source, [T_PAD * Q_NORM_TILE])
         sums = pl.load(q_sq_partials, [0, 0], [Q_LORA // Q_PROJ_TILE, T_PAD], target_memory=pl.Mem.Vec)
         sums = pl.reshape(sums, [(Q_LORA // Q_PROJ_TILE) * T_PAD])
-        gamma = pl.load(weight, [col], [Q_PROJ_TILE], target_memory=pl.Mem.Vec)
-        normalized = pl.tile.full([T_PAD * Q_PROJ_TILE], dtype=pl.BF16, value=0.0)
+        gamma = pl.load(weight, [col], [Q_NORM_TILE], target_memory=pl.Mem.Vec)
+        normalized = pl.tile.full([T_PAD * Q_NORM_TILE], dtype=pl.BF16, value=0.0)
         normalized = pl.tile.move(normalized, target_memory=pl.Mem.Vec)
         with pl.reg_scope():
             mask = pl.reg.full_mask(lanes=Q_PROJ_TILE)
@@ -76,7 +79,6 @@ def q_norm_quant_from_partials(
             lane = pl.reg.index_gen(0, lanes=Q_PROJ_TILE, dtype=pl.UINT32)
             offsets = pl.reg.muls(lane, T_PAD, used)
             one = pl.reg.broadcast(1.0, lanes=Q_PROJ_TILE, dtype=pl.FP32)
-            gain = pl.reg.convert(pl.reg.load(gamma, 0, lanes=Q_PROJ_TILE), dtype=pl.FP32)
             for row in pl.hardware_loop(active):
                 indices = pl.reg.adds(offsets, pl.cast(row, pl.UINT32), used)
                 partials = pl.reg.gather(sums, indices, used)
@@ -85,17 +87,20 @@ def q_norm_quant_from_partials(
                 mean_square = pl.reg.muls(total, 1.0 / Q_LORA, mask)
                 variance = pl.reg.adds(mean_square, EPS, mask)
                 inverse = pl.reg.sqrt(pl.reg.div(one, variance, mask), mask)
-                offset = row * Q_PROJ_TILE
-                value = pl.reg.convert(pl.reg.load(source, offset, lanes=Q_PROJ_TILE), dtype=pl.FP32)
-                scaled = pl.reg.mul(pl.reg.mul(value, inverse, mask), gain, mask)
-                rounded = pl.reg.convert(scaled, dtype=pl.BF16, rounding="R", saturate=False)
-                _ = pl.reg.store(normalized, offset, rounded, mask)
-        tile = pl.reshape(normalized, [T_PAD, Q_PROJ_TILE])
-        valid_latent = pl.tile.slice(tile, [T_PAD, Q_PROJ_TILE], [0, 0], valid_shape=[active, Q_PROJ_TILE])
+                for section in pl.unroll(Q_NORM_TILE // Q_PROJ_TILE):
+                    gamma_offset = section * Q_PROJ_TILE
+                    gain = pl.reg.convert(pl.reg.load(gamma, gamma_offset, lanes=Q_PROJ_TILE), dtype=pl.FP32)
+                    offset = row * Q_NORM_TILE + gamma_offset
+                    value = pl.reg.convert(pl.reg.load(source, offset, lanes=Q_PROJ_TILE), dtype=pl.FP32)
+                    scaled = pl.reg.mul(pl.reg.mul(value, inverse, mask), gain, mask)
+                    rounded = pl.reg.convert(scaled, dtype=pl.BF16, rounding="R", saturate=False)
+                    _ = pl.reg.store(normalized, offset, rounded, mask)
+        tile = pl.reshape(normalized, [T_PAD, Q_NORM_TILE])
+        valid_latent = pl.tile.slice(tile, [T_PAD, Q_NORM_TILE], [0, 0], valid_shape=[active, Q_NORM_TILE])
         pl.store(valid_latent, [0, col], latent)
         data, scale = pl.quant_mx(tile, group_axis=1, quant_scale_alg="ocp")
         pl.store(data, [0, col], payload)
-        pl.store(pl.reshape(scale, [1, Q_PROJ_TILE // 2]), [0, col // 2], scales)
+        pl.store(pl.reshape(scale, [1, Q_NORM_TILE // 2]), [0, col // 2], scales)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -141,8 +146,51 @@ def attention_norm_quant(
     return payload, scales, inv_rms
 
 
+@pl.jit.inline
+def _project_q_a_tile(
+    payload: pl.Tensor, scales: pl.Tensor, wq_a_nz: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_a_scale: pl.Tensor,
+    projected: pl.Tensor, q_sq_partials: pl.Tensor, block: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX],
+):
+    col = block * Q_PROJ_TILE
+    acc = mx_projection_tile(
+        payload, scales, wq_a_nz, wq_a_scale,
+        0, 0, col, D, 512, Q_PROJ_TILE, banks=1, batched_nz=False, scale_slot=0,
+    )
+    acc_vec = pl.tile.move(
+        acc, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box,
+    )
+    projected_bf16 = pl.cast(acc_vec, pl.BF16, mode="rint")
+    pl.store(projected_bf16, [0, col], projected)
+    rounded_rows = pl.reshape(projected_bf16, [T_PAD * Q_PROJ_TILE])
+    row_squares = pl.tile.full([T_PAD], dtype=pl.FP32, value=0.0)
+    row_squares = pl.tile.move(row_squares, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        mask = pl.reg.full_mask(lanes=Q_PROJ_TILE)
+        for row in pl.hardware_loop(active):
+            values = pl.reg.load(rounded_rows, row * Q_PROJ_TILE, lanes=Q_PROJ_TILE)
+            values = pl.reg.convert(values, dtype=pl.FP32)
+            squares = pl.reg.mul(values, values, mask)
+            partial = pl.reg.reduce_sum(squares, mask, reassoc=True)
+            _ = pl.reg.store(row_squares, row, partial)
+    pl.store(pl.reshape(row_squares, [1, T_PAD]), [block, 0], q_sq_partials)
+
+
+@pl.jit.inline
+def _project_kv_tile(
+    payload: pl.Tensor, scales: pl.Tensor, weight_nz: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], weight_scale: pl.Tensor,
+    output: pl.Tensor, col: pl.Scalar[pl.INDEX], active: pl.Scalar[pl.INDEX], n_tile: pl.constexpr,
+):
+    acc = mx_projection_tile(
+        payload, scales, weight_nz, weight_scale, 0, 0, col, D, KV_PROJ_K_TILE, n_tile,
+        banks=1, batched_nz=False, scale_slot=0,
+    )
+    rounded = pl.cast(acc, pl.BF16, mode="rint")
+    value = pl.set_validshape(rounded, active, n_tile)
+    pl.store(value, [0, col], output)
+
+
 @pl.jit.inline(auto_scope=False)
-def q_proj_rope(
+def qkv_proj_rope(
     payload: pl.Tensor,
     scales: pl.Tensor,
     wq_a: pl.Tensor,
@@ -150,58 +198,64 @@ def q_proj_rope(
     q_norm_weight: pl.Tensor,
     wq_b: pl.Tensor,
     wq_b_scale: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
     rope_cos: pl.Tensor,
     rope_sin: pl.Tensor,
     query_latent: pl.Tensor,
     query: pl.Tensor,
+    kv_projection: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
+    kv_norm: pl.Tensor, slots: pl.Tensor, cache: pl.Tensor, reuse: pl.constexpr,
 ):
-    """Project and rotate the local query heads; retain normalized latents for indexing."""
+    """On reuse layers, share the Q-B mixed launch with window publication."""
     projected = pl.create_tensor([T_PAD, Q_LORA], dtype=pl.BF16)
     q_sq_partials = pl.create_tensor([Q_LORA // Q_PROJ_TILE, T_PAD], dtype=pl.FP32)
     active = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), T_PAD))
     wq_a_nz: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN, pl.NZ] = wq_a[:, :]
-    for block in pl.spmd(Q_LORA // Q_PROJ_TILE, name_hint="proj_q_a", allow_early_resolve=True):
-        col = block * Q_PROJ_TILE
-        acc = mx_projection_tile(
-            payload, scales, wq_a_nz, wq_a_scale,
-            0, 0, col, D, 256, Q_PROJ_TILE, banks=1, batched_nz=False, scale_slot=0,
-        )
-        acc_vec = pl.tile.move(
-            acc, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box,
-        )
-        projected_bf16 = pl.cast(acc_vec, pl.BF16, mode="rint")
-        pl.store(projected_bf16, [0, col], projected)
-        rounded_rows = pl.reshape(projected_bf16, [T_PAD * Q_PROJ_TILE])
-        row_squares = pl.tile.full([T_PAD], dtype=pl.FP32, value=0.0)
-        row_squares = pl.tile.move(row_squares, target_memory=pl.Mem.Vec)
-        with pl.reg_scope():
-            mask = pl.reg.full_mask(lanes=Q_PROJ_TILE)
-            for row in pl.hardware_loop(active):
-                values = pl.reg.load(rounded_rows, row * Q_PROJ_TILE, lanes=Q_PROJ_TILE)
-                values = pl.reg.convert(values, dtype=pl.FP32)
-                squares = pl.reg.mul(values, values, mask)
-                partial = pl.reg.reduce_sum(squares, mask, reassoc=True)
-                _ = pl.reg.store(row_squares, row, partial)
-        pl.store(pl.reshape(row_squares, [1, T_PAD]), [block, 0], q_sq_partials)
+    if reuse:
+        wkv_nz: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wkv[:, :]
+        panels = (Q_LORA + HEAD_DIM) // Q_PROJ_TILE
+        workers = pl.min(panels, pl.system.available_cluster_count())
+        for worker in pl.spmd(workers, name_hint="mega_qkv", sync_start=True, allow_early_resolve=True):
+            for panel in pl.range(worker, panels, pl.tile.get_block_num()):
+                if panel < Q_LORA // Q_PROJ_TILE:
+                    _project_q_a_tile(payload, scales, wq_a_nz, wq_a_scale, projected, q_sq_partials, panel, active)
+                else:
+                    col = panel % (HEAD_DIM // Q_PROJ_TILE) * Q_PROJ_TILE
+                    _project_kv_tile(payload, scales, wkv_nz, wkv_scale, kv_projection, col, active, Q_PROJ_TILE)
+    else:
+        for block in pl.spmd(Q_LORA // Q_PROJ_TILE, name_hint="proj_q_a", allow_early_resolve=True):
+            _project_q_a_tile(payload, scales, wq_a_nz, wq_a_scale, projected, q_sq_partials, block, active)
 
     qb_payload = pl.create_tensor([T_PAD, Q_LORA], dtype=pl.FP8E4M3FN)
     qb_scales = pl.create_tensor([1, T_PAD * (Q_LORA // 32)], dtype=pl.FP8E8M0)
     q_norm_quant_from_partials(projected, q_sq_partials, q_norm_weight, query_latent, qb_payload, qb_scales, active)
     wq_b_nz: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wq_b[:, :]
-    for worker in pl.spmd(32, name_hint="proj_q_b", allow_early_resolve=True):
-        for base in pl.range(0, LOCAL_H * HEAD_DIM // ROPE_DIM, 32):
-            col = (base + worker) * ROPE_DIM
-            acc = mx_projection_tile(qb_payload, qb_scales, wq_b_nz, wq_b_scale, 0, 0, col,
-                                     Q_LORA, 256, ROPE_DIM, banks=1, batched_nz=False, scale_slot=0)
-            valid = pl.cast(num_tokens, pl.INDEX)
-            if col % HEAD_DIM == HEAD_DIM - ROPE_DIM:
-                cosine = pl.load(rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
-                sine = pl.load(rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
-                _store_q_b_rope_tail(acc, cosine, sine, query, 0, col, valid, T_PAD)
-            else:
-                rounded = pl.cast(acc, pl.BF16, mode="rint")
-                pl.store(pl.set_validshape(rounded, valid, ROPE_DIM), [0, col], query)
+    if reuse:
+        cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
+        flat_cache = pl.reshape(cache, [cache_rows, 544])
+        with pl.spmd(pl.min(32, pl.system.available_cluster_count()), name_hint="query_publish", allow_early_resolve=True):
+            _cache_result, _query_result = _qb_window(
+                qb_payload, qb_scales, wq_b_nz, wq_b_scale, rope_cos, rope_sin,
+                kv_projection, kv_norm, slots, num_tokens, flat_cache, query,
+            )
+    else:
+        for worker in pl.spmd(pl.min(32, pl.system.available_cluster_count()), name_hint="proj_q_b", allow_early_resolve=True):
+            for block in pl.range(worker, LOCAL_H * HEAD_DIM // ROPE_DIM, pl.tile.get_block_num()):
+                col = block * ROPE_DIM
+                acc = mx_projection_tile(qb_payload, qb_scales, wq_b_nz, wq_b_scale, 0, 0, col,
+                                         Q_LORA, 320, ROPE_DIM, banks=1, batched_nz=False, scale_slot=0)
+                valid = pl.cast(num_tokens, pl.INDEX)
+                if col % HEAD_DIM == HEAD_DIM - ROPE_DIM:
+                    cosine = pl.load(rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
+                    sine = pl.load(rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
+                    _store_q_b_rope_tail(acc, cosine, sine, query, 0, col, valid, T_PAD)
+                else:
+                    rounded = pl.cast(acc, pl.BF16, mode="rint")
+                    pl.store(pl.set_validshape(rounded, valid, ROPE_DIM), [0, col], query)
+        kv_proj(payload, scales, wkv, wkv_scale, kv_projection, num_tokens)
+        window_publish(kv_projection, kv_norm, rope_cos, rope_sin, slots, cache, num_tokens)
     return qb_payload, qb_scales
 
 
@@ -243,7 +297,7 @@ def _window_postprocess(
             partial_mask = pl.reg.active_mask(4, lanes=64)
             total = pl.reg.reduce_sum(partials, partial_mask, reassoc=True)
             total = pl.reg.broadcast(total, lanes=64, dtype=pl.FP32)
-            variance = pl.reg.adds(pl.reg.muls(total, 1.0 / WINDOW_HEAD_DIM, full), 1.0e-6, full)
+            variance = pl.reg.adds(pl.reg.muls(total, 1.0 / WINDOW_HEAD_DIM, full), EPS, full)
             _variance_written = pl.reg.store(inverse_tiles, row * 64, variance, full)
 
     with pl.reg_scope():
@@ -385,23 +439,12 @@ def _flush_window(
     payload_rows = pl.reshape(payload, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM])
     factor_bytes = pl.reinterpret_view(factors, pl.UINT8)
     factor_rows = pl.reshape(factor_bytes, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM // 16])
-    for (row,) in pl.while_(init_values=(pl.cast(0, pl.INDEX),)):
-        pl.cond(row < rows)
+    for row in pl.range(rows):
         slot = pl.tile.read(targets, [row])
-        count = 1
-        scanning = True
-        while row + count < rows and scanning:
-            next_slot = pl.tile.read(targets, [row + count])
-            if next_slot == slot + count:
-                count = count + 1
-            else:
-                scanning = False
-        value = pl.tile.slice(payload_rows, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM], [row, 0], valid_shape=[count, WINDOW_HEAD_DIM])
-        factor = pl.tile.slice(factor_rows, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM // 16], [row, 0], valid_shape=[count, WINDOW_HEAD_DIM // 16])
+        value = pl.tile.slice(payload_rows, [1, WINDOW_HEAD_DIM], [row, 0])
+        factor = pl.tile.slice(factor_rows, [1, WINDOW_HEAD_DIM // 16], [row, 0])
         _payload = pl.store(value, [slot, 0], cache)
         _scales = pl.store(factor, [slot, WINDOW_HEAD_DIM], cache)
-        next_row = row + count
-        final_row = pl.yield_(next_row)
     return cache
 
 
@@ -415,8 +458,8 @@ def _window_slot_owner(slot: pl.Scalar[pl.INT64], workers: pl.Scalar[pl.UINT64])
     return (page + stripe * workers // stripes_per_page) % workers
 
 
-@pl.jit.incore
-def norm_rope_publish(
+@pl.jit.inline(auto_scope=False)
+def _publish_lane(
     source: pl.Tensor,
     weight: pl.Tensor,
     cosine: pl.Tensor,
@@ -434,47 +477,39 @@ def norm_rope_publish(
     sinv = pl.tile.create([WINDOW_ROW_TILE, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     targets = pl.tile.create([WINDOW_ROW_TILE], dtype=pl.INT64, target_memory=pl.Mem.Vec)
     pending = 0
-    for base in pl.range(0, num_tokens, WINDOW_SLOT_TILE):
-        count = pl.min(WINDOW_SLOT_TILE, num_tokens - base)
-        slot_tile = pl.load(slots, [base], [WINDOW_SLOT_TILE], valid_shape=[count], target_memory=pl.Mem.Vec)
-        lane = 0
-        while lane < count:
-            slot = pl.tile.read(slot_tile, [lane])
-            accepted = False
-            if slot >= 0:
-                accepted = _window_slot_owner(slot, workers) == worker
-            if accepted:
-                run = 0
-                scanning = True
-                while lane + run < count and pending + run < WINDOW_ROW_TILE and scanning:
-                    target = pl.tile.read(slot_tile, [lane + run])
-                    owned = False
-                    if target >= 0:
-                        owned = _window_slot_owner(target, workers) == worker
-                    if owned:
-                        _target = pl.tile.write(targets, [pending + run], target)
-                        run = run + 1
-                    else:
-                        scanning = False
-                token = base + lane
+    # One slot owner writes the entire cache stripe, including page boundaries.
+    for token in pl.range(num_tokens):
+        slot = pl.read(slots, [token])
+        if slot >= 0:
+            if _window_slot_owner(slot, workers) == worker:
+                _target = pl.tile.write(targets, [pending], slot)
                 inputs = pl.tile.gather_row(
-                    inputs, source, [pending, 0], [token, 0], [WINDOW_ROW_TILE, WINDOW_HEAD_DIM], valid_shape=[run, WINDOW_HEAD_DIM]
+                    inputs, source, [pending, 0], [token, 0], [WINDOW_ROW_TILE, WINDOW_HEAD_DIM],
+                    valid_shape=[1, WINDOW_HEAD_DIM],
                 )
-                cosv = pl.tile.gather_row(
-                    cosv, cosine, [pending, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[run, 32]
-                )
-                sinv = pl.tile.gather_row(
-                    sinv, sine, [pending, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[run, 32]
-                )
-                lane = lane + run
-                pending = pending + run
+                cosv = pl.tile.gather_row(cosv, cosine, [pending, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[1, 32])
+                sinv = pl.tile.gather_row(sinv, sine, [pending, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[1, 32])
+                pending = pending + 1
                 if pending == WINDOW_ROW_TILE:
                     cache = _flush_window(inputs, gamma, cosv, sinv, targets, WINDOW_ROW_TILE, cache)
                     pending = 0
-            else:
-                lane = lane + 1
     if pending > 0:
         cache = _flush_window(inputs, gamma, cosv, sinv, targets, pending, cache)
+    return cache
+
+
+@pl.jit.incore
+def norm_rope_publish(
+    source: pl.Tensor,
+    weight: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    slots: pl.Tensor,
+    cache: pl.InOut[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+) -> pl.Tensor:
+    """Normalize, rotate, quantize, and publish rows owned by this worker."""
+    cache = _publish_lane(source, weight, cosine, sine, slots, cache, num_tokens)
     return cache
 
 
@@ -509,21 +544,35 @@ def _store_q_b_rope_tail(
     M_TILE: pl.constexpr,
 ):
     """Round the full FIFO tile to BF16 and rotate each active row on AIV0."""
+    raw = pl.tile.move(tail, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box)
+    rounded = pl.tile.cast(raw, pl.BF16, mode="rint")
+    result = _rotate_query_tail(rounded, cos_tile, sin_tile, valid_rows, M_TILE, ROPE_DIM)
+    return pl.store(result, [row, col], output)
+
+
+@pl.jit.inline(auto_scope=False)
+def _rotate_query_tail(
+    rounded: pl.Tile[[M_TILE, width], pl.BF16, pl.Mem.Vec],  # noqa: F821
+    cos_tile: pl.Tile[[M_TILE, 32], pl.FP32, pl.Mem.Vec],  # noqa: F821
+    sin_tile: pl.Tile[[M_TILE, 32], pl.FP32, pl.Mem.Vec],  # noqa: F821
+    valid_rows: pl.Scalar[pl.INDEX],
+    M_TILE: pl.constexpr, width: pl.constexpr,
+):
+    """Rotate the last 64 columns of each BF16 row, loading two rows per vector."""
     cos_tile = pl.set_validshape(cos_tile, M_TILE, 32)
     sin_tile = pl.set_validshape(sin_tile, M_TILE, 32)
     cos_values = pl.reshape(cos_tile, [M_TILE * 32])
     sin_values = pl.reshape(sin_tile, [M_TILE * 32])
-    raw = pl.tile.move(tail, target_memory=pl.Mem.Vec, blayout=pl.TileLayout.row_major, slayout=pl.TileLayout.none_box)
-    rounded = pl.cast(raw, pl.BF16, mode="rint")
-    source = pl.reshape(rounded, [M_TILE * ROPE_DIM])
+    source = pl.reshape(rounded, [M_TILE * width])
     rotated = pl.tile.create([M_TILE * ROPE_DIM], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     with pl.reg_scope():
         full = pl.reg.full_mask(lanes=64)
         for pair_rows in pl.hardware_loop(M_TILE // 2):
             c = pl.reg.load(cos_values, offset=pair_rows * 64, lanes=64)
             s = pl.reg.load(sin_values, offset=pair_rows * 64, lanes=64)
-            raw0 = pl.reg.load(source, offset=pair_rows * 128, lanes=64)
-            raw1 = pl.reg.load(source, offset=pair_rows * 128 + 64, lanes=64)
+            base = pair_rows * (2 * width) + (width - ROPE_DIM)
+            raw0 = pl.reg.load(source, offset=base, lanes=64)
+            raw1 = pl.reg.load(source, offset=base + width, lanes=64)
             x0 = pl.reg.convert(raw0, dtype=pl.FP32)
             x1 = pl.reg.convert(raw1, dtype=pl.FP32)
             even, odd = pl.reg.dintlv(x0, x1, full)
@@ -540,18 +589,79 @@ def _store_q_b_rope_tail(
             _high = pl.reg.store(rotated, offset=pair_rows * 128 + 64, value=bf1)
     result = pl.reshape(rotated, [M_TILE, ROPE_DIM])
     result = pl.set_validshape(result, valid_rows, ROPE_DIM)
-    return pl.store(result, [row, col], output)
+    return result
+
+
+@pl.jit.incore(level=pl.Level.AIC)
+def _qb_cube(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor, rope_sin: pl.Tensor, kv_projection: pl.Tensor, kv_norm: pl.Tensor, slots: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32], cache: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    pl.func_attr({"split_aiv": True})
+    peer = pl.system.import_peer_buffer(name="query_tile", peer_func="_qb_vector")
+    pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=8192, slot_num=2, id=0)
+    worker = pl.tile.get_block_idx()
+    for block in pl.range(worker, LOCAL_H * HEAD_DIM // 128, pl.tile.get_block_num()):
+        col = block * 128
+        acc = mx_projection_tile(qb_payload, qb_scales, wq_b, wq_b_scale, 0, 0, col,
+                                 Q_LORA, 320, 128, banks=1, batched_nz=False, scale_slot=0)
+        pl.system.tpush_to_aiv(acc, split=0, id=0)
+    return cache, query
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _qb_vector(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor, rope_sin: pl.Tensor, kv_projection: pl.Tensor, kv_norm: pl.Tensor, slots: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32], cache: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    ring = pl.system.reserve_buffer(name="query_tile", size=16384)
+    pl.system.aiv_initialize_pipe(ring, dir_mask=1, slot_size=8192, slot_num=2, id=0)
+    worker = pl.tile.get_block_idx()
+    lane = pl.tile.get_subblock_idx()
+    if lane == 0:
+        for block in pl.range(worker, LOCAL_H * HEAD_DIM // 128, pl.tile.get_block_num()):
+            col = block * 128
+            valid = pl.cast(num_tokens, pl.INDEX)
+            acc = pl.system.tpop_from_aic(shape=[T_PAD, 128], dtype=pl.FP32, split=0, id=0)
+            rounded_query = pl.tile.cast(acc, pl.BF16, mode="rint")
+            pl.system.tfree_to_aic(acc, id=0)
+            if col % HEAD_DIM == HEAD_DIM - 128:
+                first = pl.tile.slice(rounded_query, [T_PAD, ROPE_DIM], [0, 0], valid_shape=[valid, ROPE_DIM])
+                query = pl.store(first, [0, col], query)
+                cosine = pl.load(rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2], target_memory=pl.Mem.Vec)
+                sine = pl.load(rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2], target_memory=pl.Mem.Vec)
+                result = _rotate_query_tail(rounded_query, cosine, sine, valid, T_PAD, 128)
+                query = pl.store(result, [0, col + ROPE_DIM], query)
+            else:
+                query = pl.store(pl.set_validshape(rounded_query, valid, 128), [0, col], query)
+    else:
+        cache = _publish_lane(kv_projection, kv_norm, rope_cos, rope_sin, slots, cache, num_tokens)
+    return cache, query
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _qb_window(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor, rope_sin: pl.Tensor, kv_projection: pl.Tensor, kv_norm: pl.Tensor, slots: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32], cache: pl.InOut[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    cache, query = _qb_cube(qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin, kv_projection, kv_norm, slots, num_tokens, cache, query)
+    cache, query = _qb_vector(qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin, kv_projection, kv_norm, slots, num_tokens, cache, query)
+    return cache, query
 
 
 @pl.jit.inline(auto_scope=False)
 def kv_proj(payload: pl.Tensor, scales: pl.Tensor, weight: pl.Tensor, weight_scale: pl.Tensor,
             output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
     weight_nz: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
-    for block in pl.spmd(HEAD_DIM // 64, name_hint="proj_kv", allow_early_resolve=True):
-        acc = mx_projection_tile(payload, scales, weight_nz, weight_scale, 0, 0, block * 64, D, 256, 64, banks=1, batched_nz=False, scale_slot=0)
-        rounded = pl.cast(acc, pl.BF16, mode="rint")
-        value = pl.set_validshape(rounded, pl.cast(num_tokens, pl.INDEX), 64)
-        pl.store(value, [0, block * 64], output)
+    for block in pl.spmd(HEAD_DIM // KV_PROJ_N_TILE, name_hint="proj_kv", allow_early_resolve=True):
+        col = block * KV_PROJ_N_TILE
+        _project_kv_tile(
+            payload, scales, weight_nz, weight_scale, output, col, pl.cast(num_tokens, pl.INDEX), KV_PROJ_N_TILE,
+        )
     return output
 
 
@@ -574,16 +684,32 @@ def golden_rope_interleave(
 
 
 @pl.jit
-def window_publish_test(
-    source: pl.Tensor[[T_PAD, HEAD_DIM], pl.BF16],
+def projection_window_test(
+    hidden: pl.Tensor[[T_PAD, D], pl.BF16],
+    wa: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
+    sa: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0],
+    norm: pl.Tensor[[Q_LORA], pl.BF16],
+    wb: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
+    sb: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0],
+    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
+    skv: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0],
     gamma: pl.Tensor[[HEAD_DIM], pl.BF16],
     cos: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
     sin: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
     slots: pl.Tensor[[T_PAD], pl.INT64],
     cache: pl.InOut[pl.Tensor[[1, WINDOW_PAGE_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    latent: pl.Out[pl.Tensor[[T_PAD, Q_LORA], pl.BF16]],
+    packed_scales: pl.Out[pl.Tensor[[1, T_PAD * (Q_LORA // 32)], pl.FP8E8M0]],
+    query: pl.Out[pl.Tensor[[T_PAD, LOCAL_H * HEAD_DIM], pl.BF16]],
+    kv: pl.Out[pl.Tensor[[T_PAD, HEAD_DIM], pl.BF16]],
 ):
-    window_publish(source, gamma, cos, sin, slots, cache, T_PAD)
-    return cache
+    payload, scales = qkv_quant(hidden, T_PAD)
+    _, codes = qkv_proj_rope(
+        payload, scales, wa, sa, norm, wb, sb, wkv, skv, cos, sin, latent, query, kv, T_PAD, gamma, slots, cache, reuse=True,
+    )
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_query_scales"):
+        packed_scales[:, :] = codes[:, :]
+    return cache, latent, packed_scales, query, kv
 
 
 def golden_window_publish(tensors):
@@ -601,12 +727,31 @@ def golden_window_publish(tensors):
             factors[0, slot, 0] = scales[row]
 
 
+def golden_projection_window(tensors):
+    from .gemm import golden_mxfp8_linear_grouped_sum
+    from .quant import golden_mx_a_codes, unpack_fp8_nz
+
+    def project(x, name):
+        weight = unpack_fp8_nz(tensors["w" + name])
+        return golden_mxfp8_linear_grouped_sum(x, weight, tensors["s" + name], output_dtype=torch.bfloat16)
+
+    projected = project(tensors["hidden"], "a")
+    latent = torch.nn.functional.rms_norm(projected.float(), (Q_LORA,), tensors["norm"].float(), EPS).bfloat16()
+    tensors["latent"][:] = latent
+    tensors["packed_scales"].view(torch.uint8)[:] = golden_mx_a_codes(latent)
+    query = project(latent, "b").unflatten(-1, (LOCAL_H, HEAD_DIM))
+    query[..., -ROPE_DIM:] = golden_rope_interleave(query[..., -ROPE_DIM:], tensors["cos"], tensors["sin"])
+    tensors["query"][:] = query.flatten(1)
+    tensors["kv"][:] = project(tensors["hidden"], "kv")
+    golden_window_publish({**tensors, "source": tensors["kv"]})
+
+
 if __name__ == "__main__":
     import argparse
 
     from golden import run
 
-    from .validation import exact_fp8_bytes, operator_specs
+    from .validation import exact_fp8_bytes, operator_specs, small_fp8, small_scale
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
@@ -617,12 +762,17 @@ if __name__ == "__main__":
     # Rotate the last 32 pairs by a quarter turn and publish across a worker boundary.
     slots = torch.full((T_PAD,), -1, dtype=torch.int64)
     slots[:3] = torch.tensor([15, 16, 17])
-    source = torch.arange(T_PAD * HEAD_DIM).reshape(T_PAD, HEAD_DIM).remainder(7).sub(3)
     gamma = torch.arange(HEAD_DIM).div(32, rounding_mode="floor").remainder(4).exp2()
-    specs = operator_specs(window_publish_test, dict(source=source, gamma=gamma, cos=0, sin=1, slots=slots, cache=165))
-    result = run(fn=window_publish_test, specs=specs, golden_fn=golden_window_publish,
+    torch.manual_seed(71)
+    inputs = dict(gamma=gamma, cos=0, sin=1, slots=slots, cache=165,
+                  hidden=torch.randn, norm=torch.linspace(0.5, 1.5, Q_LORA))
+    for name, k, n in (("a", D, Q_LORA), ("b", Q_LORA, LOCAL_H * HEAD_DIM), ("kv", D, HEAD_DIM)):
+        inputs["w" + name] = small_fp8((k, n))
+        inputs["s" + name] = small_scale((k // 32, n))
+    specs = operator_specs(projection_window_test, inputs)
+    result = run(fn=projection_window_test, specs=specs, golden_fn=golden_projection_window, rtol=0.008, atol=0,
                  config=dict(backend_type="a5", execution_mode=False, device_id=args.device),
                  compile_only=args.compile_only, runtime_dir=args.runtime_dir,
-                 a5_default_runtime="host_build_graph", compare_fn={"cache": exact_fp8_bytes})
+                 a5_default_runtime="host_build_graph", compare_fn={"cache": exact_fp8_bytes, "packed_scales": exact_fp8_bytes})
     if not result.passed:
         raise SystemExit(result.error or 1)

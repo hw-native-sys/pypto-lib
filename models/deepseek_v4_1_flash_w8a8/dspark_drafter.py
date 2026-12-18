@@ -36,6 +36,10 @@ N_LAYERS = S.layers
 N_EXPERTS = S.experts
 N_LOCAL_EXPERTS = S.local_experts
 TOPK = S.top_k
+# Keep the local gate tensors at the target model's static route width.  The
+# drafter still dispatches only ``TOPK`` valid choices; the extra columns let
+# PyPTO share the gate specialization with the target's six-choice route.
+GATE_TOPK = 8
 VOCAB = M.vocab_size
 VOCAB_PER_TP = VOCAB // TP_SIZE
 CAPACITY = 16
@@ -119,8 +123,6 @@ def draft_sublayer(
 
 @pl.jit(auto_scope=False)
 def l2_drafter(
-    x_hc: pl.InOut[pl.Tensor[[CAPACITY, HC_MULT, D], pl.FP32]],
-    pre_mix: pl.InOut[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
     hc_attn_fn: pl.Tensor[[N_LAYERS * MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[N_LAYERS * 3], pl.FP32],
     hc_attn_base: pl.Tensor[[N_LAYERS * MIX_HC], pl.FP32],
@@ -171,17 +173,19 @@ def l2_drafter(
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     ffn_window: pld.DistributedTensor[[DECODE_CAPACITY, D], pl.BF16],
     ffn_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    draft_cache: pl.InOut[pl.Tensor[[N_LAYERS, CACHE_ROWS, HEAD_DIM], pl.BF16]],
     final_norm_weight: pl.Tensor[[D], pl.BF16],
     lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
     logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
-    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
-    sampled_ids: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
-    draft_hidden: pl.Out[pl.Tensor[[CAPACITY, D], pl.BF16]],
     hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
     hidden_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
     logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    x_hc: pl.InOut[pl.Tensor[[CAPACITY, HC_MULT, D], pl.FP32]],
+    pre_mix: pl.InOut[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
+    draft_cache: pl.InOut[pl.Tensor[[N_LAYERS, CACHE_ROWS, HEAD_DIM], pl.BF16]],
+    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    draft_hidden: pl.Out[pl.Tensor[[CAPACITY, D], pl.BF16]],
 ):
     tokens = CAPACITY
     attention_count = pl.read(attention_num_tokens, [rank])
@@ -192,8 +196,8 @@ def l2_drafter(
         active_source = pl.cast(pl.read(moe_num_tokens, [source]) > 0, pl.INDEX)
         source_mask = source_mask * 2 + active_source
     local_gate_inputs = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
-    local_gate_indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    local_gate_weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
+    local_gate_indices = pl.create_tensor([MOE_TOKENS, GATE_TOPK], dtype=pl.INT32)
+    local_gate_weights = pl.create_tensor([MOE_TOKENS, GATE_TOPK], dtype=pl.FP32)
     attention_hidden = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
     attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
     attention_output = pl.create_tensor([tokens, D], dtype=pl.BF16)
@@ -277,13 +281,11 @@ def l2_drafter(
     lm_head_with_sampling(normalized, lm_head_weight, logit_row_indices, logits, sampled_ids,
                           hidden_window, hidden_done, logits_window, logits_done,
                           rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, 1, 1)
-    return logits, sampled_ids, draft_hidden
+    return None
 
 
 @pl.jit.host
 def l3_drafter(
-    x_hc: pl.InOut[pl.Tensor[[EP_SIZE, CAPACITY, HC_MULT, D], pl.FP32]],
-    pre_mix: pl.InOut[pl.Tensor[[EP_SIZE, CAPACITY, HC_MULT], pl.FP32]],
     hc_attn_fn: pl.Tensor[[EP_SIZE, N_LAYERS * MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 3], pl.FP32],
     hc_attn_base: pl.Tensor[[EP_SIZE, N_LAYERS * MIX_HC], pl.FP32],
@@ -322,10 +324,12 @@ def l3_drafter(
     shared_w1_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 1, MOE_INTER], pl.FP32],
     shared_w2_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 1, D], pl.FP32],
     shared_w3_scale: pl.Tensor[[EP_SIZE, N_LAYERS * 1, MOE_INTER], pl.FP32],
-    draft_cache: pl.InOut[pl.Tensor[[EP_SIZE, N_LAYERS, CACHE_ROWS, HEAD_DIM], pl.BF16]],
     final_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
     lm_head_weight: pl.Tensor[[EP_SIZE, VOCAB_PER_TP, D], pl.BF16],
     logit_row_indices: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT32],
+    x_hc: pl.InOut[pl.Tensor[[EP_SIZE, CAPACITY, HC_MULT, D], pl.FP32]],
+    pre_mix: pl.InOut[pl.Tensor[[EP_SIZE, CAPACITY, HC_MULT], pl.FP32]],
+    draft_cache: pl.InOut[pl.Tensor[[EP_SIZE, N_LAYERS, CACHE_ROWS, HEAD_DIM], pl.BF16]],
     logits: pl.Out[pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
     draft_hidden: pl.Out[pl.Tensor[[EP_SIZE, CAPACITY, D], pl.BF16]],
@@ -364,8 +368,6 @@ def l3_drafter(
         logits_done = pld.window(logits_done_buffer, [TP_SIZE, 1], dtype=pl.INT32)
         if execute_layers != 0:
             l2_drafter(
-                x_hc[rank],
-                pre_mix[rank],
                 hc_attn_fn[rank],
                 hc_attn_scale[rank],
                 hc_attn_base[rank],
@@ -416,20 +418,22 @@ def l3_drafter(
                 output_arrived,
                 ffn_window,
                 ffn_arrived,
-                draft_cache[rank],
                 final_norm_weight[rank],
                 lm_head_weight[rank],
                 logit_row_indices[rank],
-                logits[rank],
-                sampled_ids[rank],
-                draft_hidden[rank],
                 hidden_window,
                 hidden_done,
                 logits_window,
                 logits_done,
+                x_hc[rank],
+                pre_mix[rank],
+                draft_cache[rank],
+                logits[rank],
+                sampled_ids[rank],
+                draft_hidden[rank],
                 device=rank,
             )
-    return logits, sampled_ids, draft_hidden
+    return None
 
 
 def validate_drafter(devices, *, sim=False):

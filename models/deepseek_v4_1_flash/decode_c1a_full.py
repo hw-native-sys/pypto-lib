@@ -25,7 +25,7 @@ from decode_indexer import (
 )
 from lightning_indexer import pack_projected_index_query
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from o_proj import o_proj
 from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
@@ -103,7 +103,8 @@ def decode_c1a_full(
     projected_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH], dtype=pl.BF16)
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, projected_query,
+        window_slots, window_cache, tokens, projected_query, None, 0,
+        query_width=LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH,
     )
     pack_projected_index_query(
         projected_query, rope_cos, rope_sin, index_query, index_query_scale, num_tokens,
@@ -140,7 +141,7 @@ def decode_c1a_full(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
     )
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output
@@ -266,10 +267,10 @@ def l3_decode_c1a_full(
     compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
     index_cache_scale: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
+    output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     topk_indices: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
     pool_block_ids: pl.Out[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
     pool_block_counts: pl.Out[pl.Tensor[[T_DYN], pl.INT32]],
-    output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
     next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
     next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
@@ -307,8 +308,9 @@ def golden_c1a(tensors, mode="full", *, qa_scale_alg=0, input_scale_alg=0):
     from compressor import golden_c1a_compressor
     from qkv_proj_rope import golden_qkv_proj_rope, golden_rope_tail
     from o_proj import golden_o_proj
+    from lightning_indexer import golden_index_key
     from decode_indexer import (
-        golden_index_key, golden_c1a_index_scores,
+        golden_c1a_index_scores,
         golden_pool_index_scores, golden_c1a_index_topk,
     )
     from flashmla import golden_gather_sparse_attention

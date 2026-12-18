@@ -26,7 +26,7 @@ from .config import (
 )
 from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear, hc_sinkhorn
 from .o_proj_tp import o_proj_hc_post
-from .qkv_proj_rope import attention_norm_quant, kv_proj, q_proj_rope, window_publish
+from .qkv_proj_rope import attention_norm_quant, kv_proj, qkv_proj_rope, window_publish
 
 # model config
 HC_MULT = FLASH.hc_mult
@@ -108,14 +108,17 @@ def _dspark_slot_panels(ids: pl.Tensor, token: pl.Scalar[pl.INDEX], width: pl.co
     summary = pl.tile.create([1, 16], dtype=pl.INT32, target_memory=pl.Mem.Vec)
     summary_flat = pl.reshape(summary, [16])
     with pl.reg_scope():
+        # Repeat the same panel in both halves so reductions never cross a panel boundary.
+        panel_mask = pl.reg.full_mask(lanes=64)
+        lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        indices = pl.reg.bitwise_and(lanes, pl.reg.broadcast(31, lanes=64, dtype=pl.UINT32), panel_mask)
+        offsets = pl.reg.interpret_cast(indices, dtype=pl.INT32)
         for panel in pl.hardware_loop(width // 32):
-            panel_mask = pl.reg.full_mask(lanes=32)
-            physical = pl.reg.load(all_slots, panel * 32, lanes=32)
+            physical = pl.reg.gather(all_slots, indices, panel_mask, base_offset=panel * 32)
             highest = pl.reg.reduce_max(physical, panel_mask)
             written_highest = pl.reg.store(summary_flat, panel * 2, highest)
             first_slot = pl.reg.load(all_slots, panel * 32, lanes=1)
-            origin = pl.reg.broadcast(first_slot, lanes=32, dtype=pl.INT32)
-            offsets = pl.reg.index_gen(0, lanes=32, dtype=pl.INT32)
+            origin = pl.reg.broadcast(first_slot, lanes=64, dtype=pl.INT32)
             sequence = pl.reg.add(origin, offsets, panel_mask)
             unequal = pl.reg.bitwise_xor(physical, sequence, panel_mask)
             unsigned = pl.reg.interpret_cast(unequal, dtype=pl.UINT32)
@@ -482,24 +485,14 @@ def dspark_attn(
     )
     qr = pl.create_tensor([MOE_TOKENS, Q_LORA], dtype=pl.BF16)
     q = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    q_proj_rope(
+    kv_projection = pl.create_tensor([MOE_TOKENS, HEAD_DIM], dtype=pl.BF16)
+    qkv_proj_rope(
         proj_payload, proj_scales,
         wq_a, wq_a_scale, q_norm_weight,
-        wq_b, wq_b_scale,
+        wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin,
         qr, q,
-        num_tokens,
-    )
-    kv_projection = pl.create_tensor([MOE_TOKENS, HEAD_DIM], dtype=pl.BF16)
-    kv_proj(
-        proj_payload, proj_scales,
-        wkv, wkv_scale,
-        kv_projection, num_tokens,
-    )
-    window_publish(
-        kv_projection, kv_norm_weight, rope_cos, rope_sin,
-        window_slots, window_cache,
-        num_tokens,
+        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
     )
     attention_output = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     dspark_attention(q, window_cache, window_indices, attn_sink, attention_output, num_tokens)

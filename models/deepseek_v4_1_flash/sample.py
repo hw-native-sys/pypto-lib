@@ -46,16 +46,13 @@ SAMPLING_EPS = 1e-5
 
 # Compact MTP pool; slot 0 is reserved for bonus and padding rows.
 COMPACT_TOPK = 1024
-COMPACT_POOL_SLOTS = 65
+COMPACT_POOL_SLOTS = max(65, DECODE_BATCH + 1)
 COMPACT_POOL_ROWS = COMPACT_POOL_SLOTS * DSPARK_QUERY_WIDTH
 
 # Compact target sampling geometry.
 COMPACT_REQUEST_TILE = 8
 COMPACT_ROW_TILE = COMPACT_REQUEST_TILE * DECODE_SEQ
 COMPACT_ROWS = DECODE_BATCH * DECODE_SEQ
-COMPACT_WORKERS = 64
-COMPACT_ROW_WORKERS = min(COMPACT_WORKERS, COMPACT_ROWS)
-COMPACT_SLOTS = (COMPACT_ROWS + COMPACT_ROW_WORKERS - 1) // COMPACT_ROW_WORKERS
 COMPACT_LANES_TILE = 64
 COMPACT_SEARCH_ROUNDS = 16
 COMPACT_MIN_PROB = 2.0**-32
@@ -87,33 +84,34 @@ def prepare_read_rows(
     read_view = pl.reshape(read_rows, [1, DECODE_BATCH * DECODE_SEQ])
     verify_view = pl.reshape(is_verify, [1, DECODE_BATCH * DECODE_SEQ])
     request_view = pl.reshape(row_to_req, [1, DECODE_BATCH * DECODE_SEQ])
-    with pl.spmd((DECODE_BATCH + COMPACT_REQUEST_TILE - 1) // COMPACT_REQUEST_TILE, name_hint="compact_prepare_read_rows"):
-        worker = pl.tile.get_block_idx()
-        start_request = worker * COMPACT_REQUEST_TILE
-        base = start_request * DECODE_SEQ
-        reads = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT32, 0)
-        verify = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT8, 0)
-        requests = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT32, -1)
-        for i in pl.range(COMPACT_REQUEST_TILE):
-            req = start_request + i
-            if req < DECODE_BATCH:
-                width = pl.read(active_widths, [req])
-                for j in pl.unroll(DECODE_SEQ):
-                    row = req * DECODE_SEQ + j
-                    lane = i * DECODE_SEQ + j
-                    if j < width:
-                        pl.tile.write(requests, [0, lane], pl.cast(req, pl.INT32))
-                        if j < width - 1:
-                            slot = pl.read(proposals, [row, 1])
-                            pool_row = pl.read(proposals, [row, 2])
-                            step = pool_row - (slot + 1) * DSPARK_QUERY_WIDTH
-                            if slot >= 0 and slot < DECODE_BATCH and step >= 0 and step < DSPARK_QUERY_WIDTH:
-                                pl.tile.write(reads, [0, lane], pl.cast((slot + 1) * DSPARK_QUERY_WIDTH + step, pl.INT32))
-                                pl.tile.write(verify, [0, lane], pl.cast(1, pl.INT8))
-        count = pl.min(COMPACT_REQUEST_TILE, DECODE_BATCH - start_request)
-        pl.store(pl.set_validshape(reads, 1, count * DECODE_SEQ), [0, base], read_view)
-        pl.store(pl.set_validshape(verify, 1, count * DECODE_SEQ), [0, base], verify_view)
-        pl.store(pl.set_validshape(requests, 1, count * DECODE_SEQ), [0, base], request_view)
+    tiles = (DECODE_BATCH + COMPACT_REQUEST_TILE - 1) // COMPACT_REQUEST_TILE
+    with pl.spmd(pl.min(tiles, pl.system.available_aiv_count()), name_hint="compact_prepare_read_rows"):
+        for tile in pl.range(pl.tile.get_block_idx(), tiles, pl.tile.get_block_num()):
+            start_request = tile * COMPACT_REQUEST_TILE
+            base = start_request * DECODE_SEQ
+            reads = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT32, 0)
+            verify = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT8, 0)
+            requests = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT32, -1)
+            for i in pl.range(COMPACT_REQUEST_TILE):
+                req = start_request + i
+                if req < DECODE_BATCH:
+                    width = pl.read(active_widths, [req])
+                    for j in pl.unroll(DECODE_SEQ):
+                        row = req * DECODE_SEQ + j
+                        lane = i * DECODE_SEQ + j
+                        if j < width:
+                            pl.tile.write(requests, [0, lane], pl.cast(req, pl.INT32))
+                            if j < width - 1:
+                                slot = pl.read(proposals, [row, 1])
+                                pool_row = pl.read(proposals, [row, 2])
+                                step = pool_row - (slot + 1) * DSPARK_QUERY_WIDTH
+                                if slot >= 0 and slot < DECODE_BATCH and step >= 0 and step < DSPARK_QUERY_WIDTH:
+                                    pl.tile.write(reads, [0, lane], pl.cast((slot + 1) * DSPARK_QUERY_WIDTH + step, pl.INT32))
+                                    pl.tile.write(verify, [0, lane], pl.cast(1, pl.INT8))
+            count = pl.min(COMPACT_REQUEST_TILE, DECODE_BATCH - start_request)
+            pl.store(pl.set_validshape(reads, 1, count * DECODE_SEQ), [0, base], read_view)
+            pl.store(pl.set_validshape(verify, 1, count * DECODE_SEQ), [0, base], verify_view)
+            pl.store(pl.set_validshape(requests, 1, count * DECODE_SEQ), [0, base], request_view)
     return read_rows, is_verify, row_to_req
 
 
@@ -170,18 +168,9 @@ def fused_sampling_aiv(
     control_stride: pl.constexpr,
 ):
     block = pl.tile.get_block_idx()
-    if verify_enabled:
-        rows = COMPACT_ROWS
-        slots = COMPACT_SLOTS
-        first_row = block * COMPACT_SLOTS
-        if COMPACT_ROWS % COMPACT_ROW_WORKERS != 0:
-            slots = pl.max(pl.min(COMPACT_SLOTS, COMPACT_ROWS - first_row), 0)
-    else:
-        rows = pl.tensor.dim(logits, 0)
-        workers = pl.min(COMPACT_WORKERS, rows)
-        slots = (rows + workers - 1) // workers
-        first_row = block * slots
-        slots = pl.max(pl.min(slots, rows - first_row), 0)
+    rows = pl.tensor.dim(logits, 0)
+    workers = pl.tile.get_block_num()
+    slots = (rows + workers - 1 - block) // workers
     lse_state = pl.tile.create([3 * COMPACT_LANES_TILE], pl.FP32, pl.Mem.Vec)
     search_state = pl.tile.create([3 * COMPACT_LANES_TILE], pl.FP32, pl.Mem.Vec)
     if not verify_enabled:
@@ -191,7 +180,7 @@ def fused_sampling_aiv(
     p_cdf: pl.Tile[[COMPACT_TOPK], pl.UINT32, pl.Mem.Vec] = pl.tile.full([COMPACT_TOPK], pl.UINT32, 0)
     q_cdf: pl.Tile[[COMPACT_TOPK], pl.UINT32, pl.Mem.Vec] = pl.tile.full([COMPACT_TOPK], pl.UINT32, 0)
     for wave in pl.range(slots):
-        row = first_row + wave
+        row = block + wave * workers
         request = row // control_stride
         temperature = pl.tensor.read(temperatures, [request])
         top_p = pl.tensor.read(top_ps, [request])
@@ -399,23 +388,23 @@ def fused_sampling_aiv(
                 filter_zeros = pl.reg.broadcast(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
                 filter_lane = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
                 filter_last = pl.reg.broadcast(COMPACT_LANES_TILE - 1, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                # Ties in lane i contribute to bin 2*i. Non-ties fall outside the 128 cumulative bins.
+                filter_bins = pl.reg.add(filter_lane, filter_lane, filter_mask)
+                filter_skip = pl.reg.broadcast(255, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
                 filter_carry = filter_zeros
                 filter_sum = pl.reg.broadcast(0.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
                 for e in pl.hardware_loop(COMPACT_TOPK // COMPACT_LANES_TILE):
                     filter_off = e * COMPACT_LANES_TILE
                     filter_prob = pl.reg.load(probs, filter_off, lanes=COMPACT_LANES_TILE)
                     filter_equal = pl.reg.compares(filter_prob, lo, filter_mask, predicate='eq')
-                    filter_prefix = pl.reg.select(filter_equal, filter_ones, filter_zeros)
-                    for shift in pl.unroll(6):
-                        distance = pl.cast(1 << shift, pl.INT32)
-                        filter_indices = pl.reg.adds(filter_lane, -distance, filter_mask)
-                        filter_indices = pl.reg.bitwise_and(filter_indices, filter_last, filter_mask)
-                        filter_shuffled = pl.reg.gather_lanes(filter_prefix, filter_indices)
-                        filter_valid = pl.reg.compares(filter_lane, distance, filter_mask, predicate='ge')
-                        filter_delta = pl.reg.select(filter_valid, filter_shuffled, filter_zeros)
-                        filter_prefix = pl.reg.add(filter_prefix, filter_delta, filter_mask)
-                    filter_prefix = pl.reg.add(filter_prefix, filter_carry, filter_mask)
-                    filter_carry = pl.reg.gather_lanes(filter_prefix, filter_last)
+                    filter_ids = pl.reg.select(filter_equal, filter_bins, filter_skip)
+                    filter_bytes = pl.reg.convert(filter_ids, dtype=pl.UINT8, saturate=False)
+                    filter_prior = pl.reg.interpret_cast(filter_carry, dtype=pl.UINT16)
+                    filter_counts = pl.reg.chist(filter_prior, filter_bytes, filter_mask)
+                    # Both halves of each pair hold the inclusive tie count. Carry the last pair to all lanes.
+                    filter_pairs = pl.reg.interpret_cast(filter_counts, dtype=pl.INT32)
+                    filter_prefix = pl.reg.shift_rights(filter_pairs, 16, filter_mask)
+                    filter_carry = pl.reg.gather_lanes(filter_pairs, filter_last)
                     filter_high = pl.reg.compares(filter_prob, lo, filter_mask, predicate='gt')
                     filter_quota = pl.reg.compares(filter_prefix, quota_count, filter_mask, predicate='le')
                     filter_tie = pl.reg.mask_and(filter_equal, filter_quota)
@@ -517,7 +506,7 @@ def fused_sampling_aiv(
     pl.system.barrier(pipe=pl.PipeType.ALL)
     with pl.simt_scope(dims=(1, 1, 1)):
         for slot in pl.range(slots):
-            row = first_row + slot
+            row = block + slot * workers
             row_verify = False
             sample_draft_row = pl.cast(0, pl.INT32)
             if verify_enabled:
@@ -696,24 +685,23 @@ def lookup_aiv(
 ):
     block = pl.tile.get_block_idx()
     rows = pl.tensor.dim(indices, 0)
+    stride = pl.tile.get_block_num() * COMPACT_LOOKUP_THREADS
+    waves = (rows + stride - 1) // stride
     with pl.simt_scope(dims=(COMPACT_LOOKUP_THREADS, 1, 1)):
         thread = pl.simt.thread_idx(pl.simt.Axis.X)
-        row = block * COMPACT_LOOKUP_THREADS + thread
-        if packed_output:
-            live_row = row < rows
-        else:
-            live_row = row < COMPACT_ROWS
-        if live_row:
-            candidate = pl.simt.load(selected, (row,), l1cache="uncache")
-            token = pl.cast(-1, pl.INT32)
-            if candidate >= 0 and candidate < COMPACT_TOPK:
-                token = pl.simt.load(indices, (row, candidate), l1cache="uncache")
-            if packed_output:
-                pl.simt.store(tokens, (row, 0), token, l1cache="uncache")
-                for col in pl.unroll(SAMPLED_IDS_PAD - 1):
-                    pl.simt.store(tokens, (row, col + 1), pl.cast(0, pl.INT32), l1cache="uncache")
-            else:
-                pl.simt.store(tokens, (row,), token, l1cache="uncache")
+        for wave in pl.range(waves):
+            row = wave * stride + block * COMPACT_LOOKUP_THREADS + thread
+            if row < rows:
+                candidate = pl.simt.load(selected, (row,), l1cache="uncache")
+                token = pl.cast(-1, pl.INT32)
+                if candidate >= 0 and candidate < COMPACT_TOPK:
+                    token = pl.simt.load(indices, (row, candidate), l1cache="uncache")
+                if packed_output:
+                    pl.simt.store(tokens, (row, 0), token, l1cache="uncache")
+                    for col in pl.unroll(SAMPLED_IDS_PAD - 1):
+                        pl.simt.store(tokens, (row, col + 1), pl.cast(0, pl.INT32), l1cache="uncache")
+                else:
+                    pl.simt.store(tokens, (row,), token, l1cache="uncache")
         # Pure-SIMT AIV kernels omit ptoas_auto_sync_tail(PIPE_ALL); drain SIMT
         # GM stores before exit so downstream tasks do not read stale heap data
         # (see hw-native-sys/pypto#3815).
@@ -736,7 +724,8 @@ def sample(
     rows = pl.tensor.dim(logits, 0)
     values = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.FP32)
     indices = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.INT32)
-    with pl.spmd(rows, name_hint="sample_topk"):
+    workers = pl.min(rows, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="sample_topk"):
         values, indices = sample_topk(logits, values, indices)
     p_cdf = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.INT32)
     q_cdf = pl.create_tensor([1, COMPACT_TOPK], dtype=pl.INT32)
@@ -745,12 +734,13 @@ def sample(
     accepted = pl.create_tensor([1], dtype=pl.INT8)
     no_verify = pl.create_tensor([1], dtype=pl.INT8)
     selected_draft_lp = pl.create_tensor([1], dtype=pl.FP32)
-    with pl.spmd(pl.min(rows, COMPACT_WORKERS), name_hint="fused_sampling"):
+    with pl.spmd(workers, name_hint="fused_sampling"):
         p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
             values, temperatures, top_ps, top_ks, values, positions, positions, positions,
             seeds, positions, no_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, False, 1,
         )
-    with pl.spmd((rows + COMPACT_LOOKUP_THREADS - 1) // COMPACT_LOOKUP_THREADS, name_hint="sample_lookup"):
+    lookup_tiles = (rows + COMPACT_LOOKUP_THREADS - 1) // COMPACT_LOOKUP_THREADS
+    with pl.spmd(pl.min(lookup_tiles, workers), name_hint="sample_lookup"):
         sampled_ids = lookup_aiv(indices, selected, sampled_ids, True)
     return sampled_ids
 
@@ -785,23 +775,25 @@ def dspark_rejection_sample(
     local = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
     identity = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
     outside = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
-    with pl.spmd(COMPACT_ROWS, name_hint="sample_topk"):
+    workers = pl.min(COMPACT_ROWS, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="sample_topk"):
         topk_values, target_ids = sample_topk(logits, topk_values, target_ids)
-    with pl.spmd(COMPACT_WORKERS, name_hint="sample_remap"):
+    with pl.spmd(workers, name_hint="sample_remap"):
         aligned, local, identity, outside = sample_remap(index_pool, prob_pool, token_pool, read_rows,
                                                         target_ids, aligned, local, identity, outside)
     p_cdf = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.INT32)
     q_cdf = pl.create_tensor([COMPACT_ROWS, COMPACT_TOPK], dtype=pl.INT32)
-    with pl.spmd(COMPACT_ROW_WORKERS, name_hint="fused_sampling"):
+    with pl.spmd(workers, name_hint="fused_sampling"):
         p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
             topk_values, temperatures, top_ps, local, aligned, identity, local, outside,
             seeds, positions, is_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, True, DECODE_SEQ,
         )
-    with pl.spmd(COMPACT_WORKERS, name_hint="sample_lookup"):
+    lookup_tiles = (COMPACT_ROWS + COMPACT_LOOKUP_THREADS - 1) // COMPACT_LOOKUP_THREADS
+    with pl.spmd(pl.min(lookup_tiles, workers), name_hint="sample_lookup"):
         candidate = lookup_aiv(target_ids, selected, candidate, False)
-    with pl.spmd(pl.min(64, COMPACT_ROWS), name_hint="compact_pack_decisions"):
+    with pl.spmd(workers, name_hint="compact_pack_decisions"):
         worker = pl.tile.get_block_idx()
-        for row in pl.range(worker, COMPACT_ROWS, 64):
+        for row in pl.range(worker, COMPACT_ROWS, pl.tile.get_block_num()):
             out = pl.tile.full([1, SAMPLED_IDS_PAD], pl.INT32, 0)
             request = pl.read(row_to_req, [row])
             if request >= 0:
@@ -1033,6 +1025,9 @@ def build_rejection_specs():
     logits[torch.arange(rows), winners] = 10.0
     proposals = torch.full((rows, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
     widths = torch.arange(DECODE_BATCH, dtype=torch.int32) % (DECODE_SEQ + 1)
+    if DECODE_BATCH > 64:
+        # Reversed slot assignment puts the last three proposal rows on request zero.
+        widths[0] = DECODE_SEQ
     token_pool = torch.full((COMPACT_POOL_ROWS,), VOCAB - 1, dtype=torch.int32)
     index_pool = torch.arange(COMPACT_TOPK, dtype=torch.int32).repeat(COMPACT_POOL_ROWS, 1)
     index_pool[:, 0] = VOCAB - 1
@@ -1083,10 +1078,11 @@ if __name__ == "__main__":
 
     from golden import run
 
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--rows", type=int, default=SAMPLE_ROWS)
+    parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH, help="Requests per rank for DSpark rejection")
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--enable-chip-swimlane", nargs="?", const=1, type=int, choices=(1, 2, 3, 4), default=0)

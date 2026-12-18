@@ -28,7 +28,7 @@ import torch
 from .comm_mesh import clear_mesh_signals
 from .config import FLASH as M
 from .config import T_DYN, T_PAD, TP_SIZE
-from .quant import unpack_mx_b_scale
+from .quant import pack_mx_b_scale, unpack_mx_b_scale
 
 # Dynamic shape variables.
 ENGRAM_LOOKUPS_DYN = pl.dynamic("ENGRAM_LOOKUPS_DYN")
@@ -153,8 +153,9 @@ def engram_proj(
     a_slot: pl.constexpr,
     sa_slots: pl.constexpr,
     sa_slot: pl.constexpr,
+    k_tile: pl.constexpr,
 ):
-    """Project from K256 L1 tiles using K64 or K128 Cube slices."""
+    """Project L1 panels in pairs of inner_k Cube slices."""
     scale_groups = ENGRAM_K // 32
     row_tiles = (tokens + row_tile - 1) // row_tile
     col_tiles = KV_OUT_LOCAL // n_tile
@@ -174,18 +175,18 @@ def engram_proj(
                     sb_l1 = pl.load(packed_weight_scale, [0, n0], [scale_groups, n_tile], target_memory=pl.Mem.Mat)
                     acc = pl.create_tile([row_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
                     # Load the initial activation panels into L1.
-                    a_even = pl.load(payload, [m0, 0], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat)
+                    a_even = pl.load(payload, [m0, 0], [row_tile, k_tile], target_memory=pl.Mem.Mat)
                     a_odd = pl.load(
-                        payload, [m0, PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
+                        payload, [m0, k_tile], [row_tile, k_tile], target_memory=pl.Mem.Mat,
                     )
                     if four_l1_slots:
                         a_third = pl.load(
-                            payload, [m0, 2 * PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
+                            payload, [m0, 2 * k_tile], [row_tile, k_tile], target_memory=pl.Mem.Mat,
                         )
                         a_fourth = pl.load(
-                            payload, [m0, 3 * PROJECTION_K_TILE], [row_tile, PROJECTION_K_TILE], target_memory=pl.Mem.Mat,
+                            payload, [m0, 3 * k_tile], [row_tile, k_tile], target_memory=pl.Mem.Mat,
                         )
-                    for k_base in pl.range(0, ENGRAM_K, l1_slots * PROJECTION_K_TILE):
+                    for k_base in pl.range(0, ENGRAM_K, l1_slots * k_tile):
                         for panel in pl.unroll(l1_slots):
                             if panel == 0:
                                 a_l1 = a_even
@@ -199,15 +200,15 @@ def engram_proj(
                                         a_l1 = a_fourth
                                 else:
                                     a_l1 = a_odd
-                            panel_k = k_base + panel * PROJECTION_K_TILE
-                            b_l1 = pl.load(weight, [panel_k, n0], [PROJECTION_K_TILE, n_tile],
+                            panel_k = k_base + panel * k_tile
+                            b_l1 = pl.load(weight, [panel_k, n0], [k_tile, n_tile],
                                            target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                             # The A5 scale address is the payload byte address shifted right by four.
                             # Scale slots 0 and 2 match the two payload slots because each scale
                             # tile uses one thirty-second of the corresponding FP8 payload bytes.
-                            for local_pair in pl.range(0, PROJECTION_K_TILE, 2 * inner_k):
+                            for local_pair in pl.range(0, k_tile, 2 * inner_k):
                                 local_k = local_pair
-                                k = k_base + panel * PROJECTION_K_TILE + local_k
+                                k = k_base + panel * k_tile + local_k
                                 a: pl.Tile[[row_tile, inner_k], pl.FP8E4M3FN,
                                     pl.MemRef("engram_a_l0", slots=a_slots)[0], pl.Mem.Left] = pl.tile.extract(
                                     a_l1, 0, local_k, [row_tile, inner_k], target_memory=pl.Mem.Left,
@@ -229,7 +230,7 @@ def engram_proj(
                                 else:
                                     acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
                                 local_k = local_pair + inner_k
-                                k = k_base + panel * PROJECTION_K_TILE + local_k
+                                k = k_base + panel * k_tile + local_k
                                 a: pl.Tile[[row_tile, inner_k], pl.FP8E4M3FN,
                                     pl.MemRef("engram_a_l0", slots=a_slots)[a_slot], pl.Mem.Left] = pl.tile.extract(
                                     a_l1, 0, local_k, [row_tile, inner_k], target_memory=pl.Mem.Left,
@@ -248,24 +249,24 @@ def engram_proj(
                                 )
                                 acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
                             # Refill the consumed L1 slot.
-                            next_k = k_base + (panel + l1_slots) * PROJECTION_K_TILE
+                            next_k = k_base + (panel + l1_slots) * k_tile
                             if next_k < ENGRAM_K:
                                 if panel == 0:
                                     a_even = pl.tile.gather_row(
-                                        a_even, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
+                                        a_even, payload, [0, 0], [m0, next_k], [row_tile, k_tile],
                                     )
                                 elif panel == 1:
                                     a_odd = pl.tile.gather_row(
-                                        a_odd, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
+                                        a_odd, payload, [0, 0], [m0, next_k], [row_tile, k_tile],
                                     )
                                 elif four_l1_slots:
                                     if panel == 2:
                                         a_third = pl.tile.gather_row(
-                                            a_third, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
+                                            a_third, payload, [0, 0], [m0, next_k], [row_tile, k_tile],
                                         )
                                     else:
                                         a_fourth = pl.tile.gather_row(
-                                            a_fourth, payload, [0, 0], [m0, next_k], [row_tile, PROJECTION_K_TILE],
+                                            a_fourth, payload, [0, 0], [m0, next_k], [row_tile, k_tile],
                                         )
                     valid_acc = pl.set_validshape(acc, pl.min(row_tile, tokens - m0), n_tile)
                     kv = pl.store(valid_acc, [m0, n0], kv)
@@ -535,7 +536,7 @@ def _engram_gate_unmasked(
 @pl.jit.inline(auto_scope=False)
 def engram_allgather(
     local: pl.Tensor, window: pld.DistributedTensor, signal: pld.DistributedTensor, kv: pl.Tensor,
-    rank: pl.Scalar[pl.INT32], slot: pl.Scalar[pl.INDEX],
+    rank: pl.Scalar[pl.INT32], slot: pl.Scalar[pl.INDEX], comm_ready: pl.Scalar[pl.TASK_ID],
 ):
     """Publish one BF16 column shard per peer and collect shards in logical rank order."""
     tokens = pl.tensor.dim(local, 0)
@@ -549,7 +550,7 @@ def engram_allgather(
         pld.tensor.put(dst=window, peer=peer, src=local, dst_offsets=[start, 0], src_offsets=[0, 0],
                        shape=[tokens, KV_OUT_LOCAL], chunk_rows=GATHER_ROW_TILE, chunk_cols=GATHER_N_TILE)
         pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
-    with pl.spmd(TP_SIZE, name_hint="engram_allgather", deps=[published]):
+    with pl.spmd(TP_SIZE, name_hint="engram_allgather", deps=[published, comm_ready]):
         src = pl.tile.get_block_idx()
         if src != rank:
             pld.system.wait(signal, offsets=[src, 0], expected=pl.cast(slot + 1, pl.INT32), cmp=pld.WaitCmp.Ge)
@@ -578,7 +579,7 @@ def engram(
     x: pl.Tensor,
     out: pl.Tensor,
     window: pld.DistributedTensor, signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
-    ready: pl.Scalar[pl.TASK_ID], mask_zero_rows: pl.constexpr,
+    ready: pl.Scalar[pl.TASK_ID], comm_ready: pl.Scalar[pl.TASK_ID], mask_zero_rows: pl.constexpr,
 ):
     """Look up one layer's rows, gather the projected shards, and gate the residual."""
     lookup_count = pl.tensor.dim(ids, 0) // 2
@@ -592,30 +593,30 @@ def engram(
             payload_m16, scales_m16 = engram_quant(lookup, tokens, 16)
             projected = engram_proj(
                 payload_m16, wkv_weight, scales_m16, wkv_scale, local, tokens, 16, PROJECTION_N_TILE,
-                64, 2, False, 2, 2, 1, 3, 2,
+                256, 8, False, 2, 2, 1, 3, 2, k_tile=1024,
             )
         elif tokens <= 80:
             payload_m80, scales_m80 = engram_quant(lookup, tokens, 80)
             # Slot 7 puts the second K64 tile beyond 32 KiB. Scale slot 14 matches its address >> 4.
             projected = engram_proj(
                 payload_m80, wkv_weight, scales_m80, wkv_scale, local, tokens, 80, PROJECTION_N_TILE,
-                64, 2, False, 2, 8, 7, 15, 14,
+                64, 2, False, 2, 8, 7, 15, 14, k_tile=PROJECTION_K_TILE,
             )
         elif tokens <= 128:
             payload_m128, scales_m128 = engram_quant(lookup, tokens, 128)
             projected = engram_proj(
                 payload_m128, wkv_weight, scales_m128, wkv_scale, local, tokens, 128, PROJECTION_N_TILE,
-                128, 4, True, 4, 2, 1, 3, 2,
+                128, 4, True, 4, 2, 1, 3, 2, k_tile=PROJECTION_K_TILE,
             )
         else:
             payload_m256, scales_m256 = engram_quant(lookup, tokens, 256)
             projected = engram_proj(
                 payload_m256, wkv_weight, scales_m256, wkv_scale, local, tokens, 256, PROJECTION_N_TILE,
-                128, 4, False, 2, 2, 1, 3, 2,
+                128, 4, False, 2, 2, 1, 3, 2, k_tile=PROJECTION_K_TILE,
             )
 
         kv = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
-        kv = engram_allgather(projected, window, signal, kv, rank, layer)
+        kv = engram_allgather(projected, window, signal, kv, rank, layer, comm_ready)
         if mask_zero_rows:
             result = _engram_gate_masked(kv, weight, x, out, lookup)
         else:
@@ -884,9 +885,9 @@ def engram_rank(
     ready = pl.system.task_invalid()
     for bank in pl.unroll(2):
         ready = engram(ids, table, scales, bank, 1, projection, projection_scale, gain, hidden, output[bank],
-                       window, signal, rank, ready, mask_zero_rows=False)
+                       window, signal, rank, ready, pl.system.task_invalid(), mask_zero_rows=False)
     anchor = pl.reshape(output[1], [T_PAD * HC_MULT * D])
-    clear_mesh_signals(anchor, signal)
+    clear_mesh_signals(anchor, signal, TP_SIZE)
     return output
 
 
@@ -913,13 +914,13 @@ def engram_test(
 
 
 def golden_engram_update(tensors, payload, scales):
-    """Evaluate the fixture's single nonzero projection channel and gated residual."""
-    ids = tensors["ids"].reshape(2, T_PAD, N_HASH_COLS)[..., 0].long()
-    banks = torch.arange(2)[:, None]
-    left = payload[ids, banks, 0].view(torch.float8_e4m3fn).float()
-    left = torch.ldexp(left, scales[ids, banks, 0].int() - 127)
-    columns = tensors["projection"][:, 0].float().flatten()
-    projected = (left[..., None] * columns).bfloat16().float()
+    """Gather each lookup row and apply the sharded MX projection before residual gating."""
+    ids = tensors["ids"].reshape(2, T_PAD, -1).long()
+    banks = torch.arange(2)[:, None, None]
+    values = payload[ids, banks].view(torch.float8_e4m3fn).float()
+    codes = scales[ids, banks].int().repeat_interleave(32, dim=-1)
+    lookup = torch.ldexp(values, codes - 127).flatten(-2)
+    projected = golden_engram_projection(lookup, tensors["projection"], tensors["projection_scale"]).float()
     keys = projected[..., :HC_MULT * D].unflatten(-1, (HC_MULT, D))
     value = projected[..., None, HC_MULT * D:]
     x = tensors["hidden"]
@@ -936,7 +937,7 @@ def validate():
 
     # Each rank owns one row per bank. Alternating owners exercise remote reads on every rank.
     ids = (torch.arange(T_PAD) + torch.arange(2)[:, None]) % TP_SIZE
-    ids = ids[..., None].expand(2, T_PAD, N_HASH_COLS).reshape(-1, 1)
+    ids = ((ids[..., None] + torch.arange(N_HASH_COLS)) % TP_SIZE).reshape(-1, 1)
     values = torch.arange(1, TP_SIZE + 1)[:, None] * torch.tensor([[1, -1]])
     payload = values[..., None].expand(-1, -1, HEAD_DIM).to(torch.float8_e4m3fn).contiguous().view(torch.uint8)
     scales = torch.tensor([127, 128], dtype=torch.uint8).reshape(1, 2, 1).expand(TP_SIZE, 2, HEAD_DIM // 32).contiguous()
@@ -944,11 +945,16 @@ def validate():
     def projection():
         data = torch.zeros(TP_SIZE, ENGRAM_K, KV_OUT_LOCAL, dtype=torch.float8_e4m3fn)
         columns = torch.arange(KV_OUT).remainder(13).sub(6).reshape(TP_SIZE, KV_OUT_LOCAL)
-        data[:, 0] = columns
+        for index in range(N_HASH_COLS):
+            channel = index * HEAD_DIM + index % (HEAD_DIM // 32) * 32
+            data[:, channel] = columns.roll(index, dims=1)
         return data
 
     def specs():
-        return operator_specs(engram_test, dict(ids=ids, projection=projection, projection_scale=1.0,
+        codes = 123 + torch.arange(ENGRAM_K // 32).remainder(5)
+        codes = codes.view(1, -1, 1).expand(TP_SIZE, -1, KV_OUT_LOCAL).to(torch.uint8)
+        packed = pack_mx_b_scale(codes).view(torch.float8_e8m0fnu)
+        return operator_specs(engram_test, dict(ids=ids, projection=projection, projection_scale=packed,
                                                 gain=torch.rand, hidden=torch.randn))
 
     run_operator(engram_test, specs, partial(golden_engram_update, payload=payload, scales=scales),

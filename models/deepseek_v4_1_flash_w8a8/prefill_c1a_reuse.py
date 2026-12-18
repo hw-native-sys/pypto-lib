@@ -51,6 +51,34 @@ REUSE_INPUT_NAMES = COMMON_INPUT_NAMES + ("compressed_indices",)
 
 
 @pl.jit.inline(auto_scope=False)
+def prefill_c1a_attend_body(
+    query: pl.Tensor,
+    window_indices: pl.Tensor,
+    window_cache: pl.Tensor,
+    window_cache_scale: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed_cache: pl.Tensor,
+    compressed_cache_scale: pl.Tensor,
+    attn_sink: pl.Tensor,
+    attended: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+    page_storage: pl.Tensor,
+    shared_prefix: pl.Scalar[pl.INT32] = -1,
+    refresh_pages: pl.Scalar[pl.INT32] = 2,
+):
+    """Run packed sparse attention for C1A reindex and reuse layers."""
+    return attend_packed(
+        query,
+        window_indices, window_cache, window_cache_scale,
+        compressed_indices, compressed_cache, compressed_cache_scale,
+        attn_sink, attended,
+        num_tokens, ready, KEY_TILE, TOKEN_TILE, shared_prefix=shared_prefix,
+        page_storage=page_storage, refresh_pages=refresh_pages,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
 def prefill_c1a_reuse_attention(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
     wq_a: pl.Tensor[[D, Q_LORA], QA_KV_DTYPE, pl.NZ],
@@ -115,13 +143,11 @@ def prefill_c1a_reuse_attention(
         window_ready = prefill_publish_window(window_kv, window_slots, window_cache, window_cache_scale, num_tokens, source_ready)
 
         attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-        attend_packed(
-            query,
-            window_indices, window_cache, window_cache_scale,
+        prefill_c1a_attend_body(
+            query, window_indices, window_cache, window_cache_scale,
             compressed_indices, compressed_cache, compressed_cache_scale,
-            attn_sink, attended,
-            num_tokens, window_ready, KEY_TILE, TOKEN_TILE, shared_prefix=shared_prefix,
-            page_storage=page_storage, refresh_pages=refresh_pages,
+            attn_sink, attended, num_tokens, window_ready,
+            page_storage, shared_prefix, refresh_pages,
         )
         o_proj(
             attended, wo_a, wo_b, rope_cos, rope_sin, partial, num_tokens,

@@ -32,6 +32,7 @@ SOFTWARE.
 #include <cstdint>
 #include <utility>
 #include <c_api/asc_simd.h>
+#include <c_api/cache_ctrl/cache_ctrl.h>
 #include <utils/debug/asc_assert.h>
 #include <c_api/cube_compute/cube_compute.h>
 
@@ -255,6 +256,77 @@ constexpr uint32_t kNumTokensPerAIC = kNumPrenormL0CBytes / (BLOCK_N * sizeof(fl
 constexpr uint32_t kNumChunkStages = 2;
 constexpr uint32_t kFFTSChunkFlagOffset = 0;
 
+#ifdef MHC_REPLAY
+// Index by source M32 so Cube, both AIVs and the independently scheduled epilogues
+// agree on which tiles to project. A typical request contributes one contiguous
+// suffix. Disjoint runs in one tile, duplicates and holes retain gather semantics.
+struct ReplayPlan {
+    static constexpr uint32_t kMaxRows = 8192;  // PREFILL_MAX_TOKENS, 1 KiB per core.
+    static constexpr uint32_t kScattered = BLOCK_M + 1;
+    struct Span {
+        uint16_t destination;
+        uint8_t first;
+        uint8_t end;
+    };
+    Span spans[kMaxRows / BLOCK_M];
+    __gm__ int32_t* indices;
+    uint32_t count;
+    uint32_t rows;
+    gm_ptr<bfloat16_t> query{0, 0};
+
+    __aicore__ inline void build() {
+        for (uint32_t i = 0; i < ceil_div(rows, BLOCK_M); ++i)
+            spans[i] = {0, 0, 0};
+        for (uint32_t dst = 0; dst < count; ) {
+            const uint32_t source = indices[dst];
+            if (source >= rows) {
+                ++dst;
+                continue;
+            }
+            const uint32_t offset = source % BLOCK_M;
+            const uint32_t limit = min(count - dst, min(rows - source, BLOCK_M - offset));
+            uint32_t length = 1;
+            while (length < limit && static_cast<uint32_t>(indices[dst + length]) == source + length)
+                ++length;
+            auto& span = spans[source / BLOCK_M];
+            if (span.end == 0)
+                span = {uint16_t(dst), uint8_t(offset), uint8_t(offset + length)};
+            else
+                span.end = kScattered;
+            dst += length;
+        }
+    }
+
+    __aicore__ inline bool needs(uint32_t row, uint32_t length) const {
+        const auto span = spans[row / BLOCK_M];
+        const uint32_t offset = row % BLOCK_M;
+        return span.end > BLOCK_M || (span.end > offset && span.first < offset + length);
+    }
+
+    // Every producer tile lies entirely inside one M32. The callback receives a
+    // UB row offset, a compact GM destination and the number of adjacent rows.
+    template <typename Store>
+    __aicore__ inline void emit(uint32_t row, uint32_t length, Store store) const {
+        const auto span = spans[row / BLOCK_M];
+        if (span.end == 0)
+            return;
+        if (span.end > BLOCK_M) {
+            for (uint32_t dst = 0; dst < count; ++dst) {
+                const uint32_t offset = uint32_t(indices[dst]) - row;
+                if (offset < length)
+                    store(offset, dst, 1);
+            }
+            return;
+        }
+        const uint32_t offset = row % BLOCK_M;
+        const uint32_t first = offset > span.first ? offset : span.first;
+        const uint32_t end = min(offset + length, uint32_t(span.end));
+        if (first < end)
+            store(first - offset, span.destination + first - span.first, end - first);
+    }
+};
+#endif
+
 // Host/device argument packs for the Mix and Norm/Quant consumers
 struct MixArgs {
     gm_ptr<float> scales;
@@ -300,6 +372,9 @@ struct KernelArgs {
     gm_ptr<NormArgs::bf16_t> gm_layer_input;
     gm_ptr<float> gm_shifted_prev_mix, gm_post_mix, gm_comb_res_mix;
     MixArgs mix_args;
+#ifdef MHC_REPLAY
+    const ReplayPlan* replay;
+#endif
 };
 
 // Workspace offsets and lengths are in FP32 elements
@@ -1187,6 +1262,20 @@ __simd_callee__ inline void pre_post_and_comb_logits(__ubuf__ float* ub_prenorm,
 
     asc_storealign(ub_pre, pre_value, coeff_mask_b32);
     asc_storealign(ub_post, post_value, coeff_mask_b32);
+#ifdef MHC_REPLAY
+    // Odd pre/post rows start 16 bytes into a DMA block. Keep a shifted view
+    // in UB so all compact stores begin on a 32-byte boundary.
+    vector_int32_t shifted;
+    asc_add_scalar(shifted, lane_idx, int32_t(kNumRoutes), mask_b32);
+    vector_int32_t lane_mask;
+    asc_duplicate_scalar(lane_mask, BLOCK_M * kNumRoutes - 1, mask_b32);
+    asc_and(shifted, shifted, lane_mask, mask_b32);
+    vector_float odd;
+    asc_gather(odd, pre_value, reinterpret_cast<vector_uint32_t&>(shifted));
+    asc_storealign(ub_pre + BLOCK_M * kNumRoutes, odd, coeff_mask_b32);
+    asc_gather(odd, post_value, reinterpret_cast<vector_uint32_t&>(shifted));
+    asc_storealign(ub_post + BLOCK_M * kNumRoutes, odd, coeff_mask_b32);
+#endif
 
     // Compute combination logits for Sinkhorn
     vector_int32_t comb_base_idx;
@@ -1574,6 +1663,26 @@ namespace deep_gemm::mega_mhc {
 
 using namespace layout::mega_mhc;
 
+#ifdef MHC_REPLAY
+// A suffix may start at any lane of a column-major [20, 16] scale tile.
+// MTE3 needs an aligned UB source, so shift the suffix to lane zero. Only
+// the requested prefix of each column is transferred to GM.
+template <uint32_t Words>
+__simd_vf__ inline void vf_replay_sf(__ubuf__ uint16_t* dst, __ubuf__ uint16_t* src, uint32_t offset) {
+    constexpr uint32_t lanes = sizeof(vector_uint16_t) / sizeof(uint16_t);
+    vector_int16_t indices;
+    asc_arange(indices, int16_t(offset));
+    asc_mem_bar(VST_VLD);
+    uint32_t remaining = Words - offset;
+    for (uint32_t i = 0; i < Words; i += lanes) {
+        const auto mask = asc_update_mask_b16(remaining);
+        vector_uint16_t values;
+        asc_gather(values, src + i, reinterpret_cast<vector_uint16_t&>(indices), mask);
+        asc_storealign(dst + i, values, mask);
+    }
+}
+#endif
+
 template <
     uint32_t SHAPE_H, uint32_t BLOCK_M, uint32_t BLOCK_H, uint32_t SUB_BLOCK_H,
     uint32_t kNumKSplits, uint32_t kMainUBEndOffset,
@@ -1582,6 +1691,9 @@ template <
     uint32_t kFixedAIVs = 0
 >
 struct NormQuantEpilogue {
+#ifdef MHC_REPLAY
+    const ReplayPlan* replay;
+#endif
     // Computation and task partitioning
     static_assert(SHAPE_H % BLOCK_H == 0 and BLOCK_H % SUB_BLOCK_H == 0);
     static constexpr uint32_t kNumHBlocks = SHAPE_H / BLOCK_H;
@@ -1626,7 +1738,12 @@ struct NormQuantEpilogue {
     static constexpr uint32_t kBlockYBF16StoreBufId = kYBF16BufOffset + 1;
 
     // Resource boundaries
+#ifdef MHC_REPLAY
+    // Use the same stage lock for the original tile and its aligned copy.
+    static constexpr uint32_t kUBEndOffset = ub_y_sf.offset(2 * kNumSFStages);
+#else
     static constexpr uint32_t kUBEndOffset = ub_y_sf.offset(kNumSFStages);
+#endif
     static constexpr uint32_t kBufEndOffset = kRMSNormWeightBufOffset + kNumRMSNormWeightStages;
 
     // Storage and synchronization constraints
@@ -1729,11 +1846,30 @@ struct NormQuantEpilogue {
 
     __aicore__ inline void store_sf_ub2gm(uint32_t m_idx, uint32_t h_idx, uint32_t stage_idx) {
         const uint32_t sub_m_idx = m_idx % BLOCK_M;
+#ifdef MHC_REPLAY
+        static_assert(!kIsSFRowMajor && BLOCK_M == 16);
+        replay->emit(m_idx - sub_m_idx, sub_m_idx + 1, [&](uint32_t src, uint32_t dst, uint32_t length) __aicore__ {
+            auto* tile = ub_y_sf[stage_idx].ptr();
+            if (src != 0) {
+                auto* aligned = ub_y_sf[kNumSFStages + stage_idx].ptr();
+                asc_lock(PIPE_V, kSFBufOffset + stage_idx);
+                vf_replay_sf<kNumSFPairsPerRow * BLOCK_M>(aligned, tile, src);
+                asc_unlock(PIPE_V, kSFBufOffset + stage_idx);
+                tile = aligned;
+            }
+            asc_lock(PIPE_MTE3, kSFBufOffset + stage_idx);
+            asc_copy_ub2gm_align(gm_y_sf.index(dst, h_idx / MX_SF_DIVISOR).ptr(), tile,
+                                 kNumSFPairsPerRow, length * sizeof(uint16_t), asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 gm_y_sf.stride_outer * sizeof(uint16_t), ub_y_sf.shape_n * sizeof(uint16_t));
+            asc_unlock(PIPE_MTE3, kSFBufOffset + stage_idx);
+        });
+#else
         asc_lock(PIPE_MTE3, kSFBufOffset + stage_idx);
         asc_copy_ub2gm_align(gm_y_sf.index(m_idx - sub_m_idx, h_idx / MX_SF_DIVISOR).ptr(), ub_y_sf[stage_idx].ptr(),
                              kIsSFRowMajor ? sub_m_idx + 1 : kNumSFPairsPerRow, (kIsSFRowMajor ? kNumSFPairsPerRow : sub_m_idx + 1) * sizeof(uint16_t),
                              kIsSFRowMajor ? static_cast<asc_store_l2_cache_mode>(12) : asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, gm_y_sf.stride_outer * sizeof(uint16_t), ub_y_sf.shape_n * sizeof(uint16_t));
         asc_unlock(PIPE_MTE3, kSFBufOffset + stage_idx);
+#endif
     }
 
     // Block mode may reuse the main UB region only after its final chunk completes
@@ -1831,10 +1967,21 @@ struct NormQuantEpilogue {
 
         // Store the requested BF16/FP8 outputs
         asc_lock(PIPE_MTE3, kYFP8BufOffset + stage_idx);
+#ifndef MHC_REPLAY
         kStoreFP8 ? copy_ub_to_gm(gm_y_fp8.index(m_idx, h_idx).ptr(), ub_y_fp8_ptr, num_rows, BLOCK_H,
                                   SHAPE_H, kIsSFRowMajor ? static_cast<asc_store_l2_cache_mode>(12) : asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
+#endif
         (kStoreBF16 and not (kSplitNormQuant and use_block)) ? copy_ub_to_gm(gm_y_bf16.index(m_idx, h_idx).ptr(), ub_y_bf16_ptr, num_rows, BLOCK_H,
                                   SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM) : void();
+#ifdef MHC_REPLAY
+        // Both QKV inputs follow decoder order. Only the long-range KV input stays dense.
+        replay->emit(m_idx, num_rows, [&](uint32_t src, uint32_t dst, uint32_t length) __aicore__ {
+            copy_ub_to_gm(gm_y_fp8.index(dst, h_idx).ptr(), ub_y_fp8_ptr + src * BLOCK_H,
+                          length, BLOCK_H, SHAPE_H, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM);
+            copy_ub_to_gm(replay->query.index(dst, h_idx).ptr(), ub_y_bf16_ptr + src * BLOCK_H,
+                          length, BLOCK_H, SHAPE_H * sizeof(bfloat16_t));
+        });
+#endif
         // MTE3 FIFO also completes the early block BF16 store before slot 0 is reused
         asc_unlock(PIPE_MTE3, kYFP8BufOffset + stage_idx);
 
@@ -1870,6 +2017,9 @@ template <
     uint32_t kNumKSplits, uint32_t kUBOffset = 0, uint32_t kFixedAIVs = 0
 >
 struct MixEpilogue {
+#ifdef MHC_REPLAY
+    const ReplayPlan* replay;
+#endif
     static constexpr uint32_t VL_b32 = sizeof(vector_float) / sizeof(float);
 
     // Resident Mix parameters
@@ -1883,8 +2033,13 @@ struct MixEpilogue {
 
     // Mix coefficient output stages follow the same block-to-stage mapping as inputs
     static constexpr uint32_t kNumMixOutputStages = kNumMixInputStages;
-    static constexpr ub_ptr<float> ub_new_prev_mix{BLOCK_M, kNumRoutes, ub_hc_sqr_sum.offset(kNumMixInputStages)};
-    static constexpr ub_ptr<float> ub_new_post_mix{BLOCK_M, kNumRoutes, ub_new_prev_mix.offset(kNumMixOutputStages)};
+#ifdef MHC_REPLAY
+    static constexpr uint32_t kCoeffRows = 2 * BLOCK_M;
+#else
+    static constexpr uint32_t kCoeffRows = BLOCK_M;
+#endif
+    static constexpr ub_ptr<float> ub_new_prev_mix{kCoeffRows, kNumRoutes, ub_hc_sqr_sum.offset(kNumMixInputStages)};
+    static constexpr ub_ptr<float> ub_new_post_mix{kCoeffRows, kNumRoutes, ub_new_prev_mix.offset(kNumMixOutputStages)};
     static constexpr ub_ptr<float> ub_new_comb_res_mix{BLOCK_M, kNumRoutes * kNumRoutes, ub_new_post_mix.offset(kNumMixOutputStages)};
 
     // VF-local logits need no stage ring; all accesses stay on PIPE_V
@@ -1948,6 +2103,10 @@ public:
           sinkhorn_eps(args.sinkhorn_eps), num_sinkhorn_iters(args.num_sinkhorn_iters), num_aiv_cores(num_aiv_cores) {}
 
     __aicore__ inline void load_mix_input_gm2ub(uint32_t m_idx, uint32_t stage_idx) {
+#ifdef MHC_REPLAY
+        if (!replay->needs(m_idx, BLOCK_M))
+            return;
+#endif
         const uint32_t actual_m = min(shape_m - m_idx, BLOCK_M);
         asc_sync_wait(PIPE_V, PIPE_MTE2, static_cast<event_t>(kMixInputFlagOffset + stage_idx));
         const uint64_t workspace_m_idx = get_workspace_m_idx<kNumKSplits, BLOCK_M>(m_idx);
@@ -1998,6 +2157,15 @@ public:
 
         const uint32_t stage_idx = step_idx % kNumMixInputStages;
         const uint32_t m_idx = m_begin_idx + step_idx * stride_m();
+#ifdef MHC_REPLAY
+        // Consume the parameter notification even if this AIV has no live mix tiles.
+        if (step_idx == 0)
+            asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(kMixParamsFlag));
+        if (!replay->needs(m_idx, BLOCK_M)) {
+            ++step_idx;
+            return;
+        }
+#endif
         const uint32_t actual_m = min(shape_m - m_idx, BLOCK_M);
         auto *ub_prenorm_stage = ub_prenorm[stage_idx].ptr();
         auto *ub_hc_sqr_sum_stage = ub_hc_sqr_sum[stage_idx].ptr();
@@ -2009,7 +2177,9 @@ public:
 
         // Compute pre/post coefficients and Sinkhorn combination weights
         asc_sync_wait(PIPE_MTE3, PIPE_V, static_cast<event_t>(kMixOutputFlagOffset + stage_idx));
+#ifndef MHC_REPLAY
         step_idx == 0 ? asc_sync_wait(PIPE_MTE2, PIPE_V, static_cast<event_t>(kMixParamsFlag)) : void();
+#endif
         vf_process_mix_coeff<SHAPE_H, SHAPE_N, BLOCK_M, kNumRoutes>(
             ub_prenorm_stage, ub_hc_sqr_sum_stage, ub_mix_scales.ptr(), ub_mix_bases.ptr(),
             ub_new_prev_mix[stage_idx].ptr(), ub_new_post_mix[stage_idx].ptr(), ub_comb_logits.ptr(), ub_new_comb_res_mix[stage_idx].ptr(),
@@ -2019,6 +2189,20 @@ public:
 
         // Store all three coefficient arrays
         asc_sync_wait(PIPE_V, PIPE_MTE3, static_cast<event_t>(kMixOutputFlagOffset + stage_idx));
+#ifdef MHC_REPLAY
+        replay->emit(m_idx, actual_m, [&](uint32_t src, uint32_t dst, uint32_t length) __aicore__ {
+            const uint32_t coeff = ((src & ~1u) + (src & 1u) * BLOCK_M) * kNumRoutes;
+            const uint32_t count = length * kNumRoutes;
+            copy_ub_to_gm(gm_new_prev_mix.index(dst, 0).ptr(), ub_new_prev_mix[stage_idx].ptr() + coeff,
+                          1, count, count * sizeof(float), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            copy_ub_to_gm(gm_new_post_mix.index(dst, 0).ptr(), ub_new_post_mix[stage_idx].ptr() + coeff,
+                          1, count, count * sizeof(float), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+            copy_ub_to_gm(gm_new_comb_res_mix.batch(dst).ptr(),
+                          ub_new_comb_res_mix[stage_idx].ptr() + src * kNumRoutes * kNumRoutes,
+                          1, count * kNumRoutes, count * kNumRoutes * sizeof(float),
+                          asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+        });
+#else
         asc_copy_ub2gm_align(gm_new_prev_mix.index(m_idx, 0).ptr(), ub_new_prev_mix[stage_idx].ptr(), 1,
                              actual_m * kNumRoutes * sizeof(float), asc_store_l2_cache_mode::NOTALLOC_CLEAN,
                              actual_m * kNumRoutes * sizeof(float), actual_m * kNumRoutes * sizeof(float));
@@ -2028,6 +2212,7 @@ public:
         asc_copy_ub2gm_align(gm_new_comb_res_mix.batch(m_idx).ptr(), ub_new_comb_res_mix[stage_idx].ptr(), 1,
                              actual_m * kNumRoutes * kNumRoutes * sizeof(float), asc_store_l2_cache_mode::NOTALLOC_CLEAN,
                              actual_m * kNumRoutes * kNumRoutes * sizeof(float), actual_m * kNumRoutes * kNumRoutes * sizeof(float));
+#endif
         asc_sync_notify(PIPE_MTE3, PIPE_V, static_cast<event_t>(kMixOutputFlagOffset + stage_idx));
 
         ++ step_idx;
@@ -2772,6 +2957,21 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
                 asc_lock(PIPE_MTE1, kL1FNBufOffset + l1_fn_stage_idx);
                 copy_l1_to_l0b(l0b_fn.as_mad_aligned(BLOCK_N, kFNRestoreKBegin), l1_fn[l1_fn_stage_idx], 0, 0);
             }
+#ifdef MHC_REPLAY
+            // A skipped tile never transfers Post back to L1. Reload the upper
+            // FN slices on every selected tile, including the last in the wave.
+            restore_fn = true;
+            release_post_l0b = true;
+            advance_post_across_h = true;
+            if (!args.replay->needs(m_idx, BLOCK_M)) {
+                if (m_block_idx + aic_cores_per_split >= m_block_end_idx) {
+                    asc_unlock(PIPE_MTE1, kL1FNBufOffset + l1_fn_stage_idx);
+                    l1_fn_stage_idx = (l1_fn_stage_idx + 1) % kNumL1FNStages;
+                    prefetch_fn_gm2l1(prefetch_fn_m_block_idx, prefetch_fn_h_idx);
+                }
+                return;
+            }
+#endif
             wait_intra_block(PIPE_MTE1, 0, kIntraL1NewResidualFlagOffset + l1_new_residual_stage_idx);
             is_aiv_1_alive ? wait_intra_block(PIPE_MTE1, 1, kIntraL1NewResidualFlagOffset + l1_new_residual_stage_idx) : void();
             for (uint32_t k_idx = 0; k_idx < BLOCK_K; k_idx += kPrenormMadK) {
@@ -2851,6 +3051,10 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
                 // Each split publishes its own partial; consumers reduce in split order
                 for (uint32_t m_block_idx = m_block_begin_idx; m_block_idx < m_block_end_idx; m_block_idx += aic_cores_per_split) {
                     const uint32_t m_idx = m_block_idx * BLOCK_M;
+#ifdef MHC_REPLAY
+                    if (!args.replay->needs(m_idx, BLOCK_M))
+                        continue;
+#endif
                     const uint32_t prenorm_l0c_stage_idx = (m_block_idx - m_block_base_idx) / aic_cores_per_split;
                     const uint32_t actual_m = kFullMBlocks ? BLOCK_M : min(shape_m - m_idx, BLOCK_M);
                     const auto l0c_prenorm_stage = l0c_prenorm[prenorm_l0c_stage_idx].as_mad_aligned(actual_m, kNumHCOutputs);
@@ -2969,6 +3173,10 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
         Epilogue epilogue{NormQuant{norm_args, shape_m, aiv_idx, aiv_cores, gm_rms_sqr_sum},
                           Mix{mix_args, shape_m, mix_aiv_idx, aiv_cores, gm_prenorm, gm_sqr_sum},
                           epilogue_blocks_per_chunk};
+#ifdef MHC_REPLAY
+        epilogue.norm_quant.replay = args.replay;
+        epilogue.mix.replay = args.replay;
+#endif
 
         set_intra_blocks<PIPE_MTE3, kNumUBNewResidualStages, kIntraUBNewResidualFlagOffset>(sub_idx);
         asc_set_atomic_none();
@@ -3123,10 +3331,15 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
 
                 // Copy NZ to L1 and notify Prenorm
                 asc_lock(PIPE_MTE3, kUBNewResidualNZBufOffset + ub_new_residual_nz_stage_idx);
-                wait_intra_block(PIPE_MTE3, sub_idx, kIntraL1NewResidualFlagOffset + l1_new_residual_stage_idx);
-                asc_copy_ub2l1(l1_new_residual[l1_new_residual_stage_idx].ptr() + sub_m_offset * FRAC_K,
-                               ub_new_residual_nz_stage.ptr(), BLOCK_K / FRAC_K, SUB_BLOCK_M, 1, SUB_BLOCK_M);
-                set_intra_block(PIPE_MTE3, sub_idx, kIntraL1NewResidualFlagOffset + l1_new_residual_stage_idx);
+#ifdef MHC_REPLAY
+                if (args.replay->needs(m_idx, BLOCK_M))
+#endif
+                {
+                    wait_intra_block(PIPE_MTE3, sub_idx, kIntraL1NewResidualFlagOffset + l1_new_residual_stage_idx);
+                    asc_copy_ub2l1(l1_new_residual[l1_new_residual_stage_idx].ptr() + sub_m_offset * FRAC_K,
+                                   ub_new_residual_nz_stage.ptr(), BLOCK_K / FRAC_K, SUB_BLOCK_M, 1, SUB_BLOCK_M);
+                    set_intra_block(PIPE_MTE3, sub_idx, kIntraL1NewResidualFlagOffset + l1_new_residual_stage_idx);
+                }
                 asc_unlock(PIPE_MTE3, kUBNewResidualNZBufOffset + ub_new_residual_nz_stage_idx);
 
                 // Acquire square sums at the chunk's first V write
@@ -3146,9 +3359,17 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
 
                 // Store new residual and intermediate BF16 Y
                 asc_lock(PIPE_MTE3, kUBNewResidualBufOffset + ub_new_residual_stage_idx);
+#ifdef MHC_REPLAY
+                args.replay->emit(sub_m_idx, sub_actual_m, [&](uint32_t src, uint32_t dst, uint32_t length) __aicore__ {
+                    copy_ub_to_gm(norm_args.new_residual.index(dst, h_idx).ptr(), ub_new_residual_stage.ptr() + src * BLOCK_K,
+                                  length * kNumRoutes, BLOCK_H, SHAPE_H * sizeof(bfloat16_t),
+                                  asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+                });
+#else
                 copy_ub_to_gm(norm_args.new_residual.index(sub_m_idx, h_idx).ptr(),
                               ub_new_residual_stage.ptr(), sub_actual_m * kNumRoutes, BLOCK_H,
                               SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NOTALLOC_CLEAN);
+#endif
                 asc_lock(PIPE_MTE3, kUBYBF16BufOffset + ub_y_bf16_stage_idx);
                 copy_ub_to_gm(norm_args.y_bf16.index(sub_m_idx, h_idx).ptr(), ub_y_bf16_stage.ptr(),
                               sub_actual_m, BLOCK_H, SHAPE_H * sizeof(bfloat16_t), asc_store_l2_cache_mode::NORMAL_LAST_VICTIM);
@@ -3259,6 +3480,42 @@ namespace {
 
 using namespace deep_gemm::layout::mega_mhc;
 
+// The mixed entries insert inputs before the HC outputs.
+// Only the gate appends results before the window offsets and mode.
+#if defined(MHC_QKV)
+constexpr int kExtraInputs = 6;
+constexpr int kGateResults = 0;
+#elif defined(MEGA_MHC_FFN)
+// Twelve expert tensors follow the four gate inputs. Routes stay in scratch.
+constexpr int kExtraInputs = 16;
+constexpr int kGateResults = 0;
+#elif defined(MHC_REPLAY)
+constexpr int kExtraInputs = 1;
+constexpr int kGateResults = 0;
+constexpr int kReplayRows = 9;
+constexpr int kReplayResidual = kReplayRows + 1;
+constexpr int kQuery = kReplayResidual + 8;
+constexpr int kEncoderCount = kQuery + 1;
+constexpr int kDecoderCount = kEncoderCount + 1;
+#elif defined(MEGA_MHC_GATE)
+constexpr int kExtraInputs = 4;
+constexpr int kGateResults = 2;
+#else
+constexpr int kExtraInputs = 0;
+constexpr int kGateResults = 0;
+#endif
+constexpr int kHcOffsets = 16 + kExtraInputs + kGateResults;
+constexpr int kHcWorkspace = 15 + kExtraInputs;
+constexpr int kHcScales = 16 + kExtraInputs;
+
+__aicore__ inline bool is_moe_window(__gm__ int64_t* slots) {
+#if defined(MHC_QKV) || defined(MHC_REPLAY)
+    return false;
+#else
+    return slots[kHcOffsets + 2] != 0;
+#endif
+}
+
 __aicore__ inline __gm__ Tensor* mhc_tensor(__gm__ int64_t* slots, int index) {
     return reinterpret_cast<__gm__ Tensor*>(slots[index]);
 }
@@ -3275,7 +3532,7 @@ __aicore__ __attribute__((always_inline)) inline KernelArgs make_kernel_args(__g
     return KernelArgs{
         .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1))},
         .gm_fn = {4 * hidden, uintptr_t(mhc_data<float>(slots, 5))},
-        .workspace = mhc_data<float>(slots, 15),
+        .workspace = mhc_data<float>(slots, kHcWorkspace),
         .norm_args = {
             .shape_m = rows,
             .weight = {0, 0},
@@ -3306,26 +3563,26 @@ __aicore__ __attribute__((always_inline)) inline KernelArgs make_kernel_args(__g
     };
 #else
     constexpr float eps = 1e-6f;
-    const bool moe_input = slots[18] != 0;
-    const int residual_slot = moe_input ? 10 : 9;
+    const bool moe_input = is_moe_window(slots);
+    const int residual_slot = (moe_input ? 10 : 9) + kExtraInputs;
     const uint32_t scale_pitch = moe_input
         ? hidden / 64
-        : static_cast<uint32_t>(reinterpret_cast<__gm__ Tensor*>(slots[16])->shapes[1]);
-    const auto* output_base = mhc_data<uint8_t>(slots, moe_input ? 9 : 13);
-    const auto fp8_addr = reinterpret_cast<uintptr_t>(output_base) + (moe_input ? slots[16] : 0);
-    const auto sf_addr = moe_input ? reinterpret_cast<uintptr_t>(output_base) + slots[17]
-                                   : reinterpret_cast<uintptr_t>(mhc_data<uint16_t>(slots, 16));
+        : static_cast<uint32_t>(mhc_tensor(slots, kHcScales)->shapes[1]);
+    const auto* output_base = mhc_data<uint8_t>(slots, (moe_input ? 9 : 13) + kExtraInputs);
+    const auto fp8_addr = reinterpret_cast<uintptr_t>(output_base) + (moe_input ? slots[kHcOffsets] : 0);
+    const auto sf_addr = moe_input ? reinterpret_cast<uintptr_t>(output_base) + slots[kHcOffsets + 1]
+                                   : reinterpret_cast<uintptr_t>(mhc_data<uint16_t>(slots, kHcScales));
     return KernelArgs{
         .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1))},
         .gm_fn = {4 * hidden, 0},
-        .workspace = mhc_data<float>(slots, 15),
+        .workspace = mhc_data<float>(slots, kHcWorkspace),
         .norm_args = {
             .shape_m = rows,
             .weight = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 8))},
             .new_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, residual_slot))},
             .eps = eps,
             .scale = 1.0f,
-            .y_bf16 = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 14))},
+            .y_bf16 = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 14 + kExtraInputs))},
             .y_fp8 = {hidden, fp8_addr},
             .y_sf = {hidden / 64, sf_addr},
             .y_sf_stride = scale_pitch,
@@ -3356,7 +3613,25 @@ __aicore__ __attribute__((noinline)) void launch(
     __gm__ int64_t* slots, uint32_t rows, uint32_t worker, uint32_t lane, uint32_t workers
 ) {
     using deep_gemm::mega_mhc::mega_mhc_kernel;
+#ifdef MHC_FIXED_ROWS
+    rows = MHC_FIXED_ROWS;
+#endif
+    // The active row count selects one HC specialization. Prefetch the
+    // next eight 2 KiB instruction blocks of that specialization on A5.
+    const int64_t pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
+    asc_icache_preload(reinterpret_cast<void*>(pc), 8);
+#ifdef MHC_REPLAY
+    KernelArgs args = make_kernel_args(slots, rows);
+    ReplayPlan replay;
+    replay.indices = mhc_data<int32_t>(slots, kReplayRows);
+    replay.rows = rows;
+    replay.count = uint32_t(slots[kDecoderCount]);
+    replay.query = {5120, uintptr_t(mhc_data<bfloat16_t>(slots, kQuery))};
+    replay.build();
+    args.replay = &replay;
+#else
     const KernelArgs args = make_kernel_args(slots, rows);
+#endif
     if (rows % MainM == 0) {
         mega_mhc_kernel<20480, NormH, CoeffStages, kRowMajor, true, true, EpilogueM, MixOnTail, MainM, MixOnTail, true, kFixedWorkers>(
             args, worker, lane, workers);
@@ -3374,6 +3649,62 @@ __aicore__ __attribute__((noinline)) void launch(
 #endif
 }
 
+#if defined(MHC_REPLAY) && defined(__DAV_VEC__)
+// ceil(log2(1e-4 / 448)) + 127 = 105 for an all-zero MXFP8 group.
+__simd_vf__ inline void vf_init_zero_scales(__ubuf__ uint16_t* dst) {
+    vector_uint16_t scales;
+    const auto mask = asc_create_mask_b16(PAT_ALL);
+    asc_duplicate_scalar(scales, uint16_t(0x6969), mask);
+    for (uint32_t i = 0; i < 80 * 16; i += 128)
+        asc_storealign(dst + i, scales, mask);
+}
+
+// Write padding after the live stores. Negative decoder positions are holes,
+// while past the decoder count only the three coefficient buffers are defined.
+__aicore__ inline void clear_replay_padding(__gm__ int64_t* slots, uint32_t rows) {
+    using deep_gemm::copy_ub_to_gm;
+    constexpr uint32_t hidden = 5120;
+    constexpr uint32_t group = 128;
+    const uint32_t count = slots[kDecoderCount];
+    const uint32_t capacity = mhc_tensor(slots, kQuery)->shapes[0];
+    const uint32_t id = get_block_idx(slots) * 2 + get_sub_block_id(slots);
+    const uint32_t stride = get_block_num(slots) * 2;
+    auto* indices = mhc_data<int32_t>(slots, kReplayRows);
+    auto* pre = mhc_data<float>(slots, kReplayResidual + 1);
+    auto* post = mhc_data<float>(slots, kReplayResidual + 2);
+    auto* mix = mhc_data<float>(slots, kReplayResidual + 3);
+    auto* zero = reinterpret_cast<__ubuf__ bfloat16_t*>(0);
+    auto* zeros = reinterpret_cast<__ubuf__ float*>(zero);
+    auto* zero_sf = reinterpret_cast<__ubuf__ uint16_t*>(zero + hidden);
+    deep_gemm::mega_mhc::vf_init_post_coeff<hidden>(zero);
+    vf_init_zero_scales(zero_sf);
+    asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    const auto clear_mix = [&](uint32_t dst, uint32_t length) __aicore__ {
+        copy_ub_to_gm(pre + dst * 4, zeros, 1, length * 4, 0);
+        copy_ub_to_gm(post + dst * 4, zeros, 1, length * 4, 0);
+        copy_ub_to_gm(mix + dst * 16, zeros, 1, length * 16, 0);
+    };
+    for (uint32_t dst = id; dst < count; dst += stride) {
+        if (static_cast<uint32_t>(indices[dst]) >= rows) {
+            copy_ub_to_gm(mhc_data<bfloat16_t>(slots, kQuery) + dst * hidden, zero, 1, hidden, 0);
+            copy_ub_to_gm(mhc_data<uint8_t>(slots, kReplayResidual + 4) + dst * hidden,
+                          reinterpret_cast<__ubuf__ uint8_t*>(zero), 1, hidden, 0);
+            asc_copy_ub2gm_align(mhc_data<uint16_t>(slots, kHcScales) + dst, zero_sf, hidden / 64, sizeof(uint16_t),
+                                 asc_store_l2_cache_mode::NORMAL_LAST_VICTIM,
+                                 mhc_tensor(slots, kHcScales)->shapes[1] * sizeof(uint16_t), 32);
+            for (uint32_t route = 0; route < kNumRoutes; ++route)
+                copy_ub_to_gm(mhc_data<bfloat16_t>(slots, kReplayResidual) + (dst * kNumRoutes + route) * hidden,
+                              zero, 1, hidden, 0);
+            clear_mix(dst, 1);
+        }
+    }
+    for (uint32_t dst = count + id * group; dst < capacity; dst += stride * group)
+        clear_mix(dst, min(group, capacity - dst));
+    asc_sync_pipe(PIPE_ALL);
+}
+#endif
+
 __aicore__ inline uint32_t busiest_rows(uint32_t rows, uint32_t tile, uint32_t aic_cores_per_split) {
     const auto chunk = aic_cores_per_split * tile;
     return rows / chunk * tile + min(rows % chunk, tile);
@@ -3388,8 +3719,11 @@ __aicore__ inline void dispatch(
     const uint32_t tokens_per_chunk = kNumTokensPerAIC * aic_cores_per_split;
     // Apply the full-chip tuning thresholds to the same work per K-split core.
     const uint32_t tuning_rows = deep_gemm::ceil_div(rows * (deep_gemm::kNumAICores / kNumKSplits), aic_cores_per_split);
-    const bool use_m16 = busiest_rows(rows, 32, aic_cores_per_split) -
-                         busiest_rows(rows, 16, aic_cores_per_split) >= 16;
+    // A small prefix needs at most two M16 tiles per K split. Avoid
+    // processing the unused half of the M32 post and normalization tile.
+    const bool use_m16 = tuning_rows <= 24 ||
+                         busiest_rows(rows, 32, aic_cores_per_split) -
+                             busiest_rows(rows, 16, aic_cores_per_split) >= 16;
     if (tuning_rows <= 80) {
         if (use_m16)
             launch<kRowMajor, 1024, 1, 8, true, 16, kFixedWorkers>(slots, rows, worker, lane, workers);
@@ -3420,22 +3754,19 @@ __aicore__ inline void dispatch(
 
 } // namespace
 
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
+__aicore__ inline void normalize_mhc(__gm__ int64_t* slots, uint32_t rows) {
     constexpr uint32_t hidden = 5120;
-    const auto* prev_tensor = mhc_tensor(slots, 0);
-    const auto* res_tensor = mhc_tensor(slots, 1);
-    const uint32_t prev_rows = static_cast<uint32_t>(prev_tensor->shapes[0]);
-    const uint32_t res_rows = static_cast<uint32_t>(res_tensor->shapes[0]);
-    const uint32_t rows = prev_rows < res_rows ? prev_rows : res_rows;
-    if (rows == 0)
-        return;
-    const bool moe_input = slots[18] != 0;
+#ifdef MEGA_MHC_FFN
+    constexpr bool moe_input = true;
+#else
+    const bool moe_input = is_moe_window(slots);
+#endif
     if (moe_input) {
         // The payload and scale regions belong to a fixed-capacity window.
-        const int64_t payload_bytes = slots[17] - slots[16];
+        const int64_t payload_bytes = slots[kHcOffsets + 1] - slots[kHcOffsets];
         if (payload_bytes < 0 || static_cast<uint64_t>(rows) * hidden > static_cast<uint64_t>(payload_bytes))
             trap();
-    } else if ((rows + 3) / 4 * 4 > static_cast<uint32_t>(mhc_tensor(slots, 16)->shapes[1])) {
+    } else if ((rows + 3) / 4 * 4 > static_cast<uint32_t>(mhc_tensor(slots, kHcScales)->shapes[1])) {
         trap();
     }
     const auto ctrl = get_ctrl();
@@ -3444,9 +3775,26 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
 #if defined(__DAV_VEC__)
     lane = get_sub_block_id(slots);
 #endif
+#ifdef MHC_FIXED_ROWS
+    constexpr uint32_t workers = deep_gemm::kNumAICores;
+    if (rows != MHC_FIXED_ROWS || get_block_num(slots) != workers)
+        trap();
+    rows = MHC_FIXED_ROWS;
+#else
     const uint32_t workers = get_block_num(slots);
+#endif
     const uint32_t compute_workers = workers - workers % kNumKSplits;
-    if (rows != 0 && worker < compute_workers) {
+    // All lanes require at least one complete K-split group.
+    if (compute_workers == 0)
+        trap();
+    if (worker < compute_workers) {
+#ifdef MHC_REPLAY
+        // A fixed M32/M16 producer/consumer pair shares the source-tile replay plan.
+        if (compute_workers == deep_gemm::kNumAICores)
+            launch<false, 1280, 8, 16, false, 32, deep_gemm::kNumAICores>(slots, rows, worker, lane, compute_workers);
+        else
+            launch<false, 1280, 8, 16, false, 32, 0>(slots, rows, worker, lane, compute_workers);
+#else
 #if defined(__DAV_CUBE__)
         // Scale layout affects only the AIV quantization store; share one Cube instantiation.
         if (compute_workers == deep_gemm::kNumAICores)
@@ -3466,8 +3814,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
                 launch<false, 1280, 8, 16, false, 32, 0>(slots, rows, worker, lane, compute_workers);
         }
 #endif
+#endif
 #if defined(__DAV_VEC__)
-    } else if (rows != 0) {
+    } else {
         // FFTS waits cover the whole launch, including lanes without a K partition.
         asc_init();
         const uint32_t tokens_per_chunk = kNumTokensPerAIC * (compute_workers / kNumKSplits);
@@ -3487,4 +3836,60 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     if (moe_input) dsb(DSB_DDR);
 #endif
     set_ctrl(ctrl);
+}
+
+#if defined(MHC_QKV) || defined(MEGA_MHC_GATE)
+constexpr unsigned kProjectionRowsReady = 11;
+constexpr unsigned kProjectionInputReady = 12;
+#ifdef MHC_QKV
+#include "qkv.cpp"
+#else
+#include "mega_gate.cpp"
+#endif
+#endif
+
+#if defined(MEGA_MHC_FFN)
+__aicore__ inline void prepare_ffn_routes(__gm__ int64_t* slots) {
+#else
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
+#endif
+    // Empty launches skip both sides of the normalization-to-projection handoff.
+    const auto* prev_tensor = mhc_tensor(slots, 0);
+    const auto* res_tensor = mhc_tensor(slots, 1);
+    const uint32_t prev_rows = static_cast<uint32_t>(prev_tensor->shapes[0]);
+    const uint32_t res_rows = static_cast<uint32_t>(res_tensor->shapes[0]);
+#ifdef MHC_REPLAY
+    const uint32_t rows = slots[kEncoderCount];
+    const uint32_t count = slots[kDecoderCount];
+    if (rows > ReplayPlan::kMaxRows || rows > prev_rows || rows > res_rows ||
+        count > mhc_tensor(slots, kQuery)->shapes[0] || count > mhc_tensor(slots, kReplayRows)->shapes[0] ||
+        count > mhc_tensor(slots, kHcScales)->shapes[1])
+        trap();
+    if (rows > 0)
+        normalize_mhc(slots, rows);
+#if defined(__DAV_VEC__)
+    clear_replay_padding(slots, rows);
+#endif
+#else
+    const uint32_t rows = prev_rows < res_rows ? prev_rows : res_rows;
+    if (rows == 0)
+        return;
+    normalize_mhc(slots, rows);
+#endif
+#if defined(MHC_QKV) || defined(MEGA_MHC_GATE)
+#if defined(__DAV_VEC__)
+    // Publish all normalized rows before projection reuses the HC workspace.
+    asc_sync_inter_arrive(PIPE_MTE3, kProjectionRowsReady);
+    asc_sync_inter_wait(PIPE_MTE3, kProjectionRowsReady);
+    asc_sync_intra_arrive(PIPE_MTE3, kProjectionInputReady + 16 * get_sub_block_id(slots));
+#endif
+    // Prefetch the projection code after the normalization handoff.
+    const int64_t projection_pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
+    asc_icache_preload(reinterpret_cast<void*>(projection_pc), 4);
+#ifdef MHC_QKV
+    project_query(slots);
+#else
+    project_gate(slots);
+#endif
+#endif
 }

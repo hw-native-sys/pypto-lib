@@ -27,14 +27,15 @@ from .config import (
 # model config
 D = M.hidden_size
 HEAD_DIM = M.head_dim
+NORM_EPS = M.rms_norm_eps
 STATE_WIDTH = 2 * M.head_dim
 
 # tiling
 C1A_PROJ_M_TILE = 16
-C1A_PROJ_N_TILE = 64
-C1A_PROJ_K_TILE = 512
+C1A_PROJ_N_TILE = 32
+C1A_PROJ_K_TILE = 1024
 C2A_PROJ_M_TILE = 16
-C2A_PROJ_K_TILE = 256
+C2A_PROJ_K_TILE = 1024
 
 
 @pl.jit.inline(auto_scope=False)
@@ -97,7 +98,7 @@ def _c1a_publish_normalize(
             sum_one = pl.reg.reduce_sum(summed, full, reassoc=True)
             scalar_mask = pl.reg.full_mask(lanes=1)
             mean = pl.reg.muls(sum_one, 1.0 / 512.0, scalar_mask)
-            rms = pl.reg.sqrt(pl.reg.adds(mean, 1e-6, scalar_mask), scalar_mask)
+            rms = pl.reg.sqrt(pl.reg.adds(mean, NORM_EPS, scalar_mask), scalar_mask)
             inverse_one = pl.reg.div(pl.reg.broadcast(1.0, lanes=1, dtype=pl.FP32), rms, scalar_mask)
             inverse = pl.reg.broadcast(inverse_one, lanes=64, dtype=pl.FP32)
             for segment in pl.hardware_loop(8):
@@ -145,7 +146,7 @@ def _c1a_publish_quantize(
     with pl.reg_scope(auto_sync=False):
         full = pl.reg.full_mask(lanes=64)
         lower = pl.reg.active_mask(32, lanes=64)
-        scale_mask = pl.reg.full_mask(lanes=32)
+        scale_indices = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT16)
         full16 = pl.reg.full_mask(lanes=128)
         lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
         group_indices = pl.reg.shift_rights(lane, 4, full)
@@ -158,8 +159,9 @@ def _c1a_publish_quantize(
                 bf_max = pl.reg.interpret_cast(compact, dtype=pl.BF16)
                 _maxima_write = pl.reg.store(maxima, row * 32 + chunk * 8, bf_max)
             pl.reg.mem_bar("VST_VLD")
-            maximum = pl.reg.convert(pl.reg.load(maxima, row * 32, lanes=32), dtype=pl.FP32)
-            scale32 = pl.reg.maximums(pl.reg.muls(maximum, 1.0 / 6.0, scale_mask), 0.001953125, scale_mask)
+            row_maxima = pl.reg.gather(maxima, scale_indices, lower, base_offset=row * 32)
+            maximum = pl.reg.convert(row_maxima, dtype=pl.FP32)
+            scale32 = pl.reg.maximums(pl.reg.muls(maximum, 1.0 / 6.0, lower), 0.001953125, lower)
             bf_scale = pl.reg.convert(scale32, dtype=pl.BF16, rounding="R", saturate=False)
             _factors_write = pl.reg.store(factors, row * 64, bf_scale)
             rounded_scale = pl.reg.convert(bf_scale, dtype=pl.FP32)
@@ -413,13 +415,12 @@ def c2a_compressor_project(
         for block in pl.range(worker, blocks, workers):
             row = block // (2 * HEAD_DIM // n_tile) * C2A_PROJ_M_TILE
             rows = pl.min(C2A_PROJ_M_TILE, num_tokens - row)
-            for panel in pl.unroll(2 * HEAD_DIM // n_tile):
-                if block % (2 * HEAD_DIM // n_tile) == panel:
-                    col = panel % (HEAD_DIM // n_tile) * n_tile
-                    if panel < HEAD_DIM // n_tile:
-                        kv_out = _c2a_compressor_project_tile(x, wkv, kv_out, row, col, rows, n_tile, weight_cache)
-                    else:
-                        score_out = _c2a_compressor_project_tile(x, wgate, score_out, row, col, rows, n_tile, weight_cache)
+            panel = block % (2 * HEAD_DIM // n_tile)
+            col = panel % (HEAD_DIM // n_tile) * n_tile
+            if panel < HEAD_DIM // n_tile:
+                kv_out = _c2a_compressor_project_tile(x, wkv, kv_out, row, col, rows, n_tile, weight_cache)
+            else:
+                score_out = _c2a_compressor_project_tile(x, wgate, score_out, row, col, rows, n_tile, weight_cache)
     return kv_out, score_out
 
 
@@ -478,7 +479,7 @@ def _pool_normalize(
         reduced = pl.reg.reduce_sum(partials, active, reassoc=True)
         reduced = pl.reg.broadcast(reduced, lanes=64, dtype=pl.FP32)
         mean_square = pl.reg.muls(reduced, 1.0 / 512.0, full)
-        variance = pl.reg.adds(mean_square, 1e-06, full)
+        variance = pl.reg.adds(mean_square, NORM_EPS, full)
         one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
         reciprocal = pl.reg.div(one, variance, full)
         root = pl.reg.sqrt(reciprocal, full)

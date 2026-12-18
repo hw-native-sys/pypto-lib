@@ -55,6 +55,7 @@ TOPK_CACHE_TILE = SCORE_SHARD_CACHE
 
 from lightning_indexer import (
     ATTENTION, POOL, LI_SOURCE, LI_INCLUDES,
+    golden_index_weighted_sum, golden_select,
     prepare_score_metadata, score_paged,
     alloc_sparse_reindex_plan, prepare_sparse_reindex_plan, score_sparse_reindex,
 )
@@ -1748,9 +1749,10 @@ def score_reindex(
         clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, compact = alloc_sparse_reindex_plan(
             tokens, pool_cap,
         )
+        ready = pl.system.task_invalid()
         prepare_sparse_reindex_plan(
             pool_ids, counts, lengths, ids, table, keys,
-            clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, active,
+            clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, active, ready,
         )
         score_sparse_reindex(
             query, query_scale, weights, keys, scales, table, ids, lengths,
@@ -3172,90 +3174,10 @@ def qli_validation(
     )
 
 
-import numpy as np
 import torch
-from qkv_proj_rope import golden_rope_tail, golden_rope_interleave
+from qkv_proj_rope import golden_rope_tail
 from quant import dequantize_mxfp4_cache, golden_index_query_fp4
 from gemm import golden_mxfp8_linear_grouped_sum
-from rmsnorm import golden_rms_norm
-
-
-def _compact(keys, indices, keep):
-    cutoff = np.partition(keys, len(keys) - keep)[len(keys) - keep]
-    greater = keys > cutoff
-    equal = keys == cutoff
-    equal_limit = keep - np.count_nonzero(greater)
-    selected = greater | (equal & (np.cumsum(equal) <= equal_limit))
-    return keys[selected], indices[selected], cutoff
-
-
-def _select_row(bits, keep, sorted_index):
-    length = len(bits)
-    if np.any(((bits & 0x7f80) == 0x7f80) & ((bits & 0x7f) != 0)):
-        raise ValueError('DeepSelect aborts on NaN inputs')
-    if length <= keep:
-        return np.pad(np.arange(length, dtype=np.int32), (0, keep-length), constant_values=-1)
-    keys = bits ^ np.where((bits & 0x8000) != 0, 0xffff, 0x8000).astype(np.uint16)
-    if keep <= 512:
-        warmup, capacity, filtered = 2, 512, 4096 if length <= 32832 else 1536
-    elif keep <= 1024:
-        warmup, capacity, filtered = 3, 1024, 3072 if length <= 36800 else 2560
-    else:
-        warmup, capacity, filtered = 4, 4096, 2560 if length <= 10432 else 3072
-    page_size = 2048
-    pages = (length + page_size - 1) // page_size
-    size = max(0, pages - 2)
-    seed = sum(int(value) << (16*i) for i, value in enumerate(bits[:4])) ^ length
-    seed0 = seed & 0xffff
-    seed1 = ((seed >> 16) & 0xffff) % max(1, size)
-
-    def page(logical):
-        if pages <= warmup:
-            first = logical * page_size
-            return np.arange(first, min(first + page_size, length), dtype=np.int32)
-        tail_start = ((length-page_size+127)//128)*128
-        if logical == warmup-1:
-            return np.arange(tail_start, length, dtype=np.int32)
-        if logical == pages-1:
-            return np.arange((pages-2)*page_size, tail_start, dtype=np.int32)
-        value = logical if logical < warmup-1 else logical-1
-        value = (value*65537 + seed0) % size
-        value = seed1-value if value <= seed1 else size+seed1-value
-        first = ((value*65521 + seed1) % size)*page_size
-        return np.arange(first, first+page_size, dtype=np.int32)
-
-    warmup_count = min(warmup, pages)
-    indices = np.concatenate([page(i) for i in range(warmup_count)])
-    selected_keys, indices, cutoff = _compact(keys[indices], indices, keep)
-    for start in range(warmup_count, pages, 8):
-        scanned = np.concatenate([page(i) for i in range(start, min(start+8, pages))])
-        scanned_keys = keys[scanned]
-        selected = scanned_keys > cutoff
-        # Numeric BF16 comparisons treat the two signed zero encodings as equal.
-        if cutoff == 0x7fff:
-            selected &= scanned_keys != 0x8000
-        accepted = scanned[selected]
-        indices = np.concatenate((indices, accepted))
-        selected_keys = np.concatenate((selected_keys, keys[accepted]))
-        padding = (-len(indices)) % 16
-        if padding:
-            indices = np.pad(indices, (0, padding), constant_values=-1)
-            selected_keys = np.pad(selected_keys, (0, padding), constant_values=0x007f)
-        if len(indices) > capacity+filtered or start+8 >= pages:
-            selected_keys, indices, cutoff = _compact(selected_keys, indices, keep)
-    if sorted_index:
-        indices.sort()
-    return indices
-
-
-def golden_select(scores, lengths, keep=512, sorted_index=False, num_tokens=None):
-    values = scores.detach().to(torch.bfloat16).contiguous().view(torch.int16).numpy().view(np.uint16)
-    active = len(values) if num_tokens is None else max(0, min(len(values), int(num_tokens)))
-    result = np.full((len(values), keep), -1, dtype=np.int32)
-    for row in range(active):
-        length = max(0, min(int(lengths[row]), values.shape[1]))
-        result[row] = _select_row(values[row, :length], keep, sorted_index)
-    return torch.from_numpy(result)
 
 
 def golden_select_qli(scores, physical, lengths, *, pool_capacity=0, sorted_index=False, num_tokens=None):
@@ -3353,32 +3275,6 @@ def mapped_fp4_cache_compare(
         return True, ""
 
     return compare
-
-
-def golden_index_key(
-    latent: torch.Tensor,
-    wk: torch.Tensor,
-    norm_weight: torch.Tensor,
-    cos: torch.Tensor,
-    sin: torch.Tensor,
-) -> torch.Tensor:
-    """Project an unrotated compressor latent into a rotated index key."""
-    from quant import unpack_bf16_nz
-
-    projected = torch.matmul(latent.float(), unpack_bf16_nz(wk).float()).to(latent.dtype)
-    key = golden_rms_norm(projected, norm_weight)
-    rd = cos.shape[-1] * 2
-    return torch.cat((key[..., :-rd], golden_rope_interleave(key[..., -rd:], cos, sin)), dim=-1)
-
-
-def golden_index_weighted_sum(dots, weights):
-    """Accumulate heads in order with one BF16 rounding per fused multiply-add."""
-    values = torch.zeros(dots.shape[1:], dtype=torch.bfloat16, device=dots.device)
-    positive = dots.relu().double()
-    head_weights = weights.double()
-    for head in range(dots.shape[0]):
-        values = (positive[head] * head_weights[head].unsqueeze(-1) + values.double()).bfloat16()
-    return values.float()
 
 
 def _golden_paged_index_scores(query, weights, keys, table, request_ids, lengths, *, page_rows=128):
@@ -3663,8 +3559,11 @@ if __name__ == "__main__":
             for history in (513, retention, retention + 1):
                 cases.append((page_modes[0], 1, 1, history, [True], [sort_modes[0]]))
         if False in candidate_modes and False in sort_modes:
-            # First active-row count above the small metadata scan's shared-memory budget.
+            # Long runs, four-token decode, and both sides of the compact metadata limit.
             cases.append((page_modes[0], 3, 329, 513, [False], [False]))
+            cases.append((page_modes[0], 256, 4, 513, [False], [False]))
+            cases.append((page_modes[0], 3, 438, 513, [False], [False]))
+            cases.append((page_modes[0], 5, 263, 513, [False], [False]))
     for page_rows, batch, sequence, history, pools, sorts in cases:
         for candidates in pools:
             for sorted_index in sorts:

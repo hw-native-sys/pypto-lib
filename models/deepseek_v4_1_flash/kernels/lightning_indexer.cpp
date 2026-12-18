@@ -28,6 +28,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
+// AICore's text-only loader rejects allocated .rodata sections; disable
+// device-side assert strings from asc_assert.h when compiling for AICore.
+#if defined(__CCE_AICORE__) && !defined(NDEBUG)
+#define NDEBUG
+#endif
+
 #ifdef __cpp_concepts
 #undef __cpp_concepts
 #endif
@@ -2389,7 +2395,7 @@ __aicore__ inline void paged_sparse_mqa_logits_core(
     __gm__ uint8_t* raw_data, uint64_t data_page_stride,
     __gm__ uint8_t* raw_sf, uint64_t sf_page_stride,
     __gm__ uint8_t* compact, __gm__ bfloat16_t* weights, __gm__ bfloat16_t* logits,
-    __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits
+    __gm__ uint32_t* physical_kv_token_starts, __gm__ uint16_t* mapping, __gm__ uint32_t* kv_splits, uint32_t split_capacity
 ) {
     using qk_dtype_t = std::conditional_t<kIsFP4, float4_e2m1x2_t, float8_e4m3_t>;
     constexpr uint32_t kHeadPitch = (kNumHeads + 15) / 16 * 16;
@@ -2426,11 +2432,19 @@ __aicore__ inline void paged_sparse_mqa_logits_core(
     static_assert(l1_sf_kv.offset(kNumKVStages) <= L1SizeBytes);
     static_assert(single.offset(4) <= L0ASizeBytes && l0c.offset(2) <= L0CSizeBytes);
 
-    const auto ranges = reinterpret_cast<__gm__ SplitKVRange*>(kv_splits);
-    const uint32_t first_begin = ranges[2 * core_id].begin, second_begin = ranges[2 * core_id + 1].begin;
-    const uint32_t num_first_kv_splits = ranges[2 * core_id].end - first_begin;
-    const uint64_t num_kv_splits = num_first_kv_splits + static_cast<uint64_t>(ranges[2 * core_id + 1].end - second_begin);
-    const auto kv_split_records = reinterpret_cast<__gm__ SplitKV*>(ranges + 2 * kNumAICores);
+    // Each producer publishes the begin and end of its half as one word.
+    // Observe the pair together before deriving an address from either field.
+    auto ranges = reinterpret_cast<__gm__ uint64_t*>(kv_splits) + 2 * core_id;
+    const uint64_t first = asc_load_dev(ranges);
+    const uint64_t second = asc_load_dev(ranges + 1);
+    const uint32_t first_begin = first, first_end = first >> 32;
+    const uint32_t second_begin = second, second_end = second >> 32;
+    if (first_begin > first_end || first_end > split_capacity ||
+        second_begin > second_end || second_end > split_capacity)
+        trap();
+    const uint32_t num_first_kv_splits = first_end - first_begin;
+    const uint64_t num_kv_splits = num_first_kv_splits + static_cast<uint64_t>(second_end - second_begin);
+    const auto kv_split_records = reinterpret_cast<__gm__ SplitKV*>(kv_splits + 4 * kNumAICores);
     const auto get_kv_split = [&](uint64_t kv_split_idx) __aicore__ {
         return kv_split_records + (kv_split_idx < num_first_kv_splits ? first_begin + kv_split_idx : second_begin + kv_split_idx - num_first_kv_splits);
     };
@@ -2785,6 +2799,17 @@ static __aicore__ __attribute__((noinline)) void run_reindex_score(__gm__ int64_
     sync_intra_core();
     const uint64_t saved_ctrl = get_ctrl();
     asc_init();
+    // The plan is produced by other vector cores. Its scalar descriptors
+    // may occupy addresses used by a preceding step.
+    asc_dcci_entire_out();
+    asc_sync_data_barrier(DSB_DDR);
+    // Two range pairs per cluster precede the split records.
+    constexpr uint32_t header_words = 4 * kNumAICores;
+    const auto split_tensor = reinterpret_cast<__gm__ Tensor*>(args[7]);
+    const uint32_t split_words = static_cast<uint32_t>(split_tensor->shapes[0]);
+    if (split_words < header_words)
+        trap();
+    const uint32_t split_capacity = (split_words - header_words) / kSplitKVWords;
     const uint32_t weights_stride = static_cast<uint32_t>(weights_t->strides[0]);
     const uint32_t logits_stride = static_cast<uint32_t>(logits_t->strides[0]);
     const uint64_t data_page_stride = static_cast<uint64_t>(key->strides[0]);
@@ -2800,7 +2825,7 @@ static __aicore__ __attribute__((noinline)) void run_reindex_score(__gm__ int64_
                 data<uint8_t>(args, 4), sf_page_stride,
                 data<uint8_t>(args, 8), data<bfloat16_t>(args, 2), data<bfloat16_t>(args, 9),
                 data<uint32_t>(args, 5), reinterpret_cast<__gm__ uint16_t*>(data<int16_t>(args, 6)),
-                data<uint32_t>(args, 7));
+                data<uint32_t>(args, 7), split_capacity);
         } else {
             paged_sparse_mqa_logits_core<kFirst, true, 32, 8, 128>(
                 core_id, subblock_id, weights_stride, logits_stride,
@@ -2809,7 +2834,7 @@ static __aicore__ __attribute__((noinline)) void run_reindex_score(__gm__ int64_
                 data<uint8_t>(args, 4), sf_page_stride,
                 data<uint8_t>(args, 8), data<bfloat16_t>(args, 2), data<bfloat16_t>(args, 9),
                 data<uint32_t>(args, 5), reinterpret_cast<__gm__ uint16_t*>(data<int16_t>(args, 6)),
-                data<uint32_t>(args, 7));
+                data<uint32_t>(args, 7), split_capacity);
         }
     }
     asc_sync();
@@ -5180,7 +5205,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumPagedMQAMetadataThreads) inline voi
     uint32_t num_q_tokens,
     __gm__ uint32_t* context_lens, __gm__ uint32_t* indices,
     __ubuf__ uint32_t* metadata_ub,
-    __ubuf__ uint32_t* prefix, __ubuf__ uint32_t* request_starts,
+    __ubuf__ uint32_t* prefix, __ubuf__ uint16_t* request_starts,
     __ubuf__ uint32_t* warp_sums
 ) {
     const uint32_t thread_idx = threadIdx.x;
@@ -5206,7 +5231,7 @@ __simt_vf__ __aicore__ __launch_bounds__(kNumPagedMQAMetadataThreads) inline voi
     const uint32_t num_requests = warp_sums[kNumPagedMQAMetadataWarps - 1];
     for (uint32_t q_token_idx = q_token_begin_idx; q_token_idx < q_token_end_idx; ++q_token_idx) {
         if (prefix[q_token_idx])
-            request_starts[request_idx++] = q_token_idx;
+            request_starts[request_idx++] = static_cast<uint16_t>(q_token_idx);
     }
     asc_syncthreads();
     for (uint32_t request_idx = thread_idx; request_idx < num_requests; request_idx += kNumPagedMQAMetadataThreads) {
@@ -5317,12 +5342,16 @@ static __aicore__ __attribute__((noinline)) void prepare_metadata(__gm__ int64_t
     // The persistent AIV SIMT entry provides an 8 KiB shared UB window.
     constexpr uint32_t scratch_bytes = 8 * 1024;
     static_assert(scratch_bytes <= UBSizeBytes, "UB overflow");
-    const uint64_t offset = aligned((2ull * active + kNumPagedMQAMetadataWarps) * sizeof(uint32_t), 32ull);
+    // Only request starts index this short array. Keep cumulative costs
+    // in 32 bits and store row offsets in 16 bits so 1024 rows fit.
+    static_assert(scratch_bytes / sizeof(uint16_t) < (1u << 16));
+    const uint64_t scan_bytes = (uint64_t(active) + kNumPagedMQAMetadataWarps) * sizeof(uint32_t);
+    const uint64_t offset = aligned(scan_bytes + uint64_t(active) * sizeof(uint16_t), 32ull);
     auto metadata_ub = reinterpret_cast<__ubuf__ uint32_t*>(0);
     if (offset + metadata_bytes <= scratch_bytes) {
         auto prefix = reinterpret_cast<__ubuf__ uint32_t*>(0);
-        auto starts = prefix + active;
-        auto sums = starts + active;
+        auto sums = prefix + active;
+        auto starts = reinterpret_cast<__ubuf__ uint16_t*>(sums + kNumPagedMQAMetadataWarps);
         metadata_ub = reinterpret_cast<__ubuf__ uint32_t*>(offset);
         asc_vf_call<paged_mqa_logits_metadata_vf<512, 2, 32>>(
             cce::dim3(kNumPagedMQAMetadataThreads), active, data<uint32_t>(args, 1),
@@ -5846,8 +5875,10 @@ __simt_vf__ __launch_bounds__(32) inline void publish_kv_split_range_vf(
     __gm__ SplitKVRange* range, __ubuf__ volatile LocalHeader* ub_header
 ) {
     if (threadIdx.x == 0) {
-        range->begin = ub_header->kv_split_begin;
-        range->end = ub_header->kv_split_end;
+        const uint64_t bounds = static_cast<uint64_t>(ub_header->kv_split_begin) |
+                                (static_cast<uint64_t>(ub_header->kv_split_end) << 32);
+        asc_stcg(reinterpret_cast<__gm__ uint64_t*>(range), bounds);
+        asc_threadfence();
     }
 }
 

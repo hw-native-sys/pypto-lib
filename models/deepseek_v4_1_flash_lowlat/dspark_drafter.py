@@ -89,8 +89,10 @@ def dspark_proj(
         pl.store(pl.reshape(scale, [1, 128]), [0, block * 128], scales)
     weight_nz: pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN, pl.NZ] = main_proj_weight[:, :]
     for block in pl.spmd(D // 160, name_hint="dspark_proj"):
-        acc = mx_projection_tile(payload, scales, weight_nz, main_proj_scale, 0, 0, block * 160,
-                                 MAIN_IN, 256, 160, banks=1, batched_nz=False, scale_slot=0)
+        acc = mx_projection_tile(
+            payload, scales, weight_nz, main_proj_scale, 0, 0, block * 160,
+            MAIN_IN, 384, 160, banks=1, batched_nz=False, scale_slot=0,
+        )
         pl.store(acc, [0, block * 160], projected)
     return projected
 

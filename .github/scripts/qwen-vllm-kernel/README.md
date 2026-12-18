@@ -6,24 +6,47 @@ and asynchronous scheduling. Each case writes its own log and result JSON. Async
 cohorts in the same Engine and check cumulative decode and replay counts.
 CPU adapter validation runs before compilation and device allocation.
 
-## Async capture overlap
+## Async input preparation
 
 `setup_runtime.sh` applies the Lib-owned selection and replay hooks to a
 fresh checkout of the pinned vLLM-Ascend revision before installation.
-The patch digest accompanies the source revisions. Only the two async
-capture cases opt in with `kernel.capture_overlap=true`. The smoke checks
-that preparation was submitted on the separate stream and identity selection
-ran. The `prepared` count measures submissions, not temporal overlap. To
-measure overlap, compare device timestamps for replay N and preparation
+The patch digest accompanies the source revisions. Async eager cases opt
+in with `kernel.eager_overlap=true` and async capture cases with
+`kernel.capture_overlap=true`. Both flags default to false. Each async cohort
+must increase both the preparation-stream and identity-selection counters,
+including after the second prefill. `prepared` measures submissions, not temporal overlap. To
+measure overlap, compare device timestamps for decode N and preparation
 N+1 with the same KV audits enabled in both configurations.
 
 For full B16 decode, four staging slots protect pinned host copies. The
 preparation stream waits for the preceding input staging event, and the
-replay stream waits for prepared metadata and the previous sampling or
+main stream waits for prepared metadata and the previous sampling or
 output copy. Sampling on another stream waits for logits recorded after
 model execution. A new stream or prefill invalidates the staging anchor.
 Unproven indices retain the gather. Without a verified recording and a
 safe sampling contract, replay retains the native barrier.
+
+Eager initializes the kernel on the main stream. The first eligible step
+establishes an event after staging the input IDs and KV metadata. Later
+steps can prepare metadata on the separate stream while input IDs stay
+on the main stream. This event does not signal decode completion or
+authorize early successor submission. Eager retains the stock PyPTO call
+and, by default, per-step KV checks.
+
+## Timing async eager decode
+
+First qualify the workload with the default checks. For a separate timing
+run with trusted inputs, start a fresh Engine with `async_scheduling=True`
+and set `experimental_async_eager`, `eager_overlap` and `eager_timing` to
+`True` in `additional_config["kernel"]`. Keep the same cache, scheduler,
+runtime and requests. Use a PyPTO revision containing #3879 so retiring a
+completed call does not wait for later work on the same stream.
+
+`eager_timing` skips the host readback and validation of page IDs, slot
+mappings and K/V address ranges on every decode step. Invalid or overlapping
+pages may go undetected. Check output tokens and termination independently.
+Worker stats report `eager_timing=True` and zero audited steps and ranges.
+This mode cannot qualify a smoke run and is rejected for capture and sync.
 
 ## Request acceptance
 

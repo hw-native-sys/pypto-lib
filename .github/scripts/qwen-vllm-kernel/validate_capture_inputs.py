@@ -8,12 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """CPU checks for capture staging, sampling permits and stream ownership."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import TestCase, main
 from unittest.mock import patch
 
 import torch
-from capture_inputs import CaptureInputs, permits_borrowed_logits
+from capture_inputs import CaptureInputs, EagerInputs, permits_borrowed_logits
 from capture_overlap import IdentityProof, StageRing, replay_barrier_required
 
 
@@ -45,6 +46,113 @@ def _greedy_metadata():
 
 
 class CaptureInputsValidation(TestCase):
+    def test_sampling_completion_failure_invalidates_anchor(self):
+        trace = []
+        main_stream = SimpleNamespace(synchronize=lambda: trace.append("main"))
+        prep = SimpleNamespace(synchronize=lambda: trace.append("prep"))
+        copy = SimpleNamespace(synchronize=lambda: trace.append("copy"))
+        runner = SimpleNamespace(device=0, async_output_copy_stream=copy)
+        npu = SimpleNamespace(Event=_Completion, Stream=lambda device: prep)
+        with patch.object(torch, "npu", npu, create=True):
+            policy = EagerInputs(runner)
+            policy.main = main_stream
+            policy.ring.staged(policy.ring.acquire(1, 0), main_stream)
+            policy.consumer_recorded = True
+            with patch.object(policy.consumer_done, "record", side_effect=RuntimeError("record failed")):
+                with self.assertRaisesRegex(RuntimeError, "record failed"):
+                    policy.sampled(SimpleNamespace(async_copy_ready_event=object()))
+            self.assertEqual(trace, ["prep", "main", "copy"])
+            self.assertIsNone(policy.ring.anchor)
+            self.assertFalse(policy.consumer_recorded)
+
+    def test_eager_prepare_failure_drains_before_reuse(self):
+        waits = []
+        prep = SimpleNamespace(wait_event=waits.append, synchronize=lambda: waits.append("prep"))
+        main = SimpleNamespace(synchronize=lambda: waits.append("main"))
+        runner = SimpleNamespace(device=0, input_batch=SimpleNamespace(sampling_metadata=_greedy_metadata()))
+        npu = SimpleNamespace(Event=_Completion, Stream=lambda device: prep, stream=nullcontext)
+        with patch.object(torch, "npu", npu, create=True):
+            policy = EagerInputs(runner, capacity=2)
+            policy.main = main
+            first = policy.ring.acquire(1, 0)
+            policy.ring.staged(first, main)
+            policy.slot = second = policy.ring.acquire(1, 0)
+
+            def fail():
+                raise RuntimeError("after enqueue")
+
+            with self.assertRaisesRegex(RuntimeError, "after enqueue"):
+                policy.prepare(fail)
+            self.assertEqual(second.ready.records, [prep])
+            self.assertFalse(policy.preparing)
+            self.assertTrue(second.leased)
+            policy.abort()
+            self.assertEqual(waits, [first.done, "prep", "main"])
+            self.assertTrue(second.ready.query())
+            self.assertFalse(second.leased)
+            self.assertIsNone(policy.ring.anchor)
+            self.assertIsNone(policy.slot)
+
+    def test_eager_staging_orders_metadata_without_graph_recording(self):
+        trace = []
+
+        class Stream:
+            def __init__(self, stream_id):
+                self.stream_id = stream_id
+
+            def wait_event(self, event):
+                trace.append((self.stream_id, event))
+
+            def synchronize(self):
+                trace.append((self.stream_id, "sync"))
+
+        main, prep = Stream(1), Stream(2)
+        npu = SimpleNamespace(Event=_Completion, Stream=lambda device: prep, current_stream=lambda _: main,
+                              stream=lambda stream: nullcontext(stream))
+        batch = SimpleNamespace(num_reqs=16, prev_sampled_token_ids=object(), sampling_metadata=_greedy_metadata())
+        runner = SimpleNamespace(device=0, model=SimpleNamespace(kernel=None), input_batch=batch,
+                                 pcp_size=1, dcp_size=1, use_async_spec_decode=False, speculative_config=None,
+                                 uses_mrope=False, uses_xdrope_dim=0, use_compress=False, lora_config=None,
+                                 num_accepted_tokens_event=None, with_prefill=False)
+        step = SimpleNamespace(total_num_scheduled_tokens=16, scheduled_new_reqs=[], scheduled_spec_decode_tokens={},
+                               num_scheduled_tokens=dict.fromkeys(range(16), 1), has_structured_output_requests=False)
+        with patch.object(torch, "npu", npu, create=True):
+            policy = EagerInputs(runner)
+            self.assertFalse(policy.begin(step))
+            runner.model.kernel = SimpleNamespace(closed=False)
+            self.assertTrue(policy.begin(step))
+            policy.prepare(lambda: None)
+            policy.stage_complete()
+            anchor = policy.slot.done
+            policy.finish()
+            self.assertFalse(trace)
+            self.assertTrue(policy.begin(step))
+
+            def prepare():
+                with policy.input_ids_context() as stream:
+                    trace.append((stream.stream_id, "ids"))
+                return policy.produce_indices(torch.arange(1, 17), [1] * 16, range(17))
+
+            indices = policy.prepare(prepare)
+            self.assertEqual(trace, [(2, anchor), (1, "ids"), (1, policy.slot.ready)])
+            self.assertEqual(policy.slot.ready.records, [prep])
+            policy.stage_complete()
+            output = torch.arange(32, dtype=torch.float32).view(16, 2)
+            self.assertIs(policy.select(output, indices, output), output)
+            indices[0] = 1
+            self.assertTrue(torch.equal(policy.select(output, indices, output), output[indices]))
+            policy.finish()
+            main = Stream(3)
+            self.assertTrue(policy.begin(step))
+            self.assertIsNone(policy.ring.anchor)
+            policy.native_complete()
+            policy.finish()
+            step.scheduled_new_reqs = [object()]
+            self.assertFalse(policy.begin(step))
+            policy.close()
+            self.assertTrue(policy.ring.closed)
+            self.assertEqual(trace[-2:], [(2, "sync"), (3, "sync")])
+
     def test_bounded_slots_and_backpressure(self):
         ring = StageRing(_Completion, capacity=2)
         first = ring.acquire(1, 0)

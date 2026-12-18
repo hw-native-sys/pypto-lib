@@ -728,6 +728,10 @@ constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
 constexpr uint32_t kNumMaxExperts = 1024, kNumMaxLocalExperts = 512;
 constexpr uint32_t kMaxNumRanks = 8;
 constexpr uint32_t kMaxTokensPerRank = 8192;
+// A full 256-request decode verifies four rows per request. Keep this
+// bound common to Cube scheduling, vector dispatch and the combine mask.
+constexpr uint32_t kLowLatencyTokenLimit = 1024;
+static_assert(kLowLatencyTokenLimit <= kMaxTokensPerRank);
 constexpr uint32_t kV41NumSharedExperts = 1;
 constexpr uint32_t kV41Hidden = 5120;
 constexpr uint32_t kV41IntermediateHidden = 2304;
@@ -1052,14 +1056,19 @@ using RouteId = uint32_t;
 __simt_callee__ __aicore__ constexpr uint32_t get_src_m_stride(uint32_t num_tokens, uint32_t num_src_ranks) {
     if (num_src_ranks <= 1)
         return 1;
-    for (uint32_t stride = simt::ceil_div(num_tokens, num_src_ranks);; ++ stride) {
-        uint32_t a = stride, b = num_tokens;
-        while (b != 0) {
+    // Only an odd stride can visit every row of an even-sized expert.
+    const uint32_t first = num_src_ranks == 8 ? (num_tokens + 7) / 8 : simt::ceil_div(num_tokens, num_src_ranks);
+    const uint32_t odd_only = 1u - (num_tokens & 1u);
+    for (uint32_t stride = first | odd_only;; stride += 1u + odd_only) {
+        // gcd(s, n) == gcd(s, s * ranks - n). The latter starts
+        // with less than two rank groups of excess rows.
+        uint32_t a = stride, b = stride * num_src_ranks - num_tokens;
+        while (b > 1) {
             const uint32_t remainder = a % b;
             a = b;
             b = remainder;
         }
-        if (a == 1)
+        if (b == 1 || a == 1)
             return stride;
     }
 }
@@ -1153,9 +1162,18 @@ void build_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_idx, __gm
                     uint32_t num_tokens, uint32_t rank_idx, uint32_t core_idx, uint32_t active_cores,
                     uint32_t num_ranks, uint32_t local_experts, uint32_t max_tokens,
                     __ubuf__ const int64_t* ub_offsets, __gm__ int32_t* cumulative_local_expert_recv_stats) {
+#if defined(MEGA_MHC_FFN)
+    // This SIMT function is compiled separately from the entry that
+    // checks the physical layout. Retain its constant workspace offsets.
+    const layout::Workspace<kNumTopk> kWorkspace(
+        layout::Config<kNumTopk>(kFfnPeers, kFfnPeers * kFfnLocal, kFfnRows));
+    const auto& kConfig = kWorkspace.config;
+    constexpr uint32_t kNumExpertsPerRank = kFfnLocal;
+#else
     const layout::Workspace<kNumTopk> kWorkspace(layout::Config<kNumTopk>(num_ranks, num_ranks * local_experts, max_tokens));
     const auto& kConfig = kWorkspace.config;
     const uint32_t kNumExpertsPerRank = local_experts;
+#endif
     constexpr uint32_t kNumCountsPerSector = kL2SectorBytes / sizeof(uint32_t);
     const uint32_t cohort_cores = kFullTopology ? kNumAICores : active_cores;
     const uint32_t num_metadata_cores = min(max(kConfig.num_ranks, simt::ceil_div(kConfig.num_experts, kNumCountsPerSector)), cohort_cores);
@@ -2034,7 +2052,6 @@ constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kL1AEmpty{0}, kSFEmpty{kNumL1AStages};
 static_assert(kNumL1AStages + kNumSFStages <= 8);
 constexpr IntraBlockEvent<0> kL1BFull{0}, kL1BEmpty{0};
 
-constexpr uint32_t kNumFP4Stages = 4;
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kFP4Full{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kFP4Empty{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kNZFull{0};
@@ -2089,7 +2106,7 @@ struct CombineReduceState {
     uint32_t blocking_rank_idx = 0;
     uint64_t combine_ready_prefix[layout::kMaxNumRanks]{};
 
-    uint32_t reduced_token_mask[ceil_div(kLowLatency ? 512u : layout::kMaxTokensPerRank,
+    uint32_t reduced_token_mask[ceil_div(kLowLatency ? layout::kLowLatencyTokenLimit : layout::kMaxTokensPerRank,
         2 * CoreTopology<kFullTopology>::kMinCores * kNumBitsPerWord)]{};
 };
 
@@ -2254,15 +2271,32 @@ __aicore__ __attribute__((always_inline)) inline bool advance_combine_reduce(
 #endif
                     // Bit 0 is shared expert; bits 1..num_topk are TopK 0..num_topk-1 in public FP32 order.
                     uint32_t valid = uint32_t{kHasSharedExperts};
-                    #pragma unroll
-                    for (uint32_t i = 0; i < ConfigT::num_topk; ++ i) {
-                        const uint32_t expert_idx = asc_load_dev(
-                            const_cast<__gm__ uint32_t*>(state.local_route_ids + state.token_idx * ConfigT::num_topk + i));
+                    const auto consume = [&](uint32_t i, uint32_t expert_idx) __aicore__ {
                         const uint32_t meta = expert_idx >= kConfig.num_experts ?
                             ~uint32_t{0} : (kConfig.div_local_experts(expert_idx) << 24) | 0x00ffffffu;
                         slot.meta[i] = meta;
                         if (meta != ~uint32_t{0})
                             valid |= 1u << (i + uint32_t{kHasSharedExperts});
+                    };
+                    auto* ids = const_cast<__gm__ uint32_t*>(state.local_route_ids + state.token_idx * ConfigT::num_topk);
+                    // Six contiguous target indices fit three aligned reads. Retain
+                    // the scalar path for other row widths and unaligned views.
+#ifdef MEGA_MHC_FFN
+                    constexpr bool compact = kCompactFfn;
+#else
+                    constexpr bool compact = false;
+#endif
+                    if (compact && ConfigT::num_topk == 6 && (reinterpret_cast<uintptr_t>(ids) & 7u) == 0) {
+                        #pragma unroll
+                        for (uint32_t i = 0; i < ConfigT::num_topk; i += 2) {
+                            const uint64_t routes = asc_load_dev(reinterpret_cast<__gm__ uint64_t*>(ids + i));
+                            consume(i, static_cast<uint32_t>(routes));
+                            consume(i + 1, static_cast<uint32_t>(routes >> 32));
+                        }
+                    } else {
+                        #pragma unroll
+                        for (uint32_t i = 0; i < ConfigT::num_topk; ++i)
+                            consume(i, asc_load_dev(ids + i));
                     }
                     slot.tok = state.token_idx;
                     slot.valid = valid;
@@ -2577,11 +2611,19 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
     using ConfigT = layout::Config<kNumTopk>;
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
 
+    // Streaming Prefill overlaps FP4 expansion with the previous NZ tile's UB-to-L1 copy.
+#if defined(MOE_PREFILL)
+    constexpr uint32_t kNumFP4Stages = kLowLatency ? 4 : 2;
+    constexpr uint32_t kNumNZStages = 2;
+#else
+    constexpr uint32_t kNumFP4Stages = 4;
+    constexpr uint32_t kNumNZStages = kLowLatency ? 2 : 1;
+#endif
     constexpr ub_ptr<uint8_t> ub_fp4(1, L0BSizeBytes / 2);
     constexpr ub_ptr<uint8_t> ub_nz(1, L0BSizeBytes, ub_fp4.offset(kNumFP4Stages));
-    constexpr uint32_t kNumNZStages = kLowLatency ? 2 : 1;
-    constexpr auto ub_reduce_inputs = make_reduce_buffer<kNumTopk>(ub_nz.offset(1));
-    static_assert(ub_nz.offset(kNumNZStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0, "AIV0 UB overflow");
+    constexpr auto ub_reduce_inputs = make_reduce_buffer<kNumTopk>(ub_nz.offset(kNumNZStages));
+    static_assert(ub_nz.offset(kNumNZStages) <= UBSizeBytes && (kLowLatency || ub_reduce_inputs.shape_n > 0),
+                  "AIV0 UB overflow");
 
     notify<PIPE_V, PIPE_MTE2, kNumFP4Stages>(kFP4Empty);
     notify<PIPE_MTE3, PIPE_V, kNumNZStages>(kNZEmpty);
@@ -2649,9 +2691,16 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
             fp4_stage_idx = (fp4_stage_idx + 1) % kNumFP4Stages;
             nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
             l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
-            if constexpr (not kLowLatency)
+            if constexpr (not kLowLatency) {
+#if defined(MOE_PREFILL)
+                // Poll once per routed output tile to keep readiness reads off the K-panel stream.
+                // The final combine_reduce drains any rows still waiting for a peer.
+                if (k_idx + BLOCK_K < num_k)
+                    continue;
+#endif
                 advance_combine_reduce<kNumTopk, kLowLatency, kFullTopology>(
                     kWorkspace, buffer, output, num_tokens, reduce, ub_reduce_inputs, topology, hc_args, dummy_parity, 1);
+            }
         }
     }
 
@@ -3477,6 +3526,7 @@ __aicore__ __attribute__((always_inline)) inline void mega_moe_device(
             asc_sync_inter_wait(PIPE_V, kCombinePushRetiredID);
     } else {
 #ifdef __DAV_VEC__
+#if !defined(MOE_SKIP_OUTPUT_TAIL_ZERO)
         if (input_prepared && num_tokens < kConfig.num_max_tokens_per_rank) {
             const uint32_t first_tail = num_tokens + core_idx;
             if (first_tail < kConfig.num_max_tokens_per_rank) {
@@ -3493,6 +3543,7 @@ __aicore__ __attribute__((always_inline)) inline void mega_moe_device(
                 asc_sync_pipe(PIPE_ALL);
             }
         }
+#endif
 #else
         (void)input_prepared;
 #endif
@@ -3717,9 +3768,11 @@ __aicore__ __attribute__((always_inline)) inline void publish(
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
 
+#if !defined(MOE_SKIP_OUTPUT_TAIL_ZERO)
     zero_output_tail(workspace.config.num_max_tokens_per_rank, output, active, aiv_idx, workers);
     pipe_barrier(PIPE_ALL);
     dsb(DSB_DDR);
+#endif
 #else
     (void)workspace;
     (void)buffer;
@@ -3769,7 +3822,16 @@ __aicore__ __attribute__((always_inline)) inline void publication_fence(
 
 namespace v41_official_entry {
 
-#if defined(MOE_HC_POST)
+#if defined(MEGA_MHC_FFN)
+// The HC prefix supplies normalized rows in the output slab and
+// writes the packed activations directly to the symmetric window.
+constexpr uint32_t kFirstWeightArg = 13;
+constexpr uint32_t kWorkspaceArg = kFirstWeightArg + 12;
+constexpr uint32_t kOutputArg = kFfnOutput;
+constexpr uint32_t kActiveTokensArg = kHcOffsets + 3;
+constexpr uint32_t kPeerTableArg = kActiveTokensArg + 6;
+static_assert(kWorkspaceArg == 25 && kOutputArg == 30 && kPeerTableArg == 41);
+#elif defined(MOE_HC_POST)
 // Decode HC-fused signature:
 // 0: indices, 1: weights, 2..13: expert/shared weights (12), 14: residual,
 // 15: post_mix, 16: residual_mix, 17: workspace, 18: next_hidden,
@@ -3792,14 +3854,16 @@ constexpr uint32_t kWorkspaceArg = 15;
 constexpr uint32_t kOutputArg = 16;
 constexpr uint32_t kActiveTokensArg = 17;
 #endif
+#if !defined(MEGA_MHC_FFN)
 constexpr uint32_t kPreparedRowsArg = kActiveTokensArg + 1;
 constexpr uint32_t kSourceRowArg = kPreparedRowsArg + 1;
-#if defined(MOE_HC_POST)
+#if defined(MOE_HC_POST) || defined(MOE_PREFILL)
 constexpr uint32_t kPeerTableArg = kSourceRowArg + 1;
 #else
 // Zero selects ordinary banks. A one-based layer selects the immutable W13 descriptor pair.
 constexpr uint32_t kNativeLayerArg = kSourceRowArg + 1;
 constexpr uint32_t kPeerTableArg = kNativeLayerArg + 1;
+#endif
 #endif
 
 template <typename T>
@@ -3824,6 +3888,9 @@ __aicore__ __attribute__((always_inline)) inline void validate_shapes(__gm__ int
 #if defined(MOE_HC_POST)
     if (dimension(args, kResidualArg, 0) < 0 || dimension(args, kResidualArg, 2) != kV41Hidden ||
         dimension(args, kNextHiddenArg, 0) != dimension(args, kResidualArg, 0)) trap();
+#elif defined(MEGA_MHC_FFN)
+    if (dimension(args, kOutputArg, 0) != static_cast<int64_t>(max_tokens) ||
+        dimension(args, kOutputArg, 1) != kV41Hidden) trap();
 #else
     if (dimension(args, 1, 0) != static_cast<int64_t>(max_tokens) || dimension(args, 1, 1) != kV41Hidden ||
         dimension(args, kOutputArg, 0) != static_cast<int64_t>(max_tokens) ||
@@ -3859,11 +3926,17 @@ __aicore__ __attribute__((always_inline)) inline void run_variant(
     if (workspace.config.get_num_max_m_blocks() >= 0x00ffffffu)
         trap();
 
+#if defined(MEGA_MHC_FFN)
+    const int64_t prepared_rows_arg = max_tokens;
+    constexpr int64_t source_row = 0;
+    constexpr bool input_prepared = true;
+#else
     const int64_t prepared_rows_arg = args[kPreparedRowsArg];
     const int64_t source_row = args[kSourceRowArg];
     if (prepared_rows_arg < 0)
         trap();
     const bool input_prepared = prepared_rows_arg > 0;
+#endif
     uint64_t workspace_bytes = workspace.get_num_bytes();
     FP8Buffer input_acts = workspace.input.acts;
     if (input_prepared && static_cast<uint64_t>(prepared_rows_arg) > max_tokens) {
@@ -3942,7 +4015,7 @@ __aicore__ __attribute__((always_inline)) inline void run_variant(
     auto* gate = data<uint8_t>(args, kFirstWeightArg);
     auto* up = data<uint8_t>(args, kFirstWeightArg + 2);
     bool native_w13 = false;
-#if defined(__DAV_VEC__) && !defined(MOE_HC_POST)
+#if defined(__DAV_VEC__) && !defined(MOE_HC_POST) && !defined(MEGA_MHC_FFN) && !defined(MOE_PREFILL)
     const uint64_t layer = args[kNativeLayerArg];
     native_w13 = layer != 0;
     if (native_w13 != (dimension(args, kFirstWeightArg, 1) == 1) ||
@@ -3976,8 +4049,13 @@ __aicore__ __attribute__((always_inline)) inline void run_variant(
         data<uint8_t>(args, kFirstWeightArg + 8), data<uint8_t>(args, kFirstWeightArg + 9),
         data<uint8_t>(args, kFirstWeightArg + 10), data<uint8_t>(args, kFirstWeightArg + 11));
 #ifdef __DAV_VEC__
+#if defined(MEGA_MHC_FFN)
+    const auto* route_ids = ffn_routes(args);
+    const auto* route_weights = route_ids + max_tokens * kFfnTopK;
+#else
     const auto* route_ids = data<uint32_t>(args, 0);
     const auto* route_weights = data<uint32_t>(args, kRouteWeightsArg);
+#endif
 #else
     __gm__ const uint32_t* route_ids = nullptr;
     __gm__ const uint32_t* route_weights = nullptr;
@@ -3999,10 +4077,19 @@ template <bool kFullTopology>
 __aicore__ __attribute__((always_inline)) inline void run(__gm__ int64_t* args, uint32_t active_cores)
 {
     using namespace deep_gemm::mega_moe::layout;
+#if defined(MEGA_MHC_FFN)
+    if (read_pypto_num_ranks(args, kPeerTableArg) != kFfnPeers || dimension(args, kFirstWeightArg, 0) != kFfnLocal)
+        trap();
+    constexpr uint32_t num_ranks = kFfnPeers;
+    constexpr int64_t local_experts_raw = kFfnLocal;
+    constexpr int64_t max_tokens_raw = kFfnRows;
+    constexpr int64_t topk_raw = kFfnTopK;
+#else
     const uint32_t num_ranks = read_pypto_num_ranks(args, kPeerTableArg);
     const int64_t max_tokens_raw = dimension(args, 0, 0);
     const int64_t topk_raw = dimension(args, 0, 1);
     const int64_t local_experts_raw = dimension(args, kFirstWeightArg, 0);
+#endif
     if (max_tokens_raw <= 0 || max_tokens_raw > kMaxTokensPerRank || max_tokens_raw % 16 != 0 ||
         local_experts_raw <= 0 || local_experts_raw > kNumMaxLocalExperts)
         trap();
@@ -4015,15 +4102,15 @@ __aicore__ __attribute__((always_inline)) inline void run(__gm__ int64_t* args, 
     if (total_experts < topk || total_experts > kNumMaxExperts)
         trap();
 #ifdef __DAV_CUBE__
-    run_variant<0, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores, topk, max_tokens <= 512);
+    run_variant<0, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores, topk, max_tokens <= kLowLatencyTokenLimit);
 #else
     if (topk == 3) {
-        if (max_tokens <= 512)
+        if (max_tokens <= kLowLatencyTokenLimit)
             run_variant<3, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
         else
             run_variant<3, false, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
     } else {
-        if (max_tokens <= 512)
+        if (max_tokens <= kLowLatencyTokenLimit)
             run_variant<6, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
         else
             run_variant<6, false, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
@@ -4037,8 +4124,34 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
     const uint32_t cores = get_block_num(args);
     if (cores == 0 || cores > deep_gemm::kNumAICores) trap();
+#ifdef MEGA_MHC_FFN
+    const auto capacity = gate_dim(args, kFfnOutput, 0);
+    if (cores != deep_gemm::kNumAICores || capacity != kFfnRows || capacity <= 0 ||
+        capacity > deep_gemm::mega_moe::layout::kLowLatencyTokenLimit ||
+#ifdef MHC_FIXED_ROWS
+        gate_dim(args, 0, 0) != MHC_FIXED_ROWS || MHC_FIXED_ROWS > capacity ||
+#else
+        gate_dim(args, 0, 0) <= 0 || gate_dim(args, 0, 0) > capacity ||
+#endif
+        !is_moe_window(args) || ffn_scratch_size(args) <= 0)
+        trap();
+    prepare_ffn_routes(args);
+#if defined(__DAV_VEC__)
+    // Every metadata reader can consume any producer's gate outputs.
+    constexpr uint32_t kRoutesReady = 10;
+    asc_sync_data_barrier(DSB_DDR);
+    asc_sync_inter_arrive(PIPE_MTE3, kRoutesReady);
+    asc_sync_inter_wait(PIPE_S, kRoutesReady);
+    asc_sync_data_barrier(DSB_DDR);
+#endif
+    // The gate already consumed kProjectionInputReady for every Cube.
+    // Shared W1 can use those inputs now. Its first FIX store waits for
+    // kLinear1Empty from AIV1, and routed work still needs kMetadataFull.
+    v41_official_entry::run<true>(args, cores);
+#else
     if (cores == deep_gemm::kNumAICores)
         v41_official_entry::run<true>(args, cores);
     else
         v41_official_entry::run<false>(args, cores);
+#endif
 }

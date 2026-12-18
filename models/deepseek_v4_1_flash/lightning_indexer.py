@@ -6,30 +6,35 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Shared Index-Q projection and native paged lightning indexer bindings."""
+"""Native Lightning Indexer stages and their Torch references.
+
+Prefill and Decode share key projection, head accumulation and selection. DeepSelect's BF16
+scan determines which IDs survive a tie. The Golden runner compares the
+resulting IDs, while each caller owns its cache layout and output ordering.
+"""
 from __future__ import annotations
 
 import os
 from pathlib import Path
 
+import numpy as np
+import torch
 import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
 from config import FLASH
+from utils import materialize_kernel_source
 
 
 # model config
-INDEX_H = FLASH.index_n_heads
-INDEX_DIM = FLASH.index_head_dim
-Q_LORA = FLASH.q_lora_rank
-QUERY_WIDTH = INDEX_H * INDEX_DIM
 ATTENTION_QUERY_WIDTH = FLASH.num_attention_heads * FLASH.head_dim
 
-# tiling
-INDEX_Q_M_TILE = 80
-INDEX_Q_WIDE_M_TILE = 128
-INDEX_Q_K_TILE = 128
-IDX_Q_RECEIVER_READY = 14
+INDEX_DIM = FLASH.index_head_dim
+INDEX_H = FLASH.index_n_heads
+INDEX_TOPK = FLASH.index_topk
+CANDIDATE_BLOCK_SIZE = FLASH.candidate_block_size
+CANDIDATE_TOPK_BLOCKS = FLASH.candidate_topk_blocks
+CANDIDATE_TOKENS = CANDIDATE_TOPK_BLOCKS * CANDIDATE_BLOCK_SIZE
 
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
@@ -38,8 +43,10 @@ CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit
 WORKERS = 32
 
 
-LI_INCLUDES = (pto_isa_include_dir(), CANN / "asc", CANN / "asc/include",
-               CANN / "asc/include/basic_api", CANN / "include")
+LI_INCLUDES = (
+    pto_isa_include_dir(), KERNEL_DIR,
+    CANN / "asc", CANN / "asc/include/basic_api", CANN / "asc/include", CANN / "include",
+)
 # Stage tags in the lightning_indexer.cpp task ABI.
 (
     METADATA,
@@ -71,25 +78,6 @@ def _score_prepare(
 @pl.jit.extern(core_type="mixed", aic_source=LI_SOURCE, aiv_source=LI_SOURCE,
                dual_aiv_dispatch=True, include_dirs=LI_INCLUDES)
 def _score(
-    query: pl.Tensor,
-    query_scale: pl.Tensor,
-    weights: pl.Tensor,
-    key: pl.Tensor,
-    key_scale: pl.Tensor,
-    table: pl.Tensor,
-    request_ids: pl.Tensor,
-    lengths: pl.Tensor,
-    metadata: pl.Tensor,
-    scores: pl.Out[pl.Tensor],
-    active: pl.Scalar[pl.INT64],
-    mode: pl.Scalar[pl.INT64],
-) -> pl.Tensor:
-    ...
-
-
-@pl.jit.extern(core_type="mixed", aic_source=LI_SOURCE, aiv_source=KERNEL_DIR / "prefill_lightning_indexer.cpp",
-               dual_aiv_dispatch=True, include_dirs=(*LI_INCLUDES, KERNEL_DIR))
-def _prefill_score(
     query: pl.Tensor,
     query_scale: pl.Tensor,
     weights: pl.Tensor,
@@ -161,8 +149,6 @@ def score_paged(
             _score_candidates(query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata, scores, block_scores, SCORE_CANDIDATES, active_rows)
         else:
             _score(query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata, scores, active_rows, SCORE)
-
-
 
 
 @pl.jit.extern(core_type="aiv", aiv_source=LI_SOURCE, include_dirs=LI_INCLUDES)
@@ -302,15 +288,16 @@ def prepare_sparse_reindex_plan(
     mapping: pl.Tensor,
     kv_splits: pl.Tensor,
     active: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
 ):
-    """Build cross-layer deduplicated sparse reindex metadata shared by L24/28/32/36."""
+    """Wait for the published pool and an optional scheduling predecessor."""
     tokens = pl.tensor.dim(pool_ids, 0)
     active_rows = pl.cast(active, pl.INT64)
     aiv_workers = pl.max(1, pl.min(WORKERS * 2, pl.system.available_aiv_count()))
     q_block_stats = pl.create_tensor([tokens, 4], dtype=pl.INT32)
     range_costs = pl.create_tensor([64], dtype=pl.INT64)
     scratch = pl.create_tensor([aiv_workers * SPARSE_REINDEX_SCRATCH_WORDS], dtype=pl.INT32)
-    with pl.spmd(aiv_workers, name_hint="sparse_reindex_plan"):
+    with pl.spmd(aiv_workers, name_hint="sparse_reindex_plan", deps=[ready]):
         _sparse_reindex_plan(
             pool_ids, pool_counts, lengths, request_ids, table, key,
             clean_pool_ids, clean_pool_counts, q_block_stats, range_costs,
@@ -378,144 +365,6 @@ def score_sparse_reindex(
 
 
 @pl.jit.inline(auto_scope=False)
-def _pack_index_query_tile(
-    raw: pl.Tile[[tile_rows, INDEX_DIM], pl.FP32, pl.Mem.Vec],  # noqa: F821
-    cos_rows: pl.Tile[[tile_rows + 1, 32], pl.FP32, pl.Mem.Vec],  # noqa: F821
-    sin_rows: pl.Tile[[tile_rows + 1, 32], pl.FP32, pl.Mem.Vec],  # noqa: F821
-    rows: pl.Scalar[pl.INDEX],
-    tile_rows: pl.constexpr,
-):
-    source_vec = pl.reshape(raw, [tile_rows * INDEX_DIM])
-    cos_tile = pl.set_validshape(cos_rows, tile_rows + 1, 32)
-    sin_tile = pl.set_validshape(sin_rows, tile_rows + 1, 32)
-    cos_vec = pl.reshape(cos_tile, [(tile_rows + 1) * 32])
-    sin_vec = pl.reshape(sin_tile, [(tile_rows + 1) * 32])
-    packed = pl.create_tile([tile_rows * 64], dtype=pl.UINT8, target_memory=pl.MemorySpace.Vec)
-    # Reserve one full register after the last active scale word.
-    scale_words = pl.create_tile([(tile_rows + 8) * 8], dtype=pl.INT32, target_memory=pl.MemorySpace.Vec)
-    # The UB inputs, payload, and scale output occupy disjoint ranges.
-    with pl.reg_scope(auto_sync=False):
-        q_mask = pl.reg.full_mask(lanes=64)
-        q_single = pl.reg.active_mask(1, lanes=64)
-        q_lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-        q_one = pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32)
-        q_low_bit = pl.reg.bitwise_and(q_lane, q_one)
-        q_pair_index = pl.reg.shift_lefts(q_low_bit, 5, q_mask)
-        q_fp4_zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
-        q_fp4_one = pl.reg.broadcast(1, lanes=64, dtype=pl.INT32)
-        q_fp4_normal_min = pl.reg.broadcast(2, lanes=64, dtype=pl.INT32)
-        q_fp4_max = pl.reg.broadcast(7, lanes=64, dtype=pl.INT32)
-        for token_row in pl.hardware_loop(rows):
-            r1_cos = pl.reg.load(cos_vec, token_row * 32, lanes=64)
-            r1_sin = pl.reg.load(sin_vec, token_row * 32, lanes=64)
-            r0_mask = pl.reg.full_mask(lanes=64)
-            r0_first = pl.reg.active_mask(32, lanes=64)
-            r0_values = pl.reg.load(source_vec, token_row * INDEX_DIM + 0, lanes=64)
-            r0_magnitude = pl.reg.abs(r0_values)
-            r0_group_max = pl.reg.reduce_max(r0_magnitude, r0_mask, group_size=32)
-            r0_maximum = pl.reg.group_broadcast(r0_group_max, lanes=64)
-            r0_minimum = pl.reg.broadcast(6.0 * 2.0**-126, lanes=64, dtype=pl.FP32)
-            r0_maximum = pl.reg.maximum(r0_maximum, r0_minimum)
-            r0_raw_scale = pl.reg.muls(r0_maximum, 1.0 / 6.0, r0_mask)
-            r0_scale_bits = pl.reg.interpret_cast(r0_raw_scale, dtype=pl.INT32)
-            r0_scale_bits = pl.reg.adds(r0_scale_bits, 8388607, r0_mask)
-            r0_exponent = pl.reg.shift_rights(r0_scale_bits, 23, r0_mask)
-            r0_inverse_bias = pl.reg.broadcast(254, lanes=64, dtype=pl.INT32)
-            r0_inverse_exp = pl.reg.sub(r0_inverse_bias, r0_exponent)
-            r0_inverse_zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
-            r0_inverse_exp = pl.reg.maximum(r0_inverse_exp, r0_inverse_zero)
-            r0_factor_bits = pl.reg.shift_lefts(r0_inverse_exp, 23, r0_mask)
-            r0_factor = pl.reg.interpret_cast(r0_factor_bits, dtype=pl.FP32)
-            r0_normalized = pl.reg.mul(r0_values, r0_factor)
-            r0_magnitude = pl.reg.abs(r0_normalized)
-            # Round the normal FP4 mantissa at bit 22 and handle subnormals separately.
-            r0_magnitude_bits = pl.reg.interpret_cast(r0_magnitude, dtype=pl.INT32)
-            r0_rounded_bits = pl.reg.adds(r0_magnitude_bits, 2097152, r0_mask)
-            r0_normal = pl.reg.shift_rights(r0_rounded_bits, 22, r0_mask)
-            r0_normal = pl.reg.adds(r0_normal, -252, r0_mask)
-            r0_normal = pl.reg.maximum(r0_normal, q_fp4_normal_min)
-            r0_normal = pl.reg.minimum(r0_normal, q_fp4_max)
-            r0_nonzero = pl.reg.compares(r0_magnitude, 0.25, r0_mask, predicate="ge")
-            r0_is_normal = pl.reg.compares(r0_magnitude, 0.75, r0_mask, predicate="ge")
-            r0_small = pl.reg.select(r0_nonzero, q_fp4_one, q_fp4_zero)
-            r0_codes = pl.reg.select(r0_is_normal, r0_normal, r0_small)
-            r0_value_bits = pl.reg.interpret_cast(r0_normalized, dtype=pl.INT32)
-            r0_sign = pl.reg.shift_rights(r0_value_bits, 28, r0_mask)
-            r0_sign_mask = pl.reg.broadcast(8, lanes=64, dtype=pl.INT32)
-            r0_sign = pl.reg.bitwise_and(r0_sign, r0_sign_mask)
-            r0_codes = pl.reg.bitwise_or(r0_codes, r0_sign)
-            r0_even_codes, r0_odd_codes = pl.reg.dintlv(r0_codes, r0_codes, r0_mask)
-            r0_odd_codes = pl.reg.shift_lefts(r0_odd_codes, 4, r0_mask)
-            r0_packed_codes = pl.reg.bitwise_or(r0_even_codes, r0_odd_codes)
-            r1_mask = pl.reg.full_mask(lanes=64)
-            r1_first = pl.reg.active_mask(32, lanes=64)
-            r1_values = pl.reg.load(source_vec, token_row * INDEX_DIM + 64, lanes=64)
-            r1_even, r1_odd = pl.reg.dintlv(r1_values, r1_values, r1_mask)
-            r1_ec = pl.reg.mul(r1_even, r1_cos, r1_first)
-            r1_os = pl.reg.mul(r1_odd, r1_sin, r1_first)
-            r1_es = pl.reg.mul(r1_even, r1_sin, r1_first)
-            r1_oc = pl.reg.mul(r1_odd, r1_cos, r1_first)
-            r1_real = pl.reg.sub(r1_ec, r1_os)
-            r1_imag = pl.reg.add(r1_es, r1_oc)
-            r1_rotated, r1_unused = pl.reg.intlv(r1_real, r1_imag, r1_mask)
-            r1_values = r1_rotated
-            r1_magnitude = pl.reg.abs(r1_values)
-            r1_group_max = pl.reg.reduce_max(r1_magnitude, r1_mask, group_size=32)
-            r1_maximum = pl.reg.group_broadcast(r1_group_max, lanes=64)
-            r1_minimum = pl.reg.broadcast(6.0 * 2.0**-126, lanes=64, dtype=pl.FP32)
-            r1_maximum = pl.reg.maximum(r1_maximum, r1_minimum)
-            r1_raw_scale = pl.reg.muls(r1_maximum, 1.0 / 6.0, r1_mask)
-            r1_scale_bits = pl.reg.interpret_cast(r1_raw_scale, dtype=pl.INT32)
-            r1_scale_bits = pl.reg.adds(r1_scale_bits, 8388607, r1_mask)
-            r1_exponent = pl.reg.shift_rights(r1_scale_bits, 23, r1_mask)
-            r1_inverse_bias = pl.reg.broadcast(254, lanes=64, dtype=pl.INT32)
-            r1_inverse_exp = pl.reg.sub(r1_inverse_bias, r1_exponent)
-            r1_inverse_zero = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
-            r1_inverse_exp = pl.reg.maximum(r1_inverse_exp, r1_inverse_zero)
-            r1_factor_bits = pl.reg.shift_lefts(r1_inverse_exp, 23, r1_mask)
-            r1_factor = pl.reg.interpret_cast(r1_factor_bits, dtype=pl.FP32)
-            r1_normalized = pl.reg.mul(r1_values, r1_factor)
-            r1_magnitude = pl.reg.abs(r1_normalized)
-            # Round the normal FP4 mantissa at bit 22 and handle subnormals separately.
-            r1_magnitude_bits = pl.reg.interpret_cast(r1_magnitude, dtype=pl.INT32)
-            r1_rounded_bits = pl.reg.adds(r1_magnitude_bits, 2097152, r1_mask)
-            r1_normal = pl.reg.shift_rights(r1_rounded_bits, 22, r1_mask)
-            r1_normal = pl.reg.adds(r1_normal, -252, r1_mask)
-            r1_normal = pl.reg.maximum(r1_normal, q_fp4_normal_min)
-            r1_normal = pl.reg.minimum(r1_normal, q_fp4_max)
-            r1_nonzero = pl.reg.compares(r1_magnitude, 0.25, r1_mask, predicate="ge")
-            r1_is_normal = pl.reg.compares(r1_magnitude, 0.75, r1_mask, predicate="ge")
-            r1_small = pl.reg.select(r1_nonzero, q_fp4_one, q_fp4_zero)
-            r1_codes = pl.reg.select(r1_is_normal, r1_normal, r1_small)
-            r1_value_bits = pl.reg.interpret_cast(r1_normalized, dtype=pl.INT32)
-            r1_sign = pl.reg.shift_rights(r1_value_bits, 28, r1_mask)
-            r1_sign_mask = pl.reg.broadcast(8, lanes=64, dtype=pl.INT32)
-            r1_sign = pl.reg.bitwise_and(r1_sign, r1_sign_mask)
-            r1_codes = pl.reg.bitwise_or(r1_codes, r1_sign)
-            r1_even_codes, r1_odd_codes = pl.reg.dintlv(r1_codes, r1_codes, r1_mask)
-            r1_odd_codes = pl.reg.shift_lefts(r1_odd_codes, 4, r1_mask)
-            r1_packed_codes = pl.reg.bitwise_or(r1_even_codes, r1_odd_codes)
-            # Join the duplicated packed halves into one 64-byte payload.
-            payload_codes = pl.reg.select(r0_first, r0_packed_codes, r1_packed_codes)
-            payload_signed = pl.reg.convert(payload_codes, dtype=pl.INT8, saturate=False)
-            payload_bytes = pl.reg.interpret_cast(payload_signed, dtype=pl.UINT8)
-            _payload_written = pl.reg.store(packed, token_row * 64, payload_bytes, q_mask)
-            # Pack four E8M0 exponents into one 32-bit word.
-            r0_pair_scale = pl.reg.gather_lanes(r0_exponent, q_pair_index)
-            r0_lo_scale, r0_hi_scale = pl.reg.dintlv(r0_pair_scale, r0_pair_scale, q_mask)
-            r0_shifted_scale = pl.reg.shift_lefts(r0_hi_scale, 8, q_mask)
-            r0_packed_scale = pl.reg.bitwise_or(r0_lo_scale, r0_shifted_scale)
-            r1_pair_scale = pl.reg.gather_lanes(r1_exponent, q_pair_index)
-            r1_lo_scale, r1_hi_scale = pl.reg.dintlv(r1_pair_scale, r1_pair_scale, q_mask)
-            r1_shifted_scale = pl.reg.shift_lefts(r1_hi_scale, 8, q_mask)
-            r1_packed_scale = pl.reg.bitwise_or(r1_lo_scale, r1_shifted_scale)
-            r1_scale_word = pl.reg.shift_lefts(r1_packed_scale, 16, q_mask)
-            scale_word = pl.reg.bitwise_or(r0_packed_scale, r1_scale_word)
-            _scale_written = pl.reg.store(scale_words, token_row * 8, scale_word, q_single)
-    return packed, scale_words
-
-
-@pl.jit.inline(auto_scope=False)
 def pack_projected_index_query(
     projected: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
     output: pl.Tensor, output_scale: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
@@ -533,145 +382,217 @@ def pack_projected_index_query(
     return output, output_scale
 
 
-@pl.jit.inline(auto_scope=False)
-def _project_index_query_tiles(
-    payload: pl.Tensor,
+def indexer_source(section: str) -> Path:
+    """Compile a single stage from the prefill Lightning Indexer source."""
+    kernel = KERNEL_DIR / "prefill_lightning_indexer.cpp"
+    return materialize_kernel_source(f'#define INDEXER_{section}\n#include "{kernel.name}"\n', kernel)
+
+
+PROJECTION = indexer_source("PROJECTION")
+QUERY = indexer_source("QUERY")
+SELECT = indexer_source("SELECT")
+
+
+@pl.jit.extern(core_type="aic", aic_source=PROJECTION, include_dirs=LI_INCLUDES)
+def _index_project(
+    source: pl.Tensor,
     weight: pl.Tensor,
-    activation_scale: pl.Tensor,
-    weight_scale: pl.Tensor,
+    output: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+) -> pl.Tensor:
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def index_projection(source: pl.Tensor, weight: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+    """Project index keys or head weights with one 64-row tile per worker."""
+    cores = pl.min(16, pl.system.available_cluster_count())
+    workers = pl.max(1, pl.min(cores, (num_tokens + 63) // 64))
+    with pl.spmd(workers, name_hint="index_projection"):
+        output = _index_project(source, weight, output, num_tokens)
+    return output
+
+
+@pl.jit.extern(core_type="aiv", aiv_source=PROJECTION, include_dirs=LI_INCLUDES)
+def publish_index_rows(
+    source: pl.Tensor,
+    weight: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    slots: pl.Tensor,
+    index_scales: pl.InOut[pl.Tensor],
+    index_cache: pl.InOut[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+    page_rows: pl.Scalar[pl.INDEX],
+) -> None:
+    ...
+
+
+@pl.jit.extern(core_type="aiv", aiv_source=QUERY, include_dirs=LI_INCLUDES)
+def _index_q_publish(
+    source: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    output: pl.Out[pl.Tensor],
+    output_scale: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+    row_stride: pl.Scalar[pl.INDEX],
+) -> None:
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def index_q_postprocess(
+    q_b: pl.Tensor,
     cosine: pl.Tensor,
     sine: pl.Tensor,
     output: pl.Tensor,
     output_scale: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    ready: pl.Scalar[pl.TASK_ID],
-    row_tile: pl.constexpr,
-    worker_limit: pl.constexpr,
-    route: pl.Tensor,
-    guarded: pl.constexpr,
+    q_b_row_stride: pl.Scalar[pl.INDEX],
 ):
-    """Keep each two-head weight panel in Mat across the row tiles in a task."""
-    scale_width = Q_LORA // 32
-    capacity = pl.tensor.dim(payload, 0)
-    flat_scales = pl.reshape(activation_scale, [capacity * scale_width])
-    nz_weight: pl.Tensor[[Q_LORA, QUERY_WIDTH], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
-    b_scale_backing = pl.tensor.view(weight_scale, [1, Q_LORA // 32 * QUERY_WIDTH], layout=pl.ND)
-    b_scale = pl.tensor.view(b_scale_backing, [Q_LORA // 32, QUERY_WIDTH], layout=pl.MX_B_NN)
-    workers = pl.min(worker_limit, pl.system.available_cluster_count())
-    with pl.spmd(workers, name_hint="idx_q_fused_reg", deps=[ready]) as completed:
-        # Each Vector lane grants its initial UB slot when it owns the worker.
-        pl.system.set_intra_block(IDX_Q_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
-        pl.system.wait_intra_block(IDX_Q_RECEIVER_READY, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
-        pl.system.wait_intra_block(IDX_Q_RECEIVER_READY + 16, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
-        worker = pl.tile.get_block_idx()
-        block_num = pl.tile.get_block_num()
-        waves = (INDEX_H // 2 + block_num - 1) // block_num
-        if guarded:
-            if pl.read(route, [0]) == 0:
-                waves = pl.cast(0, pl.INDEX)
-        for wave in pl.range(waves):
-            block = wave * block_num + worker
-            if block < INDEX_H // 2:
-                full_b = pl.tile.load(nz_weight, [0, block * 256], [Q_LORA, 256], target_memory=pl.MemorySpace.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                full_sb = pl.tile.load(b_scale, [0, block * 256], [scale_width, 256], target_memory=pl.MemorySpace.Mat)
-                for begin in pl.range(0, num_tokens, row_tile):
-                    full_a = pl.tile.load(payload, [begin, 0], [row_tile, Q_LORA], target_memory=pl.MemorySpace.Mat)
-                    # Each M-aligned row tile is contiguous in the packed activation scale stream.
-                    scale_bytes = pl.tensor.view(flat_scales, [row_tile * scale_width], offsets=[begin * scale_width])
-                    a_scale = pl.tensor.view(scale_bytes, [row_tile, scale_width], layout=pl.MX_A_ZZ)
-                    full_sa = pl.tile.load(a_scale, [0, 0], [row_tile, scale_width], target_memory=pl.MemorySpace.Mat)
-                    for prep_lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
-                        row = begin + prep_lane * (row_tile // 2)
-                        rows = pl.max(0, pl.min(row_tile // 2, num_tokens - row))
-                        # Reserve a zero tail row for the 64-lane loads at 32-column stride.
-                        cos_rows = pl.tile.load(cosine, [row, 0], [row_tile // 2 + 1, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
-                        sin_rows = pl.tile.load(sine, [row, 0], [row_tile // 2 + 1, 32], valid_shape=[rows, 32], target_memory=pl.MemorySpace.Vec)
-                        cos_rows = pl.tile.fillpad_inplace(cos_rows)
-                        sin_rows = pl.tile.fillpad_inplace(sin_rows)
-                    for head in pl.range(2):
-                        # Every other scale slot matches the address of its paired L0 data slot.
-                        col = head * INDEX_DIM
-                        a0: pl.Tile[[row_tile, INDEX_Q_K_TILE], pl.FP8E4M3FN, pl.MemRef("idx_q_a_l0", slots=2)[0], pl.Mem.Left] = pl.tile.extract(
-                            full_a, 0, 0, [row_tile, INDEX_Q_K_TILE], target_memory=pl.Mem.Left,
-                        )
-                        sa0: pl.Tile[[row_tile, INDEX_Q_K_TILE // 32], pl.FP8E8M0, pl.MemRef("idx_q_sa_l0", slots=4)[0], pl.Mem.LeftScale] = pl.tile.extract(
-                            full_sa, 0, 0, [row_tile, INDEX_Q_K_TILE // 32], target_memory=pl.Mem.LeftScale,
-                        )
-                        b0: pl.Tile[[INDEX_Q_K_TILE, INDEX_DIM], pl.FP8E4M3FN, pl.MemRef("idx_q_b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(
-                            full_b, 0, col, [INDEX_Q_K_TILE, INDEX_DIM], target_memory=pl.Mem.Right,
-                        )
-                        sb0: pl.Tile[[INDEX_Q_K_TILE // 32, INDEX_DIM], pl.FP8E8M0, pl.MemRef("idx_q_sb_l0", slots=4)[0], pl.Mem.RightScale] = pl.tile.extract(
-                            full_sb, 0, col, [INDEX_Q_K_TILE // 32, INDEX_DIM], target_memory=pl.Mem.RightScale,
-                        )
-                        acc = pl.matmul_mx(a0, sa0, b0, sb0)
-                        for k0 in pl.unroll(INDEX_Q_K_TILE, Q_LORA, INDEX_Q_K_TILE):
-                            k_slot = k0 // INDEX_Q_K_TILE % 2
-                            scale_slot = 2 * k_slot
-                            scale_k = k0 // 32
-                            a: pl.Tile[[row_tile, INDEX_Q_K_TILE], pl.FP8E4M3FN, pl.MemRef("idx_q_a_l0", slots=2)[k_slot], pl.Mem.Left] = pl.tile.extract(
-                                full_a, 0, k0, [row_tile, INDEX_Q_K_TILE], target_memory=pl.Mem.Left,
-                            )
-                            sa: pl.Tile[[row_tile, INDEX_Q_K_TILE // 32], pl.FP8E8M0, pl.MemRef("idx_q_sa_l0", slots=4)[scale_slot], pl.Mem.LeftScale] = pl.tile.extract(
-                                full_sa, 0, scale_k, [row_tile, INDEX_Q_K_TILE // 32], target_memory=pl.Mem.LeftScale,
-                            )
-                            b: pl.Tile[[INDEX_Q_K_TILE, INDEX_DIM], pl.FP8E4M3FN, pl.MemRef("idx_q_b_l0", slots=2)[k_slot], pl.Mem.Right] = pl.tile.extract(
-                                full_b, k0, col, [INDEX_Q_K_TILE, INDEX_DIM], target_memory=pl.Mem.Right,
-                            )
-                            sb: pl.Tile[[INDEX_Q_K_TILE // 32, INDEX_DIM], pl.FP8E8M0, pl.MemRef("idx_q_sb_l0", slots=4)[scale_slot], pl.Mem.RightScale] = pl.tile.extract(
-                                full_sb, scale_k, col, [INDEX_Q_K_TILE // 32, INDEX_DIM], target_memory=pl.Mem.RightScale,
-                            )
-                            acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
-                        for lane in pl.split_aiv(2, mode=pl.SplitMode.UP_DOWN):
-                            raw = pl.aiv_shard(acc)
-                            row = begin + lane * (row_tile // 2)
-                            rows = pl.max(0, pl.min(row_tile // 2, num_tokens - row))
-                            if rows > 0:
-                                packed, scale_words = _pack_index_query_tile(
-                                    raw, cos_rows, sin_rows, rows, row_tile // 2,
-                                )
-                                payload_tile = pl.reshape(packed, [row_tile // 2, 64])
-                                payload_valid = pl.set_validshape(payload_tile, rows, 64)
-                                output = pl.tile.store(payload_valid, [row, block * 128 + head * 64], output)
-                                scale_matrix = pl.reshape(scale_words, [row_tile // 2 + 8, 8])
-                                scale_tile = pl.reinterpret_view(scale_matrix, pl.UINT8)
-                                encoded = pl.reinterpret_view(scale_tile, pl.FP8E8M0)
-                                scale_valid = pl.set_validshape(encoded, rows, 4)
-                                output_scale = pl.tile.store(scale_valid, [row, block * 8 + head * 4], output_scale)
-    return completed
+    """Trailing RoPE on the index-Q second half-head, group-32 UE8M0 scaling, and FP4 publication."""
+    # Each group owns 16 heads and a full 32-byte segment of each dense scale plane.
+    groups = num_tokens * (INDEX_H // 16)
+    workers = pl.max(1, pl.min(groups, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="index_q_publish"):
+        _index_q_publish(
+            q_b, cosine, sine, output, output_scale, num_tokens, q_b_row_stride,
+        )
 
 
-@pl.jit.inline(auto_scope=False)
-def idx_q_pypto(
-    payload: pl.Tensor,
-    weight: pl.Tensor,
-    activation_scale: pl.Tensor,
-    weight_scale: pl.Tensor,
-    cosine: pl.Tensor,
-    sine: pl.Tensor,
-    output: pl.Tensor,
-    output_scale: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    ready: pl.Scalar[pl.TASK_ID],
-    worker_limit: pl.constexpr,
-    route: pl.Tensor,
-    guarded: pl.constexpr,
-):
-    """Select a row tile for the fused MXFP8 projection and MXFP4 RoPE epilogue."""
-    completed = ready
-    if num_tokens > 0:
-        capacity = pl.tensor.dim(payload, 0)
-        narrow_rows = ((num_tokens + INDEX_Q_M_TILE - 1) // INDEX_Q_M_TILE) * INDEX_Q_M_TILE
-        wide_rows = ((num_tokens + INDEX_Q_WIDE_M_TILE - 1) // INDEX_Q_WIDE_M_TILE) * INDEX_Q_WIDE_M_TILE
-        if wide_rows <= narrow_rows and wide_rows <= capacity:
-            completed = _project_index_query_tiles(
-                payload, weight, activation_scale, weight_scale,
-                cosine, sine, output, output_scale, num_tokens, completed, INDEX_Q_WIDE_M_TILE,
-                worker_limit, route, guarded,
-            )
-        else:
-            completed = _project_index_query_tiles(
-                payload, weight, activation_scale, weight_scale,
-                cosine, sine, output, output_scale, num_tokens, completed, INDEX_Q_M_TILE,
-                worker_limit, route, guarded,
-            )
-    return completed
+@pl.jit.extern(core_type="aiv", aiv_source=SELECT, include_dirs=LI_INCLUDES)
+def deep_select(
+    scores: pl.Tensor,
+    lengths: pl.Tensor,
+    output_offsets: pl.Tensor,
+    indices: pl.Out[pl.Tensor],
+    topk: pl.Scalar[pl.INT32],
+    active: pl.Scalar[pl.INT32],
+    use_offset: pl.Scalar[pl.INT32],
+) -> pl.Tensor:
+    ...
+
+
+def _compact(keys, indices, keep):
+    cutoff = np.partition(keys, len(keys) - keep)[len(keys) - keep]
+    greater = keys > cutoff
+    equal = keys == cutoff
+    equal_limit = keep - np.count_nonzero(greater)
+    selected = greater | (equal & (np.cumsum(equal) <= equal_limit))
+    return keys[selected], indices[selected], cutoff
+
+
+def _select_row(bits, keep, sorted_index):
+    length = len(bits)
+    if np.any(((bits & 0x7f80) == 0x7f80) & ((bits & 0x7f) != 0)):
+        raise ValueError('DeepSelect aborts on NaN inputs')
+    if length <= keep:
+        return np.pad(np.arange(length, dtype=np.int32), (0, keep-length), constant_values=-1)
+    keys = bits ^ np.where((bits & 0x8000) != 0, 0xffff, 0x8000).astype(np.uint16)
+    if keep <= 512:
+        warmup, capacity, filtered = 2, 512, 4096 if length <= 32832 else 1536
+    elif keep <= 1024:
+        warmup, capacity, filtered = 3, 1024, 3072 if length <= 36800 else 2560
+    else:
+        warmup, capacity, filtered = 4, 4096, 2560 if length <= 10432 else 3072
+    page_size = 2048
+    pages = (length + page_size - 1) // page_size
+    size = max(0, pages - 2)
+    seed = sum(int(value) << (16*i) for i, value in enumerate(bits[:4])) ^ length
+    seed0 = seed & 0xffff
+    seed1 = ((seed >> 16) & 0xffff) % max(1, size)
+
+    def page(logical):
+        if pages <= warmup:
+            first = logical * page_size
+            return np.arange(first, min(first + page_size, length), dtype=np.int32)
+        tail_start = ((length-page_size+127)//128)*128
+        if logical == warmup-1:
+            return np.arange(tail_start, length, dtype=np.int32)
+        if logical == pages-1:
+            return np.arange((pages-2)*page_size, tail_start, dtype=np.int32)
+        value = logical if logical < warmup-1 else logical-1
+        value = (value*65537 + seed0) % size
+        value = seed1-value if value <= seed1 else size+seed1-value
+        first = ((value*65521 + seed1) % size)*page_size
+        return np.arange(first, first+page_size, dtype=np.int32)
+
+    warmup_count = min(warmup, pages)
+    indices = np.concatenate([page(i) for i in range(warmup_count)])
+    selected_keys, indices, cutoff = _compact(keys[indices], indices, keep)
+    for start in range(warmup_count, pages, 8):
+        scanned = np.concatenate([page(i) for i in range(start, min(start+8, pages))])
+        scanned_keys = keys[scanned]
+        selected = scanned_keys > cutoff
+        # Numeric BF16 comparisons treat the two signed zero encodings as equal.
+        if cutoff == 0x7fff:
+            selected &= scanned_keys != 0x8000
+        accepted = scanned[selected]
+        indices = np.concatenate((indices, accepted))
+        selected_keys = np.concatenate((selected_keys, keys[accepted]))
+        padding = (-len(indices)) % 16
+        if padding:
+            indices = np.pad(indices, (0, padding), constant_values=-1)
+            selected_keys = np.pad(selected_keys, (0, padding), constant_values=0x007f)
+        if len(indices) > capacity+filtered or start+8 >= pages:
+            selected_keys, indices, cutoff = _compact(selected_keys, indices, keep)
+    if sorted_index:
+        indices.sort()
+    return indices
+
+
+def golden_select(scores, lengths, keep=512, sorted_index=False, num_tokens=None):
+    """Apply DeepSelect's page scan before optionally sorting the selected IDs."""
+    values = scores.detach().to(torch.bfloat16).contiguous().view(torch.int16).numpy().view(np.uint16)
+    active = len(values) if num_tokens is None else max(0, min(len(values), int(num_tokens)))
+    result = np.full((len(values), keep), -1, dtype=np.int32)
+    for row in range(active):
+        length = max(0, min(int(lengths[row]), values.shape[1]))
+        result[row] = _select_row(values[row, :length], keep, sorted_index)
+    return torch.from_numpy(result)
+
+
+def golden_index_key(
+    latent: torch.Tensor,
+    wk: torch.Tensor,
+    norm_weight: torch.Tensor,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+) -> torch.Tensor:
+    """Project an unrotated compressor latent into a rotated index key."""
+    from qkv_proj_rope import golden_rope_interleave
+    from quant import unpack_bf16_nz
+    from rmsnorm import golden_rms_norm
+
+    projected = torch.matmul(latent.float(), unpack_bf16_nz(wk).float()).to(latent.dtype)
+    key = golden_rms_norm(projected, norm_weight)
+    rd = cos.shape[-1] * 2
+    return torch.cat((key[..., :-rd], golden_rope_interleave(key[..., -rd:], cos, sin)), dim=-1)
+
+
+def golden_index_weighted_sum(dots, weights):
+    """Accumulate heads in order with one BF16 rounding per fused multiply-add."""
+    values = torch.zeros(dots.shape[1:], dtype=torch.bfloat16, device=dots.device)
+    positive = dots.relu().double()
+    head_weights = weights.double()
+    for head in range(dots.shape[0]):
+        values = (positive[head] * head_weights[head].unsqueeze(-1) + values.double()).bfloat16()
+    return values.float()
+
+
+def golden_index_query_and_weights(x, qr, wq_b, wq_b_scale, weights_proj, cos, sin, *, qa_scale_alg=0):
+    """Match DeepInfer: BF16 Q-B and RoPE, grouped FP4 Q, and unscaled BF16 head weights."""
+    from gemm import golden_mxfp8_linear_grouped_sum
+    from qkv_proj_rope import golden_rope_tail
+    from quant import dequantize_mxfp4_cache, quantize_mxfp4_cache, unpack_bf16_nz, unpack_fp8_nz
+
+    query = golden_mxfp8_linear_grouped_sum(
+        qr, unpack_fp8_nz(wq_b), wq_b_scale, output_dtype=torch.bfloat16, scale_alg=qa_scale_alg,
+    )
+    query = query.unflatten(-1, (FLASH.index_n_heads, FLASH.index_head_dim))
+    rotated = golden_rope_tail(query, cos, sin).bfloat16()
+    payload, scales = quantize_mxfp4_cache(rotated, 32, "e8m0", round_to_even=True)
+    query = dequantize_mxfp4_cache(payload, scales, 32, "e8m0")
+    weights = (x.float() @ unpack_bf16_nz(weights_proj).float()).bfloat16()
+    return query, weights

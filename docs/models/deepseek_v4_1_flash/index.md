@@ -9,7 +9,7 @@ vision encoder.
 
 | Field | Current priority |
 | --- | --- |
-| Performance target | Decode with 4 query tokens per request, batch sizes 8, 16, 32, and 64, 128K context, and an EP64-equivalent MoE workload. Native prefill with TP1/CP1 attention using full attention weights and an EP8-equivalent MoE workload. Each request has a total sequence length of 128K (131,072 tokens), including new tokens. Target per-rank workloads are 2K (one request with a 126K cached prefix), 4K (one request with a 124K cached prefix), and 8K (two requests, each with 4K new tokens and a 124K cached prefix). Apply optimizations to the shared implementation across all attention layers and adapt all affected callers. |
+| Performance target | Decode with 4 query tokens per request, per-rank batch sizes 8, 16, 32, 64, 128, and 256, 128K context, and an EP64-equivalent MoE workload. Native prefill with TP1/CP1 attention using full attention weights and an EP8-equivalent MoE workload. Each request has a total sequence length of 128K (131,072 tokens), including new tokens. Target per-rank workloads are 2K (one request with a 126K cached prefix), 4K (one request with a 124K cached prefix), and 8K (two requests, each with 4K new tokens and a 124K cached prefix). Apply optimizations to the shared implementation across all attention layers and adapt all affected callers. |
 | Deferred performance work | Performance tuning for other token counts and prefill parallel configurations remains secondary to these targets; correctness and the shared fused output projection / HC-post implementation remain required. |
 | Compatibility requirements | Preserve correctness and interface contracts for already supported paths, including other token counts and DP/CP configurations. Update affected callers to use revised shared implementations. The optimized C++ routed FFN requires A5 device execution; simulation requests fail explicitly rather than selecting a different numerical implementation. |
 
@@ -64,6 +64,52 @@ ranks in both phases, and the vocabulary projection can be sharded independently
 model to propose three tokens. The target model verifies the draft and applies
 rejection sampling.
 
+### Static EPLB placement for decode
+
+Call [`plan_eplb_layer`](../../../models/deepseek_v4_1_flash/utils.py)
+offline for each target and draft layer. Supply logical expert IDs before
+replica selection in a CPU INT32 or INT64 tensor of shape
+`[steps, source_ranks, rows, topk]`. Preserve row and lane order and mark
+inactive entries with `-1`. Use the layer ID passed to the gate, before
+reducing it modulo the number of weight banks. Optional `prefixes` give
+equally weighted active row counts. Pass `replica_count` to preserve a
+fixed number of copies per expert.
+
+The standard EP8 target layout has 384 logical experts and 48 slots per
+rank, with no replicas. The example below reserves **49 slots per rank**
+(392 physical slots). Configure the EPLB-aware harness with
+`--ep 8 --eplb --experts-per-rank 49 --logical-experts 384` and allocate
+the corresponding weight banks before using this plan. A trace with 256 rows per rank can
+cover several decode batches.
+
+```python
+from utils import plan_eplb_layer
+
+l2p, counts, packed = plan_eplb_layer(
+    routes, experts=384, slots_per_rank=49, layer=layer,
+    prefixes=[4, 8, 16, 32, 64, 128, 256],
+)
+```
+
+Pack logical expert `packed[rank, slot]` into that physical slot for W1,
+W2, W3 and their scales. Keep gate weights and biases in logical order.
+Concatenate `l2p` and `counts` separately in bank order for the EPLB
+routing inputs. The mapping width must match the compiled replica limit.
+All ranks must use the same tables and matching weights. Changing the
+tables alone would select the wrong experts.
+
+The stock decode and DSpark runners disable EPLB. In an EPLB-enabled
+composition, pass the target tables as `eplb_l2p` and `eplb_rc` to
+`decode_fwd`, which forwards them to both `decode_encoder` and
+`decode_decoder`. For DSpark, pass those tables and `draft_eplb_l2p` and
+`draft_eplb_rc` to `_decode_fwd_dspark_body`. Set `use_eplb=True` in the
+composition. Independently planned layers require separate weight banks.
+Layers sharing one bank must share its placement and packed weights.
+
+Leave `--balanced-routing` off for model inference. This benchmark option
+replaces valid physical IDs with synthetic slots independently of the
+selected logical experts.
+
 ### Sampling ABI
 
 Prefill and the ordinary generation head share compact sampling with a fixed
@@ -96,15 +142,23 @@ without an additional per-request top-k limit. The caller supplies logical
 `slot_ids` and `generations`; the device maintains current sampling positions
 in recurrent state. Markov confidence weights use BF16.
 
-The per-rank persistent MTP pool contains 65 physical slots (64 request slots
-and reserved slot 0), with three rows per slot:
+Set `--decode-batch` to the request capacity **per rank**. Supported
+capacities are 1 through 64, 128 and 256. Each request has space for four
+verification rows. In the standalone `decode_fwd_dspark.py` fixture,
+`--active-requests` selects the number submitted per rank and defaults to 1.
+With `--decode-batch 256 --active-requests 256` on eight physical cards,
+one call submits 2,048 requests with 8,192 verification rows.
+
+The per-rank persistent MTP pool uses `max(65, B + 1)` slots, including
+reserved slot 0. Each slot has three rows. The row count `P` is 195 for
+B up to 64, 387 for B=128 and 771 for B=256.
 
 | Tensor | Shape | Dtype |
-| --- | --- | --- |
-| `mtp_token_ids_pool` | `[195]` | INT32 |
-| `mtp_confidence_pool` | `[195]` | FP32 |
-| `mtp_logprobs_index_pool` | `[195, 1024]` | INT32 |
-| `mtp_logprobs_pool` | `[195, 1024]` | FP32 |
+|---|---|---|
+| `mtp_token_ids_pool` | `[P]` | INT32 |
+| `mtp_confidence_pool` | `[P]` | FP32 |
+| `mtp_logprobs_index_pool` | `[P, 1024]` | INT32 |
+| `mtp_logprobs_pool` | `[P, 1024]` | FP32 |
 
 Logical slot `s` maps to physical slot `s+1`; zero-based proposal `j` is stored
 at row `(s+1)*3+j`. Initialize each reserved slot-0 row with token
