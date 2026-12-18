@@ -514,9 +514,10 @@ def decode_layer_swa(
                 attn_norm_w, wq_a, wq_b, wq_b_scale, wkv,
                 gamma_cq, gamma_ckv,
                 freqs_cos, freqs_sin,
-                kv_cache, swa_slot_mapping, swa_indices, swa_lens,
+                swa_slot_mapping, swa_indices, swa_lens,
                 position_ids, attn_sink,
                 wo_a, wo_b, wo_b_scale,
+                kv_cache,
                 x_attn_active,
             )
         else:
@@ -526,12 +527,13 @@ def decode_layer_swa(
                 attn_norm_w, wq_a, wq_b, wq_b_scale, wkv,
                 gamma_cq, gamma_ckv,
                 freqs_cos, freqs_sin,
-                kv_cache, swa_slot_mapping, swa_indices, swa_lens,
+                swa_slot_mapping, swa_indices, swa_lens,
                 position_ids, attn_sink,
                 wo_a, wo_b, wo_b_scale,
-                x_attn_active,
                 gather_window, gather_signal,
                 attention_window, attention_signal, o_window, o_signal,
+                kv_cache,
+                x_attn_active,
                 group_base, tp_rank, local_t,
             )
 
@@ -591,7 +593,6 @@ def decode_layer_swa_test(
     gamma_ckv: pl.Tensor[[HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[T_DYN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[T_DYN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     swa_slot_mapping: pl.Tensor[[KV_T_DYN], pl.INT64],
     swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
     swa_lens: pl.Tensor[[T_DYN], pl.INT32],
@@ -620,9 +621,6 @@ def decode_layer_swa_test(
     shared_w3_scale: pl.Tensor[[MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[D, MOE_INTER], pl.INT8, pl.NZ],
     shared_w2_scale: pl.Tensor[[D], pl.FP32],
-    x_attn_active: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
-    x_moe_next: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
-    x_next: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     gather_window: pld.DistributedTensor[[DECODE_GROUP_CAP, D], pl.BF16],
     gather_signal: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     attention_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
@@ -638,12 +636,16 @@ def decode_layer_swa_test(
     routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
     combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
+    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    x_attn_active: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
+    x_moe_next: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
+    x_next: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     layer_id: pl.Scalar[pl.INT32],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Standalone child: run one layer and clear its fresh MoE signals."""
     x_hc.bind_dynamic(0, T_DYN)
     freqs_cos.bind_dynamic(0, T_DYN)
@@ -686,7 +688,6 @@ def decode_layer_swa_test(
         layer_id, group_base, tp_rank, owner_tokens, local_t, my_rank, moe_epoch,
     )
     clear_moe_signals(x_moe_next, arrived, data_arrived, combine_arrived)
-    return x_next
 
 
 @pl.jit.host
@@ -704,7 +705,6 @@ def l3_decode_layer_swa(
     gamma_ckv: pl.Tensor[[N_RANKS, HEAD_DIM], pl.BF16],
     freqs_cos: pl.Tensor[[N_RANKS, T_DYN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[N_RANKS, T_DYN, ROPE_HEAD_DIM], pl.BF16],
-    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     swa_slot_mapping: pl.Tensor[[N_RANKS, KV_T_DYN], pl.INT64],
     swa_indices: pl.Tensor[[N_RANKS, T_DYN, WIN], pl.INT32],
     swa_lens: pl.Tensor[[N_RANKS, T_DYN], pl.INT32],
@@ -733,13 +733,14 @@ def l3_decode_layer_swa(
     shared_w3_scale: pl.Tensor[[N_RANKS, MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[N_RANKS, D, MOE_INTER], pl.INT8],
     shared_w2_scale: pl.Tensor[[N_RANKS, D], pl.FP32],
+    num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
+    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     x_attn_active: pl.Out[pl.Tensor[[N_RANKS, T_DYN, HC_MULT, D], pl.FP32]],
     x_moe_next: pl.Out[pl.Tensor[[N_RANKS, MOE_TOKENS, HC_MULT, D], pl.FP32]],
     x_next: pl.Out[pl.Tensor[[N_RANKS, T_DYN, HC_MULT, D], pl.FP32]],
-    num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
     layer_id: pl.Scalar[pl.INT32],
     local_t: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Launch one standalone SWA+MoE layer child on every EP rank."""
     x_hc.bind_dynamic(1, T_DYN)
     freqs_cos.bind_dynamic(1, T_DYN)
@@ -791,7 +792,7 @@ def l3_decode_layer_swa(
             attn_norm_w[rank], wq_a[rank], wq_b[rank],
             wq_b_scale[rank], wkv[rank], gamma_cq[rank], gamma_ckv[rank],
             freqs_cos[rank], freqs_sin[rank],
-            kv_cache[rank], swa_slot_mapping[rank], swa_indices[rank],
+            swa_slot_mapping[rank], swa_indices[rank],
             swa_lens[rank], position_ids[rank], attn_sink[rank],
             wo_a[rank], wo_b[rank], wo_b_scale[rank],
             hc_ffn_fn[rank], hc_ffn_scale[rank], hc_ffn_base[rank],
@@ -803,16 +804,17 @@ def l3_decode_layer_swa(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
-            x_attn_active[rank], x_moe_next[rank], x_next[rank],
             gather_window, gather_signal,
             attention_window, attention_signal, o_window, o_signal,
             recv_meta, recv_x, recv_aux, recv_route,
             arrived, data_arrived, routed_y_buf, combine_arrived,
-            num_tokens_per_owner, layer_id, group_base, tp_rank, rank,
+            num_tokens_per_owner,
+            kv_cache[rank],
+            x_attn_active[rank], x_moe_next[rank], x_next[rank],
+            layer_id, group_base, tp_rank, rank,
             pl.const(1, pl.INT32),
             device=rank,
         )
-    return x_next
 
 
 @pl.jit.inline(auto_scope=False)
@@ -908,13 +910,16 @@ def decode_layer_hca(
                 gamma_cq, gamma_ckv,
                 freqs_cos, freqs_sin, cmp_freqs_cos, cmp_freqs_sin,
                 cmp_wkv, cmp_wgate, cmp_ape, cmp_norm_w,
-                compress_state, compress_state_block_table,
-                kv_cache, cmp_kv, cmp_block_table,
+                compress_state_block_table,
+                cmp_block_table,
                 ori_slot_mapping, window_swa_indices, window_swa_lens,
                 cmp_slot_mapping, state_slot_mapping,
                 position_ids_local, kv_seq_lens, attn_sink,
                 wo_a, wo_b, wo_b_scale,
-                x_attn_active, pl.tensor.dim(cmp_block_table, 1),
+                compress_state,
+                kv_cache, cmp_kv,
+                x_attn_active,
+                pl.tensor.dim(cmp_block_table, 1),
             )
         else:
             decode_hca(
@@ -925,15 +930,17 @@ def decode_layer_hca(
                 freqs_cos, freqs_sin,
                 cmp_freqs_cos, cmp_freqs_sin,
                 cmp_wkv, cmp_wgate, cmp_ape, cmp_norm_w,
-                compress_state, compress_state_block_table,
-                kv_cache, cmp_kv, cmp_block_table,
+                compress_state_block_table,
+                cmp_block_table,
                 ori_slot_mapping, window_swa_indices, window_swa_lens,
                 cmp_slot_mapping, state_slot_mapping,
                 position_ids_local, position_ids, kv_seq_lens, attn_sink,
                 wo_a, wo_b, wo_b_scale,
-                x_attn_active,
                 gather_window, gather_signal,
                 attention_window, attention_signal, o_window, o_signal,
+                compress_state,
+                kv_cache, cmp_kv,
+                x_attn_active,
                 group_base, tp_rank, local_t,
             )
 
@@ -999,10 +1006,7 @@ def decode_layer_hca_test(
     cmp_wgate: pl.Tensor[[HCA_MAIN_OUT_DIM, D], pl.BF16],
     cmp_ape: pl.Tensor[[HCA_COMPRESS_RATIO, HCA_MAIN_OUT_DIM], pl.FP32],
     cmp_norm_w: pl.Tensor[[HEAD_DIM], pl.BF16],
-    compress_state: pl.InOut[pl.Tensor[[HCA_COMPRESS_STATE_BLOCK_NUM_DYN, HCA_COMPRESS_STATE_BLOCK_SIZE, HCA_COMPRESS_STATE_DIM], pl.FP32]],
     compress_state_block_table: pl.Tensor[[KV_B_DYN, HCA_COMPRESS_STATE_MAX_BLOCKS], pl.INT32],
-    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.InOut[pl.Tensor[[HCA_CMP_BLOCK_NUM_DYN, HCA_CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[HCA_B_DYN, HCA_CMP_TABLE_BLOCKS_DYN], pl.INT32],
     ori_slot_mapping: pl.Tensor[[KV_T_DYN], pl.INT64],
     window_swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
@@ -1036,9 +1040,6 @@ def decode_layer_hca_test(
     shared_w3_scale: pl.Tensor[[MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[D, MOE_INTER], pl.INT8, pl.NZ],
     shared_w2_scale: pl.Tensor[[D], pl.FP32],
-    x_attn_active: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
-    x_moe_next: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
-    x_next: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     gather_window: pld.DistributedTensor[[DECODE_GROUP_CAP, D], pl.BF16],
     gather_signal: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     attention_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
@@ -1054,12 +1055,18 @@ def decode_layer_hca_test(
     routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
     combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
+    compress_state: pl.InOut[pl.Tensor[[HCA_COMPRESS_STATE_BLOCK_NUM_DYN, HCA_COMPRESS_STATE_BLOCK_SIZE, HCA_COMPRESS_STATE_DIM], pl.FP32]],
+    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    cmp_kv: pl.InOut[pl.Tensor[[HCA_CMP_BLOCK_NUM_DYN, HCA_CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    x_attn_active: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
+    x_moe_next: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
+    x_next: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     layer_id: pl.Scalar[pl.INT32],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Standalone child: run one HCA layer and clear its fresh MoE signals."""
     x_hc.bind_dynamic(0, T_DYN)
     freqs_cos.bind_dynamic(0, T_DYN)
@@ -1118,7 +1125,6 @@ def decode_layer_hca_test(
         layer_id, group_base, tp_rank, owner_tokens, local_t, my_rank, moe_epoch,
     )
     clear_moe_signals(x_moe_next, arrived, data_arrived, combine_arrived)
-    return x_next
 
 
 @pl.jit.host
@@ -1142,10 +1148,7 @@ def l3_decode_layer_hca(
     cmp_wgate: pl.Tensor[[N_RANKS, HCA_MAIN_OUT_DIM, D], pl.BF16],
     cmp_ape: pl.Tensor[[N_RANKS, HCA_COMPRESS_RATIO, HCA_MAIN_OUT_DIM], pl.FP32],
     cmp_norm_w: pl.Tensor[[N_RANKS, HEAD_DIM], pl.BF16],
-    compress_state: pl.InOut[pl.Tensor[[N_RANKS, HCA_COMPRESS_STATE_BLOCK_NUM_DYN, HCA_COMPRESS_STATE_BLOCK_SIZE, HCA_COMPRESS_STATE_DIM], pl.FP32]],
     compress_state_block_table: pl.Tensor[[N_RANKS, KV_B_DYN, HCA_COMPRESS_STATE_MAX_BLOCKS], pl.INT32],
-    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.InOut[pl.Tensor[[N_RANKS, HCA_CMP_BLOCK_NUM_DYN, HCA_CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[N_RANKS, HCA_B_DYN, HCA_CMP_TABLE_BLOCKS_DYN], pl.INT32],
     ori_slot_mapping: pl.Tensor[[N_RANKS, KV_T_DYN], pl.INT64],
     window_swa_indices: pl.Tensor[[N_RANKS, T_DYN, WIN], pl.INT32],
@@ -1179,13 +1182,16 @@ def l3_decode_layer_hca(
     shared_w3_scale: pl.Tensor[[N_RANKS, MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[N_RANKS, D, MOE_INTER], pl.INT8],
     shared_w2_scale: pl.Tensor[[N_RANKS, D], pl.FP32],
+    num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
+    compress_state: pl.InOut[pl.Tensor[[N_RANKS, HCA_COMPRESS_STATE_BLOCK_NUM_DYN, HCA_COMPRESS_STATE_BLOCK_SIZE, HCA_COMPRESS_STATE_DIM], pl.FP32]],
+    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    cmp_kv: pl.InOut[pl.Tensor[[N_RANKS, HCA_CMP_BLOCK_NUM_DYN, HCA_CMP_STORAGE_BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     x_attn_active: pl.Out[pl.Tensor[[N_RANKS, T_DYN, HC_MULT, D], pl.FP32]],
     x_moe_next: pl.Out[pl.Tensor[[N_RANKS, MOE_TOKENS, HC_MULT, D], pl.FP32]],
     x_next: pl.Out[pl.Tensor[[N_RANKS, T_DYN, HC_MULT, D], pl.FP32]],
-    num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
     layer_id: pl.Scalar[pl.INT32],
     local_t: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Launch one standalone HCA+MoE layer child on every EP rank."""
     x_hc.bind_dynamic(1, T_DYN)
     freqs_cos.bind_dynamic(1, T_DYN)
@@ -1250,8 +1256,8 @@ def l3_decode_layer_hca(
             freqs_cos[rank], freqs_sin[rank],
             cmp_freqs_cos[rank], cmp_freqs_sin[rank],
             cmp_wkv[rank], cmp_wgate[rank], cmp_ape[rank], cmp_norm_w[rank],
-            compress_state[rank], compress_state_block_table[rank],
-            kv_cache[rank], cmp_kv[rank], cmp_block_table[rank],
+            compress_state_block_table[rank],
+            cmp_block_table[rank],
             ori_slot_mapping[rank], window_swa_indices[rank],
             window_swa_lens[rank], cmp_slot_mapping[rank],
             state_slot_mapping[rank], position_ids_local[rank], position_ids[rank],
@@ -1266,16 +1272,18 @@ def l3_decode_layer_hca(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
-            x_attn_active[rank], x_moe_next[rank], x_next[rank],
             gather_window, gather_signal,
             attention_window, attention_signal, o_window, o_signal,
             recv_meta, recv_x, recv_aux, recv_route,
             arrived, data_arrived, routed_y_buf, combine_arrived,
-            num_tokens_per_owner, layer_id, group_base, tp_rank, rank,
+            num_tokens_per_owner,
+            compress_state[rank],
+            kv_cache[rank], cmp_kv[rank],
+            x_attn_active[rank], x_moe_next[rank], x_next[rank],
+            layer_id, group_base, tp_rank, rank,
             pl.const(1, pl.INT32),
             device=rank,
         )
-    return x_next
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1386,17 +1394,21 @@ def decode_layer_csa(
                 gamma_cq, gamma_ckv,
                 freqs_cos, freqs_sin, cmp_freqs_cos, cmp_freqs_sin,
                 cmp_wkv, cmp_wgate, cmp_ape, cmp_norm_w,
-                compress_state, compress_state_block_table,
+                compress_state_block_table,
                 idx_wq_b, idx_wq_b_scale, weights_proj, hadamard_idx,
                 inner_wkv, inner_wgate, inner_ape, inner_norm_w,
-                inner_compress_state, inner_compress_state_block_table,
-                kv_cache, cmp_kv, cmp_block_table,
-                idx_kv_cache, idx_kv_scale, idx_block_table,
+                inner_compress_state_block_table,
+                cmp_block_table,
+                idx_block_table,
                 ori_slot_mapping, window_swa_indices, window_swa_lens,
                 cmp_slot_mapping, idx_slot_mapping,
                 state_slot_mapping, inner_state_slot_mapping,
                 position_ids_local, kv_seq_lens, attn_sink,
                 wo_a, wo_b, wo_b_scale,
+                compress_state,
+                inner_compress_state,
+                kv_cache, cmp_kv,
+                idx_kv_cache, idx_kv_scale,
                 x_attn_active,
             )
         else:
@@ -1408,20 +1420,24 @@ def decode_layer_csa(
                 freqs_cos, freqs_sin,
                 cmp_freqs_cos, cmp_freqs_sin,
                 cmp_wkv, cmp_wgate, cmp_ape, cmp_norm_w,
-                compress_state, compress_state_block_table,
+                compress_state_block_table,
                 idx_wq_b, idx_wq_b_scale, weights_proj, hadamard_idx,
                 inner_wkv, inner_wgate, inner_ape, inner_norm_w,
-                inner_compress_state, inner_compress_state_block_table,
-                kv_cache, cmp_kv, cmp_block_table,
-                idx_kv_cache, idx_kv_scale, idx_block_table,
+                inner_compress_state_block_table,
+                cmp_block_table,
+                idx_block_table,
                 ori_slot_mapping, window_swa_indices, window_swa_lens,
                 cmp_slot_mapping, idx_slot_mapping,
                 state_slot_mapping, inner_state_slot_mapping,
                 position_ids_local, position_ids, kv_seq_lens, attn_sink,
                 wo_a, wo_b, wo_b_scale,
-                x_attn_active,
                 gather_window, gather_signal,
                 attention_window, attention_signal, o_window, o_signal,
+                compress_state,
+                inner_compress_state,
+                kv_cache, cmp_kv,
+                idx_kv_cache, idx_kv_scale,
+                x_attn_active,
                 group_base, tp_rank, local_t,
             )
 
@@ -1487,7 +1503,6 @@ def decode_layer_csa_test(
     cmp_wgate: pl.Tensor[[CSA_MAIN_OUT_DIM, D], pl.BF16],
     cmp_ape: pl.Tensor[[CSA_COMPRESS_RATIO, CSA_MAIN_OUT_DIM], pl.FP32],
     cmp_norm_w: pl.Tensor[[HEAD_DIM], pl.BF16],
-    compress_state: pl.InOut[pl.Tensor[[CSA_MAIN_STATE_BLOCK_NUM_DYN, CSA_MAIN_STATE_BLOCK_SIZE, CSA_MAIN_STATE_DIM], pl.FP32]],
     compress_state_block_table: pl.Tensor[[KV_B_DYN, CSA_MAIN_STATE_MAX_BLOCKS], pl.INT32],
     idx_wq_b: pl.Tensor[[Q_LORA, CSA_IDX_N_HEADS * CSA_IDX_HEAD_DIM], pl.INT8],
     idx_wq_b_scale: pl.Tensor[[CSA_IDX_N_HEADS * CSA_IDX_HEAD_DIM], pl.FP32],
@@ -1497,13 +1512,8 @@ def decode_layer_csa_test(
     inner_wgate: pl.Tensor[[CSA_INNER_OUT_DIM, D], pl.BF16],
     inner_ape: pl.Tensor[[CSA_COMPRESS_RATIO, CSA_INNER_OUT_DIM], pl.FP32],
     inner_norm_w: pl.Tensor[[CSA_IDX_HEAD_DIM], pl.BF16],
-    inner_compress_state: pl.InOut[pl.Tensor[[CSA_INNER_STATE_BLOCK_NUM_DYN, CSA_INNER_STATE_BLOCK_SIZE, CSA_INNER_STATE_DIM], pl.FP32]],
     inner_compress_state_block_table: pl.Tensor[[KV_B_DYN, CSA_INNER_STATE_MAX_BLOCKS], pl.INT32],
-    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.InOut[pl.Tensor[[CSA_CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[CSA_B_DYN, CSA_CMP_MAX_BLOCKS], pl.INT32],
-    idx_kv_cache: pl.InOut[pl.Tensor[[CSA_IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, CSA_IDX_HEAD_DIM], pl.INT8]],
-    idx_kv_scale: pl.InOut[pl.Tensor[[CSA_IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, 1], pl.FP32]],
     idx_block_table: pl.Tensor[[CSA_B_DYN, CSA_IDX_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[KV_T_DYN], pl.INT64],
     window_swa_indices: pl.Tensor[[T_DYN, WIN], pl.INT32],
@@ -1539,9 +1549,6 @@ def decode_layer_csa_test(
     shared_w3_scale: pl.Tensor[[MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[D, MOE_INTER], pl.INT8, pl.NZ],
     shared_w2_scale: pl.Tensor[[D], pl.FP32],
-    x_attn_active: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
-    x_moe_next: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
-    x_next: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     gather_window: pld.DistributedTensor[[DECODE_GROUP_CAP, D], pl.BF16],
     gather_signal: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     attention_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
@@ -1557,12 +1564,21 @@ def decode_layer_csa_test(
     routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
     combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
+    compress_state: pl.InOut[pl.Tensor[[CSA_MAIN_STATE_BLOCK_NUM_DYN, CSA_MAIN_STATE_BLOCK_SIZE, CSA_MAIN_STATE_DIM], pl.FP32]],
+    inner_compress_state: pl.InOut[pl.Tensor[[CSA_INNER_STATE_BLOCK_NUM_DYN, CSA_INNER_STATE_BLOCK_SIZE, CSA_INNER_STATE_DIM], pl.FP32]],
+    kv_cache: pl.InOut[pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    cmp_kv: pl.InOut[pl.Tensor[[CSA_CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    idx_kv_cache: pl.InOut[pl.Tensor[[CSA_IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, CSA_IDX_HEAD_DIM], pl.INT8]],
+    idx_kv_scale: pl.InOut[pl.Tensor[[CSA_IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, 1], pl.FP32]],
+    x_attn_active: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
+    x_moe_next: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
+    x_next: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32]],
     layer_id: pl.Scalar[pl.INT32],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     moe_epoch: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Run one standalone CSA+MoE layer and clear its MoE signals."""
     x_hc.bind_dynamic(0, T_DYN)
     freqs_cos.bind_dynamic(0, T_DYN)
@@ -1632,7 +1648,6 @@ def decode_layer_csa_test(
         layer_id, group_base, tp_rank, owner_tokens, local_t, my_rank, moe_epoch,
     )
     clear_moe_signals(x_moe_next, arrived, data_arrived, combine_arrived)
-    return x_next
 
 
 @pl.jit.host
@@ -1656,7 +1671,6 @@ def l3_decode_layer_csa(
     cmp_wgate: pl.Tensor[[N_RANKS, CSA_MAIN_OUT_DIM, D], pl.BF16],
     cmp_ape: pl.Tensor[[N_RANKS, CSA_COMPRESS_RATIO, CSA_MAIN_OUT_DIM], pl.FP32],
     cmp_norm_w: pl.Tensor[[N_RANKS, HEAD_DIM], pl.BF16],
-    compress_state: pl.InOut[pl.Tensor[[N_RANKS, CSA_MAIN_STATE_BLOCK_NUM_DYN, CSA_MAIN_STATE_BLOCK_SIZE, CSA_MAIN_STATE_DIM], pl.FP32]],
     compress_state_block_table: pl.Tensor[[N_RANKS, KV_B_DYN, CSA_MAIN_STATE_MAX_BLOCKS], pl.INT32],
     idx_wq_b: pl.Tensor[[N_RANKS, Q_LORA, CSA_IDX_N_HEADS * CSA_IDX_HEAD_DIM], pl.INT8],
     idx_wq_b_scale: pl.Tensor[[N_RANKS, CSA_IDX_N_HEADS * CSA_IDX_HEAD_DIM], pl.FP32],
@@ -1666,13 +1680,8 @@ def l3_decode_layer_csa(
     inner_wgate: pl.Tensor[[N_RANKS, CSA_INNER_OUT_DIM, D], pl.BF16],
     inner_ape: pl.Tensor[[N_RANKS, CSA_COMPRESS_RATIO, CSA_INNER_OUT_DIM], pl.FP32],
     inner_norm_w: pl.Tensor[[N_RANKS, CSA_IDX_HEAD_DIM], pl.BF16],
-    inner_compress_state: pl.InOut[pl.Tensor[[N_RANKS, CSA_INNER_STATE_BLOCK_NUM_DYN, CSA_INNER_STATE_BLOCK_SIZE, CSA_INNER_STATE_DIM], pl.FP32]],
     inner_compress_state_block_table: pl.Tensor[[N_RANKS, KV_B_DYN, CSA_INNER_STATE_MAX_BLOCKS], pl.INT32],
-    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.InOut[pl.Tensor[[N_RANKS, CSA_CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     cmp_block_table: pl.Tensor[[N_RANKS, CSA_B_DYN, CSA_CMP_MAX_BLOCKS], pl.INT32],
-    idx_kv_cache: pl.InOut[pl.Tensor[[N_RANKS, CSA_IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, CSA_IDX_HEAD_DIM], pl.INT8]],
-    idx_kv_scale: pl.InOut[pl.Tensor[[N_RANKS, CSA_IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, 1], pl.FP32]],
     idx_block_table: pl.Tensor[[N_RANKS, CSA_B_DYN, CSA_IDX_MAX_BLOCKS], pl.INT32],
     ori_slot_mapping: pl.Tensor[[N_RANKS, KV_T_DYN], pl.INT64],
     window_swa_indices: pl.Tensor[[N_RANKS, T_DYN, WIN], pl.INT32],
@@ -1708,13 +1717,19 @@ def l3_decode_layer_csa(
     shared_w3_scale: pl.Tensor[[N_RANKS, MOE_INTER], pl.FP32],
     shared_w2: pl.Tensor[[N_RANKS, D, MOE_INTER], pl.INT8],
     shared_w2_scale: pl.Tensor[[N_RANKS, D], pl.FP32],
+    num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
+    compress_state: pl.InOut[pl.Tensor[[N_RANKS, CSA_MAIN_STATE_BLOCK_NUM_DYN, CSA_MAIN_STATE_BLOCK_SIZE, CSA_MAIN_STATE_DIM], pl.FP32]],
+    inner_compress_state: pl.InOut[pl.Tensor[[N_RANKS, CSA_INNER_STATE_BLOCK_NUM_DYN, CSA_INNER_STATE_BLOCK_SIZE, CSA_INNER_STATE_DIM], pl.FP32]],
+    kv_cache: pl.InOut[pl.Tensor[[N_RANKS, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    cmp_kv: pl.InOut[pl.Tensor[[N_RANKS, CSA_CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    idx_kv_cache: pl.InOut[pl.Tensor[[N_RANKS, CSA_IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, CSA_IDX_HEAD_DIM], pl.INT8]],
+    idx_kv_scale: pl.InOut[pl.Tensor[[N_RANKS, CSA_IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, 1], pl.FP32]],
     x_attn_active: pl.Out[pl.Tensor[[N_RANKS, T_DYN, HC_MULT, D], pl.FP32]],
     x_moe_next: pl.Out[pl.Tensor[[N_RANKS, MOE_TOKENS, HC_MULT, D], pl.FP32]],
     x_next: pl.Out[pl.Tensor[[N_RANKS, T_DYN, HC_MULT, D], pl.FP32]],
-    num_tokens_per_owner: pl.Tensor[[N_RANKS], pl.INT32],
     layer_id: pl.Scalar[pl.INT32],
     local_t: pl.Scalar[pl.INT32],
-):
+) -> None:
     """Launch one complete CSA+MoE child per EP-world rank."""
     x_hc.bind_dynamic(1, T_DYN)
     freqs_cos.bind_dynamic(1, T_DYN)
@@ -1784,15 +1799,14 @@ def l3_decode_layer_csa(
             freqs_cos[rank], freqs_sin[rank],
             cmp_freqs_cos[rank], cmp_freqs_sin[rank],
             cmp_wkv[rank], cmp_wgate[rank], cmp_ape[rank], cmp_norm_w[rank],
-            compress_state[rank], compress_state_block_table[rank],
+            compress_state_block_table[rank],
             idx_wq_b[rank], idx_wq_b_scale[rank],
             weights_proj[rank], hadamard_idx[rank],
             inner_wkv[rank], inner_wgate[rank],
             inner_ape[rank], inner_norm_w[rank],
-            inner_compress_state[rank],
             inner_compress_state_block_table[rank],
-            kv_cache[rank], cmp_kv[rank], cmp_block_table[rank],
-            idx_kv_cache[rank], idx_kv_scale[rank], idx_block_table[rank],
+            cmp_block_table[rank],
+            idx_block_table[rank],
             ori_slot_mapping[rank], window_swa_indices[rank],
             window_swa_lens[rank], cmp_slot_mapping[rank],
             idx_slot_mapping[rank], state_slot_mapping[rank],
@@ -1808,16 +1822,20 @@ def l3_decode_layer_csa(
             shared_w1[rank], shared_w1_scale[rank],
             shared_w3[rank], shared_w3_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
-            x_attn_active[rank], x_moe_next[rank], x_next[rank],
             gather_window, gather_signal,
             attention_window, attention_signal, o_window, o_signal,
             recv_meta, recv_x, recv_aux, recv_route,
             arrived, data_arrived, routed_y_buf, combine_arrived,
-            num_tokens_per_owner, layer_id, group_base, tp_rank, rank,
+            num_tokens_per_owner,
+            compress_state[rank],
+            inner_compress_state[rank],
+            kv_cache[rank], cmp_kv[rank],
+            idx_kv_cache[rank], idx_kv_scale[rank],
+            x_attn_active[rank], x_moe_next[rank], x_next[rank],
+            layer_id, group_base, tp_rank, rank,
             pl.const(1, pl.INT32),
             device=rank,
         )
-    return x_next
 
 
 def _build_attention_specs(module, local_t, start_pos, owner_start_positions, expand_spec):

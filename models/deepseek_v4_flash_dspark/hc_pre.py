@@ -571,9 +571,9 @@ def _hc_pre(
     x_mixed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     post: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     comb: pl.Out[pl.Tensor[[T_DYN, HC_MULT * HC_MULT], pl.FP32]],
-):
+) -> None:
     """Compute mixed activations with the shared decode geometry."""
-    return _hc_pre_impl(
+    _hc_pre_impl(
         x, hc_fn, hc_scale, hc_base, x_mixed, post, comb,
         LINEAR_T_TILE=LINEAR_T_TILE, COMB_T_TILE=COMB_T_TILE,
     )
@@ -659,7 +659,7 @@ def _hc_pre_prefill(
     x_mixed: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     post: pl.Out[pl.Tensor[[T_DYN, HC_MULT], pl.FP32]],
     comb: pl.Out[pl.Tensor[[T_DYN, HC_MULT * HC_MULT], pl.FP32]],
-):
+) -> None:
     """Compute prefill HC gates and activations in independent token bands."""
     t_dim = pl.tensor.dim(x, 0)
     ROW_TILE = 512
@@ -672,7 +672,6 @@ def _hc_pre_prefill(
         post_band = pl.slice(post, [active_rows, HC_MULT], [t0, 0])
         comb_band = pl.slice(comb, [active_rows, HC_MULT * HC_MULT], [t0, 0])
         _hc_pre_prefill_band(x_band, hc_fn, hc_scale, hc_base, mixed_band, post_band, comb_band)
-    return x_mixed
 
 
 hc_pre_prefill_test = pl.jit(_hc_pre_prefill)

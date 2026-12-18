@@ -11,11 +11,11 @@
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+
+from config import ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M
+from o_proj import ATTN_PARTIAL_WIDTH, prefill_o_proj_nz as o_proj
+from qkv_proj_rope import kv_proj_rope, prepare_qkv_input, q_proj_rope
 from sparse_attention import attend_shared_cache_direct, decode_shared_cache_after_publish, prefill_publish_window
-from config import WINDOW_CACHE_GROUP, FLASH as M, TP_SIZE
-from config import QA_KV_DTYPE, ORI_BLOCKS_DYN, T_DYN
-from qkv_proj_rope import prepare_qkv_input, q_proj_rope, kv_proj_rope
-from o_proj import prefill_o_proj_nz as o_proj
 
 
 # model config
@@ -29,6 +29,33 @@ ROPE_DIM = M.qk_rope_head_dim
 Q_LORA = M.q_lora_rank
 O_LORA = M.o_lora_rank
 O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_swa_attend_body(
+    query: pl.Tensor,
+    window_cache: pl.Tensor,
+    window_cache_scale: pl.Tensor,
+    window_indices: pl.Tensor,
+    attn_sink: pl.Tensor,
+    attended: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    window_ready: pl.Scalar[pl.TASK_ID],
+):
+    """Decode the published SWA window cache and attend directly."""
+    cache_rows = pl.tensor.dim(window_cache, 0) * 128
+    key_rows = cache_rows + pl.max(1, num_tokens) * 128
+    keys = pl.create_tensor([key_rows, HEAD_DIM], dtype=pl.BF16)
+    zero_row = pl.create_tensor([32, HEAD_DIM], dtype=pl.BF16)
+    decoded_ready = decode_shared_cache_after_publish(
+        window_cache, window_cache_scale, keys, zero_row, window_ready,
+    )
+    attend_shared_cache_direct(
+        query, keys, cache_rows, zero_row,
+        window_indices, attn_sink,
+        attended, num_tokens, decoded_ready,
+    )
+    return attended
 
 
 @pl.jit.inline(auto_scope=False)
@@ -52,7 +79,7 @@ def prefill_swa_attention(
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM], pl.UINT8],
     window_cache_scale: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, HEAD_DIM // WINDOW_CACHE_GROUP], pl.BF16],
     output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
-    partial: pl.Tensor[[T_DYN, D], pl.BF16],
+    partial: pl.Tensor[[T_DYN, ATTN_PARTIAL_WIDTH], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
 ):
@@ -79,11 +106,6 @@ def prefill_swa_attention(
         num_tokens,
     )
     published = prefill_publish_window(kv, window_slots, window_cache, window_cache_scale, num_tokens, cache_ready)
-    cache_rows = pl.tensor.dim(window_cache, 0) * 128
-    key_rows = cache_rows + pl.max(1, num_tokens) * 128
-    keys = pl.create_tensor([key_rows, HEAD_DIM], dtype=pl.BF16)
-    zero_row = pl.create_tensor([32, HEAD_DIM], dtype=pl.BF16)
-    decoded_ready = decode_shared_cache_after_publish(window_cache, window_cache_scale, keys, zero_row, published)
 
     qr = pl.create_tensor([tokens, Q_LORA], dtype=pl.BF16)
     q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
@@ -96,10 +118,8 @@ def prefill_swa_attention(
     )
 
     attended = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    attend_shared_cache_direct(
-        q, keys, cache_rows, zero_row,
-        window_indices, attn_sink,
-        attended, num_tokens, decoded_ready,
+    prefill_swa_attend_body(
+        q, window_cache, window_cache_scale, window_indices, attn_sink, attended, num_tokens, published,
     )
     o_proj(attended, wo_a, wo_b, rope_cos, rope_sin, partial, num_tokens)
     return partial

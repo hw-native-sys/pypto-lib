@@ -77,6 +77,8 @@ from lookup_embedding import lookup_embedding
 from rmsnorm import rms_norm
 from decode_moe import AUX_PAD, IDX_PAD, clear_moe_signals, make_moe
 from moe_common import (
+    EPLB_BANK_ROWS,
+    EPLB_LAYERS,
     MOE_INTER,
     N_EXPERTS_GLOBAL,
     N_RANKS,
@@ -547,6 +549,13 @@ def draft_layer(
 
         hc_post_prefill(padded_attention, query_hc, post, combine, attention_hc, active_tokens)
 
+    # The drafter keeps identity routing. The compiler also type-checks the
+    # target's statistics and lookup branches before folding them away.
+    unused_mapping = pl.create_tensor([EPLB_BANK_ROWS, N_RANKS], dtype=pl.INT32)
+    unused_replicas = pl.create_tensor([EPLB_BANK_ROWS], dtype=pl.INT32)
+    unused_rows = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
+    unused_load = pl.create_tensor([EPLB_LAYERS, META_SLOTS], dtype=pl.INT32)
+    unused_control = pl.create_tensor([2], dtype=pl.INT32)
     moe(
         attention_hc,
         layer_hc_ffn_fn, layer_hc_ffn_scale, layer_hc_ffn_base,
@@ -556,7 +565,7 @@ def draft_layer(
         output_hc,
         recv_meta, recv_x, recv_aux, recv_route,
         arrived, data_arrived, routed_y_buf, combine_arrived,
-        layer_gate_w, query_token_ids, query_token_ids, layer_gate_w, query_token_ids,
+        unused_mapping, unused_replicas, unused_rows, unused_load, unused_control,
         layer_id, moe_tokens, my_rank, moe_epoch,
         pl.const(-1, pl.INT32),
     )
@@ -592,7 +601,6 @@ def _dspark_drafter(
     wkv: pl.Tensor[[DSPARK_DRAFT_LAYERS * D, HEAD_DIM], pl.BF16],
     gamma_cq: pl.Tensor[[DSPARK_DRAFT_LAYERS * Q_LORA], pl.BF16],
     gamma_ckv: pl.Tensor[[DSPARK_DRAFT_LAYERS * HEAD_DIM], pl.BF16],
-    kv_caches: pl.InOut[pl.Tensor[[DSPARK_DRAFT_LAYERS, ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     attn_sink: pl.Tensor[[DSPARK_DRAFT_LAYERS * H], pl.FP32],
     wo_a: pl.Tensor[[DSPARK_DRAFT_LAYERS * LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16, pl.NZ],
     wo_b: pl.Tensor[[DSPARK_DRAFT_LAYERS * LOCAL_O_GROUPS, D, O_LORA], pl.INT8, pl.NZ],
@@ -619,9 +627,6 @@ def _dspark_drafter(
     hc_head_fn: pl.Tensor[[HC_MULT, HC_DIM], pl.FP32],
     hc_head_scale: pl.Tensor[[1], pl.FP32],
     hc_head_base: pl.Tensor[[HC_MULT], pl.FP32],
-    initial_hidden: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
-    intermediate_hidden: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, T, HC_MULT, D], pl.FP32]],
-    head_hidden: pl.Out[pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH, D], pl.BF16]],
     hidden_gather_window: pld.DistributedTensor[[PREFILL_GROUP_CAP, D], pl.BF16],
     hidden_gather_signal: pld.DistributedTensor[[DSPARK_CP_SIZE, 1], pl.INT32],
     attention_window: pld.DistributedTensor[[ATTENTION_WINDOW_ROWS, O_GROUP_IN], pl.BF16],
@@ -636,12 +641,17 @@ def _dspark_drafter(
     data_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
     routed_y_buf: pld.DistributedTensor[[N_ROUTES, D], pl.BF16],
     combine_arrived: pld.DistributedTensor[[N_RANKS, 1], pl.INT32],
+    kv_caches: pl.InOut[pl.Tensor[[DSPARK_DRAFT_LAYERS, ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    initial_hidden: pl.Out[pl.Tensor[[T, HC_MULT, D], pl.FP32]],
+    intermediate_hidden: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, T, HC_MULT, D], pl.FP32]],
+    head_hidden: pl.Out[pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH, D], pl.BF16]],
     group_base: pl.Scalar[pl.INT32],
     dsa_cp_rank: pl.Scalar[pl.INT32],
     my_rank: pl.Scalar[pl.INT32],
     QUERY_REQUESTS: pl.constexpr = DSPARK_MAX_BATCH,
     BOOTSTRAP_QUERIES: pl.constexpr = False,
-):
+    FENCE_FOR_MARKOV: pl.constexpr = False,
+) -> None:
     """Run one local-query shard of the DSA-CP drafter.
 
     Every rank in the four-rank group must provide the same number of local
@@ -905,7 +915,10 @@ def _dspark_drafter(
             token : token + 1,
             :,
         ]
-    return head_hidden, head_hidden_ready_tid
+    if FENCE_FOR_MARKOV:
+        with pl.spmd(batch * DSPARK_QUERY_WIDTH, name_hint="dspark_drafter_markov_bridge", deps=[head_hidden_ready_tid]):
+            token = pl.tile.get_block_idx()
+            head_hidden_flat[token : token + 1, :] = head_hidden_flat[token : token + 1, :]
 
 
 # One implementation behind the inline stage and the schedulable L2.
@@ -916,8 +929,6 @@ l2_dspark_drafter = pl.jit(auto_scope=False)(_dspark_drafter)
 @pl.jit.host
 def l3_dspark_drafter(
     target_hidden: pl.Tensor[[N_RANKS, T_MAIN_DYN, MAIN_IN], pl.BF16],
-    initial_hidden: pl.Out[pl.Tensor[[N_RANKS, DSPARK_MAX_BATCH * DSPARK_QUERY_PAD, HC_MULT, D], pl.FP32]],
-    intermediate_hidden: pl.Out[pl.Tensor[[N_RANKS, DSPARK_DRAFT_LAYERS, DSPARK_MAX_BATCH * DSPARK_QUERY_PAD, HC_MULT, D], pl.FP32]],
     main_proj_weight: pl.Tensor[[N_RANKS, D, MAIN_IN], pl.BF16],
     main_norm_weight: pl.Tensor[[N_RANKS, D], pl.BF16],
     num_sampled: pl.Tensor[[N_RANKS, B_DYN], pl.INT32],
@@ -946,7 +957,6 @@ def l3_dspark_drafter(
     wkv: pl.Tensor[[N_RANKS, DSPARK_DRAFT_LAYERS * D, HEAD_DIM], pl.BF16],
     gamma_cq: pl.Tensor[[N_RANKS, DSPARK_DRAFT_LAYERS * Q_LORA], pl.BF16],
     gamma_ckv: pl.Tensor[[N_RANKS, DSPARK_DRAFT_LAYERS * HEAD_DIM], pl.BF16],
-    kv_caches: pl.InOut[pl.Tensor[[N_RANKS, DSPARK_DRAFT_LAYERS, ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
     attn_sink: pl.Tensor[[N_RANKS, DSPARK_DRAFT_LAYERS * H], pl.FP32],
     wo_a: pl.Tensor[[N_RANKS, DSPARK_DRAFT_LAYERS * LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16],
     wo_b: pl.Tensor[[N_RANKS, DSPARK_DRAFT_LAYERS * LOCAL_O_GROUPS, D, O_LORA], pl.INT8],
@@ -973,8 +983,11 @@ def l3_dspark_drafter(
     hc_head_fn: pl.Tensor[[N_RANKS, HC_MULT, HC_DIM], pl.FP32],
     hc_head_scale: pl.Tensor[[N_RANKS, 1], pl.FP32],
     hc_head_base: pl.Tensor[[N_RANKS, HC_MULT], pl.FP32],
+    kv_caches: pl.InOut[pl.Tensor[[N_RANKS, DSPARK_DRAFT_LAYERS, ORI_BLOCK_NUM, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    initial_hidden: pl.Out[pl.Tensor[[N_RANKS, DSPARK_MAX_BATCH * DSPARK_QUERY_PAD, HC_MULT, D], pl.FP32]],
+    intermediate_hidden: pl.Out[pl.Tensor[[N_RANKS, DSPARK_DRAFT_LAYERS, DSPARK_MAX_BATCH * DSPARK_QUERY_PAD, HC_MULT, D], pl.FP32]],
     head_hidden: pl.Out[pl.Tensor[[N_RANKS, B_DYN, DSPARK_QUERY_WIDTH, D], pl.BF16]],
-):
+) -> None:
     target_hidden.bind_dynamic(1, T_MAIN_DYN)
     context_group_position_ids.bind_dynamic(1, CP_CONTEXT_T_DYN)
     context_group_slot_mapping.bind_dynamic(2, CP_CONTEXT_T_DYN)
@@ -1029,20 +1042,22 @@ def l3_dspark_drafter(
             query_group_freqs_cos[rank], query_group_freqs_sin[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], attn_norm_w[rank],
             wq_a[rank], wq_b[rank], wq_b_scale[rank], wkv[rank], gamma_cq[rank], gamma_ckv[rank],
-            kv_caches[rank], attn_sink[rank], wo_a[rank], wo_b[rank], wo_b_scale[rank],
+            attn_sink[rank], wo_a[rank], wo_b[rank], wo_b_scale[rank],
             hc_ffn_fn[rank], hc_ffn_scale[rank], hc_ffn_base[rank], ffn_norm_w[rank],
             gate_w[rank], gate_bias[rank], tid2eid[rank],
             routed_w1[rank], routed_w1_scale[rank], routed_w3[rank], routed_w3_scale[rank],
             routed_w2[rank], routed_w2_scale[rank],
             shared_w1[rank], shared_w1_scale[rank], shared_w3[rank], shared_w3_scale[rank],
             shared_w2[rank], shared_w2_scale[rank],
-            hc_head_fn[rank], hc_head_scale[rank], hc_head_base[rank], initial_hidden[rank],
-            intermediate_hidden[rank], head_hidden[rank],
+            hc_head_fn[rank], hc_head_scale[rank], hc_head_base[rank],
             hidden_gather_window, hidden_gather_signal,
             attention_window, attention_signal, o_window, o_signal,
             recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived, routed_y_buf, combine_arrived,
+            kv_caches[rank],
+            initial_hidden[rank],
+            intermediate_hidden[rank], head_hidden[rank],
             rank // DSPARK_CP_SIZE * DSPARK_CP_SIZE, rank % DSPARK_CP_SIZE,
-            rank, DSPARK_MAX_BATCH, False,
+            rank, DSPARK_MAX_BATCH, False, FENCE_FOR_MARKOV=False,
             device=rank,
         )
 
@@ -1123,6 +1138,13 @@ def _balanced_routes():
     route_ids = torch.arange(TOPK, dtype=torch.int64).unsqueeze(0)
     routes = ((token_ids * TOPK + route_ids) % N_EXPERTS_GLOBAL).to(torch.int32)
     return routes.unsqueeze(0).expand(N_RANKS, -1, -1).contiguous()
+
+
+
+def ordered_specs(entry, specs):
+    """Order fixture specs to match the entry parameter order."""
+    positions = {name: index for index, name in enumerate(entry.param_names)}
+    return sorted(specs, key=lambda spec: positions[spec.name])
 
 
 def build_tensor_specs(batch, *, mode="decode"):
@@ -1457,7 +1479,7 @@ def build_tensor_specs(batch, *, mode="decode"):
             TensorSpec("head_hidden", [N_RANKS, batch, DSPARK_QUERY_WIDTH, D], torch.bfloat16),
         ]
     )
-    return specs
+    return ordered_specs(l3_dspark_drafter, specs)
 
 
 def _dspark_kv_cache_compare():

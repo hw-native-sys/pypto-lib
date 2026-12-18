@@ -113,3 +113,26 @@ with pytest.raises(ValueError, match='fresh'):
         cwd=model.parents[1], capture_output=True, text=True, timeout=120,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_deepseek_moe_weight_layouts() -> None:
+    if getattr(sys.modules.get("pypto"), "__pypto_stub__", False) or importlib.util.find_spec("pypto") is None:
+        pytest.skip("Requires PyPTO for model entry specialization")
+    model = Path(__file__).resolve().parents[2] / "models" / "deepseek_v4_flash_mtp"
+    script = """
+import sys
+
+sys.path.insert(0, sys.argv[1])
+sys.argv = [sys.argv[0], '--ep', '8', '--experts-per-rank', '32']
+import decode_moe
+import prefill_moe
+
+# W1 and W2 have equal element counts but require distinct copy specializations.
+assert decode_moe.l2_moe.specialize() is not None
+assert prefill_moe.prefill_moe_test.specialize() is not None
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(model)],
+        cwd=model.parents[1], capture_output=True, text=True, timeout=120,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

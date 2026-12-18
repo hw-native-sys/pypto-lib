@@ -24,18 +24,23 @@ from config import (
     DSPARK_NOISE_TOKEN_ID, DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH,
 )
 from decode_metadata import (
-    REJECTION_STATE_META_WIDTH, ROPE_ROWS_DYN, STATE_ANCHOR, STATE_GENERATION, STATE_LIMIT,
+    REJECTION_STATE_META_WIDTH, ROPE_ROWS_DYN, STATE_ANCHOR, STATE_DRAFT_COUNT, STATE_GENERATION, STATE_LIMIT,
     STATE_TOKEN_WIDTH, STATE_VALID,
 )
-from rmsnorm import rms_norm
-from mega_moe import FP4_PANEL_ROWS, use_packed_decode_weights, workspace_layout, specialize_megamoe
-from expert_routed import (
-    MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+from rmsnorm import _rms_norm_rows, rms_norm
+from mega_moe import (
+    FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+    megamoe, use_packed_decode_weights, workspace_layout,
 )
 from input_pack import pack_x_hc
-from decode_moe import BALANCED_ROUTING, initialize_balanced_routes, route_decode_megamoe
+from decode_moe import (
+    BALANCED_ROUTING, NATIVE_EPLB_DECODE, REQUESTED_DRAFT_LOGICAL_EXPERTS, decode_ffn_kernel,
+    initialize_balanced_routes, resolve_logical_experts,
+    route_decode_megamoe, route_decode_megamoe_eplb,
+)
 
-from hc import hc_post, mega_mhc, hc_pre, mega_mhc_moe
+from gate import MEGA_GATE_MAX_SPLITS
+from hc import FIXED_HC_ROW_LIMIT, hc_post, mega_mhc, hc_pre, mega_mhc_moe
 from qkv_proj_rope import NATIVE_WEIGHT_BYTES
 from dspark_attn import dspark_attn
 from qkv_proj_rope import PROJ_M_TILE as KV_M_TILE
@@ -45,6 +50,8 @@ from utils import forward_replay_weight_shapes
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("DSPARK_CONTEXT_T_DYN")
+PROJ_ROWS_DYN = pl.dynamic("DSPARK_PROJ_ROWS_DYN")
+PROJ_SCALE_ROWS_DYN = pl.dynamic("DSPARK_PROJ_SCALE_ROWS_DYN")
 
 _shape_parser = argparse.ArgumentParser(add_help=False)
 _shape_parser.add_argument("--draft-weight-bank-size", type=int, choices=(1, DSPARK_DRAFT_LAYERS))
@@ -65,8 +72,11 @@ if _shape_options.runtime_dir and (
         _default_bank_size = _replay_qkv[1]
     if _replay_routed_w1 is not None:
         _default_packed = _replay_routed_w1[-1] == FP4_PANEL_ROWS * MX_PACKED_LANE_COLS
-if _shape_options.draft_experts_per_rank <= 0 or EP_SIZE * _shape_options.draft_experts_per_rank < DSPARK_NUM_EXPERTS_PER_TOK:
-    _shape_parser.error("--draft-experts-per-rank must give at least draft TopK routed experts")
+if (
+    _shape_options.draft_experts_per_rank <= 0
+    or not DSPARK_NUM_EXPERTS_PER_TOK <= EP_SIZE * _shape_options.draft_experts_per_rank <= 1024
+):
+    _shape_parser.error("--draft-experts-per-rank must give between draft TopK and 1024 routed physical slots")
 
 
 # model config
@@ -87,10 +97,10 @@ DRAFT_WEIGHT_BANK_SIZE = _shape_options.draft_weight_bank_size or _default_bank_
 if DRAFT_WEIGHT_BANK_SIZE not in (1, DSPARK_DRAFT_LAYERS):
     _shape_parser.error(f"draft weight bank size must be 1 or {DSPARK_DRAFT_LAYERS}")
 N_LOCAL_EXPERTS = _shape_options.draft_experts_per_rank
-N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
+TOPK = DSPARK_NUM_EXPERTS_PER_TOK
+N_EXPERTS = resolve_logical_experts(REQUESTED_DRAFT_LOGICAL_EXPERTS, EP_SIZE * N_LOCAL_EXPERTS, TOPK)
 MOE_INTER = FLASH.moe_intermediate_size
 MX_GROUP = FLASH.weight_block_size[0]
-TOPK = DSPARK_NUM_EXPERTS_PER_TOK
 
 MAIN_IN = DSPARK_DRAFT_LAYERS * D
 DSPARK_WINDOW = FLASH.sliding_window
@@ -98,11 +108,16 @@ DSPARK_WINDOW = FLASH.sliding_window
 
 # Input packing tile.
 PACK_X_HC_TILE = D if MOE_TOKENS >= 64 else D // 2 if MOE_TOKENS >= 32 else D // 4
+MARKOV_REQUEST_TILE = (DECODE_BATCH + 63) // 64 * 64
 
 # Context KV tiles.
 CONTEXT_KV_WIDTH = DSPARK_DRAFT_LAYERS * HEAD_DIM
 CONTEXT_DECODE_ROWS = DECODE_BATCH * C.DECODE_SEQ
-CONTEXT_DECODE_M_TILE = 32 if CONTEXT_DECODE_ROWS <= 32 else 64 if CONTEXT_DECODE_ROWS <= 128 else 128
+# The draft KV projection needs only one 16-row Cube panel for up
+# to four requests. Each active request contributes at most four rows.
+CONTEXT_DECODE_M_TILE = 16 if CONTEXT_DECODE_ROWS <= 16 else (
+    32 if CONTEXT_DECODE_ROWS <= 32 else 64 if CONTEXT_DECODE_ROWS <= 128 else 128
+)
 CONTEXT_DECODE_N_TILE = 64 if CONTEXT_DECODE_ROWS <= 64 else 128
 WINDOW_CONTEXT_SMALL_ROW_TILE = 2
 WINDOW_CONTEXT_ROW_TILE = 4
@@ -116,6 +131,16 @@ QUANT_K_TILE = 1024
 
 
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
+DRAFT_FFN_ROWS = DECODE_BATCH * DSPARK_QUERY_WIDTH
+FUSE_DRAFT_FFN = (
+    NATIVE_EPLB_DECODE and N_EXPERTS <= 384 and DRAFT_FFN_ROWS <= MOE_TOKENS <= FIXED_HC_ROW_LIMIT
+    and MOE_TOKENS % 16 == 0 and TOPK == 3
+)
+BALANCED_SLOTS = N_LOCAL_EXPERTS if BALANCED_ROUTING else 0
+_decode_draft_ffn = decode_ffn_kernel(
+    "_decode_draft_ffn", MOE_TOKENS, N_EXPERTS, N_LOCAL_EXPERTS, TOPK, fixed_rows=DRAFT_FFN_ROWS,
+)
+
 PACK_ROUTED_WEIGHTS = _default_packed
 if _shape_options.packed_routed_weights is not None:
     PACK_ROUTED_WEIGHTS = _shape_options.packed_routed_weights and use_packed_decode_weights(MOE_TOKENS, N_LOCAL_EXPERTS, TOPK)
@@ -124,9 +149,6 @@ WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 W1_DEVICE_ROWS = MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = MX_W3_PACKED_ROWS // PANEL_ROWS
-draft_megamoe = specialize_megamoe(
-    N_LOCAL_EXPERTS, TOPK, packed_routed_weights=PACK_ROUTED_WEIGHTS, prepared_input=True,
-)
 
 
 @pl.jit.inline
@@ -138,10 +160,10 @@ def _quantize_payload(
     inv_buf: pl.Tile[[QUANT_M_TILE * QUANT_K_TILE // MX_GROUP], pl.BF16, pl.Mem.Vec],
 ):
     flat = pl.reshape(source, [QUANT_M_TILE * QUANT_K_TILE])
-    quant_words = pl.reinterpret_view(quant_bytes, pl.UINT32, shape=[QUANT_M_TILE * QUANT_K_TILE // 4])
+    payload_bytes = pl.reinterpret_view(quant_bytes, pl.UINT8)
+    scale_bytes = pl.reinterpret_view(row_pairs, pl.UINT8, shape=[QUANT_M_TILE * QUANT_K_TILE // 32])
     with pl.reg_scope(auto_sync=False):
         mask128 = pl.reg.full_mask(lanes=128)
-        mask8 = pl.reg.full_mask(lanes=8)
         abs_mask = pl.reg.broadcast(32767, lanes=128, dtype=pl.UINT16)
         for j in pl.hardware_loop(128):
             lo = pl.reg.load(flat, offset=j * 256, lanes=128)
@@ -155,27 +177,25 @@ def _quantize_payload(
             maxima = pl.reg.reduce_max(maximum, mask128, group_size=16)
             amax_bf16 = pl.reg.interpret_cast(maxima, dtype=pl.BF16)
             amax = pl.reg.convert(amax_bf16, dtype=pl.FP32)
-            _max = pl.reg.store(maxima_buf, offset=j * 8, value=amax, mask=mask8)
+            _max = pl.reg.store(maxima_buf, offset=j * 8, value=amax)
         pl.reg.mem_bar("VST_VLD")
-        mask32 = pl.reg.full_mask(lanes=32)
-        mask16 = pl.reg.full_mask(lanes=16)
-        exp_offset = pl.reg.broadcast(4229955583, lanes=32, dtype=pl.UINT32)
-        exp_mask = pl.reg.broadcast(2139095040, lanes=32, dtype=pl.UINT32)
-        inverse_base = pl.reg.broadcast(2130706432, lanes=32, dtype=pl.UINT32)
-        for row in pl.hardware_loop(32):
-            maxima_row = pl.reg.load(maxima_buf, offset=row * 32, lanes=32)
-            bounded = pl.reg.maximums(maxima_row, 1e-4, mask32)
+        mask64 = pl.reg.full_mask(lanes=64)
+        exp_offset = pl.reg.broadcast(4229955583, lanes=64, dtype=pl.UINT32)
+        exp_mask = pl.reg.broadcast(2139095040, lanes=64, dtype=pl.UINT32)
+        inverse_base = pl.reg.broadcast(2130706432, lanes=64, dtype=pl.UINT32)
+        for pair in pl.hardware_loop(16):
+            maxima_pair = pl.reg.load(maxima_buf, offset=pair * 64, lanes=64)
+            bounded = pl.reg.maximums(maxima_pair, 1e-4, mask64)
             bounded_bits = pl.reg.interpret_cast(bounded, dtype=pl.UINT32)
             exponent = pl.reg.add(bounded_bits, exp_offset)
             shared = pl.reg.bitwise_and(exponent, exp_mask)
             inverse_bits = pl.reg.sub(inverse_base, shared)
             inverse = pl.reg.interpret_cast(inverse_bits, dtype=pl.FP32)
             inverse_bf16 = pl.reg.convert(inverse, dtype=pl.BF16, rounding="R", saturate=True)
-            _inv = pl.reg.store(inv_buf, offset=row * 32, value=inverse_bf16, mask=mask32)
-            codes = pl.reg.shift_rights(shared, 23, mask32)
+            _inv = pl.reg.store(inv_buf, offset=pair * 64, value=inverse_bf16)
+            codes = pl.reg.shift_rights(shared, 23, mask64)
             packed = pl.reg.convert(codes, dtype=pl.UINT8, saturate=False)
-            packed16 = pl.reg.interpret_cast(packed, dtype=pl.UINT16)
-            _s = pl.reg.store(row_pairs, offset=row * 16, value=packed16, mask=mask16)
+            _s = pl.reg.store(scale_bytes, offset=pair * 64, value=packed)
         pl.reg.mem_bar("VST_VLD")
         for j in pl.hardware_loop(128):
             lo = pl.reg.load(flat, offset=j * 256, lanes=128)
@@ -187,17 +207,15 @@ def _quantize_payload(
             reciprocal = pl.reg.interpret_cast(inv_wide, dtype=pl.BF16)
             qe = pl.reg.mul(even, reciprocal)
             qo = pl.reg.mul(odd, reciprocal)
-            qef = pl.reg.convert(qe, dtype=pl.FP32)
-            qof = pl.reg.convert(qo, dtype=pl.FP32)
-            qe8 = pl.reg.convert(qef, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
-            qo8 = pl.reg.convert(qof, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
-            qe_bytes = pl.reg.interpret_cast(qe8, dtype=pl.UINT8)
-            qo_bytes = pl.reg.interpret_cast(qo8, dtype=pl.UINT8)
-            qlo, qhi = pl.reg.intlv(qe_bytes, qo_bytes)
-            qlo_words = pl.reg.interpret_cast(qlo, dtype=pl.UINT32)
-            qhi_words = pl.reg.interpret_cast(qhi, dtype=pl.UINT32)
-            _q0 = pl.reg.store(quant_words, offset=j * 64, value=qlo_words)
-            _q1 = pl.reg.store(quant_words, offset=j * 64 + 32, value=qhi_words)
+            qlo, qhi = pl.reg.intlv(qe, qo)
+            lo_f32 = pl.reg.convert(qlo, dtype=pl.FP32)
+            hi_f32 = pl.reg.convert(qhi, dtype=pl.FP32)
+            lo_fp8 = pl.reg.convert(lo_f32, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
+            hi_fp8 = pl.reg.convert(hi_f32, dtype=pl.FP8E4M3FN, rounding="R", saturate=True)
+            lo_bytes = pl.reg.interpret_cast(lo_fp8, dtype=pl.UINT8)
+            hi_bytes = pl.reg.interpret_cast(hi_fp8, dtype=pl.UINT8)
+            _q0 = pl.reg.store(payload_bytes, offset=j * 256, value=lo_bytes)
+            _q1 = pl.reg.store(payload_bytes, offset=j * 256 + 128, value=hi_bytes)
     payload = pl.reinterpret_view(pl.reshape(quant_bytes, [QUANT_M_TILE, QUANT_K_TILE]), pl.FP8E4M3FN)
     return payload
 
@@ -234,13 +252,12 @@ def dspark_proj_tiling(rows: int) -> tuple[int, int, int, int]:
 @pl.jit.inline(auto_scope=False)
 def _quantize_context(
     target_hidden: pl.Tensor,
-    payload: pl.Tensor,
-    scales: pl.Tensor,
+    payload: pl.Tensor[[PROJ_ROWS_DYN, MAIN_IN], pl.FP8E4M3FN],
+    scales: pl.Tensor[[PROJ_SCALE_ROWS_DYN, 16 * (MAIN_IN // MX_GROUP)], pl.FP8E8M0],
     num_tokens: pl.Scalar[pl.INDEX],
-    padded_rows: pl.Scalar[pl.INDEX],
+    tasks: pl.Scalar[pl.INDEX],
     worker: pl.Scalar[pl.INDEX],
 ):
-    tasks = padded_rows // QUANT_M_TILE * (MAIN_IN // QUANT_K_TILE)
     workers = pl.tile.get_block_num()
     pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
     pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
@@ -510,9 +527,11 @@ def dspark_proj(
         padded_rows = (num_tokens + m_tile - 1) // m_tile * m_tile
     payload = pl.create_tensor([padded_rows, MAIN_IN], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([padded_rows // 16, 16 * (MAIN_IN // MX_GROUP)], dtype=pl.FP8E8M0)
-    with pl.spmd(64, name_hint="dspark_quant"):
+    quant_tasks = padded_rows // QUANT_M_TILE * (MAIN_IN // QUANT_K_TILE)
+    quant_workers = pl.min(pl.min(quant_tasks, 64), pl.system.available_aiv_count())
+    with pl.spmd(quant_workers, name_hint="dspark_quant"):
         worker = pl.tile.get_block_idx()
-        _quantize_context(target_hidden, payload, scales, num_tokens, padded_rows, worker)
+        _quantize_context(target_hidden, payload, scales, num_tokens, quant_tasks, worker)
     with pl.spmd(pl.min(pl.system.available_cluster_count(), D // PROJ_N_TILE), name_hint="dspark_proj"):
         worker = pl.tile.get_block_idx()
         _project(m_tile, mad_n_tile, n_pad_tile, scale_k_tile, single_m_block,
@@ -531,16 +550,19 @@ def dspark_metadata(
     anchor_ids: pl.Out[pl.Tensor[[B_DYN], pl.INT64]],
     first_query_positions: pl.Out[pl.Tensor[[B_DYN], pl.INT32]],
     proposal_row_indices: pl.Out[pl.Tensor],
+    markov_initial: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    markov_offsets: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    markov_slots: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    markov_stopped: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT8]],
+    proposal_owner: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
     padded_ids: pl.Out[pl.Tensor[[MOE_TOKENS], pl.INT64]],
     padded_slots: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS], pl.INT32]],
     padded_indices: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32]],
     qkv_positions: pl.Out[pl.Tensor[[MOE_TOKENS], pl.INT32]],
-    rope_cos: pl.Out[pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32]],
-    rope_sin: pl.Out[pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32]],
     pre_mix: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32]],
     submitted_requests: pl.Scalar[pl.INDEX],
 ):
-    """Prepare proposal rows, sliding-window indices, RoPE, and LM-head row IDs."""
+    """Prepare proposal rows, Markov controls, sliding-window indices, RoPE, and LM-head row IDs."""
     batch = pl.tensor.dim(anchor_ids, 0)
     table_blocks = pl.tensor.dim(block_tables, 2)
     rope_rows = pl.tensor.dim(draft_rope_table, 0)
@@ -551,41 +573,130 @@ def dspark_metadata(
     flat_anchor_ids = pl.reshape(anchor_ids, [1, batch])
     flat_first_positions = pl.reshape(first_query_positions, [1, batch])
     flat_proposal_rows = pl.reshape(proposal_row_indices, [1, proposal_rows])
+    flat_initial = pl.reshape(markov_initial, [1, DECODE_BATCH])
+    flat_offsets = pl.reshape(markov_offsets, [1, DECODE_BATCH])
+    flat_write_slots = pl.reshape(markov_slots, [1, DECODE_BATCH])
+    flat_stopped = pl.reshape(markov_stopped, [1, DECODE_BATCH])
+    flat_owners = pl.reshape(proposal_owner, [1, DECODE_BATCH])
+    flat_request_slots = pl.reshape(slot_ids, [1, DECODE_BATCH])
+    flat_generations = pl.reshape(generations, [1, DECODE_BATCH])
     flat_padded_ids = pl.reshape(padded_ids, [1, MOE_TOKENS])
     flat_indices = pl.reshape(padded_indices, [DSPARK_DRAFT_LAYERS * MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH])
-    for core in pl.spmd(64, name_hint="dspark_metadata"):
+    layer_requests = request_groups * DSPARK_DRAFT_LAYERS
+    workers = pl.min(pl.min(layer_requests, 64), pl.system.available_aiv_count())
+    for core in pl.spmd(workers, name_hint="dspark_metadata"):
+        stride = pl.tile.get_block_num()
+        for start in pl.range(core * 64, proposal_rows, stride * 64):
+            columns = pl.tile.arange(pl.cast(start, pl.INT32), [1, 64], dtype=pl.INT32)
+            mask = pl.tile.cmps(columns, pl.cast(query_rows, pl.INT32), cmp_type=2)
+            row_ids = pl.tile.select(mask, columns, -1)
+            valid = pl.min(64, proposal_rows - start)
+            pl.store(pl.set_validshape(row_ids, 1, valid), [0, start], flat_proposal_rows)
+
         if core == 0:
-            for start in pl.range(0, proposal_rows, 64):
-                columns = pl.tile.arange(pl.cast(start, pl.INT32), [1, 64], dtype=pl.INT32)
-                mask = pl.tile.cmps(columns, pl.cast(query_rows, pl.INT32), cmp_type=2)
-                row_ids = pl.tile.select(mask, columns, -1)
-                valid = pl.min(64, proposal_rows - start)
-                pl.store(pl.set_validshape(row_ids, 1, valid), [0, start], flat_proposal_rows)
-        for work in pl.range(core, request_groups * DSPARK_DRAFT_LAYERS, 64):
+            offsets = pl.tile.full([1, (DECODE_BATCH + 7) // 8 * 8], pl.INT32, 0)
+            stopped = pl.tile.full([1, (DECODE_BATCH + 31) // 32 * 32], pl.INT8, 0)
+            pl.store(pl.set_validshape(offsets, 1, DECODE_BATCH), [0, 0], flat_offsets)
+            pl.store(pl.set_validshape(stopped, 1, DECODE_BATCH), [0, 0], flat_stopped)
+
+        # Reuse the same request tables for ownership and all draft layers.
+        request_slots = pl.load(flat_request_slots, [0, 0], [1, MARKOV_REQUEST_TILE], [1, DECODE_BATCH], target_memory=pl.Mem.Vec)
+        request_generations = pl.load(flat_generations, [0, 0], [1, MARKOV_REQUEST_TILE], [1, DECODE_BATCH], target_memory=pl.Mem.Vec)
+        request_slots_full = pl.tile.fillpad(request_slots, 0)
+        request_generations_full = pl.tile.fillpad(request_generations, 0)
+        request_slots_vec = pl.reshape(pl.set_validshape(request_slots_full, 1, MARKOV_REQUEST_TILE), [MARKOV_REQUEST_TILE])
+        request_generations_vec = pl.reshape(pl.set_validshape(request_generations_full, 1, MARKOV_REQUEST_TILE), [MARKOV_REQUEST_TILE])
+
+        # Per-request anchor and unique physical pool write slot.
+        for req in pl.range(core, DECODE_BATCH, stride):
+            mk_request_slot = pl.tile.read(request_slots, [0, req])
+            mk_anchor = pl.cast(0, pl.INT64)
+            mk_position = pl.cast(0, pl.INT32)
+            mk_write_slot = pl.cast(0, pl.INT32)
+
+            # Both slot-indexed ownership and request-indexed write admission.
+            for kind in pl.range(2):
+                mk_slot = pl.cast(req, pl.INT32)
+                if kind == 1:
+                    mk_slot = mk_request_slot
+                mk_owner = pl.cast(-1, pl.INT32)
+                if mk_slot >= 0 and mk_slot < DECODE_BATCH:
+                    mk_header = pl.load(state_meta, [mk_slot, 0], [1, 8])
+                    mk_valid = pl.tile.read(mk_header, [0, STATE_VALID])
+                    mk_generation = pl.tile.read(mk_header, [0, STATE_GENERATION])
+                    mk_pos = pl.tile.read(mk_header, [0, STATE_ANCHOR])
+                    mk_limit = pl.tile.read(mk_header, [0, STATE_LIMIT])
+                    mk_count = pl.tile.read(mk_header, [0, STATE_DRAFT_COUNT])
+                    if mk_valid == 1 and mk_pos > 0 and mk_pos + DSPARK_QUERY_WIDTH < mk_limit and mk_pos + DSPARK_QUERY_WIDTH <= rope_rows:
+                        if mk_count == 0:
+                            owner_tile = pl.tile.create([64], pl.INT32, pl.Mem.Vec)
+                            with pl.reg_scope():
+                                owner_full = pl.reg.full_mask(lanes=64)
+                                owner_one = pl.reg.active_mask(1, lanes=64)
+                                # The earliest live request with the current generation owns the slot.
+                                owner_missing = pl.reg.broadcast(DECODE_BATCH, lanes=64, dtype=pl.INT32)
+                                owner_count = pl.cast(submitted_requests, pl.INT32)
+                                for part, (best,) in pl.hardware_loop(MARKOV_REQUEST_TILE // 64, init_values=(owner_missing,)):
+                                    base = part * 64
+                                    owner_lanes = pl.reg.index_gen(pl.cast(base, pl.INT32), lanes=64, dtype=pl.INT32)
+                                    owner_slots = pl.reg.load(request_slots_vec, base, lanes=64)
+                                    owner_gens = pl.reg.load(request_generations_vec, base, lanes=64)
+                                    owner_live = pl.reg.compares(owner_lanes, owner_count, owner_full, predicate="lt")
+                                    same_slot = pl.reg.compares(owner_slots, mk_slot, owner_full, predicate="eq")
+                                    same_gen = pl.reg.compares(owner_gens, mk_generation, owner_full, predicate="eq")
+                                    owner_match = pl.reg.mask_and(owner_live, pl.reg.mask_and(same_slot, same_gen))
+                                    candidates = pl.reg.select(owner_match, owner_lanes, owner_missing)
+                                    owner_candidates = pl.yield_(pl.reg.minimum(best, candidates, owner_full))
+                                owner_min = pl.reg.reduce_min(owner_candidates, owner_full)
+                                owner_min_vec = pl.reg.group_broadcast(owner_min, lanes=64)
+                                owner_tile = pl.reg.store(owner_tile, 0, owner_min_vec, owner_one)
+                            owner_index = pl.tile.read(owner_tile, [0])
+                            if owner_index < DECODE_BATCH:
+                                mk_owner = owner_index
+                        if kind == 1 and req < submitted_requests:
+                            mk_expected = pl.tile.read(request_generations, [0, req])
+                            if mk_generation == mk_expected:
+                                if mk_owner == req:
+                                    mk_write_slot = pl.cast(mk_slot + 1, pl.INT32)
+                                if mk_pos > 0 and mk_pos + DSPARK_QUERY_WIDTH <= rope_rows:
+                                    mk_anchor = pl.read(state_tokens, [mk_slot, 0])
+                                    mk_position = mk_pos
+                if kind == 0:
+                    owner_element = pl.tile.create([1, 8], pl.INT32)
+                    pl.tile.write(owner_element, [0, 0], mk_owner)
+                    pl.store(pl.set_validshape(owner_element, 1, 1), [0, req], flat_owners)
+
+            if req < batch:
+                anchor_element = pl.tile.create([1, 4], pl.INT64)
+                pl.tile.write(anchor_element, [0, 0], mk_anchor)
+                pl.store(pl.set_validshape(anchor_element, 1, 1), [0, req], flat_anchor_ids)
+                position_element = pl.tile.create([1, 8], pl.INT32)
+                pl.tile.write(position_element, [0, 0], mk_position)
+                pl.store(pl.set_validshape(position_element, 1, 1), [0, req], flat_first_positions)
+            initial_element = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(initial_element, [0, 0], pl.cast(mk_anchor, pl.INT32))
+            pl.store(pl.set_validshape(initial_element, 1, 1), [0, req], flat_initial)
+            slot_element = pl.tile.create([1, 8], pl.INT32)
+            pl.tile.write(slot_element, [0, 0], mk_write_slot)
+            pl.store(pl.set_validshape(slot_element, 1, 1), [0, req], flat_write_slots)
+        for work in pl.range(core, layer_requests, stride):
             layer = work % DSPARK_DRAFT_LAYERS
             request = work // DSPARK_DRAFT_LAYERS
             first = pl.cast(0, pl.INT32)
             anchor_token = pl.cast(0, pl.INT64)
             if request < batch:
-                request_slot = pl.read(slot_ids, [request])
+                request_slot = pl.tile.read(request_slots, [0, request])
                 if request < submitted_requests and request_slot >= 0 and request_slot < DECODE_BATCH:
                     state = pl.load(state_meta, [request_slot, 0], [1, 8])
                     valid_slot = pl.read(state, [0, STATE_VALID]) == 1
                     generation = pl.read(state, [0, STATE_GENERATION])
-                    if valid_slot and generation == pl.read(generations, [request]):
+                    if valid_slot and generation == pl.tile.read(request_generations, [0, request]):
                         pos = pl.read(state, [0, STATE_ANCHOR])
                         limit = pl.read(state, [0, STATE_LIMIT])
                         if pos > 0 and pos + DSPARK_QUERY_WIDTH < limit and pos + DSPARK_QUERY_WIDTH <= rope_rows:
                             first = pos
                             if layer == 0:
                                 anchor_token = pl.read(state_tokens, [request_slot, 0])
-                if layer == 0:
-                    anchor_tile = pl.tile.create([1, 4], dtype=pl.INT64)
-                    pl.tile.write(anchor_tile, [0, 0], anchor_token)
-                    pl.store(pl.set_validshape(anchor_tile, 1, 1), [0, request], flat_anchor_ids)
-                    first_tile = pl.tile.create([1, 8], dtype=pl.INT32)
-                    pl.tile.write(first_tile, [0, 0], first)
-                    pl.store(pl.set_validshape(first_tile, 1, 1), [0, request], flat_first_positions)
             buffer = pl.tile.full([1, DSPARK_SWA_INDEX_WIDTH], dtype=pl.INT32, value=-1)
             buffer = pl.tile.move(buffer, target_memory=pl.Mem.Vec)
             indices = pl.reshape(buffer, [DSPARK_SWA_INDEX_WIDTH])
@@ -646,22 +757,16 @@ def dspark_metadata(
                     token_tile = pl.tile.create([1, 4], pl.INT64)
                     pl.tile.write(token_tile, [0, 0], token)
                     pl.store(pl.set_validshape(token_tile, 1, 1), [0, row], flat_padded_ids)
-                    cos = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
-                    sin = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
                     qkv_position = pl.cast(0, pl.INT32)
                     if first > 0 and position < rope_rows:
-                        cos = draft_rope_table[position : position + 1, :ROPE_DIM // 2]
-                        sin = draft_rope_table[position : position + 1, ROPE_DIM // 2:]
                         qkv_position = pl.cast(position, pl.INT32)
                     position_tile = pl.tile.create([1, 8], pl.INT32)
                     pl.tile.write(position_tile, [0, 0], qkv_position)
                     pl.store(pl.set_validshape(position_tile, 1, 1), [0, row], flat_qkv_positions)
-                    rope_cos[row : row + 1, :] = cos
-                    rope_sin[row : row + 1, :] = sin
                     mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
                     pl.tile.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
                     pl.store(pl.set_validshape(mix, 1, HC_MULT), [row, 0], pre_mix)
-    return padded_ids, padded_slots, padded_indices, qkv_positions, rope_cos, rope_sin, pre_mix
+    return padded_ids, padded_slots, padded_indices, qkv_positions, pre_mix
 
 
 @pl.jit.inline(auto_scope=False)
@@ -675,6 +780,11 @@ def dspark_query(
     anchor_ids: pl.Out[pl.Tensor[[B_DYN], pl.INT64]],
     first_query_positions: pl.Out[pl.Tensor[[B_DYN], pl.INT32]],
     proposal_row_indices: pl.Out[pl.Tensor],
+    markov_initial: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    markov_offsets: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    markov_slots: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    markov_stopped: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT8]],
+    proposal_owner: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
     embedding_weight: pl.Tensor[[VOCAB, D], pl.BF16],
     hc_attn_fn: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, MIX_HC, HC_DIM], pl.FP32],
     hc_attn_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, 3], pl.FP32],
@@ -711,29 +821,33 @@ def dspark_query(
     moe_workspace: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
     submitted_requests: pl.Scalar[pl.INDEX],
+    draft_eplb_l2p: pl.Tensor,
+    draft_eplb_rc: pl.Tensor,
+    use_eplb: pl.constexpr = False,
 ):
     # MOE_TOKENS must cover batch * DSPARK_QUERY_WIDTH query rows.
     padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
     padded_slots = pl.create_tensor([DSPARK_DRAFT_LAYERS, MOE_TOKENS], dtype=pl.INT32)
     qkv_positions = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
     padded_indices = pl.create_tensor([DSPARK_DRAFT_LAYERS, MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], dtype=pl.INT32)
-    rope_cos = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
-    rope_sin = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     pre_mix = pl.reshape(draft_pre_mix, [MOE_TOKENS, HC_MULT])
     x_hc = pl.reshape(draft_x_hc, [MOE_TOKENS, HC_MULT, D])
     with pl.graph("dspark_query_inputs"):
         dspark_metadata(
             slot_ids, generations, state_tokens, state_meta, block_tables, draft_rope_table,
             anchor_ids, first_query_positions, proposal_row_indices,
-            padded_ids, padded_slots, padded_indices, qkv_positions, rope_cos, rope_sin, pre_mix,
+            markov_initial,
+            markov_offsets, markov_slots, markov_stopped, proposal_owner,
+            padded_ids, padded_slots, padded_indices, qkv_positions, pre_mix,
             submitted_requests,
         )
-        pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=PACK_X_HC_TILE)
+        pack_rows = pl.tensor.dim(padded_ids, 0)
+        pack_x_hc(padded_ids, embedding_weight, x_hc, pack_rows, hidden_tile=PACK_X_HC_TILE)
 
     batch = pl.tensor.dim(anchor_ids, 0)
     query_tokens = batch * DSPARK_QUERY_WIDTH
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-    if BALANCED_ROUTING:
+    if BALANCED_ROUTING and not use_eplb:
         initialize_balanced_routes(force_topk, query_tokens, rank, N_LOCAL_EXPERTS, TOPK)
     attention_output = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
     attn_norm = pl.create_tensor([MOE_TOKENS, D], dtype=pl.BF16)
@@ -765,11 +879,11 @@ def dspark_query(
                 hc_pre(
                     layer_residual, pre_mix, hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer],
                     attn_norm_weight[weight_layer], attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
-                    64 if MOE_TOKENS <= 128 else 128,
+                    64 if MOE_TOKENS <= 128 else 128, True,
                 )
             else:
                 mega_mhc(
-                    moe_output, moe_residual, moe_pre, moe_post, moe_mix,
+                    moe_output[:query_tokens, :], moe_residual, moe_pre, moe_post, moe_mix,
                     hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer],
                     attn_norm_weight[weight_layer], attn_residual, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
                 )
@@ -787,20 +901,14 @@ def dspark_query(
                     payload, scales, layer_wqkv,
                     layer_kv_norm_weight, layer_attn_sink,
                     layer_wo_a, layer_wo_a_scale, layer_wo_b, wo_b_scale[weight_layer],
-                    rope_cos, rope_sin, draft_rope_table, qkv_positions, layer_padded_slots,
+                    draft_rope_table, qkv_positions, layer_padded_slots,
                     layer_padded_indices, layer_window_cache,
                     attention_output, query_tokens,
                 )
-            next_pre = moe_pre
-            if layer == DSPARK_DRAFT_LAYERS - 1:
-                next_pre = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT, 1])
-            mega_mhc_moe(
-                attention_output, layer_residual, attn_pre, attn_post, attn_mix,
-                hc_ffn_fn[weight_layer], hc_ffn_scale[weight_layer], hc_ffn_base[weight_layer], ffn_norm_weight[weight_layer],
-                moe_residual, next_pre, moe_post, moe_mix,
-                ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
-            )
 
+        next_pre = moe_pre
+        if layer == DSPARK_DRAFT_LAYERS - 1:
+            next_pre = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT, 1])
         layer_gate_weight = gate_weight[weight_layer]
         layer_correction_bias = correction_bias[weight_layer]
         layer_routed_w1 = routed_w1[weight_layer]
@@ -809,19 +917,70 @@ def dspark_query(
         layer_shared_w1 = shared_w1[weight_layer]
         layer_shared_w2 = shared_w2[weight_layer]
         layer_shared_w3 = shared_w3[weight_layer]
+
+        # The draft produces three rows per request. Keep HC and the gate
+        # on the live prefix and let the expert kernel clear the output tail.
         with pl.graph("draft_megamoe"):
-            moe_indices, moe_weights = route_decode_megamoe(
-                ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
-                N_LOCAL_EXPERTS, TOPK,
-            )
-            draft_megamoe(
-                moe_indices, ffn_input, moe_weights, moe_output,
-                layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,
-                layer_shared_w1, layer_shared_w1_scale, layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
-                moe_workspace, query_tokens,
-            )
+            if (use_eplb and FUSE_DRAFT_FFN and query_tokens == DRAFT_FFN_ROWS
+                    and pl.system.available_cluster_count() == 32):
+                hc_size = (query_tokens + 63) // 64 * 64 * 8 * (MIX_HC + 2)
+                gate_size = MOE_TOKENS * MEGA_GATE_MAX_SPLITS * ((N_EXPERTS + 15) // 16 * 16)
+                scratch_size = pl.max(hc_size, gate_size) + 2 * MOE_TOKENS * TOPK
+                scratch = pl.create_tensor([scratch_size], dtype=pl.FP32)
+                gate_bias = pl.reshape(layer_correction_bias, [1, N_EXPERTS])
+                offset = pl.cast(weight_layer * N_EXPERTS, pl.INT32)
+                route_seed = pl.cast(rank * 7 + layer * 11, pl.INT32)
+                live = attention_output[:query_tokens, :]
+                active = pl.cast(query_tokens, pl.INT32)
+                layer_function = hc_ffn_fn[weight_layer]
+                layer_scale = hc_ffn_scale[weight_layer]
+                layer_base = hc_ffn_base[weight_layer]
+                layer_norm = ffn_norm_weight[weight_layer]
+                with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="decode_draft_ffn"):
+                    _decode_draft_ffn(
+                        live, layer_residual, attn_pre, attn_post, attn_mix,
+                        layer_function, layer_scale, layer_base, layer_norm, layer_gate_weight, gate_bias, draft_eplb_l2p, draft_eplb_rc,
+                        layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale,
+                        layer_routed_w2, layer_routed_w2_scale, layer_shared_w1, layer_shared_w1_scale,
+                        layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
+                        moe_workspace, moe_residual, next_pre, moe_post, moe_mix, moe_output, scratch,
+                        MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET, 1, active,
+                        offset, route_seed, rank, EP_SIZE, BALANCED_SLOTS,
+                    )
+            else:
+                if query_tokens > 0:
+                    mega_mhc_moe(
+                        attention_output[:query_tokens, :], layer_residual, attn_pre, attn_post, attn_mix,
+                        hc_ffn_fn[weight_layer], hc_ffn_scale[weight_layer], hc_ffn_base[weight_layer], ffn_norm_weight[weight_layer],
+                        moe_residual, next_pre, moe_post, moe_mix,
+                        ffn_input, moe_workspace, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET,
+                    )
+                if use_eplb:
+                    moe_indices, moe_weights = route_decode_megamoe_eplb(
+                        ffn_input, layer_gate_weight, layer_correction_bias, query_tokens,
+                        draft_eplb_l2p, draft_eplb_rc, rank, layer,
+                        N_LOCAL_EXPERTS, TOPK, N_EXPERTS, DRAFT_WEIGHT_BANK_SIZE,
+                    )
+                else:
+                    moe_indices, moe_weights = route_decode_megamoe(
+                        ffn_input, layer_gate_weight, layer_correction_bias, query_tokens, force_topk,
+                        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+                    )
+                megamoe(
+                    moe_indices, ffn_input, moe_weights, moe_output,
+                    layer_routed_w1, layer_routed_w1_scale, layer_routed_w3, layer_routed_w3_scale, layer_routed_w2, layer_routed_w2_scale,
+                    layer_shared_w1, layer_shared_w1_scale, layer_shared_w3, layer_shared_w3_scale, layer_shared_w2, layer_shared_w2_scale,
+                    moe_workspace, query_tokens, prepared_input=True,
+                )
     if query_tokens > 0:
-        hc_post(moe_output, moe_residual, moe_post, moe_mix, x_hc, D // 2, None, 0)
+        hc_post(
+            pl.slice(moe_output, [query_tokens, D], [0, 0]),
+            pl.slice(moe_residual, [query_tokens, HC_MULT, D], [0, 0, 0]),
+            pl.slice(moe_post, [query_tokens, HC_MULT, 1], [0, 0, 0]),
+            pl.slice(moe_mix, [query_tokens, HC_MULT, HC_MULT], [0, 0, 0]),
+            pl.slice(x_hc, [query_tokens, HC_MULT, D], [0, 0, 0]),
+            D // 2, None, 0,
+        )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -860,79 +1019,30 @@ def dspark_context_kv_proj(
             a_scales = pl.tensor.view(a_window, [m_tile, scale_width], layout=pl.MX_A_ZZ)
             b_window = pl.tensor.view(b_bytes, [n_tile * scale_width], offsets=[weight_col * scale_width])
             b_scales = pl.tensor.view(b_window, [scale_width, n_tile], layout=pl.MX_B_NN)
-            # Prefetch four K payload panels per cycle and reuse the scale tiles across cycles.
-            acc = pl.tile.create([m_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-            full_sa = pl.load(a_scales, [0, 0], [m_tile, D // 32], target_memory=pl.Mem.Mat)
-            full_sb = pl.load(b_scales, [0, 0], [D // 32, n_tile], target_memory=pl.Mem.Mat)
-            for slot in pl.unroll(2):
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-            for cycle in pl.range(D // (4 * k_tile)):
-                # Keep four payload panels per operand in contiguous L1 slots.
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * k_tile)
-                a0: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[0], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
-                b0: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[0], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 0, core_type=pl.KernelType.AIC)
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * k_tile) + k_tile
-                a1: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[1], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
-                b1: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[1], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 1, core_type=pl.KernelType.AIC)
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 2, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * k_tile) + 2 * k_tile
-                a2: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[2], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
-                b2: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[2], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 2, core_type=pl.KernelType.AIC)
-                if cycle > 0:
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 3, core_type=pl.KernelType.AIC)
-                k = cycle * (4 * k_tile) + 3 * k_tile
-                a3: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_a", slots=4)[3], pl.Mem.Mat] = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
-                b3: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_b", slots=4)[3], pl.Mem.Mat] = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 3, core_type=pl.KernelType.AIC)
-                for bank in pl.unroll(4):
-                    a, b = a0, b0
-                    if bank == 1:
-                        a, b = a1, b1
-                    elif bank == 2:
-                        a, b = a2, b2
-                    elif bank == 3:
-                        a, b = a3, b3
-                    slot = bank % 2
-                    k_group = (cycle * 4 + bank) * groups
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-                    left: pl.Tile[[m_tile, k_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_left", slots=2)[slot], pl.Mem.Left] = pl.tile.extract(a, 0, 0, [m_tile, k_tile], target_memory=pl.Mem.Left)
-                    # A5 derives the MX scale address from the payload address divided by 16.
-                    left_scale: pl.Tile[[m_tile, k_tile // 32], pl.FP8E8M0, pl.MemRef("kv_decode_left_scale", slots=3)[2 * slot], pl.Mem.LeftScale] = pl.tile.extract(full_sa, 0, k_group, [m_tile, k_tile // 32], target_memory=pl.Mem.LeftScale)
-                    right: pl.Tile[[k_tile, n_tile], pl.FP8E4M3FN, pl.MemRef("kv_decode_right", slots=2)[slot], pl.Mem.Right] = pl.tile.extract(b, 0, 0, [k_tile, n_tile], target_memory=pl.Mem.Right)
-                    right_scale: pl.Tile[[k_tile // 32, n_tile], pl.FP8E8M0, pl.MemRef("kv_decode_right_scale", slots=3)[2 * slot], pl.Mem.RightScale] = pl.tile.extract(full_sb, k_group, 0, [k_tile // 32, n_tile], target_memory=pl.Mem.RightScale)
-                    if cycle + 1 < D // (4 * k_tile):
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, bank, core_type=pl.KernelType.AIC)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, slot, core_type=pl.KernelType.AIC)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, slot, core_type=pl.KernelType.AIC)
-                    if bank == 0 and cycle == 0:
-                        acc = pl.matmul_mx(left, left_scale, right, right_scale)
-                    else:
-                        acc = pl.matmul_mx_acc(acc, left, left_scale, right, right_scale)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-            for slot in pl.unroll(2):
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
-            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+            # Up to 64 full FP8 rows fit in L1 alongside the pipelined
+            # weight panels. Larger tiles stream both operands.
+            if m_tile <= 64:
+                full_a = pl.load(payload, [row, 0], [m_tile, D], target_memory=pl.Mem.Mat)
+                a0 = full_a[:, :k_tile]
+            else:
+                a0 = pl.load(payload, [row, 0], [m_tile, k_tile], target_memory=pl.Mem.Mat)
+            sa0 = pl.load(a_scales, [0, 0], [m_tile, groups])
+            b0 = pl.load(nz_weight, [0, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat)
+            sb0 = pl.load(b_scales, [0, 0], [groups, n_tile])
+            acc = pl.matmul_mx(a0, sa0, b0, sb0)
+            for k in pl.pipeline(k_tile, D, k_tile, stage=2):
+                if m_tile <= 64:
+                    a = pl.tile.slice(full_a, [m_tile, k_tile], [0, k])
+                else:
+                    a = pl.load(payload, [row, k], [m_tile, k_tile], target_memory=pl.Mem.Mat)
+                sa = pl.load(a_scales, [0, k // 32], [m_tile, groups])
+                b = pl.load(nz_weight, [k, weight_col], [k_tile, n_tile], target_memory=pl.Mem.Mat)
+                sb = pl.load(b_scales, [k // 32, 0], [groups, n_tile])
+                acc = pl.matmul_mx_acc(acc, a, sa, b, sb)
             valid = pl.set_validshape(acc, valid_rows, n_tile)
             layer_row = col // HEAD_DIM * tokens + row
             layer_col = col % HEAD_DIM
             kv_projection = pl.store(valid, [layer_row, layer_col], kv_projection)
-            # Finish this tile before loading the next tile into the same L1 banks.
-            if task + pl.tile.get_block_num() < tasks:
-                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-        # Wait for the final output store before this worker returns.
-        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
-        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
     return kv_projection
 
 
@@ -995,6 +1105,66 @@ def _dspark_proj_dynamic(
         dspark_proj(target_hidden, weight, scales, projected, rows, PROJ_MAX_M_TILE, 80, 96, 64, False)
 
 
+PREFILL_CONTEXT_SCALE_ROWS = 16
+PREFILL_CONTEXT_SCALE_GROUPS = D // MX_GROUP
+PREFILL_CONTEXT_SCALE_BYTES = PREFILL_CONTEXT_SCALE_ROWS * PREFILL_CONTEXT_SCALE_GROUPS
+
+
+@pl.jit.inline(auto_scope=False)
+def _prefill_context_norm_quant(
+    projected: pl.Tensor, weight: pl.Tensor, active: pl.Scalar[pl.INT32], row_tile: pl.constexpr,
+):
+    """Normalize and quantize draft context directly into the packed KV projection input."""
+    capacity = (active + row_tile - 1) // row_tile * row_tile
+    payload = pl.create_tensor([capacity, D], dtype=pl.FP8E4M3FN)
+    scales = pl.create_tensor([1, capacity * PREFILL_CONTEXT_SCALE_GROUPS], dtype=pl.FP8E8M0)
+    tasks = capacity // PREFILL_CONTEXT_SCALE_ROWS
+    workers = pl.min(tasks, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="dspark_prefill_context_norm_quant"):
+        worker = pl.tile.get_block_idx()
+        gamma = pl.load(weight, [0], [D], target_memory=pl.Mem.Vec)
+        for tile in pl.range(worker, tasks, workers):
+            first = tile * PREFILL_CONTEXT_SCALE_ROWS
+            live = pl.max(0, pl.min(PREFILL_CONTEXT_SCALE_ROWS, active - first))
+            codes = pl.tile.full([1, PREFILL_CONTEXT_SCALE_BYTES], dtype=pl.UINT8, value=0)
+            for row in pl.range(live):
+                source = pl.load(projected, [first + row, 0], [1, D], target_memory=pl.Mem.Vec)
+                normalized = _rms_norm_rows(source, gamma, D, 1, D * 4 // 5)
+                fp8_row = pl.create_tile([1, D], dtype=pl.INT8, target_memory=pl.Mem.Vec)
+                fp8_words = pl.reinterpret_view(fp8_row, pl.UINT32, shape=[D // 4])
+                codes_flat = pl.reshape(codes, [PREFILL_CONTEXT_SCALE_BYTES])
+                with pl.reg_scope():
+                    full = pl.reg.full_mask(lanes=256)
+                    groups = pl.reg.full_mask(lanes=8)
+                    for chunk in pl.hardware_loop(D // 256):
+                        values = pl.reg.convert(pl.reg.load(normalized, chunk * 256, lanes=256), dtype=pl.FP32)
+                        maxima = pl.reg.reduce_max(pl.reg.abs(values, full), full, group_size=MX_GROUP)
+                        bits = pl.reg.interpret_cast(maxima, dtype=pl.INT32)
+                        exponent = pl.reg.adds(pl.reg.shift_rights(bits, 23, groups), -8, groups)
+                        exponent = pl.reg.maximums(exponent, 0, groups)
+                        nonzero = pl.reg.minimums(exponent, 1, groups)
+                        inverse = pl.reg.adds(pl.reg.muls(exponent, -1, groups), 254, groups)
+                        inverse = pl.reg.mul(inverse, nonzero, groups)
+                        inverse = pl.reg.interpret_cast(pl.reg.shift_lefts(inverse, 23, groups), dtype=pl.FP32)
+                        scaled = pl.reg.mul(values, pl.reg.group_broadcast(inverse, lanes=256), full)
+                        bounded = pl.reg.minimums(pl.reg.maximums(scaled, -448.0, full), 448.0, full)
+                        fp8 = pl.reg.convert(bounded, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
+                        _data = pl.reg.store(fp8_words, chunk * 64, pl.reg.interpret_cast(fp8, dtype=pl.UINT32))
+                        bytes_out = pl.reg.convert(exponent, dtype=pl.UINT8, saturate=False)
+                        _codes = pl.reg.store(codes_flat, row * PREFILL_CONTEXT_SCALE_GROUPS + chunk * 8, bytes_out, groups)
+                quantized = pl.reinterpret_view(fp8_row, pl.FP8E4M3FN)
+                pl.store(quantized, [first + row, 0], payload)
+            if live < PREFILL_CONTEXT_SCALE_ROWS:
+                for row in pl.range(live, PREFILL_CONTEXT_SCALE_ROWS):
+                    zero = pl.tile.full([1, D], dtype=pl.INT8, value=0)
+                    pl.store(pl.reinterpret_view(zero, pl.FP8E4M3FN), [first + row, 0], payload)
+            scratch = pl.create_tile([1, 64 + PREFILL_CONTEXT_SCALE_GROUPS], dtype=pl.UINT8)
+            packed = pl.tmov_x2zz(codes, scratch, group_axis=1, dst_rows=PREFILL_CONTEXT_SCALE_ROWS, dst_cols=PREFILL_CONTEXT_SCALE_GROUPS)
+            packed_bytes = pl.reshape(packed, [1, PREFILL_CONTEXT_SCALE_BYTES])
+            pl.store(pl.reinterpret_view(packed_bytes, pl.FP8E8M0), [0, first * PREFILL_CONTEXT_SCALE_GROUPS], scales)
+    return payload, scales
+
+
 @pl.jit.inline(auto_scope=False)
 def dspark_kv(
     target_hidden: pl.Tensor[[T_DYN, MAIN_IN], pl.BF16],
@@ -1020,6 +1190,7 @@ def dspark_kv(
     kv_n_tile: pl.constexpr,
     kv_publish_row_tile: pl.constexpr,
     proj_dynamic: pl.constexpr,
+    prefill_context: pl.constexpr,
 ):
     target_hidden.bind_dynamic(0, T_DYN)
     context_slots.bind_dynamic(1, T_DYN)
@@ -1047,9 +1218,12 @@ def dspark_kv(
                 target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens,
                 proj_m_tile, proj_mad_n_tile, proj_n_pad_tile, proj_scale_k_tile, proj_single_m_block,
             )
-        main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
-        rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
-        payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=kv_m_tile)
+        if prefill_context:
+            payload, scales = _prefill_context_norm_quant(projected, main_norm_weight, context_tokens, kv_m_tile)
+        else:
+            main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
+            rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
+            payload, scales, _ = qkv_quant(main_x, context_tokens, row_tile=kv_m_tile)
         _cache = dspark_context_kv_layers(payload, scales, wkv, wkv_scale, kv_norm_weight, context_slots,
                                          context_rope_cos, context_rope_sin, window_cache, context_tokens,
                                          weight_bank_size, kv_m_tile, kv_n_tile, kv_publish_row_tile)
@@ -1077,8 +1251,13 @@ def dspark_context_kv_layers(
     merged_wkv = pl.reshape(wkv, [D, weight_bank_size * HEAD_DIM])
     merged_scale = pl.reshape(wkv_scale, [D // MX_GROUP, weight_bank_size * HEAD_DIM])
     projected = pl.create_tensor([DSPARK_DRAFT_LAYERS * tokens, HEAD_DIM], dtype=pl.BF16)
-    projected = dspark_context_kv_proj(payload, scales, merged_wkv, merged_scale, projected, tokens,
-                                      m_tile=m_tile, n_tile=n_tile, k_tile=256, weight_width=weight_bank_size * HEAD_DIM)
+    # Reserve two panels in each 64 KiB L0 operand buffer.
+    projected = dspark_context_kv_proj(
+        payload, scales, merged_wkv, merged_scale, projected, tokens,
+        m_tile=m_tile, n_tile=n_tile,
+        k_tile=512 if m_tile <= 64 and n_tile <= 64 else 256,
+        weight_width=weight_bank_size * HEAD_DIM,
+    )
     tiles = (tokens + publish_row_tile - 1) // publish_row_tile
     available_vectors = 2 * pl.system.available_cluster_count()
     workers = pl.max(1, pl.min(tiles, available_vectors))
@@ -1113,7 +1292,7 @@ def _dspark_prefill_context_kv_rank(
         num_tokens, context_slots, context_rope_cos, context_rope_sin,
         wkv, wkv_scale, kv_norm_weight, window_cache,
         DSPARK_DRAFT_LAYERS, PROJ_MAX_M_TILE, 80, 96, 64, False, KV_M_TILE, 64, WINDOW_CONTEXT_ROW_TILE,
-        proj_dynamic=True,
+        proj_dynamic=True, prefill_context=True,
     )
 
 
@@ -1185,7 +1364,7 @@ def build_context_kv_specs():
         dtype = dtypes[str(annotation.dtype)]
         if annotation.layout == pl.NZ:
             shape = block_nz_shape(shape, dtype)
-        initial = 1 if dtype == torch.float8_e8m0fnu or name in ("main_norm_weight", "context_rope_cos") else None
+        initial = 1 if dtype == torch.float8_e8m0fnu or name == "context_rope_cos" else None
         specs.append(TensorSpec(name, shape, dtype, init_value=initial))
     params = {spec.name: spec for spec in specs}
     rows = params["target_hidden"].shape[1]
@@ -1196,14 +1375,17 @@ def build_context_kv_specs():
     signs = 1 - 2 * ((torch.arange(EP_SIZE)[:, None] + torch.arange(rows)) % 2)
     hidden = signs[:, :, None].expand(-1, -1, MAIN_IN)
     params["target_hidden"].init_value = hidden.to(torch.bfloat16).contiguous()
-    # The shared main projection produces constant signed rows. Distinct bank
-    # signs, magnitudes and output-group scales survive RMS normalization.
+    # Each K group receives a distinct scale from its neighbors. Mix K and N
+    # in the weights so a scale-pair swap changes the normalized cache values.
     params["main_proj_weight"].init_value = 1
+    norm_groups = torch.exp2(torch.arange(D // MX_GROUP, dtype=torch.float32) % 5 - 2)
+    main_norm = norm_groups.repeat_interleave(MX_GROUP).bfloat16()
+    params["main_norm_weight"].init_value = main_norm.expand(*params["main_norm_weight"].shape).contiguous()
     layer = torch.arange(DSPARK_DRAFT_LAYERS)[:, None, None]
     k_group = torch.arange(D // MX_GROUP)[None, :, None]
     n_group = (torch.arange(HEAD_DIM) // MX_GROUP)[None, None, :]
     sign = 1 - 2 * ((n_group + layer) % (layer + 2) == 0).to(torch.int32)
-    sign = sign * (1 - 2 * ((k_group + layer) % 17 == 0).to(torch.int32))
+    sign = sign * (1 - 2 * ((k_group + n_group + layer) % 17 == 0).to(torch.int32))
     magnitude = 1 + (k_group + layer) % 2
     weight = (sign * magnitude).repeat_interleave(MX_GROUP, dim=1).to(torch.float8_e4m3fn)
     weight = weight.unsqueeze(0).expand(EP_SIZE, -1, -1, -1).contiguous()
@@ -1243,12 +1425,13 @@ def golden_context_kv(values):
     cache = values["window_cache"]
     for rank, count in enumerate(values["num_tokens"].flatten().tolist()):
         if count:
-            # All-one main projection and unit normalization produce signed unit rows.
+            # Signed unit rows scaled by powers of two survive OCP quantization exactly.
             signs = values["target_hidden"][rank, :count, :1].float()
+            activation = signs * values["main_norm_weight"][rank].float()
             for layer in range(DSPARK_DRAFT_LAYERS):
                 weight = unpack_fp8_nz(values["wkv"][rank, layer]).float()
                 scale = decode_e8m0(unpack_mx_b_scale(values["wkv_scale"][rank, layer]))
-                projected = signs * (weight * scale.repeat_interleave(MX_GROUP, dim=0)).sum(dim=0)
+                projected = activation @ (weight * scale.repeat_interleave(MX_GROUP, dim=0))
                 normalized = golden_rms_norm(projected.bfloat16(), values["kv_norm_weight"][rank, layer])
                 cos = values["context_rope_cos"][rank, :count]
                 sin = values["context_rope_sin"][rank, :count]
@@ -1260,11 +1443,165 @@ def golden_context_kv(values):
                 cache[rank, layer].view(-1, WINDOW_CACHE_BYTES)[slots[active]] = packed
 
 
+@pl.jit(auto_scope=False)
+def _validate_context_quant(
+    source: pl.Tensor[[QUANT_M_TILE - 1, MAIN_IN], pl.BF16],
+    payload: pl.Out[pl.Tensor[[QUANT_M_TILE, MAIN_IN], pl.FP8E4M3FN]],
+    scales: pl.Out[pl.Tensor[[QUANT_M_TILE // 16, 16 * (MAIN_IN // MX_GROUP)], pl.FP8E8M0]],
+):
+    tasks = MAIN_IN // QUANT_K_TILE
+    workers = pl.min(pl.min(tasks, 64), pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="dspark_quant"):
+        _quantize_context(source, payload, scales, QUANT_M_TILE - 1, tasks, pl.tile.get_block_idx())
+    return payload, scales
+
+
+def _build_context_quant_specs():
+    from golden import TensorSpec
+
+    # Vary adjacent lanes, paired rows and 32-column groups independently.
+    rows = torch.arange(QUANT_M_TILE - 1)[:, None]
+    cols = torch.arange(MAIN_IN)[None, :]
+    exponent = (rows + cols // MX_GROUP) % 9 - 4
+    source = (torch.exp2(exponent.float()) * ((cols % 9 - 4) / 4)).bfloat16()
+    return [
+        TensorSpec("source", list(source.shape), torch.bfloat16, init_value=source),
+        TensorSpec("payload", [QUANT_M_TILE, MAIN_IN], torch.float8_e4m3fn),
+        TensorSpec("scales", [QUANT_M_TILE // 16, 16 * (MAIN_IN // MX_GROUP)], torch.float8_e8m0fnu, init_value=1),
+    ]
+
+
+def _golden_context_quant(values):
+    from quant import pack_mx_a_scale, quantize_mxfp8_upward_reference
+
+    source = torch.nn.functional.pad(values["source"], (0, 0, 0, 1))
+    payload, codes = quantize_mxfp8_upward_reference(source)
+    values["payload"].copy_(payload)
+    values["scales"].view(torch.uint8).copy_(pack_mx_a_scale(codes).reshape_as(values["scales"]))
+
+
+@pl.jit(auto_scope=False)
+def _validate_draft_metadata(
+    slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    generations: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    state_tokens: pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64],
+    state_meta: pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32],
+    block_tables: pl.Tensor[[DSPARK_DRAFT_LAYERS, B_DYN, TABLE_DYN], pl.INT32],
+    draft_rope_table: pl.Tensor[[ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
+    padded_slots: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS], pl.INT32]],
+    padded_indices: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32]],
+    markov_initial: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    markov_slots: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    proposal_owner: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    submitted_requests: pl.Scalar[pl.INDEX],
+) -> None:
+    """Expose draft pages and the Markov token, write slot and owner from the metadata kernel."""
+    block_tables.bind_dynamic(1, B_DYN)
+    block_tables.bind_dynamic(2, TABLE_DYN)
+    draft_rope_table.bind_dynamic(0, ROPE_ROWS_DYN)
+    request_rows = pl.tensor.dim(block_tables, 1)
+    anchor_ids = pl.create_tensor([request_rows], dtype=pl.INT64)
+    first_positions = pl.create_tensor([request_rows], dtype=pl.INT32)
+    proposal_rows = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
+    markov_offsets = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_stopped = pl.create_tensor([DECODE_BATCH], dtype=pl.INT8)
+    padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
+    qkv_positions = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
+    pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
+    dspark_metadata(
+        slot_ids, generations, state_tokens, state_meta, block_tables, draft_rope_table,
+        anchor_ids, first_positions, proposal_rows,
+        markov_initial, markov_offsets, markov_slots, markov_stopped, proposal_owner,
+        padded_ids, padded_slots, padded_indices, qkv_positions, pre_mix,
+        submitted_requests,
+    )
+
+
+def _build_draft_metadata_specs():
+    """Cover page boundaries, duplicate owners, stale generations, and retained drafts."""
+    from golden import ScalarSpec, TensorSpec
+
+    requests = DECODE_BATCH - int(4 <= DECODE_BATCH <= 64)
+    table_rows, table_pages = DECODE_BATCH, 3
+    rope_rows = (table_pages + 1) * BLOCK_SIZE
+    table_shape = [DSPARK_DRAFT_LAYERS, table_rows, table_pages]
+    block_tables = torch.arange(1, DSPARK_DRAFT_LAYERS * table_rows * table_pages + 1, dtype=torch.int32)
+    block_tables = block_tables.reshape(table_shape)
+    slot_ids = torch.arange(DECODE_BATCH - 1, -1, -1, dtype=torch.int32)
+    generations = slot_ids + 1
+    state_tokens = torch.zeros((DECODE_BATCH, STATE_TOKEN_WIDTH), dtype=torch.int64)
+    state_tokens[:, 0] = torch.arange(101, 101 + DECODE_BATCH)
+    state_meta = torch.zeros((DECODE_BATCH, REJECTION_STATE_META_WIDTH), dtype=torch.int32)
+    state_meta[:, STATE_VALID] = 1
+    state_meta[:, STATE_GENERATION] = torch.arange(1, DECODE_BATCH + 1)
+    state_meta[:, STATE_ANCHOR] = BLOCK_SIZE - 1
+    state_meta[::2, STATE_ANCHOR] = table_pages * BLOCK_SIZE - 1
+    state_meta[:, STATE_LIMIT] = rope_rows
+    if requests >= 7:
+        # A stale earlier generation must not steal the last request's slot.
+        slot_ids[1] = slot_ids[requests - 1]
+        slot_ids[2] = -1
+        slot_ids[requests - 2] = slot_ids[0]
+        generations[requests - 2] = generations[0]
+        state_meta[3, STATE_DRAFT_COUNT] = 1
+    slots_shape = [DSPARK_DRAFT_LAYERS, MOE_TOKENS]
+    return [
+        TensorSpec("slot_ids", [DECODE_BATCH], torch.int32, init_value=slot_ids),
+        TensorSpec("generations", [DECODE_BATCH], torch.int32, init_value=generations),
+        TensorSpec("state_tokens", list(state_tokens.shape), torch.int64, init_value=state_tokens),
+        TensorSpec("state_meta", list(state_meta.shape), torch.int32, init_value=state_meta),
+        TensorSpec("block_tables", table_shape, torch.int32, init_value=block_tables),
+        TensorSpec("draft_rope_table", [rope_rows, ROPE_DIM], torch.float32, init_value=0),
+        TensorSpec("padded_slots", slots_shape, torch.int32),
+        TensorSpec("padded_indices", [*slots_shape, DSPARK_SWA_INDEX_WIDTH], torch.int32),
+        TensorSpec("markov_initial", [DECODE_BATCH], torch.int32),
+        TensorSpec("markov_slots", [DECODE_BATCH], torch.int32),
+        TensorSpec("proposal_owner", [DECODE_BATCH], torch.int32),
+        ScalarSpec("submitted_requests", torch.int64, requests, compile_runtime=True),
+    ]
+
+
+def _golden_draft_metadata(values):
+    """Read reference page IDs directly from the original three-dimensional table."""
+    table = values["block_tables"]
+    table_pages = table.shape[-1]
+    slots = values["padded_slots"].fill_(-1)
+    indices = values["padded_indices"].fill_(-1)
+    initial = values["markov_initial"].zero_()
+    write_slots = values["markov_slots"].zero_()
+    owners = values["proposal_owner"].fill_(-1)
+    for request in range(values["submitted_requests"]):
+        slot = int(values["slot_ids"][request])
+        if not 0 <= slot < DECODE_BATCH:
+            continue
+        meta = values["state_meta"][slot]
+        if meta[STATE_VALID] != 1 or meta[STATE_GENERATION] != values["generations"][request]:
+            continue
+        anchor = int(meta[STATE_ANCHOR])
+        end = anchor + DSPARK_QUERY_WIDTH
+        if anchor <= 0 or end >= meta[STATE_LIMIT] or end > values["draft_rope_table"].shape[0]:
+            continue
+        initial[request] = values["state_tokens"][slot, 0]
+        if meta[STATE_DRAFT_COUNT] == 0 and owners[slot] == -1:
+            owners[slot] = request
+            write_slots[request] = slot + 1
+        queries = torch.arange(anchor, end, dtype=torch.int32)
+        history = torch.arange(max(anchor - DSPARK_WINDOW, 0), end, dtype=torch.int32)
+        first_row = request * DSPARK_QUERY_WIDTH
+        rows = slice(first_row, first_row + DSPARK_QUERY_WIDTH)
+        query_pages = table[:, request, queries // BLOCK_SIZE % table_pages]
+        history_pages = table[:, request, history // BLOCK_SIZE % table_pages]
+        slots[:, rows] = query_pages * BLOCK_SIZE + queries % BLOCK_SIZE
+        history_slots = history_pages * BLOCK_SIZE + history % BLOCK_SIZE
+        indices[:, rows, :history.numel()] = history_slots[:, None, :]
+
+
 if __name__ == "__main__":
     from golden import run
     from pypto.ir import DistributedConfig
 
-    parser = argparse.ArgumentParser(description="V4.1 DSpark context KV validation")
+    parser = argparse.ArgumentParser(description="V4.1 DSpark context KV validation", allow_abbrev=False)
+    parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
     parser.add_argument("--ep", type=int, default=C.EP_SIZE, choices=C.SUPPORTED_EP_SIZES)
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(EP_SIZE)))
@@ -1295,3 +1632,30 @@ if __name__ == "__main__":
     print(result)
     if not result.passed:
         raise SystemExit(1)
+
+    if args.runtime_dir is None:
+        quant_result = run(
+            a5_default_runtime="host_build_graph",
+            fn=_validate_context_quant,
+            specs=_build_context_quant_specs(),
+            golden_fn=_golden_context_quant,
+            config=dict(backend_type=args.platform, execution_mode=False, device_id=devices[0]),
+            compile_only=args.compile_only,
+            rtol=0,
+            atol=0,
+        )
+        if not quant_result.passed:
+            raise SystemExit(quant_result.error or 1)
+
+        metadata_result = run(
+            a5_default_runtime="host_build_graph",
+            fn=_validate_draft_metadata,
+            specs=_build_draft_metadata_specs(),
+            golden_fn=_golden_draft_metadata,
+            config=dict(backend_type=args.platform, execution_mode=False, device_id=devices[0]),
+            compile_only=args.compile_only,
+            rtol=0,
+            atol=0,
+        )
+        if not metadata_result.passed:
+            raise SystemExit(1)

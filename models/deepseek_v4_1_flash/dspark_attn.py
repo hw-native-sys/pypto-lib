@@ -27,7 +27,7 @@ from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, NATIVE_WEIGHT_BYTES, decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from o_proj import o_proj
 
 
 # model config
@@ -56,8 +56,6 @@ def dspark_attn(
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
     wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
@@ -71,14 +69,15 @@ def dspark_attn(
     q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, q,
+        window_slots, window_cache, tokens, q, None, 0,
+        query_width=LOCAL_H * HEAD_DIM,
     )
     attn_payload, attn_scales = decode_mla(
         q, window_indices, window_cache, window_indices, window_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, 0,
+        attn_sink, qkv_rope_table, qkv_positions, num_tokens, 0,
     )
 
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output
@@ -115,7 +114,7 @@ def l2_dspark_attn(
     next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
     next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
     num_tokens: pl.Scalar[pl.INT32],
-):
+) -> None:
     previous.bind_dynamic(0, T_DYN)
     qkv_rope_table.bind_dynamic(0, DECODE_ROPE_ROWS_DYN)
     window_cache.bind_dynamic(0, ORI_BLOCKS_DYN)
@@ -131,8 +130,8 @@ def l2_dspark_attn(
         normalized, payload, scales,
     )
     dspark_attn(
-        payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos,
-        rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache, output,
+        payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+        qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache, output,
         num_tokens,
     )
 
@@ -265,7 +264,8 @@ def build_attention_specs(seed: int = 43, *, param_names=None):
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="V4.1 DSpark non-causal SWA validation")
+    parser = argparse.ArgumentParser(allow_abbrev=False, description="V4.1 DSpark non-causal SWA validation")
+    parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)

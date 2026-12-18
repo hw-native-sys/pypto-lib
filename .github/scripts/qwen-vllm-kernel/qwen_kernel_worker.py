@@ -11,7 +11,7 @@
 import hashlib
 import os
 import re
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -22,6 +22,8 @@ from pypto.jit._persistent import JITArtifactStore
 from decode_fwd import configure_layer_graph, decode_logits
 from compile_decode import RUNTIMES, decode_samples
 from kernel_io import ReplayCounter, stage_inputs, validate_active_batch
+from capture_inputs import CaptureInputs, EagerInputs, PinnedCopies
+from capture_overlap import replay_barrier_required
 from models.qwen3_14b.contract import get_qwen3_14b_contract
 from qwen_model import (
     BATCH,
@@ -51,8 +53,9 @@ HBG_HEAP_BYTES = 384 * 1024 * 1024
 
 
 class KernelDecode:
-    def __init__(self, runtime, weights, caches, device, model_config):
+    def __init__(self, runtime, weights, caches, device, model_config, *, eager_timing=False):
         self.device = device
+        self.eager_timing = eager_timing
         configure_layer_graph(runtime == "hbg")
         self.page_count = caches[0].shape[1]
         self.closed = False
@@ -81,9 +84,13 @@ class KernelDecode:
             ring_heap=HBG_HEAP_BYTES if runtime == "hbg" else None,
         )
 
-    def __call__(self, input_ids, metadata):
+    def __call__(self, input_ids, metadata, policy=None):
         table = self.stage(input_ids, metadata)
-        self.check_kv(table)
+        if policy is not None:
+            policy.stage_complete()
+        # Reading device metadata back to the host serializes adjacent submissions.
+        if not self.eager_timing:
+            self.check_kv(table)
         return self.submit()
 
     def warm_capture(self):
@@ -158,6 +165,7 @@ class KernelModel(Qwen3ForCausalLM):
     def __init__(self, *, vllm_config, prefix=""):
         super().__init__(vllm_config=vllm_config, prefix=prefix)
         self.kernel = None
+        self.eager_inputs = None
         self.kernel_caches = None
         self.kernel_logits = False
         self.kernel_steps = 0
@@ -181,6 +189,7 @@ class KernelModel(Qwen3ForCausalLM):
             self.kernel_caches,
             device,
             self.vllm_config.model_config.hf_config,
+            eager_timing=config.get("eager_timing", False),
         )
 
     def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None):
@@ -190,10 +199,13 @@ class KernelModel(Qwen3ForCausalLM):
         if entry is None or entry.num_prefills:
             if entry is not None and entry.num_decodes:
                 raise ValueError("expected separate prefill and decode batches")
-            return Qwen3ForCausalLM.forward(self, input_ids, positions, intermediate_tensors, inputs_embeds)
+            result = Qwen3ForCausalLM.forward(self, input_ids, positions, intermediate_tensors, inputs_embeds)
+            if self.eager_inputs is not None:
+                self.eager_inputs.native_complete()
+            return result
         if self.kernel is None:
             self.prepare_kernel(input_ids.device)
-        logits = self.kernel(input_ids, entry)
+        logits = self.kernel(input_ids, entry, self.eager_inputs)
         self.kernel_steps += 1
         self.kernel_logits = True
         return logits
@@ -209,10 +221,70 @@ class KernelRunner(NPUModelRunner):
     model_type = KernelModel
     native_prefills = 0
 
+    def execute_model(self, scheduler_output, *args, **kwargs):
+        policy = getattr(self, "capture_input_policy", None)
+        if policy is None:
+            return super().execute_model(scheduler_output, *args, **kwargs)
+        try:
+            active = policy.begin(scheduler_output)
+            with PinnedCopies(policy) if active else nullcontext():
+                result = super().execute_model(scheduler_output, *args, **kwargs)
+            policy.finish()
+            return result
+        except BaseException as primary:
+            try:
+                policy.abort()
+            except BaseException as cleanup:
+                raise primary from cleanup
+            raise
+
+    def _prepare_inputs(self, *args, **kwargs):
+        policy = getattr(self, "capture_input_policy", None)
+        native = super()._prepare_inputs
+        return native(*args, **kwargs) if policy is None else policy.prepare(native, *args, **kwargs)
+
+    def _prepare_input_ids(self, *args, **kwargs):
+        policy = getattr(self, "capture_input_policy", None)
+        if policy is None:
+            return super()._prepare_input_ids(*args, **kwargs)
+        with policy.input_ids_context():
+            return super()._prepare_input_ids(*args, **kwargs)
+
+    def _select_sample_hidden_states(self, hidden_states, logits_indices):
+        policy = getattr(self, "capture_input_policy", None)
+        if policy is None or policy.slot is None:
+            return hidden_states[logits_indices]
+        model = self.model.unwrap() if isinstance(self.model, ACLGraphWrapper) else self.model
+        return policy.select(hidden_states, logits_indices, model.kernel.values["out"])
+
+    def sample_tokens(self, *args, **kwargs):
+        policy = getattr(self, "capture_input_policy", None)
+        try:
+            if policy is not None:
+                policy.before_sampling()
+            result = super().sample_tokens(*args, **kwargs)
+        except BaseException as primary:
+            try:
+                if policy is not None:
+                    policy.consumer_stream = torch.npu.current_stream(self.device)
+                    policy.abort()
+            except BaseException as cleanup:
+                raise primary from cleanup
+            raise
+        if policy is not None:
+            policy.sampled(result)
+        return result
+
     def load_model(self):
         ModelRegistry.register_model("Qwen3ForCausalLM", self.model_type)
         NPUModelRunner.load_model(self)
         self.model.initialize_packed_weights(self.device)
+        if self.vllm_config.additional_config["kernel"].get("eager_overlap", False):
+            if not callable(getattr(NPUModelRunner, "_select_sample_hidden_states", None)):
+                raise RuntimeError("eager overlap requires the Ascend input adapter")
+            # The pinned Ascend adapter uses this hook for index production in both modes.
+            self.capture_input_policy = EagerInputs(self)
+            self.model.eager_inputs = self.capture_input_policy
 
     def _model_forward(self, *args, **kwargs):
         validate_active_batch(
@@ -300,6 +372,11 @@ class KernelWorker(NPUWorker):
 
     def close_kernel(self):
         model = self._kernel_model()
+        policy = getattr(self.model_runner, "capture_input_policy", None)
+        if policy is not None:
+            policy.close()
+            self.model_runner.capture_input_policy = None
+            model.eager_inputs = None
         if model is not None and model.kernel is not None:
             model.kernel.close()
 
@@ -311,10 +388,15 @@ class KernelWorker(NPUWorker):
         model = self._kernel_model()
         backend = model.kernel
         helpers = Path(__file__).with_name("qwen_model.py")
+        policy = getattr(self.model_runner, "capture_input_policy", None)
         return {
+            ("capture_overlap" if self.capture else "eager_overlap"): None if policy is None else {
+                **policy.counts, "slots": policy.ring.slot_count,
+            },
             "steps": model.kernel_steps,
             "native_prefills": self.model_runner.native_prefills,
             "failed": self.kernel_failed,
+            "eager_timing": backend.eager_timing,
             "audited_steps": backend.audited_steps,
             "audited_address_ranges": backend.audited_address_ranges,
             "device_id": self.device.index,
@@ -342,6 +424,27 @@ class CaptureRunner(KernelRunner):
     replays = 0
     record_only_verified = False
 
+    def _native_replay_barrier_required(self):
+        from vllm_ascend.compilation import acl_graph
+
+        params = acl_graph._graph_params
+        policy = getattr(self, "capture_input_policy", None)
+        overlap_eligible = False
+        if policy is not None and policy.slot is not None:
+            from capture_inputs import permits_borrowed_logits
+
+            overlap_eligible = (
+                policy.borrow_allowed
+                and permits_borrowed_logits(self.input_batch.sampling_metadata)
+            )
+        return replay_barrier_required(
+            policy is not None and policy.slot is not None,
+            overlap_eligible,
+            self.record_only_verified,
+            self.model.unwrap().kernel.closed,
+            params,
+        )
+
     def capture_model(self):
         wrapper = self.model
         if self.record_only_verified:
@@ -364,18 +467,33 @@ class CaptureRunner(KernelRunner):
         for entry in wrapper.concrete_aclgraph_entries.values():
             entry._replay_counter = ReplayCounter(entry.aclgraph)
         self.record_only_verified = True
+        config = self.vllm_config.additional_config["kernel"]
+        if config.get("capture_overlap", False):
+            if not self.use_async_scheduling:
+                raise ValueError("capture overlap requires async scheduling")
+            if ("replay_barrier_required" not in vars(wrapper)
+                    or not callable(getattr(NPUModelRunner, "_select_sample_hidden_states", None))):
+                raise RuntimeError("capture overlap requires the explicit Ascend input/replay adapter")
+            self.capture_input_policy = CaptureInputs(self)
+            wrapper.replay_barrier_required = self._native_replay_barrier_required
         return consumed
 
     def _model_forward(self, num_tokens_padded, input_ids=None, *args, **kwargs):
         context = get_forward_context()
+        policy = getattr(self, "capture_input_policy", None)
         if context.cudagraph_runtime_mode != CUDAGraphMode.FULL:
-            return super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
+            result = super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
+            if policy is not None:
+                policy.native_complete()
+            return result
         model = self.model.unwrap()
         validate_active_batch(
             self.input_batch.num_reqs, batch=BATCH, async_scheduling=self.use_async_scheduling, capture=True,
         )
         metadata = next(iter(context.attn_metadata.values()))
         table = model.kernel.stage(input_ids, metadata)
+        if policy is not None:
+            policy.stage_complete()
         if not self.input_batch.num_reqs:
             return super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
         if not self.record_only_verified or metadata.num_prefills or num_tokens_padded != BATCH:
@@ -422,6 +540,11 @@ class CaptureWorker(KernelWorker):
         backend = wrapper.unwrap().kernel
         if backend is None or backend.closed:
             return None
+        policy = getattr(self.model_runner, "capture_input_policy", None)
+        if policy is not None:
+            policy.close()
+            self.model_runner.capture_input_policy = None
+            wrapper.replay_barrier_required = None
         torch.npu.synchronize(self.device)
         for entry in wrapper.concrete_aclgraph_entries.values():
             counter = getattr(entry, "_replay_counter", None)

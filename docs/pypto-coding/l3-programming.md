@@ -366,7 +366,7 @@ result = run(
   algorithm allows, which keeps the reference independent of the device's
   packing order.
 
-Per-rank timing, start skew, and the fastest-rank convention are in
+Per-rank timing, synchronized starts, and the median of per-round maxima are in
 [Performance Tuning](../debug-and-tune/performance-tuning.md#multi-card-l3-output).
 
 ---

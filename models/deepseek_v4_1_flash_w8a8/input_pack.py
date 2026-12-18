@@ -9,18 +9,15 @@
 """Token-embedding lookup, HC input packing and cache lengths for DeepSeek-V4.1 Flash."""
 
 
-
 import pypto.language as pl
+import pypto.language.distributed as pld
 
-from config import FLASH as M
-from config import T_DYN
+from config import T_DYN, FLASH as M
 
 
 # model config
 D = M.hidden_size
 HC_MULT = M.hc_mult
-
-
 TOKEN_DYN = T_DYN
 VOCAB_DYN = pl.dynamic("PACK_X_HC_VOCAB_DYN")
 SOURCE_ROWS = pl.dynamic("PACK_SOURCE_ROWS")
@@ -43,13 +40,17 @@ def prepare_compressed_lens(
     rows = pl.tensor.dim(position_ids, 0)
     positions_row = pl.reshape(position_ids, [1, rows])
     lengths_row = pl.reshape(lengths, [1, rows])
-    for row in pl.parallel(0, rows, LENGTH_TILE):
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="prepare_compressed_lens"):
-            active = pl.min(LENGTH_TILE, rows - row)
-            positions = pl.load(positions_row, [0, row], [1, LENGTH_TILE], valid_shape=[1, active])
-            visible = pl.add(positions, 1)
-            compressed = pl.shrs(visible, compression_shift)
-            pl.store(compressed, [0, row], lengths_row)
+    tiles = (rows + LENGTH_TILE - 1) // LENGTH_TILE
+    if tiles > 0:
+        # Publish a single producer for the length tensor consumed by the Indexer.
+        workers = pl.min(tiles, pl.system.available_aiv_count())
+        with pl.spmd(workers, name_hint="prepare_compressed_lens"):
+            for tile in pl.range(pl.tile.get_block_idx(), tiles, workers):
+                row = tile * LENGTH_TILE
+                active = pl.min(LENGTH_TILE, rows - row)
+                positions = pl.load(positions_row, [0, row], [1, LENGTH_TILE], valid_shape=[1, active])
+                compressed = pl.shrs(pl.add(positions, 1), compression_shift)
+                pl.store(compressed, [0, row], lengths_row)
     return lengths
 
 
@@ -115,6 +116,23 @@ def pack_x_hc(
     return x_hc
 
 
+@pl.jit.inline
+def init_identity_pre_mix(
+    pre_mix: pl.Tensor[[TOKEN_DYN, HC_MULT], pl.FP32],
+) -> pl.Tensor[[TOKEN_DYN, HC_MULT], pl.FP32]:
+    """Initialize every token's mHC pre-mix vector to the identity [1, 0, 0, 0]."""
+    token_count = pl.tensor.dim(pre_mix, 0)
+    workers = pl.max(1, pl.min(pl.min(token_count, SPMD_BLOCKS), pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="init_identity_pre_mix"):
+        worker = pl.tile.get_block_idx()
+        row = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+        pl.tile.write(row, [0, 0], pl.cast(1.0, pl.FP32))
+        row_valid = pl.set_validshape(row, 1, HC_MULT)
+        for token_idx in pl.range(worker, token_count, workers):
+            pl.store(row_valid, [token_idx, 0], pre_mix)
+    return pre_mix
+
+
 @pl.jit
 def l2_input_pack(
     input_ids: pl.Tensor[[TOKEN_DYN], pl.INT64],
@@ -125,6 +143,40 @@ def l2_input_pack(
     embed_weight.bind_dynamic(0, VOCAB_DYN)
     x_hc.bind_dynamic(0, TOKEN_DYN)
     return pack_x_hc(input_ids, embed_weight, x_hc)
+
+
+@pl.jit
+def l2_input_pack_with_pre_mix(
+    input_ids: pl.Tensor[[TOKEN_DYN], pl.INT64],
+    embed_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
+    x_hc: pl.Out[pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.FP32]],
+    pre_mix: pl.Out[pl.Tensor[[TOKEN_DYN, HC_MULT], pl.FP32]],
+):
+    input_ids.bind_dynamic(0, TOKEN_DYN)
+    embed_weight.bind_dynamic(0, VOCAB_DYN)
+    x_hc.bind_dynamic(0, TOKEN_DYN)
+    pre_mix.bind_dynamic(0, TOKEN_DYN)
+    pack_x_hc(input_ids, embed_weight, x_hc)
+    init_identity_pre_mix(pre_mix)
+    return None
+
+
+@pl.jit.host
+def l3_input_pack(
+    input_ids: pl.Tensor[[16, TOKEN_DYN], pl.INT64],
+    embed_weight: pl.Tensor[[16, VOCAB_DYN, D], pl.BF16],
+    x_hc: pl.Out[pl.Tensor[[16, TOKEN_DYN, HC_MULT, D], pl.FP32]],
+    pre_mix: pl.Out[pl.Tensor[[16, TOKEN_DYN, HC_MULT], pl.FP32]],
+):
+    """Gather BF16 embeddings into FP32 mHC lanes and identity pre-mix on all 16 EP ranks."""
+    input_ids.bind_dynamic(1, TOKEN_DYN)
+    embed_weight.bind_dynamic(1, VOCAB_DYN)
+    x_hc.bind_dynamic(1, TOKEN_DYN)
+    pre_mix.bind_dynamic(1, TOKEN_DYN)
+    for rank in pl.range(pld.world_size()):
+        l2_input_pack_with_pre_mix(
+            input_ids[rank], embed_weight[rank], x_hc[rank], pre_mix[rank], device=rank,
+        )
 
 
 @pl.jit

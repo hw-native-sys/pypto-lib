@@ -16,15 +16,12 @@ from config import (
     FLASH as M, CMP_BLOCKS_DYN, ORI_BLOCKS_DYN, T_DYN, WINDOW_CACHE_BYTES,
     COMPRESSED_CACHE_BYTES,
 )
-from hc import mega_mhc
+from decode_c2a_reuse import decode_reuse_attention
 from qkv_proj_rope import (
     NATIVE_WEIGHT_BYTES,
-    decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
+    decode_qkv_fixture_names, prepare_decode_qkv_specs,
 )
 from quant import decode_window_cache_compare
-from flashmla import decode_mla
-from o_proj import mx_o_projection
-
 
 
 # model config
@@ -41,50 +38,6 @@ HC_DIM = M.hc_dim
 MIX_HC = M.mix_hc
 INDEX_TOPK = M.index_topk
 ROPE_TABLE_ROWS_DYN = pl.dynamic("ROPE_TABLE_ROWS_DYN")
-
-
-@pl.jit.inline(auto_scope=False)
-def decode_c1a_reuse(
-    payload: pl.Tensor[[T_DYN, D], pl.FP8E4M3FN],
-    scales: pl.Tensor,
-    wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
-    kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
-    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    qkv_rope_table: pl.Tensor[[ROPE_TABLE_ROWS_DYN, ROPE_DIM], pl.FP32],
-    qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
-    window_slots: pl.Tensor[[T_DYN], pl.INT32],
-    window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
-    compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
-    num_tokens: pl.Scalar[pl.INT32],
-):
-    """Run QKV, FlashMLA and O projection from normalized MXFP8 activations.
-
-    Slots beyond num_tokens and all but the last writer to each slot are -1.
-    """
-    tokens = pl.tensor.dim(payload, 0)
-    query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    qkv_proj(
-        payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, query,
-    )
-
-    attn_payload, attn_scales = decode_mla(
-        query, window_indices, window_cache, compressed_indices, compressed_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
-    )
-    mx_o_projection(
-        attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
-    )
-    return output
 
 
 @pl.jit
@@ -131,17 +84,15 @@ def l2_decode_c1a_reuse(
     payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
     mhc_scale_pitch = (mhc_rows + 3) // 4 * 4
     scales = pl.create_tensor([D // 64, mhc_scale_pitch], dtype=pl.INT16)
-    mega_mhc(
+    query = pl.create_tensor([mhc_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    decode_reuse_attention(
         previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
-        next_residual, next_pre_mix, next_post_mix, next_residual_mix,
-        normalized, payload, scales,
-    )
-    decode_c1a_reuse(
-        payload, scales, wqkv, kv_norm_weight, attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload, scales,
+        wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
         qkv_rope_table, qkv_positions, window_slots, window_indices,
-        window_cache, compressed_cache, compressed_indices, output, num_tokens,
+        window_cache, compressed_cache, compressed_indices,
+        query, output, num_tokens,
     )
 
 

@@ -14,7 +14,6 @@ from config import BLOCK_SIZE, C2A_STORAGE_ROWS, DECODE_BATCH, DECODE_SEQ
 from config import DSPARK_QUERY_WIDTH, DSPARK_DRAFT_LAYERS, FLASH, TABLE_DYN
 from lm_head import SAMPLED_IDS_PAD
 from input_pack import VOCAB_DYN, pack_x_hc
-from sample import VOCAB
 
 
 # Dynamic shape variables.
@@ -34,8 +33,7 @@ STATE_LIMIT = 5
 STATE_ENGRAM_HISTORY_START = 6
 STATE_ENGRAM_HISTORY_WIDTH = 3
 STATE_META_WIDTH = STATE_ENGRAM_HISTORY_START + STATE_ENGRAM_HISTORY_WIDTH
-STATE_PROPOSAL_START = 16
-REJECTION_STATE_META_WIDTH = STATE_PROPOSAL_START + DSPARK_QUERY_WIDTH * VOCAB
+REJECTION_STATE_META_WIDTH = 16
 STATE_TOKEN_WIDTH = ROWS
 ROPE_HALF = FLASH.qk_rope_head_dim // 2
 TARGET_ROWS = DECODE_BATCH * ROWS
@@ -102,13 +100,15 @@ def decode_prepare(
     flat_window_slots = pl.reshape(window_slots, [1, PADDED_ROWS])
     flat_c2a_slots = pl.reshape(c2a_slots, [1, PADDED_ROWS])
     flat_c1a_slots = pl.reshape(c1a_slots, [1, PADDED_ROWS])
-    for _core in pl.spmd(64, name_hint='decode_prepare'):
+    workers = pl.min(PADDED_ROWS, pl.system.available_aiv_count())
+    for _core in pl.spmd(workers, name_hint='decode_prepare'):
+        stride = pl.tile.get_block_num()
         owners = pl.load(flat_proposal_owner, [0, 0], [1, REQUEST_TILE], [1, DECODE_BATCH])
-        for request in pl.range(_core, DECODE_BATCH + 1, 64):
+        for request in pl.range(_core, DECODE_BATCH + 1, stride):
             element_query_starts = pl.tile.create([1, 8], pl.INT32)
             pl.tile.write(element_query_starts, [0, 0], pl.cast(request * ROWS, pl.INT32))
             pl.store(pl.set_validshape(element_query_starts, 1, 1), [0, request], flat_query_starts)
-        for row in pl.range(_core, PADDED_ROWS, 64):
+        for row in pl.range(_core, PADDED_ROWS, stride):
             request = row // ROWS
             offset = row % ROWS
             active = row < TARGET_ROWS
@@ -151,8 +151,8 @@ def decode_prepare(
                                 pair = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=-1)
                                 pl.write(pair, [0, 0], pl.cast(token, pl.INT32))
                                 pl.write(pair, [0, 1], pl.cast(slot, pl.INT32))
-                                start = STATE_PROPOSAL_START + (offset - 1) * VOCAB
-                                pl.write(pair, [0, 2], pl.cast(start, pl.INT32))
+                                pool_row = (slot + 1) * DSPARK_QUERY_WIDTH + offset - 1
+                                pl.write(pair, [0, 2], pl.cast(pool_row, pl.INT32))
                                 proposals[proposal_row : proposal_row + 1, :] = pair
                         if offset == 0 and owner == request:
                             drafts = pl.load(draft_ids, [request, 0], [1, 8], [1, DSPARK_QUERY_WIDTH])
@@ -242,7 +242,7 @@ def decode_prepare(
                             delta = pl.sub(slots, indices)
                             indices = pl.add(indices, pl.mul(mask, delta))
             window_indices[row:row + 1, :] = indices
-        for row in pl.range(_core, PADDED_ROWS, 64):
+        for row in pl.range(_core, PADDED_ROWS, stride):
             for lane in pl.range(HC_MULT):
                 value = pl.cast(0.0, pl.FP32)
                 if lane == 0:
@@ -250,7 +250,8 @@ def decode_prepare(
                 element_pre_mix = pl.tile.create([1, 8], pl.FP32)
                 pl.tile.write(element_pre_mix, [0, 0], value)
                 pl.store(pl.set_validshape(element_pre_mix, 1, 1), [row, lane], pre_mix)
-    pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=PACK_X_HC_TILE)
+    pack_rows = pl.tensor.dim(padded_ids, 0)
+    pack_x_hc(padded_ids, embedding_weight, x_hc, pack_rows, hidden_tile=PACK_X_HC_TILE)
     return x_hc, pre_mix, active_widths
 
 
@@ -277,6 +278,8 @@ def decode_accept(
     context_rope_sin: pl.Tensor[[TARGET_ROWS, ROPE_HALF], pl.FP32],
     query_rope_cos: pl.Tensor[[QUERY_ROWS, ROPE_HALF], pl.FP32],
     query_rope_sin: pl.Tensor[[QUERY_ROWS, ROPE_HALF], pl.FP32],
+    forced_accept_counts: pl.Tensor,
+    use_accept_control: pl.constexpr = False,
 ):
     """Accept proposals by slot owner and publish each request's context and query rows."""
     block_tables.bind_dynamic(2, TABLE_DYN)
@@ -291,7 +294,9 @@ def decode_accept(
     flat_last_sampled = pl.reshape(last_sampled, [1, DECODE_BATCH])
     flat_anchor_ids = pl.reshape(anchor_ids, [1, DECODE_BATCH])
     flat_first_query_positions = pl.reshape(first_query_positions, [1, DECODE_BATCH])
-    for _core in pl.spmd(DECODE_BATCH, name_hint='decode_accept'):
+    workers = pl.min(DECODE_BATCH, pl.system.available_aiv_count())
+    for _core in pl.spmd(workers, name_hint='decode_accept'):
+        stride = pl.tile.get_block_num()
         cached_slots = pl.load(flat_slot_ids, [0, 0], [1, REQUEST_TILE], [1, DECODE_BATCH])
         cached_generations = pl.load(flat_generations, [0, 0], [1, REQUEST_TILE], [1, DECODE_BATCH])
         cached_widths = pl.load(flat_widths, [0, 0], [1, REQUEST_TILE], [1, DECODE_BATCH])
@@ -301,8 +306,10 @@ def decode_accept(
             owned_slot = pl.read(cached_slots, [0, request])
             if owned_slot >= 0 and owned_slot < DECODE_BATCH:
                 owner = owned_slot
-            if owner % DECODE_BATCH == _core:
+            # Keep all requests for the same slot on one worker in request order.
+            if pl.cast(owner, pl.INDEX) % stride == _core:
                 accepted = pl.cast(0, pl.INT32)
+                ids = pl.tile.full([1, 8], dtype=pl.INT32, value=-1)
                 anchor = pl.cast(0, pl.INT32)
                 can_draft = pl.cast(0, pl.INT32)
                 next_token = pl.cast(0, pl.INT64)
@@ -330,9 +337,18 @@ def decode_accept(
                                     matched = pl.cast(offset + 1, pl.INT32)
                                 else:
                                     still_matching = pl.cast(0, pl.INT32)
+                        if use_accept_control:
+                            forced = pl.read(forced_accept_counts, [request])
+                            if forced > 0 and forced <= count + 1:
+                                matched = pl.cast(forced - 1, pl.INT32)
                         accepted = pl.cast(matched + 1, pl.INT32)
                         next_token = pl.cast(pl.read(sampled_ids, [request * ROWS + matched, 0]), pl.INT64)
                         old_tokens = pl.load(state_tokens, [slot, 0], [1, 8], [1, STATE_TOKEN_WIDTH])
+                        # The accepted prefix must match the proposals used for KV and Engram history.
+                        for offset in pl.range(matched):
+                            proposal = pl.cast(pl.tile.read(old_tokens, [0, offset + 1]), pl.INT32)
+                            pl.tile.write(ids, [0, offset], proposal)
+                        pl.tile.write(ids, [0, matched], pl.cast(next_token, pl.INT32))
                         new_history = pl.tile.create([1, 8], pl.INT32)
                         for hist_idx in pl.unroll(STATE_ENGRAM_HISTORY_WIDTH):
                             if matched >= hist_idx:
@@ -406,10 +422,6 @@ def decode_accept(
                     sin_query = pl.load(rope_table, [first, ROPE_HALF], [DSPARK_QUERY_WIDTH, ROPE_HALF], [query_count, ROPE_HALF])
                     pl.store(cos_query, [query_base, 0], query_rope_cos)
                     pl.store(sin_query, [query_base, 0], query_rope_sin)
-                ids = pl.tile.full([1, 8], dtype=pl.INT32, value=-1)
-                for offset in pl.range(accepted):
-                    token = pl.read(sampled_ids, [context_base + offset, 0])
-                    pl.tile.write(ids, [0, offset], token)
                 pl.store(pl.set_validshape(ids, 1, ROWS), [request, 0], accepted_ids)
 
                 for layer in pl.range(DSPARK_DRAFT_LAYERS):
@@ -440,6 +452,7 @@ def decode_publish(
     local_x_hc: pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.BF16],
     local_pre_mix: pl.Tensor[[PADDED_ROWS, HC_MULT], pl.FP32],
     local_target_hidden: pl.Tensor[[PADDED_ROWS, MAIN_IN], pl.BF16],
+    captured_rows: pl.Scalar[pl.INT32],
     local_position_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
     local_request_ids: pl.Tensor[[PADDED_ROWS], pl.INT32],
     local_window_slots: pl.Tensor[[PADDED_ROWS], pl.INT32],
@@ -480,8 +493,12 @@ def decode_publish(
         for row in pl.range(block, PADDED_ROWS, pl.tile.get_block_num()):
             hidden_tile = pl.load(source_x, [row, 0], [1, HC_MULT * D])
             pl.store(hidden_tile, [row, 0], published_x)
-            target_tile = pl.load(local_target_hidden, [row, 0], [1, MAIN_IN])
-            pl.store(target_tile, [row, 0], target_hidden)
+            if row < captured_rows:
+                target_tile = pl.load(local_target_hidden, [row, 0], [1, MAIN_IN])
+                pl.store(target_tile, [row, 0], target_hidden)
+            else:
+                padding = pl.tile.full([1, MAIN_IN], dtype=pl.BF16, value=0.0)
+                pl.store(padding, [row, 0], target_hidden)
             indices_tile = pl.load(local_window_indices, [row, 0], [1, WINDOW])
             pl.store(indices_tile, [row, 0], window_indices)
 

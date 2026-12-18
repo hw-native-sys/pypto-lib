@@ -54,7 +54,12 @@ struct Params {
     __gm__ int *indices, *extra_indices;
     __gm__ float *attn_sink;
     __gm__ uint8_t *payload, *scales, *scratch;
+#if defined(MLA_PREFILL)
     __gm__ float *cos, *sin;
+#else
+    __gm__ float* angles;
+#endif
+    __gm__ int32_t* positions;
     uint32_t padded, scale_pitch;
     uint32_t b, rows, extra_rows, topk, extra_topk;
     uint32_t stride_indices_b, stride_extra_indices_b, stride_q_b, stride_q_h_q, stride_o_b;
@@ -65,6 +70,11 @@ struct Params {
 static constexpr uint32_t NUM_BF16_IN_VEC = 256 / sizeof(bf16);
 static constexpr uint32_t NUM_FLOAT_IN_VEC = 256 / sizeof(float);
 static constexpr uint32_t NUM_UINT32_IN_VEC = 256 / sizeof(uint32_t);
+#ifdef MLA_REUSE_ROWS
+static constexpr bool REUSE_DECODE_ROWS = true;
+#else
+static constexpr bool REUSE_DECODE_ROWS = false;
+#endif
 static constexpr uint32_t NUM_UINT64_IN_VEC = 256 / sizeof(uint64_t);
 
 namespace flashmla {
@@ -162,7 +172,10 @@ struct UnifiedBufferMemoryPlan {
     int64_t src_stride_in_gather2[INDEX_BLOCK_SIZE / 2];
     uint32_t smaller_indices[NUM_INDEX_BUFS][INDEX_BLOCK_SIZE / 2];
     uint32_t larger_indices[NUM_INDEX_BUFS][INDEX_BLOCK_SIZE / 2];
-    alignas(32) uint32_t window_is_contiguous;
+    // FP8 uses two flags. Bit 0 certifies contiguity and bit 1
+    // certifies visibility of the full 128-token window. FP4 records
+    // the largest unsigned key so negative IDs and padding fail the bound.
+    alignas(32) uint32_t window_flags_or_max_key;
     static_assert((INDEX_BLOCK_SIZE/2) % 8 == 0);
 
     // Keep raw FP4 bytes separate: their FP8 interpretation can be NaN.
@@ -266,7 +279,7 @@ static __simd_vf__ void kv_nd2nz_for_prefill_vf(__ubuf__ UnifiedBufferMemoryPlan
 template<ModelType CACHE_MODEL_TYPE = MODEL_TYPE>
 static __simd_vf__ void kv_dequant_and_nd2nz_for_decode_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t kv_buf_idx);
 
-template<bool IS_BLOCK0> static __simd_vf__ void softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx);
+template<bool IS_BLOCK0, bool AllVisible> static __simd_vf__ void softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx);
 template<bool PERFORM_ADD> static __simd_vf__ void add_and_scale_o_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t output_frag_idx, uint32_t cur_o_frag_buf_idx, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx);
 static __simd_vf__ void get_final_denorm_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, uint32_t job_idx, float sm_scale);
 
@@ -325,8 +338,49 @@ __aicore__ inline void transpose_scales(const Params& p, unsigned worker, unsign
     pipe_barrier(PIPE_ALL);
 }
 
-__aicore__ inline void pad(const Params& p, unsigned worker, unsigned workers, unsigned lane) {
-    const unsigned end = p.padded > p.scale_pitch ? p.padded : p.scale_pitch;
+// One vector lane owns a complete rectangle of scale pairs, including
+// the unused rows of its last 16-row output panel. Input scratch has the
+// order [row, fragment, head, pair]. The destination is [head, fragment,
+// pair, row]. Every fragment contains two uint16 scale pairs per head.
+__aicore__ inline void decode_scales(const Params& p, unsigned worker, unsigned lane) {
+    constexpr unsigned Rows = 16, Groups = 4;
+    constexpr unsigned Heads = Kernel<false>::H_Q;
+    constexpr unsigned Pairs = Kernel<false>::NUM_SCALES_PER_TOKEN / 2;
+    constexpr unsigned HeadCount = Heads / Groups;
+    constexpr unsigned Width = HeadCount * Pairs;
+    static_assert(Heads % Groups == 0 && Width * Rows * 2 <= 4096);
+    const unsigned job = worker * 2 + lane;
+    const unsigned row = job / Groups * Rows;
+    const unsigned first_head = job % Groups * HeadCount;
+    auto* buf = reinterpret_cast<__ubuf__ uint8_t*>(0);
+    if (worker >= p.b) asc_sync_inter_arrive(PIPE_MTE3, 0);
+    asc_set_ndim_loop0_stride(Rows, 1);
+    asc_set_ndim_loop1_stride(Pairs * Rows, 2);
+    asc_set_ndim_loop2_stride(2 * Rows, 2 * Heads);
+    asc_set_ndim_loop3_stride(1, Heads * Pairs);
+    asc_set_ndim_loop4_stride(0, 0);
+    asc_sync_inter_wait(PIPE_MTE2, 0);
+    if (row >= p.b) return;
+    const unsigned count = p.b - row < Rows ? p.b - row : Rows;
+    if (count < Rows) {
+        clear_pad_vf(buf);
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
+    }
+    asc_ndim_copy_dci();
+    asc_ndim_copy_gm2ub(reinterpret_cast<__ubuf__ uint16_t*>(buf),
+                       reinterpret_cast<__gm__ uint16_t*>(p.scratch) + row * Heads * Pairs + first_head * 2,
+                       2, HeadCount, Pairs / 2, count, 1, 0, 0, true,
+                       asc_load_l2_cache_mode::NOTALLOC_CLEAN);
+    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID7);
+    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID7);
+    asc_copy_ub2gm_align(p.scales + (first_head * Pairs * p.scale_pitch + row) * 2, buf, Width, Rows * 2,
+                         asc_store_l2_cache_mode::NORMAL_LAST_VICTIM, p.scale_pitch * 2, Rows * 2);
+    pipe_barrier(PIPE_ALL);
+}
+
+__aicore__ inline void pad(const Params& p, unsigned worker, unsigned workers, unsigned lane, bool padded_scales) {
+    const unsigned end = (padded_scales || p.padded > p.scale_pitch) ? p.padded : p.scale_pitch;
     if (p.b + worker >= end) return;
     // Each AIV owns 32 heads. The accumulator scratch is dead after the final pipeline barrier.
     auto zeros = (__ubuf__ uint8_t*)0;
@@ -339,7 +393,7 @@ __aicore__ inline void pad(const Params& p, unsigned worker, unsigned workers, u
                 auto payload = p.payload + uint64_t(row) * p.stride_o_b + lane * 32 * 512 + frag * 128;
                 asc_copy_ub2gm_align(payload, zeros, 32, 128, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, 512, 128);
             }
-            if (row < p.scale_pitch) {
+            if (!padded_scales && row < p.scale_pitch) {
                 auto scales = p.scales + ((lane * 256 + frag * 64) * p.scale_pitch + row) * 2;
                 asc_copy_ub2gm_align(scales, zeros, 64, 2, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, p.scale_pitch * 2, 32);
             }
@@ -417,6 +471,8 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::process_kv_index_vf(
 
     static_assert(INDEX_BLOCK_SIZE % (NUM_UINT32_IN_VEC*2) == 0);
     uint16_t num_index_vecs = INDEX_BLOCK_SIZE / NUM_UINT32_IN_VEC;
+    vector_uint32_t max_key;
+    if constexpr (IS_DECODE) asc_duplicate_scalar(max_key, 0u);
     if constexpr (IS_DECODE) {
         // Process only the index vectors consumed by this cache segment.
         // Keep one pair for an empty segment.
@@ -455,6 +511,7 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::process_kv_index_vf(
         vector_uint32_t cur_indices_smaller, cur_indices_larger;
         asc_min(cur_indices_smaller, cur_indices_even, cur_indices_odd, full_mask);
         asc_max(cur_indices_larger, cur_indices_even, cur_indices_odd, full_mask);
+        if constexpr (IS_DECODE) asc_max(max_key, max_key, cur_indices_larger, full_mask);
 
         if constexpr (IS_DECODE) {
             if (row_bytes == FP8Format::BYTES_PER_TOKEN && i == 0) {
@@ -475,7 +532,13 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::process_kv_index_vf(
                 asc_duplicate_scalar(one, 1u);
                 asc_duplicate_scalar(zero, 0u);
                 asc_select(one, one, zero, ok);
-                asc_storealign_1st(&ub_buf.window_is_contiguous, one);
+                if constexpr (REUSE_DECODE_ROWS) {
+                    vector_uint32_t visible;
+                    asc_duplicate_scalar(visible, 2u);
+                    asc_select(visible, visible, zero, valid);
+                    asc_or(one, one, visible, full_mask);
+                }
+                asc_storealign_1st(&ub_buf.window_flags_or_max_key, one);
             }
         }
         // Get validness mask
@@ -509,6 +572,12 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::process_kv_index_vf(
         );
         asc_storealign_postupdate_i64x2(cur_global_kv_offset_ptr, global_ptr_offset_lo, global_ptr_offset_hi, full_mask);
         asc_storealign_postupdate_i64x2(cur_src_stride_in_gather2_ptr, src_stride_lo, src_stride_hi, full_mask);
+    }
+    if constexpr (IS_DECODE) {
+        if (row_bytes == FP4Format::BYTES_PER_TOKEN) {
+            asc_reduce_max(max_key, max_key, full_mask);
+            asc_storealign_1st(&ub_buf.window_flags_or_max_key, max_key);
+        }
     }
 }
 
@@ -723,7 +792,7 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::kv_dequant_and_nd2nz_for_decode_vf(__ubu
 }
 
 template<bool IS_DECODE, bool SWA>
-template<bool IS_BLOCK0>
+template<bool IS_BLOCK0, bool AllVisible>
 __simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryPlan& ub_buf, float sm_scale, uint32_t job_idx, uint32_t kv_block_idx, uint32_t index_buf_idx, uint32_t ub_indices_arr_offset, uint32_t s_kv, uint32_t subblock_idx) {
     // p and s are laid out in NZ
     auto full_mask = asc_create_mask_b16(PAT_ALL);
@@ -767,7 +836,10 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryP
     for (uint32_t col_group = 0; col_group < NUM_COL_GROUPS; ++col_group) {
         __ubuf__ float* cur_p_ptr = ub_buf.p + 2*NUM_FLOAT_IN_VEC*NUM_ROW_GROUPS*col_group;
         vector_bool col_valid_even, col_valid_odd;
-        {
+        if constexpr (AllVisible) {
+            col_valid_even = full_mask;
+            col_valid_odd = full_mask;
+        } else {
             vector_uint32_t smaller_indices, larger_indices;
             asc_loadalign_brc_datablock(smaller_indices, cur_smaller_indices_ptr, col_group*8);
             asc_loadalign_brc_datablock(larger_indices, cur_larger_indices_ptr, col_group*8);
@@ -797,6 +869,10 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryP
 
     asc_mem_bar(VST_VLD);
 
+    // Keep row maxima and rescale factors in registers through the
+    // column loop. Other stages still use the published UB copies.
+    constexpr bool reuse_rows = IS_DECODE && REUSE_DECODE_ROWS;
+    vector_float kept_max, kept_scale;
     if constexpr (not IS_BLOCK0) {
         vector_float new_rows_max, old_row_max_for_o;
         asc_loadalign(new_rows_max, ub_buf.row_max[job_idx&1]);
@@ -841,14 +917,20 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryP
         asc_exp(row_rescale_factor, row_rescale_factor, full_mask);
         asc_storealign(ub_buf.row_rescale_factor[job_idx&1][kv_block_idx&1], row_rescale_factor, full_mask);
 
-        asc_mem_bar(VST_VLD);
+        if constexpr (reuse_rows) {
+            kept_max = new_row_max_for_o;
+            kept_scale = row_rescale_factor;
+        } else {
+            asc_mem_bar(VST_VLD);
+        }
 
         asc_storealign_1st(&(ub_buf.row_max_max_delta[job_idx&1][kv_block_idx&1]), row_max_max_delta);
     } else {
         vector_float row_max;
         asc_loadalign(row_max, ub_buf.row_max[job_idx&1]);
         asc_storealign(ub_buf.row_max_for_o[job_idx&1], row_max, full_mask);
-        asc_mem_bar(VST_VLD);
+        if constexpr (reuse_rows) kept_max = row_max;
+        else asc_mem_bar(VST_VLD);
     }
 
     __ubuf__ float* cur_row_sum_ptr = ub_buf.row_sum[job_idx&1];
@@ -865,14 +947,26 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryP
     // can only be indexed by a compile-time constant.
     vector_float cur_rows_max_for_o[NUM_ROW_GROUPS];
     vector_float cur_rows_sum[NUM_ROW_GROUPS];
+    // Each set of eight lanes consumes the same row.
+    vector_uint32_t relative;
+    if constexpr (reuse_rows) {
+        vector_int32_t lane;
+        asc_arange(lane, int32_t(0));
+        asc_shiftright_scalar(relative, reinterpret_cast<vector_uint32_t&>(lane), 3u, full_mask);
+        asc_mul_scalar(kept_max, kept_max, sm_scale, full_mask);
+    }
 
     #pragma unroll
     for (uint32_t rg = 0; rg < NUM_ROW_GROUPS; ++rg) {
         uint32_t start_row = rg * 8;
 
         // All per-row values hold one float per head: element-to-datablock gives the 8 rows x 8 lanes layout of P directly
-        asc_loadalign_brc_elem2datablock(cur_rows_max_for_o[rg], cur_row_max_for_o_ptr, start_row);
-        {
+        vector_uint32_t head;
+        if constexpr (reuse_rows) {
+            asc_add_scalar(head, relative, start_row, full_mask);
+            asc_gather(cur_rows_max_for_o[rg], kept_max, head);
+        } else {
+            asc_loadalign_brc_elem2datablock(cur_rows_max_for_o[rg], cur_row_max_for_o_ptr, start_row);
             asc_mul_scalar(cur_rows_max_for_o[rg], cur_rows_max_for_o[rg], sm_scale, full_mask);
         }
 
@@ -881,7 +975,10 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryP
         } else {
             asc_loadalign(cur_rows_sum[rg], cur_row_sum_ptr, rg*NUM_FLOAT_IN_VEC);
             vector_float row_sum_rescale;
-            asc_loadalign_brc_elem2datablock(row_sum_rescale, cur_row_sum_rescale_ptr, start_row);
+            if constexpr (reuse_rows)
+                asc_gather(row_sum_rescale, kept_scale, head);
+            else
+                asc_loadalign_brc_elem2datablock(row_sum_rescale, cur_row_sum_rescale_ptr, start_row);
             asc_mul(cur_rows_sum[rg], cur_rows_sum[rg], row_sum_rescale, full_mask);
         }
     }
@@ -889,7 +986,10 @@ __simd_vf__ void Kernel<IS_DECODE,SWA>::softmax_vf(__ubuf__ UnifiedBufferMemoryP
     #pragma unroll 1    // Don't unroll to reduce code size, which prevents VF's ICache miss
     for (uint32_t col_group = 0; col_group < NUM_COL_GROUPS; ++col_group) {
         vector_bool col_valid_even, col_valid_odd;
-        {
+        if constexpr (AllVisible) {
+            col_valid_even = full_mask;
+            col_valid_odd = full_mask;
+        } else {
             vector_uint32_t smaller_indices, larger_indices;
             asc_loadalign_brc_datablock(smaller_indices, cur_smaller_indices_ptr, col_group*8);
             asc_loadalign_brc_datablock(larger_indices, cur_larger_indices_ptr, col_group*8);
@@ -1383,11 +1483,19 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                 return;
             unsigned slot = args.job_idx % NUM_ROPE_COS_SIN_BUFS;
             auto angles = ub_buf.angles[slot];
-            auto row = args.batch_or_s_q_idx;
+            auto position_addr = params.positions + args.batch_or_s_q_idx;
+            dcci(position_addr, cache_line_t::SINGLE_CACHE_LINE);
+            const int32_t position = *position_addr;
+            // The resident RoPE tables have identity coefficients at position zero.
+            const uint32_t row = position >= 0 ? position : 0;
             if (args.job_idx >= NUM_ROPE_COS_SIN_BUFS)
                 wait_flag(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + slot));
+#if defined(MLA_PREFILL)
             asc_copy_gm2ub_align(angles, params.cos + row * 32, 128);
             asc_copy_gm2ub_align(angles + 32, params.sin + row * 32, 128);
+#else
+            asc_copy_gm2ub_align(angles, params.angles + row * D_ROPE, D_ROPE * sizeof(float));
+#endif
             set_flag(PIPE_MTE2, PIPE_V, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_FULL + slot));
         };
         auto run_q_rope = [&](const OuterLoopArgs& args, uint32_t kv_block_idx) __aicore__ {
@@ -1478,6 +1586,10 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
             advance_ring<NUM_INDEX_BUFS>(cur_index_buf_for_run_process_index);
         };
 
+        // Keep the visibility result with its index buffer until
+        // softmax consumes it, even after the next gather starts.
+        static_assert(NUM_INDEX_BUFS <= 32);
+        uint32_t visible_groups = 0;
         uint32_t cur_run_issue_kv_gather_kv_buf_idx = 0u;   // Self-incremental
         auto run_issue_kv_gather = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
             // Gather two complete tokens (raw + scales for decode) with one MTE2 instruction.
@@ -1502,10 +1614,26 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                     if constexpr (F::IS_FP4) dst = ub_buf.gathered_kv_fp4[kv_buf_idx][0];
                     else dst = (__ubuf__ uint8_t*)ub_buf.gathered_kv[kv_buf_idx][0];
                     __gm__ uint8_t* kv_base = (__gm__ uint8_t*)(is_extra_kv ? params.extra_kv : params.kv);
-                    if (!is_extra_kv && params.topk == 128 && ub_buf.window_is_contiguous) {
+                    if ((REUSE_DECODE_ROWS || is_extra_kv) && kv_block_idx_in_group == 0) {
+                        const bool valid = is_extra_kv ? ub_buf.window_flags_or_max_key < params.extra_rows :
+                            params.topk == 128 && ub_buf.window_flags_or_max_key != 0;
+                        const uint32_t bit = 1u << ((cur_index_buf_for_run_process_index + NUM_INDEX_BUFS - 1u) % NUM_INDEX_BUFS);
+                        visible_groups = valid ? visible_groups | bit : visible_groups & ~bit;
+                    }
+                    // Adjacent decode rows reuse most of the 128-token local window.
+                    if (!is_extra_kv && params.topk == 128 &&
+                        (REUSE_DECODE_ROWS ? (ub_buf.window_flags_or_max_key & 1u) : ub_buf.window_flags_or_max_key)) {
                         asc_copy_gm2ub_align(dst, kv_base + cur_ub_global_kv_ptr_offset[0], B_TOPK_PER_V,
-                            F::BYTES_PER_TOKEN, 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                            F::BYTES_PER_TOKEN, 0, 0, false, asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
                             F::BYTES_PER_TOKEN, UB_TOKEN_BYTES);
+                    } else if (is_extra_kv && ub_buf.window_flags_or_max_key < params.extra_rows) {
+                        #pragma unroll 16
+                        for (uint32_t i = 0; i < B_TOPK_PER_V / 2; ++i) {
+                            const uint64_t offset = cur_ub_global_kv_ptr_offset[i];
+                            asc_copy_gm2ub_align(dst, kv_base + offset, 2, F::BYTES_PER_TOKEN, 0, 0, false,
+                                asc_load_l2_cache_mode::NOTALLOC_KEEP, cur_ub_src_stride_in_gather2_ptr[i], UB_TOKEN_BYTES);
+                            dst += 2 * UB_TOKEN_BYTES;
+                        }
                     } else {
                         const uint64_t invalid_offset = uint64_t(is_extra_kv ? params.extra_rows : params.rows) * F::BYTES_PER_TOKEN;
                         #pragma unroll
@@ -1513,7 +1641,9 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                             const uint64_t offset = cur_ub_global_kv_ptr_offset[i];
                             if (offset != invalid_offset) {
                                 asc_copy_gm2ub_align(dst, kv_base + offset, 2,
-                                    F::BYTES_PER_TOKEN, 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP,
+                                    F::BYTES_PER_TOKEN, 0, 0, false,
+                                    is_extra_kv ? asc_load_l2_cache_mode::NOTALLOC_KEEP
+                                                : asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,
                                     cur_ub_src_stride_in_gather2_ptr[i], UB_TOKEN_BYTES);
                             }
                             dst += 2 * UB_TOKEN_BYTES;
@@ -1592,9 +1722,17 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
             asc_ub_dcci_single(ub_buf.row_max_max_delta);
             uint32_t ub_indices_arr_offset = (partial_kv_block_idx % (INDEX_BLOCK_SIZE / B_TOPK)) * (B_TOPK / 2);
             if (kv_block_idx == 0) {
-                softmax_vf<true>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
+                if (IS_DECODE && REUSE_DECODE_ROWS && (visible_groups & (1u << cur_index_buf_idx_for_softmax)))
+                    softmax_vf<true, true>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
+                else
+                    softmax_vf<true, false>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
             } else {
-                softmax_vf<false>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
+                if (IS_DECODE && (REUSE_DECODE_ROWS || is_extra_kv) &&
+                    (visible_groups & (1u << cur_index_buf_idx_for_softmax))) {
+                    softmax_vf<false, true>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
+                } else {
+                    softmax_vf<false, false>(ub_buf, params.sm_scale, args.job_idx, kv_block_idx, cur_index_buf_idx_for_softmax, ub_indices_arr_offset, s_kv, subblock_idx);
+                }
             }
             rls_buf(PIPE_V, VectorCoreBufIDs::SOFTMAX_ROWS + (args.job_idx&1), false);
             set_flag(PIPE_V, PIPE_MTE3, event_t(VectorCoreFlags::S_FULL));
@@ -1840,31 +1978,61 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
 
         static constexpr uint32_t SYSTOLIC_ARR_DEPTH = 8;
         SystolicArrayItem systolic_arr_items[SYSTOLIC_ARR_DEPTH];
+        // Decode keeps the key counts fixed. Only the block and query
+        // position move through the eight vector stages.
+        struct DecodePosition {
+            uint32_t block;
+            uint32_t job;
+        };
+        uint64_t positions[SYSTOLIC_ARR_DEPTH]{};
         uint32_t systolic_array_head = 0u;
         auto systolic_arr_init = [&]() __aicore__ {
             #pragma unroll
-            for (uint32_t i = 0; i < SYSTOLIC_ARR_DEPTH; ++i)
-                systolic_arr_items[i].kv_block_idx = INVALID_ITEM_KV_BLOCK_IDX;
+            for (uint32_t i = 0; i < SYSTOLIC_ARR_DEPTH; ++i) {
+                if constexpr (IS_DECODE)
+                    positions[i] = INVALID_ITEM_KV_BLOCK_IDX;
+                else
+                    systolic_arr_items[i].kv_block_idx = INVALID_ITEM_KV_BLOCK_IDX;
+            }
         };
 
         auto systolic_arr_shift_and_push = [&](const SystolicArrayItem &new_item) __aicore__ {
-            systolic_arr_items[systolic_array_head] = new_item;
-            advance_ring<SYSTOLIC_ARR_DEPTH>(systolic_array_head);
+            if constexpr (IS_DECODE) {
+                #pragma unroll
+                for (uint32_t i = 0; i + 1 < SYSTOLIC_ARR_DEPTH; ++i)
+                    positions[i] = positions[i + 1];
+                positions[SYSTOLIC_ARR_DEPTH - 1] = (uint64_t(new_item.args.job_idx) << 32) | new_item.kv_block_idx;
+            } else {
+                systolic_arr_items[systolic_array_head] = new_item;
+                advance_ring<SYSTOLIC_ARR_DEPTH>(systolic_array_head);
+            }
         };
 
+        const auto shape = IS_DECODE ? get_first_job() : OuterLoopArgs{};
         auto systolic_arr_activate = [&]() __aicore__ {
-            #define GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset) (systolic_arr_items[((offset)+systolic_array_head)%SYSTOLIC_ARR_DEPTH])
-            #define ACTIVATE(offset, func) \
-                if (GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).kv_block_idx != INVALID_ITEM_KV_BLOCK_IDX) {\
-                    /*asc_sync_pipe(PIPE_ALL); if (get_block_idx() == 0 && subblock_idx == 0) printf("%d %s (%d, %d)\n", offset, #func, GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).args.batch_or_s_q_idx, GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).kv_block_idx);*/ \
-                    func(GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).args, GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(offset).kv_block_idx); \
+            auto at = [&](uint32_t offset) __aicore__ -> SystolicArrayItem {
+                if constexpr (IS_DECODE) {
+                    const DecodePosition pos{uint32_t(positions[offset]), uint32_t(positions[offset] >> 32)};
+                    auto args = shape;
+                    args.job_idx = pos.job;
+                    args.batch_or_s_q_idx = first_query + pos.job;
+                    return {pos.block, args};
+                } else {
+                    const auto& item = systolic_arr_items[(offset + systolic_array_head) % SYSTOLIC_ARR_DEPTH];
+                    if (item.kv_block_idx != INVALID_ITEM_KV_BLOCK_IDX)
+                        return item;
+                    return {INVALID_ITEM_KV_BLOCK_IDX, {}};
                 }
-
-            if constexpr (!IS_DECODE) {
-                ACTIVATE(7, run_issue_index_fetch);
+            };
+            #define ACTIVATE(offset, func) { \
+                const auto item = at(offset); \
+                if (item.kv_block_idx != INVALID_ITEM_KV_BLOCK_IDX) \
+                    func(item.args, item.kv_block_idx); \
             }
+
+            ACTIVATE(7, run_issue_index_fetch);
             ACTIVATE(5, run_kv_nd2nz_and_push_to_cube);
-            if constexpr (!IS_DECODE) { ACTIVATE(7, run_process_index); }
+            ACTIVATE(7, run_process_index);
             ACTIVATE(3, run_softmax);
 
             if constexpr (NUM_PARTIAL_COPY_OUT_STAGES >= 2) {
@@ -1877,16 +2045,14 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
             ACTIVATE(3, run_get_final_denorm);
             ACTIVATE(4, run_q_rope);
 
-            if constexpr (IS_DECODE) {
-                ACTIVATE(7, run_issue_index_fetch);
-            }
             ACTIVATE(7, prefetch_trig);
-            if constexpr (IS_DECODE) { ACTIVATE(7, run_process_index); }
 
             // If we've just launched `run_process_index`, then we launch `issue_kv_gather` after `set_is_rescale_triggered_flag` because
             //  1) `run_process_index` is using VF, issuing `set_is_rescale_triggered_flag` now won't cause VF to be idle
             //  2) `run_issue_kv_gather` must wait for `run_process_index`. If we launch `set_is_rescale_triggered_flag` after `issue_kv_gather`, the scalar core must wait for `process_index` to complete which cause cube core to be idle
-            bool issue_kv_gather_later = GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(7).kv_block_idx != INVALID_ITEM_KV_BLOCK_IDX && GET_SYSTOLIC_ARR_ITEM_WITH_OFFSET(7).kv_block_idx % (INDEX_BLOCK_SIZE / B_TOPK) == 0;
+            const uint32_t current_block = at(7).kv_block_idx;
+            const bool issue_kv_gather_later =
+                current_block != INVALID_ITEM_KV_BLOCK_IDX && current_block % (INDEX_BLOCK_SIZE / B_TOPK) == 0;
             if (issue_kv_gather_later) {
                 ACTIVATE(3, run_set_is_rescale_triggered_flag);
             }
@@ -2281,22 +2447,29 @@ __aicore__ inline uint32_t pitch(__gm__ int64_t* args, int id) {
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     using namespace flashmla;
     Params p{};
-    // The common In prefix is identical for both extern declarations. Decode receives
-    // paged packed KV (rank 4); prefill receives a single BF16 row table (rank 2).
+    // Decode consumes paged packed KV. Prefill consumes a BF16 row table and query positions.
     const auto* kv = reinterpret_cast<__gm__ Tensor*>(args[2]);
-    const bool packed = kv->ndims == 4;
-    const int payload_arg = packed ? 8 : 6;
-    const int scales_arg = packed ? 9 : 7;
-    const int scratch_arg = packed ? 10 : 8;
+#if defined(MLA_PREFILL)
+    constexpr bool packed = false;
+    p.cos = base<float>(args, 4);
+    p.sin = base<float>(args, 5);
+    p.positions = base<int32_t>(args, 6);
+    constexpr int payload_arg = 7;
+#else
+    constexpr bool packed = true;
+    p.angles = base<float>(args, 4);
+    p.positions = base<int32_t>(args, 5);
+    constexpr int payload_arg = 8;
+#endif
+    const int scales_arg = payload_arg + 1;
+    const int scratch_arg = payload_arg + 2;
     p.scratch = base<uint8_t>(args, scratch_arg);
-    p.b = args[packed ? 11 : 9];
+    p.b = args[payload_arg + 3];
     uint32_t worker = get_block_idx(args), workers = get_block_num(args);
     p.q = base<bf16>(args, 0);
     p.attn_sink = base<float>(args, 1);
     p.kv = packed ? reinterpret_cast<__gm__ bf16*>(base<uint8_t>(args, 2)) : base<bf16>(args, 2);
     p.indices = base<int>(args, 3);
-    p.cos = base<float>(args, 4);
-    p.sin = base<float>(args, 5);
     p.payload = base<uint8_t>(args, payload_arg);
     p.scales = base<uint8_t>(args, scales_arg);
     p.rows = packed ? kv->shapes[0] * kv->shapes[1] : kv->shapes[0];
@@ -2334,9 +2507,15 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
     pipe_barrier(PIPE_ALL);
 #if defined(__DAV_VEC__)
-    if (packed) output::transpose_scales<16>(p, worker, workers, get_sub_block_id(args));
-    else output::transpose_scales<32>(p, worker, workers, get_sub_block_id(args));
-    output::pad(p, worker, workers, get_sub_block_id(args));
+    // The decode path needs at most one scale tile per AIV. Use the
+    // original transpose for a different launch size, pitch or row count.
+    const bool striped = packed && workers == 32 && p.b > 0 && p.b <= 256 &&
+                         p.scale_pitch == (p.b + 15) / 16 * 16;
+    const unsigned lane = get_sub_block_id(args);
+    if (striped) output::decode_scales(p, worker, lane);
+    else if (packed) output::transpose_scales<16>(p, worker, workers, lane);
+    else output::transpose_scales<32>(p, worker, workers, lane);
+    output::pad(p, worker, workers, lane, striped);
     pipe_barrier(PIPE_ALL);
 #endif
     set_ctrl(saved_ctrl);

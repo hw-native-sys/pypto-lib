@@ -37,7 +37,6 @@ HCA_GROUP_STATE_BLOCKS_DYN = pl.dynamic("DSPARK_PREPARE_HCA_GROUP_STATE_BLOCKS_D
 CSA_GROUP_STATE_BLOCKS_DYN = pl.dynamic("DSPARK_PREPARE_CSA_GROUP_STATE_BLOCKS_DYN")
 ROPE_ROWS_DYN = pl.dynamic("DSPARK_PREPARE_ROPE_ROWS_DYN")
 DRAFTER_B_DYN = pl.dynamic("DSPARK_PREPARE_DRAFTER_B_DYN")
-DRAFTER_HEAD_B_DYN = pl.dynamic("DSPARK_PREPARE_DRAFTER_HEAD_B_DYN")
 COMMIT_B_DYN = pl.dynamic("DSPARK_STATE_COMMIT_B_DYN")
 
 # model config
@@ -653,25 +652,6 @@ def commit_drafts_to_device_state(
                             pl.write(state_tokens, [slot, STATE_FIRST_DRAFT + offset], token)
                         pl.write(state_meta, [slot, STATE_DRAFT_COUNT], pl.cast(DSPARK_QUERY_WIDTH, pl.INT32))
     return state_tokens, state_meta
-
-
-@pl.jit.inline(auto_scope=False)
-def fence_drafter_head_hidden(
-    head_hidden: pl.InOut[pl.Tensor[[DRAFTER_HEAD_B_DYN, DSPARK_QUERY_WIDTH, D], pl.BF16]],
-    drafter_ready: pl.Scalar[pl.TASK_ID],
-):
-    """Order the Markov sampler behind the drafter's last head-hidden write."""
-    head_hidden.bind_dynamic(0, DRAFTER_HEAD_B_DYN)
-    batch = pl.tensor.dim(head_hidden, 0)
-    active_tokens = batch * DSPARK_QUERY_WIDTH
-    head_hidden_flat = pl.reshape(head_hidden, [active_tokens, D])
-    with pl.spmd(
-        active_tokens,
-        name_hint="dspark_drafter_markov_bridge",
-        deps=[drafter_ready],
-    ):
-        token = pl.tile.get_block_idx()
-        head_hidden_flat[token : token + 1, :] = head_hidden_flat[token : token + 1, :]
 
 
 # ---------------------------------------------------------------------------

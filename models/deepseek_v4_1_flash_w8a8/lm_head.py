@@ -32,32 +32,29 @@ its inputs or launching another host dispatch with the same resident buffers.
 The A3 head uses TP4 within each of four DP groups.
 """
 
-import sys
 from pathlib import Path
+import sys
 
-
-
+from pypto.ir import DistributedConfig
 import pypto.language as pl
 import pypto.language.distributed as pld
-from pypto.ir import DistributedConfig
 
-from config import FLASH as M, TP_SIZE as CONFIG_TP_SIZE, DP_SIZE as CONFIG_DP_SIZE
-from hc import hc_head, hc_head_at_rows, golden_hc_collapse
-from rmsnorm import rms_norm_tiled, golden_rms_norm_tiled
+from config import EP_SIZE, SUPPORTED_TP_SIZES, FLASH as M, TP_SIZE as CONFIG_TP_SIZE
+import config as C
+from hc import golden_hc_collapse, hc_head, hc_head_at_rows
+from rmsnorm import golden_rms_norm_tiled, rms_norm_tiled
 
 
 # model config
 D = M.hidden_size
 VOCAB = M.vocab_size
-
-
 T_DYN = pl.dynamic("LM_HEAD_T_DYN")
 HC_MULT = M.hc_mult
 
 # Parallelism. Static in the frontend, so both worlds are parsed off argv here.
 # Imported kernels inherit TP from the composing program.
-_TP_CHOICES = (4,)
-_DP_CHOICES = (4,)
+_TP_CHOICES = SUPPORTED_TP_SIZES
+_DP_CHOICES = tuple(EP_SIZE // tp for tp in SUPPORTED_TP_SIZES)
 _TP_DEFAULT = CONFIG_TP_SIZE
 
 
@@ -72,14 +69,18 @@ def _parse_int_argv(name, default=None):
     return default
 
 
-TP_SIZE: int = _parse_int_argv("--tp") or _TP_DEFAULT
+TP_SIZE: int = _parse_int_argv("--tp", _TP_DEFAULT)
+if TP_SIZE not in _TP_CHOICES:
+    raise ValueError(f"Unsupported TP size {TP_SIZE}")
 # DP groups built by the l3_lm_head fixture; the kernel carries no DP extent.
-DP_SIZE: int = _parse_int_argv("--dp") or CONFIG_DP_SIZE
+DP_SIZE: int = _parse_int_argv("--dp", EP_SIZE // TP_SIZE)
+if DP_SIZE != EP_SIZE // TP_SIZE:
+    raise ValueError(f"DP_SIZE must equal EP_SIZE // TP_SIZE ({EP_SIZE // TP_SIZE}), got {DP_SIZE}")
 WORLD_SIZE = TP_SIZE * DP_SIZE
 VOCAB_PER_TP = VOCAB // TP_SIZE
 
 # Each TP group projects 4 owners x 16 output rows.
-MAX_LOGIT_ROWS = 16
+MAX_LOGIT_ROWS = C.LOGIT_ROWS_PER_RANK
 TEST_TOKENS = 16  # standalone fixture: hidden rows per card
 GROUP_LOGIT_ROWS = TP_SIZE * MAX_LOGIT_ROWS
 
@@ -101,7 +102,7 @@ GREEDY_VOCAB_CHUNK = 256
 GREEDY_NUM_VOCAB_CHUNKS = VOCAB // GREEDY_VOCAB_CHUNK
 GREEDY_CHUNK_PAD = 512
 GREEDY_TOPK = 16
-SAMPLED_IDS_PAD = 8
+SAMPLED_IDS_PAD = C.SAMPLED_IDS_PAD
 
 # Combine blocks: one per vocabulary tile, including the tail. Workers can process
 # multiple blocks when the available AIV count is below the logical block count.
@@ -144,6 +145,46 @@ def _project_vocab(owner_hiddens: pl.Tensor, lm_head_weight: pl.Tensor, logits_s
                     mm_acc_tail = pl.matmul_acc(mm_acc_tail, mm_hidden_tk, mm_weight_tk, b_trans=True)
                 logits_shards[:, mm_tail_o0 : mm_tail_o0 + VOCAB_TAIL] = mm_acc_tail
     return logits_shards
+
+
+@pl.jit.inline(auto_scope=False)
+def _project_local_vocab(local_hiddens: pl.Tensor, lm_head_weight: pl.Tensor, logits: pl.Tensor):
+    """Project the TP=1 path without sharing the grouped row specialization.
+
+    PyPTO specializes inline functions by the first static row extent it sees.
+    The distributed path uses ``GROUP_LOGIT_ROWS`` while the local fallback uses
+    ``MAX_LOGIT_ROWS``; keeping separate entry points prevents the parser from
+    conflating those two legal shapes.
+    """
+    matmul_workers = pl.max(1, pl.min(pl.min((VOCAB_PER_TP + FUSED_VOCAB_TILE - 1) // FUSED_VOCAB_TILE, FUSED_LM_HEAD_CORES), pl.system.available_cluster_count()))
+    for lm_core in pl.spmd(matmul_workers, name_hint="lm_head_local_matmul"):
+        for mm_ob in pl.range(lm_core, VOCAB_PER_TP // FUSED_VOCAB_TILE, matmul_workers):
+            mm_o0 = mm_ob * FUSED_VOCAB_TILE
+            mm_hidden0 = local_hiddens[:, 0:FUSED_K_TILE]
+            mm_weight0 = lm_head_weight[mm_o0 : mm_o0 + FUSED_VOCAB_TILE, 0:FUSED_K_TILE]
+            mm_acc = pl.matmul(mm_hidden0, mm_weight0, b_trans=True, out_dtype=pl.FP32)
+            for mm_kb in pl.pipeline(1, D // FUSED_K_TILE, stage=2):
+                mm_k0 = mm_kb * FUSED_K_TILE
+                mm_hidden_tile = local_hiddens[:, mm_k0 : mm_k0 + FUSED_K_TILE]
+                mm_weight_tile = lm_head_weight[mm_o0 : mm_o0 + FUSED_VOCAB_TILE, mm_k0 : mm_k0 + FUSED_K_TILE]
+                mm_acc = pl.matmul_acc(mm_acc, mm_hidden_tile, mm_weight_tile, b_trans=True)
+            logits[:, mm_o0 : mm_o0 + FUSED_VOCAB_TILE] = mm_acc
+
+        if VOCAB_TAIL != 0:
+            if lm_core == (VOCAB_PER_TP // FUSED_VOCAB_TILE) % matmul_workers:
+                mm_tail_o0 = VOCAB_PER_TP // FUSED_VOCAB_TILE * FUSED_VOCAB_TILE
+                mm_hidden_t0 = local_hiddens[:, 0:FUSED_K_TILE]
+                mm_weight_t0 = lm_head_weight[mm_tail_o0 : mm_tail_o0 + VOCAB_TAIL, 0:FUSED_K_TILE]
+                mm_acc_tail = pl.matmul(mm_hidden_t0, mm_weight_t0, b_trans=True, out_dtype=pl.FP32)
+                for mm_tail_kb in pl.pipeline(1, D // FUSED_K_TILE, stage=2):
+                    mm_tail_k0 = mm_tail_kb * FUSED_K_TILE
+                    mm_hidden_tk = local_hiddens[:, mm_tail_k0 : mm_tail_k0 + FUSED_K_TILE]
+                    mm_weight_tk = lm_head_weight[
+                        mm_tail_o0 : mm_tail_o0 + VOCAB_TAIL, mm_tail_k0 : mm_tail_k0 + FUSED_K_TILE
+                    ]
+                    mm_acc_tail = pl.matmul_acc(mm_acc_tail, mm_hidden_tk, mm_weight_tk, b_trans=True)
+                logits[:, mm_tail_o0 : mm_tail_o0 + VOCAB_TAIL] = mm_acc_tail
+    return logits
 
 
 @pl.jit.inline(auto_scope=False)
@@ -373,7 +414,16 @@ def greedy_sample(
                 dtype=pl.FP32,
                 value=-3.402823e38,
             )
-            for chunk in pl.range(GREEDY_NUM_VOCAB_CHUNKS):
+            # Each vector reduction produces eight neighboring chunk maxima.
+            for panel in pl.range(GREEDY_NUM_VOCAB_CHUNKS // 8):
+                start = panel * 8 * GREEDY_VOCAB_CHUNK
+                panel_scores = pl.tile.load(logits, [row, start], [1, 8 * GREEDY_VOCAB_CHUNK])
+                matrix = pl.reshape(panel_scores, [8, GREEDY_VOCAB_CHUNK])
+                scratch = pl.create_tile([8, GREEDY_VOCAB_CHUNK], dtype=pl.FP32)
+                maxima = pl.reshape(pl.row_max(matrix, tmp_tile=scratch), [1, 8])
+                for lane in pl.range(8):
+                    pl.write(chunk_maxima, [0, panel * 8 + lane], pl.tile.read(maxima, [0, lane]))
+            for chunk in pl.range(GREEDY_NUM_VOCAB_CHUNKS // 8 * 8, GREEDY_NUM_VOCAB_CHUNKS):
                 chunk_start = chunk * GREEDY_VOCAB_CHUNK
                 scores = logits[
                     row : row + 1,
@@ -596,6 +646,36 @@ def _prepare_output_rows(
 
 
 @pl.jit.inline(auto_scope=False)
+def local_final_output(
+    x_hc: pl.Tensor, pre_mix: pl.Tensor, final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
+    logit_rows: pl.Tensor, logits: pl.Tensor, sampled_ids: pl.Tensor,
+):
+    # The only vocabulary shard is local. Project directly into the caller's logits.
+    normalized = pl.create_tensor([MAX_LOGIT_ROWS, D], dtype=pl.BF16)
+    _prepare_output_rows(x_hc, pre_mix, final_norm_weight, logit_rows, normalized)
+    _project_local_vocab(normalized, lm_head_weight, logits)
+    greedy_sample(logits, sampled_ids)
+    return logits, sampled_ids
+
+
+@pl.jit.inline(auto_scope=False)
+def _clear_output(logits: pl.Tensor, sampled_ids: pl.Tensor):
+    # Disabled rows have zero logits and greedy ID 0, including after a live dispatch.
+    tiles = MAX_LOGIT_ROWS * VOCAB // LOGITS_COMM_TILE
+    flat = pl.reshape(logits, [tiles, LOGITS_COMM_TILE])
+    workers = pl.min(tiles, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="prefill_empty_logits"):
+        worker = pl.tile.get_block_idx()
+        zeros = pl.tile.full([1, LOGITS_COMM_TILE], dtype=pl.FP32, value=0.0)
+        for tile in pl.range(worker, tiles, workers):
+            pl.store(zeros, [tile, 0], flat)
+        if worker == 0:
+            pl.store(pl.tile.full([MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0),
+                     [0, 0], sampled_ids)
+    return logits, sampled_ids
+
+
+@pl.jit.inline(auto_scope=False)
 def prefill_final_output(
     x_hc: pl.Tensor, pre_mix: pl.Tensor, final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
     logit_rows: pl.Tensor, logits: pl.Tensor, sampled_ids: pl.Tensor,
@@ -609,11 +689,7 @@ def prefill_final_output(
         group_bits = group_bits // 2
     if group_bits % 2 != 0:
         if TP_SIZE == 1:
-            # The only vocabulary shard is local. Project directly into the caller's logits.
-            normalized = pl.create_tensor([MAX_LOGIT_ROWS, D], dtype=pl.BF16)
-            _prepare_output_rows(x_hc, pre_mix, final_norm_weight, logit_rows, normalized)
-            _project_vocab(normalized, lm_head_weight, logits)
-            greedy_sample(logits, sampled_ids)
+            local_final_output(x_hc, pre_mix, final_norm_weight, lm_head_weight, logit_rows, logits, sampled_ids)
         elif pl.tensor.dim(x_hc, 0) > MAX_LOGIT_ROWS:
             normalized = pl.create_tensor([MAX_LOGIT_ROWS, D], dtype=pl.BF16)
             _prepare_output_rows(x_hc, pre_mix, final_norm_weight, logit_rows, normalized)
@@ -634,18 +710,7 @@ def prefill_final_output(
                 hidden_window, hidden_done, logits_window, logits_done, group_base, tp_rank, 1, 1,
             )
     else:
-        # Disabled rows have zero logits and greedy ID 0, including after a live dispatch.
-        tiles = MAX_LOGIT_ROWS * VOCAB // LOGITS_COMM_TILE
-        flat = pl.reshape(logits, [tiles, LOGITS_COMM_TILE])
-        workers = pl.min(tiles, pl.system.available_aiv_count())
-        with pl.spmd(workers, name_hint="prefill_empty_logits"):
-            worker = pl.tile.get_block_idx()
-            zeros = pl.tile.full([1, LOGITS_COMM_TILE], dtype=pl.FP32, value=0.0)
-            for tile in pl.range(worker, tiles, workers):
-                pl.store(zeros, [tile, 0], flat)
-            if worker == 0:
-                pl.store(pl.tile.full([MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0),
-                         [0, 0], sampled_ids)
+        _clear_output(logits, sampled_ids)
     return logits, sampled_ids
 
 

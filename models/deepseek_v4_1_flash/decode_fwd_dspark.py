@@ -20,8 +20,6 @@ if __name__ == "__main__":
     # Fresh smoke runs select bounded weights and packed panels for both child kernels.
     if not any(arg.partition("=")[0] == "--runtime-dir" for arg in sys.argv[1:]):
         sys.argv[1:1] = ["--weight-bank-size", "1", "--draft-weight-bank-size", "1", "--packed-routed-weights"]
-    if not any(arg == "--experts-per-rank" or arg.startswith("--experts-per-rank=") for arg in sys.argv[1:]):
-        sys.argv[1:1] = ["--experts-per-rank", "16"]
 
 from config import (
     BLOCK_SIZE,
@@ -48,11 +46,13 @@ from engram import (
     add_engram_arguments, dspark_engram_hash, engram_projection_codegen, validate_engram_group,
 )
 from hc import hc_head_norm, hc_head_norm_store
-from lm_head import VOCAB, lm_head
-from sample import dspark_rejection_sample
+from lm_head import DECODE_HEAD_ALIGNMENT, VOCAB, lm_head
 import lm_head as head
 from dspark_drafter import DRAFT_WEIGHT_BANK_SIZE, dspark_kv, dspark_query
-from markov import markov_propose
+from sample import COMPACT_POOL_ROWS as POOL_ROWS, COMPACT_TOPK as COMPACT_K
+from sample import dspark_rejection_sample, pad_logits
+from markov import markov_propose, pad_proposal_hidden
+
 from qkv_proj_rope import (
     KV_BALANCED_M_TILE, NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, PROJ_M_TILE, zero_qkv_proj_weights,
 )
@@ -163,12 +163,296 @@ MARKOV_DSPARK_QUERY_WIDTH = markov.DSPARK_QUERY_WIDTH
 TARGET_FWD_GROUP_LOGIT_ROWS = LM_HEAD_TP_SIZE * PADDED_ROWS
 MARKOV_GROUP_LOGIT_ROWS = markov.GROUP_LOGIT_ROWS
 MARKOV_MAX_LOGIT_ROWS = markov.LOGIT_ROWS
+MARKOV_COMPACT_ROWS = DECODE_BATCH * MARKOV_DSPARK_QUERY_WIDTH
+MARKOV_COPY_TILE = (MARKOV_COMPACT_ROWS + 7) // 8 * 8
 
 
 TARGET_MOE_WORKSPACE_BYTES = target_fwd.MOE_WORKSPACE_BYTES
 DRAFT_MOE_WORKSPACE_BYTES = draft.MOE_WORKSPACE_BYTES
 
 
+@pl.jit.inline(auto_scope=False)
+def _decode_fwd_dspark_body(
+    slot_ids: pl.Tensor, generations: pl.Tensor, wqkv: pl.Tensor, wqkv_indexed: pl.Tensor, draft_wqkv: pl.Tensor,
+    target_embedding_weight: pl.Tensor, target_window_table: pl.Tensor, target_c2a_table: pl.Tensor, target_c1a_table: pl.Tensor,
+    engram_token_map: pl.Tensor, engram_multipliers: pl.Tensor, engram_primes: pl.Tensor, engram_offsets: pl.Tensor,
+    engram_scales: pld.DistributedTensor, engram_payload: pld.DistributedTensor, engram_wkv: pl.Tensor, engram_wkv_scale: pl.Tensor, engram_weight: pl.Tensor,
+    hc_attn_fn: pl.Tensor, hc_attn_scale: pl.Tensor, hc_attn_base: pl.Tensor, attn_norm_weight: pl.Tensor, kv_norm_weight: pl.Tensor, attn_sink: pl.Tensor,
+    wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor, qkv_rope_tables: pl.Tensor,
+    c2a_index_block_table: pl.Tensor, c1a_index_block_table: pl.Tensor, c2a_compressor_wkv: pl.Tensor, c2a_compressor_wgate: pl.Tensor,
+    c1a_compressor_wkv: pl.Tensor, state_block_table: pl.Tensor, compressor_norm_weight: pl.Tensor,
+    index_wk: pl.Tensor, index_norm_weight: pl.Tensor, index_weights_proj: pl.Tensor,
+    hc_ffn_fn: pl.Tensor, hc_ffn_scale: pl.Tensor, hc_ffn_base: pl.Tensor, ffn_norm_weight: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
+    routed_w1: pl.Tensor, routed_w1_scale: pl.Tensor, routed_w2: pl.Tensor, routed_w2_scale: pl.Tensor, routed_w3: pl.Tensor, routed_w3_scale: pl.Tensor,
+    shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor, shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor, shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
+    moe_num_tokens: pl.Tensor, attention_num_tokens: pl.Tensor, final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
+    sampling_temperatures: pl.Tensor, sampling_top_ps: pl.Tensor, sampling_seeds: pl.Tensor,
+    draft_table: pl.Tensor, draft_rope_table: pl.Tensor,
+    draft_main_proj_weight: pl.Tensor, draft_main_proj_scale: pl.Tensor, draft_main_norm_weight: pl.Tensor, draft_embedding_weight: pl.Tensor,
+    draft_hc_attn_fn: pl.Tensor, draft_hc_attn_scale: pl.Tensor, draft_hc_attn_base: pl.Tensor, draft_attn_norm_weight: pl.Tensor,
+    draft_wkv: pl.Tensor, draft_wkv_scale: pl.Tensor, draft_kv_norm_weight: pl.Tensor, draft_attn_sink: pl.Tensor,
+    draft_wo_a: pl.Tensor, draft_wo_a_scale: pl.Tensor, draft_wo_b: pl.Tensor, draft_wo_b_scale: pl.Tensor,
+    draft_hc_ffn_fn: pl.Tensor, draft_hc_ffn_scale: pl.Tensor, draft_hc_ffn_base: pl.Tensor, draft_ffn_norm_weight: pl.Tensor,
+    draft_gate_weight: pl.Tensor, draft_correction_bias: pl.Tensor,
+    draft_routed_w1: pl.Tensor, draft_routed_w1_scale: pl.Tensor, draft_routed_w2: pl.Tensor, draft_routed_w2_scale: pl.Tensor,
+    draft_routed_w3: pl.Tensor, draft_routed_w3_scale: pl.Tensor,
+    draft_shared_w1: pl.Tensor, draft_shared_w1_scale: pl.Tensor, draft_shared_w2: pl.Tensor, draft_shared_w2_scale: pl.Tensor,
+    draft_shared_w3: pl.Tensor, draft_shared_w3_scale: pl.Tensor,
+    markov_final_norm_weight: pl.Tensor, markov_lm_head_weight: pl.Tensor,
+    markov_markov_w1: pl.Tensor, markov_markov_w2: pl.Tensor, markov_confidence_weight: pl.Tensor,
+    target_fwd_moe_workspace: pld.DistributedTensor, draft_moe_workspace: pld.DistributedTensor,
+    markov_hidden_window: pld.DistributedTensor, markov_hidden_done: pld.DistributedTensor, markov_logits_window: pld.DistributedTensor, markov_logits_done: pld.DistributedTensor,
+    sampling_hidden_window: pld.DistributedTensor, sampling_hidden_done: pld.DistributedTensor, sampling_logits_window: pld.DistributedTensor, sampling_logits_done: pld.DistributedTensor,
+    state_tokens: pl.Tensor, state_meta: pl.Tensor,
+    mtp_token_ids_pool: pl.Tensor, mtp_confidence_pool: pl.Tensor, mtp_logprobs_index_pool: pl.Tensor, mtp_logprobs_pool: pl.Tensor,
+    window_cache_pool: pl.Tensor, compressed_cache_pool: pl.Tensor, index_cache_pool: pl.Tensor, index_cache_scale_pool: pl.Tensor,
+    state_cache_pool: pl.Tensor, draft_window_cache: pl.Tensor,
+    active_widths: pl.Tensor, x_hc: pl.Tensor, pre_mix: pl.Tensor, position_ids: pl.Tensor, request_ids: pl.Tensor,
+    window_slots: pl.Tensor, window_indices: pl.Tensor, c2a_slots: pl.Tensor, c1a_slots: pl.Tensor, query_starts: pl.Tensor,
+    target_hidden_padded: pl.Tensor, target_sampled_ids: pl.Tensor, accepted_ids: pl.Tensor, accepted_counts: pl.Tensor,
+    num_sampled: pl.Tensor, last_sampled: pl.Tensor, anchor_ids: pl.Tensor, first_query_positions: pl.Tensor,
+    context_slots: pl.Tensor, context_rope_cos: pl.Tensor, context_rope_sin: pl.Tensor, query_rope_cos: pl.Tensor, query_rope_sin: pl.Tensor,
+    draft_head_hidden: pl.Tensor, draft_ids: pl.Tensor, confidences: pl.Tensor, committed: pl.Tensor,
+    rank: pl.Scalar[pl.INT32],
+    eplb_l2p: pl.Tensor,
+    eplb_rc: pl.Tensor,
+    draft_eplb_l2p: pl.Tensor,
+    draft_eplb_rc: pl.Tensor,
+    forced_accept_counts: pl.Tensor,
+    use_eplb: pl.constexpr = False,
+    use_accept_control: pl.constexpr = False,
+) -> None:
+    # Compute the local request prefix and the common TP logit panel size.
+    submitted_rows = pl.max(0, pl.min(pl.read(attention_num_tokens, [rank]), TARGET_ROWS))
+    submitted_requests = (submitted_rows + ROWS - 1) // ROWS
+    live_rows = pl.max(1, submitted_rows)
+    group_rows = live_rows
+    if LM_HEAD_TP_SIZE > 1:
+        tp_base = rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE
+        for peer in pl.unroll(LM_HEAD_TP_SIZE):
+            group_rows = pl.max(group_rows, pl.read(attention_num_tokens, [tp_base + peer]))
+
+    # Propose the current draft block.
+    proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
+    draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.BF16)
+    draft_pre_mix = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT], dtype=pl.FP32)
+    markov_initial = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_offsets = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_slots = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_stopped = pl.create_tensor([DECODE_BATCH], dtype=pl.INT8)
+    proposal_owner = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    dspark_query(
+        slot_ids, generations, state_tokens, state_meta, draft_table, draft_rope_table,
+        anchor_ids, first_query_positions, proposal_row_indices,
+        markov_initial,
+        markov_offsets, markov_slots, markov_stopped, proposal_owner,
+        draft_embedding_weight, draft_hc_attn_fn, draft_hc_attn_scale, draft_hc_attn_base,
+        draft_attn_norm_weight,
+        draft_wqkv,
+        draft_kv_norm_weight, draft_attn_sink, draft_wo_a, draft_wo_a_scale,
+        draft_wo_b, draft_wo_b_scale, draft_window_cache, draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base,
+        draft_ffn_norm_weight, draft_gate_weight, draft_correction_bias, draft_routed_w1, draft_routed_w1_scale,
+        draft_routed_w2, draft_routed_w2_scale, draft_routed_w3, draft_routed_w3_scale, draft_shared_w1,
+        draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale,
+        draft_x_hc, draft_pre_mix, draft_moe_workspace, rank, submitted_requests,
+        draft_eplb_l2p, draft_eplb_rc, use_eplb=use_eplb,
+    )
+    markov_batch = pl.max(1, submitted_requests)
+    markov_rows = markov_batch * MARKOV_DSPARK_QUERY_WIDTH
+    markov_hidden = draft_x_hc[:markov_rows, :, :]
+    markov_pre_mix = draft_pre_mix[:markov_rows, :]
+    markov_flat_hidden = pl.reshape(
+        draft_head_hidden, [pl.tensor.dim(draft_head_hidden, 0) * MARKOV_DSPARK_QUERY_WIDTH, D],
+    )
+    markov_normalized = pl.create_tensor([markov_rows, D], dtype=pl.BF16)
+    hc_head_norm_store(
+        markov_hidden, markov_pre_mix, markov_final_norm_weight,
+        markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64,
+    )
+    group_requests = (pl.min(group_rows, TARGET_ROWS) + ROWS - 1) // ROWS
+    # Round only the live work. Both TP windows keep their original capacity.
+    markov_panel_rows = (
+        (group_requests * MARKOV_DSPARK_QUERY_WIDTH + DECODE_HEAD_ALIGNMENT - 1)
+        // DECODE_HEAD_ALIGNMENT * DECODE_HEAD_ALIGNMENT
+    )
+    markov_logits = pl.create_tensor([(DECODE_BATCH * MARKOV_DSPARK_QUERY_WIDTH + 15) // 16 * 16, MARKOV_VOCAB], dtype=pl.FP32)
+    compact_logits = markov_logits[:MARKOV_COMPACT_ROWS, :]
+    if markov_panel_rows < MARKOV_COMPACT_ROWS:
+        compact_logits = pad_logits(compact_logits, markov_panel_rows, MARKOV_COMPACT_ROWS, ordered=False)
+    lm_head(
+        markov_normalized, markov_lm_head_weight, proposal_row_indices, markov_logits[:markov_panel_rows, :],
+        markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
+        rank, MARKOV_MAX_LOGIT_ROWS,
+    )
+    live_proposal_rows = submitted_requests * MARKOV_DSPARK_QUERY_WIDTH
+    markov_overlap_end = pl.min(markov_panel_rows, MARKOV_COMPACT_ROWS)
+    if live_proposal_rows < markov_overlap_end:
+        compact_logits = pad_logits(compact_logits, live_proposal_rows, markov_overlap_end, ordered=True)
+
+    # The Markov recurrence runs over the compiled capacity. Public outputs
+    # may have a shorter request extent, so isolate its padded writes.
+    output_requests = pl.tensor.dim(draft_head_hidden, 0)
+    if output_requests < DECODE_BATCH:
+        compact_hidden = pl.create_tensor([MARKOV_COMPACT_ROWS, D], dtype=pl.BF16)
+        compact_hidden = pad_proposal_hidden(markov_flat_hidden, compact_hidden, live_proposal_rows, True)
+        compact_draft_ids = pl.create_tensor([DECODE_BATCH, MARKOV_DSPARK_QUERY_WIDTH], dtype=pl.INT32)
+        compact_confidences = pl.create_tensor([DECODE_BATCH, MARKOV_DSPARK_QUERY_WIDTH], dtype=pl.FP32)
+    else:
+        compact_hidden = markov_flat_hidden[:MARKOV_COMPACT_ROWS, :]
+        if submitted_requests < DECODE_BATCH:
+            compact_hidden = pad_proposal_hidden(compact_hidden, compact_hidden, live_proposal_rows, False)
+        compact_draft_ids = draft_ids[:DECODE_BATCH, :]
+        compact_confidences = confidences[:DECODE_BATCH, :]
+    markov_propose(
+        compact_logits, compact_hidden, markov_initial, first_query_positions,
+        markov_markov_w1, markov_markov_w2, markov_confidence_weight,
+        sampling_temperatures, sampling_top_ps, sampling_seeds, markov_offsets, markov_slots, markov_stopped,
+        compact_draft_ids, compact_confidences, mtp_token_ids_pool, mtp_confidence_pool,
+        mtp_logprobs_index_pool, mtp_logprobs_pool,
+    )
+    if output_requests < DECODE_BATCH:
+        output_rows = output_requests * MARKOV_DSPARK_QUERY_WIDTH
+        ids_flat = pl.reshape(compact_draft_ids, [1, MARKOV_COMPACT_ROWS])
+        confidence_flat = pl.reshape(compact_confidences, [1, MARKOV_COMPACT_ROWS])
+        public_ids = pl.reshape(draft_ids, [1, output_rows])
+        public_confidence = pl.reshape(confidences, [1, output_rows])
+        for worker in pl.spmd(1, name_hint="copy_compact_proposals"):
+            id_tile = pl.load(ids_flat, [0, 0], [1, MARKOV_COPY_TILE], [1, output_rows])
+            confidence_tile = pl.load(confidence_flat, [0, 0], [1, MARKOV_COPY_TILE], [1, output_rows])
+            pl.store(id_tile, [0, 0], public_ids)
+            pl.store(confidence_tile, [0, 0], public_confidence)
+    # Prepare target rows from the anchor and draft tokens.
+    local_x_hc = pl.create_tensor([PADDED_ROWS, HC_MULT, D], dtype=pl.BF16)
+    local_pre_mix = pl.create_tensor([PADDED_ROWS, HC_MULT], dtype=pl.FP32)
+    local_position_ids = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
+    local_request_ids = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
+    local_window_slots = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
+    local_window_indices = pl.create_tensor([PADDED_ROWS, WINDOW], dtype=pl.INT32)
+    local_c2a_slots = pl.create_tensor([PADDED_ROWS], dtype=pl.INT64)
+    local_c1a_slots = pl.create_tensor([PADDED_ROWS], dtype=pl.INT64)
+    local_query_starts = pl.create_tensor([DECODE_BATCH + 1], dtype=pl.INT32)
+    sample_row_indices = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
+    proposals = pl.create_tensor([TARGET_ROWS, TARGET_FWD_SAMPLED_IDS_PAD], dtype=pl.INT32)
+    local_sampling_positions = pl.create_tensor([TARGET_ROWS], dtype=pl.INT32)
+    target_embedding_weight.bind_dynamic(0, VOCAB_DYN)
+    target_window_table.bind_dynamic(1, WINDOW_TABLE_DYN)
+    target_c2a_table.bind_dynamic(1, FWD_C2A_TABLE_DYN)
+    target_c1a_table.bind_dynamic(1, FWD_C1A_TABLE_DYN)
+    decode_prepare(
+        slot_ids, generations, state_tokens, state_meta,
+        compact_draft_ids, proposal_owner, committed,
+        active_widths, target_embedding_weight,
+        target_window_table, target_c2a_table, target_c1a_table, local_x_hc,
+        local_pre_mix, local_position_ids, local_request_ids, local_window_slots,
+        local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices,
+        proposals, local_sampling_positions, submitted_requests,
+    )
+
+    engram_ids = dspark_engram_hash(
+        state_tokens, state_meta, slot_ids, active_widths,
+        engram_token_map, engram_multipliers, engram_primes, engram_offsets,
+        ROWS, TARGET_ROWS, PADDED_ROWS, STATE_OPS_STATE_TOKEN_WIDTH, STATE_ENGRAM_HISTORY_START,
+    )
+
+    # Verify the draft block with the target model.
+    local_target_hidden_padded = pl.create_tensor([PADDED_ROWS, TARGET_FWD_DSPARK_MAIN_IN], dtype=pl.BF16)
+    qkv_rope_tables.bind_dynamic(1, TARGET_FWD_ROPE_ROWS_DYN)
+    window_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_ORI_BLOCKS_DYN)
+    compressed_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_CMP_BLOCKS_DYN)
+    index_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_INDEX_BLOCKS_DYN)
+    index_cache_scale_pool.bind_dynamic(0, TARGET_FWD_FWD_INDEX_BLOCKS_DYN)
+    c2a_index_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
+    c2a_index_block_table.bind_dynamic(1, TARGET_FWD_FWD_C2A_TABLE_DYN)
+    c1a_index_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
+    c1a_index_block_table.bind_dynamic(1, TARGET_FWD_FWD_C1A_TABLE_DYN)
+    state_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
+    state_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_STATE_BLOCKS_DYN)
+    draft_table.bind_dynamic(2, STATE_OPS_TABLE_DYN)
+    draft_rope_table.bind_dynamic(0, STATE_OPS_ROPE_ROWS_DYN)
+    decode_fwd(
+        engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
+        wqkv, wqkv_indexed,
+        local_x_hc, local_pre_mix, local_target_hidden_padded, hc_attn_fn,
+        hc_attn_scale, hc_attn_base, attn_norm_weight,
+        kv_norm_weight,
+        attn_sink, wo_a, wo_a_scale, wo_b,
+        qkv_rope_tables, local_window_slots, local_window_indices,
+        window_cache_pool, compressed_cache_pool, local_request_ids, local_position_ids,
+        index_cache_pool, index_cache_scale_pool, c2a_index_block_table, c1a_index_block_table,
+        c2a_compressor_wkv, c2a_compressor_wgate, c1a_compressor_wkv, local_query_starts,
+        state_block_table, state_cache_pool, compressor_norm_weight, local_c2a_slots,
+        local_c1a_slots, index_wk, index_norm_weight,
+        index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
+        ffn_norm_weight, gate_weight, correction_bias, routed_w1,
+        routed_w2, routed_w3, shared_w1, shared_w2,
+        shared_w3, target_fwd_moe_workspace, moe_num_tokens, attention_num_tokens, rank,
+        wo_b_scale,
+        routed_w1_scale, routed_w2_scale, routed_w3_scale,
+        shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        eplb_l2p, eplb_rc, use_eplb=use_eplb,
+    )
+    # Only the live MoE rows were captured by the target layers.
+    captured_rows = pl.cast(pl.max(0, pl.min(pl.read(moe_num_tokens, [rank]), PADDED_ROWS)), pl.INT32)
+    decode_publish(
+        local_x_hc, local_pre_mix, local_target_hidden_padded, captured_rows,
+        local_position_ids, local_request_ids, local_window_slots, local_window_indices,
+        local_c2a_slots, local_c1a_slots, local_query_starts,
+        x_hc, pre_mix, target_hidden_padded,
+        position_ids, request_ids, window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
+    )
+    head_rows = (
+        (pl.min(group_rows, TARGET_ROWS) + DECODE_HEAD_ALIGNMENT - 1)
+        // DECODE_HEAD_ALIGNMENT * DECODE_HEAD_ALIGNMENT
+    )
+    sample_hidden = local_x_hc[:head_rows, :, :]
+    sample_pre_mix = local_pre_mix[:head_rows, :]
+    sample_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
+    hc_head_norm(sample_hidden, sample_pre_mix, final_norm_weight, sample_normalized, worker_limit=64)
+    sample_logits_buf = pl.create_tensor([PADDED_ROWS, VOCAB], dtype=pl.FP32)
+    sample_logits = sample_logits_buf[:TARGET_ROWS, :]
+    if head_rows < TARGET_ROWS:
+        sample_logits = pad_logits(sample_logits, head_rows, TARGET_ROWS, ordered=False)
+    lm_head(
+        sample_normalized, lm_head_weight, sample_row_indices, sample_logits_buf[:head_rows, :],
+        sampling_hidden_window, sampling_hidden_done, sampling_logits_window, sampling_logits_done,
+        rank, PADDED_ROWS,
+    )
+    sample_overlap_end = pl.min(head_rows, TARGET_ROWS)
+    if submitted_rows < sample_overlap_end:
+        sample_logits = pad_logits(sample_logits, submitted_rows, sample_overlap_end, ordered=True)
+    dspark_rejection_sample(
+        sample_logits, proposals, active_widths, sampling_temperatures, sampling_top_ps,
+        sampling_seeds, local_sampling_positions, mtp_token_ids_pool,
+        mtp_logprobs_index_pool, mtp_logprobs_pool, target_sampled_ids,
+    )
+    target_hidden = decode_accept(
+        slot_ids, generations, active_widths, target_sampled_ids,
+        state_tokens, state_meta, accepted_ids, accepted_counts,
+        num_sampled, last_sampled, anchor_ids, first_query_positions,
+        local_target_hidden_padded, draft_table, draft_rope_table,
+        context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
+        forced_accept_counts, use_accept_control=use_accept_control,
+    )
+
+    # Write draft KV for the accepted context.
+    dspark_kv(
+        target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
+        attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin,
+        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
+        DRAFT_WEIGHT_BANK_SIZE, DRAFT_PROJ_M_TILE, DRAFT_PROJ_MAD_N, DRAFT_PROJ_N_PAD, DRAFT_PROJ_SCALE_K,
+        DRAFT_PROJ_SINGLE_M, DRAFT_CONTEXT_KV_M_TILE, DRAFT_CONTEXT_KV_N_TILE, draft.CONTEXT_DECODE_PUBLISH_ROW_TILE,
+        proj_dynamic=False, prefill_context=False,
+    )
+    if LM_HEAD_TP_SIZE > 1:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):
+            anchor = pl.read(accepted_counts, [0])
+            zero = pl.cast(0, pl.INT32)
+            for peer in pl.range(LM_HEAD_TP_SIZE):
+                pl.write(sampling_hidden_done, [peer, 0], zero)
+                pl.write(sampling_logits_done, [peer, 0], zero)
+                pl.write(markov_hidden_done, [peer, 0], zero)
+                pl.write(markov_logits_done, [peer, 0], zero)
+            pl.write(accepted_counts, [0], anchor)
 
 
 @pl.jit(auto_scope=False)
@@ -234,10 +518,9 @@ def l2_decode_fwd_dspark(
     attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     final_norm_weight: pl.Tensor[[D], pl.BF16],
     lm_head_weight: pl.Tensor[[D, TARGET_FWD_VOCAB_PER_TP], pl.BF16, pl.NZ],
-    sampling_temperatures: pl.Tensor[[TARGET_ROWS], pl.FP32],
-    sampling_top_ks: pl.Tensor[[TARGET_ROWS], pl.INT32],
-    sampling_top_ps: pl.Tensor[[TARGET_ROWS], pl.FP32],
-    sampling_seeds: pl.Tensor[[TARGET_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[DECODE_BATCH], pl.FP32],
+    sampling_top_ps: pl.Tensor[[DECODE_BATCH], pl.FP32],
+    sampling_seeds: pl.Tensor[[DECODE_BATCH], pl.INT64],
     draft_table: pl.Tensor[[DSPARK_DRAFT_LAYERS, DECODE_BATCH, STATE_OPS_TABLE_DYN], pl.INT32],
     draft_rope_table: pl.Tensor[[STATE_OPS_ROPE_ROWS_DYN, 2 * STATE_OPS_ROPE_HALF], pl.FP32],
     draft_main_proj_weight: pl.Tensor[[D, DRAFT_MAIN_IN], pl.FP8E4M3FN],
@@ -278,7 +561,7 @@ def l2_decode_fwd_dspark(
     markov_lm_head_weight: pl.Tensor[[D, MARKOV_VOCAB_PER_TP], pl.BF16, pl.NZ],
     markov_markov_w1: pl.Tensor[[MARKOV_VOCAB, MARKOV_MARKOV_RANK], pl.BF16],
     markov_markov_w2: pl.Tensor[[MARKOV_VOCAB, MARKOV_MARKOV_RANK], pl.BF16],
-    markov_confidence_weight: pl.Tensor[[1, D + MARKOV_MARKOV_RANK], pl.FP32],
+    markov_confidence_weight: pl.Tensor[[1, D + MARKOV_MARKOV_RANK], pl.BF16],
     target_fwd_moe_workspace: pld.DistributedTensor,
     draft_moe_workspace: pld.DistributedTensor,
     markov_hidden_window: pld.DistributedTensor[[MARKOV_GROUP_LOGIT_ROWS, D], pl.BF16],
@@ -291,6 +574,10 @@ def l2_decode_fwd_dspark(
     sampling_logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
     state_tokens: pl.InOut[pl.Tensor[[DECODE_BATCH, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64]],
     state_meta: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
+    mtp_token_ids_pool: pl.InOut[pl.Tensor[[POOL_ROWS], pl.INT32]],
+    mtp_confidence_pool: pl.InOut[pl.Tensor[[POOL_ROWS], pl.FP32]],
+    mtp_logprobs_index_pool: pl.InOut[pl.Tensor[[POOL_ROWS, COMPACT_K], pl.INT32]],
+    mtp_logprobs_pool: pl.InOut[pl.Tensor[[POOL_ROWS, COMPACT_K], pl.FP32]],
     window_cache_pool: pl.InOut[pl.Tensor[[TARGET_FWD_FWD_ORI_BLOCKS_DYN, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     compressed_cache_pool: pl.InOut[pl.Tensor[[TARGET_FWD_FWD_CMP_BLOCKS_DYN, COMPRESSED_POOL_UNIT_ROWS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     index_cache_pool: pl.InOut[pl.Tensor[[TARGET_FWD_FWD_INDEX_BLOCKS_DYN, COMPRESSED_POOL_UNIT_ROWS, 1, TARGET_FWD_INDEX_DIM // 2], pl.UINT8]],
@@ -326,186 +613,51 @@ def l2_decode_fwd_dspark(
     committed: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ) -> None:
-    # Compute the local request prefix and the common TP logit panel size.
-    submitted_rows = pl.max(0, pl.min(pl.read(attention_num_tokens, [rank]), TARGET_ROWS))
-    submitted_requests = (submitted_rows + ROWS - 1) // ROWS
-    live_rows = pl.max(1, submitted_rows)
-    group_rows = live_rows
-    if LM_HEAD_TP_SIZE > 1:
-        tp_base = rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE
-        for peer in pl.unroll(LM_HEAD_TP_SIZE):
-            group_rows = pl.max(group_rows, pl.read(attention_num_tokens, [tp_base + peer]))
-
-    # Propose the current draft block.
-    proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
-    draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.BF16)
-    draft_pre_mix = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT], dtype=pl.FP32)
-    dspark_query(
-        slot_ids, generations, state_tokens, state_meta, draft_table, draft_rope_table,
-        anchor_ids, first_query_positions, proposal_row_indices,
-        draft_embedding_weight, draft_hc_attn_fn, draft_hc_attn_scale, draft_hc_attn_base,
-        draft_attn_norm_weight,
-        draft_wqkv,
-        draft_kv_norm_weight, draft_attn_sink, draft_wo_a, draft_wo_a_scale,
-        draft_wo_b, draft_wo_b_scale, draft_window_cache, draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base,
-        draft_ffn_norm_weight, draft_gate_weight, draft_correction_bias, draft_routed_w1, draft_routed_w1_scale,
-        draft_routed_w2, draft_routed_w2_scale, draft_routed_w3, draft_routed_w3_scale, draft_shared_w1,
-        draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale,
-        draft_x_hc, draft_pre_mix, draft_moe_workspace, rank, submitted_requests,
-    )
-    markov_batch = pl.max(1, submitted_requests)
-    draft_anchors = anchor_ids[:markov_batch]
-    markov_rows = markov_batch * MARKOV_DSPARK_QUERY_WIDTH
-    markov_hidden = draft_x_hc[:markov_rows, :, :]
-    markov_pre_mix = draft_pre_mix[:markov_rows, :]
-    markov_flat_hidden = pl.reshape(
-        draft_head_hidden, [pl.tensor.dim(draft_head_hidden, 0) * MARKOV_DSPARK_QUERY_WIDTH, D],
-    )
-    markov_normalized = pl.create_tensor([markov_rows, D], dtype=pl.BF16)
-    hc_head_norm_store(
-        markov_hidden, markov_pre_mix, markov_final_norm_weight,
-        markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64,
-    )
-    group_requests = (pl.min(group_rows, TARGET_ROWS) + ROWS - 1) // ROWS
-    markov_panel_rows = (group_requests * MARKOV_DSPARK_QUERY_WIDTH + 15) // 16 * 16
-    markov_logits = pl.create_tensor([markov_panel_rows, MARKOV_VOCAB], dtype=pl.FP32)
-    lm_head(
-        markov_normalized, markov_lm_head_weight, proposal_row_indices, markov_logits,
-        markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
-        rank, MARKOV_MAX_LOGIT_ROWS,
-    )
-    markov_base_logits = pl.reshape(
-        markov_logits[:markov_rows, :],
-        [pl.tensor.dim(draft_anchors, 0), MARKOV_DSPARK_QUERY_WIDTH, MARKOV_VOCAB],
-    )
-    proposal_owner = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
-    markov_propose(
-        markov_base_logits, draft_head_hidden[:markov_batch, :, :], draft_anchors,
-        markov_markov_w1, markov_markov_w2, markov_confidence_weight,
-        sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, first_query_positions,
-        draft_ids[:markov_batch, :], confidences[:markov_batch, :],
-        state_meta, slot_ids, generations, proposal_owner,
-        submitted_requests, publish_to_state=True,
-    )
-
-    # Prepare target rows from the anchor and draft tokens.
-    local_x_hc = pl.create_tensor([PADDED_ROWS, HC_MULT, D], dtype=pl.BF16)
-    local_pre_mix = pl.create_tensor([PADDED_ROWS, HC_MULT], dtype=pl.FP32)
-    local_position_ids = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
-    local_request_ids = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
-    local_window_slots = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
-    local_window_indices = pl.create_tensor([PADDED_ROWS, WINDOW], dtype=pl.INT32)
-    local_c2a_slots = pl.create_tensor([PADDED_ROWS], dtype=pl.INT64)
-    local_c1a_slots = pl.create_tensor([PADDED_ROWS], dtype=pl.INT64)
-    local_query_starts = pl.create_tensor([DECODE_BATCH + 1], dtype=pl.INT32)
-    sample_row_indices = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
-    proposals = pl.create_tensor([TARGET_ROWS, TARGET_FWD_SAMPLED_IDS_PAD], dtype=pl.INT32)
-    local_sampling_positions = pl.create_tensor([TARGET_ROWS], dtype=pl.INT32)
-    target_embedding_weight.bind_dynamic(0, VOCAB_DYN)
-    target_window_table.bind_dynamic(1, WINDOW_TABLE_DYN)
-    target_c2a_table.bind_dynamic(1, FWD_C2A_TABLE_DYN)
-    target_c1a_table.bind_dynamic(1, FWD_C1A_TABLE_DYN)
-    decode_prepare(
-        slot_ids, generations, state_tokens, state_meta,
-        draft_ids, proposal_owner, committed,
-        active_widths, target_embedding_weight,
-        target_window_table, target_c2a_table, target_c1a_table, local_x_hc,
-        local_pre_mix, local_position_ids, local_request_ids, local_window_slots,
-        local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices,
-        proposals, local_sampling_positions, submitted_requests,
-    )
-
-    engram_ids = dspark_engram_hash(
-        state_tokens, state_meta, slot_ids, active_widths,
+    _decode_fwd_dspark_body(
+        slot_ids, generations, wqkv, wqkv_indexed, draft_wqkv,
+        target_embedding_weight, target_window_table, target_c2a_table, target_c1a_table,
         engram_token_map, engram_multipliers, engram_primes, engram_offsets,
-        ROWS, TARGET_ROWS, PADDED_ROWS, STATE_OPS_STATE_TOKEN_WIDTH, STATE_ENGRAM_HISTORY_START,
-    )
-
-    # Verify the draft block with the target model.
-    local_target_hidden_padded = pl.create_tensor([PADDED_ROWS, TARGET_FWD_DSPARK_MAIN_IN], dtype=pl.BF16)
-    qkv_rope_tables.bind_dynamic(1, TARGET_FWD_ROPE_ROWS_DYN)
-    window_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_ORI_BLOCKS_DYN)
-    compressed_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_CMP_BLOCKS_DYN)
-    index_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_INDEX_BLOCKS_DYN)
-    index_cache_scale_pool.bind_dynamic(0, TARGET_FWD_FWD_INDEX_BLOCKS_DYN)
-    c2a_index_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
-    c2a_index_block_table.bind_dynamic(1, TARGET_FWD_FWD_C2A_TABLE_DYN)
-    c1a_index_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
-    c1a_index_block_table.bind_dynamic(1, TARGET_FWD_FWD_C1A_TABLE_DYN)
-    state_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
-    state_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_STATE_BLOCKS_DYN)
-    draft_table.bind_dynamic(2, STATE_OPS_TABLE_DYN)
-    draft_rope_table.bind_dynamic(0, STATE_OPS_ROPE_ROWS_DYN)
-    decode_fwd(
-        engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
-        wqkv, wqkv_indexed,
-        local_x_hc, local_pre_mix, local_target_hidden_padded, hc_attn_fn,
-        hc_attn_scale, hc_attn_base, attn_norm_weight,
-        kv_norm_weight,
-        attn_sink, wo_a, wo_a_scale, wo_b,
-        qkv_rope_tables, local_window_slots, local_window_indices,
-        window_cache_pool, compressed_cache_pool, local_request_ids, local_position_ids,
-        index_cache_pool, index_cache_scale_pool, c2a_index_block_table, c1a_index_block_table,
-        c2a_compressor_wkv, c2a_compressor_wgate, c1a_compressor_wkv, local_query_starts,
-        state_block_table, state_cache_pool, compressor_norm_weight, local_c2a_slots,
-        local_c1a_slots, index_wk, index_norm_weight,
-        index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
-        ffn_norm_weight, gate_weight, correction_bias, routed_w1,
-        routed_w2, routed_w3, shared_w1, shared_w2,
-        shared_w3, target_fwd_moe_workspace, moe_num_tokens, attention_num_tokens, rank,
-        wo_b_scale,
-        routed_w1_scale, routed_w2_scale, routed_w3_scale,
-        shared_w1_scale, shared_w2_scale, shared_w3_scale,
-    )
-    decode_publish(
-        local_x_hc, local_pre_mix, local_target_hidden_padded,
-        local_position_ids, local_request_ids, local_window_slots, local_window_indices,
-        local_c2a_slots, local_c1a_slots, local_query_starts,
-        x_hc, pre_mix, target_hidden_padded,
-        position_ids, request_ids, window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
-    )
-    head_rows = (pl.min(group_rows, TARGET_ROWS) + 15) // 16 * 16
-    sample_hidden = local_x_hc[:head_rows, :, :]
-    sample_pre_mix = local_pre_mix[:head_rows, :]
-    sample_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
-    hc_head_norm(sample_hidden, sample_pre_mix, final_norm_weight, sample_normalized, worker_limit=64)
-    sample_logits = pl.create_tensor([head_rows, VOCAB], dtype=pl.FP32)
-    lm_head(
-        sample_normalized, lm_head_weight, sample_row_indices, sample_logits,
+        engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
+        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, kv_norm_weight, attn_sink,
+        wo_a, wo_a_scale, wo_b, wo_b_scale, qkv_rope_tables,
+        c2a_index_block_table, c1a_index_block_table, c2a_compressor_wkv, c2a_compressor_wgate,
+        c1a_compressor_wkv, state_block_table, compressor_norm_weight,
+        index_wk, index_norm_weight, index_weights_proj,
+        hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight, gate_weight, correction_bias,
+        routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
+        shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+        moe_num_tokens, attention_num_tokens, final_norm_weight, lm_head_weight,
+        sampling_temperatures, sampling_top_ps, sampling_seeds,
+        draft_table, draft_rope_table,
+        draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight, draft_embedding_weight,
+        draft_hc_attn_fn, draft_hc_attn_scale, draft_hc_attn_base, draft_attn_norm_weight,
+        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_attn_sink,
+        draft_wo_a, draft_wo_a_scale, draft_wo_b, draft_wo_b_scale,
+        draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base, draft_ffn_norm_weight,
+        draft_gate_weight, draft_correction_bias,
+        draft_routed_w1, draft_routed_w1_scale, draft_routed_w2, draft_routed_w2_scale,
+        draft_routed_w3, draft_routed_w3_scale,
+        draft_shared_w1, draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale,
+        draft_shared_w3, draft_shared_w3_scale,
+        markov_final_norm_weight, markov_lm_head_weight,
+        markov_markov_w1, markov_markov_w2, markov_confidence_weight,
+        target_fwd_moe_workspace, draft_moe_workspace,
+        markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
         sampling_hidden_window, sampling_hidden_done, sampling_logits_window, sampling_logits_done,
-        rank, PADDED_ROWS,
-    )
-    dspark_rejection_sample(
-        sample_logits[:live_rows, :], proposals, state_meta, sampling_temperatures, sampling_top_ks, sampling_top_ps,
-        sampling_seeds, local_sampling_positions, target_sampled_ids,
-    )
-    target_hidden = decode_accept(
-        slot_ids, generations, active_widths, target_sampled_ids,
-        state_tokens, state_meta, accepted_ids, accepted_counts,
+        state_tokens, state_meta,
+        mtp_token_ids_pool, mtp_confidence_pool, mtp_logprobs_index_pool, mtp_logprobs_pool,
+        window_cache_pool, compressed_cache_pool, index_cache_pool, index_cache_scale_pool,
+        state_cache_pool, draft_window_cache,
+        active_widths, x_hc, pre_mix, position_ids, request_ids,
+        window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
+        target_hidden_padded, target_sampled_ids, accepted_ids, accepted_counts,
         num_sampled, last_sampled, anchor_ids, first_query_positions,
-        local_target_hidden_padded, draft_table, draft_rope_table,
         context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
+        draft_head_hidden, draft_ids, confidences, committed,
+        rank,
+        slot_ids, slot_ids, slot_ids, slot_ids, slot_ids,
+        use_eplb=False, use_accept_control=False,
     )
-
-    # Write draft KV for the accepted context.
-    dspark_kv(
-        target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
-        attention_num_tokens[rank:rank + 1], context_slots, context_rope_cos, context_rope_sin,
-        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
-        DRAFT_WEIGHT_BANK_SIZE, DRAFT_PROJ_M_TILE, DRAFT_PROJ_MAD_N, DRAFT_PROJ_N_PAD, DRAFT_PROJ_SCALE_K,
-        DRAFT_PROJ_SINGLE_M, DRAFT_CONTEXT_KV_M_TILE, DRAFT_CONTEXT_KV_N_TILE, draft.CONTEXT_DECODE_PUBLISH_ROW_TILE,
-        proj_dynamic=False,
-    )
-    if LM_HEAD_TP_SIZE > 1:
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):
-            anchor = pl.read(accepted_counts, [0])
-            zero = pl.cast(0, pl.INT32)
-            for peer in pl.range(LM_HEAD_TP_SIZE):
-                pl.write(sampling_hidden_done, [peer, 0], zero)
-                pl.write(sampling_logits_done, [peer, 0], zero)
-                pl.write(markov_hidden_done, [peer, 0], zero)
-                pl.write(markov_logits_done, [peer, 0], zero)
-            pl.write(accepted_counts, [0], anchor)
 
 
 @pl.jit.host
@@ -571,10 +723,9 @@ def l3_decode_fwd_dspark(
     attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     final_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
     lm_head_weight: pl.Tensor[[EP_SIZE, D, TARGET_FWD_VOCAB_PER_TP], pl.BF16],
-    sampling_temperatures: pl.Tensor[[EP_SIZE, TARGET_ROWS], pl.FP32],
-    sampling_top_ks: pl.Tensor[[EP_SIZE, TARGET_ROWS], pl.INT32],
-    sampling_top_ps: pl.Tensor[[EP_SIZE, TARGET_ROWS], pl.FP32],
-    sampling_seeds: pl.Tensor[[EP_SIZE, TARGET_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.FP32],
+    sampling_top_ps: pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.FP32],
+    sampling_seeds: pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.INT64],
     draft_table: pl.Tensor[[EP_SIZE, DSPARK_DRAFT_LAYERS, DECODE_BATCH, STATE_OPS_TABLE_DYN], pl.INT32],
     draft_rope_table: pl.Tensor[[EP_SIZE, STATE_OPS_ROPE_ROWS_DYN, 2 * STATE_OPS_ROPE_HALF], pl.FP32],
     draft_main_proj_weight: pl.Tensor[[DRAFT_EP_SIZE, D, DRAFT_MAIN_IN], pl.FP8E4M3FN],
@@ -615,9 +766,13 @@ def l3_decode_fwd_dspark(
     markov_lm_head_weight: pl.Tensor[[EP_SIZE, D, MARKOV_VOCAB_PER_TP], pl.BF16],
     markov_markov_w1: pl.Tensor[[EP_SIZE, MARKOV_VOCAB, MARKOV_MARKOV_RANK], pl.BF16],
     markov_markov_w2: pl.Tensor[[EP_SIZE, MARKOV_VOCAB, MARKOV_MARKOV_RANK], pl.BF16],
-    markov_confidence_weight: pl.Tensor[[EP_SIZE, 1, D + MARKOV_MARKOV_RANK], pl.FP32],
+    markov_confidence_weight: pl.Tensor[[EP_SIZE, 1, D + MARKOV_MARKOV_RANK], pl.BF16],
     state_tokens: pl.InOut[pl.Tensor[[EP_SIZE, DECODE_BATCH, STATE_OPS_STATE_TOKEN_WIDTH], pl.INT64]],
     state_meta: pl.InOut[pl.Tensor[[EP_SIZE, DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
+    mtp_token_ids_pool: pl.InOut[pl.Tensor[[EP_SIZE, POOL_ROWS], pl.INT32]],
+    mtp_confidence_pool: pl.InOut[pl.Tensor[[EP_SIZE, POOL_ROWS], pl.FP32]],
+    mtp_logprobs_index_pool: pl.InOut[pl.Tensor[[EP_SIZE, POOL_ROWS, COMPACT_K], pl.INT32]],
+    mtp_logprobs_pool: pl.InOut[pl.Tensor[[EP_SIZE, POOL_ROWS, COMPACT_K], pl.FP32]],
     window_cache_pool: pl.InOut[pl.Tensor[[EP_SIZE, TARGET_FWD_FWD_ORI_BLOCKS_DYN, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     compressed_cache_pool: pl.InOut[pl.Tensor[[EP_SIZE, TARGET_FWD_FWD_CMP_BLOCKS_DYN, COMPRESSED_POOL_UNIT_ROWS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     index_cache_pool: pl.InOut[pl.Tensor[[EP_SIZE, TARGET_FWD_FWD_INDEX_BLOCKS_DYN, COMPRESSED_POOL_UNIT_ROWS, 1, TARGET_FWD_INDEX_DIM // 2], pl.UINT8]],
@@ -717,7 +872,7 @@ def l3_decode_fwd_dspark(
             routed_w3_scale[rank], shared_w1[rank], shared_w1_scale[rank], shared_w2[rank],
             shared_w2_scale[rank], shared_w3[rank], shared_w3_scale[rank], moe_num_tokens,
             attention_num_tokens, final_norm_weight[rank], lm_head_weight[rank],
-            sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank],
+            sampling_temperatures[rank], sampling_top_ps[rank],
             sampling_seeds[rank],
             draft_table[rank], draft_rope_table[rank],
             draft_main_proj_weight[rank], draft_main_proj_scale[rank], draft_main_norm_weight[rank], draft_embedding_weight[rank],
@@ -737,6 +892,8 @@ def l3_decode_fwd_dspark(
             markov_hidden_done, markov_logits_window, markov_logits_done, sampling_hidden_window,
             sampling_hidden_done, sampling_logits_window, sampling_logits_done,
             state_tokens[rank], state_meta[rank],
+            mtp_token_ids_pool[rank], mtp_confidence_pool[rank],
+            mtp_logprobs_index_pool[rank], mtp_logprobs_pool[rank],
             window_cache_pool[rank], compressed_cache_pool[rank], index_cache_pool[rank], index_cache_scale_pool[rank],
             state_cache_pool[rank],
             draft_window_cache[rank],
@@ -865,7 +1022,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
     prefix_pages = (limit + BLOCK_SIZE - 1) // BLOCK_SIZE
     window_pages = min(prefix_pages, (WINDOW + ROWS + BLOCK_SIZE - 2) // BLOCK_SIZE + 1)
     extents = {
-        VOCAB_DYN.name: 32,
+        VOCAB_DYN.name: VOCAB,
         WINDOW_TABLE_DYN.name: window_pages,
         state_ops.TABLE_DYN.name: window_pages,
         DRAFT_ORI_BLOCKS_DYN.name: DECODE_BATCH * window_pages,
@@ -886,6 +1043,9 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
     target_rope_tables = target_fwd.prepare_decode_rope_tables(limit)
     draft_rope_table = torch.zeros(EP_SIZE, limit, 2 * STATE_OPS_ROPE_HALF, dtype=torch.float32)
     draft_rope_table[..., :STATE_OPS_ROPE_HALF] = 1.0
+    # All tokens on a rank share a nonzero row with alternating channel signs.
+    target_embedding = torch.arange(1, EP_SIZE + 1, dtype=torch.bfloat16)[:, None, None].expand(-1, 1, D).clone()
+    target_embedding[..., 1::2].neg_()
     draft_embedding, draft_pre_bias = _draft_hc_fixture()
     draft_ffn_base = torch.zeros(DRAFT_EP_SIZE, DRAFT_WEIGHT_BANK_SIZE, FLASH.mix_hc)
     draft_ffn_base[..., :HC_MULT] = draft_pre_bias
@@ -902,16 +1062,18 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
         "index_cache_scale_pool": 1.0,
         "qkv_rope_tables": target_rope_tables.unsqueeze(0).repeat(EP_SIZE, 1, 1, 1),
         "draft_rope_table": draft_rope_table,
+        "target_embedding_weight": lambda: target_embedding.expand(-1, VOCAB, -1).contiguous(),
         "draft_embedding_weight": lambda: draft_embedding.expand(DRAFT_EP_SIZE, DRAFT_VOCAB, D).contiguous(),
         "draft_hc_ffn_base": draft_ffn_base,
         "draft_main_norm_weight": 1.0,
         "markov_final_norm_weight": 1.0,
         "final_norm_weight": 1.0,
-        # Keep greedy proposals within the reduced embedding table.
-        "sampling_temperatures": 0.0,
+        # Full-vocabulary stochastic sampling with forced TopK=1024.
+        "sampling_temperatures": 0.3,
+        "sampling_top_ps": 0.95,
         "lm_head_weight": 0.0,
         "markov_markov_w2": 0.0,
-        "sampling_seeds": torch.arange(DECODE_BATCH, dtype=torch.int32).repeat_interleave(DECODE_SEQ).repeat(EP_SIZE, 1),
+        "sampling_seeds": torch.arange(DECODE_BATCH, dtype=torch.int64).repeat(EP_SIZE, 1),
         "attention_num_tokens": active_requests * ROWS,
         "moe_num_tokens": active_requests * ROWS,
     }
@@ -985,6 +1147,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
         resident_tensors.update({
             "window_cache_pool", "compressed_cache_pool", "index_cache_pool", "index_cache_scale_pool",
             "state_cache_pool", "draft_window_cache", "state_tokens", "state_meta",
+            "mtp_token_ids_pool", "mtp_confidence_pool", "mtp_logprobs_index_pool", "mtp_logprobs_pool",
         })
     for name in resident_tensors:
         specs[name].resident = "stacked"
@@ -992,6 +1155,12 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
 
     for name in ("slot_ids", "generations", "state_meta", "state_tokens"):
         specs[name].init_value = specs[name].create_tensor()
+    specs["mtp_token_ids_pool"].init_value = torch.full((EP_SIZE, POOL_ROWS), VOCAB - 1, dtype=torch.int32)
+    specs["mtp_confidence_pool"].init_value = torch.ones((EP_SIZE, POOL_ROWS), dtype=torch.float32)
+    specs["mtp_logprobs_index_pool"].init_value = torch.arange(COMPACT_K, dtype=torch.int32).view(1, 1, -1).expand(EP_SIZE, POOL_ROWS, -1).clone()
+    specs["mtp_logprobs_index_pool"].init_value[:, :, 0] = VOCAB - 1
+    specs["mtp_logprobs_pool"].init_value = torch.full((EP_SIZE, POOL_ROWS, COMPACT_K), float("-inf"), dtype=torch.float32)
+    specs["mtp_logprobs_pool"].init_value[:, :, 0] = 0.0
     specs["slot_ids"].init_value[:, :active_requests] = torch.arange(active_requests, dtype=torch.int32)
     specs["generations"].init_value[:, :active_requests] = 1
     meta = specs["state_meta"].init_value[:, :active_requests]
@@ -1010,48 +1179,101 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
 
 
 def _validate_published_metadata(tensors, active_requests):
-    """Compare published decode metadata with fixture positions and page tables."""
+    """Compare published decode metadata with the loaded request counts and page tables."""
     import torch
 
-    live_rows = active_requests * ROWS
     query_starts = torch.arange(DECODE_BATCH + 1, dtype=torch.int32) * ROWS
-    torch.testing.assert_close(tensors["query_starts"], query_starts.expand(EP_SIZE, -1), rtol=0, atol=0)
+    for rank, count in enumerate(active_requests):
+        captured = int(tensors["moe_num_tokens"][rank])
+        padding = tensors["target_hidden_padded"][rank, captured:]
+        torch.testing.assert_close(padding, torch.zeros_like(padding), rtol=0, atol=0)
+        if count == 0 or not (tensors["active_widths"][rank, :count] == ROWS).all():
+            continue
+        live_rows = count * ROWS
+        torch.testing.assert_close(tensors["query_starts"][rank], query_starts, rtol=0, atol=0)
 
-    slot_ids = tensors["slot_ids"][:, :active_requests].long()
-    anchors = tensors["state_meta"][..., state_ops.STATE_ANCHOR].gather(1, slot_ids).long() - ROWS
-    positions = (anchors[..., None] + torch.arange(ROWS)).reshape(EP_SIZE, live_rows)
-    requests = torch.arange(active_requests).repeat_interleave(ROWS).expand(EP_SIZE, -1)
-    ranks = torch.arange(EP_SIZE)[:, None]
-    pages = positions // BLOCK_SIZE
-    window_table = tensors["target_window_table"]
-    window_blocks = window_table[ranks, requests, pages % window_table.shape[-1]]
-    window_slots = window_blocks.long() * BLOCK_SIZE + positions % BLOCK_SIZE
-    c1a_blocks = tensors["target_c1a_table"][ranks, requests, pages]
-    c1a_slots = c1a_blocks.long() * BLOCK_SIZE + positions % BLOCK_SIZE
-    compressed = positions // 2
-    c2a_blocks = tensors["target_c2a_table"][ranks, requests, compressed // C2A_STORAGE_ROWS]
-    c2a_slots = c2a_blocks.long() * C2A_STORAGE_ROWS + compressed % C2A_STORAGE_ROWS
-    c2a_slots = torch.where(positions % 2 == 1, c2a_slots, -1)
-    for name, values in (
-        ("position_ids", positions), ("request_ids", requests), ("window_slots", window_slots),
-        ("c1a_slots", c1a_slots), ("c2a_slots", c2a_slots),
-    ):
-        actual = tensors[name]
-        expected = torch.full_like(actual, -1)
-        expected[:, :live_rows] = values
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"Published {name} differs from fixture")
+        slot_ids = tensors["slot_ids"][rank, :count].long()
+        counts = tensors["accepted_counts"][rank, :count].long()
+        anchors = tensors["state_meta"][rank, slot_ids, state_ops.STATE_ANCHOR].long() - counts
+        positions = (anchors[:, None] + torch.arange(ROWS)).reshape(live_rows)
+        requests = torch.arange(count).repeat_interleave(ROWS)
+        pages = positions // BLOCK_SIZE
+        window_table = tensors["target_window_table"][rank]
+        window_blocks = window_table[requests, pages % window_table.shape[-1]]
+        window_slots = window_blocks.long() * BLOCK_SIZE + positions % BLOCK_SIZE
+        c1a_blocks = tensors["target_c1a_table"][rank, requests, pages]
+        c1a_slots = c1a_blocks.long() * BLOCK_SIZE + positions % BLOCK_SIZE
+        compressed = positions // 2
+        c2a_blocks = tensors["target_c2a_table"][rank, requests, compressed // C2A_STORAGE_ROWS]
+        c2a_slots = c2a_blocks.long() * C2A_STORAGE_ROWS + compressed % C2A_STORAGE_ROWS
+        c2a_slots = torch.where(positions % 2 == 1, c2a_slots, -1)
+        for name, values in (
+            ("position_ids", positions), ("request_ids", requests),
+            ("window_slots", window_slots), ("c1a_slots", c1a_slots), ("c2a_slots", c2a_slots),
+        ):
+            actual = tensors[name][rank]
+            expected = torch.full_like(actual, -1)
+            expected[:live_rows] = values
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0, msg=f"Published {name} differs from request metadata")
 
-    visible = (positions + 1).clamp(max=WINDOW)
-    columns = torch.arange(WINDOW)
-    history = (positions - visible + 1)[..., None] + columns
-    history_pages = history // BLOCK_SIZE % window_table.shape[-1]
-    history_blocks = window_table[ranks[..., None], requests[..., None], history_pages]
-    indices = history_blocks.long() * BLOCK_SIZE + history % BLOCK_SIZE
-    indices = torch.where(columns < visible[..., None], indices, -1)
-    expected_indices = torch.full_like(tensors["window_indices"], -1)
-    expected_indices[:, :live_rows] = indices
-    torch.testing.assert_close(tensors["window_indices"], expected_indices, rtol=0, atol=0)
+        visible = (positions + 1).clamp(max=WINDOW)
+        columns = torch.arange(WINDOW)
+        history = (positions - visible + 1)[:, None] + columns
+        history_pages = history // BLOCK_SIZE % window_table.shape[-1]
+        history_blocks = window_table[requests[:, None], history_pages]
+        indices = history_blocks.long() * BLOCK_SIZE + history % BLOCK_SIZE
+        indices = torch.where(columns < visible[:, None], indices, -1)
+        expected_indices = torch.full_like(tensors["window_indices"][rank], -1)
+        expected_indices[:live_rows] = indices
+        torch.testing.assert_close(tensors["window_indices"][rank], expected_indices, rtol=0, atol=0)
 
+
+
+def _validate_compact_metadata(tensors, active_requests):
+    """Validate the compact pool and the existing state commit on stochastic decode."""
+    import torch
+
+    for rank, request_count in enumerate(active_requests):
+        for request in range(DECODE_BATCH):
+            width = int(tensors["active_widths"][rank, request])
+            count = int(tensors["accepted_counts"][rank, request])
+            accepted = tensors["accepted_ids"][rank, request]
+            if request >= request_count or width == 0:
+                if width != 0 or count != 0 or torch.any(accepted != -1):
+                    raise AssertionError("Inactive compact request must not commit tokens")
+                continue
+            if not 1 <= count <= width <= ROWS:
+                raise AssertionError("Invalid compact acceptance width")
+            slot = int(tensors["slot_ids"][rank, request])
+            first = request * ROWS
+            draft = tensors["draft_ids"][rank, request]
+            decisions = tensors["target_sampled_ids"][rank, first:first + ROWS]
+            if not torch.equal(accepted[:count - 1], draft[:count - 1]):
+                raise AssertionError("Compact accepted prefix differs from the proposals")
+            if accepted[count - 1] != decisions[count - 1, 0] or torch.any(accepted[count:] != -1):
+                raise AssertionError("Compact final token or padding differs from target decisions")
+            meta = tensors["state_meta"][rank, slot]
+            history_size = min(count - 1, state_ops.STATE_ENGRAM_HISTORY_WIDTH)
+            history = meta[STATE_ENGRAM_HISTORY_START:STATE_ENGRAM_HISTORY_START + history_size]
+            if not torch.equal(history, accepted[:history_size].flip(0)):
+                raise AssertionError("Engram history differs from the accepted proposal prefix")
+            expected_position = tensors["position_ids"][rank, first] + count
+            if meta[state_ops.STATE_ANCHOR] != expected_position or meta[state_ops.STATE_COMMITTED] != expected_position:
+                raise AssertionError("Compact committed position differs from accepted prefix")
+            if tensors["state_tokens"][rank, slot, 0] != accepted[count - 1]:
+                raise AssertionError("Compact state anchor token differs from accepted final token")
+            pool_row = (slot + 1) * MARKOV_DSPARK_QUERY_WIDTH
+            pool_slice = slice(pool_row, pool_row + MARKOV_DSPARK_QUERY_WIDTH)
+            if not torch.equal(tensors["mtp_token_ids_pool"][rank, pool_slice], draft):
+                raise AssertionError("Compact slot token payload differs from proposal output")
+            if not torch.equal(tensors["mtp_confidence_pool"][rank, pool_slice], tensors["confidences"][rank, request]):
+                raise AssertionError("Compact slot confidence differs from proposal output")
+            indices = tensors["mtp_logprobs_index_pool"][rank, pool_slice]
+            if torch.any((indices < 0) | (indices >= VOCAB)):
+                raise AssertionError("Compact proposal indices must be vocabulary IDs")
+        if torch.any(tensors["mtp_token_ids_pool"][rank, :MARKOV_DSPARK_QUERY_WIDTH] != VOCAB - 1):
+            raise AssertionError("Reserved compact padding slot was modified")
+    print("[DSPARK] Validated compact MTP pool and stochastic state commit.", flush=True)
 
 if __name__ == "__main__":
     import argparse
@@ -1061,11 +1283,12 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("--lm-head-tp", type=int, default=LM_HEAD_TP_SIZE, choices=SUPPORTED_LM_HEAD_TP_SIZES)
+    parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
     parser.add_argument("--active-requests", type=int, default=1, help="number of active requests per rank in the fixture")
     parser.add_argument("--start-pos", type=int, default=2, help="committed prefix length in the fixture")
     parser.add_argument("--ep", type=int, default=EP_SIZE)
     parser.add_argument("--dp", type=int, default=EP_SIZE)
-    parser.add_argument("--weight-bank-size", type=int, choices=[1], default=1)
+    parser.add_argument("--weight-bank-size", type=int, choices=[1, FLASH.num_hidden_layers], default=TARGET_FWD_WEIGHT_BANK_SIZE)
     parser.add_argument("--draft-weight-bank-size", type=int, choices=[1, DSPARK_DRAFT_LAYERS], default=DRAFT_WEIGHT_BANK_SIZE)
     parser.add_argument("--experts-per-rank", type=int, default=target_fwd.N_LOCAL_EXPERTS)
     parser.add_argument("--draft-experts-per-rank", type=int, default=DRAFT_N_LOCAL_EXPERTS)
@@ -1075,6 +1298,7 @@ if __name__ == "__main__":
     add_engram_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
+    parser.add_argument("--golden-data", type=str, default=None, help="Replay a prepared input-only fixture")
     parser.add_argument("--enable-chip-swimlane", type=int, default=0, choices=range(5))
     args = parser.parse_args()
     validate_engram_group(parser, EP_SIZE)
@@ -1115,6 +1339,7 @@ if __name__ == "__main__":
             config=config,
             compile_only=args.compile_only,
             runtime_dir=args.runtime_dir,
+            golden_data=args.golden_data,
             window_sources=sources,
             window_memory_source=ENGRAM_STORAGE,
             persistent=True,
@@ -1122,40 +1347,24 @@ if __name__ == "__main__":
             return_tensors=True,
         )
     if result.passed and not args.compile_only:
-        draft_hidden = result.tensors["draft_head_hidden"][:, :args.active_requests]
-        expected_draft = _draft_hc_head_reference()
-        torch.testing.assert_close(draft_hidden, expected_draft.expand_as(draft_hidden), rtol=0, atol=2 ** -8)
-        for name in ("active_widths", "accepted_counts"):
-            values = result.tensors[name]
-            active = values[:, :args.active_requests]
-            if not (active == ROWS).all() or values[:, args.active_requests:].any():
-                raise AssertionError(f"{name} differs from the full-width fixture: {values.tolist()}")
-        accepted_ids = result.tensors["accepted_ids"]
-        active_ids = accepted_ids[:, :args.active_requests]
-        draft_ids = result.tensors["draft_ids"][:, :args.active_requests]
-        live_rows = args.active_requests * ROWS
-        bonus_ids = result.tensors["target_sampled_ids"][:, ROWS - 1 : live_rows : ROWS, 0]
-        if not ((active_ids >= 0) & (active_ids < VOCAB)).all():
-            raise AssertionError("Active requests contain an invalid accepted token ID")
-        if not (active_ids[:, :, :-1] == draft_ids).all() or not (active_ids[:, :, -1] == bonus_ids).all():
-            raise AssertionError("Accepted token IDs differ from the drafts and the target bonus token")
-        if not (accepted_ids[:, args.active_requests:] == -1).all():
-            raise AssertionError("Inactive requests must have accepted token IDs set to -1")
-        # Compare the final verification rows with the state owned by each request's slot.
-        slots = result.tensors["slot_ids"][:, :args.active_requests].long()
-        next_positions = result.tensors["position_ids"][:, :live_rows:ROWS] + ROWS
-        meta = result.tensors["state_meta"]
-        for field in (state_ops.STATE_ANCHOR, state_ops.STATE_COMMITTED):
-            if not (meta[..., field].gather(1, slots) == next_positions).all():
-                raise AssertionError("Returned request positions do not match the final decode step")
-        anchor_tokens = result.tensors["state_tokens"][..., 0].gather(1, slots)
-        if not (anchor_tokens == bonus_ids).all():
-            raise AssertionError("Returned anchor tokens do not match the final target tokens")
-        _validate_published_metadata(result.tensors, args.active_requests)
-        print(
-            f"[DSPARK] Validated drafter HC output, {args.active_requests * ROWS} verification rows, "
-            "and accepted tokens per rank.",
-            flush=True,
-        )
+        submitted_rows = result.tensors["attention_num_tokens"].clamp(min=0, max=TARGET_ROWS)
+        active_requests = ((submitted_rows + ROWS - 1) // ROWS).tolist()
+        _validate_compact_metadata(result.tensors, active_requests)
+        # This reference belongs to the synthetic fixture's weights.
+        if args.golden_data is None:
+            if any(n != args.active_requests for n in active_requests):
+                raise AssertionError("Submitted count differs from the requested batch")
+            if not (result.tensors["active_widths"][:, :args.active_requests] == ROWS).all():
+                raise AssertionError("Every active fixture request must verify all DSpark rows")
+            expected_draft = _draft_hc_head_reference()
+            for rank, count in enumerate(active_requests):
+                # Zero attention, MoE and Engram outputs leave four identical
+                # BF16 residual streams. Their mean at each tap is the embedding.
+                live = result.tensors["target_hidden_padded"][rank, :count * ROWS].reshape(-1, 2)
+                expected_pair = live.new_tensor([rank + 1, -(rank + 1)])
+                torch.testing.assert_close(live, expected_pair.expand_as(live), rtol=0, atol=0)
+                draft_hidden = result.tensors["draft_head_hidden"][rank, :count]
+                torch.testing.assert_close(draft_hidden, expected_draft.expand_as(draft_hidden), rtol=0, atol=2 ** -8)
+        _validate_published_metadata(result.tensors, active_requests)
     if not result.passed:
         raise SystemExit(result.error or 1)

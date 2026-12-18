@@ -10,7 +10,7 @@
 
 import pypto.language as pl
 
-from config import FLASH as M, T_DYN
+from config import FLASH as M, Q_START_DYN, T_DYN
 
 
 # model config
@@ -20,12 +20,10 @@ HC_MULT = M.hc_mult
 
 TOKEN_DYN = T_DYN
 VOCAB_DYN = pl.dynamic("PACK_X_HC_VOCAB_DYN")
-SOURCE_ROWS = pl.dynamic("PACK_SOURCE_ROWS")
-ROW_WIDTH = pl.dynamic("PACK_ROW_WIDTH")
 
 HIDDEN_TILE = 512
 LENGTH_TILE = 128
-SPMD_BLOCKS = 48
+QUERY_RANGE_TILE = 128
 
 assert D % HIDDEN_TILE == 0
 
@@ -50,34 +48,125 @@ def prepare_compressed_lens(
     return lengths
 
 
-@pl.jit.inline
-def gather_rows(
-    source: pl.Tensor[[SOURCE_ROWS, ROW_WIDTH], pl.FP32],
-    row_ids: pl.Tensor[[TOKEN_DYN], pl.INT32],
-    output: pl.Tensor,
-    source_ready: pl.Scalar[pl.TASK_ID],
-    column_tile: pl.constexpr = HIDDEN_TILE,
-    refresh_row_ids: pl.constexpr = False,
-    dtype: pl.constexpr = pl.FP32,
+@pl.jit.inline(auto_scope=False)
+def prepare_prefill_query_ranges(
+    positions: pl.Tensor[[2, TOKEN_DYN], pl.INT32],
+    replay: pl.Tensor[[TOKEN_DYN], pl.INT32],
+    starts: pl.Tensor[[2, Q_START_DYN], pl.INT32],
+    ranges: pl.Out[pl.Tensor],
+    c2a_positions: pl.Out[pl.Tensor],
+    encoder_count: pl.Scalar[pl.INT32],
+    decoder_count: pl.Scalar[pl.INT32],
+    capacity: pl.constexpr,
 ):
-    """Gather rows after source_ready; negative IDs produce zero padding."""
-    rows = pl.tensor.dim(output, 0)
-    width = pl.tensor.dim(output, 1)
-    with pl.spmd(SPMD_BLOCKS, name_hint="gather_rows", deps=[source_ready]):
-        if refresh_row_ids:
-            pl.system.cacheinvalid()
+    """Write the CP1 encoder and replay ranges into the gathered KV rows."""
+    tiles = (capacity + QUERY_RANGE_TILE - 1) // QUERY_RANGE_TILE
+    workers = pl.min(tiles, pl.system.available_aiv_count())
+    boundaries = pl.tensor.dim(starts, 1)
+    replay_rows = pl.reshape(replay, [1, capacity])
+    pair_positions = pl.reshape(c2a_positions, [1, capacity])
+    range_rows = pl.reshape(ranges, [6, pl.tensor.dim(ranges, 2)])
+    with pl.spmd(workers, name_hint="prefill_query_ranges"):
         worker = pl.tile.get_block_idx()
-        for row in pl.range(worker, rows, SPMD_BLOCKS):
-            source_row = pl.cast(pl.read(row_ids, [row]), pl.INDEX)
-            for col in pl.range(0, width, column_tile):
-                active = pl.min(column_tile, width - col)
-                if source_row >= 0:
-                    value = pl.load(source, [source_row, col], [1, column_tile], valid_shape=[1, active])
-                    pl.store(value, [row, col], output)
-                else:
-                    empty = pl.tile.full([1, column_tile], dtype=dtype, value=0.0)
-                    pl.store(pl.set_validshape(empty, 1, active), [row, col], output)
-    return output
+        first_end = pl.read(starts, [0, 1])
+        for tile in pl.range(worker, tiles, workers):
+            begin = tile * QUERY_RANGE_TILE
+            width = pl.min(QUERY_RANGE_TILE, capacity - begin)
+            rows = pl.tile.arange(pl.cast(begin, pl.INT32), [1, QUERY_RANGE_TILE], dtype=pl.INT32)
+            encoder_live = pl.tile.cmps(rows, encoder_count, cmp_type=2)
+            decoder_live = pl.tile.cmps(rows, decoder_count, cmp_type=2)
+            pos = pl.load(positions, [0, begin], [1, QUERY_RANGE_TILE], valid_shape=[1, width])
+            pos = pl.set_validshape(pl.tile.fillpad(pos), 1, QUERY_RANGE_TILE)
+            valid_positions = pl.maximum(pos, 0)
+            odd = pl.tile.cmps(pl.ands(valid_positions, 1), 1, cmp_type=0)
+            pair_starts = pl.tile.select(odd, pl.sub(valid_positions, 1), 0)
+            pair_starts = pl.tile.select(encoder_live, pair_starts, 0)
+            pl.store(pl.set_validshape(pair_starts, 1, width), [0, begin], pair_positions)
+            encoder_len = pl.shrs(pl.add(pos, 1), 1)
+            encoder_len = pl.tile.select(encoder_live, encoder_len, 0)
+            decoder_source = pl.tile.full([1, QUERY_RANGE_TILE], dtype=pl.INT32, value=-1)
+            decoder_len = pl.tile.full([1, QUERY_RANGE_TILE], dtype=pl.INT32, value=0)
+            if begin < decoder_count:
+                source = pl.load(replay_rows, [0, begin], [1, QUERY_RANGE_TILE], valid_shape=[1, width])
+                source = pl.set_validshape(source, 1, QUERY_RANGE_TILE)
+                decoder_source = pl.tile.select(decoder_live, source, -1)
+                safe_source = pl.maximum(decoder_source, 0)
+                encoder_positions = pl.load(positions, [0, 0], [1, capacity])
+                gather_scratch = pl.create_tile([1, QUERY_RANGE_TILE], dtype=pl.INT32)
+                replay_positions = pl.tile.gather(encoder_positions, safe_source, gather_scratch)
+                source_valid = pl.tile.cmps(decoder_source, 0, cmp_type=2)
+                decoder_len = pl.tile.select(source_valid, 0, pl.add(replay_positions, 1))
+
+            zeros = pl.tile.full([1, QUERY_RANGE_TILE], dtype=pl.INT32, value=0)
+            encoder_start = zeros
+            decoder_start = zeros
+            if first_end < encoder_count:
+                # Use the full encoder spans even when a request contributes no replay rows.
+                previous_end = pl.cast(0, pl.INT32)
+                for request in pl.range(1, boundaries):
+                    end = pl.read(starts, [0, request])
+                    if end > previous_end and end < encoder_count:
+                        visible = pl.read(positions, [0, end - 1]) + 1
+                        encoder_before = pl.tile.cmps(rows, end, cmp_type=2)
+                        decoder_before = pl.tile.cmps(decoder_source, end, cmp_type=2)
+                        encoder_step = pl.add(zeros, pl.cast(visible // 2, pl.INT32))
+                        decoder_step = pl.add(zeros, pl.cast(visible, pl.INT32))
+                        encoder_offset = pl.tile.select(encoder_before, 0, encoder_step)
+                        decoder_offset = pl.tile.select(decoder_before, 0, decoder_step)
+                        encoder_start = pl.add(encoder_start, encoder_offset)
+                        decoder_start = pl.add(decoder_start, decoder_offset)
+                    previous_end = end
+
+            encoder_start = pl.tile.select(encoder_live, encoder_start, 0)
+            encoder_end = pl.add(encoder_start, encoder_len)
+            decoder_end = pl.add(decoder_start, decoder_len)
+            pl.store(pl.set_validshape(encoder_start, 1, width), [0, begin], range_rows)
+            pl.store(pl.set_validshape(encoder_end, 1, width), [1, begin], range_rows)
+            pl.store(pl.set_validshape(encoder_len, 1, width), [2, begin], range_rows)
+            pl.store(pl.set_validshape(decoder_start, 1, width), [3, begin], range_rows)
+            pl.store(pl.set_validshape(decoder_end, 1, width), [4, begin], range_rows)
+            pl.store(pl.set_validshape(decoder_len, 1, width), [5, begin], range_rows)
+    return ranges
+
+
+@pl.jit.inline(auto_scope=False)
+def pack_cp_prefill_inputs(
+    input_ids: pl.Tensor, embed_weight: pl.Tensor, initial_pre: pl.Tensor, engram_ids: pl.Tensor,
+    local_rows: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, local_engram_ids: pl.Tensor,
+    hash_cols: pl.constexpr,
+):
+    """Prepare initial HC residuals, coefficients and Engram IDs in CP query order."""
+    local_count = pl.tensor.dim(local_rows, 0)
+    global_count = pl.tensor.dim(input_ids, 0)
+    vocab_rows = pl.tensor.dim(embed_weight, 0)
+    hidden = pl.reshape(residual, [local_count * HC_MULT, D])
+    global_hashes = pl.reshape(engram_ids, [2 * global_count, hash_cols])
+    local_hashes = pl.reshape(local_engram_ids, [2 * local_count, hash_cols])
+    workers = pl.max(1, pl.min(local_count, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="pack_cp_prefill_inputs"):
+        worker = pl.tile.get_block_idx()
+        for row in pl.range(worker, local_count, workers):
+            source = pl.cast(pl.read(local_rows, [row]), pl.INDEX)
+            if source >= 0:
+                token = pl.read(input_ids, [source])
+                token_row = pl.cast(pl.max(0, pl.min(token, vocab_rows - 1)), pl.INDEX)
+                value = pl.load(embed_weight, [token_row, 0], [1, D])
+                storage = pl.create_tile([HC_MULT, D], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+                expanded = pl.tile.col_expand(storage, value)
+                pl.store(expanded, [row * HC_MULT, 0], hidden)
+                coeff = pl.load(initial_pre, [source, 0], [1, 8], valid_shape=[1, HC_MULT])
+                pl.store(coeff, [row, 0], pre_mix)
+                for bank in pl.range(2):
+                    hashes = pl.load(global_hashes, [bank * global_count + source, 0], [1, hash_cols])
+                    pl.store(hashes, [bank * local_count + row, 0], local_hashes)
+            else:
+                zeros = pl.tile.full([HC_MULT, D], dtype=pl.BF16, value=0.0)
+                pl.store(zeros, [row * HC_MULT, 0], hidden)
+                coeff_zero = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+                pl.store(pl.set_validshape(coeff_zero, 1, HC_MULT), [row, 0], pre_mix)
+                missing = pl.tile.full([1, hash_cols], dtype=pl.INT32, value=-1)
+                pl.store(missing, [row, 0], local_hashes)
+                pl.store(missing, [local_count + row, 0], local_hashes)
 
 
 @pl.jit.inline
@@ -85,18 +174,21 @@ def pack_x_hc(
     input_ids: pl.Tensor[[TOKEN_DYN], pl.INT64],
     embed_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     x_hc: pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.BF16],
+    active_rows: pl.Scalar[pl.INDEX],
     hidden_tile: pl.constexpr = HIDDEN_TILE,
 ) -> pl.Tensor[[TOKEN_DYN, HC_MULT, D], pl.BF16]:
-    """Look up token embeddings and replicate them across the HC lanes."""
+    """Replicate live token embeddings across HC lanes and clear the padded rows."""
     token_count = pl.tensor.dim(input_ids, 0)
     vocab_rows = pl.tensor.dim(embed_weight, 0)
     x_hc_flat = pl.reshape(x_hc, [token_count * HC_MULT, D])
-    work_items = token_count * (D // hidden_tile)
+    tiles_per_row = D // hidden_tile
+    work_items = token_count * tiles_per_row
+    active_items = active_rows * tiles_per_row
     workers = pl.max(1, pl.min(work_items, pl.system.available_aiv_count()))
     for block in pl.spmd(workers, name_hint="pack_x_hc"):
-        for work_idx in pl.range(block, work_items, pl.tile.get_block_num()):
-            token_idx = work_idx // (D // hidden_tile)
-            hidden_offset = (work_idx % (D // hidden_tile)) * hidden_tile
+        for work_idx in pl.range(block, active_items, pl.tile.get_block_num()):
+            token_idx = work_idx // tiles_per_row
+            hidden_offset = (work_idx % tiles_per_row) * hidden_tile
             token_id = pl.tensor.read(input_ids, [token_idx])
             safe_token_id = pl.max(pl.min(token_id, vocab_rows - 1), 0)
             token_row = pl.cast(safe_token_id, target_type=pl.INDEX)
@@ -105,4 +197,9 @@ def pack_x_hc(
             expanded = pl.tile.col_expand(storage, hidden_chunk)
             x_hc_row = token_idx * HC_MULT
             pl.store(expanded, [x_hc_row, hidden_offset], x_hc_flat)
+        for work_idx in pl.range(active_items + block, work_items, pl.tile.get_block_num()):
+            token_idx = work_idx // tiles_per_row
+            hidden_offset = (work_idx % tiles_per_row) * hidden_tile
+            zero = pl.tile.full([HC_MULT, hidden_tile], dtype=pl.BF16, value=0.0)
+            pl.store(zero, [token_idx * HC_MULT, hidden_offset], x_hc_flat)
     return x_hc
