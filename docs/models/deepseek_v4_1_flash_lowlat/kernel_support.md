@@ -96,6 +96,8 @@ During routed W13, the Cube keeps the first 2,048 activation channels in L0A and
 
 After the final job has copied channels 3,072 through 4,095 to L0A, the shared W2 input and weights can occupy the first 64 KiB of the old L1 activation. The shared projection starts while the Vector lanes finish the last activation. Both lanes acknowledge completion before the shared result is published.
 
+The Cube drains its W13 pipelines before it reuses the third L1 weight page for routed W2 activations and scales. Both Vector lanes of an active group wait for the W13 release on MTE3 and acknowledge on the same pipe. On lane 0 this orders the acknowledgement after the last activation store. A local MTE3-to-Vector event protects the upper expansion buffer when W2 installs its FP4 lookup table. The Cube waits for both acknowledgements on FIX. This lets MTE2 start reading an already released prefix while the last activations are still in flight.
+
 Each Vector lane that handled a W13 job expands the first two routed W2 weight tiles in the former W13 buffer. It waits for both packed reads and the last transfer out of that buffer. The Cube still consumes each W2 input only after the corresponding activation is ready. Groups with no W13 job expand all their W2 tiles in the regular loop.
 
 In a layer chain, the first W2 reads can use the prefix completed by all 32 W13 workers. With 15, 22, 29 or 36 distinct experts, the first one, two, three or four complete waves make 7, 14, 20 or 28 slots available, respectively. The third wave ends before the paired tail of the next expert is ready. MTE2 waits for this prefix and then waits for all remaining activations at the first uncovered slot. Below 15 experts the first read waits for all activations.

@@ -755,9 +755,18 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
         activate(jobs - 1, jobs, work(block_id, jobs - 1, used), y, sy, used, lane);
 #endif
     }
+#ifdef STACK_OPEN_SHARED
+    // Both lanes acknowledge the last W13 transfer on the same pipe
+    // that writes the activation. W2 can then reuse the upper expansion
+    // buffer for its shared result and its local FP4 lookup table.
+    wait_intra_block(PIPE_MTE3, 12);
+    set_intra_block(PIPE_MTE3, 13);
+    order<PIPE_MTE3, PIPE_V>(5);
+#else
     wait_intra_block(PIPE_S, 12);
     pipe_barrier(PIPE_ALL);
     set_intra_block(PIPE_S, 13);
+#endif
 }
 #endif
 __aicore__ inline void invoke(args_t args) {

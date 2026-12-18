@@ -43,6 +43,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
                       args
 #endif
     );
+    // Routed W2 activations and scales alias W13's third L1 page.
+    // Finish its MTE1 reads before the first W2 MTE2 transfer.
     pipe_barrier(PIPE_ALL);
 #ifdef STACK_OPEN_SHARED
     // The last W13 MAD has consumed both siblings' L1 packets. Reuse
@@ -52,8 +54,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     if (!jobs)
         down::read_shared(arg(args, 9), arg(args, 10), arg(args, 11), arg(args, 12), worker);
     down::start_shared(used);
+    // Only FIX publishes the activation barrier and reuses tag 12.
+    // Let MTE2 prepare the previously released prefix while FIX waits.
     if (jobs)
-        recv2<PIPE_S>(13);
+        recv2<PIPE_FIX>(13);
 #endif
 #ifdef STACK_DETAIL_CLOCKS
     inner_clock<17, 11>(args, worker);
@@ -93,7 +97,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
                       up::prefix_owner(worker, args[5 - 3 * FrameSlots] == 128)
 #endif
     );
+#ifdef STACK_OPEN_SHARED
+    if (!jobs)
+        pipe_barrier(PIPE_ALL);
+#else
     pipe_barrier(PIPE_ALL);
+#endif
     down::finish<true, true>(arg(args, 4), (bytes)arg<float>(args, 8), nullptr,
                              (bytes)arg<bfloat16_t>(args, 15), worker, lane, used, ids
 #ifdef STACK_LOCAL_FOLD
