@@ -89,7 +89,7 @@ from qkv_proj_rope import PREFILL_QKV_M_TILE
 from prefill_swa import prefill_swa, prefill_swa_cp
 from prefill_c2a_full import prefill_c2a_full, prefill_c2a_full_cp
 from prefill_c1a_full import (
-    prefill_c1a_full, prefill_c1a_full_cp, prefill_publish_decoder, prefill_publish_decoder_cp,
+    prefill_c1a_full, prefill_c1a_full_cp, prefill_c1a_store_slots, prefill_publish_decoder, prefill_publish_decoder_cp,
 )
 from prefill_c1a_reindex import allocate_reindex_metadata, prefill_c1a_reindex, prefill_c1a_reindex_cp
 from prefill_c1a_reuse import prefill_c1a_reuse, prefill_c1a_reuse_cp
@@ -236,7 +236,7 @@ def prefill_attention(
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
     state_cache: pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32],
     compressor_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
+    compressed_slots: pl.Tensor,
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
     index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
     index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN, pl.NZ],
@@ -409,7 +409,7 @@ def prefill_attention_cp(
     state_block_table: pl.Tensor[[B_DYN, 1], pl.INT32],
     state_cache: pl.Tensor[[STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32],
     compressor_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
+    compressed_slots: pl.Tensor,
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
     index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
     index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN, pl.NZ],
@@ -730,7 +730,7 @@ def prefill_fwd(
     main_map: pl.Tensor[[2, 2, MAP_DYN], pl.INT32],
     window_indices: pl.Tensor[[2, CAPACITY, 128], pl.INT32],
     c2a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
-    c1a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
+    c1a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT32],
     token_to_req_indices: pl.Tensor[[2, CAPACITY], pl.INT32],
     query_start_loc: pl.Tensor[[2, Q_START_DYN], pl.INT32],
     c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
@@ -1288,7 +1288,7 @@ def l2_prefill_fwd(
     main_map: pl.Tensor[[2, 2, MAP_DYN], pl.INT32],
     window_indices: pl.Tensor[[2, CAPACITY, 128], pl.INT32],
     c2a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
-    c1a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
+    c1a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT32],
     token_to_req_indices: pl.Tensor[[2, CAPACITY], pl.INT32],
     query_start_loc: pl.Tensor[[2, Q_START_DYN], pl.INT32],
     c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
@@ -1430,7 +1430,7 @@ def l3_prefill_fwd(
     main_map: pl.Tensor[[RANKS, 2, 2, MAP_DYN], pl.INT32],
     window_indices: pl.Tensor[[RANKS, 2, CAPACITY, 128], pl.INT32],
     c2a_compressed_slots: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
-    c1a_compressed_slots: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
+    c1a_compressed_slots: pl.Tensor[[RANKS, CAPACITY], pl.INT32],
     token_to_req_indices: pl.Tensor[[RANKS, 2, CAPACITY], pl.INT32],
     query_start_loc: pl.Tensor[[RANKS, 2, Q_START_DYN], pl.INT32],
     c2a_index_block_table: pl.Tensor[[RANKS, B_DYN, C2A_TABLE_DYN], pl.INT32],
@@ -1607,7 +1607,7 @@ def l2_prefill_fwd_dspark(
     main_map: pl.Tensor[[2, 2, MAP_DYN], pl.INT32],
     window_indices: pl.Tensor[[2, CAPACITY, 128], pl.INT32],
     c2a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
-    c1a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT64],
+    c1a_compressed_slots: pl.Tensor[[CAPACITY], pl.INT32],
     token_to_req_indices: pl.Tensor[[2, CAPACITY], pl.INT32],
     query_start_loc: pl.Tensor[[2, Q_START_DYN], pl.INT32],
     c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
@@ -1768,7 +1768,7 @@ def l3_prefill_fwd_dspark(
     main_map: pl.Tensor[[RANKS, 2, 2, MAP_DYN], pl.INT32],
     window_indices: pl.Tensor[[RANKS, 2, CAPACITY, 128], pl.INT32],
     c2a_compressed_slots: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
-    c1a_compressed_slots: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
+    c1a_compressed_slots: pl.Tensor[[RANKS, CAPACITY], pl.INT32],
     token_to_req_indices: pl.Tensor[[RANKS, 2, CAPACITY], pl.INT32],
     query_start_loc: pl.Tensor[[RANKS, 2, Q_START_DYN], pl.INT32],
     c2a_index_block_table: pl.Tensor[[RANKS, B_DYN, C2A_TABLE_DYN], pl.INT32],
@@ -2059,7 +2059,7 @@ def prepare_prefill_inputs(
         swa_valid_starts=torch.tensor(valid_starts, dtype=torch.int64) if any(valid_starts) else None,
     )
     c2a_slots = paged_slots(positions, request_ids, c2a_table, 64, 2, True)
-    c1a_slots = paged_slots(positions, request_ids, table)
+    c1a_slots = prefill_c1a_store_slots(paged_slots(positions, request_ids, table), pages * C.BLOCK_SIZE)
     freqs_cos, freqs_sin = prepare_forward_rope_tables(max_seq_len)
 
     def pad(value, fill=0):

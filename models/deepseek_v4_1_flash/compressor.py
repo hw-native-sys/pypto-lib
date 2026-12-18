@@ -37,7 +37,7 @@ C2A_PROJ_M_TILE = 80
 C2A_PROJ_K_TILE = 256
 POOL_BANKS = 3
 PAIR_SLOTS = 2 * POOL_BANKS
-C2A_STORE_BATCH = 8
+PREFILL_STORE_BATCH = 8
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1065,47 +1065,63 @@ def _normalize_rotate(
     norm: pl.Tile[[8192], pl.BF16, pl.Mem.Vec],
     rows: pl.Scalar[pl.INDEX],
     bank: pl.Scalar[pl.INDEX],
+    c1a: pl.constexpr,
 ):
     """Fold the model's squared values, then keep the pre-RoPE latent and the rotated cache data separately."""
     maxima = pl.create_tile([256], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     stats = pl.create_tile([256], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     with pl.reg_scope(auto_sync=False):
         full = pl.reg.full_mask(lanes=64)
-        for row in pl.hardware_loop(rows):
-            for part in pl.hardware_loop(4):
-                col = (bank * C2A_STORE_BATCH + row) * HEAD_DIM + part * 64
-                left = pl.reg.convert(pl.reg.load(source, col, lanes=64), dtype=pl.FP32)
-                right = pl.reg.convert(pl.reg.load(source, col + 256, lanes=64), dtype=pl.FP32)
-                square = pl.reg.add(pl.reg.mul(left, left, full), pl.reg.mul(right, right, full), full)
-                partial = pl.reg.reduce_sum(square, full, reassoc=True)
-                _partial = pl.reg.store(stats, part * 64 + row, partial)
-        pl.reg.mem_bar("VST_VLD")
-        sum01 = pl.reg.add(pl.reg.load(stats, 0, lanes=64), pl.reg.load(stats, 64, lanes=64), full)
-        sum23 = pl.reg.add(pl.reg.load(stats, 128, lanes=64), pl.reg.load(stats, 192, lanes=64), full)
-        total = pl.reg.add(sum01, sum23, full)
-        mean_square = pl.reg.muls(total, 1.0 / HEAD_DIM, full)
-        variance = pl.reg.adds(mean_square, EPS, full)
-        one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
-        reciprocal = pl.reg.div(one, variance, full)
-        root = pl.reg.sqrt(reciprocal, full)
-        negative_half = pl.reg.muls(variance, -0.5, full)
-        product = pl.reg.mul(negative_half, root, full)
-        three_halves = pl.reg.broadcast(1.5, lanes=64, dtype=pl.FP32)
-        factor = pl.reg.mula(three_halves, product, root, full)
-        inverse = pl.reg.mul(root, factor, full)
-        negative_variance = pl.reg.muls(variance, -1.0, full)
-        correction = pl.reg.mula(one, negative_variance, reciprocal, full)
-        negative_inverse = pl.reg.muls(inverse, -1.0, full)
-        error = pl.reg.mula(reciprocal, negative_inverse, inverse, full)
-        correction = pl.reg.mula(correction, variance, error, full)
-        correction = pl.reg.mul(correction, inverse, full)
-        half = pl.reg.broadcast(0.5, lanes=64, dtype=pl.FP32)
-        inverse = pl.reg.mula(inverse, correction, half, full)
-        variance_bits = pl.reg.interpret_cast(variance, dtype=pl.UINT32)
-        is_infinite = pl.reg.compares(variance_bits, 2139095040, full, predicate="eq")
-        zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-        inverse = pl.reg.select(is_infinite, zero, inverse)
-        _inverse = pl.reg.store(stats, 0, inverse, full)
+        if c1a:
+            # Match C1A's segment sum and 1 / sqrt rounding before the BF16 latent is stored.
+            scalar = pl.reg.full_mask(lanes=1)
+            for row in pl.hardware_loop(rows):
+                summed = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+                for segment in pl.hardware_loop(8):
+                    col = (bank * PREFILL_STORE_BATCH + row) * HEAD_DIM + segment * 64
+                    value = pl.reg.convert(pl.reg.load(source, col, lanes=64), dtype=pl.FP32)
+                    summed = pl.reg.add(summed, pl.reg.mul(value, value, full), full)
+                total = pl.reg.reduce_sum(summed, full, reassoc=True)
+                mean = pl.reg.muls(total, 1.0 / HEAD_DIM, scalar)
+                rms = pl.reg.sqrt(pl.reg.adds(mean, EPS, scalar), scalar)
+                inverse = pl.reg.div(pl.reg.broadcast(1.0, lanes=1, dtype=pl.FP32), rms, scalar)
+                _inverse = pl.reg.store(stats, row, inverse)
+        else:
+            for row in pl.hardware_loop(rows):
+                for part in pl.hardware_loop(4):
+                    col = (bank * PREFILL_STORE_BATCH + row) * HEAD_DIM + part * 64
+                    left = pl.reg.convert(pl.reg.load(source, col, lanes=64), dtype=pl.FP32)
+                    right = pl.reg.convert(pl.reg.load(source, col + 256, lanes=64), dtype=pl.FP32)
+                    square = pl.reg.add(pl.reg.mul(left, left, full), pl.reg.mul(right, right, full), full)
+                    partial = pl.reg.reduce_sum(square, full, reassoc=True)
+                    _partial = pl.reg.store(stats, part * 64 + row, partial)
+            pl.reg.mem_bar("VST_VLD")
+            sum01 = pl.reg.add(pl.reg.load(stats, 0, lanes=64), pl.reg.load(stats, 64, lanes=64), full)
+            sum23 = pl.reg.add(pl.reg.load(stats, 128, lanes=64), pl.reg.load(stats, 192, lanes=64), full)
+            total = pl.reg.add(sum01, sum23, full)
+            mean_square = pl.reg.muls(total, 1.0 / HEAD_DIM, full)
+            variance = pl.reg.adds(mean_square, EPS, full)
+            one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            reciprocal = pl.reg.div(one, variance, full)
+            root = pl.reg.sqrt(reciprocal, full)
+            negative_half = pl.reg.muls(variance, -0.5, full)
+            product = pl.reg.mul(negative_half, root, full)
+            three_halves = pl.reg.broadcast(1.5, lanes=64, dtype=pl.FP32)
+            factor = pl.reg.mula(three_halves, product, root, full)
+            inverse = pl.reg.mul(root, factor, full)
+            negative_variance = pl.reg.muls(variance, -1.0, full)
+            correction = pl.reg.mula(one, negative_variance, reciprocal, full)
+            negative_inverse = pl.reg.muls(inverse, -1.0, full)
+            error = pl.reg.mula(reciprocal, negative_inverse, inverse, full)
+            correction = pl.reg.mula(correction, variance, error, full)
+            correction = pl.reg.mul(correction, inverse, full)
+            half = pl.reg.broadcast(0.5, lanes=64, dtype=pl.FP32)
+            inverse = pl.reg.mula(inverse, correction, half, full)
+            variance_bits = pl.reg.interpret_cast(variance, dtype=pl.UINT32)
+            is_infinite = pl.reg.compares(variance_bits, 2139095040, full, predicate="eq")
+            zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+            inverse = pl.reg.select(is_infinite, zero, inverse)
+            _inverse = pl.reg.store(stats, 0, inverse, full)
         pl.reg.mem_bar("VST_VLD")
         half = pl.reg.active_mask(32, lanes=64)
         lanes = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
@@ -1113,7 +1129,7 @@ def _normalize_rotate(
         sign_mask = pl.reg.broadcast(32767, lanes=64, dtype=pl.UINT16)
         for row in pl.hardware_loop(rows):
             inv = pl.reg.broadcast(pl.reg.load(stats, row, lanes=1), lanes=64, dtype=pl.FP32)
-            local_row = bank * C2A_STORE_BATCH + row
+            local_row = bank * PREFILL_STORE_BATCH + row
             for c in pl.hardware_loop(7):
                 base = local_row * HEAD_DIM + c * 64
                 value = pl.reg.convert(pl.reg.load(source, base, lanes=64), dtype=pl.FP32)
@@ -1153,6 +1169,7 @@ def _quantize(
     packed: pl.Tile[[4608], pl.UINT8, pl.Mem.Vec],
     rows: pl.Scalar[pl.INDEX],
     bank: pl.Scalar[pl.INDEX],
+    c1a: pl.constexpr,
 ):
     """Emit 256 packed FP4 bytes and 32 E4M3 scales per row."""
     with pl.reg_scope(auto_sync=False):
@@ -1171,38 +1188,49 @@ def _quantize(
             fp8 = pl.reg.convert(scale, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
             scale_bytes = pl.reg.interpret_cast(fp8, dtype=pl.UINT8)
             _scale = pl.reg.store(
-                packed, (bank * C2A_STORE_BATCH + row) * COMPRESSED_CACHE_BYTES + 256, scale_bytes, half
+                packed, (bank * PREFILL_STORE_BATCH + row) * COMPRESSED_CACHE_BYTES + 256, scale_bytes, half
             )
             sf = pl.reg.convert(fp8, dtype=pl.FP32)
             for part in pl.hardware_loop(4):
-                col = (bank * C2A_STORE_BATCH + row) * HEAD_DIM + part * 128
+                col = (bank * PREFILL_STORE_BATCH + row) * HEAD_DIM + part * 128
                 src0 = pl.reg.convert(pl.reg.load(rotated, col, lanes=64), dtype=pl.FP32)
                 src1 = pl.reg.convert(pl.reg.load(rotated, col + 64, lanes=64), dtype=pl.FP32)
                 idx0 = pl.reg.adds(groups, pl.cast(part * 8, pl.UINT32), full)
                 idx1 = pl.reg.adds(idx0, 4, full)
                 val0 = pl.reg.div(src0, pl.reg.gather_lanes(sf, idx0), full)
                 val1 = pl.reg.div(src1, pl.reg.gather_lanes(sf, idx1), full)
-                # C2A rounds exact E2M1 midpoints toward zero. Every midpoint has an even BF16
-                # encoding. Subtract one FP32 ULP before forcing the truncated BF16 low bit to one.
-                bits0 = pl.reg.interpret_cast(val0, dtype=pl.INT32)
-                bits1 = pl.reg.interpret_cast(val1, dtype=pl.INT32)
-                pred0 = pl.reg.select(
-                    pl.reg.compares(val0, 0.0, full, predicate="eq"), bits0, pl.reg.adds(bits0, -1, full)
-                )
-                pred1 = pl.reg.select(
-                    pl.reg.compares(val1, 0.0, full, predicate="eq"), bits1, pl.reg.adds(bits1, -1, full)
-                )
-                lo, hi = pl.reg.dintlv(
-                    pl.reg.interpret_cast(pred0, dtype=pl.UINT16),
-                    pl.reg.interpret_cast(pred1, dtype=pl.UINT16),
-                    full16,
-                )
-                adjusted = pl.reg.bitwise_or(hi, pl.reg.broadcast(1, lanes=128, dtype=pl.UINT16), full16)
+                if c1a:
+                    # Round FP32 to odd before the nearest-even FP4 conversion. Keep exact
+                    # midpoints intact and prevent any inexact value from rounding onto one.
+                    lo, hi = pl.reg.dintlv(
+                        pl.reg.interpret_cast(val0, dtype=pl.UINT16),
+                        pl.reg.interpret_cast(val1, dtype=pl.UINT16),
+                        full16,
+                    )
+                    odd = pl.reg.bitwise_or(hi, pl.reg.broadcast(1, lanes=128, dtype=pl.UINT16), full16)
+                    adjusted = pl.reg.select(pl.reg.compares(lo, 0, full16, predicate="eq"), hi, odd)
+                else:
+                    # C2A rounds exact E2M1 midpoints toward zero. Every midpoint has an even BF16
+                    # encoding. Subtract one FP32 ULP before forcing the truncated BF16 low bit to one.
+                    bits0 = pl.reg.interpret_cast(val0, dtype=pl.INT32)
+                    bits1 = pl.reg.interpret_cast(val1, dtype=pl.INT32)
+                    pred0 = pl.reg.select(
+                        pl.reg.compares(val0, 0.0, full, predicate="eq"), bits0, pl.reg.adds(bits0, -1, full)
+                    )
+                    pred1 = pl.reg.select(
+                        pl.reg.compares(val1, 0.0, full, predicate="eq"), bits1, pl.reg.adds(bits1, -1, full)
+                    )
+                    lo, hi = pl.reg.dintlv(
+                        pl.reg.interpret_cast(pred0, dtype=pl.UINT16),
+                        pl.reg.interpret_cast(pred1, dtype=pl.UINT16),
+                        full16,
+                    )
+                    adjusted = pl.reg.bitwise_or(hi, pl.reg.broadcast(1, lanes=128, dtype=pl.UINT16), full16)
                 rounded = pl.reg.interpret_cast(adjusted, dtype=pl.BF16)
                 quant = pl.reg.convert(rounded, dtype=pl.FP4E2M1X2, rounding="R")
                 data = pl.reg.interpret_cast(quant, dtype=pl.UINT8)
                 _payload = pl.reg.store(
-                    packed, (bank * C2A_STORE_BATCH + row) * COMPRESSED_CACHE_BYTES + part * 64, data
+                    packed, (bank * PREFILL_STORE_BATCH + row) * COMPRESSED_CACHE_BYTES + part * 64, data
                 )
     return packed
 
@@ -1218,6 +1246,7 @@ def _prefill_store(
     rope_ids: pl.Tensor,
     cache: pl.InOut[pl.Tensor],
     y: pl.Out[pl.Tensor],
+    c1a: pl.constexpr,
 ):
     """Run the two eight-row banks with independent input, angle, slot and output events."""
     sine_column = pl.tensor.dim(sine, 1) - 32
@@ -1278,13 +1307,14 @@ def _prefill_store(
             pl.reshape(dest, [8192]),
             rows,
             bank,
+            c1a,
         )
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, bank + 2)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, bank + 2)
         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.S, bank)
         first = pl.tile.read(targets, [0])
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, bank)
-        result = _quantize(amax, rotated, pl.reshape(pack, [4608]), rows, bank)
+        result = _quantize(amax, rotated, pl.reshape(pack, [4608]), rows, bank, c1a)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, bank)
         pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, bank)
         pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, bank + 2)
@@ -1360,7 +1390,7 @@ def prefill_c2a_compressor(
     flat = pl.reshape(cache, [cache_rows, COMPRESSED_CACHE_BYTES])
     workers = pl.max(1, pl.min(pl.system.available_aiv_count(), (pair_count + 7) // 8))
     with pl.spmd(workers, name_hint="c2a_norm_rope_store", deps=[committed]) as published:
-        _cache, compact = _prefill_store(pooled, gamma, pair_count, slots, cos, sin, angles, flat, latent)
+        _cache, compact = _prefill_store(pooled, gamma, pair_count, slots, cos, sin, angles, flat, latent, False)
     return compact, pair_count, published
 
 
