@@ -82,6 +82,17 @@ __aicore__ inline int work(int worker, int j, int used) {
     return logical;
 #endif
 }
+#ifdef W2_WAVE_RELEASE
+// Release up to four full W13 waves while every worker still owns
+// another job. Wave three ends inside an expert pair. Its twin tail
+// is not available yet, so only the first twenty slots can be used.
+__aicore__ inline int completed_waves(int used) {
+    return used >= 36 ? 4 : used >= 29 ? 3 : used >= 22 ? 2 : used >= 15 ? 1 : 0;
+}
+__aicore__ inline int early_slots(int used) {
+    return used >= 36 ? 28 : used >= 29 ? 20 : used >= 22 ? 14 : used >= 15 ? 7 : 0;
+}
+#endif
 #ifdef __DAV_CUBE__
 #ifdef OVERLAP_SCALES
 template <bool initial> __aicore__ inline int scale_expert(index_list route, int index) {
@@ -278,10 +289,13 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
 #endif
         if (job + 2 < jobs)
             signal<PIPE_MTE1, PIPE_MTE2>(phase);
-        // There are at least four waves on every worker when used>=29.
-        // By wave three, V0 has consumed the previous accumulator and
-        // can independently publish its two finished W13 tiles.
+        // Lane zero has already published the preceding activation.
+        // Release that prefix before the current job retires its FIX.
+#ifdef W2_WAVE_RELEASE
+        if (used >= 15 && job == completed_waves(used)) {
+#else
         if ((used >= 29 && job == 2) || (used >= 15 && used < 29 && job == 1)) {
+#endif
             wait_intra_block(PIPE_FIX, 11);
             ffts_cross_core_sync(PIPE_FIX, (13u << 8) | 1u);
         }
@@ -718,10 +732,15 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
                 int job = k / PerJob - 1;
                 activate(job, jobs, work(block_id, job, used), y, sy, used, lane);
 #endif
+#ifdef W2_WAVE_RELEASE
+                if (job + 1 == completed_waves(used))
+                    set_intra_block(PIPE_MTE3, 11);
+#else
                 if (used >= 29 && job == 1)
                     set_intra_block(PIPE_MTE3, 11);
                 if (used >= 15 && used < 29 && job == 0)
                     set_intra_block(PIPE_MTE3, 11);
+#endif
             }
         }
     }

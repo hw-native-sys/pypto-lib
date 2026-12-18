@@ -70,6 +70,8 @@ After the final job has copied channels 3,072 through 4,095 to L0A, the shared W
 
 Each Vector lane that handled a W13 job expands the first two routed W2 weight tiles in the former W13 buffer. It waits for both packed reads and the last transfer out of that buffer. The Cube still consumes each W2 input only after the corresponding activation is ready. Groups with no W13 job expand all their W2 tiles in the regular loop.
 
+In a layer chain, the first W2 reads can use the prefix completed by all 32 W13 workers. With 15, 22, 29 or 36 distinct experts, the first one, two, three or four complete waves make 7, 14, 20 or 28 slots available, respectively. The third wave ends before the paired tail of the next expert is ready. MTE2 waits for this prefix and then waits for all remaining activations at the first uncovered slot. Below 15 experts the first read waits for all activations.
+
 The layer chain advances the Vector buffers once per iteration, including the drain. W13 has three input pages, five packets per job and a two-packet lead. It keeps both job IDs across a packet boundary. W2 has six input pages and a five-packet lead. If the reader is on page i, the unpacker uses page i + 1 and the accumulator consumes page i + 2, both modulo six. The Cube schedule and the order of FP32 additions stay unchanged.
 
 For greedy decoding, the target and draft heads move FP32 projection results from L0C into UB. Vector lanes round to BF16 before comparing target logits or adding the recurrent draft scores. Ties select the smallest global vocabulary ID. The draft head performs all seven dependent Markov iterations and publishes one-hot proposal distributions.

@@ -101,6 +101,9 @@ __aicore__ inline void project(bytes x, bytes sx, bytes w, bytes sw, int col, in
     static_assert(Rows == 8 && K == 320);
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
 #endif
+#ifdef W2_WAVE_RELEASE
+    const int late = up::early_slots(slots);
+#endif
     for (int t = 0; t < slots + Depth - 1; ++t) {
         if (t < slots) {
             int ring = t % Depth;
@@ -112,10 +115,15 @@ __aicore__ inline void project(bytes x, bytes sx, bytes w, bytes sw, int col, in
             if constexpr (!packed)
                 to_l1(L1B + ring * B, w + (expert * 32 + col) * B, B, ROUTED_READ_HINT);
             to_l1(L1Sb + ring * Sb, sw + (expert * 32 + col) * Sb, Sb);
+#ifdef W2_WAVE_RELEASE
+            if (late && t == late)
+                wait_flag_dev(PIPE_MTE2, 12);
+#else
             if (slots >= 29 && t == 14)
                 wait_flag_dev(PIPE_S, 12);
             if (slots >= 15 && slots < 29 && t == 7)
                 wait_flag_dev(PIPE_S, 12);
+#endif
 #ifdef W2_ROW_INPUT
             copy_gm_to_cbuf_multi_nd2nz((block)(uint64_t)(L1A + ring * A), x + t * A, 0, K, 0, Rows, K, 0,
                                         false);

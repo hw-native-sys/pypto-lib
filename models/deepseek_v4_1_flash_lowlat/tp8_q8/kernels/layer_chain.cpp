@@ -39,6 +39,7 @@
 #define PREFETCH_W2_AT_TAIL
 #define STACK_UP_READY
 
+#define W2_WAVE_RELEASE
 #define W13_PACK_K
 #define STACK_PUBLISH_HC
 #define STACK_HC_FOUR

@@ -64,10 +64,17 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
 #else
     down::shared(arg(args, 9), arg(args, 10), arg(args, 11), arg(args, 12), worker, used);
 #endif
+#ifdef W2_WAVE_RELEASE
+    if (used >= 15)
+        wait_flag_dev(PIPE_MTE2, 13);
+    else
+        wait_flag_dev(PIPE_MTE2, 12);
+#else
     if (used >= 15)
         wait_flag_dev(PIPE_S, 13);
     else
         wait_flag_dev(PIPE_S, 12);
+#endif
 #ifdef STACK_DETAIL_CLOCKS
     inner_clock<17, 14>(args, worker);
 #endif
