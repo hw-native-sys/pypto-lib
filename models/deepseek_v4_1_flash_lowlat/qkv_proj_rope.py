@@ -891,6 +891,7 @@ def projection_window_test(
     sin: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
     slots: pl.Tensor[[T_PAD], pl.INT64],
     cache: pl.InOut[pl.Tensor[[1, WINDOW_PAGE_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
+    projected_cache: pl.InOut[pl.Tensor[[1, WINDOW_PAGE_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     latent: pl.Out[pl.Tensor[[T_PAD, Q_LORA], pl.BF16]],
     packed_scales: pl.Out[pl.Tensor[[1, T_PAD * (Q_LORA // 32)], pl.FP8E8M0]],
     query: pl.Out[pl.Tensor[[T_PAD, LOCAL_H * HEAD_DIM], pl.BF16]],
@@ -901,9 +902,15 @@ def projection_window_test(
     _qb_payload, codes, _q_b_ready = _normalize_project_q(
         projected, squares, norm, wb, sb, cos, sin, source, gamma, slots, cache, latent, query, T_PAD, False,
     )
+    serving_latent = pl.create_tensor([T_PAD, Q_LORA], dtype=pl.BF16)
+    serving_query = pl.create_tensor([T_PAD, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    qkv_proj_rope(
+        payload, scales, wa, sa, norm, wb, sb, wkv, skv, gamma, cos, sin, slots,
+        projected_cache, serving_latent, serving_query, T_PAD,
+    )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_query_scales"):
         packed_scales[:, :] = codes[:, :]
-    return cache, latent, packed_scales, query, kv
+    return cache, projected_cache, latent, packed_scales, query, kv
 
 
 def golden_window_publish(tensors):
@@ -938,6 +945,49 @@ def golden_projection_window(tensors):
     tensors["query"][:] = query.flatten(1)
     tensors["kv"][:] = project(tensors["hidden"], "kv")
     golden_window_publish(tensors)
+    golden_window_publish({**tensors, "source": tensors["kv"], "cache": tensors["projected_cache"]})
+
+
+def compare_projected_window_cache(actual, expected, *, actual_outputs, inputs, **kwargs):
+    """Validate serving-path cache publication from projected KV with distinct-row checks."""
+    from .quant import unpack_quantized_cache
+
+    slots = inputs["slots"].tolist()
+    written = [slot for slot in slots if slot >= 0]
+    untouched = [idx for idx in range(actual.shape[1]) if idx not in written]
+    if not (actual[0, untouched] == 165).all():
+        return False, "untouched window cache slots were overwritten"
+    # Verify projected rows are pairwise distinct and distinct from deterministic source rows.
+    rows = actual[0, written, 0]
+    for i in range(len(written)):
+        for j in range(i + 1, len(written)):
+            if torch.equal(rows[i], rows[j]):
+                return False, f"projected cache slots {written[i]} and {written[j]} are identical"
+    source_rows = actual_outputs["cache"][0, written, 0]
+    if torch.equal(rows, source_rows):
+        return False, "projected cache matches deterministic source instead of projected KV"
+    # Verify agreement with publishing the device's projected KV rows (allowing rare 1-ULP rsqrt tie flips).
+    from_actual_kv = torch.full_like(actual, 165)
+    golden_window_publish({**inputs, "source": actual_outputs["kv"], "cache": from_actual_kv})
+    written_actual = actual[0, written, 0]
+    written_from_kv = from_actual_kv[0, written, 0]
+    byte_mismatches = (written_actual != written_from_kv).sum().item()
+    if byte_mismatches > written_actual.numel() // 100:
+        return False, f"{byte_mismatches}/{written_actual.numel()} projected cache bytes differ from actual KV publication"
+    # Verify dequantized rows match both the device KV publication and the golden projected KV cache.
+    act_data, act_scale = unpack_quantized_cache(written_actual, False)
+    kv_data, kv_scale = unpack_quantized_cache(written_from_kv, False)
+    exp_data, exp_scale = unpack_quantized_cache(expected[0, written, 0], False)
+    act_val = act_data.float() * act_scale.float().repeat_interleave(32, -1)
+    kv_val = kv_data.float() * kv_scale.float().repeat_interleave(32, -1)
+    exp_val = exp_data.float() * exp_scale.float().repeat_interleave(32, -1)
+    if not torch.allclose(act_val, kv_val, rtol=0.015, atol=0.015):
+        max_diff = (act_val - kv_val).abs().max().item()
+        return False, f"dequantized projected cache differs from actual KV publication (max_diff={max_diff:.6f})"
+    if not torch.allclose(act_val, exp_val, rtol=0.02, atol=0.02):
+        max_diff = (act_val - exp_val).abs().max().item()
+        return False, f"dequantized projected cache differs from golden (max_diff={max_diff:.6f})"
+    return True, "ok"
 
 
 if __name__ == "__main__":
@@ -959,7 +1009,7 @@ if __name__ == "__main__":
     source = torch.arange(T_PAD * HEAD_DIM).reshape(T_PAD, HEAD_DIM).remainder(7).sub(3)
     gamma = torch.arange(HEAD_DIM).div(32, rounding_mode="floor").remainder(4).exp2()
     torch.manual_seed(71)
-    inputs = dict(source=source, gamma=gamma, cos=0, sin=1, slots=slots, cache=165,
+    inputs = dict(source=source, gamma=gamma, cos=0, sin=1, slots=slots, cache=165, projected_cache=165,
                   hidden=torch.randn, norm=torch.linspace(0.5, 1.5, Q_LORA))
     for name, k, n in (("a", D, Q_LORA), ("b", Q_LORA, LOCAL_H * HEAD_DIM), ("kv", D, HEAD_DIM)):
         inputs["w" + name] = small_fp8((k, n))
@@ -968,6 +1018,8 @@ if __name__ == "__main__":
     result = run(fn=projection_window_test, specs=specs, golden_fn=golden_projection_window, rtol=0.008, atol=0,
                  config=dict(backend_type="a5", execution_mode=False, device_id=args.device),
                  compile_only=args.compile_only, runtime_dir=args.runtime_dir,
-                 a5_default_runtime="host_build_graph", compare_fn={"cache": exact_fp8_bytes, "packed_scales": exact_fp8_bytes})
+                 a5_default_runtime="host_build_graph",
+                 compare_fn={"cache": exact_fp8_bytes, "projected_cache": compare_projected_window_cache,
+                             "packed_scales": exact_fp8_bytes})
     if not result.passed:
         raise SystemExit(result.error or 1)

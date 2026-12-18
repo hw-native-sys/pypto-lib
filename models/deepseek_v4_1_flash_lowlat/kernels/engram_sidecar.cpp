@@ -58,6 +58,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         for (int i = 0; i < words; ++i) {
             st_dev(snapshot[i], scratch + i, 0);
         }
+        st_dev(static_cast<uint64_t>(0), scratch + kStatusOffset, 0);
+        st_dev(static_cast<uint64_t>(0), scratch + kStatusOffset + 1, 0);
         dsb(DSB_DDR);
         return;
     }

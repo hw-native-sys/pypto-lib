@@ -430,6 +430,8 @@ def decode_fwd_rank(
         local_target_hidden_padded, draft_table, draft_cos, draft_sin,
         context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
         markov_row_indices, winners, proposals, GREEDY_DECODE and DECODE_BATCH == 1,
+        engram_sidecar_state=engram_sidecar_state,
+        check_engram_prefetch=ENGRAM_PREFETCH,
     )
     draft_x_hc = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
     draft_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
@@ -483,7 +485,11 @@ def decode_fwd_rank(
                 markov_history, rank, TP_SIZE,
             )
         if not COMPACT_GREEDY_PROPOSALS:
-            store_greedy_proposal_probs(slot_ids, generations, state_meta, draft_ids)
+            store_greedy_proposal_probs(
+                slot_ids, generations, state_meta, draft_ids,
+                engram_sidecar_state=engram_sidecar_state,
+                check_engram_prefetch=ENGRAM_PREFETCH,
+            )
     else:
         markov_logits = pl.create_tensor([LOGIT_ROWS, VOCAB], dtype=pl.FP32)
         lm_head(
@@ -497,10 +503,16 @@ def decode_fwd_rank(
             markov_confidence_weight, sampling_temperatures, sampling_top_ks, sampling_top_ps,
             sampling_seeds, first_query_positions, draft_ids, confidences, proposal_probs,
         )
-        store_proposal_probs(slot_ids, generations, state_meta, proposal_probs)
+        store_proposal_probs(
+            slot_ids, generations, state_meta, proposal_probs,
+            engram_sidecar_state=engram_sidecar_state,
+            check_engram_prefetch=ENGRAM_PREFETCH,
+        )
     commit_drafts(
         slot_ids, generations, draft_ids, state_tokens, state_meta, committed,
         GREEDY_DECODE and COMPACT_GREEDY_PROPOSALS,
+        engram_sidecar_state=engram_sidecar_state,
+        check_engram_prefetch=ENGRAM_PREFETCH,
     )
 
     clear_all_decode_signals(committed, mesh_signal, engram_signal, sampling_logits_done, markov_logits_done)

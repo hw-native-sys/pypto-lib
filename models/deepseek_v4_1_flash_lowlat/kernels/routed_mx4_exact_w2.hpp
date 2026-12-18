@@ -12,7 +12,8 @@ constexpr int ExactPacketBytes = W2_N * W2_PACKET / 2;
 #if defined(__DAV_CUBE__)
 __aicore__ inline void shared_to_vector();
 
-__aicore__ inline void exact_w2_cube(__gm__ int64_t* args, int block, int used) {
+__aicore__ inline void exact_w2_cube(__gm__ int64_t* args, int panel, int used,
+                                     bool first_panel, bool has_more) {
     constexpr int Groups = W2_K / MX_GROUP;
     constexpr int PacketGroups = W2_PACKET / MX_GROUP;
     using MatA = Tile<TileType::Mat, F8, T_PAD, W2_K, BLayout::ColMajor, T_PAD, W2_K, SLayout::RowMajor, 512>;
@@ -25,6 +26,10 @@ __aicore__ inline void exact_w2_cube(__gm__ int64_t* args, int block, int used) 
     auto* payload = ptr_of<F8>(args, ARG_PAYLOAD);
     auto* zz = ptr_of<E8>(args, ARG_BACKING);
     auto* nn = ptr_of<E8>(args, ARG_S2);
+    if (!first_panel) {
+        aic_compute_shared_w2_preloaded(args, panel * W2_N);
+        pipe_barrier(PIPE_ALL);
+    }
     shared_to_vector();
     set_intra_block(PIPE_FIX, W2_RES_SHARED);
     set_intra_block(PIPE_FIX, W2_RES_SHARED + LANE_OFF);
@@ -34,7 +39,7 @@ __aicore__ inline void exact_w2_cube(__gm__ int64_t* args, int block, int used) 
     MatW weights; TASSIGN(weights, ExactWeightL1);
     for (int slot = 0; slot < used; ++slot) {
         aic_load_w2_act(payload, zz, slot, 0);
-        aic_load_w2_sb(nn, ids[slot], block * W2_N, 0);
+        aic_load_w2_sb(nn, ids[slot], panel * W2_N, 0);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
         Acc acc; TASSIGN(acc, W2_L0C_BASE);
@@ -73,6 +78,10 @@ __aicore__ inline void exact_w2_cube(__gm__ int64_t* args, int block, int used) 
         wait_intra_block(PIPE_FIX, Release + LANE_OFF);
     }
     pipe_barrier(PIPE_ALL);
+    if (has_more) {
+        wait_intra_block(PIPE_FIX, PanelDone);
+        wait_intra_block(PIPE_FIX, PanelDone + LANE_OFF);
+    }
 }
 #endif
 
@@ -131,7 +140,7 @@ __tf__ __aicore__ inline void expand_native_right(
     }
 }
 
-__aicore__ inline void exact_w2_vector(__gm__ int64_t* args, int block, int lane, int used) {
+__aicore__ inline void exact_w2_vector(__gm__ int64_t* args, int block, int workers, int lane, int used) {
     using RightMat = Tile<TileType::Mat, F8, W2_N, W2_PACKET, BLayout::ColMajor,
                           W2_N, W2_PACKET, SLayout::RowMajor, 512>;
     using BytesGM = GlobalTensor<uint8_t, Shape<1,1,1,1,ExactPacketBytes>,
@@ -149,35 +158,41 @@ __aicore__ inline void exact_w2_vector(__gm__ int64_t* args, int block, int lane
     if (lane == 0) {
         build_dual_fp4_luts(low.data(), high.data());
     }
-    wait_intra_block(PIPE_V, W2_RES_SHARED);
-    for (int slot = 0; slot < used; ++slot) {
-        if (lane == 0) {
-            auto* expert = weights + static_cast<int64_t>(ids[slot]) * W2_EXPERT_BYTES
-                                 + block * W2_K * W2_N / 2;
-            for (int packet = 0; packet < W2_PACKETS; ++packet) {
-                BytesGM input(expert + packet * ExactPacketBytes);
-                TLOAD(raw, input);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                expand_native_right(decoded.data(), raw.data(), low.data(), high.data());
-                set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-                TINSERT(right, decoded, 0, 0);
-                set_intra_block(PIPE_MTE3, ExactWeightReady);
-                wait_intra_block(PIPE_V, ExactWeightFree);
-                set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-                wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+    #pragma clang loop unroll(disable)
+    for (int panel = block; panel < W2_PANELS; panel += workers) {
+        wait_intra_block(PIPE_V, W2_RES_SHARED);
+        for (int slot = 0; slot < used; ++slot) {
+            if (lane == 0) {
+                auto* expert = weights + static_cast<int64_t>(ids[slot]) * W2_EXPERT_BYTES
+                                     + panel * W2_K * W2_N / 2;
+                for (int packet = 0; packet < W2_PACKETS; ++packet) {
+                    BytesGM input(expert + packet * ExactPacketBytes);
+                    TLOAD(raw, input);
+                    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                    expand_native_right(decoded.data(), raw.data(), low.data(), high.data());
+                    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+                    TINSERT(right, decoded, 0, 0);
+                    set_intra_block(PIPE_MTE3, ExactWeightReady);
+                    wait_intra_block(PIPE_V, ExactWeightFree);
+                    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+                    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+                }
             }
+            Coeff coeff; TASSIGN(coeff, W2_COEFF_UB + slot * 32);
+            CoeffGM input(coefficients + slot * T_PAD + lane * HALF_M);
+            TLOAD(coeff, input);
+            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+            wait_intra_block(PIPE_V, Wake);
+            aiv_w2_combine_slot(slot, W2_PARTIALS_UB);
+            set_intra_block(PIPE_V, Release);
         }
-        Coeff coeff; TASSIGN(coeff, W2_COEFF_UB + slot * 32);
-        CoeffGM input(coefficients + slot * T_PAD + lane * HALF_M);
-        TLOAD(coeff, input);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_intra_block(PIPE_V, Wake);
-        aiv_w2_combine_slot(slot, W2_PARTIALS_UB);
-        set_intra_block(PIPE_V, Release);
+        aiv_w2_store_wire(ptr_of<BF16>(args, ARG_PARTIAL), args[WireRow], lane * HALF_M, panel, W2_TOTAL_UB);
+        if (panel + workers < W2_PANELS) {
+            set_intra_block(PIPE_V, PanelDone);
+        }
     }
-    aiv_w2_store_wire(ptr_of<BF16>(args, ARG_PARTIAL), args[WireRow], lane * HALF_M, block, W2_TOTAL_UB);
 }
 #endif

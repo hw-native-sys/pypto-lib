@@ -29,7 +29,7 @@ import torch
 from .comm_mesh import clear_counter_signals
 from .config import FLASH as M
 from .config import T_DYN, T_PAD, TP_SIZE
-from .engram_sidecar import CONTROL_ROWS, LOOKUP_ROWS, WINDOW_ROWS, sidecar_include_dirs
+from .engram_sidecar import CONTROL_ROWS, LOOKUP_ROWS, STATUS_OFFSET, WINDOW_ROWS, sidecar_include_dirs
 from .quant import pack_mx_b_scale, unpack_mx_b_scale
 
 # Dynamic shape variables.
@@ -118,7 +118,7 @@ def consume_engram_prefetch(
         row = pl.tile.get_block_idx() * 16
         for start in pl.range(row, count, pl.tile.get_block_num() * 16):
             valid = pl.min(16, count - start)
-            if pl.read(state, [30 + bank]) != 0:
+            if pl.read(state, [STATUS_OFFSET + bank]) != 0:
                 gathered = pl.load(ring, [CONTROL_ROWS + bank * LOOKUP_ROWS + start, 0],
                                    [16, HEAD_DIM], valid_shape=[valid, HEAD_DIM])
                 pl.store(gathered, [start, 0], rows)

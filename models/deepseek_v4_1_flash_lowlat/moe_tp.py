@@ -280,7 +280,12 @@ def _moe_tp_impl(
     else:
         hc_moe_norm(residual, pre_mix, norm, tokens, normalized, inv_rms, active_only=active_only)
         qkv_quant_into(normalized, tokens, x, backing)
-    partition_ffn = resident and MOE_INTER_LOCAL == 288 and pl.system.available_cluster_count() == 32
+    partition_ffn = (
+        resident
+        and MOE_INTER_LOCAL == 288
+        and pl.system.available_cluster_count() == 32
+        and pl.system.available_aiv_count() >= 32
+    )
     active_experts = pl.create_tensor([1, slots], dtype=pl.INT32)
     coefficients = pl.create_tensor([slots, T_PAD], dtype=pl.FP32)
     count = pl.create_tensor([1], dtype=pl.INT32)
@@ -331,7 +336,7 @@ def _moe_tp_impl(
                 x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE, shared_payload, shared_backing,
             )
     elif draft_target and MOE_INTER_LOCAL == 288:
-        if draft_gate and pl.system.available_cluster_count() == 32:
+        if draft_gate and pl.system.available_cluster_count() == 32 and pl.system.available_aiv_count() >= 32:
             shared_expert_activations_local_into(
                 x, backing, shared_w1, shared_s1, shared_w3, shared_s3, shared_payload, shared_backing,
             )
@@ -364,30 +369,26 @@ def _moe_tp_impl(
     payload = pl.create_tensor([slots * T_PAD, W2_K], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([slots, T_PAD * (W2_K // MX_GROUP)], dtype=pl.FP8E8M0)
     shared_nz: pl.Tensor[shared_w2.shape, pl.FP8E4M3FN, pl.NZ] = shared_w2[:]
-    w2_workers = pl.min(ROUTED_W2_PANELS, pl.system.available_cluster_count())
+    mixed_capacity = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
+    w2_workers = pl.min(ROUTED_W2_PANELS, mixed_capacity)
     use_pull_mesh = TP_SIZE == 8 and active_only and rows == 6 and placement == EP_REP2 and experts == 384 and topk == 6
     fuse_mx4_supported = native_mx4 and use_pull_mesh and W13_WIDE_ENABLED and W2_N == 160 and ROUTED_W2_PANELS == 32
     wire_ready = pl.system.task_invalid()
     if use_pull_mesh:
         wire_row = mesh_wire_row(rank, epoch)
-        fuse_mx4 = (
-            fuse_mx4_supported
-            and pl.system.available_cluster_count() >= ROUTED_W2_PANELS
-            and pl.system.available_aiv_count() >= 2 * ROUTED_W2_PANELS
-        )
-        if fuse_mx4:
+        if fuse_mx4_supported:
             x4 = pl.create_tensor([MX4_ROWS, D // 2], dtype=pl.UINT8)
             sx4 = pl.create_tensor([MX4_ROWS, D // MX_GROUP], dtype=pl.UINT8)
             h4 = pl.create_tensor([slots * MX4_ROWS, W2_K // 2], dtype=pl.UINT8)
             sh4 = pl.create_tensor([slots * MX4_ROWS, 96], dtype=pl.UINT8)
-            with pl.spmd(ROUTED_W2_PANELS, name_hint="expert_routed_mx4", sync_start=True) as wire_ready:
+            with pl.spmd(w2_workers, name_hint="expert_routed_mx4", sync_start=True) as wire_ready:
                 expert_routed_mx4(
                     mx4_lut, x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
                     shared_payload, shared_backing, shared_nz, shared_s2,
                     payload, scales, mesh_window, wire_row, x4, sx4, h4, sh4,
                 )
         else:
-            workers = pl.min(pl.system.available_cluster_count(), slots * ROUTED_W13_PANELS)
+            workers = pl.min(mixed_capacity, slots * ROUTED_W13_PANELS)
             with pl.spmd(workers, name_hint="expert_w13_swiglu", sync_start=True, allow_early_resolve=True):
                 payload, scales = expert_w13_swiglu(x, backing, w13, s13, active_experts, count, payload, scales)
             with pl.spmd(w2_workers, name_hint="expert_w2_combine", sync_start=True,
@@ -416,11 +417,11 @@ def _moe_tp_impl(
             )
     else:
         if draft_target:
-            draft_workers = pl.min(pl.system.available_cluster_count(), slots * 18)
+            draft_workers = pl.min(mixed_capacity, slots * 18)
             with pl.spmd(draft_workers, name_hint="draft_expert_w13_swiglu", allow_early_resolve=True):
                 payload, scales = draft_expert_w13_swiglu(x, backing, w13, s13, active_experts, count, payload, scales)
         else:
-            workers = pl.min(pl.system.available_cluster_count(), slots * ROUTED_W13_PANELS)
+            workers = pl.min(mixed_capacity, slots * ROUTED_W13_PANELS)
             with pl.spmd(workers, name_hint="expert_w13_swiglu", sync_start=True, allow_early_resolve=True):
                 payload, scales = expert_w13_swiglu(x, backing, w13, s13, active_experts, count, payload, scales)
         partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)

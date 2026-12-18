@@ -577,3 +577,145 @@ def test_sidecar_consecutive_epochs_and_failures():
             assert device.sidecar_open() == native.SidecarResult.CANCELLED
             with pytest.raises(ValueError, match="exceeds the table size"):
                 service._retire(check=True)
+
+
+def test_engram_prefetch_gates_recurrent_writes():
+    """Verify failed Engram sidecar status skips recurrent state commits while preserving guards."""
+    from pypto.debug import torch_codegen
+
+    from . import decode_metadata as state
+    from .decode_metadata import (
+        commit_drafts,
+        decode_accept,
+        store_greedy_proposal_probs,
+        store_proposal_probs,
+    )
+    from .engram_sidecar import STATUS_OFFSET
+
+    @pl.jit
+    def _engram_accept_ir_case(
+        slot_ids: pl.Tensor[[1], pl.INT32],
+        generations: pl.Tensor[[1], pl.INT32],
+        active_widths: pl.Tensor[[1], pl.INT32],
+        sampled_ids: pl.Tensor[[6, 8], pl.INT32],
+        state_tokens: pl.InOut[pl.Tensor[[1, 6], pl.INT64]],
+        state_meta: pl.InOut[pl.Tensor[[1, 16 + 5 * 129280], pl.INT32]],
+        accepted_ids: pl.Out[pl.Tensor[[1, 6], pl.INT32]],
+        accepted_counts: pl.Out[pl.Tensor[[1], pl.INT32]],
+        num_sampled: pl.Out[pl.Tensor[[1], pl.INT32]],
+        last_sampled: pl.Out[pl.Tensor[[1], pl.INT64]],
+        anchor_ids: pl.Out[pl.Tensor[[1], pl.INT64]],
+        first_query_positions: pl.Out[pl.Tensor[[1], pl.INT32]],
+        target_hidden_padded: pl.Tensor[[16, 3 * 5120], pl.BF16],
+        block_tables: pl.Tensor[[3, 1, 2], pl.INT32],
+        rope_cos_table: pl.Tensor[[64, 32], pl.FP32],
+        rope_sin_table: pl.Tensor[[64, 32], pl.FP32],
+        context_slots: pl.Out[pl.Tensor[[3, 6], pl.INT64]],
+        context_rope_cos: pl.Out[pl.Tensor[[6, 32], pl.FP32]],
+        context_rope_sin: pl.Out[pl.Tensor[[6, 32], pl.FP32]],
+        query_rope_cos: pl.Out[pl.Tensor[[5, 32], pl.FP32]],
+        query_rope_sin: pl.Out[pl.Tensor[[5, 32], pl.FP32]],
+        markov_row_indices: pl.Out[pl.Tensor[[16], pl.INT32]],
+        sidecar_state: pl.Tensor[[32], pl.UINT64],
+    ):
+        decode_accept(
+            slot_ids, generations, active_widths, sampled_ids, state_tokens, state_meta,
+            accepted_ids, accepted_counts, num_sampled, last_sampled, anchor_ids, first_query_positions,
+            target_hidden_padded, block_tables, rope_cos_table, rope_sin_table,
+            context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
+            markov_row_indices, sampled_ids, sampled_ids, False,
+            engram_sidecar_state=sidecar_state, check_engram_prefetch=True,
+        )
+        return state_tokens, state_meta, accepted_counts
+
+    # Confirm decode_accept specializes with both bank status reads in the IR.
+    accept_ir = str(_engram_accept_ir_case.specialize())
+    assert "sidecar_state" in accept_ir
+
+    @pl.jit
+    def _engram_proposal_ir_case(
+        slot_ids: pl.Tensor[[1], pl.INT32],
+        generations: pl.Tensor[[1], pl.INT32],
+        draft_ids: pl.Tensor[[1, 5], pl.INT32],
+        proposal_probs: pl.Tensor[[1, 5 * 129280], pl.FP32],
+        state_meta: pl.InOut[pl.Tensor[[1, 16 + 5 * 129280], pl.INT32]],
+        sidecar_state: pl.Tensor[[32], pl.UINT64],
+    ):
+        store_proposal_probs(
+            slot_ids, generations, state_meta, proposal_probs,
+            engram_sidecar_state=sidecar_state, check_engram_prefetch=True,
+        )
+        store_greedy_proposal_probs(
+            slot_ids, generations, state_meta, draft_ids,
+            engram_sidecar_state=sidecar_state, check_engram_prefetch=True,
+        )
+        return state_meta
+
+    assert "sidecar_state" in str(_engram_proposal_ir_case.specialize())
+
+    @pl.jit
+    def _engram_draft_commit_case(
+        slot_ids: pl.Tensor[[1], pl.INT32],
+        generations: pl.Tensor[[1], pl.INT32],
+        draft_ids: pl.Tensor[[1, 5], pl.INT32],
+        state_tokens: pl.InOut[pl.Tensor[[1, 6], pl.INT64]],
+        state_meta: pl.InOut[pl.Tensor[[1, 16 + 5 * 129280], pl.INT32]],
+        committed: pl.Out[pl.Tensor[[1], pl.INT32]],
+        sidecar_state: pl.Tensor[[32], pl.UINT64],
+    ):
+        commit_drafts(
+            slot_ids, generations, draft_ids, state_tokens, state_meta, committed, False,
+            engram_sidecar_state=sidecar_state, check_engram_prefetch=True,
+        )
+        return state_tokens, state_meta, committed
+
+    functions = {}
+    exec(torch_codegen(_engram_draft_commit_case.specialize()), functions)
+    run_case = functions["_engram_draft_commit_case"]
+
+    def make_case(bank0, bank1, *, valid=1, generation=1, expected_generation=1):
+        slot_ids = torch.tensor([0], dtype=torch.int32)
+        generations = torch.tensor([expected_generation], dtype=torch.int32)
+        draft_ids = torch.tensor([[101, 102, 103, 104, 105]], dtype=torch.int32)
+        state_tokens = torch.tensor([[11, 12, 13, 14, 15, 16]], dtype=torch.int64)
+        state_meta = torch.zeros((1, state.REJECTION_STATE_META_WIDTH), dtype=torch.int32)
+        state_meta[0, state.STATE_VALID] = valid
+        state_meta[0, state.STATE_GENERATION] = generation
+        state_meta[0, state.STATE_ANCHOR] = 7
+        state_meta[0, state.STATE_COMMITTED] = 7
+        state_meta[0, state.STATE_DRAFT_COUNT] = 0
+        state_meta[0, state.STATE_LIMIT] = 64
+        state_meta[0, state.STATE_PROPOSAL_FORMAT] = state.PROPOSAL_POINT_MASS
+        state_meta[0, state.STATE_PROPOSAL_START + 3] = 777
+        committed = torch.zeros((1,), dtype=torch.int32)
+        sidecar_state = torch.zeros((32,), dtype=torch.uint64)
+        sidecar_state[STATUS_OFFSET] = bank0
+        sidecar_state[STATUS_OFFSET + 1] = bank1
+
+        tokens_before = state_tokens.clone()
+        meta_before = state_meta.clone()
+        run_case(
+            slot_ids, generations, draft_ids,
+            state_tokens, state_meta, committed, sidecar_state,
+        )
+        return state_tokens, state_meta, tokens_before, meta_before, committed
+
+    # Any failed bank wait must leave draft tokens, draft count, and proposal metadata untouched.
+    for bank0, bank1 in ((0, 0), (0, 1), (1, 0)):
+        tokens, meta, tokens_before, meta_before, committed = make_case(bank0, bank1)
+        assert torch.equal(tokens, tokens_before)
+        assert torch.equal(meta, meta_before)
+        assert committed.item() == 0
+
+    # Existing live-slot and generation guards still block writes when both banks succeed.
+    for kwargs in (dict(valid=0), dict(generation=1, expected_generation=2)):
+        tokens, meta, tokens_before, meta_before, committed = make_case(1, 1, **kwargs)
+        assert torch.equal(tokens, tokens_before)
+        assert torch.equal(meta, meta_before)
+        assert committed.item() == 0
+
+    # Successful prefetch with both banks consumed commits draft tokens and draft count.
+    tokens, meta, _, _, committed = make_case(1, 1)
+    assert committed.item() == 1
+    assert meta[0, state.STATE_DRAFT_COUNT].item() == 5
+    assert tokens[0].tolist() == [11, 101, 102, 103, 104, 105]

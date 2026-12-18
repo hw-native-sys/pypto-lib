@@ -23,7 +23,7 @@ import torch
 
 from .config import FLASH as M
 from .config import DECODE_MAX_TOKENS, HAS_CLUSTER_LEASE, MOE_TOKENS, N_EXPERTS, TP_SIZE
-from .moe_placement import EP, EP_REP2, FULL, TP, assign_replicas, device_local_expert_slot
+from .moe_placement import EP, EP_REP2, FULL, TP, assign_experts, assign_replicas, device_local_expert_slot, local_expert_slot
 
 
 if HAS_CLUSTER_LEASE:
@@ -1102,6 +1102,99 @@ def golden_gate_select(tensors):
     tensors["count"].fill_(len(slots))
 
 
+@pl.jit
+def gate_specialized_select_test(
+    resident_logits: pl.Tensor[[6, 384], pl.FP32],
+    resident_bias: pl.Tensor[[384], pl.FP32],
+    draft_logits: pl.Tensor[[5, 128], pl.FP32],
+    draft_bias: pl.Tensor[[128], pl.FP32],
+    resident_ids: pl.Out[pl.Tensor[[1, 40], pl.INT32]],
+    resident_coeff: pl.Out[pl.Tensor[[40, T_PAD], pl.FP32]],
+    resident_count: pl.Out[pl.Tensor[[1], pl.INT32]],
+    draft_ids: pl.Out[pl.Tensor[[1, 16], pl.INT32]],
+    draft_coeff: pl.Out[pl.Tensor[[16, T_PAD], pl.FP32]],
+    draft_count: pl.Out[pl.Tensor[[1], pl.INT32]],
+):
+    resident_ws = pl.create_tensor([1, 16], dtype=pl.INT32)
+    draft_ws = pl.create_tensor([1, 16], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="init_gate_workspaces"):
+        zeros = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+        pl.store(zeros, [0, 0], resident_ws)
+        pl.store(zeros, [0, 0], draft_ws)
+    resident_count = select_compact_resident(
+        resident_logits, resident_bias, resident_ids, resident_coeff, resident_count, resident_ws, 40, 384, 1,
+    )
+    draft_count = select_compact_draft(
+        draft_logits, draft_bias, draft_ids, draft_coeff, draft_count, draft_ws, 16, 1,
+    )
+    return resident_ids, resident_coeff, resident_count, draft_ids, draft_coeff, draft_count
+
+
+def specialized_gate_test_inputs():
+    # Craft 6 target rows (384 experts) and 5 draft rows (128 experts) with repeated experts
+    # and rank-local ownership so dropping any published row fails the golden comparison.
+    resident_logits = torch.full((6, 384), -12.0)
+    resident_bias = torch.linspace(0.0, 0.05, 384)
+    # Include repeated experts (56, 17) across rows plus experts across all 8 ranks and both
+    # primary (slot < 48) and replica (slot >= 48) owners on rank 1 under 8-rank EP_REP2.
+    resident_picks = (
+        (0, 56, 1, 2, 3, 4),
+        (56, 5, 6, 7, 15, 129),
+        (1, 9, 17, 25, 33, 41),
+        (17, 57, 65, 73, 81, 112),
+        (56, 129, 137, 145, 257, 382),
+        (112, 168, 224, 280, 336, 377),
+    )
+    for row, picks in enumerate(resident_picks):
+        resident_logits[row, list(picks)] = torch.tensor([7.0, 6.0, 5.0, 4.0, 3.0, 2.0]) - 0.1 * row
+
+    draft_logits = torch.full((5, 128), -12.0)
+    draft_bias = torch.linspace(0.0, 0.05, 128)
+    # Under FULL placement, unique experts are assigned round-robin in first-appearance order:
+    # unique indices 1 (expert 1) and 9 (expert 9) belong to rank 1 for every supported TP (2, 4, 8),
+    # repeat across rows, and leave other experts on remote ranks.
+    draft_picks = (
+        (0, 1, 2),
+        (3, 4, 1),
+        (5, 6, 1),
+        (7, 8, 9),
+        (9, 10, 11),
+    )
+    for row, picks in enumerate(draft_picks):
+        draft_logits[row, list(picks)] = torch.tensor([7.0, 5.0, 3.0]) - 0.1 * row
+    return dict(
+        resident_logits=resident_logits,
+        resident_bias=resident_bias,
+        draft_logits=draft_logits,
+        draft_bias=draft_bias,
+    )
+
+
+def _golden_compact_local(logits, bias, topk, placement, experts, world_size, rank, ids_out, coeff_out, count_out):
+    indices, weights = reference_routes(logits, bias.unsqueeze(0).expand_as(logits), topk)
+    active = list(dict.fromkeys(indices.flatten().tolist()))
+    owners = assign_experts(active, placement, world_size)
+    local_experts = [e for e in active if owners[e] == rank]
+    ids_out.fill_(-1)
+    coeff_out.zero_()
+    count_out.fill_(len(local_experts))
+    for slot, expert in enumerate(local_experts):
+        ids_out[0, slot] = local_expert_slot(expert, rank, placement, experts, world_size)
+        rows, routes = (indices == expert).nonzero(as_tuple=True)
+        coeff_out[slot, rows] = weights[rows, routes]
+
+
+def golden_specialized_gate_select(tensors):
+    _golden_compact_local(
+        tensors["resident_logits"], tensors["resident_bias"], 6, EP_REP2, 384, 8, 1,
+        tensors["resident_ids"], tensors["resident_coeff"], tensors["resident_count"],
+    )
+    _golden_compact_local(
+        tensors["draft_logits"], tensors["draft_bias"], 3, FULL, 128, TP_SIZE, 1,
+        tensors["draft_ids"], tensors["draft_coeff"], tensors["draft_count"],
+    )
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -1132,3 +1225,14 @@ if __name__ == "__main__":
             actual = result.tensors[f"{prefix}_weights"][:2]
             expected = actual.new_tensor([[weight], [0.0]]).expand_as(actual)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    specialized = run(
+        fn=gate_specialized_select_test,
+        specs=operator_specs(gate_specialized_select_test, specialized_gate_test_inputs()),
+        golden_fn=golden_specialized_gate_select,
+        config=dict(backend_type="a5", execution_mode=False, device_id=args.device),
+        rtol=1e-5, atol=0,
+        compile_only=args.compile_only, runtime_dir=args.runtime_dir,
+        a5_default_runtime="host_build_graph",
+    )
+    if not specialized.passed:
+        raise SystemExit(specialized.error or 1)

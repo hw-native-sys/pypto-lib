@@ -1396,11 +1396,237 @@ def build_tensor_specs():
     return operator_specs(projection_test, initial)
 
 
+FUSED_WIRE_HEADS = 8
+FUSED_WIRE_GROUP_IN = FUSED_WIRE_HEADS * HEAD_DIM
+FUSED_WIRE_WIDTH = O_LORA
+FUSED_WIRE_ROW = 3
+
+
+@pl.jit
+def fused_wire_rank(
+    query: pl.Tensor[[T_PAD, FUSED_WIRE_GROUP_IN], pl.BF16],
+    sink: pl.Tensor[[FUSED_WIRE_HEADS], pl.FP32],
+    window: pl.Tensor[[1, WINDOW_KEYS, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[1, WINDOW_KEYS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_ids: pl.Tensor[[T_PAD, WINDOW_KEYS], pl.INT32],
+    compressed_ids: pl.Tensor[[T_PAD, INDEX_TOPK], pl.INT32],
+    wa: pl.Tensor[[FUSED_WIRE_GROUP_IN, O_LORA], pl.FP8E4M3FN],
+    sa: pl.Tensor[[FUSED_WIRE_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
+    wb: pl.Tensor[[FUSED_WIRE_WIDTH, D], pl.FP8E4M3FN],
+    sb: pl.Tensor[[FUSED_WIRE_WIDTH // 32, D], pl.FP8E8M0],
+    cos: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
+    sin: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
+    residual: pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32],
+    post: pl.Tensor[[T_PAD, HC_MULT], pl.FP32],
+    comb: pl.Tensor[[T_PAD, HC_MULT, HC_MULT], pl.FP32],
+    mesh_window: pld.DistributedTensor,
+    mesh_signal: pld.DistributedTensor,
+    wire_partial: pl.Out[pl.Tensor[[TEST_TOKENS, D], pl.BF16]],
+    reduced_output: pl.Out[pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32]],
+    exercised: pl.Out[pl.Tensor[[1], pl.INT32]],
+    rank: pl.Scalar[pl.INT32],
+):
+    """Exercise the TP8-shaped fused attention-to-output wire extern and reduce its output."""
+    clusters = pl.system.available_cluster_count()
+    aivs = pl.system.available_aiv_count()
+    wire_row = pl.cast(FUSED_WIRE_ROW, pl.INDEX)
+    with pl.spmd(pl.min(D // O_OUT_TILE, aivs), name_hint="seed_wire_sentinel") as seeded:
+        worker = pl.tile.get_block_idx()
+        stride = pl.tile.get_block_num()
+        sentinel = pl.tile.full([TEST_TOKENS, O_OUT_TILE], dtype=pl.BF16, value=7.0)
+        for panel in pl.range(worker, D // O_OUT_TILE, stride):
+            pl.store(sentinel, [wire_row, panel * O_OUT_TILE], mesh_window)
+    padded_partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+    if clusters >= D // O_OUT_TILE and aivs >= 2 * (D // O_OUT_TILE):
+        partials = pl.create_tensor([30, SPARSE_COMPACT_PARTIAL_STRIDE], dtype=pl.FP32)
+        payload = pl.create_tensor([T_PAD, FUSED_WIRE_GROUP_IN], dtype=pl.FP8E4M3FN)
+        scales = pl.create_tensor([1, T_PAD * (FUSED_WIRE_GROUP_IN // 32)], dtype=pl.FP8E8M0)
+        quant = pl.create_tensor([T_PAD, FUSED_WIRE_WIDTH], dtype=pl.FP8E4M3FN)
+        scales_b = pl.create_tensor([1, T_PAD * (FUSED_WIRE_WIDTH // 32)], dtype=pl.FP8E8M0)
+        wa_nz: pl.Tensor[[FUSED_WIRE_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = wa[:, :]
+        wb_nz: pl.Tensor[[FUSED_WIRE_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wb[:, :]
+        with pl.spmd(32, name_hint="mk1_attend_back_wire", sync_start=True,
+                     allow_early_resolve=True, deps=[seeded]) as wire_done:
+            _mk1_attend_back_wire_ext(
+                query, sink, window, compressed, window_ids, compressed_ids,
+                wa_nz, sa, wb_nz, sb, cos, sin, partials, mesh_window,
+                payload, scales, quant, scales_b,
+                pl.cast(TEST_TOKENS, pl.INT32), pl.cast(FUSED_WIRE_HEADS, pl.INT32),
+                pl.cast(WINDOW_KEYS, pl.INT32), pl.cast(INDEX_TOPK, pl.INT32),
+                pl.cast(4, pl.INT32), wire_row, pl.cast(TEST_TOKENS, pl.INT32),
+            )
+        with pl.spmd(pl.min(D // O_OUT_TILE, aivs), name_hint="read_wire_partial", deps=[wire_done]):
+            worker = pl.tile.get_block_idx()
+            stride = pl.tile.get_block_num()
+            zero_pad = pl.tile.full([T_PAD - TEST_TOKENS, O_OUT_TILE], dtype=pl.BF16, value=0.0)
+            for panel in pl.range(worker, D // O_OUT_TILE, stride):
+                col = panel * O_OUT_TILE
+                tile = pl.load(mesh_window, [wire_row, col], [TEST_TOKENS, O_OUT_TILE])
+                pl.store(tile, [0, col], wire_partial)
+                pl.store(tile, [0, col], padded_partial)
+                pl.store(zero_pad, [TEST_TOKENS, col], padded_partial)
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="mark_fused_wire_ran"):
+            pl.write(exercised, [0], pl.cast(1, pl.INT32))
+    else:
+        with pl.spmd(pl.min(D // O_OUT_TILE, aivs), name_hint="zero_wire_skipped", deps=[seeded]):
+            worker = pl.tile.get_block_idx()
+            stride = pl.tile.get_block_num()
+            zeros = pl.tile.full([T_PAD, O_OUT_TILE], dtype=pl.BF16, value=0.0)
+            zeros_active = pl.tile.full([TEST_TOKENS, O_OUT_TILE], dtype=pl.BF16, value=0.0)
+            for panel in pl.range(worker, D // O_OUT_TILE, stride):
+                col = panel * O_OUT_TILE
+                pl.store(zeros_active, [0, col], wire_partial)
+                pl.store(zeros, [0, col], padded_partial)
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="mark_fused_wire_skipped"):
+            pl.write(exercised, [0], pl.cast(0, pl.INT32))
+    dummy_sq = pl.create_tensor([1, 1], dtype=pl.FP32)
+    all_reduce_mesh_hc_post_collapse(
+        padded_partial, residual, post, comb, reduced_output, mesh_window, mesh_signal, rank, 2, TEST_TOKENS,
+        post, padded_partial, dummy_sq, False, collapse=False,
+        draft_hidden=padded_partial, draft_column=0, draft_rows=0, emit_draft=False,
+    )
+    anchor = pl.reshape(reduced_output, [T_PAD * HC_MULT * D])
+    clear_mesh_signals(anchor, mesh_signal)
+    return wire_partial, reduced_output, exercised
+
+
+@pl.jit.host
+def fused_wire_test(
+    query: pl.Tensor[[TP_SIZE, T_PAD, FUSED_WIRE_GROUP_IN], pl.BF16],
+    sink: pl.Tensor[[TP_SIZE, FUSED_WIRE_HEADS], pl.FP32],
+    window: pl.Tensor[[1, WINDOW_KEYS, 1, WINDOW_CACHE_BYTES], pl.UINT8],
+    compressed: pl.Tensor[[1, WINDOW_KEYS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
+    window_ids: pl.Tensor[[T_PAD, WINDOW_KEYS], pl.INT32],
+    compressed_ids: pl.Tensor[[T_PAD, INDEX_TOPK], pl.INT32],
+    wa: pl.Tensor[[TP_SIZE, FUSED_WIRE_GROUP_IN, O_LORA], pl.FP8E4M3FN],
+    sa: pl.Tensor[[TP_SIZE, FUSED_WIRE_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
+    wb: pl.Tensor[[TP_SIZE, FUSED_WIRE_WIDTH, D], pl.FP8E4M3FN],
+    sb: pl.Tensor[[TP_SIZE, FUSED_WIRE_WIDTH // 32, D], pl.FP8E8M0],
+    cos: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
+    sin: pl.Tensor[[T_PAD, ROPE_DIM // 2], pl.FP32],
+    residual: pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32],
+    post: pl.Tensor[[T_PAD, HC_MULT], pl.FP32],
+    comb: pl.Tensor[[T_PAD, HC_MULT, HC_MULT], pl.FP32],
+    wire_partial: pl.Out[pl.Tensor[[TP_SIZE, TEST_TOKENS, D], pl.BF16]],
+    reduced_output: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, HC_MULT, D], pl.FP32]],
+    exercised: pl.Out[pl.Tensor[[TP_SIZE, 1], pl.INT32]],
+):
+    mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
+    mesh_signal_buf = pld.alloc_window_buffer([TP_SIZE, 32], dtype=pl.INT32)
+    for rank in pl.range(TP_SIZE):
+        mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
+        mesh_signal = pld.window(mesh_signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
+        fused_wire_rank(
+            query[rank], sink[rank], window, compressed, window_ids, compressed_ids,
+            wa[rank], sa[rank], wb[rank], sb[rank], cos, sin, residual, post, comb,
+            mesh_window, mesh_signal, wire_partial[rank], reduced_output[rank], exercised[rank], rank, device=rank,
+        )
+
+
+def build_fused_wire_specs():
+    from .quant import pack_fp4_e2m1, unpack_quantized_cache
+    from .validation import operator_specs, small_fp8, small_scale
+
+    rows = torch.arange(T_PAD)[:, None]
+    heads = torch.arange(TP_SIZE * FUSED_WIRE_HEADS).reshape(TP_SIZE, 1, FUSED_WIRE_HEADS)
+    gains = ((3 * heads + 5 * rows) % 16 * 2 + 1) / 256
+    query = gains.bfloat16().repeat_interleave(HEAD_DIM, dim=-1)
+    turns = (rows + torch.arange(ROPE_DIM // 2)) % 4
+    cos = torch.tensor([1.0, 0.0, -1.0, 0.0])[turns]
+    sin = torch.tensor([0.0, 1.0, 0.0, -1.0])[turns]
+    keys = torch.arange(WINDOW_KEYS)[:, None]
+    codes = 1 + (keys + torch.arange(HEAD_DIM) // 64) % 7
+    key_scales = 2.0 ** (keys // T_PAD - 5)
+    window = torch.empty(1, WINDOW_KEYS, 1, WINDOW_CACHE_BYTES, dtype=torch.uint8)
+    compressed = torch.empty(1, WINDOW_KEYS, 1, COMPRESSED_CACHE_BYTES, dtype=torch.uint8)
+    for cache, fp4 in ((window, False), (compressed, True)):
+        data, scales = unpack_quantized_cache(cache, fp4)
+        data[0, :, 0] = pack_fp4_e2m1(codes) if fp4 else codes
+        scales[0, :, 0] = key_scales
+    indices = torch.full((T_PAD, 5, WINDOW_KEYS), -1, dtype=torch.int32)
+    for part, count in enumerate((1, 3, 0, 2, 4)):
+        indices[:, part, :count] = rows + part * T_PAD
+    sink = torch.linspace(-0.75, 0.75, TP_SIZE * FUSED_WIRE_HEADS).reshape(TP_SIZE, FUSED_WIRE_HEADS)
+    initial = dict(
+        query=query, sink=sink, window=window, compressed=compressed,
+        window_ids=indices[:, 0].contiguous(), compressed_ids=indices[:, 1:].flatten(1).contiguous(),
+        cos=cos, sin=sin, residual=torch.randn, post=torch.rand, comb=torch.rand,
+    )
+    initial["sa"] = lambda: small_scale((TP_SIZE, FUSED_WIRE_GROUP_IN // 32, O_LORA))
+    initial["sb"] = lambda: small_scale((TP_SIZE, FUSED_WIRE_WIDTH // 32, D))
+    initial["wa"] = lambda: small_fp8((TP_SIZE, FUSED_WIRE_GROUP_IN, O_LORA))
+    initial["wb"] = lambda: small_fp8((TP_SIZE, FUSED_WIRE_WIDTH, D))
+    return operator_specs(fused_wire_test, initial)
+
+
+def golden_fused_wire(tensors):
+    from .comm_mesh import golden_mesh
+    from .hc import golden_hc_post
+    from .quant import unpack_fp4_e2m1, unpack_quantized_cache
+
+    keys = []
+    masks = []
+    for name in ("window", "compressed"):
+        ids = tensors[name + "_ids"][:TEST_TOKENS].long()
+        data, scale = unpack_quantized_cache(tensors[name][0, :, 0], name == "compressed")
+        if name == "compressed":
+            data = unpack_fp4_e2m1(data)
+        values = data.float() * scale.float().repeat_interleave(HEAD_DIM // scale.shape[-1], -1)
+        keys.append(values[ids.clamp_min(0)])
+        masks.append(ids < 0)
+    kv = torch.cat(keys, 1)
+    query = tensors["query"][:, :TEST_TOKENS].unflatten(-1, (FUSED_WIRE_HEADS, HEAD_DIM)).float()
+    scores = (query @ kv.transpose(1, 2)) * HEAD_DIM**-0.5
+    scores.masked_fill_(torch.cat(masks, 1)[:, None, :], -torch.inf)
+    sink = tensors["sink"][:, None, :, None].expand(-1, TEST_TOKENS, -1, 1)
+    weights = torch.cat((scores, sink), -1).softmax(-1)[..., :-1]
+    attended = (weights @ kv).bfloat16()
+    partials = []
+    for rank in range(TP_SIZE):
+        padded_att = torch.zeros(T_PAD, FUSED_WIRE_HEADS, HEAD_DIM, dtype=torch.bfloat16)
+        padded_att[:TEST_TOKENS] = attended[rank]
+        wa, sa, wb, sb = (tensors[name][rank] for name in ("wa", "sa", "wb", "sb"))
+        latent = golden_o_latent(padded_att, tensors["cos"], tensors["sin"], wa, sa)
+        latent[TEST_TOKENS:] = 0
+        partial = golden_mxfp8_linear_grouped_sum(latent, unpack_fp8_nz(wb), sb, output_dtype=torch.bfloat16)
+        tensors["wire_partial"][rank] = partial[:TEST_TOKENS]
+        partials.append(partial)
+    summed = golden_mesh(partials)
+    summed[TEST_TOKENS:] = 0
+    tensors["reduced_output"][:] = golden_hc_post(summed, tensors["residual"], tensors["post"], tensors["comb"])
+    tensors["exercised"].fill_(1)
+
+
+def _compare_fused_wire_output(actual, expected, *, actual_outputs, rtol=0.012, atol=0.012, **kwargs):
+    if actual_outputs["exercised"].eq(0).all():
+        return True, "skipped on allocation below 32 clusters / 64 AIVs"
+    if actual.abs().max().item() == 0:
+        return False, "fused wire output is unexpectedly zero"
+    if not torch.allclose(actual.float(), expected.float(), rtol=rtol, atol=atol):
+        max_diff = (actual.float() - expected.float()).abs().max().item()
+        return False, f"fused wire output mismatch (max_diff={max_diff:.6f})"
+    return True, "ok"
+
+
+def _compare_fused_wire_exercised(actual, expected, **kwargs):
+    if actual.eq(0).all() or actual.eq(1).all():
+        return True, f"exercised={actual[0].item()}"
+    return False, f"inconsistent exercised flags across ranks: {actual.tolist()}"
+
+
 def validate():
     from .validation import exact_fp8_bytes, run_operator
 
     run_operator(projection_test, build_tensor_specs, golden_projection, rtol=0.012, atol=0.012,
                  compare_fn={"latent_scales": exact_fp8_bytes})
+    run_operator(
+        fused_wire_test, build_fused_wire_specs, golden_fused_wire, rtol=0.012, atol=0.012,
+        compare_fn={
+            "wire_partial": _compare_fused_wire_output,
+            "reduced_output": _compare_fused_wire_output,
+            "exercised": _compare_fused_wire_exercised,
+        },
+    )
 
 
 if __name__ == "__main__":

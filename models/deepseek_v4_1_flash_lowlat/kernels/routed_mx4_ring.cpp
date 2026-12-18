@@ -186,7 +186,7 @@ static_assert(48*384*4 <= w13_up_address<384> && w13_up_address<384> + 48*384*4 
 
 static_assert(L1Stages == 2 || L1Stages == 4);
 constexpr int X4 = 16, S4 = 17, H4 = 18, HS4 = 19, WireRow = 20;
-constexpr int Wake = 11, Release = 15;
+constexpr int PanelDone = 10, Wake = 11, Release = 15;
 constexpr uint64_t WeightL1 = 135168;
 constexpr uint64_t ScaleL1 = 225280 + (L1Stages-2)*40960;
 constexpr uint64_t GateRaw = 0, UpRaw = 36864;
@@ -822,10 +822,10 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
     }
     pipe_barrier(PIPE_ALL);
     PHASE(3);
-    const auto prime_w2_head = [&](int slot) __aicore__ {
+    const auto prime_w2_head = [&](int panel, int slot) __aicore__ {
         const int expert = ids[slot];
-        auto* weight = ptr_of<uint8_t>(args, ARG_W2) + expert*W2_EXPERT_BYTES + block*(W2_K*W2_N/2);
-        auto* scales = ptr_of<E8>(args, ARG_S2) + expert*S2_EXPERT_STRIDE + block*(W2_K/32*W2_N);
+        auto* weight = ptr_of<uint8_t>(args, ARG_W2) + expert*W2_EXPERT_BYTES + panel*(W2_K*W2_N/2);
+        auto* scales = ptr_of<E8>(args, ARG_S2) + expert*S2_EXPERT_STRIDE + panel*(W2_K/32*W2_N);
         if constexpr (MX4_W2_BULK) {
             const int bank = slot & 1;
             WeightDma<W2_K, W2_N, W2_N>::prime<false>(
@@ -839,7 +839,7 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
     if constexpr (!MX4_EARLY_SHARED) {
         if (shared_prime23) {
             static_assert(WholeW2Base >= 58432);
-            aic_compute_shared_w2_with_prefetch(args, block*W2_N, [&]() __aicore__ { prime_w2_head(0); });
+            aic_compute_shared_w2_with_prefetch(args, block*W2_N, [&]() __aicore__ { prime_w2_head(block, 0); });
             set_flag(PIPE_M, PIPE_FIX, EVENT_ID7);
             wait_flag(PIPE_M, PIPE_FIX, EVENT_ID7);
         } else {
@@ -851,27 +851,30 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
     const bool tail_prime = MX4_W2_DURING_W13_TAIL && used == 4 && block%panels >= large;
     if (tail_prime) {
         for (int slot = 0; slot < MX4_W2_TAIL_EXPERTS; ++slot) {
-            prime_w2_head(slot);
+            prime_w2_head(block, slot);
         }
     }
     const bool whole_before_join = MX4_W2_BULK && MX4_E4_WHOLE_BEFORE_JOIN && used == 4;
     if (shared_prime23) {
         sync_mix_without_aic_drain();
     } else if (whole_before_join) {
-        prime_w2_head(0);
+        prime_w2_head(block, 0);
         sync_mix_without_aic_drain();
     } else {
         SYNCALL<SyncCoreType::Mix>();
     }
     PHASE(5);
     if (used >= ExactW2MinRoutes) {
-        exact_w2_cube(args, block, used);
+        #pragma clang loop unroll(disable)
+        for (int panel = block; panel < W2_PANELS; panel += workers) {
+            exact_w2_cube(args, panel, used, panel == block, panel + workers < W2_PANELS);
+        }
         SYNCALL<SyncCoreType::Mix>();
         return;
     }
     if constexpr (MX4_EARLY_W2) {
         if (used > 0 && !tail_prime && !whole_before_join && !shared_prime23) {
-            prime_w2_head(0);
+            prime_w2_head(block, 0);
         }
     }
     const bool folded_scales = MX4_FOLD_W2_SPLIT && (used <= 3 || aligned4 || (MX4_E4_PAIR_SCALE && balanced));
@@ -879,12 +882,6 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
         SYNCALL<SyncCoreType::Mix>();
     }
     PHASE(6);
-
-    if constexpr (!MX4_EARLY_SHARED) {
-        shared_to_vector();
-    }
-    set_intra_block(PIPE_FIX, W2_RES_SHARED);
-    set_intra_block(PIPE_FIX, W2_RES_SHARED + LANE_OFF);
 
     using Acc = TileAcc<float, Rows, W2_N, ActiveRows, W2_N>;
     using Vec = Tile<TileType::Vec, float, Rows, W2_N, BLayout::RowMajor, Rows, W2_N, SLayout::NoneBox, 512>;
@@ -894,86 +891,106 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
                               MX4_W2_ACT_AHEAD ? (slot & 1)*W2ActBankBytes : 0,
                               aligned4);
     };
-    if constexpr (MX4_W2_ACT_AHEAD) {
-        if (used > 0) {
-            stage_w2_activation(0);
+    #pragma clang loop unroll(disable)
+    for (int panel = block; panel < W2_PANELS; panel += workers) {
+        if (panel != block) {
+            aic_compute_shared_w2_preloaded(args, panel*W2_N);
+            if (used > 0) {
+                prime_w2_head(panel, 0);
+            }
+            pipe_barrier(PIPE_ALL);
+            shared_to_vector();
+        } else if constexpr (!MX4_EARLY_SHARED) {
+            shared_to_vector();
         }
-    }
-    for (int slot = 0; slot < used; ++slot) {
-        PHASE(7+3*slot);
-        const int expert = ids[slot];
-        auto* weight = ptr_of<uint8_t>(args, ARG_W2) + expert*W2_EXPERT_BYTES + block*(W2_K*W2_N/2);
-        auto* scales = ptr_of<E8>(args, ARG_S2) + expert*S2_EXPERT_STRIDE + block*(W2_K/32*W2_N);
-        if constexpr (MX4_W2_BULK) {
-            // Slot+1 reuses slot-1's weight bank. When A is not double
-            // buffered, the next load of A also reuses the previous slot.
-            // FIX readiness alone does not order that MTE2 overwrite.
-            if (slot > 0 && (!MX4_W2_ACT_AHEAD || slot+1 < used)) {
-                set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-                wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        set_intra_block(PIPE_FIX, W2_RES_SHARED);
+        set_intra_block(PIPE_FIX, W2_RES_SHARED + LANE_OFF);
+
+        if constexpr (MX4_W2_ACT_AHEAD) {
+            if (used > 0) {
+                stage_w2_activation(0);
             }
         }
-        if constexpr (!MX4_W2_ACT_AHEAD) {
-            stage_w2_activation(slot);
-        }
-        // Hold the previous FIX source until the next Cube has completed.
-        const uint64_t acc_addr = 65536 + (MX4_DELAY_RELEASE ? (slot & 1)*32768 : 0);
-        const event_t acc_free = static_cast<event_t>(slot & 1);
-        if constexpr (MX4_W2_BULK && MX4_DELAY_RELEASE) {
-            if (slot >= 2) {
-                wait_flag(PIPE_FIX, PIPE_M, acc_free);
-            }
-        }
-        const bool tail_slot = tail_prime && slot < MX4_W2_TAIL_EXPERTS;
-        const bool primed = tail_slot || (MX4_EARLY_W2 && slot == 0);
-        if constexpr (MX4_W2_BULK) {
-            const int bank = slot & 1;
-            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-            if (slot+1 < used) {
-                prime_w2_head(slot+1);
-                if constexpr (MX4_W2_ACT_AHEAD) {
-                    stage_w2_activation(slot+1);
+        for (int slot = 0; slot < used; ++slot) {
+            PHASE(7+3*slot);
+            const int expert = ids[slot];
+            auto* weight = ptr_of<uint8_t>(args, ARG_W2) + expert*W2_EXPERT_BYTES + panel*(W2_K*W2_N/2);
+            auto* scales = ptr_of<E8>(args, ARG_S2) + expert*S2_EXPERT_STRIDE + panel*(W2_K/32*W2_N);
+            if constexpr (MX4_W2_BULK) {
+                // Slot+1 reuses slot-1's weight bank. When A is not double
+                // buffered, the next load of A also reuses the previous slot.
+                // FIX readiness alone does not order that MTE2 overwrite.
+                if (slot > 0 && (!MX4_W2_ACT_AHEAD || slot+1 < used)) {
+                    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+                    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
                 }
             }
-            gemm<W2_K, W2_N, W2_N>(weight, scales, 0, acc_addr, true,
-                                  WholeW2Base+bank*WholeW2Bytes, WholeW2Scales+bank*WholeW2ScaleBytes,
-                                  MX4_W2_ACT_AHEAD ? bank*W2ActBankBytes : 0);
-        } else {
-            gemm<W2_K, W2_N, W2_N>(weight, scales, 0, acc_addr, primed,
-                                  tail_slot ? w2_tail_head_weight(slot) : WeightL1,
-                                  tail_slot ? w2_tail_head_scale(slot) : ScaleL1);
+            if constexpr (!MX4_W2_ACT_AHEAD) {
+                stage_w2_activation(slot);
+            }
+            // Hold the previous FIX source until the next Cube has completed.
+            const uint64_t acc_addr = 65536 + (MX4_DELAY_RELEASE ? (slot & 1)*32768 : 0);
+            const event_t acc_free = static_cast<event_t>(slot & 1);
+            if constexpr (MX4_W2_BULK && MX4_DELAY_RELEASE) {
+                if (slot >= 2) {
+                    wait_flag(PIPE_FIX, PIPE_M, acc_free);
+                }
+            }
+            const bool tail_slot = panel == block && tail_prime && slot < MX4_W2_TAIL_EXPERTS;
+            const bool primed = panel == block ? (tail_slot || (MX4_EARLY_W2 && slot == 0)) : (slot == 0);
+            if constexpr (MX4_W2_BULK) {
+                const int bank = slot & 1;
+                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+                if (slot+1 < used) {
+                    prime_w2_head(panel, slot+1);
+                    if constexpr (MX4_W2_ACT_AHEAD) {
+                        stage_w2_activation(slot+1);
+                    }
+                }
+                gemm<W2_K, W2_N, W2_N>(weight, scales, 0, acc_addr, true,
+                                      WholeW2Base+bank*WholeW2Bytes, WholeW2Scales+bank*WholeW2ScaleBytes,
+                                      MX4_W2_ACT_AHEAD ? bank*W2ActBankBytes : 0);
+            } else {
+                gemm<W2_K, W2_N, W2_N>(weight, scales, 0, acc_addr, primed,
+                                      tail_slot ? w2_tail_head_weight(slot) : WeightL1,
+                                      tail_slot ? w2_tail_head_scale(slot) : ScaleL1);
+            }
+            PHASE(8+3*slot);
+            if constexpr (MX4_DELAY_RELEASE) {
+                if (slot > 0) {
+                    wait_intra_block(PIPE_FIX, Release);
+                }
+            }
+            Acc acc; TASSIGN(acc, acc_addr);
+            Vec vec; TASSIGN(vec, W2Raw);
+            TMOV<Vec, Acc, AccToVecMode::SingleModeVec0, ReluPreMode::NoRelu>(vec, acc);
+            set_intra_block(PIPE_FIX, Wake);
+            if constexpr (!MX4_DELAY_RELEASE) {
+                wait_intra_block(PIPE_FIX, Release);
+            }
+            if constexpr (MX4_W2_BULK && !MX4_DELAY_RELEASE) {
+                // A single L0C bank needs FIX completion before Cube reuses it.
+                set_flag(PIPE_FIX, PIPE_M, EVENT_ID6);
+                wait_flag(PIPE_FIX, PIPE_M, EVENT_ID6);
+            }
+            if constexpr (MX4_W2_BULK && MX4_DELAY_RELEASE) {
+                if (slot+2 < used) {
+                    set_flag(PIPE_FIX, PIPE_M, acc_free);
+                }
+            }
+            PHASE(9+3*slot);
         }
-        PHASE(8+3*slot);
         if constexpr (MX4_DELAY_RELEASE) {
-            if (slot > 0) {
+            if (used > 0) {
                 wait_intra_block(PIPE_FIX, Release);
             }
         }
-        Acc acc; TASSIGN(acc, acc_addr);
-        Vec vec; TASSIGN(vec, W2Raw);
-        TMOV<Vec, Acc, AccToVecMode::SingleModeVec0, ReluPreMode::NoRelu>(vec, acc);
-        set_intra_block(PIPE_FIX, Wake);
-        if constexpr (!MX4_DELAY_RELEASE) {
-            wait_intra_block(PIPE_FIX, Release);
-        }
-        if constexpr (MX4_W2_BULK && !MX4_DELAY_RELEASE) {
-            // A single L0C bank needs FIX completion before Cube reuses it.
-            set_flag(PIPE_FIX, PIPE_M, EVENT_ID6);
-            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID6);
-        }
-        if constexpr (MX4_W2_BULK && MX4_DELAY_RELEASE) {
-            if (slot+2 < used) {
-                set_flag(PIPE_FIX, PIPE_M, acc_free);
-            }
-        }
-        PHASE(9+3*slot);
-    }
-    if constexpr (MX4_DELAY_RELEASE) {
-        if (used > 0) {
-            wait_intra_block(PIPE_FIX, Release);
+        pipe_barrier(PIPE_ALL);
+        if (panel + workers < W2_PANELS) {
+            wait_intra_block(PIPE_FIX, PanelDone);
+            wait_intra_block(PIPE_FIX, PanelDone + LANE_OFF);
         }
     }
-    pipe_barrier(PIPE_ALL);
     PHASE(23);
     PHASE_SAVE(block);
     SYNCALL<SyncCoreType::Mix>();
@@ -1533,6 +1550,8 @@ __aicore__ inline void publish_local_scales(__gm__ int64_t* args, int slot, int 
                     break;
                 }
                 if (static_cast<uint64_t>(get_sys_cnt()) >= deadline) {
+                    // Fail the task instead of leaving boundary scale pairs unwritten before down-projection.
+                    trap();
                     return;
                 }
             }
@@ -1686,9 +1705,11 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
     const bool fold_payload = MX4_FOLD_W2_SPLIT && (used <= 4 || balanced);
     const bool fold_scales = MX4_FOLD_W2_SPLIT && (used <= 3 || aligned4 || (MX4_E4_PAIR_SCALE && balanced));
     if constexpr (MX4_E4_PAIR_SCALE) {
-        if (balanced && (block & 1) && lane == 0) {
+        if (balanced && lane == 0) {
             for (int job = block; job < used*panels; job += workers) {
-                write_boundary_flag(boundary_flag(boundary_record(args, job/panels, (job%panels)/2)), 0);
+                if (job & 1) {
+                    write_boundary_flag(boundary_flag(boundary_record(args, job/panels, (job%panels)/2)), 0);
+                }
             }
         }
     }
@@ -1709,17 +1730,23 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
         constexpr int Stripe = 1024;
         constexpr int Stripes = D/Stripe;
         static_assert(D%Stripe == 0 && Stripe/32 == 32);
-        if (worker < TokenRows*Stripes && used > 0) {
-            const int token = worker/Stripes;
-            const int offset = (worker%Stripes)*Stripe;
-            split<Stripe, false, D>(ptr_of<uint8_t>(args, ARG_X) + offset,
-                                    ptr_of<uint8_t>(args, ARG_SX) + offset/32*T_PAD,
-                                    ptr_of<uint8_t>(args, X4) + offset/2,
-                                    ptr_of<uint8_t>(args, S4) + offset/32, table, token);
+        if (used > 0) {
+            #pragma clang loop unroll(disable)
+            for (int idx = worker; idx < TokenRows*Stripes; idx += 2*workers) {
+                const int token = idx/Stripes;
+                const int offset = (idx%Stripes)*Stripe;
+                split<Stripe, false, D>(ptr_of<uint8_t>(args, ARG_X) + offset,
+                                        ptr_of<uint8_t>(args, ARG_SX) + offset/32*T_PAD,
+                                        ptr_of<uint8_t>(args, X4) + offset/2,
+                                        ptr_of<uint8_t>(args, S4) + offset/32, table, token);
+            }
         }
-    } else if (worker < TokenRows && used > 0) {
-        split<D>(ptr_of<uint8_t>(args, ARG_X), ptr_of<uint8_t>(args, ARG_SX),
-                 ptr_of<uint8_t>(args, X4), ptr_of<uint8_t>(args, S4), table, worker);
+    } else if (used > 0) {
+        #pragma clang loop unroll(disable)
+        for (int token = worker; token < TokenRows; token += 2*workers) {
+            split<D>(ptr_of<uint8_t>(args, ARG_X), ptr_of<uint8_t>(args, ARG_SX),
+                     ptr_of<uint8_t>(args, X4), ptr_of<uint8_t>(args, S4), table, token);
+        }
     }
     PHASE(1);
     SYNCALL<SyncCoreType::Mix>();
@@ -1789,7 +1816,7 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
     SYNCALL<SyncCoreType::Mix>();
     PHASE(5);
     if (used >= ExactW2MinRoutes) {
-        exact_w2_vector(args, block, lane, used);
+        exact_w2_vector(args, block, workers, lane, used);
         SYNCALL<SyncCoreType::Mix>();
         return;
     }
@@ -1823,27 +1850,33 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
         SYNCALL<SyncCoreType::Mix>();
     }
     PHASE(6);
-    wait_intra_block(PIPE_V, W2_RES_SHARED);
-    if (lane == 0) {
-        using Raw = Tile<TileType::Vec, float, Rows, W2_N, BLayout::RowMajor, Rows, W2_N, SLayout::NoneBox, 512>;
-        using Result = Tile<TileType::Vec, float, HALF_M, W2_N, BLayout::RowMajor, HALF_M, W2_N, SLayout::NoneBox, 512>;
-        using Coeff = Tile<TileType::Vec, float, 1, HALF_M, BLayout::RowMajor, 1, HALF_M, SLayout::NoneBox, 512>;
-        using CoeffGM = GlobalTensor<float, Shape<1,1,1,1,HALF_M>, pto::Stride<16,16,16,16,1>, Layout::ND>;
-        Raw raw; TASSIGN(raw, W2Raw);
-        Result result; TASSIGN(result, W2Reduced);
-        for (int slot = 0; slot < used; ++slot) {
-            Coeff coeff; TASSIGN(coeff, W2_COEFF_UB + slot*HALF_M*sizeof(float));
-            CoeffGM gm_coeff(ptr_of<float>(args, ARG_COEFF) + slot*T_PAD);
-            TLOAD(coeff, gm_coeff);
-            set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            wait_intra_block(PIPE_V, Wake);
-            reduce_components<W2_N, HALF_M, Raw, Result>(result.data(), raw.data());
-            wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            aiv_w2_combine_slot(slot, W2Reduced);
-            set_intra_block(PIPE_V, Release);
+    #pragma clang loop unroll(disable)
+    for (int panel = block; panel < W2_PANELS; panel += workers) {
+        wait_intra_block(PIPE_V, W2_RES_SHARED);
+        if (lane == 0) {
+            using Raw = Tile<TileType::Vec, float, Rows, W2_N, BLayout::RowMajor, Rows, W2_N, SLayout::NoneBox, 512>;
+            using Result = Tile<TileType::Vec, float, HALF_M, W2_N, BLayout::RowMajor, HALF_M, W2_N, SLayout::NoneBox, 512>;
+            using Coeff = Tile<TileType::Vec, float, 1, HALF_M, BLayout::RowMajor, 1, HALF_M, SLayout::NoneBox, 512>;
+            using CoeffGM = GlobalTensor<float, Shape<1,1,1,1,HALF_M>, pto::Stride<16,16,16,16,1>, Layout::ND>;
+            Raw raw; TASSIGN(raw, W2Raw);
+            Result result; TASSIGN(result, W2Reduced);
+            for (int slot = 0; slot < used; ++slot) {
+                Coeff coeff; TASSIGN(coeff, W2_COEFF_UB + slot*HALF_M*sizeof(float));
+                CoeffGM gm_coeff(ptr_of<float>(args, ARG_COEFF) + slot*T_PAD);
+                TLOAD(coeff, gm_coeff);
+                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                wait_intra_block(PIPE_V, Wake);
+                reduce_components<W2_N, HALF_M, Raw, Result>(result.data(), raw.data());
+                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+                aiv_w2_combine_slot(slot, W2Reduced);
+                set_intra_block(PIPE_V, Release);
+            }
+        }
+        aiv_w2_store_wire(ptr_of<BF16>(args, ARG_PARTIAL), args[WireRow], lane*HALF_M, panel, W2_TOTAL_UB);
+        if (panel + workers < W2_PANELS) {
+            set_intra_block(PIPE_V, PanelDone);
         }
     }
-    aiv_w2_store_wire(ptr_of<BF16>(args, ARG_PARTIAL), args[WireRow], lane*HALF_M, block, W2_TOTAL_UB);
 #ifdef MX4_PIPE_MARKS
     // The diagnostic last mark must follow actual store completion.
     set_flag(PIPE_MTE3, PIPE_S, EVENT_ID6);
