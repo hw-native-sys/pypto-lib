@@ -205,7 +205,22 @@ def _core(kernel):
     )
 
 
-def link(output, specs):
+def _pack(signature, function, binary, children):
+    """Keep the layer-chain AIV at the same position in both images."""
+
+    def pack(code):
+        return ChipCallable.build(signature=signature, func_name=function, binary=code, children=children)
+
+    # The measured layout puts the last child at byte 16 modulo 128
+    # relative to the start of the orchestration ELF. Earlier kernels
+    # vary in size across sampling policies. Only pad the ELF tail.
+    binary += bytes(-len(binary) % 16)
+    program = pack(binary)
+    shift = (16 - program.child_offset(program.child_count - 1)) % 128
+    return pack(binary + bytes(shift)) if shift else program
+
+
+def link(output, specs, *, placement=None):
     path = output / "step"
     signal, contexts = rank_layout(path, specs)
     record = read_prebuilt(path, "a5", BuildKind.DISTRIBUTED)["decode_fwd_rank"]
@@ -253,18 +268,11 @@ def link(output, specs):
             extra_include_dirs=[str(include), str(KERNELS)],
         )
         kernels.append(dict(func_id=fid + i, name=name, signature=signature, binary=data))
-    # Simpler packs the child kernels after the orchestration ELF.
-    # Pad its tail to keep their offsets modulo 128 independent of
-    # the host build. This leaves every device instruction unchanged.
-    binary += bytes(-len(binary) % 128 + 80)
-    program = ChipCallable.build(
-        signature=_directions(orch["signature"]),
-        func_name=orch["function_name"],
-        binary=binary,
-        children=[_core(k) for k in kernels],
+    program = _pack(
+        _directions(orch["signature"]), orch["function_name"], binary, [_core(k) for k in kernels]
     )
     _export(output / "decode.bin", program)
-    (weights,) = load_prebuilt(output / "weights", "a5", BuildKind.DISTRIBUTED).values()
+    (weights,) = load_prebuilt(placement or output / "weights", "a5", BuildKind.DISTRIBUTED).values()
     _export(output / "weights.bin", weights[0])
     print(f"TP8 HBG has {len(after) // STEPS} tasks and {len(fusion.CHAINS)} layer chains per decode step")
 
@@ -290,6 +298,8 @@ LANE_NS = {
     "dspark_metadata/48": 3619,
     "dspark_proj/32": 29822,
     "dspark_rejection_proposals/8": 1637,
+    "dspark_store_proposal_probs/64": 6000,
+    "dspark_verify_rows/8": 500000,
     "engram_allgather/8": 3646,
     "engram_gate/64": 5314,
     "engram_proj/25": 19490,
@@ -305,10 +315,21 @@ LANE_NS = {
     "idx_score_topk/96": 17402,
     "index_seed/96": 5400,
     "latent_kv/84": 4726,
+    "lm_exchange/64": 24000,
+    "lm_head_project/32": 56000,
     "lm_head_select/16": 1632,
     "lookup_collect/32": 3645,
     "lookup_rows/32": 4146,
     "lookup_send/8": 3428,
+    "markov_normalize_all/7": 35000,
+    "markov_panel_max/24": 5500,
+    "markov_proposal_confidence/1": 4600,
+    "markov_proposal_embedding/16": 2500,
+    "markov_proposal_prepare/1": 350000,
+    "markov_proposal_publish/1": 1400,
+    "markov_proposal_sample/1": 70000,
+    "markov_proposal_sharded_masses/64": 7500,
+    "markov_score/96": 32000,
     "mhc_sinkhorn/3": 2422,
     "norm_rope_publish/8": 3250,
     "plane_rms/16": 4000,
@@ -325,6 +346,7 @@ LANE_NS = {
     "reuse_stack_short_4/96": 360000,
     "reuse_stack_short_6/96": 560000,
     "rms_norm/1": 8480,
+    "sample_positions/1": 2000,
     "score/96": 10970,
     "score_candidates/96": 19089,
     "score_prepare/1": 5705,

@@ -14,6 +14,8 @@ from dataclasses import dataclass, replace
 from math import prod
 from types import SimpleNamespace
 
+from ..config import BLOCK_SIZE, FLASH
+
 # Simpler type tag and size in bytes. The packed bytes for routed weights
 # remain uint8 here. Their interpretation lives in the CCEC entry.
 DTYPES = {
@@ -33,6 +35,30 @@ ENGRAM_STRIDE = 48_000_000
 ENGRAM = {"e0", "s0", "e1", "s1"}
 RANKS = 8
 STEPS = 8
+VERIFY_ROWS = 8
+DEFAULT_CAPACITY = 132000
+
+
+def context_axes(capacity):
+    """Return rank-local dynamic axes shared by the target and draft."""
+    if not 0 < capacity <= FLASH.max_position_embeddings:
+        raise ValueError(f"sequence capacity must be in [1, {FLASH.max_position_embeddings}]")
+    pages = (capacity + BLOCK_SIZE - 1) // BLOCK_SIZE
+    # One 64-row unit per C2A source and two per C1A source per logical page.
+    units = sum(2 // FLASH.compress_ratios[layer] for layer in FLASH.kv_source_layer_ids)
+    return {
+        "freqs_cos": (-2, capacity),
+        "freqs_sin": (-2, capacity),
+        "draft_cos": (-2, capacity),
+        "draft_sin": (-2, capacity),
+        "target_c2a_table": (-1, pages),
+        "target_c1a_table": (-1, pages),
+        "c2a_index_block_table": (-1, pages),
+        "c1a_index_block_table": (-1, pages),
+        "compressed_cache_pool": (0, units * pages),
+        "index_cache_pool": (0, units * pages),
+        "index_cache_scale_pool": (0, units * pages),
+    }
 
 
 @dataclass(frozen=True)

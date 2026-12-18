@@ -58,14 +58,16 @@ from ..decode_metadata import (
     commit_drafts,
     decode_publish,
     prepare_rejection_proposals,
+    store_proposal_probs,
 )
 from ..decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
 from ..dspark_drafter import MAIN_IN
 from ..engram import ENGRAM_K, ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL
 from ..hc import hc_head_norm, hc_head_norm_store
-from ..lm_head import SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals
-from ..markov import LOGIT_ROWS, MARKOV_RANK
+from ..lm_head import SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals, lm_head
+from ..markov import LOGIT_ROWS, MARKOV_RANK, markov_propose
 from ..rope_tables import ROPE_ROWS_DYN
+from ..sample import dspark_rejection_sample
 from ..target_layers import (
     C2A_SOURCE_COUNT,
     COMPRESSED_SOURCE_UNITS,
@@ -92,6 +94,7 @@ from .comm_mesh import clear_mesh_signals
 from .decode_metadata import decode_accept, decode_prepare
 from .dspark_drafter import dspark_drafter
 from .engram import COLUMNS, MAP, N0, N1, fetch_ngrams
+from .layout import DEFAULT_CAPACITY
 from .lm_head import draft_head, select_for_head, target_head
 from .target_layers import decode_fwd
 
@@ -283,6 +286,7 @@ def decode_fwd_rank(
     confidences: pl.Out[pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]],
     committed: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
+    full_distributions: pl.constexpr,
 ):
     """Verify one rank's draft block and publish its next proposals."""
     local_x_hc = pl.create_tensor([PADDED_ROWS, HC_MULT, D], dtype=pl.FP32)
@@ -449,20 +453,52 @@ def decode_fwd_rank(
     hc_head_norm(
         sample_hidden, sample_pre_mix, final_norm_weight, sample_normalized, TARGET_ROWS, worker_limit=64
     )
-    sample_rows = select_for_head(sample_normalized, sample_row_indices)
+    if not full_distributions:
+        sample_rows = select_for_head(sample_normalized, sample_row_indices)
     proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
     prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
-    with pl.spmd(32, name_hint="verify_vocab", sync_start=True):
-        target_head(
-            sample_rows,
+    if full_distributions:
+        # An eight-step replay advances by the actual number of accepted
+        # tokens. Each draw is for the successor of the live input row.
+        draw_at = pl.create_tensor([TARGET_ROWS], dtype=pl.INT32)
+        for owner in pl.spmd(1, name_hint="sample_positions"):
+            for row in pl.range(owner, TARGET_ROWS):
+                pl.write(draw_at, [row], pl.cast(pl.read(local_position_ids, [row]) + 1, pl.INT32))
+        logits = pl.create_tensor([PADDED_ROWS, VOCAB], dtype=pl.FP32)
+        lm_head(
+            sample_normalized,
             lm_head_weight,
-            proposals,
-            local_position_ids,
+            sample_row_indices,
+            logits,
             sampling_logits_window,
-            target_sampled_ids,
+            sampling_logits_done,
             rank,
-            pl.cast(TP_SIZE, pl.INT32),
+            TARGET_ROWS,
         )
+        dspark_rejection_sample(
+            logits[:TARGET_ROWS, :],
+            active_widths,
+            proposals,
+            state_meta,
+            sampling_temperatures,
+            sampling_top_ks,
+            sampling_top_ps,
+            sampling_seeds,
+            draw_at,
+            target_sampled_ids,
+        )
+    else:
+        with pl.spmd(32, name_hint="verify_vocab", sync_start=True):
+            target_head(
+                sample_rows,
+                lm_head_weight,
+                proposals,
+                local_position_ids,
+                sampling_logits_window,
+                target_sampled_ids,
+                rank,
+                pl.cast(TP_SIZE, pl.INT32),
+            )
     markov_row_indices = pl.create_tensor([LOGIT_ROWS], dtype=pl.INT32)
     target_hidden = decode_accept(
         slot_ids,
@@ -562,26 +598,58 @@ def decode_fwd_rank(
         markov_rows,
         worker_limit=64,
     )
-    selected_rows = select_for_head(markov_normalized, markov_row_indices)
-    with pl.spmd(32, name_hint="propose_vocab", sync_start=True):
-        draft_head(
+    if full_distributions:
+        base = pl.create_tensor([LOGIT_ROWS, VOCAB], dtype=pl.FP32)
+        lm_head(
+            markov_normalized,
             markov_lm_head_weight,
+            markov_row_indices,
+            base,
+            markov_logits_window,
+            markov_logits_done,
+            rank,
+            DSPARK_QUERY_WIDTH,
+        )
+        row_scores = pl.reshape(base[:markov_rows, :], [markov_batch, DSPARK_QUERY_WIDTH, VOCAB])
+        distribution = pl.create_tensor([markov_batch, DSPARK_QUERY_WIDTH * VOCAB], dtype=pl.FP32)
+        markov_propose(
+            row_scores,
             draft_head_hidden,
-            markov_confidence_weight,
-            slot_ids,
-            generations,
-            selected_rows,
             anchor_ids,
             markov_markov_w1,
             markov_markov_w2,
+            markov_confidence_weight,
+            sampling_temperatures,
+            sampling_top_ks,
+            sampling_top_ps,
+            sampling_seeds,
             first_query_positions,
-            markov_logits_window,
-            state_meta,
             draft_ids,
             confidences,
-            rank,
-            pl.cast(TP_SIZE, pl.INT32),
+            distribution,
         )
+        store_proposal_probs(slot_ids, generations, state_meta, distribution)
+    else:
+        selected_rows = select_for_head(markov_normalized, markov_row_indices)
+        with pl.spmd(32, name_hint="propose_vocab", sync_start=True):
+            draft_head(
+                markov_lm_head_weight,
+                draft_head_hidden,
+                markov_confidence_weight,
+                slot_ids,
+                generations,
+                selected_rows,
+                anchor_ids,
+                markov_markov_w1,
+                markov_markov_w2,
+                first_query_positions,
+                markov_logits_window,
+                state_meta,
+                draft_ids,
+                confidences,
+                rank,
+                pl.cast(TP_SIZE, pl.INT32),
+            )
     commit_drafts(
         slot_ids,
         generations,
@@ -801,6 +869,7 @@ def decode_fwd_lowlat(
     draft_ids: pl.Out[pl.Tensor[[TP_SIZE, B_DYN, DSPARK_QUERY_WIDTH], pl.INT32]],
     confidences: pl.Out[pl.Tensor[[TP_SIZE, B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]],
     committed: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT32]],
+    full_distributions: pl.constexpr = True,
 ):
     """Run one complete recurrent DSpark L2 per rank."""
     target_window_table.bind_dynamic(2, WINDOW_TABLE_DYN)
@@ -1009,20 +1078,23 @@ def decode_fwd_lowlat(
             confidences[rank],
             committed[rank],
             rank,
+            full_distributions=full_distributions,
             device=rank,
         )
 
 
-def build_tensor_specs():
+def build_tensor_specs(limit=DEFAULT_CAPACITY):
     """Describe the compiled ABI without allocating a checkpoint or KV tensors."""
     import inspect
 
-    from golden import TensorSpec
     from pypto.ir.param_info import block_nz_shape
 
-    # The prefilled cursor can advance past the original 128K prompt.
-    # Use the target and draft rope/cache capacities of the TP8 handoff.
-    limit = 132000
+    from golden import TensorSpec
+
+    # The physical pool and RoPE extents are upper bounds. Live positions,
+    # index lengths and window slots come from each request's state_meta.
+    if not 0 < limit <= FLASH.max_position_embeddings:
+        raise ValueError(f"sequence capacity must be in [1, {FLASH.max_position_embeddings}]")
     prefix_pages = (limit + BLOCK_SIZE - 1) // BLOCK_SIZE
     window_pages = 3
     extents = {
@@ -1043,9 +1115,11 @@ def build_tensor_specs():
     specs = {}
     for name, param in inspect.signature(decode_fwd_lowlat._func).parameters.items():
         annotation = param.annotation
+        if annotation is pl.constexpr:
+            continue
         shape = [n if isinstance(n, int) else extents[n.name] for n in annotation.shape]
         dtype = _torch_dtype(annotation.dtype)
         if annotation.layout == pl.NZ:
             shape = block_nz_shape(shape, dtype)
         specs[name] = TensorSpec(name, shape, dtype)
-    return [specs[name] for name in decode_fwd_lowlat.param_names]
+    return list(specs.values())

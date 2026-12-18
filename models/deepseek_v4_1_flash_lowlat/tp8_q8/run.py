@@ -7,10 +7,11 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ci: no-sim
-"""Bind a prefilled 128K request to the resident TP8 program and replay it."""
+"""Replay prefilled requests of different lengths on the same resident TP8 program."""
 
 import argparse
 import json
+import math
 import os
 import statistics
 import struct
@@ -18,8 +19,9 @@ import subprocess
 import time
 from pathlib import Path
 
+from ..config import FLASH
 from . import STACK
-from .layout import ENGRAM, RANKS, STEPS
+from .layout import ENGRAM, RANKS, STEPS, VERIFY_ROWS, context_axes
 
 EOS = 1
 
@@ -52,25 +54,82 @@ def _field(path, name, offset, nbytes):
         raise ValueError(f"missing or incomplete {name} at {path}")
 
 
-def _request(folder, state_sizes, max_steps):
+def _request(folder, state_sizes, max_steps, capacity):
     for name, nbytes in state_sizes.items():
         path = folder / name
         _field(path, name, 0, nbytes)
         if path.stat().st_size != nbytes:
             raise ValueError(f"expected eight rank slices of {name}")
     with (folder / "state_meta").open("rb") as state:
-        valid, _, anchor, committed, proposals, capacity = struct.unpack("<6i", state.read(24))
-    if valid != 1 or anchor != committed or anchor < 131072 or proposals != 7 or capacity != 132000:
-        raise ValueError("expected a 128K handoff with seven pending DSpark proposals")
-    # Eager warm-up and an optional trace precede the first restore.
-    if anchor + 8 * max(max_steps, 2 * STEPS) >= capacity:
-        raise ValueError("insufficient rotary table or cache capacity")
+        header = state.read(36)
+        for rank in range(1, RANKS):
+            state.seek(rank * (state_sizes["state_meta"] // RANKS))
+            if state.read(36) != header:
+                raise ValueError("TP8 ranks disagree on the request cursor or history")
+    valid, _, anchor, committed, proposals, limit = struct.unpack_from("<6i", header)
+    if valid != 1 or anchor != committed or anchor < 0 or proposals != VERIFY_ROWS - 1:
+        raise ValueError("expected a committed prefix with seven pending DSpark proposals")
+    # Even if every proposal matches, the last step must still be able
+    # to publish all seven proposals for the following verification.
+    if limit > capacity or anchor + VERIFY_ROWS * (max_steps + 1) > limit:
+        raise ValueError(
+            f"prefix {anchor} and {max_steps} steps do not fit limit {limit} and capacity {capacity}"
+        )
     return anchor
 
 
-def bind(build, output, checkpoint, weights, inputs, requests, max_steps):
+def _sampling(output, inputs, weights, options):
+    """Select the head once, before uploading weights or opening any device."""
+    fields = (
+        ("sampling_temperatures", "f", options.temperature),
+        ("sampling_top_ks", "i", options.top_k),
+        ("sampling_top_ps", "f", options.top_p),
+        ("sampling_seeds", "i", options.seed),
+    )
+    files = {}
+    rows = {}
+    for key, kind, value in fields:
+        per_rank = struct.Struct(f"<{VERIFY_ROWS}{kind}")
+        if value is None:
+            path = inputs / key
+            if not path.is_file():
+                path = weights / f"{key}.bin"
+        else:
+            path = output / key
+            try:
+                path.write_bytes(per_rank.pack(*([value] * VERIFY_ROWS)) * RANKS)
+            except (OverflowError, struct.error) as exc:
+                raise ValueError(f"{key} does not fit the model input dtype") from exc
+        if path.stat().st_size != RANKS * per_rank.size:
+            raise ValueError(f"expected eight TP8 slices of {key}")
+        values = list(per_rank.iter_unpack(path.read_bytes()))
+        if any(row != values[0] for row in values[1:]):
+            raise ValueError(f"all ranks must use identical {key} for one TP8 request")
+        files[key] = path
+        rows[key] = values[0]
+    if not all(math.isfinite(t) and t >= 0 for t in rows["sampling_temperatures"]):
+        raise ValueError("expected finite nonnegative temperatures")
+    if not all(0 <= p <= 1 for p in rows["sampling_top_ps"]):
+        raise ValueError("expected top-p values in [0, 1]")
+    # The full graph applies the model's small-temperature cutoff per row.
+    # A mixed group always retains access to the full probability state.
+    sampled = any(t > 0 for t in rows["sampling_temperatures"])
+    (output / "sampling.json").write_text(json.dumps(dict(sampled=sampled, **rows), indent=2) + "\n")
+    return files, sampled
+
+
+def bind(build, output, checkpoint, weights, inputs, requests, max_steps, sampling, trace):
+    def input_path(key):
+        path = inputs / key
+        return path if path.is_file() else weights / f"{key}.bin"
+
     tables = _engram_files(checkpoint)
     state_sizes = {}
+    # RoPE is dense FP32, with one draft table per rank. The compiled
+    # rank layout is a template. Resolve all context extents together,
+    # independently of the live prefix in each request's state_meta.
+    capacity = input_path("draft_cos").stat().st_size // (RANKS * (FLASH.qk_rope_head_dim // 2) * 4)
+    axes = context_axes(capacity)
     for rank in range(RANKS):
         header, *arguments = (build / f"rank{rank}.layout").read_text().splitlines()
         plan = [header]
@@ -80,6 +139,13 @@ def bind(build, output, checkpoint, weights, inputs, requests, max_steps):
             if storage == "-":
                 plan.append(row)
                 continue
+            if key in axes:
+                axis, extent = axes[key]
+                dtype, ndim, *shape = desc
+                nbytes = nbytes // int(shape[axis]) * extent
+                shape[axis] = str(extent)
+                offset = rank * nbytes
+                desc = [dtype, ndim, *shape]
             if mode == "state":
                 path = requests[0] / key
                 state_sizes[key] = nbytes * RANKS
@@ -88,23 +154,21 @@ def bind(build, output, checkpoint, weights, inputs, requests, max_steps):
                 offset += start
             elif storage == "hash_params":
                 path = inputs / "hash.i32"
+            elif storage in sampling:
+                path = sampling[storage]
             else:
-                path = inputs / storage
-                if not path.is_file():
-                    path = weights / (storage + ".bin")
+                path = input_path(storage)
             path = path.resolve()
             _field(path, key, offset, nbytes)
-            if (
-                not rank
-                and key == "sampling_temperatures"
-                and (path.stat().st_size != RANKS * nbytes or any(path.read_bytes()))
-            ):
-                raise ValueError("the resident entry supports greedy sampling only")
-            plan.append(" ".join([mode, key, str(path), str(offset), length, *desc]))
+            if key in axes and path.stat().st_size != nbytes * RANKS:
+                raise ValueError(f"{key} is incompatible with RoPE capacity {capacity}")
+            plan.append(" ".join([mode, key, str(path), str(offset), str(nbytes), *desc]))
         (output / f"plan{rank}.txt").write_text("\n".join(plan) + "\n")
     entries = [f"{len(requests)} {max_steps - 1} {EOS}"]
     for ordinal, folder in enumerate(requests):
-        anchor = _request(folder, state_sizes, max_steps)
+        # The first prefix also supplies warmup and the optional independent trace.
+        warmup = STEPS * (1 + int(trace)) if ordinal == 0 else 0
+        anchor = _request(folder, state_sizes, max(max_steps, warmup), capacity)
         entries.append(f"{ordinal} {anchor} {folder}")
     (output / "requests.txt").write_text("\n".join(entries) + "\n")
     (output / "barrier").write_bytes(bytes(4096))
@@ -172,26 +236,13 @@ def _delivery(paths, ordinal):
     if end - start != raw:
         raise RuntimeError("accepted token count disagrees with final position")
     gaps = [(a - b) / 1000 for a, b in zip(stamps, [begin, *stamps[:-1]], strict=True)]
-    return delivered, gaps, finish - begin
+    return start, delivered, gaps, finish - begin
 
 
-def summarize(output, requests, repeats, trace):
-    ranks = [output / f"rank{r}" for r in range(RANKS)]
-    tokens = elapsed = 0
-    intervals = []
-    for i in range(repeats):
-        paths = [p / f"repeat{i}" if i else p for p in ranks]
-        results = []
-        for ordinal in range(requests):
-            ids, gaps, duration = _delivery(paths, ordinal)
-            tokens += len(ids)
-            intervals.extend(gaps)
-            elapsed += duration
-            results.append(ids)
-        (output / f"tokens{i}.json").write_text(json.dumps(results))
+def _metrics(tokens, elapsed, intervals):
     steps = len(intervals)
     mean_us = elapsed / 1000 / steps
-    data = dict(
+    return dict(
         effective_steps=steps,
         accepted_tokens=tokens,
         host_inclusive_us=mean_us,
@@ -199,6 +250,32 @@ def summarize(output, requests, repeats, trace):
         observed_tps=tokens * 1e9 / elapsed,
         tps_if_five_hits=6e6 / mean_us,
     )
+
+
+def summarize(output, requests, repeats, trace):
+    ranks = [output / f"rank{r}" for r in range(RANKS)]
+    starts = [None] * requests
+    tokens = [0] * requests
+    elapsed = [0] * requests
+    intervals = [[] for _ in range(requests)]
+    for i in range(repeats):
+        paths = [p / f"repeat{i}" if i else p for p in ranks]
+        results = []
+        for ordinal in range(requests):
+            start, ids, gaps, duration = _delivery(paths, ordinal)
+            if starts[ordinal] not in (None, start):
+                raise RuntimeError("restored request cursor changed across repeats")
+            starts[ordinal] = start
+            tokens[ordinal] += len(ids)
+            intervals[ordinal].extend(gaps)
+            elapsed[ordinal] += duration
+            results.append(ids)
+        (output / f"tokens{i}.json").write_text(json.dumps(results))
+    data = _metrics(sum(tokens), sum(elapsed), [gap for seq in intervals for gap in seq])
+    data["requests"] = [
+        dict(request=i, start_position=starts[i], **_metrics(tokens[i], elapsed[i], intervals[i]))
+        for i in range(requests)
+    ]
     if trace:
         events = []
         for rank in ranks:
@@ -206,8 +283,11 @@ def summarize(output, requests, repeats, trace):
             events.append({tuple(map(int, line.split()[:2])): float(line.split()[2]) for line in rows})
         if not events[0] or any(t.keys() != events[0].keys() for t in events):
             raise ValueError("incomplete ACL event replay")
-        critical = sum(max(t[k] for t in events) for k in events[0])
-        data["device_us_per_executed_step"] = critical / (len(events[0]) * STEPS)
+        critical = {k: max(t[k] for t in events) for k in events[0]}
+        data["device_us_per_executed_step"] = statistics.mean(critical.values()) / STEPS
+        for item in data["requests"]:
+            times = [v for (i, _), v in critical.items() if i == item["request"]]
+            item["device_us_per_executed_step"] = statistics.mean(times) / STEPS
     (output / "summary.json").write_text(json.dumps(data, indent=2) + "\n")
     print(json.dumps(data, indent=2))
 
@@ -220,6 +300,10 @@ def main():
     parser.add_argument("--weights", type=Path)
     parser.add_argument("--request", type=Path, action="append")
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--temperature", type=float, help="override the temperature for all eight rows")
+    parser.add_argument("--top-k", type=int, help="override the top-k cutoff (0 disables it)")
+    parser.add_argument("--top-p", type=float, help="override the nucleus cutoff (1 disables it)")
+    parser.add_argument("--seed", type=int, help="override the signed int32 request seed")
     parser.add_argument("--max-steps", type=int, default=64, choices=range(8, 65, 8))
     parser.add_argument("--repeats", type=int, default=1, choices=range(1, 6))
     parser.add_argument("--trace", action="store_true", help="collect separate DFX and ACL event replays")
@@ -240,7 +324,13 @@ def main():
     build = args.build.resolve()
     output = args.output.resolve()
     output.mkdir(parents=True, mode=0o700)
-    bind(build, output, args.checkpoint, args.weights or args.inputs, args.inputs, requests, args.max_steps)
+    weights = args.weights or args.inputs
+    sampling, sampled = _sampling(output, args.inputs, weights, args)
+    if sampled:
+        build = build / "sampled"
+        if not (build / "decode.bin").is_file():
+            parser.error("the sampled image is missing, rebuild the resident program with tp8_q8.build")
+    bind(build, output, args.checkpoint, weights, args.inputs, requests, args.max_steps, sampling, args.trace)
     if args.prepare_only:
         return
     launch(build, output, devices, args.repeats, args.trace)

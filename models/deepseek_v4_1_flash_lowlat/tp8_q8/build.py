@@ -28,6 +28,7 @@ from golden import TensorSpec, run
 from ..config import RESIDENT_Q8, TP_SIZE
 from . import INCLUDES, KERNELS
 from . import decode_fwd_lowlat as decode
+from .layout import DEFAULT_CAPACITY, STEPS, VERIFY_ROWS
 from .link import compile_host, link
 
 TARGET_EXPERTS = 15360
@@ -94,29 +95,46 @@ def compile_graph(destination, function, specs, *, recurrent=False):
         prepare_prebuilt(destination, "a5", BuildKind.DISTRIBUTED)
 
 
-def compile_decode(output):
-    specs = decode.build_tensor_specs()
-    compile_graph(output / "step", decode.decode_fwd_lowlat, specs, recurrent=True)
+def compile_decode(output, capacity):
+    specs = decode.build_tensor_specs(capacity)
     pack_specs = [
         TensorSpec(name, list(p.annotation.shape), _to_torch_dtype(p.annotation.dtype))
         for name, p in inspect.signature(prepare_weights._func).parameters.items()
     ]
     compile_graph(output / "weights", prepare_weights, pack_specs)
-    return specs
+    for sampled in (False, True):
+        profile = output
+        if sampled:
+            profile = output / "sampled"
+            profile.mkdir()
+            # Reuse the runtime and weight placement from the same build.
+            # The two PyPTO graphs own separate schedules and argument views.
+            for name in ("libinspect.so", "libhost_runtime.so", "resident"):
+                (profile / name).symlink_to(Path("..") / name)
+        program = decode.decode_fwd_lowlat.specialize(full_distributions=sampled)
+        compile_graph(profile / "step", program, specs, recurrent=True)
+        link(profile, specs, placement=output / "weights")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--resident-q8", action="store_true", required=True)
     parser.add_argument("--output", required=True, type=Path)
+    parser.add_argument(
+        "--max-seq-len",
+        type=int,
+        default=DEFAULT_CAPACITY,
+        help="physical RoPE and KV capacity shared by all requests, including decode headroom",
+    )
     args = parser.parse_args()
     if not RESIDENT_Q8:
         parser.error("use a fresh interpreter for --resident-q8")
+    if not (STEPS + 1) * VERIFY_ROWS <= args.max_seq_len <= decode.FLASH.max_position_embeddings:
+        parser.error("capacity must cover one complete group and fit the model position range")
     output = args.output.resolve()
     output.mkdir(parents=True, mode=0o700)
     compile_host(output)
-    specs = compile_decode(output)
-    link(output, specs)
+    compile_decode(output, args.max_seq_len)
 
 
 if __name__ == "__main__":

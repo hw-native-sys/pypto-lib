@@ -2,7 +2,7 @@
 
 One Ascend A5 tensor-parallel group serves one request. A step verifies the anchor and up to five proposals, accepts a prefix, runs the three-layer DSpark drafter and commits five Markov proposals. The default group has eight ranks. Groups of two and four use the same entry.
 
-The [resident TP8 entry](#resident-tp8-decode-with-seven-dspark-proposals) supports greedy decode from a 128K prefix with seven DSpark proposals. It uses eight verification rows and the full target and draft weight banks of the 1017 checkpoint. The five-proposal entry remains the default.
+The [resident TP8 entry](#resident-tp8-decode-with-seven-dspark-proposals) supports greedy and sampled decode from variable-length prefixes. It verifies eight rows per step and uses all target and draft weight banks of the 1017 checkpoint. The five-proposal entry remains the default.
 
 The target runs all 40 layers. Layers 0 and 1 use sliding-window attention. Layers 2, 8 and 14 produce fresh C2A caches and indices. Layer 20 produces the C1A cache and indices. Layers 24, 28, 32 and 36 refresh the C1A indices. Intervening layers reuse their family's cache and indices. Engram runs on layers 1 and 14. The drafter consumes the concatenated residual means after layers 36, 37 and 38.
 
@@ -87,9 +87,9 @@ Recurrent state advances continuously across the 10 warmup and 100 timed dispatc
 
 ## Resident TP8 decode with seven DSpark proposals
 
-One group of eight A5 ranks serves one prefilled DeepSeek V4.1 Flash 1017 request. Each rank owns eight attention heads, one output group, 288 intermediate channels per expert and 16,160 output vocabulary entries. Each rank also holds a complete input embedding table. The target verifies the anchor and seven proposed tokens. Greedy acceptance determines the next anchor, the committed history and the cursor. The three-layer drafter and seven Markov iterations produce the next proposal set.
+One group of eight A5 ranks serves one prefilled DeepSeek V4.1 Flash 1017 request. Each rank owns eight attention heads, one output group, 288 intermediate channels per expert and 16,160 output vocabulary entries. Each rank also holds a complete input embedding table. The target verifies the anchor and seven proposed tokens. Acceptance determines the next anchor, the committed history and the cursor. The three-layer drafter and seven Markov iterations produce the next proposal set.
 
-The entry uses the 1017 checkpoint's RMSNorm epsilon of `1e-20`. It keeps the HC Sinkhorn regularizer at `1e-6`. It requires all 40 target and three draft weight banks, the model's packed MX formats and the complete prefix state. Prefill, tokenization and serving transport are outside the entry.
+The entry uses the 1017 checkpoint's RMSNorm epsilon of `1e-20`. The C2A compressor normalization and the HC Sinkhorn regularizer each use `1e-6`. The entry requires all 40 target and three draft weight banks, the model's packed MX formats and the complete prefix state. Prefill, tokenization and serving transport are outside the entry.
 
 ### Build on the host
 
@@ -103,7 +103,7 @@ export PYPTO_BUILD_JOBS=2
 python3 -m "$module.build" --resident-q8 --output "$BUILD"
 ```
 
-Choose a fresh directory for `BUILD`. The command needs neither weights nor an NPU. It compiles the single-step PyPTO graph, the placement kernel and the fused program. Files named `rank0.layout` through `rank7.layout` describe the physical input files and the persistent communication windows.
+Choose a fresh directory for `BUILD`. This host-only command builds both PyPTO graphs and a shared weight placement kernel. The default image uses fused greedy heads. The `sampled/` image retains full distributions for rejection sampling. Files named `rank0.layout` through `rank7.layout` describe template input layouts and persistent communication windows. Pass `--max-seq-len N` to generate a template for a particular allocation. The default template holds 132,000 positions.
 
 ### Bind the prefix
 
@@ -114,9 +114,17 @@ Supply `target_embedding_weight` once as the eight contiguous vocabulary shards 
 Each layout row after the header contains the argument mode, tensor name, storage name, byte offset, byte count, Simpler dtype, number of dimensions and the physical dimensions. Use the offsets for all eight ranks. The runner allocates outputs and windows. Supply the following additional data.
 
 - Put the two Engram banks in their original safetensors shards 47 and 48. The loader slices them directly. Supply `INPUTS/hash.i32` as 129,408 little-endian int32 words shared across ranks. Pack the 129,280-entry token map, eight int64 multipliers, 48 primes and 48 offsets in layer order, then zero the remaining 16 words.
-- Set all sampling temperatures to zero. Use three window pages, 1,032 prefix pages and rotary tables covering 132,000 positions. The 131,072-token prompt may already have advanced by a few tokens during handoff.
+- Use three circular window pages and dense FP32 rotary tables of capacity `C` for both models. The runner derives `C` from `draft_cos` and binds all dependent shapes and rank offsets before loading weights. Use `ceil(C / 128)` prefix pages per table and five times that many 64-row units for each compressed or index pool. A new allocation size can reuse the same binaries.
 - Supply complete, rank-major `state_tokens`, `state_meta`, `window_cache_pool`, `compressed_cache_pool`, `index_cache_pool`, `index_cache_scale_pool`, `state_cache_pool` and `draft_window_cache` files. The first eight int64 tokens per rank hold the unprocessed anchor and seven real proposals. Use the prefilled draft window that produced those proposals.
-- Each metadata row begins with validity, generation, anchor position, committed position, proposal count, position limit and the last three committed input IDs in reverse order. Start the seven proposal distributions at word 16. Keep the metadata, tables and caches consistent with the same request.
+- Each metadata row begins with validity, generation, anchor position, committed position, proposal count, position limit and the last three committed input IDs in reverse order. Use the Engram pad ID 2 for unavailable history. Starting at word 16, store the seven FP32 distributions that produced the pending proposals, in order, with 129,280 entries per row. A greedy proposal has a one-hot distribution.
+
+The anchor position equals the number of committed input tokens. It can be any integer within the available context, including values smaller than a window and values between page boundaries. The runner reserves room for the largest possible advance and another full verification block. For `S` steps, require `anchor + 8 * (S + 1) <= position_limit <= C <= 1048576`. With `--trace`, reserve at least 16 steps for the first request to cover warm-up and the independent trace. The actual cursor advances by one plus the number of accepted proposals.
+
+### Select a sampling policy
+
+Supply eight values per rank for `sampling_temperatures` (FP32), `sampling_top_ps` (FP32), `sampling_top_ks` (int32) and `sampling_seeds` (int32). All ranks must agree. The corresponding `--temperature`, `--top-p`, `--top-k` and `--seed` flags override a field for the entire replay. The runner records the effective inputs in `sampling.json`.
+
+Zero temperatures select the fused greedy heads. A positive temperature selects the sampled graph, which applies the model's small-temperature cutoff per row. Nucleus filtering precedes top-k. Set top-p to 1 and top-k to 0 to disable both filters. Each target draw uses the live successor position. The seven dependent draft draws use the request's first sampling row and the new anchor. The legacy `sampling_positions` field remains in the input layout for compatibility.
 
 Use paths without whitespace for the file-backed tensors. Check the input layout on the host with a fresh output directory.
 
@@ -138,11 +146,21 @@ python3 -m "$module.run" --build "$BUILD" --weights "$WEIGHTS" \
 
 The default request state is in `INPUTS`. Repeat `--request DIR` to restore up to eight independent states sequentially against the same weights, hash map, generation and page tables. Each directory supplies the eight state files. `--max-steps` accepts multiples of eight from 8 to 64. `--repeats` replays that request list in the same process. Treat the result directory as private because it contains file paths and generated token IDs.
 
+For example, replay two prefixes in order with a shared allocation and a fixed sampling seed.
+
+```bash
+python3 -m "$module.run" --build "$BUILD" --weights "$WEIGHTS" \
+    --inputs "$INPUTS" --checkpoint "$CHECKPOINT" \
+    --request "$PREFIX_32K" --request "$PREFIX_128K" \
+    --temperature 0.7 --top-p 0.95 --top-k 40 --seed 2026 \
+    --output "$RESULTS" --devices "$DEVICES" --max-steps 64 --trace
+```
+
 ### Execution and timing
 
 One recorded submission executes eight dependent steps. Each step checks the replicas and publishes a receipt before its successor can read the state. The runner snapshots mutable inputs at group boundaries. On a rejected vote it can restore the last snapshot and replay once, checking any already delivered prefix. A second rejection or a changed prefix fails the run.
 
-`summary.json` reports the following measurements.
+`summary.json` reports the following measurements across all requests. Its `requests` list gives the same metrics per prefix along with the actual initial `start_position`.
 
 | Field | Interpretation |
 | --- | --- |

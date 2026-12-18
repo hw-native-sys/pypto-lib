@@ -75,15 +75,28 @@ __aicore__ inline void work(args_t args) {
         int id1 = q >= 1 ? (int)ids[q - 1] : header[6];
         int id2 = q >= 2 ? (int)ids[q - 2] : header[7 - q];
         int id3 = q >= 3 ? (int)ids[q - 3] : header[8 - q];
-        int64_t h2 = mult[0] * map[id0] ^ mult[1] * map[id1];
-        int64_t h3 = h2 ^ mult[2] * map[id2];
-        int64_t h4 = h3 ^ mult[3] * map[id3];
-        // Each rank owns three contiguous prime buckets. Only complete
-        // n-grams from the verified prefix and current query are visible.
+        // A short prefix can have fewer than three history entries.
+        // The checkpoint pads the first missing token and all older ones.
+        constexpr int pad = 2;
+        int seen = header[2] + q;
+        if (seen < 1 || id1 < 0)
+            id1 = id2 = id3 = pad;
+        else if (seen < 2 || id2 < 0)
+            id2 = id3 = pad;
+        else if (seen < 3 || id3 < 0)
+            id3 = pad;
+        // Multiply modulo 2^64, then interpret the hash as signed for
+        // the same nonnegative remainder as the device hash operator.
+        uint64_t h2 = uint64_t(mult[0]) * map[id0] ^ uint64_t(mult[1]) * map[id1];
+        uint64_t h3 = h2 ^ uint64_t(mult[2]) * map[id2];
+        uint64_t h4 = h3 ^ uint64_t(mult[3]) * map[id3];
         for (int j = 0; j < 3; ++j) {
             int c = 3 * rank + j;
-            int64_t hash = c < 8 ? h2 : (c < 16 ? h3 : h4);
-            int64_t key = hash % primes[c] + offs[c] - rank * 48000000;
+            int64_t hash = int64_t(c < 8 ? h2 : (c < 16 ? h3 : h4));
+            int64_t bucket = hash % primes[c];
+            if (bucket < 0)
+                bucket += primes[c];
+            int64_t key = bucket + offs[c] - rank * 48000000;
             // Test and CPU-staging mode store the exact current rows only.
             if (map[V + 112])
                 key = q * 3 + j;

@@ -33,7 +33,9 @@ void hash_activations(Lookup field, const path &folder, int request, int stop, b
             log << alphabet[c >> 4] << alphabet[c & 15];
     };
     add("state_tokens", 64);
-    add("state_meta", 9 * 4);
+    // Include the seven FP32 proposal rows in the terminal digest.
+    // The next rejection step consumes this state even when the IDs match.
+    add("state_meta", terminal ? field("state_meta").nbytes : 9 * 4);
     add("position_ids", width * 4);
     add("pre_mix", width * 4 * 4);
     add("x_hc", width * 4 * 5120 * 4);
@@ -87,7 +89,9 @@ class Snapshot {
                 pieces.push_back({t.ptr, std::make_unique<Allocation>(t.nbytes)});
                 bytes += t.nbytes;
             }
-        if (pieces.size() != 8 || bytes != 140833920ull)
+        // Compressed and index pools scale with the selected sequence
+        // capacity. Each allocation was checked against its view above.
+        if (pieces.size() != 8 || !bytes)
             throw std::logic_error("checkpoint shape " + std::to_string(bytes));
         std::fprintf(stderr, "checkpoint every %d groups, %zu state inputs, %llu bytes\n", every,
                      pieces.size(), (unsigned long long)bytes);
@@ -365,7 +369,9 @@ void request_set(Bound &op, Barrier &barrier, const std::vector<TensorArg> &args
         int32_t delivered = start;
         int32_t first[16], last[16];
         field("state_meta").device->read(first, sizeof(first));
-        if (first[2] != start || first[3] != start || first[4] != 7)
+        if (first[0] != 1 || start < 0 || first[2] != start || first[3] != start || first[4] != 7 ||
+            int64_t(start) + int64_t(limit + 2) * 8 > first[5] ||
+            uint32_t(first[5]) > field("draft_cos").dims.at(0))
             throw std::logic_error("DSpark7 state");
         barrier.wait();
         int count = 0;

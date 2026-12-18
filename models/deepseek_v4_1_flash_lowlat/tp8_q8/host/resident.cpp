@@ -389,10 +389,12 @@ int dispatch(int device, int rank, path stack, path folder, path target, int rep
         throw std::runtime_error("request rendezvous timeout");
     };
     if (model && tp == 8) {
-        int32_t meta[5]{};
+        int32_t meta[6]{};
         field("state_meta").device->read(meta, sizeof(meta));
-        if (meta[2] < 131072 || meta[2] != meta[3] || meta[4] != 7)
-            throw std::logic_error("only B=1 K=7 128K handoffs are valid");
+        const auto capacity = field("draft_cos").dims.at(0);
+        if (meta[0] != 1 || meta[2] < 0 || meta[2] != meta[3] || meta[4] != 7 || meta[5] <= meta[2] ||
+            uint32_t(meta[5]) > capacity)
+            throw std::logic_error("invalid B=1 K=7 prefix or position limit");
     }
 
     auto cost_file = folder / "durations.txt";

@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Fused greedy target selection and recurrent DSpark proposal head."""
+"""Local winners for zero temperature. Sampled requests use the full vocabulary heads."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld
