@@ -108,6 +108,7 @@ from lm_head import (
     VOCAB,
     _final_norm,
 )
+from decode_moe import META_COLS, META_ROWS
 from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore
 from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz, decode_tp_output_post, retire_prefill_signals
 from qkv_proj_rope import ROPE_ROWS_DYN, decode_qkv_proj_rope, normalize_rotate_kv
@@ -866,7 +867,7 @@ def l2_decode_fwd_dspark(
     ctx_wkv: pl.Tensor[[DRAFT_LAYERS, D, HEAD_DIM], pl.BF16, pl.NZ],
     ctx_kv_norm_weight: pl.Tensor[[DRAFT_LAYERS * HEAD_DIM], pl.BF16],
     # Distributed MoE & TP workspaces (In).
-    recv_meta: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS], pl.INT32],
+    recv_meta: pld.DistributedTensor[[META_ROWS, META_COLS], pl.INT32],
     recv_x: pld.DistributedTensor[[TARGET_ROUTED_RECV_ROWS, D], pl.INT8],
     recv_weights: pld.DistributedTensor[[TARGET_ROUTED_RECV_ROWS, AUX_WIDTH], pl.FP32],
     arrived: pld.DistributedTensor[[EP_SIZE, SIGNAL_PAD], pl.INT32],
@@ -1292,7 +1293,7 @@ def l3_decode_fwd_dspark(
     draft_cache_flat.bind_dynamic(1, DRAFT_CACHE_ROWS_DYN)
 
     # Target MoE + local TP1 comm buffers.
-    recv_meta_buf = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
+    recv_meta_buf = pld.alloc_window_buffer([META_ROWS, META_COLS], dtype=pl.INT32)
     recv_x_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, D], dtype=pl.INT8)
     recv_weights_buf = pld.alloc_window_buffer([TARGET_ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
     arrived_buf = pld.alloc_window_buffer([EP_SIZE, SIGNAL_PAD], dtype=pl.INT32)
@@ -1324,7 +1325,7 @@ def l3_decode_fwd_dspark(
     engram_done_arr_buf = pld.alloc_window_buffer([EP_SIZE, ENGRAM_SIGNAL_PAD], dtype=pl.INT32)
 
     for rank in pl.range(pld.world_size()):
-        recv_meta = pld.window(recv_meta_buf, [EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
+        recv_meta = pld.window(recv_meta_buf, [META_ROWS, META_COLS], dtype=pl.INT32)
         recv_x = pld.window(recv_x_buf, [TARGET_ROUTED_RECV_ROWS, D], dtype=pl.INT8)
         recv_weights = pld.window(recv_weights_buf, [TARGET_ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
         arrived = pld.window(arrived_buf, [EP_SIZE, SIGNAL_PAD], dtype=pl.INT32)

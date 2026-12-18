@@ -30,7 +30,7 @@ from engram import (
 from hc import hc_head, hc_post, hc_pre_prefill, zero_bf16_padding
 from input_pack import HIDDEN_TILE, VOCAB_DYN, gather_rows, pack_x_hc, prepare_compressed_lens
 from lm_head import GROUP_LOGIT_ROWS, prefill_final_output
-from moe import AUX_WIDTH, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore, prepare_prefill_routes
+from prefill_moe import AUX_WIDTH, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore, prepare_prefill_routes
 from o_proj import (
     ATTN_PARTIAL_WIDTH, prefill_o_proj_nz as o_proj, prefill_tp_output_all_reduce, retire_prefill_signals,
 )

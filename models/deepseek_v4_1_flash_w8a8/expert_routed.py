@@ -845,7 +845,6 @@ def _make_expert_routed_compute(packed_weights):
 
 _expert_routed_nd = _make_expert_routed_compute(False)
 _expert_routed_nz = _make_expert_routed_compute(True)
-_scatter_routed_compute = _expert_routed_nz if PACKED_ROUTED_WEIGHTS else _expert_routed_nd
 
 
 @pl.jit.inline(auto_scope=False)
@@ -888,11 +887,18 @@ def expert_routed_scatter(
             output = pl.create_tensor([padded_count, D], dtype=pl.BF16)
             scale2 = pl.slice(routed_w2_scale, [1, D], [expert, 0])
             route_weights = pl.slice(recv_weights, [1, padded_count], [0, offset])
-            _scatter_routed_compute(
-                source, source_scale, route_weights,
-                routed_w1[expert], scale1, routed_w3[expert], scale3, routed_w2[expert], scale2,
-                output, count, prefill,
-            )
+            if PACKED_ROUTED_WEIGHTS and local_experts == N_LOCAL_EXPERTS:
+                _expert_routed_nz(
+                    source, source_scale, route_weights,
+                    routed_w1[expert], scale1, routed_w3[expert], scale3, routed_w2[expert], scale2,
+                    output, count, prefill,
+                )
+            else:
+                _expert_routed_nd(
+                    source, source_scale, route_weights,
+                    routed_w1[expert], scale1, routed_w3[expert], scale3, routed_w2[expert], scale2,
+                    output, count, prefill,
+                )
             workers = pl.min(pl.min(32, (count + 3) // 4), pl.system.available_aiv_count())
             with pl.spmd(workers, name_hint="routed_return") as returned:
                 worker = pl.tile.get_block_idx()
