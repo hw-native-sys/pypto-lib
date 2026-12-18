@@ -91,6 +91,12 @@ __aicore__ inline void read_row_scales(int dst, bytes src) {
     copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)(uint64_t)dst, (__gm__ uint16_t *)src, 0, Pairs * 2, 0,
                                 Pairs, 8, 0, false);
 }
+template <int K, int N, int Step> __aicore__ inline void load_weight(int i, int b) {
+    constexpr int Sw = K * 16 + K / 2, Weight = Sw + K * N / 32;
+    load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)Weight, i * (Step / 16), 0, Step / 16,
+                    N / 32, K / 16, N / 16, true);
+    load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)Sw, 0, i * (Step / 64), N / 16, Step / 64, K / 64, Step / 64);
+}
 template <int K, int N, int Step, int Token, bool TileFromGate = false>
 __aicore__ inline void panel(bytes x, bytes sx, bytes w, bytes sw, int tile, bool ready = false,
                              args_t attention = nullptr) {
@@ -100,6 +106,17 @@ __aicore__ inline void panel(bytes x, bytes sx, bytes w, bytes sw, int tile, boo
     if (!ready) {
         to_l1(Sw, sw + tile * (K * N / 32), K * N / 32);
         to_l1(Weight, w + tile * K * N, K * N, 6);
+    }
+    // Q_A and KV own both L0B banks during the previous TP fold.
+    // Move their first two weight panels and scales out of L1 before
+    // waiting for the eight normalized rows.
+    constexpr bool Ahead = K == 5120 && !TileFromGate;
+    if constexpr (Ahead) {
+        static_assert(K / Step >= 2 && 2 * N * Step <= 65536);
+        order<PIPE_MTE2, PIPE_MTE1>(5);
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+            load_weight<K, N, Step>(i, i * Step * N);
     }
     recv2<PIPE_MTE2>(Token);
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
@@ -128,10 +145,8 @@ __aicore__ inline void panel(bytes x, bytes sx, bytes w, bytes sw, int tile, boo
         if (i >= 2)
             take<PIPE_M, PIPE_MTE1>(p);
         a_panel<Step>(a, X + i * Step * 16, Sx + i * (Step / 2));
-        load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)Weight, i * (Step / 16), 0,
-                        Step / 16, N / 32, K / 16, N / 16, true);
-        load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)Sw, 0, i * (Step / 64), N / 16, Step / 64, K / 64,
-                           Step / 64);
+        if (!Ahead || i >= 2)
+            load_weight<K, N, Step>(i, b);
         order<PIPE_MTE1, PIPE_M>(p);
         dot<Step, N>(0, a, b, !i);
         if (i + 2 < K / Step)

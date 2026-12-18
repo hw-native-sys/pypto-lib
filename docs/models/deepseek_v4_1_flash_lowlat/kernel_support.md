@@ -34,6 +34,8 @@ Simpler places the device kernels after the host orchestration library in the de
 
 Every launch starts with an existing WO_B output or a new set of attention indices. Within a launch, the preceding W2 epilogue normalizes the next input while the Cubes stage its weights. Each Vector lane publishes its stores and waits for the entire cohort on MTE3. The same pipe releases the Q_A and KV Cubes. Only an index projection also needs a BF16 copy of these normalized rows.
 
+For Q_A and KV, MTE1 fills both L0B banks from the staged weights before MTE2 waits for the activation. Each bank holds a 512-by-64 FP8 panel and has its own MX scale address. The first two matrix multiplies use these panels directly. Later panels keep the same two-bank rotation and wait for their preceding multiply.
+
 The last launch starts at the TP exchange after attention in the first draft layer. It finishes that layer and runs both subsequent draft layers. At each transition the Vector lanes keep the collapsed W2 result in UB while the Cubes load the next projection weights. The two draft attention calls publish seven KV rows each and retain the three ordered 64-key reductions and the original query masks.
 
 The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the next index query. The Vector lanes keep the collapsed W2 result in UB while the Cubes prefetch weights into L1. They compute the next normalization, Q and KV projections, HC mix and index projection before the launch ends. Layer 14 prepares its query after Engram. Score computation and top-k selection retain their own tasks.
