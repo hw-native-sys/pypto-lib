@@ -175,12 +175,16 @@ def publish_c2a_index_key(
     slots: pl.Tensor, cache: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID],
     index_scales: pl.Tensor, positions: pl.Tensor,
 ):
-    """Order the index page update after compressed cache publication."""
+    """Project and publish the same rows as the compressed KV writer.
+
+    Compact INT32 slots have one writer per valid slot. Token-aligned INT64
+    slots retain page ownership and token order for repeated writes.
+    """
     rows = pl.tensor.dim(cache, 1)
     flat = pl.reshape(cache, [pl.tensor.dim(cache, 0) * rows * pl.tensor.dim(cache, 3)])
-    tokens = pl.tensor.dim(latent, 0)
-    projected = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
-    index_projection(latent, weight, projected, num_tokens)
+    projection_rows = (pl.cast(num_tokens, pl.INDEX) + 63) // 64 * 64
+    projection = pl.create_tensor([projection_rows, INDEX_DIM], dtype=pl.BF16)
+    projected = index_projection(latent, weight, projection, num_tokens)
     workers = pl.max(1, pl.min(num_tokens, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_k_publish", deps=[ready]) as published:
         publish_index_rows(
