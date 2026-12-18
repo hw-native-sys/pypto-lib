@@ -95,6 +95,8 @@ def build_kernel(m: int, k: int, n: int, name: str = "a8w8_linear",
         raise ValueError(f"n_group={n_group} must be even: the inner loop pairs n-tiles")
     mg, ng = mb // m_group, nb // n_group
     patches = mg * ng
+    # Keep the padded QKV projection on one stage for stable first-tile results on A5.
+    stages = 1 if row_off else 2
 
     @(pl.jit.inline if inline else pl.jit)
     def gdn_a8w8_linear(
@@ -133,7 +135,7 @@ def build_kernel(m: int, k: int, n: int, name: str = "a8w8_linear",
                         # then has nothing to overlap with.
                         acc0 = pl.create_tensor([m_tile, n_tile], dtype=pl.INT32)
                         acc1 = pl.create_tensor([m_tile, n_tile], dtype=pl.INT32)
-                        for kb in pl.pipeline(0, k // k_tile, stage=2):
+                        for kb in pl.pipeline(0, k // k_tile, stage=stages):
                             # `k_stagger` rotates where this block starts its K sweep. Without
                             # it every block asks for the same K slice of the weight at the same
                             # moment; `init_cond` still holds, because it means this block's
