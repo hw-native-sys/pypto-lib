@@ -30,6 +30,8 @@ The [seven-proposal entry](index.md#resident-tp8-decode-with-seven-dspark-propos
 
 The CPU evaluates PyPTO's tensor views and records the dependencies between tasks. Each decode step uses 11 mixed layer launches, each with 32 Cube blocks and 64 Vector lanes. A launch covers up to six layers. The final four target layers run together and save the three intermediate DSpark inputs before reusing the residual buffers.
 
+Simpler places the device kernels after the host orchestration library in the decode package. The linker pads the library to a multiple of 128 bytes so that changes to its length preserve each kernel's offset modulo 128. When comparing builds, check the packed offsets as well as the device instructions. Moving identical code changed the measured attention time on A5.
+
 The last launch starts at the TP exchange after attention in the first draft layer. It finishes that layer and runs both subsequent draft layers. At each transition the Vector lanes keep the collapsed W2 result in UB while the Cubes load the next projection weights. The two draft attention calls publish seven KV rows each and retain the three ordered 64-key reductions and the original query masks.
 
 The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the next index query. The Vector lanes keep the collapsed W2 result in UB while the Cubes prefetch weights into L1. They compute the next normalization, Q and KV projections, HC mix and index projection before the launch ends. Layer 14 prepares its query after Engram. Score computation and top-k selection retain their own tasks.

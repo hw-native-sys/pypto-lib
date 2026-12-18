@@ -253,6 +253,10 @@ def link(output, specs):
             extra_include_dirs=[str(include), str(KERNELS)],
         )
         kernels.append(dict(func_id=fid + i, name=name, signature=signature, binary=data))
+    # Simpler packs the child kernels after the orchestration ELF.
+    # Pad its tail to keep their offsets modulo 128 independent of
+    # the host build. This leaves every device instruction unchanged.
+    binary += bytes(-len(binary) % 128)
     program = ChipCallable.build(
         signature=_directions(orch["signature"]),
         func_name=orch["function_name"],
