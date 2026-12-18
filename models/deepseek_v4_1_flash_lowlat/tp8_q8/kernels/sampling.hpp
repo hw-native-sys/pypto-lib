@@ -477,11 +477,19 @@ __aicore__ inline float window_cutoff(bytes space, int worker, int blocks, float
         if (last >= 0) {
             lo = from_value<Count>(lower[8 * last + 1]);
             inclusive = int(sum[8 * last + (Count ? 0 : 3)]);
-            // An exact k count keeps the entire boundary.
-            // A passing set is minimal when even the largest possible
-            // sum with one fewer probability falls below the threshold.
+            // A passing set is minimal if removing even its smallest
+            // probability drops the mass below top-p in both FP32
+            // orders. Up to 9/8, 2^-22 bounds each addition error. For
+            // n <= 512, n * 2^-20 covers both sums and this comparison.
+            bool complete = false;
+            if constexpr (!Count) {
+                const float mass = sum[8 * last];
+                const float smallest = lower[8 * last + 1];
+                complete = inclusive <= 512 && mass <= 1.125f &&
+                           mass - smallest + float(inclusive) * 0x1p-20f < limit;
+            }
             if ((Count && inclusive == int(limit)) ||
-                (!Count && (inclusive == 1 || (inclusive == 2 && peak < limit)))) {
+                (!Count && (inclusive == 1 || (inclusive == 2 && peak < limit) || complete))) {
                 whole = inclusive;
                 return boundary<Count>(lo);
             }
