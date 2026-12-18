@@ -12,6 +12,7 @@
 
 import argparse
 from contextlib import contextmanager
+import os
 from pathlib import Path
 from threading import RLock
 from tempfile import TemporaryFile
@@ -84,6 +85,8 @@ ENGRAM_PARALLEL_SIZE = _shape_options.engram_parallel_size
 ENGRAM_GROUP_SIZE = ENGRAM_PARALLEL_SIZE or EP_SIZE
 ENGRAM_SHARD_ROWS = (_shape_options.engram_table_rows + ENGRAM_GROUP_SIZE - 1) // ENGRAM_GROUP_SIZE
 ENGRAM_ROWS = ENGRAM_SHARD_ROWS * ENGRAM_GROUP_SIZE
+ENGRAM_PREFILL_GATHERED = os.environ.get("PYPTO_V41_ENGRAM_PREFILL_GATHERED") == "1"
+ENGRAM_PREFILL_SLOTS = 2
 
 
 def validate_engram_group(parser, ranks):
@@ -2028,6 +2031,212 @@ def engram(
             result = _engram_gate_masked(projected, weight, x, out, lookup)
         else:
             result = _engram_gate_unmasked(projected, weight, x, out, tokens)
+    else:
+        result = out
+    return result
+
+
+@pl.jit.inline(auto_scope=False)
+def _engram_gate_masked_by_flag(
+    kv: pl.Tensor,
+    weight: pl.Tensor,
+    x: pl.Tensor,
+    out: pl.Tensor,
+    ids: pl.Tensor,
+    layer: pl.Scalar[pl.INDEX],
+    gathered_capacity: pl.constexpr,
+):
+    """Run PyPTO gating and preserve masked residual rows using host-precomputed active flags."""
+    tokens = pl.tensor.dim(x, 0)
+    original = pl.create_tensor([tokens, HC_MULT * D], dtype=pl.BF16)
+    hidden = pl.reshape(x, [tokens, HC_MULT * D])
+    with pl.spmd(tokens, name_hint="engram_save_residual") as saved_ready:
+        row = pl.tile.get_block_idx()
+        for column in pl.range(0, HC_MULT * D, 512):
+            value = pl.load(hidden, [row, column], [1, 512])
+            pl.store(value, [row, column], original)
+    output_rows = pl.reshape(out, [tokens * HC_MULT, D])
+    if tokens >= 256:
+        hidden_pairs = pl.reshape(x, [tokens * (HC_MULT // 2), 2 * D])
+        weight_pairs = pl.reshape(weight, [HC_MULT // 2, 2 * D])
+        with pl.spmd(pl.system.available_aiv_count(), name_hint="engram_gate_pairs", deps=[saved_ready]):
+            engram_gate_pairs(kv, weight_pairs, hidden_pairs, output_rows, tokens)
+    else:
+        hidden_rows = pl.reshape(x, [tokens * HC_MULT, D])
+        with pl.spmd(pl.system.available_aiv_count(), name_hint="engram_gate", deps=[saved_ready]):
+            engram_gate(kv, weight, hidden_rows, output_rows, tokens)
+    output = pl.reshape(out, [tokens, HC_MULT * D])
+    flag_layer_base = 1 + layer * gathered_capacity
+    for block in pl.spmd((tokens + 7) // 8, name_hint="engram_restore_masked"):
+        row = block * 8
+        valid_rows = pl.min(8, tokens - row)
+        total = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+        for i in pl.range(valid_rows):
+            flag = pl.read(ids, [flag_layer_base + row + i, 0])
+            pl.tile.write(total, [0, i], pl.cast(flag, pl.FP32))
+        ones = pl.tile.full([8, 512], dtype=pl.FP32, value=1.0)
+        row_totals = pl.reshape(total, [8, 1])
+        expanded_totals = pl.row_expand_mul(ones, row_totals)
+        active = pl.cmps(expanded_totals, 0.0, cmp_type=4)
+        for column in pl.range(0, HC_MULT * D, 512):
+            saved = pl.load(original, [row, column], [8, 512], valid_shape=[valid_rows, 512])
+            updated = pl.load(output, [row, column], [8, 512], valid_shape=[valid_rows, 512])
+            updated_full = pl.set_validshape(updated, 8, 512)
+            saved_full = pl.set_validshape(saved, 8, 512)
+            updated_fp32 = pl.cast(updated_full, pl.FP32)
+            saved_fp32 = pl.cast(saved_full, pl.FP32)
+            restored = pl.cast(pl.tile.select(active, updated_fp32, saved_fp32), pl.BF16)
+            restored_rows = pl.set_validshape(restored, valid_rows, 512)
+            pl.store(restored_rows, [row, column], output)
+    return out
+
+
+@pl.jit.inline(auto_scope=False)
+def _engram_stream_gathered_rows(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    payload: pl.Tensor,
+    activation_scales: pl.Tensor,
+    layer: pl.Scalar[pl.INDEX],
+    gathered_capacity: pl.constexpr,
+    tokens: pl.Scalar[pl.INDEX],
+    padded_rows: pl.Scalar[pl.INDEX],
+    input_row: pl.Scalar[pl.INDEX],
+    payload_row: pl.Scalar[pl.INDEX],
+    vector_worker: pl.Scalar[pl.INDEX],
+    vector_workers: pl.Scalar[pl.INDEX],
+):
+    """Stream host-gathered contiguous MXFP8 rows from the rank-local pinned Host window."""
+    rank = pld.rank(pld.get_comm_ctx(table))
+    slot = pl.cast(pl.read(ids, [0, 0]), pl.INDEX)
+    src_base = (slot * 2 + layer) * gathered_capacity + input_row
+    for row in pl.range(vector_worker, padded_rows, vector_workers):
+        if row < tokens:
+            raw_row = pld.tile.remote_load(
+                table, peer=rank, offsets=[src_base + row, 0], shape=[1, ENGRAM_K],
+            )
+            scale_bytes = pld.tile.remote_load(
+                scales, peer=rank, offsets=[src_base + row, 0], shape=[1, ENGRAM_K // MX_GROUP],
+            )
+            signed = pl.reinterpret_view(raw_row, pl.INT8, shape=[1, ENGRAM_K])
+            packed = pl.reinterpret_view(signed, pl.FP8E4M3FN)
+            scale_row = pl.reinterpret_view(scale_bytes, pl.FP8E8M0)
+        else:
+            zeros = pl.tile.full([1, ENGRAM_K], dtype=pl.INT8, value=0)
+            empty_codes = pl.tile.full([1, ENGRAM_K // MX_GROUP], dtype=pl.UINT8, value=0)
+            packed = pl.reinterpret_view(zeros, pl.FP8E4M3FN)
+            scale_row = pl.reinterpret_view(empty_codes, pl.FP8E8M0)
+        payload = pl.store(packed, [payload_row + row, 0], payload)
+        activation_scales = pl.store(scale_row, [payload_row + row, 0], activation_scales)
+    return payload, activation_scales
+
+
+@pl.jit.inline(auto_scope=False)
+def _engram_gathered_proj_small(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    gathered_capacity: pl.constexpr,
+    wkv_weight: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv: pl.Tensor[[T_DYN, KV_OUT], pl.BF16],
+    tokens: pl.Scalar[pl.INDEX],
+    row_tile: pl.constexpr,
+    stages: pl.constexpr,
+):
+    padded_rows = (tokens + row_tile - 1) // row_tile * row_tile
+    payload = pl.create_tensor([padded_rows, ENGRAM_K], dtype=pl.FP8E4M3FN)
+    activation_scales = pl.create_tensor([padded_rows, ENGRAM_K // MX_GROUP], dtype=pl.FP8E8M0)
+    workers = pl.min(padded_rows, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="engram_lookup_quant") as activations_ready:
+        worker = pl.tile.get_block_idx()
+        worker_count = pl.tile.get_block_num()
+        payload, activation_scales = _engram_stream_gathered_rows(
+            ids, table, scales, payload, activation_scales, layer, gathered_capacity, tokens,
+            padded_rows, 0, 0, worker, worker_count,
+        )
+    for row in pl.range(padded_rows // row_tile):
+        start = row * row_tile
+        row_payload = pl.slice(payload, [row_tile, ENGRAM_K], [start, 0])
+        row_scales = pl.slice(activation_scales, [row_tile, ENGRAM_K // MX_GROUP], [start, 0])
+        rows = pl.min(row_tile, tokens - start)
+        c_workers = pl.system.available_cluster_count()
+        with pl.spmd(c_workers, deps=[activations_ready]):
+            kv = engram_mxfp8_project(row_payload, wkv_weight, row_scales, wkv_scale, kv, start, rows, row_tile, stages)
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def _engram_gathered_proj_large(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    gathered_capacity: pl.constexpr,
+    wkv_weight: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv: pl.Tensor[[T_DYN, KV_OUT], pl.BF16],
+    tokens: pl.Scalar[pl.INDEX],
+    row_tile: pl.constexpr,
+    stages: pl.constexpr,
+):
+    padded_rows = (tokens + row_tile - 1) // row_tile * row_tile
+    for row in pl.range(padded_rows // row_tile):
+        start = row * row_tile
+        rows = pl.min(row_tile, tokens - start)
+        row_payload = pl.create_tensor([row_tile, ENGRAM_K], dtype=pl.FP8E4M3FN)
+        row_scales = pl.create_tensor([row_tile, ENGRAM_K // MX_GROUP], dtype=pl.FP8E8M0)
+        with pl.spmd(pl.system.available_aiv_count(), name_hint="engram_lookup_quant") as row_ready:
+            worker = pl.tile.get_block_idx()
+            worker_count = pl.tile.get_block_num()
+            row_payload, row_scales = _engram_stream_gathered_rows(
+                ids, table, scales, row_payload, row_scales, layer, gathered_capacity, rows,
+                row_tile, start, 0, worker, worker_count,
+            )
+        c_workers = pl.system.available_cluster_count()
+        with pl.spmd(c_workers, deps=[row_ready]):
+            kv = engram_mxfp8_project_large(
+                row_payload, wkv_weight, row_scales, wkv_scale, kv, start, rows, row_tile, stages,
+            )
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_prefill_gathered(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    gathered_capacity: pl.constexpr,
+    wkv_weight: pl.Tensor[[ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    wkv_scale: pl.Tensor[[ENGRAM_K // 32, ENGRAM_WEIGHT_N], pl.FP8E8M0],
+    weight: pl.Tensor[[HC_MULT, D], pl.FP32],
+    x: pl.Tensor,
+    out: pl.Tensor,
+):
+    """Consume host-gathered contiguous MXFP8 rows, project them, and gate the residual."""
+    tokens = pl.tensor.dim(x, 0)
+    if tokens > 0:
+        kv = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
+        if tokens <= 32:
+            projected = _engram_gathered_proj_small(
+                ids, table, scales, layer, gathered_capacity, wkv_weight, wkv_scale, kv, tokens, 32, 4,
+            )
+        elif tokens <= 64:
+            projected = _engram_gathered_proj_small(
+                ids, table, scales, layer, gathered_capacity, wkv_weight, wkv_scale, kv, tokens, 64, 4,
+            )
+        elif tokens <= 128:
+            projected = _engram_gathered_proj_small(
+                ids, table, scales, layer, gathered_capacity, wkv_weight, wkv_scale, kv, tokens, 128, 3,
+            )
+        else:
+            projected = _engram_gathered_proj_large(
+                ids, table, scales, layer, gathered_capacity, wkv_weight, wkv_scale, kv, tokens, 256, 3,
+            )
+        result = _engram_gate_masked_by_flag(projected, weight, x, out, ids, layer, gathered_capacity)
     else:
         result = out
     return result
