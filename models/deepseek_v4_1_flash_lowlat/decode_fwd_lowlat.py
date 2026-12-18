@@ -25,6 +25,7 @@ import torch
 from . import decode_metadata as state_ops
 from .comm_mesh import MESH_WINDOW_ROWS
 from .compressor import STATE_WIDTH
+from .routed_expert import guard_wide_reserved_mat as _guard_wide_reserved_mat
 from .config import (
     B_DYN,
     BLOCK_SIZE,
@@ -408,8 +409,10 @@ def decode_fwd_rank(
         publish_first_logit(shard, sampling_logits_window, rank)
         winners = pl.create_tensor([TARGET_ROWS, WINNER_WORDS], dtype=pl.INT32)
         lm_head_greedy(shard, target_winners_window, sampling_logits_done, rank, TARGET_ROWS, winners)
-        dspark_verify_greedy(winners, active_widths, proposals, target_sampled_ids, TARGET_ROWS)
+        if DECODE_BATCH != 1:
+            dspark_verify_greedy(winners, active_widths, proposals, target_sampled_ids, TARGET_ROWS)
     else:
+        winners = target_sampled_ids
         sample_logits = pl.create_tensor([PADDED_ROWS, VOCAB], dtype=pl.FP32)
         lm_head(
             sample_normalized, lm_head_weight, sample_row_indices, sample_logits,
@@ -426,7 +429,7 @@ def decode_fwd_rank(
         num_sampled, last_sampled, anchor_ids, first_query_positions,
         local_target_hidden_padded, draft_table, draft_cos, draft_sin,
         context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
-        markov_row_indices,
+        markov_row_indices, winners, proposals, GREEDY_DECODE and DECODE_BATCH == 1,
     )
     draft_x_hc = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
     draft_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
@@ -757,6 +760,10 @@ def decode_fwd_lowlat(
             draft_head_hidden[rank], draft_ids[rank], confidences[rank], committed[rank], rank,
             device=rank,
         )
+
+
+_guard_wide_reserved_mat(decode_fwd_rank)
+_guard_wide_reserved_mat(decode_fwd_lowlat)
 
 
 def _torch_dtype(dtype):

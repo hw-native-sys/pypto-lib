@@ -13,6 +13,7 @@ from __future__ import annotations
 import pypto.language as pl
 import pypto.language.distributed as pld
 
+from .comm_mesh import all_reduce_mesh_hc_post_collapse
 from .config import (
     DRAFT_T,
     DSPARK_SWA_INDEX_WIDTH,
@@ -22,10 +23,12 @@ from .config import (
     LOCAL_O_WIDTH,
     MOE_TOKENS,
     ORI_BLOCKS_DYN,
+    T_PAD,
+    TP_SIZE,
     WINDOW_CACHE_BYTES,
 )
 from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear_after, hc_sinkhorn
-from .o_proj_tp import o_proj_hc_post
+from .o_proj_tp import O_OUT_TILE, draft_output_projection, o_proj_hc_post
 from .qkv_proj_rope import attention_norm_quant, kv_proj, qkv_proj_rope_padded, window_publish
 
 # model config
@@ -543,11 +546,27 @@ def dspark_attn(
     post_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     residual_mix = pl.create_tensor([MOE_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, attention_pre_mix, post_mix, residual_mix)
-    o_proj_hc_post(
-        attention_output, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
-        x_hc, post_mix, residual_mix, attention_hidden, num_tokens,
-        mesh_window, mesh_signal, rank, epoch, DRAFT_T,
-        attention_pre_mix, moe_collapsed, moe_sq, active_only=True,
-    )
+    if TP_SIZE == 8 and DRAFT_T == 5 and pl.system.available_cluster_count() >= D // O_OUT_TILE:
+        payload = pl.create_tensor([LOCAL_O_GROUPS * T_PAD, O_GROUP_IN], dtype=pl.FP8E4M3FN)
+        scales = pl.create_tensor([LOCAL_O_GROUPS, T_PAD * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
+        latent = pl.create_tensor([T_PAD, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
+        latent_scales = pl.create_tensor([1, T_PAD * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
+        partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        partial = draft_output_projection(
+            attention_output, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin, num_tokens,
+            payload, scales, latent, latent_scales, partial,
+        )
+        all_reduce_mesh_hc_post_collapse(
+            partial, x_hc, post_mix, residual_mix, attention_hidden, mesh_window, mesh_signal, rank, epoch, DRAFT_T,
+            attention_pre_mix, moe_collapsed, moe_sq, True, collapse=True,
+            draft_hidden=moe_collapsed, draft_column=0, draft_rows=0, emit_draft=False,
+        )
+    else:
+        o_proj_hc_post(
+            attention_output, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+            x_hc, post_mix, residual_mix, attention_hidden, num_tokens,
+            mesh_window, mesh_signal, rank, epoch, DRAFT_T,
+            attention_pre_mix, moe_collapsed, moe_sq, active_only=True,
+        )
 
     return attention_hidden, attention_pre_mix, window_cache

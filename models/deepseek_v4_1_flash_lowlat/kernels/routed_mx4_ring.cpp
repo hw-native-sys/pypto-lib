@@ -15,6 +15,10 @@
 #define MX4_E3_INPUT_NO_DRAIN 1
 #define MX4_E4_PAIR_SCALE 1
 #define MX4_E4_WHOLE_BEFORE_JOIN 1
+#define MX4_LOW_ROUTE_PAIR 1
+#define MX4_E4_ALIGN 1
+#define MX4_E5_SCHEDULE 1
+#define MX4_W2_NZ_ACT 1
 #include "routed_mx4_epilogue.hpp"
 
 namespace native_mx4 {
@@ -135,6 +139,51 @@ __aicore__ inline bool balanced_geometry(int used, int& panels, int& large) {
     }
     return false;
 }
+
+// E2 uses four N192 panels and twelve N128 panels per expert. E1
+// uses eighteen N128 panels. Every panel and its local AIV handoff
+// remain on a 64-column E8M0 scale-pair boundary.
+__aicore__ inline bool low_route_geometry(int used, int& panels) {
+    if (used == 1 || used == 2) {
+        panels = used == 1 ? 18 : 16;
+        return true;
+    }
+    return false;
+}
+
+__aicore__ inline bool low_wide_panel(int used, int panel) {
+    return used == 2 && panel < 4;
+}
+
+__aicore__ inline int low_panel_col(int used, int panel) {
+    return used == 1 ? panel*128 :
+           panel < 4 ? panel*192 : 4*192 + (panel-4)*128;
+}
+
+static_assert(18*128 == W2_K && 4*192 + 12*128 == W2_K);
+
+struct E5Panel {
+    int slot;
+    int col;
+    bool wide;
+};
+
+__aicore__ inline E5Panel e5_panel(int job) {
+    // Three experts have six N384 jobs. The other two have one N384
+    // and six N320 jobs. Every expert covers 2304 columns exactly once.
+    if (job < 18) return {job / 6, (job % 6)*384, true};
+    const int reduced = job - 18;
+    const int panel = reduced % 7;
+    return {3 + reduced / 7, panel == 0 ? 0 : 384 + (panel-1)*320, panel == 0};
+}
+
+static_assert(6*384 == W2_K && 384 + 6*320 == W2_K);
+constexpr int E5Jobs = 3*6 + 2*7;
+static_assert(E5Jobs == W2_PANELS);
+template <int N>
+constexpr uint64_t w13_up_address = N == 384 ? 81920 : 65536;
+static_assert(48*384*4 <= w13_up_address<384> && w13_up_address<384> + 48*384*4 <= 256*1024);
+
 static_assert(L1Stages == 2 || L1Stages == 4);
 constexpr int X4 = 16, S4 = 17, H4 = 18, HS4 = 19, WireRow = 20;
 constexpr int Wake = 11, Release = 15;
@@ -180,7 +229,7 @@ __aicore__ inline void save_phases(__gm__ int64_t* args, int row, const uint64_t
 #if defined(__DAV_CUBE__)
 
 template <int K>
-__aicore__ inline void load_activation(__gm__ uint8_t* data, __gm__ uint8_t* scales, bool native_zz = false, uint64_t activation_l1 = 0) {
+__aicore__ inline void load_activation(__gm__ uint8_t* data, __gm__ uint8_t* scales, bool native_zz = false, uint64_t activation_l1 = 0, bool native_nz = false) {
     constexpr int Groups = K / 32;
     using Mat = Tile<TileType::Mat, F4, Rows, K, BLayout::ColMajor, ActiveRows, K, SLayout::RowMajor, 512>;
     using MatScale = Tile<TileType::Mat, E8, Rows, Groups, BLayout::RowMajor, ActiveRows, Groups, SLayout::RowMajor, 32>;
@@ -192,7 +241,7 @@ __aicore__ inline void load_activation(__gm__ uint8_t* data, __gm__ uint8_t* sca
     MatScale mat_s; TASSIGN(mat_s, activation_l1 + Rows*K/2);
     GM gm(reinterpret_cast<__gm__ F4*>(data));
     if constexpr (MX4_W2_NZ_ACT && K == W2_K) {
-        if (native_zz) {
+        if (native_nz) {
             constexpr int Bytes = Rows*K/2;
             using Raw = Tile<TileType::Mat, uint8_t, 1, Bytes, BLayout::RowMajor,
                              1, Bytes, SLayout::NoneBox, 512>;
@@ -218,9 +267,9 @@ __aicore__ inline void load_activation(__gm__ uint8_t* data, __gm__ uint8_t* sca
     }
 }
 
-template <int K, int N, int GlobalN>
+template <int K, int N, int GlobalN, int KTile = weight_k_step<K, N>>
 struct WeightDma {
-    static constexpr int StepK = weight_k_step<K, N>;
+    static constexpr int StepK = KTile;
     static constexpr int FullSteps = K/StepK;
     static constexpr int TailK = K%StepK;
     static constexpr int Steps = FullSteps + (TailK != 0);
@@ -415,9 +464,9 @@ __aicore__ inline void gemm(__gm__ uint8_t* weight, __gm__ E8* scales, int col,
     }
 }
 
-template <int N>
+template <int N, int KTile>
 struct PairW13Config {
-    using Dma = WeightDma<D, N, W2_K>;
+    using Dma = WeightDma<D, N, W2_K, KTile>;
     static constexpr uint64_t UpWeight = WeightL1 + L1Stages*Dma::StepBytes;
     static constexpr uint64_t GateScale = UpWeight + L1Stages*Dma::StepBytes;
     static constexpr uint64_t UpScale = GateScale + Dma::ScaleBytes;
@@ -425,9 +474,9 @@ struct PairW13Config {
     static_assert(Dma::StepBytes <= 32768);
 };
 
-template <int N>
+template <int N, int KTile = weight_k_step<D, N>>
 __aicore__ inline void prime_w13_pair(__gm__ uint8_t* weight, __gm__ E8* scales, int col) {
-    using Layout = PairW13Config<N>;
+    using Layout = PairW13Config<N, KTile>;
     using Dma = typename Layout::Dma;
     constexpr int Head = MX4_E3_SHORT_HEAD && N == 256 ? 2 : L1Stages;
     Dma::template prime<false, Head>(weight, scales + col*(D/32), col, WeightL1, Layout::GateScale);
@@ -435,9 +484,9 @@ __aicore__ inline void prime_w13_pair(__gm__ uint8_t* weight, __gm__ E8* scales,
                                      Layout::UpWeight, Layout::UpScale);
 }
 
-template <int N>
+template <int N, int KTile = weight_k_step<D, N>>
 __aicore__ inline void w13_pair_gemm(__gm__ uint8_t* weight, __gm__ E8* scales, int col, bool primed) {
-    using Layout = PairW13Config<N>;
+    using Layout = PairW13Config<N, KTile>;
     using Dma = typename Layout::Dma;
     constexpr int G = D/32;
     constexpr int Step = Dma::StepK;
@@ -458,11 +507,11 @@ __aicore__ inline void w13_pair_gemm(__gm__ uint8_t* weight, __gm__ E8* scales, 
     MatSB gate_s; TASSIGN(gate_s, Layout::GateScale);
     MatSB up_s; TASSIGN(up_s, Layout::UpScale);
     Acc gate; TASSIGN(gate, 0);
-    Acc up; TASSIGN(up, 65536);
+    Acc up; TASSIGN(up, w13_up_address<N>);
     auto* gate_w = Dma::panel(weight, col);
     auto* up_w = Dma::panel(weight + D*W2_K/2, col);
     if (!primed) {
-        prime_w13_pair<N>(weight, scales, col);
+        prime_w13_pair<N, KTile>(weight, scales, col);
     }
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
@@ -578,15 +627,16 @@ __aicore__ inline void w13_pair_gemm(__gm__ uint8_t* weight, __gm__ E8* scales, 
     pipe_barrier(PIPE_ALL);
 }
 
-template <int N, int LeftWidth = 128>
+template <int N, int LeftWidth = 128, int KTile = weight_k_step<D, N>, bool ForcePair = false>
 __aicore__ inline void w13(__gm__ uint8_t* w, __gm__ E8* s, int col, bool more, bool primed,
                            bool paired = false) {
     using Acc = TileAcc<float, Rows, N, ActiveRows, N>;
     using Vec0 = Tile<TileType::Vec, float, Rows, LeftWidth, BLayout::RowMajor, Rows, LeftWidth, SLayout::NoneBox, 512>;
     using Vec1 = Tile<TileType::Vec, float, Rows, N-LeftWidth, BLayout::RowMajor, Rows, N-LeftWidth, SLayout::NoneBox, 512>;
-    if constexpr ((MX4_PAIR_W13 && N == 256) || (MX4_PAIR_W13_WIDE && N == BalanceN)) {
+    if constexpr (ForcePair || (MX4_PAIR_W13 && N == 256) || (MX4_PAIR_W13_WIDE && N == BalanceN) ||
+                  (MX4_LOW_ROUTE_PAIR && (N == 128 || N == 192))) {
         if (paired) {
-            w13_pair_gemm<N>(w, s, col, primed);
+            w13_pair_gemm<N, KTile>(w, s, col, primed);
         } else {
             gemm<D, N, W2_K>(w, s + col*(D/32), col, 0, primed);
             gemm<D, N, W2_K>(w + D*W2_K/2, s + (W2_K+col)*(D/32), col, 65536);
@@ -596,7 +646,7 @@ __aicore__ inline void w13(__gm__ uint8_t* w, __gm__ E8* s, int col, bool more, 
         gemm<D, N, W2_K>(w + D*W2_K/2, s + (W2_K+col)*(D/32), col, 65536);
     }
     Acc gate; TASSIGN(gate, 0);
-    Acc up; TASSIGN(up, 65536);
+    Acc up; TASSIGN(up, w13_up_address<N>);
     Vec0 lo; Vec1 hi;
     TASSIGN(lo, GateRaw); TASSIGN(hi, GateRaw);
     TEXTRACT<Vec0, Acc, AccToVecMode::SingleModeVec0>(lo, gate, 0, 0);
@@ -663,7 +713,11 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
     const int used = ptr_of<int32_t>(args, ARG_COUNT)[0];
     auto* ids = ptr_of<int32_t>(args, ARG_IDS);
     int panels, large;
-    const bool balanced = balanced_geometry(used, panels, large);
+    const bool aligned4 = MX4_E4_ALIGN && used == 4;
+    const bool wave5 = MX4_E5_SCHEDULE && used == 5;
+    const bool balanced = balanced_geometry(used, panels, large) && !aligned4;
+    const bool low_geometry = low_route_geometry(used, panels);
+    const int jobs = wave5 ? E5Jobs : used*panels;
     if constexpr (MX4_EARLY_SHARED) {
         // This private UB region survives gate/up projection and split. Delay the shared
         // ready signal until all MIX barriers release the reused event IDs.
@@ -671,12 +725,34 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
         shared_to_vector();
     }
     if constexpr (MX4_EARLY_W13) {
-        if (block < used*panels) {
-            const int expert = ids[block/panels];
+        if (block < jobs) {
+            const E5Panel wave = wave5 ? e5_panel(block) : E5Panel{block/panels, 0, false};
+            const int expert = ids[wave.slot];
             const int panel = block%panels;
             auto* weight = ptr_of<uint8_t>(args, ARG_W13) + expert*W13_EXPERT_BYTES;
             auto* scales = ptr_of<E8>(args, ARG_S13) + expert*S13_EXPERT_STRIDE;
-            if (balanced) {
+            if (wave5) {
+                if (wave.wide) prime_w13_pair<384, 128>(weight, scales, wave.col);
+                else prime_w13_pair<320, 128>(weight, scales, wave.col);
+            } else if (aligned4) {
+                if (panel < 4) prime_w13_pair<320, 192>(weight, scales, panel*320);
+                else prime_w13_pair<256, 192>(weight, scales, 4*320 + (panel-4)*256);
+            } else if (low_geometry) {
+                const int col = low_panel_col(used, panel);
+                if (low_wide_panel(used, panel)) {
+                    if constexpr (MX4_LOW_ROUTE_PAIR) {
+                        prime_w13_pair<192>(weight, scales, col);
+                    } else {
+                        WeightDma<D, 192, W2_K>::prime<false>(weight, scales + col*(D/32), col);
+                    }
+                } else {
+                    if constexpr (MX4_LOW_ROUTE_PAIR) {
+                        prime_w13_pair<128>(weight, scales, col);
+                    } else {
+                        WeightDma<D, 128, W2_K>::prime<false>(weight, scales + col*(D/32), col);
+                    }
+                }
+            } else if (balanced) {
                 const int col = panel*BalanceN;
                 if constexpr (MX4_PAIR_W13_WIDE) {
                     prime_w13_pair<BalanceN>(weight, scales, col);
@@ -703,15 +779,32 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
         SYNCALL<SyncCoreType::Mix>();
     }
     PHASE(2);
-    if (block < used*panels) {
+    if (block < jobs) {
         load_activation<D>(ptr_of<uint8_t>(args, X4), ptr_of<uint8_t>(args, S4));
-        for (int job = block; job < used*panels; job += workers) {
-            const int expert = ids[job/panels];
+        for (int job = block; job < jobs; job += workers) {
+            const E5Panel wave = wave5 ? e5_panel(job) : E5Panel{job/panels, 0, false};
+            const int expert = ids[wave.slot];
             const int panel = job%panels;
             auto* weight = ptr_of<uint8_t>(args, ARG_W13) + expert*W13_EXPERT_BYTES;
             auto* scales = ptr_of<E8>(args, ARG_S13) + expert*S13_EXPERT_STRIDE;
-            const bool more = job+workers < used*panels;
-            if (balanced) {
+            const bool more = job+workers < jobs;
+            if (wave5) {
+                const bool primed = MX4_EARLY_W13 && job == block;
+                if (wave.wide) w13<384, 192, 128, true>(weight, scales, wave.col, more, primed, true);
+                else w13<320, 128, 128, true>(weight, scales, wave.col, more, primed, true);
+            } else if (aligned4) {
+                const bool primed = MX4_EARLY_W13 && job == block;
+                if (panel < 4) w13<320, 128, 192, true>(weight, scales, panel*320, more, primed, true);
+                else w13<256, 128, 192, true>(weight, scales, 4*320+(panel-4)*256, more, primed, true);
+            } else if (low_geometry) {
+                const int col = low_panel_col(used, panel);
+                const bool primed = MX4_EARLY_W13 && job == block;
+                if (low_wide_panel(used, panel)) {
+                    w13<192, 128>(weight, scales, col, more, primed, MX4_LOW_ROUTE_PAIR);
+                } else {
+                    w13<128, 64>(weight, scales, col, more, primed, MX4_LOW_ROUTE_PAIR);
+                }
+            } else if (balanced) {
                 if (MX4_E4_PAIR_SCALE && (panel & 1)) {
                     w13<BalanceN, 160>(weight, scales, panel*BalanceN, more, MX4_EARLY_W13 && job == block,
                                        MX4_PAIR_W13_WIDE);
@@ -729,11 +822,6 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
     }
     pipe_barrier(PIPE_ALL);
     PHASE(3);
-    if constexpr (!MX4_EARLY_SHARED) {
-        aic_compute_shared_w2_preloaded(args, block*W2_N);
-        pipe_barrier(PIPE_ALL);
-    }
-    PHASE(4);
     const auto prime_w2_head = [&](int slot) __aicore__ {
         const int expert = ids[slot];
         auto* weight = ptr_of<uint8_t>(args, ARG_W2) + expert*W2_EXPERT_BYTES + block*(W2_K*W2_N/2);
@@ -747,6 +835,19 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
                 weight, scales, 0, w2_tail_head_weight(slot), w2_tail_head_scale(slot));
         }
     };
+    const bool shared_prime23 = !MX4_EARLY_SHARED && MX4_W2_BULK && (used == 2 || used == 3);
+    if constexpr (!MX4_EARLY_SHARED) {
+        if (shared_prime23) {
+            static_assert(WholeW2Base >= 58432);
+            aic_compute_shared_w2_with_prefetch(args, block*W2_N, [&]() __aicore__ { prime_w2_head(0); });
+            set_flag(PIPE_M, PIPE_FIX, EVENT_ID7);
+            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID7);
+        } else {
+            aic_compute_shared_w2_preloaded(args, block*W2_N);
+            pipe_barrier(PIPE_ALL);
+        }
+    }
+    PHASE(4);
     const bool tail_prime = MX4_W2_DURING_W13_TAIL && used == 4 && block%panels >= large;
     if (tail_prime) {
         for (int slot = 0; slot < MX4_W2_TAIL_EXPERTS; ++slot) {
@@ -754,7 +855,9 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
         }
     }
     const bool whole_before_join = MX4_W2_BULK && MX4_E4_WHOLE_BEFORE_JOIN && used == 4;
-    if (whole_before_join) {
+    if (shared_prime23) {
+        sync_mix_without_aic_drain();
+    } else if (whole_before_join) {
         prime_w2_head(0);
         sync_mix_without_aic_drain();
     } else {
@@ -767,11 +870,11 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
         return;
     }
     if constexpr (MX4_EARLY_W2) {
-        if (used > 0 && !tail_prime && !whole_before_join) {
+        if (used > 0 && !tail_prime && !whole_before_join && !shared_prime23) {
             prime_w2_head(0);
         }
     }
-    const bool folded_scales = MX4_FOLD_W2_SPLIT && (used <= 3 || (MX4_E4_PAIR_SCALE && balanced));
+    const bool folded_scales = MX4_FOLD_W2_SPLIT && (used <= 3 || aligned4 || (MX4_E4_PAIR_SCALE && balanced));
     if (!folded_scales) {
         SYNCALL<SyncCoreType::Mix>();
     }
@@ -788,7 +891,8 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
     const auto stage_w2_activation = [&](int slot) __aicore__ {
         load_activation<W2_K>(ptr_of<uint8_t>(args, H4) + slot*Rows*W2_K/2,
                               ptr_of<uint8_t>(args, HS4) + slot*Rows*scale_pitch<W2_K>, folded_scales,
-                              MX4_W2_ACT_AHEAD ? (slot & 1)*W2ActBankBytes : 0);
+                              MX4_W2_ACT_AHEAD ? (slot & 1)*W2ActBankBytes : 0,
+                              aligned4);
     };
     if constexpr (MX4_W2_ACT_AHEAD) {
         if (used > 0) {
@@ -1054,10 +1158,11 @@ __tf__ __aicore__ inline void pack_w13_columns(
         const MaskReg store_mask = CreatePredicate<uint8_t>(count);
         const MaskReg full = pset_b8(PAT_ALL);
         const MaskReg low32 = pset_b8(PAT_VL32);
-        RegTensor<int8_t> index;
+        RegTensor<int8_t> index32, index64;
         if constexpr (NativeNz) {
-            static_assert(Width == 128);
-            vci(index, static_cast<int8_t>(32), INC_ORDER);
+            static_assert(Width == 64 || Width == 128 || Width == 192);
+            if constexpr (Width >= 128) vci(index32, static_cast<int8_t>(32), INC_ORDER);
+            if constexpr (Width == 192) vci(index64, static_cast<int8_t>(64), INC_ORDER);
         }
         for (uint16_t c = 0; c < static_cast<uint16_t>(Components); ++c) {
             RegTensor<uint8_t> lut;
@@ -1074,10 +1179,17 @@ __tf__ __aicore__ inline void pack_w13_columns(
                 vor(packed, lo, hi, full);
                 const int m = row*Components+c;
                 if constexpr (NativeNz) {
-                    RegTensor<uint8_t> high;
-                    vselr(high, packed, (RegTensor<uint8_t>&)index);
                     vsts(packed, output, m*32, NORM_B8, low32);
-                    vsts(high, output, Out::Cols+m*32, NORM_B8, low32);
+                    if constexpr (Width >= 128) {
+                        RegTensor<uint8_t> next;
+                        vselr(next, packed, (RegTensor<uint8_t>&)index32);
+                        vsts(next, output, Out::Cols+m*32, NORM_B8, low32);
+                    }
+                    if constexpr (Width == 192) {
+                        RegTensor<uint8_t> last;
+                        vselr(last, packed, (RegTensor<uint8_t>&)index64);
+                        vsts(last, output, 2*Out::Cols+m*32, NORM_B8, low32);
+                    }
                 } else {
                     vsts(packed, output, m*Out::Cols, NORM_B8, store_mask);
                 }
@@ -1455,7 +1567,7 @@ __aicore__ inline void publish_local_scales(__gm__ int64_t* args, int slot, int 
 template <int Width, bool PanelScales = false, int PairLead = -1>
 __aicore__ inline void w13_epilogue(__gm__ int64_t* args, int slot, int col, __gm__ uint8_t* panel_scales = nullptr,
                                   __gm__ uint8_t* lut = nullptr, bool fold_payload = false, bool fold_scales = false,
-                                  int boundary_pair = 0, uint64_t* phase_ticks = nullptr) {
+                                  int boundary_pair = 0, uint64_t* phase_ticks = nullptr, bool native_nz = false) {
     using Raw = Tile<TileType::Vec, float, Rows, Width, BLayout::RowMajor, Rows, Width, SLayout::NoneBox, 512>;
     using Result = Tile<TileType::Vec, float, T_PAD, Width, BLayout::RowMajor, T_PAD, Width, SLayout::NoneBox, 512>;
     Raw gate; TASSIGN(gate, GateRaw);
@@ -1469,8 +1581,8 @@ __aicore__ inline void w13_epilogue(__gm__ int64_t* args, int slot, int col, __g
         panel_scales);
     if constexpr (MX4_FOLD_W2_SPLIT) {
         if (fold_payload) {
-            if constexpr (MX4_W2_NZ_ACT && Width == 128 && !PanelScales) {
-                if (fold_scales) {
+            if constexpr (MX4_W2_NZ_ACT && Width%64 == 0 && !PanelScales) {
+                if (fold_scales && native_nz) {
                     fold_w2_payload<Width, true>(args, slot, col, fp8_ub, lut);
                 } else {
                     fold_w2_payload<Width>(args, slot, col, fp8_ub, lut);
@@ -1566,9 +1678,13 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
     auto* table = ptr_of<uint8_t>(raw, 0);
     auto* balance_base = ptr_of<uint8_t>(args, H4) + BalanceScratchBase;
     int panels, large;
-    const bool balanced = balanced_geometry(used, panels, large);
+    const bool aligned4 = MX4_E4_ALIGN && used == 4;
+    const bool wave5 = MX4_E5_SCHEDULE && used == 5;
+    const bool balanced = balanced_geometry(used, panels, large) && !aligned4;
+    const bool low_geometry = low_route_geometry(used, panels);
+    const int jobs = wave5 ? E5Jobs : used*panels;
     const bool fold_payload = MX4_FOLD_W2_SPLIT && (used <= 4 || balanced);
-    const bool fold_scales = MX4_FOLD_W2_SPLIT && (used <= 3 || (MX4_E4_PAIR_SCALE && balanced));
+    const bool fold_scales = MX4_FOLD_W2_SPLIT && (used <= 3 || aligned4 || (MX4_E4_PAIR_SCALE && balanced));
     if constexpr (MX4_E4_PAIR_SCALE) {
         if (balanced && (block & 1) && lane == 0) {
             for (int job = block; job < used*panels; job += workers) {
@@ -1608,11 +1724,35 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
     PHASE(1);
     SYNCALL<SyncCoreType::Mix>();
     PHASE(2);
-    for (int job = block; job < used*panels; job += workers) {
+    for (int job = block; job < jobs; job += workers) {
         const int panel = job%panels;
-        const int slot = job/panels;
+        const E5Panel wave = wave5 ? e5_panel(job) : E5Panel{job/panels, 0, false};
+        const int slot = wave.slot;
         wait_intra_block(PIPE_V, Wake);
-        if (balanced) {
+        if (wave5) {
+            if (wave.wide) {
+                w13_epilogue<192>(args, slot, wave.col+lane*192, nullptr, table, fold_payload, fold_scales);
+            } else if (lane == 0) {
+                w13_epilogue<128>(args, slot, wave.col, nullptr, table, fold_payload, fold_scales);
+            } else {
+                w13_epilogue<192>(args, slot, wave.col+128, nullptr, table, fold_payload, fold_scales);
+            }
+        } else if (aligned4) {
+            const int col = panel < 4 ? panel*320 : 4*320+(panel-4)*256;
+            if (panel < 4 && lane != 0) {
+                w13_epilogue<192>(args, slot, col+128, nullptr, table, fold_payload, fold_scales, 0, nullptr, true);
+            } else {
+                w13_epilogue<128>(args, slot, col+lane*128, nullptr, table, fold_payload, fold_scales, 0, nullptr, true);
+            }
+        } else if (low_geometry) {
+            const int col = low_panel_col(used, panel);
+            if (low_wide_panel(used, panel) && lane == 0) {
+                w13_epilogue<128>(args, slot, col, nullptr, table, fold_payload, fold_scales);
+            } else {
+                const int lane_offset = lane == 0 ? 0 : low_wide_panel(used, panel) ? 128 : 64;
+                w13_epilogue<64>(args, slot, col+lane_offset, nullptr, table, fold_payload, fold_scales);
+            }
+        } else if (balanced) {
             if constexpr (MX4_E4_PAIR_SCALE) {
                 if (panel & 1) {
                     if (lane == 0) {
@@ -1640,7 +1780,7 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
             w13_epilogue<128>(args, slot, col+lane*128, nullptr, table, fold_payload, fold_scales);
         }
         pipe_barrier(PIPE_ALL);
-        if (job+workers < used*panels) {
+        if (job+workers < jobs) {
             set_intra_block(PIPE_V, Release);
         }
     }

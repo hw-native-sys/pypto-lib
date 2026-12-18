@@ -21,9 +21,11 @@ if __name__ == "__main__" and not __package__:
 
 
 import inspect
+from pathlib import Path
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+from pypto.runtime import pto_isa_include_dir
 
 from .config import DRAFT_T, FLASH, T_PAD, TP_SIZE, D, T
 from .hc import (
@@ -46,7 +48,7 @@ REMOTE_LOAD_HAS_CACHE = "cache" in inspect.signature(pld.tile.remote_load).param
 
 @pl.jit.inline(auto_scope=False)
 def _mesh_publish_worker(partial: pl.Tensor, window: pld.DistributedTensor, signal: pld.DistributedTensor,
-                         rank: pl.Scalar[pl.INT32], signal_slot: pl.Scalar[pl.INT32],
+                         rank: pl.Scalar[pl.INT32], signal_slot: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
                          lane: pl.Scalar[pl.INDEX], rows: pl.constexpr, worker: pl.Scalar[pl.INDEX]):
     if worker < TP_SIZE - 1:
         peer = worker
@@ -55,17 +57,32 @@ def _mesh_publish_worker(partial: pl.Tensor, window: pld.DistributedTensor, sign
         my_row = lane + pl.cast(rank, pl.INDEX) * T_PAD
         pld.tensor.put(dst=window, peer=peer, src=partial, dst_offsets=[my_row, 0], src_offsets=[0, 0],
                        shape=[rows, D], chunk_rows=rows, chunk_cols=MESH_CHUNK_COLS)
+        _mesh_signal_peer(signal, rank, peer, signal_slot, epoch)
+
+
+@pl.jit.inline(auto_scope=False)
+def _mesh_signal_peer(signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], peer: pl.Scalar[pl.INT32],
+                      signal_slot: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32]):
+    if TP_SIZE == 8:
+        pld.system.notify(target=signal, peer=peer, offsets=[rank, 16 + signal_slot * 8],
+                          value=epoch, op=pld.NotifyOp.Set)
+    else:
         pld.system.notify(target=signal, peer=peer, offsets=[signal_slot, 0],
                           value=MESH_SIGNAL_STEP, op=pld.NotifyOp.AtomicAdd)
 
 
 @pl.jit.inline(auto_scope=False)
 def _mesh_wait(mesh_signal: pld.DistributedTensor, signal_slot: pl.Scalar[pl.INT32],
-               epoch: pl.Scalar[pl.INT32]):
-    # Stock 7-AIV mesh wait: each epoch increments mesh_signal[signal_slot, 0] by (TP_SIZE - 1).
-    generation = (epoch + 1) // 2
-    pld.system.wait(signal=mesh_signal, offsets=[signal_slot, 0],
-                    expected=generation * (TP_SIZE - 1), cmp=pld.WaitCmp.Ge)
+               epoch: pl.Scalar[pl.INT32], rank: pl.Scalar[pl.INT32]):
+    if TP_SIZE == 8:
+        for distance in pl.range(1, TP_SIZE):
+            peer = pl.cast((rank + distance) % TP_SIZE, pl.INT32)
+            pld.system.wait(signal=mesh_signal, offsets=[peer, 16 + signal_slot * 8],
+                            expected=epoch, cmp=pld.WaitCmp.Eq)
+    else:
+        generation = (epoch + 1) // 2
+        pld.system.wait(signal=mesh_signal, offsets=[signal_slot, 0],
+                        expected=generation * (TP_SIZE - 1), cmp=pld.WaitCmp.Ge)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -104,14 +121,14 @@ def _mesh_sum(partial: pl.Tensor, window: pld.DistributedTensor, rank: pl.Scalar
 @pl.jit.inline(auto_scope=False)
 def _mesh_publish_separate(
     partial_bf16: pl.Tensor, mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32], signal_slot: pl.Scalar[pl.INT32],
+    rank: pl.Scalar[pl.INT32], signal_slot: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
     lane: pl.Scalar[pl.INDEX], rows: pl.constexpr,
 ):
     # Complete all outbound puts and notifies before any worker waits when AIVs are oversubscribed.
     pub_workers = pl.min(TP_SIZE - 1, pl.system.available_aiv_count())
     with pl.spmd(pub_workers, name_hint="mesh_publish") as published:
         for send in pl.range(pl.tile.get_block_idx(), TP_SIZE - 1, pl.tile.get_block_num()):
-            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows, send)
+            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, epoch, lane, rows, send)
     return published
 
 
@@ -126,9 +143,9 @@ def _all_reduce_mesh_worker(
     d0 = worker * MESH_REDUCE_TILE
     if TP_SIZE > 1:
         if do_publish:
-            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows, worker)
+            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, epoch, lane, rows, worker)
         local = pl.load(partial_bf16, [0, d0], [rows, MESH_REDUCE_TILE], target_memory=pl.Mem.Vec)
-        _mesh_wait(mesh_signal, signal_slot, epoch)
+        _mesh_wait(mesh_signal, signal_slot, epoch, rank)
         value = _mesh_sum_from_local(local, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
     else:
         value = _mesh_sum(partial_bf16, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
@@ -148,7 +165,7 @@ def all_reduce_mesh(partial_bf16: pl.Tensor, out_bf16: pl.Tensor, mesh_window: p
     completed = pl.system.task_invalid()
     if TP_SIZE > 1:
         if pl.system.available_aiv_count() < total_workers:
-            published = _mesh_publish_separate(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows)
+            published = _mesh_publish_separate(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, epoch, lane, rows)
             reduce_workers = pl.min(total_workers, pl.system.available_aiv_count())
             with pl.spmd(reduce_workers, name_hint="mesh_reduce", deps=[published], allow_early_resolve=True) as completed:
                 for worker in pl.range(pl.tile.get_block_idx(), total_workers, pl.tile.get_block_num()):
@@ -174,6 +191,63 @@ def all_reduce_mesh(partial_bf16: pl.Tensor, out_bf16: pl.Tensor, mesh_window: p
 
 
 @pl.jit.inline(auto_scope=False)
+def _draft_embedding_mesh_pack_worker(
+    partial: pl.Tensor, flat: pl.Tensor, pre_mix: pl.Tensor,
+    mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], signal_slot: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
+    lane: pl.Scalar[pl.INDEX], rows: pl.constexpr, worker: pl.Scalar[pl.INDEX], do_publish: pl.constexpr,
+):
+    d0 = worker * MESH_REDUCE_TILE
+    if TP_SIZE > 1:
+        if do_publish:
+            _mesh_publish_worker(partial, mesh_window, mesh_signal, rank, signal_slot, epoch, lane, rows, worker)
+        local = pl.load(partial, [0, d0], [rows, MESH_REDUCE_TILE], target_memory=pl.Mem.Vec)
+        _mesh_wait(mesh_signal, signal_slot, epoch, rank)
+        reduced = _mesh_sum_from_local(local, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
+    else:
+        reduced = _mesh_sum(partial, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
+    streams = pl.cast(reduced, pl.FP32)
+    for row in pl.range(rows):
+        stream = pl.tile.slice(streams, [1, MESH_REDUCE_TILE], [row, 0])
+        for h in pl.unroll(HC_MULT):
+            pl.store(stream, [row * HC_MULT + h, d0], flat)
+    zero = pl.tile.full([(T_PAD - rows) * HC_MULT, MESH_REDUCE_TILE], dtype=pl.FP32, value=0.0)
+    pl.store(zero, [rows * HC_MULT, d0], flat)
+    if worker == 0:
+        mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+        pl.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
+        for row in pl.range(T_PAD):
+            pl.store(pl.set_validshape(mix, 1, HC_MULT), [row, 0], pre_mix)
+
+
+@pl.jit.inline(auto_scope=False)
+def draft_embedding_mesh_pack(
+    partial: pl.Tensor, x_hc: pl.Tensor, pre_mix: pl.Tensor,
+    mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], rows: pl.constexpr,
+):
+    signal_slot = (epoch - 1) % 2
+    lane = pl.cast(signal_slot, pl.INDEX) * (TP_SIZE * T_PAD)
+    flat = pl.reshape(x_hc, [T_PAD * HC_MULT, D])
+    total_workers = D // MESH_REDUCE_TILE
+    if TP_SIZE > 1 and pl.system.available_aiv_count() < total_workers:
+        published = _mesh_publish_separate(partial, mesh_window, mesh_signal, rank, signal_slot, epoch, lane, rows)
+        reduce_workers = pl.min(total_workers, pl.system.available_aiv_count())
+        with pl.spmd(reduce_workers, name_hint="draft_embedding_mesh_pack", deps=[published], allow_early_resolve=True):
+            for worker in pl.range(pl.tile.get_block_idx(), total_workers, pl.tile.get_block_num()):
+                _draft_embedding_mesh_pack_worker(
+                    partial, flat, pre_mix, mesh_window, mesh_signal, rank, signal_slot, epoch, lane, rows, worker, False,
+                )
+    else:
+        with pl.spmd(total_workers, name_hint="draft_embedding_mesh_pack", allow_early_resolve=True):
+            _draft_embedding_mesh_pack_worker(
+                partial, flat, pre_mix, mesh_window, mesh_signal, rank, signal_slot, epoch, lane, rows,
+                pl.tile.get_block_idx(), TP_SIZE > 1,
+            )
+    return x_hc, pre_mix
+
+
+@pl.jit.inline(auto_scope=False)
 def _all_reduce_mesh_hc_post_worker(
     partial_bf16: pl.Tensor, residual_rows: pl.Tensor, post_mix: pl.Tensor, comb: pl.Tensor, output_rows: pl.Tensor,
     mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
@@ -190,9 +264,9 @@ def _all_reduce_mesh_hc_post_worker(
     preload_hc = TP_SIZE > 1 and rows == 6 and active_only and collapse
     if TP_SIZE > 1:
         if do_publish:
-            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows, worker)
+            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, epoch, lane, rows, worker)
         if not preload_hc:
-            _mesh_wait(mesh_signal, signal_slot, epoch)
+            _mesh_wait(mesh_signal, signal_slot, epoch, rank)
     group = worker // strips
     d0 = worker % strips * HC_COL_TILE
     start = group * group_rows
@@ -212,7 +286,7 @@ def _all_reduce_mesh_hc_post_worker(
         post_flat = pl.reshape(pl.set_validshape(post_panel, 2, 8), [16])
         pre_flat = pl.reshape(pl.set_validshape(pre_panel, 2, 8), [16])
         mix_flat = pl.reshape(mix_panel, [2 * HC_MULT * HC_MULT])
-        _mesh_wait(mesh_signal, signal_slot, epoch)
+        _mesh_wait(mesh_signal, signal_slot, epoch, rank)
         preloaded_reduced = _mesh_sum_from_local(local_partial, mesh_window, rank, lane, start, d0, 2, HC_COL_TILE, count)
         reduced_flat = pl.reshape(pl.set_validshape(preloaded_reduced, 2, HC_COL_TILE), [2 * HC_COL_TILE])
         for local in pl.range(count):
@@ -263,7 +337,7 @@ def all_reduce_mesh_hc_post_collapse(
     completed = pl.system.task_invalid()
     if TP_SIZE > 1:
         if pl.system.available_aiv_count() < total_workers:
-            published = _mesh_publish_separate(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows)
+            published = _mesh_publish_separate(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, epoch, lane, rows)
             reduce_workers = pl.min(total_workers, pl.system.available_aiv_count())
             with pl.spmd(reduce_workers, name_hint="mesh_reduce_hc_post",
                          deps=[published], allow_early_resolve=True) as completed:
@@ -305,19 +379,17 @@ def mesh_wire_row(rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32]):
 @pl.jit.inline(auto_scope=False)
 def _mesh_notify_pull_4(
     signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
-    signal_slot: pl.Scalar[pl.INT32], worker: pl.Scalar[pl.INDEX],
+    signal_slot: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], worker: pl.Scalar[pl.INDEX],
 ):
-    """Four notifier AIVs emit all TP_SIZE-1 4-byte TNOTIFYs in ring order."""
+    """Four AIVs publish one signal to each peer in ring order."""
     if worker < 4:
         w0 = worker * 2
         if w0 < TP_SIZE - 1:
             p0 = pl.cast((rank + 1 + w0) % TP_SIZE, pl.INT32)
-            pld.system.notify(target=signal, peer=p0, offsets=[signal_slot, 0],
-                              value=MESH_SIGNAL_STEP, op=pld.NotifyOp.AtomicAdd)
+            _mesh_signal_peer(signal, rank, p0, signal_slot, epoch)
         if w0 + 1 < TP_SIZE - 1:
             p1 = pl.cast((rank + 1 + w0 + 1) % TP_SIZE, pl.INT32)
-            pld.system.notify(target=signal, peer=p1, offsets=[signal_slot, 0],
-                              value=MESH_SIGNAL_STEP, op=pld.NotifyOp.AtomicAdd)
+            _mesh_signal_peer(signal, rank, p1, signal_slot, epoch)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -474,7 +546,7 @@ def _mesh_pull_hc_post_worker(
     if emit_notify:
         if worker < 4:
             if TP_SIZE > 1:
-                _mesh_notify_pull_4(mesh_signal, rank, signal_slot, worker)
+                _mesh_notify_pull_4(mesh_signal, rank, signal_slot, epoch, worker)
     # In a pure TP8 launch the first four strips notify before their own waits.
     # Mixed callers keep their dedicated notifier lanes.
     if not emit_notify or notify_and_reduce or worker >= 4:
@@ -529,7 +601,7 @@ def _mesh_pull_hc_post_worker(
                 [((rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS) * 8],
             )
             if TP_SIZE > 1:
-                _mesh_wait(mesh_signal, signal_slot, epoch)
+                _mesh_wait(mesh_signal, signal_slot, epoch, rank)
             reduced_flat = _mesh_pull_sum_par(
                 s_local, mesh_window, rank, lane, start, d0,
                 (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS, HC_COL_TILE, count,
@@ -553,6 +625,22 @@ def _mesh_pull_hc_post_worker(
                 )
 
 
+@pl.jit.extern(
+    core_type="aiv",
+    aiv_source=Path(__file__).parent / "kernels" / "pull60_stream.cpp",
+    include_dirs=(pto_isa_include_dir(),),
+)
+def _mesh_pull_stream(
+    wire: pld.DistributedTensor[[MESH_WINDOW_ROWS, D], pl.BF16],
+    residual: pl.Tensor, post: pl.Tensor, comb: pl.Tensor, pre: pl.Tensor,
+    signal: pl.InOut[pld.DistributedTensor[[TP_SIZE, 32], pl.INT32]],
+    collapsed: pl.InOut[pl.Tensor], squares: pl.InOut[pl.Tensor],
+    output: pl.InOut[pl.Tensor], epoch: pl.Scalar[pl.INT32], rank: pl.Scalar[pl.INT32],
+    collapse: pl.Scalar[pl.INT32],
+):
+    ...
+
+
 @pl.jit.inline(auto_scope=False)
 def mesh_pull_hc_post_collapse(
     wire_ready: pl.Scalar[pl.TASK_ID], residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor, output: pl.Tensor,
@@ -570,12 +658,35 @@ def mesh_pull_hc_post_collapse(
     signal_slot = (epoch - 1) % 2
     total_workers = PULL_NOTIFIER_BLOCKS + strips * row_groups
     completed = pl.system.task_invalid()
-    if TP_SIZE > 1:
+    if TP_SIZE == 8 and rows == 6 and active_only and not emit_draft:
+        if pl.system.available_aiv_count() >= 2 * strips + 4:
+            with pl.spmd(2 * strips + 4, name_hint="mesh_pull_stream", allow_early_resolve=True,
+                         deps=[wire_ready]) as completed:
+                _mesh_pull_stream(
+                    mesh_window, residual_rows, post_mix, comb, pre_mix, mesh_signal,
+                    collapsed, sq_partials, output_rows, epoch, rank, pl.cast(collapse, pl.INT32),
+                )
+        else:
+            notify_workers = pl.min(4, pl.system.available_aiv_count())
+            with pl.spmd(notify_workers, name_hint="mesh_pull_notify", deps=[wire_ready]) as notified:
+                for notify_idx in pl.range(pl.tile.get_block_idx(), 4, pl.tile.get_block_num()):
+                    _mesh_notify_pull_4(mesh_signal, rank, signal_slot, epoch, notify_idx)
+            reduce_total = strips * row_groups
+            reduce_workers = pl.min(reduce_total, pl.system.available_aiv_count())
+            with pl.spmd(reduce_workers, name_hint="mesh_pull_hc_post",
+                         allow_early_resolve=True, deps=[notified]) as completed:
+                for worker in pl.range(pl.tile.get_block_idx(), reduce_total, pl.tile.get_block_num()):
+                    _mesh_pull_hc_post_worker(
+                        residual_rows, post_mix, comb, output_rows, mesh_window, mesh_signal, rank, epoch, rows,
+                        pre_mix, collapsed, sq_partials, active_only, collapse, draft_hidden, draft_column, draft_rows,
+                        emit_draft, worker, True, False,
+                    )
+    elif TP_SIZE > 1:
         if pl.system.available_aiv_count() < total_workers:
             notify_workers = pl.min(4, pl.system.available_aiv_count())
             with pl.spmd(notify_workers, name_hint="mesh_pull_notify", deps=[wire_ready]) as notified:
                 for notify_idx in pl.range(pl.tile.get_block_idx(), 4, pl.tile.get_block_num()):
-                    _mesh_notify_pull_4(mesh_signal, rank, signal_slot, notify_idx)
+                    _mesh_notify_pull_4(mesh_signal, rank, signal_slot, epoch, notify_idx)
             reduce_total = strips * row_groups
             reduce_workers = pl.min(reduce_total, pl.system.available_aiv_count())
             with pl.spmd(reduce_workers, name_hint="mesh_pull_hc_post",
@@ -615,6 +726,9 @@ def clear_mesh_signals(completion_anchor: pl.Tensor, mesh_signal: pld.Distribute
         anchor = pl.read(completion_anchor, [0])
         for peer in pl.range(TP_SIZE):
             pl.write(mesh_signal, [peer, 0], pl.cast(0, pl.INT32))
+            if TP_SIZE == 8:
+                pl.write(mesh_signal, [peer, 16], pl.cast(0, pl.INT32))
+                pl.write(mesh_signal, [peer, 24], pl.cast(0, pl.INT32))
         pl.write(completion_anchor, [0], anchor)
 
 

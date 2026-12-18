@@ -25,7 +25,7 @@ from .config import (
     VOCAB_PER_TP,
 )
 from .lm_head import SAMPLED_IDS_PAD
-from .sample import VOCAB
+from .sample import VOCAB, greedy_row_decision
 from .tp_embedding import tp_embedding
 
 # Dynamic shape variables.
@@ -231,6 +231,7 @@ def decode_accept(
     query_rope_cos: pl.Tensor[[QUERY_ROWS, ROPE_HALF], pl.FP32],
     query_rope_sin: pl.Tensor[[QUERY_ROWS, ROPE_HALF], pl.FP32],
     markov_row_indices: pl.Tensor,
+    greedy_winners: pl.Tensor, row_proposals: pl.Tensor, inline_verify: pl.constexpr,
 ):
     """Accept proposals by state-slot owner, then publish context and query rows in parallel."""
     block_tables.bind_dynamic(2, TABLE_DYN)
@@ -243,6 +244,14 @@ def decode_accept(
     flat_markov_row_indices = pl.reshape(markov_row_indices, [1, markov_capacity])
     for _core in pl.spmd(DECODE_BATCH, name_hint='accept_state'):
         if _core == 0:
+            if inline_verify:
+                live = pl.min(TARGET_ROWS, pl.max(1, pl.read(active_widths, [0])))
+                for row in pl.range(live):
+                    token, flag = greedy_row_decision(greedy_winners, row_proposals, row)
+                    decision_row = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
+                    pl.write(decision_row, [0, 0], token)
+                    pl.write(decision_row, [0, 1], flag)
+                    sampled_ids[row:row + 1, :] = decision_row
             for start in pl.range(0, markov_capacity, 64):
                 columns = pl.tile.arange(pl.cast(start, pl.INT32), [1, 64], dtype=pl.INT32)
                 markov_mask = pl.tile.cmps(columns, pl.cast(QUERY_ROWS, pl.INT32), cmp_type=2)
@@ -276,13 +285,19 @@ def decode_accept(
                         still_matching = pl.cast(1, pl.INT32)
                         for offset in pl.range(DSPARK_QUERY_WIDTH):
                             if offset < count and still_matching == 1:
-                                decision = pl.read(sampled_ids, [request * ROWS + offset, 1])
+                                if inline_verify:
+                                    _, decision = greedy_row_decision(greedy_winners, row_proposals, request * ROWS + offset)
+                                else:
+                                    decision = pl.read(sampled_ids, [request * ROWS + offset, 1])
                                 if decision == 1:
                                     matched = pl.cast(offset + 1, pl.INT32)
                                 else:
                                     still_matching = pl.cast(0, pl.INT32)
                         accepted = pl.cast(matched + 1, pl.INT32)
-                        next_token = pl.cast(pl.read(sampled_ids, [request * ROWS + matched, 0]), pl.INT64)
+                        if inline_verify:
+                            next_token = pl.cast(pl.read(greedy_winners, [request * ROWS + matched, 1]), pl.INT64)
+                        else:
+                            next_token = pl.cast(pl.read(sampled_ids, [request * ROWS + matched, 0]), pl.INT64)
                         element_state_tokens = pl.tile.create([1, 4], pl.INT64)
                         pl.tile.write(element_state_tokens, [0, 0], next_token)
                         pl.store(pl.set_validshape(element_state_tokens, 1, 1), [slot, 0], state_tokens)

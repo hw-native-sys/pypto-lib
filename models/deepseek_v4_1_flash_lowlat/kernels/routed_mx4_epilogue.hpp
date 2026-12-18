@@ -320,7 +320,8 @@ __aicore__ inline void aic_w13_panel(
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
 }
 
-__aicore__ inline void aic_compute_shared_w2_preloaded(__gm__ int64_t* args, int w2_col) {
+template <typename Prefetch>
+__aicore__ inline void aic_compute_shared_w2_with_prefetch(__gm__ int64_t* args, int w2_col, Prefetch prefetch) {
     constexpr int G = SHARED_W2_K / MX_GROUP; // 10
     using MatX = Tile<TileType::Mat, F8, T_PAD, SHARED_W2_K, BLayout::ColMajor, T_PAD, SHARED_W2_K, SLayout::RowMajor, 512>;
     using MatSX = Tile<TileType::Mat, E8, T_PAD, G, BLayout::RowMajor, T_PAD, G, SLayout::RowMajor, 32>;
@@ -351,6 +352,7 @@ __aicore__ inline void aic_compute_shared_w2_preloaded(__gm__ int64_t* args, int
     TLOAD<TLoadL2Hint::NotAllocKeep>(mw, gw);
     TLOAD<TLoadL2Hint::NotAllocKeep>(msw, gsw);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    prefetch();
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
 
     AccT acc; TASSIGN(acc, SW2_L0C_ACC);
@@ -376,6 +378,10 @@ __aicore__ inline void aic_compute_shared_w2_preloaded(__gm__ int64_t* args, int
     }
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+}
+
+__aicore__ inline void aic_compute_shared_w2_preloaded(__gm__ int64_t* args, int w2_col) {
+    aic_compute_shared_w2_with_prefetch(args, w2_col, []() __aicore__ {});
 }
 
 __aicore__ inline void aic_load_w2_sb(__gm__ E8* s2_base, int expert, int w2_col, int bank) {

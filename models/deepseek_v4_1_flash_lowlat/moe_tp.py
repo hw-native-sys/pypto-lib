@@ -33,6 +33,7 @@ from .config import (
     D,
     FLASH,
     HAS_BIND_RESERVED_MAT,
+    HAS_CLUSTER_LEASE,
     MOE_INTER_LOCAL,
     MOE_PLACEMENT,
     ROUTED_INTER_TILE,
@@ -49,13 +50,13 @@ from .config import (
     add_moe_placement_option,
 )
 from .gate import (
-    GATE_N_TILE, GATE_T_TILE, _gate_project, reference_routes, select_compact, select_compact_draft,
-    select_compact_resident,
+    GATE_N_TILE, GATE_T_TILE, _gate_project, gate_project_compact_paired_into, reference_routes,
+    select_compact, select_compact_draft, select_compact_resident,
 )
 from .gemm import mx_projection_tile
 from .hc import (
-    HC_COL_TILE, HC_PARTIAL_STRIDE, MOE_LINEAR_K_TILE, MOE_LINEAR_T_TILE, hc_linear, hc_moe_norm,
-    hc_norm_quant_from_collapsed, hc_norm_quant_with_gate_counter, hc_sinkhorn,
+    HC_COL_TILE, HC_PARTIAL_STRIDE, MOE_LINEAR_K_TILE, MOE_LINEAR_T_TILE, hc_linear_ffn_partition,
+    hc_moe_norm, hc_norm_quant_from_collapsed, hc_norm_quant_with_gate_counter, hc_sinkhorn,
 )
 from .moe_placement import EP_REP2, FULL, TP, assign_experts, local_expert_count, local_expert_ids, local_expert_slot
 from .qkv_proj_rope import qkv_quant_into
@@ -78,6 +79,7 @@ from .quant import (
 
 from models.deepseek_v4_1_flash_lowlat.routed_expert import (
     W13_WIDE_ENABLED, W2_N, draft_expert_w13_swiglu, expert_w13_swiglu, expert_w2_combine, expert_w2_combine_wire,
+    guard_wide_reserved_mat,
 )
 from models.deepseek_v4_1_flash_lowlat.routed_mx4 import MX4_LUT_BYTES, MX4_ROWS, expert_routed_mx4
 
@@ -162,6 +164,35 @@ def shared_expert_activations_local_into(
             x, sx, w1_nz, s1, w3_nz, s3, credits, gate_tmp, up_tmp, payload, backing,
         )
     return payload, backing
+
+
+if HAS_CLUSTER_LEASE:
+    @pl.jit.inline(auto_scope=False)
+    def shared_expert_activations_pinned_into(
+        x: pl.Tensor, sx: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
+        payload: pl.Tensor, backing: pl.Tensor,
+    ):
+        gate_tmp = pl.create_tensor([T_PAD, SHARED_W2_K], dtype=pl.BF16)
+        up_tmp = pl.create_tensor([T_PAD, SHARED_W2_K], dtype=pl.BF16)
+        w1_nz: pl.Tensor[w1.shape, pl.FP8E4M3FN, pl.NZ] = w1[:]
+        w3_nz: pl.Tensor[w3.shape, pl.FP8E4M3FN, pl.NZ] = w3[:]
+        credits = pl.create_tensor([11, 16], dtype=pl.INT32)
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="shared_credit_init"):
+            zero = pl.tile.full([11, 16], dtype=pl.INT32, value=0)
+            pl.store(zero, [0, 0], credits)
+        with pl.spmd(16, name_hint="shared_w13_ub_pinned", sync_start=True, allow_early_resolve=True) as shared:
+            credits, gate_tmp, up_tmp, payload, backing = _shared_w13_ub(
+                x, sx, w1_nz, s1, w3_nz, s3, credits, gate_tmp, up_tmp, payload, backing,
+            )
+        pl.system.set_task_cluster_pin(shared, 16)
+        return payload, backing
+else:
+    @pl.jit.inline(auto_scope=False)
+    def shared_expert_activations_pinned_into(
+        x: pl.Tensor, sx: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
+        payload: pl.Tensor, backing: pl.Tensor,
+    ):
+        return shared_expert_activations_local_into(x, sx, w1, s1, w3, s3, payload, backing)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -258,19 +289,28 @@ def _moe_tp_impl(
     else:
         hc_moe_norm(residual, pre_mix, norm, tokens, normalized, inv_rms, active_only=active_only)
         qkv_quant_into(normalized, tokens, x, backing)
-    logits = _gate_project(normalized, gate_w, active, experts, GATE_N_TILE)
+    partition_ffn = resident and MOE_INTER_LOCAL == 288 and pl.system.available_cluster_count() == 32
     active_experts = pl.create_tensor([1, slots], dtype=pl.INT32)
     coefficients = pl.create_tensor([slots, T_PAD], dtype=pl.FP32)
     count = pl.create_tensor([1], dtype=pl.INT32)
     if resident_target:
-        if resident:
-            select_compact_resident(logits, bias, active_experts, coefficients, count, gate_counter, slots, experts, rank)
-        else:
-            select_compact(
-                logits, bias, active, active_experts, coefficients, count, slots, experts, topk,
-                32 if experts <= 32 else ((experts + 127) // 128) * 128, rank, placement,
+        if partition_ffn:
+            optimized_logits = pl.create_tensor([T_PAD, 384], dtype=pl.FP32)
+            gate_project_compact_paired_into(
+                normalized, gate_w, bias, optimized_logits, gate_counter,
+                active_experts, coefficients, count, slots, experts, rank, audit=False,
             )
+        else:
+            logits = _gate_project(normalized, gate_w, active, experts, GATE_N_TILE)
+            if resident:
+                select_compact_resident(logits, bias, active_experts, coefficients, count, gate_counter, slots, experts, rank)
+            else:
+                select_compact(
+                    logits, bias, active, active_experts, coefficients, count, slots, experts, topk,
+                    32 if experts <= 32 else ((experts + 127) // 128) * 128, rank, placement,
+                )
     elif draft_target:
+        logits = _gate_project(normalized, gate_w, active, experts, GATE_N_TILE)
         if draft_gate:
             select_compact_draft(logits, bias, active_experts, coefficients, count, gate_counter, slots, rank)
         else:
@@ -279,14 +319,17 @@ def _moe_tp_impl(
                 32 if experts <= 32 else ((experts + 127) // 128) * 128, rank, placement,
             )
     else:
+        logits = _gate_project(normalized, gate_w, active, experts, GATE_N_TILE)
         select_compact(
             logits, bias, active, active_experts, coefficients, count, slots, experts, topk,
             32 if experts <= 32 else ((experts + 127) // 128) * 128, rank, placement,
         )
     if resident_target and MOE_INTER_LOCAL == 288:
-        if resident and pl.system.available_cluster_count() == 32:
-            shared_payload, shared_backing = shared_expert_activations_local(
-                x, backing, shared_w1, shared_s1, shared_w3, shared_s3,
+        if partition_ffn:
+            shared_payload = pl.create_tensor([T_PAD, SHARED_W2_K], dtype=pl.FP8E4M3FN)
+            shared_backing = pl.create_tensor([1, T_PAD * (SHARED_W2_K // 32)], dtype=pl.FP8E8M0)
+            shared_expert_activations_pinned_into(
+                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, shared_payload, shared_backing,
             )
         elif resident:
             shared_payload, shared_backing = shared_expert_activations(
@@ -295,6 +338,15 @@ def _moe_tp_impl(
         else:
             shared_payload, shared_backing = shared_expert_activations(
                 x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE,
+            )
+    elif draft_target and MOE_INTER_LOCAL == 288:
+        if draft_gate and pl.system.available_cluster_count() == 32:
+            shared_payload, shared_backing = shared_expert_activations_local(
+                x, backing, shared_w1, shared_s1, shared_w3, shared_s3,
+            )
+        else:
+            shared_payload, shared_backing = shared_expert_activations(
+                x, backing, shared_w1, shared_s1, shared_w3, shared_s3, 32,
             )
     elif draft_target:
         shared_payload, shared_backing = shared_expert_activations(
@@ -313,7 +365,7 @@ def _moe_tp_impl(
         shared_payload, shared_backing = shared_expert_activations(
             x, backing, shared_w1, shared_s1, shared_w3, shared_s3, INTER_TILE,
         )
-    mixes = hc_linear(residual, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE)
+    mixes = hc_linear_ffn_partition(residual, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE, partition_ffn)
     post = pl.create_tensor([T_PAD, HC_MULT], dtype=pl.FP32)
     comb = pl.create_tensor([T_PAD, HC_MULT, HC_MULT], dtype=pl.FP32)
     hc_sinkhorn(inv_rms, mixes, scale, base, next_mix, post, comb)
@@ -641,6 +693,10 @@ def moe_test(
             route_count[rank], tail_scales[rank],
             next_mix[rank], output[rank], next_collapsed[rank], next_sq[rank], rank, device=rank,
         )
+
+
+guard_wide_reserved_mat(moe_rank)
+guard_wide_reserved_mat(moe_test)
 
 
 def golden_moe(tensors):

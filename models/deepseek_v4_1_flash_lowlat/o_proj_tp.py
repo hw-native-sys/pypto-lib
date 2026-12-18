@@ -598,6 +598,100 @@ def _fused_output_projection(
 
 
 @pl.jit.incore(level=pl.Level.AIC)
+def _draft_back_cube(
+    wa: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], sa: pl.Tensor,
+    wb: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], sb: pl.Tensor,
+    payload: pl.Tensor, scales: pl.Tensor, quant: pl.Tensor, scales_b: pl.Tensor,
+    partial: pl.Out[pl.Tensor],
+):
+    pl.func_attr({"split_aiv": True})
+    peer = pl.system.import_peer_buffer(name="draft_o_a_result", peer_func="_draft_back_vec")
+    pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=O_A_SLOT, slot_num=O_A_SLOTS)
+    block = pl.tile.get_block_idx()
+    workers = pl.tile.get_block_num()
+    # Both vector lanes publish their merge strips before O-A loads them.
+    pl.system.wait_intra_block(O_MERGE_READY, pipe=pl.PipeType.MTE2)
+    pl.system.wait_intra_block(O_MERGE_READY + 16, pipe=pl.PipeType.MTE2)
+    pl.system.syncall(core_type=pl.KernelType.AIC)
+    for tile in pl.range(block, O_A_OWNERS, workers):
+        group = tile // (O_LORA // O_A_TILE)
+        col = tile % (O_LORA // O_A_TILE) * O_A_TILE
+        acc = mx_projection_tile(payload, scales, wa, sa, group * T_PAD, group, col,
+                                 O_GROUP_IN, 512, O_A_TILE, banks=LOCAL_O_GROUPS, batched_nz=False, scale_slot=0)
+        pl.system.tpush_to_aiv(acc, split=0)
+    # Each O-B strip reads the full latent from all O-A producers.
+    if block < O_A_OWNERS:
+        pl.system.wait_intra_block(O_LATENT_READY, pipe=pl.PipeType.MTE2)
+    pl.system.syncall(core_type=pl.KernelType.AIC)
+    for tile in pl.range(block, D // O_OUT_TILE, workers):
+        col = tile * O_OUT_TILE
+        out_tile = mx_projection_tile(quant, scales_b, wb, sb, 0, 0, col, LOCAL_O_WIDTH, 256, O_OUT_TILE,
+                                 banks=1, batched_nz=False, scale_slot=0)
+        pl.store(out_tile, [0, col], partial)
+    return partial
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _draft_back_vec(
+    attended: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+    quant: pl.Out[pl.Tensor], scales_b: pl.Out[pl.Tensor],
+):
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    fifo = pl.system.reserve_buffer(name="draft_o_a_result", size=O_A_FIFO_BYTES)
+    pl.system.aiv_initialize_pipe(fifo, dir_mask=1, slot_size=O_A_SLOT, slot_num=O_A_SLOTS)
+    block = pl.tile.get_block_idx()
+    lane = pl.tile.get_subblock_idx()
+    worker = 2 * block + lane
+    if worker < LOCAL_H * MERGE_STRIPS_PER_HEAD:
+        _inverse_rope_strip(attended, cosine, sine, num_tokens, payload, scales, worker)
+    pl.system.barrier(pipe=pl.PipeType.MTE3)
+    pl.system.fence()
+    pl.system.set_intra_block(O_MERGE_READY, pipe=pl.PipeType.MTE3)
+    if lane == 0 and block < O_A_OWNERS:
+        for tile in pl.range(block, O_A_OWNERS, pl.tile.get_block_num()):
+            acc = pl.system.tpop_from_aic(shape=[T_PAD, O_A_TILE], dtype=pl.FP32, split=0)
+            latent = pl.cast(acc, pl.BF16, mode="rint")
+            pl.system.tfree_to_aic(acc)
+            data, scale = pl.quant_mx(latent, group_axis=1, quant_scale_alg="ocp")
+            pl.store(data, [0, tile * O_A_TILE], quant)
+            pl.store(pl.tile.reshape(scale, [1, O_A_TILE // 2]), [0, tile * O_A_TILE // 2], scales_b)
+        pl.system.barrier(pipe=pl.PipeType.MTE3)
+        pl.system.fence()
+        pl.system.set_intra_block(O_LATENT_READY, pipe=pl.PipeType.MTE3)
+    return payload, scales, quant, scales_b
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _draft_back_group(
+    attended: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    wa: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], sa: pl.Tensor,
+    wb: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], sb: pl.Tensor,
+    payload: pl.InOut[pl.Tensor], scales: pl.InOut[pl.Tensor],
+    quant: pl.InOut[pl.Tensor], scales_b: pl.InOut[pl.Tensor], partial: pl.Out[pl.Tensor],
+):
+    partial = _draft_back_cube(wa, sa, wb, sb, payload, scales, quant, scales_b, partial)
+    payload, scales, quant, scales_b = _draft_back_vec(attended, cosine, sine, num_tokens, payload, scales, quant, scales_b)
+    return payload, scales, quant, scales_b, partial
+
+
+@pl.jit.inline(auto_scope=False)
+def draft_output_projection(
+    attended: pl.Tensor, wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
+    cosine: pl.Tensor, sine: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    payload: pl.Tensor, scales: pl.Tensor, quant: pl.Tensor, scales_b: pl.Tensor, partial: pl.Tensor,
+):
+    wa: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = wo_a[:, :]
+    wb: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wo_b[:, :]
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="draft_output_projection", sync_start=True):
+        _draft_back_group(
+            attended, cosine, sine, num_tokens, wa, wo_a_scale, wb, wo_b_scale,
+            payload, scales, quant, scales_b, partial,
+        )
+    return partial
+
+
+@pl.jit.incore(level=pl.Level.AIC)
 def _mk1_back_cube_wire(
     wa: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], sa: pl.Tensor,
     wb: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], sb: pl.Tensor,
@@ -1046,14 +1140,10 @@ def o_proj_hc_post_partials(
 
 
 @pl.jit.inline(auto_scope=False)
-def _project_hc_post(
-    payload: pl.Tensor, scales: pl.Tensor, wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
-    residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor, output: pl.Tensor,
-    mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
-    rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], rows: pl.constexpr,
-    pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor, active_only: pl.constexpr, scales_b: pl.Tensor,
+def stock_output_projection(
+    payload: pl.Tensor, scales: pl.Tensor, wo_a: pl.Tensor, wo_a_scale: pl.Tensor,
+    wo_b: pl.Tensor, wo_b_scale: pl.Tensor, quant: pl.Tensor, scales_b: pl.Tensor, partial: pl.Tensor,
 ):
-    quant = pl.create_tensor([T_PAD, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     wa: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = wo_a[:, :]
     workers = pl.min(pl.system.available_cluster_count(), LOCAL_O_WIDTH // 64)
     for worker in pl.spmd(workers, name_hint="proj_o_a_quant", allow_early_resolve=True):
@@ -1072,7 +1162,6 @@ def _project_hc_post(
             pl.store(data, [0, tile * 64], quant)
             pl.store(pl.reshape(scale, [1, 32]), [0, tile * 32], scales_b)
 
-    partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     wb: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wo_b[:, :]
     out_workers = pl.min(D // O_OUT_TILE, pl.system.available_cluster_count())
     for worker in pl.spmd(out_workers, name_hint="proj_o_b", allow_early_resolve=True):
@@ -1083,6 +1172,20 @@ def _project_hc_post(
                 banks=1, batched_nz=False, scale_slot=0,
             )
             pl.store(partial_tile, [0, col], partial)
+    return partial
+
+
+@pl.jit.inline(auto_scope=False)
+def _project_hc_post(
+    payload: pl.Tensor, scales: pl.Tensor, wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
+    residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor, output: pl.Tensor,
+    mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], rows: pl.constexpr,
+    pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor, active_only: pl.constexpr, scales_b: pl.Tensor,
+):
+    quant = pl.create_tensor([T_PAD, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
+    partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+    partial = stock_output_projection(payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, quant, scales_b, partial)
     all_reduce_mesh_hc_post_collapse(
         partial, residual, post_mix, residual_mix, output, mesh_window, mesh_signal, rank, epoch, rows,
         pre_mix, collapsed, sq_partials, active_only, collapse=active_only,

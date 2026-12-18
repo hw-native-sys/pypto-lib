@@ -411,6 +411,25 @@ def hc_linear(
 
 if HAS_CLUSTER_LEASE:
     @pl.jit.inline
+    def hc_linear_ffn_partition(
+        x_hc: pl.Tensor, function: pl.Tensor, row_tile: pl.constexpr,
+        k_tile: pl.constexpr, partition: pl.Scalar[pl.BOOL],
+    ):
+        """Project HC coefficients in FP32 split-K tiles."""
+        t_dim = pl.tensor.dim(x_hc, 0)
+        t_linear = ((t_dim + LINEAR_T_TILE - 1) // LINEAR_T_TILE) * LINEAR_T_TILE
+        x_flat = pl.reshape(x_hc, [t_dim, HC_DIM])
+        mixes_partials = pl.create_tensor([LINEAR_OK * t_linear, MIX_PAD], dtype=pl.FP32)
+        tasks = ((t_dim + row_tile - 1) // row_tile) * LINEAR_OK
+        workers = pl.min(tasks, pl.system.available_cluster_count())
+        with pl.spmd(workers, name_hint="hc_linear", allow_early_resolve=True) as hc_tid:
+            _hc_linear_body(x_flat, function, mixes_partials, t_dim, t_linear, row_tile, k_tile, tasks)
+        if partition:
+            # Gate uses clusters 0-11 and Shared uses 16-31.
+            pl.system.set_task_cluster_pin(hc_tid, 12)
+        return mixes_partials
+
+    @pl.jit.inline
     def hc_linear_pinned(
         x_hc: pl.Tensor, function: pl.Tensor, row_tile: pl.constexpr,
         k_tile: pl.constexpr, cluster_base: pl.constexpr,
@@ -429,6 +448,14 @@ if HAS_CLUSTER_LEASE:
             pl.system.set_task_cluster_pin(hc_tid, cluster_base)
         return mixes_partials
 else:
+    @pl.jit.inline
+    def hc_linear_ffn_partition(
+        x_hc: pl.Tensor, function: pl.Tensor, row_tile: pl.constexpr,
+        k_tile: pl.constexpr, partition: pl.Scalar[pl.BOOL],
+    ):
+        """Project HC coefficients in FP32 split-K tiles."""
+        return hc_linear(x_hc, function, row_tile, k_tile)
+
     @pl.jit.inline
     def hc_linear_pinned(
         x_hc: pl.Tensor, function: pl.Tensor, row_tile: pl.constexpr,

@@ -23,8 +23,8 @@ import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
 
-from .comm_mesh import MESH_WINDOW_ROWS, all_reduce_mesh, clear_mesh_signals
-from .config import FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP, D, T
+from .comm_mesh import MESH_WINDOW_ROWS, all_reduce_mesh, clear_mesh_signals, draft_embedding_mesh_pack
+from .config import DRAFT_T, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP, D, T
 
 HC_MULT = FLASH.hc_mult
 HIDDEN_TILE = 640
@@ -48,18 +48,23 @@ def tp_embedding(
             if local >= 0 and local < VOCAB_PER_TP:
                 value = pl.load(embed_weight, [local, column], [1, HIDDEN_TILE], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
             pl.store(value, [row, column], partial)
-    embedding = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    ready = all_reduce_mesh(partial, embedding, mesh_window, mesh_signal,
-                            rank, epoch, rows)
-    flat = pl.reshape(x_hc, [T_PAD * HC_MULT, D])
-    with pl.spmd(T_PAD, name_hint="embedding_pack_hc", deps=[ready]):
-        row = pl.tile.get_block_idx()
-        stream = pl.cast(embedding[row:row + 1, :], pl.FP32)
-        for lane in pl.unroll(HC_MULT):
-            flat[row * HC_MULT + lane:row * HC_MULT + lane + 1, :] = stream
-        mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
-        pl.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
-        pl.store(pl.set_validshape(mix, 1, HC_MULT), [row, 0], pre_mix)
+    if TP_SIZE == 8 and rows == DRAFT_T:
+        x_hc, pre_mix = draft_embedding_mesh_pack(
+            partial, x_hc, pre_mix, mesh_window, mesh_signal, rank, epoch, rows,
+        )
+    else:
+        embedding = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        ready = all_reduce_mesh(partial, embedding, mesh_window, mesh_signal,
+                                rank, epoch, rows)
+        flat = pl.reshape(x_hc, [T_PAD * HC_MULT, D])
+        with pl.spmd(T_PAD, name_hint="embedding_pack_hc", deps=[ready]):
+            row = pl.tile.get_block_idx()
+            stream = pl.cast(embedding[row:row + 1, :], pl.FP32)
+            for lane in pl.unroll(HC_MULT):
+                flat[row * HC_MULT + lane:row * HC_MULT + lane + 1, :] = stream
+            mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+            pl.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
+            pl.store(pl.set_validshape(mix, 1, HC_MULT), [row, 0], pre_mix)
     return x_hc, pre_mix
 
 

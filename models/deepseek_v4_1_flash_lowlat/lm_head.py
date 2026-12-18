@@ -23,7 +23,7 @@ import pypto.language.distributed as pld
 from .comm_mesh import clear_mesh_signals
 from .config import D, DSPARK_QUERY_WIDTH, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP
 from .markov import MARKOV_RANK, _markov_scores
-from .vocab_argmax import WINNER_WORDS, exchange_winners, fold_winner_records, vocab_panel_winner
+from .vocab_argmax import WINNER_WORDS, exchange_target_winners, fold_winner_records, vocab_panel_winner
 
 VOCAB = FLASH.vocab_size
 SAMPLED_IDS_PAD = 8
@@ -182,7 +182,7 @@ def lm_head_greedy(
         records = pl.load(panels, [row * ARGMAX_SHARDS, 0], [ARGMAX_SHARDS, WINNER_WORDS])
         best = fold_winner_records(records, ARGMAX_SHARDS, ARGMAX_SHARDS)
         pl.store(best, [row, 0], local)
-    return exchange_winners(local, window, signal, rank, 0, rows, winners)
+    return exchange_target_winners(local, window, signal, rank, rows, winners)
 
 
 @pl.jit.inline
@@ -207,6 +207,9 @@ def clear_all_decode_signals(
         anchor = pl.read(committed, [0])
         for peer in pl.range(TP_SIZE):
             pl.write(mesh_signal, [peer, 0], pl.cast(0, pl.INT32))
+            if TP_SIZE == 8:
+                pl.write(mesh_signal, [peer, 16], pl.cast(0, pl.INT32))
+                pl.write(mesh_signal, [peer, 24], pl.cast(0, pl.INT32))
             pl.write(engram_signal, [peer, 0], pl.cast(0, pl.INT32))
             pl.write(target, [peer, 0], pl.cast(0, pl.INT32))
         for slot in pl.range(DSPARK_QUERY_WIDTH * TP_SIZE):

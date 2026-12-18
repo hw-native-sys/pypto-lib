@@ -104,6 +104,39 @@ def fold_winner_records(
 
 
 @pl.jit.inline(auto_scope=False)
+def _publish_winner_rows(
+    local: pl.Tensor, window: pld.DistributedTensor, ready: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], phase: pl.Scalar[pl.INDEX],
+    peer: pl.Scalar[pl.INDEX], rows: pl.constexpr, ranks: pl.constexpr,
+):
+    if peer != rank:
+        source = phase * ranks + rank
+        pld.tensor.put(dst=window, peer=peer, src=local, dst_offsets=[source * rows, 0],
+                       src_offsets=[0, 0], shape=[rows, WINNER_WORDS], chunk_rows=rows, chunk_cols=WINNER_WORDS)
+        pld.system.notify(target=ready, peer=peer, offsets=[phase * ranks, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+
+
+@pl.jit.inline(auto_scope=False)
+def _gather_winner_row(
+    local: pl.Tensor, window: pld.DistributedTensor, ready: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], phase: pl.Scalar[pl.INDEX],
+    row: pl.Scalar[pl.INDEX], rows: pl.constexpr, output: pl.Tensor, ranks: pl.constexpr,
+):
+    best = pl.load(local, [row, 0], [1, WINNER_WORDS])
+    if ranks > 1:
+        pld.system.wait(signal=ready, offsets=[phase * ranks, 0], expected=ranks - 1, cmp=pld.WaitCmp.Ge)
+        for peer in pl.range(ranks):
+            if peer != rank:
+                source = phase * ranks + peer
+                candidate = pl.load(window, [source * rows + row, 0], [1, WINNER_WORDS])
+                best = merge_winners(best, candidate)
+    # A fully NaN row has no valid candidate.
+    if pl.read(best, [0, 1]) == NO_TOKEN:
+        pl.write(best, [0, 1], pl.cast(0, pl.INT32))
+    pl.store(best, [row, 0], output)
+
+
+@pl.jit.inline(auto_scope=False)
 def exchange_winners_subset(
     local: pl.Tensor, window: pld.DistributedTensor, ready: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], phase: pl.Scalar[pl.INDEX], rows: pl.constexpr, output: pl.Tensor, ranks: pl.constexpr,
@@ -111,24 +144,9 @@ def exchange_winners_subset(
     """Publish one record per row and rank, then resolve the global winners."""
     with pl.spmd(ranks, name_hint="vocab_winner_publish") as published:
         peer = pl.tile.get_block_idx()
-        if peer != rank:
-            source = phase * ranks + rank
-            pld.tensor.put(dst=window, peer=peer, src=local, dst_offsets=[source * rows, 0],
-                           src_offsets=[0, 0], shape=[rows, WINNER_WORDS], chunk_rows=rows, chunk_cols=WINNER_WORDS)
-            pld.system.notify(target=ready, peer=peer, offsets=[phase * ranks, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+        _publish_winner_rows(local, window, ready, rank, phase, peer, rows, ranks)
     for row in pl.spmd(rows, name_hint="vocab_winner_gather", deps=[published]):
-        best = pl.load(local, [row, 0], [1, WINNER_WORDS])
-        if ranks > 1:
-            pld.system.wait(signal=ready, offsets=[phase * ranks, 0], expected=ranks - 1, cmp=pld.WaitCmp.Ge)
-            for peer in pl.range(ranks):
-                if peer != rank:
-                    source = phase * ranks + peer
-                    candidate = pl.load(window, [source * rows + row, 0], [1, WINNER_WORDS])
-                    best = merge_winners(best, candidate)
-        # A fully NaN row has no valid candidate.
-        if pl.read(best, [0, 1]) == NO_TOKEN:
-            pl.write(best, [0, 1], pl.cast(0, pl.INT32))
-        pl.store(best, [row, 0], output)
+        _gather_winner_row(local, window, ready, rank, phase, row, rows, output, ranks)
     return output
 
 @pl.jit.inline(auto_scope=False)
@@ -137,3 +155,21 @@ def exchange_winners(
     rank: pl.Scalar[pl.INT32], phase: pl.Scalar[pl.INDEX], rows: pl.constexpr, output: pl.Tensor,
 ):
     return exchange_winners_subset(local, window, ready, rank, phase, rows, output, TP_SIZE)
+
+
+@pl.jit.inline(auto_scope=False)
+def exchange_target_winners(
+    local: pl.Tensor, window: pld.DistributedTensor, ready: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], rows: pl.constexpr, output: pl.Tensor,
+):
+    if TP_SIZE == 8 and rows == 6 and pl.system.available_aiv_count() >= TP_SIZE + rows:
+        # Publication workers can retire independently while row workers wait on inbound readiness.
+        with pl.spmd(TP_SIZE + rows, name_hint="vocab_winner_exchange_fused"):
+            worker = pl.tile.get_block_idx()
+            if worker < TP_SIZE:
+                _publish_winner_rows(local, window, ready, rank, 0, worker, rows, TP_SIZE)
+            else:
+                _gather_winner_row(local, window, ready, rank, 0, worker - TP_SIZE, rows, output, TP_SIZE)
+    else:
+        exchange_winners(local, window, ready, rank, 0, rows, output)
+    return output

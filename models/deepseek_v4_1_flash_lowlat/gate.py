@@ -22,8 +22,18 @@ import pypto.language as pl
 import torch
 
 from .config import FLASH as M
-from .config import DECODE_MAX_TOKENS, MOE_TOKENS, N_EXPERTS, TP_SIZE
+from .config import DECODE_MAX_TOKENS, HAS_CLUSTER_LEASE, MOE_TOKENS, N_EXPERTS, TP_SIZE
 from .moe_placement import EP, EP_REP2, FULL, TP, assign_replicas, device_local_expert_slot
+
+
+if HAS_CLUSTER_LEASE:
+    @pl.jit.inline(auto_scope=False)
+    def _pin_task_cluster(task_id: pl.Scalar[pl.TASK_ID], cluster_base: pl.constexpr):
+        pl.system.set_task_cluster_pin(task_id, cluster_base)
+else:
+    @pl.jit.inline(auto_scope=False)
+    def _pin_task_cluster(task_id: pl.Scalar[pl.TASK_ID], cluster_base: pl.constexpr):
+        pass
 
 # model config
 T = MOE_TOKENS
@@ -438,6 +448,21 @@ def _gate_project(xg_buf: pl.Tensor, gate_w: pl.Tensor, active_tokens: pl.Scalar
     return logits
 
 
+@pl.jit.inline(auto_scope=False)
+def _gate_project_disjoint_into(
+    xg_buf: pl.Tensor, gate_w: pl.Tensor, logits: pl.Tensor,
+    n_tile: pl.constexpr, k_tile: pl.constexpr, workers: pl.constexpr,
+):
+    with pl.spmd(workers, name_hint="gate_project_disjoint", allow_early_resolve=True) as projection:
+        worker = pl.tile.get_block_idx()
+        for block in pl.range(worker, 384 // n_tile, workers):
+            col = block * n_tile
+            acc = _gate_project_tile(xg_buf, gate_w, 0, col, pl.cast(6, pl.INDEX), n_tile, k_tile)
+            pl.store(acc, [0, col], logits)
+    _pin_task_cluster(projection, 0)
+    return logits
+
+
 @pl.jit.inline
 def route_tokens(
     xg_buf: pl.Tensor[[T_PAD, D], pl.BF16],
@@ -758,6 +783,150 @@ def _gate_top6_row(
 
 
 @pl.jit.inline(auto_scope=False)
+def _gate_top6_sorted_row(
+    raw: pl.Tile[[1, 384], pl.FP32, pl.Mem.Vec], bias: pl.Tensor, n_experts: pl.constexpr = 384,
+):
+    prefix, scores = _gate_rank_rows(384, raw, bias, 0, 0, n_experts, 1)
+    interleaved = pl.reshape(prefix, [SORT_PAD])
+    guard = pl.create_tile([64], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        active = pl.reg.active_mask(TOPK, lanes=64)
+        lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        offsets = pl.reg.muls(lane, 2, active)
+        first = pl.reg.gather(interleaved, offsets, active)
+        second = pl.reg.gather(interleaved, pl.reg.adds(offsets, 2, active), active)
+        strict = pl.reg.compare(first, second, active, predicate="gt")
+        failure = pl.reg.select(strict, pl.reg.broadcast(0, lanes=64, dtype=pl.INT32),
+                                pl.reg.broadcast(1, lanes=64, dtype=pl.INT32))
+        _guard = pl.reg.store(guard, 0, pl.reg.reduce_max(failure, active))
+    if pl.read(guard, [0]) == 0:
+        id_pairs = pl.reinterpret_view(interleaved, pl.INT32)
+        unbiased = pl.reshape(scores, [384])
+        storage = pl.create_tile([128], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+        with pl.reg_scope():
+            full = pl.reg.full_mask(lanes=64)
+            words = pl.reg.active_mask(TOPK_PAD, lanes=64)
+            live = pl.reg.active_mask(TOPK, lanes=64)
+            selected_lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+            selected_offsets = pl.reg.adds(pl.reg.muls(selected_lane, 2, live), 1, live)
+            ids = pl.reg.gather(id_pairs, selected_offsets, live)
+            ids = pl.reg.select(live, ids, pl.reg.broadcast(0, lanes=64, dtype=pl.INT32))
+            zero = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+            one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
+            value = pl.reg.gather(unbiased, pl.reg.interpret_cast(ids, dtype=pl.UINT32), live)
+            value = pl.reg.select(live, value, zero)
+            total = value
+            for distance in pl.unroll(3):
+                bit = pl.reg.broadcast(pl.cast(4 >> distance, pl.UINT32), lanes=64, dtype=pl.UINT32)
+                shuffled = pl.reg.gather_lanes(total, pl.reg.bitwise_xor(selected_lane, bit, full))
+                total = pl.reg.add(total, shuffled, full)
+            total = pl.reg.select(pl.reg.compares(total, 0.0, full, predicate="gt"), total, one)
+            weights = pl.reg.div(pl.reg.muls(value, ROUTE_SCALE, full), total, full)
+            _ids = pl.reg.store(storage, 0, ids, words)
+            _weights = pl.reg.store(storage, TOPK_PAD, pl.reg.interpret_cast(weights, dtype=pl.INT32), words)
+        pairs = pl.tile.slice(pl.reshape(storage, [1, 128]), [1, 16], [0, 0])
+    else:
+        bias_row = pl.load(bias, [0, 0], [1, 384], valid_shape=[1, n_experts], target_memory=pl.Mem.Vec)
+        bias_full = pl.set_validshape(pl.tile.fillpad(bias_row), 1, 384)
+        pairs = _gate_top6_row(raw, bias_full)
+    return pairs
+
+
+@pl.jit.incore(level=pl.Level.AIC)
+def _gate_paired_cube(
+    x: pl.Tensor, weights: pl.Tensor, logits: pl.Out[pl.Tensor],
+):
+    column = pl.tile.get_block_idx() * 32
+    acc = _gate_project_tile(x, weights, 0, column, pl.cast(GATE_T_TILE, pl.INDEX), 32, 512)
+    pl.store(acc, [0, column], logits)
+    pl.system.barrier(pipe=pl.PipeType.FIX)
+    pl.system.fence()
+    pl.system.set_intra_block(4, pipe=pl.PipeType.FIX, core_type=pl.KernelType.AIC)
+    return logits
+
+
+@pl.jit.inline(auto_scope=False)
+def _gate_credit(workspace: pl.Tensor):
+    credit = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+    pl.write(credit, [0, 0], pl.cast(1, pl.INT32))
+    pl.store(credit, [0, 0], workspace, atomic=pl.AtomicType.Add)
+    pl.system.barrier(pipe=pl.PipeType.MTE3)
+
+
+@pl.jit.inline(auto_scope=False)
+def _wait_gate_credits(workspace: pl.Tensor, expected: pl.constexpr):
+    observed = pl.read(workspace, [0, 0], cache=pl.CachePolicy.DCACHE_BYPASS)
+    for (credits,) in pl.while_(init_values=(observed,)):
+        pl.cond(credits < expected)
+        _last = pl.yield_(pl.read(workspace, [0, 0], cache=pl.CachePolicy.DCACHE_BYPASS))
+    pl.system.fence()
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _gate_paired_vector(
+    logits: pl.Tensor, bias: pl.Tensor, workspace: pl.InOut[pl.Tensor], rows: pl.InOut[pl.Tensor],
+    audited_logits: pl.Out[pl.Tensor], ids: pl.Out[pl.Tensor], coeff: pl.Out[pl.Tensor], count: pl.Out[pl.Tensor],
+    slots: pl.constexpr, n_experts: pl.constexpr, rank: pl.Scalar[pl.INT32], audit: pl.constexpr,
+):
+    worker = pl.tile.get_block_idx()
+    # Each paired AIV confirms that its own Cube has drained its Fixpipe
+    # publication. Every local signal is consumed before this AIV can exit.
+    pl.system.wait_intra_block(4, pipe=pl.PipeType.MTE3, core_type=pl.KernelType.AIV)
+    _gate_credit(workspace)
+    if worker < GATE_T_TILE:
+        _wait_gate_credits(workspace, 12)
+        raw = pl.load(logits, [worker, 0], [1, 384], target_memory=pl.Mem.Vec,
+                      cache=pl.CachePolicy.NOT_ALLOC_DROP)
+        if audit:
+            pl.store(raw, [worker, 0], audited_logits)
+        bias_row = pl.load(bias, [0, 0], [1, 384], valid_shape=[1, n_experts], target_memory=pl.Mem.Vec)
+        bias_full = pl.set_validshape(pl.tile.fillpad(bias_row), 1, 384)
+        pairs = _gate_top6_row(raw, bias_full)
+        if worker != 0:
+            pl.store(pairs, [worker, 0], rows)
+            pl.system.barrier(pipe=pl.PipeType.MTE3)
+            pl.system.fence()
+            _gate_credit(workspace)
+        else:
+            _wait_gate_credits(workspace, 12 + GATE_T_TILE - 1)
+            followers = pl.load(rows, [1, 0], [5, 16], cache=pl.CachePolicy.NOT_ALLOC_DROP)
+            storage = pl.create_tile([6, 16], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+            first = pl.tile.assemble(storage, pairs, [0, 0])
+            published = pl.tile.assemble(first, followers, [1, 0])
+            _compact_ep_rep2_rows(published, ids, coeff, count, slots, rank)
+    return workspace, rows, audited_logits, ids, coeff, count
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _gate_paired_group(
+    x: pl.Tensor, weights: pl.Tensor, bias: pl.Tensor,
+    workspace: pl.InOut[pl.Tensor], rows: pl.InOut[pl.Tensor], logits: pl.Out[pl.Tensor], audited_logits: pl.Out[pl.Tensor],
+    ids: pl.Out[pl.Tensor], coeff: pl.Out[pl.Tensor], count: pl.Out[pl.Tensor],
+    slots: pl.constexpr, n_experts: pl.constexpr, rank: pl.Scalar[pl.INT32], audit: pl.constexpr,
+):
+    logits = _gate_paired_cube(x, weights, logits)
+    workspace, rows, audited_logits, ids, coeff, count = _gate_paired_vector(
+        logits, bias, workspace, rows, audited_logits, ids, coeff, count, slots, n_experts, rank, audit)
+    return workspace, rows, logits, audited_logits, ids, coeff, count
+
+
+@pl.jit.inline(auto_scope=False)
+def gate_project_compact_paired_into(
+    x: pl.Tensor, weights: pl.Tensor, bias: pl.Tensor, audited_logits: pl.Tensor, workspace: pl.Tensor,
+    ids: pl.Tensor, coeff: pl.Tensor, count: pl.Tensor,
+    slots: pl.constexpr, n_experts: pl.constexpr, rank: pl.Scalar[pl.INT32], audit: pl.constexpr,
+):
+    logits = pl.create_tensor([T_PAD, 384], dtype=pl.FP32)
+    rows = pl.create_tensor([GATE_T_TILE, 16], dtype=pl.INT32)
+    correction = pl.reshape(bias, [1, n_experts])
+    with pl.spmd(12, name_hint="gate_project_compact_paired", sync_start=True) as paired:
+        _gate_paired_group(x, weights, correction, workspace, rows, logits, audited_logits, ids, coeff, count,
+                           slots, n_experts, rank, audit)
+    _pin_task_cluster(paired, 0)
+    return count
+
+
+@pl.jit.inline(auto_scope=False)
 def select_compact_resident(
     logits: pl.Tensor, gate_bias: pl.Tensor,
     active_experts: pl.Tensor, route_weights: pl.Tensor, count: pl.Tensor, workspace: pl.Tensor,
@@ -787,6 +956,47 @@ def select_compact_resident_into(
         raw_full = pl.set_validshape(pl.tile.fillpad(raw), 1, 384)
         bias_full = pl.set_validshape(pl.tile.fillpad(bias_row), 1, 384)
         pairs = _gate_top6_row(raw_full, bias_full)
+        if worker != 0:
+            pl.store(pairs, [worker, 0], rows)
+            pl.system.barrier(pipe=pl.PipeType.MTE3)
+            pl.system.fence()
+            credit = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+            pl.write(credit, [0, 0], pl.cast(1, pl.INT32))
+            pl.store(credit, [0, 0], workspace, atomic=pl.AtomicType.Add)
+            pl.system.barrier(pipe=pl.PipeType.MTE3)
+        else:
+            if audit_rows:
+                pl.store(pairs, [0, 0], rows)
+            # The preceding norm (or the audit initializer) zeros this task's
+            # exclusive line before every invocation, so the generation is one.
+            observed = pl.read(workspace, [0, 0], cache=pl.CachePolicy.DCACHE_BYPASS)
+            for (credits,) in pl.while_(init_values=(observed,)):
+                pl.cond(credits < GATE_T_TILE - 1)
+                _last_credit = pl.yield_(pl.read(workspace, [0, 0], cache=pl.CachePolicy.DCACHE_BYPASS))
+            pl.system.fence()
+            followers = pl.load(rows, [1, 0], [5, 16])
+            published = pl.create_tile([6, 16], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+            published = pl.tile.assemble(published, pairs, [0, 0])
+            published = pl.tile.assemble(published, followers, [1, 0])
+            _compact_ep_rep2_rows(published, active_experts, route_weights, count, slots, rank)
+    return count
+
+
+@pl.jit.inline(auto_scope=False)
+def select_compact_sorted_into(
+    logits: pl.Tensor, gate_bias: pl.Tensor, active_experts: pl.Tensor, route_weights: pl.Tensor,
+    count: pl.Tensor, workspace: pl.Tensor, rows: pl.Tensor,
+    slots: pl.constexpr, n_experts: pl.constexpr, rank: pl.Scalar[pl.INT32],
+    audit_rows: pl.constexpr = True,
+):
+    bias = pl.reshape(gate_bias, [pl.tensor.dim(gate_bias, 0) // n_experts, n_experts])
+    with pl.spmd(GATE_T_TILE, name_hint="gate_select_compact_resident", sync_start=True):
+        worker = pl.tile.get_block_idx()
+        # The inliner type-checks this guarded target path in the draft graph too.
+        # The block runs only for 384 experts. Keep its physical tile width fixed.
+        raw = pl.load(logits, [worker, 0], [1, 384], valid_shape=[1, n_experts])
+        raw_full = pl.set_validshape(pl.tile.fillpad(raw), 1, 384)
+        pairs = _gate_top6_sorted_row(raw_full, bias, n_experts)
         if worker != 0:
             pl.store(pairs, [worker, 0], rows)
             pl.system.barrier(pipe=pl.PipeType.MTE3)
