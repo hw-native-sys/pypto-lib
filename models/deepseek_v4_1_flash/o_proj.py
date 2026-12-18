@@ -2656,10 +2656,11 @@ def _mixed(
     wos: pl.Tensor,
     y: pl.Tensor,
     active: pl.Scalar[pl.INDEX],
+    passes: pl.Scalar[pl.INDEX],
+    per_pass: pl.Scalar[pl.INDEX],
     prefill: pl.constexpr,
 ):
     """Bind Wv and O-B to one full-cluster launch and share the intermediate storage."""
-    passes = (active + ROW_TILE - 1) // ROW_TILE
     padded = passes * ROW_TILE
     ms = pl.create_tensor([padded // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
     # Each N256 worker processes one panel per wave. Its longest path either
@@ -2671,7 +2672,6 @@ def _mixed(
     longest = pl.max(full_waves * ROW_TILE, last_wave * ROW_TILE + tail_rows)
     # Compare the N256 grid capacity with N160's padded work. Also accept
     # a grid with at most one worker of unused capacity.
-    per_pass = (active + passes - 1) // passes
     packed_rows = passes * ((per_pass + 15) // 16 * 16)
     if prefill and (
         WORKERS * longest <= packed_rows * panels
@@ -2713,11 +2713,14 @@ def o_proj(
     """
     rows = pl.tensor.dim(y, 0)
     active = pl.cast(active_rows, pl.INDEX)
+    # Graph replay computes the mixed launch geometry even for an empty prefix.
+    passes = pl.max(1, (active + ROW_TILE - 1) // ROW_TILE)
+    per_pass = (active + passes - 1) // passes
     if active > 0:
         # Limit every schedule to the runtime prefix of the caller's output.
         target = pl.slice(y, [active, D], [0, 0])
         if pl.system.available_cluster_count() == WORKERS:
-            done = _mixed(x, xs, wv, wvs, wo, wos, target, active, prefill)
+            done = _mixed(x, xs, wv, wvs, wo, wos, target, active, passes, per_pass, prefill)
         else:
             done = _staged(x, xs, wv, wvs, wo, wos, target, active, rows)
     else:
