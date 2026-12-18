@@ -281,6 +281,51 @@ def mega_mhc(
     return ready
 
 
+MHC_REPLAY_SOURCE = materialize_kernel_source(
+    '#define MHC_REPLAY\n#include "mhc.cpp"\n', MHC_SOURCE,
+)
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=MHC_REPLAY_SOURCE, aiv_source=MHC_REPLAY_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+)
+def _mega_mhc_replay(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor, replay_rows: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
+    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor], kv_hidden: pl.Out[pl.Tensor],
+    workspace: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], q_hidden: pl.Out[pl.Tensor],
+    encoder_active: pl.Scalar[pl.INT32], decoder_active: pl.Scalar[pl.INT32],
+):
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def mega_mhc_replay(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor, replay_rows: pl.Tensor,
+    encoder_active: pl.Scalar[pl.INT32], decoder_active: pl.Scalar[pl.INT32],
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
+    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
+    q_hidden: pl.Out[pl.Tensor], kv_hidden: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor],
+):
+    """Publish all CP1 KV inputs and compact BF16/MXFP8 queries and HC state at layer 20."""
+    rows = pl.tensor.dim(previous, 0)
+    workspace_rows = (rows + 63) // 64 * 64
+    workspace = pl.create_tensor([workspace_rows * 8 * (MIX_HC + 2)], dtype=pl.FP32)
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mega_mhc_replay"):
+        _mega_mhc_replay(
+            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+            replay_rows, next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+            payload, kv_hidden, workspace, scales, q_hidden, encoder_active, decoder_active,
+        )
+
+
 @pl.jit.extern(
     core_type="mixed", aic_source=MHC_SOURCE, aiv_source=MHC_SOURCE,
     dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
@@ -610,7 +655,7 @@ def _hc_capture(
     block = pl.tile.get_block_idx()
     workers = pl.tile.get_block_num()
     block_rows = (active_rows + workers - 1) // workers
-    first = block * block_rows
+    first = pl.min(block * block_rows, active_rows)
     last = pl.min(first + block_rows, active_rows)
     for row in pl.pipeline(first, last, 1, stage=2):
         view = pl.load(residual, [row, 0], [1, HC_MULT * D], target_memory=pl.Mem.Vec)
@@ -657,12 +702,14 @@ def hc_post(
     comb = pl.reshape(comb, [tokens, HC_MULT * HC_MULT])
     residual = pl.reshape(residual, [tokens * HC_MULT, D])
     out = pl.reshape(output, [tokens * HC_MULT, D])
-    workers = pl.min(tokens * (D // width), pl.system.available_aiv_count())
+    tiles = tokens * (D // width)
+    workers = pl.min(tiles, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="hc_post", deps=[deps[i] for i in range(dep_count)]):
         block = pl.tile.get_block_idx()
-        block_tiles = (tokens * (D // width) + workers - 1) // workers
-        first = block * block_tiles
-        last = pl.min(first + block_tiles, tokens * (D // width))
+        block_tiles = (tiles + workers - 1) // workers
+        # Give idle workers an empty pipeline range, including its stage-2 tail.
+        first = pl.min(block * block_tiles, tiles)
+        last = pl.min(first + block_tiles, tiles)
         for work in pl.pipeline(first, last, 1, stage=2):
             row = work % tokens
             col = work // tokens * width
@@ -2144,6 +2191,94 @@ def compare_mega_mhc_scales(actual, expected, *, inputs=None, actual_outputs, **
     return True, "Packed column-major MXFP8 scales"
 
 
+@pl.jit
+def _validate_mhc_replay(
+    previous: pl.Tensor[[T_DYN, D], pl.BF16],
+    residual: pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16],
+    pre_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
+    prev_post_mix: pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32],
+    prev_residual_mix: pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32],
+    hc_attn_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32],
+    hc_attn_scale: pl.Tensor[[3], pl.FP32],
+    hc_attn_base: pl.Tensor[[MIX_HC], pl.FP32],
+    attn_norm_weight: pl.Tensor[[D], pl.BF16],
+    replay_rows: pl.Tensor[[T_DYN], pl.INT32],
+    next_residual: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
+    next_pre_mix: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_post_mix: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
+    next_residual_mix: pl.InOut[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
+    normalized: pl.InOut[pl.Tensor[[T_DYN, D], pl.BF16]],
+    payload: pl.InOut[pl.Tensor[[T_DYN, D], pl.FP8E4M3FN]],
+    scales: pl.InOut[pl.Tensor[[D // 64, HC_SCALE_PITCH_DYN], pl.INT16]],
+    num_tokens: pl.Scalar[pl.INT32],
+    decoder_tokens: pl.Scalar[pl.INT32],
+    q_hidden: pl.InOut[pl.Tensor[[T_DYN, D], pl.BF16]],
+):
+    """Check all encoder KV inputs and the compact decoder HC state."""
+    previous.bind_dynamic(0, T_DYN)
+    scales.bind_dynamic(1, HC_SCALE_PITCH_DYN)
+    mega_mhc_replay(
+        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+        replay_rows, num_tokens, decoder_tokens,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+        q_hidden, normalized, payload, scales,
+    )
+
+
+def _mhc_replay_specs():
+    """Two disjoint tails, a skipped M32, an odd start, a hole and a repeated source."""
+    from golden import ScalarSpec, TensorSpec
+
+    rows = 96
+    replay = [*range(19, 32), -1, 81, *range(81, 93)]
+    indices = torch.full((rows,), -1, dtype=torch.int32)
+    indices[:len(replay)] = torch.tensor(replay, dtype=torch.int32)
+    specs = build_l2_mega_mhc_specs(rows, active_rows=93)
+    first_output = next(i for i, spec in enumerate(specs) if spec.name == "next_residual")
+    specs.insert(first_output, TensorSpec("replay_rows", [rows], torch.int32, init_value=indices))
+    return [
+        *specs,
+        ScalarSpec("decoder_tokens", torch.int32, len(replay), compile_runtime=True),
+        TensorSpec("q_hidden", [rows, D], torch.bfloat16, init_value=-7.0),
+    ]
+
+
+def _golden_mhc_replay(tensors):
+    """Gather from the ordinary full MegaMHC reference, preserving inactive BF16 rows."""
+    coeffs = ("next_pre_mix", "next_post_mix", "next_residual_mix")
+    full = dict(tensors)
+    for name in (*coeffs, "next_residual", "payload", "scales"):
+        full[name] = torch.empty_like(tensors[name])
+    golden_l2_mega_mhc(full)
+    count = int(tensors["decoder_tokens"])
+    indices = tensors["replay_rows"][:count].long()
+    for name in (*coeffs, "next_residual", "q_hidden"):
+        source = full["normalized" if name == "q_hidden" else name]
+        selected = source[indices.clamp_min(0)]
+        selected[indices < 0] = 0
+        tensors[name][:count].copy_(selected)
+        if name in coeffs:
+            tensors[name][count:].zero_()
+    if count:
+        from quant import quantize_mxfp8_upward_reference
+
+        payload, scales = quantize_mxfp8_upward_reference(tensors["q_hidden"][:count])
+        tensors["payload"][:count].copy_(payload)
+        tensors["scales"][:, :count].copy_(scales.view(torch.int16).T)
+
+
+def _compare_replay_quant(compare):
+    """Check the decoder MXFP8 rows against the compact BF16 queries."""
+    def check(actual, expected, *, inputs, actual_outputs, **kwargs):
+        return compare(
+            actual, expected, inputs={"num_tokens": inputs["decoder_tokens"]},
+            actual_outputs={"normalized": actual_outputs["q_hidden"]}, **kwargs,
+        )
+
+    return check
+
+
 _MHC_MOE_WINDOW_CAPACITY = 64
 _MHC_MOE_PAYLOAD_OFFSET = 512
 _MHC_MOE_SCALE_OFFSET = _MHC_MOE_PAYLOAD_OFFSET + _MHC_MOE_WINDOW_CAPACITY * D
@@ -2749,6 +2884,26 @@ if __name__ == "__main__":
                 if args.compile_only:
                     break
         if default_mhc:
+            print("[HC] mhc_replay", flush=True)
+            replay_result = run(
+                a5_default_runtime="host_build_graph",
+                fn=_validate_mhc_replay,
+                specs=_mhc_replay_specs(),
+                golden_fn=_golden_mhc_replay,
+                config=config,
+                rtol=1e-3,
+                atol=1e-3,
+                compare_fn={
+                    **compare_fn,
+                    "q_hidden": compare_fn["normalized"],
+                    "payload": _compare_replay_quant(compare_mega_mhc_payload),
+                    "scales": _compare_replay_quant(compare_mega_mhc_scales),
+                },
+                compile_only=args.compile_only,
+                save_data=args.save_data,
+            )
+            if not replay_result.passed:
+                failures.append(f"mhc_replay {replay_result.error or 'validation failed'}")
             projection_checks = {
                 key: compare_fn[key] for key in ("next_residual", "next_pre_mix", "next_post_mix", "next_residual_mix")
             }
