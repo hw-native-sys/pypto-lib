@@ -20,6 +20,7 @@ from ..compressor import (
 )
 from ..config import (
     B_DYN,
+    BLOCK_SIZE,
     CACHE_ROWS_DYN,
     CMP_BLOCKS_DYN,
     COMPRESSED_CACHE_BYTES,
@@ -55,9 +56,8 @@ from ..decode_attn_tp import (
     D,
 )
 from ..decode_indexer import (
-    plan_reindex_pool,
+    plan_reindex_pool_into,
     project_index_weights,
-    score_reindex_pool,
     select_qli,
 )
 from ..hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_sinkhorn
@@ -66,6 +66,43 @@ from . import INCLUDES, KERNELS
 from .comm_mesh import hc_linear, mesh_post
 from .o_proj_tp import attn_output, indexed_output, swa_out
 from .qkv_proj_rope import attention_norm_quant, project_combined, seed_project, window_publish
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "reindex.cpp",
+    aiv_source=KERNELS / "reindex.cpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def _idx_score_topk(
+    query: pl.Tensor,
+    query_scale: pl.Tensor,
+    weights: pl.Tensor,
+    index_cache: pl.Tensor,
+    index_cache_scale: pl.Tensor,
+    block_table: pl.Tensor,
+    request_ids: pl.Tensor,
+    lengths: pl.Tensor,
+    runs: pl.Tensor,
+    pool_block_ids: pl.Tensor,
+    pool_block_counts: pl.Tensor,
+    output: pl.InOut[pl.Tensor],
+    candidate_keys: pl.InOut[pl.Tensor],
+    candidate_indices: pl.InOut[pl.Tensor],
+    gathered: pl.InOut[pl.Tensor],
+    width: pl.Scalar[pl.INDEX],
+    run_stride: pl.Scalar[pl.INDEX],
+    table_width: pl.Scalar[pl.INDEX],
+    num_tokens: pl.Scalar[pl.INT32],
+    gathered_rows: pl.Scalar[pl.INDEX],
+    emit_scores: pl.Scalar[pl.INT32],
+    shards: pl.Scalar[pl.INDEX],
+    short_history_limit: pl.Scalar[pl.INT32],
+    layer: pl.Scalar[pl.INDEX],
+):
+    """Fill the sparse key panels at layer 24 and rescore them for each query."""
+    ...
 
 
 # Both entry points publish a compressed row and its index key. Each
@@ -652,6 +689,7 @@ def decode_c1a_full(
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
+    runs: pl.Tensor,
     output: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     num_tokens: pl.Scalar[pl.INT32],
@@ -753,6 +791,20 @@ def decode_c1a_full(
         True,
         False,
     )
+    # The pool is immutable through layers 24, 28, 32 and 36.
+    # All four refreshes use the same page table and visible lengths.
+    pool_width = pl.tensor.dim(pool_block_ids, 1) * CANDIDATE_BLOCK_SIZE
+    plan_reindex_pool_into(
+        index_cache,
+        index_block_table,
+        request_ids,
+        compressed_lens,
+        pool_block_ids,
+        pool_block_counts,
+        pool_width,
+        num_tokens,
+        runs,
+    )
     payload = pl.create_tensor([16, 4096], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([1, 2048], dtype=pl.FP8E8M0)
     peaks = pl.create_tensor([8, 64], dtype=pl.FP32)
@@ -848,6 +900,9 @@ def decode_c1a_reindex(
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
+    runs: pl.Tensor,
+    gathered: pl.Tensor,
+    layer: pl.Scalar[pl.INDEX],
     index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
     index_wq_b_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
@@ -909,35 +964,43 @@ def decode_c1a_reindex(
         window_cache,
         num_tokens,
     )
+    table_width = pl.tensor.dim(index_block_table, 1)
     pool_width = pl.tensor.dim(pool_block_ids, 1) * CANDIDATE_BLOCK_SIZE
-    runs, dense_width = plan_reindex_pool(
-        index_cache,
-        index_block_table,
-        request_ids,
-        compressed_lens,
-        pool_block_ids,
-        pool_block_counts,
-        pool_width,
-        num_tokens,
-    )
+    dense_width = pl.min(pool_width, table_width * BLOCK_SIZE)
     index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
     project_index_weights(x_norm, index_weights_proj, index_weights, num_tokens)
-    score_reindex_pool(
-        seed_bytes,
-        seed_scales,
-        index_weights,
-        index_cache,
-        index_cache_scale,
-        index_block_table,
-        request_ids,
-        compressed_lens,
-        pool_block_ids,
-        pool_block_counts,
-        runs,
-        dense_width,
-        topk_indices,
-        num_tokens,
-    )
+    # One set of 32 workers covers the entire 16K pool. Only the
+    # active shards of these intermediate arrays are overwritten.
+    stride = pl.tensor.dim(runs, 1)
+    candidate_keys = pl.create_tensor([tokens, 32 * INDEX_TOPK], dtype=pl.UINT16)
+    candidate_indices = pl.create_tensor([tokens, 32 * INDEX_TOPK], dtype=pl.INT32)
+    with pl.spmd(32, name_hint="idx_reindex_score_topk", sync_start=True):
+        _idx_score_topk(
+            seed_bytes,
+            seed_scales,
+            index_weights,
+            index_cache,
+            index_cache_scale,
+            index_block_table,
+            request_ids,
+            compressed_lens,
+            runs,
+            pool_block_ids,
+            pool_block_counts,
+            topk_indices,
+            candidate_keys,
+            candidate_indices,
+            gathered,
+            dense_width,
+            stride,
+            table_width,
+            num_tokens,
+            -1,
+            pl.cast(0, pl.INT32),
+            32,
+            pl.cast(0, pl.INT32),
+            layer,
+        )
     payload = pl.create_tensor([16, 4096], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([1, 2048], dtype=pl.FP8E8M0)
     peaks = pl.create_tensor([8, 64], dtype=pl.FP32)

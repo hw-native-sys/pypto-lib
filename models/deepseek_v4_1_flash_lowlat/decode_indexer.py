@@ -403,6 +403,27 @@ def plan_reindex_pool(
     width: pl.Scalar[pl.INDEX],
     num_tokens: pl.Scalar[pl.INT32],
 ):
+    """Allocate the run plan for a single reindex invocation."""
+    stride = pl.tensor.dim(pool_block_ids, 0) + 1
+    runs = pl.create_tensor([5, stride], dtype=pl.INT32)
+    runs, dense_width = plan_reindex_pool_into(
+        index_cache, block_table, request_ids, lengths, pool_block_ids, pool_block_counts, width, num_tokens, runs
+    )
+    return runs, dense_width
+
+
+@pl.jit.inline(auto_scope=False)
+def plan_reindex_pool_into(
+    index_cache: pl.Tensor,
+    block_table: pl.Tensor,
+    request_ids: pl.Tensor,
+    lengths: pl.Tensor,
+    pool_block_ids: pl.Tensor,
+    pool_block_counts: pl.Tensor,
+    width: pl.Scalar[pl.INDEX],
+    num_tokens: pl.Scalar[pl.INT32],
+    runs: pl.Tensor,
+):
     """Check pool coverage and publish the paged run plan for identity pools."""
     capacity = pl.tensor.dim(pool_block_ids, 1)
     table_width = pl.tensor.dim(block_table, 1)
@@ -445,11 +466,8 @@ def plan_reindex_pool(
             if pl.tile.read(sums, [0, lane]) != 0.0:
                 dense = pl.cast(0, pl.INT32)
         pl.write(flags, [worker, 0], dense)
-    tokens = pl.tensor.dim(pool_block_ids, 0)
-    stride = tokens + 1
     dense_width = pl.min(width, table_width * 128)
     # Rows 0-3 describe dense runs. Row 4 selects the path for every MIX core.
-    runs = pl.create_tensor([5, stride], dtype=pl.INT32)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="idx_plan_reindex"):
         dense = pl.read(flags, [0, 0])
         if dense != 0:

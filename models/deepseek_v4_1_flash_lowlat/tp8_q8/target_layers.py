@@ -711,6 +711,10 @@ def decode_decoder(
     pool_block_capacity = pl.min(CANDIDATE_TOPK_BLOCKS, pl.max(32, (pool_blocks_raw + 31) // 32 * 32))
     pool_block_ids = pl.create_tensor([tokens, pool_block_capacity], dtype=pl.INT32)
     pool_block_counts = pl.create_tensor([tokens], dtype=pl.INT32)
+    # Layer 20 owns the plan. The first refresh fills the sparse key panels.
+    # Each of 32 workers handles 4096 keys with 64 payload and four scale bytes.
+    pool_plan = pl.create_tensor([5, tokens + 1], dtype=pl.INT32)
+    gathered = pl.create_tensor([32, 4096 * (64 + 4) // 4], dtype=pl.FP32)
     for layer in pl.range(20, 40):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -855,6 +859,7 @@ def decode_decoder(
                     topk_indices,
                     pool_block_ids,
                     pool_block_counts,
+                    pool_plan,
                     attention_hidden,
                     attention_pre_mix,
                     active_tokens,
@@ -939,6 +944,9 @@ def decode_decoder(
                     c1a_index_block_table,
                     pool_block_ids,
                     pool_block_counts,
+                    pool_plan,
+                    gathered,
+                    layer,
                     reindex_index_wq_b,
                     reindex_index_wq_b_scale,
                     reindex_index_weights_proj,

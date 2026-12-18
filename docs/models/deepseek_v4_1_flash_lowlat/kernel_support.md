@@ -42,6 +42,10 @@ The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the ne
 
 At layer 20, the attention and candidate-pool selectors share a score producer and write separate outputs. The host assigns 16 Vector lanes to each selector so they can run together. Each selector covers eight live rows and the eight padding rows.
 
+Layer 20 builds a single C1A run plan for the next four index refreshes. The plan, candidate block IDs, page table and visible lengths are valid for one decode step. For a sparse pool with capacity for 2,048 blocks, `reindex.cpp` assigns four mixed blocks to each of the eight queries. Each worker validates up to 512 block IDs and expands each block's visible count into a mask for its eight keys. This preserves partial final blocks and rejected pages.
+
+At layer 24 the two Vector lanes gather the FP4 payloads and MX scales into one 8.5 MiB tensor per rank. The Cube can start each 512-key panel once both lanes have published their halves. Layers 28, 32 and 36 read the same panels. All four layers score their own queries with their own weights and run the same local and global top-k selection. The next step builds a new plan and refills its own panels. Dense or smaller pools use the existing paged scorer.
+
 At layers 24, 28, 32 and 36, Cubes 25 and 26 project the 32 index head weights during query normalization. Each Cube forms four FP32 partial sums, with four K320 products per sum. Its first Vector lane adds the four partials in order and rounds to BF16. The two bound views for the weights and result live in the index query record. This removes two standalone tasks per rescore.
 
 Layers 2, 8, 14 and 20 also update the compressed cache. In `pool_eight.cpp`, each of four Cubes shares L1 with two Vector lanes. Each lane normalizes one row, sends it to L1 in BF16 and writes its compressed cache entry if the slot is live. The Cube projects both 512-column rows to 128 columns and sends one row back to each lane through FIX. The lanes then normalize, rotate and pack the index keys. This removes two task boundaries per update.
