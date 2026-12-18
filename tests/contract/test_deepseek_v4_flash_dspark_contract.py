@@ -597,7 +597,7 @@ def test_prefill_runtime_windows(prefill_entry, tmp_path, capsys, moonep):
     sizes = {"INT8": 1, "BF16": 2, "INT32": 4, "FP32": 4}
     windows = _host_windows(entry, moonep=moonep)
 
-    def write_host(layout, wrong_size=None, wrong_direction=None):
+    def write_host(layout, wrong_size=None, wrong_direction=None, *, bind_windows=True):
         specs = []
         bindings = []
         outputs = {"moonep_x_buf", "moonep_slot_w13_buf", "moonep_slot_w2_buf", "moonep_resident_table_buf"}
@@ -606,6 +606,8 @@ def test_prefill_runtime_windows(prefill_entry, tmp_path, capsys, moonep):
             count = prod(shape) * sizes[dtype] + int(name == wrong_size)
             specs.append(f'CommBufferSpec(name="{name}__ssa_v0", dtype="opaque", count={count}, '
                          f'nbytes=(({count} + 63) // 64) * 64),')
+            if not bind_windows:
+                continue
             direction = "OUTPUT_EXISTING" if name in outputs else "INOUT"
             if name == wrong_direction:
                 direction = "INPUT"
@@ -626,6 +628,11 @@ def test_prefill_runtime_windows(prefill_entry, tmp_path, capsys, moonep):
     assert "Host arguments do not match" in capsys.readouterr().err
     write_params(entry.l3_prefill_fwd)
     entry._check_runtime_windows(tmp_path, moonep=moonep)
+    write_host(windows, bind_windows=False)
+    with pytest.raises(SystemExit) as error:
+        entry.main()
+    assert error.value.code == 2
+    assert "missing window directions" in capsys.readouterr().err
     wrong = "moonep_y_buf" if moonep else "recv_x_buf"
     write_host(windows, wrong_direction=wrong)
     with pytest.raises(SystemExit) as error:

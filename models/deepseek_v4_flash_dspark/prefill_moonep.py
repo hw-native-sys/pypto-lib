@@ -593,35 +593,17 @@ def make_moonep_routed_wave(cfg: MoonEPConfig):
     return routed_wave
 
 
-def make_prefill_moonep_local(cfg: MoonEPConfig):
-    """Run a CP rank's live rows in fixed-capacity EP waves."""
+def check_moonep_config(cfg: MoonEPConfig) -> None:
+    """Validate the MoonEP wave and weight layout against the imported DSpark model."""
     from moe_common import (
-        EPLB_ENABLED,
-        HC_DIM,
-        HC_MULT,
-        MIX_HC,
-        N_EXPERTS_GLOBAL,
-        N_LOCAL,
-        N_RANKS,
-        NUM_REDUNDANT_EXPERTS,
-        TOPK,
-        VOCAB,
-        T,
+        EPLB_ENABLED, NUM_REDUNDANT_EXPERTS, N_EXPERTS_GLOBAL, N_LOCAL, N_RANKS, TOPK, T,
     )
 
     check_moonep_layout(EPLB_ENABLED, NUM_REDUNDANT_EXPERTS)
 
     import prefill_moe as moe
     from expert_shared import QUANT_TILE as SHARED_QUANT_TILE
-    from expert_shared import expert_shared
-    from gate import GATE_D_TILE, GATE_N_TILE, N_EXPERTS, SCORE_PAD, TOPK_PAD, gate
-    from prefill_moe import (
-        PREFILL_LOCAL_T_DYN,
-        prefill_hc_post,
-        prefill_hc_pre,
-        prefill_wave_stage_inputs,
-        prefill_wave_store_tail,
-    )
+    from gate import GATE_D_TILE, GATE_N_TILE, N_EXPERTS, SCORE_PAD, TOPK_PAD
 
     if T <= 0 or cfg.capacity % T:
         raise ValueError(f"MoonEP capacity must be a multiple of the gate capacity {T}")
@@ -650,6 +632,18 @@ def make_prefill_moonep_local(cfg: MoonEPConfig):
         stripe = _stripe_rows(cols)
         if not stripe or rows % stripe or rows < cfg.workers_per_slot or rows * WORD_BYTES > STAGING_BYTES:
             raise ValueError("MoonEP weight and scale transfers must fit whole stripes in the staging budget")
+
+
+def make_prefill_moonep_local(cfg: MoonEPConfig):
+    """Run a CP rank's live rows in fixed-capacity EP waves."""
+    check_moonep_config(cfg)
+
+    from expert_shared import expert_shared
+    from gate import gate
+    from moe_common import HC_DIM, HC_MULT, MIX_HC, N_EXPERTS_GLOBAL, N_LOCAL, TOPK, VOCAB, T
+    from prefill_moe import (
+        PREFILL_LOCAL_T_DYN, prefill_hc_post, prefill_hc_pre, prefill_wave_stage_inputs, prefill_wave_store_tail,
+    )
 
     capacity, ranks, slots = cfg.capacity, cfg.ranks, cfg.slots
     expert_width, use_persist = cfg.expert_width, cfg.use_persist
@@ -1114,6 +1108,8 @@ def build_moonep_specs(cfg: MoonEPConfig, rounds, layer_id, num_tokens, routing,
 
     if len(num_tokens) != cfg.ranks or min(num_tokens) < 0 or max(num_tokens) > local_rows:
         raise ValueError("standalone token counts must fit each local input")
+    if routing == "real" and max(num_tokens) > T:
+        raise ValueError(f"real routing supports at most {T} live tokens per rank")
     if local_rows <= 0 or rounds <= 0:
         raise ValueError("standalone rounds and physical input extents must be positive")
     if cfg.capacity % T:
@@ -1288,8 +1284,8 @@ def main():
     routing = args.routing or "skewed"
     if not 0 <= active <= PREFILL_GROUP_CAP:
         parser.error("--num-tokens exceeds the standalone capacity")
-    if routing == "real" and active == 0:
-        parser.error("--routing real requires --num-tokens > 0")
+    if routing == "real" and not 0 < active <= T:
+        parser.error(f"--routing real requires 1 <= --num-tokens <= {T}")
     if routing in ("skewed", "relay") and N_LOCAL < TOPK:
         parser.error(f"--routing {routing} requires at least {TOPK} experts per rank")
     if layer >= FLASH.num_hash_layers and routing in ("balanced", "real", "relay"):
@@ -1307,6 +1303,7 @@ def main():
         cfg = MoonEPConfig(T, N_RANKS, N_LOCAL, TOPK, num_layers=layer + 1)
         if not args.production_cases:
             cfg = replace(cfg, min_copy_rows=0)
+        check_moonep_config(cfg)
     except ValueError as error:
         parser.error(str(error))
     custom = args.routing is not None or args.layer_id is not None or args.num_tokens is not None
@@ -1342,7 +1339,12 @@ def main():
             flush=True,
         )
         weight_layers = 2 if case == "cross-layer" else 1
-        specs = build_moonep_specs(config, rounds, layer_id, num_tokens, routing, local_rows, weight_layers)
+        try:
+            if config is not cfg:
+                check_moonep_config(config)
+            specs = build_moonep_specs(config, rounds, layer_id, num_tokens, routing, local_rows, weight_layers)
+        except ValueError as error:
+            parser.error(str(error))
         layer_fn = _make_moonep_layer(config, rounds, local_rows, weight_layers, empty_group=case == "empty-group")
         result = run(
             fn=layer_fn,

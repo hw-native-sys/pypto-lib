@@ -3059,7 +3059,7 @@ def _check_runtime_windows(runtime_dir, *, moonep: bool):
                 if direction != expected_dir:
                     raise ValueError(f"--runtime-dir window {name} expected {expected_dir}, got {direction}")
                 seen.add(name)
-    if bindings and seen != directions.keys():
+    if seen != directions.keys():
         raise ValueError(f"--runtime-dir missing window directions for {sorted(directions.keys() - seen)}")
 
 
