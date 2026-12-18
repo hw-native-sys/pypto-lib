@@ -118,13 +118,8 @@ def engram(
         compact_key_sum = pl.reshape(vector_key_sum, [1, GATE_ROWS])
         compact_query_sum = pl.reshape(vector_query_sum, [1, GATE_ROWS])
         compact_dot_sum = pl.reshape(vector_dot_sum, [1, GATE_ROWS])
-        compact_scratch = pl.create_tile([1, GATE_ROWS], dtype=pl.FP32)
-        compact_key_scale = pl.tile.rsqrt(
-            pl.tile.add(pl.tile.mul(compact_key_sum, 1.0 / HIDDEN), EPS), compact_scratch
-        )
-        compact_query_scale = pl.tile.rsqrt(
-            pl.tile.add(pl.tile.mul(compact_query_sum, 1.0 / HIDDEN), EPS), compact_scratch
-        )
+        compact_key_scale = pl.tile.rsqrt(pl.tile.add(pl.tile.mul(compact_key_sum, 1.0 / HIDDEN), EPS))
+        compact_query_scale = pl.tile.rsqrt(pl.tile.add(pl.tile.mul(compact_query_sum, 1.0 / HIDDEN), EPS))
         compact_argument = pl.tile.mul(
             pl.tile.mul(compact_dot_sum, pl.tile.mul(compact_key_scale, compact_query_scale)), HIDDEN**-0.5
         )
