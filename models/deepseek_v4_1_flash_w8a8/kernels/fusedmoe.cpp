@@ -120,7 +120,7 @@ __aicore__ inline void SPIN_WAIT_CYCLES()
 // END UMDK port
 
 // BEGIN PyPTO adapter: symmetric EP window
-// Single source of truth for the recv_meta symmetric window layout (sized identically in moe.py):
+// Single source of truth for the recv_meta symmetric window layout (sized identically in decode_moe.py):
 //   [0, data) MiB                      : Dispatch + Combine payloads (remote peer-accessible)
 //   [data, data + 2) MiB               : Sync/state bank (persistent parity + per-launch counters)
 //       Persistent across rounds : +0..192K peer counts, +256K/+768K/+800K/+900K parity & epilogue barrier
@@ -1125,7 +1125,7 @@ public:
     CATLASS_DEVICE void CleanLateNotifyRegions(Params const &params, uint32_t localExpertNum,
                                                AscendC::LocalTensor<int32_t> &tmpZeroLocalTensor)
     {
-        // Cleared before launch in moe.py so lagging AICs on 0-token ranks never race an in-kernel reset.
+        // Cleared before launch in decode_moe.py so lagging AICs on 0-token ranks never race an in-kernel reset.
         CleanLateRecvFlagRegions(params, localExpertNum, tmpZeroLocalTensor);
     }
 
@@ -5053,7 +5053,7 @@ static_assert(sizeof(::Tensor) == 128);
 static_assert(offsetof(::Tensor, shapes) + sizeof(static_cast<::Tensor *>(nullptr)->shapes) <= 64);
 static_assert(hidden + 64 <= ((hidden + 4 + 479) / 480) * 480);
 
-// MiB-aligned partition offsets inside recv_meta (matches moe.py::_fdm_window_mib).
+// MiB-aligned partition offsets inside recv_meta (matches decode_moe.py::_fdm_window_mib).
 struct WindowLayout {
     uint64_t dataBytes;
     uint64_t stateOffset;
@@ -5107,7 +5107,7 @@ __aicore__ inline void setOffsets(Cam::WorkSpaceOffset &w, uint32_t actualRows, 
     w.gmm2COffset = w.epSendCountOffset + static_cast<uint64_t>(experts) * 4ULL;
 }
 
-// Compute MiB-aligned symmetric window partitions matching moe.py::_fdm_window_mib.
+// Compute MiB-aligned symmetric window partitions matching decode_moe.py::_fdm_window_mib.
 __aicore__ inline WindowLayout windowLayout(uint32_t maxRows, const Cam::WorkSpaceOffset &w) {
     const uint64_t count = static_cast<uint64_t>(maxRows) * peers * topk + maxRows;
     const uint64_t dataBytes = ceilMiB(2ULL * experts * maxRows * hidden * 2ULL + peers * 512ULL);

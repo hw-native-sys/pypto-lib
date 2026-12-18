@@ -25,7 +25,12 @@ _bound = False
 
 def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, request_slots=1,
               decode_capacity=None, capture_decode_taps=False, engram_storage="host", fused_moe=False):
-    """Select the graph topology, attention format and Decode tap mode before importing operators."""
+    """Select the graph topology, attention format and Decode tap mode before importing operators.
+
+    Enabling fused_moe also sets PACKED_ROUTED_WEIGHTS=True (Ascend INT8 NZ) for shared routed
+    weights across both Decode and Prefill; Prefill callers in the same process must supply
+    NZ-packed routed weights matching ROUTED_LAYOUT.
+    """
     global _attention, FUSED_MOE, TP_SIZE, DP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY, CAPTURE_DECODE_TAPS
     global ENGRAM_STORAGE
     if not isinstance(capture_decode_taps, bool):
@@ -39,7 +44,7 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
     capacity = DECODE_INPUT_MAX_TOKENS if decode_capacity is None else decode_capacity
     if capacity not in DECODE_CAPACITIES or request_slots > capacity:
         raise ValueError("decode_capacity must cover the request slots and be one of " + str(DECODE_CAPACITIES))
-    # FusedMoE requires native Ascend INT8 NZ routed weights.
+    # FusedMoE requires native Ascend INT8 NZ routed weights (shared with Prefill in the same process).
     packed = fused_moe or (tp, request_slots) in ((2, 4), (4, 8))
     if _bound and (
         fused_moe != FUSED_MOE

@@ -108,16 +108,8 @@ from lm_head import (
     VOCAB,
     _final_norm,
 )
-from moe import (
-    AUX_WIDTH,
-    META_COLS,
-    META_ROWS,
-    N_LOCAL_EXPERTS,
-    SIGNAL_PAD,
-    clear_moe_signals,
-    moe_sublayer,
-    prefill_ffn_restore,
-)
+from decode_moe import META_COLS, META_ROWS
+from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore
 from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz, decode_tp_output_post, retire_prefill_signals
 from qkv_proj_rope import ROPE_ROWS_DYN, decode_qkv_proj_rope, normalize_rotate_kv
 from rmsnorm import rms_norm_tiled

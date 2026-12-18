@@ -57,8 +57,9 @@ from decode_swa import decode_swa
 from engram import ENGRAM_K, KV_OUT, engram_from_rows
 from input_pack import prepare_compressed_lens
 from lm_head import GROUP_LOGIT_ROWS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD, VOCAB, VOCAB_PER_TP, final_output
+from decode_moe import META_COLS, META_ROWS, decode_moe_sublayer
 from moe import (
-    AUX_WIDTH, EP_SIZE, META_COLS, META_ROWS, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, decode_moe_sublayer, prefill_ffn_restore,
+    AUX_WIDTH, EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, prefill_ffn_restore,
 )
 from o_proj import retire_prefill_signals
 from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
