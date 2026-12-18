@@ -966,7 +966,13 @@ __aicore__ inline void lane_job(args_t args, int token, int k, int lane) {
     int index = Window ? 0 : k;
     to_gm((bytes)(peaks + index * 16 + lane * 8), Stats, 1, 16, 16);
     ffts_cross_core_sync(PIPE_MTE3, (9u << 8) | 1u);
+#ifdef BOUND_LAYER_VIEWS
+    // MTE2 reads the peer peaks. Its handoff to Vector also
+    // orders the prefix update after this lane's peak store.
+    wait_flag_dev(PIPE_MTE2, 9);
+#else
     wait_flag_dev(PIPE_S, 9);
+#endif
     to_ub(Remote, (bytes)peaks, 256);
     order<PIPE_MTE2, PIPE_V>();
     prior((__ubuf__ float *)Remote + lane * 8, (__ubuf__ float *)Stats, k);
