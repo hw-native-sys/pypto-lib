@@ -16,6 +16,7 @@ from .config import (
     DSPARK_MARKOV_RANK,
     DSPARK_QUERY_WIDTH,
     FLASH,
+    RESIDENT_Q8,
 )
 from .sample import (
     ARGMAX_WIDTH_TILE,
@@ -25,9 +26,12 @@ from .sample import (
     PROPOSAL_PANEL_WIDTH,
     SAMPLING_EPS,
     _filter_logits,
-    sample_markov_proposal_row,
     normalize_markov_row,
+    sample_markov_proposal_row,
 )
+
+if RESIDENT_Q8:
+    from .tp8_q8.lm_head import filter_scores
 
 # model config
 D = FLASH.hidden_size
@@ -214,41 +218,44 @@ def markov_propose(
         scores_out = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
         with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_proposal_scores", sync_start=True):
             scores = _markov_scores(base, embedding, markov_w2, scores_out, pl.cast(step, pl.INDEX))
-        filtered = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
-        scratch = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
-        row_stats = pl.create_tensor([batch, 8], dtype=pl.FP32)
-        local_max = pl.create_tensor([batch * 24, 8], dtype=pl.FP32)
-        # Pad the 20 panels to 24 by repeating the first four maxima.
-        max_workers = pl.min(24, aiv_count)
-        for block in pl.spmd(max_workers, name_hint="markov_panel_max"):
-            for worker in pl.range(block, 24, max_workers):
-                for r in pl.range(batch):
-                    start = (worker % 20) * (VOCAB // 20)
-                    values = scores[r : r + 1, start : start + VOCAB // 20]
-                    panel_max = pl.row_max(pl.reshape(values, [8, VOCAB // 160]))
-                    first = r * 24 + worker
-                    local_max[first : first + 1, :] = pl.reshape(panel_max, [1, 8])
-        for worker in pl.spmd(request_workers, name_hint="markov_proposal_prepare"):
-            for request in pl.range(worker, batch, request_workers):
-                params = request * DECODE_SEQ
-                temperature = pl.read(temperatures, [params])
-                top_k = pl.read(top_ks, [params])
-                top_p = pl.read(top_ps, [params])
-                maximum = pl.cast(0.0, pl.FP32)
-                if temperature >= SAMPLING_EPS:
-                    block_max = local_max[request * 24 : request * 24 + 24, :]
-                    reduced = pl.row_max(pl.reshape(block_max, [8, 24]))
-                    maximum = pl.read(reduced, [0, 0])
-                    for lane in pl.unroll(1, 8):
-                        maximum = pl.max(maximum, pl.read(reduced, [lane, 0]))
-                    if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
-                        _filter_logits(
-                            scores, request, filtered, request, scratch,
-                            maximum, temperature, top_k, top_p, True, False,
-                        )
-                row_data = pl.full([1, 8], dtype=pl.FP32, value=0.0)
-                pl.write(row_data, [0, 0], maximum)
-                row_stats[request : request + 1, :] = row_data
+        if RESIDENT_Q8:
+            filtered = filter_scores(scores, temperatures, top_ks, top_ps, 1)
+        else:
+            filtered = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
+            scratch = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
+            row_stats = pl.create_tensor([batch, 8], dtype=pl.FP32)
+            local_max = pl.create_tensor([batch * 24, 8], dtype=pl.FP32)
+            # Pad the 20 panels to 24 by repeating the first four maxima.
+            max_workers = pl.min(24, aiv_count)
+            for block in pl.spmd(max_workers, name_hint="markov_panel_max"):
+                for worker in pl.range(block, 24, max_workers):
+                    for r in pl.range(batch):
+                        start = (worker % 20) * (VOCAB // 20)
+                        values = scores[r : r + 1, start : start + VOCAB // 20]
+                        panel_max = pl.row_max(pl.reshape(values, [8, VOCAB // 160]))
+                        first = r * 24 + worker
+                        local_max[first : first + 1, :] = pl.reshape(panel_max, [1, 8])
+            for worker in pl.spmd(request_workers, name_hint="markov_proposal_prepare"):
+                for request in pl.range(worker, batch, request_workers):
+                    params = request * DECODE_SEQ
+                    temperature = pl.read(temperatures, [params])
+                    top_k = pl.read(top_ks, [params])
+                    top_p = pl.read(top_ps, [params])
+                    maximum = pl.cast(0.0, pl.FP32)
+                    if temperature >= SAMPLING_EPS:
+                        block_max = local_max[request * 24 : request * 24 + 24, :]
+                        reduced = pl.row_max(pl.reshape(block_max, [8, 24]))
+                        maximum = pl.read(reduced, [0, 0])
+                        for lane in pl.unroll(1, 8):
+                            maximum = pl.max(maximum, pl.read(reduced, [lane, 0]))
+                        if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
+                            _filter_logits(
+                                scores, request, filtered, request, scratch,
+                                maximum, temperature, top_k, top_p, True, False,
+                            )
+                    row_data = pl.full([1, 8], dtype=pl.FP32, value=0.0)
+                    pl.write(row_data, [0, 0], maximum)
+                    row_stats[request : request + 1, :] = row_data
 
         # Distribute independent vocabulary panels across AIVs, including when the batch mixes policies.
         chunks = VOCAB // PROPOSAL_PANEL_WIDTH
@@ -261,15 +268,18 @@ def markov_propose(
                 params = request * DECODE_SEQ
                 temperature = pl.read(temperatures, [params])
                 if temperature >= SAMPLING_EPS:
-                    top_k = pl.read(top_ks, [params])
-                    top_p = pl.read(top_ps, [params])
                     start = chunk * PROPOSAL_PANEL_WIDTH
-                    if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
+                    if RESIDENT_Q8:
                         scaled = filtered[request : request + 1, start : start + PROPOSAL_PANEL_WIDTH]
                     else:
-                        maximum = pl.read(row_stats, [request, 0])
-                        raw = scores[request : request + 1, start : start + PROPOSAL_PANEL_WIDTH]
-                        scaled = pl.div(pl.sub(raw, maximum), temperature)
+                        top_k = pl.read(top_ks, [params])
+                        top_p = pl.read(top_ps, [params])
+                        if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
+                            scaled = filtered[request : request + 1, start : start + PROPOSAL_PANEL_WIDTH]
+                        else:
+                            maximum = pl.read(row_stats, [request, 0])
+                            raw = scores[request : request + 1, start : start + PROPOSAL_PANEL_WIDTH]
+                            scaled = pl.div(pl.sub(raw, maximum), temperature)
                     exp_scores = pl.exp(scaled)
                     weights[step * batch + request : step * batch + request + 1, start : start + PROPOSAL_PANEL_WIDTH] = exp_scores
                     grid = pl.reshape(

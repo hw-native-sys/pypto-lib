@@ -6,13 +6,15 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Local winners for zero temperature. Sampled requests use the full vocabulary heads."""
+"""Fused greedy vocabulary heads and cooperative filtering of full distributions."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from ..config import T_PAD, D
+from ..config import FLASH, T_PAD, D
 from . import INCLUDES, KERNELS
+
+VOCAB = FLASH.vocab_size
 
 
 @pl.jit.extern(
@@ -71,3 +73,31 @@ def select_for_head(hidden: pl.Tensor, indices: pl.Tensor):
             value = pl.load(hidden, [source, 0], [1, D])
         pl.store(value, [row, 0], selected)
     return selected
+
+
+@pl.jit.extern(core_type="aiv", source=KERNELS / "filter_rows.cpp", include_dirs=INCLUDES)
+def filter_rows(
+    logits: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    top_ps: pl.Tensor,
+    filtered: pl.Out[pl.Tensor],
+    work: pl.Out[pl.Tensor],
+    rows: pl.Scalar[pl.INT32],
+): ...
+
+
+@pl.jit.inline(auto_scope=False)
+def filter_scores(
+    logits: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    top_ps: pl.Tensor,
+    rows: pl.constexpr,
+):
+    """Filter eight verification rows or one dependent Markov proposal."""
+    filtered = pl.create_tensor([rows, VOCAB], dtype=pl.FP32)
+    work = pl.create_tensor([rows, 8192], dtype=pl.FP32)
+    with pl.spmd(64, sync_start=True, name_hint="filter_scores"):
+        filter_rows(logits, temperatures, top_ks, top_ps, filtered, work, pl.cast(rows, pl.INT32))
+    return filtered
