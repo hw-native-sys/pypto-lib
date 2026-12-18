@@ -95,7 +95,8 @@ from .moe_tp import moe_tp
 def decode_encoder(
     attn_collapsed: pl.Tensor,
     attn_sq: pl.Tensor,
-    eng_rows: pl.Tensor[[32, ENGRAM_K], pl.BF16],
+    eng_rows: pl.Tensor[[32, ENGRAM_K], pl.FP8E4M3FN],
+    eng_codes: pl.Tensor[[32, ENGRAM_K // 32], pl.FP8E8M0],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT_LOCAL], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -259,6 +260,7 @@ def decode_encoder(
                 )
                 previous_engram_gate = engram(
                     eng_rows,
+                    eng_codes,
                     engram_slot,
                     engram_wkv[engram_slot],
                     layer_engram_scale,
@@ -270,7 +272,6 @@ def decode_encoder(
                     rank,
                     previous_engram_gate,
                     previous_mesh_done,
-                    mask_zero_rows=False,
                 )
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -1100,7 +1101,8 @@ def decode_decoder(
 
 @pl.jit.inline(auto_scope=False)
 def decode_fwd(
-    eng_rows: pl.Tensor[[32, ENGRAM_K], pl.BF16],
+    eng_rows: pl.Tensor[[32, ENGRAM_K], pl.FP8E4M3FN],
+    eng_codes: pl.Tensor[[32, ENGRAM_K // 32], pl.FP8E8M0],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT_LOCAL], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -1194,6 +1196,7 @@ def decode_fwd(
         attn_collapsed,
         attn_sq,
         eng_rows,
+        eng_codes,
         engram_wkv,
         engram_wkv_scale,
         engram_weight,

@@ -64,7 +64,11 @@ The fold and normalization stores follow a Vector-to-MTE3 event. At the four han
 
 For each target token on layers 2 through 39, two of the four Cube blocks load WO_A weights during attention. The other two load WO_B first. Each block can read the first two value tiles before the softmax probabilities arrive. The Vector lanes publish the five sets of softmax statistics before the last attention products finish. They fold the denominator with the sink during that wait and combine the numerators in their original order once the products arrive.
 
-The target and draft read the input embedding locally. At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They reset five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
+The target and draft read the input embedding locally. A single 16-lane lookup processes both Engram banks for the eight target positions. Each lane decodes its three 256-column shards, rounds to BF16, then computes the projection's MXFP8 values and 24 group scales. No scale group crosses a rank boundary. This removes the intermediate BF16 exchange and two quantization launches.
+
+The lane packs the 768 value bytes and 24 scale bytes into an 896-byte record. Each pair of bytes travels with the one-based step in the captured group and its complement. After checking the tags, the receiving lane copies the shards in rank order into the projection's two input tensors. The eight padding rows have zero payloads and E8M0 code 105, matching the original quantization floor.
+
+At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They check for missing Engram or vocabulary shards before resetting five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
 
 The router and shared projections publish their last FIX stores on tag 8. HC has a separate rendezvous on tag 9. The four HC Cubes contribute to tag 8 before starting their projection and the other Cubes contribute to tag 9 before theirs. Top-k can therefore start while the HC planes are still being written. The Vector lanes wait on MTE2 before reading the projection outputs.
 

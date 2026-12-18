@@ -321,7 +321,7 @@ def decode_fwd_rank(
     draft_ids.bind_dynamic(0, B_DYN)
     confidences.bind_dynamic(0, B_DYN)
     sample_row_indices = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
-    eng_rows = fetch_ngrams(
+    eng_rows, eng_codes = fetch_ngrams(
         state_tokens, state_meta, hash_params, e0, s0, e1, s1, lookup_window, lookup_signal, rank
     )
     decode_prepare(
@@ -351,6 +351,7 @@ def decode_fwd_rank(
     # Device metadata masks unused verification rows in this fixed-capacity graph.
     decode_fwd(
         eng_rows,
+        eng_codes,
         engram_wkv,
         engram_wkv_scale,
         engram_weight,

@@ -6,7 +6,8 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-#include "core.hpp"
+#define MX_UPWARD
+#include "ocp.hpp"
 
 namespace fast::engram {
 constexpr int H = 256, V = 129280;
@@ -55,13 +56,79 @@ __aicore__ inline void zeros(__ubuf__ bfloat16_t *y) {
     }
 }
 
+// The two banks use disjoint rows. Each 768-column shard has
+// 24 scale bytes. Pad to 896 bytes before attaching a tag per pair.
+constexpr int World = 8, Rows = 8, Width = H * 3, ScaleBytes = Width / 32;
+constexpr int Shard = 896, Wire = 2 * Shard, Vectors = Wire / 256;
+constexpr int Packed = 3072, Packet = 4096, Inbox = 6144;
+constexpr int Merged = Inbox + World * Wire, Valid = Merged + World * Shard, Empty = Valid + 256;
+constexpr int EmptyCodes = Empty + Width * World;
+static_assert(Decoded + Width * 2 <= Packed && Packed + 1024 <= Packet && Packet + Wire <= Inbox);
+static_assert(2 * Rows * World * Wire <= World * 32 * Width * 2 && Empty + Width * World <= 64 * 1024);
+
+__aicore__ inline void encode(uint32_t tag) {
+    __VEC_SCOPE__ {
+        const auto all = pset_b32(PAT_ALL);
+        vector_s32 row_ids, packed_rows;
+        vci(row_ids, 0, INC_ORDER);
+        vbr(packed_rows, 0);
+        vector_u32 z;
+        vbr(z, 0u);
+        vsts(z, (__ubuf__ uint32_t *)(Packed + Width), 0, NORM_B32, all);
+        for (uint16_t j = 0; j < Width / 64; ++j) {
+            vector_bf16 bf;
+            vector_f32 value;
+            vlds(bf, (__ubuf__ bfloat16_t *)Decoded, j * 64, UNPK_B16);
+            vcvt(value, bf, all, PART_EVEN);
+            QUANT_GROUPS(value, (row)Packed, j, j, false)
+        }
+        mem_bar(VST_VST);
+        vsts((vector_u16 &)packed_rows, (__ubuf__ uint16_t *)(Packed + Width), 0, PK_B32, pset_b32(PAT_VL16));
+        mem_bar(VST_VLD);
+        vector_u32 label, mask;
+        vbr(label, tag);
+        vbr(mask, 65535u);
+        for (uint16_t j = 0; j < Vectors; ++j) {
+            vector_u16 pair;
+            vector_u32 word;
+            vlds(pair, (__ubuf__ uint16_t *)Packed, j * 64, UNPK_B16);
+            vand(word, (vector_u32 &)pair, mask, all, MODE_ZEROING);
+            vor(word, word, label, all, MODE_ZEROING);
+            vsts(word, (__ubuf__ uint32_t *)Packet, j * 64, NORM_B32, all);
+        }
+        for (uint16_t j = 0; j < World * Width / 256; ++j)
+            vsts(z, (__ubuf__ uint32_t *)Empty, j * 64, NORM_B32, all);
+        // The original projection quantizes all sixteen physical rows.
+        // Its 1e-4 / 448 floor rounds up to E8M0 exponent 105 even on zero.
+        vbr(z, 0x69696969u);
+        vsts(z, (__ubuf__ uint32_t *)EmptyCodes, 0, NORM_B32, all);
+    }
+}
+__aicore__ inline void decode_shards(uint32_t tag) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        vector_u32 label, bits;
+        vbr(label, tag);
+        bits = label;
+        for (uint16_t j = 0; j < World * Vectors; ++j) {
+            vector_u32 word;
+            vlds(word, (__ubuf__ uint32_t *)Inbox, j * 64, NORM);
+            vand(bits, bits, word, all, MODE_ZEROING);
+            vsts((vector_u16 &)word, (__ubuf__ uint16_t *)Merged, j * 64, PK_B32, all);
+        }
+        vxor(bits, bits, label, all, MODE_ZEROING);
+        vshrs(bits, bits, (uint16_t)16, all, MODE_ZEROING);
+        vector_s32 wrong;
+        vcmax(wrong, (vector_s32 &)bits, all, MODE_ZEROING);
+        vsts((vector_u32 &)wrong, (__ubuf__ uint32_t *)Valid, 0, ONEPT_B32, pset_b32(PAT_VL1));
+    }
+}
 __aicore__ inline void work(args_t args) {
-    int job = get_block_idx(args);
-    int which = job / 16, q = job % 16, rank = (int)args[8];
+    const int job = get_block_idx(args);
+    const int which = job / Rows, q = job % Rows, rank = int(args[11]);
     auto header = arg<int32_t>(args, 1);
     auto ids = arg<int64_t>(args, 0);
     auto map = arg<int32_t>(args, 2);
-    auto out = (bytes)arg<bfloat16_t>(args, 7);
     dcci((__gm__ void *)header, cache_line_t::SINGLE_CACHE_LINE);
     dcci((__gm__ void *)ids, cache_line_t::SINGLE_CACHE_LINE);
     auto dst = (__ubuf__ bfloat16_t *)Decoded;
@@ -108,8 +175,42 @@ __aicore__ inline void work(args_t args) {
     } else {
         zeros(dst);
     }
+    const uint32_t phase = uint32_t(args[12]);
+    const uint32_t tag = (phase << 16) | ((phase ^ 255u) << 24);
+    pipe_barrier(PIPE_ALL);
+    encode(tag);
+    auto ctx = (__gm__ uint64_t *)args[13];
+    auto local = arg(args, 7) + job * World * Wire;
+    const uint64_t offset = (uint64_t)local - ctx[2 + rank] + rank * Wire;
     order<PIPE_V, PIPE_MTE3>();
-    to_gm(out + job * 3 * H * 2, Decoded, 1, 3 * H * 2, 3 * H * 2);
+    for (int i = 0; i < World; ++i) {
+        int peer = (rank + job + i) & 7;
+        to_gm((bytes)(ctx[2 + peer] + offset), Packet, 1, Wire, Wire);
+    }
+    int index = which * 16 + q;
+    auto payload = arg(args, 9) + index * World * Width;
+    auto codes = arg(args, 10) + index * World * ScaleBytes;
+    to_gm(payload + Rows * World * Width, Empty, 1, World * Width, World * Width);
+    to_gm(codes + Rows * World * ScaleBytes, EmptyCodes, 1, World * ScaleBytes, World * ScaleBytes);
+    const auto start = get_sys_cnt();
+    for (;;) {
+        to_ub(Inbox, local, World * Wire);
+        order<PIPE_MTE2, PIPE_V>(4);
+        decode_shards(tag);
+        order<PIPE_V, PIPE_S>(4);
+        if (!*((volatile __ubuf__ uint32_t *)Valid))
+            break;
+        if (get_sys_cnt() - start > 10000000u) {
+            st_dev(0x80000000u, arg<uint32_t>(args, 8), 0);
+            dsb(DSB_DDR);
+            pipe_barrier(PIPE_ALL);
+            return;
+        }
+        order<PIPE_S, PIPE_MTE2>(4);
+    }
+    order<PIPE_S, PIPE_MTE3>(4);
+    copy_ubuf_to_gm_align_v2(payload, (row)Merged, 0, World, Width, 0, Width, Shard);
+    copy_ubuf_to_gm_align_v2(codes, (row)(Merged + Width), 0, World, ScaleBytes, 0, ScaleBytes, Shard);
     pipe_barrier(PIPE_ALL);
 }
 #endif
