@@ -237,12 +237,19 @@ __aicore__ inline void local_max(tile values, tile out, int blocks) {
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
         auto one = pset_b32(PAT_VL1);
-        vector_f32 peak, z;
+        // Each block holds ten vectors. Keep two independent maxima
+        // until both halves of every pair have been visited.
+        vector_f32 peak, z, odd;
         vbr(peak, Negative);
-        for (uint16_t i = 0; i < blocks * 10; ++i) {
+        vbr(odd, Negative);
+        for (uint16_t i = 0; i < blocks * 10; i += 2) {
+            vector_f32 next;
             vlds(z, values, i * 64, NORM);
+            vlds(next, values, i * 64 + 64, NORM);
             vmax(peak, peak, z, p, MODE_ZEROING);
+            vmax(odd, odd, next, p, MODE_ZEROING);
         }
+        vmax(peak, peak, odd, p, MODE_ZEROING);
         vcmax(peak, peak, p, MODE_ZEROING);
         vsts(peak, out, 0, ONEPT_B32, one);
     }
@@ -320,7 +327,9 @@ __aicore__ inline void mass(tile data, tile part, int blocks, float pivot) {
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
         auto one = pset_b32(PAT_VL1);
-        vector_f32 total, unit, zero, cut, lo, hi;
+        vector_f32 total, unit, zero, cut, lo, hi, members;
+        if constexpr (Track && !Count)
+            vbr(members, 0.f);
         if constexpr (Track) {
             vbr(lo, 1.f);
             vbr(hi, Count ? Negative : 0.f);
@@ -342,6 +351,11 @@ __aicore__ inline void mass(tile data, tile part, int blocks, float pivot) {
                 else
                     vcmp_ge(take, v, cut, p);
                 if constexpr (Track) {
+                    if constexpr (!Count) {
+                        vector_f32 chosen;
+                        vsel(chosen, unit, zero, take);
+                        vadd(members, members, chosen, p, MODE_ZEROING);
+                    }
                     vector_f32 left, right;
                     vsel(left, v, lo, take);
                     vsel(right, hi, v, take);
@@ -363,6 +377,10 @@ __aicore__ inline void mass(tile data, tile part, int blocks, float pivot) {
             vcmax(hi, hi, p, MODE_ZEROING);
             vsts(lo, part, 1, ONEPT_B32, one);
             vsts(hi, part, 2, ONEPT_B32, one);
+            if constexpr (!Count) {
+                vcadd(members, members, p, MODE_ZEROING);
+                vsts(members, part, 3, ONEPT_B32, one);
+            }
         }
     }
 }
@@ -413,7 +431,12 @@ template <bool Count> __aicore__ inline uint32_t from_value(float v) {
     return magnitude;
 }
 template <bool Count>
-__aicore__ inline float window_cutoff(bytes space, int worker, int blocks, float limit) {
+__aicore__ inline float window_cutoff(bytes space, int worker, int blocks, float limit, int &whole,
+                                      float peak) {
+    // A passing nucleus probe supplies the inclusive count. The
+    // first higher, failing probe supplies the strict count once
+    // the bounds meet. Every count up to Vocab is exact in FP32.
+    int inclusive = -1, above = -1;
     const int team = worker / 8, lane = worker % 8;
     uint32_t lo = Count ? 0x00800000u : 0u, hi = Count ? 0x7fffffffu : 0x3f800000u;
     // The initial probes are a geometric grid, then split the remaining
@@ -423,8 +446,13 @@ __aicore__ inline float window_cutoff(bytes space, int worker, int blocks, float
         uint32_t q = i ? lo + 1 + uint32_t((uint64_t(hi - lo) * team) >> 3) : first;
         mass<Count, false, true>((tile)(Count ? X : Prob), (tile)Local, blocks, boundary<Count>(q));
         order<PIPE_V, PIPE_MTE3>();
-        auto tmp = space + Buffer + (i & 1) * 2048;
-        to_gm(tmp + (lane * 8 + team) * Pitch, Local, 1, 12, 12);
+        // Top-k can start immediately after the last nucleus probe.
+        // Use separate mailboxes so that no late reader can see it.
+        constexpr int RankBuffer = 20480, Bank = 64 * Pitch;
+        static_assert(Buffer + 2 * Bank <= RankBuffer && RankBuffer + 2 * Bank <= Scratch * 4);
+        auto tmp = space + (Count ? RankBuffer : Buffer) + (i & 1) * Bank;
+        constexpr int bytes = Count ? 12 : 16;
+        to_gm(tmp + (lane * 8 + team) * Pitch, Local, 1, bytes, bytes);
         join();
         to_ub(Answers, tmp, 64 * Pitch);
         order<PIPE_MTE2, PIPE_V>();
@@ -436,13 +464,32 @@ __aicore__ inline float window_cutoff(bytes space, int worker, int blocks, float
         // All eight teams have the same pivot results in UB. If the
         // next pivot fails, the answer is no higher than its predecessor
         // in the actual data. Only distinct observed values survive.
+        int last = -1;
         for (int j = 0; j < 8; ++j) {
             if (sum[8 * j] < limit) {
                 hi = from_value<Count>(upper[8 * j + 2]);
+                if constexpr (!Count)
+                    above = int(sum[8 * j + 3]);
                 break;
             }
-            lo = from_value<Count>(lower[8 * j + 1]);
+            last = j;
         }
+        if (last >= 0) {
+            lo = from_value<Count>(lower[8 * last + 1]);
+            inclusive = int(sum[8 * last + (Count ? 0 : 3)]);
+            // An exact k count keeps the entire boundary.
+            // A passing set is minimal when even the largest possible
+            // sum with one fewer probability falls below the threshold.
+            if ((Count && inclusive == int(limit)) ||
+                (!Count && (inclusive == 1 || (inclusive == 2 && peak < limit)))) {
+                whole = inclusive;
+                return boundary<Count>(lo);
+            }
+        }
+    }
+    if constexpr (!Count) {
+        if (hi == lo && above >= 0 && inclusive == above + 1)
+            whole = inclusive;
     }
     return boundary<Count>(lo);
 }
@@ -639,10 +686,23 @@ __aicore__ inline void finish_filter(tile data, int worker, float pivot, int kee
     apply((tile)X + offset, data + offset, worker % 8, part.count, pivot, keep - 8 * offset);
 }
 
-template <bool Count> __aicore__ inline int filter(bytes space, int worker, int blocks, float limit, int k = 0) {
+template <bool Count>
+__aicore__ inline int filter(bytes space, int worker, int blocks, float limit, int k = 0, float peak = 0.f) {
     const int lane = worker % 8;
-    const float pivot = window_cutoff<Count>(space, worker, blocks, limit);
+    int whole = 0;
+    const float pivot = window_cutoff<Count>(space, worker, blocks, limit, whole, peak);
     auto src = (tile)(Count ? X : Prob);
+    // A positive whole count keeps every entry at the pivot.
+    // Otherwise resolve ties with the original ordered walk below.
+    if (whole > 0 && (Count || pivot > 0.f)) {
+        order<PIPE_S, PIPE_V>();
+        if (!Count && k > 0 && k < whole)
+            apply((tile)X, src, lane, blocks, pivot, Vocab);
+        else
+            finish_filter(src, worker, pivot, Vocab);
+        order<PIPE_V, PIPE_S>();
+        return Count ? Vocab : whole;
+    }
     auto above = space + 12288;
     // Above-cutoff mass and boundary statistics are independent.
     // Both teams work on the same eight residue classes.
@@ -752,7 +812,7 @@ __aicore__ inline RowResult process(int worker, bytes src, bytes space, __gm__ f
             finish_filter((tile)Prob, worker, peak_prob, Vocab);
             retained = 1;
         } else {
-            retained = filter<false>(space, worker, blocks, p, k);
+            retained = filter<false>(space, worker, blocks, p, k, peak_prob);
         }
     }
     if (live && k > 0 && k < retained) {
