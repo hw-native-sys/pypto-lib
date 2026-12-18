@@ -52,7 +52,7 @@ from decode_c1a_full import decode_c1a_full
 from decode_c1a_reindex import decode_c1a_reindex
 from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_reuse_attention
-from lightning_indexer import alloc_sparse_reindex_plan, prepare_sparse_reindex_plan
+from decode_indexer import make_paged_sparse_workspace, prepare_dense_decode
 from decode_swa import decode_swa
 from qkv_proj_rope import NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, zero_qkv_proj_weights
 from gate import MEGA_GATE_MAX_SPLITS, mega_gate_eplb
@@ -97,7 +97,6 @@ MIX_HC = M.mix_hc
 INDEX_H = M.index_n_heads
 INDEX_DIM = M.index_head_dim
 INDEX_TOPK = M.index_topk
-CANDIDATE_BLOCK_SIZE = M.candidate_block_size
 CANDIDATE_TOPK_BLOCKS = M.candidate_topk_blocks
 TOPK = M.num_experts_per_tok
 N_EXPERTS = resolve_logical_experts(REQUESTED_LOGICAL_EXPERTS, EP_SIZE * N_LOCAL_EXPERTS, TOPK)
@@ -365,6 +364,7 @@ def decode_encoder(
     compressed_angles = qkv_rope_tables[1]
     c2a_compressed_lens = pl.create_tensor([tokens], dtype=pl.INT32)
     prepare_compressed_lens(position_ids, c2a_compressed_lens, 1)
+    c2a_schedule = prepare_dense_decode(c2a_compressed_lens, token_to_req_indices, attention_count, False)
     window_blocks_per_layer = pl.tensor.dim(window_cache_pool, 0) // N_LAYERS
     compressed_blocks_per_source = pl.tensor.dim(compressed_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
     index_blocks_per_source = pl.tensor.dim(index_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
@@ -398,6 +398,9 @@ def decode_encoder(
     # Only layer 1 creates a second Engram projection. Reuse one no-op
     # predecessor for the other layers instead of creating it in each scope.
     empty_engram = pl.system.task_dummy(deps=[])
+    # Table pitches for the native indexer kernels, evaluated outside the SPMD scopes.
+    c2a_table_stride = pl.tensor.dim(c2a_index_block_table, 1)
+    c2a_table_width = pl.tensor.dim(c2a_index_block_table, 1)
     for layer in pl.range(0, 20):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -505,7 +508,7 @@ def decode_encoder(
                             layer_window_cache,
                             full_compressed_cache,
                             token_to_req_indices, c2a_compressed_lens,
-                            full_index_cache, full_index_cache_scale,
+                            full_index_cache,
                             c2a_index_block_table, position_ids,
                             full_c2a_compressor_wkv, full_c2a_compressor_wgate,
                             query_start_loc, state_block_table,
@@ -515,6 +518,8 @@ def decode_encoder(
                             full_index_weights_proj,
                             topk_indices,
                             attention_output, attention_count,
+                            c2a_table_stride, c2a_table_width, c2a_schedule,
+                            index_scales=full_index_cache_scale,
                         )
                 else:
                     reuse_source_id = (layer - 2) // 6
@@ -669,24 +674,19 @@ def decode_decoder(
     previous = pl.slice(moe_output, [tokens, D], [0, 0])
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     ordinary_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    pool_blocks_raw = pl.tensor.dim(c1a_index_block_table, 1) * (BLOCK_SIZE // CANDIDATE_BLOCK_SIZE)
-    pool_block_capacity = pl.min(CANDIDATE_TOPK_BLOCKS, pl.max(32, (pool_blocks_raw + 31) // 32 * 32))
-    pool_block_ids = pl.create_tensor([tokens, pool_block_capacity], dtype=pl.INT32)
-    pool_block_counts = pl.create_tensor([tokens], dtype=pl.INT32)
-    (
-        reindex_pool_ids,
-        reindex_pool_counts,
-        reindex_phys_starts,
-        reindex_mapping,
-        reindex_kv_splits,
-        reindex_compact,
-    ) = alloc_sparse_reindex_plan(tokens, pool_block_capacity)
+    # Sparse prepare reads candidate IDs with a fixed 2048-block pitch.
+    pool_block_ids = pl.create_tensor([tokens, CANDIDATE_TOPK_BLOCKS], dtype=pl.INT32)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     has_local_work = attention_count > 0 or local_moe_tokens > 0
     active_mhc_rows = pl.min(pl.max(attention_count, local_moe_tokens), tokens)
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING and not use_eplb:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
+    c1a_table_stride = pl.tensor.dim(c1a_index_block_table, 1)
+    c1a_table_width = pl.tensor.dim(c1a_index_block_table, 1)
+    mapping, physical, kv_splits, compact, stats, range_costs, compact_lens = make_paged_sparse_workspace(
+        tokens, c1a_table_stride, C1A_STORAGE_ROWS,
+    )
     for layer in pl.range(20, 40):
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -756,16 +756,19 @@ def decode_decoder(
                             layer_window_cache,
                             layer_compressed_cache,
                             token_to_req_indices, c1a_compressed_lens,
-                            full_index_cache, full_index_cache_scale,
+                            full_index_cache,
                             c1a_index_block_table,
                             c1a_compressor_wkv, full_compressor_norm,
                             c1a_compressed_slots,
                             full_index_wk, full_index_norm,
                             full_index_weights_proj,
-                            topk_indices, pool_block_ids, pool_block_counts,
+                            topk_indices, pool_block_ids,
                             attention_output, attention_count,
+                            c1a_table_stride, c1a_table_width,
+                            index_scales=full_index_cache_scale,
                         )
                 elif (layer - 20) % 4 == 0:
+                    # Build compact KV at layer 24 and reuse it at 28, 32 and 36.
                     reindex_index_source_id = (layer - 24) // 4 + 4
                     reindex_index_cache_units = pl.slice(index_cache_pool, [2 * index_blocks_per_source, COMPRESSED_POOL_UNIT_ROWS, 1, INDEX_DIM // 2], [layer_source_id * index_blocks_per_source, 0, 0, 0])
                     reindex_index_cache = pl.reshape(reindex_index_cache_units, [index_blocks_per_source, C1A_STORAGE_ROWS, 1, INDEX_DIM // 2])
@@ -778,13 +781,6 @@ def decode_decoder(
                         if attention_count > 4 and attention_count <= 64:
                             index_ready = hc_ready
                         with pl.graph("c1a_reindex_first_attention", deps=[index_ready]):
-                            plan_ready = pl.system.task_invalid()
-                            prepare_sparse_reindex_plan(
-                                pool_block_ids, pool_block_counts, c1a_compressed_lens, token_to_req_indices,
-                                c1a_index_block_table, reindex_index_cache,
-                                reindex_pool_ids, reindex_pool_counts,
-                                reindex_phys_starts, reindex_mapping, reindex_kv_splits, attention_count, plan_ready,
-                            )
                             decode_c1a_reindex(
                                 attn_norm, payload, scales,
                                 layer_indexed_wqkv,
@@ -797,14 +793,15 @@ def decode_decoder(
                                 layer_window_cache,
                                 layer_compressed_cache,
                                 token_to_req_indices, c1a_compressed_lens,
-                                reindex_index_cache, reindex_index_cache_scale,
+                                reindex_index_cache,
                                 c1a_index_block_table,
-                                reindex_pool_ids, reindex_pool_counts,
+                                pool_block_ids,
                                 reindex_index_weights_proj,
+                                mapping, physical, kv_splits, compact, stats, range_costs, compact_lens, True,
                                 topk_indices,
-                                attention_output,
-                                reindex_phys_starts, reindex_mapping, reindex_kv_splits, reindex_compact,
-                                attention_count, True,
+                                attention_output, attention_count,
+                                c1a_table_stride, c1a_table_width,
+                                index_scales=reindex_index_cache_scale,
                             )
                     else:
                         with pl.graph("c1a_reindex_reuse_attention"):
@@ -820,14 +817,15 @@ def decode_decoder(
                                 layer_window_cache,
                                 layer_compressed_cache,
                                 token_to_req_indices, c1a_compressed_lens,
-                                reindex_index_cache, reindex_index_cache_scale,
+                                reindex_index_cache,
                                 c1a_index_block_table,
-                                reindex_pool_ids, reindex_pool_counts,
+                                pool_block_ids,
                                 reindex_index_weights_proj,
+                                mapping, physical, kv_splits, compact, stats, range_costs, compact_lens, False,
                                 topk_indices,
-                                attention_output,
-                                reindex_phys_starts, reindex_mapping, reindex_kv_splits, reindex_compact,
-                                attention_count, False,
+                                attention_output, attention_count,
+                                c1a_table_stride, c1a_table_width,
+                                index_scales=reindex_index_cache_scale,
                             )
             ffn_routed_base = weight_layer * N_LOCAL_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])

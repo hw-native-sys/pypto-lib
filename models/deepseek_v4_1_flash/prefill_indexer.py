@@ -164,7 +164,7 @@ def publish_c1a_index_key(
     workers = pl.max(1, pl.min(num_tokens, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_k_publish") as published:
         publish_index_rows(
-            projected, norm, cosine, sine, slots, positions, index_scales, flat, num_tokens, rows,
+            projected, norm, cosine, sine, slots, positions, index_scales, flat, num_tokens, rows, 0,
         )
     return published
 
@@ -188,7 +188,7 @@ def publish_c2a_index_key(
     workers = pl.max(1, pl.min(num_tokens, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_k_publish", deps=[ready]) as published:
         publish_index_rows(
-            projected, norm, cosine, sine, slots, positions, index_scales, flat, num_tokens, rows,
+            projected, norm, cosine, sine, slots, positions, index_scales, flat, num_tokens, rows, 0,
         )
     return published
 
@@ -434,30 +434,6 @@ def score_prefill_sparse_native(
             output, pool_ids, ks, output, 1, CANDIDATE_BLOCK_SIZE, num_tokens,
         )
     return restored
-
-
-def golden_select_candidate_block_pool(scores, lengths):
-    """Rank causal blocks with the same BF16 selector as Decode, keeping the newest block."""
-    tokens, width = scores.shape
-    pool = torch.full((tokens, CANDIDATE_TOPK_BLOCKS), -1, dtype=torch.int32)
-    if not width:
-        return pool
-    columns = torch.arange(width)
-    # Bound temporary storage for long prefill requests.
-    for begin in range(0, tokens, 16):
-        rows = slice(begin, begin + 16)
-        visible = lengths[rows].long().clamp(0, width)
-        masked = scores[rows].masked_fill(columns >= visible[:, None], -torch.inf)
-        padded = torch.nn.functional.pad(masked, (0, -width % CANDIDATE_BLOCK_SIZE), value=-torch.inf)
-        maxima = padded.unflatten(-1, (-1, CANDIDATE_BLOCK_SIZE)).amax(dim=-1).bfloat16()
-        maxima.clamp_max_(torch.finfo(torch.bfloat16).max)
-        counts = (visible + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
-        live = torch.where(counts > 0)[0]
-        last = counts[live] - 1
-        newest = maxima[live, last]
-        maxima[live, last] = torch.where(newest.isnan(), newest, torch.inf)
-        pool[rows] = golden_select(maxima, counts, CANDIDATE_TOPK_BLOCKS, sorted_index=True)
-    return pool
 
 
 def golden_prefill_indexer(

@@ -32,7 +32,7 @@ from o_proj import o_proj, retire_prefill_signals
 from prefill_cp_allgather import prefill_cp_input_allgather
 from prefill_indexer import (
     compare_compressed_topk, compare_prefill_output, dense_prefill_tile, golden_prefill_indexer, gather_prefill_kv,
-    golden_select_candidate_block_pool, prefill_index_query, publish_c1a_index_key, score_prefill_dense_pool_native,
+    prefill_index_query, publish_c1a_index_key, score_prefill_dense_pool_native,
 )
 from qkv_proj_rope import (
     NATIVE_CORES,
@@ -1028,7 +1028,7 @@ def l3_prefill_c1a_full_cp(
 def golden_c1a_prefill(tensors, *, mode="full"):
     """Evaluate complete requests and scatter reference outputs to CP ranks."""
     from compressor import golden_c1a_compressor
-    from lightning_indexer import golden_index_key
+    from lightning_indexer import golden_index_key, golden_select_candidate_block_pool
     from o_proj import golden_o_proj
     from quant import quantize_mxfp8_upward_reference
     from qkv_proj_rope import golden_window_workspace, golden_qkv_proj_rope, golden_rope_interleave
