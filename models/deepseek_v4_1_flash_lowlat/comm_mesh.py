@@ -102,26 +102,141 @@ def _mesh_sum(partial: pl.Tensor, window: pld.DistributedTensor, rank: pl.Scalar
 
 
 @pl.jit.inline(auto_scope=False)
+def _mesh_publish_separate(
+    partial_bf16: pl.Tensor, mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], signal_slot: pl.Scalar[pl.INT32],
+    lane: pl.Scalar[pl.INDEX], rows: pl.constexpr,
+):
+    # Complete all outbound puts and notifies before any worker waits when AIVs are oversubscribed.
+    pub_workers = pl.min(TP_SIZE - 1, pl.system.available_aiv_count())
+    with pl.spmd(pub_workers, name_hint="mesh_publish") as published:
+        for send in pl.range(pl.tile.get_block_idx(), TP_SIZE - 1, pl.tile.get_block_num()):
+            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows, send)
+    return published
+
+
+@pl.jit.inline(auto_scope=False)
+def _all_reduce_mesh_worker(
+    partial_bf16: pl.Tensor, out_bf16: pl.Tensor, mesh_window: pld.DistributedTensor,
+    mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
+    signal_slot: pl.Scalar[pl.INT32], lane: pl.Scalar[pl.INDEX],
+    epoch: pl.Scalar[pl.INT32], rows: pl.constexpr,
+    worker: pl.Scalar[pl.INDEX], do_publish: pl.constexpr,
+):
+    d0 = worker * MESH_REDUCE_TILE
+    if TP_SIZE > 1:
+        if do_publish:
+            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows, worker)
+        local = pl.load(partial_bf16, [0, d0], [rows, MESH_REDUCE_TILE], target_memory=pl.Mem.Vec)
+        _mesh_wait(mesh_signal, signal_slot, epoch)
+        value = _mesh_sum_from_local(local, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
+    else:
+        value = _mesh_sum(partial_bf16, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
+    pl.store(value, [0, d0], out_bf16)
+    if rows < T_PAD:
+        zero = pl.tile.full([T_PAD - rows, MESH_REDUCE_TILE], dtype=pl.BF16, value=0.0)
+        pl.store(zero, [rows, d0], out_bf16)
+
+
+@pl.jit.inline(auto_scope=False)
 def all_reduce_mesh(partial_bf16: pl.Tensor, out_bf16: pl.Tensor, mesh_window: pld.DistributedTensor,
                     mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
                     epoch: pl.Scalar[pl.INT32], rows: pl.constexpr):
     signal_slot = (epoch - 1) % 2
     lane = pl.cast(signal_slot, pl.INDEX) * (TP_SIZE * T_PAD)
-    with pl.spmd(D // MESH_REDUCE_TILE, name_hint="mesh_reduce", allow_early_resolve=True) as completed:
-        worker = pl.tile.get_block_idx()
-        d0 = worker * MESH_REDUCE_TILE
-        if TP_SIZE > 1:
-            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows, worker)
-            local = pl.load(partial_bf16, [0, d0], [rows, MESH_REDUCE_TILE], target_memory=pl.Mem.Vec)
-            _mesh_wait(mesh_signal, signal_slot, epoch)
-            value = _mesh_sum_from_local(local, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
+    total_workers = D // MESH_REDUCE_TILE
+    completed = pl.system.task_invalid()
+    if TP_SIZE > 1:
+        if pl.system.available_aiv_count() < total_workers:
+            published = _mesh_publish_separate(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows)
+            with pl.spmd(total_workers, name_hint="mesh_reduce", deps=[published], allow_early_resolve=True) as completed:
+                _all_reduce_mesh_worker(
+                    partial_bf16, out_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, epoch, rows,
+                    pl.tile.get_block_idx(), False,
+                )
         else:
-            value = _mesh_sum(partial_bf16, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
-        pl.store(value, [0, d0], out_bf16)
-        if rows < T_PAD:
-            zero = pl.tile.full([T_PAD - rows, MESH_REDUCE_TILE], dtype=pl.BF16, value=0.0)
-            pl.store(zero, [rows, d0], out_bf16)
+            with pl.spmd(total_workers, name_hint="mesh_reduce", allow_early_resolve=True) as completed:
+                _all_reduce_mesh_worker(
+                    partial_bf16, out_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, epoch, rows,
+                    pl.tile.get_block_idx(), True,
+                )
+    else:
+        with pl.spmd(total_workers, name_hint="mesh_reduce", allow_early_resolve=True) as completed:
+            _all_reduce_mesh_worker(
+                partial_bf16, out_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, epoch, rows,
+                pl.tile.get_block_idx(), False,
+            )
     return completed
+
+
+@pl.jit.inline(auto_scope=False)
+def _all_reduce_mesh_hc_post_worker(
+    partial_bf16: pl.Tensor, residual_rows: pl.Tensor, post_mix: pl.Tensor, comb: pl.Tensor, output_rows: pl.Tensor,
+    mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
+    signal_slot: pl.Scalar[pl.INT32], lane: pl.Scalar[pl.INDEX], epoch: pl.Scalar[pl.INT32],
+    rows: pl.constexpr, pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor,
+    active_only: pl.constexpr, collapse: pl.constexpr,
+    draft_hidden: pl.Tensor, draft_column: pl.Scalar[pl.INDEX],
+    draft_rows: pl.Scalar[pl.INDEX], emit_draft: pl.constexpr,
+    worker: pl.Scalar[pl.INDEX], do_publish: pl.constexpr,
+):
+    row_groups = pl.min(MESH_ROW_GROUPS, rows)
+    group_rows = (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS
+    strips = D // HC_COL_TILE
+    preload_hc = TP_SIZE > 1 and rows == 6 and active_only and collapse
+    if TP_SIZE > 1:
+        if do_publish:
+            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows, worker)
+        if not preload_hc:
+            _mesh_wait(mesh_signal, signal_slot, epoch)
+    group = worker // strips
+    d0 = worker % strips * HC_COL_TILE
+    start = group * group_rows
+    count = group_rows
+    if rows % MESH_ROW_GROUPS != 0:
+        count = pl.max(0, pl.min(group_rows, rows - start))
+    if preload_hc:
+        # Preload local partial, residual, and HC coefficients to overlap with peer transfer latency.
+        local_partial = pl.load(partial_bf16, [start, d0], [2, HC_COL_TILE], target_memory=pl.Mem.Vec)
+        residual_panel = pl.load(
+            residual_rows, [start * HC_MULT, d0], [2 * HC_MULT, HC_COL_TILE], target_memory=pl.Mem.Vec,
+        )
+        post_panel = pl.load(post_mix, [start, 0], [2, 8], valid_shape=[2, HC_MULT], target_memory=pl.Mem.Vec)
+        mix_panel = pl.load(comb, [start, 0], [2, HC_MULT * HC_MULT], target_memory=pl.Mem.Vec)
+        pre_panel = pl.load(pre_mix, [start, 0], [2, 8], valid_shape=[2, HC_MULT], target_memory=pl.Mem.Vec)
+        residual_flat = pl.reshape(residual_panel, [2 * HC_MULT * HC_COL_TILE])
+        post_flat = pl.reshape(pl.set_validshape(post_panel, 2, 8), [16])
+        pre_flat = pl.reshape(pl.set_validshape(pre_panel, 2, 8), [16])
+        mix_flat = pl.reshape(mix_panel, [2 * HC_MULT * HC_MULT])
+        _mesh_wait(mesh_signal, signal_slot, epoch)
+        preloaded_reduced = _mesh_sum_from_local(local_partial, mesh_window, rank, lane, start, d0, 2, HC_COL_TILE, count)
+        reduced_flat = pl.reshape(pl.set_validshape(preloaded_reduced, 2, HC_COL_TILE), [2 * HC_COL_TILE])
+        for local in pl.range(count):
+            hc_post_preloaded_collapse(
+                reduced_flat, residual_flat, post_flat, mix_flat, pre_flat,
+                local, local, collapsed, sq_partials, collapse, output_rows,
+                start + local, d0, 2, 2, HC_COL_TILE, draft_hidden, draft_column, draft_rows, emit_draft,
+            )
+    else:
+        if count > 0:
+            reduced = _mesh_sum(partial_bf16, mesh_window, rank, lane, start, d0,
+                                (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS, HC_COL_TILE, count)
+            # Register offsets use the physical stride. Only valid rows are consumed.
+            reduced = pl.set_validshape(reduced, group_rows, HC_COL_TILE)
+            for local in pl.range(count):
+                hc_post_tile_collapse(
+                    reduced, local, residual_rows, post_mix, comb, pre_mix, collapsed, sq_partials, collapse,
+                    output_rows, start + local, d0, (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS, HC_COL_TILE,
+                    draft_hidden, draft_column, draft_rows, emit_draft,
+                )
+    if not active_only:
+        zero = pl.tile.full([1, HC_COL_TILE], dtype=pl.BF16, value=0.0)
+        for t in pl.range(rows + group, T_PAD, row_groups):
+            hc_post_tile_collapse(
+                zero, 0, residual_rows, post_mix, comb, pre_mix, collapsed, sq_partials, False,
+                output_rows, t, d0, 1, HC_COL_TILE,
+                draft_hidden, 0, 0, False,
+            )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -139,63 +254,36 @@ def all_reduce_mesh_hc_post_collapse(
     comb = pl.reshape(residual_mix, [T_PAD, HC_MULT * HC_MULT])
     output_rows = pl.reshape(output, [T_PAD * HC_MULT, D])
     row_groups = pl.min(MESH_ROW_GROUPS, rows)
-    group_rows = (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS
     strips = D // HC_COL_TILE
-    preload_hc = TP_SIZE > 1 and rows == 6 and active_only and collapse
-    with pl.spmd(strips * row_groups, name_hint="mesh_reduce_hc_post", allow_early_resolve=True) as completed:
-        worker = pl.tile.get_block_idx()
-        if TP_SIZE > 1:
-            _mesh_publish_worker(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows, worker)
-            if not preload_hc:
-                _mesh_wait(mesh_signal, signal_slot, epoch)
-        group = worker // strips
-        d0 = worker % strips * HC_COL_TILE
-        start = group * group_rows
-        count = group_rows
-        if rows % MESH_ROW_GROUPS != 0:
-            count = pl.max(0, pl.min(group_rows, rows - start))
-        if preload_hc:
-            # Preload local partial, residual, and HC coefficients to overlap with peer transfer latency.
-            local_partial = pl.load(partial_bf16, [start, d0], [2, HC_COL_TILE], target_memory=pl.Mem.Vec)
-            residual_panel = pl.load(
-                residual_rows, [start * HC_MULT, d0], [2 * HC_MULT, HC_COL_TILE], target_memory=pl.Mem.Vec,
-            )
-            post_panel = pl.load(post_mix, [start, 0], [2, 8], valid_shape=[2, HC_MULT], target_memory=pl.Mem.Vec)
-            mix_panel = pl.load(comb, [start, 0], [2, HC_MULT * HC_MULT], target_memory=pl.Mem.Vec)
-            pre_panel = pl.load(pre_mix, [start, 0], [2, 8], valid_shape=[2, HC_MULT], target_memory=pl.Mem.Vec)
-            residual_flat = pl.reshape(residual_panel, [2 * HC_MULT * HC_COL_TILE])
-            post_flat = pl.reshape(pl.set_validshape(post_panel, 2, 8), [16])
-            pre_flat = pl.reshape(pl.set_validshape(pre_panel, 2, 8), [16])
-            mix_flat = pl.reshape(mix_panel, [2 * HC_MULT * HC_MULT])
-            _mesh_wait(mesh_signal, signal_slot, epoch)
-            preloaded_reduced = _mesh_sum_from_local(local_partial, mesh_window, rank, lane, start, d0, 2, HC_COL_TILE, count)
-            reduced_flat = pl.reshape(pl.set_validshape(preloaded_reduced, 2, HC_COL_TILE), [2 * HC_COL_TILE])
-            for local in pl.range(count):
-                hc_post_preloaded_collapse(
-                    reduced_flat, residual_flat, post_flat, mix_flat, pre_flat,
-                    local, local, collapsed, sq_partials, collapse, output_rows,
-                    start + local, d0, 2, 2, HC_COL_TILE, draft_hidden, draft_column, draft_rows, emit_draft,
+    total_workers = strips * row_groups
+    completed = pl.system.task_invalid()
+    if TP_SIZE > 1:
+        if pl.system.available_aiv_count() < total_workers:
+            published = _mesh_publish_separate(partial_bf16, mesh_window, mesh_signal, rank, signal_slot, lane, rows)
+            with pl.spmd(total_workers, name_hint="mesh_reduce_hc_post",
+                         deps=[published], allow_early_resolve=True) as completed:
+                _all_reduce_mesh_hc_post_worker(
+                    partial_bf16, residual_rows, post_mix, comb, output_rows, mesh_window, mesh_signal, rank,
+                    signal_slot, lane, epoch, rows, pre_mix, collapsed, sq_partials,
+                    active_only, collapse, draft_hidden, draft_column, draft_rows, emit_draft,
+                    pl.tile.get_block_idx(), False,
                 )
         else:
-            if count > 0:
-                reduced = _mesh_sum(partial_bf16, mesh_window, rank, lane, start, d0,
-                                    (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS, HC_COL_TILE, count)
-                # Register offsets use the physical stride. Only valid rows are consumed.
-                reduced = pl.set_validshape(reduced, group_rows, HC_COL_TILE)
-                for local in pl.range(count):
-                    hc_post_tile_collapse(
-                        reduced, local, residual_rows, post_mix, comb, pre_mix, collapsed, sq_partials, collapse,
-                        output_rows, start + local, d0, (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS, HC_COL_TILE,
-                        draft_hidden, draft_column, draft_rows, emit_draft,
-                    )
-        if not active_only:
-            zero = pl.tile.full([1, HC_COL_TILE], dtype=pl.BF16, value=0.0)
-            for t in pl.range(rows + group, T_PAD, row_groups):
-                hc_post_tile_collapse(
-                    zero, 0, residual_rows, post_mix, comb, pre_mix, collapsed, sq_partials, False,
-                    output_rows, t, d0, 1, HC_COL_TILE,
-                    draft_hidden, 0, 0, False,
+            with pl.spmd(total_workers, name_hint="mesh_reduce_hc_post", allow_early_resolve=True) as completed:
+                _all_reduce_mesh_hc_post_worker(
+                    partial_bf16, residual_rows, post_mix, comb, output_rows, mesh_window, mesh_signal, rank,
+                    signal_slot, lane, epoch, rows, pre_mix, collapsed, sq_partials,
+                    active_only, collapse, draft_hidden, draft_column, draft_rows, emit_draft,
+                    pl.tile.get_block_idx(), True,
                 )
+    else:
+        with pl.spmd(total_workers, name_hint="mesh_reduce_hc_post", allow_early_resolve=True) as completed:
+            _all_reduce_mesh_hc_post_worker(
+                partial_bf16, residual_rows, post_mix, comb, output_rows, mesh_window, mesh_signal, rank,
+                signal_slot, lane, epoch, rows, pre_mix, collapsed, sq_partials,
+                active_only, collapse, draft_hidden, draft_column, draft_rows, emit_draft,
+                pl.tile.get_block_idx(), False,
+            )
     return completed
 
 
@@ -368,21 +456,22 @@ def _mesh_pull_hc_post_worker(
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], rows: pl.constexpr,
     pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor, active_only: pl.constexpr, collapse: pl.constexpr,
     draft_hidden: pl.Tensor, draft_column: pl.Scalar[pl.INDEX], draft_rows: pl.Scalar[pl.INDEX], emit_draft: pl.constexpr,
-    worker: pl.Scalar[pl.INDEX], notify_and_reduce: pl.constexpr,
+    worker: pl.Scalar[pl.INDEX], notify_and_reduce: pl.constexpr, emit_notify: pl.constexpr = True,
 ):
     signal_slot = (epoch - 1) % 2
     lane = pl.cast(signal_slot, pl.INDEX) * (TP_SIZE * T_PAD)
     row_groups = pl.min(MESH_ROW_GROUPS, rows)
     group_rows = (rows + MESH_ROW_GROUPS - 1) // MESH_ROW_GROUPS
     strips = D // HC_COL_TILE
-    if worker < 4:
-        if TP_SIZE > 1:
-            _mesh_notify_pull_4(mesh_signal, rank, signal_slot, worker)
+    if emit_notify:
+        if worker < 4:
+            if TP_SIZE > 1:
+                _mesh_notify_pull_4(mesh_signal, rank, signal_slot, worker)
     # In a pure TP8 launch the first four strips notify before their own waits.
     # Mixed callers keep their dedicated notifier lanes.
-    if notify_and_reduce or worker >= 4:
+    if not emit_notify or notify_and_reduce or worker >= 4:
         r = worker
-        if not notify_and_reduce:
+        if emit_notify and not notify_and_reduce:
             r = worker - 4
         group = r // strips
         strip = r % strips
@@ -470,14 +559,38 @@ def mesh_pull_hc_post_collapse(
     output_rows = pl.reshape(output, [T_PAD * HC_MULT, D])
     row_groups = pl.min(MESH_ROW_GROUPS, rows)
     strips = D // HC_COL_TILE
-    with pl.spmd(PULL_NOTIFIER_BLOCKS + strips * row_groups, name_hint="mesh_pull_hc_post",
-                 allow_early_resolve=True, deps=[wire_ready]) as completed:
-        worker = pl.tile.get_block_idx()
-        _mesh_pull_hc_post_worker(
-            residual_rows, post_mix, comb, output_rows, mesh_window, mesh_signal, rank, epoch, rows,
-            pre_mix, collapsed, sq_partials, active_only, collapse, draft_hidden, draft_column, draft_rows, emit_draft,
-            worker, PULL_NOTIFY_AND_REDUCE,
-        )
+    signal_slot = (epoch - 1) % 2
+    total_workers = PULL_NOTIFIER_BLOCKS + strips * row_groups
+    completed = pl.system.task_invalid()
+    if TP_SIZE > 1:
+        if pl.system.available_aiv_count() < total_workers:
+            notify_workers = pl.min(4, pl.system.available_aiv_count())
+            with pl.spmd(notify_workers, name_hint="mesh_pull_notify", deps=[wire_ready]) as notified:
+                for notify_idx in pl.range(pl.tile.get_block_idx(), 4, pl.tile.get_block_num()):
+                    _mesh_notify_pull_4(mesh_signal, rank, signal_slot, notify_idx)
+            with pl.spmd(strips * row_groups, name_hint="mesh_pull_hc_post",
+                         allow_early_resolve=True, deps=[notified]) as completed:
+                _mesh_pull_hc_post_worker(
+                    residual_rows, post_mix, comb, output_rows, mesh_window, mesh_signal, rank, epoch, rows,
+                    pre_mix, collapsed, sq_partials, active_only, collapse, draft_hidden, draft_column, draft_rows,
+                    emit_draft, pl.tile.get_block_idx(), True, False,
+                )
+        else:
+            with pl.spmd(total_workers, name_hint="mesh_pull_hc_post",
+                         allow_early_resolve=True, deps=[wire_ready]) as completed:
+                _mesh_pull_hc_post_worker(
+                    residual_rows, post_mix, comb, output_rows, mesh_window, mesh_signal, rank, epoch, rows,
+                    pre_mix, collapsed, sq_partials, active_only, collapse, draft_hidden, draft_column, draft_rows,
+                    emit_draft, pl.tile.get_block_idx(), PULL_NOTIFY_AND_REDUCE, True,
+                )
+    else:
+        with pl.spmd(strips * row_groups, name_hint="mesh_pull_hc_post",
+                     allow_early_resolve=True, deps=[wire_ready]) as completed:
+            _mesh_pull_hc_post_worker(
+                residual_rows, post_mix, comb, output_rows, mesh_window, mesh_signal, rank, epoch, rows,
+                pre_mix, collapsed, sq_partials, active_only, collapse, draft_hidden, draft_column, draft_rows,
+                emit_draft, pl.tile.get_block_idx(), True, False,
+            )
     return completed
 
 
