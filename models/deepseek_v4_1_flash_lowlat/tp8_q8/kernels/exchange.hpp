@@ -6,8 +6,8 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-// Standalone projections use a row and its separate epoch. A layer chain
-// can also send 4-by-160 tiles with an epoch in each word.
+// Layer chains send 4-by-160 tiles with an epoch in each word.
+// A standalone mesh_post uses a row with a separate epoch.
 
 #include "core.hpp"
 namespace fast::mesh {
@@ -39,42 +39,24 @@ __aicore__ inline void save_observations(remote out, int worker) {
 }
 #endif
 
-// One block distributes one complete row to one destination. The row is
-// committed by an aligned, single-writer epoch in the unused padded half.
-// Consumers can begin as soon as this token has been received from all ranks.
-__aicore__ inline bytes send_payload(bytes partial, bytes bank, int token, int epoch, int me, int peer,
-                                     __gm__ uint64_t *context
-#ifdef BOUND_LAYER_VIEWS
-                                     ,
-                                     args_t views
-#endif
-) {
-#ifdef BOUND_LAYER_VIEWS
-    auto dst = (bytes)views[15 + peer] + token * size_row;
-#else
+#ifndef MESH_LIBRARY
+// One block distributes a complete row to a destination. Publish the
+// epoch in the unused padded half only after the row is visible.
+__aicore__ inline void send_row(args_t a, bytes bank, int token, int peer, int epoch) {
+    auto context = (__gm__ uint64_t *)a[14];
+    int me = (int)a[9];
     uint64_t offset = (uint64_t)bank - context[2 + me];
     auto dst = (bytes)(context[2 + peer] + offset) + me * rank_stride + token * size_row;
-#endif
-    to_ub(tx, partial + token * size_row, size_row);
+    to_ub(tx, arg(a, 0) + token * size_row, size_row);
     order<PIPE_MTE2, PIPE_MTE3>();
     to_gm(dst, tx, 1, size_row, size_row);
-    return dst;
-}
-__aicore__ inline void publish(bytes dst, int epoch, int me, int token) {
-#ifdef BOUND_LAYER_VIEWS
-    auto notice = dst + 8 * size_row;
-#endif
     order<PIPE_MTE3, PIPE_S>();
     dsb(DSB_DDR);
-#ifdef BOUND_LAYER_VIEWS
-    st_dev((uint32_t)epoch, (remote)notice, 0);
-#else
     st_dev((uint32_t)epoch, (remote)(dst + 8 * size_row), 0);
-#endif
     dsb(DSB_DDR);
 }
 
-__aicore__ inline bool arrived(bytes bank, int token, int nranks, uint32_t epoch, int mine = -1) {
+__aicore__ inline bool arrived(bytes bank, int token, int nranks, uint32_t epoch) {
     auto start = get_sys_cnt();
     constexpr int Flag = stats + 256;
     for (;;) {
@@ -96,27 +78,8 @@ __aicore__ inline bool arrived(bytes bank, int token, int nranks, uint32_t epoch
     order<PIPE_S, PIPE_MTE2>(3);
     return true;
 }
-// Begin each independent MTE2 read as soon as its rank publishes. The
-// local contribution can be loaded directly from the projection result.
-__aicore__ inline bool fetch_ready(bytes partial, bytes bank, int token, int nranks, int rank, uint32_t epoch,
-                                   int first, int width) {
-    auto start = get_sys_cnt();
-    for (int peer = 0; peer < nranks; ++peer) {
-        auto src = bank + peer * rank_stride + token * size_row;
-        if (peer == rank)
-            src = partial + token * size_row;
-        else {
-            auto word = (remote)(src + 8 * size_row);
-            while (ld_dev(word, 0) != epoch) {
-                if (get_sys_cnt() - start > 10000000u)
-                    return false;
-            }
-        }
-        to_ub(received + peer * P * 2, src + first * 2, width * 2);
-    }
-    return true;
-}
-template <int World = 0>
+#endif
+
 __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev, __ubuf__ float *co,
                               __ubuf__ float *out, __ubuf__ bfloat16_t *reduced, __ubuf__ float *sums,
                               uint16_t nranks, uint16_t tiles) {
@@ -140,16 +103,17 @@ __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev,
                 vector_f32 total, combine, a, b, c, d;
                 vbr(total, 0.f);
                 vbr(combine, 0.f);
-#ifdef OWNER_EPILOGUE
-                if constexpr (World == 1) {
+#ifdef MESH_LIBRARY
+                {
                     // Low 16 bits are already BF16. The very same
                     // copy passed the epoch check for every live word.
                     vector_u32 ready;
                     vlds(ready, (__ubuf__ uint32_t *)values, base, NORM);
                     vcvt(total, (vector_bf16 &)ready, all, PART_EVEN);
-                } else {
-#endif
-                    for (uint16_t rank = 0; rank < (World ? World : nranks); ++rank) {
+                }
+#else
+                {
+                    for (uint16_t rank = 0; rank < nranks; ++rank) {
                         vector_bf16 part;
                         vector_f32 fp;
                         vlds(part, values, rank * P + base, UNPK_B16);
@@ -159,14 +123,13 @@ __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev,
                     vector_bf16 r;
                     vcvt(r, total, all, ROUND_R, RS_DISABLE, PART_EVEN);
                     vcvt(total, r, all, PART_EVEN);
-#ifdef OWNER_EPILOGUE
                 }
 #endif
                 vlds(a, prev, base, NORM);
                 vlds(b, prev, base + P, NORM);
                 vlds(c, prev, base + P * 2, NORM);
                 vlds(d, prev, base + P * 3, NORM);
-#ifdef STACK_HC_FOUR
+#ifdef MESH_LIBRARY
                 // Four independent outputs from the same residual.
                 // Interleave the MACs, preserving each dependency chain
                 // as well as the final lane-ordered sums.
@@ -233,7 +196,7 @@ __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev,
         }
     }
 }
-#if defined(MESH_RMS) || defined(STACK_ROW_MX)
+#ifdef MESH_LIBRARY
 // Included into fast::mesh after the row transport and HC fold.
 // One AIV owns a 512- or 768-element part of one row. Retain its BF16
 // collapse in UB. Exchange only the two FP32 partials per 256 columns.
@@ -242,14 +205,6 @@ constexpr int rms_code = rms_bf + P * 2, rms_y = rms_code + 3 * 128, rms_inv = r
 static_assert(stats + 2048 < rms_g && rms_inv + 256 < 192 * 1024);
 
 constexpr int rms_count = 23, rms_window = 11;
-
-__aicore__ inline void finish_gate(int worker) {
-    ffts_cross_core_sync(PIPE_MTE3, (12u << 8) | 1u);
-    wait_flag_dev(PIPE_S, 12);
-    if (worker >= 56)
-        set_intra_block(PIPE_S, 5);
-    order<PIPE_S, PIPE_MTE2>(4);
-}
 
 __aicore__ inline void map_row(__ubuf__ bfloat16_t *x, __ubuf__ bfloat16_t *gamma, __ubuf__ float *partial,
                                __ubuf__ bfloat16_t *out, row payload, __ubuf__ uint16_t *codes,
@@ -339,9 +294,7 @@ __aicore__ inline void normalize_row(args_t a, int worker, int rows, bool save) 
     order<PIPE_V, PIPE_S>(4);
     set_ctrl(ctrl);
 }
-#endif
 
-#ifdef OWNER_EPILOGUE
 // Fused all-reduce for 4x160 tiles. Pack each BF16 in the lower
 // half of a 32-bit word. The receiver consumes a tile only if *every*
 // word carries the requested epoch. Each epoch has a unique writer
@@ -355,20 +308,23 @@ constexpr int Invalid = 8192, Stage = 80 * 1024;
 static_assert(FirstByte + Chunk <= SecondByte && SecondByte + Chunk <= size_row);
 static_assert(SumPacket + Chunk <= Invalid && Invalid + 256 <= residual);
 static_assert(Stage > rms_inv + 128 && Stage + World * Chunk <= 128 * 1024);
-__aicore__ inline void encode_tile(__ubuf__ float *src, __ubuf__ uint32_t *dst, uint32_t tag) {
+template <bool Rounded>
+__aicore__ inline void encode_tile(row src, __ubuf__ uint32_t *dst, uint32_t tag) {
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
         vector_u32 low, label;
         vbr(low, 65535u);
         vbr(label, tag);
-        for (uint16_t t = 0; t < 10; ++t) {
+        for (uint16_t t = 0; t < Chunk / 256; ++t) {
             vector_bf16 x;
             vector_u32 w;
-            // W2 and WO_B both finish with four rows of 160 FP32
-            // elements. Round once and attach the epoch in registers.
-            vector_f32 original;
-            vlds(original, src, t * 64, NORM);
-            vcvt(x, original, p, ROUND_R, RS_DISABLE, PART_EVEN);
+            if constexpr (Rounded) {
+                vlds(x, (__ubuf__ bfloat16_t *)src, t * 64, UNPK_B16);
+            } else {
+                vector_f32 original;
+                vlds(original, (__ubuf__ float *)src, t * 64, NORM);
+                vcvt(x, original, p, ROUND_R, RS_DISABLE, PART_EVEN);
+            }
             vand(w, (vector_u32 &)x, low, p, MODE_ZEROING);
             vor(w, w, label, p, MODE_ZEROING);
             vsts(w, dst, t * 64, NORM_B32, p);
@@ -466,7 +422,7 @@ __aicore__ inline uint32_t data_tag(uint32_t epoch) {
 __aicore__ inline int aggregate_row(int half, int col) {
     return (half * 4 + col / 8) * rank_stride + (8 + col % 8) * size_row + SecondByte;
 }
-__aicore__ inline void share_tile(args_t a, int worker, int data) {
+__aicore__ inline void share_tile(args_t a, int worker, int data, bool from_gm = false) {
     const int g = worker / 8, peer = worker % 8, owner = (int)a[9], epoch = (int)a[10];
     const uint32_t tag = data_tag(epoch);
     auto outgoing = (bytes)a[15 + peer];
@@ -474,7 +430,18 @@ __aicore__ inline void share_tile(args_t a, int worker, int data) {
     const int where = (g + 8) * size_row + FirstByte;
     auto probe = (remote)a[23];
     observe(probe, 0);
-    encode_tile((__ubuf__ float *)(uint64_t)data, (__ubuf__ uint32_t *)Packet, tag);
+    // An external WO_B has already rounded to BF16. Each sibling
+    // reads the same four rows as it would have received from FIX.
+    auto src = (row)(uint64_t)data;
+    if (from_gm) {
+        const int first = (worker & 1) * Per * D + (worker / 2) * Strip;
+        auto partial = (bytes)(arg<bfloat16_t>(a, 0) + first);
+        copy_gm_to_ubuf_align_v2(src, partial, 0, Per, Strip * 2, 0, 0, false, 0, D * 2, Strip * 2);
+        order<PIPE_MTE2, PIPE_V>(5);
+        encode_tile<true>(src, (__ubuf__ uint32_t *)Packet, tag);
+    } else {
+        encode_tile<false>(src, (__ubuf__ uint32_t *)Packet, tag);
+    }
     order<PIPE_V, PIPE_MTE3>(5);
     to_gm(outgoing + where, Packet, 1, Chunk, Chunk);
     observe(probe, 1);
@@ -527,7 +494,7 @@ __aicore__ inline bool owned_row(bytes bank, int token, int start, int width, ui
                                      0, count - n, Slice, 0, 0, false, 0, size_row, Slice);
         order<PIPE_MTE2, PIPE_V>(6);
         check_row_tags((__ubuf__ uint32_t *)Live, (__ubuf__ uint32_t *)Invalid,
-                   tag, width / 64);
+                       tag, width / 64);
         if (received_all())
             return true;
         if (get_sys_cnt() - begin > 10000000u)
@@ -536,7 +503,7 @@ __aicore__ inline bool owned_row(bytes bank, int token, int start, int width, ui
     }
 }
 #endif
-#ifdef STACK_LOCAL_FOLD
+
 __aicore__ inline void begin_fold(args_t args, int worker) {
     const int token = worker / 8, lane = worker % 8;
     if (token >= (int)args[11])
@@ -551,142 +518,61 @@ __aicore__ inline void begin_fold(args_t args, int worker) {
     to_ub(mix, (bytes)(arg<float>(args, 3) + token * 16), 64);
     to_ub(pre, (bytes)(arg<float>(args, 4) + token * 4), 16);
 }
-#endif
-#ifdef STACK_ROW_MX
-__aicore__ inline void kernel(args_t args, bool primed, args_t following, bool owned, bool from_cube = false) {
-#else
-__aicore__ inline void kernel(args_t args, bool primed = false) {
-#endif
-#ifdef MESH_FRONT
+
+#ifdef MESH_LIBRARY
+__aicore__ inline void kernel(args_t args, bool primed, args_t following) {
     int worker = get_block_idx(args) * 2 + get_sub_block_id(args);
-    int token = worker / 8, lane = worker % 8;
-#else
-    int worker = get_block_idx(args), token = worker / 8, lane = worker % 8;
-#endif
-    int rank = (int)args[9], epoch = (int)args[10], nrows = (int)args[11];
-#ifdef BOUND_LAYER_VIEWS
-    constexpr int size = 8;
-#else
-    int size = (int)args[12];
-#endif
-    if (token >= nrows)
-        return;
-    auto ctx = (__gm__ uint64_t *)args[14];
-    int page = (epoch - 1) & 1;
-    constexpr int window_index = 5;
-    auto bank = (bytes)arg<bfloat16_t>(args, window_index) + page * size * rank_stride;
-    int peer = lane - 8 + size;
-    auto partial = (bytes)arg<bfloat16_t>(args, 0);
-#ifdef STACK_MESH_TRACE
+    constexpr int size = World;
     auto probe = (remote)args[23];
-    if (!owned)
-        observe(probe, 0);
+#else
+__aicore__ inline void kernel(args_t args) {
+    int worker = get_block_idx(args), size = (int)args[12];
+    constexpr bool primed = false;
 #endif
-    auto dest = (bytes)0;
-    bool remote_service = peer >= 0;
-#ifdef PULL_LOCAL
-    const bool pull = primed && !owned;
-    if (pull) {
-        // WO_B or W2 wrote its TP contribution into the local receive
-        // window before the producer barrier. Issue only a notification.
-        if (!from_cube) {
-            auto dst = (bytes)args[15 + peer] + (token + 8) * size_row;
-            *(__ubuf__ uint32_t *)(stats + 1024) = epoch;
-            order<PIPE_S, PIPE_MTE3>(5);
-            to_gm(dst, stats + 1024, 1, 4, 4);
-            order<PIPE_MTE3, PIPE_S>(6);
-            dsb(DSB_DDR);
-        }
-        remote_service = false;
-    }
-#endif
-#ifdef OWNER_EPILOGUE
-    remote_service = remote_service && !owned;
-#endif
-    if (remote_service) {
-        dest = send_payload(partial, bank, token, epoch, rank, peer, ctx
-#ifdef BOUND_LAYER_VIEWS
-                            ,
-                            args
-#endif
-        );
-        publish(dest, epoch, rank, token);
-    }
-#if defined(STACK_MESH_TRACE) && !defined(MESH_OVERLAP)
-    if (remote_service || pull)
-        observe(probe, 1);
+    const int token = worker / 8, lane = worker % 8;
+    if (token >= (int)args[11])
+        return;
+    int epoch = (int)args[10], page = (epoch - 1) & 1;
+    auto bank = arg(args, 5) + page * size * rank_stride;
+#ifndef MESH_LIBRARY
+    int peer = lane - 8 + size;
+    if (peer >= 0)
+        send_row(args, bank, token, peer, epoch);
 #endif
     const int blocks = lane < 4 ? 3 : 2;
     const int strip = lane < 4 ? lane * 3 : lane * 2 + 4;
     const int start = strip * 256, width = blocks * 256;
     const int pos = token * 4 * D + start;
-#ifdef STACK_LOCAL_FOLD
     if (!primed)
         begin_fold(args, worker);
-#else
-    copy_gm_to_ubuf_align_v2((row)residual, (bytes)(arg<float>(args, 1) + pos), 0, 4, width * 4, 0, 0, false,
-                             0, D * 4, P * 4);
-    to_ub(post, (bytes)(arg<float>(args, 2) + token * 4), 16);
-    to_ub(mix, (bytes)(arg<float>(args, 3) + token * 16), 64);
-    to_ub(pre, (bytes)(arg<float>(args, 4) + token * 4), 16);
-#endif
-#ifdef STACK_ROW_MX
+#ifdef MESH_LIBRARY
     if (following)
         to_ub(rms_g, (bytes)(arg<bfloat16_t>(following, 2) + start), width * 2);
-#endif
-#ifdef OWNER_EPILOGUE
-    bool ok = owned ? owned_row(bank, token, start, width, epoch) : arrived(bank, token, size, epoch, rank);
+    bool ok = owned_row(bank, token, start, width, epoch);
 #else
-    bool ok = arrived(bank, token, size, epoch, rank);
+    bool ok = arrived(bank, token, size, epoch);
 #endif
     if (!ok) {
-        st_dev(0x7fc00000u, (remote)(arg<float>(args, window_index + 1) + pos), 0);
+        st_dev(0x7fc00000u, (remote)(arg<float>(args, 6) + pos), 0);
         pipe_barrier(PIPE_ALL);
         return;
     }
+#ifdef MESH_LIBRARY
+    constexpr int source = received + 4 * Strip;
+#else
+    copy_gm_to_ubuf_align_v2((row)received, bank + token * size_row + 2 * start, 0, size, width * 2, 0, 0,
+                             false, 0, rank_stride, P * 2);
+    constexpr int source = received;
+#endif
 #ifdef STACK_MESH_TRACE
-    if (remote_service || pull) {
-        observe(probe, 2);
-        observe(probe, 3);
-    }
     observe(probe, 4);
-#endif
-#ifdef OWNER_EPILOGUE
-    if (!owned) {
-#endif
-#ifdef PULL_LOCAL
-        if (pull) {
-            // Distribute the requests across the links. Land each segment
-            // in rank order for the original FP32 fold and BF16 rounding.
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                const int from = (j + rank + lane) & 7;
-                auto source = (bytes)args[15 + from] + (from - rank) * rank_stride;
-                to_ub(received + from * P * 2, source + token * size_row + start * 2, width * 2);
-            }
-        } else
-#endif
-            copy_gm_to_ubuf_align_v2((row)received, bank + token * size_row + 2 * start, 0, size, width * 2,
-                                     0, 0, false, 0, rank_stride, P * 2);
-#ifdef OWNER_EPILOGUE
-    }
-#endif
-#ifdef STACK_MESH_TRACE
     if (probe)
         order<PIPE_MTE2, PIPE_S>(7);
     observe(probe, 5);
 #endif
     order<PIPE_MTE2, PIPE_V>();
-#ifdef OWNER_EPILOGUE
-    if (owned)
-        update<1>((__ubuf__ bfloat16_t *)(received + 4 * Strip), (__ubuf__ float *)residual,
-                  (__ubuf__ float *)coeff, (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed,
-                  (__ubuf__ float *)stats, 1, blocks);
-    else
-#endif
-        update((__ubuf__ bfloat16_t *)received, (__ubuf__ float *)residual, (__ubuf__ float *)coeff,
-               (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed, (__ubuf__ float *)stats, size,
-               blocks);
+    update((__ubuf__ bfloat16_t *)source, (__ubuf__ float *)residual, (__ubuf__ float *)coeff,
+           (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed, (__ubuf__ float *)stats, size, blocks);
 #ifdef STACK_MESH_TRACE
     if (probe)
         order<PIPE_V, PIPE_S>(7);
@@ -696,14 +582,14 @@ __aicore__ inline void kernel(args_t args, bool primed = false) {
     copy_ubuf_to_gm_align_v2((bytes)(arg<float>(args, 6) + pos), (row)folded, 0, 4, width * 4, 0, D * 4,
                              P * 4);
     if (args[13]) {
-#ifdef STACK_ROW_MX
+#ifdef MESH_LIBRARY
         if (!following)
 #endif
             to_gm((bytes)(arg<bfloat16_t>(args, 7) + token * D + start), collapsed, 1, width * 2, width * 2);
         copy_ubuf_to_gm_align_v2((bytes)(arg<float>(args, 8) + (token * 20 + strip) * 16), (row)stats, 0,
                                  blocks, 8, 0, 64, 64);
     }
-#ifndef STACK_PUBLISH_HC
+#ifndef MESH_LIBRARY
     pipe_barrier(PIPE_ALL);
 #endif
 #ifdef STACK_MESH_TRACE

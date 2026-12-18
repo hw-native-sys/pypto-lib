@@ -301,8 +301,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
 #endif
     dense::project_b(arg(args, 13), arg(args, 14));
 #ifdef STACK_DRAFT_CHAIN
-    auto tp = args + 3 * FrameSlots;
-    dense::store<5120, 160>((__gm__ bfloat16_t *)tp[15 + (int)tp[9]], tile);
+    // Each Vector lane receives four rows. The final padded row is
+    // excluded from the residual and from every subsequent KV update.
+    give_result<160, 8>(down::Total, 0);
+    send2<PIPE_FIX>(5);
 #else
     dense::store<5120, 160>(arg<bfloat16_t>(args, 15), tile);
 #endif

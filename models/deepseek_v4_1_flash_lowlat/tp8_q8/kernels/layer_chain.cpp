@@ -14,12 +14,9 @@
 #define STACK_MESH_TRACE
 #define STACK_DETAIL_CLOCKS
 
-// The local draft WO_B publishes row notices. Target WO_B and W2
-// send labeled tiles to a peer for a rank-ordered reduction.
-#define PULL_LOCAL
+// Both WO_B and W2 use tagged tiles for the rank-ordered sum.
 #define STACK_LOCAL_FOLD
 #define STACK_SHORT_RMS
-#define STACK_ROW_MX
 
 // Two resident key banks share L1 with the query and output projections.
 #define AO_HEAD_FOLD
@@ -41,8 +38,6 @@
 
 #define W2_WAVE_RELEASE
 #define W13_PACK_K
-#define STACK_PUBLISH_HC
-#define STACK_HC_FOUR
 #define OWNER_OUTPUT
 #define OWNER_RAW_DATA
 #define OWNER_EPILOGUE
@@ -288,7 +283,6 @@ __aicore__ inline void finish_q(args_t a, int group, int lane, args_t attention)
 #undef kernel_entry
 
 #define MESH_LIBRARY
-#define MESH_FRONT
 #undef MX_CODE
 #define MX_CODE(dst, peak, mask) MX_ROUNDED_CODE(dst, peak, mask)
 #include "exchange.hpp"
@@ -340,18 +334,6 @@ constexpr int Slots = FrameSlots, Pitch = 48 * 19;
 __aicore__ inline args_t op(args_t frame, int i) {
     return frame + i * Slots;
 }
-#ifdef __DAV_CUBE__
-__aicore__ inline void announce_rows(args_t tp, int group) {
-    // The local producer group has completed. Keep the notices for
-    // different rows on separate lines and spread them across peers.
-    const int peer = group & 7;
-    auto ready = (__gm__ uint32_t *)(tp[15 + peer] + (8 + group / 8) * 10240);
-    const uint32_t epoch = tp[10];
-    st_dev(epoch, ready, 0);
-    st_dev(epoch, ready + 4 * 2560, 0);
-    dsb(DSB_DDR);
-}
-#endif
 // Preload just the immutable addresses, never a token, expert ID or
 // other input whose producer may still be running.
 template <int Row, int Count = 8> __aicore__ inline void warm_record(args_t frame) {
@@ -625,14 +607,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         else
             stack_attention(op(frame, 5));
         mark(time, 6);
-#ifdef __DAV_CUBE__
-        // Draft WO_B keeps its own BF16 output in GM. Its row signals
-        // advance the same words as the standalone draft exchange.
-        if (draft) {
-            barrier<7>();
-            announce_rows(op(frame, 8), group);
-        }
-#else
+#ifdef __DAV_VEC__
         // Tile 18 participates in neither WO_A layout. Its two siblings
         // finish about 6 us before the WO_B producers. Use one for HC.
         if (!fresh) {
@@ -644,9 +619,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         }
         // WO_B continues on the Cube. This lane already owns a free UB.
         mesh::begin_fold(op(frame, 8), worker);
-        if (!draft) {
-            wait_intra_block(PIPE_V, 5);
-        }
+        wait_intra_block(PIPE_V, 5);
 #endif
     }
     mark(time, 7);
@@ -721,13 +694,11 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         wait_flag_dev(PIPE_S, 9);
     recv2<PIPE_S>(4);
 #else
-    // Eight fresh target layers also project WO_B in the chain.
-    // The two external SWA edges and draft zero still use row puts.
+    // The first two SWA layers and draft zero enter after an external
+    // WO_B. All other chains receive their local partials from FIX.
     const bool local = !tail || fresh;
-    const bool owned = local && !draft;
-    if (owned)
-        mesh::share_tile(op(frame, 8), worker, down::Total);
-    mesh::kernel(op(frame, 8), local, op(frame, 9), owned, true);
+    mesh::share_tile(op(frame, 8), worker, down::Total, !local);
+    mesh::kernel(op(frame, 8), local, op(frame, 9));
     fold_release<5, 5>(!draft || worker < 56, group >= MixFirst);
     mark(time, 8);
     mesh::normalize_row(op(frame, 9), worker, draft ? 7 : 8, true);
@@ -807,7 +778,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     // Every lane publishes its tile, including on the seven-row draft.
     // The final fold omits the padded eighth token.
     mesh::share_tile(op(frame, 18), worker, down::Total);
-    mesh::kernel(op(frame, 18), true, next ? op(frame + Pitch, 0) : nullptr, true);
+    mesh::kernel(op(frame, 18), true, next ? op(frame + Pitch, 0) : nullptr);
     if (capture)
         save_hidden(op(frame, 15), worker);
     fold_release<2, 3>(next && (!draft || worker < 56), true);
