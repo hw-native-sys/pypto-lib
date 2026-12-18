@@ -90,6 +90,7 @@ from prefill_c1a_full import (
     prefill_c1a_full, prefill_c1a_full_cp, prefill_publish_decoder, prefill_publish_decoder_cp,
 )
 from prefill_c1a_reindex import prefill_c1a_reindex, prefill_c1a_reindex_cp
+from reuse_qkv import supports_reuse_rows
 from prefill_c1a_reuse import fused_reuse_attention, prefill_c1a_reuse, prefill_c1a_reuse_cp
 
 # Dynamic shape variables.
@@ -943,10 +944,11 @@ def prefill_fwd(
             if (layer - 2) % 6 == 0:
                 mode = 1
 
-        # Only the shared CP1 Reuse path consumes these two fixed-size HC slices.
+        # The shared CP1 Reuse projection uses all 32 clusters.
         complete = pl.system.available_cluster_count() == 32 and pl.system.available_aiv_count() == 64
         reuse = mode == 2 or mode == 5
-        fused_reuse = CP_SIZE == 1 and complete and reuse and (local_active == 140 or local_active == 2048)
+        supported_rows = supports_reuse_rows(local_active)
+        fused_reuse = CP_SIZE == 1 and complete and reuse and supported_rows
         if layer == 0 or layer == 1 or layer == 14:
             boundary_ready = gather_ready
             if layer != 0:

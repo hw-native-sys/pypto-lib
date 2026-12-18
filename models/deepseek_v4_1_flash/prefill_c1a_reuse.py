@@ -25,7 +25,7 @@ from qkv_proj_rope import (
     PREFILL_QKV_M_TILE, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
 )
 from quant import MX_GROUP
-from reuse_qkv import reuse_mhc_qkv
+from reuse_qkv import reuse_mhc_qkv, supports_reuse_rows
 from o_proj import o_proj, retire_prefill_signals
 from hc import golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
 
@@ -235,7 +235,8 @@ def l2_prefill_c1a_reuse(
         )
     # A padded standalone input must still produce HC state for every input row.
     complete = pl.system.available_cluster_count() == 32 and pl.system.available_aiv_count() == 64
-    if complete and active == mhc_rows and (active == 140 or active == 2048):
+    supported_rows = supports_reuse_rows(active)
+    if complete and active == mhc_rows and supported_rows:
         fused_reuse_attention(
             previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
             hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,

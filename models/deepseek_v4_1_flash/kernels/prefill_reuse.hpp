@@ -10,20 +10,32 @@
 
 #pragma once
 
-// Fixed-size TP1/CP1 Reuse projection following the mixed MegaMHC epilogue.
+// TP1/CP1 Reuse projection following the mixed MegaMHC epilogue.
 namespace prefill_reuse {
-constexpr unsigned kRows = MHC_FIXED_ROWS;
 constexpr unsigned kWorkers = 32;
 constexpr unsigned kBatch = 1024, kPitch = 2112;
 constexpr unsigned kQueryReady = 14, kFirstQueryReady = 13;
 constexpr unsigned kDownReady = 15, kSecondDownReady = 9;
 constexpr unsigned kFirstQueryBarrier = 1, kSecondQueryBarrier = 2;
-static_assert(kRows == 140 || kRows == 2 * kBatch);
+#if defined(MHC_COMPACT_REUSE)
+constexpr unsigned kCapacity = 8 * 140;
+__aicore__ inline unsigned active_rows(__gm__ int64_t* a) {
+    return mhc_tensor(a, 0)->shapes[0];
+}
+#else
+constexpr unsigned kCapacity = MHC_FIXED_ROWS;
+static_assert(kCapacity == 140 || kCapacity == 2 * kBatch);
+__aicore__ inline unsigned active_rows(__gm__ int64_t*) {
+    return kCapacity;
+}
+#endif
 }  // namespace prefill_reuse
 
 #if defined(__DAV_CUBE__)
 #include "prefill_qa_kv_proj.cpp"
-#if MHC_FIXED_ROWS == 140
+#if defined(MHC_COMPACT_REUSE)
+#include "qb_multi.hpp"
+#elif MHC_FIXED_ROWS == 140
 #include "qb_short.hpp"
 #else
 #include "qb_long.hpp"
@@ -54,7 +66,20 @@ __aicore__ inline void cube(__gm__ int64_t* a, unsigned core) {
     auto* scale = mhc_data<Sf>(a, 29);
     const auto pitch = mhc_tensor(a, 29)->shapes[1];
     auto* q = mhc_data<bfloat16_t>(a, 30);
-#if MHC_FIXED_ROWS == 140
+#if defined(MHC_COMPACT_REUSE)
+    const unsigned rows = active_rows(a);
+    asc_sync_intra_wait(PIPE_MTE2, kProjectionInputReady);
+    asc_sync_intra_wait(PIPE_MTE2, kProjectionInputReady + 16);
+    // Eight column tiles per row tile. Keep up to four row tiles per wave.
+    if (rows == 280)
+        Projection<80, 224, 128>::project(x, scale, pitch, qa, kv, down, rows, core, kWorkers);
+    else if (rows <= 560 || rows == 1120)
+        Projection<144, 224, 128>::project(x, scale, pitch, qa, kv, down, rows, core, kWorkers);
+    else
+        Projection<256, 224, 128>::project(x, scale, pitch, qa, kv, down, rows, core, kWorkers);
+    publish_down<0, kDownReady>();
+    MultiQuery::run(x, scale, wq, q, core, rows);
+#elif MHC_FIXED_ROWS == 140
     using Down = Projection<80, 128, 256, 2>;
     // Two row tiles by fourteen column tiles. Prefetch the first two weight panels.
     if (core < 28) {
@@ -69,7 +94,7 @@ __aicore__ inline void cube(__gm__ int64_t* a, unsigned core) {
     // All clusters retire both producer credits, even those without a down tile.
     asc_sync_intra_wait(PIPE_MTE2, kProjectionInputReady);
     asc_sync_intra_wait(PIPE_MTE2, kProjectionInputReady + 16);
-    Down::project(x, scale, pitch, qa, kv, down, kRows, core, kWorkers);
+    Down::project(x, scale, pitch, qa, kv, down, kCapacity, core, kWorkers);
     publish_down<0, kDownReady>();
     ShortQuery::run(x, scale, wq, q, core);
 #else
@@ -88,7 +113,7 @@ __aicore__ inline void cube(__gm__ int64_t* a, unsigned core) {
     publish_down<3, kSecondDownReady>();
 
     // Q and its scales share the first half of the old HC payload. No KV dependency.
-    auto* sf = reinterpret_cast<__gm__ Sf*>(x + kRows * 1280);
+    auto* sf = reinterpret_cast<__gm__ Sf*>(x + kCapacity * 1280);
     for (int chunk = 0; chunk < 2; ++chunk) {
         if (chunk == 0) {
             asc_sync_intra_wait(PIPE_MTE2, kFirstQueryReady);
@@ -172,15 +197,16 @@ __aicore__ inline void snapshot(__gm__ int64_t* a, unsigned lane, unsigned count
 // The metadata area is the last KV allocation. Retain a private slot table and
 // a zero-initialized, at most half-full map from physical slot to final row.
 __aicore__ inline void prepare_slots(__gm__ int64_t* a, __ubuf__ int64_t* slots) {
-    constexpr unsigned entries = kRows == 140 ? 512 : 4096;
-    static_assert(TransformLayout<false>::kMetadata.addr + kRows * 8 + entries * 2 <= UBSizeBytes);
-    auto* seen = reinterpret_cast<__ubuf__ uint16_t*>(slots + kRows);
+    const unsigned count = active_rows(a);
+    constexpr unsigned entries = kCapacity == 140 ? 512 : 4096;
+    static_assert(TransformLayout<false>::kMetadata.addr + kCapacity * 8 + entries * 2 <= UBSizeBytes);
+    auto* seen = reinterpret_cast<__ubuf__ uint16_t*>(slots + kCapacity);
     asc_copy_gm2ub_align(reinterpret_cast<__ubuf__ uint8_t*>(slots),
-                         reinterpret_cast<__gm__ uint8_t*>(mhc_data<int64_t>(a, 19)), kRows * 8);
+                         reinterpret_cast<__gm__ uint8_t*>(mhc_data<int64_t>(a, 19)), count * 8);
     clear_words(seen, entries / 128);
     asc_sync_pipe(PIPE_ALL);
     const uint64_t limit = mhc_tensor(a, 21)->shapes[0] * 128;
-    for (unsigned end = kRows; end > 0; --end) {
+    for (unsigned end = count; end > 0; --end) {
         const uint64_t slot = slots[end - 1];
         if (slot >= limit) continue;
         unsigned key = (slot ^ (slot >> 12)) & (entries - 1);
@@ -198,7 +224,7 @@ __aicore__ inline void load_rows(__gm__ int64_t* a, unsigned start, unsigned row
     using L = TransformLayout<IsQ>;
     constexpr unsigned width = IsQ ? 1280 : 512;
     auto* down = reinterpret_cast<__gm__ bfloat16_t*>(mhc_data<float>(a, 28));
-#if MHC_FIXED_ROWS == 140
+#if defined(MHC_COMPACT_REUSE) || MHC_FIXED_ROWS == 140
     copy_gm_to_ub(L::kInput, down + start * 1792 + (IsQ ? 0 : 1280), rows, width * 2, 1792 * 2, width * 2);
 #else
     // Logical N224 tiles have N256 spacing. Tile 5 contains both Q and KV.
@@ -219,15 +245,16 @@ __aicore__ inline void load_rows(__gm__ int64_t* a, unsigned start, unsigned row
 template<bool IsQ>
 __aicore__ inline void transform(__gm__ int64_t* a, unsigned core, unsigned history) {
     using L = TransformLayout<IsQ>;
-    constexpr unsigned step = kRows == 140 ? (IsQ ? 8 : 5) : 16;
+    const unsigned count = active_rows(a);
+    constexpr unsigned step = kCapacity == 140 ? (IsQ ? 8 : 5) : 16;
     constexpr unsigned width = IsQ ? 1280 : 512;
     auto* slots = reinterpret_cast<__ubuf__ int64_t*>(L::kMetadata.addr);
     if constexpr (!IsQ) prepare_slots(a, slots);
     asc_sync_intra_wait(PIPE_MTE2, kDownReady);
-    for (unsigned start = core * step; start < kRows; start += kWorkers * step) {
-        if (start >= kBatch && start < kBatch + kWorkers * step)
+    for (unsigned start = core * step; start < count; start += kWorkers * step) {
+        if (kCapacity == 2048 && start >= kBatch && start < kBatch + kWorkers * step)
             asc_sync_intra_wait(PIPE_MTE2, kSecondDownReady);
-        const unsigned rows = start + step <= kRows ? step : kRows - start;
+        const unsigned rows = start + step <= count ? step : count - start;
         asc_copy_gm2ub_align(L::kNormWeight.ptr(), mhc_data<bfloat16_t>(a, IsQ ? 13 : 16), width * 2);
         if constexpr (!IsQ) {
             asc_copy_gm2ub_align(L::kCosSin.ptr(), mhc_data<float>(a, 17) + start * 32,
@@ -244,7 +271,7 @@ __aicore__ inline void transform(__gm__ int64_t* a, unsigned core, unsigned hist
         constexpr auto hint = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
         if constexpr (IsQ) {
             auto* q = mhc_data<float8_e4m3_t>(a, 26);
-            auto* sf = kRows == 140 ? mhc_data<uint16_t>(a, 29) : reinterpret_cast<__gm__ uint16_t*>(q + kRows * width);
+            auto* sf = kCapacity != 2048 ? mhc_data<uint16_t>(a, 29) : reinterpret_cast<__gm__ uint16_t*>(q + kCapacity * width);
             asc_copy_ub2gm_align(q + start * width, L::kOutput.ptr(), 1, rows * width, hint, 0, 0);
             // MX_A_ZZ stores twenty scale pairs in 16-row groups.
             asc_copy_ub2gm_align(sf + (start / 16) * 320 + start % 16, L::kSF.ptr(), 20, rows * 2, hint, 32, 32);
@@ -263,7 +290,7 @@ __aicore__ inline void transform(__gm__ int64_t* a, unsigned core, unsigned hist
             }
         }
         asc_sync_pipe(PIPE_ALL);
-        if constexpr (IsQ && kRows == 2048) {
+        if constexpr (IsQ && kCapacity == 2048) {
             if (start >= kBatch - kWorkers * step && start < kBatch)
                 asc_sync_intra_arrive(PIPE_MTE3, kFirstQueryReady);
         }
