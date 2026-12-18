@@ -224,7 +224,7 @@ __aicore__ inline void verify(args_t a, bytes win, int worker) {
     auto prior = arg<float>(a, target_arg::State) + (has ? start : 0);
     auto weights = arg<float>(a, target_arg::Scratch) + r * V;
     auto src = win + lane * filter::Block * 2;
-    const float peak = filter::process<true>(worker, src, win + Scratch, ts, ks, ps);
+    const float peak = filter::process<true>(worker, src, win + Scratch, ts, ks, ps).peak;
     const bool stochastic = ts[0] >= 1.e-5f;
     order<PIPE_V, PIPE_S>();
     if (stochastic) {

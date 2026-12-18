@@ -273,7 +273,7 @@ __aicore__ inline void scale(tile values, tile exp, tile sums, int blocks, float
         }
     }
 }
-__aicore__ inline void normalize(tile mass, tile prob, int blocks) {
+template <bool Packed> __aicore__ inline void normalize(tile mass, tile prob, int blocks) {
     __VEC_SCOPE__ {
         vector_f32 total, f;
         auto p = pset_b32(PAT_ALL);
@@ -287,6 +287,24 @@ __aicore__ inline void normalize(tile mass, tile prob, int blocks) {
             vdiv(f, f, total, p, MODE_ZEROING);
             vsts(f, (tile)Answer, 0, ONEPT_B32, pset_b32(PAT_VL1));
         }
+        if constexpr (Packed) {
+            for (uint16_t j = 0; j < blocks * 10; ++j) {
+                vlds(f, prob, j * 64, NORM);
+                vdiv(f, f, total, p, MODE_ZEROING);
+                vsts(f, prob, j * 64, NORM_B32, p);
+            }
+        } else {
+            // Preserve the exact denominator until the Markov head
+            // knows whether more than one token can survive top-p.
+            vsts(total, (tile)Local, 0, ONEPT_B32, pset_b32(PAT_VL1));
+        }
+    }
+}
+__aicore__ inline void divide_row(tile prob, int blocks) {
+    __VEC_SCOPE__ {
+        vector_f32 f, total;
+        auto p = pset_b32(PAT_ALL);
+        vlds(total, (tile)Local, 0, BRC_B32);
         for (uint16_t j = 0; j < blocks * 10; ++j) {
             vlds(f, prob, j * 64, NORM);
             vdiv(f, f, total, p, MODE_ZEROING);
@@ -606,9 +624,13 @@ __aicore__ inline void widen(int blocks) {
         }
     }
 }
+struct RowResult {
+    float peak;
+    bool singleton;
+};
 template <bool Packed>
-__aicore__ inline float process(int wid, bytes src, bytes space, __gm__ float *ts, __gm__ int32_t *ks,
-                                __gm__ float *ps) {
+__aicore__ inline RowResult process(int wid, bytes src, bytes space, __gm__ float *ts, __gm__ int32_t *ks,
+                                    __gm__ float *ps) {
     const int worker = wid, lane = wid % 8;
     const int blocks = 25 + int(lane < 2);
     constexpr int Width = Packed ? 2 : 4;
@@ -650,12 +672,19 @@ __aicore__ inline float process(int wid, bytes src, bytes space, __gm__ float *t
         join();
         to_ub(Rows, space, Blocks * Pitch);
         order<PIPE_MTE2, PIPE_V>();
-        normalize((tile)Rows, (tile)Prob, blocks);
+        normalize<Packed>((tile)Rows, (tile)Prob, blocks);
         order<PIPE_V, PIPE_S>();
         // exp(0) / Z uses the same ordered denominator as every
         // logit. A probability above one half has a unique owner.
         const float peak_prob = *((scalar)Answer);
-        if (peak_prob > .5f && peak_prob >= p) {
+        const bool singleton = peak_prob > .5f && peak_prob >= p;
+        if constexpr (!Packed) {
+            if (singleton)
+                return {peak, true};
+            order<PIPE_S, PIPE_V>();
+            divide_row((tile)Prob, blocks);
+        }
+        if (singleton) {
             apply((tile)X, (tile)Prob, lane, blocks, peak_prob, Vocab);
             retained = 1;
         } else {
@@ -666,7 +695,7 @@ __aicore__ inline float process(int wid, bytes src, bytes space, __gm__ float *t
         order<PIPE_V, PIPE_S>();
         filter<true>(space, worker, blocks, float(k));
     }
-    return peak;
+    return {peak, false};
 }
 
 #endif

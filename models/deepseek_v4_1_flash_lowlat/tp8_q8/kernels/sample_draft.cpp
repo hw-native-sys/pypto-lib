@@ -273,6 +273,38 @@ __aicore__ inline void store_probs(args_t a, bytes win, int worker, bool stochas
     to_gm(dest, Values, Chunks, E * 4, 8 * E * 4);
 }
 
+// One member of the first eight lanes owns the unique peak. Zero
+// in X identifies that logit after subtraction and temperature scaling.
+__aicore__ inline void publish_singleton(args_t a, int worker, int step, float peak) {
+    if (worker >= 8 || ((field)filter::Answers)[8 * worker] != peak)
+        return;
+    const int n = 25 + int(worker < 2);
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        vector_s32 pos, result;
+        vci(pos, 0, INC_ORDER);
+        vadds(pos, pos, Block * worker, all, MODE_ZEROING);
+        vbr(result, (int32_t)V);
+        for (uint16_t i = 0; i < n; ++i) {
+            for (uint16_t j = 0; j < 10; ++j) {
+                vector_f32 z;
+                MaskReg hit;
+                vlds(z, (fp)filter::X, i * Block + j * 64, NORM);
+                vcmps_eq(hit, z, 0.f, all);
+                vsel(result, pos, result, hit);
+                vadds(pos, pos, 64, all, MODE_ZEROING);
+            }
+            vadds(pos, pos, 7 * Block, all, MODE_ZEROING);
+        }
+        vcmin(result, result, all, MODE_ZEROING);
+        vsts(result, (__ubuf__ int32_t *)filter::Local, 0, ONEPT_B32, pset_b32(PAT_VL1));
+    }
+    order<PIPE_V, PIPE_S>();
+    const int id = *((volatile __ubuf__ int32_t *)filter::Local);
+    st_dev(uint32_t(id), arg<uint32_t>(a, draft_arg::Draft) + step, 0);
+    dsb(DSB_DDR);
+}
+
 __aicore__ inline void draw(args_t a, int tile, int lane) {
     auto win = (bytes)arg<bfloat16_t>(a, draft_arg::Window);
     int worker = tile * 2 + lane;
@@ -285,13 +317,19 @@ __aicore__ inline void draw(args_t a, int tile, int lane) {
     bool sample = ts[0] >= 1.e-5f;
     if (!lane)
         wait_intra_block(PIPE_V, 6);
+    int singleton_mask = 0;
     for (int step = 0; step < Tokens; ++step) {
         publish(a, win, worker, step, (pos << 3) + step + 1);
         auto source = win + Size * step + (worker % 8) * Block * 4;
-        const float peak = filter::process<false>(worker, source, win + Temp, ts, ks, ps);
-        write_weights(a, win, worker, step, peak, sample);
-        if (worker == 0)
-            select_one(a, win, step, sample ? uniform(seed, pos + step, Proposal) : 0.f);
+        const auto result = filter::process<false>(worker, source, win + Temp, ts, ks, ps);
+        if (result.singleton) {
+            publish_singleton(a, worker, step, result.peak);
+            singleton_mask |= 1 << step;
+        } else {
+            write_weights(a, win, worker, step, result.peak, sample);
+            if (worker == 0)
+                select_one(a, win, step, sample ? uniform(seed, pos + step, Proposal) : 0.f);
+        }
         order<PIPE_S, PIPE_MTE3>();
         sync_vector<15>();
         if (lane && step + 1 < Tokens) {
@@ -306,7 +344,9 @@ __aicore__ inline void draw(args_t a, int tile, int lane) {
     if (lane)
         set_intra_block(PIPE_MTE3, 6);
     finish(a, worker);
-    store_probs(a, win, worker, sample);
+    // The scalar draws are counter based. Skipping a point mass cannot
+    // advance another draw. Retain all seven distributions for rejection.
+    store_probs(a, win, worker, sample && !(singleton_mask & (1 << (worker / 8))));
 }
 #endif
 } // namespace fast::sampled

@@ -86,6 +86,8 @@ The target accepts a proposal with probability `min(1, p / q)` using the stored 
 
 `sampling.hpp` shares temperature scaling, nucleus filtering, top-k and categorical sampling. Eight groups probe different cutoffs for the same row. Each probe accumulates the 640-element segments in the original FP32 order. It also finds the smallest included and largest excluded values. These neighbors tighten the next search interval without skipping a possible cutoff. The final boundary pass resolves ties in vocabulary order.
 
-A token with probability greater than one half that reaches top-p is the unique nucleus member. If the number of tokens at or above the nucleus boundary fits top-k, the second filter has no effect. For top-k from 1 through 128, bit masks let the scalar sampler skip exactly zero masses while still visiting every positive mass in order.
+A token with probability greater than one half that reaches top-p is the unique nucleus member. The draft head tests this using the original FP32 denominator before dividing the entire vocabulary. The lane with the maximum publishes its ID. The head stores the resulting one-hot row alongside the other proposal distributions. Later draws use their own counter positions.
+
+If the number of tokens at or above the nucleus boundary fits top-k, the second filter has no effect. For top-k from 1 through 128, bit masks let the scalar sampler skip exactly zero masses while still visiting every positive mass in order.
 
 The native runner waits briefly for HBM from previous jobs to become available. All eight ranks reserve their tensors before any rank uploads its weights. The runner binds the rank-local tensors and peer window addresses once. The host adapter keeps intermediate allocations live across the recorded steps. The static calendar checks the block count and lane mask of each task before using its timing hints.
