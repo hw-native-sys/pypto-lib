@@ -1844,6 +1844,13 @@ struct NormQuantEpilogue {
             store_sf_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
 
         norm_quant_step_idx += num_rows;
+#if defined(MHC_PREFILL_REUSE) && MHC_FIXED_ROWS == 2048
+        // Only for the fixed Reuse M=2048 specialization (32 clusters).
+        // 1024 rows x four H slices / 64 AIVs, including SF on the last step.
+        // Intra 11 is separate from the inter-AIV kProjectionRowsReady.
+        if (norm_quant_step_idx == 64)
+            asc_sync_intra_arrive(PIPE_MTE3, 11 + 16 * (aiv_idx & 1));
+#endif
         if (use_block)
             prefetch_step_idx = norm_quant_step_idx;
     }
@@ -2545,7 +2552,11 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
     constexpr uint32_t kIntraL1XFlagOffset = kIntraL1NewResidualFlagOffset + kNumL1NewResidualStages;
     constexpr uint32_t kIntraUBNewResidualFlagOffset = kIntraL1XFlagOffset + kNumL1XStages;
     constexpr uint32_t kIntraPrenormFlagOffset = kIntraUBNewResidualFlagOffset + kNumPostVFBlocks * kNumUBNewResidualStages;
+#if defined(MHC_PREFILL_REUSE)
+    static_assert(kIntraPrenormFlagOffset + kNumChunkStages <= 11);
+#else
     static_assert(kIntraPrenormFlagOffset + kNumChunkStages <= 16);
+#endif
 
     // Workspace for Prenorm partials and HC/RMS square sums
     const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
@@ -3260,9 +3271,12 @@ namespace {
 
 using namespace deep_gemm::layout::mega_mhc;
 
-// The two mixed entries insert inputs before the HC outputs.
+// Mixed entries insert inputs before the HC outputs.
 // Only the gate appends results before the window offsets and mode.
-#if defined(MHC_QKV)
+#if defined(MHC_PREFILL_REUSE)
+constexpr int kExtraInputs = 13;
+constexpr int kGateResults = 0;
+#elif defined(MHC_QKV)
 constexpr int kExtraInputs = 6;
 constexpr int kGateResults = 0;
 #elif defined(MEGA_MHC_FFN)
@@ -3538,7 +3552,9 @@ __aicore__ inline void normalize_mhc(__gm__ int64_t* slots, uint32_t rows) {
 #if defined(MHC_QKV) || defined(MEGA_MHC_GATE)
 constexpr unsigned kProjectionRowsReady = 11;
 constexpr unsigned kProjectionInputReady = 12;
-#ifdef MHC_QKV
+#if defined(MHC_PREFILL_REUSE)
+#include "prefill_reuse.hpp"
+#elif defined(MHC_QKV)
 #include "qkv.cpp"
 #else
 #include "mega_gate.cpp"

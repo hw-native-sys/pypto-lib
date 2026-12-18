@@ -90,7 +90,7 @@ from prefill_c1a_full import (
     prefill_c1a_full, prefill_c1a_full_cp, prefill_publish_decoder, prefill_publish_decoder_cp,
 )
 from prefill_c1a_reindex import prefill_c1a_reindex, prefill_c1a_reindex_cp
-from prefill_c1a_reuse import prefill_c1a_reuse, prefill_c1a_reuse_cp
+from prefill_c1a_reuse import fused_reuse_attention, prefill_c1a_reuse, prefill_c1a_reuse_cp
 
 # Dynamic shape variables.
 VOCAB_DYN = pl.dynamic("PREFILL_VOCAB_DYN")
@@ -928,6 +928,25 @@ def prefill_fwd(
         attn_rows = (LOCAL_CAPACITY + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
         attn_payload = pl.create_tensor([attn_rows, D], dtype=pl.FP8E4M3FN)
         attn_scales = pl.create_tensor([D // 64, attn_rows], dtype=pl.INT16)
+        mode = 0
+        rope_slot = 0
+        if layer >= 20:
+            rope_slot = 2
+            mode = 5
+            if layer == 20:
+                mode = 3
+            elif layer % 4 == 0:
+                mode = 4
+        elif layer >= 2:
+            rope_slot = 1
+            mode = 2
+            if (layer - 2) % 6 == 0:
+                mode = 1
+
+        # Only the shared CP1 Reuse path consumes these two fixed-size HC slices.
+        complete = pl.system.available_cluster_count() == 32 and pl.system.available_aiv_count() == 64
+        reuse = mode == 2 or mode == 5
+        fused_reuse = CP_SIZE == 1 and complete and reuse and (local_active == 140 or local_active == 2048)
         if layer == 0 or layer == 1 or layer == 14:
             boundary_ready = gather_ready
             if layer != 0:
@@ -1007,7 +1026,21 @@ def prefill_fwd(
                     cp_group_base, cp_rank, hc_epoch, local_active,
                 )
 
-            if local_active > 0:
+            if fused_reuse:
+                with pl.scope():
+                    fused_reuse_attention(
+                        mhc_previous[:local_active, :], mhc_residual, mhc_pre, mhc_post, mhc_mix,
+                        layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                        layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                        layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink,
+                        layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+                        history_slots[stage], kv_work, merged_work, rope_cos[rope_slot], rope_sin[rope_slot],
+                        window_slots[stage], active, window_cache[layer],
+                        attn_residual, attn_pre, attn_post, attn_mix, q_hidden, attn_payload, attn_scales, attn_output,
+                    )
+                    if mode == 2:
+                        zero_bf16_padding(attn_output, active)
+            elif local_active > 0:
                 # Per-layer graph boundaries reuse A5 calendar notification counters.
                 with pl.graph("prefill_mega_mhc"):
                     mega_mhc(
@@ -1037,22 +1070,9 @@ def prefill_fwd(
                 hc_capture(local_residual, dspark_target_hidden, active, target_column)
 
         with pl.scope():
-            mode = 0
-            rope_slot = 0
-            if layer >= 20:
-                rope_slot = 2
-                mode = 5
-                if layer == 20:
-                    mode = 3
-                elif layer % 4 == 0:
-                    mode = 4
-            elif layer >= 2:
-                rope_slot = 1
-                mode = 2
-                if (layer - 2) % 6 == 0:
-                    mode = 1
-
-            if layer >= 20:
+            if fused_reuse:
+                window_epoch = attention_epoch
+            elif layer >= 20:
                 _attn, window_epoch = prefill_attention_entry(
                     q_hidden,
                     layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,

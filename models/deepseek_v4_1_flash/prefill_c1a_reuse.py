@@ -25,6 +25,7 @@ from qkv_proj_rope import (
     PREFILL_QKV_M_TILE, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
 )
 from quant import MX_GROUP
+from reuse_qkv import reuse_mhc_qkv
 from o_proj import o_proj, retire_prefill_signals
 from hc import golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
 
@@ -46,6 +47,62 @@ HC_DIM = M.hc_dim
 MIX_HC = M.mix_hc
 INDEX_TOPK = M.index_topk
 Q_WIDTH = LOCAL_H * HEAD_DIM
+
+
+@pl.jit.inline(auto_scope=False)
+def _reuse_attention_output(
+    query: pl.Tensor, merged_work: pl.Tensor, kv_work: pl.Tensor, attn_sink: pl.Tensor,
+    kv_rope_cos: pl.Tensor, kv_rope_sin: pl.Tensor,
+    wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
+    output: pl.Tensor, kv_token_count: pl.Scalar[pl.INT32],
+):
+    # Keep Q and the full MLA payload in separate scope-depth rings.
+    with pl.scope():
+        payload = pl.create_tensor([kv_token_count, Q_WIDTH], dtype=pl.FP8E4M3FN)
+        scale_rows = (kv_token_count + 15) // 16 * 16
+        scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+        prefill_mla(
+            query[:kv_token_count, :], merged_work[:kv_token_count, :], kv_work, attn_sink,
+            kv_rope_cos[:kv_token_count, :], kv_rope_sin[:kv_token_count, :], payload, scales, kv_token_count,
+        )
+        output_rows = pl.cast(kv_token_count, pl.INDEX)
+        o_proj(
+            payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+            output[:output_rows, :], kv_token_count, prefill=True,
+        )
+
+
+@pl.jit.inline(auto_scope=False)
+def fused_reuse_attention(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor,
+    fn: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm: pl.Tensor,
+    wq_a: pl.Tensor, wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
+    wq_norm: pl.Tensor, wq_b: pl.Tensor,
+    wq_b_scale: pl.Tensor[[Q_LORA // 32, Q_WIDTH], pl.FP8E8M0, pl.MX_B_NN],
+    wkv: pl.Tensor, wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wkv_norm: pl.Tensor, attn_sink: pl.Tensor,
+    wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
+    history_slots: pl.Tensor, kv_work: pl.Tensor, merged_work: pl.Tensor,
+    kv_rope_cos: pl.Tensor, kv_rope_sin: pl.Tensor, kv_write_slots: pl.Tensor,
+    kv_token_count: pl.Scalar[pl.INT32], window_cache: pl.InOut[pl.Tensor],
+    next_residual: pl.Tensor, next_pre_mix: pl.Tensor, next_post_mix: pl.Tensor, next_residual_mix: pl.Tensor,
+    kv_hidden: pl.Tensor, mhc_payload: pl.Tensor, mhc_scales: pl.Tensor, output: pl.Tensor,
+):
+    """Compute HC, Q and window KV before the shared Reuse attention tail."""
+    q_rows = (kv_token_count + 255) // 256 * 256
+    query = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
+    window_rows = pl.tensor.dim(history_slots, 0) + kv_token_count
+    reuse_mhc_qkv(
+        previous, residual, pre_mix, post_mix, residual_mix, fn, scale, base, norm,
+        wq_a, wq_a_scale, wkv, wkv_scale, wq_norm, wq_b, wq_b_scale, wkv_norm,
+        kv_rope_cos, kv_rope_sin, kv_write_slots, history_slots, window_cache,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, mhc_payload, kv_hidden,
+        mhc_scales, query, kv_work[:window_rows, :],
+    )
+    _reuse_attention_output(
+        query, merged_work, kv_work, attn_sink, kv_rope_cos, kv_rope_sin,
+        wo_a, wo_a_scale, wo_b, wo_b_scale, output, kv_token_count,
+    )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -101,20 +158,10 @@ def prefill_c1a_reuse(
             128, 256, 128, 32,
         )
 
-        # Keep Q and the full MLA payload in separate scope-depth rings.
-        with pl.scope():
-            payload = pl.create_tensor([kv_token_count, Q_WIDTH], dtype=pl.FP8E4M3FN)
-            scale_rows = (kv_token_count + 15) // 16 * 16
-            scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
-            prefill_mla(
-                query[:kv_token_count, :], merged_work[:kv_token_count, :], kv_work, attn_sink,
-                kv_rope_cos[:kv_token_count, :], kv_rope_sin[:kv_token_count, :], payload, scales, kv_token_count,
-            )
-            output_rows = pl.cast(kv_token_count, pl.INDEX)
-            o_proj(
-                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                output[:output_rows, :], kv_token_count, prefill=True,
-            )
+        _reuse_attention_output(
+            query, merged_work, kv_work, attn_sink, kv_rope_cos, kv_rope_sin,
+            wo_a, wo_a_scale, wo_b, wo_b_scale, output, kv_token_count,
+        )
 
     return output
 
@@ -179,12 +226,6 @@ def l2_prefill_c1a_reuse(
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
     mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
-    mega_mhc(
-        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
-        hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
-        next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
-        mhc_payload, mhc_scales,
-    )
     main_offset = pl.tensor.dim(history_slots, 0) + active
     if active > 0:
         _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
@@ -192,17 +233,36 @@ def l2_prefill_c1a_reuse(
         _merged = merge_prefill_indices(
             merged_work, q_window_indices, q_gathered_indices, main_offset, active,
         )
-    zero_bf16_padding(kv_hidden, active)
-    prefill_c1a_reuse(
-        wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
-        wkv, wkv_scale, wkv_norm, attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale,
-        history_slots, kv_work, merged_work,
-        kv_rope_cos, kv_rope_sin, kv_write_slots, active,
-        window_cache,
-        output,
-        mhc_payload=mhc_payload, mhc_scales=mhc_scales,
-    )
+    # A padded standalone input must still produce HC state for every input row.
+    complete = pl.system.available_cluster_count() == 32 and pl.system.available_aiv_count() == 64
+    if complete and active == mhc_rows and (active == 140 or active == 2048):
+        fused_reuse_attention(
+            previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+            hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
+            wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale, wkv, wkv_scale, wkv_norm, attn_sink,
+            wo_a, wo_a_scale, wo_b, wo_b_scale, history_slots, kv_work, merged_work,
+            kv_rope_cos, kv_rope_sin, kv_write_slots, active, window_cache,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
+            mhc_payload, mhc_scales, output,
+        )
+    else:
+        mega_mhc(
+            previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+            hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
+            next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
+            mhc_payload, mhc_scales,
+        )
+        zero_bf16_padding(kv_hidden, active)
+        prefill_c1a_reuse(
+            wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
+            wkv, wkv_scale, wkv_norm, attn_sink,
+            wo_a, wo_a_scale, wo_b, wo_b_scale,
+            history_slots, kv_work, merged_work,
+            kv_rope_cos, kv_rope_sin, kv_write_slots, active,
+            window_cache,
+            output,
+            mhc_payload=mhc_payload, mhc_scales=mhc_scales,
+        )
     zero_bf16_padding(output, active)
 
 
