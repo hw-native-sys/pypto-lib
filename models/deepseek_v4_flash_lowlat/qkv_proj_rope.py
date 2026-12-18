@@ -263,10 +263,10 @@ def qkv_proj_rope(
         qr_k_base = (qbg_idx % QR_OK) * QR_K_SLICE
         for tc in pl.range(t_matmul // QR_M_TILE):
             t0 = tc * QR_M_TILE
+            qr_rows = pl.min(QR_M_TILE, t_dim - t0)
             q_acc = pl.create_tensor([QR_M_TILE, QR_N_TILE], dtype=pl.FP32)
             for db in pl.pipeline(QR_K_SLICE // QR_K_TILE, stage=2):
                 qr_d0 = qr_k_base + db * QR_K_TILE
-                qr_rows = pl.min(QR_M_TILE, t_dim - t0)
                 q_x_chunk_bf16 = pl.slice(
                     x_view, [QR_M_TILE, QR_K_TILE], [t0, qr_d0], valid_shape=[qr_rows, QR_K_TILE]
                 )
@@ -330,10 +330,10 @@ def qkv_proj_rope(
         w_col0 = q_col_base + qproj_n_idx * QPROJ_MM_N_TILE
         for tc in pl.range(t_matmul // QPROJ_M_TILE):
             t0 = tc * QPROJ_M_TILE
+            qproj_rows = pl.min(QPROJ_M_TILE, t_dim - t0)
             col_acc = pl.create_tensor([QPROJ_M_TILE, QPROJ_MM_N_TILE], dtype=pl.INT32)
             for qb in pl.pipeline(0, Q_LORA // Q_PROJ_TILE, stage=2):
                 qr_proj_col0 = qb * Q_PROJ_TILE
-                qproj_rows = pl.min(QPROJ_M_TILE, t_dim - t0)
                 qr_i8_chunk = pl.slice(
                     qr_i8_matmul,
                     [QPROJ_M_TILE, Q_PROJ_TILE],
@@ -440,10 +440,10 @@ def qkv_proj_rope(
         kv_k_base = (kbg % KV_OK) * KV_K_SLICE
         for tc in pl.range(t_matmul // KV_M_TILE):
             t0 = tc * KV_M_TILE
+            kv_rows = pl.min(KV_M_TILE, t_dim - t0)
             kv_acc = pl.create_tensor([KV_M_TILE, KV_N_TILE], dtype=pl.FP32)
             for db in pl.pipeline(KV_K_SLICE // KV_K_TILE, stage=2):
                 d0 = kv_k_base + db * KV_K_TILE
-                kv_rows = pl.min(KV_M_TILE, t_dim - t0)
                 kv_x_chunk_bf16 = pl.slice(
                     x_view, [KV_M_TILE, KV_K_TILE], [t0, d0], valid_shape=[kv_rows, KV_K_TILE]
                 )
@@ -513,7 +513,9 @@ def qkv_proj_rope(
         kv_swap_idx = pl.fillpad(kv_swap_idx, pad_value=pl.PadValue.zero)
         kv_swap_idx = pl.set_validshape(kv_swap_idx, KV_RMS_T_TILE, ROPE_DIM)
         kv_swapped = pl.gather(kv_rope_norm_chunk, dim=-1, index=kv_swap_idx)
-        kv_rope_rot = pl.add(pl.mul(kv_rope_norm_chunk, kv_cos_il), pl.mul(kv_swapped, kv_sin_signed))
+        kv_rope_norm_valid = pl.set_validshape(kv_rope_norm_chunk, kv_rows_out, ROPE_DIM)
+        kv_swapped_valid = pl.set_validshape(kv_swapped, kv_rows_out, ROPE_DIM)
+        kv_rope_rot = pl.add(pl.mul(kv_rope_norm_valid, kv_cos_il), pl.mul(kv_swapped_valid, kv_sin_signed))
         kv_rope_i16 = pl.cast(kv_rope_rot, target_type=pl.BF16, mode="rint")
         kv_view[tg : tg + KV_RMS_T_TILE, NOPE_DIM : NOPE_DIM + ROPE_DIM] = pl.set_validshape(
             kv_rope_i16, kv_rows_out, ROPE_DIM
