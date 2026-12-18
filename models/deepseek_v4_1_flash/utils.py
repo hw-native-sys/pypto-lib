@@ -211,6 +211,20 @@ def paged_slots(
     return slots
 
 
+def prefill_c1a_store_slots(slots: torch.Tensor, cache_rows: int) -> torch.Tensor:
+    """Pack active C1A slots in encoder order, retaining only the last writer of each cache row."""
+    if slots.ndim != 1 or slots.dtype not in (torch.int32, torch.int64):
+        raise ValueError("C1A write slots must be an integer vector")
+    if not 0 < cache_rows <= 1 << 31:
+        raise ValueError("C1A physical rows must fit signed INT32 slots")
+    # Check bounds before narrowing. Skip the sort for sequential page tables.
+    writers = torch.where((slots >= 0) & (slots <= cache_rows - 1), slots, -1).to(torch.int32)
+    if (writers[1:] <= writers[:-1]).any():
+        ordered, indices = writers.sort(stable=True)
+        writers[indices[:-1][ordered[:-1] == ordered[1:]]] = -1
+    return writers
+
+
 def window_metadata(
     positions: torch.Tensor,
     request_ids: torch.Tensor,
