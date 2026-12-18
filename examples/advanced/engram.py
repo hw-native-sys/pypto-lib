@@ -14,7 +14,8 @@ model path, kept small enough to read in one sitting:
     emb   = concat_c table[hash_ids[:, c] + head_off[c]]   # 24 gathered rows
     key   = emb @ wk                                       # paired projection
     value = emb @ wv
-    arg   = cos(key, hidden) * HIDDEN**-0.5                # dual RMS-normalized dot
+    arg   = dot(rms_norm(key), rms_norm(hidden)) * HIDDEN**-0.5
+        where rms_norm(v) = v * rsqrt(mean(v^2) + eps)      # per-row RMS normalization
     gate  = sigmoid(sign(arg) * sqrt(|arg| + eps))         # signed-sqrt gating
     out   = gate * value
 
