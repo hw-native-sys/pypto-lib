@@ -97,6 +97,10 @@
 
 // Each extern compiles one stage of the prefill indexer. The score and
 // projection stages share the same FP4 block layout and memory primitives.
+#if defined(INDEXER_C1A_SCORE)
+#define INDEXER_SCORE
+#endif
+
 #if defined(INDEXER_PROJECTION) || defined(INDEXER_QUERY)
 #include <cstdint>
 #if defined(__CPU_SIM)
@@ -2677,7 +2681,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     TASSIGN(weight, 4864);
     GM<bfloat16_t, 128> weight_gm(data<bfloat16_t>(args, 1));
     TLOAD(weight, weight_gm);
-    // C2A compact metadata uses INT32. Token-ordered INT64 slots may alias across tiles.
+    // Prepared C1A and C2A mappings have one INT32 writer per slot. Raw INT64 slots may alias across tiles.
     if (reinterpret_cast<__gm__ Tensor*>(args[4])->dtype == DataType::INT32) {
         publish_compact_rows(args, weight);
         pipe_barrier(PIPE_ALL);
@@ -4775,6 +4779,49 @@ struct MQALogitsScheduler {
     }
 };
 
+#if defined(INDEXER_C1A_SCORE)
+// A C1A replay can have very few queries against a long KV history. Assign contiguous
+// portions of that history to spare groups, weighting the last Q block by its live rows.
+template <uint32_t kNumQTokensPerBlock, uint32_t SPLIT_KV>
+struct SplitKVMQALogitsScheduler : MQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV> {
+    using Base = MQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV>;
+    uint32_t begin, end, groups;
+
+    __aicore__ SplitKVMQALogitsScheduler(
+        uint32_t core_id, uint32_t queries, uint32_t keys, __gm__ uint32_t* ks, __gm__ uint32_t* ke,
+        uint32_t heads, uint32_t worker_count
+    ):
+        Base(core_id, queries, keys, ks, ke, heads, worker_count),
+        begin(core_id * queries), end(begin + queries), groups(worker_count) {
+        if (groups > this->num_q_blocks) {
+            this->current_q_block_idx = begin / (groups * kNumQTokensPerBlock);
+            this->workers = 1;
+        }
+    }
+
+    __aicore__ bool next_q_block(uint32_t& block, uint32_t& kv_base, uint32_t& splits) {
+        if (groups <= this->num_q_blocks)
+            return Base::next_q_block(block, kv_base, splits);
+
+        // Measure positions in units of 1/groups of a query. Intersect the worker's
+        // [begin, end) with each Q block and snap both boundaries to whole KV tiles.
+        while (this->get_q_base(this->current_q_block_idx) * groups < end &&
+               Base::next_q_block(block, kv_base, splits)) {
+            const uint32_t base = this->get_q_base(block) * groups;
+            const uint32_t width = this->get_num_q_tokens_in_block(block) * groups;
+            const uint32_t first = (max(begin, base) - base) * splits / width;
+            const uint32_t last = min(end - base, width) * splits / width;
+            if (first == last)
+                continue;
+            kv_base += first * SPLIT_KV;
+            splits = last - first;
+            return true;
+        }
+        return false;
+    }
+};
+#endif
+
 } // namespace deep_gemm
 
 namespace deep_gemm {
@@ -4798,7 +4845,11 @@ __aicore__ inline void mqa_logits_impl(
     dcci(reinterpret_cast<__gm__ void*>(cu_seq_len_k_start), cache_line_t::ENTIRE_DATA_CACHE);
     constexpr uint32_t kNumQTokensPerBlock = 8 * kMadM / kNumHeads;
     const auto make_scheduler = [&](uint32_t core_id) __aicore__ {
+#if defined(INDEXER_C1A_SCORE)
+        return SplitKVMQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV>(
+#else
         return MQALogitsScheduler<kNumQTokensPerBlock, SPLIT_KV>(
+#endif
             core_id, num_q_tokens, num_kv_tokens, cu_seq_len_k_start, cu_seq_len_k_end, kNumHeads, workers);
     };
     mqa_logits_core_impl<kIsFP4, kNumHeads, kHeadDim, SPLIT_KV, kMadM, kNumCDStages,
@@ -5297,9 +5348,14 @@ __aicore__ inline __attribute__((always_inline)) void candidate_block_max(__gm__
     auto output = reinterpret_cast<__gm__ Tensor*>(args[2]);
     const uint32_t max_len = static_cast<uint32_t>(scores->shapes[1]);
     const uint32_t workers = get_block_num(args);
-    __ubuf__ bfloat16_t logits[kMaxTokens];
-    __ubuf__ float maxima[kMaxBlocks];
-    __ubuf__ bfloat16_t packed[kMaxBlocks];
+    // Pipeline 16K-token chunks. Each 44 KiB stage owns its input, reduction scratch and output
+    // until MTE3 finishes the write, so other stages can load and reduce without a pipe barrier.
+    constexpr uint32_t kStages = 4;
+    __ubuf__ bfloat16_t logits[kStages][kMaxTokens];
+    __ubuf__ float maxima[kStages][kMaxBlocks];
+    __ubuf__ bfloat16_t packed[kStages][kMaxBlocks];
+    uint32_t stage = 0;
+    set_flags<PIPE_MTE3, PIPE_MTE2, kStages>();
     for (uint32_t row = get_block_idx(args); row < active; row += workers) {
         const uint32_t raw_len = data<uint32_t>(args, 1)[row];
         const uint32_t valid_len = raw_len < max_len ? raw_len : max_len;
@@ -5308,19 +5364,22 @@ __aicore__ inline __attribute__((always_inline)) void candidate_block_max(__gm__
         for (uint32_t token_begin = 0; token_begin < valid_len; token_begin += kMaxTokens) {
             const uint32_t tokens = valid_len - token_begin < kMaxTokens ? valid_len - token_begin : kMaxTokens;
             const uint32_t block_begin = token_begin >> kBlockSizeBits;
-            copy_gm_to_ub(logits, data<bfloat16_t>(args, 0) + row * scores->strides[0] + token_begin,
+            const auto event = static_cast<event_t>(stage);
+            asc_sync_wait(PIPE_MTE3, PIPE_MTE2, event);
+            copy_gm_to_ub(logits[stage], data<bfloat16_t>(args, 0) + row * scores->strides[0] + token_begin,
                           1, tokens, 0);
-            asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-            block_max_8(packed, logits, maxima, tokens, block_begin, last_block);
-            asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
-            asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            asc_sync_notify(PIPE_MTE2, PIPE_V, event);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, event);
+            block_max_8(packed[stage], logits[stage], maxima[stage], tokens, block_begin, last_block);
+            asc_sync_notify(PIPE_V, PIPE_MTE3, event);
+            asc_sync_wait(PIPE_V, PIPE_MTE3, event);
             copy_ub_to_gm(data<bfloat16_t>(args, 2) + row * output->strides[0] + block_begin,
-                          packed, 1, (tokens + kBlockSize - 1) >> kBlockSizeBits, 0);
-            // The next chunk reuses both the logits and packed output buffers.
-            asc_sync();
+                          packed[stage], 1, (tokens + kBlockSize - 1) >> kBlockSizeBits, 0);
+            asc_sync_notify(PIPE_MTE3, PIPE_MTE2, event);
+            stage = (stage + 1) % kStages;
         }
     }
+    wait_flags<PIPE_MTE3, PIPE_MTE2, kStages>();
 }
 
 // Convert compact TopK positions to gathered KV indices, preserving -1 padding.

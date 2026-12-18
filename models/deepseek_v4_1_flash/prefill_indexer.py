@@ -27,6 +27,7 @@ MAX_REQUEST_KEYS = M.max_position_embeddings
 METADATA_ALIGNMENT = 512
 
 MQA_LOGITS = indexer_source("SCORE")
+C1A_LOGITS = indexer_source("C1A_SCORE")
 MQA_METADATA = indexer_source("METADATA")
 CANDIDATE_BLOCKS = indexer_source("CANDIDATES")
 GATHER = indexer_source("GATHER")
@@ -37,6 +38,25 @@ GATHER = indexer_source("GATHER")
     aiv_source=MQA_LOGITS, dual_aiv_dispatch=True, include_dirs=LI_INCLUDES,
 )
 def _prefill_dense_score(
+    q: pl.Tensor,
+    sf_q: pl.Tensor,
+    kv: pl.Tensor,
+    kv_sf: pl.Tensor,
+    weights: pl.Tensor,
+    ks: pl.Tensor,
+    ke: pl.Tensor,
+    logits: pl.Out[pl.Tensor],
+    num_q_tokens: pl.Scalar[pl.INT32],
+    num_kv_tokens: pl.Scalar[pl.INT32],
+) -> pl.Tensor:
+    ...
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=C1A_LOGITS,
+    aiv_source=C1A_LOGITS, dual_aiv_dispatch=True, include_dirs=LI_INCLUDES,
+)
+def _prefill_dense_score_c1a(
     q: pl.Tensor,
     sf_q: pl.Tensor,
     kv: pl.Tensor,
@@ -286,6 +306,7 @@ def _prefill_dense_logits(
     ke: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     num_kv_tokens: pl.Scalar[pl.INT32],
+    split_kv: pl.constexpr,
 ):
     """Run the dense FP4 MQA kernel; returns (logits, scored task id).
 
@@ -296,13 +317,22 @@ def _prefill_dense_logits(
     # Stores are relative to ks. Only the scheduler needs the aggregate key count.
     logits_width = (pl.min(num_kv_tokens, MAX_REQUEST_KEYS) + 255) // 256 * 256
     logits = pl.create_tensor([tokens, logits_width], dtype=pl.BF16)
-    # Each mixed block covers 8 * 64 / 32 = 16 queries.
+    # Only C1A shares a query block across groups. C2A retains the Q-only launch and kernel.
     blocks = pl.max(1, (tokens + 15) // 16)
-    workers = pl.min(blocks, pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2))
-    with pl.spmd(workers, name_hint="prefill_dense_logits") as scored:
-        logits = _prefill_dense_score(
-            query, query_scale, kv, kv_sf, weights, ks, ke, logits, num_tokens, num_kv_tokens,
-        )
+    available = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
+    if split_kv:
+        kv_tiles = (num_kv_tokens + 511) // 512
+        workers = pl.min(available, pl.max(1, blocks * kv_tiles))
+        with pl.spmd(workers, name_hint="prefill_dense_logits_c1a") as scored:
+            logits = _prefill_dense_score_c1a(
+                query, query_scale, kv, kv_sf, weights, ks, ke, logits, num_tokens, num_kv_tokens,
+            )
+    else:
+        workers = pl.min(blocks, available)
+        with pl.spmd(workers, name_hint="prefill_dense_logits") as scored:
+            logits = _prefill_dense_score(
+                query, query_scale, kv, kv_sf, weights, ks, ke, logits, num_tokens, num_kv_tokens,
+            )
     return logits, scored
 
 
@@ -325,7 +355,9 @@ def score_prefill_dense_native(
     Returns the selection task id; ``output`` is written in place.
     """
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
-    logits, scored = _prefill_dense_logits(query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, num_kv_tokens)
+    logits, scored = _prefill_dense_logits(
+        query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, num_kv_tokens, split_kv=False,
+    )
     with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]) as selected:
         _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
     return selected
@@ -346,12 +378,17 @@ def score_prefill_dense_pool_native(
     num_tokens: pl.Scalar[pl.INT32],
     num_kv_tokens: pl.Scalar[pl.INT32],
 ):
-    """Dense logits, then candidate block-max/TopK for the reindex layers, then token TopK (``offset = ks``).
+    """Select token TopK (``offset = ks``) and the Reindex block pool independently from dense logits.
 
     Returns the selection task id; ``output`` and ``pool_ids`` are written in place.
     """
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
-    logits, scored = _prefill_dense_logits(query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, num_kv_tokens)
+    logits, scored = _prefill_dense_logits(
+        query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, num_kv_tokens, split_kv=True,
+    )
+    # MLA consumes token IDs directly. The independent block pool is first needed by Reindex.
+    with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]) as selected:
+        _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
     # Include the partial block at the causal boundary.
     row_keys = pl.min(num_kv_tokens, MAX_REQUEST_KEYS)
     block_count = pl.max(1, (row_keys + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE)
@@ -362,13 +399,11 @@ def score_prefill_dense_pool_native(
         candidate_block_max(
             logits, klen, block_scores, valid_blocks, CANDIDATE_BLOCK_SIZE, num_tokens,
         )
-    with pl.spmd(workers, name_hint="prefill_candidate_select", deps=[blocked]) as pooled:
+    with pl.spmd(workers, name_hint="prefill_candidate_select", deps=[blocked]):
         pool_ids = deep_select(
             block_scores, valid_blocks, valid_blocks, pool_ids,
             CANDIDATE_TOPK_BLOCKS, num_tokens, 0,
         )
-    with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored, pooled]) as selected:
-        _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
     return selected
 
 
