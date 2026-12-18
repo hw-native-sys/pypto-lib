@@ -23,7 +23,7 @@ import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
 
-from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh, clear_mesh_signals
+from .comm_mesh import MESH_WINDOW_ROWS, all_reduce_mesh, clear_mesh_signals
 from .config import FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP, D, T
 
 HC_MULT = FLASH.hc_mult
@@ -46,7 +46,7 @@ def tp_embedding(
             local = pl.read(input_ids, [row]) - rank * VOCAB_PER_TP
             value = pl.tile.full([1, HIDDEN_TILE], dtype=pl.BF16, value=0.0)
             if local >= 0 and local < VOCAB_PER_TP:
-                value = pl.load(embed_weight, [local, column], [1, HIDDEN_TILE])
+                value = pl.load(embed_weight, [local, column], [1, HIDDEN_TILE], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
             pl.store(value, [row, column], partial)
     embedding = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     ready = all_reduce_mesh(partial, embedding, mesh_window, mesh_signal,
@@ -85,7 +85,7 @@ def embed_rank(
 ):
     tp_embedding(ids, table, hidden, mix, mesh_window, mesh_signal, rank, 1, T)
     anchor = pl.reshape(hidden, [T_PAD * HC_MULT * D])
-    clear_mesh_signals(anchor, mesh_signal, MESH_SIGNAL_ROWS)
+    clear_mesh_signals(anchor, mesh_signal)
     return hidden, mix
 
 
@@ -97,10 +97,10 @@ def embed_test(
     mix: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, HC_MULT], pl.FP32]],
 ):
     mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-    mesh_signal_buf = pld.alloc_window_buffer([MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
+    mesh_signal_buf = pld.alloc_window_buffer([TP_SIZE, 32], dtype=pl.INT32)
     for rank in pl.range(TP_SIZE):
         mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-        mesh_signal = pld.window(mesh_signal_buf, [MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
+        mesh_signal = pld.window(mesh_signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
         embed_rank(
             ids, table[rank], mesh_window, mesh_signal,
             hidden[rank], mix[rank], rank, device=rank,
