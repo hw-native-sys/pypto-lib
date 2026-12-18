@@ -82,7 +82,7 @@ __aicore__ inline bool arrived(bytes bank, int token, int nranks, uint32_t epoch
 
 __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev, __ubuf__ float *co,
                               __ubuf__ float *out, __ubuf__ bfloat16_t *reduced, __ubuf__ float *sums,
-                              uint16_t nranks, uint16_t tiles) {
+                              uint16_t nranks, uint16_t tiles, uint16_t pitch) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         auto first = pset_b32(PAT_VL1);
@@ -191,8 +191,8 @@ __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev,
             vector_f32 n, h;
             vcadd(n, norm2, all, MODE_ZEROING);
             vcadd(h, hc2, all, MODE_ZEROING);
-            vsts(n, sums, t * 16, ONEPT_B32, first);
-            vsts(h, sums, t * 16 + 1, ONEPT_B32, first);
+            vsts(n, sums, t * pitch, ONEPT_B32, first);
+            vsts(h, sums, t * pitch + 1, ONEPT_B32, first);
         }
     }
 }
@@ -200,11 +200,11 @@ __aicore__ inline void update(__ubuf__ bfloat16_t *values, __ubuf__ float *prev,
 // Included into fast::mesh after the row transport and HC fold.
 // One AIV owns a 512- or 768-element part of one row. Retain its BF16
 // collapse in UB. Exchange only the two FP32 partials per 256 columns.
-constexpr int rms_g = 61440, rms_part = rms_g + P * 2, rms_bf = rms_part + 20 * 64;
+constexpr int RowFloats = 64;
+constexpr int rms_g = 61440, rms_part = rms_g + P * 2, rms_bf = rms_part + 256;
+static_assert(RowFloats * sizeof(float) <= rms_bf - rms_part);
 constexpr int rms_code = rms_bf + P * 2, rms_y = rms_code + 3 * 128, rms_inv = rms_y + P;
 static_assert(stats + 2048 < rms_g && rms_inv + 256 < 192 * 1024);
-
-constexpr int rms_count = 23, rms_window = 11;
 
 __aicore__ inline void map_row(__ubuf__ bfloat16_t *x, __ubuf__ bfloat16_t *gamma, __ubuf__ float *partial,
                                __ubuf__ bfloat16_t *out, row payload, __ubuf__ uint16_t *codes,
@@ -212,9 +212,8 @@ __aicore__ inline void map_row(__ubuf__ bfloat16_t *x, __ubuf__ bfloat16_t *gamm
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         auto first = pset_b32(PAT_VL1);
-        vector_s32 row_ids, offset;
+        vector_s32 row_ids;
         vci(row_ids, 0, INC_ORDER);
-        vshls(offset, row_ids, (uint16_t)4, all, MODE_ZEROING);
         MaskReg live;
         vcmps_lt(live, row_ids, 20, all);
         vector_f32 one, parts, v, lo, delta, tmp, origin, total, inverse, variance, blank;
@@ -222,8 +221,23 @@ __aicore__ inline void map_row(__ubuf__ bfloat16_t *x, __ubuf__ bfloat16_t *gamm
         vbr(parts, 20.f);
         vbr(blank, 1e10f);
         vsts(blank, inv, 16, NORM_B32, pset_b32(PAT_VL16));
-        vgather2((vector_u32 &)v, (__ubuf__ uint32_t *)partial, (vector_u32 &)offset, live);
-        vgather2((vector_u32 &)variance, (__ubuf__ uint32_t *)(partial + 1), (vector_u32 &)offset, live);
+        vector_f32 pairs;
+        vlds(pairs, partial, 0, NORM);
+        vector_f32 a, b;
+        vdintlv(a, b, pairs, pairs);
+        // The first four producers own three 256-column blocks each,
+        // the next four own two. Each nibble selects the active
+        // pairs in one 32-byte region, preserving column order.
+        auto first32 = pset_b32(PAT_VL32);
+        vector_s32 flags, bits, bit;
+        vbr(flags, int32_t(0x33337777));
+        vbr(bit, 1);
+        vshl(bits, bit, row_ids, first32, MODE_ZEROING);
+        vand(bits, bits, flags, first32, MODE_ZEROING);
+        MaskReg active;
+        vcmps_gt(active, bits, 0, first32);
+        vsqz((vector_u32 &)v, (vector_u32 &)a, active, MODE_NO_STORED);
+        vsqz((vector_u32 &)variance, (vector_u32 &)b, active, MODE_NO_STORED);
         vcmin(lo, v, live, MODE_ZEROING);
         vcadd(tmp, variance, live, MODE_ZEROING);
         vdup(origin, lo, all, POS_LOWEST, MODE_ZEROING);
@@ -275,7 +289,7 @@ __aicore__ inline void normalize_row(args_t a, int worker, int rows, bool save) 
     const int width = blocks * 256, start = token * D + strip * 256;
     auto ctrl = get_ctrl();
     set_ctrl(sbitset1(ctrl, 60));
-    to_ub(rms_part, (bytes)(arg<float>(a, 1) + token * 20 * 16), 20 * 64);
+    to_ub(rms_part, (bytes)(arg<float>(a, 1) + token * RowFloats), RowFloats * sizeof(float));
     order<PIPE_MTE2, PIPE_V>();
     map_row((__ubuf__ bfloat16_t *)collapsed, (__ubuf__ bfloat16_t *)rms_g, (__ubuf__ float *)rms_part,
             (__ubuf__ bfloat16_t *)rms_bf, (row)rms_y, (__ubuf__ uint16_t *)rms_code,
@@ -564,10 +578,12 @@ __aicore__ inline void kernel(args_t args) {
         return;
     }
 #ifdef MESH_LIBRARY
+    const bool compact = following != nullptr;
     constexpr int source = received + 4 * Strip;
 #else
     copy_gm_to_ubuf_align_v2((row)received, bank + token * size_row + 2 * start, 0, size, width * 2, 0, 0,
                              false, 0, rank_stride, P * 2);
+    constexpr bool compact = false;
     constexpr int source = received;
 #endif
 #ifdef STACK_MESH_TRACE
@@ -578,20 +594,26 @@ __aicore__ inline void kernel(args_t args) {
 #endif
     order<PIPE_MTE2, PIPE_V>();
     update((__ubuf__ bfloat16_t *)source, (__ubuf__ float *)residual, (__ubuf__ float *)coeff,
-           (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed, (__ubuf__ float *)stats, size, blocks);
+           (__ubuf__ float *)folded, (__ubuf__ bfloat16_t *)collapsed, (__ubuf__ float *)stats, size, blocks,
+           compact ? 2 : 16);
 #ifdef STACK_MESH_TRACE
     if (probe)
         order<PIPE_V, PIPE_S>(7);
     observe(probe, 6);
 #endif
     order<PIPE_V, PIPE_MTE3>();
+#ifdef MESH_LIBRARY
+    if (compact) {
+        // A local successor owns its collapsed input in UB. Write
+        // just the two statistics per tile for its row reduction.
+        auto dst = arg<float>(args, 8) + token * RowFloats + lane * 8;
+        to_gm((bytes)dst, stats, 1, blocks * 8, blocks * 8);
+    }
+#endif
     copy_ubuf_to_gm_align_v2((bytes)(arg<float>(args, 6) + pos), (row)folded, 0, 4, width * 4, 0, D * 4,
                              P * 4);
-    if (args[13]) {
-#ifdef MESH_LIBRARY
-        if (!following)
-#endif
-            to_gm((bytes)(arg<bfloat16_t>(args, 7) + token * D + start), collapsed, 1, width * 2, width * 2);
+    if (!compact && args[13]) {
+        to_gm((bytes)(arg<bfloat16_t>(args, 7) + token * D + start), collapsed, 1, width * 2, width * 2);
         copy_ubuf_to_gm_align_v2((bytes)(arg<float>(args, 8) + (token * 20 + strip) * 16), (row)stats, 0,
                                  blocks, 8, 0, 64, 64);
     }
