@@ -65,6 +65,8 @@ O_LORA = FLASH.o_lora_rank
 O_GROUP_IN = FLASH.num_attention_heads * HEAD_DIM // FLASH.o_groups
 MX_GROUP = FLASH.weight_block_size[0]
 TOPK = DSPARK_NUM_EXPERTS_PER_TOK
+# All rows may choose disjoint experts. Align the packed int32 IDs to 32 bytes.
+ROUTE_SLOTS = (DRAFT_T * TOPK + 7) // 8 * 8
 
 MAIN_IN = DSPARK_DRAFT_LAYERS * D
 DSPARK_WINDOW = FLASH.sliding_window
@@ -338,6 +340,6 @@ def dspark_drafter(
             shared_w3[weight_layer], layer_shared_w3_scale,
             pre_mix, x_hc,
             mesh_window, mesh_signal,
-            rank, 84 + 2 * layer, query_tokens, N_EXPERTS, TOPK, DRAFT_T, 16,
+            rank, 84 + 2 * layer, query_tokens, N_EXPERTS, TOPK, DRAFT_T, ROUTE_SLOTS,
             moe_collapsed, moe_sq, attn_collapsed, attn_sq, layer + 1 < DSPARK_DRAFT_LAYERS, active_only=True,
         )

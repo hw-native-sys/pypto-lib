@@ -86,6 +86,8 @@ INDEX_TOPK = M.index_topk
 CANDIDATE_BLOCK_SIZE = M.candidate_block_size
 CANDIDATE_TOPK_BLOCKS = M.candidate_topk_blocks
 TOPK = M.num_experts_per_tok
+# All rows may choose disjoint experts. Align the packed int32 IDs to 32 bytes.
+ROUTE_SLOTS = (T * TOPK + 7) // 8 * 8
 
 MX_GROUP = M.weight_block_size[0]
 
@@ -403,7 +405,7 @@ def decode_encoder(
                 ffn_shared_w3, ffn_shared_w3_scale,
                 pre_mix, x_hc,
                 mesh_window, mesh_signal,
-                rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, 40,
+                rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, ROUTE_SLOTS,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 != ENGRAM_LAYERS[0] and layer + 1 != ENGRAM_LAYERS[1], active_only=True,
             )
@@ -662,7 +664,7 @@ def decode_decoder(
                 ffn_shared_w3, ffn_shared_w3_scale,
                 pre_mix, x_hc,
                 mesh_window, mesh_signal,
-                rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, 40,
+                rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, ROUTE_SLOTS,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 < N_LAYERS, active_only=True,
             )

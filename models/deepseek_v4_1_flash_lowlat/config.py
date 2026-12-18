@@ -238,8 +238,14 @@ FLASH = DeepSeekV41Config(
 )
 
 
+# The real-weight latency driver selects a separate static graph. Keep the
+# ordinary model and its natural rejection sampler unchanged by default.
+_latency_parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+_latency_parser.add_argument("--lowlat-fixed-five", action="store_true")
+_fixed_five = _latency_parser.parse_known_args()[0].lowlat_fixed_five
+FIXED_ACCEPT = 5 if _fixed_five else 0
 DECODE_BATCH = 1
-DSPARK_SPEC_TOKENS = 5
+DSPARK_SPEC_TOKENS = 7 if _fixed_five else 5
 DECODE_SEQ = DSPARK_SPEC_TOKENS + 1
 BLOCK_SIZE = 128
 C2A_STORAGE_ROWS = 64

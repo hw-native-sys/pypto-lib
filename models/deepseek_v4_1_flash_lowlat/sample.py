@@ -18,7 +18,7 @@ if __name__ == "__main__" and not __package__:
 
 import pypto.language as pl
 
-from .config import FLASH as M
+from .config import FIXED_ACCEPT, FLASH as M
 
 # model config
 VOCAB = M.vocab_size
@@ -832,6 +832,14 @@ def dspark_rejection_sample(
                     proposal = pl.read(row_proposals, [row, 0])
                     decision_flag = pl.cast(-1, pl.INT32)
                     if token == proposal:
+                        decision_flag = pl.cast(1, pl.INT32)
+            # Preserve the target sample at the boundary. The initial anchor
+            # has no proposals, so only full verification steps are controlled.
+            if FIXED_ACCEPT > 0:
+                if slot >= 0:
+                    decision_flag = pl.cast(-1, pl.INT32)
+                    if row < FIXED_ACCEPT - 1:
+                        token = pl.read(row_proposals, [row, 0])
                         decision_flag = pl.cast(1, pl.INT32)
             decision = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
             pl.write(decision, [0, 0], token)
