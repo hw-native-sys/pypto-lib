@@ -22,7 +22,9 @@ import torch.nn.functional as F
 from .comm_mesh import golden_comm, golden_mesh, mesh_case_inputs
 from .config import D, DRAFT_T, FLASH, ROUTED_INTER_TILE, ROUTED_W13_N_TILE, ROUTED_W2_N_TILE, T, T_PAD
 from .hc import golden_hc_post
-from .moe_tp import golden_moe_partial, golden_routes
+from .moe_placement import EP, EP_REP2, FULL, TP, assign_experts, local_expert_count, local_expert_ids, local_expert_slot
+from .moe_tp import golden_moe_partial, golden_routes, local_route_indices
+from .mx4_weight_layout import EXPERT_SHAPES, to_broker, to_native
 from .o_proj_tp import golden_o_partial
 from .quant import (
     FP4_VALUES, interleave_w13, pack_fp4_panels, pack_fp4_w13_lanes, pack_fp8_nz, pack_mx_b_scale,
@@ -164,6 +166,142 @@ def check_w13_lanes():
         torch.testing.assert_close(actual.view(torch.int32), FP4_VALUES[codes.long()].view(torch.int32))
 
 
+def test_mx4_weight_layout_roundtrip():
+    generator = torch.Generator().manual_seed(43)
+    for field, shape in EXPERT_SHAPES.items():
+        carrier = torch.randint(0, 256, (1, *shape), generator=generator, dtype=torch.uint8)
+        native = to_native(field, carrier)
+        assert native.shape == carrier.shape and native.dtype == torch.uint8
+        restored = to_broker(field, native)
+        assert torch.equal(restored, carrier)
+
+
+def test_moe_placement_ownership():
+    for world in (2, 4, 8):
+        experts = 3 * world
+        routes = torch.arange(experts).roll(1).unfold(0, 6, 1)
+        for placement, replicas in ((TP, world), (EP, 1), (EP_REP2, 2), (FULL, world)):
+            banks = [local_expert_ids(placement, experts, world, rank) for rank in range(world)]
+            assert all(len(bank) == local_expert_count(placement, experts, world) for bank in banks)
+            local = torch.stack([local_route_indices(routes, placement, experts, world, rank) for rank in range(world)])
+            assert local.ge(0).sum(0).eq(world if placement == TP else 1).all()
+            for expert in range(experts):
+                residents = [rank for rank, bank in enumerate(banks) if expert in bank]
+                assert len(residents) == replicas
+                dispatched = local[:, routes == expert]
+                executing = dispatched.ge(0).any(1).nonzero().flatten().tolist()
+                if placement == TP:
+                    assert executing == residents
+                else:
+                    (rank,) = executing
+                    assert rank in residents
+                    assert dispatched[rank].eq(local_expert_slot(expert, rank, placement, experts, world)).all()
+                for rank in executing:
+                    assert banks[rank][dispatched[rank, 0]] == expert
+
+    # Both replica banks retain their slot order with an uneven expert count.
+    world, experts = 3, 8
+    banks = [local_expert_ids(EP_REP2, experts, world, rank) for rank in range(world)]
+    assert all(len(bank) == local_expert_count(EP_REP2, experts, world) for bank in banks)
+    assert sorted(expert for bank in banks for expert in bank if expert >= 0) == sorted(list(range(experts)) * 2)
+    for rank, bank in enumerate(banks):
+        for slot, expert in enumerate(bank):
+            if expert >= 0:
+                assert local_expert_slot(expert, rank, EP_REP2, experts, world) == slot
+
+
+def test_moe_placement_balance():
+    # Expert 5 moves from rank 1 to rank 3 after the initial greedy pass.
+    active = [0, 1, 2, 3, 4, 5, 6, 10]
+    owners = assign_experts(active, EP_REP2, 4)
+    assert owners == {0: 0, 1: 1, 2: 2, 3: 3, 4: 0, 5: 3, 6: 2, 10: 1}
+    for world in (2, 4, 8):
+        owners = assign_experts(list(range(35)), FULL, world)
+        assert list(owners.values()) == [expert % world for expert in range(35)]
+
+
+def test_moe_placement_numerics():
+    for world, experts, dim, rows, topk in ((2, 8, 256, 3, 3), (4, 16, 256, 6, 6), (8, 16, 512, 6, 6)):
+        inter = ROUTED_INTER_TILE * world
+        for exact in (False, True):
+            _check_placed_moe(world, experts, dim, inter, rows, topk, exact)
+
+
+def _check_placed_moe(world, experts, dim, inter, rows, topk, exact):
+    torch.manual_seed(41)
+    routed = [weight((experts, k, n), fp4=True) for k, n in ((dim, inter), (inter, dim), (dim, inter))]
+    shared = [weight((dim, inter)), weight((inter, dim)), weight((dim, inter))]
+    x = torch.randn(rows, dim).bfloat16()
+    gate = torch.randn(experts, dim).bfloat16() / dim**0.5
+    bias = torch.linspace(-0.3, 0.3, experts)
+    if exact:
+        x.fill_(1)
+        gate.zero_()
+        for data, scales in routed:
+            data.zero_()
+            scales.fill_(127)
+        for data, _ in shared:
+            data.zero_()
+        e = torch.arange(experts)
+        channel = (e % world) * ROUTED_INTER_TILE + e
+        routed[0][0][e, e, channel] = 2
+        routed[2][0][e, e, channel] = 2
+        routed[1][0][e, channel, e] = 2
+
+    indices, coefficients = golden_routes(x, gate, bias, topk)
+    value = activation(x)
+
+    def dense_expert_parts(weights):
+        w1, w2, w3 = map(dense, weights)
+        g = (value @ w1).bfloat16().float().clamp(max=FLASH.swiglu_limit)
+        u = (value @ w3).bfloat16().float().clamp(-FLASH.swiglu_limit, FLASH.swiglu_limit)
+        h = activation(F.silu(g) * u)
+        return torch.stack([a @ b for a, b in zip(h.chunk(world, 1), w2.chunk(world, 0))])
+
+    shared_parts = dense_expert_parts(shared)
+    ref = shared_parts.sum(0)
+    magnitude = shared_parts.abs().sum(0)
+    for expert in range(experts):
+        tokens, routes = (indices == expert).nonzero(as_tuple=True)
+        weights = [(data[expert], scales[expert]) for data, scales in routed]
+        parts = dense_expert_parts(weights)[:, tokens] * coefficients[tokens, routes, None]
+        ref[tokens] += parts.sum(0)
+        magnitude[tokens] += parts.abs().sum(0)
+    # Triangle bound for the BF16 round of the rank partials and the mesh sum.
+    rounding = (magnitude + ref.abs()) * 2**-8 + 2e-5
+    ref = ref.bfloat16().float()
+    assert ref.count_nonzero()
+
+    def shard(weights, rank):
+        return [tuple(t.chunk(world, -2 if proj == 1 else -1)[rank] for t in pair)
+                for proj, pair in enumerate(weights)]
+
+    outputs = {}
+    for placement in (TP, EP, EP_REP2, FULL):
+        partials = []
+        for rank in range(world):
+            if placement == TP:
+                local_weights = shard(routed, rank)
+            else:
+                bank = list(local_expert_ids(placement, experts, world, rank))
+                local_weights = [(data[bank], scales[bank]) for data, scales in routed]
+            (w1, s1), (w2, s2), (w3, s3) = local_weights
+            packed_routed = (pack_fp4_w13_lanes(w1, w3), pack_mx_b_scale_banks(interleave_w13(s1, s3)),
+                             pack_fp4_panels(w2, ROUTED_W2_N_TILE), pack_mx_b_scale_banks(s2))
+            packed_shared = [tensor for pair in shard(shared, rank) for tensor in packed(pair)]
+            local = local_route_indices(indices, placement, experts, world, rank)
+            partials.append(golden_moe_partial(x, local, coefficients, packed_routed, packed_shared))
+        actual = golden_mesh(partials).float()
+        outputs[placement] = actual
+        if exact:
+            torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+        else:
+            assert ((actual - ref).abs() <= rounding).all()
+    if not exact:
+        for placement in (EP, EP_REP2, FULL):
+            assert ((outputs[placement] - outputs[TP]).abs() <= 2 * rounding).all()
+
+
 def check_moe():
     inter = FLASH.moe_intermediate_size
     experts = 7
@@ -242,6 +380,11 @@ if __name__ == "__main__":
     check_fp4_panels()
     print("E2M1 nibble order, signed zero and batched N-panel round trips passed", flush=True)
     check_w13_lanes()
-    print("W13 interleaved panels and both lane bursts matched logical weights", flush=True)
+    print("Interleaved gate/up panels and both lane bursts matched logical weights", flush=True)
+    test_mx4_weight_layout_roundtrip()
+    print("Reversible native MXFP4 layout round trips matched byte-for-byte", flush=True)
+    test_moe_placement_ownership()
+    test_moe_placement_balance()
+    test_moe_placement_numerics()
     check_moe()
     print("TP2/TP4/TP8 routed and shared experts matched dense Top-6 and Top-3 MoE with HC post", flush=True)
