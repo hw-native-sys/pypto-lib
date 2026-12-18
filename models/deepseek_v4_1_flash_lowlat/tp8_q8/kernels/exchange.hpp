@@ -311,7 +311,7 @@ __aicore__ inline void map_row(__ubuf__ bfloat16_t *x, __ubuf__ bfloat16_t *gamm
 // The preceding exchange leaves its own collapsed row and gamma in
 // this lane's UB. The global reduction still uses the original 20 tiles.
 // Only the private scale layout differs from the external PyPTO ABI.
-template <bool Store> __aicore__ inline void normalize_row(args_t a, int worker, int rows) {
+__aicore__ inline void normalize_row(args_t a, int worker, int rows, bool save) {
     const int token = worker / 8, lane = worker % 8;
     if (token >= rows)
         return;
@@ -326,7 +326,7 @@ template <bool Store> __aicore__ inline void normalize_row(args_t a, int worker,
             (__ubuf__ bfloat16_t *)rms_bf, (row)rms_y, (__ubuf__ uint16_t *)rms_code,
             (__ubuf__ float *)rms_inv, blocks);
     order<PIPE_V, PIPE_MTE3>();
-    if constexpr (Store)
+    if (save)
         to_gm((bytes)(arg<bfloat16_t>(a, 3) + start), rms_bf, 1, width * 2, width * 2);
     to_gm(arg(a, 4) + start, rms_y, 1, width, width);
     to_gm(arg(a, 5) + start / 32, rms_code, 1, width / 32, width / 32);

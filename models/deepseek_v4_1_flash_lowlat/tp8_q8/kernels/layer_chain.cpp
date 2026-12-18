@@ -211,7 +211,6 @@ __aicore__ inline void finish_latent(args_t a, int group, int lane) {
     const bool query = group < 20;
     const int col = query ? group : group - 20;
     int stride = query ? dense::Q : dense::KV;
-    set_intra_block(PIPE_S, 6);
     wait_intra_block(PIPE_V, 1);
     dense::round64((__ubuf__ float *)dense::Result, (__ubuf__ uint16_t *)dense::Out,
                    (__ubuf__ float *)dense::Stat);
@@ -280,14 +279,6 @@ __aicore__ inline void finish_q(args_t a, int group, int lane, args_t attention)
 #undef MX_CODE
 #define MX_CODE(dst, peak, mask) MX_ROUNDED_CODE(dst, peak, mask)
 #include "exchange.hpp"
-#define kernel_entry inline stack_norm
-#define get_block_idx(a) (2 * get_block_idx(a) + get_sub_block_id(a))
-// Limit the mantissa shortcut to the BF16-rounded norm input.
-#undef MX_CODE
-#define MX_CODE(dst, peak, mask) MX_ROUNDED_CODE(dst, peak, mask)
-#include "carry_norm.hpp"
-#undef get_block_idx
-#undef kernel_entry
 
 namespace fast::stacked {
 using stamps = __gm__ uint32_t *;
@@ -363,9 +354,16 @@ __aicore__ inline void warm_start(args_t frame, bool tail) {
 
 // Keep this option local to a binary. Outlining limits how many vector
 // call descriptors the scalar compiler can hoist across layer iterations.
-#define LAYER_ARGS , bool tail, bool draft, bool warm, bool next, bool capture, bool fresh
+// Vector code distinguishes a local continuation (1) from a following
+// index projection (2), which also consumes the BF16 rows.
+#ifdef __DAV_VEC__
+#define LAYER_ARGS , bool tail, bool draft, int next, bool capture, bool fresh
 #define LAYER_VALUES                                                                                         \
-    , tail && !i, draft, i > 0, i + 1 < n || adjacent, first == 36 && i < 3, !i && first > 1 && first < 40
+    , !i, draft, i + 1 < n ? 1 : (adjacent ? 2 : 0), first == 36 && i < 3, !i && first > 1 && first < 40
+#else
+#define LAYER_ARGS , bool tail, bool draft, bool next, bool capture, bool fresh
+#define LAYER_VALUES , !i, draft, i + 1 < n || adjacent, first == 36 && i < 3, !i && first > 1 && first < 40
+#endif
 __attribute__((noinline)) __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS);
 // A layer with new sparse indices consumes exactly the same initial
 // Q/KV and HC projections. Keep its producer-resident W2 collapse in
@@ -399,9 +397,8 @@ __attribute__((noinline)) __aicore__ inline void index_front(args_t frame, int g
     const int worker = group * 2 + lane;
     if (time)
         time += (32 + worker) * 16;
+    // Normalization now precedes this call. Retain both trace slots.
     mark(time, 1);
-    mesh::normalize_row<true>(op(frame, 0), worker, 8);
-    barrier<1>();
     mark(time, 2);
     if (group < 28)
         finish_latent(op(frame, 1), group, lane);
@@ -424,9 +421,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     using namespace fast;
     auto frame = (args_t)args[6];
     int n = (int)args[7], first = (int)args[8];
-    bool tail = first < 37 || first >= 40;
     bool draft = first >= 40;
-    stacked::warm_start(frame, tail);
+    stacked::warm_start(frame, true);
     int group = get_block_idx(args);
     int lane = 0;
 #ifdef __DAV_VEC__
@@ -478,6 +474,9 @@ __aicore__ inline void save_hidden(args_t views, int worker) {
 }
 #endif
 __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
+    // In this schedule a Q_A call in layer() always has a previous
+    // W2 in the same launch. The first layer instead consumes a WO_B
+    // or starts directly at the indexed attention projection.
     auto ctrl = get_ctrl();
     auto time = (stamps)frame[23];
 #ifdef __DAV_CUBE__
@@ -519,16 +518,13 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
                 bool q = group < 20;
                 set_ctrl(mxctrl);
                 panel<5120, 64, 512, 6>(arg(qkv, 0), arg(qkv, 1), arg(qkv, q ? 2 : 4), arg(qkv, q ? 3 : 5),
-                                        q ? group : group - 20, warm);
+                                        q ? group : group - 20, true);
                 dense::post<64>();
             } else {
                 set_ctrl(hfctrl);
-                if (warm) {
-                    auto stage = op(frame, 6);
-                    early_hc::project(arg<uint32_t>(stage, 0), arg<uint32_t>(stage, 1), arg<float>(stage, 2),
-                                      group - 28, true);
-                } else
-                    hc::partial<0, 24>(op(frame, 6), group - 28);
+                auto stage = op(frame, 6);
+                early_hc::project(arg<uint32_t>(stage, 0), arg<uint32_t>(stage, 1), arg<float>(stage, 2),
+                                  group - 28, true);
                 pipe_barrier(PIPE_ALL);
                 send2<PIPE_S>(5);
             }
@@ -543,11 +539,6 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
             recv2<PIPE_S>(3);
             set_ctrl(ctrl);
 #else
-            if (warm)
-                mesh::normalize_row<false>(op(frame, 0), worker, draft ? 7 : 8);
-            else if (worker < 41)
-                stack_norm(op(frame, 0));
-            barrier<1>();
             mark(time, 1);
             // HC planes are consumed by the later residual. Only Q and KV
             // producers need to close the first normalization barrier.
@@ -702,7 +693,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     if (group >= MixFirst)
         set_intra_block(PIPE_S, 5);
     mark(time, 8);
-    mesh::normalize_row<true>(op(frame, 9), worker, draft ? 7 : 8);
+    mesh::normalize_row(op(frame, 9), worker, draft ? 7 : 8, true);
     barrier<6>();
     if (group < MixFirst)
         set_intra_block(PIPE_S, 6);
@@ -788,5 +779,21 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     recv2<PIPE_S>(3);
 #endif
     mark(time, 15);
+#ifdef __DAV_VEC__
+    // The current lane already owns the next collapse and gamma.
+    // W2 released the statistics above. Normalize before crossing
+    // the layer call and allow the HC Cubes to advance independently.
+    if (next) {
+        mesh::normalize_row(op(frame + Pitch, 0), worker, draft ? 7 : 8, next == 2);
+        ffts_cross_core_sync(PIPE_MTE3, (1u << 8) | 1u);
+        // The Q_A and KV Cubes wait for both Vector producers on event
+        // six. Complete the common row barrier on the same pipe as the
+        // stores, so each caller can load the next frame during the wait.
+        // The first lane-local VF depends on the projection's FIX result.
+        wait_flag_dev(PIPE_MTE3, 1);
+        if (group < 28)
+            set_intra_block(PIPE_MTE3, 6);
+    }
+#endif
 }
 } // namespace fast::stacked
