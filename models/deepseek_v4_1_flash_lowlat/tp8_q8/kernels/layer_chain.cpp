@@ -31,7 +31,6 @@
 // During compaction, start the guaranteed W13 prefix. The two Vector
 // siblings retire pairs of results from the six-stage W2 ring in order.
 #define W13_HEAD_START
-#define W13_PRIME
 #ifdef __DAV_CUBE__
 #define W13_SEGMENTS
 #endif
@@ -60,8 +59,6 @@
 #define AO_STAGE_A
 #define W2_STAGE_SHARED
 #define STACK_OPEN_SHARED
-#define W13_BEGIN_K 2
-#define W13_BEGIN_SECOND
 #define W13_EARLY_SCALES
 #define W13_KEEP_A
 #define OVERLAP_SCALES
@@ -759,7 +756,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     if (next)
         warm_start(frame + Pitch, false);
     stack_expert(op(frame, 17));
-#if defined(W13_BEGIN_K) && defined(__DAV_CUBE__)
+#ifdef __DAV_CUBE__
     set_ctrl(ctrl);
 #endif
     mark(time, 13);

@@ -115,7 +115,7 @@ __aicore__ inline void prefetch_scales(bytes sw, int worker, int job, index_list
     signal<PIPE_MTE2, PIPE_MTE1>(phase);
 }
 #endif
-#ifdef W13_BEGIN_K
+#ifdef W13_HEAD_START
 // Full packets arrive as two independent 64 KiB halves. The tail of
 // an expert pair still interleaves both producers in every K panel.
 __aicore__ inline void wait_half(int ring, int sub, bool twin) {
@@ -127,9 +127,9 @@ __aicore__ inline void wait_half(int ring, int sub, bool twin) {
 // The first six target slots (three in the draft) are distinct even
 // before compaction. Start only work whose mapping is final. Packets
 // zero and one always have successors in the three-page ring, even if
-// this group has just one job. No credit depends on the final count.
-constexpr int Primed = W13_BEGIN_K;
-static_assert(Primed >= 1 && Primed <= 2 && Group == 4 && Depth == 3 && PerJob == 5);
+// this group has just one job. Packet two needs a second job.
+constexpr int Primed = Depth;
+static_assert(Group == 4 && Depth == 3 && PerJob == 5);
 __aicore__ inline void begin_projection(int worker) {
     const bool twin = worker % 9 == 8;
     take<PIPE_MTE2, PIPE_MTE1>(0);
@@ -138,13 +138,15 @@ __aicore__ inline void begin_projection(int worker) {
         const int p = k & 1, b = p * B, ring = k / Group, sub = k % Group;
         if (k >= 2)
             take<PIPE_M, PIPE_MTE1>(p);
+        if (k == 2 * Group)
+            a_packets<Step, Group>(k * Step * 16, L1A + k * Step * 16, L1Sa + k * (Step / 2));
         load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)(uint64_t)L1Sb, 0, k * (Step / 64), N / 16, Step / 64,
                            K / 64, Step / 64);
         wait_half(ring, sub, twin);
         load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b,
                         (__cbuf__ int8_t *)(uint64_t)(L1B + ring * Chunk + sub * B), 0, 0, N / 16, Step / 32,
                         N / 16, N / 16, false);
-        if (sub + 1 == Group)
+        if (sub + 1 == Group && ring + Depth < PerJob)
             send2<PIPE_MTE1>(ring);
         order<PIPE_MTE1, PIPE_M>(p);
         dot<Step, N>(0, k * Step * 16, b, k == 0);
@@ -173,6 +175,10 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
     to_l1(L1Sa, sx, K / 2);
 #endif
 #ifdef OVERLAP_SCALES
+    // The third packet is reused only if another job follows. Defer
+    // the third L1 release until the number of active jobs is known.
+    if (first_ready && jobs > 1)
+        send2<PIPE_MTE1>(2);
     if (!first_ready && jobs)
         prefetch_scales(sw, block_id, 0, route, used);
 #endif
@@ -357,6 +363,24 @@ __aicore__ inline void begin_weights(bytes w, index_list first, int group, int l
         transfer_half(1, lane, Expand + Chunk / 2);
     set_intra_block(PIPE_MTE3, 1);
     signal<PIPE_MTE3, PIPE_V>(1);
+    // Packet two was part of packet one's 64 KiB transfer. Consume
+    // it now, before reusing the first raw pages or reading coefficients.
+    take<PIPE_MTE3, PIPE_V>(0);
+    unpack<Chunk / 2>((row)(Raw + Chunk / 2), (row)Table, (row)Expand);
+    signal<PIPE_V, PIPE_MTE2>(2);
+    order<PIPE_V, PIPE_MTE3>(2);
+    if (twin)
+        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + 2 * Chunk + lane * 1024), (row)Expand, 0, Group * 16, 32, 0,
+                          32);
+    else
+        transfer_half(2, lane, Expand);
+    set_intra_block(PIPE_MTE3, 2);
+    signal<PIPE_MTE3, PIPE_V>(0);
+    // The raw pages of both expanded packets can already serve the
+    // end of the same 5120-channel job. No later expert ID is needed.
+    take<PIPE_V, PIPE_MTE2>(0);
+    take<PIPE_V, PIPE_MTE2>(1);
+    to_ub(Raw, w + offset + 3 * (Chunk / 4), Chunk / 2, ROUTED_READ_HINT);
 }
 #endif
 __aicore__ inline void swiglu(__ubuf__ float *pair, __ubuf__ float *hid, int slot0 = 0, int slot1 = 0) {
@@ -519,7 +543,7 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
     static_assert(Data - Hidden >= 48 * 64);
     if (launches)
         to_ub(Hidden, coeff, used * 64);
-#ifdef W13_PRIME
+#ifdef W13_HEAD_START
     if (!early)
         make_lut((row)Table);
 #else
@@ -578,21 +602,27 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
 #ifndef W13_CURSOR
             int packet = t % PerJob;
 #endif
+#ifdef W13_HEAD_START
+            if (t >= Depth && (!early || t >= PerJob))
+                take<PIPE_V, PIPE_MTE2>(ring);
+#else
             if (t >= Depth)
                 take<PIPE_V, PIPE_MTE2>(ring);
+#endif
 #ifdef W13_CURSOR
             int offset = base + packet * (Chunk / 4);
 #else
             int offset = ((col * 2 + slice) * PerJob + packet) * (Chunk / 4);
 #endif
-#if defined(W13_HEAD_START)
-            if (!early || t >= EarlyChunks)
-#endif
+#ifdef W13_HEAD_START
+            if (!early || t >= PerJob)
                 to_ub(Raw + ring * Chunk / 4, w + offset, Chunk / 4, ROUTED_READ_HINT);
-#ifdef W13_BEGIN_SECOND
-            if (!early || t >= 2)
-#endif
+            if (!early || t >= EarlyChunks)
                 signal<PIPE_MTE2, PIPE_V>(ring);
+#else
+            to_ub(Raw + ring * Chunk / 4, w + offset, Chunk / 4, ROUTED_READ_HINT);
+            signal<PIPE_MTE2, PIPE_V>(ring);
+#endif
         }
         if (t == 0)
             take<PIPE_MTE2, PIPE_V>(5);
@@ -602,9 +632,26 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
 #else
             int k = t - Lead, ring = k % Depth, buf = k % 2;
 #endif
-#ifdef W13_BEGIN_SECOND
+#ifdef W13_HEAD_START
             if (early && k < 2)
                 continue;
+            if (early && k == 2) {
+                if (jobs == 1) {
+                    // A single job's third raw page feeds W2 slots
+                    // four and five. Consume the unused refill credit.
+                    take<PIPE_V, PIPE_MTE2>(2);
+                    constexpr int bytes_per_lane = 288 * 160 / 4;
+#pragma unroll
+                    for (int slot = 4; slot <= 5; ++slot)
+                        if (slot < used) {
+                            const int expert = route[slot];
+                            const int offset =
+                                (expert * 32 + block_id) * (320 * 160 / 2) + lane * bytes_per_lane;
+                            to_ub(Raw + slot * 16384, next_weight + offset, bytes_per_lane, ROUTED_READ_HINT);
+                        }
+                }
+                continue;
+            }
 #endif
             int dst = Expand + buf * Chunk / 2;
             take<PIPE_MTE2, PIPE_V>(ring);
