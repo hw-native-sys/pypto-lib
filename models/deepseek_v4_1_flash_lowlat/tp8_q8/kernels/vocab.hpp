@@ -103,3 +103,93 @@ __aicore__ inline void store(__gm__ bfloat16_t *y, int tile) {
 }
 #endif
 } // namespace fast::vocab
+
+// Keep one rank-local Markov matrix in L1 until all seven draws finish.
+namespace fast::next {
+constexpr int W = 16160, K = 256, Part = 512, Last = W - 31 * Part, Tokens = 7;
+static_assert(Last == 288 && Last % 16 == 0);
+constexpr int A = Part * K * 2;
+constexpr int RankArg = 9;
+#ifdef __DAV_CUBE__
+template <int Offset> __aicore__ inline void run(args_t args, int tile) {
+    int rank = (int)args[Offset];
+    int n = tile == 31 ? Last : Part;
+    SetLoop3Para();
+    set_mte2_nz_para((uint64_t(Part) << 32) | (1ULL << 16) | 1);
+    auto matrix = arg<uint16_t>(args, 3) + (rank * W + tile * Part) * K;
+    copy_gm_to_cbuf_multi_nd2nz((__cbuf__ uint16_t *)0, matrix, 0, K * 2, 0, n, K, 0, false);
+    set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
+    auto anchor = arg<int64_t>(args, 1);
+    dcci((__gm__ void *)anchor, cache_line_t::SINGLE_CACHE_LINE);
+    int token = (int)*(volatile __gm__ int64_t *)anchor;
+    for (int t = 0; t < Tokens; ++t) {
+        if (!t) {
+            const int valid = (unsigned)token < 129280 ? token : 0;
+            auto in = arg<uint16_t>(args, 2) + K * valid;
+            copy_gm_to_cbuf_multi_nd2nz((__cbuf__ uint16_t *)A, in, 0, 0, 0, 16, K, 0, false);
+            order<PIPE_MTE2, PIPE_MTE1>();
+        } else
+            wait_intra_block(PIPE_MTE1, 16 + 5);
+        load_cbuf_to_ca((__ca__ uint16_t *)0, (__cbuf__ uint16_t *)A, 0, 0, 1, K / 16, 1, 1, false);
+        // The entire vocabulary shard stays in L1 for all seven
+        // iterations. Split independent columns, never the K reduction.
+        constexpr int Panel = 64;
+        for (int c = 0; c < n; c += Panel) {
+            const int slot = (c / Panel) & 1;
+            const int width = n - c < Panel ? n - c : Panel;
+            auto b = (__cb__ uint16_t *)(uint64_t)(slot * Panel * K * 2);
+            if (c >= 2 * Panel)
+                take<PIPE_M, PIPE_MTE1>(slot);
+            load_cbuf_to_cb(b, (__cbuf__ uint16_t *)0, c / 16, 0, width / 16, K / 16, Part / 16, width / 16,
+                            false);
+            order<PIPE_MTE1, PIPE_M>(slot);
+            mad((__cc__ float *)(uint64_t)(16 * c * 4), (__ca__ bfloat16_t *)0, (__cb__ bfloat16_t *)b, 16, K,
+                width, 0, false, false, true);
+            if (c + 2 * Panel < n)
+                signal<PIPE_M, PIPE_MTE1>(slot);
+        }
+        order<PIPE_M, PIPE_FIX>();
+        give_result<Part, 1, 0>(0, 0);
+        set_intra_block(PIPE_FIX, 2);
+    }
+    wait_intra_block(PIPE_S, 16 + 6);
+}
+#endif
+} // namespace fast::next
+namespace fast::proposals {
+#ifdef __DAV_VEC__
+constexpr int Hidden = 5120, K = 256, V = 129280, W = V / 8;
+constexpr int Weight = 16384, Into = Weight + (Hidden + K) * 4;
+__aicore__ inline void zero_row(__ubuf__ float *out) {
+    __VEC_SCOPE__ {
+        auto alle = pset_b32(PAT_ALL);
+        vector_f32 zero;
+        vbr(zero, 0.f);
+        for (uint16_t i = 0; i < (W + 63) / 64; i++)
+            vsts(zero, out, 64 * i, NORM_B32, alle);
+    }
+}
+__aicore__ inline void confidence(__ubuf__ bfloat16_t *row0, __ubuf__ float *weight, __ubuf__ float *out) {
+    __VEC_SCOPE__ {
+        auto mask = pset_b32(PAT_ALL);
+        vector_f32 sum, fp, w, term, total, one;
+        vbr(sum, 0.f);
+        for (uint16_t i = 0; i < 84; i++) {
+            vector_bf16 frag;
+            vlds(frag, row0, i * 64, UNPK_B16);
+            vcvt(fp, frag, mask, PART_EVEN);
+            vlds(w, weight, i * 64, NORM);
+            vmul(term, fp, w, mask, MODE_ZEROING);
+            vadd(sum, sum, term, mask, MODE_ZEROING);
+        }
+        vcadd(total, sum, mask, MODE_ZEROING);
+        vmuls(total, total, -1.f, mask, MODE_ZEROING);
+        vexp(total, total, mask, MODE_ZEROING);
+        vadds(total, total, 1.f, mask, MODE_ZEROING);
+        vbr(one, 1.f);
+        vdiv(total, one, total, mask, MODE_ZEROING);
+        vsts(total, out, 0, ONEPT_B32, pset_b32(PAT_VL1));
+    }
+}
+#endif
+} // namespace fast::proposals

@@ -115,8 +115,8 @@ def repeat_step(code, signal, fid, mail_index):
     check.add_output(ext_mesh_signal);
     check.add_inout(ext_engram_signal);
     check.add_inout(ext_lookup_signal);
-    check.add_output(ext_sampling_logits_done);
-    check.add_output(ext_markov_logits_done);
+    check.add_inout(ext_sampling_logits_done);
+    check.add_inout(ext_markov_logits_done);
     check.add_scalar(mesh_signal_ctx);
     check.add_scalar(rank);
     check.add_scalar(int32_t({world}));

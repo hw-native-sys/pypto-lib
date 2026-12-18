@@ -58,16 +58,14 @@ from ..decode_metadata import (
     commit_drafts,
     decode_publish,
     prepare_rejection_proposals,
-    store_proposal_probs,
 )
 from ..decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
 from ..dspark_drafter import MAIN_IN
 from ..engram import ENGRAM_K, ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL
 from ..hc import hc_head_norm, hc_head_norm_store
-from ..lm_head import SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals, lm_head
-from ..markov import LOGIT_ROWS, MARKOV_RANK, markov_propose
+from ..lm_head import SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals
+from ..markov import LOGIT_ROWS, MARKOV_RANK
 from ..rope_tables import ROPE_ROWS_DYN
-from ..sample import dspark_rejection_sample
 from ..target_layers import (
     C2A_SOURCE_COUNT,
     COMPRESSED_SOURCE_UNITS,
@@ -95,7 +93,7 @@ from .decode_metadata import decode_accept, decode_prepare
 from .dspark_drafter import dspark_drafter
 from .engram import COLUMNS, MAP, N0, N1, fetch_ngrams
 from .layout import DEFAULT_CAPACITY
-from .lm_head import draft_head, select_for_head, target_head
+from .lm_head import draft_head, sample_draft, sample_target, select_for_head, target_head
 from .target_layers import decode_fwd
 
 
@@ -453,40 +451,29 @@ def decode_fwd_rank(
     hc_head_norm(
         sample_hidden, sample_pre_mix, final_norm_weight, sample_normalized, TARGET_ROWS, worker_limit=64
     )
-    if not full_distributions:
-        sample_rows = select_for_head(sample_normalized, sample_row_indices)
+    sample_rows = select_for_head(sample_normalized, sample_row_indices)
     proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
     prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
     if full_distributions:
-        # An eight-step replay advances by the actual number of accepted
-        # tokens. Each draw is for the successor of the live input row.
-        draw_at = pl.create_tensor([TARGET_ROWS], dtype=pl.INT32)
-        for owner in pl.spmd(1, name_hint="sample_positions"):
-            for row in pl.range(owner, TARGET_ROWS):
-                pl.write(draw_at, [row], pl.cast(pl.read(local_position_ids, [row]) + 1, pl.INT32))
-        logits = pl.create_tensor([PADDED_ROWS, VOCAB], dtype=pl.FP32)
-        lm_head(
-            sample_normalized,
-            lm_head_weight,
-            sample_row_indices,
-            logits,
-            sampling_logits_window,
-            sampling_logits_done,
-            rank,
-            TARGET_ROWS,
-        )
-        dspark_rejection_sample(
-            logits[:TARGET_ROWS, :],
-            active_widths,
-            proposals,
-            state_meta,
-            sampling_temperatures,
-            sampling_top_ks,
-            sampling_top_ps,
-            sampling_seeds,
-            draw_at,
-            target_sampled_ids,
-        )
+        candidate_weights = pl.create_tensor([TARGET_ROWS, VOCAB], dtype=pl.FP32)
+        with pl.spmd(32, name_hint="sample_verify", sync_start=True):
+            sample_target(
+                sample_rows,
+                lm_head_weight,
+                proposals,
+                local_position_ids,
+                sampling_temperatures,
+                sampling_top_ks,
+                sampling_top_ps,
+                sampling_seeds,
+                state_meta,
+                sampling_logits_window,
+                sampling_logits_done,
+                candidate_weights,
+                target_sampled_ids,
+                rank,
+                pl.cast(TP_SIZE, pl.INT32),
+            )
     else:
         with pl.spmd(32, name_hint="verify_vocab", sync_start=True):
             target_head(
@@ -598,39 +585,35 @@ def decode_fwd_rank(
         markov_rows,
         worker_limit=64,
     )
+    selected_rows = select_for_head(markov_normalized, markov_row_indices)
     if full_distributions:
-        base = pl.create_tensor([LOGIT_ROWS, VOCAB], dtype=pl.FP32)
-        lm_head(
-            markov_normalized,
-            markov_lm_head_weight,
-            markov_row_indices,
-            base,
-            markov_logits_window,
-            markov_logits_done,
-            rank,
-            DSPARK_QUERY_WIDTH,
-        )
-        row_scores = pl.reshape(base[:markov_rows, :], [markov_batch, DSPARK_QUERY_WIDTH, VOCAB])
-        distribution = pl.create_tensor([markov_batch, DSPARK_QUERY_WIDTH * VOCAB], dtype=pl.FP32)
-        markov_propose(
-            row_scores,
-            draft_head_hidden,
-            anchor_ids,
-            markov_markov_w1,
-            markov_markov_w2,
-            markov_confidence_weight,
-            sampling_temperatures,
-            sampling_top_ks,
-            sampling_top_ps,
-            sampling_seeds,
-            first_query_positions,
-            draft_ids,
-            confidences,
-            distribution,
-        )
-        store_proposal_probs(slot_ids, generations, state_meta, distribution)
+        weights = pl.create_tensor([DSPARK_QUERY_WIDTH, VOCAB], dtype=pl.FP32)
+        with pl.spmd(32, name_hint="sampled_vocab", sync_start=True):
+            sample_draft(
+                markov_lm_head_weight,
+                draft_head_hidden,
+                markov_confidence_weight,
+                sampling_temperatures,
+                sampling_top_ks,
+                selected_rows,
+                anchor_ids,
+                markov_markov_w1,
+                markov_markov_w2,
+                first_query_positions,
+                sampling_top_ps,
+                sampling_seeds,
+                slot_ids,
+                generations,
+                markov_logits_window,
+                markov_logits_done,
+                state_meta,
+                draft_ids,
+                confidences,
+                weights,
+                rank,
+                pl.cast(TP_SIZE, pl.INT32),
+            )
     else:
-        selected_rows = select_for_head(markov_normalized, markov_row_indices)
         with pl.spmd(32, name_hint="propose_vocab", sync_start=True):
             draft_head(
                 markov_lm_head_weight,

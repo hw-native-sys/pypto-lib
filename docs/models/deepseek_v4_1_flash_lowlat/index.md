@@ -103,7 +103,7 @@ export PYPTO_BUILD_JOBS=2
 python3 -m "$module.build" --resident-q8 --output "$BUILD"
 ```
 
-Choose a fresh directory for `BUILD`. This host-only command builds both PyPTO graphs and a shared weight placement kernel. The default image uses fused greedy heads. The `sampled/` image retains full distributions for rejection sampling. Files named `rank0.layout` through `rank7.layout` describe template input layouts and persistent communication windows. Pass `--max-seq-len N` to generate a template for a particular allocation. The default template holds 132,000 positions.
+Choose a fresh directory for `BUILD`. This host-only command builds both PyPTO graphs and a shared weight placement kernel. The default image uses fused greedy heads. The `sampled/` image uses [two mixed kernels](kernel_support.md#full-distribution-sampling) for verification and proposal generation, retaining full distributions for rejection sampling. Files named `rank0.layout` through `rank7.layout` describe template input layouts and persistent communication windows. Pass `--max-seq-len N` to generate a template for a particular allocation. The default template holds 132,000 positions.
 
 ### Bind the prefix
 

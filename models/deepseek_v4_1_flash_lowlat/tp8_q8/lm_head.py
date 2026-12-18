@@ -6,15 +6,13 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Fused greedy vocabulary heads and cooperative filtering of full distributions."""
+"""Fused greedy and full-distribution TP8 vocabulary heads."""
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from ..config import FLASH, T_PAD, D
+from ..config import T_PAD, D
 from . import INCLUDES, KERNELS
-
-VOCAB = FLASH.vocab_size
 
 
 @pl.jit.extern(
@@ -75,29 +73,60 @@ def select_for_head(hidden: pl.Tensor, indices: pl.Tensor):
     return selected
 
 
-@pl.jit.extern(core_type="aiv", source=KERNELS / "filter_rows.cpp", include_dirs=INCLUDES)
-def filter_rows(
-    logits: pl.Tensor,
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "sample_target.cpp",
+    aiv_source=KERNELS / "sample_target.cpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def sample_target(
+    selected: pl.Tensor,
+    weight: pl.Tensor,
+    proposals: pl.Tensor,
+    positions: pl.Tensor,
     temperatures: pl.Tensor,
     top_ks: pl.Tensor,
     top_ps: pl.Tensor,
-    filtered: pl.Out[pl.Tensor],
-    work: pl.Out[pl.Tensor],
-    rows: pl.Scalar[pl.INT32],
+    seeds: pl.Tensor,
+    state: pl.Tensor,
+    win: pl.InOut[pld.DistributedTensor],
+    done: pl.InOut[pld.DistributedTensor],
+    scratch: pl.Out[pl.Tensor],
+    decisions: pl.Out[pl.Tensor],
+    rank: pl.Scalar[pl.INT32],
+    size: pl.Scalar[pl.INT32],
 ): ...
 
 
-@pl.jit.inline(auto_scope=False)
-def filter_scores(
-    logits: pl.Tensor,
-    temperatures: pl.Tensor,
-    top_ks: pl.Tensor,
-    top_ps: pl.Tensor,
-    rows: pl.constexpr,
-):
-    """Filter eight verification rows or one dependent Markov proposal."""
-    filtered = pl.create_tensor([rows, VOCAB], dtype=pl.FP32)
-    work = pl.create_tensor([rows, 8192], dtype=pl.FP32)
-    with pl.spmd(64, sync_start=True, name_hint="filter_scores"):
-        filter_rows(logits, temperatures, top_ks, top_ps, filtered, work, pl.cast(rows, pl.INT32))
-    return filtered
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=KERNELS / "sample_draft.cpp",
+    aiv_source=KERNELS / "sample_draft.cpp",
+    include_dirs=INCLUDES,
+    dual_aiv_dispatch=True,
+)
+def sample_draft(
+    weight: pl.Tensor,
+    hidden: pl.Tensor,
+    confidence_weight: pl.Tensor,
+    temperature: pl.Tensor,
+    top_k: pl.Tensor,
+    selected: pl.Tensor,
+    anchor: pl.Tensor,
+    w1: pl.Tensor,
+    w2: pl.Tensor,
+    pos: pl.Tensor,
+    top_p: pl.Tensor,
+    seeds: pl.Tensor,
+    slots: pl.Tensor,
+    generations: pl.Tensor,
+    win: pl.InOut[pld.DistributedTensor],
+    done: pl.InOut[pld.DistributedTensor],
+    state: pl.InOut[pl.Tensor],
+    draft: pl.Out[pl.Tensor],
+    confidence: pl.Out[pl.Tensor],
+    weights: pl.Out[pl.Tensor],
+    rank: pl.Scalar[pl.INT32],
+    size: pl.Scalar[pl.INT32],
+): ...

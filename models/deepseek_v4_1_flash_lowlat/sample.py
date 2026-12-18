@@ -18,11 +18,7 @@ if __name__ == "__main__" and not __package__:
 
 import pypto.language as pl
 
-from .config import DECODE_SEQ, RESIDENT_Q8
 from .config import FLASH as M
-
-if RESIDENT_Q8:
-    from .tp8_q8.lm_head import filter_scores
 
 # model config
 VOCAB = M.vocab_size
@@ -821,11 +817,8 @@ def dspark_rejection_sample(
     worker_limit = pl.min(SAMPLE_WORKERS_TILE, pl.system.available_aiv_count())
     workers = pl.min(rows, worker_limit)
     logits_grid = pl.reshape(logits, [rows * (VOCAB // ARGMAX_WIDTH_TILE), ARGMAX_WIDTH_TILE])
-    if RESIDENT_Q8:
-        filtered_logits = filter_scores(logits, temperatures, top_ks, top_ps, DECODE_SEQ)
-    else:
-        filtered_logits = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
-        probabilities = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
+    filtered_logits = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
+    probabilities = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
     residual_weights = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
     for worker in pl.spmd(workers, name_hint="dspark_verify_rows"):
         live_rows = pl.max(1, pl.read(active_widths, [0]))
@@ -834,23 +827,19 @@ def dspark_rejection_sample(
             temperature = pl.read(temperatures, [row])
             decision_flag = pl.cast(0, pl.INT32)
             if temperature >= SAMPLING_EPS:
-                if RESIDENT_Q8:
-                    # The TP8 entry gives each of its eight rows a dedicated worker.
+                row_max = _row_max(logits, row)
+                top_k = pl.read(top_ks, [row])
+                top_p = pl.read(top_ps, [row])
+                if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
+                    _filter_logits(
+                        logits, row, filtered_logits, worker, probabilities,
+                        row_max, temperature, top_k, top_p, True, True,
+                    )
                     normalizer = _store_exp_weights(filtered_logits, residual_weights, worker)
                 else:
-                    row_max = _row_max(logits, row)
-                    top_k = pl.read(top_ks, [row])
-                    top_p = pl.read(top_ps, [row])
-                    if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
-                        _filter_logits(
-                            logits, row, filtered_logits, worker, probabilities,
-                            row_max, temperature, top_k, top_p, True, True,
-                        )
-                        normalizer = _store_exp_weights(filtered_logits, residual_weights, worker)
-                    else:
-                        normalizer = _verify_unfiltered_weights(
-                            logits, residual_weights, worker, row, row_max, temperature,
-                        )
+                    normalizer = _verify_unfiltered_weights(
+                        logits, residual_weights, worker, row, row_max, temperature,
+                    )
                 seed = pl.read(seeds, [row])
                 position = pl.read(positions, [row])
                 if slot >= 0:
@@ -961,7 +950,6 @@ if __name__ == "__main__":
     import argparse
 
     import torch
-
     from golden import run
 
     from .validation import operator_specs
