@@ -25,9 +25,11 @@ from pathlib import Path
 import torch
 
 from golden.runner import (
+    _build_rank_start_adapter,
     _dispatch,
     _is_l3,
     _packed_resident_inputs,
+    _rank_start_supported,
     _reload_from_dir,
     _run_l3_resident,
     _sealed_input,
@@ -63,18 +65,30 @@ def _stage_windows(sources, directory, live):
 
 
 @contextmanager
-def _slot(directory):
+def _slot(directory, count=1):
     slots = list(directory.iterdir())
+    if not 1 <= count <= len(slots):
+        raise ValueError(f"cannot reserve {count} of {len(slots)} slots")
     while True:
-        for path in slots:
-            with path.open("rb") as slot:
+        # Release a partial reservation before waiting for another attempt.
+        with ExitStack() as held:
+            remaining = count
+            for path in slots:
+                slot = held.enter_context(path.open("rb"))
                 try:
                     fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-                yield slot
-                return
+                remaining -= 1
+                if not remaining:
+                    yield held
+                    return
         time.sleep(0.1)
+
+
+def inflight_slots(slots, devices):
+    """A5 counts cards per sweep. A2/A3 counts concurrent entries."""
+    return _slot(slots / "inflight", devices if os.environ["PLATFORM"] == "a5" else 1)
 
 
 def _assemble(compiled, cfg):
@@ -85,7 +99,12 @@ def _assemble(compiled, cfg):
         if _is_l3(compiled):
             from pypto.runtime.distributed_runner import _assemble_chip_callables
 
-            _assemble_chip_callables(replay)
+            _, runtime, _ = _assemble_chip_callables(replay)
+            if cfg.platform == "a5" and _rank_start_supported(replay, cfg):
+                from simpler_setup.runtime_builder import RuntimeBuilder
+
+                host = RuntimeBuilder(cfg.platform).get_binaries(runtime).host_path
+                _build_rank_start_adapter(host, work_dir, device_gate=runtime == "host_build_graph")
             return asdict(compiled._distributed_config)
         replay.load()
     return None
@@ -100,7 +119,7 @@ def prepare_dispatch(count):
             distributed = _assemble(compiled, cfg)
             compiler.close()
             # Take capacity for the tensors before generating any harness inputs.
-            live.enter_context(_slot(slots / "inflight"))
+            live.enter_context(inflight_slots(slots, count))
             golden = live.enter_context(_slot(slots / "golden"))
             return partial(submit_dispatch, count, golden.close, distributed)
 

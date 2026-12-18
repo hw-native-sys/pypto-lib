@@ -18,18 +18,21 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import nullcontext
 from pathlib import Path
 
+from detect_changes import imports_run_operator
+
 
 def run_case(file, platform, log, slots):
     source = Path(file).read_text()
     count = re.search(r"#\s*ci:\s*devices=(\d+)", source)
     devices = int(count[1]) if count else 1
-    if devices < 1:
+    if devices not in (1, 2):
         raise ValueError(f"invalid device count in {file}")
     # Entries that drive the runtime themselves need the allocation for their whole CLI.
-    uses_harness = any(
+    tree = ast.parse(source, filename=file)
+    uses_harness = imports_run_operator(tree) or any(
         isinstance(node, ast.ImportFrom) and node.module in ("golden", "golden.runner")
         and any(name.name == "run" for name in node.names)
-        for node in ast.walk(ast.parse(source, filename=file))
+        for node in ast.walk(tree)
     )
     args = [file, "-p", platform]
     env = os.environ.copy()
@@ -43,9 +46,9 @@ def run_case(file, platform, log, slots):
         logical_devices = ",".join(str(rank) for rank in range(devices))
         cmd = [sys.executable, "-u", *args, "-d", logical_devices]
     else:
-        from ci_device import _slot
+        from ci_device import inflight_slots
 
-        admission = _slot(slots / "inflight")
+        admission = inflight_slots(slots, devices)
         cmd = ["bash", ".github/scripts/run_device_tests.sh", "--submit", str(devices), *args]
     with admission, log.open("wb") as stream:
         # Bound the whole entry, including host preparation and time in the device queue.
@@ -89,7 +92,7 @@ def main():
     golden_workers = int(os.environ.get("PYPTO_CI_DEVICE_WORKERS", "2"))
     if compile_workers < 1 or golden_workers < 1:
         raise ValueError("PYPTO_CI_COMPILE_WORKERS and PYPTO_CI_DEVICE_WORKERS must be positive")
-    inflight = 2 * golden_workers
+    inflight = 4 if platform == "a5" else 2 * golden_workers
     total = len(results)
     width = len(str(total))
     print(
