@@ -68,6 +68,8 @@ The target and draft read the input embedding locally. A single 16-lane lookup p
 
 The lane packs the 768 value bytes and 24 scale bytes into an 896-byte record. Each pair of bytes travels with the one-based step in the captured group and its complement. After checking the tags, the receiving lane copies the shards in rank order into the projection's two input tensors. The eight padding rows have zero payloads and E8M0 code 105, matching the original quantization floor.
 
+Each projection publishes to its own range of the Engram window. The gather waits for the projection and the peer notifications. It can overlap the preceding layer's residual update. The gate consumes both the gathered data and that residual, so it still waits for both producers.
+
 At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They check for missing Engram or vocabulary shards before resetting five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
 
 The router and shared projections publish their last FIX stores on tag 8. HC has a separate rendezvous on tag 9. The four HC Cubes contribute to tag 8 before starting their projection and the other Cubes contribute to tag 9 before theirs. Top-k can therefore start while the HC planes are still being written. The Vector lanes wait on MTE2 before reading the projection outputs.

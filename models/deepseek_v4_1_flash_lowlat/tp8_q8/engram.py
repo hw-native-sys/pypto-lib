@@ -86,7 +86,6 @@ def engram(
     signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
     ready: pl.Scalar[pl.TASK_ID],
-    comm_ready: pl.Scalar[pl.TASK_ID],
 ):
     """Project one layer, gather its K/V shards and gate the residual."""
     payload = pl.slice(source, [16, ENGRAM_K], [layer * 16, 0])
@@ -114,7 +113,9 @@ def engram(
             k_tile=1024,
         )
         kv = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
-        kv = engram_allgather(projected, window, signal, kv, rank, layer, comm_ready)
+        # The two projections publish to disjoint windows. Only the
+        # gate reads x, which orders it after the previous TP result.
+        kv = engram_allgather(projected, window, signal, kv, rank, layer, pl.system.task_invalid())
         result = _engram_gate_unmasked(kv, weight, x, out, tokens)
     else:
         result = ready

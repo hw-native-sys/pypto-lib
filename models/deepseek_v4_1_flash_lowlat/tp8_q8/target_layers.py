@@ -250,7 +250,6 @@ def decode_encoder(
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     memory_rows = pl.create_tensor([32, 65536], dtype=pl.BF16)
     previous_engram_gate = pl.system.task_invalid()
-    previous_mesh_done = pl.system.task_invalid()
     for layer in pl.range(0, 20):
         if layer == ENGRAM_LAYERS[0] or layer == ENGRAM_LAYERS[1]:
             with pl.scope():
@@ -271,7 +270,6 @@ def decode_encoder(
                     engram_signal,
                     rank,
                     previous_engram_gate,
-                    previous_mesh_done,
                 )
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -560,7 +558,7 @@ def decode_encoder(
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(
                 shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0]
             )
-            _m_out, _m_ids, _m_coeff, _m_cnt, _m_sh_s, _m_rt_s, previous_mesh_done = moe_tp(
+            _m_out, _m_ids, _m_coeff, _m_cnt, _m_sh_s, _m_rt_s, _m_done = moe_tp(
                 attention_hidden,
                 attention_pre_mix,
                 ffn_hc_fn,
