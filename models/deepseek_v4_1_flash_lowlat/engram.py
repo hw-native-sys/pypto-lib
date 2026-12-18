@@ -26,7 +26,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from .comm_mesh import clear_mesh_signals
+from .comm_mesh import clear_counter_signals
 from .config import FLASH as M
 from .config import T_DYN, T_PAD, TP_SIZE
 from .engram_sidecar import CONTROL_ROWS, LOOKUP_ROWS, WINDOW_ROWS, sidecar_include_dirs
@@ -951,7 +951,7 @@ def engram_rank(
         ready = engram(ids, table, scales, bank, 1, projection, projection_scale, gain, hidden, output[bank],
                        window, signal, rank, ready, pl.system.task_invalid(), mask_zero_rows=False, sidecar_state=sidecar_state)
     anchor = pl.reshape(output[1], [T_PAD * HC_MULT * D])
-    clear_mesh_signals(anchor, signal)
+    clear_counter_signals(anchor, signal)
     return output
 
 

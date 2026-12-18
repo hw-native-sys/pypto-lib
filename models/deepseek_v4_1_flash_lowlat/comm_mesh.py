@@ -721,6 +721,15 @@ def mesh_pull_hc_post_collapse(
 
 
 @pl.jit.inline
+def clear_counter_signals(completion_anchor: pl.Tensor, signal: pld.DistributedTensor):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_counter_signals"):
+        anchor = pl.read(completion_anchor, [0])
+        for peer in pl.range(TP_SIZE):
+            pl.write(signal, [peer, 0], pl.cast(0, pl.INT32))
+        pl.write(completion_anchor, [0], anchor)
+
+
+@pl.jit.inline
 def clear_mesh_signals(completion_anchor: pl.Tensor, mesh_signal: pld.DistributedTensor):
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_mesh_signals"):
         anchor = pl.read(completion_anchor, [0])

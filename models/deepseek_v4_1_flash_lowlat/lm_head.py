@@ -20,7 +20,7 @@ if __name__ == "__main__" and not __package__:
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from .comm_mesh import clear_mesh_signals
+from .comm_mesh import clear_counter_signals
 from .config import D, DSPARK_QUERY_WIDTH, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP
 from .markov import MARKOV_RANK, _markov_scores
 from .vocab_argmax import WINNER_WORDS, exchange_target_winners, fold_winner_records, vocab_panel_winner
@@ -262,9 +262,9 @@ def logits_rank(
     with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_proposal_scores", sync_start=True):
         scores = _markov_scores(logits, embedding, w2, scores, pl.cast(0, pl.INDEX))
     anchor = pl.reshape(scores, [T_PAD * VOCAB])
-    clear_mesh_signals(anchor, signal)
-    clear_mesh_signals(pl.reshape(target, [T_PAD * VOCAB]), target_signal)
-    clear_mesh_signals(pl.reshape(draft, [T_PAD * VOCAB]), draft_signal)
+    clear_counter_signals(anchor, signal)
+    clear_counter_signals(pl.reshape(target, [T_PAD * VOCAB]), target_signal)
+    clear_counter_signals(pl.reshape(draft, [T_PAD * VOCAB]), draft_signal)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_winner_signals"):
         winner = pl.read(winners, [0, 1])
         for peer in pl.range(TP_SIZE):

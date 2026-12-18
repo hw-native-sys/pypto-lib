@@ -423,8 +423,11 @@ def _inverse_rope_quant(
     attended: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32], payload: pl.Tensor, scales: pl.Tensor,
 ):
-    for worker in pl.spmd(LOCAL_H * MERGE_STRIPS_PER_HEAD, name_hint="inverse_rope_quant", allow_early_resolve=True):
-        _inverse_rope_strip(attended, cosine, sine, num_tokens, payload, scales, worker)
+    strips = LOCAL_H * MERGE_STRIPS_PER_HEAD
+    workers = pl.min(strips, pl.system.available_aiv_count())
+    for worker in pl.spmd(workers, name_hint="inverse_rope_quant", allow_early_resolve=True):
+        for item in pl.range(worker, strips, pl.tile.get_block_num()):
+            _inverse_rope_strip(attended, cosine, sine, num_tokens, payload, scales, item)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1132,9 +1135,12 @@ def o_proj_hc_post_partials(
         payload = pl.create_tensor([LOCAL_O_GROUPS * T_PAD, O_GROUP_IN], dtype=pl.FP8E4M3FN)
         scales = pl.create_tensor([LOCAL_O_GROUPS, T_PAD * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
         if use_split != 0:
-            for worker in pl.spmd(LOCAL_H * MERGE_STRIPS_PER_HEAD, name_hint="merge_inv_rope_quant", allow_early_resolve=True):
-                _merge_o_worker(split_partials, attn_sink, cosine, sine, num_tokens,
-                                payload, scales, worker, split_parts)
+            strips = LOCAL_H * MERGE_STRIPS_PER_HEAD
+            workers = pl.min(strips, pl.system.available_aiv_count())
+            for worker in pl.spmd(workers, name_hint="merge_inv_rope_quant", allow_early_resolve=True):
+                for item in pl.range(worker, strips, pl.tile.get_block_num()):
+                    _merge_o_worker(split_partials, attn_sink, cosine, sine, num_tokens,
+                                    payload, scales, item, split_parts)
         else:
             _inverse_rope_quant(attended, cosine, sine, num_tokens, payload, scales)
         _project_hc_post(
@@ -1251,15 +1257,20 @@ def projection_rank(
         query, window_ids, window, compressed_ids, compressed, sink, attended, num_tokens, compressed_keys=INDEX_TOPK,
     )
     if use_split != 0:
-        for worker in pl.spmd(LOCAL_H * MERGE_STRIPS_PER_HEAD, name_hint="inspect_merged_attention"):
-            head = worker // MERGE_STRIPS_PER_HEAD
-            col = worker % MERGE_STRIPS_PER_HEAD * MERGE_STRIP_COLS
-            strip = _merge_split_partials_strip(partials, sink, head, col, num_tokens, 5)
-            pl.store(strip, [0, head * HEAD_DIM + col], merged)
+        strips = LOCAL_H * MERGE_STRIPS_PER_HEAD
+        workers = pl.min(strips, pl.system.available_aiv_count())
+        for worker in pl.spmd(workers, name_hint="inspect_merged_attention"):
+            for item in pl.range(worker, strips, pl.tile.get_block_num()):
+                head = item // MERGE_STRIPS_PER_HEAD
+                col = item % MERGE_STRIPS_PER_HEAD * MERGE_STRIP_COLS
+                strip = _merge_split_partials_strip(partials, sink, head, col, num_tokens, 5)
+                pl.store(strip, [0, head * HEAD_DIM + col], merged)
     else:
-        for head in pl.spmd(LOCAL_H, name_hint="inspect_whole_attention"):
-            tile = pl.load(attended, [0, head * HEAD_DIM], [T_PAD, HEAD_DIM], valid_shape=[num_tokens, HEAD_DIM])
-            pl.store(pl.fillpad(tile, pad_value=pl.PadValue.zero), [0, head * HEAD_DIM], merged)
+        workers = pl.min(LOCAL_H, pl.system.available_aiv_count())
+        for worker in pl.spmd(workers, name_hint="inspect_whole_attention"):
+            for head in pl.range(worker, LOCAL_H, pl.tile.get_block_num()):
+                tile = pl.load(attended, [0, head * HEAD_DIM], [T_PAD, HEAD_DIM], valid_shape=[num_tokens, HEAD_DIM])
+                pl.store(pl.fillpad(tile, pad_value=pl.PadValue.zero), [0, head * HEAD_DIM], merged)
     output, scales = o_proj_hc_post_partials(
         attended, wa, sa, wb, sb, cos, sin, residual, post, comb, output, num_tokens,
         mesh_window, mesh_signal, rank, 1, TEST_TOKENS, post, attended, comb, False,
