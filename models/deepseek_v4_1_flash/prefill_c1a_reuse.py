@@ -19,6 +19,7 @@ from config import (
     CP_SIZE, PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
 )
 from flashmla import merge_prefill_indices, prefill_mla
+from rope_tables import rope_row_ids
 from qkv_proj_rope import (
     NATIVE_CORES,
     qa_kv_proj, prefill_q_norm, qb_proj,
@@ -70,8 +71,8 @@ def prefill_c1a_reuse(
     kv_work: pl.Tensor,
     merged_work: pl.Tensor,
     # Global KV metadata and cache.
-    kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    kv_rope_cos: pl.Tensor,
+    kv_rope_sin: pl.Tensor,
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
@@ -79,6 +80,7 @@ def prefill_c1a_reuse(
     output: pl.Tensor[[T_DYN, D], pl.BF16],
     mhc_payload: pl.Tensor,
     mhc_scales: pl.Tensor,
+    positions: pl.Tensor,
 ):
     """Project Q and window KV and attend to the previously selected main KV rows."""
     if kv_token_count > 0:
@@ -91,7 +93,8 @@ def prefill_c1a_reuse(
         history_rows = pl.tensor.dim(history_slots, 0)
         _window = prefill_window_kv(
             window_cache, history_slots, history_rows, projected, wkv_norm,
-            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.system.available_aiv_count(),
+            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX),
+            rope_positions=positions,
         )
 
         q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
@@ -106,9 +109,12 @@ def prefill_c1a_reuse(
             payload = pl.create_tensor([kv_token_count, Q_WIDTH], dtype=pl.FP8E4M3FN)
             scale_rows = (kv_token_count + 15) // 16 * 16
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+            cos = kv_rope_cos
+            sin = kv_rope_sin
+            chunk_positions = positions[0:0 + kv_token_count]
             prefill_mla(
                 query[:kv_token_count, :], merged_work[:kv_token_count, :], kv_work, attn_sink,
-                kv_rope_cos[:kv_token_count, :], kv_rope_sin[:kv_token_count, :], payload, scales, kv_token_count,
+                cos, sin, chunk_positions, payload, scales, kv_token_count,
             )
             output_rows = pl.cast(kv_token_count, pl.INDEX)
             o_proj(
@@ -193,6 +199,7 @@ def l2_prefill_c1a_reuse(
             merged_work, q_window_indices, q_gathered_indices, main_offset, active,
         )
     zero_bf16_padding(kv_hidden, active)
+    positions = rope_row_ids(pl.tensor.dim(kv_rope_cos, 0))
     prefill_c1a_reuse(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -202,6 +209,7 @@ def l2_prefill_c1a_reuse(
         window_cache,
         output,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
+        positions=positions,
     )
     zero_bf16_padding(output, active)
 
@@ -299,15 +307,15 @@ def prefill_c1a_reuse_cp(
     wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
     # Local Q metadata.
-    q_rope_cos: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
-    q_rope_sin: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
+    q_rope_cos: pl.Tensor,
+    q_rope_sin: pl.Tensor,
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     kv_work: pl.Tensor,
     merged_work: pl.Tensor,
     q_token_count: pl.Scalar[pl.INT32],
     # Global KV metadata and cache.
-    kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    kv_rope_cos: pl.Tensor,
+    kv_rope_sin: pl.Tensor,
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
@@ -321,6 +329,7 @@ def prefill_c1a_reuse_cp(
     output: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
     mhc_payload: pl.Tensor,
     mhc_scales: pl.Tensor,
+    q_positions: pl.Tensor,
 ):
     """Keep Q local, restore window KV in global order, and attend with all local Q rows."""
     capacity = pl.tensor.dim(output, 0)
@@ -337,6 +346,7 @@ def prefill_c1a_reuse_cp(
         projected, q_token_count, capacity, wkv_norm, q_rope_cos, q_rope_sin,
         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+        rope_positions=q_positions,
     )
     window_ready[0] = gathered
 
@@ -354,9 +364,12 @@ def prefill_c1a_reuse_cp(
             payload = pl.create_tensor([q_token_count, Q_WIDTH], dtype=pl.FP8E4M3FN)
             scale_rows = (q_token_count + 15) // 16 * 16
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+            cos = q_rope_cos
+            sin = q_rope_sin
+            chunk_positions = q_positions[0:0 + q_token_count]
             prefill_mla(
                 query[:q_token_count, :], merged_work[:q_token_count, :], kv_work, attn_sink,
-                q_rope_cos[:q_token_count, :], q_rope_sin[:q_token_count, :], payload, scales, q_token_count,
+                cos, sin, chunk_positions, payload, scales, q_token_count,
             )
             output_rows = pl.cast(q_token_count, pl.INDEX)
             o_proj(
@@ -462,6 +475,7 @@ def l2_prefill_c1a_reuse_cp(
             merged_work, q_window_indices, q_gathered_indices, main_offset, local_tokens,
         )
     zero_bf16_padding(kv_hidden, local_tokens)
+    q_positions = rope_row_ids(pl.tensor.dim(q_rope_cos, 0))
     prefill_c1a_reuse_cp(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -472,6 +486,7 @@ def l2_prefill_c1a_reuse_cp(
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
         output,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
+        q_positions=q_positions,
     )
     retire_prefill_signals(output, cp_hidden_arrived, cp_group_base, cp_rank, group_size=CP_SIZE, projected=True)
 

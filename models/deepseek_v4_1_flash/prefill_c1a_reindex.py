@@ -24,6 +24,7 @@ from prefill_indexer import (
     score_prefill_sparse_native,
 )
 from flashmla import merge_prefill_indices, prefill_mla
+from rope_tables import rope_row_ids
 from qkv_proj_rope import (
     NATIVE_CORES,
     qa_kv_proj, prefill_q_norm, qb_proj,
@@ -79,6 +80,7 @@ def prefill_c1a_reindex_index_chunk(
     chunk_pool_block_ids: pl.Tensor,
     chunk_topk_indices: pl.Tensor,
     active: pl.Scalar[pl.INT32],
+    positions: pl.Tensor,
 ):
     """Native DeepInfer sparse index scoring for one reindex query chunk.
 
@@ -96,6 +98,7 @@ def prefill_c1a_reindex_index_chunk(
         index_query, index_weights = prefill_index_query(
             qb_payload, qb_scales, chunk_hidden, chunk_rope_cos, chunk_rope_sin,
             w_index_q, w_index_q_scale, w_index_score, index_query_scale, active,
+            positions=positions,
         )
         # DeepInfer fixes the candidate pool width; independent inline-local dim symbols are not interchangeable.
         pool_capacity = INDEX_POOL_BLOCKS
@@ -143,8 +146,8 @@ def prefill_c1a_reindex(
     index_klen: pl.Tensor[[T_DYN], pl.INT32],
     q_pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     # Global KV metadata and cache.
-    kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    kv_rope_cos: pl.Tensor,
+    kv_rope_sin: pl.Tensor,
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
@@ -158,6 +161,7 @@ def prefill_c1a_reindex(
     mhc_payload: pl.Tensor,
     mhc_scales: pl.Tensor,
     index_scales: pl.Tensor,
+    positions: pl.Tensor,
 ):
     """Recompute top-k indices from the cached C1A candidate pool."""
     zero_bf16_padding(kv_hidden, kv_token_count)
@@ -171,7 +175,8 @@ def prefill_c1a_reindex(
         history_rows = pl.tensor.dim(history_slots, 0)
         _window = prefill_window_kv(
             window_cache, history_slots, history_rows, projected, wkv_norm,
-            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.system.available_aiv_count(),
+            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX),
+            rope_positions=positions,
         )
         main_offset = history_rows + kv_token_count
 
@@ -190,14 +195,16 @@ def prefill_c1a_reindex(
                 qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 24,
             )
 
-            chunk_cos = kv_rope_cos[start:end, :]
-            chunk_sin = kv_rope_sin[start:end, :]
+            chunk_cos = kv_rope_cos
+            chunk_sin = kv_rope_sin
+            chunk_positions = positions[start:start + active]
             chunk_topk = q_topk_indices[start:end, :]
             _selected = prefill_c1a_reindex_index_chunk(
                 qb_payload, qb_scales, kv_hidden[start:end, :], chunk_cos, chunk_sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],
                 index_total_k, q_pool_block_ids[start:end, :], chunk_topk, active,
+                positions=chunk_positions,
             )
             indices = merged_work[start:end, :]
             _merged = merge_prefill_indices(indices, q_window_indices[start:end, :], chunk_topk, main_offset, active)
@@ -206,7 +213,7 @@ def prefill_c1a_reindex(
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
             prefill_mla(
                 q, indices, kv_work, attn_sink,
-                chunk_cos, chunk_sin, payload, scales, active,
+                chunk_cos, chunk_sin, chunk_positions, payload, scales, active,
             )
             _output, _projection_done = o_proj(
                 payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -310,6 +317,7 @@ def l2_prefill_c1a_reindex(
     main_offset = pl.tensor.dim(history_slots, 0) + kv_tokenactive
     if kv_tokenactive > 0:
         _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
+    positions = rope_row_ids(pl.tensor.dim(kv_rope_cos, 0))
     prefill_c1a_reindex(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -327,6 +335,7 @@ def l2_prefill_c1a_reindex(
         q_topk_indices,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
         index_scales=index_cache_scale,
+        positions=positions,
     )
 
 
@@ -454,8 +463,8 @@ def prefill_c1a_reindex_cp(
     w_index_q_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
     w_index_score: pl.Tensor,
     # Local Q metadata.
-    q_rope_cos: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
-    q_rope_sin: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
+    q_rope_cos: pl.Tensor,
+    q_rope_sin: pl.Tensor,
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
     kv_work: pl.Tensor,
@@ -467,8 +476,8 @@ def prefill_c1a_reindex_cp(
     q_pool_block_ids: pl.Tensor[[LOCAL_T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     q_token_count: pl.Scalar[pl.INT32],
     # Global KV metadata and cache.
-    kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    kv_rope_cos: pl.Tensor,
+    kv_rope_sin: pl.Tensor,
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
@@ -488,6 +497,7 @@ def prefill_c1a_reindex_cp(
     mhc_payload: pl.Tensor,
     mhc_scales: pl.Tensor,
     index_scales: pl.Tensor,
+    q_positions: pl.Tensor,
 ):
     """Reindex local queries against the cached pool and globally restored window."""
     main_offset = pl.tensor.dim(history_slots, 0) + kv_token_count
@@ -508,6 +518,7 @@ def prefill_c1a_reindex_cp(
         projected, q_token_count, q_capacity, wkv_norm, q_rope_cos, q_rope_sin,
         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
+        rope_positions=q_positions,
     )
     window_ready[0] = gathered
 
@@ -528,14 +539,16 @@ def prefill_c1a_reindex_cp(
                 qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 24,
             )
 
-            chunk_cos = q_rope_cos[start:end, :]
-            chunk_sin = q_rope_sin[start:end, :]
+            chunk_cos = q_rope_cos
+            chunk_sin = q_rope_sin
+            chunk_positions = q_positions[start:start + active]
             chunk_topk = q_topk_indices[start:end, :]
             _selected = prefill_c1a_reindex_index_chunk(
                 qb_payload, qb_scales, q_hidden[start:end, :], chunk_cos, chunk_sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],
                 index_total_k, q_pool_block_ids[start:end, :], chunk_topk, active,
+                positions=chunk_positions,
             )
             indices = merged_work[start:end, :]
             _merged = merge_prefill_indices(indices, q_window_indices[start:end, :], chunk_topk, main_offset, active)
@@ -544,7 +557,7 @@ def prefill_c1a_reindex_cp(
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
             prefill_mla(
                 q, indices, kv_work, attn_sink,
-                chunk_cos, chunk_sin, payload, scales, active,
+                chunk_cos, chunk_sin, chunk_positions, payload, scales, active,
             )
             _output, _projection_done = o_proj(
                 payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -663,6 +676,7 @@ def l2_prefill_c1a_reindex_cp(
     main_offset = pl.tensor.dim(history_slots, 0) + kv_tokenactive
     if kv_tokenactive > 0:
         _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
+    q_positions = rope_row_ids(pl.tensor.dim(q_rope_cos, 0))
     prefill_c1a_reindex_cp(
         kv_hidden, wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -676,6 +690,7 @@ def l2_prefill_c1a_reindex_cp(
         output, q_topk_indices,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
         index_scales=index_cache_scale,
+        q_positions=q_positions,
     )
     retire_prefill_signals(output, cp_hidden_arrived, cp_group_base, cp_rank, group_size=CP_SIZE, projected=True)
 

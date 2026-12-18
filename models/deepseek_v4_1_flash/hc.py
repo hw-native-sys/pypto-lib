@@ -1864,9 +1864,11 @@ _DECODE_HC_FIXTURE_NAMES = (
 )
 
 
-def decode_attention_fixture_inputs(fixture_names):
+def decode_attention_fixture_inputs(fixture_names, *, resident_rope=False):
     """Select operands provided by the existing cache and weight fixtures."""
-    generated = (*_DECODE_HC_FIXTURE_NAMES, "qkv_rope_table", "qkv_positions")
+    generated = _DECODE_HC_FIXTURE_NAMES
+    if not resident_rope:
+        generated = (*generated, "qkv_rope_table", "qkv_positions")
     return [name for name in fixture_names if name not in generated]
 
 

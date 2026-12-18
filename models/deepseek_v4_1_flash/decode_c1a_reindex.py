@@ -64,8 +64,6 @@ def decode_c1a_reindex(
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
     wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
@@ -101,7 +99,7 @@ def decode_c1a_reindex(
         query_width=LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH,
     )
     pack_projected_index_query(
-        projected_query, rope_cos, rope_sin, index_query, index_query_scale, num_tokens,
+        projected_query, qkv_rope_table, qkv_positions, index_query, index_query_scale, num_tokens,
     )
     project_index_weights(x_norm, index_weights_proj, index_weights, num_tokens)
     score_sparse_reindex(
@@ -112,7 +110,7 @@ def decode_c1a_reindex(
 
     attn_payload, attn_scales = decode_mla(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
+        attn_sink, qkv_rope_table, qkv_positions, num_tokens, INDEX_TOPK,
     )
     o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
@@ -126,9 +124,8 @@ def _negate_2d(
     dst: pl.Tensor,
     cols: pl.constexpr,
     tile_cols: pl.constexpr,
-    is_fp32: pl.constexpr,
 ):
-    """Negate a 2-D ND tensor row-wise to synthesize distinct warmup query/weight inputs."""
+    """Negate a 2-D ND tensor row-wise to synthesize distinct warmup index weights."""
     rows = pl.tensor.dim(src, 0)
     workers = pl.max(1, pl.min(rows, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="negate_reuse_warmup"):
@@ -138,11 +135,8 @@ def _negate_2d(
             for col in pl.range(0, cols, tile_cols):
                 tile = pl.tile.load(src, [row, col], [1, tile_cols], target_memory=pl.MemorySpace.Vec)
                 zero = pl.tile.full([1, tile_cols], dtype=pl.FP32, value=0.0)
-                if is_fp32:
-                    dst = pl.tile.store(pl.sub(zero, tile), [row, col], dst)
-                else:
-                    neg = pl.sub(zero, pl.cast(tile, pl.FP32))
-                    dst = pl.tile.store(pl.cast(neg, pl.BF16), [row, col], dst)
+                neg = pl.sub(zero, pl.cast(tile, pl.FP32))
+                dst = pl.tile.store(pl.cast(neg, pl.BF16), [row, col], dst)
 
 
 @pl.jit
@@ -221,24 +215,29 @@ def l2_decode_c1a_reindex(
         clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, num_tokens, ready,
     )
     if validate_reuse:
-        # First pass builds compacted NZ KV using negated query RoPE and head weights so the
-        # reuse pass must score the real query/weights against compact rather than pass-1 state.
+        # Distinct query angles and head weights make the reuse pass rescore compacted KV.
         warmup_x_norm = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
-        warmup_rope_sin = pl.create_tensor([mhc_rows, ROPE_DIM // 2], dtype=pl.FP32)
-        _negate_2d(x_norm, warmup_x_norm, D, 1024, False)
-        _negate_2d(rope_sin, warmup_rope_sin, ROPE_DIM // 2, ROPE_DIM // 2, True)
+        _negate_2d(x_norm, warmup_x_norm, D, 1024)
+        warmup_positions = pl.create_tensor([mhc_rows], dtype=pl.INT32)
+        with pl.spmd(1, name_hint="reindex_warmup_positions"):
+            worker = pl.tile.get_block_idx()
+            for row in pl.range(worker, mhc_rows):
+                position = pl.cast(pl.read(qkv_positions, [row]), pl.INDEX)
+                if position > 0:
+                    position = position - 1
+                pl.write(warmup_positions, [row], pl.cast(position, pl.INT32))
         warmup_topk = pl.create_tensor([mhc_rows, INDEX_TOPK], dtype=pl.INT32)
         warmup_out = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
         decode_c1a_reindex(
             warmup_x_norm, payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
-            rope_cos, warmup_rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
+            qkv_rope_table, warmup_positions, window_slots, window_indices, window_cache,
             compressed_cache, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table,
             clean_pool_ids, clean_pool_counts, index_weights_proj, warmup_topk, warmup_out,
             phys_starts, mapping, kv_splits, compact, num_tokens, True,
         )
         decode_c1a_reindex(
             x_norm, payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
-            rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
+            qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
             compressed_cache, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table,
             clean_pool_ids, clean_pool_counts, index_weights_proj, topk_indices, output,
             phys_starts, mapping, kv_splits, compact, num_tokens, False,
@@ -246,7 +245,7 @@ def l2_decode_c1a_reindex(
     else:
         decode_c1a_reindex(
             x_norm, payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
-            rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
+            qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
             compressed_cache, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table,
             clean_pool_ids, clean_pool_counts, index_weights_proj, topk_indices, output,
             phys_starts, mapping, kv_splits, compact, num_tokens, True,

@@ -23,7 +23,6 @@ from quant import dequantize_mxfp4_cache
 
 
 D = M.hidden_size
-ROPE_HALF = M.qk_rope_head_dim // 2
 MAX_REQUEST_KEYS = M.max_position_embeddings
 METADATA_ALIGNMENT = 512
 
@@ -155,6 +154,7 @@ def publish_c1a_index_key(
     latent: pl.Tensor, weight: pl.Tensor, norm: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
     slots: pl.Tensor, cache: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], capacity: pl.Scalar[pl.INDEX],
     index_scales: pl.Tensor,
+    positions: pl.Tensor,
 ):
     """Keep the restored projection extent and return the publication task for CP scratch reuse."""
     projected = pl.create_tensor([capacity, INDEX_DIM], dtype=pl.BF16)
@@ -163,7 +163,9 @@ def publish_c1a_index_key(
     flat = pl.reshape(cache, [pl.tensor.dim(cache, 0) * rows * pl.tensor.dim(cache, 3)])
     workers = pl.max(1, pl.min(num_tokens, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_k_publish") as published:
-        publish_index_rows(projected, norm, cosine, sine, slots, index_scales, flat, num_tokens, rows)
+        publish_index_rows(
+            projected, norm, cosine, sine, slots, positions, index_scales, flat, num_tokens, rows,
+        )
     return published
 
 
@@ -171,7 +173,7 @@ def publish_c1a_index_key(
 def publish_c2a_index_key(
     latent: pl.Tensor, weight: pl.Tensor, norm: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
     slots: pl.Tensor, cache: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID],
-    index_scales: pl.Tensor,
+    index_scales: pl.Tensor, positions: pl.Tensor,
 ):
     """Order the index page update after compressed cache publication."""
     rows = pl.tensor.dim(cache, 1)
@@ -181,7 +183,9 @@ def publish_c2a_index_key(
     index_projection(latent, weight, projected, num_tokens)
     workers = pl.max(1, pl.min(num_tokens, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_k_publish", deps=[ready]) as published:
-        publish_index_rows(projected, norm, cosine, sine, slots, index_scales, flat, num_tokens, rows)
+        publish_index_rows(
+            projected, norm, cosine, sine, slots, positions, index_scales, flat, num_tokens, rows,
+        )
     return published
 
 
@@ -231,6 +235,7 @@ def prefill_index_query(
     qb_payload: pl.Tensor, qb_scales: pl.Tensor, hidden: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
     w_index_q: pl.Tensor, w_index_q_scale: pl.Tensor, w_index_score: pl.Tensor,
     query_scale: pl.Tensor, active: pl.Scalar[pl.INT32],
+    positions: pl.Tensor,
 ):
     """Project the shared Q latent and unscaled head weights. The caller chooses the scale layout."""
     rows = (active + 127) // 128 * 128
@@ -240,11 +245,9 @@ def prefill_index_query(
         128, 256, 128, 32,
     )
     query = pl.create_tensor([active, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
-    index_q_postprocess(
-        pl.slice(projected, [active, INDEX_H * INDEX_DIM], [0, 0]),
-        pl.slice(cosine, [active, ROPE_HALF], [0, 0]), pl.slice(sine, [active, ROPE_HALF], [0, 0]),
-        query, query_scale, active, INDEX_H * INDEX_DIM,
-    )
+    active_q = pl.slice(projected, [active, INDEX_H * INDEX_DIM], [0, 0])
+    index_q_postprocess(active_q, cosine, sine, query, query_scale, active, INDEX_H * INDEX_DIM,
+                        positions)
     weights = pl.create_tensor([active, INDEX_H], dtype=pl.BF16)
     # Create the view before entering the projection's SPMD scope.
     active_hidden = pl.slice(hidden, [active, D], [0, 0])
