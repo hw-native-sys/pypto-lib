@@ -702,7 +702,7 @@ def test_feedback_compiles_to_one_chip_submission(monkeypatch, tmp_path, runtime
             setattr(binder_module, name, value)
 
 
-@pytest.mark.parametrize("mirror", ["correct", "omitted", "before_sampling", "ordinary"])
+@pytest.mark.parametrize("mirror", ["correct", "omitted", "before_sampling", "ordinary", "embedding", "padding"])
 def test_decode_replays_validate_composed_sampling_order(mirror) -> None:
     # A standalone copy test cannot detect a copy before sampling or a dropped copy.
     source = _QWEN3_DIR / "decode_fwd.py"
@@ -713,15 +713,18 @@ def test_decode_replays_validate_composed_sampling_order(mirror) -> None:
     logits = torch.empty((1, 2), dtype=torch.float32)
     sampled = torch.empty((1, 16), dtype=torch.int32)
     host = torch.empty_like(sampled)
-    args = [torch.zeros(1), torch.zeros(1), logits, sampled, torch.zeros(1)]
-    if mirror != "ordinary":
+    hidden = torch.empty((1, 1))
+    args = [torch.tensor([[2.0], [3.0]]), torch.tensor([[1]]), torch.zeros(1), torch.zeros(1), logits, sampled, hidden]
+    if mirror not in ("ordinary", "embedding", "padding"):
         args.append(host)
 
     def dispatch(*args, config):
         if mirror == "before_sampling":
             host.copy_(sampled)
         logits.copy_(torch.tensor([[0.0, 1.0]]))
-        sampled.fill_(1)
+        hidden.fill_(2 if mirror == "embedding" else 3)
+        sampled.fill_(1 if mirror == "padding" else 0)
+        sampled[:, 0] = 1
         if mirror == "correct":
             host.copy_(sampled)
 
@@ -729,6 +732,9 @@ def test_decode_replays_validate_composed_sampling_order(mirror) -> None:
     if mirror in ("omitted", "before_sampling"):
         with pytest.raises(AssertionError, match="Host token mirror differs"):
             replay(dispatch, args, None, 2, False, True)
+    elif mirror in ("embedding", "padding"):
+        with pytest.raises(AssertionError, match="token embedding" if mirror == "embedding" else "padding"):
+            replay(dispatch, args, None, 2, False)
     elif mirror == "ordinary":
         assert len(replay(dispatch, args, None, 2, False)) == 2
     else:

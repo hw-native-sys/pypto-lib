@@ -154,10 +154,17 @@ Layer Graphs require [PyPTO #3671](https://github.com/hw-native-sys/pypto/pull/3
 (commit `67328872` or later) and its pinned runtime.
 The attention launch retains its full-cohort hard-syncall requirement.
 
+The default invocation runs the one/two-layer goldens, then a single one-layer
+full decode with the same B16 fixture and the independent layer-stack reference.
+The composed feedback check then runs in a fresh process.
+The forward check compares the input-token embedding exactly, checks sampled
+IDs against the logits argmax, and requires zero sampled-ID padding. Each
+forward replay initializes outputs with NaNs or negative IDs before dispatch.
+
 Use `--layer-graph --layer-golden` to validate the shared one/two-layer stack
 against the independent Torch output and KV goldens with Graph scheduling.
 
-The default single-layer golden also checks KV writeback. Appended tokens use
+The layer goldens also check KV writeback. Appended tokens use
 BF16 relative precision (`rtol=1/128`, no outliers); cache bytes outside the
 supplied slots must remain identical. Same-state forward replays retain the
 exact FP32 logits and token-ID checks described above.
