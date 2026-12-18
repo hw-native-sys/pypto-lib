@@ -258,7 +258,6 @@ def sync_engram_prefetch_status(
                 expected=pl.cast(1, pl.INT32), cmp=pld.WaitCmp.Ge,
             )
             peer_vote = pl.read(mesh_signal, [peer, signal_col], cache=pl.CachePolicy.DCACHE_BYPASS)
-            pl.write(mesh_signal, [peer, signal_col], pl.cast(0, pl.INT32))
             if peer_vote != 2:
                 all_ok = pl.cast(0, pl.INT32)
         if all_ok == 0:
