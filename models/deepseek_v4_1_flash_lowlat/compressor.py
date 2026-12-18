@@ -27,6 +27,7 @@ from .config import (
 # model config
 D = M.hidden_size
 HEAD_DIM = M.head_dim
+NORM_EPS = M.rms_norm_eps
 STATE_WIDTH = 2 * M.head_dim
 
 # tiling
@@ -97,7 +98,7 @@ def _c1a_publish_normalize(
             sum_one = pl.reg.reduce_sum(summed, full, reassoc=True)
             scalar_mask = pl.reg.full_mask(lanes=1)
             mean = pl.reg.muls(sum_one, 1.0 / 512.0, scalar_mask)
-            rms = pl.reg.sqrt(pl.reg.adds(mean, 1e-6, scalar_mask), scalar_mask)
+            rms = pl.reg.sqrt(pl.reg.adds(mean, NORM_EPS, scalar_mask), scalar_mask)
             inverse_one = pl.reg.div(pl.reg.broadcast(1.0, lanes=1, dtype=pl.FP32), rms, scalar_mask)
             inverse = pl.reg.broadcast(inverse_one, lanes=64, dtype=pl.FP32)
             for segment in pl.hardware_loop(8):
@@ -478,7 +479,7 @@ def _pool_normalize(
         reduced = pl.reg.reduce_sum(partials, active, reassoc=True)
         reduced = pl.reg.broadcast(reduced, lanes=64, dtype=pl.FP32)
         mean_square = pl.reg.muls(reduced, 1.0 / 512.0, full)
-        variance = pl.reg.adds(mean_square, 1e-06, full)
+        variance = pl.reg.adds(mean_square, NORM_EPS, full)
         one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
         reciprocal = pl.reg.div(one, variance, full)
         root = pl.reg.sqrt(reciprocal, full)

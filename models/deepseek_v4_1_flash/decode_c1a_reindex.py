@@ -31,7 +31,7 @@ from qkv_proj_rope import (
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from o_proj import o_proj
 
 # model config
 LOCAL_H = M.num_attention_heads
@@ -98,6 +98,7 @@ def decode_c1a_reindex(
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
         window_slots, window_cache, tokens, projected_query, None, 0,
+        query_width=LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH,
     )
     pack_projected_index_query(
         projected_query, rope_cos, rope_sin, index_query, index_query_scale, num_tokens,
@@ -113,7 +114,7 @@ def decode_c1a_reindex(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
     )
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output
@@ -286,8 +287,8 @@ def l3_decode_c1a_reindex(
     index_cache_scale: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
     pool_block_ids: pl.InOut[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
     pool_block_counts: pl.InOut[pl.Tensor[[T_DYN], pl.INT32]],
-    topk_indices: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
     output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
+    topk_indices: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
     next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
     next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
     next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],

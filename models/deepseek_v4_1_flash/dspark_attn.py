@@ -27,7 +27,7 @@ from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, NATIVE_WEIGHT_BYTES, decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from o_proj import o_proj
 
 
 # model config
@@ -72,13 +72,14 @@ def dspark_attn(
     qkv_proj(
         payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
         window_slots, window_cache, tokens, q, None, 0,
+        query_width=LOCAL_H * HEAD_DIM,
     )
     attn_payload, attn_scales = decode_mla(
         q, window_indices, window_cache, window_indices, window_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, 0,
     )
 
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output

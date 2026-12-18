@@ -158,6 +158,24 @@ class AdapterValidation(TestCase):
                         with self.assertRaises(ValueError):
                             validate_config(config, capture=capture)
 
+    def test_timing_requires_async_eager_overlap(self):
+        versions = {"vllm": "0.20.2", "vllm-ascend": "0.20.2rc1"}
+        flags = (False, True)
+        with patch("qwen_model.importlib.metadata.version", side_effect=versions.__getitem__):
+            for capture, scheduling, overlap, timing in product(flags, flags, flags, (*flags, 0, 1, None, "false")):
+                mode = "capture" if capture else "eager"
+                kernel = {
+                    "runtime": "tmr", "cache": "prepared-cache", "eager_timing": timing,
+                    f"experimental_async_{mode}": scheduling, f"{mode}_overlap": overlap and scheduling,
+                }
+                config = self._config(capture=capture, async_scheduling=scheduling, kernel=kernel)
+                with self.subTest(kernel=kernel):
+                    if timing is False or (timing is True and not capture and scheduling and overlap):
+                        validate_config(config, capture=capture)
+                    else:
+                        with self.assertRaisesRegex(ValueError, "eager_timing"):
+                            validate_config(config, capture=capture)
+
     def test_active_batch_admission(self):
         for capture in (False, True):
             for scheduling in (False, True):
@@ -411,7 +429,7 @@ class RequestValidation(TestCase):
             steps = (OUTPUT_LENGTH - 1) * engine.rounds
             counts = {key: 1 if fault == key else engine.rounds for key in ("prepared", "identity")}
             return [{
-                "eager_overlap": counts, "capture_overlap": counts,
+                "eager_overlap": counts, "capture_overlap": counts, "eager_timing": fault == "timing",
                 "device_id": 3, "failed": False, "steps": steps, "audited_steps": steps,
                 "native_prefills": BATCH * engine.rounds,
                 "audited_address_ranges": steps * BATCH * LAYERS * 2,
@@ -492,6 +510,15 @@ class RequestValidation(TestCase):
                 with self.assertRaisesRegex(RuntimeError, "incorrect Kernel token stream"):
                     run_requests(llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=True, cohorts=1)
                 self.assertEqual(llm.llm_engine.teardown, expected)
+
+    def test_timing_cannot_qualify_even_with_complete_audit_counts(self):
+        from smoke import run_requests
+
+        llm = self._llm(fault="timing")
+        with self.assertRaisesRegex(RuntimeError, "eager timing"):
+            run_requests(llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=False,
+                         cohorts=2, async_scheduling=True)
+        self.assertEqual(llm.llm_engine.teardown, ["abort", "close_idle", "shutdown"])
 
     def test_worker_audit_failures_cannot_pass_request_acceptance(self):
         from smoke import run_requests

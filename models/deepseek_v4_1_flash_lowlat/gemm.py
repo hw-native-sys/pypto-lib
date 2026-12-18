@@ -104,12 +104,11 @@ def golden_mxfp8_linear_grouped_sum(
 
 
 @pl.jit.inline
-def _mx_projection_tile(
+def mx_projection_tile(
     payload: pl.Tensor, scales_a: pl.Tensor, weight: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], scales_b: pl.Tensor,
     row: pl.Scalar[pl.INDEX], bank: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
     width: pl.constexpr, k_tile: pl.constexpr, n_tile: pl.constexpr,
     banks: pl.constexpr, batched_nz: pl.constexpr, scale_slot: pl.Scalar[pl.INDEX],
-    stream_weight: pl.constexpr,
 ):
     """Project one tile with NZ weights and rank-local packed MX scales."""
     raw_a = pl.tensor.view(scales_a, [scales_a.shape[0] * scales_a.shape[1]], layout=pl.ND)
@@ -134,10 +133,11 @@ def _mx_projection_tile(
         if batched_nz:
             panel = pl.load(weight, [bank, k, col], [1, k_tile, n_tile], target_memory=pl.Mem.Mat)
             w = pl.reshape(panel, [k_tile, n_tile])
-        elif stream_weight:
-            w = pl.load(weight, [weight_k, col], [k_tile, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
         else:
-            w = pl.load(weight, [weight_k, col], [k_tile, n_tile], target_memory=pl.Mem.Mat)
+            w = pl.load(
+                weight, [weight_k, col], [k_tile, n_tile],
+                target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+            )
         scale_k = weight_k
         if batched_nz:
             scale_k = k
@@ -147,14 +147,3 @@ def _mx_projection_tile(
         else:
             acc = pl.matmul_mx_acc(acc, x, sx, w, sw)
     return acc
-
-
-@pl.jit.inline
-def mx_projection_tile(
-    payload: pl.Tensor, scales_a: pl.Tensor, weight: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], scales_b: pl.Tensor,
-    row: pl.Scalar[pl.INDEX], bank: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
-    width: pl.constexpr, k_tile: pl.constexpr, n_tile: pl.constexpr,
-    banks: pl.constexpr, batched_nz: pl.constexpr, scale_slot: pl.Scalar[pl.INDEX],
-):
-    return _mx_projection_tile(payload, scales_a, weight, scales_b, row, bank, col, width, k_tile, n_tile,
-                               banks, batched_nz, scale_slot, stream_weight=False)

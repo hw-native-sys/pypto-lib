@@ -43,6 +43,8 @@ STATE_COMMITTED = 3
 STATE_DRAFT_COUNT = 4
 STATE_LIMIT = 5
 STATE_META_WIDTH = 6
+STATE_PROPOSAL_FORMAT = 6
+PROPOSAL_POINT_MASS = 0x44535001
 STATE_PROPOSAL_START = 16
 REJECTION_STATE_META_WIDTH = STATE_PROPOSAL_START + DSPARK_QUERY_WIDTH * VOCAB
 PROPOSAL_COPY_TILE = 1280
@@ -428,6 +430,8 @@ def prepare_rejection_proposals(
                     pl.write(pair, [0, 0], pl.cast(draft, pl.INT32))
                     pl.write(pair, [0, 1], pl.cast(slot, pl.INT32))
                     start = STATE_PROPOSAL_START + offset * VOCAB
+                    if pl.read(state_meta, [slot, STATE_PROPOSAL_FORMAT]) == PROPOSAL_POINT_MASS:
+                        start = pl.cast(-1, pl.INDEX)
                     pl.write(pair, [0, 2], pl.cast(start, pl.INT32))
             proposals[row : row + 1, :] = pair
     return proposals
@@ -462,6 +466,37 @@ def store_proposal_probs(
     return state_meta
 
 
+@pl.jit.inline
+def store_greedy_proposal_probs(
+    slot_ids: pl.Tensor, generations: pl.Tensor, state_meta: pl.Tensor, draft_ids: pl.Tensor,
+):
+    # The dense ABI writes each final tile directly to recurrent state.
+    tiles_per_step = VOCAB // PROPOSAL_COPY_TILE
+    tiles = DSPARK_QUERY_WIDTH * tiles_per_step
+    workers = pl.min(tiles, pl.system.available_aiv_count())
+    for worker in pl.spmd(workers, name_hint="dspark_store_greedy_probs"):
+        for request in pl.range(DECODE_BATCH):
+            slot = pl.read(slot_ids, [request])
+            if slot >= 0 and slot < DECODE_BATCH:
+                valid = pl.read(state_meta, [slot, STATE_VALID])
+                generation = pl.read(state_meta, [slot, STATE_GENERATION])
+                expected = pl.read(generations, [request])
+                count = pl.read(state_meta, [slot, STATE_DRAFT_COUNT])
+                anchor = pl.read(state_meta, [slot, STATE_ANCHOR])
+                limit = pl.read(state_meta, [slot, STATE_LIMIT])
+                if valid == 1 and generation == expected and count == 0 and anchor + DSPARK_QUERY_WIDTH < limit:
+                    for tile in pl.range(worker, tiles, workers):
+                        step = tile // tiles_per_step
+                        start = (tile % tiles_per_step) * PROPOSAL_COPY_TILE
+                        token = pl.read(draft_ids, [request, step])
+                        words = pl.full([1, PROPOSAL_COPY_TILE], dtype=pl.INT32, value=0)
+                        if token >= start and token < start + PROPOSAL_COPY_TILE:
+                            pl.write(words, [0, token - start], pl.cast(1065353216, pl.INT32))
+                        dest = STATE_PROPOSAL_START + tile * PROPOSAL_COPY_TILE
+                        state_meta[slot : slot + 1, dest : dest + PROPOSAL_COPY_TILE] = words
+    return state_meta
+
+
 @pl.jit.inline(auto_scope=False)
 def commit_drafts(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
@@ -470,6 +505,7 @@ def commit_drafts(
     state_tokens: pl.InOut[pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64]],
     state_meta: pl.InOut[pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
     committed: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    compact: pl.Scalar[pl.BOOL],
 ):
     for _core in pl.spmd(1, name_hint="dspark_commit_drafts"):
         for request in pl.range(DECODE_BATCH):
@@ -487,6 +523,10 @@ def commit_drafts(
                         for offset in pl.range(DSPARK_QUERY_WIDTH):
                             draft = pl.read(draft_ids, [request, offset])
                             pl.write(state_tokens, [slot, offset + 1], pl.cast(draft, pl.INT64))
+                        if compact:
+                            pl.write(state_meta, [slot, STATE_PROPOSAL_FORMAT], pl.cast(PROPOSAL_POINT_MASS, pl.INT32))
+                        elif pl.read(state_meta, [slot, STATE_PROPOSAL_FORMAT]) == PROPOSAL_POINT_MASS:
+                            pl.write(state_meta, [slot, STATE_PROPOSAL_FORMAT], pl.cast(0, pl.INT32))
                         pl.write(state_meta, [slot, STATE_DRAFT_COUNT], pl.cast(DSPARK_QUERY_WIDTH, pl.INT32))
                         published = pl.cast(1, pl.INT32)
             pl.write(committed, [request], published)

@@ -441,7 +441,7 @@ def _decode_fwd_dspark_body(
         draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
         DRAFT_WEIGHT_BANK_SIZE, DRAFT_PROJ_M_TILE, DRAFT_PROJ_MAD_N, DRAFT_PROJ_N_PAD, DRAFT_PROJ_SCALE_K,
         DRAFT_PROJ_SINGLE_M, DRAFT_CONTEXT_KV_M_TILE, DRAFT_CONTEXT_KV_N_TILE, draft.CONTEXT_DECODE_PUBLISH_ROW_TILE,
-        proj_dynamic=False,
+        proj_dynamic=False, prefill_context=False,
     )
     if LM_HEAD_TP_SIZE > 1:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):

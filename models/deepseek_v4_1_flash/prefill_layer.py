@@ -20,7 +20,6 @@ import config as C
 
 _shape_parser = argparse.ArgumentParser(add_help=False)
 _shape_parser.add_argument("--tokens", type=int, default=512)
-_shape_parser.add_argument("--moe-tokens", type=int, default=512)
 _shape_options = _shape_parser.parse_known_args()[0]
 if C.EP_SIZE % C.CP_SIZE:
     raise ValueError("prefill layer requires EP = DP * CP")
@@ -30,10 +29,10 @@ LOCAL_CAPACITY = max(
     + max(0, min(_chunk, _shape_options.tokens - (2 * C.CP_SIZE - 1 - rank) * _chunk))
     for rank in range(C.CP_SIZE)
 )
-C.set_moe_tokens(min((LOCAL_CAPACITY + 15) // 16 * 16, _shape_options.moe_tokens))
+C.set_moe_tokens((LOCAL_CAPACITY + 15) // 16 * 16)
 
 from config import (
-    CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, MAP_DYN,
+    CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN,
     FLASH as M, CP_SIZE, EP_SIZE, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN, CMP_BLOCKS_DYN,
     PREFILL_MAX_TOKENS, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES, MOE_TOKENS,
 )
@@ -43,7 +42,7 @@ from prefill_c1a_reuse import (
 from prefill_c2a_full import build_c2a_specs
 from prefill_c2a_full import golden_c2a_prefill
 from prefill_moe import (
-    N_LOCAL_EXPERTS, prefill_megamoe_slabs, build_tensor_specs as build_moe_specs, golden_lazy_prefill_moe,
+    N_LOCAL_EXPERTS, prefill_moe, build_tensor_specs as build_moe_specs, golden_prefill_moe,
 )
 from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
 from hc import golden_prefill_attention_hc
@@ -107,15 +106,14 @@ def l2_prefill_layer_ffn(
 ):
     attn_output.bind_dynamic(0, LOCAL_T_DYN)
     active = pl.read(num_tokens, [0])
-    started = pl.system.task_dummy(deps=[])
-    completed = prefill_megamoe_slabs(
+    completed = prefill_moe(
         attn_output, attn_residual, attn_pre_mix, attn_post_mix, attn_residual_mix,
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, w_ffn_norm,
         next_residual, next_pre_mix, next_post_mix, next_residual_mix,
         gate_weight, correction_bias,
         routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-        output, moe_workspace, active, LOCAL_CAPACITY, started,
+        output, moe_workspace, active, LOCAL_CAPACITY, pl.system.task_invalid(),
         payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
         capacity=LOCAL_CAPACITY, local_experts=N_LOCAL_EXPERTS, active_prefix_only=False,
     )
@@ -151,9 +149,8 @@ def l3_prefill_layer(
     wo_b_scale: pl.Tensor[[RANKS_DYN, LOCAL_O_WIDTH // 64, D], pl.INT16],
     history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, T_DYN, 128], pl.INT32],
-    q_compressed_indices: pl.Tensor[[RANKS_DYN, T_DYN, INDEX_TOPK], pl.INT32],
+    q_gathered_indices: pl.Tensor[[RANKS_DYN, T_DYN, INDEX_TOPK], pl.INT32],
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     kv_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -210,8 +207,8 @@ def l3_prefill_layer(
             wq_a[rank], rank_wq_a_scale, wq_norm[rank], wq_b[rank], rank_wq_b_scale,
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
-            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
-            q_compressed_indices[rank],
+            history_slots[rank], main_slots[rank], q_window_indices[rank],
+            q_gathered_indices[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
             compressed_cache[rank], window_cache[rank],
             kv_hidden[rank],
@@ -243,7 +240,6 @@ def l3_prefill_layer(
             next_residual_mix[rank],
             next_pre_mix[rank], device=rank,
         )
-
 
 
 @pl.jit.host
@@ -279,9 +275,8 @@ def l3_prefill_layer_cp(
     q_rope_sin: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
     history_slots: pl.Tensor[[RANKS_DYN, HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[RANKS_DYN, MAIN_DYN], pl.INT32],
-    main_map: pl.Tensor[[RANKS_DYN, MAP_DYN], pl.INT32],
     q_window_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, 128], pl.INT32],
-    q_compressed_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
+    q_gathered_indices: pl.Tensor[[RANKS_DYN, LOCAL_T_DYN, INDEX_TOPK], pl.INT32],
     q_token_count: pl.Tensor[[RANKS_DYN, 1], pl.INT32],
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
@@ -347,8 +342,8 @@ def l3_prefill_layer_cp(
             wkv[rank], rank_wkv_scale, wkv_norm[rank], attn_sink[rank],
             wo_a[rank], wo_a_scale[rank], wo_b[rank], wo_b_scale[rank],
             q_rope_cos[rank], q_rope_sin[rank],
-            history_slots[rank], main_slots[rank], main_map[rank], q_window_indices[rank],
-            q_compressed_indices[rank], q_token_count[rank],
+            history_slots[rank], main_slots[rank], q_window_indices[rank],
+            q_gathered_indices[rank], q_token_count[rank],
             kv_rope_cos[rank], kv_rope_sin[rank], kv_write_slots[rank], kv_token_count[rank],
             compressed_cache[rank],
             cp_hidden_window, cp_hidden_arrived, kv_restore_indices[rank], rank, attention_epoch,
@@ -424,7 +419,7 @@ def golden_layer(tensors):
         next_pre_mix=tensors["attn_pre_mix"],
     )
     golden_prefill_attention_hc(attention, lambda values: golden_c2a_prefill(values, mode="reuse"))
-    golden_lazy_prefill_moe(layer_moe_tensors(tensors, tensors))
+    golden_prefill_moe(layer_moe_tensors(tensors, tensors))
 
 
 class LayerMoeReference:
@@ -439,7 +434,7 @@ class LayerMoeReference:
             moe = layer_moe_tensors(inputs, actual_outputs)
             for name in ("output", "next_residual", "next_post_mix", "next_residual_mix", "next_pre_mix"):
                 moe[name] = torch.zeros_like(actual_outputs[name])
-            golden_lazy_prefill_moe(moe)
+            golden_prefill_moe(moe)
             self.source, self.values = actual_outputs, moe
         return self.values
 
@@ -478,7 +473,6 @@ if __name__ == "__main__":
     parser.add_argument("--dp", type=int, default=EP_SIZE // CP_SIZE, choices=[1, 2, 4, 8])
     parser.add_argument("--ep", type=int, default=EP_SIZE, choices=[2, 4, 8])
     parser.add_argument("--tokens", type=int, default=_shape_options.tokens, help="token capacity per DP group")
-    parser.add_argument("--moe-tokens", type=int, default=_shape_options.moe_tokens)
     parser.add_argument("--requests", type=int, default=1, help="request count per DP when query-lens is omitted")
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths, e.g. '17,15;32'")
     parser.add_argument("--start-pos", type=parse_prefill_groups, help="request prefix lengths, e.g. '127,0;256'")

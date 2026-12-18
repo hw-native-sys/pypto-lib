@@ -58,6 +58,33 @@ def _gather_sparse_vf_rows(
     ...
 
 
+_SPLIT_SOURCE = Path(__file__).parent / "kernels" / (
+    "sparse_gather_tp8.cpp" if LOCAL_H == 8 else "sparse_gather_vf.cpp"
+)
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_SPLIT_SOURCE, aiv_source=_SPLIT_SOURCE,
+               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+def _gather_split_rows(
+    query: pl.Tensor,
+    sink: pl.Tensor,
+    window: pl.Tensor,
+    compressed: pl.Tensor,
+    window_indices: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    partials: pl.InOut[pl.Tensor],
+    output: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+    heads: pl.Scalar[pl.INT32],
+    window_keys: pl.Scalar[pl.INT32],
+    compressed_keys: pl.Scalar[pl.INT32],
+    balanced: pl.Scalar[pl.INT32],
+    cache_mode: pl.constexpr,
+):
+    """Write one partial per worker for the fused inverse RoPE and output projection."""
+    ...
+
+
 @pl.jit.inline(auto_scope=False)
 def gather_sparse_attention(
     query: pl.Tensor,
@@ -133,7 +160,7 @@ def gather_sparse_attention_partials(
     if use_split != 0:
         workers = pl.max(1, num_tokens * parts)
         with pl.spmd(workers, name_hint="sparse_gather_vf", allow_early_resolve=True):
-            _gather_sparse_vf_rows(
+            _gather_split_rows(
                 query, sink, window, compressed, window_indices, compressed_indices, partials,
                 output, num_tokens, LOCAL_H, WINDOW_KEYS, compressed_keys, pl.cast(4, pl.INT32),
                 cache_mode=compressed_keys,

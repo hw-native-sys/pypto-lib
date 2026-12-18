@@ -545,20 +545,31 @@ def _categorical_sample(
     row: pl.Scalar[pl.INDEX],
     uniform: pl.Scalar[pl.FP32],
 ):
-    # Cache each mass in UB so the CDF search reuses the original FP32 sums.
-    block_masses = pl.full([1, (VOCAB // CATEGORICAL_WIDTH_TILE + 7) // 8 * 8], dtype=pl.FP32, value=0.0)
+    # Eight 32-element reductions per tile, followed by ordered additions.
+    # Each vector lane owns one tile. The final panel contains only 57 tiles.
+    block_count = VOCAB // CATEGORICAL_WIDTH_TILE
+    block_masses = pl.create_tile([((VOCAB // CATEGORICAL_WIDTH_TILE + 63) // 64) * 64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    for group in pl.pipeline(0, (VOCAB // CATEGORICAL_WIDTH_TILE + 63) // 64, 1, stage=2):
+        first = group * 64
+        count = pl.min(64, block_count - first)
+        panel = pl.load(
+            weights, [row, first * CATEGORICAL_WIDTH_TILE], [1, 64 * CATEGORICAL_WIDTH_TILE],
+            valid_shape=[1, count * CATEGORICAL_WIDTH_TILE], target_memory=pl.Mem.Vec,
+        )
+        rows = pl.reshape(pl.set_validshape(panel, 1, 64 * CATEGORICAL_WIDTH_TILE), [512, 32])
+        partials = pl.reshape(pl.tile.row_sum(rows, rows), [512])
+        with pl.reg_scope():
+            live = pl.reg.active_mask(count, lanes=64)
+            indices = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+            offsets = pl.reg.muls(indices, 8, live)
+            sums = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+            for j in pl.hardware_loop(8):
+                part = pl.reg.gather(partials, offsets, live, j)
+                sums = pl.reg.add(sums, part, live)
+            _mass = pl.reg.store(block_masses, first, sums)
     total = pl.cast(0.0, pl.FP32)
-    # Batch 5 original tiles per DMA. The 32-lane row reductions and both
-    # FP32 accumulation orders remain identical to the scalar-tile sampler.
-    for base in pl.pipeline(0, VOCAB, 5 * CATEGORICAL_WIDTH_TILE, stage=2):
-        group = weights[row : row + 1, base : base + 5 * CATEGORICAL_WIDTH_TILE]
-        partials = pl.row_sum(pl.reshape(group, [5 * 8, CATEGORICAL_WIDTH_TILE // 8]))
-        for block in pl.range(5):
-            mass = pl.cast(0.0, pl.FP32)
-            for lane in pl.range(8):
-                mass = mass + pl.read(partials, [block * 8 + lane, 0])
-            pl.write(block_masses, [0, base // CATEGORICAL_WIDTH_TILE + block], mass)
-            total = total + mass
+    for block in pl.range(block_count):
+        total = total + pl.read(block_masses, [block])
 
     threshold = uniform * total
     cumulative = pl.cast(0.0, pl.FP32)
@@ -567,7 +578,7 @@ def _categorical_sample(
     local_threshold = pl.cast(0.0, pl.FP32)
     for start in pl.range(0, VOCAB, CATEGORICAL_WIDTH_TILE):
         if selected_tile < 0:
-            mass = pl.read(block_masses, [0, start // CATEGORICAL_WIDTH_TILE])
+            mass = pl.read(block_masses, [start // CATEGORICAL_WIDTH_TILE])
             if mass > 0.0:
                 last_tile = start
                 if threshold < cumulative + mass:
@@ -612,9 +623,12 @@ def _verify_stochastic_row(
     column = pl.cast(proposal, pl.INDEX)
     block_start = column // 8 * 8
     block_offset = column % 8
-    draft_word = pl.load(proposal_state, [slot, proposal_start + block_start], [1, 8])
-    draft_tile = pl.reinterpret_view(draft_word, pl.FP32)
-    draft_scaled = normalizer * pl.read(draft_tile, [0, block_offset])
+    # A negative offset represents a point mass at the stored proposal token.
+    draft_scaled = normalizer
+    if proposal_start >= 0:
+        draft_word = pl.load(proposal_state, [slot, proposal_start + block_start], [1, 8])
+        draft_tile = pl.reinterpret_view(draft_word, pl.FP32)
+        draft_scaled = normalizer * pl.read(draft_tile, [0, block_offset])
     # Reload vector-written scratch through the tile pipeline.
     target_tile = pl.load(correction_logits, [worker, block_start], [1, 8])
     target_weight = pl.read(target_tile, [0, block_offset])
@@ -627,10 +641,16 @@ def _verify_stochastic_row(
             )
             target = pl.reshape(target_block, [ARGMAX_BLOCK_TILE])
             draft_start = proposal_start + start
-            words = pl.load(
-                proposal_state, [slot, draft_start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec,
-            )
-            draft = pl.reshape(pl.reinterpret_view(words, pl.FP32), [ARGMAX_BLOCK_TILE])
+            if proposal_start >= 0:
+                words = pl.load(
+                    proposal_state, [slot, draft_start], [1, ARGMAX_BLOCK_TILE], target_memory=pl.Mem.Vec,
+                )
+                draft_block = pl.reinterpret_view(words, pl.FP32)
+            else:
+                draft_block = pl.tile.full([1, ARGMAX_BLOCK_TILE], dtype=pl.FP32, value=0.0)
+                if column >= start and column < start + ARGMAX_BLOCK_TILE:
+                    pl.write(draft_block, [0, column - start], 1.0)
+            draft = pl.reshape(draft_block, [ARGMAX_BLOCK_TILE])
             out = pl.create_tile([ARGMAX_BLOCK_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
             with pl.reg_scope():
                 full = pl.reg.full_mask(lanes=64)
@@ -690,7 +710,6 @@ def sample_markov_proposal_row(
     logits_grid: pl.Tensor,
     masses: pl.Tensor,
     weights: pl.Tensor,
-    proposal_probs: pl.Tensor,
     temperatures: pl.Tensor,
     seeds: pl.Tensor,
     first_positions: pl.Tensor,
@@ -698,7 +717,8 @@ def sample_markov_proposal_row(
     step: pl.Scalar[pl.INDEX],
     rows_per_request: pl.constexpr,
 ):
-    """Draw using vocabulary-ordered masses; normalize in the original FP32 reduction order."""
+    """Draw from the ordered masses and retain the weights for batched normalization."""
+    weight_row = step * pl.tensor.dim(masses, 0) + request
     row = request * rows_per_request
     temperature = pl.read(temperatures, [row])
     position = pl.cast(pl.read(first_positions, [request]) + step, pl.INT32)
@@ -708,7 +728,7 @@ def sample_markov_proposal_row(
         block_masses = masses[request : request + 1, 0 : VOCAB // PROPOSAL_PANEL_WIDTH * PROPOSAL_MASS_STRIDE]
         total = pl.cast(0.0, pl.FP32)
         for chunk in pl.range(VOCAB // PROPOSAL_PANEL_WIDTH):
-            for block in pl.range(PROPOSAL_BLOCKS_PER_PANEL):
+            for block in pl.unroll(PROPOSAL_BLOCKS_PER_PANEL):
                 total = total + pl.read(block_masses, [0, chunk * PROPOSAL_MASS_STRIDE + block])
         threshold = uniform * total
         cumulative = pl.cast(0.0, pl.FP32)
@@ -716,7 +736,7 @@ def sample_markov_proposal_row(
         last_tile = pl.cast(0, pl.INDEX)
         local_threshold = pl.cast(0.0, pl.FP32)
         for chunk in pl.range(VOCAB // PROPOSAL_PANEL_WIDTH):
-            for block in pl.range(PROPOSAL_BLOCKS_PER_PANEL):
+            for block in pl.unroll(PROPOSAL_BLOCKS_PER_PANEL):
                 if selected_tile < 0:
                     mass = pl.read(block_masses, [0, chunk * PROPOSAL_MASS_STRIDE + block])
                     if mass > 0.0:
@@ -732,7 +752,7 @@ def sample_markov_proposal_row(
             start = selected_tile
         else:
             local_threshold = total
-        tile = weights[request : request + 1, start : start + CATEGORICAL_WIDTH_TILE]
+        tile = weights[weight_row : weight_row + 1, start : start + CATEGORICAL_WIDTH_TILE]
         cumulative = pl.cast(0.0, pl.FP32)
         selected = pl.cast(-1, pl.INT32)
         last = pl.cast(start, pl.INT32)
@@ -746,21 +766,39 @@ def sample_markov_proposal_row(
                         selected = last
         token = pl.max(selected, last)
 
+    else:
+        token = _greedy_sample_logits(logits_grid, request)
+    return token
+
+
+@pl.jit.inline
+def normalize_markov_row(
+    weights: pl.Tensor,
+    proposal_probs: pl.Tensor,
+    temperatures: pl.Tensor,
+    selected: pl.Tensor,
+    request: pl.Scalar[pl.INDEX],
+    step: pl.Scalar[pl.INDEX],
+    rows_per_request: pl.constexpr,
+):
+    weight_row = step * pl.tensor.dim(proposal_probs, 0) + request
+    temperature = pl.read(temperatures, [request * rows_per_request])
+    if temperature >= SAMPLING_EPS:
         sums = pl.full([ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE], dtype=pl.FP32, value=0.0)
         for start in pl.pipeline(0, VOCAB, ARGMAX_BLOCK_TILE, stage=2):
-            raw = weights[request : request + 1, start : start + ARGMAX_BLOCK_TILE]
+            raw = weights[weight_row : weight_row + 1, start : start + ARGMAX_BLOCK_TILE]
             sums = pl.add(sums, pl.reshape(raw, [ARGMAX_ROWS_TILE, ARGMAX_WIDTH_TILE]))
         partial_sums = pl.row_sum(sums)
         normalizer = pl.cast(0.0, pl.FP32)
         for lane in pl.range(ARGMAX_ROWS_TILE):
             normalizer = normalizer + pl.read(partial_sums, [lane, 0])
         for start in pl.pipeline(0, VOCAB, ARGMAX_BLOCK_TILE, stage=2):
-            raw = weights[request : request + 1, start : start + ARGMAX_BLOCK_TILE]
+            raw = weights[weight_row : weight_row + 1, start : start + ARGMAX_BLOCK_TILE]
             probs = pl.div(raw, normalizer)
             dest = step * VOCAB + start
             proposal_probs[request : request + 1, dest : dest + ARGMAX_BLOCK_TILE] = probs
     else:
-        token = _greedy_sample_logits(logits_grid, request)
+        token = pl.read(selected, [request, step])
         # A5 lowers arange to scalar stores; a one-hot row only needs one nonzero write.
         for start in pl.range(0, VOCAB, ARGMAX_BLOCK_TILE):
             probs = pl.full([1, ARGMAX_BLOCK_TILE], dtype=pl.FP32, value=0.0)
@@ -768,7 +806,28 @@ def sample_markov_proposal_row(
                 pl.write(probs, [0, token - start], 1.0)
             dest = step * VOCAB + start
             proposal_probs[request : request + 1, dest : dest + ARGMAX_BLOCK_TILE] = probs
-    return token
+    return proposal_probs
+
+
+@pl.jit.inline
+def dspark_verify_greedy(
+    winners: pl.Tensor, active_widths: pl.Tensor, row_proposals: pl.Tensor,
+    decisions: pl.Tensor, rows: pl.constexpr,
+):
+    for row in pl.spmd(rows, name_hint="dspark_verify_greedy"):
+        if row < pl.max(1, pl.read(active_widths, [0])):
+            token = pl.read(winners, [row, 1])
+            flag = pl.cast(0, pl.INT32)
+            if pl.read(row_proposals, [row, 1]) >= 0:
+                proposal = pl.read(row_proposals, [row, 0])
+                flag = pl.cast(-1, pl.INT32)
+                if token == proposal:
+                    flag = pl.cast(1, pl.INT32)
+            decision = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
+            pl.write(decision, [0, 0], token)
+            pl.write(decision, [0, 1], flag)
+            decisions[row : row + 1, :] = decision
+    return decisions
 
 
 @pl.jit.inline
@@ -849,25 +908,28 @@ def golden_uniform(seed, position, stream):
     return (bits + 0.5) * UINT23_SCALE
 
 
+SAMPLING_TEST_ROWS = 4
+
+
 @pl.jit
 def sampling_test(
-    logits: pl.Tensor[[3, VOCAB], pl.FP32],
+    logits: pl.Tensor[[SAMPLING_TEST_ROWS, VOCAB], pl.FP32],
     widths: pl.Tensor[[1], pl.INT32],
-    proposals: pl.Tensor[[3, SAMPLED_IDS_PAD], pl.INT32],
+    proposals: pl.Tensor[[SAMPLING_TEST_ROWS, SAMPLED_IDS_PAD], pl.INT32],
     state: pl.Tensor[[1, 2 * VOCAB], pl.INT32],
-    temperatures: pl.Tensor[[3], pl.FP32],
-    top_ks: pl.Tensor[[3], pl.INT32],
-    top_ps: pl.Tensor[[3], pl.FP32],
-    seeds: pl.Tensor[[3], pl.INT32],
-    positions: pl.Tensor[[3], pl.INT32],
-    decisions: pl.Out[pl.Tensor[[3, SAMPLED_IDS_PAD], pl.INT32]],
-    weights: pl.Out[pl.Tensor[[3, VOCAB], pl.FP32]],
-    totals: pl.Out[pl.Tensor[[3, 8], pl.FP32]],
+    temperatures: pl.Tensor[[SAMPLING_TEST_ROWS], pl.FP32],
+    top_ks: pl.Tensor[[SAMPLING_TEST_ROWS], pl.INT32],
+    top_ps: pl.Tensor[[SAMPLING_TEST_ROWS], pl.FP32],
+    seeds: pl.Tensor[[SAMPLING_TEST_ROWS], pl.INT32],
+    positions: pl.Tensor[[SAMPLING_TEST_ROWS], pl.INT32],
+    decisions: pl.Out[pl.Tensor[[SAMPLING_TEST_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    weights: pl.Out[pl.Tensor[[SAMPLING_TEST_ROWS, VOCAB], pl.FP32]],
+    totals: pl.Out[pl.Tensor[[SAMPLING_TEST_ROWS, 8], pl.FP32]],
 ):
     dspark_rejection_sample(logits, widths, proposals, state, temperatures, top_ks, top_ps, seeds, positions, decisions)
-    filtered = pl.create_tensor([3, VOCAB], dtype=pl.FP32)
-    scratch = pl.create_tensor([3, VOCAB], dtype=pl.FP32)
-    for row in pl.spmd(3, name_hint="inspect_filter"):
+    filtered = pl.create_tensor([SAMPLING_TEST_ROWS, VOCAB], dtype=pl.FP32)
+    scratch = pl.create_tensor([SAMPLING_TEST_ROWS, VOCAB], dtype=pl.FP32)
+    for row in pl.spmd(SAMPLING_TEST_ROWS, name_hint="inspect_filter"):
         maximum = _row_max(logits, row)
         temperature = pl.read(temperatures, [row])
         k = pl.read(top_ks, [row])
@@ -903,7 +965,11 @@ def golden_sampling(tensors):
         flag = 0
         stream = TARGET_STREAM
         if slot >= 0:
-            draft = tensors["state"][slot, start:start + VOCAB].view(torch.float32)
+            if start < 0:
+                draft = torch.zeros_like(probs)
+                draft[proposal] = 1.0
+            else:
+                draft = tensors["state"][slot, start:start + VOCAB].view(torch.float32)
             draw = golden_uniform(seed, position, ACCEPT_STREAM)
             if draw * draft[proposal] < probs[proposal]:
                 tensors["decisions"][row, :2] = torch.tensor([proposal, 1])
@@ -931,18 +997,18 @@ if __name__ == "__main__":
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir")
     args = parser.parse_args()
-    logits = torch.full((3, VOCAB), -40.0)
+    logits = torch.full((SAMPLING_TEST_ROWS, VOCAB), -40.0)
     logits[:, [83, 1279, 1280, VOCAB - 1]] = torch.tensor([
-        [0.5, 1.25, 0.75, 1.0], [0.5, 1.0, 0.75, 1.25], [0.5, 0.75, 1.25, 1.0],
+        [0.5, 1.25, 0.75, 1.0], [0.5, 1.0, 0.75, 1.25], [0.5, 0.75, 1.25, 1.0], [0.5, 0.75, 1.25, 1.0],
     ])
-    proposals = torch.zeros(3, SAMPLED_IDS_PAD, dtype=torch.int32)
-    proposals[:, :3] = torch.tensor([[1279, 0, 0], [VOCAB - 1, 0, VOCAB], [0, -1, 0]])
+    proposals = torch.zeros(SAMPLING_TEST_ROWS, SAMPLED_IDS_PAD, dtype=torch.int32)
+    proposals[:, :3] = torch.tensor([[1279, 0, 0], [VOCAB - 1, 0, -1], [0, -1, 0], [1, 0, -1]])
     draft = torch.zeros(2, VOCAB)
     draft[0, 1279:1281] = torch.tensor([0.125, 0.875])
     draft[1, -1] = 1.0
-    positions = torch.tensor([131072, 131076, 131074], dtype=torch.int32)
-    initial = dict(logits=logits, widths=3, proposals=proposals, state=draft.view(torch.int32).reshape(1, -1),
-                   temperatures=1.0, top_ks=3, top_ps=torch.tensor([0.95, 0.95, 0.6]), seeds=71, positions=positions)
+    positions = torch.tensor([131072, 131076, 131074, 131075], dtype=torch.int32)
+    initial = dict(logits=logits, widths=SAMPLING_TEST_ROWS, proposals=proposals, state=draft.view(torch.int32).reshape(1, -1),
+                   temperatures=1.0, top_ks=3, top_ps=torch.tensor([0.95, 0.95, 0.6, 0.95]), seeds=71, positions=positions)
     result = run(fn=sampling_test, specs=operator_specs(sampling_test, initial), golden_fn=golden_sampling,
                  rtol=0, atol=1e-5,
                  config=dict(backend_type="a5", execution_mode=False, device_id=args.device),

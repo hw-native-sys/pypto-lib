@@ -64,7 +64,8 @@ AICORE inline void load_weight(Weight weight, int bank, int k) {
 }
 
 template<bool Crosses>
-AICORE inline void load_panel(__gm__ Fp* x, __gm__ Sf* xs, Weight first, Weight window, int bank, int k) {
+AICORE inline void load_panel(__gm__ Fp* x, __gm__ Sf* xs, int scale_pitch,
+                              Weight first, Weight window, int bank, int k) {
     Nz<M, Panel> a;
     TASSIGN(a, bank * M * Panel);
     using ShapeA = Shape<1, 1, 1, M, Panel>;
@@ -78,12 +79,15 @@ AICORE inline void load_panel(__gm__ Fp* x, __gm__ Sf* xs, Weight first, Weight 
     } else {
         load_weight<TileN, 0>(first, bank, k);
     }
-    using Frag = TileShape2D<Sf, M, HalfGroups, Layout::MX_A_ZZ>;
-    using Base = BaseShape2D<Sf, M, Groups, Layout::MX_A_ZZ>;
     for (int half = 0; half < 2; ++half) {
         Scale<M, HalfGroups, TileType::Mat, true> scale;
         TASSIGN(scale, AScaleBase + (2 * bank + half) * M * HalfGroups);
-        GlobalTensor<Sf, Frag, Base, Layout::MX_A_ZZ> source(xs + (k / 32 + half * HalfGroups) * 16);
+        // The HC producer stores one uint16_t scale pair per row at each K group.
+        using Frag = TileShape2D<Sf, M, HalfGroups, Layout::MX_A_DN>;
+        using Base = BaseShape2D<Sf, DYNAMIC, Groups, Layout::MX_A_DN>;
+        const int pair = (k / 32 + half * HalfGroups) / 2;
+        GlobalTensor<Sf, Frag, Base, Layout::MX_A_DN> source(
+            xs + pair * scale_pitch * 2, Frag{}, Base(scale_pitch, Groups));
         TLOAD(scale, source);
     }
     set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(bank));
@@ -129,12 +133,12 @@ AICORE inline void multiply(Acc& acc, int bank, bool init, bool previous, bool r
 }
 
 template<bool Crosses>
-AICORE inline void project_tile(__gm__ Fp* x, __gm__ Sf* xs, Weight first, Weight window,
+AICORE inline void project_tile(__gm__ Fp* x, __gm__ Sf* xs, int scale_pitch, Weight first, Weight window,
                                 __gm__ bfloat16_t* y, int rows, bool previous, bool following) {
     Acc acc(M, TileN);
     TASSIGN(acc, 0);
     if (previous) wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-    load_panel<Crosses>(x, xs, first, window, 0, 0);
+    load_panel<Crosses>(x, xs, scale_pitch, first, window, 0, 0);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
     for (int panel = 0; panel < Panels; ++panel) {
@@ -142,7 +146,7 @@ AICORE inline void project_tile(__gm__ Fp* x, __gm__ Sf* xs, Weight first, Weigh
         if (panel + 1 < Panels) {
             const int next = 1 - bank;
             if (panel || previous) wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(next));
-            load_panel<Crosses>(x, xs, first, window, next, (panel + 1) * Panel);
+            load_panel<Crosses>(x, xs, scale_pitch, first, window, next, (panel + 1) * Panel);
         }
         wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(bank));
         multiply<0>(acc, bank, panel == 0, previous, false);
@@ -160,7 +164,8 @@ AICORE inline void project_tile(__gm__ Fp* x, __gm__ Sf* xs, Weight first, Weigh
     if (following) set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
 }
 
-AICORE inline void project(__gm__ Fp* x, __gm__ Sf* xs, Weight qa, Weight window, __gm__ bfloat16_t* y,
+AICORE inline void project(__gm__ Fp* x, __gm__ Sf* xs, int scale_pitch,
+                           Weight qa, Weight window, __gm__ bfloat16_t* y,
                            int active, int worker, int workers) {
     const auto ctrl = get_ctrl();
     set_atomic_none();
@@ -173,12 +178,13 @@ AICORE inline void project(__gm__ Fp* x, __gm__ Sf* xs, Weight qa, Weight window
         const int local = col < QA ? col : col - QA;
         first.values += local * D;
         first.scales += local * Groups;
+        auto* row_scales = xs + row * 2;
         if (col < QA && col + TileN > QA) {
-            project_tile<true>(x + row * D, xs + row * Groups, first, window, y + row * N + col,
-                               count, task != worker, task + workers < tasks);
+            project_tile<true>(x + row * D, row_scales, scale_pitch, first, window, y + row * N + col,
+                                        count, task != worker, task + workers < tasks);
         } else {
-            project_tile<false>(x + row * D, xs + row * Groups, first, window, y + row * N + col,
-                                count, task != worker, task + workers < tasks);
+            project_tile<false>(x + row * D, row_scales, scale_pitch, first, window, y + row * N + col,
+                                         count, task != worker, task + workers < tasks);
         }
     }
     set_flag(PIPE_FIX, PIPE_S, EVENT_ID0);
@@ -190,7 +196,12 @@ AICORE inline void project(__gm__ Fp* x, __gm__ Sf* xs, Weight qa, Weight window
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t* args) {
     const Weight qa{tensor_data<Fp>(args, 2), tensor_data<Sf>(args, 3)};
     const Weight window{tensor_data<Fp>(args, 4), tensor_data<Sf>(args, 5)};
-    project(tensor_data<Fp>(args, 0), tensor_data<Sf>(args, 1),
-            qa, window, tensor_data<bfloat16_t>(args, 6),
-            static_cast<int>(args[7]), get_block_idx(args), get_block_num(args));
+    auto* payload = tensor_data<Fp>(args, 0);
+    auto* output = tensor_data<bfloat16_t>(args, 6);
+    const auto active = static_cast<int>(args[7]);
+    const auto scale_pitch = static_cast<int>(args[8]);
+    const int worker = get_block_idx(args);
+    const int workers = get_block_num(args);
+    auto* scales = reinterpret_cast<__gm__ Sf*>(tensor_data<uint16_t>(args, 1));
+    project(payload, scales, scale_pitch, qa, window, output, active, worker, workers);
 }

@@ -23,7 +23,7 @@ import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
 
-from .comm_mesh import MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
+from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
 from .config import (
     D,
     FLASH,
@@ -61,7 +61,7 @@ from .quant import (
     unpack_mx_b_scale,
 )
 
-from .routed_expert import expert_w13_swiglu, expert_w2_combine
+from models.deepseek_v4_1_flash_lowlat.routed_expert import mega_moe
 
 HC_MULT = FLASH.hc_mult
 LIMIT = FLASH.swiglu_limit
@@ -114,13 +114,13 @@ def shared_expert_activations(
     x: pl.Tensor, x_scale: pl.Tensor, w1: pl.Tensor, s1: pl.Tensor, w3: pl.Tensor, s3: pl.Tensor,
 ):
     columns = W2_K // INTER_TILE
-    workers = pl.min(32, 2 * columns)
+    workers = pl.min(2 * columns, pl.system.available_cluster_count())
     shared_g = pl.create_tensor([T_PAD, W2_K], dtype=pl.BF16)
     shared_u = pl.create_tensor([T_PAD, W2_K], dtype=pl.BF16)
     w1_nz: pl.Tensor[w1.shape, pl.FP8E4M3FN, pl.NZ] = w1[:]
     w3_nz: pl.Tensor[w3.shape, pl.FP8E4M3FN, pl.NZ] = w3[:]
-    for worker in pl.spmd(workers, name_hint="shared_w13", allow_early_resolve=True):
-        for job in pl.range(worker, 2 * columns, workers):
+    for worker in pl.spmd(workers, name_hint="shared_w13", sync_start=True, allow_early_resolve=True):
+        for job in pl.range(worker, 2 * columns, pl.tile.get_block_num()):
             col = job % columns * INTER_TILE
             if job < columns:
                 _shared_projection(x, x_scale, w1_nz, s1, col, shared_g)
@@ -177,16 +177,12 @@ def moe_tp(
 
     payload = pl.create_tensor([slots * T_PAD, W2_K], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([slots, T_PAD * (W2_K // MX_GROUP)], dtype=pl.FP8E8M0)
-    workers = pl.min(pl.system.available_cluster_count(), slots * ROUTED_W13_PANELS)
-    with pl.spmd(workers, name_hint="expert_w13_swiglu", sync_start=True, allow_early_resolve=True):
-        payload, scales = expert_w13_swiglu(x, backing, w13, s13, active_experts, count, payload, scales)
     partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     shared_nz: pl.Tensor[shared_w2.shape, pl.FP8E4M3FN, pl.NZ] = shared_w2[:]
-    w2_workers = pl.min(pl.system.available_cluster_count(), ROUTED_W2_PANELS)
-    with pl.spmd(w2_workers, name_hint="expert_w2_combine", sync_start=True, allow_early_resolve=True):
-        partial_bf16 = expert_w2_combine(
-            payload, scales, w2, s2, active_experts, count, coefficients,
-            shared_payload, shared_backing, shared_nz, shared_s2, partial_bf16,
+    with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_moe", sync_start=True, allow_early_resolve=True):
+        payload, scales, partial_bf16 = mega_moe(
+            x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
+            shared_payload, shared_backing, shared_nz, shared_s2, payload, scales, partial_bf16,
         )
     if emit_collapse:
         mesh_done = all_reduce_mesh_hc_post_collapse(
@@ -307,7 +303,7 @@ def moe_rank(
         next_collapsed[:, :] = decode_collapsed[0:1, :]
         next_sq[:, :, :] = decode_sq[0:1, :, :]
     anchor = pl.reshape(next_collapsed, [D])
-    clear_mesh_signals(anchor, mesh_signal)
+    clear_mesh_signals(anchor, mesh_signal, MESH_SIGNAL_ROWS)
     return route_ids, route_coeff, route_count, tail_scales, next_mix, output, next_collapsed, next_sq
 
 
@@ -341,10 +337,10 @@ def moe_test(
     next_sq: pl.Out[pl.Tensor[[TP_SIZE, 1, D // HC_COL_TILE, HC_PARTIAL_STRIDE], pl.FP32]],
 ):
     mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-    mesh_signal_buf = pld.alloc_window_buffer([TP_SIZE, 32], dtype=pl.INT32)
+    mesh_signal_buf = pld.alloc_window_buffer([MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
     for rank in pl.range(TP_SIZE):
         mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-        mesh_signal = pld.window(mesh_signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
+        mesh_signal = pld.window(mesh_signal_buf, [MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
         moe_rank(
             residual, mix, function, scale,
             base, norm, gate_w, bias,

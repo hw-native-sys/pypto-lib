@@ -153,6 +153,7 @@ def prefill_cp_gather_hc(
     cp_rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
     ready: pl.Scalar[pl.TASK_ID],
+    previous_gather: pl.Scalar[pl.TASK_ID],
     group_size: pl.constexpr,
     streams: pl.constexpr,
     mix_width: pl.constexpr,
@@ -174,7 +175,7 @@ def prefill_cp_gather_hc(
                 if lane < mix_width:
                     value = pl.read(local_pre_mix, [row, lane])
                 pl.write(padded_pre, [row, lane], value)
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_hc_reuse", deps=[packed]) as reusable:
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_hc_reuse", deps=[packed, previous_gather]) as reusable:
         for peer in pl.range(group_size):
             pld.system.wait(arrived, offsets=[peer, 0], expected=(epoch - 1) * 2, cmp=pld.WaitCmp.Ge)
     publish_workers = pl.max(1, pl.min(local_rows, pl.min(32, pl.system.available_aiv_count())))
