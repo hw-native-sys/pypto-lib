@@ -243,13 +243,14 @@ __aicore__ inline void preload_after_q(__gm__ int64_t* args) {
     const int block = get_block_idx(args);
     if (block < OaOwners) {
         preload_oa_weights(args, block);
-    } else {
+    } else if (block < 32) {
         preload_ob_weights(args, block, L1_OB_W_BASE_HI);
     }
 }
 
 __aicore__ inline void run_cube(__gm__ int64_t* args) {
     const int block = get_block_idx(args);
+    const int workers = get_block_num(args);
     const int tokens = static_cast<int>(args[ARG_TOKENS]);
     const int active_attend = tokens * MergeParts;  // 30 for tokens=6
 
@@ -335,8 +336,8 @@ __aicore__ inline void run_cube(__gm__ int64_t* args) {
 
     pto::SYNCALL<pto::SyncCoreType::AICOnly>();
 
-    // Stage 3: O-B Cube on ALL 32 AICs (ALL 166 KiB O-B weights ALREADY resident in L1!)
-    {
+    // Stage 3: O-B Cube on AICs (first panel preloaded in L1; strided tail handles allocations < 32 clusters)
+    if (block < 32) {
         // Ensure O-A PIPE_MTE1 reads of [440, 506) KiB have retired before loading O-B acts into [440, 458) KiB.
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
@@ -364,6 +365,10 @@ __aicore__ inline void run_cube(__gm__ int64_t* args) {
             set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
         }
 
+        const int active_rows = static_cast<int>(args[ARG_ACTIVE_ROWS]);
+        const int64_t wire_row = args[ARG_WIRE_ROW];
+        auto* wire_base = ptr_arg<bfloat16_t>(args, ARG_MESH_WINDOW) + wire_row * OHidden;
+
         for (int slot = 0; slot < 4; ++slot) {
             const int act_base = L1_ACT_BASE + slot * L1_OB_ACT_STRIDE;
             const int w_base = ob_w_base + slot * L1_OB_W_STRIDE;
@@ -381,10 +386,8 @@ __aicore__ inline void run_cube(__gm__ int64_t* args) {
         }
         cube.drain();
 
-        const int active_rows = static_cast<int>(args[ARG_ACTIVE_ROWS]);
         if (active_rows > 0) {
-            const int64_t wire_row = args[ARG_WIRE_ROW];
-            auto* wire = ptr_arg<bfloat16_t>(args, ARG_MESH_WINDOW) + wire_row * OHidden + block * ObTile;
+            auto* wire = wire_base + block * ObTile;
             Tile<TileType::Acc, float, M, ObTile, BLayout::ColMajor, DYNAMIC, ObTile, SLayout::RowMajor, 1024> acc_out(
                 active_rows);
             TASSIGN(acc_out, 0);
@@ -398,6 +401,48 @@ __aicore__ inline void run_cube(__gm__ int64_t* args) {
             set_flag(PIPE_FIX, PIPE_S, EVENT_ID0);
             wait_flag(PIPE_FIX, PIPE_S, EVENT_ID0);
             dsb(DSB_DDR);
+        }
+
+        // Strided tail for allocations with fewer than 32 clusters (not taken on 32-cluster launches).
+        #pragma clang loop unroll(disable)
+        for (int panel = block + workers; panel < 32; panel += workers) {
+            pipe_barrier(PIPE_ALL);
+            preload_ob_weights(args, panel, ob_w_base);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+            MxCubePipeline tail_cube;
+            tail_cube.start();
+            for (int slot = 0; slot < 4; ++slot) {
+                const int act_base = L1_ACT_BASE + slot * L1_OB_ACT_STRIDE;
+                const int w_base = ob_w_base + slot * L1_OB_W_STRIDE;
+                MatNZ<F, M, ObChunk> a;
+                MatAS<ObChunk> as;
+                MatNZ<F, ObChunk, ObTile> w;
+                ProjectBS<ObTile, ObChunk> ws;
+                TASSIGN(a, act_base);
+                TASSIGN(as, act_base + 4096);
+                TASSIGN(w, w_base);
+                TASSIGN(ws, w_base + 40960);
+                tail_cube.multiply<ObTile, ObChunk, 128>(acc_b, a, as, w, ws, 0);
+                tail_cube.multiply<ObTile, ObChunk, 128>(acc_b, a, as, w, ws, 128);
+            }
+            tail_cube.drain();
+            if (active_rows > 0) {
+                auto* wire = wire_base + panel * ObTile;
+                Tile<TileType::Acc, float, M, ObTile, BLayout::ColMajor, DYNAMIC, ObTile, SLayout::RowMajor, 1024>
+                    acc_out(active_rows);
+                TASSIGN(acc_out, 0);
+                GlobalTensor<bfloat16_t, TileShape2D<bfloat16_t, DYNAMIC, ObTile>,
+                             BaseShape2D<bfloat16_t, DYNAMIC, OHidden>> dst(
+                    wire, TileShape2D<bfloat16_t, DYNAMIC, ObTile>(active_rows, ObTile),
+                    BaseShape2D<bfloat16_t, DYNAMIC, OHidden>(active_rows, OHidden));
+                set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+                wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+                TSTORE(dst, acc_out);
+                set_flag(PIPE_FIX, PIPE_S, EVENT_ID0);
+                wait_flag(PIPE_FIX, PIPE_S, EVENT_ID0);
+                dsb(DSB_DDR);
+            }
         }
     }
     pipe_barrier(PIPE_ALL);
@@ -586,6 +631,7 @@ __tf__ __aicore__ inline void zero_scale_sign_mask(
 
 __aicore__ inline void run_vec(__gm__ int64_t* args) {
     const int block = get_block_idx(args);
+    const int workers = get_block_num(args);
     const int lane = get_sub_block_id(args);
     const int tokens = static_cast<int>(args[ARG_TOKENS]);
     const int active_attend = tokens * MergeParts;  // 30 for tokens=6
@@ -607,9 +653,9 @@ __aicore__ inline void run_vec(__gm__ int64_t* args) {
     set_ctrl(sbitset1(get_ctrl(), 60));
 #endif
 
-    // Stage 1: 64-AIV lean C++ fused Merge + InvRoPE + OCP MXFP8 Quant
-    {
-        const int worker = 2 * block + lane;  // 0..63
+    // Stage 1: Fused Merge + InvRoPE + OCP MXFP8 Quant (1 iter on 32 clusters, strided on < 32 clusters)
+    #pragma clang loop unroll(disable)
+    for (int worker = 2 * block + lane; worker < 64; worker += 2 * workers) {
         const int head = worker / 8;          // 0..7
         const int strip = worker % 8;         // 0..7
         const int col0 = strip * MergeStripCols;
@@ -730,9 +776,12 @@ __aicore__ inline void run_vec(__gm__ int64_t* args) {
 
         set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
         wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-        dsb(DSB_DDR);
-        set_intra_block(PIPE_S, FLAG_MERGE_READY);
+        if (worker + 2 * workers < 64) {
+            pipe_barrier(PIPE_ALL);
+        }
     }
+    dsb(DSB_DDR);
+    set_intra_block(PIPE_S, FLAG_MERGE_READY);
 
     // Stage 2: AIV0 0..15 quantize O-A [16, 64] BF16 delivered directly to UB by AIC Fixpipe TEXTRACT!
     if (lane == 0 && block < OaOwners) {

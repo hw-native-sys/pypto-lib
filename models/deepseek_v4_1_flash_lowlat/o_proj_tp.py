@@ -1029,7 +1029,7 @@ def attend_o_proj_hc_post_fused(
     if fused_attend_supported:
         if (
             clusters >= D // O_OUT_TILE
-            and pl.system.available_aiv_count() >= 2 * (D // O_OUT_TILE)
+            and pl.system.available_aiv_count() >= 2 * clusters
             and num_tokens > 0
             and num_tokens * 5 <= pl.min(clusters, 30)
         ):
@@ -1043,7 +1043,7 @@ def attend_o_proj_hc_post_fused(
             wb: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wo_b[:, :]
             wire_row = mesh_wire_row(rank, epoch)
             active_rows = pl.min(num_tokens, pl.cast(rows, pl.INT32))
-            with pl.spmd(32, name_hint="mk1_attend_back_wire", sync_start=True, allow_early_resolve=True) as wire_done:
+            with pl.spmd(clusters, name_hint="mk1_attend_back_wire", sync_start=True, allow_early_resolve=True) as wire_done:
                 _mk1_attend_back_wire_ext(
                     query, attn_sink, window_cache, compressed_cache,
                     window_indices, compressed_indices,
@@ -1440,7 +1440,7 @@ def fused_wire_rank(
         for panel in pl.range(worker, D // O_OUT_TILE, stride):
             pl.store(sentinel, [wire_row, panel * O_OUT_TILE], mesh_window)
     padded_partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    if clusters >= D // O_OUT_TILE and aivs >= 2 * (D // O_OUT_TILE):
+    if clusters >= O_A_OWNERS and aivs >= 2 * clusters and TEST_TOKENS * 5 <= clusters:
         partials = pl.create_tensor([30, SPARSE_COMPACT_PARTIAL_STRIDE], dtype=pl.FP32)
         payload = pl.create_tensor([T_PAD, FUSED_WIRE_GROUP_IN], dtype=pl.FP8E4M3FN)
         scales = pl.create_tensor([1, T_PAD * (FUSED_WIRE_GROUP_IN // 32)], dtype=pl.FP8E8M0)
@@ -1448,7 +1448,7 @@ def fused_wire_rank(
         scales_b = pl.create_tensor([1, T_PAD * (FUSED_WIRE_WIDTH // 32)], dtype=pl.FP8E8M0)
         wa_nz: pl.Tensor[[FUSED_WIRE_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = wa[:, :]
         wb_nz: pl.Tensor[[FUSED_WIRE_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wb[:, :]
-        with pl.spmd(32, name_hint="mk1_attend_back_wire", sync_start=True,
+        with pl.spmd(clusters, name_hint="mk1_attend_back_wire", sync_start=True,
                      allow_early_resolve=True, deps=[seeded]) as wire_done:
             _mk1_attend_back_wire_ext(
                 query, sink, window, compressed, window_ids, compressed_ids,

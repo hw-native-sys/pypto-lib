@@ -65,8 +65,23 @@ def expert_routed_mx4(
     wire: pl.InOut[pld.DistributedTensor], wire_row: pl.Scalar[pl.INDEX],
     x4: pl.InOut[pl.Tensor], s4: pl.InOut[pl.Tensor],
     h4: pl.InOut[pl.Tensor], hs4: pl.InOut[pl.Tensor],
+    sync_buf: pl.InOut[pl.Tensor], soft_sync: pl.Scalar[pl.INT32],
 ):
     ...
+
+
+@pl.jit.inline(auto_scope=False)
+def prepare_routed_mx4_sync(workers: pl.Scalar[pl.INDEX]):
+    """Allocate per-launch barrier scratch and zero it only for sub-cluster launches."""
+    sync_buf = pl.create_tensor([4, 96, 64], dtype=pl.UINT8)
+    use_soft_sync = workers < pl.system.available_cluster_count()
+    soft_sync = pl.cast(use_soft_sync, pl.INT32)
+    if use_soft_sync:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="zero_mx4_soft_sync"):
+            zeros = pl.tile.full([96, 64], dtype=pl.UINT8, value=0)
+            for phase in pl.unroll(4):
+                pl.store(zeros, [phase, 0, 0], sync_buf)
+    return sync_buf, soft_sync
 
 
 @pl.jit.inline(auto_scope=False)
@@ -90,11 +105,12 @@ def _run_routed_mx4_case(
     s4 = pl.create_tensor([MX4_ROWS, _D // _MX_GROUP], dtype=pl.UINT8)
     h4 = pl.create_tensor([_CASE_SLOTS * MX4_ROWS, _W2_K // 2], dtype=pl.UINT8)
     hs4 = pl.create_tensor([_CASE_SLOTS * MX4_ROWS, 96], dtype=pl.UINT8)
+    sync_buf, soft_sync = prepare_routed_mx4_sync(workers)
     with pl.spmd(workers, name_hint="expert_routed_mx4", sync_start=True, deps=[seeded]) as ready:
         expert_routed_mx4(
             lut, x, sx, w13, s13, w2, s2, ids, count, coeff,
             shared_x, shared_sx, shared_nz, shared_s2,
-            payload, backing, wire, wire_row, x4, s4, h4, hs4,
+            payload, backing, wire, wire_row, x4, s4, h4, hs4, sync_buf, soft_sync,
         )
     with pl.spmd(pl.min(_W2_PANELS, aivs), name_hint="read_mx4_wire", deps=[ready]):
         worker = pl.tile.get_block_idx()

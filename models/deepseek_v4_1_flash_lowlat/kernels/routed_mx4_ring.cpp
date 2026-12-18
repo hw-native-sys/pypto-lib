@@ -185,7 +185,7 @@ constexpr uint64_t w13_up_address = N == 384 ? 81920 : 65536;
 static_assert(48*384*4 <= w13_up_address<384> && w13_up_address<384> + 48*384*4 <= 256*1024);
 
 static_assert(L1Stages == 2 || L1Stages == 4);
-constexpr int X4 = 16, S4 = 17, H4 = 18, HS4 = 19, WireRow = 20;
+constexpr int X4 = 16, S4 = 17, H4 = 18, HS4 = 19, SyncBuf = 20, WireRow = 21, SoftSync = 22;
 constexpr int PanelDone = 10, Wake = 11, Release = 15;
 constexpr uint64_t WeightL1 = 135168;
 constexpr uint64_t ScaleL1 = 225280 + (L1Stages-2)*40960;
@@ -225,6 +225,28 @@ __aicore__ inline void save_phases(__gm__ int64_t* args, int row, const uint64_t
 #define PHASE_SAVE(row) ((void)0)
 #define PHASE_BUFFER nullptr
 #endif
+
+__attribute__((noinline))
+static __aicore__ void soft_mix_barrier(__gm__ uint8_t* buf, int phase, int block, int role, int workers) {
+    pipe_barrier(PIPE_ALL);
+    dsb(DSB_DDR);
+    auto* base = buf + static_cast<int64_t>(phase) * 96 * 64;
+    auto* mine = reinterpret_cast<__gm__ int32_t*>(base + (role * 32 + block) * 64);
+    st_dev(static_cast<int32_t>(1), mine, static_cast<int16_t>(0));
+    dsb(DSB_DDR);
+    #pragma clang loop unroll(disable)
+    for (int r = 0; r < 3; ++r) {
+        #pragma clang loop unroll(disable)
+        for (int b = 0; b < workers; ++b) {
+            auto* peer = reinterpret_cast<__gm__ int32_t*>(base + (r * 32 + b) * 64);
+            while (ld_dev(peer, static_cast<int16_t>(0)) == 0) {
+            }
+        }
+    }
+    dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
+    dsb(DSB_DDR);
+    pipe_barrier(PIPE_ALL);
+}
 
 #if defined(__DAV_CUBE__)
 
@@ -704,6 +726,16 @@ __aicore__ inline void sync_mix_without_aic_drain() {
     set_intra_block(PIPE_S, pto::SYNC_AIC_AIV_FLAG + pto::SYNC_FLAG_ID_MAX);
 }
 
+__aicore__ inline void mix_sync_cube(__gm__ int64_t* args, int phase, int block, int workers, bool no_drain) {
+    if (__builtin_expect(args[SoftSync] != 0, 0)) {
+        soft_mix_barrier(ptr_of<uint8_t>(args, SyncBuf), phase, block, 0, workers);
+    } else if (no_drain) {
+        sync_mix_without_aic_drain();
+    } else {
+        SYNCALL<SyncCoreType::Mix>();
+    }
+}
+
 __aicore__ inline void cube(__gm__ int64_t* raw) {
     auto* args = raw + 1;
     PHASE_INIT();
@@ -773,11 +805,7 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
         }
     }
     PHASE(1);
-    if (MX4_E3_INPUT_NO_DRAIN && used == 3) {
-        sync_mix_without_aic_drain();
-    } else {
-        SYNCALL<SyncCoreType::Mix>();
-    }
+    mix_sync_cube(args, 0, block, workers, MX4_E3_INPUT_NO_DRAIN && used == 3);
     PHASE(2);
     if (block < jobs) {
         load_activation<D>(ptr_of<uint8_t>(args, X4), ptr_of<uint8_t>(args, S4));
@@ -855,21 +883,17 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
         }
     }
     const bool whole_before_join = MX4_W2_BULK && MX4_E4_WHOLE_BEFORE_JOIN && used == 4;
-    if (shared_prime23) {
-        sync_mix_without_aic_drain();
-    } else if (whole_before_join) {
+    if (!shared_prime23 && whole_before_join) {
         prime_w2_head(block, 0);
-        sync_mix_without_aic_drain();
-    } else {
-        SYNCALL<SyncCoreType::Mix>();
     }
+    mix_sync_cube(args, 1, block, workers, shared_prime23 || whole_before_join);
     PHASE(5);
     if (used >= ExactW2MinRoutes) {
         #pragma clang loop unroll(disable)
         for (int panel = block; panel < W2_PANELS; panel += workers) {
             exact_w2_cube(args, panel, used, panel == block, panel + workers < W2_PANELS);
         }
-        SYNCALL<SyncCoreType::Mix>();
+        mix_sync_cube(args, 2, block, workers, false);
         return;
     }
     if constexpr (MX4_EARLY_W2) {
@@ -879,7 +903,7 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
     }
     const bool folded_scales = MX4_FOLD_W2_SPLIT && (used <= 3 || aligned4 || (MX4_E4_PAIR_SCALE && balanced));
     if (!folded_scales) {
-        SYNCALL<SyncCoreType::Mix>();
+        mix_sync_cube(args, 2, block, workers, false);
     }
     PHASE(6);
 
@@ -993,7 +1017,7 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
     }
     PHASE(23);
     PHASE_SAVE(block);
-    SYNCALL<SyncCoreType::Mix>();
+    mix_sync_cube(args, 3, block, workers, false);
 }
 
 #elif defined(__DAV_VEC__)
@@ -1683,6 +1707,14 @@ __aicore__ inline void publish_scales(__gm__ uint8_t* raw_scales, __gm__ uint16_
     TSTORE(out_gm, dst);
 }
 
+__aicore__ inline void mix_sync_vec(__gm__ int64_t* args, int phase, int block, int lane, int workers) {
+    if (__builtin_expect(args[SoftSync] != 0, 0)) {
+        soft_mix_barrier(ptr_of<uint8_t>(args, SyncBuf), phase, block, 1 + lane, workers);
+    } else {
+        SYNCALL<SyncCoreType::Mix>();
+    }
+}
+
 __aicore__ inline void vector(__gm__ int64_t* raw) {
     auto* args = raw + 1;
     PHASE_INIT();
@@ -1749,7 +1781,7 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
         }
     }
     PHASE(1);
-    SYNCALL<SyncCoreType::Mix>();
+    mix_sync_vec(args, 0, block, lane, workers);
     PHASE(2);
     for (int job = block; job < jobs; job += workers) {
         const int panel = job%panels;
@@ -1813,11 +1845,11 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
     }
     dsb(DSB_DDR);
     PHASE(3);
-    SYNCALL<SyncCoreType::Mix>();
+    mix_sync_vec(args, 1, block, lane, workers);
     PHASE(5);
     if (used >= ExactW2MinRoutes) {
         exact_w2_vector(args, block, workers, lane, used);
-        SYNCALL<SyncCoreType::Mix>();
+        mix_sync_vec(args, 2, block, lane, workers);
         return;
     }
 
@@ -1847,7 +1879,7 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
     }
     PHASE(4);
     if (!fold_scales) {
-        SYNCALL<SyncCoreType::Mix>();
+        mix_sync_vec(args, 2, block, lane, workers);
     }
     PHASE(6);
     #pragma clang loop unroll(disable)
@@ -1884,7 +1916,7 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
 #endif
     PHASE(23);
     PHASE_SAVE(32+worker);
-    SYNCALL<SyncCoreType::Mix>();
+    mix_sync_vec(args, 3, block, lane, workers);
 }
 #endif
 }  // namespace native_mx4

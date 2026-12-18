@@ -82,6 +82,7 @@ from .decode_metadata import (
     prepare_rejection_proposals,
     store_greedy_proposal_probs,
     store_proposal_probs,
+    sync_engram_prefetch_status,
 )
 from .decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
 from .dspark_drafter import MAIN_IN, dspark_drafter
@@ -353,7 +354,7 @@ def decode_fwd_rank(
     if ENGRAM_PREFETCH:
         engram_sidecar_state = submit_engram_prefetch(engram_payload)
     else:
-        engram_sidecar_state = engram_ids
+        engram_sidecar_state = pl.create_tensor([32], dtype=pl.UINT64)
     decode_prepare(
         slot_ids, generations, state_tokens, state_meta,
         active_widths, target_embedding_weight,
@@ -424,7 +425,9 @@ def decode_fwd_rank(
         )
     markov_row_indices = pl.create_tensor([LOGIT_ROWS], dtype=pl.INT32)
     if ENGRAM_PREFETCH and TP_SIZE > 1:
-        engram_sidecar_state = state_ops.sync_engram_prefetch_status(engram_sidecar_state, mesh_signal, rank)
+        engram_sidecar_state = sync_engram_prefetch_status(
+            engram_sidecar_state, mesh_signal, rank, signal_col=8,
+        )
     target_hidden = decode_accept(
         slot_ids, generations, active_widths, target_sampled_ids,
         state_tokens, state_meta, accepted_ids, accepted_counts,
