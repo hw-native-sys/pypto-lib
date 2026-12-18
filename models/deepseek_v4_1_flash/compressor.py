@@ -224,12 +224,14 @@ def _c1a_publish_flush(
     # Explicit pipe events give this kernel ownership of Tile-level synchronization.
     pl.system.set_flag(pl.PipeType.S, pl.PipeType.MTE2, 0)
     pl.system.wait_flag(pl.PipeType.S, pl.PipeType.MTE2, 0)
+    # Decode supplies packed rows while prefill uses separate tables.
+    sine_column = pl.tensor.dim(sine, 1) - 32
     for row in pl.range(rows):
         load_token = pl.cast(pl.tile.read(tokens, [row]), pl.INDEX)
         inputs = pl.tile.gather_row(inputs, source, [row, 0], [load_token, 0], [1, HEAD_DIM])
         rope_row = pl.cast(pl.max(0, pl.read(positions, [load_token])), pl.INDEX)
         cosv = pl.tile.gather_row(cosv, cosine, [row, 0], [rope_row, 0], [1, 32])
-        sinv = pl.tile.gather_row(sinv, sine, [row, 0], [rope_row, 0], [1, 32])
+        sinv = pl.tile.gather_row(sinv, sine, [row, 0], [rope_row, sine_column], [1, 32])
     pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
     pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
     flat_inputs = pl.reshape(inputs, [4096])
@@ -632,7 +634,8 @@ def store_c2a_latent(rotated: pl.Tile[[512], pl.BF16, pl.Mem.Vec], cosine: pl.Te
                       rope_row: pl.Scalar[pl.INDEX], target: pl.Scalar[pl.INDEX], cache_flat: pl.Tensor):
     cosine_row = pl.load(cosine, [rope_row, 0], [1, 32], target_memory=pl.Mem.Vec)
     cosv = pl.reshape(cosine_row, [32])
-    sine_row = pl.load(sine, [rope_row, 0], [1, 32], target_memory=pl.Mem.Vec)
+    sine_column = pl.tensor.dim(sine, 1) - 32
+    sine_row = pl.load(sine, [rope_row, sine_column], [1, 32], target_memory=pl.Mem.Vec)
     sinv = pl.reshape(sine_row, [32])
     payload, factors = _rotate_quantize(rotated, cosv, sinv)
     payload_row = pl.reshape(payload, [1, 256])
@@ -663,6 +666,7 @@ def _c2a_compress(
     phase_begin: pl.constexpr,
     phase_end: pl.constexpr,
     partition: pl.constexpr,
+    rope_position_offset: pl.constexpr,
 ):
     worker = pl.tile.get_block_idx()
     workers = pl.tile.get_block_num()
@@ -757,7 +761,7 @@ def _c2a_compress(
                                         ):
                                             target = pl.cast(-1, pl.INT64)
                             if target >= 0:
-                                rope_row = pl.cast(pl.read(rope_positions, [token]), pl.INDEX)
+                                rope_row = pl.cast(pl.max(0, pl.read(rope_positions, [token]) + rope_position_offset), pl.INDEX)
                                 store_c2a_latent(rotated, cosine, sine, rope_row, target, cache_flat)
                         else:
                             zero = pl.tile.full([1, 512], dtype=pl.BF16, value=0.0)
@@ -789,6 +793,7 @@ def c2a_compressor_publish(
     cache: pl.Tensor[[CMP_BLOCKS_DYN, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     partition: pl.constexpr,
     rope_positions: pl.Tensor,
+    rope_position_offset: pl.constexpr,
 ):
     """Pool spans by request or token partition and publish the latest state slots."""
     active_tokens = pl.cast(num_tokens, pl.INT32)
@@ -851,7 +856,7 @@ def c2a_compressor_publish(
                 slots, cosine, sine, rope_positions,
                 native_flat, latent,
                 cache_flat, active_tokens, native_count,
-                phase_begin=0, phase_end=1, partition="token",
+                phase_begin=0, phase_end=1, partition="token", rope_position_offset=rope_position_offset,
             )
         state_workers = pl.max(1, pl.min(native_rows, 64))
         # Pooling reads historical slots before state commit overwrites them.
@@ -886,7 +891,7 @@ def c2a_compressor_publish(
                 slots, cosine, sine, rope_positions,
                 native_flat, latent,
                 cache_flat, active_tokens, native_count,
-                phase_begin=0, phase_end=2, partition="request",
+                phase_begin=0, phase_end=2, partition="request", rope_position_offset=rope_position_offset,
             )
         completed = branch_completed
     return completed
@@ -910,7 +915,7 @@ def prefill_c2a_compressor(
     published = c2a_compressor_publish(
         values, scores, query_start, positions, request_ids, state_table, state, gamma, latent, count,
         cos, sin, slots, cache, partition="token",
-        rope_positions=rope_positions,
+        rope_positions=rope_positions, rope_position_offset=0,
     )
     return latent, published
 
@@ -964,7 +969,7 @@ def c2a_compressor_test(
         kv, score, query_starts, positions, request_ids, state_table,
         state_cache, norm_weight, latent, pl.cast(6, pl.INT32),
         cosine, sine, slots, cache, partition="request",
-        rope_positions=rope_positions,
+        rope_positions=rope_positions, rope_position_offset=0,
     )
     return state_cache, latent, cache
 

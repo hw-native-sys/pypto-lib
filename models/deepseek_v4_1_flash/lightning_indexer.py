@@ -244,8 +244,8 @@ def _deepseek_reindex_select(
 @pl.jit.extern(core_type="aiv", aiv_source=LI_SOURCE, include_dirs=LI_INCLUDES)
 def _index_q_rope_fp4(
     projected: pl.Tensor,
-    cosine: pl.Tensor,
-    sine: pl.Tensor,
+    angles: pl.Tensor,
+    positions: pl.Tensor,
     output: pl.Out[pl.Tensor],
     output_scale: pl.Out[pl.Tensor],
     mode: pl.Scalar[pl.INT64],
@@ -366,7 +366,7 @@ def score_sparse_reindex(
 
 @pl.jit.inline(auto_scope=False)
 def pack_projected_index_query(
-    projected: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
+    projected: pl.Tensor, angles: pl.Tensor, positions: pl.Tensor,
     output: pl.Tensor, output_scale: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
 ):
     """Apply index RoPE and MXFP4 quantization directly to the appended BF16 Q_B slice."""
@@ -376,7 +376,7 @@ def pack_projected_index_query(
     workers = pl.max(1, pl.min(tokens * 2, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_q_rope_fp4"):
         _index_q_rope_fp4(
-            projected, cosine, sine, output, output_scale,
+            projected, angles, positions, output, output_scale,
             INDEX_Q_ROPE_FP4, active_rows, col_offset,
         )
     return output, output_scale

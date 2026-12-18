@@ -70,8 +70,6 @@ def decode_reuse_attention(
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
     wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
@@ -95,7 +93,7 @@ def decode_reuse_attention(
     )
     attn_payload, attn_scales = decode_mla(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
+        attn_sink, qkv_rope_table, qkv_positions, num_tokens, INDEX_TOPK,
     )
     o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
@@ -153,7 +151,7 @@ def l2_decode_c2a_reuse(
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload, scales,
         wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
-        rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices,
+        qkv_rope_table, qkv_positions, window_slots, window_indices,
         window_cache, compressed_cache, compressed_indices,
         query, output, num_tokens,
     )

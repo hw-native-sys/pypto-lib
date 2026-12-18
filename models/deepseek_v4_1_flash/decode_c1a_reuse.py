@@ -90,7 +90,7 @@ def l2_decode_c1a_reuse(
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, normalized, payload, scales,
         wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
-        rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices,
+        qkv_rope_table, qkv_positions, window_slots, window_indices,
         window_cache, compressed_cache, compressed_indices,
         query, output, num_tokens,
     )

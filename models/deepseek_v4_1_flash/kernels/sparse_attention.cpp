@@ -54,10 +54,12 @@ struct Params {
     __gm__ int *indices, *extra_indices;
     __gm__ float *attn_sink;
     __gm__ uint8_t *payload, *scales, *scratch;
-    __gm__ float *cos, *sin;
 #if defined(MLA_PREFILL)
-    __gm__ int32_t* positions;
+    __gm__ float *cos, *sin;
+#else
+    __gm__ float* angles;
 #endif
+    __gm__ int32_t* positions;
     uint32_t padded, scale_pitch;
     uint32_t b, rows, extra_rows, topk, extra_topk;
     uint32_t stride_indices_b, stride_extra_indices_b, stride_q_b, stride_q_h_q, stride_o_b;
@@ -1481,18 +1483,19 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                 return;
             unsigned slot = args.job_idx % NUM_ROPE_COS_SIN_BUFS;
             auto angles = ub_buf.angles[slot];
-            auto row = args.batch_or_s_q_idx;
-#if defined(MLA_PREFILL)
-            auto position_addr = params.positions + row;
+            auto position_addr = params.positions + args.batch_or_s_q_idx;
             dcci(position_addr, cache_line_t::SINGLE_CACHE_LINE);
             const int32_t position = *position_addr;
             // The resident RoPE tables have identity coefficients at position zero.
-            row = position >= 0 ? position : 0;
-#endif
+            const uint32_t row = position >= 0 ? position : 0;
             if (args.job_idx >= NUM_ROPE_COS_SIN_BUFS)
                 wait_flag(PIPE_V, PIPE_MTE2, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_EMPTY + slot));
+#if defined(MLA_PREFILL)
             asc_copy_gm2ub_align(angles, params.cos + row * 32, 128);
             asc_copy_gm2ub_align(angles + 32, params.sin + row * 32, 128);
+#else
+            asc_copy_gm2ub_align(angles, params.angles + row * D_ROPE, D_ROPE * sizeof(float));
+#endif
             set_flag(PIPE_MTE2, PIPE_V, event_t(VectorCoreFlags::ROPE_COS_SIN_BUF_FULL + slot));
         };
         auto run_q_rope = [&](const OuterLoopArgs& args, uint32_t kv_block_idx) __aicore__ {
@@ -2448,10 +2451,14 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     const auto* kv = reinterpret_cast<__gm__ Tensor*>(args[2]);
 #if defined(MLA_PREFILL)
     constexpr bool packed = false;
+    p.cos = base<float>(args, 4);
+    p.sin = base<float>(args, 5);
     p.positions = base<int32_t>(args, 6);
     constexpr int payload_arg = 7;
 #else
     constexpr bool packed = true;
+    p.angles = base<float>(args, 4);
+    p.positions = base<int32_t>(args, 5);
     constexpr int payload_arg = 8;
 #endif
     const int scales_arg = payload_arg + 1;
@@ -2463,8 +2470,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     p.attn_sink = base<float>(args, 1);
     p.kv = packed ? reinterpret_cast<__gm__ bf16*>(base<uint8_t>(args, 2)) : base<bf16>(args, 2);
     p.indices = base<int>(args, 3);
-    p.cos = base<float>(args, 4);
-    p.sin = base<float>(args, 5);
     p.payload = base<uint8_t>(args, payload_arg);
     p.scales = base<uint8_t>(args, scales_arg);
     p.rows = packed ? kv->shapes[0] * kv->shapes[1] : kv->shapes[0];

@@ -15,7 +15,6 @@ import pypto.language as pl
 
 from quant import pack_quantized_cache, unpack_quantized_cache
 
-from rope_tables import rope_row_ids
 from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES,
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
@@ -68,8 +67,6 @@ def decode_c1a_full(
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
     wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
@@ -81,8 +78,6 @@ def decode_c1a_full(
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
     index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0],
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
-    compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressor_wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     compressor_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
@@ -108,7 +103,7 @@ def decode_c1a_full(
         query_width=LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH,
     )
     pack_projected_index_query(
-        projected_query, rope_cos, rope_sin, index_query, index_query_scale, num_tokens,
+        projected_query, qkv_rope_table, qkv_positions, index_query, index_query_scale, num_tokens,
     )
     project_index_weights(x_norm, index_weights_proj, index_weights, num_tokens)
 
@@ -119,18 +114,17 @@ def decode_c1a_full(
         weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
     latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    rope_positions = rope_row_ids(tokens)
     c1a_compressor_publish(
-        projected, compressor_norm_weight, latent, compressed_rope_cos, compressed_rope_sin,
+        projected, compressor_norm_weight, latent, qkv_rope_table, qkv_rope_table,
         compressed_slots, compressed_cache,
         num_tokens,
-        positions=rope_positions,
+        positions=qkv_positions,
     )
     projected_key = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
     project_index_key(latent, index_wk, projected_key, num_tokens, max_workers=8)
     publish_index_rows(
-        projected_key, index_norm_weight, compressed_rope_cos, compressed_rope_sin, compressed_slots,
-        index_cache, index_cache_scale, num_tokens,
+        projected_key, index_norm_weight, qkv_rope_table, qkv_positions, compressed_slots,
+        index_cache, index_cache_scale, num_tokens, pair_start=False,
     )
 
     select_qli(
@@ -142,7 +136,7 @@ def decode_c1a_full(
 
     attn_payload, attn_scales = decode_mla(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
+        attn_sink, qkv_rope_table, qkv_positions, num_tokens, INDEX_TOPK,
     )
     o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
@@ -223,9 +217,9 @@ def l2_decode_c1a_full(
     )
     decode_c1a_full(
         x_norm, payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
-        rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
+        qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
         compressed_cache, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table,
-        compressed_rope_cos, compressed_rope_sin, compressor_wkv, compressor_norm_weight,
+        compressor_wkv, compressor_norm_weight,
         compressed_slots, index_wk, index_norm_weight, index_weights_proj, topk_indices, pool_block_ids,
         pool_block_counts, output, num_tokens,
     )

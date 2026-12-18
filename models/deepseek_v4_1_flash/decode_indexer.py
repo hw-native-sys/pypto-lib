@@ -65,12 +65,13 @@ from lightning_indexer import (
 def publish_index_rows(
     source: pl.Tensor[[T_DYN, INDEX_DIM], pl.BF16],
     weight: pl.Tensor[[INDEX_DIM], pl.BF16],
-    cosine: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    sine: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    angles: pl.Tensor,
+    positions: pl.Tensor[[T_DYN], pl.INT32],
     slots: pl.Tensor[[T_DYN], pl.INT64],
     cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
     scales: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, _SCALE_COUNT], pl.FP8E8M0],
     num_tokens: pl.Scalar[pl.INT32],
+    pair_start: pl.constexpr,
 ):
     """Publish normalized and rotated MXFP4 index keys with one writer per page."""
     slot_capacity = pl.tensor.dim(slots, 0)
@@ -124,13 +125,20 @@ def publish_index_rows(
                             source_batch, source,
                             [pending, 0], [scan_cursor, 0], [1, INDEX_DIM],
                         )
+                        position = pl.cast(pl.read(positions, [scan_cursor]), pl.INDEX)
+                        if pair_start:
+                            if position >= 0 and position % 2 == 1:
+                                position = position - 1
+                            else:
+                                position = pl.cast(0, pl.INDEX)
+                        rope_row = pl.max(0, position)
                         loaded_cosine = pl.tile.gather_row(
-                            cosine_batch, cosine,
-                            [pending, 0], [scan_cursor, 0], [1, ROPE_DIM // 2],
+                            cosine_batch, angles,
+                            [pending, 0], [rope_row, 0], [1, ROPE_DIM // 2],
                         )
                         loaded_sine = pl.tile.gather_row(
-                            sine_batch, sine,
-                            [pending, 0], [scan_cursor, 0], [1, ROPE_DIM // 2],
+                            sine_batch, angles,
+                            [pending, 0], [rope_row, ROPE_DIM // 2], [1, ROPE_DIM // 2],
                         )
                         next_pending = pending + 1
                 next_scan = scan_cursor + 1
@@ -3116,8 +3124,8 @@ def decode_c2a_indexer(
     latent: pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16],
     index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
     index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
-    compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    angles: pl.Tensor,
+    positions: pl.Tensor[[T_DYN], pl.INT32],
     compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, (INDEX_DIM // 2)], pl.UINT8],
     index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, (INDEX_DIM // INDEX_CACHE_GROUP)], pl.FP8E8M0],
@@ -3133,8 +3141,8 @@ def decode_c2a_indexer(
     projected_key = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
     project_index_key(latent, index_wk, projected_key, num_tokens, max_workers=32)
     publish_index_rows(
-        projected_key, index_norm_weight, compressed_rope_cos, compressed_rope_sin, compressed_slots,
-        index_cache, index_cache_scale, num_tokens,
+        projected_key, index_norm_weight, angles, positions, compressed_slots,
+        index_cache, index_cache_scale, num_tokens, pair_start=True,
     )
     _select_qli_attention(
         query, query_scale, raw_weights, index_cache, index_cache_scale,

@@ -559,8 +559,6 @@ def dspark_metadata(
     padded_slots: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS], pl.INT32]],
     padded_indices: pl.Out[pl.Tensor[[DSPARK_DRAFT_LAYERS, MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], pl.INT32]],
     qkv_positions: pl.Out[pl.Tensor[[MOE_TOKENS], pl.INT32]],
-    rope_cos: pl.Out[pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32]],
-    rope_sin: pl.Out[pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32]],
     pre_mix: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32]],
     submitted_requests: pl.Scalar[pl.INDEX],
 ):
@@ -759,22 +757,16 @@ def dspark_metadata(
                     token_tile = pl.tile.create([1, 4], pl.INT64)
                     pl.tile.write(token_tile, [0, 0], token)
                     pl.store(pl.set_validshape(token_tile, 1, 1), [0, row], flat_padded_ids)
-                    cos = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
-                    sin = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
                     qkv_position = pl.cast(0, pl.INT32)
                     if first > 0 and position < rope_rows:
-                        cos = draft_rope_table[position : position + 1, :ROPE_DIM // 2]
-                        sin = draft_rope_table[position : position + 1, ROPE_DIM // 2:]
                         qkv_position = pl.cast(position, pl.INT32)
                     position_tile = pl.tile.create([1, 8], pl.INT32)
                     pl.tile.write(position_tile, [0, 0], qkv_position)
                     pl.store(pl.set_validshape(position_tile, 1, 1), [0, row], flat_qkv_positions)
-                    rope_cos[row : row + 1, :] = cos
-                    rope_sin[row : row + 1, :] = sin
                     mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
                     pl.tile.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
                     pl.store(pl.set_validshape(mix, 1, HC_MULT), [row, 0], pre_mix)
-    return padded_ids, padded_slots, padded_indices, qkv_positions, rope_cos, rope_sin, pre_mix
+    return padded_ids, padded_slots, padded_indices, qkv_positions, pre_mix
 
 
 @pl.jit.inline(auto_scope=False)
@@ -838,8 +830,6 @@ def dspark_query(
     padded_slots = pl.create_tensor([DSPARK_DRAFT_LAYERS, MOE_TOKENS], dtype=pl.INT32)
     qkv_positions = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
     padded_indices = pl.create_tensor([DSPARK_DRAFT_LAYERS, MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], dtype=pl.INT32)
-    rope_cos = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
-    rope_sin = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     pre_mix = pl.reshape(draft_pre_mix, [MOE_TOKENS, HC_MULT])
     x_hc = pl.reshape(draft_x_hc, [MOE_TOKENS, HC_MULT, D])
     with pl.graph("dspark_query_inputs"):
@@ -848,7 +838,7 @@ def dspark_query(
             anchor_ids, first_query_positions, proposal_row_indices,
             markov_initial,
             markov_offsets, markov_slots, markov_stopped, proposal_owner,
-            padded_ids, padded_slots, padded_indices, qkv_positions, rope_cos, rope_sin, pre_mix,
+            padded_ids, padded_slots, padded_indices, qkv_positions, pre_mix,
             submitted_requests,
         )
         pack_rows = pl.tensor.dim(padded_ids, 0)
@@ -911,7 +901,7 @@ def dspark_query(
                     payload, scales, layer_wqkv,
                     layer_kv_norm_weight, layer_attn_sink,
                     layer_wo_a, layer_wo_a_scale, layer_wo_b, wo_b_scale[weight_layer],
-                    rope_cos, rope_sin, draft_rope_table, qkv_positions, layer_padded_slots,
+                    draft_rope_table, qkv_positions, layer_padded_slots,
                     layer_padded_indices, layer_window_cache,
                     attention_output, query_tokens,
                 )
@@ -1517,14 +1507,12 @@ def _validate_draft_metadata(
     markov_stopped = pl.create_tensor([DECODE_BATCH], dtype=pl.INT8)
     padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
     qkv_positions = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)
-    rope_cos = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
-    rope_sin = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
     dspark_metadata(
         slot_ids, generations, state_tokens, state_meta, block_tables, draft_rope_table,
         anchor_ids, first_positions, proposal_rows,
         markov_initial, markov_offsets, markov_slots, markov_stopped, proposal_owner,
-        padded_ids, padded_slots, padded_indices, qkv_positions, rope_cos, rope_sin, pre_mix,
+        padded_ids, padded_slots, padded_indices, qkv_positions, pre_mix,
         submitted_requests,
     )
 

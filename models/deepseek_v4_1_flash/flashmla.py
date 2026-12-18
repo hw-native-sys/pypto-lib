@@ -53,7 +53,7 @@ INCLUDES = (pto_isa_include_dir(), KERNEL_DIR, CANN / "asc", CANN / "asc/include
                include_dirs=INCLUDES, dual_aiv_dispatch=True)
 def decode_mla_kernel(
     q: pl.Tensor, sink: pl.Tensor, window: pl.Tensor, wi: pl.Tensor,
-    cos: pl.Tensor, sin: pl.Tensor, extra: pl.Tensor, ci: pl.Tensor,
+    angles: pl.Tensor, positions: pl.Tensor, extra: pl.Tensor, ci: pl.Tensor,
     payload: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], scratch: pl.Out[pl.Tensor],
     active: pl.Scalar[pl.INT32], extra_keys: pl.Scalar[pl.INT32],
 ) -> None:
@@ -74,7 +74,7 @@ def prefill_mla_kernel(
 @pl.jit.inline(auto_scope=False)
 def decode_mla(
     q: pl.Tensor, wi: pl.Tensor, window: pl.Tensor, ci: pl.Tensor, extra: pl.Tensor, sink: pl.Tensor,
-    cos: pl.Tensor, sin: pl.Tensor, active: pl.Scalar[pl.INT32], extra_keys: pl.constexpr,
+    angles: pl.Tensor, positions: pl.Tensor, active: pl.Scalar[pl.INT32], extra_keys: pl.constexpr,
 ):
     """Run decode FlashMLA and return its MXFP8 activations and scale backing."""
     payload = pl.create_tensor([pl.max(1, active), WIDTH], dtype=pl.FP8E4M3FN)
@@ -82,7 +82,7 @@ def decode_mla(
     scales = pl.create_tensor([WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
     scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
     with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flash_mla"):
-        decode_mla_kernel(q, sink, window, wi, cos, sin, extra, ci, payload, scales, scratch, active, extra_keys)
+        decode_mla_kernel(q, sink, window, wi, angles, positions, extra, ci, payload, scales, scratch, active, extra_keys)
     return payload, scales
 
 
@@ -141,8 +141,8 @@ def l2_decode_mla(
     ci: pl.Tensor[[T_DYN, 512], pl.INT32],
     extra: pl.Tensor[[CMP_BLOCKS_DYN, 128, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     sink: pl.Tensor[[64], pl.FP32],
-    cos: pl.Tensor[[T_DYN, 32], pl.FP32],
-    sin: pl.Tensor[[T_DYN, 32], pl.FP32],
+    angles: pl.Tensor[[ROPE_ROWS_DYN, 64], pl.FP32],
+    positions: pl.Tensor[[T_DYN], pl.INT32],
     payload: pl.Out[pl.Tensor[[PADDED, 32768], pl.FP8E4M3FN]],
     scales: pl.Out[pl.Tensor[[512, PADDED], pl.INT16]],
     active: pl.Scalar[pl.INT32], start: pl.Scalar[pl.INT32], compressed_keys: pl.Scalar[pl.INT32],
@@ -152,14 +152,13 @@ def l2_decode_mla(
     query = q[start:end, :]
     window_indices = wi[start:end, :]
     compressed_indices = ci[start:end, :]
-    cosine = cos[start:end, :]
-    sine = sin[start:end, :]
+    query_positions = positions[start:end]
     extra_keys = INDEX_TOPK
     if compressed_keys == 0:
         extra_keys = 0
     scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
     with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flash_mla"):
-        decode_mla_kernel(query, sink, window, window_indices, cosine, sine, extra,
+        decode_mla_kernel(query, sink, window, window_indices, angles, query_positions, extra,
                           compressed_indices, payload, scales, scratch, active, extra_keys)
     return payload, scales
 
@@ -317,6 +316,13 @@ def build_specs(active, *, prefill=False, case="rope", start=0, compressed_keys=
         cosine[positions.long()] = values["cos"]
         sine[positions.long()] = values["sin"]
         values.update(cos=cosine, sin=sine, positions=positions)
+    else:
+        rows = values["q"].shape[0]
+        positions = 4096 + 2 * torch.arange(rows, dtype=torch.int32).flip(0)
+        table = torch.zeros(4096 + 2 * rows, 64, dtype=torch.float32)
+        table[0, :32] = 1
+        table[positions.long()] = torch.cat((values.pop("cos"), values.pop("sin")), dim=1)
+        values.update(angles=table, positions=positions)
     padded = max(16, (active + 15) // 16 * 16)
     specs = [TensorSpec(k, v.shape, v.dtype, init_value=v) for k, v in values.items()]
     specs += [TensorSpec("payload", (padded, WIDTH), torch.float8_e4m3fn),
@@ -410,8 +416,11 @@ def fused_checks(exact):
         n = int(t.get("active", t["q"].shape[0]))
         start = int(t.get("start", 0))
         rows = slice(start, start + n)
-        rope_rows = t["positions"].long() if "positions" in t else rows
-        cos, sin = t["cos"][rope_rows], t["sin"][rope_rows]
+        rope_rows = t["positions"][rows].long().clamp_min(0)
+        if "angles" in t:
+            cos, sin = t["angles"][rope_rows].chunk(2, dim=1)
+        else:
+            cos, sin = t["cos"][rope_rows], t["sin"][rope_rows]
         q = golden_rope_tail(t["q"][rows].reshape(n, LOCAL_H, HEAD_DIM), cos, sin)
         if "kv" in t:
             value = golden_gather_sparse_attention(q, t["indices"], t["kv"], t["indices"], t["kv"],
