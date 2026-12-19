@@ -12,6 +12,7 @@ import argparse
 import hashlib
 import json
 import os
+import time
 from importlib.metadata import version
 from pathlib import Path
 
@@ -23,7 +24,7 @@ CASES = (
 OUTPUT_LENGTH = len(CASES[0][1])
 
 
-def collect_cohort(llm, sampling, *, batch, cohort):
+def collect_cohort(llm, sampling, *, batch, cohort, workload=CASES, timing=False):
     """Check each DELTA stream independently of Engine output order."""
     engine = llm.llm_engine
     rows = {}
@@ -33,11 +34,13 @@ def collect_cohort(llm, sampling, *, batch, cohort):
     for index in range(batch):
         request_id = f"qwen-{cohort}-{index}"
         rows[request_id] = {"request_id": request_id, "tokens": [], "finished": False, "finish_reason": None}
-        cases[request_id] = CASES[index % len(CASES)]
+        cases[request_id] = workload[index % len(workload)]
         engine.add_request(request_id, {"prompt_token_ids": cases[request_id][0].copy()}, sampling)
     llm.wake_up(tags=["scheduling"])
     while engine.has_unfinished_requests():
-        for result in engine.step():
+        results = engine.step()
+        received = time.perf_counter_ns() if timing else None
+        for result in results:
             if result.request_id not in rows or result.prompt_token_ids != cases[result.request_id][0]:
                 raise RuntimeError("unexpected request or prompt in Kernel output")
             expected = cases[result.request_id][1]
@@ -45,11 +48,19 @@ def collect_cohort(llm, sampling, *, batch, cohort):
             if row["finished"] or len(result.outputs) != 1 or result.outputs[0].index != 0:
                 raise RuntimeError("duplicate terminal output or unexpected Kernel candidates")
             output = result.outputs[0]
+            if timing and output.token_ids:
+                if len(output.token_ids) != 1:
+                    raise RuntimeError("coalesced DELTA cannot measure individual token arrivals")
+                row.setdefault("timestamps_ns", []).append(received)
             if not result.finished and output.finish_reason is not None:
                 raise RuntimeError(f"nonterminal Kernel output has a finish reason: {result.request_id}")
             row["tokens"].extend(output.token_ids)
             if row["tokens"] != expected[:len(row["tokens"])]:
-                raise RuntimeError(f"incorrect Kernel token stream: {result.request_id}")
+                start = len(row["tokens"]) - len(output.token_ids)
+                raise RuntimeError(
+                    f"incorrect Kernel token stream: {result.request_id} at offset {start}: "
+                    f"got {output.token_ids}, expected {expected[start:len(row['tokens'])]}"
+                )
             row["finished"] = result.finished
             row["finish_reason"] = output.finish_reason
             if result.finished and (output.finish_reason != "length" or row["tokens"] != expected):
@@ -59,7 +70,8 @@ def collect_cohort(llm, sampling, *, batch, cohort):
     return list(rows.values())
 
 
-def run_requests(llm, sampling, *, batch, layers, device, capture, cohorts, async_scheduling=False):
+def run_requests(llm, sampling, *, batch, layers, device, capture, cohorts, async_scheduling=False,
+                 workload=CASES, timing=False):
     """Validate requests and worker audits, then retire the Engine on every exit."""
     engine = llm.llm_engine.engine_core
     processes = tuple(engine.resources.engine_manager.processes)
@@ -69,20 +81,26 @@ def run_requests(llm, sampling, *, batch, layers, device, capture, cohorts, asyn
     cleanup = None
     try:
         for cohort in range(cohorts):
-            rows = collect_cohort(llm, sampling, batch=batch, cohort=cohort)
+            rows = collect_cohort(llm, sampling, batch=batch, cohort=cohort, workload=workload, timing=timing)
             request_streams.append(rows)
             (stats,) = llm.collective_rpc("kernel_stats")
-            if stats["eager_timing"]:
-                raise RuntimeError("eager timing cannot qualify a Kernel smoke run")
+            if stats["eager_timing"] != (timing and not capture) or stats.get("capture_timing", False) != (
+                timing and capture
+            ):
+                raise RuntimeError("unexpected eager timing or capture timing mode")
             if stats["device_id"] != device:
                 raise RuntimeError(f"worker did not use the allocated physical device: {stats}")
             if stats["native_prefills"] != batch * (cohort + 1):
                 raise RuntimeError(f"expected {batch * (cohort + 1)} native prefilled requests, got {stats}")
-            steps = (OUTPUT_LENGTH - 1) * (cohort + 1)
-            if stats["failed"] or stats["steps"] != steps or stats["audited_steps"] != steps:
-                raise RuntimeError(f"expected {steps} successful audited decode steps, got {stats}")
-            # Each short request uses one KV page per layer for both K and V.
-            if stats["audited_address_ranges"] != steps * batch * layers * 2:
+            prompt, expected = workload[0]
+            steps = (len(expected) - 1) * (cohort + 1)
+            audited = 0 if timing else steps
+            if stats["failed"] or stats["steps"] != steps or stats["audited_steps"] != audited:
+                raise RuntimeError(f"expected {steps} decode steps and {audited} audits, got {stats}")
+            # Each decode adds one KV entry after native prefill, crossing page boundaries on long prompts.
+            pages = sum((len(prompt) + i) // 128 + 1 for i in range(len(expected) - 1))
+            ranges = 0 if timing else pages * (cohort + 1) * batch * layers * 2
+            if stats["audited_address_ranges"] != ranges:
                 raise RuntimeError(f"incomplete per-layer device address audit: {stats}")
             if capture and (stats["captures"], stats["replays"], stats["record_only_verified"]) != (1, steps, True):
                 raise RuntimeError(f"expected one recording after eager warmup and {steps} actual replays, got {stats}")
@@ -136,11 +154,22 @@ def main():
     parser.add_argument("--mode", choices=("eager", "capture"), required=True)
     parser.add_argument("--async-scheduling", action="store_true")
     args = parser.parse_args()
+    run_case(args, 2 if args.async_scheduling else 1)
+
+
+def run_case(args, cohorts, *, performance_case=None, timing=False):
     from torch_npu.npu import graphs
     from vllm import LLM, SamplingParams
     from vllm.config.compilation import CompilationConfig, CompilationMode, CUDAGraphMode
     from vllm.sampling_params import RequestOutputKind
-    from qwen_model import BATCH, LAYERS, SMOKE_CACHE_PAGES
+    from qwen_model import BATCH, LAYERS, MAX_SEQ_LEN, PAGE, PERF_CACHE_PAGES, SMOKE_CACHE_PAGES
+
+    performance = performance_case is not None
+    workload = (performance_case,) if performance else CASES
+    if timing and not performance:
+        raise ValueError("timing cannot qualify smoke requests")
+    if performance and not args.async_scheduling:
+        raise ValueError("Kernel performance requires async scheduling")
 
     # Native prefill keeps the validated vendor stack; only decode is replaced.
     packages = {
@@ -171,15 +200,15 @@ def main():
         model=str(args.model),
         dtype="bfloat16",
         enforce_eager=not capture,
-        max_model_len=4096,
+        max_model_len=MAX_SEQ_LEN,
         max_num_seqs=BATCH,
-        max_num_batched_tokens=4096,
+        max_num_batched_tokens=MAX_SEQ_LEN * BATCH if performance else MAX_SEQ_LEN,
         enable_prefix_caching=False,
         enable_chunked_prefill=False,
         async_scheduling=args.async_scheduling,
         scheduler_cls="qwen_scheduler.QwenAsyncScheduler" if args.async_scheduling else "qwen_scheduler.QwenScheduler",
-        block_size=128,
-        num_gpu_blocks_override=SMOKE_CACHE_PAGES,
+        block_size=PAGE,
+        num_gpu_blocks_override=PERF_CACHE_PAGES if performance else SMOKE_CACHE_PAGES,
         worker_cls="qwen_kernel_worker.CaptureWorker" if capture else "qwen_kernel_worker.KernelWorker",
         compilation_config=compilation,
         additional_config={
@@ -187,17 +216,18 @@ def main():
                 "runtime": args.runtime,
                 "cache": str(args.prepared.resolve() / "jit-cache"),
                 f"{args.mode}_overlap": args.async_scheduling,
+                f"{args.mode}_timing": timing,
             },
             "ascend_compilation_config": {"enable_npugraph_ex": False},
         },
     )
     sampling = SamplingParams(
-        temperature=0, max_tokens=OUTPUT_LENGTH, ignore_eos=True, output_kind=RequestOutputKind.DELTA,
+        temperature=0, max_tokens=len(workload[0][1]), ignore_eos=True, output_kind=RequestOutputKind.DELTA,
     )
-    cohorts = 2 if args.async_scheduling else 1
     acceptance = run_requests(
         llm, sampling, batch=BATCH, layers=LAYERS, device=int(os.environ["TASK_DEVICE"]),
         capture=capture, cohorts=cohorts, async_scheduling=args.async_scheduling,
+        workload=workload, timing=timing,
     )
     result = {
         "mode": args.mode,
@@ -207,8 +237,9 @@ def main():
         "artifact_metadata_sha256": metadata_sha256,
         "requests": BATCH * cohorts,
         "cohorts": cohorts,
-        "input_tokens_per_request": len(CASES[0][0]),
-        "output_tokens_per_request": OUTPUT_LENGTH,
+        "input_tokens_per_request": len(workload[0][0]),
+        "output_tokens_per_request": len(workload[0][1]),
+        "packages": packages,
         **acceptance,
     }
     args.output.write_text(json.dumps(result, indent=2) + "\n")

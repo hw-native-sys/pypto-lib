@@ -137,22 +137,24 @@ class AdapterValidation(TestCase):
                         with self.assertRaises(ValueError):
                             validate_config(config, capture=capture)
 
-    def test_timing_requires_async_eager_overlap(self):
+    def test_timing_requires_matching_async_overlap(self):
         versions = {"vllm": "0.20.2", "vllm-ascend": "0.20.2rc1"}
         flags = (False, True)
         with patch("qwen_model.importlib.metadata.version", side_effect=versions.__getitem__):
-            for capture, scheduling, overlap, timing in product(flags, flags, flags, (*flags, 0, 1, None, "false")):
+            for capture, scheduling, overlap, target, timing in product(
+                flags, flags, flags, ("eager", "capture"), (*flags, 0, 1, None, "false"),
+            ):
                 mode = "capture" if capture else "eager"
                 kernel = {
-                    "runtime": "tmr", "cache": "prepared-cache", "eager_timing": timing,
+                    "runtime": "tmr", "cache": "prepared-cache", f"{target}_timing": timing,
                     f"{mode}_overlap": overlap and scheduling,
                 }
                 config = self._config(capture=capture, async_scheduling=scheduling, kernel=kernel)
                 with self.subTest(kernel=kernel):
-                    if timing is False or (timing is True and not capture and scheduling and overlap):
+                    if timing is False or (timing is True and target == mode and scheduling and overlap):
                         validate_config(config, capture=capture)
                     else:
-                        with self.assertRaisesRegex(ValueError, "eager_timing"):
+                        with self.assertRaisesRegex(ValueError, f"{target}_timing"):
                             validate_config(config, capture=capture)
 
     def test_active_batch_admission(self):
@@ -505,6 +507,7 @@ class RequestValidation(TestCase):
         failures = {
             "device_id": 4, "native_prefills": 0, "failed": True, "steps": 0, "audited_steps": 0,
             "audited_address_ranges": 0, "captures": 0, "replays": 0, "record_only_verified": False,
+            "capture_timing": True,
         }
         for field, value in failures.items():
             with self.subTest(field=field):
@@ -521,6 +524,12 @@ class RequestValidation(TestCase):
                 with self.assertRaises(RuntimeError):
                     run_requests(llm, object(), batch=BATCH, layers=LAYERS, device=3, capture=True, cohorts=1)
                 self.assertTrue(llm.llm_engine.closed)
+
+    def test_timing_rejects_coalesced_delta(self):
+        from smoke import collect_cohort
+
+        with self.assertRaisesRegex(RuntimeError, "coalesced DELTA"):
+            collect_cohort(self._llm(chunk=2), object(), batch=BATCH, cohort=0, timing=True)
 
     def test_execution_failure_survives_cleanup_failure(self):
         from smoke import run_requests
