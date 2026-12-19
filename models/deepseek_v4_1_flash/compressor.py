@@ -31,13 +31,138 @@ STATE_WIDTH = 2 * M.head_dim
 
 # tiling
 C1A_PROJ_M_TILE = 48
-C1A_PROJ_N_TILE = 64
+DECODE_PROJ_N_TILE = 64
 C1A_PROJ_K_TILE = 512
 C2A_PROJ_M_TILE = 80
 C2A_PROJ_K_TILE = 256
+PREFILL_NARROW_N = 64
+PREFILL_MID_N = 128
+PREFILL_WIDE_N = 256
+PREFILL_PAIR_M = 80
+PREFILL_K_TILE = 256
+PREFILL_WIDE_K = 128
 POOL_BANKS = 3
 PAIR_SLOTS = 2 * POOL_BANKS
 PREFILL_STORE_BATCH = 8
+
+
+@pl.jit.inline
+def _projection_grid(
+    count: pl.Scalar[pl.INT32], outputs: pl.constexpr, prefill: pl.constexpr, m_tile: pl.constexpr,
+):
+    """Use narrow panels while a single wave covers the rows, then balance wide panels across waves."""
+    cores = pl.system.available_cluster_count()
+    if prefill:
+        width = pl.cast(PREFILL_WIDE_N, pl.INDEX)
+        if count <= cores // (outputs * HEAD_DIM // PREFILL_NARROW_N) * PREFILL_NARROW_N:
+            width = pl.cast(PREFILL_NARROW_N, pl.INDEX)
+        elif count <= cores // (outputs * HEAD_DIM // PREFILL_MID_N) * (2 * PREFILL_PAIR_M):
+            width = pl.cast(PREFILL_MID_N, pl.INDEX)
+        panels = outputs * HEAD_DIM // width
+        groups = pl.max(1, cores // panels)
+        wave_rows = groups * PREFILL_WIDE_N
+        waves = pl.max(1, (count + wave_rows - 1) // wave_rows)
+        parts = waves * groups
+        height = pl.max(1, (count + parts * 16 - 1) // (parts * 16)) * 16
+        tasks = (count + height - 1) // height * panels
+        workers = pl.max(1, pl.min(tasks, cores))
+    else:
+        # Decode uses its existing static tiles and launch policy.
+        width = pl.cast(DECODE_PROJ_N_TILE, pl.INDEX)
+        height = pl.cast(m_tile, pl.INDEX)
+        panels = outputs * HEAD_DIM // DECODE_PROJ_N_TILE
+        tasks = (count + m_tile - 1) // m_tile * panels
+        if outputs == 1:
+            groups = (count + 2 * m_tile - 1) // (2 * m_tile)
+            workers = pl.max(1, pl.min(groups * panels, cores))
+        else:
+            workers = pl.max(1, pl.min(tasks, cores))
+    return width, height, tasks, workers
+
+
+@pl.jit.inline
+def _projection_tile(
+    x: pl.Tensor, weight: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ], output: pl.Tensor,
+    row: pl.Scalar[pl.INDEX], task: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX],
+    m: pl.constexpr, n: pl.constexpr, k_tile: pl.constexpr, weight_cache: pl.constexpr,
+):
+    """Load only live rows, accumulate in FP32 and mask the final write."""
+    col = task % (HEAD_DIM // n) * n
+    a = pl.load(x, [row, 0], [m, k_tile], valid_shape=[rows, k_tile], target_memory=pl.Mem.Mat)
+    b = pl.load(weight, [0, col], [k_tile, n], target_memory=pl.Mem.Mat, cache=weight_cache)
+    # Narrow tiles use a direct L1 to L0 move. Keep their physical row pitch.
+    if n == 64:
+        acc = pl.matmul(pl.set_validshape(a, m, k_tile), b)
+    else:
+        acc = pl.matmul(a, b)
+    for k in pl.pipeline(k_tile, D, k_tile, stage=2):
+        a = pl.load(x, [row, k], [m, k_tile], valid_shape=[rows, k_tile], target_memory=pl.Mem.Mat)
+        b = pl.load(weight, [k, col], [k_tile, n], target_memory=pl.Mem.Mat, cache=weight_cache)
+        if n == 64:
+            acc = pl.matmul_acc(acc, pl.set_validshape(a, m, k_tile), b)
+        else:
+            acc = pl.matmul_acc(acc, a, b)
+    output = pl.store(pl.set_validshape(acc, rows, n), [row, col], output)
+    return output
+
+
+@pl.jit.inline
+def _load_projection_rows(
+    x: pl.Tensor, row: pl.Scalar[pl.INDEX], k: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX],
+    m_tile: pl.constexpr, k_tile: pl.constexpr,
+):
+    rows = pl.min(m_tile, count - row)
+    a = pl.load(x, [row, k], [m_tile, k_tile], valid_shape=[rows, k_tile], target_memory=pl.Mem.Mat)
+    return pl.set_validshape(a, m_tile, k_tile)
+
+
+@pl.jit.inline
+def _projection_pair(
+    x: pl.Tensor, weight: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ], output: pl.Tensor,
+    row: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX], count: pl.Scalar[pl.INDEX],
+    weight_cache: pl.constexpr,
+):
+    """Keep one weight panel in L1 for the two row tiles of a prefill group."""
+    other = row + PREFILL_PAIR_M
+    b = pl.load(weight, [0, col], [PREFILL_K_TILE, PREFILL_MID_N], target_memory=pl.Mem.Mat, cache=weight_cache)
+    acc0 = pl.matmul(_load_projection_rows(x, row, 0, count, PREFILL_PAIR_M, PREFILL_K_TILE), b)
+    acc1 = pl.matmul(_load_projection_rows(x, other, 0, count, PREFILL_PAIR_M, PREFILL_K_TILE), b)
+    for k in pl.pipeline(PREFILL_K_TILE, D, PREFILL_K_TILE, stage=2):
+        b = pl.load(weight, [k, col], [PREFILL_K_TILE, PREFILL_MID_N], target_memory=pl.Mem.Mat, cache=weight_cache)
+        a0 = _load_projection_rows(x, row, k, count, PREFILL_PAIR_M, PREFILL_K_TILE)
+        acc0 = pl.matmul_acc(acc0, a0, b)
+        a1 = _load_projection_rows(x, other, k, count, PREFILL_PAIR_M, PREFILL_K_TILE)
+        acc1 = pl.matmul_acc(acc1, a1, b)
+    output = pl.store(acc0, [row, col], output)
+    output = pl.store(pl.set_validshape(acc1, count - other, PREFILL_MID_N), [other, col], output)
+    return output
+
+
+@pl.jit.inline
+def _projection_panel(
+    x: pl.Tensor, weight: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ], out: pl.Tensor,
+    row: pl.Scalar[pl.INDEX], task: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX], width: pl.Scalar[pl.INDEX],
+    prefill: pl.constexpr, m_tile: pl.constexpr, k_tile: pl.constexpr, weight_cache: pl.constexpr,
+):
+    if not prefill:
+        out = _projection_tile(x, weight, out, row, task, rows, m_tile, DECODE_PROJ_N_TILE, k_tile, weight_cache)
+    elif width == PREFILL_NARROW_N:
+        out = _projection_tile(
+            x, weight, out, row, task, rows, PREFILL_NARROW_N, PREFILL_NARROW_N, PREFILL_K_TILE, weight_cache,
+        )
+    elif width == PREFILL_MID_N:
+        if rows <= PREFILL_MID_N:
+            out = _projection_tile(
+                x, weight, out, row, task, rows, PREFILL_MID_N, PREFILL_MID_N, PREFILL_K_TILE, weight_cache,
+            )
+        else:
+            col = task % (HEAD_DIM // PREFILL_MID_N) * PREFILL_MID_N
+            out = _projection_pair(x, weight, out, row, col, row + rows, weight_cache)
+    else:
+        out = _projection_tile(
+            x, weight, out, row, task, rows, PREFILL_WIDE_N, PREFILL_WIDE_N, PREFILL_WIDE_K, weight_cache,
+        )
+    return out
 
 
 @pl.jit.inline(auto_scope=False)
@@ -46,40 +171,22 @@ def c1a_compressor_project(
     weight: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    m_tile: pl.constexpr,
-    n_tile: pl.constexpr,
+    prefill: pl.constexpr,
     weight_cache: pl.constexpr,
 ):
-    """Project NZ weights with full-height Cube tiles and store active rows."""
-    row_groups = (num_tokens + 2 * m_tile - 1) // (2 * m_tile)
-    workers = pl.max(pl.min(row_groups * (HEAD_DIM // n_tile), pl.system.available_cluster_count()), 1)
+    """Project the active rows using the available Cube clusters."""
+    width, height, tasks, workers = _projection_grid(num_tokens, 1, prefill, C1A_PROJ_M_TILE)
+    columns = HEAD_DIM // width
     with pl.spmd(workers, name_hint="proj_cmp") as projected:
         with pl.at(level=pl.Level.CORE_GROUP):
             worker = pl.tile.get_block_idx()
-            task_stride = pl.max(workers, 1)
-            row_blocks = (num_tokens + m_tile - 1) // m_tile
-            for task in pl.range(worker, row_blocks * (HEAD_DIM // n_tile), task_stride):
-                row_block = task // (HEAD_DIM // n_tile)
-                col = task % (HEAD_DIM // n_tile) * n_tile
-                row = row_block * m_tile
-                rows = pl.max(pl.min(m_tile, num_tokens - row), 0)
-                a = pl.load(
-                    source, [row, 0], [m_tile, C1A_PROJ_K_TILE],
-                    valid_shape=[rows, C1A_PROJ_K_TILE], target_memory=pl.Mem.Mat,
+            for block in pl.range(worker, tasks, workers):
+                row = block // columns * height
+                rows = pl.min(height, num_tokens - row)
+                output = _projection_panel(
+                    source, weight, output, row, block, rows, width, prefill, C1A_PROJ_M_TILE,
+                    C1A_PROJ_K_TILE, weight_cache,
                 )
-                b = pl.load(weight, [0, col], [C1A_PROJ_K_TILE, n_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
-                full_a = pl.set_validshape(a, m_tile, C1A_PROJ_K_TILE)
-                acc = pl.matmul(full_a, b)
-                for k in pl.pipeline(C1A_PROJ_K_TILE, D, C1A_PROJ_K_TILE, stage=2):
-                    a = pl.load(
-                        source, [row, k], [m_tile, C1A_PROJ_K_TILE],
-                        valid_shape=[rows, C1A_PROJ_K_TILE], target_memory=pl.Mem.Mat,
-                    )
-                    b = pl.load(weight, [k, col], [C1A_PROJ_K_TILE, n_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
-                    full_a = pl.set_validshape(a, m_tile, C1A_PROJ_K_TILE)
-                    acc = pl.matmul_acc(acc, full_a, b)
-                value = pl.set_validshape(acc, rows, n_tile)
-                output = pl.store(value, [row, col], output)
     return output, projected
 
 
@@ -383,37 +490,6 @@ def c1a_compressor_publish(
 
 
 @pl.jit.inline
-def _c2a_compressor_project_tile(
-    x: pl.Tensor[[T_DYN, D], pl.BF16],
-    weight: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
-    output: pl.Tensor,
-    row: pl.Scalar[pl.INDEX],
-    col: pl.Scalar[pl.INDEX],
-    rows: pl.Scalar[pl.INDEX],
-    n_tile: pl.constexpr,
-    weight_cache: pl.constexpr,
-):
-    a = pl.load(
-        x, [row, 0], [C2A_PROJ_M_TILE, C2A_PROJ_K_TILE],
-        valid_shape=[rows, C2A_PROJ_K_TILE], target_memory=pl.Mem.Mat,
-    )
-    b = pl.load(weight, [0, col], [C2A_PROJ_K_TILE, n_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
-    a_full = pl.set_validshape(a, C2A_PROJ_M_TILE, C2A_PROJ_K_TILE)
-    acc = pl.matmul(a_full, b)
-    for k in pl.pipeline(C2A_PROJ_K_TILE, D, C2A_PROJ_K_TILE, stage=2):
-        a = pl.load(
-            x, [row, k], [C2A_PROJ_M_TILE, C2A_PROJ_K_TILE],
-            valid_shape=[rows, C2A_PROJ_K_TILE], target_memory=pl.Mem.Mat,
-        )
-        b = pl.load(weight, [k, col], [C2A_PROJ_K_TILE, n_tile], target_memory=pl.Mem.Mat, cache=weight_cache)
-        a_full = pl.set_validshape(a, C2A_PROJ_M_TILE, C2A_PROJ_K_TILE)
-        acc = pl.matmul_acc(acc, a_full, b)
-    value = pl.set_validshape(acc, rows, n_tile)
-    output = pl.store(value, [row, col], output)
-    return output
-
-
-@pl.jit.inline
 def c2a_compressor_project(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
     wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
@@ -421,26 +497,29 @@ def c2a_compressor_project(
     kv_out: pl.Tensor,
     score_out: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    n_tile: pl.constexpr,
+    prefill: pl.constexpr,
     weight_cache: pl.constexpr,
 ):
-    """Project KV and gate with NZ BF16 weights and FP32 Cube output."""
-    blocks = (num_tokens + C2A_PROJ_M_TILE - 1) // C2A_PROJ_M_TILE * (2 * HEAD_DIM // n_tile)
-    workers = pl.max(pl.min(blocks, pl.system.available_cluster_count()), 1)
+    """Distribute KV and Gate over one grid without combining their weights."""
+    width, height, tasks, workers = _projection_grid(num_tokens, 2, prefill, C2A_PROJ_M_TILE)
+    columns = HEAD_DIM // width
     with pl.spmd(workers, name_hint="proj_cmp"):
         worker = pl.tile.get_block_idx()
-        for block in pl.range(worker, blocks, workers):
-            row = block // (2 * HEAD_DIM // n_tile) * C2A_PROJ_M_TILE
-            rows = pl.min(C2A_PROJ_M_TILE, num_tokens - row)
-            for panel in pl.unroll(2 * HEAD_DIM // n_tile):
-                if block % (2 * HEAD_DIM // n_tile) == panel:
-                    col = panel % (HEAD_DIM // n_tile) * n_tile
-                    if panel < HEAD_DIM // n_tile:
-                        kv_out = _c2a_compressor_project_tile(x, wkv, kv_out, row, col, rows, n_tile, weight_cache)
-                    else:
-                        score_out = _c2a_compressor_project_tile(x, wgate, score_out, row, col, rows, n_tile, weight_cache)
+        for block in pl.range(worker, tasks, workers):
+            panel = block % (2 * columns)
+            row = block // (2 * columns) * height
+            rows = pl.min(height, num_tokens - row)
+            if panel < columns:
+                kv_out = _projection_panel(
+                    x, wkv, kv_out, row, block, rows, width, prefill, C2A_PROJ_M_TILE,
+                    C2A_PROJ_K_TILE, weight_cache,
+                )
+            else:
+                score_out = _projection_panel(
+                    x, wgate, score_out, row, block, rows, width, prefill, C2A_PROJ_M_TILE,
+                    C2A_PROJ_K_TILE, weight_cache,
+                )
     return kv_out, score_out
-
 
 
 @pl.jit.inline(auto_scope=False)
@@ -1376,7 +1455,7 @@ def prefill_c2a_compressor(
     values = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.FP32)
     scores = pl.create_tensor([capacity, HEAD_DIM], dtype=pl.FP32)
     c2a_compressor_project(
-        full_hidden, wkv, wgate, values, scores, count, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
+        full_hidden, wkv, wgate, values, scores, count, prefill=True, weight_cache=pl.CachePolicy.DEFAULT,
     )
     pair_rows = (pl.cast(pair_count, pl.INDEX) + 7) // 8 * 8
     pooled = pl.create_tensor([pair_rows, HEAD_DIM], dtype=pl.BF16)
@@ -1395,6 +1474,61 @@ def prefill_c2a_compressor(
 
 
 @pl.jit
+def c1a_prefill_projection_test(
+    x: pl.Tensor[[T_DYN, D], pl.BF16],
+    wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
+    kv: pl.InOut[pl.Tensor[[T_DYN, HEAD_DIM], pl.BF16]],
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    kv, _projected = c1a_compressor_project(
+        x, wkv, kv, num_tokens, prefill=True, weight_cache=pl.CachePolicy.DEFAULT,
+    )
+    return kv
+
+
+@pl.jit
+def c2a_prefill_projection_test(
+    x: pl.Tensor[[T_DYN, D], pl.BF16],
+    wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
+    wgate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
+    kv: pl.InOut[pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32]],
+    score: pl.InOut[pl.Tensor[[T_DYN, HEAD_DIM], pl.FP32]],
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    kv, score = c2a_compressor_project(
+        x, wkv, wgate, kv, score, num_tokens, prefill=True, weight_cache=pl.CachePolicy.DEFAULT,
+    )
+    return kv, score
+
+
+def prefill_projection_specs(rows, *, gated):
+    """Use exact integer products and leave inactive rows filled with a guard value."""
+    from golden import ScalarSpec, TensorSpec
+    from quant import pack_bf16_nz
+
+    generator = torch.Generator().manual_seed(117)
+    capacity = rows + 7
+    x = torch.randint(-1, 2, (capacity, D), generator=generator).bfloat16()
+    specs = [TensorSpec("x", [capacity, D], torch.bfloat16, init_value=x)]
+    for name in (("wkv", "wgate") if gated else ("wkv",)):
+        weight = torch.randint(-1, 2, (D, HEAD_DIM), generator=generator).bfloat16()
+        specs.append(TensorSpec(name, [D, HEAD_DIM], torch.bfloat16, init_value=pack_bf16_nz(weight)))
+    dtype = torch.float32 if gated else torch.bfloat16
+    for name in (("kv", "score") if gated else ("kv",)):
+        specs.append(TensorSpec(name, [capacity, HEAD_DIM], dtype, init_value=-8192.0))
+    specs.append(ScalarSpec("num_tokens", torch.int32, rows))
+    return specs
+
+
+def golden_prefill_projection(values):
+    rows = int(values["num_tokens"])
+    x = values["x"][:rows].float()
+    values["kv"][:rows] = x @ unpack_bf16_nz(values["wkv"]).float()
+    if "wgate" in values:
+        values["score"][:rows] = x @ unpack_bf16_nz(values["wgate"]).float()
+
+
+@pl.jit
 def c1a_compressor_test(
     x: pl.Tensor[[T_DYN, D], pl.BF16],
     weight: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
@@ -1410,7 +1544,7 @@ def c1a_compressor_test(
     tokens = pl.tensor.dim(x, 0)
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_project(
-        x, weight, projected, num_tokens, m_tile=C1A_PROJ_M_TILE, n_tile=C1A_PROJ_N_TILE,
+        x, weight, projected, num_tokens, prefill=False,
         weight_cache=pl.CachePolicy.DEFAULT,
     )
     rope_positions = rope_row_ids(tokens)
@@ -1642,7 +1776,7 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--platform", choices=("a5", "a5sim"), default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
-    parser.add_argument("--case", choices=("c1a", "c2a", "all"), default="all")
+    parser.add_argument("--case", choices=("c1a", "c2a", "prefill", "all"), default="all")
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--start-position", type=int, default=12)
     parser.add_argument("--accepted", type=int, choices=range(1, 7), default=1)
@@ -1688,5 +1822,18 @@ if __name__ == "__main__":
             compile_only=args.compile_only,
         )
         passed = result.passed and passed
+    if args.case in ("prefill", "all"):
+        # A5 with 32 Cube cores uses narrow, paired and wide panels respectively.
+        for fn, gated, cases in (
+            (c1a_prefill_projection_test, False, (127, 1025, 1281)),
+            (c2a_prefill_projection_test, True, (127, 513, 641)),
+        ):
+            for rows in cases:
+                result = run(
+                    a5_default_runtime="host_build_graph", fn=fn,
+                    specs=prefill_projection_specs(rows, gated=gated), golden_fn=golden_prefill_projection,
+                    rtol=0, atol=0, config=config, compile_only=args.compile_only,
+                )
+                passed = result.passed and passed
     if not passed:
         raise SystemExit(1)

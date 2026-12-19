@@ -589,7 +589,7 @@ def _prefill_c2a_compressor_cp(
     local_hidden = pl.reshape(hidden, [local_rows, D])
     values = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.FP32)
     scores = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.FP32)
-    c2a_compressor_project(local_hidden, wkv, wgate, values, scores, local_count, n_tile=128,
+    c2a_compressor_project(local_hidden, wkv, wgate, values, scores, local_count, prefill=True,
                            weight_cache=pl.CachePolicy.DEFAULT)
     local_tails = pl.create_tensor([2 * STATE_CAPACITY, 4 * HEAD_DIM], dtype=pl.BF16)
     with pl.spmd(pl.min(2 * STATE_CAPACITY, pl.system.available_aiv_count()), name_hint="c2a_pack_cp_tails"):
