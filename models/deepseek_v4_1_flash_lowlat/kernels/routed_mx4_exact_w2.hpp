@@ -12,8 +12,12 @@ constexpr int ExactPacketBytes = W2_N * W2_PACKET / 2;
 #if defined(__DAV_CUBE__)
 __aicore__ inline void shared_to_vector();
 
+#ifdef MX4_STRIDED_FALLBACK
 __aicore__ inline void exact_w2_cube(__gm__ int64_t* args, int panel, int used,
                                      bool first_panel, bool has_more) {
+#else
+__aicore__ inline void exact_w2_cube(__gm__ int64_t* args, int panel, int used) {
+#endif
     constexpr int Groups = W2_K / MX_GROUP;
     constexpr int PacketGroups = W2_PACKET / MX_GROUP;
     using MatA = Tile<TileType::Mat, F8, T_PAD, W2_K, BLayout::ColMajor, T_PAD, W2_K, SLayout::RowMajor, 512>;
@@ -26,10 +30,12 @@ __aicore__ inline void exact_w2_cube(__gm__ int64_t* args, int panel, int used,
     auto* payload = ptr_of<F8>(args, ARG_PAYLOAD);
     auto* zz = ptr_of<E8>(args, ARG_BACKING);
     auto* nn = ptr_of<E8>(args, ARG_S2);
+#ifdef MX4_STRIDED_FALLBACK
     if (!first_panel) {
         aic_compute_shared_w2_preloaded(args, panel * W2_N);
         pipe_barrier(PIPE_ALL);
     }
+#endif
     shared_to_vector();
     set_intra_block(PIPE_FIX, W2_RES_SHARED);
     set_intra_block(PIPE_FIX, W2_RES_SHARED + LANE_OFF);
@@ -78,10 +84,12 @@ __aicore__ inline void exact_w2_cube(__gm__ int64_t* args, int panel, int used,
         wait_intra_block(PIPE_FIX, Release + LANE_OFF);
     }
     pipe_barrier(PIPE_ALL);
+#ifdef MX4_STRIDED_FALLBACK
     if (has_more) {
         wait_intra_block(PIPE_FIX, PanelDone);
         wait_intra_block(PIPE_FIX, PanelDone + LANE_OFF);
     }
+#endif
 }
 #endif
 
@@ -140,7 +148,11 @@ __tf__ __aicore__ inline void expand_native_right(
     }
 }
 
+#ifdef MX4_STRIDED_FALLBACK
 __aicore__ inline void exact_w2_vector(__gm__ int64_t* args, int block, int workers, int lane, int used) {
+#else
+__aicore__ inline void exact_w2_vector(__gm__ int64_t* args, int block, int lane, int used) {
+#endif
     using RightMat = Tile<TileType::Mat, F8, W2_N, W2_PACKET, BLayout::ColMajor,
                           W2_N, W2_PACKET, SLayout::RowMajor, 512>;
     using BytesGM = GlobalTensor<uint8_t, Shape<1,1,1,1,ExactPacketBytes>,
@@ -158,8 +170,13 @@ __aicore__ inline void exact_w2_vector(__gm__ int64_t* args, int block, int work
     if (lane == 0) {
         build_dual_fp4_luts(low.data(), high.data());
     }
+#ifdef MX4_STRIDED_FALLBACK
     #pragma clang loop unroll(disable)
     for (int panel = block; panel < W2_PANELS; panel += workers) {
+#else
+    const int panel = block;
+    {
+#endif
         wait_intra_block(PIPE_V, W2_RES_SHARED);
         for (int slot = 0; slot < used; ++slot) {
             if (lane == 0) {
@@ -190,9 +207,11 @@ __aicore__ inline void exact_w2_vector(__gm__ int64_t* args, int block, int work
             set_intra_block(PIPE_V, Release);
         }
         aiv_w2_store_wire(ptr_of<BF16>(args, ARG_PARTIAL), args[WireRow], lane * HALF_M, panel, W2_TOTAL_UB);
+#ifdef MX4_STRIDED_FALLBACK
         if (panel + workers < W2_PANELS) {
             set_intra_block(PIPE_V, PanelDone);
         }
+#endif
     }
 }
 #endif

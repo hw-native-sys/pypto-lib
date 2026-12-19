@@ -185,8 +185,13 @@ constexpr uint64_t w13_up_address = N == 384 ? 81920 : 65536;
 static_assert(48*384*4 <= w13_up_address<384> && w13_up_address<384> + 48*384*4 <= 256*1024);
 
 static_assert(L1Stages == 2 || L1Stages == 4);
+#ifdef MX4_STRIDED_FALLBACK
 constexpr int X4 = 16, S4 = 17, H4 = 18, HS4 = 19, SyncBuf = 20, WireRow = 21, SoftSync = 22;
 constexpr int PanelDone = 10, Wake = 11, Release = 15;
+#else
+constexpr int X4 = 16, S4 = 17, H4 = 18, HS4 = 19, WireRow = 20;
+constexpr int Wake = 11, Release = 15;
+#endif
 constexpr uint64_t WeightL1 = 135168;
 constexpr uint64_t ScaleL1 = 225280 + (L1Stages-2)*40960;
 constexpr uint64_t GateRaw = 0, UpRaw = 36864;
@@ -226,6 +231,7 @@ __aicore__ inline void save_phases(__gm__ int64_t* args, int row, const uint64_t
 #define PHASE_BUFFER nullptr
 #endif
 
+#ifdef MX4_STRIDED_FALLBACK
 __attribute__((noinline))
 static __aicore__ void soft_mix_barrier(__gm__ uint8_t* buf, int phase, int block, int role, int workers) {
     pipe_barrier(PIPE_ALL);
@@ -247,6 +253,7 @@ static __aicore__ void soft_mix_barrier(__gm__ uint8_t* buf, int phase, int bloc
     dsb(DSB_DDR);
     pipe_barrier(PIPE_ALL);
 }
+#endif
 
 #if defined(__DAV_CUBE__)
 
@@ -726,6 +733,7 @@ __aicore__ inline void sync_mix_without_aic_drain() {
     set_intra_block(PIPE_S, pto::SYNC_AIC_AIV_FLAG + pto::SYNC_FLAG_ID_MAX);
 }
 
+#ifdef MX4_STRIDED_FALLBACK
 __aicore__ inline void mix_sync_cube(__gm__ int64_t* args, int phase, int block, int workers, bool no_drain) {
     if (__builtin_expect(args[SoftSync] != 0, 0)) {
         soft_mix_barrier(ptr_of<uint8_t>(args, SyncBuf), phase, block, 0, workers);
@@ -735,6 +743,7 @@ __aicore__ inline void mix_sync_cube(__gm__ int64_t* args, int phase, int block,
         SYNCALL<SyncCoreType::Mix>();
     }
 }
+#endif
 
 __aicore__ inline void cube(__gm__ int64_t* raw) {
     auto* args = raw + 1;
@@ -805,7 +814,15 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
         }
     }
     PHASE(1);
+#ifdef MX4_STRIDED_FALLBACK
     mix_sync_cube(args, 0, block, workers, MX4_E3_INPUT_NO_DRAIN && used == 3);
+#else
+    if (MX4_E3_INPUT_NO_DRAIN && used == 3) {
+        sync_mix_without_aic_drain();
+    } else {
+        SYNCALL<SyncCoreType::Mix>();
+    }
+#endif
     PHASE(2);
     if (block < jobs) {
         load_activation<D>(ptr_of<uint8_t>(args, X4), ptr_of<uint8_t>(args, S4));
@@ -883,17 +900,33 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
         }
     }
     const bool whole_before_join = MX4_W2_BULK && MX4_E4_WHOLE_BEFORE_JOIN && used == 4;
+#ifdef MX4_STRIDED_FALLBACK
     if (!shared_prime23 && whole_before_join) {
         prime_w2_head(block, 0);
     }
     mix_sync_cube(args, 1, block, workers, shared_prime23 || whole_before_join);
+#else
+    if (shared_prime23) {
+        sync_mix_without_aic_drain();
+    } else if (whole_before_join) {
+        prime_w2_head(block, 0);
+        sync_mix_without_aic_drain();
+    } else {
+        SYNCALL<SyncCoreType::Mix>();
+    }
+#endif
     PHASE(5);
     if (used >= ExactW2MinRoutes) {
+#ifdef MX4_STRIDED_FALLBACK
         #pragma clang loop unroll(disable)
         for (int panel = block; panel < W2_PANELS; panel += workers) {
             exact_w2_cube(args, panel, used, panel == block, panel + workers < W2_PANELS);
         }
         mix_sync_cube(args, 2, block, workers, false);
+#else
+        exact_w2_cube(args, block, used);
+        SYNCALL<SyncCoreType::Mix>();
+#endif
         return;
     }
     if constexpr (MX4_EARLY_W2) {
@@ -903,7 +936,11 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
     }
     const bool folded_scales = MX4_FOLD_W2_SPLIT && (used <= 3 || aligned4 || (MX4_E4_PAIR_SCALE && balanced));
     if (!folded_scales) {
+#ifdef MX4_STRIDED_FALLBACK
         mix_sync_cube(args, 2, block, workers, false);
+#else
+        SYNCALL<SyncCoreType::Mix>();
+#endif
     }
     PHASE(6);
 
@@ -915,6 +952,7 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
                               MX4_W2_ACT_AHEAD ? (slot & 1)*W2ActBankBytes : 0,
                               aligned4);
     };
+#ifdef MX4_STRIDED_FALLBACK
     #pragma clang loop unroll(disable)
     for (int panel = block; panel < W2_PANELS; panel += workers) {
         if (panel != block) {
@@ -927,6 +965,13 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
         } else if constexpr (!MX4_EARLY_SHARED) {
             shared_to_vector();
         }
+#else
+    const int panel = block;
+    {
+        if constexpr (!MX4_EARLY_SHARED) {
+            shared_to_vector();
+        }
+#endif
         set_intra_block(PIPE_FIX, W2_RES_SHARED);
         set_intra_block(PIPE_FIX, W2_RES_SHARED + LANE_OFF);
 
@@ -960,8 +1005,13 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
                     wait_flag(PIPE_FIX, PIPE_M, acc_free);
                 }
             }
+#ifdef MX4_STRIDED_FALLBACK
             const bool tail_slot = panel == block && tail_prime && slot < MX4_W2_TAIL_EXPERTS;
             const bool primed = panel == block ? (tail_slot || (MX4_EARLY_W2 && slot == 0)) : (slot == 0);
+#else
+            const bool tail_slot = tail_prime && slot < MX4_W2_TAIL_EXPERTS;
+            const bool primed = tail_slot || (MX4_EARLY_W2 && slot == 0);
+#endif
             if constexpr (MX4_W2_BULK) {
                 const int bank = slot & 1;
                 set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
@@ -1010,14 +1060,20 @@ __aicore__ inline void cube(__gm__ int64_t* raw) {
             }
         }
         pipe_barrier(PIPE_ALL);
+#ifdef MX4_STRIDED_FALLBACK
         if (panel + workers < W2_PANELS) {
             wait_intra_block(PIPE_FIX, PanelDone);
             wait_intra_block(PIPE_FIX, PanelDone + LANE_OFF);
         }
+#endif
     }
     PHASE(23);
     PHASE_SAVE(block);
+#ifdef MX4_STRIDED_FALLBACK
     mix_sync_cube(args, 3, block, workers, false);
+#else
+    SYNCALL<SyncCoreType::Mix>();
+#endif
 }
 
 #elif defined(__DAV_VEC__)
@@ -1707,6 +1763,7 @@ __aicore__ inline void publish_scales(__gm__ uint8_t* raw_scales, __gm__ uint16_
     TSTORE(out_gm, dst);
 }
 
+#ifdef MX4_STRIDED_FALLBACK
 __aicore__ inline void mix_sync_vec(__gm__ int64_t* args, int phase, int block, int lane, int workers) {
     if (__builtin_expect(args[SoftSync] != 0, 0)) {
         soft_mix_barrier(ptr_of<uint8_t>(args, SyncBuf), phase, block, 1 + lane, workers);
@@ -1714,6 +1771,7 @@ __aicore__ inline void mix_sync_vec(__gm__ int64_t* args, int phase, int block, 
         SYNCALL<SyncCoreType::Mix>();
     }
 }
+#endif
 
 __aicore__ inline void vector(__gm__ int64_t* raw) {
     auto* args = raw + 1;
@@ -1737,6 +1795,7 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
     const bool fold_payload = MX4_FOLD_W2_SPLIT && (used <= 4 || balanced);
     const bool fold_scales = MX4_FOLD_W2_SPLIT && (used <= 3 || aligned4 || (MX4_E4_PAIR_SCALE && balanced));
     if constexpr (MX4_E4_PAIR_SCALE) {
+#ifdef MX4_STRIDED_FALLBACK
         if (balanced && lane == 0) {
             for (int job = block; job < used*panels; job += workers) {
                 if (job & 1) {
@@ -1744,6 +1803,13 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
                 }
             }
         }
+#else
+        if (balanced && (block & 1) && lane == 0) {
+            for (int job = block; job < used*panels; job += workers) {
+                write_boundary_flag(boundary_flag(boundary_record(args, job/panels, (job%panels)/2)), 0);
+            }
+        }
+#endif
     }
     if constexpr (MX4_AIV_PREFETCH) {
         const int job = worker-TokenRows;
@@ -1762,6 +1828,7 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
         constexpr int Stripe = 1024;
         constexpr int Stripes = D/Stripe;
         static_assert(D%Stripe == 0 && Stripe/32 == 32);
+#ifdef MX4_STRIDED_FALLBACK
         if (used > 0) {
             #pragma clang loop unroll(disable)
             for (int idx = worker; idx < TokenRows*Stripes; idx += 2*workers) {
@@ -1773,15 +1840,36 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
                                         ptr_of<uint8_t>(args, S4) + offset/32, table, token);
             }
         }
+#else
+        if (worker < TokenRows*Stripes && used > 0) {
+            const int token = worker/Stripes;
+            const int offset = (worker%Stripes)*Stripe;
+            split<Stripe, false, D>(ptr_of<uint8_t>(args, ARG_X) + offset,
+                                    ptr_of<uint8_t>(args, ARG_SX) + offset/32*T_PAD,
+                                    ptr_of<uint8_t>(args, X4) + offset/2,
+                                    ptr_of<uint8_t>(args, S4) + offset/32, table, token);
+        }
+#endif
     } else if (used > 0) {
+#ifdef MX4_STRIDED_FALLBACK
         #pragma clang loop unroll(disable)
         for (int token = worker; token < TokenRows; token += 2*workers) {
             split<D>(ptr_of<uint8_t>(args, ARG_X), ptr_of<uint8_t>(args, ARG_SX),
                      ptr_of<uint8_t>(args, X4), ptr_of<uint8_t>(args, S4), table, token);
         }
+#else
+        if (worker < TokenRows) {
+            split<D>(ptr_of<uint8_t>(args, ARG_X), ptr_of<uint8_t>(args, ARG_SX),
+                     ptr_of<uint8_t>(args, X4), ptr_of<uint8_t>(args, S4), table, worker);
+        }
+#endif
     }
     PHASE(1);
+#ifdef MX4_STRIDED_FALLBACK
     mix_sync_vec(args, 0, block, lane, workers);
+#else
+    SYNCALL<SyncCoreType::Mix>();
+#endif
     PHASE(2);
     for (int job = block; job < jobs; job += workers) {
         const int panel = job%panels;
@@ -1845,11 +1933,20 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
     }
     dsb(DSB_DDR);
     PHASE(3);
+#ifdef MX4_STRIDED_FALLBACK
     mix_sync_vec(args, 1, block, lane, workers);
+#else
+    SYNCALL<SyncCoreType::Mix>();
+#endif
     PHASE(5);
     if (used >= ExactW2MinRoutes) {
+#ifdef MX4_STRIDED_FALLBACK
         exact_w2_vector(args, block, workers, lane, used);
         mix_sync_vec(args, 2, block, lane, workers);
+#else
+        exact_w2_vector(args, block, lane, used);
+        SYNCALL<SyncCoreType::Mix>();
+#endif
         return;
     }
 
@@ -1879,11 +1976,20 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
     }
     PHASE(4);
     if (!fold_scales) {
+#ifdef MX4_STRIDED_FALLBACK
         mix_sync_vec(args, 2, block, lane, workers);
+#else
+        SYNCALL<SyncCoreType::Mix>();
+#endif
     }
     PHASE(6);
+#ifdef MX4_STRIDED_FALLBACK
     #pragma clang loop unroll(disable)
     for (int panel = block; panel < W2_PANELS; panel += workers) {
+#else
+    const int panel = block;
+    {
+#endif
         wait_intra_block(PIPE_V, W2_RES_SHARED);
         if (lane == 0) {
             using Raw = Tile<TileType::Vec, float, Rows, W2_N, BLayout::RowMajor, Rows, W2_N, SLayout::NoneBox, 512>;
@@ -1905,9 +2011,11 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
             }
         }
         aiv_w2_store_wire(ptr_of<BF16>(args, ARG_PARTIAL), args[WireRow], lane*HALF_M, panel, W2_TOTAL_UB);
+#ifdef MX4_STRIDED_FALLBACK
         if (panel + workers < W2_PANELS) {
             set_intra_block(PIPE_V, PanelDone);
         }
+#endif
     }
 #ifdef MX4_PIPE_MARKS
     // The diagnostic last mark must follow actual store completion.
@@ -1916,7 +2024,11 @@ __aicore__ inline void vector(__gm__ int64_t* raw) {
 #endif
     PHASE(23);
     PHASE_SAVE(32+worker);
+#ifdef MX4_STRIDED_FALLBACK
     mix_sync_vec(args, 3, block, lane, workers);
+#else
+    SYNCALL<SyncCoreType::Mix>();
+#endif
 }
 #endif
 }  // namespace native_mx4

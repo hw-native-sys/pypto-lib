@@ -25,6 +25,7 @@ from pypto.runtime import pto_isa_include_dir
 _KERNELS = Path(__file__).parent / "kernels"
 _INCLUDES = (pto_isa_include_dir(), _KERNELS)
 _SOURCE = _KERNELS / "routed_mx4_ring.cpp"
+_STRIDED_SOURCE = _KERNELS / "routed_mx4_ring_strided.cpp"
 _LUT_SOURCE = _KERNELS / "routed_mx4_lut.cpp"
 MX4_LUT_BYTES = 7936
 MX4_ROWS = 48
@@ -65,6 +66,22 @@ def expert_routed_mx4(
     wire: pl.InOut[pld.DistributedTensor], wire_row: pl.Scalar[pl.INDEX],
     x4: pl.InOut[pl.Tensor], s4: pl.InOut[pl.Tensor],
     h4: pl.InOut[pl.Tensor], hs4: pl.InOut[pl.Tensor],
+):
+    ...
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_STRIDED_SOURCE, aiv_source=_STRIDED_SOURCE,
+               include_dirs=_INCLUDES, dual_aiv_dispatch=True)
+def expert_routed_mx4_strided(
+    lut: pl.Tensor[[1, MX4_LUT_BYTES], pl.UINT8],
+    x: pl.Tensor, sx: pl.Tensor, w13: pl.Tensor, s13: pl.Tensor,
+    w2: pl.Tensor, s2: pl.Tensor, ids: pl.Tensor, count: pl.Tensor, coeff: pl.Tensor,
+    shared_x: pl.Tensor, shared_sx: pl.Tensor,
+    shared_w: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], shared_s2: pl.Tensor,
+    payload: pl.InOut[pl.Tensor], backing: pl.InOut[pl.Tensor],
+    wire: pl.InOut[pld.DistributedTensor], wire_row: pl.Scalar[pl.INDEX],
+    x4: pl.InOut[pl.Tensor], s4: pl.InOut[pl.Tensor],
+    h4: pl.InOut[pl.Tensor], hs4: pl.InOut[pl.Tensor],
     sync_buf: pl.InOut[pl.Tensor], soft_sync: pl.Scalar[pl.INT32],
 ):
     ...
@@ -74,7 +91,10 @@ def expert_routed_mx4(
 def prepare_routed_mx4_sync(workers: pl.Scalar[pl.INDEX]):
     """Allocate per-launch barrier scratch and zero it only for sub-cluster launches."""
     sync_buf = pl.create_tensor([4, 96, 64], dtype=pl.UINT8)
-    use_soft_sync = workers < pl.system.available_cluster_count()
+    use_soft_sync = (
+        workers < pl.system.available_cluster_count()
+        or 2 * workers < pl.system.available_aiv_count()
+    )
     soft_sync = pl.cast(use_soft_sync, pl.INT32)
     if use_soft_sync:
         with pl.at(level=pl.Level.CORE_GROUP, name_hint="zero_mx4_soft_sync"):
@@ -105,13 +125,26 @@ def _run_routed_mx4_case(
     s4 = pl.create_tensor([MX4_ROWS, _D // _MX_GROUP], dtype=pl.UINT8)
     h4 = pl.create_tensor([_CASE_SLOTS * MX4_ROWS, _W2_K // 2], dtype=pl.UINT8)
     hs4 = pl.create_tensor([_CASE_SLOTS * MX4_ROWS, 96], dtype=pl.UINT8)
-    sync_buf, soft_sync = prepare_routed_mx4_sync(workers)
-    with pl.spmd(workers, name_hint="expert_routed_mx4", sync_start=True, deps=[seeded]) as ready:
-        expert_routed_mx4(
-            lut, x, sx, w13, s13, w2, s2, ids, count, coeff,
-            shared_x, shared_sx, shared_nz, shared_s2,
-            payload, backing, wire, wire_row, x4, s4, h4, hs4, sync_buf, soft_sync,
-        )
+    ready = pl.system.task_invalid()
+    if (
+        workers == _W2_PANELS
+        and pl.system.available_cluster_count() == _W2_PANELS
+        and pl.system.available_aiv_count() == 2 * _W2_PANELS
+    ):
+        with pl.spmd(_W2_PANELS, name_hint="expert_routed_mx4", sync_start=True, deps=[seeded]) as ready:
+            expert_routed_mx4(
+                lut, x, sx, w13, s13, w2, s2, ids, count, coeff,
+                shared_x, shared_sx, shared_nz, shared_s2,
+                payload, backing, wire, wire_row, x4, s4, h4, hs4,
+            )
+    else:
+        sync_buf, soft_sync = prepare_routed_mx4_sync(workers)
+        with pl.spmd(workers, name_hint="expert_routed_mx4_strided", sync_start=True, deps=[seeded]) as ready:
+            expert_routed_mx4_strided(
+                lut, x, sx, w13, s13, w2, s2, ids, count, coeff,
+                shared_x, shared_sx, shared_nz, shared_s2,
+                payload, backing, wire, wire_row, x4, s4, h4, hs4, sync_buf, soft_sync,
+            )
     with pl.spmd(pl.min(_W2_PANELS, aivs), name_hint="read_mx4_wire", deps=[ready]):
         worker = pl.tile.get_block_idx()
         stride = pl.tile.get_block_num()

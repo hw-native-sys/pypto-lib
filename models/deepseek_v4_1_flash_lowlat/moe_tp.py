@@ -82,7 +82,7 @@ from models.deepseek_v4_1_flash_lowlat.routed_expert import (
     guard_wide_reserved_mat,
 )
 from models.deepseek_v4_1_flash_lowlat.routed_mx4 import (
-    MX4_LUT_BYTES, MX4_ROWS, expert_routed_mx4, prepare_routed_mx4_sync,
+    MX4_LUT_BYTES, MX4_ROWS, expert_routed_mx4, expert_routed_mx4_strided, prepare_routed_mx4_sync,
 )
 
 HC_MULT = FLASH.hc_mult
@@ -383,13 +383,24 @@ def _moe_tp_impl(
             sx4 = pl.create_tensor([MX4_ROWS, D // MX_GROUP], dtype=pl.UINT8)
             h4 = pl.create_tensor([slots * MX4_ROWS, W2_K // 2], dtype=pl.UINT8)
             sh4 = pl.create_tensor([slots * MX4_ROWS, 96], dtype=pl.UINT8)
-            sync_buf, soft_sync = prepare_routed_mx4_sync(w2_workers)
-            with pl.spmd(w2_workers, name_hint="expert_routed_mx4", sync_start=True) as wire_ready:
-                expert_routed_mx4(
-                    mx4_lut, x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
-                    shared_payload, shared_backing, shared_nz, shared_s2,
-                    payload, scales, mesh_window, wire_row, x4, sx4, h4, sh4, sync_buf, soft_sync,
-                )
+            if (
+                pl.system.available_cluster_count() == ROUTED_W2_PANELS
+                and pl.system.available_aiv_count() == 2 * ROUTED_W2_PANELS
+            ):
+                with pl.spmd(ROUTED_W2_PANELS, name_hint="expert_routed_mx4", sync_start=True) as wire_ready:
+                    expert_routed_mx4(
+                        mx4_lut, x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
+                        shared_payload, shared_backing, shared_nz, shared_s2,
+                        payload, scales, mesh_window, wire_row, x4, sx4, h4, sh4,
+                    )
+            else:
+                sync_buf, soft_sync = prepare_routed_mx4_sync(w2_workers)
+                with pl.spmd(w2_workers, name_hint="expert_routed_mx4_strided", sync_start=True) as wire_ready:
+                    expert_routed_mx4_strided(
+                        mx4_lut, x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
+                        shared_payload, shared_backing, shared_nz, shared_s2,
+                        payload, scales, mesh_window, wire_row, x4, sx4, h4, sh4, sync_buf, soft_sync,
+                    )
         else:
             workers = pl.min(mixed_capacity, slots * ROUTED_W13_PANELS)
             with pl.spmd(workers, name_hint="expert_w13_swiglu", sync_start=True, allow_early_resolve=True):

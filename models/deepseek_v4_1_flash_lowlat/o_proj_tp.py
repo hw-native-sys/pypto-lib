@@ -1002,6 +1002,43 @@ def _mk1_attend_back_wire_ext(
     ...
 
 
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=Path(__file__).parent / "kernels" / "mk1_attend_back_wire_strided.cpp",
+    aiv_source=Path(__file__).parent / "kernels" / "mk1_attend_back_wire_strided.cpp",
+    include_dirs=(pto_isa_include_dir(), str(Path(__file__).parent / "kernels")),
+    dual_aiv_dispatch=True,
+)
+def _mk1_attend_back_wire_strided_ext(
+    query: pl.Tensor,
+    sink: pl.Tensor,
+    window: pl.Tensor,
+    compressed: pl.Tensor,
+    window_indices: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    wa: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ],
+    sa: pl.Tensor,
+    wb: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ],
+    sb: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    partials: pl.InOut[pl.Tensor],
+    mesh_window: pl.InOut[pld.DistributedTensor[[MESH_WINDOW_ROWS, D], pl.BF16]],
+    payload: pl.Out[pl.Tensor],
+    scales: pl.Out[pl.Tensor],
+    quant: pl.Out[pl.Tensor],
+    scales_b: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+    heads: pl.Scalar[pl.INT32],
+    window_keys: pl.Scalar[pl.INT32],
+    compressed_keys: pl.Scalar[pl.INT32],
+    balanced: pl.Scalar[pl.INT32],
+    wire_row: pl.Scalar[pl.INDEX],
+    active_rows: pl.Scalar[pl.INT32],
+):
+    ...
+
+
 @pl.jit.inline(auto_scope=False)
 def attend_o_proj_hc_post_fused(
     query: pl.Tensor, window_indices: pl.Tensor, window_cache: pl.Tensor,
@@ -1043,16 +1080,31 @@ def attend_o_proj_hc_post_fused(
             wb: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wo_b[:, :]
             wire_row = mesh_wire_row(rank, epoch)
             active_rows = pl.min(num_tokens, pl.cast(rows, pl.INT32))
-            with pl.spmd(clusters, name_hint="mk1_attend_back_wire", sync_start=True, allow_early_resolve=True) as wire_done:
-                _mk1_attend_back_wire_ext(
-                    query, attn_sink, window_cache, compressed_cache,
-                    window_indices, compressed_indices,
-                    wa, wo_a_scale, wb, wo_b_scale, rope_cos, rope_sin,
-                    partials, mesh_window, payload, scales, quant, scales_b,
-                    num_tokens, pl.cast(LOCAL_H, pl.INT32),
-                    pl.cast(WINDOW_KEYS, pl.INT32), pl.cast(compressed_keys, pl.INT32),
-                    pl.cast(4, pl.INT32), wire_row, active_rows,
-                )
+            wire_done = pl.system.task_invalid()
+            if clusters == D // O_OUT_TILE:
+                with pl.spmd(D // O_OUT_TILE, name_hint="mk1_attend_back_wire", sync_start=True,
+                             allow_early_resolve=True) as wire_done:
+                    _mk1_attend_back_wire_ext(
+                        query, attn_sink, window_cache, compressed_cache,
+                        window_indices, compressed_indices,
+                        wa, wo_a_scale, wb, wo_b_scale, rope_cos, rope_sin,
+                        partials, mesh_window, payload, scales, quant, scales_b,
+                        num_tokens, pl.cast(LOCAL_H, pl.INT32),
+                        pl.cast(WINDOW_KEYS, pl.INT32), pl.cast(compressed_keys, pl.INT32),
+                        pl.cast(4, pl.INT32), wire_row, active_rows,
+                    )
+            else:
+                with pl.spmd(clusters, name_hint="mk1_attend_back_wire_strided", sync_start=True,
+                             allow_early_resolve=True) as wire_done:
+                    _mk1_attend_back_wire_strided_ext(
+                        query, attn_sink, window_cache, compressed_cache,
+                        window_indices, compressed_indices,
+                        wa, wo_a_scale, wb, wo_b_scale, rope_cos, rope_sin,
+                        partials, mesh_window, payload, scales, quant, scales_b,
+                        num_tokens, pl.cast(LOCAL_H, pl.INT32),
+                        pl.cast(WINDOW_KEYS, pl.INT32), pl.cast(compressed_keys, pl.INT32),
+                        pl.cast(4, pl.INT32), wire_row, active_rows,
+                    )
             mesh_pull_hc_post_collapse(
                 wire_done, residual, post_mix, residual_mix, output,
                 mesh_window, mesh_signal, rank, epoch, rows, pre_mix, collapsed, sq_partials,
@@ -1451,16 +1503,29 @@ def fused_wire_rank(
         scales_b = pl.create_tensor([1, T_PAD * (FUSED_WIRE_WIDTH // 32)], dtype=pl.FP8E8M0)
         wa_nz: pl.Tensor[[FUSED_WIRE_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = wa[:, :]
         wb_nz: pl.Tensor[[FUSED_WIRE_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wb[:, :]
-        with pl.spmd(clusters, name_hint="mk1_attend_back_wire", sync_start=True,
-                     allow_early_resolve=True, deps=[seeded]) as wire_done:
-            _mk1_attend_back_wire_ext(
-                query, sink, window, compressed, window_ids, compressed_ids,
-                wa_nz, sa, wb_nz, sb, cos, sin, partials, mesh_window,
-                payload, scales, quant, scales_b,
-                pl.cast(TEST_TOKENS, pl.INT32), pl.cast(FUSED_WIRE_HEADS, pl.INT32),
-                pl.cast(WINDOW_KEYS, pl.INT32), pl.cast(INDEX_TOPK, pl.INT32),
-                pl.cast(4, pl.INT32), wire_row, pl.cast(TEST_TOKENS, pl.INT32),
-            )
+        wire_done = pl.system.task_invalid()
+        if clusters == D // O_OUT_TILE:
+            with pl.spmd(D // O_OUT_TILE, name_hint="mk1_attend_back_wire", sync_start=True,
+                         allow_early_resolve=True, deps=[seeded]) as wire_done:
+                _mk1_attend_back_wire_ext(
+                    query, sink, window, compressed, window_ids, compressed_ids,
+                    wa_nz, sa, wb_nz, sb, cos, sin, partials, mesh_window,
+                    payload, scales, quant, scales_b,
+                    pl.cast(TEST_TOKENS, pl.INT32), pl.cast(FUSED_WIRE_HEADS, pl.INT32),
+                    pl.cast(WINDOW_KEYS, pl.INT32), pl.cast(INDEX_TOPK, pl.INT32),
+                    pl.cast(4, pl.INT32), wire_row, pl.cast(TEST_TOKENS, pl.INT32),
+                )
+        else:
+            with pl.spmd(clusters, name_hint="mk1_attend_back_wire_strided", sync_start=True,
+                         allow_early_resolve=True, deps=[seeded]) as wire_done:
+                _mk1_attend_back_wire_strided_ext(
+                    query, sink, window, compressed, window_ids, compressed_ids,
+                    wa_nz, sa, wb_nz, sb, cos, sin, partials, mesh_window,
+                    payload, scales, quant, scales_b,
+                    pl.cast(TEST_TOKENS, pl.INT32), pl.cast(FUSED_WIRE_HEADS, pl.INT32),
+                    pl.cast(WINDOW_KEYS, pl.INT32), pl.cast(INDEX_TOPK, pl.INT32),
+                    pl.cast(4, pl.INT32), wire_row, pl.cast(TEST_TOKENS, pl.INT32),
+                )
         with pl.spmd(pl.min(D // O_OUT_TILE, aivs), name_hint="read_wire_partial", deps=[wire_done]):
             worker = pl.tile.get_block_idx()
             stride = pl.tile.get_block_num()
