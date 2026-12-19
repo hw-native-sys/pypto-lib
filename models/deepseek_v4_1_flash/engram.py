@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
+import os
 from pathlib import Path
 from threading import RLock
 from tempfile import TemporaryFile
@@ -99,6 +100,10 @@ ENGRAM_GROUP_SIZE = ENGRAM_PARALLEL_SIZE or EP_SIZE
 LOOKUP_STAGES = 1 if ENGRAM_GROUP_SIZE == 2 else 2
 ENGRAM_SHARD_ROWS = (_shape_options.engram_table_rows + ENGRAM_GROUP_SIZE - 1) // ENGRAM_GROUP_SIZE
 ENGRAM_ROWS = ENGRAM_SHARD_ROWS * ENGRAM_GROUP_SIZE
+ENGRAM_PREFILL_GATHERED = os.environ.get("PYPTO_V41_ENGRAM_PREFILL_GATHERED") == "1"
+ENGRAM_PREFILL_SLOTS = 2
+ENGRAM_PANELS = N_HASH_COLS // HEADS_PER_TILE
+ENGRAM_ZZ_PANEL_ROWS = ENGRAM_PANELS * MX_ZZ_ROWS
 
 
 def validate_engram_group(parser, ranks):
@@ -2096,6 +2101,238 @@ def engram(
             projected, _ = engram_project_large(
                 ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale,
                 kv, panel_sums, True, start, rows,
+            )
+        out = _engram_gate_masked(projected, weight, x, out, panel_sums, start, rows)
+    if active_rows < tokens:
+        output_rows = pl.reshape(out, [tokens * HC_MULT, D])
+        pad_workers = pl.min(tokens - active_rows, pl.system.available_aiv_count())
+        for worker in pl.spmd(pad_workers, name_hint="engram_zero_padding"):
+            zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
+            coeff_zero = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+            for row in pl.range(active_rows + worker, tokens, pad_workers):
+                for copy in pl.unroll(HC_MULT):
+                    pl.store(zero, [row * HC_MULT + copy, 0], output_rows)
+                pl.store(pl.set_validshape(coeff_zero, 1, HC_MULT), [row, 0], pre_mix)
+    return out
+
+
+@pl.jit.inline(auto_scope=False)
+def _engram_stream_gathered_panels(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    payload: pl.Tensor,
+    activation_scales: pl.Tensor,
+    panel_sums: pl.Tensor,
+    layer: pl.Scalar[pl.INDEX],
+    gathered_capacity: pl.constexpr,
+    input_row: pl.Scalar[pl.INDEX],
+    tokens: pl.Scalar[pl.INDEX],
+    padded_rows: pl.Scalar[pl.INDEX],
+    vector_worker: pl.Scalar[pl.INDEX],
+    vector_workers: pl.Scalar[pl.INDEX],
+    scale_rows: pl.constexpr,
+):
+    """Stream host-gathered contiguous MXFP8 rows into the projection activation layout."""
+    rank = pld.rank(pld.get_comm_ctx(table))
+    slot = pl.cast(pl.read(ids, [0, 0]), pl.INDEX)
+    src_base = (slot * 2 + layer) * gathered_capacity + input_row
+    flag_layer_base = 1 + layer * gathered_capacity + input_row
+    groups = padded_rows // scale_rows
+    if scale_rows == 1:
+        for row in pl.range(vector_worker, padded_rows, vector_workers):
+            if row < tokens:
+                raw_row = pld.tile.remote_load(
+                    table, peer=rank, offsets=[src_base + row, 0], shape=[1, ENGRAM_K],
+                )
+                raw_scales = pld.tile.remote_load(
+                    scales, peer=rank, offsets=[src_base + row, 0], shape=[1, ENGRAM_K // MX_GROUP],
+                )
+                signed = pl.reinterpret_view(raw_row, pl.INT8, shape=[1, ENGRAM_K])
+                packed = pl.reinterpret_view(signed, pl.FP8E4M3FN)
+                flag = pl.read(ids, [flag_layer_base + row, 0])
+                if flag != 0:
+                    sums = pl.tile.full([1, ROW_SUMS], dtype=pl.FP32, value=1.0)
+                else:
+                    sums = pl.tile.full([1, ROW_SUMS], dtype=pl.FP32, value=0.0)
+                pl.store(sums, [row, 0], panel_sums)
+            else:
+                zeros = pl.tile.full([1, ENGRAM_K], dtype=pl.INT8, value=0)
+                raw_scales = pl.tile.full([1, ENGRAM_K // MX_GROUP], dtype=pl.UINT8, value=0)
+                packed = pl.reinterpret_view(zeros, pl.FP8E4M3FN)
+            payload = pl.store(packed, [row, 0], payload)
+            scale_panels = pl.reshape(raw_scales, [ENGRAM_PANELS, GROUPS_PER_TILE])
+            for tile in pl.unroll(ENGRAM_PANELS):
+                panel_row = pl.tile.slice(scale_panels, [1, GROUPS_PER_TILE], [tile, 0])
+                scale_row = pl.reinterpret_view(panel_row, pl.FP8E8M0)
+                activation_scales = pl.store(scale_row, [row * ENGRAM_PANELS + tile, 0], activation_scales)
+    else:
+        for group in pl.range(vector_worker, groups, vector_workers):
+            first_row = group * scale_rows
+            codes = pl.create_tile([ENGRAM_ZZ_PANEL_ROWS, GROUPS_PER_TILE], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
+            for lane in pl.range(MX_ZZ_ROWS):
+                row = first_row + lane
+                if row < tokens:
+                    raw_row = pld.tile.remote_load(
+                        table, peer=rank, offsets=[src_base + row, 0], shape=[1, ENGRAM_K],
+                    )
+                    raw_scales = pld.tile.remote_load(
+                        scales, peer=rank, offsets=[src_base + row, 0], shape=[1, ENGRAM_K // MX_GROUP],
+                    )
+                    signed = pl.reinterpret_view(raw_row, pl.INT8, shape=[1, ENGRAM_K])
+                    packed = pl.reinterpret_view(signed, pl.FP8E4M3FN)
+                    flag = pl.read(ids, [flag_layer_base + row, 0])
+                    if flag != 0:
+                        sums = pl.tile.full([1, ROW_SUMS], dtype=pl.FP32, value=1.0)
+                    else:
+                        sums = pl.tile.full([1, ROW_SUMS], dtype=pl.FP32, value=0.0)
+                    pl.store(sums, [row, 0], panel_sums)
+                else:
+                    zeros = pl.tile.full([1, ENGRAM_K], dtype=pl.INT8, value=0)
+                    raw_scales = pl.tile.full([1, ENGRAM_K // MX_GROUP], dtype=pl.UINT8, value=0)
+                    packed = pl.reinterpret_view(zeros, pl.FP8E4M3FN)
+                payload = pl.store(packed, [row, 0], payload)
+                scale_panels = pl.reshape(raw_scales, [ENGRAM_PANELS, GROUPS_PER_TILE])
+                for tile in pl.unroll(ENGRAM_PANELS):
+                    panel_row = pl.tile.slice(scale_panels, [1, GROUPS_PER_TILE], [tile, 0])
+                    codes = pl.tile.assemble(codes, panel_row, [tile * MX_ZZ_ROWS + lane, 0])
+            for tile in pl.unroll(ENGRAM_PANELS):
+                panel_codes = pl.tile.slice(codes, [MX_ZZ_ROWS, GROUPS_PER_TILE], [tile * MX_ZZ_ROWS, 0])
+                pairs = pl.reinterpret_view(panel_codes, pl.UINT16, shape=[MX_ZZ_ROWS, GROUPS_PER_TILE // 2])
+                by_group = pl.tile.transpose(pairs, 0, 1)
+                raw_zz = pl.reinterpret_view(by_group, pl.UINT8, shape=[GROUPS_PER_TILE // 2, 2 * MX_ZZ_ROWS])
+                scale_zz = pl.reinterpret_view(raw_zz, pl.FP8E8M0)
+                work = group * ENGRAM_PANELS + tile
+                activation_scales = pl.store(scale_zz, [work * (GROUPS_PER_TILE // 2), 0], activation_scales)
+    return payload, activation_scales
+
+
+@pl.jit.inline(auto_scope=False)
+def _engram_gather_gathered_activations(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    gathered_capacity: pl.constexpr,
+    panel_sums: pl.Tensor,
+    input_row: pl.Scalar[pl.INDEX],
+    tokens: pl.Scalar[pl.INDEX],
+    row_tile: pl.constexpr,
+    scale_rows: pl.constexpr,
+):
+    """Stream host-gathered activations for one block into the projection layout."""
+    padded_rows = (tokens + row_tile - 1) // row_tile * row_tile
+    payload = pl.create_tensor([padded_rows, ENGRAM_K], dtype=pl.FP8E4M3FN)
+    scale_blocks = padded_rows * (N_HASH_COLS // HEADS_PER_TILE)
+    activation_scales = pl.create_tensor([scale_blocks, GROUPS_PER_TILE], dtype=pl.FP8E8M0)
+    workers = pl.min(padded_rows // scale_rows, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="engram_stream_gathered") as ready:
+        worker = pl.tile.get_block_idx()
+        worker_count = pl.tile.get_block_num()
+        payload, activation_scales = _engram_stream_gathered_panels(
+            ids, table, scales, payload, activation_scales, panel_sums,
+            layer, gathered_capacity, input_row, tokens, padded_rows, worker, worker_count, scale_rows,
+        )
+    return payload, activation_scales, ready
+
+
+@pl.jit.inline(auto_scope=False)
+def _engram_gathered_project_small(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    gathered_capacity: pl.constexpr,
+    wkv_weight: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv: pl.Tensor,
+    panel_sums: pl.Tensor,
+    input_row: pl.Scalar[pl.INDEX],
+    tokens: pl.Scalar[pl.INDEX],
+    row_tile: pl.constexpr,
+    stages: pl.constexpr,
+):
+    """Stream and project a short prefill block with row-major scales."""
+    payload, activation_scales, ready = _engram_gather_gathered_activations(
+        ids, table, scales, layer, gathered_capacity, panel_sums, input_row, tokens, row_tile, 1,
+    )
+    with pl.spmd(pl.system.available_cluster_count(), deps=[ready]):
+        kv = engram_mxfp8_project(
+            payload, wkv_weight, activation_scales, wkv_scale, kv, 0, tokens, row_tile, stages,
+        )
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def _engram_gathered_project_large(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    gathered_capacity: pl.constexpr,
+    wkv_weight: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv: pl.Tensor,
+    panel_sums: pl.Tensor,
+    input_row: pl.Scalar[pl.INDEX],
+    tokens: pl.Scalar[pl.INDEX],
+):
+    """Stream and project a large prefill block with MX_ZZ_ROWS-packed scales."""
+    payload, activation_scales, ready = _engram_gather_gathered_activations(
+        ids, table, scales, layer, gathered_capacity, panel_sums, input_row, tokens, PROJ_M_TILE, MX_ZZ_ROWS,
+    )
+    with pl.spmd(pl.system.available_cluster_count(), deps=[ready]) as done:
+        kv = engram_mxfp8_project_large(
+            payload, wkv_weight, activation_scales, wkv_scale, kv, tokens, PROJ_M_TILE, 3,
+        )
+    return kv, done
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_prefill_gathered(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    gathered_capacity: pl.constexpr,
+    wkv_weight: pl.Tensor[[ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
+    wkv_scale: pl.Tensor[[ENGRAM_K // 32, ENGRAM_WEIGHT_N], pl.FP8E8M0],
+    weight: pl.Tensor[[HC_MULT, D], pl.FP32],
+    x: pl.Tensor,
+    out: pl.Tensor,
+    pre_mix: pl.Tensor,
+    active_rows: pl.Scalar[pl.INDEX],
+):
+    """Project host-gathered contiguous MXFP8 Engram rows and gate the residual."""
+    tokens = pl.tensor.dim(x, 0)
+    blocks = (active_rows + PREFILL_PROJ_TILE // 2 - 1) // PREFILL_PROJ_TILE
+    if active_rows > 0:
+        blocks = blocks + 1
+    for block in pl.range(blocks):
+        start = pl.max(0, block * PREFILL_PROJ_TILE - PREFILL_PROJ_TILE // 2)
+        stop = pl.min(active_rows, block * PREFILL_PROJ_TILE + PREFILL_PROJ_TILE // 2)
+        rows = stop - start
+        kv = pl.create_tensor([rows, KV_OUT], dtype=pl.BF16)
+        panel_sums = pl.create_tensor([rows, ROW_SUMS], dtype=pl.FP32)
+        if rows <= 32:
+            projected = _engram_gathered_project_small(
+                ids, table, scales, layer, gathered_capacity, wkv_weight, wkv_scale,
+                kv, panel_sums, start, rows, 32, 4,
+            )
+        elif rows <= 64:
+            projected = _engram_gathered_project_small(
+                ids, table, scales, layer, gathered_capacity, wkv_weight, wkv_scale,
+                kv, panel_sums, start, rows, 64, 4,
+            )
+        elif rows <= 128:
+            projected = _engram_gathered_project_small(
+                ids, table, scales, layer, gathered_capacity, wkv_weight, wkv_scale,
+                kv, panel_sums, start, rows, 128, 3,
+            )
+        else:
+            projected, _ = _engram_gathered_project_large(
+                ids, table, scales, layer, gathered_capacity, wkv_weight, wkv_scale,
+                kv, panel_sums, start, rows,
             )
         out = _engram_gate_masked(projected, weight, x, out, panel_sums, start, rows)
     if active_rows < tokens:
