@@ -10,15 +10,17 @@
 # ci: no-sim
 """Project vocabulary-sharded logits and exchange dense logits or greedy winners."""
 
+from pathlib import Path
+
 if __name__ == "__main__" and not __package__:
     import sys
-    from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "models.deepseek_v4_1_flash_lowlat"
 
 import pypto.language as pl
 import pypto.language.distributed as pld
+from pypto.runtime import pto_isa_include_dir
 
 from .comm_mesh import MESH_SIGNAL_ROWS, clear_mesh_signals
 from .config import D, DSPARK_QUERY_WIDTH, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP
@@ -26,6 +28,7 @@ from .markov import MARKOV_RANK, _markov_scores
 from .vocab_argmax import WINNER_WORDS, exchange_winners, fold_winner_records, vocab_panel_winner
 
 VOCAB = FLASH.vocab_size
+MEGA_LM_HEAD_TP8 = TP_SIZE == 8 and T_PAD == 16 and D == 5120 and VOCAB_PER_TP == 16160
 VOCAB_TILE = 160
 # A 16-row BF16 publish tile occupies 101 KiB and covers 1/5 of a TP8 shard.
 PUBLISH_TILE = 3232
@@ -41,6 +44,13 @@ LAST_WIDTH = VOCAB_PER_TP - LAST_TILE * PROJECT_TILE
 VALIDATION_ROWS = TP_SIZE
 ARGMAX_SHARDS = 8
 ARGMAX_PANEL = (VOCAB_PER_TP + ARGMAX_SHARDS * 64 - 1) // (ARGMAX_SHARDS * 64) * 64
+
+
+@pl.jit.extern(core_type="aic", source=Path(__file__).parent / "kernels" / "mega_lm_head_project_tp8.cpp",
+               include_dirs=(pto_isa_include_dir(),))
+def _mega_lm_head_project_tp8(selected: pl.Tensor, weight: pl.Tensor, shard: pl.Out[pl.Tensor]):
+    """Project padded hidden rows into one contiguous TP8 vocabulary shard."""
+    ...
 
 
 @pl.jit.inline
@@ -99,7 +109,13 @@ def lm_head_project_direct(
 ):
     """Project normalized rows already padded to T_PAD and return the completion task."""
     shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
-    return _lm_head_project_into(selected, weight, shard, pl.cast(0, pl.INDEX))
+    if MEGA_LM_HEAD_TP8:
+        project_workers = pl.min(32, pl.system.available_cluster_count())
+        with pl.spmd(project_workers, name_hint="lm_head_project", allow_early_resolve=True) as proj_done:
+            _mega_lm_head_project_tp8(selected, weight, shard)
+    else:
+        shard, proj_done = _lm_head_project_into(selected, weight, shard, pl.cast(0, pl.INDEX))
+    return shard, proj_done
 
 
 @pl.jit.inline
