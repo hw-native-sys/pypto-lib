@@ -21,7 +21,7 @@ import shutil
 import subprocess
 
 from board import capture, replay
-from provision import DEEPINFER, HERE, ORDER, case_dir, deepinfer, git, provision
+from provision import DEEPINFER, HERE, ORDER, case_dir, deepinfer, git, natural_case, provision
 from publish import BEIJING, render, versions
 import sync
 
@@ -167,6 +167,18 @@ def execute(args):
     if action in ("run", "replay"):
         for n in args.tokens:
             replay(work, n)
+    if action in ("accuracy", "run"):
+        separate = work / "natural"
+        if not separate.exists():
+            natural_case(work)
+        compile_cases(separate, (4096,))
+        case = case_dir(separate, 4096)
+        build = Path((case / "build-dir").read_text().strip()).resolve(strict=True)
+        (kernel,) = (build / "next_levels").glob("*/kernel_config.py")
+        if not build.is_relative_to(case) or "force_prefill_physical_routes" in kernel.read_text():
+            raise ValueError("The accuracy graph must use natural expert IDs")
+        capture(separate, 4096, natural=True)
+        replay(separate, 4096)
     if action in ("accuracy", "run", "report"):
         cpu(work, path("PREFILL_PTO_PYTHON"), HERE / "accuracy.py", "check")
     if action in ("run", "report"):

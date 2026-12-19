@@ -156,3 +156,43 @@ def provision(work, lib, revision, checkpoint):
             env={**os.environ, "GIT_CEILING_DIRECTORIES": str(case)},
             check=True,
         )
+
+
+def natural_case(work):
+    """Give accuracy its own graph, prefix, mutable caches and output directory."""
+    separate = work / "natural"
+    case = case_dir(separate, 4096)
+    case.mkdir(parents=True)
+    template = case_dir(work, 4096)
+    shutil.copytree(template / "src", case / "src", ignore=shutil.ignore_patterns("__pycache__"))
+    for src in (HERE / "common").iterdir():
+        if src.is_file():
+            shutil.copy2(src, case)
+    for name in ("inject_kv.py", "tokens", "tmp-dir"):
+        shutil.copy2(template / name, case)
+    # The first 384 slots are the logical experts. The final 32 are replicas.
+    # Keep the 52-slot ABI while sending only gate-selected IDs to MegaMoE.
+    moe = case / "src/models/deepseek_v4_1_flash/prefill_moe.py"
+    text = moe.read_text()
+    limit = "(1024 if FORCE_PHYSICAL_ROUTING else _logical_limit)"
+    if text.count(limit) != 1 or "dispatch_indices = indices" not in text:
+        raise ValueError("Cannot identify natural prefill routing")
+    moe.write_text(text.replace(limit, "(1024 if FORCE_PHYSICAL_ROUTING else _logical_limit + 32)"))
+    options = flags(4096)
+    options.remove("--force-physical-routing")
+    (case / "flags").write_text("\n".join(options) + "\n")
+    (case / "accuracy-only").touch()
+    shutil.copy2(work / "resolved.sh", separate)
+    dest = separate / "real-di"
+    shutil.copytree(HERE / "real-di", dest, ignore=shutil.ignore_patterns("__pycache__"))
+    for name in (
+        "fixed-input.json",
+        "checkpoint-engram-div4",
+        "real-dense-dir",
+        "real-moe-dir",
+        "real-moe-ready",
+        "real-moe-sizes.json",
+        "real-shared.json",
+    ):
+        (dest / name).symlink_to(work / "real-di" / name)
+    return separate

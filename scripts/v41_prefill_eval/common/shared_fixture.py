@@ -167,7 +167,8 @@ def main():
                 print(f"[REPEAT] end step {step}", flush=True)
             return result
 
-        DistributedWorker.__call__ = measure_six
+        if not Path("accuracy-only").exists():
+            DistributedWorker.__call__ = measure_six
         assert all(t.is_shared() and t.is_contiguous() for t in (*tensors.values(), *packed.values()))
 
         def prepare_inputs(

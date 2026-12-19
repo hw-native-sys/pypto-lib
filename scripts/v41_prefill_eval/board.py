@@ -100,7 +100,7 @@ def submit(directory, cmd):
         print(f"{directory.name} {status}", flush=True)
 
 
-def capture(work, n):
+def capture(work, n, *, natural=False):
     root = work / "real-di"
     dest = root / f"real-{n}"
     dest.mkdir(exist_ok=True)
@@ -117,6 +117,7 @@ def capture(work, n):
             "DI_RESULT": dest,
             "DI_MODEL_METADATA": root / "checkpoint-engram-div4",
             "DI_PYPTO_PACKED_EXPERTS": (root / "real-moe-dir").read_text().strip(),
+            "DI_ACCURACY_ONLY": int(natural),
             "DI_PREFILL_CHUNK": n,
             "DI_NONCACHED": min(n, 4096),
             "DI_NEXTN": 5 if n <= 8192 else 0,

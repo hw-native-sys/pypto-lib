@@ -75,6 +75,7 @@ python3 eval.py compile --workdir "$WORK"
 python3 eval.py stage --workdir "$WORK"
 python3 eval.py capture --workdir "$WORK"
 python3 eval.py replay --workdir "$WORK"
+python3 eval.py accuracy --workdir "$WORK"
 python3 eval.py report --workdir "$WORK"
 ```
 
@@ -90,7 +91,14 @@ The report identifies patched builds. No PR push changes the deployed driver.
 
 ## Fixed-input accuracy
 
-The 4K case supplies the same fixed 131072-token input to all eight ranks.
+Accuracy runs a separate 4K graph with natural expert selection on the same
+52-slot bank. The first 384 slots hold the original logical experts. The last
+32 slots replicate the first 32. DeepInfer builds a new prefix and exports a
+fresh input snapshot with the balanced ID override disabled. PyPTO uses the
+gate-selected logical IDs directly. History, overwritten rows and binaries
+are private to that pair. The five timed cases retain forced physical routing.
+
+Both 4K runs supply the same fixed 131072-token input to all eight ranks.
 [accuracy.py](accuracy.py) generates the background from ordinary checkpoint
 token IDs with seed 2198 and appends a short instruction ending in `2+2=`.
 The token sequence is pinned by SHA-256. Each capture checks the terminal
@@ -102,12 +110,14 @@ outside the timed window. Decode each first token with the checkpoint
 tokenizer and compare its first Unicode character to `4`. Report the two
 rank-zero characters and token IDs, each engine's eight-rank hit count,
 character agreement and token-ID agreement. A special token or incomplete
-UTF-8 character cannot pass. This is a single-prompt check under balanced
+UTF-8 character cannot pass. This is a single-prompt check under natural
 routing and fixed Engram lookup. It does not measure general model quality.
 
-Run `python3 eval.py accuracy --workdir "$WORK"` after just the 4K capture
-and replay to inspect the eight rows in `accuracy.json`. The full report
-includes this check automatically. A mismatch is reported as a failure
+After preparation and weight staging, run
+`python3 eval.py accuracy --workdir "$WORK"` to compile, capture and replay
+the accuracy pair alone. Inspect the eight rows in `accuracy.json`. The
+full sweep includes this check automatically. The balanced comparison is
+logged separately when available. A mismatch is reported as a failure
 alongside the measurements. Missing or mismatched input evidence blocks
 publication.
 

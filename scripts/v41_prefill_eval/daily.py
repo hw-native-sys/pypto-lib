@@ -33,6 +33,9 @@ def save_logs(work, out):
         "pypto-real-*/task-*",
         "real-di/real-*/task-*",
         "real-di/real-*/task.log",
+        "natural/real-di/real-4096/task*",
+        "natural/pypto-real-4k/*.log",
+        "natural/pypto-real-4k/task-*",
         "versions.json",
         "result.md",
         *REPORTS,
@@ -99,7 +102,7 @@ def daily(args):
                     actions = (
                         ["prepare"]
                         if args.check_only
-                        else ["prepare", "compile", "stage", "capture", "replay", "report"]
+                        else ["prepare", "compile", "stage", "capture", "replay", "accuracy", "report"]
                     )
                     for action in actions:
                         status(action)

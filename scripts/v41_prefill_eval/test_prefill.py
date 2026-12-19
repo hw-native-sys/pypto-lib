@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import board
 import check_pairs
 import daily
-from provision import ORDER, case_dir, flags, metadata
+from provision import ORDER, case_dir, flags, metadata, natural_case
 
 
 class PrefillTests(unittest.TestCase):
@@ -60,6 +60,31 @@ class PrefillTests(unittest.TestCase):
                 self.assertTrue(all(len(c) == 52 for c in counts))
         with self.assertRaises(ValueError):
             flags(12288)
+
+    def test_natural_input_is_isolated(self):
+        case = case_dir(self.root, 4096)
+        model = case / "src/models/deepseek_v4_1_flash"
+        model.mkdir(parents=True)
+        moe = model / "prefill_moe.py"
+        moe.write_text(
+            "limit = (1024 if FORCE_PHYSICAL_ROUTING else _logical_limit)\ndispatch_indices = indices\n"
+        )
+        for name in ("inject_kv.py", "tokens", "tmp-dir", "initial-writes.pt", "binaries-ready"):
+            (case / name).touch()
+        (self.root / "resolved.sh").touch()
+        (self.root / "real-di").mkdir()
+        (self.root / "real-di/fixed-input.json").touch()
+        (self.root / "real-di/real-4096").mkdir()
+        root = natural_case(self.root)
+        natural = case_dir(root, 4096)
+        self.assertIn("_logical_limit + 32", (natural / moe.relative_to(case)).read_text())
+        self.assertNotIn("+ 32", moe.read_text())
+        self.assertNotIn("--force-physical-routing", (natural / "flags").read_text())
+        self.assertTrue((natural / "accuracy-only").is_file())
+        self.assertTrue((root / "real-di/fixed-input.json").samefile(self.root / "real-di/fixed-input.json"))
+        self.assertFalse((root / "real-di/real-4096").exists())
+        self.assertFalse((natural / "initial-writes.pt").exists())
+        self.assertFalse((natural / "binaries-ready").exists())
 
     def test_private_checkpoint_view(self):
         model = self.root / "model"

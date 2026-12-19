@@ -290,12 +290,26 @@ def main(dp_size: int, dp_rank: int) -> None:
 
         from route_audit import audit_balanced_prefill
 
-        audit_balanced_prefill(llm.llm_engine.driver_worker.model_runner.model, full_step, args, dp_rank)
+        natural = os.environ["DI_BALANCED_PREFILL"] == "0"
+        model = llm.llm_engine.driver_worker.model_runner.model
+        if natural:
+            assert full_prefill_tokens == 4096
+            assert not any(layer.mlp.balanced_prefill for layer in model.model.layers)
+            # Reach the same steady suffix without forcing the gate's expert IDs.
+            full_step()
+            full_step()
+        else:
+            audit_balanced_prefill(model, full_step, args, dp_rank)
         from capture_input import install
 
         install(llm.llm_engine.driver_worker.model_runner.model, args.tracing_path, dp_rank)
         if ep_size > 1:
             torch.distributed.barrier(PG.cpu_data_parallel_group())
+        if natural:
+            full_step()
+            torch.cuda.synchronize()
+            assert (args.tracing_path / f"greedy-{dp_rank}.json").is_file()
+            return
         for _ in range(prefill_warmup_steps):
             full_step()
         # Match the chart's steady host interval and exclude LB statistics flushes.
@@ -358,7 +372,7 @@ def main(dp_size: int, dp_rank: int) -> None:
 
 
 if __name__ == "__main__":
-    os.environ["DI_BALANCED_PREFILL"] = "1"
+    os.environ["DI_BALANCED_PREFILL"] = "0" if os.environ.get("DI_ACCURACY_ONLY") == "1" else "1"
     os.environ.setdefault("DEEPINFER_USE_NEXTN_DECODE", "0")
     os.environ["DEEPINFER_ENABLE_MTP_VARLEN"] = "0"
     os.environ["DEEPINFER_ENFORCE_EAGER"] = "1"

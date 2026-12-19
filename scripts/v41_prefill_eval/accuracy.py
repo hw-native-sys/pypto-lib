@@ -94,7 +94,36 @@ def main():
     else:
         if json.loads(source.read_text()) != ids:
             raise ValueError("The fixed input changed")
-        result = compare(work, tokenizer, ids)
+        separate = work / "natural"
+        ref = separate / "real-di/real-4096"
+        case = separate / "pypto-real-4k"
+        for directory in (ref, case):
+            if (directory / "task-status").read_text().strip() != "completed (exit=0)":
+                raise ValueError("Incomplete natural-routing accuracy run")
+        if (
+            "DI_ACCURACY_ONLY=1 " not in (ref / "command").read_text()
+            or "--force-physical-routing" in (case / "flags").read_text()
+            or not (case / "accuracy-only").is_file()
+            or (case / "task.log").read_text().count("[INPUT] restored all active cache slots") != 2
+        ):
+            raise ValueError("Expected a dedicated natural-routing replay")
+        if (
+            len(
+                {
+                    row["rank"]
+                    for row in json.loads((case / "aligned.json").read_text())
+                    if row["embedding_match"] and row["layers"] == 40 and not row["history"]["capture_errors"]
+                }
+            )
+            != 8
+        ):
+            raise ValueError("Incomplete natural-routing alignment")
+        result = compare(separate, tokenizer, ids)
+        result["routing"] = "natural"
+        # Report the forced-route observation separately. Its expert choices
+        # are intentionally unrelated to the model's logical gate decisions.
+        if (work / "pypto-real-4k/sanity.json").exists():
+            result["balanced"] = compare(work, tokenizer, ids)["ranks"]
         (work / "accuracy.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, ensure_ascii=False))
 

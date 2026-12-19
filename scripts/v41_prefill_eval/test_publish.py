@@ -92,6 +92,7 @@ class PrefillPublication(unittest.TestCase):
         (self.work / "alignment-summary.json").write_text(json.dumps(self.audit))
         self.accuracy = dict(
             input_sha256=publish.INPUT_SHA,
+            routing="natural",
             ranks=[
                 dict(rank=r, pypto=dict(id=22, char="4"), deepinfer=dict(id=22, char="4")) for r in range(8)
             ],
@@ -128,7 +129,11 @@ class PrefillPublication(unittest.TestCase):
         self.accuracy["ranks"][1]["deepinfer"]["char"] = None
         data.write_text(json.dumps(self.accuracy))
         self.assertIn("首字符一致 7/8", publish.render(self.work))
-        for change in ({"input_sha256": "0" * 64}, {"ranks": self.accuracy["ranks"][:-1]}):
+        for change in (
+            {"routing": "forced"},
+            {"input_sha256": "0" * 64},
+            {"ranks": self.accuracy["ranks"][:-1]},
+        ):
             data.write_text(json.dumps(dict(self.accuracy, **change)))
             with self.assertRaises(ValueError):
                 publish.render(self.work)

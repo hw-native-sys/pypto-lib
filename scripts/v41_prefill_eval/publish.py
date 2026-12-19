@@ -119,6 +119,7 @@ def versions(work):
 def accuracy_line(work):
     """Summarize each rank against the known answer and the independent reference."""
     result = json.loads((work / "accuracy.json").read_text())
+    require(result.get("routing") == "natural", "Accuracy requires natural routing")
     rows = result["ranks"]
     require(result["input_sha256"] == INPUT_SHA, "Unexpected accuracy prompt")
     require(len(rows) == 8 and [row["rank"] for row in rows] == list(range(8)), "Missing accuracy rank")
@@ -145,12 +146,20 @@ def accuracy_line(work):
     agree = sum(r["pypto"]["char"] is not None and r["pypto"]["char"] == r["deepinfer"]["char"] for r in rows)
     same_id = sum(r["pypto"]["id"] == r["deepinfer"]["id"] for r in rows)
     verdict = "通过" if correct == len(rows) else "未通过"
+    note = ""
+    if "balanced" in result:
+        forced = result["balanced"]
+        require([r["rank"] for r in forced] == list(range(8)), "Incomplete balanced comparison")
+        p = sum(r["pypto"]["char"] == "4" for r in forced)
+        d = sum(r["deepinfer"]["char"] == "4" for r in forced)
+        note = f"\n\n性能档强制替换专家 ID，首字符命中数为 PyPTO {p}/8、DeepInfer {d}/8，单独列出供排查。"
+
     return (
-        f"**首字符精度 · {verdict}**　4K 档固定 128K 输入（`{INPUT_SHA[:12]}`），末尾 `2+2=`，期望 `4`。"
+        f"**首字符精度 · {verdict}**　自然路由，独立 4K 回放，固定 128K 输入（`{INPUT_SHA[:12]}`），末尾 `2+2=`，期望 `4`。"
         f"按采样前 logits 贪心选择，rank 0 的 PyPTO 输出 {display(rows[0]['pypto'])}，"
         f"DeepInfer 输出 {display(rows[0]['deepinfer'])}。"
         f"八卡命中期望值的数量为 PyPTO {correct}/8、DeepInfer {reference}/8。"
-        f"两端首字符一致 {agree}/8，首 token ID 一致 {same_id}/8。"
+        f"两端首字符一致 {agree}/8，首 token ID 一致 {same_id}/8。{note}"
     )
 
 
