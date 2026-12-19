@@ -78,7 +78,7 @@ from engram import (
     engram, zero_engram_window_sources,
 )
 from utils import paged_slots, window_metadata
-from lm_head import clear_lm_head_signals, lm_head
+from lm_head import clear_lm_head_signals, lm_head_after
 from sample import SAMPLING_EPS, sample
 from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
 from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS
@@ -1197,10 +1197,14 @@ def prefill_fwd(
                 final_hc[:decoder_rows], final_mix[:decoder_rows],
                 final_norm_weight, hidden_states[:decoder_rows], worker_limit=64,
             )
-    lm_head(
+    # Order the TP-sharded LM-head collective after the final MoE collective on
+    # ranks with decoder_count == 0, where _prefill_hc_post and hc_head_norm
+    # are skipped and would otherwise leave lm_head without a dependency edge
+    # on moe_ready.
+    lm_head_after(
         hidden_states, lm_head_weight, logit_rows, logits,
         head_hidden, head_hidden_done, head_logits, head_logits_done,
-        rank, PREFILL_LOGIT_ROWS,
+        rank, PREFILL_LOGIT_ROWS, moe_ready,
     )
     clear_lm_head_signals(logits, head_hidden_done, head_logits_done)
     sample_rows = pl.tensor.dim(sampling_temperatures, 0)
