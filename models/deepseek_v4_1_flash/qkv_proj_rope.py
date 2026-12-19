@@ -1911,18 +1911,33 @@ def qb_proj(
     K_TILE: pl.constexpr,
     max_workers: pl.constexpr,
 ):
+    """Project Q as soon as its inputs are ready."""
+    return qb_proj_after(
+        payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
+        M_TILE, N_TILE, K_TILE, max_workers, pl.system.task_invalid(),
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def qb_proj_after(
+    payload: pl.Tensor, packed_weight: pl.Tensor, activation_scale: pl.Tensor,
+    weight_scale: pl.Tensor, output: pl.Tensor, rows: pl.Scalar[pl.INDEX],
+    width: pl.Scalar[pl.INDEX], row_start: pl.Scalar[pl.INDEX],
+    M_TILE: pl.constexpr, N_TILE: pl.constexpr, K_TILE: pl.constexpr,
+    max_workers: pl.constexpr, ready: pl.Scalar[pl.TASK_ID],
+):
     """Project unrotated Q with the same MX pipeline for full and partial row tiles."""
     n_tiles = width // N_TILE
     # Narrow outputs spread single panels across workers before grouping four for prefetch.
     if n_tiles % 4 == 0 and n_tiles >= 4 * max_workers:
         output = _qb_proj_wave(
             payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
-            M_TILE, N_TILE, K_TILE, max_workers, 4,
+            M_TILE, N_TILE, K_TILE, max_workers, 4, ready,
         )
     else:
         output = _qb_proj_wave(
             payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
-            M_TILE, N_TILE, K_TILE, max_workers, 1,
+            M_TILE, N_TILE, K_TILE, max_workers, 1, ready,
         )
     return output
 
@@ -1933,7 +1948,7 @@ def _qb_proj_wave(
     weight_scale: pl.Tensor, output: pl.Tensor, rows: pl.Scalar[pl.INDEX],
     width: pl.Scalar[pl.INDEX], row_start: pl.Scalar[pl.INDEX],
     M_TILE: pl.constexpr, N_TILE: pl.constexpr, K_TILE: pl.constexpr,
-    max_workers: pl.constexpr, panels_per_wave: pl.constexpr,
+    max_workers: pl.constexpr, panels_per_wave: pl.constexpr, ready: pl.Scalar[pl.TASK_ID],
 ):
     """Divide the M/N grid into contiguous groups of panels, reusing A across each row."""
     weight: pl.Tensor[[Q_LORA, packed_weight.shape[1]], pl.FP8E4M3FN, pl.NZ] = packed_weight[:, :]
@@ -1945,7 +1960,7 @@ def _qb_proj_wave(
     row_tiles = (rows + M_TILE - 1) // M_TILE
     total_waves = row_tiles * waves_per_row
     workers = pl.max(1, pl.min(total_waves, pl.min(max_workers, pl.system.available_cluster_count())))
-    with pl.spmd(workers, name_hint="qb_proj", sync_start=False):
+    with pl.spmd(workers, name_hint="qb_proj", sync_start=False, deps=[ready]):
         worker = pl.tile.get_block_idx()
         first = worker * total_waves // workers
         last = (worker + 1) * total_waves // workers
