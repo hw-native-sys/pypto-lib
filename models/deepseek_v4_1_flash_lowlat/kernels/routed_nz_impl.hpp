@@ -202,40 +202,25 @@ __aicore__ inline void stage_shared_w2(Args args, int panel) {
     load_w2_inputs(args, panel, -1);
 }
 
-using W2Right = Tile<TileType::Right, F8, 320, 80, BLayout::RowMajor, 320, 80, SLayout::ColMajor, 512>;
 using W2Left = Tile<TileType::Left, F8, 16, 320, BLayout::ColMajor, 16, 320, SLayout::RowMajor, 512>;
 using W2LeftScale = Tile<TileType::ScaleLeft, E8, 16, 10, BLayout::RowMajor, 16, 10, SLayout::RowMajor, 32>;
 
-// A5 transposes FP8 NZ in 32x32 units. TEXTRACT rounds column 80 down to 64.
-// Load [0,96) forwards and [64,160) backwards at a packed 80-column pitch.
-// The next MTE1 write replaces the extra 16 columns. The two outer 512-byte
-// fragments land in the unused gap between the L0B banks.
-template <int Half>
-__tf__ PTO_INTERNAL void load_w2_right(typename W2Right::TileDType __out__ dst,
-                                      typename Mat<320, 160>::TileDType __in__ src) {
-    static_assert(Half == 0 || Half == 1);
-    static_assert(320 * 80 + 512 <= 32768 - 512);
-    auto w = (__cbuf__ int8_t*)__cce_get_tile_ptr(src);
-    auto b = (__cb__ int8_t*)__cce_get_tile_ptr(dst);
-#pragma unroll
-    for (int i = 0; i < 10; ++i) {
-        int k = Half == 0 ? i : 9 - i;
-        load_cbuf_to_cb(b + k * 32 * 80 - Half * 512, w, k * 2, Half * 2, 2, 3, 20, 6, true);
-    }
-}
-
+// Split on a 32-column FP8 NZ boundary so both L0B banks use native
+// transposed extracts. Preserve contiguous column order in the accumulator.
 template <int Half>
 __aicore__ inline void w2_half(W2Left& a, W2LeftScale& sa, Mat<320, 160>& w, ScaleB<320, 160>& sw, int acc_base) {
-    W2Right b;
-    Tile<TileType::ScaleRight, E8, 10, 80, BLayout::ColMajor, 10, 80, SLayout::ColMajor, 32> sb;
-    Acc<80> result;
+    constexpr int width = Half == 0 ? 96 : 64;
+    constexpr int col = Half == 0 ? 0 : 96;
+    static_assert(320 * width <= 32768 && 10 * width <= 2048);
+    Tile<TileType::Right, F8, 320, width, BLayout::RowMajor, 320, width, SLayout::ColMajor, 512> b;
+    Tile<TileType::ScaleRight, E8, 10, width, BLayout::ColMajor, 10, width, SLayout::ColMajor, 32> sb;
+    Acc<width> result;
     TASSIGN(b, Half * 32768);
     TASSIGN(sb, Half * 2048);
-    TASSIGN(result, acc_base + Half * 16 * 80 * sizeof(float));
+    TASSIGN(result, acc_base + col * 16 * sizeof(float));
     auto ev = static_cast<event_t>(Half);
-    load_w2_right<Half>(b.data(), w.data());
-    // MX_B_NN addresses 16-column blocks directly, including block five.
-    TEXTRACT(sb, sw, 0, Half * 80);
+    TExtractToB<decltype(b), Mat<320, 160>, true, false>(b.data(), w.data(), 0, col);
+    TEXTRACT(sb, sw, 0, col);
     set_flag(PIPE_MTE1, PIPE_M, ev);
     wait_flag(PIPE_MTE1, PIPE_M, ev);
     TMATMUL_MX(result, a, sa, b, sb);
