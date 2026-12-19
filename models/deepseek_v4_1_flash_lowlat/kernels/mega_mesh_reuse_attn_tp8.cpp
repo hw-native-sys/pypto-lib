@@ -64,13 +64,14 @@ using QBPipe = TPipe<0, Direction::DIR_C2V, 8192, 2, 2, true>;
 #if defined(__DAV_CUBE__)
 constexpr int QKV_X_BASE = 337920;
 constexpr int QB_X_BASE = 172032;
-constexpr int WQB_HC_BASE = HC_WEIGHT_BASE + 4 * HC_WEIGHT_BYTES;
-constexpr int QB_X_HC_BASE = WQB_HC_BASE + 172032;
+// Put HC scratch above Q-B. After HC retires, both KV halves can use
+// their final L1 addresses on all clusters while Q-B runs.
+constexpr int HC_SCRATCH = 192 * 1024;
+constexpr int HC_PRELOAD = HC_SCRATCH + HC_WEIGHT_BASE;
 static_assert(5120 * 64 + 160 * 64 == QKV_X_BASE && QKV_X_BASE + 16 * (5120 + 160) <= 512 * 1024);
 static_assert(1280 * 128 + 40 * 128 <= QB_X_BASE && QB_X_BASE + 16 * (1280 + 40) <= 512 * 1024);
-static_assert(2 * HC_BANK_BYTES <= WQB_HC_BASE);
-static_assert(WQB_HC_BASE + (1280 + 40) * 128 <= QB_X_HC_BASE);
-static_assert(QB_X_HC_BASE + 16 * (1280 + 40) <= 512 * 1024);
+static_assert(QB_X_BASE + 16 * (1280 + 40) <= HC_SCRATCH && HC_SCRATCH <= GATHER_KV_LO);
+static_assert(HC_PRELOAD + 4 * HC_WEIGHT_BYTES <= 512 * 1024);
 
 template <int K, int N, int Width, int WeightBase = 0>
 __aicore__ inline void preload(Args args, Arg weight, Arg scale, int panel) {
@@ -108,14 +109,14 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
     else if (worker < 28)
         preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
     else {
-        preload<1280, 128, 4096, WQB_HC_BASE>(args, WQB, SQB, worker);
+        preload<1280, 128, 4096>(args, WQB, SQB, worker);
         if (active > 0)
-            preload_hc<0, 4>(args, worker - 28);
+            preload_hc<0, 4, HC_PRELOAD>(args, worker - 28);
     }
     sync_mix();
 
     if (worker >= 28 && active > 0)
-        hc_slice<HC_WEIGHT_BASE>(args, worker - 28, active, acc, 0, 4, false);
+        hc_slice<HC_PRELOAD, HC_SCRATCH>(args, worker - 28, active, acc, 0, 4, false);
     sync_mix();
 
     if (worker < 28) {
@@ -124,14 +125,11 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         preload<1280, 128, 4096>(args, WQB, SQB, worker);
     } else if (active > 0) {
-        hc_slice(args, worker - 28, active, acc, 4, 10, true);
+        hc_slice<-1, HC_SCRATCH>(args, worker - 28, active, acc, 4, 10, true);
     }
     sync_mix();
 
-    if (worker < 28)
-        project_panel<1280, 256, 128, QB_X_BASE, QBPipe>(args, QB_X, QB_SX);
-    else
-        project_panel<1280, 256, 128, QB_X_HC_BASE, QBPipe, WQB_HC_BASE>(args, QB_X, QB_SX);
+    project_panel<1280, 256, 128, QB_X_BASE, QBPipe>(args, QB_X, QB_SX);
     sync_mix();
     set_ctrl(saved);
 }
@@ -231,6 +229,12 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
     auto mix = data<float>(args, MOE_MIX);
     mesh_normalize(args, worker * 2 + lane, active, mix, mix + 64, mix + 128);
 
+    // QKV uses low UB addresses. Keep the immutable compressed rows and their
+    // IDs above that scratch through both barriers. Window rows are still live.
+    static_assert(gather::RAW_UB >= 34304);
+    if (worker < active * PART_COUNT && worker % PART_COUNT != 0)
+        gather::gather_compressed(args, worker, lane);
+
     if (lane == 0 && worker < 28)
         store_qkv(args, worker, active);
     pipe_barrier(PIPE_ALL);
@@ -239,12 +243,17 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
 
     if (lane == 0 && worker < 10)
         query_norm_quant(args, worker, active);
-    sync_mix();
-
-    if (lane == 0)
-        query_rope(args, worker);
     else if (lane == 1 && worker < active)
         publish_window_row(args, worker, active);
+    sync_mix();
+
+    if (worker < active * PART_COUNT) {
+        set_ctrl(sbitset1(get_ctrl(), 60));
+        gather::prepare_kv(args, worker, lane);
+        set_ctrl(sbitset0(get_ctrl(), 60));
+    }
+    if (lane == 0)
+        query_rope(args, worker);
     sync_mix();
 }
 
@@ -288,7 +297,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_mask_norm();
     set_vector_mask(-1, -1);
     // INV_RMS and MIXES are published before Gather, which writes only PARTS.
-    vector_project<GatherSinkhorn>(args, worker, 32);
+    vector_project<GatherSinkhorn, true>(args, worker, 32);
     if (active * PART_COUNT > SINKHORN_START && get_sub_block_id(args) == 1 && worker < 3)
         sinkhorn_job(args, worker);
 #endif

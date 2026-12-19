@@ -455,14 +455,21 @@ __aicore__ inline void gather_half(__gm__ uint8_t* cache, __gm__ int32_t* indice
     GatherIds ids;
     TASSIGN(ids, GATHER_ID_UB + half * GATHER_ID_STRIDE);
     GM<int32_t, 1, VEC_KEYS> ids_gm(indices);
-    const auto event = static_cast<event_t>(EV_RAW0 + half);
-    wait_flag(PIPE_V, PIPE_MTE2, event);
     TLOAD(ids, ids_gm);
     if (compressed)
         gather_rows<true>(cache, indices, raw_base);
     else
         gather_rows<false>(cache, indices, raw_base);
-    set_flag(PIPE_MTE2, PIPE_V, event);
+}
+
+__aicore__ inline void gather_compressed(Args args, int worker, int lane) {
+    int token = worker / PART_COUNT;
+    int part = worker % PART_COUNT;
+    auto indices = data<int32_t>(args, COMPRESSED_INDICES) + token * row_stride(args, COMPRESSED_INDICES)
+                   + (part - 1) * TILE_KEYS + lane * VEC_KEYS;
+    auto cache = data<uint8_t>(args, COMPRESSED);
+    gather_half(cache, indices, true, 0);
+    gather_half(cache, indices + KEY_HALF, true, 1);
 }
 
 __aicore__ inline void dequant_half(bool compressed, int lane, int half) {
@@ -565,6 +572,28 @@ __aicore__ inline void update_pv(__gm__ float* base, int lane) {
     }
 }
 
+// The caller has retired Q-A, KV and HC. Q-B uses only the low L1 and UB banks.
+// Drain both staging slots before the next phase reuses their event IDs.
+__aicore__ inline void prepare_kv(Args args, int worker, int lane) {
+    const bool compressed = worker % PART_COUNT != 0;
+    auto indices = data<int32_t>(args, WINDOW_INDICES)
+                   + (worker / PART_COUNT) * row_stride(args, WINDOW_INDICES) + lane * VEC_KEYS;
+    set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ0));
+    set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ1));
+    for (int half = 0; half < 2; ++half) {
+        if (!compressed)
+            gather_half(data<uint8_t>(args, WINDOW), indices + half * KEY_HALF, false, half);
+        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW0 + half));
+    }
+    dequant_half(compressed, lane, 0);
+    dequant_half(compressed, lane, 1);
+    wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ0));
+    wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ1));
+    wait_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW0));
+    wait_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW1));
+}
+
+template <bool KvReady>
 __aicore__ inline void attend_vector(Args args, int worker, int lane) {
     const int token = worker / PART_COUNT;
     const int part = worker % PART_COUNT;
@@ -575,8 +604,6 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane) {
     if (compressed)
         indices += (part - 1) * TILE_KEYS;
     set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_SOFTMAX_ID));
-    set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW0));
-    set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW1));
     set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW2));
     set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ0));
     set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ1));
@@ -585,11 +612,19 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane) {
     set_intra_block(PIPE_V, FLAG_PV_FREE);
     set_intra_block(PIPE_V, FLAG_PV_FREE + 1);
 
-    gather_half(cache, indices + lane * VEC_KEYS, compressed, 0);
-    gather_half(cache, indices + KEY_HALF + lane * VEC_KEYS, compressed, 1);
-    wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
-    dequant_half(compressed, lane, 0);
-    dequant_half(compressed, lane, 1);
+    if constexpr (KvReady) {
+        wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
+        set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW0));
+        set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW1));
+    } else {
+        gather_half(cache, indices + lane * VEC_KEYS, compressed, 0);
+        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW0));
+        gather_half(cache, indices + KEY_HALF + lane * VEC_KEYS, compressed, 1);
+        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW1));
+        wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
+        dequant_half(compressed, lane, 0);
+        dequant_half(compressed, lane, 1);
+    }
     set_intra_block(PIPE_MTE3, FLAG_KV_READY);
     softmax_publish(indices, lane);
     update_pv(data<float>(args, PARTS) + worker * PART_STRIDE, lane);
@@ -841,12 +876,12 @@ struct NoIdleGather {
     __aicore__ static inline void run(Args, int, int) {}
 };
 
-template <class OnIdleGather = NoIdleGather>
+template <class OnIdleGather = NoIdleGather, bool KvReady = false>
 __aicore__ inline void vector_project(Args args, int worker, int workers) {
     int lane = get_sub_block_id(args);
     int rows = args[TOKENS];
     if (worker < rows * PART_COUNT)
-        gather::attend_vector(args, worker, lane);
+        gather::attend_vector<KvReady>(args, worker, lane);
     else
         OnIdleGather::run(args, worker, lane);
     sync_mix();

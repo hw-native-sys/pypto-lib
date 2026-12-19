@@ -396,21 +396,21 @@ __aicore__ inline void preload_hc(Args args, int split) {
         load_hc_weight(args, split * 5120 + kb * 512, Base + (kb - Begin) * HC_WEIGHT_BYTES);
 }
 
-template <int Base>
+template <int Base, int Scratch>
 __aicore__ inline void load_hc_tile(Args args, int split, int active, int kb) {
     int k = split * 5120 + kb * 512;
     int bank = kb & 1;
     auto event = static_cast<event_t>(bank);
     NZMat<float, 16, 512> a(active);
-    TASSIGN(a, bank * HC_INPUT_BYTES);
+    TASSIGN(a, Scratch + bank * HC_INPUT_BYTES);
     wait_flag(PIPE_MTE1, PIPE_MTE2, event);
     load_rows<float, 512, 20480>(a, data<float>(args, RESIDUAL) + k, active);
     if constexpr (Base < 0)
-        load_hc_weight(args, k, HC_WEIGHT_BASE + bank * HC_WEIGHT_BYTES);
+        load_hc_weight(args, k, Scratch + HC_WEIGHT_BASE + bank * HC_WEIGHT_BYTES);
     set_flag(PIPE_MTE2, PIPE_MTE1, event);
 }
 
-template <int Base = -1>
+template <int Base = -1, int Scratch = 0>
 __aicore__ inline void hc_slice(Args args, int split, int active, HcAcc& acc, int begin, int end,
                                 bool store_after) {
     auto saved = get_ctrl();
@@ -419,16 +419,16 @@ __aicore__ inline void hc_slice(Args args, int split, int active, HcAcc& acc, in
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
-    load_hc_tile<Base>(args, split, active, begin);
+    load_hc_tile<Base, Scratch>(args, split, active, begin);
     for (int kb = begin; kb < end; ++kb) {
         if (kb + 1 < end)
-            load_hc_tile<Base>(args, split, active, kb + 1);
+            load_hc_tile<Base, Scratch>(args, split, active, kb + 1);
         int bank = kb & 1;
         auto event = static_cast<event_t>(bank);
         NZMat<float, 16, 512> a(active);
         Transposed<float, 512, 32> bt(24);
-        TASSIGN(a, bank * HC_INPUT_BYTES);
-        TASSIGN(bt, Base < 0 ? HC_WEIGHT_BASE + bank * HC_WEIGHT_BYTES : Base + (kb - begin) * HC_WEIGHT_BYTES);
+        TASSIGN(a, Scratch + bank * HC_INPUT_BYTES);
+        TASSIGN(bt, Base < 0 ? Scratch + HC_WEIGHT_BASE + bank * HC_WEIGHT_BYTES : Base + (kb - begin) * HC_WEIGHT_BYTES);
         wait_flag(PIPE_MTE2, PIPE_MTE1, event);
         dot_step<float, 512, 256>(a, bt, acc, active, 0, kb == 0, 0);
         dot_step<float, 512, 256>(a, bt, acc, active, 256, false, 1);
