@@ -16,7 +16,6 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from utils import make_prefill_plan, prefill_index_metadata, prefill_store_tail
 from config import (
     CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, INDEX_CACHE_GROUP,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN, B_DYN, TABLE_DYN, INDEX_BLOCKS_DYN,
@@ -44,18 +43,20 @@ from quant import (
     pack_bf16_nz, pack_fp8_nz, pack_mx_b_scale, pack_quantized_cache, unpack_quantized_cache,
     quantize_mxfp4_cache, dequantize_mxfp4_cache, packed_cache_compare,
 )
-from rope_tables import precompute_rope_tables
+from rope_tables import precompute_rope_tables, rope_row_ids
 from flashmla import merge_prefill_indices, prefill_mla
-from rope_tables import rope_row_ids
-from utils import prefill_batch_layout, prefill_fixture_lengths, prefill_window_pages
-from utils import paged_slots, prefill_head_tail_rows
+from utils import (
+    PrefillAttentionInputs, PrefillIndexWorkspace, heap_align, make_prefill_plan, paged_slots,
+    prefill_attention_peak, prefill_batch_layout, prefill_dense_tile, prefill_dense_width, prefill_fixture_lengths,
+    prefill_head_tail_rows, prefill_index_metadata, prefill_index_query_buffers, prefill_indexed_bytes,
+    prefill_store_tail, prefill_window_pages,
+)
 
 
 # model config
 LOCAL_H = M.num_attention_heads
 LOCAL_O_GROUPS = M.o_groups
 LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
-PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
 
 D = M.hidden_size
 HEAD_DIM = M.head_dim
@@ -1451,6 +1452,80 @@ def build_c1a_specs(args, entry, *, mode="full"):
     return [by_name[name] for name in entry.param_names]
 
 
+def _dense_buffers(chunk, keys):
+    width = prefill_dense_width(keys)
+    logits = heap_align(chunk * width * 2)
+    blocks = heap_align(chunk * heap_align(width // M.candidate_block_size, 512) * 2)
+    return logits, blocks
+
+
+def _dense_index_bytes(chunk, keys):
+    projected, scales, payload, weights = prefill_index_query_buffers(chunk)
+    logits, blocks = _dense_buffers(chunk, keys)
+    query = scales + payload + weights
+    return max(projected + query, logits + max(query, blocks + heap_align(chunk * 4)))
+
+
+def c1a_full_workspace(local, current, count, active, keys, *, publish_bytes=0):
+    """CP and forward retain the compressed latent through index-key publication."""
+    compressor = 0
+    if count or publish_bytes:
+        latent = heap_align(current * HEAD_DIM * 2)
+        projection = latent
+        if CP_SIZE > 1:
+            projection += heap_align(local * HEAD_DIM * 2) + heap_align(local * CP_SIZE * HEAD_DIM * 2)
+        compressor = publish_bytes + latent + max(projection, heap_align(current * INDEX_DIM * 2))
+    indexed = prefill_indexed_bytes(active, keys, prefill_dense_tile(keys), _dense_index_bytes, compressor=compressor)
+    return prefill_attention_peak(local, local, count, indexed=indexed)
+
+
+def _full_span(inputs, active):
+    """Standalone CP1 overlaps the compressor, key publication and dense Index-Q chunks."""
+    plan = PrefillIndexWorkspace(inputs)
+    compress = plan.task(plan.mhc)
+    latent = plan.task(compress)
+    project_key = plan.task(latent)
+    publish_key = plan.task(project_key)
+    plan.kv_users.add(plan.task(latent, plan.window))
+    plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
+    plan.buffer(inputs.local * HEAD_DIM * 2, compress, latent)
+    plan.buffer(inputs.local * HEAD_DIM * 2, latent, project_key)
+    plan.buffer(inputs.local * INDEX_DIM * 2, project_key, publish_key)
+    plan.gather_keys(inputs.keys, publish_key)
+
+    tile = prefill_dense_tile(inputs.keys)
+    for start in range(0, active, tile):
+        chunk = min(tile, active - start)
+        plan.query(chunk)
+        score = plan.task(plan.gather, plan.pack, plan.weights)
+        block_max = plan.task(score)
+        pool = plan.task(block_max)
+        select = plan.task(pool)
+        projected, scales, payload, weights = prefill_index_query_buffers(chunk)
+        logits, blocks = _dense_buffers(chunk, inputs.keys)
+        plan.buffer(scales, plan.pack, score)
+        plan.buffer(projected, plan.index_q, plan.pack)
+        plan.buffer(payload, plan.pack, score)
+        plan.buffer(weights, plan.weights, score)
+        plan.buffer(logits, score, select)
+        plan.buffer(blocks, block_max, pool)
+        plan.buffer(chunk * 4, block_max, pool)
+        plan.output(chunk, score, select)
+    return plan.span()
+
+
+def prefill_c1a_full_ring_heap(specs, args):
+    inputs = PrefillAttentionInputs(specs, args, "main_slots")
+    peak = 0
+    for count, active in inputs.workloads:
+        if CP_SIZE == 1 and active:
+            peak = max(peak, _full_span(inputs, active))
+            continue
+        work = c1a_full_workspace(inputs.local, inputs.current, count, active, inputs.keys)
+        peak = max(peak, inputs.kv + inputs.merged + work)
+    return inputs.indexed_heap(peak)
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -1458,7 +1533,7 @@ if __name__ == "__main__":
     from golden import mapped_pool_ratio_allclose, ratio_allclose, run
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_index_ring_heap, prefill_index_validation_cases
+    from utils import check_prefill_heaps, parse_prefill_groups, prefill_index_validation_cases
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C1A full")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -1556,9 +1631,17 @@ if __name__ == "__main__":
             ),
         },
     )
+
+    def launch(case):
+        specs = build_c1a_specs(case, entry)
+        return specs, dict(run_kwargs["config"], ring_heap=prefill_c1a_full_ring_heap(specs, case))
+
+    check_prefill_heaps(args, launch, (
+        (8192, [64] * 8, 55040, (1,) * 4), (8192, [64] * 8, 57344, (1,) * 4), (8192, [64] * 8, 57472, (2, 1, 1, 1)),
+        (8192, [4096, 4096], 7168, (1,) * 4), (8192, [4096, 4096], 126976, (8, 1, 1, 1)),
+    ))
     for case in prefill_index_validation_cases(args, ratio=1):
-        specs = build_c1a_specs(case, entry, mode="full")
-        run_kwargs["config"]["ring_heap"] = prefill_index_ring_heap(specs, PREFILL_ATTN_RING_HEAP)
+        specs, run_kwargs["config"] = launch(case)
         result = run(specs=specs, **run_kwargs)
         if not result.passed:
             raise SystemExit(result.error or 1)

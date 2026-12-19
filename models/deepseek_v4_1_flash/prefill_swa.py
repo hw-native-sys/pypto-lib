@@ -37,7 +37,6 @@ from hc import (
 LOCAL_H = M.num_attention_heads
 LOCAL_O_GROUPS = M.o_groups
 LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
-PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
 
 D = M.hidden_size
 HEAD_DIM = M.head_dim
@@ -795,6 +794,17 @@ def golden_swa(tensors):
             tensors["attention_projection"][rank, :rows.numel()] = projection[rows.long()]
 
 
+def prefill_swa_ring_heap(specs, args):
+    from utils import PrefillAttentionInputs, prefill_attention_peak, prefill_ring_heap
+
+    inputs = PrefillAttentionInputs(specs, args)
+    peak = 0
+    for count, active in inputs.workloads:
+        work = prefill_attention_peak(inputs.local, inputs.local, count, full_rows=active)
+        peak = max(peak, inputs.kv + work)
+    return prefill_ring_heap(peak)
+
+
 if __name__ == "__main__":
     import argparse
     import torch
@@ -835,10 +845,11 @@ if __name__ == "__main__":
             parser.error("dp-tokens must contain one count per DP group, each in [0, tokens]")
     torch.set_num_threads(8)
     entry = l3_prefill_swa if CP_SIZE == 1 else l3_prefill_swa_cp
+    specs = build_swa_specs(args, entry)
     result = run(
         a5_default_runtime="host_build_graph",
         fn=entry,
-        specs=build_swa_specs(args, entry),
+        specs=specs,
         golden_fn=lambda tensors: golden_prefill_attention_hc(tensors, golden_swa),
         compile_only=args.compile_only,
         save_data=args.save_data,
@@ -849,7 +860,7 @@ if __name__ == "__main__":
             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
             enable_chip_swimlane=args.enable_chip_swimlane,
             enable_dep_gen=args.enable_dep_gen,
-            ring_heap=PREFILL_ATTN_RING_HEAP,
+            ring_heap=prefill_swa_ring_heap(specs, args),
         ),
         compare_fn={
             "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
