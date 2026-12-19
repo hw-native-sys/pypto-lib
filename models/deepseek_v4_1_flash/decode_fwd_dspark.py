@@ -661,10 +661,10 @@ def l3_decode_fwd_dspark(
     target_window_table: pl.Tensor[[EP_SIZE, DECODE_BATCH, WINDOW_TABLE_DYN], pl.INT32],
     target_c2a_table: pl.Tensor[[EP_SIZE, DECODE_BATCH, FWD_C2A_TABLE_DYN], pl.INT32],
     target_c1a_table: pl.Tensor[[EP_SIZE, DECODE_BATCH, FWD_C1A_TABLE_DYN], pl.INT32],
-    engram_token_map: pl.Tensor[[VOCAB], pl.INT32],
-    engram_multipliers: pl.Tensor[[2, ENGRAM_HISTORY + 1], pl.INT64],
-    engram_primes: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
-    engram_offsets: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
+    engram_token_map: pl.Tensor[[EP_SIZE, VOCAB], pl.INT32],
+    engram_multipliers: pl.Tensor[[EP_SIZE, 2, ENGRAM_HISTORY + 1], pl.INT64],
+    engram_primes: pl.Tensor[[EP_SIZE, 2, TARGET_FWD_N_HASH_COLS], pl.INT32],
+    engram_offsets: pl.Tensor[[EP_SIZE, 2, TARGET_FWD_N_HASH_COLS], pl.INT32],
     engram_scales: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], pl.UINT8],
     engram_wkv: pl.Tensor[[EP_SIZE, 2, TARGET_FWD_ENGRAM_K, TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
@@ -846,7 +846,7 @@ def l3_decode_fwd_dspark(
             wqkv[rank], wqkv_indexed[rank], draft_wqkv[rank],
             target_embedding_weight[rank],
             target_window_table[rank], target_c2a_table[rank], target_c1a_table[rank],
-            engram_token_map, engram_multipliers, engram_primes, engram_offsets,
+            engram_token_map[rank], engram_multipliers[rank], engram_primes[rank], engram_offsets[rank],
             engram_scales, engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -1041,7 +1041,8 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
     draft_ffn_base[..., :HC_MULT] = draft_pre_bias
     initial = {
         "slot_ids": -1,
-        **_build_fixture_engram_inputs(),
+        **{k: v.unsqueeze(0).expand(EP_SIZE, *v.shape).contiguous() if torch.is_tensor(v) else v
+           for k, v in _build_fixture_engram_inputs().items()},
         "target_window_table": window_table,
         "target_c2a_table": prefix_table,
         "target_c1a_table": prefix_table,
@@ -1123,6 +1124,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
         "gate_weight", "correction_bias", "shared_w1_scale", "shared_w2_scale", "shared_w3_scale",
     }
     resident_tensors = layer_weights | {f"draft_{name}" for name in layer_weights} | {
+        "engram_token_map", "engram_multipliers", "engram_primes", "engram_offsets",
         "target_embedding_weight", "draft_embedding_weight", "engram_wkv", "engram_wkv_scale", "engram_weight",
         "c2a_compressor_wkv", "c2a_compressor_wgate", "c1a_compressor_wkv", "compressor_norm_weight",
         "index_wk", "index_norm_weight", "index_weights_proj", "wqkv_indexed",
