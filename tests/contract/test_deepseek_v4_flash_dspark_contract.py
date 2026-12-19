@@ -6,12 +6,17 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Host contracts for DSpark cache slots and independent LM-head groups."""
+"""DSpark serving contracts for cache slots, parallel groups and expert placement."""
 
 import ast
+import inspect
+import json
 import sys
+from importlib import import_module
+from math import prod
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -297,15 +302,30 @@ def test_prefill_logits_oracle_uses_head_group_not_attention_group() -> None:
     )[0]
 
 
-def test_prefill_head_waits_for_final_moe_retirement() -> None:
+class _PrefillBackend(ast.NodeTransformer):
+    """Select the same compile-time window and retirement branches as the forward."""
+
+    def __init__(self, moonep):
+        self.moonep = moonep
+
+    def visit_If(self, node):
+        self.generic_visit(node)
+        if isinstance(node.test, ast.Name) and node.test.id == "MOONEP_ENABLED":
+            return node.body if self.moonep else node.orelse
+        return node
+
+
+@pytest.mark.parametrize("moonep,clear", [(False, "clear_prefill_moe_signals"), (True, "clear_moonep_signals")])
+def test_prefill_head_waits_for_final_moe_retirement(moonep, clear) -> None:
     tree = ast.parse((MODEL_DIR / "prefill_fwd.py").read_text())
     function = next(node for node in tree.body
                     if isinstance(node, ast.FunctionDef) and node.name == "prefill_fwd")
+    _PrefillBackend(moonep).visit(function)
     calls = {node.targets[0].id: node.value for node in function.body
              if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
              and isinstance(node.value, ast.Call)}
     retired = next(name for name, call in calls.items()
-                   if isinstance(call.func, ast.Name) and call.func.id == "clear_prefill_moe_signals")
+                   if isinstance(call.func, ast.Name) and call.func.id == clear)
     head = next(node.value for node in function.body
                 if isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
                 and isinstance(node.value.func, ast.Name) and node.value.func.id == "lm_head")
@@ -378,18 +398,23 @@ def test_prefill_csa_state_handoff_matches_decode_ring_across_wraps() -> None:
         assert all(torch.unique(rank_rows).numel() == storage_len for rank_rows in decode_rows)
 
 
-# The DSL cannot factor a HOST orchestrator body into a shared helper:
-# ``pld.alloc_window_buffer`` is rejected outside a HOST orchestration context
-# and a cross-function window helper loses its tensor metadata. The legacy and
-# EPLB entries therefore repeat one source twice, and this test freezes the
-# invariant that they stay one program: the EPLB entry is the legacy entry plus
-# exactly the four EPLB tensors, wired into the same rank submission.
 EPLB_HOST_PAIRS = (
     ("decode_fwd.py", "l3_decode_fwd", "l3_decode_fwd_eplb"),
     ("prefill_fwd.py", "l3_prefill_fwd", "l3_prefill_fwd_eplb"),
     ("decode_fwd_dspark.py", "l3_decode_fwd_dspark", "l3_decode_fwd_dspark_eplb"),
 )
 EPLB_PARAMETERS = ("eplb_mapping", "eplb_replicas", "eplb_load", "eplb_control")
+
+
+class _NativePrefillWindows(ast.NodeTransformer):
+    names = {
+        "ep0": "recv_meta", "ep1": "recv_x", "ep2": "recv_aux", "ep3": "arrived",
+        "ep4": "data_arrived", "ep5": "routed_y_buf", "ep6": "combine_arrived", "ep7": "stage_done",
+    }
+
+    def visit_Name(self, node):
+        node.id = self.names.get(node.id, node.id)
+        return node
 
 
 class _RenameEplbPlaceholder(ast.NodeTransformer):
@@ -425,5 +450,222 @@ def test_eplb_host_entry_is_the_legacy_entry_plus_the_eplb_abi(filename, legacy,
     extra = [name for name in eplb_names if name not in legacy_names]
     assert set(extra) == set(EPLB_PARAMETERS)
     assert [name for name in eplb_names if name not in extra] == legacy_names
+    shared = [arg for arg in eplb_host.args.args if arg.arg not in extra]
+    assert [ast.unparse(arg) for arg in shared] == [ast.unparse(arg) for arg in legacy_host.args.args]
+    if legacy == "l3_prefill_fwd":
+        assert len(legacy_names) == 104 and len(eplb_names) == 108
+        _PrefillBackend(moonep=False).visit(legacy_host)
+        _NativePrefillWindows().visit(legacy_host)
     assert _normalized_host_body(legacy_host, eplb_entry=False) == _normalized_host_body(
         eplb_host, eplb_entry=True)
+
+
+@pytest.fixture
+def prefill_entry(monkeypatch):
+    """Isolate the shape options that DSpark freezes during import."""
+    import pypto
+
+    monkeypatch.syspath_prepend(str(MODEL_DIR))
+    names = {path.stem for path in MODEL_DIR.glob("*.py")}
+    for name in names:
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    if getattr(pypto, "__pypto_stub__", False):
+        # The harness stub omits distributed annotations and the InCore and external kernel decorators.
+        def jit(fn=None, **kwargs):
+            if fn is None:
+                return jit
+            fn.param_names = list(inspect.signature(fn).parameters)
+            return fn
+
+        jit.inline = jit.incore = jit.host = jit.extern = jit
+        language = MagicMock(jit=jit)
+        monkeypatch.setattr(pypto, "language", language)
+        monkeypatch.setitem(sys.modules, "pypto.language", language)
+        monkeypatch.setitem(sys.modules, "pypto.language.distributed", language.distributed)
+
+    def load(*flags, ep=2, module="prefill_fwd"):
+        # Each call simulates a fresh serving process with a single frozen configuration.
+        for name in names:
+            sys.modules.pop(name, None)
+        devices = ",".join(map(str, range(ep)))
+        argv = [f"{module}.py", "--tp", "2", "--ep", str(ep), "-d", devices, *flags]
+        monkeypatch.setattr(sys, "argv", argv)
+        return import_module(module)
+
+    try:
+        yield load
+    finally:
+        for name in names:
+            sys.modules.pop(name, None)
+
+
+def _host_windows(entry, host_name="l3_prefill_fwd", *, moonep=False):
+    """Read the ordered per-rank payloads without allocating any device buffers."""
+    tree = ast.parse(Path(entry.__file__).read_text())
+    host = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == host_name)
+    windows = []
+    _PrefillBackend(moonep).visit(host)
+    for node in host.body:
+        if not isinstance(node, ast.Assign):
+            continue
+        if not isinstance(node.value, ast.Call) or ast.unparse(node.value.func) != "pld.alloc_window_buffer":
+            continue
+        shape = eval(compile(ast.Expression(node.value.args[0]), "window_shape", "eval"), vars(entry))
+        # The fused drafter also allocates raw byte buffers.
+        dtype = next((kw.value.attr for kw in node.value.keywords if kw.arg == "dtype"), "opaque")
+        windows.append((node.targets[0].id, shape, dtype))
+    return windows
+
+
+def test_moonep_host_matches_native_abi(prefill_entry):
+    native = prefill_entry()
+    entry = prefill_entry("--enable-moonep")
+    from prefill_moonep import moonep_windows
+
+    assert list(entry.l3_prefill_fwd.param_names) == list(native.l3_prefill_fwd.param_names)
+    assert native.MOONEP_CONFIG is None
+    expected = [(f"{name}_buf", shape, dtype) for name, shape, dtype in moonep_windows(entry.MOONEP_CONFIG)]
+    shared = _host_windows(native)[8:]
+    assert len(expected) == 8 and len(shared) == 10
+    assert _host_windows(entry, moonep=True) == expected + shared
+    assert _host_windows(native, "l3_prefill_fwd_eplb") == _host_windows(native)
+
+
+@pytest.mark.parametrize("ep,comm,cache", [
+    (2, 164_044_800, 1_083_544_960),
+    (8, 619_431_936, 1_083_561_472),
+    (16, 1_220_681_728, 1_083_583_488),
+])
+def test_moonep_window_payloads(prefill_entry, ep, comm, cache):
+    entry = prefill_entry("--enable-moonep", ep=ep)
+    from prefill_moonep import moonep_window_byte_breakdown, moonep_window_bytes
+
+    assert moonep_window_byte_breakdown(entry.MOONEP_CONFIG) == (comm, cache)
+    assert moonep_window_bytes(entry.MOONEP_CONFIG) == comm + cache
+
+
+@pytest.mark.parametrize("ep,flag,message", [
+    (2, "--enable-eplb", "MoonEP is incompatible"),
+    (2, "--num-redundant-experts=2", "MoonEP is incompatible"),
+    (16, "--experts-per-rank=32", "MoonEP gate width"),
+])
+def test_incompatible_layout_only_blocks_moonep(prefill_entry, ep, flag, message):
+    entry = prefill_entry(flag, "--compile-only", ep=ep)
+    assert entry.MOONEP_CONFIG is None
+    with pytest.raises(ValueError, match=message):
+        prefill_entry("--enable-moonep", flag, ep=ep)
+
+
+def test_moonep_rejects_direct_eplb_entry(prefill_entry):
+    entry = prefill_entry("--enable-moonep").l3_prefill_fwd_eplb
+    assert len(entry.param_names) == 108
+    for invoke in (entry, entry.compile):
+        with pytest.raises(ValueError, match="MoonEP is incompatible"):
+            invoke()
+
+
+def test_moonep_rejects_explicit_eplb_specs(prefill_entry):
+    entry = prefill_entry("--enable-moonep")
+    with pytest.raises(ValueError, match="MoonEP is incompatible"):
+        entry.build_tensor_specs(eplb=True)
+
+
+@pytest.mark.parametrize("import_flags,cli_flags", [
+    ([], ["--enable-moonep"]),
+    (["--enable-moonep"], []),
+    (["--enable-moon"], ["--enable-moon"]),
+])
+def test_prefill_checks_frozen_moonep(prefill_entry, monkeypatch, capsys, import_flags, cli_flags):
+    entry = prefill_entry(*import_flags)
+    monkeypatch.setattr(sys, "argv", [sys.argv[0], "--compile-only", *cli_flags])
+    with pytest.raises(SystemExit) as error:
+        entry.main()
+    assert error.value.code == 2
+    assert "--enable-moonep must match the import-time MoE backend" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("moonep", [False, True])
+def test_prefill_runtime_windows(prefill_entry, tmp_path, capsys, moonep):
+    other = prefill_entry() if moonep else prefill_entry("--enable-moonep")
+    other_windows = _host_windows(other, moonep=not moonep)
+    flags = ["--enable-moonep"] if moonep else []
+    entry = prefill_entry(*flags, "--runtime-dir", str(tmp_path))
+    with pytest.warns(UserWarning, match="Cannot verify"):
+        entry._check_runtime_windows(tmp_path, moonep=moonep)
+    host = tmp_path / "orchestration" / "host_orch.py"
+    host.parent.mkdir()
+    sizes = {"INT8": 1, "BF16": 2, "INT32": 4, "FP32": 4}
+    windows = _host_windows(entry, moonep=moonep)
+
+    def write_host(layout, wrong_size=None, wrong_direction=None, *, bind_windows=True):
+        specs = []
+        bindings = []
+        outputs = {"moonep_x_buf", "moonep_slot_w13_buf", "moonep_slot_w2_buf", "moonep_resident_table_buf"}
+        outputs.update({"recv_meta_buf", "recv_x_buf", "recv_aux_buf"})
+        for name, shape, dtype in layout:
+            count = prod(shape) * sizes[dtype] + int(name == wrong_size)
+            specs.append(f'CommBufferSpec(name="{name}__ssa_v0", dtype="opaque", count={count}, '
+                         f'nbytes=(({count} + 63) // 64) * 64),')
+            if not bind_windows:
+                continue
+            direction = "OUTPUT_EXISTING" if name in outputs else "INOUT"
+            if name == wrong_direction:
+                direction = "INPUT"
+            bindings.append(f'args.add_tensor(comm.buffers["{name}__ssa_v0"].tensor(), TensorArgType.{direction})')
+        host.write_text("\n".join(["buffers = [", *specs, "]", *bindings]))
+
+    assert len(windows) == 18
+    write_host(windows)
+    metadata = tmp_path / "distributed_meta.json"
+
+    def write_params(host):
+        params = [{"name": name + "__ssa_v0"} for name in host.param_names]
+        metadata.write_text(json.dumps({"params": params}))
+
+    write_params(entry.l3_prefill_fwd_eplb)
+    with pytest.raises(SystemExit):
+        entry.main()
+    assert "Host arguments do not match" in capsys.readouterr().err
+    write_params(entry.l3_prefill_fwd)
+    entry._check_runtime_windows(tmp_path, moonep=moonep)
+    write_host(windows, bind_windows=False)
+    with pytest.raises(SystemExit) as error:
+        entry.main()
+    assert error.value.code == 2
+    assert "missing window directions" in capsys.readouterr().err
+    wrong = "moonep_y_buf" if moonep else "recv_x_buf"
+    write_host(windows, wrong_direction=wrong)
+    with pytest.raises(SystemExit) as error:
+        entry.main()
+    assert error.value.code == 2
+    expected = "INOUT" if moonep else "OUTPUT_EXISTING"
+    assert f"{wrong} expected TensorArgType.{expected}, got TensorArgType.INPUT" in capsys.readouterr().err
+    for layout, wrong_size, message in [
+        (windows[:8], None, "do not match"),
+        (other_windows, None, "do not match"),
+        ([windows[1], windows[0], *windows[2:]], None, "out of order"),
+        (windows[:-1], None, "do not match"),
+        *((windows, name, name) for name, _, _ in windows),
+    ]:
+        write_host(layout, wrong_size)
+        with pytest.raises(SystemExit) as error:
+            entry.main()
+        assert error.value.code == 2
+        assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("module", ["prefill_layer", "decode_fwd", "decode_fwd_dspark"])
+def test_moonep_preserves_other_host_windows(prefill_entry, module):
+    host = f"l3_{module}"
+    native = _host_windows(prefill_entry(module=module), host)
+    peer = prefill_entry("--enable-moonep", module=module)
+    forward = import_module("prefill_fwd")
+    assert forward.MOONEP_CONFIG is not None
+    assert _host_windows(peer, host, moonep=True) == native
+
+
+def test_moonep_conflict_is_local_to_prefill(prefill_entry):
+    decode = prefill_entry("--enable-eplb", "--enable-moonep", module="decode_fwd")
+    assert "eplb_load" in decode.l3_decode_fwd_eplb.param_names
+    with pytest.raises(ValueError, match="MoonEP is incompatible"):
+        import_module("prefill_fwd")
