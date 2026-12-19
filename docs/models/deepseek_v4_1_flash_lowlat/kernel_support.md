@@ -30,13 +30,13 @@ The [seven-proposal entry](index.md#resident-tp8-decode-with-seven-dspark-propos
 
 The CPU evaluates PyPTO's tensor views and records the dependencies between tasks. Each decode step uses 11 mixed layer launches, each with 32 Cube blocks and 64 Vector lanes. A launch covers up to six layers. The final four target layers run together and save the three intermediate DSpark inputs before reusing the residual buffers.
 
-Simpler places the device kernels after the host orchestration library in the decode package. The linker pads the end of the library to put the last Vector child at byte 16 modulo 128 relative to the start of the library. The amount of padding depends on the other kernels in the package. Check the packed offsets after changes to either head. Moving identical code changed the measured attention time on A5.
+Simpler places the device kernels after the host orchestration library in the decode package. The linker pads the library so that the indexed layer's Vector entry starts at byte 16 modulo 128 relative to the start of the library. The window and draft entries follow it. Check the packed offsets after changes to either head. Moving identical code changed the measured attention time on A5.
 
-Every launch starts with an existing WO_B output or a new set of attention indices. Within a launch, the preceding W2 epilogue normalizes the next input while the Cubes stage its weights. Each Vector lane publishes its stores and waits for the entire cohort on MTE3. The same pipe releases the Q_A and KV Cubes. Only an index projection also needs a BF16 copy of these normalized rows.
+The first two target layers and the draft chain start by quantizing their inputs. The other eight launches start with a new set of attention indices. All three entry points compile from `layer_chain.cpp`. Within a launch, the preceding W2 epilogue normalizes the next input while the Cubes stage its weights. Only an index projection also needs a BF16 copy of these normalized rows.
 
 For Q_A and KV, MTE1 fills both L0B banks from the staged weights before MTE2 waits for the activation. Each bank holds a 512-by-64 FP8 panel and has its own MX scale address. The first two matrix multiplies use these panels directly. Later panels keep the same two-bank rotation and wait for their preceding multiply.
 
-The last launch starts at the TP exchange after attention in the first draft layer. It finishes that layer and runs both subsequent draft layers. At each transition the Vector lanes keep the collapsed W2 result in UB while the Cubes load the next projection weights. The two draft attention calls publish seven KV rows each and retain the three ordered 64-key reductions and the original query masks.
+The last launch runs all three draft layers. At each transition the Vector lanes keep the collapsed W2 result in UB while the Cubes load the next projection weights. Each draft attention call publishes seven KV rows and retains its three ordered 64-key reductions and original query masks.
 
 The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the next index query. The Vector lanes keep the collapsed W2 result in UB while the Cubes prefetch weights into L1. They compute the next normalization, Q and KV projections, HC mix and index projection before the launch ends. Layer 14 prepares its query after Engram. Score computation and top-k selection retain their own tasks.
 
@@ -56,7 +56,7 @@ At all eight index refreshes, the following launch starts by gathering the selec
 
 For a 64-key half of the sliding window, each Vector lane converts all 256 E4M3 codes through FP32 to BF16 once. Two registers hold the low and high bytes of those BF16 values. The lane looks up both bytes for each of the 32,768 entries and interleaves them before multiplying by the original per-group scales. The validity mask and order of the five online attention updates are unchanged.
 
-Every WO_B and W2 reduction in the layer chains uses the same four-row, 160-column tiles. For the first two target layers and the first draft layer, the previous launch has already stored the WO_B result in BF16. Each Vector lane reads its four rows at a stride of 5,120 elements. In all other layers FIX sends the FP32 result straight to the two Vector lanes next to the Cube. The lanes round once to BF16. W2 uses the same rounding after the last expert addition.
+Every WO_B and W2 reduction in the layer chains uses the same four-row, 160-column tiles. FIX sends the FP32 WO_B result straight to the two Vector lanes next to the Cube. The lanes round once to BF16. W2 uses the same rounding after the last expert addition.
 
 Each lane attaches the exchange epoch in registers and sends its tile to one reduction owner. Eight lanes on that rank read the same group of eight contributions. Each accumulates in rank order in FP32, rounds to BF16 and sends the tile to a different rank. The standalone PyPTO exchange retains its complete-row transport.
 
@@ -84,7 +84,7 @@ The first lookup in each replay is the first place the eight ranks must meet aft
 
 The Cube entry in `engram.cpp` projects the same 16 rows in 25 independent tiles of 128 output columns. Each Cube holds the input and group scales in L1. It rotates three 1,024-row weight panels through L1 and accumulates each panel in four consecutive K256 products. FIX rounds the result to BF16. The Calendar cost for this projection comes from the time a Cube spends on one tile.
 
-Each projection publishes to its own range of the Engram window. The gather waits for the projection and the peer notifications. It can overlap the preceding layer's residual update. The gate consumes both the gathered data and that residual, so it still waits for both producers.
+The first target layer starts after its Engram projection. During the query and KV work, 28 free Vector lanes send that projection in 4 stripes per peer. They preload their stripes while the Cubes produce Q_A and KV. After all local sends finish, seven lanes notify one peer each. During sliding-window attention, 16 lanes gather the 16 rows in rank order. A timeout sets the local flag checked by the final replica vote. The second projection keeps separate publish and gather tasks. Each gate waits for both its gathered data and its incoming residual.
 
 At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They check for missing Engram or vocabulary shards before resetting five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
 

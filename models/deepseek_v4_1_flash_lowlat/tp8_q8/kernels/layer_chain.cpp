@@ -6,9 +6,9 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-// One 32-cluster launch covers up to six consecutive layers. An indexing
-// layer enters at the first exchange, then the following reuse layers run
-// without returning the Cube or its two Vector lanes to the scheduler.
+// A 32-cluster launch runs one or more layers without returning to
+// the scheduler. The first two sliding windows and the draft chain
+// start with quantization. The indexed entries start with selected KV.
 #define STATIC_LAYER_FRAME
 #define BOUND_LAYER_VIEWS
 #define STACK_MESH_TRACE
@@ -18,9 +18,19 @@
 #define STACK_LOCAL_FOLD
 #define STACK_SHORT_RMS
 
-// Two resident key banks share L1 with the query and output projections.
+// The first two layers have a single sliding window. All other
+// entries share the same query and attention code with two banks.
+#ifndef SWA_ENTRY
 #define AO_HEAD_FOLD
 #define STACK_CACHED_KEYS
+#define AO_DENOM_AHEAD
+#define AO_PV_LEAD
+#define AO_EAGER_A
+#define AO_DEFER_B
+#define AO_TRIG_AHEAD
+#define AO_STAGE_A
+#define STACK_DRAFT_CHAIN
+#endif
 #define AO_PV128
 #define WINDOW_PAGES
 #define STACK_WINDOW_AHEAD
@@ -45,14 +55,7 @@
 #define W13_CURSOR
 #define W2_CURSOR
 #define W2_SEED_PAIR
-#define STACK_DRAFT_CHAIN
-#define AO_DENOM_AHEAD
-#define AO_PV_LEAD
-#define AO_EAGER_A
 #define AO_QK_PAIR
-#define AO_DEFER_B
-#define AO_TRIG_AHEAD
-#define AO_STAGE_A
 #define W2_STAGE_SHARED
 #define STACK_OPEN_SHARED
 #define W13_EARLY_SCALES
@@ -64,11 +67,17 @@
 #define kernel_entry inline stack_expert
 #include "routed_expert.hpp"
 #undef kernel_entry
+#ifdef SWA_ENTRY
+#define kernel_entry inline stack_window
+#include "swa_out.cpp"
+#undef kernel_entry
+#else
 #define kernel_entry inline stack_attention
 #include "attn_out.hpp"
 #undef kernel_entry
 #include "spark_out.hpp"
 #include "indexed_out.hpp"
+#endif
 #define kernel_entry inline stack_hc
 #include "mix_whole.hpp"
 #undef kernel_entry
@@ -115,8 +124,8 @@ __aicore__ inline void panel(bytes x, bytes sx, bytes w, bytes sw, int tile, boo
     recv2<PIPE_MTE2>(Token);
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
     copy_gm_to_cbuf_multi_nd2nz((block)X, x, 0, K, 0, 8, K, 0, false);
-    // The single-layer entries 37..39 start at up_hc with a column
-    // layout. All same-launch continuations use the row layout.
+    // A chain's up_input entry uses M16-packed scales. An internal
+    // continuation has the row scales from the previous W2 fold.
     if constexpr (K == 5120) {
         if (ready || TileFromGate)
             read_row_scales(Sx, sx);
@@ -128,11 +137,13 @@ __aicore__ inline void panel(bytes x, bytes sx, bytes w, bytes sw, int tile, boo
     // A later launch of this DMA avoids putting the entire compressed
     // packet on the critical path of the Q_B activation read. It must
     // still retire before Q_B publishes the rotated queries.
+#ifdef STACK_CACHED_KEYS
     if constexpr (K == 1280) {
         static_assert(N == 128 && Weight + K * N <= online::BankStride);
         if (attention)
             to_l1(online::BankStride, (bytes)(arg<uint16_t>(attention, 2) + tile * 65536), online::Bank);
     }
+#endif
     for (int i = 0; i < K / Step; ++i) {
         int p = i & 1;
         int a = p * Step * 16, b = p * Step * N;
@@ -269,6 +280,13 @@ __aicore__ inline void finish_q(args_t a, int group, int lane, args_t attention)
 #endif
 } // namespace fast::stacked
 
+#if defined(SWA_ENTRY) || defined(DRAFT_ENTRY)
+#define mx stack_input
+#define kernel_entry inline stack_up_input
+#include "mx_rows.hpp"
+#undef kernel_entry
+#undef mx
+#endif
 #define mx stack_query
 #define kernel_entry inline stack_up_query
 #include "mx_query.hpp"
@@ -375,19 +393,18 @@ __aicore__ inline void warm_start(args_t frame, bool tail) {
     }
 }
 
-// Keep this option local to a binary. Outlining limits how many vector
-// call descriptors the scalar compiler can hoist across layer iterations.
-// Vector code distinguishes a local continuation (1) from a following
-// index projection (2), which also consumes the BF16 rows.
-#ifdef __DAV_VEC__
-#define LAYER_ARGS , bool tail, bool draft, int next, bool capture, bool fresh
-#define LAYER_VALUES                                                                                         \
-    , !i, draft, i + 1 < n ? 1 : (adjacent ? 2 : 0), first == 36 && i < 3, !i && first > 1 && first < 40
+// Outlining keeps the Vector call descriptors local to each layer.
+// The next layer either stays in this launch (1) or consumes a BF16
+// copy of its normalized rows in the next index projection (2).
+#if defined(SWA_ENTRY)
+constexpr bool draft = false, window_only = true;
+#elif defined(DRAFT_ENTRY)
+constexpr bool draft = true, window_only = false;
 #else
-#define LAYER_ARGS , bool tail, bool draft, bool next, bool capture, bool fresh
-#define LAYER_VALUES , !i, draft, i + 1 < n || adjacent, first == 36 && i < 3, !i && first > 1 && first < 40
+constexpr bool draft = false, window_only = false;
 #endif
-__attribute__((noinline)) __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS);
+__attribute__((noinline)) __aicore__ inline void layer(args_t frame, int group, int lane, bool first_layer,
+                                                       int next, bool save);
 // A layer with new sparse indices consumes exactly the same initial
 // Q/KV and HC projections. Keep its producer-resident W2 collapse in
 // UB and its preloaded weights in L1. The indexer still publishes all
@@ -443,8 +460,14 @@ __attribute__((noinline)) __aicore__ inline void index_front(args_t frame, int g
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     using namespace fast;
     auto frame = (args_t)args[6];
+#if defined(SWA_ENTRY)
+    constexpr int n = 1;
+    const int first = (int)args[8];
+#elif defined(DRAFT_ENTRY)
+    constexpr int n = 3, first = 40;
+#else
     int n = (int)args[7], first = (int)args[8];
-    bool draft = first >= 40;
+#endif
     stacked::warm_start(frame, true);
     int group = get_block_idx(args);
     int lane = 0;
@@ -455,7 +478,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     const bool adjacent = end == 2 || end == 8 || (end >= 20 && end <= 36);
 #pragma unroll 1
     for (int i = 0; i < n; ++i)
-        stacked::layer(frame + i * stacked::Pitch, group, lane LAYER_VALUES);
+        stacked::layer(frame + i * stacked::Pitch, group, lane, !i, i + 1 < n ? 1 : (adjacent ? 2 : 0),
+                       first == 36 && i < 3);
     if (adjacent)
         stacked::index_front(frame + n * stacked::Pitch, group, lane);
     pipe_barrier(PIPE_ALL);
@@ -496,10 +520,13 @@ __aicore__ inline void save_hidden(args_t views, int worker) {
     to_gm((bytes)dst, rms_bf, 1, width * 2, width * 2);
 }
 #endif
-__aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
-    // In this schedule a Q_A call in layer() always has a previous
-    // W2 in the same launch. The first layer instead consumes a WO_B
-    // or starts directly at the indexed attention projection.
+__aicore__ inline void layer(args_t frame, int group, int lane, bool first_layer, int next,
+                              bool save) {
+#if defined(SWA_ENTRY) || defined(DRAFT_ENTRY)
+    constexpr bool capture = false;
+#else
+    const bool capture = save;
+#endif
     auto ctrl = get_ctrl();
     auto time = (stamps)frame[23];
 #ifdef __DAV_CUBE__
@@ -514,8 +541,14 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         time += (32 + worker) * 16;
     mark(time, 0);
 #endif
-    if (!tail || fresh) {
-        if (fresh) {
+    // The full sliding window uses tile 18. Tile 25 has no
+    // attention or WO_A task here and can finish HC instead.
+    constexpr int hc_lane = window_only ? 50 : 36;
+    const bool external = (window_only || draft) && first_layer;
+    const bool indexed_first = !window_only && !draft && first_layer;
+    {
+#if !defined(SWA_ENTRY) && !defined(DRAFT_ENTRY)
+        if (indexed_first) {
             // Once both the original indices and the pre-normalized Q_A
             // are ready, gather into the same L1 layout used by the steady
             // layers. Keep the original persistent packet for their reads.
@@ -527,7 +560,9 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
             indexed::stage(op(frame, 5), group, lane);
 #endif
             set_ctrl(ctrl);
-        } else {
+        } else
+#endif
+        {
             warm_record<3>(frame);
             warm_record<5, 19>(frame);
 #ifdef __DAV_VEC__
@@ -541,13 +576,13 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
                 bool q = group < 20;
                 set_ctrl(mxctrl);
                 panel<5120, 64, 512, 6>(arg(qkv, 0), arg(qkv, 1), arg(qkv, q ? 2 : 4), arg(qkv, q ? 3 : 5),
-                                        q ? group : group - 20, true);
+                                        q ? group : group - 20, !external);
                 dense::post<64>();
             } else {
                 set_ctrl(hfctrl);
                 auto stage = op(frame, 6);
                 early_hc::project(arg<uint32_t>(stage, 0), arg<uint32_t>(stage, 1), arg<float>(stage, 2),
-                                  group - 28, true);
+                                  group - 28, !external);
                 pipe_barrier(PIPE_ALL);
                 send2<PIPE_S>(5);
             }
@@ -556,12 +591,36 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
             auto query = op(frame, 3);
             set_ctrl(mxctrl);
             panel<1280, 128, 256, 4>(arg(query, 0), arg(query, 1), arg(query, 2), arg(query, 3), group, false,
-                                     draft ? nullptr : op(frame, 5));
+                                     window_only || draft ? nullptr : op(frame, 5));
             dense::post<128>();
             pipe_barrier(PIPE_ALL);
             recv2<PIPE_S>(3);
             set_ctrl(ctrl);
 #else
+#if defined(SWA_ENTRY) || defined(DRAFT_ENTRY)
+            if (external) {
+                // HC can read the residual before input quantization.
+                if (group >= 28)
+                    set_intra_block(PIPE_S, 5);
+                auto source = op(frame, 0);
+                set_ctrl(sbitset1(ctrl, 60));
+                stack_input::compute<false>(source, worker);
+                if (worker < 16) {
+                    order<PIPE_MTE3, PIPE_MTE2>();
+                    stack_input::compute<false>(source, worker + 64);
+                }
+                pipe_barrier(PIPE_ALL);
+                set_ctrl(ctrl);
+                ffts_cross_core_sync(PIPE_MTE3, (1u << 8) | 1u);
+                wait_flag_dev(PIPE_MTE3, 1);
+                if (group < 28)
+                    set_intra_block(PIPE_MTE3, 6);
+            }
+#endif
+#ifdef SWA_ENTRY
+            if (worker >= 28 && worker < 56 && ngram::first(op(frame, 8)))
+                ngram::stage(op(frame, 7), worker);
+#endif
             mark(time, 1);
             // HC planes are consumed by the later residual. Only Q and KV
             // producers need to close the first normalization barrier.
@@ -585,18 +644,28 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
                 set_ctrl(ctrl);
             } else if (worker < (draft ? 27 : 28))
                 live_kv::run(op(frame, 4), worker - 20);
+#ifdef SWA_ENTRY
+            else if (ngram::first(op(frame, 8)))
+                ngram::send(op(frame, 7), worker);
+#endif
             mark(time, 3);
             // The first consumers are Q_B on Cube and the window on MTE2.
             // Retain the local drain to allow the scratch area to change use.
             pipe_barrier(PIPE_ALL);
             ffts_cross_core_sync(PIPE_MTE3, (3u << 8) | 1u);
             wait_flag_dev(PIPE_MTE2, 3);
+#ifdef SWA_ENTRY
+            // Tag 3 covers the local puts. Notify each of the seven
+            // peers only after the MTE2 wait for that barrier.
+            if (worker >= 28 && worker < 35 && ngram::first(op(frame, 8)))
+                ngram::notify(op(frame, 7), worker - 28);
+#endif
             mark(time, 4);
-            finish_q(op(frame, 3), group, lane, draft ? nullptr : op(frame, 5));
+            finish_q(op(frame, 3), group, lane, window_only || draft ? nullptr : op(frame, 5));
             pipe_barrier(PIPE_ALL);
             ffts_cross_core_sync(PIPE_MTE3, (4u << 8) | 1u);
             wait_flag_dev(PIPE_MTE3, 4);
-            if (worker != 36)
+            if (worker != hc_lane)
                 ffts_cross_core_sync(PIPE_MTE3, (13u << 8) | 1u);
             set_intra_block(PIPE_MTE3, 3);
 #endif
@@ -610,16 +679,18 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         warm_record<8, 23>(frame);
         warm_record<9, 9>(frame);
 #endif
-        if (draft)
-            chained_spark(op(frame, 5));
-        else
-            stack_attention(op(frame, 5));
+#ifdef SWA_ENTRY
+        stack_window(op(frame, 5));
+#elif defined(DRAFT_ENTRY)
+        chained_spark(op(frame, 5));
+#else
+        stack_attention(op(frame, 5));
+#endif
         mark(time, 6);
 #ifdef __DAV_VEC__
-        // Tile 18 participates in neither WO_A layout. Its two siblings
-        // finish about 6 us before the WO_B producers. Use one for HC.
-        if (!fresh) {
-            if (worker == 36) {
+        // An external indexer has already produced its own HC state.
+        if (!indexed_first) {
+            if (worker == hc_lane) {
                 live_hc::run(op(frame, 7));
                 ffts_cross_core_sync(PIPE_MTE3, (13u << 8) | 1u);
             }
@@ -702,11 +773,9 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
         wait_flag_dev(PIPE_S, 9);
     recv2<PIPE_S>(4);
 #else
-    // The first two SWA layers and draft zero enter after an external
-    // WO_B. All other chains receive their local partials from FIX.
-    const bool local = !tail || fresh;
-    mesh::share_tile(op(frame, 8), worker, down::Total, !local);
-    mesh::kernel(op(frame, 8), local, op(frame, 9));
+    // All output projections now publish their tile through FIX.
+    mesh::share_tile(op(frame, 8), worker, down::Total);
+    mesh::kernel(op(frame, 8), op(frame, 9));
     fold_release<5, 5>(!draft || worker < 56, group >= MixFirst);
     mark(time, 8);
     mesh::normalize_row(op(frame, 9), worker, draft ? 7 : 8, true);
@@ -786,7 +855,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane LAYER_ARGS) {
     // Every lane publishes its tile, including on the seven-row draft.
     // The final fold omits the padded eighth token.
     mesh::share_tile(op(frame, 18), worker, down::Total);
-    mesh::kernel(op(frame, 18), true, next ? op(frame + Pitch, 0) : nullptr);
+    mesh::kernel(op(frame, 18), next ? op(frame + Pitch, 0) : nullptr);
     if (capture)
         save_hidden(op(frame, 15), worker);
     fold_release<2, 3>(next && (!draft || worker < 56), true);

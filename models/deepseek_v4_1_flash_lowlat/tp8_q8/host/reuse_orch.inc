@@ -40,7 +40,15 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         checked(v>0 && v-1<loc && history[v-1].is_valid());
         deps[n++]=history[v-1];
     }
-    const int kept=retained[loc]-1;
+    // The first window entry sends the local Engram projection. Its
+    // original gather provides all four views and the shared context.
+    if(retained[loc]==-500) {
+        checked(!n && !args.has_error() && args.tensor_count()==3 && args.scalar_count()==4);
+        return remember(TaskOutputTensors());
+    }
+    const bool gather=retained[loc]==-501;
+    // The gather is the submission point of the first full layer.
+    const int kept=gather?Ops-1:retained[loc]-1;
     if(kept<-200) {
         const int layer=(-kept-1)%100;
         const bool output=kept<-300;
@@ -59,7 +67,7 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         // Reuse the ordinary attention signature in slot 5 and put
         // the selected-cache and query inputs in the vacant slot 3.
         const int layer=-kept-101;
-        checked(layer>1 && layer<40 && starts_at_exchange(layer) && !n);
+        checked(layer>1 && layer<40 && indexed_start(layer) && !n);
         checked(args.tensor_count()==24 && !args.scalar_count() && !args.has_error());
         constexpr int order[]={15,5,16,6,7,8,9,10,11,12,13,14,17,18,19,20,21,22,23};
         for(int op=3;op<=5;op+=2) {
@@ -120,19 +128,38 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
     checked(kept<Layers*Ops && local>=0 && local<int(sizeof(counts)/sizeof(counts[0])));
     uint64_t* row=frame_base+kept*Slots;
     const int nt=args.tensor_count(),ns=args.scalar_count();
-    checked(nt>0 && nt<=20 && nt+ns<=24 && !args.has_error());
-    for(int t=0;t<nt;++t) {
-        const auto& tensor=args.tensor(t).ref();
-        checked(tensor.buffer.addr && tensor.numel() && tensor.nbytes()<=tensor.buffer.size);
-        row[t]=tensor.buffer.addr;
-        row[t+24]=tensor.start_offset;
+    if(gather) {
+        checked(!args.has_error() && nt==4 && ns==5 && total==1 && !local && n>0);
+        uint64_t v[5]{};
+        args.pack_scalars(v);
+        checked(v[0]==frame_base[8*Slots+9] && !v[1] && !v[2] && v[3] && v[3]==v[4]);
+        auto* hc=frame_base+7*Slots;
+        checked(hc[44]==7 && !hc[45]);
+        for(int k=0;k<4;k++) {
+            const auto& item=args.tensor(k).ref();
+            constexpr uint64_t sizes[]={32,102400,1638400,819200};
+            checked(item.buffer.addr && item.nbytes()==sizes[k] && !item.start_offset &&
+                    item.nbytes()<=item.buffer.size);
+            hc[7+k]=item.buffer.addr;
+        }
+        hc[44]=11;
+        hc[45]=1;
+        hc[11]=v[3];
+    } else {
+        checked(nt>0 && nt<=20 && nt+ns<=24 && !args.has_error());
+        for(int t=0;t<nt;++t) {
+            const auto& tensor=args.tensor(t).ref();
+            checked(tensor.buffer.addr && tensor.numel() && tensor.nbytes()<=tensor.buffer.size);
+            row[t]=tensor.buffer.addr;
+            row[t+24]=tensor.start_offset;
+        }
+        args.pack_scalars(row+nt);
+        row[44]=nt;
+        row[45]=ns;
+        row[46]=mk.aic_kernel_id>=0?mk.aic_kernel_id:mk.aiv0_kernel_id;
+        row[47]=OpMagic+kept;
+        checked(idx>=8 || !indexed_start(layer) || index_prologue(layer,idx));
     }
-    args.pack_scalars(row+nt);
-    row[44]=nt;
-    row[45]=ns;
-    row[46]=mk.aic_kernel_id>=0?mk.aic_kernel_id:mk.aiv0_kernel_id;
-    row[47]=OpMagic+kept;
-    checked(idx>=8 || !starts_at_exchange(layer) || index_prologue(layer,idx));
     if(idx==17) {
         // Expose the six independent count handles needed by post-DFX
         // inspection. Unused handles reference this frame's own temporaries.
@@ -161,7 +188,10 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
     packet.launch_spec.set_require_sync_start(true);
     packet.set_allow_early_resolve(true);
     packet.set_dependencies(deps,n);
-    MixedKernels entry={@CUBE@,@VECTOR@,@VECTOR@};
+    const MixedKernels entry =
+        first < 2 ? MixedKernels{@WINDOW_CUBE@,@WINDOW_VECTOR@,@WINDOW_VECTOR@} :
+        first == 40 ? MixedKernels{@DRAFT_CUBE@,@DRAFT_VECTOR@,@DRAFT_VECTOR@} :
+                      MixedKernels{@CUBE@,@VECTOR@,@VECTOR@};
     return remember(rt_submit_task(entry,packet));
 };
 auto launch_aiv=[&](int id,CoreTaskArgs& a) {

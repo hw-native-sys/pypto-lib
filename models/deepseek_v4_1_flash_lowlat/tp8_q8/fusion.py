@@ -211,10 +211,13 @@ OPS = len(OPERATIONS)
 def _check_layer(layer, first, series):
     """Match the tensor layout and scalar fields consumed by layer_chain.cpp."""
     names = tuple(canonical(t["name"].split("+")[0]) for t in series)
-    # The first draft layer starts at its exchange. The other two
-    # publish seven KV rows and perform draft attention in the chain.
+    # The first two target layers and all three draft layers use
+    # window attention. Only draft layers write seven KV rows.
     ops, tensors, scalars = OPERATIONS, TENSOR_COUNTS, NSCALARS
-    if layer in (41, 42):
+    if layer < 2:
+        ops = ops[:5] + ("swa_out",) + ops[6:]
+        tensors = tensors[:5] + (15,) + tensors[6:]
+    if layer >= 40:
         ops = ops[:4] + ("spark_window", "spark_out") + ops[6:]
         tensors = tensors[:5] + (16,) + tensors[6:]
         scalars = scalars[:4] + (0,) + scalars[5:]
@@ -323,7 +326,7 @@ def contract(graph):
         for layer in range(a, b + 1):
             start = all_ends[layer - 1] + 1 if layer else 0
             whole = [t for t in step[start : all_ends[layer] + 1] if t["name"] != "-"]
-            first = 8 if layer in TAILS else 0
+            first = 1 if layer in (0, 1, 40) else 8 if layer in TAILS else 0
             series = whole[-(OPS - first) :]
             if layer in (37, 38, 39):
                 if len(whole) != OPS + 1 or canonical(whole[0]["name"]) != "capture_dspark_target_hidden":
@@ -348,6 +351,25 @@ def contract(graph):
                 keep[call] = -100 - layer
                 selected.append(call)
             _check_layer(layer, first, series)
+            if layer in (0, 1, 40):
+                # Slot zero supplies the quantized input to latent_kv.
+                # Its producer is followed by an independent plane_rms.
+                quant, power = whole[-(OPS + 1) : -(OPS - 1)]
+                if (
+                    canonical(quant["name"]) != "up_input"
+                    or quant["scalars"] != [5120, 7 if layer == 40 else 8]
+                    or canonical(power["name"]) != "plane_rms"
+                    or power["scalars"] != [16]
+                    or power["tensors"] != [series[5]["tensors"][0], series[6]["tensors"][1]]
+                    or len(quant["tensors"]) != 3
+                    or quant["tensors"][1:] != series[0]["tensors"][:2]
+                    or series[4]["tensors"][-1] != series[7]["tensors"][0]
+                    or series[4]["tensors"][0] != series[2]["tensors"][-1]
+                    or series[4]["tensors"][1] != series[3]["tensors"][-1]
+                ):
+                    raise ValueError(f"unexpected external quantization at {layer}")
+                keep[quant["t"]] = layer * OPS + 1
+                selected.append(quant["t"])
             if layer in (41, 42):
                 prior = step[all_ends[layer - 1]]["tensors"]
                 if (
@@ -364,6 +386,28 @@ def contract(graph):
                 finish[loc] = (layer - a) * 16
                 selected.append(loc)
         anchor = selected[-1]
+        if a == 0:
+            # Move the first submission past the allocation and projection
+            # that supply its Engram exchange. Retain the second exchange
+            # and its dependency on the initial publication.
+            projection, send, gather = step[anchor + 2 : anchor + 5]
+            if (
+                [t["name"] for t in (projection, send, gather)]
+                != ["engram_proj", "engram_publish", "engram_allgather"]
+                or len(send["tensors"]) != 3
+                or len(gather["tensors"]) != 4
+                or projection["tensors"][-1] != send["tensors"][0]
+                or gather["tensors"][:3] != [send["tensors"][i] for i in (1, 0, 2)]
+                or send["scalars"][:2] != [0, 0]
+                or gather["scalars"][:3] != [0, 0, 0]
+                or len(gather["scalars"]) != 5
+                or send["scalars"][2:] != gather["scalars"][3:]
+            ):
+                raise ValueError("unexpected first Engram projection or peer window")
+            keep[send["t"]] = -500
+            keep[gather["t"]] = -501
+            selected.extend([send["t"], gather["t"]])
+            anchor = gather["t"]
         if b + 1 in INDEX_LAYERS:
             # The KV publish call follows all input allocations. The
             # two HC records are bound later during graph construction,
@@ -435,6 +479,10 @@ def fuse(code, fid, mail_index, layout):
         FANIN=max(map(len, fans)),
         CUBE=fid,
         VECTOR=fid + 1,
+        WINDOW_CUBE=fid + 2,
+        WINDOW_VECTOR=fid + 3,
+        DRAFT_CUBE=fid + 4,
+        DRAFT_VECTOR=fid + 5,
         FANS=",\n".join("{" + numbers(line) + "}" for line in fans),
     )
     snippet = (HOST / "reuse_orch.inc").read_text()
@@ -486,7 +534,9 @@ def check_dependencies(before, after, layout):
         if local in owners:
             if owners[local] != local:
                 continue
-            if after[j]["name"] != "reuse_stack_aic+reuse_stack_aiv" or after[j]["blocks"] != 32:
+            first = after[j]["scalars"][2]
+            group = "reuse_stack_0" if first < 2 else "reuse_stack_40" if first == 40 else "reuse_stack"
+            if after[j]["name"] != f"{group}_aic+{group}_aiv" or after[j]["blocks"] != 32:
                 raise ValueError("expected a 32-cluster mixed chain")
         elif after[j]["blocks"] != (-finish[local] if finish[local] < 0 else row["blocks"]) or any(
             row[k] != after[j][k] for k in ("kind", "name", "tensors", "scalars")

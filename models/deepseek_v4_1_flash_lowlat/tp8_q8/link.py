@@ -128,9 +128,13 @@ def compile_host(output):
 class LayerCompiler(KernelCompiler):
     """Keep the layer entry at byte zero even with an outlined inner loop."""
 
+    def __init__(self, platform, entry=None):
+        super().__init__(platform)
+        self.defines = [f"-D{entry}_ENTRY"] if entry else []
+
     def _run(self, cmd, output, label, *, env=None):
         if label == "Incore":
-            cmd = [cmd[0], "-ffunction-sections", *cmd[1:]]
+            cmd = [cmd[0], "-ffunction-sections", *self.defines, *cmd[1:]]
         if label == "Incore-link":
             order = output.with_name("entry.order")
             order.write_text("kernel_entry\n")
@@ -206,17 +210,16 @@ def _core(kernel):
 
 
 def _pack(signature, function, binary, children):
-    """Keep the layer-chain AIV at the same position in both images."""
+    """Align the indexed layer-chain AIV in both decode images."""
 
     def pack(code):
         return ChipCallable.build(signature=signature, func_name=function, binary=code, children=children)
 
-    # The measured layout puts the last child at byte 16 modulo 128
-    # relative to the start of the orchestration ELF. Earlier kernels
-    # vary in size across sampling policies. Only pad the ELF tail.
+    # Place the main Vector body at byte 16 modulo 128. The four
+    # window and draft children follow it in the packed program.
     binary += bytes(-len(binary) % 16)
     program = pack(binary)
-    shift = (16 - program.child_offset(program.child_count - 1)) % 128
+    shift = (16 - program.child_offset(program.child_count - 5)) % 128
     return pack(binary + bytes(shift)) if shift else program
 
 
@@ -230,7 +233,7 @@ def link(output, specs, *, placement=None):
     src = path / "next_levels/decode_fwd_rank/orchestration/decode_fwd_rank.cpp"
     kernels = record["kernels"]
     fid = max(k["func_id"] for k in kernels) + 1
-    if fid + 3 >= 256:
+    if fid + 7 >= 256:
         raise ValueError("no free CCEC function IDs")
     additions = [
         ("step_gate", "publish_step.cpp", "aiv", ["INOUT", "INOUT", "IN", "IN"]),
@@ -242,9 +245,17 @@ def link(output, specs, *, placement=None):
         ),
         ("reuse_stack_aic", "layer_chain.cpp", "aic", ["INOUT"] * 6),
         ("reuse_stack_aiv", "layer_chain.cpp", "aiv", ["INOUT"] * 6),
+        ("reuse_stack_0_aic", "layer_chain.cpp", "aic", ["INOUT"] * 6),
+        ("reuse_stack_0_aiv", "layer_chain.cpp", "aiv", ["INOUT"] * 6),
+        ("reuse_stack_40_aic", "layer_chain.cpp", "aic", ["INOUT"] * 6),
+        ("reuse_stack_40_aiv", "layer_chain.cpp", "aiv", ["INOUT"] * 6),
     ]
     compiler = KernelCompiler("a5")
-    layer_compiler = LayerCompiler("a5")
+    layers = {
+        "reuse_stack": LayerCompiler("a5"),
+        "reuse_stack_0": LayerCompiler("a5", "SWA"),
+        "reuse_stack_40": LayerCompiler("a5", "DRAFT"),
+    }
     names = {item["func_id"]: item["name"] for item in kernels}
     names.update({fid + i: meta[0] for i, meta in enumerate(additions)})
     # The first scalar is the rank, followed by the communication domains.
@@ -259,7 +270,7 @@ def link(output, specs, *, placement=None):
     (output / "kernel_names.json").write_text(json.dumps(names, indent=2))
     include = Path(pto_isa_include_dir())
     for i, (name, file, kind, signature) in enumerate(additions):
-        unit = layer_compiler if file == "layer_chain.cpp" else compiler
+        unit = layers[name.rsplit("_", 1)[0]] if file == "layer_chain.cpp" else compiler
         data = unit.compile_incore(
             str(KERNELS / file),
             kind,

@@ -322,7 +322,6 @@ constexpr int Invalid = 8192, Stage = 80 * 1024;
 static_assert(FirstByte + Chunk <= SecondByte && SecondByte + Chunk <= size_row);
 static_assert(SumPacket + Chunk <= Invalid && Invalid + 256 <= residual);
 static_assert(Stage > rms_inv + 128 && Stage + World * Chunk <= 128 * 1024);
-template <bool Rounded>
 __aicore__ inline void encode_tile(row src, __ubuf__ uint32_t *dst, uint32_t tag) {
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
@@ -332,13 +331,9 @@ __aicore__ inline void encode_tile(row src, __ubuf__ uint32_t *dst, uint32_t tag
         for (uint16_t t = 0; t < Chunk / 256; ++t) {
             vector_bf16 x;
             vector_u32 w;
-            if constexpr (Rounded) {
-                vlds(x, (__ubuf__ bfloat16_t *)src, t * 64, UNPK_B16);
-            } else {
-                vector_f32 original;
-                vlds(original, (__ubuf__ float *)src, t * 64, NORM);
-                vcvt(x, original, p, ROUND_R, RS_DISABLE, PART_EVEN);
-            }
+            vector_f32 original;
+            vlds(original, (__ubuf__ float *)src, t * 64, NORM);
+            vcvt(x, original, p, ROUND_R, RS_DISABLE, PART_EVEN);
             vand(w, (vector_u32 &)x, low, p, MODE_ZEROING);
             vor(w, w, label, p, MODE_ZEROING);
             vsts(w, dst, t * 64, NORM_B32, p);
@@ -447,7 +442,7 @@ __aicore__ inline uint32_t data_tag(uint32_t epoch) {
 __aicore__ inline int aggregate_row(int half, int col) {
     return (half * 4 + col / 8) * rank_stride + (8 + col % 8) * size_row + SecondByte;
 }
-__aicore__ inline void share_tile(args_t a, int worker, int data, bool from_gm = false) {
+__aicore__ inline void share_tile(args_t a, int worker, int data) {
     // Permute the owners within each group of eight senders. The inverse
     // below restores the producer's original row half and column strip.
     const int g = worker / 8, peer = (worker % 8) ^ g;
@@ -458,18 +453,7 @@ __aicore__ inline void share_tile(args_t a, int worker, int data, bool from_gm =
     const int where = (g + 8) * size_row + FirstByte;
     auto probe = (remote)a[23];
     observe(probe, 0);
-    // An external WO_B has already rounded to BF16. Each sibling
-    // reads the same four rows as it would have received from FIX.
-    auto src = (row)(uint64_t)data;
-    if (from_gm) {
-        const int first = (worker & 1) * Per * D + (worker / 2) * Strip;
-        auto partial = (bytes)(arg<bfloat16_t>(a, 0) + first);
-        copy_gm_to_ubuf_align_v2(src, partial, 0, Per, Strip * 2, 0, 0, false, 0, D * 2, Strip * 2);
-        order<PIPE_MTE2, PIPE_V>(5);
-        encode_tile<true>(src, (__ubuf__ uint32_t *)Packet, tag);
-    } else {
-        encode_tile<false>(src, (__ubuf__ uint32_t *)Packet, tag);
-    }
+    encode_tile((row)(uint64_t)data, (__ubuf__ uint32_t *)Packet, tag);
     order<PIPE_V, PIPE_MTE3>(5);
     to_gm(outgoing + where, Packet, 1, Chunk, Chunk);
     observe(probe, 1);
@@ -568,14 +552,13 @@ __aicore__ inline void begin_fold(args_t args, int worker) {
 }
 
 #ifdef MESH_LIBRARY
-__aicore__ inline void kernel(args_t args, bool primed, args_t following) {
+__aicore__ inline void kernel(args_t args, args_t following) {
     int worker = get_block_idx(args) * 2 + get_sub_block_id(args);
     constexpr int size = World;
     auto probe = (remote)args[23];
 #else
 __aicore__ inline void kernel(args_t args) {
     int worker = get_block_idx(args), size = (int)args[12];
-    constexpr bool primed = false;
 #endif
     const int token = worker / 8, lane = worker % 8;
     if (token >= (int)args[11])
@@ -591,13 +574,12 @@ __aicore__ inline void kernel(args_t args) {
     const int strip = lane < 4 ? lane * 3 : lane * 2 + 4;
     const int start = strip * 256, width = blocks * 256;
     const int pos = token * 4 * D + start;
-    if (!primed)
-        begin_fold(args, worker);
 #ifdef MESH_LIBRARY
     if (following)
         to_ub(rms_g, (bytes)(arg<bfloat16_t>(following, 2) + start), width * 2);
     bool ok = owned_row(bank, token, start, width, epoch, following ? 2 : 16);
 #else
+    begin_fold(args, worker);
     bool ok = arrived(bank, token, size, epoch);
 #endif
     if (!ok) {

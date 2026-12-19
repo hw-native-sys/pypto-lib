@@ -57,6 +57,78 @@ __aicore__ inline void window(args_t a, int token, int lane) {
 }
 #endif
 } // namespace fast::swa
+#if defined(SWA_ENTRY) && defined(__DAV_VEC__)
+// The first target window uses spare Vector lanes for the Engram
+// exchange. Its HC record ends with the flags, local projection,
+// peer window, gathered rows and communication context.
+namespace fast::ngram {
+constexpr int Width = 3200 * sizeof(bfloat16_t), Bytes = 16 * Width;
+constexpr int Stripes = 4, Stripe = Bytes / Stripes, Buffer = 65536;
+static_assert(Buffer + Stripe <= 192 * 1024);
+
+__aicore__ inline bool first(args_t exchange) {
+    // The first two WO_B exchanges use epochs 2 and 4.
+    return exchange[10] == 2;
+}
+
+__aicore__ inline bytes address(bytes base, args_t h, int rank, int peer) {
+    auto context = (__gm__ uint64_t *)h[11];
+    return (bytes)((uint64_t)base - context[2 + rank] + context[2 + peer]);
+}
+
+__aicore__ inline void stage(args_t h, int worker) {
+    // While the latent projection is in flight, its FIX output uses
+    // the bottom of UB. Hold this independent read above it.
+    const int offset = (worker - 28) / 7 * Stripe;
+    to_ub(Buffer, arg(h, 8) + offset, Stripe);
+}
+
+__aicore__ inline void send(args_t h, int worker) {
+    if (worker >= 28 + 7 * Stripes)
+        return;
+    const int rank = int(h[FrameSlots + 9]), id = worker - 28;
+    const int peer = (rank + 1 + id % 7) & 7;
+    const int offset = id / 7 * Stripe;
+    auto dst = address(arg(h, 9) + rank * Bytes + offset, h, rank, peer);
+    order<PIPE_MTE2, PIPE_MTE3>(7);
+    to_gm(dst, Buffer, 1, Stripe, Stripe);
+    order<PIPE_MTE3, PIPE_S>(7);
+    dsb(DSB_DDR);
+}
+
+__aicore__ inline void notify(args_t h, int which) {
+    const int rank = int(h[FrameSlots + 9]), peer = (rank + which + 1) & 7;
+    auto flag = (__gm__ uint32_t *)address(arg(h, 7), h, rank, peer);
+    order<PIPE_MTE2, PIPE_S>(7);
+    st_dev(1u, flag + rank, 0);
+    dsb(DSB_DDR);
+}
+
+__aicore__ inline void collect(args_t h, int lane) {
+    const int rank = int(h[FrameSlots + 9]), peer = lane & 7;
+    auto flags = arg<uint32_t>(h, 7);
+    auto src = peer == rank ? arg(h, 8) : arg(h, 9) + peer * Bytes;
+    if (peer != rank) {
+        auto start = get_sys_cnt();
+        while (!ld_dev(flags + peer, 0)) {
+            if (get_sys_cnt() - start > 10000000u) {
+                // No peer writes our own flag. The final replica
+                // vote checks it before clearing the signal array.
+                st_dev(0x80000000u, flags + rank, 0);
+                dsb(DSB_DDR);
+                return;
+            }
+        }
+        order<PIPE_S, PIPE_MTE2>(7);
+    }
+    const int half = lane >> 3;
+    to_ub(0, src + half * (Bytes / 2), Bytes / 2);
+    order<PIPE_MTE2, PIPE_MTE3>(7);
+    to_gm(arg(h, 10) + (half * 64 + peer) * Width, 0, 8, Width, 8 * Width);
+}
+} // namespace fast::ngram
+#endif
+
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *a) {
     using namespace fast;
     const int tile = get_block_idx(a);
@@ -76,12 +148,21 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *a) {
     ffts_cross_core_sync(PIPE_FIX, (12u << 8) | 1u);
     wait_flag_dev(PIPE_S, 12);
     dense::project_b(arg(a, 12), arg(a, 13));
+#ifdef SWA_ENTRY
+    give_result<160, 8>(down::Total, 0);
+    send2<PIPE_FIX>(5);
+#else
     dense::store<5120, 160>(arg<bfloat16_t>(a, 14), tile);
+#endif
 #else
     int lane = get_sub_block_id(a);
     set_ctrl(sbitset1(ctrl, 60));
     if (tile >= 16 && tile < 24)
         swa::window(a, tile - 16, lane);
+#ifdef SWA_ENTRY
+    else if (tile >= 24 && ngram::first(a + 3 * FrameSlots))
+        ngram::collect(a + 2 * FrameSlots, (tile - 24) * 2 + lane);
+#endif
     ffts_cross_core_sync(PIPE_MTE3, (10u << 8) | 1u);
     wait_flag_dev(PIPE_S, 10);
     set_intra_block(PIPE_S, 4);

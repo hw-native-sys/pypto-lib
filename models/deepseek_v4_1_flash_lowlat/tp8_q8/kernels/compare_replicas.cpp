@@ -96,9 +96,9 @@ __aicore__ inline void run(args_t args) {
         }
         order<PIPE_V, PIPE_MTE3>(4);
         auto p = arg(args, 14 + i - 56);
-        // A missing lookup or vocabulary shard vetoes publication on every rank, even
-        // if all ranks happen to draw the same token. Read before clearing.
-        if (i >= 58 && (ld_dev((u32)p, 0) & 0x80000000u))
+        // The Engram gather records a timeout in its local rank slot.
+        // Lookup and vocabulary shards use slot zero. Check before reset.
+        if (i >= 57 && (ld_dev((u32)p + (i == 57 ? rank : 0), 0) & 0x80000000u))
             bad = true;
         order<PIPE_S, PIPE_MTE3>(5);
         if (i == 56 || i == 58) {

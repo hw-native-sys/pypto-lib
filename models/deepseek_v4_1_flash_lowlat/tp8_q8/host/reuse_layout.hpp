@@ -12,28 +12,13 @@
 namespace q8frame {
 constexpr int Slots = 48, Ops = 19, Steps = 8, Extended = 43;
 constexpr int Layers = Extended;
-constexpr bool starts_at_exchange(int layer) {
-    switch (layer) {
-    case 0:
-    case 1:
-    case 2:
-    case 8:
-    case 14:
-    case 20:
-    case 24:
-    case 28:
-    case 32:
-    case 36:
-    case 40:
-        return true;
-    default:
-        return false;
-    }
+constexpr bool indexed_start(int layer) {
+    return layer == 2 || layer == 8 || layer == 14 || layer == 20 || layer == 24 || layer == 28 ||
+           layer == 32 || layer == 36;
 }
 constexpr bool index_prologue(int layer, int op) {
-    const bool indexed = layer == 2 || layer == 8 || layer == 20 || layer == 24 || layer == 28 ||
-                         layer == 32 || layer == 36;
-    return indexed && (op == 0 || op == 1 || op == 2 || op == 4 || op == 6 || op == 7);
+    // Layer 14 obtains its query after the second Engram gate.
+    return indexed_start(layer) && layer != 14 && (op == 0 || op == 1 || op == 2 || op == 4 || op == 6 || op == 7);
 }
 constexpr int RowWords = Slots * Ops;
 constexpr int LayerWords = RowWords;

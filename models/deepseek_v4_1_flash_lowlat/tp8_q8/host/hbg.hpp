@@ -34,15 +34,15 @@
 // capture. Offsets are in the units of the original CCEC arg<T> access.
 
 namespace host {
-inline unsigned element_width(int op, int arg, bool draft) {
-    if (draft) {
-        // Window slots are int64. Draft attention takes the index and
-        // sink before its FP8 projection weights and paired scales.
-        if (op == 4 && arg == 4)
-            return 8;
-        if (op == 5 && (arg == 2 || arg == 3))
+inline unsigned element_width(int op, int arg, unsigned attention_inputs) {
+    // Both window entries take the index and sink before the first
+    // projection's FP8 weights and scales. Draft KV slots use int64.
+    if (attention_inputs == 16 && op == 4 && arg == 4)
+        return 8;
+    if ((attention_inputs == 15 || attention_inputs == 16) && op == 5) {
+        if (arg == 2 || arg == 3)
             return 4;
-        if (op == 5 && (arg == 6 || arg == 7))
+        if (arg == 6 || arg == 7)
             return 1;
     }
     switch (op) {
@@ -107,13 +107,13 @@ inline void pack_layer(uint64_t *frame, const uint64_t *windows, uint64_t capaci
     constexpr uint64_t stride = 16u * 5120 * 2;
     using namespace q8frame;
     static_assert(Slots == 2 * Short);
-    const bool draft = frame[5 * Slots + 44] == 16;
+    const auto attention_inputs = frame[5 * Slots + 44];
     for (int op = 0; op < Ops; ++op) {
         uint64_t *d = frame + op * Slots;
         for (unsigned a = 0; a < d[44]; ++a) {
             uint64_t off = d[24 + a];
             if (off)
-                d[a] += element_width(op, a, draft) * off;
+                d[a] += element_width(op, a, attention_inputs) * off;
         }
         if (op == 8 || op == 18) {
             int rank = int(d[9]);
@@ -248,9 +248,15 @@ struct Bound {
                 throw std::runtime_error("missing layer descriptors");
             for (int i = 0; i < frame_layers * Ops; ++i) {
                 auto *entry = frames.data() + Header + seq * LayerWords * frame_layers + i * Slots;
-                const bool selected = i / Ops >= 2 && i / Ops < 40 && (i % Ops == 3 || i % Ops == 5);
-                const bool missing = starts_at_exchange(i / Ops) && i % Ops < 8 && !selected &&
-                                     !index_prologue(i / Ops, i % Ops);
+                const auto layer = i / Ops;
+                const bool projected = i % Ops == 5 && (layer < 2 || layer == 40);
+                if (projected && (entry[44] != (layer == 40 ? 16 : 15) || entry[45] != 0))
+                    throw std::runtime_error("invalid attention projection arguments");
+                if (i == 7 && (entry[44] != 11 || entry[45] != 1))
+                    throw std::runtime_error("missing Engram exchange views");
+                const auto op = i % Ops;
+                const bool missing = indexed_start(layer) && op < 8 && op != 3 && op != 5 &&
+                                     !index_prologue(layer, op);
                 if (missing) {
                     if (entry[47] || entry[44])
                         throw std::runtime_error("unexpected layer prologue");
