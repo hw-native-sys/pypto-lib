@@ -249,8 +249,7 @@ void compactDraftVF(typename Active::TileDType __out__ ids, typename Coeff::Tile
 
 namespace {
 __aicore__ inline void sync_mix() {
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
+    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::Mix>();
 }
 } // namespace
@@ -495,8 +494,7 @@ __aicore__ inline void vector_prolog(Args args, int worker, int active) {
         else
             shared_swiglu<32>(args, 4, active);
     }
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
+    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::AIVOnly>();
 
     if (worker == 0 && lane == 0)

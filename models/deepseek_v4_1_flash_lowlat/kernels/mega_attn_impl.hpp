@@ -35,8 +35,7 @@ using OAPipe = ProjectionPipe<16>;
 constexpr auto ONE = TileSplitAxis::TILE_NO_SPLIT;
 
 __aicore__ inline void sync_mix() {
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
+    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::Mix>();
 }
 
@@ -751,7 +750,9 @@ __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, 
             wait_flag(PIPE_M, PIPE_MTE1, flag);
         TEXTRACT(a, x, 0, step * K);
         TEXTRACT(sa, sx, 0, step * (K / 32));
-        TEXTRACT(b, w, step * K, 0);
+        // K and N are aligned and the destination contains full B8 fractals.
+        static_assert(K % 32 == 0 && N % 32 == 0);
+        TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), step * K, 0);
         TEXTRACT(sb, sw, step * (K / 32), 0);
         set_flag(PIPE_MTE1, PIPE_M, flag);
         wait_flag(PIPE_MTE1, PIPE_M, flag);

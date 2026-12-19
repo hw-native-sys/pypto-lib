@@ -54,8 +54,7 @@ template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field 
 
 namespace {
 __aicore__ inline void sync_mix() {
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
+    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::Mix>();
 }
 } // namespace
@@ -304,8 +303,7 @@ __aicore__ inline void vector_prolog(Args args, int worker, int active, int slot
         else
             shared_swiglu<32>(args, 4, active);
     }
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
+    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::AIVOnly>();
 
     if (worker == 0 && lane == 0) {

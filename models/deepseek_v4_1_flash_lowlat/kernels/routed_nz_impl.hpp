@@ -104,10 +104,11 @@ __aicore__ inline void twin_w13_panels(Args args, int job, int used, int& p0, in
 }
 
 __aicore__ inline void publish() {
-    pipe_barrier(PIPE_ALL);
-    if constexpr (!PRELOADED)
+    if constexpr (!PRELOADED) {
+        pipe_barrier(PIPE_ALL);
         dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
-    dsb(DSB_DDR);
+        dsb(DSB_DDR);
+    }
     SYNCALL<SyncCoreType::Mix>();
     if constexpr (!PRELOADED)
         dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
@@ -328,7 +329,9 @@ __aicore__ inline void w13_mad(int k, int a_step, int weight_base, ScaleB<5120, 
     TASSIGN(w, weight_base);
     TASSIGN(b, bank * W13_BYTES);
     TASSIGN(sb, bank * 2048);
-    TMOV(b, w);
+    // The entire K256 panel and its destination are dense. The transpose
+    // uses an even number of 16-row blocks and no partial fractals.
+    TExtractToB<decltype(b), decltype(w), true, false>(b.data(), w.data(), 0, 0);
     TEXTRACT(sb, sw, k * 8, 0);
     set_flag(PIPE_MTE1, PIPE_M, ev);
     wait_flag(PIPE_MTE1, PIPE_M, ev);

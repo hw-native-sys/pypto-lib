@@ -237,8 +237,7 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
 
     if (lane == 0 && worker < 28)
         store_qkv(args, worker, active);
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
+    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::AIVOnly>();
 
     if (lane == 0 && worker < 10)

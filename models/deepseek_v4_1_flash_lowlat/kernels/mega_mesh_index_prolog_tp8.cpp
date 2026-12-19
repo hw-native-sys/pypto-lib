@@ -259,8 +259,7 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active) {
 #elif defined(__DAV_VEC__)
 
 __aicore__ inline void sync_vectors() {
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
+    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::AIVOnly>();
 }
 
