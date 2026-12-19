@@ -250,7 +250,8 @@ def decode_prepare(
                 element_pre_mix = pl.tile.create([1, 8], pl.FP32)
                 pl.tile.write(element_pre_mix, [0, 0], value)
                 pl.store(pl.set_validshape(element_pre_mix, 1, 1), [row, lane], pre_mix)
-    pack_x_hc(padded_ids, embedding_weight, x_hc, hidden_tile=PACK_X_HC_TILE)
+    pack_rows = pl.tensor.dim(padded_ids, 0)
+    pack_x_hc(padded_ids, embedding_weight, x_hc, pack_rows, hidden_tile=PACK_X_HC_TILE)
     return x_hc, pre_mix, active_widths
 
 

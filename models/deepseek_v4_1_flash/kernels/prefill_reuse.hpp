@@ -61,10 +61,10 @@ __aicore__ inline void cube(__gm__ int64_t* a, unsigned core) {
     const Weight qa{mhc_data<Fp>(a, 9), mhc_data<Sf>(a, 10)};
     const Weight kv{mhc_data<Fp>(a, 11), mhc_data<Sf>(a, 12)};
     const Weight wq{mhc_data<Fp>(a, 14), mhc_data<Sf>(a, 15)};
-    auto* x = mhc_data<Fp>(a, 26);
-    auto* down = reinterpret_cast<__gm__ bfloat16_t*>(mhc_data<float>(a, 28));
-    auto* scale = mhc_data<Sf>(a, 29);
-    const auto pitch = mhc_tensor(a, 29)->shapes[1];
+    auto* x = mhc_data<Fp>(a, 27);
+    auto* down = reinterpret_cast<__gm__ bfloat16_t*>(mhc_workspace(a));
+    auto* scale = mhc_data<Sf>(a, kHcScales);
+    const auto pitch = mhc_tensor(a, kHcScales)->shapes[1];
     auto* q = mhc_data<bfloat16_t>(a, 30);
 #if defined(MHC_COMPACT_REUSE)
     const unsigned rows = active_rows(a);
@@ -169,8 +169,8 @@ __simd_vf__ inline void clear_words(__ubuf__ uint16_t* ptr, uint16_t blocks) {
 
 __aicore__ inline void snapshot(__gm__ int64_t* a, unsigned lane, unsigned count) {
     auto* ids = mhc_data<int32_t>(a, 20);
-    auto* cache = mhc_data<uint8_t>(a, 21);
-    const uint64_t limit = mhc_tensor(a, 21)->shapes[0] * 128;
+    auto* cache = mhc_data<uint8_t>(a, 22);
+    const uint64_t limit = mhc_tensor(a, 22)->shapes[0] * 128;
     auto* work = mhc_data<bfloat16_t>(a, 31);
     auto* raw = reinterpret_cast<__ubuf__ uint8_t*>(0);
     auto* tmp = reinterpret_cast<__ubuf__ bfloat16_t*>(2048);
@@ -205,7 +205,7 @@ __aicore__ inline void prepare_slots(__gm__ int64_t* a, __ubuf__ int64_t* slots)
                          reinterpret_cast<__gm__ uint8_t*>(mhc_data<int64_t>(a, 19)), count * 8);
     clear_words(seen, entries / 128);
     asc_sync_pipe(PIPE_ALL);
-    const uint64_t limit = mhc_tensor(a, 21)->shapes[0] * 128;
+    const uint64_t limit = mhc_tensor(a, 22)->shapes[0] * 128;
     for (unsigned end = count; end > 0; --end) {
         const uint64_t slot = slots[end - 1];
         if (slot >= limit) continue;
@@ -223,7 +223,7 @@ template<bool IsQ>
 __aicore__ inline void load_rows(__gm__ int64_t* a, unsigned start, unsigned rows) {
     using L = TransformLayout<IsQ>;
     constexpr unsigned width = IsQ ? 1280 : 512;
-    auto* down = reinterpret_cast<__gm__ bfloat16_t*>(mhc_data<float>(a, 28));
+    auto* down = reinterpret_cast<__gm__ bfloat16_t*>(mhc_workspace(a));
 #if defined(MHC_COMPACT_REUSE) || MHC_FIXED_ROWS == 140
     copy_gm_to_ub(L::kInput, down + start * 1792 + (IsQ ? 0 : 1280), rows, width * 2, 1792 * 2, width * 2);
 #else
@@ -257,10 +257,19 @@ __aicore__ inline void transform(__gm__ int64_t* a, unsigned core, unsigned hist
         const unsigned rows = start + step <= count ? step : count - start;
         asc_copy_gm2ub_align(L::kNormWeight.ptr(), mhc_data<bfloat16_t>(a, IsQ ? 13 : 16), width * 2);
         if constexpr (!IsQ) {
-            asc_copy_gm2ub_align(L::kCosSin.ptr(), mhc_data<float>(a, 17) + start * 32,
-                                 rows, 128, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 128, 256);
-            asc_copy_gm2ub_align(L::kCosSin.ptr() + 32, mhc_data<float>(a, 18) + start * 32,
-                                 rows, 128, 0, 0, false, asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM, 128, 256);
+            // The slot hash is no longer live. Reuse its storage for absolute RoPE positions.
+            auto* positions = reinterpret_cast<__ubuf__ int32_t*>(slots + kCapacity);
+            asc_copy_gm2ub_align(positions, mhc_data<int32_t>(a, 21) + start, rows * sizeof(int32_t));
+            notify<PIPE_MTE2, PIPE_S>(kMetadataFull);
+            wait<PIPE_MTE2, PIPE_S>(kMetadataFull);
+            auto* cos = mhc_data<float>(a, 17);
+            auto* sin = mhc_data<float>(a, 18);
+            for (unsigned i = 0; i < rows; ++i) {
+                const unsigned pos = positions[i] < 0 ? 0 : positions[i];
+                auto* dst = L::kCosSin.ptr() + i * 64;
+                asc_copy_gm2ub_align(dst, cos + pos * 32, 128);
+                asc_copy_gm2ub_align(dst + 32, sin + pos * 32, 128);
+            }
         }
         load_rows<IsQ>(a, start, rows);
         notify<PIPE_MTE2, PIPE_V>(kTransformFull);
@@ -270,16 +279,16 @@ __aicore__ inline void transform(__gm__ int64_t* a, unsigned core, unsigned hist
         wait<PIPE_V, PIPE_MTE3>(kTransformDone);
         constexpr auto hint = asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM;
         if constexpr (IsQ) {
-            auto* q = mhc_data<float8_e4m3_t>(a, 26);
-            auto* sf = kCapacity != 2048 ? mhc_data<uint16_t>(a, 29) : reinterpret_cast<__gm__ uint16_t*>(q + kCapacity * width);
+            auto* q = mhc_data<float8_e4m3_t>(a, 27);
+            auto* sf = kCapacity != 2048 ? mhc_data<uint16_t>(a, kHcScales) : reinterpret_cast<__gm__ uint16_t*>(q + kCapacity * width);
             asc_copy_ub2gm_align(q + start * width, L::kOutput.ptr(), 1, rows * width, hint, 0, 0);
             // MX_A_ZZ stores twenty scale pairs in 16-row groups.
             asc_copy_ub2gm_align(sf + (start / 16) * 320 + start % 16, L::kSF.ptr(), 20, rows * 2, hint, 32, 32);
         } else {
             asc_copy_ub2gm_align(mhc_data<bfloat16_t>(a, 31) + (history + start) * width, L::kInput.ptr(),
                                  1, rows * width * 2, hint, 0, 0);
-            const uint64_t limit = mhc_tensor(a, 21)->shapes[0] * 128;
-            auto* cache = mhc_data<uint8_t>(a, 21);
+            const uint64_t limit = mhc_tensor(a, 22)->shapes[0] * 128;
+            auto* cache = mhc_data<uint8_t>(a, 22);
             asc_sync_pipe(PIPE_ALL);
             for (unsigned i = 0; i < rows; ++i) {
                 const uint64_t slot = slots[start + i];

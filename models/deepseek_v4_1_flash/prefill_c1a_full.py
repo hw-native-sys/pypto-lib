@@ -23,7 +23,7 @@ from config import (
     CP_SIZE, PREFILL_MAX_TOKENS,
     WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
 )
-from compressor import c1a_compressor_project, c1a_compressor_publish
+from compressor import PREFILL_STORE_BATCH, _prefill_store, c1a_compressor_project
 from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
     make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
@@ -31,7 +31,7 @@ from hc import (
 from o_proj import o_proj, retire_prefill_signals
 from prefill_cp_allgather import prefill_cp_input_allgather
 from prefill_indexer import (
-    compare_compressed_topk, compare_prefill_output, dense_prefill_tile, golden_prefill_indexer, load_prefill_kv_native,
+    compare_compressed_topk, compare_prefill_output, dense_prefill_tile, golden_prefill_indexer, gather_prefill_kv,
     golden_select_candidate_block_pool, prefill_index_query, publish_c1a_index_key, score_prefill_dense_pool_native,
 )
 from qkv_proj_rope import (
@@ -46,8 +46,9 @@ from quant import (
 )
 from rope_tables import precompute_rope_tables
 from flashmla import merge_prefill_indices, prefill_mla
+from rope_tables import rope_row_ids
 from utils import prefill_batch_layout, prefill_fixture_lengths, prefill_window_pages
-from utils import prefill_head_tail_rows, paged_slots
+from utils import paged_slots, prefill_head_tail_rows
 
 
 # model config
@@ -94,6 +95,7 @@ def prefill_c1a_index_chunk(
     chunk_pool_block_ids: pl.Tensor,
     chunk_topk_indices: pl.Tensor,
     active: pl.Scalar[pl.INT32],
+    positions: pl.Tensor,
 ):
     """Native DeepInfer C1A full index scoring for one query chunk: dense logits, candidate blocks, token TopK.
 
@@ -105,6 +107,7 @@ def prefill_c1a_index_chunk(
     index_query, index_weights = prefill_index_query(
         qb_payload, qb_scales, chunk_hidden, chunk_rope_cos, chunk_rope_sin,
         w_index_q, w_index_q_scale, w_index_score, index_query_scale, active,
+        positions=positions,
     )
     index_ready = score_prefill_dense_pool_native(
         index_query, index_query_scale, index_weights, index_kv, index_kv_sf, index_ks, index_ke, index_klen,
@@ -120,23 +123,25 @@ def prefill_publish_decoder(
     w_compressor_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
     w_index_k: pl.Tensor,
     w_index_norm: pl.Tensor[[INDEX_DIM], pl.BF16],
-    compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    compressed_rope_cos: pl.Tensor,
+    compressed_rope_sin: pl.Tensor,
+    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     index_cache: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     index_scales: pl.Tensor,
+    positions: pl.Tensor,
 ):
     tokens = pl.tensor.dim(x, 0)
     compressed_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_project(
-        x, w_compressor_kv, compressed_projection, num_tokens, m_tile=80, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
+        x, w_compressor_kv, compressed_projection, num_tokens, m_tile=128, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
     )
     return publish_decoder_projection(
         compressed_projection, w_compressor_norm, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
-        compressed_write_slots, compressed_cache, index_cache, num_tokens,
+        compressed_write_slots, compressed_cache, index_cache, num_tokens, tokens,
         index_scales=index_scales,
+        positions=positions,
     )
 
 
@@ -161,13 +166,14 @@ def prefill_publish_decoder_cp(
     cp_rank: pl.Scalar[pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
     index_scales: pl.Tensor,
+    positions: pl.Tensor,
 ):
     """Return cache publication and the earlier completion of the local encoder read."""
     local_rows = pl.tensor.dim(q_hidden, 0)
     local_projection = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.BF16)
     local, encoder_read = c1a_compressor_project(
         q_hidden, w_compressor_kv, local_projection, local_tokens,
-        m_tile=80, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
+        m_tile=128, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
     )
     global_rows = pl.tensor.dim(kv_restore_indices, 0)
     global_projection = pl.create_tensor([global_rows, HEAD_DIM], dtype=pl.BF16)
@@ -178,8 +184,9 @@ def prefill_publish_decoder_cp(
     index_ready = publish_decoder_projection(
         restored, w_compressor_norm, w_index_k, w_index_norm,
         compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
-        compressed_cache, index_cache, num_tokens,
+        compressed_cache, index_cache, num_tokens, global_rows,
         index_scales=index_scales,
+        positions=positions,
     )
     return index_ready, encoder_read
 
@@ -189,19 +196,23 @@ def publish_decoder_projection(
     compressed_projection: pl.Tensor, w_compressor_norm: pl.Tensor, w_index_k: pl.Tensor, w_index_norm: pl.Tensor,
     compressed_rope_cos: pl.Tensor, compressed_rope_sin: pl.Tensor, compressed_write_slots: pl.Tensor,
     compressed_cache: pl.Tensor, index_cache: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
-    index_scales: pl.Tensor,
+    tokens: pl.Scalar[pl.INDEX], index_scales: pl.Tensor, positions: pl.Tensor,
 ):
-    tokens = pl.tensor.dim(compressed_projection, 0)
     compressed_latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
-    c1a_compressor_publish(
-        compressed_projection, w_compressor_norm, compressed_latent, compressed_rope_cos, compressed_rope_sin,
-        compressed_write_slots, compressed_cache,
-        num_tokens,
-    )
+    cache_rows = pl.tensor.dim(compressed_cache, 0) * pl.tensor.dim(compressed_cache, 1)
+    flat = pl.reshape(compressed_cache, [cache_rows, COMPRESSED_CACHE_BYTES])
+    batches = (num_tokens + PREFILL_STORE_BATCH - 1) // PREFILL_STORE_BATCH
+    workers = pl.max(1, pl.min(pl.system.available_aiv_count(), batches))
+    with pl.spmd(workers, name_hint="c1a_norm_rope_store"):
+        _cache, _latent = _prefill_store(
+            compressed_projection, w_compressor_norm, num_tokens, compressed_write_slots,
+            compressed_rope_cos, compressed_rope_sin, positions, flat, compressed_latent, True,
+        )
     return publish_c1a_index_key(
         compressed_latent, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
         compressed_write_slots, index_cache, num_tokens, tokens,
         index_scales=index_scales,
+        positions=positions,
     )
 
 
@@ -242,19 +253,20 @@ def prefill_c1a_full(
     index_ke: pl.Tensor[[T_DYN], pl.INT32],
     index_klen: pl.Tensor[[T_DYN], pl.INT32],
     # Global KV metadata and cache.
-    kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    kv_rope_cos: pl.Tensor,
+    kv_rope_sin: pl.Tensor,
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     # Compressed cache publication.
-    compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    compressed_rope_cos: pl.Tensor,
+    compressed_rope_sin: pl.Tensor,
+    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     # Compressed and index caches.
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     index_cache: pl.Tensor,
-    index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
+    index_kv: pl.Tensor,
+    index_kv_sf: pl.Tensor,
     # Outputs.
     kv_hidden: pl.Tensor[[T_DYN, D], pl.BF16],
     output: pl.Tensor[[T_DYN, D], pl.BF16],
@@ -262,11 +274,14 @@ def prefill_c1a_full(
     q_pool_block_ids: pl.Tensor[[T_DYN, POOL_TILE], pl.INT32],
     mhc_payload: pl.Tensor,
     mhc_scales: pl.Tensor,
+    pad_outputs: pl.constexpr,
     index_scales: pl.Tensor,
     publish_compressed: pl.constexpr,
+    positions: pl.Tensor,
 ):
     q_capacity = pl.tensor.dim(kv_hidden, 0)
-    zero_bf16_padding(kv_hidden, kv_token_count)
+    if pad_outputs:
+        zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
         padded_rows = (q_capacity + 255) // 256 * 256
         projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
@@ -281,6 +296,7 @@ def prefill_c1a_full(
         _window = prefill_window_kv(
             window_cache, history_slots, history_rows, projected, wkv_norm,
             kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, worker_limit,
+            rope_positions=positions,
         )
         main_offset = history_rows + kv_token_count
         if publish_compressed:
@@ -289,19 +305,20 @@ def prefill_c1a_full(
                 compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
                 compressed_cache, index_cache, kv_token_count,
                 index_scales=index_scales,
+                positions=positions,
             )
         _prepare_prefill_main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
         index_total_k = pl.tensor.dim(main_slots, 0)
-        index_kv, index_kv_sf = load_prefill_kv_native(
-            main_slots, index_cache, index_total_k, sparse=False, pool=True,
-            index_scales=index_scales,
-        )
+        # The dense scorer also needs short rows to build the candidate pool.
+        gather_prefill_kv(main_slots, index_cache, index_scales, index_kv, index_kv_sf)
+        dense_sf = index_kv_sf[:2 * index_total_k, :]
         query_tile = dense_prefill_tile(index_total_k)
         for start in pl.range(0, kv_token_count, query_tile):
             active = pl.min(query_tile, kv_token_count - start)
             chunk_hidden = pl.slice(kv_hidden, [active, D], [start, 0])
-            chunk_rope_cos = pl.slice(kv_rope_cos, [active, ROPE_DIM // 2], [start, 0])
-            chunk_rope_sin = pl.slice(kv_rope_sin, [active, ROPE_DIM // 2], [start, 0])
+            chunk_rope_cos = kv_rope_cos
+            chunk_rope_sin = kv_rope_sin
+            chunk_positions = positions[start:start + active]
             chunk_window_indices = pl.slice(q_window_indices, [active, 128], [start, 0])
             q_input_payload_padded_rows = (active + 255) // 256 * 256
             q = pl.create_tensor([q_input_payload_padded_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
@@ -311,9 +328,10 @@ def prefill_c1a_full(
             qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, q, active, LOCAL_H * HEAD_DIM, 0, 128, 256, 128, 32)
             _selected = prefill_c1a_index_chunk(
                 qb_payload, qb_scales, chunk_hidden, chunk_rope_cos, chunk_rope_sin,
-                w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
+                w_index_q, w_index_q_scale, w_index_score, index_kv, dense_sf,
                 index_ks[start:start + active], index_ke[start:start + active], index_klen[start:start + active],
                 index_total_k, chunk_pool_block_ids, chunk_topk_indices, active,
+                positions=chunk_positions,
             )
             indices = pl.slice(merged_work, [active, 640], [start, 0])
             _merged = merge_prefill_indices(indices, chunk_window_indices, chunk_topk_indices, main_offset, active)
@@ -322,14 +340,14 @@ def prefill_c1a_full(
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
             prefill_mla(
                 q, indices, kv_work, attn_sink,
-                chunk_rope_cos, chunk_rope_sin, payload, scales, active,
+                chunk_rope_cos, chunk_rope_sin, chunk_positions, payload, scales, active,
             )
             _chunk_output, _projection_done = o_proj(
                 payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
                 output[start:start + active, :], active, prefill=True,
             )
 
-    if kv_token_count < q_capacity:
+    if pad_outputs and kv_token_count < q_capacity:
         padding_workers = pl.min(q_capacity - kv_token_count, pl.system.available_aiv_count())
         with pl.spmd(padding_workers, name_hint="prefill_c1a_full_zero_padding"):
             worker = pl.tile.get_block_idx()
@@ -394,7 +412,7 @@ def l2_prefill_c1a_full(
     # Compressed cache publication.
     compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Compressed and index caches.
@@ -433,6 +451,10 @@ def l2_prefill_c1a_full(
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
         mhc_payload, mhc_scales,
     )
+    positions = rope_row_ids(pl.tensor.dim(kv_rope_cos, 0))
+    index_rows = pl.tensor.dim(main_slots, 0)
+    index_kv = pl.create_tensor([index_rows, 64], dtype=pl.UINT8)
+    index_kv_sf = pl.create_tensor([2 * index_rows, 2], dtype=pl.UINT8)
     prefill_c1a_full(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -447,14 +469,16 @@ def l2_prefill_c1a_full(
         compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
         compressed_cache,
         index_cache,
-        index_block_table,
+        index_kv, index_kv_sf,
         kv_hidden,
         output,
         q_topk_indices,
         q_pool_block_ids,
         publish_compressed=True,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
+        pad_outputs=True,
         index_scales=index_cache_scale,
+        positions=positions,
     )
 
 
@@ -511,7 +535,7 @@ def l3_prefill_c1a_full(
     # Compressed cache publication.
     compressed_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_write_slots: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT64],
+    compressed_write_slots: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
     index_block_table: pl.Tensor[[RANKS_DYN, B_DYN, TABLE_DYN], pl.INT32],
     window_cache: pl.InOut[pl.Tensor[[RANKS_DYN, ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     # Compressed and index caches.
@@ -602,8 +626,8 @@ def prefill_c1a_full_cp(
     w_index_q_scale: pl.Tensor[[Q_LORA // 32, INDEX_H * INDEX_DIM], pl.FP8E8M0, pl.MX_B_NN],
     w_index_score: pl.Tensor,
     # Local Q metadata.
-    q_rope_cos: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
-    q_rope_sin: pl.Tensor[[LOCAL_T_DYN, ROPE_DIM // 2], pl.FP32],
+    q_rope_cos: pl.Tensor,
+    q_rope_sin: pl.Tensor,
     history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
     main_slots: pl.Tensor[[MAIN_DYN], pl.INT32],
     kv_work: pl.Tensor,
@@ -614,19 +638,20 @@ def prefill_c1a_full_cp(
     index_klen: pl.Tensor[[LOCAL_T_DYN], pl.INT32],
     q_token_count: pl.Scalar[pl.INT32],
     # Global KV metadata and cache.
-    kv_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    kv_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    kv_rope_cos: pl.Tensor,
+    kv_rope_sin: pl.Tensor,
     kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     # Compressed cache publication.
-    compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    compressed_rope_cos: pl.Tensor,
+    compressed_rope_sin: pl.Tensor,
+    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     # Compressed and index caches.
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     index_cache: pl.Tensor,
-    index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
+    index_kv: pl.Tensor,
+    index_kv_sf: pl.Tensor,
     # CP communication and row restoration.
     cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
     cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
@@ -640,8 +665,11 @@ def prefill_c1a_full_cp(
     q_pool_block_ids: pl.Tensor[[LOCAL_T_DYN, POOL_TILE], pl.INT32],
     mhc_payload: pl.Tensor,
     mhc_scales: pl.Tensor,
+    pad_outputs: pl.constexpr,
     index_scales: pl.Tensor,
     publish_compressed: pl.constexpr,
+    q_positions: pl.Tensor,
+    global_positions: pl.Tensor,
 ):
     """Publish encoder KV when needed, then select and attend to compressed rows for local queries."""
     q_capacity = pl.tensor.dim(q_hidden, 0)
@@ -651,7 +679,8 @@ def prefill_c1a_full_cp(
     index_ready = pl.array.create(1, pl.TASK_ID)
 
     window_epoch = attention_epoch
-    zero_bf16_padding(q_hidden, q_token_count)
+    if pad_outputs:
+        zero_bf16_padding(q_hidden, q_token_count)
     if publish_compressed:
         index_ready[0] = pl.system.task_invalid()
         if kv_token_count > 0:
@@ -661,6 +690,7 @@ def prefill_c1a_full_cp(
                 compressed_cache, index_cache, q_token_count, kv_token_count,
                 cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 index_scales=index_scales,
+                positions=global_positions,
             )
             index_ready[0] = published
             window_epoch = pl.cast(attention_epoch + 1, pl.INT32)
@@ -673,6 +703,7 @@ def prefill_c1a_full_cp(
         projected, q_token_count, q_capacity, wkv_norm, q_rope_cos, q_rope_sin,
         kv_write_slots, kv_token_count, history_slots, window_cache, kv_work,
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, window_epoch,
+        rope_positions=q_positions,
     )
     window_ready[0] = gathered
     if not publish_compressed:
@@ -685,16 +716,16 @@ def prefill_c1a_full_cp(
 
     if q_token_count > 0:
         index_total_k = pl.tensor.dim(main_slots, 0)
-        index_kv, index_kv_sf = load_prefill_kv_native(
-            main_slots, index_cache, index_total_k, sparse=False, pool=True,
-            index_scales=index_scales,
-        )
+        # The dense scorer also needs short rows to build the candidate pool.
+        gather_prefill_kv(main_slots, index_cache, index_scales, index_kv, index_kv_sf)
+        dense_sf = index_kv_sf[:2 * index_total_k, :]
         query_tile = dense_prefill_tile(index_total_k)
         for start in pl.range(0, q_token_count, query_tile):
             active = pl.min(query_tile, q_token_count - start)
             end = start + active
-            chunk_cos = q_rope_cos[start:end, :]
-            chunk_sin = q_rope_sin[start:end, :]
+            chunk_cos = q_rope_cos
+            chunk_sin = q_rope_sin
+            chunk_positions = q_positions[start:start + active]
             chunk_topk = q_topk_indices[start:end, :]
             q_rows = (active + 255) // 256 * 256
             q = pl.create_tensor([q_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
@@ -702,9 +733,10 @@ def prefill_c1a_full_cp(
             qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, q, active, LOCAL_H * HEAD_DIM, 0, 128, 256, 128, 24)
             _selected = prefill_c1a_index_chunk(
                 qb_payload, qb_scales, q_hidden[start:end, :], chunk_cos, chunk_sin,
-                w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
+                w_index_q, w_index_q_scale, w_index_score, index_kv, dense_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],
                 index_total_k, q_pool_block_ids[start:end, :], chunk_topk, active,
+                positions=chunk_positions,
             )
             indices = merged_work[start:end, :]
             _merged = merge_prefill_indices(
@@ -715,14 +747,14 @@ def prefill_c1a_full_cp(
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
             prefill_mla(
                 q, indices, kv_work, attn_sink,
-                chunk_cos, chunk_sin, payload, scales, active,
+                chunk_cos, chunk_sin, chunk_positions, payload, scales, active,
             )
             _chunk_output, _projection_done = o_proj(
                 payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
                 output[start:end, :], active, prefill=True,
             )
 
-    if q_token_count < q_capacity:
+    if q_token_count < q_capacity and (pad_outputs or q_token_count == 0):
         # Empty shards must finish the gather and cache publication before retiring peer signals.
         padding_workers = pl.min(q_capacity - q_token_count, pl.system.available_aiv_count())
         with pl.spmd(padding_workers, name_hint="prefill_c1a_full_cp_zero_padding", deps=[window_ready[0], index_ready[0]]):
@@ -791,7 +823,7 @@ def l2_prefill_c1a_full_cp(
     # Compressed cache publication.
     compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    compressed_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     # CP communication and row restoration.
     cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
@@ -840,6 +872,11 @@ def l2_prefill_c1a_full_cp(
         next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
         mhc_payload, mhc_scales,
     )
+    q_positions = rope_row_ids(pl.tensor.dim(q_rope_cos, 0))
+    global_positions = rope_row_ids(pl.tensor.dim(compressed_rope_cos, 0))
+    index_rows = pl.tensor.dim(main_slots, 0)
+    index_kv = pl.create_tensor([index_rows, 64], dtype=pl.UINT8)
+    index_kv_sf = pl.create_tensor([2 * index_rows, 2], dtype=pl.UINT8)
     prefill_c1a_full_cp(
         kv_hidden, wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -850,12 +887,14 @@ def l2_prefill_c1a_full_cp(
         q_window_indices, index_ks, index_ke, index_klen, q_tokenactive,
         kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive, window_cache,
         compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
-        compressed_cache, index_cache, index_block_table,
+        compressed_cache, index_cache, index_kv, index_kv_sf,
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
         output, q_topk_indices, q_pool_block_ids,
         publish_compressed=True,
         mhc_payload=mhc_payload, mhc_scales=mhc_scales,
+        pad_outputs=True,
         index_scales=index_cache_scale,
+        q_positions=q_positions, global_positions=global_positions,
     )
     retire_prefill_signals(output, cp_hidden_arrived, cp_group_base, cp_rank, group_size=CP_SIZE, projected=True)
 
@@ -917,7 +956,7 @@ def l3_prefill_c1a_full_cp(
     # Compressed cache publication.
     compressed_rope_cos: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
     compressed_rope_sin: pl.Tensor[[RANKS_DYN, T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_write_slots: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT64],
+    compressed_write_slots: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
     index_block_table: pl.Tensor[[RANKS_DYN, B_DYN, TABLE_DYN], pl.INT32],
     kv_restore_indices: pl.Tensor[[RANKS_DYN, T_DYN], pl.INT32],
     attention_epoch: pl.Scalar[pl.INT32],
@@ -1113,6 +1152,24 @@ def golden_c1a_prefill(tensors, *, mode="full"):
                     tensors["q_pool_block_ids"][rank, :indices.numel()] = result["pool_block_ids"][indices.long()]
 
 
+def prefill_c1a_store_slots(slots: torch.Tensor, cache_rows: int) -> torch.Tensor:
+    """Pack one rank's INT32 write slots for both main KV and Index K in full encoder order.
+
+    Mask inactive tokens with -1 before calling. Only the last active writer of each
+    physical cache row keeps its slot, even when the decoder replays only a suffix.
+    """
+    if slots.ndim != 1 or slots.dtype not in (torch.int32, torch.int64):
+        raise ValueError("C1A write slots must be an integer vector")
+    if not 0 < cache_rows <= 1 << 31:
+        raise ValueError("C1A physical rows must fit signed INT32 slots")
+    # Check bounds before narrowing. Skip the sort for sequential page tables.
+    writers = torch.where((slots >= 0) & (slots <= cache_rows - 1), slots, -1).to(torch.int32)
+    if (writers[1:] <= writers[:-1]).any():
+        ordered, indices = writers.sort(stable=True)
+        writers[indices[:-1][ordered[:-1] == ordered[1:]]] = -1
+    return writers
+
+
 def build_c1a_specs(args, entry, *, mode="full"):
     """Build C1A operands and lazy DP/CP fixtures for all supported modes."""
     import math
@@ -1287,7 +1344,9 @@ def build_c1a_specs(args, entry, *, mode="full"):
                 inputs["q_gathered_indices"] = torch.where(selected < klen[:, None], selected + ks[:, None], -1)
                 inputs["kv_token_count"] = torch.tensor([active], dtype=torch.int32)
                 inputs["kv_write_slots"] = prefill_store_tail(inputs["kv_write_slots"], query_lengths[dp_rank])
-                inputs["compressed_write_slots"][active:] = -1
+                write_slots = inputs["compressed_write_slots"]
+                write_slots[active:] = -1
+                inputs["compressed_write_slots"] = prefill_c1a_store_slots(write_slots, compressed_pages * 128)
                 rows = prefill_head_tail_rows([active], CP_SIZE)
                 restore = torch.full((tokens,), -1, dtype=torch.int32)
                 for rank, indices in enumerate(rows):
@@ -1364,7 +1423,7 @@ def build_c1a_specs(args, entry, *, mode="full"):
         TensorSpec("window_cache", [ranks, window_pages, 128, 1, WINDOW_CACHE_BYTES], torch.uint8),
         TensorSpec("compressed_rope_cos", [ranks, tokens, ROPE_DIM // 2], torch.float32),
         TensorSpec("compressed_rope_sin", [ranks, tokens, ROPE_DIM // 2], torch.float32),
-        TensorSpec("compressed_write_slots", [ranks, tokens], torch.int64),
+        TensorSpec("compressed_write_slots", [ranks, tokens], torch.int32),
         TensorSpec("compressed_cache", [ranks, compressed_pages, 128, 1, COMPRESSED_CACHE_BYTES], torch.uint8),
         TensorSpec("index_cache", [ranks, compressed_pages, 128, 1, INDEX_DIM // 2], torch.uint8),
         TensorSpec("index_cache_scale", [ranks, compressed_pages, 128, 1, INDEX_DIM // INDEX_CACHE_GROUP], mx),

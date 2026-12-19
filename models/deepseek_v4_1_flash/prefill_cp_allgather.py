@@ -152,6 +152,7 @@ def prefill_cp_gather_hc(
     group_base: pl.Scalar[pl.INT32],
     cp_rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
+    local_active: pl.Scalar[pl.INT32],
     ready: pl.Scalar[pl.TASK_ID],
     previous_gather: pl.Scalar[pl.TASK_ID],
     group_size: pl.constexpr,
@@ -159,7 +160,7 @@ def prefill_cp_gather_hc(
     mix_width: pl.constexpr,
     cast_hidden: pl.constexpr,
 ):
-    """Gather local HC shards into scheduler order using the CP restoration map."""
+    """Publish live HC rows and restore them using the physical shard stride."""
     local_rows = pl.tensor.dim(local_hidden, 0)
     rows = pl.tensor.dim(hidden, 0)
     hidden_width = streams * D
@@ -169,7 +170,7 @@ def prefill_cp_gather_hc(
     padded_pre = pl.create_tensor([local_rows, mx_width], dtype=pl.FP32)
     with pl.spmd(1, name_hint="cp_hc_pack", deps=[ready]) as packed:
         writer = pl.tile.get_block_idx()
-        for row in pl.range(writer, local_rows):
+        for row in pl.range(writer, local_active):
             for lane in pl.range(mx_width):
                 value = pl.cast(0.0, pl.FP32)
                 if lane < mix_width:
@@ -178,10 +179,11 @@ def prefill_cp_gather_hc(
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="cp_hc_reuse", deps=[packed, previous_gather]) as reusable:
         for peer in pl.range(group_size):
             pld.system.wait(arrived, offsets=[peer, 0], expected=(epoch - 1) * 2, cmp=pld.WaitCmp.Ge)
-    publish_workers = pl.max(1, pl.min(local_rows, pl.min(32, pl.system.available_aiv_count())))
+    # Empty ranks publish no rows but still take part in both notification rounds.
+    publish_workers = pl.max(1, pl.min(local_active, pl.min(32, pl.system.available_aiv_count())))
     with pl.spmd(publish_workers, name_hint="cp_hc_publish", deps=[reusable]) as published:
         worker = pl.tile.get_block_idx()
-        for row in pl.range(worker, local_rows, publish_workers):
+        for row in pl.range(worker, local_active, publish_workers):
             for column in pl.range(0, hidden_width, D):
                 published_value = pl.tile.load(local_flat, [row, column], [1, D])
                 if cast_hidden:

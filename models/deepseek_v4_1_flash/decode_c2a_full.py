@@ -73,8 +73,6 @@ def decode_c2a_full(
     wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
     wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
     wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
@@ -87,8 +85,6 @@ def decode_c2a_full(
     index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0],
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
-    compressed_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    compressed_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
     compressor_wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     compressor_wgate: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     query_start_loc: pl.Tensor[[Q_START_DYN], pl.INT32],
@@ -116,7 +112,7 @@ def decode_c2a_full(
         query_width=LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH,
     )
     pack_projected_index_query(
-        projected_query, rope_cos, rope_sin, index_query, index_query_scale, num_tokens,
+        projected_query, qkv_rope_table, qkv_positions, index_query, index_query_scale, num_tokens,
     )
     project_index_weights(x_norm, index_weights_proj, index_weights, num_tokens)
 
@@ -130,19 +126,20 @@ def decode_c2a_full(
     c2a_compressor_publish(
         compressor_kv, compressor_score, query_start_loc, position_ids, token_to_req_indices,
         state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
-        compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache, partition="request",
+        qkv_rope_table, qkv_rope_table, compressed_slots, compressed_cache,
+        rope_positions=position_ids, rope_position_offset=-1,
     )
 
     decode_c2a_indexer(
         index_query, index_query_scale, index_weights, latent, index_wk, index_norm_weight,
-        compressed_rope_cos, compressed_rope_sin,
+        qkv_rope_table, position_ids,
         compressed_slots, index_cache, index_cache_scale, index_block_table, token_to_req_indices,
         compressed_lens, metadata, topk_indices, num_tokens,
     )
 
     attn_payload, attn_scales = decode_mla(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
+        attn_sink, qkv_rope_table, qkv_positions, num_tokens, INDEX_TOPK,
     )
     o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
@@ -227,9 +224,9 @@ def l2_decode_c2a_full(
     )
     decode_c2a_full(
         x_norm, payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
-        rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
+        qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
         compressed_cache, token_to_req_indices, compressed_lens, index_cache, index_cache_scale,
-        index_block_table, position_ids, compressed_rope_cos, compressed_rope_sin, compressor_wkv,
+        index_block_table, position_ids, compressor_wkv,
         compressor_wgate, query_start_loc, state_block_table, state_cache, compressor_norm_weight,
         compressed_slots, index_wk, index_norm_weight, index_weights_proj, topk_indices, output,
         num_tokens,
@@ -665,7 +662,11 @@ def build_c2a_specs(
     fixture_names = None
     if param_names is None:
         fixture_names = decode_qkv_fixture_names(l3_decode_c2a_full.param_names, indexed=True)
-        param_names = decode_attention_fixture_inputs(fixture_names)
+        param_names = decode_attention_fixture_inputs(fixture_names, resident_rope=True)
+    if "qkv_rope_table" in param_names:
+        # Cache publication uses absolute positions, including the preceding pair start.
+        values["qkv_rope_table"] = torch.cat((freqs_cos, freqs_sin), dim=1)
+        values["qkv_positions"] = values["position_ids"]
     specs = [
         TensorSpec(name, list(values[name].shape), values[name].dtype, init_value=partial(torch.clone, values[name]))
         for name in param_names if name != "num_tokens"
@@ -726,7 +727,8 @@ if __name__ == "__main__":
     fixture_names = decode_qkv_fixture_names(host.param_names, indexed=True)
     specs = build_c2a_specs(
         "full", args.tokens, args.requests, args.seed, args.case,
-        start_pos=args.startpos, query_lens=args.query_lens, param_names=decode_attention_fixture_inputs(fixture_names),
+        start_pos=args.startpos, query_lens=args.query_lens,
+        param_names=decode_attention_fixture_inputs(fixture_names, resident_rope=True),
     )
     specs = build_decode_attention_hc_specs(specs, fixture_names, args.seed)
     specs, replay, replay_dir, reference = prepare_decode_qkv_specs(

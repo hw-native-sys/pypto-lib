@@ -23,11 +23,11 @@ from quant import dequantize_mxfp4_cache
 
 
 D = M.hidden_size
-ROPE_HALF = M.qk_rope_head_dim // 2
 MAX_REQUEST_KEYS = M.max_position_embeddings
 METADATA_ALIGNMENT = 512
 
 MQA_LOGITS = indexer_source("SCORE")
+C1A_LOGITS = indexer_source("C1A_SCORE")
 MQA_METADATA = indexer_source("METADATA")
 CANDIDATE_BLOCKS = indexer_source("CANDIDATES")
 GATHER = indexer_source("GATHER")
@@ -38,6 +38,25 @@ GATHER = indexer_source("GATHER")
     aiv_source=MQA_LOGITS, dual_aiv_dispatch=True, include_dirs=LI_INCLUDES,
 )
 def _prefill_dense_score(
+    q: pl.Tensor,
+    sf_q: pl.Tensor,
+    kv: pl.Tensor,
+    kv_sf: pl.Tensor,
+    weights: pl.Tensor,
+    ks: pl.Tensor,
+    ke: pl.Tensor,
+    logits: pl.Out[pl.Tensor],
+    num_q_tokens: pl.Scalar[pl.INT32],
+    num_kv_tokens: pl.Scalar[pl.INT32],
+) -> pl.Tensor:
+    ...
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=C1A_LOGITS,
+    aiv_source=C1A_LOGITS, dual_aiv_dispatch=True, include_dirs=LI_INCLUDES,
+)
+def _prefill_dense_score_c1a(
     q: pl.Tensor,
     sf_q: pl.Tensor,
     kv: pl.Tensor,
@@ -155,6 +174,7 @@ def publish_c1a_index_key(
     latent: pl.Tensor, weight: pl.Tensor, norm: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
     slots: pl.Tensor, cache: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], capacity: pl.Scalar[pl.INDEX],
     index_scales: pl.Tensor,
+    positions: pl.Tensor,
 ):
     """Keep the restored projection extent and return the publication task for CP scratch reuse."""
     projected = pl.create_tensor([capacity, INDEX_DIM], dtype=pl.BF16)
@@ -163,7 +183,9 @@ def publish_c1a_index_key(
     flat = pl.reshape(cache, [pl.tensor.dim(cache, 0) * rows * pl.tensor.dim(cache, 3)])
     workers = pl.max(1, pl.min(num_tokens, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_k_publish") as published:
-        publish_index_rows(projected, norm, cosine, sine, slots, index_scales, flat, num_tokens, rows)
+        publish_index_rows(
+            projected, norm, cosine, sine, slots, positions, index_scales, flat, num_tokens, rows,
+        )
     return published
 
 
@@ -171,24 +193,43 @@ def publish_c1a_index_key(
 def publish_c2a_index_key(
     latent: pl.Tensor, weight: pl.Tensor, norm: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
     slots: pl.Tensor, cache: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID],
-    index_scales: pl.Tensor,
+    index_scales: pl.Tensor, positions: pl.Tensor,
 ):
-    """Order the index page update after compressed cache publication."""
+    """Project and publish the same rows as the compressed KV writer.
+
+    Compact INT32 slots have one writer per valid slot. Token-aligned INT64
+    slots retain page ownership and token order for repeated writes.
+    """
     rows = pl.tensor.dim(cache, 1)
     flat = pl.reshape(cache, [pl.tensor.dim(cache, 0) * rows * pl.tensor.dim(cache, 3)])
-    tokens = pl.tensor.dim(latent, 0)
-    projected = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
-    index_projection(latent, weight, projected, num_tokens)
+    projection_rows = (pl.cast(num_tokens, pl.INDEX) + 63) // 64 * 64
+    projection = pl.create_tensor([projection_rows, INDEX_DIM], dtype=pl.BF16)
+    projected = index_projection(latent, weight, projection, num_tokens)
     workers = pl.max(1, pl.min(num_tokens, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_k_publish", deps=[ready]) as published:
-        publish_index_rows(projected, norm, cosine, sine, slots, index_scales, flat, num_tokens, rows)
+        publish_index_rows(
+            projected, norm, cosine, sine, slots, positions, index_scales, flat, num_tokens, rows,
+        )
     return published
+
+
+@pl.jit.inline(auto_scope=False)
+def gather_prefill_kv(
+    main_slots: pl.Tensor, index_cache: pl.Tensor, index_scales: pl.Tensor, kv: pl.Tensor, kv_sf: pl.Tensor,
+):
+    """Gather into caller-owned storage so the C1A source can share keys with later layers."""
+    total_k = pl.tensor.dim(kv, 0)
+    page_rows = pl.tensor.dim(index_cache, 1)
+    key_cache = pl.reshape(index_cache, [pl.tensor.dim(index_cache, 0) * page_rows * pl.tensor.dim(index_cache, 3)])
+    workers = pl.min(pl.system.available_aiv_count(), (total_k + 63) // 64)
+    with pl.spmd(workers, name_hint="prefill_gather_index_rows"):
+        _gather_index_rows(index_scales, main_slots, key_cache, kv, kv_sf, total_k)
 
 
 @pl.jit.inline(auto_scope=False)
 def load_prefill_kv_native(
     main_slots: pl.Tensor, index_cache: pl.Tensor, total_k: pl.Scalar[pl.INDEX],
-    index_scales: pl.Tensor, sparse: pl.constexpr, pool: pl.constexpr,
+    index_scales: pl.Tensor, sparse: pl.constexpr,
 ):
     """Gather the scorer's keys and scales only on paths that consume logits."""
     kv = pl.create_tensor([total_k, 64], dtype=pl.UINT8)
@@ -196,13 +237,8 @@ def load_prefill_kv_native(
         kv_sf = pl.create_tensor([total_k, 4], dtype=pl.UINT8)
     else:
         kv_sf = pl.create_tensor([2 * total_k, 2], dtype=pl.UINT8)
-    # C1A Full also scores short rows to build its candidate pool.
-    if pool or total_k > INDEX_TOPK:
-        page_rows = pl.tensor.dim(index_cache, 1)
-        key_cache = pl.reshape(index_cache, [pl.tensor.dim(index_cache, 0) * page_rows * pl.tensor.dim(index_cache, 3)])
-        workers = pl.min(pl.system.available_aiv_count(), (total_k + 63) // 64)
-        with pl.spmd(workers, name_hint="prefill_gather_index_rows"):
-            _gather_index_rows(index_scales, main_slots, key_cache, kv, kv_sf, total_k)
+    if total_k > INDEX_TOPK:
+        gather_prefill_kv(main_slots, index_cache, index_scales, kv, kv_sf)
     return kv, kv_sf
 
 
@@ -215,15 +251,15 @@ def _prefill_sparse_workers(num_tokens: pl.Scalar[pl.INT32]):
 
 @pl.jit.inline(auto_scope=False)
 def prefill_sparse_metadata_bytes(
-    tokens: pl.Scalar[pl.INDEX], max_blocks: pl.Scalar[pl.INDEX], num_tokens: pl.Scalar[pl.INT32],
+    tokens: pl.Scalar[pl.INDEX], max_blocks: pl.Scalar[pl.INDEX],
 ):
-    """Byte size of the sparse schedule metadata buffer for one query chunk (same layout as the prepare)."""
+    """Aligned storage for a reusable sparse schedule, including its query chunk header."""
     split_count = tokens * ((max_blocks + 63) // 64)
     physical_offset = (METADATA_ALIGNMENT + tokens * 8 + 511) // 512 * 512
     outputs_offset = (physical_offset + tokens * max_blocks * 4 + 511) // 512 * 512
     schedule_offset = (outputs_offset + split_count * 48 + 511) // 512 * 512
-    ai_cores = _prefill_sparse_workers(num_tokens)
-    return schedule_offset + (ai_cores + 1) * 8
+    # At most 32 workers need 33 eight-byte boundaries. Align the next chunk's header.
+    return schedule_offset + METADATA_ALIGNMENT
 
 
 @pl.jit.inline(auto_scope=False)
@@ -231,6 +267,7 @@ def prefill_index_query(
     qb_payload: pl.Tensor, qb_scales: pl.Tensor, hidden: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
     w_index_q: pl.Tensor, w_index_q_scale: pl.Tensor, w_index_score: pl.Tensor,
     query_scale: pl.Tensor, active: pl.Scalar[pl.INT32],
+    positions: pl.Tensor,
 ):
     """Project the shared Q latent and unscaled head weights. The caller chooses the scale layout."""
     rows = (active + 127) // 128 * 128
@@ -240,11 +277,9 @@ def prefill_index_query(
         128, 256, 128, 32,
     )
     query = pl.create_tensor([active, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
-    index_q_postprocess(
-        pl.slice(projected, [active, INDEX_H * INDEX_DIM], [0, 0]),
-        pl.slice(cosine, [active, ROPE_HALF], [0, 0]), pl.slice(sine, [active, ROPE_HALF], [0, 0]),
-        query, query_scale, active, INDEX_H * INDEX_DIM,
-    )
+    active_q = pl.slice(projected, [active, INDEX_H * INDEX_DIM], [0, 0])
+    index_q_postprocess(active_q, cosine, sine, query, query_scale, active, INDEX_H * INDEX_DIM,
+                        positions)
     weights = pl.create_tensor([active, INDEX_H], dtype=pl.BF16)
     # Create the view before entering the projection's SPMD scope.
     active_hidden = pl.slice(hidden, [active, D], [0, 0])
@@ -271,6 +306,7 @@ def _prefill_dense_logits(
     ke: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     num_kv_tokens: pl.Scalar[pl.INT32],
+    split_kv: pl.constexpr,
 ):
     """Run the dense FP4 MQA kernel; returns (logits, scored task id).
 
@@ -281,13 +317,22 @@ def _prefill_dense_logits(
     # Stores are relative to ks. Only the scheduler needs the aggregate key count.
     logits_width = (pl.min(num_kv_tokens, MAX_REQUEST_KEYS) + 255) // 256 * 256
     logits = pl.create_tensor([tokens, logits_width], dtype=pl.BF16)
-    # Each mixed block covers 8 * 64 / 32 = 16 queries.
+    # Only C1A shares a query block across groups. C2A retains the Q-only launch and kernel.
     blocks = pl.max(1, (tokens + 15) // 16)
-    workers = pl.min(blocks, pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2))
-    with pl.spmd(workers, name_hint="prefill_dense_logits") as scored:
-        logits = _prefill_dense_score(
-            query, query_scale, kv, kv_sf, weights, ks, ke, logits, num_tokens, num_kv_tokens,
-        )
+    available = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
+    if split_kv:
+        kv_tiles = (num_kv_tokens + 511) // 512
+        workers = pl.min(available, pl.max(1, blocks * kv_tiles))
+        with pl.spmd(workers, name_hint="prefill_dense_logits_c1a") as scored:
+            logits = _prefill_dense_score_c1a(
+                query, query_scale, kv, kv_sf, weights, ks, ke, logits, num_tokens, num_kv_tokens,
+            )
+    else:
+        workers = pl.min(blocks, available)
+        with pl.spmd(workers, name_hint="prefill_dense_logits") as scored:
+            logits = _prefill_dense_score(
+                query, query_scale, kv, kv_sf, weights, ks, ke, logits, num_tokens, num_kv_tokens,
+            )
     return logits, scored
 
 
@@ -310,7 +355,9 @@ def score_prefill_dense_native(
     Returns the selection task id; ``output`` is written in place.
     """
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
-    logits, scored = _prefill_dense_logits(query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, num_kv_tokens)
+    logits, scored = _prefill_dense_logits(
+        query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, num_kv_tokens, split_kv=False,
+    )
     with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]) as selected:
         _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
     return selected
@@ -331,12 +378,17 @@ def score_prefill_dense_pool_native(
     num_tokens: pl.Scalar[pl.INT32],
     num_kv_tokens: pl.Scalar[pl.INT32],
 ):
-    """Dense logits, then candidate block-max/TopK for the reindex layers, then token TopK (``offset = ks``).
+    """Select token TopK (``offset = ks``) and the Reindex block pool independently from dense logits.
 
     Returns the selection task id; ``output`` and ``pool_ids`` are written in place.
     """
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
-    logits, scored = _prefill_dense_logits(query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, num_kv_tokens)
+    logits, scored = _prefill_dense_logits(
+        query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, num_kv_tokens, split_kv=True,
+    )
+    # MLA consumes token IDs directly. The independent block pool is first needed by Reindex.
+    with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]) as selected:
+        _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
     # Include the partial block at the causal boundary.
     row_keys = pl.min(num_kv_tokens, MAX_REQUEST_KEYS)
     block_count = pl.max(1, (row_keys + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE)
@@ -347,13 +399,11 @@ def score_prefill_dense_pool_native(
         candidate_block_max(
             logits, klen, block_scores, valid_blocks, CANDIDATE_BLOCK_SIZE, num_tokens,
         )
-    with pl.spmd(workers, name_hint="prefill_candidate_select", deps=[blocked]) as pooled:
+    with pl.spmd(workers, name_hint="prefill_candidate_select", deps=[blocked]):
         pool_ids = deep_select(
             block_scores, valid_blocks, valid_blocks, pool_ids,
             CANDIDATE_TOPK_BLOCKS, num_tokens, 0,
         )
-    with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored, pooled]) as selected:
-        _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
     return selected
 
 
@@ -369,44 +419,50 @@ def score_prefill_sparse_native(
     klen: pl.Tensor,
     pool_ids: pl.Tensor,
     metadata: pl.Tensor,
-    absolute_blocks: pl.Tensor,
     compact_lens: pl.Tensor,
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     num_kv_tokens: pl.Scalar[pl.INT32],
+    prepare_candidates: pl.Scalar[pl.INT32],
 ):
     """Sparse BF16 logits over the compact candidate KV, TopK, then restore with ``+ ks``.
 
     Returns the restore task id; ``output`` is written in place.
     """
     tokens = num_tokens
-    max_blocks = pl.tensor.dim(absolute_blocks, 1)
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
-    metadata_cores = pl.min((num_tokens + 3) // 4, pl.system.available_aiv_count())
-    schedule_cores = pl.min(metadata_cores, (num_tokens + 511) // 512)
     ai_cores = _prefill_sparse_workers(num_tokens)
-    physical_offset = (METADATA_ALIGNMENT + tokens * 8 + 511) // 512 * 512
-    outputs_offset = (physical_offset + tokens * max_blocks * 4 + 511) // 512 * 512
-    split_count = tokens * ((max_blocks + 63) // 64)
-    schedule_offset = (outputs_offset + split_count * 48 + 511) // 512 * 512
-    with pl.spmd(workers, name_hint="prefill_absolute_blocks") as compacted:
-        _prepare_candidate_blocks(
-            pool_ids, ks, ke, klen, absolute_blocks, compact_lens, num_tokens, num_kv_tokens,
-        )
-    with pl.spmd(metadata_cores, name_hint="prefill_sparse_produce", deps=[compacted]) as produced:
-        _prefill_sparse_prepare(
-            absolute_blocks, ks, compact_lens, metadata, num_tokens, max_blocks,
-            physical_offset, outputs_offset, schedule_offset, metadata_cores, schedule_cores, ai_cores, 0,
-        )
-    with pl.spmd(schedule_cores, name_hint="prefill_sparse_schedule", deps=[produced]) as scheduled:
-        _prefill_sparse_prepare(
-            absolute_blocks, ks, compact_lens, metadata, num_tokens, max_blocks,
-            physical_offset, outputs_offset, schedule_offset, metadata_cores, schedule_cores, ai_cores, 1,
-        )
+    ready = pl.system.task_invalid()
+    if prepare_candidates != 0:
+        # The candidate pool and query ranges stay fixed across the reindex layers.
+        # Only the schedule and compact lengths survive the first score.
+        max_blocks = CANDIDATE_TOPK_BLOCKS
+        absolute_blocks = pl.create_tensor([tokens, max_blocks], dtype=pl.INT32)
+        metadata_cores = pl.min((num_tokens + 3) // 4, pl.system.available_aiv_count())
+        schedule_cores = pl.min(metadata_cores, (num_tokens + 511) // 512)
+        physical_offset = (METADATA_ALIGNMENT + tokens * 8 + 511) // 512 * 512
+        outputs_offset = (physical_offset + tokens * max_blocks * 4 + 511) // 512 * 512
+        split_count = tokens * ((max_blocks + 63) // 64)
+        schedule_offset = (outputs_offset + split_count * 48 + 511) // 512 * 512
+        with pl.spmd(workers, name_hint="prefill_absolute_blocks") as compacted:
+            _prepare_candidate_blocks(
+                pool_ids, ks, ke, klen, absolute_blocks, compact_lens, num_tokens, num_kv_tokens,
+            )
+        with pl.spmd(metadata_cores, name_hint="prefill_sparse_produce", deps=[compacted]) as produced:
+            _prefill_sparse_prepare(
+                absolute_blocks, ks, compact_lens, metadata, num_tokens, max_blocks,
+                physical_offset, outputs_offset, schedule_offset, metadata_cores, schedule_cores, ai_cores, 0,
+            )
+        with pl.spmd(schedule_cores, name_hint="prefill_sparse_schedule", deps=[produced]) as scheduled:
+            _prefill_sparse_prepare(
+                absolute_blocks, ks, compact_lens, metadata, num_tokens, max_blocks,
+                physical_offset, outputs_offset, schedule_offset, metadata_cores, schedule_cores, ai_cores, 1,
+            )
+        ready = scheduled
     logits = pl.create_tensor([tokens, CANDIDATE_TOKENS], dtype=pl.BF16)
-    with pl.spmd(ai_cores, name_hint="prefill_sparse_logits", deps=[scheduled]) as scored:
+    with pl.spmd(ai_cores, name_hint="prefill_sparse_logits", deps=[ready]) as scored:
         logits = _prefill_sparse_score(query, query_scale, kv, kv_sf, weights, metadata, logits, num_kv_tokens)
-    with pl.spmd(workers, name_hint="prefill_sparse_select", deps=[scored, compacted]) as selected:
+    with pl.spmd(workers, name_hint="prefill_sparse_select", deps=[scored]) as selected:
         output = deep_select(logits, compact_lens, compact_lens, output, INDEX_TOPK, num_tokens, 0)
     with pl.spmd(workers, name_hint="prefill_restore", deps=[selected]) as restored:
         _restored_output = restore_candidate_indices(

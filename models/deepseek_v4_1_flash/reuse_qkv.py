@@ -25,10 +25,10 @@ def _reuse_abi(
     fn: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm: pl.Tensor,
     qa: pl.Tensor, sa: pl.Tensor, kv: pl.Tensor, sk: pl.Tensor, qnorm: pl.Tensor,
     qb: pl.Tensor, sb: pl.Tensor, knorm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-    slots: pl.Tensor, history: pl.Tensor, window: pl.InOut[pl.Tensor],
+    slots: pl.Tensor, history: pl.Tensor, positions: pl.Tensor, window: pl.InOut[pl.Tensor],
     next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor], next_post: pl.Out[pl.Tensor],
     next_mix: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
-    workspace: pl.Out[pl.Tensor], scales: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
+    scratch: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
     kv_work: pl.Out[pl.Tensor],
 ):
     ...
@@ -73,36 +73,38 @@ def reuse_mhc_qkv(
     kv: pl.Tensor, sk: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
     qnorm: pl.Tensor, qb: pl.Tensor, sb: pl.Tensor[[Q_LORA // 32, Q_WIDTH], pl.FP8E8M0, pl.MX_B_NN],
     knorm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
-    slots: pl.Tensor, history: pl.Tensor, window: pl.InOut[pl.Tensor],
+    slots: pl.Tensor, history: pl.Tensor, positions: pl.Tensor, window: pl.InOut[pl.Tensor],
     next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor], next_post: pl.Out[pl.Tensor],
     next_mix: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
-    scales: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor], kv_work: pl.Out[pl.Tensor],
+    query: pl.Out[pl.Tensor], kv_work: pl.Out[pl.Tensor],
 ):
     """Project live rows on 32 clusters and publish only the window prefix of KV."""
     rows = pl.tensor.dim(previous, 0)
+    # Share one tensor slot for HC scales and the HC/projection workspace.
+    # This leaves room for positions within the 32-tensor limit.
+    pitch = (rows + 255) // 256 * 256
+    width = Q_LORA + HEAD_DIM
+    if rows == 2048:
+        width = 2112
+    scratch = pl.create_tensor([D // 64 + width, pitch], dtype=pl.INT16)
     if rows == 140:
-        workspace = pl.create_tensor([140 * 896], dtype=pl.FP32)
         with pl.spmd(32, sync_start=True, name_hint="reuse_mhc_qkv_short"):
             _reuse_short(
                 previous, residual, pre, post, mix, fn, scale, base, norm,
-                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, window,
-                next_residual, next_pre, next_post, next_mix, payload, normalized, workspace, scales, query, kv_work,
+                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, positions, window,
+                next_residual, next_pre, next_post, next_mix, payload, normalized, scratch, query, kv_work,
             )
     elif rows == 2048:
-        # Two BF16 batches with a 2112-element stride share the HC workspace.
-        long_workspace = pl.create_tensor([2048 * 1056], dtype=pl.FP32)
         with pl.spmd(32, sync_start=True, name_hint="reuse_mhc_qkv_long"):
             _reuse_long(
                 previous, residual, pre, post, mix, fn, scale, base, norm,
-                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, window,
-                next_residual, next_pre, next_post, next_mix, payload, normalized, long_workspace, scales, query, kv_work,
+                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, positions, window,
+                next_residual, next_pre, next_post, next_mix, payload, normalized, scratch, query, kv_work,
             )
     else:
-        # Reuse the HC workspace for the contiguous 1792-column BF16 projection.
-        compact_workspace = pl.create_tensor([rows * 896], dtype=pl.FP32)
         with pl.spmd(32, sync_start=True, name_hint="reuse_mhc_qkv_compact"):
             _reuse_compact(
                 previous, residual, pre, post, mix, fn, scale, base, norm,
-                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, window,
-                next_residual, next_pre, next_post, next_mix, payload, normalized, compact_workspace, scales, query, kv_work,
+                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, positions, window,
+                next_residual, next_pre, next_post, next_mix, payload, normalized, scratch, query, kv_work,
             )
