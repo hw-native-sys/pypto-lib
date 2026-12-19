@@ -99,46 +99,27 @@ class AdapterValidation(TestCase):
             additional_config={"kernel": kernel},
         )
 
-    def test_async_requires_the_matching_mode_opt_in(self):
+    def test_sync_and_async_need_only_runtime_and_cache(self):
         versions = {"vllm": "0.20.2", "vllm-ascend": "0.20.2rc1"}
         with patch("qwen_model.importlib.metadata.version", side_effect=versions.__getitem__):
-            cases = product(("tmr", "hbg"), (False, True), (False, True), (False, True), (False, True))
-            for runtime, capture, scheduling, eager, graph in cases:
-                with self.subTest(runtime=runtime, capture=capture, scheduling=scheduling, eager=eager, graph=graph):
-                    kernel = {
-                        "runtime": runtime, "cache": "prepared-cache",
-                        "experimental_async_eager": eager, "experimental_async_capture": graph,
-                    }
+            for runtime, capture, scheduling in product(("tmr", "hbg"), (False, True), (False, True)):
+                with self.subTest(runtime=runtime, capture=capture, scheduling=scheduling):
+                    kernel = {"runtime": runtime, "cache": "prepared-cache"}
                     config = self._config(capture=capture, async_scheduling=scheduling, kernel=kernel)
-                    expected = (eager, graph) == (scheduling and not capture, scheduling and capture)
-                    if expected:
-                        validate_config(config, capture=capture)
-                    else:
-                        with self.assertRaises(ValueError):
-                            validate_config(config, capture=capture)
+                    validate_config(config, capture=capture)
 
-    def test_sync_defaults_and_invalid_async_options(self):
+    def test_async_preserves_workload_constraints(self):
         versions = {"vllm": "0.20.2", "vllm-ascend": "0.20.2rc1"}
         with patch("qwen_model.importlib.metadata.version", side_effect=versions.__getitem__):
             for capture in (False, True):
                 kernel = {"runtime": "tmr", "cache": "prepared-cache"}
-                config = self._config(capture=capture, async_scheduling=False, kernel=kernel)
+                config = self._config(capture=capture, async_scheduling=True, kernel=kernel)
                 validate_config(config, capture=capture)
-                config.scheduler_config.async_scheduling = True
-                with self.assertRaises(ValueError):
-                    validate_config(config, capture=capture)
-                flag = "experimental_async_capture" if capture else "experimental_async_eager"
-                for invalid in ("true", "false", 1, None):
-                    with self.subTest(capture=capture, invalid=invalid):
-                        kernel[flag] = invalid
-                        with self.assertRaises(ValueError):
-                            validate_config(config, capture=capture)
-                kernel[flag] = True
                 for field, value in (("enable_chunked_prefill", True), ("max_num_seqs", BATCH - 1)):
                     with self.subTest(field=field):
                         original = getattr(config.scheduler_config, field)
                         setattr(config.scheduler_config, field, value)
-                        with self.assertRaises(ValueError):
+                        with self.assertRaisesRegex(ValueError, "unchunked B16"):
                             validate_config(config, capture=capture)
                         setattr(config.scheduler_config, field, original)
 
@@ -149,8 +130,6 @@ class AdapterValidation(TestCase):
             for mode, capture, scheduling, value in product(("capture", "eager"), flags, flags, (*flags, "true", 1, None)):
                 with self.subTest(mode=mode, capture=capture, scheduling=scheduling, value=value):
                     kernel = {"runtime": "tmr", "cache": "prepared-cache", f"{mode}_overlap": value}
-                    if scheduling:
-                        kernel[f"experimental_async_{'capture' if capture else 'eager'}"] = True
                     config = self._config(capture=capture, async_scheduling=scheduling, kernel=kernel)
                     if type(value) is bool and (not value or ((mode == "capture") == capture and scheduling)):
                         validate_config(config, capture=capture)
@@ -166,7 +145,7 @@ class AdapterValidation(TestCase):
                 mode = "capture" if capture else "eager"
                 kernel = {
                     "runtime": "tmr", "cache": "prepared-cache", "eager_timing": timing,
-                    f"experimental_async_{mode}": scheduling, f"{mode}_overlap": overlap and scheduling,
+                    f"{mode}_overlap": overlap and scheduling,
                 }
                 config = self._config(capture=capture, async_scheduling=scheduling, kernel=kernel)
                 with self.subTest(kernel=kernel):

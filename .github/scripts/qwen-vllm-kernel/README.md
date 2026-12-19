@@ -37,7 +37,7 @@ and, by default, per-step KV checks.
 
 First qualify the workload with the default checks. For a separate timing
 run with trusted inputs, start a fresh Engine with `async_scheduling=True`
-and set `experimental_async_eager`, `eager_overlap` and `eager_timing` to
+and set `eager_overlap` and `eager_timing` to
 `True` in `additional_config["kernel"]`. Keep the same cache, scheduler,
 runtime and requests. Use a PyPTO revision containing #3879 so retiring a
 completed call does not wait for later work on the same stream.
@@ -74,18 +74,12 @@ PyPTO Serving.
 
 ## Scheduling
 
-Synchronous scheduling is the default in `smoke.py`. Pass
-`--async-scheduling` to enable the original framework scheduler. Direct
-callers must set `async_scheduling=True` and the matching boolean in
-`additional_config["kernel"]`:
-
-| Worker | Required opt-in |
-| --- | --- |
-| `KernelWorker` (eager) | `experimental_async_eager=True` |
-| `CaptureWorker` | `experimental_async_capture=True` |
-
-An enabled flag requires its matching worker mode and async scheduling.
-Omit both flags, or set both to `False`, for synchronous scheduling.
+Both `KernelWorker` (eager) and `CaptureWorker` support asynchronous
+scheduling. `smoke.py` defaults to synchronous scheduling. Pass
+`--async-scheduling` to exercise async scheduling with input overlap.
+For direct calls, set `async_scheduling=True` with `QwenAsyncScheduler`.
+No additional Kernel flag is required. Input overlap is optional and
+requires async scheduling with the matching worker.
 The adapter retains the framework's device-token handoff, final sampler,
 stream ordering, result readiness and shutdown handling.
 
@@ -100,7 +94,7 @@ not add prefix-cache support to the adapter.
 
 ## Scope and lifecycle
 
-The async path is experimental and limited to Qwen3-14B BF16 on a single A3,
+This recipe supports Qwen3-14B BF16 on a single A3 with
 vLLM 0.20.2 and vLLM-Ascend 0.20.2rc1, full batches of 16 requests, greedy
 sampling with EOS ignored, private KV pages of size 128, and separate
 unchunked prefill. Prefix caching, speculative decoding and distributed
@@ -112,5 +106,5 @@ or model submission. If individual cancellation leaves fewer than 16 active
 requests, the Engine fails and must be recreated. An idle worker with zero
 requests remains available for framework warmup and graph recording.
 Capture owns its replay checks and graph reset; eager uses ordinary PyPTO
-submission. Returning to sync requires a fresh Engine with async scheduling
-and its opt-in disabled.
+submission. To return to sync, create a fresh Engine with `QwenScheduler`,
+`async_scheduling=False` and input overlap disabled.

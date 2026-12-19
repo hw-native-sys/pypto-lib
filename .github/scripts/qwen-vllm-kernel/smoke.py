@@ -186,7 +186,6 @@ def main():
             "kernel": {
                 "runtime": args.runtime,
                 "cache": str(args.prepared.resolve() / "jit-cache"),
-                f"experimental_async_{args.mode}": args.async_scheduling,
                 f"{args.mode}_overlap": args.async_scheduling,
             },
             "ascend_compilation_config": {"enable_npugraph_ex": False},
