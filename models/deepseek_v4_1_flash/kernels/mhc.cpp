@@ -61,6 +61,18 @@ SOFTWARE.
 #define DG_IS_AIV ASCEND_IS_AIV
 #endif
 
+#ifdef MHC_PREFILL_REUSE
+namespace prefill_reuse {
+constexpr unsigned kPrefixReady = 11;
+// Split only at a complete wave of 32 AIVs x 16 rows per transform.
+// The first part must cover at least one full M256 x N224 projection wave.
+__aicore__ inline unsigned prefix_rows(unsigned rows, unsigned workers) {
+    constexpr unsigned wave = 32 * 16;
+    return workers == 32 && rows >= 4 * wave ? rows / (2 * wave) * wave : 0;
+}
+}  // namespace prefill_reuse
+#endif
+
 namespace deep_gemm {
 
 #ifdef __CCE__
@@ -1990,12 +2002,14 @@ struct NormQuantEpilogue {
             store_sf_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
 
         norm_quant_step_idx += num_rows;
-#if defined(MHC_PREFILL_REUSE) && MHC_FIXED_ROWS == 2048
-        // Only for the fixed Reuse M=2048 specialization (32 clusters).
-        // 1024 rows x four H slices / 64 AIVs, including SF on the last step.
-        // Intra 11 is separate from the inter-AIV kProjectionRowsReady.
-        if (norm_quant_step_idx == 64)
-            asc_sync_intra_arrive(PIPE_MTE3, 11 + 16 * (aiv_idx & 1));
+#ifdef MHC_PREFILL_REUSE
+        // H slices are distributed round-robin. A complete prefix has the
+        // same number of norm steps on every AIV, including the last SF store.
+        if constexpr (kFixedAIVs == kNumAIVs) {
+            const unsigned prefix = prefill_reuse::prefix_rows(shape_m, kFixedAIVs / 2);
+            if (norm_quant_step_idx * kFixedAIVs == prefix * kNumHBlocks)
+                asc_sync_intra_arrive(PIPE_MTE3, prefill_reuse::kPrefixReady + 16 * (aiv_idx & 1));
+        }
 #endif
         if (use_block)
             prefetch_step_idx = norm_quant_step_idx;
@@ -3916,7 +3930,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     // Prefetch the projection code after the normalization handoff.
     const int64_t projection_pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
     asc_icache_preload(reinterpret_cast<void*>(projection_pc), 4);
-#ifdef MHC_QKV
+#if defined(MHC_PREFILL_REUSE)
+    project_query(slots, prefill_reuse::prefix_rows(rows, get_block_num(slots)));
+#elif defined(MHC_QKV)
     project_query(slots);
 #else
     project_gate(slots);

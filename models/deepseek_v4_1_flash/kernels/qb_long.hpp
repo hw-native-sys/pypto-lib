@@ -12,7 +12,7 @@
 
 namespace qa_prefill {
 
-// The 32 AICs split a 1024-row Q-B projection into eight row blocks and four column ranges.
+// Resident A tile and the four-stage weight ring used by the multi-tile Q-B projection.
 struct LongQuery {
     static constexpr int Rows = 128, Width = 256, Depth = 1280, Pitch = 32768;
     static constexpr int Step = 128, Panel = 2 * Step, Panels = Depth / Panel, Groups = Depth / 32;
@@ -127,60 +127,5 @@ struct LongQuery {
         if constexpr (Seq + Stages < Stripes * Panels)
             load_b<Seq + Stages>(w, ws);
     }
-
-    template<int Stripe>
-    static AICORE inline void project(__gm__ bfloat16_t* q, __gm__ Fp* w, __gm__ Sf* ws) {
-        constexpr int bank = Stripe % 2;
-        C acc;
-        TASSIGN(acc, bank * Rows * Width * sizeof(float));
-        consume<Stripe * Panels + 0>(acc, w, ws);
-        consume<Stripe * Panels + 1>(acc, w, ws);
-        consume<Stripe * Panels + 2>(acc, w, ws);
-        consume<Stripe * Panels + 3>(acc, w, ws);
-        consume<Stripe * Panels + 4>(acc, w, ws);
-        set_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(bank));
-        wait_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(bank));
-        using ShapeY = Shape<1, 1, 1, Rows, Width>;
-        using Strides = pto::Stride<Rows * Pitch, Rows * Pitch, Rows * Pitch, Pitch, 1>;
-        GlobalTensor<bfloat16_t, ShapeY, Strides, Layout::ND> out(q + Stripe * Width);
-        TSTORE(out, acc);
-        set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(bank));
-    }
 };
-
-static AICORE inline void qb_proj(__gm__ bfloat16_t* q, __gm__ Fp* x, __gm__ Sf* xs,
-                                 __gm__ Sf* ws, __gm__ Fp* w, unsigned core) {
-    using Q = LongQuery;
-    constexpr int cols = Q::Pitch / 4;
-    const int row = (core / 4) * Q::Rows;
-    const int start = (core % 4) * cols;
-    Q::load_a(x + row * Q::Depth, xs + row * Q::Groups);
-    for (int i = 0; i < Q::Stages; ++i)
-        set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
-    for (int i = 0; i < 2; ++i) {
-        set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(i));
-        set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(i));
-    }
-    for (int col = start; col < start + cols; col += Q::Stripes * Q::Width) {
-        auto* weight = w + col * Q::Depth;
-        auto* scale = ws + col * Q::Groups;
-        auto* out = q + row * Q::Pitch + col;
-        Q::load_b<0>(weight, scale);
-        Q::load_b<1>(weight, scale);
-        Q::load_b<2>(weight, scale);
-        Q::load_b<3>(weight, scale);
-        Q::project<0>(out, weight, scale);
-        Q::project<1>(out, weight, scale);
-        Q::project<2>(out, weight, scale);
-        Q::project<3>(out, weight, scale);
-    }
-    for (int i = 0; i < Q::Stages; ++i)
-        wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
-    for (int i = 0; i < 2; ++i) {
-        wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(i));
-        wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(i));
-    }
-    asc_sync_pipe(PIPE_ALL);
-}
-
 }  // namespace qa_prefill

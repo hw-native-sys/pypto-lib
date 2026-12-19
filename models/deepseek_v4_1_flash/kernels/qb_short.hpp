@@ -11,10 +11,10 @@
 #pragma once
 
 namespace qa_prefill {
-// All 32 AICs keep the same 140 active rows in L1. Each AIC owns 1024 output columns.
+// All 32 AICs keep one padded row tile in L1. Each AIC owns 1024 output columns.
 // Alternating 256- and 128-column stripes fit two L0C buffers (144 KiB + 72 KiB).
 struct ShortQuery {
-    static constexpr int Rows = 144, Live = 140, MaxWidth = 256, Depth = 1280;
+    static constexpr int Rows = 144, MaxWidth = 256, Depth = 1280;
     static constexpr int Panel = 256, KStep = 128, Pitch = 32768, Groups = 40;
     static constexpr int Stages = 4, Panels = 5, Waves = 5, Buffers = 2;
     static constexpr int Columns = 1024;
@@ -107,7 +107,7 @@ struct ShortQuery {
     }
 
     template<int Wave, int Width, int NextWidth>
-    static AICORE inline void stripe(Weight w, __gm__ bfloat16_t* q, int col) {
+    static AICORE inline void stripe(Weight w, __gm__ bfloat16_t* q, int col, int live) {
         C<Width> acc(Rows, Width);
         TASSIGN(acc, (Wave % Buffers) * Rows * MaxWidth * sizeof(float));
         for (int p = 0; p < Panels; ++p) {
@@ -128,15 +128,15 @@ struct ShortQuery {
         }
         set_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(Wave % Buffers));
         wait_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(Wave % Buffers));
-        acc.SetValidShape(Live, Width);
+        acc.SetValidShape(live, Width);
         using ShapeY = Shape<1, 1, 1, -1, Width>;
         using Strides = pto::Stride<Rows * Pitch, Rows * Pitch, Rows * Pitch, Pitch, 1>;
-        GlobalTensor<bfloat16_t, ShapeY, Strides, Layout::ND> out(q + col, ShapeY(Live), Strides{});
+        GlobalTensor<bfloat16_t, ShapeY, Strides, Layout::ND> out(q + col, ShapeY(live), Strides{});
         TSTORE(out, acc);
         if constexpr (Wave + Buffers < Waves) set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(Wave % Buffers));
     }
 
-    static AICORE inline void run(__gm__ Fp* x, __gm__ Sf* xs, Weight w, __gm__ bfloat16_t* q, int core) {
+    static AICORE inline void run(__gm__ Fp* x, __gm__ Sf* xs, Weight w, __gm__ bfloat16_t* q, int core, int live) {
         const auto ctrl = get_ctrl();
         set_ctrl(sbitset0(ctrl, pto::MAD_MODE_BIT));
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
@@ -153,11 +153,11 @@ struct ShortQuery {
         load_a(x, xs);
         for (int i = 0; i < Stages; ++i)
             set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(i));
-        stripe<0, 256, 128>(w, q, col);
-        stripe<1, 128, 256>(w, q, col + 256);
-        stripe<2, 256, 128>(w, q, col + 384);
-        stripe<3, 128, 256>(w, q, col + 640);
-        stripe<4, 256, 256>(w, q, col + 768);
+        stripe<0, 256, 128>(w, q, col, live);
+        stripe<1, 128, 256>(w, q, col + 256, live);
+        stripe<2, 256, 128>(w, q, col + 384, live);
+        stripe<3, 128, 256>(w, q, col + 640, live);
+        stripe<4, 256, 256>(w, q, col + 768, live);
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
         asc_sync_pipe(PIPE_ALL);

@@ -20,7 +20,8 @@ using namespace qa_prefill;
 struct MultiQuery {
     using Q = qa_prefill::LongQuery;
     static constexpr int Cols = Q::Stripes * Q::Width;
-    static_assert(Cols * kWorkers == Q::Pitch && Q::Rows % 16 == 0);
+    static constexpr unsigned ColTiles = Q::Pitch / Cols;
+    static_assert(Cols * ColTiles == Q::Pitch && Q::Rows % 16 == 0);
 
     template<int Stripe>
     static AICORE inline void project(__gm__ bfloat16_t* out, __gm__ Fp* w, __gm__ Sf* ws, int live) {
@@ -47,23 +48,25 @@ struct MultiQuery {
         set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(bank));
     }
 
+    template<unsigned Ready, unsigned Barrier>
     static AICORE inline void run(__gm__ Fp* x, __gm__ Sf* xs, Weight wq, __gm__ bfloat16_t* q,
-                                  unsigned core, unsigned rows) {
+                                  unsigned core, unsigned rows, unsigned workers) {
         const auto ctrl = get_ctrl();
         set_ctrl(sbitset0(ctrl, pto::MAD_MODE_BIT));
-        // Flatten the M x N grid into contiguous ranges. Every core gets the
-        // same number of items and reloads A only on crossing an M boundary.
-        const unsigned count = (rows + Q::Rows - 1) / Q::Rows;
-        const unsigned begin = core * count;
+        // At least one column tile per worker, including a one-row tail.
+        // Contiguous ranges keep A resident until the next M boundary.
+        const unsigned tasks = (rows + Q::Rows - 1) / Q::Rows * ColTiles;
+        const unsigned begin = core * tasks / workers;
+        const unsigned end = (core + 1) * tasks / workers;
         for (int i = 0; i < Q::Stages; ++i)
             set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
         for (int i = 0; i < 2; ++i) {
             set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(i));
             set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(i));
         }
-        for (unsigned task = begin; task < begin + count; ++task) {
-            const unsigned row = task / kWorkers * Q::Rows;
-            const unsigned col = task % kWorkers * Cols;
+        for (unsigned task = begin; task < end; ++task) {
+            const unsigned row = task / ColTiles * Q::Rows;
+            const unsigned col = task % ColTiles * Cols;
             const int live = rows - row < Q::Rows ? rows - row : Q::Rows;
             auto* w = wq.values + col * Q::Depth;
             auto* ws = wq.scales + col * Q::Groups;
@@ -73,9 +76,9 @@ struct MultiQuery {
             Q::load_b<2>(w, ws);
             Q::load_b<3>(w, ws);
             if (task == begin) {
-                asc_sync_intra_wait(PIPE_FIX, kQueryReady);
-                asc_sync_inter_arrive(PIPE_FIX, kFirstQueryBarrier);
-                asc_sync_inter_wait(PIPE_MTE2, kFirstQueryBarrier);
+                asc_sync_intra_wait(PIPE_FIX, Ready);
+                asc_sync_inter_arrive(PIPE_FIX, Barrier);
+                asc_sync_inter_wait(PIPE_MTE2, Barrier);
             } else if (col == 0) {
                 // Drain prior users of L1 A and the two resident L0A slots.
                 asc_sync_pipe(PIPE_ALL);

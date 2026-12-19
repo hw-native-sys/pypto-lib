@@ -10,7 +10,7 @@
 
 import pypto.language as pl
 
-from config import FLASH as M
+from config import FLASH as M, PREFILL_MAX_TOKENS
 from hc import MHC_INCLUDES, MHC_SOURCE
 from utils import materialize_kernel_source
 
@@ -34,35 +34,24 @@ def _reuse_abi(
     ...
 
 
-def _bind_reuse(rows: int | None):
-    dependencies = ("mhc.cpp", "qkv.cpp", "prefill_qa_kv_proj.cpp", "prefill_reuse.hpp")
-    if rows is None:
-        define = "#define MHC_COMPACT_REUSE"
-        dependencies += ("qb_long.hpp", "qb_multi.hpp")
-    else:
-        define = f"#define MHC_FIXED_ROWS {rows}"
-        dependencies += ("qb_short.hpp" if rows == 140 else "qb_long.hpp",)
-    source = materialize_kernel_source(
-        f'#define MHC_QKV\n#define MHC_PREFILL_REUSE\n{define}\n#include "mhc.cpp"\n',
-        *(MHC_SOURCE.parent / name for name in dependencies),
-    )
-    kernel = pl.jit.extern(
-        core_type="mixed", aic_source=source, aiv_source=source, dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
-    )(_reuse_abi)
-    kernel.__name__ = "_reuse_mhc_qkv_compact" if rows is None else f"_reuse_mhc_qkv_{rows}"
-    return kernel
-
-
-_reuse_short = _bind_reuse(140)
-_reuse_long = _bind_reuse(2048)
-_reuse_compact = _bind_reuse(None)
+_SOURCE = materialize_kernel_source(
+    f'#define MHC_QKV\n#define MHC_PREFILL_REUSE\n#define REUSE_MAX_ROWS {PREFILL_MAX_TOKENS}\n#include "mhc.cpp"\n',
+    *(MHC_SOURCE.parent / name for name in (
+        "mhc.cpp", "qkv.cpp", "prefill_qa_kv_proj.cpp", "prefill_reuse.hpp",
+        "qb_short.hpp", "qb_long.hpp", "qb_multi.hpp",
+    )),
+)
+_reuse_mhc_qkv = pl.jit.extern(
+    core_type="mixed", aic_source=_SOURCE, aiv_source=_SOURCE, dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+)(_reuse_abi)
 
 
 @pl.jit.inline(auto_scope=False)
-def supports_reuse_rows(rows: pl.Scalar[pl.INT32]):
-    """Select a full 2048-row slice or up to eight compact 140-row requests."""
-    compact = rows >= 140 and rows <= 1120 and rows % 140 == 0
-    return compact or rows == 2048
+def can_fuse_reuse(rows: pl.Scalar[pl.INT32]):
+    """MegaMHC needs an eight-way K split. Q-B offers 32 column tiles per row tile."""
+    workers = pl.system.available_cluster_count()
+    complete = workers >= 8 and workers <= 32 and pl.system.available_aiv_count() == 2 * workers
+    return rows > 0 and rows <= PREFILL_MAX_TOKENS and complete
 
 
 @pl.jit.inline(auto_scope=False)
@@ -78,33 +67,14 @@ def reuse_mhc_qkv(
     next_mix: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
     query: pl.Out[pl.Tensor], kv_work: pl.Out[pl.Tensor],
 ):
-    """Project live rows on 32 clusters and publish only the window prefix of KV."""
+    """Share HC's padded scale pitch and recycle the statistics workspace for Q-A and KV."""
     rows = pl.tensor.dim(previous, 0)
-    # Share one tensor slot for HC scales and the HC/projection workspace.
-    # This leaves room for positions within the 32-tensor limit.
     pitch = (rows + 255) // 256 * 256
-    width = Q_LORA + HEAD_DIM
-    if rows == 2048:
-        width = 2112
-    scratch = pl.create_tensor([D // 64 + width, pitch], dtype=pl.INT16)
-    if rows == 140:
-        with pl.spmd(32, sync_start=True, name_hint="reuse_mhc_qkv_short"):
-            _reuse_short(
-                previous, residual, pre, post, mix, fn, scale, base, norm,
-                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, positions, window,
-                next_residual, next_pre, next_post, next_mix, payload, normalized, scratch, query, kv_work,
-            )
-    elif rows == 2048:
-        with pl.spmd(32, sync_start=True, name_hint="reuse_mhc_qkv_long"):
-            _reuse_long(
-                previous, residual, pre, post, mix, fn, scale, base, norm,
-                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, positions, window,
-                next_residual, next_pre, next_post, next_mix, payload, normalized, scratch, query, kv_work,
-            )
-    else:
-        with pl.spmd(32, sync_start=True, name_hint="reuse_mhc_qkv_compact"):
-            _reuse_compact(
-                previous, residual, pre, post, mix, fn, scale, base, norm,
-                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, positions, window,
-                next_residual, next_pre, next_post, next_mix, payload, normalized, scratch, query, kv_work,
-            )
+    scratch = pl.create_tensor([D // 64 + Q_LORA + HEAD_DIM, pitch], dtype=pl.INT16)
+    # Inter-core barriers require every cluster assigned to this run.
+    with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="reuse_mhc_qkv"):
+        _reuse_mhc_qkv(
+            previous, residual, pre, post, mix, fn, scale, base, norm,
+            qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, positions, window,
+            next_residual, next_pre, next_post, next_mix, payload, normalized, scratch, query, kv_work,
+        )

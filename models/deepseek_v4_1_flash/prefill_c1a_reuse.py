@@ -26,7 +26,7 @@ from qkv_proj_rope import (
     PREFILL_QKV_M_TILE, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
 )
 from quant import MX_GROUP
-from reuse_qkv import reuse_mhc_qkv, supports_reuse_rows
+from reuse_qkv import can_fuse_reuse, reuse_mhc_qkv
 from o_proj import o_proj, retire_prefill_signals
 from hc import golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
 
@@ -238,9 +238,9 @@ def l2_prefill_c1a_reuse(
         )
     positions = rope_row_ids(pl.tensor.dim(kv_rope_cos, 0))
     # A padded standalone input must still produce HC state for every input row.
-    complete = pl.system.available_cluster_count() == 32 and pl.system.available_aiv_count() == 64
-    supported_rows = supports_reuse_rows(active)
-    if complete and active == mhc_rows and supported_rows:
+    # The KV work view delimits the active suffix after the history snapshot.
+    can_fuse = can_fuse_reuse(active)
+    if can_fuse and active <= mhc_rows:
         fused_reuse_attention(
             previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
             hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
@@ -257,7 +257,6 @@ def l2_prefill_c1a_reuse(
             next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
             mhc_payload, mhc_scales,
         )
-        zero_bf16_padding(kv_hidden, active)
         prefill_c1a_reuse(
             wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
             wkv, wkv_scale, wkv_norm, attn_sink,
@@ -268,6 +267,7 @@ def l2_prefill_c1a_reuse(
             output,
             mhc_payload=mhc_payload, mhc_scales=mhc_scales, positions=positions,
         )
+    zero_bf16_padding(kv_hidden, active)
     zero_bf16_padding(output, active)
 
 
