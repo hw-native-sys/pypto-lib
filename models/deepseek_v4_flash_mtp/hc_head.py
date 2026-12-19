@@ -184,10 +184,11 @@ def golden_hc_head(tensors):
 
     x = tensors["x_hc"]
     shape = x.shape
-    x_flat_2d = x.reshape(T, HC_DIM).float()
+    rows = shape[0]
+    x_flat_2d = x.reshape(rows, HC_DIM).float()
     hc_head_fn = tensors["hc_head_fn"].float()
 
-    sq_sum = torch.zeros(T, 1, dtype=torch.float32)
+    sq_sum = torch.zeros(rows, 1, dtype=torch.float32)
     for k0 in range(0, HC_DIM, RMS_K_TILE):
         x_chunk = x_flat_2d[:, k0:k0 + RMS_K_TILE]
         sq_sum += (x_chunk * x_chunk).sum(dim=1, keepdim=True)
@@ -195,13 +196,13 @@ def golden_hc_head(tensors):
 
     mix_cols = []
     for h in range(HC_MULT):
-        mix_col = torch.zeros(T, 1, dtype=torch.float32)
+        mix_col = torch.zeros(rows, 1, dtype=torch.float32)
         for k0 in range(0, HC_DIM, LINEAR_K_TILE):
             x_chunk = x_flat_2d[:, k0:k0 + LINEAR_K_TILE]
             w_chunk = hc_head_fn[h:h + 1, k0:k0 + LINEAR_K_TILE]
             mix_col += (x_chunk * w_chunk).sum(dim=1, keepdim=True)
         mix_cols.append(mix_col * rsqrt)
-    mixes = torch.cat(mix_cols, dim=1).reshape(T, HC_MULT)
+    mixes = torch.cat(mix_cols, dim=1).reshape(rows, HC_MULT)
 
     pre = torch.sigmoid(mixes * tensors["hc_head_scale"].float() + tensors["hc_head_base"].float()) + HC_EPS
     x_view = x.float().view(shape)
@@ -214,7 +215,7 @@ def golden_hc_head(tensors):
             + x_view[:, 3, :] * pre[:, 3:4]
         )
     else:
-        y = torch.zeros(T, D, dtype=torch.float32)
+        y = torch.zeros(rows, D, dtype=torch.float32)
         for h in range(HC_MULT):
             y += x_view[:, h, :] * pre[:, h:h + 1]
 
