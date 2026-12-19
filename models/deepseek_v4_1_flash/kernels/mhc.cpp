@@ -261,14 +261,15 @@ constexpr uint32_t kFFTSChunkFlagOffset = 0;
 // agree on which tiles to project. A typical request contributes one contiguous
 // suffix. Disjoint runs in one tile, duplicates and holes retain gather semantics.
 struct ReplayPlan {
-    static constexpr uint32_t kMaxRows = 8192;  // PREFILL_MAX_TOKENS, 1 KiB per core.
+    static constexpr uint32_t kMaxRows = MHC_REPLAY_ROWS;
+    static_assert(kMaxRows <= 65536);  // Span destinations are zero-based uint16_t indices.
     static constexpr uint32_t kScattered = BLOCK_M + 1;
     struct Span {
         uint16_t destination;
         uint8_t first;
         uint8_t end;
     };
-    Span spans[kMaxRows / BLOCK_M];
+    Span spans[ceil_div(kMaxRows, BLOCK_M)];
     __gm__ int32_t* indices;
     uint32_t count;
     uint32_t rows;

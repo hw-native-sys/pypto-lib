@@ -281,8 +281,10 @@ def mega_mhc(
     return ready
 
 
+# Standalone HC accepts dynamic lengths up to 8K. The full Prefill entry
+# specializes MOE_TOKENS to its aligned local capacity before importing HC.
 MHC_REPLAY_SOURCE = materialize_kernel_source(
-    '#define MHC_REPLAY\n#include "mhc.cpp"\n', MHC_SOURCE,
+    f'#define MHC_REPLAY\n#define MHC_REPLAY_ROWS {max(MOE_TOKENS, 8192)}\n#include "mhc.cpp"\n', MHC_SOURCE,
 )
 
 

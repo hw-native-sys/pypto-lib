@@ -31,7 +31,8 @@ from hc import (
 )
 from o_proj import o_proj, retire_prefill_signals
 from prefill_indexer import (
-    compare_compressed_topk, compare_prefill_output, dense_prefill_tile, golden_prefill_indexer, load_prefill_kv_native,
+    compare_compressed_topk, compare_prefill_output, dense_prefill_keys, dense_prefill_tile,
+    golden_prefill_indexer, load_prefill_kv_native,
     prefill_index_query, publish_c2a_index_key, score_prefill_dense_native,
 )
 from prefill_cp_allgather import prefill_cp_gather_rows, prefill_cp_input_allgather
@@ -56,7 +57,6 @@ from utils import prefill_head_tail_rows
 LOCAL_H = M.num_attention_heads
 LOCAL_O_GROUPS = M.o_groups
 LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
-PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
 
 D = M.hidden_size
 HEAD_DIM = M.head_dim
@@ -78,12 +78,12 @@ INDEX_TOPK = M.index_topk
 
 @pl.jit.inline(auto_scope=False)
 def c2a_score_rows(main_slots: pl.Tensor, index_cache: pl.Tensor, index_block_table: pl.Tensor):
-    """Use one scratch row when the direct mapper can return every visible key."""
+    """Return the KV gather size and the per-query score bound."""
     total = pl.tensor.dim(main_slots, 0)
-    width = pl.tensor.dim(index_block_table, 1) * pl.tensor.dim(index_cache, 1)
-    # Compute the shape outside the token branch so both scratch buffers
-    # share the existing allocation with the other attention workspaces.
-    return pl.max(1, total * pl.cast(pl.min(total, width) > INDEX_TOPK, pl.INDEX))
+    max_row_keys = dense_prefill_keys(main_slots, index_cache, index_block_table)
+    # The direct mapper needs no gather. Keep one row for the scratch allocation.
+    gather_rows = pl.max(1, total * pl.cast(max_row_keys > INDEX_TOPK, pl.INDEX))
+    return gather_rows, max_row_keys
 
 
 @pl.jit.inline(auto_scope=False)
@@ -101,7 +101,7 @@ def prefill_c2a_index_chunk(
     index_ks: pl.Tensor,
     index_ke: pl.Tensor,
     index_klen: pl.Tensor,
-    index_total_k: pl.Scalar[pl.INDEX],
+    max_row_keys: pl.Scalar[pl.INDEX],
     published: pl.Scalar[pl.TASK_ID],
     chunk_topk_indices: pl.Tensor,
     active: pl.Scalar[pl.INT32],
@@ -114,7 +114,7 @@ def prefill_c2a_index_chunk(
     """
     # A shape bound avoids a length reduction or a readback on long requests.
     index_ready = pl.system.task_invalid()
-    if index_total_k <= INDEX_TOPK:
+    if max_row_keys <= INDEX_TOPK:
         workers = pl.min(active, pl.system.available_aiv_count())
         # The short path no longer reads Index-K. Keep the cache publication
         # ordered before CP scratch reuse even without a score dependency.
@@ -136,7 +136,7 @@ def prefill_c2a_index_chunk(
         )
         index_ready = score_prefill_dense_native(
             index_query, index_query_scale, index_weights, index_kv, index_kv_sf, index_ks, index_ke, index_klen,
-            chunk_topk_indices, active, index_total_k,
+            chunk_topk_indices, active, max_row_keys,
         )
     return index_ready
 
@@ -208,7 +208,7 @@ def prefill_c2a_full(
 ):
     """Publish the window, compressed KV and index keys, then select and attend to each query chunk."""
     capacity = pl.tensor.dim(kv_hidden, 0)
-    index_total_k = c2a_score_rows(main_slots, index_cache, index_block_table)
+    index_total_k, max_row_keys = c2a_score_rows(main_slots, index_cache, index_block_table)
     zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
         # Small projections share the Cube cores with the index projection.
@@ -244,7 +244,7 @@ def prefill_c2a_full(
             main_slots, index_cache, index_total_k, sparse=False,
             index_scales=index_scales,
         )
-        query_tile = dense_prefill_tile(index_total_k)
+        query_tile = dense_prefill_tile(max_row_keys)
         for start in pl.range(0, kv_token_count, query_tile):
             active = pl.min(query_tile, kv_token_count - start)
             end = start + active
@@ -263,7 +263,7 @@ def prefill_c2a_full(
                 qb_payload, qb_scales, kv_hidden[start:end, :], cos, sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],
-                index_total_k, published, topk, active,
+                max_row_keys, published, topk, active,
                 positions=chunk_positions,
             )
             indices = merged_work[start:end, :]
@@ -768,7 +768,7 @@ def prefill_c2a_full_cp(
     index_cache: pl.Tensor,
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     # CP communication and row restoration.
-    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    cp_hidden_window: pld.DistributedTensor,
     cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
@@ -785,7 +785,7 @@ def prefill_c2a_full_cp(
 ):
     """Exchange compressor tails, pooled rows and window KV in consecutive CP epochs."""
     capacity = pl.tensor.dim(q_hidden, 0)
-    index_total_k = c2a_score_rows(main_slots, index_cache, index_block_table)
+    index_total_k, max_row_keys = c2a_score_rows(main_slots, index_cache, index_block_table)
     main_offset = pl.tensor.dim(history_slots, 0) + kv_token_count
     padded_rows = (capacity + 255) // 256 * 256
     projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
@@ -859,7 +859,7 @@ def prefill_c2a_full_cp(
             main_slots, index_cache, index_total_k, sparse=False,
             index_scales=index_scales,
         )
-        query_tile = dense_prefill_tile(index_total_k)
+        query_tile = dense_prefill_tile(max_row_keys)
         for start in pl.range(0, q_token_count, query_tile):
             active = pl.min(query_tile, q_token_count - start)
             end = start + active
@@ -883,7 +883,7 @@ def prefill_c2a_full_cp(
                 qb_payload, qb_scales, q_hidden[start:end, :], cos, sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],
-                index_total_k, cache_ready[0], topk, active,
+                max_row_keys, cache_ready[0], topk, active,
                 positions=chunk_positions,
             )
             indices = merged_work[start:end, :]
@@ -1597,7 +1597,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_index_ring_heap, prefill_index_validation_cases
+    from utils import parse_prefill_groups, prefill_attention_ring_heap, prefill_index_validation_cases
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C2A full")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -1700,7 +1700,7 @@ if __name__ == "__main__":
 
     for case in prefill_index_validation_cases(args, ratio=2):
         specs = build_c2a_specs(case, entry, mode="full")
-        run_kwargs["config"]["ring_heap"] = prefill_index_ring_heap(specs, PREFILL_ATTN_RING_HEAP)
+        run_kwargs["config"]["ring_heap"] = prefill_attention_ring_heap(specs)
         result = run(
             specs=specs,
             compare_fn=compare_outputs((len(devices), case.tokens)),
