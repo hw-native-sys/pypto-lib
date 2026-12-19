@@ -263,19 +263,56 @@ def prefill_sparse_metadata_bytes(
 
 
 @pl.jit.inline(auto_scope=False)
-def prefill_index_query(
-    qb_payload: pl.Tensor, qb_scales: pl.Tensor, hidden: pl.Tensor, cosine: pl.Tensor, sine: pl.Tensor,
-    w_index_q: pl.Tensor, w_index_q_scale: pl.Tensor, w_index_score: pl.Tensor,
-    query_scale: pl.Tensor, active: pl.Scalar[pl.INT32],
-    positions: pl.Tensor,
+def project_prefill_index_q(
+    qb_payload: pl.Tensor,
+    qb_scales: pl.Tensor,
+    w_index_q: pl.Tensor,
+    w_index_q_scale: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
 ):
-    """Project the shared Q latent and unscaled head weights. The caller chooses the scale layout."""
+    """Project the shared Q latent once for all query rows."""
     rows = (active + 127) // 128 * 128
     projected = pl.create_tensor([rows, INDEX_H * INDEX_DIM], dtype=pl.BF16)
     qb_proj(
         qb_payload, w_index_q, qb_scales, w_index_q_scale, projected, active, INDEX_H * INDEX_DIM, 0,
-        128, 256, 128, 32,
+        128, 256, 128, 32, pl.system.task_invalid(),
     )
+    return projected
+
+
+@pl.jit.inline(auto_scope=False)
+def prefill_index_query(
+    qb_payload: pl.Tensor,
+    qb_scales: pl.Tensor,
+    hidden: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    w_index_q: pl.Tensor,
+    w_index_q_scale: pl.Tensor,
+    w_index_score: pl.Tensor,
+    query_scale: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    positions: pl.Tensor,
+):
+    """Project the shared Q latent and unscaled head weights. The caller chooses the scale layout."""
+    projected = project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, active)
+    return pack_prefill_index_q(
+        projected, hidden, cosine, sine, w_index_score, query_scale, active, positions,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def pack_prefill_index_q(
+    projected: pl.Tensor,
+    hidden: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    w_index_score: pl.Tensor,
+    query_scale: pl.Tensor,
+    active: pl.Scalar[pl.INT32],
+    positions: pl.Tensor,
+):
+    """Pack one score chunk with its own scale planes and head weights."""
     query = pl.create_tensor([active, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
     active_q = pl.slice(projected, [active, INDEX_H * INDEX_DIM], [0, 0])
     index_q_postprocess(active_q, cosine, sine, query, query_scale, active, INDEX_H * INDEX_DIM,
@@ -298,11 +335,15 @@ def dense_prefill_keys(main_slots: pl.Tensor, index_cache: pl.Tensor, index_bloc
 
 
 @pl.jit.inline(auto_scope=False)
-def dense_prefill_tile(keys: pl.Scalar[pl.INDEX]):
-    """Budget 512 MiB for BF16 scores, keeping query slices aligned to the M256 projection."""
+def dense_prefill_tile(
+    keys: pl.Scalar[pl.INDEX],
+    max_query_rows: pl.constexpr,
+    score_budget_mib: pl.constexpr,
+):
+    """Fit BF16 scores in the budget and align query slices to the M256 projection."""
     width = pl.max(256, (pl.min(keys, MAX_REQUEST_KEYS) + 255) // 256 * 256)
-    tiles = (512 * 1024 * 1024 // (256 * 2)) // width
-    return 256 * pl.min(4, pl.max(1, tiles))
+    tiles = (score_budget_mib * 1024 * 1024 // (256 * 2)) // width
+    return 256 * pl.min(max_query_rows // 256, pl.max(1, tiles))
 
 
 @pl.jit.inline(auto_scope=False)
@@ -363,15 +404,15 @@ def score_prefill_dense_native(
 ):
     """Dense BF16 logits over ``[ks, ke)`` then token TopK returning gathered positions (``offset = ks``).
 
-    Returns the selection task id; ``output`` is written in place.
+    Return the score task so a Cube projection can overlap the selection that writes ``output``.
     """
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
     logits, scored = _prefill_dense_logits(
         query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, max_row_keys, split_kv=False,
     )
-    with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]) as selected:
+    with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]):
         _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
-    return selected
+    return scored
 
 
 @pl.jit.inline(auto_scope=False)
