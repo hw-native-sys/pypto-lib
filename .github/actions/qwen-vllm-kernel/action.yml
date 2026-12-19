@@ -8,6 +8,11 @@ inputs:
 runs:
   using: composite
   steps:
+    # This runner owns the workspace now. Recover detached tasks before checkout reuse.
+    - name: Recover interrupted Qwen tasks in this workspace
+      uses: ./.github/actions/kill-orphaned-tasks
+      with:
+        checkout-path: checkout-vllm/build_output/qwen-vllm-kernel-
     - name: Set up the pinned compiler
       uses: ./.github/actions/setup-ci-job
       with:
@@ -85,7 +90,7 @@ runs:
         suite=smoke
         max_time=1200
         options=()
-        if [[ "$PERFORMANCE" == true ]]; then
+        if [[ "${PERFORMANCE,,}" == true ]]; then
           suite=performance
           max_time=3000
           options+=(--performance)
@@ -102,28 +107,34 @@ runs:
         printf -v run_cmd 'export LD_LIBRARY_PATH=%q PYTHONPATH=%q && source %q && source %q --cxx_abi=1 && source %q && bash %q %q %q %q' \
           "$base_ld_path" "$base_python_path" "$PWD/activate.sh" "$atb_env" \
           "$output/venv/bin/activate" "$scripts/run_smoke.sh" "$simpler" "$output" "$suite"
+        # The cleanup action warns on failed kills. Do not submit over a surviving task.
+        pending=$(task-submit --find "$PWD/build_output/qwen-vllm-kernel-")
+        if [[ -n "$pending" ]]; then
+          echo "::error::Qwen tasks still active in this workspace: $pending"
+          exit 1
+        fi
         task-submit --env PYPTO_QWEN3_MODEL_DIR --env PTOAS_ROOT --env XDG_CACHE_HOME --env CC --env CXX \
           --device auto --device-num 1 --timeout 3600 --max-time "$max_time" --run "$run_cmd" |& tee "$output/task.log"
     - name: Kill orphaned task-submit tasks
       if: always()
       uses: ./.github/actions/kill-orphaned-tasks
       with:
-        checkout-path: checkout-vllm
+        checkout-path: checkout-vllm/build_output/qwen-vllm-kernel-${{ github.run_id }}-${{ github.run_attempt }}/
     - name: Publish Kernel TPOT summary
       if: always() && inputs.performance == 'true'
       working-directory: checkout-vllm
       shell: bash
       run: |
         output="build_output/qwen-vllm-kernel-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-        "$output/venv/bin/python" .github/scripts/qwen-vllm-kernel/performance.py "$output" --report >> "$GITHUB_STEP_SUMMARY"
+        python3 .github/scripts/qwen-vllm-kernel/performance.py "$output" --report >> "$GITHUB_STEP_SUMMARY"
     - name: Upload Kernel results
       if: always()
       uses: actions/upload-artifact@v4
       with:
         name: qwen-vllm-kernel-a3
         path: |
-          checkout-vllm/build_output/qwen-vllm-kernel-*/*.log
-          checkout-vllm/build_output/qwen-vllm-kernel-*/*-result.json
+          checkout-vllm/build_output/qwen-vllm-kernel-${{ github.run_id }}-${{ github.run_attempt }}/*.log
+          checkout-vllm/build_output/qwen-vllm-kernel-${{ github.run_id }}-${{ github.run_attempt }}/*-result.json
     - name: Clean up build artifacts and runtime environment
       if: always()
       working-directory: checkout-vllm

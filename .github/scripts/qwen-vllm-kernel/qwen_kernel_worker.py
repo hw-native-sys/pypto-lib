@@ -560,7 +560,15 @@ class CaptureWorker(KernelWorker):
         # The post-reset call reuses the final staged inputs. Audit them outside the timed interval.
         if (self.vllm_config.additional_config["kernel"].get("capture_timing", False)
                 and self.model_runner.replays and not self.kernel_failed):
-            backend.check_kv(backend.values["block_table"].view(BATCH, TABLE_STRIDE))
+            try:
+                backend.check_kv(backend.values["block_table"].view(BATCH, TABLE_STRIDE))
+            except BaseException as primary:
+                self.kernel_failed = True
+                try:
+                    super().close_kernel()
+                except BaseException as cleanup:
+                    raise primary from cleanup
+                raise
         # An ordinary call retires the destroyed model before enqueueing.
         reentered = backend.audited_steps > 0 and not self.kernel_failed
         if reentered:
