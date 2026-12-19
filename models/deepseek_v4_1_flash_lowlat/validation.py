@@ -89,7 +89,7 @@ def run_operator(
             rtol=rtol, atol=atol, compare_fn=compare_fn,
         )
     else:
-        if prefetch is not None:
+        if hasattr(args, "enable_chip_swimlane"):
             config["enable_chip_swimlane"] = args.enable_chip_swimlane
         result = run(
             fn=entry,
