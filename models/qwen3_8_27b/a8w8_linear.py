@@ -95,6 +95,8 @@ def build_kernel(m: int, k: int, n: int, name: str = "a8w8_linear",
         raise ValueError(f"n_group={n_group} must be even: the inner loop pairs n-tiles")
     mg, ng = mb // m_group, nb // n_group
     patches = mg * ng
+    # Keep the padded QKV projection on one stage for stable first-tile results on A5.
+    stages = 1 if row_off else 2
 
     @(pl.jit.inline if inline else pl.jit)
     def gdn_a8w8_linear(
@@ -104,19 +106,13 @@ def build_kernel(m: int, k: int, n: int, name: str = "a8w8_linear",
         w_scale: pl.Tensor[[n], pl.FP32],
         y: pl.Out[pl.Tensor[[m + row_off, n], pl.BF16]],
     ):
-        # The ring is sized by the tile crossing cube to vector, here the INT32
-        # accumulator, and two on-chip slots of it exceed the vector buffer
-        # (pypto#2903). `local_slot_num` keeps that reserve at one slot while
-        # `ring_slots` buys transport depth in GM, so the cube need not wait for
-        # the vector to free a slot before pushing the next tile.
         if cluster_capped:
             # Bound, not inline: a launch width holding a call fails codegen.
             blocks = pl.min(patches, pl.cast(pl.system.available_cluster_count(), pl.INDEX))
         else:
             blocks = patches
         for blk in pl.spmd(blocks, name_hint=name,
-                           optimizations=[pl.cross_core_slot(slot_num=ring_slots,
-                                                             local_slot_num=1)],
+                           optimizations=[pl.cross_core_slot(slot_num=ring_slots)],
                            allow_early_resolve=EARLY_RESOLVE):
             if cluster_capped:
                 stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
@@ -139,7 +135,7 @@ def build_kernel(m: int, k: int, n: int, name: str = "a8w8_linear",
                         # then has nothing to overlap with.
                         acc0 = pl.create_tensor([m_tile, n_tile], dtype=pl.INT32)
                         acc1 = pl.create_tensor([m_tile, n_tile], dtype=pl.INT32)
-                        for kb in pl.pipeline(0, k // k_tile, stage=2):
+                        for kb in pl.pipeline(0, k // k_tile, stage=stages):
                             # `k_stagger` rotates where this block starts its K sweep. Without
                             # it every block asks for the same K slice of the weight at the same
                             # moment; `init_cond` still holds, because it means this block's

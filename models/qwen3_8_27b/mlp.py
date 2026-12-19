@@ -91,13 +91,6 @@ DOWN_M_PREFER, DOWN_N_PREFER = (4, 2, 1), (4, 2)
 # are, so the two forms remain comparable on one grant.
 FUSED_M_PREFER, FUSED_N_PREFER = (4, 2, 1), (4, 2)
 K_STAGGER = 1               # rotate each block's K start; see `a8w8_linear`
-# GM transport depth for the two projections this file ships; the on-chip
-# reserve stays at 1. The fused pair is neutral to it standalone -- 5724.8
-# against 5727.8 us -- but the composed MLP measures 9833.0 -> 9126.2 us at
-# T = 8192 with both at 2, which is also the form validated on both weight
-# sets. The unfused arm keeps the default 1, so a fused/unfused comparison
-# has to force the two depths to match.
-RING_SLOTS = 2
 
 
 def _patch(blocks: int, prefer: tuple[int, ...]) -> int:
@@ -143,8 +136,7 @@ def build_kernel(t: int = BENCH_SEQ, hidden: int = HIDDEN, inter: int = INTER,
                                                  m_tile=UP_M_TILE, n_tile=UP_N_TILE,
                                                  k_tile=UP_K_TILE, m_group=fused_m_group,
                                                  n_group=fused_n_group,
-                                                 k_stagger=K_STAGGER,
-                                                 ring_slots=RING_SLOTS)
+                                                 k_stagger=K_STAGGER)
         op_act = qwen3_act_quant
     else:
         op_gate = a8w8_linear.build_kernel(m=t, k=hidden, n=inter, name="gate_proj", inline=True,
@@ -156,8 +148,7 @@ def build_kernel(t: int = BENCH_SEQ, hidden: int = HIDDEN, inter: int = INTER,
         op_act = qwen3_swiglu_quant
     op_down = a8w8_linear.build_kernel(m=t, k=inter, n=hidden, name="down_proj", inline=True,
                                        m_tile=DOWN_M_TILE, n_tile=DOWN_N_TILE, k_tile=DOWN_K_TILE,
-                                       m_group=down_m_group, n_group=down_n_group,
-                                       ring_slots=RING_SLOTS)
+                                       m_group=down_m_group, n_group=down_n_group)
 
     jit = pl.jit.inline if inline else pl.jit
 
