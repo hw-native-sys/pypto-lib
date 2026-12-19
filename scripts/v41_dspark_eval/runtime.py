@@ -834,6 +834,32 @@ def source_tree_identity(path: Path) -> str:
     return digest.hexdigest()
 
 
+_GRAPH_CALENDAR_ABI = "a5-hbg-per-capacity-v1"
+
+
+def _graph_calendars(source: str, batch: int) -> str:
+    """Supply the per-graph calendar bucket for PyPTO's three-argument A5 submissions."""
+    # Simpler already scopes calendars by graph function and Config. All
+    # launches of this compiled program use the same per-rank capacity.
+    # Leave explicit calendar keys from newer generators untouched.
+    pattern = r"(\brt_submit_graph\(&pypto_graph_\w+, (params_t\d+), \2_config)\)"
+    return re.sub(pattern, rf"\1, simpler::hbg::GraphSubmitOptions{{{batch}}})", source)
+
+
+def _prepare_graph_calendars(directory: Path, batch: int) -> None:
+    if os.getenv("V41_EVAL_VERSION_MODE") != "latest":
+        return
+    header = Path(os.environ["SIMPLER_ROOT"]) / "src/a5/runtime/host_build_graph/common/orchestration_api.h"
+    if "calendar_graph_submit.h" not in header.read_text(encoding="utf-8"):
+        return
+    for path in directory.glob("next_levels/*/orchestration/*.cpp"):
+        source = path.read_text(encoding="utf-8")
+        updated = _graph_calendars(source, batch)
+        if source != updated:
+            path.write_text(updated, encoding="utf-8")
+            LOG.info("COMPILE", f"{path.name} · {_GRAPH_CALENDAR_ABI} · B{batch}")
+
+
 def _entry_source() -> bytes:
     """Specialize the driver's draft output to its allocated capacity in tracking builds."""
     source = Path(__file__).with_name("entries.py").read_bytes()
@@ -897,6 +923,8 @@ def suite_build_identity(*, portable: bool = False) -> str:
         _TEXT_ONLY_ASSERT,
         tool_id,
     )
+    if os.getenv("V41_EVAL_VERSION_MODE") == "latest":
+        inputs += (_GRAPH_CALENDAR_ABI,)
     return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
 
 
@@ -1068,6 +1096,14 @@ def compile_single_in_process(
         f"[1/3] Codegen finished in {fmt_duration(time.perf_counter() - t0)} -> {actual_dir}",
     ))
 
+    _finish_compilation(cfg, artifact_dir, entry, compiled, build_identity, t0,
+                        prebuild_l2=prebuild_l2, optimize_host_orch=optimize_host_orch)
+
+
+def _finish_compilation(cfg, artifact_dir, entry, compiled, build_identity, t0, *, prebuild_l2, optimize_host_orch):
+    """Build the generated A5 program and publish it after checking the inputs."""
+    actual_dir = artifact_dir / "compiled"
+    _prepare_graph_calendars(actual_dir, cfg.compiled_per_rank_batch)
     l2_prebuilt = False
     if prebuild_l2:
         t_l2 = time.perf_counter()
@@ -2121,6 +2157,15 @@ def _test_runtime() -> None:
     from unittest.mock import patch
 
     from scripts.v41_dspark_eval.versions import WORKER_CAPACITY_PAIRS, active_versions, pinned_sources
+
+    call = "rt_submit_graph(&pypto_graph_moe, params_t6, params_t6_config)"
+    code = f"{call}; task.set_task_id({call}.task_id);"
+    explicit = call[:-1] + ", simpler::hbg::GraphSubmitOptions{64})"
+    adapted = _graph_calendars(code, 64)
+    assert adapted == code.replace(call, explicit)
+    assert _graph_calendars(adapted, 8) == adapted
+    unrelated = call.replace("t6_config", "t7_config")
+    assert _graph_calendars(unrelated, 64) == unrelated
 
     check = TestCase()
     active = active_versions()

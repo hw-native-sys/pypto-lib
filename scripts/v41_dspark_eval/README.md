@@ -81,7 +81,11 @@ Tracking compiles the standalone draft hidden output at the exact batch
 capacity allocated by the driver. This avoids an unresolvable dynamic
 reshape in PyPTO's output signature check. The generated entry is saved
 with the program and hashed for cache validation. Input lengths remain
-dynamic and compiler validation stays enabled.
+dynamic and compiler validation stays enabled. When the A5 runtime
+requires a calendar key on each explicit graph, the driver supplies the
+per-rank capacity on generated three-argument graph submissions. Simpler
+already separates graph functions and configurations. An explicit key
+emitted by PyPTO takes precedence.
 
 ## Fixed baseline
 
