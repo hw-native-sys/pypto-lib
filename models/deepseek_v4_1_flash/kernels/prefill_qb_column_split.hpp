@@ -13,7 +13,7 @@
 namespace qa_prefill {
 // All 32 AICs keep one padded row tile in L1. Each AIC owns 1024 output columns.
 // Alternating 256- and 128-column stripes fit two L0C buffers (144 KiB + 72 KiB).
-struct ShortQuery {
+struct QbColumnSplit {
     static constexpr int Rows = 144, MaxWidth = 256, Depth = 1280;
     static constexpr int Panel = 256, KStep = 128, Pitch = 32768, Groups = 40;
     static constexpr int Stages = 4, Panels = 5, Waves = 5, Buffers = 2;

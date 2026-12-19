@@ -10,15 +10,15 @@
 
 #pragma once
 
-#include "qb_long.hpp"
+#include "prefill_qb_tile_pipeline.hpp"
 
 namespace prefill_reuse {
 using namespace qa_prefill;
 
-// One work item covers 128 rows by four 256-column stripes. Keep the LongQuery
+// One work item covers 128 rows by four 256-column stripes. Keep the QbTilePipeline
 // L1 weight ring, resident K256 in L0A and alternating L0C banks across stripes.
-struct MultiQuery {
-    using Q = qa_prefill::LongQuery;
+struct QbProjection {
+    using Q = qa_prefill::QbTilePipeline;
     static constexpr int Cols = Q::Stripes * Q::Width;
     static constexpr unsigned ColTiles = Q::Pitch / Cols;
     static_assert(Cols * ColTiles == Q::Pitch && Q::Rows % 16 == 0);

@@ -13,7 +13,7 @@
 namespace qa_prefill {
 
 // Resident A tile and the four-stage weight ring used by the multi-tile Q-B projection.
-struct LongQuery {
+struct QbTilePipeline {
     static constexpr int Rows = 128, Width = 256, Depth = 1280, Pitch = 32768;
     static constexpr int Step = 128, Panel = 2 * Step, Panels = Depth / Panel, Groups = Depth / 32;
     static constexpr int Stages = 4, Stripes = 4;

@@ -25,8 +25,8 @@ __aicore__ inline unsigned active_rows(__gm__ int64_t* a) {
 
 #if defined(__DAV_CUBE__)
 #include "prefill_qa_kv_proj.cpp"
-#include "qb_multi.hpp"
-#include "qb_short.hpp"
+#include "prefill_qb_proj.hpp"
+#include "prefill_qb_column_split.hpp"
 #else
 #define QKV_TRANSFORM_ONLY
 #include "qkv.cpp"
@@ -75,8 +75,8 @@ __aicore__ inline void cube(__gm__ int64_t* a, unsigned core, unsigned prefix) {
         // pitch <= 3 * prefix, so Q and its scales fit inside the consumed
         // part of x without overwriting the tail's HC payload or scales.
         auto* sf = reinterpret_cast<__gm__ Sf*>(x + pitch * 1280);
-        MultiQuery::run<kFirstQueryReady, kFirstQueryBarrier>(x, sf, wq, q, core, prefix, workers);
-        MultiQuery::run<kQueryReady, kTailQueryBarrier>(
+        QbProjection::run<kFirstQueryReady, kFirstQueryBarrier>(x, sf, wq, q, core, prefix, workers);
+        QbProjection::run<kQueryReady, kTailQueryBarrier>(
             x + prefix * 1280, sf + prefix * 40, wq, q + prefix * 32768, core, rows - prefix, workers);
         return;
     }
@@ -111,10 +111,10 @@ __aicore__ inline void cube(__gm__ int64_t* a, unsigned core, unsigned prefix) {
     else
         Projection<256, 224, 128>::project(x, scale, pitch, qa, kv, down, rows, core, workers);
     publish_down<0, kDownReady>();
-    if (workers == 32 && rows > LongQuery::Rows && rows <= ShortQuery::Rows)
-        ShortQuery::run(x, scale, wq, q, core, rows);
+    if (workers == 32 && rows > QbTilePipeline::Rows && rows <= QbColumnSplit::Rows)
+        QbColumnSplit::run(x, scale, wq, q, core, rows);
     else
-        MultiQuery::run<kQueryReady, kFirstQueryBarrier>(x, scale, wq, q, core, rows, workers);
+        QbProjection::run<kQueryReady, kFirstQueryBarrier>(x, scale, wq, q, core, rows, workers);
 }
 #else
 using namespace qkv_device;
