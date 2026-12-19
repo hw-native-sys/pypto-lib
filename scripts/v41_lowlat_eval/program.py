@@ -1,0 +1,192 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Compile the original lowlat host entry and check its ABI before each replay."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+
+from .scenario import ACCEPT, DRAFT_TOKENS, TP, WIDTH
+
+SIMPLER_COMMIT = Path(__file__).with_name("simpler.pin").read_text(encoding="ascii").strip()
+MODEL = "deepseek_v4_1_flash_lowlat"
+ROOT = Path(os.environ.get("V41_LOWLAT_LIB_ROOT", Path(__file__).resolve().parents[2])).resolve()
+
+
+def check_simpler():
+    """Bind compilation and dispatch to the selected native Simpler build."""
+    from pypto.runtime.runtime_pin import check_runtime_pin, runtime_tree_is_dirty
+
+    status = check_runtime_pin()
+    if (status.installed != SIMPLER_COMMIT or status.expected not in (None, SIMPLER_COMMIT)
+            or runtime_tree_is_dirty(status)):
+        raise ValueError(
+            f"Lowlat requires Simpler {SIMPLER_COMMIT}, found native {status.installed}, "
+            f"checkout {status.expected}. Install the pinned A5 runtime from a clean checkout."
+        )
+    print(f"Lowlat Simpler {status.installed}", flush=True)
+
+
+def _check_route_slots(target, draft):
+    """Reject older graphs that can overflow when every verification row routes differently."""
+    for rows, module in ((WIDTH, target), (DRAFT_TOKENS, draft)):
+        slots = getattr(module, "ROUTE_SLOTS", 0)
+        if slots < rows * module.TOPK or slots % 8:
+            raise ValueError(f"Insufficient aligned MoE capacity for {rows} rows and Top{module.TOPK}")
+
+
+def load_entry(tp: int, mode: str, storage="host"):
+    """Set import-time dimensions without exposing the driver flags to the model parser."""
+    if tp != TP or mode != "real" or storage not in ("device", "host"):
+        raise ValueError("Lowlat requires TP8 and real weights")
+    banks = (40, 3, 384016682)
+    if str(ROOT) not in sys.path[:1]:
+        sys.path.insert(0, str(ROOT))
+    before = sys.argv
+    try:
+        sys.argv = [
+            before[0], "--lowlat-fixed-five", "--tp", str(tp), "--weight-bank-size", str(banks[0]),
+            "--draft-weight-bank-size", str(banks[1]), "--engram-table-rows", str(banks[2]),
+            "--engram-storage", storage,
+        ]
+        from models.deepseek_v4_1_flash_lowlat import config, decode_fwd_lowlat as model, dspark_drafter, target_layers
+    finally:
+        sys.argv = before
+    if Path(model.__file__).resolve().parent != ROOT / "models" / MODEL:
+        raise ValueError(f"Loaded the wrong lowlat checkout. Expected {ROOT}")
+    expected = (tp, 1, WIDTH, 384, 128, *banks[:2], (banks[2] + tp - 1) // tp, storage)
+    actual = (
+        config.TP_SIZE, config.DECODE_BATCH, config.DECODE_SEQ, config.N_EXPERTS, config.DRAFT_EXPERTS,
+        config.WEIGHT_BANK_SIZE, config.DRAFT_WEIGHT_BANK_SIZE, model.ENGRAM_SHARD_ROWS, model.ENGRAM_STORAGE,
+    )
+    if (getattr(config, "FIXED_ACCEPT", None) != ACCEPT or actual != expected
+            or getattr(config, "ROUTED_NZ", False) or getattr(config, "GREEDY_DECODE", False)):
+        raise ValueError(f"Start a fresh process for the requested native model dimensions {expected}, got {actual}")
+    _check_route_slots(target_layers, dspark_drafter)
+    return model
+
+
+def build_key(tp: int, mode: str, storage="host") -> str:
+    from pypto.jit._toolchain import capture_toolchain
+
+    tools = capture_toolchain("a5", "host_build_graph")
+    if not tools.usable:
+        raise RuntimeError(f"Cannot identify A5 toolchain: {tools.failures}")
+    digest = hashlib.sha256(f"{MODEL}:fixed-k7-accept5:{SIMPLER_COMMIT}:{tp}:{mode}:{tools.digest}".encode())
+    if storage == "device":
+        digest.update(Path(__file__).with_name("device_entry.py").read_bytes())
+    for folder in (ROOT / "models" / MODEL, ROOT / "golden"):
+        for path in sorted(folder.rglob("*")):
+            if path.suffix in {".py", ".cpp", ".h", ".hpp", ".inc", ".cc"}:
+                digest.update(str(path.relative_to(ROOT)).encode() + b"\0")
+                digest.update(hashlib.sha256(path.read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def run_config(devices, **options):
+    from pypto.ir import DistributedConfig
+    from pypto.runtime import RunConfig
+
+    return RunConfig(
+        platform="a5", enable_chip_swimlane=0,
+        distributed_config=DistributedConfig(device_ids=list(devices), runtime="host_build_graph", num_sub_workers=0),
+        ring_heap=(2 * 1024**3, 2 * 1024**3, 1024**3, 512 * 1024**2), ring_dep_pool=131072, **options,
+    )
+
+
+def _fingerprint(directory):
+    hashes = {}
+    for filename in ("distributed_meta.json", "binary_manifest.json", "orchestration/host_orch.py"):
+        hashes[filename] = hashlib.sha256((directory / filename).read_bytes()).hexdigest()
+    return hashes
+
+
+def compile_model(workdir: Path, model, key: str, tp: int) -> Path:
+    """Compile once on CPU. Reuse one dynamic program across both context lengths."""
+    from pypto.pypto_core import passes
+    from pypto.runtime._prebuilt import BuildKind, prepare_prebuilt
+
+    directory = workdir / "artifacts" / key
+    if not directory.exists():
+        directory.parent.mkdir(parents=True, exist_ok=True)
+        print(f"Compiling {MODEL} for TP{tp} on A5 (host_build_graph)", flush=True)
+        with tempfile.TemporaryDirectory(dir=directory.parent) as staging:
+            program = Path(staging) / "compiled"
+            program.mkdir()
+            cfg = run_config(range(tp), codegen_only=True, save_kernels=True, save_kernels_dir=str(program))
+            with passes.PassContext(
+                [], runtime=passes.runtime_kind_from_name("host_build_graph"),
+                verification_level=passes.get_default_verification_level(),
+                diagnostic_phase=passes.get_default_diagnostic_phase(),
+            ):
+                entry = model.decode_fwd_lowlat
+                if model.ENGRAM_STORAGE == "device":
+                    from .device_entry import get_entry
+
+                    entry = get_entry(model)
+                compiled = entry.compile(config=cfg)
+            if Path(compiled.output_dir).resolve() != program.resolve():
+                raise RuntimeError(f"Unexpected build location {compiled.output_dir}")
+            print("Prebuilding distributed A5 binaries on CPU", flush=True)
+            prepare_prebuilt(program, "a5", BuildKind.DISTRIBUTED)
+            (program / "lowlat.json").write_text(json.dumps({"build_id": key, "files": _fingerprint(program)}))
+            program.rename(directory)
+    # from_dir alone may recompile internal-window entries at worker startup.
+    # Publish the validated native binaries as a READY artifact on CPU.
+    from pypto.jit._artifact_manifest import MANIFEST_NAME, encode_manifest, make_manifest
+
+    handle = _ready_handle(directory, key)
+    marker = directory / MANIFEST_NAME
+    if not marker.exists():
+        with tempfile.NamedTemporaryFile(dir=directory.parent, delete=False) as tmp:
+            tmp.write(encode_manifest(make_manifest(directory, handle.key, handle.spec)))
+        Path(tmp.name).replace(marker)
+    return directory
+
+
+def _ready_handle(directory, key):
+    from pypto.ir import DistributedCompiledProgram
+    from pypto.jit._artifact_manifest import ArtifactKey, ArtifactSpec, ArtifactState, BuildKind
+    from pypto.jit._toolchain import capture_toolchain
+    from pypto.jit.artifact_cache import ArtifactHandle
+
+    metadata = DistributedCompiledProgram.from_dir(directory)
+    tools = capture_toolchain("a5", "host_build_graph")
+    program_key = ArtifactKey(tools, key, hashlib.sha256((directory / "distributed_meta.json").read_bytes()).hexdigest())
+    files = tuple(_fingerprint(directory)) + ("next_levels/decode_fwd_rank/kernel_config.py",
+                                              "next_levels/decode_fwd_rank/binary_manifest.json",
+                                              "next_levels/decode_fwd_rank/prebuilt/orchestration.bin")
+    spec = ArtifactSpec(ArtifactState.BINARY_READY, BuildKind.DISTRIBUTED, files, metadata.execution_capabilities)
+    return ArtifactHandle(directory, program_key, spec, directory.parent)
+
+
+def open_program(directory: Path, config, key: str, specs):
+    from golden.runner import _validate_compiled_spec_abi
+    from pypto.jit.artifact_cache import ArtifactStore
+    from pypto.runtime._artifact_runtime import restore_artifact
+    from pypto.runtime._prebuilt import BuildKind, read_prebuilt
+
+    manifest = json.loads((directory / "lowlat.json").read_text())
+    if manifest != {"build_id": key, "files": _fingerprint(directory)}:
+        raise ValueError("Changed lowlat artifact or build identity. Prepare a fresh work directory")
+    binaries = read_prebuilt(directory, "a5", BuildKind.DISTRIBUTED)
+    if set(binaries) != {"decode_fwd_rank"} or binaries["decode_fwd_rank"]["runtime_name"] != "host_build_graph":
+        raise ValueError("Expected a prebuilt A5 lowlat decode_fwd_rank under host_build_graph")
+    handle = _ready_handle(directory, key)
+    compiled = restore_artifact(
+        ArtifactStore(directory.parent, readonly=True), handle, directory.parent.parent / "runtime" / key,
+        distributed_config=config.distributed_config,
+    )
+    _validate_compiled_spec_abi(compiled, specs)
+    return compiled

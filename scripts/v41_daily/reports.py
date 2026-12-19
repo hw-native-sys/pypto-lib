@@ -1,0 +1,246 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Validate one full measurement, export the suite's reports and render a short PR comment."""
+
+from __future__ import annotations
+
+import csv
+from datetime import datetime
+import io
+import json
+import math
+from pathlib import Path
+import re
+import socket
+from statistics import median
+from zoneinfo import ZoneInfo
+
+SUITES = ("throughput", "lowlat")
+BATCHES = (8, 16, 32, 64, 128, 256)
+CONTEXTS = (16384, 131072)
+BEIJING = ZoneInfo("Asia/Shanghai")
+RANKS = {str(i) for i in range(8)}
+MARKER = "<!-- pypto-lib-2198-{suite} -->"
+
+
+def require(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def read(path):
+    require(path.is_file() and not path.is_symlink(), f"Expected a regular file at {path}")
+    return path.read_text(encoding="utf-8")
+
+
+def one(folder, pattern):
+    path, = folder.glob(pattern)
+    return read(path)
+
+
+def encode(obj):
+    return json.dumps(obj, ensure_ascii=False, allow_nan=False, indent=2, sort_keys=True) + "\n"
+
+
+def positive(x):
+    return type(x) in (float, int) and math.isfinite(x) and x > 0
+
+
+def clean(text, hosts=()):
+    """Keep benchmark values while removing absolute paths, node names and queue diagnostics."""
+    for host in (*hosts, socket.gethostname(), socket.getfqdn()):
+        if host:
+            text = text.replace(host, "[host]")
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text)
+    text = re.sub(r"""/(?:data|home|tmp|var|opt|usr|root|mnt|dev|etc|proc|run|sys|workspace)/[^\s"'<>(),|`\]]*""",
+                  "$LOCAL", text)
+    forbidden = (
+        r"/(?:data|home|tmp|var|opt|usr|root|mnt|dev|etc|proc|run|sys|workspace)/|"
+        r"hypernode|novalocal|pyptouser|task_\d{8}|pid=|0x[\da-f]{9,}|"
+        r"github_pat_|gh[opusr]_|private.key|authorization:|bearer |https?://[^/\s]+@|"
+        r"""(?:password|passwd|token|api[_-]?key|secret)["']?\s*[:=]\s*["']?[^\s,}]+|"""
+        r"""(?:^|[\s='"])/(?:srv|users|export|media|vol|work|storage|cache|local|scratch|private)/|"""
+        r"\b(?:10|127|192\.168|172\.(?:1[6-9]|2\d|3[01]))\.\d{1,3}\.\d{1,3}(?:\.\d{1,3})?\b|"
+        r"Traceback \(most recent call last\)|\[ERROR\]|\[错误\]|\[taskqueue\]|"
+        r"[\x00-\x08\x0b-\x0c\x0e-\x1f\x7f]"
+    )
+    require(not re.search(forbidden, text, re.I), "Unsafe or failed output in publication bundle")
+    if len(Path.home().name) >= 4:
+        require(Path.home().name not in text, "Local username in report")
+    return text
+
+
+def _throughput(folder, versions):
+    report = folder / "report"
+    raw = json.loads(one(report, "*.json"))
+    require(raw["overall_status"] == "COMPLETED" and not raw.get("accuracy") and not raw["performance"]["skipped"],
+            "Expected a completed performance-only report")
+    entries = raw["performance"]["primary"]
+    require([e["per_rank_batch"] for e in entries] == list(BATCHES), "Expected all six EP64 batches")
+    md, table = one(report, "*.md"), one(report, "*.csv")
+    require(raw["report_id"] in md and versions["snapshot_id"] in md, "Markdown from a different measurement")
+    csv_rows = list(csv.DictReader(io.StringIO(table)))
+    logs, rows, identities, hosts = {}, [], set(), {raw["environment"]["hostname"]}
+    for batch, entry, exported in zip(BATCHES, entries, csv_rows, strict=True):
+        row = json.loads(read(folder / "ep64" / f"gb{8 * batch}.json"))
+        require(row["run_identity"] == entry["run_identity"] and row["strace"] == entry["strace"],
+                "Measured case and report differ")
+        expected = dict(status="measured", ep_mode=64, physical_ep=8, equivalent_ep=True, eplb=True,
+                        per_rank_batch=batch, global_batch=8 * batch, routing_mode="balanced",
+                        context_tokens=131072, batch_unit="per_card", engram_mode="device-full",
+                        warmup=3, rounds=10, lm_head_tp=1, accept_control=True, measured_accept_rate=3.5,
+                        verified_requests=8 * batch, decode_calls_per_step=1, measured_active_width=4,
+                        per_rank_verify_rows=batch * 4, synthetic_weights=False, zero_engram=False,
+                        timing_source="aicore_wall_us")
+        require(all(row.get(k) == v for k, v in expected.items()) and row["run_options"]["synthetic_kv"] is False,
+                f"Wrong EP64 workload B{batch}")
+        require(all(exported[k] == str(row[k]) for k in
+                    ("per_rank_batch", "global_batch", "snapshot_id", "status", "fastest_rank_median_ms"))
+                and f"| {batch} | {batch * 8} |" in md, f"Stale CSV or Markdown for B{batch}")
+        identities.add((row["snapshot_id"], row["input_identity"], row["environment_identity"]))
+        env = row["environment"]
+        hosts.add(env["hostname"])
+        require(env.get("version_mode", "fixed") == versions.get("version_mode", "fixed"), "Mixed throughput modes")
+        require(env["repos"]["suite"]["commit"] == versions["driver"], "Wrong measurement driver")
+        for k in ("pypto_lib", "pypto", "simpler", "pto_isa", "pypto_serving", "ptoas"):
+            pin = env["pins"][k]
+            require(pin["actual"] == pin["requested"] == versions[k] and pin["status"] == "ok",
+                    f"Different {k} revision")
+        require(env["pins"]["simpler"]["native_commit"] == versions["simpler"], "Wrong native Simpler")
+        trace = row["strace"]
+        times, walls = trace["per_rank_raw_us"], trace["device_wall_per_rank_median_ms"]
+        dispatches = trace["per_rank_dispatches_per_round"]
+        require(set(times) == set(walls) == set(dispatches) == RANKS, "Missing EP64 rank")
+        for rank, values in times.items():
+            require(len(values) == 10 and all(map(positive, values)) and positive(walls[rank])
+                    and dispatches[rank] == [1] * 10, "Invalid EP64 timing or dispatch count")
+        core = min(median(values) for values in times.values()) / 1000
+        device = min(walls.values())
+        tpot = device / row["measured_accept_rate"]
+        rows.append((batch, batch * 8, core, device, tpot, 1000 / tpot, batch * 1000 / tpot))
+        log = Path(env["terminal_log"])
+        require(log.parent.resolve() == folder.resolve() and re.fullmatch(r"display-[\d_]+\.log", log.name),
+                "Unexpected source of the terminal log")
+        if log not in logs:
+            text = read(log)
+            require("Command finished" in text or "命令已结束" in text, "Incomplete measurement log")
+            logs[log] = text
+    require(len(identities) == 1, "Mixed EP64 snapshots or builds")
+    require(identities.pop()[0] == versions["snapshot_id"], "Unexpected KV snapshot")
+    display = "\n".join(logs.values())
+    return rows, raw, md, table, display, hosts
+
+
+def _lowlat(folder, versions):
+    records = json.loads(read(folder / "results.json"))
+    require([r["prompt_tokens"] for r in records] == list(CONTEXTS), "Expected 16K and 128K")
+    rows = []
+    for row in records:
+        expected = dict(tp=8, batch=1, mode="real", draft_tokens=7, verify_width=8, fixed_accept=5,
+                        stage="perf", runtime="host_build_graph", engram_storage="device", warmup=10,
+                        rounds=100, rank=0, request=0, temperature=0, top_p=1, seed=0,
+                        model_revision=versions["pypto_lib"], simpler_commit=versions["simpler"],
+                        build_id=versions["build_id"], checkpoint_identity=versions["checkpoint_identity"])
+        require(all(row.get(k) == v for k, v in expected.items()) and row["accepted_counts"] == [1] + [5] * 109
+                and row["final_anchor"] - row["anchor"] == 546
+                and row["snapshot_id"] == versions["snapshot_ids"][str(row["prompt_tokens"])],
+                "Wrong lowlat input, runtime, or acceptance schedule")
+        require(row.get("version_mode", "fixed") == versions.get("version_mode", "fixed"), "Mixed lowlat modes")
+        if row.get("version_mode") == "latest":
+            require(all(row["pins"][k] == versions[k] for k in
+                        ("pypto_lib", "pypto", "simpler", "pto_isa", "ptoas")), "Wrong lowlat build")
+        medians = []
+        for clock in ("aicore_wall_us", "device_wall_us"):
+            data = row["samples"][clock]
+            require(len(data) == 100 and all(len(step) == 8 and all(map(positive, step)) for step in data),
+                    "Incomplete lowlat timings")
+            fastest = min(map(median, zip(*data, strict=True))) / 1000
+            tpot = math.fsum(max(step) / 1000 for step in data) / 500
+            summary = row["summary"][clock]
+            require(math.isclose(fastest, summary["fastest_rank_median_ms"]) and math.isclose(tpot, summary["tpot_ms"])
+                    and row["summary"]["accepted_tokens"] == 500, "Incorrect lowlat summary")
+            medians.append(fastest)
+        rows.append((f"{row['prompt_tokens'] // 1024}K", *medians, tpot, 1000 / tpot))
+        row.pop("step_digests", None)
+        row.pop("replay_digests", None)
+    display = read(folder.with_name(folder.name + ".log"))
+    start = re.search(r"^(?:Lowlat Simpler [a-f0-9]{40}|TP8 · real · A5)", display, re.M)
+    end = re.search(r"^Report · .*?$", display, re.M)
+    require(start and end and start.start() < end.start(), "Incomplete lowlat display")
+    return rows, records, read(folder / "report.md"), read(folder / "report.csv"), display[start.start():end.end()]+"\n", ()
+
+
+def bundle(suite, folder, versions):
+    rows, raw, md, csv_text, screen, hosts = (_throughput if suite == "throughput" else _lowlat)(folder, versions)
+    require(len(list(csv.DictReader(io.StringIO(csv_text)))) == (6 if suite == "throughput" else 4),
+            "Wrong number of report CSV rows")
+    files = {"report.md": md, "report.csv": csv_text, "raw.json": encode(raw), "display.log": screen,
+             "versions.json": encode(versions)}
+    files = {name: clean(value, hosts) for name, value in files.items()}
+    json.loads(files["raw.json"])
+    if suite == "throughput":
+        data = read(folder / "verified-traces.csv")
+        samples = list(csv.DictReader(io.StringIO(data)))
+        require(len(samples) == 480 and all(len(item) == 7 and all(positive(float(item[k])) for k in
+                ("device_wall_us", "aicore_wall_us")) for item in samples), "Missing checked EP64 samples")
+        require({(int(r["per_card"]), int(r["rank"]), int(r["step"])) for r in samples} ==
+                {(b, i, n) for b in BATCHES for i in range(8) for n in range(1, 11)}, "Mixed trace ranks")
+        fields = {"per_card", "global_batch", "step", "rank", "device", "aicore_wall_us", "device_wall_us"}
+        for item in samples:
+            require(set(item) == fields and int(item["device"]) >= 0 and int(item["global_batch"]) ==
+                    8 * int(item["per_card"]), "Unexpected trace CSV columns")
+        for b, _, core, wall, *_ in rows:
+            for column, expected in (("aicore_wall_us", core), ("device_wall_us", wall)):
+                fastest = min(median(float(r[column]) for r in samples if int(r["per_card"]) == b
+                                     and r["rank"] == rank) for rank in RANKS) / 1000
+                require(abs(fastest - expected) < 0.0001, f"B{b} trace and report medians differ")
+        files["samples.csv"] = clean(data)
+    return rows, files
+
+
+def link(name, repo, revision):
+    require(re.fullmatch("[a-f0-9]{40}", revision), f"Missing Git revision for {name}")
+    return f"[{name} `{revision[:8]}`](https://github.com/{repo}/commit/{revision})"
+
+
+def comment(suite, rows, versions, base, measured):
+    require(all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", versions[k]) for k in ("cann", "ptoas")),
+            "Invalid CANN or PTOAS version")
+    high = suite == "throughput"
+    when = datetime.fromtimestamp(measured, BEIJING).strftime("%Y-%m-%d %H:%M")
+    name = "高吞吐 · 128K · 等效 EP64" if high else "低延迟 · TP8 · Batch 1"
+    scenario = "K=3 · 平均接受 3.5 · EPLB · 均衡路由" if high else "K=7 · 固定接受 5"
+    lines = [MARKER.format(suite=suite), f"### {name}", "", f"{when} 北京时间 · 8 × A5 · 真实权重与 KV 回放 · {scenario}", ""]
+    if high:
+        lines += ["| B/卡 | GB | AICore ms | Device ms | ms/token | tok/s/用户 | tok/s/卡 | tok/s/8卡 |",
+                  "|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for batch, gb, core, device, tpot, user, card in rows:
+            lines.append(f"| {batch} | {gb} | {core:.4f} | {device:.4f} | {tpot:.4f} | {user:,.2f} | {card:,.2f} | {8 * card:,.2f} |")
+        note = "每步时延取各卡中位数的最小值，速率按该 Device 值折算。原报告另列慢卡口径。"
+    else:
+        lines += ["| 上下文 | AICore ms | Device ms | 整组 TPOT ms | 单请求 tok/s |", "|---:|---:|---:|---:|---:|"]
+        for context, core, device, tpot, rate in rows:
+            lines.append(f"| {context} | {core:.3f} | {device:.3f} | {tpot:.3f} | {rate:,.2f} |")
+        note = "每步时延取各卡中位数的最小值，整组 TPOT 和速率按每步最慢卡的 Device 耗时计算。"
+    latest = versions.get("version_mode") == "latest"
+    repo = "hw-native-sys/pypto-lib" if high or latest else "lwDavid/pypto-lib"
+    parts = ["追新" if latest else "固定版本", link("pypto-lib", repo, versions["pypto_lib"]),
+             link("PyPTO", "hw-native-sys/pypto", versions["pypto"]),
+             link("Simpler", "hw-native-sys/simpler", versions["simpler"]),
+             link("PTO ISA", "hw-native-sys/pto-isa", versions["pto_isa"])]
+    if high or latest:
+        parts.append(link("回放脚本", "lwDavid/pypto-lib", versions["driver"]))
+    serving = versions["serving"]
+    parts.append(link("Serving", "hw-native-sys/pypto-serving", serving["pypto_serving"]))
+    parts.append(link("KV 模型", "hw-native-sys/pypto-lib", serving["pypto_lib"]))
+    samples = "samples.csv" if high else "raw.json"
+    lines += ["", note, "", " · ".join(parts), "", f"CANN {versions['cann']} · PTOAS {versions['ptoas']} · "
+              f"[Raw report]({base}/report.md) · [逐卡样本]({base}/{samples}) · [Display]({base}/display.log) · "
+              f"[完整版本]({base}/versions.json)"]
+    return clean("\n".join(lines))

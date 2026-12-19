@@ -1,0 +1,143 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Local checks for the daily report boundary. No GitHub, allocator or hardware is required."""
+
+import csv
+from io import StringIO
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import daily
+import publish
+import reports
+
+
+class DailyTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+
+    def test_sanitization(self):
+        text = reports.clean("host01  /data/users/alice/perf.log  /usr/bin/python", ["host01"])
+        self.assertEqual(text, "[host]  $LOCAL  $LOCAL")
+        for line in ("Bearer abc", "GH_TOKEN: abc", "task_20261218_123000", "/srv/other", "pid=125", "10.1.2.3",
+                     "api_key=abc", "https://test:secret@github.com", "[ERROR] fail", "Traceback (most recent call last)"):
+            with self.subTest(line=line), self.assertRaises(ValueError):
+                reports.clean(line)
+
+    def test_comment_scope(self):
+        (self.root / "comments.json").write_text('{"throughput": 123}')
+        record = dict(id=123, user={"login": "lwDavid"}, issue_url=f"https://api.github.com/repos/{publish.REPO}/issues/2198",
+                      body=reports.MARKER.format(suite="throughput") + "\nold")
+        pr = dict(state="open", locked=False, head={"repo": {"full_name": publish.FORK}})
+        for changes in ({"id": 124}, {"user": {"login": "other"}}, {"body": "unrelated"}, {"issue_url": "other"}):
+            responses = [pr, {"login": "lwDavid"}, {**record, **changes}]
+            with patch.object(publish, "api", side_effect=responses), self.assertRaises(ValueError):
+                publish.target(self.root, "throughput")
+        with patch.object(publish, "api", return_value={**pr, "state": "closed"}), self.assertRaises(ValueError):
+            publish.target(self.root, "throughput")
+
+    def test_daily_isolation_and_no_duplicates(self):
+        with patch.object(daily.shutil, "which", return_value="/bin/true"), \
+                patch.object(daily, "measure", side_effect=[ValueError("incomplete sweep"), None]) as measure, \
+                patch.object(daily.traceback, "print_exc"), patch.object(daily, "log"), \
+                patch.object(sys, "argv", ["daily.py", "--state", str(self.root), "--version-mode", "fixed"]):
+            mask = os.umask(0o077)
+            try:
+                self.assertEqual(daily.main(), 1)
+                self.assertEqual(daily.main(), 0)
+            finally:
+                os.umask(mask)
+            self.assertEqual([c.args[1] for c in measure.call_args_list], list(reports.SUITES))
+            status, = self.root.glob("run/*/status.json")
+            self.assertEqual(json.loads(status.read_text()), {"throughput": "failed: ValueError", "lowlat": "updated"})
+
+    def test_shared_tracking_lock(self):
+        tracking = self.root / "tracking"
+        tracking.mkdir()
+        lock = tracking / "latest.json"
+        lock.write_text('{"pypto": "one"}')
+        with patch.object(daily.shutil, "which", return_value="/bin/true"), patch.object(daily, "log"), \
+                patch.object(daily, "measure") as measure, patch.object(daily, "run") as run, \
+                patch.object(sys, "argv", ["daily.py", "--state", str(self.root)]):
+            mask = os.umask(0o077)
+            try:
+                self.assertEqual(daily.main(), 0)
+            finally:
+                os.umask(mask)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0], ["bash", tracking / "sync.sh"])
+            self.assertEqual([c.args[-1] for c in measure.call_args_list], ["latest", "latest"])
+            lock.write_text('{"pypto": "two"}')
+            saved, = self.root.glob("run/*/latest.json")
+            self.assertEqual(json.loads(saved.read_text()), {"pypto": "one"})
+
+    def test_sync_failure_never_runs_fixed(self):
+        with patch.object(daily.shutil, "which", return_value="/bin/true"), patch.object(daily, "log"), \
+                patch.object(daily, "measure") as measure, patch.object(daily, "run", side_effect=ValueError), \
+                patch.object(daily.traceback, "print_exc"), patch.object(sys, "argv", ["daily.py", "--state", str(self.root)]):
+            mask = os.umask(0o077)
+            try:
+                self.assertEqual(daily.main(), 1)
+            finally:
+                os.umask(mask)
+            measure.assert_not_called()
+
+    def test_local_git_history(self):
+        remote = self.root / "remote.git"
+        subprocess.run(["git", "init", "--bare", "-q", remote], check=True)
+        with patch.object(publish, "REMOTE", str(remote)):
+            first = publish.git_publish(self.root, "throughput", {"report.md": "first"}, "2026-12-01")
+            publish.git_publish(self.root, "lowlat", {"report.md": "second"}, "2026-12-01")
+            latest = publish.git_publish(self.root, "throughput", {"report.md": "new"}, "2026-12-02")
+        for rev, suite, text in ((first, "throughput", "first"), (latest, "throughput", "new"), (latest, "lowlat", "second")):
+            self.assertEqual(publish.cmd("git", "show", f"{rev}:{suite}/report.md", cwd=remote), text)
+
+    def test_lowlat_complete_pair(self):
+        raw = self.root / "lowlat"
+        raw.mkdir()
+        (self.root / "lowlat.log").write_text("TP8 · real · A5\nReport · test\n")
+        (raw / "report.md").write_text("# Measurement")
+        csv_text = StringIO()
+        csv.writer(csv_text).writerows([["Case"], [1], [1], [2], [2]])
+        (raw / "report.csv").write_text(csv_text.getvalue())
+        versions = dict(pypto_lib="a", simpler="b", checkpoint_identity="ckpt", build_id="ready",
+                        snapshot_ids={"16384": "short", "131072": "long"})
+        data = []
+        for n in reports.CONTEXTS:
+            clocks = ("aicore_wall_us", "device_wall_us")
+            data.append(dict(tp=8, mode="real", stage="perf", prompt_tokens=n, warmup=10, rounds=100, rank=0,
+                             request=0, temperature=0, seed=0, top_p=1, model_revision="a", simpler_commit="b",
+                             checkpoint_identity="ckpt", build_id="ready", snapshot_id=versions["snapshot_ids"][str(n)],
+                             engram_storage="device", batch=1, verify_width=8, draft_tokens=7, fixed_accept=5,
+                             runtime="host_build_graph", anchor=n, final_anchor=n+546, accepted_counts=[1]+[5]*109,
+                             samples={name: [[1000]*7+[4000]]*100 for name in clocks},
+                             summary={"accepted_tokens": 500, **{name: dict(fastest_rank_median_ms=1, tpot_ms=0.8)
+                                                                for name in clocks}}))
+        path = raw / "results.json"
+        path.write_text(json.dumps(data))
+        rows, _ = reports.bundle("lowlat", raw, versions)
+        self.assertEqual(rows[0], ("16K", 1.0, 1.0, 0.8, 1250.0))
+        for invalid in (data[:1], [data[0], dict(data[1], accepted_counts=[1]+[5]*107+[4, 6])]):
+            path.write_text(json.dumps(invalid))
+            with self.assertRaises(ValueError):
+                reports.bundle("lowlat", raw, versions)
+
+
+if __name__ == "__main__":
+    unittest.main()
