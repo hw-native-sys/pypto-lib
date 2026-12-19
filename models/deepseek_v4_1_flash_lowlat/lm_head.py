@@ -20,13 +20,12 @@ if __name__ == "__main__" and not __package__:
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from .comm_mesh import clear_mesh_signals
+from .comm_mesh import MESH_SIGNAL_ROWS, clear_mesh_signals
 from .config import D, DSPARK_QUERY_WIDTH, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP
 from .markov import MARKOV_RANK, _markov_scores
 from .vocab_argmax import WINNER_WORDS, exchange_winners, fold_winner_records, vocab_panel_winner
 
 VOCAB = FLASH.vocab_size
-SAMPLED_IDS_PAD = 8
 VOCAB_TILE = 160
 # A 16-row BF16 publish tile occupies 101 KiB and covers 1/5 of a TP8 shard.
 PUBLISH_TILE = 3232
@@ -58,6 +57,27 @@ def _lm_project_tile(
     return acc
 
 
+@pl.jit.inline(auto_scope=False)
+def _lm_head_project_into(
+    selected: pl.Tensor,
+    weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+    shard: pl.Tensor,
+    offset: pl.Scalar[pl.INDEX],
+):
+    project_workers = pl.min(32, pl.system.available_cluster_count())
+    with pl.spmd(project_workers, name_hint="lm_head_project", allow_early_resolve=True) as proj_done:
+        worker = pl.tile.get_block_idx()
+        for tile in pl.range(worker, LAST_TILE, pl.tile.get_block_num()):
+            col = tile * PROJECT_TILE
+            acc = _lm_project_tile(selected, weight, col, PROJECT_TILE)
+            pl.store(acc, [0, offset + col], shard)
+        if worker == LAST_TILE % pl.tile.get_block_num():
+            start = LAST_TILE * PROJECT_TILE
+            tail = _lm_project_tile(selected, weight, start, LAST_WIDTH)
+            pl.store(tail, [0, offset + start], shard)
+    return shard, proj_done
+
+
 @pl.jit.inline
 def lm_head_project(hidden: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
                     indices: pl.Tensor, shard: pl.Tensor, offset: pl.Scalar[pl.INDEX]):
@@ -68,25 +88,60 @@ def lm_head_project(hidden: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.B
         if source >= 0 and source < pl.tensor.dim(hidden, 0):
             value = pl.load(hidden, [source, 0], [1, D])
         pl.store(value, [row, 0], selected)
-    project_workers = pl.min(32, pl.system.available_cluster_count())
-    for worker in pl.spmd(project_workers, name_hint="lm_head_project"):
-        for tile in pl.range(worker, LAST_TILE, pl.tile.get_block_num()):
-            col = tile * PROJECT_TILE
-            acc = _lm_project_tile(selected, weight, col, PROJECT_TILE)
-            pl.store(acc, [0, offset + col], shard)
-        if worker == LAST_TILE % pl.tile.get_block_num():
-            start = LAST_TILE * PROJECT_TILE
-            tail = _lm_project_tile(selected, weight, start, LAST_WIDTH)
-            pl.store(tail, [0, offset + start], shard)
-
+    shard, _ = _lm_head_project_into(selected, weight, shard, offset)
     return shard
+
+
+@pl.jit.inline(auto_scope=False)
+def lm_head_project_direct(
+    selected: pl.Tensor,
+    weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+):
+    """Project normalized rows already padded to T_PAD and return the completion task."""
+    shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
+    return _lm_head_project_into(selected, weight, shard, pl.cast(0, pl.INDEX))
+
+
+@pl.jit.inline
+def _lm_exchange_tp8_body(
+    shard: pl.Tensor,
+    logits: pl.Tensor,
+    window: pld.DistributedTensor,
+    signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32],
+    rows: pl.constexpr,
+):
+    # Publish one BF16 row per sender and gather eight strips per rank.
+    worker = pl.tile.get_block_idx()
+    if worker < TP_SIZE * rows:
+        target = worker // rows
+        row = worker % rows
+        pld.tensor.put(dst=window, peer=target, src=shard, dst_offsets=[row, rank * VOCAB_PER_TP],
+                       src_offsets=[row, 0], shape=[1, VOCAB_PER_TP], chunk_rows=1, chunk_cols=VOCAB_PER_TP)
+        pld.system.notify(target=signal, peer=target, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+    owner = worker // 8
+    strip = worker % 8
+    pld.system.wait(signal=signal, offsets=[owner, 0], expected=rows, cmp=pld.WaitCmp.Ge)
+    col = owner * VOCAB_PER_TP + strip * 2048
+    if strip < 7:
+        data = pl.load(window, [0, col], [rows, 2048])
+        pl.store(pl.cast(data, pl.FP32), [0, col], logits)
+    else:
+        tail_data = pl.load(window, [0, col], [rows, TP8_EXCHANGE_TAIL])
+        pl.store(pl.cast(tail_data, pl.FP32), [0, col], logits)
+    return logits
 
 
 @pl.jit.inline
 def lm_head(
-    hidden: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
-    indices: pl.Tensor, logits: pl.Tensor,
-    window: pld.DistributedTensor, signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32], rows: pl.constexpr,
+    hidden: pl.Tensor,
+    weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+    indices: pl.Tensor,
+    logits: pl.Tensor,
+    window: pld.DistributedTensor,
+    signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32],
+    rows: pl.constexpr,
 ):
     shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
     lm_head_project(hidden, weight, indices, shard, pl.cast(0, pl.INDEX))
@@ -100,26 +155,8 @@ def gather_logits(
 ):
     gather_workers = pl.min(64, pl.system.available_aiv_count())
     if rows < T_PAD and TP_SIZE == 8 and pl.system.available_aiv_count() >= 64:
-        # One BF16 row per sender. Each rank owns a single counter in the
-        # destination window. Gather only the rows consumed by this decoder.
         with pl.spmd(64, name_hint="lm_exchange", sync_start=True):
-            worker = pl.tile.get_block_idx()
-            if worker < TP_SIZE * rows:
-                target = worker // rows
-                row = worker % rows
-                pld.tensor.put(dst=window, peer=target, src=shard, dst_offsets=[row, rank * VOCAB_PER_TP],
-                               src_offsets=[row, 0], shape=[1, VOCAB_PER_TP], chunk_rows=1, chunk_cols=VOCAB_PER_TP)
-                pld.system.notify(target=signal, peer=target, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
-            owner = worker // 8
-            strip = worker % 8
-            pld.system.wait(signal=signal, offsets=[owner, 0], expected=rows, cmp=pld.WaitCmp.Ge)
-            col = owner * VOCAB_PER_TP + strip * 2048
-            if strip < 7:
-                data = pl.load(window, [0, col], [rows, 2048])
-                pl.store(pl.cast(data, pl.FP32), [0, col], logits)
-            else:
-                tail_data = pl.load(window, [0, col], [rows, TP8_EXCHANGE_TAIL])
-                pl.store(pl.cast(tail_data, pl.FP32), [0, col], logits)
+            _lm_exchange_tp8_body(shard, logits, window, signal, rank, rows)
     else:
         with pl.spmd(TP_SIZE, name_hint="lm_head_publish") as published:
             peer = pl.tile.get_block_idx()
@@ -180,10 +217,19 @@ def publish_first_logit(shard: pl.Tensor, window: pld.DistributedTensor, rank: p
 
 
 @pl.jit.inline
-def clear_lm_head_signals(committed: pl.Tensor, target: pld.DistributedTensor, draft: pld.DistributedTensor):
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_lm_head_signals"):
+def clear_decode_signals(
+    committed: pl.Tensor,
+    mesh_signal: pld.DistributedTensor,
+    engram_signal: pld.DistributedTensor,
+    target: pld.DistributedTensor,
+    draft: pld.DistributedTensor,
+):
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_decode_signals"):
         anchor = pl.read(committed, [0])
+        for counter in pl.range(MESH_SIGNAL_ROWS):
+            pl.write(mesh_signal, [counter, 0], pl.cast(0, pl.INT32))
         for peer in pl.range(TP_SIZE):
+            pl.write(engram_signal, [peer, 0], pl.cast(0, pl.INT32))
             pl.write(target, [peer, 0], pl.cast(0, pl.INT32))
         for slot in pl.range(DSPARK_QUERY_WIDTH * TP_SIZE):
             pl.write(draft, [slot, 0], pl.cast(0, pl.INT32))

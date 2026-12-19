@@ -10,8 +10,11 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pypto.language as pl
 import pypto.language.distributed as pld
+from pypto.runtime import pto_isa_include_dir
 
 from .config import (
     DRAFT_T,
@@ -43,6 +46,54 @@ SOFTMAX_SCALE = HEAD_DIM**-0.5
 
 # tiling
 QUERY_HEAD_TILE = 64
+
+
+_DSPARK_ATTN_SOURCE = Path(__file__).parent / "kernels" / "mega_dspark_attn_tp8.cpp"
+DSPARK_ATTN_WORKSPACE_BYTES = 901632
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_DSPARK_ATTN_SOURCE, aiv_source=_DSPARK_ATTN_SOURCE,
+               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+def mega_dspark_attn_tp8(
+    x_hc_in: pl.Tensor,
+    moe_mix: pl.Tensor,
+    norm_weight: pl.Tensor,
+    hc_fn: pl.Tensor,
+    hc_scale: pl.Tensor,
+    hc_base: pl.Tensor,
+    wq_a: pl.Tensor,
+    wq_a_scale: pl.Tensor,
+    q_norm: pl.Tensor,
+    wq_b: pl.Tensor,
+    wq_b_scale: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv_norm: pl.Tensor,
+    attn_sink: pl.Tensor,
+    wo_a: pl.Tensor,
+    wo_a_scale: pl.Tensor,
+    wo_b: pl.Tensor,
+    wo_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    window_slots: pl.Tensor,
+    window_indices: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor],
+    mesh_window: pl.InOut[pl.Tensor],
+    mesh_signal: pl.InOut[pl.Tensor],
+    partial_bf16: pl.InOut[pl.Tensor],
+    residual: pl.InOut[pl.Tensor],
+    attn_hc_mix: pl.Out[pl.Tensor],
+    workspace: pl.Out[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    tokens: pl.Scalar[pl.INT32],
+    do_mesh: pl.Scalar[pl.INT32],
+):
+    """Run DSpark sliding-window attention through O-B from the embedding or previous MoE partial."""
+    ...
 
 
 @pl.jit.incore(level=pl.Level.AIC)
@@ -432,7 +483,7 @@ def dspark_context_kv(
     kv_proj(
         kv_input_payload, kv_input_scales,
         wkv, wkv_scale,
-        projected, num_tokens,
+        projected, num_tokens, proj_after=pl.system.task_invalid(),
     )
     window_publish(
         projected, kv_norm_weight, rope_cos, rope_sin,
@@ -492,7 +543,8 @@ def dspark_attn(
         wq_b, wq_b_scale, wkv, wkv_scale,
         rope_cos, rope_sin,
         qr, q,
-        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache, reuse=False,
+        kv_projection, num_tokens, kv_norm_weight, window_slots, window_cache,
+        proj_after=pl.system.task_invalid(), reuse=False, defer_query=False,
     )
     attention_output = pl.create_tensor([MOE_TOKENS, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     dspark_attention(q, window_cache, window_indices, attn_sink, attention_output, num_tokens)
@@ -506,7 +558,8 @@ def dspark_attn(
         attention_output, wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
         x_hc, post_mix, residual_mix, attention_hidden, num_tokens,
         mesh_window, mesh_signal, rank, epoch, DRAFT_T,
-        attention_pre_mix, moe_collapsed, moe_sq, active_only=True,
+        attention_pre_mix, moe_collapsed, moe_sq, active_only=True, skip_mesh=False,
+        out_partial=moe_collapsed, out_post_mix=post_mix, out_residual_mix=residual_mix,
     )
 
     return attention_hidden, attention_pre_mix, window_cache

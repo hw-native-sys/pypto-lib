@@ -30,6 +30,7 @@ from .config import (
     MOE_TOKENS,
     N_EXPERTS,
     Q_START_DYN,
+    ROUTED_NZ,
     STATE_CAPACITY,
     T_DYN,
     T_PAD,
@@ -55,6 +56,7 @@ from models.deepseek_v4_1_flash_lowlat.decode_attn_tp import (
     decode_c2a_reuse,
     decode_swa,
 )
+from .decode_indexer import plan_reindex_pool
 from .engram import (
     ENGRAM_K,
     ENGRAM_LOOKUPS_DYN,
@@ -67,6 +69,7 @@ from .engram import (
 from .input_pack import prepare_compressed_lens
 from .hc import HC_COL_TILE, HC_PARTIAL_STRIDE, clear_hc_padding
 from .moe_tp import moe_tp
+from .o_proj_tp import MEGA_ATTN_TP8
 from .rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
 
 # model config
@@ -86,6 +89,11 @@ INDEX_TOPK = M.index_topk
 CANDIDATE_BLOCK_SIZE = M.candidate_block_size
 CANDIDATE_TOPK_BLOCKS = M.candidate_topk_blocks
 TOPK = M.num_experts_per_tok
+FUSE_ATTN_MESH_MOE = (
+    ROUTED_NZ and TP_SIZE == 8 and T == 6 and T_PAD == 16 and D == 5120 and N_EXPERTS == 384 and TOPK == 6
+)
+
+FUSE_MOE_MESH_REUSE_ATTN = FUSE_ATTN_MESH_MOE and MEGA_ATTN_TP8
 
 MX_GROUP = M.weight_block_size[0]
 
@@ -248,9 +256,23 @@ def decode_encoder(
     state_blocks_per_source = pl.tensor.dim(state_cache_pool, 0) // C2A_SOURCE_COUNT
     attention_hidden = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
     clear_hc_padding(attention_hidden, T)
-    moe_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    moe_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-    attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
+    attn_partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+    if FUSE_ATTN_MESH_MOE:
+        moe_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
+        attn_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
+        attention_pre_mix = pl.slice(attn_hc_mix, [tokens, HC_MULT], [0, 0])
+        attn_post_mix = attn_hc_mix[T_PAD : 2 * T_PAD, :]
+        attn_comb = attn_hc_mix[2 * T_PAD : 6 * T_PAD, :]
+        attn_residual_mix = pl.reshape(attn_comb, [T_PAD, HC_MULT, HC_MULT])
+        moe_sq = attn_sq
+    else:
+        attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
+        moe_hc_mix = attention_pre_mix
+        attn_hc_mix = attention_pre_mix
+        moe_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
+        attn_post_mix = attention_pre_mix
+        attn_residual_mix = moe_sq
+    moe_collapsed = attn_partial
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     previous_engram_gate = pl.system.task_invalid()
     previous_mesh_done = pl.system.task_invalid()
@@ -304,6 +326,8 @@ def decode_encoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, False, moe_collapsed, moe_sq,
+                    skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
+                    out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                 )
             elif (layer - 2) % 6 == 0:
                 full_source_id = (layer - 2) // 6
@@ -349,31 +373,63 @@ def decode_encoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, layer != ENGRAM_LAYERS[1], moe_collapsed, moe_sq,
+                    skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
+                    out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                 )
             else:
                 reuse_source_id = (layer - 2) // 6
                 reuse_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [reuse_source_id * compressed_blocks_per_source, 0, 0, 0])
-                decode_c2a_reuse(
-                    x_hc, pre_mix,
-                    layer_hc_fn, layer_hc_scale, layer_hc_base,
-                    layer_norm_weight,
-                    layer_wq_a, layer_wq_a_scale,
-                    layer_q_norm,
-                    layer_wq_b, layer_wq_b_scale,
-                    layer_wkv, layer_wkv_scale,
-                    layer_kv_norm,
-                    layer_sink,
-                    layer_wo_a, layer_wo_a_scale,
-                    layer_wo_b, layer_wo_b_scale,
-                    compressed_token_rope_cos, compressed_token_rope_sin,
-                    window_slots, window_indices,
-                    layer_window_cache,
-                    reuse_compressed_cache,
-                    topk_indices,
-                    attention_hidden, attention_pre_mix, active_tokens,
-                    mesh_window, mesh_signal, rank, 2 + 2 * layer,
-                    attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
-                )
+                # Cap C2A fusion at three reuse layers to avoid intermittent mismatches on eight A5 ranks.
+                if (layer - 2) % 6 <= 3:
+                    decode_c2a_reuse(
+                        x_hc, pre_mix,
+                        layer_hc_fn, layer_hc_scale, layer_hc_base,
+                        layer_norm_weight,
+                        layer_wq_a, layer_wq_a_scale,
+                        layer_q_norm,
+                        layer_wq_b, layer_wq_b_scale,
+                        layer_wkv, layer_wkv_scale,
+                        layer_kv_norm,
+                        layer_sink,
+                        layer_wo_a, layer_wo_a_scale,
+                        layer_wo_b, layer_wo_b_scale,
+                        compressed_token_rope_cos, compressed_token_rope_sin,
+                        window_slots, window_indices,
+                        layer_window_cache,
+                        reuse_compressed_cache,
+                        topk_indices,
+                        attention_hidden, attention_pre_mix, active_tokens,
+                        mesh_window, mesh_signal, rank, 2 + 2 * layer,
+                        attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                        skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
+                        out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
+                        fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
+                    )
+                else:
+                    decode_c2a_reuse(
+                        x_hc, pre_mix,
+                        layer_hc_fn, layer_hc_scale, layer_hc_base,
+                        layer_norm_weight,
+                        layer_wq_a, layer_wq_a_scale,
+                        layer_q_norm,
+                        layer_wq_b, layer_wq_b_scale,
+                        layer_wkv, layer_wkv_scale,
+                        layer_kv_norm,
+                        layer_sink,
+                        layer_wo_a, layer_wo_a_scale,
+                        layer_wo_b, layer_wo_b_scale,
+                        compressed_token_rope_cos, compressed_token_rope_sin,
+                        window_slots, window_indices,
+                        layer_window_cache,
+                        reuse_compressed_cache,
+                        topk_indices,
+                        attention_hidden, attention_pre_mix, active_tokens,
+                        mesh_window, mesh_signal, rank, 2 + 2 * layer,
+                        attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                        skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
+                        out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
+                        fuse_moe_mesh=False, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
+                    )
             ffn_routed_base = weight_layer * N_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
@@ -391,7 +447,8 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            _m_out, _m_ids, _m_coeff, _m_cnt, _m_sh_s, _m_rt_s, previous_mesh_done = moe_tp(
+            next_is_fused_reuse = FUSE_MOE_MESH_REUSE_ATTN and layer >= 2 and (layer - 2) % 6 < 3 and layer < 19
+            previous_mesh_done = moe_tp(
                 attention_hidden, attention_pre_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                 layer_ffn_norm,
@@ -406,6 +463,9 @@ def decode_encoder(
                 rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, 40,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 != ENGRAM_LAYERS[0] and layer + 1 != ENGRAM_LAYERS[1], active_only=True,
+                fuse_attn_mesh=FUSE_ATTN_MESH_MOE, x_hc_in=x_hc, attn_partial=attn_partial,
+                attn_post_mix=attn_post_mix, attn_residual_mix=attn_residual_mix,
+                moe_hc_mix=moe_hc_mix, skip_moe_mesh=next_is_fused_reuse,
             )
     return x_hc, pre_mix, token_rope_cos, token_rope_sin
 
@@ -503,15 +563,36 @@ def decode_decoder(
     index_blocks_per_source = pl.tensor.dim(index_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
     attention_hidden = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
     clear_hc_padding(attention_hidden, T)
-    moe_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    moe_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-    attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
+    attn_partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+    if FUSE_ATTN_MESH_MOE:
+        moe_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
+        attn_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
+        attention_pre_mix = pl.slice(attn_hc_mix, [tokens, HC_MULT], [0, 0])
+        attn_post_mix = attn_hc_mix[T_PAD : 2 * T_PAD, :]
+        attn_comb = attn_hc_mix[2 * T_PAD : 6 * T_PAD, :]
+        attn_residual_mix = pl.reshape(attn_comb, [T_PAD, HC_MULT, HC_MULT])
+        moe_sq = attn_sq
+    else:
+        attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
+        moe_hc_mix = attention_pre_mix
+        attn_hc_mix = attention_pre_mix
+        moe_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
+        attn_post_mix = attention_pre_mix
+        attn_residual_mix = moe_sq
+    moe_collapsed = attn_partial
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     pool_blocks_raw = pl.tensor.dim(c1a_index_block_table, 1) * (BLOCK_SIZE // CANDIDATE_BLOCK_SIZE)
     pool_block_capacity = pl.min(CANDIDATE_TOPK_BLOCKS, pl.max(32, (pool_blocks_raw + 31) // 32 * 32))
     pool_block_ids = pl.create_tensor([tokens, pool_block_capacity], dtype=pl.INT32)
     pool_block_counts = pl.create_tensor([tokens], dtype=pl.INT32)
+    # Keep the L20 plan alive across the per-layer scopes for L24, L28, L32 and L36.
+    pool_runs = pl.create_tensor([5, tokens + 1], dtype=pl.INT32)
+    pool_width = pool_block_capacity * CANDIDATE_BLOCK_SIZE
+    pool_dense_width = pl.min(pool_width, pl.tensor.dim(c1a_index_block_table, 1) * 128)
     for layer in pl.range(20, 40):
+        next_is_fused_reuse = FUSE_MOE_MESH_REUSE_ATTN and layer + 1 < 40 and (layer + 1 - 20) % 4 != 0
+        next_is_fused_reindex = FUSE_MOE_MESH_REUSE_ATTN and layer + 1 < 40 and (layer + 1 - 20) % 4 == 0
+        next_owns_mesh = next_is_fused_reuse or next_is_fused_reindex
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
             layer_window_cache = pl.slice(window_cache_pool, [window_blocks_per_layer, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], [layer * window_blocks_per_layer, 0, 0, 0])
@@ -575,6 +656,12 @@ def decode_decoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                    skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
+                    out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
+                )
+                plan_reindex_pool(
+                    full_index_cache, c1a_index_block_table, token_to_req_indices, c1a_compressed_lens,
+                    pool_block_ids, pool_block_counts, pool_runs, pool_width, active_tokens,
                 )
             elif (layer - 20) % 4 == 0:
                 reindex_index_source_id = (layer - 24) // 4 + 4
@@ -604,12 +691,15 @@ def decode_decoder(
                     token_to_req_indices, c1a_compressed_lens,
                     reindex_index_cache, reindex_index_cache_scale,
                     c1a_index_block_table,
-                    pool_block_ids, pool_block_counts,
+                    pool_block_ids, pool_block_counts, pool_runs, pool_dense_width,
                     reindex_index_wq_b, reindex_index_wq_b_scale, reindex_index_weights_proj,
                     topk_indices,
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                    skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
+                    out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
+                    fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
                 )
             else:
                 decode_c1a_reuse(
@@ -632,7 +722,17 @@ def decode_decoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                    skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
+                    out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
+                    fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
                 )
+                if FUSE_MOE_MESH_REUSE_ATTN:
+                    if layer >= DSPARK_TARGET_LAYER_IDS[0] and layer <= DSPARK_LAST_TARGET_LAYER:
+                        reuse_column = (layer - DSPARK_TARGET_LAYER_IDS[0]) * D
+                        (x_hc, dspark_target_hidden), _reuse_tid = pl.spmd_submit(
+                            capture_dspark_target_hidden, x_hc, dspark_target_hidden, active_tokens,
+                            reuse_column, core_num=pl.min(MOE_TOKENS, 64),
+                        )
             ffn_routed_base = weight_layer * N_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
@@ -665,10 +765,13 @@ def decode_decoder(
                 rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, 40,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 < N_LAYERS, active_only=True,
+                fuse_attn_mesh=FUSE_ATTN_MESH_MOE, x_hc_in=x_hc, attn_partial=attn_partial,
+                attn_post_mix=attn_post_mix, attn_residual_mix=attn_residual_mix,
+                moe_hc_mix=moe_hc_mix, skip_moe_mesh=next_owns_mesh,
             )
         # This residual enters the next layer's attention.
         target_layer = layer + 1
-        if target_layer >= DSPARK_TARGET_LAYER_IDS[0] and target_layer <= DSPARK_LAST_TARGET_LAYER:
+        if not next_owns_mesh and target_layer >= DSPARK_TARGET_LAYER_IDS[0] and target_layer <= DSPARK_LAST_TARGET_LAYER:
             target_column = (target_layer - DSPARK_TARGET_LAYER_IDS[0]) * D
             (x_hc, dspark_target_hidden), _capture_tid = pl.spmd_submit(
                 capture_dspark_target_hidden, x_hc, dspark_target_hidden, active_tokens,

@@ -12,6 +12,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 from . import config as C
+from .comm_mesh import all_reduce_mesh_hc_post_collapse, mesh_local_buffers
 from .config import (
     B_DYN,
     BLOCK_SIZE,
@@ -40,12 +41,13 @@ from .config import (
 )
 from .config import DRAFT_EXPERTS as N_EXPERTS
 from .config import MOE_INTER_LOCAL as MOE_INTER
-from .dspark_attn import dspark_attn, dspark_context_kv
+from .dspark_attn import DSPARK_ATTN_WORKSPACE_BYTES, dspark_attn, dspark_context_kv, mega_dspark_attn_tp8
 from .gemm import mx_projection_tile
 from .hc import HC_COL_TILE, HC_PARTIAL_STRIDE, clear_hc_padding
 from .moe_tp import moe_tp
 from .qkv_proj_rope import qkv_quant
 from .rmsnorm import rms_norm
+from .routed_expert import DSPARK_MOE_WORKSPACE_BYTES, mega_dspark_moe_tp8
 from .tp_embedding import tp_embedding
 
 
@@ -69,6 +71,14 @@ TOPK = DSPARK_NUM_EXPERTS_PER_TOK
 MAIN_IN = DSPARK_DRAFT_LAYERS * D
 DSPARK_WINDOW = FLASH.sliding_window
 
+# tiling
+FUSE_DSPARK_TP8 = (
+    C.ROUTED_NZ and C.TP_SIZE == 8 and DRAFT_T == 5 and T_PAD == 16 and C.MOE_TOKENS == T_PAD
+    and D == 5120 and N_EXPERTS == 128 and TOPK == 3 and DSPARK_DRAFT_LAYERS == 3
+    and C.LOCAL_H == 8 and C.LOCAL_O_GROUPS == 1 and C.LOCAL_O_WIDTH == 1024
+    and C.MOE_INTER_LOCAL == 288 and C.W2_K == 320 and C.DSPARK_SWA_INDEX_WIDTH == 192
+)
+
 
 @pl.jit.inline(auto_scope=False)
 def dspark_proj(
@@ -77,6 +87,7 @@ def dspark_proj(
     main_proj_scale: pl.Tensor[[MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
     projected: pl.Tensor[[T_PAD, D], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
+    proj_after: pl.Scalar[pl.TASK_ID],
 ):
     payload = pl.create_tensor([16, MAIN_IN], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([1, 16 * (MAIN_IN // 32)], dtype=pl.FP8E8M0)
@@ -88,7 +99,7 @@ def dspark_proj(
         pl.store(data, [0, column], payload)
         pl.store(pl.reshape(scale, [1, 128]), [0, block * 128], scales)
     weight_nz: pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN, pl.NZ] = main_proj_weight[:, :]
-    for block in pl.spmd(D // 160, name_hint="dspark_proj"):
+    for block in pl.spmd(D // 160, name_hint="dspark_proj", deps=[proj_after]):
         acc = mx_projection_tile(
             payload, scales, weight_nz, main_proj_scale, 0, 0, block * 160,
             MAIN_IN, 384, 160, banks=1, batched_nz=False, scale_slot=0,
@@ -245,6 +256,7 @@ def dspark_drafter(
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
+    proj_after: pl.Scalar[pl.TASK_ID],
 ):
     """Compose three draft layers and publish their final HC state and coefficients."""
     target_hidden.bind_dynamic(0, T_DYN)
@@ -264,7 +276,7 @@ def dspark_drafter(
     context_tokens = pl.tensor.dim(target_hidden, 0)
     main_x = pl.create_tensor([context_tokens, D], dtype=pl.BF16)
     projected = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    dspark_proj(target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens)
+    dspark_proj(target_hidden, main_proj_weight, main_proj_scale, projected, context_tokens, proj_after)
     rms_norm(projected, main_norm_weight, main_x, context_tokens, width=D, zero_tail=False)
 
     context_payload, context_scales = qkv_quant(main_x, context_tokens)
@@ -297,49 +309,157 @@ def dspark_drafter(
     batch = pl.tensor.dim(num_sampled, 0)
     attention_hidden = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
     clear_hc_padding(attention_hidden, DRAFT_T)
-    attn_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    attn_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-    moe_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    moe_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-    query_tokens = batch * DSPARK_QUERY_WIDTH
-    for layer in pl.range(DSPARK_DRAFT_LAYERS):
-        weight_layer = layer % DRAFT_WEIGHT_BANK_SIZE
-        layer_wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0] = wq_a_scale[weight_layer]
-        layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0] = wq_b_scale[weight_layer]
-        layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = wkv_scale[weight_layer]
-        layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0] = wo_b_scale[weight_layer]
-        expert_base = weight_layer * N_EXPERTS
-        layer_routed_w13 = pl.slice(routed_w13, [N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [expert_base, 0, 0, 0, 0])
-        layer_routed_w13_scale: pl.Tensor[[N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = routed_w13_scale[expert_base : expert_base + N_EXPERTS, :]
-        layer_routed_w2_scale: pl.Tensor[[N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = routed_w2_scale[expert_base : expert_base + N_EXPERTS, :]
-        layer_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = shared_w1_scale[weight_layer]
-        layer_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = shared_w2_scale[weight_layer]
-        layer_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = shared_w3_scale[weight_layer]
-        attention_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
-        dspark_attn(
-            x_hc, pre_mix,
-            hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer], attn_norm_weight[weight_layer],
-            wq_a[weight_layer], layer_wq_a_scale, q_norm_weight[weight_layer], wq_b[weight_layer], layer_wq_b_scale,
-            wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer], attn_sink[weight_layer],
-            wo_a[weight_layer], wo_a_scale[weight_layer], wo_b[weight_layer], layer_wo_b_scale,
-            rope_cos, rope_sin, padded_slots[layer], padded_indices[layer], window_cache[layer],
-            attention_pre_mix, attention_hidden,
-            query_tokens, mesh_window, mesh_signal, rank, 83 + 2 * layer,
-            attn_collapsed, attn_sq, layer > 0, moe_collapsed, moe_sq,
-        )
+    if FUSE_DSPARK_TP8:
+        win_ctx = pld.get_comm_ctx(mesh_window)
+        sig_ctx = pld.get_comm_ctx(mesh_signal)
+        layer0_x_hc = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
+        partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        attn_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
+        moe_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
+        attn_workspace = pl.create_tensor([DSPARK_ATTN_WORKSPACE_BYTES], dtype=pl.UINT8)
+        moe_workspace = pl.create_tensor([DSPARK_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
+        attn_pre = attn_hc_mix[0:T_PAD, :]
+        attn_post = attn_hc_mix[T_PAD : 2 * T_PAD, :]
+        attn_comb = pl.reshape(attn_hc_mix[2 * T_PAD : 6 * T_PAD, :], [T_PAD, HC_MULT, HC_MULT])
 
-        moe_tp(
-            attention_hidden, attention_pre_mix,
-            hc_ffn_fn[weight_layer], hc_ffn_scale[weight_layer], hc_ffn_base[weight_layer],
-            ffn_norm_weight[weight_layer],
-            gate_weight[weight_layer], correction_bias[weight_layer],
-            layer_routed_w13, layer_routed_w13_scale,
-            routed_w2[weight_layer], layer_routed_w2_scale,
-            shared_w1[weight_layer], layer_shared_w1_scale,
-            shared_w2[weight_layer], layer_shared_w2_scale,
-            shared_w3[weight_layer], layer_shared_w3_scale,
-            pre_mix, x_hc,
-            mesh_window, mesh_signal,
-            rank, 84 + 2 * layer, query_tokens, N_EXPERTS, TOPK, DRAFT_T, 16,
-            moe_collapsed, moe_sq, attn_collapsed, attn_sq, layer + 1 < DSPARK_DRAFT_LAYERS, active_only=True,
+        for layer in pl.unroll(DSPARK_DRAFT_LAYERS):
+            weight_layer = layer % DRAFT_WEIGHT_BANK_SIZE
+            layer_norm = attn_norm_weight[weight_layer]
+            layer_fn = hc_attn_fn[weight_layer]
+            layer_scale = hc_attn_scale[weight_layer]
+            layer_base = hc_attn_base[weight_layer]
+            layer_wq_a = wq_a[weight_layer]
+            layer_wq_a_scale = wq_a_scale[weight_layer]
+            layer_q_norm = q_norm_weight[weight_layer]
+            layer_wq_b = wq_b[weight_layer]
+            layer_wq_b_scale = wq_b_scale[weight_layer]
+            layer_wkv = wkv[weight_layer]
+            layer_wkv_scale = wkv_scale[weight_layer]
+            layer_kv_norm = kv_norm_weight[weight_layer]
+            layer_sink = attn_sink[weight_layer]
+            layer_wo_a = wo_a[weight_layer]
+            layer_wo_a_scale = wo_a_scale[weight_layer]
+            layer_wo_b = wo_b[weight_layer]
+            layer_wo_b_scale = wo_b_scale[weight_layer]
+            layer_slots = padded_slots[layer]
+            layer_indices = padded_indices[layer]
+            layer_cache = window_cache[layer]
+
+            # Layer 0 reads only the embedding pre-mix. Later layers consume all six blocks of MoE coefficients.
+            attn_window, attn_signal = mesh_local_buffers(mesh_window, mesh_signal)
+            if layer == 0:
+                with pl.spmd(32, name_hint="mega_dspark_attn_tp8", sync_start=True, allow_early_resolve=True):
+                    mega_dspark_attn_tp8(
+                        x_hc, pre_mix, layer_norm, layer_fn, layer_scale, layer_base,
+                        layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                        layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
+                        layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+                        rope_cos, rope_sin, layer_slots, layer_indices, layer_cache,
+                        attn_window, attn_signal, partial_bf16, layer0_x_hc, attn_hc_mix, attn_workspace,
+                        win_ctx, sig_ctx, rank, 82, DRAFT_T, 0,
+                    )
+                moe_input = layer0_x_hc
+            else:
+                moe_epoch = pl.cast(82 + 2 * layer, pl.INT32)
+                with pl.spmd(32, name_hint="mega_dspark_attn_tp8", sync_start=True, allow_early_resolve=True):
+                    mega_dspark_attn_tp8(
+                        attention_hidden, moe_hc_mix, layer_norm, layer_fn, layer_scale, layer_base,
+                        layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                        layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
+                        layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+                        rope_cos, rope_sin, layer_slots, layer_indices, layer_cache,
+                        attn_window, attn_signal, partial_bf16, x_hc, attn_hc_mix, attn_workspace,
+                        win_ctx, sig_ctx, rank, moe_epoch, DRAFT_T, 1,
+                    )
+                moe_input = x_hc
+
+            layer_ffn_norm = ffn_norm_weight[weight_layer]
+            layer_ffn_fn = hc_ffn_fn[weight_layer]
+            layer_ffn_scale = hc_ffn_scale[weight_layer]
+            layer_ffn_base = hc_ffn_base[weight_layer]
+            layer_gate = gate_weight[weight_layer]
+            layer_bias = correction_bias[weight_layer]
+            expert_base = weight_layer * N_EXPERTS
+            layer_w13 = routed_w13[expert_base : expert_base + N_EXPERTS, :, :, :, :]
+            layer_s13 = routed_w13_scale[expert_base : expert_base + N_EXPERTS, :]
+            layer_w2 = routed_w2[weight_layer]
+            layer_s2 = routed_w2_scale[expert_base : expert_base + N_EXPERTS, :]
+            layer_shared_w1 = shared_w1[weight_layer]
+            layer_shared_s1 = shared_w1_scale[weight_layer]
+            layer_shared_w2 = shared_w2[weight_layer]
+            layer_shared_s2 = shared_w2_scale[weight_layer]
+            layer_shared_w3 = shared_w3[weight_layer]
+            layer_shared_s3 = shared_w3_scale[weight_layer]
+            attn_epoch = pl.cast(83 + 2 * layer, pl.INT32)
+            moe_window, moe_signal = mesh_local_buffers(mesh_window, mesh_signal)
+            with pl.spmd(32, name_hint="mega_dspark_moe_tp8", sync_start=True, allow_early_resolve=True):
+                mega_dspark_moe_tp8(
+                    moe_input, attn_pre, attn_post, attn_comb,
+                    layer_ffn_norm, layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_gate, layer_bias,
+                    layer_w13, layer_s13, layer_w2, layer_s2,
+                    layer_shared_w1, layer_shared_s1, layer_shared_w2, layer_shared_s2,
+                    layer_shared_w3, layer_shared_s3,
+                    moe_window, moe_signal, attention_hidden, partial_bf16,
+                    pre_mix, moe_hc_mix, moe_workspace,
+                    win_ctx, sig_ctx, rank, attn_epoch, DRAFT_T, 16,
+                )
+
+        moe_post = moe_hc_mix[T_PAD : 2 * T_PAD, :]
+        moe_comb = pl.reshape(moe_hc_mix[2 * T_PAD : 6 * T_PAD, :], [T_PAD, HC_MULT, HC_MULT])
+        dummy_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        dummy_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
+        all_reduce_mesh_hc_post_collapse(
+            partial_bf16, attention_hidden, moe_post, moe_comb, x_hc,
+            mesh_window, mesh_signal, rank, 88, DRAFT_T,
+            pre_mix, dummy_collapsed, dummy_sq, active_only=True, collapse=False,
         )
+    else:
+        attn_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        attn_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
+        moe_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        moe_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
+        query_tokens = batch * DSPARK_QUERY_WIDTH
+        for layer in pl.range(DSPARK_DRAFT_LAYERS):
+            weight_layer = layer % DRAFT_WEIGHT_BANK_SIZE
+            layer_wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0] = wq_a_scale[weight_layer]
+            layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0] = wq_b_scale[weight_layer]
+            layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = wkv_scale[weight_layer]
+            layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0] = wo_b_scale[weight_layer]
+            expert_base = weight_layer * N_EXPERTS
+            layer_routed_w13 = pl.slice(routed_w13, [N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [expert_base, 0, 0, 0, 0])
+            layer_routed_w13_scale: pl.Tensor[[N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = routed_w13_scale[expert_base : expert_base + N_EXPERTS, :]
+            layer_routed_w2_scale: pl.Tensor[[N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = routed_w2_scale[expert_base : expert_base + N_EXPERTS, :]
+            layer_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = shared_w1_scale[weight_layer]
+            layer_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = shared_w2_scale[weight_layer]
+            layer_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = shared_w3_scale[weight_layer]
+            attention_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
+            dspark_attn(
+                x_hc, pre_mix,
+                hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer], attn_norm_weight[weight_layer],
+                wq_a[weight_layer], layer_wq_a_scale, q_norm_weight[weight_layer], wq_b[weight_layer], layer_wq_b_scale,
+                wkv[weight_layer], layer_wkv_scale, kv_norm_weight[weight_layer], attn_sink[weight_layer],
+                wo_a[weight_layer], wo_a_scale[weight_layer], wo_b[weight_layer], layer_wo_b_scale,
+                rope_cos, rope_sin, padded_slots[layer], padded_indices[layer], window_cache[layer],
+                attention_pre_mix, attention_hidden,
+                query_tokens, mesh_window, mesh_signal, rank, 83 + 2 * layer,
+                attn_collapsed, attn_sq, layer > 0, moe_collapsed, moe_sq,
+            )
+
+            moe_tp(
+                attention_hidden, attention_pre_mix,
+                hc_ffn_fn[weight_layer], hc_ffn_scale[weight_layer], hc_ffn_base[weight_layer],
+                ffn_norm_weight[weight_layer],
+                gate_weight[weight_layer], correction_bias[weight_layer],
+                layer_routed_w13, layer_routed_w13_scale,
+                routed_w2[weight_layer], layer_routed_w2_scale,
+                shared_w1[weight_layer], layer_shared_w1_scale,
+                shared_w2[weight_layer], layer_shared_w2_scale,
+                shared_w3[weight_layer], layer_shared_w3_scale,
+                pre_mix, x_hc,
+                mesh_window, mesh_signal,
+                rank, 84 + 2 * layer, query_tokens, N_EXPERTS, TOPK, DRAFT_T, 16,
+                moe_collapsed, moe_sq, attn_collapsed, attn_sq, layer + 1 < DSPARK_DRAFT_LAYERS, active_only=True,
+                fuse_attn_mesh=False,
+                x_hc_in=x_hc, attn_partial=moe_collapsed, attn_post_mix=attention_pre_mix, attn_residual_mix=moe_sq,
+                moe_hc_mix=attention_pre_mix, skip_moe_mesh=False,
+            )

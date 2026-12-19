@@ -23,12 +23,15 @@ import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
 
-from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
+from .comm_mesh import (
+    MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals, mesh_local_buffers,
+)
 from .config import (
     D,
     FLASH,
     MOE_INTER_LOCAL,
     ROUTED_INTER_TILE,
+    ROUTED_NZ,
     ROUTED_W13_PANEL_BYTES,
     ROUTED_W13_PANELS,
     ROUTED_W2_N_TILE,
@@ -54,14 +57,16 @@ from .quant import (
     interleave_w13,
     pack_fp4_w13_lanes,
     pack_mx_b_scale_banks,
+    pack_routed_nz,
     split_w13,
     unpack_fp4_w13_lanes,
     unpack_fp4_panels,
     unpack_fp8_nz,
     unpack_mx_b_scale,
+    unpack_routed_nz,
 )
 
-from models.deepseek_v4_1_flash_lowlat.routed_expert import mega_moe
+from models.deepseek_v4_1_flash_lowlat.routed_expert import mega_mesh_moe_tp8, mega_moe, mega_moe_nz
 
 HC_MULT = FLASH.hc_mult
 LIMIT = FLASH.swiglu_limit
@@ -151,40 +156,75 @@ def moe_tp(
     experts: pl.constexpr, topk: pl.constexpr, rows: pl.constexpr, slots: pl.constexpr,
     collapsed: pl.Tensor, sq_partials: pl.Tensor, next_collapsed: pl.Tensor, next_sq: pl.Tensor,
     emit_collapse: pl.Scalar[pl.BOOL], active_only: pl.constexpr,
+    fuse_attn_mesh: pl.constexpr = False,
+    x_hc_in: pl.Tensor = None,
+    attn_partial: pl.Tensor = None,
+    attn_post_mix: pl.Tensor = None,
+    attn_residual_mix: pl.Tensor = None,
+    moe_hc_mix: pl.Tensor = None,
+    skip_moe_mesh: pl.Scalar[pl.BOOL] = False,
 ):
-    normalized = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    x = pl.create_tensor([T_PAD, D], dtype=pl.FP8E4M3FN)
-    backing = pl.create_tensor([1, T_PAD * (D // 32)], dtype=pl.FP8E8M0)
-    inv_rms = pl.create_tensor([T_PAD, 1], dtype=pl.FP32)
-    if active_only:
-        hc_norm_quant_from_collapsed(
-            collapsed, sq_partials, norm, tokens, normalized, x, backing, inv_rms, write_bf16=True, emit_hc_inv_rms=True,
-        )
+    if fuse_attn_mesh:
+        partial_bf16 = attn_partial
+        workspace = pl.create_tensor([737280], dtype=pl.UINT8)
+        win_ctx = pld.get_comm_ctx(mesh_window)
+        sig_ctx = pld.get_comm_ctx(mesh_signal)
+        local_window, local_signal = mesh_local_buffers(mesh_window, mesh_signal)
+        attn_epoch = pl.cast(epoch - 1, pl.INT32)
+        with pl.spmd(32, name_hint="mega_mesh_moe_tp8", sync_start=True, allow_early_resolve=True):
+            mega_mesh_moe_tp8(
+                x_hc_in, pre_mix, attn_post_mix, attn_residual_mix,
+                norm, function, scale, base, gate_w, bias,
+                w13, s13, w2, s2, shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3,
+                local_window, local_signal, residual, partial_bf16,
+                next_mix, moe_hc_mix, workspace,
+                win_ctx, sig_ctx, rank, attn_epoch, tokens, slots,
+            )
+        post = moe_hc_mix[T_PAD : 2 * T_PAD, :]
+        comb = pl.reshape(moe_hc_mix[2 * T_PAD : 6 * T_PAD, :], [T_PAD, HC_MULT, HC_MULT])
     else:
-        hc_moe_norm(residual, pre_mix, norm, tokens, normalized, inv_rms, active_only=active_only)
-        qkv_quant_into(normalized, tokens, x, backing)
-    shared_payload, shared_backing = shared_expert_activations(
-        x, backing, shared_w1, shared_s1, shared_w3, shared_s3,
-    )
-    active_experts = pl.create_tensor([1, slots], dtype=pl.INT32)
-    coefficients = pl.create_tensor([slots, T_PAD], dtype=pl.FP32)
-    count = pl.create_tensor([1], dtype=pl.INT32)
-    route_and_compact(normalized, gate_w, bias, tokens, active_experts, coefficients, count, slots, experts, topk)
-    mixes = hc_linear(residual, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE)
-    post = pl.create_tensor([T_PAD, HC_MULT], dtype=pl.FP32)
-    comb = pl.create_tensor([T_PAD, HC_MULT, HC_MULT], dtype=pl.FP32)
-    hc_sinkhorn(inv_rms, mixes, scale, base, next_mix, post, comb)
-
-    payload = pl.create_tensor([slots * T_PAD, W2_K], dtype=pl.FP8E4M3FN)
-    scales = pl.create_tensor([slots, T_PAD * (W2_K // MX_GROUP)], dtype=pl.FP8E8M0)
-    partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    shared_nz: pl.Tensor[shared_w2.shape, pl.FP8E4M3FN, pl.NZ] = shared_w2[:]
-    with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_moe", sync_start=True, allow_early_resolve=True):
-        payload, scales, partial_bf16 = mega_moe(
-            x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
-            shared_payload, shared_backing, shared_nz, shared_s2, payload, scales, partial_bf16,
+        post = pl.create_tensor([T_PAD, HC_MULT], dtype=pl.FP32)
+        comb = pl.create_tensor([T_PAD, HC_MULT, HC_MULT], dtype=pl.FP32)
+        normalized = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        backing = pl.create_tensor([1, T_PAD * (D // 32)], dtype=pl.FP8E8M0)
+        inv_rms = pl.create_tensor([T_PAD, 1], dtype=pl.FP32)
+        active_experts = pl.create_tensor([1, slots], dtype=pl.INT32)
+        coefficients = pl.create_tensor([slots, T_PAD], dtype=pl.FP32)
+        count = pl.create_tensor([1], dtype=pl.INT32)
+        scales = pl.create_tensor([slots, T_PAD * (W2_K // MX_GROUP)], dtype=pl.FP8E8M0)
+        partial_bf16 = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        x = pl.create_tensor([T_PAD, D], dtype=pl.FP8E4M3FN)
+        if active_only:
+            hc_norm_quant_from_collapsed(
+                collapsed, sq_partials, norm, tokens, normalized, x, backing, inv_rms, write_bf16=True, emit_hc_inv_rms=True,
+            )
+        else:
+            hc_moe_norm(residual, pre_mix, norm, tokens, normalized, inv_rms, active_only=active_only)
+            qkv_quant_into(normalized, tokens, x, backing)
+        shared_payload, shared_backing = shared_expert_activations(
+            x, backing, shared_w1, shared_s1, shared_w3, shared_s3,
         )
-    if emit_collapse:
+        route_and_compact(normalized, gate_w, bias, tokens, active_experts, coefficients, count, slots, experts, topk)
+        mixes = hc_linear(residual, function, MOE_LINEAR_T_TILE, MOE_LINEAR_K_TILE)
+        hc_sinkhorn(inv_rms, mixes, scale, base, next_mix, post, comb)
+
+        payload = pl.create_tensor([slots * T_PAD, W2_K], dtype=pl.FP8E4M3FN)
+        if ROUTED_NZ:
+            with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_moe_nz", sync_start=True, allow_early_resolve=True):
+                mega_moe_nz(
+                    x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
+                    shared_payload, shared_backing, shared_w2, shared_s2, payload, scales, partial_bf16,
+                )
+        else:
+            shared_nz: pl.Tensor[shared_w2.shape, pl.FP8E4M3FN, pl.NZ] = shared_w2[:]
+            with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_moe", sync_start=True, allow_early_resolve=True):
+                payload, scales, partial_bf16 = mega_moe(
+                    x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
+                    shared_payload, shared_backing, shared_nz, shared_s2, payload, scales, partial_bf16,
+                )
+    if skip_moe_mesh:
+        mesh_done = pl.system.task_invalid()
+    elif emit_collapse:
         mesh_done = all_reduce_mesh_hc_post_collapse(
             partial_bf16, residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
             next_mix, next_collapsed, next_sq, active_only, collapse=True,
@@ -194,7 +234,10 @@ def moe_tp(
             partial_bf16, residual, post, comb, output, mesh_window, mesh_signal, rank, epoch, rows,
             next_mix, next_collapsed, next_sq, active_only, collapse=False,
         )
-    return output, active_experts, coefficients, count, shared_backing, scales, mesh_done
+    if active_only:
+        return mesh_done
+    else:
+        return output, active_experts, coefficients, count, shared_backing, scales, mesh_done
 
 
 def golden_routes(x, weight, bias, topk):
@@ -211,6 +254,8 @@ def _shared_weights(shared):
 
 def _routed_weights(routed, expert):
     w13, s13, w2, s2 = (bank[expert] for bank in routed)
+    if ROUTED_NZ:
+        w13, w2 = unpack_routed_nz(w13, w2)
     gate, up = unpack_fp4_w13_lanes(w13)
     k, n = gate.shape
     sg, su = split_w13(unpack_mx_b_scale(s13.reshape(k // MX_GROUP, 2 * n)))
@@ -280,7 +325,9 @@ def moe_rank(
         residual, mix, function, scale, base, norm, gate_w, bias, w13, s13, w2, s2,
         shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3, next_mix, output,
         mesh_window, mesh_signal, rank, 1, T, CASE_EXPERTS, TOPK, T, 40,
-        collapsed, squares, collapsed, squares, True, active_only=False,
+        collapsed, squares, collapsed, squares, True, active_only=False, fuse_attn_mesh=False,
+        x_hc_in=residual, attn_partial=collapsed, attn_post_mix=mix, attn_residual_mix=squares,
+        moe_hc_mix=mix, skip_moe_mesh=False,
     )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_expert_routes"):
         route_ids[:, :] = ids[:, :]
@@ -297,7 +344,9 @@ def moe_rank(
         output, next_mix, function, scale, base, norm, gate_w, bias, w13, s13, w2, s2,
         shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3, decode_mix, decode_output,
         mesh_window, mesh_signal, rank, 2, 1, CASE_EXPERTS, TOPK, 1, 40,
-        collapsed, squares, decode_collapsed, decode_sq, True, active_only=True,
+        collapsed, squares, decode_collapsed, decode_sq, True, active_only=True, fuse_attn_mesh=False,
+        x_hc_in=residual, attn_partial=collapsed, attn_post_mix=mix, attn_residual_mix=squares,
+        moe_hc_mix=mix, skip_moe_mesh=False,
     )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_decode_collapse"):
         next_collapsed[:, :] = decode_collapsed[0:1, :]
@@ -450,8 +499,11 @@ def build_tensor_specs():
         s2 = torch.randint(119, 123, (*prefix, MOE_INTER_LOCAL // MX_GROUP, D), dtype=torch.uint8)
         s2 = F.pad(s2, (0, 0, 0, pad // MX_GROUP), value=127)
         w3, s3 = gate_up()
+        w13 = pack_fp4_w13_lanes(w1, w3)
+        if ROUTED_NZ:
+            w13, w2 = pack_routed_nz(w13, w2)
         return {
-            "w13": pack_fp4_w13_lanes(w1, w3),
+            "w13": w13,
             "s13": pack_mx_b_scale_banks(interleave_w13(s1, s3)).view(torch.float8_e8m0fnu),
             "w2": w2,
             "s2": pack_mx_b_scale_banks(s2).view(torch.float8_e8m0fnu),
