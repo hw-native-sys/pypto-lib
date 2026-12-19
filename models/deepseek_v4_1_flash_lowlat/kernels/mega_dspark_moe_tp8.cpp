@@ -479,7 +479,8 @@ __aicore__ inline void vector_prolog(Args args, int worker, int active) {
         mesh_normalize(args, v, active, data<float>(args, ATTN_PRE), data<float>(args, ATTN_POST),
                        data<float>(args, ATTN_COMB), data<BF>(args, NORMALIZED));
     } else {
-        // Extra W13 workers join both mesh barriers without indexing past MIXES.
+        // Extra W13 workers join all three mesh barriers.
+        SYNCALL<SyncCoreType::AIVOnly>();
         sync_mix();
         sync_mix();
     }

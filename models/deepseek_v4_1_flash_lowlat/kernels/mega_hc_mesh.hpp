@@ -522,8 +522,11 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     TASSIGN(sums, 30208);
     TEXPANDS(sums, 0.0f);
     Signal ready(signals + signalOffset);
-    pto::comm::TWAIT(ready, ((epoch + 1) / 2) * 7, pto::comm::WaitCmp::GE);
-    dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
+    // Limit polling traffic to one idle receiver per row pair. TWAIT
+    // refreshes its scalar line and MTE2 consumes the incoming payload.
+    if (strip == 7)
+        pto::comm::TWAIT(ready, ((epoch + 1) / 2) * 7, pto::comm::WaitCmp::GE);
+    SYNCALL<SyncCoreType::AIVOnly>();
 
     GlobalTensor<BF, Shape<1, 1, 8, 2, 256>, pto::Stride<655360, 655360, 81920, 5120, 1>> ranks(
         window + laneRow * 5120 + start * 5120 + col);
@@ -639,6 +642,7 @@ __aicore__ inline void mesh_normalize(Args args, int v, int active, __gm__ float
         TEXPANDS(zero, 0.0f);
         computed();
         store_vec<float, 16, 32>(data<float>(args, MIXES) + (v - 60) * 512, zero);
+        SYNCALL<SyncCoreType::AIVOnly>();
     }
     sync_mix();
 
