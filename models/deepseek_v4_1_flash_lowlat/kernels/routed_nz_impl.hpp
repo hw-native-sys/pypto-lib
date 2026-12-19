@@ -547,12 +547,16 @@ __aicore__ inline void feed_w13(W13Pipe& pipe, int bank, int lane, bool twin) {
 
 constexpr int W2_RAW_BASE = 0, W2_RAW_BYTES = W2_BYTES / 4;
 constexpr int W2_EXPAND_BASE = W2_RAW_BASE + W2_DEPTH * W2_RAW_BYTES, W2_EXPAND_BYTES = 26624;
-constexpr int SUM_BASE = 131072, COEFF_BASE = SUM_BASE + OUT_BYTES;
+// Retain each expanded panel through its MTE3 completion. The W13
+// staging buffers have retired before the first W2 expansion.
+constexpr int EXPAND_BANKS = 3;
+constexpr int SUM_BASE = W2_EXPAND_BASE + EXPAND_BANKS * W2_EXPAND_BYTES;
+constexpr int COEFF_BASE = SUM_BASE + OUT_BYTES;
 constexpr int ROUNDED_BASE = COEFF_BASE + 40 * 16 * sizeof(float);
 constexpr int BLANK_BASE = ROUNDED_BASE + PER_LANE * 160 * sizeof(bfloat16_t);
 constexpr int BLANK_BYTES = 32 * 160;
 static_assert(W2_EXPAND_BASE == 76800 && 5 * 161 * 32 <= W2_EXPAND_BYTES);
-static_assert(W2_EXPAND_BASE + 2 * W2_EXPAND_BYTES <= SUM_BASE);
+static_assert(SUM_BASE <= Y_PIPE_BASE && EXPAND_BANKS <= 4);
 static_assert(PER_LANE + 8 <= 16); // Lane 1's coefficient tile stays within its 16-float slot.
 static_assert(BLANK_BASE + BLANK_BYTES <= OUT_PIPE_BASE);
 
@@ -602,7 +606,7 @@ __aicore__ inline void feed_w2(Args args, W2Pipe& pipe, int panel, int slot, int
     using NZ = Tile<TileType::Vec, F8, 160, 160, BLayout::ColMajor, Live, 160, SLayout::RowMajor, 512,
                     PadValue::Null, CompactMode::RowPlusOne>;
     int bank = slot % W2_DEPTH;
-    int expand_bank = slot & 1;
+    int expand_bank = slot % EXPAND_BANKS;
     auto raw_ev = static_cast<event_t>(bank);
     auto expand_ev = static_cast<event_t>(expand_bank);
     Raw raw;
@@ -610,7 +614,7 @@ __aicore__ inline void feed_w2(Args args, W2Pipe& pipe, int panel, int slot, int
     TASSIGN(raw, W2_RAW_BASE + bank * W2_RAW_BYTES);
     TASSIGN(nz, W2_EXPAND_BASE + expand_bank * W2_EXPAND_BYTES);
     wait_flag(PIPE_MTE2, PIPE_V, raw_ev);
-    if (slot >= 2)
+    if (slot >= EXPAND_BANKS)
         wait_flag(PIPE_MTE3, PIPE_V, expand_ev);
     widenNz<NZ, Raw>(nz.data(), raw.data());
     if (slot + W2_DEPTH < used) {
@@ -621,7 +625,7 @@ __aicore__ inline void feed_w2(Args args, W2Pipe& pipe, int panel, int slot, int
     set_flag(PIPE_V, PIPE_MTE3, expand_ev);
     wait_flag(PIPE_V, PIPE_MTE3, expand_ev);
     TPUSH<W2Pipe, NZ, BOTH>(pipe, nz);
-    if (slot + 2 < used)
+    if (slot + EXPAND_BANKS < used)
         set_flag(PIPE_MTE3, PIPE_V, expand_ev);
 }
 
