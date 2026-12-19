@@ -255,9 +255,9 @@ def _decode_fwd_dspark_body(
     markov_rows = markov_batch * MARKOV_DSPARK_QUERY_WIDTH
     markov_hidden = draft_x_hc[:markov_rows, :, :]
     markov_pre_mix = draft_pre_mix[:markov_rows, :]
-    markov_flat_hidden = pl.reshape(
-        draft_head_hidden, [pl.tensor.dim(draft_head_hidden, 0) * MARKOV_DSPARK_QUERY_WIDTH, D],
-    )
+    output_requests = pl.tensor.dim(draft_head_hidden, 0)
+    output_rows = output_requests * MARKOV_DSPARK_QUERY_WIDTH
+    markov_flat_hidden = pl.reshape(draft_head_hidden, [output_rows, D])
     markov_normalized = pl.create_tensor([markov_rows, D], dtype=pl.BF16)
     hc_head_norm_store(
         markov_hidden, markov_pre_mix, markov_final_norm_weight,
@@ -285,7 +285,6 @@ def _decode_fwd_dspark_body(
 
     # The Markov recurrence runs over the compiled capacity. Public outputs
     # may have a shorter request extent, so isolate its padded writes.
-    output_requests = pl.tensor.dim(draft_head_hidden, 0)
     if output_requests < DECODE_BATCH:
         compact_hidden = pl.create_tensor([MARKOV_COMPACT_ROWS, D], dtype=pl.BF16)
         compact_hidden = pad_proposal_hidden(markov_flat_hidden, compact_hidden, live_proposal_rows, True)
@@ -305,7 +304,6 @@ def _decode_fwd_dspark_body(
         mtp_logprobs_index_pool, mtp_logprobs_pool,
     )
     if output_requests < DECODE_BATCH:
-        output_rows = output_requests * MARKOV_DSPARK_QUERY_WIDTH
         ids_flat = pl.reshape(compact_draft_ids, [1, MARKOV_COMPACT_ROWS])
         confidence_flat = pl.reshape(compact_confidences, [1, MARKOV_COMPACT_ROWS])
         public_ids = pl.reshape(draft_ids, [1, output_rows])

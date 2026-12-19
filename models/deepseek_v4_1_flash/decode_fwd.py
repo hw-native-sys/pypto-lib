@@ -466,7 +466,7 @@ def decode_encoder(
                     )
                 if layer < 2:
                     layer_wqkv = wqkv[layer % QKV_WEIGHT_BANK_SIZE]
-                    with pl.graph("swa_attention", deps=[engram_proj1_done]):
+                    with pl.graph("swa_attention", deps=[engram_proj1_done], calendar_hash=attention_count):
                         decode_swa(
                             payload, scales,
                             layer_wqkv,
@@ -492,7 +492,7 @@ def decode_encoder(
                     full_index_norm: pl.Tensor[[INDEX_DIM], pl.BF16] = pl.slice(index_norm_weight, [INDEX_DIM], [full_source_id * INDEX_DIM])
                     full_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[full_source_id]
                     layer_indexed_wqkv = wqkv_indexed[full_source_id]
-                    with pl.graph("c2a_full_attention"):
+                    with pl.graph("c2a_full_attention", calendar_hash=attention_count):
                         decode_c2a_full(
                             attn_norm, payload, scales,
                             layer_indexed_wqkv,
@@ -520,7 +520,7 @@ def decode_encoder(
                     reuse_source_id = (layer - 2) // 6
                     reuse_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [reuse_source_id * compressed_blocks_per_source, 0, 0, 0])
                     layer_wqkv = wqkv[(layer - reuse_source_id - 1) % QKV_WEIGHT_BANK_SIZE]
-                    with pl.graph("c2a_reuse_attention"):
+                    with pl.graph("c2a_reuse_attention", calendar_hash=attention_count):
                         decode_reuse_attention(
                             previous[:active_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
                             layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
@@ -550,7 +550,7 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w2_scale, [MOE_INTER // MX_GROUP, D], [weight_layer * (MOE_INTER // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            with pl.graph("decode_encoder_moe"):
+            with pl.graph("decode_encoder_moe", calendar_hash=local_moe_tokens):
                 _target_ffn(
                     attention_output, layer_residual, attn_pre, attn_post, attn_mix,
                     ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
@@ -716,7 +716,7 @@ def decode_decoder(
                     indexed_layers_before = C2A_SOURCE_COUNT + 1 + (layer - 20) // 4
                     ordinary_weight_layer = (layer - indexed_layers_before) % QKV_WEIGHT_BANK_SIZE
                     layer_wqkv = wqkv[ordinary_weight_layer]
-                    with pl.graph("c1a_reuse_attention"):
+                    with pl.graph("c1a_reuse_attention", calendar_hash=attention_count):
                         decode_reuse_attention(
                             previous[:active_mhc_rows, :], moe_residual, moe_pre, moe_post, moe_mix,
                             layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
@@ -743,7 +743,7 @@ def decode_decoder(
                     full_index_norm: pl.Tensor[[INDEX_DIM], pl.BF16] = pl.slice(index_norm_weight, [INDEX_DIM], [full_index_source_id * INDEX_DIM])
                     full_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[full_index_source_id]
                     layer_indexed_wqkv = wqkv_indexed[full_index_source_id]
-                    with pl.graph("c1a_full_attention"):
+                    with pl.graph("c1a_full_attention", calendar_hash=attention_count):
                         decode_c1a_full(
                             attn_norm, payload, scales,
                             layer_indexed_wqkv,
@@ -777,7 +777,7 @@ def decode_decoder(
                         index_ready = pl.system.task_invalid()
                         if attention_count > 4 and attention_count <= 64:
                             index_ready = hc_ready
-                        with pl.graph("c1a_reindex_first_attention", deps=[index_ready]):
+                        with pl.graph("c1a_reindex_first_attention", deps=[index_ready], calendar_hash=attention_count):
                             plan_ready = pl.system.task_invalid()
                             prepare_sparse_reindex_plan(
                                 pool_block_ids, pool_block_counts, c1a_compressed_lens, token_to_req_indices,
@@ -807,7 +807,7 @@ def decode_decoder(
                                 attention_count, True,
                             )
                     else:
-                        with pl.graph("c1a_reindex_reuse_attention"):
+                        with pl.graph("c1a_reindex_reuse_attention", calendar_hash=attention_count):
                             decode_c1a_reindex(
                                 attn_norm, payload, scales,
                                 layer_indexed_wqkv,
@@ -851,7 +851,7 @@ def decode_decoder(
             next_pre = moe_pre
             if layer == N_LAYERS - 1:
                 next_pre = pl.reshape(pre_mix, [tokens, HC_MULT, 1])
-            with pl.graph("decode_decoder_moe"):
+            with pl.graph("decode_decoder_moe", calendar_hash=local_moe_tokens):
                 _target_ffn(
                     attention_output, attn_residual, attn_pre, attn_post, attn_mix,
                     ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm,
