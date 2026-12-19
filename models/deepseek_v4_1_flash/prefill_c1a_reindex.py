@@ -39,7 +39,6 @@ from hc import golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
 LOCAL_H = M.num_attention_heads
 LOCAL_O_GROUPS = M.o_groups
 LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
-PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
 
 D = M.hidden_size
 HEAD_DIM = M.head_dim
@@ -505,7 +504,7 @@ def prefill_c1a_reindex_cp(
     compact_lens: pl.Tensor,
     prepare_candidates: pl.Scalar[pl.INT32],
     # CP communication and row restoration.
-    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    cp_hidden_window: pld.DistributedTensor,
     cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
@@ -842,7 +841,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_index_ring_heap, prefill_index_validation_cases
+    from utils import parse_prefill_groups, prefill_attention_ring_heap, prefill_index_validation_cases
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C1A reindex")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -920,7 +919,7 @@ if __name__ == "__main__":
             if getattr(case, "tied_scores", False) else
             functools.partial(compare_compressed_topk, ratio=1, mode="reindex", cutoff_atol=5e-5, cutoff_rtol=0.03)
         )
-        run_kwargs["config"]["ring_heap"] = prefill_index_ring_heap(specs, PREFILL_ATTN_RING_HEAP, reindex=True)
+        run_kwargs["config"]["ring_heap"] = prefill_attention_ring_heap(specs, reindex=True)
         result = run(specs=specs, **run_kwargs)
         if not result.passed:
             raise SystemExit(result.error or 1)

@@ -48,7 +48,7 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= config.EP_SIZ
 
 from config import FLASH as M
 from config import CP_SIZE, EP_SIZE, SUPPORTED_EP_SIZES
-from config import MOE_TOKENS, MOE_RECV_MAX
+from config import MOE_TOKENS
 from mega_moe import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
     MEGAMOE_INCLUDES, MEGAMOE_SOURCE, forward_routed_weight_spec, workspace_layout,
@@ -72,9 +72,6 @@ N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
 TOPK = M.num_experts_per_tok
 MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
-
-
-RECV_MAX = MOE_RECV_MAX
 
 
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(
@@ -120,7 +117,7 @@ def _megamoe_abi(
 
 def _prefill_extern(name, *, skip_tail_zero):
     """Use the Prefill pipeline for both output contracts."""
-    text = '#define MOE_PREFILL 1\n'
+    text = f'#define MOE_PREFILL_ROWS {MOE_TOKENS}\n'
     if skip_tail_zero:
         text += '#define MOE_SKIP_OUTPUT_TAIL_ZERO 1\n'
     source = materialize_kernel_source(text + '#include "megamoe.cpp"\n', MEGAMOE_SOURCE)
@@ -382,7 +379,7 @@ def _e8m0_dtype():
 
 def _normalise_num_tokens(value):
     """Return validated local-token counts for every EP source rank."""
-    counts = torch.as_tensor(value, dtype=torch.int32).reshape(-1)
+    counts = torch.as_tensor(value, dtype=torch.int32, device="cpu").reshape(-1)
     if counts.numel() == 1:
         counts = counts.repeat(EP_SIZE)
     if counts.numel() != EP_SIZE:
@@ -555,6 +552,13 @@ def build_tensor_specs(num_tokens: int = MOE_TOKENS):
     return specs
 
 
+def _token_routing_bias():
+    """Materialize text and vision biases only when the runner requests CPU inputs."""
+    text_bias = _route_bias()
+    image_rows = torch.arange(VALIDATION_TOKENS) % 3 == 1
+    bias = prepare_routing_bias(text_bias, text_bias.roll(TOPK), image_rows, VALIDATION_TOKENS)
+    return bias.repeat(EP_SIZE, 1)
+
 
 def build_chunk_specs(counts, *, token_bias=False, balanced_routing=False):
     """Build independent nonzero prompt rows per rank with bounded MoE weights."""
@@ -581,12 +585,8 @@ def build_chunk_specs(counts, *, token_bias=False, balanced_routing=False):
             spec.shape = [EP_SIZE, VALIDATION_TOKENS * N_EXPERTS]
             spec.init_value = bias.flatten(1)
         elif spec.name == "correction_bias" and token_bias:
-            text_bias = _route_bias()
-            vision_bias = text_bias.roll(TOPK)
-            image_rows = torch.arange(VALIDATION_TOKENS) % 3 == 1
-            bias = prepare_routing_bias(text_bias, vision_bias, image_rows, VALIDATION_TOKENS)
             spec.shape = [EP_SIZE, VALIDATION_TOKENS * N_EXPERTS]
-            spec.init_value = bias.repeat(EP_SIZE, 1)
+            spec.init_value = _token_routing_bias
     return specs
 
 
@@ -596,7 +596,7 @@ def _golden_moe_core(tensors):
     from mega_moe import golden_expert_routed, golden_expert_shared, golden_weight_views
     tensors = golden_weight_views(tensors)
     from gate import golden_gate_normalized_core
-    from quant import pack_mx_a_scale, unpack_mx_a_scale
+    from quant import pack_mx_a_scale, pack_mx_b_scale, unpack_mx_a_scale, unpack_mx_b_scale
 
     counts = _normalise_num_tokens(tensors.get("num_tokens", MOE_TOKENS))
     fp8 = _fp8_dtype()
@@ -605,10 +605,8 @@ def _golden_moe_core(tensors):
     all_indices = []
     all_weights = []
     all_x_mx = []
-    all_scale_packed = []
     all_scale_logical = []
     all_shared = []
-
 
     for src in range(EP_SIZE):
         active = int(counts[src])
@@ -641,103 +639,87 @@ def _golden_moe_core(tensors):
             "shared_w2_scale": tensors["shared_w2_scale"][src],
             "sh": shared,
         })
-        all_indices.append(indices)
-        all_weights.append(weights)
-        all_x_mx.append(x_norm_mx)
+        all_indices.append(indices[:active])
+        all_weights.append(weights[:active])
+        all_x_mx.append(x_norm_mx[:active].view(torch.uint8))
         scale_bytes = x_norm_scale.view(torch.uint8).reshape(MOE_TOKENS, D // MX_GROUP)
-        all_scale_logical.append(unpack_mx_a_scale(scale_bytes))
-        all_scale_packed.append(x_norm_scale)
-        all_shared.append(shared)
+        all_scale_logical.append(unpack_mx_a_scale(scale_bytes)[:active])
+        all_shared.append(shared[:active])
 
-    send_counts = torch.zeros(EP_SIZE, EP_SIZE, N_LOCAL_EXPERTS, dtype=torch.int32)
-    for src in range(EP_SIZE):
-        for t in range(int(counts[src])):
-            for k in range(TOPK):
-                eid = int(all_indices[src][t, k].item())
-                dst, local_e = divmod(eid, N_LOCAL_EXPERTS)
-                send_counts[src, dst, local_e] += 1
+    # Group live routes in rank, token and TopK order. A dense
+    # [experts, EP * capacity, D] BF16 buffer would use 960 GiB at EP8 / 32K.
+    experts = torch.cat(all_indices).flatten().long()
+    weights = torch.cat(all_weights).flatten()
+    activations = torch.cat(all_x_mx)
+    scales = torch.cat(all_scale_logical)
+    sizes = torch.bincount(experts, minlength=N_EXPERTS).tolist()
+    slots_by_expert = experts.argsort(stable=True).split(sizes)
+    routed = torch.empty(experts.numel(), D, dtype=torch.bfloat16)
 
-    dst_recv_y = []
+    # B scales are packed across all local experts. Recover their logical K
+    # rows before selecting an expert and packing its individual matrix.
     for dst in range(EP_SIZE):
-        recv_x = torch.zeros(N_LOCAL_EXPERTS, RECV_MAX, D, dtype=torch.uint8).view(fp8)
-        recv_scale_logical = torch.zeros(N_LOCAL_EXPERTS * RECV_MAX, D // MX_GROUP, dtype=torch.uint8)
-        recv_weights = torch.zeros(N_LOCAL_EXPERTS, RECV_MAX, dtype=torch.float32)
-        recv_count = torch.zeros(N_LOCAL_EXPERTS, 1, dtype=torch.int32)
-        slot_offsets = torch.zeros(EP_SIZE, N_LOCAL_EXPERTS, dtype=torch.int32)
-        running = torch.zeros(N_LOCAL_EXPERTS, dtype=torch.int32)
-        for src in range(EP_SIZE):
-            slot_offsets[src] = running.clone()
-            running = running + send_counts[src, dst]
-        recv_count[:, 0] = running
+        expert_scales = {}
+        for name in ("routed_w1", "routed_w3", "routed_w2"):
+            packed = tensors[name + "_scale"][dst].view(torch.uint8)
+            logical = unpack_mx_b_scale(packed).reshape(N_LOCAL_EXPERTS, -1, packed.shape[-1])
+            expert_scales[name] = pack_mx_b_scale(logical).view(e8m0)
+        for local in range(N_LOCAL_EXPERTS):
+            slots = slots_by_expert[dst * N_LOCAL_EXPERTS + local]
+            n = slots.numel()
+            if not n:
+                continue
+            tokens = slots // TOPK
+            rows = (n + 15) // 16 * 16
+            recv_x = torch.zeros(1, rows, D, dtype=torch.uint8)
+            recv_x[0, :n] = activations[tokens]
+            recv_scale = torch.zeros(rows, D // MX_GROUP, dtype=torch.uint8)
+            recv_scale[:n] = scales[tokens]
+            recv_weights = torch.zeros(1, rows, dtype=torch.float32)
+            recv_weights[0, :n] = weights[slots]
+            recv_y = torch.empty(1, rows, D, dtype=torch.bfloat16)
+            inputs = {
+                "recv_x": recv_x.view(fp8),
+                "recv_mx_scale": pack_mx_a_scale(recv_scale).view(e8m0),
+                "recv_weights": recv_weights,
+                "recv_expert_count": torch.tensor([[n]], dtype=torch.int32),
+                "recv_y": recv_y,
+            }
+            for name, scale in expert_scales.items():
+                inputs[name + "_packed"] = tensors[name][dst, local:local + 1]
+                inputs[name + "_scale"] = scale[local]
+            golden_expert_routed(inputs)
+            routed.index_copy_(0, slots, recv_y[0, :n])
 
-        for src in range(EP_SIZE):
-            cursors = torch.zeros(N_LOCAL_EXPERTS, dtype=torch.int32)
-            for t in range(int(counts[src])):
-                for k in range(TOPK):
-                    eid = int(all_indices[src][t, k].item())
-                    route_dst, local_e = divmod(eid, N_LOCAL_EXPERTS)
-                    if route_dst != dst:
-                        continue
-                    slot = int(slot_offsets[src, local_e].item() + cursors[local_e].item())
-                    cursors[local_e] += 1
-                    recv_x[local_e, slot] = all_x_mx[src][t]
-                    recv_scale_logical[local_e * RECV_MAX + slot] = all_scale_logical[src][t]
-                    recv_weights[local_e, slot] = all_weights[src][t, k]
-
-        recv_y = torch.zeros(N_LOCAL_EXPERTS, RECV_MAX, D, dtype=torch.bfloat16)
-        golden_expert_routed({
-            "recv_x": recv_x,
-            "recv_mx_scale": pack_mx_a_scale(recv_scale_logical).view(e8m0),
-            "recv_weights": recv_weights,
-            "recv_expert_count": recv_count,
-            "routed_w1_packed": tensors["routed_w1"][dst],
-            "routed_w1_scale": tensors["routed_w1_scale"][dst],
-            "routed_w3_packed": tensors["routed_w3"][dst],
-            "routed_w3_scale": tensors["routed_w3_scale"][dst],
-            "routed_w2_packed": tensors["routed_w2"][dst],
-            "routed_w2_scale": tensors["routed_w2_scale"][dst],
-            "recv_y": recv_y,
-        })
-        dst_recv_y.append(recv_y)
-
-    output = torch.zeros(EP_SIZE, MOE_TOKENS, D, dtype=torch.bfloat16)
-    for src in range(EP_SIZE):
-        routed = torch.zeros(MOE_TOKENS * TOPK, D, dtype=torch.bfloat16)
-        cursors = {}
-        for t in range(int(counts[src])):
-            for k in range(TOPK):
-                eid = int(all_indices[src][t, k].item())
-                dst, local_e = divmod(eid, N_LOCAL_EXPERTS)
-                src_off = int(send_counts[:src, dst, local_e].sum().item())
-                cursor = cursors.get((dst, local_e), 0)
-                cursors[(dst, local_e)] = cursor + 1
-                routed[t * TOPK + k] = dst_recv_y[dst][local_e, src_off + cursor]
-        for t in range(int(counts[src])):
-            acc = all_shared[src][t].float()
-            for k in range(TOPK):
-                acc = acc + routed[t * TOPK + k].float()
-            output[src, t] = acc.to(torch.bfloat16)
-
-    tensors["output"][:] = output
+    tensors["output"].zero_()
+    for src, local_routes in enumerate(routed.view(-1, TOPK, D).split(counts.tolist())):
+        acc = all_shared[src].float()
+        for k in range(TOPK):
+            acc += local_routes[:, k].float()
+        tensors["output"][src, :local_routes.shape[0]] = acc.bfloat16()
 
 
 def golden_prefill_moe(tensors):
     """Apply the incoming lazy HC state and validate the MoE chunk."""
-    residual = golden_mega_mhc(tensors, ("hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base"))
-    # PreApply uses the BF16 post result, and RMS uses the BF16-rounded collapse.
-    mix = tensors["pre_mix"].squeeze(-1)
-    collapsed = residual[:, :, 0, :].float() * mix[:, :, 0, None]
-    for lane in range(1, HC_MULT):
-        collapsed = (collapsed.double() + residual[:, :, lane, :].double() * mix[:, :, lane, None].double()).float()
-    collapsed = collapsed.bfloat16()
-    normalized = torch.stack([
-        golden_hc_norm(collapsed[rank], tensors["norm_weight"][rank])
-        for rank in range(EP_SIZE)
-    ])
-    rows = normalized.shape[1]
+    # Limit the FP64 HC temporaries to one rank at a time.
+    hc_weights = ("hc_ffn_fn", "hc_ffn_scale", "hc_ffn_base")
+    hc_names = (
+        "previous", "residual", "prev_post_mix", "prev_residual_mix", *hc_weights,
+        "next_residual", "next_pre_mix", "next_post_mix", "next_residual_mix",
+    )
+    rows = tensors["previous"].shape[1]
     chunk = dict(tensors)
     chunk["normalized"] = torch.zeros(EP_SIZE, MOE_TOKENS, D, dtype=torch.bfloat16)
-    chunk["normalized"][:, :rows].copy_(normalized)
+    for rank in range(EP_SIZE):
+        local = {name: tensors[name][rank] for name in hc_names}
+        residual = golden_mega_mhc(local, hc_weights)
+        # PreApply uses the BF16 post result, and RMS uses the BF16-rounded collapse.
+        mix = tensors["pre_mix"][rank].squeeze(-1)
+        collapsed = residual[:, 0, :].float() * mix[:, 0, None]
+        for lane in range(1, HC_MULT):
+            collapsed = (collapsed.double() + residual[:, lane, :].double() * mix[:, lane, None].double()).float()
+        chunk["normalized"][rank, :rows] = golden_hc_norm(collapsed.bfloat16(), tensors["norm_weight"][rank])
+
     chunk["output"] = torch.zeros_like(chunk["normalized"])
     if tensors["correction_bias"].shape[1] > N_EXPERTS:
         bias = torch.zeros(EP_SIZE, MOE_TOKENS, N_EXPERTS)
@@ -795,7 +777,9 @@ def main():
 
     torch.manual_seed(args.seed)
     entry = l3_prefill_megamoe
-    specs = build_chunk_specs(counts, token_bias=args.token_bias, balanced_routing=args.balanced_routing)
+    # Compilation and saved-input replay need shapes only. The full 32K HC fixture alone is 20 GiB.
+    with torch.device("meta" if args.compile_only or args.golden_data else "cpu"):
+        specs = build_chunk_specs(counts, token_bias=args.token_bias, balanced_routing=args.balanced_routing)
     specs = build_stacked_hc_specs(specs, entry.param_names, 73, residual_name="x_hc", pre_mix_name="pre_mix")
     count_spec = next(spec for spec in specs if spec.name == "num_tokens")
     check_boundaries = (

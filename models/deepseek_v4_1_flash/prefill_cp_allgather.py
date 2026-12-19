@@ -11,7 +11,7 @@
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from config import CP_SIZE, PREFILL_MAX_TOKENS, FLASH as M
+from config import CP_SIZE, FLASH as M
 
 
 # Model config.
@@ -25,7 +25,7 @@ GATHER_ROW_TILE = 16
 @pl.jit.inline(auto_scope=False)
 def prefill_cp_gather_rows(
     local_hidden: pl.Tensor,
-    input_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    input_window: pld.DistributedTensor,
     input_arrived: pld.DistributedTensor,
     hidden: pl.Tensor,
     group_base: pl.Scalar[pl.INT32],
@@ -109,7 +109,7 @@ def prefill_cp_gather_rows(
 @pl.jit.inline(auto_scope=False)
 def prefill_cp_input_allgather(
     local_hidden: pl.Tensor,
-    input_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    input_window: pld.DistributedTensor,
     input_arrived: pld.DistributedTensor,
     restore_indices: pl.Tensor,
     hidden: pl.Tensor,

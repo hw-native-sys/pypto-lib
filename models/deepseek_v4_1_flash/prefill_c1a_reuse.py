@@ -34,7 +34,6 @@ from hc import golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
 LOCAL_H = M.num_attention_heads
 LOCAL_O_GROUPS = M.o_groups
 LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
-PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
 
 D = M.hidden_size
 HEAD_DIM = M.head_dim
@@ -320,7 +319,7 @@ def prefill_c1a_reuse_cp(
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     # CP communication and row restoration.
-    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    cp_hidden_window: pld.DistributedTensor,
     cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
@@ -589,7 +588,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups
+    from utils import parse_prefill_groups, prefill_attention_ring_heap
 
     output_close = ratio_allclose(atol=1e-2, rtol=1.0 / 128)
 
@@ -640,10 +639,11 @@ if __name__ == "__main__":
     torch.set_num_threads(8)
     entry = l3_prefill_c1a_reuse if CP_SIZE == 1 else l3_prefill_c1a_reuse_cp
     attention_golden = functools.partial(golden_c1a_prefill, mode="reuse")
+    specs = build_c1a_specs(args, entry, mode="reuse")
     result = run(
         a5_default_runtime="host_build_graph",
         fn=entry,
-        specs=build_c1a_specs(args, entry, mode="reuse"),
+        specs=specs,
         golden_fn=lambda tensors: golden_prefill_attention_hc(tensors, attention_golden),
         compile_only=args.compile_only,
         runtime_dir=args.runtime_dir,
@@ -655,7 +655,7 @@ if __name__ == "__main__":
             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
             enable_chip_swimlane=args.enable_chip_swimlane,
             enable_dep_gen=args.enable_dep_gen,
-            ring_heap=PREFILL_ATTN_RING_HEAP,
+            ring_heap=prefill_attention_ring_heap(specs),
         ),
         compare_fn={
             "kv_hidden": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
