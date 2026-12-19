@@ -23,7 +23,7 @@ import pypto.language.distributed as pld
 import torch
 
 from . import decode_metadata as state_ops
-from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, clear_mesh_signals
+from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS
 from .compressor import STATE_WIDTH
 from .config import (
     B_DYN,
@@ -53,6 +53,7 @@ from .config import (
     ORI_BLOCKS_DYN,
     STATE_CAPACITY,
     T_DYN,
+    T_PAD,
     TABLE_DYN,
     TP_SIZE,
     VOCAB_PER_TP,
@@ -94,15 +95,35 @@ from .engram import (
 )
 from .hc import hc_head_norm, hc_head_norm_store
 from .lm_head import (
-    SAMPLED_IDS_PAD, VOCAB, clear_lm_head_signals, lm_head, lm_head_greedy, lm_head_project, publish_first_logit,
+    VOCAB,
+    clear_decode_signals,
+    lm_head,
+    lm_head_greedy,
+    lm_head_project,
+    lm_head_project_direct,
+    publish_first_logit,
 )
 from .markov import (
-    LOGIT_ROWS, MARKOV_RANK, MARKOV_SHARD_PAD, markov_propose, markov_propose_greedy, markov_propose_resident,
+    LOGIT_ROWS,
+    MARKOV_RANK,
+    MARKOV_SHARD_PAD,
+    markov_filtered_fallback_tp8,
+    markov_propose,
+    markov_propose_fast_tp8,
+    markov_propose_greedy,
+    markov_propose_resident,
 )
 from .markov import VOCAB_TILE as MARKOV_VOCAB_TILE
 from .quant import unpack_quantized_cache
 from .rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
-from .sample import PROPOSAL_STREAM, dspark_rejection_sample, dspark_verify_greedy, golden_uniform
+from .sample import (
+    PROPOSAL_STREAM,
+    SAMPLED_IDS_PAD,
+    dspark_rejection_sample,
+    dspark_verify_greedy,
+    golden_uniform,
+    lm_verify_tp8,
+)
 from .vocab_argmax import WINNER_WORDS
 from models.deepseek_v4_1_flash_lowlat.target_layers import (
     C2A_SOURCE_COUNT,
@@ -134,6 +155,8 @@ PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
 D = FLASH.hidden_size
 HC_MULT = FLASH.hc_mult
 WINDOW = FLASH.sliding_window
+FUSE_LM_VERIFY_TP8 = DECODE_BATCH == 1 and TP_SIZE == 8 and TARGET_ROWS == 6 and VOCAB == 129280
+FUSE_MARKOV_TP8 = DECODE_BATCH == 1 and TP_SIZE == 8 and DSPARK_QUERY_WIDTH == 5 and VOCAB == 129280
 
 
 @pl.jit(auto_scope=False)
@@ -369,28 +392,57 @@ def decode_fwd_rank(
         x_hc, pre_mix, target_hidden_padded,
         position_ids, request_ids, window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
     )
-    sample_hidden = local_x_hc[:TARGET_ROWS, :, :]
-    sample_pre_mix = local_pre_mix[:TARGET_ROWS, :]
-    sample_normalized = pl.create_tensor([TARGET_ROWS, D], dtype=pl.BF16)
-    hc_head_norm(sample_hidden, sample_pre_mix, final_norm_weight, sample_normalized, TARGET_ROWS, worker_limit=64)
-    proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
-    prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
     if GREEDY_DECODE:
+        sample_proj_done = pl.system.task_invalid()
+        sample_hidden = local_x_hc[:TARGET_ROWS, :, :]
+        sample_pre_mix = local_pre_mix[:TARGET_ROWS, :]
+        sample_normalized = pl.create_tensor([TARGET_ROWS, D], dtype=pl.BF16)
+        hc_head_norm(
+            sample_hidden, sample_pre_mix, final_norm_weight,
+            sample_normalized, TARGET_ROWS, worker_limit=64, active_only=True,
+        )
+        proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
+        prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
         shard = pl.create_tensor([PADDED_ROWS, VOCAB_PER_TP], dtype=pl.BF16)
         lm_head_project(sample_normalized, lm_head_weight, sample_row_indices, shard, pl.cast(0, pl.INDEX))
         publish_first_logit(shard, sampling_logits_window, rank)
         winners = pl.create_tensor([TARGET_ROWS, WINNER_WORDS], dtype=pl.INT32)
         lm_head_greedy(shard, target_winners_window, sampling_logits_done, rank, TARGET_ROWS, winners)
         dspark_verify_greedy(winners, active_widths, proposals, target_sampled_ids, TARGET_ROWS)
+    elif FUSE_LM_VERIFY_TP8:
+        sample_normalized = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        hc_head_norm(
+            local_x_hc, local_pre_mix, final_norm_weight,
+            sample_normalized, TARGET_ROWS, worker_limit=64, active_only=False,
+        )
+        sample_shard, sample_proj_done = lm_head_project_direct(sample_normalized, lm_head_weight)
+        proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
+        prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
+        lm_verify_tp8(
+            sample_shard, active_widths, proposals, state_meta,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+            sampling_logits_window, sampling_logits_done, target_sampled_ids, rank, TARGET_ROWS,
+        )
     else:
+        sample_proj_done = pl.system.task_invalid()
+        sample_hidden = local_x_hc[:TARGET_ROWS, :, :]
+        sample_pre_mix = local_pre_mix[:TARGET_ROWS, :]
+        sample_normalized = pl.create_tensor([TARGET_ROWS, D], dtype=pl.BF16)
+        hc_head_norm(
+            sample_hidden, sample_pre_mix, final_norm_weight,
+            sample_normalized, TARGET_ROWS, worker_limit=64, active_only=True,
+        )
         sample_logits = pl.create_tensor([PADDED_ROWS, VOCAB], dtype=pl.FP32)
         lm_head(
             sample_normalized, lm_head_weight, sample_row_indices, sample_logits,
             sampling_logits_window, sampling_logits_done, rank, TARGET_ROWS,
         )
+        proposals = pl.create_tensor([TARGET_ROWS, SAMPLED_IDS_PAD], dtype=pl.INT32)
+        prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
         dspark_rejection_sample(
             sample_logits[:TARGET_ROWS, :], active_widths, proposals, state_meta,
-            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions, target_sampled_ids,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+            target_sampled_ids,
         )
     markov_row_indices = pl.create_tensor([LOGIT_ROWS], dtype=pl.INT32)
     target_hidden = decode_accept(
@@ -417,19 +469,19 @@ def decode_fwd_rank(
         draft_routed_w13_scale, draft_routed_w2, draft_routed_w2_scale,
         draft_shared_w1, draft_shared_w1_scale, draft_shared_w2,
         draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale, draft_x_hc, draft_pre_mix,
-        mesh_window, mesh_signal, rank,
+        mesh_window, mesh_signal, rank, sample_proj_done,
     )
     markov_batch = pl.tensor.dim(num_sampled, 0)
     markov_rows = markov_batch * DSPARK_QUERY_WIDTH
-    markov_hidden = draft_x_hc[:markov_rows, :, :]
-    markov_pre_mix = draft_pre_mix[:markov_rows, :]
     markov_flat_hidden = pl.reshape(draft_head_hidden, [markov_rows, D])
-    markov_normalized = pl.create_tensor([markov_rows, D], dtype=pl.BF16)
-    hc_head_norm_store(
-        markov_hidden, markov_pre_mix, markov_final_norm_weight,
-        markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64,
-    )
     if GREEDY_DECODE:
+        markov_hidden = draft_x_hc[:markov_rows, :, :]
+        markov_pre_mix = draft_pre_mix[:markov_rows, :]
+        markov_normalized = pl.create_tensor([markov_rows, D], dtype=pl.BF16)
+        hc_head_norm_store(
+            markov_hidden, markov_pre_mix, markov_final_norm_weight,
+            markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64, row_tile=2,
+        )
         draft_base = pl.create_tensor([LOGIT_ROWS, MARKOV_SHARD_PAD], dtype=pl.BF16)
         offset = pl.cast(rank * VOCAB_PER_TP % MARKOV_VOCAB_TILE, pl.INDEX)
         lm_head_project(markov_normalized, markov_lm_head_weight, markov_row_indices, draft_base, offset)
@@ -448,7 +500,39 @@ def decode_fwd_rank(
             )
         if not COMPACT_GREEDY_PROPOSALS:
             store_greedy_proposal_probs(slot_ids, generations, state_meta, draft_ids)
+        commit_drafts(
+            slot_ids, generations, draft_ids, state_tokens, state_meta, committed,
+            COMPACT_GREEDY_PROPOSALS,
+        )
+    elif FUSE_MARKOV_TP8:
+        markov_normalized = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        hc_head_norm_store(
+            draft_x_hc, draft_pre_mix, markov_final_norm_weight,
+            markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64, row_tile=1,
+        )
+        markov_shard, _ = lm_head_project_direct(markov_normalized, markov_lm_head_weight)
+        fast_markov, markov_handled = markov_propose_fast_tp8(
+            markov_shard, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+            markov_confidence_weight, sampling_temperatures, sampling_top_ks, sampling_top_ps,
+            sampling_seeds, first_query_positions, slot_ids, generations,
+            markov_logits_window, markov_logits_done, draft_ids, confidences,
+            state_tokens, state_meta, committed, rank,
+        )
+        markov_filtered_fallback_tp8(
+            markov_shard, draft_head_hidden, anchor_ids, markov_markov_w1, markov_markov_w2,
+            markov_confidence_weight, sampling_temperatures, sampling_top_ks, sampling_top_ps,
+            sampling_seeds, first_query_positions, slot_ids, generations,
+            markov_logits_window, markov_logits_done, draft_ids, confidences,
+            state_tokens, state_meta, committed, rank, markov_handled, fast_markov,
+        )
     else:
+        markov_hidden = draft_x_hc[:markov_rows, :, :]
+        markov_pre_mix = draft_pre_mix[:markov_rows, :]
+        markov_normalized = pl.create_tensor([markov_rows, D], dtype=pl.BF16)
+        hc_head_norm_store(
+            markov_hidden, markov_pre_mix, markov_final_norm_weight,
+            markov_normalized, markov_flat_hidden, markov_rows, worker_limit=64, row_tile=2,
+        )
         markov_logits = pl.create_tensor([LOGIT_ROWS, VOCAB], dtype=pl.FP32)
         lm_head(
             markov_normalized, markov_lm_head_weight, markov_row_indices, markov_logits,
@@ -462,14 +546,9 @@ def decode_fwd_rank(
             sampling_seeds, first_query_positions, draft_ids, confidences, proposal_probs,
         )
         store_proposal_probs(slot_ids, generations, state_meta, proposal_probs)
-    commit_drafts(
-        slot_ids, generations, draft_ids, state_tokens, state_meta, committed,
-        GREEDY_DECODE and COMPACT_GREEDY_PROPOSALS,
-    )
+        commit_drafts(slot_ids, generations, draft_ids, state_tokens, state_meta, committed, False)
 
-    clear_mesh_signals(committed, mesh_signal, MESH_SIGNAL_ROWS)
-    clear_mesh_signals(committed, engram_signal, TP_SIZE)
-    clear_lm_head_signals(committed, sampling_logits_done, markov_logits_done)
+    clear_decode_signals(committed, mesh_signal, engram_signal, sampling_logits_done, markov_logits_done)
 
 
 @pl.jit.host
@@ -954,6 +1033,8 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("--start-pos", type=int, default=2, help="committed prefix length in the fixture")
+    parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
+    parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
     parser.add_argument("--tp", type=int, choices=(2, 4, 8), default=TP_SIZE)
     parser.add_argument("--num-routed-experts", type=int, default=N_EXPERTS)
     parser.add_argument("--draft-routed-experts", type=int, default=DRAFT_EXPERTS)

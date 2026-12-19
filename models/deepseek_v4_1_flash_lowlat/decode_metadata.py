@@ -24,8 +24,7 @@ from .config import (
     TABLE_DYN,
     VOCAB_PER_TP,
 )
-from .lm_head import SAMPLED_IDS_PAD
-from .sample import VOCAB
+from .sample import SAMPLED_IDS_PAD, VOCAB
 from .tp_embedding import tp_embedding
 
 # Dynamic shape variables.
@@ -438,6 +437,35 @@ def prepare_rejection_proposals(
 
 
 @pl.jit.inline
+def _store_proposal_probs_body(
+    slot_ids: pl.Tensor,
+    generations: pl.Tensor,
+    state_meta: pl.Tensor,
+    proposal_probs: pl.Tensor,
+    worker: pl.Scalar[pl.INDEX],
+    tiles: pl.Scalar[pl.INDEX],
+    workers: pl.Scalar[pl.INDEX],
+):
+    for request in pl.range(DECODE_BATCH):
+        slot = pl.read(slot_ids, [request])
+        if slot >= 0 and slot < DECODE_BATCH:
+            generation = pl.read(state_meta, [slot, STATE_GENERATION])
+            expected = pl.read(generations, [request])
+            valid = pl.read(state_meta, [slot, STATE_VALID])
+            count = pl.read(state_meta, [slot, STATE_DRAFT_COUNT])
+            anchor = pl.read(state_meta, [slot, STATE_ANCHOR])
+            limit = pl.read(state_meta, [slot, STATE_LIMIT])
+            if valid == 1 and generation == expected and count == 0 and anchor + DSPARK_QUERY_WIDTH < limit:
+                for tile in pl.range(worker, tiles, workers):
+                    start = tile * PROPOSAL_COPY_TILE
+                    probs = proposal_probs[request : request + 1, start : start + PROPOSAL_COPY_TILE]
+                    words = pl.reinterpret_view(probs, pl.INT32)
+                    dest = STATE_PROPOSAL_START + start
+                    state_meta[slot : slot + 1, dest : dest + PROPOSAL_COPY_TILE] = words
+    return state_meta
+
+
+@pl.jit.inline
 def store_proposal_probs(
     slot_ids: pl.Tensor,
     generations: pl.Tensor,
@@ -447,22 +475,7 @@ def store_proposal_probs(
     tiles = DSPARK_QUERY_WIDTH * VOCAB // PROPOSAL_COPY_TILE
     workers = pl.min(tiles, pl.system.available_aiv_count())
     for worker in pl.spmd(workers, name_hint="dspark_store_proposal_probs"):
-        for request in pl.range(DECODE_BATCH):
-            slot = pl.read(slot_ids, [request])
-            if slot >= 0 and slot < DECODE_BATCH:
-                generation = pl.read(state_meta, [slot, STATE_GENERATION])
-                expected = pl.read(generations, [request])
-                valid = pl.read(state_meta, [slot, STATE_VALID])
-                count = pl.read(state_meta, [slot, STATE_DRAFT_COUNT])
-                anchor = pl.read(state_meta, [slot, STATE_ANCHOR])
-                limit = pl.read(state_meta, [slot, STATE_LIMIT])
-                if valid == 1 and generation == expected and count == 0 and anchor + DSPARK_QUERY_WIDTH < limit:
-                    for tile in pl.range(worker, tiles, workers):
-                        start = tile * PROPOSAL_COPY_TILE
-                        probs = proposal_probs[request : request + 1, start : start + PROPOSAL_COPY_TILE]
-                        words = pl.reinterpret_view(probs, pl.INT32)
-                        dest = STATE_PROPOSAL_START + start
-                        state_meta[slot : slot + 1, dest : dest + PROPOSAL_COPY_TILE] = words
+        _store_proposal_probs_body(slot_ids, generations, state_meta, proposal_probs, worker, tiles, workers)
     return state_meta
 
 
@@ -497,6 +510,41 @@ def store_greedy_proposal_probs(
     return state_meta
 
 
+@pl.jit.inline
+def _commit_drafts_body(
+    slot_ids: pl.Tensor,
+    generations: pl.Tensor,
+    draft_ids: pl.Tensor,
+    state_tokens: pl.Tensor,
+    state_meta: pl.Tensor,
+    committed: pl.Tensor,
+    compact: pl.Scalar[pl.BOOL],
+):
+    for request in pl.range(DECODE_BATCH):
+        published = pl.cast(0, pl.INT32)
+        slot = pl.read(slot_ids, [request])
+        if slot >= 0 and slot < DECODE_BATCH:
+            valid = pl.read(state_meta, [slot, STATE_VALID])
+            generation = pl.read(state_meta, [slot, STATE_GENERATION])
+            expected = pl.read(generations, [request])
+            count = pl.read(state_meta, [slot, STATE_DRAFT_COUNT])
+            anchor = pl.read(state_meta, [slot, STATE_ANCHOR])
+            limit = pl.read(state_meta, [slot, STATE_LIMIT])
+            if valid == 1 and generation == expected and count == 0:
+                if anchor + DSPARK_QUERY_WIDTH < limit:
+                    for offset in pl.range(DSPARK_QUERY_WIDTH):
+                        draft = pl.read(draft_ids, [request, offset])
+                        pl.write(state_tokens, [slot, offset + 1], pl.cast(draft, pl.INT64))
+                    if compact:
+                        pl.write(state_meta, [slot, STATE_PROPOSAL_FORMAT], pl.cast(PROPOSAL_POINT_MASS, pl.INT32))
+                    elif pl.read(state_meta, [slot, STATE_PROPOSAL_FORMAT]) == PROPOSAL_POINT_MASS:
+                        pl.write(state_meta, [slot, STATE_PROPOSAL_FORMAT], pl.cast(0, pl.INT32))
+                    pl.write(state_meta, [slot, STATE_DRAFT_COUNT], pl.cast(DSPARK_QUERY_WIDTH, pl.INT32))
+                    published = pl.cast(1, pl.INT32)
+        pl.write(committed, [request], published)
+    return state_tokens, state_meta, committed
+
+
 @pl.jit.inline(auto_scope=False)
 def commit_drafts(
     slot_ids: pl.Tensor[[DECODE_BATCH], pl.INT32],
@@ -508,26 +556,5 @@ def commit_drafts(
     compact: pl.Scalar[pl.BOOL],
 ):
     for _core in pl.spmd(1, name_hint="dspark_commit_drafts"):
-        for request in pl.range(DECODE_BATCH):
-            published = pl.cast(0, pl.INT32)
-            slot = pl.read(slot_ids, [request])
-            if slot >= 0 and slot < DECODE_BATCH:
-                valid = pl.read(state_meta, [slot, STATE_VALID])
-                generation = pl.read(state_meta, [slot, STATE_GENERATION])
-                expected = pl.read(generations, [request])
-                count = pl.read(state_meta, [slot, STATE_DRAFT_COUNT])
-                anchor = pl.read(state_meta, [slot, STATE_ANCHOR])
-                limit = pl.read(state_meta, [slot, STATE_LIMIT])
-                if valid == 1 and generation == expected and count == 0:
-                    if anchor + DSPARK_QUERY_WIDTH < limit:
-                        for offset in pl.range(DSPARK_QUERY_WIDTH):
-                            draft = pl.read(draft_ids, [request, offset])
-                            pl.write(state_tokens, [slot, offset + 1], pl.cast(draft, pl.INT64))
-                        if compact:
-                            pl.write(state_meta, [slot, STATE_PROPOSAL_FORMAT], pl.cast(PROPOSAL_POINT_MASS, pl.INT32))
-                        elif pl.read(state_meta, [slot, STATE_PROPOSAL_FORMAT]) == PROPOSAL_POINT_MASS:
-                            pl.write(state_meta, [slot, STATE_PROPOSAL_FORMAT], pl.cast(0, pl.INT32))
-                        pl.write(state_meta, [slot, STATE_DRAFT_COUNT], pl.cast(DSPARK_QUERY_WIDTH, pl.INT32))
-                        published = pl.cast(1, pl.INT32)
-            pl.write(committed, [request], published)
+        _commit_drafts_body(slot_ids, generations, draft_ids, state_tokens, state_meta, committed, compact)
     return state_tokens, state_meta, committed

@@ -17,6 +17,7 @@ from .config import (
     B_DYN,
     CACHE_ROWS_DYN,
     FLASH,
+    FUSE_QB_TOPK,
     INDEX_BLOCKS_DYN,
     INDEX_CACHE_GROUP,
     INDEX_POOL_BLOCKS_DYN,
@@ -400,6 +401,7 @@ def plan_reindex_pool(
     lengths: pl.Tensor,
     pool_block_ids: pl.Tensor,
     pool_block_counts: pl.Tensor,
+    runs: pl.Tensor,
     width: pl.Scalar[pl.INDEX],
     num_tokens: pl.Scalar[pl.INT32],
 ):
@@ -445,11 +447,8 @@ def plan_reindex_pool(
             if pl.tile.read(sums, [0, lane]) != 0.0:
                 dense = pl.cast(0, pl.INT32)
         pl.write(flags, [worker, 0], dense)
-    tokens = pl.tensor.dim(pool_block_ids, 0)
-    stride = tokens + 1
     dense_width = pl.min(width, table_width * 128)
     # Rows 0-3 describe dense runs. Row 4 selects the path for every MIX core.
-    runs = pl.create_tensor([5, stride], dtype=pl.INT32)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="idx_plan_reindex"):
         dense = pl.read(flags, [0, 0])
         if dense != 0:
@@ -509,11 +508,12 @@ def project_index_weights(
     weight: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
+    proj_after: pl.Scalar[pl.TASK_ID],
 ):
     tokens = pl.tensor.dim(source, 0)
     partials = pl.create_tensor([INDEX_WEIGHT_K_SPLIT_TILE * tokens, INDEX_H], dtype=pl.FP32)
     blocks = (num_tokens + INDEX_WEIGHT_M_TILE - 1) // INDEX_WEIGHT_M_TILE
-    with pl.spmd(INDEX_WEIGHT_K_SPLIT_TILE, name_hint="proj_idx_w"):
+    with pl.spmd(INDEX_WEIGHT_K_SPLIT_TILE, name_hint="proj_idx_w", allow_early_resolve=True, deps=[proj_after]):
         split = pl.tile.get_block_idx()
         begin = split * (D // INDEX_WEIGHT_K_SPLIT_TILE)
         for block in pl.range(blocks):
@@ -559,6 +559,7 @@ def c1a_index(
     num_tokens: pl.Scalar[pl.INT32],
     projection_payload: pl.Tensor,
     projection_scale_backing: pl.Tensor,
+    proj_after: pl.Scalar[pl.TASK_ID],
 ) -> tuple[
     pl.Tensor[[T_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
     pl.Tensor[[T_DYN, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], pl.FP8E8M0],
@@ -567,14 +568,15 @@ def c1a_index(
     tokens = pl.tensor.dim(x, 0)
     query = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
     query_scale = pl.create_tensor([tokens, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], dtype=pl.FP8E8M0)
+    # Leave AIVs available for compression and index key publication.
     idx_q_pypto(
         projection_payload, index_wq_b, projection_scale_backing, index_wq_b_scale,
         cos, sin, query, query_scale,
         num_tokens, pl.system.task_invalid(),
-        worker_limit=INDEX_H, route=projection_payload, guarded=False,
+        worker_limit=16, route=projection_payload, guarded=False,
     )
     weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
-    project_index_weights(x, index_weights_proj, weights, num_tokens)
+    project_index_weights(x, index_weights_proj, weights, num_tokens, proj_after=proj_after)
     return query, query_scale, weights
 
 
@@ -638,11 +640,12 @@ def deepseek_select_attention(
 ):
     active = pl.cast(num_tokens, pl.INT64)
     native_sorted = pl.cast(sorted_index, pl.INT64)
-    with pl.spmd(64, name_hint="qli_deepseek_attention_select"):
+    with pl.spmd(pl.min(pl.tensor.dim(scores, 0), 64), name_hint="qli_deepseek_attention_select") as completed:
         _deepseek_select(
             scores, lengths, table, request_ids, lengths, physical,
             ATTENTION, active, native_sorted, page_rows,
         )
+    return completed
 
 
 @pl.jit.inline(auto_scope=False)
@@ -652,9 +655,10 @@ def deepseek_select_pool(
     pool_ids: pl.Tensor,
     pool_counts: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
 ):
     active = pl.cast(num_tokens, pl.INT64)
-    with pl.spmd(64, name_hint="qli_deepseek_pool_select"):
+    with pl.spmd(64, name_hint="qli_deepseek_pool_select", deps=[ready]):
         _deepseek_select_pool(
             block_scores, token_lengths, block_scores, token_lengths, pool_counts, pool_ids,
             POOL, active, 1, 128,
@@ -688,24 +692,27 @@ def select_qli(
     if candidates:
         block_width = pl.max(2048, ((capacity + 7) // 8 + 511) // 512 * 512)
         block_scores = pl.create_tensor([tokens, block_width], dtype=pl.BF16)
-        score_paged(
+        score_done = score_paged(
             query, query_scale, raw_weights, key, key_scale, table,
             request_ids, lengths, metadata, scores, active, block_scores, True,
         )
-        deepseek_select_attention(
-            scores, lengths, table, request_ids, output, active, page_rows, sorted_index,
-        )
-        deepseek_select_pool(
-            block_scores, lengths, pool_ids, pool_counts, active,
-        )
+        if not FUSE_QB_TOPK:
+            select_done = deepseek_select_attention(
+                scores, lengths, table, request_ids, output, active, page_rows, sorted_index,
+            )
+            deepseek_select_pool(block_scores, lengths, pool_ids, pool_counts, active, select_done)
+        else:
+            deepseek_select_pool(block_scores, lengths, pool_ids, pool_counts, active, score_done)
     else:
-        score_paged(
+        score_done = score_paged(
             query, query_scale, raw_weights, key, key_scale, table,
             request_ids, lengths, metadata, scores, active, scores, False,
         )
-        deepseek_select_attention(
-            scores, lengths, table, request_ids, output, active, page_rows, sorted_index,
-        )
+        if not FUSE_QB_TOPK:
+            deepseek_select_attention(
+                scores, lengths, table, request_ids, output, active, page_rows, sorted_index,
+            )
+    return scores, score_done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -732,8 +739,9 @@ def decode_c2a_indexer(
     metadata: pl.Tensor,
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     num_tokens: pl.Scalar[pl.INT32],
+    proj_after: pl.Scalar[pl.TASK_ID],
 ):
-    """Publish C2A keys and select long histories through the shared MX scorer."""
+    """Publish C2A keys and return the scores and scoring task ID."""
     tokens = pl.tensor.dim(latent, 0)
     projected_key = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
     project_index_key(latent, index_wk, projected_key, num_tokens, max_workers=32)
@@ -746,12 +754,12 @@ def decode_c2a_indexer(
         index_wq_b, index_wq_b_scale, index_weights_proj,
         rope_cos, rope_sin,
         num_tokens,
-        projection_payload, projection_scales,
+        projection_payload, projection_scales, proj_after=proj_after,
     )
-    select_qli(
+    scores, score_done = select_qli(
         query, query_scale, raw_weights, index_cache, index_cache_scale,
         index_block_table, token_to_req_indices, compressed_lens, metadata,
         topk_indices, compressed_lens, compressed_lens,
         num_tokens, False, False,
     )
-    return topk_indices
+    return scores, score_done

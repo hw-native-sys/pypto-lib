@@ -38,6 +38,13 @@ MESH_REDUCE_TILE = 128
 
 
 @pl.jit.inline(auto_scope=False)
+def mesh_local_buffers(window: pl.Tensor, signal: pl.Tensor):
+    # Distributed extern parameters append implicit contexts after the scalar arguments.
+    # Bind the local descriptors separately from the two explicit 64-bit context handles.
+    return window, signal
+
+
+@pl.jit.inline(auto_scope=False)
 def _mesh_publish(
     partial: pl.Tensor, window: pld.DistributedTensor, signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], lane: pl.Scalar[pl.INDEX], rows: pl.constexpr, groups: pl.constexpr,

@@ -281,19 +281,25 @@ INDEX_POOL_BLOCKS_DYN = pl.dynamic("INDEX_POOL_BLOCKS_DYN")
 # Deployment dimensions.
 
 _parser = argparse.ArgumentParser(add_help=False)
-_parser.add_argument("--tp", type=int, choices=(2, 4, 8), default=2)
+_parser.add_argument("--tp", type=int, choices=(2, 4, 8))
 _parser.add_argument("--num-routed-experts", type=int, default=FLASH.n_routed_experts)
 _parser.add_argument("--draft-routed-experts", type=int, default=DSPARK_N_ROUTED_EXPERTS)
 _parser.add_argument("--weight-bank-size", type=int, choices=(1, FLASH.num_hidden_layers), default=1)
 _parser.add_argument("--draft-weight-bank-size", type=int, choices=(1, DSPARK_DRAFT_LAYERS), default=1)
 _parser.add_argument("--greedy", action="store_true")
 _parser.add_argument("--compact-greedy-proposals", action="store_true")
+_parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
+_parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
 _options = _parser.parse_known_args()[0]
 GREEDY_DECODE = _options.greedy
 COMPACT_GREEDY_PROPOSALS = _options.compact_greedy_proposals
 WEIGHT_BANK_SIZE = _options.weight_bank_size
 DRAFT_WEIGHT_BANK_SIZE = _options.draft_weight_bank_size
-TP_SIZE = _options.tp
+ROUTED_NZ = _options.routed_layout == "nz"
+TP_SIZE = _options.tp if _options.tp is not None else (8 if ROUTED_NZ else 2)
+FUSE_QB_TOPK = _options.fuse_qb_topk
+if ROUTED_NZ and TP_SIZE != 8:
+    _parser.error("--routed-layout nz requires --tp 8")
 WORLD_SIZE = TP_SIZE
 LM_HEAD_TP_SIZE = TP_SIZE
 N_EXPERTS = _options.num_routed_experts
@@ -316,7 +322,7 @@ MOE_INTER_LOCAL = FLASH.moe_intermediate_size // TP_SIZE
 ROUTED_INTER_TILE = 64
 ROUTED_W13_N_TILE = 2 * ROUTED_INTER_TILE
 ROUTED_W13_K_TILE = 256
-ROUTED_W2_N_TILE = 256
+ROUTED_W2_N_TILE = 160 if ROUTED_NZ else 256
 W2_K = (MOE_INTER_LOCAL + ROUTED_INTER_TILE - 1) // ROUTED_INTER_TILE * ROUTED_INTER_TILE
 ROUTED_W13_PANELS = W2_K // ROUTED_INTER_TILE
 ROUTED_W2_PANELS = D // ROUTED_W2_N_TILE

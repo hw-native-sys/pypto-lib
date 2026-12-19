@@ -29,6 +29,7 @@ from models.deepseek_v4_1_flash_lowlat.gemm import (
     mx_projection_tile,
 )
 from .hc import hc_head_norm, hc_norm_quant_from_collapsed, hc_rms
+from .index_topk import attention_topk
 from .rmsnorm import EPS
 
 # model config
@@ -140,7 +141,7 @@ def attention_norm_quant(
             write_bf16, emit_hc_inv_rms=True,
         )
     else:
-        hc_head_norm(residual, pre, weight, normalized, num_tokens, worker_limit=64)
+        hc_head_norm(residual, pre, weight, normalized, num_tokens, worker_limit=64, active_only=True)
         qkv_quant_into(normalized, num_tokens, payload, scales)
         hc_rms(residual, inv_rms, rms_worker_limit=64)
     return payload, scales, inv_rms
@@ -190,6 +191,34 @@ def _project_kv_tile(
 
 
 @pl.jit.inline(auto_scope=False)
+def _project_q_b_panel(
+    qb_payload: pl.Tensor,
+    qb_scales: pl.Tensor,
+    wq_b_nz: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ],
+    wq_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    query: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    block: pl.Scalar[pl.INDEX],
+):
+    """Project one Q-B panel and rotate the tail of each head."""
+    col = block * ROPE_DIM
+    acc = mx_projection_tile(
+        qb_payload, qb_scales, wq_b_nz, wq_b_scale,
+        0, 0, col, Q_LORA, 320, ROPE_DIM, banks=1, batched_nz=False, scale_slot=0,
+    )
+    valid = pl.cast(num_tokens, pl.INDEX)
+    if col % HEAD_DIM == HEAD_DIM - ROPE_DIM:
+        cosine = pl.load(rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
+        sine = pl.load(rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
+        _store_q_b_rope_tail(acc, cosine, sine, query, 0, col, valid, T_PAD)
+    else:
+        rounded = pl.cast(acc, pl.BF16, mode="rint")
+        pl.store(pl.set_validshape(rounded, valid, ROPE_DIM), [0, col], query)
+
+
+@pl.jit.inline(auto_scope=False)
 def qkv_proj_rope(
     payload: pl.Tensor,
     scales: pl.Tensor,
@@ -206,9 +235,10 @@ def qkv_proj_rope(
     query: pl.Tensor,
     kv_projection: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    kv_norm: pl.Tensor, slots: pl.Tensor, cache: pl.Tensor, reuse: pl.constexpr,
+    kv_norm: pl.Tensor, slots: pl.Tensor, cache: pl.Tensor,
+    proj_after: pl.Scalar[pl.TASK_ID], reuse: pl.constexpr, defer_query: pl.constexpr,
 ):
-    """On reuse layers, share the Q-B mixed launch with window publication."""
+    """Project Q-A and KV and optionally defer Q-B."""
     projected = pl.create_tensor([T_PAD, Q_LORA], dtype=pl.BF16)
     q_sq_partials = pl.create_tensor([Q_LORA // Q_PROJ_TILE, T_PAD], dtype=pl.FP32)
     active = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), T_PAD))
@@ -217,7 +247,7 @@ def qkv_proj_rope(
         wkv_nz: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wkv[:, :]
         panels = (Q_LORA + HEAD_DIM) // Q_PROJ_TILE
         workers = pl.min(panels, pl.system.available_cluster_count())
-        for worker in pl.spmd(workers, name_hint="mega_qkv", sync_start=True, allow_early_resolve=True):
+        for worker in pl.spmd(workers, name_hint="mega_qkv", sync_start=True, allow_early_resolve=True, deps=[proj_after]):
             for panel in pl.range(worker, panels, pl.tile.get_block_num()):
                 if panel < Q_LORA // Q_PROJ_TILE:
                     _project_q_a_tile(payload, scales, wq_a_nz, wq_a_scale, projected, q_sq_partials, panel, active)
@@ -225,14 +255,14 @@ def qkv_proj_rope(
                     col = panel % (HEAD_DIM // Q_PROJ_TILE) * Q_PROJ_TILE
                     _project_kv_tile(payload, scales, wkv_nz, wkv_scale, kv_projection, col, active, Q_PROJ_TILE)
     else:
-        for block in pl.spmd(Q_LORA // Q_PROJ_TILE, name_hint="proj_q_a", allow_early_resolve=True):
+        for block in pl.spmd(Q_LORA // Q_PROJ_TILE, name_hint="proj_q_a", allow_early_resolve=True, deps=[proj_after]):
             _project_q_a_tile(payload, scales, wq_a_nz, wq_a_scale, projected, q_sq_partials, block, active)
 
     qb_payload = pl.create_tensor([T_PAD, Q_LORA], dtype=pl.FP8E4M3FN)
     qb_scales = pl.create_tensor([1, T_PAD * (Q_LORA // 32)], dtype=pl.FP8E8M0)
     q_norm_quant_from_partials(projected, q_sq_partials, q_norm_weight, query_latent, qb_payload, qb_scales, active)
-    wq_b_nz: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wq_b[:, :]
     if reuse:
+        wq_b_nz: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wq_b[:, :]
         cache_rows = pl.tensor.dim(cache, 0) * WINDOW_PAGE_SIZE
         flat_cache = pl.reshape(cache, [cache_rows, 544])
         with pl.spmd(pl.min(32, pl.system.available_cluster_count()), name_hint="query_publish", allow_early_resolve=True):
@@ -241,22 +271,42 @@ def qkv_proj_rope(
                 kv_projection, kv_norm, slots, num_tokens, flat_cache, query,
             )
     else:
-        for worker in pl.spmd(pl.min(32, pl.system.available_cluster_count()), name_hint="proj_q_b", allow_early_resolve=True):
-            for block in pl.range(worker, LOCAL_H * HEAD_DIM // ROPE_DIM, pl.tile.get_block_num()):
-                col = block * ROPE_DIM
-                acc = mx_projection_tile(qb_payload, qb_scales, wq_b_nz, wq_b_scale, 0, 0, col,
-                                         Q_LORA, 320, ROPE_DIM, banks=1, batched_nz=False, scale_slot=0)
-                valid = pl.cast(num_tokens, pl.INDEX)
-                if col % HEAD_DIM == HEAD_DIM - ROPE_DIM:
-                    cosine = pl.load(rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
-                    sine = pl.load(rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2])
-                    _store_q_b_rope_tail(acc, cosine, sine, query, 0, col, valid, T_PAD)
-                else:
-                    rounded = pl.cast(acc, pl.BF16, mode="rint")
-                    pl.store(pl.set_validshape(rounded, valid, ROPE_DIM), [0, col], query)
-        kv_proj(payload, scales, wkv, wkv_scale, kv_projection, num_tokens)
+        if not defer_query:
+            wq_b_nz: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wq_b[:, :]
+            for worker in pl.spmd(pl.min(32, pl.system.available_cluster_count()), name_hint="proj_q_b", allow_early_resolve=True):
+                for block in pl.range(worker, LOCAL_H * HEAD_DIM // ROPE_DIM, pl.tile.get_block_num()):
+                    _project_q_b_panel(
+                        qb_payload, qb_scales, wq_b_nz, wq_b_scale, rope_cos, rope_sin,
+                        query, num_tokens, block,
+                    )
+        kv_proj(payload, scales, wkv, wkv_scale, kv_projection, num_tokens, proj_after=proj_after)
         window_publish(kv_projection, kv_norm, rope_cos, rope_sin, slots, cache, num_tokens)
     return qb_payload, qb_scales
+
+
+@pl.jit.inline(auto_scope=False)
+def query_proj_rope(
+    qb_payload: pl.Tensor,
+    qb_scales: pl.Tensor,
+    wq_b: pl.Tensor,
+    wq_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    query: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID],
+    qb_workers: pl.constexpr,
+):
+    """Run deferred Q-B projection and RoPE after index scoring."""
+    wq_b_nz: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wq_b[:, :]
+    workers = pl.min(qb_workers, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="proj_q_b", allow_early_resolve=True, deps=[ready]):
+        worker = pl.tile.get_block_idx()
+        for block in pl.range(worker, LOCAL_H * HEAD_DIM // ROPE_DIM, pl.tile.get_block_num()):
+            _project_q_b_panel(
+                qb_payload, qb_scales, wq_b_nz, wq_b_scale, rope_cos, rope_sin,
+                query, num_tokens, block,
+            )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -439,12 +489,26 @@ def _flush_window(
     payload_rows = pl.reshape(payload, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM])
     factor_bytes = pl.reinterpret_view(factors, pl.UINT8)
     factor_rows = pl.reshape(factor_bytes, [WINDOW_ROW_TILE, WINDOW_HEAD_DIM // 16])
-    for row in pl.range(rows):
+    # Adjacent physical slots can use the row stride of the flat cache.
+    # Keep individual stores for repeated slots and non-contiguous mappings.
+    first = pl.tile.read(targets, [0])
+    contiguous = True
+    for row in pl.range(1, rows):
         slot = pl.tile.read(targets, [row])
-        value = pl.tile.slice(payload_rows, [1, WINDOW_HEAD_DIM], [row, 0])
-        factor = pl.tile.slice(factor_rows, [1, WINDOW_HEAD_DIM // 16], [row, 0])
-        _payload = pl.store(value, [slot, 0], cache)
-        _scales = pl.store(factor, [slot, WINDOW_HEAD_DIM], cache)
+        if slot != first + pl.cast(row, pl.INT64):
+            contiguous = False
+    if contiguous:
+        live_values = pl.set_validshape(payload_rows, rows, WINDOW_HEAD_DIM)
+        live_factors = pl.set_validshape(factor_rows, rows, WINDOW_HEAD_DIM // 16)
+        _payload = pl.store(live_values, [first, 0], cache)
+        _scales = pl.store(live_factors, [first, WINDOW_HEAD_DIM], cache)
+    else:
+        for row in pl.range(rows):
+            slot = pl.tile.read(targets, [row])
+            value = pl.tile.slice(payload_rows, [1, WINDOW_HEAD_DIM], [row, 0])
+            factor = pl.tile.slice(factor_rows, [1, WINDOW_HEAD_DIM // 16], [row, 0])
+            _payload = pl.store(value, [slot, 0], cache)
+            _scales = pl.store(factor, [slot, WINDOW_HEAD_DIM], cache)
     return cache
 
 
@@ -476,25 +540,37 @@ def _publish_lane(
     cosv = pl.tile.create([WINDOW_ROW_TILE, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     sinv = pl.tile.create([WINDOW_ROW_TILE, 32], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     targets = pl.tile.create([WINDOW_ROW_TILE], dtype=pl.INT64, target_memory=pl.Mem.Vec)
-    pending = 0
-    # One slot owner writes the entire cache stripe, including page boundaries.
-    for token in pl.range(num_tokens):
-        slot = pl.read(slots, [token])
-        if slot >= 0:
-            if _window_slot_owner(slot, workers) == worker:
+    # Assign a cache stripe to one worker, including repeated slots. Gather a
+    # contiguous source range once when its run ends, even at a page boundary.
+    for base in pl.range(0, num_tokens, WINDOW_ROW_TILE):
+        count = pl.min(WINDOW_ROW_TILE, num_tokens - base)
+        indices = pl.load(slots, [base], [WINDOW_ROW_TILE], valid_shape=[count], target_memory=pl.Mem.Vec)
+        pending = 0
+        run = 0
+        for pos in pl.range(count):
+            slot = pl.tile.read(indices, [pos])
+            owned = False
+            if slot >= 0:
+                owned = _window_slot_owner(slot, workers) == worker
+            if owned:
                 _target = pl.tile.write(targets, [pending], slot)
-                inputs = pl.tile.gather_row(
-                    inputs, source, [pending, 0], [token, 0], [WINDOW_ROW_TILE, WINDOW_HEAD_DIM],
-                    valid_shape=[1, WINDOW_HEAD_DIM],
-                )
-                cosv = pl.tile.gather_row(cosv, cosine, [pending, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[1, 32])
-                sinv = pl.tile.gather_row(sinv, sine, [pending, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[1, 32])
+                run = run + 1
                 pending = pending + 1
-                if pending == WINDOW_ROW_TILE:
-                    cache = _flush_window(inputs, gamma, cosv, sinv, targets, WINDOW_ROW_TILE, cache)
-                    pending = 0
-    if pending > 0:
-        cache = _flush_window(inputs, gamma, cosv, sinv, targets, pending, cache)
+            if run > 0 and (not owned or pos + 1 == count):
+                end = pos
+                if owned:
+                    end = pos + 1
+                token = base + end - run
+                dest = pending - run
+                inputs = pl.tile.gather_row(
+                    inputs, source, [dest, 0], [token, 0], [WINDOW_ROW_TILE, WINDOW_HEAD_DIM],
+                    valid_shape=[run, WINDOW_HEAD_DIM],
+                )
+                cosv = pl.tile.gather_row(cosv, cosine, [dest, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[run, 32])
+                sinv = pl.tile.gather_row(sinv, sine, [dest, 0], [token, 0], [WINDOW_ROW_TILE, 32], valid_shape=[run, 32])
+                run = 0
+        if pending > 0:
+            cache = _flush_window(inputs, gamma, cosv, sinv, targets, pending, cache)
     return cache
 
 
@@ -592,6 +668,57 @@ def _rotate_query_tail(
     return result
 
 
+@pl.jit.inline(auto_scope=False)
+def _qb_project(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
+):
+    worker = pl.tile.get_block_idx()
+    for block in pl.range(worker, LOCAL_H * HEAD_DIM // 128, pl.tile.get_block_num()):
+        col = block * 128
+        acc = mx_projection_tile(qb_payload, qb_scales, wq_b, wq_b_scale, 0, 0, col,
+                                 Q_LORA, 320, 128, banks=1, batched_nz=False, scale_slot=0)
+        pl.system.tpush_to_aiv(acc, split=0, id=0)
+
+
+@pl.jit.inline(auto_scope=False)
+def _qb_rotate(
+    worker: pl.Scalar[pl.INDEX], rope_cos: pl.Tensor, rope_sin: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    query: pl.Tensor, manual_sync: pl.constexpr,
+):
+    for block in pl.range(worker, LOCAL_H * HEAD_DIM // 128, pl.tile.get_block_num()):
+        col = block * 128
+        valid = pl.cast(num_tokens, pl.INDEX)
+        acc = pl.system.tpop_from_aic(shape=[T_PAD, 128], dtype=pl.FP32, split=0, id=0)
+        rounded_query = pl.tile.cast(acc, pl.BF16, mode="rint")
+        pl.system.tfree_to_aic(acc, id=0)
+        # TopK uses explicit events, so the entire sibling vector function needs manual synchronization.
+        if manual_sync:
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 2)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 2)
+        if col % HEAD_DIM == HEAD_DIM - 128:
+            first = pl.tile.slice(rounded_query, [T_PAD, ROPE_DIM], [0, 0], valid_shape=[valid, ROPE_DIM])
+            query = pl.store(first, [0, col], query)
+            cosine = pl.load(rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2], target_memory=pl.Mem.Vec)
+            sine = pl.load(rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2], target_memory=pl.Mem.Vec)
+            if manual_sync:
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 2)
+            result = _rotate_query_tail(rounded_query, cosine, sine, valid, T_PAD, 128)
+            if manual_sync:
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 2)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 2)
+            query = pl.store(result, [0, col + ROPE_DIM], query)
+        else:
+            query = pl.store(pl.set_validshape(rounded_query, valid, 128), [0, col], query)
+        if manual_sync:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 2)
+        if manual_sync:
+            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 2)
+            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.MTE2, 2)
+    return query
+
+
 @pl.jit.incore(level=pl.Level.AIC)
 def _qb_cube(
     qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
@@ -601,12 +728,7 @@ def _qb_cube(
     pl.func_attr({"split_aiv": True})
     peer = pl.system.import_peer_buffer(name="query_tile", peer_func="_qb_vector")
     pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=8192, slot_num=2, id=0)
-    worker = pl.tile.get_block_idx()
-    for block in pl.range(worker, LOCAL_H * HEAD_DIM // 128, pl.tile.get_block_num()):
-        col = block * 128
-        acc = mx_projection_tile(qb_payload, qb_scales, wq_b, wq_b_scale, 0, 0, col,
-                                 Q_LORA, 320, 128, banks=1, batched_nz=False, scale_slot=0)
-        pl.system.tpush_to_aiv(acc, split=0, id=0)
+    _qb_project(qb_payload, qb_scales, wq_b, wq_b_scale)
     return cache, query
 
 
@@ -622,21 +744,7 @@ def _qb_vector(
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
     if lane == 0:
-        for block in pl.range(worker, LOCAL_H * HEAD_DIM // 128, pl.tile.get_block_num()):
-            col = block * 128
-            valid = pl.cast(num_tokens, pl.INDEX)
-            acc = pl.system.tpop_from_aic(shape=[T_PAD, 128], dtype=pl.FP32, split=0, id=0)
-            rounded_query = pl.tile.cast(acc, pl.BF16, mode="rint")
-            pl.system.tfree_to_aic(acc, id=0)
-            if col % HEAD_DIM == HEAD_DIM - 128:
-                first = pl.tile.slice(rounded_query, [T_PAD, ROPE_DIM], [0, 0], valid_shape=[valid, ROPE_DIM])
-                query = pl.store(first, [0, col], query)
-                cosine = pl.load(rope_cos, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2], target_memory=pl.Mem.Vec)
-                sine = pl.load(rope_sin, [0, 0], [T_PAD, ROPE_DIM // 2], valid_shape=[valid, ROPE_DIM // 2], target_memory=pl.Mem.Vec)
-                result = _rotate_query_tail(rounded_query, cosine, sine, valid, T_PAD, 128)
-                query = pl.store(result, [0, col + ROPE_DIM], query)
-            else:
-                query = pl.store(pl.set_validshape(rounded_query, valid, 128), [0, col], query)
+        query = _qb_rotate(worker, rope_cos, rope_sin, num_tokens, query, manual_sync=False)
     else:
         cache = _publish_lane(kv_projection, kv_norm, rope_cos, rope_sin, slots, cache, num_tokens)
     return cache, query
@@ -653,11 +761,81 @@ def _qb_window(
     return cache, query
 
 
+@pl.jit.incore(level=pl.Level.AIC)
+def _qb_pick_cube(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor, rope_sin: pl.Tensor, scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor,
+    requests: pl.Tensor, columns: pl.Scalar[pl.INDEX], shift: pl.Scalar[pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32], indices: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    pl.func_attr({"split_aiv": True})
+    peer = pl.system.import_peer_buffer(name="query_tile", peer_func="_qb_pick_vector")
+    pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=8192, slot_num=2, id=0)
+    _qb_project(qb_payload, qb_scales, wq_b, wq_b_scale)
+    return indices, query
+
+
+@pl.jit.incore(level=pl.Level.AIV)
+def _qb_pick_vector(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor, rope_sin: pl.Tensor, scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor,
+    requests: pl.Tensor, columns: pl.Scalar[pl.INDEX], shift: pl.Scalar[pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32], indices: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+    ring = pl.system.reserve_buffer(name="query_tile", size=16384)
+    pl.system.aiv_initialize_pipe(ring, dir_mask=1, slot_size=8192, slot_num=2, id=0)
+    worker = pl.tile.get_block_idx()
+    lane = pl.tile.get_subblock_idx()
+    if lane == 0:
+        query = _qb_rotate(worker, rope_cos, rope_sin, num_tokens, query, manual_sync=True)
+    else:
+        indices = attention_topk(scores, lengths, table, requests, columns, num_tokens, shift, indices)
+    return indices, query
+
+
+@pl.jit.incore(level=pl.Level.CORE_GROUP)
+def _qb_pick(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor[None, pl.FP8E4M3FN, pl.NZ], wq_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor, rope_sin: pl.Tensor, scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor,
+    requests: pl.Tensor, columns: pl.Scalar[pl.INDEX], shift: pl.Scalar[pl.INT32],
+    num_tokens: pl.Scalar[pl.INT32], indices: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
+):
+    indices, query = _qb_pick_cube(
+        qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin,
+        scores, lengths, table, requests, columns, shift, num_tokens, indices, query,
+    )
+    indices, query = _qb_pick_vector(
+        qb_payload, qb_scales, wq_b, wq_b_scale, rope_cos, rope_sin,
+        scores, lengths, table, requests, columns, shift, num_tokens, indices, query,
+    )
+    return indices, query
+
+
+@pl.jit.inline(auto_scope=False)
+def query_topk(
+    qb_payload: pl.Tensor, qb_scales: pl.Tensor, wq_b: pl.Tensor, wq_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor, rope_sin: pl.Tensor, scores: pl.Tensor, lengths: pl.Tensor, table: pl.Tensor,
+    requests: pl.Tensor, shift: pl.constexpr, num_tokens: pl.Scalar[pl.INT32], indices: pl.Tensor, query: pl.Tensor,
+):
+    """Pair the Q-B cube and RoPE on AIV0 with full attention selection on AIV1."""
+    wq_b_nz: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = wq_b[:, :]
+    # Both refresh types share one mixed kernel, which requires identical physical row strides.
+    columns = pl.tensor.dim(table, 1)
+    flat_table = pl.reshape(table, [pl.tensor.dim(table, 0) * columns])
+    panels = pl.reshape(scores, [pl.tensor.dim(scores, 0) * (pl.tensor.dim(scores, 1) // 128), 128])
+    with pl.spmd(pl.min(32, pl.system.available_cluster_count()), name_hint="query_topk", allow_early_resolve=True):
+        _indices, _query = _qb_pick(
+            qb_payload, qb_scales, wq_b_nz, wq_b_scale, rope_cos, rope_sin,
+            panels, lengths, flat_table, requests, columns, pl.cast(shift, pl.INT32), num_tokens, indices, query,
+        )
+
+
 @pl.jit.inline(auto_scope=False)
 def kv_proj(payload: pl.Tensor, scales: pl.Tensor, weight: pl.Tensor, weight_scale: pl.Tensor,
-            output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+            output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32], proj_after: pl.Scalar[pl.TASK_ID]):
     weight_nz: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN, pl.NZ] = weight[:, :]
-    for block in pl.spmd(HEAD_DIM // KV_PROJ_N_TILE, name_hint="proj_kv", allow_early_resolve=True):
+    for block in pl.spmd(HEAD_DIM // KV_PROJ_N_TILE, name_hint="proj_kv", allow_early_resolve=True, deps=[proj_after]):
         col = block * KV_PROJ_N_TILE
         _project_kv_tile(
             payload, scales, weight_nz, weight_scale, output, col, pl.cast(num_tokens, pl.INDEX), KV_PROJ_N_TILE,
@@ -705,7 +883,8 @@ def projection_window_test(
 ):
     payload, scales = qkv_quant(hidden, T_PAD)
     _, codes = qkv_proj_rope(
-        payload, scales, wa, sa, norm, wb, sb, wkv, skv, cos, sin, latent, query, kv, T_PAD, gamma, slots, cache, reuse=True,
+        payload, scales, wa, sa, norm, wb, sb, wkv, skv, cos, sin, latent, query, kv, T_PAD, gamma, slots, cache,
+        proj_after=pl.system.task_invalid(), reuse=True, defer_query=False,
     )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_query_scales"):
         packed_scales[:, :] = codes[:, :]

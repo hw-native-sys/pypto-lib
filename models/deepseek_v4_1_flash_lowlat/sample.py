@@ -9,15 +9,19 @@
 # ci: no-sim
 """Greedy, stochastic, and rejection sampling for DeepSeek-V4.1 logits."""
 
+from pathlib import Path
+
 if __name__ == "__main__" and not __package__:
     import sys
-    from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "models.deepseek_v4_1_flash_lowlat"
 
 import pypto.language as pl
+import pypto.language.distributed as pld
+from pypto.runtime import pto_isa_include_dir
 
+from .comm_mesh import mesh_local_buffers
 from .config import FLASH as M
 
 # model config
@@ -809,6 +813,99 @@ def normalize_markov_row(
     return proposal_probs
 
 
+@pl.jit.extern(core_type="aiv", source=Path(__file__).parent / "kernels" / "mega_lm_verify_tp8.cpp",
+               include_dirs=(pto_isa_include_dir(),))
+def mega_lm_verify_tp8(
+    shard: pl.Tensor,
+    active_widths: pl.Tensor,
+    row_proposals: pl.Tensor,
+    proposal_state: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    top_ps: pl.Tensor,
+    seeds: pl.Tensor,
+    positions: pl.Tensor,
+    window: pl.InOut[pl.Tensor],
+    signal: pl.InOut[pl.Tensor],
+    logits_out: pl.Out[pl.Tensor],
+    workspace: pl.Out[pl.Tensor],
+    decisions: pl.Out[pl.Tensor],
+    handled: pl.Out[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+):
+    """Exchange TP8 shards and verify proposals or unpack filtered rows for sampling."""
+    ...
+
+
+@pl.jit.inline
+def _dspark_verify_rows_body(
+    logits: pl.Tensor,
+    logits_grid: pl.Tensor,
+    active_widths: pl.Tensor,
+    row_proposals: pl.Tensor,
+    proposal_state: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    top_ps: pl.Tensor,
+    seeds: pl.Tensor,
+    positions: pl.Tensor,
+    filtered_logits: pl.Tensor,
+    probabilities: pl.Tensor,
+    residual_weights: pl.Tensor,
+    decisions: pl.Tensor,
+    worker: pl.Scalar[pl.INDEX],
+    workers: pl.Scalar[pl.INDEX],
+):
+    live_rows = pl.max(1, pl.read(active_widths, [0]))
+    for row in pl.range(worker, live_rows, workers):
+        slot = pl.read(row_proposals, [row, 1])
+        temperature = pl.read(temperatures, [row])
+        decision_flag = pl.cast(0, pl.INT32)
+        if temperature >= SAMPLING_EPS:
+            row_max = _row_max(logits, row)
+            top_k = pl.read(top_ks, [row])
+            top_p = pl.read(top_ps, [row])
+            if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
+                _filter_logits(
+                    logits, row, filtered_logits, worker, probabilities,
+                    row_max, temperature, top_k, top_p, True, True,
+                )
+                normalizer = _store_exp_weights(filtered_logits, residual_weights, worker)
+            else:
+                normalizer = _verify_unfiltered_weights(
+                    logits, residual_weights, worker, row, row_max, temperature,
+                )
+            seed = pl.read(seeds, [row])
+            position = pl.read(positions, [row])
+            if slot >= 0:
+                proposal = pl.read(row_proposals, [row, 0])
+                uniform = _dspark_uniform(seed, position, ACCEPT_STREAM)
+                correction_uniform = _dspark_uniform(seed, position, CORRECTION_STREAM)
+                proposal_start = pl.cast(pl.read(row_proposals, [row, 2]), pl.INDEX)
+                token, accepted = _verify_stochastic_row(
+                    normalizer, residual_weights, worker, proposal, uniform,
+                    correction_uniform, proposal_state, pl.cast(slot, pl.INDEX), proposal_start,
+                )
+                decision_flag = pl.cast(accepted * 2 - 1, pl.INT32)
+            else:
+                uniform = _dspark_uniform(seed, position, TARGET_STREAM)
+                token = _categorical_sample(residual_weights, worker, uniform)
+        else:
+            token = _greedy_sample_logits(logits_grid, row)
+            if slot >= 0:
+                proposal = pl.read(row_proposals, [row, 0])
+                decision_flag = pl.cast(-1, pl.INT32)
+                if token == proposal:
+                    decision_flag = pl.cast(1, pl.INT32)
+        decision = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
+        pl.write(decision, [0, 0], token)
+        pl.write(decision, [0, 1], decision_flag)
+        decisions[row : row + 1, :] = decision
+    return decisions
+
+
 @pl.jit.inline
 def dspark_verify_greedy(
     winners: pl.Tensor, active_widths: pl.Tensor, row_proposals: pl.Tensor,
@@ -851,51 +948,58 @@ def dspark_rejection_sample(
     probabilities = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
     residual_weights = pl.create_tensor([workers, VOCAB], dtype=pl.FP32)
     for worker in pl.spmd(workers, name_hint="dspark_verify_rows"):
-        live_rows = pl.max(1, pl.read(active_widths, [0]))
-        for row in pl.range(worker, live_rows, workers):
-            slot = pl.read(row_proposals, [row, 1])
-            temperature = pl.read(temperatures, [row])
-            decision_flag = pl.cast(0, pl.INT32)
-            if temperature >= SAMPLING_EPS:
-                row_max = _row_max(logits, row)
-                top_k = pl.read(top_ks, [row])
-                top_p = pl.read(top_ps, [row])
-                if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
-                    _filter_logits(
-                        logits, row, filtered_logits, worker, probabilities,
-                        row_max, temperature, top_k, top_p, True, True,
-                    )
-                    normalizer = _store_exp_weights(filtered_logits, residual_weights, worker)
-                else:
-                    normalizer = _verify_unfiltered_weights(
-                        logits, residual_weights, worker, row, row_max, temperature,
-                    )
-                seed = pl.read(seeds, [row])
-                position = pl.read(positions, [row])
-                if slot >= 0:
-                    proposal = pl.read(row_proposals, [row, 0])
-                    uniform = _dspark_uniform(seed, position, ACCEPT_STREAM)
-                    correction_uniform = _dspark_uniform(seed, position, CORRECTION_STREAM)
-                    proposal_start = pl.cast(pl.read(row_proposals, [row, 2]), pl.INDEX)
-                    token, accepted = _verify_stochastic_row(
-                        normalizer, residual_weights, worker, proposal, uniform,
-                        correction_uniform, proposal_state, pl.cast(slot, pl.INDEX), proposal_start,
-                    )
-                    decision_flag = pl.cast(accepted * 2 - 1, pl.INT32)
-                else:
-                    uniform = _dspark_uniform(seed, position, TARGET_STREAM)
-                    token = _categorical_sample(residual_weights, worker, uniform)
-            else:
-                token = _greedy_sample_logits(logits_grid, row)
-                if slot >= 0:
-                    proposal = pl.read(row_proposals, [row, 0])
-                    decision_flag = pl.cast(-1, pl.INT32)
-                    if token == proposal:
-                        decision_flag = pl.cast(1, pl.INT32)
-            decision = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
-            pl.write(decision, [0, 0], token)
-            pl.write(decision, [0, 1], decision_flag)
-            decisions[row : row + 1, :] = decision
+        _dspark_verify_rows_body(
+            logits, logits_grid, active_widths, row_proposals, proposal_state,
+            temperatures, top_ks, top_ps, seeds, positions,
+            filtered_logits, probabilities, residual_weights, decisions, worker, workers,
+        )
+    return decisions
+
+
+@pl.jit.inline(auto_scope=False)
+def lm_verify_tp8(
+    shard: pl.Tensor,
+    active_widths: pl.Tensor,
+    row_proposals: pl.Tensor,
+    proposal_state: pl.Tensor,
+    temperatures: pl.Tensor,
+    top_ks: pl.Tensor,
+    top_ps: pl.Tensor,
+    seeds: pl.Tensor,
+    positions: pl.Tensor,
+    window: pld.DistributedTensor,
+    signal: pld.DistributedTensor,
+    decisions: pl.Tensor,
+    rank: pl.Scalar[pl.INT32],
+    rows: pl.constexpr,
+):
+    logits = pl.create_tensor([rows, VOCAB], dtype=pl.FP32)
+    workspace = pl.create_tensor([262144], dtype=pl.UINT8)
+    handled = pl.create_tensor([8], dtype=pl.INT32)
+    win_buf, sig_buf = mesh_local_buffers(window, signal)
+    win_ctx = pld.get_comm_ctx(window)
+    sig_ctx = pld.get_comm_ctx(signal)
+    with pl.spmd(64, name_hint="mega_lm_verify_tp8", sync_start=True, allow_early_resolve=True) as fast_verify:
+        mega_lm_verify_tp8(
+            shard, active_widths, row_proposals, proposal_state,
+            temperatures, top_ks, top_ps, seeds, positions,
+            win_buf, sig_buf, logits, workspace, decisions, handled,
+            win_ctx, sig_ctx, rank,
+        )
+
+    logits_grid = pl.reshape(logits, [rows * (VOCAB // ARGMAX_WIDTH_TILE), ARGMAX_WIDTH_TILE])
+    filtered_logits = pl.create_tensor([1, VOCAB], dtype=pl.FP32)
+    probabilities = pl.create_tensor([1, VOCAB], dtype=pl.FP32)
+    residual_weights = pl.create_tensor([1, VOCAB], dtype=pl.FP32)
+    with pl.spmd(1, name_hint="dspark_verify_rows_fallback",
+                 predicate=(handled[0] == 0), deps=[fast_verify]):
+        worker = pl.tile.get_block_idx()
+        _dspark_verify_rows_body(
+            logits, logits_grid, active_widths, row_proposals, proposal_state,
+            temperatures, top_ks, top_ps, seeds, positions,
+            filtered_logits, probabilities, residual_weights, decisions,
+            worker, pl.cast(1, pl.INDEX),
+        )
     return decisions
 
 

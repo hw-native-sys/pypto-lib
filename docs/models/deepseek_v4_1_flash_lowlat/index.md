@@ -33,7 +33,9 @@ See [kernel coverage and compiler limits](kernel_support.md) for the PyPTO and C
 
 The decode entry requests `host_build_graph` by default across TP2, TP4 and TP8. The embedding, HC, projection, MoE and mesh stages use PyPTO. Target sparse attention, index scoring and selection call the A5 kernels under `kernels/`.
 
-On C1A and C2A layers that reuse indices, `mega_qkv` combines Q-A and KV projection. After Q-A normalization, `query_publish` computes Q-B and publishes the window cache in the same mixed launch. Layers that compute indices, sliding-window attention and the drafter keep independent Q-A and KV projections.
+On the six-token TP8 NZ target with 384 routed experts, 24 reuse layers start with `mega_mesh_reuse_attn_tp8`. These are the first three reuse layers in each C2A group (layers 3–5, 9–11 and 15–17) and all 15 C1A reuse layers. This mixed kernel reduces the preceding MoE partial, updates the residual, computes the HC coefficients and runs attention through O-B. The residual entering layers 37, 38 and 39 is captured for DSpark immediately after this kernel. The following `mega_mesh_moe_tp8` consumes the attention partial and HC coefficients.
+
+On other C1A and C2A reuse paths, `mega_qkv` assigns the 20 Q-A and eight KV projection tiles to one worker group. After Q-A normalization, `query_publish` computes Q-B and publishes the window cache in the same mixed launch. Target layers that compute indices or use sliding-window attention keep independent Q-A and KV projections. The drafter also uses separate projections except on the five-token TP8 NZ path with 128 draft experts, which fuses attention and MoE into two launches per layer.
 
 Sparse attention passes partial outputs and softmax statistics to the output projection, which merges the partitions and applies inverse RoPE.
 
@@ -43,7 +45,7 @@ A reducer waits until its counter has accumulated one contribution from every pe
 
 At each attention-to-MoE boundary, the mesh reduction also collapses the four updated residual streams with the next pre-mix from Sinkhorn and records partial sums of squares for both the rounded collapse and the four FP32 streams. `hc_norm_quant` combines those partials to produce BF16 router inputs, OCP MXFP8 expert inputs, and the residual inverse RMS for Sinkhorn.
 
-The same handoff feeds the next attention layer across ordinary MoE boundaries, including the three read-only DSpark captures. Target layers 0, 1 and 14 and draft layer 0 collapse their input after embedding or Engram and compute residual inverse RMS with `hc_rms`; the remaining 39 attention layers reuse the folded sum-of-squares records. The final target and draft heads retain their own normalization.
+The same handoff feeds the next attention layer across ordinary MoE boundaries, including the three read-only DSpark captures. Target layers 0, 1 and 14 and draft layer 0 collapse their input after embedding or Engram and compute residual inverse RMS. The remaining 39 attention layers reuse the folded sum-of-squares records. The final target and draft heads retain their own normalization.
 
 `proj_o_a_quant` rounds each latent tile to BF16 and quantizes it in the same task for the second projection. `shared_w13` and `shared_swiglu_quant` compute the MXFP8 shared expert in parallel with routing (`gate_select_compact`). `mega_moe` combines the routed W13 projection, SwiGLU, OCP quantization, W2 projection and weighted accumulation in one mixed kernel. Both AIV lanes expand FP4 weights to FP8 NZ and stream them to the Cube through L1 FIFOs. Each rank accumulates the shared and routed contributions in FP32 and rounds its partial to BF16.
 
