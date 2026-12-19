@@ -88,6 +88,29 @@ the [InitMemRef patch](patches/init_memref.patch) remaps dynamic return
 dimensions to the rebuilt parameters. The signature verifier stays active.
 The report identifies patched builds. No PR push changes the deployed driver.
 
+## Fixed-input accuracy
+
+The 4K case supplies the same fixed 131072-token input to all eight ranks.
+[accuracy.py](accuracy.py) generates the background from ordinary checkpoint
+token IDs with seed 2198 and appends a short instruction ending in `2+2=`.
+The token sequence is pinned by SHA-256. Each capture checks the terminal
+4096 input IDs and positions again when reporting.
+
+DeepInfer copies the unmasked target logits once during input capture.
+PyPTO reads the active terminal logits after replay. Both use greedy argmax
+outside the timed window. Decode each first token with the checkpoint
+tokenizer and compare its first Unicode character to `4`. Report the two
+rank-zero characters and token IDs, each engine's eight-rank hit count,
+character agreement and token-ID agreement. A special token or incomplete
+UTF-8 character cannot pass. This is a single-prompt check under balanced
+routing and fixed Engram lookup. It does not measure general model quality.
+
+Run `python3 eval.py accuracy --workdir "$WORK"` after just the 4K capture
+and replay to inspect the eight rows in `accuracy.json`. The full report
+includes this check automatically. A mismatch is reported as a failure
+alongside the measurements. Missing or mismatched input evidence blocks
+publication.
+
 ## Measurements and checks
 
 DeepInfer builds the real prefix and exports input IDs, X, positions,

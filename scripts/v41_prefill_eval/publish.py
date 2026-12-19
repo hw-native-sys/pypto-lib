@@ -23,6 +23,8 @@ from statistics import median
 import subprocess
 from zoneinfo import ZoneInfo
 
+from accuracy import INPUT_SHA, VOCAB
+
 SIZES = (2048, 4096, 8192, 16384, 32768)
 BEIJING = ZoneInfo("Asia/Shanghai")
 REPO = "hw-native-sys/pypto-lib"
@@ -30,7 +32,7 @@ FORK = "lwDavid/pypto-lib"
 PR = 2198
 MARKER = "<!-- pypto-lib-2198-prefill -->"
 ISSUE = f"repos/{REPO}/issues/{PR}"
-REPORTS = ("real-comparison.csv", "real-samples.csv", "alignment-summary.json")
+REPORTS = ("real-comparison.csv", "real-samples.csv", "alignment-summary.json", "accuracy.json")
 
 
 def require(condition, message):
@@ -114,6 +116,44 @@ def versions(work):
     return pins
 
 
+def accuracy_line(work):
+    """Summarize each rank against the known answer and the independent reference."""
+    result = json.loads((work / "accuracy.json").read_text())
+    rows = result["ranks"]
+    require(result["input_sha256"] == INPUT_SHA, "Unexpected accuracy prompt")
+    require(len(rows) == 8 and [row["rank"] for row in rows] == list(range(8)), "Missing accuracy rank")
+    for row in rows:
+        for key in ("pypto", "deepinfer"):
+            piece = row[key]
+            ch = piece["char"]
+            require(type(piece["id"]) is int and 0 <= piece["id"] < VOCAB, "Invalid token ID")
+            require(
+                ch is None or isinstance(ch, str) and len(ch) == 1 and ch != "\ufffd",
+                "Invalid first character",
+            )
+
+    def display(piece):
+        char = piece["char"]
+        if char is None:
+            char = "不可单独解码"
+        elif not char.isprintable() or char.isspace() or char in "`|<>":
+            char = f"U+{ord(char):04X}"
+        return f"`{char}`（ID {piece['id']}）"
+
+    correct = sum(r["pypto"]["char"] == "4" for r in rows)
+    reference = sum(r["deepinfer"]["char"] == "4" for r in rows)
+    agree = sum(r["pypto"]["char"] is not None and r["pypto"]["char"] == r["deepinfer"]["char"] for r in rows)
+    same_id = sum(r["pypto"]["id"] == r["deepinfer"]["id"] for r in rows)
+    verdict = "通过" if correct == len(rows) else "未通过"
+    return (
+        f"**首字符精度 · {verdict}**　4K 档固定 128K 输入（`{INPUT_SHA[:12]}`），末尾 `2+2=`，期望 `4`。"
+        f"按采样前 logits 贪心选择，rank 0 的 PyPTO 输出 {display(rows[0]['pypto'])}，"
+        f"DeepInfer 输出 {display(rows[0]['deepinfer'])}。"
+        f"八卡命中期望值的数量为 PyPTO {correct}/8、DeepInfer {reference}/8。"
+        f"两端首字符一致 {agree}/8，首 token ID 一致 {same_id}/8。"
+    )
+
+
 def render(work: Path) -> str:
     """Emit only validated numbers and revision links. Traces and raw metadata stay local."""
     pins = versions(work)
@@ -136,6 +176,8 @@ def render(work: Path) -> str:
     lines.extend(
         [
             "",
+            accuracy_line(work),
+            "",
             "两端各取五轮，每轮取八卡中最慢一张的设备耗时，再取五轮中位数。"
             "PyPTO 丢弃首轮，计首个 AICore 任务开始到末个任务结束。"
             "DeepInfer 计首个到末个设备 kernel，含采样和 EPLB。"
@@ -143,7 +185,7 @@ def render(work: Path) -> str:
             "",
             "两端使用真实的 40 层权重，Engram 词表缩至四分之一并使用固定表值。"
             "每请求上下文 131072，YoCo 保留 140 个 token，2K 固定取请求末段。"
-            "PyPTO 回放 DeepInfer 输入及历史 KV。已检查输入对齐、路由、有限值和草稿 KV 写入范围，未比对两端最终输出。",
+            "PyPTO 回放 DeepInfer 输入及历史 KV。已检查输入对齐、路由、有限值和草稿 KV 写入范围，首字符检查不覆盖后续生成。",
             "",
         ]
     )

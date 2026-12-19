@@ -103,6 +103,7 @@ def prepare(work, cache):
     )
     (work / "versions.json").write_text(json.dumps(pins, indent=2, sort_keys=True) + "\n")
     provision(work, lib, pins["pypto_lib"], path("PREFILL_CHECKPOINT"))
+    cpu(work, path("PREFILL_PTO_PYTHON"), HERE / "accuracy.py", "prepare")
     check(work)
     print(json.dumps(pins, indent=2), flush=True)
 
@@ -166,6 +167,8 @@ def execute(args):
     if action in ("run", "replay"):
         for n in args.tokens:
             replay(work, n)
+    if action in ("accuracy", "run", "report"):
+        cpu(work, path("PREFILL_PTO_PYTHON"), HERE / "accuracy.py", "check")
     if action in ("run", "report"):
         report(work)
 
@@ -177,7 +180,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "action",
-        choices=("patch-deepinfer", "prepare", "compile", "stage", "capture", "replay", "report", "run"),
+        choices=(
+            "patch-deepinfer",
+            "prepare",
+            "compile",
+            "stage",
+            "capture",
+            "replay",
+            "accuracy",
+            "report",
+            "run",
+        ),
     )
     parser.add_argument("--workdir", type=Path)
     parser.add_argument("--sources", type=Path, help="Private source/build cache for prepare and run")

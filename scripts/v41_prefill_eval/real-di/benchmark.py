@@ -102,7 +102,8 @@ def setup_llm(dp_rank: int) -> LLM:
         "DEEPINFER_ENABLE_MTP_VARLEN", "1" if int(os.environ["DEEPINFER_USE_NEXTN_DECODE"]) > 0 else "0"
     )
     os.environ["DEEPINFER_MAX_BACKTRACKING_TOKENS"] = "1"
-    os.environ["DEEPINFER_FORCE_LOAD_BALANCE"] = "1"
+    # The physical ID override balances dispatch. Preserve model gate weights.
+    os.environ["DEEPINFER_FORCE_LOAD_BALANCE"] = "0"
     os.environ["DEEPINFER_MOE_LB_STAT_INTERVAL"] = "1024"
     os.environ["DEEPINFER_EXPERT_REARRANGEMENT_STEP_INTERVAL"] = "0"
     os.environ["DEEPINFER_REARRANGE_AFTER_PREFILL_IN_NORMAL_ENGINE"] = "0"
@@ -149,7 +150,9 @@ def main(dp_size: int, dp_rank: int) -> None:
         top_logprobs=5,
         so_args=None,
     )
-    sampling_params = SamplingParams(max_tokens=max_tokens, **sampling_kwargs)
+    sampling_params = SamplingParams(
+        max_tokens=max_tokens, seq_seed=2198 if full_prefill_tokens == 4096 else None, **sampling_kwargs
+    )
     prefill_only_sampling_params = SamplingParams(
         max_tokens=1, seq_seed=sampling_params.seq_seed, **sampling_kwargs
     )
@@ -167,9 +170,14 @@ def main(dp_size: int, dp_rank: int) -> None:
         """Add request_count requests, allocate them, and return their sequences."""
         seqs: list[Sequence] = []
         for i in range(request_count):
-            prompt_token_ids = non_special_tokens[
-                torch.randint(0, len(non_special_tokens), (args.context_length,))
-            ].tolist()
+            if full_prefill_tokens == 4096:
+                fixed = args.tracing_path.parent / "fixed-input.json"
+                prompt_token_ids = json.loads(fixed.read_text())
+                assert len(prompt_token_ids) == args.context_length
+            else:
+                prompt_token_ids = non_special_tokens[
+                    torch.randint(0, len(non_special_tokens), (args.context_length,))
+                ].tolist()
             multi_modal_data = None
             seq = llm._add_request(
                 prompt=None,

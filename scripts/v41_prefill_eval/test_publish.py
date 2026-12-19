@@ -13,10 +13,13 @@ from datetime import datetime
 import importlib.util
 import json
 import os
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 # Load the sibling module even if another test suite imported its own publish.py first.
 spec = importlib.util.spec_from_file_location("prefill_publish", Path(__file__).with_name("publish.py"))
@@ -87,6 +90,13 @@ class PrefillPublication(unittest.TestCase):
         export(self.work / "real-comparison.csv", self.cases)
         export(self.work / "real-samples.csv", self.samples)
         (self.work / "alignment-summary.json").write_text(json.dumps(self.audit))
+        self.accuracy = dict(
+            input_sha256=publish.INPUT_SHA,
+            ranks=[
+                dict(rank=r, pypto=dict(id=22, char="4"), deepinfer=dict(id=22, char="4")) for r in range(8)
+            ],
+        )
+        (self.work / "accuracy.json").write_text(json.dumps(self.accuracy))
         self.pr = dict(state="open", locked=False, head={"repo": {"full_name": publish.FORK}})
         self.owner = {"login": "lwDavid"}
         self.comment = dict(
@@ -104,6 +114,27 @@ class PrefillPublication(unittest.TestCase):
         self.assertIn("2K | 1 × 2048 | 开 | 80.00 | 100.00 | -20.00% | 25,600 | 20,480", body)
         self.assertIn("32K | 8 × 4096 | 关 | 1280.00 | 1600.00", body)
         self.assertNotIn("SECRET", body)
+
+    def test_accuracy(self):
+        self.assertIn("首字符精度 · 通过", publish.render(self.work))
+        self.accuracy["ranks"][1]["pypto"] = dict(id=21, char="3")
+        self.accuracy["ranks"][0]["pypto"] = dict(id=23, char="4")
+        data = self.work / "accuracy.json"
+        data.write_text(json.dumps(self.accuracy))
+        body = publish.render(self.work)
+        self.assertIn("首字符精度 · 未通过", body)
+        self.assertIn("首字符一致 7/8，首 token ID 一致 6/8", body)
+        self.accuracy["ranks"][1]["pypto"]["char"] = None
+        self.accuracy["ranks"][1]["deepinfer"]["char"] = None
+        data.write_text(json.dumps(self.accuracy))
+        self.assertIn("首字符一致 7/8", publish.render(self.work))
+        for change in ({"input_sha256": "0" * 64}, {"ranks": self.accuracy["ranks"][:-1]}):
+            data.write_text(json.dumps(dict(self.accuracy, **change)))
+            with self.assertRaises(ValueError):
+                publish.render(self.work)
+        data.unlink()
+        with self.assertRaises(FileNotFoundError):
+            publish.render(self.work)
 
     def test_incomplete_or_corrupt_samples(self):
         first = self.samples[0]

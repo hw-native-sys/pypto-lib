@@ -179,6 +179,9 @@ def validate_aligned(outputs, tensors, audit, sentinel):
             if k == "logits":
                 row = row[tensors["logit_rows"][r] >= 0]
                 assert len(row) == max(1, tokens // 4096)
+                if tokens == 4096:
+                    assert tuple(row.shape) == (1, 129280)
+                    checked["greedy"] = int(row[0].float().argmax())
             checked[k] = [
                 bool(torch.isfinite(row).all()),
                 int(torch.count_nonzero(row)),

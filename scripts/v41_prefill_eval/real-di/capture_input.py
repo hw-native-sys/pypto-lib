@@ -6,8 +6,11 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+import hashlib
+import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from deepinfer.utils import allow_cuda_sync
@@ -44,6 +47,9 @@ def install(model, directory, rank):
         if int(metadata.positions.flatten()[0]) != prefix:
             return
         handle.remove()
+        random_gate = getattr(metadata, "gate_force_random", None)
+        if random_gate is not None and bool(random_gate.any()):
+            raise RuntimeError("Random gate weights invalidate the paired capture")
         tokens = metadata.input_ids.detach().contiguous().cpu()
         positions = metadata.positions.detach().contiguous().cpu()
         weight = model.model.embed_tokens.weight
@@ -80,6 +86,33 @@ def install(model, directory, rank):
             directory / f"sampler-{rank}.pt",
         )
         model.sample = original_sample
-        return original_sample(*args, **kwargs)
+        if int(os.environ["DI_PREFILL_CHUNK"]) != 4096:
+            return original_sample(*args, **kwargs)
+
+        # The first warmup is outside the timed window. Copy the raw LM head
+        # before token masks, temperature or stochastic sampling can change it.
+        from deepinfer.model_executor.layers import target_sampling
+
+        get_logits = target_sampling.get_logits
+        saved = []
+
+        def observe(*values, **options):
+            logits = get_logits(*values, **options)
+            saved.append(logits.detach().float().cpu().clone())
+            return logits
+
+        with patch.object(target_sampling, "get_logits", observe):
+            result = original_sample(*args, **kwargs)
+        (row,) = saved
+        if tuple(row.shape) != (1, 129280) or not bool(torch.isfinite(row).all()):
+            raise ValueError("Invalid DeepInfer terminal logits")
+        fixed = (directory.parent / "fixed-input.json").read_bytes()
+        record = {
+            "rank": rank,
+            "greedy": int(row[0].argmax()),
+            "input_sha256": hashlib.sha256(fixed).hexdigest(),
+        }
+        (directory / f"greedy-{rank}.json").write_text(json.dumps(record))
+        return result
 
     model.sample = sample
