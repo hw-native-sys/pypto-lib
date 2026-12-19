@@ -14,6 +14,8 @@ import ast
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, replace
 import hashlib
+import importlib.util
+import inspect
 import io
 import json
 import os
@@ -671,6 +673,37 @@ def _restore_kernel_layouts(record: dict, text_type: type) -> None:
         kernel["binary"] = text_type._from_bytes(binary, alignment)
 
 
+def prepare_persistent(compiled, config, **kwargs):
+    """Retain worker windows across steps on both generations of PyPTO."""
+    if "reset_persistent_windows" in inspect.signature(compiled.prepare).parameters:
+        kwargs["reset_persistent_windows"] = False
+    return compiled.prepare(config, persistent=True, **kwargs)
+
+
+@contextmanager
+def dispatch_calendar(worker, layout):
+    """Key A5 HBG calendars by tensor layout for this worker and registered callable."""
+    # Hook the last step shared by normal and two-pass profiling dispatches.
+    # Older Simpler has no calendar field. Keep any key provided by PyPTO.
+    key = int.from_bytes(hashlib.blake2b(repr(layout).encode(), digest_size=8).digest(), "little")
+    submit = worker._submit_native_dispatch
+    saved = vars(worker).get("_submit_native_dispatch")
+
+    def dispatch(handle, frame, state, tensors, call_config):
+        if getattr(call_config, "outer_calendar_hash", False) is None:
+            call_config.outer_calendar_hash = key
+        return submit(handle, frame, state, tensors, call_config)
+
+    worker._submit_native_dispatch = dispatch
+    try:
+        yield
+    finally:
+        if saved is None:
+            del worker._submit_native_dispatch
+        else:
+            worker._submit_native_dispatch = saved
+
+
 @contextmanager
 def worker_capacity_at_init():
     """Translate the pinned compiler's L3 startup contract to simpler 376e79ae."""
@@ -801,6 +834,37 @@ def source_tree_identity(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _entry_source() -> bytes:
+    """Specialize the driver's draft output to its allocated capacity in tracking builds."""
+    source = Path(__file__).with_name("entries.py").read_bytes()
+    if os.getenv("V41_EVAL_VERSION_MODE") != "latest":
+        return source
+    # _resolve_concrete_shapes always allocates the full compiled batch.
+    # A dynamic dim inside the Markov reshape fails PyPTO's InitMemRef
+    # return contract. Specialize both signatures and drop only this binding.
+    dim = b"DRAFT_B_DYN, DRAFT_DSPARK_QUERY_WIDTH"
+    bind = b"    draft_head_hidden.bind_dynamic(1, DRAFT_B_DYN)\n"
+    if source.count(dim) != 2 or source.count(bind) != 1:
+        raise ValueError("Unexpected DSpark draft output signature")
+    return source.replace(dim, b"DECODE_BATCH, DRAFT_DSPARK_QUERY_WIDTH").replace(bind, b"")
+
+
+def _compile_entries(artifact_dir: Path):
+    if os.getenv("V41_EVAL_VERSION_MODE") != "latest":
+        from scripts.v41_dspark_eval import entries
+
+        return entries
+    # PyPTO inspects Python source during compilation. Keep the exact driver
+    # entry with the artifact and bind its bytes into the build identity.
+    path = artifact_dir / "capacity_entry.py"
+    path.write_bytes(_entry_source())
+    spec = importlib.util.spec_from_file_location("v41_capacity_entry", path)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
 def suite_build_identity(*, portable: bool = False) -> str:
     """Bind cached programs to the model, entry, and effective A5 build tools."""
     root = bootstrap_python_paths()
@@ -827,7 +891,7 @@ def suite_build_identity(*, portable: bool = False) -> str:
         )
     inputs = (
         source_tree_identity(root / "models/deepseek_v4_1_flash"),
-        hashlib.sha256(Path(__file__).with_name("entries.py").read_bytes()).hexdigest(),
+        hashlib.sha256(_entry_source()).hexdigest(),
         OPT_MARKER,
         _TEXT_LAYOUT,
         _TEXT_ONLY_ASSERT,
@@ -947,8 +1011,8 @@ def compile_single_in_process(
     from pypto.ir import DistributedConfig
     from pypto.pypto_core import passes
     from pypto.runtime import RunConfig
-    from scripts.v41_dspark_eval import entries as eval_mod
 
+    eval_mod = _compile_entries(artifact_dir)
     entry = eval_mod.select_dspark_entry()
     if (
         entry.__name__ != _entry_name(cfg)
@@ -1610,13 +1674,11 @@ class StandaloneDSparkSession:
         ))
         t_wk = time.perf_counter()
         self.worker = self._stack.enter_context(
-            self.compiled.prepare(
-                self.run_config,
-                persistent=True,
-                reset_persistent_windows=False,
-                inherited_host_tensors=tuple(inherited),
-            )
+            prepare_persistent(self.compiled, self.run_config, inherited_host_tensors=tuple(inherited))
         )
+        if os.getenv("V41_EVAL_VERSION_MODE") == "latest":
+            layout = tuple((n, tuple(shape), str(self.param_dtypes[n])) for n, shape in self.concrete_shapes.items())
+            self._stack.enter_context(dispatch_calendar(self.worker, layout))
         worker_sec = time.perf_counter() - t_wk
         self.telemetry["worker_prepare_sec"] = round(worker_sec, 3)
         LOG.info("SESSION", LOG.text(

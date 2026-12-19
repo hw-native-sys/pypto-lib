@@ -108,6 +108,8 @@ def _rows(record: dict, number: int) -> list[dict]:
         replay_passed = record["step_digests"] == record["replay_digests"]
     common = {
         "case": number, "engram_storage": record.get("engram_storage", "unknown"), **{name: record[name] for name in _FIELDS}, "devices": json.dumps(devices),
+        "version_mode": record.get("version_mode"),
+        "pypto_commit": record.get("pins", {}).get("pypto"),
         "simpler_commit": record.get("simpler_commit"),
         "draft_tokens": record.get("draft_tokens", 5), "fixed_accept": record.get("fixed_accept"),
         "verify_width": record.get("verify_width", 6), "batch": record.get("batch", 1),
@@ -189,6 +191,8 @@ def _markdown(rows: list[dict], lang: str) -> str:
         if row["mode"] == "real":
             source = f" · snapshot `{row['snapshot_id']}` · rank {row['rank']} · request {row['request']}"
         runtime = f" · Simpler `{row['simpler_commit']}`" if row["simpler_commit"] else ""
+        if row["pypto_commit"]:
+            runtime = f" · PyPTO `{row['pypto_commit']}`{runtime} · `{row['version_mode']}`"
         lines.extend([
             f"- **{row['case']}** · A5 `{row['devices']}` · seed {row['seed']} · temperature {row['temperature']} "
             f"· top_p {row['top_p']} · Engram `{row['engram_storage']}`{source}",

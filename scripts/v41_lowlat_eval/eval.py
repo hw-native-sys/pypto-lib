@@ -20,12 +20,13 @@ import json
 import math
 import os
 from pathlib import Path
-import subprocess
 import sys
 
 if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "scripts.v41_lowlat_eval"
+
+from scripts.v41_dspark_eval import versions
 
 from . import program
 from .metrics import summarize
@@ -45,6 +46,10 @@ def parser():
     commands = cli.add_subparsers(dest="command", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--workdir", type=Path, default=Path("build_output/v41_lowlat_eval"))
+    common.set_defaults(lowlat=True)
+    versions.add_mode_arg(common)
+    commands.add_parser("sync", parents=[common], help="Resolve the source lock and prepare checkouts")
+
     common.add_argument("--warmup", type=int, help="Warmup steps, default 10")
     common.add_argument("--rounds", type=int, help="Measured steps, default 100")
     prep = commands.add_parser("prepare", parents=[common], help="Convert inputs and prebuild on CPU")
@@ -82,9 +87,21 @@ def _sha(path):
     return digest.hexdigest()
 
 
-def _revision():
-    result = subprocess.run(["git", "rev-parse", "HEAD"], cwd=program.ROOT, capture_output=True, text=True)
-    return result.stdout.strip() or "unversioned"
+def _configure(args):
+    records = versions.configure_versions(args, {})
+    pins = versions.pinned_sources(*versions.DEFAULT_PINS)
+    program.SIMPLER_COMMIT = pins["simpler"]
+    source = Path(records["pypto_lib"]["path"])
+    mode = versions.version_mode(args, {})
+    program.ROOT = source
+    if mode == "latest":
+        from .model_overlay import prepare_model, verify_model
+
+        target = versions.sources_dir(args.workdir) / "lowlat" / pins["pypto_lib"]
+        select = prepare_model if args.command in ("prepare", "sync") else verify_model
+        program.ROOT = select(source, target)
+    os.environ["V41_LOWLAT_LIB_ROOT"] = str(program.ROOT)
+    return {"pins": pins, "version_mode": mode, "model_revision": pins["pypto_lib"]}
 
 
 def _write(path, payload):
@@ -134,6 +151,7 @@ def _snapshots(args, work, identity):
 def _prepare(args):
     warmup, rounds = _sizes(args, {"warmup": 10, "rounds": 100})
     steps = warmup + rounds
+    selected = _configure(args)
     mode, storage = "real", args.engram_storage
     program.check_simpler()
     model = program.load_entry(args.tp, mode, storage)
@@ -142,7 +160,7 @@ def _prepare(args):
     work.mkdir(parents=True, exist_ok=True)
     plan = {
         "format": PLAN, **scenario_fields(), "engram_storage": storage, "simpler_commit": program.SIMPLER_COMMIT,
-        "warmup": warmup, "rounds": rounds, "build_id": key, "model_revision": _revision(), "cases": [],
+        "warmup": warmup, "rounds": rounds, "build_id": key, **selected, "cases": [],
     }
     import torch
     from scripts.v41_dspark_eval.data_io import checkpoint_identity, default_model_dir, warm_page_cache
@@ -239,6 +257,9 @@ def _run(args):
     if plan["format"] != PLAN or not plan["cases"]:
         raise ValueError("Expected a prepared lowlat evaluation")
     check_scenario(plan)
+    selected = _configure(args)
+    if any(plan.get(k) != v for k, v in selected.items()):
+        raise ValueError("The selected component versions or mode changed. Rerun prepare.")
     if plan.get("simpler_commit") != program.SIMPLER_COMMIT:
         raise ValueError("The lowlat Simpler pin changed. Rerun prepare with the pinned A5 runtime.")
     program.check_simpler()
@@ -287,7 +308,7 @@ def _run(args):
     for row in records:
         row.update(
             format=RESULT, **scenario_fields(), stage=args.command, devices=args.device, trace=trace.name,
-            model_revision=plan["model_revision"], simpler_commit=plan["simpler_commit"],
+            **selected, simpler_commit=plan["simpler_commit"],
             build_id=key, weight_id=plan.get("weight_id"),
             engram_storage=storage,
             pack_checkpoint_bound=plan.get("pack_checkpoint_bound"), converter=plan.get("converter"),
@@ -308,6 +329,11 @@ def _report(output, records, lang):
 
 def main(argv=None):
     args = parser().parse_args(argv)
+    if args.command == "sync":
+        selected = _configure(args)
+        _write(versions.sources_dir(args.workdir) / "resolved.json", versions.active_versions())
+        print(json.dumps(selected, indent=2))
+        return 0
     if args.command == "prepare":
         _prepare(args)
         return 0

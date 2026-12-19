@@ -27,9 +27,35 @@ agreement, draft-prefix consistency, acceptance count, generation and
 position advancement. The first and last steps also check proposal
 distributions. A failed check invalidates the run.
 
-## Lowlat Simpler pin
+## Component modes
 
-The lowlat driver selects Simpler independently of the throughput suite.
+The default `latest` mode uses the same [component lock](../v41_dspark_eval/README.md#component-modes)
+as throughput. If throughput already ran `sync`, keep its
+`V41_EVAL_SOURCES` and activated Python environment. For a standalone
+lowlat run, start in the repository root with the A5 development tools.
+
+```bash
+export V41_EVAL_SOURCES="$PWD/build_output/v41-sources"
+python scripts/v41_lowlat_eval/eval.py sync
+PYPTO_SRC=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["pypto"]["path"])' "$V41_EVAL_SOURCES/resolved.json")
+bash scripts/v41_dspark_eval/build-toolchain.sh "$PYPTO_SRC"
+source "$PYPTO_SRC/runtime/.venv/bin/activate"
+```
+
+The three main branches are resolved at sync time. Preparation applies
+the seven-draft, fixed-five controls to an isolated copy of the selected
+model and records the upstream Lib revision. The model and Golden files
+are verified again before replay. An unsupported source layout stops the
+run. The suite keeps its TP8 and acceptance checks in both modes.
+
+Set `V41_EVAL_VERSION_MODE=fixed` for all commands, or pass
+`--version-mode fixed` on each command, to use the model and Golden trees
+from `df1e7aa7`, PyPTO `6cf29c34`, Simpler `959e440f`, PTO ISA
+`0beeffdd` and PTOAS `0.80`. Rerun prepare after switching modes.
+The offline report reader preserves the original measurement metadata.
+
+### Fixed lowlat environment
+
 Use a dedicated PyPTO checkout and Python environment for lowlat. With the
 [A5 build environment](../../docs/get-started/installation.md) active, set
 `PYPTO_ROOT` to that checkout and run from the pypto-lib root.
@@ -56,7 +82,7 @@ metadata.
 Use the [A5 environment](../../docs/get-started/installation.md) from the
 repository root. Keep PyPTO, Simpler, PTOAS, `PYTHONPATH` and
 `LD_LIBRARY_PATH` unchanged between preparation and measurement.
-`V41_LOWLAT_LIB_ROOT` can select another checkout containing the matching
+In fixed mode `V41_LOWLAT_LIB_ROOT` can select another checkout containing the matching
 seven-draft graph and Golden harness.
 
 ```bash

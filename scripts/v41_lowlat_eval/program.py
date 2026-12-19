@@ -70,7 +70,8 @@ def load_entry(tp: int, mode: str, storage="host"):
         config.TP_SIZE, config.DECODE_BATCH, config.DECODE_SEQ, config.N_EXPERTS, config.DRAFT_EXPERTS,
         config.WEIGHT_BANK_SIZE, config.DRAFT_WEIGHT_BANK_SIZE, model.ENGRAM_SHARD_ROWS, model.ENGRAM_STORAGE,
     )
-    if getattr(config, "FIXED_ACCEPT", None) != ACCEPT or actual != expected or getattr(config, "ROUTED_NZ", False):
+    if (getattr(config, "FIXED_ACCEPT", None) != ACCEPT or actual != expected
+            or getattr(config, "ROUTED_NZ", False) or getattr(config, "GREEDY_DECODE", False)):
         raise ValueError(f"Start a fresh process for the requested native model dimensions {expected}, got {actual}")
     _check_route_slots(target_layers, dspark_drafter)
     return model

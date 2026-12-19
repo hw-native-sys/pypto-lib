@@ -66,6 +66,14 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(json.loads(rows[2]["devices"]), [1, 0])
         self.assertEqual(json.loads(rows[2]["per_rank_median_ms"]), [1.5, 2.75])
 
+    def test_report_preserves_component_selection(self):
+        record = dict(_record(), version_mode="latest", pins={"pypto": "b" * 40}, simpler_commit="c" * 40)
+        write_report(self.root, [record], "en")
+        self.assertIn("PyPTO `" + "b" * 40 + "`", self.md.read_text())
+        self.assertIn("Simpler `" + "c" * 40 + "`", self.md.read_text())
+        with self.csv.open(encoding="utf-8") as source:
+            self.assertTrue(all(row["version_mode"] == "latest" for row in csv.DictReader(source)))
+
     def test_real_tp8_performance_contract(self):
         from scripts.v41_lowlat_eval.scenario import RESULT, scenario_fields
 

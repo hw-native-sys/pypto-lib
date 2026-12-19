@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import importlib.util
 import json
 import os
@@ -58,10 +59,81 @@ SOURCE_ROOT = Path(__file__).resolve().parents[2]
 _MODEL_PATHS = ("models/deepseek_v4_1_flash", "golden")
 _PINS_ENV = "V41_EVAL_PINS"
 _RESOLVED_ENV = "V41_EVAL_RESOLVED"
+DEFAULT_MODE = "latest"
+_TRACKED = ("pypto_lib", "pypto", "simpler")
+_MODE_ENV = "V41_EVAL_VERSION_MODE"
+_LOWLAT_MODEL = "models/deepseek_v4_1_flash_lowlat"
+_LOWLAT_TREES = {
+    _LOWLAT_MODEL: "1d3e4e64c9fd1b694dae22ce8cd7f19a338ca251",
+    "golden": "a6d6d03d4ece20426e4d50c36f48de2548e4d1d3",
+}
+
+
+def add_mode_arg(parser):
+    parser.add_argument("--version-mode", choices=("latest", "fixed"),
+                        help="latest (default) tracks three main branches at sync. fixed uses the frozen suite pins.")
+
+
+def version_mode(args, config: dict) -> str:
+    overrides = any(hasattr(args, key + "_commit") for key in REPOS) or hasattr(args, "ptoas_version")
+    # Preserve explicit pins in legacy config files and command lines.
+    default = "fixed" if "pins" in config or overrides else DEFAULT_MODE
+    mode = getattr(args, "version_mode", None) or os.getenv(_MODE_ENV) or config.get("version_mode", default)
+    if mode not in ("latest", "fixed"):
+        raise ValueError(f"Invalid version_mode: {mode}")
+    if mode == "latest" and overrides:
+        raise ValueError("Use --version-mode fixed with explicit commit or PTOAS overrides")
+    return mode
+
+
+def sources_dir(workdir: Path) -> Path:
+    return Path(os.environ.get("V41_EVAL_SOURCES") or workdir / "sources").expanduser().resolve()
+
+
+def _main_head(key: str) -> str:
+    url = f"https://github.com/hw-native-sys/{REPOS[key]}.git"
+    ref = "refs/heads/main"
+    output = subprocess.check_output(["git", "ls-remote", "--exit-code", url, ref], text=True, timeout=90)
+    fields = output.split()
+    if len(fields) != 2 or fields[1] != ref or not re.fullmatch("[0-9a-f]{40}", fields[0]):
+        raise ValueError(f"Invalid main revision from {url}")
+    return fields[0]
+
+
+def _tracking_pins(sources: Path, sync: bool) -> dict:
+    if sync:
+        with ThreadPoolExecutor(max_workers=len(_TRACKED)) as pool:
+            return dict(zip(_TRACKED, pool.map(_main_head, _TRACKED)))
+    lock = sources / "latest.json"
+    if not lock.is_file():
+        raise ValueError(f"Missing {lock}. Run sync --version-mode latest before preparing or measuring.")
+    pins = json.loads(lock.read_text(encoding="utf-8"))
+    if (not isinstance(pins, dict) or pins.keys() != DEFAULT_PINS.keys()
+            or pins["pypto_serving"] != DEFAULT_PINS["pypto_serving"]):
+        raise ValueError(f"Invalid {lock}. Rerun sync.")
+    return pins
+
+
+def _tool_pins(pypto: Path, simpler: Path) -> dict:
+    versions = (pypto / "toolchain/versions.env").read_text(encoding="utf-8")
+    ptoas = re.findall(r"^PTOAS_VERSION=v?(\d+(?:\.\d+)+)$", versions, re.M)
+    isa = (simpler / "pto_isa.pin").read_text(encoding="ascii").strip()
+    if len(ptoas) != 1 or not re.fullmatch("[0-9a-f]{40}", isa):
+        raise ValueError("Invalid PyPTO toolchain/versions.env or Simpler pto_isa.pin")
+    return {"ptoas": ptoas[0], "pto_isa": isa}
+
+
+def _save_lock(sources: Path, pins: dict) -> None:
+    sources.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode="w", dir=sources, delete=False) as out:
+        json.dump(pins, out, indent=2, sort_keys=True)
+        out.write("\n")
+    Path(out.name).replace(sources / "latest.json")
 
 
 def add_version_args(parser: argparse.ArgumentParser) -> None:
     group = parser.add_argument_group(LOG.text("锁定的源码与工具", "Pinned sources and tools"))
+    add_mode_arg(group)
     for key, name in REPOS.items():
         flags = [f"--{name}-commit"]
         if key in ("pypto_lib", "pypto_serving"):
@@ -190,6 +262,8 @@ def _assembler(root: Path | None, requested: str) -> dict:
 def _requirements(args, config: dict, wd: Path) -> set[str]:
     if args.command in ("init-config", "report"):
         return set()
+    if getattr(args, "lowlat", False):
+        return (set(REPOS) - {"pypto_serving"}) | (set() if args.command == "sync" else {"ptoas"})
     if args.command == "sync":
         return set(REPOS)
     required = {"pypto_lib", "pypto", "simpler", "pto_isa", "ptoas"}
@@ -230,16 +304,35 @@ def _requirements(args, config: dict, wd: Path) -> set[str]:
 
 def configure_versions(args, config: dict, *, quiet: bool = False) -> dict:
     """Bind imports and record requested and actual versions before expensive work."""
-    pins = resolve_pins(args, config)
     paths = config.get("paths", {})
     wd = Path(getattr(args, "workdir", None) or paths.get("workdir") or default_workdir()).resolve()
-    sources = wd / "sources"
+    sources = sources_dir(wd)
     required = _requirements(args, config, wd)
     sync = args.command == "sync"
     if not quiet:
         LOG.info("ENV", LOG.text("检查源码和编译工具", "Checking sources and build tools"))
 
     inherited = active_versions()
+    mode = version_mode(args, config)
+    latest = mode == "latest"
+    lowlat = getattr(args, "lowlat", False)
+    if inherited and (sync or mode != os.getenv(_MODE_ENV) or not os.getenv(_PINS_ENV)):
+        raise ValueError("A worker cannot change or refresh the parent version selection")
+    if latest and not inherited:
+        if os.environ.get(_PINS_ENV):
+            raise ValueError("Unexpected inherited pins without a verified parent environment")
+        pins = resolve_pins(args, {"pins": _tracking_pins(sources, sync)})
+    elif lowlat and not latest:
+        pins = resolve_pins(args, {"pins": {
+            "pypto_lib": "df1e7aa77fa069500d19f96abbbccd5cfbd6ba2a",
+            "simpler": (SOURCE_ROOT / "scripts/v41_lowlat_eval/simpler.pin").read_text().strip(),
+            "pto_isa": "0beeffddf404c17dc7ff26e88c3e90bee1e3413a",
+        }})
+    else:
+        pins = resolve_pins(args, config)
+    os.environ[_MODE_ENV] = mode
+    if not quiet:
+        LOG.info("VERSION", f"version_mode={mode}")
 
     def locate(field: str, env: str, fallback=None) -> Path | None:
         # Child imports must use the exact checkout chosen by the parent CLI.
@@ -268,17 +361,39 @@ def configure_versions(args, config: dict, *, quiet: bool = False) -> dict:
         or _revision(simpler, "simpler", pins["simpler"])["status"] != "ok"
         or (sync and (not simpler or not (simpler / "build/pto-isa/.git").exists()))
     )
-    if isolate and (sync or (pair / ".git").exists()):
+    if latest or (isolate and (sync or (pair / ".git").exists())):
         if sync and not (pair / ".git").exists():
             _get_source("pypto", pins["pypto"], pair, pypto)
         pypto = pair
         if sync and not (pair / "runtime/.git").exists():
             _get_source("simpler", pins["simpler"], pair / "runtime", simpler)
         simpler = pair / "runtime"
+    if latest:
+        tools = _tool_pins(pypto, simpler)
+        if not sync and any(pins[k] != v for k, v in tools.items()):
+            raise ValueError("Toolchain pins differ from the synchronized sources. Rerun sync.")
+        pins.update(tools)
+        target = sources / "pypto-lib" / pins["pypto_lib"]
+        if sync and not (target / ".git").exists():
+            _get_source("pypto-lib", pins["pypto_lib"], target, lib)
+        lib = target
     for key, source in (
         ("pypto_lib", lib), ("pypto", pypto), ("simpler", simpler), ("pypto_serving", serving), ("pto_isa", None)
     ):
         commit = pins[key]
+        if key == "pypto_serving" and lowlat:
+            continue
+        if key == "pypto_lib" and lowlat and not latest:
+            # A shallow PR clone also works. Check both imported trees against
+            # the original lowlat driver without requiring its Git parents.
+            source = Path(os.getenv("V41_LOWLAT_LIB_ROOT") or SOURCE_ROOT).resolve()
+            if (any(_git(source, "rev-parse", "HEAD:" + path) != tree for path, tree in _LOWLAT_TREES.items())
+                    or _git(source, "status", "--porcelain", "--", *_LOWLAT_TREES) != ""):
+                raise ValueError("Fixed lowlat requires the original clean model and golden trees")
+            selected[key] = source
+            records[key] = dict(path=str(source), requested=commit, actual=_git(source, "rev-parse", "HEAD"),
+                                status="ok", tree=_LOWLAT_TREES[_LOWLAT_MODEL])
+            continue
         if key == "pto_isa":
             runtime = selected["simpler"]
             source = runtime / "build/pto-isa" if runtime else None
@@ -299,6 +414,8 @@ def configure_versions(args, config: dict, *, quiet: bool = False) -> dict:
                 _get_source(REPOS[key], commit, target, source)
             source = target
             record = _revision(source, key, commit)
+        if latest and key in _TRACKED and record["actual"] != commit:
+            record["status"] = "mismatch"
         selected[key], records[key] = source, record
     pypto = selected["pypto"]
     if (pypto and selected["simpler"] == (pypto / "runtime").resolve()
@@ -336,14 +453,16 @@ def configure_versions(args, config: dict, *, quiet: bool = False) -> dict:
 
     for key, env in (("pypto_lib", "V41_EVAL_LIB_ROOT"), ("pypto", "PYPTO_SRC"), ("simpler", "SIMPLER_ROOT"),
                      ("pypto_serving", "PYPTO_SERVING"), ("pto_isa", "PTO_ISA_ROOT")):
-        if selected[key]:
+        if selected.get(key):
             os.environ[env] = str(selected[key])
     if assembler:
         os.environ["PTOAS_ROOT"] = str(assembler)
-    if hasattr(args, "serving_dir") and selected["pypto_serving"]:
+    if hasattr(args, "serving_dir") and selected.get("pypto_serving"):
         args.serving_dir = selected["pypto_serving"]
+    # Internal compile and perf workers do not receive the outer --workdir.
+    os.environ["V41_EVAL_SOURCES"] = str(sources)
     os.environ[_PINS_ENV] = json.dumps(pins, sort_keys=True)
-    bootstrap_python_paths(selected["pypto_serving"])
+    bootstrap_python_paths(selected.get("pypto_serving"))
     if not sync:
         for name, key in (("pypto", "pypto"), ("simpler", "simpler"), ("simpler_setup", "simpler"),
                           ("pypto_serving", "pypto_serving")):
@@ -388,13 +507,60 @@ def configure_versions(args, config: dict, *, quiet: bool = False) -> dict:
                 compiled = active.get("actual_checkout_commit")
                 if compiled and compiled != pins["pto_isa"]:
                     raise ValueError(f"Rebuild simpler. A5 runtime was built with PTO ISA {compiled}")
+    if sync and latest:
+        _save_lock(sources, pins)
     os.environ[_RESOLVED_ENV] = json.dumps(records, sort_keys=True)
     return records
 
 
 def test_versions() -> None:
     """Exercise exact local revision selection without changing branches or fetching over the network."""
+    from unittest import TestCase
     from unittest.mock import patch
+
+    check = TestCase()
+    with patch.dict(os.environ), tempfile.TemporaryDirectory() as tmp:
+        for var in (_PINS_ENV, _MODE_ENV, _RESOLVED_ENV):
+            os.environ.pop(var, None)
+        args = argparse.Namespace()
+        assert version_mode(args, {}) == "latest"
+        assert version_mode(args, {"pins": DEFAULT_PINS}) == "fixed"
+        assert version_mode(args, {"version_mode": "latest", "pins": DEFAULT_PINS}) == "latest"
+        os.environ[_MODE_ENV] = "fixed"
+        assert version_mode(args, {"version_mode": "latest"}) == "fixed"
+        args.version_mode = "latest"
+        assert version_mode(args, {}) == "latest"
+        with check.assertRaises(ValueError):
+            version_mode(argparse.Namespace(version_mode="latest", pypto_commit="a" * 40), {})
+        sources = Path(tmp)
+        with check.assertRaises(ValueError):
+            _tracking_pins(sources, False)
+        first = {k: digit * 40 for k, digit in zip(_TRACKED, "abc", strict=True)}
+        second = dict(first, simpler="d" * 40)
+        for heads in (first, second):
+            def main_ref(cmd, **kwargs):
+                assert cmd[:3] == ["git", "ls-remote", "--exit-code"] and cmd[-1] == "refs/heads/main"
+                key = next(k for k in heads if cmd[-2] == f"https://github.com/hw-native-sys/{REPOS[k]}.git")
+                return heads[key] + "\trefs/heads/main\n"
+
+            with patch.object(subprocess, "check_output", side_effect=main_ref) as git:
+                resolved = _tracking_pins(sources, True)
+                assert resolved == heads and git.call_count == 3
+                _save_lock(sources, {**DEFAULT_PINS, **resolved})
+                saved = _tracking_pins(sources, False)
+                assert saved == {**DEFAULT_PINS, **heads} and git.call_count == 3
+        with patch.object(subprocess, "check_output", return_value="bad HEAD"), check.assertRaises(ValueError):
+            _tracking_pins(sources, True)
+        (sources / "latest.json").write_text("{}")
+        with check.assertRaises(ValueError):
+            _tracking_pins(sources, False)
+        (sources / "toolchain").mkdir()
+        (sources / "toolchain/versions.env").write_text("PTOAS_VERSION=v0.81\n")
+        (sources / "pto_isa.pin").write_text("f" * 40)
+        assert _tool_pins(sources, sources) == {"ptoas": "0.81", "pto_isa": "f" * 40}
+        (sources / "pto_isa.pin").write_text("main")
+        with check.assertRaises(ValueError):
+            _tool_pins(sources, sources)
 
     with patch.dict(os.environ):
         os.environ.pop(_PINS_ENV, None)

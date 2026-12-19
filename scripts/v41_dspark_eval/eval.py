@@ -139,8 +139,8 @@ from scripts.v41_dspark_eval.serving_dump import (
     DEFAULT_SAMPLE_QUESTION, prompts_file_digest, run_serving_dump, run_serving_precompile, snapshot_ready,
 )
 from scripts.v41_dspark_eval.versions import (
-    DEFAULT_PINS, LEGACY_ALIGNMENT_PAIRS, WORKER_CAPACITY_PAIRS,
-    active_versions, add_version_args, configure_versions, resolve_pins,
+    DEFAULT_MODE, DEFAULT_PINS, LEGACY_ALIGNMENT_PAIRS, WORKER_CAPACITY_PAIRS,
+    active_versions, add_version_args, configure_versions, resolve_pins, sources_dir, version_mode,
 )
 from scripts.v41_dspark_eval.weight_cache import cache_path, logical_path, prepare_cached_weights, public_weights, read_weights
 
@@ -229,6 +229,7 @@ def collect_environment_provenance(
         "model_dir": str(mdir),
         "model_dir_exists": mdir.is_dir(),
         "workdir": str(wd),
+        "version_mode": os.getenv("V41_EVAL_VERSION_MODE", DEFAULT_MODE),
         "pins": pins,
         "terminal_log": os.environ.get("V41_EVAL_LOG_FILE"),
         "repos": {
@@ -254,6 +255,7 @@ def default_config_template(
     return {
         "lang": LOG.lang,
         "verbosity": "verbose" if LOG.verbose else "compact",
+        "version_mode": DEFAULT_MODE,
         "pins": dict(DEFAULT_PINS),
         "show_sample": None,
         "paths": {
@@ -2389,6 +2391,8 @@ def _report_environments(lines: list[str], result: dict[str, Any]) -> None:
     }
 
     def versions(env: dict[str, Any]) -> None:
+        if env.get("version_mode"):
+            lines.extend([t("组件模式", "Component mode") + f" · `{env['version_mode']}`", ""])
         rows = []
         pins = env.get("pins") or {}
         repos = env.get("repos") or {}
@@ -3090,7 +3094,12 @@ def run_cpu_self_tests(*, model_dir: Path, workdir: Path, serving_dir: Path | No
     lib_root = repo_root()
 
     # 1) AST SignatureContractValid check on entries.py (latest PyPTO ParamDirectionOrder 1005 & ReturnWritableContract 1006).
-    entries_src = Path(__file__).with_name("entries.py").read_text(encoding="utf-8")
+    from scripts.v41_dspark_eval.runtime import _entry_source
+
+    entries_src = _entry_source().decode()
+    if os.getenv("V41_EVAL_VERSION_MODE") == "latest":
+        assert entries_src.count("DECODE_BATCH, DRAFT_DSPARK_QUERY_WIDTH, D]") == 2
+        assert "draft_head_hidden.bind_dynamic" not in entries_src
     tree = ast.parse(entries_src)
     checked_fns = 0
     for node in tree.body:
@@ -3151,7 +3160,9 @@ def run_cpu_self_tests(*, model_dir: Path, workdir: Path, serving_dir: Path | No
             f"sys.path.insert(0, {str(_REPO_ROOT)!r}); "
             f"sys.path.insert(0, {str(lib_root / 'models/deepseek_v4_1_flash')!r}); "
             "from scripts.v41_dspark_eval.data_io import bootstrap_python_paths; bootstrap_python_paths(); "
-            "from scripts.v41_dspark_eval import entries as m; "
+            "from scripts.v41_dspark_eval.runtime import _compile_entries; "
+            "import pathlib, tempfile; tmp = tempfile.TemporaryDirectory(); "
+            "m = _compile_entries(pathlib.Path(tmp.name)); "
             "e = m.select_dspark_entry(); "
             "print(json.dumps({"
             "'entry': e.__name__, 'batch': m.DECODE_BATCH, 'pool_rows': m.POOL_ROWS, 't_log': m.TARGET_FWD_N_EXPERTS, "
@@ -3783,6 +3794,7 @@ def _test_evaluation_pipeline() -> None:
         with (
             patch.object(public_cache, "ROOT", wd / "site"),
             patch.object(public_cache, "model_revision", return_value="tested"),
+            patch.dict(os.environ, V41_EVAL_VERSION_MODE="fixed"),
             patch.dict(globals(), {"snapshot_ready": Mock(return_value=True), "checkpoint_identity": Mock(return_value="id"),
                                    "source_tree_identity": Mock(return_value="consumer")}),
         ):
@@ -3800,6 +3812,13 @@ def _test_evaluation_pipeline() -> None:
                 assert not _compatible_snapshot(local, load_json(capture), wd)
                 with patch.object(public_cache, "model_revision", return_value="untested"):
                     assert choose() == local
+                    with patch.dict(os.environ, V41_EVAL_VERSION_MODE="latest"):
+                        assert choose() == released and choose(perf_only=False) == local
+                        with patch.dict(globals(), {"source_tree_identity": Mock(return_value="different")}):
+                            assert choose() == local
+                        with patch.object(public_cache, "model_revision", return_value=None):
+                            assert choose() == local
+                        assert not _compatible_snapshot(released, {}, wd)
                 capture.write_bytes(capture.read_bytes() + b" ")
                 assert choose() == local
         prompts.write_text("Request C\n", encoding="utf-8")
@@ -3976,6 +3995,7 @@ def _cmd_init_config(args: argparse.Namespace) -> int:
         workdir=args.workdir,
         serving_dir=args.serving_dir,
     )
+    tpl["version_mode"] = version_mode(args, {})
     tpl["pins"] = resolve_pins(args, {})
     tpl["show_sample"] = getattr(args, "show_sample", None)
     for field in ("lib_dir", "pypto_src", "simpler_root", "ptoas_root", "log_dir", "weight_cache_dir"):
@@ -3983,7 +4003,7 @@ def _cmd_init_config(args: argparse.Namespace) -> int:
             tpl["paths"][field] = str(getattr(args, field).resolve())
     save_json(out_path, tpl)
     LOG.info("CONFIG", LOG.text("配置已写入  ", "Configuration saved  ") + str(out_path))
-    LOG.info("CONFIG", f"python scripts/v41_dspark_eval/eval.py doctor --config {shlex.quote(str(out_path))}")
+    LOG.info("CONFIG", f"python scripts/v41_dspark_eval/eval.py sync --config {shlex.quote(str(out_path))}")
     return 0
 
 
@@ -4896,7 +4916,7 @@ def _command_line() -> str:
 def _cmd_sync(args: argparse.Namespace) -> int:
     config = _load_optional_config(args.config)
     wd = Path(args.workdir or config.get("paths", {}).get("workdir") or default_workdir()).resolve()
-    path = wd / "sources" / "resolved.json"
+    path = sources_dir(wd) / "resolved.json"
     save_json(path, active_versions())
     LOG.info("RESULT", LOG.text("源码已就绪，版本清单", "Sources ready. Revision manifest") + f"  {path}")
     LOG.info("SETUP", LOG.text("新源码需按安装指南构建，再用 doctor 验证环境。",
@@ -4944,7 +4964,7 @@ def main(argv: list[str] | None = None) -> int:
         if getattr(args, "config", None):
             LOG.detail("CONFIG", LOG.text("配置已读取  ", "Configuration loaded  ") + str(args.config.resolve()))
         LOG.detail("ENV", f"Python {platform.python_version()}  ·  PyTorch {torch.__version__}  ·  {platform.machine()}")
-    if args.command != "init-config":
+    if args.command not in ("init-config", "report"):
         configure_versions(args, config, quiet=worker)
         if not worker and args.command not in ("sync", "report"):
             LOG.info("ENV", LOG.text("已设置源码搜索路径  ·  工作目录 ", "Sources configured  ·  work directory ")
@@ -4953,7 +4973,8 @@ def main(argv: list[str] | None = None) -> int:
     records = active_versions()
     pair = records.get("pypto", {}).get("actual"), records.get("simpler", {}).get("native_commit")
     with ExitStack() as stack:
-        if pair in LEGACY_ALIGNMENT_PAIRS or pair in WORKER_CAPACITY_PAIRS:
+        if (pair in LEGACY_ALIGNMENT_PAIRS or pair in WORKER_CAPACITY_PAIRS
+                or (pair[1] and os.getenv("V41_EVAL_VERSION_MODE") == "latest")):
             stack.enter_context(a5_text_only_assertions())
         if pair in LEGACY_ALIGNMENT_PAIRS:
             stack.enter_context(a5_kernel_alignment())

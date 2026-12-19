@@ -15,8 +15,12 @@ and reduce detail. Run the following commands from the repository root.
 
 ```bash
 EVAL=scripts/v41_dspark_eval/eval.py
+export V41_EVAL_SOURCES="$PWD/build_output/v41-sources"
 python "$EVAL" init-config -o eval_config.json
 python "$EVAL" sync --config eval_config.json
+PYPTO_SRC=$(python -c 'import json,sys; print(json.load(open(sys.argv[1]))["pypto"]["path"])' "$V41_EVAL_SOURCES/resolved.json")
+bash scripts/v41_dspark_eval/build-toolchain.sh "$PYPTO_SRC"
+source "$PYPTO_SRC/runtime/.venv/bin/activate"
 python "$EVAL" doctor --config eval_config.json --self-test
 python "$EVAL" doctor --config eval_config.json --lang en --compact
 ```
@@ -44,13 +48,47 @@ Each report lists the transcript in its artifact index and JSON
 `files.terminal_log`. A rebuilt report keeps the original measurement
 environments and their log references separate from its own.
 
-## Pinned sources
+## Component modes
 
-These source pins are independent of upstream branch movement. The earlier
-128K measurements used reduced Engram tables and are historical only. The driver can live on a different
+Both evaluation suites default to `latest`. Each `sync` reads the main
+branch of **hw-native-sys/pypto-lib, pypto and simpler** once each. The
+driver stays at the reviewed PR revision. Simpler follows its own main
+branch even when the PyPTO runtime submodule points elsewhere. The
+selected Simpler supplies `pto_isa.pin` and PyPTO supplies PTOAS via
+`toolchain/versions.env`. Serving keeps its fixed revision.
+
+A successful source check atomically publishes `latest.json` in
+`V41_EVAL_SOURCES` (default `<workdir>/sources`). Share this directory and
+run **one sync** for the throughput and lowlat suites in the same sweep.
+Keep separate work directories for the compiled programs. Preparation,
+measurement and workers consume the resolved commits offline. Run sync
+again for a new sweep. A failed sync is an error. Do not continue using
+an earlier lock for a tracking run. If the checkout or toolchain changes,
+repeat the build and preparation before requesting devices. The CPU build
+helper expects an A5 development environment, Python 3.11, PyTorch,
+NumPy, CMake, Ninja and the selected PTOAS installation. Set
+`PTOAS_ROOT` for a nonstandard installation.
+
+To replay the frozen baseline, run `export V41_EVAL_VERSION_MODE=fixed`
+before sync and the remaining commands. To resume tracking, set it to
+`latest` and sync again. Selection precedence is `--version-mode`, the
+environment variable, then the JSON `version_mode` field. The `pins`
+section in a new config stores the fixed baseline. Legacy configs with
+explicit pins and no mode keep their fixed behavior. Select fixed mode
+for individual SHA overrides. Neither mode edits your working tree.
+
+Tracking compiles the standalone draft hidden output at the exact batch
+capacity allocated by the driver. This avoids an unresolvable dynamic
+reshape in PyPTO's output signature check. The generated entry is saved
+with the program and hashed for cache validation. Input lengths remain
+dynamic and compiler validation stays enabled.
+
+## Fixed baseline
+
+The earlier 128K measurements used reduced Engram tables and are historical only. The driver can live on a different
 PR commit as long as the selected model and golden trees match the lib pin.
 The report records both the checkout revision and the requested source pin.
-The default model pin is the mainline commit that restored explicit
+The fixed model pin is the mainline commit that restored explicit
 DSpark decode graphs in [#2278](https://github.com/hw-native-sys/pypto-lib/pull/2278).
 It includes the sliding-window cache publication fix, native support for
 128 and 256 requests per card, and fused A5 decode attention and EPLB routing.
@@ -59,7 +97,7 @@ from the suite checkout. Use a new snapshot directory and repeat prefill after
 updating the model. A saved prompt and KV from an earlier model can replay
 consistently even if the original KV was wrong.
 
-| Component | Default revision | CLI override |
+| Component | Fixed revision | CLI override |
 |---|---|---|
 | pypto-lib model and golden | `4c1cebccacf7f08a7afcdc7ae221a0492370439a` | `--pypto-lib-commit` |
 | PyPTO | `6cf29c34128ea5af279380c4303e745a6012d746` | `--pypto-commit` |
@@ -68,10 +106,7 @@ consistently even if the original KV was wrong.
 | PTO ISA | `b226bae3f4908b808f460882563df14c4d11b01f` | `--pto-isa-commit` |
 | PTOAS binary | `0.80` | `--ptoas-version` |
 
-The A5 evaluation used CANN 9.3.0. A fresh `init-config` selects the
-revisions above. Existing configuration files retain their explicit pins.
-Regenerate the config or update `pins.pypto_lib`, `pins.pypto` and
-`pins.simpler` together. The model uses the three-argument form of
+The fixed A5 evaluation used CANN 9.3.0. The model uses the three-argument form of
 `pl.reg.mask_or`, which requires the newer compiler.
 
 Use a fresh work directory for the mainline pin. Run `sync` and `prepare`
@@ -83,7 +118,7 @@ Edit `pins.pypto_lib`, `pins.pypto`, `pins.simpler`, `pins.pypto_serving`,
 `pins.pto_isa` and `pins.ptoas` in the generated config or pass CLI overrides.
 Use full 40-digit Git SHAs. Branches, tags and abbreviated revisions are
 rejected. Keep the ISA pin aligned with the selected simpler revision.
-The default PyPTO commit records `0a640a44` for its runtime submodule.
+The fixed PyPTO commit records `0a640a44` for its runtime submodule.
 This suite explicitly selects `376e79ae` for simpler. Build the selected
 runtime under the selected PyPTO tree and use the same pair for all steps.
 For this pair, the suite passes the ring capacities to the worker at
@@ -114,7 +149,7 @@ kernel binaries lack this metadata.
 python "$EVAL" sync --config eval_config.json
 python "$EVAL" doctor --config eval_config.json
 # A CLI override applies to this invocation only.
-python "$EVAL" doctor --config eval_config.json --lib-commit "$LIB_SHA"
+python "$EVAL" doctor --config eval_config.json --version-mode fixed --lib-commit "$LIB_SHA"
 ```
 
 `sync` first reuses matching local sources. For missing revisions it fetches
@@ -331,9 +366,9 @@ python "$EVAL" run --config eval_config.json --skip-prepare --skip-accuracy --ep
 ```
 
 To reproduce the earlier comparison with the shared KV and prebuilt
-programs, use separate work directories. Before `sync`, set `pins.pypto`
+programs, use separate work directories and `version_mode=fixed`. Before `sync`, set `pins.pypto`
 to `0fe61b9c6c0487761a68ef2076e8a5ed836c5b64` in both configs and keep
-the default simpler pin. Set `pins.pypto_lib` to
+the fixed simpler pin. Set `pins.pypto_lib` to
 `c13c8208020db68176ab7450be3e689adb61833b` without explicit graphs or
 `5d3e0eeb8d6f8efd57ad4b36412ab07449eb236b` with explicit graphs.
 
@@ -346,11 +381,14 @@ the default simpler pin. Set `pins.pypto_lib` to
   from `requests.txt`. An explicit snapshot path, an existing local capture,
   a custom question or a different request file takes precedence. The
   capture from `c9e13c9a` is approved for equivalent-EP performance replay
-  with the exact model sources of `c13c8208` and `5d3e0eeb` only. Accuracy
+  for the reviewed model hashes in `public_cache.json`, including
+  `c13c8208`, `5d3e0eeb`, `4c1cebcc` and `5b9cb874`. Tracking also accepts
+  new commits with identical audited model and kernel sources. The
+  manifest checksum and checkpoint must still match. Accuracy
   requires matching model sources. Native EP8 performance still needs a
   separate eight-request-per-card capture. Dumps always use private storage.
 - `artifacts/<model revision>` holds fully prebuilt A5 programs for the
-  six equivalent EP64 batches on each of those two revisions. For a missing
+  six equivalent EP64 batches on `c13c8208` and `5d3e0eeb`. For a missing
   local case, `prepare` and `perf` check the archive SHA-256 against
   `public_cache.json`, the source hashes, pinned versions and toolchain
   before installing in `<workdir>/artifacts`. The local manifest records

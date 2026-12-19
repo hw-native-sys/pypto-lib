@@ -114,6 +114,13 @@ def _capture_diagnostic(diag, worker, buffers, offset, accepted, expected):
                 break
 
 
+def _case_calendar(worker, specs):
+    from scripts.v41_dspark_eval.runtime import dispatch_calendar
+
+    layout = tuple((s.name, tuple(s.shape), str(s.dtype)) for s in specs)
+    return dispatch_calendar(worker, layout)
+
+
 def _decode(model, worker, compiled, config, buffers, host, data, diag):
     from golden.runner import _strip_ssa_suffix
 
@@ -163,6 +170,7 @@ def _decode(model, worker, compiled, config, buffers, host, data, diag):
 def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, check_replay=False, diagnostics=None):
     """Use one worker for the sweep. Each case restores all its own KV, state and inputs."""
     from golden.runner import _l3_pure_out_names
+    from scripts.v41_dspark_eval.runtime import prepare_persistent
 
     devices = tuple(config.distributed_config.device_ids)
     if len(devices) != TP or pack is None:
@@ -186,9 +194,8 @@ def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, 
         host = _step_buffers(specs)
         inherited = tuple(host.values())
         inherited += pack.inherited_host_tensors()
-        worker = stack.enter_context(compiled.prepare(
-            config, persistent=True, reset_persistent_windows=False,
-            window_sources=sources, inherited_host_tensors=inherited,
+        worker = stack.enter_context(prepare_persistent(
+            compiled, config, window_sources=sources, inherited_host_tensors=inherited,
         ))
         shared = _engram(stack, worker, checkpoint, first) if external else {}
         weights = [spec for spec in specs if spec.name in names and spec.name not in aliases]
@@ -214,7 +221,8 @@ def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, 
                         continue
                     value = data["tensors"][spec.name].expand(*spec.shape)
                     _upload(worker, buffers[spec.name], value)
-                checked = _decode(model, worker, compiled, config, buffers, host, data, diag)
+                with _case_calendar(worker, specs):
+                    checked = _decode(model, worker, compiled, config, buffers, host, data, diag)
                 records.append({**data["metadata"], **checked})
 
     # The trace covers one worker lifetime. Drop each case's own warmup after validating every dispatch.

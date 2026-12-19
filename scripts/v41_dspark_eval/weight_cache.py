@@ -29,6 +29,10 @@ from scripts.v41_dspark_eval.versions import pinned_sources
 
 
 _SHARED = ("heads_and_engram", "backbone_layers", "draft_shared")
+# Between 4c1cebcc and 5b9cb874 the Engram kernels changed, while
+# pack_engram_projection, its layout constants, config and quant stayed identical.
+_SHARED_4C1CEBCC = "5b747ae02c73a5ee994c2c7a1260e9c52e591f2758775585c4bebe7cf6928cdf"
+_SHARED_5B9CB874 = "08f44696db56cd1bfe5c559bf0724565e51eb9567942bbd723d5b1cc0423b8aa"
 _GENERATION = ".generation-"
 _PACKERS = {
     False: (io.prepack_shared_backbone, io._pack_target_engram_weights),
@@ -93,6 +97,14 @@ def _contract(routed: bool) -> dict:
     return dict(abi=1, layout=digest.hexdigest(), world_size=io.WORLD_SIZE, **pinned_sources("pypto_serving"))
 
 
+def _compatible_contract(saved: object, current: dict, *, routed: bool) -> bool:
+    """Accept the reviewed shared pack in one direction, retaining all other checks."""
+    return saved == current or (
+        not routed and current["layout"] == _SHARED_5B9CB874
+        and saved == dict(current, layout=_SHARED_4C1CEBCC)
+    )
+
+
 def _record(path: Path) -> dict:
     """Check offsets and file identity without reading hundreds of GiB on each hit."""
     stat = path.stat()
@@ -143,7 +155,9 @@ def _inspect(folder: Path, model_dir: Path, identity: str, topo: ExpertTopology 
         if saved is None and legacy and io._matches_checkpoint(manifest, model_dir, identity):
             records = None
         else:
-            if not isinstance(saved, dict) or saved.get("contract") != _contract(bool(topo)):
+            if not isinstance(saved, dict) or not _compatible_contract(
+                saved.get("contract"), _contract(bool(topo)), routed=bool(topo)
+            ):
                 return set(), False
             records = saved["files"]
             if not isinstance(records, dict):
@@ -358,6 +372,14 @@ def test_weight_cache() -> None:
     from unittest.mock import patch
 
     check = TestCase()
+    old = dict(_contract(False), layout=_SHARED_4C1CEBCC)
+    new = dict(old, layout=_SHARED_5B9CB874)
+    assert _compatible_contract(old, new, routed=False)
+    assert not _compatible_contract(old, new, routed=True)
+    assert not _compatible_contract(new, old, routed=False)
+    for field in ("abi", "world_size", "pypto_serving", "layout"):
+        assert not _compatible_contract(old, {**new, field: "changed"}, routed=False)
+        assert not _compatible_contract({**old, field: "changed"}, new, routed=False)
     topo = io.resolve_expert_topology(64, True)
     writes = []
 

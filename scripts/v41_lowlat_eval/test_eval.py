@@ -169,13 +169,50 @@ class TransitionTest(unittest.TestCase):
 
 
 class DriverTest(unittest.TestCase):
+    def test_persistent_worker_signatures(self):
+        from scripts.v41_dspark_eval.runtime import prepare_persistent
+
+        def original(config, *, persistent, reset_persistent_windows=None):
+            return config, persistent, reset_persistent_windows
+
+        def current(config, *, persistent):
+            return config, persistent
+
+        self.assertEqual(prepare_persistent(SimpleNamespace(prepare=original), "old"), ("old", True, False))
+        self.assertEqual(prepare_persistent(SimpleNamespace(prepare=current), "new"), ("new", True))
+
+    def test_outer_calendar_tracks_shape_and_restores_worker(self):
+        from scripts.v41_lowlat_eval.session import _case_calendar
+
+        class Worker:
+            def _submit_native_dispatch(self, handle, frame, state, tensors, config):
+                return config
+
+        worker = Worker()
+
+        def submit(key=None):
+            return worker._submit_native_dispatch(None, None, None, {}, SimpleNamespace(outer_calendar_hash=key))
+
+        keys = []
+        for extent in (16384, 131072, 16384):
+            specs = [SimpleNamespace(name="rope", shape=(8, extent, 32), dtype=torch.float32)]
+            with _case_calendar(worker, specs):
+                first = submit().outer_calendar_hash
+                self.assertEqual(submit().outer_calendar_hash, first)
+                self.assertEqual(submit(17).outer_calendar_hash, 17)
+                self.assertTrue(0 <= first < 2**64)
+                keys.append(first)
+            self.assertIsNone(submit().outer_calendar_hash)
+        self.assertEqual(keys[0], keys[2])
+        self.assertNotEqual(keys[0], keys[1])
+
     def test_repeat_restores_every_request_and_excludes_control_timings(self):
         from scripts.v41_lowlat_eval import session
 
         # Exercise the real loop and case binding with a mock worker and small host-only outputs.
         model = SimpleNamespace(ENGRAM_STORAGE="device")
         config = SimpleNamespace(distributed_config=SimpleNamespace(device_ids=tuple(range(8))))
-        worker = object()
+        worker = SimpleNamespace(_submit_native_dispatch=lambda *args: None)
         compiled = SimpleNamespace(prepare=lambda *args, **kwargs: contextlib.nullcontext(worker))
         pack = SimpleNamespace(aliases={}, names=set(), inherited_host_tensors=lambda: (), upload=lambda *args: None)
         cases = []

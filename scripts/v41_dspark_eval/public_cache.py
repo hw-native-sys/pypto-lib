@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from pathlib import Path
 
 from scripts.v41_dspark_eval.data_io import SITE_MODELS
@@ -39,9 +40,18 @@ def model_revision() -> str | None:
 
 
 def verified_replay(directory: Path, manifest: dict, consumer: str) -> bool:
-    """Allow only the released performance input and tested model source pairs."""
+    """Allow performance replay only on verified revisions with audited model sources."""
     release = catalog()["replay"]
-    if release["consumers"].get(model_revision()) != consumer:
+    revision = model_revision()
+    if not revision:
+        return False
+    # A new upstream commit may change files outside the model. In latest
+    # mode only, accept a new revision with identical model and kernel sources.
+    consumers = release["consumers"]
+    if revision in consumers:
+        if consumers[revision] != consumer:
+            return False
+    elif os.environ.get("V41_EVAL_VERSION_MODE") != "latest" or consumer not in consumers.values():
         return False
     capture = (directory / "manifest.json").read_bytes()
     return (hashlib.sha256(capture).hexdigest() == release["manifest_sha256"]
