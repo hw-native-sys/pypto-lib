@@ -226,7 +226,8 @@ metadata staging and eager/capture integration. PyPTO supplies the public Torch
 Kernel dispatch and tracks each graph's resources. Compilation and execution
 use the same PyPTO and pinned runtime.
 
-All four cases guard **native vLLM prefill followed by Lib decode**. The shared
+Each runtime and decode mode supports both synchronous and asynchronous
+scheduling. All eight cases guard **native vLLM prefill followed by Lib decode**. The shared
 `qwen_kernel_worker.py` provides `KernelWorker` for eager and `CaptureWorker`
 for capture; both preserve the native Qwen prefill forward using the adapter's
 shared packed weights and KV views.
@@ -238,11 +239,13 @@ shared packed weights and KV views.
 
 `compile_decode.py` builds TMR and HBG logits-only Kernel artifacts from the
 Lib checkout under test. `run_smoke.sh` runs eager and capture against each artifact, producing
-four logs and result JSON files. Each case runs 16 requests with five input
-tokens and eight expected output tokens. Native prefill produces the first
+one log and result JSON file per case. `smoke.py` defaults to synchronous
+scheduling (one cohort). `--async-scheduling` runs two consecutive cohorts
+in the same Engine. Each cohort runs 16 requests with five input tokens and
+eight expected output tokens. Native prefill produces the first
 token and seven Lib decode steps produce the rest. Every decode step checks
 private KV pages and address ranges across all 40 layers. Capture requires one
-recording after synchronized eager warmup, seven actual graph replays, graph
+recording after synchronized eager warmup, seven actual graph replays per cohort, graph
 reset, and successful PyPTO and Torch calls after reset. The worker uses the
 physical device assigned by TaskQueue.
 
@@ -271,7 +274,7 @@ is needed. Token IDs and page/length/slot metadata are staged into stable
 buffers. FP32 normalization weights are loaded from the checkpoint separately
 from the BF16 native model weights.
 
-This is a pinned single-device BF16, synchronous B16 smoke. It excludes prefix
+This is a pinned single-device BF16 B16 smoke. It excludes prefix
 caching, chunked prefill, quantization, speculative decoding and distributed
 execution. Both modes use public PyPTO Torch Kernel dispatch. This smoke does
 not establish long-request or Clean performance qualification.
