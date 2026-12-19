@@ -29,7 +29,15 @@ def command(script, variables, *args):
 
 
 def query(option, task):
-    return subprocess.check_output(["task-submit", option, task], text=True, timeout=60).strip()
+    # An overloaded host can stall the CLI even while a queued job is alive.
+    # Retry read-only observations only. Never resubmit on an unknown state.
+    for attempt in range(5):
+        try:
+            return subprocess.check_output(["task-submit", option, task], text=True, timeout=90).strip()
+        except (subprocess.TimeoutExpired, subprocess.CalledProcessError):
+            if attempt == 4:
+                raise
+            time.sleep(10)
 
 
 def submit(directory, cmd):

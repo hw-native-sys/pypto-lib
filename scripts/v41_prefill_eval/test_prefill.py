@@ -98,6 +98,19 @@ class PrefillTests(unittest.TestCase):
         self.assertEqual(run.call_args_list[0].args[0][1:5], ["--device", "auto", "--device-num", "8"])
         self.assertEqual((self.root / "task-id").read_text().strip(), "task_123_456")
 
+    def test_status_timeout_reuses_pending_id(self):
+        with (
+            patch.object(
+                board.subprocess,
+                "check_output",
+                side_effect=[subprocess.TimeoutExpired("task-submit", 90), "pending\n"],
+            ) as query,
+            patch.object(board.time, "sleep"),
+        ):
+            self.assertEqual(board.query("--status", "task_1"), "pending")
+            self.assertEqual(query.call_count, 2)
+            self.assertEqual(query.call_args_list[0], query.call_args_list[1])
+
     def test_capture_order_and_modes(self):
         root = self.root / "real-di"
         root.mkdir()
