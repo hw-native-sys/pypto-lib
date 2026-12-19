@@ -153,6 +153,7 @@ void normVF(typename Strip::TileDType __out__ normalized, typename Inv::TileDTyp
         vbr(one, 1.0f);
         vbr(count, 20.0f);
         vbr(largest, 3.4028234663852886e38f);
+#pragma unroll 2
         for (uint16_t row = 0; row < rows; ++row) {
             vector_f32 values, origin, delta, total, rms;
             vgather2(values, sq + row * 320, offsets, used);
@@ -471,6 +472,15 @@ __aicore__ inline void computed() {
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
 }
 
+// Each TP8 context contains the rank and eight peer bases at words 2..9.
+// Refresh only the words read by the scalar address calculation.
+__aicore__ inline void refresh_peers(int64_t handle, int rank, int peer) {
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
+    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 2 + rank, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 2 + peer, cache_line_t::SINGLE_CACHE_LINE);
+}
+
 template <class T>
 __aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int peer) {
     auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
@@ -495,6 +505,9 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     auto partial = data<BF>(args, OUT) + start * 5120;
     if (strip < 7) {
         int peer = strip >= rank ? strip + 1 : strip;
+        refresh_peers(args[WIN_CTX], rank, peer);
+        refresh_peers(args[SIG_CTX], rank, peer);
+        dsb(DSB_DDR);
         int myRow = laneRow + rank * 16 + start;
         ND<BF, 2, 5120> dst(peer_address(window, args[WIN_CTX], peer) + myRow * 5120);
         ND<BF, 2, 5120> src(partial);
@@ -545,10 +558,18 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     store_vec<float, 8, 256, 5120>(data<float>(args, RESIDUAL) + start * 20480 + col, hidden);
 }
 
-template <int Pitch>
-__aicore__ inline void quantize_norm(Args args, Vec<BF, 16, 128>& normalized, int col, Field x, Field sx) {
+template <int Pitch, int Address>
+__aicore__ inline void quantize_norm(Args args, int col, Field x, Field sx) {
     // Reorder two pairs of group-32 scales per row into two MX_A_ZZ blocks.
-    Vec<int8_t, 16, 128> packed;
+    // All fused mesh paths have at most six tokens. The scale transpose
+    // still needs a full 16-row group, including the eight zero rows.
+    Vec<BF, 8, 128> normalized;
+    Vec<int8_t, 8, 128> packed;
+    Vec<int8_t, 8, 128> padding;
+    Vec<int8_t, 16, 128> payload;
+    TASSIGN(normalized, Address);
+    TASSIGN(payload, 29696);
+    TASSIGN(padding, 29696 + 1024);
     Vec<BF, 1, 64> maximum, scale;
     Tile<TileType::Vec, uint8_t, 1, 64, BLayout::RowMajor, 1, 64, SLayout::NoneBox, 32> exponents;
     Tile<TileType::Vec, uint8_t, 16, 4, BLayout::RowMajor, 16, 4, SLayout::RowMajor, 32> zz;
@@ -561,10 +582,12 @@ __aicore__ inline void quantize_norm(Args args, Vec<BF, 16, 128>& normalized, in
     TASSIGN(tmp, 33280);
     TASSIGN(zz, 33792);
     TASSIGN(flat, 33792);
+    TEXPANDS(padding, int8_t{0});
+    TEXPANDS(exponents, uint8_t{0});
     TQUANT<1, MxQuantAlg::OcpMxFp8E4M3>(packed, normalized, &exponents, &maximum, &scale);
     TMOV(zz, exponents, tmp);
     computed();
-    store_vec<int8_t, 16, 128, Pitch>(data<int8_t>(args, x) + col, packed);
+    store_vec<int8_t, 16, 128, Pitch>(data<int8_t>(args, x) + col, payload);
     store_vec<uint8_t, 1, 64>(data<uint8_t>(args, sx) + col / 2, flat);
 }
 
@@ -589,7 +612,7 @@ __aicore__ inline void normalize(Args args, int strip, int active, __gm__ BF* bf
     computed();
     if (bf16)
         store_vec<BF, 16, 128, 5120>(bf16 + col, normalized);
-    quantize_norm<5120>(args, normalized, col, X, SX);
+    quantize_norm<5120, 25088>(args, col, X, SX);
 }
 
 __aicore__ inline void compute_inv_rms(Args args, int active) {

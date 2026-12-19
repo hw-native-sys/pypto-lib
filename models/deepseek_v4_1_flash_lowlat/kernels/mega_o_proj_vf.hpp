@@ -108,7 +108,8 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
                                                typename M::TileDType __out__ inverse,
                                                typename Q::TileDType __out__ packed,
                                                typename E::TileDType __out__ exponent) {
-    static_assert(I::Rows == 16 && I::Cols == 64);
+    constexpr uint16_t rows = I::Rows;
+    static_assert((rows == 8 || rows == 16) && I::Cols == 64);
     auto x = (__ubuf__ float*)__cce_get_tile_ptr(input);
     auto y = (__ubuf__ float*)__cce_get_tile_ptr(scratch);
     auto m = (__ubuf__ float*)__cce_get_tile_ptr(maximum);
@@ -118,7 +119,7 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
     __VEC_SCOPE__ {
         MaskReg all = pset_b32(PAT_ALL), low = pset_b32(PAT_VL32), high;
         pxor(high, all, low, all);
-        for (uint16_t i = 0; i < 16; ++i) {
+        for (uint16_t i = 0; i < rows; ++i) {
             vector_f32 value, magnitude, lo, hi;
             vector_bf16 rounded;
             vlds(value, x, i * 64, NORM);
@@ -132,7 +133,8 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
             vsts(hi, m + 1, 2 * i, ONEPT_B32, all);
         }
         mem_bar(VST_VLD);
-        TQuant_MXFP8_F32_Quantize<QuantScaleAlg::OCP, 16, 64>(y, e, q, m, r, 16, 1, 32, 64, 1024, low, high);
+        TQuant_MXFP8_F32_Quantize<QuantScaleAlg::OCP, rows, 64>(
+            y, e, q, m, r, rows, 1, rows * 2, 64, rows * 64, low, high);
         mem_bar(VST_VLD);
 
         // Broadcast each exponent mask over eight words. Code zero keeps only the four sign bits.
@@ -147,7 +149,7 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
         vsel(masks, keep, sign, nonzero);
         vci((vector_s32&)group, 0, INC_ORDER);
         vshrs(group, group, 3, all, MODE_ZEROING);
-        for (uint16_t block = 0; block < 4; ++block) {
+        for (uint16_t block = 0; block < rows / 4; ++block) {
             vector_u32 index, mask, words;
             vadds(index, group, static_cast<uint32_t>(block * 8), all, MODE_ZEROING);
             vselr(mask, masks, index);

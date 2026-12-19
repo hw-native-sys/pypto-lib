@@ -322,9 +322,6 @@ __aicore__ inline void vector_prolog(Args args, int worker, int active, int slot
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
-#if defined(__DAV_VEC__)
-    dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
-#endif
     int worker = get_block_idx(args);
     int workers = get_block_num(args);
     int active = static_cast<int>(args[TOKENS]);

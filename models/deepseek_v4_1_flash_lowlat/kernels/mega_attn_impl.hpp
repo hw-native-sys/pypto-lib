@@ -29,7 +29,9 @@ template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
 
 template <class T, int R, int C, int Pitch = C>
 using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitch, R * Pitch, Pitch, 1>>;
-using OAPipe = TPipe<0, Direction::DIR_C2V, 4096, 2, 2, true>;
+template <int R>
+using ProjectionPipe = TPipe<0, Direction::DIR_C2V, R * 64 * sizeof(float), 2, 2, true>;
+using OAPipe = ProjectionPipe<16>;
 constexpr auto ONE = TileSplitAxis::TILE_NO_SPLIT;
 
 __aicore__ inline void sync_mix() {
@@ -572,6 +574,44 @@ __aicore__ inline void update_pv(__gm__ float* base, int lane) {
     }
 }
 
+// decode_metadata builds a contiguous logical window on 128-row pages.
+// A 32-row slice touches at most two pages, even across a circular wrap.
+__aicore__ inline void window_run(__gm__ uint8_t* cache, int slot, int base, int rows) {
+    Tile<TileType::Vec, uint8_t, VEC_KEYS, 544, BLayout::RowMajor, -1, 544> raw(rows);
+    TASSIGN(raw, base);
+    using ShapeT = Shape<1, 1, 1, -1, 544>;
+    using Pitch = pto::Stride<17408, 17408, 17408, 544, 1>;
+    GlobalTensor<uint8_t, ShapeT, Pitch> src(cache + (int64_t)slot * 544, ShapeT(1, 1, 1, rows, 544), Pitch());
+    TLOAD(raw, src);
+}
+
+__aicore__ inline void window_half(__gm__ uint8_t* cache, __gm__ int32_t* ids, int half) {
+    dcci(ids, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ids + VEC_KEYS - 1, cache_line_t::SINGLE_CACHE_LINE);
+    dsb(DSB_DDR);
+    int first = ids[0], last = ids[VEC_KEYS - 1];
+    if (first < 0 || last < 0) {
+        gather_half(cache, ids, false, half);
+        return;
+    }
+    GatherIds keys;
+    TASSIGN(keys, GATHER_ID_UB + half * GATHER_ID_STRIDE);
+    GM<int32_t, 1, VEC_KEYS> gm(ids);
+    TLOAD(keys, gm);
+    int base = RAW_UB + half * RAW_STRIDE;
+    if (last == first + VEC_KEYS - 1) {
+        window_run(cache, first, base, VEC_KEYS);
+    } else {
+        int left = 128 - (first & 127);
+        if (left < VEC_KEYS && (last & 127) == VEC_KEYS - left - 1) {
+            window_run(cache, first, base, left);
+            window_run(cache, last - (VEC_KEYS - left - 1), base + left * 544, VEC_KEYS - left);
+        } else {
+            gather_rows<false>(cache, ids, base);
+        }
+    }
+}
+
 // The caller has retired Q-A, KV and HC. Q-B uses only the low L1 and UB banks.
 // Drain both staging slots before the next phase reuses their event IDs.
 __aicore__ inline void prepare_kv(Args args, int worker, int lane) {
@@ -582,7 +622,7 @@ __aicore__ inline void prepare_kv(Args args, int worker, int lane) {
     set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ1));
     for (int half = 0; half < 2; ++half) {
         if (!compressed)
-            gather_half(data<uint8_t>(args, WINDOW), indices + half * KEY_HALF, false, half);
+            window_half(data<uint8_t>(args, WINDOW), indices + half * KEY_HALF, half);
         set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW0 + half));
     }
     dequant_half(compressed, lane, 0);
@@ -759,7 +799,7 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
     sync_mix();
 
     // Phase 2. Reuse gather flags only after both AIVs have retired FINISH_READY.
-    OAPipe pipe(nullptr, 0, 0);
+    ProjectionPipe<LiveRows> pipe(nullptr, 0, 0);
     set_intra_block(PIPE_MTE1, 14);
     set_intra_block(PIPE_MTE1, 30);
     for (int tile = worker; tile < 16; tile += workers) {
@@ -772,7 +812,10 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
         load_activation<4096, ACT_BASE, SACT_BASE, LiveRows>(x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES));
         Acc<64> acc;
         project<4096, 512, 64>(x, sx, wa, sa, acc);
-        TPUSH<OAPipe, Acc<64>, ONE>(pipe, acc);
+        using LiveAcc = Tile<TileType::Acc, float, 16, 64, BLayout::ColMajor, LiveRows, 64, SLayout::RowMajor, 1024>;
+        LiveAcc live;
+        TASSIGN(live, 0);
+        TPUSH<ProjectionPipe<LiveRows>, LiveAcc, ONE>(pipe, live);
     }
     sync_mix();
 
@@ -857,21 +900,23 @@ __aicore__ inline void merge(Args args, Strip& merged, int w, int rows) {
         w / 8, rows);
 }
 
-template <int Pitch>
-__aicore__ inline void quantize(Strip& input, __gm__ int8_t* payload, __gm__ uint8_t* scales, int strip) {
-    Strip scratch;
+template <int Pitch, int LiveRows = 16, class Input>
+__aicore__ inline void quantize(Input& input, __gm__ int8_t* payload, __gm__ uint8_t* scales, int strip) {
+    Input scratch;
     Vec<float, 1, 64> maximum, inverse;
-    Vec<int8_t, 16, 64> packed;
+    Vec<int8_t, LiveRows, 64> packed;
     Tile<TileType::Vec, uint8_t, 1, 64, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 32> exponents;
     TASSIGN(scratch, ROUND_BASE);
     TASSIGN(maximum, ABS_BASE);
     TASSIGN(inverse, INV_BASE);
     TASSIGN(packed, PACK_BASE);
     TASSIGN(exponents, EXP_BASE);
+    if constexpr (LiveRows < 16)
+        TEXPANDS(exponents, uint8_t{0});
     quantizeStrip(input, scratch, maximum, inverse, packed, exponents);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    ND<int8_t, 16, 64, Pitch> out(payload + strip * 64);
+    ND<int8_t, LiveRows, 64, Pitch> out(payload + strip * 64);
     ND<uint8_t, 1, 32> scale(scales + strip * 32);
     TSTORE(out, packed);
     TSTORE(scale, exponents);
@@ -881,7 +926,7 @@ struct NoIdleGather {
     __aicore__ static inline void run(Args, int, int) {}
 };
 
-template <class OnIdleGather = NoIdleGather, bool KvReady = false>
+template <class OnIdleGather = NoIdleGather, bool KvReady = false, int LiveRows = 16>
 __aicore__ inline void vector_project(Args args, int worker, int workers) {
     int lane = get_sub_block_id(args);
     int rows = args[TOKENS];
@@ -902,21 +947,23 @@ __aicore__ inline void vector_project(Args args, int worker, int workers) {
             merge<true>(args, merged, w, rows);
         else
             merge<false>(args, merged, w, rows);
-        quantize<4096>(merged, data<int8_t>(args, PAYLOAD), data<uint8_t>(args, SCALES), w);
+        Vec<float, LiveRows, 64> live;
+        TASSIGN(live, MERGED_BASE);
+        quantize<4096, LiveRows>(live, data<int8_t>(args, PAYLOAD), data<uint8_t>(args, SCALES), w);
     }
     sync_mix();
 
     // Phase 2. Lane 0 consumes the unsplit O-A accumulator.
-    OAPipe pipe(nullptr, 0, 0);
+    ProjectionPipe<LiveRows> pipe(nullptr, 0, 0);
     wait_intra_block(PIPE_MTE3, 14);
     if (lane == 0) {
         for (int tile = worker; tile < 16; tile += workers) {
             if (tile >= workers)
                 pipe_barrier(PIPE_ALL);
-            Strip acc;
-            TPOP<OAPipe, Strip, ONE>(pipe, acc);
-            quantize<1024>(acc, data<int8_t>(args, QUANT), data<uint8_t>(args, SCALES_B), tile);
-            TFREE<OAPipe, ONE>(pipe);
+            Vec<float, LiveRows, 64> acc;
+            TPOP<ProjectionPipe<LiveRows>, decltype(acc), ONE>(pipe, acc);
+            quantize<1024, LiveRows>(acc, data<int8_t>(args, QUANT), data<uint8_t>(args, SCALES_B), tile);
+            TFREE<ProjectionPipe<LiveRows>, ONE>(pipe);
         }
     }
     sync_mix();

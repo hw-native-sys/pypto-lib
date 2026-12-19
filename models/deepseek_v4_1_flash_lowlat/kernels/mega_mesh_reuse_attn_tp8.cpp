@@ -174,7 +174,7 @@ __aicore__ inline void query_norm_quant(Args args, int worker, int active) {
     loaded();
     queryNormVF<decltype(source), decltype(sums), decltype(gamma)>(
         normalized.data(), source.data(), sums.data(), gamma.data(), active);
-    quantize_norm<1280>(args, normalized, col, QB_X, QB_SX);
+    quantize_norm<1280, 6144>(args, col, QB_X, QB_SX);
 }
 
 __aicore__ inline void publish_window_row(Args args, int row, int active) {
@@ -280,9 +280,6 @@ struct GatherSinkhorn {
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
-#if defined(__DAV_VEC__)
-    dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
-#endif
     const int worker = get_block_idx(args);
     const int active = static_cast<int>(args[TOKENS]);
 #if defined(__DAV_CUBE__)
@@ -297,7 +294,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_mask_norm();
     set_vector_mask(-1, -1);
     // INV_RMS and MIXES are published before Gather, which writes only PARTS.
-    vector_project<GatherSinkhorn, true>(args, worker, 32);
+    vector_project<GatherSinkhorn, true, 8>(args, worker, 32);
     if (active * PART_COUNT > SINKHORN_START && get_sub_block_id(args) == 1 && worker < 3)
         sinkhorn_job(args, worker);
 #endif

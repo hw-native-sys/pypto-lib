@@ -213,7 +213,7 @@ __aicore__ inline void query_norm_quant(Args args, int worker, int active) {
     loaded();
     queryNormVF<decltype(source), decltype(sums), decltype(gamma)>(
         normalized.data(), source.data(), sums.data(), gamma.data(), active);
-    quantize_norm<1280>(args, normalized, col, QB_X, QB_SX);
+    quantize_norm<1280, 6144>(args, col, QB_X, QB_SX);
 }
 
 __aicore__ inline void publish_window_row(Args args, int row, int active) {
@@ -465,7 +465,7 @@ __aicore__ inline void embedding_normalize(Args args, int v, int active, __gm__ 
             load_rows<BF, 128, 5120>(source, data<BF>(args, COLLAPSED) + col, active);
         loaded();
         TFILLPAD<TFillPadMode::InPlace>(padded, source);
-        quantize_norm<5120>(args, normalized, col, X, SX);
+        quantize_norm<5120, 0>(args, col, X, SX);
     } else if (v == 40) {
         embedding_inv_rms(args, active);
     }
@@ -987,9 +987,6 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
-#if defined(__DAV_VEC__)
-    dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
-#endif
     const int worker = get_block_idx(args);
     const int tokens = static_cast<int>(args[TOKENS]);
     const int active = tokens < 0 ? 0 : (tokens > DRAFT_T ? DRAFT_T : tokens);

@@ -216,10 +216,12 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active) {
         preload<5120, 64, 1280>(args, WQA, SQA, worker);
     else if (worker < 28)
         preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
+    else if (active > 0)
+        preload_hc<0, 4>(args, worker - 28);
     sync_mix(); // The MoE residual is ready.
 
     if (worker >= 28 && active > 0)
-        hc_slice(args, worker - 28, active, hc_acc, 0, 4, false);
+        hc_slice<HC_WEIGHT_BASE>(args, worker - 28, active, hc_acc, 0, 4, false);
     sync_mix(); // Both BF16 and MXFP8 normalized inputs are ready.
 
     if (worker < 20) {
@@ -548,9 +550,6 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
-#if defined(__DAV_VEC__)
-    dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
-#endif
     const int worker = get_block_idx(args);
     const int tokens = static_cast<int>(args[TOKENS]);
     const int active = tokens < 0 ? 0 : (tokens > MAX_T ? MAX_T : tokens);

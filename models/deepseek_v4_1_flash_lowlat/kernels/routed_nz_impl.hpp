@@ -731,8 +731,6 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
                 if (g == 1 && lane == 0 && job >= workers)
                     finish_gate(args, job - workers, used, y, active);
             }
-            if (lane == 0 && job + workers >= total_jobs)
-                finish_gate(args, job, used, y, active);
             base0 = next_base0;
             base1 = next_base1;
             twin = next_twin;
@@ -745,7 +743,7 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
     }
     const int rem = total_jobs % workers;
     if constexpr (PRELOADED) {
-        if (lane == 0) {
+        if (lane == 1) {
             // Start at the first worker without an extra W13 panel and wrap around the grid.
             int first = worker - rem;
             if (first < 0)
@@ -763,17 +761,21 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
             }
         }
     }
-    // Let lane zero on the last wave publish its gates before queuing W2 transfers.
-    const bool defer_w2_prime = (lane == 0) && (total_jobs > 0) && (rem == 0 || worker < rem);
-    if (worker < 32 && used > 0 && !defer_w2_prime) {
-        // Finish vector reads before W2 prefetch reuses the low UB addresses.
+    // W13 weight staging has drained. The six W2 raw slots fit below
+    // the gate scratch, so MTE2 can run during the last YPipe wait.
+    static_assert(W2_DEPTH * W2_RAW_BYTES <= Y_PIPE_BASE);
+    if (worker < 32 && used > 0) {
         set_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
         prime_w2(args, worker, lane, used);
     }
+    if (lane == 0 && worker < total_jobs) {
+        int last = worker + ((total_jobs - 1 - worker) / workers) * workers;
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+        finish_gate(args, last, used, y, active);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+    }
     publish();
-    if (worker < 32 && used > 0 && defer_w2_prime)
-        prime_w2(args, worker, lane, used);
     if (lane == 1 && worker < 32 && used > 0)
         zero_w2_tails(used);
     // Load coefficients once per lane with live output rows and a W2 panel.
