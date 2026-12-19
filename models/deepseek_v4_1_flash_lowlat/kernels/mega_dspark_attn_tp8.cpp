@@ -121,7 +121,7 @@ __aicore__ inline void project_panel(Args args, Field input, Field scales) {
     TASSIGN(sw, WeightBase + FullK * N);
     Mat<16, FullK> x;
     ScaleA<FullK> sx;
-    load_activation<FullK, Base, Base + 16 * FullK>(x, sx, data<F8>(args, input), data<E8>(args, scales));
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
     Acc<N> acc;
     project<FullK, K, N>(x, sx, w, sw, acc);
     // Each projection drains its local pipe before the next phase reuses its flags.
@@ -966,7 +966,7 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
     if (worker < 16) {
         Mat<16, 4096> x;
         ScaleA<4096> sx;
-        load_activation<4096>(x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES));
+        load_activation<4096, ACT_BASE, SACT_BASE, 8>(x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES));
         Acc<64> acc;
         project<4096, 512, 64>(x, sx, wa, sa, acc);
         TPUSH<OAPipe, Acc<64>, ONE>(pipe, acc);
@@ -975,7 +975,7 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
 
     Mat<16, 1024> x;
     ScaleA<1024> sx;
-    load_activation<1024>(x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B));
+    load_activation<1024, ACT_BASE, SACT_BASE, 8>(x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B));
     Acc<160> acc;
     project<1024, 128, 160>(x, sx, wb, sb, acc);
     ND<BF, 16, 160, 5120> out(data<BF>(args, OUT) + worker * 160);

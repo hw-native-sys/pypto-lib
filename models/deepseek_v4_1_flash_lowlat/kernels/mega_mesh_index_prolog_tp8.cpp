@@ -81,7 +81,7 @@ __aicore__ inline void project_panel(Args args, Field input, Field scales) {
     TASSIGN(sw, FullK * N);
     Mat<16, FullK> x;
     ScaleA<FullK> sx;
-    load_activation<FullK, Base, Base + 16 * FullK>(x, sx, data<F8>(args, input), data<E8>(args, scales));
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
     Acc<N> acc;
     project<FullK, K, N>(x, sx, w, sw, acc);
     // Scope the pipe to this phase. Lane 0 consumes flag 0 before the next mixed barrier.
@@ -134,7 +134,7 @@ __aicore__ inline void panels_preloaded(Args args, Field input, Field scales) {
     Mat<16, FullK> x;
     ScaleA<FullK> sx;
     // sync_mix drained both panel loads. The activation signals the first project.
-    load_activation<FullK, Base, Base + 16 * FullK>(x, sx, data<F8>(args, input), data<E8>(args, scales));
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
     project_panels<FullK, K, N>(x, sx);
 }
 
@@ -147,7 +147,7 @@ __aicore__ inline void panels(Args args, int block, Field input, Field scales, A
     Mat<16, FullK> x;
     ScaleA<FullK> sx;
     preload<FullK, N, Width>(args, weight, scale, block * 2);
-    load_activation<FullK, Base, Base + 16 * FullK>(x, sx, data<F8>(args, input), data<E8>(args, scales));
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
     preload<FullK, N, Width, PanelBytes<FullK, N>>(args, weight, scale, block * 2 + 1);
     project_panels<FullK, K, N>(x, sx);
 }

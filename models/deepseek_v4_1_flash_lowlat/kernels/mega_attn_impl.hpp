@@ -667,13 +667,17 @@ __aicore__ inline void load_panel(Mat<K, N>& w, ScaleB<K, N>& sw, __gm__ F8* wei
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sw, gs);
 }
 
-template <int K, int Base = ACT_BASE, int ScaleBase = SACT_BASE>
+template <int K, int Base = ACT_BASE, int ScaleBase = SACT_BASE, int LiveRows = 16>
 __aicore__ inline void load_activation(Mat<16, K>& a, ScaleA<K>& sa, __gm__ F8* x, __gm__ E8* scales) {
     TASSIGN(a, Base);
     TASSIGN(sa, ScaleBase);
-    ND<F8, 16, K> gx(x);
+    // The fused paths use at most six rows. Retain the 16-row NZ pitch
+    // expected by TEXTRACT and the original group-32 scale layout.
+    Tile<TileType::Mat, F8, 16, K, BLayout::ColMajor, LiveRows, K, SLayout::RowMajor, 512> live;
+    TASSIGN(live, Base);
+    ND<F8, LiveRows, K> gx(x);
     Scale<16, K / 32, Layout::MX_A_ZZ> gs(scales);
-    TLOAD(a, gx);
+    TLOAD(live, gx);
     TLOAD(sa, gs);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
 }
@@ -723,6 +727,7 @@ __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, 
 }
 
 #ifndef MEGA_PROLOG_ONLY
+template <int LiveRows = 16>
 __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode) {
     Mat<4096, 64> wa;
     ScaleB<4096, 64> sa;
@@ -764,7 +769,7 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
         }
         Mat<16, 4096> x;
         ScaleA<4096> sx;
-        load_activation<4096>(x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES));
+        load_activation<4096, ACT_BASE, SACT_BASE, LiveRows>(x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES));
         Acc<64> acc;
         project<4096, 512, 64>(x, sx, wa, sa, acc);
         TPUSH<OAPipe, Acc<64>, ONE>(pipe, acc);
@@ -781,7 +786,7 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
         }
         Mat<16, 1024> x;
         ScaleA<1024> sx;
-        load_activation<1024>(x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B));
+        load_activation<1024, ACT_BASE, SACT_BASE, LiveRows>(x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B));
         Acc<160> acc;
         project<1024, 128, 160>(x, sx, wb, sb, acc);
         ND<bfloat16_t, 16, 160, 5120> out(data<bfloat16_t>(args, PARTIAL) + block * 160);

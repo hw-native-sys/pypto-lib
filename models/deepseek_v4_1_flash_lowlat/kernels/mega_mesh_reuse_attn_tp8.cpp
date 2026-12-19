@@ -90,7 +90,7 @@ __aicore__ inline void project_panel(Args args, Field input, Field scales) {
     TASSIGN(sw, WeightBase + FullK * N);
     Mat<16, FullK> x;
     ScaleA<FullK> sx;
-    load_activation<FullK, Base, Base + 16 * FullK>(x, sx, data<F8>(args, input), data<E8>(args, scales));
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
     Acc<N> acc;
     project<FullK, K, N>(x, sx, w, sw, acc);
     // Drain the local pipe's free credit before gather reuses the intra-block flags.
@@ -287,7 +287,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     const int active = static_cast<int>(args[TOKENS]);
 #if defined(__DAV_CUBE__)
     reuse_cube(args, worker, active);
-    cube(args, worker, 32, 2);
+    cube<8>(args, worker, 32, 2);
 #elif defined(__DAV_VEC__)
     set_mask_norm();
     set_vector_mask(-1, -1);

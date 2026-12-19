@@ -27,21 +27,18 @@ __aicore__ inline void publish_handled(Args args, int value) {
 
 using Signal = GlobalTensor<int32_t, Shape<1, 1, 1, 1, 1>, pto::Stride<32, 32, 32, 32, 1>>;
 
-__aicore__ inline void notify(Args args, int rank, int peer) {
+// Each round owns a different counter. Messages for a later round cannot
+// satisfy the current wait, even if the sending ranks advance unevenly.
+__aicore__ inline void notify(Args args, int round, int peer) {
     auto signals = tensor_data<int32_t>(args, SIGNAL);
-    Signal remote(peer_address(signals, args[SIG_CTX], peer) + rank);
+    Signal remote(peer_address(signals, args[SIG_CTX], peer) + round);
     dsb(DSB_DDR);
     pto::comm::TNOTIFY(remote, 1, pto::comm::NotifyOp::AtomicAdd);
 }
 
-__aicore__ inline void wait_peers(Args args, int rank, int expected) {
-    auto signals = tensor_data<int32_t>(args, SIGNAL);
-    for (int peer = 0; peer < TP; ++peer) {
-        if (peer != rank) {
-            Signal ready(signals + peer);
-            pto::comm::TWAIT(ready, expected, pto::comm::WaitCmp::GE);
-        }
-    }
+__aicore__ inline void wait_peers(Args args, int round, int rows = 1) {
+    Signal ready(tensor_data<int32_t>(args, SIGNAL) + round);
+    pto::comm::TWAIT(ready, rows * (TP - 1), pto::comm::WaitCmp::GE);
     dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
 }
 
@@ -109,7 +106,7 @@ __aicore__ inline void exchange(Args args, int worker, int live) {
             ND<BF, 1, SHARD_SIZE> dst(peer_address(window, args[WIN_CTX], peer) + offset);
             pto::comm::TPUT(dst, src, stage);
             stores_ready();
-            notify(args, rank, peer);
+            notify(args, 0, peer);
         } else {
             ND<BF, 1, SHARD_SIZE> dst(window + offset);
             TLOAD(stage, src);
@@ -119,7 +116,7 @@ __aicore__ inline void exchange(Args args, int worker, int live) {
         }
     }
     fence();
-    wait_peers(args, rank, live);
+    wait_peers(args, 0, live);
     sync_vec();
 }
 
@@ -214,10 +211,10 @@ __aicore__ inline void exchange_pairs(Args args, __gm__ Scratch* scratch, __gm__
         int peer = worker >= rank ? worker + 1 : worker;
         put<16>(reinterpret_cast<__gm__ float*>(ranks[rank].rows), args[WIN_CTX], peer);
         stores_ready();
-        notify(args, rank, peer);
+        notify(args, Max ? 0 : 1, peer);
     }
     if (worker < live)
-        wait_peers(args, rank, Max ? 1 : 2);
+        wait_peers(args, Max ? 0 : 1);
 }
 
 template <class T>
@@ -401,12 +398,12 @@ __aicore__ inline void sample(Args args, __gm__ Scratch* scratch, __gm__ Mailbox
                 put<MASS_PAYLOAD>(box->masses[r][rank], args[WIN_CTX], peer);
         }
         stores_ready();
-        notify(args, rank, peer);
+        notify(args, 2, peer);
     }
     int start = 0;
     float threshold = 0.0f;
     if (active) {
-        wait_peers(args, rank, 3);
+        wait_peers(args, 2);
         Row<512> masses;
         reconstruct(box->masses[worker][0], masses);
         auto result = &scratch->rows[worker];
@@ -416,9 +413,9 @@ __aicore__ inline void sample(Args args, __gm__ Scratch* scratch, __gm__ Mailbox
     }
     sync_vec();
     if (worker < TP - 1)
-        notify(args, rank, worker >= rank ? worker + 1 : worker);
+        notify(args, 3, worker >= rank ? worker + 1 : worker);
     if (active) {
-        wait_peers(args, rank, 4);
+        wait_peers(args, 3);
         int token;
         if (start / SHARD_SIZE == (start + SAMPLE_TILE - 1) / SHARD_SIZE) {
             token = static_cast<int>(ld_dev(box->tokens[worker], 0));

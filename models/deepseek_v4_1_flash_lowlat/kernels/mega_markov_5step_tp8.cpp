@@ -215,21 +215,18 @@ __aicore__ inline void publish_handled(Args args, int value) {
 
 using Signal = GlobalTensor<int32_t, Shape<1, 1, 1, 1, 1>, pto::Stride<32, 32, 32, 32, 1>>;
 
-__aicore__ inline void notify(Args args, int rank, int peer) {
+// Each round owns a different counter. Messages for a later round cannot
+// satisfy the current wait, even if the sending ranks advance unevenly.
+__aicore__ inline void notify(Args args, int round, int peer) {
     auto signals = tensor_data<int32_t>(args, SIGNAL);
-    Signal remote(peer_address(signals, args[SIG_CTX], peer) + rank);
+    Signal remote(peer_address(signals, args[SIG_CTX], peer) + round);
     dsb(DSB_DDR);
     pto::comm::TNOTIFY(remote, 1, pto::comm::NotifyOp::AtomicAdd);
 }
 
-__aicore__ inline void wait_peers(Args args, int rank, int expected) {
-    auto signals = tensor_data<int32_t>(args, SIGNAL);
-    for (int peer = 0; peer < TP; ++peer) {
-        if (peer != rank) {
-            Signal ready(signals + peer);
-            pto::comm::TWAIT(ready, expected, pto::comm::WaitCmp::GE);
-        }
-    }
+__aicore__ inline void wait_peers(Args args, int round, int rows = 1) {
+    Signal ready(tensor_data<int32_t>(args, SIGNAL) + round);
+    pto::comm::TWAIT(ready, rows * (TP - 1), pto::comm::WaitCmp::GE);
     dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
 }
 
@@ -308,7 +305,7 @@ __aicore__ inline void exchange_max(Args args, __gm__ Scratch* scratch, int id, 
     if (id == 0) {
         dsb(DSB_DDR);
     } else {
-        notify(args, rank, peer);
+        notify(args, 2 * step, peer);
     }
 }
 
@@ -547,7 +544,6 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
     auto scratch = workspace(args);
     int id = 2 * worker + lane;
     bool stochastic = temp >= EPS;
-    int expected_sig = 0;
     for (int step = 0; step < STEPS; ++step) {
         if (lane == 0) {
             if (worker == 31)
@@ -559,9 +555,8 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
         }
         sync_vec();
         exchange_max(args, scratch, id, rank, step);
-        ++expected_sig;
         if (id == 0) {
-            wait_peers(args, rank, expected_sig);
+            wait_peers(args, 2 * step);
             reduce_max(args, step, &scratch->selected[step]);
         }
 
@@ -588,11 +583,10 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                 int peer = id >= rank ? id + 1 : id;
                 put<MASS_PAYLOAD>(payload, args[WIN_CTX], peer);
                 stores_ready();
-                notify(args, rank, peer);
+                notify(args, 2 * step + 1, peer);
             }
-            ++expected_sig;
             if (id == 0) {
-                wait_peers(args, rank, expected_sig);
+                wait_peers(args, 2 * step + 1);
                 scratch->selected[step].token = sample_step(args, step);
                 flush_line(&scratch->selected[step]);
             }
@@ -605,9 +599,9 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
     if (stochastic) {
         // The last mixed barrier covers all ten half-shard transfers per peer.
         if (id < TP - 1)
-            notify(args, rank, id >= rank ? id + 1 : id);
+            notify(args, 2 * STEPS, id >= rank ? id + 1 : id);
         if (id == 0)
-            wait_peers(args, rank, expected_sig + 1);
+            wait_peers(args, 2 * STEPS);
         sync_vec();
     }
     bool commit = can_commit(args);
