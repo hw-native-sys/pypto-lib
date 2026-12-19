@@ -1,0 +1,377 @@
+diff --git a/csrc/engine/scheduler.hpp b/csrc/engine/scheduler.hpp
+index e593be1..3b75dfc 100644
+--- a/csrc/engine/scheduler.hpp
++++ b/csrc/engine/scheduler.hpp
+@@ -216,7 +216,7 @@ struct Scheduler {
+             torch::TensorOptions().dtype(c10::CppTypeToScalarType<T>::value).device(use_cpu_dp_group ? torch::kCPU : get_default_device());
+         auto input = torch::tensor(value, options);
+         auto output = torch::empty({dp_size * static_cast<int64_t>(value.size())}, options);
+-        dp_group->all_gather_single(output, input)->wait();
++        dp_group->_allgather_base(output, input)->wait();
+
+         if (!use_cpu_dp_group) {
+             output = output.cpu();
+diff --git a/csrc/utils/lockable.hpp b/csrc/utils/lockable.hpp
+index 183f957..7984acc 100644
+--- a/csrc/utils/lockable.hpp
++++ b/csrc/utils/lockable.hpp
+@@ -8,6 +8,8 @@
+
+ #include <torch/extension.h>
+
++extern "C" int pthread_mutex_clocklock(pthread_mutex_t*, clockid_t, const struct timespec*) noexcept;
++
+ namespace deepinfer {
+
+ class Lockable {
+diff --git a/deepinfer/environ.py b/deepinfer/environ.py
+index 9595e5a..6874ba1 100644
+--- a/deepinfer/environ.py
++++ b/deepinfer/environ.py
+@@ -35,7 +35,10 @@ def _str(v: str | None, default: str = "") -> str:
+ _descriptors: dict[str, EnvVar[Any]] = {}
+
+
+-class EnvVar[T]:
++from typing import Generic, TypeVar
++T = TypeVar("T")
++
++class EnvVar(Generic[T]):
+     """Non-data descriptor, resolved on first access"""
+
+     __slots__ = ("name", "init", "lock")
+diff --git a/deepinfer/model_executor/layers/attention_backend.py b/deepinfer/model_executor/layers/attention_backend.py
+index d3877e2..8007024 100644
+--- a/deepinfer/model_executor/layers/attention_backend.py
++++ b/deepinfer/model_executor/layers/attention_backend.py
+@@ -1,8 +1,12 @@
++import os
+ import torch
+ from flash_mla import flash_mla_sparse_fwd, flash_mla_with_kvcache, fused_norm_rope_attn_rope_cast
+ from flash_mla.flash_mla_interface import FlashMLASchedMeta
+
+
++_DECODE_PATHS = set()
++
++
+ def _pad_attention_heads(
+     tensor: torch.Tensor, head_dim: int, attn_sink: torch.Tensor | None
+ ) -> tuple[torch.Tensor, torch.Tensor | None, int]:
+@@ -100,6 +104,26 @@ def decode_mla_mqa_sparse(
+         output: [total_q, num_heads_q, head_dim_v] bf16, or (fp8, sf) when fused
+         lse: [total_q, num_heads_q], fp32
+     """
++    if os.getenv("DI_FLASHMLA_PATH_AUDIT") == "1" and torch.distributed.get_rank() == 0:
++        sizes = tuple((tuple(t.shape), t.stride(), str(t.dtype)) if t is not None else None for t in (
++            query, key_cache, indices_in_kvcache, index_length, key_cache_extra, indices_in_kvcache_extra,
++            index_length_extra, attn_sink,
++        ))
++        options = (fused_norm_rope_cast_kwargs or {}).get("enable_q_norm"), batch_invariant
++        key = (sizes, options)
++        if key not in _DECODE_PATHS:
++            _DECODE_PATHS.add(key)
++            print(f"FLASHMLA_PATH {sizes=} {options=}", flush=True)
++    if (
++        fused_norm_rope_cast_kwargs is not None
++        and os.getenv("DI_FLASHMLA_DUMP_INPUTS") == "1"
++        and torch.distributed.get_rank() == 0
++    ):
++        from ._flashmla_audit import remember
++
++        remember(query, key_cache, indices_in_kvcache, key_cache_extra, indices_in_kvcache_extra,
++                 fused_norm_rope_cast_kwargs, softmax_scale, head_dim_v, attn_sink)
++
+     if fused_norm_rope_cast_kwargs is not None:
+         output_fp8, output_sf, lse = fused_norm_rope_attn_rope_cast.decode(
+             q=query,
+diff --git a/deepinfer/model_executor/models/deepseek.py b/deepinfer/model_executor/models/deepseek.py
+index 0691db5..13d1335 100644
+--- a/deepinfer/model_executor/models/deepseek.py
++++ b/deepinfer/model_executor/models/deepseek.py
+@@ -8,7 +8,7 @@ from pathlib import Path
+ import torch
+ from torch import nn
+
+-from deepinfer import AttrDict, envs
++from deepinfer import PLATFORM, AttrDict, envs
+ from deepinfer.engine.engine_type import EngineType
+ from deepinfer.logger import init_logger
+ from deepinfer.model_executor import eplb
+@@ -528,6 +528,9 @@ class DeepseekForCausalLM(nn.Module):
+                     # Keep independent layer metadata but share storage from the
+                     # start, so MTP never allocates another vocabulary matrix.
+                     materialized_p = torch.nn.Parameter(source.data, requires_grad=False)
++                elif skip_load and PLATFORM.is_npu and getattr(p, "is_engram", False):
++                    # The synthetic table is initialized in its final communication buffer.
++                    materialized_p = p
+                 elif not skip_load:
+                     materialized_p = materialize_hf_parameter(p, device=device, packed_fp4=packed_fp4)
+                 else:
+diff --git a/deepinfer/model_executor/models/v4_modules/engram.py b/deepinfer/model_executor/models/v4_modules/engram.py
+index 99b2c33..badd0a2 100644
+--- a/deepinfer/model_executor/models/v4_modules/engram.py
++++ b/deepinfer/model_executor/models/v4_modules/engram.py
+@@ -224,9 +224,12 @@ class EngramRuntime:
+         embeddings = [layer.ngram_embedding for layer in self._layers]
+         if self._buffer is None:
+             self._buffer = self.allocate(embeddings)
+-        weights = [cuda_view_for_write(embedding.weight) for embedding in embeddings]
+-        sfs = [embedding.gather_sf() for embedding in embeddings]
+-        self._buffer.write(weights, sfs=sfs)
++        if PLATFORM.is_npu and all(embedding.weight.is_meta for embedding in embeddings):
++            self._buffer.runtime.initialize_synthetic_storage()
++        else:
++            weights = [cuda_view_for_write(embedding.weight) for embedding in embeddings]
++            sfs = [embedding.gather_sf() for embedding in embeddings]
++            self._buffer.write(weights, sfs=sfs)
+         for embedding in embeddings:
+             embedding.release_storage()
+
+diff --git a/deepinfer/model_executor/models/v4_modules/mlp.py b/deepinfer/model_executor/models/v4_modules/mlp.py
+index 5120e0d..2f142bb 100644
+--- a/deepinfer/model_executor/models/v4_modules/mlp.py
++++ b/deepinfer/model_executor/models/v4_modules/mlp.py
+@@ -9,6 +9,7 @@ HF-shaped ones.
+ from __future__ import annotations
+
+ import math
++import os
+ from typing import Any
+
+ import deep_gemm
+@@ -200,6 +201,10 @@ class DeepseekMoE(nn.Module):
+         self.ep_size = self.ep_group.size()
+         # Non-zero only inside DeepseekForCausalLM.simulated_moe_imbalance (memory profiling).
+         self.simulated_imbalance_ratio = 0.0
++        self.balanced_decode_routes: dict[int, torch.Tensor] = {}
++        self.balanced_decode_recv: torch.Tensor | None = None
++        self.balanced_prefill = os.getenv("DI_BALANCED_PREFILL") == "1"
++        self.balanced_prefill_audit_rows: int | None = None
+
+         # The gate selects logical routed experts. EPLB maps each logical expert
+         # to one or more physical slots, including num_extra_experts replicas.
+@@ -319,6 +324,14 @@ class DeepseekMoE(nn.Module):
+                 mma_type=self.mma_type,
+                 activation=self.activation_type,
+             )
++            if self.balanced_prefill and not hasattr(self.sym_buffer, "balanced_prefill_routes"):
++                self.sym_buffer.balanced_prefill_routes = {}
++            if rows_text := os.getenv("DI_BALANCED_DECODE_ROWS"):
++                route_buffer = self.sym_buffer.topk_idx
++                for rows in map(int, rows_text.split(",")):
++                    self.balanced_decode_routes[rows] = self._balanced_routes(rows, route_buffer.device)
++                if os.getenv("DI_BALANCED_DECODE_AUDIT") == "1":
++                    self.balanced_decode_recv = torch.empty_like(self.sym_buffer.expert_recv_count)
+         else:
+             self.ep_buffer = userbuffer.allocate_ep(
+                 self.ep_group,
+@@ -329,6 +342,13 @@ class DeepseekMoE(nn.Module):
+                 use_fp8_dispatch=self.use_fp8_act,
+             )
+
++    def _balanced_routes(self, rows: int, device: torch.device) -> torch.Tensor:
++        slots = torch.arange(rows * self.num_topk, dtype=torch.int64, device="cpu")
++        offset = slots + self.ep_rank * (slots.numel() + 1)
++        experts = (offset % self.ep_size) * self.num_local_physical_experts
++        experts += (offset // self.ep_size) % self.num_local_physical_experts
++        return experts.reshape(rows, self.num_topk).to(device)
++
+     def _eplb_layer(self) -> eplb.ExpertLoadBalancerLayerState:
+         return eplb.current().layer(self.layer_idx)
+
+@@ -539,6 +559,22 @@ class DeepseekMoE(nn.Module):
+             input_metadata,
+             out=(sym_buffer.topk_idx[:num_tokens], sym_buffer.topk_weights[:num_tokens]),
+         )
++        balanced_routes = None
++        if input_metadata.is_prompt:
++            if self.balanced_prefill:
++                routes = sym_buffer.balanced_prefill_routes
++                if num_tokens not in routes:
++                    routes[num_tokens] = self._balanced_routes(num_tokens, sym_buffer.topk_idx.device)
++                balanced_routes = routes[num_tokens]
++        else:
++            balanced_routes = self.balanced_decode_routes.get(num_tokens)
++        if balanced_routes is not None:
++            indices = sym_buffer.topk_idx[:num_tokens]
++            valid = input_metadata.valid_token_mask
++            if valid is None:
++                indices.copy_(balanced_routes)
++            else:
++                torch.where(valid[:num_tokens, None], balanced_routes, indices, out=indices)
+         if self.use_fp8_act:
+             assert hidden_states[0].data_ptr() == sym_buffer.x.data_ptr()
+             assert hidden_states[1].data_ptr() == sym_buffer.x_sf.data_ptr()
+@@ -559,6 +595,11 @@ class DeepseekMoE(nn.Module):
+             fast_math=True,
+         )
+
++        if balanced_routes is not None and self.balanced_decode_recv is not None:
++            # Save the native [source rank, local expert] counts before the next layer reuses the workspace.
++            self.balanced_decode_recv.copy_(sym_buffer.expert_recv_count)
++            if input_metadata.is_prompt:
++                self.balanced_prefill_audit_rows = num_tokens
+         self._finish_decode_step(input_metadata)
+         return out
+
+diff --git a/deepinfer/model_executor/models/v4_modules/v41f_projections.py b/deepinfer/model_executor/models/v4_modules/v41f_projections.py
+index 68b37f3..9a05b41 100644
+--- a/deepinfer/model_executor/models/v4_modules/v41f_projections.py
++++ b/deepinfer/model_executor/models/v4_modules/v41f_projections.py
+@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING
+
+ import deep_gemm
+ import tile_kernels
++import os
++
+ import torch
+ from torch import nn
+
+@@ -58,6 +60,14 @@ def init_v41f_qkv_lora(
+     num_sms = getattr(attn, "_v41f_num_sms", 0) or _get_v41f_num_sms()
+     attn._v41f_num_sms = num_sms
+     exp = getattr(deep_gemm, "experimental", None)
++    if os.getenv("DI_SYNTHETIC_Q_B_DIV32") == "1":
++        attention_rows = attn.num_heads * attn.qk_head_dim
++        scales = attn.q_b_proj.weight.sf[:attention_rows]
++        assert scales.dtype == torch.int16 and torch.all(scales == 0x7F7F).item(), scales.dtype
++        # Use 2^-5 for attention Q only. The adjacent Index-Q retains its synthetic scales.
++        scales.fill_(0x7A7A)
++    scale = attn.q_a_norm.out_scale
++    allow_folded_scale = os.getenv("DI_V41F_QKV_FOLDED_SCALE") == "1" and scale == 1.0
+     attn.use_v41f_qkv_lora = (
+         not envs.DEEPINFER_BATCH_INVARIANT
+         and num_sms > 0
+@@ -79,11 +89,16 @@ def init_v41f_qkv_lora(
+         and attn.q_b_proj.weight.dtype == torch.float8_e4m3fn
+         and attn.q_a_norm.use_fp8
+         and attn.q_a_norm.weight.dtype == torch.bfloat16
+-        and attn.q_a_norm.out_scale == 2.0
++        and (scale == 2.0 or allow_folded_scale)
+         and kv_norm.weight.dtype == torch.bfloat16
+         and kv_norm.out_scale == 1.0
+         and attn.q_a_norm.variance_epsilon == kv_norm.variance_epsilon
+     )
++    if attn.use_v41f_qkv_lora:
++        weight = attn.q_a_norm.weight
++        # The fused Q-A RMS path multiplies its normalization factor by two.
++        attn._v41f_q_norm_weight = weight * 0.5 if allow_folded_scale else weight
++
+
+
+ def can_use_v41f_wv_o_proj(attn: V4AttentionBase, context_fp8: torch.Tensor, *, is_prompt: bool) -> bool:
+@@ -113,13 +128,34 @@ def can_use_v41f_qkv_lora(
+     *,
+     is_prompt: bool,
+ ) -> bool:
+-    return (
++    selected = (
+         not is_prompt
+         and attn.use_v41f_qkv_lora
+         and swa_cache is not None
+         and (hidden_states[0] if isinstance(hidden_states, tuple) else hidden_states).shape[0] > 0
+         and deep_gemm.get_num_sms() == attn._v41f_num_sms
+     )
++    if (
++        not is_prompt
++        and os.getenv("DI_FLASHMLA_PATH_AUDIT") == "1"
++        and torch.distributed.get_rank() == 0
++        and not getattr(attn, "_qkv_path_logged", False)
++    ):
++        attn._qkv_path_logged = True
++        print(
++            f"QKV_PATH layer={attn.layer_idx} {selected=} init={attn.use_v41f_qkv_lora} "
++            f"exp={hasattr(getattr(deep_gemm, 'experimental', None), 'v41f_qkv_lora')} "
++            f"sm={deep_gemm.get_num_sms()}/{attn._v41f_num_sms} invariant={envs.DEEPINFER_BATCH_INVARIANT} "
++            f"heads={attn.num_heads} qdim={attn.qk_head_dim} qrank={attn.q_lora_rank} "
++            f"fused_attn={attn.use_fused_norm_rope_attn_rope_cast} neox={attn.rotary_emb.is_neox_style} "
++            f"gran={get_fp8_casting_granularity()} swa_gran={attn.swa_cache_num_per_channels} "
++            f"qkv={qkv_proj.input_size},{qkv_proj.output_size},{qkv_proj.weight.dtype},{qkv_proj.use_fp32_output} "
++            f"qb={attn.q_b_proj.output_size},{attn.q_b_proj.weight.dtype},{attn.q_b_proj.use_fp32_output} "
++            f"q_a_norm={attn.q_a_norm.use_fp8},{attn.q_a_norm.weight.dtype},{attn.q_a_norm.out_scale},{attn.q_a_norm.variance_epsilon} "
++            f"kv_norm={getattr(attn,'kv_norm',getattr(attn,'kv_swa_norm',None))}", flush=True,
++        )
++    return selected
++
+
+
+ def v41f_qkv_lora_decode(
+@@ -139,7 +175,7 @@ def v41f_qkv_lora_decode(
+         x_fp8,
+         (qkv_proj.weight, qkv_proj.weight.sf),
+         (attn.q_b_proj.weight, attn.q_b_proj.weight.sf),
+-        attn.q_a_norm.weight,
++        attn._v41f_q_norm_weight,
+         kv_norm.weight,
+         positions,
+         attn.rotary_emb.cos_sin_cache,
+diff --git a/deepinfer/model_executor/utils.py b/deepinfer/model_executor/utils.py
+index e0fc6fe..a5714f6 100644
+--- a/deepinfer/model_executor/utils.py
++++ b/deepinfer/model_executor/utils.py
+@@ -64,7 +64,10 @@ def parse_values(
+ T = TypeVar("T")
+
+
+-def register_dataclass_buffers[T](module: torch.nn.Module, prefix: str, value: T) -> T:
++from typing import Generic, TypeVar
++T = TypeVar("T")
++
++def register_dataclass_buffers(module: torch.nn.Module, prefix: str, value: T) -> T:
+     """Register tensors in a dataclass as nonpersistent runtime buffers.
+
+     Preserve object references; these buffers must not be moved via Module.to() after allocation.
+@@ -77,7 +80,7 @@ def register_dataclass_buffers[T](module: torch.nn.Module, prefix: str, value: T
+     return value
+
+
+-class Movable[T]:
++class Movable(Generic[T]):
+     """A move-only wrapper that simulates C++ std::move semantics.
+
+     Usage:
+diff --git a/deepinfer/worker/base.py b/deepinfer/worker/base.py
+index 927a8dc..bdcecae 100644
+--- a/deepinfer/worker/base.py
++++ b/deepinfer/worker/base.py
+@@ -211,6 +211,20 @@ class WorkerBase:
+         Profiles the peak memory usage of the model and returns the maximum
+         number of GPU and CPU cache blocks that can be allocated.
+         """
++        fixed_kv_gib = os.getenv("DI_SYNTHETIC_TRACE_KV_GIB")
++        if fixed_kv_gib and PLATFORM.is_npu and self.model_config.load_format == "dummy":
++            torch.cuda.empty_cache()
++            self.model_runner.set_block_size(self.cache_config.block_size)
++            budget = int(fixed_kv_gib) << 30
++            free_huge = PLATFORM.get_free_1g_bytes()
++            if budget <= 0 or free_huge < budget:
++                raise RuntimeError(f"Invalid fixed trace KV budget: {budget=}, {free_huge=}")
++            block_bytes = CacheEngine.get_cache_block_size(self.cache_config.block_size, self.model_runner.model.cfg)
++            blocks = budget // block_bytes
++            self.cache_config.num_gpu_blocks = blocks - blocks % 2
++            logger.info("Synthetic trace fixed KV budget: %s GiB, %d blocks", fixed_kv_gib, self.cache_config.num_gpu_blocks)
++            return self.cache_config.num_gpu_blocks
++
+         torch.cuda.empty_cache()
+         torch.cuda.reset_peak_memory_stats()
+         free_memory_pre_profile, total_gpu_memory = torch.cuda.mem_get_info()
+@@ -296,6 +310,10 @@ class WorkerBase:
+     def warm_up_model(self, *, capture_max_graph_only: bool = False) -> None:
+         self.decode_perf_curve = []
+         if self.model_runner.use_cuda_graph:
++            fixed_trace = self.model_config.load_format == "dummy" and os.getenv("DI_SYNTHETIC_TRACE_KV_GIB")
++            if fixed_trace:
++                capture_max_graph_only = True
++                dist.barrier(group=PG.cpu_data_parallel_group())
+             if capture_max_graph_only:
+                 self.model_runner.cuda_graph_runner.batch_sizes = self.model_runner.cuda_graph_runner.batch_sizes[-1:]
+             self.model_runner.capture_model(self.gpu_cache)
+@@ -307,6 +325,8 @@ class WorkerBase:
+                     runner.batch_sizes = runner.batch_sizes[-1:]
+                 self.model_runner.capture_target_sampling_model()
+             if self.model_runner.dflash_use_cuda_graph:
++                if fixed_trace:
++                    dist.barrier(group=PG.cpu_data_parallel_group())
+                 if capture_max_graph_only:
+                     self.model_runner.dflash_cuda_graph_runner.batch_sizes = self.model_runner.dflash_cuda_graph_runner.batch_sizes[-1:]
+                 self.model_runner.capture_dflash_model(self.gpu_cache)

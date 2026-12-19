@@ -1,0 +1,209 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""CPU-only checks for prefill aggregation and comment ownership. All GitHub calls are mocked."""
+
+import csv
+from datetime import datetime
+import importlib.util
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+# Load the sibling module even if another test suite imported its own publish.py first.
+spec = importlib.util.spec_from_file_location("prefill_publish", Path(__file__).with_name("publish.py"))
+publish = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(publish)
+
+
+def export(path, rows):
+    with path.open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+class PrefillPublication(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.work = Path(temp.name)
+        self.state = self.work / "state"
+        self.pins = {k: "a" * 40 for k in ("driver", "pypto_lib", "pypto", "simpler", "deepinfer", "pto_isa")}
+        self.pins.update(
+            date=datetime.now(publish.BEIJING).date().isoformat(), ptoas="0.80", private="SECRET"
+        )
+        (self.work / "versions.json").write_text(json.dumps(self.pins))
+        self.cases, self.samples, self.audit = [], [], []
+        for n in (2048, 4096, 8192, 16384, 32768):
+            draft = n <= 8192
+            count = n // min(n, 4096)
+            self.audit.append(
+                dict(
+                    tokens_per_rank=n,
+                    context=131072,
+                    requests_per_rank=count,
+                    dflash=draft,
+                    yoco_tokens_per_rank=140 * count,
+                    pypto=True,
+                    deepinfer=True,
+                    aligned_ranks=8,
+                    real_weight_layers=40,
+                    history_restores=12,
+                    dflash_stores_per_rank_per_step=3 if draft else 0,
+                    route_audit_records=640,
+                    pypto_task="SECRET",
+                )
+            )
+            pto, di = 80 * n / 2048, 100 * n / 2048
+            self.cases.append(
+                dict(
+                    tokens_per_rank=n,
+                    dflash=draft,
+                    pypto_max_rank_median_ms=pto,
+                    deepinfer_max_rank_median_ms=di,
+                    pypto_delta_pct=-20,
+                    status="matched",
+                )
+            )
+            for engine, ms in (("DeepInfer", di), ("PyPTO", pto)):
+                # A different card is slowest each round. Per-rank medians would give a different result.
+                for step, jitter in enumerate((1, -1, 2, 0, -2), 1):
+                    for rank in range(8):
+                        value = ms + jitter if rank == step else ms / 2
+                        self.samples.append(
+                            dict(
+                                tokens_per_rank=n, engine=engine, round=step, rank=rank, device_span_ms=value
+                            )
+                        )
+        export(self.work / "real-comparison.csv", self.cases)
+        export(self.work / "real-samples.csv", self.samples)
+        (self.work / "alignment-summary.json").write_text(json.dumps(self.audit))
+        self.pr = dict(state="open", locked=False, head={"repo": {"full_name": publish.FORK}})
+        self.owner = {"login": "lwDavid"}
+        self.comment = dict(
+            id=123,
+            user=self.owner,
+            issue_url=f"https://api.github.com/{publish.ISSUE}",
+            body=publish.MARKER + "\nold",
+        )
+
+    def test_device_span_and_preview(self):
+        with patch.object(publish, "api") as api:
+            body = publish.render(self.work)
+            api.assert_not_called()
+        self.assertTrue(body.startswith(publish.MARKER + "\n"))
+        self.assertIn("2K | 1 × 2048 | 开 | 80.00 | 100.00 | -20.00% | 25,600 | 20,480", body)
+        self.assertIn("32K | 8 × 4096 | 关 | 1280.00 | 1600.00", body)
+        self.assertNotIn("SECRET", body)
+
+    def test_incomplete_or_corrupt_samples(self):
+        first = self.samples[0]
+        for changed in (
+            self.samples[1:],
+            self.samples + [first],
+            self.samples + [dict(first, rank=8)],
+            [dict(first, device_span_ms="nan"), *self.samples[1:]],
+            [dict(first, rank=8), *self.samples[1:]],
+        ):
+            export(self.work / "real-samples.csv", changed)
+            with self.assertRaises(ValueError):
+                publish.verify(self.work)
+
+    def test_mixed_cases_or_failed_alignment(self):
+        for change in (
+            {"status": "incomplete"},
+            {"dflash": False},
+            {"pypto_delta_pct": 20},
+            {"pypto_max_rank_median_ms": 40},
+        ):
+            export(self.work / "real-comparison.csv", [dict(self.cases[0], **change), *self.cases[1:]])
+            with self.assertRaises(ValueError):
+                publish.verify(self.work)
+        export(self.work / "real-comparison.csv", self.cases)
+        for change in (
+            {"pypto": False},
+            {"deepinfer": False},
+            {"history_restores": 11},
+            {"aligned_ranks": 7},
+        ):
+            audit = [dict(self.audit[0], **change), *self.audit[1:]]
+            (self.work / "alignment-summary.json").write_text(json.dumps(audit))
+            with self.assertRaises(ValueError):
+                publish.verify(self.work)
+
+    def test_stale_day_or_invalid_revision_never_contacts_github(self):
+        with patch.object(publish, "api") as api:
+            for change in ({"ptoas": "0.80\nSECRET"}, {"pypto": "short"}, {"date": "2001-01-01"}):
+                (self.work / "versions.json").write_text(json.dumps(dict(self.pins, **change)))
+                with self.assertRaises(ValueError):
+                    publish.publish(self.work, self.state, create=True)
+            (self.work / "versions.json").write_text(json.dumps(self.pins))
+            os.utime(self.work / "real-samples.csv", (1, 1))
+            with self.assertRaises(ValueError):
+                publish.publish(self.work, self.state, create=True)
+            api.assert_not_called()
+
+    def test_create_once_and_refresh_only_this_comment(self):
+        body = publish.render(self.work)
+        saved = dict(self.comment, body=body)
+        other = dict(self.comment, id=456, body="<!-- pypto-lib-2198-lowlat -->\nold")
+        responses = [self.pr, self.owner, [[other]], saved, saved]
+        with patch.object(publish, "api", side_effect=responses) as api:
+            url = publish.publish(self.work, self.state, create=True)
+            api.assert_any_call(f"{publish.ISSUE}/comments", "POST", body)
+            self.assertTrue(url.endswith("#issuecomment-123"))
+        record = self.state / "comment-id"
+        self.assertEqual(record.read_text().strip(), "123")
+        for create in (False, True):
+            responses = [self.pr, self.owner, self.comment, saved, saved]
+            with patch.object(publish, "api", side_effect=responses) as api:
+                publish.publish(self.work, self.state, create=create)
+                writes = [c.args for c in api.call_args_list if len(c.args) > 1]
+                self.assertEqual(writes, [(f"repos/{publish.REPO}/issues/comments/123", "PATCH", body)])
+        record.unlink()
+        with patch.object(
+            publish, "api", side_effect=[self.pr, self.owner, [[other], [saved]], saved]
+        ) as api:
+            publish.publish(self.work, self.state, create=True)
+            self.assertTrue(all(len(c.args) == 1 for c in api.call_args_list))
+            self.assertEqual(record.read_text().strip(), "123")
+
+    def test_no_creation_on_refresh_or_ambiguous_discovery(self):
+        for create, responses in (
+            (False, [self.pr, self.owner]),
+            (True, [self.pr, self.owner, [[self.comment, self.comment]]]),
+            (True, [dict(self.pr, state="closed")]),
+            (True, [self.pr, {"login": "other"}]),
+        ):
+            with patch.object(publish, "api", side_effect=responses), self.assertRaises(ValueError):
+                publish.publish(self.work, self.state, create=create)
+
+    def test_wrong_target_or_unconfirmed_patch(self):
+        self.state.mkdir()
+        (self.state / "comment-id").write_text("123")
+        for change in ({"id": 456}, {"body": "other"}, {"issue_url": "other"}, {"user": {"login": "other"}}):
+            responses = [self.pr, self.owner, dict(self.comment, **change)]
+            with patch.object(publish, "api", side_effect=responses), self.assertRaises(ValueError):
+                publish.publish(self.work, self.state)
+        responses = [
+            self.pr,
+            self.owner,
+            self.comment,
+            dict(self.comment, body=publish.render(self.work)),
+            self.comment,
+        ]
+        with patch.object(publish, "api", side_effect=responses), self.assertRaises(ValueError):
+            publish.publish(self.work, self.state)
+
+
+if __name__ == "__main__":
+    unittest.main()
