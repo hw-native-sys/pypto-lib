@@ -37,7 +37,7 @@ def _reuse_abi(
 _SOURCE = materialize_kernel_source(
     f'#define MHC_QKV\n#define MHC_PREFILL_REUSE\n#define REUSE_MAX_ROWS {PREFILL_MAX_TOKENS}\n#include "mhc.cpp"\n',
     *(MHC_SOURCE.parent / name for name in (
-        "mhc.cpp", "qkv.cpp", "prefill_qa_kv_proj.cpp", "prefill_reuse.hpp",
+        "mhc.cpp", "qkv.cpp", "prefill_qa_kv_proj.cpp", "prefill_reuse_qkv.hpp",
         "prefill_qb_column_split.hpp", "prefill_qb_tile_pipeline.hpp", "prefill_qb_proj.hpp",
     )),
 )

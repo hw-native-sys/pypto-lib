@@ -3884,7 +3884,7 @@ __aicore__ inline void normalize_mhc(__gm__ int64_t* slots, uint32_t rows) {
 constexpr unsigned kProjectionRowsReady = 11;
 constexpr unsigned kProjectionInputReady = 12;
 #if defined(MHC_PREFILL_REUSE)
-#include "prefill_reuse.hpp"
+#include "prefill_reuse_qkv.hpp"
 #elif defined(MHC_QKV)
 #include "qkv.cpp"
 #else
@@ -3931,7 +3931,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     const int64_t projection_pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
     asc_icache_preload(reinterpret_cast<void*>(projection_pc), 4);
 #if defined(MHC_PREFILL_REUSE)
-    project_query(slots, prefill_reuse::prefix_rows(rows, get_block_num(slots)));
+    prepare_reuse_qkv(slots, prefill_reuse::prefix_rows(rows, get_block_num(slots)));
 #elif defined(MHC_QKV)
     project_query(slots);
 #else

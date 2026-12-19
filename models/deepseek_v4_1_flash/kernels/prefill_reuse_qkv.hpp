@@ -10,7 +10,8 @@
 
 #pragma once
 
-// TP1/CP1 Reuse projection following the mixed MegaMHC epilogue.
+// CP1/TP1 Reuse projects Q-A and window KV from MegaMHC output, then Q-B from quantized Q-A.
+// This stage updates the window cache and supplies query and kv_work to MLA.
 namespace prefill_reuse {
 constexpr unsigned kCapacity = REUSE_MAX_ROWS;
 constexpr unsigned kQueryReady = 14, kDownReady = 15, kFirstQueryBarrier = 1;
@@ -293,7 +294,7 @@ __aicore__ inline void transform(__gm__ int64_t* a, unsigned core, unsigned hist
 #endif
 }  // namespace prefill_reuse
 
-__aicore__ inline void project_query(__gm__ int64_t* a, unsigned prefix) {
+__aicore__ inline void prepare_reuse_qkv(__gm__ int64_t* a, unsigned prefix) {
     const auto core = get_block_idx(a);
 #if defined(__DAV_CUBE__)
     prefill_reuse::cube(a, core, prefix);
