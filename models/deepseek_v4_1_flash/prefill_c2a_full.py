@@ -77,13 +77,13 @@ INDEX_TOPK = M.index_topk
 
 
 @pl.jit.inline(auto_scope=False)
-def c2a_score_rows(main_slots: pl.Tensor, index_cache: pl.Tensor, index_block_table: pl.Tensor):
-    """Use one scratch row when the direct mapper can return every visible key."""
-    total = pl.tensor.dim(main_slots, 0)
-    width = pl.tensor.dim(index_block_table, 1) * pl.tensor.dim(index_cache, 1)
-    # Compute the shape outside the token branch so both scratch buffers
-    # share the existing allocation with the other attention workspaces.
-    return pl.max(1, total * pl.cast(pl.min(total, width) > INDEX_TOPK, pl.INDEX))
+def c2a_workspace_rows(main_slots: pl.Tensor, index_cache: pl.Tensor, index_block_table: pl.Tensor):
+    """Bound packed C2A rows by the page tables even when C1A needs a larger slots buffer."""
+    per_request = pl.tensor.dim(index_block_table, 1) * pl.tensor.dim(index_cache, 1)
+    rows = pl.min(pl.tensor.dim(main_slots, 0), pl.tensor.dim(index_block_table, 0) * per_request)
+    # The direct mapper still needs the main KV rows but skips scoring.
+    needs_scores = pl.min(rows, per_request) > INDEX_TOPK
+    return rows, pl.max(1, rows * pl.cast(needs_scores, pl.INDEX))
 
 
 @pl.jit.inline(auto_scope=False)
@@ -208,7 +208,7 @@ def prefill_c2a_full(
 ):
     """Publish the window, compressed KV and index keys, then select and attend to each query chunk."""
     capacity = pl.tensor.dim(kv_hidden, 0)
-    index_total_k = c2a_score_rows(main_slots, index_cache, index_block_table)
+    main_rows, index_total_k = c2a_workspace_rows(main_slots, index_cache, index_block_table)
     zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
         # Small projections share the Cube cores with the index projection.
@@ -238,7 +238,7 @@ def prefill_c2a_full(
             index_cache, pair_count, compressed,
             index_scales=index_scales, positions=pair_metadata[2],
         )
-        _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
+        _main = prepare_prefill_main(compressed_cache, main_slots, main_rows, kv_work, main_offset)
 
         index_kv, index_kv_sf = load_prefill_kv_native(
             main_slots, index_cache, index_total_k, sparse=False,
@@ -785,7 +785,7 @@ def prefill_c2a_full_cp(
 ):
     """Exchange compressor tails, pooled rows and window KV in consecutive CP epochs."""
     capacity = pl.tensor.dim(q_hidden, 0)
-    index_total_k = c2a_score_rows(main_slots, index_cache, index_block_table)
+    main_rows, index_total_k = c2a_workspace_rows(main_slots, index_cache, index_block_table)
     main_offset = pl.tensor.dim(history_slots, 0) + kv_token_count
     padded_rows = (capacity + 255) // 256 * 256
     projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
@@ -852,7 +852,7 @@ def prefill_c2a_full_cp(
     window_ready[0] = gathered
 
     if kv_token_count > 0:
-        _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
+        _main = prepare_prefill_main(compressed_cache, main_slots, main_rows, kv_work, main_offset)
 
     if q_token_count > 0:
         index_kv, index_kv_sf = load_prefill_kv_native(
