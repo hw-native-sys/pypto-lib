@@ -19,15 +19,18 @@ if __name__ == "__main__" and not __package__:
 
 import argparse
 from contextlib import contextmanager
+from pathlib import Path
 from tempfile import TemporaryFile
 
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from .comm_mesh import clear_mesh_signals
+from .comm_mesh import clear_counter_signals
 from .config import FLASH as M
 from .config import T_DYN, T_PAD, TP_SIZE
+from .decode_metadata import sync_engram_prefetch_status
+from .engram_sidecar import CONTROL_ROWS, LOOKUP_ROWS, STATUS_OFFSET, WINDOW_ROWS, sidecar_include_dirs
 from .quant import pack_mx_b_scale, unpack_mx_b_scale
 
 # Dynamic shape variables.
@@ -62,14 +65,68 @@ SCALE_TILE = 32
 _shape_parser = argparse.ArgumentParser(add_help=False)
 _shape_parser.add_argument("--engram-table-rows", type=int, default=4096)
 _shape_parser.add_argument("--engram-storage", "--engram-lookup", choices=("host", "device"), default="host")
+_shape_parser.add_argument("--engram-prefetch", action="store_true")
 _shape_options = _shape_parser.parse_known_args()[0]
 if _shape_options.engram_table_rows <= 0:
     _shape_parser.error("--engram-table-rows must be positive")
 ENGRAM_STORAGE = _shape_options.engram_storage
-ENGRAM_PAYLOAD_INIT = "engram_payload" if ENGRAM_STORAGE == "host" else None
-ENGRAM_SCALE_INIT = "engram_scale" if ENGRAM_STORAGE == "host" else None
+if _shape_options.engram_prefetch and ENGRAM_STORAGE != "host":
+    _shape_parser.error("--engram-prefetch requires --engram-storage host")
+ENGRAM_PREFETCH = _shape_options.engram_prefetch
+ENGRAM_BUFFER_DTYPE = pl.BF16 if ENGRAM_PREFETCH else pl.UINT8
+ENGRAM_PAYLOAD_INIT = "engram_payload" if ENGRAM_STORAGE == "host" and not ENGRAM_PREFETCH else None
+ENGRAM_SCALE_INIT = "engram_scale" if ENGRAM_STORAGE == "host" and not ENGRAM_PREFETCH else None
 ENGRAM_ROWS = (_shape_options.engram_table_rows + TP_SIZE - 1) // TP_SIZE * TP_SIZE
 ENGRAM_SHARD_ROWS = ENGRAM_ROWS // TP_SIZE
+
+
+ENGRAM_PAYLOAD_ROWS = WINDOW_ROWS if ENGRAM_PREFETCH else 2 * ENGRAM_SHARD_ROWS
+ENGRAM_SCALE_ROWS = 1 if ENGRAM_PREFETCH else 2 * ENGRAM_SHARD_ROWS
+ENGRAM_SCALE_STORAGE = "device" if ENGRAM_PREFETCH else ENGRAM_STORAGE
+_SIDECAR_SOURCE = Path(__file__).parent / "kernels" / "engram_sidecar.cpp"
+_SIDECAR_INCLUDES = sidecar_include_dirs() if ENGRAM_PREFETCH else ()
+
+
+@pl.jit.extern(core_type="aiv", aiv_source=_SIDECAR_SOURCE, include_dirs=_SIDECAR_INCLUDES)
+def _engram_sidecar_control(
+    ring: pld.DistributedTensor,
+    state: pl.InOut[pl.Tensor[[32], pl.UINT64]],
+    stage: pl.Scalar[pl.INT64],
+):
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def submit_engram_prefetch(ring: pld.DistributedTensor):
+    state = pl.create_tensor([32], dtype=pl.UINT64)
+    with pl.spmd(1, name_hint="engram_prefetch_submit"):
+        _engram_sidecar_control(ring, state, 2)
+    return state
+
+
+@pl.jit.inline(auto_scope=False)
+def consume_engram_prefetch(
+    ring: pld.DistributedTensor,
+    state: pl.Tensor,
+    bank: pl.Scalar[pl.INDEX],
+    rows: pl.Tensor,
+):
+    with pl.spmd(1, name_hint="engram_prefetch_wait") as ready:
+        _engram_sidecar_control(ring, state, pl.cast(bank, pl.INT64))
+    count = pl.tensor.dim(rows, 0)
+    with pl.spmd(pl.min((count + 15) // 16, pl.system.available_aiv_count()),
+                 name_hint="engram_prefetch_read", deps=[ready]):
+        row = pl.tile.get_block_idx() * 16
+        for start in pl.range(row, count, pl.tile.get_block_num() * 16):
+            valid = pl.min(16, count - start)
+            if pl.read(state, [STATUS_OFFSET + bank]) != 0:
+                gathered = pl.load(ring, [CONTROL_ROWS + bank * LOOKUP_ROWS + start, 0],
+                                   [16, HEAD_DIM], valid_shape=[valid, HEAD_DIM])
+                pl.store(gathered, [start, 0], rows)
+            else:
+                zeros = pl.tile.full([16, HEAD_DIM], dtype=pl.BF16, value=0.0)
+                pl.store(pl.set_validshape(zeros, valid, HEAD_DIM), [start, 0], rows)
+    return rows
 
 
 @pl.jit.inline(auto_scope=False)
@@ -99,8 +156,8 @@ def engram_lookup(
                     owner = row // shard_rows
                     source = first_payload + row % shard_rows
                     if owner == rank:
-                        payload = pl.load(table, [source, 0], [1, HEAD_DIM])
-                        scale_codes = pl.load(scales, [source, 0], [1, SCALE_TILE], valid_shape=[1, HEAD_DIM // 32])
+                        payload = pl.load(table, [source, 0], [1, HEAD_DIM], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+                        scale_codes = pl.load(scales, [source, 0], [1, SCALE_TILE], valid_shape=[1, HEAD_DIM // 32], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                     else:
                         payload = pld.tile.remote_load(table, peer=owner, offsets=[source, 0], shape=[1, HEAD_DIM])
                         scale_codes = pld.tile.remote_load(
@@ -172,7 +229,7 @@ def engram_proj(
                 if (row * col_tiles + col) % block_num == worker:
                     n0 = col * n_tile
                     sa_l1 = pl.load(activation_scale, [m0, 0], [row_tile, scale_groups], target_memory=pl.Mem.Mat)
-                    sb_l1 = pl.load(packed_weight_scale, [0, n0], [scale_groups, n_tile], target_memory=pl.Mem.Mat)
+                    sb_l1 = pl.load(packed_weight_scale, [0, n0], [scale_groups, n_tile], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                     acc = pl.create_tile([row_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
                     # Load the initial activation panels into L1.
                     a_even = pl.load(payload, [m0, 0], [row_tile, k_tile], target_memory=pl.Mem.Mat)
@@ -561,7 +618,7 @@ def engram_allgather(
                     shard = pl.load(local, [row, col], [GATHER_ROW_TILE, GATHER_N_TILE], valid_shape=[rows, GATHER_N_TILE])
                 else:
                     start = lane + src * T_PAD + row
-                    shard = pl.load(window, [start, col], [GATHER_ROW_TILE, GATHER_N_TILE], valid_shape=[rows, GATHER_N_TILE])
+                    shard = pl.load(window, [start, col], [GATHER_ROW_TILE, GATHER_N_TILE], valid_shape=[rows, GATHER_N_TILE], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 pl.store(shard, [row, src * KV_OUT_LOCAL + col], kv)
     return kv
 
@@ -580,11 +637,15 @@ def engram(
     out: pl.Tensor,
     window: pld.DistributedTensor, signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
     ready: pl.Scalar[pl.TASK_ID], comm_ready: pl.Scalar[pl.TASK_ID], mask_zero_rows: pl.constexpr,
+    sidecar_state: pl.Tensor,
 ):
     """Look up one layer's rows, gather the projected shards, and gate the residual."""
     lookup_count = pl.tensor.dim(ids, 0) // 2
     rows = pl.create_tensor([lookup_count, HEAD_DIM], dtype=pl.BF16)
-    rows = engram_lookup(ids, table, scales, rows, layer, shard_rows, ready)
+    if ENGRAM_PREFETCH:
+        rows = consume_engram_prefetch(table, sidecar_state, layer, rows)
+    else:
+        rows = engram_lookup(ids, table, scales, rows, layer, shard_rows, ready)
     lookup = pl.reshape(rows, [lookup_count // N_HASH_COLS, ENGRAM_K])
     tokens = pl.tensor.dim(x, 0)
     if tokens > 0:
@@ -883,11 +944,15 @@ def engram_rank(
     rank: pl.Scalar[pl.INT32],
 ):
     ready = pl.system.task_invalid()
+    if ENGRAM_PREFETCH:
+        sidecar_state = submit_engram_prefetch(table)
+    else:
+        sidecar_state = ids
     for bank in pl.unroll(2):
         ready = engram(ids, table, scales, bank, 1, projection, projection_scale, gain, hidden, output[bank],
-                       window, signal, rank, ready, pl.system.task_invalid(), mask_zero_rows=False)
+                       window, signal, rank, ready, pl.system.task_invalid(), mask_zero_rows=False, sidecar_state=sidecar_state)
     anchor = pl.reshape(output[1], [T_PAD * HC_MULT * D])
-    clear_mesh_signals(anchor, signal, TP_SIZE)
+    clear_counter_signals(anchor, signal)
     return output
 
 
@@ -900,12 +965,19 @@ def engram_test(
     hidden: pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32],
     output: pl.Out[pl.Tensor[[TP_SIZE, 2, T_PAD, HC_MULT, D], pl.FP32]],
 ):
-    table_buf = pld.alloc_window_buffer([2, HEAD_DIM], dtype=pl.UINT8, memory_source="host", init="payload")
-    scales_buf = pld.alloc_window_buffer([2, HEAD_DIM // 32], dtype=pl.UINT8, memory_source="host", init="scales")
+    if ENGRAM_PREFETCH:
+        table_buf = pld.alloc_window_buffer([WINDOW_ROWS, HEAD_DIM], dtype=pl.BF16, memory_source="host")
+        scales_buf = pld.alloc_window_buffer([2, HEAD_DIM // 32], dtype=pl.UINT8)
+    else:
+        table_buf = pld.alloc_window_buffer([2, HEAD_DIM], dtype=pl.UINT8, memory_source="host", init="payload")
+        scales_buf = pld.alloc_window_buffer([2, HEAD_DIM // 32], dtype=pl.UINT8, memory_source="host", init="scales")
     kv_buf = pld.alloc_window_buffer([ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
     signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(TP_SIZE):
-        table = pld.window(table_buf, [2, HEAD_DIM], dtype=pl.UINT8)
+        if ENGRAM_PREFETCH:
+            table = pld.window(table_buf, [WINDOW_ROWS, HEAD_DIM], dtype=pl.BF16)
+        else:
+            table = pld.window(table_buf, [2, HEAD_DIM], dtype=pl.UINT8)
         scales = pld.window(scales_buf, [2, HEAD_DIM // 32], dtype=pl.UINT8)
         kv = pld.window(kv_buf, [ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
         signal = pld.window(signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
@@ -930,10 +1002,85 @@ def golden_engram_update(tensors, payload, scales):
     tensors["output"][:] = (x + value * gate[..., None]).bfloat16().float()
 
 
+@pl.jit
+def engram_prefetch_sync_rank(
+    asym_in: pl.Tensor[[32], pl.INT64],
+    ok_in: pl.Tensor[[32], pl.INT64],
+    mesh_signal: pld.DistributedTensor,
+    asym_out: pl.Out[pl.Tensor[[2], pl.INT64]],
+    ok_out: pl.Out[pl.Tensor[[2], pl.INT64]],
+    rank: pl.Scalar[pl.INT32],
+):
+    asym_state = pl.create_tensor([32], dtype=pl.UINT64)
+    ok_state = pl.create_tensor([32], dtype=pl.UINT64)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="init_engram_sync_states"):
+        for bank in pl.range(2):
+            pl.write(asym_state, [STATUS_OFFSET + bank], pl.cast(pl.read(asym_in, [STATUS_OFFSET + bank]), pl.UINT64))
+            pl.write(ok_state, [STATUS_OFFSET + bank], pl.cast(pl.read(ok_in, [STATUS_OFFSET + bank]), pl.UINT64))
+    asym_state = sync_engram_prefetch_status(asym_state, mesh_signal, rank, signal_col=8)
+    ok_state = sync_engram_prefetch_status(ok_state, mesh_signal, rank, signal_col=12)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="read_engram_sync_states"):
+        for bank in pl.range(2):
+            pl.write(asym_out, [bank], pl.cast(pl.read(asym_state, [STATUS_OFFSET + bank]), pl.INT64))
+            pl.write(ok_out, [bank], pl.cast(pl.read(ok_state, [STATUS_OFFSET + bank]), pl.INT64))
+        for peer in pl.range(TP_SIZE):
+            pl.write(mesh_signal, [peer, 8], pl.cast(0, pl.INT32))
+            pl.write(mesh_signal, [peer, 12], pl.cast(0, pl.INT32))
+    return asym_out, ok_out
+
+
+@pl.jit.host
+def engram_prefetch_sync_test(
+    asym_in: pl.Tensor[[TP_SIZE, 32], pl.INT64],
+    ok_in: pl.Tensor[[TP_SIZE, 32], pl.INT64],
+    asym_out: pl.Out[pl.Tensor[[TP_SIZE, 2], pl.INT64]],
+    ok_out: pl.Out[pl.Tensor[[TP_SIZE, 2], pl.INT64]],
+):
+    signal_buf = pld.alloc_window_buffer([TP_SIZE, 32], dtype=pl.INT32)
+    for rank in pl.range(TP_SIZE):
+        mesh_signal = pld.window(signal_buf, [TP_SIZE, 32], dtype=pl.INT32)
+        engram_prefetch_sync_rank(asym_in[rank], ok_in[rank], mesh_signal, asym_out[rank], ok_out[rank], rank, device=rank)
+
+
+def build_prefetch_sync_specs():
+    from .validation import operator_specs
+
+    asym = torch.zeros((TP_SIZE, 32), dtype=torch.int64)
+    asym[:, STATUS_OFFSET : STATUS_OFFSET + 2] = 1
+    asym[TP_SIZE - 1, STATUS_OFFSET + 1] = 0
+    ok = torch.zeros((TP_SIZE, 32), dtype=torch.int64)
+    ok[:, STATUS_OFFSET : STATUS_OFFSET + 2] = 1
+    return operator_specs(engram_prefetch_sync_test, dict(asym_in=asym, ok_in=ok))
+
+
+def golden_prefetch_sync(tensors):
+    # A missing bank on any single rank must clear readiness on every rank.
+    tensors["asym_out"].zero_()
+    tensors["ok_out"].fill_(1)
+
+
+def _engram_parser(*, add_help: bool = True, include_prefetch: bool = False):
+    import argparse
+
+    parser = argparse.ArgumentParser(add_help=add_help)
+    parser.add_argument("--case", choices=("all", "engram", "prefetch-sync"), default="all")
+    if include_prefetch:
+        parser.add_argument("--engram-prefetch", action="store_true")
+        parser.add_argument("--enable-chip-swimlane", type=int, default=0, choices=range(5))
+    return parser
+
+
 def validate():
     from functools import partial
 
     from .validation import operator_specs, run_operator
+
+    case_parser = _engram_parser(add_help=False)
+    case_parser.add_argument("--runtime-dir", type=str, default=None)
+    case_parser.add_argument("--golden-data")
+    case_args, _ = case_parser.parse_known_args()
+    if case_args.case == "all" and (case_args.runtime_dir is not None or case_args.golden_data is not None):
+        case_parser.error("--runtime-dir and --golden-data require --case engram or --case prefetch-sync")
 
     # Each rank owns one row per bank. Alternating owners exercise remote reads on every rank.
     ids = (torch.arange(T_PAD) + torch.arange(2)[:, None]) % TP_SIZE
@@ -957,8 +1104,13 @@ def validate():
         return operator_specs(engram_test, dict(ids=ids, projection=projection, projection_scale=packed,
                                                 gain=torch.rand, hidden=torch.randn))
 
-    run_operator(engram_test, specs, partial(golden_engram_update, payload=payload, scales=scales),
-                 rtol=0.008, atol=0.001, window_sources={"payload": list(payload), "scales": list(scales)})
+    if case_args.case in ("all", "engram"):
+        run_operator(engram_test, specs, partial(golden_engram_update, payload=payload, scales=scales),
+                     rtol=0.008, atol=0.001, window_sources={"payload": list(payload), "scales": list(scales)},
+                     prefetch=(list(payload), list(scales)), parser=_engram_parser())
+    if case_args.case in ("all", "prefetch-sync"):
+        run_operator(engram_prefetch_sync_test, build_prefetch_sync_specs, golden_prefetch_sync,
+                     rtol=0, atol=0, parser=_engram_parser(include_prefetch=True))
 
 
 if __name__ == "__main__":

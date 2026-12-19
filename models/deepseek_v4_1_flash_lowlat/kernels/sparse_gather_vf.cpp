@@ -8,7 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 // Packed-cache gather, dual KV rings, and sink-aware sparse attention.
 //
-// General pipeline (TP8 full splits halve the Q and P head dimensions):
+// Deep pipeline:
 //   * 512 KiB L1: double-buffered Q [32, 384] and shared Q [32, 128] tails per
 //     head half, two depth-3 64-row KV rings, and one P [64, 128] slot.
 //   * 240 KiB UB: two PV result channels (accumulator + partial halves), one QK score
@@ -45,6 +45,7 @@ __aicore__ inline __gm__ T* data(__gm__ int64_t* args, int index) {
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
+#ifndef SPARSE_GATHER_CUSTOM_ARGS
 enum ArgumentIndex {
     ARG_QUERY = 0,
     ARG_SINK = 1,
@@ -60,6 +61,7 @@ enum ArgumentIndex {
     ARG_COMPRESSED_KEYS = 11,
     ARG_BALANCED = 12,
 };
+#endif
 
 __aicore__ inline int64_t row_stride(__gm__ int64_t* args, int index) {
     return reinterpret_cast<__gm__ Tensor*>(args[index])->strides[0];
@@ -79,14 +81,10 @@ __aicore__ inline __gm__ uint32_t* ready_flags_split(__gm__ int64_t* args) {
 }
 
 constexpr int DIM = 512;
-// The partial row ABI reserves 64 floats each for maxima and denominators.
-constexpr int STAT_HEADS = 64;
-#if defined(SPARSE_SPLIT_TP8)
-constexpr int CUBE_HEADS = 32;
-#else
 constexpr int CUBE_HEADS = 64;
-#endif
-constexpr int VEC_HEADS = CUBE_HEADS / 2;
+constexpr int SMALL_CUBE_HEADS = 16;
+constexpr int SMALL_LIVE_HEADS = 8;
+constexpr int VEC_HEADS = 32;
 constexpr int TILE_KEYS = 128;
 constexpr int KEY_HALF = 64;
 constexpr int VEC_KEYS = 32;
@@ -100,6 +98,17 @@ constexpr int AIV_BANK = 16;
 
 // Affine offsets avoid read-only tables outside the runtime-loaded text section.
 // L1 map: wide Q double slots plus one shared tail per head half.
+#ifdef SPARSE_SINGLE_SLOT_L1
+constexpr int Q_WIDE_LOWER_BASE = 0;       // [0, 24) KiB
+constexpr int Q_WIDE_STRIDE = 24576;
+constexpr int Q_TAIL_LOWER = 24576;        // [24, 32) KiB
+constexpr int KV_LOWER_BASE = 32768;       // [32, 96) KiB
+constexpr int KV_STRIDE = 65536;
+constexpr int KV_UPPER_BASE = 98304;       // [96, 160) KiB
+constexpr int P_L1 = 163840;               // [160, 176) KiB  ([176, 512) KiB = 336 KiB FREE for O-A/O-B!)
+constexpr int Q_WIDE_UPPER_BASE = 466944;  // unused for heads <= 32
+constexpr int Q_TAIL_UPPER = 516096;       // unused for heads <= 32
+#else
 constexpr int Q_WIDE_LOWER_BASE = 0;
 constexpr int Q_WIDE_STRIDE = 24576;
 constexpr int Q_TAIL_LOWER = 49152;
@@ -109,6 +118,7 @@ constexpr int P_L1 = 253952;
 constexpr int KV_UPPER_BASE = 270336;
 constexpr int Q_WIDE_UPPER_BASE = 466944;
 constexpr int Q_TAIL_UPPER = 516096;
+#endif
 constexpr int L1_SIZE = 524288;
 
 // L0 geometry.
@@ -176,6 +186,7 @@ constexpr int EV_NZ1 = 6;
 constexpr int EV_P_STAGE = 7;
 
 static_assert(L1_SIZE == 512 * 1024, "L1 map must cover the 512 KiB L1");
+#ifndef SPARSE_SINGLE_SLOT_L1
 static_assert((Q_WIDE_LOWER_BASE + Q_WIDE_STRIDE) + 24576 == Q_TAIL_LOWER, "lower wide Q must precede its tail");
 static_assert(Q_TAIL_LOWER + 8192 == KV_LOWER_BASE, "lower Q tail must precede lower KV");
 static_assert((KV_LOWER_BASE + 2 * KV_STRIDE) + 65536 == P_L1, "lower KV ring must precede P");
@@ -183,10 +194,17 @@ static_assert(P_L1 + 16384 == KV_UPPER_BASE, "P must precede upper KV");
 static_assert((KV_UPPER_BASE + 2 * KV_STRIDE) + 65536 == Q_WIDE_UPPER_BASE, "upper KV must precede upper wide Q");
 static_assert((Q_WIDE_UPPER_BASE + Q_WIDE_STRIDE) + 24576 == Q_TAIL_UPPER, "upper wide Q must precede its tail");
 static_assert(Q_TAIL_UPPER + 8192 == L1_SIZE, "Q tail must close the exact 512 KiB map");
+#else
+static_assert(Q_WIDE_LOWER_BASE + 24576 == Q_TAIL_LOWER, "single-slot Q wide must precede Q tail");
+static_assert(Q_TAIL_LOWER + 8192 == KV_LOWER_BASE, "single-slot Q tail must precede KV lo");
+static_assert(KV_LOWER_BASE + 65536 == KV_UPPER_BASE, "single-slot KV lo must precede KV hi");
+static_assert(KV_UPPER_BASE + 65536 == P_L1, "single-slot KV hi must precede P_L1");
+static_assert(P_L1 + 16384 == 176 * 1024, "single-slot Attend L1 must fit inside [0, 176 KiB)");
+#endif
 static_assert(UB_USED == 240 * 1024, "UB map must use 240 KiB");
 static_assert(UB_USED + 16384 == UB_SIZE, "UB map must leave exactly 16 KiB free");
-static_assert(SCORE_UB + SCORE_BYTES <= P_STAGING_UB, "score tile must precede P staging");
-static_assert(P_STAGING_UB + P_STAGING_BYTES <= MAX_STATE_UB, "P staging must precede state slots");
+static_assert(SCORE_UB + SCORE_BYTES == P_STAGING_UB, "score tile must precede P staging");
+static_assert(P_STAGING_UB + P_STAGING_BYTES == MAX_STATE_UB, "P staging must precede state slots");
 static_assert(ALPHA_STATE_UB + 2 * STATE_SLOT_STRIDE == SINK_UB, "alpha slots must precede sink");
 static_assert(SINK_UB + 128 == FINAL_MAX_UB, "sink must precede final max");
 static_assert(FINAL_MAX_UB + 128 == RAW_UB, "final max must precede raw slots");
@@ -194,7 +212,7 @@ static_assert(RAW_UB + RAW_SLOTS * RAW_STRIDE == NZ_UB, "raw slots must precede 
 static_assert(NZ_UB + NZ_SLOTS * NZ_STRIDE == GATHER_ID_UB, "NZ slots must precede gather IDs");
 static_assert(GATHER_ID_UB + RAW_SLOTS * GATHER_ID_STRIDE == SOFTMAX_ID_UB, "gather IDs must precede softmax IDs");
 static_assert(SOFTMAX_ID_UB + TILE_KEYS * sizeof(int32_t) == FINAL_CORRECTION_UB, "softmax IDs must precede final correction");
-static_assert(FINAL_CORRECTION_UB + VEC_HEADS * sizeof(float) <= UB_USED, "final correction must fit in the reserved UB");
+static_assert(FINAL_CORRECTION_UB + VEC_HEADS * sizeof(float) == UB_USED, "final correction must close the used UB");
 static_assert(PV_CHANNEL_BYTES + PV_CHANNEL_BYTES == SCORE_UB, "PV channels must precede the score tile");
 
 template <int R, int C>
@@ -218,13 +236,9 @@ using QTailView = Mat<VEC_HEADS, 128>;
 using KVTile = Mat<KEY_HALF, DIM>;
 using KVTranspose = TransposedMat<DIM, KEY_HALF>;
 using PTile = Mat<CUBE_HEADS, TILE_KEYS>;
-using QKLeft = Left<CUBE_HEADS, 64>;
 using QKRight = Right<64, TILE_KEYS>;
-using QKAcc = Acc<CUBE_HEADS, TILE_KEYS>;
-using PVLeft = Left<CUBE_HEADS, TILE_KEYS>;
 using PVRightHalf = Right<KEY_HALF, KEY_CHUNK>;
 using PVRight = Right<TILE_KEYS, KEY_CHUNK>;
-using PVAcc = Acc<CUBE_HEADS, KEY_CHUNK>;
 using Score = Vec<float, VEC_HEADS, TILE_KEYS>;
 using Channel = Vec<float, CUBE_HEADS, 256>;
 using ChannelHalf = Vec<float, VEC_HEADS, 256>;
@@ -266,7 +280,7 @@ struct WorkPlan {
     int planned_queries;
 };
 
-template <int Parts, bool Balanced, bool Compact = false>
+template <int Parts, bool Balanced, bool Compact = false, bool FullSplit = false>
 __aicore__ inline WorkPlan work_plan(__gm__ int64_t* args) {
     const int workers = get_block_num(args);
     const int block = get_block_idx(args);
@@ -275,6 +289,27 @@ __aicore__ inline WorkPlan work_plan(__gm__ int64_t* args) {
     WorkPlan plan;
     plan.workers = workers;
     plan.block = block;
+    if constexpr (FullSplit) {
+        const int total_tiles = tokens * parts;
+        if (workers >= total_tiles) {
+            if (block < total_tiles) {
+                plan.begin = block;
+                plan.end = block + 1;
+                plan.first_token = block / parts;
+                plan.tiles = 1;
+                plan.queries = 1;
+            } else {
+                plan.begin = 0;
+                plan.end = 0;
+                plan.first_token = 0;
+                plan.tiles = 0;
+                plan.queries = 0;
+            }
+            plan.planned_tiles = 0;
+            plan.planned_queries = 0;
+            return plan;
+        }
+    }
     if constexpr (Compact) {
         const int capacity = (tokens + workers - 1) / workers * Parts;
         const int stride = 128 + (capacity + 127) / 128 * 128;
@@ -411,15 +446,20 @@ __aicore__ inline void load_q_tail(__gm__ int64_t* args, int query) {
     load_q_component<128>(args, query, 384, Q_TAIL_LOWER, Q_TAIL_UPPER, EV_Q_TAIL);
 }
 
-// Keep the full Cube tile pitch when extracting each half of the query heads.
+// Preserve the destination [64,64] pitch: TEXTRACT(Left<32,64>) would compact at dstStride=2.
 template <typename DstTile, typename SrcTile>
 __tf__ PTO_INTERNAL void extract_qk_left_half(DstTile& dst, SrcTile& src, int head_half, int q_chunk) {
-    __ca__ bfloat16_t* dst_addr = (__ca__ bfloat16_t*)__cce_get_tile_ptr(dst.data()) + head_half * VEC_HEADS * 16;
+    __ca__ bfloat16_t* dst_addr = (__ca__ bfloat16_t*)__cce_get_tile_ptr(dst.data()) + head_half * 512;
     __cbuf__ bfloat16_t* src_addr = (__cbuf__ bfloat16_t*)__cce_get_tile_ptr(src.data());
-    constexpr int blocks = VEC_HEADS / 16;
-    load_cbuf_to_ca(dst_addr, src_addr, 0, q_chunk * 4, blocks, 4, blocks, 2 * blocks, 0);
+    load_cbuf_to_ca(dst_addr, src_addr, 0, q_chunk * 4, 2, 4, 2, 4, 0);
 }
 // Each 64-key half retains the destination Right<64,128> N-panel pitch (dstStride=8).
+template <typename DstTile, typename SrcTile>
+__tf__ PTO_INTERNAL void extract_qk_right_64(DstTile& dst, SrcTile& src, int d_chunk) {
+    __cb__ bfloat16_t* dst_addr = (__cb__ bfloat16_t*)__cce_get_tile_ptr(dst.data());
+    __cbuf__ bfloat16_t* src_addr = (__cbuf__ bfloat16_t*)__cce_get_tile_ptr(src.data());
+    pto_load_cbuf_to_cb<false>(dst_addr, src_addr, 0, d_chunk * 4, 4, 4, 4, 4);
+}
 template <typename DstTile, typename SrcTile>
 __tf__ PTO_INTERNAL void extract_qk_right_half(DstTile& dst, SrcTile& src, int key_half, int d_chunk) {
     __cb__ bfloat16_t* dst_addr = (__cb__ bfloat16_t*)__cce_get_tile_ptr(dst.data()) + key_half * 1024;
@@ -427,30 +467,33 @@ __tf__ PTO_INTERNAL void extract_qk_right_half(DstTile& dst, SrcTile& src, int k
     pto_load_cbuf_to_cb<false>(dst_addr, src_addr, 0, d_chunk * 4, 4, 4, 4, 8);
 }
 
+template <typename QKAcc>
 __tf__ __aicore__ inline void store_qk_final(
-    Score::TileDType __out__ dst, QKAcc::TileDType __in__ src) {
+    Score::TileDType __out__ dst, typename QKAcc::TileDType __in__ src) {
     SetLoop3Para();
     auto output = (__ubuf__ float*)__cce_get_tile_ptr(dst);
     auto input = (__cc__ float*)__cce_get_tile_ptr(src);
-    constexpr uint8_t dual = GetDualDstCtl<Score, QKAcc, AccToVecMode::DualModeSplitM, QuantMode_t::NoQuant>();
+    constexpr auto mode = QKAcc::Rows == CUBE_HEADS ? AccToVecMode::DualModeSplitM : AccToVecMode::SingleModeVec0;
+    constexpr uint8_t dual = GetDualDstCtl<Score, QKAcc, mode, QuantMode_t::NoQuant>();
     constexpr uint32_t stride = GetTmovAccDstStride<Score, QKAcc>();
     pto_copy_matrix_cc_to_ub(
-        output, input, 0, TILE_KEYS, CUBE_HEADS, stride, CUBE_HEADS, dual, false, 0, 3,
+        output, input, 0, TILE_KEYS, QKAcc::Rows, stride, QKAcc::Rows, dual, false, 0, 3,
         QuantMode_t::NoQuant, 0, false, true, 0, 0, false, false, 0, false, false, false, false, false, false);
 }
 
+template <int CubeHeads>
 __aicore__ inline void compute_qk(__gm__ int64_t* args, const TileTask& task) {
+    using QKLeft = Left<CubeHeads, 64>;
+    using QKAcc = Acc<CubeHeads, TILE_KEYS>;
     set_ctrl(sbitset0(get_ctrl(), 51));
     const int slot = task.ordinal % KV_SLOTS;
     const int q_slot = task.query_slot;
     QWideView wide_lo, wide_hi;
     QTailView tail_lo, tail_hi;
     TASSIGN(wide_lo, (Q_WIDE_LOWER_BASE + q_slot * Q_WIDE_STRIDE));
-    // TP8 only loads the lower half. Reuse it for the inactive rows of the Cube tile.
-    constexpr int high_base = CUBE_HEADS == 32 ? Q_WIDE_LOWER_BASE : Q_WIDE_UPPER_BASE;
-    TASSIGN(wide_hi, (high_base + q_slot * Q_WIDE_STRIDE));
+    TASSIGN(wide_hi, (Q_WIDE_UPPER_BASE + q_slot * Q_WIDE_STRIDE));
     TASSIGN(tail_lo, Q_TAIL_LOWER);
-    TASSIGN(tail_hi, (CUBE_HEADS == 32 ? Q_TAIL_LOWER : Q_TAIL_UPPER));
+    TASSIGN(tail_hi, Q_TAIL_UPPER);
     KVTranspose key_lo, key_hi;
     TASSIGN(key_lo, (KV_LOWER_BASE + slot * KV_STRIDE));
     TASSIGN(key_hi, (KV_UPPER_BASE + slot * KV_STRIDE));
@@ -473,11 +516,19 @@ __aicore__ inline void compute_qk(__gm__ int64_t* args, const TileTask& task) {
         const int stage = chunk & 3;
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(stage));
         if (chunk < 6) {
-            extract_qk_left_half(a[stage], wide_lo, 0, chunk);
-            extract_qk_left_half(a[stage], wide_hi, 1, chunk);
+            if constexpr (CubeHeads == SMALL_CUBE_HEADS) {
+                TEXTRACT(a[stage], wide_lo, 0, chunk * KEY_CHUNK);
+            } else {
+                extract_qk_left_half(a[stage], wide_lo, 0, chunk);
+                extract_qk_left_half(a[stage], wide_hi, 1, chunk);
+            }
         } else {
-            extract_qk_left_half(a[stage], tail_lo, 0, chunk - 6);
-            extract_qk_left_half(a[stage], tail_hi, 1, chunk - 6);
+            if constexpr (CubeHeads == SMALL_CUBE_HEADS) {
+                TEXTRACT(a[stage], tail_lo, 0, (chunk - 6) * KEY_CHUNK);
+            } else {
+                extract_qk_left_half(a[stage], tail_lo, 0, chunk - 6);
+                extract_qk_left_half(a[stage], tail_hi, 1, chunk - 6);
+            }
         }
         set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(stage));
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>((EV_L0B_BASE + stage)));
@@ -503,12 +554,16 @@ __aicore__ inline void compute_qk(__gm__ int64_t* args, const TileTask& task) {
     wait_both<PIPE_FIX>(FLAG_SCORE_FREE);
     Score score;
     TASSIGN(score, SCORE_UB);
-    store_qk_final(score.data(), acc.data());
+    store_qk_final<QKAcc>(score.data(), acc.data());
     signal_both<PIPE_FIX>(FLAG_SCORE_READY);
     set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EV_FIX_QK));
 }
 
+template <int CubeHeads>
 __aicore__ inline void compute_pv(__gm__ int64_t* args, const TileTask& task) {
+    using PVLeft = Left<CubeHeads, TILE_KEYS>;
+    using PVAcc = Acc<CubeHeads, KEY_CHUNK>;
+    constexpr auto mode = CubeHeads == CUBE_HEADS ? AccToVecMode::DualModeSplitM : AccToVecMode::SingleModeVec0;
     set_ctrl(sbitset1(get_ctrl(), 51));
     const int slot = task.ordinal % KV_SLOTS;
     const int p_stage = task.ordinal & 3;
@@ -554,7 +609,7 @@ __aicore__ inline void compute_pv(__gm__ int64_t* args, const TileTask& task) {
             set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>((EV_L0B_BASE + stage)));
             if (index == 0) wait_both<PIPE_FIX>(FLAG_PV_FREE + group);
             get_buf(PIPE_FIX, accumulator_lock, false);
-            TINSERT<Channel, PVAcc, AccToVecMode::DualModeSplitM>(channel, acc[chunk], rows,
+            TINSERT<Channel, PVAcc, mode>(channel, acc[chunk], rows,
                                                                   index * KEY_CHUNK);
             rls_buf(PIPE_FIX, accumulator_lock, false);
         }
@@ -564,9 +619,9 @@ __aicore__ inline void compute_pv(__gm__ int64_t* args, const TileTask& task) {
     set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(p_stage));
 }
 
-template <int Parts, bool Balanced, bool Compact = false>
+template <int Parts, bool Balanced, bool Compact = false, int CubeHeads = CUBE_HEADS, bool FullSplit = false>
 __aicore__ inline void attend_cube(__gm__ int64_t* args) {
-    const WorkPlan plan = work_plan<Parts, Balanced, Compact>(args);
+    const WorkPlan plan = work_plan<Parts, Balanced, Compact, FullSplit>(args);
     const int queries = plan.queries;
     const int tiles = plan.tiles;
     if (tiles == 0) return;
@@ -585,17 +640,17 @@ __aicore__ inline void attend_cube(__gm__ int64_t* args) {
     // Prologue QK(0), then QK(next) before PV(current), including query boundaries.
     load_q_wide(args, plan.first_token, 0);
     load_q_tail(args, plan.first_token);
-    compute_qk(args, make_task<Parts, Balanced, Compact>(args, plan, 0));
+    compute_qk<CubeHeads>(args, make_task<Parts, Balanced, Compact>(args, plan, 0));
     for (int ordinal = 0; ordinal < tiles; ++ordinal) {
         const TileTask task = make_task<Parts, Balanced, Compact>(args, plan, ordinal);
         if (task.first && task.query + 1 < queries) load_q_wide(args, task.token + (Balanced ? 1 : plan.workers), (task.query + 1) & 1);
         if (!task.last) {
-            compute_qk(args, make_task<Parts, Balanced, Compact>(args, plan, ordinal + 1));
+            compute_qk<CubeHeads>(args, make_task<Parts, Balanced, Compact>(args, plan, ordinal + 1));
         } else if (task.query + 1 < queries) {
             load_q_tail(args, task.token + (Balanced ? 1 : plan.workers));
-            compute_qk(args, make_task<Parts, Balanced, Compact>(args, plan, ordinal + 1));
+            compute_qk<CubeHeads>(args, make_task<Parts, Balanced, Compact>(args, plan, ordinal + 1));
         }
-        compute_pv(args, task);
+        compute_pv<CubeHeads>(args, task);
     }
     for (int stage = 0; stage < 4; ++stage) {
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(stage));
@@ -613,6 +668,220 @@ __aicore__ inline void attend_cube(__gm__ int64_t* args) {
     wait_both<PIPE_MTE1>(FINISH_ACK);
     pipe_barrier(PIPE_ALL);
     signal_both<PIPE_FIX>(FINISH_READY);
+}
+
+// Fast single-tile AIC path for ARG_BALANCED == 4, SMALL_CUBE_HEADS (all 40 Target layers):
+// - Pre-extracts all 8 Q chunks (16 KiB) into L0A while AIVs gather.
+// - Splits QK into 64-key halves so QK_lo runs overlapped with AIV dequant_half(1).
+// - Communicates with AIV0 only for SCORE/P/PV (AIV1 exits right after KV_READY).
+template <int Parts>
+#ifdef MK1_STRIDED_FALLBACK
+__aicore__ inline void attend_cube_single_small(__gm__ int64_t* args, int forced_tile = -1, bool run_hook = true) {
+    TileTask task;
+    if (forced_tile >= 0) {
+        constexpr int parts = Parts;
+        task.ordinal = 0;
+        task.token = forced_tile / parts;
+        task.part = forced_tile - task.token * parts;
+        task.query = 0;
+        task.query_slot = 0;
+        task.first = true;
+        task.last = true;
+        task.compressed = task.part * TILE_KEYS >= args[ARG_WINDOW_KEYS];
+        task.partial_slot = forced_tile;
+    } else {
+        const WorkPlan plan = work_plan<Parts, true, false, true>(args);
+        if (plan.tiles == 0) {
+#ifdef SPARSE_AFTER_Q_LOAD_HOOK
+            if (run_hook) {
+                SPARSE_AFTER_Q_LOAD_HOOK(args);
+            }
+#endif
+            return;
+        }
+        task = make_task<Parts, true, false, true>(args, plan, 0);
+    }
+#else
+__aicore__ inline void attend_cube_single_small(__gm__ int64_t* args) {
+    const WorkPlan plan = work_plan<Parts, true, false, true>(args);
+    if (plan.tiles == 0) {
+#ifdef SPARSE_AFTER_Q_LOAD_HOOK
+        SPARSE_AFTER_Q_LOAD_HOOK(args);
+#endif
+        return;
+    }
+    const TileTask task = make_task<Parts, true, false, true>(args, plan, 0);
+#endif
+    constexpr int CubeHeads = SMALL_CUBE_HEADS;
+    constexpr int FLAG_KV_LO_READY = FLAG_KV_READY + 1;
+
+    set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(0));
+    set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(EV_Q_TAIL));
+    for (int stage = 0; stage < 4; ++stage) {
+        set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+    }
+
+    // 1. Load Q (8 KiB) into L1 and immediately pre-extract all 8 chunks into L0A (16 KiB).
+    set_ctrl(sbitset0(get_ctrl(), 51));
+    load_q_wide(args, task.token, 0);
+    load_q_tail(args, task.token);
+#ifdef SPARSE_AFTER_Q_LOAD_HOOK
+#ifdef MK1_STRIDED_FALLBACK
+    if (run_hook) {
+        SPARSE_AFTER_Q_LOAD_HOOK(args);
+    }
+#else
+    SPARSE_AFTER_Q_LOAD_HOOK(args);
+#endif
+#endif
+    QWideView wide_lo;
+    QTailView tail_lo;
+    TASSIGN(wide_lo, Q_WIDE_LOWER_BASE);
+    TASSIGN(tail_lo, Q_TAIL_LOWER);
+    using QKLeft = Left<CubeHeads, 64>;
+    using QKRightHalf = Right<64, 64>;
+    using QKAccHalf = Acc<CubeHeads, 64>;
+    QKLeft a[QK_CHUNKS];
+    for (int chunk = 0; chunk < QK_CHUNKS; ++chunk) {
+        TASSIGN(a[chunk], chunk * 2048);
+    }
+    wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(0));
+    for (int chunk = 0; chunk < 6; ++chunk) {
+        TEXTRACT(a[chunk], wide_lo, 0, chunk * KEY_CHUNK);
+    }
+    wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(EV_Q_TAIL));
+    for (int chunk = 6; chunk < QK_CHUNKS; ++chunk) {
+        TEXTRACT(a[chunk], tail_lo, 0, (chunk - 6) * KEY_CHUNK);
+    }
+    set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
+    wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
+
+    KVTranspose key_lo, key_hi;
+    TASSIGN(key_lo, KV_LOWER_BASE);
+    TASSIGN(key_hi, KV_UPPER_BASE);
+    QKRightHalf b[4];
+    for (int stage = 0; stage < 4; ++stage) {
+        TASSIGN(b[stage], stage * 8192);
+    }
+    QKAccHalf acc_lo, acc_hi;
+    TASSIGN(acc_lo, QK_ACC_BASE);
+    TASSIGN(acc_hi, QK_ACC_BASE + 4096);
+    Score score;
+    TASSIGN(score, SCORE_UB);
+
+    // 2. QK_lo (keys 0..63): starts the instant half 0 is ready, overlapping AIV dequant_half(1)!
+    wait_both<PIPE_MTE1>(FLAG_KV_LO_READY);
+    for (int chunk = 0; chunk < QK_CHUNKS; ++chunk) {
+        const int stage = chunk & 3;
+        wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+        extract_qk_right_64(b[stage], key_lo, chunk);
+        set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+        wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+        if (chunk == 0) {
+            TMATMUL(acc_lo, a[chunk], b[stage]);
+        } else {
+            TMATMUL_ACC(acc_lo, a[chunk], b[stage]);
+        }
+        set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+    }
+    set_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(0));
+    wait_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(0));
+    TINSERT<Score, QKAccHalf, AccToVecMode::SingleModeVec0>(score, acc_lo, 0, 0);
+
+    // 3. QK_hi (keys 64..127): reuses a[0..7] already resident in L0A!
+    wait_both<PIPE_MTE1>(FLAG_KV_READY);
+    for (int chunk = 0; chunk < QK_CHUNKS; ++chunk) {
+        const int stage = chunk & 3;
+        wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+        extract_qk_right_64(b[stage], key_hi, chunk);
+        set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+        wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+        if (chunk == 0) {
+            TMATMUL(acc_hi, a[chunk], b[stage]);
+        } else {
+            TMATMUL_ACC(acc_hi, a[chunk], b[stage]);
+        }
+        set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+    }
+    set_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(1));
+    wait_flag(PIPE_M, PIPE_FIX, static_cast<event_t>(1));
+    TINSERT<Score, QKAccHalf, AccToVecMode::SingleModeVec0>(score, acc_hi, 0, 64);
+    set_intra_block(PIPE_FIX, FLAG_SCORE_READY);
+
+    // 4. PV (AIV0 only): waits ONLY on AIV0 FLAG_P_READY, writes channels 0 & 1 directly to AIV0 UB!
+    using PVLeft = Left<CubeHeads, TILE_KEYS>;
+#ifdef SPARSE_WIDE_PV_128
+    constexpr int PvN = 128;
+    constexpr int PvStages = 2;
+    constexpr int PvChunks = DIM / PvN;
+    constexpr int PvGroupChunks = PvChunks / 2;
+    constexpr int PvL0bStride = 32768;
+    using PVRightTileHalf = Right<KEY_HALF, PvN>;
+    using PVRightTile = Right<TILE_KEYS, PvN>;
+    using PVAcc = Acc<CubeHeads, PvN>;
+#else
+    constexpr int PvN = KEY_CHUNK;
+    constexpr int PvStages = 4;
+    constexpr int PvChunks = PV_CHUNKS;
+    constexpr int PvGroupChunks = 4;
+    constexpr int PvL0bStride = 16384;
+    using PVRightTileHalf = PVRightHalf;
+    using PVRightTile = PVRight;
+    using PVAcc = Acc<CubeHeads, KEY_CHUNK>;
+#endif
+    set_ctrl(sbitset1(get_ctrl(), 51));
+    PTile p_l1;
+    KVTile kv_lo, kv_hi;
+    TASSIGN(p_l1, P_L1);
+    TASSIGN(kv_lo, KV_LOWER_BASE);
+    TASSIGN(kv_hi, KV_UPPER_BASE);
+    PVLeft p;
+    TASSIGN(p, 0);
+    PVRightTileHalf v_lo[PvStages], v_hi[PvStages];
+    for (int stage = 0; stage < PvStages; ++stage) {
+        TASSIGN(v_lo[stage], stage * PvL0bStride);
+        TASSIGN(v_hi[stage], stage * PvL0bStride + PvL0bStride / 2);
+    }
+    PVAcc pv_acc[PvChunks];
+    for (int i = 0; i < PvChunks; ++i) TASSIGN(pv_acc[i], i * PV_ACC_STRIDE);
+
+    // Wait for QK L0A reads to finish before reusing L0A[0..4096) for P.
+    set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(0));
+    wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(0));
+    wait_intra_block(PIPE_MTE1, FLAG_P_READY);
+    TEXTRACT(p, p_l1, 0, 0);
+    set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
+    wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(0));
+    for (int group = 0; group < 2; ++group) {
+        Channel channel;
+        TASSIGN(channel, group * PV_CHANNEL_BYTES);
+        for (int index = 0; index < PvGroupChunks; ++index) {
+            const int chunk = group * PvGroupChunks + index;
+            const int stage = chunk & (PvStages - 1);
+            wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+            TEXTRACT(v_lo[stage], kv_lo, 0, chunk * PvN);
+            TEXTRACT(v_hi[stage], kv_hi, 0, chunk * PvN);
+            set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+            wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
+            PVRightTile v;
+            TASSIGN(v, stage * PvL0bStride);
+            const int accumulator_lock = PV_ACC_LOCK_BASE + chunk;
+            get_buf(PIPE_M, accumulator_lock, false);
+            TMATMUL(pv_acc[chunk], p, v);
+            rls_buf(PIPE_M, accumulator_lock, false);
+            set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+            get_buf(PIPE_FIX, accumulator_lock, false);
+            TINSERT<Channel, PVAcc, AccToVecMode::SingleModeVec0>(channel, pv_acc[chunk], 0, index * PvN);
+            rls_buf(PIPE_FIX, accumulator_lock, false);
+        }
+        set_intra_block(PIPE_FIX, FLAG_PV_READY + group);
+    }
+    for (int stage = 0; stage < 4; ++stage) {
+        wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
+    }
+#ifndef SPARSE_SINGLE_SLOT_L1
+    pipe_barrier(PIPE_ALL);
+#endif
 }
 #endif
 
@@ -740,7 +1009,7 @@ __aicore__ inline void gather_rows(__gm__ uint8_t* cache, __gm__ const int32_t* 
         GlobalTensor<uint8_t, RowsShape, RowsStride> input(
             cache + (int64_t)first_index * row_bytes, RowsShape(),
             RowsStride(1, 1, 1, (int64_t)index_step * row_bytes, 1));
-        TLOAD(rows, input);
+        if constexpr (row_bytes == 320) TLOAD<pto::TLoadL2Hint::NormalLastVictim>(rows, input); else TLOAD(rows, input);
         return;
     }
     for (int row = 0; row < VEC_KEYS; row += 2) {
@@ -756,7 +1025,7 @@ __aicore__ inline void gather_rows(__gm__ uint8_t* cache, __gm__ const int32_t* 
             GlobalTensor<uint8_t, PairShape, PairStride> input(
                 cache + (int64_t)first * row_bytes, PairShape(),
                 PairStride(1, 1, 1, (int64_t)(second - first) * row_bytes, 1));
-            TLOAD(pair, input);
+            if constexpr (row_bytes == 320) TLOAD<pto::TLoadL2Hint::NormalLastVictim>(pair, input); else TLOAD(pair, input);
         } else {
             for (int index = 0; index < 2; ++index) {
                 const int physical = index == 0 ? a : b;
@@ -764,7 +1033,7 @@ __aicore__ inline void gather_rows(__gm__ uint8_t* cache, __gm__ const int32_t* 
                 Vec<uint8_t, 1, row_bytes> value;
                 TASSIGN(value, raw_base + (row + index) * 544);
                 GM<uint8_t, 1, row_bytes> input(cache + (int64_t)physical * row_bytes);
-                TLOAD(value, input);
+                if constexpr (row_bytes == 320) TLOAD<pto::TLoadL2Hint::NormalLastVictim>(value, input); else TLOAD(value, input);
             }
         }
     }
@@ -930,7 +1199,7 @@ __aicore__ inline void store_partial_channel(
     }
     if (channel == 0) {
         GM<float, 1, VEC_HEADS> max_gm(base + stat_base + head);
-        GM<float, 1, VEC_HEADS> den_gm(base + stat_base + STAT_HEADS + head);
+        GM<float, 1, VEC_HEADS> den_gm(base + stat_base + CUBE_HEADS + head);
         TSTORE(max_gm, maximum);
         TSTORE(den_gm, denominator);
     }
@@ -1026,7 +1295,7 @@ __aicore__ inline void load_sink(__gm__ int64_t* args) {
 
 template <int Parts, bool Balanced, bool Compact = false, bool FullSplit = false, bool SignalReady = true>
 __aicore__ inline void attend_vector(__gm__ int64_t* args) {
-    const WorkPlan plan = work_plan<Parts, Balanced, Compact>(args);
+    const WorkPlan plan = work_plan<Parts, Balanced, Compact, FullSplit>(args);
     const int tiles = plan.tiles;
     if (tiles == 0) return;
     set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_SOFTMAX_ID));
@@ -1040,17 +1309,18 @@ __aicore__ inline void attend_vector(__gm__ int64_t* args) {
     set_intra_block(PIPE_V, FLAG_PV_FREE);
     set_intra_block(PIPE_V, FLAG_PV_FREE + 1);
     if constexpr (!FullSplit) load_sink(args);
-    if constexpr (CUBE_HEADS == 32 && FullSplit && !SignalReady && Parts == 5) {
-        // A single partition has no previous or next tile. Use the same ring slots and credits.
-        const TileTask task = make_task<Parts, Balanced, Compact, FullSplit>(args, plan, 0);
+    if (FullSplit && tiles == 1) {
+        const auto task = make_task<Parts, Balanced, Compact, FullSplit>(args, plan, 0);
+        // Start converting the first half while the second set of addresses
+        // is gathered. Publish the unchanged K128 operand only after both inserts.
         gather_half(args, task, 0);
-        gather_half(args, task, 1);
         wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
         dequant_half(args, task, 0);
+        gather_half(args, task, 1);
         dequant_half(args, task, 1);
         set_intra_block(PIPE_MTE3, FLAG_KV_READY);
         softmax_publish(args, task, 3);
-        update_pv<true, false>(args, task, 4);
+        update_pv<FullSplit, SignalReady>(args, task, 4);
     } else {
         for (int tick = 0; tick < tiles + 4; ++tick) {
             const bool has_current = tick < tiles;
@@ -1093,6 +1363,229 @@ __aicore__ inline void attend_vector(__gm__ int64_t* args) {
     pipe_barrier(PIPE_ALL);
     set_intra_block(PIPE_MTE3, FINISH_ACK);
     wait_intra_block(PIPE_V, FINISH_READY);
+    pipe_barrier(PIPE_ALL);
+}
+
+template <bool FP4>
+__aicore__ inline void gather_rows_nodcci(__gm__ uint8_t* cache, __gm__ const int32_t* indices, int raw_base) {
+    constexpr int row_bytes = FP4 ? 320 : 544;
+    const int first_index = indices[0];
+    const int64_t index_step = static_cast<int64_t>(indices[1]) - first_index;
+    bool strided = first_index >= 0 && index_step > 0;
+    for (int row = 2; row < VEC_KEYS && strided; ++row) {
+        strided = indices[row] == (int64_t)first_index + (int64_t)row * index_step;
+    }
+    if (strided) {
+        Tile<TileType::Vec, uint8_t, VEC_KEYS, 544, BLayout::RowMajor, VEC_KEYS, row_bytes> rows;
+        TASSIGN(rows, raw_base);
+        using RowsStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
+        using RowsShape = Shape<1, 1, 1, VEC_KEYS, row_bytes>;
+        GlobalTensor<uint8_t, RowsShape, RowsStride> input(
+            cache + (int64_t)first_index * row_bytes, RowsShape(),
+            RowsStride(1, 1, 1, (int64_t)index_step * row_bytes, 1));
+        if constexpr (row_bytes == 320) TLOAD<pto::TLoadL2Hint::NormalLastVictim>(rows, input);
+        else TLOAD(rows, input);
+        return;
+    }
+    for (int row = 0; row < VEC_KEYS; row += 2) {
+        const int a = indices[row];
+        const int b = indices[row + 1];
+        const int first = a < b ? a : b;
+        const int second = a < b ? b : a;
+        if (first >= 0 && second > first) {
+            Tile<TileType::Vec, uint8_t, 2, 544, BLayout::RowMajor, 2, row_bytes> pair;
+            TASSIGN(pair, raw_base + row * 544);
+            using PairStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
+            using PairShape = Shape<1, 1, 1, 2, row_bytes>;
+            GlobalTensor<uint8_t, PairShape, PairStride> input(
+                cache + (int64_t)first * row_bytes, PairShape(),
+                PairStride(1, 1, 1, (int64_t)(second - first) * row_bytes, 1));
+            if constexpr (row_bytes == 320) TLOAD<pto::TLoadL2Hint::NormalLastVictim>(pair, input);
+            else TLOAD(pair, input);
+        } else {
+            for (int index = 0; index < 2; ++index) {
+                const int physical = index == 0 ? a : b;
+                if (physical < 0) continue;
+                Vec<uint8_t, 1, row_bytes> value;
+                TASSIGN(value, raw_base + (row + index) * 544);
+                GM<uint8_t, 1, row_bytes> input(cache + (int64_t)physical * row_bytes);
+                if constexpr (row_bytes == 320) TLOAD<pto::TLoadL2Hint::NormalLastVictim>(value, input);
+                else TLOAD(value, input);
+            }
+        }
+    }
+}
+
+__aicore__ inline void dequant_half_interleaved(__gm__ int64_t* args, const TileTask& task, int half) {
+    const int lane = get_sub_block_id(args);
+    const int ring = half;
+    const int raw_base = RAW_UB + ring * RAW_STRIDE;
+    const int id_base = GATHER_ID_UB + ring * GATHER_ID_STRIDE;
+    const int kv_base = half == 0 ? KV_LOWER_BASE : KV_UPPER_BASE;
+    NzChunk nz[2];
+    TASSIGN(nz[0], NZ_UB + 0 * NZ_STRIDE);
+    TASSIGN(nz[1], NZ_UB + 1 * NZ_STRIDE);
+    Mat<KEY_HALF, DIM> kv;
+    TASSIGN(kv, kv_base);
+    wait_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW0 + ring));
+    for (int chunk = 0; chunk < 2; ++chunk) {
+        ChunkIds ids;
+        Vec<uint8_t, 16, 544> packed_rows;
+        TASSIGN(ids, id_base + chunk * 16 * (int)sizeof(int32_t));
+        TASSIGN(packed_rows, raw_base + chunk * 16 * 544);
+        if (half == 1) wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ0 + chunk));
+        if (task.compressed) {
+            sparse_dequant::decode_nz<true, NzChunk, decltype(packed_rows), ChunkIds>(
+                nz[chunk].data(), packed_rows.data(), ids.data());
+        } else {
+            sparse_dequant::decode_nz<false, NzChunk, decltype(packed_rows), ChunkIds>(
+                nz[chunk].data(), packed_rows.data(), ids.data());
+        }
+        set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(EV_NZ0 + chunk));
+        wait_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(EV_NZ0 + chunk));
+        TINSERT(kv, nz[chunk], lane * VEC_KEYS + chunk * 16, 0);
+        if (half == 0) set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ0 + chunk));
+    }
+}
+
+template <int Parts>
+#ifdef MK1_STRIDED_FALLBACK
+__aicore__ inline void attend_vector_single_small(__gm__ int64_t* args, int forced_tile = -1) {
+    TileTask task;
+    if (forced_tile >= 0) {
+        constexpr int parts = Parts;
+        task.ordinal = 0;
+        task.token = forced_tile / parts;
+        task.part = forced_tile - task.token * parts;
+        task.query = 0;
+        task.query_slot = 0;
+        task.first = true;
+        task.last = true;
+        task.compressed = task.part * TILE_KEYS >= args[ARG_WINDOW_KEYS];
+        task.partial_slot = forced_tile;
+    } else {
+        const WorkPlan plan = work_plan<Parts, true, false, true>(args);
+        if (plan.tiles == 0) {
+#ifdef SPARSE_AFTER_Q_LOAD_HOOK
+            SPARSE_AFTER_Q_LOAD_HOOK(args);
+#endif
+            return;
+        }
+        task = make_task<Parts, true, false, true>(args, plan, 0);
+    }
+#else
+__aicore__ inline void attend_vector_single_small(__gm__ int64_t* args) {
+    const WorkPlan plan = work_plan<Parts, true, false, true>(args);
+    if (plan.tiles == 0) {
+#ifdef SPARSE_AFTER_Q_LOAD_HOOK
+        SPARSE_AFTER_Q_LOAD_HOOK(args);
+#endif
+        return;
+    }
+    const TileTask task = make_task<Parts, true, false, true>(args, plan, 0);
+#endif
+    const int lane = get_sub_block_id(args);
+    constexpr int FLAG_KV_LO_READY = FLAG_KV_READY + 1;
+
+    // 1. ONE fused dcci + dsb(DSB_DDR) covering BOTH halves' index lines!
+    const int source = task.compressed ? ARG_COMPRESSED_INDICES : ARG_WINDOW_INDICES;
+    const int base_col = task.compressed ? task.part * TILE_KEYS - args[ARG_WINDOW_KEYS] : task.part * TILE_KEYS;
+    auto base_indices = data<int32_t>(args, source) + (int64_t)task.token * row_stride(args, source) + base_col;
+    auto idx0 = base_indices + lane * VEC_KEYS;
+    auto idx1 = base_indices + KEY_HALF + lane * VEC_KEYS;
+    constexpr uint64_t cache_line_bytes = 64;
+    const uint64_t first_line = reinterpret_cast<uint64_t>(idx0) & ~(cache_line_bytes - 1);
+    const uint64_t last_line = reinterpret_cast<uint64_t>(idx1 + VEC_KEYS - 1) & ~(cache_line_bytes - 1);
+    for (uint64_t line = first_line; line <= last_line; line += cache_line_bytes) {
+        dcci(reinterpret_cast<__gm__ void*>(line), cache_line_t::SINGLE_CACHE_LINE);
+    }
+    dsb(DSB_DDR);
+
+    // 2. Issue gather_half(0), gather_half(1), and (on AIV0) SoftmaxIds BACK-TO-BACK into PIPE_MTE2!
+    GatherIds ids0, ids1;
+    TASSIGN(ids0, GATHER_ID_UB + 0 * GATHER_ID_STRIDE);
+    TASSIGN(ids1, GATHER_ID_UB + 1 * GATHER_ID_STRIDE);
+    GM<int32_t, 1, VEC_KEYS> gm_ids0(idx0);
+    GM<int32_t, 1, VEC_KEYS> gm_ids1(idx1);
+    TLOAD(ids0, gm_ids0);
+    if (task.compressed) gather_rows_nodcci<true>(data<uint8_t>(args, ARG_COMPRESSED), idx0, RAW_UB + 0 * RAW_STRIDE);
+    else gather_rows_nodcci<false>(data<uint8_t>(args, ARG_WINDOW), idx0, RAW_UB + 0 * RAW_STRIDE);
+    set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW0));
+
+    TLOAD(ids1, gm_ids1);
+    if (task.compressed) gather_rows_nodcci<true>(data<uint8_t>(args, ARG_COMPRESSED), idx1, RAW_UB + 1 * RAW_STRIDE);
+    else gather_rows_nodcci<false>(data<uint8_t>(args, ARG_WINDOW), idx1, RAW_UB + 1 * RAW_STRIDE);
+    set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW1));
+
+    if (lane == 0) {
+        SoftmaxIds sm_ids;
+        TASSIGN(sm_ids, SOFTMAX_ID_UB);
+        GM<int32_t, 1, TILE_KEYS> sm_ids_gm(base_indices);
+        TLOAD(sm_ids, sm_ids_gm);
+        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_SOFTMAX_ID));
+    }
+
+    // 3. Dequant half 0 -> immediately wake AIC for QK_lo!
+    dequant_half_interleaved(args, task, 0);
+    set_intra_block(PIPE_MTE3, FLAG_KV_LO_READY);
+
+    // 4. Dequant half 1 (overlapped with AIC QK_lo!) -> wake AIC for QK_hi!
+    dequant_half_interleaved(args, task, 1);
+    set_intra_block(PIPE_MTE3, FLAG_KV_READY);
+
+    // 5. AIV1 has 0 live heads (LOCAL_H <= 8): exit immediately!
+    if (lane != 0) {
+        pipe_barrier(PIPE_ALL);
+        return;
+    }
+
+    // 6. AIV0: single-pass bit-exact softmax -> P_L1 -> pipelined channel 0/1 partial stores!
+    Score score;
+    TASSIGN(score, SCORE_UB);
+    SoftmaxIds sm_ids;
+    TASSIGN(sm_ids, SOFTMAX_ID_UB);
+    State maximum, denominator;
+    TASSIGN(maximum, MAX_STATE_UB);
+    TASSIGN(denominator, DEN_STATE_UB);
+    PStaging weights;
+    TASSIGN(weights, P_STAGING_UB);
+    wait_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_SOFTMAX_ID));
+    wait_intra_block(PIPE_V, FLAG_SCORE_READY);
+    const uint16_t active_heads = local_heads(args);
+    sparse_softmax::update_single_tile<decltype(weights), decltype(score), decltype(sm_ids), decltype(maximum)>(
+        weights.data(), maximum.data(), denominator.data(), score.data(), sm_ids.data(), active_heads);
+    set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(EV_P_STAGE));
+    PTile p_l1;
+    TASSIGN(p_l1, P_L1);
+    wait_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(EV_P_STAGE));
+    TINSERT(p_l1, weights, 0, 0);
+    set_intra_block(PIPE_MTE3, FLAG_P_READY);
+
+    // Store channel 0 (+ max/den) and channel 1 back-to-back without stalling between them!
+    const int64_t slot_stride = row_stride(args, ARG_PARTIALS);
+    const int64_t stat_base = slot_stride - 128;
+    auto base = data<float>(args, ARG_PARTIALS) + (int64_t)task.partial_slot * slot_stride;
+    using Base = BaseShape2D<float, CUBE_HEADS, DIM>;
+    using Shape256 = TileShape2D<float, DYNAMIC, 256>;
+    wait_intra_block(PIPE_MTE3, FLAG_PV_READY);
+    {
+        Tile<TileType::Vec, float, VEC_HEADS, 256, BLayout::RowMajor, DYNAMIC, 256> ch0(active_heads);
+        TASSIGN(ch0, 0 * PV_CHANNEL_BYTES);
+        GlobalTensor<float, Shape256, Base> num0(base, Shape256(active_heads, 256));
+        TSTORE(num0, ch0);
+        GM<float, 1, VEC_HEADS> max_gm(base + stat_base);
+        GM<float, 1, VEC_HEADS> den_gm(base + stat_base + CUBE_HEADS);
+        TSTORE(max_gm, maximum);
+        TSTORE(den_gm, denominator);
+    }
+    wait_intra_block(PIPE_MTE3, FLAG_PV_READY + 1);
+    {
+        Tile<TileType::Vec, float, VEC_HEADS, 256, BLayout::RowMajor, DYNAMIC, 256> ch1(active_heads);
+        TASSIGN(ch1, 1 * PV_CHANNEL_BYTES);
+        GlobalTensor<float, Shape256, Base> num1(base + 256, Shape256(active_heads, 256));
+        TSTORE(num1, ch1);
+    }
+    pipe_barrier(PIPE_MTE3);
     pipe_barrier(PIPE_ALL);
 }
 #endif
@@ -1198,6 +1691,7 @@ void simulate_attention(__gm__ int64_t* args) {
 #endif
 }  // namespace
 
+#ifndef SPARSE_GATHER_NO_ENTRY
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     // ABI: O, Q, sink, W, C, Wi, Ci, partials; tokens, heads, Wkeys, Ckeys, balanced.
 #if defined(__CPU_SIM) && defined(__DAV_VEC__)
@@ -1219,8 +1713,18 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         attend_cube<5, false>(args);
     }
 #else
-    // All split modes use the same balanced cube work plan.
-    if (args[ARG_BALANCED]) {
+    const int heads = valid_heads_of(args);
+    if (args[ARG_BALANCED] == 4 && parts == 5 && heads > 0 && heads <= SMALL_LIVE_HEADS &&
+        args[ARG_TOKENS] * 5 <= get_block_num(args)) {
+        attend_cube_single_small<5>(args);
+    } else if ((args[ARG_BALANCED] == 3 || args[ARG_BALANCED] == 4) && parts == 5 &&
+        heads > 0 && heads <= SMALL_LIVE_HEADS) {
+        // AIV0 owns every live head and keeps the existing UB pitches. Both lanes still stage KV.
+        attend_cube<5, true, false, SMALL_CUBE_HEADS, true>(args);
+    } else if (args[ARG_BALANCED] == 3 || args[ARG_BALANCED] == 4) {
+        if (parts == 5) attend_cube<5, true, false, CUBE_HEADS, true>(args);
+        else attend_cube<0, true, false, CUBE_HEADS, true>(args);
+    } else if (args[ARG_BALANCED]) {
         if (parts == 5) attend_cube<5, true>(args);
         else attend_cube<0, true>(args);
     } else {
@@ -1247,7 +1751,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
 #else
     if (args[ARG_BALANCED] == 4) {
-        if (parts == 5 && (CUBE_HEADS != 32 || get_block_num(args) == args[ARG_TOKENS] * parts)) {
+        const int heads = valid_heads_of(args);
+        if (parts == 5 && heads > 0 && heads <= SMALL_LIVE_HEADS &&
+            args[ARG_TOKENS] * 5 <= get_block_num(args)) {
+            attend_vector_single_small<5>(args);
+        } else if (parts == 5) {
             attend_vector<5, true, false, true, false>(args);
         } else {
             attend_vector<0, true, false, true, false>(args);
@@ -1260,7 +1768,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
         const int block = get_block_idx(args);
         const int half = get_sub_block_id(args);
         const int head = half * VEC_HEADS;
-        if (block % parts == 0 && head < args[ARG_HEADS]) {
+        if (block < args[ARG_TOKENS] * parts && block % parts == 0 && head < args[ARG_HEADS]) {
             auto flags = ready_flags_split(args);
             for (int p = 1; p < parts; ++p) {
                 auto ready = flags + 2 * (block + p) + half;
@@ -1298,3 +1806,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
 #endif
 }
+#endif

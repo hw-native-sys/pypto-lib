@@ -20,10 +20,10 @@ if __name__ == "__main__" and not __package__:
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from .comm_mesh import clear_mesh_signals
+from .comm_mesh import clear_counter_signals
 from .config import D, DSPARK_QUERY_WIDTH, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP
 from .markov import MARKOV_RANK, _markov_scores
-from .vocab_argmax import WINNER_WORDS, exchange_winners, fold_winner_records, vocab_panel_winner
+from .vocab_argmax import WINNER_WORDS, exchange_target_winners, fold_winner_records, vocab_panel_winner
 
 VOCAB = FLASH.vocab_size
 SAMPLED_IDS_PAD = 8
@@ -32,7 +32,7 @@ VOCAB_TILE = 160
 PUBLISH_TILE = 3232
 K_TILE = 256
 # Gather and project the vocabulary with independent column widths.
-PROJECT_TILE = 128
+PROJECT_TILE = 256
 # Both arms of the device-dependent exchange are lowered. Keep the TP8
 # tail independent of the wider TP2 and TP4 shards.
 TP8_EXCHANGE_TAIL = VOCAB // 8 - 7 * 2048
@@ -42,19 +42,24 @@ LAST_WIDTH = VOCAB_PER_TP - LAST_TILE * PROJECT_TILE
 VALIDATION_ROWS = TP_SIZE
 ARGMAX_SHARDS = 8
 ARGMAX_PANEL = (VOCAB_PER_TP + ARGMAX_SHARDS * 64 - 1) // (ARGMAX_SHARDS * 64) * 64
+LM_K_L1 = 256
+LM_K_L0 = 64
 
 
 @pl.jit.inline
-def _lm_project_tile(
-    selected: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+def _lm_project_tile_pinned(
+    a_full: pl.Tile[[T_PAD, D], pl.BF16, pl.Mem.Mat], weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
     col: pl.Scalar[pl.INDEX], width: pl.constexpr,
 ):
-    """Project one contiguous panel of the local NZ weight shard."""
+    """Project one NZ vocabulary panel using L1-pinned activation and double-buffered K256 weight tiles."""
     acc = pl.create_tile([T_PAD, width], dtype=pl.FP32, target_memory=pl.Mem.Acc)
-    for k in pl.pipeline(0, D, K_TILE, stage=2):
-        a = pl.load(selected, [0, k], [T_PAD, K_TILE], target_memory=pl.Mem.Mat)
-        b = pl.load(weight, [k, col], [K_TILE, width], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-        acc = pl.tile.matmul_acc(acc, a, b, init_cond=k == 0)
+    for k in pl.pipeline(0, D, LM_K_L1, stage=2):
+        b_l1 = pl.load(weight, [k, col], [LM_K_L1, width], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        for inner in pl.pipeline(LM_K_L1 // LM_K_L0, stage=2):
+            k_l0 = inner * LM_K_L0
+            left = pl.tile.extract(a_full, 0, k + k_l0, [T_PAD, LM_K_L0], target_memory=pl.Mem.Left)
+            right = pl.tile.extract(b_l1, k_l0, 0, [LM_K_L0, width], target_memory=pl.Mem.Right)
+            acc = pl.tile.matmul_acc(acc, left, right, init_cond=(k == 0 and inner == 0))
     return acc
 
 
@@ -68,15 +73,25 @@ def lm_head_project(hidden: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.B
         if source >= 0 and source < pl.tensor.dim(hidden, 0):
             value = pl.load(hidden, [source, 0], [1, D])
         pl.store(value, [row, 0], selected)
-    project_workers = pl.min(32, pl.system.available_cluster_count())
+    return lm_head_project_padded(selected, weight, shard, offset)
+
+
+@pl.jit.inline(auto_scope=False)
+def lm_head_project_padded(
+    selected: pl.Tensor, weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+    shard: pl.Tensor, offset: pl.Scalar[pl.INDEX],
+):
+    """Project pre-padded BF16 rows across the local vocabulary shard."""
+    project_workers = pl.max(1, pl.min(32, pl.system.available_cluster_count()))
     for worker in pl.spmd(project_workers, name_hint="lm_head_project"):
+        a_full = pl.load(selected, [0, 0], [T_PAD, D], target_memory=pl.Mem.Mat)
         for tile in pl.range(worker, LAST_TILE, pl.tile.get_block_num()):
             col = tile * PROJECT_TILE
-            acc = _lm_project_tile(selected, weight, col, PROJECT_TILE)
+            acc = _lm_project_tile_pinned(a_full, weight, col, PROJECT_TILE)
             pl.store(acc, [0, offset + col], shard)
         if worker == LAST_TILE % pl.tile.get_block_num():
             start = LAST_TILE * PROJECT_TILE
-            tail = _lm_project_tile(selected, weight, start, LAST_WIDTH)
+            tail = _lm_project_tile_pinned(a_full, weight, start, LAST_WIDTH)
             pl.store(tail, [0, offset + start], shard)
 
     return shard
@@ -167,7 +182,7 @@ def lm_head_greedy(
         records = pl.load(panels, [row * ARGMAX_SHARDS, 0], [ARGMAX_SHARDS, WINNER_WORDS])
         best = fold_winner_records(records, ARGMAX_SHARDS, ARGMAX_SHARDS)
         pl.store(best, [row, 0], local)
-    return exchange_winners(local, window, signal, rank, 0, rows, winners)
+    return exchange_target_winners(local, window, signal, rank, rows, winners)
 
 
 @pl.jit.inline
@@ -177,6 +192,31 @@ def publish_first_logit(shard: pl.Tensor, window: pld.DistributedTensor, rank: p
         pld.tensor.put(dst=window, peer=peer, src=shard, dst_offsets=[0, rank * VOCAB_PER_TP],
                        src_offsets=[0, 0], shape=[1, VOCAB_PER_TP], chunk_rows=1, chunk_cols=PUBLISH_TILE)
     return window
+
+
+@pl.jit.inline
+def clear_all_decode_signals(
+    committed: pl.Tensor,
+    mesh_signal: pld.DistributedTensor,
+    engram_signal: pld.DistributedTensor,
+    target: pld.DistributedTensor,
+    draft: pld.DistributedTensor,
+):
+    """Reset all decode step completion counters in a single task."""
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_all_decode_signals"):
+        anchor = pl.read(committed, [0])
+        for peer in pl.range(TP_SIZE):
+            pl.write(mesh_signal, [peer, 0], pl.cast(0, pl.INT32))
+            pl.write(mesh_signal, [peer, 8], pl.cast(0, pl.INT32))
+            if TP_SIZE == 8:
+                pl.write(mesh_signal, [peer, 16], pl.cast(0, pl.INT32))
+                pl.write(mesh_signal, [peer, 24], pl.cast(0, pl.INT32))
+            pl.write(engram_signal, [peer, 0], pl.cast(0, pl.INT32))
+            pl.write(target, [peer, 0], pl.cast(0, pl.INT32))
+        for slot in pl.range(DSPARK_QUERY_WIDTH * TP_SIZE):
+            pl.write(draft, [slot, 0], pl.cast(0, pl.INT32))
+        pl.write(committed, [0], anchor)
+    return committed
 
 
 @pl.jit.inline
@@ -223,9 +263,9 @@ def logits_rank(
     with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_proposal_scores", sync_start=True):
         scores = _markov_scores(logits, embedding, w2, scores, pl.cast(0, pl.INDEX))
     anchor = pl.reshape(scores, [T_PAD * VOCAB])
-    clear_mesh_signals(anchor, signal, TP_SIZE)
-    clear_mesh_signals(pl.reshape(target, [T_PAD * VOCAB]), target_signal, TP_SIZE)
-    clear_mesh_signals(pl.reshape(draft, [T_PAD * VOCAB]), draft_signal, TP_SIZE)
+    clear_counter_signals(anchor, signal)
+    clear_counter_signals(pl.reshape(target, [T_PAD * VOCAB]), target_signal)
+    clear_counter_signals(pl.reshape(draft, [T_PAD * VOCAB]), draft_signal)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_winner_signals"):
         winner = pl.read(winners, [0, 1])
         for peer in pl.range(TP_SIZE):

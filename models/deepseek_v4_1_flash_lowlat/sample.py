@@ -809,6 +809,18 @@ def normalize_markov_row(
     return proposal_probs
 
 
+@pl.jit.inline(auto_scope=False)
+def greedy_row_decision(winners: pl.Tensor, row_proposals: pl.Tensor, row: pl.Scalar[pl.INDEX]):
+    token = pl.read(winners, [row, 1])
+    flag = pl.cast(0, pl.INT32)
+    if pl.read(row_proposals, [row, 1]) >= 0:
+        proposal = pl.read(row_proposals, [row, 0])
+        flag = pl.cast(-1, pl.INT32)
+        if token == proposal:
+            flag = pl.cast(1, pl.INT32)
+    return token, flag
+
+
 @pl.jit.inline
 def dspark_verify_greedy(
     winners: pl.Tensor, active_widths: pl.Tensor, row_proposals: pl.Tensor,
@@ -816,13 +828,7 @@ def dspark_verify_greedy(
 ):
     for row in pl.spmd(rows, name_hint="dspark_verify_greedy"):
         if row < pl.max(1, pl.read(active_widths, [0])):
-            token = pl.read(winners, [row, 1])
-            flag = pl.cast(0, pl.INT32)
-            if pl.read(row_proposals, [row, 1]) >= 0:
-                proposal = pl.read(row_proposals, [row, 0])
-                flag = pl.cast(-1, pl.INT32)
-                if token == proposal:
-                    flag = pl.cast(1, pl.INT32)
+            token, flag = greedy_row_decision(winners, row_proposals, row)
             decision = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
             pl.write(decision, [0, 0], token)
             pl.write(decision, [0, 1], flag)
