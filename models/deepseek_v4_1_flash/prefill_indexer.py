@@ -288,6 +288,16 @@ def prefill_index_query(
 
 
 @pl.jit.inline(auto_scope=False)
+def dense_prefill_keys(main_slots: pl.Tensor, index_cache: pl.Tensor, index_block_table: pl.Tensor):
+    """Bound one query's relative scores by its own request's page table."""
+    # Sizing a row for the whole batch shrinks the query tile to 256 for
+    # eight 128K requests. At 32K, the 128 projection tasks alone would
+    # consume all of the following HC task's dependency slots.
+    per_request = pl.tensor.dim(index_block_table, 1) * pl.tensor.dim(index_cache, 1)
+    return pl.min(pl.tensor.dim(main_slots, 0), per_request)
+
+
+@pl.jit.inline(auto_scope=False)
 def dense_prefill_tile(keys: pl.Scalar[pl.INDEX]):
     """Budget 512 MiB for BF16 scores, keeping query slices aligned to the M256 projection."""
     width = pl.max(256, (pl.min(keys, MAX_REQUEST_KEYS) + 255) // 256 * 256)
@@ -305,7 +315,7 @@ def _prefill_dense_logits(
     ks: pl.Tensor,
     ke: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    num_kv_tokens: pl.Scalar[pl.INT32],
+    max_row_keys: pl.Scalar[pl.INDEX],
     split_kv: pl.constexpr,
 ):
     """Run the dense FP4 MQA kernel; returns (logits, scored task id).
@@ -314,8 +324,9 @@ def _prefill_dense_logits(
     so the scorer consumes them in place without a packing task.
     """
     tokens = num_tokens
-    # Stores are relative to ks. Only the scheduler needs the aggregate key count.
-    logits_width = (pl.min(num_kv_tokens, MAX_REQUEST_KEYS) + 255) // 256 * 256
+    # Scores start at column zero for each request. The scheduler still addresses the entire gathered KV.
+    num_kv_tokens = pl.cast(pl.tensor.dim(kv, 0), pl.INT32)
+    logits_width = (pl.min(max_row_keys, MAX_REQUEST_KEYS) + 255) // 256 * 256
     logits = pl.create_tensor([tokens, logits_width], dtype=pl.BF16)
     # Only C1A shares a query block across groups. C2A retains the Q-only launch and kernel.
     blocks = pl.max(1, (tokens + 15) // 16)
@@ -348,7 +359,7 @@ def score_prefill_dense_native(
     klen: pl.Tensor,
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    num_kv_tokens: pl.Scalar[pl.INT32],
+    max_row_keys: pl.Scalar[pl.INDEX],
 ):
     """Dense BF16 logits over ``[ks, ke)`` then token TopK returning gathered positions (``offset = ks``).
 
@@ -356,7 +367,7 @@ def score_prefill_dense_native(
     """
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
     logits, scored = _prefill_dense_logits(
-        query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, num_kv_tokens, split_kv=False,
+        query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, max_row_keys, split_kv=False,
     )
     with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]) as selected:
         _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
@@ -376,7 +387,7 @@ def score_prefill_dense_pool_native(
     pool_ids: pl.Tensor,
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    num_kv_tokens: pl.Scalar[pl.INT32],
+    max_row_keys: pl.Scalar[pl.INDEX],
 ):
     """Select token TopK (``offset = ks``) and the Reindex block pool independently from dense logits.
 
@@ -384,13 +395,13 @@ def score_prefill_dense_pool_native(
     """
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
     logits, scored = _prefill_dense_logits(
-        query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, num_kv_tokens, split_kv=True,
+        query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, max_row_keys, split_kv=True,
     )
     # MLA consumes token IDs directly. The independent block pool is first needed by Reindex.
     with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]) as selected:
         _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
     # Include the partial block at the causal boundary.
-    row_keys = pl.min(num_kv_tokens, MAX_REQUEST_KEYS)
+    row_keys = pl.min(max_row_keys, MAX_REQUEST_KEYS)
     block_count = pl.max(1, (row_keys + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE)
     block_width = (block_count + 511) // 512 * 512
     block_scores = pl.create_tensor([num_tokens, block_width], dtype=pl.BF16)

@@ -315,26 +315,32 @@ def index_candidate_pool_fixture(lengths: torch.Tensor) -> torch.Tensor:
     return pool
 
 
-def prefill_index_ring_heap(specs, default, *, reindex=False):
-    """Budget the whole HBG graph and the shared Prefill entry scope in TMR."""
+def prefill_attention_ring_heap(specs, *, reindex=False):
+    """Size standalone attention heaps from rank-local queries and the gathered KV extent."""
     sizes = {
         spec.name: spec.shape[1] for spec in specs
-        if spec.name in ("history_slots", "main_slots", "kv_write_slots", "index_ks")
+        if spec.name in ("history_slots", "main_slots", "kv_write_slots", "q_window_indices", "index_ks")
     }
     rows = sizes["history_slots"] + sizes["main_slots"] + sizes["kv_write_slots"]
-    width = (min(sizes["main_slots"], M.max_position_embeddings) + 255) // 256 * 256
-    if reindex:
-        width = M.candidate_topk_blocks * M.candidate_block_size
+    queries = sizes["q_window_indices"]
     # KV, merged INT32 indices, the FP8 mHC payload and its INT16 scale
     # pairs stay live together. Round up the row pitch and allow alignment
     # space for each allocation even at an exact power-of-two boundary.
-    queries = sizes["index_ks"]
-    pitch = (max(queries, sizes["kv_write_slots"]) + 3) // 4 * 4
+    padded_queries = (queries + 255) // 256 * 256
     entry = 2 * rows * M.head_dim + 4 * queries * (M.sliding_window + M.index_topk)
-    entry += pitch * (M.hidden_size + 2 * (M.hidden_size // 64)) + 4 * 512
+    entry += padded_queries * (M.hidden_size + 2 * (M.hidden_size // 64)) + 4 * 512
+    # Full and Reindex tile their queries. Reuse and SWA materialize all
+    # local BF16 queries, then the FP8 attention payload in a nested scope.
+    width = 0
+    if reindex:
+        width = M.candidate_topk_blocks * M.candidate_block_size
+    elif "index_ks" in sizes:
+        width = (min(sizes["main_slots"], M.max_position_embeddings) + 255) // 256 * 256
+    query_bytes = padded_queries * M.num_attention_heads * M.head_dim * 2
     # HBG allocates the graph in ring zero. TMR assigns scopes by depth.
-    graph = entry + 2 * queries * (width + 2 * M.num_attention_heads * M.head_dim)
-    return (max(default[0], 1 << graph.bit_length()), *(max(size, 1 << entry.bit_length()) for size in default[1:]))
+    graph = entry + 2 * queries * width + 2 * query_bytes
+    nested = entry if width else max(entry, query_bytes)
+    return (1 << max(30, graph.bit_length()),) + (1 << max(30, nested.bit_length()),) * 3
 
 
 def prefill_store_tail(slots, query_lens, window=128):

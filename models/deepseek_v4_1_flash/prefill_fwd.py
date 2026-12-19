@@ -63,7 +63,7 @@ from config import (
     BLOCK_SIZE, B_DYN, CACHE_ROWS_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN, INDEX_POOL_BLOCKS_DYN, ORI_BLOCKS_DYN,
     Q_START_DYN, STATE_BLOCKS_DYN,
     C2A_STORAGE_ROWS, COMPRESSED_CACHE_BYTES, STATE_CAPACITY, WINDOW_CACHE_BYTES,
-    LM_HEAD_TP_SIZE, MOE_TOKENS, PREFILL_MAX_TOKENS,
+    LM_HEAD_TP_SIZE, MOE_TOKENS,
     DSPARK_DRAFT_LAYERS, DSPARK_LAST_TARGET_LAYER, DSPARK_TARGET_LAYER_IDS,
 )
 from dspark_attn import prefill_dspark_kv
@@ -136,6 +136,9 @@ ROPE_DIM = M.qk_rope_head_dim
 if N_EXPERTS % 16:
     _shape_parser.error("--experts-per-rank must give a total expert count aligned to 16")
 _standalone_smoke = __name__ == "__main__" and not _shape_options.compile_only
+# The CLI compiler needs the large payloads' shapes. Keep page tables, row
+# counts and replay indices on the CPU to validate the requested workload.
+_FIXTURE_DEVICE = "meta" if __name__ == "__main__" and _shape_options.compile_only else "cpu"
 
 
 # Derive causal ranges while assigning CP rows. Serving still binds main_map.
@@ -175,7 +178,8 @@ MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspac
     RANKS, LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER, input_rows=LOCAL_CAPACITY,
 )
 
-SMOKE_RING_HEAP_BYTES = 4 * 1024**3
+# The host graph keeps the current HC state and attention temporaries live together.
+SMOKE_RING_HEAP_BYTES = max(4 * 1024**3, LOCAL_CAPACITY * 1024**2)
 DRAFT_CACHE_SENTINEL = 71
 
 
@@ -218,7 +222,7 @@ def prefill_attention(
     token_to_req_indices: pl.Tensor[[CAPACITY], pl.INT32],
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
     index_cache_scale: pl.Tensor,
-    c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
+    index_block_table: pl.Tensor,
     c1a_keys: pl.Tensor,
     c1a_key_scales: pl.Tensor,
     sparse_metadata: pl.Tensor,
@@ -242,7 +246,7 @@ def prefill_attention(
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
     pool_block_ids: pl.Tensor[[LOCAL_CAPACITY, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     topk_indices: pl.Tensor[[LOCAL_CAPACITY, INDEX_TOPK], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[CAPACITY, D], pl.BF16],
     output_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     output: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     local_tokens: pl.Scalar[pl.INT32],
@@ -282,7 +286,7 @@ def prefill_attention(
                 compressed_rope_cos, compressed_rope_sin, c2a_metadata,
                 token_to_req_indices, position_ids, query_start_loc,
                 state_block_table, state_cache,
-                compressed_cache, index_cache, c2a_index_block_table,
+                compressed_cache, index_cache, index_block_table,
                 q_hidden, output,
                 topk_indices,
                 mhc_payload=attn_payload, mhc_scales=attn_scales,
@@ -313,7 +317,7 @@ def prefill_attention(
                 index_ks, index_ke, index_klen,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 compressed_rope_cos, compressed_rope_sin, compressed_slots,
-                compressed_cache, index_cache, c1a_keys, c1a_key_scales,
+                compressed_cache, index_cache, index_block_table, c1a_keys, c1a_key_scales,
                 q_hidden, output,
                 topk_indices, pool_block_ids,
                 publish_compressed=False,
@@ -391,7 +395,7 @@ def prefill_attention_cp(
     token_to_req_indices: pl.Tensor[[CAPACITY], pl.INT32],
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
     index_cache_scale: pl.Tensor,
-    c2a_index_block_table: pl.Tensor[[B_DYN, C2A_TABLE_DYN], pl.INT32],
+    index_block_table: pl.Tensor,
     c1a_keys: pl.Tensor,
     c1a_key_scales: pl.Tensor,
     sparse_metadata: pl.Tensor,
@@ -415,7 +419,7 @@ def prefill_attention_cp(
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
     pool_block_ids: pl.Tensor[[LOCAL_CAPACITY, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     topk_indices: pl.Tensor[[LOCAL_CAPACITY, INDEX_TOPK], pl.INT32],
-    output_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    output_window: pld.DistributedTensor[[CAPACITY, D], pl.BF16],
     output_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     output: pl.Tensor[[LOCAL_CAPACITY, D], pl.BF16],
     local_tokens: pl.Scalar[pl.INT32],
@@ -461,7 +465,7 @@ def prefill_attention_cp(
                 compressed_rope_cos, compressed_rope_sin, compressed_slots,
                 token_to_req_indices, position_ids, query_start_loc,
                 state_block_table, state_cache,
-                compressed_cache, index_cache, c2a_index_block_table,
+                compressed_cache, index_cache, index_block_table,
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 output,
@@ -496,7 +500,7 @@ def prefill_attention_cp(
                 index_ks, index_ke, index_klen, local_tokens,
                 rope_cos, rope_sin, window_slots, num_tokens, window_cache,
                 compressed_rope_cos, compressed_rope_sin, compressed_slots,
-                compressed_cache, index_cache, c1a_keys, c1a_key_scales,
+                compressed_cache, index_cache, index_block_table, c1a_keys, c1a_key_scales,
                 output_window, output_arrived,
                 kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
                 output,
@@ -752,7 +756,7 @@ def prefill_fwd(
     logits: pl.Out[pl.Tensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
     sampled_ids: pl.Out[pl.Tensor[[B_DYN, 8], pl.INT32]],
     moe_workspace: pld.DistributedTensor,
-    attention_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
+    attention_window: pld.DistributedTensor[[CAPACITY, D], pl.BF16],
     attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     hc_window: pld.DistributedTensor[[LOCAL_CAPACITY, HC_WINDOW_WIDTH], pl.FP32],
     hc_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
@@ -1109,7 +1113,7 @@ def prefill_fwd(
                     q_positions[stage],
                     q_index_metadata[stage, 0], q_index_metadata[stage, 1], q_index_metadata[stage, 2],
                     attention_restore, window_cache[layer], c1a_cache, token_to_req_indices[stage],
-                    c1a_index, c1a_scale, c2a_index_block_table,
+                    c1a_index, c1a_scale, c1a_index_block_table,
                     c1a_keys, c1a_key_scales, sparse_metadata, compact_lens, pl.cast(layer == 24, pl.INT32),
                     position_ids[stage], compressed_cos, compressed_sin, c2a_metadata,
                     c1a_compressor_wkv, layer_compressor_wgate,
@@ -1293,7 +1297,7 @@ def l2_prefill_fwd(
     sampling_seeds: pl.Tensor[[B_DYN], pl.INT64],
     sampling_positions: pl.Tensor[[B_DYN], pl.INT32],
     moe_workspace: pld.DistributedTensor,
-    attention_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
+    attention_window: pld.DistributedTensor[[CAPACITY, D], pl.BF16],
     attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     hc_window: pld.DistributedTensor[[LOCAL_CAPACITY, HC_WINDOW_WIDTH], pl.FP32],
     hc_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
@@ -1471,7 +1475,7 @@ def l3_prefill_fwd(
     c1a_index_block_table.bind_dynamic(2, C1A_TABLE_DYN)
     query_start_loc.bind_dynamic(2, Q_START_DYN)
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-    attention_window_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+    attention_window_buffer = pld.alloc_window_buffer([CAPACITY, D], dtype=pl.BF16)
     attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
     hc_window_buffer = pld.alloc_window_buffer([LOCAL_CAPACITY, HC_WINDOW_WIDTH], dtype=pl.FP32)
     hc_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
@@ -1481,7 +1485,7 @@ def l3_prefill_fwd(
     head_logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        attention_window = pld.window(attention_window_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+        attention_window = pld.window(attention_window_buffer, [CAPACITY, D], dtype=pl.BF16)
         attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
         hc_window = pld.window(hc_window_buffer, [LOCAL_CAPACITY, HC_WINDOW_WIDTH], dtype=pl.FP32)
         hc_arrived = pld.window(hc_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
@@ -1613,7 +1617,7 @@ def l2_prefill_fwd_dspark(
     sampling_seeds: pl.Tensor[[B_DYN], pl.INT64],
     sampling_positions: pl.Tensor[[B_DYN], pl.INT32],
     moe_workspace: pld.DistributedTensor,
-    attention_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
+    attention_window: pld.DistributedTensor[[CAPACITY, D], pl.BF16],
     attention_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     hc_window: pld.DistributedTensor[[LOCAL_CAPACITY, HC_WINDOW_WIDTH], pl.FP32],
     hc_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
@@ -1823,7 +1827,7 @@ def l3_prefill_fwd_dspark(
     query_start_loc.bind_dynamic(2, Q_START_DYN)
     draft_window_cache.bind_dynamic(2, ORI_BLOCKS_DYN)
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-    attention_window_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+    attention_window_buffer = pld.alloc_window_buffer([CAPACITY, D], dtype=pl.BF16)
     attention_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
     hc_window_buffer = pld.alloc_window_buffer([LOCAL_CAPACITY, HC_WINDOW_WIDTH], dtype=pl.FP32)
     hc_arrived_buffer = pld.alloc_window_buffer([CP_SIZE, 1], dtype=pl.INT32)
@@ -1833,7 +1837,7 @@ def l3_prefill_fwd_dspark(
     head_logits_done_buffer = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        attention_window = pld.window(attention_window_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+        attention_window = pld.window(attention_window_buffer, [CAPACITY, D], dtype=pl.BF16)
         attention_arrived = pld.window(attention_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
         hc_window = pld.window(hc_window_buffer, [LOCAL_CAPACITY, HC_WINDOW_WIDTH], dtype=pl.FP32)
         hc_arrived = pld.window(hc_arrived_buffer, [CP_SIZE, 1], dtype=pl.INT32)
@@ -2077,14 +2081,16 @@ def prepare_prefill_inputs(
     def native_cache(name, shape, dtype, fill=0):
         if cache_state is not None:
             value = cache_state[name]
-            if value.device.type != "cpu" or value.dtype != dtype:
-                raise ValueError(f"retained {name} must be a CPU tensor with the native cache dtype")
+            if value.device.type != _FIXTURE_DEVICE or value.dtype != dtype:
+                raise ValueError(
+                    f"retained {name} must be a {_FIXTURE_DEVICE.upper()} tensor with the native cache dtype"
+                )
             if tuple(value.shape) != shape or not value.is_contiguous():
                 raise ValueError(f"retained {name} must preserve the history layout and capacity")
             return value
         if dtype in (torch.float32, torch.bfloat16):
-            return torch.full(shape, float(fill), dtype=dtype)
-        value = torch.full(shape, fill, dtype=torch.uint8).view(dtype)
+            return torch.full(shape, float(fill), dtype=dtype, device=_FIXTURE_DEVICE)
+        value = torch.full(shape, fill, dtype=torch.uint8, device=_FIXTURE_DEVICE).view(dtype)
         if name in ("window_cache", "compressed_cache"):
             from quant import unpack_quantized_cache
 
@@ -2180,7 +2186,7 @@ def _pack_replay_fixture(values, lengths, replay_lens):
 
 def _balanced_prefill_bias(rank_values):
     """Pack deterministic routing biases by weight layer, stage and CP-local token row."""
-    bias = torch.zeros(RANKS, 2, MOE_TOKENS, N_EXPERTS, dtype=torch.float32)
+    bias = torch.zeros(RANKS, 2, MOE_TOKENS, N_EXPERTS, dtype=torch.float32, device=_FIXTURE_DEVICE)
     topk_lanes = torch.arange(TOPK)
     for rank, values in enumerate(rank_values):
         cp_rank = rank % CP_SIZE
@@ -2259,7 +2265,9 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
     for dp_rank, (group, prefixes) in enumerate(zip(lengths, starts)):
         count = sum(group)
         vocab_rows = max(1, CAPACITY) + 17
-        embedding_weight = torch.full((vocab_rows, D), 0.125 * (dp_rank + 1), dtype=torch.bfloat16)
+        embedding_weight = torch.full(
+            (vocab_rows, D), 0.125 * (dp_rank + 1), dtype=torch.bfloat16, device=_FIXTURE_DEVICE,
+        )
         positions = torch.arange(vocab_rows)
         embedding_weight[:, 0] = (positions % 64 + 1).float() / 512
         embedding_weight[:, 1] = (positions // 64).float() / 2048
@@ -2299,7 +2307,7 @@ def build_tensor_specs(args=None, *, dspark=False, retain_caches=None, max_seq_l
             values["draft_context_rope_cos"] = values["freqs_cos"][0, context_positions]
             values["draft_context_rope_sin"] = values["freqs_sin"][0, context_positions]
             draft_cache_shape = (DSPARK_DRAFT_LAYERS, *values["window_cache"].shape[1:])
-            values["draft_window_cache"] = torch.full(draft_cache_shape, DRAFT_CACHE_SENTINEL, dtype=torch.uint8)
+            values["draft_window_cache"] = values["window_cache"].new_full(draft_cache_shape, DRAFT_CACHE_SENTINEL)
         rank_values.extend([values] * CP_SIZE)
     hist_cap = max(v["history_slots"].shape[-1] for v in rank_values)
     main_cap = max(v["main_slots"].shape[-1] for v in rank_values)
