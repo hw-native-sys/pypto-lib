@@ -19,6 +19,17 @@ unset ASCEND_RT_VISIBLE_DEVICES
 export HF_HUB_OFFLINE=1 OMP_NUM_THREADS=4 TASK_QUEUE_ENABLE=1
 export VLLM_USE_V2_MODEL_RUNNER=0 VLLM_ENABLE_V1_MULTIPROCESSING=1 VLLM_WORKER_MULTIPROC_METHOD=spawn
 source "$here/python_env.sh"
+if [[ ${3:-smoke} == performance ]]; then
+    export QWEN_KERNEL_TPOT_LIMITS_MS
+    QWEN_KERNEL_TPOT_LIMITS_MS="$(cat "$output/limits.json")"
+    python "$here/performance.py" "$output" 2>&1 | tee "$output/performance.log"
+    if grep -Eq 'PyPTO kernel (shutdown did not complete safely|cleanup completed after an earlier submission error)' \
+        "$output/performance.log"; then
+        echo "PyPTO reported a shutdown error during performance sampling" >&2
+        exit 1
+    fi
+    exit 0
+fi
 for runtime in ${QWEN_SMOKE_RUNTIMES:-tmr hbg}; do
     for mode in ${QWEN_SMOKE_MODES:-eager capture}; do
         for scheduling in sync async; do

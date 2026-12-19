@@ -1,0 +1,131 @@
+name: Qwen vLLM Kernel on A3
+description: Build the pinned runtime and run either smoke qualification or the daily TPOT guard.
+inputs:
+  performance:
+    description: Run long async performance cases instead of the eight smoke cases.
+    default: 'false'
+    required: false
+runs:
+  using: composite
+  steps:
+    - name: Set up the pinned compiler
+      uses: ./.github/actions/setup-ci-job
+      with:
+        checkout-path: checkout-vllm
+        needs-device: 'true'
+        runtime-platform: a2a3
+        build-namespace: ${{ inputs.performance == 'true' && 'qwen-vllm-perf' || 'qwen-vllm-eager' }}
+        pip-cache-name: ${{ inputs.performance == 'true' && 'pip-qwen-vllm-perf' || 'pip-qwen-vllm-eager' }}
+        toolchain: bundle
+        torch-version: 'torch==2.10.0'
+    - name: Fetch vLLM
+      uses: actions/checkout@v4
+      with:
+        repository: vllm-project/vllm
+        ref: bc150f50299199599673614f80d12a196f377655
+        path: qwen-vllm
+        persist-credentials: false
+    - name: Fetch vLLM-Ascend
+      uses: actions/checkout@v4
+      with:
+        repository: vllm-project/vllm-ascend
+        ref: 367b8e62da799870a7476ce34f5f7658589a8aad
+        path: qwen-vllm-ascend
+        persist-credentials: false
+    - name: Build Lib decode artifacts and run the selected Kernel suite
+      working-directory: checkout-vllm
+      shell: bash
+      env:
+        PERFORMANCE: ${{ inputs.performance }}
+      run: |
+        # Re-enter the same loader environment in TaskQueue. Re-sourcing
+        # CANN/ATB on top of their inherited paths changes the cache identity.
+        base_ld_path="${LD_LIBRARY_PATH:-}"
+        base_python_path="${PYTHONPATH:-}"
+        source activate.sh
+        : "${PYPTO_QWEN3_MODEL_DIR:?Configure Qwen3-14B weights on this runner}"
+        scripts="$PWD/.github/scripts/qwen-vllm-kernel"
+        output="$PWD/build_output/qwen-vllm-kernel-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        simpler="$PYPTO_SRC/runtime"
+        vllm="$GITHUB_WORKSPACE/qwen-vllm"
+        ascend="$GITHUB_WORKSPACE/qwen-vllm-ascend"
+        atb_env="${PYPTO_VLLM_ATB_ENV:-/usr/local/Ascend/nnal/atb/set_env.sh}"
+        mkdir -p "$output"
+        {
+          printf 'lib %s\n' "$(git rev-parse HEAD)"
+          printf 'pypto %s\n' "$(git -C "$PYPTO_SRC" rev-parse HEAD)"
+          printf 'simpler %s\n' "$(git -C "$simpler" rev-parse HEAD)"
+          printf 'runtime pto-isa %s\n' "$(cat "$simpler/pto_isa.pin")"
+          printf 'vllm %s\n' "$(git -C "$vllm" rev-parse HEAD)"
+          printf 'vllm-ascend %s\n' "$(git -C "$ascend" rev-parse HEAD)"
+        } > "$output/source-revisions.log"
+        if [[ -z ${PYPTO_VLLM_ATB_ENV:-} && ! -r "$atb_env" ]]; then
+          # vLLM-Ascend's A3 worker needs ATB. Unpack the vendor runtime in
+          # this job's output when it is absent from the runner image.
+          nnal=Ascend-cann-nnal_9.0.0_linux-aarch64.run
+          (
+            export TMPDIR="$output"
+            curl --fail --location --retry 2 --retry-all-errors --max-time 300 \
+              --referer https://www.hiascend.com/ --output "$output/$nnal" \
+              "https://ascend-repo.obs.cn-east-2.myhuaweicloud.com/CANN/CANN%209.0.0/$nnal"
+            bash "$output/$nnal" --quiet --noexec --extract="$output/nnal"
+            bash "$output/nnal/run_package/Ascend-cann-atb_9.0.0_linux-aarch64.run" \
+              --quiet --noexec --extract="$output/atb"
+          ) |& tee "$output/atb-setup.log"
+          atb_env="$output/atb/atb/set_env.sh"
+        fi
+        if [[ ! -r "$atb_env" ]]; then
+          echo "::error::ATB environment script not found: $atb_env"
+          exit 1
+        fi
+        source "$atb_env" --cxx_abi=1
+        export CC=gcc-15 CXX=g++-15
+        bash "$scripts/setup_runtime.sh" "$PYPTO_SRC" "$vllm" "$ascend" "$output" |& tee "$output/setup.log"
+        export XDG_CACHE_HOME="$output/cache"
+        suite=smoke
+        max_time=1200
+        options=()
+        if [[ "$PERFORMANCE" == true ]]; then
+          suite=performance
+          max_time=3000
+          options+=(--performance)
+          printf '%s' "${QWEN_KERNEL_TPOT_LIMITS_MS:-}" > "$output/limits.json"
+        fi
+        (
+          source "$output/venv/bin/activate"
+          source "$scripts/python_env.sh"
+          python "$scripts/validate_adapter.py"
+          python "$scripts/validate_capture_inputs.py"
+          python "$scripts/compile_decode.py" \
+            --model "$PYPTO_QWEN3_MODEL_DIR" --output "$output" "${options[@]}"
+        ) |& tee "$output/compile.log"
+        printf -v run_cmd 'export LD_LIBRARY_PATH=%q PYTHONPATH=%q && source %q && source %q --cxx_abi=1 && source %q && bash %q %q %q %q' \
+          "$base_ld_path" "$base_python_path" "$PWD/activate.sh" "$atb_env" \
+          "$output/venv/bin/activate" "$scripts/run_smoke.sh" "$simpler" "$output" "$suite"
+        task-submit --env PYPTO_QWEN3_MODEL_DIR --env PTOAS_ROOT --env XDG_CACHE_HOME --env CC --env CXX \
+          --device auto --device-num 1 --timeout 3600 --max-time "$max_time" --run "$run_cmd" |& tee "$output/task.log"
+    - name: Kill orphaned task-submit tasks
+      if: always()
+      uses: ./.github/actions/kill-orphaned-tasks
+      with:
+        checkout-path: checkout-vllm
+    - name: Publish Kernel TPOT summary
+      if: always() && inputs.performance == 'true'
+      working-directory: checkout-vllm
+      shell: bash
+      run: |
+        output="build_output/qwen-vllm-kernel-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        "$output/venv/bin/python" .github/scripts/qwen-vllm-kernel/performance.py "$output" --report >> "$GITHUB_STEP_SUMMARY"
+    - name: Upload Kernel results
+      if: always()
+      uses: actions/upload-artifact@v4
+      with:
+        name: qwen-vllm-kernel-a3
+        path: |
+          checkout-vllm/build_output/qwen-vllm-kernel-*/*.log
+          checkout-vllm/build_output/qwen-vllm-kernel-*/*-result.json
+    - name: Clean up build artifacts and runtime environment
+      if: always()
+      working-directory: checkout-vllm
+      shell: bash
+      run: rm -rf "build_output/qwen-vllm-kernel-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"

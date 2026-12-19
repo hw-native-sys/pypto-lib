@@ -397,6 +397,7 @@ class KernelWorker(NPUWorker):
             "native_prefills": self.model_runner.native_prefills,
             "failed": self.kernel_failed,
             "eager_timing": backend.eager_timing,
+            "capture_timing": self.vllm_config.additional_config["kernel"].get("capture_timing", False),
             "audited_steps": backend.audited_steps,
             "audited_address_ranges": backend.audited_address_ranges,
             "device_id": self.device.index,
@@ -498,7 +499,8 @@ class CaptureRunner(KernelRunner):
             return super()._model_forward(num_tokens_padded, input_ids, *args, **kwargs)
         if not self.record_only_verified or metadata.num_prefills or num_tokens_padded != BATCH:
             raise RuntimeError("expected a recorded graph for a full B16 decode step")
-        model.kernel.check_kv(table)
+        if not self.vllm_config.additional_config["kernel"].get("capture_timing", False):
+            model.kernel.check_kv(table)
         entry = self.model.concrete_aclgraph_entries[context.batch_descriptor]
         counter = entry._replay_counter
         counter.check(entry.aclgraph)
@@ -555,6 +557,10 @@ class CaptureWorker(KernelWorker):
                 entry.aclgraph.reset()
         wrapper.concrete_aclgraph_entries.clear()
         self.model_runner.record_only_verified = False
+        # The post-reset call reuses the final staged inputs. Audit them outside the timed interval.
+        if (self.vllm_config.additional_config["kernel"].get("capture_timing", False)
+                and self.model_runner.replays and not self.kernel_failed):
+            backend.check_kv(backend.values["block_table"].view(BATCH, TABLE_STRIDE))
         # An ordinary call retires the destroyed model before enqueueing.
         reentered = backend.audited_steps > 0 and not self.kernel_failed
         if reentered:

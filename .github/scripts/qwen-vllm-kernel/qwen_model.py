@@ -23,6 +23,7 @@ HEADS, HEAD_DIM, HIDDEN = M.num_kv_heads, M.head_dim, M.hidden
 PAGE, MAX_SEQ_LEN, PADDED_VOCAB = T.seq_tile, M.max_seq, M.vocab
 MIN_CACHE_PAGES = BATCH * ((3338 + 128 + PAGE - 1) // PAGE)
 SMOKE_CACHE_PAGES = MIN_CACHE_PAGES + 1  # vLLM reserves a null block.
+PERF_CACHE_PAGES = 512
 
 
 def normalize_library_path():
@@ -62,9 +63,9 @@ def validate_config(config, *, capture):
         overlap = kernel.get(f"{candidate}_overlap", False)
         if type(overlap) is not bool or (overlap and (candidate != mode or not scheduler.async_scheduling)):
             raise ValueError(f"{candidate}_overlap must be boolean and requires asynchronous {candidate}")
-    timing = kernel.get("eager_timing", False)
-    if type(timing) is not bool or (timing and not kernel.get("eager_overlap", False)):
-        raise ValueError("eager_timing must be boolean and requires eager_overlap")
+        timing = kernel.get(f"{candidate}_timing", False)
+        if type(timing) is not bool or (timing and not overlap):
+            raise ValueError(f"{candidate}_timing must be boolean and requires {candidate}_overlap")
     if scheduler.enable_chunked_prefill or scheduler.max_num_seqs != BATCH:
         raise ValueError("Kernel smoke requires unchunked B16 requests")
     if kernel.get("runtime") not in ("tmr", "hbg") or not kernel.get("cache"):
