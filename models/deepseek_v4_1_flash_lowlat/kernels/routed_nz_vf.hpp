@@ -30,8 +30,8 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
         vselr(highlut, lut, code);
         for (uint16_t panel = 0; panel < PANELS; ++panel) {
             for (uint16_t k = 0; k < BLOCKS; k += 2) {
-                RegTensor<uint8_t> a0, lo0, hi0, first0, second0;
-                RegTensor<uint8_t> a1, lo1, hi1, first1, second1;
+                RegTensor<uint8_t> a0, lo0, hi0;
+                RegTensor<uint8_t> a1, lo1, hi1;
                 uint32_t offset = (panel * BLOCKS + k) * 256;
                 vlds(a0, in, offset, NORM);
                 vlds(a1, in, offset + 256, NORM);
@@ -39,13 +39,10 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
                 vselr(hi0, highlut, a0);
                 vselr(lo1, lut, a1);
                 vselr(hi1, highlut, a1);
-                vintlv(first0, second0, lo0, hi0);
-                vintlv(first1, second1, lo1, hi1);
                 uint32_t off = panel * (ROWS + 1) * 32 + k * 512;
-                vsts(first0, out, off, NORM_B8, mask);
-                vsts(second0, out, off + 256, NORM_B8, mask);
-                vsts(first1, out, off + 512, NORM_B8, mask);
-                vsts(second1, out, off + 768, NORM_B8, mask);
+                // Interleave each low/high pair on the UB store.
+                vsts(lo0, hi0, out, off, INTLV_B8, mask);
+                vsts(lo1, hi1, out, off + 512, INTLV_B8, mask);
             }
         }
     }
@@ -70,8 +67,8 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
             uint32_t srcPanel = Twin ? (panel & 1) * 8 + panel / 2 : panel;
             uint32_t srcOffset = srcPanel * 2048;
             for (uint16_t k = 0; k < 8; k += 2) {
-                RegTensor<uint8_t> a0, lo0, hi0, first0, second0;
-                RegTensor<uint8_t> a1, lo1, hi1, first1, second1;
+                RegTensor<uint8_t> a0, lo0, hi0;
+                RegTensor<uint8_t> a1, lo1, hi1;
                 uint32_t offset = srcOffset + k * 256;
                 vlds(a0, in, offset, NORM);
                 vlds(a1, in, offset + 256, NORM);
@@ -79,13 +76,10 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
                 vselr(hi0, highlut, a0);
                 vselr(lo1, lut, a1);
                 vselr(hi1, highlut, a1);
-                vintlv(first0, second0, lo0, hi0);
-                vintlv(first1, second1, lo1, hi1);
                 uint32_t off = panel * 4096 + k * 512;
-                vsts(first0, out, off, NORM_B8, mask);
-                vsts(second0, out, off + 256, NORM_B8, mask);
-                vsts(first1, out, off + 512, NORM_B8, mask);
-                vsts(second1, out, off + 768, NORM_B8, mask);
+                // Interleave each low/high pair on the UB store.
+                vsts(lo0, hi0, out, off, INTLV_B8, mask);
+                vsts(lo1, hi1, out, off + 512, INTLV_B8, mask);
             }
         }
     }
