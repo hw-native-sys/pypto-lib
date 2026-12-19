@@ -1,0 +1,219 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+"""Run serial greedy requests on a single A5 DP8 / TP1 / EP8 host."""
+
+import argparse
+import json
+import os
+import re
+from importlib import metadata
+from pathlib import Path
+from time import perf_counter
+
+import torch.distributed as dist
+from v41_state import RANKS, ROWS, check_request
+
+
+def _arguments():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--worker-class", default="v41_worker.V41Worker", help="Mixed decode worker")
+    parser.add_argument("--model", type=Path, required=True)
+    parser.add_argument("--prompt", type=Path, action="append", required=True, help="One JSON array of token IDs")
+    parser.add_argument("--repeat", type=int, default=1)
+    parser.add_argument("--max-tokens", type=int, default=64)
+    parser.add_argument("--kv-bytes", type=int, default=1 << 30)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--reference", type=Path, help="Compare all generated IDs to this native run")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--native", action="store_true", help="Keep both prefill and decode in vLLM")
+    mode.add_argument("--decode", type=Path, help="Directory containing kernel.json")
+    parser.add_argument("--sha256", help="Trusted digest printed by prepare_v41.py")
+    parser.add_argument("--eager", action="store_true", help="Submit the PyPTO graph without capture")
+    parser.add_argument("--allow-requantize", action="store_true", help="Allow lossy conversion of tiny KV scales")
+    args = parser.parse_args()
+    if args.repeat < 1 or args.kv_bytes <= 0:
+        parser.error("Expected positive --repeat and --kv-bytes")
+    if args.native:
+        if args.eager or args.allow_requantize or args.sha256:
+            parser.error("PyPTO graph options require --decode")
+    else:
+        if not args.sha256 or not re.fullmatch("[0-9a-f]{64}", args.sha256):
+            parser.error("Mixed mode requires an independent --sha256")
+        os.environ.update(
+            DSPARK_V41_DECODE=str(args.decode.resolve(strict=True)),
+            DSPARK_V41_SHA256=args.sha256,
+            DSPARK_V41_MODE="eager" if args.eager else "capture",
+            DSPARK_V41_REQUANTIZE=str(int(args.allow_requantize)),
+        )
+    prompts = [json.loads(path.read_text()) for path in args.prompt]
+    for ids in prompts:
+        if not isinstance(ids, list):
+            parser.error("Expected a JSON array of token IDs")
+        check_request(ids, args.max_tokens)
+    args.worker = "auto" if args.native else args.worker_class
+    return args, prompts * args.repeat
+
+
+def _model(args):
+    from vllm import LLM
+
+    model = str(args.model.resolve(strict=True))
+    return LLM(
+        model=model, worker_cls=args.worker, distributed_executor_backend="external_launcher",
+        data_parallel_size=RANKS, data_parallel_size_local=RANKS, tensor_parallel_size=1,
+        enable_expert_parallel=True, enable_ep_weight_filter=True, seed=0, dtype="bfloat16",
+        quantization="deepseek_v4_fp8", block_size=128, all2all_backend="allgather_reducescatter",
+        language_model_only=True, max_num_seqs=1, max_model_len=256, max_num_batched_tokens=256,
+        enable_prefix_caching=False, enable_chunked_prefill=True, async_scheduling=True,
+        kv_cache_memory_bytes=args.kv_bytes, enforce_eager=True,
+        speculative_config={"model": model, "method": "dspark", "num_speculative_tokens": ROWS - 1},
+        engram_config={"cpu_offload": True, "dp_shared_memory": True},
+        additional_config={
+            "enable_flashcomm1": True, "enable_shared_expert_dp": True,
+            "multistream_engram_overlap": False, "multistream_dsv4_dsa_overlap": False,
+        },
+    )
+
+
+def _drive(engine, owner, prompt, params, request_id):
+    """Timestamp cumulative IDs once, where the offline engine exposes them."""
+    tokens, arrivals = [], []
+    reason = None
+    started = perf_counter()
+    if owner:
+        engine.add_request(request_id, {"prompt_token_ids": prompt}, params)
+    while engine.has_unfinished_requests():
+        outputs = engine.step()
+        elapsed = perf_counter() - started
+        for output in outputs:
+            if not owner or output.request_id != request_id:
+                raise RuntimeError("Unexpected DP request output")
+            if not output.outputs:
+                continue
+            result, = output.outputs
+            ids = list(result.token_ids)
+            if ids[:len(tokens)] != tokens:
+                raise RuntimeError("Non-cumulative V4.1 output")
+            arrivals.extend([elapsed] * (len(ids) - len(tokens)))
+            tokens = ids
+            reason = result.finish_reason
+    return tokens, arrivals, reason, perf_counter() - started, started
+
+
+def _generate(model, group, prompt, args, index, init_start):
+    from vllm import SamplingParams
+    from vllm.sampling_params import RequestOutputKind
+
+    if not args.native:
+        model.collective_rpc("start_v41", args=(args.max_tokens,))
+    owner = dist.get_rank(group) == 0
+    params = SamplingParams(
+        temperature=0, ignore_eos=True, max_tokens=args.max_tokens, detokenize=False,
+        output_kind=RequestOutputKind.CUMULATIVE,
+    )
+    dist.barrier(group=group)
+    tokens, arrivals, reason, elapsed, started = _drive(model.llm_engine, owner, prompt, params, str(index))
+    receipts = []
+    if not args.native:
+        gathered = [None] * RANKS
+        dist.all_gather_object(gathered, model.collective_rpc("finish_v41"), group=group)
+        receipts = [r for local in gathered for r in local]
+    if owner:
+        return {
+            "prompt_token_ids": prompt, "token_ids": tokens, "finish_reason": reason,
+            "arrival_seconds": arrivals, "elapsed_seconds": elapsed, "ranks": receipts,
+            "start_seconds": started - init_start,
+        }
+    return None
+
+
+def _check(results, args):
+    for req in results:
+        ids = req["token_ids"]
+        if len(ids) != args.max_tokens or req["finish_reason"] != "length":
+            raise ValueError("Unexpected output length or finish reason")
+        if args.native:
+            continue
+        ranks = sorted(req["ranks"], key=lambda r: r["rank"])
+        if [r["rank"] for r in ranks] != list(range(RANKS)):
+            raise ValueError("Missing or duplicate rank receipt")
+        counts = ranks[0]["accepted_counts"]
+        if any(r["accepted_counts"] != counts or r["generation"] != ranks[0]["generation"] for r in ranks):
+            raise ValueError("Inconsistent V4.1 rank results")
+        if (
+            any(type(n) is not int or not 1 <= n <= ROWS for n in counts)
+            or 1 + sum(counts) < len(ids) or (counts and 1 + sum(counts[:-1]) >= len(ids))
+        ):
+            raise ValueError("Inconsistent number of K3 steps")
+    if args.reference:
+        ref = json.loads(args.reference.read_text())
+        if ref["worker"] != "auto" or ref["mode"] != "native":
+            raise ValueError("Expected a --native reference")
+        if ref["checkpoint"] != args.checkpoint:
+            raise ValueError("Reference checkpoint differs from the loaded model")
+        for i, (expected, actual) in enumerate(zip(ref["results"], results, strict=True)):
+            if expected["finish_reason"] != actual["finish_reason"]:
+                raise ValueError(f"Finish reason mismatch at request {i}")
+            if actual["prompt_token_ids"] != expected["prompt_token_ids"]:
+                raise ValueError(f"Prompt mismatch at request {i}")
+            for j, (want, got) in enumerate(zip(expected["token_ids"], actual["token_ids"], strict=True)):
+                if want != got:
+                    raise ValueError(f"Request {i}, token {j} differs from native: expected {want}, got {got}")
+
+
+def _fingerprint(model):
+    """Use the same config, index and shard metadata as the Serving loader."""
+    from prepare_v41 import specialize
+    from pypto_serving.model.deepseek_v41.weight_loader import DecodeWeightLayout, source_fingerprint
+
+    layout = DecodeWeightLayout.from_lib(specialize("native_w13").target_fwd, tp_size=1)
+    return source_fingerprint(model, layout)
+
+
+def _versions():
+    versions = {}
+    for package in ("torch", "torch-npu", "pypto", "pypto-serving", "vllm", "vllm-ascend"):
+        try:
+            versions[package] = metadata.version(package)
+        except metadata.PackageNotFoundError:
+            versions[package] = None
+    return versions
+
+
+def main():
+    args, prompts = _arguments()
+    from vllm.distributed import get_dp_group
+
+    started = perf_counter()
+    model = _model(args)
+    ready = perf_counter() - started
+    try:
+        group = get_dp_group().cpu_group
+        if dist.get_world_size(group) != RANKS:
+            raise RuntimeError("Run with one process per A5 device and eight DP ranks")
+        owner = dist.get_rank(group) == 0
+        results = [_generate(model, group, prompt, args, i, started) for i, prompt in enumerate(prompts)]
+    finally:
+        model.llm_engine.engine_core.shutdown()
+    if owner:
+        args.checkpoint = _fingerprint(args.model)
+        report = {
+            "checkpoint": args.checkpoint,
+            "worker": args.worker, "sha256": args.sha256, "allow_requantize": args.allow_requantize,
+            "mode": "native" if args.native else os.environ["DSPARK_V41_MODE"],
+            "results": results, "versions": _versions(), "init_seconds": ready, "kv_bytes": args.kv_bytes,
+        }
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(json.dumps(report, indent=2) + "\n")
+        _check(results, args)
+
+
+if __name__ == "__main__":
+    main()
