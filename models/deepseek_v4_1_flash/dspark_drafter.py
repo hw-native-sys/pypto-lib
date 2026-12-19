@@ -415,7 +415,7 @@ def dspark_query(
     padded_indices = pl.create_tensor([DSPARK_DRAFT_LAYERS, MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH], dtype=pl.INT32)
     pre_mix = pl.reshape(draft_pre_mix, [MOE_TOKENS, HC_MULT])
     x_hc = pl.reshape(draft_x_hc, [MOE_TOKENS, HC_MULT, D])
-    with pl.graph("dspark_query_inputs"):
+    with pl.graph("dspark_query_inputs", calendar_hash=submitted_requests):
         dspark_metadata(
             slot_ids, generations, state_tokens, state_meta, block_tables, draft_rope_table,
             anchor_ids, first_query_positions, proposal_row_indices,
@@ -479,7 +479,7 @@ def dspark_query(
             layer_padded_slots = padded_slots[layer]
             layer_padded_indices = padded_indices[layer]
             layer_window_cache = window_cache[layer]
-            with pl.graph("draft_attention"):
+            with pl.graph("draft_attention", calendar_hash=query_tokens):
                 dspark_attn(
                     payload, scales, layer_wqkv,
                     layer_kv_norm_weight, layer_attn_sink,
@@ -503,7 +503,7 @@ def dspark_query(
 
         # The draft produces three rows per request. Keep HC and the gate
         # on the live prefix and let the expert kernel clear the output tail.
-        with pl.graph("draft_megamoe"):
+        with pl.graph("draft_megamoe", calendar_hash=query_tokens):
             if (use_eplb and FUSE_DRAFT_FFN and query_tokens == DRAFT_FFN_ROWS
                     and pl.system.available_cluster_count() == 32):
                 hc_size = (query_tokens + 63) // 64 * 64 * 8 * (MIX_HC + 2)
