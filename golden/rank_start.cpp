@@ -10,7 +10,7 @@
  */
 
 // Simpler exposes its launch barriers through the native API only. Golden uses one
-// chip worker per process, with blocking dispatches on one base communicator.
+// chip worker per process, with ordered dispatches on one base communicator.
 #include <acl/acl.h>
 #include <dlfcn.h>
 
@@ -22,7 +22,14 @@
 
 namespace {
 #if DEVICE_GATE
-CalendarStartGate gate{};
+// Peers must choose the same record even when their local lease indices
+// differ. A pipelined entry submits one chip call per rank and run.
+struct GateRecord {
+    CalendarStartGate gate{};
+    RuntimeHandle owner{};
+};
+constexpr size_t kGateCount = PIPELINED ? 2 : 1;
+GateRecord gates[kGateCount];
 
 // Model buffers live in dynamic CommDomains. The base pool is private to the
 // worker, survives domain resets, and is reclaimed on worker teardown.
@@ -35,7 +42,8 @@ bool init_gate(CommHandle comm, uint32_t rank, uint32_t size) {
     static_assert(offsetof(Config, windows) == sizeof(CalendarStartGateConfig));
     constexpr size_t arrivals = (CALENDAR_START_GATE_CONFIG_OFFSET + sizeof(Config) + alignment - 1)
                                / alignment * alignment;
-    const size_t bytes = arrivals + size * alignment;
+    const size_t stride = arrivals + size * alignment;
+    const size_t bytes = kGateCount * stride;
     uint64_t device_ctx = 0;
     CommContext ctx{};
     if (comm_alloc_windows(comm, bytes, &device_ctx) != 0 ||
@@ -44,20 +52,22 @@ bool init_gate(CommHandle comm, uint32_t rank, uint32_t size) {
         ctx.rankId != rank || ctx.rankNum != size || ctx.winSize < bytes) {
         return false;
     }
-    Config config{{rank, size, arrivals}, {}};
     for (uint32_t i = 0; i < size; ++i) {
         if (!ctx.windowsIn[i] || ctx.windowsIn[i] % alignment != 0) return false;
-        config.windows[i] = ctx.windowsIn[i];
     }
-    const uint64_t local = ctx.windowsIn[rank];
-    const uint64_t address = local + CALENDAR_START_GATE_CONFIG_OFFSET;
-    // All ranks finish comm_init before the parent can submit any chip work.
-    if (aclrtMemset(reinterpret_cast<void *>(local), bytes, 0, bytes) != ACL_SUCCESS ||
-        aclrtMemcpy(reinterpret_cast<void *>(address), sizeof(config), &config, sizeof(config),
-                    ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) {
+    if (aclrtMemset(reinterpret_cast<void *>(ctx.windowsIn[rank]), bytes, 0, bytes) != ACL_SUCCESS)
         return false;
+    for (size_t slot = 0; slot < kGateCount; ++slot) {
+        Config config{{rank, size, arrivals}, {}};
+        for (uint32_t i = 0; i < size; ++i) {
+            config.windows[i] = ctx.windowsIn[i] + slot * stride;
+        }
+        const auto local = config.windows[rank];
+        const auto address = local + CALENDAR_START_GATE_CONFIG_OFFSET;
+        if (aclrtMemcpy(reinterpret_cast<void *>(address), sizeof(config), &config, sizeof(config),
+                        ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) return false;
+        gates[slot] = {{local, address, 0}, nullptr};
     }
-    gate = {local, address, 0};
     return true;
 }
 #else
@@ -101,13 +111,16 @@ extern "C" CommHandle comm_init(int rank, int size, void *stream, const char *ro
 #if DEVICE_GATE
 extern "C" int simpler_prepare_run(DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id,
                                    const void *args, const CallConfig *config, const NativeRunDescriptor *descriptor) {
-    if (!gate.local_address || !descriptor) return PTO_RUNTIME_ERR_INVALID_STATE;
-    auto next = gate;
-    ++next.epoch;
+    if (!descriptor || !runtime) return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto &record = gates[descriptor->run_id % kGateCount];
+    if (!record.gate.local_address || record.owner) return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto next = record.gate;
+    next.epoch = PIPELINED ? descriptor->run_id : next.epoch + 1;
+    if (!next.epoch) return PTO_RUNTIME_ERR_INVALID_STATE;
     const int rc = simpler_prepare_run_with_calendar_start_gate(
         ctx, runtime, callable_id, args, config, descriptor, &next);
-    // A retry of the same preparation must use the same epoch.
-    if (rc == 0) gate = next;
+    // Only a successful prepare owns the record. Retries use the same epoch.
+    if (rc == 0) record = {next, runtime};
     return rc;
 }
 
@@ -116,7 +129,17 @@ extern "C" int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, Runti
         dlsym(RTLD_NEXT, "simpler_finalize_run_with_delivery"));
     if (!finalize) return PTO_RUNTIME_ERR_INTERNAL;
     const int rc = finalize(ctx, runtime, deliver);
-    if (rc != 0 || !deliver) return rc;
+    if (rc != 0) return rc;
+    GateRecord *record = nullptr;
+    for (auto &item : gates) {
+        if (item.owner == runtime) record = &item;
+    }
+    if (!record) return deliver ? PTO_RUNTIME_ERR_INVALID_STATE : rc;
+    const auto gate = record->gate;
+    if (!deliver) {
+        record->owner = nullptr;
+        return rc;
+    }
     // Verify the completed epoch outside the measured kernel window. A stale
     // signal or a launch path bypassing prepare must never yield a timing.
     uint64_t result[2]{};
@@ -126,6 +149,7 @@ extern "C" int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, Runti
         std::fprintf(stderr, "[golden] missing device start gate completion for epoch %lu\n", gate.epoch);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    record->owner = nullptr;
     return 0;
 }
 #else

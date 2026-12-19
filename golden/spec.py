@@ -31,6 +31,29 @@ from typing import Any
 import torch
 
 
+@dataclass(frozen=True)
+class ResidentPipeline:
+    """Run a fixed request stream on one local A5 HBG worker.
+
+    The caller guarantees ordered device use of resident state, including
+    remote accesses. Each step must dispatch once on every rank. The first
+    warmup is synchronous. Depth one also waits after every later submission.
+
+    ``consume(index, host)`` observes completed steps in order, starting at
+    zero and including warmups. The Host inputs stay fixed. Read outputs
+    before returning or clone them if they must outlive this callback.
+    """
+
+    depth: int
+    consume: Callable[[int, dict[str, torch.Tensor]], None]
+
+    def __post_init__(self) -> None:
+        if type(self.depth) is not int or self.depth not in (1, 2):
+            raise ValueError("Resident pipeline depth must be 1 or 2")
+        if not callable(self.consume):
+            raise TypeError("Resident pipeline needs a result consumer")
+
+
 @dataclass
 class TensorSpec:
     """Specification for a runtime tensor.

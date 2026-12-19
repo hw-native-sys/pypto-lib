@@ -15,6 +15,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 if __name__ == "__main__":
+    import argparse
     import sys
 
     # Fresh smoke runs select bounded weights and packed panels for both child kernels.
@@ -650,6 +651,31 @@ def l2_decode_fwd_dspark(
     )
 
 
+# The original L3 ABI broadcasts the hash tables from Host. A pipelined
+# artifact takes a leading rank axis so each worker owns an immutable copy.
+RESIDENT_HASH = False
+if __name__ == "__main__":
+    _options = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    _options.add_argument(
+        "--pipeline-depth", type=int, choices=(1, 2),
+        help="benchmark fixed requests synchronously (1) or keep two ordered A5 HBG calls in flight (2)",
+    )
+    _options.add_argument("--runtime-dir")
+    _shape_args = _options.parse_known_args()[0]
+    if _shape_args.runtime_dir:
+        from utils import forward_replay_weight_shapes
+
+        _shapes = forward_replay_weight_shapes(_shape_args.runtime_dir)
+        RESIDENT_HASH = _shapes.get("engram_token_map") == (EP_SIZE, VOCAB)
+    else:
+        RESIDENT_HASH = _shape_args.pipeline_depth is not None
+
+_HASH_PREFIX = [EP_SIZE] if RESIDENT_HASH else []
+_TOKEN_MAP_SHAPE = _HASH_PREFIX + [VOCAB]
+_MULTIPLIERS_SHAPE = _HASH_PREFIX + [2, ENGRAM_HISTORY + 1]
+_HASH_SHAPE = _HASH_PREFIX + [2, TARGET_FWD_N_HASH_COLS]
+
+
 @pl.jit.host
 def l3_decode_fwd_dspark(
     slot_ids: pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.INT32],
@@ -661,10 +687,10 @@ def l3_decode_fwd_dspark(
     target_window_table: pl.Tensor[[EP_SIZE, DECODE_BATCH, WINDOW_TABLE_DYN], pl.INT32],
     target_c2a_table: pl.Tensor[[EP_SIZE, DECODE_BATCH, FWD_C2A_TABLE_DYN], pl.INT32],
     target_c1a_table: pl.Tensor[[EP_SIZE, DECODE_BATCH, FWD_C1A_TABLE_DYN], pl.INT32],
-    engram_token_map: pl.Tensor[[VOCAB], pl.INT32],
-    engram_multipliers: pl.Tensor[[2, ENGRAM_HISTORY + 1], pl.INT64],
-    engram_primes: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
-    engram_offsets: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
+    engram_token_map: pl.Tensor[_TOKEN_MAP_SHAPE, pl.INT32],
+    engram_multipliers: pl.Tensor[_MULTIPLIERS_SHAPE, pl.INT64],
+    engram_primes: pl.Tensor[_HASH_SHAPE, pl.INT32],
+    engram_offsets: pl.Tensor[_HASH_SHAPE, pl.INT32],
     engram_scales: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], pl.UINT8],
     engram_wkv: pl.Tensor[[EP_SIZE, 2, TARGET_FWD_ENGRAM_K, TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
@@ -841,12 +867,22 @@ def l3_decode_fwd_dspark(
         markov_hidden_done = pld.window(markov_hidden_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         markov_logits_window = pld.window(markov_logits_window_buf, [MARKOV_MAX_LOGIT_ROWS, MARKOV_VOCAB], dtype=pl.BF16)
         markov_logits_done = pld.window(markov_logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+        if RESIDENT_HASH:
+            token_map = engram_token_map[rank]
+            multipliers = engram_multipliers[rank]
+            primes = engram_primes[rank]
+            offsets = engram_offsets[rank]
+        else:
+            token_map = engram_token_map
+            multipliers = engram_multipliers
+            primes = engram_primes
+            offsets = engram_offsets
         l2_decode_fwd_dspark(
             slot_ids[rank], generations[rank],
             wqkv[rank], wqkv_indexed[rank], draft_wqkv[rank],
             target_embedding_weight[rank],
             target_window_table[rank], target_c2a_table[rank], target_c1a_table[rank],
-            engram_token_map, engram_multipliers, engram_primes, engram_offsets,
+            token_map, multipliers, primes, offsets,
             engram_scales, engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -921,13 +957,16 @@ def _build_fixture_engram_inputs():
     # Give each shard the same number of columns per layer.
     owners = torch.stack([columns[torch.randperm(len(columns), generator=generator)] % ENGRAM_GROUP_SIZE for _ in range(2)])
     offsets = torch.randint(shard_rows - modulus + 1, hash_shape, generator=generator, dtype=torch.int32)
-    return {
+    tables = {
         "engram_token_map": torch.randperm(VOCAB, generator=generator, dtype=torch.int32),
         "engram_multipliers": torch.randint(1, 1 << 31, (2, ENGRAM_HISTORY + 1), generator=generator,
                                             dtype=torch.int64),
-        "engram_primes": modulus,
+        "engram_primes": torch.full(hash_shape, modulus, dtype=torch.int32),
         "engram_offsets": owners * shard_rows + offsets,
     }
+    if RESIDENT_HASH:
+        return {key: value.expand(EP_SIZE, *value.shape).contiguous() for key, value in tables.items()}
+    return tables
 
 
 def configure_decode_workspace(specs, *, decode_steps, host_step_tensors=()):
@@ -1139,6 +1178,8 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
             "state_cache_pool", "draft_window_cache", "state_tokens", "state_meta",
             "mtp_token_ids_pool", "mtp_confidence_pool", "mtp_logprobs_index_pool", "mtp_logprobs_pool",
         })
+    if RESIDENT_HASH:
+        resident_tensors.update({"engram_token_map", "engram_multipliers", "engram_primes", "engram_offsets"})
     for name in resident_tensors:
         specs[name].resident = "stacked"
     configure_decode_workspace(specs.values(), decode_steps=decode_steps, host_step_tensors=host_step_tensors)
@@ -1219,6 +1260,79 @@ def _validate_published_metadata(tensors, active_requests):
 
 
 
+def _report_pipeline_intervals(stats, devices):
+    """Subtract absolute ticks on one chip before converting to microseconds."""
+    import math
+    import re
+    import statistics
+
+    if stats is None or stats.rounds < 2:
+        print("[DSPARK] Two measured rounds with device tracing are needed for intervals.", flush=True)
+        return
+    samples = {device: [] for device in devices}
+    if stats.fallback_flattened or len(stats.rounds_dispatches) != stats.rounds:
+        raise ValueError("Incomplete pipeline timing")
+    for row in stats.rounds_dispatches:
+        seen = set()
+        for calls in row.values():
+            if len(calls) != 1:
+                raise ValueError("Expected one chip dispatch per rank per step")
+            spans = calls[0].by_name()
+            core = spans.get("chip.run.runner_run.aicore_wall")
+            wall = spans.get("chip.run.runner_run.device_wall")
+            if not core or not wall:
+                raise ValueError("Missing AICore or device timing")
+            attrs = dict(re.findall(r"(\w+)=(\d+)", core.attrs + " " + wall.attrs))
+            device = int(attrs["dev_id"])
+            start, end, hz = (int(attrs[f"aicore_{key}"]) for key in ("start_cycle", "end_cycle", "cnt_hz"))
+            if device in seen or device not in samples or not 0 < start < end or hz <= 0:
+                raise ValueError("Invalid pipeline device or counter range")
+            seen.add(device)
+            samples[device].append((start, end, hz))
+        if seen != samples.keys():
+            raise ValueError("Missing rank in pipeline timing")
+    for device, series in samples.items():
+        gaps, periods = [], []
+        for (start, end, hz), (next_start, _, next_hz) in zip(series, series[1:]):
+            if hz != next_hz or next_start < end:
+                raise ValueError("Discontinuous AICore counter")
+            gaps.append((next_start - end) * 1e6 / hz)
+            periods.append((next_start - start) * 1e6 / hz)
+        p95 = sorted(gaps)[math.ceil(0.95 * len(gaps)) - 1]
+        print(
+            f"[DSPARK] device={device} gap_us min={min(gaps):.3f} median={statistics.median(gaps):.3f} "
+            f"mean={statistics.fmean(gaps):.3f} p95={p95:.3f} max={max(gaps):.3f} "
+            f"below_250us={sum(g < 250 for g in gaps)}/{len(gaps)} "
+            f"median_start_period_us={statistics.median(periods):.3f}", flush=True,
+        )
+        print(f"[DSPARK] device={device} gap_us={gaps} start_period_us={periods}", flush=True)
+
+
+def _check_pipeline_step(step, host, progress):
+    """Check each Host result while its slot still belongs to this step."""
+    import torch
+
+    counts = host["accepted_counts"]
+    widths = host["active_widths"]
+    rows = torch.arange(DECODE_BATCH) * ROWS
+    active = rows < host["attention_num_tokens"][:, None]
+    valid = (host["committed"] == 1) & (counts >= 1) & (counts <= widths) & (widths <= ROWS)
+    idle = (host["committed"] == 0) & (counts == 0) & (widths == 0)
+    if not torch.where(active, valid, idle).all():
+        raise AssertionError(f"Invalid DSpark commit or acceptance width at step {step}")
+
+    accepted = host["accepted_ids"]
+    proposals = host["draft_ids"]
+    target = host["target_sampled_ids"][:, :, 0].reshape_as(accepted)
+    last = counts.unsqueeze(-1) - 1
+    columns = torch.arange(ROWS)
+    if not torch.where(columns == last, accepted == target, (columns < last) | (accepted == -1)).all():
+        raise AssertionError(f"Invalid accepted token or padding at step {step}")
+    if ((columns[:-1] < last) & (accepted[..., :-1] != proposals)).any():
+        raise AssertionError(f"Invalid accepted proposal prefix at step {step}")
+    progress.add_(counts)
+
+
 def _validate_compact_metadata(tensors, active_requests):
     """Validate the compact pool and the existing state commit on stochastic decode."""
     import torch
@@ -1266,10 +1380,9 @@ def _validate_compact_metadata(tensors, active_requests):
     print("[DSPARK] Validated compact MTP pool and stochastic state commit.", flush=True)
 
 if __name__ == "__main__":
-    import argparse
     import torch
 
-    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser = argparse.ArgumentParser(allow_abbrev=False, parents=[_options])
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("--lm-head-tp", type=int, default=LM_HEAD_TP_SIZE, choices=SUPPORTED_LM_HEAD_TP_SIZES)
@@ -1287,7 +1400,6 @@ if __name__ == "__main__":
     parser.add_argument("--packed-routed-weights", action=argparse.BooleanOptionalAction, default=False, help="pack resident routed FP4 weights for target and draft")
     add_engram_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
-    parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--golden-data", type=str, default=None, help="Replay a prepared input-only fixture")
     parser.add_argument("--enable-chip-swimlane", type=int, default=0, choices=range(5))
     args = parser.parse_args()
@@ -1301,7 +1413,7 @@ if __name__ == "__main__":
         parser.error("DSpark decode requires A5 hardware")
     if len(devices) != EP_SIZE or len(set(devices)) != EP_SIZE or min(devices) < 0:
         parser.error(f"need {EP_SIZE} distinct non-negative device IDs")
-    from golden import run
+    from golden import ResidentPipeline, run
     from golden.runner import _bench_enabled, _resident_loop_sizes
     from pypto.ir import DistributedConfig
     from engram import zero_engram_window_sources
@@ -1315,8 +1427,29 @@ if __name__ == "__main__":
         distributed_config=DistributedConfig(device_ids=list(devices), num_sub_workers=0),
         ring_heap=(ring0_bytes, 2 * 1024**3, 1024**3, 512 * 1024**2), ring_dep_pool=131072,
     )
+    if args.pipeline_depth is not None and not args.compile_only and not _bench_enabled():
+        parser.error("--pipeline-depth requires PYPTO_BENCH=1")
+    if args.pipeline_depth is not None and args.enable_chip_swimlane:
+        parser.error("--pipeline-depth requires a non-diagnostic dispatch")
+    if args.pipeline_depth is not None and not RESIDENT_HASH:
+        parser.error("recompile with --pipeline-depth for rank-local Engram tables")
+    if RESIDENT_HASH:
+        config["outer_calendar_hash"] = DECODE_BATCH
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
-    specs = build_tensor_specs(args.active_requests, start_pos=args.start_pos, decode_steps=decode_steps)
+    step_tensors = ()
+    if RESIDENT_HASH:
+        step_tensors = (
+            "target_window_table", "target_c2a_table", "target_c1a_table", "c2a_index_block_table",
+            "c1a_index_block_table", "state_block_table", "draft_table", "committed",
+        )
+    specs = build_tensor_specs(
+        args.active_requests, start_pos=args.start_pos, decode_steps=decode_steps, host_step_tensors=step_tensors,
+    )
+    progress = torch.zeros((EP_SIZE, DECODE_BATCH), dtype=torch.int32)
+
+    def consume(step, host):
+        _check_pipeline_step(step, host, progress)
+
     with (
         engram_projection_codegen(),
         zero_engram_window_sources(len(devices), TARGET_FWD_ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources,
@@ -1335,6 +1468,7 @@ if __name__ == "__main__":
             persistent=True,
             reset_persistent_windows=False,
             return_tensors=True,
+            resident_pipeline=ResidentPipeline(args.pipeline_depth, consume) if args.pipeline_depth else None,
         )
     if result.passed and not args.compile_only:
         submitted_rows = result.tensors["attention_num_tokens"].clamp(min=0, max=TARGET_ROWS)
@@ -1346,6 +1480,11 @@ if __name__ == "__main__":
                 raise AssertionError("Submitted count differs from the requested batch")
             if not (result.tensors["active_widths"][:, :args.active_requests] == ROWS).all():
                 raise AssertionError("Every active fixture request must verify all DSpark rows")
+            if args.pipeline_depth is not None:
+                meta = result.tensors["state_meta"][:, :args.active_requests]
+                positions = args.start_pos + progress[:, :args.active_requests]
+                for column in (state_ops.STATE_ANCHOR, state_ops.STATE_COMMITTED):
+                    torch.testing.assert_close(meta[..., column], positions, rtol=0, atol=0)
             expected_draft = _draft_hc_head_reference()
             for rank, count in enumerate(active_requests):
                 # Zero attention, MoE and Engram outputs leave four identical
@@ -1356,5 +1495,7 @@ if __name__ == "__main__":
                 draft_hidden = result.tensors["draft_head_hidden"][rank, :count]
                 torch.testing.assert_close(draft_hidden, expected_draft.expand_as(draft_hidden), rtol=0, atol=2 ** -8)
         _validate_published_metadata(result.tensors, active_requests)
+        if args.pipeline_depth is not None:
+            _report_pipeline_intervals(result.bench, devices)
     if not result.passed:
         raise SystemExit(result.error or 1)

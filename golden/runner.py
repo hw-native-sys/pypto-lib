@@ -29,7 +29,7 @@ import threading
 import time
 import warnings
 import zipfile
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -39,7 +39,7 @@ from typing import Any, BinaryIO
 
 import torch
 
-from .spec import ScalarSpec, TensorSpec
+from .spec import ResidentPipeline, ScalarSpec, TensorSpec
 from .validation import validate_golden
 
 
@@ -1014,7 +1014,7 @@ def _rank_submissions(loop: ast.For, index: str, round_index: str | None, column
     return submits
 
 
-def _is_collective_schedule(path: Path, world_size: int) -> bool:
+def _is_collective_schedule(path: Path, world_size: int, *, single: bool = False) -> bool:
     """Prove every chip dispatch in the generated entry occurs once on every rank."""
     if world_size < 2:
         return False
@@ -1071,7 +1071,7 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
                     direct = _rank_submissions(stmt, index, round_index, columns) if full_world else 0
                     if direct:
                         submits += direct
-                    elif round_index is None and isinstance(stop, int):
+                    elif not single and round_index is None and isinstance(stop, int):
                         # The static round count may equal world_size. Prove
                         # coverage at the inner loop that submits the work.
                         collect(stmt.body, index)
@@ -1079,13 +1079,17 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
     # Window setup can have its own conditionals and loops. Only count direct,
     # unconditional submissions, then check that none were hidden elsewhere.
     collect(entry.body)
+    if single and submits != 1:
+        return False
     return submits > 0 and submits == sum(n.id == "_submit_chip" for n in names)
 
 
 _rank_start_lock = threading.RLock()
 
 
-def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) -> Path:
+def _build_rank_start_adapter(
+    host: Path, work_dir: Path, *, device_gate: bool, pipelined: bool = False,
+) -> Path:
     """Link against the exact host library selected by Simpler, leaving it unchanged."""
     from simpler_setup.environment import PROJECT_ROOT
 
@@ -1094,13 +1098,14 @@ def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) 
     source = Path(__file__).with_name("rank_start.cpp")
     stamp = host.stat()
     key = hashlib.sha256(source.read_bytes())
-    key.update(f"{host}:{stamp.st_mtime_ns}:{stamp.st_size}:{sdk}:{device_gate}".encode())
+    key.update(f"{host}:{stamp.st_mtime_ns}:{stamp.st_size}:{sdk}:{device_gate}:{pipelined}".encode())
     target = work_dir / f"libgolden_rank_start_{key.hexdigest()[:16]}.so"
     if target.is_file():
         return target
     with tempfile.TemporaryDirectory(dir=work_dir) as tmp:
         output = Path(tmp) / target.name
         flags = ["-std=c++17", "-shared", "-fPIC", "-O2", f"-DDEVICE_GATE={int(device_gate)}"]
+        flags.append(f"-DPIPELINED={int(pipelined)}")
         headers = [f"-I{common}", f"-I{common / 'platform/include'}", f"-I{sdk / 'include'}"]
         libs = [f"-L{host.parent}", "-lhost_runtime", f"-L{sdk / 'lib64'}", "-lascendcl", "-ldl"]
         link = ["-Wl,-z,defs", f"-Wl,-rpath,{host.parent}"]
@@ -1119,7 +1124,7 @@ def _rank_start_supported(compiled: Any, cfg: Any) -> bool | None:
 
 
 @contextmanager
-def _rank_start(compiled: Any, cfg: Any) -> Iterator[None]:
+def _rank_start(compiled: Any, cfg: Any, *, pipelined: bool = False) -> Iterator[None]:
     """Select a gated host library only while constructing the participating workers."""
     supported = _rank_start_supported(compiled, cfg)
     if supported is None:
@@ -1146,14 +1151,17 @@ def _rank_start(compiled: Any, cfg: Any) -> Iterator[None]:
                 return original(dc, platform, runtime_name, *args, **kwargs)
             # Direct MPI starts its own processes outside the local worker.
             kwargs["use_direct_mpi"] = False
-            worker = original(dc, platform, runtime_name, *args, **kwargs)
             device_gate = platform == "a5" and runtime_name == "host_build_graph"
+            if pipelined and not device_gate:
+                raise ValueError("Resident pipelining requires A5 host_build_graph")
+            worker = original(dc, platform, runtime_name, *args, **kwargs)
 
             def start(*start_args, **start_kwargs):
                 nonlocal started
                 del worker._start_hierarchical
                 binaries = worker._l3_bins
-                adapter = _build_rank_start_adapter(binaries.host_path, directory, device_gate=device_gate)
+                options = {"pipelined": True} if pipelined else {}
+                adapter = _build_rank_start_adapter(binaries.host_path, directory, device_gate=device_gate, **options)
                 worker._l3_bins = replace(binaries, host_path=adapter)
                 worker._start_hierarchical(*start_args, **start_kwargs)
                 # Simpler normally defers this until the first CommDomain.
@@ -2274,6 +2282,41 @@ def _upload_resident_specs(
     _flush_single_batch(single_batch)
 
 
+def _pipeline_steps(
+    rt: Any, compiled: Any, config: Any, steps: int, args: list[list[Any]],
+    slots: list[dict[str, torch.Tensor]], pipeline: ResidentPipeline,
+) -> dict[str, torch.Tensor]:
+    """Run steps 1..steps-1 after synchronous validation of step 0."""
+    pending = deque()
+    slot = 0
+
+    def retire() -> None:
+        index, slot, handle = pending[0]
+        handle.result()
+        pending.popleft()
+        pipeline.consume(index, slots[slot])
+
+    try:
+        for index in range(1, steps):
+            slot = (index - 1) % pipeline.depth
+            handle = rt.submit(compiled, *args[slot], config=config)
+            pending.append((index, slot, handle))
+            if len(pending) == pipeline.depth:
+                retire()
+        while pending:
+            retire()
+        return slots[slot]
+    except BaseException:
+        # Preserve the first failure. An interrupted wait may still need
+        # finalization, and a failed submit can leave a previous call live.
+        for _, _, handle in pending:
+            try:
+                handle.result()
+            except BaseException:
+                pass
+        raise
+
+
 def _run_l3_resident(
     compiled: Any,
     specs: list[TensorSpec | ScalarSpec],
@@ -2291,6 +2334,7 @@ def _run_l3_resident(
     reset_persistent_windows: bool | None = None,
     readback_outputs: bool = False,
     replay: _ReplayInputs | None = None,
+    resident_pipeline: ResidentPipeline | None = None,
 ) -> Any:
     """Dispatch an L3 program keeping resident weights device-resident.
 
@@ -2355,6 +2399,24 @@ def _run_l3_resident(
     io_views = {n: o for n, o in pre_share_outputs.items() if n not in resident_out_names and tensors.get(n) is not o}
     del pre_share_outputs
     bench = _bench_enabled() if benchmark_enabled is None else benchmark_enabled
+    slots = None
+    if resident_pipeline is not None:
+        target = compiled._distributed_config
+        entry = Path(compiled.output_dir) / "orchestration/host_orch.py"
+        if not bench or not persistent or reset_persistent_windows or cfg.platform != "a5":
+            raise ValueError("Resident pipelining requires an A5 benchmark with persistent windows")
+        if cfg.dfx_options().any() or not _is_collective_schedule(entry, len(target.device_ids), single=True):
+            raise ValueError("Resident pipelining requires one non-diagnostic call per rank")
+        if scalar_specs_eff:
+            raise ValueError("Resident pipelining requires fixed tensor arguments")
+        host_specs = [s for s in tensor_specs if not s.is_resident]
+        if any(s.is_input and s.is_output for s in host_specs):
+            raise ValueError("Recurrent InOut tensors must reside on the device")
+        # Both sets of Host tensors must exist before the local worker forks.
+        first = {s.name: tensors[s.name] for s in host_specs}
+        slots = [first]
+        if resident_pipeline.depth == 2:
+            slots.append({name: tensor.clone().share_memory_() for name, tensor in first.items()})
 
     def _dispatch_resident(
         dispatch_fn: "Callable[[Any, Callable[[int | None], list[Any]], list], None]",
@@ -2390,7 +2452,7 @@ def _run_l3_resident(
             inherited = _inherited_upload_entries(upload, readonly)
             if inherited:
                 prepare_kwargs["inherited_host_tensors"] = inherited
-        with _rank_start(compiled, run_config):
+        with _rank_start(compiled, run_config, pipelined=slots is not None):
             if prepare_kwargs:
                 # Prewarm the runtime arena with the same ring sizing the dispatch uses.
                 prepared = compiled.prepare(run_config, **prepare_kwargs)
@@ -2437,12 +2499,14 @@ def _run_l3_resident(
                     for name, handle, stacked, _ in resident_handles
                 }
 
-                def _dispatch_args(benchmark_dispatch_index: int | None) -> list[Any]:
+                def _dispatch_args(
+                    benchmark_dispatch_index: int | None, host: Mapping[str, torch.Tensor] | None = None,
+                ) -> list[Any]:
                     regular_args = _ordered_args(
                         specs, tensors, scalar_specs_eff,
                         ctypes_scalars=False,
                         benchmark_dispatch_index=benchmark_dispatch_index,
-                        overrides=resident_args,
+                        overrides=resident_args if host is None else {**resident_args, **host},
                     )
                     if not external_windows:
                         return regular_args
@@ -2455,6 +2519,13 @@ def _run_l3_resident(
                     ]
 
                 dispatch_fn(rt, _dispatch_args, resident_handles)
+            except BaseException:
+                if slots is not None:
+                    # The worker owns even submissions interrupted before they
+                    # returned a handle. Its close drains before freeing storage.
+                    external_domain = None
+                    resident_handles.clear()
+                raise
             finally:
                 if external_domain is not None:
                     try:
@@ -2525,10 +2596,21 @@ def _run_l3_resident(
         _sync_caller_outputs(io_views, tensors)
         if golden_outputs is not None:
             _readback_and_validate(rt, resident_handles)
-        for _ in range(warmup - 1):
-            _run_one()
-        for _ in range(rounds):
-            _run_one()
+        if slots is not None and resident_pipeline is not None:
+            resident_pipeline.consume(0, slots[0])
+            args = [ordered_args(None, slot) for slot in slots]
+            final = _pipeline_steps(rt, compiled, run_config, warmup + rounds, args, slots, resident_pipeline)
+            # The returned tensors and any caller-owned views represent the
+            # final completed step, regardless of which slot produced it.
+            if final is not slots[0]:
+                for spec in tensor_specs:
+                    if not spec.is_resident and spec.is_output:
+                        tensors[spec.name].copy_(final[spec.name])
+        else:
+            for _ in range(warmup - 1):
+                _run_one()
+            for _ in range(rounds):
+                _run_one()
         _sync_caller_outputs(io_views, tensors)
         if readback_outputs:
             _readback_and_sync(rt, resident_handles)
@@ -2734,6 +2816,7 @@ def _run_pipeline(
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
     prepare_device_dispatch: Callable | None = None,
+    resident_pipeline: ResidentPipeline | None = None,
 ) -> RunResult:
     """Compile / run / validate body behind :func:`run`.
 
@@ -2811,6 +2894,11 @@ def _run_pipeline(
         print(f"[RUN] PASS ({total:.2f}s)", flush=True)
         return RunResult(passed=True, execution_time=total, work_dir=work_dir)
 
+    if resident_pipeline is not None and (
+        prepare_device_dispatch is not None or not _bench_enabled() or not _is_l3(compiled)
+        or not any(s.is_resident for s in tensor_specs)
+    ):
+        return _fail("Resident pipelining requires a local prepared L3 benchmark (PYPTO_BENCH=1)")
     device_dispatch = prepare_device_dispatch(compiled, cfg) if prepare_device_dispatch is not None else None
 
     # A data_dir saved by a program with no golden_fn holds in/ but no out/.
@@ -2889,6 +2977,7 @@ def _run_pipeline(
                     reset_persistent_windows=reset_persistent_windows,
                     readback_outputs=return_tensors,
                     replay=replay,
+                    resident_pipeline=resident_pipeline,
                 )
             except (AssertionError, ValueError) as e:
                 return _fail(str(e))
@@ -3058,6 +3147,7 @@ def run(
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
     constexpr: Mapping[str, Any] | None = None,
+    resident_pipeline: ResidentPipeline | None = None,
 ) -> RunResult:
     """Compile *fn*, run it on device, and validate against golden.
 
@@ -3125,6 +3215,8 @@ def run(
         reset_persistent_windows: ``None`` uses the runtime default. ``False``
             requests retained contents on older runtimes. ``True`` requires a
             runtime that supports clearing windows between dispatches.
+        resident_pipeline: Opt into fixed-request A5 HBG benchmarking with
+            one or two in-flight calls. See :class:`ResidentPipeline`.
         return_tensors: Include the host input/output buffers in
             :attr:`RunResult.tensors` so callers can run their own post-checks
             (e.g. finite-output smoke checks) without a golden.
@@ -3169,6 +3261,7 @@ def run(
             reset_persistent_windows=reset_persistent_windows,
             return_tensors=return_tensors,
             prepare_device_dispatch=prepare_device_dispatch,
+            resident_pipeline=resident_pipeline,
         )
 
 

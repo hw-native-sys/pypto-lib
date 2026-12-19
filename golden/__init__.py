@@ -43,7 +43,7 @@ _GOLDEN_NUM_THREADS = _configure_golden_threads()
 
 
 from .runner import RunResult, normalize_config, prewarm_golden_data, run, stage_golden_data
-from .spec import ScalarSpec, TensorSpec
+from .spec import ResidentPipeline, ScalarSpec, TensorSpec
 from .validation import (
     error_distribution,
     mapped_pool_ratio_allclose,
@@ -55,6 +55,7 @@ from .validation import (
 )
 
 __all__ = [
+    "ResidentPipeline",
     "TensorSpec",
     "ScalarSpec",
     "validate_golden",

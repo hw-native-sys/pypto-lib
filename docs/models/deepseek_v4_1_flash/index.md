@@ -172,6 +172,40 @@ from the previous dense sampling ABI. The ordinary sampling ABI also requires
 INT64 seeds; recompile generation and prefill artifacts using the previous
 INT32 seed interface.
 
+### Fixed-request DSpark pipeline
+
+The standalone A5 HBG entry can benchmark a continuous stream of fixed
+requests. Compile with `--pipeline-depth 1` or `--pipeline-depth 2` to give
+the Engram token map, multipliers, primes and offsets a leading rank axis.
+Each rank uploads its copy once. The lookup table backing stays independent.
+Use the same artifact for both depths. Existing artifacts with broadcast
+Host hash parameters continue to run without the flag.
+
+With `PYPTO_BENCH=1`, depth one waits after each submission. Depth two
+submits the next step before collecting the previous result. The first
+warmup is synchronous in both modes. Use depth two only with a runtime
+that orders access to shared resident state across submissions. Keep the
+request set, generations, page mappings and sampling controls fixed for the
+whole run. This mode excludes diagnostic passes and request replacement.
+
+For a two-card B8 comparison, pass the allocated IDs to the benchmark and
+use the following model arguments for both depths.
+
+```bash
+PYPTO_BENCH=1 PYPTO_BENCH_WARMUP=10 PYPTO_BENCH_ROUNDS=10 SIMPLER_DEVICE_STRACE_ENABLE=1 \
+python models/deepseek_v4_1_flash/decode_fwd_dspark.py -p a5 -d "$TASK_DEVICE" \
+    --ep 2 --dp 2 --decode-batch 8 --active-requests 8 --start-pos 131072 \
+    --experts-per-rank 6 --draft-experts-per-rank 2 --balanced-routing \
+    --weight-bank-size 40 --draft-weight-bank-size 3 --engram-storage device \
+    --pipeline-depth 2
+```
+
+The fixture checks acceptance and commit on every step. The per-device
+gap spans the last AICore task end to the next first task start. The start
+period spans consecutive first task starts. Both exclude warmup pairs.
+Submitting two steps allows the Host to prepare work early. Actual device
+enqueue also depends on the runtime's communication window guarantees.
+
 ### Engram storage
 
 `--engram-lookup host|device` selects Host or NPU memory for Engram tables.

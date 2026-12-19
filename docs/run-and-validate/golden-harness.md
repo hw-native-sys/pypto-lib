@@ -226,6 +226,27 @@ accepts these prepared-worker options for that path:
 | `reset_persistent_windows` | The default `None` uses the runtime policy. `False` requests retained contents on older runtimes. `True` requires a runtime that supports clearing windows between dispatches. |
 | `return_tensors` | Expose host input/output buffers through `RunResult.tensors`. [Replay](save-and-replay.md) keeps returned inputs independent of subsequent snapshot writes. For prepared L3 runs, requested resident outputs are copied back after the final dispatch, including the last benchmark round. |
 
+### Fixed-request resident benchmarks
+
+Pass `resident_pipeline=ResidentPipeline(depth, consume)` to `golden.run`
+with `persistent=True` and `PYPTO_BENCH=1`. The local A5 host-build-graph
+entry must submit exactly one independent chip call on each rank. Use
+tensor arguments with fixed inputs. Host InOut buffers, scalar arguments,
+window resets and diagnostic captures are unsupported.
+
+The harness allocates one Host buffer set per slot before creating the
+worker. After synchronous validation, depth one waits for each step and
+depth two allows one successor in flight. The callback
+`consume(index, host)` receives each completed step in submission order,
+starting with warmup step zero. Treat the Host buffers as borrowed and
+read-only. Clone any output kept beyond the callback. Final readback
+happens after the last handle completes.
+
+A shared resident allocation requires ordered execution on the device and
+safe cross-rank accesses. Only use depth two if the backend supports that
+contract for all shared state. A common start gate alone cannot establish
+data independence. See the [DSpark example](../models/deepseek_v4_1_flash/index.md#fixed-request-dspark-pipeline).
+
 ## Handle RunResult
 
 `run` returns:
