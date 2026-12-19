@@ -1292,6 +1292,7 @@ if __name__ == "__main__":
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--golden-data", type=str, default=None, help="Replay a prepared input-only fixture")
     parser.add_argument("--enable-chip-swimlane", type=int, default=0, choices=range(5))
+    parser.add_argument("--dispatch-slots", type=int, default=1, choices=(1, 2))
     args = parser.parse_args()
     validate_engram_group(parser, EP_SIZE)
     if not 1 <= args.active_requests <= DECODE_BATCH:
@@ -1336,6 +1337,7 @@ if __name__ == "__main__":
             window_memory_source=ENGRAM_STORAGE,
             persistent=True,
             reset_persistent_windows=False,
+            dispatch_slots=args.dispatch_slots,
             return_tensors=True,
         )
     if result.passed and not args.compile_only:

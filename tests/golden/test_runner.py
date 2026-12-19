@@ -15,8 +15,10 @@ so they run without a device.
 
 import ctypes
 import hashlib
+import inspect
 import mmap
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -2894,6 +2896,32 @@ class TestResidentPath:
             TensorSpec("y", [4], torch.float32),             # output
         ]
 
+    def test_dispatch_slots_preserves_existing_positional_run_arguments(self):
+        constexpr = {"TILE": 8}
+        bound = inspect.signature(run).bind(
+            object(), [], None, None, None, 1e-5, 1e-5, None, False, None, False,
+            None, None, "host", False, None, True, constexpr,
+        )
+        bound.apply_defaults()
+
+        assert bound.arguments["return_tensors"] is True
+        assert bound.arguments["constexpr"] is constexpr
+        assert bound.arguments["dispatch_slots"] == 1
+
+    def test_rank_start_state_keeps_interleaved_dispatch_results_separate(self, tmp_path):
+        compiler = shutil.which("c++") or shutil.which("g++")
+        if compiler is None:
+            pytest.skip("a C++ compiler is required for the rank-start state test")
+        source = Path(__file__).with_name("rank_start_state_test.cpp")
+        executable = tmp_path / "rank_start_state_test"
+        subprocess.run(
+            [compiler, "-std=c++17", "-I", str(Path(__file__).parents[2]), str(source), "-o", str(executable)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        subprocess.run([str(executable)], check=True, capture_output=True, text=True)
+
     def test_resident_routes_to_l3_resident_not_single_chip(self, build_dir):
         """A resident spec dispatches via _run_l3_resident; execute_compiled never runs."""
 
@@ -2976,6 +3004,163 @@ class TestResidentPath:
         assert [args[1].item() for args, _cfg in dispatched] == [0, 43, 86, 129, 172]
         assert all(args[0] is state_handle for args, _cfg in dispatched)
         assert torch.equal(rt.payloads("alloc_stacked")[0][2], state_init)
+
+    def test_two_slot_outputs_are_registered_before_prepare_and_copy_with_grad_guard(
+        self, monkeypatch,
+    ):
+        class _Handle:
+            def result(self):
+                return None
+
+        class _AsyncRT(_ResidentRT):
+            def __init__(self):
+                super().__init__()
+                self.submissions = []
+
+            def submit(self, compiled, *args, config=None):
+                assert compiled is dcp
+                output = args[0]
+                output.fill_(10 + len(self.submissions))
+                self.submissions.append(output)
+                return _Handle()
+
+        output_storage = torch.zeros(8, 8, dtype=torch.float32, requires_grad=True)
+        output = output_storage.t()
+        output_spec = _stamped(
+            [TensorSpec("y", [8, 8], torch.float32, init_value=output)], {"y": "out"}
+        )[0]
+        rt = _AsyncRT()
+        inherited = []
+
+        class _InheritedDCP:
+            def prepare(self, config=None, *, inherited_host_tensors=None, **kwargs):
+                inherited.extend(inherited_host_tensors or ())
+                return rt
+
+        monkeypatch.setenv("PYPTO_BENCH_ROUNDS", "2")
+        monkeypatch.setenv("PYPTO_BENCH_WARMUP", "1")
+        _stub_l3_helpers(monkeypatch)
+        dcp = _InheritedDCP()
+        mods = _resident_modules(
+            _InheritedDCP,
+            bench_capture=_NullCapture,
+            parse_stats=lambda *_a, **_k: types.SimpleNamespace(host_wall_us=[]),
+        )
+        with patch.dict(sys.modules, mods):
+            _run_l3_resident(
+                compiled=dcp,
+                specs=[output_spec],
+                tensors={"y": output},
+                scalar_specs_eff={},
+                benchmark_enabled=True,
+                persistent=True,
+                dispatch_slots=2,
+                **_RESIDENT_KWARGS,
+            )
+
+        assert len(rt.submissions) == 2
+        assert rt.submissions[0] is not rt.submissions[1]
+        assert all(slot.is_shared() for slot in rt.submissions)
+        assert all(slot.is_contiguous() and slot.device.type == "cpu" for slot in rt.submissions)
+        assert all(
+            any(entry.data_ptr() == slot.data_ptr() for entry in inherited)
+            for slot in rt.submissions
+        )
+        assert torch.equal(output, torch.full((8, 8), 11.0))
+
+    def test_two_slot_submit_failure_drains_previously_accepted_handle(self, monkeypatch):
+        class _Handle:
+            def __init__(self):
+                self.result_calls = 0
+
+            def result(self):
+                self.result_calls += 1
+
+        class _AsyncRT(_ResidentRT):
+            def __init__(self):
+                super().__init__()
+                self.handles = []
+                self.submit_count = 0
+
+            def submit(self, compiled, *args, config=None):
+                assert compiled is dcp
+                self.submit_count += 1
+                if self.submit_count == 2:
+                    raise RuntimeError("second submit failed")
+                handle = _Handle()
+                self.handles.append(handle)
+                return handle
+
+        rt = _AsyncRT()
+
+        class _InheritedDCP:
+            def prepare(self, config=None, *, inherited_host_tensors=None, **kwargs):
+                return rt
+
+        dcp = _InheritedDCP()
+        monkeypatch.setenv("PYPTO_BENCH_ROUNDS", "2")
+        monkeypatch.setenv("PYPTO_BENCH_WARMUP", "1")
+        _stub_l3_helpers(monkeypatch)
+        mods = _resident_modules(
+            _InheritedDCP,
+            bench_capture=_NullCapture,
+            parse_stats=lambda *_a, **_k: types.SimpleNamespace(host_wall_us=[]),
+        )
+        with (
+            patch.dict(sys.modules, mods),
+            pytest.raises(RuntimeError, match="second submit failed"),
+        ):
+            _run_l3_resident(
+                compiled=dcp,
+                specs=[],
+                tensors={},
+                scalar_specs_eff={},
+                benchmark_enabled=True,
+                persistent=True,
+                dispatch_slots=2,
+                **_RESIDENT_KWARGS,
+            )
+
+        assert rt.submit_count == 2
+        assert len(rt.handles) == 1
+        assert rt.handles[0].result_calls == 1
+
+    def test_two_slot_rejects_unregistered_output_buffers(self, monkeypatch):
+        output = torch.zeros(4)
+        output_spec = _stamped(
+            [TensorSpec("y", [4], torch.float32, init_value=output)], {"y": "out"}
+        )[0]
+        prepared = []
+
+        class _NoInheritedDCP:
+            def prepare(self):
+                prepared.append(True)
+                return _ResidentRT()
+
+        monkeypatch.setenv("PYPTO_BENCH_ROUNDS", "2")
+        monkeypatch.setenv("PYPTO_BENCH_WARMUP", "1")
+        _stub_l3_helpers(monkeypatch)
+        mods = _resident_modules(
+            _NoInheritedDCP,
+            bench_capture=_NullCapture,
+            parse_stats=lambda *_a, **_k: types.SimpleNamespace(host_wall_us=[]),
+        )
+        with (
+            patch.dict(sys.modules, mods),
+            pytest.raises(ValueError, match="inherited_host_tensors"),
+        ):
+            _run_l3_resident(
+                compiled=_NoInheritedDCP(),
+                specs=[output_spec],
+                tensors={"y": output},
+                scalar_specs_eff={},
+                benchmark_enabled=True,
+                persistent=True,
+                dispatch_slots=2,
+                **_RESIDENT_KWARGS,
+            )
+
+        assert prepared == []
 
     def test_resident_benchmark_propagates_later_dispatch_failure(self, monkeypatch):
         def _fail_on_second(index):

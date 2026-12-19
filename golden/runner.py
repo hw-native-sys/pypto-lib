@@ -29,7 +29,7 @@ import threading
 import time
 import warnings
 import zipfile
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -1094,6 +1094,7 @@ def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) 
     source = Path(__file__).with_name("rank_start.cpp")
     stamp = host.stat()
     key = hashlib.sha256(source.read_bytes())
+    key.update(source.with_name("rank_start_state.h").read_bytes())
     key.update(f"{host}:{stamp.st_mtime_ns}:{stamp.st_size}:{sdk}:{device_gate}".encode())
     target = work_dir / f"libgolden_rank_start_{key.hexdigest()[:16]}.so"
     if target.is_file():
@@ -2291,6 +2292,7 @@ def _run_l3_resident(
     reset_persistent_windows: bool | None = None,
     readback_outputs: bool = False,
     replay: _ReplayInputs | None = None,
+    dispatch_slots: int = 1,
 ) -> Any:
     """Dispatch an L3 program keeping resident weights device-resident.
 
@@ -2327,12 +2329,36 @@ def _run_l3_resident(
             "resident specs and window_sources are only supported for L3 distributed "
             "programs (a @pl.jit.host kernel compiled with distributed_config)."
         )
+    if dispatch_slots not in (1, 2):
+        raise ValueError("dispatch_slots must be 1 or 2")
+    if dispatch_slots > 1 and not persistent:
+        raise ValueError("dispatch_slots > 1 requires persistent=True")
 
     # Per-call IO + resident upload sources must be shared memory before prepare().
     pure_out_names = _l3_pure_out_names(compiled)
     run_config = cfg
+    bench = _bench_enabled() if benchmark_enabled is None else benchmark_enabled
     tensor_specs = [spec for spec in specs if isinstance(spec, TensorSpec)]
     resident_specs = [spec for spec in tensor_specs if spec.is_resident]
+    output_specs = [s for s in tensor_specs if s.direction == "out" and not s.is_resident]
+    inout_specs = [s for s in tensor_specs if s.direction == "inout" and not s.is_resident]
+    if bench and dispatch_slots > 1 and inout_specs:
+        raise ValueError(
+            "dispatch_slots > 1 requires every InOut tensor to be resident"
+        )
+    slot_outputs = (
+        [
+            {
+                s.name: torch.empty_like(
+                    tensors[s.name], device="cpu", memory_format=torch.contiguous_format,
+                ).share_memory_()
+                for s in output_specs
+            }
+            for _ in range(dispatch_slots)
+        ]
+        if bench and dispatch_slots > 1
+        else []
+    )
     pre_share_outputs = {n: tensors[n] for n in _output_spec_names(tensor_specs) if n in tensors}
     resident_out_names = _output_spec_names(resident_specs)
     overrides = _packed_resident_inputs(compiled, specs, tensors)
@@ -2350,11 +2376,15 @@ def _run_l3_resident(
     _share_in_place(
         tensors, overrides=overrides, readonly=readonly, mapped=mapped, preserve_storage=caller_outputs,
     )
-    upload = {**tensors, **overrides} if overrides else tensors
+    slot_upload = {
+        f"__dispatch_slot_{slot}_{spec.name}": slot_outputs[slot][spec.name]
+        for slot in range(len(slot_outputs))
+        for spec in output_specs
+    }
+    upload = {**tensors, **overrides, **slot_upload}
     res_views = {n: o for n, o in pre_share_outputs.items() if n in resident_out_names and tensors.get(n) is not o}
     io_views = {n: o for n, o in pre_share_outputs.items() if n not in resident_out_names and tensors.get(n) is not o}
     del pre_share_outputs
-    bench = _bench_enabled() if benchmark_enabled is None else benchmark_enabled
 
     def _dispatch_resident(
         dispatch_fn: "Callable[[Any, Callable[[int | None], list[Any]], list], None]",
@@ -2388,8 +2418,24 @@ def _run_l3_resident(
             prepare_kwargs["window_sources"] = window_sources
         if upload and _prepare_accepts_inherited_host_tensors(compiled):
             inherited = _inherited_upload_entries(upload, readonly)
+            if any(slot_outputs):
+                inherited_ptrs = {
+                    entry.data_ptr() for entry in inherited if isinstance(entry, torch.Tensor)
+                }
+                if any(
+                    output.data_ptr() not in inherited_ptrs
+                    for slot in slot_outputs
+                    for output in slot.values()
+                ):
+                    raise ValueError(
+                        "two-slot dispatch output buffers must be registered before worker startup"
+                    )
             if inherited:
                 prepare_kwargs["inherited_host_tensors"] = inherited
+        elif any(slot_outputs):
+            raise ValueError(
+                "dispatch_slots > 1 requires prepare() to support inherited_host_tensors"
+            )
         with _rank_start(compiled, run_config):
             if prepare_kwargs:
                 # Prewarm the runtime arena with the same ring sizing the dispatch uses.
@@ -2437,12 +2483,16 @@ def _run_l3_resident(
                     for name, handle, stacked, _ in resident_handles
                 }
 
-                def _dispatch_args(benchmark_dispatch_index: int | None) -> list[Any]:
+                def _dispatch_args(
+                    benchmark_dispatch_index: int | None,
+                    frame_outputs: Mapping[str, torch.Tensor] | None = None,
+                ) -> list[Any]:
+                    arg_overrides = {**resident_args, **(frame_outputs or {})}
                     regular_args = _ordered_args(
                         specs, tensors, scalar_specs_eff,
                         ctypes_scalars=False,
                         benchmark_dispatch_index=benchmark_dispatch_index,
-                        overrides=resident_args,
+                        overrides=arg_overrides,
                     )
                     if not external_windows:
                         return regular_args
@@ -2525,10 +2575,42 @@ def _run_l3_resident(
         _sync_caller_outputs(io_views, tensors)
         if golden_outputs is not None:
             _readback_and_validate(rt, resident_handles)
-        for _ in range(warmup - 1):
-            _run_one()
-        for _ in range(rounds):
-            _run_one()
+        if dispatch_slots == 1:
+            for _ in range(warmup - 1):
+                _run_one()
+            for _ in range(rounds):
+                _run_one()
+        else:
+            pending = deque()
+            latest_slot = 0
+            try:
+                for _ in range(warmup - 1 + rounds):
+                    slot = dispatch_index % dispatch_slots
+                    args = ordered_args(dispatch_index, slot_outputs[slot])
+                    pending.append((rt.submit(compiled, *args, config=run_config), slot))
+                    dispatch_index += 1
+                    latest_slot = slot
+                    if len(pending) == dispatch_slots:
+                        handle, _ = pending[0]
+                        handle.result()
+                        pending.popleft()
+                while pending:
+                    handle, _ = pending[0]
+                    handle.result()
+                    pending.popleft()
+            except BaseException:
+                while pending:
+                    try:
+                        pending[0][0].result()
+                    except BaseException:
+                        pass
+                    pending.popleft()
+                raise
+            for spec in output_specs:
+                target = tensors[spec.name]
+                caller_inf = torch.is_inference_mode_enabled()
+                with torch.inference_mode(caller_inf or target.is_inference()), torch.no_grad():
+                    target.copy_(slot_outputs[latest_slot][spec.name])
         _sync_caller_outputs(io_views, tensors)
         if readback_outputs:
             _readback_and_sync(rt, resident_handles)
@@ -2732,6 +2814,7 @@ def _run_pipeline(
     window_memory_source: str = "host",
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
+    dispatch_slots: int = 1,
     return_tensors: bool = False,
     prepare_device_dispatch: Callable | None = None,
 ) -> RunResult:
@@ -2887,6 +2970,7 @@ def _run_pipeline(
                     window_memory_source=window_memory_source,
                     persistent=persistent,
                     reset_persistent_windows=reset_persistent_windows,
+                    dispatch_slots=dispatch_slots,
                     readback_outputs=return_tensors,
                     replay=replay,
                 )
@@ -3058,6 +3142,8 @@ def run(
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
     constexpr: Mapping[str, Any] | None = None,
+    *,
+    dispatch_slots: int = 1,
 ) -> RunResult:
     """Compile *fn*, run it on device, and validate against golden.
 
@@ -3167,6 +3253,7 @@ def run(
             window_memory_source=window_memory_source,
             persistent=persistent,
             reset_persistent_windows=reset_persistent_windows,
+            dispatch_slots=dispatch_slots,
             return_tensors=return_tensors,
             prepare_device_dispatch=prepare_device_dispatch,
         )
