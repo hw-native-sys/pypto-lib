@@ -21,6 +21,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from common.init_engram import adapt_worker
 import board
 import check_pairs
 import daily
@@ -32,6 +33,23 @@ class PrefillTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
+
+    def test_removed_sdma_option(self):
+        def validate(options):
+            if "enable_sdma" in options:
+                raise TypeError("Worker no longer accepts enable_sdma")
+
+        class Worker:
+            def __init__(self, **options):
+                validate(options)
+                self.options = options
+
+        adapt_worker(Worker, validate)
+        self.assertEqual(Worker(enable_sdma=False, level=3).options, {"level": 3})
+        with self.assertRaises(TypeError):
+            Worker(enable_sdma=True)
+        with self.assertRaises(TypeError):
+            adapt_worker(Worker, lambda _: (_ for _ in ()).throw(TypeError("unrelated")))
 
     def test_matrix(self):
         self.assertEqual(ORDER, (4096, 2048, 8192, 16384, 32768))

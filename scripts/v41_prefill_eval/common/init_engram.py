@@ -71,10 +71,36 @@ def fill_domain(worker, domain, *, chunk_bytes=32 << 20):
     return report
 
 
+def adapt_worker(worker, validator):
+    """Drop only the obsolete disabled flag for runtimes that explicitly reject it."""
+    if validator is None:
+        return
+    try:
+        validator({"enable_sdma": False})
+    except TypeError as exc:
+        if str(exc) != "Worker no longer accepts enable_sdma":
+            raise
+    else:
+        return
+
+    original = worker.__init__
+
+    @wraps(original)
+    def initialize(self, *args, **options):
+        if options.get("enable_sdma") is False:
+            del options["enable_sdma"]
+        original(self, *args, **options)
+
+    worker.__init__ = initialize
+
+
 def install_engram_initializer():
     """Call once in the run-side process before executing the prefill script. Returns audit records."""
     from pypto.runtime.distributed_runner import DistributedWorker
 
+    import simpler.worker as runtime
+
+    adapt_worker(runtime.Worker, getattr(runtime, "_reject_unsupported_worker_options", None))
     orig = DistributedWorker.create_comm_domain
     audit = []
 
