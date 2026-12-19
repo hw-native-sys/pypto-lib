@@ -79,7 +79,7 @@ void queryNormVF(typename Strip::TileDType __out__ normalized, typename Strip::T
         vector_bf16 zero;
         vbr(zero, bfloat16_t(0));
         MaskReg pad = Strip::Cols == 64 ? pset_b16(PAT_VL64) : pset_b16(PAT_ALL);
-        for (uint16_t row = rows; row < 16; ++row)
+        for (uint16_t row = rows; row < Strip::Rows; ++row)
             vsts(zero, dst, row * Strip::Cols, NORM_B16, pad);
     }
 }
@@ -108,7 +108,7 @@ void queryRopeVF(typename Tail::TileDType __out__ rotated, typename Projection::
     auto sin = (__ubuf__ float*)__cce_get_tile_ptr(sine);
     __VEC_SCOPE__ {
         MaskReg all = pset_b32(PAT_ALL);
-        for (uint16_t pair = 0; pair < 8; ++pair) {
+        for (uint16_t pair = 0; pair < Projection::Rows / 2; ++pair) {
             vector_f32 c, s, x0, x1;
             vector_bf16 b0, b1;
             vlds(c, cos, pair * 64, NORM);

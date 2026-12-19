@@ -59,7 +59,7 @@ __aicore__ inline int64_t row_stride(__gm__ int64_t*, Field) { return 4096; }
 
 namespace {
 static_assert(PART_COUNT == 5 && PART_STRIDE == 4224);
-using QBPipe = TPipe<0, Direction::DIR_C2V, 8192, 2, 2, true>;
+using QBPipe = TPipe<0, Direction::DIR_C2V, 4096, 2, 2, true>;
 
 #if defined(__DAV_CUBE__)
 constexpr int QKV_X_BASE = 337920;
@@ -95,7 +95,11 @@ __aicore__ inline void project_panel(Args args, Field input, Field scales) {
     project<FullK, K, N>(x, sx, w, sw, acc);
     // Drain the local pipe's free credit before gather reuses the intra-block flags.
     Pipe pipe(nullptr, 0, 0);
-    TPUSH<Pipe, Acc<N>, ONE>(pipe, acc);
+    // Q-A, KV and Q-B each have up to six live rows.
+    using LiveAcc = Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 8, N, SLayout::RowMajor, 1024>;
+    LiveAcc live;
+    TASSIGN(live, 0);
+    TPUSH<Pipe, LiveAcc, ONE>(pipe, live);
 }
 
 __aicore__ inline void reuse_cube(Args args, int worker, int active) {
@@ -120,7 +124,7 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
     sync_mix();
 
     if (worker < 28) {
-        project_panel<5120, 512, 64, QKV_X_BASE, OAPipe>(args, X, SX);
+        project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>>(args, X, SX);
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         preload<1280, 128, 4096>(args, WQB, SQB, worker);
@@ -137,9 +141,9 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
 
 #if defined(__DAV_VEC__)
 template <int N, class Pipe>
-__aicore__ inline void pop_projection(Vec<BF, 16, N>& rounded) {
+__aicore__ inline void pop_projection(Vec<BF, 8, N>& rounded) {
     Pipe pipe(nullptr, 0, 0);
-    Vec<float, 16, N> acc;
+    Vec<float, 8, N> acc;
     TPOP<Pipe, decltype(acc), ONE>(pipe, acc);
     TASSIGN(rounded, 16384);
     TCVT(rounded, acc, RoundMode::CAST_RINT, SaturationMode::OFF);
@@ -147,27 +151,27 @@ __aicore__ inline void pop_projection(Vec<BF, 16, N>& rounded) {
 }
 
 __aicore__ inline void store_qkv(Args args, int worker, int active) {
-    Vec<BF, 16, 64> rounded;
-    pop_projection<64, OAPipe>(rounded);
+    Vec<BF, 8, 64> rounded;
+    pop_projection<64, ProjectionPipe<8>>(rounded);
     if (worker < 20) {
         Vec<float, 1, 16> sums;
         TASSIGN(sums, 18432);
         querySquaresVF<decltype(rounded), decltype(sums)>(sums.data(), rounded.data(), active);
         computed();
-        store_vec<BF, 16, 64, 1280>(data<BF>(args, Q_PROJ) + worker * 64, rounded);
+        store_vec<BF, 8, 64, 1280>(data<BF>(args, Q_PROJ) + worker * 64, rounded);
         store_vec<float, 1, 16>(data<float>(args, Q_SQ) + worker * 16, sums);
     } else {
         computed();
-        store_vec<BF, 16, 64, 512>(data<BF>(args, KV_PROJ) + (worker - 20) * 64, rounded);
+        store_vec<BF, 8, 64, 512>(data<BF>(args, KV_PROJ) + (worker - 20) * 64, rounded);
     }
 }
 
 __aicore__ inline void query_norm_quant(Args args, int worker, int active) {
     int col = worker * 128;
-    Vec<BF, 16, 128> source, normalized;
+    Vec<BF, 8, 128> source, normalized;
     Vec<float, 20, 16> sums;
     Vec<BF, 1, 128> gamma;
-    load_vec<BF, 16, 128, 1280>(source, 0, data<BF>(args, Q_PROJ) + col);
+    load_vec<BF, 8, 128, 1280>(source, 0, data<BF>(args, Q_PROJ) + col);
     load_vec<float, 20, 16>(sums, 4096, data<float>(args, Q_SQ));
     load_vec<BF, 1, 128>(gamma, 5632, data<BF>(args, Q_NORM) + col);
     TASSIGN(normalized, 6144);
@@ -207,13 +211,13 @@ __aicore__ inline void publish_window_row(Args args, int row, int active) {
 }
 
 __aicore__ inline void query_rope(Args args, int worker) {
-    Vec<BF, 16, 128> rounded;
+    Vec<BF, 8, 128> rounded;
     pop_projection<128, QBPipe>(rounded);
     if (worker % 4 == 3) {
-        Vec<float, 16, 32> cos, sin;
-        Vec<BF, 16, 64> tail;
-        load_vec<float, 16, 32>(cos, 20480, data<float>(args, COSINE));
-        load_vec<float, 16, 32>(sin, 22528, data<float>(args, SINE));
+        Vec<float, 8, 32> cos, sin;
+        Vec<BF, 8, 64> tail;
+        load_vec<float, 8, 32>(cos, 20480, data<float>(args, COSINE));
+        load_vec<float, 8, 32>(sin, 22528, data<float>(args, SINE));
         TASSIGN(tail, 24576);
         loaded();
         queryRopeVF<decltype(rounded), decltype(cos), decltype(tail)>(
@@ -221,7 +225,7 @@ __aicore__ inline void query_rope(Args args, int worker) {
         TINSERT(rounded, tail, 0, 64);
     }
     computed();
-    store_vec<BF, 16, 128, 4096>(data<BF>(args, QUERY) + worker * 128, rounded);
+    store_vec<BF, 8, 128, 4096>(data<BF>(args, QUERY) + worker * 128, rounded);
 }
 
 __aicore__ inline void reuse_vector(Args args, int worker, int active) {
