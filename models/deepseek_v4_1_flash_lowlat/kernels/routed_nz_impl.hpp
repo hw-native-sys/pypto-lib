@@ -191,7 +191,7 @@ __aicore__ inline void load_w2_inputs(Args args, int panel, int slot) {
     if (!shared) {
         int expert = data<int32_t>(args, IDS)[slot];
         Scale<10, 160, Layout::MX_B_NN> gsb(data<E8>(args, S2) + (expert * 32 + panel) * 1600);
-        TLOAD(sb, gsb);
+        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sb, gsb);
     }
     set_flag(PIPE_MTE2, PIPE_MTE1, shared ? EVENT_ID6 : static_cast<event_t>(bank));
 }
@@ -244,7 +244,7 @@ __aicore__ inline void load_s13_quarter(__gm__ E8* src, int dst) {
     ScaleB<5120, 32> sw;
     TASSIGN(sw, dst);
     Scale<160, 32, Layout::MX_B_NN> gsw(src);
-    TLOAD(sw, gsw);
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sw, gsw);
 }
 
 __aicore__ inline void load_s13(Args args, int job, int used, int bank) {
@@ -255,7 +255,7 @@ __aicore__ inline void load_s13(Args args, int job, int used, int bank) {
         ScaleB<5120, 128> sw;
         TASSIGN(sw, dst);
         Scale<160, 128, Layout::MX_B_NN> gsw(scales + panel * S13_BYTES);
-        TLOAD(sw, gsw);
+        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sw, gsw);
     } else {
         // MX_B_NN stores contiguous 16-column blocks. Take two per gate or up strip.
         constexpr int Q = 160 * 32;
