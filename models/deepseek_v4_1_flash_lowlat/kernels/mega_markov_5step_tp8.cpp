@@ -140,9 +140,10 @@ __aicore__ inline void multiply(Left (&left)[4], Transposed<N>& weight, int col)
     // Match the 64-wide K reduction order of the reference Markov score cube.
     for (int step = 0; step < 4; ++step) {
         Tile<TileType::Right, BF, 64, Width, BLayout::RowMajor, 64, Width, SLayout::ColMajor, 512> right;
-        int bank = ((col / 64) * 4 + step) & 1;
+        static_assert(Width * 64 * sizeof(BF) <= 32768);
+        int bank = step & 1;
         auto event = static_cast<event_t>(bank);
-        TASSIGN(right, bank * 8192);
+        TASSIGN(right, bank * 32768);
         wait_flag(PIPE_M, PIPE_MTE1, event);
         TEXTRACT(right, weight, step * 64, col);
         set_flag(PIPE_MTE1, PIPE_M, event);
@@ -182,9 +183,12 @@ __aicore__ inline void cube(Args args, int worker, int rank) {
         }
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
         set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-        for (int col = 0; col < N / 64 * 64; col += 64)
-            multiply<64, N>(left, weight, col);
-        if constexpr (N % 64 != 0)
+        // Use the full 32 KiB L0B bank. Each vocabulary column keeps
+        // its own four ordered K64 accumulations and its L0C offset.
+        static_assert(N == 512 || N == 288);
+        for (int col = 0; col < N / 256 * 256; col += 256)
+            multiply<256, N>(left, weight, col);
+        if constexpr (N % 256 != 0)
             multiply<32, N>(left, weight, N - 32);
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
@@ -312,6 +316,7 @@ __aicore__ inline void exchange_max(Args args, __gm__ Scratch* scratch, int id, 
 __aicore__ inline void reduce_max(Args args, int step, __gm__ Candidate* dst) {
     auto slots = reinterpret_cast<__gm__ uint64_t*>(mailbox(args, MAX_MAILBOX_BASE, step, 0));
     uint64_t best = ld_dev(slots, 0);
+#pragma unroll
     for (int r = 1; r < TP; ++r) {
         uint64_t pair = ld_dev(slots + r * (SLOT_BYTES / sizeof(uint64_t)), 0);
         if (high_float(pair) > high_float(best))
@@ -358,13 +363,11 @@ __aicore__ inline void read_fragment(Args args, __gm__ float* row, int owner, in
     TLOAD(fragment, src);
 }
 
-__aicore__ inline int sample_step(Args args, int step) {
+__aicore__ inline int sample_step(Args args, int step, float draw) {
     Row<512> masses;
     reconstruct(mailbox(args, MASS_MAILBOX_BASE, step, 0), masses);
-    uint32_t seed = fresh(tensor_data<int32_t>(args, SEEDS));
-    uint32_t position = fresh(tensor_data<int32_t>(args, FIRST_POSITIONS));
     float threshold;
-    int start = choose_block(masses, uniform(seed, position + step, PROPOSAL_STREAM), threshold);
+    int start = choose_block(masses, draw, threshold);
     int owner = start / SHARD_SIZE;
     int available = (owner + 1) * SHARD_SIZE - start;
     int head = available < SAMPLE_TILE ? available : SAMPLE_TILE;
@@ -419,17 +422,26 @@ __aicore__ inline void gather_row(Args args, __gm__ Scratch* scratch, int rank, 
 }
 
 __aicore__ inline float partial_sum(__gm__ float* row, int lane) {
+    // Fetch all 20 blocks with one strided DMA. Keep the FP32 adds
+    // in their original order so the proposal normalization is unchanged.
+    constexpr int width = LANES * NORM_TILE;
+    constexpr int base = 8192;
+    static_assert(base + 20 * NORM_TILE * sizeof(float) <= 240 * 1024);
+    using Grid = GlobalTensor<float, Shape<1, 1, 1, 20, NORM_TILE>,
+                              pto::Stride<VOCAB, VOCAB, VOCAB, width, 1>>;
+    Grid src(row + lane * NORM_TILE);
+    Vec<float, 20, NORM_TILE> blocks;
+    TASSIGN(blocks, base);
+    TLOAD(blocks, src);
     Row<NORM_TILE> sum, raw;
     TASSIGN(sum, 0);
     TASSIGN(raw, 3584);
     TEXPANDS(sum, 0.0f);
+    loaded();
     for (int b = 0; b < 20; ++b) {
-        ND<float, 1, NORM_TILE> src(row + (b * LANES + lane) * NORM_TILE);
-        TLOAD(raw, src);
-        loaded();
-        TADD(sum, sum, raw);
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
+        Row<NORM_TILE> part;
+        TASSIGN(part, base + b * NORM_TILE * sizeof(float));
+        TADD(sum, sum, part);
     }
     Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, 1> partial;
     TASSIGN(partial, 7168);
@@ -544,6 +556,12 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
     auto scratch = workspace(args);
     int id = 2 * worker + lane;
     bool stochastic = temp >= EPS;
+    uint32_t seed = 0;
+    uint32_t position = 0;
+    if (stochastic && id == 0) {
+        seed = fresh(tensor_data<int32_t>(args, SEEDS));
+        position = fresh(tensor_data<int32_t>(args, FIRST_POSITIONS));
+    }
     for (int step = 0; step < STEPS; ++step) {
         if (lane == 0) {
             if (worker == 31)
@@ -573,21 +591,24 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
             }
             // Release local exp scores before advertising the mass slot to any peer.
             sync_vec();
-            auto payload = mailbox(args, MASS_MAILBOX_BASE, step, rank);
-            if (id == 0)
-                pack_masses(scratch->sub_sums, payload, rank);
+            // Pack directly into each destination. Lane one can still send the final score row.
+            if (lane == 0 && worker < TP) {
+                auto payload = mailbox(args, MASS_MAILBOX_BASE, step, rank);
+                int peer = (rank + worker) % TP;
+                auto dst = worker == 0 ? payload : peer_address(payload, args[WIN_CTX], peer);
+                pack_masses(scratch->sub_sums, dst, rank);
+                stores_ready();
+                if (worker == 0)
+                    dsb(DSB_DDR);
+                else
+                    notify(args, 2 * step + 1, peer);
+            }
             if (step == STEPS - 1 && lane == 1)
                 gather_row(args, scratch, rank, worker, step, true);
-            sync_vec();
-            if (id < TP - 1) {
-                int peer = id >= rank ? id + 1 : id;
-                put<MASS_PAYLOAD>(payload, args[WIN_CTX], peer);
-                stores_ready();
-                notify(args, 2 * step + 1, peer);
-            }
             if (id == 0) {
+                float draw = uniform(seed, position + step, PROPOSAL_STREAM);
                 wait_peers(args, 2 * step + 1);
-                scratch->selected[step].token = sample_step(args, step);
+                scratch->selected[step].token = sample_step(args, step, draw);
                 flush_line(&scratch->selected[step]);
             }
         } else if (step == STEPS - 1 && lane == 1) {

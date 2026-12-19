@@ -126,7 +126,7 @@ void blockSumsVF(typename Masses::TileDType __out__ masses, typename Parts::Tile
     }
 }
 
-// Scatter only complete blocks. The scalar carry below joins the seven split blocks.
+// Scatter complete blocks and reduce the seven shard boundaries in parallel.
 template <class Slots, class Masses>
 __tf__ PTO_INTERNAL OP_NAME(TGATHER) OP_TYPE(element_wise)
 void unpackMassesVF(typename Masses::TileDType __out__ masses, typename Slots::TileDType __in__ slots) {
@@ -146,6 +146,32 @@ void unpackMassesVF(typename Masses::TileDType __out__ masses, typename Slots::T
             vadds(offsets, lane, first, live, MODE_ZEROING);
             vscatter(values, dst, offsets, live);
         }
+        // Rank r begins r terms into block 63*r. Its predecessor
+        // stores the left terms at offset 63 for r=1 and 71-r otherwise.
+        static_assert(SUBS == 505 && MASS_STRIDE == 128 && TP == 8);
+        uint32_t edges = TP - 1;
+        auto live = CreatePredicate<float>(edges);
+        vector_s32 index, stride, prev, next, pos;
+        vector_f32 carry, term;
+        vci(index, 0, INC_ORDER);
+        vmuls(stride, index, 127, live, MODE_ZEROING);
+        vadds(prev, stride, 70, live, MODE_ZEROING);
+        vadds(next, stride, 127, live, MODE_ZEROING);
+        vector_s32 first;
+        vbr(first, 63);
+        vsel(prev, first, prev, pset_b32(PAT_VL1));
+        vbr(carry, 0.0f);
+#pragma unroll
+        for (uint16_t i = 0; i < 8; ++i) {
+            MaskReg right;
+            vcmps_lt(right, index, static_cast<int32_t>(i), live);
+            vsel(pos, next, prev, right);
+            vgather2(term, src + i, (vector_u32&)pos, live);
+            vadd(carry, carry, term, live, MODE_ZEROING);
+        }
+        vmuls(pos, index, 63, live, MODE_ZEROING);
+        vadds(pos, pos, 63, live, MODE_ZEROING);
+        vscatter(carry, dst, (vector_u32&)pos, live);
     }
 }
 
@@ -269,19 +295,6 @@ __aicore__ inline void reconstruct(__gm__ float* payload, Row<512>& masses) {
     loaded();
     unpackMassesVF<decltype(slots), Row<512>>(masses.data(), slots.data());
     scalar_ready();
-    for (int r = 1; r < TP; ++r) {
-        int boundary = r * SUBS;
-        int left = boundary % 8;
-        int prev_begin = boundary - SUBS;
-        int prev_first = (prev_begin + 7) / 8;
-        int tail = (r - 1) * MASS_STRIDE + (prev_first * 8 - prev_begin) + (boundary / 8 - prev_first);
-        float carry = 0.0f;
-        for (int i = 0; i < left; ++i)
-            carry = carry + slots.GetValue(tail + i);
-        for (int i = 0; i < 8 - left; ++i)
-            carry = carry + slots.GetValue(r * MASS_STRIDE + i);
-        masses.SetValue(boundary / 8, carry);
-    }
 }
 
 __aicore__ inline int choose_block(Row<512>& masses, float draw, float& local) {
