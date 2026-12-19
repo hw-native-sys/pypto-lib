@@ -375,24 +375,42 @@ __aicore__ inline void dot_step(NZMat<T, 16, FullK>& x, Transposed<T, FullK, N>&
     set_flag(PIPE_M, PIPE_MTE1, event);
 }
 
-constexpr int HC_BANK_BYTES = (16 + 32) * 512 * sizeof(float);
-constexpr int HC_WEIGHT_OFFSET = 16 * 512 * sizeof(float);
+constexpr int HC_INPUT_BYTES = 16 * 512 * sizeof(float);
+constexpr int HC_WEIGHT_BYTES = 32 * 512 * sizeof(float);
+constexpr int HC_WEIGHT_BASE = 2 * HC_INPUT_BYTES;
+constexpr int HC_BANK_BYTES = HC_INPUT_BYTES + HC_WEIGHT_BYTES;
 
+__aicore__ inline void load_hc_weight(Args args, int k, int addr) {
+    NZMat<float, 32, 512> b(24);
+    TASSIGN(b, addr);
+    ND<float, 24, 512, 20480> gb(data<float>(args, FUNCTION) + k);
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(b, gb);
+}
+
+// The mesh exchange leaves the four HC clusters free to fetch independent weights.
+// Streamed slices reuse the first two weight banks after the initial slice retires.
+template <int Begin, int End, int Base = HC_WEIGHT_BASE>
+__aicore__ inline void preload_hc(Args args, int split) {
+    static_assert(Base >= HC_WEIGHT_BASE && Base + (End - Begin) * HC_WEIGHT_BYTES <= 512 * 1024);
+    for (int kb = Begin; kb < End; ++kb)
+        load_hc_weight(args, split * 5120 + kb * 512, Base + (kb - Begin) * HC_WEIGHT_BYTES);
+}
+
+template <int Base>
 __aicore__ inline void load_hc_tile(Args args, int split, int active, int kb) {
     int k = split * 5120 + kb * 512;
     int bank = kb & 1;
     auto event = static_cast<event_t>(bank);
     NZMat<float, 16, 512> a(active);
-    NZMat<float, 32, 512> b(24);
-    TASSIGN(a, bank * HC_BANK_BYTES);
-    TASSIGN(b, bank * HC_BANK_BYTES + HC_WEIGHT_OFFSET);
-    ND<float, 24, 512, 20480> gb(data<float>(args, FUNCTION) + k);
+    TASSIGN(a, bank * HC_INPUT_BYTES);
     wait_flag(PIPE_MTE1, PIPE_MTE2, event);
     load_rows<float, 512, 20480>(a, data<float>(args, RESIDUAL) + k, active);
-    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(b, gb);
+    if constexpr (Base < 0)
+        load_hc_weight(args, k, HC_WEIGHT_BASE + bank * HC_WEIGHT_BYTES);
     set_flag(PIPE_MTE2, PIPE_MTE1, event);
 }
 
+template <int Base = -1>
 __aicore__ inline void hc_slice(Args args, int split, int active, HcAcc& acc, int begin, int end,
                                 bool store_after) {
     auto saved = get_ctrl();
@@ -401,16 +419,16 @@ __aicore__ inline void hc_slice(Args args, int split, int active, HcAcc& acc, in
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
-    load_hc_tile(args, split, active, begin);
+    load_hc_tile<Base>(args, split, active, begin);
     for (int kb = begin; kb < end; ++kb) {
         if (kb + 1 < end)
-            load_hc_tile(args, split, active, kb + 1);
+            load_hc_tile<Base>(args, split, active, kb + 1);
         int bank = kb & 1;
         auto event = static_cast<event_t>(bank);
         NZMat<float, 16, 512> a(active);
         Transposed<float, 512, 32> bt(24);
-        TASSIGN(a, bank * HC_BANK_BYTES);
-        TASSIGN(bt, bank * HC_BANK_BYTES + HC_WEIGHT_OFFSET);
+        TASSIGN(a, bank * HC_INPUT_BYTES);
+        TASSIGN(bt, Base < 0 ? HC_WEIGHT_BASE + bank * HC_WEIGHT_BYTES : Base + (kb - begin) * HC_WEIGHT_BYTES);
         wait_flag(PIPE_MTE2, PIPE_MTE1, event);
         dot_step<float, 512, 256>(a, bt, acc, active, 0, kb == 0, 0);
         dot_step<float, 512, 256>(a, bt, acc, active, 256, false, 1);

@@ -98,7 +98,8 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
                                         typename M::TileDType __out__ maximum, typename S::TileDType __out__ scale,
                                         typename Q::TileDType __out__ packed,
                                         typename E::TileDType __out__ exponent, uint16_t activeRows = 16) {
-    static_assert(I::Rows == 16 && I::Cols == 128 && Y::Rows == 16 && Y::Cols == 64);
+    constexpr uint16_t rows = I::Rows;
+    static_assert((rows == 8 || rows == 16) && I::Cols == 128 && Y::Rows == rows && Y::Cols == 64);
     auto x = (__ubuf__ float*)__cce_get_tile_ptr(input);
     auto y = (__ubuf__ float*)__cce_get_tile_ptr(scratch);
     auto m = (__ubuf__ float*)__cce_get_tile_ptr(maximum);
@@ -139,13 +140,14 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
         }
         vector_f32 zero;
         vbr(zero, 0.0f);
-        for (uint16_t i = activeRows; i < 16; ++i) {
+        for (uint16_t i = activeRows; i < rows; ++i) {
             vsts(zero, y, i * 64, NORM_B32, all);
             vsts(zero, m, 2 * i, ONEPT_B32, all);
             vsts(zero, m + 1, 2 * i, ONEPT_B32, all);
         }
         mem_bar(VST_VLD);
-        TQuant_MXFP8_F32_Quantize<QuantScaleAlg::OCP, 16, 64>(y, e, q, m, r, 16, 1, 32, 64, 1024, low, high);
+        TQuant_MXFP8_F32_Quantize<QuantScaleAlg::OCP, rows, 64>(
+            y, e, q, m, r, rows, 1, rows * 2, 64, rows * 64, low, high);
     }
 }
 template <class I, class Y, class M, class S, class Q, class E>
@@ -163,7 +165,7 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
                                              typename E::TileDType __out__ exp0, typename E::TileDType __out__ exp1,
                                              typename Q::TileDType __in__ packed,
                                              typename E::TileDType __in__ exponents) {
-    static_assert(Q::Rows == 16 && Q::Cols == 64 && E::Rows == 1 && E::Cols == 32);
+    static_assert((Q::Rows == 8 || Q::Rows == 16) && Q::Cols == 64 && E::Rows == 1 && E::Cols == 32);
     auto q = (__ubuf__ uint32_t*)__cce_get_tile_ptr(packed);
     auto q0 = (__ubuf__ uint32_t*)__cce_get_tile_ptr(out0);
     auto q1 = (__ubuf__ uint32_t*)__cce_get_tile_ptr(out1);
@@ -181,7 +183,7 @@ __tf__ PTO_INTERNAL OP_NAME(TCVT)
         vcmps_eq(low, halfBit, 0u, all);
         vxor(swapped, lane, bit, all);
         vbr(zero, 0u);
-        for (uint16_t i = 0; i < 4; ++i) {
+        for (uint16_t i = 0; i < Q::Rows / 4; ++i) {
             vector_u32 raw, other, first, second;
             vlds(raw, q, i * 64, NORM);
             vselr(other, raw, swapped);

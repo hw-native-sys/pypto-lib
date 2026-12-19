@@ -64,8 +64,8 @@ using QBPipe = TPipe<0, Direction::DIR_C2V, 8192, 2, 2, true>;
 #if defined(__DAV_CUBE__)
 constexpr int QKV_X_BASE = 337920;
 constexpr int QB_X_BASE = 172032;
-constexpr int WQB_HC_BASE = 204800;
-constexpr int QB_X_HC_BASE = 376832;
+constexpr int WQB_HC_BASE = HC_WEIGHT_BASE + 4 * HC_WEIGHT_BYTES;
+constexpr int QB_X_HC_BASE = WQB_HC_BASE + 172032;
 static_assert(5120 * 64 + 160 * 64 == QKV_X_BASE && QKV_X_BASE + 16 * (5120 + 160) <= 512 * 1024);
 static_assert(1280 * 128 + 40 * 128 <= QB_X_BASE && QB_X_BASE + 16 * (1280 + 40) <= 512 * 1024);
 static_assert(2 * HC_BANK_BYTES <= WQB_HC_BASE);
@@ -107,12 +107,15 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
         preload<5120, 64, 1280>(args, WQA, SQA, worker);
     else if (worker < 28)
         preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
-    else
+    else {
         preload<1280, 128, 4096, WQB_HC_BASE>(args, WQB, SQB, worker);
+        if (active > 0)
+            preload_hc<0, 4>(args, worker - 28);
+    }
     sync_mix();
 
     if (worker >= 28 && active > 0)
-        hc_slice(args, worker - 28, active, acc, 0, 4, false);
+        hc_slice<HC_WEIGHT_BASE>(args, worker - 28, active, acc, 0, 4, false);
     sync_mix();
 
     if (worker < 28) {

@@ -379,57 +379,30 @@ def decode_encoder(
             else:
                 reuse_source_id = (layer - 2) // 6
                 reuse_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [reuse_source_id * compressed_blocks_per_source, 0, 0, 0])
-                # Cap C2A fusion at three reuse layers to avoid intermittent mismatches on eight A5 ranks.
-                if (layer - 2) % 6 <= 3:
-                    decode_c2a_reuse(
-                        x_hc, pre_mix,
-                        layer_hc_fn, layer_hc_scale, layer_hc_base,
-                        layer_norm_weight,
-                        layer_wq_a, layer_wq_a_scale,
-                        layer_q_norm,
-                        layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale,
-                        layer_kv_norm,
-                        layer_sink,
-                        layer_wo_a, layer_wo_a_scale,
-                        layer_wo_b, layer_wo_b_scale,
-                        compressed_token_rope_cos, compressed_token_rope_sin,
-                        window_slots, window_indices,
-                        layer_window_cache,
-                        reuse_compressed_cache,
-                        topk_indices,
-                        attention_hidden, attention_pre_mix, active_tokens,
-                        mesh_window, mesh_signal, rank, 2 + 2 * layer,
-                        attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
-                        skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
-                        out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
-                        fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
-                    )
-                else:
-                    decode_c2a_reuse(
-                        x_hc, pre_mix,
-                        layer_hc_fn, layer_hc_scale, layer_hc_base,
-                        layer_norm_weight,
-                        layer_wq_a, layer_wq_a_scale,
-                        layer_q_norm,
-                        layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale,
-                        layer_kv_norm,
-                        layer_sink,
-                        layer_wo_a, layer_wo_a_scale,
-                        layer_wo_b, layer_wo_b_scale,
-                        compressed_token_rope_cos, compressed_token_rope_sin,
-                        window_slots, window_indices,
-                        layer_window_cache,
-                        reuse_compressed_cache,
-                        topk_indices,
-                        attention_hidden, attention_pre_mix, active_tokens,
-                        mesh_window, mesh_signal, rank, 2 + 2 * layer,
-                        attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
-                        skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
-                        out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
-                        fuse_moe_mesh=False, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
-                    )
+                decode_c2a_reuse(
+                    x_hc, pre_mix,
+                    layer_hc_fn, layer_hc_scale, layer_hc_base,
+                    layer_norm_weight,
+                    layer_wq_a, layer_wq_a_scale,
+                    layer_q_norm,
+                    layer_wq_b, layer_wq_b_scale,
+                    layer_wkv, layer_wkv_scale,
+                    layer_kv_norm,
+                    layer_sink,
+                    layer_wo_a, layer_wo_a_scale,
+                    layer_wo_b, layer_wo_b_scale,
+                    compressed_token_rope_cos, compressed_token_rope_sin,
+                    window_slots, window_indices,
+                    layer_window_cache,
+                    reuse_compressed_cache,
+                    topk_indices,
+                    attention_hidden, attention_pre_mix, active_tokens,
+                    mesh_window, mesh_signal, rank, 2 + 2 * layer,
+                    attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                    skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
+                    out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
+                    fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
+                )
             ffn_routed_base = weight_layer * N_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
@@ -447,7 +420,7 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            next_is_fused_reuse = FUSE_MOE_MESH_REUSE_ATTN and layer >= 2 and (layer - 2) % 6 < 3 and layer < 19
+            next_is_fused_reuse = FUSE_MOE_MESH_REUSE_ATTN and 2 <= layer and layer < 19 and (layer - 2) % 6 < 5
             previous_mesh_done = moe_tp(
                 attention_hidden, attention_pre_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base,

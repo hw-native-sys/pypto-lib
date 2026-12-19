@@ -259,7 +259,8 @@ __aicore__ inline void sync_mix() {
 namespace {
 #if defined(__DAV_CUBE__)
 static_assert(ACC_STRIDE + 16 * 160 * 4 <= 256 * 1024);
-static_assert(2 * HC_BANK_BYTES <= X_BASE);
+constexpr int HC_LAST_BASE = HC_WEIGHT_BASE + 3 * HC_WEIGHT_BYTES;
+static_assert(2 * HC_BANK_BYTES <= HC_LAST_BASE);
 constexpr int GATE_X = 32 * 5120 * sizeof(BF);
 constexpr int SHARED_SCALE = 64 * 5120;
 constexpr int SHARED_X_TMP = SHARED_SCALE + 160 * 64;
@@ -346,11 +347,15 @@ __aicore__ inline void cube_prolog(Args args, int worker, int active) {
         load_gate(args, worker);
     else if (worker < 14)
         load_shared_w13(args, worker - 4);
+    else if (hc && active > 0) {
+        preload_hc<0, 3>(args, worker - 14);
+        preload_hc<7, 10, HC_LAST_BASE>(args, worker - 14);
+    }
     sync_mix();
 
     // Phase 0. Four clusters retain their HC accumulators through phase 2.
     if (hc && active > 0)
-        hc_slice(args, worker - 14, active, acc, 0, 3, false);
+        hc_slice<HC_WEIGHT_BASE>(args, worker - 14, active, acc, 0, 3, false);
     sync_mix();
 
     // Phase 1. Project the gate and both shared branches from resident weights.
@@ -376,7 +381,7 @@ __aicore__ inline void cube_prolog(Args args, int worker, int active) {
     if (worker < 14) {
         load_x(args, x, sx);
     } else if (hc && active > 0) {
-        hc_slice(args, worker - 14, active, acc, 7, 10, true);
+        hc_slice<HC_LAST_BASE>(args, worker - 14, active, acc, 7, 10, true);
     }
     sync_mix();
 }

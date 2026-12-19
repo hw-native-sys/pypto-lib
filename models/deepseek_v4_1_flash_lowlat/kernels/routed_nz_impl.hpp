@@ -66,17 +66,18 @@ static_assert(16 * 160 * sizeof(float) <= ACC_STRIDE);
 constexpr int W13_RAW_BYTES = W13_CHUNK / 4, W13_EXPAND_BYTES = W13_CHUNK / 2;
 constexpr int W13_EXPAND_BASE = 2 * W13_RAW_BYTES;
 constexpr int Y_PIPE_BASE = W13_EXPAND_BASE + 2 * W13_EXPAND_BYTES;
-constexpr int GATE_BASE = Y_PIPE_BASE + 2 * 8192;
 constexpr int OUT_ROWS = PRELOADED ? 8 : 16;
+constexpr int Y_BYTES = OUT_ROWS * 128 * sizeof(float);
+constexpr int GATE_BASE = Y_PIPE_BASE + 2 * Y_BYTES;
 constexpr int PER_LANE = OUT_ROWS / 2;
 constexpr int OUT_DEPTH = PRELOADED ? 6 : 4;
 constexpr int OUT_BYTES = PER_LANE * 160 * sizeof(float);
 constexpr int OUT_PIPE_BASE = 221184;
 constexpr int OUT_PIPE_END = OUT_PIPE_BASE + OUT_DEPTH * OUT_BYTES;
-static_assert(W13_EXPAND_BASE == 65536 && Y_PIPE_BASE == 196608 && GATE_BASE == 212992);
+static_assert(W13_EXPAND_BASE == 65536 && Y_PIPE_BASE == 196608 && GATE_BASE <= 212992);
 static_assert(OUT_PIPE_END <= 240 * 1024);
 using W13Pipe = TPipe<0, Direction::DIR_V2C, W13_CHUNK, W13_DEPTH, 2, false>;
-using YPipe = TPipe<2, Direction::DIR_C2V, 8192, 2, 2, true>;
+using YPipe = TPipe<2, Direction::DIR_C2V, Y_BYTES, 2, 2, true>;
 using W2Pipe = TPipe<4, Direction::DIR_V2C, W2_BYTES, W2_DEPTH, 2, false>;
 using OutPipe = TPipe<6, Direction::DIR_C2V, OUT_BYTES, OUT_DEPTH, 2, false>;
 static_assert(W13Pipe::SyncPeriod == 1 && W2Pipe::SyncPeriod == 3);
@@ -244,9 +245,12 @@ template <int Base = X_BASE>
 __aicore__ inline void load_x(Args args, Mat<16, 5120>& x, ScaleA<5120>& sx) {
     TASSIGN(x, Base);
     TASSIGN(sx, Base + 16 * 5120);
-    ND<F8, 16, 5120> gx(data<F8>(args, X));
+    // Match W2's eight-row transfer while preserving the 16-row NZ pitch in L1.
+    Tile<TileType::Mat, F8, 16, 5120, BLayout::ColMajor, OUT_ROWS, 5120, SLayout::RowMajor, 512> live;
+    TASSIGN(live, Base);
+    ND<F8, OUT_ROWS, 5120> gx(data<F8>(args, X));
     Scale<16, 160, Layout::MX_A_ZZ> gsx(data<E8>(args, SX));
-    TLOAD(x, gx);
+    TLOAD(live, gx);
     TLOAD(sx, gsx);
 }
 
@@ -405,7 +409,10 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
         set_flag(PIPE_MTE1, PIPE_MTE2, ev);
         set_flag(PIPE_M, PIPE_FIX, ev);
         wait_flag(PIPE_M, PIPE_FIX, ev);
-        TPUSH<YPipe, Acc<128>, ONE>(y, acc);
+        using GateAcc = Tile<TileType::Acc, float, 16, 128, BLayout::ColMajor, OUT_ROWS, 128, SLayout::RowMajor, 1024>;
+        GateAcc live;
+        TASSIGN(live, bank * ACC_STRIDE);
+        TPUSH<YPipe, GateAcc, ONE>(y, live);
         set_flag(PIPE_FIX, PIPE_M, ev);
     }
     if (worker < total_jobs) {
@@ -630,19 +637,19 @@ __aicore__ inline void feed_w2(Args args, W2Pipe& pipe, int panel, int slot, int
         set_flag(PIPE_MTE3, PIPE_V, expand_ev);
 }
 
-using GateBytes = Vec<int8_t, 16, 64>;
+using GateBytes = Vec<int8_t, OUT_ROWS, 64>;
 using GateExponents = Tile<TileType::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 32>;
 
 __aicore__ inline void store_gate(Args args, int slot, int col_panel, GateBytes& packed, GateExponents& exponents) {
-    ND<int8_t, 16, 64, 320> gy(data<int8_t>(args, Y) + Y_OFFSET + slot * 5120 + col_panel * 64);
+    ND<int8_t, OUT_ROWS, 64, 320> gy(data<int8_t>(args, Y) + Y_OFFSET + slot * 5120 + col_panel * 64);
     ND<uint8_t, 1, 32> gsy(data<uint8_t>(args, SY) + (slot * 5 + col_panel) * 32);
     TSTORE(gy, packed);
     TSTORE(gsy, exponents);
 }
 
 __aicore__ inline void finish_gate(Args args, int job, int used, YPipe& y, int active = 16) {
-    Vec<float, 16, 128> pair;
-    Vec<float, 16, 64> scratch;
+    Vec<float, OUT_ROWS, 128> pair;
+    Vec<float, OUT_ROWS, 64> scratch;
     Vec<float, 1, 32> max_values, inverse;
     GateBytes packed;
     GateExponents exponents;
@@ -657,7 +664,7 @@ __aicore__ inline void finish_gate(Args args, int job, int used, YPipe& y, int a
     TASSIGN(inverse, INV_BASE);
     TASSIGN(packed, PACKED_BASE);
     TASSIGN(exponents, EXP_BASE);
-    TPOP<YPipe, Vec<float, 16, 128>, ONE>(y, pair);
+    TPOP<YPipe, Vec<float, OUT_ROWS, 128>, ONE>(y, pair);
     wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
     gateMx(pair, scratch, max_values, inverse, packed, exponents, active);
     TFREE<YPipe, ONE>(y);
