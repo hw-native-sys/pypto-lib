@@ -129,10 +129,6 @@ def setup_llm(dp_rank: int) -> LLM:
         gpu_memory_utilization=0.95,
         lookahead_tokens=min(1, int(os.getenv("DEEPINFER_USE_NEXTN_DECODE", "5"))),
     )
-    if os.environ.get("DI_ACCURACY_ONLY") == "1":
-        from lookup_runtime import install_lookup
-
-        install_lookup(llm.llm_engine.driver_worker.model_runner.model.model.engram_runtime)
     llm.llm_engine.scheduler.decode_perf_curve = []
     return llm
 
@@ -234,12 +230,18 @@ def main(dp_size: int, dp_rank: int) -> None:
             for seq in (*scheduler.waiting, *scheduler.prefill_inflight)
         )
 
-    from prefix import prefill_cached_prefix
+    def prefill_cached_prefix(source_seq: Sequence, target_cached_tokens: int) -> None:
+        """Prefill exactly target_cached_tokens without changing the scheduler-wide token budget."""
+        assert not source_seq.chunk_checkpoints
+        source_seq.chunk_checkpoints = [target_cached_tokens]
+        while source_seq.num_cached_tokens < target_cached_tokens:
+            llm.llm_engine.step()
+            assert source_seq.num_cached_tokens <= target_cached_tokens
 
     def add_benchmark_batch() -> None:
         if cached_tokens > 0:
             source_seq = add_requests(1)[0]
-            prefill_cached_prefix(llm.llm_engine, source_seq, cached_tokens)
+            prefill_cached_prefix(source_seq, cached_tokens)
             fork_request_batch(source_seq)
         else:
             add_requests(batch_num_requests)

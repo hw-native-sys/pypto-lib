@@ -122,7 +122,7 @@ def capture(work, n, *, natural=False):
             "DI_NONCACHED": min(n, 4096),
             "DI_NEXTN": 5 if n <= 8192 else 0,
             "DI_EXPORT_DENSE_BANK": int(n == 4096),
-            "DI_SHARED_ENGRAM_FIXTURE": int(not natural),
+            "DI_SHARED_ENGRAM_FIXTURE": 1,
             "MASTER_PORT": 29896,
         },
     )

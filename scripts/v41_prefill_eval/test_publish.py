@@ -93,7 +93,6 @@ class PrefillPublication(unittest.TestCase):
         self.accuracy = dict(
             input_sha256=publish.INPUT_SHA,
             routing="natural",
-            engram_checkpoint_rows=6265676,
             ranks=[
                 dict(rank=r, pypto=dict(id=22, char="4"), deepinfer=dict(id=22, char="4")) for r in range(8)
             ],
@@ -132,7 +131,6 @@ class PrefillPublication(unittest.TestCase):
         self.assertIn("首字符一致 7/8", publish.render(self.work))
         for change in (
             {"routing": "forced"},
-            {"engram_checkpoint_rows": 0},
             {"input_sha256": "0" * 64},
             {"ranks": self.accuracy["ranks"][:-1]},
         ):

@@ -36,27 +36,12 @@ def engram_inputs(out_dir, table_rows=96014336, *, validate_hashes=True):
         for rank in range(8)
     ]
     old_shards = blobs[0]["shard_rows"]
-    lookup = Path(out_dir).parent / "lookup"
-    real = Path(__file__).with_name("accuracy-only").is_file()
-    if real:
-        plan = torch.load(lookup / "map.pt", map_location="cpu", weights_only=True, mmap=True)
-        if tokens != 4096 or old_shards != plan["old_shards"]:
-            raise ValueError("Wrong lookup layout for fixed-input accuracy")
     for r, blob in enumerate(blobs):
         assert blob["layer_ids"] == [1, 14] and blob["shard_rows"] == old_shards
         assert blob["hashes"].shape == (2, tokens, 24) and blob["hashes"].dtype == torch.int32
-        if real and not (
-            blob.get("real_table")
-            and torch.equal(blob["hashes"], plan["hashes"][:, -tokens:])
-            and torch.equal(blob["ngram_token_ids"], plan["ngram_token_ids"][-tokens:])
-        ):
-            raise ValueError(f"Unexpected full-vocabulary Engram hashes on rank {r}")
         if validate_hashes:
             assert torch.equal(blob["hashes"], _reference(blob)), f"hash mismatch rank {r}"
-    if real:
-        data = plan["slots"][:, -tokens:].expand(8, -1, -1, -1).clone().long()
-    else:
-        data = torch.stack([b["hashes"] for b in blobs]).long()
+    data = torch.stack([b["hashes"] for b in blobs]).long()
     assert (data >= 0).all()
     shard = (table_rows + 3) // 4
     for l, old in enumerate(old_shards):

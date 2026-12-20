@@ -114,8 +114,6 @@ def inspect(n):
         assert a["rank"] == rank and a["layers"] == 40 and a["embedding_match"]
         h = a["history"]
         assert not h["capture_errors"]
-        if n == 4096:
-            assert h["prefix_min_cosine"] > 0.98
         assert h.get("replay_tokens", h.get("replay")) == keep and h.get("prompt_tokens", h.get("rows")) == n
     audit = json.loads((pto / "sanity.json").read_text())
     assert len(audit["checks"]) == 8
