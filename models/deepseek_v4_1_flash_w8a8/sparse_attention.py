@@ -1761,7 +1761,7 @@ def golden_merge_attention_stats(
 @pl.jit.inline(auto_scope=False)
 def _decode_gather_fp4(payload: pl.Tile[[GATHER_KEY_TILE, HEAD_DIM // 2], pl.UINT8]):
     """Expand both E2M1 nibbles with one lookup per packed byte."""
-    bytes_i16 = pl.cast(pl.tile.arange(0, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
+    bytes_i16 = pl.tile.cast(pl.tile.arange(0, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
     low = pl.cast(pl.cast(fp4_bf16_bits(bytes_i16), pl.FP32), pl.INT32, mode="rint")
     high = pl.cast(pl.cast(fp4_bf16_bits(pl.shrs(bytes_i16, 4)), pl.FP32), pl.INT32, mode="rint")
     low_unsigned = pl.sub(low, pl.mul(pl.shrs(low, 31), 65536))
@@ -2194,7 +2194,7 @@ def decode_packed_caches(
     workers = pl.max(1, pl.min(pl.min(blocks_c, CACHE_WORKERS), pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="sparse_shared_compressed_decode", deps=[ready]) as compressed_ready:
         worker = pl.tile.get_block_idx()
-        byte = pl.cast(pl.tile.arange(0, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
+        byte = pl.tile.cast(pl.tile.arange(0, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
         low = pl.cast(pl.cast(fp4_bf16_bits(byte), pl.FP32), pl.INT32, mode="rint")
         high = pl.cast(pl.cast(fp4_bf16_bits(pl.shrs(byte, 4)), pl.FP32), pl.INT32, mode="rint")
         low_bits = pl.sub(low, pl.mul(pl.shrs(low, 31), 65536))

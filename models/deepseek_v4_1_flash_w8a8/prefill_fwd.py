@@ -51,6 +51,7 @@ D = M.hidden_size
 HC_MULT = M.hc_mult
 VOCAB = M.vocab_size
 VOCAB_PER_TP = VOCAB // C.TP_SIZE
+BANKS = pl.dynamic("V41_PREFILL_HISTORY_BANKS")
 PAGES = pl.dynamic("V41_PREFILL_HISTORY_PAGES")
 WINDOW_PAGES = pl.dynamic("V41_PREFILL_WINDOW_PAGES")
 C2A_TABLE_DYN = pl.dynamic("V41_PREFILL_C2A_TABLE")
@@ -82,6 +83,15 @@ ROUTE_WIDTH = 8
 ROUTED_RECV_ROWS = RANKS * MOE_TOKENS * TOPK
 
 ROPE_DIM = M.qk_rope_head_dim
+
+
+@pl.jit.inline(auto_scope=False)
+def _history_bank(pool: pl.Tensor, slot: pl.Scalar[pl.INDEX], pages: pl.Scalar[pl.INDEX], width: pl.constexpr):
+    """View the C2A bank or the contiguous C1A suffix without copying rows."""
+    stride = pl.tensor.dim(pool, 1)
+    total_pages = pl.tensor.dim(pool, 0) * stride
+    flat = pl.reshape(pool, [total_pages, 128, 1, width])
+    return pl.slice(flat, [pages, 128, 1, width], [slot * stride, 0, 0, 0])
 
 
 @pl.jit.inline
@@ -686,10 +696,10 @@ def l2_prefill_fwd(
     engram_lookup: pl.InOut[pl.Tensor[[2, CAPACITY, ENGRAM_K], pl.BF16]],
     window_cache: pl.InOut[pl.Tensor[[40, WINDOW_PAGES, 128, 1, 512], pl.UINT8]],
     window_scales: pl.InOut[pl.Tensor[[40, WINDOW_PAGES, 128, 1, 16], pl.BF16]],
-    compressed_cache: pl.InOut[pl.Tensor[[4, PAGES, 128, 1, 256], pl.UINT8]],
-    compressed_scales: pl.InOut[pl.Tensor[[4, PAGES, 128, 1, 32], pl.BF16]],
-    index_cache: pl.InOut[pl.Tensor[[4, PAGES, 128, 1, 64], pl.UINT8]],
-    index_scales: pl.InOut[pl.Tensor[[4, PAGES, 128, 1, 4], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[BANKS, PAGES, 128, 1, 256], pl.UINT8]],
+    compressed_scales: pl.InOut[pl.Tensor[[BANKS, PAGES, 128, 1, 32], pl.BF16]],
+    index_cache: pl.InOut[pl.Tensor[[BANKS, PAGES, 128, 1, 64], pl.UINT8]],
+    index_scales: pl.InOut[pl.Tensor[[BANKS, PAGES, 128, 1, 4], pl.UINT8]],
     state_cache: pl.InOut[pl.Tensor[[3, STATE_BLOCKS_DYN, C.STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
     x_hc_out: pl.InOut[pl.Tensor[[CAPACITY, HC_MULT, D], pl.FP32]],
     attn_hc_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.FP32]],
@@ -702,6 +712,7 @@ def l2_prefill_fwd(
     """Run both CED stages and retire communication signals after the decoder."""
     embedding.bind_dynamic(0, VOCAB_DYN)
     window_cache.bind_dynamic(1, WINDOW_PAGES)
+    compressed_cache.bind_dynamic(0, BANKS)
     compressed_cache.bind_dynamic(1, PAGES)
     pool_block_ids.bind_dynamic(1, INDEX_POOL_BLOCKS_DYN)
     state_cache.bind_dynamic(1, STATE_BLOCKS_DYN)
@@ -725,8 +736,12 @@ def l2_prefill_fwd(
     encoder_shared = _shared_prefill_prefix(query_start_loc[0], logical_cache_rows)
     decoder_shared = _shared_prefill_prefix(query_start_loc[1], logical_cache_rows)
     # The directory belongs to this dispatch. The two stages use it in sequence.
+    # A dedicated Prefill rank can donate a fifth bank to the single C1A producer.
+    # Existing four-bank callers keep their original stride and span.
+    bank_pages = pl.tensor.dim(compressed_cache, 1)
+    c1a_pages = (pl.tensor.dim(compressed_cache, 0) - 3) * bank_pages
     page_storage = prefill_directory_storage(pl.max(encoder_count, decoder_count),
-                                             pl.tensor.dim(window_cache, 1), pl.tensor.dim(compressed_cache, 1))
+                                             pl.tensor.dim(window_cache, 1), c1a_pages)
     materialize_rope_rows(
         freqs_cos[0], freqs_sin[0], position_ids[0], encoder_count, rope_cos[0], rope_sin[0], False,
     )
@@ -851,7 +866,7 @@ def l2_prefill_fwd(
                 publisher_ready = prefill_publish_decoder(
                     encoder_normalized, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
                     rope_cos[1], rope_sin[1], c1a_compressed_slots,
-                    compressed_cache[3], compressed_scales[3], index_cache[3], index_scales[3],
+                    _history_bank(compressed_cache, 3, c1a_pages, 256), _history_bank(compressed_scales, 3, c1a_pages, 32), _history_bank(index_cache, 3, c1a_pages, 64), _history_bank(index_scales, 3, c1a_pages, 4),
                     encoder_count,
                 )
                 gathered_hidden = pl.reshape(hidden, [CAPACITY, HC_DIM])
@@ -896,6 +911,7 @@ def l2_prefill_fwd(
                 mode = 2
                 if (layer - 2) % 6 == 0:
                     mode = 1
+            cache_pages = bank_pages + (cache_slot // 3) * (c1a_pages - bank_pages)
             state_slot = pl.min(cache_slot, 2)
             # A layer-range replay can start at a reuse layer with an external Top-K.
             # Rebuild both maps at that entry and whenever the packed window changes.
@@ -908,7 +924,7 @@ def l2_prefill_fwd(
                 prefill_rms_norm(collapsed, layer_attn_norm, normalized, active)
                 zero_bf16_padding(normalized, active)
                 prefill_attention(
-                    normalized, layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale, layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink, layer_wo_a, layer_wo_b, rope_cos[rope_slot], rope_sin[rope_slot], window_slots[stage], window_indices[stage], window_cache[layer], window_scales[layer], compressed_cache[cache_slot], compressed_scales[cache_slot], token_to_req_indices[stage], c2a_compressed_lens, c1a_compressed_lens, index_cache[cache_slot], index_scales[cache_slot], c2a_index_block_table, c1a_index_block_table, position_ids[stage], compressed_cos, compressed_sin, layer_compressor_wkv, layer_compressor_wgate, query_start_loc[stage], state_block_table, state_cache[state_slot], layer_compressor_norm, c2a_compressed_slots, layer_index_wk, layer_index_norm, layer_index_wq_b, layer_index_wq_b_scale, layer_index_weights, pool_block_ids, pool_block_counts, topk_indices, attention_window, attention_arrived, attn_output, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, active, layer - first_layer + 1, mode, shared_prefix,
+                    normalized, layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale, layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink, layer_wo_a, layer_wo_b, rope_cos[rope_slot], rope_sin[rope_slot], window_slots[stage], window_indices[stage], window_cache[layer], window_scales[layer], _history_bank(compressed_cache, cache_slot, cache_pages, 256), _history_bank(compressed_scales, cache_slot, cache_pages, 32), token_to_req_indices[stage], c2a_compressed_lens, c1a_compressed_lens, _history_bank(index_cache, cache_slot, cache_pages, 64), _history_bank(index_scales, cache_slot, cache_pages, 4), c2a_index_block_table, c1a_index_block_table, position_ids[stage], compressed_cos, compressed_sin, layer_compressor_wkv, layer_compressor_wgate, query_start_loc[stage], state_block_table, state_cache[state_slot], layer_compressor_norm, c2a_compressed_slots, layer_index_wk, layer_index_norm, layer_index_wq_b, layer_index_wq_b_scale, layer_index_weights, pool_block_ids, pool_block_counts, topk_indices, attention_window, attention_arrived, attn_output, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, active, layer - first_layer + 1, mode, shared_prefix,
                     page_storage, refresh_pages,
                 )
             else:
@@ -1051,10 +1067,10 @@ def l3_prefill_fwd(
     moe_route_weights: pl.InOut[pl.Tensor[[RANKS, N_LAYERS, LOCAL_MOE_ROWS, ROUTE_WIDTH], pl.FP32]],
     window_cache: pl.InOut[pl.Tensor[[RANKS, 40, WINDOW_PAGES, 128, 1, 512], pl.UINT8]],
     window_scales: pl.InOut[pl.Tensor[[RANKS, 40, WINDOW_PAGES, 128, 1, 16], pl.BF16]],
-    compressed_cache: pl.InOut[pl.Tensor[[RANKS, 4, PAGES, 128, 1, 256], pl.UINT8]],
-    compressed_scales: pl.InOut[pl.Tensor[[RANKS, 4, PAGES, 128, 1, 32], pl.BF16]],
-    index_cache: pl.InOut[pl.Tensor[[RANKS, 4, PAGES, 128, 1, 64], pl.UINT8]],
-    index_scales: pl.InOut[pl.Tensor[[RANKS, 4, PAGES, 128, 1, 4], pl.UINT8]],
+    compressed_cache: pl.InOut[pl.Tensor[[RANKS, BANKS, PAGES, 128, 1, 256], pl.UINT8]],
+    compressed_scales: pl.InOut[pl.Tensor[[RANKS, BANKS, PAGES, 128, 1, 32], pl.BF16]],
+    index_cache: pl.InOut[pl.Tensor[[RANKS, BANKS, PAGES, 128, 1, 64], pl.UINT8]],
+    index_scales: pl.InOut[pl.Tensor[[RANKS, BANKS, PAGES, 128, 1, 4], pl.UINT8]],
     state_cache: pl.InOut[pl.Tensor[[RANKS, 3, STATE_BLOCKS_DYN, C.STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
     x_hc_out: pl.InOut[pl.Tensor[[RANKS, CAPACITY, HC_MULT, D], pl.FP32]],
     target_hidden: pl.InOut[pl.Tensor[[RANKS, TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
@@ -1100,8 +1116,10 @@ def l3_prefill_fwd(
     Bit d of sample_dp_mask enables the LM head on all TP peers of DP d.
     Clear it when the group has no requested logits. Its output tensors are zeroed.
 
-    Preserve all seven InOut cache tensors across chunks and decode. Their
-    source/page dimensions can be flattened into decode pool views.
+    Preserve all seven InOut cache tensors across chunks. Only four equal
+    history banks can be flattened for direct Decode. With dedicated five-bank
+    Prefill, transfer each C2A source and the two-bank C1A suffix by logical
+    page into Decode's own four equal spans, including the scales and indices.
     Residual/pre-mix outputs describe these rows after layer 39. New tokens
     start from their own embedding and identity pre-mix; historical mHC state
     is represented by the committed KV/index/compressor caches.
@@ -1121,6 +1139,7 @@ def l3_prefill_fwd(
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
     window_cache.bind_dynamic(2, WINDOW_PAGES)
+    compressed_cache.bind_dynamic(1, BANKS)
     compressed_cache.bind_dynamic(2, PAGES)
     pool_block_ids.bind_dynamic(2, INDEX_POOL_BLOCKS_DYN)
     state_cache.bind_dynamic(2, STATE_BLOCKS_DYN)
@@ -1203,6 +1222,24 @@ def l3_prefill_fwd(
             )
 
 
+@pl.jit
+def _validate_history_banks(
+    marks: pl.Tensor[[4, 64], pl.UINT8],
+    pool: pl.InOut[pl.Tensor[[BANKS, PAGES, 128, 1, 64], pl.UINT8]],
+):
+    stride = pl.tensor.dim(pool, 1)
+    for slot in pl.range(4):
+        pages = stride + (slot // 3) * (pl.tensor.dim(pool, 0) - 4) * stride
+        view = _history_bank(pool, slot, pages, 64)
+        rows = pages * 128
+        flat = pl.reshape(view, [rows, 64])
+        for page in pl.range(pages):
+            with pl.at(level=pl.Level.CORE_GROUP):
+                marker = pl.load(marks, [slot, 0], [1, 64])
+                pl.store(marker, [page * 128, 0], flat)
+    return pool
+
+
 if __name__ == "__main__":
     from sparse_attention import validate_window_publish
 
@@ -1216,6 +1253,22 @@ if __name__ == "__main__":
 
     import torch
     from golden import TensorSpec, run
+
+    marks = torch.arange(4 * 64, dtype=torch.uint8).reshape(4, 64)
+
+    def golden_banks(tensors):
+        pool = tensors["pool"]
+        pool[:3, :, 0, 0] = marks[:3, None]
+        pool[3:, :, 0, 0] = marks[3]
+
+    for banks in (4, 5):
+        pool = torch.full((banks, 2, 128, 1, 64), 177, dtype=torch.uint8)
+        specs = [TensorSpec("marks", list(marks.shape), marks.dtype, init_value=marks),
+                 TensorSpec("pool", list(pool.shape), pool.dtype, init_value=pool)]
+        config = dict(backend_type=args.backend_type, execution_mode=args.execution_mode, device_id=args.device)
+        result = run(_validate_history_banks, specs, golden_fn=golden_banks, rtol=0, atol=0, config=config)
+        if not result.passed:
+            raise RuntimeError(result.error)
 
     hidden = torch.randint(-64, 65, (3, 4, HC_MULT, D), generator=torch.Generator().manual_seed(38)).float()
     rows = torch.tensor([2, -1], dtype=torch.int32)
