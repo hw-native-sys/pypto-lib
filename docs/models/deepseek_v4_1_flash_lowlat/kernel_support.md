@@ -65,7 +65,9 @@ nz_w13, nz_w2 = pack_routed_nz(native_w13, native_w2)
 # NZ trailing shapes are [5, 2, 2560, 64] and [32, 320, 80].
 ```
 
-W13 changes byte order within each lane. The fused K=7 kernels prefetch three packed W13 packets using the space reserved for later W2 outputs. K=5 prefetches two packets. Both paths use two buffers for expanded FP8 weights. W2 uses 32 panels of 160 output columns and splits the 320 input rows across two lanes. Both use 16-by-32 FP4 blocks. Keep the existing MX scales, shared weights and KV cache. In the NZ launch, each cluster computes shared W2 after its last W13 panel. Routed W2 waits for all routed activations.
+W13 changes byte order within each lane. The fused K=7 kernels prefetch three packed W13 packets using the space reserved for later W2 outputs. K=5 prefetches two packets. Both paths use two buffers for expanded FP8 weights. At K=7, the fused kernels move paired half panels into an earlier wave when they fit. W2 still accumulates experts in the original order.
+
+W2 uses 32 panels of 160 output columns and splits the 320 input rows across two lanes. Both use 16-by-32 FP4 blocks. Keep the existing MX scales, shared weights and KV cache. In the NZ launch, each cluster computes shared W2 after its last W13 panel. Routed W2 waits for all routed activations. The fused K=7 kernels store eight 320-byte activation rows at a 384-byte pitch within each existing workspace slot. Each of the five W13 panels puts its 32-byte MX scale block after the activation bytes of a different row. A single 8-by-352 ND-to-NZ load then places the scales after the ten activation blocks in L1. The K=5 path retains separate loads.
 
 The standalone operator builds its own matching inputs and checks two consecutive MoE calls against Torch.
 
