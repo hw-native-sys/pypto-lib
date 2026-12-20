@@ -77,24 +77,6 @@ def restore_wave(
     return lookup
 
 
-@pl.jit.inline
-def engram_cast_to_fp32(source: pl.Tensor, output: pl.Tensor):
-    """Widen a BF16 matrix into FP32 tiles."""
-    rows = pl.tensor.dim(source, 0)
-    width = pl.tensor.dim(source, 1)
-    blocks = (rows + T_TILE - 1) // T_TILE * (width // N_TILE)
-    workers = pl.max(1, pl.min(pl.min(blocks, 32), pl.system.available_aiv_count()))
-    for worker in pl.spmd(workers, name_hint="engram_widen"):
-        for block in pl.range(worker, blocks, workers):
-            t0 = block // (width // N_TILE) * T_TILE
-            n0 = block % (width // N_TILE) * N_TILE
-            valid_rows = pl.min(T_TILE, rows - t0)
-            value = pl.slice(source, [T_TILE, N_TILE], [t0, n0], valid_shape=[valid_rows, N_TILE])
-            widened = pl.cast(value, pl.FP32)
-            output[t0:t0 + T_TILE, n0:n0 + N_TILE] = pl.set_validshape(widened, valid_rows, N_TILE)
-    return output
-
-
 @pl.jit.inline(auto_scope=False)
 def engram_unrotate(
     source: pl.Tensor,
@@ -158,8 +140,6 @@ def engram_gate(
     original_query: pl.Tensor,
     x: pl.Tensor,
     out: pl.Tensor,
-    output_fp32: pl.constexpr,
-    kv_bf16: pl.constexpr,
 ):
     """Gate projected keys and values into each residual stream copy."""
     t_dim = pl.tensor.dim(kv, 0)
@@ -182,8 +162,7 @@ def engram_gate(
             for d0 in pl.range(0, D, D_TILE):
                 x_raw = pl.load(query_flat, [t0, c * D + d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE])
                 key_raw = pl.load(kv, [t0, c * D + d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE])
-                if kv_bf16:
-                    key_raw = pl.cast(key_raw, pl.FP32)
+                key_raw = pl.cast(key_raw, pl.FP32)
                 key_d = pl.set_validshape(pl.fillpad(key_raw, pad_value=pl.PadValue.zero), T_TILE, D_TILE)
                 x_d = pl.set_validshape(pl.fillpad(x_raw, pad_value=pl.PadValue.zero), T_TILE, D_TILE)
                 sq_x = pl.add(sq_x, pl.reshape(pl.row_sum(pl.mul(x_d, x_d), reduction_tmp), [1, T_TILE]))
@@ -204,16 +183,12 @@ def engram_gate(
             for d0 in pl.range(0, D, D_TILE):
                 output_source = pl.load(x_flat, [t0, c * D + d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE])
                 output_value = pl.load(kv, [t0, HC_MULT * D + d0], [T_TILE, D_TILE], valid_shape=[valid_rows, D_TILE])
-                if kv_bf16:
-                    output_value = pl.cast(output_value, pl.FP32)
+                output_value = pl.cast(output_value, pl.FP32)
                 gated = pl.row_expand_mul(output_value, gate)
                 y = pl.add(output_source, gated)
                 y_bf16 = pl.cast(y, target_type=pl.BF16, mode="rint")
-                if output_fp32:
-                    y_rounded = pl.cast(y_bf16, pl.FP32)
-                    pl.store(pl.set_validshape(y_rounded, valid_rows, D_TILE), [t0, c * D + d0], out_flat)
-                else:
-                    pl.store(pl.set_validshape(y_bf16, valid_rows, D_TILE), [t0, c * D + d0], out_flat)
+                y_rounded = pl.cast(y_bf16, pl.FP32)
+                pl.store(pl.set_validshape(y_rounded, valid_rows, D_TILE), [t0, c * D + d0], out_flat)
     return out
 
 
@@ -300,17 +275,17 @@ def make_engram_from_rows(*, prefill):
             else:
                 engram_unrotate(x, rotation, original_query)
             pl.dump_tag(original_query)
-            engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True)
+            engram_gate(kv, weight, original_query, x, out)
         else:
             original_query = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
             if tokens == 1:
                 engram_unrotate(x, rotation, original_query)
                 pl.dump_tag(original_query)
-                engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True)
+                engram_gate(kv, weight, original_query, x, out)
             else:
                 engram_unrotate(x, rotation, original_query)
                 pl.dump_tag(original_query)
-                engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True)
+                engram_gate(kv, weight, original_query, x, out)
         return out
 
     return engram_from_rows
