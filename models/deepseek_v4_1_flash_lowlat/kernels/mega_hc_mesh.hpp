@@ -526,6 +526,20 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     }
 
     if constexpr (MESH_GROUPS == 4) {
+        // Strip seven polls the peer counter. Strip eight copies our
+        // own pair so all 60 reducers can load the same eight-rank layout
+        // after the AIV barrier without a separate local insert.
+        if (strip == 8) {
+            int myRow = laneRow + rank * 16 + start;
+            ND<BF, 2, 5120> dst(window + myRow * 5120);
+            ND<BF, 2, 5120> src(partial);
+            Vec<BF, 2, 5120> stage;
+            TASSIGN(stage, 0);
+            TLOAD(stage, src);
+            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            TSTORE(dst, stage);
+        }
         // Each sender publishes two rows. The AIV barrier makes all four
         // pairs visible, so reduce the eight rows as groups of 3, 3 and 2.
         int v = group * 15 + strip;
@@ -546,7 +560,8 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     load_vec<float, Rows, 4>(post, 20480 + 8192 * stride, post_mix + start * 4);
     load_vec<float, Rows, 16>(comb, 20480 + 8320 * stride, residual_mix + start * 16);
     load_vec<float, Rows, 4>(pre, 20480 + 8448 * stride, pre_mix + start * 4);
-    load_vec<BF, Rows, 256, 5120>(local, 20480 + 8704 * stride, partial + col);
+    if constexpr (MESH_GROUPS != 4)
+        load_vec<BF, Rows, 256, 5120>(local, 20480 + 8704 * stride, partial + col);
     TASSIGN(sums, 20480 + 9728 * stride);
     TEXPANDS(sums, 0.0f);
     Signal ready(signals + signalOffset);
@@ -563,7 +578,8 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     TASSIGN(hidden, 20480 + 18432 * stride);
     TASSIGN(collapsed, 20480 + 26624 * stride);
     loaded();
-    TINSERT(strips, local, rank * Rows, 0);
+    if constexpr (MESH_GROUPS != 4)
+        TINSERT(strips, local, rank * Rows, 0);
     meshHcPairVF<decltype(strips), decltype(hidden), decltype(post), decltype(comb), decltype(local)>(
         hidden.data(), collapsed.data(), sums.data(), strips.data(), residual.data(), post.data(),
         comb.data(), pre.data());

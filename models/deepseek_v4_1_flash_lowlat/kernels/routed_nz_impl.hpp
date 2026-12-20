@@ -101,6 +101,25 @@ __aicore__ inline int w13_jobs(int used) {
     return 4 * used + (used + 1) / 2;
 }
 
+// Twin panels issue four scale loads and two gate stores. Swap the tail
+// with a run of full panels starting just after the last partial wave
+// on the second pass. W2 still reads the original expert slot order.
+__aicore__ inline int w13_panel_order(int job, int used) {
+    if constexpr (dspark::WIDTH == 7 && PRELOADED) {
+        constexpr int clusters = 32;
+        const int twins = (used + 1) / 2;
+        const int full = 4 * used;
+        const int first = clusters + w13_jobs(used) % clusters;
+        if (first + twins <= full) {
+            if (job >= full)
+                return first + job - full;
+            if (job >= first && job < first + twins)
+                return full + job - first;
+        }
+    }
+    return job;
+}
+
 __aicore__ inline int full_w13_panel(Args args, int job) {
     return data<int32_t>(args, IDS)[job / 4] * 5 + job % 4;
 }
@@ -269,6 +288,7 @@ __aicore__ inline void load_s13_quarter(__gm__ E8* src, int dst) {
 }
 
 __aicore__ inline void load_s13(Args args, int job, int used, int bank) {
+    job = w13_panel_order(job, used);
     auto scales = data<E8>(args, S13);
     int dst = SB_BASE + bank * S13_BYTES;
     if (job < 4 * used) {
@@ -508,6 +528,7 @@ static_assert(W13Expand::StorageBytes == W13_EXPAND_BYTES);
 
 __aicore__ inline void w13_job_bases(Args args, int job, int used, int lane, __gm__ uint8_t*& base0,
                                      __gm__ uint8_t*& base1, bool& twin) {
+    job = w13_panel_order(job, used);
     twin = job >= 4 * used;
     int p0, p1;
     if (twin)
@@ -677,6 +698,7 @@ __aicore__ inline void store_gate(Args args, int slot, int col_panel, GateBytes&
 }
 
 __aicore__ inline void finish_gate(Args args, int job, int used, YPipe& y, int active = 16) {
+    job = w13_panel_order(job, used);
     Vec<float, OUT_ROWS, 128> pair;
     Vec<float, OUT_ROWS, 64> scratch;
     Vec<float, 1, 32> max_values, inverse;
