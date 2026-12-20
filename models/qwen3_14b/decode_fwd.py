@@ -1913,6 +1913,7 @@ def _feedback_validation_host(
         embed_weight, sampled_ids_in,
         k_cache, v_cache,
         out, sampled_ids_out, next_hidden, host_ids,
+        worker=0,
     )
 
 
@@ -2795,6 +2796,7 @@ def qwen3_decode_host(  # noqa: PLR0913 — HOST entry over decode_fwd for servi
         out,
         sampled_ids,
         next_hidden,
+        worker=0,
     )
 
 
@@ -2838,4 +2840,5 @@ def qwen3_decode_feedback_host(
         embed_weight, sampled_ids_in,
         k_cache, v_cache,
         out, sampled_ids, next_hidden, host_ids,
+        worker=0,
     )
