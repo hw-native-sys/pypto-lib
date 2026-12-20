@@ -36,8 +36,9 @@ DOT_SCALE = D**-0.5
 # tiling
 T_TILE = 16
 K_TILE = 128
+MID_ENGRAM_K_TILE = 64
 N_TILE = 256
-DECODE_ENGRAM_K_TILE = 256
+DECODE_ENGRAM_K_TILE = 128
 DECODE_ENGRAM_N_TILE = 128
 PREFILL_M_TILE = 128
 PREFILL_MIN_ROWS = 1024
@@ -115,10 +116,11 @@ def engram_unrotate(
             valid_rows = pl.min(16, tokens - row)
             column = stream * D + block * 32
             value = pl.load(source_flat, [row, column], [16, 32], valid_shape=[valid_rows, 32])
+            rot_block = pl.load(rotation_flat, [block * 32, 0], [32, 32])
             result = pl.tile.full([32, 16], dtype=pl.FP32, value=0.0)
             temporary = pl.create_tile([16, 32], dtype=pl.FP32)
             for component in pl.unroll(32):
-                coefficients = pl.load(rotation_flat, [block * 32 + component, 0], [1, 32])
+                coefficients = pl.tile.slice(rot_block, [1, 32], [component, 0])
                 product = pl.col_expand_mul(value, coefficients)
                 summed = pl.reshape(pl.row_sum(product, tmp_tile=temporary), [1, 16])
                 result = pl.tile.assemble(result, summed, [component, 0])
@@ -289,7 +291,7 @@ def make_engram_from_rows(*, prefill):
         elif not prefill and tokens == 1:
             engram_project_nz(lookup, wkv_weight, kv, tokens, T_TILE, DECODE_ENGRAM_N_TILE, DECODE_ENGRAM_K_TILE, False, 0)
         else:
-            engram_project_nz(lookup, wkv_weight, kv, tokens, 64, N_TILE, K_TILE, False, 0)
+            engram_project_nz(lookup, wkv_weight, kv, tokens, 64, N_TILE, MID_ENGRAM_K_TILE, False, 0)
         pl.dump_tag(kv)
         if prefill:
             original_query = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
@@ -306,11 +308,9 @@ def make_engram_from_rows(*, prefill):
                 pl.dump_tag(original_query)
                 engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True)
             else:
-                kv_fp32 = pl.create_tensor([tokens, KV_OUT], dtype=pl.FP32)
-                engram_cast_to_fp32(kv, kv_fp32)
                 engram_unrotate(x, rotation, original_query)
                 pl.dump_tag(original_query)
-                engram_gate(kv_fp32, weight, original_query, x, out, output_fp32=True, kv_bf16=False)
+                engram_gate(kv, weight, original_query, x, out, output_fp32=True, kv_bf16=True)
         return out
 
     return engram_from_rows
