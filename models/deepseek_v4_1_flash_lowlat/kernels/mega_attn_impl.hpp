@@ -126,6 +126,17 @@ constexpr int FINISH_READY = 14;
 constexpr int FINISH_ACK = 15;
 constexpr int PV_CHANNEL_BYTES = 65536;
 constexpr int SCORE_UB = 131072;
+// With K=7 reuse, the first pass stages KV before the mixed barrier.
+// A paired window can use the retired second PV channel for its scores
+// and a separate 8 KiB block of L1 for its softmax probabilities.
+constexpr int WINDOW_SCORE_UB = PV_CHANNEL_BYTES;
+constexpr int WINDOW_P_L1 = WINDOW_KV_HI + HALF_BYTES;
+// The window only runs with both KV tiles already in L1. Its two
+// producers can reuse the notification IDs for those transfers.
+constexpr int WINDOW_SCORE_READY = FLAG_KV_READY;
+constexpr int WINDOW_P_READY = FLAG_KV_READY + 1;
+static_assert(WINDOW_P_L1 + CUBE_HEADS * TILE_KEYS * sizeof(bfloat16_t) <= 512 * 1024);
+static_assert(WINDOW_SCORE_UB + VEC_HEADS * TILE_KEYS * sizeof(float) <= SCORE_UB);
 static_assert(2 * PV_CHANNEL_BYTES == SCORE_UB);
 
 template <int R, int C>
@@ -225,7 +236,7 @@ __tf__ __aicore__ inline void store_qk_final(
         QuantMode_t::NoQuant, 0, false, true, 0, 0, false, false, 0, false, false, false, false, false, false);
 }
 
-template <bool Second = false>
+template <bool Staged, bool Second = false>
 __aicore__ inline void compute_qk() {
     set_ctrl(sbitset0(get_ctrl(), 51));
     // The inactive upper half of the Cube tile reads the same padded query.
@@ -246,7 +257,10 @@ __aicore__ inline void compute_qk() {
     TASSIGN(acc, QK_ACC_BASE);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(EV_Q_TAIL));
-    wait_both<PIPE_MTE1>(FLAG_KV_READY + Second);
+    // The first K=7 reuse wave stages its K/V tiles before sync_mix.
+    // A partial second wave still needs the producer/consumer handshake.
+    if constexpr (!Staged)
+        wait_both<PIPE_MTE1>(FLAG_KV_READY + Second);
     wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EV_FIX_QK));
     for (int chunk = 0; chunk < QK_CHUNKS; ++chunk) {
         const int stage = chunk & 3;
@@ -277,20 +291,21 @@ __aicore__ inline void compute_qk() {
     }
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(EV_Q_TAIL));
-    wait_both<PIPE_FIX>(FLAG_SCORE_FREE);
+    if constexpr (!Staged)
+        wait_both<PIPE_FIX>(FLAG_SCORE_FREE);
     Score score;
-    TASSIGN(score, SCORE_UB);
+    TASSIGN(score, Second ? WINDOW_SCORE_UB : SCORE_UB);
     store_qk_final(score.data(), acc.data());
-    signal_both<PIPE_FIX>(FLAG_SCORE_READY);
+    signal_both<PIPE_FIX>(Second ? WINDOW_SCORE_READY : FLAG_SCORE_READY);
     set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EV_FIX_QK));
 }
 
-template <bool Second = false, bool Direct = false>
-__aicore__ inline void compute_pv(bool release = true, __gm__ float* target = nullptr) {
+template <bool Staged, bool Direct = false, bool Second = false>
+__aicore__ inline void compute_pv(__gm__ float* target = nullptr) {
     set_ctrl(sbitset1(get_ctrl(), 51));
     PTile p_l1;
     KVTile kv_lo, kv_hi;
-    TASSIGN(p_l1, GATHER_P_L1);
+    TASSIGN(p_l1, Second ? WINDOW_P_L1 : GATHER_P_L1);
     TASSIGN(kv_lo, Second ? WINDOW_KV_LO : GATHER_KV_LO);
     TASSIGN(kv_hi, Second ? WINDOW_KV_HI : GATHER_KV_HI);
     PVLeft p;
@@ -306,11 +321,12 @@ __aicore__ inline void compute_pv(bool release = true, __gm__ float* target = nu
     static_assert(2 * PV_CHUNKS * compact_stride <= QK_ACC_BASE);
     for (int i = 0; i < PV_CHUNKS; ++i)
         TASSIGN(acc[i], base + i * (Direct ? compact_stride : PV_ACC_STRIDE));
-    wait_both<PIPE_MTE1>(FLAG_P_READY);
+    wait_both<PIPE_MTE1>(Second ? WINDOW_P_READY : FLAG_P_READY);
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     TEXTRACT(p, p_l1, 0, 0);
     set_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
-    signal_both<PIPE_MTE1>(FLAG_P_FREE);
+    if constexpr (!Staged)
+        signal_both<PIPE_MTE1>(FLAG_P_FREE);
     wait_flag(PIPE_MTE1, PIPE_M, EVENT_ID0);
     for (int group = 0; group < 2; ++group) {
         Channel channel;
@@ -322,7 +338,8 @@ __aicore__ inline void compute_pv(bool release = true, __gm__ float* target = nu
             TEXTRACT(v_lo[stage], kv_lo, 0, chunk * KEY_CHUNK);
             TEXTRACT(v_hi[stage], kv_hi, 0, chunk * KEY_CHUNK);
             set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
-            if (release && chunk == PV_CHUNKS - 1) signal_both<PIPE_MTE1>(FLAG_KV_FREE);
+            if (!Staged && chunk == PV_CHUNKS - 1)
+                signal_both<PIPE_MTE1>(FLAG_KV_FREE);
             wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
             PVRight v;
             TASSIGN(v, stage * L0_STAGE_BYTES);
@@ -362,6 +379,7 @@ __aicore__ inline void compute_pv(bool release = true, __gm__ float* target = nu
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
 }
 
+template <bool Staged = false>
 __aicore__ inline void start(Args args, int token) {
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(EV_Q_TAIL));
@@ -370,29 +388,32 @@ __aicore__ inline void start(Args args, int token) {
         set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
     }
     set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EV_FIX_QK));
-    signal_both<PIPE_MTE1>(FLAG_KV_FREE);
-    signal_both<PIPE_MTE1>(FLAG_P_FREE);
+    if constexpr (!Staged) {
+        signal_both<PIPE_MTE1>(FLAG_KV_FREE);
+        signal_both<PIPE_MTE1>(FLAG_P_FREE);
+    }
     load_q_component<384>(args, token, 0, GATHER_Q_WIDE, EVENT_ID0);
     load_q_component<128>(args, token, 384, GATHER_Q_TAIL, static_cast<event_t>(EV_Q_TAIL));
 }
 
+template <bool Staged = false>
 __aicore__ inline void finish(bool dual = false, __gm__ float* target = nullptr, int part = 0) {
-    compute_qk();
+    compute_qk<Staged>();
     if (dual) {
-        // Reuse Q in place. The score credit protects the first softmax
-        // while the second QK multiply runs ahead of both PV products.
+        // Both QK products read the same Q. Separate score tiles let
+        // the second product run while the first softmax consumes its tile.
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(EV_Q_TAIL));
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
         set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(EV_Q_TAIL));
-        compute_qk<true>();
+        compute_qk<Staged, true>();
     }
     if (target) {
-        compute_pv<false, true>(!dual, target + part * PART_STRIDE);
+        compute_pv<Staged, true>(target + part * PART_STRIDE);
         if (dual)
-            compute_pv<true, true>(true, target + part / PART_COUNT * PART_COUNT * PART_STRIDE);
+            compute_pv<Staged, true, true>(target + part / PART_COUNT * PART_COUNT * PART_STRIDE);
     } else {
-        compute_pv();
+        compute_pv<Staged>();
     }
     for (int stage = 0; stage < 4; ++stage) {
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(stage));
@@ -401,7 +422,8 @@ __aicore__ inline void finish(bool dual = false, __gm__ float* target = nullptr,
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(EV_Q_TAIL));
     wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EV_FIX_QK));
-    wait_both<PIPE_FIX>(FLAG_SCORE_FREE);
+    if constexpr (!Staged)
+        wait_both<PIPE_FIX>(FLAG_SCORE_FREE);
     if (!target) {
         wait_both<PIPE_FIX>(FLAG_PV_FREE);
         wait_both<PIPE_FIX>(FLAG_PV_FREE + 1);
@@ -576,6 +598,7 @@ __aicore__ inline void dequant_half(bool compressed, int lane, int half) {
     }
 }
 
+template <bool Staged, bool Second = false>
 __aicore__ inline void softmax_publish(__gm__ int32_t* indices, int lane) {
     SoftmaxIds ids;
     TASSIGN(ids, SOFTMAX_ID_UB);
@@ -584,9 +607,9 @@ __aicore__ inline void softmax_publish(__gm__ int32_t* indices, int lane) {
     TLOAD(ids, ids_gm);
     set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_SOFTMAX_ID));
     wait_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_SOFTMAX_ID));
-    wait_intra_block(PIPE_V, FLAG_SCORE_READY);
+    wait_intra_block(PIPE_V, Second ? WINDOW_SCORE_READY : FLAG_SCORE_READY);
     Score score;
-    TASSIGN(score, SCORE_UB);
+    TASSIGN(score, Second ? WINDOW_SCORE_UB : SCORE_UB);
     State maximum, denominator, next_max, correction;
     TASSIGN(maximum, MAX_STATE_UB);
     TASSIGN(next_max, MAX_STATE_UB + VEC_HEADS * (int)sizeof(float));
@@ -601,15 +624,17 @@ __aicore__ inline void softmax_publish(__gm__ int32_t* indices, int lane) {
         weights.data(), next_max.data(), denominator.data(), correction.data(), score.data(), ids.data(),
         maximum.data(), denominator.data(), lane == 0 ? LOCAL_H : 0);
     TMOV(maximum, next_max);
-    set_intra_block(PIPE_V, FLAG_SCORE_FREE);
+    if constexpr (!Staged)
+        set_intra_block(PIPE_V, FLAG_SCORE_FREE);
     set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_SOFTMAX_ID));
     set_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(EV_P_STAGE));
     PTile p_l1;
-    TASSIGN(p_l1, GATHER_P_L1);
+    TASSIGN(p_l1, Second ? WINDOW_P_L1 : GATHER_P_L1);
     wait_flag(PIPE_V, PIPE_MTE3, static_cast<event_t>(EV_P_STAGE));
-    wait_intra_block(PIPE_MTE3, FLAG_P_FREE);
+    if constexpr (!Staged)
+        wait_intra_block(PIPE_MTE3, FLAG_P_FREE);
     TINSERT(p_l1, weights, lane * VEC_HEADS, 0);
-    set_intra_block(PIPE_MTE3, FLAG_P_READY);
+    set_intra_block(PIPE_MTE3, Second ? WINDOW_P_READY : FLAG_P_READY);
     set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_P_STAGE));
 }
 
@@ -720,6 +745,7 @@ __aicore__ inline void prepare_kv(Args args, int worker, int lane) {
 
 template <bool KvReady>
 __aicore__ inline void attend_vector(Args args, int worker, int lane, bool dual = false) {
+    constexpr bool staged = KvReady && dspark::WIDTH == 7;
     const int token = worker / PART_COUNT;
     const int part = worker % PART_COUNT;
     const bool compressed = part != 0;
@@ -733,7 +759,8 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane, bool dual 
     set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ0));
     set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ1));
     set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_P_STAGE));
-    set_intra_block(PIPE_V, FLAG_SCORE_FREE);
+    if constexpr (!staged)
+        set_intra_block(PIPE_V, FLAG_SCORE_FREE);
     // Paired reuse has no second wave. The mixed barrier publishes both
     // the Cube numerators and the vector statistics before merge.
     const bool direct = KvReady && pair_windows(args[TOKENS], 32);
@@ -743,7 +770,8 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane, bool dual 
     }
 
     if constexpr (KvReady) {
-        wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
+        if constexpr (!staged)
+            wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
         set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW0));
         set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW1));
     } else {
@@ -755,15 +783,13 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane, bool dual 
         dequant_half(compressed, lane, 0);
         dequant_half(compressed, lane, 1);
     }
-    set_intra_block(PIPE_MTE3, FLAG_KV_READY);
-    if (dspark::WIDTH == 7 && dual) {
-        set_intra_block(PIPE_MTE3, FLAG_KV_READY + 1);
-    }
-    softmax_publish(indices, lane);
+    if constexpr (!staged)
+        set_intra_block(PIPE_MTE3, FLAG_KV_READY);
+    softmax_publish<staged>(indices, lane);
     update_pv(data<float>(args, PARTS) + worker * PART_STRIDE, lane, direct);
     if (dspark::WIDTH == 7 && dual) {
         auto win = data<int32_t>(args, WINDOW_INDICES) + token * row_stride(args, WINDOW_INDICES);
-        softmax_publish(win, lane);
+        softmax_publish<true, true>(win, lane);
         update_pv(data<float>(args, PARTS) + token * PART_COUNT * PART_STRIDE, lane, direct);
     }
 
@@ -774,8 +800,10 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane, bool dual 
     wait_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW0));
     wait_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW1));
     wait_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW2));
-    wait_intra_block(PIPE_MTE3, FLAG_P_FREE);
-    wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
+    if constexpr (!staged) {
+        wait_intra_block(PIPE_MTE3, FLAG_P_FREE);
+        wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
+    }
     if (!direct) {
         pipe_barrier(PIPE_ALL);
         set_intra_block(PIPE_MTE3, FINISH_ACK);
@@ -885,15 +913,17 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
     const bool active = worker < args[TOKENS] * PART_COUNT;
     const bool early_b = preload_mode == 1 && worker >= 16 && worker < 32;
     const uint64_t saved_ctrl = get_ctrl();
+    constexpr bool staged = dspark::WIDTH == 7 && LiveRows == 8;
     const bool paired = LiveRows == 8 && pair_windows(args[TOKENS], workers);
     if (active)
-        gather::start(args, first_partition(worker, paired) / PART_COUNT);
+        gather::start<staged>(args, first_partition(worker, paired) / PART_COUNT);
     if (worker < 16)
         load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
     else if (early_b)
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
     if (active)
-        gather::finish(has_window(worker, paired), paired ? parts : nullptr, first_partition(worker, paired));
+        gather::finish<staged>(has_window(worker, paired), paired ? parts : nullptr,
+                               first_partition(worker, paired));
     if constexpr (dspark::WIDTH == 7) {
         if (!paired && worker + workers < args[TOKENS] * PART_COUNT) {
             gather::start(args, (worker + workers) / PART_COUNT);
