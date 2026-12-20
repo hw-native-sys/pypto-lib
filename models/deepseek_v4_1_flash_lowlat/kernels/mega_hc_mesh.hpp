@@ -28,7 +28,7 @@ void meshHcPairVF(typename Streams::TileDType __out__ hidden, typename Pair::Til
     __VEC_SCOPE__ {
         MaskReg all = pset_b32(PAT_ALL);
 #pragma unroll
-        for (uint16_t row = 0; row < 2; ++row) {
+        for (uint16_t row = 0; row < Pair::Rows; ++row) {
             vector_f32 colSq, hcSq;
             vbr(colSq, 0.0f);
             vbr(hcSq, 0.0f);
@@ -40,7 +40,7 @@ void meshHcPairVF(typename Streams::TileDType __out__ hidden, typename Pair::Til
                 for (uint16_t rank = 0; rank < 8; ++rank) {
                     vector_bf16 part;
                     vector_f32 wide;
-                    vlds(part, src, rank * 512 + off, UNPK_B16);
+                    vlds(part, src, rank * (Pair::Rows * 256) + off, UNPK_B16);
                     vcvt(wide, part, all, PART_EVEN);
                     vadd(total, total, wide, all, MODE_ZEROING);
                 }
@@ -494,7 +494,7 @@ using Signal = ND<int32_t, 1, 1, 32>;
 
 constexpr int MESH_GROUPS = (dspark::WIDTH + 1) / 2;
 
-template <bool Publish>
+template <int Rows>
 __aicore__ inline void mesh_pair(Args args, int group, int strip,
                                  __gm__ float* pre_mix, __gm__ float* post_mix, __gm__ float* residual_mix) {
     int rank = static_cast<int>(args[RANK]);
@@ -507,7 +507,7 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     auto window = data<BF>(args, MESH_WINDOW);
     auto signals = data<int32_t>(args, MESH_SIGNAL);
     auto partial = data<BF>(args, OUT) + start * 5120;
-    if (Publish && strip < 7) {
+    if (strip < 7) {
         int peer = strip >= rank ? strip + 1 : strip;
         refresh_peers(args[WIN_CTX], rank, peer);
         refresh_peers(args[SIG_CTX], rank, peer);
@@ -525,43 +525,53 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
         pto::comm::TNOTIFY(remote, 1, pto::comm::NotifyOp::AtomicAdd);
     }
 
-    // Stage local inputs before waiting for the other seven ranks.
-    Vec<float, 8, 256> residual, hidden;
-    Tile<TileType::Vec, float, 2, 8, BLayout::RowMajor, 2, 4> post, pre;
-    Vec<float, 2, 16> comb, sums;
-    Vec<BF, 2, 256> local, collapsed;
-    Vec<BF, 16, 256> strips;
-    load_vec<float, 8, 256, 5120>(residual, 20480, data<float>(args, X_HC_IN) + start * 20480 + col);
-    load_vec<float, 2, 4>(post, 28672, post_mix + start * 4);
-    load_vec<float, 2, 16>(comb, 28800, residual_mix + start * 16);
-    load_vec<float, 2, 4>(pre, 28928, pre_mix + start * 4);
-    load_vec<BF, 2, 256, 5120>(local, 29184, partial + col);
-    TASSIGN(sums, 30208);
+    if constexpr (MESH_GROUPS == 4) {
+        // Each sender publishes two rows. The AIV barrier makes all four
+        // pairs visible, so reduce the eight rows as groups of 3, 3 and 2.
+        int v = group * 15 + strip;
+        start = v / 20 * 3;
+        col = v % 20 * 256;
+        partial = data<BF>(args, OUT) + start * 5120;
+    }
+
+    // The first 20 KiB stage the outgoing pair. Double the remaining
+    // scratch strides for three rows and preserve the two-row UB layout.
+    constexpr int stride = Rows == 3 ? 2 : 1;
+    Vec<float, Rows * 4, 256> residual, hidden;
+    Tile<TileType::Vec, float, Rows, 8, BLayout::RowMajor, Rows, 4> post, pre;
+    Vec<float, Rows, 16> comb, sums;
+    Vec<BF, Rows, 256> local, collapsed;
+    Vec<BF, 8 * Rows, 256> strips;
+    load_vec<float, Rows * 4, 256, 5120>(residual, 20480, data<float>(args, X_HC_IN) + start * 20480 + col);
+    load_vec<float, Rows, 4>(post, 20480 + 8192 * stride, post_mix + start * 4);
+    load_vec<float, Rows, 16>(comb, 20480 + 8320 * stride, residual_mix + start * 16);
+    load_vec<float, Rows, 4>(pre, 20480 + 8448 * stride, pre_mix + start * 4);
+    load_vec<BF, Rows, 256, 5120>(local, 20480 + 8704 * stride, partial + col);
+    TASSIGN(sums, 20480 + 9728 * stride);
     TEXPANDS(sums, 0.0f);
     Signal ready(signals + signalOffset);
     // Limit polling traffic to one idle receiver per row pair. TWAIT
     // refreshes its scalar line and MTE2 consumes the incoming payload.
-    if constexpr (Publish) {
-        if (strip == 7)
-            pto::comm::TWAIT(ready, ((epoch + 1) / 2) * 7, pto::comm::WaitCmp::GE);
-        SYNCALL<SyncCoreType::AIVOnly>();
-    }
+    if (strip == 7)
+        pto::comm::TWAIT(ready, ((epoch + 1) / 2) * 7, pto::comm::WaitCmp::GE);
+    SYNCALL<SyncCoreType::AIVOnly>();
 
-    GlobalTensor<BF, Shape<1, 1, 8, 2, 256>, pto::Stride<655360, 655360, 81920, 5120, 1>> ranks(
+    GlobalTensor<BF, Shape<1, 1, 8, Rows, 256>, pto::Stride<655360, 655360, 81920, 5120, 1>> ranks(
         window + laneRow * 5120 + start * 5120 + col);
-    TASSIGN(strips, 30720);
+    TASSIGN(strips, 20480 + 10240 * stride);
     TLOAD(strips, ranks);
-    TASSIGN(hidden, 38912);
-    TASSIGN(collapsed, 47104);
+    TASSIGN(hidden, 20480 + 18432 * stride);
+    TASSIGN(collapsed, 20480 + 26624 * stride);
     loaded();
-    TINSERT(strips, local, rank * 2, 0);
+    TINSERT(strips, local, rank * Rows, 0);
     meshHcPairVF<decltype(strips), decltype(hidden), decltype(post), decltype(comb), decltype(local)>(
         hidden.data(), collapsed.data(), sums.data(), strips.data(), residual.data(), post.data(),
         comb.data(), pre.data());
     computed();
-    store_vec<BF, 2, 256, 5120>(data<BF>(args, COLLAPSED) + start * 5120 + col, collapsed);
-    store_vec<float, 2, 16, 320>(data<float>(args, SQ) + start * 320 + strip * 16, sums);
-    store_vec<float, 8, 256, 5120>(data<float>(args, RESIDUAL) + start * 20480 + col, hidden);
+    store_vec<BF, Rows, 256, 5120>(data<BF>(args, COLLAPSED) + start * 5120 + col, collapsed);
+    store_vec<float, Rows, 16, 320>(
+        data<float>(args, SQ) + start * 320 + (MESH_GROUPS == 4 ? col / 16 : strip * 16), sums);
+    store_vec<float, Rows * 4, 256, 5120>(data<float>(args, RESIDUAL) + start * 20480 + col, hidden);
 }
 
 template <int Pitch, int Address>
@@ -664,16 +674,16 @@ __aicore__ inline void packed_sinkhorn(Args args, int start, __gm__ float* next_
 __aicore__ inline void mesh_normalize(Args args, int v, int active, __gm__ float* pre, __gm__ float* post,
                                       __gm__ float* comb, __gm__ BF* bf16 = nullptr) {
     if (v < 60) {
-        // Keep four AIVs for clearing MIXES. At K=7 each row pair has 15 AIVs
-        // for 20 strips. Five non-senders reduce a second strip after the wait.
+        // Each AIV handles one 256-column strip. Reserve four for MIXES.
         constexpr int workers = 60 / MESH_GROUPS;
         const int group = v / workers, strip = v % workers;
-        mesh_pair<true>(args, group, strip, pre, post, comb);
         if constexpr (MESH_GROUPS == 4) {
-            if (strip >= 8 && strip < 13) {
-                pipe_barrier(PIPE_ALL);
-                mesh_pair<false>(args, group, strip + 7, pre, post, comb);
-            }
+            if (v < 40)
+                mesh_pair<3>(args, group, strip, pre, post, comb);
+            else
+                mesh_pair<2>(args, group, strip, pre, post, comb);
+        } else {
+            mesh_pair<2>(args, group, strip, pre, post, comb);
         }
     } else {
         Vec<float, 16, 32> zero;
