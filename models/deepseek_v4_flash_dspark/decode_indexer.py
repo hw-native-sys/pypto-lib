@@ -20,6 +20,7 @@ from config import (
     DECODE_SEQ,
     BLOCK_SIZE,
     C4A_COMPRESSOR_BLOCK_SIZE,
+    HBG_PROGRAM_CONTEXT_LIMIT,
     FP32_NEG_INF,
     INT8_SCALE_MAX,
     INT8_AMAX_EPS,
@@ -710,15 +711,19 @@ def indexer_score_topk_forest(
     score_arena = pl.create_tensor(
         [SCORE_ARENA_ROWS, TOPK_CANDIDATES_PER_LEAF], dtype=pl.FP32
     )
+    # The score writers and the publish/merge stage must agree on the arena
+    # layout even for a short request in a graph built for multiple leaves.
+    single_leaf = pl.cast(max_topk_cache_len <= TOPK_CANDIDATES_PER_LEAF, pl.INDEX)
     large_batch = pl.cast(b_dim >= 64, pl.INDEX)
     long_history = pl.cast(max_topk_cache_len >= 32768, pl.INDEX)
     buffered_score = large_batch * long_history
     if buffered_score > 0:
+        buf_workers = pl.min(TOPK_SCORE_WORKERS, pl.system.available_cluster_count())
         buf_score_transfer = pl.create_tensor([TOPK_SCORE_WORKERS * 2 * BUFFERED_HEAD_TILE, BUFFERED_SCORE_TILE], dtype=pl.FP16)
         buf_score_ffts = pl.create_tensor([256], dtype=pl.INT64)
         buf_query_scale_rows = pl.reshape(qr_hadamard_scale_dq, [T_PAD, IDX_N_HEADS])
         with pl.spmd(
-            TOPK_SCORE_WORKERS,
+            buf_workers,
             name_hint="indexer_score_topk_buffered",
             sync_start=True,
             deps=[qh_quant_tid, weights_tid, cache_write_tid],
@@ -736,9 +741,8 @@ def indexer_score_topk_forest(
             # Query groups stay within a request, including an odd-S tail.
             buf_groups_per_request = (S + BUFFERED_QUERY_TILE - 1) // BUFFERED_QUERY_TILE
             buf_query_groups = buf_query_count // S * buf_groups_per_request
-            buf_single_leaf = pl.cast(buf_max_leaves == 1, pl.INDEX)
             pl.system.set_ffts(buf_score_ffts)
-            for buf_item in pl.range(buf_worker, buf_query_groups * buf_max_leaves, TOPK_SCORE_WORKERS):
+            for buf_item in pl.range(buf_worker, buf_query_groups * buf_max_leaves, buf_workers):
                 buf_group = buf_item // buf_max_leaves
                 buf_leaf = buf_item % buf_max_leaves
                 buf_batch_idx = buf_group // buf_groups_per_request
@@ -754,7 +758,7 @@ def indexer_score_topk_forest(
                     buf_valid_count = pl.min(TOPK_CANDIDATES_PER_LEAF, buf_visible_count - buf_logical_begin)
                     buf_tile_count = (buf_valid_count + BUFFERED_SCORE_TILE - 1) // BUFFERED_SCORE_TILE
                     buf_lane_span = pl.min(buf_tile_count * BUFFERED_SCORE_LANE_TILE, TOPK_CANDIDATES_PER_LEAF // 2)
-                    buf_lane_stride = buf_single_leaf * BUFFERED_SCORE_LANE_TILE + (1 - buf_single_leaf) * buf_lane_span
+                    buf_lane_stride = single_leaf * BUFFERED_SCORE_LANE_TILE + (1 - single_leaf) * buf_lane_span
                     buf_score_iters = (buf_lane_span + BUFFERED_SCORE_LANE_TILE - 1) // BUFFERED_SCORE_LANE_TILE
                     buf_query_begin = buf_query * IDX_N_HEADS
                     buf_query_vector = pl.load(qr_hadamard_i8, [buf_query_begin, 0], [BUFFERED_HEAD_TILE, IDX_HEAD_DIM], valid_shape=[buf_query_rows * IDX_N_HEADS, IDX_HEAD_DIM], target_memory=pl.MemorySpace.Mat)
@@ -764,7 +768,7 @@ def indexer_score_topk_forest(
                         if buf_score_step >= 2:
                             pl.system.sync_wait(SCORE_CONSUMED_EVENT, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIC)
                         buf_score_begin = buf_score_step * BUFFERED_SCORE_LANE_TILE
-                        buf_read_begin = buf_score_begin * (1 + buf_single_leaf)
+                        buf_read_begin = buf_score_begin * (1 + single_leaf)
                         buf_kv_i8 = pl.tile.create([BUFFERED_SCORE_TILE, IDX_HEAD_DIM], dtype=pl.INT8, target_memory=pl.MemorySpace.Mat)
                         for buf_page in pl.unroll(BUFFERED_SCORE_TILE // BLOCK_SIZE):
                             buf_page_begin = buf_page * BLOCK_SIZE
@@ -784,7 +788,7 @@ def indexer_score_topk_forest(
 
             for buf_score_lane in pl.split_aiv(2, mode=pl.SplitMode.NONE):
                 pl.system.set_ffts(buf_score_ffts)
-                for buf_item in pl.range(buf_worker, buf_query_groups * buf_max_leaves, TOPK_SCORE_WORKERS):
+                for buf_item in pl.range(buf_worker, buf_query_groups * buf_max_leaves, buf_workers):
                     buf_group = buf_item // buf_max_leaves
                     buf_leaf = buf_item % buf_max_leaves
                     buf_batch_idx = buf_group // buf_groups_per_request
@@ -800,7 +804,7 @@ def indexer_score_topk_forest(
                         buf_valid_count = pl.min(TOPK_CANDIDATES_PER_LEAF, buf_visible_count - buf_logical_begin)
                         buf_tile_count = (buf_valid_count + BUFFERED_SCORE_TILE - 1) // BUFFERED_SCORE_TILE
                         buf_lane_span = pl.min(buf_tile_count * BUFFERED_SCORE_LANE_TILE, TOPK_CANDIDATES_PER_LEAF // 2)
-                        buf_lane_stride = buf_single_leaf * BUFFERED_SCORE_LANE_TILE + (1 - buf_single_leaf) * buf_lane_span
+                        buf_lane_stride = single_leaf * BUFFERED_SCORE_LANE_TILE + (1 - single_leaf) * buf_lane_span
                         buf_score_iters = (buf_lane_span + BUFFERED_SCORE_LANE_TILE - 1) // BUFFERED_SCORE_LANE_TILE
                         buf_query_scale = pl.load(buf_query_scale_rows, [buf_query, 0], [BUFFERED_QUERY_TILE, IDX_N_HEADS], valid_shape=[buf_query_rows, IDX_N_HEADS])
                         buf_query_weight = pl.load(weights, [buf_query, 0], [BUFFERED_QUERY_TILE, IDX_N_HEADS], valid_shape=[buf_query_rows, IDX_N_HEADS])
@@ -809,7 +813,7 @@ def indexer_score_topk_forest(
                         buf_output_stage = pl.tile.create([BUFFERED_QUERY_TILE, BUFFERED_SCORE_LANE_TILE], dtype=pl.FP32)
                         for buf_score_step in pl.range(buf_score_iters):
                             buf_score_begin = buf_score_step * BUFFERED_SCORE_LANE_TILE
-                            buf_read_begin = buf_score_begin * (1 + buf_single_leaf)
+                            buf_read_begin = buf_score_begin * (1 + single_leaf)
                             buf_lane_begin = buf_score_lane * buf_lane_stride
                             buf_transfer_row = (buf_worker * 2 + buf_score_step % 2) * BUFFERED_HEAD_TILE
                             pl.system.sync_wait(SCORE_READY_EVENT, pipe=pl.PipeType.MTE2, core_type=pl.KernelType.AIV)
@@ -861,12 +865,12 @@ def indexer_score_topk_forest(
                                 buf_score_row = pl.mul(pl.reshape(buf_score_sum, [1, BUFFERED_SCORE_LANE_TILE]), buf_kv_scale)
                                 buf_output_stage = pl.tile.assemble(buf_output_stage, buf_score_row, [buf_member, 0])
                                 buf_private_row = (buf_worker * BUFFERED_QUERY_TILE + buf_member) * 2 + buf_score_lane
-                                buf_score_row_id = buf_single_leaf * buf_member_query + (1 - buf_single_leaf) * buf_private_row
-                                buf_score_col = buf_single_leaf * (buf_read_begin + buf_lane_begin) + (1 - buf_single_leaf) * buf_score_begin
+                                buf_score_row_id = single_leaf * buf_member_query + (1 - single_leaf) * buf_private_row
+                                buf_score_col = single_leaf * (buf_read_begin + buf_lane_begin) + (1 - single_leaf) * buf_score_begin
                                 if buf_member_valid > 0:
                                     buf_score_valid = pl.tile.slice(buf_output_stage, [1, BUFFERED_SCORE_LANE_TILE], [buf_member, 0], valid_shape=[1, buf_member_valid])
                                     pl.store(buf_score_valid, [buf_score_row_id, buf_score_col], score_arena)
-                        if buf_single_leaf == 0:
+                        if single_leaf == 0:
                             for buf_member in pl.range(buf_query_rows):
                                 buf_member_query = buf_query + buf_member
                                 buf_member_position = pl.read(position_ids, [buf_member_query])
@@ -909,7 +913,6 @@ def indexer_score_topk_forest(
                 batch_cache_len = pl.read(kv_seq_lens, [batch]) // COMPRESS_RATIO
                 max_cache_len = pl.max(max_cache_len, batch_cache_len)
             max_leaves = pl.max((pl.min(max_cache_len, TOPK_MAX_CANDIDATES) + TOPK_CANDIDATES_PER_LEAF - 1) // TOPK_CANDIDATES_PER_LEAF, 1)
-            single_leaf = pl.cast(max_leaves == 1, pl.INDEX)
             for item in pl.range(worker, query_count // SCORE_QUERY_TILE * max_leaves, score_workers):
                 query = (item // max_leaves) * SCORE_QUERY_TILE
                 leaf = item % max_leaves
@@ -1272,6 +1275,7 @@ def indexer_weights_score(
     topk_idxs: pl.Out[pl.Tensor[[T_DYN, IDX_TOPK], pl.INT32]],
     position_ids: pl.Tensor[[T_DYN], pl.INT32],
     kv_seq_lens: pl.Tensor[[B_DYN], pl.INT32],
+    max_topk_cache_len: pl.Scalar[pl.INDEX],
     cache_write_dep: pl.Scalar[pl.TASK_ID],
     weights_gate_dep: pl.Scalar[pl.TASK_ID],
     qh_quant_tid: pl.Scalar[pl.TASK_ID],
@@ -1295,10 +1299,6 @@ def indexer_weights_score(
     )
     stream_coefficient = pl.create_tensor([STREAM_COEF_ROWS, IDX_N_HEADS * STREAM_QUERY_TILE], dtype=pl.FP16)
     topk_batch_count = pl.tensor.dim(idx_block_table, 0)
-    max_topk_cache_len = 0
-    for topk_batch in pl.range(topk_batch_count):
-        topk_cache_len = pl.read(kv_seq_lens, [topk_batch]) // COMPRESS_RATIO
-        max_topk_cache_len = pl.max(max_topk_cache_len, topk_cache_len)
     stream_score = pl.cast(max_topk_cache_len >= 32768, pl.INDEX) * STREAM_ENABLED
     stream_score = stream_score * pl.cast(topk_batch_count < 64, pl.INDEX)
     with pl.spmd(
@@ -1474,13 +1474,18 @@ def indexer(
     DEFER_8K: pl.constexpr,
 ):
     topk_batch_count = pl.tensor.dim(idx_block_table, 0)
-    max_topk_cache_len = 0
-    query_requests = 1
-    for topk_batch in pl.range(topk_batch_count):
-        topk_cache_len = pl.read(kv_seq_lens, [topk_batch]) // COMPRESS_RATIO
-        max_topk_cache_len = pl.max(max_topk_cache_len, topk_cache_len)
-        if topk_cache_len > 0:
-            query_requests = topk_batch + 1
+    if HBG_PROGRAM_CONTEXT_LIMIT > 0:
+        # Device-side scores still use each query's actual causal length.
+        max_topk_cache_len = HBG_PROGRAM_CONTEXT_LIMIT // COMPRESS_RATIO
+        query_requests = topk_batch_count
+    else:
+        max_topk_cache_len = 0
+        query_requests = 1
+        for topk_batch in pl.range(topk_batch_count):
+            topk_cache_len = pl.read(kv_seq_lens, [topk_batch]) // COMPRESS_RATIO
+            max_topk_cache_len = pl.max(max_topk_cache_len, topk_cache_len)
+            if topk_cache_len > 0:
+                query_requests = topk_batch + 1
     # Score loads query panels only if the request has compressed history.
     # Keep complete requests and every preceding slot so cache/arena indexing
     # is unchanged even with holes. One request keeps empty-batch SPMDs valid.
@@ -1698,7 +1703,9 @@ def golden_indexer(tensors, inner_full=None):
     q_scale = q_scale.view(tokens, IDX_N_HEADS, 1)
     # Match the score dispatch: buffered large batches reduce in FP32; the
     # ordinary and streamed Cube paths also round the head coefficient to FP16.
-    buffered_score = bsz >= 64 and int(kv_seq_lens.max()) // ratio >= 32768
+    # HBG selects the reduction when building the graph, even for shorter requests.
+    score_context = HBG_PROGRAM_CONTEXT_LIMIT or int(kv_seq_lens.max())
+    buffered_score = bsz >= 64 and score_context // ratio >= 32768
     coefficient_scale = BUFFERED_SCORE_SCALE if buffered_score else SCORE_COEF_SCALE
     fixpipe_scale = 1.0 / BUFFERED_SCORE_SCALE if buffered_score else SCORE_FIXPIPE_SCALE
     coefficient = q_scale * weights.unsqueeze(-1) * coefficient_scale
