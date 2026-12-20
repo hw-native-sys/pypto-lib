@@ -49,6 +49,15 @@ constexpr int S13_BYTES = 160 * 128;
 constexpr int ACC_STRIDE = 16384;
 constexpr int W2_DEPTH = 6, W2_BANKS = 6;
 constexpr int W2_BYTES = 320 * 160, W2_X_BYTES = 16 * 320;
+// Each K=7 W13 job stores one 32-byte MX scale block in the spare
+// columns of a distinct row. The original 16 x 320 slot holds all eight
+// rows at a 384-byte pitch. A single ND-to-NZ load puts those five scale
+// blocks immediately after the ten activation blocks in L1.
+constexpr bool PACK_W2 = PRELOADED && dspark::WIDTH == 7;
+constexpr int PACKED_Y_PITCH = 384;
+constexpr int Y_PITCH = PACK_W2 ? PACKED_Y_PITCH : 320;
+constexpr int W2_INPUT_STRIDE = PACK_W2 ? W2_X_BYTES + 512 : W2_X_BYTES;
+static_assert(8 * PACKED_Y_PITCH <= W2_X_BYTES && PACKED_Y_PITCH >= 320 + 32);
 constexpr int W2_BASE = 0;
 constexpr int W2_X_BASE = W2_BASE + W2_DEPTH * W2_BYTES;
 constexpr int W2_SX_BASE = W2_X_BASE + W2_BANKS * W2_X_BYTES;
@@ -60,6 +69,7 @@ constexpr int W2_SHARED_SX = W2_SHARED_X + W2_X_BYTES;
 static_assert(W13_GROUPS == 5 && X_BASE == 393216 && SX_BASE == 475136 && SB_BASE == 477696);
 static_assert(SB_BASE + 2 * S13_BYTES == 518656 && SB_BASE + 2 * S13_BYTES <= 512 * 1024);
 static_assert(W2_SB_BASE + W2_BANKS * 2048 == 353280 && W2_SB_BASE + W2_BANKS * 2048 <= W2_SHARED_BASE);
+static_assert(!PACK_W2 || W2_X_BASE + W2_BANKS * W2_INPUT_STRIDE == W2_SB_BASE);
 static_assert(W2_SHARED_SX + 512 == 452096 && W2_SHARED_SX + 512 <= X_BASE + 16 * 4096);
 static_assert(16 * 160 * sizeof(float) <= ACC_STRIDE);
 
@@ -170,25 +180,35 @@ __aicore__ inline void load_shared_w2(Args args, int panel) {
 
 template <class Activation>
 __aicore__ inline void bind_w2_inputs(Activation& a, ScaleA<320>& sa, ScaleB<320, 160>& sb, int bank) {
-    TASSIGN(a, bank < 0 ? W2_SHARED_X : W2_X_BASE + bank * W2_X_BYTES);
-    TASSIGN(sa, bank < 0 ? W2_SHARED_SX : W2_SX_BASE + bank * 512);
+    TASSIGN(a, bank < 0 ? W2_SHARED_X : W2_X_BASE + bank * W2_INPUT_STRIDE);
+    constexpr int scale_base = PACK_W2 ? W2_X_BASE + W2_X_BYTES : W2_SX_BASE;
+    TASSIGN(sa, bank < 0 ? W2_SHARED_SX : scale_base + bank * (PACK_W2 ? W2_INPUT_STRIDE : 512));
     TASSIGN(sb, bank < 0 ? W2_SHARED_SB : W2_SB_BASE + bank * 2048);
 }
 
 __aicore__ inline void load_w2_inputs(Args args, int panel, int slot) {
     const bool shared = slot < 0;
     const int bank = slot % W2_BANKS;
-    // Preloaded kernels have at most six live rows. TLOAD uses valid rows for N
+    // Preloaded kernels have at most eight live rows. TLOAD uses valid rows for N
     // and physical rows for the NZ pitch between 32-column blocks.
     Tile<TileType::Mat, F8, 16, 320, BLayout::ColMajor, OUT_ROWS, 320, SLayout::RowMajor, 512> a;
     ScaleA<320> sa;
     ScaleB<320, 160> sb;
     bind_w2_inputs(a, sa, sb, bank);
     auto src = shared ? data<F8>(args, SHARED_X) + SHARED_X_OFFSET : data<F8>(args, Y) + Y_OFFSET + slot * W2_X_BYTES;
-    ND<F8, OUT_ROWS, 320> ga(src);
-    TLOAD(a, ga);
-    Scale<16, 10, Layout::MX_A_ZZ> gsa(shared ? data<E8>(args, SHARED_SX) : data<E8>(args, SY) + slot * 160);
-    TLOAD(sa, gsa);
+    if (PACK_W2 && !shared) {
+        // The last 32-column block supplies five rows of MX scales in L1.
+        using Combined = Tile<TileType::Mat, F8, 16, 352, BLayout::ColMajor, 8, 352, SLayout::RowMajor, 512>;
+        Combined packet;
+        TASSIGN(packet, W2_X_BASE + bank * W2_INPUT_STRIDE);
+        ND<F8, 8, 352, PACKED_Y_PITCH> gate(src);
+        TLOAD(packet, gate);
+    } else {
+        ND<F8, OUT_ROWS, 320> ga(src);
+        TLOAD(a, ga);
+        Scale<16, 10, Layout::MX_A_ZZ> gsa(shared ? data<E8>(args, SHARED_SX) : data<E8>(args, SY) + slot * 160);
+        TLOAD(sa, gsa);
+    }
     if (!shared) {
         int expert = data<int32_t>(args, IDS)[slot];
         Scale<10, 160, Layout::MX_B_NN> gsb(data<E8>(args, S2) + (expert * 32 + panel) * 1600);
@@ -648,8 +668,10 @@ using GateBytes = Vec<int8_t, OUT_ROWS, 64>;
 using GateExponents = Tile<TileType::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 32>;
 
 __aicore__ inline void store_gate(Args args, int slot, int col_panel, GateBytes& packed, GateExponents& exponents) {
-    ND<int8_t, OUT_ROWS, 64, 320> gy(data<int8_t>(args, Y) + Y_OFFSET + slot * 5120 + col_panel * 64);
-    ND<uint8_t, 1, 32> gsy(data<uint8_t>(args, SY) + (slot * 5 + col_panel) * 32);
+    ND<int8_t, OUT_ROWS, 64, Y_PITCH> gy(data<int8_t>(args, Y) + Y_OFFSET + slot * W2_X_BYTES + col_panel * 64);
+    auto sy = PACK_W2 ? data<uint8_t>(args, Y) + Y_OFFSET + slot * W2_X_BYTES + col_panel * Y_PITCH + 320
+                      : data<uint8_t>(args, SY) + (slot * 5 + col_panel) * 32;
+    ND<uint8_t, 1, 32> gsy(sy);
     TSTORE(gy, packed);
     TSTORE(gsy, exponents);
 }
