@@ -507,7 +507,28 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     auto window = data<BF>(args, MESH_WINDOW);
     auto signals = data<int32_t>(args, MESH_SIGNAL);
     auto partial = data<BF>(args, OUT) + start * 5120;
-    if (strip < 7) {
+    __gm__ int32_t* completion = nullptr;
+    if constexpr (MESH_GROUPS == 4) {
+        if (strip < 7) {
+            pipe_barrier(PIPE_ALL);
+            int peer = strip >= rank ? strip + 1 : strip;
+            refresh_peers(args[WIN_CTX], rank, peer);
+            refresh_peers(args[SIG_CTX], rank, peer);
+            dsb(DSB_DDR);
+            ND<BF, 2, 5120> src(partial);
+            Vec<BF, 2, 5120> stage;
+            TASSIGN(stage, 0);
+            // Resolve both peer addresses during the local read. The
+            // residual loads below overlap the remote write.
+            TLOAD(stage, src);
+            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            int myRow = laneRow + rank * 16 + start;
+            ND<BF, 2, 5120> dst(peer_address(window, args[WIN_CTX], peer) + myRow * 5120);
+            completion = peer_address(signals, args[SIG_CTX], peer) + signalOffset;
+            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            TSTORE(dst, stage);
+        }
+    } else if (strip < 7) {
         int peer = strip >= rank ? strip + 1 : strip;
         refresh_peers(args[WIN_CTX], rank, peer);
         refresh_peers(args[SIG_CTX], rank, peer);
@@ -564,6 +585,13 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
         load_vec<BF, Rows, 256, 5120>(local, 20480 + 8704 * stride, partial + col);
     TASSIGN(sums, 20480 + 9728 * stride);
     TEXPANDS(sums, 0.0f);
+    if (MESH_GROUPS == 4 && strip < 7) {
+        // All stores must complete before issuing the remote increment.
+        pipe_barrier(PIPE_ALL);
+        dsb(DSB_DDR);
+        Signal remote(completion);
+        pto::comm::TNOTIFY(remote, 1, pto::comm::NotifyOp::AtomicAdd);
+    }
     Signal ready(signals + signalOffset);
     // Limit polling traffic to one idle receiver per row pair. TWAIT
     // refreshes its scalar line and MTE2 consumes the incoming payload.
