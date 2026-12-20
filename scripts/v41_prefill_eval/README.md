@@ -1,0 +1,178 @@
+# DeepSeek V4.1 Flash whole-model prefill
+
+Compare PyPTO-Lib and DeepInfer on eight Ascend 950 devices. The driver owns
+its CLI, source cache, model overlays, checkpoint packing, task submissions,
+results and daily comment. It works with both decode suites absent. Run the
+commands below from this directory in a clean Git checkout.
+
+## Workload
+
+Each request ends at 131072 tokens. Requests on a rank share the prefix.
+Each has 140 YoCo replay tokens. The top six physical slots are balanced
+over 384 logical experts plus 32 redundant slots, with real gate weights.
+Both engines use EP8, DP8, CP1 and LM Head TP1.
+
+| New tokens/card | Requests/card × suffix | Prefix/request | DSpark/DFlash | DeepInfer nextn |
+|---:|---:|---:|:---:|---:|
+| 2048 | 1 × 2048 | 129024 | on | 5 |
+| 4096 | 1 × 4096 | 126976 | on | 5 |
+| 8192 | 2 × 4096 | 126976 | on | 5 |
+| 16384 | 4 × 4096 | 126976 | off | 0 |
+| 32768 | 8 × 4096 | 126976 | off | 0 |
+
+The 2K case measures the last 2048 tokens. The source copies enable full
+vocabulary embeddings and 52 physical slots per rank. The two largest copies
+raise prefill, MHC Replay and MegaMoE capacity and bound Indexer scratch
+by one request's 128K visible keys. The A5 graph heap is 16 GiB for 8K and
+16K and 18 GiB for 32K. The latter uses the linear host-built graph heap.
+
+## Prerequisites
+
+Use Linux, Python 3.11, Git, CMake, Ninja, CANN 9.3, the matching standalone
+PTOAS distribution, PyTorch with E8M0 support, and `task-submit`. Use
+absolute paths visible to local queue workers. Keep all run directories
+private. Provide the original DeepSeek-V4.1-Flash-1017 checkpoint in
+`PREFILL_CHECKPOINT`. Budget 325 GiB for the temporary dense, routed and
+shared banks under `PREFILL_STAGE_ROOT`, another 80 GiB of shared memory
+for one replay, and disk space for builds, input snapshots and raw traces.
+
+Set `PREFILL_DI_SOURCE` to a dedicated DeepInfer checkout at
+`68f0edbe7f273b2465303b014a5b763b0d3643df` with matching vendor gitlinks.
+Apply the reference patches once before building.
+
+```bash
+python3 eval.py patch-deepinfer
+```
+
+Build DeepInfer and its Ascend extensions in place using its Ascend
+installation procedure with `DEEPINFER_ACCELERATOR=ascend`. Set
+`PREFILL_DI_PYTHON` to that environment's Python. Set `PREFILL_DI_ENV` to
+a shell file that configures CANN, the local extensions and their library
+and JIT cache paths inside each capture allocation. Keep PyPTO out of that
+environment. Set `PREFILL_CANN_ENV` to the shell file that loads CANN and
+the checkpoint path for PyPTO workers. Source it in the launcher too.
+The replay wrapper then loads the run's own toolchain selection.
+`PREFILL_SOCKET_ROOT` can specify a short writable directory for IPC.
+
+## Independent run
+
+Set `CACHE` to a private source cache and `WORK` to a new work directory.
+Use a fresh staging directory per run and remove its banks after replay.
+The one-command sweep never writes to GitHub.
+
+```bash
+python3 eval.py run --workdir "$WORK" --sources "$CACHE"
+```
+
+The same run can be split into phases. Preparation synchronizes and builds
+on CPU. Only capture and replay request devices. To restrict compile,
+capture or replay, append e.g. `--tokens 4096 2048`. Capture 4K first to
+export the 40 layers and Engram projections used by all five cases.
+
+```bash
+python3 eval.py prepare --workdir "$WORK" --sources "$CACHE"
+python3 eval.py compile --workdir "$WORK"
+python3 eval.py stage --workdir "$WORK"
+python3 eval.py capture --workdir "$WORK"
+python3 eval.py replay --workdir "$WORK"
+python3 eval.py accuracy --workdir "$WORK"
+python3 eval.py report --workdir "$WORK"
+```
+
+[Source selection](sync.py) takes the independent main heads of
+PyPTO-Lib, PyPTO and Simpler once per sweep. PyPTO selects PTOAS and
+Simpler selects PTO ISA. The optional `PREFILL_SEED_VENV` supplies trusted
+Python dependencies. The driver, selected heads, original runtime gitlink
+and toolchain versions are saved in `versions.json`. A failed sync, build
+or model patch stops the run. On the affected PyPTO source fingerprint,
+the [InitMemRef patch](patches/init_memref.patch) remaps dynamic return
+dimensions to the rebuilt parameters. The signature verifier stays active.
+The report identifies patched builds. No PR push changes the deployed driver.
+
+## Fixed-input accuracy
+
+Accuracy runs a separate 4K graph with natural expert selection on the same
+52-slot bank. The first 384 slots hold the original logical experts. The last
+32 slots replicate the first 32. DeepInfer builds a new prefix and exports a
+fresh input snapshot with the balanced ID override disabled. PyPTO uses the
+gate-selected logical IDs directly. History, overwritten rows and binaries
+are private to that pair. The five timed cases retain forced physical routing.
+
+Both 4K runs supply the same fixed 131072-token input to all eight ranks.
+[accuracy.py](accuracy.py) generates the background from ordinary checkpoint
+token IDs with seed 2198 and appends a short instruction ending in `2+2=`.
+The token sequence is pinned by SHA-256. Each capture checks the terminal
+4096 input IDs and positions again when reporting.
+
+DeepInfer copies the unmasked target logits once during input capture.
+PyPTO reads the active terminal logits after replay. Both use greedy argmax
+outside the timed window. Decode each first token with the checkpoint
+tokenizer and compare its first Unicode character to `4`. Report the two
+rank-zero characters and token IDs, each engine's eight-rank hit count,
+character agreement and token-ID agreement. A special token or incomplete
+UTF-8 character cannot pass. This is a single-prompt check under natural
+routing and fixed Engram lookup. It does not measure general model quality.
+
+After preparation and weight staging, run
+`python3 eval.py accuracy --workdir "$WORK"` to compile, capture and replay
+the accuracy pair alone. Inspect the eight rows in `accuracy.json`. The
+full sweep includes this check automatically. The balanced comparison is
+logged separately when available. A mismatch is reported as a failure
+alongside the measurements. Missing or mismatched input evidence blocks
+publication.
+
+## Measurements and checks
+
+DeepInfer builds the real prefix and exports input IDs, X, positions,
+historical K, Index K and scales, SWA rows, sampling controls and Engram
+hashes outside the timing window. Both engines use the real 40-layer
+checkpoint with a fixed Engram lookup table at one quarter vocabulary
+and four-way sharding. Two warmup steps audit every layer's receive counts.
+PyPTO restores overwritten cache rows before every dependency and timing
+pass. It checks input alignment, finite outputs and draft cache writes.
+These checks do not establish agreement of final model outputs.
+
+For each of five measured steps, take the maximum of eight device spans.
+Report the median of those maxima. PyPTO discards one initial iteration
+and measures the first through last AICore tasks in the clean pass.
+DeepInfer measures the first through last device kernels, including sampling
+and final mapping and EPLB. The comment reports trace-derived tokens/s/card
+and `100 × (PyPTO ms / DeepInfer ms − 1)`. Negative values mean lower PyPTO
+latency. The separate DeepInfer steady host samples in the shape files
+use a different interval.
+
+Manual runs retain `result.md`, `real-comparison.csv`, `real-samples.csv`,
+`alignment-summary.json`, `real-swimlanes.csv` and `deepinfer-megamoe.csv`.
+After failure, confirm the queue job has stopped before retrying. Archive
+the failed case including its task ID, status, log, DFX session and initial
+cache writes. Use a fresh work directory when changing inputs or sources.
+
+## Daily operation
+
+Pin the deployed checkout in `$STATE/driver.sha` using `git rev-parse HEAD`.
+Use a dedicated state directory, scratch directory and schedule. The local
+scheduler starts at 00:10 Asia/Shanghai. Set `SCRATCH` to the parent of the
+private `sources/` cache and `STAGE` to the parent of temporary bank directories.
+The following commands use the same environment as a manual run.
+
+```bash
+python3 daily.py --state "$STATE" --cache "$SCRATCH" --stage "$STAGE" --check-only
+python3 daily.py --state "$STATE" --cache "$SCRATCH" --stage "$STAGE" --refresh
+```
+
+The first command tests synchronization, building and provisioning without
+requesting cards. The second requires an authenticated GitHub CLI and
+the prefill comment ID. Omit both switches for a private daily run.
+One lock and one dated directory prevent overlapping or duplicate attempts.
+The job keeps logs, the version lock, verified samples and the summary in
+`$STATE/run/YYYY-MM-DD`. Temporary weights, raw traces and KV are released
+after processing. A failure preserves the last published comparison.
+
+Preview a complete same-day run with `python3 publish.py "$WORK"`.
+Use `python3 publish.py "$WORK" --state "$STATE" --create` once to install
+the marked comment or recover its ID. For a same-day retry use `--refresh`.
+Publication recomputes the comparison from 400 samples, checks the open PR,
+owner, marker and comment ID, and verifies the edited body by reading it
+back. Scheduled refreshes cannot create or delete comments.
+
+Run the CPU regression tests with `python3 -B -m unittest discover -v`.
