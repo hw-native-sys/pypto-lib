@@ -500,42 +500,55 @@ __aicore__ inline void w13_job_bases(Args args, int job, int used, int lane, __g
     base1 = weights + (p1 * 2 + lane) * LaneBytes;
 }
 
+// In the K=7 preloaded kernels the W2 output slots remain idle until
+// Cube has consumed every W13 packet. Borrow this range for a third
+// raw packet while keeping the two expanded packets double buffered.
+constexpr int RAW_SLOTS = PRELOADED && dspark::WIDTH == 7 ? 3 : 2;
+constexpr int RAW_TAIL = 208 * 1024;
+static_assert(RAW_TAIL + W13_RAW_BYTES <= 240 * 1024);
+__aicore__ inline int raw_addr(int bank) {
+    return bank == 2 ? RAW_TAIL : bank * W13_RAW_BYTES;
+}
+
 __aicore__ inline void fetch_w13(__gm__ uint8_t* base0, __gm__ uint8_t* base1, int group, int bank, bool twin) {
     int offset = group * W13_RAW_BYTES;
     auto ev = static_cast<event_t>(bank);
     wait_flag(PIPE_V, PIPE_MTE2, ev);
     if (twin) {
         Vec<uint8_t, 8, 2048> raw0, raw1;
-        TASSIGN(raw0, bank * W13_RAW_BYTES);
-        TASSIGN(raw1, bank * W13_RAW_BYTES + W13_RAW_BYTES / 2);
+        TASSIGN(raw0, raw_addr(bank));
+        TASSIGN(raw1, raw_addr(bank) + W13_RAW_BYTES / 2);
         ND<uint8_t, 8, 2048, 4096> gm0(base0 + offset), gm1(base1 + offset);
         TLOAD<pto::TLoadL2Hint::NotAllocKeep>(raw0, gm0);
         TLOAD<pto::TLoadL2Hint::NotAllocKeep>(raw1, gm1);
     } else {
         W13Raw raw;
-        TASSIGN(raw, bank * W13_RAW_BYTES);
+        TASSIGN(raw, raw_addr(bank));
         ND<uint8_t, 1, W13_RAW_BYTES> gm(base0 + offset);
         TLOAD<pto::TLoadL2Hint::NotAllocKeep>(raw, gm);
     }
     set_flag(PIPE_MTE2, PIPE_V, ev);
 }
 
-__aicore__ inline void feed_w13(W13Pipe& pipe, int bank, int lane, bool twin) {
+__aicore__ inline void feed_w13(W13Pipe& pipe, int index, int lane, bool twin) {
+    const int bank = index % RAW_SLOTS;
+    const int output = index & 1;
+    auto dest_ev = static_cast<event_t>(output);
     W13Raw raw;
     W13Expand nz;
-    int expanded = W13_EXPAND_BASE + bank * W13_EXPAND_BYTES;
-    TASSIGN(raw, bank * W13_RAW_BYTES);
+    int expanded = W13_EXPAND_BASE + output * W13_EXPAND_BYTES;
+    TASSIGN(raw, raw_addr(bank));
     TASSIGN(nz, expanded);
     auto ev = static_cast<event_t>(bank);
     wait_flag(PIPE_MTE2, PIPE_V, ev);
-    wait_flag(PIPE_MTE3, PIPE_V, ev);
+    wait_flag(PIPE_MTE3, PIPE_V, dest_ev);
     if (twin)
         widenW13<true, W13Expand, W13Raw>(nz.data(), raw.data());
     else
         widenW13<false, W13Expand, W13Raw>(nz.data(), raw.data());
     set_flag(PIPE_V, PIPE_MTE2, ev);
-    set_flag(PIPE_V, PIPE_MTE3, ev);
-    wait_flag(PIPE_V, PIPE_MTE3, ev);
+    set_flag(PIPE_V, PIPE_MTE3, dest_ev);
+    wait_flag(PIPE_V, PIPE_MTE3, dest_ev);
     // Keep TPipe credits across jobs. Each lane supplies half of every 8 KiB NZ panel.
     if (W13Pipe::shouldWaitFree(pipe.prod.tileIndex))
         pipe.prod.allocate<BOTH>();
@@ -543,7 +556,7 @@ __aicore__ inline void feed_w13(W13Pipe& pipe, int bank, int lane, bool twin) {
     auto dst = (__cbuf__ uint8_t*)(uint64_t)(ring * W13_CHUNK + lane * 4096);
     copy_ubuf_to_cbuf(dst, (__ubuf__ uint8_t*)(uint64_t)expanded, 0, 16, 128, 0, 128);
     pipe.prod.record<BOTH>();
-    set_flag(PIPE_MTE3, PIPE_V, ev);
+    set_flag(PIPE_MTE3, PIPE_V, dest_ev);
 }
 
 constexpr int W2_RAW_BASE = 0, W2_RAW_BYTES = W2_BYTES / 4;
@@ -652,7 +665,8 @@ __aicore__ inline void finish_gate(Args args, int job, int used, YPipe& y, int a
     constexpr int MAX_BASE = GATE_BASE + 4096, PACKED_BASE = MAX_BASE + 256;
     constexpr int EXP_BASE = PACKED_BASE + 1024, OUT0 = EXP_BASE + 256, OUT1 = OUT0 + 1024;
     constexpr int INV_BASE = OUT1 + 1024, EXP0 = INV_BASE + 128, EXP1 = EXP0 + 32;
-    static_assert(EXP1 + 32 <= 220928 && 220928 <= OUT_PIPE_BASE);
+    static_assert(EXP1 + 32 <= OUT_PIPE_BASE);
+    static_assert(!PRELOADED || EXP1 + 32 <= RAW_TAIL);
     TASSIGN(scratch, GATE_BASE);
     TASSIGN(max_values, MAX_BASE);
     TASSIGN(inverse, INV_BASE);
@@ -698,6 +712,8 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
         set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(i));
         set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(i));
     }
+    if constexpr (RAW_SLOTS == 3)
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
     const int total_jobs = w13_jobs(used);
     if (worker < total_jobs) {
@@ -706,6 +722,8 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
         w13_job_bases(args, worker, used, lane, base0, base1, twin);
         fetch_w13(base0, base1, 0, 0, twin);
         fetch_w13(base0, base1, 1, 1, twin);
+        if constexpr (RAW_SLOTS == 3)
+            fetch_w13(base0, base1, 2, 2, twin);
         for (int iter = 0, job = worker; job < total_jobs; ++iter, job += workers) {
             const int next_job = job + workers;
             auto next_base0 = base0;
@@ -714,15 +732,15 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
             if (next_job < total_jobs)
                 w13_job_bases(args, next_job, used, lane, next_base0, next_base1, next_twin);
             for (int g = 0; g < W13_GROUPS; ++g) {
-                // Five groups per job flip the starting bank at each job boundary.
+                // Rotate raw and expanded packets independently across job boundaries.
                 const int global_g = iter * W13_GROUPS + g;
-                feed_w13(w13, global_g & 1, lane, twin);
-                if (g + 2 < W13_GROUPS)
-                    fetch_w13(base0, base1, g + 2, (global_g + 2) & 1, twin);
+                feed_w13(w13, global_g, lane, twin);
+                if (g + RAW_SLOTS < W13_GROUPS)
+                    fetch_w13(base0, base1, g + RAW_SLOTS, global_g % RAW_SLOTS, twin);
                 else if (next_job < total_jobs)
-                    fetch_w13(next_base0, next_base1, g + 2 - W13_GROUPS, (global_g + 2) & 1, next_twin);
+                    fetch_w13(next_base0, next_base1, g + RAW_SLOTS - W13_GROUPS, global_g % RAW_SLOTS, next_twin);
                 // Keep the Cube fed before consuming the previous job on lane zero.
-                if (g == 1 && lane == 0 && job >= workers)
+                if (g == RAW_SLOTS - 1 && lane == 0 && job >= workers)
                     finish_gate(args, job - workers, used, y, active);
             }
             base0 = next_base0;
@@ -735,6 +753,8 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
         wait_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(i));
         wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(i));
     }
+    if constexpr (RAW_SLOTS == 3)
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
     const int rem = total_jobs % workers;
     if constexpr (PRELOADED) {
         if (lane == 1) {
