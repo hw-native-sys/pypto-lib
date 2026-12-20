@@ -94,9 +94,13 @@ constexpr int DIM = 512;
 constexpr int STAT_HEADS = 64;
 constexpr int TILE_KEYS = 128;
 constexpr int KEY_HALF = 64;
-constexpr int WINDOW_KV_LO = 0;
-constexpr int WINDOW_KV_HI = KEY_HALF * DIM * sizeof(bfloat16_t);
-static_assert(WINDOW_KV_HI * 2 <= GATHER_Q_WIDE);
+constexpr int HALF_BYTES = KEY_HALF * DIM * sizeof(bfloat16_t);
+// The window fits on either side of the resident query and compressed KV.
+// On clusters 16..23 the low 192 KiB still belong to Q-B.
+constexpr int WINDOW_KV_LO = 192 * 1024;
+constexpr int WINDOW_KV_HI = GATHER_KV_HI + HALF_BYTES;
+static_assert(WINDOW_KV_LO + HALF_BYTES <= GATHER_Q_WIDE);
+static_assert(WINDOW_KV_HI + HALF_BYTES <= 512 * 1024);
 constexpr int VEC_KEYS = 32;
 constexpr int KEY_CHUNK = 64;
 constexpr int QK_CHUNKS = 8;
@@ -694,6 +698,7 @@ __aicore__ inline void window_half(__gm__ uint8_t* cache, __gm__ int32_t* ids, i
 
 // The caller has retired Q-A, KV and HC. Q-B uses only the low L1 and UB banks.
 // Drain both staging slots before the next phase reuses their event IDs.
+template <bool Second = false>
 __aicore__ inline void prepare_kv(Args args, int worker, int lane) {
     const bool compressed = worker % PART_COUNT != 0;
     auto indices = data<int32_t>(args, WINDOW_INDICES)
@@ -705,8 +710,8 @@ __aicore__ inline void prepare_kv(Args args, int worker, int lane) {
             window_half(data<uint8_t>(args, WINDOW), indices + half * KEY_HALF, half);
         set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW0 + half));
     }
-    dequant_half(compressed, lane, 0);
-    dequant_half(compressed, lane, 1);
+    dequant_half<Second>(compressed, lane, 0);
+    dequant_half<Second>(compressed, lane, 1);
     wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ0));
     wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ1));
     wait_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW0));
@@ -752,16 +757,6 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane, bool dual 
     }
     set_intra_block(PIPE_MTE3, FLAG_KV_READY);
     if (dspark::WIDTH == 7 && dual) {
-        // Raw UB is retired by prepare_kv. Fill the second L1 bank while
-        // Cube consumes the compressed partition in the first bank.
-        auto win = data<int32_t>(args, WINDOW_INDICES) + token * row_stride(args, WINDOW_INDICES);
-        for (int half = 0; half < 2; ++half) {
-            wait_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW0 + half));
-            window_half(data<uint8_t>(args, WINDOW), win + half * KEY_HALF + lane * VEC_KEYS, half);
-            set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW0 + half));
-        }
-        dequant_half<true>(false, lane, 0);
-        dequant_half<true>(false, lane, 1);
         set_intra_block(PIPE_MTE3, FLAG_KV_READY + 1);
     }
     softmax_publish(indices, lane);

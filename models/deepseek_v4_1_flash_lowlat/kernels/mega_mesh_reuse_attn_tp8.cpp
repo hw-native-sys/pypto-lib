@@ -73,6 +73,7 @@ static_assert(5120 * 64 + 160 * 64 == QKV_X_BASE && QKV_X_BASE + 16 * (5120 + 16
 static_assert(1280 * 128 + 40 * 128 <= QB_X_BASE && QB_X_BASE + 16 * (1280 + 40) <= 512 * 1024);
 static_assert(QB_X_BASE + 16 * (1280 + 40) <= HC_SCRATCH && HC_SCRATCH <= GATHER_KV_LO);
 static_assert(HC_PRELOAD + 4 * HC_WEIGHT_BYTES <= 512 * 1024);
+static_assert(QB_X_BASE + 16 * (1280 + 40) <= gather::WINDOW_KV_LO);
 
 template <int K, int N, int Width, int WeightBase = 0>
 __aicore__ inline void preload(Args args, Arg weight, Arg scale, int panel) {
@@ -246,6 +247,15 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
     // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::AIVOnly>();
 
+    const bool dual = has_window(worker, pair_windows(active, 32));
+    // Both Q-A and KV have reached the vector cores before the AIV
+    // barrier. Workers 16..23 have no HC slices and need only low L1
+    // for Q-B. Decode their compressed partition during normalization.
+    if (dual) {
+        set_ctrl(sbitset1(get_ctrl(), 60));
+        gather::prepare_kv(args, part, lane);
+        set_ctrl(sbitset0(get_ctrl(), 60));
+    }
     if (lane == 0 && worker < 10)
         query_norm_quant(args, worker, active);
     else if (lane == 1 && worker < active)
@@ -254,7 +264,10 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
 
     if (worker < active * PART_COUNT) {
         set_ctrl(sbitset1(get_ctrl(), 60));
-        gather::prepare_kv(args, part, lane);
+        if (dual)
+            gather::prepare_kv<true>(args, part / PART_COUNT * PART_COUNT, lane);
+        else
+            gather::prepare_kv(args, part, lane);
         set_ctrl(sbitset0(get_ctrl(), 60));
     }
     if (lane == 0)
