@@ -33,6 +33,7 @@ def save_logs(work, out):
         "pypto-real-*/task-*",
         "real-di/real-*/task-*",
         "real-di/real-*/task.log",
+        "natural/lookup.log",
         "natural/real-di/real-4096/task*",
         "natural/pypto-real-4k/*.log",
         "natural/pypto-real-4k/task-*",

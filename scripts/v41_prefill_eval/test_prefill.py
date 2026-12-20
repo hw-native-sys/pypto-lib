@@ -174,7 +174,12 @@ class PrefillTests(unittest.TestCase):
                 self.assertIn(f"DI_NEXTN={5 if n <= 8192 else 0} ", cmd)
                 self.assertIn(f"DI_NONCACHED={min(n, 4096)} ", cmd)
                 self.assertIn("DI_EXPORT_DENSE_BANK=0", cmd)
+                self.assertIn("DI_SHARED_ENGRAM_FIXTURE=1 ", cmd)
             self.assertEqual(submit.call_count, 5)
+            board.capture(self.root, 4096, natural=True)
+            cmd = submit.call_args.args[1]
+            self.assertIn("DI_ACCURACY_ONLY=1 ", cmd)
+            self.assertIn("DI_SHARED_ENGRAM_FIXTURE=0 ", cmd)
         self.assertEqual(case_dir(self.root, 4096).name, "pypto-real-4k")
 
     def test_failed_daily_never_publishes(self):

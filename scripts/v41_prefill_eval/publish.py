@@ -120,6 +120,8 @@ def accuracy_line(work):
     """Summarize each rank against the known answer and the independent reference."""
     result = json.loads((work / "accuracy.json").read_text())
     require(result.get("routing") == "natural", "Accuracy requires natural routing")
+    count = result.get("engram_checkpoint_rows")
+    require(type(count) is int and 0 < count <= 131072 * 48, "Missing real Engram evidence")
     rows = result["ranks"]
     require(result["input_sha256"] == INPUT_SHA, "Unexpected accuracy prompt")
     require(len(rows) == 8 and [row["rank"] for row in rows] == list(range(8)), "Missing accuracy rank")
@@ -152,10 +154,10 @@ def accuracy_line(work):
         require([r["rank"] for r in forced] == list(range(8)), "Incomplete balanced comparison")
         p = sum(r["pypto"]["char"] == "4" for r in forced)
         d = sum(r["deepinfer"]["char"] == "4" for r in forced)
-        note = f"\n\n性能档强制替换专家 ID，首字符命中数为 PyPTO {p}/8、DeepInfer {d}/8，单独列出供排查。"
+        note = f"\n\n性能档使用固定 Engram 表值和强制均衡路由，首字命中 PyPTO {p}/8、DeepInfer {d}/8，仅供排查，不计入精度判定。"
 
     return (
-        f"**首字符精度 · {verdict}**　自然路由，独立 4K 回放，固定 128K 输入（`{INPUT_SHA[:12]}`），末尾 `2+2=`，期望 `4`。"
+        f"**首字符精度 · {verdict}**　自然路由，使用真实 Engram，独立 4K 回放，固定 128K 输入（`{INPUT_SHA[:12]}`），末尾 `2+2=`，期望 `4`。"
         f"按采样前 logits 贪心选择，rank 0 的 PyPTO 输出 {display(rows[0]['pypto'])}，"
         f"DeepInfer 输出 {display(rows[0]['deepinfer'])}。"
         f"八卡命中期望值的数量为 PyPTO {correct}/8、DeepInfer {reference}/8。"
@@ -192,7 +194,7 @@ def render(work: Path) -> str:
             "DeepInfer 计首个到末个设备 kernel，含采样和 EPLB。"
             "每卡吞吐按表中设备耗时折算。耗时变化为（PyPTO ÷ DeepInfer − 1）× 100%，负值表示 PyPTO 更快。",
             "",
-            "两端使用真实的 40 层权重，Engram 词表缩至四分之一并使用固定表值。"
+            "两端使用真实的 40 层权重。性能档使用四分之一词表和固定 Engram 表值，精度档用完整词表计算地址并读取真实权重和缩放值。"
             "每请求上下文 131072，YoCo 保留 140 个 token，2K 固定取请求末段。"
             "PyPTO 回放 DeepInfer 输入及历史 KV。已检查输入对齐、路由、有限值和草稿 KV 写入范围，首字符检查不覆盖后续生成。",
             "",

@@ -71,6 +71,55 @@ def fill_domain(worker, domain, *, chunk_bytes=32 << 20):
     return report
 
 
+def fill_checkpoint_domain(worker, domain, lookup):
+    """Upload only the live rows. Verify each FP8 payload and each scale by readback."""
+    import torch
+
+    plan = torch.load(lookup / "map.pt", weights_only=True, map_location="cpu", mmap=True)
+    runtime = worker._w
+    native = domain._native
+    specs = {s.name: s for s in domain.buffers}
+    if len(domain.members) != 8 or domain._memory_source != "device":
+        raise ValueError("Expected a local EP8 device domain")
+    report = []
+    for name, field, width in (("engram_payload", "weight", 256), ("engram_scales", "scale", 8)):
+        spec = specs[name]
+        if list(spec.shape) != [2 * 24003584, width] or spec.dtype.get_byte() != 1:
+            raise ValueError(f"Unexpected {name} geometry")
+        checked = 0
+        for i, layer in enumerate(plan["layer_ids"]):
+            bank = torch.load(lookup / f"layer-{layer}.pt", weights_only=True, map_location="cpu", mmap=True)
+            rows = bank[field]
+            if rows.dtype != torch.uint8 or rows.shape != (len(plan["keys"][i]), width):
+                raise ValueError("Invalid compact checkpoint bank")
+            for owner in range(4):
+                start, stop = plan["starts"][i][owner : owner + 2]
+                slab = rows[start:stop].numpy().reshape(-1)
+                if stop - start > 24003584 or not len(slab):
+                    raise ValueError("Engram shard does not fit")
+                # Only the final scale chunk can require alignment padding.
+                for first in range(0, len(slab), 32 << 20):
+                    data = slab[first : first + (32 << 20)]
+                    size = (len(data) + 63) // 64 * 64
+                    offset = i * 24003584 * width + first
+                    buf = runtime.create_buffer(size)
+                    try:
+                        for rank in (owner, owner + 4):
+                            dst = native.local_context(rank).buffers[name]
+                            buf.shm.buf[: len(data)] = memoryview(data)
+                            runtime.copy_to(dst, buf, dst_offset=offset, nbytes=size)
+                            buf.shm.buf[:size] = bytes(size)
+                            runtime.copy_from(buf, dst, src_offset=offset, nbytes=size)
+                            if buf.shm.buf[: len(data)] != memoryview(data):
+                                raise RuntimeError(f"Engram verification failed for {name} rank {rank}")
+                            checked += len(data)
+                    finally:
+                        runtime.release_buffer(buf)
+        print(f"[ENGRAM] Verified {checked} checkpoint bytes for {name}", flush=True)
+        report.append(dict(name=name, checkpoint_bytes=checked, ranks=list(range(8))))
+    return report
+
+
 def adapt_worker(worker, validator):
     """Drop only the obsolete disabled flag for runtimes that explicitly reject it."""
     if validator is None:
@@ -109,7 +158,13 @@ def install_engram_initializer():
         domain = orig(worker, *args, **kwargs)
         if any(spec.name in ("engram_payload", "engram_scales") for spec in domain.buffers):
             try:
-                audit.extend(fill_domain(worker, domain))
+                from pathlib import Path
+
+                folder = Path(__file__).resolve().parent
+                if (folder / "accuracy-only").is_file():
+                    audit.extend(fill_checkpoint_domain(worker, domain, folder.parent / "real-di/lookup"))
+                else:
+                    audit.extend(fill_domain(worker, domain))
             except BaseException:
                 domain.release()
                 raise

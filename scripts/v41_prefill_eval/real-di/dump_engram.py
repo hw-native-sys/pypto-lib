@@ -53,8 +53,7 @@ def dump_engram(model, out_dir, rank):
             multipliers=rt._multipliers.detach().cpu(),
             vocab_sizes=rt._vocab_sizes.detach().cpu(),
             offsets=rt._head_offsets.detach().cpu(),
-            payload_byte=32,
-            scale_byte=127,
+            real_table=os.environ.get("DI_ACCURACY_ONLY") == "1",
         )
         torch.save(blob, path)
         print(
