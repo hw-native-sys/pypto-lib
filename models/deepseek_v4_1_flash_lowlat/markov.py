@@ -45,6 +45,8 @@ LOGIT_ROWS = (DECODE_BATCH * DSPARK_QUERY_WIDTH + 15) // 16 * 16
 VOCAB_TILE = 256
 MARKOV_SLOT_BYTES = 8 * VOCAB_TILE * 4
 MARKOV_RING_BYTES = 4 * MARKOV_SLOT_BYTES
+MARKOV_RESIDENT_SLOT_BYTES = 16 * VOCAB_TILE * 4
+MARKOV_RESIDENT_RING_BYTES = 4 * MARKOV_RESIDENT_SLOT_BYTES
 # Align the draft base with the original global Cube panels, including both edges of a TP shard.
 MARKOV_SHARD_PAD = (VOCAB_PER_TP + 2 * VOCAB_TILE - 2) // VOCAB_TILE * VOCAB_TILE
 MARKOV_HALF_TILE = VOCAB_TILE // 2
@@ -269,7 +271,7 @@ def markov_propose_greedy(
                     previous = pl.read(anchor_ids, [0])
                 else:
                     previous = pl.cast(pl.read(history, [step - 1, 1]), pl.INT64)
-                value = pl.load(markov_w1, [previous, 0], [1, MARKOV_RANK])
+                value = pl.load(markov_w1, [previous, 0], [1, MARKOV_RANK], cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 pl.store(value, [0, 0], embedding)
             else:
                 zero = pl.tile.full([1, MARKOV_RANK], dtype=pl.BF16, value=0.0)
@@ -307,29 +309,23 @@ def _markov_resident_cube(
 ):
     pl.func_attr({"split_aiv": True})
     peer = pl.system.import_peer_buffer(name="markov_resident", peer_func="_markov_resident_vector")
-    pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=MARKOV_SLOT_BYTES, slot_num=4, id=0)
+    pl.system.aic_initialize_pipe(peer, dir_mask=1, slot_size=MARKOV_RESIDENT_SLOT_BYTES, slot_num=4, id=0)
     block = pl.tile.get_block_idx()
     first = rank * VOCAB_PER_TP
-    first_col = (first // VOCAB_TILE + block) * VOCAB_TILE
-    second_col = first_col + 32 * VOCAB_TILE
+    first_col = (first // VOCAB_TILE + 2 * block) * VOCAB_TILE
     if retain:
-        first_panel = pl.load(w2, [first_col, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat,
-                              cache=pl.CachePolicy.NOT_ALLOC_KEEP)
-        second_panel = pl.load(w2, [second_col, 0], [VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat,
-                               cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+        panels = pl.load(w2, [first_col, 0], [2 * VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat,
+                         cache=pl.CachePolicy.NOT_ALLOC_KEEP)
     pl.system.syncall(core_type=pl.KernelType.MIX)
     for step in pl.range(DSPARK_QUERY_WIDTH):
         left = pl.load(embedding, [step * 16, 0], [16, MARKOV_RANK], target_memory=pl.Mem.Mat)
         if retain:
-            first_product = pl.matmul(left, pl.tile.transpose_view(first_panel), out_dtype=pl.FP32)
+            product = pl.matmul(left, pl.tile.transpose_view(panels), out_dtype=pl.FP32)
         else:
-            first_product = _markov_product(left, w2, first_col)
-        pl.system.tpush_to_aiv(first_product, split=2, id=0)
-        if retain:
-            second_product = pl.matmul(left, pl.tile.transpose_view(second_panel), out_dtype=pl.FP32)
-        else:
-            second_product = _markov_product(left, w2, second_col)
-        pl.system.tpush_to_aiv(second_product, split=2, id=0)
+            reload = pl.load(w2, [first_col, 0], [2 * VOCAB_TILE, MARKOV_RANK], target_memory=pl.Mem.Mat,
+                             cache=pl.CachePolicy.NOT_ALLOC_KEEP)
+            product = pl.matmul(left, pl.tile.transpose_view(reload), out_dtype=pl.FP32)
+        pl.system.tpush_to_aiv(product, split=2, id=0)
         pl.system.syncall(core_type=pl.KernelType.MIX)
     return embedding, partials, history, confidence
 
@@ -337,11 +333,11 @@ def _markov_resident_cube(
 @pl.jit.inline(auto_scope=False)
 def _markov_resident_panel(base: pl.Tensor, step: pl.Scalar[pl.INDEX], col: pl.Scalar[pl.INDEX],
                            panel_start: pl.Scalar[pl.INT32], first: pl.Scalar[pl.INT32]):
-    bf16 = pl.load(base, [step, col], [1, MARKOV_HALF_TILE], target_memory=pl.Mem.Vec)
-    product = pl.system.tpop_from_aic(shape=[16, MARKOV_HALF_TILE], dtype=pl.FP32, split=2, id=0)
-    score = pl.add(pl.cast(bf16, pl.FP32), pl.tile.slice(product, [1, MARKOV_HALF_TILE], [0, 0]))
+    bf16 = pl.load(base, [step, col], [1, VOCAB_TILE], target_memory=pl.Mem.Vec)
+    product = pl.system.tpop_from_aic(shape=[16, VOCAB_TILE], dtype=pl.FP32, split=2, id=0)
+    score = pl.add(pl.cast(bf16, pl.FP32), pl.tile.slice(product, [1, VOCAB_TILE], [0, 0]))
     pl.system.tfree_to_aic(product, id=0)
-    return vocab_panel_winner(score, MARKOV_HALF_TILE, panel_start + col, first, first + VOCAB_PER_TP)
+    return vocab_panel_winner(score, VOCAB_TILE, panel_start + col, first, first + VOCAB_PER_TP)
 
 
 @pl.jit.incore(level=pl.Level.AIV)
@@ -354,16 +350,17 @@ def _markov_resident_vector(
     rank: pl.Scalar[pl.INT32], ranks: pl.constexpr, retain: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
-    ring = pl.system.reserve_buffer(name="markov_resident", size=MARKOV_RING_BYTES)
-    pl.system.aiv_initialize_pipe(ring, dir_mask=1, slot_size=MARKOV_SLOT_BYTES, slot_num=4, id=0)
+    ring = pl.system.reserve_buffer(name="markov_resident", size=MARKOV_RESIDENT_RING_BYTES)
+    pl.system.aiv_initialize_pipe(ring, dir_mask=1, slot_size=MARKOV_RESIDENT_SLOT_BYTES, slot_num=4, id=0)
     block = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
     first = rank * VOCAB_PER_TP
     panel_start = first // VOCAB_TILE * VOCAB_TILE
-    col = block * VOCAB_TILE + lane * MARKOV_HALF_TILE
+    col = block * 2 * VOCAB_TILE + lane * VOCAB_TILE
     if lane == 1 and block == 0:
         previous = pl.read(anchor, [0])
-        first_embed = pl.load(w1, [previous, 0], [1, MARKOV_RANK], target_memory=pl.Mem.Vec)
+        first_embed = pl.load(w1, [previous, 0], [1, MARKOV_RANK], target_memory=pl.Mem.Vec,
+                              cache=pl.CachePolicy.NOT_ALLOC_KEEP)
         embedding = pl.store(first_embed, [0, 0], embedding)
     if lane == 0 and block > 0 and block < 16:
         zero = pl.tile.full([1, MARKOV_RANK], dtype=pl.BF16, value=0.0)
@@ -371,9 +368,8 @@ def _markov_resident_vector(
             embedding = pl.store(zero, [step * 16 + block, 0], embedding)
     pl.system.syncall(core_type=pl.KernelType.MIX)
     for step in pl.range(DSPARK_QUERY_WIDTH):
-        first_best = _markov_resident_panel(base, step, col, panel_start, first)
-        second_best = _markov_resident_panel(base, step, col + 32 * VOCAB_TILE, panel_start, first)
-        partials = pl.store(merge_winners(first_best, second_best), [block * 2 + lane, 0], partials)
+        best = _markov_resident_panel(base, step, col, panel_start, first)
+        partials = pl.store(best, [block * 2 + lane, 0], partials)
         pl.system.syncall(core_type=pl.KernelType.AIV)
         if lane == 0 and block < ranks and block != rank:
             outgoing = pl.load(partials, [0, 0], [64, WINNER_WORDS], target_memory=pl.Mem.Vec)
@@ -387,30 +383,32 @@ def _markov_resident_vector(
                 dst_offsets=[source, 0], src_offsets=[outgoing_row, 0],
                 shape=[1, WINNER_WORDS], chunk_rows=1, chunk_cols=WINNER_WORDS,
             )
-            pld.system.notify(target=signal, peer=block, offsets=[source, 0], value=1, op=pld.NotifyOp.AtomicAdd)
+            pld.system.notify(target=signal, peer=block, offsets=[step * ranks, 0], value=1, op=pld.NotifyOp.AtomicAdd)
         if lane == 1 and block == 0:
             local_records = pl.load(partials, [0, 0], [64, WINNER_WORDS], target_memory=pl.Mem.Vec)
             best = fold_winner_records(local_records, 64, 64)
             best_score_view = pl.tile.reinterpret_view(best, pl.FP32)
             best_score = pl.read(best_score_view, [0, 0])
             token = pl.read(best, [0, 1])
-            for peer in pl.range(ranks):
-                if peer != rank:
-                    source = step * ranks + peer
-                    pld.system.wait(signal=signal, offsets=[source, 0], expected=1, cmp=pld.WaitCmp.Ge)
-                    candidate = pl.load(window, [source, 0], [1, WINNER_WORDS], target_memory=pl.Mem.Vec)
-                    remote_score = pl.read(pl.tile.reinterpret_view(candidate, pl.FP32), [0, 0])
-                    remote_token = pl.read(candidate, [0, 1])
-                    if remote_score > best_score or (remote_score == best_score and remote_token < token):
-                        best_score = remote_score
-                        token = remote_token
+            if ranks > 1:
+                pld.system.wait(signal=signal, offsets=[step * ranks, 0], expected=ranks - 1, cmp=pld.WaitCmp.Ge)
+                all_cands = pl.load(window, [step * ranks, 0], [ranks, WINNER_WORDS], target_memory=pl.Mem.Vec)
+                all_scores = pl.tile.reinterpret_view(all_cands, pl.FP32)
+                for peer in pl.range(ranks):
+                    if peer != rank:
+                        remote_score = pl.read(all_scores, [peer, 0])
+                        remote_token = pl.read(all_cands, [peer, 1])
+                        if remote_score > best_score or (remote_score == best_score and remote_token < token):
+                            best_score = remote_score
+                            token = remote_token
             if token == NO_TOKEN:
                 token = pl.cast(0, pl.INT32)
             pl.write(best_score_view, [0, 0], best_score)
             pl.write(best, [0, 1], token)
             history = pl.store(best, [step, 0], history)
             if step + 1 < DSPARK_QUERY_WIDTH:
-                next_embed = pl.load(w1, [token, 0], [1, MARKOV_RANK], target_memory=pl.Mem.Vec)
+                next_embed = pl.load(w1, [token, 0], [1, MARKOV_RANK], target_memory=pl.Mem.Vec,
+                                     cache=pl.CachePolicy.NOT_ALLOC_KEEP)
                 embedding = pl.store(next_embed, [(step + 1) * 16, 0], embedding)
         if lane == 1 and block == 1:
             confidence = _store_markov_confidence(hidden, embedding, confidence_weight, confidence, 0, step, step * 16)

@@ -6,6 +6,5 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-// TP8 uses eight live query heads. This entry only serves the full-split partial output.
-#define SPARSE_SPLIT_TP8
+#define SPARSE_WIDE_PV_128
 #include "sparse_gather_vf.cpp"

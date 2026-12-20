@@ -14,6 +14,8 @@ from typing import Literal, Optional, Tuple
 
 import pypto.language as pl
 
+from .moe_placement import DRAFT_MOE_PLACEMENTS, EP_REP2, FULL, MOE_PLACEMENTS, TP, local_expert_count
+
 CACHE_ROWS_DYN = pl.dynamic("CACHE_ROWS_DYN")
 
 
@@ -280,7 +282,15 @@ INDEX_POOL_BLOCKS_DYN = pl.dynamic("INDEX_POOL_BLOCKS_DYN")
 
 # Deployment dimensions.
 
+
+def add_moe_placement_option(parser):
+    parser.add_argument("--moe-placement", choices=MOE_PLACEMENTS, default="tp")
+    parser.add_argument("--draft-moe-placement", choices=DRAFT_MOE_PLACEMENTS)
+    parser.add_argument("--w2-compact-n160", action="store_true")
+
+
 _parser = argparse.ArgumentParser(add_help=False)
+add_moe_placement_option(_parser)
 _parser.add_argument("--tp", type=int, choices=(2, 4, 8), default=2)
 _parser.add_argument("--num-routed-experts", type=int, default=FLASH.n_routed_experts)
 _parser.add_argument("--draft-routed-experts", type=int, default=DSPARK_N_ROUTED_EXPERTS)
@@ -303,6 +313,19 @@ if not FLASH.num_experts_per_tok <= N_EXPERTS <= FLASH.n_routed_experts:
 if not DSPARK_NUM_EXPERTS_PER_TOK <= DRAFT_EXPERTS <= DSPARK_N_ROUTED_EXPERTS:
     _parser.error("--draft-routed-experts must be in [3, 128]")
 
+MOE_PLACEMENT = MOE_PLACEMENTS[_options.moe_placement]
+if MOE_PLACEMENT == TP and _options.draft_moe_placement is not None:
+    _parser.error("--draft-moe-placement requires --moe-placement ep or ep_rep2")
+DRAFT_MOE_PLACEMENT = DRAFT_MOE_PLACEMENTS.get(
+    _options.draft_moe_placement,
+    FULL if MOE_PLACEMENT == EP_REP2 else MOE_PLACEMENT,
+)
+try:
+    LOCAL_EXPERTS = local_expert_count(MOE_PLACEMENT, N_EXPERTS, TP_SIZE)
+    DRAFT_LOCAL_EXPERTS = local_expert_count(DRAFT_MOE_PLACEMENT, DRAFT_EXPERTS, TP_SIZE)
+except ValueError as exc:
+    _parser.error(str(exc))
+
 D = FLASH.hidden_size
 MX_GROUP = 32
 T = DECODE_MAX_TOKENS
@@ -316,11 +339,20 @@ MOE_INTER_LOCAL = FLASH.moe_intermediate_size // TP_SIZE
 ROUTED_INTER_TILE = 64
 ROUTED_W13_N_TILE = 2 * ROUTED_INTER_TILE
 ROUTED_W13_K_TILE = 256
-ROUTED_W2_N_TILE = 256
-W2_K = (MOE_INTER_LOCAL + ROUTED_INTER_TILE - 1) // ROUTED_INTER_TILE * ROUTED_INTER_TILE
+W2_COMPACT_N160 = _options.w2_compact_n160
+if W2_COMPACT_N160 and (TP_SIZE not in (4, 8) or (MOE_PLACEMENT, DRAFT_MOE_PLACEMENT) != (EP_REP2, FULL)):
+    raise ValueError("Compact down-projection layout requires TP4 or TP8 with EP_REP2 target and FULL draft")
+ROUTED_W2_N_TILE = 160 if W2_COMPACT_N160 else 256
+SHARED_W2_K = (MOE_INTER_LOCAL + ROUTED_INTER_TILE - 1) // ROUTED_INTER_TILE * ROUTED_INTER_TILE
+W2_K = SHARED_W2_K if MOE_PLACEMENT == TP else FLASH.moe_intermediate_size
 ROUTED_W13_PANELS = W2_K // ROUTED_INTER_TILE
 ROUTED_W2_PANELS = D // ROUTED_W2_N_TILE
 ROUTED_W13_PANEL_BYTES = ROUTED_W13_N_TILE // 2
 ROUTED_W2_PANEL_BYTES = ROUTED_W2_N_TILE // 2
 VOCAB_PER_TP = FLASH.vocab_size // TP_SIZE
 MOE_TOKENS = DECODE_INPUT_MAX_TOKENS = T_PAD
+HAS_CLUSTER_LEASE = (
+    hasattr(pl.system, "set_task_cluster_pin")
+    and hasattr(pl.system, "set_task_cluster_lease")
+)
+HAS_BIND_RESERVED_MAT = hasattr(pl.tile, "bind_reserved_mat")

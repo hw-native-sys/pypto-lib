@@ -16,6 +16,8 @@ from .config import (
     B_DYN,
     BLOCK_SIZE,
     DRAFT_T,
+    DRAFT_LOCAL_EXPERTS,
+    DRAFT_MOE_PLACEMENT,
     DRAFT_WEIGHT_BANK_SIZE,
     DSPARK_DRAFT_LAYERS,
     DSPARK_NOISE_TOKEN_ID,
@@ -35,6 +37,7 @@ from .config import (
     ROUTED_W13_PANEL_BYTES,
     ROUTED_W2_PANELS,
     ROUTED_W2_PANEL_BYTES,
+    SHARED_W2_K,
     W2_K,
     WINDOW_CACHE_BYTES,
 )
@@ -230,14 +233,14 @@ def dspark_drafter(
     ffn_norm_weight: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D], pl.BF16],
     gate_weight: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, N_EXPERTS], pl.FP32],
-    routed_w13: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
-    routed_w13_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE * N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
-    routed_w2: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
-    routed_w2_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE * N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
+    routed_w13: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE * DRAFT_LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
+    routed_w13_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE * DRAFT_LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
+    routed_w2: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, DRAFT_LOCAL_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
+    routed_w2_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE * DRAFT_LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
     shared_w1: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w1_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
-    shared_w2: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN],
-    shared_w2_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, W2_K // MX_GROUP, D], pl.FP8E8M0],
+    shared_w2: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, SHARED_W2_K, D], pl.FP8E4M3FN],
+    shared_w2_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, SHARED_W2_K // MX_GROUP, D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, MOE_INTER], pl.FP8E8M0],
     draft_x_hc: pl.Out[pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32]],
@@ -308,12 +311,12 @@ def dspark_drafter(
         layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0] = wq_b_scale[weight_layer]
         layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = wkv_scale[weight_layer]
         layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0] = wo_b_scale[weight_layer]
-        expert_base = weight_layer * N_EXPERTS
-        layer_routed_w13 = pl.slice(routed_w13, [N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [expert_base, 0, 0, 0, 0])
-        layer_routed_w13_scale: pl.Tensor[[N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = routed_w13_scale[expert_base : expert_base + N_EXPERTS, :]
-        layer_routed_w2_scale: pl.Tensor[[N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = routed_w2_scale[expert_base : expert_base + N_EXPERTS, :]
+        expert_base = weight_layer * DRAFT_LOCAL_EXPERTS
+        layer_routed_w13 = pl.slice(routed_w13, [DRAFT_LOCAL_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [expert_base, 0, 0, 0, 0])
+        layer_routed_w13_scale: pl.Tensor[[DRAFT_LOCAL_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = routed_w13_scale[expert_base : expert_base + DRAFT_LOCAL_EXPERTS, :]
+        layer_routed_w2_scale: pl.Tensor[[DRAFT_LOCAL_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = routed_w2_scale[expert_base : expert_base + DRAFT_LOCAL_EXPERTS, :]
         layer_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = shared_w1_scale[weight_layer]
-        layer_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = shared_w2_scale[weight_layer]
+        layer_shared_w2_scale: pl.Tensor[[SHARED_W2_K // MX_GROUP, D], pl.FP8E8M0] = shared_w2_scale[weight_layer]
         layer_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = shared_w3_scale[weight_layer]
         attention_pre_mix = pl.create_tensor([MOE_TOKENS, HC_MULT], dtype=pl.FP32)
         dspark_attn(
@@ -342,4 +345,6 @@ def dspark_drafter(
             mesh_window, mesh_signal,
             rank, 84 + 2 * layer, query_tokens, N_EXPERTS, TOPK, DRAFT_T, 16,
             moe_collapsed, moe_sq, attn_collapsed, attn_sq, layer + 1 < DSPARK_DRAFT_LAYERS, active_only=True,
+            placement=DRAFT_MOE_PLACEMENT,
+            draft_hidden=moe_collapsed, draft_column=0, capture_draft=False,
         )
