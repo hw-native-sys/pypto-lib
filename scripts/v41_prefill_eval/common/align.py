@@ -27,6 +27,44 @@ def read(k):
     )
 
 
+def prefix_keys(embedding):
+    """Independently project the last 127 prefix keys for the fixed 4K pair."""
+    from checkpoint_io import read_checkpoint, root as checkpoint
+
+    config = json.loads((checkpoint / "config.json").read_text())["text_config"]
+    if not config.get("hc_shifted", True) or 0 in config["engram_layer_ids"]:
+        raise ValueError("The first attention input must be the unmodified embedding")
+
+    def normalize(x, key):
+        gamma = read_checkpoint(key, torch.bfloat16).float()
+        inv = torch.rsqrt(x.square().mean(-1, keepdim=True) + config["rms_norm_eps"])
+        return (x * inv * gamma).bfloat16().float()
+
+    ids = json.loads((root / "fixed-input.json").read_text())[-4096 - 127 : -4096]
+    x = normalize(embedding[ids].float(), "layers.0.attn_norm.weight").view(127, -1, 32)
+    # Group-32 FP8 activations and block-32 checkpoint weights.
+    step = torch.exp2(torch.ceil(torch.log2(x.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448)))
+    quantized = (x / step).clamp(-448, 448).to(torch.float8_e4m3fn).float() * step
+    weight = read_checkpoint("layers.0.attn.wkv.weight", torch.float8_e4m3fn).float()
+    scale = read_checkpoint("layers.0.attn.wkv.scale", torch.float8_e8m0fnu).float()
+    weight *= scale.repeat_interleave(32, 0).repeat_interleave(32, 1)
+    projected = (quantized.flatten(1) @ weight.T).bfloat16().float()
+    return normalize(projected, "layers.0.attn.kv_norm.weight")[:, :448]
+
+
+def check_prefix(cache, expected):
+    # Slot indices alone cannot detect a wraparound write by the suffix.
+    # Compare all non-rotary channels after dequantizing the first layer.
+    rows = cache["layers"][0]["window_cache"].reshape(128, 528)[1:]
+    value = rows[:, :512].view(torch.float8_e4m3fn).float()
+    scale = rows[:, 512:].view(torch.float8_e8m0fnu).float()
+    keys = (value * scale.repeat_interleave(32, -1))[:, :448]
+    minimum = float(torch.cosine_similarity(keys, expected, dim=1).min())
+    if not minimum > 0.98:
+        raise ValueError(f"Incorrect SWA prefix content, minimum cosine {minimum}")
+    return minimum
+
+
 @torch.no_grad()
 def align(tensors, expected_weights):
     from dump_engram import engram_inputs
@@ -78,6 +116,7 @@ def align(tensors, expected_weights):
 
     embedding = read_checkpoint("embed.weight", torch.bfloat16)
     lm_head = read_checkpoint("head.weight", torch.bfloat16)
+    prefix = prefix_keys(embedding) if tokens == 4096 else None
     for r in range(8):
         v = {k: t[r] for k, t in tensors.items()}
         src = read(f"input-{r}")
@@ -94,7 +133,10 @@ def align(tensors, expected_weights):
         v["sampling_top_ks"].fill_(1024)
         assert bool((v["sampling_positions"] == 131072).all())
         inject_engram(tensors, weights_directory, r, source_rank=0)
-        h = align_history(v, read(f"kv{r}"))
+        cache = read(f"kv{r}")
+        h = align_history(v, cache)
+        if prefix is not None:
+            h["prefix_min_cosine"] = check_prefix(cache, prefix)
         assert not h["capture_errors"], h["capture_errors"]
         assert torch.equal(v["position_ids"][0].reshape(-1), src["positions"].reshape(-1))
         print("history ready", r, time.monotonic() - start, flush=True)

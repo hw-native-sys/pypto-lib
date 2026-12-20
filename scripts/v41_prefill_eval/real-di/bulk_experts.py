@@ -80,7 +80,11 @@ def install():
     env = dict(vars(weights), os=os, load_from_pack=layer_bank)
     exec(compile(text, __file__, "exec"), env)
     weights._load_expert_params = env["_load_expert_params"]
-    if os.getenv("DI_SHARED_ENGRAM_FIXTURE") == "1":
+    if os.getenv("DI_ACCURACY_ONLY") == "1":
+        from lookup_runtime import install_weights
+
+        install_weights(weights)
+    elif os.getenv("DI_SHARED_ENGRAM_FIXTURE") == "1":
 
         def initialize_lookup_tables(params, coverage, hf_dir):
             import torch

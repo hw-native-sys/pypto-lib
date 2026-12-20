@@ -177,6 +177,8 @@ def execute(args):
         (kernel,) = (build / "next_levels").glob("*/kernel_config.py")
         if not build.is_relative_to(case) or "force_prefill_physical_routes" in kernel.read_text():
             raise ValueError("The accuracy graph must use natural expert IDs")
+        if not (separate / "real-di/lookup/map.pt").is_file():
+            cpu(separate, "bash", "real-di/prepare_lookup.sh", log="lookup.log")
         capture(separate, 4096, natural=True)
         replay(separate, 4096)
     if action in ("accuracy", "run", "report"):

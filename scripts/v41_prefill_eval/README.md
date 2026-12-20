@@ -104,6 +104,25 @@ token IDs with seed 2198 and appends a short instruction ending in `2+2=`.
 The token sequence is pinned by SHA-256. Each capture checks the terminal
 4096 input IDs and positions again when reporting.
 
+The accuracy run uses the full checkpoint vocabulary for both the 126976
+prefix tokens and the 4096-token tail. [CPU preparation](real-di/real_engram.py)
+enumerates the actual n-grams, keeps each address on its original four-way
+owner and packs only the rows that occur in this prompt. DeepInfer checks
+every prompt chunk against the full hash sequence. PyPTO validates the
+captured hashes and reads back every uploaded FP8 value and E8M0 scale.
+The reduced allocation provides storage only. Its vocabulary and constant
+performance fixture do not determine the accuracy lookup values.
+
+Preparation reads the two Engram shards directly by default. A site with
+an immutable local replica can set both `PREFILL_ENGRAM_CACHE` (directory)
+and `PREFILL_ENGRAM_RECEIPT` (trusted JSON file). The receipt maps each
+checkpoint shard filename to `original` and `cache` resolved paths,
+`original_id` and `cache_id` arrays of device, inode, size, mtime and ctime
+in nanoseconds, `chunk` of 4194304, and the ordered `sha256` block digests
+obtained from that checkpoint. Each use checks the file identities and
+every block before extracting rows. The lookup bank occupies about 1.7 GB
+of private disk space. No Decode suite directories are required.
+
 DeepInfer copies the unmasked target logits once during input capture.
 PyPTO reads the active terminal logits after replay. Both use greedy argmax
 outside the timed window. Decode each first token with the checkpoint
@@ -111,7 +130,7 @@ tokenizer and compare its first Unicode character to `4`. Report the two
 rank-zero characters and token IDs, each engine's eight-rank hit count,
 character agreement and token-ID agreement. A special token or incomplete
 UTF-8 character cannot pass. This is a single-prompt check under natural
-routing and fixed Engram lookup. It does not measure general model quality.
+routing and checkpoint Engram lookup. It does not measure general model quality.
 
 After preparation and weight staging, run
 `python3 eval.py accuracy --workdir "$WORK"` to compile, capture and replay
@@ -125,9 +144,17 @@ publication.
 
 DeepInfer builds the real prefix and exports input IDs, X, positions,
 historical K, Index K and scales, SWA rows, sampling controls and Engram
-hashes outside the timing window. Both engines use the real 40-layer
-checkpoint with a fixed Engram lookup table at one quarter vocabulary
-and four-way sharding. Two warmup steps audit every layer's receive counts.
+hashes outside the timing window. The prefix builder counts both committed
+and in-flight tokens and drains scheduled writes at the checkpoint before
+forking. Advancing by another step would overwrite the sliding window with
+tail rows. For both fixed 4K runs, CPU staging projects the last 127 prefix
+keys directly from the checkpoint embeddings. Every first-layer SWA row
+must exceed 0.98 cosine similarity on its 448 non-rotary channels, allowing
+for FP8 quantization. This checks contents even if ring indices still match.
+
+All five performance cases use the real 40-layer checkpoint
+with a fixed Engram lookup table at one quarter vocabulary and four-way
+sharding. Two warmup steps audit every layer's receive counts.
 PyPTO restores overwritten cache rows before every dependency and timing
 pass. It checks input alignment, finite outputs and draft cache writes.
 These checks do not establish agreement of final model outputs.
@@ -175,4 +202,5 @@ Publication recomputes the comparison from 400 samples, checks the open PR,
 owner, marker and comment ID, and verifies the edited body by reading it
 back. Scheduled refreshes cannot create or delete comments.
 
-Run the CPU regression tests with `python3 -B -m unittest discover -v`.
+Run `python3 -B -m unittest discover -v` from this directory. Use the
+PyPTO Python environment to include the CPU PyTorch lookup tests.
