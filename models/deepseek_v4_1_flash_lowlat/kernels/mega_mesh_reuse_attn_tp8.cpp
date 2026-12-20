@@ -237,8 +237,9 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
     // QKV uses low UB addresses. Keep the immutable compressed rows and their
     // IDs above that scratch through both barriers. Window rows are still live.
     static_assert(gather::RAW_UB >= 34304);
-    if (worker < active * PART_COUNT && worker % PART_COUNT != 0)
-        gather::gather_compressed(args, worker, lane);
+    const int part = dspark::WIDTH == 5 ? worker : first_partition(worker, pair_windows(active, 32));
+    if (worker < active * PART_COUNT && part % PART_COUNT != 0)
+        gather::gather_compressed(args, part, lane);
 
     if (lane == 0 && worker < 28)
         store_qkv(args, worker, active);
@@ -253,7 +254,7 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
 
     if (worker < active * PART_COUNT) {
         set_ctrl(sbitset1(get_ctrl(), 60));
-        gather::prepare_kv(args, worker, lane);
+        gather::prepare_kv(args, part, lane);
         set_ctrl(sbitset0(get_ctrl(), 60));
     }
     if (lane == 0)

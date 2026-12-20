@@ -70,6 +70,22 @@ constexpr int PART_STRIDE = 4224;
 template <class T, int R, int C> using Vec = Tile<TileType::Vec, T, R, C>;
 
 #ifndef MEGA_PROLOG_ONLY
+// The full K=7 reuse batch has 32 compressed partitions and eight
+// windows. Pair a window with the same token on clusters 16..23, whose
+// low L1 is free until the O-B panel load. Other shapes keep linear IDs.
+constexpr int WINDOW_START = 16;
+__aicore__ inline bool pair_windows(int rows, int workers) {
+    return dspark::WIDTH == 7 && rows == 8 && workers == 32;
+}
+
+__aicore__ inline int first_partition(int worker, bool paired) {
+    return paired ? (worker % 8) * PART_COUNT + 1 + worker / 8 : worker;
+}
+
+__aicore__ inline bool has_window(int worker, bool paired) {
+    return paired && worker >= WINDOW_START && worker < WINDOW_START + 8;
+}
+
 namespace gather {
 constexpr int LOCAL_H = 8;
 constexpr int CUBE_HEADS = 32;
@@ -78,6 +94,9 @@ constexpr int DIM = 512;
 constexpr int STAT_HEADS = 64;
 constexpr int TILE_KEYS = 128;
 constexpr int KEY_HALF = 64;
+constexpr int WINDOW_KV_LO = 0;
+constexpr int WINDOW_KV_HI = KEY_HALF * DIM * sizeof(bfloat16_t);
+static_assert(WINDOW_KV_HI * 2 <= GATHER_Q_WIDE);
 constexpr int VEC_KEYS = 32;
 constexpr int KEY_CHUNK = 64;
 constexpr int QK_CHUNKS = 8;
@@ -202,6 +221,7 @@ __tf__ __aicore__ inline void store_qk_final(
         QuantMode_t::NoQuant, 0, false, true, 0, 0, false, false, 0, false, false, false, false, false, false);
 }
 
+template <bool Second = false>
 __aicore__ inline void compute_qk() {
     set_ctrl(sbitset0(get_ctrl(), 51));
     // The inactive upper half of the Cube tile reads the same padded query.
@@ -210,8 +230,8 @@ __aicore__ inline void compute_qk() {
     TASSIGN(wide, GATHER_Q_WIDE);
     TASSIGN(tail, GATHER_Q_TAIL);
     KVTranspose key_lo, key_hi;
-    TASSIGN(key_lo, GATHER_KV_LO);
-    TASSIGN(key_hi, GATHER_KV_HI);
+    TASSIGN(key_lo, Second ? WINDOW_KV_LO : GATHER_KV_LO);
+    TASSIGN(key_hi, Second ? WINDOW_KV_HI : GATHER_KV_HI);
     QKLeft a[4];
     QKRight b[4];
     for (int stage = 0; stage < 4; ++stage) {
@@ -222,7 +242,7 @@ __aicore__ inline void compute_qk() {
     TASSIGN(acc, QK_ACC_BASE);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(EV_Q_TAIL));
-    wait_both<PIPE_MTE1>(FLAG_KV_READY);
+    wait_both<PIPE_MTE1>(FLAG_KV_READY + Second);
     wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EV_FIX_QK));
     for (int chunk = 0; chunk < QK_CHUNKS; ++chunk) {
         const int stage = chunk & 3;
@@ -261,13 +281,14 @@ __aicore__ inline void compute_qk() {
     set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EV_FIX_QK));
 }
 
-__aicore__ inline void compute_pv() {
+template <bool Second = false>
+__aicore__ inline void compute_pv(bool release = true) {
     set_ctrl(sbitset1(get_ctrl(), 51));
     PTile p_l1;
     KVTile kv_lo, kv_hi;
     TASSIGN(p_l1, GATHER_P_L1);
-    TASSIGN(kv_lo, GATHER_KV_LO);
-    TASSIGN(kv_hi, GATHER_KV_HI);
+    TASSIGN(kv_lo, Second ? WINDOW_KV_LO : GATHER_KV_LO);
+    TASSIGN(kv_hi, Second ? WINDOW_KV_HI : GATHER_KV_HI);
     PVLeft p;
     TASSIGN(p, 0);
     PVRightHalf v_lo[4], v_hi[4];
@@ -293,7 +314,7 @@ __aicore__ inline void compute_pv() {
             TEXTRACT(v_lo[stage], kv_lo, 0, chunk * KEY_CHUNK);
             TEXTRACT(v_hi[stage], kv_hi, 0, chunk * KEY_CHUNK);
             set_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
-            if (chunk == PV_CHUNKS - 1) signal_both<PIPE_MTE1>(FLAG_KV_FREE);
+            if (release && chunk == PV_CHUNKS - 1) signal_both<PIPE_MTE1>(FLAG_KV_FREE);
             wait_flag(PIPE_MTE1, PIPE_M, static_cast<event_t>(EV_L0B_BASE + stage));
             PVRight v;
             TASSIGN(v, stage * L0_STAGE_BYTES);
@@ -327,9 +348,20 @@ __aicore__ inline void start(Args args, int token) {
     load_q_component<128>(args, token, 384, GATHER_Q_TAIL, static_cast<event_t>(EV_Q_TAIL));
 }
 
-__aicore__ inline void finish() {
+__aicore__ inline void finish(bool dual = false) {
     compute_qk();
-    compute_pv();
+    if (dual) {
+        // Reuse Q in place. The score credit protects the first softmax
+        // while the second QK multiply runs ahead of both PV products.
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(EV_Q_TAIL));
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(EV_Q_TAIL));
+        compute_qk<true>();
+    }
+    compute_pv(!dual);
+    if (dual)
+        compute_pv<true>();
     for (int stage = 0; stage < 4; ++stage) {
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(stage));
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
@@ -474,10 +506,13 @@ __aicore__ inline void gather_compressed(Args args, int worker, int lane) {
     gather_half(cache, indices + KEY_HALF, true, 1);
 }
 
+template <bool Second = false>
 __aicore__ inline void dequant_half(bool compressed, int lane, int half) {
     const int raw_base = RAW_UB + half * RAW_STRIDE;
     const int id_base = GATHER_ID_UB + half * GATHER_ID_STRIDE;
-    const int kv_base = half == 0 ? GATHER_KV_LO : GATHER_KV_HI;
+    constexpr int low = Second ? WINDOW_KV_LO : GATHER_KV_LO;
+    constexpr int high = Second ? WINDOW_KV_HI : GATHER_KV_HI;
+    const int kv_base = half == 0 ? low : high;
     NzChunk nz[2];
     TASSIGN(nz[0], NZ_UB);
     TASSIGN(nz[1], NZ_UB + NZ_STRIDE);
@@ -634,7 +669,7 @@ __aicore__ inline void prepare_kv(Args args, int worker, int lane) {
 }
 
 template <bool KvReady>
-__aicore__ inline void attend_vector(Args args, int worker, int lane) {
+__aicore__ inline void attend_vector(Args args, int worker, int lane, bool dual = false) {
     const int token = worker / PART_COUNT;
     const int part = worker % PART_COUNT;
     const bool compressed = part != 0;
@@ -666,8 +701,26 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane) {
         dequant_half(compressed, lane, 1);
     }
     set_intra_block(PIPE_MTE3, FLAG_KV_READY);
+    if (dspark::WIDTH == 7 && dual) {
+        // Raw UB is retired by prepare_kv. Fill the second L1 bank while
+        // Cube consumes the compressed partition in the first bank.
+        auto win = data<int32_t>(args, WINDOW_INDICES) + token * row_stride(args, WINDOW_INDICES);
+        for (int half = 0; half < 2; ++half) {
+            wait_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW0 + half));
+            window_half(data<uint8_t>(args, WINDOW), win + half * KEY_HALF + lane * VEC_KEYS, half);
+            set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(EV_RAW0 + half));
+        }
+        dequant_half<true>(false, lane, 0);
+        dequant_half<true>(false, lane, 1);
+        set_intra_block(PIPE_MTE3, FLAG_KV_READY + 1);
+    }
     softmax_publish(indices, lane);
     update_pv(data<float>(args, PARTS) + worker * PART_STRIDE, lane);
+    if (dspark::WIDTH == 7 && dual) {
+        auto win = data<int32_t>(args, WINDOW_INDICES) + token * row_stride(args, WINDOW_INDICES);
+        softmax_publish(win, lane);
+        update_pv(data<float>(args, PARTS) + token * PART_COUNT * PART_STRIDE, lane);
+    }
 
     wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_P_STAGE));
     wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ0));
@@ -784,18 +837,17 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
     const bool active = worker < args[TOKENS] * PART_COUNT;
     const bool early_b = preload_mode == 1 && worker >= 16 && worker < 32;
     const uint64_t saved_ctrl = get_ctrl();
+    const bool paired = LiveRows == 8 && pair_windows(args[TOKENS], workers);
     if (active)
-        gather::start(args, worker / PART_COUNT);
+        gather::start(args, first_partition(worker, paired) / PART_COUNT);
     if (worker < 16)
         load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
     else if (early_b)
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
     if (active)
-        gather::finish();
-    // Eight rows need 40 partitions. Reuse the first eight clusters after
-    // their gather handshake has drained, keeping the O-A panels resident.
+        gather::finish(has_window(worker, paired));
     if constexpr (dspark::WIDTH == 7) {
-        if (worker + workers < args[TOKENS] * PART_COUNT) {
+        if (!paired && worker + workers < args[TOKENS] * PART_COUNT) {
             gather::start(args, (worker + workers) / PART_COUNT);
             gather::finish();
         }
@@ -940,13 +992,16 @@ template <class OnIdleGather = NoIdleGather, bool KvReady = false, int LiveRows 
 __aicore__ inline void vector_project(Args args, int worker, int workers) {
     int lane = get_sub_block_id(args);
     int rows = args[TOKENS];
-    if (worker < rows * PART_COUNT)
-        gather::attend_vector<KvReady>(args, worker, lane);
-    else
+    const bool paired = dspark::WIDTH == 7 && LiveRows == 8 && KvReady && pair_windows(rows, workers);
+    if (worker < rows * PART_COUNT) {
+        if constexpr (dspark::WIDTH == 7 && LiveRows == 8 && KvReady)
+            gather::attend_vector<KvReady>(args, first_partition(worker, paired), lane, has_window(worker, paired));
+        else
+            gather::attend_vector<KvReady>(args, worker, lane);
+    } else
         OnIdleGather::run(args, worker, lane);
     if constexpr (dspark::WIDTH == 7) {
-        // Only the first partition per worker can use prefetched KV.
-        if (worker + workers < rows * PART_COUNT)
+        if (!paired && worker + workers < rows * PART_COUNT)
             gather::attend_vector<false>(args, worker + workers, lane);
     }
     sync_mix();
