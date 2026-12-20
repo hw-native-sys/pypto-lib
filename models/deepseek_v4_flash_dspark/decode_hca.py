@@ -695,14 +695,13 @@ def _decode_hca_tp1_bounded(
         q_rows = pl.slice(q, [query_rows, H, HEAD_DIM], [0, 0, 0])
         window_rows = pl.slice(window_swa_indices, [query_rows, WIN], [0, 0])
         window_lens = pl.slice(window_swa_lens, [query_rows], [0])
-        cmp_tables = pl.slice(cmp_block_table, [request_count, pl.tensor.dim(cmp_block_table, 1)], [0, 0])
         positions = pl.slice(position_ids, [query_rows], [0])
         seq_lengths = pl.slice(kv_seq_lens, [request_count], [0])
         query_cos = pl.slice(freqs_cos, [query_rows, ROPE_HEAD_DIM], [0, 0])
         query_sin = pl.slice(freqs_sin, [query_rows, ROPE_HEAD_DIM], [0, 0])
         o_packed_heads, heads_dep = sparse_attn_hca_tp1_bounded(
             q_rows, kv_cache, window_rows, window_lens,
-            cmp_kv, cmp_tables, positions, seq_lengths,
+            cmp_kv, cmp_block_table, positions, seq_lengths,
             attn_sink, query_cos, query_sin,
             o_packed_heads, ori_cache_write_tid, cmp_cache_write_tid, cmp_visible_columns,
         )

@@ -663,7 +663,7 @@ def decode_cp_allgather_fixture(
     payload_local: pl.Tensor[[Q_T_DYN, FIXTURE_WIDTH], pl.BF16],
     gather_window: pl.InOut[pld.DistributedTensor[[DECODE_GROUP_CAP, D], pl.BF16]],
     gather_signal: pl.InOut[pld.DistributedTensor[[TP_SIZE, 1], pl.INT32]],
-    group_out: pl.Out[pl.Tensor[[KV_T_DYN, FIXTURE_WIDTH], pl.BF16]],
+    group_out: pl.InOut[pl.Tensor[[KV_T_DYN, FIXTURE_WIDTH], pl.BF16]],
     group_base: pl.Scalar[pl.INT32],
     tp_rank: pl.Scalar[pl.INT32],
 ) -> None:
@@ -671,7 +671,7 @@ def decode_cp_allgather_fixture(
     payload_local.bind_dynamic(0, Q_T_DYN)
     group_out.bind_dynamic(0, KV_T_DYN)
     input_ready_dep = pl.system.task_dummy(deps=[])
-    group_out, gather_signal, _gather_done_tid = FIXTURE_ALLGATHER_STEP(
+    FIXTURE_ALLGATHER_STEP(
         payload_local, group_out,
         gather_window, gather_signal,
         group_base, tp_rank,

@@ -11,6 +11,7 @@
 
 from math import gcd
 
+from config import DECODE_SEQ, HBG_PROGRAM_CONTEXT_LIMIT, NATIVE_SINGLE_REQUEST_HBG
 import pypto.language as pl
 import pypto.language.distributed as pld
 from pypto.ir import DistributedConfig
@@ -28,7 +29,7 @@ from expert_routed import (
     W2_ACT_INNER, W2_INNER, make_expert_routed_tile,
 )
 from expert_shared import expert_shared, expert_shared_tile
-from gate import GATE_M_TILE, gate
+from gate import GATE_M_TILE, N_HASH_LAYERS, gate
 from hc_post import OUT_T_DYN, hc_post
 from hc_pre import COMB_T_TILE, _hc_pre_impl, hc_pre
 
@@ -284,6 +285,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         # 1-based MoE call id; `arrived`/`data_arrived` are monotonic so waits use `>= moe_epoch`.
         moe_epoch: pl.Scalar[pl.INT32],
         output_tokens: pl.Scalar[pl.INT32],
+        previous_epoch: pl.Array[1, pl.TASK_ID],
     ) -> pl.Scalar[pl.TASK_ID]:
         # Flat 2-D view kept outside the scope so it stays a tensor view, not a tile.
         recv_x_out_flat = pl.reshape(recv_x_out, [LOCAL_EXPERTS * RECV_MAX, D])
@@ -297,6 +299,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         with pl.at(
             level=pl.Level.CORE_GROUP,
             name_hint="dispatch_meta_publish",
+            deps=[previous_epoch[i] for i in range(1) if NATIVE_SINGLE_REQUEST_HBG or HBG_PROGRAM_CONTEXT_LIMIT > 0],
             allow_early_resolve=True,
         ) as _meta_push_tid:
             active_tokens = pl.cast(num_tokens, pl.INDEX)
@@ -349,7 +352,10 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
 
         # A deferred waiter must be a registration-only task. It cannot follow the
         # route counting and publication work in the producer task above.
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_meta_wait") as _meta_wait_tid:
+        with pl.at(
+            level=pl.Level.CORE_GROUP, name_hint="dispatch_meta_wait",
+            deps=[_meta_push_tid for _ in range(1) if NATIVE_SINGLE_REQUEST_HBG or HBG_PROGRAM_CONTEXT_LIMIT > 0],
+        ) as _meta_wait_tid:
             for src in pl.range(N_RANKS):
                 if src != my_rank:
                     pld.system.defer_wait(signal=arrived, offsets=[src, 0], expected=moe_epoch, cmp=pld.WaitCmp.Ge)
@@ -385,7 +391,11 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
 
         logical_blocks = N_RANKS * push_groups
         push_workers = pl.min(logical_blocks, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
-        with pl.spmd(push_workers, name_hint="dispatch_push", allow_early_resolve=True) as push_tid:
+        with pl.spmd(
+            push_workers, name_hint="dispatch_push",
+            deps=[previous_epoch[i] for i in range(1) if NATIVE_SINGLE_REQUEST_HBG or HBG_PROGRAM_CONTEXT_LIMIT > 0],
+            allow_early_resolve=True,
+        ) as push_tid:
             active_tokens = pl.cast(num_tokens, pl.INDEX)
             if active_tokens < 0:
                 active_tokens = pl.cast(0, pl.INDEX)
@@ -456,7 +466,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                         cmp=pld.WaitCmp.Ge,
                     )
 
-        if T <= 8:
+        if T <= 8 or NATIVE_SINGLE_REQUEST_HBG or HBG_PROGRAM_CONTEXT_LIMIT > 0:
             # Compact source-major payloads into disjoint expert slices.
             gather_workers = pl.min(LOCAL_EXPERTS, pl.system.available_aiv_count())
             with pl.spmd(
@@ -604,6 +614,8 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         my_rank: pl.Scalar[pl.INT32],
         moe_epoch: pl.Scalar[pl.INT32],
         output_tokens: pl.Scalar[pl.INT32],
+        previous_epoch: pl.Array[1, pl.TASK_ID],
+        global_token_bound: pl.Scalar[pl.INT32],
     ) -> pl.Scalar[pl.TASK_ID]:
         """Run one fixed-capacity gate, expert dispatch, and combine tile."""
         x_norm_i8 = pl.create_tensor([T, D], dtype=pl.INT8)
@@ -644,21 +656,40 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
             recv_meta, recv_x, recv_aux, recv_route, arrived, data_arrived,
             num_tokens, my_rank,
             eplb_mapping, eplb_replicas, eplb_source_rows, eplb_load, eplb_control, layer_id,
-            moe_epoch, output_tokens,
+            moe_epoch, output_tokens, previous_epoch,
         )
 
         aic_count = pl.system.available_cluster_count()
         aiv_count = pl.system.available_aiv_count()
         expert_completion_tids = pl.array.create(LOCAL_EXPERTS, pl.TASK_ID)
         for group_start in pl.parallel(0, LOCAL_EXPERTS, EXPERT_GROUP_TILE):
-            group_min = pl.cast(RECV_MAX, pl.INDEX)
-            group_max = pl.cast(0, pl.INDEX)
-            for member in pl.range(EXPERT_GROUP_TILE):
-                count = pl.cast(pl.read(recv_count_out, [group_start + member, 0]), pl.INDEX)
-                group_min = pl.min(group_min, count)
-                group_max = pl.max(group_max, count)
+            min_scheduled_rows = pl.cast(RECV_MAX, pl.INDEX)
+            max_scheduled_rows = pl.cast(0, pl.INDEX)
+            if NATIVE_SINGLE_REQUEST_HBG:
+                min_scheduled_rows = pl.cast(0, pl.INDEX)
+                if output_tokens >= 0:
+                    # One live request contributes eight target rows. Score Top-K
+                    # selects distinct experts; a hash table may repeat an expert.
+                    max_scheduled_rows = pl.min(RECV_MAX, DECODE_SEQ * TOPK)
+                    if layer_id >= N_HASH_LAYERS:
+                        max_scheduled_rows = pl.min(RECV_MAX, DECODE_SEQ)
+                    min_scheduled_rows = max_scheduled_rows
+            elif HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                # Hash routing can repeat an expert. Score Top-K chooses distinct
+                # experts per token when logical and physical expert IDs coincide.
+                max_scheduled_rows = pl.min(RECV_MAX, pl.cast(global_token_bound, pl.INDEX) * TOPK)
+                if not enable_eplb and layer_id >= N_HASH_LAYERS:
+                    max_scheduled_rows = pl.min(RECV_MAX, pl.cast(global_token_bound, pl.INDEX))
+                # All experts can use the same padded tile. Device-side counts
+                # mask activation and scatter for sparse and empty experts.
+                min_scheduled_rows = max_scheduled_rows
+            else:
+                for member in pl.range(EXPERT_GROUP_TILE):
+                    count = pl.cast(pl.read(recv_count_out, [group_start + member, 0]), pl.INDEX)
+                    min_scheduled_rows = pl.min(min_scheduled_rows, count)
+                    max_scheduled_rows = pl.max(max_scheduled_rows, count)
             if (
-                RECV_TILE == 64 and group_min > TAIL_TILE and group_max <= MID_TILE
+                RECV_TILE == 64 and min_scheduled_rows > TAIL_TILE and max_scheduled_rows <= MID_TILE
                 and MID_AIC <= aic_count and MID_AIV <= aiv_count
             ):
                 group_inputs_ready = pl.system.task_dummy(
@@ -669,7 +700,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     recv_x_out, recv_scale_out, recv_w_out,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     recv_count_out, grouped_y_mid,
-                    group_start, 0, group_max, group_inputs_ready,
+                    group_start, 0, max_scheduled_rows, group_inputs_ready,
                     MID_TILE, MID_K_TILE, MID_D_TILE, MID_D_ACT_TILE, EXPERT_GROUP_TILE, MID_TILE,
                 )
                 for member in pl.parallel(EXPERT_GROUP_TILE):
@@ -678,9 +709,9 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     recv_y_member_mid = grouped_y_mid[out_row : out_row + MID_TILE, :]
                     expert_completion_tids[group_expert] = scatter_expert_tile(
                         recv_y_member_mid, recv_meta_local, recv_r_route_out, routed_y_buf,
-                        group_expert, 0, group_max, group_ready,
+                        group_expert, 0, max_scheduled_rows, group_ready,
                     )
-            elif group_min > MID_TILE and group_max <= RECV_TILE and FULL_AIC <= aic_count and FULL_AIV <= aiv_count:
+            elif min_scheduled_rows > MID_TILE and max_scheduled_rows <= RECV_TILE and FULL_AIC <= aic_count and FULL_AIV <= aiv_count:
                 group_inputs_ready = pl.system.task_dummy(
                     deps=[gather_ready[(group_start + g) * TILES_PER_EXPERT] for g in range(EXPERT_GROUP_TILE)],
                 )
@@ -689,7 +720,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     recv_x_out, recv_scale_out, recv_w_out,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     recv_count_out, grouped_y,
-                    group_start, 0, group_max, group_inputs_ready,
+                    group_start, 0, max_scheduled_rows, group_inputs_ready,
                     RECV_TILE, INTER_K, D_OUT_TILE, D_OUT_TILE_ACT, EXPERT_GROUP_TILE, RECV_TILE,
                 )
                 for member in pl.parallel(EXPERT_GROUP_TILE):
@@ -698,9 +729,9 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     recv_y_member = grouped_y[out_row : out_row + RECV_TILE, :]
                     expert_completion_tids[group_expert] = scatter_expert_tile(
                         recv_y_member, recv_meta_local, recv_r_route_out, routed_y_buf,
-                        group_expert, 0, group_max, group_ready,
+                        group_expert, 0, max_scheduled_rows, group_ready,
                     )
-            elif group_min > 0 and group_max <= TAIL_TILE and TAIL_AIC <= aic_count and TAIL_AIV <= aiv_count:
+            elif min_scheduled_rows > 0 and max_scheduled_rows <= TAIL_TILE and TAIL_AIC <= aic_count and TAIL_AIV <= aiv_count:
                 group_inputs_ready = pl.system.task_dummy(
                     deps=[gather_ready[(group_start + g) * TILES_PER_EXPERT] for g in range(EXPERT_GROUP_TILE)],
                 )
@@ -709,7 +740,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     recv_x_out, recv_scale_out, recv_w_out,
                     routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                     recv_count_out, grouped_y_tail,
-                    group_start, 0, group_max, group_inputs_ready,
+                    group_start, 0, max_scheduled_rows, group_inputs_ready,
                     TAIL_TILE, TAIL_INTER_K, TAIL_D_OUT_TILE, TAIL_D_OUT_TILE_ACT, EXPERT_GROUP_TILE, TAIL_TILE,
                 )
                 for member in pl.parallel(EXPERT_GROUP_TILE):
@@ -718,12 +749,17 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                     recv_y_member_tail = grouped_y_tail[out_row : out_row + TAIL_TILE, :]
                     expert_completion_tids[group_expert] = scatter_expert_tile(
                         recv_y_member_tail, recv_meta_local, recv_r_route_out, routed_y_buf,
-                        group_expert, 0, group_max, group_ready,
+                        group_expert, 0, max_scheduled_rows, group_ready,
                     )
             else:
                 for local_e in pl.parallel(group_start, group_start + EXPERT_GROUP_TILE):
                     tile_completion_tids = pl.array.create(TILES_PER_EXPERT, pl.TASK_ID)
-                    expert_rows = pl.cast(pl.read(recv_count_out, [local_e, 0]), pl.INDEX)
+                    # The device masks scheduled rows against each expert's actual receive count.
+                    expert_rows = pl.cast(RECV_MAX, pl.INDEX)
+                    if (NATIVE_SINGLE_REQUEST_HBG and output_tokens >= 0) or HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                        expert_rows = max_scheduled_rows
+                    if not NATIVE_SINGLE_REQUEST_HBG and HBG_PROGRAM_CONTEXT_LIMIT == 0:
+                        expert_rows = pl.cast(pl.read(recv_count_out, [local_e, 0]), pl.INDEX)
                     expert_tiles = (expert_rows + RECV_TILE - 1) // RECV_TILE
                     for tile in pl.parallel(expert_tiles):
                         tile_row = tile * RECV_TILE
@@ -842,6 +878,8 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
         # 1-based MoE call id for the shared flag windows (distinct from layer_id).
         moe_epoch: pl.Scalar[pl.INT32],
         output_tokens: pl.Scalar[pl.INT32],
+        previous_epoch: pl.Array[1, pl.TASK_ID],
+        global_token_bound: pl.Scalar[pl.INT32],
     ):
         """Write a cropped HC output, zeroing inactive rows unless output_tokens is negative."""
         # Non-output intermediates allocate locally, in their producer's scope.
@@ -853,7 +891,7 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
 
         ffn_out = pl.create_tensor([T, D], dtype=pl.BF16)
         with pl.scope():
-            _moe_tile(
+            completion = _moe_tile(
                 x_mixed,
                 norm_w, gate_w, gate_bias, tid2eid, input_ids,
                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
@@ -864,8 +902,10 @@ def make_moe(local_experts: int, *, enable_eplb: bool = False):
                 recv_meta, recv_x, recv_aux, recv_route,
                 arrived, data_arrived, routed_y_buf, combine_arrived,
                 eplb_mapping, eplb_replicas, eplb_source_rows, eplb_load, eplb_control,
-                layer_id, num_tokens, my_rank, moe_epoch, output_tokens,
+                layer_id, num_tokens, my_rank, moe_epoch, output_tokens, previous_epoch, global_token_bound,
             )
+            if NATIVE_SINGLE_REQUEST_HBG or HBG_PROGRAM_CONTEXT_LIMIT > 0:
+                previous_epoch[0] = completion
             hc_post(ffn_out, x_hc, post_ffn, comb_ffn, x_next, output_tokens, T_TILE=8)
 
 
@@ -952,6 +992,7 @@ def moe_test(
                     if row < num_tokens:
                         marker = pl.cast(1, pl.INT32)
                     pl.write(eplb_source_rows, [row], marker)
+    comm_epoch = pl.array.create(1, pl.TASK_ID)
     moe(
         x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
         norm_w, gate_w, gate_bias, tid2eid, input_ids,
@@ -965,6 +1006,7 @@ def moe_test(
         eplb_mapping, eplb_replicas, eplb_source_rows, eplb_load, eplb_control,
         layer_id, num_tokens, my_rank, moe_epoch,
         output_tokens,
+        comm_epoch, pl.const(N_RANKS * T, pl.INT32),
     )
     if finalize_moe == 1:
         cleared_tid = clear_moe_signals(x_next, arrived, data_arrived, combine_arrived)
