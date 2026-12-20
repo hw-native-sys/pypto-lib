@@ -1,6 +1,6 @@
 # DeepSeek V4.1 Flash batch-one decode
 
-One Ascend A5 tensor-parallel group serves one request. A step verifies the anchor and up to five proposals, accepts a prefix, runs the three-layer DSpark drafter and commits five Markov proposals. The default group has eight ranks. Groups of two and four use the same entry.
+One Ascend A5 tensor-parallel group serves one request. A step verifies the anchor and up to K proposals, accepts a prefix, runs the three-layer DSpark drafter and commits K Markov proposals. K defaults to five. The default group has eight ranks. Groups of two and four use the same entry.
 
 The target runs all 40 layers. Layers 0 and 1 use sliding-window attention. Layers 2, 8 and 14 produce fresh C2A caches and indices. Layer 20 produces the C1A cache and indices. Layers 24, 28, 32 and 36 refresh the C1A indices. Intervening layers reuse their family's cache and indices. Engram runs on layers 1 and 14. The drafter consumes the concatenated residual means after layers 36, 37 and 38.
 
@@ -33,13 +33,13 @@ See [kernel coverage and compiler limits](kernel_support.md) for the PyPTO and C
 
 The decode entry requests `host_build_graph` by default across TP2, TP4 and TP8. The embedding, HC, projection, MoE and mesh stages use PyPTO. Target sparse attention, index scoring and selection call the A5 kernels under `kernels/`.
 
-On the six-token TP8 NZ target with 384 routed experts, 24 reuse layers start with `mega_mesh_reuse_attn_tp8`. These are the first three reuse layers in each C2A group (layers 3–5, 9–11 and 15–17) and all 15 C1A reuse layers. This mixed kernel reduces the preceding MoE partial, updates the residual, computes the HC coefficients and runs attention through O-B. The residual entering layers 37, 38 and 39 is captured for DSpark immediately after this kernel. The following `mega_mesh_moe_tp8` consumes the attention partial and HC coefficients.
+On the six- or eight-token TP8 NZ target with 384 routed experts, 24 reuse layers start with `mega_mesh_reuse_attn_tp8`. These are the first three reuse layers in each C2A group (layers 3–5, 9–11 and 15–17) and all 15 C1A reuse layers. This mixed kernel reduces the preceding MoE partial, updates the residual, computes the HC coefficients and runs attention through O-B. The residual entering layers 37, 38 and 39 is captured for DSpark immediately after this kernel. The following `mega_mesh_moe_tp8` consumes the attention partial and HC coefficients.
 
 On other C1A and C2A reuse paths, `mega_qkv` assigns the 20 Q-A and eight KV projection tiles to one worker group. After Q-A normalization, `query_publish` computes Q-B and publishes the window cache in the same mixed launch. Target layers that compute indices or use sliding-window attention keep independent Q-A and KV projections. The drafter also uses separate projections except on the five-token TP8 NZ path with 128 draft experts, which fuses attention and MoE into two launches per layer.
 
 Sparse attention passes partial outputs and softmax statistics to the output projection, which merges the partitions and applies inverse RoPE.
 
-The embedding, attention output projection and MoE share a BF16 mesh with two alternating data banks. Each bank uses three completion counters. The six-row HC path sends three independent pairs of rows to each peer. Each pair has one sender per peer and increments its own counter on arrival. Embedding and the other HC shapes send the full active region and increment all three counters.
+The embedding, attention output projection and MoE share a BF16 mesh with two alternating data banks. Each bank uses one completion counter per target row pair, three at K=5 and four at K=7. Each pair has one sender per peer and increments its own counter on arrival. Embedding and the unpaired HC paths send the full active region and increment every counter in the bank.
 
 A reducer waits until its counter has accumulated one contribution from every peer for the current use of the bank. It sums BF16 partials in logical rank order in FP32 and rounds once to BF16. Embedding zero-fills the padded rows. Attention and MoE fuse the four-stream FP32 HC residual update into `mesh_reduce_hc_post`. Decode updates the logical rows and initializes residual scratch padding once before reuse. Standalone operators also update the padded residual streams with zero sublayer contribution.
 
@@ -54,7 +54,7 @@ Each rank runs 88 mesh exchanges per decode across TP2, TP4 and TP8 (two for tar
 Compile with `--greedy` when every row of the request uses greedy sampling.
 All ranks then exchange the winning target scores and token IDs and retain the first
 target BF16 logits row. The draft keeps its base logits on the vocabulary
-owner. Each of the five Markov steps exchanges winners after adding the
+owner. Each of the K Markov steps exchanges winners after adding the
 predecessor bias. Equal scores select the lowest global token ID.
 
 The default recurrent state includes dense proposal probabilities for
@@ -80,6 +80,8 @@ python3 -m pytest models/deepseek_v4_1_flash_lowlat/validation.py
 ```
 
 The distributed A5 operator entries are `comm_mesh.py`, `tp_embedding.py`, `o_proj_tp.py`, `moe_tp.py`, `engram.py` and `lm_head.py`. Each accepts `-p a5`, `--tp`, `-d` and `--compile-only`. The single-card `gate.py` entry checks target Top6 and draft Top3 selection and normalized weights against a Torch reference. It also checks compacted expert order, count and coefficients. The LM head entry checks target and draft logits and the padded exchange. The single-card `qkv_proj_rope.py` entry checks the packed window payload and scales byte for byte.
+
+To compile the experimental seven-proposal TP8 path, pass `--tp 8 --routed-layout nz --spec-tokens 7`. The default `--spec-tokens 5` keeps six target rows, five draft rows and one sparse attention pass. K=7 uses eight target rows and seven draft rows. The first eight of 32 clusters process a second partition to cover all 40 attention partitions. The mesh, expert buffers and sampling state are sized at compile time. Create fresh recurrent state when switching widths. A checkpoint trained with a five-token draft block can have a different acceptance rate at K=7.
 
 The full graph accepts `--weight-bank-size {1,40}` and `--draft-weight-bank-size {1,3}`. The default smoke fixture ties weights within each stack (1 target bank and 1 draft bank). For per-layer checkpoint weights, use `--weight-bank-size 40 --draft-weight-bank-size 3`. The default decode run reads back the recurrent state and checks the committed anchor, accepted IDs, draft tokens, confidences and proposal distributions across ranks.
 

@@ -16,6 +16,7 @@ from .comm_mesh import all_reduce_mesh_hc_post_collapse, mesh_local_buffers
 from .config import (
     B_DYN,
     BLOCK_SIZE,
+    DRAFT_ROUTE_SLOTS,
     DRAFT_T,
     DRAFT_WEIGHT_BANK_SIZE,
     DSPARK_DRAFT_LAYERS,
@@ -73,7 +74,7 @@ DSPARK_WINDOW = FLASH.sliding_window
 
 # tiling
 FUSE_DSPARK_TP8 = (
-    C.ROUTED_NZ and C.TP_SIZE == 8 and DRAFT_T == 5 and T_PAD == 16 and C.MOE_TOKENS == T_PAD
+    C.ROUTED_NZ and C.TP_SIZE == 8 and DRAFT_T in (5, 7) and T_PAD == 16 and C.MOE_TOKENS == T_PAD
     and D == 5120 and N_EXPERTS == 128 and TOPK == 3 and DSPARK_DRAFT_LAYERS == 3
     and C.LOCAL_H == 8 and C.LOCAL_O_GROUPS == 1 and C.LOCAL_O_WIDTH == 1024
     and C.MOE_INTER_LOCAL == 288 and C.W2_K == 320 and C.DSPARK_SWA_INDEX_WIDTH == 192
@@ -401,7 +402,7 @@ def dspark_drafter(
                     layer_shared_w3, layer_shared_s3,
                     moe_window, moe_signal, attention_hidden, partial_bf16,
                     pre_mix, moe_hc_mix, moe_workspace,
-                    win_ctx, sig_ctx, rank, attn_epoch, DRAFT_T, 16,
+                    win_ctx, sig_ctx, rank, attn_epoch, DRAFT_T, DRAFT_ROUTE_SLOTS,
                 )
 
         moe_post = moe_hc_mix[T_PAD : 2 * T_PAD, :]
@@ -457,7 +458,7 @@ def dspark_drafter(
                 shared_w3[weight_layer], layer_shared_w3_scale,
                 pre_mix, x_hc,
                 mesh_window, mesh_signal,
-                rank, 84 + 2 * layer, query_tokens, N_EXPERTS, TOPK, DRAFT_T, 16,
+                rank, 84 + 2 * layer, query_tokens, N_EXPERTS, TOPK, DRAFT_T, DRAFT_ROUTE_SLOTS,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq, layer + 1 < DSPARK_DRAFT_LAYERS, active_only=True,
                 fuse_attn_mesh=False,
                 x_hc_in=x_hc, attn_partial=moe_collapsed, attn_post_mix=attention_pre_mix, attn_residual_mix=moe_sq,

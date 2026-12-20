@@ -14,8 +14,8 @@ import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
 from .config import (
-    D, FLASH, MX_GROUP, ROUTED_INTER_TILE, ROUTED_W13_K_TILE, ROUTED_W13_N_TILE, ROUTED_W13_PANELS,
-    ROUTED_W2_N_TILE, ROUTED_W2_PANELS, T_PAD, W2_K,
+    D, DSPARK_INCLUDE_DIR, DSPARK_SPEC_TOKENS, FLASH, MX_GROUP, ROUTED_INTER_TILE, ROUTED_W13_K_TILE,
+    ROUTED_W13_N_TILE, ROUTED_W13_PANELS, ROUTED_W2_N_TILE, ROUTED_W2_PANELS, T_PAD, W2_K,
 )
 
 W13_K = ROUTED_W13_K_TILE
@@ -418,7 +418,7 @@ _NZ_SOURCE = Path(__file__).parent / "kernels" / "routed_nz.cpp"
 
 
 @pl.jit.extern(core_type="mixed", aic_source=_NZ_SOURCE, aiv_source=_NZ_SOURCE,
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
 def mega_moe_nz(
     x: pl.Tensor, sx: pl.Tensor, w13: pl.Tensor, s13: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor,
     ids: pl.Tensor, count: pl.Tensor, coeff: pl.Tensor, shared_x: pl.Tensor, shared_sx: pl.Tensor,
@@ -433,7 +433,7 @@ _MESH_MOE_SOURCE = Path(__file__).parent / "kernels" / "mega_mesh_moe_tp8.cpp"
 
 
 @pl.jit.extern(core_type="mixed", aic_source=_MESH_MOE_SOURCE, aiv_source=_MESH_MOE_SOURCE,
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
 def mega_mesh_moe_tp8(
     x_hc_in: pl.Tensor,
     attn_pre_mix: pl.Tensor,
@@ -474,11 +474,11 @@ def mega_mesh_moe_tp8(
 
 
 _DSPARK_MOE_SOURCE = Path(__file__).parent / "kernels" / "mega_dspark_moe_tp8.cpp"
-DSPARK_MOE_WORKSPACE_BYTES = 563712
+DSPARK_MOE_WORKSPACE_BYTES = 563712 if DSPARK_SPEC_TOKENS == 5 else 606720
 
 
 @pl.jit.extern(core_type="mixed", aic_source=_DSPARK_MOE_SOURCE, aiv_source=_DSPARK_MOE_SOURCE,
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
 def mega_dspark_moe_tp8(
     x_hc_in: pl.Tensor,
     attn_pre_mix: pl.Tensor,

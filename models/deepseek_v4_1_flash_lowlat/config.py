@@ -10,6 +10,7 @@
 
 import argparse
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal, Optional, Tuple
 
 import pypto.language as pl
@@ -238,16 +239,32 @@ FLASH = DeepSeekV41Config(
 )
 
 
+DSPARK_DRAFT_LAYERS = 3
+DSPARK_N_ROUTED_EXPERTS = 128
+DSPARK_NUM_EXPERTS_PER_TOK = 3
+
+_parser = argparse.ArgumentParser(add_help=False)
+_parser.add_argument("--tp", type=int, choices=(2, 4, 8))
+_parser.add_argument("--num-routed-experts", type=int, default=FLASH.n_routed_experts)
+_parser.add_argument("--draft-routed-experts", type=int, default=DSPARK_N_ROUTED_EXPERTS)
+_parser.add_argument("--weight-bank-size", type=int, choices=(1, FLASH.num_hidden_layers), default=1)
+_parser.add_argument("--draft-weight-bank-size", type=int, choices=(1, DSPARK_DRAFT_LAYERS), default=1)
+_parser.add_argument("--greedy", action="store_true")
+_parser.add_argument("--compact-greedy-proposals", action="store_true")
+_parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
+_parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
+_parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=5)
+_options = _parser.parse_known_args()[0]
+
 DECODE_BATCH = 1
-DSPARK_SPEC_TOKENS = 5
+DSPARK_SPEC_TOKENS = _options.spec_tokens
+# Include the selected width in the external kernel fingerprint.
+DSPARK_INCLUDE_DIR = Path(__file__).parent / "kernels" / f"k{DSPARK_SPEC_TOKENS}"
 DECODE_SEQ = DSPARK_SPEC_TOKENS + 1
 BLOCK_SIZE = 128
 C2A_STORAGE_ROWS = 64
 C1A_STORAGE_ROWS = 128
 COMPRESSED_POOL_UNIT_ROWS = 64
-DSPARK_DRAFT_LAYERS = 3
-DSPARK_N_ROUTED_EXPERTS = 128
-DSPARK_NUM_EXPERTS_PER_TOK = 3
 DSPARK_TARGET_LAYER_IDS = (37, 38, 39)
 DSPARK_LAST_TARGET_LAYER = DSPARK_TARGET_LAYER_IDS[-1]
 DSPARK_QUERY_WIDTH = DSPARK_SPEC_TOKENS
@@ -280,17 +297,6 @@ INDEX_POOL_BLOCKS_DYN = pl.dynamic("INDEX_POOL_BLOCKS_DYN")
 
 # Deployment dimensions.
 
-_parser = argparse.ArgumentParser(add_help=False)
-_parser.add_argument("--tp", type=int, choices=(2, 4, 8))
-_parser.add_argument("--num-routed-experts", type=int, default=FLASH.n_routed_experts)
-_parser.add_argument("--draft-routed-experts", type=int, default=DSPARK_N_ROUTED_EXPERTS)
-_parser.add_argument("--weight-bank-size", type=int, choices=(1, FLASH.num_hidden_layers), default=1)
-_parser.add_argument("--draft-weight-bank-size", type=int, choices=(1, DSPARK_DRAFT_LAYERS), default=1)
-_parser.add_argument("--greedy", action="store_true")
-_parser.add_argument("--compact-greedy-proposals", action="store_true")
-_parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
-_parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
-_options = _parser.parse_known_args()[0]
 GREEDY_DECODE = _options.greedy
 COMPACT_GREEDY_PROPOSALS = _options.compact_greedy_proposals
 WEIGHT_BANK_SIZE = _options.weight_bank_size
@@ -298,6 +304,8 @@ DRAFT_WEIGHT_BANK_SIZE = _options.draft_weight_bank_size
 ROUTED_NZ = _options.routed_layout == "nz"
 TP_SIZE = _options.tp if _options.tp is not None else (8 if ROUTED_NZ else 2)
 FUSE_QB_TOPK = _options.fuse_qb_topk
+if DSPARK_SPEC_TOKENS == 7 and TP_SIZE != 8:
+    _parser.error("--spec-tokens 7 requires --tp 8")
 if ROUTED_NZ and TP_SIZE != 8:
     _parser.error("--routed-layout nz requires --tp 8")
 WORLD_SIZE = TP_SIZE
@@ -314,6 +322,8 @@ MX_GROUP = 32
 T = DECODE_MAX_TOKENS
 T_PAD = (T + 15) // 16 * 16
 DRAFT_T = DSPARK_QUERY_WIDTH
+TARGET_ROUTE_SLOTS = (T * FLASH.num_experts_per_tok + 7) // 8 * 8
+DRAFT_ROUTE_SLOTS = (DRAFT_T * DSPARK_NUM_EXPERTS_PER_TOK + 7) // 8 * 8
 DRAFT_T_PAD = (DRAFT_T + 15) // 16 * 16
 LOCAL_H = FLASH.num_attention_heads // TP_SIZE
 LOCAL_O_GROUPS = FLASH.o_groups // TP_SIZE

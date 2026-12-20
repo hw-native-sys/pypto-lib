@@ -7,6 +7,7 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 #pragma once
+#include "dspark_width.hpp"
 
 #if defined(__DAV_VEC__)
 namespace pto {
@@ -491,19 +492,22 @@ __aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int pe
 
 using Signal = ND<int32_t, 1, 1, 32>;
 
+constexpr int MESH_GROUPS = (dspark::WIDTH + 1) / 2;
+
+template <bool Publish>
 __aicore__ inline void mesh_pair(Args args, int group, int strip,
                                  __gm__ float* pre_mix, __gm__ float* post_mix, __gm__ float* residual_mix) {
     int rank = static_cast<int>(args[RANK]);
     int epoch = static_cast<int>(args[EPOCH]);
     int bank = (epoch - 1) & 1;
     int laneRow = bank * 128;
-    int signalOffset = (bank * 3 + group) * 32;
+    int signalOffset = (bank * MESH_GROUPS + group) * 32;
     int start = group * 2;
     int col = strip * 256;
     auto window = data<BF>(args, MESH_WINDOW);
     auto signals = data<int32_t>(args, MESH_SIGNAL);
     auto partial = data<BF>(args, OUT) + start * 5120;
-    if (strip < 7) {
+    if (Publish && strip < 7) {
         int peer = strip >= rank ? strip + 1 : strip;
         refresh_peers(args[WIN_CTX], rank, peer);
         refresh_peers(args[SIG_CTX], rank, peer);
@@ -537,9 +541,11 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     Signal ready(signals + signalOffset);
     // Limit polling traffic to one idle receiver per row pair. TWAIT
     // refreshes its scalar line and MTE2 consumes the incoming payload.
-    if (strip == 7)
-        pto::comm::TWAIT(ready, ((epoch + 1) / 2) * 7, pto::comm::WaitCmp::GE);
-    SYNCALL<SyncCoreType::AIVOnly>();
+    if constexpr (Publish) {
+        if (strip == 7)
+            pto::comm::TWAIT(ready, ((epoch + 1) / 2) * 7, pto::comm::WaitCmp::GE);
+        SYNCALL<SyncCoreType::AIVOnly>();
+    }
 
     GlobalTensor<BF, Shape<1, 1, 8, 2, 256>, pto::Stride<655360, 655360, 81920, 5120, 1>> ranks(
         window + laneRow * 5120 + start * 5120 + col);
@@ -561,7 +567,7 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
 template <int Pitch, int Address>
 __aicore__ inline void quantize_norm(Args args, int col, Field x, Field sx) {
     // Reorder two pairs of group-32 scales per row into two MX_A_ZZ blocks.
-    // All fused mesh paths have at most six tokens. The scale transpose
+    // All fused mesh paths have at most eight tokens. The scale transpose
     // still needs a full 16-row group, including the eight zero rows.
     Vec<BF, 8, 128> normalized;
     Vec<int8_t, 8, 128> packed;
@@ -658,7 +664,17 @@ __aicore__ inline void packed_sinkhorn(Args args, int start, __gm__ float* next_
 __aicore__ inline void mesh_normalize(Args args, int v, int active, __gm__ float* pre, __gm__ float* post,
                                       __gm__ float* comb, __gm__ BF* bf16 = nullptr) {
     if (v < 60) {
-        mesh_pair(args, v / 20, v % 20, pre, post, comb);
+        // Keep four AIVs for clearing MIXES. At K=7 each row pair has 15 AIVs
+        // for 20 strips. Five non-senders reduce a second strip after the wait.
+        constexpr int workers = 60 / MESH_GROUPS;
+        const int group = v / workers, strip = v % workers;
+        mesh_pair<true>(args, group, strip, pre, post, comb);
+        if constexpr (MESH_GROUPS == 4) {
+            if (strip >= 8 && strip < 13) {
+                pipe_barrier(PIPE_ALL);
+                mesh_pair<false>(args, group, strip + 7, pre, post, comb);
+            }
+        }
     } else {
         Vec<float, 16, 32> zero;
         TASSIGN(zero, 0);

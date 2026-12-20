@@ -7,6 +7,7 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 // TP8 sharded target verification and rejection sampling. Launch 64 AIVs with sync_start.
+#include "dspark_width.hpp"
 #include "mega_tp8_args.hpp"
 
 #if defined(__DAV_VEC__)
@@ -42,7 +43,7 @@ __aicore__ inline void wait_peers(Args args, int round, int rows = 1) {
     dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
 }
 
-constexpr int ROWS = 6;
+constexpr int ROWS = dspark::WIDTH + 1;
 constexpr uint32_t ACCEPT_STREAM = 0x3569B3A9u;
 constexpr uint32_t CORRECTION_STREAM = 0x7114A26Du;
 constexpr uint32_t TARGET_STREAM = 0x5823A79Du;
@@ -245,7 +246,7 @@ __aicore__ inline uint64_t partial_sum(Args args, __gm__ BF* logits, int base, i
 __aicore__ inline __gm__ float* draft_row(Args args, __gm__ int32_t* proposal) {
     // Batch one has only slot zero. The offset already includes the state header.
     auto state = tensor_data<int32_t>(args, PROPOSAL_STATE);
-    return reinterpret_cast<__gm__ float*>(state + proposal[1] * (16 + 5 * VOCAB) + proposal[2]);
+    return reinterpret_cast<__gm__ float*>(state + proposal[1] * (16 + dspark::WIDTH * VOCAB) + proposal[2]);
 }
 
 __aicore__ inline float draw(Args args, int row, uint32_t stream) {

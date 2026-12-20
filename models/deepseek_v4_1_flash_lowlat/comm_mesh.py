@@ -31,7 +31,7 @@ from .quant import _quantize_mxfp8_activation, golden_mx_a_codes
 HC_MULT = FLASH.hc_mult
 MESH_WINDOW_ROWS = 2 * TP_SIZE * T_PAD
 MESH_CHUNK_COLS = 2560
-MESH_ROW_GROUPS = 3
+MESH_ROW_GROUPS = T // 2
 # Each data bank has one completion counter per pair of active rows.
 MESH_SIGNAL_ROWS = 2 * MESH_ROW_GROUPS
 MESH_REDUCE_TILE = 128

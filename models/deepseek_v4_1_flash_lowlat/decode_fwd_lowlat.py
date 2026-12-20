@@ -155,8 +155,8 @@ PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
 D = FLASH.hidden_size
 HC_MULT = FLASH.hc_mult
 WINDOW = FLASH.sliding_window
-FUSE_LM_VERIFY_TP8 = DECODE_BATCH == 1 and TP_SIZE == 8 and TARGET_ROWS == 6 and VOCAB == 129280
-FUSE_MARKOV_TP8 = DECODE_BATCH == 1 and TP_SIZE == 8 and DSPARK_QUERY_WIDTH == 5 and VOCAB == 129280
+FUSE_LM_VERIFY_TP8 = DECODE_BATCH == 1 and TP_SIZE == 8 and TARGET_ROWS in (6, 8) and VOCAB == 129280
+FUSE_MARKOV_TP8 = DECODE_BATCH == 1 and TP_SIZE == 8 and DSPARK_QUERY_WIDTH in (5, 7) and VOCAB == 129280
 
 
 @pl.jit(auto_scope=False)
@@ -1033,6 +1033,7 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("--start-pos", type=int, default=2, help="committed prefix length in the fixture")
+    parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=5)
     parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
     parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
     parser.add_argument("--tp", type=int, choices=(2, 4, 8), default=TP_SIZE)

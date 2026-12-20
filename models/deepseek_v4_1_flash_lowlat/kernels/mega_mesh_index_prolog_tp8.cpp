@@ -7,6 +7,7 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 // TP8 deferred MoE mesh and joint attention/index projections for up to six live rows.
+#include "dspark_width.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 
@@ -21,7 +22,7 @@ enum Arg {
 };
 static_assert(WINDOW == 20 && OUT == 23 && RESIDUAL == 24 && QUERY == 25 && WORKSPACE == 30);
 static_assert(WIN_CTX == 31 && SIG_CTX == 32 && RANK == 33 && EPOCH == 34 && TOKENS == 35);
-constexpr int MAX_T = 6;
+constexpr int MAX_T = dspark::WIDTH + 1;
 static_assert(MAX_T <= 8);
 constexpr int aligned(int bytes) { return (bytes + 511) & ~511; }
 enum Field {
@@ -52,7 +53,7 @@ constexpr int WEIGHT_SUM = 32768;
 constexpr int WEIGHT_FLAG = 7;
 // FIX can deliver Q-B while Sinkhorn is still using UB [0, 9856).
 constexpr int QB_ACC = 32768;
-static_assert(9472 + 6 * 16 * 4 <= QB_ACC && QB_ACC + 16 * 128 * 4 <= 240 * 1024);
+static_assert(9472 + MAX_T * 16 * 4 <= QB_ACC && QB_ACC + 16 * 128 * 4 <= 240 * 1024);
 
 #if defined(__DAV_CUBE__)
 constexpr int QKV_X_BASE = 337920;

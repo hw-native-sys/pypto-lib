@@ -161,9 +161,9 @@ void compactVF(typename Active::TileDType __out__ ids, typename Coeff::TileDType
         vgather2(expert, ix, lane, live);
         vgather2(value, weights, lane, live);
 #pragma unroll
-        for (uint16_t i = 0; i < 6; ++i) {
+        for (uint16_t i = 0; i < Ids::Cols / 8; ++i) {
             MaskReg row;
-            vcmps_eq(row, token, uint32_t(5 - i), live);
+            vcmps_eq(row, token, uint32_t(Ids::Cols / 8 - 1 - i), live);
             vscatter(lane, map, expert, row);
             mem_bar(VST_VST);
         }

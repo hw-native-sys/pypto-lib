@@ -7,7 +7,8 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 // DSpark TP8 attention mesh, HC update, Top3 routing and shared/routed expert projections.
-// Launch with 32 mixed clusters and sync_start=True. The SLOTS scalar is fixed at 16.
+// Launch with 32 mixed clusters and sync_start=True.
+#include "dspark_width.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 
@@ -22,9 +23,11 @@ static_assert(MESH_WINDOW == 20 && RESIDUAL == 22 && OUT == 23 && WORKSPACE == 2
 static_assert(WIN_CTX == 27 && SIG_CTX == 28 && SLOTS == 32);
 constexpr int N_EXPERTS = 128;
 constexpr uint16_t TOPK = 3;
-constexpr int DRAFT_SLOTS = 16;
-static_assert(5 * TOPK <= DRAFT_SLOTS && N_EXPERTS == 4 * 32);
+constexpr int DRAFT_SLOTS = dspark::WIDTH == 5 ? 16 : 24;
+static_assert(dspark::WIDTH * TOPK <= DRAFT_SLOTS && N_EXPERTS == 4 * 32);
 constexpr bool PRELOADED = true;
+constexpr int ROUTE_LANES = (dspark::WIDTH + 1) * 8;
+static_assert(ROUTE_LANES <= 64);
 #if defined(__DAV_CUBE__)
 constexpr int SHARED_X_OFFSET = 0;
 #endif
@@ -51,10 +54,10 @@ enum Field {
     UP = GATE + 16 * 320 * 2,
     MIXES = UP + 16 * 320 * 2,
     ROW_IDS = MIXES + 64 * 32 * 4,
-    ROW_WEIGHTS = ROW_IDS + aligned(6 * 8 * 4)
+    ROW_WEIGHTS = ROW_IDS + aligned(ROUTE_LANES * 4)
 };
-constexpr int WORKSPACE_BYTES = ROW_WEIGHTS + aligned(6 * 8 * 4) + 512;
-static_assert(WORKSPACE_BYTES == 563712 && LOGITS % 512 == 0 && MIXES % 512 == 0);
+constexpr int WORKSPACE_BYTES = ROW_WEIGHTS + aligned(ROUTE_LANES * 4) + 512;
+static_assert(WORKSPACE_BYTES == (dspark::WIDTH == 5 ? 563712 : 606720) && LOGITS % 512 == 0 && MIXES % 512 == 0);
 static_assert(2 * 16 * 512 * 2 <= 65536 && 2 * 512 * 32 * 2 <= 65536);
 template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field field);
 } // namespace
@@ -213,9 +216,9 @@ void compactDraftVF(typename Active::TileDType __out__ ids, typename Coeff::Tile
         vgather2(expert, ix, lane, live);
         vgather2(value, weights, lane, live);
 #pragma unroll
-        for (uint16_t i = 0; i < 6; ++i) {
+        for (uint16_t i = 0; i < Ids::Cols / 8; ++i) {
             MaskReg row;
-            vcmps_eq(row, token, uint32_t(5 - i), live);
+            vcmps_eq(row, token, uint32_t(Ids::Cols / 8 - 1 - i), live);
             vscatter(lane, map, expert, row);
             mem_bar(VST_VST);
         }
@@ -230,16 +233,15 @@ void compactDraftVF(typename Active::TileDType __out__ ids, typename Coeff::Tile
         vselr(owner, prefix, earliest);
         vshls(offset, owner, 4, live, MODE_ZEROING);
         vadd(offset, offset, token, live, MODE_ZEROING);
-        static_assert(Active::Cols == 16);
-        vcmps_lt(unique, prefix, 16u, unique);
-        vcmps_lt(live, owner, 16u, live);
+        vcmps_lt(unique, prefix, uint32_t(Active::Cols), unique);
+        vcmps_lt(live, owner, uint32_t(Active::Cols), live);
         vscatter(expert, index, prefix, unique);
         vscatter(value, out, offset, live);
         vector_u32 last;
         vbr(last, 63u);
         vselr(prefix, prefix, last);
         vector_u32 limit;
-        vbr(limit, 16u);
+        vbr(limit, uint32_t(Active::Cols));
         vmin(prefix, prefix, limit, all, MODE_ZEROING);
         vsts(prefix, size, 0, NORM_B32, all);
     }
@@ -445,15 +447,15 @@ __aicore__ inline void shared_swiglu(Args args, int panel, int active) {
 
 template <int Slots>
 __aicore__ inline void compact(Args args, int active) {
-    Vec<int32_t, 1, 48> rows;
-    Vec<float, 1, 48> weights;
+    Vec<int32_t, 1, ROUTE_LANES> rows;
+    Vec<float, 1, ROUTE_LANES> weights;
     Vec<uint32_t, 1, N_EXPERTS> first;
     Vec<int32_t, 1, Slots> ids;
     Vec<float, Slots, 16> coeff;
     Vec<int32_t, 1, 64> prefix;
     Tile<TileType::Vec, int32_t, 1, 8, BLayout::RowMajor, 1, 1> count;
-    load_vec<int32_t, 1, 48>(rows, 0, data<int32_t>(args, ROW_IDS));
-    load_vec<float, 1, 48>(weights, 256, data<float>(args, ROW_WEIGHTS));
+    load_vec<int32_t, 1, ROUTE_LANES>(rows, 0, data<int32_t>(args, ROW_IDS));
+    load_vec<float, 1, ROUTE_LANES>(weights, 256, data<float>(args, ROW_WEIGHTS));
     TASSIGN(first, 512);
     TASSIGN(ids, 2048);
     TASSIGN(coeff, 2560);
@@ -510,7 +512,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     int worker = get_block_idx(args);
     int workers = get_block_num(args);
     int active = static_cast<int>(args[TOKENS]);
-    active = active < 0 ? 0 : (active > 6 ? 6 : active);
+    active = active < 0 ? 0 : (active > dspark::WIDTH + 1 ? dspark::WIDTH + 1 : active);
 #if defined(__DAV_CUBE__)
     cube_prolog(args, worker, active);
 #elif defined(__DAV_VEC__)
@@ -524,8 +526,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     auto count = data<int32_t>(args, COUNT);
     auto ids = data<int32_t>(args, IDS);
     dcci(count, cache_line_t::SINGLE_CACHE_LINE);
-    static_assert(DRAFT_SLOTS * sizeof(int32_t) == 64 && IDS % 64 == 0 && COUNT % 64 == 0);
-    dcci(ids, cache_line_t::SINGLE_CACHE_LINE);
+    static_assert(IDS % 64 == 0 && COUNT % 64 == 0);
+    for (int i = 0; i < DRAFT_SLOTS; i += 16)
+        dcci(ids + i, cache_line_t::SINGLE_CACHE_LINE);
     dsb(DSB_DDR);
     int used = count[0];
     W13Pipe w13(nullptr, 0, 0);

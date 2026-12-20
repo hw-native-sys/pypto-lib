@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""V4.1 DSpark five-step Markov sampling."""
+"""V4.1 DSpark Markov sampling."""
 
 from pathlib import Path
 
@@ -18,6 +18,7 @@ from .comm_mesh import mesh_local_buffers
 from .config import (
     DECODE_BATCH,
     DECODE_SEQ,
+    DSPARK_INCLUDE_DIR,
     DSPARK_MARKOV_RANK,
     DSPARK_QUERY_WIDTH,
     FLASH,
@@ -60,19 +61,20 @@ MARKOV_SHARD_PAD = (VOCAB_PER_TP + 2 * VOCAB_TILE - 2) // VOCAB_TILE * VOCAB_TIL
 MARKOV_HALF_TILE = VOCAB_TILE // 2
 MARKOV_EMBED_ROWS = pl.dynamic("MARKOV_EMBED_ROWS")
 
-if (D, MARKOV_RANK, DSPARK_QUERY_WIDTH) != (5120, 256, 5):
-    raise ValueError("Markov recurrence requires hidden_size=5120, rank=256, and five steps")
+if (D, MARKOV_RANK) != (5120, 256) or DSPARK_QUERY_WIDTH not in (5, 7):
+    raise ValueError("Markov recurrence requires hidden_size=5120, rank=256, and five or seven steps")
 if VOCAB % PROPOSAL_PANEL_WIDTH:
     raise ValueError("Markov probability panels must cover the vocabulary exactly")
 if VOCAB % VOCAB_TILE != 0:
     raise ValueError("Markov recurrence requires complete 256-column vocabulary panels")
 
 
+# Keep the original kernel name in existing K=5 profiles. The selected header sets the step count.
 _MARKOV_SOURCE = Path(__file__).parent / "kernels" / "mega_markov_5step_tp8.cpp"
 
 
 @pl.jit.extern(core_type="mixed", aic_source=_MARKOV_SOURCE, aiv_source=_MARKOV_SOURCE,
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
 def mega_markov_5step_tp8(
     base_shard: pl.Tensor,
     head_hidden: pl.Tensor,
@@ -100,7 +102,7 @@ def mega_markov_5step_tp8(
     sig_ctx: pl.Scalar[pl.INT64],
     rank: pl.Scalar[pl.INT32],
 ):
-    """Sample and commit five TP8 Markov proposals for unfiltered requests."""
+    """Sample and commit TP8 Markov proposals for unfiltered requests."""
     ...
 
 
@@ -153,7 +155,7 @@ def _store_markov_confidence(
     step: pl.Scalar[pl.INDEX],
     embedding_row: pl.Scalar[pl.INDEX],
 ):
-    hidden_vec_tile = pl.load(hidden, [row * 5 + step, 0], [1, D], target_memory=pl.Mem.Vec)
+    hidden_vec_tile = pl.load(hidden, [row * DSPARK_QUERY_WIDTH + step, 0], [1, D], target_memory=pl.Mem.Vec)
     hidden_vec = pl.reshape(hidden_vec_tile, [D])
     embedding_vec_tile = pl.load(embed, [embedding_row, 0], [1, 256], target_memory=pl.Mem.Vec)
     embedding_vec = pl.reshape(embedding_vec_tile, [256])
@@ -533,7 +535,7 @@ def markov_propose_resident(
     signal: pld.DistributedTensor, history: pl.Tensor, rank: pl.Scalar[pl.INT32],
     ranks: pl.constexpr, retain: pl.constexpr,
 ):
-    """Keep the two aligned TP8 weight panels resident through five greedy steps."""
+    """Keep the two aligned TP8 weight panels resident through all greedy steps."""
     hidden = pl.reshape(head_hidden, [DSPARK_QUERY_WIDTH, D])
     embedding = pl.create_tensor([DSPARK_QUERY_WIDTH * 16, MARKOV_RANK], dtype=pl.BF16)
     # The outgoing rows are private to their publishers and follow the local reductions.
@@ -815,7 +817,7 @@ def markov_propose(
 
         scores_grid = pl.reshape(scores, [batch * (VOCAB // ARGMAX_WIDTH_TILE), ARGMAX_WIDTH_TILE])
         selected = pl.create_tensor([batch, 8], dtype=pl.INT32)
-        confidence_state = pl.create_tensor([batch, 80], dtype=pl.FP32)
+        confidence_state = pl.create_tensor([batch, DSPARK_QUERY_WIDTH * 16], dtype=pl.FP32)
         for worker in pl.spmd(request_workers, name_hint="markov_proposal_sample"):
             _markov_sample_body(
                 scores_grid, masses, weights, temperatures, seeds, first_positions,
@@ -867,7 +869,7 @@ def markov_filtered_fallback_tp8(
     handled: pl.Tensor[[8], pl.INT32],
     guard_task: pl.Scalar[pl.TASK_ID],
 ):
-    """Exchange TP8 logits, sample five filtered proposals and commit them on one AIV."""
+    """Exchange TP8 logits, sample filtered proposals and commit them on one AIV."""
     hidden = pl.reshape(head_hidden, [DSPARK_QUERY_WIDTH, D])
     base_logits = pl.create_tensor([LOGIT_ROWS, VOCAB], dtype=pl.FP32)
     base = pl.reshape(base_logits, [1, LOGIT_ROWS * VOCAB])

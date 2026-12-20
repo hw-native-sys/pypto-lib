@@ -22,6 +22,7 @@ import pypto.language.distributed as pld
 from pypto.runtime import pto_isa_include_dir
 
 from .comm_mesh import mesh_local_buffers
+from .config import DSPARK_INCLUDE_DIR
 from .config import FLASH as M
 
 # model config
@@ -814,7 +815,7 @@ def normalize_markov_row(
 
 
 @pl.jit.extern(core_type="aiv", source=Path(__file__).parent / "kernels" / "mega_lm_verify_tp8.cpp",
-               include_dirs=(pto_isa_include_dir(),))
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR))
 def mega_lm_verify_tp8(
     shard: pl.Tensor,
     active_widths: pl.Tensor,

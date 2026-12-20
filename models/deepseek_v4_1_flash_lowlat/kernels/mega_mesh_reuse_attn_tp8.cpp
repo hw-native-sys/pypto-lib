@@ -7,6 +7,7 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 // TP8 MoE mesh, HC update and reuse attention through the O-B partial.
+#include "dspark_width.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 
@@ -35,14 +36,14 @@ enum Field {
     KV_PROJ = QB_SX + aligned(16 * 40),
     QUERY = KV_PROJ + 16 * 512 * 2,
     PARTS = QUERY + 16 * 4096 * 2,
-    PAYLOAD = PARTS + 30 * 4224 * 4,
+    PAYLOAD = PARTS + (dspark::WIDTH + 1) * 5 * 4224 * 4,
     SCALES = PAYLOAD + 16 * 4096,
     QUANT = SCALES + 16 * 128,
     SCALES_B = QUANT + 16 * 1024,
     MIXES = SCALES_B + 16 * 32
 };
 static_assert(PARTS % 512 == 0);
-static_assert(MIXES + 64 * 32 * 4 + 512 == 1080832);
+static_assert(MIXES + 64 * 32 * 4 + 512 == (dspark::WIDTH == 5 ? 1080832 : 1249792));
 template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field field);
 
 #if defined(__DAV_CUBE__)

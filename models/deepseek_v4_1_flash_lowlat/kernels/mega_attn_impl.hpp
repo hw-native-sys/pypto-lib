@@ -9,6 +9,7 @@
 #pragma once
 
 // TP8 sparse attention, inverse RoPE and MXFP8 output projections.
+#include "dspark_width.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -710,7 +711,7 @@ template <int K, int Base = ACT_BASE, int ScaleBase = SACT_BASE, int LiveRows = 
 __aicore__ inline void load_activation(Mat<16, K>& a, ScaleA<K>& sa, __gm__ F8* x, __gm__ E8* scales) {
     TASSIGN(a, Base);
     TASSIGN(sa, ScaleBase);
-    // The fused paths use at most six rows. Retain the 16-row NZ pitch
+    // The fused paths use at most eight rows. Retain the 16-row NZ pitch
     // expected by TEXTRACT and the original group-32 scale layout.
     Tile<TileType::Mat, F8, 16, K, BLayout::ColMajor, LiveRows, K, SLayout::RowMajor, 512> live;
     TASSIGN(live, Base);
@@ -791,6 +792,14 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
     if (active)
         gather::finish();
+    // Eight rows need 40 partitions. Reuse the first eight clusters after
+    // their gather handshake has drained, keeping the O-A panels resident.
+    if constexpr (dspark::WIDTH == 7) {
+        if (worker + workers < args[TOKENS] * PART_COUNT) {
+            gather::start(args, (worker + workers) / PART_COUNT);
+            gather::finish();
+        }
+    }
     set_ctrl(sbitset0(saved_ctrl, pto::MAD_MODE_BIT));
     sync_mix();
 
@@ -935,6 +944,11 @@ __aicore__ inline void vector_project(Args args, int worker, int workers) {
         gather::attend_vector<KvReady>(args, worker, lane);
     else
         OnIdleGather::run(args, worker, lane);
+    if constexpr (dspark::WIDTH == 7) {
+        // Only the first partition per worker can use prefetched KV.
+        if (worker + workers < rows * PART_COUNT)
+            gather::attend_vector<false>(args, worker + workers, lane);
+    }
     sync_mix();
 
     // Phase 1. Merge five partitions, inverse-rotate the final strip and quantize.

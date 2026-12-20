@@ -62,6 +62,7 @@ def exact_fp8_bytes(actual, expected, **kwargs):
 def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_sources=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
+    parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=5)
     parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
     parser.add_argument("--tp", choices=(2, 4, 8), type=int, default=TP_SIZE)
     parser.add_argument("-d", "--device", default=",".join(map(str, range(TP_SIZE))))
@@ -287,7 +288,8 @@ def test_decode_publication():
     meta[..., state.STATE_DRAFT_COUNT] = width
     probs = meta[..., state.STATE_PROPOSAL_START:].view(torch.float32).unflatten(-1, (width, VOCAB))
     probs.fill_(1 / VOCAB)
-    tokens = torch.tensor([0, 106083, 113050, 56688, 92283, 90643]).repeat(2, 1, 1)
+    expected = [0, 106083, 113050, 56688, 92283, 90643, 12914, 39036]
+    tokens = torch.tensor(expected[:width + 1]).repeat(2, 1, 1)
     committed = torch.ones(2, 1, dtype=torch.int32)
     outputs = dict(state_meta=meta, state_tokens=tokens, draft_ids=tokens[..., 1:].clone(),
                    accepted_counts=committed.clone(), confidences=torch.full((2, 1, width), 0.5),

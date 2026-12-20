@@ -33,6 +33,8 @@ from .config import (
 )
 from .config import (
     COMPRESSED_CACHE_BYTES,
+    DSPARK_INCLUDE_DIR,
+    DSPARK_SPEC_TOKENS,
     LOCAL_H,
     LOCAL_O_GROUPS,
     LOCAL_O_WIDTH,
@@ -82,11 +84,12 @@ MERGE_STRIP_SCALE_BYTES = T_PAD * MERGE_STRIP_SCALE_GROUPS
 
 
 _MESH_REUSE_SOURCE = Path(__file__).parent / "kernels" / "mega_mesh_reuse_attn_tp8.cpp"
-MESH_REUSE_WORKSPACE_BYTES = 1080832
+MESH_REUSE_WORKSPACE_BYTES = 1080832 if DSPARK_SPEC_TOKENS == 5 else 1249792
+GATHER_PASSES = 1 if DSPARK_SPEC_TOKENS == 5 else 2
 
 
 @pl.jit.extern(core_type="mixed", aic_source=_MESH_REUSE_SOURCE, aiv_source=_MESH_REUSE_SOURCE,
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
 def mega_mesh_reuse_attn_tp8(
     attention_hidden: pl.Tensor,
     moe_hc_mix: pl.Tensor,
@@ -135,7 +138,7 @@ _MEGA_O_SOURCE = Path(__file__).parent / "kernels" / "mega_o_proj_tp8.cpp"
 
 
 @pl.jit.extern(core_type="mixed", aic_source=_MEGA_ATTN_SOURCE, aiv_source=_MEGA_ATTN_SOURCE,
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
 def _mega_attn_o_ab_tp8(
     query: pl.Tensor,
     window: pl.Tensor,
@@ -526,7 +529,7 @@ def mega_sparse_attn_o_proj_hc_post(
     workers = pl.system.available_cluster_count()
     use_mega = pl.cast(0, pl.INT32)
     if compressed_keys == MEGA_ATTN_KEYS:
-        if num_tokens > 0 and num_tokens * 5 <= workers:
+        if num_tokens > 0 and num_tokens * 5 <= workers * GATHER_PASSES:
             use_mega = pl.cast(1, pl.INT32)
         # Keep the inspection buffer live across the runtime branch.
         partials_rows = pl.max(1, num_tokens * 5 * use_mega)

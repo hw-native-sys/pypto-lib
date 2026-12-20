@@ -9,6 +9,7 @@
 #pragma once
 
 // The three entry points supply their argument indices and FP8 payload offsets.
+#include "dspark_width.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -552,7 +553,8 @@ constexpr int W2_EXPAND_BASE = W2_RAW_BASE + W2_DEPTH * W2_RAW_BYTES, W2_EXPAND_
 constexpr int EXPAND_BANKS = 3;
 constexpr int SUM_BASE = W2_EXPAND_BASE + EXPAND_BANKS * W2_EXPAND_BYTES;
 constexpr int COEFF_BASE = SUM_BASE + OUT_BYTES;
-constexpr int ROUNDED_BASE = COEFF_BASE + 40 * 16 * sizeof(float);
+constexpr int MAX_SLOTS = dspark::WIDTH == 5 ? 40 : 48;
+constexpr int ROUNDED_BASE = COEFF_BASE + MAX_SLOTS * 16 * sizeof(float);
 constexpr int BLANK_BASE = ROUNDED_BASE + PER_LANE * 160 * sizeof(bfloat16_t);
 constexpr int BLANK_BYTES = 32 * 160;
 static_assert(W2_EXPAND_BASE == 76800 && 5 * 161 * 32 <= W2_EXPAND_BYTES);
@@ -773,9 +775,10 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
     // Load coefficients once per lane with live output rows and a W2 panel.
     if (used > 0 && live_rows > 0 && worker < 32) {
         using ShapeT = pto::Shape<1, 1, 1, -1, 16>;
-        using Pitch = pto::Stride<640, 640, 640, 16, 1>;
+        constexpr int stride = MAX_SLOTS * 16;
+        using Pitch = pto::Stride<stride, stride, stride, 16, 1>;
         GlobalTensor<float, ShapeT, Pitch> gm(data<float>(args, COEFF), ShapeT(1, 1, 1, used, 16), Pitch());
-        Tile<TileType::Vec, float, 40, 16, BLayout::RowMajor, -1, 16> factors(used);
+        Tile<TileType::Vec, float, MAX_SLOTS, 16, BLayout::RowMajor, -1, 16> factors(used);
         TASSIGN(factors, COEFF_BASE);
         TLOAD(factors, gm);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID6);

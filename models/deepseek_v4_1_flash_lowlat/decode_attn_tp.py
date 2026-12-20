@@ -29,6 +29,7 @@ from .config import (
     CACHE_ROWS_DYN,
     CMP_BLOCKS_DYN,
     COMPRESSED_CACHE_BYTES,
+    DSPARK_INCLUDE_DIR,
     FUSE_QB_TOPK,
     INDEX_BLOCKS_DYN,
     INDEX_CACHE_GROUP,
@@ -437,7 +438,7 @@ MESH_INDEX_WORKSPACE_BYTES = 522240
 
 
 @pl.jit.extern(core_type="mixed", aic_source=_MESH_INDEX_SOURCE, aiv_source=_MESH_INDEX_SOURCE,
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
 def mega_mesh_index_prolog_tp8(
     attention_hidden: pl.Tensor,
     moe_hc_mix: pl.Tensor,

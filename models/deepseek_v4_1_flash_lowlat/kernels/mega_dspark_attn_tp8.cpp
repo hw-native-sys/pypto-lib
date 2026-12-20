@@ -8,6 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 // DSpark TP8 draft attention through the O-B partial. Launch 32 mixed clusters with sync_start=True.
 // OUT carries the previous MoE partial on layers 1 and 2. Layer 0 only reads the embedding and pre-mix.
+#include "dspark_width.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 
@@ -22,7 +23,7 @@ enum Arg {
 };
 static_assert(WINDOW == 23 && OUT == 26 && RESIDUAL == 27 && WORKSPACE == 29);
 static_assert(WIN_CTX == 30 && SIG_CTX == 31 && RANK == 32 && EPOCH == 33 && TOKENS == 34 && DO_MESH == 35);
-constexpr int DRAFT_T = 5;
+constexpr int DRAFT_T = dspark::WIDTH;
 
 constexpr int aligned(int bytes) { return (bytes + 511) & ~511; }
 enum Field {
@@ -86,7 +87,7 @@ constexpr int SLOTS_UB = 9216;
 constexpr int SINK_UB = 10240;
 constexpr int VALUE_UB = 12288;
 constexpr int RESULT_UB = VALUE_UB + 3 * 4 * 512 * 4;
-static_assert(64 * 3 == 192 && DRAFT_T <= 6 && QUERY_L1 == 196608 && PROB_L1 == 212992);
+static_assert(64 * 3 == 192 && DRAFT_T <= 8 && QUERY_L1 == 196608 && PROB_L1 == 212992);
 static_assert(PROB_L1 + 3 * 16 * 64 * 2 <= 512 * 1024);
 static_assert(SCORE_UB + 3 * 4 * 64 * 4 <= PROB_UB && PROB_UB + 3 * 5 * 64 * 2 <= STATE_UB);
 static_assert(STATE_UB + 3 * 64 * 4 <= SLOTS_UB && SLOTS_UB + 192 * 4 <= SINK_UB);

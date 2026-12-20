@@ -38,6 +38,7 @@ from .config import (
     ROUTED_W2_PANEL_BYTES,
     ROUTED_W2_PANELS,
     T,
+    TARGET_ROUTE_SLOTS,
     T_PAD,
     TP_SIZE,
     W2_K,
@@ -76,6 +77,7 @@ OUT_TILE = ROUTED_W2_N_TILE
 MIX_HC = FLASH.mix_hc
 CASE_EXPERTS = 8
 TOPK = FLASH.num_experts_per_tok
+MESH_MOE_WORKSPACE_BYTES = 737280 if T == 6 else 780288
 
 
 @pl.jit.inline(auto_scope=False)
@@ -166,7 +168,7 @@ def moe_tp(
 ):
     if fuse_attn_mesh:
         partial_bf16 = attn_partial
-        workspace = pl.create_tensor([737280], dtype=pl.UINT8)
+        workspace = pl.create_tensor([MESH_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         win_ctx = pld.get_comm_ctx(mesh_window)
         sig_ctx = pld.get_comm_ctx(mesh_signal)
         local_window, local_signal = mesh_local_buffers(mesh_window, mesh_signal)
@@ -309,8 +311,8 @@ def moe_rank(
     shared_s3: pl.Tensor[[(D // 32), MOE_INTER_LOCAL], pl.FP8E8M0],
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
-    route_ids: pl.Out[pl.Tensor[[1, 40], pl.INT32]],
-    route_coeff: pl.Out[pl.Tensor[[40, T_PAD], pl.FP32]],
+    route_ids: pl.Out[pl.Tensor[[1, TARGET_ROUTE_SLOTS], pl.INT32]],
+    route_coeff: pl.Out[pl.Tensor[[TARGET_ROUTE_SLOTS, T_PAD], pl.FP32]],
     route_count: pl.Out[pl.Tensor[[1], pl.INT32]],
     tail_scales: pl.Out[pl.Tensor[[2, 32], pl.FP8E8M0]],
     next_mix: pl.Out[pl.Tensor[[T_PAD, HC_MULT], pl.FP32]],
@@ -324,7 +326,7 @@ def moe_rank(
     output, ids, coeff, count, shared_scales, routed_scales, _ = moe_tp(
         residual, mix, function, scale, base, norm, gate_w, bias, w13, s13, w2, s2,
         shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3, next_mix, output,
-        mesh_window, mesh_signal, rank, 1, T, CASE_EXPERTS, TOPK, T, 40,
+        mesh_window, mesh_signal, rank, 1, T, CASE_EXPERTS, TOPK, T, TARGET_ROUTE_SLOTS,
         collapsed, squares, collapsed, squares, True, active_only=False, fuse_attn_mesh=False,
         x_hc_in=residual, attn_partial=collapsed, attn_post_mix=mix, attn_residual_mix=squares,
         moe_hc_mix=mix, skip_moe_mesh=False,
@@ -343,7 +345,7 @@ def moe_rank(
     moe_tp(
         output, next_mix, function, scale, base, norm, gate_w, bias, w13, s13, w2, s2,
         shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3, decode_mix, decode_output,
-        mesh_window, mesh_signal, rank, 2, 1, CASE_EXPERTS, TOPK, 1, 40,
+        mesh_window, mesh_signal, rank, 2, 1, CASE_EXPERTS, TOPK, 1, TARGET_ROUTE_SLOTS,
         collapsed, squares, decode_collapsed, decode_sq, True, active_only=True, fuse_attn_mesh=False,
         x_hc_in=residual, attn_partial=collapsed, attn_post_mix=mix, attn_residual_mix=squares,
         moe_hc_mix=mix, skip_moe_mesh=False,
@@ -376,8 +378,8 @@ def moe_test(
     shared_s2: pl.Tensor[[TP_SIZE, (W2_K // 32), D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[TP_SIZE, D, MOE_INTER_LOCAL], pl.FP8E4M3FN],
     shared_s3: pl.Tensor[[TP_SIZE, (D // 32), MOE_INTER_LOCAL], pl.FP8E8M0],
-    route_ids: pl.Out[pl.Tensor[[TP_SIZE, 1, 40], pl.INT32]],
-    route_coeff: pl.Out[pl.Tensor[[TP_SIZE, 40, T_PAD], pl.FP32]],
+    route_ids: pl.Out[pl.Tensor[[TP_SIZE, 1, TARGET_ROUTE_SLOTS], pl.INT32]],
+    route_coeff: pl.Out[pl.Tensor[[TP_SIZE, TARGET_ROUTE_SLOTS, T_PAD], pl.FP32]],
     route_count: pl.Out[pl.Tensor[[TP_SIZE, 1], pl.INT32]],
     tail_scales: pl.Out[pl.Tensor[[TP_SIZE, 2, 32], pl.FP8E8M0]],
     next_mix: pl.Out[pl.Tensor[[TP_SIZE, T_PAD, HC_MULT], pl.FP32]],

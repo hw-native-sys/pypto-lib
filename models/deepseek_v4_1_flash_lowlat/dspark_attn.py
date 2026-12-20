@@ -18,6 +18,7 @@ from pypto.runtime import pto_isa_include_dir
 
 from .config import (
     DRAFT_T,
+    DSPARK_INCLUDE_DIR,
     DSPARK_SWA_INDEX_WIDTH,
     FLASH,
     LOCAL_H,
@@ -53,7 +54,7 @@ DSPARK_ATTN_WORKSPACE_BYTES = 901632
 
 
 @pl.jit.extern(core_type="mixed", aic_source=_DSPARK_ATTN_SOURCE, aiv_source=_DSPARK_ATTN_SOURCE,
-               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
 def mega_dspark_attn_tp8(
     x_hc_in: pl.Tensor,
     moe_mix: pl.Tensor,

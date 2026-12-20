@@ -7,6 +7,7 @@
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 // TP8 attention mesh, HC update, routing and shared/routed expert projections.
+#include "dspark_width.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 
@@ -20,6 +21,9 @@ enum Arg {
 static_assert(MESH_WINDOW == 20 && RESIDUAL == 22 && OUT == 23 && WORKSPACE == 26);
 static_assert(WIN_CTX == 27 && SIG_CTX == 28 && SLOTS == 32);
 constexpr bool PRELOADED = true;
+constexpr int TARGET_SLOTS = dspark::WIDTH == 5 ? 40 : 48;
+constexpr int ROUTE_LANES = (dspark::WIDTH + 1) * 8;
+static_assert(ROUTE_LANES <= 64);
 constexpr int SHARED_X_OFFSET = 0;
 constexpr int Y_OFFSET = 0;
 
@@ -35,18 +39,18 @@ enum Field {
     SHARED_X = INV_RMS + aligned(16 * 4),
     SHARED_SX = SHARED_X + 16 * 320,
     Y = SHARED_SX + aligned(16 * 10),
-    SY = Y + 40 * 16 * 320,
-    IDS = SY + aligned(40 * 16 * 10),
-    COEFF = IDS + aligned(40 * 4),
-    COUNT = COEFF + 40 * 16 * 4,
+    SY = Y + TARGET_SLOTS * 16 * 320,
+    IDS = SY + aligned(TARGET_SLOTS * 16 * 10),
+    COEFF = IDS + aligned(TARGET_SLOTS * 4),
+    COUNT = COEFF + TARGET_SLOTS * 16 * 4,
     LOGITS = COUNT + aligned(4),
     GATE = LOGITS + 16 * 384 * 4,
     UP = GATE + 16 * 320 * 2,
     MIXES = UP + 16 * 320 * 2,
     ROW_IDS = MIXES + 64 * 32 * 4,
-    ROW_WEIGHTS = ROW_IDS + aligned(6 * 8 * 4)
+    ROW_WEIGHTS = ROW_IDS + aligned(ROUTE_LANES * 4)
 };
-static_assert(ROW_WEIGHTS + aligned(6 * 8 * 4) + 511 <= 737280);
+static_assert(ROW_WEIGHTS + aligned(ROUTE_LANES * 4) + 511 <= (dspark::WIDTH == 5 ? 737280 : 780288));
 template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field field);
 } // namespace
 #include "routed_nz_impl.hpp"
@@ -255,20 +259,20 @@ __aicore__ inline void shared_swiglu(Args args, int panel, int active) {
 
 template <int Slots>
 __aicore__ inline void compact(Args args, int active) {
-    Vec<int32_t, 1, 48> rows;
-    Vec<float, 1, 48> weights;
+    Vec<int32_t, 1, ROUTE_LANES> rows;
+    Vec<float, 1, ROUTE_LANES> weights;
     Vec<uint32_t, 1, 384> first;
     Vec<int32_t, 1, Slots> ids;
     Vec<float, Slots, 16> coeff;
     Vec<int32_t, 1, 64> prefix;
     Tile<TileType::Vec, int32_t, 1, 8, BLayout::RowMajor, 1, 1> count;
-    load_vec<int32_t, 1, 48>(rows, 0, data<int32_t>(args, ROW_IDS));
-    load_vec<float, 1, 48>(weights, 256, data<float>(args, ROW_WEIGHTS));
+    load_vec<int32_t, 1, ROUTE_LANES>(rows, 0, data<int32_t>(args, ROW_IDS));
+    load_vec<float, 1, ROUTE_LANES>(weights, 256, data<float>(args, ROW_WEIGHTS));
     TASSIGN(first, 512);
     TASSIGN(ids, 2048);
     TASSIGN(coeff, 2560);
-    TASSIGN(prefix, 5120);
-    TASSIGN(count, 5120);
+    TASSIGN(prefix, 2560 + TARGET_SLOTS * 64);
+    TASSIGN(count, 2560 + TARGET_SLOTS * 64);
     TEXPANDS(ids, -1);
     TEXPANDS(coeff, 0.0f);
     loaded();
@@ -307,8 +311,8 @@ __aicore__ inline void vector_prolog(Args args, int worker, int active, int slot
     SYNCALL<SyncCoreType::AIVOnly>();
 
     if (worker == 0 && lane == 0) {
-        if (slots == 40)
-            compact<40>(args, active);
+        if (slots == TARGET_SLOTS)
+            compact<TARGET_SLOTS>(args, active);
         else
             compact<16>(args, active);
     }
@@ -324,7 +328,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     int workers = get_block_num(args);
     int active = static_cast<int>(args[TOKENS]);
     int slots = static_cast<int>(args[SLOTS]);
-    active = active < 0 ? 0 : (active > 6 ? 6 : active);
+    active = active < 0 ? 0 : (active > dspark::WIDTH + 1 ? dspark::WIDTH + 1 : active);
 #if defined(__DAV_CUBE__)
     cube_prolog(args, worker, active);
 #elif defined(__DAV_VEC__)

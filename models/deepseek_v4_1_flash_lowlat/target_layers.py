@@ -43,6 +43,7 @@ from .config import (
     WEIGHT_BANK_SIZE,
     WINDOW_CACHE_BYTES,
     T,
+    TARGET_ROUTE_SLOTS,
 )
 from .config import (
     FLASH as M,
@@ -90,7 +91,7 @@ CANDIDATE_BLOCK_SIZE = M.candidate_block_size
 CANDIDATE_TOPK_BLOCKS = M.candidate_topk_blocks
 TOPK = M.num_experts_per_tok
 FUSE_ATTN_MESH_MOE = (
-    ROUTED_NZ and TP_SIZE == 8 and T == 6 and T_PAD == 16 and D == 5120 and N_EXPERTS == 384 and TOPK == 6
+    ROUTED_NZ and TP_SIZE == 8 and T in (6, 8) and T_PAD == 16 and D == 5120 and N_EXPERTS == 384 and TOPK == 6
 )
 
 FUSE_MOE_MESH_REUSE_ATTN = FUSE_ATTN_MESH_MOE and MEGA_ATTN_TP8
@@ -433,7 +434,7 @@ def decode_encoder(
                 ffn_shared_w3, ffn_shared_w3_scale,
                 pre_mix, x_hc,
                 mesh_window, mesh_signal,
-                rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, 40,
+                rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, TARGET_ROUTE_SLOTS,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 != ENGRAM_LAYERS[0] and layer + 1 != ENGRAM_LAYERS[1], active_only=True,
                 fuse_attn_mesh=FUSE_ATTN_MESH_MOE, x_hc_in=x_hc, attn_partial=attn_partial,
@@ -735,7 +736,7 @@ def decode_decoder(
                 ffn_shared_w3, ffn_shared_w3_scale,
                 pre_mix, x_hc,
                 mesh_window, mesh_signal,
-                rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, 40,
+                rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, TARGET_ROUTE_SLOTS,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 < N_LAYERS, active_only=True,
                 fuse_attn_mesh=FUSE_ATTN_MESH_MOE, x_hc_in=x_hc, attn_partial=attn_partial,

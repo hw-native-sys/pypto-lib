@@ -6,7 +6,8 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-// TP8 five-step Markov proposal and commit. Launch 32 mixed clusters with sync_start.
+// TP8 Markov proposal and commit. Launch 32 mixed clusters with sync_start.
+#include "dspark_width.hpp"
 #include "mega_tp8_args.hpp"
 
 #if defined(__DAV_VEC__)
@@ -79,7 +80,7 @@ enum Arg {
     COMMITTED, HANDLED, WIN_CTX, SIG_CTX, RANK
 };
 
-constexpr int STEPS = 5;
+constexpr int STEPS = dspark::WIDTH;
 constexpr int PRODUCT = 34816;
 constexpr int PRODUCT_READY = 2;
 constexpr int K = 256;
@@ -236,14 +237,13 @@ __aicore__ inline void wait_peers(Args args, int round, int rows = 1) {
 
 constexpr int EXP_BASE = 0;
 constexpr int HIDDEN = 5120;
-constexpr int MAX_MAILBOX_BASE = 2586112;
-constexpr int MASS_MAILBOX_BASE = 2606592;
 constexpr int SLOT_BYTES = MASS_STRIDE * sizeof(float);
+constexpr int MAX_MAILBOX_BASE = STEPS * VOCAB * sizeof(float) + 512;
+constexpr int MASS_MAILBOX_BASE = MAX_MAILBOX_BASE + STEPS * TP * SLOT_BYTES;
 constexpr uint32_t PROPOSAL_STREAM = 0x1D7EBC31u;
 static_assert(STEPS * VOCAB * sizeof(float) <= MAX_MAILBOX_BASE);
-static_assert(MAX_MAILBOX_BASE + STEPS * TP * SLOT_BYTES == MASS_MAILBOX_BASE);
-static_assert(MASS_MAILBOX_BASE + STEPS * TP * SLOT_BYTES == 2627072);
-static_assert(2627072 <= 16 * VOCAB * sizeof(BF) && SUBS == 505);
+static_assert(MASS_MAILBOX_BASE + STEPS * TP * SLOT_BYTES <= 16 * VOCAB * sizeof(BF));
+static_assert(STEPS * LANES <= 64 && SUBS == 505);
 
 __aicore__ inline __gm__ float* exp_row(Args args, int step) {
     auto window = reinterpret_cast<__gm__ uint8_t*>(tensor_data<BF>(args, WINDOW));
@@ -482,8 +482,8 @@ __aicore__ inline bool can_commit(Args args) {
 __aicore__ inline void store_probs(Args args, __gm__ Scratch* scratch, int id, bool stochastic) {
     constexpr int WIDTH = LANES * NORM_TILE;
     constexpr int BANK = 26112;
-    static_assert(WIDTH * sizeof(float) <= BANK && 4 * BANK <= 240 * 1024);
-    static_assert(STEPS * 20 <= 2 * 64);
+    constexpr int PASSES = (STEPS * 20 + 63) / 64;
+    static_assert(WIDTH * sizeof(float) <= BANK && 2 * PASSES * BANK <= 240 * 1024);
     auto probs = reinterpret_cast<__gm__ float*>(tensor_data<int32_t>(args, STATE_META) + 16);
     for (int tile = id; tile < STEPS * 20; tile += 64) {
         Row<WIDTH> raw, values;
@@ -618,7 +618,7 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
     }
 
     if (stochastic) {
-        // The last mixed barrier covers all ten half-shard transfers per peer.
+        // The last mixed barrier covers both half-shard transfers per step per peer.
         if (id < TP - 1)
             notify(args, 2 * STEPS, id >= rank ? id + 1 : id);
         if (id == 0)
