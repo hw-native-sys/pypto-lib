@@ -3,10 +3,15 @@ name: Daily CI
 on:
   schedule:
     - cron: '51 11 * * *'  # UTC 11:51 = Shanghai 19:51
+    - cron: '17 18 * * *'  # UTC 18:17 = Shanghai 02:17, Qwen Kernel guard
   workflow_dispatch:
     inputs:
       performance_only:
         description: Run only the operator performance suites (a2a3 and a5)
+        type: boolean
+        default: false
+      qwen_kernel_performance:
+        description: Run only the Qwen Kernel performance guard on A3
         type: boolean
         default: false
 
@@ -18,7 +23,7 @@ permissions:
 
 jobs:
   model-tests-sim:
-    if: ${{ !inputs.performance_only }}
+    if: ${{ !inputs.performance_only && !inputs.qwen_kernel_performance && github.event.schedule != '17 18 * * *' }}
     # Simulator job: no device needed, so it runs on the CPU runner — but on the
     # host, through the same setup-ci-job composite as the a2a3 device job (same
     # user, same bundle venv + activate.sh, same ci-cache). needs-device:false is
@@ -93,7 +98,7 @@ jobs:
 
   model-tests-device:
     name: Model tests (${{ matrix.platform }})
-    if: ${{ !inputs.performance_only }}
+    if: ${{ !inputs.performance_only && !inputs.qwen_kernel_performance && github.event.schedule != '17 18 * * *' }}
     strategy:
       fail-fast: false
       matrix:
@@ -217,7 +222,7 @@ jobs:
   operator-performance:
     needs: model-tests-device
     # Run after both sweeps, including failures or performance-only skips.
-    if: ${{ !cancelled() }}
+    if: ${{ !cancelled() && github.event.schedule != '17 18 * * *' && !inputs.qwen_kernel_performance }}
     name: Operator performance (${{ matrix.platform }})
     strategy:
       fail-fast: false
@@ -231,7 +236,7 @@ jobs:
     # Each platform runs its own serial task-submit cases.
     timeout-minutes: 300
     concurrency:
-      group: operator-performance-${{ matrix.platform }}
+      group: ${{ matrix.platform == 'a2a3' && 'qwen-vllm-a3' || format('operator-performance-{0}', matrix.platform) }}
       cancel-in-progress: false
     defaults:
       run:
@@ -303,12 +308,47 @@ jobs:
           PERF_DIR: ${{ runner.temp }}/operator-perf-${{ matrix.platform }}-${{ github.run_id }}-${{ github.run_attempt }}
         run: rm -rf -- "$PERF_DIR/work"
 
+  qwen-kernel-performance:
+    name: Qwen Kernel performance guard
+    needs: [model-tests-device, operator-performance]
+    if: >-
+      always() &&
+      (github.event.schedule == '17 18 * * *' || inputs.qwen_kernel_performance)
+    runs-on: [self-hosted, linux, npu, a3]
+    timeout-minutes: 180
+    concurrency:
+      group: qwen-vllm-a3
+      cancel-in-progress: false
+    env:
+      PTOAS_ROOT: ${{ github.workspace }}/checkout-vllm/ptoas-bin
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: http.https://github.com/.version
+      GIT_CONFIG_VALUE_0: HTTP/1.1
+      CMAKE_BUILD_PARALLEL_LEVEL: 8
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_MAXSIZE: 30G
+      CCACHE_UMASK: '000'
+    steps:
+      - name: Fetch composite action definitions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          clean: false
+          persist-credentials: false
+      - name: Run Qwen Kernel performance guard
+        uses: ./.github/actions/qwen-vllm-kernel
+        with:
+          performance: 'true'
+        env:
+          QWEN_KERNEL_TPOT_LIMITS_MS: ${{ vars.QWEN_KERNEL_TPOT_LIMITS_MS }}
+
   summary:
     name: Aggregate results summary
     # Wait for all model and performance jobs to finish before summarizing.
     # `always()` keeps the summary running when any sweep fails.
     needs: [model-tests-sim, model-tests-device, operator-performance]
-    if: ${{ always() && !inputs.performance_only }}
+    if: ${{ always() && !inputs.performance_only && !inputs.qwen_kernel_performance && github.event.schedule != '17 18 * * *' }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all results

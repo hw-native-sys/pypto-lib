@@ -301,6 +301,9 @@ jobs:
       github.event_name == 'workflow_dispatch' ||
       needs.detect-changes.outputs.run_qwen_vllm_eager == 'true'
     runs-on: [self-hosted, linux, npu, a3]
+    concurrency:
+      group: qwen-vllm-a3
+      cancel-in-progress: false
     timeout-minutes: 120
     env:
       PTOAS_ROOT: ${{ github.workspace }}/checkout-vllm/ptoas-bin
