@@ -49,6 +49,10 @@ The same handoff feeds the next attention layer across ordinary MoE boundaries, 
 
 Each rank runs 88 mesh exchanges per decode across TP2, TP4 and TP8 (two for target and draft embeddings, 43 after `proj_o_b`, and 43 after `mega_moe`).
 
+All ranks follow the same mesh epoch order. Each mesh reduction waits for its local publish task to finish before polling peers. At layers 1 and 14 the Engram gather also waits for its own local shard publication. Its `resource_deps=[comm_ready]` keeps the preceding mesh and its senders schedulable while the gather waits for peers. These branches can overlap.
+
+Each Engram sender writes to a separate slot for each layer and increments its signal at every peer. Receivers check the count for that layer before reading the shard. The model clears the signals after committing the step. Wait for every rank to finish before reusing the windows.
+
 Compile with `--greedy` when every row of the request uses greedy sampling.
 All ranks then exchange the winning target scores and token IDs and retain the first
 target BF16 logits row. The draft keeps its base logits on the vocabulary

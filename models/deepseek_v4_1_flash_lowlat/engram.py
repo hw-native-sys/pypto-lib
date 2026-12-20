@@ -550,7 +550,8 @@ def engram_allgather(
         pld.tensor.put(dst=window, peer=peer, src=local, dst_offsets=[start, 0], src_offsets=[0, 0],
                        shape=[tokens, KV_OUT_LOCAL], chunk_rows=GATHER_ROW_TILE, chunk_cols=GATHER_N_TILE)
         pld.system.notify(signal, peer=peer, offsets=[rank, 0], value=1, op=pld.NotifyOp.AtomicAdd)
-    with pl.spmd(TP_SIZE, name_hint="engram_allgather", deps=[published, comm_ready]):
+    # Keep the preceding mesh schedulable while the gather waits for remote shards.
+    with pl.spmd(TP_SIZE, name_hint="engram_allgather", deps=[published], resource_deps=[comm_ready]):
         src = pl.tile.get_block_idx()
         if src != rank:
             pld.system.wait(signal, offsets=[src, 0], expected=pl.cast(slot + 1, pl.INT32), cmp=pld.WaitCmp.Ge)

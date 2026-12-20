@@ -89,6 +89,28 @@ def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_so
         raise SystemExit(result.error or 1)
 
 
+def test_engram_gather_dependencies():
+    """The gather waits for its own publication and protects the preceding mesh from starvation."""
+    from pypto.ir import IRVisitor
+
+    from .engram import engram_test
+
+    scopes = []
+
+    class CollectSpmd(IRVisitor):
+        def visit_spmd_scope_stmt(self, op):
+            scopes.append(op)
+
+    exchange = engram_test.specialize().get_function("engram_allgather")
+    assert exchange is not None
+    CollectSpmd().visit_function(exchange)
+    publish, gather = scopes
+    (completion,) = gather.attrs["manual_dep_edges"]
+    (resource,) = gather.attrs["resource_deps"]
+    assert completion.same_as(publish.attrs["task_id_var"])
+    assert resource.same_as(exchange.params[-1])
+
+
 def test_engram_projection():
     """Compare both packed scale banks and every TP column boundary with dense projection."""
     generator = torch.Generator().manual_seed(41)
