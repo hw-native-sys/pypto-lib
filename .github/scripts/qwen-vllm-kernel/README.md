@@ -48,6 +48,45 @@ pages may go undetected. Check output tokens and termination independently.
 Worker stats report `eager_timing=True` and zero audited steps and ranges.
 This mode cannot qualify a smoke run and is rejected for capture and sync.
 
+## Daily async Kernel performance
+
+`Qwen Kernel performance` runs at 18:17 UTC daily or via **Run workflow**.
+It shares the pinned smoke setup but uses `compile_decode.py --performance`
+for 512 KV blocks. PR checks keep the short eight-case smoke. The daily
+job runs TMR and HBG, each in eager and capture, serially on one A3.
+Each case uses BF16, TP1, 16 identical 3338-token prompts, and 128 greedy
+output IDs from a frozen native vLLM Qwen3-14B reference. The prompt
+specifies the country order instead of asking for an open-ended list.
+To reproduce the reference, generate two full batches of the fixed prompt
+with native BF16 eager vLLM (no Lib worker), temperature zero, EOS ignored,
+and require all 32 outputs to agree. The guard never updates its reference.
+
+An audited cohort must pass before a fresh Engine starts timing. Capture
+uses `capture_timing` only with asynchronous `capture_overlap`. Like
+`eager_timing`, it skips per-step synchronous KV checks, never replay verification.
+After graph reset, capture audits the final staged inputs before the
+ordinary PyPTO reentry call, outside the measured interval.
+Both modes check every output ID, termination, async progress, worker
+counts and shutdown. Coalesced token arrivals invalidate timing samples.
+
+Timestamps are taken when the Engine returns DELTA outputs, **not** at an
+HTTP client or on the device. Exclude one warmup cohort. For each of seven
+rounds, take the median across 16 streams at each token position, difference
+adjacent positions and drop the first five intervals. Report the seven-round
+mean TPOT over the remaining 122 intervals per round. P99 (nearest rank)
+and batch throughput (16000 / TPOT in ms) are averaged across rounds.
+The `qwen-vllm-kernel-a3` artifact includes raw timestamps, per-round
+metrics, source revisions and worker receipts.
+
+Leave the repository variable `QWEN_KERNEL_TPOT_LIMITS_MS` unset to collect
+`unrated` results. After reviewing several comparable runs, set a JSON
+object with positive numeric millisecond limits for all four keys:
+`tmr-eager`, `tmr-capture`, `hbg-eager`, `hbg-capture`. Each case is judged
+independently. An above-limit mean triggers a fresh warmup and seven rounds
+in another process. Two consecutive breaches fail the job. The summary
+shows both means and the last attempt's P99 and throughput. Missing cases,
+invalid limits and correctness errors fail even without a baseline.
+
 ## Request acceptance
 
 The existing smoke drains vLLM Engine outputs in DELTA mode. Each cohort

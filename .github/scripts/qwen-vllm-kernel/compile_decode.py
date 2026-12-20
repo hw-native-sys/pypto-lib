@@ -22,7 +22,9 @@ from pypto.runtime.kernel.session import KernelConfig
 from golden.runner import _strip_ssa_suffix
 from decode_fwd import configure_layer_graph, decode_logits
 from models.qwen3_14b.contract import build_decode_logits_compile_args, get_qwen3_14b_contract
-from qwen_model import BATCH, HEAD_DIM, HEADS, LAYERS, MAX_SEQ_LEN, PAGE, SMOKE_CACHE_PAGES, normalize_library_path
+from qwen_model import (
+    BATCH, HEAD_DIM, HEADS, LAYERS, MAX_SEQ_LEN, PAGE, PERF_CACHE_PAGES, SMOKE_CACHE_PAGES, normalize_library_path,
+)
 
 RUNTIMES = {"tmr": "tensormap_and_ringbuffer", "hbg": "host_build_graph"}
 
@@ -43,10 +45,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--performance", action="store_true")
     args = parser.parse_args()
     normalize_library_path()
     model = SimpleNamespace(**json.loads((args.model / "config.json").read_text()))
-    samples = decode_samples(model, SMOKE_CACHE_PAGES)
+    samples = decode_samples(model, PERF_CACHE_PAGES if args.performance else SMOKE_CACHE_PAGES)
     pypto.configure_cache(pypto.CacheConfig(enabled=True, root=args.output.resolve() / "jit-cache"))
     for name, runtime in RUNTIMES.items():
         configure_layer_graph(name == "hbg")
