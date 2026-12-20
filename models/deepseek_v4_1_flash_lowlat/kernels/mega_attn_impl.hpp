@@ -281,8 +281,8 @@ __aicore__ inline void compute_qk() {
     set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EV_FIX_QK));
 }
 
-template <bool Second = false>
-__aicore__ inline void compute_pv(bool release = true) {
+template <bool Second = false, bool Direct = false>
+__aicore__ inline void compute_pv(bool release = true, __gm__ float* target = nullptr) {
     set_ctrl(sbitset1(get_ctrl(), 51));
     PTile p_l1;
     KVTile kv_lo, kv_hi;
@@ -297,7 +297,11 @@ __aicore__ inline void compute_pv(bool release = true) {
         TASSIGN(v_hi[stage], stage * L0_STAGE_BYTES + 8192);
     }
     PVAcc acc[PV_CHUNKS];
-    for (int i = 0; i < PV_CHUNKS; ++i) TASSIGN(acc[i], i * PV_ACC_STRIDE);
+    constexpr int compact_stride = CUBE_HEADS * KEY_CHUNK * sizeof(float);
+    constexpr int base = Direct && Second ? PV_CHUNKS * compact_stride : 0;
+    static_assert(2 * PV_CHUNKS * compact_stride <= QK_ACC_BASE);
+    for (int i = 0; i < PV_CHUNKS; ++i)
+        TASSIGN(acc[i], base + i * (Direct ? compact_stride : PV_ACC_STRIDE));
     wait_both<PIPE_MTE1>(FLAG_P_READY);
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     TEXTRACT(p, p_l1, 0, 0);
@@ -319,16 +323,36 @@ __aicore__ inline void compute_pv(bool release = true) {
             PVRight v;
             TASSIGN(v, stage * L0_STAGE_BYTES);
             const int accumulator_lock = PV_ACC_LOCK_BASE + chunk;
-            get_buf(PIPE_M, accumulator_lock, false);
+            if constexpr (!Direct)
+                get_buf(PIPE_M, accumulator_lock, false);
             TMATMUL(acc[chunk], p, v);
-            rls_buf(PIPE_M, accumulator_lock, false);
+            if constexpr (!Direct)
+                rls_buf(PIPE_M, accumulator_lock, false);
             set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
-            if (index == 0) wait_both<PIPE_FIX>(FLAG_PV_FREE + group);
-            get_buf(PIPE_FIX, accumulator_lock, false);
-            TINSERT<Channel, PVAcc, AccToVecMode::DualModeSplitM>(channel, acc[chunk], 0, index * KEY_CHUNK);
-            rls_buf(PIPE_FIX, accumulator_lock, false);
+            if constexpr (!Direct) {
+                if (index == 0) wait_both<PIPE_FIX>(FLAG_PV_FREE + group);
+                get_buf(PIPE_FIX, accumulator_lock, false);
+                TINSERT<Channel, PVAcc, AccToVecMode::DualModeSplitM>(channel, acc[chunk], 0, index * KEY_CHUNK);
+                rls_buf(PIPE_FIX, accumulator_lock, false);
+            }
         }
-        signal_both<PIPE_FIX>(FLAG_PV_READY + group);
+        if constexpr (Direct) {
+            // Each partition owns a contiguous 64 KiB bank in L0C. Publish
+            // its eight live heads in one Fixpipe store after both groups.
+            static_assert(PV_CHUNKS * KEY_CHUNK == DIM);
+            if (group == 1) {
+                using Active = Tile<TileType::Acc, float, CUBE_HEADS, DIM, BLayout::ColMajor, LOCAL_H,
+                                    DIM, SLayout::RowMajor, 1024>;
+                Active live;
+                TASSIGN(live, base);
+                ND<float, LOCAL_H, DIM> gm(target);
+                set_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
+                wait_flag(PIPE_M, PIPE_FIX, EVENT_ID1);
+                TSTORE(gm, live);
+            }
+        } else {
+            signal_both<PIPE_FIX>(FLAG_PV_READY + group);
+        }
     }
     // P is live through all eight K=128 MMADs.
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
@@ -348,7 +372,7 @@ __aicore__ inline void start(Args args, int token) {
     load_q_component<128>(args, token, 384, GATHER_Q_TAIL, static_cast<event_t>(EV_Q_TAIL));
 }
 
-__aicore__ inline void finish(bool dual = false) {
+__aicore__ inline void finish(bool dual = false, __gm__ float* target = nullptr, int part = 0) {
     compute_qk();
     if (dual) {
         // Reuse Q in place. The score credit protects the first softmax
@@ -359,9 +383,13 @@ __aicore__ inline void finish(bool dual = false) {
         set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(EV_Q_TAIL));
         compute_qk<true>();
     }
-    compute_pv(!dual);
-    if (dual)
-        compute_pv<true>();
+    if (target) {
+        compute_pv<false, true>(!dual, target + part * PART_STRIDE);
+        if (dual)
+            compute_pv<true, true>(true, target + part / PART_COUNT * PART_COUNT * PART_STRIDE);
+    } else {
+        compute_pv();
+    }
     for (int stage = 0; stage < 4; ++stage) {
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(stage));
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(EV_L0B_BASE + stage));
@@ -370,12 +398,14 @@ __aicore__ inline void finish(bool dual = false) {
     wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(EV_Q_TAIL));
     wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(EV_FIX_QK));
     wait_both<PIPE_FIX>(FLAG_SCORE_FREE);
-    wait_both<PIPE_FIX>(FLAG_PV_FREE);
-    wait_both<PIPE_FIX>(FLAG_PV_FREE + 1);
-    pipe_barrier(PIPE_ALL);
-    wait_both<PIPE_MTE1>(FINISH_ACK);
-    pipe_barrier(PIPE_ALL);
-    signal_both<PIPE_FIX>(FINISH_READY);
+    if (!target) {
+        wait_both<PIPE_FIX>(FLAG_PV_FREE);
+        wait_both<PIPE_FIX>(FLAG_PV_FREE + 1);
+        pipe_barrier(PIPE_ALL);
+        wait_both<PIPE_MTE1>(FINISH_ACK);
+        pipe_barrier(PIPE_ALL);
+        signal_both<PIPE_FIX>(FINISH_READY);
+    }
 }
 #elif defined(__DAV_VEC__)
 template <typename T, int R, int C>
@@ -579,11 +609,29 @@ __aicore__ inline void softmax_publish(__gm__ int32_t* indices, int lane) {
     set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_P_STAGE));
 }
 
-// Single-tile full split. Lane 0 owns all live heads, both lanes retire the PV channels.
-__aicore__ inline void update_pv(__gm__ float* base, int lane) {
+__aicore__ inline void store_stats(__gm__ float* base, State& maximum, State& denominator) {
+    GM<float, 1, VEC_HEADS> max_gm(base + LOCAL_H * DIM);
+    GM<float, 1, VEC_HEADS> den_gm(base + LOCAL_H * DIM + STAT_HEADS);
+    TSTORE(max_gm, maximum);
+    TSTORE(den_gm, denominator);
+}
+
+// Lane 0 owns the live heads. Both lanes retire the UB channels when used.
+__aicore__ inline void update_pv(__gm__ float* base, int lane, bool direct) {
     State maximum, denominator;
     TASSIGN(maximum, MAX_STATE_UB);
     TASSIGN(denominator, DEN_STATE_UB);
+    // With direct Fixpipe stores, only the two softmax statistics need UB.
+    if (direct) {
+        if (lane == 0) {
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+            store_stats(base, maximum, denominator);
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
+        }
+        return;
+    }
     for (int channel = 0; channel < 2; ++channel) {
         wait_intra_block(PIPE_V, FLAG_PV_READY + channel);
         if (lane == 0) {
@@ -597,10 +645,7 @@ __aicore__ inline void update_pv(__gm__ float* base, int lane) {
             GlobalTensor<float, Shape, Base> numerator(base + channel * 256, Shape(LOCAL_H, 256));
             TSTORE(numerator, active);
             if (channel == 0) {
-                GM<float, 1, VEC_HEADS> max_gm(base + LOCAL_H * DIM);
-                GM<float, 1, VEC_HEADS> den_gm(base + LOCAL_H * DIM + STAT_HEADS);
-                TSTORE(max_gm, maximum);
-                TSTORE(den_gm, denominator);
+                store_stats(base, maximum, denominator);
             }
             set_flag(PIPE_MTE3, PIPE_V, event);
             wait_flag(PIPE_MTE3, PIPE_V, event);
@@ -684,8 +729,13 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane, bool dual 
     set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_NZ1));
     set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_P_STAGE));
     set_intra_block(PIPE_V, FLAG_SCORE_FREE);
-    set_intra_block(PIPE_V, FLAG_PV_FREE);
-    set_intra_block(PIPE_V, FLAG_PV_FREE + 1);
+    // Paired reuse has no second wave. The mixed barrier publishes both
+    // the Cube numerators and the vector statistics before merge.
+    const bool direct = KvReady && pair_windows(args[TOKENS], 32);
+    if (!direct) {
+        set_intra_block(PIPE_V, FLAG_PV_FREE);
+        set_intra_block(PIPE_V, FLAG_PV_FREE + 1);
+    }
 
     if constexpr (KvReady) {
         wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
@@ -715,11 +765,11 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane, bool dual 
         set_intra_block(PIPE_MTE3, FLAG_KV_READY + 1);
     }
     softmax_publish(indices, lane);
-    update_pv(data<float>(args, PARTS) + worker * PART_STRIDE, lane);
+    update_pv(data<float>(args, PARTS) + worker * PART_STRIDE, lane, direct);
     if (dspark::WIDTH == 7 && dual) {
         auto win = data<int32_t>(args, WINDOW_INDICES) + token * row_stride(args, WINDOW_INDICES);
         softmax_publish(win, lane);
-        update_pv(data<float>(args, PARTS) + token * PART_COUNT * PART_STRIDE, lane);
+        update_pv(data<float>(args, PARTS) + token * PART_COUNT * PART_STRIDE, lane, direct);
     }
 
     wait_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(EV_P_STAGE));
@@ -731,10 +781,12 @@ __aicore__ inline void attend_vector(Args args, int worker, int lane, bool dual 
     wait_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(EV_RAW2));
     wait_intra_block(PIPE_MTE3, FLAG_P_FREE);
     wait_intra_block(PIPE_MTE3, FLAG_KV_FREE);
-    pipe_barrier(PIPE_ALL);
-    set_intra_block(PIPE_MTE3, FINISH_ACK);
-    wait_intra_block(PIPE_V, FINISH_READY);
-    pipe_barrier(PIPE_ALL);
+    if (!direct) {
+        pipe_barrier(PIPE_ALL);
+        set_intra_block(PIPE_MTE3, FINISH_ACK);
+        wait_intra_block(PIPE_V, FINISH_READY);
+        pipe_barrier(PIPE_ALL);
+    }
 }
 #endif
 } // namespace gather
@@ -823,7 +875,8 @@ __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, 
 
 #ifndef MEGA_PROLOG_ONLY
 template <int LiveRows = 16>
-__aicore__ inline void cube(Args args, int worker, int workers, int preload_mode) {
+__aicore__ inline void cube(Args args, int worker, int workers, int preload_mode,
+                            __gm__ float* parts = nullptr) {
     Mat<4096, 64> wa;
     ScaleB<4096, 64> sa;
     Mat<1024, 160> wb;
@@ -845,7 +898,7 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
     else if (early_b)
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
     if (active)
-        gather::finish(has_window(worker, paired));
+        gather::finish(has_window(worker, paired), paired ? parts : nullptr, first_partition(worker, paired));
     if constexpr (dspark::WIDTH == 7) {
         if (!paired && worker + workers < args[TOKENS] * PART_COUNT) {
             gather::start(args, (worker + workers) / PART_COUNT);

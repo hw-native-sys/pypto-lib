@@ -289,7 +289,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     const int active = static_cast<int>(args[TOKENS]);
 #if defined(__DAV_CUBE__)
     reuse_cube(args, worker, active);
-    cube<8>(args, worker, 32, 2);
+    if constexpr (dspark::WIDTH == 7)
+        cube<8>(args, worker, 32, 2, data<float>(args, PARTS));
+    else
+        cube<8>(args, worker, 32, 2);
 #elif defined(__DAV_VEC__)
     set_mask_norm();
     set_vector_mask(-1, -1);
