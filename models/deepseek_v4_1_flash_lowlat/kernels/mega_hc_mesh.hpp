@@ -493,6 +493,11 @@ __aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int pe
 using Signal = ND<int32_t, 1, 1, 32>;
 
 constexpr int MESH_GROUPS = (dspark::WIDTH + 1) / 2;
+// At K=7 each rank occupies 16 rows. The four payloads use rows 0..7.
+// Store one 32-byte epoch stamp per pair in rows 8, 10, 12 and 14.
+constexpr int STAMP_ROW = 8;
+constexpr int STAMP_UB = 88 * 1024;
+static_assert(STAMP_UB >= 20480 + 26624 * 2 + 3 * 256 * sizeof(BF));
 
 template <int Rows>
 __aicore__ inline void mesh_pair(Args args, int group, int strip,
@@ -507,24 +512,28 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     auto window = data<BF>(args, MESH_WINDOW);
     auto signals = data<int32_t>(args, MESH_SIGNAL);
     auto partial = data<BF>(args, OUT) + start * 5120;
+    Vec<int32_t, 1, 8> stamp;
     __gm__ int32_t* completion = nullptr;
     if constexpr (MESH_GROUPS == 4) {
         if (strip < 7) {
             pipe_barrier(PIPE_ALL);
+            TASSIGN(stamp, STAMP_UB);
+            TEXPANDS(stamp, epoch);
+            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
             int peer = strip >= rank ? strip + 1 : strip;
             refresh_peers(args[WIN_CTX], rank, peer);
-            refresh_peers(args[SIG_CTX], rank, peer);
             dsb(DSB_DDR);
             ND<BF, 2, 5120> src(partial);
             Vec<BF, 2, 5120> stage;
             TASSIGN(stage, 0);
-            // Resolve both peer addresses during the local read. The
-            // residual loads below overlap the remote write.
+            // Both writes use the same remote window. Resolve its
+            // address during the payload read and load residuals during the put.
             TLOAD(stage, src);
             set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
             int myRow = laneRow + rank * 16 + start;
-            ND<BF, 2, 5120> dst(peer_address(window, args[WIN_CTX], peer) + myRow * 5120);
-            completion = peer_address(signals, args[SIG_CTX], peer) + signalOffset;
+            auto row = peer_address(window, args[WIN_CTX], peer) + myRow * 5120;
+            ND<BF, 2, 5120> dst(row);
+            completion = reinterpret_cast<__gm__ int32_t*>(row + STAMP_ROW * 5120);
             wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
             TSTORE(dst, stage);
         }
@@ -547,10 +556,9 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     }
 
     if constexpr (MESH_GROUPS == 4) {
-        // Strip seven polls the peer counter. Strip eight copies our
-        // own pair so all 60 reducers can load the same eight-rank layout
-        // after the AIV barrier without a separate local insert.
-        if (strip == 8) {
+        // Each group has seven senders, seven receivers and one
+        // local copy. The AIV barrier publishes all eight ranks at once.
+        if (strip == 14) {
             int myRow = laneRow + rank * 16 + start;
             ND<BF, 2, 5120> dst(window + myRow * 5120);
             ND<BF, 2, 5120> src(partial);
@@ -585,18 +593,39 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
         load_vec<BF, Rows, 256, 5120>(local, 20480 + 8704 * stride, partial + col);
     TASSIGN(sums, 20480 + 9728 * stride);
     TEXPANDS(sums, 0.0f);
-    if (MESH_GROUPS == 4 && strip < 7) {
-        // All stores must complete before issuing the remote increment.
-        pipe_barrier(PIPE_ALL);
-        dsb(DSB_DDR);
-        Signal remote(completion);
-        pto::comm::TNOTIFY(remote, 1, pto::comm::NotifyOp::AtomicAdd);
+    if constexpr (MESH_GROUPS == 4) {
+        if (strip < 7) {
+            // Complete the remote pair before publishing its epoch.
+            pipe_barrier(PIPE_ALL);
+            dsb(DSB_DDR);
+            ND<int32_t, 1, 8> dst(completion);
+            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
+            TSTORE(dst, stamp);
+        }
+        if (strip >= 7 && strip < 14) {
+            int index = strip - 7;
+            int peer = index >= rank ? index + 1 : index;
+            int row = laneRow + peer * 16 + STAMP_ROW + group * 2;
+            auto flag = reinterpret_cast<__gm__ int32_t*>(window + row * 5120);
+            Signal ready(flag);
+            pto::comm::TWAIT(ready, epoch, pto::comm::WaitCmp::EQ);
+            // Reset even when the same epoch repeats next invocation.
+            // A sender must finish the opposite bank before reusing this one.
+            st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(flag), 0);
+            dsb(DSB_DDR);
+        } else if (strip == 14) {
+            // Preserve the cumulative count expected by unfused
+            // exchanges. This bank cannot be reused before all seven
+            // receivers have reached the barrier below.
+            Signal progress(signals + signalOffset);
+            pto::comm::TNOTIFY(progress, 7, pto::comm::NotifyOp::AtomicAdd);
+        }
+    } else {
+        Signal ready(signals + signalOffset);
+        // At K=5 one receiver per pair still polls the shared counter.
+        if (strip == 7)
+            pto::comm::TWAIT(ready, ((epoch + 1) / 2) * 7, pto::comm::WaitCmp::GE);
     }
-    Signal ready(signals + signalOffset);
-    // Limit polling traffic to one idle receiver per row pair. TWAIT
-    // refreshes its scalar line and MTE2 consumes the incoming payload.
-    if (strip == 7)
-        pto::comm::TWAIT(ready, ((epoch + 1) / 2) * 7, pto::comm::WaitCmp::GE);
     SYNCALL<SyncCoreType::AIVOnly>();
 
     GlobalTensor<BF, Shape<1, 1, 8, Rows, 256>, pto::Stride<655360, 655360, 81920, 5120, 1>> ranks(
