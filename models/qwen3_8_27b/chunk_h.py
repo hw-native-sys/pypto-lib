@@ -99,7 +99,9 @@ def _gdn_chunk_h_final(
     w_flat = pl.reshape(w, [t_dim, VAL_WIDTH])
     u_flat = pl.reshape(u, [t_dim, VAL_WIDTH])
     v_flat = pl.reshape(v_new, [t_dim, VAL_WIDTH])
-    fs_2d = pl.reshape(final_state, [pl.tensor.dim(final_state, 0) * H * D, D])
+    pool_rows = pl.tensor.dim(final_state, 0)
+    flat_pool_rows = pool_rows * H * D
+    fs_2d = pl.reshape(final_state, [flat_pool_rows, D])
     for work in pl.spmd(rows * H, name_hint="chunk_h",
                       optimizations=[pl.cross_core_slot(slot_num=1)]):
         owner = work // H
