@@ -94,7 +94,7 @@ The first target layer starts after its Engram projection. During the query and 
 
 At the end of each step, Vector lanes 56 through 60 have no draft rows to compare. They check for missing Engram or vocabulary shards before resetting five local signal arrays during the replica check. All lanes finish their writes before the next step can start.
 
-The router stages its first two BF16 weight blocks in L0B while the shared experts stage their own FP8 weights and MX scales. These loads precede the wait on tag 6. The original activation reads, matrix multiply order and rounding points are unchanged.
+The router stages its first two BF16 weight blocks in L0B while the shared experts stage their own FP8 weights and MX scales. These loads precede the wait on tag 6. After that signal, the router loads its eight BF16 rows in five K1024 slices. Each slice releases two consecutive K512 multiplies as soon as its data reaches L1. All ten multiplies retain their original accumulation order and rounding points.
 
 The router and shared projections publish their last FIX stores on tag 8. HC has a separate rendezvous on tag 9. The four HC Cubes contribute to tag 8 before starting their projection and the other Cubes contribute to tag 9 before theirs. Top-k can therefore start while the HC planes are still being written. The Vector lanes wait on MTE2 before reading the projection outputs.
 
@@ -103,6 +103,8 @@ During the gate projection, eight Vector lanes preload the router bias. Each lan
 The first token selects six distinct target experts or three draft experts. Its choices keep their positions during token-ordered compaction. The first 27 target groups or nine draft groups can therefore start W13 during the scan. Each group loads the associated MX scales, expands three weight packets and runs the first twelve K256 matrix multiplies. The Vector lanes refill the first two raw pages with the two remaining packets of that job. The Cube releases the third L1 page for reuse only if the compact list assigns another job to this group. The order of expert accumulation stays unchanged.
 
 Build the weight packer and the decode program together. Before decoding, the packer interleaves two 32 KiB ranges in place in strips of 8 KiB. For a full W13 packet, Vector lane 1 expands the first two K256 panels and lane 0 expands the next two. Each lane transfers a contiguous 64 KiB to L1. The Cube waits for each half at its first use and releases the whole packet after its final read. Lane 0 also computes SwiGLU. A packet joining the tails of two experts retains the original interleaved layout and waits for both lanes before the first multiply.
+
+Each Vector lane expands two E2M1 values per byte. It looks up the low nibble while integer operations reconstruct the high nibble. For magnitude code `m`, codes 0 and 1 produce E4M3 magnitude bytes 0 and 48. Codes 2 through 7 produce `48 + 4 * m`. Copying the original sign bit preserves negative zero. Both W13 and W2 use the same packed weights, scales and buffer sizes as before.
 
 During routed W13, the Cube keeps the first 2,048 activation channels in L0A and rotates the remaining packets through the other half. It loads the next expert's MX scales while the current projection runs. The single-destination FIX transfer to Vector lane 0 performs the BF16 rounding of both accumulated projections. SwiGLU expands those values to FP32 before clipping and applying the activation.
 

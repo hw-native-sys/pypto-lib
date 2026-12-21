@@ -166,19 +166,31 @@ __aicore__ inline void make_lut(row dst) {
     }
 }
 template <int Count> __aicore__ inline void unpack(row raw, row lut, row dst) {
-    // The offline packer pairs the first and second vector in each 512-byte
-    // fractal. Two table lookups emit contiguous L0B-native data.
+    // The low nibble uses the existing table. Reconstruct the other
+    // E4M3 byte on the integer pipe in parallel with the permutation.
+    // Magnitudes 2..7 map to 48 + 4*m, 1 to 48 and 0 to 0. Preserve
+    // the sign bit even for zero. Both halves keep their MX scales.
     __VEC_SCOPE__ {
         vector_u8 table;
         vlds(table, lut, 0, NORM);
         auto all = pset_b8(PAT_ALL);
+        vector_u8 magnitude_mask, bias, sign_mask;
+        vdup(magnitude_mask, (uint8_t)28, all, MODE_ZEROING);
+        vdup(bias, (uint8_t)48, all, MODE_ZEROING);
+        vdup(sign_mask, (uint8_t)128, all, MODE_ZEROING);
         for (uint16_t i = 0; i < Count / 512; ++i) {
-            vector_u8 v, lo, hi;
+            vector_u8 v, lo, hi, shifted, sign, magnitude, field;
+            MaskReg half, normal;
             vlds(v, raw, i * 256, NORM);
-            vector_u8 upper;
-            vshrs(upper, v, (uint16_t)4, all, MODE_ZEROING);
             vselr(lo, table, v);
-            vselr(hi, table, upper);
+            vshrs(shifted, v, (uint16_t)2, all, MODE_ZEROING);
+            vand(sign, v, sign_mask, all, MODE_ZEROING);
+            vand(magnitude, shifted, magnitude_mask, all, MODE_ZEROING);
+            vcmps_gt(normal, magnitude, (uint8_t)4, all);
+            vcmps_eq(half, magnitude, (uint8_t)4, all);
+            vadd(field, magnitude, bias, normal, MODE_ZEROING);
+            vsel(field, bias, field, half);
+            vor(hi, field, sign, all, MODE_ZEROING);
             vsts(lo, dst, i * 512, NORM_B8, all);
             vsts(hi, dst, i * 512 + 256, NORM_B8, all);
         }

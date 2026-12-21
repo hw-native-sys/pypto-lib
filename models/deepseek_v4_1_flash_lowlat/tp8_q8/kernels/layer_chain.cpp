@@ -266,14 +266,25 @@ template <int Experts = 384> __aicore__ inline void gate(args_t a, int tile) {
     }
     recv2<PIPE_MTE2>(6);
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
-    copy_gm_to_cbuf_multi_nd2nz((__cbuf__ uint16_t *)0, arg<uint16_t>(a, 0), 0, K * 2, 0, 8, K, 0, false);
-    order<PIPE_MTE2, PIPE_MTE1>();
+    // Two K512 panels can start feeding L0A while MTE2 fills the rest.
+    // Keep the NZ pitch and all ten MAD reductions in their original order.
+    constexpr int Piece = 2 * Step;
+    static_assert(K % Piece == 0 && K / Piece <= 5);
+    auto rows = arg<uint16_t>(a, 0);
+#pragma unroll
+    for (int tile_id = 0; tile_id < K / Piece; ++tile_id) {
+        auto dst = (__cbuf__ uint16_t *)(uint64_t)(tile_id * 16 * Piece * 2);
+        copy_gm_to_cbuf_multi_nd2nz(dst, rows + tile_id * Piece, 0, K * 2, 0, 8, Piece, 0, false);
+        signal<PIPE_MTE2, PIPE_MTE1>(tile_id);
+    }
     for (int i = 0; i < K / Step; ++i) {
         int p = i & 1;
         auto x = (__ca__ uint16_t *)(uint64_t)(p * 16 * Step * 2);
         auto w = (__cb__ uint16_t *)(uint64_t)(p * N * Step * 2);
         if (i >= 2)
             take<PIPE_M, PIPE_MTE1>(p);
+        if (i % 2 == 0)
+            take<PIPE_MTE2, PIPE_MTE1>(i / 2);
         load_cbuf_to_ca(x, (__cbuf__ uint16_t *)0, 0, i * 32, 1, 32, 1, 1, false);
         if (i >= 2)
             load_cbuf_to_cb(w, (__cbuf__ uint16_t *)B, 0, i * 32, 2, 32, 2, 2, false);
