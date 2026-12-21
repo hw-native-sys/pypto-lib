@@ -1196,7 +1196,11 @@ __aicore__ inline void first(args_t args
             signal<PIPE_M, PIPE_MTE1>(p);
     }
     order<PIPE_M, PIPE_FIX>();
-    dense::post<N>();
+    // Only the first Vector lane writes this entire panel. Wait for
+    // its two stores before the WO_B cross-core barrier.
+    give_result<N, 8, 0>(dense::Result, 0);
+    set_intra_block(PIPE_FIX, 1);
+    wait_intra_block(PIPE_S, 2);
 }
 #endif
 } // namespace fast::ao
@@ -1280,14 +1284,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     ffts_cross_core_sync(PIPE_MTE3, (11u << 8) | 1u);
     wait_flag_dev(PIPE_S, 11);
     set_intra_block(PIPE_S, 4);
-    if (col < 16) {
-        wait_intra_block(PIPE_V, 1);
-        dense::requant((__ubuf__ float *)dense::Result, (row)dense::Out, (__ubuf__ uint16_t *)dense::Stat);
-        order<PIPE_V, PIPE_MTE3>();
-        to_gm(arg(args, 16) + lane * 4096 + col * 64, dense::Out, 4, 64, 1024);
-        to_gm(arg(args, 17) + col * 32 + lane * 8, dense::Stat, 1, 8, 8);
-        set_intra_block(PIPE_MTE3, 2);
-    }
+    if (col < 16 && !lane)
+        dense::publish_wo_a(arg(args, 16), arg(args, 17), col);
 #endif
     pipe_barrier(PIPE_ALL);
     set_ctrl(old);

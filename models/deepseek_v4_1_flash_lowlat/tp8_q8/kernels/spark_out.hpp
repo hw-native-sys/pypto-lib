@@ -319,14 +319,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     ffts_cross_core_sync(PIPE_MTE3, (10u << 8) | 1u);
     wait_flag_dev(PIPE_S, 10);
     set_intra_block(PIPE_S, 4);
-    if (tile < 16) {
-        wait_intra_block(PIPE_V, 1);
-        dense::requant((__ubuf__ float *)dense::Result, (row)dense::Out, (__ubuf__ uint16_t *)dense::Stat);
-        order<PIPE_V, PIPE_MTE3>();
-        to_gm(arg(args, 13) + lane * 4096 + tile * 64, dense::Out, 4, 64, 1024);
-        to_gm(arg(args, 14) + tile * 32 + lane * 8, dense::Stat, 1, 8, 8);
-        set_intra_block(PIPE_MTE3, 2);
-    }
+    if (tile < 16 && !lane)
+        dense::publish_wo_a(arg(args, 13), arg(args, 14), tile);
 #endif
     pipe_barrier(PIPE_ALL);
     set_ctrl(ctrl);

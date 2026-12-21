@@ -76,6 +76,8 @@ The fold and normalization stores follow a Vector-to-MTE3 event. At the four han
 
 For each target token on layers 2 through 39, two of the four Cube blocks load WO_A weights during attention. The other two load WO_B first. Each block can read the first two value tiles before the softmax probabilities arrive. The Vector lanes publish the five sets of softmax statistics before the last attention products finish. They fold the denominator with the sink during that wait and combine the numerators in their original order once the products arrive.
 
+All three attention paths use the same handoff between the output projections. Each of the 16 WO_A Cubes sends its eight rows of 64 FP32 values to its first Vector lane. That lane rounds to BF16, quantizes the two 32-column groups per row, and writes all 16 exponents in one transfer. It acknowledges both stores before the Cube joins the WO_B barrier. The draft still ignores the padded eighth row.
+
 The target and draft read the input embedding locally. A single 16-lane lookup processes both Engram banks for the eight target positions. Each lane decodes its three 256-column shards, rounds to BF16, then computes the projection's MXFP8 values and 24 group scales. No scale group crosses a rank boundary. This removes the intermediate BF16 exchange and two quantization launches.
 
 The lane packs the 768 value bytes and 24 scale bytes into an 896-byte record. Each pair of bytes travels with the one-based step in the captured group and its complement. After checking the tags, the receiving lane copies the shards in rank order into the projection's two input tensors. The eight padding rows have zero payloads and E8M0 code 105, matching the original quantization floor.

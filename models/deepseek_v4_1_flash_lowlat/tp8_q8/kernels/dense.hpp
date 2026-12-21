@@ -148,22 +148,29 @@ __aicore__ inline void query(__ubuf__ float *result, __ubuf__ uint16_t *values, 
         }
     }
 }
-__aicore__ inline void requant(__ubuf__ float *result, row out, __ubuf__ uint16_t *scale) {
+// The first Vector lane owns all eight rows of one WO_A panel.
+// Each row contributes 64 FP8 values and two adjacent MX exponents.
+__aicore__ inline void publish_wo_a(bytes data, bytes scales, int col) {
+    wait_intra_block(PIPE_V, 1);
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         vector_s32 packed_rows, row_ids;
         vbr(packed_rows, 0);
         vci(row_ids, 0, INC_ORDER);
-        for (uint16_t i = 0; i < 4; ++i) {
+        for (uint16_t i = 0; i < 8; ++i) {
             vector_f32 a, x;
             vector_bf16 b;
-            vlds(a, result, i * 64, NORM);
+            vlds(a, (__ubuf__ float *)Result, i * 64, NORM);
             vcvt(b, a, all, ROUND_R, RS_DISABLE, PART_EVEN);
             vcvt(x, b, all, PART_EVEN);
-            QUANT_TWO_GROUPS(x, out, scale, i)
+            QUANT_TWO_GROUPS(x, (row)Out, (row)Stat, i)
         }
-        vsts((vector_u16 &)packed_rows, scale, 0, PK_B32, pset_b32(PAT_VL16));
+        vsts((vector_u16 &)packed_rows, (__ubuf__ uint16_t *)Stat, 0, PK_B32, pset_b32(PAT_VL8));
     }
+    order<PIPE_V, PIPE_MTE3>();
+    to_gm(data + col * 64, Out, 8, 64, O);
+    to_gm(scales + col * 32, Stat, 1, 16, 16);
+    set_intra_block(PIPE_MTE3, 2);
 }
 #endif
 } // namespace fast::dense
