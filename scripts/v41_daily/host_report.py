@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 
@@ -35,6 +36,12 @@ def export_trace(env, log, dest):
                 ],
                 stdout=stream, stderr=subprocess.STDOUT, check=True, timeout=300,
             )
+        # The exporter warns but exits successfully on torn records and
+        # log queue drops, including losses outside the five displayed spans.
+        warnings = dest.with_suffix(".log").read_text(encoding="utf-8", errors="replace")
+        if re.search(r"warning: (?:pid \d+ dropped \d+ host-log record|\d+ of \d+ \[STRACE\] records are incomplete)",
+                     warnings):
+            raise ValueError(f"Incomplete Simpler Host capture for {log.name}")
         out.replace(dest)
     return json.loads(dest.read_text(encoding="utf-8"))
 
@@ -45,6 +52,9 @@ def _capture(folder, pattern, record):
         files = [p for p in files if hashlib.sha256(p.read_bytes()).hexdigest() == digest]
     if len(files) != 1:
         raise ValueError(f"Expected exactly one matching trace for {pattern}")
+    with files[0].open("rb") as stream:
+        if any(b"WARNING: host-log flush" in line for line in stream):
+            raise ValueError("Host log flush failed or timed out")
     return files[0]
 
 
@@ -96,6 +106,11 @@ def _perfetto(data):
                         events.append(dict(ph="M", name="thread_name", pid=pid, tid=tid, args=dict(name=label)))
                 events.append(dict(ph="X", name=f"{label} {number}", cat=kind, pid=pid, tid=tid,
                                    ts=start, dur=round(end - start, 6)))
+        for rank, (dispatch, _) in enumerate(step["dispatch"]):
+            submit = step["submit"][0 if len(step["submit"]) == 1 else rank]
+            edge = dict(id=(number - 1) * 8 + rank + 1, name="Submit to Dispatch", cat="handoff")
+            events.append(dict(**edge, ph="s", pid=1, tid=11, ts=submit[0]))
+            events.append(dict(**edge, ph="f", pid=rank + 2, tid=(rank + 2) * 10 + 2, ts=dispatch, bp="e"))
     return json.dumps(dict(traceEvents=events, displayTimeUnit="ms",
                            metadata={"max_placement_uncertainty_us": data["uncertainty_us"]}),
                       allow_nan=False, separators=(",", ":")) + "\n"

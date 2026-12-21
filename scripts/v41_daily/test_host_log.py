@@ -20,7 +20,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from host_report import _capture
+from host_report import _capture, export_trace
 from scripts.v41_dspark_eval.host_log import throughput_log, timing_log
 
 
@@ -63,6 +63,23 @@ class CaptureTest(unittest.TestCase):
         first.write_text("changed")
         with self.assertRaises(ValueError):
             _capture(self.root, pattern, {"trace_sha256": digest})
+
+    def test_exporter_warnings_invalidate_measurements(self):
+        log, dest = self.root / "raw.log", self.root / "trace.json"
+        for warning in ("pid 20 dropped 1 host-log record(s)", "1 of 35 [STRACE] records are incomplete"):
+            def partial(cmd, **options):
+                Path(cmd[-1]).write_text("{}")
+                options["stdout"].write("warning: " + warning)
+
+            with patch("host_report.subprocess.run", side_effect=partial):
+                with self.assertRaisesRegex(ValueError, "Incomplete"):
+                    export_trace(self.root / "env.sh", log, dest)
+                self.assertFalse(dest.exists())
+
+    def test_reject_child_flush_warning(self):
+        (self.root / "strace.log").write_text("WARNING: host-log flush timed out after 1000 ms")
+        with self.assertRaisesRegex(ValueError, "Host log flush"):
+            _capture(self.root, "strace.log", {})
 
     def test_stderr_and_incomplete_spool(self):
         path = self.root / "strace.log"

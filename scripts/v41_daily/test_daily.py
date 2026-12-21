@@ -165,6 +165,9 @@ class DailyTests(unittest.TestCase):
         self.assertIn("<svg", files["host-128k.svg"])
         trace = json.loads(files["host-16k.json"])
         self.assertEqual(sum(e["ph"]=="X" for e in trace["traceEvents"]), 4000)
+        for phase in ("s", "f"):
+            edges = [e["id"] for e in trace["traceEvents"] if e["ph"] == phase]
+            self.assertEqual(edges, list(range(1, 801)))
         self.assertEqual(json.loads(files["raw.json"])[1]["step_boundaries"], 99)
         for invalid in (data[:1], [data[0], dict(data[1], accepted_counts=[1]+[5]*107+[4, 6])]):
             path.write_text(json.dumps(invalid))

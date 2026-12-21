@@ -255,7 +255,7 @@ def comment(suite, rows, versions, base, measured):
     ahead, total = sum(row[-2] for row in rows), sum(row[-1] for row in rows)
     lines += ["", note, "",
               "步间隔按同卡本步结束到下一步开始计算，每步取八卡最大值，再取中位数。排除预热及跨场景间隔。"
-              f"下一步开始提交早于上一步八卡全部完成的次数为 **{ahead}/{total}**。"
+              f"下一步首次 Submit 早于上一步八卡最后一个 Host Complete 结束的次数为 **{ahead}/{total}**。"
               "间隔包含回读、校验和调度，不能单独判定卡内异步执行。",
               "", "<details>", "<summary>Host 泳道图 · 展开查看所有场景</summary>", "", *images, "</details>", "",
               " · ".join(parts), "", f"CANN {versions['cann']} · PTOAS {versions['ptoas']} · "

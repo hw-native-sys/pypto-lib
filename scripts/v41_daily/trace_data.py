@@ -118,7 +118,7 @@ def _step(events, chips, index, links, origin):
               for name in (PREPARE, WALL, "chip.run.prepare_execution")]
     _check(len(submits) in (1, RANKS) and len(dispatch) == len(complete) == RANKS
            and all(len(group) == RANKS for group in by_pid), "Incomplete HostTrace round")
-    step = {"submit": sorted(_span(e) for e in submits.values()), "dispatch": [], "prepare": [],
+    step = {"submit": [], "dispatch": [], "prepare": [],
             "device": [], "complete": []}
     for rank, chip in enumerate(chips):
         row = chip["instances"][index]
@@ -142,6 +142,10 @@ def _step(events, chips, index, links, origin):
         _check(submit["ts"] <= dispatch[rank]["ts"] <= prepare["ts"] <= device["ts"]
                and device["ts"] + device["dur"] <= complete[rank]["ts"] + 0.001,
                "Impossible HostTrace event order")
+        # Preserve the recorded submit-to-rank edges. The producer may
+        # submit in a different order than the physical device list.
+        if len(submits) == RANKS or rank == 0:
+            step["submit"].append(_span(submit))
         step["dispatch"].append(_span(dispatch[rank]))
         step["prepare"].append(_span(prepare))
         step["device"].append(_span(device))
@@ -176,7 +180,7 @@ def extract(trace: dict, devices: list[int], cases: list[tuple[str, int, list[li
             first = offset + warmup
             offset = first + len(samples)
             selected = steps[first:offset]
-            base = selected[0]["submit"][0][0]
+            base = min(s for s, _ in selected[0]["submit"])
             for i, walls in enumerate(samples, first):
                 _check(len(walls) == RANKS and all(
                     _number(wall) and wall == chip["instances"][i]["device_wall_ns"] / 1000
