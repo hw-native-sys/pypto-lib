@@ -254,6 +254,9 @@ __aicore__ inline void local_max(tile values, tile out, int blocks) {
         vsts(peak, out, 0, ONEPT_B32, one);
     }
 }
+// Target rows retain their transformed values. For proposals, each
+// Vector lane first contributes only its assigned block masses.
+template <bool Store>
 __aicore__ inline void scale(tile values, tile exp, tile sums, int blocks, float peak, float temp) {
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
@@ -270,13 +273,34 @@ __aicore__ inline void scale(tile values, tile exp, tile sums, int blocks, float
                 vlds(x, values, at, NORM);
                 vsub(x, x, m, p, MODE_ZEROING);
                 vdiv(x, x, t, p, MODE_ZEROING);
-                vsts(x, values, at, NORM_B32, p);
+                if constexpr (Store)
+                    vsts(x, values, at, NORM_B32, p);
                 vexp(y, x, p, MODE_ZEROING);
-                vsts(y, exp, at, NORM_B32, p);
+                if constexpr (Store)
+                    vsts(y, exp, at, NORM_B32, p);
                 vcadd(y, y, p, MODE_ZEROING);
                 vadd(sum, sum, y, one, MODE_ZEROING);
             }
             vsts(sum, sums, i * 8, ONEPT_B32, one);
+        }
+    }
+}
+// MTE2 can collect the block sums while the eight probe teams
+// independently transform their logits, without a serial sum per tile.
+__aicore__ inline void proposal_scores(tile values, tile prob, int blocks, float peak, float temp) {
+    __VEC_SCOPE__ {
+        auto p = pset_b32(PAT_ALL);
+        vector_f32 t, m;
+        vbr(m, peak);
+        vbr(t, temp);
+        for (uint16_t j = 0; j < blocks * 10; ++j) {
+            vector_f32 x, y;
+            vlds(x, values, j * 64, NORM);
+            vsub(x, x, m, p, MODE_ZEROING);
+            vdiv(x, x, t, p, MODE_ZEROING);
+            vsts(x, values, j * 64, NORM_B32, p);
+            vexp(y, x, p, MODE_ZEROING);
+            vsts(y, prob, j * 64, NORM_B32, p);
         }
     }
 }
@@ -351,26 +375,26 @@ __aicore__ inline void mass(tile data, tile part, int blocks, float pivot) {
                 else
                     vcmp_ge(take, v, cut, p);
                 if constexpr (Track) {
-                    if constexpr (!Count) {
-                        vector_f32 chosen;
-                        vsel(chosen, unit, zero, take);
-                        vadd(members, members, chosen, p, MODE_ZEROING);
-                    }
-                    vector_f32 left, right;
-                    vsel(left, v, lo, take);
-                    vsel(right, hi, v, take);
-                    vmin(lo, lo, left, p, MODE_ZEROING);
-                    vmax(hi, hi, right, p, MODE_ZEROING);
+                    if constexpr (!Count)
+                        vadd(members, members, unit, take, MODE_MERGING);
+                    MaskReg reject;
+                    pnot(reject, take, p);
+                    vmin(lo, lo, v, take, MODE_MERGING);
+                    vmax(hi, hi, v, reject, MODE_MERGING);
                 }
-                if constexpr (Count)
-                    vsel(v, unit, zero, take);
-                else
+                if constexpr (Count) {
+                    vadd(total, total, unit, take, MODE_MERGING);
+                } else {
                     vsel(v, v, zero, take);
-                vcadd(v, v, p, MODE_ZEROING);
-                vadd(sum, sum, v, one, MODE_ZEROING);
+                    vcadd(v, v, p, MODE_ZEROING);
+                    vadd(sum, sum, v, one, MODE_ZEROING);
+                }
             }
-            vadd(total, total, sum, one, MODE_ZEROING);
+            if constexpr (!Count)
+                vadd(total, total, sum, one, MODE_ZEROING);
         }
+        if constexpr (Count)
+            vcadd(total, total, p, MODE_ZEROING);
         vsts(total, part, 0, ONEPT_B32, one);
         if constexpr (Track) {
             vcmin(lo, lo, p, MODE_ZEROING);
@@ -795,13 +819,27 @@ __aicore__ inline RowResult process(int worker, bytes src, bytes space, __gm__ f
         if (v > peak)
             peak = v;
     }
-    scale((tile)X, (tile)Prob, (tile)Work, blocks, live ? peak : 0.f, temp);
+    const bool nucleus = live && p > 0.f && p < 1.f;
+    if (Packed || !nucleus)
+        scale<true>((tile)X, (tile)Prob, (tile)Work, blocks, live ? peak : 0.f, temp);
     int retained = Vocab;
-    if (live && p > 0.f && p < 1.f) {
-        order<PIPE_V, PIPE_MTE3>();
-        if (worker < 8)
-            to_gm(space + lane * Pitch, Work, blocks, Pitch, 8 * Pitch);
-        join();
+    if (nucleus) {
+        if constexpr (Packed) {
+            order<PIPE_V, PIPE_MTE3>();
+            if (worker < 8)
+                to_gm(space + lane * Pitch, Work, blocks, Pitch, 8 * Pitch);
+            join();
+        } else {
+            // Publish one sum per 640 scores at the original index.
+            // The final denominator still reads all 202 sums in order.
+            const auto part = stripe(worker);
+            const int origin = 8 * part.begin + lane;
+            scale<false>((tile)X + part.begin * Block, (tile)Prob, (tile)Work, part.count, peak, temp);
+            order<PIPE_V, PIPE_MTE3>();
+            to_gm(space + origin * Pitch, Work, part.count, Pitch, 8 * Pitch);
+            join();
+            proposal_scores((tile)X, (tile)Prob, blocks, peak, temp);
+        }
         to_ub(Rows, space, Blocks * Pitch);
         order<PIPE_MTE2, PIPE_V>();
         normalize<Packed>((tile)Rows, (tile)Prob, blocks);

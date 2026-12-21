@@ -272,23 +272,25 @@ __aicore__ inline void store_probs(args_t a, bytes win, int worker, bool stochas
     to_gm(dest, Values, Chunks, E * 4, 8 * E * 4);
 }
 
-// One member of the first eight lanes owns the unique peak. Zero
-// in X identifies that logit after subtraction and temperature scaling.
+// Only the team stripes for the winning residue need to look for
+// the unique peak. The owner finds its zero after temperature scaling.
 __aicore__ inline void publish_singleton(args_t a, int worker, int step, float peak) {
-    if (worker >= 8 || ((field)filter::Answers)[8 * worker] != peak)
+    const int lane = worker % 8;
+    if (((field)filter::Answers)[8 * lane] != peak)
         return;
-    const int n = 25 + int(worker < 2);
+    const auto part = filter::stripe(worker);
+    const int n = part.count, first = part.begin;
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         vector_s32 pos, result;
         vci(pos, 0, INC_ORDER);
-        vadds(pos, pos, Block * worker, all, MODE_ZEROING);
+        vadds(pos, pos, Block * (lane + 8 * first), all, MODE_ZEROING);
         vbr(result, (int32_t)V);
         for (uint16_t i = 0; i < n; ++i) {
             for (uint16_t j = 0; j < 10; ++j) {
                 vector_f32 z;
                 MaskReg hit;
-                vlds(z, (fp)filter::X, i * Block + j * 64, NORM);
+                vlds(z, (fp)filter::X, (first + i) * Block + j * 64, NORM);
                 vcmps_eq(hit, z, 0.f, all);
                 vsel(result, pos, result, hit);
                 vadds(pos, pos, 64, all, MODE_ZEROING);
@@ -300,6 +302,8 @@ __aicore__ inline void publish_singleton(args_t a, int worker, int step, float p
     }
     order<PIPE_V, PIPE_S>();
     const int id = *((volatile __ubuf__ int32_t *)filter::Local);
+    if (id == V)
+        return;
     st_dev(uint32_t(id), arg<uint32_t>(a, draft_arg::Draft) + step, 0);
     dsb(DSB_DDR);
 }

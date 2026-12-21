@@ -132,7 +132,7 @@ The target accepts a proposal with probability `min(1, p / q)` using the stored 
 
 `sample_draft.cpp` keeps one Markov weight shard in L1 and the local projection in UB for seven dependent draws. Each draw exchanges the combined FP32 scores and feeds its actual token to the next iteration. Seven groups of eight Vector lanes then normalize the distributions directly into the proposal state. Both heads preserve the order of the twenty 8-by-808 tiles and the eight partial sums. A missing score shard or decision sets a fault before the final replica vote.
 
-`sampling.hpp` shares temperature scaling, nucleus filtering, top-k and categorical sampling. Eight groups probe different cutoffs for the same row. Each probe accumulates the 640-element segments in the original FP32 order. It also counts the included values and finds the smallest included and largest excluded values. These neighbors tighten the next search interval without skipping a possible cutoff.
+`sampling.hpp` shares temperature scaling, nucleus filtering, top-k and categorical sampling. Eight groups probe different cutoffs for the same row. Each probe accumulates the 640-element segments in the original FP32 order. Masked updates count the included values and track the smallest included and largest excluded values. A top-k probe only sums integer counts, so its lanes can accumulate independently before the final reduction. These neighbors tighten the next search interval without skipping a possible cutoff.
 
 A top-k probe that includes exactly k entries can keep them all. A top-p probe that reaches the requested mass can do the same for a single entry, or for two entries when the largest probability alone falls short. Once the search bounds meet, a passing set with exactly one more entry than the failing set has a unique boundary token. These counts are exact in FP32 for all 129,280 vocabulary entries. The two searches use separate scratch buffers so that an early top-k writer cannot overwrite a nucleus probe still being read.
 
@@ -140,7 +140,9 @@ A passing nucleus of n entries can also stop if no proper subset can reach top-p
 
 For remaining cases, two teams compute the mass strictly above the cutoff and the statistics for ties in parallel. A bit per pair of 640-token blocks marks which pairs contain ties. The scalar pass visits these pairs in vocabulary order and retains the original FP32 addition order. Each of the 64 workers owns three or four blocks for the final filter and draw. If a top-k pass may still remove a live token, the preceding top-p pass updates all eight copies of the row.
 
-A token with probability greater than one half that reaches top-p is the unique nucleus member. The draft head tests this using the original FP32 denominator before dividing the entire vocabulary. The lane with the maximum publishes its ID. The head stores the resulting one-hot row alongside the other proposal distributions. Later draws use their own counter positions.
+For a draft row with nucleus filtering, each of the 64 workers contributes the FP32 sums for its three or four blocks at their original vocabulary positions. Each probe team computes its transformed scores while the block sums travel to the readers. All teams still add the 202 block sums in the same order.
+
+A token with probability greater than one half that reaches top-p is the unique nucleus member. The draft head tests this using the original FP32 denominator before dividing the entire vocabulary. Only workers for the winning residue search their assigned blocks. The worker that finds the peak publishes its ID. The head stores the resulting one-hot row alongside the other proposal distributions. Later draws use their own counter positions.
 
 If the number of tokens at or above the nucleus boundary fits top-k, the second filter has no effect. For top-k from 1 through 128, bit masks let the scalar sampler skip exactly zero masses while still visiting every positive mass in order.
 
