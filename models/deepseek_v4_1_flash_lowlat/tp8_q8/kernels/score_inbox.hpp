@@ -52,11 +52,13 @@ __aicore__ inline void zero_pad() {
     }
 }
 
-template <bool Reset = true> __aicore__ inline int receive(__gm__ uint64_t *src, uint32_t tag) {
+template <bool Reset = true, int Stride = 64>
+__aicore__ inline int receive(__gm__ uint64_t *src, uint32_t tag) {
+    static_assert(Stride == 64 || (!Reset && Stride == 128));
     auto start = get_sys_cnt();
     const auto words = (volatile __ubuf__ uint32_t *)Mail;
     for (;;) {
-        copy_gm_to_ubuf_align_v2((row)Mail, (bytes)src, 0, 8, 8, 0, 0, false, 0, 64, 32);
+        copy_gm_to_ubuf_align_v2((row)Mail, (bytes)src, 0, 8, 8, 0, 0, false, 0, Stride, 32);
         order<PIPE_MTE2, PIPE_S>();
         uint32_t changed = 0;
 #pragma unroll

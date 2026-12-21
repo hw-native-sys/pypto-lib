@@ -10,6 +10,7 @@
 // all seven draws. Each score row gets a distinct TP8 communication page.
 #include "vocab.hpp"
 #include "sampling.hpp"
+#include "score_inbox.hpp"
 
 namespace fast::draft_arg {
 // PyPTO tensor arguments, explicit scalars and communication context.
@@ -301,31 +302,51 @@ __aicore__ inline void publish_singleton(args_t a, int worker, int step, float p
 // For a point-mass distribution the score and first maximizing ID are
 // sufficient. The decision uses the runtime temperature for this row.
 // Other rows still run the full sampling and rejection kernels.
-__aicore__ inline void point_proposal(args_t a, bytes win, int worker, int step, uint32_t ticket) {
+__aicore__ inline int point_proposal(args_t a, bytes win, int worker, int step, uint32_t ticket) {
     const int tile = worker / 2, rank = int(a[draft_arg::Rank]);
     auto ctx = (__gm__ uint64_t *)a[draft_arg::Context];
     auto row_start = win + Size * step;
-    constexpr int Count = 32 * 8;
-    static_assert(Count * Record <= Size && filter::Prob + Count * Record < Base);
+    // Use the same eight per-draw, per-sender inbox lines as the
+    // dense sampler. A single 64-bit store publishes the score, the
+    // first maximizing global ID and the nonzero generation together.
+    static_assert(32 * Record <= Size && filter::Prob + 32 * Record < Base);
+    static_assert(Notice % 8 == 0 && Notice + Tokens * 8 * 128 < Mass);
+    auto inbox = (__gm__ uint64_t *)(win + Notice + step * 8 * 128);
+    const uint32_t tag = ((ticket % 32767) + 1) << 17;
     if (!(worker & 1)) {
         wait_intra_block(PIPE_V, 2);
         peak_pair<true>((fp)Base + step * Part, (fp)0, (__ubuf__ uint32_t *)Score, rank * W + tile * Part,
                         tile == 31 ? Last : Part);
         order<PIPE_V, PIPE_MTE3>();
-        auto dest = (uint64_t)(row_start + (rank * 32 + tile) * Record) - ctx[2 + rank];
-        for (int j = 0; j < 8; ++j)
-            to_gm((bytes)(dest + ctx[2 + ((j + rank + tile) & 7)]), Score, 1, 8, 8);
+        to_gm(row_start + tile * Record, Score, 1, 8, 8);
     }
-    rendezvous(worker, rank, ctx, win + Notice + step * 8 * 128, arg<uint32_t>(a, draft_arg::Status), ticket);
-    if (!worker) {
-        to_ub(filter::Prob, row_start, Count * Record);
+    sync_vector<11>();
+    if (worker < 8) {
+        order<PIPE_S, PIPE_MTE2>();
+        to_ub(filter::Prob, row_start, 32 * Record);
         order<PIPE_MTE2, PIPE_V>();
-        peak_of_pairs<Count>((__ubuf__ uint32_t *)filter::Prob, (__ubuf__ uint32_t *)Score);
+        peak_of_pairs<32>((__ubuf__ uint32_t *)filter::Prob, (__ubuf__ uint32_t *)Score);
         order<PIPE_V, PIPE_S>();
-        auto result = (volatile __ubuf__ uint32_t *)Score;
-        st_dev(result[1], arg<uint32_t>(a, draft_arg::Draft) + step, 0);
+        auto best = (volatile __ubuf__ uint32_t *)Score;
+        auto remote = (__gm__ uint64_t *)((uint64_t)(inbox + rank * 16) - ctx[2 + rank] + ctx[2 + worker]);
+        uint64_t message = (uint64_t(best[0]) << 32) | tag | best[1];
+        st_dev(message, remote, 0);
         dsb(DSB_DDR);
     }
+    int id = 0;
+    if (worker & 1) {
+        order<PIPE_S, PIPE_MTE2>();
+        id = scores::receive<false, 128>(inbox, tag);
+        if ((unsigned)id >= V) {
+            veto(arg<uint32_t>(a, draft_arg::Status));
+            id = 0;
+        }
+        if (worker == 1) {
+            st_dev((uint32_t)id, arg<uint32_t>(a, draft_arg::Draft) + step, 0);
+            dsb(DSB_DDR);
+        }
+    }
+    return id;
 }
 
 __aicore__ inline void draw(args_t a, int tile, int lane) {
@@ -342,8 +363,9 @@ __aicore__ inline void draw(args_t a, int tile, int lane) {
         wait_intra_block(PIPE_V, 6);
     int singleton_mask = 0;
     for (int step = 0; step < Tokens; ++step) {
+        int point_id = 0;
         if (!sample) {
-            point_proposal(a, win, worker, step, (pos << 3) + step + 1);
+            point_id = point_proposal(a, win, worker, step, (pos << 3) + step + 1);
         } else {
             publish(a, win, worker, step, (pos << 3) + step + 1);
             auto source = win + Size * step + (worker % 8) * Block * 4;
@@ -357,10 +379,12 @@ __aicore__ inline void draw(args_t a, int tile, int lane) {
                     select_one(a, win, step, uniform(seed, pos + step, Proposal));
             }
         }
-        order<PIPE_S, PIPE_MTE3>();
-        sync_vector<15>();
+        if (sample || step + 1 == Tokens) {
+            order<PIPE_S, PIPE_MTE3>();
+            sync_vector<15>();
+        }
         if (lane && step + 1 < Tokens) {
-            int id = (int)ld_dev(arg<uint32_t>(a, draft_arg::Draft) + step, 0);
+            int id = sample ? (int)ld_dev(arg<uint32_t>(a, draft_arg::Draft) + step, 0) : point_id;
             int safe = unsigned(id) < V ? id : 0;
             to_ub(Feed, (bytes)(arg<uint16_t>(a, draft_arg::W1) + K * safe), K * 2);
             order<PIPE_MTE2, PIPE_MTE3>();
@@ -370,6 +394,13 @@ __aicore__ inline void draw(args_t a, int tile, int lane) {
     }
     if (lane)
         set_intra_block(PIPE_MTE3, 6);
+    // The final barrier covers every local read. Clear the same
+    // sender lines before the next invocation or sampler-mode change.
+    if (!sample && worker < Tokens * 8) {
+        auto flag = (__gm__ uint64_t *)(win + Notice + 128 * worker);
+        st_dev(uint64_t(0), flag, 0);
+        dsb(DSB_DDR);
+    }
     finish(a, worker);
     // The scalar draws are counter based. Skipping a point mass cannot
     // advance another draw. Retain all seven distributions for rejection.
