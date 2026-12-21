@@ -314,12 +314,18 @@ __aicore__ inline void normalize_row(args_t a, int worker, int rows, bool save) 
 // word carries the requested epoch. Each epoch has a unique writer
 // per word. The intervening TP exchange protects reuse of the page.
 //
-// Each rank uses disjoint intervals of the eight padding rows.
-// Neither ordinary TP flags nor the embedding inbox use that area.
+// The layer chains own both halves of each rank slot. The first
+// hop uses the upper eight rows and the replies use the lower eight.
+// The ordinary mesh signal and the embedding inbox are separate buffers.
 constexpr int Strip = 160, Per = 4, World = 8, Chunk = Strip * Per * 4;
-constexpr int FirstByte = 3072, SecondByte = 6144, Packet = 0, SumPacket = 4096;
+constexpr int FirstByte = 3072, Packet = 0, SumPacket = 4096;
+// Keep the eight replies together below the first-hop slots. The
+// 192-byte offset places the first reply on a 256-byte boundary in
+// the TP8 window. Each subsequent tile starts 11 such blocks later.
+constexpr int ReplyStart = 192, ReplyStride = Chunk + 256;
 constexpr int Invalid = 8192, Stage = 80 * 1024;
-static_assert(FirstByte + Chunk <= SecondByte && SecondByte + Chunk <= size_row);
+static_assert(FirstByte + Chunk <= size_row);
+static_assert(ReplyStart + (World - 1) * ReplyStride + Chunk <= 8 * size_row);
 static_assert(SumPacket + Chunk <= Invalid && Invalid + 256 <= residual);
 static_assert(Stage > rms_inv + 128 && Stage + World * Chunk <= 128 * 1024);
 __aicore__ inline void encode_tile(row src, __ubuf__ uint32_t *dst, uint32_t tag) {
@@ -440,7 +446,7 @@ __aicore__ inline uint32_t data_tag(uint32_t epoch) {
     return (epoch << 16) | ((epoch ^ 255u) << 24);
 }
 __aicore__ inline int aggregate_row(int half, int col) {
-    return (half * 4 + col / 8) * rank_stride + (8 + col % 8) * size_row + SecondByte;
+    return (half * 4 + col / 8) * rank_stride + ReplyStart + (col % 8) * ReplyStride;
 }
 __aicore__ inline void share_tile(args_t a, int worker, int data) {
     // Permute the owners within each group of eight senders. The inverse
@@ -505,10 +511,10 @@ __aicore__ inline bool owned_row(bytes bank, int token, int start, int width, ui
     for (;;) {
         const int stage = Live + alternate - 4 * (start - first * Strip);
         copy_gm_to_ubuf_align_v2((row)(uint64_t)stage, src + aggregate_row(half, first), 0, n, Slice, 0, 0,
-                                 false, 0, size_row, Slice);
+                                 false, 0, ReplyStride, Slice);
         if (n < count)
             copy_gm_to_ubuf_align_v2((row)(uint64_t)(stage + n * Slice), src + aggregate_row(half, first + n),
-                                     0, count - n, Slice, 0, 0, false, 0, size_row, Slice);
+                                     0, count - n, Slice, 0, 0, false, 0, ReplyStride, Slice);
         // On retry the new DMA can run during the rejected fold.
         // Retire that fold before reusing its private HC outputs.
         if (retry)
