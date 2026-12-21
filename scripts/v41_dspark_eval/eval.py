@@ -3419,8 +3419,14 @@ l3_sample_decode._pypto_distributed_entry = True
             return "group"
 
     def _exec_ho(code: str, tensors_in: dict[str, Any]) -> _FakeOrch:
+        # The legacy emitter is still tested after newer PyPTO versions
+        # dropped these private helpers. The fake worker below supplies them.
+        tree = ast.parse(code)
+        tree.body = [n for n in tree.body if not (
+            isinstance(n, ast.ImportFrom) and n.module == "pypto.runtime.distributed_runner"
+        )]
         ns: dict[str, Any] = {}
-        exec(compile(code, "<test_ho>", "exec"), ns)
+        exec(compile(tree, "<test_ho>", "exec"), ns)
         ns["TaskArgs"] = _FakeTaskArgs
         ns["TensorArgType"] = SimpleNamespace(INPUT="IN", INOUT="INOUT", OUTPUT_EXISTING="OUT")
         ns["prepare_rank_column"] = lambda _c, _w, _k, src, shp: (src.unbind(0), src.unbind(0)) if isinstance(src, torch.Tensor) and tuple(src.shape) == shp else None
