@@ -896,8 +896,8 @@ def decode_tp_output_post_token(
                             output_window, peer=group_base + peer, offsets=[0, shard_col], shape=[1, TP_COLUMNS],
                         )
                         acc = pl.add(acc, pl.cast(value, pl.FP32))
-            reduced_tile = pl.cast(acc, pl.BF16, mode="rint")
-            reduced_f32 = pl.cast(reduced_tile, pl.FP32)
+            reduced_tile = pl.tile.cast(acc, pl.BF16, mode="rint")
+            reduced_f32 = pl.tile.cast(reduced_tile, pl.FP32)
             if owner_rows:
                 pl.store(reduced_tile, [0, col], secondary)
                 hc_post_token_tile(
@@ -964,10 +964,10 @@ def decode_tp_owned_rows_post(
                     output_window, peer=owner, offsets=[row, col], shape=[1, TP_COLUMNS],
                 )
                 acc = pl.add(acc, pl.cast(values, pl.FP32))
-            reduced = pl.cast(acc, pl.BF16, mode="rint")
+            reduced = pl.tile.cast(acc, pl.BF16, mode="rint")
             pl.store(reduced, [row, col], secondary)
             hc_post_token_tile(
-                pl.cast(reduced, pl.FP32), residual_flat, post_mix, residual_mix_flat,
+                pl.tile.cast(reduced, pl.FP32), residual_flat, post_mix, residual_mix_flat,
                 output_flat, row, col, TP_COLUMNS,
             )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_tp_release", deps=[reduce_tid]) as release_tid:
@@ -1012,8 +1012,8 @@ def decode_local_output_post_token(
             value = pl.load(output_partial, [0, col], [1, TP_COLUMNS])
             zero = pl.tile.full([1, TP_COLUMNS], dtype=pl.FP32, value=0.0)
             acc = pl.add(zero, pl.cast(value, pl.FP32))
-            reduced_tile = pl.cast(acc, pl.BF16, mode="rint")
-            reduced_f32 = pl.cast(reduced_tile, pl.FP32)
+            reduced_tile = pl.tile.cast(acc, pl.BF16, mode="rint")
+            reduced_f32 = pl.tile.cast(reduced_tile, pl.FP32)
             if owner_rows:
                 pl.store(reduced_tile, [0, col], secondary)
                 hc_post_token_tile(
@@ -1055,8 +1055,8 @@ def decode_local_tp_post(
             if row < num_tokens:
                 value = pl.load(partial, [row, col], [1, TP_COLUMNS])
                 total = pl.add(total, pl.cast(value, pl.FP32))
-            reduced = pl.cast(total, pl.BF16, mode="rint")
-            update = pl.cast(reduced, pl.FP32)
+            reduced = pl.tile.cast(total, pl.BF16, mode="rint")
+            update = pl.tile.cast(reduced, pl.FP32)
             if owner_rows:
                 pl.store(reduced, [row, col], secondary)
                 hc_post_token_tile(update, residual_flat, post_mix, residual_mix_flat, output_flat,

@@ -790,7 +790,7 @@ def publish_index_rows(
 
 @pl.jit.inline(auto_scope=False)
 def _index_fp4_pairs():
-    byte = pl.cast(pl.tile.arange(0, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
+    byte = pl.tile.cast(pl.tile.arange(0, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
     byte = pl.ands(pl.add(byte, 128), 255)
     low = pl.cast(pl.cast(fp4_bf16_bits(byte), pl.FP32), pl.INT32, mode="rint")
     high = pl.cast(pl.cast(fp4_bf16_bits(pl.shrs(byte, 4)), pl.FP32), pl.INT32, mode="rint")

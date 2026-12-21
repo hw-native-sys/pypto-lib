@@ -1159,7 +1159,7 @@ def hc_head_norm_quantize_decode(
                     result = pl.cast(pl.mul(scaled, gamma), pl.BF16, mode="rint")
 
                     grouped = pl.reshape(result, [8, D // 8])
-                    fp32 = pl.cast(grouped, pl.FP32)
+                    fp32 = pl.tile.cast(grouped, pl.FP32)
                     peak_scratch = pl.create_tile([8, D // 8], dtype=pl.FP32)
                     peaks = pl.reshape(pl.row_max(pl.abs(fp32), tmp_tile=peak_scratch), [1, 8])
                     peak_zero = pl.tile.full([8, 8], dtype=pl.FP32, value=0.0)
@@ -1209,7 +1209,7 @@ def hc_head_norm_quantize_decode(
                 for k0 in pl.range(0, D, 256):
                     raw = pl.load(output, [row, k0], [8, 256], valid_shape=[rows, 256])
                     padded = pl.set_validshape(pl.fillpad(raw, pad_value=pl.PadValue.zero), 8, 256)
-                    encoded = _checkpoint_codes(pl.cast(padded, pl.FP32), denominator, batch_inverse)
+                    encoded = _checkpoint_codes(pl.tile.cast(padded, pl.FP32), denominator, batch_inverse)
                     pl.store(encoded, [row, k0], payload)
     return payload, scale, ready
 
@@ -1468,7 +1468,7 @@ def hc_post_collapse_block(
     """Mix one Decode tile and collapse its four FP32 streams."""
     t = block // (D // d_tile)
     d0 = (block % (D // d_tile)) * d_tile
-    x_tile = pl.cast(pl.load(sublayer, [t, d0], [1, d_tile]), pl.FP32)
+    x_tile = pl.tile.cast(pl.load(sublayer, [t, d0], [1, d_tile]), pl.FP32)
     return hc_post_collapse_tile(
         x_tile, residual_flat, post_mix, residual_mix_flat, output_flat,
         t, d0, incoming, collapsed, d_tile,

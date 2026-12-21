@@ -30,6 +30,7 @@ from config import (
     CAPTURE_DECODE_TAPS,
     COMPRESSED_CACHE_GROUP,
     EP_SIZE,
+    FUSED_MOE,
     INDEX_CACHE_GROUP,
     LOCAL_T_DYN,
     QA_KV_DTYPE,
@@ -109,7 +110,7 @@ from lm_head import (
     _final_norm,
 )
 from decode_moe import META_COLS, META_ROWS
-from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore
+from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer_nd, prefill_ffn_restore
 from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz, decode_tp_output_post, retire_prefill_signals
 from qkv_proj_rope import ROPE_ROWS_DYN, decode_qkv_proj_rope, normalize_rotate_kv
 from rmsnorm import rms_norm_tiled
@@ -526,7 +527,7 @@ def _dspark_drafter_stage(
                     ffn_reuse_deps[0] = prior_round[0]
                 route_payload = pl.create_tensor([DRAFT_MOE_TOKENS, D], dtype=pl.INT8)
                 route_scales = pl.create_tensor([1, DRAFT_MOE_TOKENS], dtype=pl.FP32)
-                ffn_owned, _ = moe_sublayer(
+                ffn_owned, _ = moe_sublayer_nd(
                     attention_hidden, attention_pre_mix, ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                     layer_ffn_norm, ffn_gate_weight, ffn_correction_bias,
                     ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w2, ffn_routed_w2_scale,
@@ -1042,6 +1043,19 @@ def l2_decode_fwd_dspark(
         engram_req_arrived, engram_resp_arrived, engram_done_arrived,
         engram_lookup, attention_num_tokens, engram_clear_counts, rank,
     )
+    if FUSED_MOE:
+        # Fence Drafter + Device Engram HCCS collectives before Target Layer 0 FusedMoE.
+        # On idle ranks (num_tokens == 0), FusedMoE launches 24 blocking clusters (100% of
+        # AIC/AIV cores); without this fence, idle ranks enter Layer 0 fusedmoe before
+        # finishing _lookup_rows_hccs / _dspark_drafter_stage, starving active ranks' SDMA waits.
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="a3_dspark_pre_target_fence", allow_early_resolve=False):
+            _e_anchor = pl.cast(pl.read(engram_lookup, [0, 0, 0]), pl.FP32)
+            _d_anchor = pl.read(draft_ffn_arrived, [0, 0])
+            _x_anchor = pl.read(target_x_hc, [0, 0, 0])
+            _r_anchor = pl.read(recv_meta, [0, 0])
+            if _e_anchor == _e_anchor or _d_anchor == _d_anchor:
+                pl.write(target_x_hc, [0, 0, 0], _x_anchor)
+                pl.write(recv_meta, [0, 0], _r_anchor)
 
     # 3. 40-layer Target verify forward (capturing L37-39 taps into target_hidden).
     compressed_token_rope_cos = pl.create_tensor([DECODE_CAPACITY, ROPE_HALF], dtype=pl.FP32)

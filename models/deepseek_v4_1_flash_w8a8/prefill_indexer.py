@@ -812,7 +812,7 @@ def prepare_prefill_index_query(
 @pl.jit.inline
 def _index_fp4_pairs():
     """Build one lookup of the two BF16 values in each signed cache byte."""
-    code = pl.cast(pl.tile.arange(-128, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
+    code = pl.tile.cast(pl.tile.arange(-128, [1, 256], dtype=pl.INT32), pl.INT16, mode="rint")
     low = pl.cast(pl.cast(fp4_bf16_bits(code), pl.FP32), pl.INT32, mode="rint")
     high = pl.cast(pl.cast(fp4_bf16_bits(pl.shrs(code, 4)), pl.FP32), pl.INT32, mode="rint")
     low_bits = pl.sub(low, pl.mul(pl.shrs(low, 31), 65536))

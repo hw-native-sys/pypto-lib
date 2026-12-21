@@ -847,79 +847,79 @@ _expert_routed_nd = _make_expert_routed_compute(False)
 _expert_routed_nz = _make_expert_routed_compute(True)
 
 
-@pl.jit.inline(auto_scope=False)
-def expert_routed_scatter(
-    recv_x: pl.Tensor,
-    recv_mx_scale: pl.Tensor,
-    recv_weights: pl.Tensor,
-    recv_expert_count: pl.Tensor,
-    routed_w1: pl.Tensor,
-    routed_w1_scale: pl.Tensor,
-    routed_w3: pl.Tensor,
-    routed_w3_scale: pl.Tensor,
-    routed_w2: pl.Tensor,
-    routed_w2_scale: pl.Tensor,
-    recv_route: pl.Tensor,
-    routed_output: pld.DistributedTensor[[ROUTE_T_DYN, D], pl.BF16],
-    input_ready: pl.Scalar[pl.TASK_ID],
-    prefill: pl.constexpr,
-    routes_per_source: pl.constexpr,
-    recv_capacity: pl.constexpr,
-    combine_arrived: pld.DistributedTensor,
-    my_rank: pl.Scalar[pl.INT32],
-    moe_epoch: pl.Scalar[pl.INT32],
-    route_signals: pl.Scalar[pl.BOOL],
-    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
-):
-    """Compute compact INT8 expert rows and return weighted outputs to their owners."""
-    scales = pl.reshape(recv_mx_scale, [recv_capacity, 1])
-    completion = pl.array.create(local_experts, pl.TASK_ID)
-    for expert in pl.parallel(local_experts):
-        completion[expert] = pl.system.task_dummy(deps=[input_ready])
-        count = pl.read(recv_expert_count, [expert, 0])
-        if count > 0:
-            padded_count = (count + 15) // 16 * 16
-            offset = pl.cast(pl.read(recv_expert_count, [expert, 1]), pl.INDEX)
-            source = pl.slice(recv_x, [padded_count, D], [offset, 0])
-            source_scale = pl.slice(scales, [padded_count, 1], [offset, 0])
-            scale1 = pl.slice(routed_w1_scale, [1, MOE_INTER], [expert, 0])
-            scale3 = pl.slice(routed_w3_scale, [1, MOE_INTER], [expert, 0])
-            output = pl.create_tensor([padded_count, D], dtype=pl.BF16)
-            scale2 = pl.slice(routed_w2_scale, [1, D], [expert, 0])
-            route_weights = pl.slice(recv_weights, [1, padded_count], [0, offset])
-            if PACKED_ROUTED_WEIGHTS and local_experts == N_LOCAL_EXPERTS:
-                _expert_routed_nz(
+def _make_expert_routed_scatter(routed_compute):
+    @pl.jit.inline(auto_scope=False)
+    def _scatter(
+        recv_x: pl.Tensor,
+        recv_mx_scale: pl.Tensor,
+        recv_weights: pl.Tensor,
+        recv_expert_count: pl.Tensor,
+        routed_w1: pl.Tensor,
+        routed_w1_scale: pl.Tensor,
+        routed_w3: pl.Tensor,
+        routed_w3_scale: pl.Tensor,
+        routed_w2: pl.Tensor,
+        routed_w2_scale: pl.Tensor,
+        recv_route: pl.Tensor,
+        routed_output: pld.DistributedTensor[[ROUTE_T_DYN, D], pl.BF16],
+        input_ready: pl.Scalar[pl.TASK_ID],
+        prefill: pl.constexpr,
+        routes_per_source: pl.constexpr,
+        recv_capacity: pl.constexpr,
+        combine_arrived: pld.DistributedTensor,
+        my_rank: pl.Scalar[pl.INT32],
+        moe_epoch: pl.Scalar[pl.INT32],
+        route_signals: pl.Scalar[pl.BOOL],
+        local_experts: pl.constexpr = N_LOCAL_EXPERTS,
+    ):
+        """Compute compact INT8 expert rows and return weighted outputs to their owners."""
+        scales = pl.reshape(recv_mx_scale, [recv_capacity, 1])
+        completion = pl.array.create(local_experts, pl.TASK_ID)
+        for expert in pl.parallel(local_experts):
+            completion[expert] = pl.system.task_dummy(deps=[input_ready])
+            count = pl.read(recv_expert_count, [expert, 0])
+            if count > 0:
+                padded_count = (count + 15) // 16 * 16
+                offset = pl.cast(pl.read(recv_expert_count, [expert, 1]), pl.INDEX)
+                source = pl.slice(recv_x, [padded_count, D], [offset, 0])
+                source_scale = pl.slice(scales, [padded_count, 1], [offset, 0])
+                scale1 = pl.slice(routed_w1_scale, [1, MOE_INTER], [expert, 0])
+                scale3 = pl.slice(routed_w3_scale, [1, MOE_INTER], [expert, 0])
+                output = pl.create_tensor([padded_count, D], dtype=pl.BF16)
+                scale2 = pl.slice(routed_w2_scale, [1, D], [expert, 0])
+                route_weights = pl.slice(recv_weights, [1, padded_count], [0, offset])
+                routed_compute(
                     source, source_scale, route_weights,
                     routed_w1[expert], scale1, routed_w3[expert], scale3, routed_w2[expert], scale2,
                     output, count, prefill,
                 )
-            else:
-                _expert_routed_nd(
-                    source, source_scale, route_weights,
-                    routed_w1[expert], scale1, routed_w3[expert], scale3, routed_w2[expert], scale2,
-                    output, count, prefill,
-                )
-            workers = pl.min(pl.min(32, (count + 3) // 4), pl.system.available_aiv_count())
-            with pl.spmd(workers, name_hint="routed_return") as returned:
-                worker = pl.tile.get_block_idx()
-                for row in pl.range(worker, count, workers):
-                    address = pl.cast(pl.read(recv_route, [0, offset + row]), pl.INDEX)
-                    route = address % routes_per_source
-                    source_rank = address // routes_per_source
-                    pld.tensor.put(
-                        dst=routed_output, peer=source_rank, src=output,
-                        dst_offsets=[route, 0], src_offsets=[row, 0], shape=[1, D],
-                    )
-                    if not prefill and TP_SIZE == 1:
-                        # The gate selects each expert at most once per input
-                        # row. This path has one input row per source rank.
-                        if route_signals and source_rank != my_rank:
-                            pld.system.notify(
-                                target=combine_arrived, peer=source_rank,
-                                offsets=[my_rank, expert, 0], value=moe_epoch, op=pld.NotifyOp.Set,
-                            )
-            completion[expert] = returned
-    return pl.system.task_dummy(deps=[completion])
+                workers = pl.min(pl.min(32, (count + 3) // 4), pl.system.available_aiv_count())
+                with pl.spmd(workers, name_hint="routed_return") as returned:
+                    worker = pl.tile.get_block_idx()
+                    for row in pl.range(worker, count, workers):
+                        address = pl.cast(pl.read(recv_route, [0, offset + row]), pl.INDEX)
+                        route = address % routes_per_source
+                        source_rank = address // routes_per_source
+                        pld.tensor.put(
+                            dst=routed_output, peer=source_rank, src=output,
+                            dst_offsets=[route, 0], src_offsets=[row, 0], shape=[1, D],
+                        )
+                        if not prefill and TP_SIZE == 1:
+                            # The gate selects each expert at most once per input
+                            # row. This path has one input row per source rank.
+                            if route_signals and source_rank != my_rank:
+                                pld.system.notify(
+                                    target=combine_arrived, peer=source_rank,
+                                    offsets=[my_rank, expert, 0], value=moe_epoch, op=pld.NotifyOp.Set,
+                                )
+                completion[expert] = returned
+        return pl.system.task_dummy(deps=[completion])
+
+    return _scatter
+
+
+expert_routed_scatter = _make_expert_routed_scatter(_expert_routed_nz if PACKED_ROUTED_WEIGHTS else _expert_routed_nd)
+expert_routed_scatter_nd = _make_expert_routed_scatter(_expert_routed_nd)
 
 
 GROUP_ROW_TILE = 16
@@ -1111,7 +1111,7 @@ def _group_activation(
                 pl.store(pl.set_validshape(factor, valid, 1), [scratch_row, 0], scale)
                 for inter in pl.range(0, MOE_INTER, PREFILL_ACT_TILE):
                     panel = pl.tile.slice(cached, [VEC_M_TILE, PREFILL_ACT_TILE], [0, inter])
-                    codes = _checkpoint_codes(pl.cast(panel, pl.FP32), denominator, inverse)
+                    codes = _checkpoint_codes(pl.tile.cast(panel, pl.FP32), denominator, inverse)
                     pl.store(pl.set_validshape(codes, valid, PREFILL_ACT_TILE), [scratch_row, inter], payload)
     return ready
 

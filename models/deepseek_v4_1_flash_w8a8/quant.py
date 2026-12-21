@@ -73,7 +73,7 @@ def _make_encode_checkpoint_panel():
     ):
         raw = pl.load(source, [row, k0], [8, 256], valid_shape=[rows, 256])
         padded = pl.set_validshape(pl.fillpad(raw, pad_value=pl.PadValue.zero), 8, 256)
-        value = pl.cast(padded, pl.FP32)
+        value = pl.tile.cast(padded, pl.FP32)
         encoded = _checkpoint_codes(value, denominator, inverse)
         pl.store(encoded, [row, k0], payload)
 
@@ -271,7 +271,7 @@ def _make_quantize_decode_active_row(name_hint: str):
                     pl.store(pl.reshape(padding_scale, [8, 1]), [8, 0], scale)
                 denominator = pl.mul(pl.maximum(maximum, 127e-30), 1.0 / 128.0)
                 inverse = pl.recip(denominator)
-                value = pl.cast(
+                value = pl.tile.cast(
                     pl.reshape(pl.load(source, [0, col], [1, DECODE_QUANT_ENCODE_TILE]), [8, DECODE_QUANT_ENCODE_TILE // 8]),
                     pl.FP32,
                 )
@@ -330,7 +330,7 @@ def _quantize_decode_wide_row(
                 column = worker * (width // 2)
                 panel = pl.load(source, [0, column], [1, width // 2])
                 panel_rows = pl.reshape(panel, [8, width // 16])
-                activation = pl.cast(panel_rows, pl.FP32)
+                activation = pl.tile.cast(panel_rows, pl.FP32)
                 encoded = _checkpoint_codes(activation, denominator, inverse)
                 pl.store(pl.reshape(encoded, [1, width // 2]), [0, column], payload)
             else:
@@ -383,7 +383,7 @@ def _quantize_decode_wide_pair(
                 denominator = pl.mul(pl.maximum(maximum, 127e-30), 1.0 / 128.0)
                 inverse = pl.recip(denominator)
                 panel = pl.load(source, [row, col], [1, width // 2])
-                value = pl.cast(pl.reshape(panel, [8, width // 16]), pl.FP32)
+                value = pl.tile.cast(pl.reshape(panel, [8, width // 16]), pl.FP32)
                 encoded = _checkpoint_codes(value, denominator, inverse)
                 pl.store(pl.reshape(encoded, [1, (width // 2)]), [row, col], payload)
             else:
@@ -716,7 +716,7 @@ def normalize_quantize_projection_activation(
                 rows = pl.max(0, pl.min(VEC_M_TILE, num_tokens - row))
                 raw = pl.load(source, [row, 0], [VEC_M_TILE, width], valid_shape=[rows, width])
                 padded = pl.set_validshape(pl.fillpad(raw, pad_value=pl.PadValue.zero), VEC_M_TILE, width)
-                value = pl.cast(padded, pl.FP32)
+                value = pl.tile.cast(padded, pl.FP32)
                 square = pl.mul(value, value)
                 norm_scratch = pl.create_tile([VEC_M_TILE, width], dtype=pl.FP32)
                 row_sum = pl.row_sum(square, tmp_tile=norm_scratch)
@@ -964,7 +964,7 @@ def decode_fp4(payload: pl.Tile[[CODE_ROWS_DYN, CODE_COLS_DYN], pl.UINT8], rows:
     """Unpack E2M1 nibble pairs into BF16 rows."""
     fixed = pl.reshape(payload, [rows, width // 2])
     signed_bytes = pl.reinterpret_view(fixed, pl.INT8)
-    raw = pl.cast(pl.cast(signed_bytes, pl.FP16), pl.INT16, mode="rint")
+    raw = pl.tile.cast(pl.tile.cast(signed_bytes, pl.FP16), pl.INT16, mode="rint")
     low_word = fp4_bf16_bits(raw)
     high_word = fp4_bf16_bits(pl.shrs(raw, 4))
     low_lanes = pl.tile.full([rows, width], dtype=pl.INT16, value=0)
