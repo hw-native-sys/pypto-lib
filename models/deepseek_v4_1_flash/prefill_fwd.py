@@ -72,13 +72,13 @@ from hc import hc_capture, hc_head_norm, mega_mhc, mega_mhc_replay, hc_post, hc_
 from input_pack import pack_c2a_metadata, pack_cp_prefill_inputs, pack_x_hc, prepare_prefill_query_ranges
 from rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
 from engram import (
-    ENGRAM_STORAGE,
+    ENGRAM_PREFILL_GATHERED, ENGRAM_PREFILL_SLOTS, ENGRAM_STORAGE,
     add_engram_arguments, engram_projection_codegen, validate_engram_group,
     ENGRAM_K, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
-    engram, zero_engram_window_sources,
+    engram, engram_prefill_gathered, zero_engram_window_sources,
 )
 from utils import paged_slots, window_metadata
-from lm_head import clear_lm_head_signals, lm_head
+from lm_head import clear_lm_head_signals, lm_head_after
 from sample import SAMPLING_EPS, sample
 from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
 from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS
@@ -95,6 +95,11 @@ from prefill_c1a_reindex import allocate_reindex_metadata, prefill_c1a_reindex, 
 from prefill_c1a_reuse import prefill_c1a_reuse, prefill_c1a_reuse_cp
 
 # Dynamic shape variables.
+ENGRAM_PREFILL_TABLE_ROWS = (
+    ENGRAM_PREFILL_SLOTS * 2 * CAPACITY if ENGRAM_PREFILL_GATHERED else 2 * ENGRAM_SHARD_ROWS
+)
+ENGRAM_PREFILL_PAYLOAD_COLS = ENGRAM_K if ENGRAM_PREFILL_GATHERED else 256
+ENGRAM_PREFILL_SCALE_COLS = (ENGRAM_K // 32) if ENGRAM_PREFILL_GATHERED else 8
 VOCAB_DYN = pl.dynamic("PREFILL_VOCAB_DYN")
 PAGES = pl.dynamic("PREFILL_HISTORY_PAGES")
 WINDOW_PAGES = pl.dynamic("PREFILL_WINDOW_PAGES")
@@ -665,8 +670,8 @@ def prefill_replay_hc(
 def prefill_fwd(
     embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_scales: pld.DistributedTensor[[ENGRAM_PREFILL_TABLE_ROWS, ENGRAM_PREFILL_SCALE_COLS], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[ENGRAM_PREFILL_TABLE_ROWS, ENGRAM_PREFILL_PAYLOAD_COLS], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -988,12 +993,20 @@ def prefill_fwd(
                 engram_slot = layer // 14
                 engram_scale_offset = engram_slot * (ENGRAM_K // 32)
                 layer_engram_scale = engram_wkv_scale[engram_scale_offset : engram_scale_offset + ENGRAM_K // 32]
-                engram(
-                    local_engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
-                    engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
-                    attn_residual, attn_residual, pre_mix=local_pre,
-                    active_rows=pl.cast(local_encoder_active, pl.INDEX),
-                )
+                if ENGRAM_PREFILL_GATHERED:
+                    engram_prefill_gathered(
+                        local_engram_ids, engram_payload, engram_scales, engram_slot, CAPACITY,
+                        engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
+                        attn_residual, attn_residual, pre_mix=local_pre,
+                        active_rows=pl.cast(local_encoder_active, pl.INDEX),
+                    )
+                else:
+                    engram(
+                        local_engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
+                        engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
+                        attn_residual, attn_residual, pre_mix=local_pre,
+                        active_rows=pl.cast(local_encoder_active, pl.INDEX),
+                    )
             if local_encoder_active > 0:
                 # The projection reads the input extent and the reduction reads the pre-mix extent.
                 encoder_rows = pl.cast(local_encoder_active, pl.INDEX)
@@ -1197,10 +1210,14 @@ def prefill_fwd(
                 final_hc[:decoder_rows], final_mix[:decoder_rows],
                 final_norm_weight, hidden_states[:decoder_rows], worker_limit=64,
             )
-    lm_head(
+    # Order the TP-sharded LM-head collective after the final MoE collective on
+    # ranks with decoder_count == 0, where _prefill_hc_post and hc_head_norm
+    # are skipped and would otherwise leave lm_head without a dependency edge
+    # on moe_ready.
+    lm_head_after(
         hidden_states, lm_head_weight, logit_rows, logits,
         head_hidden, head_hidden_done, head_logits, head_logits_done,
-        rank, PREFILL_LOGIT_ROWS,
+        rank, PREFILL_LOGIT_ROWS, moe_ready,
     )
     clear_lm_head_signals(logits, head_hidden_done, head_logits_done)
     sample_rows = pl.tensor.dim(sampling_temperatures, 0)
@@ -1215,8 +1232,8 @@ def prefill_fwd(
 def l2_prefill_fwd(
     embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_scales: pld.DistributedTensor[[ENGRAM_PREFILL_TABLE_ROWS, ENGRAM_PREFILL_SCALE_COLS], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[ENGRAM_PREFILL_TABLE_ROWS, ENGRAM_PREFILL_PAYLOAD_COLS], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -1357,8 +1374,8 @@ def l2_prefill_fwd(
 def l3_prefill_fwd(
     embedding_weight: pl.Tensor[[RANKS, VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[RANKS, 2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_scales: pld.DistributedTensor[[ENGRAM_PREFILL_TABLE_ROWS, ENGRAM_PREFILL_SCALE_COLS], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[ENGRAM_PREFILL_TABLE_ROWS, ENGRAM_PREFILL_PAYLOAD_COLS], pl.UINT8],
     engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[RANKS, 2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[RANKS, 2, HC_MULT, D], pl.FP32],
@@ -1535,8 +1552,8 @@ def l3_prefill_fwd(
 def l2_prefill_fwd_dspark(
     embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_scales: pld.DistributedTensor[[ENGRAM_PREFILL_TABLE_ROWS, ENGRAM_PREFILL_SCALE_COLS], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[ENGRAM_PREFILL_TABLE_ROWS, ENGRAM_PREFILL_PAYLOAD_COLS], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -1695,8 +1712,8 @@ def l2_prefill_fwd_dspark(
 def l3_prefill_fwd_dspark(
     embedding_weight: pl.Tensor[[RANKS, VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[RANKS, 2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_scales: pld.DistributedTensor[[ENGRAM_PREFILL_TABLE_ROWS, ENGRAM_PREFILL_SCALE_COLS], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[ENGRAM_PREFILL_TABLE_ROWS, ENGRAM_PREFILL_PAYLOAD_COLS], pl.UINT8],
     engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[RANKS, 2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[RANKS, 2, HC_MULT, D], pl.FP32],
