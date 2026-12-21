@@ -484,7 +484,8 @@ def q_norm_full(
     write_latent: pl.constexpr,
 ):
     """Normalize full M16 tiles of projected Q rows and publish their M16-packed MXFP8 representation."""
-    scale_matrix = pl.reshape(scales, [pl.tensor.dim(scales, 1) // (MX_M_TILE * 2), MX_M_TILE * 2])
+    scale_rows = pl.tensor.dim(scales, 1) // (MX_M_TILE * 2)
+    scale_matrix = pl.reshape(scales, [scale_rows, MX_M_TILE * 2])
     tile_count = pl.tensor.dim(payload, 0) // MX_M_TILE
     workers = pl.min(tile_count, pl.system.available_aiv_count())
     # Each AIV handles strided 16-row tiles and loads the shared norm weight once.
