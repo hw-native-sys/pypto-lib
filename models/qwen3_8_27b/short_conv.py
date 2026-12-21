@@ -180,7 +180,8 @@ def build_packed_state_swap_kernel(t: int, rows: int, c: int = C, k: int = K,
         row_halos: pl.Out[pl.Tensor[[rows * (k - 1), c], pl.BF16]],
     ):
         conv_state.bind_dynamic(0, CSTATE_DYN)
-        cs = pl.reshape(conv_state, [pl.tensor.dim(conv_state, 0) * (k - 1), c])
+        state_len = pl.tensor.dim(conv_state, 0) * (k - 1)
+        cs = pl.reshape(conv_state, [state_len, c])
         bands = c // STATE_TILE
         for block in pl.spmd(rows * bands, name_hint="conv_state_swap"):
             owner = block // bands
