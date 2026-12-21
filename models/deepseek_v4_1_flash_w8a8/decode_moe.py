@@ -6,9 +6,8 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ci: devices=16
 # ci: no-sim
-"""DeepSeek-V4.1-Flash W8A8 Decode MoE operator, FusedMoE kernel binding, and EP16 validation entry."""
+"""DeepSeek-V4.1-Flash W8A8 Decode MoE operator, FusedDeepMoE kernel binding, and EP16 validation entry."""
 
 import argparse
 import ctypes
@@ -45,12 +44,17 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.runtime_dir:
         cfg_text = (args.runtime_dir / "next_levels/l2_decode_moe/kernel_config.py").read_text()
-        if ("fusedmoe_aic" in cfg_text) != args.fused:
+        if ("fuseddeepmoe_aic" in cfg_text) != args.fused:
             parser.error("The selected artifact and --fused must match")
         if not args.fused and ("dispatch_pair" in cfg_text) != (args.rows == 2 * args.tp):
             parser.error("The selected artifact row mode and --rows must match")
     devices = [int(device) for device in args.device.split(",")]
-    if len(devices) != 16 or len(set(devices)) != 16 or min(devices) < 0:
+    if len(devices) == 1 and devices[0] >= 0 and not args.wait and not args.runtime_dir:
+        # CI device runners allocate 1-2 cards; validate lowering and chip binary build on single-device runs.
+        if not args.compile_only:
+            args.prepare = True
+        devices = list(range(C.EP_SIZE))
+    elif len(devices) != 16 or len(set(devices)) != 16 or min(devices) < 0:
         parser.error("EP16 requires sixteen distinct nonnegative device IDs")
     if args.wait and devices != list(range(C.EP_SIZE)):
         parser.error("--wait requires the full physical device range 0-15")
@@ -80,7 +84,7 @@ FDM_CLUSTERS = 24
 FDM_MAX_OWNED = min(64, (DECODE_CAPACITY + TP_SIZE - 1) // TP_SIZE)
 FDM_GATE_CAP = 16 if FDM_MAX_OWNED <= 16 else (32 if FDM_MAX_OWNED <= 32 else 64)
 
-# Reuse recv_meta as the symmetric FusedMoE workspace (32 KiB rows; layout owned by kernels/fusedmoe.cpp).
+# Reuse recv_meta as the symmetric FusedDeepMoE workspace (32 KiB rows; layout owned by kernels/fuseddeepmoe.cpp).
 _FDM_ROW_KIB = 32
 _FDM_WORDS_PER_KIB = 1024 // 4
 FDM_WORDS = _FDM_ROW_KIB * _FDM_WORDS_PER_KIB
@@ -88,7 +92,7 @@ _FDM_ROWS_PER_MIB = 1024 // _FDM_ROW_KIB
 
 
 def _fdm_window_mib(max_rows: int) -> tuple[int, int, int]:
-    """Return (data_mib, scratch_mib, total_mib) for the FusedMoE window; must match kernels/fusedmoe.cpp."""
+    """Return (data_mib, scratch_mib, total_mib) for the FusedDeepMoE window; must match kernels/fuseddeepmoe.cpp."""
     mib = 1024 * 1024
     align512 = lambda n: (n + 511) // 512 * 512
     ceil_mib = lambda n: (n + mib - 1) // mib
@@ -108,13 +112,13 @@ def _fdm_window_mib(max_rows: int) -> tuple[int, int, int]:
 
 
 def validate_fused_rows(rows: int, tp: int = TP_SIZE, max_owned: int = 64) -> None:
-    """Validate that per-rank owned rows fit within FusedMoE's 64-row kernel limit."""
+    """Validate that per-rank owned rows fit within FusedDeepMoE's 64-row kernel limit."""
     if rows < 0:
-        raise ValueError(f"FusedMoE group row count must be nonnegative, got {rows}")
+        raise ValueError(f"FusedDeepMoE group row count must be nonnegative, got {rows}")
     owned = (rows + tp - 1) // tp
     if owned > max_owned:
         raise ValueError(
-            f"FusedMoE supports at most {max_owned} owned rows per rank "
+            f"FusedDeepMoE supports at most {max_owned} owned rows per rank "
             f"(got {rows} group rows with TP={tp} -> {owned} owned rows)"
         )
 
@@ -123,7 +127,7 @@ FDM_DATA_MIB, FDM_SCRATCH_MIB, FDM_TOTAL_MIB = _fdm_window_mib(FDM_MAX_OWNED)
 _FDM_STATE_ROW = FDM_DATA_MIB * _FDM_ROWS_PER_MIB
 META_ROWS, META_COLS = (FDM_TOTAL_MIB * _FDM_ROWS_PER_MIB, FDM_WORDS) if FUSED_MOE else (EP_SIZE, N_LOCAL_EXPERTS)
 
-# Per-launch local counter slices inside the 2 MiB state bank (offsets match kernels/fusedmoe.cpp).
+# Per-launch local counter slices inside the 2 MiB state bank (offsets match kernels/fuseddeepmoe.cpp).
 FDM_NOTIFY_GMM2_ROW = _FDM_STATE_ROW + 802 // _FDM_ROW_KIB
 FDM_NOTIFY_GMM2_COL = (802 % _FDM_ROW_KIB) * _FDM_WORDS_PER_KIB
 FDM_NOTIFY_GMM2_WORDS = (N_LOCAL_EXPERTS + 1) * 32
@@ -158,7 +162,7 @@ def _prepare_fdm_gate(x: pl.Tensor, gate_x: pl.Tensor, local_tokens: pl.Scalar[p
 
 @pl.jit.inline(auto_scope=False)
 def _clear_fdm_workspace(window: pld.DistributedTensor):
-    """Reset per-launch local counters before fusedmoe without touching persistent parity state."""
+    """Reset per-launch local counters before fuseddeepmoe without touching persistent parity state."""
     worker = pl.tile.get_block_idx()
     zeros = pl.tile.full([1, FDM_SOFT_SYNC_WORDS], dtype=pl.INT32, value=0)
     if worker == 0:
@@ -195,9 +199,9 @@ _CANN_INCLUDE_SUBDIRS = (
 )
 
 
-def _fusedmoe_kernel():
-    """Bind kernels/fusedmoe.cpp as a mixed 1C2V external kernel using standard CANN headers."""
-    kernel = Path(__file__).parent / "kernels" / "fusedmoe.cpp"
+def _fuseddeepmoe_kernel():
+    """Bind kernels/fuseddeepmoe.cpp as a mixed 1C2V external kernel using standard CANN headers."""
+    kernel = Path(__file__).parent / "kernels" / "fuseddeepmoe.cpp"
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/latest")).resolve()
     bases = (cann / f"{os.uname().machine}-linux", cann)
     includes = tuple(base / part for base in bases for part in _CANN_INCLUDE_SUBDIRS if (base / part).is_dir())
@@ -208,8 +212,8 @@ def _fusedmoe_kernel():
 
 
 if FUSED_MOE:
-    @_fusedmoe_kernel()
-    def fusedmoe(
+    @_fuseddeepmoe_kernel()
+    def fuseddeepmoe(
         x: pl.Tensor, ids: pl.Tensor, weights: pl.Tensor,
         w1: pl.Tensor, w3: pl.Tensor, s13: pl.Tensor, w2: pl.Tensor, s2: pl.Tensor,
         sw13: pl.Tensor, ss13: pl.Tensor, sw2: pl.Tensor, ss2: pl.Tensor,
@@ -217,7 +221,7 @@ if FUSED_MOE:
         routed: pl.Out[pl.Tensor], shared: pl.Out[pl.Tensor],
         actual_rows: pl.Scalar[pl.INT32], max_rows: pl.Scalar[pl.INT32],
     ) -> None:
-        """Mixed 1C2V FusedMoE kernel (17 explicit args; Simpler appends CommContext* at slot 17)."""
+        """Mixed 1C2V FusedDeepMoE kernel (17 explicit args; Simpler appends CommContext* at slot 17)."""
         ...
 
 
@@ -289,8 +293,8 @@ def _fused_moe_sublayer(
             )
 
     # 2. Normalize owned rows, run top-k routing, and pack routes from ROUTE_WIDTH to TOPK.
-    # Bound local_tokens <= FDM_MAX_OWNED before route packing; fusedmoe traps on out-of-range counts.
-    # Idle ranks (local_tokens == 0) still enter fusedmoe so EP parity and barriers stay in lockstep.
+    # Bound local_tokens <= FDM_MAX_OWNED before route packing; fuseddeepmoe traps on out-of-range counts.
+    # Idle ranks (local_tokens == 0) still enter fuseddeepmoe so EP parity and barriers stay in lockstep.
     local_tokens = _local_token_count(num_tokens, tp_rank)
     route_ids = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.INT32)
     route_weights = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.FP32)
@@ -327,8 +331,8 @@ def _fused_moe_sublayer(
     shared = pl.create_tensor([FDM_MAX_OWNED, D], dtype=pl.BF16)
     with pl.spmd(4, name_hint="fdm_clear_recv", deps=[reuse_deps]) as cleared:
         _clear_fdm_workspace(recv_meta)
-    with pl.spmd(FDM_CLUSTERS, sync_start=True, deps=[cleared], name_hint="fusedmoe") as done:
-        fusedmoe(
+    with pl.spmd(FDM_CLUSTERS, sync_start=True, deps=[cleared], name_hint="fuseddeepmoe") as done:
+        fuseddeepmoe(
             local_ffn_normed, route_ids, route_weights,             # slots 0..2  : x, compact ids, compact weights
             routed_w1, routed_w3, s13, routed_w2, routed_w2_scale,  # slots 3..7  : routed W1/W3/s13/W2/s2
             shared_w13, ss13, shared_w2, shared_w2_scale,        # slots 8..11 : shared W13/ss13/W2/ss2
