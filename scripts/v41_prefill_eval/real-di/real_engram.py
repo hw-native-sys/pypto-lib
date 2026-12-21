@@ -185,6 +185,19 @@ def prepare(directory):
     if not checkpoint.is_absolute():
         raise ValueError("PREFILL_CHECKPOINT must be an absolute directory")
     checkpoint = checkpoint.resolve(strict=True)
+    destination = directory / "lookup"
+    if destination.exists() or destination.is_symlink():
+        raise FileExistsError(destination)
+    from prompt_bank import digest, load_manifest, read_prompt
+
+    manifest = load_manifest(directory)
+    ids = read_prompt(directory, manifest, 0)
+    if manifest:
+        from shared_engram import restore
+
+        if restore(directory, checkpoint, manifest["dataset_id"], digest(ids)):
+            return
+
     cache, receipt = os.getenv("PREFILL_ENGRAM_CACHE"), os.getenv("PREFILL_ENGRAM_RECEIPT")
     if bool(cache) != bool(receipt):
         raise ValueError("Set PREFILL_ENGRAM_CACHE and PREFILL_ENGRAM_RECEIPT together")
@@ -194,12 +207,6 @@ def prepare(directory):
     if not isinstance(records, dict):
         raise ValueError("Invalid Engram replica receipt")
     index = json.loads((checkpoint / "model.safetensors.index.json").read_text())["weight_map"]
-    destination = directory / "lookup"
-    if destination.exists():
-        raise FileExistsError(destination)
-    from prompt_bank import digest, load_manifest, read_prompt
-
-    ids = read_prompt(directory, load_manifest(directory), 0)
     info = build_map(checkpoint, ids)
     info["input_sha256"] = digest(ids)
     info["bank_sha256"] = {}

@@ -12,6 +12,7 @@ from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -113,6 +114,66 @@ class LookupTests(unittest.TestCase):
                 t.save({**fields, field: fields[field] + 1}, path)
                 with self.assertRaises(ValueError):
                     accuracy.verify_banks(Path(tmp), plan)
+
+    def test_shared_engram_cache_matches_before_loading(self):
+        from common import prompt_bank
+
+        cache = load_module("shared_engram")
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            checkpoint = root / "checkpoint"
+            checkpoint.mkdir()
+            (checkpoint / "config.json").write_text("{}")
+            (checkpoint / "model.safetensors").write_bytes(b"test")
+            cache.CHECKPOINT = cache.checkpoint_identity(checkpoint)
+            public = root / "shared"
+            work = root / "work"
+            work.mkdir()
+            with patch.dict(os.environ, PREFILL_DATASET_ENGRAM_ROOT=str(public)):
+
+                def restore():
+                    return cache.restore(work, checkpoint, cache.DATASET, cache.PROMPT)
+
+                self.assertFalse(restore())
+                release = public / cache.DATASET / cache.CHECKPOINT
+                release.mkdir(parents=True)
+                with self.assertRaises(ValueError):
+                    restore()
+                self.torch.save(dict(layer_ids=[1, 14], input_sha256=cache.PROMPT), release / "map.pt")
+                for name in ("layer-1.pt", "layer-14.pt"):
+                    (release / name).write_bytes(b"bank")
+                for file in release.iterdir():
+                    cache.FILES[file.name] = (
+                        file.stat().st_size,
+                        hashlib.sha256(file.read_bytes()).hexdigest(),
+                    )
+                    file.chmod(0o444)
+                with self.assertRaises(ValueError):
+                    cache.restore(work, checkpoint, cache.DATASET, prompt_bank.INPUT_SHA)
+                (checkpoint / "config.json").write_text('{"different":true}')
+                with self.assertRaises(ValueError):
+                    restore()
+                (checkpoint / "config.json").write_text("{}")
+                last = release / "layer-14.pt"
+                last.chmod(0o644)
+                last.write_bytes(b"junk")
+                last.chmod(0o444)
+                with patch.object(self.torch, "load") as load, self.assertRaises(ValueError):
+                    restore()
+                load.assert_not_called()
+                self.assertFalse((work / "lookup").exists())
+                last.unlink()
+                last.symlink_to(release / "layer-1.pt")
+                with self.assertRaises(ValueError):
+                    restore()
+                last.unlink()
+                last.write_bytes(b"bank")
+                last.chmod(0o444)
+                self.assertTrue(restore())
+                for name in cache.FILES:
+                    local = work / "lookup" / name
+                    self.assertFalse(local.samefile(release / name))
+                    self.assertEqual(local.read_bytes(), (release / name).read_bytes())
 
     def test_verify_dataset_engram_for_all_ranks(self):
         import accuracy

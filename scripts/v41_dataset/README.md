@@ -95,3 +95,9 @@ snapshots under `dataset_snapshots/<dataset_id>/<checkpoint_id>/` beside
 `datasets/`. A new release needs its own captures and a reviewed
 [snapshot lock](../v41_dspark_eval/snapshot_lock.json). Invalid or missing
 artifacts must fail validation. The legacy snapshot is never substituted.
+
+The optional [Prefill Engram cache](../v41_prefill_eval/README.md) lives in
+`dataset_engram/<dataset_id>/<checkpoint_id>/` under the same site root.
+It covers request 0 for the independent first-character check. Prefill
+copies and verifies the three files before use. With no cache, it builds
+the lookup privately from the checkpoint.

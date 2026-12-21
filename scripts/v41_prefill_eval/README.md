@@ -119,6 +119,25 @@ indices, expected first characters and full input hashes. The resulting
 report is local. Both `--create` and `--refresh` refuse dataset reports to
 protect the fixed-input daily series.
 
+### Shared checkpoint rows for dataset accuracy
+
+For the pinned release, the natural 4K capture first looks for a read-only
+Engram bank in
+`/data/disk2/models/pypto-lib/v41_dspark_eval/dataset_engram/<dataset_id>/<checkpoint_identity>/`.
+Set `PREFILL_DATASET_ENGRAM_ROOT` to another absolute cache root to use a
+mirror. The first prompt SHA-256 and the checkpoint metadata identity must
+match the [release pins](real-di/shared_engram.py). The identity includes
+the resolved checkpoint directory, config, tokenizer, shard index and
+each shard's name, byte count and modification time in nanoseconds.
+
+A hit copies `map.pt`, `layer-1.pt` and `layer-14.pt` into a private
+staging directory and checks all three lengths and SHA-256 digests before
+deserialization. This replaces a scan of the two large Engram shards with
+about 1.24 GB of reads. Missing releases fall back to normal preparation.
+An incomplete, writable, symlinked or mismatched release stops preparation.
+The suite never writes to this cache. The default synthetic prompt,
+all timed cases and device readback checks are unchanged.
+
 ## Fixed-input accuracy
 
 Accuracy runs a separate 4K graph with natural expert selection on the same
