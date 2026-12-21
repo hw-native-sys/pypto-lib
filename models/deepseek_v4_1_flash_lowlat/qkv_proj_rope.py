@@ -29,7 +29,7 @@ from models.deepseek_v4_1_flash_lowlat.gemm import (
     mx_projection_tile,
 )
 from .hc import hc_head_norm, hc_norm_quant_from_collapsed, hc_rms
-from .index_topk import attention_topk
+from .index_topk import INDEX_TOPK, attention_topk, publish_attention_topk
 from .rmsnorm import EPS
 
 # model config
@@ -824,11 +824,14 @@ def query_topk(
     columns = pl.tensor.dim(table, 1)
     flat_table = pl.reshape(table, [pl.tensor.dim(table, 0) * columns])
     panels = pl.reshape(scores, [pl.tensor.dim(scores, 0) * (pl.tensor.dim(scores, 1) // 128), 128])
+    candidates = pl.create_tensor([T_PAD, INDEX_TOPK], dtype=pl.INT32)
     with pl.spmd(pl.min(32, pl.system.available_cluster_count()), name_hint="query_topk", allow_early_resolve=True):
         _indices, _query = _qb_pick(
             qb_payload, qb_scales, wq_b_nz, wq_b_scale, rope_cos, rope_sin,
-            panels, lengths, flat_table, requests, columns, pl.cast(shift, pl.INT32), num_tokens, indices, query,
+            panels, lengths, flat_table, requests, columns, pl.cast(shift, pl.INT32), num_tokens, candidates, query,
         )
+    with pl.spmd(pl.min(T_PAD, pl.system.available_aiv_count()), name_hint="publish_attention_topk"):
+        _published = publish_attention_topk(_indices, indices)
 
 
 @pl.jit.inline(auto_scope=False)
