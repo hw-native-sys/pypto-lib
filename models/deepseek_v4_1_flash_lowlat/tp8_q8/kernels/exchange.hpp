@@ -318,13 +318,16 @@ __aicore__ inline void normalize_row(args_t a, int worker, int rows, bool save) 
 // hop uses the upper eight rows and the replies use the lower eight.
 // The ordinary mesh signal and the embedding inbox are separate buffers.
 constexpr int Strip = 160, Per = 4, World = 8, Chunk = Strip * Per * 4;
-constexpr int FirstByte = 3072, Packet = 0, SumPacket = 4096;
+constexpr int Packet = 0, SumPacket = 4096;
+// The window starts 1088 bytes into a page. Each 160 KiB rank slot
+// starts at the same offset. Align the reduction input to a full page.
+constexpr int FirstByte = 8 * size_row + 3008;
 // Keep the eight replies together below the first-hop slots. The
 // 192-byte offset places the first reply on a 256-byte boundary in
 // the TP8 window. Each subsequent tile starts 11 such blocks later.
 constexpr int ReplyStart = 192, ReplyStride = Chunk + 256;
 constexpr int Invalid = 8192, Stage = 80 * 1024;
-static_assert(FirstByte + Chunk <= size_row);
+static_assert(FirstByte + World * Chunk <= rank_stride);
 static_assert(ReplyStart + (World - 1) * ReplyStride + Chunk <= 8 * size_row);
 static_assert(SumPacket + Chunk <= Invalid && Invalid + 256 <= residual);
 static_assert(Stage > rms_inv + 128 && Stage + World * Chunk <= 128 * 1024);
@@ -456,20 +459,22 @@ __aicore__ inline void share_tile(args_t a, int worker, int data) {
     const uint32_t tag = data_tag(epoch);
     auto outgoing = (bytes)a[15 + peer];
     auto incoming = arg(a, 5) + ((epoch - 1) & 1) * World * rank_stride;
-    const int where = (g + 8) * size_row + FirstByte;
+    // Group contributions by reduction owner. Each sender fills one
+    // adjacent tile and the local owner reads all ranks in one DMA.
+    const int where = g * rank_stride + FirstByte;
+    auto peer_page = outgoing - owner * rank_stride;
     auto probe = (remote)a[23];
     observe(probe, 0);
     encode_tile((row)(uint64_t)data, (__ubuf__ uint32_t *)Packet, tag);
     order<PIPE_V, PIPE_MTE3>(5);
-    to_gm(outgoing + where, Packet, 1, Chunk, Chunk);
+    to_gm(peer_page + where + owner * Chunk, Packet, 1, Chunk, Chunk);
     observe(probe, 1);
     // Do not start either poll while this lane's outgoing tile is
     // still queued. Incoming tiles still require the full tag check.
     order<PIPE_MTE3, PIPE_MTE2>(5);
     auto begin = get_sys_cnt();
     for (;;) {
-        copy_gm_to_ubuf_align_v2((row)Stage, incoming + where, 0, World, Chunk, 0, 0, false, 0, rank_stride,
-                                 Chunk);
+        to_ub(Stage, incoming + where, World * Chunk);
         order<PIPE_MTE2, PIPE_V>(6);
         reduce_tiles((__ubuf__ uint32_t *)Stage, (__ubuf__ uint32_t *)SumPacket, (__ubuf__ uint32_t *)Invalid,
                      tag);
@@ -484,7 +489,7 @@ __aicore__ inline void share_tile(args_t a, int worker, int data) {
     // result to one peer. Reconstruct the original producer ID
     // to recover the four-row half and its 160-column strip.
     const int producer = g * 8 + (owner ^ g);
-    auto target = outgoing - owner * rank_stride + aggregate_row(producer & 1, producer / 2);
+    auto target = peer_page + aggregate_row(producer & 1, producer / 2);
     order<PIPE_S, PIPE_MTE3>(6);
     to_gm(target, SumPacket, 1, Chunk, Chunk);
     order<PIPE_MTE3, PIPE_MTE2>(6);
