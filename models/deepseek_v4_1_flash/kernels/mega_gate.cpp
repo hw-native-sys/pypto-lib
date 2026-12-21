@@ -713,12 +713,10 @@ __tf__ __aicore__ inline void Select(
     __VEC_SCOPE__ {
         MaskReg all = pset_b32(PAT_ALL), live;
         uint32_t valid_lanes = valid_rows * RoutePitch;
-        MaskReg active;
-        if constexpr (PrefetchRunHead) {
-            active = all;
-        } else {
-            active = CreatePredicate<uint32_t>(valid_lanes);
-        }
+        // Always predicate by valid_rows: on the last partial tile of Large mode
+        // (active_tokens % 8 != 0), padding rows in partials can hold uninitialized
+        // NaN values that cause vcgmax/vcmp_eq to miss and vgather2 to read UB OOB.
+        MaskReg active = CreatePredicate<uint32_t>(valid_lanes);
         RegTensor<uint32_t> lane, token, run, route_mask, selected, rank_values;
         RegTensor<float> zero;
         vci((vector_s32&)lane, 0, INC_ORDER);
