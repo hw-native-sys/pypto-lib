@@ -108,6 +108,8 @@ class DailyTests(unittest.TestCase):
             ("lowlat", [("128K", 7., 8., 2., 500., 3.25, 0, 99)], "128k", "0/99"),
         ):
             body = reports.comment(suite, rows, info, base, 1_800_000_000)
+            if suite == "lowlat":
+                self.assertIn("TP8 NZ", body)
             self.assertIn("步间隔 ms", body)
             self.assertIn("3.250", body)
             self.assertIn(early, body)
@@ -152,6 +154,8 @@ class DailyTests(unittest.TestCase):
         path = raw / "results.json"
         path.write_text(json.dumps(data))
         env = self.root / "env.sh"
+        with self.assertRaisesRegex(ValueError, "routed layout"):
+            reports.bundle("lowlat", raw, dict(versions, version_mode="latest"), env=env)
         with self.assertRaisesRegex(ValueError, "matching trace"):
             reports.bundle("lowlat", raw, versions, env=env)
         timings = {name: dict(steps=steps(100, 8), gap_ms=2.4, uncertainty_us=100, gaps_us=[[2400]*8]*99)

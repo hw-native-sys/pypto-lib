@@ -153,8 +153,13 @@ def _decode(model, worker, compiled, config, buffers, host, data, diag):
         anchor += len(accepted)
         if full or (index + 1) % 20 == 0:
             print(f"Step {index + 1}/{steps} · anchor {anchor} · accepted {len(history)} tokens", flush=True)
-        if index + 1 < steps:
+        if index + 1 < steps or "engram_token_map" in inputs:
             updated = update_inputs(data, accepted=accepted, state_tokens=previous, anchor=anchor)
+            if "engram_token_map" in inputs:
+                start = model.STATE_ENGRAM_HISTORY_START
+                tail = outputs["state_meta"][:, 0, start:start + len(data["history"])]
+                if not tail.eq(tail.new_tensor(data["history"])).all():
+                    raise ValueError(f"Invalid Engram history at position {anchor}")
             for name, value in updated.items():
                 host[name].copy_(value)
                 for rank, shard in enumerate(buffers[name].shards):
@@ -191,13 +196,24 @@ def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, 
             window = pack.window_sources()
             sources = stack.enter_context(window)
         first, specs = cases[0]
+        host_domain = not external and "engram_token_map" in first["tensors"]
         host = _step_buffers(specs)
         inherited = tuple(host.values())
         inherited += pack.inherited_host_tensors()
         worker = stack.enter_context(prepare_persistent(
-            compiled, config, window_sources=sources, inherited_host_tensors=inherited,
+            compiled, config, window_sources=None if host_domain else sources, inherited_host_tensors=inherited,
         ))
         shared = _engram(stack, worker, checkpoint, first) if external else {}
+        if host_domain:
+            from pypto.runtime import DomainBufferSpec
+
+            sources["engram_scales"] = sources.pop("engram_scale")
+            buffers = [DomainBufferSpec(name, (2 * model.ENGRAM_SHARD_ROWS, width), torch.uint8)
+                       for name, width in (("engram_scales", 8), ("engram_payload", 256))]
+            domain = worker.create_comm_domain(members=tuple(range(TP)), buffers=buffers, memory_source="host",
+                                               workspace_engines=(), window_sources=sources)
+            stack.callback(domain.release)
+            shared = {buf.name: domain.tensor(buf.name) for buf in buffers}
         weights = [spec for spec in specs if spec.name in names and spec.name not in aliases]
         shared.update(_allocate(stack, worker, weights))
         print(f"Uploading {len(weights)} resident weight tensors for TP{len(devices)}", flush=True)

@@ -56,7 +56,8 @@ def parser():
     prep.add_argument("--tp", type=int, choices=(TP,), default=TP)
     prep.add_argument("--contexts", type=_integers, help="16K and/or 128K in tokens (default 16384,131072)")
     prep.add_argument("--engram-storage", choices=("host", "device"), default="device", help="Full Engram placement")
-    prep.add_argument("--weights-dir", type=Path, default=os.getenv("V41_LOWLAT_WEIGHTS"), help="Native TP8 pack")
+    prep.add_argument("--weights-dir", type=Path, default=os.getenv("V41_LOWLAT_WEIGHTS"), help="Offline TP8 pack")
+    prep.add_argument("--routed-layout", choices=("nz", "native"), help="Default nz in latest, native in fixed")
     prep.add_argument("--checkpoint", type=Path, help="Original checkpoint including both full Engram banks")
     prep.add_argument("--snapshot-dir", action="append", type=Path, help="One independent real capture per context")
     prep.add_argument("--rank", type=_integers, help="Source ranks, replayed separately. Default 0")
@@ -154,12 +155,14 @@ def _prepare(args):
     selected = _configure(args)
     mode, storage = "real", args.engram_storage
     program.check_simpler()
-    model = program.load_entry(args.tp, mode, storage)
-    key = program.build_key(args.tp, mode, storage)
+    layout = program.routed_layout(selected["version_mode"], args.routed_layout)
+    model = program.load_entry(args.tp, mode, storage, layout=layout)
+    key = program.build_key(args.tp, mode, storage, layout=layout)
     work = args.workdir.resolve()
     work.mkdir(parents=True, exist_ok=True)
     plan = {
-        "format": PLAN, **scenario_fields(), "engram_storage": storage, "simpler_commit": program.SIMPLER_COMMIT,
+        "format": PLAN, "routed_layout": layout, **scenario_fields(), "engram_storage": storage,
+        "simpler_commit": program.SIMPLER_COMMIT,
         "warmup": warmup, "rounds": rounds, "build_id": key, **selected, "cases": [],
     }
     import torch
@@ -169,14 +172,15 @@ def _prepare(args):
 
     checkpoint = (args.checkpoint or default_model_dir()).resolve()
     if args.weights_dir is None:
-        args.weights_dir = checkpoint.parent.parent / "shared" / (checkpoint.name + "-lowlat-tp8")
+        suffix = "-lowlat-tp8-nz" if layout == "nz" else "-lowlat-tp8"
+        args.weights_dir = checkpoint.parent.parent / "shared" / (checkpoint.name + suffix)
     if not (args.weights_dir / "manifest.json").is_file():
         raise FileNotFoundError("Provide a real TP8 pack with --weights-dir or V41_LOWLAT_WEIGHTS")
     identity = checkpoint_identity(checkpoint)
     cfg = json.loads((checkpoint / "config.json").read_text())
     plan.update(checkpoint=str(checkpoint), weights_dir=str(args.weights_dir.resolve()),
                 checkpoint_identity=identity, eos=cfg.get("eos_token_id", cfg.get("text_config", {}).get("eos_token_id")))
-    pack = WeightPack(args.weights_dir, checkpoint, model.build_tensor_specs())
+    pack = WeightPack(args.weights_dir, checkpoint, model.build_tensor_specs(), layout=layout)
     plan["weight_id"] = pack.identity
     plan["pack_checkpoint_bound"] = pack.checkpoint_bound
     plan["converter"] = _sha(Path(__file__).with_name("snapshot.py"))
@@ -254,7 +258,7 @@ def _load_cases(args, work, plan, model):
 def _run(args):
     work = args.workdir.resolve()
     plan = json.loads((work / "plan.json").read_text())
-    if plan["format"] != PLAN or not plan["cases"]:
+    if plan["format"] != PLAN or not plan["cases"] or plan.get("routed_layout") not in ("native", "nz"):
         raise ValueError("Expected a prepared lowlat evaluation")
     check_scenario(plan)
     selected = _configure(args)
@@ -268,8 +272,9 @@ def _run(args):
         raise ValueError(f"Pass {tp} allocated devices with -d or TASK_DEVICE")
     if os.environ.get("TASK_DEVICE") and set(args.device) != set(_integers(os.environ["TASK_DEVICE"])):
         raise ValueError("Requested devices differ from the allocation")
-    model = program.load_entry(tp, mode, storage)
-    key = program.build_key(tp, mode, storage)
+    layout = program.routed_layout(selected["version_mode"], plan["routed_layout"])
+    model = program.load_entry(tp, mode, storage, layout=layout)
+    key = program.build_key(tp, mode, storage, layout=layout)
     if key != plan["build_id"]:
         raise ValueError(
             f"Lowlat build mismatch ({key[:12]} vs prepared {plan['build_id'][:12]}). "
@@ -286,7 +291,7 @@ def _run(args):
     from .weights import WeightPack
 
     checkpoint = Path(plan["checkpoint"])
-    pack = WeightPack(Path(plan["weights_dir"]), checkpoint, cases[0][1])
+    pack = WeightPack(Path(plan["weights_dir"]), checkpoint, cases[0][1], layout=layout)
     if pack.identity != plan["weight_id"] or checkpoint_identity(checkpoint) != plan["checkpoint_identity"]:
         raise ValueError("The checkpoint or TP weight pack changed after preparation")
 
@@ -297,7 +302,7 @@ def _run(args):
     output = args.output_dir or work / "runs" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
     output.mkdir(parents=True, exist_ok=False)
     trace = output / "strace.log"
-    print(f"TP{tp} · {mode} · A5 {args.device} · trace {trace}", flush=True)
+    print(f"TP{tp} · {mode} · A5 {args.device} · routed {layout} · trace {trace}", flush=True)
     # Older PyPTO workers pass prewarm_config. Simpler now takes the ring
     # capacities in runtime_env at worker startup.
     startup = getattr(distributed_runner, "_init_local_worker", None)
@@ -311,7 +316,7 @@ def _run(args):
             trace_sha256=digest, format=RESULT, **scenario_fields(), stage=args.command, devices=args.device, trace=trace.name,
             **selected, simpler_commit=plan["simpler_commit"],
             build_id=key, weight_id=plan.get("weight_id"),
-            engram_storage=storage,
+            engram_storage=storage, routed_layout=layout,
             pack_checkpoint_bound=plan.get("pack_checkpoint_bound"), converter=plan.get("converter"),
         )
         row["summary"] = summarize(row["samples"], row["accepted_counts"][row["warmup"]:])

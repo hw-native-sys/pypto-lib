@@ -144,7 +144,10 @@ def _lowlat(folder, versions):
     records = json.loads(read(folder / "results.json"))
     require([r["prompt_tokens"] for r in records] == list(CONTEXTS), "Expected 16K and 128K")
     rows = []
+    layout = "nz" if versions.get("version_mode") == "latest" else "native"
+    require(versions.get("routed_layout", layout) == layout, "Incorrect lowlat deployment layout")
     for row in records:
+        require(row.get("routed_layout", "native") == layout, "Wrong lowlat routed layout")
         expected = dict(tp=8, batch=1, mode="real", draft_tokens=7, verify_width=8, fixed_accept=5,
                         stage="perf", runtime="host_build_graph", engram_storage="device", warmup=10,
                         rounds=100, rank=0, request=0, temperature=0, top_p=1, seed=0,
@@ -222,6 +225,8 @@ def comment(suite, rows, versions, base, measured):
     when = datetime.fromtimestamp(measured, BEIJING).strftime("%Y-%m-%d %H:%M")
     name = "高吞吐 · 128K · 等效 EP64" if high else "低延迟 · TP8 · Batch 1"
     scenario = "K=3 · 平均接受 3.5 · EPLB · 均衡路由" if high else "K=7 · 固定接受 5"
+    if not high:
+        scenario += " · TP8 NZ" if versions.get("version_mode") == "latest" else " · TP8 native"
     lines = [MARKER.format(suite=suite), f"### {name}", "", f"{when} 北京时间 · 8 × A5 · 真实权重与 KV 回放 · {scenario}", ""]
     images = []
     for row in rows:

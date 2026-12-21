@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Export or spot-check a native lowlat TP8 v1 pack directly from a V4.1 checkpoint."""
+"""Export or spot-check a native or NZ lowlat TP8 v1 pack directly from a V4.1 checkpoint."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ import torch
 from torch.nn.functional import pad
 
 from scripts.v41_dspark_eval import data_io
-from scripts.v41_lowlat_eval.program import load_entry
+from scripts.v41_lowlat_eval import program
 from scripts.v41_lowlat_eval.weights import WeightPack, _HEADER, _REQUIRED, _SHARED, _TP
 
 
@@ -73,7 +73,7 @@ def _projection(read, quant, source, name, axis, slot):
     yield name.removesuffix("_weight") + "_scale", slot, scale.view(torch.float8_e8m0fnu)
 
 
-def _routed(read, quant, source, prefix, slot):
+def _routed(read, quant, source, prefix, slot, *, layout="native"):
     """Unpack one expert's input-axis FP4 pairs and align each TP8 shard to 320 channels."""
     w, s = {}, {}
     for projection in (1, 2, 3):
@@ -85,14 +85,19 @@ def _routed(read, quant, source, prefix, slot):
         axis = 0 if projection == 2 else 1
         w[projection] = pad(_split(logical, axis), (0, 0, 0, 32) if axis == 0 else (0, 32))
         s[projection] = pad(_split(scale.T, axis), (0, 0, 0, 1) if axis == 0 else (0, 32), value=127)
-    yield prefix + "routed_w13", slot, quant.pack_fp4_w13_lanes(w[1], w[3])
-    yield prefix + "routed_w2", slot, quant.pack_fp4_panels(w[2], 256)
+    w13 = quant.pack_fp4_w13_lanes(w[1], w[3])
+    down = quant.pack_fp4_panels(w[2], 256)
+    if layout == "nz":
+        # The model repacks both matrices together, including W2's 256 -> 160 panel change.
+        w13, down = quant.pack_routed_nz(w13, down)
+    yield prefix + "routed_w13", slot, w13
+    yield prefix + "routed_w2", slot, down
     for name, codes in (("w13", quant.interleave_w13(s[1], s[3])), ("w2", s[2])):
         packed = quant.pack_mx_b_scale_banks(codes).view(torch.float8_e8m0fnu)
         yield prefix + "routed_" + name + "_scale", slot, packed
 
 
-def _pieces(read, quant, sample):
+def _pieces(read, quant, sample, *, layout="native"):
     """Yield rank-major slices indexed by layer or by flattened layer and expert."""
     yield "target_embedding_weight", 0, _split(read("embed.weight"), 0)
     yield "lm_head_weight", 0, quant.pack_bf16_nz(_split(read("head.weight"), 0).transpose(1, 2))
@@ -150,7 +155,7 @@ def _pieces(read, quant, sample):
                 yield from _projection(read, quant, shared, prefix + "shared_" + key, axis, layer)
             for expert in ((0, experts - 1) if sample else range(experts)):
                 slot = layer * experts + expert
-                yield from _routed(read, quant, src + f"ffn.experts.{expert}", prefix, slot)
+                yield from _routed(read, quant, src + f"ffn.experts.{expert}", prefix, slot, layout=layout)
 
 
 def _records(specs):
@@ -205,7 +210,14 @@ def _transfer(pieces, records, directory, reference=None):
 
 
 def main():
+    from scripts.v41_dspark_eval import versions
+    from scripts.v41_lowlat_eval.eval import _configure
+
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.set_defaults(command="prepare", lowlat=True)
+    versions.add_mode_arg(parser)
+    parser.add_argument("--workdir", type=Path, default=Path("build_output/v41_lowlat_eval"))
+    parser.add_argument("--routed-layout", choices=("nz", "native"), help="Default nz in latest, native in fixed")
     parser.add_argument("--checkpoint", type=Path, required=True)
     parser.add_argument("--weights-dir", type=Path, required=True)
     parser.add_argument("--verify-only", action="store_true",
@@ -215,15 +227,17 @@ def main():
     if not args.verify_only and output.exists():
         parser.error("Select a new output directory or use --verify-only")
     torch.set_num_threads(min(torch.get_num_threads(), 8))
-    model = load_entry(_TP, "real")
+    selection = _configure(args)
+    layout = program.routed_layout(selection["version_mode"], args.routed_layout)
+    model = program.load_entry(_TP, "real", layout=layout)
     from models.deepseek_v4_1_flash_lowlat import quant
 
     specs = model.build_tensor_specs()
     records = _records(specs)
-    pieces = _pieces(_reader(checkpoint), quant, args.verify_only)
+    pieces = _pieces(_reader(checkpoint), quant, args.verify_only, layout=layout)
     if args.verify_only:
-        _transfer(pieces, records, output, WeightPack(output, checkpoint, specs))
-        print(f"Verified TP8 samples for {len(records)} weight names", flush=True)
+        _transfer(pieces, records, output, WeightPack(output, checkpoint, specs, layout=layout))
+        print(f"Verified TP8 {layout} samples for {len(records)} weight names", flush=True)
         return
     data_io._engram_checkpoint_spans(checkpoint)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -233,12 +247,12 @@ def main():
     with TemporaryDirectory(dir=output.parent) as staging:
         directory = Path(staging)
         _transfer(pieces, records, directory)
-        manifest = dict(_HEADER, source_checkpoint=str(checkpoint), tensors=records,
+        manifest = dict(_HEADER, source_checkpoint=str(checkpoint), routed_layout=layout, tensors=records,
                         checkpoint_identity=data_io.checkpoint_identity(checkpoint))
         data_io.save_json(directory / "manifest.json", manifest)
-        WeightPack(directory, checkpoint, specs)
+        WeightPack(directory, checkpoint, specs, layout=layout)
         directory.rename(output)
-    print(f"Wrote {len(records)} weight names to {output}", flush=True)
+    print(f"Wrote {len(records)} {layout} weight names to {output}", flush=True)
 
 
 if __name__ == "__main__":

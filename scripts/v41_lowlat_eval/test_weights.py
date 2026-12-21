@@ -65,6 +65,16 @@ class WeightPackTest(unittest.TestCase):
         (self.root / "manifest.json").write_text(json.dumps(self.manifest), encoding="utf-8")
         return weights.WeightPack(self.root, self.checkpoint, self.specs)
 
+    def test_routed_layout_is_bound_to_the_graph(self):
+        self.assertEqual(self.pack().routed_layout, "native")
+        with self.assertRaisesRegex(ValueError, "Expected nz"):
+            weights.WeightPack(self.root, self.checkpoint, self.specs, layout="nz")
+        with patch.dict(self.manifest, routed_layout="nz"):
+            with self.assertRaisesRegex(ValueError, "Expected native"):
+                self.pack()
+            pack = weights.WeightPack(self.root, self.checkpoint, self.specs, layout="nz")
+            self.assertEqual(pack.routed_layout, "nz")
+
     def test_checkpoint_replaced_at_same_path(self):
         self.manifest["checkpoint_identity"] = weights.data_io.checkpoint_identity(self.checkpoint)
         self.assertTrue(self.pack().checkpoint_bound)

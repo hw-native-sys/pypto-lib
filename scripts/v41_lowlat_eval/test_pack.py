@@ -67,3 +67,17 @@ class ExportTest(unittest.TestCase):
         self.assertTrue((down[:, :, 1:32:2] == 9).all())
         self.assertTrue((fields["draft_routed_w13_scale"][:, :, 32:64] == 127).all())
         self.assertTrue((fields["draft_routed_w2_scale"][:, 1, :] == 127).all())
+
+        def nz(w13, w2):
+            torch.testing.assert_close(w13, fields["draft_routed_w13"])
+            torch.testing.assert_close(w2, fields["draft_routed_w2"])
+            return w13.flip(-1), w2.flip(-2)
+
+        quant.pack_routed_nz = nz
+        for prefix in ("", "draft_"):
+            values = pack._routed(lambda key: tensors[key[2:]], quant, "x", prefix, 7, layout="nz")
+            result = {name.removeprefix(prefix): value.view(torch.uint8) for name, _, value in values}
+            torch.testing.assert_close(result["routed_w13"], fields["draft_routed_w13"].flip(-1))
+            torch.testing.assert_close(result["routed_w2"], fields["draft_routed_w2"].flip(-2))
+            for key in ("routed_w13_scale", "routed_w2_scale"):
+                torch.testing.assert_close(result[key], fields["draft_" + key])

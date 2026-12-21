@@ -78,6 +78,8 @@ def _rows(record: dict, number: int) -> list[dict]:
             raise ValueError(f"Invalid {name}")
     if record["format"] == RESULT:
         check_scenario(record)
+        if record.get("routed_layout", "native") not in ("native", "nz"):
+            raise ValueError("Unknown routed layout")
         if record["prompt_tokens"] not in CONTEXTS or record["stage"] not in ("perf", "run"):
             raise ValueError("Expected a 16K or 128K performance case")
         check_counts(record["accepted_counts"], record["warmup"], record["rounds"])
@@ -107,6 +109,7 @@ def _rows(record: dict, number: int) -> list[dict]:
                 raise ValueError("Expected one SHA-256 per decode step")
         replay_passed = record["step_digests"] == record["replay_digests"]
     common = {
+        "routed_layout": record.get("routed_layout", "native"),
         "case": number, "engram_storage": record.get("engram_storage", "unknown"), **{name: record[name] for name in _FIELDS}, "devices": json.dumps(devices),
         "version_mode": record.get("version_mode"),
         "pypto_commit": record.get("pins", {}).get("pypto"),
@@ -161,6 +164,7 @@ def _markdown(rows: list[dict], lang: str) -> str:
             repeat = tr("通过", "Pass") if row["replay_passed"] else tr("失败", "Fail")
         mode = tr("真实权重", "Real") if row["mode"] == "real" else tr("合成冒烟", "Synthetic smoke")
         if row["format"] == RESULT:
+            mode += f" · {row['routed_layout'].upper()}"
             mode += tr(" · B1 K7 固定接受5", " · B1 K7 fixed 5")
             check = tr("仅测性能", "Performance only")
         lines.append(

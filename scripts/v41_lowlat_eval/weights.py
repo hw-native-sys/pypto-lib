@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Validate native TP8 lowlat weight files and stream the two full Engram banks."""
+"""Validate TP8 lowlat weight files and stream the two full Engram banks."""
 
 from __future__ import annotations
 
@@ -109,9 +109,9 @@ class _EngramShard(io.RawIOBase):
 
 
 class WeightPack:
-    """A validated rank-major native pack for 40 target and three draft layers."""
+    """A validated rank-major pack for 40 target and three draft layers."""
 
-    def __init__(self, directory: Path, checkpoint: Path, specs):
+    def __init__(self, directory: Path, checkpoint: Path, specs, *, layout="native"):
         directory = Path(directory).resolve()
         checkpoint = Path(checkpoint).resolve()
         raw = (directory / "manifest.json").read_bytes()
@@ -119,9 +119,11 @@ class WeightPack:
         digest = hashlib.sha256(raw)
         for key, value in _HEADER.items():
             if type(manifest.get(key)) is not int or manifest[key] != value:
-                raise ValueError(f"Expected {key}={value} in the native TP8 manifest")
-        if manifest.get("routed_layout", "native") != "native":
-            raise ValueError("Expected native TP8 routed weights")
+                raise ValueError(f"Expected {key}={value} in the TP8 manifest")
+        self.routed_layout = manifest.get("routed_layout", "native")
+        if layout not in ("native", "nz") or self.routed_layout != layout:
+            raise ValueError(f"Expected {layout} TP8 routed weights, found {self.routed_layout}. "
+                             "Export the matching pack offline before preparing the program.")
         source = manifest.get("source_checkpoint")
         if not isinstance(source, str) or not source or (directory / source).resolve() != checkpoint:
             raise ValueError("Weight pack source_checkpoint differs from the requested checkpoint")

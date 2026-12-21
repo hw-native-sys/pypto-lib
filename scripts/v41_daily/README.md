@@ -116,7 +116,10 @@ deployment host the following interfaces are used.
   verifies all measured steps and regenerates the report for comparison.
 - `inputs.json` maps `checkpoint`, `throughput` and `lowlat` to the shared
   original checkpoint, the checkpoint-specific packed weight directory and
-  the real TP8 weight pack, respectively. When a tracking site selects
+  the real TP8 weight pack, respectively. Tracking lowlat requires an
+  [offline TP8 NZ pack](../v41_lowlat_eval/README.md#2-prepare-the-tp8-weight-pack)
+  for both preparation and warming. Keep the native pack for fixed mode.
+  When a tracking site selects
   verified read-only replicas, put the same selected paths used by the
   workers in `tracking/inputs.json` for the warmer. Fixed mode always
   reads the original paths.

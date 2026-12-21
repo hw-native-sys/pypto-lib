@@ -254,6 +254,14 @@ class DriverTest(unittest.TestCase):
         for item in result:
             self.assertEqual(item["step_digests"], item["replay_digests"])
 
+    def test_layout_defaults_and_fixed_model(self):
+        self.assertEqual(eval.program.routed_layout("latest", None), "nz")
+        self.assertEqual(eval.program.routed_layout("fixed", None), "native")
+        args = eval.parser().parse_args(["prepare", "--routed-layout", "native"])
+        self.assertEqual(eval.program.routed_layout("latest", args.routed_layout), "native")
+        with self.assertRaisesRegex(ValueError, "Fixed"):
+            eval.program.routed_layout("fixed", "nz")
+
     def test_independent_options(self):
         with patch.dict(os.environ, TASK_DEVICE="7,6,5,4,3,2,1,0"):
             self.assertEqual(eval.parser().parse_args(["run"]).device, tuple(reversed(range(8))))

@@ -81,10 +81,15 @@ class ReportTest(unittest.TestCase):
                      engram_storage="device")
         write_report(self.root, [fixed], "en")
         self.assertIn("fixed 5", self.md.read_text())
+        write_report(self.root, [dict(fixed, routed_layout="nz")], "en")
+        self.assertIn("NZ", self.md.read_text())
+        with self.assertRaisesRegex(ValueError, "layout"):
+            write_report(self.root, [dict(fixed, routed_layout="other")], "en")
         with self.csv.open(encoding="utf-8") as source:
             rows = list(csv.DictReader(source))
         self.assertEqual(rows[0]["accepted_tokens"], "10")
         self.assertEqual(rows[0]["verify_width"], "8")
+        self.assertEqual(rows[0]["routed_layout"], "nz")
         self.assertEqual(rows[0]["fixed_accept"], "5")
         self.assertEqual(rows[1]["tpot_ms"], "1.0")
         for field, value in (("batch", 2), ("tp", 4), ("draft_tokens", 5), ("fixed_accept", 4),

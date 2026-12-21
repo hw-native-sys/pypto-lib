@@ -46,9 +46,17 @@ def _check_route_slots(target, draft):
             raise ValueError(f"Insufficient aligned MoE capacity for {rows} rows and Top{module.TOPK}")
 
 
-def load_entry(tp: int, mode: str, storage="host"):
+def routed_layout(version_mode, requested):
+    """Keep the frozen model on its original panels and select the fused graph for tracking."""
+    layout = requested or ("nz" if version_mode == "latest" else "native")
+    if layout not in ("native", "nz") or (version_mode == "fixed" and layout != "native"):
+        raise ValueError("Fixed lowlat requires native routed weights")
+    return layout
+
+
+def load_entry(tp: int, mode: str, storage="host", *, layout="native"):
     """Set import-time dimensions without exposing the driver flags to the model parser."""
-    if tp != TP or mode != "real" or storage not in ("device", "host"):
+    if tp != TP or mode != "real" or storage not in ("device", "host") or layout not in ("native", "nz"):
         raise ValueError("Lowlat requires TP8 and real weights")
     banks = (40, 3, 384016682)
     if str(ROOT) not in sys.path[:1]:
@@ -59,7 +67,7 @@ def load_entry(tp: int, mode: str, storage="host"):
             before[0], "--lowlat-fixed-five", "--spec-tokens", str(DRAFT_TOKENS),
             "--tp", str(tp), "--weight-bank-size", str(banks[0]),
             "--draft-weight-bank-size", str(banks[1]), "--engram-table-rows", str(banks[2]),
-            "--engram-storage", storage,
+            "--engram-storage", storage, *(["--routed-layout", "nz"] if layout == "nz" else []),
         ]
         from models.deepseek_v4_1_flash_lowlat import config, decode_fwd_lowlat as model, dspark_drafter, target_layers
     finally:
@@ -72,19 +80,24 @@ def load_entry(tp: int, mode: str, storage="host"):
         config.WEIGHT_BANK_SIZE, config.DRAFT_WEIGHT_BANK_SIZE, model.ENGRAM_SHARD_ROWS, model.ENGRAM_STORAGE,
     )
     if (getattr(config, "FIXED_ACCEPT", None) != ACCEPT or actual != expected
-            or getattr(config, "ROUTED_NZ", False) or getattr(config, "GREEDY_DECODE", False)):
-        raise ValueError(f"Start a fresh process for the requested native model dimensions {expected}, got {actual}")
+            or getattr(config, "ROUTED_NZ", False) != (layout == "nz") or getattr(config, "GREEDY_DECODE", False)):
+        raise ValueError(f"Start a fresh process for the requested {layout} model dimensions {expected}, got {actual}")
+    if layout == "nz" and not (
+        target_layers.FUSE_ATTN_MESH_MOE and target_layers.FUSE_MOE_MESH_REUSE_ATTN and dspark_drafter.FUSE_DSPARK_TP8
+    ):
+        raise ValueError("TP8 NZ requires fused target MoE, reuse attention and DSpark")
     _check_route_slots(target_layers, dspark_drafter)
     return model
 
 
-def build_key(tp: int, mode: str, storage="host") -> str:
+def build_key(tp: int, mode: str, storage="host", *, layout="native") -> str:
     from pypto.jit._toolchain import capture_toolchain
 
     tools = capture_toolchain("a5", "host_build_graph")
     if not tools.usable:
         raise RuntimeError(f"Cannot identify A5 toolchain: {tools.failures}")
     digest = hashlib.sha256(f"{MODEL}:fixed-k7-accept5:{SIMPLER_COMMIT}:{tp}:{mode}:{tools.digest}".encode())
+    digest.update(f":routed={layout}".encode())
     if storage == "device":
         digest.update(Path(__file__).with_name("device_entry.py").read_bytes())
     for folder in (ROOT / "models" / MODEL, ROOT / "golden"):
@@ -132,7 +145,7 @@ def compile_model(workdir: Path, model, key: str, tp: int) -> Path:
                 diagnostic_phase=passes.get_default_diagnostic_phase(),
             ):
                 entry = model.decode_fwd_lowlat
-                if model.ENGRAM_STORAGE == "device":
+                if model.ENGRAM_STORAGE == "device" and "engram_scales" not in entry.param_names:
                     from .device_entry import get_entry
 
                     entry = get_entry(model)

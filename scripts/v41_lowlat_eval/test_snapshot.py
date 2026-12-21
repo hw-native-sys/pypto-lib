@@ -101,6 +101,16 @@ class RequestTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "disagree"):
             snapshot.update_inputs(data, accepted=[5], state_tokens=tokens, anchor=anchor + 1)
 
+    def test_device_hashing_preserves_history_without_step_uploads(self):
+        data = {"history": [3, 2, 1], "current_token": 4, "current_anchor": 20,
+                "tensors": self.tables.as_dict()}
+        for accepted, tail in (([5], [4, 3, 2]), ([6, 7, 8, 9, 10], [9, 8, 7])):
+            tokens = torch.arange(accepted[-1], accepted[-1] + 8)
+            updates = snapshot.update_inputs(data, accepted=accepted, state_tokens=tokens,
+                                             anchor=data["current_anchor"] + len(accepted))
+            self.assertEqual(updates, {})
+            self.assertEqual(data["history"], tail)
+
     def test_flatten_selected_reference(self):
         def step(ids, anchor, row):
             full = torch.full((2, 2, 4), -1, dtype=torch.int32)

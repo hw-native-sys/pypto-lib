@@ -200,7 +200,7 @@ def _step_inputs(data, tokens, anchor):
 
 
 def update_inputs(data, *, accepted: list[int], state_tokens: torch.Tensor, anchor: int) -> dict[str, torch.Tensor]:
-    """Advance one request's history and return the two refreshed per-rank inputs to upload."""
+    """Advance one request and refresh inputs for graphs with host-side hashing."""
     tokens = state_tokens.reshape(-1).tolist()
     if (not 1 <= len(accepted) <= WIDTH or len(tokens) != WIDTH or accepted[-1] != tokens[0]
             or min(accepted) < 0 or max(accepted) >= capture.MODEL_VOCAB_SIZE
@@ -208,6 +208,8 @@ def update_inputs(data, *, accepted: list[int], state_tokens: torch.Tensor, anch
         raise ValueError("Accepted stream, next anchor and recurrent state disagree")
     data["history"] = (accepted[-2::-1] + [data["current_token"]] + data["history"])[:3]
     data["current_token"], data["current_anchor"] = tokens[0], anchor
+    if "engram_token_map" in data["tensors"]:
+        return {}
     updated = _step_inputs(data, tokens, anchor)
     data["tensors"].update(updated)
     return updated
@@ -215,7 +217,7 @@ def update_inputs(data, *, accepted: list[int], state_tokens: torch.Tensor, anch
 
 def prepare_snapshot(snapshot_dir: Path, *, rank: int = 0, request: int = 0, steps: int = 110) -> dict:
     """Prepare one CPU replica. The driver uploads it identically to every TP rank."""
-    from models.deepseek_v4_1_flash_lowlat.decode_fwd_lowlat import build_tensor_specs
+    from models.deepseek_v4_1_flash_lowlat import decode_fwd_lowlat as model
 
     directory = Path(snapshot_dir)
     manifest, state, host = capture.load_snapshot_metadata(directory)
@@ -248,7 +250,7 @@ def prepare_snapshot(snapshot_dir: Path, *, rank: int = 0, request: int = 0, ste
         "reference_tokens": _reference(directory, manifest, rank, slot, generation, anchor),
     }
 
-    specs = {s.name: s for s in build_tensor_specs(start_pos=anchor, decode_steps=steps)}
+    specs = {s.name: s for s in model.build_tensor_specs(start_pos=anchor, decode_steps=steps)}
     limit = specs["freqs_cos"].shape[-2]
     temperature, top_p = float(manifest["temperature"]), float(manifest["top_p"])
     # Serving stores a signed 64-bit seed. Lowlat hashes only the low 32 bits.
@@ -279,7 +281,13 @@ def prepare_snapshot(snapshot_dir: Path, *, rank: int = 0, request: int = 0, ste
         sampling_top_ks=torch.zeros(WIDTH, dtype=torch.int32),
         sampling_seeds=torch.full((WIDTH,), seed, dtype=torch.int32),
     )
-    tensors.update(_step_inputs(data, [token], anchor))
+    if "engram_token_map" in specs:
+        # Newer models hash the anchor and proposals using a newest-first history on the device.
+        start = model.STATE_ENGRAM_HISTORY_START
+        meta[0, start:start + len(history)] = torch.tensor(history, dtype=meta.dtype)
+        tensors.update(data["engram"])
+    else:
+        tensors.update(_step_inputs(data, [token], anchor))
     tensors.update(_restore_pools(
         directory, manifest, host, rank, request,
         tensors["target_window_table"].size(-1), tensors["target_c2a_table"].size(-1), anchor,

@@ -90,7 +90,7 @@ checkout containing the matching seven-draft graph and Golden harness.
 LL=scripts/v41_lowlat_eval/eval.py
 WORK=build_output/v41_lowlat_eval
 CHECKPOINT=/data/disk2/models/DeepSeek-V4.1-Flash-1017
-TP8_PACK=/data/disk2/shared/DeepSeek-V4.1-Flash-1017-lowlat-tp8
+TP8_PACK=/data/disk2/shared/DeepSeek-V4.1-Flash-1017-lowlat-tp8-nz
 ```
 
 ### 1. Locate both real serving snapshots
@@ -117,15 +117,30 @@ python scripts/v41_dspark_eval/eval.py dump --config eval_config.json \
 
 ### 2. Prepare the TP8 weight pack
 
-Set `CHECKPOINT` to the original checkpoint directory and `TP8_PACK` to a separate directory for native packed weights. Reuse an existing v1 pack, or export once on CPU into a new directory with at least 324 GiB free. The full Engram embedding banks remain in the original checkpoint. The pack stores 90 model inputs including two aliases. It uses native interleaved MXFP4 W13 and 256-column W2 panels. EP weights and optional NZ panels are incompatible.
+Use a separate output directory with at least 324 GiB free. In `latest` mode
+both the offline exporter and `prepare` default to `--routed-layout nz`.
+The exporter converts the target and draft MXFP4 W13 and W2 panels with
+the selected model's `pack_routed_nz`. W13 changes byte order even though
+its shape stays the same. W2 changes from 20 panels of 256 columns to
+32 panels of 160. Scales retain their original layout. The full Engram
+embedding banks remain in the checkpoint.
+
+The NZ graph requires fused target MoE, reuse attention and DSpark.
+The manifest, plan, build key and results record the layout. Changing a
+manifest label alone corrupts the weight interpretation. Rebuild the pack
+offline and rerun `prepare` when switching layouts. The worker only uploads
+prepared weights.
 
 ```bash
-# Only for a new pack
+# Export once on CPU. Use the same component selection for all three commands.
 python -m scripts.v41_lowlat_eval.pack --checkpoint "$CHECKPOINT" --weights-dir "$TP8_PACK"
-
-# Compare boundary ranks, layers and experts with the source checkpoint
 python -m scripts.v41_lowlat_eval.pack --checkpoint "$CHECKPOINT" --weights-dir "$TP8_PACK" --verify-only
 ```
+
+For a native comparison, pass `--routed-layout native` to both `pack` and
+`prepare` and use a separate native directory. The frozen `fixed` mode
+only supports native weights and defaults to that layout. Legacy v1
+manifests without a layout field are native.
 
 New exports bind to the checkpoint metadata fingerprint. Legacy v1 packs may only identify their source by path. Run the sample verification above before using a legacy pack. Sample checks do not exhaustively validate every weight byte.
 
@@ -137,7 +152,8 @@ python "$LL" prepare --workdir "$WORK" --checkpoint "$CHECKPOINT" \
 ```
 
 If the weight directory is omitted, `V41_LOWLAT_WEIGHTS` or the sibling
-`shared/<checkpoint-name>-lowlat-tp8` directory is used. Full Engram defaults
+`shared/<checkpoint-name>-lowlat-tp8-nz` directory is used for NZ.
+Native uses the sibling `shared/<checkpoint-name>-lowlat-tp8` directory. Full Engram defaults
 to device storage. The original checkpoint holds both embedding banks.
 Allow about 40.4 GiB of packed weights and 23.6 GiB of Engram per card,
 plus KV, scratch and runtime memory. The optional `--engram-storage host`
