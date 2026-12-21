@@ -107,9 +107,7 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int
         w_out: pl.Tensor[[c, cv], pl.BF16],
         tril: pl.Tensor[[chunk, chunk], pl.FP32],
         mask_strict: pl.Tensor[[chunk, chunk], pl.FP32],
-        eye: pl.Tensor[[chunk, chunk], pl.FP16],
-        m_diag: pl.Tensor[[chunk, chunk], pl.FP16],
-        m_low: pl.Tensor[[chunk, chunk], pl.FP16],
+        neg_eye_block: pl.Tensor[[chunk, chunk], pl.FP16],
         row_base: pl.Tensor[[t], pl.INT32],
         state_rows: pl.Tensor[[1], pl.INT32],
         row_ends: pl.Tensor[[1], pl.INT32],
@@ -158,8 +156,8 @@ def build_kernel(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, d: int
         gdn_qk_norm_gate(q_conv, k_conv, a_proj, b_proj, a_log, dt_bias, q_n, k_n, beta, g)
 
         o = pl.create_tensor([t, h, d], dtype=pl.FP16)
-        op_layer(q_n, k_n, v_conv, g, beta, tril, mask_strict, eye,
-                 m_diag, m_low, row_base, state_rows, row_ends, final_state, o)
+        op_layer(q_n, k_n, v_conv, g, beta, tril, mask_strict, neg_eye_block,
+                 row_base, state_rows, row_ends, final_state, o)
 
         y = pl.create_tensor([t, cv], dtype=pl.BF16)
         gdn_gated_rmsnorm_bf16(o, z, norm_w, y)
@@ -210,9 +208,7 @@ def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool
         w_out: pl.Tensor[[c, cv], pl.BF16],
         tril: pl.Tensor[[chunk, chunk], pl.FP32],
         mask_strict: pl.Tensor[[chunk, chunk], pl.FP32],
-        eye: pl.Tensor[[chunk, chunk], pl.FP16],
-        m_diag: pl.Tensor[[chunk, chunk], pl.FP16],
-        m_low: pl.Tensor[[chunk, chunk], pl.FP16],
+        neg_eye_block: pl.Tensor[[chunk, chunk], pl.FP16],
         row_base: pl.Tensor[[t], pl.INT32],
         row_owner: pl.Tensor[[t], pl.INT32],
         row_ends: pl.Tensor[[rows], pl.INT32],
@@ -251,8 +247,8 @@ def build_packed_kernel(t: int, rows: int, chunk: int = CHUNK_TILE, inline: bool
         g = pl.create_tensor([t, H], dtype=pl.FP32)
         gdn_qk_norm_gate(q_conv, k_conv, a_proj, b_proj, a_log, dt_bias, q_n, k_n, beta, g)
         o = pl.create_tensor([t, H, D], dtype=pl.FP16)
-        op_layer(q_n, k_n, v_conv, g, beta, tril, mask_strict, eye,
-                 m_diag, m_low, row_base, state_rows, row_ends, final_state, o)
+        op_layer(q_n, k_n, v_conv, g, beta, tril, mask_strict, neg_eye_block,
+                 row_base, state_rows, row_ends, final_state, o)
         y = pl.create_tensor([t, cv], dtype=pl.BF16)
         gdn_gated_rmsnorm_bf16(o, z, norm_w, y)
         op_out(y, w_out, out)
@@ -403,12 +399,8 @@ def build_tensor_specs(t: int = DEFAULT_TEST_SEQ_LEN, h: int = H, hg: int = HG, 
         TensorSpec("w_out", [C, CV], torch.bfloat16, init_value=param("out_proj.weight")),
         TensorSpec("tril", [chunk, chunk], torch.float32, init_value=init_tril),
         TensorSpec("mask_strict", [chunk, chunk], torch.float32, init_value=init_mask_strict),
-        TensorSpec("eye", [chunk, chunk], torch.float16,
-                   init_value=lambda: solve_tril.eye_block(chunk)),
-        TensorSpec("m_diag", [chunk, chunk], torch.float16,
-                   init_value=lambda: solve_tril.blk_masks(chunk)[0]),
-        TensorSpec("m_low", [chunk, chunk], torch.float16,
-                   init_value=lambda: solve_tril.blk_masks(chunk)[1]),
+        TensorSpec("neg_eye_block", [chunk, chunk], torch.float16,
+                   init_value=lambda: solve_tril.neg_eye_block(chunk)),
         TensorSpec("row_base", [t], torch.int32, init_value=lambda: torch.zeros(t, dtype=torch.int32)),
         TensorSpec("state_rows", [1], torch.int32, init_value=lambda: torch.tensor([2], dtype=torch.int32)),
         TensorSpec("row_ends", [1], torch.int32, init_value=lambda: torch.tensor([t], dtype=torch.int32)),

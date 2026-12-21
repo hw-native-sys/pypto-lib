@@ -123,9 +123,7 @@ def build_packed_gdn_kernel(t: int, rows: int, chunk: int = CHUNK_TILE,
         w_out: pl.Tensor[[C, CV], pl.BF16],
         tril: pl.Tensor[[chunk, chunk], pl.FP32],
         mask_strict: pl.Tensor[[chunk, chunk], pl.FP32],
-        eye: pl.Tensor[[chunk, chunk], pl.FP16],
-        m_diag: pl.Tensor[[chunk, chunk], pl.FP16],
-        m_low: pl.Tensor[[chunk, chunk], pl.FP16],
+        neg_eye_block: pl.Tensor[[chunk, chunk], pl.FP16],
         row_base: pl.Tensor[[t], pl.INT32],
         row_owner: pl.Tensor[[t], pl.INT32],
         row_ends: pl.Tensor[[rows], pl.INT32],
@@ -147,9 +145,13 @@ def build_packed_gdn_kernel(t: int, rows: int, chunk: int = CHUNK_TILE,
         mixer_in = pl.create_tensor([t, C], dtype=pl.BF16)
         norm_in(residual, delta, norm_in_w, resid_mixer, mixer_in)
         mixer_out = pl.create_tensor([t, C], dtype=pl.BF16)
-        mixer(mixer_in, w_qkv, w_qkv_scale, w_z, w_z_scale, w_ab, conv_w, a_log, dt_bias,
-              norm_w, w_out, tril, mask_strict, eye, m_diag, m_low, row_base, row_owner,
-              row_ends, state_rows, conv_state, final_state, mixer_out)
+        mixer(
+            mixer_in, w_qkv, w_qkv_scale, w_z, w_z_scale, w_ab, conv_w, a_log, dt_bias, norm_w, w_out,
+            tril, mask_strict, neg_eye_block,
+            row_base, row_owner, row_ends, state_rows,
+            conv_state, final_state,
+            mixer_out,
+        )
         mlp_in = pl.create_tensor([t, C], dtype=pl.BF16)
         norm_post(resid_mixer, mixer_out, norm_post_w, residual_out, mlp_in)
         op_mlp(mlp_in, w_gate, w_gate_scale, w_up, w_up_scale, w_down, w_down_scale, mlp_out)
