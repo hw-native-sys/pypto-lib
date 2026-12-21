@@ -31,23 +31,54 @@ __aicore__ inline void preload_b() {
         wo_b_panel(i, i * PanelB);
 }
 
+// One E8M0 row per 64 channels. Each MAD uses two such rows
+// and derives its MX address from its 2 KiB L0A base divided by 16.
+// Stride four leaves the same two-row hole after every pair.
+template <int Start, int Count> __aicore__ inline void wo_b_input() {
+    constexpr int Offset = Start * 128 * 16;
+    static_assert(Count > 0 && Start + Count <= 8);
+    load_cbuf_to_ca((__ca__ int8_t *)(uint64_t)Offset, (__cbuf__ int8_t *)(uint64_t)Offset, 0, 0, 1,
+                    4 * Count, 1, 1, false);
+    load_cbuf_to_ca_mx(Offset / 16, (__cbuf__ void *)(uint64_t)(O * 16 + Start * 64), 0, 0, Count, 2, 2, 4);
+}
+
 template <bool Preloaded = false>
 __aicore__ inline void project_b(bytes x, bytes sx) {
     constexpr int N = 160, K = O, Step = 128;
     constexpr int X = 0, S = K * 16, Per = Step * N;
     SetLoop3Para();
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
-    copy_gm_to_cbuf_multi_nd2nz((block)X, x, 0, K, 0, 8, K, 0, false);
-    to_l1(S, sx, K / 2);
-    order<PIPE_MTE2, PIPE_MTE1>();
+    constexpr int Head = 2;
+    if constexpr (Preloaded) {
+        // All scales and a short prefix are enough for the first MADs.
+        // MTE2 can bring in the suffix while the first B panels are live.
+        to_l1(S, sx, K / 2);
+        copy_gm_to_cbuf_multi_nd2nz((block)X, x, 0, K, 0, 8, Head * Step, 0, false);
+        signal<PIPE_MTE2, PIPE_MTE1>(0);
+        copy_gm_to_cbuf_multi_nd2nz((block)(Head * Step * 16), x + Head * Step, 0, K, 0, 8,
+                                    K - Head * Step, 0, false);
+        signal<PIPE_MTE2, PIPE_MTE1>(1);
+        take<PIPE_MTE2, PIPE_MTE1>(0);
+        wo_b_input<0, Head>();
+    } else {
+        copy_gm_to_cbuf_multi_nd2nz((block)X, x, 0, K, 0, 8, K, 0, false);
+        to_l1(S, sx, K / 2);
+        order<PIPE_MTE2, PIPE_MTE1>();
 #ifdef AO_QK_PAIR
-    a_packets<Step, K / Step>(0, X, S);
+        a_packets<Step, K / Step>(0, X, S);
 #endif
+    }
     constexpr int Start = Preloaded ? StagedB : 0, Slots = Preloaded ? StagedB : 2;
     static_assert(Per == PanelB);
 #pragma unroll
     for (int k = 0; k < K / Step; k++) {
         int p = k % Slots;
+        if constexpr (Preloaded) {
+            if (k == Head) {
+                take<PIPE_MTE2, PIPE_MTE1>(1);
+                wo_b_input<Head, K / Step - Head>();
+            }
+        }
 #ifdef AO_QK_PAIR
         int a = k * Step * 16, b = p * Per;
         if (k >= Slots)

@@ -37,6 +37,9 @@ __aicore__ inline void query(args_t a, int tile) {
     constexpr int K = 1280, N = 128, Step = 256;
     constexpr int X = 0, Sx = K * 16, Sw = Sx + K / 2, Weight = Sw + K * N / 32;
     static_assert(Weight + K * N < online::BankStride);
+#ifdef STACK_INDEXED_ENTRY
+    static_assert(Weight + K * N <= online::WindowBank);
+#endif
     SetLoop3Para();
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
     copy_gm_to_cbuf_multi_nd2nz((block)X, input(a, 1), 0, K, 0, 8, K, 0, false);
@@ -91,12 +94,18 @@ __aicore__ inline void stage(args_t a, int tile, int lane) {
     if (window) {
         order<PIPE_MTE2, PIPE_V>();
         attn::decode<false, 64>((row)RawW, (__ubuf__ uint16_t *)Local, (__ubuf__ int32_t *)Ids + lane * 64);
+#ifdef STACK_INDEXED_ENTRY
+        order<PIPE_V, PIPE_MTE3>(1);
+        copy_ubuf_to_cbuf((block)(uint64_t)(WindowBank + lane * 2048), (row)Local, 0, 32, 64, 1, 64);
+#endif
     }
     wait_intra_block(PIPE_V, 1);
     if (window) {
-        // Only now has the projection released the bottom of L1.
+#ifndef STACK_INDEXED_ENTRY
+        // Other entries reuse the projection storage after its last read.
         order<PIPE_V, PIPE_MTE3>(1);
         copy_ubuf_to_cbuf((block)(uint64_t)(lane * 2048), (row)Local, 0, 32, 64, 1, 64);
+#endif
         dense::query<true>((__ubuf__ float *)dense::Result, (__ubuf__ uint16_t *)dense::Out,
                            (__ubuf__ float *)dense::Cos, (__ubuf__ float *)dense::Sin);
     } else {

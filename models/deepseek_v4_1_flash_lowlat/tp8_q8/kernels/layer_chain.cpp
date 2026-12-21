@@ -34,6 +34,9 @@
 #define AO_PV128
 #define WINDOW_PAGES
 #define STACK_WINDOW_AHEAD
+#if !defined(SWA_ENTRY) && !defined(DRAFT_ENTRY)
+#define STACK_INDEXED_ENTRY
+#endif
 
 // During compaction, start the guaranteed W13 prefix. The two Vector
 // siblings retire pairs of results from the six-stage W2 ring in order.
@@ -105,7 +108,7 @@ constexpr int FirstQB = 512 * 1024 - HeadK * QueryWidth;
 constexpr int TailQB = 5120 * 16 + 5120 / 2 + 5120 * 64 / 32;
 constexpr int ScaleQB = QueryK * 16 + QueryK / 2;
 static_assert(TailQB + 5120 * 64 <= FirstQB);
-static_assert(TailQB + TailK * QueryWidth <= online::BankStride);
+static_assert(TailQB + TailK * QueryWidth <= online::WindowBank);
 static_assert(ScaleQB + QueryK * 4 <= TailQB && HeadK == 2 * 256);
 static_assert(online::BankStride + online::Bank == 512 * 1024);
 
@@ -203,6 +206,9 @@ __aicore__ inline void panel(bytes x, bytes sx, bytes w, bytes sw, int tile, boo
 #ifdef STACK_CACHED_KEYS
     if constexpr (K == 1280) {
         static_assert(N == 128 && Weight + K * N <= online::BankStride);
+#ifdef STACK_INDEXED_ENTRY
+        static_assert(Weight + K * N <= online::WindowBank);
+#endif
         if (attention)
             to_l1(online::BankStride, (bytes)(arg<uint16_t>(attention, 2) + tile * 65536), online::Bank);
     }
@@ -331,10 +337,33 @@ __aicore__ inline void finish_latent(args_t a, int group, int lane) {
     set_intra_block(PIPE_MTE3, 2);
 }
 
+#ifdef STACK_INDEXED_ENTRY
+__aicore__ inline void finish_q(args_t a, int group, int lane, args_t attention,
+                                prefix::EarlyWindow early, uint64_t saved) {
+#else
 __aicore__ inline void finish_q(args_t a, int group, int lane, args_t attention) {
+#endif
     using namespace dense;
     bool rope = (group & 3) == 3;
     set_intra_block(PIPE_MTE2, 4);
+#ifdef STACK_INDEXED_ENTRY
+    if (early.page.count) {
+        prefix::window_rows<56, 64>(arg(attention, 1), early);
+        order<PIPE_MTE2, PIPE_V>(3);
+        prefix::stage_rows<56, 8>(lane);
+        order<PIPE_V, PIPE_S>(3);
+        set_ctrl(saved);
+    } else if (rope) {
+        prefix::window_ahead(attention, group / 4, lane);
+        // The window decoder has drained V. No Q_B operand aliases it.
+        auto target = (block)(uint64_t)(online::WindowBank + lane * 2048);
+        copy_ubuf_to_cbuf(target, (row)online::Temp, 0, 32, 64, 1, 64);
+        to_ub(Cos, (bytes)(arg<float>(a, 4) + lane * 128), 512);
+        to_ub(Sin, (bytes)(arg<float>(a, 5) + lane * 128), 512);
+        order<PIPE_MTE2, PIPE_V>();
+    }
+    wait_intra_block(PIPE_V, 1);
+#else
     if (attention && rope)
         prefix::window_ahead(attention, group / 4, lane);
     if (rope) {
@@ -349,6 +378,7 @@ __aicore__ inline void finish_q(args_t a, int group, int lane, args_t attention)
         order<PIPE_V, PIPE_MTE3>(1);
         copy_ubuf_to_cbuf((block)(uint64_t)(lane * 2048), (row)online::Temp, 0, 32, 64, 1, 64);
     }
+#endif
     if (rope)
         query<true>((__ubuf__ float *)Result, (__ubuf__ uint16_t *)Out, (__ubuf__ float *)Cos,
                     (__ubuf__ float *)Sin);
@@ -723,16 +753,25 @@ __aicore__ inline void layer(args_t frame, int group, int lane, bool first_layer
             // Only MTE2 consumes the latent rows. Drain the prior VF before
             // any lane changes CTRL for normalization, without waiting for GM.
             wait_flag_dev(PIPE_MTE2, 2);
-            if (worker < 28)
+#ifdef STACK_INDEXED_ENTRY
+            // Free the three window pairs at 6, 14 and 22. Lanes 32
+            // through 37 take their Q normalization and KV publication.
+            const int logical = worker < 28 && (worker & 7) >= 6 ? 64
+                                : worker >= 32 && worker < 38    ? 6 + (worker - 32) / 2 * 8 + lane
+                                                                 : worker;
+#else
+            const int logical = worker;
+#endif
+            if (logical < 28)
                 order<PIPE_V, PIPE_S>(4);
             mark(time, 2);
-            if (worker < 20) {
+            if (logical < 20) {
                 set_ctrl(sbitset1(ctrl, 60));
-                stack_query::compute<false>(op(frame, 2), worker);
+                stack_query::compute<false>(op(frame, 2), logical);
                 pipe_barrier(PIPE_ALL);
                 set_ctrl(ctrl);
-            } else if (worker < (draft ? 27 : 28))
-                live_kv::run(op(frame, 4), worker - 20);
+            } else if (logical < (draft ? 27 : 28))
+                live_kv::run(op(frame, 4), logical - 20);
 #ifdef SWA_ENTRY
             else if (ngram::first(op(frame, 8)))
                 ngram::send(op(frame, 7), worker);
@@ -742,6 +781,17 @@ __aicore__ inline void layer(args_t frame, int group, int lane, bool first_layer
             // Retain the local drain to allow the scratch area to change use.
             pipe_barrier(PIPE_ALL);
             ffts_cross_core_sync(PIPE_MTE3, (3u << 8) | 1u);
+#ifdef STACK_INDEXED_ENTRY
+            // The MTE2 wait below covers this step's KV stores. The
+            // old rows of a full window can be staged before that wait.
+            prefix::EarlyWindow early{};
+            if ((group & 3) == 3) {
+                set_ctrl(sbitset1(ctrl, 60));
+                early = prefix::history(op(frame, 5), op(frame, 3), group / 4, lane);
+                if (!early.page.count)
+                    set_ctrl(ctrl);
+            }
+#endif
             wait_flag_dev(PIPE_MTE2, 3);
 #ifdef SWA_ENTRY
             // Tag 3 covers the local puts. Notify each of the seven
@@ -750,7 +800,11 @@ __aicore__ inline void layer(args_t frame, int group, int lane, bool first_layer
                 ngram::notify(op(frame, 7), worker - 28);
 #endif
             mark(time, 4);
+#ifdef STACK_INDEXED_ENTRY
+            finish_q(op(frame, 3), group, lane, op(frame, 5), early, ctrl);
+#else
             finish_q(op(frame, 3), group, lane, window_only || draft ? nullptr : op(frame, 5));
+#endif
             pipe_barrier(PIPE_ALL);
             ffts_cross_core_sync(PIPE_MTE3, (4u << 8) | 1u);
             wait_flag_dev(PIPE_MTE3, 4);

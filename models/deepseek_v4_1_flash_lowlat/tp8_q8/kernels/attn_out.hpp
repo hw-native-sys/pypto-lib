@@ -169,9 +169,13 @@ __aicore__ inline void before_head(args_t args, int token, int h) {
     copy_gm_to_ubuf_align_v2((row)Stats, (bytes)(src + 4096), 0, 5, 192, 0, 0, false, 0, Pitch * 4, 256);
     order<PIPE_MTE2, PIPE_V>();
     head_coefficients((__ubuf__ float *)Stats, (__ubuf__ float *)Sink, (__ubuf__ float *)Broadcast, h);
-    // The numerator DMA is followed by an MTE2-to-V wait. Chain
-    // coefficient storage through it before using the broadcast data.
+#ifdef STACK_INDEXED_ENTRY
+    // Let the numerator arrive while V finishes the five broadcasts.
+    static_assert(5 * 2048 <= Stats && Stats + 5 * 256 <= Broadcast);
+    signal<PIPE_V, PIPE_MTE2>(4);
+#else
     order<PIPE_V, PIPE_MTE2>(4);
+#endif
 }
 
 __aicore__ inline void head_sum(__ubuf__ float *terms, __ubuf__ float *factors, __ubuf__ uint32_t *cos,
@@ -230,6 +234,9 @@ __aicore__ inline void head(args_t args, int token, int h) {
     auto src = arg<float>(args, 13) + token * 5 * Pitch;
     copy_gm_to_ubuf_align_v2((row)0, (bytes)(src + h * 512), 0, 5, 2048, 0, 0, false, 0, Pitch * 4, 2048);
 #ifdef AO_DENOM_AHEAD
+#ifdef STACK_INDEXED_ENTRY
+    take<PIPE_V, PIPE_MTE2>(4);
+#endif
     order<PIPE_MTE2, PIPE_V>();
     head_sum((__ubuf__ float *)0, (__ubuf__ float *)Broadcast, (__ubuf__ uint32_t *)Cos,
              (__ubuf__ uint32_t *)Sin, (row)Data, (__ubuf__ uint16_t *)Scale);
@@ -320,8 +327,10 @@ __aicore__ inline void cube(args_t args, int token) {
 #endif
 #ifdef __DAV_VEC__
 #ifdef BOUND_LAYER_VIEWS
+template <int Count = 64>
 __aicore__ inline void decode_window(row in, __ubuf__ uint16_t *out, __ubuf__ int32_t *ids) {
-    constexpr int Num = 64, Pitch = Num + 1, Line = WBytes;
+    static_assert(Count > 0 && Count <= 64);
+    constexpr int Pitch = 65, Line = WBytes;
     __VEC_SCOPE__ {
         auto a8 = pset_b8(PAT_ALL);
         auto a16 = pset_b16(PAT_ALL);
@@ -354,7 +363,7 @@ __aicore__ inline void decode_window(row in, __ubuf__ uint16_t *out, __ubuf__ in
         // bytes. Interleave the results before applying the MX scales.
         vector_u8 table_lo, table_hi;
         vdintlv(table_lo, table_hi, (vector_u8 &)a, (vector_u8 &)b);
-        for (uint16_t key = 0; key < Num; ++key) {
+        for (uint16_t key = 0; key < Count; ++key) {
             vector_s32 key_id;
             MaskReg valid;
             vlds(key_id, ids, key, BRC_B32);
@@ -535,9 +544,8 @@ __aicore__ inline void vector(args_t args, int id) {
 namespace fast::online {
 constexpr int N = 128, D = 512, H = 8;
 #if defined(AO_EAGER_A) || defined(STACK_CACHED_KEYS)
-// Keep the compressed packet at the top of L1. Window workers use bank
-// zero as before. Two non-window workers per token can issue all of WO_A
-// while QK and PV use the high bank.
+// Keep the compressed packet at the top of L1. Two non-window
+// workers per token issue WO_A while QK and PV use the high bank.
 constexpr int Bank = 2 * N * D, Q = 336 * 1024, W = Q + 16 * D * 2;
 constexpr int BankStride = 384 * 1024;
 static_assert(W + 5 * 4096 <= BankStride && BankStride + Bank <= 512 * 1024);
@@ -551,6 +559,14 @@ constexpr int Bank = 2 * N * D, Q = 3 * Bank, W = Q + 16 * D * 2;
 #endif
 #if !defined(AO_EAGER_A) && !defined(STACK_CACHED_KEYS)
 constexpr int BankStride = Bank;
+#endif
+#ifdef STACK_INDEXED_ENTRY
+// The sliding-window group has no WO_A tile. Its independent bank
+// lives from the Q_B phase through the last probability product.
+constexpr int WindowBank = 192 * 1024;
+static_assert(WindowBank + Bank <= Q);
+#else
+constexpr int WindowBank = 0;
 #endif
 constexpr int Raw = 0, Ids = 34816, Sink = Ids + 2688, Temp = 40 * 1024;
 constexpr int Score = 112 * 1024, P = Score + 5 * 2048, Stats = P + 5 * 1280;
@@ -566,7 +582,7 @@ template <int T> __aicore__ inline void read_packet(bytes packets) {
     signal<PIPE_MTE2, PIPE_MTE1>(T);
 }
 template <int T, bool First = false> __aicore__ inline void qk() {
-    const int k = (T % 3) * BankStride;
+    constexpr int k = T ? (T % 3) * BankStride : WindowBank;
     auto a = (__ca__ bfloat16_t *)0;
     auto c = (__cc__ float *)(uint64_t)(T * 8192);
 #ifdef STACK_CACHED_KEYS
@@ -587,8 +603,12 @@ template <int T, bool First = false> __aicore__ inline void qk() {
         auto b = (__cb__ bfloat16_t *)(uint64_t)(p * 32768);
         if (!First || pair >= 2)
             take<PIPE_M, PIPE_MTE1>(p);
-        load_cbuf_to_cb((__cb__ uint16_t *)b, (__cbuf__ uint16_t *)(uint64_t)k, 0, pair * 8, 8, 8, 8, 8,
-                        false);
+#ifdef STACK_INDEXED_ENTRY
+        // The first two panels of the first key bank are already in L0B.
+        if (!First || pair >= 2)
+#endif
+            load_cbuf_to_cb((__cb__ uint16_t *)b, (__cbuf__ uint16_t *)(uint64_t)k, 0, pair * 8, 8, 8, 8, 8,
+                            false);
         order<PIPE_MTE1, PIPE_M>(p);
         mad(c, a + pair * 16 * 128, b, 16, 64, N, 0, false, false, !pair);
         mad(c, a + (pair * 2 + 1) * 16 * 64, b + 64 * N, 16, 64, N, 0, false, false, false);
@@ -616,7 +636,7 @@ template <int T, bool First = false> __aicore__ inline void qk() {
     send2<PIPE_FIX>(1 + T);
 }
 template <int T> __aicore__ inline void pv() {
-    constexpr int k = (T % 3) * BankStride;
+    constexpr int k = T ? (T % 3) * BankStride : WindowBank;
     constexpr int dst = L0PV + T * 32768;
     constexpr int operand = 16384 + T * 4096;
     auto a = (__ca__ bfloat16_t *)operand;
@@ -871,6 +891,19 @@ template <bool Window> __aicore__ inline void cube_job(args_t args, int token, i
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
     auto q = arg<uint16_t>(args, 0) + token * H * D;
     copy_gm_to_cbuf_multi_nd2nz((__cbuf__ uint16_t *)Q, q, 0, D * 2, 0, H, D, 0, false);
+#ifdef STACK_INDEXED_ENTRY
+    // The preceding Q_B has returned both siblings' acknowledgement.
+    // Its MTE2 loads and both key-bank writes are complete. Fill L0B
+    // on MTE1 while MTE2 reads Q into disjoint storage in L1.
+    constexpr int Key = Window ? WindowBank : BankStride;
+    constexpr int Rows = 8;
+    static_assert(Key + Bank <= 512 * 1024 && Bank / 2 == 65536);
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        load_cbuf_to_cb((__cb__ uint16_t *)(uint64_t)(j * Rows * 4096), (__cbuf__ uint16_t *)Key, 0,
+                        j * Rows, 8, Rows, 8, 8, false);
+    }
+#endif
     order<PIPE_MTE2, PIPE_MTE1>(0);
     load_cbuf_to_ca((__ca__ uint16_t *)0, (__cbuf__ uint16_t *)Q, 0, 0, 1, 32, 1, 1, false);
 #ifndef STACK_CACHED_KEYS
@@ -933,6 +966,56 @@ template <int Address> __aicore__ inline void read_window(bytes pool, index_list
         attn::collect<64, Line>(pool, ids, Address);
 }
 #ifdef STACK_WINDOW_AHEAD
+#ifdef STACK_INDEXED_ENTRY
+// A full 128-row causal window contains at most eight rows from this
+// step. Both 56-row prefixes are therefore immutable before KV commits.
+// A partial window or unsupported mapping keeps the existing gather.
+struct EarlyWindow {
+    int first;
+    q8window::Slice page;
+};
+constexpr int WindowRaw = 160 * 1024;
+static_assert(attn::WBytes == 544 && Ids >= 24576);
+static_assert(Temp + 65 * 1024 <= WindowRaw && WindowRaw + 64 * attn::WBytes <= 240 * 1024);
+
+template <int Begin, int End> __aicore__ inline void window_rows(bytes pool, EarlyWindow h) {
+    static_assert(0 <= Begin && Begin < End && End <= 64);
+    const int m = h.page.count < Begin ? Begin : h.page.count > End ? End : h.page.count;
+    if (m > Begin)
+        to_ub(WindowRaw + Begin * 544, pool + (h.first + Begin) * 544, (m - Begin) * 544);
+    if (m < End)
+        to_ub(WindowRaw + m * 544, pool + (h.page.second + m - h.page.count) * 544, (End - m) * 544);
+}
+
+template <int Begin, int Count> __aicore__ inline void stage_rows(int lane) {
+    // Each key contributes a 32-byte strip to each of 32 NZ rows.
+    constexpr int Skip = Begin * 32;
+    static_assert(Begin + Count <= 64 && Begin % 8 == 0);
+    attn::decode_window<Count>((row)(WindowRaw + Begin * 544), (__ubuf__ uint16_t *)(Temp + Skip),
+                               (__ubuf__ int32_t *)Ids + lane * 64 + Begin);
+    order<PIPE_V, PIPE_MTE3>(Begin == 0 ? 3 : 1);
+    copy_ubuf_to_cbuf((block)(uint64_t)(WindowBank + lane * 2048 + Skip), (row)(Temp + Skip), 0, 32,
+                      Count, 65 - Count, 128 - Count);
+}
+
+__aicore__ inline EarlyWindow history(args_t args, args_t query, int token, int lane) {
+    auto wi = arg<uint32_t>(args, 3) + token * 128;
+    if ((int)ld_dev(wi + 127, 0) < 0)
+        return {};
+    const int first = (int)ld_dev(wi + 64 * lane, 0);
+    const int last = (int)ld_dev(wi + 64 * lane + 63, 0);
+    const EarlyWindow h{first, q8window::split(first, last)};
+    if (h.page.count) {
+        to_ub(Ids, (bytes)wi, 512);
+        window_rows<0, 56>(arg(args, 1), h);
+        order<PIPE_MTE2, PIPE_V>(3);
+        to_ub(dense::Cos, (bytes)(arg<float>(query, 4) + lane * 128), 512);
+        to_ub(dense::Sin, (bytes)(arg<float>(query, 5) + lane * 128), 512);
+        stage_rows<0, 56>(lane);
+    }
+    return h;
+}
+#endif
 // The fourth Q_B tile has a unique sliding-window consumer. Its two
 // vector siblings can prepare that window while Q_B uses the cube. Keep
 // every byte away from the pending Q_B FIX output and the rotary buffers.
@@ -963,6 +1046,9 @@ __aicore__ inline void tile_max(__ubuf__ float *score, __ubuf__ int32_t *ids, __
         MaskReg use0, use1;
         vcmps_ge(use0, lo, 0, all);
         vcmps_ge(use1, hi, 0, all);
+#ifdef STACK_INDEXED_ENTRY
+#pragma unroll 4
+#endif
         for (uint16_t h = 0; h < 4; h++) {
             vector_f32 a, b, c;
             vlds(a, score, h * 128, NORM);
@@ -974,6 +1060,12 @@ __aicore__ inline void tile_max(__ubuf__ float *score, __ubuf__ int32_t *ids, __
             vmax(c, a, b, all, MODE_ZEROING);
             vcmax(c, c, all, MODE_ZEROING);
             vsts(c, dst, h, ONEPT_B32, one);
+#ifdef STACK_INDEXED_ENTRY
+            // Reuse the scaled scores when the preceding panels publish
+            // their peaks. The maximum still follows the same head order.
+            vsts(a, score, h * 128, NORM_B32, all);
+            vsts(b, score, h * 128 + 64, NORM_B32, all);
+#endif
         }
     }
 }
@@ -999,6 +1091,78 @@ template <int Local> __aicore__ inline void store_stat(__gm__ float *out, int la
     copy_ubuf_to_gm_align_v2((bytes)(out + 4096 + lane * 4), (row)(Stats + 1024 * Local), 0, Local ? 3 : 2,
                              16, 0, 64, 256);
 }
+#ifdef STACK_INDEXED_ENTRY
+// The prefix of the previous panels affects rounding in this one.
+// Keep the serial maximum over panels. Fold only independent heads.
+template <bool Initial>
+__aicore__ inline void publish_panel(__ubuf__ float *score, __ubuf__ int32_t *ids, __ubuf__ float *maxima,
+                                    __ubuf__ float *prefix, uint16_t k, __ubuf__ uint16_t *prob,
+                                    __ubuf__ float *state) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        auto one = pset_b32(PAT_VL1);
+        auto heads = pset_b32(PAT_VL4);
+        auto full = pset_b16(PAT_ALL);
+        vector_f32 old, top, peak, corr, zero, previous;
+        if constexpr (!Initial) {
+            vlds(old, prefix, 0, NORM);
+            vlds(top, maxima, 0, NORM);
+            for (uint16_t j = 1; j < k; ++j) {
+                vector_f32 next;
+                vlds(next, prefix, j * 16, NORM);
+                vmax(old, old, next, heads, MODE_ZEROING);
+            }
+            vmax(peak, top, old, heads, MODE_ZEROING);
+            vsub(corr, old, peak, heads, MODE_ZEROING);
+            vexp(corr, corr, heads, MODE_ZEROING);
+            vsts(peak, state, 0, NORM_B32, heads);
+            vsts(corr, state, 128, NORM_B32, heads);
+        }
+        vbr(zero, 0.f);
+        if constexpr (!Initial)
+            vmul(previous, zero, corr, heads, MODE_ZEROING);
+        vector_s32 lo, hi;
+        vlds(lo, ids, 0, NORM);
+        vlds(hi, ids, 64, NORM);
+        MaskReg first, second;
+        vcmps_ge(first, lo, 0, all);
+        vcmps_ge(second, hi, 0, all);
+#pragma unroll 4
+        for (uint16_t h = 0; h < 4; ++h) {
+            vector_f32 a, b, level, carried, x, y, sa, sb, den;
+            vector_u32 index;
+            if constexpr (Initial)
+                vlds(level, state, h, BRC_B32);
+            else
+                vbr(index, uint32_t(h));
+            vlds(a, score, h * 128, NORM);
+            vlds(b, score, h * 128 + 64, NORM);
+            if constexpr (!Initial) {
+                vselr((vector_u32 &)level, (vector_u32 &)peak, index);
+                vselr((vector_u32 &)carried, (vector_u32 &)previous, index);
+            }
+            vsub(x, a, level, all, MODE_ZEROING);
+            vsub(y, b, level, all, MODE_ZEROING);
+            vexp(x, x, all, MODE_ZEROING);
+            vexp(y, y, all, MODE_ZEROING);
+            vsel(x, x, zero, first);
+            vsel(y, y, zero, second);
+            vcadd(sa, x, all, MODE_ZEROING);
+            vcadd(sb, y, all, MODE_ZEROING);
+            vadd(den, sa, sb, one, MODE_ZEROING);
+            if constexpr (!Initial)
+                vadd(den, carried, den, one, MODE_ZEROING);
+            vsts(den, state, h + 64, ONEPT_B32, one);
+            vector_bf16 u, v, both, unused;
+            vcvt(u, x, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(v, y, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vdintlv(both, unused, u, v);
+            auto addr = prob + 16 * h;
+            vsstb((vector_u16 &)both, addr, uint32_t(5 << 16), full, POST_UPDATE);
+        }
+    }
+}
+#endif
 template <bool Window, int PeakSlot = 5>
 __aicore__ inline void lane_job(args_t args, int token, int k, int lane) {
     auto ci = arg<int32_t>(args, 4) + token * 512 + (k - 1) * 128;
@@ -1026,6 +1190,44 @@ __aicore__ inline void lane_job(args_t args, int token, int k, int lane) {
         copy_ubuf_to_cbuf((block)(uint64_t)(lane * 2048), (row)Temp, 0, 32, 64, 1, 64);
         set_intra_block(PIPE_MTE3, 0);
 #endif
+#ifdef STACK_INDEXED_ENTRY
+        wait_intra_block(PIPE_V, 1);
+        tile_max((__ubuf__ float *)Score, (__ubuf__ int32_t *)Ids, (__ubuf__ float *)Stats);
+        order<PIPE_V, PIPE_MTE3>();
+    } else {
+        order<PIPE_MTE2, PIPE_V>();
+        wait_intra_block(PIPE_V, 2);
+        tile_max((__ubuf__ float *)(Score + 2048), (__ubuf__ int32_t *)(Ids + 512),
+                 (__ubuf__ float *)(Remote + 512));
+        order<PIPE_V, PIPE_MTE3>();
+    }
+    int index = Window ? 0 : k;
+    to_gm((bytes)(peaks + index * 16 + lane * 8), Window ? Stats : Remote + 512, 1, 16, 16);
+    ffts_cross_core_sync(PIPE_MTE3, (9u << 8) | 1u);
+    wait_flag_dev(PIPE_MTE2, 9);
+    to_ub(Remote, (bytes)peaks, 256);
+    if constexpr (Window) {
+        // MTE3 still reads the peak at Stats. This writes only the
+        // denominator at Stats + 256 and a separate probability tile.
+        publish_panel<true>((__ubuf__ float *)Score, (__ubuf__ int32_t *)Ids, nullptr, nullptr, 0,
+                            (__ubuf__ uint16_t *)P, (__ubuf__ float *)Stats);
+        order<PIPE_V, PIPE_MTE3>();
+        copy_ubuf_to_cbuf((block)(uint64_t)(W + lane * 128), (row)P, 0, 8, 4, 1, 12);
+        set_intra_block(PIPE_MTE3, 6);
+        store_stat<0>(y, lane);
+    }
+    static_assert(Remote >= Out + 4096 && Remote + 768 <= 240 * 1024);
+    if constexpr (Window) {
+        // Panel one is independent of the peer reads up to its peak.
+        wait_intra_block(PIPE_V, 2);
+        tile_max((__ubuf__ float *)(Score + 2048), (__ubuf__ int32_t *)(Ids + 512),
+                 (__ubuf__ float *)(Remote + 512));
+    }
+    order<PIPE_MTE2, PIPE_V>();
+    publish_panel<false>((__ubuf__ float *)(Score + 2048), (__ubuf__ int32_t *)(Ids + 512),
+                         (__ubuf__ float *)(Remote + 512), (__ubuf__ float *)Remote + lane * 8, k,
+                         (__ubuf__ uint16_t *)(P + 1280), (__ubuf__ float *)(Stats + 1024));
+#else
         prepare<0>(lane);
         store_stat<0>(y, lane);
     } else {
@@ -1051,6 +1253,7 @@ __aicore__ inline void lane_job(args_t args, int token, int k, int lane) {
         wait_intra_block(PIPE_V, 2);
     recurrence<1>((__ubuf__ float *)(Score + 2048), (__ubuf__ int32_t *)(Ids + 512),
                   (__ubuf__ uint16_t *)(P + 1280), (__ubuf__ float *)(Stats + 1024));
+#endif
     order<PIPE_V, PIPE_MTE3>();
     copy_ubuf_to_cbuf((block)(uint64_t)(W + 4096 + lane * 128), (row)(P + 1280), 0, 8, 4, 1, 12);
     set_intra_block(PIPE_MTE3, 7);
@@ -1231,7 +1434,12 @@ __aicore__ inline void first(args_t args
         order<PIPE_M, PIPE_MTE1>(6);
         dense::preload_b();
     }
-    wait_intra_block(PIPE_S, 2);
+    // FFTS 12 is posted by FIX after the scale and data writer has
+    // acknowledged its stores. The draft retains the scalar handoff.
+    if constexpr (Stream)
+        wait_intra_block(PIPE_FIX, 2);
+    else
+        wait_intra_block(PIPE_S, 2);
 }
 #endif
 } // namespace fast::ao
@@ -1261,7 +1469,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     if (col >= 16)
         dense::preload_b();
 #endif
+#ifdef AO_STAGE_A
+    recv2<PIPE_MTE2>(4);
+#else
     recv2<PIPE_S>(4);
+#endif
 #ifdef STACK_DETAIL_CLOCKS
     inner_clock<5, 3>(args, tile);
 #endif
@@ -1276,7 +1488,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     inner_clock<5, 4>(args, tile);
 #endif
     ffts_cross_core_sync(PIPE_FIX, (12u << 8) | 1u);
+#ifdef AO_STAGE_A
+    // Both MTE2 reads in project_b consume the published panels.
+    wait_flag_dev(PIPE_MTE2, 12);
+#else
     wait_flag_dev(PIPE_S, 12);
+#endif
 #ifdef STACK_DETAIL_CLOCKS
     inner_clock<5, 8>(args, tile);
 #endif
@@ -1302,11 +1519,19 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         prefix::lane_job<false, 12>(args, token, k, lane);
 #ifdef AO_DENOM_AHEAD
     ffts_cross_core_sync(PIPE_MTE3, (10u << 8) | 1u);
+#ifdef STACK_INDEXED_ENTRY
+    wait_flag_dev(PIPE_MTE2, 8);
+#else
     wait_flag_dev(PIPE_S, 8);
     order<PIPE_S, PIPE_MTE2>(3);
+#endif
     fold::before_head(args, token, lane * 4 + tile % 4);
+#ifdef STACK_INDEXED_ENTRY
+    wait_flag_dev(PIPE_MTE2, 10);
+#else
     wait_flag_dev(PIPE_S, 10);
     order<PIPE_S, PIPE_MTE2>(3);
+#endif
 #else
     pipe_barrier(PIPE_ALL);
     ffts_cross_core_sync(PIPE_MTE3, (10u << 8) | 1u);
@@ -1321,8 +1546,13 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         fold::stripe<false, 13, 5, 14>(args, i);
 #endif
     ffts_cross_core_sync(PIPE_MTE3, (11u << 8) | 1u);
+#ifdef STACK_INDEXED_ENTRY
+    wait_flag_dev(PIPE_MTE3, 11);
+    set_intra_block(PIPE_MTE3, 4);
+#else
     wait_flag_dev(PIPE_S, 11);
     set_intra_block(PIPE_S, 4);
+#endif
     if (col < 16 && !lane)
         dense::publish_wo_a(arg(args, 16), arg(args, 17), col);
 #endif

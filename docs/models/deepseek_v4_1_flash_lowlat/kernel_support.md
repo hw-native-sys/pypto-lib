@@ -58,7 +58,11 @@ For C2A, the first lane reads the previous row from the ring before writing the 
 
 At all eight index refreshes, the following launch starts by gathering the selected keys while the Cubes project Q_B. Attention and both output projections run in that same launch.
 
-For a 64-key half of the sliding window, each Vector lane converts all 256 E4M3 codes through FP32 to BF16 once. Two registers hold the low and high bytes of those BF16 values. The lane looks up both bytes for each of the 32,768 entries and interleaves them before multiplying by the original per-group scales. The validity mask and order of the five online attention updates are unchanged.
+The indexed entry reserves L1 from 192 to 320 KiB on the sliding-window Cubes. Q_B can keep reading its weights below that range while its two Vector lanes stage the window. Each decode pass converts all 256 E4M3 codes through FP32 to BF16. Two registers hold their low and high bytes. Each lane looks up and interleaves the bytes before applying the per-group scales.
+
+On the 30 layers that reuse indices, lanes 32 through 37 take over the Q normalization and KV publication work of the first three window pairs. A full causal window has at most eight rows from the current step. Each window lane can stage the first 56 of its 64 keys while the KV writers finish. The final eight wait for publication. Partial windows and mappings outside the two-page fast path use the original read after publication. Both paths keep a 65-row pitch in UB and a 128-row pitch in L1.
+
+MTE1 fills the first two 32 KiB key panels in L0B while MTE2 reads Q. The Vector lanes retain scaled FP32 scores and publish the window peaks before forming the probabilities. The first panel has no predecessor and can run while MTE2 collects the other peaks. Subsequent panels take the maximum over their predecessors in order. The masks, BF16 probability rounding and five online updates are unchanged.
 
 Every WO_B and W2 reduction in the layer chains uses the same four-row, 160-column tiles. FIX sends the FP32 WO_B result straight to the two Vector lanes next to the Cube. The lanes round once to BF16. W2 uses the same rounding after the last expert addition.
 
@@ -83,6 +87,8 @@ For each target token on layers 2 through 39, two of the four Cube blocks load W
 All three attention paths use the same handoff between the output projections. Each of the 16 WO_A Cubes sends its eight rows of 64 FP32 values to its first Vector lane. That lane rounds to BF16, quantizes the two 32-column groups per row, and writes all 16 exponents in one transfer. It acknowledges both stores before the Cube joins the WO_B barrier. The draft still ignores the padded eighth row.
 
 On the indexed path, WO_A starts with the first 512 activation channels while MTE2 fetches the other 3,584. The first two weight panels already occupy L0B. When the last WO_A multiply releases those panels, MTE1 can stage three 128 × 160 panels for WO_B while Vector finishes the handoff. The three buffers use 60 KiB of L0B. The final panel uses MX bytes 2,560 through 3,199. A new load waits for the last multiply that read the same panel.
+
+WO_B reads all activation scales and the first 256 channels before starting its first two products. MTE2 fills the remaining 768 channels concurrently. The two L0A loads retain the scale gap between consecutive K128 products. All eight products accumulate in order.
 
 The target and draft read the input embedding locally. A single 16-lane lookup processes both Engram banks for the eight target positions. Each lane decodes its three 256-column shards, rounds to BF16, then computes the projection's MXFP8 values and 24 group scales. No scale group crosses a rank boundary. This removes the intermediate BF16 exchange and two quantization launches.
 
