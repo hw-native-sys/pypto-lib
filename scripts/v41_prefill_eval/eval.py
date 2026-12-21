@@ -21,6 +21,7 @@ import shutil
 import subprocess
 
 from board import capture, replay
+from common.prompt_bank import load_manifest
 from provision import DEEPINFER, HERE, ORDER, case_dir, deepinfer, git, natural_case, provision
 from publish import BEIJING, render, versions
 import sync
@@ -57,6 +58,7 @@ def activate(work):
 
 def check(work):
     pins = versions(work)
+    load_manifest(work / "real-di")
     if pins["driver"] != git(HERE, "rev-parse", "HEAD") or pins["deepinfer"] != DEEPINFER:
         raise ValueError("Driver or reference changed")
     if pins["date"] != today():
@@ -83,7 +85,7 @@ def check(work):
         raise RuntimeError("This deployment requires task-submit")
 
 
-def prepare(work, cache):
+def prepare(work, cache, dataset_dir=None):
     """Resolve all upstream heads once. Never reuse a prior run or a stale source selection."""
     work.mkdir(parents=True, exist_ok=True)
     if any(work.iterdir()):
@@ -103,7 +105,9 @@ def prepare(work, cache):
     )
     (work / "versions.json").write_text(json.dumps(pins, indent=2, sort_keys=True) + "\n")
     provision(work, lib, pins["pypto_lib"], path("PREFILL_CHECKPOINT"))
-    cpu(work, path("PREFILL_PTO_PYTHON"), HERE / "accuracy.py", "prepare")
+    options = ["--dataset-dir", dataset_dir] if dataset_dir is not None else []
+    cpu(work, path("PREFILL_PTO_PYTHON"), HERE / "accuracy.py", "prepare", *options)
+    pins = versions(work)
     check(work)
     print(json.dumps(pins, indent=2), flush=True)
 
@@ -153,7 +157,7 @@ def execute(args):
     work = args.workdir.resolve()
     action = args.action
     if action in ("run", "prepare"):
-        prepare(work, args.sources)
+        prepare(work, args.sources, args.dataset_dir)
     else:
         activate(work)
         check(work)
@@ -209,7 +213,16 @@ def main():
     parser.add_argument("--workdir", type=Path)
     parser.add_argument("--sources", type=Path, help="Private source/build cache for prepare and run")
     parser.add_argument("--tokens", type=int, nargs="+", choices=ORDER)
+    parser.add_argument(
+        "--dataset-dir", type=Path, help="Absolute path to the optional natural prompt dataset"
+    )
     args = parser.parse_args()
+    if args.dataset_dir is not None and (
+        args.action not in ("prepare", "run")
+        or not args.dataset_dir.is_absolute()
+        or not args.dataset_dir.is_dir()
+    ):
+        parser.error("--dataset-dir requires prepare or run and an absolute dataset directory")
     if args.action == "patch-deepinfer":
         deepinfer(path("PREFILL_DI_SOURCE"), patch=True)
         return

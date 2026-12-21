@@ -122,6 +122,7 @@ def provision(work, lib, revision, checkpoint):
     ignore = shutil.ignore_patterns("__pycache__", "*.pyc")
     shutil.copytree(HERE / "real-di", work / "real-di", ignore=ignore)
     shutil.copy2(HERE / "common/checkpoint_io.py", work / "real-di")
+    shutil.copy2(HERE / "common/prompt_bank.py", work / "real-di")
     metadata(checkpoint.resolve(strict=True), work / "real-di/checkpoint-engram-div4")
     for name in ("compare.py", "check_pairs.py", "summarize-deepinfer-megamoe.py"):
         shutil.copy2(HERE / name, work)
@@ -185,6 +186,10 @@ def natural_case(work):
     shutil.copy2(work / "resolved.sh", separate)
     dest = separate / "real-di"
     shutil.copytree(HERE / "real-di", dest, ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copy2(HERE / "common/prompt_bank.py", dest)
+    if (work / "real-di/dataset.json").is_file():
+        (dest / "dataset.json").symlink_to("../../real-di/dataset.json")
+        (separate / "versions.json").symlink_to("../versions.json")
     for name in (
         "fixed-input.json",
         "checkpoint-engram-div4",
@@ -194,5 +199,5 @@ def natural_case(work):
         "real-moe-sizes.json",
         "real-shared.json",
     ):
-        (dest / name).symlink_to(work / "real-di" / name)
+        (dest / name).symlink_to(Path("../../real-di") / name)
     return separate

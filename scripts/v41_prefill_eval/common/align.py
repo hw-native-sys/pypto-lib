@@ -27,7 +27,7 @@ def read(k):
     )
 
 
-def prefix_keys(embedding):
+def prefix_keys(embedding, prompt):
     """Independently project the last 127 prefix keys for the fixed 4K pair."""
     from checkpoint_io import read_checkpoint, root as checkpoint
 
@@ -40,7 +40,7 @@ def prefix_keys(embedding):
         inv = torch.rsqrt(x.square().mean(-1, keepdim=True) + config["rms_norm_eps"])
         return (x * inv * gamma).bfloat16().float()
 
-    ids = json.loads((root / "fixed-input.json").read_text())[-4096 - 127 : -4096]
+    ids = prompt[-4096 - 127 : -4096]
     x = normalize(embedding[ids].float(), "layers.0.attn_norm.weight").view(127, -1, 32)
     # Group-32 FP8 activations and block-32 checkpoint weights.
     step = torch.exp2(torch.ceil(torch.log2(x.abs().amax(-1, keepdim=True).clamp_min(1e-4) / 448)))
@@ -116,10 +116,21 @@ def align(tensors, expected_weights):
 
     embedding = read_checkpoint("embed.weight", torch.bfloat16)
     lm_head = read_checkpoint("head.weight", torch.bfloat16)
-    prefix = prefix_keys(embedding) if tokens == 4096 else None
+    from prompt_bank import check_suffix, identity, load_manifest, read_prompt
+
+    manifest = load_manifest(root)
+    natural = Path("accuracy-only").is_file()
+    prefix = None
     for r in range(8):
         v = {k: t[r] for k, t in tensors.items()}
         src = read(f"input-{r}")
+        index = r if manifest and not natural else 0
+        if manifest or (tokens == 4096 and prefix is None):
+            prompt = read_prompt(root, manifest, index)
+            if manifest:
+                check_suffix(src, prompt, tokens, identity(manifest, index))
+            if tokens == 4096 and (prefix is None or index):
+                prefix = prefix_keys(embedding, prompt)
         ids = src["input_ids"].reshape(-1).long()
         v["embedding_ids"].copy_(ids)
         v["embedding_weight"].copy_(embedding)
@@ -176,6 +187,7 @@ def align(tensors, expected_weights):
             dict(
                 rank=r,
                 history=h,
+                **({"prompt": src["prompt"]} if manifest else {}),
                 embedding_match=True,
                 per_layer=sorted(keys),
                 other=sorted(base.keys() - keys),

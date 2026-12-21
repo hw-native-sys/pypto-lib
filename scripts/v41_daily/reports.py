@@ -91,6 +91,8 @@ def _throughput(folder, versions):
     logs, rows, identities, hosts = {}, [], set(), {raw["environment"]["hostname"]}
     for batch, entry, exported in zip(BATCHES, entries, csv_rows, strict=True):
         row = json.loads(read(folder / "ep64" / f"gb{8 * batch}.json"))
+        require("dataset_id" not in row and "dataset_id" not in entry,
+                "Dataset trials cannot replace daily throughput results")
         require(row["run_identity"] == entry["run_identity"] and row["strace"] == entry["strace"]
                 and row.get("trace_sha256") == entry.get("trace_sha256") and row["devices"] == entry["devices"],
                 "Measured case and report differ")
@@ -148,6 +150,7 @@ def _lowlat(folder, versions):
     require(versions.get("routed_layout", layout) == layout, "Incorrect lowlat deployment layout")
     for row in records:
         require(row.get("routed_layout", "native") == layout, "Wrong lowlat routed layout")
+        require("dataset_id" not in row, "Dataset trials cannot replace daily lowlat results")
         expected = dict(tp=8, batch=1, mode="real", draft_tokens=7, verify_width=8, fixed_accept=5,
                         stage="perf", runtime="host_build_graph", engram_storage="device", warmup=10,
                         rounds=100, rank=0, request=0, temperature=0, top_p=1, seed=0,

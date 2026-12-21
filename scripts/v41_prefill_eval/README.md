@@ -89,6 +89,36 @@ the [InitMemRef patch](patches/init_memref.patch) remaps dynamic return
 dimensions to the rebuilt parameters. The signature verifier stays active.
 The report identifies patched builds. No PR push changes the deployed driver.
 
+## Optional dataset comparison
+
+The default input and the daily publication contract remain unchanged. To
+compare a natural text dataset, prepare a fresh run with an absolute dataset
+directory. The same option is available on the one-command `run` action.
+
+```bash
+python3 eval.py prepare --workdir "$WORK" --sources "$CACHE" --dataset-dir "$DATASET_DIR"
+```
+
+Preparation calls `scripts.v41_dataset.dataset.load` for 131072 tokens.
+It freezes the first eight prompts, question texts, answers and token
+hashes under `real-di/`. The run pins the dataset ID and manifest SHA-256 in
+`versions.json`. Later stages take only the work directory and can proceed
+without the source dataset or either decode job.
+
+Each timed DP rank uses the question with its own zero-based rank number,
+in all five cases. Every request on that rank forks its own rank's prefix
+and repeats the final 2048 or 4096 tokens from that same prompt. The
+capture and replay check every replica's token IDs and positions. The
+standalone accuracy pair uses question 0 on all ranks, with the first
+character of its recorded answer as the expected result. Its Engram plan
+and SWA checks use the frozen question 0 sequence. The separate balanced
+4K diagnostic compares each rank against its own answer.
+
+`alignment-summary.json` and `accuracy.json` record the dataset ID, question
+indices, expected first characters and full input hashes. The resulting
+report is local. Both `--create` and `--refresh` refuse dataset reports to
+protect the fixed-input daily series.
+
 ## Fixed-input accuracy
 
 Accuracy runs a separate 4K graph with natural expert selection on the same
@@ -98,7 +128,7 @@ fresh input snapshot with the balanced ID override disabled. PyPTO uses the
 gate-selected logical IDs directly. History, overwritten rows and binaries
 are private to that pair. The five timed cases retain forced physical routing.
 
-Both 4K runs supply the same fixed 131072-token input to all eight ranks.
+By default, both 4K runs supply the same fixed 131072-token input to all eight ranks.
 [accuracy.py](accuracy.py) generates the background from ordinary checkpoint
 token IDs with seed 2198 and appends a short instruction ending in `2+2=`.
 The token sequence is pinned by SHA-256. Each capture checks the terminal

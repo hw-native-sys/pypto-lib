@@ -202,7 +202,8 @@ class DailyTests(unittest.TestCase):
             edges = [e["id"] for e in trace["traceEvents"] if e["ph"] == phase]
             self.assertEqual(edges, list(range(1, 801)))
         self.assertEqual(json.loads(files["raw.json"])[1]["step_boundaries"], 99)
-        for invalid in (data[:1], [data[0], dict(data[1], accepted_counts=[1]+[5]*107+[4, 6])]):
+        for invalid in (data[:1], [data[0], dict(data[1], accepted_counts=[1]+[5]*107+[4, 6])],
+                        [dict(data[0], dataset_id="a"*64), data[1]]):
             path.write_text(json.dumps(invalid))
             with self.assertRaises(ValueError):
                 reports.bundle("lowlat", raw, versions, env=env)

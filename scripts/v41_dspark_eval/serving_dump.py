@@ -1136,6 +1136,7 @@ def run_serving_dump(
     max_wall_sec: float = 0.0,
     sample_question: str | None = None,
     question_only: bool = False,
+    dataset_dir: Path | None = None,
 ) -> dict[str, Any]:
     """Run pypto-serving prefill + warmup, dump real 6-pool KV cache, and record reference decode steps."""
     engram_layout(engram_mode)
@@ -1145,6 +1146,13 @@ def run_serving_dump(
     if prompts_file is not None and sample_question is not None:
         raise ValueError("--prompts-file and --sample-question cannot be combined")
     total_reqs = WORLD_SIZE * requests_per_rank
+    dataset = None
+    if dataset_dir is not None:
+        from scripts.v41_dspark_eval.dataset_kv import capture_inputs
+
+        if prompts_file is not None or sample_question is not None or question_only or requests_per_rank != 1:
+            raise ValueError("Dataset capture needs exactly one dataset prompt per rank")
+        dataset = capture_inputs(dataset_dir, prompt_tokens, output_dir, resumable=resumable)
     request_lines, file_digest = _read_prompts_file(prompts_file, total_reqs)
     if warmup_steps < 0 or not math.isfinite(max_wall_sec) or max_wall_sec < 0:
         raise ValueError("Warmup steps and wall time must be nonnegative")
@@ -1272,13 +1280,15 @@ def run_serving_dump(
             f"正在生成 {total_reqs} 条输入，每条 {prompt_tokens:,} 个 token。",
             f"Tokenizing {total_reqs} prompts of {prompt_tokens:,} tokens each.",
         ))
-        if chat_ids is None:
+        if dataset is not None:
+            prompts = dataset["prompts"]
+        elif chat_ids is None:
             prompts = _make_custom_prompts(
                 loaded.tokenizer, num_requests=total_reqs, prompt_tokens=prompt_tokens, request_lines=request_lines,
             )
         else:
             prompts = [chat_ids.copy() for _ in range(total_reqs)]
-        sample_context = _sample_prompt(
+        sample_context = None if dataset is not None else _sample_prompt(
             loaded.tokenizer, prompts[0], request_lines[0] if request_lines else sample_question,
             custom_context=bool(request_lines) or question_only,
         )
@@ -1364,6 +1374,10 @@ def run_serving_dump(
                 "warmup_steps": warmup_steps, "verify_steps": verify_steps,
                 "temperature": temperature, "top_p": top_p, "seed": seed,
             }
+            if dataset is not None:
+                from scripts.v41_dspark_eval.dataset_kv import capture_metadata
+
+                dump_config.update(capture_metadata(dataset, dump_config))
             resume_start = 0
             pool_generation = 0
             if resumable and ckpt_meta_path.is_file():

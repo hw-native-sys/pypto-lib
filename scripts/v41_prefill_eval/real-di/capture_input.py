@@ -17,7 +17,7 @@ from deepinfer.utils import allow_cuda_sync
 from dump_kv import dump_kv
 
 
-def install(model, directory, rank):
+def install(model, directory, rank, prompt=None, fixed_ids=None):
     directory = Path(directory)
     from dump_engram import dump_engram
 
@@ -54,9 +54,13 @@ def install(model, directory, rank):
         positions = metadata.positions.detach().contiguous().cpu()
         weight = model.model.embed_tokens.weight
         embedded = weight[metadata.input_ids.reshape(-1).long()].detach().contiguous().cpu()
-        torch.save(
-            {"input_ids": tokens, "positions": positions, "x": embedded}, directory / f"input-{rank}.pt"
-        )
+        inputs = {"input_ids": tokens, "positions": positions, "x": embedded}
+        if prompt:
+            from prompt_bank import check_suffix
+
+            inputs["prompt"] = prompt
+            check_suffix(inputs, fixed_ids, tokens_per_rank, prompt)
+        torch.save(inputs, directory / f"input-{rank}.pt")
         if tokens_per_rank == 4096:
             dump_kv(cache, metadata, directory, rank)
         else:
@@ -106,12 +110,10 @@ def install(model, directory, rank):
         (row,) = saved
         if tuple(row.shape) != (1, 129280) or not bool(torch.isfinite(row).all()):
             raise ValueError("Invalid DeepInfer terminal logits")
-        fixed = (directory.parent / "fixed-input.json").read_bytes()
-        record = {
-            "rank": rank,
-            "greedy": int(row[0].argmax()),
-            "input_sha256": hashlib.sha256(fixed).hexdigest(),
+        identity = prompt or {
+            "input_sha256": hashlib.sha256((directory.parent / "fixed-input.json").read_bytes()).hexdigest()
         }
+        record = {"rank": rank, "greedy": int(row[0].argmax()), **identity}
         (directory / f"greedy-{rank}.json").write_text(json.dumps(record))
         return result
 

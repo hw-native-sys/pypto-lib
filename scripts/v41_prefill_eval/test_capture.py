@@ -11,6 +11,7 @@
 from contextlib import contextmanager
 import hashlib
 import importlib.util
+import json
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -112,6 +113,51 @@ class LookupTests(unittest.TestCase):
                 t.save({**fields, field: fields[field] + 1}, path)
                 with self.assertRaises(ValueError):
                     accuracy.verify_banks(Path(tmp), plan)
+
+    def test_verify_dataset_engram_for_all_ranks(self):
+        import accuracy
+
+        t = self.torch
+        with TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            lookup = work / "real-di/lookup"
+            ref = work / "real-di/real-4096"
+            case = work / "pypto-real-4k"
+            for folder in (lookup, ref, case):
+                folder.mkdir(parents=True)
+            (ref / "command").write_text("DI_SHARED_ENGRAM_FIXTURE=0 ")
+            fields = {"weight": t.ones((1, 256), dtype=t.uint8), "scale": t.full((1, 8), 120, dtype=t.uint8)}
+            digests = {k: hashlib.sha256(v.numpy()).hexdigest() for k, v in fields.items()}
+            sha = "d" * 64
+            hashes = t.tensor([123], dtype=t.int32).expand(2, 4096, 24)
+            ids = t.tensor([12], dtype=t.int32).expand(4096, 4)
+            for layer in (1, 14):
+                t.save(fields, lookup / f"layer-{layer}.pt")
+            t.save(
+                dict(
+                    layer_ids=[1, 14],
+                    keys=[[1], [2]],
+                    hashes=hashes,
+                    ngram_token_ids=ids,
+                    input_sha256=sha,
+                    bank_sha256={1: digests, 14: digests},
+                ),
+                lookup / "map.pt",
+            )
+            audit = [
+                dict(name=f"engram_{key}", ranks=list(range(8)), checkpoint_bytes=width * 4)
+                for key, width in (("payload", 256), ("scales", 8))
+            ]
+            (case / "sanity.json").write_text(json.dumps(dict(audit=audit)))
+            blob = dict(real_table=True, hashes=hashes, ngram_token_ids=ids)
+            for rank in range(8):
+                t.save(blob, ref / f"engram-rank{rank}.pt")
+            self.assertEqual(accuracy.validate_lookup(work, sha), 2)
+            with self.assertRaises(ValueError):
+                accuracy.validate_lookup(work)
+            t.save(dict(blob, hashes=hashes + 1), ref / "engram-rank7.pt")
+            with self.assertRaises(ValueError):
+                accuracy.validate_lookup(work, sha)
 
     def test_preserve_original_owners_and_repeated_rows(self):
         t = self.torch

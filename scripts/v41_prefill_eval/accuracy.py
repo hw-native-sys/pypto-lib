@@ -14,11 +14,22 @@ import json
 import os
 from pathlib import Path
 import random
+import sys
 
-CONTEXT = 131072
+from common.prompt_bank import (
+    CONTEXT,
+    INPUT_SHA,
+    VOCAB,
+    check_tokenizer,
+    digest,
+    encode,
+    freeze,
+    identity,
+    load_manifest,
+    read_prompt,
+)
+
 TAIL = "\n\nComplete the final equation with a single digit.\n1+1=2\n3+3=6\n2+2="
-VOCAB = 129280
-INPUT_SHA = "bb8cc310922faea502f4a3bb6cb42140285079a90016e863a8266d4b01309f79"
 
 
 def fixed_input(tokenizer):
@@ -28,10 +39,6 @@ def fixed_input(tokenizer):
     suffix = tokenizer.encode(TAIL, add_special_tokens=False).ids
     rng = random.Random(2198)
     return [rng.choice(valid) for _ in range(CONTEXT - len(suffix))] + suffix
-
-
-def digest(ids):
-    return hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
 
 
 def first(tokenizer, token):
@@ -45,7 +52,7 @@ def first(tokenizer, token):
     return {"id": token, "char": char}
 
 
-def compare(work, tokenizer, ids):
+def compare(work, tokenizer, ids, *, manifest=None, balanced=False):
     import torch
 
     capture = work / "real-di/real-4096"
@@ -55,24 +62,30 @@ def compare(work, tokenizer, ids):
         raise ValueError("Need all PyPTO ranks")
     rows = []
     for rank, check in enumerate(checks):
+        index = rank if balanced else 0
+        expected = identity(manifest, index) if manifest else {}
+        request = read_prompt(work / "real-di", manifest, index) if manifest and balanced else ids
         inputs = torch.load(capture / f"input-{rank}.pt", map_location="cpu", weights_only=True)
         ref = json.loads((capture / f"greedy-{rank}.json").read_text())
         if (
             check["rank"] != rank
             or ref["rank"] != rank
-            or ref["input_sha256"] != digest(ids)
-            or inputs["input_ids"].flatten().tolist() != ids[-4096:]
+            or ref["input_sha256"] != digest(request)
+            or inputs.get("prompt", {}) != expected
+            or any(ref.get(k) != v for k, v in expected.items())
+            or inputs["input_ids"].flatten().tolist() != request[-4096:]
             or inputs["positions"].flatten().tolist() != list(range(CONTEXT - 4096, CONTEXT))
         ):
             raise ValueError(f"Unaligned 4K accuracy input on rank {rank}")
         rows.append(
             {
                 "rank": rank,
+                **expected,
                 "pypto": first(tokenizer, check["greedy"]),
                 "deepinfer": first(tokenizer, ref["greedy"]),
             }
         )
-    return {"input_sha256": digest(ids), "ranks": rows}
+    return {"input_sha256": digest(ids), "ranks": rows, **(identity(manifest, 0) if manifest else {})}
 
 
 def verify_banks(lookup, plan):
@@ -85,7 +98,7 @@ def verify_banks(lookup, plan):
             raise ValueError(f"Changed checkpoint Engram data in layer {layer}")
 
 
-def validate_lookup(work):
+def validate_lookup(work, expected_sha=INPUT_SHA):
     """Refuse to promote synthetic or stale output as a checkpoint accuracy result."""
     import torch
 
@@ -94,12 +107,16 @@ def validate_lookup(work):
     if "DI_SHARED_ENGRAM_FIXTURE=0 " not in (ref / "command").read_text():
         raise ValueError("Accuracy requires real Engram on DeepInfer")
     plan = torch.load(work / "real-di/lookup/map.pt", map_location="cpu", mmap=True, weights_only=True)
-    if plan["input_sha256"] != INPUT_SHA or plan["layer_ids"] != [1, 14]:
+    if plan["input_sha256"] != expected_sha or plan["layer_ids"] != [1, 14]:
         raise ValueError("Unexpected Engram lookup input")
     verify_banks(work / "real-di/lookup", plan)
     for rank in range(8):
         blob = torch.load(ref / f"engram-rank{rank}.pt", map_location="cpu", weights_only=True)
-        if not blob.get("real_table") or not torch.equal(blob["hashes"], plan["hashes"][:, -4096:]):
+        if (
+            not blob.get("real_table")
+            or not torch.equal(blob["hashes"], plan["hashes"][:, -4096:])
+            or not torch.equal(blob["ngram_token_ids"], plan["ngram_token_ids"][-4096:])
+        ):
             raise ValueError(f"Unverified Engram hashes for rank {rank}")
     rows = sum(len(keys) for keys in plan["keys"])
     # Each four-way table is replicated once across the eight ranks.
@@ -110,26 +127,56 @@ def validate_lookup(work):
     return rows
 
 
+def prepare_dataset(work, directory):
+    """Use the dataset loader only at preparation time, in the selected CPU environment."""
+    if not directory.is_absolute():
+        raise ValueError("Expected an absolute dataset directory")
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+    from scripts.v41_dataset.dataset import load
+
+    pins = work / "versions.json"
+    versions = json.loads(pins.read_bytes())
+    data = load(directory, length=CONTEXT)
+    if "tokenizer_sha256" in data:
+        check_tokenizer(data, Path(os.environ["PREFILL_CHECKPOINT"]) / "tokenizer.json")
+    versions.update(freeze(work / "real-di", data))
+    pins.write_text(json.dumps(versions, indent=2, sort_keys=True) + "\n")
+
+
 def main():
     from tokenizers import Tokenizer
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("prepare", "check"))
+    parser.add_argument("--dataset-dir", type=Path)
     args = parser.parse_args()
     work = Path.cwd()
     tokenizer = Tokenizer.from_file(str(Path(os.environ["PREFILL_CHECKPOINT"]) / "tokenizer.json"))
     if tokenizer.get_vocab_size() != VOCAB:
         raise ValueError("Expected the Flash-1017 tokenizer")
-    ids = fixed_input(tokenizer)
-    if digest(ids) != INPUT_SHA:
-        raise ValueError("The fixed 128K prompt or tokenizer changed")
-    source = work / "real-di/fixed-input.json"
-    if args.action == "prepare":
-        source.write_text(json.dumps(ids, separators=(",", ":")))
+    if args.dataset_dir is not None:
+        if args.action != "prepare":
+            parser.error("Only prepare can select a dataset")
+        prepare_dataset(work, args.dataset_dir)
+        return
+    root = work / "real-di"
+    manifest = load_manifest(root)
+    if not manifest:
+        ids = fixed_input(tokenizer)
+        if digest(ids) != INPUT_SHA:
+            raise ValueError("The fixed 128K prompt or tokenizer changed")
+        if args.action == "prepare":
+            (root / "fixed-input.json").write_bytes(encode(ids))
+            return
+    elif args.action == "prepare":
+        raise ValueError("Refusing to overwrite a dataset with the default input")
     else:
-        if json.loads(source.read_text()) != ids:
-            raise ValueError("The fixed input changed")
+        check_tokenizer(manifest, Path(os.environ["PREFILL_CHECKPOINT"]) / "tokenizer.json")
+    ids = read_prompt(root, manifest, 0)
+    if args.action == "check":
         separate = work / "natural"
+        if load_manifest(separate / "real-di") != manifest:
+            raise ValueError("Different prefill datasets for timing and accuracy")
         ref = separate / "real-di/real-4096"
         case = separate / "pypto-real-4k"
         for directory in (ref, case):
@@ -147,7 +194,8 @@ def main():
                 {
                     row["rank"]
                     for row in json.loads((case / "aligned.json").read_text())
-                    if row["embedding_match"]
+                    if row.get("prompt") == (identity(manifest, 0) if manifest else None)
+                    and row["embedding_match"]
                     and row["layers"] == 40
                     and not row["history"]["capture_errors"]
                     and row["history"]["prefix_min_cosine"] > 0.98
@@ -156,13 +204,13 @@ def main():
             != 8
         ):
             raise ValueError("Incomplete natural-routing alignment")
-        result = compare(separate, tokenizer, ids)
+        result = compare(separate, tokenizer, ids, manifest=manifest)
         result["routing"] = "natural"
-        result["engram_checkpoint_rows"] = validate_lookup(separate)
+        result["engram_checkpoint_rows"] = validate_lookup(separate, digest(ids))
         # Report the forced-route observation separately. Its expert choices
         # are intentionally unrelated to the model's logical gate decisions.
         if (work / "pypto-real-4k/sanity.json").exists():
-            result["balanced"] = compare(work, tokenizer, ids)["ranks"]
+            result["balanced"] = compare(work, tokenizer, ids, manifest=manifest, balanced=True)["ranks"]
         (work / "accuracy.json").write_text(json.dumps(result, indent=2) + "\n")
         print(json.dumps(result, ensure_ascii=False))
 

@@ -47,6 +47,7 @@ def parser():
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--workdir", type=Path, default=Path("build_output/v41_lowlat_eval"))
     common.set_defaults(lowlat=True)
+    common.add_argument("--dataset-dir", type=Path, help="Use approved real KV from a fixed token dataset")
     versions.add_mode_arg(common)
     commands.add_parser("sync", parents=[common], help="Resolve the source lock and prepare checkouts")
 
@@ -127,6 +128,13 @@ def _snapshots(args, work, identity):
     if not set(contexts) <= set(CONTEXTS):
         raise ValueError("Use 16384 and/or 131072 for --contexts")
     paths = {}
+    if dataset_dir := getattr(args, "dataset_dir", None):
+        from scripts.v41_dspark_eval.dataset_kv import verified_snapshot
+
+        selected = [verified_snapshot(dataset_dir, identity, length)[0] for length in contexts]
+        if args.snapshot_dir and set(selected) != {p.resolve() for p in args.snapshot_dir}:
+            raise ValueError("Dataset and explicit TP8 snapshot paths disagree")
+        return selected
     if args.snapshot_dir:
         for path in args.snapshot_dir:
             length = json.loads((path / "manifest.json").read_text())["pool_geometry"]["prompt_tokens"]
@@ -187,8 +195,16 @@ def _prepare(args):
     if not pack.checkpoint_bound:
         print("Legacy v1 pack records a checkpoint path only. Use pack --verify-only to check source samples.")
     for directory, rank in product(_snapshots(args, work, identity), args.rank or (0,)):
+        config = json.loads((directory / "manifest.json").read_bytes())["dump_config"]
+        if bool(config.get("dataset_id")) != bool(getattr(args, "dataset_dir", None)):
+            raise ValueError("Dataset snapshots require --dataset-dir")
         case = prepare_snapshot(directory, rank=rank, request=args.request, steps=steps)
         metadata = case["metadata"]
+        if config.get("dataset_id"):
+            if plan.setdefault("dataset_id", config["dataset_id"]) != config["dataset_id"]:
+                raise ValueError("Mixed TP8 prompt datasets")
+            metadata.update(dataset_id=config["dataset_id"], prompt_sha256=config["prompt_sha256"],
+                            capture_pins=config["capture_pins"], serving_build=config["serving_build"])
         if metadata["checkpoint_identity"] != identity:
             raise ValueError("Snapshot and lowlat weights refer to different checkpoints")
         if any((metadata["snapshot_id"], rank) == (saved["snapshot_id"], saved["rank"]) for saved in plan["cases"]):
@@ -255,12 +271,30 @@ def _load_cases(args, work, plan, model):
     return cases
 
 
+def _check_dataset_plan(plan, directory):
+    if not directory:
+        if plan.get("dataset_id") or any(case.get("dataset_id") for case in plan["cases"]):
+            raise ValueError("Prepared TP8 dataset requires --dataset-dir")
+        return
+    from scripts.v41_dspark_eval.dataset_kv import verified_snapshot
+
+    for case in plan["cases"]:
+        _, checked = verified_snapshot(directory, plan["checkpoint_identity"], case["prompt_tokens"])
+        if plan.get("dataset_id") != checked["dataset_id"] or any(
+            case.get(key) != checked[key]
+            for key in ("dataset_id", "prompt_sha256", "snapshot_id", "checkpoint_identity",
+                        "capture_pins", "serving_build", "model_source_identity")
+        ):
+            raise ValueError("TP8 plan differs from the locked dataset capture")
+
+
 def _run(args):
     work = args.workdir.resolve()
     plan = json.loads((work / "plan.json").read_text())
     if plan["format"] != PLAN or not plan["cases"] or plan.get("routed_layout") not in ("native", "nz"):
         raise ValueError("Expected a prepared lowlat evaluation")
     check_scenario(plan)
+    _check_dataset_plan(plan, getattr(args, "dataset_dir", None))
     selected = _configure(args)
     if any(plan.get(k) != v for k, v in selected.items()):
         raise ValueError("The selected component versions or mode changed. Rerun prepare.")

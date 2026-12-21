@@ -23,17 +23,6 @@ LAYERS = [1, 14]
 ROWS = [384006168, 384016682]
 PARTS = 4
 CONTEXT = 131072
-INPUT_SHA = "bb8cc310922faea502f4a3bb6cb42140285079a90016e863a8266d4b01309f79"
-
-
-def fixed_tokens(path):
-    ids = json.loads(path.read_text())
-    if len(ids) != CONTEXT or any(type(token) is not int or not 0 <= token < 129280 for token in ids):
-        raise ValueError("Expected 131072 checkpoint token IDs")
-    digest = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
-    if digest != INPUT_SHA:
-        raise ValueError("Unexpected fixed prompt")
-    return ids
 
 
 def shard_sizes(rows):
@@ -113,7 +102,6 @@ def compact_map(windows, hashes, mapping, capacities):
         keys.append(unique)
         starts.append(boundaries.tolist())
     return dict(
-        input_sha256=INPUT_SHA,
         ngram_token_ids=windows,
         hashes=hashes,
         multipliers=mapping.ngram_multipliers,
@@ -209,7 +197,11 @@ def prepare(directory):
     destination = directory / "lookup"
     if destination.exists():
         raise FileExistsError(destination)
-    info = build_map(checkpoint, fixed_tokens(directory / "fixed-input.json"))
+    from prompt_bank import digest, load_manifest, read_prompt
+
+    ids = read_prompt(directory, load_manifest(directory), 0)
+    info = build_map(checkpoint, ids)
+    info["input_sha256"] = digest(ids)
     info["bank_sha256"] = {}
     with tempfile.TemporaryDirectory(prefix=".lookup-", dir=directory) as staging:
         for i, layer in enumerate(LAYERS):

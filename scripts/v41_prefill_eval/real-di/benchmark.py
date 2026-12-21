@@ -138,6 +138,17 @@ def setup_llm(dp_rank: int) -> LLM:
 
 
 def main(dp_size: int, dp_rank: int) -> None:
+    from prompt_bank import identity, load_manifest, read_prompt
+
+    root = args.tracing_path.parent
+    manifest = load_manifest(root)
+    index = 0 if os.environ.get("DI_ACCURACY_ONLY") == "1" else dp_rank
+    prompt = identity(manifest, index) if manifest else None
+    fixed = (
+        read_prompt(root, manifest, index if manifest else 0)
+        if manifest or full_prefill_tokens == 4096
+        else None
+    )
     llm = setup_llm(dp_rank)
 
     import torch
@@ -174,10 +185,9 @@ def main(dp_size: int, dp_rank: int) -> None:
         """Add request_count requests, allocate them, and return their sequences."""
         seqs: list[Sequence] = []
         for i in range(request_count):
-            if full_prefill_tokens == 4096:
-                fixed = args.tracing_path.parent / "fixed-input.json"
-                prompt_token_ids = json.loads(fixed.read_text())
-                assert len(prompt_token_ids) == args.context_length
+            if fixed is not None:
+                # A DP group forks requests only from its own complete token sequence.
+                prompt_token_ids = fixed.copy()
             else:
                 prompt_token_ids = non_special_tokens[
                     torch.randint(0, len(non_special_tokens), (args.context_length,))
@@ -189,6 +199,8 @@ def main(dp_size: int, dp_rank: int) -> None:
                 sampling_params=params_for_request(i),
                 multi_modal_data=multi_modal_data,
             )
+            if prompt and seq.data.get_token_ids() != fixed:
+                raise ValueError("DeepInfer did not retain the complete frozen rank prompt")
             seqs.append(seq)
         while llm.llm_engine.so_builder_has_pending():
             llm.llm_engine.so_matcher_builder.pump()
@@ -300,7 +312,7 @@ def main(dp_size: int, dp_rank: int) -> None:
             audit_balanced_prefill(model, full_step, args, dp_rank)
         from capture_input import install
 
-        install(llm.llm_engine.driver_worker.model_runner.model, args.tracing_path, dp_rank)
+        install(llm.llm_engine.driver_worker.model_runner.model, args.tracing_path, dp_rank, prompt, fixed)
         if ep_size > 1:
             torch.distributed.barrier(PG.cpu_data_parallel_group())
         if natural:
@@ -359,6 +371,7 @@ def main(dp_size: int, dp_rank: int) -> None:
                     "device": os.environ["ASCEND_RT_VISIBLE_DEVICES"],
                     "kernels": kernels,
                     "steady_step_ms": samples_ms,
+                    **({"prompt": prompt} if prompt else {}),
                 },
                 indent=2,
             )

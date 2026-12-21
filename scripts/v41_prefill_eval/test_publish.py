@@ -143,6 +143,41 @@ class PrefillPublication(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             publish.render(self.work)
 
+    def test_dataset_report_is_isolated_from_daily_publication(self):
+        from common import prompt_bank as bank
+
+        root = self.work / "real-di"
+        root.mkdir()
+        manifest = dict(
+            dataset_id="a" * 64,
+            records=[
+                dict(question=f"private question {r}", answer="3 or more", input_sha256=str(r) * 64)
+                for r in range(8)
+            ],
+        )
+        (root / "dataset.json").write_bytes(bank.encode(manifest))
+        self.pins.update(dataset_id=manifest["dataset_id"], dataset_sha256=bank.digest(manifest))
+        (self.work / "versions.json").write_text(json.dumps(self.pins))
+        natural = bank.identity(manifest, 0)
+        self.accuracy.update(natural)
+        for row in self.accuracy["ranks"]:
+            row.update(natural, pypto=dict(id=21, char="3"), deepinfer=dict(id=21, char="3"))
+        (self.work / "accuracy.json").write_text(json.dumps(self.accuracy))
+        with self.assertRaises(ValueError):
+            publish.render(self.work)
+        for row in self.audit:
+            row["prompts"] = [bank.identity(manifest, i) for i in range(8)]
+        (self.work / "alignment-summary.json").write_text(json.dumps(self.audit))
+        body = publish.render(self.work)
+        self.assertIn("首字符精度 · 通过", body)
+        self.assertIn("期望 `3`", body)
+        self.assertIn(manifest["dataset_id"], body)
+        self.assertNotIn("private question", body)
+        self.assertNotIn(publish.MARKER, body)
+        with patch.object(publish, "api") as api, self.assertRaises(ValueError):
+            publish.publish(self.work, self.work)
+        api.assert_not_called()
+
     def test_incomplete_or_corrupt_samples(self):
         first = self.samples[0]
         for changed in (

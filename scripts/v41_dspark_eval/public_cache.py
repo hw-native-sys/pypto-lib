@@ -39,7 +39,7 @@ def model_revision() -> str | None:
     return model.get("requested") if model.get("status") == "ok" else None
 
 
-def verified_replay(directory: Path, manifest: dict, consumer: str) -> bool:
+def verified_consumer(consumer: str) -> bool:
     """Allow performance replay only on verified revisions with audited model sources."""
     release = catalog()["replay"]
     revision = model_revision()
@@ -53,6 +53,13 @@ def verified_replay(directory: Path, manifest: dict, consumer: str) -> bool:
             return False
     elif os.environ.get("V41_EVAL_VERSION_MODE") != "latest" or consumer not in consumers.values():
         return False
+    return True
+
+
+def verified_replay(directory: Path, manifest: dict, consumer: str) -> bool:
+    if not verified_consumer(consumer):
+        return False
+    release = catalog()["replay"]
     capture = (directory / "manifest.json").read_bytes()
     return (hashlib.sha256(capture).hexdigest() == release["manifest_sha256"]
             and manifest == json.loads(capture))
