@@ -417,15 +417,24 @@ def _hc_collapse_rows(
     work_rows = tokens
     if active_only:
         work_rows = active_rows
+    collapse_rows = work_rows
+    if outputs != _NORM_AND_INV_RMS and not active_only:
+        collapse_rows = active_rows
     with pl.spmd(
         pl.max(pl.min((work_rows + row_tile - 1) // row_tile, worker_limit), 1),
         name_hint="hc_collapse_norm",
         allow_early_resolve=True,
     ):
         block = pl.tile.get_block_idx()
-        gamma = pl.load(norm_weight, [0], [D], target_memory=pl.Mem.Vec)
-        for start in pl.range(block * row_tile, work_rows, pl.tile.get_block_num() * row_tile):
-            rows = pl.min(row_tile, work_rows - start)
+        if outputs != _NORM_AND_INV_RMS and not active_only:
+            # Only the normalized output has padding. The raw head buffer ends at active_rows.
+            for pad_row in pl.range(block, tokens, pl.tile.get_block_num()):
+                if pad_row >= active_rows:
+                    zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
+                    pl.store(zero, [pad_row, 0], output)
+        for start in pl.range(block * row_tile, collapse_rows, pl.tile.get_block_num() * row_tile):
+            rows = pl.min(row_tile, collapse_rows - start)
+            gamma = pl.load(norm_weight, [0], [D], target_memory=pl.Mem.Vec)
             mix = pl.load(
                 mix_flat, [0, start * HC_MULT], [1, MIX_PAD],
                 valid_shape=[1, rows * HC_MULT], target_memory=pl.MemorySpace.Vec,
@@ -480,9 +489,9 @@ def _hc_collapse_rows(
                     inverse_tile = pl.reshape(rms_row, [1, 64])
                     pl.store(pl.set_validshape(inverse_tile, 1, 1), [row, 0], inv_rms)
                 collapsed = pl.reshape(collapsed, [1, D])
-                if outputs == _NORM_AND_COLLAPSED:
-                    pl.store(collapsed, [row, 0], raw_output)
                 if row < active_rows:
+                    if outputs == _NORM_AND_COLLAPSED:
+                        pl.store(collapsed, [row, 0], raw_output)
                     normalized_flat = _rms_norm_rows(collapsed, gamma, D, 1, D * 4 // 5)
                     normalized = pl.reshape(normalized_flat, [1, D])
                 else:
@@ -507,12 +516,13 @@ def hc_head_norm(
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     worker_limit: pl.constexpr,
+    active_only: pl.constexpr = True,
 ):
-    """Collapse and normalize the active HC rows."""
+    """Collapse and normalize active HC rows and optionally zero the padding."""
     active_rows = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), pl.tensor.dim(x_hc, 0)))
     return _hc_collapse_rows(
         x_hc, pre_mix, output, norm_weight, output, active_rows, worker_limit, 1,
-        outputs=_NORM_ONLY, active_only=True,
+        outputs=_NORM_ONLY, active_only=active_only,
     )
 
 
@@ -525,13 +535,14 @@ def hc_head_norm_store(
     collapsed: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     worker_limit: pl.constexpr,
+    row_tile: pl.constexpr = PRE_NORM_STORE_T_TILE,
 ):
-    """Collapse all rows, normalize active rows, and zero normalized padding."""
+    """Store active collapsed rows and zero the padding in the normalized output."""
     tokens = pl.tensor.dim(x_hc, 0)
     active_rows = pl.max(pl.min(pl.cast(num_tokens, pl.INDEX), tokens), 0)
     return _hc_collapse_rows(
         x_hc, pre_mix, output, norm_weight, collapsed, active_rows,
-        worker_limit, PRE_NORM_STORE_T_TILE, outputs=_NORM_AND_COLLAPSED, active_only=False,
+        worker_limit, row_tile, outputs=_NORM_AND_COLLAPSED, active_only=False,
     )
 
 

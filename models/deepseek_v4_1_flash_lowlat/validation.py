@@ -62,6 +62,8 @@ def exact_fp8_bytes(actual, expected, **kwargs):
 def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_sources=None):
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
+    parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=5)
+    parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
     parser.add_argument("--tp", choices=(2, 4, 8), type=int, default=TP_SIZE)
     parser.add_argument("-d", "--device", default=",".join(map(str, range(TP_SIZE))))
     parser.add_argument("--compile-only", action="store_true")
@@ -87,6 +89,23 @@ def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_so
     )
     if not result.passed:
         raise SystemExit(result.error or 1)
+
+
+def test_tp8_routed_nz():
+    """Check lane and panel order independently of the inverse conversion."""
+    from .quant import pack_routed_nz, unpack_routed_nz
+
+    rng = torch.Generator().manual_seed(71)
+    gate = torch.randint(256, (2, 5, 2, 2560, 64), dtype=torch.uint8, generator=rng)
+    down = torch.randint(256, (2, 20, 320, 128), dtype=torch.uint8, generator=rng)
+    nz_gate, nz_down = pack_routed_nz(gate, down)
+    expected_gate = gate.view(2, 5, 2, 20, 128, 4, 16).transpose(-2, -3)
+    expected_down = down.transpose(1, 2).reshape(2, 2, 160, 32, 5, 16).permute(0, 3, 1, 4, 2, 5)
+    assert torch.equal(nz_gate.view_as(expected_gate), expected_gate)
+    assert torch.equal(nz_down.view_as(expected_down), expected_down)
+    restored_gate, restored_down = unpack_routed_nz(nz_gate, nz_down)
+    assert torch.equal(restored_gate, gate)
+    assert torch.equal(restored_down, down)
 
 
 def test_engram_projection():
@@ -269,7 +288,8 @@ def test_decode_publication():
     meta[..., state.STATE_DRAFT_COUNT] = width
     probs = meta[..., state.STATE_PROPOSAL_START:].view(torch.float32).unflatten(-1, (width, VOCAB))
     probs.fill_(1 / VOCAB)
-    tokens = torch.tensor([0, 106083, 113050, 56688, 92283, 90643]).repeat(2, 1, 1)
+    expected = [0, 106083, 113050, 56688, 92283, 90643, 12914, 39036]
+    tokens = torch.tensor(expected[:width + 1]).repeat(2, 1, 1)
     committed = torch.ones(2, 1, dtype=torch.int32)
     outputs = dict(state_meta=meta, state_tokens=tokens, draft_ids=tokens[..., 1:].clone(),
                    accepted_counts=committed.clone(), confidences=torch.full((2, 1, width), 0.5),

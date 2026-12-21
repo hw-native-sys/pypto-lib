@@ -20,7 +20,7 @@ import pypto.language as pl
 import torch
 
 from .config import FLASH as M
-from .config import DECODE_MAX_TOKENS, MOE_TOKENS, N_EXPERTS
+from .config import DECODE_MAX_TOKENS, MOE_TOKENS, N_EXPERTS, TARGET_ROUTE_SLOTS
 
 # model config
 T = MOE_TOKENS
@@ -33,7 +33,7 @@ TOPK = M.num_experts_per_tok
 ROUTE_SCALE = M.routed_scaling_factor
 
 # tiling
-# Route the six decode tokens together. Each row uses eight of 64 lanes.
+# Route up to eight decode tokens together. Each row uses eight of 64 lanes.
 GATE_T_TILE = DECODE_MAX_TOKENS
 GATE_M_TILE = 16
 # A 384-expert projection fits in a single wave of 24 cube workers.
@@ -518,7 +518,7 @@ def _select_compact(
     active_experts: pl.Tensor, route_weights: pl.Tensor, count: pl.Tensor,
     slots: pl.constexpr, n_experts: pl.constexpr, topk: pl.constexpr, columns: pl.constexpr,
 ):
-    if slots == 40 and n_experts == 384 and topk == 6:
+    if slots == TARGET_ROUTE_SLOTS and n_experts == 384 and topk == 6:
         row_indices = pl.create_tensor([GATE_T_TILE, TOPK_PAD], dtype=pl.INT32)
         row_weights = pl.create_tensor([GATE_T_TILE, TOPK_PAD], dtype=pl.FP32)
         for begin in pl.spmd(GATE_T_TILE, name_hint="route_rows", allow_early_resolve=True):
@@ -587,21 +587,25 @@ def gate(
 
 @pl.jit
 def gate_select_test(
-    target_logits: pl.Tensor[[6, 384], pl.FP32],
-    target_bias: pl.Tensor[[6, 384], pl.FP32],
+    target_logits: pl.Tensor[[GATE_T_TILE, 384], pl.FP32],
+    target_bias: pl.Tensor[[GATE_T_TILE, 384], pl.FP32],
     draft_logits: pl.Tensor[[4, 128], pl.FP32],
     draft_bias: pl.Tensor[[4, 128], pl.FP32],
-    active_experts: pl.Out[pl.Tensor[[1, 40], pl.INT32]],
-    coefficients: pl.Out[pl.Tensor[[40, T_PAD], pl.FP32]],
+    active_experts: pl.Out[pl.Tensor[[1, TARGET_ROUTE_SLOTS], pl.INT32]],
+    coefficients: pl.Out[pl.Tensor[[TARGET_ROUTE_SLOTS, T_PAD], pl.FP32]],
     count: pl.Out[pl.Tensor[[1], pl.INT32]],
-    target_ids: pl.Out[pl.Tensor[[6, 6], pl.INT32]],
-    target_weights: pl.Out[pl.Tensor[[6, 6], pl.FP32]],
+    target_ids: pl.Out[pl.Tensor[[GATE_T_TILE, 6], pl.INT32]],
+    target_weights: pl.Out[pl.Tensor[[GATE_T_TILE, 6], pl.FP32]],
     draft_ids: pl.Out[pl.Tensor[[4, 3], pl.INT32]],
     draft_weights: pl.Out[pl.Tensor[[4, 3], pl.FP32]],
 ):
-    target_ids, target_weights = _gate_select_routes(target_logits, target_bias, target_ids, target_weights, 6, 6, 384, 384)
+    target_ids, target_weights = _gate_select_routes(
+        target_logits, target_bias, target_ids, target_weights, GATE_T_TILE, 6, 384, 384,
+    )
     draft_ids, draft_weights = _gate_select_routes(draft_logits, draft_bias, draft_ids, draft_weights, 4, 3, 128, 128)
-    count = _select_compact(target_logits, target_bias, 6, active_experts, coefficients, count, 40, 384, 6, 384)
+    count = _select_compact(
+        target_logits, target_bias, GATE_T_TILE, active_experts, coefficients, count, TARGET_ROUTE_SLOTS, 384, 6, 384,
+    )
     return active_experts, coefficients, count, target_ids, target_weights, draft_ids, draft_weights
 
 
@@ -625,7 +629,7 @@ def gate_test_inputs():
     boundary = torch.tensor([-16.5, -16.25, -15.5, -15, -14.5, -14, -13.5])
     inputs = {}
     for prefix, experts, topk in (("target", 384, 6), ("draft", 128, 3)):
-        logits = torch.randn(6 if prefix == "target" else 4, experts, generator=generator)
+        logits = torch.randn(GATE_T_TILE if prefix == "target" else 4, experts, generator=generator)
         bias = torch.zeros_like(logits)
         logits[0].fill_(-120)
         logits[1].fill_(-240)
@@ -636,7 +640,7 @@ def gate_test_inputs():
         inputs[f"{prefix}_bias"] = bias
     # Revisit experts in a different order and mix in new IDs from all three sort panels.
     target = inputs["target_logits"]
-    target[4:].fill_(-12.0)
+    target[4:6].fill_(-12.0)
     target[4, [382, 1, 129, 37, 256, 96]] = torch.arange(7.0, 1.0, -1.0)
     target[5, [129, 382, 257, 2, 36, 98]] = torch.arange(7.0, 1.0, -1.0)
     return inputs
@@ -669,6 +673,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("-d", "--device", type=int, default=0)
+    parser.add_argument("--tp", type=int, choices=(2, 4, 8))
+    parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=5)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
     args = parser.parse_args()

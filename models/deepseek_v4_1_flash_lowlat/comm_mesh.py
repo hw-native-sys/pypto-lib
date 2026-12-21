@@ -31,10 +31,17 @@ from .quant import _quantize_mxfp8_activation, golden_mx_a_codes
 HC_MULT = FLASH.hc_mult
 MESH_WINDOW_ROWS = 2 * TP_SIZE * T_PAD
 MESH_CHUNK_COLS = 2560
-MESH_ROW_GROUPS = 3
+MESH_ROW_GROUPS = T // 2
 # Each data bank has one completion counter per pair of active rows.
 MESH_SIGNAL_ROWS = 2 * MESH_ROW_GROUPS
 MESH_REDUCE_TILE = 128
+
+
+@pl.jit.inline(auto_scope=False)
+def mesh_local_buffers(window: pl.Tensor, signal: pl.Tensor):
+    # Distributed extern parameters append implicit contexts after the scalar arguments.
+    # Bind the local descriptors separately from the two explicit 64-bit context handles.
+    return window, signal
 
 
 @pl.jit.inline(auto_scope=False)

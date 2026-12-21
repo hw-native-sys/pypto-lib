@@ -51,7 +51,7 @@ def c1a_compressor_project(
     """Project NZ weights with full-height Cube tiles and store active rows."""
     row_groups = (num_tokens + 2 * m_tile - 1) // (2 * m_tile)
     workers = pl.max(pl.min(row_groups * (HEAD_DIM // n_tile), pl.system.available_cluster_count()), 1)
-    with pl.spmd(workers, name_hint="proj_cmp"):
+    with pl.spmd(workers, name_hint="proj_cmp", allow_early_resolve=True) as cmp_done:
         with pl.at(level=pl.Level.CORE_GROUP):
             worker = pl.tile.get_block_idx()
             task_stride = pl.max(workers, 1)
@@ -78,7 +78,7 @@ def c1a_compressor_project(
                     acc = pl.matmul_acc(acc, full_a, b)
                 value = pl.set_validshape(acc, rows, n_tile)
                 output = pl.store(value, [row, col], output)
-    return output
+    return cmp_done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -410,7 +410,7 @@ def c2a_compressor_project(
     """Project KV and gate with NZ BF16 weights and FP32 Cube output."""
     blocks = (num_tokens + C2A_PROJ_M_TILE - 1) // C2A_PROJ_M_TILE * (2 * HEAD_DIM // n_tile)
     workers = pl.max(pl.min(blocks, pl.system.available_cluster_count()), 1)
-    with pl.spmd(workers, name_hint="proj_cmp"):
+    with pl.spmd(workers, name_hint="proj_cmp", allow_early_resolve=True) as cmp_done:
         worker = pl.tile.get_block_idx()
         for block in pl.range(worker, blocks, workers):
             row = block // (2 * HEAD_DIM // n_tile) * C2A_PROJ_M_TILE
@@ -421,7 +421,7 @@ def c2a_compressor_project(
                 kv_out = _c2a_compressor_project_tile(x, wkv, kv_out, row, col, rows, n_tile, weight_cache)
             else:
                 score_out = _c2a_compressor_project_tile(x, wgate, score_out, row, col, rows, n_tile, weight_cache)
-    return kv_out, score_out
+    return cmp_done
 
 
 @pl.jit.inline(auto_scope=False)

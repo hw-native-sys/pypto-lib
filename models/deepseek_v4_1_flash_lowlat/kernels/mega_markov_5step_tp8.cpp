@@ -1,0 +1,668 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+// TP8 Markov proposal and commit. Launch 32 mixed clusters with sync_start.
+#include "dspark_width.hpp"
+#include "mega_tp8_args.hpp"
+
+#if defined(__DAV_VEC__)
+namespace pto {
+// Panel pairs are stored as [global ID, maximum bits].
+template <class Pairs, class Result>
+__tf__ PTO_INTERNAL OP_NAME(TROWARGMAX) OP_TYPE(reduce)
+void panelMaxVF(typename Result::TileDType __out__ result, typename Pairs::TileDType __in__ pairs) {
+    auto src = (__ubuf__ uint32_t*)__cce_get_tile_ptr(pairs);
+    auto dst = (__ubuf__ uint32_t*)__cce_get_tile_ptr(result);
+    __VEC_SCOPE__ {
+        auto live = pset_b32(PAT_VL32);
+        auto one = pset_b32(PAT_VL1);
+        vector_u32 offsets, ids, first;
+        vector_f32 scores, maximum, level;
+        MaskReg equal;
+        vci((vector_s32&)offsets, 0, INC_ORDER);
+        vshls(offsets, offsets, 1, live, MODE_ZEROING);
+        vgather2(ids, src, offsets, live);
+        vgather2((vector_u32&)scores, src + 1, offsets, live);
+        vcmax(maximum, scores, live, MODE_ZEROING);
+        vdup(level, maximum, live, POS_LOWEST, MODE_ZEROING);
+        vcmp_eq(equal, scores, level, live);
+        vcmin(first, ids, equal, MODE_ZEROING);
+        vsts(first, dst, 0, ONEPT_B32, one);
+        vsts((vector_u32&)maximum, dst, 1, ONEPT_B32, one);
+    }
+}
+
+
+template <class Input, class Weight, class Result>
+__tf__ PTO_INTERNAL OP_NAME(TMUL) OP_TYPE(element_wise)
+void confidenceVF(typename Result::TileDType __out__ result, typename Input::TileDType __in__ input,
+                  typename Weight::TileDType __in__ weight) {
+    auto x = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(input);
+    auto w = (__ubuf__ float*)__cce_get_tile_ptr(weight);
+    auto dst = (__ubuf__ float*)__cce_get_tile_ptr(result);
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        vector_f32 sum, dot, one;
+        vbr(sum, 0.0f);
+        // 80 hidden fragments followed by four embedding fragments.
+        for (uint16_t i = 0; i < 84; ++i) {
+            vector_bf16 raw;
+            vector_f32 value, scale, product;
+            vlds(raw, x, i * 64, UNPK_B16);
+            vcvt(value, raw, all, PART_EVEN);
+            vlds(scale, w, i * 64, NORM);
+            vmul(product, value, scale, all, MODE_ZEROING);
+            vadd(sum, sum, product, all, MODE_ZEROING);
+        }
+        vcadd(dot, sum, all, MODE_ZEROING);
+        vmuls(dot, dot, -1.0f, all, MODE_ZEROING);
+        vexp(dot, dot, all, MODE_ZEROING);
+        vadds(dot, dot, 1.0f, all, MODE_ZEROING);
+        vbr(one, 1.0f);
+        vdiv(dot, one, dot, all, MODE_ZEROING);
+        vsts(dot, dst, 0, ONEPT_B32, pset_b32(PAT_VL1));
+    }
+}
+} // namespace pto
+#endif
+
+namespace {
+using namespace pto;
+enum Arg {
+    BASE_SHARD, HEAD_HIDDEN, ANCHOR_IDS, MARKOV_W1, MARKOV_W2, CONF_WEIGHT,
+    TEMPERATURES, TOP_KS, TOP_PS, SEEDS, FIRST_POSITIONS, SLOT_IDS, GENERATIONS,
+    WINDOW, SIGNAL, STATE_TOKENS, STATE_META, WORKSPACE, DRAFT_IDS, CONFIDENCES,
+    COMMITTED, HANDLED, WIN_CTX, SIG_CTX, RANK
+};
+
+constexpr int STEPS = dspark::WIDTH;
+constexpr int PRODUCT = 34816;
+constexpr int PRODUCT_READY = 2;
+constexpr int K = 256;
+constexpr int PANEL = 512;
+constexpr int TAIL = SHARD_SIZE - 31 * PANEL;
+static_assert(TAIL == 288);
+
+struct Candidate {
+    float maximum;
+    int32_t token;
+    int32_t pad[126];
+};
+
+struct Scalar {
+    float value;
+    int32_t pad[127];
+};
+
+struct Scratch {
+    uint64_t panels[32];
+    float sub_sums[512];
+    Candidate selected[STEPS];
+    Scalar confidence[STEPS];
+    Scalar partial[STEPS][LANES];
+    Scalar norm[STEPS];
+};
+static_assert(sizeof(Candidate) == 512 && sizeof(Scratch) + 511 <= 131072);
+
+__aicore__ inline __gm__ Scratch* workspace(Args args) {
+    auto base = reinterpret_cast<uint64_t>(tensor_data<uint8_t>(args, WORKSPACE));
+    return reinterpret_cast<__gm__ Scratch*>((base + 511) & ~uint64_t(511));
+}
+
+__aicore__ inline int previous(Args args, __gm__ Scratch* scratch, int step) {
+    int64_t token = step == 0 ? fresh(tensor_data<int64_t>(args, ANCHOR_IDS))
+                              : fresh(&scratch->selected[step - 1].token);
+    return token >= 0 && token < VOCAB ? static_cast<int>(token) : 0;
+}
+
+__aicore__ inline void sync_mix() {
+    dsb(DSB_DDR);
+    SYNCALL<SyncCoreType::Mix>();
+}
+
+#if defined(__DAV_CUBE__)
+// L1 holds the NZ W2 panel and a 16-row NZ embedding with one valid row.
+constexpr int EMBED_BASE = PANEL * K * sizeof(BF);
+static_assert(EMBED_BASE == 262144 && EMBED_BASE + 16 * K * sizeof(BF) <= 512 * 1024);
+
+using Left = Tile<TileType::Left, BF, 16, 64, BLayout::ColMajor, 16, 64, SLayout::RowMajor, 512>;
+template <int N>
+using Transposed = Tile<TileType::Mat, BF, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512>;
+
+template <int Width, int N>
+__aicore__ inline void multiply(Left (&left)[4], Transposed<N>& weight, int col) {
+    Tile<TileType::Acc, float, 16, Width, BLayout::ColMajor, 16, Width, SLayout::RowMajor, 1024> acc;
+    TASSIGN(acc, col * 16 * sizeof(float));
+    // Match the 64-wide K reduction order of the reference Markov score cube.
+    for (int step = 0; step < 4; ++step) {
+        Tile<TileType::Right, BF, 64, Width, BLayout::RowMajor, 64, Width, SLayout::ColMajor, 512> right;
+        static_assert(Width * 64 * sizeof(BF) <= 32768);
+        int bank = step & 1;
+        auto event = static_cast<event_t>(bank);
+        TASSIGN(right, bank * 32768);
+        wait_flag(PIPE_M, PIPE_MTE1, event);
+        TEXTRACT(right, weight, step * 64, col);
+        set_flag(PIPE_MTE1, PIPE_M, event);
+        wait_flag(PIPE_MTE1, PIPE_M, event);
+        if (step == 0)
+            TMATMUL(acc, left[0], right);
+        else
+            TMATMUL_ACC(acc, acc, left[step], right);
+        set_flag(PIPE_M, PIPE_MTE1, event);
+    }
+}
+
+template <int N>
+__aicore__ inline void cube(Args args, int worker, int rank) {
+    auto saved = get_ctrl();
+    set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
+    auto scratch = workspace(args);
+    int first = rank * SHARD_SIZE + worker * PANEL;
+    Tile<TileType::Mat, BF, N, K, BLayout::ColMajor, N, K, SLayout::RowMajor, 512> panel;
+    Transposed<N> weight;
+    TASSIGN(panel, 0);
+    TASSIGN(weight, 0);
+    ND<BF, N, K> w2(tensor_data<BF>(args, MARKOV_W2) + first * K);
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(panel, w2);
+    for (int step = 0; step < STEPS; ++step) {
+        int token = previous(args, scratch, step);
+        ND<BF, 1, K> w1(tensor_data<BF>(args, MARKOV_W1) + token * K);
+        Tile<TileType::Mat, BF, 16, K, BLayout::ColMajor, 1, K, SLayout::RowMajor, 512> embedding;
+        TASSIGN(embedding, EMBED_BASE);
+        TLOAD(embedding, w1);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        Left left[4];
+        for (int s = 0; s < 4; ++s) {
+            TASSIGN(left[s], s * 2048);
+            TEXTRACT(left[s], embedding, 0, s * 64);
+        }
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+        // Use the full 32 KiB L0B bank. Each vocabulary column keeps
+        // its own four ordered K64 accumulations and its L0C offset.
+        static_assert(N == 512 || N == 288);
+        for (int col = 0; col < N / 256 * 256; col += 256)
+            multiply<256, N>(left, weight, col);
+        if constexpr (N % 256 != 0)
+            multiply<32, N>(left, weight, N - 32);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+        // Adjacent 16-row L0C panels form one NZ tile. FIX exports only row zero.
+        Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 1, N, SLayout::RowMajor, 1024> first_row;
+        TASSIGN(first_row, 0);
+        Row<N> product;
+        TASSIGN(product, PRODUCT);
+        set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        TINSERT<decltype(product), decltype(first_row), AccToVecMode::SingleModeVec0>(product, first_row, 0, 0);
+        set_intra_block(PIPE_FIX, PRODUCT_READY);
+        sync_mix(); // Selected token ready for the next embedding.
+    }
+    set_ctrl(saved);
+}
+
+#elif defined(__DAV_VEC__)
+
+__aicore__ inline void publish_handled(Args args, int value) {
+    fence();
+    auto status = tensor_data<int32_t>(args, HANDLED);
+    status[0] = value;
+    flush_line(status);
+    fence();
+}
+
+using Signal = GlobalTensor<int32_t, Shape<1, 1, 1, 1, 1>, pto::Stride<32, 32, 32, 32, 1>>;
+
+// Each round owns a different counter. Messages for a later round cannot
+// satisfy the current wait, even if the sending ranks advance unevenly.
+__aicore__ inline void notify(Args args, int round, int peer) {
+    auto signals = tensor_data<int32_t>(args, SIGNAL);
+    Signal remote(peer_address(signals, args[SIG_CTX], peer) + round);
+    dsb(DSB_DDR);
+    pto::comm::TNOTIFY(remote, 1, pto::comm::NotifyOp::AtomicAdd);
+}
+
+__aicore__ inline void wait_peers(Args args, int round, int rows = 1) {
+    Signal ready(tensor_data<int32_t>(args, SIGNAL) + round);
+    pto::comm::TWAIT(ready, rows * (TP - 1), pto::comm::WaitCmp::GE);
+    dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
+}
+
+constexpr int EXP_BASE = 0;
+constexpr int HIDDEN = 5120;
+constexpr int SLOT_BYTES = MASS_STRIDE * sizeof(float);
+constexpr int MAX_MAILBOX_BASE = STEPS * VOCAB * sizeof(float) + 512;
+constexpr int MASS_MAILBOX_BASE = MAX_MAILBOX_BASE + STEPS * TP * SLOT_BYTES;
+constexpr uint32_t PROPOSAL_STREAM = 0x1D7EBC31u;
+static_assert(STEPS * VOCAB * sizeof(float) <= MAX_MAILBOX_BASE);
+static_assert(MASS_MAILBOX_BASE + STEPS * TP * SLOT_BYTES <= 16 * VOCAB * sizeof(BF));
+static_assert(STEPS * LANES <= 64 && SUBS == 505);
+
+__aicore__ inline __gm__ float* exp_row(Args args, int step) {
+    auto window = reinterpret_cast<__gm__ uint8_t*>(tensor_data<BF>(args, WINDOW));
+    return reinterpret_cast<__gm__ float*>(window + EXP_BASE) + step * VOCAB;
+}
+
+__aicore__ inline __gm__ float* mailbox(Args args, int offset, int step, int peer) {
+    auto window = reinterpret_cast<__gm__ uint8_t*>(tensor_data<BF>(args, WINDOW));
+    return reinterpret_cast<__gm__ float*>(window + offset + (step * TP + peer) * SLOT_BYTES);
+}
+
+// UB [0, 32768) stages transfers. Keep scores live above it through the max exchange.
+constexpr int SCORES = 32768;
+constexpr int BIAS = 36864;
+constexpr int RESULT = 37888;
+static_assert(SHARD_SIZE / 2 * sizeof(float) <= SCORES && SCORES + PANEL * sizeof(float) <= PRODUCT);
+static_assert(PRODUCT + PANEL * sizeof(float) <= BIAS && BIAS + PANEL * sizeof(BF) <= RESULT);
+static_assert(16384 + (HIDDEN + K) * sizeof(float) <= RESULT);
+
+template <int N>
+__aicore__ inline void score_panel(Args args, __gm__ Scratch* scratch, int panel, int step, int rank) {
+    int col = panel * PANEL;
+    ND<BF, 1, N> base(tensor_data<BF>(args, BASE_SHARD) + step * SHARD_SIZE + col);
+    Vec<BF, 1, N> raw;
+    Row<N> scores, product;
+    Row<(N + 63) / 64 * 64> vectors;
+    Row<8> result;
+    Vec<int32_t, 1, 8> ids;
+    TASSIGN(raw, BIAS);
+    TASSIGN(scores, SCORES);
+    TASSIGN(vectors, SCORES);
+    TASSIGN(product, PRODUCT);
+    TASSIGN(result, RESULT);
+    TASSIGN(ids, RESULT);
+    TLOAD(raw, base);
+    loaded();
+    TCVT(scores, raw, RoundMode::CAST_ROUND, SaturationMode::OFF);
+    wait_intra_block(PIPE_V, PRODUCT_READY);
+    TADD(scores, scores, product);
+    firstMaxVF<decltype(vectors), decltype(result)>(result.data(), vectors.data(), N, rank * SHARD_SIZE + col);
+    scalar_ready();
+    st_dev(pack_pair(result.GetValue(0), ids.GetValue(1)), scratch->panels + panel, 0);
+}
+
+// One reducer per destination, including the local rank.
+__aicore__ inline void exchange_max(Args args, __gm__ Scratch* scratch, int id, int rank, int step) {
+    if (id >= TP)
+        return;
+    Vec<uint32_t, 1, 64> pairs;
+    Vec<uint32_t, 1, 8> result;
+    TASSIGN(pairs, 0);
+    TASSIGN(result, 256);
+    ND<uint32_t, 1, 64> src(reinterpret_cast<__gm__ uint32_t*>(scratch->panels));
+    TLOAD(pairs, src);
+    loaded();
+    panelMaxVF<decltype(pairs), decltype(result)>(result.data(), pairs.data());
+    auto slot = reinterpret_cast<__gm__ uint32_t*>(mailbox(args, MAX_MAILBOX_BASE, step, rank));
+    int peer = (rank + id) % TP;
+    ND<uint32_t, 1, 8> dst(id == 0 ? slot : peer_address(slot, args[WIN_CTX], peer));
+    computed();
+    TSTORE(dst, result);
+    stores_ready();
+    if (id == 0) {
+        dsb(DSB_DDR);
+    } else {
+        notify(args, 2 * step, peer);
+    }
+}
+
+__aicore__ inline void reduce_max(Args args, int step, __gm__ Candidate* dst) {
+    auto slots = reinterpret_cast<__gm__ uint64_t*>(mailbox(args, MAX_MAILBOX_BASE, step, 0));
+    uint64_t best = ld_dev(slots, 0);
+#pragma unroll
+    for (int r = 1; r < TP; ++r) {
+        uint64_t pair = ld_dev(slots + r * (SLOT_BYTES / sizeof(uint64_t)), 0);
+        if (high_float(pair) > high_float(best))
+            best = pair;
+    }
+    dst->maximum = high_float(best);
+    dst->token = static_cast<int32_t>(best);
+    flush_line(dst);
+}
+
+template <int N>
+__aicore__ inline void exponentiate(__gm__ Scratch* scratch, __gm__ float* dst, int panel,
+                                   float maximum, float temp) {
+    Row<N> scores, tmp;
+    TASSIGN(scores, SCORES);
+    TASSIGN(tmp, PRODUCT);
+    TSUBS(tmp, scores, maximum);
+    TDIVS(scores, tmp, temp);
+    TEXP(tmp, scores);
+    Vec<float, N / 32, 32> grid;
+    Vec<float, N / 32, 32> rowsum_tmp;
+    Tile<TileType::Vec, float, 16, 1, BLayout::ColMajor, N / 32, 1> parts;
+    TASSIGN(grid, PRODUCT);
+    TASSIGN(rowsum_tmp, SCORES);
+    TASSIGN(parts, RESULT);
+    TROWSUM(parts, grid, rowsum_tmp);
+    // The 288-column tail contributes nine live sums in its padded 16-float slot.
+    Row<16> line;
+    TASSIGN(line, RESULT);
+    ND<float, 1, N> weights(dst + panel * PANEL);
+    ND<float, 1, 16> sums(scratch->sub_sums + panel * 16);
+    computed();
+    TSTORE(weights, tmp);
+    TSTORE(sums, line);
+}
+
+__aicore__ inline void read_fragment(Args args, __gm__ float* row, int owner, int start, int offset, int n) {
+    using Dims = Shape<1, 1, 1, 1, -1>;
+    using Steps = pto::Stride<256, 256, 256, 256, 1>;
+    auto peer = peer_address(row, args[WIN_CTX], owner);
+    GlobalTensor<float, Dims, Steps> src(peer + start, Dims(1, 1, 1, 1, n), Steps());
+    Tile<TileType::Vec, float, 1, SAMPLE_TILE, BLayout::RowMajor, 1, -1> fragment(n);
+    TASSIGN(fragment, 8192 + offset * 4);
+    TLOAD(fragment, src);
+}
+
+__aicore__ inline int sample_step(Args args, int step, float draw) {
+    Row<512> masses;
+    reconstruct(mailbox(args, MASS_MAILBOX_BASE, step, 0), masses);
+    float threshold;
+    int start = choose_block(masses, draw, threshold);
+    int owner = start / SHARD_SIZE;
+    int available = (owner + 1) * SHARD_SIZE - start;
+    int head = available < SAMPLE_TILE ? available : SAMPLE_TILE;
+    auto row = exp_row(args, step);
+    read_fragment(args, row, owner, start, 0, head);
+    if (head < SAMPLE_TILE)
+        read_fragment(args, row, owner + 1, start + head, head, SAMPLE_TILE - head);
+    Row<SAMPLE_TILE> weights;
+    TASSIGN(weights, 8192);
+    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    return choose_token(weights, start, threshold);
+}
+
+__aicore__ inline float confidence(Args args, __gm__ Scratch* scratch, int step) {
+    int token = previous(args, scratch, step);
+    Vec<BF, 1, HIDDEN> hidden;
+    Vec<BF, 1, K> embedding;
+    Vec<BF, 1, HIDDEN + K> input;
+    Row<HIDDEN + K> weights;
+    Row<8> result;
+    TASSIGN(hidden, 0);
+    TASSIGN(embedding, HIDDEN * sizeof(BF));
+    TASSIGN(input, 0);
+    TASSIGN(weights, 16384);
+    TASSIGN(result, RESULT);
+    ND<BF, 1, HIDDEN> x(tensor_data<BF>(args, HEAD_HIDDEN) + step * HIDDEN);
+    ND<BF, 1, K> w1(tensor_data<BF>(args, MARKOV_W1) + token * K);
+    ND<float, 1, HIDDEN + K> w(tensor_data<float>(args, CONF_WEIGHT));
+    TLOAD(hidden, x);
+    TLOAD(embedding, w1);
+    TLOAD(weights, w);
+    loaded();
+    confidenceVF<decltype(input), decltype(weights), decltype(result)>(result.data(), input.data(), weights.data());
+    scalar_ready();
+    return result.GetValue(0);
+}
+
+// Lane one sends both halves of each shard concurrently with the next projection.
+__aicore__ inline void gather_row(Args args, __gm__ Scratch* scratch, int rank, int worker,
+                                 int step, bool stochastic) {
+    if (stochastic && worker < 2 * (TP - 1)) {
+        int index = worker / 2;
+        int peer = index >= rank ? index + 1 : index;
+        auto src = exp_row(args, step) + rank * SHARD_SIZE + (worker % 2) * (SHARD_SIZE / 2);
+        put<SHARD_SIZE / 2>(src, args[WIN_CTX], peer);
+        stores_ready();
+    } else if (worker == 2 * (TP - 1)) {
+        scratch->confidence[step].value = confidence(args, scratch, step);
+        flush_line(&scratch->confidence[step]);
+    }
+}
+
+__aicore__ inline float partial_sum(__gm__ float* row, int lane) {
+    // Fetch all 20 blocks with one strided DMA. Keep the FP32 adds
+    // in their original order so the proposal normalization is unchanged.
+    constexpr int width = LANES * NORM_TILE;
+    constexpr int base = 8192;
+    static_assert(base + 20 * NORM_TILE * sizeof(float) <= 240 * 1024);
+    using Grid = GlobalTensor<float, Shape<1, 1, 1, 20, NORM_TILE>,
+                              pto::Stride<VOCAB, VOCAB, VOCAB, width, 1>>;
+    Grid src(row + lane * NORM_TILE);
+    Vec<float, 20, NORM_TILE> blocks;
+    TASSIGN(blocks, base);
+    TLOAD(blocks, src);
+    Row<NORM_TILE> sum, raw;
+    TASSIGN(sum, 0);
+    TASSIGN(raw, 3584);
+    TEXPANDS(sum, 0.0f);
+    loaded();
+    for (int b = 0; b < 20; ++b) {
+        Row<NORM_TILE> part;
+        TASSIGN(part, base + b * NORM_TILE * sizeof(float));
+        TADD(sum, sum, part);
+    }
+    Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, 1> partial;
+    TASSIGN(partial, 7168);
+    TROWSUM(partial, sum, raw);
+    scalar_ready();
+    return partial.GetValue(0);
+}
+
+__aicore__ inline void normalize(Args args, __gm__ Scratch* scratch, int id) {
+    if (id < STEPS * LANES) {
+        int step = id / LANES;
+        int lane = id % LANES;
+        scratch->partial[step][lane].value = partial_sum(exp_row(args, step), lane);
+        flush_line(&scratch->partial[step][lane]);
+    }
+    sync_vec();
+    if (id < STEPS) {
+        float norm = 0.0f;
+        for (int lane = 0; lane < LANES; ++lane) {
+            flush_line(&scratch->partial[id][lane]);
+            norm = norm + scratch->partial[id][lane].value;
+        }
+        scratch->norm[id].value = norm;
+        flush_line(&scratch->norm[id]);
+    }
+    sync_vec();
+}
+
+__aicore__ inline bool can_commit(Args args) {
+    if (fresh(tensor_data<int32_t>(args, SLOT_IDS)) != 0)
+        return false;
+    int expected = fresh(tensor_data<int32_t>(args, GENERATIONS));
+    auto meta = tensor_data<int32_t>(args, STATE_META);
+    flush_line(meta);
+    return meta[0] == 1 && meta[1] == expected && meta[4] == 0 && int64_t(meta[2]) + STEPS < meta[5];
+}
+
+__aicore__ inline void store_probs(Args args, __gm__ Scratch* scratch, int id, bool stochastic) {
+    constexpr int WIDTH = LANES * NORM_TILE;
+    constexpr int BANK = 26112;
+    constexpr int PASSES = (STEPS * 20 + 63) / 64;
+    static_assert(WIDTH * sizeof(float) <= BANK && 2 * PASSES * BANK <= 240 * 1024);
+    auto probs = reinterpret_cast<__gm__ float*>(tensor_data<int32_t>(args, STATE_META) + 16);
+    for (int tile = id; tile < STEPS * 20; tile += 64) {
+        Row<WIDTH> raw, values;
+        int base = (tile / 64) * 2 * BANK;
+        TASSIGN(raw, base);
+        TASSIGN(values, base + BANK);
+        int step = tile / 20;
+        int start = tile % 20 * WIDTH;
+        if (stochastic) {
+            ND<float, 1, WIDTH> src(exp_row(args, step) + start);
+            TLOAD(raw, src);
+            flush_line(&scratch->norm[step]);
+            loaded();
+            TDIVS(values, raw, scratch->norm[step].value);
+        } else {
+            flush_line(&scratch->selected[step]);
+            int offset = scratch->selected[step].token - start;
+            TEXPANDS(values, 0.0f);
+            if (offset >= 0 && offset < WIDTH) {
+                scalar_ready();
+                values.SetValue(offset, 1.0f);
+                set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+                wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            }
+        }
+        ND<float, 1, WIDTH> dst(probs + tile * WIDTH);
+        computed();
+        TSTORE(dst, values);
+    }
+}
+
+__aicore__ inline void publish(Args args, __gm__ Scratch* scratch, bool commit) {
+    auto drafts = tensor_data<int32_t>(args, DRAFT_IDS);
+    auto confidences = tensor_data<float>(args, CONFIDENCES);
+    auto tokens = tensor_data<int64_t>(args, STATE_TOKENS);
+    auto committed = tensor_data<int32_t>(args, COMMITTED);
+    if (commit) {
+        // Preserve the anchor when updating the draft IDs across up to two cache lines.
+        flush_line(tokens);
+        flush_line(tokens + STEPS);
+    }
+    for (int s = 0; s < STEPS; ++s) {
+        flush_line(&scratch->selected[s]);
+        flush_line(&scratch->confidence[s]);
+        int token = scratch->selected[s].token;
+        drafts[s] = token;
+        confidences[s] = scratch->confidence[s].value;
+        if (commit)
+            tokens[s + 1] = static_cast<int64_t>(token);
+    }
+    flush_line(drafts);
+    flush_line(confidences);
+    if (commit) {
+        flush_line(tokens);
+        flush_line(tokens + STEPS);
+    }
+    fence();
+    if (commit) {
+        auto state_meta = tensor_data<int32_t>(args, STATE_META);
+        flush_line(state_meta);
+        state_meta[4] = STEPS;
+        flush_line(state_meta);
+    }
+    committed[0] = commit ? 1 : 0;
+    flush_line(committed);
+    publish_handled(args, 1);
+}
+
+__aicore__ inline void propose(Args args, int worker, int lane, int rank, float temp) {
+    auto scratch = workspace(args);
+    int id = 2 * worker + lane;
+    bool stochastic = temp >= EPS;
+    uint32_t seed = 0;
+    uint32_t position = 0;
+    if (stochastic && id == 0) {
+        seed = fresh(tensor_data<int32_t>(args, SEEDS));
+        position = fresh(tensor_data<int32_t>(args, FIRST_POSITIONS));
+    }
+    for (int step = 0; step < STEPS; ++step) {
+        if (lane == 0) {
+            if (worker == 31)
+                score_panel<TAIL>(args, scratch, worker, step, rank);
+            else
+                score_panel<PANEL>(args, scratch, worker, step, rank);
+        } else if (step > 0) {
+            gather_row(args, scratch, rank, worker, step - 1, stochastic);
+        }
+        sync_vec();
+        exchange_max(args, scratch, id, rank, step);
+        if (id == 0) {
+            wait_peers(args, 2 * step);
+            reduce_max(args, step, &scratch->selected[step]);
+        }
+
+        if (stochastic) {
+            sync_vec();
+            if (lane == 0) {
+                auto dst = exp_row(args, step) + rank * SHARD_SIZE;
+                flush_line(&scratch->selected[step]);
+                float maximum = scratch->selected[step].maximum;
+                if (worker == 31)
+                    exponentiate<TAIL>(scratch, dst, worker, maximum, temp);
+                else
+                    exponentiate<PANEL>(scratch, dst, worker, maximum, temp);
+            }
+            // Release local exp scores before advertising the mass slot to any peer.
+            sync_vec();
+            // Pack directly into each destination. Lane one can still send the final score row.
+            if (lane == 0 && worker < TP) {
+                auto payload = mailbox(args, MASS_MAILBOX_BASE, step, rank);
+                int peer = (rank + worker) % TP;
+                auto dst = worker == 0 ? payload : peer_address(payload, args[WIN_CTX], peer);
+                pack_masses(scratch->sub_sums, dst, rank);
+                stores_ready();
+                if (worker == 0)
+                    dsb(DSB_DDR);
+                else
+                    notify(args, 2 * step + 1, peer);
+            }
+            if (step == STEPS - 1 && lane == 1)
+                gather_row(args, scratch, rank, worker, step, true);
+            if (id == 0) {
+                float draw = uniform(seed, position + step, PROPOSAL_STREAM);
+                wait_peers(args, 2 * step + 1);
+                scratch->selected[step].token = sample_step(args, step, draw);
+                flush_line(&scratch->selected[step]);
+            }
+        } else if (step == STEPS - 1 && lane == 1) {
+            gather_row(args, scratch, rank, worker, step, false);
+        }
+        sync_mix();
+    }
+
+    if (stochastic) {
+        // The last mixed barrier covers both half-shard transfers per step per peer.
+        if (id < TP - 1)
+            notify(args, 2 * STEPS, id >= rank ? id + 1 : id);
+        if (id == 0)
+            wait_peers(args, 2 * STEPS);
+        sync_vec();
+    }
+    bool commit = can_commit(args);
+    if (commit) {
+        if (stochastic)
+            normalize(args, scratch, id);
+        store_probs(args, scratch, id, stochastic);
+    }
+    sync_vec();
+    if (id == 0)
+        publish(args, scratch, commit);
+}
+#endif
+} // namespace
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+    set_atomic_none();
+#if defined(__DAV_VEC__)
+    set_mask_norm();
+    set_vector_mask(-1, -1);
+#endif
+    int worker = get_block_idx(args);
+    float temp = fresh(tensor_data<float>(args, TEMPERATURES));
+    int k = fresh(tensor_data<int32_t>(args, TOP_KS));
+    float p = fresh(tensor_data<float>(args, TOP_PS));
+    if (filtered(temp, k, p)) {
+#if defined(__DAV_VEC__)
+        if (worker == 0 && get_sub_block_id(args) == 0)
+            publish_handled(args, 0);
+#endif
+        return;
+    }
+    int rank = static_cast<int>(args[RANK]);
+#if defined(__DAV_CUBE__)
+    if (worker == 31)
+        cube<TAIL>(args, worker, rank);
+    else
+        cube<PANEL>(args, worker, rank);
+#elif defined(__DAV_VEC__)
+    propose(args, worker, get_sub_block_id(args), rank, temp);
+#endif
+    pipe_barrier(PIPE_ALL);
+}

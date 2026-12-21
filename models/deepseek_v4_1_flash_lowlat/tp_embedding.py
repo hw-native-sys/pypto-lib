@@ -23,7 +23,10 @@ import pypto.language.distributed as pld
 import torch
 import torch.nn.functional as F
 
-from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh, clear_mesh_signals
+from .comm_mesh import (
+    MESH_REDUCE_TILE, MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS,
+    _mesh_publish, _mesh_sum, _mesh_wait, clear_mesh_signals,
+)
 from .config import FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP, D, T
 
 HC_MULT = FLASH.hc_mult
@@ -39,7 +42,7 @@ def tp_embedding(
     partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     tiles = rows * (D // HIDDEN_TILE)
     workers = pl.max(1, pl.min(tiles, 64))
-    for worker in pl.spmd(workers, name_hint="embedding_lookup"):
+    for worker in pl.spmd(workers, name_hint="embedding_lookup", allow_early_resolve=True):
         for block in pl.range(worker, tiles, workers):
             row = block // (D // HIDDEN_TILE)
             column = block % (D // HIDDEN_TILE) * HIDDEN_TILE
@@ -48,18 +51,30 @@ def tp_embedding(
             if local >= 0 and local < VOCAB_PER_TP:
                 value = pl.load(embed_weight, [local, column], [1, HIDDEN_TILE])
             pl.store(value, [row, column], partial)
-    embedding = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    ready = all_reduce_mesh(partial, embedding, mesh_window, mesh_signal,
-                            rank, epoch, rows)
+
+    lane = pl.cast((epoch - 1) % 2, pl.INDEX) * (TP_SIZE * T_PAD)
     flat = pl.reshape(x_hc, [T_PAD * HC_MULT, D])
-    with pl.spmd(T_PAD, name_hint="embedding_pack_hc", deps=[ready]):
-        row = pl.tile.get_block_idx()
-        stream = pl.cast(embedding[row:row + 1, :], pl.FP32)
-        for lane in pl.unroll(HC_MULT):
-            flat[row * HC_MULT + lane:row * HC_MULT + lane + 1, :] = stream
-        mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
-        pl.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
-        pl.store(pl.set_validshape(mix, 1, HC_MULT), [row, 0], pre_mix)
+    published = _mesh_publish(partial, mesh_window, mesh_signal, rank, lane, rows, 1)
+    with pl.spmd(D // MESH_REDUCE_TILE, name_hint="mesh_reduce_pack_hc", deps=[published], allow_early_resolve=True):
+        worker = pl.tile.get_block_idx()
+        _mesh_wait(mesh_signal, epoch, 2)
+        d0 = worker * MESH_REDUCE_TILE
+        reduced = _mesh_sum(partial, mesh_window, rank, lane, 0, d0, rows, MESH_REDUCE_TILE, rows)
+        stream = pl.cast(reduced, pl.FP32)
+        for r in pl.unroll(rows):
+            row_tile = pl.tile.slice(stream, [1, MESH_REDUCE_TILE], [r, 0])
+            for h in pl.unroll(HC_MULT):
+                pl.store(row_tile, [r * HC_MULT + h, d0], flat)
+        if rows < T_PAD:
+            zero = pl.tile.full([HC_MULT, MESH_REDUCE_TILE], dtype=pl.FP32, value=0.0)
+            for r in pl.range(rows, T_PAD):
+                pl.store(zero, [r * HC_MULT, d0], flat)
+        if worker == 0:
+            mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
+            pl.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
+            row_mix = pl.set_validshape(mix, 1, HC_MULT)
+            for r in pl.range(T_PAD):
+                pl.store(row_mix, [r, 0], pre_mix)
     return x_hc, pre_mix
 
 

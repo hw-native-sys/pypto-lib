@@ -77,6 +77,37 @@ def unpack_fp4_panels(panels: torch.Tensor) -> torch.Tensor:
     return unpack_fp4_e2m1(panels.transpose(-3, -2).flatten(-2))
 
 
+def pack_routed_nz(w13: torch.Tensor, w2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert native TP8 routed FP4 panels into prepacked NZ blocks.
+
+    W13 keeps its shape and reorders each lane's K128 strips into 16x32 FP4 blocks.
+    W2 repacks the 20 panels of 256 columns into 32 panels of 160 columns, splits K320
+    into two 160-row halves for the dual AIV lanes, and stores contiguous 16x32
+    FP4 blocks in NZ order. Scales and shared weights retain their layout.
+    """
+    if w13.dtype != torch.uint8 or w2.dtype != torch.uint8:
+        raise TypeError("Expected packed FP4 bytes")
+    if w13.shape[-4:] != (5, 2, 2560, 64) or w2.shape[-3:] != (20, 320, 128):
+        raise ValueError("Expected TP8 native W13 and W2 panel shapes")
+    if w13.shape[:-4] != w2.shape[:-3]:
+        raise ValueError("Mismatched routed weight banks")
+    down = w2.transpose(-3, -2).flatten(-2).unflatten(-1, (32, 80)).transpose(-3, -2)
+
+    def pack(weight, rows):
+        return weight.reshape(-1, rows, weight.shape[-1] // 16, 16).transpose(1, 2).contiguous().view(weight.shape)
+
+    return pack(w13, 128), pack(down, 160)
+
+
+def unpack_routed_nz(w13: torch.Tensor, w2: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Recover native TP8 weight panels for the Torch reference."""
+    def unpack(weight, rows):
+        return weight.reshape(-1, weight.shape[-1] // 16, rows, 16).transpose(1, 2).contiguous().view(weight.shape)
+
+    down = unpack(w2, 160).transpose(-3, -2).flatten(-2)
+    return unpack(w13, 128), down.unflatten(-1, (20, 128)).transpose(-3, -2).contiguous()
+
+
 def interleave_w13(w1: torch.Tensor, w3: torch.Tensor) -> torch.Tensor:
     """Place matching gate and up strips next to each other in each 128-column panel."""
     strips = [w.unflatten(-1, (-1, ROUTED_INTER_TILE)) for w in (w1, w3)]
