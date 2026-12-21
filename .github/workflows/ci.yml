@@ -104,8 +104,7 @@ jobs:
 
           CHANGED_FILES=""
           if [ "$select_all" = "false" ]; then
-            CHANGED_FILES=$(git diff --name-only "$DIFF_RANGE")
-
+            CHANGED_FILES=$(git diff --no-renames --name-only "$DIFF_RANGE")
           fi
 
           # Device and simulator entries share platform ownership; simulator
