@@ -55,7 +55,6 @@ ATTN_RING_HEAP = [0, 2 * 1024 * 1024 * 1024, 0, 0]
 # tiling; each projection shape gets its own patch
 M_TILE, N_TILE, K_TILE = 128, 128, 512
 MAX_GROUP = 8           # largest output-tile patch a block walks, per axis
-RING_SLOTS = 2          # GM transport depth; the on-chip reserve stays at 1
 
 
 def _patch(blocks: int, cap: int = MAX_GROUP) -> int:
@@ -83,19 +82,18 @@ def build_kernel(t: int, max_pages: int, rows: int = 1, inline: bool = False):
     kv_m_group = _patch(t // M_TILE, cap=4)
     op_q = a8w8_linear.build_kernel(m=t, k=HIDDEN, n=QG_WIDTH, name="q_proj", inline=True,
                                     m_tile=M_TILE, n_tile=N_TILE, k_tile=K_TILE,
-                                    m_group=m_group, n_group=_patch(QG_WIDTH // N_TILE),
-                                    ring_slots=RING_SLOTS)
+                                    m_group=m_group, n_group=_patch(QG_WIDTH // N_TILE))
     op_k = a8w8_linear.build_kernel(m=t, k=HIDDEN, n=KV_WIDTH, name="k_proj", inline=True,
                                     m_tile=M_TILE, n_tile=N_TILE, k_tile=K_TILE,
-                                    m_group=kv_m_group, n_group=2, ring_slots=RING_SLOTS)
+                                    m_group=kv_m_group, n_group=2)
     op_v = a8w8_linear.build_kernel(m=t, k=HIDDEN, n=KV_WIDTH, name="v_proj", inline=True,
                                     m_tile=M_TILE, n_tile=N_TILE, k_tile=K_TILE,
-                                    m_group=kv_m_group, n_group=2, ring_slots=RING_SLOTS)
+                                    m_group=kv_m_group, n_group=2)
     # o_proj takes an 8 x 2 patch of output tiles rather than the 8 x 8 `_patch` gives,
     # which leaves 40 blocks for 24 cores
     op_o = a8w8_linear.build_kernel(m=t, k=O_WIDTH, n=HIDDEN, name="o_proj", inline=True,
                                     m_tile=M_TILE, n_tile=N_TILE, k_tile=K_TILE,
-                                    m_group=m_group, n_group=2, ring_slots=RING_SLOTS)
+                                    m_group=m_group, n_group=2)
     kv_write = prefill_kv_write.build_kernel(t=t, rows=rows, max_pages=max_pages, inline=True)
     kv_read = prefill_kv_read.build_kernel(rows=rows, max_pages=max_pages, inline=True)
     bias_width = 2 * attn_core.KV_TILE - attn_core.ROW_TILE

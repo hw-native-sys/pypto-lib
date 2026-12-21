@@ -34,7 +34,6 @@ M_TILE = 128
 N_TILE = 128
 K_TILE = 512
 K_STAGGER = 1               # rotate this block's K start; see `a8w8_linear`
-RING_SLOTS = 2              # GM transport depth; the on-chip reserve stays at 1
 M_GROUP = 4
 N_GROUP = 2
 
@@ -46,7 +45,7 @@ def build_kernel(t: int = BENCH_SEQ, k: int = K, n: int = N, inline: bool = Fals
     return a8w8_linear.build_kernel(t, k, n, name=MODULE, inline=inline, m_tile=m_tile,
                                     n_tile=n_tile, k_tile=k_tile, m_group=m_group,
                                     n_group=n_group, row_off=row_off,
-                                    k_stagger=K_STAGGER, ring_slots=RING_SLOTS)
+                                    k_stagger=K_STAGGER)
 
 
 def build_tensor_specs(t: int = BENCH_SEQ, k: int = K, n: int = N, weights: str | None = None,
