@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ci: devices=2
+# ci: devices=8
 # ci: no-sim
 """Vocab-sharded token lookup and four-stream HC initialization."""
 
@@ -128,11 +128,17 @@ def golden_embed(tensors):
     tensors["mix"][:] = mix
 
 
+def embedding_test_ids(tp):
+    """Exercise vocabulary shard boundaries for both verification widths."""
+    vocab = FLASH.vocab_size
+    return torch.tensor([0, vocab // tp - 1, vocab // tp, vocab - 1, 0, vocab // 2, vocab // 2 - 1, 1])[:T]
+
+
 def build_tensor_specs():
     from .validation import operator_specs
 
     ids = torch.zeros(T_PAD, dtype=torch.int64)
-    ids[:T] = torch.tensor([0, VOCAB_PER_TP - 1, VOCAB_PER_TP, FLASH.vocab_size // 2, FLASH.vocab_size - 1, 0])
+    ids[:T] = embedding_test_ids(TP_SIZE)
     return operator_specs(embed_test, {"ids": ids, "table": torch.randn})
 
 

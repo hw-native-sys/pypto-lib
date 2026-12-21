@@ -18,7 +18,7 @@ from pypto.ir import DistributedConfig
 
 from golden import TensorSpec, run
 
-from .config import TP_SIZE
+from .config import TP_SIZE, add_tp_arguments
 from .quant import pack_fp4_panels, pack_fp8_nz, pack_mx_b_scale
 
 
@@ -58,8 +58,7 @@ def run_operator(entry, specs, golden, *, rtol, atol, compare_fn=None, window_so
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=5)
-    parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
-    parser.add_argument("--tp", choices=(2, 4, 8), type=int, default=TP_SIZE)
+    add_tp_arguments(parser)
     parser.add_argument("-d", "--device", default=",".join(map(str, range(TP_SIZE))))
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)

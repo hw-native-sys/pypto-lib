@@ -20,7 +20,7 @@ import pypto.language as pl
 import torch
 
 from .config import FLASH as M
-from .config import DECODE_MAX_TOKENS, MOE_TOKENS, N_EXPERTS, TARGET_ROUTE_SLOTS
+from .config import DECODE_MAX_TOKENS, MOE_TOKENS, N_EXPERTS, TARGET_ROUTE_SLOTS, add_tp_arguments
 
 # model config
 T = MOE_TOKENS
@@ -673,7 +673,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("-d", "--device", type=int, default=0)
-    parser.add_argument("--tp", type=int, choices=(2, 4, 8))
+    add_tp_arguments(parser)
     parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=5)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)

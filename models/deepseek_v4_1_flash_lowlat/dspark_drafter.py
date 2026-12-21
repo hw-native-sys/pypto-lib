@@ -74,7 +74,7 @@ DSPARK_WINDOW = FLASH.sliding_window
 
 # tiling
 FUSE_DSPARK_TP8 = (
-    C.ROUTED_NZ and C.TP_SIZE == 8 and DRAFT_T in (5, 7) and T_PAD == 16 and C.MOE_TOKENS == T_PAD
+    DRAFT_T in (5, 7) and T_PAD == 16 and C.MOE_TOKENS == T_PAD
     and D == 5120 and N_EXPERTS == 128 and TOPK == 3 and DSPARK_DRAFT_LAYERS == 3
     and C.LOCAL_H == 8 and C.LOCAL_O_GROUPS == 1 and C.LOCAL_O_WIDTH == 1024
     and C.MOE_INTER_LOCAL == 288 and C.W2_K == 320 and C.DSPARK_SWA_INDEX_WIDTH == 192

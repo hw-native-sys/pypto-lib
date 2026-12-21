@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ci: devices=2
+# ci: devices=8
 # ci: no-sim
 """Compact active experts and evaluate intermediate-sharded MXFP4 routed and MXFP8 shared projections."""
 
@@ -31,10 +31,8 @@ from .config import (
     FLASH,
     MOE_INTER_LOCAL,
     ROUTED_INTER_TILE,
-    ROUTED_NZ,
     ROUTED_W13_PANEL_BYTES,
     ROUTED_W13_PANELS,
-    ROUTED_W2_N_TILE,
     ROUTED_W2_PANEL_BYTES,
     ROUTED_W2_PANELS,
     T,
@@ -67,13 +65,12 @@ from .quant import (
     unpack_routed_nz,
 )
 
-from models.deepseek_v4_1_flash_lowlat.routed_expert import mega_mesh_moe_tp8, mega_moe, mega_moe_nz
+from models.deepseek_v4_1_flash_lowlat.routed_expert import mega_mesh_moe_tp8, mega_moe_nz
 
 HC_MULT = FLASH.hc_mult
 LIMIT = FLASH.swiglu_limit
 INTER_TILE = ROUTED_INTER_TILE
 SHARED_K_TILE = 640
-OUT_TILE = ROUTED_W2_N_TILE
 MIX_HC = FLASH.mix_hc
 CASE_EXPERTS = 8
 TOPK = FLASH.num_experts_per_tok
@@ -211,19 +208,11 @@ def moe_tp(
         hc_sinkhorn(inv_rms, mixes, scale, base, next_mix, post, comb)
 
         payload = pl.create_tensor([slots * T_PAD, W2_K], dtype=pl.FP8E4M3FN)
-        if ROUTED_NZ:
-            with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_moe_nz", sync_start=True, allow_early_resolve=True):
-                mega_moe_nz(
-                    x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
-                    shared_payload, shared_backing, shared_w2, shared_s2, payload, scales, partial_bf16,
-                )
-        else:
-            shared_nz: pl.Tensor[shared_w2.shape, pl.FP8E4M3FN, pl.NZ] = shared_w2[:]
-            with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_moe", sync_start=True, allow_early_resolve=True):
-                payload, scales, partial_bf16 = mega_moe(
-                    x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
-                    shared_payload, shared_backing, shared_nz, shared_s2, payload, scales, partial_bf16,
-                )
+        with pl.spmd(pl.system.available_cluster_count(), name_hint="mega_moe_nz", sync_start=True, allow_early_resolve=True):
+            mega_moe_nz(
+                x, backing, w13, s13, w2, s2, active_experts, count, coefficients,
+                shared_payload, shared_backing, shared_w2, shared_s2, payload, scales, partial_bf16,
+            )
     if skip_moe_mesh:
         mesh_done = pl.system.task_invalid()
     elif emit_collapse:
@@ -256,8 +245,7 @@ def _shared_weights(shared):
 
 def _routed_weights(routed, expert):
     w13, s13, w2, s2 = (bank[expert] for bank in routed)
-    if ROUTED_NZ:
-        w13, w2 = unpack_routed_nz(w13, w2)
+    w13, w2 = unpack_routed_nz(w13, w2)
     gate, up = unpack_fp4_w13_lanes(w13)
     k, n = gate.shape
     sg, su = split_w13(unpack_mx_b_scale(s13.reshape(k // MX_GROUP, 2 * n)))
@@ -497,13 +485,13 @@ def build_tensor_specs():
             return codes, F.pad(scales, (0, pad), value=127)
 
         w1, s1 = gate_up()
-        w2 = small_fp4_panels((*prefix, MOE_INTER_LOCAL, D), OUT_TILE, (0, 0, 0, pad))
+        # The NZ packer consumes 256-column checkpoint panels.
+        w2 = small_fp4_panels((*prefix, MOE_INTER_LOCAL, D), 256, (0, 0, 0, pad))
         s2 = torch.randint(119, 123, (*prefix, MOE_INTER_LOCAL // MX_GROUP, D), dtype=torch.uint8)
         s2 = F.pad(s2, (0, 0, 0, pad // MX_GROUP), value=127)
         w3, s3 = gate_up()
         w13 = pack_fp4_w13_lanes(w1, w3)
-        if ROUTED_NZ:
-            w13, w2 = pack_routed_nz(w13, w2)
+        w13, w2 = pack_routed_nz(w13, w2)
         return {
             "w13": w13,
             "s13": pack_mx_b_scale_banks(interleave_w13(s1, s3)).view(torch.float8_e8m0fnu),

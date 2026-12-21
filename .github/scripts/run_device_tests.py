@@ -25,7 +25,7 @@ def run_case(file, platform, log, slots):
     source = Path(file).read_text()
     count = re.search(r"#\s*ci:\s*devices=(\d+)", source)
     devices = int(count[1]) if count else 1
-    if devices not in (1, 2):
+    if devices not in (1, 2) and not (platform == "a5" and devices == 8):
         raise ValueError(f"invalid device count in {file}")
     # Entries that drive the runtime themselves need the allocation for their whole CLI.
     tree = ast.parse(source, filename=file)

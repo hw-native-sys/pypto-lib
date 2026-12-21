@@ -346,7 +346,7 @@ if __name__ == "__main__":
 
     from golden import run
 
-    from .config import LOCAL_H, TP_SIZE
+    from .config import LOCAL_H, add_tp_arguments
     from .decode_indexer import deepseek_select_attention
     from .qkv_proj_rope import HEAD_DIM, Q_LORA, ROPE_DIM, query_topk
     from .validation import operator_specs
@@ -371,7 +371,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("-d", "--device", type=int, default=0)
-    parser.add_argument("--tp", type=int, choices=(2, 4, 8), default=TP_SIZE)
+    add_tp_arguments(parser)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", default=None)
     args = parser.parse_args()
