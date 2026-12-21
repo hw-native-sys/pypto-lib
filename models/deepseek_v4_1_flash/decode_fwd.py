@@ -1103,8 +1103,8 @@ def l2_decode_fwd(
     shared_w2: pl.Tensor[[WEIGHT_BANK_SIZE, MOE_INTER, D], pl.FP8E4M3FN],
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     moe_workspace: pld.DistributedTensor,
-    moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
-    attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    local_moe_tokens: pl.Scalar[pl.INT32],
+    attention_count: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
     wo_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // 64), D], pl.INT16],
     routed_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (N_LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0],
@@ -1122,8 +1122,6 @@ def l2_decode_fwd(
     state_cache_pool: pl.InOut[pl.Tensor[[FWD_STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
     dspark_target_hidden: pl.Out[pl.Tensor[[T_DYN, DSPARK_MAIN_IN], pl.BF16]],
 ) -> None:
-    local_moe_tokens = pl.read(moe_num_tokens, [rank])
-    attention_count = pl.read(attention_num_tokens, [rank])
     # The decode workspace uses padded residuals. The per-rank counters specify the active rows.
     x_hc = pl.reshape(x_hc, [MOE_TOKENS, HC_MULT, D])
     pre_mix = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT])
@@ -1311,6 +1309,10 @@ def l3_decode_fwd(
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
+        # Attention and MoE can have different active prefixes, including idle ranks.
+        attention_count = pl.read(attention_num_tokens, [rank])
+        local_moe_tokens = pl.read(moe_num_tokens, [rank])
+        bucket = pl.cast(attention_count, pl.INT64) * (MOE_TOKENS + 1) + local_moe_tokens
         l2_decode_fwd(
             engram_ids[rank], engram_scales, engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
@@ -1335,14 +1337,13 @@ def l3_decode_fwd(
             correction_bias[rank], routed_w1[rank], routed_w2[rank],
             routed_w3[rank], shared_w1[rank], shared_w2[rank],
             shared_w3[rank],
-            moe_workspace, moe_num_tokens,
-            attention_num_tokens, rank, wo_b_scale[rank],
+            moe_workspace, local_moe_tokens, attention_count, rank, wo_b_scale[rank],
             routed_w1_scale[rank], routed_w2_scale[rank], routed_w3_scale[rank],
             shared_w1_scale[rank], shared_w2_scale[rank], shared_w3_scale[rank], x_hc[rank],
             pre_mix[rank],
             window_cache_pool[rank], compressed_cache_pool[rank], index_cache_pool[rank],
             index_cache_scale_pool[rank], state_cache_pool[rank], dspark_target_hidden[rank],
-            device=rank,
+            worker=rank, outer_calendar_hash=bucket,
         )
 
 

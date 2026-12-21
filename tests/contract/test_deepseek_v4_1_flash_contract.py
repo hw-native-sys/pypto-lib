@@ -76,9 +76,11 @@ def test_rank_signature_and_pinned_layout(layout):
         assert sys.argv is argv
         program = inspect.signature(fused.l2_decode_fwd_dspark._func).parameters
         kernel = inspect.signature(fused.l2_decode_fwd_dspark_kernel._func).parameters
-        assert program.keys() - kernel.keys() == {"moe_num_tokens", "attention_num_tokens"}
+        assert program.keys() - kernel.keys() == {"group_rows"}
+        for key in ("local_moe_tokens", "attention_count"):
+            assert program[key].annotation.dtype == kernel[key].annotation.dtype == DataType.INT32
         assert kernel.keys() - program.keys() == {
-            "local_moe_tokens", "attention_count", "engram_payload_layer14", "engram_scales_layer14",
+            "engram_payload_layer14", "engram_scales_layer14",
         }
         assert len(kernel) == 157
         shapes = {k: tuple(p.annotation.shape) for k, p in kernel.items() if hasattr(p.annotation, "shape")}

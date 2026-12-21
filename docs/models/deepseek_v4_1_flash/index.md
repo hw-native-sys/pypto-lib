@@ -189,7 +189,9 @@ The `l2_decode_fwd_dspark_kernel` entry shares decoding and sampling with
 `l2_decode_fwd_dspark`. It accepts scalar counts for the local rank and the two
 complete Engram tables for layers 1 and 14. Its configuration is EP8, CP1,
 LM-head TP1, 16 request slots, four rows per slot and three draft layers.
-The PROGRAM entry keeps its per-rank count vectors and sharded Engram windows.
+The PROGRAM host reads the count vectors and passes local counts and the TP group row count to L2.
+The TP1 KERNEL derives the group row count locally, keeping one row for idle ranks.
+PROGRAM retains its sharded Engram windows.
 
 Prepare the HBG kernel on the host in an environment with PyPTO, Simpler,
 PTOAS and the A5 toolchain. Run each specialization in a fresh process from

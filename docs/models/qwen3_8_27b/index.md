@@ -23,7 +23,7 @@ against it without a translation table.
 | Linear-attention head dim | 128 for both key and value |
 | Short convolution | depthwise, kernel 4, over all 10240 q/k/v channels |
 | Chunk length | 128 — our tiling choice, not a model constant |
-| Platform | Ascend A2/A3 (`-p a2a3`); A5 serving is not validated |
+| Platform | Ascend A2/A3 (`-p a2a3`) and A5 (`-p a5`) for kernel and model entries. End-to-end serving on A5 remains unvalidated. |
 | Quantization | W8A8 QKV and Z projections with per-channel INT8 weights and per-token INT8 activations. The A/B projections, gated RMSNorm output, and output projection use BF16. |
 
 Grouped-query attention is the shape that matters here: value head `h` reads key
@@ -76,7 +76,7 @@ the block runs them.
 | [solve_tril.py](../../../models/qwen3_8_27b/solve_tril.py) | `(I + A)^-1` per chunk with FP16 cube operands and FP32 accumulation |
 | [wy_fast.py](../../../models/qwen3_8_27b/wy_fast.py) | the WY representation, `W` and `U` |
 | [chunk_h.py](../../../models/qwen3_8_27b/chunk_h.py) | the inter-chunk state recurrence and `V_new` |
-| [chunk_o_pipe.py](../../../models/qwen3_8_27b/chunk_o_pipe.py) | the chunk output, inter-chunk plus intra-chunk, as an explicit cube/vector pipeline |
+| [chunk_o_pipe.py](../../../models/qwen3_8_27b/chunk_o_pipe.py) | the sum of the decayed state projection and causal intra-chunk attention |
 | [quant_x.py](../../../models/qwen3_8_27b/quant_x.py) | per-token int8 quantisation of the hidden states, shared by the projections that read them |
 | [in_proj_qkv.py](../../../models/qwen3_8_27b/in_proj_qkv.py) | hidden states to q, k and v, A8W8 |
 | [in_proj_z.py](../../../models/qwen3_8_27b/in_proj_z.py) | hidden states to the gated norm's gate, A8W8 |
@@ -366,6 +366,16 @@ drawn inputs, the two layout conversions and the acceptance criterion.
 A default invocation runs each entry's own bounded correctness cases, and `--seq-len`
 runs one shape instead. `PYPTO_BENCH=1` turns any of them into a benchmark, and the
 harness prints the median `effective_us`.
+
+[bench.py](../../../models/qwen3_8_27b/bench.py) times all six GDN stages
+individually at 8192 tokens by default. Its total sums the stage means.
+Use `gdn_layer.py` to check the combined output and recurrent state against
+Torch. On an allocated A5 device, run both with
+
+```bash
+python models/qwen3_8_27b/bench.py -p a5 -d "$TASK_DEVICE"
+python models/qwen3_8_27b/gdn_layer.py -p a5 -d "$TASK_DEVICE" --seq-len 512 --packed --resume
+```
 
 Around those six, `reference.py` carries the whole block: the four projections, the
 depthwise convolution, the qk-norm and gate, the gated RMSNorm and `out_proj`, read

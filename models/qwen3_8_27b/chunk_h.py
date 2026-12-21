@@ -51,7 +51,6 @@ VAL_WIDTH = H * D
 AIV_LANES = 2
 ROW_TILE = CHUNK_TILE // AIV_LANES
 STATE_TILE = D // AIV_LANES
-HANDOFF_TILE = 64       # value rows per transpose step of the decode hand-off
 
 # validation
 # One chunk, the cross-chunk recurrence, then four chunks over two sequences. The token
@@ -100,19 +99,9 @@ def _gdn_chunk_h_final(
     w_flat = pl.reshape(w, [t_dim, VAL_WIDTH])
     u_flat = pl.reshape(u, [t_dim, VAL_WIDTH])
     v_flat = pl.reshape(v_new, [t_dim, VAL_WIDTH])
-    fs_2d = pl.reshape(final_state, [pl.tensor.dim(final_state, 0) * H * D, D])
-    seeds = pl.create_tensor([rows * H * D, D], dtype=pl.FP32)
-    published = pl.create_tensor([rows * H * D, D], dtype=pl.FP32)
-    for seed_idx in pl.spmd(rows * H, name_hint="chunk_h_resume"):
-        owner = seed_idx // H
-        hh0 = seed_idx % H
-        state_row = pl.cast(pl.read(state_rows, [owner]), pl.INDEX)
-        crow = seed_idx * D
-        frow = (state_row * H + hh0) * D
-        for v0 in pl.range(0, D, HANDOFF_TILE):
-            seed_band = fs_2d[frow + v0 : frow + v0 + HANDOFF_TILE, 0:D]
-            seeds[crow : crow + D, v0 : v0 + HANDOFF_TILE] = pl.transpose(seed_band, 0, 1)
-
+    pool_rows = pl.tensor.dim(final_state, 0)
+    flat_pool_rows = pool_rows * H * D
+    fs_2d = pl.reshape(final_state, [flat_pool_rows, D])
     for work in pl.spmd(rows * H, name_hint="chunk_h",
                       optimizations=[pl.cross_core_slot(slot_num=1)]):
         owner = work // H
@@ -122,9 +111,11 @@ def _gdn_chunk_h_final(
             start = 0
         else:
             start = pl.cast(pl.read(row_ends, [owner - 1]), pl.INDEX)
+        state_row = pl.cast(pl.read(state_rows, [owner]), pl.INDEX)
+        frow = (state_row * H + hh) * D
         for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
-            row_start = work * D + lane * STATE_TILE
-            s0 = seeds[row_start : row_start + STATE_TILE, 0:D]
+            k0 = lane * STATE_TILE
+            s0 = pl.transpose(fs_2d[frow : frow + D, k0 : k0 + STATE_TILE], 0, 1)
         for c, (s_cur,) in pl.range((end - start) // CHUNK_TILE, init_values=(s0,)):
             t0 = start + c * CHUNK_TILE
             if c > 0 and pl.read(row_base, [t0]) == t0:
@@ -134,7 +125,10 @@ def _gdn_chunk_h_final(
             row = ((t0 // CHUNK_TILE) * H + hh) * D
             d0 = hh * D
             dg0 = (hh // GRP) * D
-            g_last = pl.read(g_sum, [hh, t0 + CHUNK_TILE - 1])
+            # Stage the cube-written decay through UB before the scalar read on reused scratch.
+            for _ in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                g_tail = g_sum[hh : hh + 1, t0 + CHUNK_TILE - ROW_TILE : t0 + CHUNK_TILE]
+                g_last = pl.read(g_tail, [0, ROW_TILE - 1])
 
             for state_aiv in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
                 sr0 = state_aiv * STATE_TILE
@@ -176,18 +170,8 @@ def _gdn_chunk_h_final(
                 s_next = pl.add(pl.row_expand_mul(s_cur, decay), pl.aiv_shard(kv))
             s_end, = pl.yield_(s_next)
         for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
-            row_start = work * D + lane * STATE_TILE
-            published[row_start : row_start + STATE_TILE, 0:D] = s_end
-
-    for out_idx in pl.spmd(rows * H, name_hint="chunk_h_handoff"):
-        owner = out_idx // H
-        hh2 = out_idx % H
-        state_row = pl.cast(pl.read(state_rows, [owner]), pl.INDEX)
-        crow = out_idx * D
-        frow = (state_row * H + hh2) * D
-        for v0 in pl.range(0, D, HANDOFF_TILE):
-            band = pl.slice(published, [D, HANDOFF_TILE], [crow, v0])
-            fs_2d[frow + v0 : frow + v0 + HANDOFF_TILE, 0:D] = pl.transpose(band, 0, 1)
+            k0 = lane * STATE_TILE
+            fs_2d[frow : frow + D, k0 : k0 + STATE_TILE] = pl.transpose(s_end, 0, 1)
     return final_state, state, v_new
 
 

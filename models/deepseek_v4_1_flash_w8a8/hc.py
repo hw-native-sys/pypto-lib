@@ -1468,7 +1468,7 @@ def hc_post_collapse_block(
     """Mix one Decode tile and collapse its four FP32 streams."""
     t = block // (D // d_tile)
     d0 = (block % (D // d_tile)) * d_tile
-    x_tile = pl.cast(pl.load(sublayer, [t, d0], [1, d_tile]), pl.FP32)
+    x_tile = pl.tile.cast(pl.load(sublayer, [t, d0], [1, d_tile]), pl.FP32)
     return hc_post_collapse_tile(
         x_tile, residual_flat, post_mix, residual_mix_flat, output_flat,
         t, d0, incoming, collapsed, d_tile,

@@ -111,7 +111,7 @@ def build_kernel(m: int = BENCH_SEQ, k: int = HIDDEN, n: int = INTER, name: str 
         else:
             blocks = patches
         for blk in pl.spmd(blocks, name_hint=name,
-                           optimizations=[pl.cross_core_slot(slot_num=ring_slots, local_slot_num=1)],
+                           optimizations=[pl.cross_core_slot(slot_num=ring_slots)],
                            allow_early_resolve=EARLY_RESOLVE):
             if cluster_capped:
                 stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
@@ -173,7 +173,7 @@ def build_kernel(m: int = BENCH_SEQ, k: int = HIDDEN, n: int = INTER, name: str 
         else:
             blocks = patches
         for blk in pl.spmd(blocks, name_hint=name,
-                           optimizations=[pl.cross_core_slot(slot_num=ring_slots, local_slot_num=1)],
+                           optimizations=[pl.cross_core_slot(slot_num=ring_slots)],
                            allow_early_resolve=EARLY_RESOLVE):
             if cluster_capped:
                 stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)

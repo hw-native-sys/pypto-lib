@@ -313,6 +313,7 @@ def build_l3_kernel(batch: int, *, max_pages: int, kv_rows: int, state_count: in
             state_rows, block_tables, seq_lens, tail_mask,
             conv_state, final_state, k_pages, v_pages,
             residual_out, mlp_out, group_start,
+            worker=0,
         )
 
     return l3_decode_fwd

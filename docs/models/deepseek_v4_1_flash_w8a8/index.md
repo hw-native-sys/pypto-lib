@@ -49,6 +49,13 @@ Size the compressed history pool with
 Reserve the sentinel page in both pools. Compressed and Indexer tables
 continue to address the full history.
 
+Use four equal history banks for direct Prefill-to-Decode reuse. A
+dedicated Prefill worker may use five equal banks for compressed KV,
+Indexer K and their scales. Each C2A source occupies one of the first
+three banks. C1A spans the last two as one contiguous region. Transfer
+each source by logical page into Decode's own buffers and page tables.
+Flattening all five banks would change the offsets Decode computes.
+
 To prepare Engram lookup rows, use `engram_token_windows` with the
 compressed tokens for each request, its preceding tokens and the compressed
 padding ID. Concatenate requests in graph row order and call

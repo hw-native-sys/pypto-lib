@@ -1036,17 +1036,19 @@ def l2_decode_fwd_dspark(
             [0, 0],
             engram_clear_counts_2d,
         )
+    engram_released = pl.array.create(1, pl.TASK_ID)
     _lookup_rows_hccs(
         engram_ids, engram_payload, engram_scales,
         engram_req_ids, engram_out_win, engram_out_slots,
         engram_req_arrived, engram_resp_arrived, engram_done_arrived,
-        engram_lookup, attention_num_tokens, engram_clear_counts, rank,
+        engram_lookup, attention_num_tokens, engram_clear_counts, rank, engram_released,
     )
 
     # 3. 40-layer Target verify forward (capturing L37-39 taps into target_hidden).
     compressed_token_rope_cos = pl.create_tensor([DECODE_CAPACITY, ROPE_HALF], dtype=pl.FP32)
     compressed_token_rope_sin = pl.create_tensor([DECODE_CAPACITY, ROPE_HALF], dtype=pl.FP32)
     encoder_hidden, encoder_pre_mix, token_cos, token_sin = decode_encoder(
+        engram_released,
         engram_lookup, engram_wkv, engram_weight, engram_rotation,
         target_x_hc, target_pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
