@@ -492,8 +492,8 @@ __aicore__ inline void save_hidden(args_t views, int worker) {
     // Keep the A5 TCOLSUM order x0 + (x1 + x2) + x3 and CAST_RINT.
     using namespace mesh;
     const int lane = worker % 8, token = worker / 8;
-    const int width = lane < 4 ? 768 : 512;
-    const int start = (lane < 4 ? lane * 3 : lane * 2 + 4) * 256;
+    const int width = row_blocks(lane) * 256;
+    const int start = row_strip(lane) * 256;
     auto dst = arg<bfloat16_t>(views, 3) + views[4] + token * 15360 + start;
     auto x = (__ubuf__ float *)folded;
     auto y = (__ubuf__ bfloat16_t *)rms_bf;

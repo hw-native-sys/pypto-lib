@@ -21,6 +21,16 @@ constexpr int folded = received + 8 * P * 2, collapsed = folded + 4 * P * 4, sta
 constexpr int post = coeff, mix = post + 64, pre = mix + 64;
 using remote = __gm__ uint32_t *;
 
+// A pair of lanes consumes one 1280-column reply group. The first
+// lane folds two 256-column tiles and the second folds three. Hidden
+// capture and RMSNorm use the same tile numbers as the residual fold.
+__aicore__ inline int row_strip(int lane) {
+    return lane * 2 + lane / 2;
+}
+__aicore__ inline int row_blocks(int lane) {
+    return 2 + (lane & 1);
+}
+
 #ifdef STACK_MESH_TRACE
 // In the DFX invocation only, keep the eight counters in one private
 // UB line until the existing retirement fence. Avoid an extra GM write
@@ -225,12 +235,11 @@ __aicore__ inline void map_row(__ubuf__ bfloat16_t *x, __ubuf__ bfloat16_t *gamm
         vlds(pairs, partial, 0, NORM);
         vector_f32 a, b;
         vdintlv(a, b, pairs, pairs);
-        // The first four producers own three 256-column blocks each,
-        // the next four own two. Each nibble selects the active
-        // pairs in one 32-byte region, preserving column order.
+        // Each producer writes two or three consecutive 256-column
+        // tiles. Compact the pairs in increasing column order.
         auto first32 = pset_b32(PAT_VL32);
         vector_s32 flags, bits, bit;
-        vbr(flags, int32_t(0x33337777));
+        vbr(flags, int32_t(0x73737373));
         vbr(bit, 1);
         vshl(bits, bit, row_ids, first32, MODE_ZEROING);
         vand(bits, bits, flags, first32, MODE_ZEROING);
@@ -284,8 +293,8 @@ __aicore__ inline void normalize_row(args_t a, int worker, int rows, bool save) 
     const int token = worker / 8, lane = worker % 8;
     if (token >= rows)
         return;
-    const int strip = lane < 4 ? 3 * lane : 2 * lane + 4;
-    const int blocks = lane < 4 ? 3 : 2;
+    const int strip = row_strip(lane);
+    const int blocks = row_blocks(lane);
     const int width = blocks * 256, start = token * D + strip * 256;
     auto ctrl = get_ctrl();
     set_ctrl(sbitset1(ctrl, 60));
@@ -552,8 +561,8 @@ __aicore__ inline void begin_fold(args_t args, int worker) {
     if (token >= (int)args[11])
         return;
     static_assert(pre + 16 < 32768 && residual > size_row);
-    const int start = (lane < 4 ? lane * 3 : lane * 2 + 4) * 256;
-    const int width = (lane < 4 ? 3 : 2) * 256;
+    const int start = row_strip(lane) * 256;
+    const int width = row_blocks(lane) * 256;
     const int pos = token * 4 * D + start;
     copy_gm_to_ubuf_align_v2((row)residual, (bytes)(arg<float>(args, 1) + pos), 0, 4, width * 4, 0, 0, false,
                              0, D * 4, P * 4);
@@ -581,8 +590,8 @@ __aicore__ inline void kernel(args_t args) {
     if (peer >= 0)
         send_row(args, bank, token, peer, epoch);
 #endif
-    const int blocks = lane < 4 ? 3 : 2;
-    const int strip = lane < 4 ? lane * 3 : lane * 2 + 4;
+    const int blocks = row_blocks(lane);
+    const int strip = row_strip(lane);
     const int start = strip * 256, width = blocks * 256;
     const int pos = token * 4 * D + start;
 #ifdef MESH_LIBRARY
