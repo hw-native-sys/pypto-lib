@@ -18,6 +18,7 @@ from .config import (
     DECODE_SEQ,
     DSPARK_DRAFT_LAYERS,
     DSPARK_QUERY_WIDTH,
+    FIXED_ACCEPT,
     MIN_DRAFT_TABLE_PAGES,
     MIN_WINDOW_TABLE_PAGES,
     FLASH,
@@ -272,14 +273,18 @@ def decode_accept(
                         count = pl.read(meta_row, [0, STATE_DRAFT_COUNT])
                         count = pl.max(pl.min(count, width - 1), 0)
                         matched = pl.cast(0, pl.INT32)
-                        still_matching = pl.cast(1, pl.INT32)
-                        for offset in pl.range(DSPARK_QUERY_WIDTH):
-                            if offset < count and still_matching == 1:
-                                decision = pl.read(sampled_ids, [request * ROWS + offset, 1])
-                                if decision == 1:
-                                    matched = pl.cast(offset + 1, pl.INT32)
-                                else:
-                                    still_matching = pl.cast(0, pl.INT32)
+                        if FIXED_ACCEPT > 0:
+                            # The initial anchor has no proposals. Keep the sample at the prefix boundary.
+                            matched = pl.min(count, FIXED_ACCEPT - 1)
+                        else:
+                            still_matching = pl.cast(1, pl.INT32)
+                            for offset in pl.range(DSPARK_QUERY_WIDTH):
+                                if offset < count and still_matching == 1:
+                                    decision = pl.read(sampled_ids, [request * ROWS + offset, 1])
+                                    if decision == 1:
+                                        matched = pl.cast(offset + 1, pl.INT32)
+                                    else:
+                                        still_matching = pl.cast(0, pl.INT32)
                         accepted = pl.cast(matched + 1, pl.INT32)
                         next_token = pl.cast(pl.read(sampled_ids, [request * ROWS + matched, 0]), pl.INT64)
                         element_state_tokens = pl.tile.create([1, 4], pl.INT64)
@@ -316,6 +321,10 @@ def decode_accept(
                 position = pl.cast(0, pl.INT32)
                 if offset < accepted:
                     token = pl.read(sampled_ids, [work, 0])
+                    if FIXED_ACCEPT > 0:
+                        if offset < accepted - 1:
+                            slot = pl.read(slot_ids, [request])
+                            token = pl.cast(pl.read(state_tokens, [slot, offset + 1]), pl.INT32)
                     position = pl.cast(anchor + offset, pl.INT32)
                 ids_tile = pl.tile.create([1, 8], pl.INT32)
                 pl.tile.write(ids_tile, [0, 0], token)
