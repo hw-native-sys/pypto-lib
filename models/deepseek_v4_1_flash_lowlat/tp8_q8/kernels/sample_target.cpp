@@ -86,40 +86,15 @@ __aicore__ inline void publish(args_t a, bytes win, int tile, int lane) {
     rendezvous(worker, rank, ctx, win + Notice, arg<uint32_t>(a, target_arg::Status), ticket);
 }
 
-// Each lane retains the filtered logits from one residue class of
-// 640-column blocks. A row with a near-zero temperature needs the
-// first unfiltered maximum in vocabulary order.
-__aicore__ inline void prepare(fp x, int lane, int blocks, float peak, bool stochastic) {
+// The stochastic path consumes every filtered weight in token order.
+__aicore__ inline void prepare(fp x, int blocks) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
-        if (stochastic) {
-            for (uint16_t i = 0; i < blocks * 10; ++i) {
-                vector_f32 u;
-                vlds(u, x, i * 64, NORM);
-                vexp(u, u, all, MODE_ZEROING);
-                vsts(u, x, i * 64, NORM_B32, all);
-            }
-        } else {
-            vector_f32 best;
-            vector_s32 id, idx, found;
-            vbr(best, peak);
-            vbr(found, (int32_t)V);
-            vci(id, 0, INC_ORDER);
-            vadds(id, id, lane * filter::Block, all, MODE_ZEROING);
-            for (uint16_t i = 0; i < blocks; ++i) {
-                for (uint16_t j = 0; j < 10; ++j) {
-                    vector_f32 u;
-                    MaskReg match;
-                    vlds(u, x, i * filter::Block + j * 64, NORM);
-                    vcmp_eq(match, u, best, all);
-                    vsel(idx, id, found, match);
-                    vmin(found, found, idx, all, MODE_ZEROING);
-                    vadds(id, id, 64, all, MODE_ZEROING);
-                }
-                vadds(id, id, 7 * filter::Block, all, MODE_ZEROING);
-            }
-            vcmin(found, found, all, MODE_ZEROING);
-            vsts(found, (__ubuf__ int32_t *)Local, 0, ONEPT_B32, pset_b32(PAT_VL1));
+        for (uint16_t i = 0; i < blocks * 10; ++i) {
+            vector_f32 u;
+            vlds(u, x, i * 64, NORM);
+            vexp(u, u, all, MODE_ZEROING);
+            vsts(u, x, i * 64, NORM_B32, all);
         }
     }
 }
@@ -229,44 +204,62 @@ __aicore__ inline void verify(args_t a, bytes win, int worker) {
         veto(arg<uint32_t>(a, target_arg::Status));
         has = false;
     }
+    dcci((__gm__ void *)ts, cache_line_t::SINGLE_CACHE_LINE);
+    if (!(ts[0] >= 1.e-5f)) {
+        // This rank owns a complete rounded BF16 row. Let each lane read
+        // just its own consecutive vocabulary interval. The last interval
+        // has 256 entries. The original decision ticket still serves all ranks.
+        constexpr int Width = 2048;
+        static_assert(V == 63 * Width + 256 && Partial + 64 * Record <= Mass);
+        const int width = worker == 63 ? 256 : Width;
+        to_ub(Weights, win + worker * Width * 2, width * 2);
+        order<PIPE_MTE2, PIPE_V>();
+        peak_pair<false>((fp)Weights, nullptr, (__ubuf__ uint32_t *)Local, worker * Width, width);
+        order<PIPE_V, PIPE_MTE3>();
+        to_gm(win + Partial + worker * Record, Local, 1, 8, 8);
+        sync_vector<14>();
+        int best = V;
+        if (!worker) {
+            order<PIPE_S, PIPE_MTE2>();
+            to_ub(Sums, win + Partial, 64 * Record);
+            order<PIPE_MTE2, PIPE_V>();
+            peak_of_pairs<64>((__ubuf__ uint32_t *)Sums, (__ubuf__ uint32_t *)Local);
+            order<PIPE_V, PIPE_S>();
+            best = ((volatile __ubuf__ int32_t *)Local)[1];
+        }
+        distribute(a, win, r, worker, best, has ? (best == id ? 1 : -1) : 0);
+        return;
+    }
     auto prior = arg<float>(a, target_arg::State) + (has ? start : 0);
     auto weights = arg<float>(a, target_arg::Scratch) + r * V;
     auto src = win + lane * filter::Block * 2;
-    const float peak = filter::process<true>(worker, src, win + Scratch, ts, ks, ps).peak;
-    const bool stochastic = ts[0] >= 1.e-5f;
+    filter::process<true>(worker, src, win + Scratch, ts, ks, ps);
     order<PIPE_V, PIPE_S>();
-    if (stochastic) {
-        const auto part = filter::stripe(worker);
-        const int begin = part.begin, blocks = part.count;
-        const int ub = filter::X + begin * filter::Block * 4;
-        prepare((fp)(uint64_t)ub, lane, blocks, peak, true);
-        order<PIPE_V, PIPE_MTE3>();
-        to_gm((bytes)(weights + (8 * begin + lane) * filter::Block), ub, blocks, filter::Block * 4,
-              8 * filter::Block * 4);
-    } else if (worker < 8) {
-        prepare((fp)filter::X, lane, 25 + int(lane < 2), peak, false);
-        order<PIPE_V, PIPE_MTE3>();
-    }
+    const auto part = filter::stripe(worker);
+    const int begin = part.begin, blocks = part.count;
+    const int ub = filter::X + begin * filter::Block * 4;
+    prepare((fp)(uint64_t)ub, blocks);
+    order<PIPE_V, PIPE_MTE3>();
+    to_gm((bytes)(weights + (8 * begin + lane) * filter::Block), ub, blocks, filter::Block * 4,
+          8 * filter::Block * 4);
     sync_vector<14>();
     order<PIPE_S, PIPE_MTE2>();
     float p = 0.f, q = 0.f;
     const int first = worker * 8 * 256, n = worker == 63 ? 1 : 8;
-    if (stochastic) {
-        if (worker < 8) {
-            copy_gm_to_ubuf_align_v2((row)0, (bytes)(weights + lane * E), 0, Chunks, E * 4, 0, 0, false, 0,
-                                     8 * E * 4, E * 4);
-            order<PIPE_MTE2, PIPE_V>();
-            normalizer((fp)0, (fp)Local);
-            order<PIPE_V, PIPE_MTE3>();
-        }
-        to_ub(Weights, (bytes)(weights + first), n * 256 * 4);
-        if (has) {
-            to_ub(ProposalRow, (bytes)(prior + first), n * 256 * 4);
-            p = filter::key(ld_dev((bits)(weights + id), 0));
-            q = filter::key(ld_dev((bits)(prior + id), 0));
-        }
-        order<PIPE_S, PIPE_MTE3>();
+    if (worker < 8) {
+        copy_gm_to_ubuf_align_v2((row)0, (bytes)(weights + lane * E), 0, Chunks, E * 4, 0, 0, false, 0,
+                                 8 * E * 4, E * 4);
+        order<PIPE_MTE2, PIPE_V>();
+        normalizer((fp)0, (fp)Local);
+        order<PIPE_V, PIPE_MTE3>();
     }
+    to_ub(Weights, (bytes)(weights + first), n * 256 * 4);
+    if (has) {
+        to_ub(ProposalRow, (bytes)(prior + first), n * 256 * 4);
+        p = filter::key(ld_dev((bits)(weights + id), 0));
+        q = filter::key(ld_dev((bits)(prior + id), 0));
+    }
+    order<PIPE_S, PIPE_MTE3>();
     if (worker < 8)
         to_gm(win + Partial + worker * 32, Local, 1, 4, 4);
     sync_vector<15>();
@@ -275,30 +268,21 @@ __aicore__ inline void verify(args_t a, bytes win, int worker) {
     order<PIPE_MTE2, PIPE_S>();
     bool accepted = false;
     int answer = V;
-    if (stochastic) {
-        float z = 0.f;
-        for (int j = 0; j < 8; ++j)
-            z += ((field)Sums)[j * 8];
-        accepted = has && uniform(seed, pos, Accept) * (z * q) < p;
-        if (!accepted) {
-            order<PIPE_S, PIPE_V>();
-            tile_masses((fp)Weights, (fp)ProposalRow, (fp)Parts, (fp)Totals, n, z, has);
-            order<PIPE_V, PIPE_MTE3>();
-            if (has)
-                to_gm((bytes)(weights + first), Weights, 1, n * 256 * 4, n * 256 * 4);
-            to_gm(win + Mass + worker * 32, Totals, 1, 32, 32);
-        } else
-            answer = id;
-    } else {
-        for (int i = 0; i < 8; ++i) {
-            int v = ((volatile __ubuf__ int32_t *)Sums)[i * 8];
-            if (v < answer)
-                answer = v;
-        }
-        accepted = has && answer == id;
-    }
+    float z = 0.f;
+    for (int j = 0; j < 8; ++j)
+        z += ((field)Sums)[j * 8];
+    accepted = has && uniform(seed, pos, Accept) * (z * q) < p;
+    if (!accepted) {
+        order<PIPE_S, PIPE_V>();
+        tile_masses((fp)Weights, (fp)ProposalRow, (fp)Parts, (fp)Totals, n, z, has);
+        order<PIPE_V, PIPE_MTE3>();
+        if (has)
+            to_gm((bytes)(weights + first), Weights, 1, n * 256 * 4, n * 256 * 4);
+        to_gm(win + Mass + worker * 32, Totals, 1, 32, 32);
+    } else
+        answer = id;
     sync_vector<14>();
-    if (!worker && stochastic && !accepted) {
+    if (!worker && !accepted) {
         order<PIPE_S, PIPE_MTE2>();
         to_ub(Sums, win + Mass, 2048);
         order<PIPE_MTE2, PIPE_S>();

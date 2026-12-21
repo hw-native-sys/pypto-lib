@@ -60,6 +60,100 @@ __aicore__ inline float uniform(uint32_t seed, uint32_t position, uint32_t strea
     uint32_t bits23 = ((x ^ (x >> 16)) & 0x7fffffffu) >> 8;
     return (float(bits23) + .5f) * (1.f / 8388608.f);
 }
+
+// The last panel of a vocabulary shard still has 288 live columns.
+// Keep the first maximum within a panel and break ties across panels
+// by global token ID. A candidate occupies its own 32-byte GM line.
+constexpr int Record = 32;
+template <bool Markov>
+__aicore__ inline void peak_pair(fp base, fp adjust, __ubuf__ uint32_t *result, int offset, int width) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        auto one = pset_b32(PAT_VL1);
+        vector_s32 ids, best_id, token;
+        vector_f32 best, peak, goal;
+        vci(ids, 0, INC_ORDER);
+        vbr(best, -3.4028234663852886e38f);
+        vbr(best_id, 0);
+        const uint16_t parts = Markov ? 8 : width / 64;
+        for (uint16_t i = 0; i < parts; ++i) {
+            vector_bf16 rounded;
+            vector_f32 x;
+            if constexpr (Markov) {
+                vector_f32 logits, delta;
+                vlds(logits, base, i * 64, NORM);
+                vcvt(rounded, logits, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(x, rounded, all, PART_EVEN);
+                vlds(delta, adjust, i * 64, NORM);
+                vadd(x, x, delta, all, MODE_ZEROING);
+            } else {
+                vlds(rounded, (__ubuf__ bfloat16_t *)base, i * 64, UNPK_B16);
+                vcvt(x, rounded, all, PART_EVEN);
+            }
+            MaskReg better;
+            if constexpr (Markov) {
+                MaskReg live;
+                vcmps_lt(live, ids, width, all);
+                vcmp_gt(better, x, best, live);
+            } else {
+                vcmp_gt(better, x, best, all);
+            }
+            vsel(best, x, best, better);
+            vsel(best_id, ids, best_id, better);
+            vadds(ids, ids, 64, all, MODE_ZEROING);
+        }
+        vcmax(peak, best, all, MODE_ZEROING);
+        vdup(goal, peak, all, POS_LOWEST, MODE_ZEROING);
+        MaskReg match;
+        vcmp_eq(match, best, goal, all);
+        vcmin(token, best_id, match, MODE_ZEROING);
+        vadds(token, token, offset, one, MODE_ZEROING);
+        vsts((vector_u32 &)peak, result, 0, ONEPT_B32, one);
+        vsts((vector_u32 &)token, result, 1, ONEPT_B32, one);
+    }
+}
+
+// Candidates arrive in increasing vocabulary order. Each register lane
+// keeps the earliest equal score across all contiguous groups of 64.
+template <int Count>
+__aicore__ inline void peak_of_pairs(__ubuf__ uint32_t *input, __ubuf__ uint32_t *result) {
+    static_assert(Count == 8 || Count == 32 || Count == 64 || Count == 256);
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        auto one = pset_b32(PAT_VL1);
+        auto live = pset_b32(PAT_ALL);
+        if constexpr (Count == 8)
+            live = pset_b32(PAT_VL8);
+        if constexpr (Count == 32)
+            live = pset_b32(PAT_VL32);
+        vector_s32 ids, token;
+        vector_u32 offsets;
+        vector_f32 best, peak, goal;
+        vci((vector_s32 &)offsets, 0, INC_ORDER);
+        vshls(offsets, offsets, (uint16_t)3, live, MODE_ZEROING);
+        vgather2((vector_u32 &)best, input, offsets, live);
+        vgather2((vector_u32 &)ids, input + 1, offsets, live);
+#pragma unroll
+        for (uint16_t i = 1; i < (Count + 63) / 64; ++i) {
+            vector_f32 next;
+            vector_s32 t;
+            vgather2((vector_u32 &)next, input + 512 * i, offsets, live);
+            vgather2((vector_u32 &)t, input + 512 * i + 1, offsets, live);
+            MaskReg wins;
+            vcmp_gt(wins, next, best, live);
+            vsel(best, next, best, wins);
+            vsel(ids, t, ids, wins);
+        }
+        vcmax(peak, best, live, MODE_ZEROING);
+        vdup(goal, peak, live, POS_LOWEST, MODE_ZEROING);
+        MaskReg match;
+        vcmp_eq(match, best, goal, live);
+        vcmin(token, ids, match, MODE_ZEROING);
+        vsts((vector_u32 &)peak, result, 0, ONEPT_B32, one);
+        vsts((vector_u32 &)token, result, 1, ONEPT_B32, one);
+    }
+}
+
 constexpr int E = 808, Chunks = 20;
 static_assert(Vocab == Chunks * 8 * E);
 // The canonical normalizer adds twenty 8x808 tiles, then reduces
@@ -784,6 +878,8 @@ struct RowResult {
     float peak;
     bool singleton;
 };
+// Only positive-temperature rows need a dense distribution. The caller
+// checks this row's temperature before entering the cooperative search.
 template <bool Packed>
 __aicore__ inline RowResult process(int worker, bytes src, bytes space, __gm__ float *ts, __gm__ int32_t *ks,
                                     __gm__ float *ps) {
@@ -797,8 +893,7 @@ __aicore__ inline RowResult process(int worker, bytes src, bytes space, __gm__ f
     dcci((__gm__ void *)ps, cache_line_t::SINGLE_CACHE_LINE);
     // The 64 workers share one row. The target uses this rank's
     // row parameters. The single-request Markov stream uses row zero.
-    const bool live = ts[0] >= 1.e-5f;
-    const float temp = live ? ts[0] : 1.f;
+    const float temp = ts[0];
     const float p = ps[0];
     const int k = ks[0];
     order<PIPE_MTE2, PIPE_V>();
@@ -819,9 +914,9 @@ __aicore__ inline RowResult process(int worker, bytes src, bytes space, __gm__ f
         if (v > peak)
             peak = v;
     }
-    const bool nucleus = live && p > 0.f && p < 1.f;
+    const bool nucleus = p > 0.f && p < 1.f;
     if (Packed || !nucleus)
-        scale<true>((tile)X, (tile)Prob, (tile)Work, blocks, live ? peak : 0.f, temp);
+        scale<true>((tile)X, (tile)Prob, (tile)Work, blocks, peak, temp);
     int retained = Vocab;
     if (nucleus) {
         if constexpr (Packed) {
@@ -861,7 +956,7 @@ __aicore__ inline RowResult process(int worker, bytes src, bytes space, __gm__ f
             retained = filter<false>(space, worker, blocks, p, k, peak_prob);
         }
     }
-    if (live && k > 0 && k < retained) {
+    if (k > 0 && k < retained) {
         order<PIPE_V, PIPE_S>();
         filter<true>(space, worker, blocks, float(k));
     }

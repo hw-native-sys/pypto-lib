@@ -92,25 +92,15 @@ __aicore__ inline void publish(args_t a, bytes win, int worker, int step, uint32
 // The cooperative search leaves the same scores in every probe team.
 // Give each 640-element block to just one worker. Materialize the exact
 // FP32 weights for normalization and the 32-value sums for ordered draws.
-__aicore__ inline void weights(fp data, fp out, int count, float peak, bool sample) {
+__aicore__ inline void weights(fp data, fp out, int count) {
     __VEC_SCOPE__ {
         auto p = pset_b32(PAT_ALL);
         auto lo = pset_b32(PAT_VL32);
         auto one = pset_b32(PAT_VL1);
-        vector_f32 chosen, unit, zero;
-        vbr(chosen, peak);
-        vbr(unit, 1.f);
-        vbr(zero, 0.f);
         for (uint16_t i = 0; i < 10 * count; ++i) {
             vector_f32 x;
             vlds(x, data, i * 64, NORM);
-            if (sample)
-                vexp(x, x, p, MODE_ZEROING);
-            else {
-                MaskReg hit;
-                vcmp_eq(hit, x, chosen, p);
-                vsel(x, unit, zero, hit);
-            }
+            vexp(x, x, p, MODE_ZEROING);
             vsts(x, data, i * 64, NORM_B32, p);
         }
         mem_bar(VST_VLD);
@@ -125,14 +115,14 @@ __aicore__ inline void weights(fp data, fp out, int count, float peak, bool samp
     }
 }
 
-__aicore__ inline void write_weights(args_t a, bytes win, int worker, int step, float peak, bool sample) {
+__aicore__ inline void write_weights(args_t a, bytes win, int worker, int step) {
     const int lane = worker % 8;
     const auto part = filter::stripe(worker);
     const int begin = part.begin, count = part.count;
     int origin = 8 * begin + lane;
     int ub = filter::X + begin * Block * 4;
     order<PIPE_V, PIPE_S>();
-    weights((fp)(uint64_t)ub, (fp)filter::Work, count, peak, sample);
+    weights((fp)(uint64_t)ub, (fp)filter::Work, count);
     order<PIPE_V, PIPE_MTE3>();
     to_gm((bytes)(arg<float>(a, draft_arg::Scratch) + step * V + origin * Block), ub, count, Block * 4,
           8 * Block * 4);
@@ -308,6 +298,36 @@ __aicore__ inline void publish_singleton(args_t a, int worker, int step, float p
     dsb(DSB_DDR);
 }
 
+// For a point-mass distribution the score and first maximizing ID are
+// sufficient. The decision uses the runtime temperature for this row.
+// Other rows still run the full sampling and rejection kernels.
+__aicore__ inline void point_proposal(args_t a, bytes win, int worker, int step, uint32_t ticket) {
+    const int tile = worker / 2, rank = int(a[draft_arg::Rank]);
+    auto ctx = (__gm__ uint64_t *)a[draft_arg::Context];
+    auto row_start = win + Size * step;
+    constexpr int Count = 32 * 8;
+    static_assert(Count * Record <= Size && filter::Prob + Count * Record < Base);
+    if (!(worker & 1)) {
+        wait_intra_block(PIPE_V, 2);
+        peak_pair<true>((fp)Base + step * Part, (fp)0, (__ubuf__ uint32_t *)Score, rank * W + tile * Part,
+                        tile == 31 ? Last : Part);
+        order<PIPE_V, PIPE_MTE3>();
+        auto dest = (uint64_t)(row_start + (rank * 32 + tile) * Record) - ctx[2 + rank];
+        for (int j = 0; j < 8; ++j)
+            to_gm((bytes)(dest + ctx[2 + ((j + rank + tile) & 7)]), Score, 1, 8, 8);
+    }
+    rendezvous(worker, rank, ctx, win + Notice + step * 8 * 128, arg<uint32_t>(a, draft_arg::Status), ticket);
+    if (!worker) {
+        to_ub(filter::Prob, row_start, Count * Record);
+        order<PIPE_MTE2, PIPE_V>();
+        peak_of_pairs<Count>((__ubuf__ uint32_t *)filter::Prob, (__ubuf__ uint32_t *)Score);
+        order<PIPE_V, PIPE_S>();
+        auto result = (volatile __ubuf__ uint32_t *)Score;
+        st_dev(result[1], arg<uint32_t>(a, draft_arg::Draft) + step, 0);
+        dsb(DSB_DDR);
+    }
+}
+
 __aicore__ inline void draw(args_t a, int tile, int lane) {
     auto win = (bytes)arg<bfloat16_t>(a, draft_arg::Window);
     int worker = tile * 2 + lane;
@@ -317,21 +337,25 @@ __aicore__ inline void draw(args_t a, int tile, int lane) {
     auto seed = ld_dev(arg<uint32_t>(a, draft_arg::Seeds), 0);
     auto pos = ld_dev(arg<uint32_t>(a, draft_arg::Positions), 0);
     dcci((__gm__ void *)ts, cache_line_t::SINGLE_CACHE_LINE);
-    bool sample = ts[0] >= 1.e-5f;
+    const bool sample = ts[0] >= 1.e-5f;
     if (!lane)
         wait_intra_block(PIPE_V, 6);
     int singleton_mask = 0;
     for (int step = 0; step < Tokens; ++step) {
-        publish(a, win, worker, step, (pos << 3) + step + 1);
-        auto source = win + Size * step + (worker % 8) * Block * 4;
-        const auto result = filter::process<false>(worker, source, win + Temp, ts, ks, ps);
-        if (result.singleton) {
-            publish_singleton(a, worker, step, result.peak);
-            singleton_mask |= 1 << step;
+        if (!sample) {
+            point_proposal(a, win, worker, step, (pos << 3) + step + 1);
         } else {
-            write_weights(a, win, worker, step, result.peak, sample);
-            if (worker == 0)
-                select_one(a, win, step, sample ? uniform(seed, pos + step, Proposal) : 0.f);
+            publish(a, win, worker, step, (pos << 3) + step + 1);
+            auto source = win + Size * step + (worker % 8) * Block * 4;
+            const auto result = filter::process<false>(worker, source, win + Temp, ts, ks, ps);
+            if (result.singleton) {
+                publish_singleton(a, worker, step, result.peak);
+                singleton_mask |= 1 << step;
+            } else {
+                write_weights(a, win, worker, step);
+                if (worker == 0)
+                    select_one(a, win, step, uniform(seed, pos + step, Proposal));
+            }
         }
         order<PIPE_S, PIPE_MTE3>();
         sync_vector<15>();
