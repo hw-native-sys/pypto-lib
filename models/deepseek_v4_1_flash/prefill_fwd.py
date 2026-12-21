@@ -796,10 +796,11 @@ def prefill_fwd(
             encoder_count, decoder_count, CAPACITY,
         )
         # The three encoder C2A source layers share request slots and physical page IDs.
+        c2a_cache_rows = pl.tensor.dim(compressed_cache, 1) * C2A_STORAGE_ROWS
         _prepared = pack_c2a_metadata(
             query_start_loc[0], position_ids[0], token_to_req_indices[0], state_block_table, c2a_compressed_slots,
             encoder_pairs, encoder_count, pl.cast(pl.tensor.dim(state_cache, 1), pl.INT32),
-            pl.tensor.dim(compressed_cache, 1) * C2A_STORAGE_ROWS, c2a_metadata,
+            c2a_cache_rows, c2a_metadata,
         )
     else:
         for stage_index in pl.range(2):
@@ -868,7 +869,8 @@ def prefill_fwd(
     c1a_scale_units = index_scales[3:5]
     c1a_scale = pl.reshape(c1a_scale_units, [history_pages, 128, 1, 4])
 
-    kv_work = pl.create_tensor([pl.tensor.dim(history_slots, 1) + CAPACITY + pl.tensor.dim(main_slots, 2), HEAD_DIM], dtype=pl.BF16)
+    kv_rows = pl.tensor.dim(history_slots, 1) + CAPACITY + pl.tensor.dim(main_slots, 2)
+    kv_work = pl.create_tensor([kv_rows, HEAD_DIM], dtype=pl.BF16)
     merged_work = pl.create_tensor([LOCAL_CAPACITY, 640], dtype=pl.INT32)
     cp_group_base = rank // CP_SIZE * CP_SIZE
     cp_rank = rank % CP_SIZE
