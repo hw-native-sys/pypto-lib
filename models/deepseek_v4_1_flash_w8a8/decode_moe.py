@@ -175,27 +175,36 @@ def _clear_fdm_workspace(window: pld.DistributedTensor):
                       [FDM_SOFT_SYNC_ROW, FDM_SOFT_SYNC_COL], window)
 
 
+_CANN_INCLUDE_SUBDIRS = (
+    "include",
+    "asc",
+    "asc/impl",
+    "asc/include",
+    "asc/include/basic_api",
+    "asc/include/adv_api",
+    "asc/include/utils",
+    "asc/include/c_api",
+    "asc/include/simt_api",
+    "asc/impl/basic_api",
+    "asc/impl/adv_api",
+    "asc/impl/utils",
+    "ascendc/include/highlevel_api",
+    "tikcpp/tikcfw",
+    "tikcpp/tikcfw/interface",
+    "tikcpp/tikcfw/impl",
+)
+
+
 def _fusedmoe_kernel():
-    """Bind kernels/fusedmoe.cpp as a mixed 1C2V external kernel."""
+    """Bind kernels/fusedmoe.cpp as a mixed 1C2V external kernel using standard CANN headers."""
     kernel = Path(__file__).parent / "kernels" / "fusedmoe.cpp"
-    workspace = Path(__file__).resolve().parents[3]
-    catlass = Path(os.environ.get("CATLASS_ROOT", workspace / "catlass"))
-    catlass_include = catlass / "include"
-    if not (catlass_include / "catlass" / "catlass.hpp").is_file():
-        raise RuntimeError(
-            f"CATLASS headers not found at {catlass_include}; set CATLASS_ROOT to the catlass repository root"
-        )
-    includes = [catlass_include]
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/latest")).resolve()
-    for base in (cann / "aarch64-linux", cann):
-        for part in ("include", "asc", "asc/impl", "asc/include", "ascendc/include/highlevel_api",
-                     "asc/include/basic_api", "asc/include/adv_api", "asc/include/utils", "asc/include/c_api",
-                     "asc/include/simt_api", "asc/impl/basic_api", "asc/impl/adv_api", "asc/impl/utils",
-                     "tikcpp/tikcfw", "tikcpp/tikcfw/interface"):
-            if (base / part).is_dir():
-                includes.append(base / part)
+    bases = (cann / f"{os.uname().machine}-linux", cann)
+    includes = tuple(base / part for base in bases for part in _CANN_INCLUDE_SUBDIRS if (base / part).is_dir())
+    if not includes:
+        raise RuntimeError(f"No CANN devkit include directories found under ASCEND_HOME_PATH={cann}")
     return pl.jit.extern(core_type="mixed", aic_source=kernel, aiv_source=kernel,
-                         dual_aiv_dispatch=True, include_dirs=tuple(includes))
+                         dual_aiv_dispatch=True, include_dirs=includes)
 
 
 if FUSED_MOE:

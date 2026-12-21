@@ -23,17 +23,16 @@
  * THE SOFTWARE.
  */
 
-// A3 W8A8 Decode FusedMoE kernel, ported from openEuler UMDK e3363810 (dav_c220, CANN 9.0.0):
+// A3 W8A8 Decode FusedMoE kernel, adapted from openEuler UMDK e3363810 (dav_c220, CANN 9.0.0)
+// with native Ascend C Cube/Vector primitives (zero third-party library dependencies):
 // https://gitcode.com/openeuler/umdk/commit/e3363810eb140f68f67689e80905dd82173b3ff7
 //
 // Pipeline: EP16 Dispatch -> Shared/Routed W8A8 GMM1 + SwiGLU + DynamicQuant + GMM2 -> Combine
 // on 24 1C2V clusters (dual_aiv_dispatch=True, sync_start=True), 0 <= actualRows <= maxRows <= 64,
 // 384 routed experts (24 local), topk=6, H=5120, M=2304. Top-k IDs per token must be distinct.
 //
-// UMDK sections below keep upstream structure verbatim (paths under fused_deep_moe/op_kernel/);
 // PyPTO adapter blocks at top/bottom bind Simpler core IDs, symmetric HCCL windows, and NZ weights.
-// BEGIN PyPTO adapter: Simpler core IDs and kernel includes
-#define CATLASS_ARCH 2201
+// BEGIN PyPTO adapter: Simpler core IDs, kernel includes, and native Ascend C helpers
 // Simpler links kernel_entry standalone without CANN's generated g_opSystemRunCfg.
 #undef L2_CACHE_HINT
 #define TILING_KEY_VAR 0
@@ -48,8 +47,16 @@
 #include <kernel_operator.h>
 #include <tensor.h>
 #include <intrinsic.h>
-// Map UMDK GetBlockIdx() calls to Simpler's logical cluster/lane IDs (24 AICs, 48 AIVs).
+#include <platform_comm/comm_context.h>
+
+// Native Ascend C core IDs, on-chip scratch buffers, tile schedulers, and DMA/vector helpers.
 namespace fdm {
+constexpr uint32_t kBlockBytes = 32U;
+constexpr uint32_t kCubeM = 16U;
+constexpr uint32_t kCubeK = 32U;
+constexpr uint32_t kFractalBytes = 512U;
+constexpr uint32_t kSquareBytes = 1024U; // Two 16x32 INT8 fractals form one 32x32 transpose square.
+
 __BLOCK_LOCAL__ inline int64_t cluster;
 __BLOCK_LOCAL__ inline int64_t lane;
 #ifdef __DAV_C220_VEC__
@@ -69,6 +76,22 @@ __aicore__ inline int64_t GetSubBlockIdx() {
 __aicore__ inline int64_t GetSubBlockNum() {
     return lanes;
 }
+
+__aicore__ inline constexpr uint32_t CeilDiv(uint32_t a, uint32_t b) {
+    return (a + b - 1U) / b;
+}
+__aicore__ inline constexpr uint32_t RoundUp(uint32_t a, uint32_t align) {
+    return CeilDiv(a, align) * align;
+}
+__aicore__ inline int64_t RowOffset(uint32_t row, uint32_t col, uint32_t stride) {
+    return static_cast<int64_t>(row) * static_cast<int64_t>(stride) + static_cast<int64_t>(col);
+}
+// Byte offset of (k, n) in Ascend INT8 NZ [N/32, K/16, 16, 32] layout (k % 16 == 0, n % 32 == 0).
+__aicore__ inline int64_t Int8NzOffset(uint32_t k, uint32_t n, uint32_t fullK) {
+    return ((static_cast<int64_t>(n / 32U) * static_cast<int64_t>(fullK / 16U)) + static_cast<int64_t>(k / 16U)) *
+           static_cast<int64_t>(kFractalBytes);
+}
+
 // Round FP32 intermediates to BF16 precision using a non-overlapping UB scratch tile.
 __aicore__ inline void roundBF16(AscendC::LocalTensor<float> values, AscendC::LocalTensor<float> scratch,
                                  uint32_t count) {
@@ -79,28 +102,181 @@ __aicore__ inline void roundBF16(AscendC::LocalTensor<float> values, AscendC::Lo
     AscendC::Cast(values, rounded, AscendC::RoundMode::CAST_NONE, count);
     AscendC::PipeBarrier<PIPE_V>();
 }
-} // namespace fdm
 
-#include <catlass/catlass.hpp>
-#include <catlass/arch/arch.hpp>
-#include <catlass/layout/layout.hpp>
-#include <catlass/epilogue/tile/tile_broadcast_mul.hpp>
-#include <catlass/epilogue/tile/tile_broadcast_one_blk.hpp>
-#include <catlass/epilogue/tile/tile_swizzle.hpp>
-#include <catlass/gemm/block/block_swizzle.hpp>
-#include <platform_comm/comm_context.h>
-#include <catlass/arch/resource.hpp>
-#include <catlass/coord.hpp>
-#include <catlass/detail/callback.hpp>
-#include <catlass/gemm_coord.hpp>
-#include <catlass/matrix_coord.hpp>
-#include <catlass/gemm/gemm_type.hpp>
-#include <catlass/epilogue/dispatch_policy.hpp>
-#include <catlass/gemm/dispatch_policy.hpp>
-#include <catlass/epilogue/block/block_epilogue.hpp>
-#include <catlass/gemm/block/block_mmad.hpp>
-#include <catlass/gemm/helper.hpp>
-#include <catlass/epilogue/tile/tile_copy.hpp>
+// Direct on-chip buffer slice using Ascend C TBuffAddr (Atlas A3 physical buffer capacities).
+template <AscendC::TPosition Pos, uint32_t CapacityBytes>
+struct OnChipBuffer {
+    template <typename T>
+    __aicore__ inline AscendC::LocalTensor<T> AtByte(size_t byteOffset) const {
+        AscendC::TBuffAddr addr{};
+        addr.logicPos = static_cast<uint8_t>(Pos);
+        addr.bufferHandle = nullptr;
+        addr.bufferAddr = static_cast<uint32_t>(byteOffset);
+        addr.dataLen = CapacityBytes - static_cast<uint32_t>(byteOffset);
+        AscendC::LocalTensor<T> tensor;
+        tensor.SetAddr(addr);
+        return tensor;
+    }
+};
+
+struct CoreScratch {
+    static constexpr uint32_t kL1Bytes = 512U * 1024U;
+    static constexpr uint32_t kL0ABytes = 64U * 1024U;
+    static constexpr uint32_t kL0BBytes = 64U * 1024U;
+    static constexpr uint32_t kL0CBytes = 128U * 1024U;
+    static constexpr uint32_t kUbBytes = 192U * 1024U;
+
+    __aicore__ inline CoreScratch() {
+        // Release TPipe::Init()'s pre-set AIC M_MTE1(0..2) flags before Int8NzMatmul manages M_MTE1 directly.
+        pipe.Destroy();
+    }
+
+    AscendC::TPipe pipe;
+    OnChipBuffer<AscendC::TPosition::A1, kL1Bytes> l1;
+    OnChipBuffer<AscendC::TPosition::A2, kL0ABytes> l0A;
+    OnChipBuffer<AscendC::TPosition::B2, kL0BBytes> l0B;
+    OnChipBuffer<AscendC::TPosition::CO1, kL0CBytes> l0C;
+    OnChipBuffer<AscendC::TPosition::VECCALC, kUbBytes> ub;
+};
+
+// Swizzled M-by-N block scheduler shared by AIC and AIV to guarantee identical tile ordering.
+struct TileGrid {
+    uint32_t mTotal{0};
+    uint32_t nTotal{0};
+    uint32_t kTotal{0};
+    uint32_t tileM{1};
+    uint32_t tileN{1};
+    uint32_t mBlocks{0};
+    uint32_t nBlocks{0};
+
+    __aicore__ inline void Reset(uint32_t m, uint32_t n, uint32_t k, uint32_t tm, uint32_t tn) {
+        mTotal = m;
+        nTotal = n;
+        kTotal = k;
+        tileM = tm;
+        tileN = tn;
+        mBlocks = CeilDiv(m, tm);
+        nBlocks = CeilDiv(n, tn);
+    }
+
+    __aicore__ inline uint32_t Count() const {
+        return mBlocks * nBlocks;
+    }
+
+    __aicore__ inline void TileAt(uint32_t idx, uint32_t &mIdx, uint32_t &nIdx,
+                                  uint32_t &actualM, uint32_t &actualN) const {
+        constexpr uint32_t kSwizzle = 3U;
+        const uint32_t groupSize = kSwizzle * nBlocks;
+        const uint32_t groupIdx = idx / groupSize;
+        const uint32_t inGroup = idx % groupSize;
+        const uint32_t mStart = groupIdx * kSwizzle;
+        const uint32_t mSpan = (mStart + kSwizzle <= mBlocks) ? kSwizzle : (mBlocks - mStart);
+        mIdx = mStart + (inGroup % mSpan);
+        nIdx = inGroup / mSpan;
+        const uint32_t mOff = mIdx * tileM;
+        const uint32_t nOff = nIdx * tileN;
+        actualM = (mOff + tileM <= mTotal) ? tileM : (mTotal - mOff);
+        actualN = (nOff + tileN <= nTotal) ? tileN : (nTotal - nOff);
+    }
+};
+
+// Horizontal row-strip sub-tiler for vector epilogues and dynamic quantization.
+struct RowTileGrid {
+    uint32_t rows{0};
+    uint32_t cols{0};
+    uint32_t tileM{1};
+    uint32_t tileN{1};
+    uint32_t mLoops{0};
+    uint32_t nLoops{0};
+
+    __aicore__ inline RowTileGrid(uint32_t rowsIn, uint32_t colsIn, uint32_t tileMIn, uint32_t tileNIn)
+        : rows(rowsIn), cols(colsIn), tileM(tileMIn), tileN(tileNIn),
+          mLoops(CeilDiv(rowsIn, tileMIn)), nLoops(CeilDiv(colsIn, tileNIn)) {}
+
+    __aicore__ inline uint32_t Count() const {
+        return mLoops * nLoops;
+    }
+
+    __aicore__ inline void TileAt(uint32_t idx, uint32_t &rowOff, uint32_t &colOff,
+                                  uint32_t &actualM, uint32_t &actualN) const {
+        const uint32_t mIdx = idx / nLoops;
+        const uint32_t nIdx = idx % nLoops;
+        rowOff = mIdx * tileM;
+        colOff = nIdx * tileN;
+        actualM = (rowOff + tileM <= rows) ? tileM : (rows - rowOff);
+        actualN = (colOff + tileN <= cols) ? tileN : (cols - colOff);
+    }
+};
+
+// 2D and 1D GM <-> UB DataCopyPad helpers (dav_c220: GM stride in bytes, UB stride in 32B blocks).
+template <typename T>
+__aicore__ inline void CopyGm2Ub2D(const AscendC::LocalTensor<T> &ubDst, const AscendC::GlobalTensor<T> &gmSrc,
+                                   uint32_t rows, uint32_t cols, uint32_t ubRowStride, uint32_t gmRowStride) {
+    const uint32_t rowBytes = cols * static_cast<uint32_t>(sizeof(T));
+    const uint32_t srcStrideBytes = (gmRowStride - cols) * static_cast<uint32_t>(sizeof(T));
+    const uint32_t ubRowBlocks = ubRowStride * static_cast<uint32_t>(sizeof(T)) / kBlockBytes;
+    const uint32_t dstStrideBlocks = ubRowBlocks - CeilDiv(rowBytes, kBlockBytes);
+    AscendC::DataCopyExtParams copyParams(static_cast<uint16_t>(rows), rowBytes, srcStrideBytes, dstStrideBlocks, 0U);
+    AscendC::DataCopyPadExtParams<T> padParams{false, 0U, 0U, static_cast<T>(0)};
+    AscendC::DataCopyPad(ubDst, gmSrc, copyParams, padParams);
+}
+
+template <typename T>
+__aicore__ inline void CopyUb2Gm2D(const AscendC::GlobalTensor<T> &gmDst, const AscendC::LocalTensor<T> &ubSrc,
+                                   uint32_t rows, uint32_t cols, uint32_t gmRowStride, uint32_t ubRowStride) {
+    const uint32_t rowBytes = cols * static_cast<uint32_t>(sizeof(T));
+    const uint32_t ubRowBlocks = ubRowStride * static_cast<uint32_t>(sizeof(T)) / kBlockBytes;
+    const uint32_t srcStrideBlocks = ubRowBlocks - CeilDiv(rowBytes, kBlockBytes);
+    const uint32_t dstStrideBytes = (gmRowStride - cols) * static_cast<uint32_t>(sizeof(T));
+    AscendC::DataCopyExtParams copyParams(static_cast<uint16_t>(rows), rowBytes, srcStrideBlocks, dstStrideBytes, 0U);
+    AscendC::DataCopyPad(gmDst, ubSrc, copyParams);
+}
+
+template <typename T>
+__aicore__ inline void CopyGm2Ub1D(const AscendC::LocalTensor<T> &ubDst, const AscendC::GlobalTensor<T> &gmSrc,
+                                   uint32_t count) {
+    AscendC::DataCopyExtParams copyParams(1U, count * static_cast<uint32_t>(sizeof(T)), 0U, 0U, 0U);
+    AscendC::DataCopyPadExtParams<T> padParams{false, 0U, 0U, static_cast<T>(0)};
+    AscendC::DataCopyPad(ubDst, gmSrc, copyParams, padParams);
+}
+
+template <typename T>
+__aicore__ inline void CopyUb2Gm1D(const AscendC::GlobalTensor<T> &gmDst, const AscendC::LocalTensor<T> &ubSrc,
+                                   uint32_t count) {
+    AscendC::DataCopyExtParams copyParams(1U, count * static_cast<uint32_t>(sizeof(T)), 0U, 0U, 0U);
+    AscendC::DataCopyPad(gmDst, ubSrc, copyParams);
+}
+
+// Multiply each row of [rows, cols] FP32 UB tile by rowVec[0..cols) (cols multiple of 64, rows <= 64).
+__aicore__ inline void RowBroadcastMul(const AscendC::LocalTensor<float> &dst,
+                                       const AscendC::LocalTensor<float> &src,
+                                       const AscendC::LocalTensor<float> &rowVec,
+                                       uint32_t rows, uint32_t cols) {
+    const uint8_t rowBlocks = static_cast<uint8_t>(cols / 8U);
+    AscendC::BinaryRepeatParams params(1U, 1U, 1U, rowBlocks, rowBlocks, 0U);
+    for (uint32_t col = 0; col < cols; col += 64U) {
+        AscendC::Mul(dst[col], src[col], rowVec[col], 64ULL, static_cast<uint8_t>(rows), params);
+    }
+}
+
+// Broadcast each per-row FP32 scalar into one 32B block (8 identical floats) for ColBroadcastMul.
+__aicore__ inline void BroadcastPerRow(const AscendC::LocalTensor<float> &dstBlocks,
+                                       const AscendC::LocalTensor<float> &srcVec, uint32_t rows) {
+    AscendC::Brcb(dstBlocks, srcVec, static_cast<uint8_t>(rows / 8U), AscendC::BrcbRepeatParams(1U, 8U));
+}
+
+// Multiply row r of [rows, cols] FP32 UB tile by the scalar replicated in block r of colBlocks.
+__aicore__ inline void ColBroadcastMul(const AscendC::LocalTensor<float> &dst,
+                                       const AscendC::LocalTensor<float> &src,
+                                       const AscendC::LocalTensor<float> &colBlocks,
+                                       uint32_t rows, uint32_t cols) {
+    const uint8_t rowBlocks = static_cast<uint8_t>(cols / 8U);
+    AscendC::BinaryRepeatParams params(1U, 1U, 0U, rowBlocks, rowBlocks, 1U);
+    for (uint32_t col = 0; col < cols; col += 64U) {
+        AscendC::Mul(dst[col], src[col], colBlocks, 64ULL, static_cast<uint8_t>(rows), params);
+    }
+}
+} // namespace fdm
 // END PyPTO adapter
 
 // BEGIN UMDK port: fused_deep_moe_base.h
@@ -845,10 +1021,811 @@ __aicore__ inline void CamMoeDistributeCombine<TemplateMC2TypeFunc>::ProcessComb
 } // namespace MoeDistributeCombineImpl
 // END UMDK port
 
-// BEGIN UMDK port: fused_deep_moe/gemm/kernel/grouped_matmul_slice_m_per_token_dequant_multistage_workspace.h
+// BEGIN PyPTO native Ascend C Cube/Vector engines and GMM2 pipeline
+namespace fdm {
 using namespace Cam;
 
-namespace Catlass::Gemm::Kernel {
+// C->V tile completion notifier (replaces template callbacks with a direct inline call).
+struct SyncNotifier {
+    __gm__ uint8_t *flagAddr{nullptr};
+    uint8_t idx{0};
+    AscendC::LocalTensor<int32_t> scratch;
+    mutable int32_t count{0};
+
+    __aicore__ inline void Notify() const {
+        PublishSyncFlag(flagAddr, idx, ++count, scratch);
+    }
+};
+
+// Native Ascend C INT8 RowMajor x INT8 NZ -> INT32 RowMajor Cube GEMM engine (Atlas A3 / dav_c220).
+// Streams K tiles through multi-stage L1/L0 buffers with hardware unit-flag Mmad->Fixpipe overlap.
+template <uint32_t L1M, uint32_t L1N, uint32_t L1K, uint32_t L0K,
+          uint32_t PreloadStages, uint32_t L1AStages, uint32_t L1BStages,
+          uint32_t L0AStages, uint32_t L0BStages, bool ShuffleK>
+class Int8NzMatmul {
+public:
+    static constexpr uint32_t kL1ATileBytes = L1M * L1K;
+    static constexpr uint32_t kL1BTileBytes = L1N * L1K;
+    static constexpr uint32_t kL0ATileBytes = L1M * L0K;
+    static constexpr uint32_t kL0BTileBytes = L1N * L0K;
+    static constexpr uint32_t kL0CTileBytes = L1M * L1N * sizeof(int32_t);
+    static_assert(kL1ATileBytes * L1AStages + kL1BTileBytes * L1BStages <= CoreScratch::kL1Bytes);
+    static_assert(kL0ATileBytes * L0AStages <= CoreScratch::kL0ABytes);
+    static_assert(kL0BTileBytes * L0BStages <= CoreScratch::kL0BBytes);
+    static_assert(kL0CTileBytes <= CoreScratch::kL0CBytes);
+    static_assert(L1AStages + L1BStages <= 6U && L0AStages + L0BStages <= 6U);
+    static_assert(L1K % L0K == 0U && L0K % kCubeK == 0U);
+
+    __aicore__ inline explicit Int8NzMatmul(CoreScratch &scratch) {
+        uint32_t off = 0;
+        for (uint32_t i = 0; i < L1AStages; ++i) {
+            l1ABufs_[i] = scratch.l1.template AtByte<int8_t>(off + kL1ATileBytes * i);
+            l1AEvents_[i] = static_cast<int32_t>(i);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEvents_[i]);
+        }
+        off += kL1ATileBytes * L1AStages;
+        for (uint32_t i = 0; i < L1BStages; ++i) {
+            l1BBufs_[i] = scratch.l1.template AtByte<int8_t>(off + kL1BTileBytes * i);
+            l1BEvents_[i] = static_cast<int32_t>(L1AStages + i);
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEvents_[i]);
+        }
+        for (uint32_t i = 0; i < L0AStages; ++i) {
+            l0ABufs_[i] = scratch.l0A.template AtByte<int8_t>(kL0ATileBytes * i);
+            l0AEvents_[i] = static_cast<int32_t>(i);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEvents_[i]);
+        }
+        for (uint32_t i = 0; i < L0BStages; ++i) {
+            l0BBufs_[i] = scratch.l0B.template AtByte<int8_t>(kL0BTileBytes * i);
+            l0BEvents_[i] = static_cast<int32_t>(L0AStages + i);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEvents_[i]);
+        }
+        l0CBuf_ = scratch.l0C.template AtByte<int32_t>(0);
+    }
+
+    __aicore__ inline ~Int8NzMatmul() {
+        Flush();
+        for (uint32_t i = 0; i < L1AStages; ++i) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEvents_[i]);
+        }
+        for (uint32_t i = 0; i < L1BStages; ++i) {
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEvents_[i]);
+        }
+        for (uint32_t i = 0; i < L0AStages; ++i) {
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEvents_[i]);
+        }
+        for (uint32_t i = 0; i < L0BStages; ++i) {
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEvents_[i]);
+        }
+    }
+
+    __aicore__ inline void ComputeTile(const AscendC::GlobalTensor<int8_t> &gmBlockA, uint32_t strideA,
+                                       const AscendC::GlobalTensor<int8_t> &gmBlockB, uint32_t fullKB,
+                                       const AscendC::GlobalTensor<int32_t> &gmBlockC, uint32_t strideC,
+                                       uint32_t actualM, uint32_t actualN, uint32_t actualK,
+                                       const SyncNotifier *afterFixpipe) {
+        if (actualM == 0U || actualN == 0U || actualK == 0U) {
+            return;
+        }
+        const uint32_t kTiles = CeilDiv(actualK, L1K);
+        const uint32_t mRound = RoundUp(actualM, kCubeM);
+        const uint32_t nRound = RoundUp(actualN, kCubeK);
+        const uint32_t startTile = ShuffleK ? (static_cast<uint32_t>(::fdm::GetBlockIdx()) % kTiles) : 0U;
+
+        for (uint32_t kLoop = 0; kLoop < kTiles; ++kLoop) {
+            uint32_t kIdx = startTile + kLoop;
+            if (kIdx >= kTiles) {
+                kIdx -= kTiles;
+            }
+            const uint32_t kOff = kIdx * L1K;
+            const uint32_t kActual = (kIdx + 1U < kTiles) ? L1K : (actualK - kOff);
+
+            // GM RowMajor int8 [actualM, kActual] -> L1 zN int8 (16x32 fractals, compact mRound per K strip).
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEvents_[l1AId_]);
+            AscendC::Nd2NzParams nd2nz{};
+            nd2nz.ndNum = 1U;
+            nd2nz.nValue = static_cast<uint16_t>(actualM);
+            nd2nz.dValue = static_cast<uint16_t>(kActual);
+            nd2nz.srcDValue = static_cast<uint16_t>(strideA);
+            nd2nz.dstNzC0Stride = static_cast<uint16_t>(mRound);
+            nd2nz.dstNzNStride = 1U;
+            AscendC::DataCopy(l1ABufs_[l1AId_], gmBlockA[kOff], nd2nz);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEvents_[l1AId_]);
+
+            // GM zN int8 [N/32, K/16, 16, 32] -> L1 zN int8 (compact kActual per 32-col N strip).
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEvents_[l1BId_]);
+            AscendC::DataCopyParams copyB(static_cast<uint16_t>(nRound / kCubeK),
+                                          static_cast<uint16_t>(kActual),
+                                          static_cast<uint16_t>(fullKB - kActual), 0U);
+            AscendC::DataCopy(l1BBufs_[l1BId_], gmBlockB[static_cast<int64_t>(kOff) * kCubeK], copyB);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEvents_[l1BId_]);
+
+            if (pendingCount_ == PreloadStages) {
+                ExecuteKTile(pending_[pendingHead_]);
+            }
+
+            uint32_t slot = pendingHead_ + pendingCount_;
+            if (slot >= PreloadStages) {
+                slot -= PreloadStages;
+            }
+            PendingKTile &tile = pending_[slot];
+            tile.l1AId = l1AId_;
+            tile.l1BId = l1BId_;
+            tile.actualM = actualM;
+            tile.actualN = actualN;
+            tile.mRound = mRound;
+            tile.nRound = nRound;
+            tile.kActual = kActual;
+            tile.isFirst = (kLoop == 0U);
+            tile.isLast = (kLoop + 1U == kTiles);
+            if (tile.isLast) {
+                tile.gmBlockC = gmBlockC;
+                tile.strideC = strideC;
+                tile.afterFixpipe = afterFixpipe;
+            }
+
+            if (pendingCount_ < PreloadStages) {
+                ++pendingCount_;
+            } else {
+                pendingHead_ = (pendingHead_ + 1U < PreloadStages) ? (pendingHead_ + 1U) : 0U;
+            }
+            l1AId_ = (l1AId_ + 1U < L1AStages) ? (l1AId_ + 1U) : 0U;
+            l1BId_ = (l1BId_ + 1U < L1BStages) ? (l1BId_ + 1U) : 0U;
+        }
+    }
+
+    __aicore__ inline void Flush() {
+        while (pendingCount_ > 0U) {
+            ExecuteKTile(pending_[pendingHead_]);
+            pendingHead_ = (pendingHead_ + 1U < PreloadStages) ? (pendingHead_ + 1U) : 0U;
+            --pendingCount_;
+        }
+    }
+
+private:
+    struct PendingKTile {
+        uint32_t l1AId{0};
+        uint32_t l1BId{0};
+        uint32_t actualM{0};
+        uint32_t actualN{0};
+        uint32_t mRound{0};
+        uint32_t nRound{0};
+        uint32_t kActual{0};
+        bool isFirst{false};
+        bool isLast{false};
+        AscendC::GlobalTensor<int32_t> gmBlockC;
+        uint32_t strideC{0};
+        const SyncNotifier *afterFixpipe{nullptr};
+    };
+
+    __aicore__ inline void ExecuteKTile(const PendingKTile &t) {
+        const uint32_t kParts = CeilDiv(t.kActual, L0K);
+        const uint32_t mFracs = t.mRound / kCubeM;
+        const uint32_t nSquares = t.nRound / kCubeK;
+        const uint32_t kSquaresTotal = t.kActual / kCubeK;
+        auto &l1A = l1ABufs_[t.l1AId];
+        auto &l1B = l1BBufs_[t.l1BId];
+
+        for (uint32_t kPart = 0; kPart < kParts; ++kPart) {
+            const uint32_t kPartActual = (kPart + 1U < kParts) ? L0K : (t.kActual - kPart * L0K);
+            const uint32_t kSubFracs = kPartActual / kCubeK;
+
+            // L1 zN (16x32) -> L0A zZ (16x32), one LoadData call per 16-row M strip.
+            auto &l0A = l0ABufs_[l0AId_];
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEvents_[l0AId_]);
+            if (kPart == 0U) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEvents_[t.l1AId]);
+            }
+            const uint32_t l1ASubOff = kPart * (L0K / kCubeK) * mFracs * kFractalBytes;
+            AscendC::LoadData2DParams loadA{};
+            loadA.repeatTimes = static_cast<uint8_t>(kSubFracs);
+            loadA.srcStride = static_cast<uint16_t>(mFracs);
+            for (uint32_t mFrac = 0; mFrac < mFracs; ++mFrac) {
+                AscendC::LoadData(l0A[mFrac * kSubFracs * kFractalBytes],
+                                  l1A[l1ASubOff + mFrac * kFractalBytes], loadA);
+            }
+            if (kPart + 1U == kParts) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEvents_[t.l1AId]);
+            }
+
+            // L1 zN (two 16x32 fractals = 32x32 square) -> L0B Zn (two transposed 32x16 fractals).
+            auto &l0B = l0BBufs_[l0BId_];
+            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEvents_[l0BId_]);
+            if (kPart == 0U) {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEvents_[t.l1BId]);
+            }
+            const uint32_t l1BSubOff = kPart * (L0K / kCubeK) * kSquareBytes;
+            AscendC::LoadData2dTransposeParams loadB{};
+            loadB.repeatTimes = static_cast<uint8_t>(nSquares);
+            loadB.srcStride = static_cast<uint16_t>(kSquaresTotal);
+            loadB.dstGap = 1U;
+            loadB.dstFracGap = 0U;
+            for (uint32_t k32 = 0; k32 < kSubFracs; ++k32) {
+                AscendC::LoadDataWithTranspose(l0B[k32 * nSquares * kSquareBytes],
+                                               l1B[l1BSubOff + k32 * kSquareBytes], loadB);
+            }
+            if (kPart + 1U == kParts) {
+                AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEvents_[t.l1BId]);
+            }
+
+            AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
+
+            AscendC::MmadParams mmad{};
+            mmad.m = static_cast<uint16_t>(t.mRound);
+            mmad.n = static_cast<uint16_t>(t.nRound);
+            mmad.k = static_cast<uint16_t>(kPartActual);
+            mmad.cmatrixInitVal = (t.isFirst && kPart == 0U);
+            mmad.cmatrixSource = false;
+            mmad.unitFlag = (t.isLast && kPart + 1U == kParts) ? 0b11U : 0b10U;
+            AscendC::Mmad(l0CBuf_, l0A, l0B, mmad);
+            if (mFracs * (t.nRound / kCubeM) < 10U) {
+                AscendC::PipeBarrier<PIPE_M>();
+            }
+
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEvents_[l0BId_]);
+            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEvents_[l0AId_]);
+            l0BId_ = (l0BId_ + 1U < L0BStages) ? (l0BId_ + 1U) : 0U;
+            l0AId_ = (l0AId_ + 1U < L0AStages) ? (l0AId_ + 1U) : 0U;
+        }
+
+        if (t.isLast) {
+            AscendC::FixpipeParamsV220 fix{};
+            fix.nSize = static_cast<uint16_t>(t.actualN);
+            fix.mSize = static_cast<uint16_t>(t.actualM);
+            fix.srcStride = static_cast<uint16_t>(t.mRound);
+            fix.dstStride = t.strideC;
+            fix.quantPre = QuantMode_t::NoQuant;
+            fix.deqScalar = 0ULL;
+            fix.ndNum = 1U;
+            fix.unitFlag = 0b11U;
+            AscendC::Fixpipe<int32_t, int32_t, AscendC::CFG_ROW_MAJOR>(t.gmBlockC, l0CBuf_, fix);
+            if (t.afterFixpipe != nullptr) {
+                t.afterFixpipe->Notify();
+            }
+        }
+    }
+
+    AscendC::LocalTensor<int8_t> l1ABufs_[L1AStages];
+    AscendC::LocalTensor<int8_t> l1BBufs_[L1BStages];
+    int32_t l1AEvents_[L1AStages];
+    int32_t l1BEvents_[L1BStages];
+    uint32_t l1AId_{0};
+    uint32_t l1BId_{0};
+
+    AscendC::LocalTensor<int8_t> l0ABufs_[L0AStages];
+    AscendC::LocalTensor<int8_t> l0BBufs_[L0BStages];
+    int32_t l0AEvents_[L0AStages];
+    int32_t l0BEvents_[L0BStages];
+    uint32_t l0AId_{0};
+    uint32_t l0BId_{0};
+
+    AscendC::LocalTensor<int32_t> l0CBuf_;
+    PendingKTile pending_[PreloadStages];
+    uint32_t pendingHead_{0};
+    uint32_t pendingCount_{0};
+};
+
+// Vector epilogue for GMM1: per-token + per-channel FP32 dequant, BF16 rounding, clamped SiLU/up.
+template <uint32_t EpiM, uint32_t EpiN>
+class SwigluDequantEpilogue {
+public:
+    static constexpr uint32_t kTileCount = EpiM * EpiN;
+    static_assert(EpiM % 8U == 0U && EpiN % 64U == 0U);
+    static_assert(kTileCount * (sizeof(int32_t) + 3U * sizeof(float)) +
+                  (EpiN + EpiM) * sizeof(float) + EpiM * kBlockBytes <= CoreScratch::kUbBytes);
+
+    struct Params {
+        __gm__ int32_t *ptrC{nullptr};
+        __gm__ float *ptrScale{nullptr};
+        __gm__ float *ptrPerTokenScale{nullptr};
+        __gm__ float *ptrD{nullptr};
+        uint32_t strideN{0};
+    };
+
+    __aicore__ inline SwigluDequantEpilogue(const CoreScratch &scratch, size_t *ubOffsetPtr = nullptr) {
+        size_t off = (ubOffsetPtr != nullptr) ? *ubOffsetPtr : 0U;
+        ubC_ = scratch.ub.template AtByte<int32_t>(off);
+        off += kTileCount * sizeof(int32_t);
+        ubScale_ = scratch.ub.template AtByte<float>(off);
+        off += EpiN * sizeof(float);
+        ubPerTokenScale_ = scratch.ub.template AtByte<float>(off);
+        off += EpiM * sizeof(float);
+        ubD_ = scratch.ub.template AtByte<float>(off);
+        off += kTileCount * sizeof(float);
+        ubTmp_ = scratch.ub.template AtByte<float>(off);
+        off += kTileCount * sizeof(float);
+        ubRowBlocks_ = scratch.ub.template AtByte<float>(off);
+        off += EpiM * kBlockBytes;
+        ubDenom_ = scratch.ub.template AtByte<float>(off);
+        off += kTileCount * sizeof(float);
+        if (ubOffsetPtr != nullptr) {
+            *ubOffsetPtr = off;
+        }
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(1);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+    }
+
+    __aicore__ inline ~SwigluDequantEpilogue() {
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+    }
+
+    __aicore__ inline void UpdateParams(const Params &p) {
+        params_ = p;
+    }
+
+    __aicore__ inline void Run(uint32_t blockRowOff, uint32_t blockColOff,
+                               uint32_t actualBlockM, uint32_t actualBlockN, bool singleAiv) {
+        if (actualBlockM == 0U || actualBlockN == 0U) {
+            return;
+        }
+        const bool isLeft = blockColOff < (params_.strideN >> 1);
+        AscendC::GlobalTensor<int32_t> gmC;
+        gmC.SetGlobalBuffer(params_.ptrC);
+        AscendC::GlobalTensor<float> gmScale;
+        gmScale.SetGlobalBuffer(params_.ptrScale);
+        AscendC::GlobalTensor<float> gmPerTokenScale;
+        gmPerTokenScale.SetGlobalBuffer(params_.ptrPerTokenScale);
+        AscendC::GlobalTensor<float> gmD;
+        gmD.SetGlobalBuffer(params_.ptrD);
+
+        RowTileGrid subGrid(actualBlockM, actualBlockN, EpiM, EpiN);
+        const uint32_t loops = subGrid.Count();
+        const uint32_t subIdx = singleAiv ? 0U : static_cast<uint32_t>(::fdm::GetSubBlockIdx());
+        const uint32_t subNum = singleAiv ? 1U : static_cast<uint32_t>(::fdm::GetSubBlockNum());
+        for (uint32_t i = subIdx; i < loops; i += subNum) {
+            uint32_t rSub = 0, cSub = 0, aM = 0, aN = 0;
+            subGrid.TileAt(i, rSub, cSub, aM, aN);
+            const uint32_t row = blockRowOff + rSub;
+            const uint32_t col = blockColOff + cSub;
+            const int64_t matOff = RowOffset(row, col, params_.strideN);
+
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
+            CopyGm2Ub2D(ubC_, gmC[matOff], aM, aN, EpiN, params_.strideN);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(1);
+            CopyGm2Ub1D(ubScale_, gmScale[col], aN);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(1);
+
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
+            CopyGm2Ub1D(ubPerTokenScale_, gmPerTokenScale[row], aM);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+            AscendC::Cast(ubTmp_, ubC_, AscendC::RoundMode::CAST_RINT, kTileCount);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(1);
+            RowBroadcastMul(ubTmp_, ubTmp_, ubScale_, EpiM, EpiN);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(1);
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
+            BroadcastPerRow(ubRowBlocks_, ubPerTokenScale_, EpiM);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
+
+            AscendC::PipeBarrier<PIPE_V>();
+            ColBroadcastMul(ubTmp_, ubTmp_, ubRowBlocks_, EpiM, EpiN);
+            ::fdm::roundBF16(ubTmp_, ubDenom_, kTileCount);
+            if (isLeft) {
+                AscendC::Mins(ubTmp_, ubTmp_, 10.0f, kTileCount);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Muls(ubDenom_, ubTmp_, -1.0f, kTileCount);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Exp(ubDenom_, ubDenom_, kTileCount);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Adds(ubDenom_, ubDenom_, 1.0f, kTileCount);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+                AscendC::Div(ubD_, ubTmp_, ubDenom_, kTileCount);
+            } else {
+                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+                AscendC::Maxs(ubTmp_, ubTmp_, -10.0f, kTileCount);
+                AscendC::PipeBarrier<PIPE_V>();
+                AscendC::Mins(ubD_, ubTmp_, 10.0f, kTileCount);
+            }
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+            CopyUb2Gm2D(gmD[matOff], ubD_, aM, aN, params_.strideN, EpiN);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+        }
+    }
+
+private:
+    Params params_{};
+    AscendC::LocalTensor<int32_t> ubC_;
+    AscendC::LocalTensor<float> ubScale_;
+    AscendC::LocalTensor<float> ubPerTokenScale_;
+    AscendC::LocalTensor<float> ubD_;
+    AscendC::LocalTensor<float> ubTmp_;
+    AscendC::LocalTensor<float> ubRowBlocks_;
+    AscendC::LocalTensor<float> ubDenom_;
+};
+
+// Vector epilogue for GMM2: per-token + per-channel dequant to BF16 and fused EP combine send.
+template <uint32_t EpiM, uint32_t EpiN, typename ElementD>
+class CombineDequantEpilogue {
+public:
+    static constexpr uint32_t kTileCount = EpiM * EpiN;
+    static_assert(EpiM % 8U == 0U && EpiN % 64U == 0U);
+
+    struct Params {
+        __gm__ int32_t *ptrC{nullptr};
+        __gm__ float *ptrScale{nullptr};
+        __gm__ float *ptrPerTokenScale{nullptr};
+        __gm__ ElementD *ptrD{nullptr};
+        uint32_t strideN{0};
+    };
+
+    __aicore__ inline CombineDequantEpilogue(const CoreScratch &scratch,
+                                             MoeDistributeCombineImpl::CombineCalcInfo &calcInfo)
+        : calcInfo_(calcInfo) {
+        size_t off = 0U;
+        ubC_ = scratch.ub.template AtByte<int32_t>(off);
+        off += kTileCount * sizeof(int32_t);
+        ubScale_ = scratch.ub.template AtByte<float>(off);
+        off += EpiN * sizeof(float);
+        ubPerTokenScale_ = scratch.ub.template AtByte<float>(off);
+        off += EpiM * sizeof(float);
+        ubD_ = scratch.ub.template AtByte<ElementD>(off);
+        off += kTileCount * sizeof(ElementD);
+        ubCFp32_ = scratch.ub.template AtByte<float>(off);
+        off += kTileCount * sizeof(float);
+        ubMul_ = scratch.ub.template AtByte<float>(off);
+        off += kTileCount * sizeof(float);
+        ubRowBlocks_ = scratch.ub.template AtByte<float>(off);
+        off += EpiM * kBlockBytes;
+        off = RoundUp(static_cast<uint32_t>(off), MoeDistributeCombineImpl::UB_ALIGN);
+        epSendCountLocal_ = scratch.ub.template AtByte<int32_t>(off);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(1);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+    }
+
+    __aicore__ inline ~CombineDequantEpilogue() {
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(1);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+    }
+
+    __aicore__ inline void UpdateParams(const Params &p) {
+        params_ = p;
+    }
+
+    __aicore__ inline void Run(int64_t groupOffsetD, uint32_t expertIdx,
+                               uint32_t blockRowOff, uint32_t blockColOff,
+                               uint32_t actualBlockM, uint32_t actualBlockN) {
+        if (actualBlockM == 0U || actualBlockN == 0U) {
+            return;
+        }
+        expertOffset_ = expertIdx * calcInfo_.epWorldSize_;
+        AscendC::GlobalTensor<int32_t> gmC;
+        gmC.SetGlobalBuffer(params_.ptrC);
+        AscendC::GlobalTensor<float> gmScale;
+        gmScale.SetGlobalBuffer(params_.ptrScale);
+        AscendC::GlobalTensor<float> gmPerTokenScale;
+        gmPerTokenScale.SetGlobalBuffer(params_.ptrPerTokenScale);
+        AscendC::GlobalTensor<ElementD> gmD;
+        gmD.SetGlobalBuffer(params_.ptrD);
+
+        RowTileGrid subGrid(actualBlockM, actualBlockN, EpiM, EpiN);
+        const uint32_t loops = subGrid.Count();
+        const uint32_t subIdx = (expertIdx == UINT32_MAX) ? 0U : static_cast<uint32_t>(::fdm::GetSubBlockIdx());
+        const uint32_t subNum = (expertIdx == UINT32_MAX) ? 1U : static_cast<uint32_t>(::fdm::GetSubBlockNum());
+        for (uint32_t i = subIdx; i < loops; i += subNum) {
+            uint32_t rSub = 0, cSub = 0, aM = 0, aN = 0;
+            subGrid.TileAt(i, rSub, cSub, aM, aN);
+            const uint32_t row = blockRowOff + rSub;
+            const uint32_t col = blockColOff + cSub;
+            const int64_t tileOff = RowOffset(row, col, params_.strideN);
+
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
+            CopyGm2Ub2D(ubC_, gmC[tileOff], aM, aN, EpiN, params_.strideN);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
+
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(1);
+            CopyGm2Ub1D(ubScale_, gmScale[col], aN);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(1);
+
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(2);
+            CopyGm2Ub1D(ubPerTokenScale_, gmPerTokenScale[row], aM);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(2);
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
+            AscendC::Cast(ubCFp32_, ubC_, AscendC::RoundMode::CAST_RINT, kTileCount);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(0);
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(1);
+            RowBroadcastMul(ubMul_, ubCFp32_, ubScale_, EpiM, EpiN);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(1);
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(2);
+            BroadcastPerRow(ubRowBlocks_, ubPerTokenScale_, EpiM);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(2);
+
+            AscendC::PipeBarrier<PIPE_V>();
+            ColBroadcastMul(ubCFp32_, ubMul_, ubRowBlocks_, EpiM, EpiN);
+            AscendC::PipeBarrier<PIPE_V>();
+
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(0);
+            AscendC::Cast(ubD_, ubCFp32_, AscendC::RoundMode::CAST_RINT, kTileCount);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
+            if (expertIdx == UINT32_MAX) {
+                CopyUb2Gm2D(gmD[tileOff], ubD_, aM, aN, params_.strideN, EpiN);
+            } else {
+                DoCombineSend(aM, aN, groupOffsetD, expertIdx, static_cast<uint32_t>(tileOff));
+            }
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(0);
+        }
+    }
+
+private:
+    __aicore__ inline GM_ADDR GetWinAddrByRankId(int32_t rankId, uint8_t expertLocalId) {
+        return calcInfo_.window.data(rankId) + calcInfo_.winDataSizeOffset_ +
+               expertLocalId * calcInfo_.expertPerSizeOnWin_ + rankId * OPT_RANK_OFFSET;
+    }
+
+    __aicore__ inline void DoCombineSend(uint32_t aM, uint32_t aN, int64_t groupOffsetD,
+                                         uint32_t expertIdx, uint32_t tileOffsetD) {
+        if (!epSendCountLoaded_) {
+            AscendC::GlobalTensor<int32_t> epSendCountGM;
+            epSendCountGM.SetGlobalBuffer((__gm__ int32_t *)calcInfo_.epSendCount_);
+            const AscendC::DataCopyExtParams epSendCntParams = {
+                1U, static_cast<uint32_t>(calcInfo_.moeSendNum_ * sizeof(uint32_t)), 0U, 0U, 0U};
+            const AscendC::DataCopyPadExtParams<int32_t> copyPadParams{false, 0U, 0U, 0U};
+            AscendC::DataCopyPad(epSendCountLocal_, epSendCountGM, epSendCntParams, copyPadParams);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+            epSendCountLoaded_ = true;
+        }
+
+        const uint32_t rowBytes = aN * static_cast<uint32_t>(sizeof(ElementD));
+        const uint32_t srcStrideBlocks =
+            EpiN * static_cast<uint32_t>(sizeof(ElementD)) / kBlockBytes - CeilDiv(rowBytes, kBlockBytes);
+        const uint32_t dstStrideBytes = (params_.strideN - aN) * static_cast<uint32_t>(sizeof(ElementD));
+        const int64_t offsetD = groupOffsetD + tileOffsetD;
+        const uint32_t startToken = static_cast<uint32_t>(offsetD / calcInfo_.axisH_);
+        const uint32_t tokenOffset = static_cast<uint32_t>(offsetD - static_cast<int64_t>(startToken) * calcInfo_.axisH_);
+        uint32_t itToken = startToken;
+        const uint32_t endToken = startToken + aM;
+        uint32_t sendCount = (expertIdx == 0U) ? 0U : static_cast<uint32_t>(epSendCountLocal_.GetValue(expertOffset_ - 1U));
+        for (uint32_t epRank = 0U; epRank < calcInfo_.epWorldSize_ && itToken < endToken; ++epRank) {
+            const uint32_t prevSendCount = sendCount;
+            sendCount = static_cast<uint32_t>(epSendCountLocal_.GetValue(expertOffset_ + epRank));
+            if (prevSendCount <= itToken && itToken < sendCount) {
+                const uint32_t copyTokens = (sendCount < endToken ? sendCount : endToken) - itToken;
+                AscendC::DataCopyExtParams copyParams(static_cast<uint16_t>(copyTokens), rowBytes,
+                                                      srcStrideBlocks, dstStrideBytes, 0U);
+                GM_ADDR rankGM = GetWinAddrByRankId(static_cast<int32_t>(epRank), static_cast<uint8_t>(expertIdx)) +
+                                 calcInfo_.epRankId_ * calcInfo_.moeExpertPerRankNum_ * calcInfo_.expertPerSizeOnWin_;
+                AscendC::GlobalTensor<ElementD> rankWindow;
+                rankWindow.SetGlobalBuffer((__gm__ ElementD *)rankGM);
+                AscendC::DataCopyPad(rankWindow[(itToken - prevSendCount) * calcInfo_.axisH_ + tokenOffset],
+                                     ubD_[(itToken - startToken) * EpiN], copyParams);
+                itToken += copyTokens;
+            }
+        }
+    }
+
+    Params params_{};
+    MoeDistributeCombineImpl::CombineCalcInfo calcInfo_;
+    AscendC::LocalTensor<int32_t> ubC_;
+    AscendC::LocalTensor<float> ubScale_;
+    AscendC::LocalTensor<float> ubPerTokenScale_;
+    AscendC::LocalTensor<ElementD> ubD_;
+    AscendC::LocalTensor<float> ubCFp32_;
+    AscendC::LocalTensor<float> ubMul_;
+    AscendC::LocalTensor<float> ubRowBlocks_;
+    AscendC::LocalTensor<int32_t> epSendCountLocal_;
+    bool epSendCountLoaded_{false};
+    uint32_t expertOffset_{0};
+};
+
+// Multiply clamped silu(gate) and up halves from SwigluDequantEpilogue, scale routed rows by
+// `routeWeights` (nullptr for shared expert), round to BF16 to match the native activation boundary,
+// and dynamically quantize to INT8 with an absmax floor of 127e-30f so zero-weight rows stay finite.
+namespace QuantSpaceInfo {
+constexpr uint32_t UB_SIZE = 32;
+constexpr uint32_t MAX_QUANT_ROW_ONCE = 8;
+constexpr uint32_t QUANT_SPACE_FACTOR = 176 * 1024 / 11;
+constexpr uint32_t REDUCE_MAX_DST_STRIDE = UB_SIZE / sizeof(float);
+} // namespace QuantSpaceInfo
+constexpr int32_t EPILOGUE_QUANT_HANDOFF_EVENT_ID = 4;
+constexpr int32_t BLOCK_QUANT_INPUT_EVENT_ID = 3;
+constexpr int32_t BLOCK_QUANT_OUTPUT_EVENT_ID = 2;
+
+__aicore__ inline void SyncEpilogueQuantHandoff() {
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EPILOGUE_QUANT_HANDOFF_EVENT_ID);
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EPILOGUE_QUANT_HANDOFF_EVENT_ID);
+}
+
+__aicore__ inline void CalQuantRow(uint32_t column, uint32_t &row) {
+    row = QuantSpaceInfo::QUANT_SPACE_FACTOR / column;
+    row = row < QuantSpaceInfo::MAX_QUANT_ROW_ONCE ? row : QuantSpaceInfo::MAX_QUANT_ROW_ONCE;
+}
+
+class SwigluDynamicQuant {
+public:
+    struct Params {
+        __gm__ float *ptrInput{nullptr};
+        uint32_t inputCols{0};
+        __gm__ float *ptrDequantScale{nullptr};
+        __gm__ int8_t *ptrOutput{nullptr};
+        uint32_t outputCols{0};
+        uint32_t tileRow{0};
+        uint32_t tileColumn{0};
+        __gm__ float *routeWeights{nullptr};
+    };
+
+    __aicore__ inline SwigluDynamicQuant(const CoreScratch &scratch, const Params &p) : params_(p) {
+        size_t off = 0U;
+        tileRow_ = p.tileRow;
+        tileColumn_ = p.tileColumn;
+        tileCount_ = tileRow_ * tileColumn_;
+        halfTileColumn_ = tileColumn_ >> 1U;
+        halfTileCount_ = tileRow_ * halfTileColumn_;
+        ubInput_ = scratch.ub.template AtByte<float>(off);
+        off += tileCount_ * sizeof(float);
+        ubDequantScale_ = scratch.ub.template AtByte<float>(off);
+        off += RoundUp(tileRow_ * static_cast<uint32_t>(sizeof(float)), QuantSpaceInfo::UB_SIZE);
+        ubOutput_ = scratch.ub.template AtByte<int8_t>(off);
+        off += tileCount_ * sizeof(int8_t);
+        ubAbs_ = scratch.ub.template AtByte<float>(off);
+        off += tileCount_ * sizeof(float);
+        ubMax_ = scratch.ub.template AtByte<float>(off);
+        off += halfTileCount_ * sizeof(float);
+        ubReduceMax_ = scratch.ub.template AtByte<float>(off);
+        off += RoundUp(tileRow_ * QuantSpaceInfo::REDUCE_MAX_DST_STRIDE * static_cast<uint32_t>(sizeof(float)),
+                       QuantSpaceInfo::UB_SIZE);
+        ubQuantScale_ = scratch.ub.template AtByte<float>(off);
+        ubInputTmp_ = ubAbs_;
+        ubInputRightHalf_ = ubAbs_;
+        ubQuantF32_ = ubAbs_;
+        ubQuantS32_ = ubAbs_.ReinterpretCast<int32_t>();
+        ubQuantF16_ = ubAbs_.ReinterpretCast<half>();
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_OUTPUT_EVENT_ID);
+    }
+
+    __aicore__ inline ~SwigluDynamicQuant() {
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_OUTPUT_EVENT_ID);
+    }
+
+    __aicore__ inline void UpdateParams(const Params &p) {
+        params_ = p;
+    }
+
+    __aicore__ inline void Run(uint32_t blockRowOff, uint32_t blockColOff,
+                               uint32_t actualBlockM, uint32_t actualBlockN, bool singleAiv) {
+        AscendC::GlobalTensor<float> gmInput;
+        gmInput.SetGlobalBuffer(params_.ptrInput);
+        AscendC::GlobalTensor<float> gmDequantScale;
+        gmDequantScale.SetGlobalBuffer(params_.ptrDequantScale);
+        AscendC::GlobalTensor<int8_t> gmOutput;
+        gmOutput.SetGlobalBuffer(params_.ptrOutput);
+        RowTileGrid subGrid(actualBlockM, actualBlockN, tileRow_, tileColumn_);
+        const uint32_t loops = subGrid.Count();
+        const uint32_t subIdx = singleAiv ? 0U : static_cast<uint32_t>(::fdm::GetSubBlockIdx());
+        const uint32_t subNum = singleAiv ? 1U : static_cast<uint32_t>(::fdm::GetSubBlockNum());
+        for (uint32_t i = subIdx; i < loops; i += subNum) {
+            uint32_t rSub = 0, cSub = 0, aM = 0, aN = 0;
+            subGrid.TileAt(i, rSub, cSub, aM, aN);
+            const uint32_t row = blockRowOff + rSub;
+            const uint32_t col = blockColOff + cSub;
+            QuantTileComputeScales(row, col, aM, aN, gmInput);
+            QuantTileEmitOutput(row, col, aM, aN, gmDequantScale, gmOutput);
+        }
+    }
+
+private:
+    __aicore__ inline void QuantTileComputeScales(uint32_t row, uint32_t col, uint32_t aM, uint32_t aN,
+                                                  const AscendC::GlobalTensor<float> &gmInput) {
+        const int64_t inOff = RowOffset(row, col, params_.inputCols);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
+        CopyGm2Ub2D(ubInput_, gmInput[inOff], aM, aN, tileColumn_, params_.inputCols);
+        CopyGm2Ub2D(ubInputRightHalf_, gmInput[inOff + static_cast<int64_t>(params_.inputCols >> 1)],
+                    aM, aN, tileColumn_, params_.inputCols);
+        if (params_.routeWeights != nullptr) {
+            AscendC::GlobalTensor<float> weights;
+            weights.SetGlobalBuffer(params_.routeWeights + row);
+            CopyGm2Ub1D(ubQuantScale_, weights, aM);
+            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(BLOCK_QUANT_INPUT_EVENT_ID);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(BLOCK_QUANT_INPUT_EVENT_ID);
+        }
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(BLOCK_QUANT_INPUT_EVENT_ID);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(BLOCK_QUANT_INPUT_EVENT_ID);
+        AscendC::Mul(ubInput_, ubInput_, ubInputRightHalf_, tileCount_);
+        AscendC::PipeBarrier<PIPE_V>();
+        if (params_.routeWeights != nullptr) {
+            for (uint32_t r = 0; r < aM; ++r) {
+                auto values = ubInput_[r * tileColumn_];
+                AscendC::Muls(values, values, ubQuantScale_.GetValue(r), tileColumn_);
+            }
+        }
+        ::fdm::roundBF16(ubInput_, ubMax_, tileCount_);
+        AscendC::Abs(ubAbs_, ubInput_, tileCount_);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Maxs(ubAbs_, ubAbs_, 127.0e-30f, tileCount_);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t r = 0; r < tileRow_; ++r) {
+            AscendC::Max(ubMax_[r * halfTileColumn_], ubAbs_[r * tileColumn_],
+                         ubAbs_[r * tileColumn_ + halfTileColumn_], halfTileColumn_);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Muls(ubInputTmp_, ubInput_, 127.0f, tileCount_);
+        AscendC::PipeBarrier<PIPE_V>();
+        for (uint32_t r = 0; r < tileRow_; ++r) {
+            AscendC::ReduceMax<float>(ubReduceMax_[r * QuantSpaceInfo::REDUCE_MAX_DST_STRIDE],
+                                      ubMax_[r * halfTileColumn_], ubInput_[r * halfTileColumn_],
+                                      halfTileColumn_, false);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::WholeReduceMax(ubQuantScale_, ubReduceMax_, 1, tileRow_, 1, 1, 1,
+                                AscendC::ReduceOrder::ORDER_ONLY_VALUE);
+        AscendC::SetFlag<AscendC::HardEvent::V_S>(BLOCK_QUANT_INPUT_EVENT_ID);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
+        AscendC::Muls(ubDequantScale_, ubQuantScale_, 1.0f / 127.0f, tileRow_);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_INPUT_EVENT_ID);
+    }
+
+    __aicore__ inline void QuantTileEmitOutput(uint32_t row, uint32_t col, uint32_t aM, uint32_t aN,
+                                               const AscendC::GlobalTensor<float> &gmDequantScale,
+                                               const AscendC::GlobalTensor<int8_t> &gmOutput) {
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_INPUT_EVENT_ID);
+        CopyUb2Gm1D(gmDequantScale[row], ubDequantScale_, aM);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
+        AscendC::WaitFlag<AscendC::HardEvent::V_S>(BLOCK_QUANT_INPUT_EVENT_ID);
+        for (uint32_t r = 0; r < tileRow_; ++r) {
+            AscendC::Muls(ubQuantF32_[r * tileColumn_], ubInputTmp_[r * tileColumn_],
+                          1.0f / ubReduceMax_.GetValue(r * QuantSpaceInfo::REDUCE_MAX_DST_STRIDE), tileColumn_);
+        }
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Cast(ubQuantS32_, ubQuantF32_, AscendC::RoundMode::CAST_RINT, tileCount_);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::SetDeqScale(static_cast<half>(1.0));
+        AscendC::Cast(ubQuantF16_, ubQuantS32_, AscendC::RoundMode::CAST_RINT, tileCount_);
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_OUTPUT_EVENT_ID);
+        AscendC::Cast(ubOutput_, ubQuantF16_, AscendC::RoundMode::CAST_RINT, tileCount_);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_OUTPUT_EVENT_ID);
+        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
+        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_OUTPUT_EVENT_ID);
+        CopyUb2Gm2D(gmOutput[RowOffset(row, col, params_.outputCols)], ubOutput_, aM, aN,
+                    params_.outputCols, tileColumn_);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_OUTPUT_EVENT_ID);
+    }
+
+    Params params_;
+    uint32_t tileRow_{0};
+    uint32_t tileColumn_{0};
+    uint32_t tileCount_{0};
+    uint32_t halfTileColumn_{0};
+    uint32_t halfTileCount_{0};
+    AscendC::LocalTensor<float> ubInput_;
+    AscendC::LocalTensor<float> ubDequantScale_;
+    AscendC::LocalTensor<int8_t> ubOutput_;
+    AscendC::LocalTensor<float> ubAbs_;
+    AscendC::LocalTensor<float> ubMax_;
+    AscendC::LocalTensor<float> ubReduceMax_;
+    AscendC::LocalTensor<float> ubQuantScale_;
+    AscendC::LocalTensor<float> ubInputTmp_;
+    AscendC::LocalTensor<float> ubInputRightHalf_;
+    AscendC::LocalTensor<float> ubQuantF32_;
+    AscendC::LocalTensor<int32_t> ubQuantS32_;
+    AscendC::LocalTensor<half> ubQuantF16_;
+};
+
 // Down projection. Each group can start as soon as its own INT8 input has been published.
 namespace GMM2 {
 constexpr uint64_t SOFT_SYNC_OFFSET = 976 * 1024;
@@ -896,1877 +1873,333 @@ constexpr uint64_t FIRST_EXPERT_REGION_BYTES =
     static_cast<uint64_t>(FIRST_EXPERT_SLOT_TOTAL) * FIRST_EXPERT_OUT_STRIDE_BYTES;
 } // namespace GMM2
 
-template <TemplateMC2TypeClass, class BlockMmad_, class BlockEpilogue_, class BlockScheduler_,
-          uint32_t WORKSPACE_STAGES_, class ElementGroupList_>
-class GroupedMatmulSliceMPerTokenDequantMultiStageWorkspace {
+template <TemplateMC2TypeClass>
+class Gmm2Pipeline {
 public:
-    using BlockMmad = BlockMmad_;
-    using ArchTag = typename BlockMmad::ArchTag;
-    using L1TileShape = typename BlockMmad::L1TileShape;
-    using ElementA = typename BlockMmad::ElementA;
-    using LayoutA = typename BlockMmad::LayoutA;
-    using ElementB = typename BlockMmad::ElementB;
-    using LayoutB = typename BlockMmad::LayoutB;
-    using ElementC = typename BlockMmad::ElementC;
-    using LayoutC = typename BlockMmad::LayoutC;
-    using ElementAccumulator = typename BlockMmad::ElementAccumulator;
-    using BlockEpilogue = BlockEpilogue_;
-    using ElementScale = typename BlockEpilogue::ElementRawScale;
-    using LayoutScale = typename BlockEpilogue::LayoutScale;
-    using ElementPerTokenScale = typename BlockEpilogue::ElementPerTokenScale;
-    using LayoutPerTokenScale = typename BlockEpilogue::LayoutPerTokenScale;
-    using ElementD = typename BlockEpilogue::ElementD;
-    using LayoutD = typename BlockEpilogue::LayoutD;
-    using EpilogueParams = typename BlockEpilogue::Params;
-    using BlockScheduler = BlockScheduler_;
-    using ElementGroupList = ElementGroupList_;
+    using Matmul = Int8NzMatmul<GMM2_L1M, GMM2_L1N, GMM2_L1K, GMM2_L0K,
+                                CUSTOM_PRELOAD_STAGES, GMM2_L1A_STAGES, GMM2_L1B_STAGES,
+                                GMM2_L0A_STAGES, GMM2_L0B_STAGES, CUSTOM_ENABLE_SHUFFLE_K>;
+    using Epilogue = CombineDequantEpilogue<GMM2_EPIM, GMM2_L1N, ExpandXType>;
 
     struct Params {
-        GemmCoord problemShape;
-        uint32_t problemCount;
-        __gm__ ElementGroupList_ *ptrGroupList;
-        __gm__ ElementA *ptrA;
-        LayoutA layoutA;
-        __gm__ ElementB *ptrB;
-        LayoutB layoutB;
-        __gm__ ElementScale *ptrScale;
-        LayoutScale layoutScale;
-        __gm__ ElementPerTokenScale *ptrPerTokenScale;
-        LayoutPerTokenScale layoutPerTokenScale;
-        __gm__ ElementD *ptrD;
-        LayoutD layoutD;
-        uint32_t batchSize;
-        GemmCoord sharedGmm2ProblemShape;
-        __gm__ ElementA *ptrSharedA;
-        __gm__ ElementB *ptrSharedB;
-        __gm__ ElementD *ptrSharedD;
-        __gm__ ElementScale *ptrSharedScale;
-        __gm__ ElementPerTokenScale *ptrSharedPtrPerTokenScale;
-        LayoutA sharedLayoutA;
-        LayoutB sharedLayoutB;
-        LayoutPerTokenScale sharedLayoutPerTokenScale;
-        LayoutD sharedLayoutD;
-        GM_ADDR ptrWorkspace;
-        void *combiner;
-        GM_ADDR ptrC;
-        GM_ADDR ptrGroupListI32;
-        uint32_t epRankSize;
-        GM_ADDR ptrExpertTokenNums;
-        GM_ADDR gmReserved;
-
-        CATLASS_DEVICE
-        Params() {}
-
-        CATLASS_DEVICE
-        Params(GemmCoord problemShape_, uint32_t problemCount_, GM_ADDR ptrGroupList_, GM_ADDR ptrA_, LayoutA layoutA_,
-               GM_ADDR ptrB_, LayoutB layoutB_, GM_ADDR ptrScale_, LayoutScale layoutScale_, GM_ADDR ptrPerTokenScale_,
-               LayoutPerTokenScale layoutPerTokenScale_, GM_ADDR ptrD_, LayoutD layoutD_, uint32_t batchSize_,
-               GemmCoord sharedGmm2ProblemShape_, GM_ADDR ptrSharedA_, GM_ADDR ptrSharedB_, GM_ADDR ptrSharedD_,
-               GM_ADDR ptrSharedScale_, GM_ADDR ptrSharedPtrPerTokenScale_, LayoutA sharedLayoutA_,
-               LayoutB sharedLayoutB_,
-               LayoutPerTokenScale sharedLayoutPerTokenScale_, LayoutD sharedLayoutD_,
-               GM_ADDR ptrWorkspace_, void *combiner_, GM_ADDR ptrC_, GM_ADDR ptrGroupListI32_,
-               uint32_t epRankSize_, GM_ADDR ptrExpertTokenNums_, GM_ADDR gmReserved_)
-            : problemShape(problemShape_),
-              problemCount(problemCount_),
-              ptrGroupList(reinterpret_cast<__gm__ ElementGroupList *>(ptrGroupList_)),
-              ptrA(reinterpret_cast<__gm__ ElementA *>(ptrA_)),
-              layoutA(layoutA_),
-              ptrB(reinterpret_cast<__gm__ ElementB *>(ptrB_)),
-              layoutB(layoutB_),
-              ptrScale(reinterpret_cast<__gm__ ElementScale *>(ptrScale_)),
-              layoutScale(layoutScale_),
-              ptrPerTokenScale(reinterpret_cast<__gm__ ElementPerTokenScale *>(ptrPerTokenScale_)),
-              layoutPerTokenScale(layoutPerTokenScale_),
-              ptrD(reinterpret_cast<__gm__ ElementD *>(ptrD_)),
-              layoutD(layoutD_),
-              batchSize(batchSize_),
-              sharedGmm2ProblemShape(sharedGmm2ProblemShape_),
-              ptrSharedB(reinterpret_cast<__gm__ ElementB *>(ptrSharedB_)),
-              ptrSharedScale(reinterpret_cast<__gm__ ElementScale *>(ptrSharedScale_)),
-              ptrSharedD(reinterpret_cast<__gm__ ElementD *>(ptrSharedD_)),
-              ptrSharedA(reinterpret_cast<__gm__ ElementA *>(ptrSharedA_)),
-              ptrSharedPtrPerTokenScale(reinterpret_cast<__gm__ ElementPerTokenScale *>(ptrSharedPtrPerTokenScale_)),
-              sharedLayoutA(sharedLayoutA_),
-              sharedLayoutB(sharedLayoutB_),
-              sharedLayoutPerTokenScale(sharedLayoutPerTokenScale_),
-              sharedLayoutD(sharedLayoutD_),
-              ptrWorkspace(ptrWorkspace_),
-              combiner(combiner_),
-              ptrC(ptrC_),
-              ptrGroupListI32(ptrGroupListI32_),
-              epRankSize(epRankSize_),
-              ptrExpertTokenNums(ptrExpertTokenNums_),
-              gmReserved(gmReserved_)
-        {}
+        uint32_t problemN{0};
+        uint32_t problemK{0};
+        uint32_t problemCount{0};
+        __gm__ int64_t *ptrGroupList{nullptr};
+        __gm__ int8_t *ptrA{nullptr};
+        __gm__ int8_t *ptrB{nullptr};
+        __gm__ float *ptrScale{nullptr};
+        __gm__ float *ptrPerTokenScale{nullptr};
+        __gm__ ExpandXType *ptrD{nullptr};
+        uint32_t sharedM{0};
+        uint32_t sharedN{0};
+        uint32_t sharedK{0};
+        __gm__ int8_t *ptrSharedA{nullptr};
+        __gm__ int8_t *ptrSharedB{nullptr};
+        __gm__ ExpandXType *ptrSharedD{nullptr};
+        __gm__ float *ptrSharedScale{nullptr};
+        __gm__ float *ptrSharedPerTokenScale{nullptr};
+        void *combiner{nullptr};
+        GM_ADDR ptrC{nullptr};
+        GM_ADDR ptrGroupListI32{nullptr};
+        uint32_t epRankSize{0};
+        GM_ADDR ptrExpertTokenNums{nullptr};
+        GM_ADDR gmReserved{nullptr};
     };
 
-    CATLASS_DEVICE GroupedMatmulSliceMPerTokenDequantMultiStageWorkspace(const EpWindow &window)
-    {
-        syncGmAddr = window.state(window.rank);
+    __aicore__ inline explicit Gmm2Pipeline(const EpWindow &window) {
+        syncGmAddr_ = window.state(window.rank);
     }
 
     template <int32_t CORE_TYPE = g_coreType>
-    CATLASS_DEVICE void operator()(Params const &params);
-    CATLASS_DEVICE
-    void WaitGmm2QuantReady(uint32_t slotIdx)
-    {
+    __aicore__ inline void operator()(const Params &params);
+
+    template <>
+    __aicore__ inline void operator()<AscendC::AIC>(const Params &params) {
+        TileGrid grid;
+        Matmul matmul(scratch_);
+        AscendC::GlobalTensor<int8_t> gmA;
+        gmA.SetGlobalBuffer(params.ptrA);
+        AscendC::GlobalTensor<int8_t> gmB;
+        gmB.SetGlobalBuffer(params.ptrB);
+        AscendC::GlobalTensor<int32_t> gmC;
+        gmC.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(params.ptrC));
+
+        const uint32_t coreIdx = static_cast<uint32_t>(::fdm::GetBlockIdx());
+        const uint32_t coreNum = static_cast<uint32_t>(::fdm::GetBlockNum());
+        int64_t gmGroupOffsetA = 0;
+        int64_t gmGroupOffsetB = 0;
+        int64_t gmGroupOffsetC = static_cast<int64_t>(params.sharedM) * params.sharedN;
+        uint32_t startCoreIdx = 0U;
+        SyncNotifier notifier{syncGmAddr_ + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(coreIdx),
+                              scratch_.ub.template AtByte<int32_t>(180 * 1024), 0};
+
+        __gm__ int32_t *groupMBase = Gmm2GroupMTable(params.ptrGroupList, params.problemCount);
+        for (uint32_t groupIdx = 0; groupIdx < params.problemCount; ++groupIdx) {
+            WaitGmm2QuantReady(groupIdx);
+            const uint32_t currentM = GetGroupM(groupIdx, coreIdx, groupMBase);
+            grid.Reset(currentM, params.problemN, params.problemK, GMM2_L1M, GMM2_L1N);
+            const uint32_t coreLoops = grid.Count();
+            const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
+            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+                uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                const int64_t offA = RowOffset(mIdx * GMM2_L1M, 0U, params.problemK);
+                const int64_t offB = Int8NzOffset(0U, nIdx * GMM2_L1N, params.problemK);
+                const int64_t offC = RowOffset(mIdx * GMM2_L1M, nIdx * GMM2_L1N, params.problemN);
+                matmul.ComputeTile(gmA[gmGroupOffsetA + offA], params.problemK,
+                                   gmB[gmGroupOffsetB + offB], params.problemK,
+                                   gmC[gmGroupOffsetC + offC], params.problemN,
+                                   aM, aN, params.problemK, &notifier);
+            }
+            gmGroupOffsetA += static_cast<int64_t>(currentM) * params.problemK;
+            gmGroupOffsetC += static_cast<int64_t>(currentM) * params.problemN;
+            gmGroupOffsetB += static_cast<int64_t>(params.problemK) * params.problemN;
+            startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
+        }
+
+        WaitGmm2QuantReady(params.problemCount);
+        gmA.SetGlobalBuffer(params.ptrSharedA);
+        gmB.SetGlobalBuffer(params.ptrSharedB);
+        gmC.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(params.ptrC));
+        grid.Reset(params.sharedM, params.sharedN, params.sharedK, GMM2_L1M, GMM2_L1N);
+        const uint32_t coreLoops = grid.Count();
+        const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
+        for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+            uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+            grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+            const int64_t offA = RowOffset(mIdx * GMM2_L1M, 0U, params.sharedK);
+            const int64_t offB = Int8NzOffset(0U, nIdx * GMM2_L1N, params.sharedK);
+            const int64_t offC = RowOffset(mIdx * GMM2_L1M, nIdx * GMM2_L1N, params.sharedN);
+            matmul.ComputeTile(gmA[offA], params.sharedK, gmB[offB], params.sharedK,
+                               gmC[offC], params.sharedN, aM, aN, params.sharedK, &notifier);
+        }
+        matmul.Flush();
+    }
+
+    template <>
+    __aicore__ inline void operator()<AscendC::AIV>(const Params &params) {
+        auto *combiner =
+            reinterpret_cast<MoeDistributeCombineImpl::CamMoeDistributeCombine<TemplateMC2TypeFunc> *>(params.combiner);
+        const uint32_t coreIdx = static_cast<uint32_t>(::fdm::GetBlockIdx() / ::fdm::GetSubBlockNum());
+        const uint32_t coreNum = static_cast<uint32_t>(::fdm::GetBlockNum());
+        {
+            TileGrid grid;
+            Epilogue epilogue(scratch_, combiner->GetCalcInfo());
+            int64_t gmGroupOffsetC = static_cast<int64_t>(params.sharedM) * params.sharedN;
+            int64_t gmGroupOffsetScale = 0;
+            int64_t gmGroupOffsetPerTokenScale = 0;
+            int64_t gmGroupOffsetD = 0;
+            uint32_t target = 1U;
+            uint32_t startCoreIdx = 0U;
+            auto *gmCBase = reinterpret_cast<__gm__ int32_t *>(params.ptrC);
+            __gm__ int32_t *groupMBase = Gmm2GroupMTable(params.ptrGroupList, params.problemCount);
+
+            for (uint32_t groupIdx = 0; groupIdx < params.problemCount; ++groupIdx) {
+                if (::fdm::GetSubBlockIdx() == 1) {
+                    WaitRowPublished(groupIdx);
+                }
+                const uint32_t currentM = GetGroupMAiv(
+                    groupIdx, GMM2::GMM2_GROUP_M_AIV_COL_BASE + static_cast<uint32_t>(::fdm::GetBlockIdx()),
+                    groupMBase);
+                typename Epilogue::Params epParams{
+                    gmCBase + gmGroupOffsetC,
+                    params.ptrScale + gmGroupOffsetScale,
+                    params.ptrPerTokenScale + gmGroupOffsetPerTokenScale,
+                    params.ptrD + gmGroupOffsetD,
+                    params.problemN,
+                };
+                grid.Reset(currentM, params.problemN, params.problemK, GMM2_L1M, GMM2_L1N);
+                epilogue.UpdateParams(epParams);
+                const uint32_t coreLoops = grid.Count();
+                const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
+                for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+                    uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                    grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                    CheckSyncFlag(syncGmAddr_ + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(coreIdx), target,
+                                  scratch_.ub.template AtByte<int32_t>(GMM2::TOP_UB_SCRATCH_OFFSET));
+                    ++target;
+                    epilogue.Run(gmGroupOffsetD, groupIdx, mIdx * GMM2_L1M, nIdx * GMM2_L1N, aM, aN);
+                }
+                gmGroupOffsetC += static_cast<int64_t>(currentM) * params.problemN;
+                gmGroupOffsetScale += params.problemN;
+                gmGroupOffsetPerTokenScale += currentM;
+                gmGroupOffsetD += static_cast<int64_t>(currentM) * params.problemN;
+                startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
+            }
+
+            if (::fdm::GetSubBlockIdx() == 0) {
+                typename Epilogue::Params epParams{
+                    gmCBase, params.ptrSharedScale, params.ptrSharedPerTokenScale, params.ptrSharedD, params.sharedN,
+                };
+                grid.Reset(params.sharedM, params.sharedN, params.sharedK, GMM2_L1M, GMM2_L1N);
+                epilogue.UpdateParams(epParams);
+                const uint32_t coreLoops = grid.Count();
+                const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
+                for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
+                    uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                    grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                    CheckSyncFlag(syncGmAddr_ + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(coreIdx), target,
+                                  scratch_.ub.template AtByte<int32_t>(GMM2::TOP_UB_SCRATCH_OFFSET));
+                    ++target;
+                    epilogue.Run(0, UINT32_MAX, mIdx * GMM2_L1M, nIdx * GMM2_L1N, aM, aN);
+                }
+                combiner->AnnounceEpilogueDone();
+                combiner->WaitEpiloguesDone();
+                if (::fdm::GetBlockIdx() == ::fdm::GetBlockNum() * ::fdm::GetSubBlockNum() - 2) {
+                    LateStateCleanup(params);
+                }
+                AscendC::CrossCoreSetFlag<1, PIPE_MTE3>(MoeDistributeCombineImpl::RECV_SYNC_EVENT_ID);
+                AscendC::CrossCoreWaitFlag<1>(MoeDistributeCombineImpl::RECV_SYNC_EVENT_ID);
+            }
+        }
+        if (::fdm::GetSubBlockIdx() == 1) {
+            combiner->AnnounceEpilogueDone();
+        }
+        icache_preload(4);
+        if (::fdm::GetSubBlockIdx() == 1) {
+            scratch_.pipe.Init();
+            combiner->TPipeSet(&scratch_.pipe);
+            combiner->ProcessCombine();
+            combiner->TPipeSet(nullptr);
+            scratch_.pipe.Destroy();
+        }
+    }
+
+private:
+    __aicore__ inline void WaitGmm2QuantReady(uint32_t slotIdx) {
         AscendC::GlobalTensor<int32_t> notifyTensor;
-        notifyTensor.SetGlobalBuffer((__gm__ int32_t *)(syncGmAddr + GMM2::NOTIFY_GMM2_SOFT_SYNC_OFFSET));
-        int64_t index = static_cast<int64_t>(slotIdx) * GMM2::NOTIFY_GMM2_SLOT_STRIDE;
-        int32_t expected = static_cast<int32_t>(::fdm::GetBlockNum());
+        notifyTensor.SetGlobalBuffer((__gm__ int32_t *)(syncGmAddr_ + GMM2::NOTIFY_GMM2_SOFT_SYNC_OFFSET));
+        const int64_t index = static_cast<int64_t>(slotIdx) * GMM2::NOTIFY_GMM2_SLOT_STRIDE;
+        const int32_t expected = static_cast<int32_t>(::fdm::GetBlockNum());
         while (FlushAndGetValue<int32_t>(notifyTensor, index) != expected) {
             SPIN_WAIT_CYCLES();
         }
     }
 
-    CATLASS_DEVICE
-    __gm__ int32_t *Gmm2GroupMTable(__gm__ void *groupListGm, uint32_t problemCount)
-    {
-        uint64_t entries = (static_cast<uint64_t>(problemCount) * sizeof(int64_t) +
-                            GMM2::GROUP_LIST_REGION_ALIGN - 1) / GMM2::GROUP_LIST_REGION_ALIGN *
-                            GMM2::GROUP_LIST_REGION_ALIGN;
-        return reinterpret_cast<__gm__ int32_t *>(
-            reinterpret_cast<__gm__ uint8_t *>(groupListGm) + entries);
+    __aicore__ inline __gm__ int32_t *Gmm2GroupMTable(__gm__ void *groupListGm, uint32_t problemCount) {
+        const uint64_t entries = (static_cast<uint64_t>(problemCount) * sizeof(int64_t) +
+                                  GMM2::GROUP_LIST_REGION_ALIGN - 1) / GMM2::GROUP_LIST_REGION_ALIGN *
+                                 GMM2::GROUP_LIST_REGION_ALIGN;
+        return reinterpret_cast<__gm__ int32_t *>(reinterpret_cast<__gm__ uint8_t *>(groupListGm) + entries);
     }
 
-    CATLASS_DEVICE
-    uint32_t GetGroupM(uint32_t groupIdx, uint32_t colIdx, __gm__ int32_t *groupMBase)
-    {
+    __aicore__ inline uint32_t GetGroupM(uint32_t groupIdx, uint32_t colIdx, __gm__ int32_t *groupMBase) {
         AscendC::GlobalTensor<int32_t> mTensor;
         mTensor.SetGlobalBuffer(groupMBase);
         return static_cast<uint32_t>(FlushAndGetValue<int32_t>(
-            mTensor,
-            static_cast<int64_t>(groupIdx) * GMM2::GMM2_GROUP_M_ROW_STRIDE +
-            static_cast<int64_t>(colIdx) * GMM2::INT32_COUNT_PER_BLOCK));
+            mTensor, static_cast<int64_t>(groupIdx) * GMM2::GMM2_GROUP_M_ROW_STRIDE +
+                     static_cast<int64_t>(colIdx) * GMM2::INT32_COUNT_PER_BLOCK));
     }
 
-    CATLASS_DEVICE
-    uint32_t GetGroupMAiv(uint32_t groupIdx, uint32_t colIdx, __gm__ int32_t *groupMBase)
-    {
-        AscendC::LocalTensor<int32_t> mCellTensor =
-            resource.ubBuf.template GetBufferByByte<int32_t>(GMM2::TOP_UB_SCRATCH_OFFSET);
+    __aicore__ inline uint32_t GetGroupMAiv(uint32_t groupIdx, uint32_t colIdx, __gm__ int32_t *groupMBase) {
+        auto mCell = scratch_.ub.template AtByte<int32_t>(GMM2::TOP_UB_SCRATCH_OFFSET);
         AscendC::GlobalTensor<int32_t> mTensor;
-        mTensor.SetGlobalBuffer(groupMBase +
-            static_cast<int64_t>(groupIdx) * GMM2::GMM2_GROUP_M_ROW_STRIDE +
-            static_cast<int64_t>(colIdx) * GMM2::INT32_COUNT_PER_BLOCK);
-        AscendC::DataCopy(mCellTensor, mTensor, GMM2::INT32_COUNT_PER_BLOCK);
+        mTensor.SetGlobalBuffer(groupMBase + static_cast<int64_t>(groupIdx) * GMM2::GMM2_GROUP_M_ROW_STRIDE +
+                                static_cast<int64_t>(colIdx) * GMM2::INT32_COUNT_PER_BLOCK);
+        AscendC::DataCopy(mCell, mTensor, GMM2::INT32_COUNT_PER_BLOCK);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
-        return static_cast<uint32_t>(mCellTensor.GetValue(0));
+        return static_cast<uint32_t>(mCell.GetValue(0));
     }
 
-    CATLASS_DEVICE
-    void WaitRowPublished(uint32_t groupIdx)
-    {
-        uint32_t consumerIdx = ::fdm::GetBlockIdx() / ::fdm::GetSubBlockNum();
+    __aicore__ inline void WaitRowPublished(uint32_t groupIdx) {
+        const uint32_t consumerIdx = static_cast<uint32_t>(::fdm::GetBlockIdx() / ::fdm::GetSubBlockNum());
         AscendC::GlobalTensor<float> cellTensor;
         cellTensor.SetGlobalBuffer(
-            (__gm__ float *)(syncGmAddr + GMM2::SEND_DONE_TABLE_OFFSET) +
+            (__gm__ float *)(syncGmAddr_ + GMM2::SEND_DONE_TABLE_OFFSET) +
             static_cast<uint64_t>(GMM2::NOTIFY_PUBLISH_ROW_INDEX) * GMM2::NOTIFY_TABLE_ROW_STRIDE +
             static_cast<uint64_t>(consumerIdx) * GMM2::INT32_COUNT_PER_BLOCK);
-
-        AscendC::LocalTensor<float> flagTensor =
-            resource.ubBuf.template GetBufferByByte<float>(GMM2::TOP_UB_SCRATCH_OFFSET);
-        float target = static_cast<float>(static_cast<int32_t>(groupIdx) + 2);
-        bool rowPublished = false;
-        while (!rowPublished) {
+        auto flagTensor = scratch_.ub.template AtByte<float>(GMM2::TOP_UB_SCRATCH_OFFSET);
+        const float target = static_cast<float>(static_cast<int32_t>(groupIdx) + 2);
+        while (true) {
             AscendC::DataCopy(flagTensor, cellTensor, GMM2::INT32_COUNT_PER_BLOCK);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
-            rowPublished = flagTensor.GetValue(0) >= target;
-            if (!rowPublished) {
-                SPIN_WAIT_CYCLES();
+            if (flagTensor.GetValue(0) >= target) {
+                break;
             }
+            SPIN_WAIT_CYCLES();
         }
     }
 
-    CATLASS_DEVICE
-    void LateStateCleanup(Params const &params, bool isCleanupOwner, bool withGmm1Work)
-    {
-        uint32_t aivIdx = ::fdm::GetBlockIdx();
-        uint32_t subBlockNum = ::fdm::GetSubBlockNum();
-        uint32_t coreIdx = subBlockNum > 0 ? aivIdx / subBlockNum : aivIdx;
-        uint32_t localExpertNum = params.problemCount;
-        uint32_t zeroInts = GMM2::INT32_COUNT_PER_BLOCK;
-        if (withGmm1Work && isCleanupOwner) {
-            zeroInts = GMM2::CLEAN_CHUNK_INTS;
-        }
-        AscendC::LocalTensor<int32_t> tmpZeroLocalTensor =
-            resource.ubBuf.template GetBufferByByte<int32_t>(0);
-        AscendC::Duplicate(tmpZeroLocalTensor, (int32_t)0, zeroInts);
+    __aicore__ inline void LateStateCleanup(const Params &params) {
+        const uint32_t localExpertNum = params.problemCount;
+        auto zeroBuf = scratch_.ub.template AtByte<int32_t>(0);
+        AscendC::Duplicate(zeroBuf, static_cast<int32_t>(0), GMM2::CLEAN_CHUNK_INTS);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
 
-        LateStateCleanupDeepFuse(params, localExpertNum, isCleanupOwner, withGmm1Work,
-                                 tmpZeroLocalTensor);
-    }
+        const uint16_t slotBlocks = static_cast<uint16_t>(
+            ::fdm::GetBlockNum() * 2 + ((EXEC_FLAG & EXEC_FLAG_SHARED_EXPERT) ? 1 : 0));
+        AscendC::GlobalTensor<int32_t> softSyncTensor;
+        softSyncTensor.SetGlobalBuffer((__gm__ int32_t *)(syncGmAddr_ + GMM2::GMM1_SOFT_SYNC_OFFSET));
+        AscendC::DataCopy(softSyncTensor, zeroBuf, AscendC::DataCopyParams{slotBlocks, 1, 0, 15});
 
-    CATLASS_DEVICE
-    void LateStateCleanupDeepFuse(Params const &params, uint32_t localExpertNum, bool isCleanupOwner,
-                                  bool withGmm1Work, AscendC::LocalTensor<int32_t> &tmpZeroLocalTensor)
-    {
-        if (isCleanupOwner && withGmm1Work) {
-            const uint16_t slotBlocks =
-                static_cast<uint16_t>(::fdm::GetBlockNum() * 2 + ((EXEC_FLAG & EXEC_FLAG_SHARED_EXPERT) ? 1 : 0));
-            AscendC::GlobalTensor<int32_t> softSyncTensor;
-            softSyncTensor.SetGlobalBuffer(
-                (__gm__ int32_t *)(syncGmAddr + GMM2::GMM1_SOFT_SYNC_OFFSET));
-            AscendC::DataCopy(softSyncTensor, tmpZeroLocalTensor,
-                              AscendC::DataCopyParams{slotBlocks, 1, 0, 15});
-        }
-        if (!isCleanupOwner || !withGmm1Work) {
-            return;
-        }
-        CleanLateNotifyRegions(params, localExpertNum, tmpZeroLocalTensor);
-        WriteLateExpertTokenNums(params, localExpertNum);
-    }
-
-    CATLASS_DEVICE void CleanLateNotifyRegions(Params const &params, uint32_t localExpertNum,
-                                               AscendC::LocalTensor<int32_t> &tmpZeroLocalTensor)
-    {
-        // Cleared before launch in decode_moe.py so lagging AICs on 0-token ranks never race an in-kernel reset.
-        CleanLateRecvFlagRegions(params, localExpertNum, tmpZeroLocalTensor);
-    }
-
-    CATLASS_DEVICE
-    void CleanLateRecvFlagRegions(Params const &params, uint32_t localExpertNum,
-                                  AscendC::LocalTensor<int32_t> &tmpZeroLocalTensor)
-    {
+        // Recv flag regions; send-done/notify tables are cleared before launch in decode_moe.py.
         const uint32_t flagGroups = (localExpertNum < GMM2::RECV_PREFIX_MAX_GROUPS)
                                         ? localExpertNum : GMM2::RECV_PREFIX_MAX_GROUPS;
         const uint32_t flagInts = flagGroups * GMM2::RECV_PERFLAG_GROUP_INTS;
         AscendC::GlobalTensor<int32_t> flagRegion;
-        flagRegion.SetGlobalBuffer(
-            (__gm__ int32_t *)(params.gmReserved + GMM2::RECV_PREFIX_FLAG_BASE));
+        flagRegion.SetGlobalBuffer((__gm__ int32_t *)(params.gmReserved + GMM2::RECV_PREFIX_FLAG_BASE));
         for (uint32_t done = 0; done < flagInts; done += GMM2::CLEAN_CHUNK_INTS) {
-            const uint32_t thisChunk = (flagInts - done < GMM2::CLEAN_CHUNK_INTS)
-                                          ? (flagInts - done) : GMM2::CLEAN_CHUNK_INTS;
-            AscendC::DataCopy(flagRegion[done], tmpZeroLocalTensor, thisChunk);
+            const uint32_t chunk = (flagInts - done < GMM2::CLEAN_CHUNK_INTS) ? (flagInts - done) : GMM2::CLEAN_CHUNK_INTS;
+            AscendC::DataCopy(flagRegion[done], zeroBuf, chunk);
         }
-        const uint32_t firstExpertInts =
-            static_cast<uint32_t>(GMM2::FIRST_EXPERT_REGION_BYTES / sizeof(int32_t));
+        const uint32_t firstExpertInts = static_cast<uint32_t>(GMM2::FIRST_EXPERT_REGION_BYTES / sizeof(int32_t));
         AscendC::GlobalTensor<int32_t> firstExpertRegion;
-        firstExpertRegion.SetGlobalBuffer(
-            (__gm__ int32_t *)(params.gmReserved + GMM2::FIRST_EXPERT_ACK_OFFSET),
-            firstExpertInts);
+        firstExpertRegion.SetGlobalBuffer((__gm__ int32_t *)(params.gmReserved + GMM2::FIRST_EXPERT_ACK_OFFSET),
+                                          firstExpertInts);
         for (uint32_t done = 0; done < firstExpertInts; done += GMM2::CLEAN_CHUNK_INTS) {
-            const uint32_t thisChunk = (firstExpertInts - done < GMM2::CLEAN_CHUNK_INTS)
-                                          ? (firstExpertInts - done) : GMM2::CLEAN_CHUNK_INTS;
-            AscendC::DataCopy(firstExpertRegion[done], tmpZeroLocalTensor, thisChunk);
+            const uint32_t chunk = (firstExpertInts - done < GMM2::CLEAN_CHUNK_INTS)
+                                       ? (firstExpertInts - done) : GMM2::CLEAN_CHUNK_INTS;
+            AscendC::DataCopy(firstExpertRegion[done], zeroBuf, chunk);
         }
-    }
 
-    CATLASS_DEVICE
-    void WriteLateExpertTokenNums(Params const &params, uint32_t localExpertNum)
-    {
         AscendC::GlobalTensor<int32_t> sendCountsGlobal;
         sendCountsGlobal.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(params.ptrGroupListI32));
         AscendC::GlobalTensor<int64_t> expertTokenNumsTensor;
         expertTokenNumsTensor.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t *>(params.ptrExpertTokenNums));
-
-        const uint64_t tokenNumsAddr =
-            reinterpret_cast<uint64_t>(expertTokenNumsTensor.GetPhyAddr());
+        const uint64_t tokenNumsAddr = reinterpret_cast<uint64_t>(expertTokenNumsTensor.GetPhyAddr());
         const uint32_t headElems = static_cast<uint32_t>(
             (((tokenNumsAddr + 63ULL) & ~63ULL) - tokenNumsAddr) / sizeof(int64_t));
         const uint32_t clampedHead = headElems > localExpertNum ? localExpertNum : headElems;
         const uint32_t midElems = (localExpertNum - clampedHead) & ~7U;
         const uint32_t tailElems = localExpertNum - clampedHead - midElems;
-
-        AscendC::LocalTensor<int64_t> midLocal =
-            resource.ubBuf.template GetBufferByByte<int64_t>(GMM2::CLEAN_CHUNK_INTS * sizeof(int32_t));
-        uint32_t midIdx = 0;
-        uint32_t tmpTokenNum = 0;
-        for (uint32_t localMoeIndex = 0; localMoeIndex < localExpertNum; ++localMoeIndex) {
-            uint32_t tokenNum = FlushAndGetValue<int32_t>(
-                sendCountsGlobal, localMoeIndex * params.epRankSize + params.epRankSize - 1);
-            int64_t expertTokenNum =
-                static_cast<int64_t>(tokenNum) - static_cast<int64_t>(tmpTokenNum);
-            tmpTokenNum = tokenNum;
-            if (localMoeIndex < clampedHead || localMoeIndex >= clampedHead + midElems) {
-                expertTokenNumsTensor.SetValue(localMoeIndex, expertTokenNum);
+        auto midLocal = scratch_.ub.template AtByte<int64_t>(GMM2::CLEAN_CHUNK_INTS * sizeof(int32_t));
+        uint32_t midIdx = 0U;
+        uint32_t prevCount = 0U;
+        for (uint32_t e = 0; e < localExpertNum; ++e) {
+            const uint32_t count = FlushAndGetValue<int32_t>(sendCountsGlobal, e * params.epRankSize + params.epRankSize - 1);
+            const int64_t delta = static_cast<int64_t>(count) - static_cast<int64_t>(prevCount);
+            prevCount = count;
+            if (e < clampedHead || e >= clampedHead + midElems) {
+                expertTokenNumsTensor.SetValue(e, delta);
             } else {
-                midLocal.SetValue(midIdx, expertTokenNum);
-                midIdx += 1;
+                midLocal.SetValue(midIdx++, delta);
             }
         }
-        if (midElems > 0) {
+        if (midElems > 0U) {
             AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
             AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
             AscendC::DataCopy(expertTokenNumsTensor[clampedHead], midLocal, midElems);
         }
-        if (clampedHead > 0) {
+        if (clampedHead > 0U) {
             AscendC::DataCacheCleanAndInvalid<int64_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
-                                              AscendC::DcciDst::CACHELINE_OUT>(
-                expertTokenNumsTensor[0]);
+                                              AscendC::DcciDst::CACHELINE_OUT>(expertTokenNumsTensor[0]);
         }
-        if (tailElems > 0) {
+        if (tailElems > 0U) {
             AscendC::DataCacheCleanAndInvalid<int64_t, AscendC::CacheLine::SINGLE_CACHE_LINE,
                                               AscendC::DcciDst::CACHELINE_OUT>(
                 expertTokenNumsTensor[clampedHead + midElems]);
         }
     }
 
-    template <>
-    CATLASS_DEVICE void operator()<AscendC::AIC>(Params const &params)
-    {
-        BlockScheduler blockScheduler;
-        BlockMmad blockMmad(resource);
-        AscendC::GlobalTensor<ElementA> gmA;
-        gmA.SetGlobalBuffer(params.ptrA);
-        AscendC::GlobalTensor<ElementB> gmB;
-        {
-            gmB.SetGlobalBuffer(reinterpret_cast<__gm__ ElementB *>(params.ptrB));
-        }
-        AscendC::GlobalTensor<ElementGroupList> groupList;
-        groupList.SetGlobalBuffer(params.ptrGroupList);
-        uint32_t coreIdx = ::fdm::GetBlockIdx();
-        uint32_t coreNum = ::fdm::GetBlockNum();
-        int64_t gmGroupOffsetA = 0;
-        int64_t gmGroupOffsetB = 0;
-        int64_t gmGroupOffsetC = 0;
-        AscendC::GlobalTensor<ElementC> gmC;
-        gmC.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(params.ptrC));
-        gmGroupOffsetC += params.sharedGmm2ProblemShape.m() * params.sharedGmm2ProblemShape.n();
-        uint32_t startCoreIdx = 0;
-        aicSetFunc = {syncGmAddr + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(::fdm::GetBlockIdx()),
-                      resource.ubBuf.template GetBufferByByte<int32_t>(180 * 1024)};
-
-        __gm__ int32_t *groupMBase = Gmm2GroupMTable(params.ptrGroupList, params.problemCount);
-        for (uint32_t groupIdx = 0; groupIdx < params.problemCount; ++groupIdx) {
-            uint32_t currentM;
-            {
-                WaitGmm2QuantReady(groupIdx);
-                currentM = GetGroupM(groupIdx, static_cast<uint32_t>(::fdm::GetBlockIdx()), groupMBase);
-            }
-            GemmCoord inGroupProblemShape{currentM, params.problemShape.n(), params.problemShape.k()};
-
-            LayoutA layoutA = params.layoutA.GetTileLayout(inGroupProblemShape.GetCoordMK());
-            LayoutB layoutB = params.layoutB;
-            layout::RowMajor layoutC = layout::RowMajor{currentM, params.problemShape.n()};
-
-            blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape::M, L1TileShape::N));
-            uint32_t coreLoops = blockScheduler.GetCoreLoops();
-            uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-
-            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
-                GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
-                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
-                Callback callbackBeforeFixpipe{};
-                Callback callbackAfterFixpipe = MakeCallback(&aicSetFunc);
-                MatrixCoord offsetA{blockCoord.m() * L1TileShape::M, blockCoord.k() * L1TileShape::K};
-                MatrixCoord offsetB{blockCoord.k() * L1TileShape::K, blockCoord.n() * L1TileShape::N};
-                MatrixCoord offsetC{blockCoord.m() * L1TileShape::M, blockCoord.n() * L1TileShape::N};
-                int64_t gmOffsetA = layoutA.GetOffset(offsetA);
-                int64_t gmOffsetB = layoutB.GetOffset(offsetB);
-                int64_t gmOffsetC = layoutC.GetOffset(offsetC);
-
-                blockMmad(gmA[gmGroupOffsetA + gmOffsetA], layoutA, gmB[gmGroupOffsetB + gmOffsetB], layoutB,
-                          gmC[gmGroupOffsetC + gmOffsetC], layoutC, actualBlockShape, callbackBeforeFixpipe,
-                          callbackAfterFixpipe);
-            }
-            gmGroupOffsetA += inGroupProblemShape.m() * inGroupProblemShape.k();
-            gmGroupOffsetC += inGroupProblemShape.m() * inGroupProblemShape.n();
-            gmGroupOffsetB += inGroupProblemShape.k() * inGroupProblemShape.n();
-            startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
-        }
-
-        {
-            WaitGmm2QuantReady(params.problemCount);
-            gmA.SetGlobalBuffer(params.ptrSharedA);
-            gmB.SetGlobalBuffer(params.ptrSharedB);
-            gmC.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(params.ptrC));
-            GemmCoord inGroupProblemShape = params.sharedGmm2ProblemShape;
-            LayoutA layoutA = params.sharedLayoutA;
-            LayoutB layoutB = params.sharedLayoutB;
-            layout::RowMajor layoutC = layout::RowMajor{
-                params.sharedGmm2ProblemShape.m(), params.sharedGmm2ProblemShape.n()};
-
-            blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape::M, L1TileShape::N));
-            uint32_t coreLoops = blockScheduler.GetCoreLoops();
-            uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-
-            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
-                GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
-                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
-                Callback callbackBeforeFixpipe{};
-                Callback callbackAfterFixpipe = MakeCallback(&aicSetFunc);
-                MatrixCoord offsetA{blockCoord.m() * L1TileShape::M, blockCoord.k() * L1TileShape::K};
-                MatrixCoord offsetB{blockCoord.k() * L1TileShape::K, blockCoord.n() * L1TileShape::N};
-                MatrixCoord offsetC{blockCoord.m() * L1TileShape::M, blockCoord.n() * L1TileShape::N};
-                int64_t gmOffsetA = layoutA.GetOffset(offsetA);
-                int64_t gmOffsetB = layoutB.GetOffset(offsetB);
-                int64_t gmOffsetC = layoutC.GetOffset(offsetC);
-
-                blockMmad(
-                    gmA[gmOffsetA], layoutA,
-                    gmB[gmOffsetB], layoutB,
-                    gmC[gmOffsetC], layoutC,
-                    actualBlockShape,
-                    callbackBeforeFixpipe, callbackAfterFixpipe
-                );
-            }
-        }
-        blockMmad.SynchronizeBlock();
-    }
-
-    template <>
-    CATLASS_DEVICE void operator()<AscendC::AIV>(Params const &params)
-    {
-        auto *combiner = (MoeDistributeCombineImpl::CamMoeDistributeCombine<TemplateMC2TypeFunc> *)params.combiner;
-        uint32_t coreIdx = ::fdm::GetBlockIdx() / ::fdm::GetSubBlockNum();
-        uint32_t coreNum = ::fdm::GetBlockNum();
-        do {
-            BlockScheduler blockScheduler;
-            BlockEpilogue blockEpilogue(resource, combiner->GetCalcInfo());
-            int64_t gmGroupOffsetC = 0;
-            gmGroupOffsetC += params.sharedGmm2ProblemShape.m() * params.sharedGmm2ProblemShape.n();
-            int64_t gmGroupOffsetScale = 0;
-            int64_t gmGroupOffsetPerTokenScale = 0;
-            int64_t gmGroupOffsetD = 0;
-            AscendC::GlobalTensor<ElementGroupList> groupList;
-            groupList.SetGlobalBuffer(params.ptrGroupList);
-            uint32_t target = 1;
-            uint32_t startCoreIdx = 0;
-            __gm__ ElementScale *gmScalePtr;
-            {
-                gmScalePtr = reinterpret_cast<__gm__ ElementScale *>(params.ptrScale);
-            }
-
-            __gm__ int32_t *groupMBase = Gmm2GroupMTable(params.ptrGroupList, params.problemCount);
-            for (uint32_t groupIdx = 0; groupIdx < params.problemCount; ++groupIdx) {
-                uint32_t currentM;
-                {
-                    if (::fdm::GetSubBlockIdx() == 1) {
-                        WaitRowPublished(groupIdx);
-                    }
-                    currentM = GetGroupMAiv(
-                        groupIdx, GMM2::GMM2_GROUP_M_AIV_COL_BASE + static_cast<uint32_t>(::fdm::GetBlockIdx()),
-                        groupMBase);
-                }
-                GemmCoord inGroupProblemShape{currentM, params.problemShape.n(), params.problemShape.k()};
-
-                auto layoutC = layout::RowMajor{currentM, params.problemShape.n()};
-                LayoutScale layoutScale = params.layoutScale;
-                LayoutPerTokenScale layoutPerTokenScale =
-                    params.layoutPerTokenScale.GetTileLayout(inGroupProblemShape.template GetCoordByAxis<0>());
-                LayoutD layoutD = params.layoutD.GetTileLayout(inGroupProblemShape.GetCoordMN());
-                EpilogueParams epilogueParams;
-                __gm__ ElementC *gmCBase = reinterpret_cast<__gm__ ElementC *>(params.ptrC);
-                epilogueParams = EpilogueParams {
-                        gmCBase + gmGroupOffsetC,
-                                                gmScalePtr + gmGroupOffsetScale,
-                                                layoutScale,
-                                                params.ptrPerTokenScale + gmGroupOffsetPerTokenScale,
-                                                layoutPerTokenScale,
-                                                params.ptrD + gmGroupOffsetD,
-                                                layoutD};
-                blockScheduler.Update(inGroupProblemShape, L1TileShape::ToCoordMN());
-                blockEpilogue.UpdateParams(epilogueParams);
-                uint32_t coreLoops = blockScheduler.GetCoreLoops();
-                GemmCoord blockShapeMNK = L1TileShape::ToCoord();
-                uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-                for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
-                    GemmCoord blockCoordMNK = blockScheduler.GetBlockCoord(loopIdx);
-                    GemmCoord actualBlockShapeMNK = blockScheduler.GetActualBlockShape(blockCoordMNK);
-                    CheckSyncFlag(syncGmAddr + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(coreIdx), target,
-                                      resource.ubBuf.template GetBufferByByte<int32_t>(GMM2::TOP_UB_SCRATCH_OFFSET));
-                    target += 1;
-                    blockEpilogue(gmGroupOffsetD, groupIdx, blockShapeMNK, blockCoordMNK, actualBlockShapeMNK);
-                }
-
-                gmGroupOffsetC += currentM * params.problemShape.n();
-                gmGroupOffsetScale += inGroupProblemShape.n();
-                gmGroupOffsetPerTokenScale += inGroupProblemShape.m();
-                gmGroupOffsetD += inGroupProblemShape.m() * inGroupProblemShape.n();
-                startCoreIdx = (startCoreIdx + coreLoops) % coreNum;
-            }
-            {
-                if (::fdm::GetSubBlockIdx() == 0) {
-                    GemmCoord inGroupProblemShape = params.sharedGmm2ProblemShape;
-
-                    auto layoutC = layout::RowMajor{
-                        params.sharedGmm2ProblemShape.m(), params.sharedGmm2ProblemShape.n()};
-                    LayoutScale layoutScale = params.layoutScale;
-                    LayoutPerTokenScale layoutPerTokenScale =
-                        params.sharedLayoutPerTokenScale.GetTileLayout(
-                            inGroupProblemShape.template GetCoordByAxis<0>());
-                    LayoutD layoutD = params.sharedLayoutD.GetTileLayout(inGroupProblemShape.GetCoordMN());
-
-                    EpilogueParams epilogueParams{reinterpret_cast<__gm__ ElementC *>(params.ptrC),
-                                                  params.ptrSharedScale,
-                                                  layoutScale,
-                                                  params.ptrSharedPtrPerTokenScale,
-                                                  layoutPerTokenScale,
-                                                  params.ptrSharedD,
-                                                  layoutD};
-                    blockScheduler.Update(inGroupProblemShape, L1TileShape::ToCoordMN());
-                    blockEpilogue.UpdateParams(epilogueParams);
-                    uint32_t coreLoops = blockScheduler.GetCoreLoops();
-                    GemmCoord blockShapeMNK = L1TileShape::ToCoord();
-                    uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + coreNum) : coreIdx) - startCoreIdx;
-                    for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += coreNum) {
-                        GemmCoord blockCoordMNK = blockScheduler.GetBlockCoord(loopIdx);
-                        GemmCoord actualBlockShapeMNK = blockScheduler.GetActualBlockShape(blockCoordMNK);
-                        CheckSyncFlag(syncGmAddr + GMM2::SOFT_SYNC_OFFSET, static_cast<uint8_t>(coreIdx), target,
-                                      resource.ubBuf.template GetBufferByByte<int32_t>(GMM2::TOP_UB_SCRATCH_OFFSET));
-                        target += 1;
-                        blockEpilogue(0, UINT32_MAX, blockShapeMNK, blockCoordMNK, actualBlockShapeMNK);
-                    }
-                    combiner->AnnounceEpilogueDone();
-                    combiner->WaitEpiloguesDone();
-                    if (::fdm::GetBlockIdx() == ::fdm::GetBlockNum() * ::fdm::GetSubBlockNum() - 2) {
-                        LateStateCleanup(params, true, true);
-                    }
-
-                    AscendC::CrossCoreSetFlag<1, PIPE_MTE3>(
-                        MoeDistributeCombineImpl::RECV_SYNC_EVENT_ID);
-                    AscendC::CrossCoreWaitFlag<1>(
-                        MoeDistributeCombineImpl::RECV_SYNC_EVENT_ID);
-                }
-            }
-        } while (false);
-        if (::fdm::GetSubBlockIdx() == 1) {
-            combiner->AnnounceEpilogueDone();
-        }
-        icache_preload(4);
-        if (::fdm::GetSubBlockIdx() == 1) {
-            resource.pipe.Init();
-            combiner->TPipeSet(&resource.pipe);
-            combiner->ProcessCombine();
-            combiner->TPipeSet(nullptr);
-            resource.pipe.Destroy();
-        }
-    }
-
-private:
-    friend struct AicSetFunc;
-    struct AicSetFunc {
-        CATLASS_DEVICE
-        AicSetFunc() = default;
-
-        CATLASS_DEVICE
-        void operator()() const
-        {
-            PublishSyncFlag(flagAddr, idx, ++count, scratch);
-        }
-
-        __gm__ uint8_t *flagAddr;
-        uint8_t idx;
-        AscendC::LocalTensor<int32_t> scratch;
-        mutable int32_t count{0};
-    };
-
-    AicSetFunc aicSetFunc;
-    AscendC::GlobalTensor<GM_ADDR> epWinContext_;
-    GM_ADDR syncGmAddr;
-    Arch::Resource<ArchTag> resource;
+    GM_ADDR syncGmAddr_{nullptr};
+    CoreScratch scratch_;
 };
-} // namespace Catlass::Gemm::Kernel
-// END UMDK port
-
-// BEGIN UMDK port: fused_deep_moe/epilogue/dispatch_policy.h
-// GEMM epilogues. Apply the model's FP32 channel scales and the runtime per-token scales.
-namespace Catlass::Epilogue {
-template <uint32_t UB_STAGES_, uint32_t EXEC_FLAG_>
-struct EpilogueAtlasA2PerTokenDequantSwiglu {
-    using ArchTag = Arch::AtlasA2;
-    static constexpr uint32_t UB_STAGES = UB_STAGES_;
-    static constexpr uint32_t EXEC_FLAG = EXEC_FLAG_;
-};
-
-template <uint32_t UB_STAGES_, uint32_t EXEC_FLAG_>
-struct EpilogueAtlasA2PerTokenDequantCombine {
-    using ArchTag = Arch::AtlasA2;
-    static constexpr uint32_t UB_STAGES = UB_STAGES_;
-    static constexpr uint32_t EXEC_FLAG = EXEC_FLAG_;
-};
-} // namespace Catlass::Epilogue
-// END UMDK port
-
-// BEGIN UMDK port: fused_deep_moe/gemm/dispatch_policy.h
-namespace Catlass::Gemm {
-template <uint32_t PRELOAD_STAGES_, uint32_t L1A_STAGES_, uint32_t L1B_STAGES_, uint32_t L0A_STAGES_,
-          uint32_t L0B_STAGES_, uint32_t L0C_STAGES_, bool ENABLE_UNIT_FLAG_, bool ENABLE_SHUFFLE_K_>
-struct MmadAtlasA2PreloadAsyncWithCallbackResidentA : public MmadAtlasA2Async {
-    static constexpr uint32_t PRELOAD_STAGES = PRELOAD_STAGES_;
-    static constexpr uint32_t L1A_STAGES = L1A_STAGES_;
-    static constexpr uint32_t L1B_STAGES = L1B_STAGES_;
-    static constexpr uint32_t L0A_STAGES = L0A_STAGES_;
-    static constexpr uint32_t L0B_STAGES = L0B_STAGES_;
-    static constexpr uint32_t L0C_STAGES = L0C_STAGES_;
-    static constexpr bool ENABLE_UNIT_FLAG = ENABLE_UNIT_FLAG_;
-    static constexpr bool ENABLE_SHUFFLE_K = ENABLE_SHUFFLE_K_;
-};
-} // namespace Catlass::Gemm
-// END UMDK port
-
-// BEGIN UMDK port: fused_deep_moe/epilogue/block/block_epilogue_per_token_dequant_swiglu.h
-namespace Catlass::Epilogue::Block {
-template <uint32_t UB_STAGES_, uint32_t EXEC_FLAG_,
-          class CType_, class ScaleType_, class LayoutScale_, class LayoutPerTokenScale_,
-          class DType_, class TileRowBroadcastMul_, class TileBroadcastOneBlk_, class TileOneBlkColumnBroadcastMul_,
-          class TileCopy_, class EpilogueTileSwizzle_>
-class BlockEpilogue<EpilogueAtlasA2PerTokenDequantSwiglu<UB_STAGES_, EXEC_FLAG_>,
-                    CType_, Gemm::GemmType<ScaleType_, LayoutScale_>, Gemm::GemmType<float, LayoutPerTokenScale_>,
-                    DType_, TileRowBroadcastMul_, TileBroadcastOneBlk_, TileOneBlkColumnBroadcastMul_,
-                    TileCopy_, EpilogueTileSwizzle_>
-{
-public:
-    using DispatchPolicy = EpilogueAtlasA2PerTokenDequantSwiglu<UB_STAGES_, EXEC_FLAG_>;
-    using ArchTag = typename DispatchPolicy::ArchTag;
-    static constexpr uint32_t UB_STAGES = UB_STAGES_;
-    using ElementC = typename CType_::Element;
-    using LayoutC = typename CType_::Layout;
-    using ElementRawScale = ScaleType_;
-    using ElementFp32Scale = float;
-    using LayoutScale = LayoutScale_;
-    using ElementPerTokenScale = float;
-    using LayoutPerTokenScale = LayoutPerTokenScale_;
-    using ElementD = typename DType_::Element;
-    using LayoutD = typename DType_::Layout;
-
-    static_assert(std::is_same_v<ElementC, int32_t> && std::is_same_v<ElementD, float>,
-                  "The element type template parameters of BlockEpilogue are wrong");
-    static_assert(std::is_same_v<LayoutC, layout::RowMajor> && std::is_same_v<LayoutScale, layout::VectorLayout> &&
-                      std::is_same_v<LayoutPerTokenScale, layout::VectorLayout> &&
-                      std::is_same_v<LayoutD, layout::RowMajor>,
-                  "The layout template parameters of BlockEpilogue are wrong");
-    using TileRowBroadcastMul = TileRowBroadcastMul_;
-    using TileBroadcastOneBlk = TileBroadcastOneBlk_;
-    using TileOneBlkColumnBroadcastMul = TileOneBlkColumnBroadcastMul_;
-    using CopyGmToUbC = typename TileCopy_::CopyGmToUbC;
-    using CopyGmToUbScale = typename TileCopy_::CopyGmToUbX;
-    using CopyGmToUbPerTokenScale = typename TileCopy_::CopyGmToUbY;
-    using CopyUbToGmD = typename TileCopy_::CopyUbToGmD;
-    using EpilogueTileSwizzle = EpilogueTileSwizzle_;
-    using TileShape = typename TileRowBroadcastMul::TileShape;
-    static_assert(TileShape::ROW * sizeof(float) % BYTE_PER_BLK == 0,
-                  "The per token scale granularity for word calculation must be 32 bytes aligned.");
-    static_assert(TileShape::COLUMN % 2 == 0, "The n-axis needs to be divided into two parts.");
-
-    static_assert(TileShape::ROW == TileBroadcastOneBlk::COMPUTE_LENGTH &&
-                      std::is_same_v<TileShape, typename TileOneBlkColumnBroadcastMul::TileShape>,
-                  "TileShape must be consistent for all tile compute ops");
-    static_assert(UB_STAGES <= 2, "UB stages too large, event id is not enough.");
-
-    static_assert((UB_STAGES * (TileShape::COUNT * sizeof(ElementC) +
-                                (std::is_same_v<ElementRawScale, ElementFp32Scale> ?
-                                    0 : TileShape::COLUMN * sizeof(ElementRawScale)) +
-                                TileShape::COLUMN * sizeof(ElementFp32Scale) +
-                                TileShape::ROW * sizeof(ElementPerTokenScale) + TileShape::COUNT * sizeof(ElementD)) +
-                   (TileShape::COUNT + TileShape::COUNT) * sizeof(float) + TileShape::ROW * BYTE_PER_BLK) <=
-                      ArchTag::UB_SIZE,
-                  "TileShape is too large to fit in UB");
-
-    struct Params {
-        __gm__ ElementC *ptrC{nullptr};
-        __gm__ ElementRawScale *ptrScale{nullptr};
-        LayoutScale layoutScale{};
-        __gm__ ElementPerTokenScale *ptrPerTokenScale{nullptr};
-        LayoutPerTokenScale layoutPerTokenScale{};
-        __gm__ ElementD *ptrD{nullptr};
-        LayoutD layoutD{};
-
-        CATLASS_DEVICE
-        Params() {};
-
-        CATLASS_DEVICE
-        Params(__gm__ ElementC *ptrC_, __gm__ ElementRawScale *ptrScale_, LayoutScale const &layoutScale_,
-               __gm__ ElementPerTokenScale *ptrPerTokenScale_, LayoutPerTokenScale const &layoutPerTokenScale_,
-               __gm__ ElementD *ptrD_, LayoutD const &layoutD_)
-            : ptrC(ptrC_),
-              ptrScale(ptrScale_),
-              layoutScale(layoutScale_),
-              ptrPerTokenScale(ptrPerTokenScale_),
-              layoutPerTokenScale(layoutPerTokenScale_),
-              ptrD(ptrD_),
-              layoutD(layoutD_)
-        {}
-    };
-
-    CATLASS_DEVICE
-    BlockEpilogue(Arch::Resource<ArchTag> const &resource, Params const &params = Params{},
-                  size_t *ubOffsetPtr = nullptr) : params(params)
-    {
-        size_t ubOffset = (ubOffsetPtr != nullptr) ? *ubOffsetPtr : 0;
-        int32_t eventVMTE2 = 0;
-        int32_t eventMTE2V = 0;
-        int32_t eventMTE3V = 0;
-        int32_t eventVMTE3 = 0;
-        for (uint32_t i = 0; i < UB_STAGES; ++i) {
-            ubCList[i] = resource.ubBuf.template GetBufferByByte<ElementC>(ubOffset);
-            ubOffset += TileShape::COUNT * sizeof(ElementC);
-            ubFp32ScaleList[i] = resource.ubBuf.template GetBufferByByte<ElementFp32Scale>(ubOffset);
-            ubOffset += TileShape::COLUMN * sizeof(ElementFp32Scale);
-            ubPerTokenScaleList[i] = resource.ubBuf.template GetBufferByByte<ElementPerTokenScale>(ubOffset);
-            ubOffset += TileShape::ROW * sizeof(ElementPerTokenScale);
-            ubDList[i] = resource.ubBuf.template GetBufferByByte<ElementD>(ubOffset);
-            ubOffset += TileShape::COUNT * sizeof(ElementD);
-            eventUbCVMTE2List[i] = eventVMTE2++;
-            eventUbCMTE2VList[i] = eventMTE2V++;
-            eventUbScaleVMTE2List[i] = eventVMTE2++;
-            eventUbScaleMTE2VList[i] = eventMTE2V++;
-            eventUbPerTokenScaleVMTE2List[i] = eventVMTE2++;
-            eventUbPerTokenScaleMTE2VList[i] = eventMTE2V++;
-            eventUbDMTE3VList[i] = eventMTE3V++;
-            eventUbDVMTE3List[i] = eventVMTE3++;
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[i]);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[i]);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbPerTokenScaleVMTE2List[i]);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[i]);
-        }
-        ubTmpMxN = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        ubOffset += TileShape::COUNT * sizeof(float);
-        ubTmpMx32B = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        ubOffset += TileShape::ROW * BYTE_PER_BLK;
-        ubDenominatorMxN = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        ubOffset += TileShape::COUNT * sizeof(float);
-        if (ubOffsetPtr != nullptr) {
-            *ubOffsetPtr = ubOffset;
-        }
-    }
-
-    CATLASS_DEVICE
-    ~BlockEpilogue()
-    {
-        for (uint32_t i = 0; i < UB_STAGES; ++i) {
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[i]);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[i]);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbPerTokenScaleVMTE2List[i]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[i]);
-        }
-    }
-
-    CATLASS_DEVICE
-    void UpdateParams(Params const &params_)
-    {
-        params = params_;
-    }
-
-    CATLASS_DEVICE
-    void operator()(GemmCoord const &blockShapeMNK, GemmCoord const &blockCoordMNK,
-                    GemmCoord const &actualBlockShapeMNK, bool act_left = true, Callback &&callback = Callback{},
-                    bool singleAiv = false)
-    {
-        if (0 == actualBlockShapeMNK.k()) {
-            return;
-        }
-        callback();
-        MatrixCoord blockShape = blockShapeMNK.GetCoordMN();
-        MatrixCoord blockCoord = blockCoordMNK.GetCoordMN();
-        MatrixCoord actualBlockShape = actualBlockShapeMNK.GetCoordMN();
-        MatrixCoord blockOffset = blockCoord * blockShape;
-        bool isLeft = blockOffset.column() < (params.layoutD.shape(1) >> 1);
-        isLeft = act_left ? isLeft : (!isLeft);
-        AscendC::GlobalTensor<ElementC> gmC;
-        gmC.SetGlobalBuffer(params.ptrC);
-        AscendC::GlobalTensor<ElementRawScale> gmScale;
-        gmScale.SetGlobalBuffer(params.ptrScale);
-        AscendC::GlobalTensor<ElementPerTokenScale> gmPerTokenScale;
-        gmPerTokenScale.SetGlobalBuffer(params.ptrPerTokenScale);
-        AscendC::GlobalTensor<ElementD> gmD;
-        gmD.SetGlobalBuffer(params.ptrD);
-        auto ubTileStride = MakeCoord(static_cast<int64_t>(TileShape::COLUMN), 1L);
-        auto tileShape = TileShape::ToCoord();
-        EpilogueTileSwizzle epilogueTileSwizzle(actualBlockShape, tileShape);
-        uint32_t tileLoops = epilogueTileSwizzle.GetLoops();
-        uint32_t subblockIdx = singleAiv ? 0 : ::fdm::GetSubBlockIdx();
-        uint32_t subblockNum = singleAiv ? 1 : ::fdm::GetSubBlockNum();
-        for (uint32_t loopIdx = subblockIdx; loopIdx < tileLoops; loopIdx += subblockNum) {
-            auto tileCoord = epilogueTileSwizzle.GetTileCoord(loopIdx);
-            auto actualTileShape = epilogueTileSwizzle.GetActualTileShape(tileCoord);
-            auto tileOffsetInBlock = tileCoord * tileShape;
-            auto tileOffset = blockOffset + tileOffsetInBlock;
-            auto gmTileC = gmC[params.layoutD.GetOffset(tileOffset)];
-            auto layoutGmTileC = params.layoutD.GetTileLayout(actualTileShape);
-            auto &ubC = ubCList[ubListId];
-            LayoutC layoutUbC{actualTileShape, ubTileStride};
-
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[ubListId]);
-            copyGmToUbC(ubC, gmTileC, layoutUbC, layoutGmTileC);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbCMTE2VList[ubListId]);
-            auto scaleTileOffset = tileOffset.template GetCoordByAxis<1>();
-            auto scaleTileShape = actualTileShape.template GetCoordByAxis<1>();
-            auto gmTileScale = gmScale[params.layoutScale.GetOffset(scaleTileOffset)];
-            auto layoutGmTileScale = params.layoutScale.GetTileLayout(scaleTileShape);
-            auto &ubFp32Scale = ubFp32ScaleList[ubListId];
-            auto layoutFp32UbScale = LayoutScale::template MakeLayoutInUb<ElementFp32Scale>(scaleTileShape);
-            auto &ubRawScale = ubRawScaleList[ubListId];
-            auto layoutRawUbScale = LayoutScale::template MakeLayoutInUb<ElementRawScale>(scaleTileShape);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[ubListId]);
-            copyGmToUbScale(ubFp32Scale, gmTileScale, layoutFp32UbScale, layoutGmTileScale);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbScaleMTE2VList[ubListId]);
-            auto perTokenScaleTileOffset = tileOffset.template GetCoordByAxis<0>();
-            auto perTokenScaleTileShape = actualTileShape.template GetCoordByAxis<0>();
-            auto gmTilePerTokenScale = gmPerTokenScale[params.layoutPerTokenScale.GetOffset(perTokenScaleTileOffset)];
-            auto layoutGmTilePerTokenScale = params.layoutPerTokenScale.GetTileLayout(perTokenScaleTileShape);
-            auto &ubPerTokenScale = ubPerTokenScaleList[ubListId];
-            auto layoutUbPerTokenScale =
-                LayoutScale::template MakeLayoutInUb<ElementPerTokenScale>(perTokenScaleTileShape);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbPerTokenScaleVMTE2List[ubListId]);
-            copyGmToUbPerTokenScale(ubPerTokenScale, gmTilePerTokenScale, layoutUbPerTokenScale,
-                                    layoutGmTilePerTokenScale);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbPerTokenScaleMTE2VList[ubListId]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbCMTE2VList[ubListId]);
-            AscendC::Cast(ubTmpMxN, ubC, AscendC::RoundMode::CAST_RINT, TileShape::COUNT);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[ubListId]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbScaleMTE2VList[ubListId]);
-            tileRowBroadcastMul(ubTmpMxN, ubTmpMxN, ubFp32Scale);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[ubListId]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbPerTokenScaleMTE2VList[ubListId]);
-            tileBroadcastOneBlk(ubTmpMx32B, ubPerTokenScale);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbPerTokenScaleVMTE2List[ubListId]);
-            auto &ubD = ubDList[ubListId];
-            LayoutD layoutUbD{actualTileShape, ubTileStride};
-            AscendC::PipeBarrier<PIPE_V>();
-            tileOneBlkColumnBroadcastMul(ubTmpMxN, ubTmpMxN, ubTmpMx32B);
-            ::fdm::roundBF16(ubTmpMxN, ubDenominatorMxN, TileShape::COUNT);
-            if (isLeft) {
-                AscendC::Mins(ubTmpMxN, ubTmpMxN, 10.0f, TileShape::COUNT);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Muls(ubDenominatorMxN, ubTmpMxN, -1.0f, TileShape::COUNT);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Exp(ubDenominatorMxN, ubDenominatorMxN, TileShape::COUNT);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Adds(ubDenominatorMxN, ubDenominatorMxN, 1.0f, TileShape::COUNT);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[ubListId]);
-                AscendC::Div(ubD, ubTmpMxN, ubDenominatorMxN, TileShape::COUNT);
-            } else {
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[ubListId]);
-                AscendC::Maxs(ubTmpMxN, ubTmpMxN, -10.0f, TileShape::COUNT);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Mins(ubD, ubTmpMxN, 10.0f, TileShape::COUNT);
-            }
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(eventUbDVMTE3List[ubListId]);
-            auto gmTileD = gmD[params.layoutD.GetOffset(tileOffset)];
-            auto layoutGmTileD = params.layoutD.GetTileLayout(actualTileShape);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(eventUbDVMTE3List[ubListId]);
-            copyUbToGmD(gmTileD, ubD, layoutGmTileD, layoutUbD);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[ubListId]);
-            ubListId = (ubListId + 1 < UB_STAGES) ? (ubListId + 1) : 0;
-        }
-    }
-
-private:
-    Params params;
-    AscendC::LocalTensor<ElementC> ubCList[UB_STAGES];
-    AscendC::LocalTensor<ElementRawScale> ubRawScaleList[UB_STAGES];
-    AscendC::LocalTensor<ElementFp32Scale> ubFp32ScaleList[UB_STAGES];
-    AscendC::LocalTensor<ElementPerTokenScale> ubPerTokenScaleList[UB_STAGES];
-    AscendC::LocalTensor<ElementD> ubDList[UB_STAGES];
-    int32_t eventUbCVMTE2List[UB_STAGES];
-    int32_t eventUbCMTE2VList[UB_STAGES];
-    int32_t eventUbScaleVMTE2List[UB_STAGES];
-    int32_t eventUbScaleMTE2VList[UB_STAGES];
-    int32_t eventUbPerTokenScaleVMTE2List[UB_STAGES];
-    int32_t eventUbPerTokenScaleMTE2VList[UB_STAGES];
-    int32_t eventUbDMTE3VList[UB_STAGES];
-    int32_t eventUbDVMTE3List[UB_STAGES];
-    uint32_t ubListId{0};
-
-    AscendC::LocalTensor<float> ubTmpMxN;
-    AscendC::LocalTensor<float> ubTmpMx32B;
-    AscendC::LocalTensor<float> ubDenominatorMxN;
-    TileRowBroadcastMul tileRowBroadcastMul;
-    TileBroadcastOneBlk tileBroadcastOneBlk;
-    TileOneBlkColumnBroadcastMul tileOneBlkColumnBroadcastMul;
-    CopyGmToUbC copyGmToUbC;
-    CopyGmToUbScale copyGmToUbScale;
-    CopyGmToUbPerTokenScale copyGmToUbPerTokenScale;
-    CopyUbToGmD copyUbToGmD;
-};
-} // namespace Catlass::Epilogue::Block
-// END UMDK port
-
-// BEGIN UMDK port: fused_deep_moe/epilogue/block/block_epilogue_per_token_dequant.hpp
-namespace Catlass::Epilogue::Block {
-template <uint32_t UB_STAGES_, uint32_t EXEC_FLAG_,
-          class CType_, class ScaleType_, class LayoutScale_, class LayoutPerTokenScale_, class DType_,
-          class TileRowBroadcastMul_, class TileBroadcastOneBlk_, class TileOneBlkColumnBroadcastMul_,
-          class TileCopy_, class EpilogueTileSwizzle_>
-class BlockEpilogue<EpilogueAtlasA2PerTokenDequantCombine<UB_STAGES_, EXEC_FLAG_>,
-          CType_, Gemm::GemmType<ScaleType_, LayoutScale_>, Gemm::GemmType<float, LayoutPerTokenScale_>, DType_,
-          TileRowBroadcastMul_, TileBroadcastOneBlk_, TileOneBlkColumnBroadcastMul_,
-          TileCopy_, EpilogueTileSwizzle_>
-{
-public:
-    using DispatchPolicy = EpilogueAtlasA2PerTokenDequantCombine<UB_STAGES_, EXEC_FLAG_>;
-    using ArchTag = typename DispatchPolicy::ArchTag;
-    static constexpr uint32_t UB_STAGES = UB_STAGES_;
-    static constexpr uint32_t EXEC_FLAG = EXEC_FLAG_;
-    using ElementC = typename CType_::Element;
-    using LayoutC = typename CType_::Layout;
-    using ElementRawScale = ScaleType_;
-    using ElementFp32Scale = float;
-    using LayoutScale = LayoutScale_;
-    using ElementPerTokenScale = float;
-    using LayoutPerTokenScale = LayoutPerTokenScale_;
-    using ElementD = typename DType_::Element;
-    using LayoutD = typename DType_::Layout;
-
-    static_assert(std::is_same_v<ElementC, int32_t> &&
-                      (std::is_same_v<ElementD, half> || std::is_same_v<ElementD, bfloat16_t>),
-                  "The element type template parameters of BlockEpilogue are wrong");
-    static_assert(std::is_same_v<LayoutC, layout::RowMajor> && std::is_same_v<LayoutScale, layout::VectorLayout> &&
-                      std::is_same_v<LayoutPerTokenScale, layout::VectorLayout> &&
-                      std::is_same_v<LayoutD, layout::RowMajor>,
-                  "The layout template parameters of BlockEpilogue are wrong");
-    using TileRowBroadcastMul = TileRowBroadcastMul_;
-    using TileBroadcastOneBlk = TileBroadcastOneBlk_;
-    using TileOneBlkColumnBroadcastMul = TileOneBlkColumnBroadcastMul_;
-    using CopyGmToUbC = typename TileCopy_::CopyGmToUbC;
-    using CopyGmToUbScale = typename TileCopy_::CopyGmToUbX;
-    using CopyGmToUbPerTokenScale = typename TileCopy_::CopyGmToUbY;
-    using CopyUbToGmD = typename TileCopy_::CopyUbToGmD;
-    using EpilogueTileSwizzle = EpilogueTileSwizzle_;
-    using TileShape = typename TileRowBroadcastMul::TileShape;
-
-    static_assert(TileShape::ROW == TileBroadcastOneBlk::COMPUTE_LENGTH &&
-                      std::is_same_v<TileShape, typename TileOneBlkColumnBroadcastMul::TileShape>,
-                  "TileShape must be consistent for all tile compute ops");
-
-    static_assert((UB_STAGES * (TileShape::COUNT * sizeof(ElementC) +
-                  (std::is_same_v<ElementRawScale, ElementFp32Scale> ?
-                      0 : TileShape::COLUMN * sizeof(ElementRawScale)) +
-                  TileShape::COLUMN * sizeof(ElementFp32Scale) +
-                                TileShape::ROW * sizeof(ElementPerTokenScale) + TileShape::COUNT * sizeof(ElementD)) +
-                   (TileShape::COUNT + TileShape::COUNT) * sizeof(float) + TileShape::ROW * BYTE_PER_BLK) <=
-                      ArchTag::UB_SIZE,
-                  "TileShape is too large to fit in UB");
-
-    struct Params {
-        __gm__ ElementC *ptrC{nullptr};
-        __gm__ ElementRawScale *ptrScale{nullptr};
-        LayoutScale layoutScale{};
-        __gm__ ElementPerTokenScale *ptrPerTokenScale{nullptr};
-        LayoutPerTokenScale layoutPerTokenScale{};
-        __gm__ ElementD *ptrD{nullptr};
-        LayoutD layoutD{};
-
-        CATLASS_DEVICE
-        Params(){};
-
-        CATLASS_DEVICE
-        Params(__gm__ ElementC *ptrC_, __gm__ ElementRawScale *ptrScale_, LayoutScale const &layoutScale_,
-               __gm__ ElementPerTokenScale *ptrPerTokenScale_, LayoutPerTokenScale const &layoutPerTokenScale_,
-               __gm__ ElementD *ptrD_, LayoutD const &layoutD_)
-            : ptrC(ptrC_),
-              ptrScale(ptrScale_),
-              layoutScale(layoutScale_),
-              ptrPerTokenScale(ptrPerTokenScale_),
-              layoutPerTokenScale(layoutPerTokenScale_),
-              ptrD(ptrD_),
-              layoutD(layoutD_)
-        {
-        }
-    };
-
-    CATLASS_DEVICE void AlignUbOffset()
-    {
-        size_t ubMask = ubOffset & (MoeDistributeCombineImpl::UB_ALIGN - 1);
-        if (ubMask != 0) {
-            ubOffset += MoeDistributeCombineImpl::UB_ALIGN - ubMask;
-        }
-    }
-
-    CATLASS_DEVICE
-    BlockEpilogue(Arch::Resource<ArchTag> &resource, MoeDistributeCombineImpl::CombineCalcInfo &calcInfo,
-                  Params const &params = Params{})
-        : resource(resource),
-          calcInfo(calcInfo),
-          params(params)
-    {
-        for (uint32_t i = 0; i < UB_STAGES; ++i) {
-            ubCList[i] = resource.ubBuf.template GetBufferByByte<ElementC>(ubOffset);
-            ubOffset += TileShape::COUNT * sizeof(ElementC);
-            ubFp32ScaleList[i] = resource.ubBuf.template GetBufferByByte<ElementFp32Scale>(ubOffset);
-            ubOffset += TileShape::COLUMN * sizeof(ElementFp32Scale);
-            ubPerTokenScaleList[i] = resource.ubBuf.template GetBufferByByte<ElementPerTokenScale>(ubOffset);
-            ubOffset += TileShape::ROW * sizeof(ElementPerTokenScale);
-            ubDList[i] = resource.ubBuf.template GetBufferByByte<ElementD>(ubOffset);
-            ubOffset += TileShape::COUNT * sizeof(ElementD);
-            eventUbCVMTE2List[i] = eventVMTE2++;
-            eventUbCMTE2VList[i] = eventMTE2V++;
-            eventUbScaleVMTE2List[i] = eventVMTE2++;
-            eventUbScaleMTE2VList[i] = eventMTE2V++;
-            eventUbPerTokenScaleVMTE2List[i] = eventVMTE2++;
-            eventUbPerTokenScaleMTE2VList[i] = eventMTE2V++;
-            eventUbDMTE3VList[i] = eventMTE3V++;
-            eventUbDVMTE3List[i] = eventVMTE3++;
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[i]);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[i]);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbPerTokenScaleVMTE2List[i]);
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[i]);
-        }
-        ubCFp32 = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        ubOffset += TileShape::COUNT * sizeof(float);
-        ubMul = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        ubOffset += TileShape::COUNT * sizeof(float);
-        ubPerTokenScaleBrcb = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        ubOffset += TileShape::ROW * BYTE_PER_BLK;
-        ubPerTokenMul = ubCFp32;
-        {
-            AlignUbOffset();
-            epSendCountLocal_ = resource.ubBuf.template GetBufferByByte<int32_t>(ubOffset);
-            ubOffset += calcInfo.moeSendNum_ * sizeof(int32_t);
-            AlignUbOffset();
-        }
-    }
-
-    CATLASS_DEVICE
-    ~BlockEpilogue()
-    {
-        for (uint32_t i = 0; i < UB_STAGES; ++i) {
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[i]);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[i]);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbPerTokenScaleVMTE2List[i]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[i]);
-        }
-    }
-
-    CATLASS_DEVICE
-    void UpdateParams(Params const &params_)
-    {
-        params = params_;
-    }
-
-    CATLASS_DEVICE GM_ADDR GetWinAddrByRankId(const int32_t rankId, const uint8_t expertLocalId = 0U)
-    {
-        return calcInfo.window.data(rankId) + calcInfo.winDataSizeOffset_ +
-               expertLocalId * calcInfo.expertPerSizeOnWin_ + rankId * OPT_RANK_OFFSET;
-    }
-
-    CATLASS_DEVICE void SetCombineSendEpRank(uint32_t epRank, uint32_t &remoteEpRank, uint32_t &localEpRank)
-    {
-        remoteEpRank = epRank;
-        localEpRank = calcInfo.epRankId_;
-    }
-
-    CATLASS_DEVICE void DoCombineSend(AscendC::LocalTensor<ElementD> &ubD, layout::RowMajor &layoutGmTileD,
-                                      LayoutD &layoutUbD, int64_t groupOffsetD, uint32_t expertIdx,
-                                      uint32_t tileOffsetD)
-    {
-        if (!epSendCountLoaded_) {
-            AscendC::GlobalTensor<int32_t> epSendCountGM;
-            epSendCountGM.SetGlobalBuffer((__gm__ int32_t *)calcInfo.epSendCount_);
-            const AscendC::DataCopyExtParams epSendCntParams = {
-                1U, static_cast<uint32_t>(calcInfo.moeSendNum_ * sizeof(uint32_t)), 0U, 0U, 0U};
-            const AscendC::DataCopyPadExtParams<int32_t> copyPadParams{false, 0U, 0U, 0U};
-            AscendC::DataCopyPad(epSendCountLocal_, epSendCountGM, epSendCntParams, copyPadParams);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(eventMTE2S);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(eventMTE2S);
-            epSendCountLoaded_ = true;
-        }
-
-        const uint32_t copyTokenLen = layoutGmTileD.shape(1) * sizeof(ElementD);
-        const uint32_t copyTokenSrcStride =
-            (layoutUbD.stride(0) - layoutUbD.shape(1)) / (BYTE_PER_C0 / sizeof(ElementD));
-        const uint32_t copyTokenDstStride = (layoutGmTileD.stride(0) - layoutGmTileD.shape(1)) * sizeof(ElementD);
-        int64_t offsetD = groupOffsetD + tileOffsetD;
-        uint32_t startToken = offsetD / calcInfo.axisH_;
-        uint32_t tokenOffset = offsetD - startToken * calcInfo.axisH_;
-        uint32_t itToken = startToken;
-        uint32_t endToken = startToken + layoutGmTileD.shape(0);
-        constexpr uint32_t epRankStart = 0;
-        uint32_t sendCount =
-            expertIdx == 0 && epRankStart == 0 ? 0 : epSendCountLocal_.GetValue(expertOffset + epRankStart - 1);
-        for (uint32_t epRank = epRankStart; epRank < calcInfo.epWorldSize_ && itToken < endToken; ++epRank) {
-            uint32_t prevSendCount = sendCount;
-            sendCount = epSendCountLocal_.GetValue(expertOffset + epRank);
-            if (prevSendCount <= itToken && itToken < sendCount) {
-                uint32_t copyTokenCount = (sendCount < endToken ? sendCount : endToken) - itToken;
-                AscendC::DataCopyExtParams dataCopyParams(copyTokenCount, copyTokenLen, copyTokenSrcStride,
-                                                          copyTokenDstStride, 0);
-                uint32_t remoteEpRank;
-                uint32_t localEpRank;
-                SetCombineSendEpRank(epRank, remoteEpRank, localEpRank);
-                GM_ADDR rankGM = GetWinAddrByRankId(remoteEpRank, expertIdx) +
-                                 localEpRank * calcInfo.moeExpertPerRankNum_ * calcInfo.expertPerSizeOnWin_;
-                AscendC::GlobalTensor<ElementD> rankWindow;
-                rankWindow.SetGlobalBuffer((__gm__ ElementD *)rankGM);
-                AscendC::DataCopyPad(rankWindow[(itToken - prevSendCount) * calcInfo.axisH_ + tokenOffset],
-                                     ubD[(itToken - startToken) * layoutUbD.stride(0)], dataCopyParams);
-                itToken += copyTokenCount;
-            }
-        }
-    }
-
-    CATLASS_DEVICE
-    void operator()(int64_t groupOffsetD, uint32_t expertIdx, GemmCoord const &blockShapeMNK,
-                    GemmCoord const &blockCoordMNK, GemmCoord const &actualBlockShapeMNK,
-                    Callback &&callback = Callback{})
-    {
-        if (actualBlockShapeMNK.k() == 0) {
-            return;
-        }
-
-        expertOffset = expertIdx * calcInfo.epWorldSize_;
-        callback();
-        MatrixCoord blockShape = blockShapeMNK.GetCoordMN();
-        MatrixCoord blockCoord = blockCoordMNK.GetCoordMN();
-        MatrixCoord actualBlockShape = actualBlockShapeMNK.GetCoordMN();
-        MatrixCoord blockOffset = blockCoord * blockShape;
-        AscendC::GlobalTensor<ElementC> gmC;
-        gmC.SetGlobalBuffer(params.ptrC);
-        AscendC::GlobalTensor<ElementRawScale> gmScale;
-        gmScale.SetGlobalBuffer(params.ptrScale);
-        AscendC::GlobalTensor<ElementPerTokenScale> gmPerTokenScale;
-        gmPerTokenScale.SetGlobalBuffer(params.ptrPerTokenScale);
-        AscendC::GlobalTensor<ElementD> gmD;
-        gmD.SetGlobalBuffer(params.ptrD);
-        auto ubTileStride = MakeCoord(static_cast<int64_t>(TileShape::COLUMN), 1L);
-        auto tileShape = TileShape::ToCoord();
-        EpilogueTileSwizzle epilogueTileSwizzle(actualBlockShape, tileShape);
-        uint32_t tileLoops = epilogueTileSwizzle.GetLoops();
-        uint32_t subblockIdx = expertIdx == UINT32_MAX ? 0 : ::fdm::GetSubBlockIdx();
-        uint32_t subblockNum = expertIdx == UINT32_MAX ? 1 : ::fdm::GetSubBlockNum();
-        for (uint32_t loopIdx = subblockIdx; loopIdx < tileLoops; loopIdx += subblockNum) {
-            auto tileCoord = epilogueTileSwizzle.GetTileCoord(loopIdx);
-            auto actualTileShape = epilogueTileSwizzle.GetActualTileShape(tileCoord);
-            auto tileOffsetInBlock = tileCoord * tileShape;
-            auto tileOffset = blockOffset + tileOffsetInBlock;
-            auto gmTileC = gmC[params.layoutD.GetOffset(tileOffset)];
-            auto layoutGmTileC = params.layoutD.GetTileLayout(actualTileShape);
-            auto &ubC = ubCList[ubListId];
-            LayoutC layoutUbC{actualTileShape, ubTileStride};
-
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[ubListId]);
-            copyGmToUbC(ubC, gmTileC, layoutUbC, layoutGmTileC);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbCMTE2VList[ubListId]);
-            auto scaleTileOffset = tileOffset.template GetCoordByAxis<1>();
-            auto scaleTileShape = actualTileShape.template GetCoordByAxis<1>();
-            auto gmTileScale = gmScale[params.layoutScale.GetOffset(scaleTileOffset)];
-            auto layoutGmTileScale = params.layoutScale.GetTileLayout(scaleTileShape);
-            auto &ubFp32Scale = ubFp32ScaleList[ubListId];
-            auto layoutFp32UbScale = LayoutScale::template MakeLayoutInUb<ElementFp32Scale>(scaleTileShape);
-            auto &ubRawScale = ubRawScaleList[ubListId];
-            auto layoutRawUbScale = LayoutScale::template MakeLayoutInUb<ElementRawScale>(scaleTileShape);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[ubListId]);
-            copyGmToUbScale(ubFp32Scale, gmTileScale, layoutFp32UbScale, layoutGmTileScale);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbScaleMTE2VList[ubListId]);
-            auto perTokenScaleTileOffset = tileOffset.template GetCoordByAxis<0>();
-            auto perTokenScaleTileShape = actualTileShape.template GetCoordByAxis<0>();
-            auto gmTilePerTokenScale = gmPerTokenScale[params.layoutPerTokenScale.GetOffset(perTokenScaleTileOffset)];
-            auto layoutGmTilePerTokenScale = params.layoutPerTokenScale.GetTileLayout(perTokenScaleTileShape);
-            auto &ubPerTokenScale = ubPerTokenScaleList[ubListId];
-            auto layoutUbPerTokenScale =
-                LayoutScale::template MakeLayoutInUb<ElementPerTokenScale>(perTokenScaleTileShape);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(eventUbPerTokenScaleVMTE2List[ubListId]);
-            copyGmToUbPerTokenScale(ubPerTokenScale, gmTilePerTokenScale, layoutUbPerTokenScale,
-                                    layoutGmTilePerTokenScale);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(eventUbPerTokenScaleMTE2VList[ubListId]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbCMTE2VList[ubListId]);
-            AscendC::Cast(ubCFp32, ubC, AscendC::RoundMode::CAST_RINT, TileShape::COUNT);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbCVMTE2List[ubListId]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbScaleMTE2VList[ubListId]);
-            tileRowBroadcastMul(ubMul, ubCFp32, ubFp32Scale);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbScaleVMTE2List[ubListId]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(eventUbPerTokenScaleMTE2VList[ubListId]);
-            tileBroadcastOneBlk(ubPerTokenScaleBrcb, ubPerTokenScale);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(eventUbPerTokenScaleVMTE2List[ubListId]);
-            AscendC::PipeBarrier<PIPE_V>();
-            tileOneBlkColumnBroadcastMul(ubPerTokenMul, ubMul, ubPerTokenScaleBrcb);
-            AscendC::PipeBarrier<PIPE_V>();
-            auto &ubD = ubDList[ubListId];
-            LayoutD layoutUbD{actualTileShape, ubTileStride};
-
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[ubListId]);
-            AscendC::Cast(ubD, ubPerTokenMul, AscendC::RoundMode::CAST_RINT, TileShape::COUNT);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(eventUbDVMTE3List[ubListId]);
-            auto tileOffsetD = params.layoutD.GetOffset(tileOffset);
-            auto layoutGmTileD = params.layoutD.GetTileLayout(actualTileShape);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(eventUbDVMTE3List[ubListId]);
-
-            {
-                if (expertIdx == UINT32_MAX) {
-                    auto gmTileD = gmD[tileOffsetD];
-                    copyUbToGmD(gmTileD, ubD, layoutGmTileD, layoutUbD);
-                } else {
-                    DoCombineSend(ubD, layoutGmTileD, layoutUbD, groupOffsetD, expertIdx, tileOffsetD);
-                }
-            }
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(eventUbDMTE3VList[ubListId]);
-            ubListId = (ubListId + 1 < UB_STAGES) ? (ubListId + 1) : 0;
-        }
-    }
-
-private:
-    Params params;
-    Arch::Resource<ArchTag> &resource;
-    MoeDistributeCombineImpl::CombineCalcInfo calcInfo;
-    AscendC::LocalTensor<ElementC> ubCList[UB_STAGES];
-    AscendC::LocalTensor<ElementRawScale> ubRawScaleList[UB_STAGES];
-    AscendC::LocalTensor<ElementFp32Scale> ubFp32ScaleList[UB_STAGES];
-    AscendC::LocalTensor<ElementPerTokenScale> ubPerTokenScaleList[UB_STAGES];
-    AscendC::LocalTensor<ElementD> ubDList[UB_STAGES];
-    int32_t eventUbCVMTE2List[UB_STAGES];
-    int32_t eventUbCMTE2VList[UB_STAGES];
-    int32_t eventUbScaleVMTE2List[UB_STAGES];
-    int32_t eventUbScaleMTE2VList[UB_STAGES];
-    int32_t eventUbPerTokenScaleVMTE2List[UB_STAGES];
-    int32_t eventUbPerTokenScaleMTE2VList[UB_STAGES];
-    int32_t eventUbDMTE3VList[UB_STAGES];
-    int32_t eventUbDVMTE3List[UB_STAGES];
-    AscendC::LocalTensor<int32_t> epSendCountLocal_;
-    bool epSendCountLoaded_{false};
-
-    size_t ubOffset{0};
-    int32_t eventVMTE2{0};
-    int32_t eventMTE2V{0};
-    int32_t eventMTE3V{0};
-    int32_t eventVMTE3{0};
-    int32_t eventVS{0};
-    int32_t eventMTE2S{0};
-
-    uint32_t expertOffset;
-    uint32_t ubListId{0};
-
-    AscendC::LocalTensor<float> ubCFp32;
-    AscendC::LocalTensor<float> ubMul;
-    AscendC::LocalTensor<float> ubPerTokenScaleBrcb;
-    AscendC::LocalTensor<float> ubPerTokenMul;
-    TileRowBroadcastMul tileRowBroadcastMul;
-    TileBroadcastOneBlk tileBroadcastOneBlk;
-    TileOneBlkColumnBroadcastMul tileOneBlkColumnBroadcastMul;
-    CopyGmToUbC copyGmToUbC;
-    CopyGmToUbScale copyGmToUbScale;
-    CopyGmToUbPerTokenScale copyGmToUbPerTokenScale;
-    CopyUbToGmD copyUbToGmD;
-};
-} // namespace Catlass::Epilogue::Block
-// END UMDK port
-
-// BEGIN UMDK port: fused_deep_moe/gemm/block/block_mmad_preload_async_with_callback_resident_a.h
-// Down projection streams five K tiles through four L1 activation buffers.
-namespace Catlass::Gemm::Block {
-template <uint32_t PRELOAD_STAGES_, uint32_t L1A_STAGES_, uint32_t L1B_STAGES_, uint32_t L0A_STAGES_,
-          uint32_t L0B_STAGES_, uint32_t L0C_STAGES_, bool ENABLE_UNIT_FLAG_, bool ENABLE_SHUFFLE_K_,
-          class L1TileShape_, class L0TileShape_, class AType_, class BType_, class CType_, class BiasType_,
-          class TileCopy_, class TileMmad_>
-struct BlockMmad<
-    MmadAtlasA2PreloadAsyncWithCallbackResidentA<PRELOAD_STAGES_, L1A_STAGES_, L1B_STAGES_, L0A_STAGES_, L0B_STAGES_,
-                                                 L0C_STAGES_, ENABLE_UNIT_FLAG_, ENABLE_SHUFFLE_K_>,
-    L1TileShape_, L0TileShape_, AType_, BType_, CType_, BiasType_, TileCopy_, TileMmad_> {
-public:
-    using DispatchPolicy =
-        MmadAtlasA2PreloadAsyncWithCallbackResidentA<PRELOAD_STAGES_, L1A_STAGES_, L1B_STAGES_, L0A_STAGES_,
-                                                     L0B_STAGES_, L0C_STAGES_, ENABLE_UNIT_FLAG_, ENABLE_SHUFFLE_K_>;
-    using ArchTag = typename DispatchPolicy::ArchTag;
-    using L1TileShape = L1TileShape_;
-    using L0TileShape = L0TileShape_;
-    using ElementA = typename AType_::Element;
-    using LayoutA = typename AType_::Layout;
-    using ElementB = typename BType_::Element;
-    using LayoutB = typename BType_::Layout;
-    using ElementC = typename CType_::Element;
-    using LayoutC = typename CType_::Layout;
-    using TileMmad = TileMmad_;
-    using CopyGmToL1A = typename TileCopy_::CopyGmToL1A;
-    using CopyGmToL1B = typename TileCopy_::CopyGmToL1B;
-    using CopyL1ToL0A = typename TileCopy_::CopyL1ToL0A;
-    using CopyL1ToL0B = typename TileCopy_::CopyL1ToL0B;
-    using CopyL0CToGm = typename TileCopy_::CopyL0CToGm;
-    using ElementAccumulator =
-        typename Gemm::helper::ElementAccumulatorSelector<ElementA, ElementB>::ElementAccumulator;
-    using LayoutAInL1 = typename CopyL1ToL0A::LayoutSrc;
-    using LayoutBInL1 = typename CopyL1ToL0B::LayoutSrc;
-    using LayoutAInL0 = typename CopyL1ToL0A::LayoutDst;
-    using LayoutBInL0 = typename CopyL1ToL0B::LayoutDst;
-    using LayoutCInL0 = layout::zN;
-    using L1AAlignHelper = Gemm::helper::L1AlignHelper<ElementA, LayoutA>;
-    using L1BAlignHelper = Gemm::helper::L1AlignHelper<ElementB, LayoutB>;
-    static constexpr uint32_t PRELOAD_STAGES = DispatchPolicy::PRELOAD_STAGES;
-    static constexpr uint32_t L1A_STAGES = DispatchPolicy::L1A_STAGES;
-    static constexpr uint32_t L1B_STAGES = DispatchPolicy::L1B_STAGES;
-    static constexpr uint32_t L0A_STAGES = DispatchPolicy::L0A_STAGES;
-    static constexpr uint32_t L0B_STAGES = DispatchPolicy::L0B_STAGES;
-    static constexpr uint32_t L0C_STAGES = DispatchPolicy::L0C_STAGES;
-    static constexpr bool ENABLE_UNIT_FLAG = DispatchPolicy::ENABLE_UNIT_FLAG;
-    static constexpr bool ENABLE_SHUFFLE_K = DispatchPolicy::ENABLE_SHUFFLE_K;
-    static constexpr uint32_t L1A_TILE_SIZE = L1TileShape::M * L1TileShape::K * sizeof(ElementA);
-    static constexpr uint32_t L1B_TILE_SIZE = L1TileShape::N * L1TileShape::K * sizeof(ElementB);
-    static constexpr uint32_t L0A_TILE_SIZE = L0TileShape::M * L0TileShape::K * sizeof(ElementA);
-    static constexpr uint32_t L0B_TILE_SIZE = L0TileShape::K * L0TileShape::N * sizeof(ElementB);
-    static constexpr uint32_t L0C_TILE_SIZE = L1TileShape::M * L1TileShape::N * sizeof(ElementAccumulator);
-    static_assert(std::is_same_v<LayoutC, layout::RowMajor>, "LayoutC only support RowMajor yet!");
-
-    static_assert(L1A_TILE_SIZE * L1A_STAGES + L1B_TILE_SIZE * L1B_STAGES <= ArchTag::L1_SIZE,
-                  "L1TileShape exceeding the L1 space!");
-    static_assert(L0A_TILE_SIZE * L0A_STAGES <= ArchTag::L0A_SIZE, "L0TileShape exceeding the L0A space!");
-    static_assert(L0B_TILE_SIZE * L0B_STAGES <= ArchTag::L0B_SIZE, "L0TileShape exceeding the L0B space!");
-    static_assert(L0C_TILE_SIZE * L0C_STAGES <= ArchTag::L0C_SIZE, "L0TileShape exceeding the L0C space!");
-
-    static_assert(L1TileShape::M == L0TileShape::M && L1TileShape::N == L0TileShape::N,
-                  "The situation where the basic blocks of L1 and L0 differ on the m and n axes is not supported yet");
-    static constexpr auto L1A_LAYOUT = LayoutAInL1::template MakeLayout<ElementA>(L1TileShape::M, L1TileShape::K);
-    static constexpr auto L1B_LAYOUT = LayoutBInL1::template MakeLayout<ElementB>(L1TileShape::K, L1TileShape::N);
-
-    CATLASS_DEVICE
-    BlockMmad(Arch::Resource<ArchTag> &resource, uint32_t l1BufAddrStart = 0)
-    {
-        InitL1(resource, l1BufAddrStart);
-        InitL0A(resource);
-        InitL0B(resource);
-        InitL0C(resource);
-    }
-
-    CATLASS_DEVICE
-    ~BlockMmad()
-    {
-        SynchronizeBlock();
-        for (uint32_t i = 0; i < L1A_STAGES; ++i) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[i]);
-        }
-        for (uint32_t i = 0; i < L1B_STAGES; ++i) {
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
-        }
-        for (uint32_t i = 0; i < L0A_STAGES; ++i) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
-        }
-        for (uint32_t i = 0; i < L0B_STAGES; ++i) {
-            AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[i]);
-        }
-        for (uint32_t i = 0; i < L0C_STAGES; ++i) {
-            AscendC::WaitFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
-        }
-    }
-
-    CATLASS_DEVICE
-    void operator()(AscendC::GlobalTensor<ElementA> const &gmBlockA, LayoutA const &layoutA,
-                    AscendC::GlobalTensor<ElementB> const &gmBlockB, LayoutB const &layoutB,
-                    AscendC::GlobalTensor<ElementC> const &gmBlockC, LayoutC const &layoutC,
-                    GemmCoord const &actualShape, Callback const &callbackBeforeFixpipe,
-                    Callback const &callbackAfterFixpipe)
-    {
-        uint32_t kTileCount = CeilDiv<L1TileShape::K>(actualShape.k());
-        uint32_t mRound = RoundUp<L1AAlignHelper::M_ALIGNED>(actualShape.m());
-        uint32_t nRound = RoundUp<L1BAlignHelper::N_ALIGNED>(actualShape.n());
-        const uint32_t startTileIdx = ::fdm::GetBlockIdx() % kTileCount;
-        for (uint32_t kLoopIdx = 0; kLoopIdx < kTileCount; ++kLoopIdx) {
-            uint32_t kTileIdx = (startTileIdx + kLoopIdx < kTileCount) ? (startTileIdx + kLoopIdx)
-                                                                       : (startTileIdx + kLoopIdx - kTileCount);
-
-            uint32_t kActual =
-                (kTileIdx < kTileCount - 1) ? L1TileShape::K : (actualShape.k() - kTileIdx * L1TileShape::K);
-            MatrixCoord gmTileAOffset{0, kTileIdx * L1TileShape::K};
-            MatrixCoord gmTileBOffset{kTileIdx * L1TileShape::K, 0};
-            auto gmTileA = gmBlockA[layoutA.GetOffset(gmTileAOffset)];
-            auto gmTileB = gmBlockB[layoutB.GetOffset(gmTileBOffset)];
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[l1AListId]);
-            auto layoutTileA = layoutA.GetTileLayout(MakeCoord(actualShape.m(), kActual));
-            copyGmToL1A(l1ATensorList[l1AListId], gmTileA, L1A_LAYOUT, layoutTileA);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[l1AListId]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[l1BListId]);
-            auto layoutTileB = layoutB.GetTileLayout(MakeCoord(kActual, actualShape.n()));
-            copyGmToL1B(l1BTensorList[l1BListId], gmTileB, L1B_LAYOUT, layoutTileB);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[l1BListId]);
-
-            if (preloadCount == PRELOAD_STAGES) {
-                L1TileMmad(l1TileMmadParamsList[l1TileMmadParamsId]);
-            }
-
-            uint32_t preloadL1TileMmadParamsId = (l1TileMmadParamsId + preloadCount < PRELOAD_STAGES)
-                                                     ? (l1TileMmadParamsId + preloadCount)
-                                                     : (l1TileMmadParamsId + preloadCount - PRELOAD_STAGES);
-            auto &l1TileMmadParams = l1TileMmadParamsList[preloadL1TileMmadParamsId];
-            l1TileMmadParams.l1AListId = l1AListId;
-            l1TileMmadParams.l1BListId = l1BListId;
-            l1TileMmadParams.mRound = mRound;
-            l1TileMmadParams.nRound = nRound;
-            l1TileMmadParams.kActual = kActual;
-            l1TileMmadParams.isKLoopFirst = (kLoopIdx == 0);
-            l1TileMmadParams.isKLoopLast = (kLoopIdx == kTileCount - 1);
-            if (kLoopIdx == kTileCount - 1) {
-                l1TileMmadParams.gmBlockC = gmBlockC;
-                l1TileMmadParams.layoutCInGm = layoutC.GetTileLayout(actualShape.GetCoordMN());
-                l1TileMmadParams.callbackBeforeFixpipe = callbackBeforeFixpipe;
-                l1TileMmadParams.callbackAfterFixpipe = callbackAfterFixpipe;
-            }
-
-            if (preloadCount < PRELOAD_STAGES) {
-                ++preloadCount;
-            } else {
-                l1TileMmadParamsId = (l1TileMmadParamsId + 1 < PRELOAD_STAGES) ? (l1TileMmadParamsId + 1) : 0;
-            }
-            l1AListId = (l1AListId + 1 < L1A_STAGES) ? (l1AListId + 1) : 0;
-            l1BListId = (l1BListId + 1 < L1B_STAGES) ? (l1BListId + 1) : 0;
-        }
-    }
-
-    CATLASS_DEVICE
-    void SynchronizeBlock()
-    {
-        while (preloadCount > 0) {
-            L1TileMmad(l1TileMmadParamsList[l1TileMmadParamsId]);
-            l1TileMmadParamsId = (l1TileMmadParamsId + 1 < PRELOAD_STAGES) ? (l1TileMmadParamsId + 1) : 0;
-            --preloadCount;
-        }
-    }
-
-private:
-    struct L1TileMmadParams {
-        uint32_t l1AListId;
-        uint32_t l1BListId;
-        uint32_t mRound;
-        uint32_t nRound;
-        uint32_t kActual;
-        bool isKLoopFirst;
-        bool isKLoopLast;
-        AscendC::GlobalTensor<ElementC> gmBlockC;
-        LayoutC layoutCInGm;
-        Callback callbackBeforeFixpipe;
-        Callback callbackAfterFixpipe;
-
-        CATLASS_DEVICE
-        L1TileMmadParams() = default;
-    };
-
-    CATLASS_DEVICE
-    void InitL1(Arch::Resource<ArchTag> &resource, uint32_t l1BufAddrStart)
-    {
-        uint32_t l1AOffset = l1BufAddrStart;
-        for (uint32_t i = 0; i < L1A_STAGES; ++i) {
-            l1ATensorList[i] = resource.l1Buf.template GetBufferByByte<ElementA>(l1AOffset + L1A_TILE_SIZE * i);
-            l1AEventList[i] = i;
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[i]);
-        }
-        uint32_t l1BOffset = l1BufAddrStart + L1A_TILE_SIZE * L1A_STAGES;
-        for (uint32_t i = 0; i < L1B_STAGES; ++i) {
-            l1BTensorList[i] = resource.l1Buf.template GetBufferByByte<ElementB>(l1BOffset + L1B_TILE_SIZE * i);
-            l1BEventList[i] = i + L1A_STAGES;
-            AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[i]);
-        }
-    }
-
-    CATLASS_DEVICE
-    void InitL0A(Arch::Resource<ArchTag> &resource)
-    {
-        for (uint32_t i = 0; i < L0A_STAGES; ++i) {
-            l0ATensorList[i] = resource.l0ABuf.template GetBufferByByte<ElementA>(L0A_TILE_SIZE * i);
-            l0AEventList[i] = i;
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[i]);
-        }
-    }
-
-    CATLASS_DEVICE
-    void InitL0B(Arch::Resource<ArchTag> &resource)
-    {
-        for (uint32_t i = 0; i < L0B_STAGES; ++i) {
-            l0BTensorList[i] = resource.l0BBuf.template GetBufferByByte<ElementB>(L0B_TILE_SIZE * i);
-            l0BEventList[i] = i + L0A_STAGES;
-            AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[i]);
-        }
-    }
-
-    CATLASS_DEVICE
-    void InitL0C(Arch::Resource<ArchTag> &resource)
-    {
-        for (uint32_t i = 0; i < L0C_STAGES; ++i) {
-            l0CTensorList[i] = resource.l0CBuf.template GetBufferByByte<ElementAccumulator>(L0C_TILE_SIZE * i);
-            l0CEventList[i] = i;
-            AscendC::SetFlag<AscendC::HardEvent::FIX_M>(l0CEventList[i]);
-        }
-    }
-
-    CATLASS_DEVICE
-    void L1TileMmad(L1TileMmadParams const &params)
-    {
-        uint32_t mPartLoop = CeilDiv<L0TileShape::M>(params.mRound);
-        uint32_t nPartLoop = CeilDiv<L0TileShape::N>(params.nRound);
-        uint32_t kPartLoop = CeilDiv<L0TileShape::K>(params.kActual);
-        auto &l1ATensor = l1ATensorList[params.l1AListId];
-        auto &l1BTensor = l1BTensorList[params.l1BListId];
-        auto &l0CTensor = l0CTensorList[l0CListId];
-        LayoutCInL0 layoutCInL0 = LayoutCInL0::MakeLayoutInL0C(MakeCoord(params.mRound, params.nRound));
-
-        for (uint32_t mPartIdx = 0; mPartIdx < mPartLoop; ++mPartIdx) {
-            uint32_t mPartActual =
-                (mPartIdx < mPartLoop - 1) ? L0TileShape::M : (params.mRound - mPartIdx * L0TileShape::M);
-
-            for (uint32_t kPartIdx = 0; kPartIdx < kPartLoop; ++kPartIdx) {
-                uint32_t kPartActual =
-                    (kPartIdx < kPartLoop - 1) ? L0TileShape::K : (params.kActual - kPartIdx * L0TileShape::K);
-                auto &l0ATile = l0ATensorList[l0AListId];
-                auto layoutAInL0 = LayoutAInL0::template MakeLayout<ElementA>(mPartActual, kPartActual);
-                auto l1AOffset = MakeCoord(mPartIdx, kPartIdx) * L0TileShape::ToCoordMK();
-                auto l1ATile = l1ATensor[L1A_LAYOUT.GetOffset(l1AOffset)];
-                AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
-                if ((mPartIdx == 0) && (kPartIdx == 0)) {
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1AEventList[params.l1AListId]);
-                }
-                copyL1ToL0A(l0ATile, l1ATile, layoutAInL0, L1A_LAYOUT);
-                if ((mPartIdx == mPartLoop - 1) && (kPartIdx == kPartLoop - 1)) {
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1AEventList[params.l1AListId]);
-                }
-
-                for (uint32_t nPartIdx = 0; nPartIdx < nPartLoop; ++nPartIdx) {
-                    uint32_t nPartActual =
-                        (nPartIdx < nPartLoop - 1) ? L0TileShape::N : (params.nRound - nPartIdx * L0TileShape::N);
-                    auto &l0BTile = l0BTensorList[l0BListId];
-                    auto layoutBInL0 = LayoutBInL0::template MakeLayout<ElementB>(kPartActual, nPartActual);
-                    auto l1BOffset = MakeCoord(kPartIdx, nPartIdx) * L0TileShape::ToCoordKN();
-                    auto l1BTile = l1BTensor[L1B_LAYOUT.GetOffset(l1BOffset)];
-                    AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
-                    if ((kPartIdx == 0) && (nPartIdx == 0)) {
-                        AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(l1BEventList[params.l1BListId]);
-                    }
-                    copyL1ToL0B(l0BTile, l1BTile, layoutBInL0, L1B_LAYOUT);
-                    if ((kPartIdx == kPartLoop - 1) && (nPartIdx == nPartLoop - 1)) {
-                        AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(l1BEventList[params.l1BListId]);
-                    }
-
-                    AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
-                    auto l0COffset = MakeCoord(mPartIdx, nPartIdx) * L0TileShape::ToCoordMN();
-                    auto l0CTile = l0CTensor[layoutCInL0.GetOffset(l0COffset)];
-                    AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(EVENT_ID0);
-                    bool initC = (params.isKLoopFirst && (kPartIdx == 0));
-                    uint8_t unitFlag = 0b00;
-                    if (params.isKLoopLast && (mPartIdx == mPartLoop - 1) && (kPartIdx == kPartLoop - 1) &&
-                        (nPartIdx == nPartLoop - 1)) {
-                        unitFlag = 0b11;
-                    } else {
-                        unitFlag = 0b10;
-                    }
-                    tileMmad(l0CTile, l0ATile, l0BTile, mPartActual, nPartActual, kPartActual, initC, unitFlag);
-                    AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0BEventList[l0BListId]);
-                    l0BListId = (l0BListId + 1 < L0B_STAGES) ? (l0BListId + 1) : 0;
-                }
-                AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(l0AEventList[l0AListId]);
-                l0AListId = (l0AListId + 1 < L0A_STAGES) ? (l0AListId + 1) : 0;
-            }
-        }
-
-        if (params.isKLoopLast) {
-            auto layoutCInGm = params.layoutCInGm;
-            params.callbackBeforeFixpipe();
-            copyL0CToGm(params.gmBlockC, l0CTensor, layoutCInGm, layoutCInL0, 0b11);
-            l0CListId = (l0CListId + 1 < L0C_STAGES) ? (l0CListId + 1) : 0;
-            params.callbackAfterFixpipe();
-        }
-    }
-
-    AscendC::LocalTensor<ElementA> l1ATensorList[L1A_STAGES];
-    AscendC::LocalTensor<ElementB> l1BTensorList[L1B_STAGES];
-    int32_t l1AEventList[L1A_STAGES];
-    int32_t l1BEventList[L1B_STAGES];
-    uint32_t l1AListId{0};
-    uint32_t l1BListId{0};
-
-    AscendC::LocalTensor<ElementA> l0ATensorList[L0A_STAGES];
-    int32_t l0AEventList[L0A_STAGES];
-    uint32_t l0AListId{0};
-
-    AscendC::LocalTensor<ElementB> l0BTensorList[L0B_STAGES];
-    int32_t l0BEventList[L0B_STAGES];
-    uint32_t l0BListId{0};
-
-    AscendC::LocalTensor<ElementAccumulator> l0CTensorList[L0C_STAGES_];
-    int32_t l0CEventList[L0C_STAGES_];
-    uint32_t l0CListId{0};
-
-    L1TileMmadParams l1TileMmadParamsList[PRELOAD_STAGES];
-    uint32_t l1TileMmadParamsId{0};
-    uint32_t preloadCount{0};
-
-    TileMmad tileMmad;
-    CopyGmToL1A copyGmToL1A;
-    CopyGmToL1B copyGmToL1B;
-    CopyL1ToL0A copyL1ToL0A;
-    CopyL1ToL0B copyL1ToL0B;
-    CopyL0CToGm copyL0CToGm;
-};
-} // namespace Catlass::Gemm::Block
-// END UMDK port
-
-// BEGIN UMDK port: fused_deep_moe/gemm/kernel/post_swiglu_dynamic_quant.h
-namespace Catlass::Gemm::Kernel {
-// Multiply clamped silu(gate) and up halves from BlockEpilogue<Swiglu>, scale routed rows by
-// `routeWeights` (nullptr for shared expert), round to BF16 to match the native activation boundary,
-// and dynamically quantize to INT8 with an absmax floor of 127e-30f so zero-weight rows stay finite.
-namespace QuantSpaceInfo {
-    constexpr uint32_t UB_SIZE = 32;
-    constexpr uint32_t MAX_QUANT_ROW_ONCE = 8;
-    constexpr uint32_t QUANT_SPACE_FACTOR = 176 * 1024 / 11;
-    constexpr uint32_t REDUCE_MAX_DST_STRIDE = UB_SIZE / sizeof(float);
-} // namespace QuantSpaceInfo
-constexpr int32_t EPILOGUE_QUANT_HANDOFF_EVENT_ID = 4;
-constexpr int32_t BLOCK_QUANT_INPUT_EVENT_ID = 3;
-constexpr int32_t BLOCK_QUANT_OUTPUT_EVENT_ID = 2;
-
-__aicore__ inline void SyncEpilogueQuantHandoff()
-{
-    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(EPILOGUE_QUANT_HANDOFF_EVENT_ID);
-    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(EPILOGUE_QUANT_HANDOFF_EVENT_ID);
-}
-
-__aicore__ inline void CalQuantRow(const uint32_t column, uint32_t &row)
-{
-    row = QuantSpaceInfo::QUANT_SPACE_FACTOR / column;
-    row = row < QuantSpaceInfo::MAX_QUANT_ROW_ONCE ? row : QuantSpaceInfo::MAX_QUANT_ROW_ONCE;
-}
-
-template <class ArchTag>
-class BlockQuant {
-public:
-    using ElementInput = float;
-    using LayoutInput = layout::RowMajor;
-    using ElementDequantScale = float;
-    using LayoutDequantScale = layout::VectorLayout;
-    using ElementOutput = int8_t;
-    using LayoutOutput = layout::RowMajor;
-    using InputType = GemmType<ElementInput, LayoutInput>;
-    using DequantScaleType = GemmType<ElementDequantScale, LayoutDequantScale>;
-    using OutputType = GemmType<ElementOutput, LayoutOutput>;
-    using EpilogueTileSwizzle = Epilogue::Tile::EpilogueHorizontalTileSwizzle;
-
-    struct Params {
-        __gm__ ElementInput *ptrInput{nullptr};
-        LayoutInput layoutInput;
-        __gm__ ElementDequantScale *ptrDequantScale{nullptr};
-        LayoutDequantScale layoutDequantScale;
-        __gm__ ElementOutput *ptrOutput{nullptr};
-        LayoutOutput layoutOutput;
-        uint32_t tileRow;
-        uint32_t tileColumn;
-        __gm__ float *routeWeights{nullptr};
-
-        CATLASS_DEVICE
-        Params() {};
-
-        CATLASS_DEVICE
-        Params(__gm__ ElementInput *ptrInput_, LayoutInput const &layoutInput_,
-               __gm__ ElementDequantScale *ptrQuantScale_, LayoutDequantScale const &layoutQuantScale_,
-               __gm__ ElementOutput *ptrOutput_, LayoutOutput const layoutOutput_, const uint32_t tileRow_,
-               const uint32_t tileColumn_)
-            : ptrInput(ptrInput_),
-              layoutInput(layoutInput_),
-              ptrDequantScale(ptrQuantScale_),
-              layoutDequantScale(layoutQuantScale_),
-              ptrOutput(ptrOutput_),
-              layoutOutput(layoutOutput_),
-              tileRow(tileRow_),
-              tileColumn(tileColumn_)
-        {}
-    };
-
-    CATLASS_DEVICE
-    BlockQuant(Arch::Resource<ArchTag> const &resource, Params const &params_) : params(params_)
-    {
-        int64_t ubOffset = 0;
-        tileRow = params_.tileRow;
-        tileColumn = params_.tileColumn;
-        tileCount = tileRow * tileColumn;
-        halfTileColumn = tileColumn >> 1U;
-        halfTileCount = tileRow * halfTileColumn;
-        ubInput = resource.ubBuf.template GetBufferByByte<ElementInput>(ubOffset);
-        ubOffset += tileCount * sizeof(ElementInput);
-        ubDequantScale = resource.ubBuf.template GetBufferByByte<ElementDequantScale>(ubOffset);
-        ubOffset += AscendC::Ceil(tileRow * sizeof(ElementDequantScale), QuantSpaceInfo::UB_SIZE) *
-                        QuantSpaceInfo::UB_SIZE;
-        ubOutput = resource.ubBuf.template GetBufferByByte<ElementOutput>(ubOffset);
-        ubOffset += tileCount * sizeof(ElementOutput);
-        ubAbs = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        ubOffset += tileCount * sizeof(float);
-        ubMax = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        ubOffset += halfTileCount * sizeof(float);
-        ubReduceMax = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        ubOffset += AscendC::Ceil(tileRow * QuantSpaceInfo::REDUCE_MAX_DST_STRIDE * sizeof(float),
-                                  QuantSpaceInfo::UB_SIZE) * QuantSpaceInfo::UB_SIZE;
-        ubQuantScale = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        ubOffset += AscendC::Ceil(tileRow * sizeof(float), QuantSpaceInfo::UB_SIZE) * QuantSpaceInfo::UB_SIZE;
-        ubInputTmp = ubAbs;
-        ubInputRightHalf = ubAbs;
-        ubQuantF32 = ubAbs;
-        ubQuantS32 = ubAbs.ReinterpretCast<int32_t>();
-        ubQuantF16 = ubAbs.ReinterpretCast<half>();
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_OUTPUT_EVENT_ID);
-    }
-
-    CATLASS_DEVICE
-    void UpdateParams(Params const &params_)
-    {
-        params = params_;
-    }
-
-    CATLASS_DEVICE
-    ~BlockQuant()
-    {
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_OUTPUT_EVENT_ID);
-    }
-
-    CATLASS_DEVICE
-    void operator()(MatrixCoord const &blockShape, MatrixCoord const &blockCoord, MatrixCoord const &actualBlockShape,
-                    bool singleAiv = false)
-    {
-        MatrixCoord blockOffset = blockCoord * blockShape;
-        AscendC::GlobalTensor<ElementInput> gmInput;
-        gmInput.SetGlobalBuffer(params.ptrInput);
-        AscendC::GlobalTensor<ElementDequantScale> gmDequantScale;
-        gmDequantScale.SetGlobalBuffer(params.ptrDequantScale);
-        AscendC::GlobalTensor<ElementOutput> gmOutput;
-        gmOutput.SetGlobalBuffer(params.ptrOutput);
-        auto ubTileStride = MakeCoord(static_cast<int64_t>(tileColumn), 1L);
-        auto ubHalfTileStride = MakeCoord(static_cast<int64_t>(halfTileColumn), 1L);
-        auto tileShape = MakeCoord(tileRow, tileColumn);
-        EpilogueTileSwizzle epilogueTileSwizzle(actualBlockShape, tileShape);
-        uint32_t tileLoops = epilogueTileSwizzle.GetLoops();
-        uint32_t subblockIdx = singleAiv ? 0 : ::fdm::GetSubBlockIdx();
-        uint32_t subblockNum = singleAiv ? 1 : ::fdm::GetSubBlockNum();
-        for (uint32_t loopIdx = subblockIdx; loopIdx < tileLoops; loopIdx += subblockNum) {
-            QuantTileComputeScales(blockOffset, actualBlockShape, epilogueTileSwizzle, loopIdx, gmInput);
-            QuantTileEmitOutput(blockOffset, actualBlockShape, epilogueTileSwizzle, loopIdx, gmDequantScale,
-                                gmOutput);
-        }
-    }
-
-    CATLASS_DEVICE
-    void QuantTileComputeScales(MatrixCoord const &blockOffset, MatrixCoord const &actualBlockShape,
-                                EpilogueTileSwizzle &epilogueTileSwizzle, uint32_t loopIdx,
-                                AscendC::GlobalTensor<ElementInput> gmInput)
-    {
-        auto ubTileStride = MakeCoord(static_cast<int64_t>(tileColumn), 1L);
-        auto tileShape = MakeCoord(tileRow, tileColumn);
-        auto tileCoord = epilogueTileSwizzle.GetTileCoord(loopIdx);
-        auto actualTileShape = epilogueTileSwizzle.GetActualTileShape(tileCoord);
-        auto tileOffsetInBlock = tileCoord * tileShape;
-        auto tileOffset = blockOffset + tileOffsetInBlock;
-        auto gmTileInput = gmInput[params.layoutInput.GetOffset(tileOffset)];
-        auto layoutGmTileInput = params.layoutInput.GetTileLayout(actualTileShape);
-        layout::RowMajor layoutUbInput{actualTileShape, ubTileStride};
-
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
-        copyGmToUbInput(ubInput, gmTileInput, layoutUbInput, layoutGmTileInput);
-        copyGmToUbInput(ubInputRightHalf, gmTileInput[params.layoutInput.shape(1) >> 1],
-                        layoutUbInput, layoutGmTileInput);
-        const uint32_t valid = actualTileShape[0];
-        if (params.routeWeights != nullptr) {
-            AscendC::GlobalTensor<float> weights;
-            weights.SetGlobalBuffer(params.routeWeights + tileOffset[0]);
-            AscendC::DataCopyExtParams copy{1U, valid * 4U, 0U, 0U, 0U};
-            AscendC::DataCopyPadExtParams<float> pad{false, 0U, 0U, 0U};
-            AscendC::DataCopyPad(ubQuantScale, weights, copy, pad);
-            AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(BLOCK_QUANT_INPUT_EVENT_ID);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(BLOCK_QUANT_INPUT_EVENT_ID);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::Mul(ubInput, ubInput, ubInputRightHalf, tileCount);
-        AscendC::PipeBarrier<PIPE_V>();
-        if (params.routeWeights != nullptr) {
-            for (uint32_t row = 0; row < valid; ++row) {
-                auto values = ubInput[row * tileColumn];
-                AscendC::Muls(values, values, ubQuantScale.GetValue(row), tileColumn);
-            }
-        }
-        ::fdm::roundBF16(ubInput, ubMax, tileCount);
-        AscendC::Abs(ubAbs, ubInput, tileCount);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Maxs(ubAbs, ubAbs, 127.0e-30f, tileCount);
-        AscendC::PipeBarrier<PIPE_V>();
-
-        for (uint32_t rowIdx = 0; rowIdx < tileRow; ++rowIdx) {
-            AscendC::Max(ubMax[rowIdx * halfTileColumn], ubAbs[rowIdx * tileColumn],
-                         ubAbs[rowIdx * tileColumn + halfTileColumn], halfTileColumn);
-        }
-
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Muls(ubInputTmp, ubInput, 127.f, tileCount);
-        AscendC::PipeBarrier<PIPE_V>();
-
-        for (uint32_t rowIdx = 0; rowIdx < tileRow; ++rowIdx) {
-            AscendC::ReduceMax<float>(ubReduceMax[rowIdx * QuantSpaceInfo::REDUCE_MAX_DST_STRIDE],
-                ubMax[rowIdx * halfTileColumn], ubInput[rowIdx * halfTileColumn], halfTileColumn, false);
-        }
-        AscendC::PipeBarrier<PIPE_V>();
-
-        AscendC::WholeReduceMax(ubQuantScale, ubReduceMax, 1, tileRow, 1, 1, 1,
-                                AscendC::ReduceOrder::ORDER_ONLY_VALUE);
-        AscendC::SetFlag<AscendC::HardEvent::V_S>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::Muls(ubDequantScale, ubQuantScale, 1.0f / 127.0f, tileRow);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_INPUT_EVENT_ID);
-    }
-
-    CATLASS_DEVICE
-    void QuantTileEmitOutput(MatrixCoord const &blockOffset, MatrixCoord const &actualBlockShape,
-                             EpilogueTileSwizzle &epilogueTileSwizzle, uint32_t loopIdx,
-                             AscendC::GlobalTensor<ElementDequantScale> gmDequantScale,
-                             AscendC::GlobalTensor<ElementOutput> gmOutput)
-    {
-        auto ubTileStride = MakeCoord(static_cast<int64_t>(tileColumn), 1L);
-        auto tileShape = MakeCoord(tileRow, tileColumn);
-        auto tileCoord = epilogueTileSwizzle.GetTileCoord(loopIdx);
-        auto actualTileShape = epilogueTileSwizzle.GetActualTileShape(tileCoord);
-        auto tileOffset = blockOffset + tileCoord * tileShape;
-        auto dequantScaleTileOffset = tileOffset.template GetCoordByAxis<0>();
-        auto dequantScaleTileShape = actualTileShape.template GetCoordByAxis<0>();
-        auto gmTileDequantScale = gmDequantScale[params.layoutDequantScale.GetOffset(dequantScaleTileOffset)];
-        auto layoutGmTileDequantScale = params.layoutDequantScale.GetTileLayout(dequantScaleTileShape);
-
-        auto layoutUbDequantScale =
-            LayoutDequantScale::template MakeLayoutInUb<ElementDequantScale>(dequantScaleTileShape);
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_INPUT_EVENT_ID);
-        copyUbToGmDequantScale(gmTileDequantScale, ubDequantScale, layoutGmTileDequantScale, layoutUbDequantScale);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_INPUT_EVENT_ID);
-        AscendC::WaitFlag<AscendC::HardEvent::V_S>(BLOCK_QUANT_INPUT_EVENT_ID);
-        for (uint32_t rowIdx = 0; rowIdx < tileRow; ++rowIdx) {
-            AscendC::Muls(ubQuantF32[rowIdx * tileColumn], ubInputTmp[rowIdx * tileColumn],
-                          1.f / ubReduceMax.GetValue(rowIdx * QuantSpaceInfo::REDUCE_MAX_DST_STRIDE),
-                          tileColumn);
-        }
-
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::Cast(ubQuantS32, ubQuantF32, AscendC::RoundMode::CAST_RINT, tileCount);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::SetDeqScale(static_cast<half>(1.0));
-        AscendC::Cast(ubQuantF16, ubQuantS32, AscendC::RoundMode::CAST_RINT, tileCount);
-        AscendC::PipeBarrier<PIPE_V>();
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_OUTPUT_EVENT_ID);
-        AscendC::Cast(ubOutput, ubQuantF16, AscendC::RoundMode::CAST_RINT, tileCount);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_OUTPUT_EVENT_ID);
-        AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(BLOCK_QUANT_INPUT_EVENT_ID);
-        auto gmTileOutput = gmOutput[params.layoutOutput.GetOffset(tileOffset)];
-        auto layoutGmTileOutput = params.layoutOutput.GetTileLayout(actualTileShape);
-        LayoutOutput layoutUbOutput{actualTileShape, ubTileStride};
-
-        AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(BLOCK_QUANT_OUTPUT_EVENT_ID);
-        copyUbToGmOutput(gmTileOutput, ubOutput, layoutGmTileOutput, layoutUbOutput);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(BLOCK_QUANT_OUTPUT_EVENT_ID);
-    }
-
-private:
-    Params params;
-    uint32_t tileRow;
-    uint32_t tileColumn;
-    uint32_t tileCount;
-    uint32_t halfTileColumn;
-    uint32_t halfTileCount;
-    AscendC::LocalTensor<ElementInput> ubInput;
-    AscendC::LocalTensor<ElementDequantScale> ubDequantScale;
-    AscendC::LocalTensor<ElementOutput> ubOutput;
-    AscendC::LocalTensor<float> ubAbs;
-    AscendC::LocalTensor<float> ubMax;
-    AscendC::LocalTensor<float> ubReduceMax;
-    AscendC::LocalTensor<float> ubQuantScale;
-    AscendC::LocalTensor<float> ubQuantScaleBrcb;
-    AscendC::LocalTensor<float> ubInputTmp;
-    AscendC::LocalTensor<float> ubInputRightHalf;
-    AscendC::LocalTensor<float> ubQuantF32;
-    AscendC::LocalTensor<int32_t> ubQuantS32;
-    AscendC::LocalTensor<half> ubQuantF16;
-    Epilogue::Tile::CopyGm2Ub<ArchTag, InputType> copyGmToUbInput;
-    Epilogue::Tile::CopyUb2Gm<ArchTag, DequantScaleType> copyUbToGmDequantScale;
-    Epilogue::Tile::CopyUb2Gm<ArchTag, OutputType> copyUbToGmOutput;
-};
-} // namespace Catlass::Gemm::Kernel
-// END UMDK port
+} // namespace fdm
+// END PyPTO native Ascend C Cube/Vector engines and GMM2 pipeline
 
 // BEGIN UMDK port: fused_deep_moe_workspace.h
 namespace Cam {
@@ -2866,171 +2299,56 @@ constexpr int32_t UB_SIZE = 184 * 1024;
 #define GROUP_INFO_SIZE 32
 using namespace Cam;
 // Dispatch and gate/up. Send lanes run dequantization while receive lanes quantize the next GEMM input.
-namespace Catlass::Gemm::Kernel {
-template <TemplateMC2TypeClass, class BlockMmad_, class BlockEpilogue_, class BlockScheduler_,
-          uint32_t WORKSPACE_STAGES_, class ElementGroupList_>
-class GroupedMatmulSliceMPerTokenDequantSwigluQuantMultiStageWorkspace {
+// Dispatch and gate/up. Send lanes run dequantization while receive lanes quantize the next GEMM input.
+namespace fdm {
+template <TemplateMC2TypeClass>
+class Gmm1Pipeline {
 public:
-    using BlockMmad = BlockMmad_;
-    using ArchTag = typename BlockMmad::ArchTag;
-    using L1TileShape = typename BlockMmad::L1TileShape;
-    using ElementA = typename BlockMmad::ElementA;
-    using LayoutA = typename BlockMmad::LayoutA;
-    using ElementB = typename BlockMmad::ElementB;
-    using LayoutB = typename BlockMmad::LayoutB;
-    using ElementC = typename BlockMmad::ElementC;
-    using LayoutC = typename BlockMmad::LayoutC;
-    using ElementAccumulator = typename BlockMmad::ElementAccumulator;
-    using BlockEpilogue = BlockEpilogue_;
-    using ElementScale = typename BlockEpilogue::ElementRawScale;
-    using LayoutScale = typename BlockEpilogue::LayoutScale;
-    using ElementPerTokenScale = typename BlockEpilogue::ElementPerTokenScale;
-    using LayoutPerTokenScale = typename BlockEpilogue::LayoutPerTokenScale;
-    using ElementD = typename BlockEpilogue::ElementD;
-    using LayoutD = typename BlockEpilogue::LayoutD;
-    using EpilogueParams = typename BlockEpilogue::Params;
-    using ElementDequantScale = typename BlockQuant<ArchTag>::ElementDequantScale;
-    using LayoutDequantScale = typename BlockQuant<ArchTag>::LayoutDequantScale;
-    using ElementOutput = typename BlockQuant<ArchTag>::ElementOutput;
-    using LayoutOutput = typename BlockQuant<ArchTag>::LayoutOutput;
-    using BlockScheduler = BlockScheduler_;
-    using ElementGroupList = ElementGroupList_;
+    using Matmul = Int8NzMatmul<GMM1_L1M, GMM1_L1N, GMM1_L1K, GMM1_L0K,
+                                CUSTOM_PRELOAD_STAGES, CUSTOM_L1_STAGES, CUSTOM_L1_STAGES,
+                                CUSTOM_L0A_STAGES, CUSTOM_L0B_STAGES, false>;
+    using Epilogue = SwigluDequantEpilogue<GMM1_EPIM, GMM1_L1N>;
     using XType = ExpandXType;
 
     struct Params {
-        GemmCoord problemShape;
-        uint32_t problemCount;
-        __gm__ ElementGroupList_ *ptrGroupList;
-        __gm__ ElementA *ptrA;
-        LayoutA layoutA;
-        __gm__ ElementB *ptrShareB;
-        LayoutB layoutShareB;
-        __gm__ ElementB *ptrB;
-        LayoutB layoutB;
-        __gm__ ElementScale *ptrShareScale;
-        LayoutScale layoutShareScale;
-        __gm__ ElementScale *ptrScale;
-        LayoutScale layoutScale;
-        __gm__ ElementPerTokenScale *ptrPerTokenScale;
-        LayoutPerTokenScale layoutPerTokenScale;
-        __gm__ ElementOutput *ptrOutput;
-        LayoutOutput layoutOutput;
-        __gm__ ElementDequantScale *ptrDequantScale;
-        LayoutDequantScale layoutDequantScale;
-        GM_ADDR ptrWorkspace;
-        GM_ADDR gmX;
-        GM_ADDR gmexpertIds;
-        GM_ADDR gmShareX1;
-        GM_ADDR gmShareX1Scale;
-        GM_ADDR gmShareSwigluOut;
-        GM_ADDR gmShareX2;
-        LayoutOutput layoutShareOutput;
-        GM_ADDR gmShareX2Scale;
-        GM_ADDR gmSwigluOut;
-        GM_ADDR gmExpandIdx;
-        GM_ADDR gmEpSendCount;
-        GM_ADDR gmReserved;
-        GM_ADDR gmExpertTokenNums;
-        uint32_t epRankSize;
-        uint32_t epRankId;
-        uint32_t moeExpertNum;
-        uint32_t moeExpertNumPerRank;
-        uint32_t quantMode;
-        uint32_t globalBs;
-        uint32_t bs;
-        uint32_t topK;
-        uint32_t tokenLen;
-        uint32_t shareN;
-
-        CATLASS_DEVICE
-        Params() {}
-
-        CATLASS_DEVICE
-        Params(GemmCoord problemShape_, uint32_t problemCount_, GM_ADDR ptrGroupList_, GM_ADDR ptrA_,
-               LayoutA const &layoutA_, GM_ADDR ptrShareB_, LayoutB const &layoutShareB_, GM_ADDR ptrB_,
-               LayoutB const &layoutB_, GM_ADDR ptrShareScale_, LayoutScale const &layoutShareScale_,
-               GM_ADDR ptrScale_, LayoutScale const &layoutScale_, GM_ADDR ptrPerTokenScale_,
-               LayoutPerTokenScale const &layoutPerTokenScale_, GM_ADDR ptrOutput_, LayoutOutput const &layoutOutput_,
-               GM_ADDR ptrDequantScale_, LayoutDequantScale const &layoutDequantScale_, GM_ADDR ptrWorkspace_,
-               GM_ADDR gmX_, GM_ADDR gmexpertIds_, GM_ADDR gmExpandIdx_, GM_ADDR gmEpSendCount_, GM_ADDR gmReserved_,
-               GM_ADDR gmExpertTokenNums_, GM_ADDR gmShareX1_, GM_ADDR gmShareX1Scale_, GM_ADDR gmShareSwigluOut_,
-               GM_ADDR gmShareX2_, LayoutOutput const &layoutShareOutput_, GM_ADDR gmShareX2Scale_,
-               GM_ADDR gmSwigluOut_, const FusedDeepMoeInfo &fusedDeepMoeInfo)
-            : problemShape(problemShape_),
-              problemCount(problemCount_),
-              ptrGroupList(reinterpret_cast<__gm__ ElementGroupList *>(ptrGroupList_)),
-              ptrA(reinterpret_cast<__gm__ ElementA *>(ptrA_)),
-              layoutA(layoutA_),
-              ptrShareB(reinterpret_cast<__gm__ ElementB *>(ptrShareB_)),
-              layoutShareB(layoutShareB_),
-              ptrB(reinterpret_cast<__gm__ ElementB *>(ptrB_)),
-              layoutB(layoutB_),
-              ptrShareScale(reinterpret_cast<__gm__ ElementScale *>(ptrShareScale_)),
-              layoutShareScale(layoutShareScale_),
-              ptrScale(reinterpret_cast<__gm__ ElementScale *>(ptrScale_)),
-              layoutScale(layoutScale_),
-              ptrPerTokenScale(reinterpret_cast<__gm__ ElementPerTokenScale *>(ptrPerTokenScale_)),
-              layoutPerTokenScale(layoutPerTokenScale_),
-              ptrOutput(reinterpret_cast<__gm__ ElementOutput *>(ptrOutput_)),
-              layoutOutput(layoutOutput_),
-              ptrDequantScale(reinterpret_cast<__gm__ ElementDequantScale *>(ptrDequantScale_)),
-              layoutDequantScale(layoutDequantScale_),
-              ptrWorkspace(ptrWorkspace_),
-              gmX(gmX_),
-              gmexpertIds(gmexpertIds_),
-              gmExpandIdx(gmExpandIdx_),
-              gmEpSendCount(gmEpSendCount_),
-              gmExpertTokenNums(gmExpertTokenNums_), gmReserved(gmReserved_), gmShareX1(gmShareX1_),
-              gmShareX1Scale(gmShareX1Scale_),
-              gmShareSwigluOut(gmShareSwigluOut_),
-              gmShareX2(gmShareX2_),
-              layoutShareOutput(layoutShareOutput_),
-              gmShareX2Scale(gmShareX2Scale_),
-              gmSwigluOut(gmSwigluOut_),
-              epRankSize(fusedDeepMoeInfo.epRankSize),
-              epRankId(fusedDeepMoeInfo.epRankId),
-              moeExpertNum(fusedDeepMoeInfo.moeExpertNum),
-              moeExpertNumPerRank(fusedDeepMoeInfo.moeExpertNumPerRank),
-              quantMode(fusedDeepMoeInfo.quantMode),
-              globalBs(fusedDeepMoeInfo.globalBs),
-              bs(fusedDeepMoeInfo.bs),
-              topK(fusedDeepMoeInfo.k),
-              tokenLen(fusedDeepMoeInfo.h),
-              shareN(fusedDeepMoeInfo.shareGmm1HLen)
-        {}
+        uint32_t problemN{0};
+        uint32_t problemK{0};
+        uint32_t problemCount{0};
+        __gm__ int64_t *ptrGroupList{nullptr};
+        __gm__ int8_t *ptrA{nullptr};
+        __gm__ int8_t *ptrShareB{nullptr};
+        __gm__ int8_t *ptrB{nullptr};
+        __gm__ float *ptrShareScale{nullptr};
+        __gm__ float *ptrScale{nullptr};
+        __gm__ float *ptrPerTokenScale{nullptr};
+        __gm__ int8_t *ptrOutput{nullptr};
+        __gm__ float *ptrDequantScale{nullptr};
+        GM_ADDR ptrWorkspace{nullptr};
+        GM_ADDR gmX{nullptr};
+        GM_ADDR gmexpertIds{nullptr};
+        GM_ADDR gmShareX1{nullptr};
+        GM_ADDR gmShareX1Scale{nullptr};
+        GM_ADDR gmShareSwigluOut{nullptr};
+        GM_ADDR gmShareX2{nullptr};
+        GM_ADDR gmShareX2Scale{nullptr};
+        GM_ADDR gmSwigluOut{nullptr};
+        GM_ADDR gmExpandIdx{nullptr};
+        GM_ADDR gmEpSendCount{nullptr};
+        GM_ADDR gmReserved{nullptr};
+        GM_ADDR gmExpertTokenNums{nullptr};
+        uint32_t epRankSize{0};
+        uint32_t epRankId{0};
+        uint32_t moeExpertNum{0};
+        uint32_t moeExpertNumPerRank{0};
+        uint32_t quantMode{0};
+        uint32_t globalBs{0};
+        uint32_t bs{0};
+        uint32_t topK{0};
+        uint32_t tokenLen{0};
+        uint32_t shareN{0};
     };
 
-    CATLASS_DEVICE
-    int32_t LoadStateSlotByDma(AscendC::GlobalTensor<int32_t> &stateTensor, uint64_t index)
-    {
-        auto readBuf = resource.ubBuf.template GetBufferByByte<int32_t>(STATE_SLOT_DMA_READ_UB_OFFSET);
-        AscendC::DataCopyParams oneBlock{1U, 1U, 0U, 0U};
-        AscendC::DataCopy(readBuf, stateTensor[index], oneBlock);
-        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
-        return readBuf.GetValue(0);
-    }
-
-    CATLASS_DEVICE
-    void StoreStateSlotByDma(AscendC::GlobalTensor<int32_t> &stateTensor, uint64_t index, int32_t value)
-    {
-        auto writeBuf = resource.ubBuf.template GetBufferByByte<int32_t>(STATE_SLOT_DMA_WRITE_UB_OFFSET);
-
-        for (uint32_t i = 0; i < INT32_COUNT_PER_BLOCK; ++i) {
-            writeBuf.SetValue(static_cast<int64_t>(i), 0);
-        }
-        writeBuf.SetValue(0, value);
-        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
-        AscendC::DataCopyParams oneBlock{1U, 1U, 0U, 0U};
-        AscendC::DataCopy(stateTensor[index], writeBuf, oneBlock);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
-    }
-
-    CATLASS_DEVICE GroupedMatmulSliceMPerTokenDequantSwigluQuantMultiStageWorkspace(const EpWindow &window,
-                                                                                    __gm__ int8_t *routedUp)
-    {
+    __aicore__ inline Gmm1Pipeline(const EpWindow &window, __gm__ int8_t *routedUp) {
         aiCoreGroupNum = ::fdm::GetBlockNum();
         subBlockNum = ::fdm::GetSubBlockNum();
         aiCoreGroupIdx = ::fdm::GetBlockIdx() / subBlockNum;
@@ -3075,25 +2393,40 @@ public:
     }
 
     template <int32_t CORE_TYPE = g_coreType>
-    CATLASS_DEVICE void operator()(Params const &params);
-    __aicore__ inline void WaitGroupTokenNumReady(AscendC::GlobalTensor<int32_t>& groupTokenNumStateTensor,
-                                                  uint32_t expected)
-    {
-        bool tokenNumReady = false;
-        while (!tokenNumReady) {
-            tokenNumReady = FlushAndGetValue<int32_t>(groupTokenNumStateTensor, 0) ==
-                            static_cast<int32_t>(expected);
-            if (!tokenNumReady) {
-                SPIN_WAIT_CYCLES();
-            }
+    __aicore__ inline void operator()(const Params &params);
+
+    __aicore__ inline int32_t LoadStateSlotByDma(AscendC::GlobalTensor<int32_t> &stateTensor, uint64_t index) {
+        auto readBuf = scratch.ub.template AtByte<int32_t>(STATE_SLOT_DMA_READ_UB_OFFSET);
+        AscendC::DataCopyParams oneBlock{1U, 1U, 0U, 0U};
+        AscendC::DataCopy(readBuf, stateTensor[index], oneBlock);
+        AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
+        return readBuf.GetValue(0);
+    }
+
+    __aicore__ inline void StoreStateSlotByDma(AscendC::GlobalTensor<int32_t> &stateTensor, uint64_t index, int32_t value) {
+        auto writeBuf = scratch.ub.template AtByte<int32_t>(STATE_SLOT_DMA_WRITE_UB_OFFSET);
+        for (uint32_t i = 0; i < INT32_COUNT_PER_BLOCK; ++i) {
+            writeBuf.SetValue(static_cast<int64_t>(i), 0);
+        }
+        writeBuf.SetValue(0, value);
+        AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::S_MTE3>(0);
+        AscendC::DataCopyParams oneBlock{1U, 1U, 0U, 0U};
+        AscendC::DataCopy(stateTensor[index], writeBuf, oneBlock);
+        AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(0);
+        AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
+    }
+
+    __aicore__ inline void WaitGroupTokenNumReady(AscendC::GlobalTensor<int32_t> &groupTokenNumStateTensor,
+                                                  uint32_t expected) {
+        while (FlushAndGetValue<int32_t>(groupTokenNumStateTensor, 0) != static_cast<int32_t>(expected)) {
+            SPIN_WAIT_CYCLES();
         }
     }
 
-    CATLASS_DEVICE
-    void NotifySendCoreDone(uint32_t eventSeq, int64_t notifyDoneUbOffset)
-    {
-        AscendC::LocalTensor<float> notifyTensor =
-            resource.ubBuf.template GetBufferByByte<float>(notifyDoneUbOffset);
+    __aicore__ inline void NotifySendCoreDone(uint32_t eventSeq, int64_t notifyDoneUbOffset) {
+        auto notifyTensor = scratch.ub.template AtByte<float>(notifyDoneUbOffset);
         const bool isPublishCore = (aiCoreGroupIdx == aiCoreGroupNum - 1);
         const uint32_t publishCells = isPublishCore ? 2 : 1;
         AscendC::Duplicate<float>(notifyTensor, static_cast<float>(static_cast<int32_t>(eventSeq)),
@@ -3103,8 +2436,7 @@ public:
         AscendC::GlobalTensor<float> rowTensor;
         rowTensor.SetGlobalBuffer((__gm__ float *)(statusDataSpaceGm + SEND_DONE_TABLE_OFFSET) +
                                   static_cast<uint64_t>(aiCoreGroupIdx) * NOTIFY_TABLE_ROW_STRIDE);
-        AscendC::DataCopy(rowTensor, notifyTensor,
-                          publishCells * NOTIFY_TABLE_CELLS * INT32_COUNT_PER_BLOCK);
+        AscendC::DataCopy(rowTensor, notifyTensor, publishCells * NOTIFY_TABLE_CELLS * INT32_COUNT_PER_BLOCK);
         AscendC::PipeBarrier<PIPE_MTE3>();
     }
 
@@ -3117,89 +2449,58 @@ public:
         AscendC::GlobalTensor<float> colTensor;
     };
 
-    CATLASS_DEVICE
-    void WaitSendCoresDone(uint32_t eventSeq, int64_t waitUbOffset)
-    {
-        WaitSendCoresDoneDeepFuse(eventSeq, waitUbOffset);
-    }
-
-    CATLASS_DEVICE
-    void WaitSendCoresDoneDeepFuse(uint32_t eventSeq, int64_t waitUbOffset)
-    {
-        SwigluDoneWaitScratch scratch;
-        InitSwigluDoneWaitScratch(scratch, waitUbOffset);
-        PollSwigluDoneTable(scratch, eventSeq);
-    }
-
-    CATLASS_DEVICE
-    void InitSwigluDoneWaitScratch(SwigluDoneWaitScratch &scratch, int64_t waitUbOffset)
-    {
-        uint32_t coreCount = aiCoreGroupNum;
-        int64_t subUbOffset = waitUbOffset;
-        scratch.statusTensor = resource.ubBuf.template GetBufferByByte<float>(subUbOffset);
-        subUbOffset += coreCount * INT32_COUNT_PER_BLOCK * sizeof(int32_t);
-        scratch.gatherTensor = resource.ubBuf.template GetBufferByByte<float>(subUbOffset);
-        subUbOffset += coreCount * sizeof(float);
-        scratch.sumTensor = resource.ubBuf.template GetBufferByByte<float>(subUbOffset);
-        subUbOffset += INT32_COUNT_PER_BLOCK * sizeof(int32_t);
-        scratch.gatherTmpTensor = resource.ubBuf.template GetBufferByByte<uint32_t>(subUbOffset);
-        subUbOffset += INT32_COUNT_PER_BLOCK * sizeof(int32_t);
-        scratch.sumTmpTensor = resource.ubBuf.template GetBufferByByte<uint8_t>(subUbOffset);
-        scratch.gatherTmpTensor.SetValue(0, 1);
-        scratch.colTensor.SetGlobalBuffer((__gm__ float *)(statusDataSpaceGm + SEND_DONE_TABLE_OFFSET) +
-                                          static_cast<uint64_t>(aiCoreGroupIdx) * INT32_COUNT_PER_BLOCK);
-    }
-
-    // A sender owns one 32-byte cell. Wait for all senders before reusing the row.
-    CATLASS_DEVICE
-    void PollSwigluDoneTable(SwigluDoneWaitScratch &scratch, uint32_t eventSeq)
-    {
-        uint32_t coreCount = aiCoreGroupNum;
+    __aicore__ inline void WaitSendCoresDone(uint32_t eventSeq, int64_t waitUbOffset) {
+        SwigluDoneWaitScratch ws;
+        const uint32_t coreCount = aiCoreGroupNum;
+        int64_t subOff = waitUbOffset;
+        ws.statusTensor = scratch.ub.template AtByte<float>(subOff);
+        subOff += coreCount * INT32_COUNT_PER_BLOCK * sizeof(int32_t);
+        ws.gatherTensor = scratch.ub.template AtByte<float>(subOff);
+        subOff += coreCount * sizeof(float);
+        ws.sumTensor = scratch.ub.template AtByte<float>(subOff);
+        subOff += INT32_COUNT_PER_BLOCK * sizeof(int32_t);
+        ws.gatherTmpTensor = scratch.ub.template AtByte<uint32_t>(subOff);
+        subOff += INT32_COUNT_PER_BLOCK * sizeof(int32_t);
+        ws.sumTmpTensor = scratch.ub.template AtByte<uint8_t>(subOff);
+        ws.gatherTmpTensor.SetValue(0, 1);
+        ws.colTensor.SetGlobalBuffer((__gm__ float *)(statusDataSpaceGm + SEND_DONE_TABLE_OFFSET) +
+                                     static_cast<uint64_t>(aiCoreGroupIdx) * INT32_COUNT_PER_BLOCK);
 
         AscendC::DataCopyParams intriParams{static_cast<uint16_t>(coreCount), 1,
                                             NOTIFY_TABLE_ROW_STRIDE / INT32_COUNT_PER_BLOCK - 1, 0};
         AscendC::SumParams sumParams{1, coreCount, coreCount};
-        uint32_t mask = 1;
         uint64_t rsvdCnt = 0;
-        float target = static_cast<float>(static_cast<int32_t>(eventSeq));
-        float sumTarget = target * static_cast<float>(static_cast<int32_t>(coreCount));
+        const float target = static_cast<float>(static_cast<int32_t>(eventSeq));
+        const float targetSum = target * static_cast<float>(static_cast<int32_t>(coreCount));
         AscendC::SetFlag<AscendC::HardEvent::S_V>(0);
         AscendC::WaitFlag<AscendC::HardEvent::S_V>(0);
-        bool allCoresDone = false;
-        while (!allCoresDone) {
-            AscendC::DataCopy(scratch.statusTensor, scratch.colTensor, intriParams);
+        while (true) {
+            AscendC::DataCopy(ws.statusTensor, ws.colTensor, intriParams);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(0);
             AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(0);
-            AscendC::GatherMask(scratch.gatherTensor, scratch.statusTensor, scratch.gatherTmpTensor,
-                                true, mask, {1, static_cast<uint16_t>(coreCount), 1, 0}, rsvdCnt);
+            AscendC::GatherMask(ws.gatherTensor, ws.statusTensor, ws.gatherTmpTensor,
+                                true, 1U, {1, static_cast<uint16_t>(coreCount), 1, 0}, rsvdCnt);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Mins(scratch.gatherTensor, scratch.gatherTensor, target, coreCount);
+            AscendC::Mins(ws.gatherTensor, ws.gatherTensor, target, coreCount);
             AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Sum(scratch.sumTensor, scratch.gatherTensor, scratch.sumTmpTensor, sumParams);
+            AscendC::Sum(ws.sumTensor, ws.gatherTensor, ws.sumTmpTensor, sumParams);
             AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
             AscendC::WaitFlag<AscendC::HardEvent::V_S>(0);
-            allCoresDone = scratch.sumTensor.GetValue(0) >= sumTarget;
-            if (!allCoresDone) {
-                SPIN_WAIT_CYCLES();
+            if (ws.sumTensor.GetValue(0) >= targetSum) {
+                break;
             }
+            SPIN_WAIT_CYCLES();
         }
     }
 
-    CATLASS_DEVICE
-    __gm__ int32_t *Gmm2GroupMTable(__gm__ ElementGroupList *groupListGm)
-    {
-        uint64_t entries = (static_cast<uint64_t>(localExpertNum) * sizeof(int64_t) +
-                            GROUP_LIST_REGION_ALIGN - 1) / GROUP_LIST_REGION_ALIGN * GROUP_LIST_REGION_ALIGN;
-        return reinterpret_cast<__gm__ int32_t *>(
-            reinterpret_cast<__gm__ uint8_t *>(groupListGm) + entries);
+    __aicore__ inline __gm__ int32_t *Gmm2GroupMTable(__gm__ int64_t *groupListGm) {
+        const uint64_t entries = (static_cast<uint64_t>(localExpertNum) * sizeof(int64_t) +
+                                  GROUP_LIST_REGION_ALIGN - 1) / GROUP_LIST_REGION_ALIGN * GROUP_LIST_REGION_ALIGN;
+        return reinterpret_cast<__gm__ int32_t *>(reinterpret_cast<__gm__ uint8_t *>(groupListGm) + entries);
     }
 
-    // The shared expert and the 24 routed experts have separate ready slots.
-    CATLASS_DEVICE
-    void NotifyGmm2QuantDone(uint32_t slotIdx, int64_t notifyUbOffset)
-    {
-        AscendC::LocalTensor<int32_t> notifyTensor =
-            resource.ubBuf.template GetBufferByByte<int32_t>(notifyUbOffset);
+    __aicore__ inline void NotifyGmm2QuantDone(uint32_t slotIdx, int64_t notifyUbOffset) {
+        auto notifyTensor = scratch.ub.template AtByte<int32_t>(notifyUbOffset);
         for (uint32_t field = 0; field < INT32_COUNT_PER_BLOCK; ++field) {
             notifyTensor.SetValue(field, 0);
         }
@@ -3210,174 +2511,133 @@ public:
         AscendC::GlobalTensor<int32_t> slotTensor;
         slotTensor.SetGlobalBuffer((__gm__ int32_t *)(statusDataSpaceGm + NOTIFY_GMM2_SOFT_SYNC_OFFSET));
         AscendC::SetAtomicAdd<int32_t>();
-        AscendC::DataCopy(slotTensor[slotIdx * NOTIFY_GMM2_SLOT_STRIDE], notifyTensor,
-                          INT32_COUNT_PER_BLOCK);
+        AscendC::DataCopy(slotTensor[slotIdx * NOTIFY_GMM2_SLOT_STRIDE], notifyTensor, INT32_COUNT_PER_BLOCK);
         AscendC::SetAtomicNone();
     }
 
-    CATLASS_DEVICE
-    void RunSwigluQuantBlocks(BlockQuant<ArchTag> &blockQuant, uint32_t rows, uint32_t nOut,
-                              uint32_t quantRowOnce, bool singleAiv, uint32_t coreIdx,
-                              uint32_t &startCoreIdx)
-    {
-        MatrixCoord quantShape(rows, nOut);
-        MatrixCoord quantBlockShape(
-            (uint16_t)(singleAiv ? quantRowOnce : subBlockNum * quantRowOnce), nOut);
-        Epilogue::Tile::EpilogueHorizontalTileSwizzle quantSwizzle(quantShape, quantBlockShape);
-        uint32_t coreLoops = quantSwizzle.GetLoops();
-        uint32_t startLoopIdx =
-            ((coreIdx < startCoreIdx) ? (coreIdx + aiCoreGroupNum) : coreIdx) - startCoreIdx;
+    __aicore__ inline void RunSwigluQuantBlocks(SwigluDynamicQuant &blockQuant, uint32_t rows, uint32_t nOut,
+                                                uint32_t quantRowOnce, bool singleAiv, uint32_t coreIdx,
+                                                uint32_t &startCoreIdx) {
+        const uint32_t blockRows = singleAiv ? quantRowOnce : (subBlockNum * quantRowOnce);
+        RowTileGrid quantGrid(rows, nOut, blockRows, nOut);
+        const uint32_t coreLoops = quantGrid.Count();
+        const uint32_t startLoopIdx = ((coreIdx < startCoreIdx) ? (coreIdx + aiCoreGroupNum) : coreIdx) - startCoreIdx;
         for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aiCoreGroupNum) {
-            auto blockCoord = quantSwizzle.GetTileCoord(loopIdx);
-            auto actualBlockShape = quantSwizzle.GetActualTileShape(blockCoord);
-            blockQuant(quantBlockShape, blockCoord, actualBlockShape, singleAiv);
+            uint32_t rOff = 0, cOff = 0, aM = 0, aN = 0;
+            quantGrid.TileAt(loopIdx, rOff, cOff, aM, aN);
+            blockQuant.Run(rOff, cOff, aM, aN, singleAiv);
         }
         startCoreIdx = (startCoreIdx + coreLoops) % aiCoreGroupNum;
     }
 
-    __aicore__ inline GM_ADDR GetWindStateAddrByRankId(int64_t rankId)
-    {
+    __aicore__ inline GM_ADDR GetWindStateAddrByRankId(int64_t rankId) {
         return window_.state(rankId) + dataState * WIN_STATE_OFFSET;
     }
 
-    __aicore__ inline GM_ADDR GetWindAddrByRankId(int64_t rankId)
-    {
+    __aicore__ inline GM_ADDR GetWindAddrByRankId(int64_t rankId) {
         return window_.data(rankId) + winDataSizeOffset + rankId * OPT_RANK_OFFSET;
     }
 
-    __aicore__ inline GM_ADDR GetCombineRecvBaseAddr()
-    {
-        uint32_t combineDataState = (dataState == 0) ? 1 : 0;
-        uint64_t halfStride = static_cast<uint64_t>(epRankSize) * moeExpertNumPerRank * expertPerSizeOnWin;
-        int64_t halfDelta = static_cast<int64_t>(combineDataState) - static_cast<int64_t>(dataState);
+    __aicore__ inline GM_ADDR GetCombineRecvBaseAddr() {
+        const uint32_t combineDataState = (dataState == 0) ? 1 : 0;
+        const uint64_t halfStride = static_cast<uint64_t>(epRankSize) * moeExpertNumPerRank * expertPerSizeOnWin;
+        const int64_t halfDelta = static_cast<int64_t>(combineDataState) - static_cast<int64_t>(dataState);
         return GetWindAddrByRankId(epRankId) + static_cast<int64_t>(halfDelta * halfStride);
     }
 
     template <>
-    CATLASS_DEVICE void operator()<AscendC::AIC>(Params const &params)
-    {
+    __aicore__ inline void operator()<AscendC::AIC>(const Params &params) {
         moeExpertNumPerRank = params.moeExpertNumPerRank;
         localExpertNum = moeExpertNumPerRank;
         epRankSize = params.epRankSize;
         gmReserved_ = params.gmReserved;
-        uint32_t coreNumPerGroup = recvCoreNum;
-        BlockScheduler blockScheduler;
-        BlockMmad blockMmad(resource);
-        AscendC::GlobalTensor<ElementA> gmA;
-        AscendC::GlobalTensor<ElementB> gmB;
-        AscendC::GlobalTensor<ElementC> gmC;
-        gmC.SetGlobalBuffer(reinterpret_cast<__gm__ ElementC *>(params.ptrWorkspace));
-        AscendC::GlobalTensor<ElementGroupList> groupList;
-        groupList.SetGlobalBuffer(params.ptrGroupList);
-        uint32_t currentM = 0;
-        uint32_t startCoreIdx = 0;
-
-        aicSetFunc = {statusDataSpaceGm + SOFT_SYNC_OFFSET, static_cast<uint8_t>(::fdm::GetBlockIdx()),
-                      resource.ubBuf.template GetBufferByByte<int32_t>(180 * 1024)};
+        const uint32_t coreNumPerGroup = recvCoreNum;
+        TileGrid grid;
+        Matmul matmul(scratch);
+        AscendC::GlobalTensor<int8_t> gmA;
+        AscendC::GlobalTensor<int8_t> gmB;
+        AscendC::GlobalTensor<int32_t> gmC;
+        gmC.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t *>(params.ptrWorkspace));
+        uint32_t startCoreIdx = 0U;
+        SyncNotifier notifier{statusDataSpaceGm + SOFT_SYNC_OFFSET, static_cast<uint8_t>(::fdm::GetBlockIdx()),
+                              scratch.ub.template AtByte<int32_t>(180 * 1024), 0};
         int64_t gmGroupOffsetC = 0;
 
+        // Shared expert gate/up (native shared_w13 interleaves 64-col gate and 64-col up NZ panels).
         {
-            gmA.SetGlobalBuffer((__gm__ ElementA*)params.gmShareX1);
-            gmB.SetGlobalBuffer((__gm__ ElementB*)params.ptrShareB);
+            gmA.SetGlobalBuffer((__gm__ int8_t *)params.gmShareX1);
+            gmB.SetGlobalBuffer(params.ptrShareB);
             gmB.SetL2CacheHint(AscendC::CacheMode::CACHE_MODE_DISABLE);
-            currentM = params.bs;
-            GemmCoord inGroupProblemShape{currentM, params.shareN, params.problemShape.k()};
-            LayoutA layoutA = params.layoutA.GetTileLayout(inGroupProblemShape.GetCoordMK());
-            LayoutB layoutB = params.layoutShareB;
-            LayoutC layoutC = {currentM, params.shareN};
-            blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape::M, L1TileShape::N));
-            uint32_t coreLoops = blockScheduler.GetCoreLoops();
-            uint32_t startLoopIdx = ((aicIdx < startCoreIdx) ? (aicIdx + aicNum) : aicIdx) - startCoreIdx;
+            const uint32_t currentM = params.bs;
+            grid.Reset(currentM, params.shareN, params.problemK, GMM1_L1M, GMM1_L1N);
+            const uint32_t coreLoops = grid.Count();
+            const uint32_t startLoopIdx = ((aicIdx < startCoreIdx) ? (aicIdx + aicNum) : aicIdx) - startCoreIdx;
 
-            {
-                AscendC::GlobalTensor<int32_t> shareQuantTokenStateTensor;
-                uint32_t waitFlagCount = params.bs < shareQuantCoreNum ? params.bs : shareQuantCoreNum;
-                shareQuantTokenStateTensor.SetGlobalBuffer((__gm__ int32_t*)(
-                    statusDataSpaceGm + SHARE_QUANT_SOFT_SYNC_OFFSET));
-                uint32_t expected = waitFlagCount * vToCFlag;
-                WaitGroupTokenNumReady(shareQuantTokenStateTensor, expected);
-            }
+            AscendC::GlobalTensor<int32_t> shareQuantState;
+            const uint32_t waitCount = params.bs < shareQuantCoreNum ? params.bs : shareQuantCoreNum;
+            shareQuantState.SetGlobalBuffer((__gm__ int32_t *)(statusDataSpaceGm + SHARE_QUANT_SOFT_SYNC_OFFSET));
+            WaitGroupTokenNumReady(shareQuantState, waitCount * vToCFlag);
 
+            constexpr uint32_t panel = 64U;
+            static_assert(GMM1_L1N == 2U * panel);
+            const uint32_t projectionWidth = params.shareN / 2U;
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aicNum) {
-                GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
-                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
-                Callback callbackBeforeFixpipe{};
-                Callback callbackAfterFixpipe = MakeCallback(&aicSetFunc);
-                MatrixCoord offsetA{blockCoord.m() * L1TileShape::M, blockCoord.k() * L1TileShape::K};
-                constexpr uint32_t panel = 64;
-                static_assert(L1TileShape::N == 2 * panel && BlockMmad::DispatchPolicy::ASYNC);
-                uint32_t col = blockCoord.n() * L1TileShape::N;
-                const uint32_t projectionWidth = params.shareN / 2;
-                // Native shared_w13 interleaves 64-col gate and 64-col up NZ panels; compute each 128-col
-                // logical tile as two 64-col sub-tiles and fire the C->V callback only on the second half (i==1).
-                uint32_t nzCol = 2 * (col % projectionWidth) + (col / projectionWidth) * panel;
-                GemmCoord tile{actualBlockShape.m(), panel, actualBlockShape.k()};
-                auto a = gmA[layoutA.GetOffset(offsetA)];
-                for (uint32_t i = 0; i < 2; ++i) {
-                    MatrixCoord offsetB{blockCoord.k() * L1TileShape::K, nzCol + i * 2 * panel};
-                    MatrixCoord offsetC{blockCoord.m() * L1TileShape::M, col + i * panel};
-                    blockMmad(a, layoutA, gmB[layoutB.GetOffset(offsetB)], layoutB, gmC[layoutC.GetOffset(offsetC)],
-                              layoutC, tile, callbackBeforeFixpipe, i == 0 ? Callback{} : callbackAfterFixpipe);
+                uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                const uint32_t row = mIdx * GMM1_L1M;
+                const uint32_t col = nIdx * GMM1_L1N;
+                const uint32_t nzCol = 2U * (col % projectionWidth) + (col / projectionWidth) * panel;
+                auto a = gmA[RowOffset(row, 0U, params.problemK)];
+                for (uint32_t i = 0; i < 2U; ++i) {
+                    const int64_t offB = Int8NzOffset(0U, nzCol + i * 2U * panel, params.problemK);
+                    const int64_t offC = RowOffset(row, col + i * panel, params.shareN);
+                    matmul.ComputeTile(a, params.problemK, gmB[offB], params.problemK,
+                                       gmC[offC], params.shareN, aM, panel, params.problemK,
+                                       i == 0U ? nullptr : &notifier);
                 }
             }
             startCoreIdx = (startCoreIdx + coreLoops) % aicNum;
-            gmGroupOffsetC += currentM * params.shareN;
+            gmGroupOffsetC += static_cast<int64_t>(currentM) * params.shareN;
         }
+
+        // Routed experts gate/up (separate [24, 5120, 2304] NZ banks for W1 gate and W3 up).
         gmA.SetGlobalBuffer(params.ptrA);
-        {
-            gmB.SetGlobalBuffer(reinterpret_cast<__gm__ ElementB *>(params.ptrB));
-        }
+        gmB.SetGlobalBuffer(params.ptrB);
         AscendC::GlobalTensor<int32_t> groupTokenNumStateTensor;
         int64_t gmGroupOffsetA = 0;
         int64_t gmGroupOffsetB = 0;
+        const uint32_t projectionWidth = params.problemN / 2U;
         for (uint32_t groupIdx = 0; groupIdx < localExpertNum; ++groupIdx) {
-            {
-                {
-                    groupTokenNumStateTensor.SetGlobalBuffer(
-                        (__gm__ int32_t *)(statusDataSpaceGm + GROUP_TOKEN_NUM_OFFSET) + groupIdx * GROUP_INFO_SIZE);
-                    uint32_t expected = coreNumPerGroup * vToCFlag;
-                    WaitGroupTokenNumReady(groupTokenNumStateTensor, expected);
-                    currentM = groupTokenNumStateTensor.GetValue(GROUP_TOKEN_COUNT);
-                }
-            }
-            GemmCoord inGroupProblemShape{currentM, params.problemShape.n(), params.problemShape.k()};
-            LayoutA layoutA = params.layoutA.GetTileLayout(inGroupProblemShape.GetCoordMK());
-            LayoutB layoutB = params.layoutB;
-            LayoutC layoutC = {currentM, params.problemShape.n()};
-            blockScheduler.Update(inGroupProblemShape, MakeCoord(L1TileShape::M, L1TileShape::N));
-            uint32_t coreLoops = blockScheduler.GetCoreLoops();
-            uint32_t startLoopIdx = ((aicIdx < startCoreIdx) ? (aicIdx + aicNum) : aicIdx) - startCoreIdx;
+            groupTokenNumStateTensor.SetGlobalBuffer(
+                (__gm__ int32_t *)(statusDataSpaceGm + GROUP_TOKEN_NUM_OFFSET) + groupIdx * GROUP_INFO_SIZE);
+            WaitGroupTokenNumReady(groupTokenNumStateTensor, coreNumPerGroup * vToCFlag);
+            const uint32_t currentM = static_cast<uint32_t>(groupTokenNumStateTensor.GetValue(GROUP_TOKEN_COUNT));
+            grid.Reset(currentM, params.problemN, params.problemK, GMM1_L1M, GMM1_L1N);
+            const uint32_t coreLoops = grid.Count();
+            const uint32_t startLoopIdx = ((aicIdx < startCoreIdx) ? (aicIdx + aicNum) : aicIdx) - startCoreIdx;
             for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aicNum) {
-                GemmCoord blockCoord = blockScheduler.GetBlockCoord(loopIdx);
-                GemmCoord actualBlockShape = blockScheduler.GetActualBlockShape(blockCoord);
-                Callback callbackBeforeFixpipe{};
-                Callback callbackAfterFixpipe = MakeCallback(&aicSetFunc);
-                MatrixCoord offsetA{blockCoord.m() * L1TileShape::M, blockCoord.k() * L1TileShape::K};
-                uint32_t col = blockCoord.n() * L1TileShape::N;
-                const uint32_t projectionWidth = params.problemShape.n() / 2;
-                // Model keeps routed W1 (gate) and W3 (up) in separate [24, 5120, 2304] NZ banks;
-                // switch bank at col == 2304 so each bank uses the same per-expert offset `gmGroupOffsetB`.
+                uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                const uint32_t row = mIdx * GMM1_L1M;
+                const uint32_t col = nIdx * GMM1_L1N;
                 gmB.SetGlobalBuffer(col < projectionWidth ? params.ptrB : routedUp_);
-                MatrixCoord offsetB{blockCoord.k() * L1TileShape::K, col % projectionWidth};
-                MatrixCoord offsetC{blockCoord.m() * L1TileShape::M, blockCoord.n() * L1TileShape::N};
-                int64_t gmOffsetA = layoutA.GetOffset(offsetA);
-                int64_t gmOffsetB = layoutB.GetOffset(offsetB);
-                int64_t gmOffsetC = layoutC.GetOffset(offsetC);
-
-                blockMmad(gmA[gmGroupOffsetA + gmOffsetA], layoutA, gmB[gmGroupOffsetB + gmOffsetB], layoutB,
-                          gmC[gmGroupOffsetC + gmOffsetC], layoutC, actualBlockShape, callbackBeforeFixpipe,
-                          callbackAfterFixpipe);
+                const int64_t offA = RowOffset(row, 0U, params.problemK);
+                const int64_t offB = Int8NzOffset(0U, col % projectionWidth, params.problemK);
+                const int64_t offC = RowOffset(row, col, params.problemN);
+                matmul.ComputeTile(gmA[gmGroupOffsetA + offA], params.problemK,
+                                   gmB[gmGroupOffsetB + offB], params.problemK,
+                                   gmC[gmGroupOffsetC + offC], params.problemN,
+                                   aM, aN, params.problemK, &notifier);
             }
-            gmGroupOffsetA += inGroupProblemShape.m() * inGroupProblemShape.k();
-            gmGroupOffsetB += inGroupProblemShape.k() * (inGroupProblemShape.n() / 2);
-            gmGroupOffsetC += inGroupProblemShape.m() * inGroupProblemShape.n();
+            gmGroupOffsetA += static_cast<int64_t>(currentM) * params.problemK;
+            gmGroupOffsetB += static_cast<int64_t>(params.problemK) * projectionWidth;
+            gmGroupOffsetC += static_cast<int64_t>(currentM) * params.problemN;
             startCoreIdx = (startCoreIdx + coreLoops) % aicNum;
         }
-
-        blockMmad.SynchronizeBlock();
+        matmul.Flush();
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void CalExpandxIdx(int32_t dstExpertId, uint32_t tokenIndex, int32_t &curExpertCnt)
     {
         if (tokenIndex == 0U) {
@@ -3402,7 +2662,7 @@ public:
         }
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void CalAndSendTokenCount()
     {
         uint32_t totalExpertNum = moeExpertNum;
@@ -3420,7 +2680,7 @@ public:
             return;
         }
 
-        AscendC::LocalTensor<int32_t> statusTensor_ = resource.ubBuf.template GetBufferByByte<int32_t>(ubOffset);
+        AscendC::LocalTensor<int32_t> statusTensor_ = scratch.ub.template AtByte<int32_t>(ubOffset);
         ubOffset += CEIL_UP(sendCountExpertNum * INT32_COUNT_PER_BLOCK * static_cast<int32_t>(sizeof(int32_t)));
         AscendC::Duplicate(statusTensor_, (int32_t)0, sendCountExpertNum * INT32_COUNT_PER_BLOCK);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(0);
@@ -3434,7 +2694,7 @@ public:
         CalAndPublishExpertCounts(statusTensor_, startExpertId, endExpertId);
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void CountOwnedExperts(AscendC::LocalTensor<int32_t> &records, uint32_t first, uint32_t end)
     {
         const uint32_t n = expertIdsCnt;
@@ -3443,12 +2703,12 @@ public:
         }
         const uint32_t lanes = CEIL(n, 64U) * 64U;
         const uint32_t maskBytes = CEIL_UP(lanes / 8U);
-        auto routesF = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
-        auto idsF = resource.ubBuf.template GetBufferByByte<float>(ubOffset + lanes * sizeof(float));
+        auto routesF = scratch.ub.template AtByte<float>(ubOffset);
+        auto idsF = scratch.ub.template AtByte<float>(ubOffset + lanes * sizeof(float));
         const int64_t masks = ubOffset + 2 * lanes * sizeof(float);
-        auto lo = resource.ubBuf.template GetBufferByByte<uint8_t>(masks);
-        auto hi = resource.ubBuf.template GetBufferByByte<uint8_t>(masks + maskBytes);
-        auto keep = resource.ubBuf.template GetBufferByByte<uint16_t>(masks + 2 * maskBytes);
+        auto lo = scratch.ub.template AtByte<uint8_t>(masks);
+        auto hi = scratch.ub.template AtByte<uint8_t>(masks + maskBytes);
+        auto keep = scratch.ub.template AtByte<uint16_t>(masks + 2 * maskBytes);
 
         if (lanes != n) {
             AscendC::Duplicate(routesF[lanes - 64], -1.0f, 64);
@@ -3484,7 +2744,7 @@ public:
         }
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void CalAndPublishExpertCounts(AscendC::LocalTensor<int32_t> &statusTensor_, uint32_t startExpertId,
                                    uint32_t endExpertId)
     {
@@ -3526,17 +2786,17 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_S>(0);
     }
 
-    CATLASS_DEVICE void PrepareAndSendTokenCount(GM_ADDR gmExpertIds)
+    __aicore__ inline void PrepareAndSendTokenCount(GM_ADDR gmExpertIds)
     {
         ubOffset = 0;
         expertIdsCnt = activeMaskBsCnt * axisK;
         AscendC::GlobalTensor<int32_t> expertIdsGMTensor_;
         expertIdsGMTensor_.SetGlobalBuffer((__gm__ int32_t *)gmExpertIds);
-        expertIdsTensor_ = (resource.ubBuf.template GetBufferByByte<int32_t>(ubOffset));
+        expertIdsTensor_ = (scratch.ub.template AtByte<int32_t>(ubOffset));
         ubOffset += CEIL_UP(expertIdsCnt * sizeof(int32_t));
-        dstExpIdTensor_ = (resource.ubBuf.template GetBufferByByte<int32_t>(ubOffset));
-        subExpIdTensor_ = (resource.ubBuf.template GetBufferByByte<int32_t>(ubOffset));
-        workLocalTensor_ = (resource.ubBuf.template GetBufferByByte<float>(ubOffset));
+        dstExpIdTensor_ = (scratch.ub.template AtByte<int32_t>(ubOffset));
+        subExpIdTensor_ = (scratch.ub.template AtByte<int32_t>(ubOffset));
+        workLocalTensor_ = (scratch.ub.template AtByte<float>(ubOffset));
         ubOffset += CEIL_UP(expertIdsCnt * sizeof(int32_t));
 
         AscendC::DataCopyExtParams expertIdsCntParams = {1U, static_cast<uint32_t>(expertIdsCnt * sizeof(uint32_t)),
@@ -3551,7 +2811,7 @@ public:
         CalAndSendTokenCount();
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void SpreadTokenToBlocks(AscendC::LocalTensor<int8_t> &yBlocks, AscendC::LocalTensor<int8_t> &yDense)
     {
         AscendC::LocalTensor<int32_t> dstInt32 = yBlocks.template ReinterpretCast<int32_t>();
@@ -3569,7 +2829,7 @@ public:
                       static_cast<uint8_t>(blockCntPerToken), spreadParams);
     }
 
-    CATLASS_DEVICE void QuantTokenFp32(AscendC::LocalTensor<int8_t> &yInt8Tensor, int32_t syncFlag,
+    __aicore__ inline void QuantTokenFp32(AscendC::LocalTensor<int8_t> &yInt8Tensor, int32_t syncFlag,
                                        float routeWeight = 1.0f)
     {
         AscendC::LocalTensor<int32_t> ytmpInt32Tensor = xFp32TmpTensor_.template ReinterpretCast<int32_t>();
@@ -3600,7 +2860,7 @@ public:
         AscendC::Cast(yInt8Tensor, yHalfTensor, AscendC::RoundMode::CAST_TRUNC, tokenLength);
     }
 
-    CATLASS_DEVICE void QuantToken(AscendC::LocalTensor<XType> &xInTensor, AscendC::LocalTensor<int8_t> &yInt8Tensor,
+    __aicore__ inline void QuantToken(AscendC::LocalTensor<XType> &xInTensor, AscendC::LocalTensor<int8_t> &yInt8Tensor,
                                    int32_t syncFlag = 0)
     {
         AscendC::Cast(xFp32TmpTensor_, xInTensor, AscendC::RoundMode::CAST_NONE, tokenLength);
@@ -3609,7 +2869,7 @@ public:
     }
 
     // Send INT8 rows, activation scales and routing weights to the owning ranks.
-    CATLASS_DEVICE void SendToMoeExprt(GM_ADDR gmX, GM_ADDR gmExpandIdx)
+    __aicore__ inline void SendToMoeExprt(GM_ADDR gmX, GM_ADDR gmExpandIdx)
     {
         uint32_t sendTokenNum = expertIdsCnt / sendToMoeAivNum;
         uint32_t remainderTokenNum = expertIdsCnt % sendToMoeAivNum;
@@ -3624,7 +2884,7 @@ public:
         if (startTokenId >= expertIdsCnt) {
             return;
         }
-        auto routeWeights = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
+        auto routeWeights = scratch.ub.template AtByte<float>(ubOffset);
         ubOffset += CEIL_UP(expertIdsCnt * sizeof(float));
         AscendC::GlobalTensor<float> routeGM;
         routeGM.SetGlobalBuffer(window_.weights);
@@ -3633,7 +2893,7 @@ public:
         AscendC::DataCopyPad(routeWeights, routeGM, routeCopy, routePad);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
-        AscendC::LocalTensor<int32_t> expertCountTensor = (resource.ubBuf.template GetBufferByByte<int32_t>(ubOffset));
+        AscendC::LocalTensor<int32_t> expertCountTensor = (scratch.ub.template AtByte<int32_t>(ubOffset));
         ubOffset += CEIL_UP(expertIdsCnt * sizeof(int32_t));
         AscendC::Duplicate(expertCountTensor, (int32_t)0, expertIdsCnt);
         AscendC::SetFlag<AscendC::HardEvent::V_S>(1);
@@ -3642,27 +2902,27 @@ public:
         AscendC::LocalTensor<float> yFp32Tensor[BUFFER_NUM];
         AscendC::GlobalTensor<XType> srcWinGMTensor;
         srcWinGMTensor.SetGlobalBuffer((__gm__ XType *)gmX);
-        xInTensor[0] = resource.ubBuf.template GetBufferByByte<XType>(ubOffset);
+        xInTensor[0] = scratch.ub.template AtByte<XType>(ubOffset);
         ubOffset += CEIL_UP(tokenLength * sizeof(XType));
-        xInTensor[1] = resource.ubBuf.template GetBufferByByte<XType>(ubOffset);
+        xInTensor[1] = scratch.ub.template AtByte<XType>(ubOffset);
         ubOffset += CEIL_UP(tokenLength * sizeof(XType));
-        xFp32TmpTensor_ = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
+        xFp32TmpTensor_ = scratch.ub.template AtByte<float>(ubOffset);
         ubOffset += CEIL_UP(tokenLength * sizeof(float));
-        xFp32AbsTensor_ = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
+        xFp32AbsTensor_ = scratch.ub.template AtByte<float>(ubOffset);
         ubOffset += CEIL_UP(tokenLength * sizeof(float));
-        xRowMaxTensor_ = resource.ubBuf.template GetBufferByByte<float>(ubOffset);
+        xRowMaxTensor_ = scratch.ub.template AtByte<float>(ubOffset);
         ubOffset += CEIL_UP(UB_BLOCK_SIZE);
         AscendC::LocalTensor<int8_t> yDenseTensor;
         if (CEIL_UP(tokenLength * sizeof(float)) >= denseTokenBytes) {
             yDenseTensor = xFp32AbsTensor_.template ReinterpretCast<int8_t>();
         } else {
-            yDenseTensor = resource.ubBuf.template GetBufferByByte<int8_t>(ubOffset);
+            yDenseTensor = scratch.ub.template AtByte<int8_t>(ubOffset);
             ubOffset += CEIL_UP(denseTokenBytes);
         }
 
         const uint32_t combineSentinelBlocks = tokenLength / CombineDataAsFlag::BLOCK_ELEMS;
         const uint32_t combineSentinelBytes = combineSentinelBlocks * CombineDataAsFlag::TAIL_BYTES;
-        AscendC::LocalTensor<int32_t> combineSentinel = resource.ubBuf.template GetBufferByByte<int32_t>(ubOffset);
+        AscendC::LocalTensor<int32_t> combineSentinel = scratch.ub.template AtByte<int32_t>(ubOffset);
         ubOffset += CEIL_UP(combineSentinelBytes);
         int32_t outBufferNum = (UB_SIZE - ubOffset) / hCommuSize;
         if (outBufferNum > MAX_OUT_BUFFER_NUM) {
@@ -3670,7 +2930,7 @@ public:
         }
         AscendC::LocalTensor<int8_t> yInt8Tensor[MAX_OUT_BUFFER_NUM];
         for (int i = 0; i < outBufferNum; ++i) {
-            yInt8Tensor[i] = resource.ubBuf.template GetBufferByByte<int8_t>(ubOffset);
+            yInt8Tensor[i] = scratch.ub.template AtByte<int8_t>(ubOffset);
             ubOffset += CEIL_UP(hCommuSize);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(i);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(i);
@@ -3769,7 +3029,7 @@ public:
         AscendC::DataCopyPad(expandIdxGMTensor, expertCountTensor, expertIdsCntParams);
     }
 
-    CATLASS_DEVICE void SendCoreFunc(GM_ADDR gmX, GM_ADDR gmExpertIds, GM_ADDR gmX1, GM_ADDR gmX1Scale,
+    __aicore__ inline void SendCoreFunc(GM_ADDR gmX, GM_ADDR gmExpertIds, GM_ADDR gmX1, GM_ADDR gmX1Scale,
                                      GM_ADDR gmExpandIdx)
     {
         sendToMoeAivNum = sendCoreNum;
@@ -3778,7 +3038,7 @@ public:
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
-    CATLASS_DEVICE void shareQuantCoreFunc(GM_ADDR gmX, GM_ADDR gmShareX1Token, GM_ADDR gmShareX1Scale)
+    __aicore__ inline void shareQuantCoreFunc(GM_ADDR gmX, GM_ADDR gmShareX1Token, GM_ADDR gmShareX1Scale)
     {
         int64_t subUbOffset = 0;
         uint32_t quantTokenPerCore = axisBS / shareQuantCoreNum;
@@ -3802,15 +3062,15 @@ public:
         AscendC::GlobalTensor<float> dstXScaleGMTensor;
         dstXScaleGMTensor.SetGlobalBuffer((__gm__ float *)gmShareX1Scale);
         AscendC::LocalTensor<XType> xInTensor[BUFFER_NUM];
-        xInTensor[0] = resource.ubBuf.template GetBufferByByte<XType>(subUbOffset);
+        xInTensor[0] = scratch.ub.template AtByte<XType>(subUbOffset);
         subUbOffset += CEIL_UP(tokenLength * sizeof(XType));
-        xInTensor[1] = resource.ubBuf.template GetBufferByByte<XType>(subUbOffset);
+        xInTensor[1] = scratch.ub.template AtByte<XType>(subUbOffset);
         subUbOffset += CEIL_UP(tokenLength * sizeof(XType));
-        xFp32TmpTensor_ = resource.ubBuf.template GetBufferByByte<float>(subUbOffset);
+        xFp32TmpTensor_ = scratch.ub.template AtByte<float>(subUbOffset);
         subUbOffset += CEIL_UP(tokenLength * sizeof(float));
-        xFp32AbsTensor_ = resource.ubBuf.template GetBufferByByte<float>(subUbOffset);
+        xFp32AbsTensor_ = scratch.ub.template AtByte<float>(subUbOffset);
         subUbOffset += CEIL_UP(tokenLength * sizeof(float));
-        xRowMaxTensor_ = resource.ubBuf.template GetBufferByByte<float>(subUbOffset);
+        xRowMaxTensor_ = scratch.ub.template AtByte<float>(subUbOffset);
         subUbOffset += CEIL_UP(UB_BLOCK_SIZE);
         int32_t outBufferNum = (UB_SIZE - subUbOffset) / hCommuSize;
         if (outBufferNum > MAX_OUT_BUFFER_NUM) {
@@ -3819,7 +3079,7 @@ public:
         AscendC::LocalTensor<int8_t> yInt8Tensor[MAX_OUT_BUFFER_NUM];
         AscendC::LocalTensor<float> yFp32Tensor[MAX_OUT_BUFFER_NUM];
         for (int i = 0; i < outBufferNum; ++i) {
-            yInt8Tensor[i] = resource.ubBuf.template GetBufferByByte<int8_t>(subUbOffset);
+            yInt8Tensor[i] = scratch.ub.template AtByte<int8_t>(subUbOffset);
             yFp32Tensor[i] = yInt8Tensor[i].template ReinterpretCast<float>();
             subUbOffset += CEIL_UP(hCommuSize);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_S>(i);
@@ -3857,7 +3117,7 @@ public:
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(1);
         AscendC::PipeBarrier<PIPE_ALL>();
-        AscendC::LocalTensor<int32_t> tmpLocalTensor = resource.ubBuf.template GetBufferByByte<int32_t>(subUbOffset);
+        AscendC::LocalTensor<int32_t> tmpLocalTensor = scratch.ub.template AtByte<int32_t>(subUbOffset);
         subUbOffset += CEIL_UP(UB_BLOCK_SIZE);
         tmpLocalTensor.SetValue(CV_FLAG_INDEX, vToCFlag);
         AscendC::SetFlag<AscendC::HardEvent::S_MTE3>(0);
@@ -3872,10 +3132,10 @@ public:
     }
 
     // EP16 owns 24 experts per rank, above the 16-group split-prefix limit.
-    CATLASS_DEVICE
+    __aicore__ inline
     void RecvCountLegacy(int64_t ubOffset)
     {
-        auto status = resource.ubBuf.template GetBufferByByte<int32_t>(ubOffset);
+        auto status = scratch.ub.template AtByte<int32_t>(ubOffset);
         AscendC::GlobalTensor<int32_t> windowStatus;
         windowStatus.SetGlobalBuffer((__gm__ int32_t *)GetWindStateAddrByRankId(epRankId));
         const AscendC::DataCopyParams copyParams{static_cast<uint16_t>(expertCntUp), 1U,
@@ -3910,10 +3170,10 @@ public:
         return (index / epRankSize) * PrefixGroupStride() + index % epRankSize;
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void GetCumSumLegacy(AscendC::LocalTensor<int32_t> &tokenPrefix, int64_t ubOffset)
     {
-        auto statusTensor = resource.ubBuf.template GetBufferByByte<int32_t>(ubOffset);
+        auto statusTensor = scratch.ub.template AtByte<int32_t>(ubOffset);
         int32_t tokenCount = 0;
         for (uint32_t index = 0; index < expertCntUp; ++index) {
             tokenCount += statusTensor.GetValue(index * INT32_COUNT_PER_BLOCK + 1);
@@ -3954,7 +3214,7 @@ public:
                CEIL_UP(UB_BLOCK_SIZE);
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void InitRecvRankCursor(AscendC::LocalTensor<int32_t> &rankCursor,
                             AscendC::LocalTensor<int32_t> &tokenPrefix, uint32_t startRankId,
                             uint32_t startTokenIdx, uint32_t endTokenIdx)
@@ -3969,7 +3229,7 @@ public:
         }
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     bool TokenBlocksReady(GM_ADDR tokAddr, AscendC::LocalTensor<float> &flagBuf,
                           AscendC::LocalTensor<float> &gatherBuf,
                           AscendC::LocalTensor<uint32_t> &flagPattern,
@@ -3997,7 +3257,7 @@ public:
         return arrived == blockFlagSum;
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void LayoutRecvTokenScratch(int64_t ubOffset, AscendC::LocalTensor<int32_t> &rankCursor,
                                 AscendC::LocalTensor<int8_t> (&dataBuf)[BUFFER_NUM],
                                 AscendC::LocalTensor<float> &flagBuf, AscendC::LocalTensor<float> &gatherBuf,
@@ -4005,25 +3265,25 @@ public:
                                 AscendC::LocalTensor<float> &sumOut)
     {
         int64_t subUbOffset = ubOffset;
-        rankCursor = resource.ubBuf.template GetBufferByByte<int32_t>(subUbOffset);
+        rankCursor = scratch.ub.template AtByte<int32_t>(subUbOffset);
         subUbOffset += CEIL_UP(epRankSize * sizeof(int32_t));
         for (int32_t bufIdx = 0; bufIdx < BUFFER_NUM; ++bufIdx) {
-            dataBuf[bufIdx] = resource.ubBuf.template GetBufferByByte<int8_t>(subUbOffset);
+            dataBuf[bufIdx] = scratch.ub.template AtByte<int8_t>(subUbOffset);
             subUbOffset += CEIL_UP(blockCntPerToken * SPLIT_BLOCK_DATA_SIZE);
         }
 
-        flagBuf = resource.ubBuf.template GetBufferByByte<float>(subUbOffset);
+        flagBuf = scratch.ub.template AtByte<float>(subUbOffset);
         subUbOffset += CEIL_UP(blockCntPerToken * UB_BLOCK_SIZE);
-        gatherBuf = resource.ubBuf.template GetBufferByByte<float>(subUbOffset);
+        gatherBuf = scratch.ub.template AtByte<float>(subUbOffset);
         subUbOffset += CEIL_UP(blockCntPerToken * sizeof(float));
-        flagPattern = resource.ubBuf.template GetBufferByByte<uint32_t>(subUbOffset);
+        flagPattern = scratch.ub.template AtByte<uint32_t>(subUbOffset);
         subUbOffset += CEIL_UP(UB_BLOCK_SIZE);
-        reduceWork = resource.ubBuf.template GetBufferByByte<float>(subUbOffset);
+        reduceWork = scratch.ub.template AtByte<float>(subUbOffset);
         subUbOffset += CEIL_UP(UB_BLOCK_SIZE * 8);
-        sumOut = resource.ubBuf.template GetBufferByByte<float>(subUbOffset);
+        sumOut = scratch.ub.template AtByte<float>(subUbOffset);
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     bool RecvReadyRanks(GM_ADDR gmX1, uint32_t groupId, uint32_t startRankId, uint32_t endTokenIdx,
                         uint32_t &curRecvTokenCount, AscendC::LocalTensor<int32_t> &rankCursor,
                         AscendC::LocalTensor<int32_t> &tokenPrefix,
@@ -4074,7 +3334,7 @@ public:
         return progressed;
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void GetRecvAssignment(uint32_t expertStart, uint32_t expertEnd, uint32_t startCoreIdx,
                            uint32_t &startTokenIdx, uint32_t &coreTokenCount)
     {
@@ -4087,12 +3347,12 @@ public:
         coreTokenCount = tokensPerCore + (logicalCoreIdx < remainder ? 1 : 0);
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void ClearRecvTokenFlags(AscendC::LocalTensor<int32_t> &tokenPrefix, int64_t ubOffset)
     {
         int64_t flagOffset = ubOffset + CEIL_UP(epRankSize * sizeof(int32_t)) +
                              BUFFER_NUM * CEIL_UP(blockCntPerToken * SPLIT_BLOCK_DATA_SIZE);
-        auto zeros = resource.ubBuf.template GetBufferByByte<float>(flagOffset);
+        auto zeros = scratch.ub.template AtByte<float>(flagOffset);
         AscendC::Duplicate<float>(zeros, 0.0f, blockCntPerToken * UB_BLOCK_SIZE / sizeof(float));
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(0);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(0);
@@ -4131,7 +3391,7 @@ public:
         AscendC::PipeBarrier<PIPE_MTE3>();
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void RecvToken(GM_ADDR gmX1, GM_ADDR gmX1Scale, uint32_t groupId, uint32_t startTokenIdx,
                    uint32_t coreTokenCount, AscendC::LocalTensor<int32_t> &tokenPrefix, int64_t ubOffset)
     {
@@ -4173,7 +3433,7 @@ public:
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void NotifyExpertTokens(AscendC::LocalTensor<int32_t> &notifyTensor, uint32_t groupId,
                             uint32_t coreTokenCount)
     {
@@ -4194,7 +3454,7 @@ public:
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void NotifyExpertArrival(AscendC::LocalTensor<int32_t> &notifyTensor, uint32_t groupId,
                              uint32_t coreTokenCount)
     {
@@ -4202,7 +3462,7 @@ public:
         NotifyExpertTokens(notifyTensor, groupId, coreTokenCount);
     }
 
-    CATLASS_DEVICE
+    __aicore__ inline
     void PublishEpSendCount(GM_ADDR gmEpSendCount, AscendC::LocalTensor<int32_t> &tokenPrefix)
     {
         AscendC::GlobalTensor<int32_t> sendCountsGlobal;
@@ -4219,7 +3479,7 @@ public:
     }
 
     // Receive rows in expert order. Publish each group only after the payload and its scale have landed.
-    CATLASS_DEVICE
+    __aicore__ inline
     void RecvCoreFunc(GM_ADDR gmX1, GM_ADDR gmX1Scale, GM_ADDR gmEpSendCount)
     {
         ubOffset = 0;
@@ -4227,7 +3487,7 @@ public:
         int64_t subUbOffset = CEIL_UP(static_cast<int64_t>(expertCntUp) * UB_BLOCK_SIZE) +
                               CEIL_UP(static_cast<int64_t>(PrefixReplicateBytes())) +
                               PrefixExtraRecordBytes() + CEIL_UP(RECV_FLAG_STAGE_BYTES);
-        auto tokenPrefix = resource.ubBuf.template GetBufferByByte<int32_t>(subUbOffset);
+        auto tokenPrefix = scratch.ub.template AtByte<int32_t>(subUbOffset);
         subUbOffset += static_cast<int64_t>(localExpertNum) * PrefixGroupStride() * sizeof(int32_t);
         subUbOffset += CEIL_UP(RECV_PREFIX_GROUP_STRIDE);
         RecvCountLegacy(ubOffset);
@@ -4235,7 +3495,7 @@ public:
         GetCumSumLegacy(tokenPrefix, ubOffset);
         AscendC::PipeBarrier<PIPE_ALL>();
         int64_t notifyUbOffset = subUbOffset + RecvTokenUbBytes();
-        auto notifyTensor = resource.ubBuf.template GetBufferByByte<int32_t>(notifyUbOffset);
+        auto notifyTensor = scratch.ub.template AtByte<int32_t>(notifyUbOffset);
         uint32_t startCoreIdx = 0;
         uint32_t expertStart = 0;
         for (uint32_t groupId = 0; groupId < localExpertNum; ++groupId) {
@@ -4259,262 +3519,177 @@ public:
         }
     }
 
-    CATLASS_DEVICE
-    void CompCoreFunc(GM_ADDR gmCVSwapBuff, __gm__ ElementScale *gmShareMm1Scale, __gm__ ElementScale *gmScale,
-                __gm__ ElementPerTokenScale *gmShareTokenScale, __gm__ ElementPerTokenScale *gmTokenScale,
-                __gm__ float *gmShareSwigluOutput, __gm__ float *gmSwigluOutput, __gm__ ElementGroupList *gmGroupList,
-                uint32_t shareN, uint32_t n, uint32_t k, LayoutScale layoutShareScale, LayoutScale layoutScale,
-                LayoutPerTokenScale wholeLayoutPerTokenScale,
-                __gm__ ElementDequantScale *gmDequantScale, LayoutDequantScale layoutDequantScale,
-                __gm__ ElementOutput *gmOutput, LayoutOutput layoutOutput,
-                __gm__ ElementDequantScale *gmShareX2Scale, __gm__ ElementOutput *gmShareX2,
-                LayoutOutput layoutShareOutput)
-    {
-        uint32_t coreNumPerGroup = recvCoreNum;
+    __aicore__ inline void CompCoreFunc(const Params &params) {
+        const uint32_t coreNumPerGroup = recvCoreNum;
         int64_t gmGroupOffsetC = 0;
         int64_t gmGroupOffsetScale = 0;
         int64_t gmGroupOffsetPerTokenScale = 0;
         int64_t gmGroupOffsetD = 0;
-        int64_t gmPtrOutputOffset = 0;
-        int64_t gmDequantScaleOffset = 0;
-        int64_t gmSwigluOutputOffset = 0;
+        auto *gmCBase = reinterpret_cast<__gm__ int32_t *>(params.ptrWorkspace);
+        auto *gmShareSwigluOutput = reinterpret_cast<__gm__ float *>(params.gmShareSwigluOut);
+        auto *gmSwigluOutput = reinterpret_cast<__gm__ float *>(params.gmSwigluOut);
+
+        TileGrid grid;
+        size_t epUbOff = 0U;
+        Epilogue epilogue(scratch, &epUbOff);
+        const int64_t notifyUbOffset = static_cast<int64_t>(RoundUp(static_cast<uint32_t>(epUbOff), UB_ALIGN));
+        const int64_t quantWaitUbOffset = 140 * 1024;
+        const int64_t rowStagingUbOffset =
+            notifyUbOffset + 2 * NOTIFY_TABLE_CELLS * INT32_COUNT_PER_BLOCK * static_cast<int64_t>(sizeof(int32_t));
+        uint32_t target = 1U;
+        uint32_t startCoreIdx = 0U;
+        AscendC::GlobalTensor<int32_t> groupTokenNumStateTensor;
 
         {
-            BlockScheduler blockScheduler;
-            size_t ubOffset = 0;
-            BlockEpilogue blockEpilogue(resource, EpilogueParams{}, &ubOffset);
-            int64_t notifyUbOffset = static_cast<int64_t>((ubOffset + UB_ALIGN - 1) / UB_ALIGN * UB_ALIGN);
-            int64_t quantWaitUbOffset = 140 * 1024;
-
-            int64_t rowStagingUbOffset =
-                notifyUbOffset + 2 * NOTIFY_TABLE_CELLS * INT32_COUNT_PER_BLOCK *
-                                    static_cast<int64_t>(sizeof(int32_t));
-            uint32_t target = 1;
-            uint32_t currentM = 0;
-            uint32_t startCoreIdx = 0;
-            uint32_t quantStartCoreIdx = 0;
-            AscendC::GlobalTensor<ElementGroupList> groupList;
-            groupList.SetGlobalBuffer(gmGroupList);
-            AscendC::GlobalTensor<int32_t> groupTokenNumStateTensor;
-            {
-                currentM = axisBS;
-                GemmCoord inGroupProblemShape{currentM, shareN, k};
-                layout::RowMajor layoutC = {currentM, shareN};
-                LayoutPerTokenScale layoutPerTokenScale =
-                    wholeLayoutPerTokenScale.GetTileLayout(inGroupProblemShape.template GetCoordByAxis<0>());
-                LayoutD layoutD = layout::RowMajor{currentM, shareN};
-
-                EpilogueParams epilogueParams{
-                    reinterpret_cast<__gm__ ElementC *>(gmCVSwapBuff) + gmGroupOffsetC,
-                    gmShareMm1Scale, layoutShareScale,
-                    gmShareTokenScale, layoutPerTokenScale,
-                    gmShareSwigluOutput, layoutD
-                };
-
-                blockScheduler.Update(inGroupProblemShape, L1TileShape::ToCoordMN());
-                blockEpilogue.UpdateParams(epilogueParams);
-                uint32_t coreLoops = blockScheduler.GetCoreLoops();
-                GemmCoord blockShapeMNK = L1TileShape::ToCoord();
-                uint32_t startLoopIdx = ((compCoreIdx < startCoreIdx) ? (compCoreIdx + aiCoreGroupNum) : compCoreIdx)
-                                            - startCoreIdx;
-                for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aiCoreGroupNum) {
-                    GemmCoord blockCoordMNK = blockScheduler.GetBlockCoord(loopIdx);
-                    GemmCoord actualBlockShapeMNK = blockScheduler.GetActualBlockShape(blockCoordMNK);
-                    CheckSyncFlag(statusDataSpaceGm + SOFT_SYNC_OFFSET, static_cast<uint8_t>(compCoreIdx), target,
-                             resource.ubBuf.template GetBufferByByte<int32_t>(quantWaitUbOffset));
-                    target += 1;
-                    blockEpilogue(blockShapeMNK, blockCoordMNK, actualBlockShapeMNK, true, Callback{}, true);
-                }
-                startCoreIdx = (startCoreIdx + coreLoops) % aiCoreGroupNum;
-                gmGroupOffsetC += currentM * shareN;
-
-                {
-                    SyncEpilogueQuantHandoff();
-                    NotifySendCoreDone(NOTIFY_EVENT_SEQ_SHARED_EXPERT, notifyUbOffset);
-                }
+            const uint32_t currentM = axisBS;
+            typename Epilogue::Params epParams{
+                gmCBase + gmGroupOffsetC, params.ptrShareScale,
+                reinterpret_cast<__gm__ float *>(params.gmShareX1Scale),
+                gmShareSwigluOutput, params.shareN,
+            };
+            grid.Reset(currentM, params.shareN, params.problemK, GMM1_L1M, GMM1_L1N);
+            epilogue.UpdateParams(epParams);
+            const uint32_t coreLoops = grid.Count();
+            const uint32_t startLoopIdx =
+                ((compCoreIdx < startCoreIdx) ? (compCoreIdx + aiCoreGroupNum) : compCoreIdx) - startCoreIdx;
+            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aiCoreGroupNum) {
+                uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                CheckSyncFlag(statusDataSpaceGm + SOFT_SYNC_OFFSET, static_cast<uint8_t>(compCoreIdx), target,
+                              scratch.ub.template AtByte<int32_t>(quantWaitUbOffset));
+                ++target;
+                epilogue.Run(mIdx * GMM1_L1M, nIdx * GMM1_L1N, aM, aN, true);
             }
-            __gm__ ElementScale *gmScalePtr;
-            {
-                gmScalePtr = reinterpret_cast<__gm__ ElementScale *>(gmScale);
+            startCoreIdx = (startCoreIdx + coreLoops) % aiCoreGroupNum;
+            gmGroupOffsetC += static_cast<int64_t>(currentM) * params.shareN;
+            SyncEpilogueQuantHandoff();
+            NotifySendCoreDone(NOTIFY_EVENT_SEQ_SHARED_EXPERT, notifyUbOffset);
+        }
+
+        const uint32_t n = params.problemN;
+        for (uint32_t groupIdx = 0; groupIdx < localExpertNum; ++groupIdx) {
+            groupTokenNumStateTensor.SetGlobalBuffer(
+                (__gm__ int32_t *)(statusDataSpaceGm + GROUP_TOKEN_NUM_OFFSET) + groupIdx * GROUP_INFO_SIZE);
+            WaitGroupTokenNumReady(groupTokenNumStateTensor, coreNumPerGroup * vToCFlag);
+            const uint32_t currentM = static_cast<uint32_t>(groupTokenNumStateTensor.GetValue(GROUP_TOKEN_COUNT));
+            typename Epilogue::Params epParams{
+                gmCBase + gmGroupOffsetC,
+                params.ptrScale + gmGroupOffsetScale,
+                params.ptrPerTokenScale + gmGroupOffsetPerTokenScale,
+                gmSwigluOutput + gmGroupOffsetD,
+                n,
+            };
+            grid.Reset(currentM, n, params.problemK, GMM1_L1M, GMM1_L1N);
+            epilogue.UpdateParams(epParams);
+            const uint32_t coreLoops = grid.Count();
+            const uint32_t startLoopIdx =
+                ((compCoreIdx < startCoreIdx) ? (compCoreIdx + aiCoreGroupNum) : compCoreIdx) - startCoreIdx;
+            for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aiCoreGroupNum) {
+                uint32_t mIdx = 0, nIdx = 0, aM = 0, aN = 0;
+                grid.TileAt(loopIdx, mIdx, nIdx, aM, aN);
+                CheckSyncFlag(statusDataSpaceGm + SOFT_SYNC_OFFSET, static_cast<uint8_t>(compCoreIdx), target,
+                              scratch.ub.template AtByte<int32_t>(quantWaitUbOffset));
+                ++target;
+                epilogue.Run(mIdx * GMM1_L1M, nIdx * GMM1_L1N, aM, aN, true);
             }
+            gmGroupOffsetC += static_cast<int64_t>(currentM) * n;
+            gmGroupOffsetScale += n;
+            gmGroupOffsetPerTokenScale += currentM;
+            gmGroupOffsetD += static_cast<int64_t>(currentM) * n;
+            startCoreIdx = (startCoreIdx + coreLoops) % aiCoreGroupNum;
 
-            uint32_t nOut = n / 2;
-            uint32_t quantRowOnce = 0;
-            CalQuantRow(nOut, quantRowOnce);
-            typename BlockQuant<ArchTag>::Params quantParams;
-            auto swigluLayout = layout::RowMajor{quantRowOnce, n};
-            quantParams = typename BlockQuant<ArchTag>::Params {
-                gmSwigluOutput, swigluLayout,
-                gmDequantScale, layoutDequantScale,
-                gmOutput, layoutOutput,
-                quantRowOnce,           nOut};
-            BlockQuant<ArchTag> blockQuant(resource, quantParams);
-            for (uint32_t groupIdx = 0; groupIdx < localExpertNum; ++groupIdx) {
-                {
-                    {
-                        groupTokenNumStateTensor.SetGlobalBuffer((__gm__ int32_t *)
-                                                                (statusDataSpaceGm + GROUP_TOKEN_NUM_OFFSET) +
-                                                                groupIdx * GROUP_INFO_SIZE);
-                        uint32_t expected = coreNumPerGroup * vToCFlag;
-                        WaitGroupTokenNumReady(groupTokenNumStateTensor, expected);
-                        currentM = groupTokenNumStateTensor.GetValue(GROUP_TOKEN_COUNT);
-                    }
-                }
-                GemmCoord inGroupProblemShape{currentM, n, k};
-                LayoutPerTokenScale layoutPerTokenScale =
-                    wholeLayoutPerTokenScale.GetTileLayout(inGroupProblemShape.template GetCoordByAxis<0>());
-                LayoutD layoutD = layout::RowMajor{currentM, n};
-                EpilogueParams epilogueParams;
-                {
-                    epilogueParams = EpilogueParams {
-                                                reinterpret_cast<__gm__ ElementC *>(gmCVSwapBuff) + gmGroupOffsetC,
-                                                    gmScalePtr + gmGroupOffsetScale,
-                                                    layoutScale,
-                                                    gmTokenScale + gmGroupOffsetPerTokenScale,
-                                                    layoutPerTokenScale,
-                                                    gmSwigluOutput + gmGroupOffsetD,
-                                                    layoutD};
-                    }
-                    blockScheduler.Update(inGroupProblemShape, L1TileShape::ToCoordMN());
-                    blockEpilogue.UpdateParams(epilogueParams);
-                    uint32_t coreLoops = blockScheduler.GetCoreLoops();
-                    GemmCoord blockShapeMNK = L1TileShape::ToCoord();
-                    uint32_t startLoopIdx =
-                        ((compCoreIdx < startCoreIdx) ? (compCoreIdx + aiCoreGroupNum) : compCoreIdx) - startCoreIdx;
-                    for (uint32_t loopIdx = startLoopIdx; loopIdx < coreLoops; loopIdx += aiCoreGroupNum) {
-                        GemmCoord blockCoordMNK = blockScheduler.GetBlockCoord(loopIdx);
-                        GemmCoord actualBlockShapeMNK = blockScheduler.GetActualBlockShape(blockCoordMNK);
-                        CheckSyncFlag(statusDataSpaceGm + SOFT_SYNC_OFFSET, static_cast<uint8_t>(compCoreIdx), target,
-                                 resource.ubBuf.template GetBufferByByte<int32_t>(quantWaitUbOffset));
-                        target += 1;
-                    blockEpilogue(blockShapeMNK, blockCoordMNK, actualBlockShapeMNK, true, Callback{}, true);
-                }
-
-                gmGroupOffsetC += currentM * n;
-                gmGroupOffsetScale += inGroupProblemShape.n();
-                gmGroupOffsetPerTokenScale += inGroupProblemShape.m();
-                gmGroupOffsetD += currentM * n;
-                startCoreIdx = (startCoreIdx + coreLoops) % aiCoreGroupNum;
-
-                {
-                    SyncEpilogueQuantHandoff();
-
-                    {
-                        if (compCoreIdx == aiCoreGroupNum - 1) {
-                            AscendC::LocalTensor<int32_t> mRowTensor =
-                                resource.ubBuf.template GetBufferByByte<int32_t>(rowStagingUbOffset);
-                            AscendC::PipeBarrier<PIPE_ALL>();
-                            AscendC::Duplicate<int32_t>(mRowTensor, static_cast<int32_t>(currentM),
-                                                        GMM2_GROUP_M_ROW_STRIDE);
-                            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_STAGING_DRAIN_EVENT_ID);
-                            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_STAGING_DRAIN_EVENT_ID);
-                            AscendC::GlobalTensor<int32_t> mGm;
-                            mGm.SetGlobalBuffer(Gmm2GroupMTable(gmGroupList) +
-                                                static_cast<uint64_t>(groupIdx) * GMM2_GROUP_M_ROW_STRIDE);
-                            AscendC::DataCopy(mGm, mRowTensor, GMM2_GROUP_M_ROW_STRIDE);
-                            AscendC::PipeBarrier<PIPE_MTE3>();
-                        }
-                    }
-                    NotifySendCoreDone(groupIdx + NOTIFY_EVENT_SEQ_ROUTED_GROUP_BASE, notifyUbOffset);
-                }
+            SyncEpilogueQuantHandoff();
+            if (compCoreIdx == aiCoreGroupNum - 1U) {
+                auto mRowTensor = scratch.ub.template AtByte<int32_t>(rowStagingUbOffset);
+                AscendC::PipeBarrier<PIPE_ALL>();
+                AscendC::Duplicate<int32_t>(mRowTensor, static_cast<int32_t>(currentM), GMM2_GROUP_M_ROW_STRIDE);
+                AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_STAGING_DRAIN_EVENT_ID);
+                AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(V_MTE3_STAGING_DRAIN_EVENT_ID);
+                AscendC::GlobalTensor<int32_t> mGm;
+                mGm.SetGlobalBuffer(Gmm2GroupMTable(params.ptrGroupList) +
+                                    static_cast<uint64_t>(groupIdx) * GMM2_GROUP_M_ROW_STRIDE);
+                AscendC::DataCopy(mGm, mRowTensor, GMM2_GROUP_M_ROW_STRIDE);
+                AscendC::PipeBarrier<PIPE_MTE3>();
             }
+            NotifySendCoreDone(groupIdx + NOTIFY_EVENT_SEQ_ROUTED_GROUP_BASE, notifyUbOffset);
         }
         AscendC::PipeBarrier<PIPE_ALL>();
     }
 
-    CATLASS_DEVICE
-    void RecvQuantSharedExpert(Params const &params, uint32_t &quantStartCoreIdx,
-                               int64_t quantWaitUbOffset, int64_t gmm2NotifyUbOffset)
-    {
-        {
-            WaitSendCoresDone(NOTIFY_EVENT_SEQ_SHARED_EXPERT, quantWaitUbOffset);
-            uint32_t currentM = params.bs;
-            uint32_t nOut = params.shareN / 2;
-            uint32_t quantRowOnce = 0;
-            CalQuantRow(nOut, quantRowOnce);
-            typename BlockQuant<ArchTag>::Params quantParams;
-            auto swigluLayout = layout::RowMajor{currentM, params.shareN};
-            quantParams = typename BlockQuant<ArchTag>::Params {
-                reinterpret_cast<__gm__ float *>(params.gmShareSwigluOut), swigluLayout,
-                (__gm__ ElementDequantScale *)params.gmShareX2Scale, params.layoutDequantScale,
-                (__gm__ ElementOutput *)params.gmShareX2, params.layoutShareOutput,
-                quantRowOnce,           nOut};
-            BlockQuant<ArchTag> blockQuant(resource, quantParams);
-            RunSwigluQuantBlocks(blockQuant, currentM, nOut, quantRowOnce, true, recvCoreIdx,
-                                 quantStartCoreIdx);
-            SyncEpilogueQuantHandoff();
-            NotifyGmm2QuantDone(localExpertNum, gmm2NotifyUbOffset);
-        }
+    __aicore__ inline void RecvQuantSharedExpert(const Params &params, uint32_t &quantStartCoreIdx,
+                                                 int64_t quantWaitUbOffset, int64_t gmm2NotifyUbOffset) {
+        WaitSendCoresDone(NOTIFY_EVENT_SEQ_SHARED_EXPERT, quantWaitUbOffset);
+        const uint32_t currentM = params.bs;
+        const uint32_t nOut = params.shareN / 2U;
+        uint32_t quantRowOnce = 0U;
+        CalQuantRow(nOut, quantRowOnce);
+        SwigluDynamicQuant::Params qp{
+            reinterpret_cast<__gm__ float *>(params.gmShareSwigluOut), params.shareN,
+            reinterpret_cast<__gm__ float *>(params.gmShareX2Scale),
+            reinterpret_cast<__gm__ int8_t *>(params.gmShareX2), nOut,
+            quantRowOnce, nOut, nullptr,
+        };
+        SwigluDynamicQuant blockQuant(scratch, qp);
+        RunSwigluQuantBlocks(blockQuant, currentM, nOut, quantRowOnce, true, recvCoreIdx, quantStartCoreIdx);
+        SyncEpilogueQuantHandoff();
+        NotifyGmm2QuantDone(localExpertNum, gmm2NotifyUbOffset);
     }
 
-    CATLASS_DEVICE
-    uint32_t ReadGroupMCell(Params const &params, uint32_t groupIdx, int64_t scratchUbOffset)
-    {
-        AscendC::LocalTensor<int32_t> mCellTensor =
-            resource.ubBuf.template GetBufferByByte<int32_t>(scratchUbOffset);
+    __aicore__ inline uint32_t ReadGroupMCell(const Params &params, uint32_t groupIdx, int64_t scratchUbOffset) {
+        auto mCell = scratch.ub.template AtByte<int32_t>(scratchUbOffset);
         AscendC::GlobalTensor<int32_t> groupMTensor;
         groupMTensor.SetGlobalBuffer(
-            Gmm2GroupMTable(reinterpret_cast<__gm__ ElementGroupList *>(params.ptrGroupList)) +
+            Gmm2GroupMTable(params.ptrGroupList) +
             static_cast<int64_t>(groupIdx) * GMM2_GROUP_M_ROW_STRIDE +
             static_cast<int64_t>(GMM2_GROUP_M_AIV_COL_BASE + aivIdx) * INT32_COUNT_PER_BLOCK);
-        AscendC::DataCopy(mCellTensor, groupMTensor, INT32_COUNT_PER_BLOCK);
+        AscendC::DataCopy(mCell, groupMTensor, INT32_COUNT_PER_BLOCK);
         AscendC::SetFlag<AscendC::HardEvent::MTE2_S>(0);
         AscendC::WaitFlag<AscendC::HardEvent::MTE2_S>(0);
-        return static_cast<uint32_t>(mCellTensor.GetValue(0));
+        return static_cast<uint32_t>(mCell.GetValue(0));
     }
 
     // Receive lanes reuse scratch only after the matching SwiGLU completion signal.
-    CATLASS_DEVICE
-    void RecvQuantCoreFunc(Params const &params)
-    {
+    __aicore__ inline void RecvQuantCoreFunc(const Params &params) {
         AscendC::PipeBarrier<PIPE_ALL>();
-        auto gmSwigluOutput = reinterpret_cast<__gm__ float *>(params.gmSwigluOut);
-        uint32_t quantStartCoreIdx = 0;
-        int64_t quantWaitUbOffset = 177 * 1024;
-        int64_t gmm2NotifyUbOffset = 183 * 1024;
+        auto *gmSwigluOutput = reinterpret_cast<__gm__ float *>(params.gmSwigluOut);
+        uint32_t quantStartCoreIdx = 0U;
+        const int64_t quantWaitUbOffset = 177 * 1024;
+        const int64_t gmm2NotifyUbOffset = 183 * 1024;
         RecvQuantSharedExpert(params, quantStartCoreIdx, quantWaitUbOffset, gmm2NotifyUbOffset);
-        uint32_t n = params.problemShape.n();
-        uint32_t nOut = n / 2;
-        uint32_t quantRowOnce = 0;
+
+        const uint32_t n = params.problemN;
+        const uint32_t nOut = n / 2U;
+        uint32_t quantRowOnce = 0U;
         CalQuantRow(nOut, quantRowOnce);
-        typename BlockQuant<ArchTag>::Params quantParams;
-        auto swigluLayout = layout::RowMajor{quantRowOnce, n};
-        quantParams = typename BlockQuant<ArchTag>::Params {
-            gmSwigluOutput, swigluLayout,
-            params.ptrDequantScale, params.layoutDequantScale,
-            params.ptrOutput, params.layoutOutput,
-            quantRowOnce,           nOut};
-        BlockQuant<ArchTag> blockQuant(resource, quantParams);
+        SwigluDynamicQuant::Params qp{
+            gmSwigluOutput, n, params.ptrDequantScale, params.ptrOutput, nOut, quantRowOnce, nOut, nullptr,
+        };
+        SwigluDynamicQuant blockQuant(scratch, qp);
         int64_t gmSwigluOutputOffset = 0;
         int64_t gmPtrOutputOffset = 0;
         int64_t gmDequantScaleOffset = 0;
         for (uint32_t groupIdx = 0; groupIdx < localExpertNum; ++groupIdx) {
             WaitSendCoresDone(groupIdx + NOTIFY_EVENT_SEQ_ROUTED_GROUP_BASE, quantWaitUbOffset);
-            uint32_t currentM = ReadGroupMCell(params, groupIdx, quantWaitUbOffset);
-            if (currentM > 0) {
-                auto groupSwigluLayout = layout::RowMajor{currentM, n};
-                quantParams = typename BlockQuant<ArchTag>::Params {
-                    gmSwigluOutput + gmSwigluOutputOffset, groupSwigluLayout,
-                    params.ptrDequantScale + gmDequantScaleOffset, params.layoutDequantScale,
-                    params.ptrOutput + gmPtrOutputOffset, params.layoutOutput,
-                    quantRowOnce,           nOut};
-                quantParams.routeWeights = window_.receivedWeights() + gmDequantScaleOffset;
-                blockQuant.UpdateParams(quantParams);
-                RunSwigluQuantBlocks(blockQuant, currentM, nOut, quantRowOnce, true, recvCoreIdx,
-                                     quantStartCoreIdx);
+            const uint32_t currentM = ReadGroupMCell(params, groupIdx, quantWaitUbOffset);
+            if (currentM > 0U) {
+                qp = SwigluDynamicQuant::Params{
+                    gmSwigluOutput + gmSwigluOutputOffset, n,
+                    params.ptrDequantScale + gmDequantScaleOffset,
+                    params.ptrOutput + gmPtrOutputOffset, nOut,
+                    quantRowOnce, nOut, window_.receivedWeights() + gmDequantScaleOffset,
+                };
+                blockQuant.UpdateParams(qp);
+                RunSwigluQuantBlocks(blockQuant, currentM, nOut, quantRowOnce, true, recvCoreIdx, quantStartCoreIdx);
                 gmDequantScaleOffset += currentM;
-                gmPtrOutputOffset += currentM * nOut;
-                gmSwigluOutputOffset += currentM * n;
+                gmPtrOutputOffset += static_cast<int64_t>(currentM) * nOut;
+                gmSwigluOutputOffset += static_cast<int64_t>(currentM) * n;
                 SyncEpilogueQuantHandoff();
             }
-
             NotifyGmm2QuantDone(groupIdx, gmm2NotifyUbOffset);
         }
     }
 
-    CATLASS_DEVICE
-    void AivInitParams(Params const &params)
-    {
+    __aicore__ inline void AivInitParams(const Params &params) {
         moeExpertNumPerRank = params.moeExpertNumPerRank;
         epRankSize = params.epRankSize;
         epRankId = params.epRankId;
@@ -4523,7 +3698,7 @@ public:
         moeExpertNum = params.moeExpertNum;
         tokenLength = params.tokenLen;
         hOutSize = tokenLength * sizeof(int8_t);
-        uint32_t payloadBytes = hOutSize + static_cast<uint32_t>(sizeof(float));
+        const uint32_t payloadBytes = hOutSize + static_cast<uint32_t>(sizeof(float));
         blockCntPerToken = (payloadBytes + SPLIT_BLOCK_DATA_SIZE - 1) / SPLIT_BLOCK_DATA_SIZE;
         denseTokenBytes = CEIL_UP(blockCntPerToken * SPLIT_BLOCK_DATA_SIZE);
         scaleParamPad = 0;
@@ -4532,15 +3707,13 @@ public:
         axisBS = params.bs;
         activeMaskBsCnt = axisBS;
         axisK = params.topK;
-        uint32_t maxAxisBs = params.globalBs / epRankSize;
-        stateOffset = expertCntUp > MAX_EXPERTS_FULL_STATE_SLOT ? STATE_OFFSET >> 1 : STATE_OFFSET;
+        const uint32_t maxAxisBs = params.globalBs / epRankSize;
+        stateOffset = expertCntUp > MAX_EXPERTS_FULL_STATE_SLOT ? (STATE_OFFSET >> 1) : STATE_OFFSET;
         expertPerSizeOnWin = maxAxisBs * tokenLength * sizeof(XType);
         gmReserved_ = params.gmReserved;
     }
 
-    CATLASS_DEVICE
-    void AivInitState()
-    {
+    __aicore__ inline void AivInitState() {
         winDataSizeOffset = dataState * epRankSize * expertPerSizeOnWin * moeExpertNumPerRank;
         GM_ADDR statusSpaceGm_ = GetWindStateAddrByRankId(epRankId);
         AscendC::GlobalTensor<int32_t> selfStatusTensor;
@@ -4553,64 +3726,30 @@ public:
     }
 
     template <>
-    CATLASS_DEVICE void operator()<AscendC::AIV>(Params const &params)
-    {
+    __aicore__ inline void operator()<AscendC::AIV>(const Params &params) {
         AivInitParams(params);
-        {
-            AivInitState();
-            {
-                if (isShareQuantCore) {
-                    shareQuantCoreFunc((GM_ADDR)params.gmX, (GM_ADDR)params.gmShareX1, (GM_ADDR)params.gmShareX1Scale);
-                }
-            }
-            PrepareAndSendTokenCount((GM_ADDR)params.gmexpertIds);
-            if (isSendCore) {
-                SendCoreFunc((GM_ADDR)params.gmX, (GM_ADDR)params.gmexpertIds, (GM_ADDR)params.ptrA,
-                             (GM_ADDR)params.ptrPerTokenScale, (GM_ADDR)params.gmExpandIdx);
-            }
-            if (isRecvCore) {
-                RecvCoreFunc((GM_ADDR)params.ptrA, (GM_ADDR)params.ptrPerTokenScale, (GM_ADDR)params.gmEpSendCount);
-                RecvQuantCoreFunc(params);
-            }
+        AivInitState();
+        if (isShareQuantCore) {
+            shareQuantCoreFunc(params.gmX, params.gmShareX1, params.gmShareX1Scale);
         }
-
-        auto gmSwigluOutput = reinterpret_cast<__gm__ float *>(params.gmSwigluOut);
-        auto gmShareSwigluOutput = reinterpret_cast<__gm__ float *>(params.gmShareSwigluOut);
-
+        PrepareAndSendTokenCount(params.gmexpertIds);
+        if (isSendCore) {
+            SendCoreFunc(params.gmX, params.gmexpertIds, reinterpret_cast<GM_ADDR>(params.ptrA),
+                         reinterpret_cast<GM_ADDR>(params.ptrPerTokenScale), params.gmExpandIdx);
+        }
+        if (isRecvCore) {
+            RecvCoreFunc(reinterpret_cast<GM_ADDR>(params.ptrA),
+                         reinterpret_cast<GM_ADDR>(params.ptrPerTokenScale), params.gmEpSendCount);
+            RecvQuantCoreFunc(params);
+        }
         if (isCompCore && isSendCore) {
-            CompCoreFunc(params.ptrWorkspace, params.ptrShareScale,  params.ptrScale,
-                (__gm__ float*)params.gmShareX1Scale, (__gm__ float*)params.ptrPerTokenScale,
-                gmShareSwigluOutput, gmSwigluOutput, params.ptrGroupList, params.shareN, params.problemShape.n(),
-                params.problemShape.k(), params.layoutShareScale, params.layoutScale, params.layoutPerTokenScale,
-                params.ptrDequantScale, params.layoutDequantScale,
-                params.ptrOutput, params.layoutOutput,
-                (__gm__ ElementDequantScale*)params.gmShareX2Scale, (__gm__ ElementOutput*)params.gmShareX2,
-                params.layoutShareOutput);
+            CompCoreFunc(params);
         }
-
         icache_preload(8);
     }
 
 private:
-    friend struct AicSetFunc;
-    struct AicSetFunc {
-        CATLASS_DEVICE
-        AicSetFunc() = default;
-
-        CATLASS_DEVICE
-        void operator()() const
-        {
-            PublishSyncFlag(flagAddr, idx, ++count, scratch);
-        }
-
-        __gm__ uint8_t *flagAddr;
-        uint8_t idx;
-        AscendC::LocalTensor<int32_t> scratch;
-        mutable int32_t count{0};
-    };
-
-    AicSetFunc aicSetFunc;
-    Arch::Resource<ArchTag> resource;
+    CoreScratch scratch;
     AscendC::LocalTensor<int32_t> expertIdsTensor_;
     AscendC::LocalTensor<int32_t> dstExpIdTensor_;
     AscendC::LocalTensor<int32_t> subExpIdTensor_;
@@ -4646,13 +3785,13 @@ private:
     float sumTarget{0.0};
 
     EpWindow window_;
-    __gm__ int8_t *routedUp_;
-    GM_ADDR statusDataSpaceGm;
+    __gm__ int8_t *routedUp_{nullptr};
+    GM_ADDR statusDataSpaceGm{nullptr};
     uint32_t stateOffset{0};
     uint64_t expertPerSizeOnWin{0};
     uint64_t winDataSizeOffset{0};
 
-    int64_t ubOffset;
+    int64_t ubOffset{0};
     bool isSendCore{false};
     bool isRecvCore{false};
     bool isCompCore{false};
@@ -4679,240 +3818,143 @@ private:
 
     int32_t ownPublishGroup{-1};
     int32_t ownPrefixTotal{0};
-
     uint32_t firstExpertTokenCount{0};
-
     GM_ADDR gmReserved_{nullptr};
 };
-} // namespace Catlass::Gemm::Kernel
-// END UMDK port
-
-// BEGIN UMDK port: fused_deep_moe.h
-// EP16 uses deep fusion with a shared expert. Keep the UMDK Init and Process entry points.
-using namespace Catlass;
-using namespace Cam;
-// Keep ENABLE_SHUFFLE_K=false: public CATLASS BlockMmad calls AscendC::GetBlockIdx() directly when enabled,
-// whereas Gmm2DispatchPolicy uses the in-file ResidentA specialization routed through ::fdm::GetBlockIdx().
-using MmadAtlasA2Custom =
-    Gemm::MmadAtlasA2PreloadAsyncWithCallback<CUSTOM_PRELOAD_STAGES, CUSTOM_L1_STAGES, CUSTOM_L0A_STAGES,
-                                              CUSTOM_L0B_STAGES, CUSTOM_L0C_STAGES, CUSTOM_ENABLE_UNIT_FLAG, false>;
-using Gmm1L1TileShape = GemmShape<GMM1_L1M, GMM1_L1N, GMM1_L1K>;
-using Gmm1L0TileShape = GemmShape<GMM1_L1M, GMM1_L1N, GMM1_L0K>;
-using Gmm1EpilogueTileShape = MatrixShape<GMM1_EPIM, Gmm1L1TileShape::N>;
-using Gmm1BlockScheduler = typename Gemm::Block::GemmIdentityBlockSwizzle<GMM1_SWIZZLE_OFFSET, GMM1_SWIZZLE_DIRECTION>;
-using Gmm2L1TileShape = GemmShape<GMM2_L1M, GMM2_L1N, GMM2_L1K>;
-using Gmm2L0TileShape = GemmShape<Gmm2L1TileShape::M, Gmm2L1TileShape::N, GMM2_L0K>;
-using Gmm2EpilogueTileShape = MatrixShape<GMM2_EPIM, Gmm2L1TileShape::N>;
-using Gmm2BlockScheduler = typename Gemm::Block::GemmIdentityBlockSwizzle<GMM2_SWIZZLE_OFFSET, GMM2_SWIZZLE_DIRECTION>;
-using Gmm2DispatchPolicy =
-    Gemm::MmadAtlasA2PreloadAsyncWithCallbackResidentA<CUSTOM_PRELOAD_STAGES, GMM2_L1A_STAGES, GMM2_L1B_STAGES,
-                                                       GMM2_L0A_STAGES, GMM2_L0B_STAGES, CUSTOM_L0C_STAGES,
-                                                       CUSTOM_ENABLE_UNIT_FLAG, CUSTOM_ENABLE_SHUFFLE_K>;
-
-template <TemplateMC2TypeClass, class L1TileShape_, class L0TileShape_, class EpilogueTileShape_,
-          class BlockScheduler_, class DispatchPolicy_ = MmadAtlasA2Custom>
-CATLASS_DEVICE void GmmDeqSwigluQuant(GemmCoord problemShape, uint32_t groupCount, GM_ADDR gmGroupList, GM_ADDR gmA,
-                                  layout::RowMajor layoutA, GM_ADDR gmShareB, layout::zN layoutShareB, GM_ADDR gmB,
-                                  layout::zN layoutB, GM_ADDR gmShareScale, layout::VectorLayout layoutShareScale,
-                                  GM_ADDR gmScale, layout::VectorLayout layoutScale, GM_ADDR gmPerTokenScale,
-                                  layout::VectorLayout layoutPerTokenScale, GM_ADDR gmD, layout::RowMajor layoutD,
-                                      GM_ADDR gmDequantScale, layout::VectorLayout layoutDequantScale,
-                                      GM_ADDR gmShareX1, GM_ADDR gmShareX1Scale, GM_ADDR gmShareSwigluOut,
-                                      GM_ADDR gmShareX2, layout::RowMajor layoutShareD, GM_ADDR gmShareX2Scale,
-                                      GM_ADDR gmSwigluOut, GM_ADDR gmWorkspace, GM_ADDR gmX, GM_ADDR gmexpertIds,
-                                      GM_ADDR gmExpandIdx, GM_ADDR gmEpSendCount, GM_ADDR gmReserved,
-                                      GM_ADDR gmExpertTokenNums, const FusedDeepMoeInfo &fusedDeepMoeInfo)
-    {
-        using ArchTag = Arch::AtlasA2;
-        using DispatchPolicy = DispatchPolicy_;
-        using L1TileShape = L1TileShape_;
-        using L0TileShape = L0TileShape_;
-        using AType = Gemm::GemmType<int8_t, layout::RowMajor>;
-        using BType = Gemm::GemmType<int8_t, layout::zN>;
-        using CType = Gemm::GemmType<int32_t, layout::RowMajor>;
-        using BlockMmad = Gemm::Block::BlockMmad<DispatchPolicy, L1TileShape, L0TileShape, AType, BType, CType>;
-        constexpr uint32_t ubStages = 1;
-        using EpilogueDispatchPolicy = Epilogue::EpilogueAtlasA2PerTokenDequantSwiglu<ubStages, 0>;
-        using ScaleType = Gemm::GemmType<W1ScaleType, layout::VectorLayout>;
-        using PerTokenScaleType = Gemm::GemmType<float, layout::VectorLayout>;
-        using DType = Gemm::GemmType<float, layout::RowMajor>;
-        using RowBroadcastMulType = Gemm::GemmType<float, layout::RowMajor>;
-        using BroadcastOneBlkType = Gemm::GemmType<float, layout::RowMajor>;
-        using OneBlkColumnBroadcastMulType = Gemm::GemmType<float, layout::RowMajor>;
-        using EpilogueTileShape = EpilogueTileShape_;
-        using TileRowBroadcastMul = Epilogue::Tile::TileRowBroadcastMul<ArchTag, RowBroadcastMulType, EpilogueTileShape>;
-        using TileBroadcastOneBlk =
-            Epilogue::Tile::TileBroadcastOneBlk<ArchTag, BroadcastOneBlkType, EpilogueTileShape::ROW>;
-        using TileOneBlkColumnBroadcastMul =
-            Epilogue::Tile::TileOneBlkColumnBroadcastMul<ArchTag, OneBlkColumnBroadcastMulType, EpilogueTileShape>;
-        using TileCopy = Epilogue::Tile::TileCopy<ArchTag, CType, ScaleType, PerTokenScaleType, DType>;
-        using TileScheduler = Epilogue::Tile::EpilogueHorizontalTileSwizzle;
-
-        using BlockEpilogue = Epilogue::Block::BlockEpilogue<EpilogueDispatchPolicy, CType, ScaleType, PerTokenScaleType,
-                                                             DType, TileRowBroadcastMul, TileBroadcastOneBlk,
-                                                             TileOneBlkColumnBroadcastMul, TileCopy, TileScheduler>;
-        using BlockScheduler = BlockScheduler_;
-        using ElementGroupList = int64_t;
-
-        using GemmKernel = typename Gemm::Kernel::GroupedMatmulSliceMPerTokenDequantSwigluQuantMultiStageWorkspace<
-                TemplateMC2TypeFunc, BlockMmad, BlockEpilogue, BlockScheduler, WORKSPACE_STAGES, ElementGroupList>;
-        typename GemmKernel::Params params{problemShape,
-                                            groupCount,
-                                            gmGroupList,
-                                            gmA,
-                                            layoutA,
-                                            gmShareB,
-                                            layoutShareB,
-                                            gmB,
-                                            layoutB,
-                                            gmShareScale,
-                                            layoutShareScale,
-                                            gmScale,
-                                            layoutScale,
-                                            gmPerTokenScale,
-                                            layoutPerTokenScale,
-                                            gmD,
-                                            layoutD,
-                                            gmDequantScale,
-                                            layoutDequantScale,
-                                            gmWorkspace,
-                                            gmX,
-                                       gmexpertIds,
-                                       gmExpandIdx,
-                                       gmEpSendCount,
-                                       gmReserved,
-                                       gmExpertTokenNums,
-                                       gmShareX1,
-                                       gmShareX1Scale,
-                                       gmShareSwigluOut,
-                                       gmShareX2,
-                                       layoutShareD,
-                                       gmShareX2Scale,
-                                       gmSwigluOut,
-                                       fusedDeepMoeInfo};
-    GemmKernel gemm{fusedDeepMoeInfo.window, fusedDeepMoeInfo.routedUp};
-    gemm(params);
-}
-
-template <TemplateMC2TypeClass, class L1TileShape_, class L0TileShape_, class EpilogueTileShape_, class BlockScheduler_,
-          class DispatchPolicy_ = MmadAtlasA2Custom>
-CATLASS_DEVICE void GmmDeq(GemmCoord problemShape, uint32_t groupCount, GM_ADDR gmGroupList, GM_ADDR gmA,
-                       layout::RowMajor layoutA, GM_ADDR gmB, layout::zN layoutB, GM_ADDR gmScale,
-                       layout::VectorLayout layoutScale, GM_ADDR gmPerTokenScale,
-                       layout::VectorLayout layoutPerTokenScale, GM_ADDR gmD, layout::RowMajor layoutD,
-                       uint32_t batchSize, GemmCoord sharedGmm2ProblemShape,
-                       GM_ADDR gmSharedA, GM_ADDR gmSharedB, GM_ADDR gmSharedD,
-                       GM_ADDR gmSharedScale, GM_ADDR gmSharedPtrPerTokenScale,
-                       layout::RowMajor sharedLayoutA, layout::zN sharedLayoutB,
-                       layout::VectorLayout sharedLayoutPerTokenScale, layout::RowMajor sharedLayoutD,
-                       uint32_t epRankId, GM_ADDR gmWorkspace, void *combiner,
-                       GM_ADDR gmGmm2C, GM_ADDR gmGroupListI32, uint32_t epRankSize,
-       GM_ADDR gmExpertTokenNums, GM_ADDR gmReserved, const EpWindow &window)
-{
-    using ArchTag = Arch::AtlasA2;
-    using DispatchPolicy = DispatchPolicy_;
-    using L1TileShape = L1TileShape_;
-    using L0TileShape = L0TileShape_;
-    using AType = Gemm::GemmType<int8_t, layout::RowMajor>;
-    using BType = Gemm::GemmType<int8_t, layout::zN>;
-    using CType = Gemm::GemmType<int32_t, layout::RowMajor>;
-    using BlockMmad = Gemm::Block::BlockMmad<DispatchPolicy, L1TileShape, L0TileShape, AType, BType, CType>;
-    constexpr uint32_t ubStages = 1;
-    using EpilogueDispatchPolicy = Epilogue::EpilogueAtlasA2PerTokenDequantCombine<ubStages, EXEC_FLAG>;
-    using ScaleType = Gemm::GemmType<W2ScaleType, layout::VectorLayout>;
-    using PerTokenScaleType = Gemm::GemmType<float, layout::VectorLayout>;
-    using DType = Gemm::GemmType<ExpandXType, layout::RowMajor>;
-    using RowBroadcastMulType = Gemm::GemmType<float, layout::RowMajor>;
-    using BroadcastOneBlkType = Gemm::GemmType<float, layout::RowMajor>;
-    using OneBlkColumnBroadcastMulType = Gemm::GemmType<float, layout::RowMajor>;
-    using EpilogueTileShape = EpilogueTileShape_;
-    using TileRowBroadcastMul = Epilogue::Tile::TileRowBroadcastMul<ArchTag, RowBroadcastMulType, EpilogueTileShape>;
-    using TileBroadcastOneBlk =
-        Epilogue::Tile::TileBroadcastOneBlk<ArchTag, BroadcastOneBlkType, EpilogueTileShape::ROW>;
-    using TileOneBlkColumnBroadcastMul =
-        Epilogue::Tile::TileOneBlkColumnBroadcastMul<ArchTag, OneBlkColumnBroadcastMulType, EpilogueTileShape>;
-    using TileCopy = Epilogue::Tile::TileCopy<ArchTag, CType, ScaleType, PerTokenScaleType, DType>;
-    using TileScheduler = Epilogue::Tile::EpilogueHorizontalTileSwizzle;
-
-    using BlockEpilogue = Epilogue::Block::BlockEpilogue<EpilogueDispatchPolicy, CType, ScaleType, PerTokenScaleType,
-                                                         DType, TileRowBroadcastMul, TileBroadcastOneBlk,
-                                                         TileOneBlkColumnBroadcastMul, TileCopy, TileScheduler>;
-    using BlockScheduler = BlockScheduler_;
-    using ElementGroupList = int64_t;
-    using GemmKernel = Gemm::Kernel::GroupedMatmulSliceMPerTokenDequantMultiStageWorkspace<
-        TemplateMC2TypeFunc, BlockMmad, BlockEpilogue, BlockScheduler, WORKSPACE_STAGES, ElementGroupList>;
-
-    typename GemmKernel::Params params{problemShape,
-                                       groupCount,
-                                       gmGroupList,
-                                       gmA,
-                                       layoutA,
-                                       gmB,
-                                       layoutB,
-                                       gmScale,
-                                       layoutScale,
-                                       gmPerTokenScale,
-                                       layoutPerTokenScale,
-                                       gmD,
-                                       layoutD,
-                                       batchSize,
-                                       sharedGmm2ProblemShape,
-                                       gmSharedA,
-                                       gmSharedB,
-                                       gmSharedD,
-                                       gmSharedScale,
-                                       gmSharedPtrPerTokenScale,
-                                       sharedLayoutA,
-                                       sharedLayoutB,
-                                       sharedLayoutPerTokenScale,
-                                       sharedLayoutD,
-                                       gmWorkspace,
-                                       combiner,
-                                       gmGmm2C,
-                                       gmGroupListI32,
-                                       epRankSize,
-                                       gmExpertTokenNums,
-                                       gmReserved};
-
-    GemmKernel gemm{window};
-    gemm(params);
-}
 
 // Bind both GEMMs to the same communication window and launch them in dependency order.
 template <TemplateMC2TypeClass>
 class FusedDeepMoe {
 public:
-    __aicore__ inline FusedDeepMoe()
-    {
-    }
+    __aicore__ inline FusedDeepMoe() = default;
 
     __aicore__ inline void Init(
         GM_ADDR x, GM_ADDR expert_ids, GM_ADDR gmm1_weight, GM_ADDR gmm1_weight_scale,
         GM_ADDR gmm2_weight, GM_ADDR gmm2_weight_scale, GM_ADDR expert_scales,
-                                GM_ADDR share_gmm1_weight, GM_ADDR share_gmm1_weight_scale, GM_ADDR share_gmm2_weight,
-                                GM_ADDR share_gmm2_weight_scale, GM_ADDR output, GM_ADDR share_output,
-                                GM_ADDR expertTokenNums, GM_ADDR workspaceGM, AscendC::TPipe *pipe,
-                                const FusedDeepMoeTilingData *tilingData);
+        GM_ADDR share_gmm1_weight, GM_ADDR share_gmm1_weight_scale, GM_ADDR share_gmm2_weight,
+        GM_ADDR share_gmm2_weight_scale, GM_ADDR output, GM_ADDR share_output,
+        GM_ADDR expertTokenNums, GM_ADDR workspaceGM, AscendC::TPipe *pipe,
+        const FusedDeepMoeTilingData *tilingData) {
+        (void)pipe;
+        gmX_ = x;
+        gmexpertIds_ = expert_ids;
+        gmWeight1_ = gmm1_weight;
+        gmScale1_ = gmm1_weight_scale;
+        gmWeight2_ = gmm2_weight;
+        gmScale2_ = gmm2_weight_scale;
+        gmOutput_ = output;
+        gmShareWeight1_ = share_gmm1_weight;
+        gmShareWeight1Scale_ = share_gmm1_weight_scale;
+        gmShareWeight2_ = share_gmm2_weight;
+        gmShareWeight2Scale_ = share_gmm2_weight_scale;
+        gmShareOutput_ = share_output;
+        gmExpertTokenNums_ = expertTokenNums;
+        workspaceGM_ = workspaceGM;
+        gmexpertScales_ = expert_scales;
+        tilingData_ = tilingData;
+        epRankSize_ = tilingData->fusedDeepMoeInfo.epRankSize;
+        epRankId_ = tilingData->fusedDeepMoeInfo.epRankId;
+        bs_ = tilingData->fusedDeepMoeInfo.bs;
+        shareGmm1OutputDim_ = static_cast<uint32_t>(tilingData->fusedDeepMoeInfo.shareGmm1HLen);
+        gmm1OutputDim_ = static_cast<uint32_t>(tilingData->fusedDeepMoeInfo.gmm1HLen);
+        tokenHiddenSize_ = tilingData->fusedDeepMoeInfo.h;
+        groupCount_ = tilingData->fusedDeepMoeInfo.moeExpertNumPerRank;
+        gmm2OutputDim_ = tokenHiddenSize_;
+        shareGmm2InputDim_ = shareGmm1OutputDim_ / 2U;
+        gmm2InputDim_ = gmm1OutputDim_ / 2U;
+    }
 
-    __aicore__ inline void Process();
+    __aicore__ inline void Process() {
+        static_assert(EXEC_FLAG == (EXEC_FLAG_DEEP_FUSE | EXEC_FLAG_SHARED_EXPERT));
+        const auto &w = tilingData_->workSpaceOffset;
+        const auto &info = tilingData_->fusedDeepMoeInfo;
+        GM_ADDR gmShareX1 = workspaceGM_ + w.shareX1TokenOffset;
+        GM_ADDR gmShareX1Scale = workspaceGM_ + w.shareX1ScaleOffset;
+        GM_ADDR gmShareSwigluOut = workspaceGM_ + w.shareSwigluOffset;
+        GM_ADDR gmShareX2 = workspaceGM_ + w.shareX2TokenOffset;
+        GM_ADDR gmShareX2Scale = workspaceGM_ + w.shareX2ScaleOffset;
+        GM_ADDR gmX1 = workspaceGM_ + w.x1TokenOffset;
+        GM_ADDR gmX1Scale = workspaceGM_ + w.x1ScaleOffset;
+        GM_ADDR gmSwigluOut = workspaceGM_ + w.swigluOffset;
+        GM_ADDR gmX2 = workspaceGM_ + w.x2TokenOffset;
+        GM_ADDR gmX2Scale = workspaceGM_ + w.x2ScaleOffset;
+        GM_ADDR gmWorkspace = workspaceGM_ + w.swapSpaceOffset;
+        GM_ADDR gmGmm2DepOut = workspaceGM_ + w.y2TokenOffset;
+        GM_ADDR gmGroupList = workspaceGM_ + w.groupListOffset;
+        GM_ADDR gmExpandIdx = workspaceGM_ + w.expandIdxOffset;
+        GM_ADDR gmEpSendCount = workspaceGM_ + w.epSendCountOffset;
+        GM_ADDR gmReserved = workspaceGM_ + w.reservedOffset;
+        GM_ADDR gmGmm2C = workspaceGM_ + w.gmm2COffset;
+
+        {
+            using Gmm1 = Gmm1Pipeline<TemplateMC2TypeFunc>;
+            typename Gmm1::Params p1{
+                gmm1OutputDim_, tokenHiddenSize_, groupCount_,
+                reinterpret_cast<__gm__ int64_t *>(gmGroupList),
+                reinterpret_cast<__gm__ int8_t *>(gmX1),
+                reinterpret_cast<__gm__ int8_t *>(gmShareWeight1_),
+                reinterpret_cast<__gm__ int8_t *>(gmWeight1_),
+                reinterpret_cast<__gm__ float *>(gmShareWeight1Scale_),
+                reinterpret_cast<__gm__ float *>(gmScale1_),
+                reinterpret_cast<__gm__ float *>(gmX1Scale),
+                reinterpret_cast<__gm__ int8_t *>(gmX2),
+                reinterpret_cast<__gm__ float *>(gmX2Scale),
+                gmWorkspace, gmX_, gmexpertIds_, gmShareX1, gmShareX1Scale, gmShareSwigluOut,
+                gmShareX2, gmShareX2Scale, gmSwigluOut, gmExpandIdx, gmEpSendCount, gmReserved,
+                gmExpertTokenNums_, info.epRankSize, info.epRankId, info.moeExpertNum,
+                info.moeExpertNumPerRank, info.quantMode, info.globalBs, info.bs, info.k, info.h,
+                shareGmm1OutputDim_,
+            };
+            Gmm1 gmm1(info.window, info.routedUp);
+            gmm1(p1);
+        }
+
+        AscendC::PipeBarrier<PIPE_ALL>();
+        MoeDistributeCombineImpl::CamMoeDistributeCombine<TemplateMC2TypeFunc> combiner;
+        if (g_coreType == AscendC::AIV) {
+            combiner.Init(gmGmm2DepOut, gmexpertIds_, gmExpandIdx, gmEpSendCount, gmexpertScales_,
+                          gmOutput_, workspaceGM_, nullptr, tilingData_);
+        }
+
+        {
+            using Gmm2 = Gmm2Pipeline<TemplateMC2TypeFunc>;
+            typename Gmm2::Params p2{
+                gmm2OutputDim_, gmm2InputDim_, groupCount_,
+                reinterpret_cast<__gm__ int64_t *>(gmGroupList),
+                reinterpret_cast<__gm__ int8_t *>(gmX2),
+                reinterpret_cast<__gm__ int8_t *>(gmWeight2_),
+                reinterpret_cast<__gm__ float *>(gmScale2_),
+                reinterpret_cast<__gm__ float *>(gmX2Scale),
+                reinterpret_cast<__gm__ ExpandXType *>(gmGmm2DepOut),
+                bs_, gmm2OutputDim_, shareGmm2InputDim_,
+                reinterpret_cast<__gm__ int8_t *>(gmShareX2),
+                reinterpret_cast<__gm__ int8_t *>(gmShareWeight2_),
+                reinterpret_cast<__gm__ ExpandXType *>(gmShareOutput_),
+                reinterpret_cast<__gm__ float *>(gmShareWeight2Scale_),
+                reinterpret_cast<__gm__ float *>(gmShareX2Scale),
+                &combiner, gmGmm2C, gmEpSendCount, epRankSize_, gmExpertTokenNums_, gmReserved,
+            };
+            Gmm2 gmm2(info.window);
+            gmm2(p2);
+        }
+    }
 
 private:
-    GM_ADDR gmX_;
-    GM_ADDR gmexpertIds_;
-    GM_ADDR gmWeight1_;
-    GM_ADDR gmScale1_;
-    GM_ADDR gmWeight2_;
-    GM_ADDR gmScale2_;
-    GM_ADDR gmOutput_;
-    GM_ADDR gmShareWeight1_;
-    GM_ADDR gmShareWeight1Scale_;
-    GM_ADDR gmShareWeight2_;
-    GM_ADDR gmShareWeight2Scale_;
-    GM_ADDR gmShareOutput_;
-    GM_ADDR gmExpertTokenNums_;
-    GM_ADDR workspaceGM_;
-    GM_ADDR gmexpertScales_;
-    uint32_t maxTokenNum_{0};
+    GM_ADDR gmX_{nullptr};
+    GM_ADDR gmexpertIds_{nullptr};
+    GM_ADDR gmWeight1_{nullptr};
+    GM_ADDR gmScale1_{nullptr};
+    GM_ADDR gmWeight2_{nullptr};
+    GM_ADDR gmScale2_{nullptr};
+    GM_ADDR gmOutput_{nullptr};
+    GM_ADDR gmShareWeight1_{nullptr};
+    GM_ADDR gmShareWeight1Scale_{nullptr};
+    GM_ADDR gmShareWeight2_{nullptr};
+    GM_ADDR gmShareWeight2Scale_{nullptr};
+    GM_ADDR gmShareOutput_{nullptr};
+    GM_ADDR gmExpertTokenNums_{nullptr};
+    GM_ADDR workspaceGM_{nullptr};
+    GM_ADDR gmexpertScales_{nullptr};
     uint32_t shareGmm1OutputDim_{0};
     uint32_t gmm1OutputDim_{0};
     uint32_t tokenHiddenSize_{0};
@@ -4920,126 +3962,12 @@ private:
     uint32_t gmm2OutputDim_{0};
     uint32_t shareGmm2InputDim_{0};
     uint32_t gmm2InputDim_{0};
-    uint32_t blockDim_{0};
     uint32_t epRankSize_{0};
     uint32_t epRankId_{0};
-    uint32_t moeExpertNumPerRank_{0};
-    uint32_t globalBs_{0};
     uint32_t bs_{0};
-    uint32_t maxBs_{0};
-    uint32_t topK_{0};
-
-    AscendC::TPipe *tpipe_{nullptr};
-    const FusedDeepMoeTilingData *tilingData_;
+    const FusedDeepMoeTilingData *tilingData_{nullptr};
 };
-
-template <TemplateMC2TypeClass>
-__aicore__ inline void FusedDeepMoe<TemplateMC2TypeFunc>::Init(
-    GM_ADDR x, GM_ADDR expert_ids, GM_ADDR gmm1_weight, GM_ADDR gmm1_weight_scale,
-    GM_ADDR gmm2_weight, GM_ADDR gmm2_weight_scale, GM_ADDR expert_scales,
-    GM_ADDR share_gmm1_weight, GM_ADDR share_gmm1_weight_scale,
-    GM_ADDR share_gmm2_weight, GM_ADDR share_gmm2_weight_scale, GM_ADDR output, GM_ADDR share_output,
-    GM_ADDR expertTokenNums, GM_ADDR workspaceGM, AscendC::TPipe *pipe, const FusedDeepMoeTilingData *tilingData)
-{
-    tpipe_ = pipe;
-    blockDim_ = ::fdm::GetBlockNum();
-    gmX_ = x;
-    gmexpertIds_ = expert_ids;
-    gmWeight1_ = gmm1_weight;
-    gmScale1_ = gmm1_weight_scale;
-    gmWeight2_ = gmm2_weight;
-    gmScale2_ = gmm2_weight_scale;
-    gmOutput_ = output;
-    gmShareWeight1_ = share_gmm1_weight;
-    gmShareWeight1Scale_ = share_gmm1_weight_scale;
-    gmShareWeight2_ = share_gmm2_weight;
-    gmShareWeight2Scale_ = share_gmm2_weight_scale;
-    gmShareOutput_ = share_output;
-    gmExpertTokenNums_ = expertTokenNums;
-    workspaceGM_ = workspaceGM;
-    gmexpertScales_ = expert_scales;
-    tilingData_ = tilingData;
-    epRankSize_ = tilingData->fusedDeepMoeInfo.epRankSize;
-    epRankId_ = tilingData->fusedDeepMoeInfo.epRankId;
-    moeExpertNumPerRank_ = tilingData->fusedDeepMoeInfo.moeExpertNumPerRank;
-    globalBs_ = tilingData->fusedDeepMoeInfo.globalBs;
-    bs_ = tilingData->fusedDeepMoeInfo.bs;
-    topK_ = tilingData->fusedDeepMoeInfo.k;
-    maxBs_ = globalBs_ / epRankSize_;
-    maxTokenNum_ = maxBs_ * epRankSize_ * (topK_ < moeExpertNumPerRank_ ? topK_ : moeExpertNumPerRank_);
-    shareGmm1OutputDim_ = tilingData->fusedDeepMoeInfo.shareGmm1HLen;
-    gmm1OutputDim_ = tilingData->fusedDeepMoeInfo.gmm1HLen;
-    tokenHiddenSize_ = tilingData->fusedDeepMoeInfo.h;
-    groupCount_ = tilingData->fusedDeepMoeInfo.moeExpertNumPerRank;
-    gmm2OutputDim_ = tokenHiddenSize_;
-    shareGmm2InputDim_ = shareGmm1OutputDim_ / 2;
-    gmm2InputDim_ = gmm1OutputDim_ / 2;
-}
-
-template <TemplateMC2TypeClass>
-__aicore__ inline void FusedDeepMoe<TemplateMC2TypeFunc>::Process()
-{
-    GemmCoord gmm1ProblemShape{maxTokenNum_, gmm1OutputDim_, tokenHiddenSize_};
-    GemmCoord gmm2ProblemShape{maxTokenNum_, gmm2OutputDim_, gmm2InputDim_};
-
-    layout::RowMajor layoutX1{maxTokenNum_, tokenHiddenSize_};
-    layout::zN layoutShareWeight1 = layout::zN::template MakeLayout<int8_t>(tokenHiddenSize_, shareGmm1OutputDim_);
-    // Routed W1 and W3 live in separate [K, N/2] NZ banks selected per tile in GMM1::operator()<AIC>.
-    layout::zN layoutWeight1 = layout::zN::template MakeLayout<int8_t>(tokenHiddenSize_, gmm1OutputDim_ / 2);
-    layout::VectorLayout layoutShareW1Scale{shareGmm1OutputDim_};
-    layout::VectorLayout layoutW1Scale{gmm1OutputDim_};
-    layout::VectorLayout layoutX1Scale{maxTokenNum_};
-    layout::RowMajor layoutX2{maxTokenNum_, gmm2InputDim_};
-    layout::zN layoutWeight2 = layout::zN::template MakeLayout<int8_t>(gmm2InputDim_, gmm2OutputDim_);
-    layout::VectorLayout layoutW2Scale{gmm2OutputDim_};
-    layout::VectorLayout layoutX2Scale{maxTokenNum_};
-    layout::RowMajor layoutOutput{maxTokenNum_, gmm2OutputDim_};
-
-    layout::RowMajor layoutShareX2{bs_, shareGmm2InputDim_};
-    layout::zN layoutShareWeight2 = layout::zN::template MakeLayout<int8_t>(shareGmm2InputDim_, gmm2OutputDim_);
-    GemmCoord shareGmm2ProblemShape{bs_, gmm2OutputDim_, shareGmm2InputDim_};
-    layout::VectorLayout layoutShareX2Scale{bs_};
-    layout::RowMajor layoutShareOutput{bs_, gmm2OutputDim_};
-
-    GM_ADDR gmShareX1 = workspaceGM_ + tilingData_->workSpaceOffset.shareX1TokenOffset;
-    GM_ADDR gmShareX1Scale = workspaceGM_ + tilingData_->workSpaceOffset.shareX1ScaleOffset;
-    GM_ADDR gmShareSwigluOut = workspaceGM_ + tilingData_->workSpaceOffset.shareSwigluOffset;
-    GM_ADDR gmShareX2 = workspaceGM_ + tilingData_->workSpaceOffset.shareX2TokenOffset;
-    GM_ADDR gmShareX2Scale = workspaceGM_ + tilingData_->workSpaceOffset.shareX2ScaleOffset;
-    GM_ADDR gmX1 = workspaceGM_ + tilingData_->workSpaceOffset.x1TokenOffset;
-    GM_ADDR gmX1Scale = workspaceGM_ + tilingData_->workSpaceOffset.x1ScaleOffset;
-    GM_ADDR gmSwigluOut = workspaceGM_ + tilingData_->workSpaceOffset.swigluOffset;
-    GM_ADDR gmX2 = workspaceGM_ + tilingData_->workSpaceOffset.x2TokenOffset;
-    GM_ADDR gmX2Scale = workspaceGM_ + tilingData_->workSpaceOffset.x2ScaleOffset;
-    GM_ADDR gmWorkspace = workspaceGM_ + tilingData_->workSpaceOffset.swapSpaceOffset;
-    GM_ADDR gmGmm2DepOut = workspaceGM_ + tilingData_->workSpaceOffset.y2TokenOffset;
-    GM_ADDR gmGroupList = workspaceGM_ + tilingData_->workSpaceOffset.groupListOffset;
-    GM_ADDR gmExpandIdx = workspaceGM_ + tilingData_->workSpaceOffset.expandIdxOffset;
-    GM_ADDR gmEpSendCount = workspaceGM_ + tilingData_->workSpaceOffset.epSendCountOffset;
-    GM_ADDR gmReserved = workspaceGM_ + tilingData_->workSpaceOffset.reservedOffset;
-    GM_ADDR gmGmm2C = workspaceGM_ + tilingData_->workSpaceOffset.gmm2COffset;
-    static_assert(EXEC_FLAG == (EXEC_FLAG_DEEP_FUSE | EXEC_FLAG_SHARED_EXPERT));
-    GmmDeqSwigluQuant<TemplateMC2TypeFunc, Gmm1L1TileShape, Gmm1L0TileShape, Gmm1EpilogueTileShape,
-                      Gmm1BlockScheduler>(
-        gmm1ProblemShape, groupCount_, gmGroupList, gmX1, layoutX1, gmShareWeight1_, layoutShareWeight1, gmWeight1_,
-        layoutWeight1, gmShareWeight1Scale_, layoutShareW1Scale, gmScale1_, layoutW1Scale, gmX1Scale, layoutX1Scale,
-        gmX2, layoutX2, gmX2Scale, layoutX2Scale, gmShareX1, gmShareX1Scale, gmShareSwigluOut, gmShareX2, layoutShareX2,
-        gmShareX2Scale, gmSwigluOut, gmWorkspace, gmX_, gmexpertIds_, gmExpandIdx, gmEpSendCount, gmReserved,
-        gmExpertTokenNums_, tilingData_->fusedDeepMoeInfo);
-    AscendC::PipeBarrier<PIPE_ALL>();
-    MoeDistributeCombineImpl::CamMoeDistributeCombine<TemplateMC2TypeFunc> combiner;
-    if (g_coreType == AscendC::AIV) {
-        combiner.Init(gmGmm2DepOut, gmexpertIds_, gmExpandIdx, gmEpSendCount, gmexpertScales_, gmOutput_, workspaceGM_,
-                      nullptr, tilingData_);
-    }
-    GmmDeq<TemplateMC2TypeFunc, Gmm2L1TileShape, Gmm2L0TileShape, Gmm2EpilogueTileShape, Gmm2BlockScheduler,
-           Gmm2DispatchPolicy>(gmm2ProblemShape, groupCount_, gmGroupList, gmX2, layoutX2, gmWeight2_, layoutWeight2,
-                               gmScale2_, layoutW2Scale, gmX2Scale, layoutX2Scale, gmGmm2DepOut, layoutOutput, bs_,
-                               shareGmm2ProblemShape, gmShareX2, gmShareWeight2_, gmShareOutput_, gmShareWeight2Scale_,
-                               gmShareX2Scale, layoutShareX2, layoutShareWeight2, layoutShareX2Scale, layoutShareOutput,
-                               epRankId_, gmWorkspace, &combiner, gmGmm2C, gmEpSendCount, epRankSize_,
-                               gmExpertTokenNums_, gmReserved, tilingData_->fusedDeepMoeInfo.window);
-}
+} // namespace fdm
 // END UMDK port
 
 // BEGIN PyPTO adapter: dynamic tiling and kernel entry
@@ -5237,7 +4165,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     };
     GM_ADDR windowBase = tiling.fusedDeepMoeInfo.window.data(rank);
     constexpr uint32_t flags = Cam::EXEC_FLAG_DEEP_FUSE | Cam::EXEC_FLAG_SHARED_EXPERT;
-    FusedDeepMoe<bfloat16_t, float, float, int32_t, flags> op;
+    fdm::FusedDeepMoe<bfloat16_t, float, float, int32_t, flags> op;
     op.Init(data<bfloat16_t>(args, 0), data<int32_t>(args, 1), data<int8_t>(args, 3), data<float>(args, 5),
             data<int8_t>(args, 6), data<float>(args, 7), data<float>(args, 2), data<int8_t>(args, 8),
             data<float>(args, 9), data<int8_t>(args, 10), data<float>(args, 11), data<float>(args, 13),
