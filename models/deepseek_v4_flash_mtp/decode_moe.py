@@ -72,6 +72,7 @@ MOE_INTER = M.moe_intermediate_size
 N_RANKS = EP_WORLD_SIZE
 N_EXPERTS_GLOBAL = M.n_routed_experts
 N_LOCAL = N_EXPERTS_GLOBAL // N_RANKS
+NUM_RECV_TILES = RECV_MAX // RECV_TILE
 N_ROUTES = T * TOPK
 EXPERT_CACHE_LAYERS = M.num_hidden_layers + M.num_nextn_predict_layers
 
@@ -286,6 +287,8 @@ def _expert_routed_one(
     routed_y_buf: pld.DistributedTensor[[T * TOPK, D], pl.BF16],
     local_e: pl.Scalar[pl.INDEX],
     resident: pl.constexpr,
+    valid_rows_by_tile: pl.Tensor[[N_LOCAL, NUM_RECV_TILES], pl.INT32],
+    count_tiles: pl.Scalar[pl.TASK_ID],
 ) -> pl.Scalar[pl.TASK_ID]:
     tile_completion_tids = pl.array.create(RECV_MAX // RECV_TILE, pl.TASK_ID)
     expert_rows = pl.cast(pl.read(recv_count_out, [local_e, 0]), pl.INDEX)
@@ -298,7 +301,7 @@ def _expert_routed_one(
             recv_x_out, recv_scale_out, recv_w_out,
             routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
             recv_y_tile,
-            local_e, tile_row, valid_rows, resident,
+            local_e, tile_row, valid_rows_by_tile, tile, count_tiles, resident,
         )
         # routed_y_buf rows are unique per route within an epoch; combine_wait orders the
         # reduction after every scatter through scatter_done.
@@ -341,19 +344,50 @@ def expert_routed_scatter(
     routed_w2_scale: pl.Tensor[[N_LOCAL, D], pl.FP32],
     routed_y_buf: pld.DistributedTensor[[T * TOPK, D], pl.BF16],
 ) -> pl.Scalar[pl.TASK_ID]:
-    # Per receive tile: run the routed expert, then put each row back to its source rank at
-    # its route offset. Rows are src-major; the running recv_meta_local prefix splits a tile
-    # across sources.
+    # Reserve the bounded set of receive tiles. Device predicates read the
+    # count after dispatch completes, and skipped tiles retire their task IDs.
+    valid_rows_by_tile = pl.create_tensor([N_LOCAL, NUM_RECV_TILES], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="valid_rows_by_tile") as count_tiles:
+        for expert in pl.range(N_LOCAL):
+            count = pl.read(recv_count_out, [expert, 0])
+            for tile in pl.range(NUM_RECV_TILES):
+                rows = pl.max(0, pl.min(RECV_TILE, count - tile * RECV_TILE))
+                pl.write(valid_rows_by_tile, [expert, tile], pl.cast(rows, pl.INT32))
     expert_completion_tids = pl.array.create(N_LOCAL, pl.TASK_ID)
     for local_e in pl.parallel(N_LOCAL):
-        expert_tiles_done = _expert_routed_one(
-            recv_x_out, recv_scale_out, recv_w_out, recv_count_out, recv_r_route_out, recv_meta_local,
-            routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
-            routed_y_buf, local_e, True,
-        )
-        expert_completion_tids[local_e] = expert_tiles_done
-    scatter_done = pl.system.task_dummy(deps=[expert_completion_tids[local_e] for local_e in range(N_LOCAL)])
-    return scatter_done
+        tile_completion_tids = pl.array.create(NUM_RECV_TILES, pl.TASK_ID)
+        for tile in pl.parallel(NUM_RECV_TILES):
+            tile_row = tile * RECV_TILE
+            recv_y_tile = pl.create_tensor([RECV_TILE, D], dtype=pl.BF16)
+            tile_ready = expert_routed_tile(
+                recv_x_out, recv_scale_out, recv_w_out,
+                routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
+                routed_w2, routed_w2_scale, recv_y_tile,
+                local_e, tile_row, valid_rows_by_tile, tile, count_tiles, True,
+            )
+            with pl.at(
+                level=pl.Level.CORE_GROUP, name_hint="expert_scatter",
+                deps=[tile_ready], no_dep_args=[routed_y_buf],
+                predicate=(valid_rows_by_tile[local_e, tile] > 0),
+            ) as scatter_tid:
+                valid_rows = pl.cast(pl.read(valid_rows_by_tile, [local_e, tile]), pl.INDEX)
+                tile_end = tile_row + valid_rows
+                source_begin = pl.cast(0, pl.INDEX)
+                for src in pl.range(N_RANKS):
+                    source_rows = pl.cast(pl.read(recv_meta_local, [src, local_e]), pl.INDEX)
+                    source_end = source_begin + source_rows
+                    scatter_begin = pl.max(tile_row, source_begin)
+                    scatter_end = pl.min(tile_end, source_end)
+                    for compact_row in pl.range(scatter_begin, scatter_end):
+                        route = pl.cast(pl.read(recv_r_route_out, [local_e, compact_row]), pl.INDEX)
+                        pld.tensor.put(
+                            dst=routed_y_buf, peer=src, src=recv_y_tile,
+                            dst_offsets=[route, 0], src_offsets=[compact_row - tile_row, 0], shape=[1, D],
+                        )
+                    source_begin = source_end
+            tile_completion_tids[tile] = scatter_tid
+        expert_completion_tids[local_e] = pl.system.task_dummy(deps=[tile_completion_tids])
+    return pl.system.task_dummy(deps=[expert_completion_tids[local_e] for local_e in range(N_LOCAL)])
 
 
 @pl.jit.inline
@@ -433,6 +467,13 @@ def expert_routed_offload_scatter(
 ) -> pl.Scalar[pl.TASK_ID]:
     active_experts = pl.create_tensor([N_LOCAL, 1], dtype=pl.INT32)
     active_slots = pl.create_tensor([N_LOCAL, 1], dtype=pl.INT32)
+    valid_rows_by_tile = pl.create_tensor([N_LOCAL, NUM_RECV_TILES], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP, name_hint="valid_rows_by_tile") as count_tiles:
+        for expert in pl.range(N_LOCAL):
+            count = pl.read(recv_count_out, [expert, 0])
+            for tile in pl.range(NUM_RECV_TILES):
+                rows = pl.max(0, pl.min(RECV_TILE, count - tile * RECV_TILE))
+                pl.write(valid_rows_by_tile, [expert, tile], pl.cast(rows, pl.INT32))
     plan_counts = pl.create_tensor([2], dtype=pl.INT32)
     planned = plan_experts(
         recv_count_out, layer_id, counts_ready, slot_state, active_experts, active_slots, plan_counts, True,
@@ -457,7 +498,7 @@ def expert_routed_offload_scatter(
             )
         expert_tiles_done = _expert_routed_one(
             recv_x_out, recv_scale_out, recv_w_out, recv_count_out, recv_r_route_out, recv_meta_local,
-            w1, s1, w3, s3, w2, s2, routed_y_buf, local_e, False,
+            w1, s1, w3, s3, w2, s2, routed_y_buf, local_e, False, valid_rows_by_tile, count_tiles,
         )
         completed[route] = expert_tiles_done
     scatter_done = pl.system.task_dummy(deps=[planned, completed])
