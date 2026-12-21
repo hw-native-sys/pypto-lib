@@ -796,6 +796,17 @@ def golden_swa(tensors):
             tensors["attention_projection"][rank, :rows.numel()] = projection[rows.long()]
 
 
+def prefill_swa_ring_heap(specs, args):
+    from utils import PrefillAttentionInputs, prefill_attention_peak, prefill_ring_heap
+
+    inputs = PrefillAttentionInputs(specs, args)
+    peak = 0
+    for count, active in inputs.workloads:
+        work = prefill_attention_peak(inputs.local, inputs.local, count, full_rows=active)
+        peak = max(peak, inputs.entry + work)
+    return prefill_ring_heap(peak)
+
+
 if __name__ == "__main__":
     import argparse
     import torch
@@ -805,7 +816,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_attention_ring_heap
+    from utils import parse_prefill_groups
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill SWA")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -851,7 +862,7 @@ if __name__ == "__main__":
             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
             enable_chip_swimlane=args.enable_chip_swimlane,
             enable_dep_gen=args.enable_dep_gen,
-            ring_heap=prefill_attention_ring_heap(specs),
+            ring_heap=prefill_swa_ring_heap(specs, args),
         ),
         compare_fn={
             "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),

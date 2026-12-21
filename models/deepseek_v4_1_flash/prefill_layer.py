@@ -38,6 +38,7 @@ from config import (
 )
 from prefill_c1a_reuse import (
     l2_prefill_c1a_reuse, l2_prefill_c1a_reuse_cp, l3_prefill_c1a_reuse, l3_prefill_c1a_reuse_cp,
+    prefill_reuse_bytes,
 )
 from prefill_c2a_full import build_c2a_specs
 from prefill_c2a_full import golden_c2a_prefill
@@ -464,7 +465,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups
+    from utils import GIB, parse_prefill_groups, prefill_ring_heap
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -496,9 +497,12 @@ if __name__ == "__main__":
     torch.set_num_threads(8)
     entry = l3_prefill_layer if CP_SIZE == 1 else l3_prefill_layer_cp
     moe_reference = LayerMoeReference()
+    specs = build_layer_specs(args, entry)
+    # The attention and FFN run as separate L2 graphs with a shared heap limit.
+    heap = prefill_ring_heap(prefill_reuse_bytes(specs, args), minimum=4 * GIB)
     result = run(
         a5_default_runtime="host_build_graph",
-        fn=entry, specs=build_layer_specs(args, entry), golden_fn=golden_layer,
+        fn=entry, specs=specs, golden_fn=golden_layer,
         compare_fn={
             "kv_hidden": ratio_allclose(atol=1e-4, rtol=1.0 / 128),
             "attn_output": ratio_allclose(atol=1e-2, rtol=1.0 / 128),
@@ -530,7 +534,7 @@ if __name__ == "__main__":
             backend_type=args.backend_type,
             execution_mode=False,
             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
-            ring_heap=(4 * 1024**3,) * 4,
+            ring_heap=heap,
             enable_dep_gen=args.enable_dep_gen, enable_chip_swimlane=args.enable_chip_swimlane,
         ),
     )

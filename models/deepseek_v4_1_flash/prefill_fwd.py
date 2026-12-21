@@ -2519,6 +2519,55 @@ def validate_prefill_caches(
                 raise ValueError("C2A sources must share request slots within their separate state pools")
 
 
+def prefill_forward_ring_heap(specs):
+    """Budget one shared KV buffer and the largest layer workspace across the forward."""
+    from prefill_c1a_full import c1a_full_workspace
+    from prefill_c1a_reindex import c1a_reindex_workspace
+    from prefill_c2a_full import c2a_full_workspace
+    from utils import heap_align, prefill_attention_peak, prefill_local_tokens, prefill_max_row_keys, prefill_ring_heap
+
+    local = LOCAL_CAPACITY
+    by_name = {spec.name: spec for spec in specs}
+    kv_rows = by_name["history_slots"].shape[-1] + CAPACITY + by_name["main_slots"].shape[-1]
+    kv = heap_align(kv_rows * HEAD_DIM * 2)
+    keys = by_name["main_slots"].shape[-1]
+    # The forward reshapes two 64-row cache units into each logical C1A page.
+    c1a_width = prefill_max_row_keys(by_name, "c1a_index_block_table", page_rows=BLOCK_SIZE)
+    c2a_width = prefill_max_row_keys(by_name, "c2a_index_block_table")
+    # Retain both HC residuals, local hidden and outputs, global KV hidden and selection metadata.
+    window = by_name["window_indices"].shape[-1]
+    hidden = heap_align((local * (3 + 2 * HC_MULT) + CAPACITY) * D * 2)
+    indices = heap_align(local * (3 * window + 2 * INDEX_TOPK + INDEX_POOL_BLOCKS) * 4)
+    # Replay compacts the previous output and residuals in BF16. Only CP exchanges FP32 hidden rows.
+    streams = HC_MULT + 1
+    replay = heap_align(local * streams * D * 2) + heap_align(local * MIX_HC * 4)
+    if CP_SIZE > 1:
+        # CP builds local RoPE row IDs for both stages. CP1 uses the supplied position_ids.
+        indices += heap_align(2 * local * 4)
+        replay += heap_align((local + CAPACITY) * (streams * D + MIX_HC) * 4)
+        replay += heap_align(local * heap_align(MIX_HC, 16) * 4)
+    moe = heap_align(local * D * 2)
+    if local != MOE_TOKENS:
+        moe += 2 * heap_align(MOE_TOKENS * D * 2)
+
+    # Each CP group shares one encoder/replay count pair. All layers share the same workspace.
+    attention = 0
+    for encoder, decoder in by_name["counts"].init_value[::CP_SIZE].tolist():
+        enc = prefill_local_tokens(encoder)
+        dec = prefill_local_tokens(decoder)
+        c2a = c2a_full_workspace(local, CAPACITY, encoder, enc, keys, c2a_width)
+        swa_reuse = prefill_attention_peak(local, local, encoder, full_rows=enc)
+
+        # Layer 20 publishes all encoder rows before C1A attends to the replay suffix.
+        publish = heap_align(local * D * 2)
+        full = c1a_full_workspace(local, CAPACITY, decoder, dec, keys, c1a_width, publish_bytes=publish)
+        reindex = c1a_reindex_workspace(local, decoder, dec, keys)
+        reuse = prefill_attention_peak(local, local, decoder, full_rows=dec)
+        attention = max(attention, swa_reuse, c2a, replay + max(full, reindex, reuse))
+    peak = kv + hidden + indices + moe + attention
+    return prefill_ring_heap(max(peak, SMOKE_RING_HEAP_BYTES))
+
+
 if __name__ == "__main__":
     from golden import run
     from golden.runner import _bench_enabled
@@ -2570,11 +2619,12 @@ if __name__ == "__main__":
         # Exercise both a full request and a bounded suffix in the default forward check.
         args.replay_lens = [[CAPACITY], [CAPACITY // 4]]
     specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)
+    heap = prefill_forward_ring_heap(specs)
     config = dict(
         backend_type=args.backend_type, execution_mode=args.execution_mode,
         dump_passes=args.dump_passes, enable_scope_stats=args.enable_scope_stats,
         enable_chip_swimlane=args.enable_chip_swimlane, log_level=args.log_level,
-        ring_heap=(SMOKE_RING_HEAP_BYTES,) * 4, ring_dep_pool=131072,
+        ring_heap=heap, ring_dep_pool=131072,
         distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
     )
     with (

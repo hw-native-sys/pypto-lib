@@ -33,6 +33,10 @@ from qkv_proj_rope import (
 from quant import MX_GROUP
 from o_proj import o_proj, retire_prefill_signals
 from hc import golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
+from utils import (
+    PrefillAttentionInputs, PrefillIndexWorkspace, heap_align, prefill_attention_peak, prefill_index_query_buffers,
+    prefill_indexed_bytes,
+)
 
 
 # model config
@@ -831,6 +835,67 @@ def l3_prefill_c1a_reindex_cp(
         )
 
 
+def _sparse_buffers(chunk):
+    # Match prefill_sparse_metadata_bytes for the active query chunk.
+    splits = chunk * ((INDEX_POOL_BLOCKS + 63) // 64)
+    metadata = heap_align(512 + chunk * 8, 512) + heap_align(chunk * INDEX_POOL_BLOCKS * 4, 512)
+    metadata += heap_align(splits * 48, 512) + (min(32, chunk) + 1) * 8
+    logits = heap_align(chunk * INDEX_POOL_BLOCKS * M.candidate_block_size * 2)
+    return logits, heap_align(chunk * INDEX_POOL_BLOCKS * 4), heap_align(metadata)
+
+
+def _sparse_index_bytes(chunk, keys):
+    if keys <= INDEX_TOPK:
+        return 0, 0
+    projected, scales, payload, weights = prefill_index_query_buffers(chunk)
+    logits, blocks, metadata = _sparse_buffers(chunk)
+    index = metadata + heap_align(chunk * 4) + scales + payload + weights + max(projected + blocks, logits)
+    return index, 0
+
+
+def c1a_reindex_workspace(local, count, active, keys):
+    indexed = prefill_indexed_bytes(active, keys, Q_TILE, _sparse_index_bytes)
+    return prefill_attention_peak(local, local, count, indexed=indexed)
+
+
+def _reindex_span(inputs, active):
+    """Standalone CP1 can gather cached keys before either Q projection or sparse scheduling."""
+    plan = PrefillIndexWorkspace(inputs)
+    plan.gather_keys(inputs.keys)
+    plan.buffer(active * HEAD_DIM * 2, plan.window, plan.publish)
+    for start in range(0, active, Q_TILE):
+        chunk = min(Q_TILE, active - start)
+        plan.query(chunk)
+        absolute = plan.task()
+        schedule = plan.task(absolute)
+        score = plan.task(plan.gather, plan.pack, plan.weights, schedule)
+        select = plan.task(score)
+        projected, scales, payload, weights = prefill_index_query_buffers(chunk)
+        logits, blocks, metadata = _sparse_buffers(chunk)
+        plan.buffer(scales, plan.pack, score)
+        plan.buffer(payload, plan.pack, score)
+        plan.buffer(weights, plan.weights, score)
+        plan.buffer(blocks, absolute, schedule)
+        plan.buffer(chunk * 4, absolute, select)
+        plan.buffer(projected, plan.index_q, plan.pack)
+        plan.buffer(metadata, schedule, score)
+        plan.buffer(logits, score, select)
+        plan.output(chunk, score, select)
+    return plan.span()
+
+
+def prefill_c1a_reindex_ring_heap(specs, args):
+    inputs = PrefillAttentionInputs(specs, args, "main_slots")
+    peak = 0
+    for count, active in inputs.workloads:
+        if CP_SIZE == 1 and active and inputs.keys > INDEX_TOPK:
+            peak = max(peak, _reindex_span(inputs, active))
+            continue
+        work = c1a_reindex_workspace(inputs.local, count, active, inputs.keys)
+        peak = max(peak, inputs.entry + work)
+    return inputs.indexed_heap(peak)
+
+
 if __name__ == "__main__":
     import argparse
     import functools
@@ -838,12 +903,12 @@ if __name__ == "__main__":
 
     from config import SUPPORTED_CP_SIZES
     from golden import mapped_pool_ratio_allclose, ratio_allclose, run
-    from prefill_c1a_full import golden_c1a_prefill, build_c1a_specs
+    from prefill_c1a_full import build_c1a_specs, golden_c1a_prefill
     from prefill_indexer import compare_compressed_topk, compare_prefill_output
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_attention_ring_heap, prefill_index_validation_cases
+    from utils import check_prefill_heaps, parse_prefill_groups, prefill_index_validation_cases
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C1A reindex")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -914,14 +979,23 @@ if __name__ == "__main__":
             ),
         },
     )
-    for case in prefill_index_validation_cases(args, ratio=1, reindex=True):
+
+    def launch(case):
         specs = build_c1a_specs(case, entry, mode="reindex")
+        return specs, dict(run_kwargs["config"], ring_heap=prefill_c1a_reindex_ring_heap(specs, case))
+
+    check_prefill_heaps(args, launch, (
+        (8192, [16] * 8, 113234, (1,) * 4), (8192, [16] * 8, 113235, (2, 1, 1, 1)),
+        (8192, [16] * 8, 113238, (2, 1, 1, 1)),
+        (8192, [64] * 8, 110080, (1,) * 4), (8192, [4096, 4096], 126976, (2, 1, 1, 1)),
+    ))
+    for case in prefill_index_validation_cases(args, ratio=1, reindex=True):
+        specs, run_kwargs["config"] = launch(case)
         run_kwargs["compare_fn"]["q_topk_indices"] = (
             ratio_allclose(atol=0, rtol=0, max_error_ratio=0)
             if getattr(case, "tied_scores", False) else
             functools.partial(compare_compressed_topk, ratio=1, mode="reindex", cutoff_atol=5e-5, cutoff_rtol=0.03)
         )
-        run_kwargs["config"]["ring_heap"] = prefill_attention_ring_heap(specs, reindex=True)
         result = run(specs=specs, **run_kwargs)
         if not result.passed:
             raise SystemExit(result.error or 1)

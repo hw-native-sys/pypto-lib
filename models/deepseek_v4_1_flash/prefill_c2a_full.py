@@ -16,7 +16,6 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
 
-from utils import make_prefill_plan, prefill_index_metadata, prefill_store_tail
 from config import (
     CACHE_ROWS_DYN, HIST_DYN, MAIN_DYN, INDEX_CACHE_GROUP,
     FLASH as M, RANKS_DYN, LOCAL_T_DYN, T_DYN, ORI_BLOCKS_DYN, B_DYN, TABLE_DYN, INDEX_BLOCKS_DYN,
@@ -46,11 +45,14 @@ from quant import (
     pack_bf16_nz, pack_fp8_nz, pack_mx_b_scale, pack_quantized_cache, unpack_quantized_cache,
     quantize_mxfp4_cache, dequantize_mxfp4_cache,
 )
-from rope_tables import precompute_rope_tables
+from rope_tables import precompute_rope_tables, rope_row_ids
 from flashmla import merge_prefill_indices, prefill_mla
-from rope_tables import rope_row_ids
-from utils import prefill_batch_layout, prefill_fixture_lengths, prefill_window_pages, paged_slots
-from utils import prefill_head_tail_rows
+from utils import (
+    PrefillAttentionInputs, heap_align, make_prefill_plan, paged_slots,
+    prefill_attention_peak, prefill_batch_layout, prefill_dense_tile, prefill_dense_width, prefill_fixture_lengths,
+    prefill_head_tail_rows, prefill_index_metadata, prefill_index_query_buffers, prefill_indexed_bytes,
+    prefill_max_row_keys, prefill_store_tail, prefill_window_pages,
+)
 
 
 # model config
@@ -1596,6 +1598,57 @@ def build_c2a_specs(args, entry, *, mode="full"):
     return [by_name[name] for name in entry.param_names]
 
 
+def _compressor_bytes(local, current, count):
+    if not count:
+        return 0
+    latent = heap_align(current * HEAD_DIM * 2)
+    keys = heap_align(current * INDEX_DIM * 2)
+    if CP_SIZE == 1 or count < CP_SIZE:
+        # Small CP groups restore the full hidden input before projecting values and gates.
+        gather = 0
+        if CP_SIZE > 1:
+            gather = heap_align(local * CP_SIZE * D * 2) + heap_align(current * D * 2)
+        return gather + 2 * heap_align(current * HEAD_DIM * 4) + latent + keys
+    # cp_compress_c2 projects locally and exchanges two pooled half-chunks plus state tails.
+    half = (current + 4 * CP_SIZE - 1) // (4 * CP_SIZE)
+    pooled = heap_align(2 * half * HEAD_DIM * 2) + heap_align(CP_SIZE * 2 * half * HEAD_DIM * 2)
+    tails = (1 + CP_SIZE) * heap_align(2 * STATE_CAPACITY * 4 * HEAD_DIM * 2)
+    return 2 * heap_align(local * HEAD_DIM * 4) + tails + pooled + latent + keys
+
+
+def _index_bytes(chunk, keys):
+    if keys <= INDEX_TOPK:
+        return 0, 0
+    projected, scales, payload, weights = prefill_index_query_buffers(chunk)
+    # Independent score tiles can coexist. All but the last contain a multiple
+    # of 256 rows, so only the tail requires allocation padding.
+    logits = heap_align(chunk * prefill_dense_width(keys) * 2)
+    return scales + payload + weights + max(projected, logits), 0
+
+
+def c2a_full_workspace(local, current, count, active, keys, max_row_keys):
+    compressor = _compressor_bytes(local, current, count)
+    # c2a_score_rows keeps one scratch row when the direct mapper can return every key.
+    gather_rows = 1 if max_row_keys <= INDEX_TOPK else keys
+    # CP1 projects Q and Index-Q once for the batch. Only CP splits the outer query loop.
+    query_tile = max(1, active) if CP_SIZE == 1 else prefill_dense_tile(max_row_keys)
+    indexed = prefill_indexed_bytes(
+        active, gather_rows, query_tile, _index_bytes,
+        max_row_keys=max_row_keys, compressor=compressor,
+    )
+    return prefill_attention_peak(local, local, count, indexed=indexed)
+
+
+def prefill_c2a_full_ring_heap(specs, args):
+    inputs = PrefillAttentionInputs(specs, args, "main_slots", "index_cache", "index_block_table")
+    max_row_keys = prefill_max_row_keys(inputs.by_name)
+    peak = 0
+    for count, active in inputs.workloads:
+        work = c2a_full_workspace(inputs.local, inputs.current, count, active, inputs.keys, max_row_keys)
+        peak = max(peak, inputs.entry + work)
+    return inputs.indexed_heap(peak)
+
+
 if __name__ == "__main__":
     import argparse
 
@@ -1604,7 +1657,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_attention_ring_heap, prefill_index_validation_cases
+    from utils import parse_prefill_groups, prefill_index_validation_cases
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C2A full")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -1707,7 +1760,7 @@ if __name__ == "__main__":
 
     for case in prefill_index_validation_cases(args, ratio=2):
         specs = build_c2a_specs(case, entry, mode="full")
-        run_kwargs["config"]["ring_heap"] = prefill_attention_ring_heap(specs)
+        run_kwargs["config"]["ring_heap"] = prefill_c2a_full_ring_heap(specs, case)
         result = run(
             specs=specs,
             compare_fn=compare_outputs((len(devices), case.tokens)),
