@@ -243,6 +243,43 @@ def entry(orch, world_size):
     assert _is_collective_schedule(path, 2) is eligible
 
 
+@pytest.mark.parametrize(("before", "after", "eligible"), [
+    ("range(2)", "range(2)", True),
+    ("range(2)", "range(1)", False),
+    ("[rank, :]", "[0, :]", False),
+    ("config, rank)", "config, 0)", False),
+    ("append((_ta_0", "append((other", False),
+    ("workers=list(__group_workers_rank)", "workers=[0]", False),
+    ("if __group_args_rank is not None:", "if rank: ", False),
+    ("_submit_chip_group(orch, callables['decode']", "_submit_chip_group(orch, callables['other']", False),
+])
+def test_dspark_group_and_fallback_require_the_same_rank_bindings(tmp_path, before, after, eligible):
+    from golden.runner import _is_collective_schedule
+
+    # Reduced DP=EP=2 DSpark HOST from the grouped code generator (23808bd86).
+    source = """\
+def entry(orch, world_size):
+    __group_workers_rank = range(2)
+    __group_args_rank = [] if _can_group_chip_dispatch(orch, __group_workers_rank, tensors, (
+        ('kv', True, True),
+    )) else None
+    for rank in __group_workers_rank:
+        tensors['row'] = tensors['kv'][rank, :]
+        _ta_0 = TaskArgs()
+        add_chip_tensor_arg(_ta_0, orch._worker, tensors['row'], TensorArgType.INOUT, callables, 'decode', 0)
+        if __group_args_rank is None:
+            _submit_chip(orch, callables['decode'], _ta_0, config, rank)
+        else:
+            __group_args_rank.append((_ta_0, None))
+    if __group_args_rank is not None:
+        _submit_chip_group(orch, callables['decode'], __group_args_rank, config, workers=list(__group_workers_rank))
+"""
+    assert source.count(before) == 1
+    path = tmp_path / "host_orch.py"
+    path.write_text(source.replace(before, after))
+    assert _is_collective_schedule(path, 2) is eligible
+
+
 @pytest.mark.parametrize("platform, runtime, device_gate", [
     ("a5", "host_build_graph", True),
     ("a5", "tensormap_and_ringbuffer", False),
@@ -1400,6 +1437,25 @@ class TestRuntimeDir:
         execute.assert_called_once()
         benchmark.assert_not_called()
         assert "benchmark skipped: no uniform all-rank dispatch" in capsys.readouterr().out
+
+    @pytest.mark.parametrize("enabled", ["0", "1"])
+    def test_explicit_two_slots_cannot_pass_with_only_validation(self, tmp_path, monkeypatch, enabled):
+        compiled = _artifact(tmp_path)
+        compiled._distributed_config = types.SimpleNamespace(device_ids=[0, 1])
+        monkeypatch.setenv("PYPTO_BENCH", enabled)
+        with (
+            _l3_abi_environment(),
+            patch("golden.runner._reload_from_dir", return_value=compiled),
+            patch("golden.runner._validate_compiled_spec_abi"),
+            patch("golden.runner._run_l3_resident") as execute,
+        ):
+            result = run(
+                fn=object(), specs=[TensorSpec("x", [1], torch.float32, resident="stacked")],
+                runtime_dir=str(tmp_path), config={"backend_type": "a5", "execution_mode": False},
+                persistent=True, dispatch_slots=2,
+            )
+        assert not result.passed and "dispatch_slots" in result.error
+        execute.assert_not_called()
 
     def test_runtime_dir_stepped_scalar_skips_requested_benchmark(
         self, tmp_path, monkeypatch, capsys,
@@ -3005,12 +3061,33 @@ class TestResidentPath:
         assert all(args[0] is state_handle for args, _cfg in dispatched)
         assert torch.equal(rt.payloads("alloc_stacked")[0][2], state_init)
 
+    @pytest.mark.parametrize("direction", ["out", "inout"])
+    def test_two_slot_rejects_shared_writable_resident_state_before_prepare(self, monkeypatch, direction):
+        prepared = []
+        dcp = _resident_dcp(_ResidentRT(), prepare_log=prepared)
+        specs = _stamped([TensorSpec("kv", [2, 4], torch.float32, resident="stacked")], {"kv": direction})
+        _stub_l3_helpers(monkeypatch)
+        with (
+            patch.dict(sys.modules, _resident_modules(dcp)),
+            pytest.raises(ValueError, match="writable resident.*kv"),
+        ):
+            _run_l3_resident(
+                dcp(), specs, {"kv": torch.zeros(2, 4)}, {}, benchmark_enabled=True,
+                persistent=True, dispatch_slots=2, **_RESIDENT_KWARGS,
+            )
+        assert not prepared
+
     def test_two_slot_outputs_are_registered_before_prepare_and_copy_with_grad_guard(
         self, monkeypatch,
     ):
+        events = []
+
         class _Handle:
+            def __init__(self, index):
+                self.index = index
+
             def result(self):
-                return None
+                events.append(("result", self.index))
 
         class _AsyncRT(_ResidentRT):
             def __init__(self):
@@ -3022,7 +3099,8 @@ class TestResidentPath:
                 output = args[0]
                 output.fill_(10 + len(self.submissions))
                 self.submissions.append(output)
-                return _Handle()
+                events.append(("submit", len(self.submissions)))
+                return _Handle(len(self.submissions))
 
         output_storage = torch.zeros(8, 8, dtype=torch.float32, requires_grad=True)
         output = output_storage.t()
@@ -3037,7 +3115,7 @@ class TestResidentPath:
                 inherited.extend(inherited_host_tensors or ())
                 return rt
 
-        monkeypatch.setenv("PYPTO_BENCH_ROUNDS", "2")
+        monkeypatch.setenv("PYPTO_BENCH_ROUNDS", "3")
         monkeypatch.setenv("PYPTO_BENCH_WARMUP", "1")
         _stub_l3_helpers(monkeypatch)
         dcp = _InheritedDCP()
@@ -3058,7 +3136,11 @@ class TestResidentPath:
                 **_RESIDENT_KWARGS,
             )
 
-        assert len(rt.submissions) == 2
+        assert events == [
+            ("submit", 1), ("submit", 2), ("result", 1),
+            ("submit", 3), ("result", 2), ("result", 3),
+        ]
+        assert rt.submissions[0] is rt.submissions[2]
         assert rt.submissions[0] is not rt.submissions[1]
         assert all(slot.is_shared() for slot in rt.submissions)
         assert all(slot.is_contiguous() and slot.device.type == "cpu" for slot in rt.submissions)
@@ -3066,7 +3148,7 @@ class TestResidentPath:
             any(entry.data_ptr() == slot.data_ptr() for entry in inherited)
             for slot in rt.submissions
         )
-        assert torch.equal(output, torch.full((8, 8), 11.0))
+        assert torch.equal(output, torch.full((8, 8), 12.0))
 
     def test_two_slot_submit_failure_drains_previously_accepted_handle(self, monkeypatch):
         class _Handle:

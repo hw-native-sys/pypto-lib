@@ -1014,6 +1014,57 @@ def _rank_submissions(loop: ast.For, index: str, round_index: str | None, column
     return submits
 
 
+def _group_rank_loop(
+    statements: list[ast.stmt], position: int, uses: Counter[str],
+) -> ast.For | None:
+    """Reduce the generated Group/fallback pair only when both submit the same rank arguments."""
+    if position < 2 or position + 1 >= len(statements):
+        return None
+    match statements[position - 2:position + 2]:
+        case [
+            ast.Assign(targets=[ast.Name(id=workers)], value=bounds),
+            ast.Assign(targets=[ast.Name(id=group)], value=ast.IfExp(
+                test=ast.Call(func=ast.Name(id="_can_group_chip_dispatch"),
+                              args=[ast.Name(id="orch"), ast.Name(id=source), ast.Name(id="tensors"), ast.Tuple()],
+                              keywords=[]),
+                body=ast.List(elts=[]), orelse=ast.Constant(value=None),
+            )),
+            ast.For(target=ast.Name(id=rank), iter=ast.Name(id=alias), body=[*bindings, branch], orelse=[]) as loop,
+            ast.If(test=guard, body=[publish], orelse=[]),
+        ] if source == alias == workers:
+            pass
+        case _:
+            return None
+
+    # No extra uses or rebindings of the range or accumulator are allowed.
+    if uses[workers] != 4 or uses[group] != 5 or "list" in (workers, group, rank):
+        return None
+    match branch:
+        case ast.If(
+            test=condition,
+            body=[ast.Expr(value=ast.Call(
+                func=ast.Name(id="_submit_chip"),
+                args=[ast.Name(id="orch"), chip, ast.Name(id=args), ast.Name(id="config"), ast.Name(id=worker)],
+                keywords=[],
+            )) as direct],
+            orelse=[append],
+        ) if worker == rank:
+            pass
+        case _:
+            return None
+    if (
+        ast.unparse(condition) != f"{group} is None"
+        or ast.unparse(append) != f"{group}.append(({args}, None))"
+        or ast.unparse(guard) != f"{group} is not None"
+        or ast.unparse(publish) != (
+            f"_submit_chip_group(orch, {ast.unparse(chip)}, {group}, config, workers=list({workers}))"
+        )
+        or not any(ast.unparse(stmt) == f"{args} = TaskArgs()" for stmt in bindings)
+    ):
+        return None
+    return ast.For(target=loop.target, iter=bounds, body=[*bindings, direct], orelse=[])
+
+
 def _is_collective_schedule(path: Path, world_size: int) -> bool:
     """Prove every chip dispatch in the generated entry occurs once on every rank."""
     if world_size < 2:
@@ -1031,7 +1082,11 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
     loop_writes = Counter(
         n.target.id for n in ast.walk(entry) if isinstance(n, ast.For) and isinstance(n.target, ast.Name)
     )
-    if any(writes[name] for name in ("world_size", "range", "_submit_chip", "_domain_provider", "orch")):
+    uses = Counter(n.id for n in names)
+    if any(writes[name] for name in (
+        "world_size", "range", "list", "_submit_chip", "_submit_chip_group",
+        "_can_group_chip_dispatch", "_domain_provider", "orch",
+    )):
         return False
     if any(n.id == "sub_ids" for n in names) or any(
         isinstance(n, (ast.Break, ast.Continue, ast.Return, ast.Try, ast.Raise, ast.NamedExpr))
@@ -1045,9 +1100,11 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
     columns: dict[str, str] = {}
     submits = 0
 
+    groups = 0
+
     def collect(stmts: list[ast.stmt], round_index: str | None = None) -> None:
-        nonlocal submits
-        for stmt in stmts:
+        nonlocal submits, groups
+        for position, stmt in enumerate(stmts):
             match stmt:
                 case ast.With(items=[ast.withitem(context_expr=ast.Call(func=func))]):
                     if ast.unparse(func) == "_domain_provider or orch.allocate_domain":
@@ -1066,11 +1123,14 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
                     # live round or reassigning an index breaks the proof.
                     if index == round_index or writes[index] != loop_writes[index]:
                         continue
-                    stop = _loop_stop(stmt)
+                    grouped = _group_rank_loop(stmts, position, uses) if isinstance(stmt.iter, ast.Name) else None
+                    stop = _loop_stop(grouped or stmt)
                     full_world = stop == world_size or (isinstance(stop, str) and stop in sizes)
-                    direct = _rank_submissions(stmt, index, round_index, columns) if full_world else 0
+                    direct = _rank_submissions(grouped or stmt, index, round_index, columns) if full_world else 0
                     if direct:
                         submits += direct
+                        if grouped is not None:
+                            groups += 1
                     elif round_index is None and isinstance(stop, int):
                         # The static round count may equal world_size. Prove
                         # coverage at the inner loop that submits the work.
@@ -1079,7 +1139,7 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
     # Window setup can have its own conditionals and loops. Only count direct,
     # unconditional submissions, then check that none were hidden elsewhere.
     collect(entry.body)
-    return submits > 0 and submits == sum(n.id == "_submit_chip" for n in names)
+    return submits > 0 and submits == uses["_submit_chip"] and groups == uses["_submit_chip_group"]
 
 
 _rank_start_lock = threading.RLock()
@@ -2341,11 +2401,19 @@ def _run_l3_resident(
     tensor_specs = [spec for spec in specs if isinstance(spec, TensorSpec)]
     resident_specs = [spec for spec in tensor_specs if spec.is_resident]
     output_specs = [s for s in tensor_specs if s.direction == "out" and not s.is_resident]
-    inout_specs = [s for s in tensor_specs if s.direction == "inout" and not s.is_resident]
-    if bench and dispatch_slots > 1 and inout_specs:
-        raise ValueError(
-            "dispatch_slots > 1 requires every InOut tensor to be resident"
-        )
+    if dispatch_slots == 2:
+        if not bench:
+            raise ValueError("dispatch_slots=2 requires a benchmark (PYPTO_BENCH=1)")
+        # PyPTO orders shared communication windows, not arbitrary resident handles.
+        # Cloning recurrent state would lose updates from the preceding dispatch.
+        writable = [s.name for s in resident_specs if s.direction != "in"]
+        if writable:
+            raise ValueError(
+                "dispatch_slots=2 cannot share writable resident state without ordered runtime support: "
+                + ", ".join(writable)
+            )
+        if any(s.direction not in ("in", "out") for s in tensor_specs):
+            raise ValueError("dispatch_slots=2 requires read-only inputs and slot-local pure outputs")
     slot_outputs = (
         [
             {
@@ -2849,6 +2917,14 @@ def _run_pipeline(
             execution_time=time.time() - start, work_dir=work_dir,
         )
 
+    if dispatch_slots not in (1, 2):
+        return _fail("dispatch_slots must be 1 or 2")
+    if dispatch_slots == 2 and not compile_only:
+        if not _bench_enabled() or not persistent:
+            return _fail("dispatch_slots=2 requires PYPTO_BENCH=1 and persistent=True")
+        if not any(s.is_resident for s in tensor_specs) and window_sources is None:
+            return _fail("dispatch_slots=2 requires a prepared L3 worker with resident tensors or windows")
+
     compile_state: Any = None
     try:
         cfg = normalize_config(config)
@@ -2924,13 +3000,19 @@ def _run_pipeline(
         )
 
     benchmark_enabled = device_dispatch is None and _bench_enabled()
+    if dispatch_slots == 2 and device_dispatch is not None:
+        return _fail("dispatch_slots=2 is unavailable through one-shot device dispatch")
     if benchmark_enabled and _rank_start_supported(compiled, cfg) is False:
+        if dispatch_slots == 2:
+            return _fail("dispatch_slots=2 requires a uniform all-rank dispatch for the start gate")
         # Keep correctness coverage for partial or dependent rank schedules,
         # but never publish a multi-card timing without a common start.
         print("[RUN] benchmark skipped: no uniform all-rank dispatch for the start gate", flush=True)
         benchmark_enabled = False
     stepped = sorted(n for n, s in scalar_specs_eff.items() if s.has_benchmark_step)
     if benchmark_enabled and runtime_dir is not None and stepped:
+        if dispatch_slots == 2:
+            return _fail("dispatch_slots=2 cannot replay stepped scalars from runtime_dir")
         print(
             "[RUN]   benchmark skipped: runtime_dir replay cannot prove stepped "
             f"scalar(s) {stepped} reach the kernel; recompile to benchmark",
@@ -2976,6 +3058,8 @@ def _run_pipeline(
                 )
             except (AssertionError, ValueError) as e:
                 return _fail(str(e))
+        if dispatch_slots == 2 and bench is None:
+            return _fail("dispatch_slots=2 benchmark produced no timing samples")
         return _pass(bench)
 
     with _Stage("runtime"):
