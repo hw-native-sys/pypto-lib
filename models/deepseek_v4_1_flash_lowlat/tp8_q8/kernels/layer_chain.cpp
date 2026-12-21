@@ -95,6 +95,69 @@ __aicore__ inline void read_row_scales(int dst, bytes src) {
     copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)(uint64_t)dst, (__gm__ uint16_t *)src, 0, Pairs * 2, 0,
                                 Pairs, 8, 0, false);
 }
+
+#if !defined(SWA_ENTRY) && !defined(DRAFT_ENTRY)
+// Keep the leading K strip in unused L1. Its last L0B read releases
+// the overlapping packet of selected keys. The remaining K strip and
+// scales reuse areas of the previous projection above the new X.
+constexpr int QueryK = 1280, QueryWidth = 128, HeadK = 512, TailK = QueryK - HeadK;
+constexpr int FirstQB = 512 * 1024 - HeadK * QueryWidth;
+constexpr int TailQB = 5120 * 16 + 5120 / 2 + 5120 * 64 / 32;
+constexpr int ScaleQB = QueryK * 16 + QueryK / 2;
+static_assert(TailQB + 5120 * 64 <= FirstQB);
+static_assert(TailQB + TailK * QueryWidth <= online::BankStride);
+static_assert(ScaleQB + QueryK * 4 <= TailQB && HeadK == 2 * 256);
+static_assert(online::BankStride + online::Bank == 512 * 1024);
+
+template <bool First> __aicore__ inline void read_query(args_t q, int group) {
+    constexpr int rows = First ? HeadK : TailK;
+    auto src = arg(q, 2) + QueryK * QueryWidth * group + (First ? 0 : HeadK * 32);
+    copy_gm_to_cbuf_align_v2((block)(uint64_t)(First ? FirstQB : TailQB), src, 0, 4, rows * 32, 0, 0,
+                             false, 6, QueryK * 32, rows * 32);
+}
+__aicore__ inline void read_query_scale(args_t q, int group) {
+    to_l1(ScaleQB, arg(q, 3) + group * (QueryK * 4), QueryK * 4);
+}
+template <bool First> __aicore__ inline void weight_b(int i, int b) {
+    constexpr int rows = First ? HeadK : TailK;
+    const int n = First ? i : i - HeadK / 256;
+    load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)(uint64_t)(First ? FirstQB : TailQB),
+                    n * 16, 0, 16, 4, rows / 16, 8, true);
+    load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)ScaleQB, 0, i * 4, 8, 4, QueryK / 64, 4);
+}
+__aicore__ inline void staged_query(args_t q, int group, args_t attn) {
+    SetLoop3Para();
+    read_query_scale(q, group);
+    read_query<false>(q, group);
+    order<PIPE_MTE2, PIPE_MTE1>(5);
+    weight_b<true>(0, 0);
+    weight_b<true>(1, 32768);
+    recv2<PIPE_MTE2>(4);
+    set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
+    copy_gm_to_cbuf_multi_nd2nz((block)0, arg(q, 0), 0, QueryK, 0, 8, QueryK, 0, false);
+    to_l1(QueryK * 16, arg(q, 1), QueryK / 2);
+    order<PIPE_MTE2, PIPE_MTE1>();
+
+    // Both leading K256 panels now reside in L0B. Their L1 bytes
+    // can receive the selected keys while the five MADs run.
+    order<PIPE_MTE1, PIPE_MTE2>(6);
+    to_l1(online::BankStride, (bytes)(arg<uint16_t>(attn, 2) + group * (online::Bank / 2)), online::Bank);
+    for (int i = 0; i < QueryK / 256; ++i) {
+        int p = i & 1, a = p * 4096, b = p * 32768;
+        if (i >= 2)
+            take<PIPE_M, PIPE_MTE1>(p);
+        a_panel<256>(a, i * 4096, QueryK * 16 + i * 128);
+        if (i >= 2)
+            weight_b<false>(i, b);
+        order<PIPE_MTE1, PIPE_M>(p);
+        dot<256, 128>(0, a, b, !i);
+        if (i + 2 < QueryK / 256)
+            signal<PIPE_M, PIPE_MTE1>(p);
+    }
+    order<PIPE_M, PIPE_FIX>();
+}
+#endif
+
 template <int K, int N, int Step> __aicore__ inline void load_weight(int i, int b) {
     constexpr int Sw = K * 16 + K / 2, Weight = Sw + K * N / 32;
     load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)Weight, i * (Step / 16), 0, Step / 16,
@@ -162,7 +225,7 @@ __aicore__ inline void panel(bytes x, bytes sx, bytes w, bytes sw, int tile, boo
 
 // The previous FFN's cube work has drained. L1 belongs to the next
 // layer while the old vector cohort still rounds W2 and performs TP.
-__aicore__ inline void next_panel(args_t qkv, args_t hc, int group) {
+__aicore__ inline void next_panel(args_t qkv, args_t hc, int group, bool ahead) {
     SetLoop3Para();
     if (group < 28) {
         constexpr int K = 5120, N = 64, Sw = K * 16 + K / 2, Weight = Sw + N * K / 32;
@@ -176,6 +239,14 @@ __aicore__ inline void next_panel(args_t qkv, args_t hc, int group) {
         for (int i = 0; i < early_hc::NW; ++i)
             early_hc::load_w(w, i);
     }
+#if !defined(SWA_ENTRY) && !defined(DRAFT_ENTRY)
+    // A continuation that crosses a refresh boundary has its own
+    // query producer. The HC cores already use the entire L1.
+    if (ahead && group < 28)
+        read_query<true>(qkv + 2 * FrameSlots, group);
+#else
+    (void)ahead;
+#endif
 }
 
 template <int Experts = 384> __aicore__ inline void gate(args_t a, int tile) {
@@ -590,8 +661,15 @@ __aicore__ inline void layer(args_t frame, int group, int lane, bool first_layer
             mark(time, 2);
             auto query = op(frame, 3);
             set_ctrl(mxctrl);
-            panel<1280, 128, 256, 4>(arg(query, 0), arg(query, 1), arg(query, 2), arg(query, 3), group, false,
-                                     window_only || draft ? nullptr : op(frame, 5));
+#if !defined(SWA_ENTRY) && !defined(DRAFT_ENTRY)
+            if (group < 28) {
+                staged_query(query, group, op(frame, 5));
+            } else
+#endif
+            {
+                panel<1280, 128, 256, 4>(arg(query, 0), arg(query, 1), arg(query, 2), arg(query, 3), group,
+                                         false, window_only || draft ? nullptr : op(frame, 5));
+            }
             dense::post<128>();
             pipe_barrier(PIPE_ALL);
             recv2<PIPE_S>(3);
@@ -861,7 +939,7 @@ __aicore__ inline void layer(args_t frame, int group, int lane, bool first_layer
     fold_release<2, 3>(next && (!draft || worker < 56), true);
 #else
     if (next)
-        next_panel(op(frame + Pitch, 1), op(frame + Pitch, 6), group);
+        next_panel(op(frame + Pitch, 1), op(frame + Pitch, 6), group, next == 1);
     recv2<PIPE_S>(3);
 #endif
     mark(time, 15);
