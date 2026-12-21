@@ -1,5 +1,6 @@
 #include <array>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 
 #include "golden/rank_start_state.h"
@@ -21,7 +22,7 @@ int main() {
 
     golden::DeviceGateRun retiring{};
     assert(runs.find(1, &retiring));
-    const size_t first_slot = (retiring.local_address - 0x1000) / 0x200;
+    const std::size_t first_slot = (retiring.local_address - 0x1000) / 0x200;
     assert(results[first_slot][0] == retiring.epoch);
     assert(results[first_slot][1] == retiring.epoch);
     assert(runs.retire(1));
