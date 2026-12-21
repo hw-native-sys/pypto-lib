@@ -521,11 +521,12 @@ def _lm_head_select_rows(
     selected_rows: pl.Scalar[pl.INDEX],
     storage_rows: pl.Scalar[pl.INDEX],
     pad: pl.constexpr,
+    ready: pl.Scalar[pl.TASK_ID],
 ):
     hidden_rows = pl.tensor.dim(hidden_states, 0)
     selected_hidden = pl.create_tensor([storage_rows, D], dtype=pl.BF16)
     workers = pl.min(storage_rows, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="lm_head_select_rows") as selected_ready:
+    with pl.spmd(workers, name_hint="lm_head_select_rows", deps=[ready]) as selected_ready:
         block = pl.tile.get_block_idx()
         for row in pl.range(block, storage_rows, pl.tile.get_block_num()):
             if pad:
@@ -586,7 +587,9 @@ def lm_head_project(
     row_blocks = (rows + row_tile - 1) // row_tile
     storage_rows = row_blocks * row_tile
     # Fill the last M tile so the pipe splits it at the same row on both cores.
-    selected_hidden, _ = _lm_head_select_rows(hidden_states, logit_row_indices, rows, storage_rows, pad=True)
+    selected_hidden, _ = _lm_head_select_rows(
+        hidden_states, logit_row_indices, rows, storage_rows, pad=True, ready=pl.system.task_invalid(),
+    )
     panels = (VOCAB + column_tile - 1) // column_tile
     blocks = row_blocks * panels
     workers = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2)
@@ -640,7 +643,7 @@ def lm_head_project(
 
 
 @pl.jit.inline(auto_scope=False)
-def lm_head(
+def lm_head_after(
     hidden_states: pl.Tensor,
     lm_head_weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
     logit_row_indices: pl.Tensor,
@@ -651,6 +654,7 @@ def lm_head(
     logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
     rank: pl.Scalar[pl.INT32],
     num_rows: pl.constexpr,
+    ready: pl.Scalar[pl.TASK_ID],
 ):
     """Project indexed hidden rows with local or TP-sharded weights."""
     selected_rows = pl.tensor.dim(logits, 0)
@@ -707,7 +711,7 @@ def lm_head(
         group_base = rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE
         tp_rank = rank % LM_HEAD_TP_SIZE
         selected_hidden, selected_ready = _lm_head_select_rows(
-            hidden_states, logit_row_indices, selected_rows, selected_rows, pad=False,
+            hidden_states, logit_row_indices, selected_rows, selected_rows, pad=False, ready=ready,
         )
         pl.static_assert(num_rows % HIDDEN_OWNER_ROW_TILE == 0, "LM-head owner rows must fill complete interleaved stripes")
         row_tiles = selected_rows // HIDDEN_OWNER_ROW_TILE
@@ -856,6 +860,27 @@ def lm_head(
             # sampling does not read stale arena memory.
             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
             pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.S, 0)
+
+
+@pl.jit.inline(auto_scope=False)
+def lm_head(
+    hidden_states: pl.Tensor,
+    lm_head_weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+    logit_row_indices: pl.Tensor,
+    logits: pl.Tensor,
+    hidden_window: pld.DistributedTensor,
+    hidden_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+    logits_window: pld.DistributedTensor,
+    logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+    num_rows: pl.constexpr,
+):
+    """Project indexed hidden rows with local or TP-sharded weights."""
+    lm_head_after(
+        hidden_states, lm_head_weight, logit_row_indices, logits,
+        hidden_window, hidden_done, logits_window, logits_done,
+        rank, num_rows, pl.system.task_invalid(),
+    )
 
 
 @pl.jit.inline(auto_scope=False)
