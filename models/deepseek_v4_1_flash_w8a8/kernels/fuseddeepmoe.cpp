@@ -23,7 +23,7 @@
  * THE SOFTWARE.
  */
 
-// A3 W8A8 Decode FusedMoE kernel, adapted from openEuler UMDK e3363810 (dav_c220, CANN 9.0.0)
+// A3 W8A8 Decode FusedDeepMoE kernel, adapted from openEuler UMDK e3363810 (dav_c220, CANN 9.0.0)
 // with native Ascend C Cube/Vector primitives (zero third-party library dependencies):
 // https://gitcode.com/openeuler/umdk/commit/e3363810eb140f68f67689e80905dd82173b3ff7
 //

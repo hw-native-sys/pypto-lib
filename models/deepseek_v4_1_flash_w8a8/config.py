@@ -44,7 +44,7 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
     capacity = DECODE_INPUT_MAX_TOKENS if decode_capacity is None else decode_capacity
     if capacity not in DECODE_CAPACITIES or request_slots > capacity:
         raise ValueError("decode_capacity must cover the request slots and be one of " + str(DECODE_CAPACITIES))
-    # FusedMoE requires native Ascend INT8 NZ routed weights (shared with Prefill in the same process).
+    # FusedDeepMoE requires native Ascend INT8 NZ routed weights (shared with Prefill in the same process).
     packed = fused_moe or (tp, request_slots) in ((2, 4), (4, 8))
     if _bound and (
         fused_moe != FUSED_MOE
