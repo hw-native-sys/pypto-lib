@@ -177,7 +177,10 @@ def publish(state, suite, source, *, operation="preview"):
         info = tracking_revisions(home, suite, source.parent / "latest.json")
     else:
         info = dict(revisions(home, suite), version_mode=mode)
-    rows, files = bundle(suite, source, info)
+    # A fixed measurement may predate the exporter. Its trace is still
+    # interpreted by the independently pinned tracking toolchain.
+    exporter = home / "env.sh" if mode == "latest" else state / "tracking/shared.sh"
+    rows, files = bundle(suite, source, info, env=exporter)
     sources = list((source / "ep64").glob("gb*.json")) if suite == "throughput" else [source / "results.json"]
     dates = [datetime.fromtimestamp(p.stat().st_mtime, BEIJING) for p in sources]
     require(len(dates) == (6 if suite == "throughput" else 1) and len({d.date() for d in dates}) == 1,

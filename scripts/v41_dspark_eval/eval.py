@@ -1459,6 +1459,7 @@ def _check_perf_slots(initial: torch.Tensor, final: torch.Tensor, accepted: torc
 def run_single_batch_perf(
     *,
     global_batch: int,
+    trace_root: Path | None = None,
     ep_mode: int = 64,
     hbm_gib_per_card: int = DEFAULT_HBM_GIB_PER_CARD,
     eplb: bool | None = None,
@@ -1610,7 +1611,6 @@ def run_single_batch_perf(
                               "Slot 1 is inactive. Every round checks for unintended commits."))
     from pypto.runtime.bench import (
         _STRACE_LOG_LEVEL,
-        _capture_fd_stderr,
         _parse_stats_from_strace,
     )
     from pypto.runtime.log_config import configure_log, current_level
@@ -1670,10 +1670,11 @@ def run_single_batch_perf(
     prior_level = current_level()
     configure_log(_STRACE_LOG_LEVEL)
     try:
-        with tempfile.TemporaryDirectory(prefix="v41-perf-strace-") as tmp_dir:
-            strace_log = Path(tmp_dir) / "strace.log"
+        from scripts.v41_dspark_eval.host_log import throughput_log, timing_log
+
+        with throughput_log(trace_root, per_rank_batch) as strace_log:
             try:
-                with _capture_fd_stderr(strace_log):
+                with timing_log(strace_log):
                     session = StandaloneDSparkSession(
                         artifact_dir,
                         devices=devices,
@@ -1768,6 +1769,7 @@ def run_single_batch_perf(
 
             LOG.detail("TIMING", t("解析设备轨迹，按逻辑卡序聚合各轮调度。", "Parsing device traces by logical rank and measured round."))
             log_text = strace_log.read_text(encoding="utf-8", errors="replace")
+            case_info["trace_sha256"] = hashlib.sha256(strace_log.read_bytes()).hexdigest()
             stats = _parse_stats_from_strace(log_text, rounds=rounds, warmup=warmup, distributed=True)
             strace_timing = extract_per_rank_device_ms(
                 stats, warmup=warmup, rounds=rounds, log_text=log_text, devices=devices,
@@ -4278,6 +4280,8 @@ def _run_perf_request(request: dict[str, Any]) -> dict[str, Any]:
     for key in ("model_dir", "workdir", "prepacked_dir", "artifacts_root", "snapshot_dir"):
         if kwargs[key] is not None:
             kwargs[key] = Path(kwargs[key])
+    if "trace_root" in kwargs:
+        kwargs["trace_root"] = Path(kwargs["trace_root"])
     return run_single_batch_perf(**kwargs)
 
 
@@ -4378,8 +4382,9 @@ def _cmd_perf(args: argparse.Namespace) -> int:
         else:
             LOG.info("PERF", f"[{idx}/{len(cases)}] " + LOG.text("启动测量  ", "Starting measurement  ")
                      + f"{_ep_label(asdict(case))}  ·  B{case.per_rank_batch} · GB{case.global_batch}")
+            invocation = dict(request, trace_root=str(out_dir / "tasks"))
             if len(cases) == 1:
-                result = _run_perf_request(request)
+                result = _run_perf_request(invocation)
             else:
                 case_dir.mkdir(parents=True, exist_ok=True)
                 with tempfile.TemporaryDirectory(dir=case_dir) as tmp:
@@ -4389,7 +4394,7 @@ def _cmd_perf(args: argparse.Namespace) -> int:
                         env["PYPTO_SERVING"] = str(sdir)
                     subprocess.run([
                         sys.executable, str(Path(__file__).resolve()), "_perf_worker",
-                        "--request", json.dumps(request), "--result-json", str(output),
+                        "--request", json.dumps(invocation), "--result-json", str(output),
                     ], check=True, env=env)
                     result = load_json(output)
             result.update(run_identity=identity, input_identity=input_identity, environment_identity=environment_identity,

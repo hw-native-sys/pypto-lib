@@ -305,9 +305,10 @@ def _run(args):
         if startup and "prewarm_config" in inspect.signature(startup).parameters:
             stack.enter_context(worker_capacity_at_init())
         records = run_cases(model, compiled, config, cases, pack, checkpoint, trace, check_replay=args.check_replay)
+    digest = hashlib.sha256(trace.read_bytes()).hexdigest()
     for row in records:
         row.update(
-            format=RESULT, **scenario_fields(), stage=args.command, devices=args.device, trace=trace.name,
+            trace_sha256=digest, format=RESULT, **scenario_fields(), stage=args.command, devices=args.device, trace=trace.name,
             **selected, simpler_commit=plan["simpler_commit"],
             build_id=key, weight_id=plan.get("weight_id"),
             engram_storage=storage,

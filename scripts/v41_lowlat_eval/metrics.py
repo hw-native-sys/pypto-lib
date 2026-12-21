@@ -22,7 +22,8 @@ _TP_SIZES = (2, 4, 8)
 @contextmanager
 def capture_trace(path: Path):
     """Capture native stderr around worker creation, all steps and worker shutdown."""
-    from pypto.runtime.bench import _STRACE_LOG_LEVEL, _capture_fd_stderr
+    from pypto.runtime.bench import _STRACE_LOG_LEVEL
+    from scripts.v41_dspark_eval.host_log import timing_log
     from pypto.runtime.log_config import configure_log, current_level
 
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -32,7 +33,7 @@ def capture_trace(path: Path):
     os.environ[key] = "1"
     try:
         configure_log(_STRACE_LOG_LEVEL)
-        with _capture_fd_stderr(path):
+        with timing_log(path):
             yield
     finally:
         if previous is None:

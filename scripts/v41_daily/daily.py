@@ -67,8 +67,9 @@ def preflight(state, suite, work, mode="fixed", *, prepare=False):
 
 
 @contextmanager
-def warmed(state, suite, work, deadline):
-    inputs = json.loads(read(state / "inputs.json"))
+def warmed(state, suite, work, deadline, mode="fixed"):
+    paths = deployment(state, mode) / "inputs.json"
+    inputs = json.loads(read(paths if paths.exists() else state / "inputs.json"))
     ready = work / f"{suite}.ready"
     argv = [sys.executable, "-u", Path(__file__).with_name("warm.py"), suite, "--ready", ready,
             "--timeout", str(max(1, deadline - time.monotonic())), "--checkpoint", inputs["checkpoint"],
@@ -146,7 +147,7 @@ def measure(state, suite, work, budget, mode):
     home, source = deployment(state, mode) / suite, work / suite
     preflight(state, suite, work, mode, prepare=True)
     deadline = time.monotonic() + budget
-    with warmed(state, suite, work, deadline) as gate:
+    with warmed(state, suite, work, deadline, mode) as gate:
         board = ["bash", home / "board.sh", "perf", source]
         groups = ("8,16", "32,64", "128,256") if suite == "throughput" else ("",)
         for batches in groups:

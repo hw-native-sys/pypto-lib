@@ -21,6 +21,8 @@ import socket
 from statistics import median
 from zoneinfo import ZoneInfo
 
+from host_report import add_swimlanes, collect
+
 SUITES = ("throughput", "lowlat")
 BATCHES = (8, 16, 32, 64, 128, 256)
 CONTEXTS = (16384, 131072)
@@ -89,7 +91,8 @@ def _throughput(folder, versions):
     logs, rows, identities, hosts = {}, [], set(), {raw["environment"]["hostname"]}
     for batch, entry, exported in zip(BATCHES, entries, csv_rows, strict=True):
         row = json.loads(read(folder / "ep64" / f"gb{8 * batch}.json"))
-        require(row["run_identity"] == entry["run_identity"] and row["strace"] == entry["strace"],
+        require(row["run_identity"] == entry["run_identity"] and row["strace"] == entry["strace"]
+                and row.get("trace_sha256") == entry.get("trace_sha256") and row["devices"] == entry["devices"],
                 "Measured case and report differ")
         expected = dict(status="measured", ep_mode=64, physical_ep=8, equivalent_ep=True, eplb=True,
                         per_rank_batch=batch, global_batch=8 * batch, routing_mode="balanced",
@@ -176,14 +179,12 @@ def _lowlat(folder, versions):
     return rows, records, read(folder / "report.md"), read(folder / "report.csv"), display[start.start():end.end()]+"\n", ()
 
 
-def bundle(suite, folder, versions):
+def bundle(suite, folder, versions, *, env):
     rows, raw, md, csv_text, screen, hosts = (_throughput if suite == "throughput" else _lowlat)(folder, versions)
     require(len(list(csv.DictReader(io.StringIO(csv_text)))) == (6 if suite == "throughput" else 4),
             "Wrong number of report CSV rows")
-    files = {"report.md": md, "report.csv": csv_text, "raw.json": encode(raw), "display.log": screen,
-             "versions.json": encode(versions)}
-    files = {name: clean(value, hosts) for name, value in files.items()}
-    json.loads(files["raw.json"])
+    files = {"report.md": md, "report.csv": csv_text, "display.log": screen, "versions.json": encode(versions)}
+    samples = []
     if suite == "throughput":
         data = read(folder / "verified-traces.csv")
         samples = list(csv.DictReader(io.StringIO(data)))
@@ -201,7 +202,12 @@ def bundle(suite, folder, versions):
                                      and r["rank"] == rank) for rank in RANKS) / 1000
                 require(abs(fastest - expected) < 0.0001, f"B{b} trace and report medians differ")
         files["samples.csv"] = clean(data)
-    return rows, files
+    timelines = collect(suite, folder, raw, env, samples)
+    metrics = add_swimlanes(files, suite, raw, timelines)
+    files["raw.json"] = encode(raw)
+    files = {name: clean(value, hosts) for name, value in files.items()}
+    json.loads(files["raw.json"])
+    return [(*row, *extra) for row, extra in zip(rows, metrics, strict=True)], files
 
 
 def link(name, repo, revision):
@@ -217,16 +223,22 @@ def comment(suite, rows, versions, base, measured):
     name = "高吞吐 · 128K · 等效 EP64" if high else "低延迟 · TP8 · Batch 1"
     scenario = "K=3 · 平均接受 3.5 · EPLB · 均衡路由" if high else "K=7 · 固定接受 5"
     lines = [MARKER.format(suite=suite), f"### {name}", "", f"{when} 北京时间 · 8 × A5 · 真实权重与 KV 回放 · {scenario}", ""]
+    images = []
+    for row in rows:
+        key = f"B{row[0]}" if high else row[0]
+        stem = f"{base}/host-{key.lower()}"
+        images += [f"**{key}** · [大图]({stem}.svg) · [Perfetto JSON]({stem}.json?raw=1)",
+                   "", f"![{key} Host 泳道图]({stem}.svg?raw=1)", ""]
     if high:
-        lines += ["| B/卡 | GB | AICore ms | Device ms | ms/token | tok/s/用户 | tok/s/卡 | tok/s/8卡 |",
-                  "|---:|---:|---:|---:|---:|---:|---:|---:|"]
-        for batch, gb, core, device, tpot, user, card in rows:
-            lines.append(f"| {batch} | {gb} | {core:.4f} | {device:.4f} | {tpot:.4f} | {user:,.2f} | {card:,.2f} | {8 * card:,.2f} |")
+        lines += ["| B/卡 | GB | AICore ms | Device ms | 步间隔 ms | ms/token | tok/s/用户 | tok/s/卡 | tok/s/8卡 |",
+                  "|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for batch, gb, core, device, tpot, user, card, gap, _, _ in rows:
+            lines.append(f"| {batch} | {gb} | {core:.4f} | {device:.4f} | {gap:.4f} | {tpot:.4f} | {user:,.2f} | {card:,.2f} | {8 * card:,.2f} |")
         note = "每步时延取各卡中位数的最小值，速率按该 Device 值折算。原报告另列慢卡口径。"
     else:
-        lines += ["| 上下文 | AICore ms | Device ms | 整组 TPOT ms | 单请求 tok/s |", "|---:|---:|---:|---:|---:|"]
-        for context, core, device, tpot, rate in rows:
-            lines.append(f"| {context} | {core:.3f} | {device:.3f} | {tpot:.3f} | {rate:,.2f} |")
+        lines += ["| 上下文 | AICore ms | Device ms | 步间隔 ms | 整组 TPOT ms | 单请求 tok/s |", "|---:|---:|---:|---:|---:|---:|"]
+        for context, core, device, tpot, rate, gap, _, _ in rows:
+            lines.append(f"| {context} | {core:.3f} | {device:.3f} | {gap:.3f} | {tpot:.3f} | {rate:,.2f} |")
         note = "每步时延取各卡中位数的最小值，整组 TPOT 和速率按每步最慢卡的 Device 耗时计算。"
     latest = versions.get("version_mode") == "latest"
     repo = "hw-native-sys/pypto-lib" if high or latest else "lwDavid/pypto-lib"
@@ -240,7 +252,13 @@ def comment(suite, rows, versions, base, measured):
     parts.append(link("Serving", "hw-native-sys/pypto-serving", serving["pypto_serving"]))
     parts.append(link("KV 模型", "hw-native-sys/pypto-lib", serving["pypto_lib"]))
     samples = "samples.csv" if high else "raw.json"
-    lines += ["", note, "", " · ".join(parts), "", f"CANN {versions['cann']} · PTOAS {versions['ptoas']} · "
+    ahead, total = sum(row[-2] for row in rows), sum(row[-1] for row in rows)
+    lines += ["", note, "",
+              "步间隔按同卡本步结束到下一步开始计算，每步取八卡最大值，再取中位数。排除预热及跨场景间隔。"
+              f"下一步开始提交早于上一步八卡全部完成的次数为 **{ahead}/{total}**。"
+              "间隔包含回读、校验和调度，不能单独判定卡内异步执行。",
+              "", "<details>", "<summary>Host 泳道图 · 展开查看所有场景</summary>", "", *images, "</details>", "",
+              " · ".join(parts), "", f"CANN {versions['cann']} · PTOAS {versions['ptoas']} · "
               f"[Raw report]({base}/report.md) · [逐卡样本]({base}/{samples}) · [Display]({base}/display.log) · "
-              f"[完整版本]({base}/versions.json)"]
+              f"[步间隔明细]({base}/host-gaps.csv) · [完整版本]({base}/versions.json)"]
     return clean("\n".join(lines))

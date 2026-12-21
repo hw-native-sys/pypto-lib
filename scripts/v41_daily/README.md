@@ -21,6 +21,43 @@ suite that failed and leave its previous measurement visible.
 | Throughput | 128K, equivalent EP64, balanced EPLB, K=3, 3.5 tokens per step, B8/16/32/64/128/256 per card, 3+10 steps | Minimum per-rank median. Rates use this Device wall time. The raw suite report also shows slowest-rank results. |
 | Lowlat | TP8, batch one, 16K and 128K with separate real snapshots, K=7, fixed five tokens, 10+100 steps | Minimum per-rank median. Group TPOT uses the sum of step maxima divided by 500 tokens. |
 
+## Host swimlanes and gaps between decode steps
+
+Both PR comments and both published reports require one Host swimlane
+per case. Open the Host section of a comment for the inline SVGs. Each
+figure shows all measured steps and four consecutive steps in detail.
+Download the adjacent JSON and open it in Perfetto to zoom into any
+step. The public trace uses relative time and logical tracks for Submit,
+Dispatch, Native Prepare, Device execution and Complete. Its track IDs
+are synthetic. Actual OS IDs and raw log attributes stay private.
+
+1. The two drivers set TIMING and `SIMPLER_DEVICE_STRACE_ENABLE=1`
+   before creating workers. With file logging they bind a fresh Host
+   directory and preserve stderr and the flushed process logs together.
+   They keep the original wall timing and acceptance checks.
+2. After the allocation ends, [the publisher](publish.py) verifies the
+   samples and runs the Simpler [Host Swimlane workflow](https://github.com/hw-native-sys/simpler/blob/a8e2a4e567980bdd4c871999019489a92f85188c/.claude/skills/host-swimlane/SKILL.md).
+   In the selected runtime environment the equivalent command is
+   `python -m simpler_setup.tools.host_trace "$LOG" --runtime host_build_graph -o HostTrace.json`.
+   The full Perfetto traces and physical thread identities remain in
+   `OUT/host-traces/`. Fixed mode uses the tracking exporter to read
+   the archived runtime format. Missing cycle markers, ambiguous flows,
+   incomplete captures or mismatched device samples block publication.
+3. [Trace validation](trace_data.py) joins each worker and invocation
+   to its recorded dispatch. On each rank the gap in milliseconds is
+   `1000 * (next.start_cycle - current.end_cycle) / counter_frequency_hz`.
+   Each transition contributes its largest gap over eight devices.
+   Report the median across 9 transitions per batch or 99 per context.
+   Exclude warmup and never join different batches or prompt lengths.
+   Device placement on the Host axis is approximate. The gap itself
+   uses one device counter and does not depend on that placement.
+4. `publication/host-gaps.csv` includes the eight gaps and a signed
+   Host delta in microseconds. A negative delta means the first Submit
+   of the next step began before the previous last Complete ended.
+   This tests advance submission across steps. Readback, validation,
+   state updates and scheduling all contribute to the observed gap.
+   It cannot establish whether work inside one step is asynchronous.
+
 ## Host contract
 
 Keep the state directory private. Each suite has an isolated, clean
@@ -79,7 +116,10 @@ deployment host the following interfaces are used.
   verifies all measured steps and regenerates the report for comparison.
 - `inputs.json` maps `checkpoint`, `throughput` and `lowlat` to the shared
   original checkpoint, the checkpoint-specific packed weight directory and
-  the real TP8 weight pack, respectively.
+  the real TP8 weight pack, respectively. When a tracking site selects
+  verified read-only replicas, put the same selected paths used by the
+  workers in `tracking/inputs.json` for the warmer. Fixed mode always
+  reads the original paths.
 - `comments.json` maps `throughput` and `lowlat` to integer GitHub issue
   comment IDs. Only the original author's marked comments on the open PR
   are eligible. The scheduler cannot create or delete comments.
@@ -100,8 +140,9 @@ It writes the proposed body to `OUT/publication/comment.md`. Create the two
 top-level comments once from the generated bodies, preserving their HTML
 markers, and save their IDs. Links include immutable commit SHAs.
 The files include the original report, timing samples, versions and the
-terminal display with local paths and host details redacted. Raw device
-traces, prompts, KV, weights, build outputs and credentials stay private.
+terminal display with local paths and host details redacted. The upload adds an SVG and a sanitized Perfetto JSON per case,
+plus the transition CSV. Raw Host and device traces, prompts, KV,
+weights, build outputs and credentials stay private.
 
 ## Scheduled operation
 

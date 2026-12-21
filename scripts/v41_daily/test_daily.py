@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import daily
 import publish
 import reports
+from test_swimlane import steps
 
 
 class DailyTests(unittest.TestCase):
@@ -98,6 +99,25 @@ class DailyTests(unittest.TestCase):
                 os.umask(mask)
             measure.assert_not_called()
 
+    def test_comment_swimlanes(self):
+        pins = {k: "a"*40 for k in ("driver", "pypto", "pypto_lib", "simpler", "pto_isa", "pypto_serving")}
+        info = dict(**pins, serving=pins, cann="9.3", ptoas="0.80", version_mode="latest")
+        base = "https://github.com/example/repository/blob/" + "a"*40
+        for suite, rows, label, early in (
+            ("throughput", [(8, 64, 7., 8., 2., 500., 4000., 3.25, 4, 9)], "b8", "4/9"),
+            ("lowlat", [("128K", 7., 8., 2., 500., 3.25, 0, 99)], "128k", "0/99"),
+        ):
+            body = reports.comment(suite, rows, info, base, 1_800_000_000)
+            self.assertIn("步间隔 ms", body)
+            self.assertIn("3.250", body)
+            self.assertIn(early, body)
+            self.assertIn(f"]({base}/host-{label}.svg?raw=1)", body)
+            self.assertIn(f"]({base}/host-{label}.json?raw=1)", body)
+            self.assertIn(f"]({base}/host-gaps.csv)", body)
+            header, line, values = [s for s in body.splitlines() if s.startswith("|")]
+            self.assertEqual(header.count("|"), line.count("|"))
+            self.assertEqual(header.count("|"), values.count("|"))
+
     def test_local_git_history(self):
         remote = self.root / "remote.git"
         subprocess.run(["git", "init", "--bare", "-q", remote], check=True)
@@ -114,14 +134,14 @@ class DailyTests(unittest.TestCase):
         (self.root / "lowlat.log").write_text("TP8 · real · A5\nReport · test\n")
         (raw / "report.md").write_text("# Measurement")
         csv_text = StringIO()
-        csv.writer(csv_text).writerows([["Case"], [1], [1], [2], [2]])
+        csv.writer(csv_text).writerows([["prompt_tokens"], [16384], [16384], [131072], [131072]])
         (raw / "report.csv").write_text(csv_text.getvalue())
         versions = dict(pypto_lib="a", simpler="b", checkpoint_identity="ckpt", build_id="ready",
                         snapshot_ids={"16384": "short", "131072": "long"})
         data = []
         for n in reports.CONTEXTS:
             clocks = ("aicore_wall_us", "device_wall_us")
-            data.append(dict(tp=8, mode="real", stage="perf", prompt_tokens=n, warmup=10, rounds=100, rank=0,
+            data.append(dict(tp=8, devices=list(range(8)), mode="real", stage="perf", prompt_tokens=n, warmup=10, rounds=100, rank=0,
                              request=0, temperature=0, seed=0, top_p=1, model_revision="a", simpler_commit="b",
                              checkpoint_identity="ckpt", build_id="ready", snapshot_id=versions["snapshot_ids"][str(n)],
                              engram_storage="device", batch=1, verify_width=8, draft_tokens=7, fixed_accept=5,
@@ -131,12 +151,25 @@ class DailyTests(unittest.TestCase):
                                                                 for name in clocks}}))
         path = raw / "results.json"
         path.write_text(json.dumps(data))
-        rows, _ = reports.bundle("lowlat", raw, versions)
-        self.assertEqual(rows[0], ("16K", 1.0, 1.0, 0.8, 1250.0))
+        env = self.root / "env.sh"
+        with self.assertRaisesRegex(ValueError, "matching trace"):
+            reports.bundle("lowlat", raw, versions, env=env)
+        timings = {name: dict(steps=steps(100, 8), gap_ms=2.4, uncertainty_us=100, gaps_us=[[2400]*8]*99)
+                   for name in ("16K", "128K")}
+        with patch.object(reports, "collect", return_value=timings):
+            rows, files = reports.bundle("lowlat", raw, versions, env=env)
+        self.assertEqual(rows[0], ("16K", 1.0, 1.0, 0.8, 1250.0, 2.4, 0, 99))
+        self.assertEqual(len(files["host-gaps.csv"].splitlines()), 199)
+        self.assertIn("device_gap_ms", files["report.csv"])
+        self.assertIn("host-16k.svg", files["report.md"])
+        self.assertIn("<svg", files["host-128k.svg"])
+        trace = json.loads(files["host-16k.json"])
+        self.assertEqual(sum(e["ph"]=="X" for e in trace["traceEvents"]), 4000)
+        self.assertEqual(json.loads(files["raw.json"])[1]["step_boundaries"], 99)
         for invalid in (data[:1], [data[0], dict(data[1], accepted_counts=[1]+[5]*107+[4, 6])]):
             path.write_text(json.dumps(invalid))
             with self.assertRaises(ValueError):
-                reports.bundle("lowlat", raw, versions)
+                reports.bundle("lowlat", raw, versions, env=env)
 
 
 if __name__ == "__main__":
