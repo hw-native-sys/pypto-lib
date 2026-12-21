@@ -179,7 +179,8 @@ def _decode_fwd_dspark_body(
     hc_ffn_fn: pl.Tensor, hc_ffn_scale: pl.Tensor, hc_ffn_base: pl.Tensor, ffn_norm_weight: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
     routed_w1: pl.Tensor, routed_w1_scale: pl.Tensor, routed_w2: pl.Tensor, routed_w2_scale: pl.Tensor, routed_w3: pl.Tensor, routed_w3_scale: pl.Tensor,
     shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor, shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor, shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
-    moe_num_tokens: pl.Tensor, attention_num_tokens: pl.Tensor, final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
+    local_moe_tokens: pl.Scalar[pl.INT32], attention_count: pl.Scalar[pl.INT32], group_rows: pl.Scalar[pl.INT32],
+    final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
     sampling_temperatures: pl.Tensor, sampling_top_ps: pl.Tensor, sampling_seeds: pl.Tensor,
     draft_table: pl.Tensor, draft_rope_table: pl.Tensor,
     draft_main_proj_weight: pl.Tensor, draft_main_proj_scale: pl.Tensor, draft_main_norm_weight: pl.Tensor, draft_embedding_weight: pl.Tensor,
@@ -216,15 +217,8 @@ def _decode_fwd_dspark_body(
     use_eplb: pl.constexpr = False,
     use_accept_control: pl.constexpr = False,
 ) -> None:
-    # Compute the local request prefix and the common TP logit panel size.
-    submitted_rows = pl.max(0, pl.min(pl.read(attention_num_tokens, [rank]), TARGET_ROWS))
+    submitted_rows = pl.max(0, pl.min(attention_count, TARGET_ROWS))
     submitted_requests = (submitted_rows + ROWS - 1) // ROWS
-    live_rows = pl.max(1, submitted_rows)
-    group_rows = live_rows
-    if LM_HEAD_TP_SIZE > 1:
-        tp_base = rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE
-        for peer in pl.unroll(LM_HEAD_TP_SIZE):
-            group_rows = pl.max(group_rows, pl.read(attention_num_tokens, [tp_base + peer]))
 
     # Propose the current draft block.
     proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
@@ -377,14 +371,14 @@ def _decode_fwd_dspark_body(
         index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
         ffn_norm_weight, gate_weight, correction_bias, routed_w1,
         routed_w2, routed_w3, shared_w1, shared_w2,
-        shared_w3, target_fwd_moe_workspace, moe_num_tokens, attention_num_tokens, rank,
+        shared_w3, target_fwd_moe_workspace, local_moe_tokens, attention_count, rank,
         wo_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
         eplb_l2p, eplb_rc, use_eplb=use_eplb,
     )
     # Only the live MoE rows were captured by the target layers.
-    captured_rows = pl.cast(pl.max(0, pl.min(pl.read(moe_num_tokens, [rank]), PADDED_ROWS)), pl.INT32)
+    captured_rows = pl.cast(pl.max(0, pl.min(local_moe_tokens, PADDED_ROWS)), pl.INT32)
     decode_publish(
         local_x_hc, local_pre_mix, local_target_hidden_padded, captured_rows,
         local_position_ids, local_request_ids, local_window_slots, local_window_indices,
@@ -504,8 +498,9 @@ def l2_decode_fwd_dspark(
     shared_w2_scale: pl.Tensor[[TARGET_FWD_WEIGHT_BANK_SIZE * (TARGET_FWD_MOE_INTER // TARGET_FWD_MX_GROUP), D], pl.FP8E8M0],
     shared_w3: pl.Tensor[[TARGET_FWD_WEIGHT_BANK_SIZE, D, TARGET_FWD_MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[TARGET_FWD_WEIGHT_BANK_SIZE * (D // TARGET_FWD_MX_GROUP), TARGET_FWD_MOE_INTER], pl.FP8E8M0],
-    moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
-    attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    local_moe_tokens: pl.Scalar[pl.INT32],
+    attention_count: pl.Scalar[pl.INT32],
+    group_rows: pl.Scalar[pl.INT32],
     final_norm_weight: pl.Tensor[[D], pl.BF16],
     lm_head_weight: pl.Tensor[[D, TARGET_FWD_VOCAB_PER_TP], pl.BF16, pl.NZ],
     sampling_temperatures: pl.Tensor[[DECODE_BATCH], pl.FP32],
@@ -616,7 +611,7 @@ def l2_decode_fwd_dspark(
         hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight, gate_weight, correction_bias,
         routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-        moe_num_tokens, attention_num_tokens, final_norm_weight, lm_head_weight,
+        local_moe_tokens, attention_count, group_rows, final_norm_weight, lm_head_weight,
         sampling_temperatures, sampling_top_ps, sampling_seeds,
         draft_table, draft_rope_table,
         draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight, draft_embedding_weight,
@@ -817,7 +812,8 @@ def l3_decode_fwd_dspark(
     draft_table.bind_dynamic(3, STATE_OPS_TABLE_DYN)
     draft_rope_table.bind_dynamic(1, STATE_OPS_ROPE_ROWS_DYN)
     draft_window_cache.bind_dynamic(2, DRAFT_ORI_BLOCKS_DYN)
-    draft_head_hidden.bind_dynamic(1, DRAFT_B_DYN)
+    output_requests = pl.dynamic("DRAFT_B_DYN")
+    draft_head_hidden.bind_dynamic(1, output_requests)
     draft_ids.bind_dynamic(1, MARKOV_B_DYN)
     confidences.bind_dynamic(1, MARKOV_B_DYN)
     target_fwd_moe_workspace_buffer = pld.alloc_window_buffer([TARGET_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
@@ -830,6 +826,8 @@ def l3_decode_fwd_dspark(
     markov_hidden_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     markov_logits_window_buf = pld.alloc_window_buffer([MARKOV_MAX_LOGIT_ROWS, MARKOV_VOCAB], dtype=pl.BF16)
     markov_logits_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+    # Ranks are submitted consecutively. Carry the panel size across one TP group.
+    group_rows = 1
     for rank in pl.range(pld.world_size()):
         target_fwd_moe_workspace = pld.window(target_fwd_moe_workspace_buffer, [TARGET_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
         sampling_hidden_window = pld.window(sample_hidden_buffer, [TARGET_FWD_GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
@@ -841,6 +839,16 @@ def l3_decode_fwd_dspark(
         markov_hidden_done = pld.window(markov_hidden_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         markov_logits_window = pld.window(markov_logits_window_buf, [MARKOV_MAX_LOGIT_ROWS, MARKOV_VOCAB], dtype=pl.BF16)
         markov_logits_done = pld.window(markov_logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+        # The logit panel follows the busiest peer. Compact output rows can change independently.
+        local_moe_tokens = pl.read(moe_num_tokens, [rank])
+        attention_count = pl.read(attention_num_tokens, [rank])
+        if rank % LM_HEAD_TP_SIZE == 0:
+            group_rows = pl.max(1, attention_count)
+            for peer in pl.unroll(1, LM_HEAD_TP_SIZE):
+                group_rows = pl.max(group_rows, pl.read(attention_num_tokens, [rank + peer]))
+        bucket = pl.cast(attention_count, pl.INT64) * (PADDED_ROWS + 1) + local_moe_tokens
+        bucket = bucket * (PADDED_ROWS + 1) + group_rows
+        bucket = bucket * (DECODE_BATCH + 1) + output_requests
         l2_decode_fwd_dspark(
             slot_ids[rank], generations[rank],
             wqkv[rank], wqkv_indexed[rank], draft_wqkv[rank],
@@ -860,8 +868,8 @@ def l3_decode_fwd_dspark(
             ffn_norm_weight[rank], gate_weight[rank], correction_bias[rank], routed_w1[rank],
             routed_w1_scale[rank], routed_w2[rank], routed_w2_scale[rank], routed_w3[rank],
             routed_w3_scale[rank], shared_w1[rank], shared_w1_scale[rank], shared_w2[rank],
-            shared_w2_scale[rank], shared_w3[rank], shared_w3_scale[rank], moe_num_tokens,
-            attention_num_tokens, final_norm_weight[rank], lm_head_weight[rank],
+            shared_w2_scale[rank], shared_w3[rank], shared_w3_scale[rank],
+            local_moe_tokens, attention_count, group_rows, final_norm_weight[rank], lm_head_weight[rank],
             sampling_temperatures[rank], sampling_top_ps[rank],
             sampling_seeds[rank],
             draft_table[rank], draft_rope_table[rank],
@@ -901,7 +909,7 @@ def l3_decode_fwd_dspark(
             draft_ids[rank],
             confidences[rank], committed[rank],
             rank,
-            device=rank,
+            worker=rank, outer_calendar_hash=bucket,
         )
 
 
