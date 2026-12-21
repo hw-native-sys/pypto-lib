@@ -17,7 +17,7 @@ Ranks replicate request state, routing inputs and router weights. The embedding 
 | Physical W2 input channels | 1152 | 576 | 320 |
 | Vocabulary entries | 64640 | 32320 | 16160 |
 
-Each rank owns consecutive output columns of both Engram projection weights and their group-32 scales. The ranks gather BF16 columns in rank order before residual gating. Layer 1 can start its lookup at step entry. Layer 14 can start its lookup once the Layer 1 gate completes. The decode flag `--engram-storage host|device` (alias `--engram-lookup`) selects host-backed lookup tables by default or device HBM.
+Each rank owns consecutive output columns of both Engram projection weights and their group-32 scales. The ranks gather BF16 columns in rank order before residual gating. Layer 1 can start its lookup at step entry. Layer 14 can start its lookup once the Layer 1 gate completes. Decode keeps the lookup tables in device HBM by default. Use `--engram-storage host` (alias `--engram-lookup host`) to keep them in registered host memory. Both modes compute the lookup IDs on the NPU.
 
 Target and draft routed experts use MXFP4 weights with MXFP8 activations. Each UINT8 byte packs adjacent output columns, with the even column in the low nibble. W13 interleaves each 64-column gate strip with its matching 64-column up strip. Its physical layout per expert is `[W2_K / 64, 2, D / 2, 64]` bytes. Lane 0 owns the first 128 K rows of each K256 tile, and lane 1 owns the next 128. The group-32 scales follow the same gate/up column order and are packed as one MX_B_NN matrix per expert. W2 uses contiguous 256-column panels and its own MX_B_NN scales. At TP8, pad the last 32 gate/up columns and W2 rows with zeros and unit scales (code 127). Shared experts use MXFP8 weights in NZ order, with the W2 input axis padded to the same physical width. Activation scales use MX_A_ZZ. The target and draft use separate weights and recurrent cache state.
 
@@ -28,6 +28,23 @@ See [kernel coverage and compiler limits](kernel_support.md) for the PyPTO and C
 - **Performance target**: Minimize end-to-end batch-one decode latency on eight Ascend A5 ranks at 16K and 128K context lengths under the `host_build_graph` runtime.
 - **Deferred performance work**: Multi-request batching and prefill are outside this directory's scope; TP2 and TP4 share the same graph for smaller-topology validation.
 - **Compatibility requirements**: Preserve TP2, TP4, and TP8 execution with native MXFP4 routed MoE weights (`FP4E2M1X2` + `FP8E8M0`), MXFP8 shared MoE and attention projections, and full 40-layer target plus 3-layer DSpark drafter numerics.
+
+## Engram setup and state
+
+The decode entry takes two retained distributed tensors, `engram_scales` and `engram_payload`. Each rank holds the two layers in order, with `2 * ceil(engram_table_rows / TP)` rows of 8 scale bytes and 256 payload bytes each. Set `--engram-table-rows` to the per-layer capacity before compiling. The CLI smoke fixture uses synthetic inputs and a small table.
+
+For a checkpoint, bind the packed scale and payload shards to a host communication domain. For device storage, compile `engram.init_engram_tables` with the same table capacity and TP size and include it in `extra_compiled` when preparing the Simpler worker. Allocate a matching device domain and run the initializer once with host scales, host payload, device scales and device payload in that order. Pass the two device tensors to every decode call. For host storage, pass the two host tensors directly. Keep the selected domain alive across steps.
+
+Replace per-step `engram_ids` and `sampling_positions` uploads with these replicated checkpoint tensors. Shapes below exclude the leading TP axis.
+
+| Input | Shape | Dtype |
+| --- | --- | --- |
+| `engram_token_map` | `[129280]` | INT32 |
+| `engram_multipliers` | `[2, 4]` | INT64 |
+| `engram_primes` | `[2, 24]` | INT32 |
+| `engram_offsets` | `[2, 24]` | INT32 |
+
+When creating, restoring or reusing a slot, initialize `state_meta[..., 7:10]` with the last three raw token IDs **before** the anchor, newest first. Fill missing entries with `-1`. Restore these fields from the committed prefix when migrating older state. The proposal format tag and probability offset stay at 6 and 16. Each verification step advances the history by the old anchor and the accepted draft prefix. Rejected drafts and the new anchor stay out of the history. Sampling uses the absolute positions computed by the decode graph.
 
 ## Decode graph
 
@@ -78,7 +95,7 @@ With the project environment active, run the independent Torch comparisons on CP
 
 ```bash
 python3 models/deepseek_v4_1_flash_lowlat/cpu_reference.py
-python3 -m pytest models/deepseek_v4_1_flash_lowlat/validation.py
+python3 -m pytest models/deepseek_v4_1_flash_lowlat/cpu_reference.py
 ```
 
 The distributed A5 operator entries are `comm_mesh.py`, `tp_embedding.py`, `o_proj_tp.py`, `moe_tp.py`, `engram.py` and `lm_head.py`. Each accepts `-p a5`, `--tp`, `-d` and `--compile-only`. The single-card `gate.py` entry checks target Top6 and draft Top3 selection and normalized weights against a Torch reference. It also checks compacted expert order, count and coefficients. The LM head entry checks target and draft logits and the padded exchange. The single-card `qkv_proj_rope.py` entry checks the packed window payload and scales byte for byte.
@@ -87,9 +104,12 @@ To compile the experimental seven-proposal TP8 path, pass `--tp 8 --routed-layou
 
 The full graph accepts `--weight-bank-size {1,40}` and `--draft-weight-bank-size {1,3}`. The default smoke fixture ties weights within each stack (1 target bank and 1 draft bank). For per-layer checkpoint weights, use `--weight-bank-size 40 --draft-weight-bank-size 3`. The default decode run reads back the recurrent state and checks the committed anchor, accepted IDs, draft tokens, confidences and proposal distributions across ranks.
 
-The Engram operator compares both lookup banks, sharded projection and residual gating with Torch. The mesh test checks normalized rows, the HC inverse RMS, FP8 payloads and packed scale bytes. The projection test checks latent scale bytes. The MoE test checks compacted routes, coefficients and the last scale pair of both the shared expert and the first routed expert. A second MoE step consumes the first collapse and checks the next collapsed row and both sums of squares.
+The Engram entry checks exact INT32 lookup IDs for both layers against PyTorch, including a prefix boundary and inactive rows. It compares host and device lookups, sharded projection and residual gating against the same reference. The check covers a partial final copy tile on each rank.
+
+The mesh test checks normalized rows, the HC inverse RMS, FP8 payloads and packed scale bytes. The projection test checks latent scale bytes. The MoE test checks compacted routes, coefficients and the last scale pair of both the shared expert and the first routed expert. A second MoE step consumes the first collapse and checks the next collapsed row and both sums of squares.
 
 ```bash
+python3 models/deepseek_v4_1_flash_lowlat/engram.py -p a5 --tp 2
 python3 models/deepseek_v4_1_flash_lowlat/comm_mesh.py -p a5 --tp 2
 python3 models/deepseek_v4_1_flash_lowlat/decode_fwd_lowlat.py -p a5 --tp 2 \
     --num-routed-experts 6 --draft-routed-experts 3 --compile-only
