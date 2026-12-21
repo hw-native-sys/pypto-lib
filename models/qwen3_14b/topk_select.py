@@ -282,6 +282,7 @@ def qwen3_topk_select_host(
         sampling_control,
         topk_values,
         topk_indices,
+        worker=0,
     )
 
 
