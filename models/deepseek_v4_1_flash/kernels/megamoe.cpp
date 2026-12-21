@@ -727,11 +727,15 @@ constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
 constexpr uint32_t kNumMaxExperts = 1024, kNumMaxLocalExperts = 512;
 constexpr uint32_t kMaxNumRanks = 8;
+#if defined(MOE_PREFILL_ROWS)
+constexpr uint32_t kMaxTokensPerRank = MOE_PREFILL_ROWS;
+#else
 constexpr uint32_t kMaxTokensPerRank = 8192;
+#endif
 // A full 256-request decode verifies four rows per request. Keep this
 // bound common to Cube scheduling, vector dispatch and the combine mask.
 constexpr uint32_t kLowLatencyTokenLimit = 1024;
-static_assert(kLowLatencyTokenLimit <= kMaxTokensPerRank);
+static_assert(kMaxTokensPerRank > 0 && kMaxTokensPerRank % 16 == 0);
 constexpr uint32_t kV41NumSharedExperts = 1;
 constexpr uint32_t kV41Hidden = 5120;
 constexpr uint32_t kV41IntermediateHidden = 2304;
@@ -2598,7 +2602,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
     constexpr l1_ptr<float8_e4m3_t, Major::K> l1b(BLOCK_N, BLOCK_K, kNumL1AStages * L0ASizeBytes);
 
     // Streaming Prefill overlaps FP4 expansion with the previous NZ tile's UB-to-L1 copy.
-#if defined(MOE_PREFILL)
+#if defined(MOE_PREFILL_ROWS)
     constexpr uint32_t kNumFP4Stages = kLowLatency ? 4 : 2;
     constexpr uint32_t kNumNZStages = 2;
 #else
@@ -2678,7 +2682,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
             nz_stage_idx = (nz_stage_idx + 1) % kNumNZStages;
             l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
             if constexpr (not kLowLatency) {
-#if defined(MOE_PREFILL)
+#if defined(MOE_PREFILL_ROWS)
                 // Poll once per routed output tile to keep readiness reads off the K-panel stream.
                 // The final combine_reduce drains any rows still waiting for a peer.
                 if (k_idx + BLOCK_K < num_k)

@@ -31,8 +31,9 @@ from hc import (
 from o_proj import o_proj, retire_prefill_signals
 from prefill_cp_allgather import prefill_cp_input_allgather
 from prefill_indexer import (
-    compare_compressed_topk, compare_prefill_output, dense_prefill_tile, golden_prefill_indexer, gather_prefill_kv,
-    prefill_index_query, publish_c1a_index_key, score_prefill_dense_pool_native,
+    compare_compressed_topk, compare_prefill_output, dense_prefill_keys, dense_prefill_tile,
+    golden_prefill_indexer, gather_prefill_kv, prefill_index_query, publish_c1a_index_key,
+    score_prefill_dense_pool_native,
 )
 from qkv_proj_rope import (
     NATIVE_CORES,
@@ -55,7 +56,6 @@ from utils import paged_slots, prefill_head_tail_rows
 LOCAL_H = M.num_attention_heads
 LOCAL_O_GROUPS = M.o_groups
 LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
-PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
 
 D = M.hidden_size
 HEAD_DIM = M.head_dim
@@ -91,7 +91,7 @@ def prefill_c1a_index_chunk(
     index_ks: pl.Tensor,
     index_ke: pl.Tensor,
     index_klen: pl.Tensor,
-    index_total_k: pl.Scalar[pl.INDEX],
+    max_row_keys: pl.Scalar[pl.INDEX],
     chunk_pool_block_ids: pl.Tensor,
     chunk_topk_indices: pl.Tensor,
     active: pl.Scalar[pl.INT32],
@@ -111,7 +111,7 @@ def prefill_c1a_index_chunk(
     )
     index_ready = score_prefill_dense_pool_native(
         index_query, index_query_scale, index_weights, index_kv, index_kv_sf, index_ks, index_ke, index_klen,
-        chunk_pool_block_ids, chunk_topk_indices, active, index_total_k,
+        chunk_pool_block_ids, chunk_topk_indices, active, max_row_keys,
     )
     return index_ready
 
@@ -265,6 +265,7 @@ def prefill_c1a_full(
     # Compressed and index caches.
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     index_cache: pl.Tensor,
+    index_block_table: pl.Tensor,
     index_kv: pl.Tensor,
     index_kv_sf: pl.Tensor,
     # Outputs.
@@ -312,7 +313,8 @@ def prefill_c1a_full(
         # The dense scorer also needs short rows to build the candidate pool.
         gather_prefill_kv(main_slots, index_cache, index_scales, index_kv, index_kv_sf)
         dense_sf = index_kv_sf[:2 * index_total_k, :]
-        query_tile = dense_prefill_tile(index_total_k)
+        max_row_keys = dense_prefill_keys(main_slots, index_cache, index_block_table)
+        query_tile = dense_prefill_tile(max_row_keys)
         for start in pl.range(0, kv_token_count, query_tile):
             active = pl.min(query_tile, kv_token_count - start)
             chunk_hidden = pl.slice(kv_hidden, [active, D], [start, 0])
@@ -330,7 +332,7 @@ def prefill_c1a_full(
                 qb_payload, qb_scales, chunk_hidden, chunk_rope_cos, chunk_rope_sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, dense_sf,
                 index_ks[start:start + active], index_ke[start:start + active], index_klen[start:start + active],
-                index_total_k, chunk_pool_block_ids, chunk_topk_indices, active,
+                max_row_keys, chunk_pool_block_ids, chunk_topk_indices, active,
                 positions=chunk_positions,
             )
             indices = pl.slice(merged_work, [active, 640], [start, 0])
@@ -468,7 +470,7 @@ def l2_prefill_c1a_full(
         window_cache,
         compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
         compressed_cache,
-        index_cache,
+        index_cache, index_block_table,
         index_kv, index_kv_sf,
         kv_hidden,
         output,
@@ -650,10 +652,11 @@ def prefill_c1a_full_cp(
     # Compressed and index caches.
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     index_cache: pl.Tensor,
+    index_block_table: pl.Tensor,
     index_kv: pl.Tensor,
     index_kv_sf: pl.Tensor,
     # CP communication and row restoration.
-    cp_hidden_window: pld.DistributedTensor[[PREFILL_MAX_TOKENS, D], pl.BF16],
+    cp_hidden_window: pld.DistributedTensor,
     cp_hidden_arrived: pld.DistributedTensor[[CP_SIZE, 1], pl.INT32],
     kv_restore_indices: pl.Tensor[[T_DYN], pl.INT32],
     cp_group_base: pl.Scalar[pl.INT32],
@@ -719,7 +722,8 @@ def prefill_c1a_full_cp(
         # The dense scorer also needs short rows to build the candidate pool.
         gather_prefill_kv(main_slots, index_cache, index_scales, index_kv, index_kv_sf)
         dense_sf = index_kv_sf[:2 * index_total_k, :]
-        query_tile = dense_prefill_tile(index_total_k)
+        max_row_keys = dense_prefill_keys(main_slots, index_cache, index_block_table)
+        query_tile = dense_prefill_tile(max_row_keys)
         for start in pl.range(0, q_token_count, query_tile):
             active = pl.min(query_tile, q_token_count - start)
             end = start + active
@@ -735,7 +739,7 @@ def prefill_c1a_full_cp(
                 qb_payload, qb_scales, q_hidden[start:end, :], chunk_cos, chunk_sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, dense_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],
-                index_total_k, q_pool_block_ids[start:end, :], chunk_topk, active,
+                max_row_keys, q_pool_block_ids[start:end, :], chunk_topk, active,
                 positions=chunk_positions,
             )
             indices = merged_work[start:end, :]
@@ -887,7 +891,7 @@ def l2_prefill_c1a_full_cp(
         q_window_indices, index_ks, index_ke, index_klen, q_tokenactive,
         kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive, window_cache,
         compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
-        compressed_cache, index_cache, index_kv, index_kv_sf,
+        compressed_cache, index_cache, index_block_table, index_kv, index_kv_sf,
         cp_hidden_window, cp_hidden_arrived, kv_restore_indices, cp_group_base, cp_rank, attention_epoch,
         output, q_topk_indices, q_pool_block_ids,
         publish_compressed=True,
@@ -1458,7 +1462,7 @@ if __name__ == "__main__":
     from golden import mapped_pool_ratio_allclose, ratio_allclose, run
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups, prefill_index_ring_heap, prefill_index_validation_cases
+    from utils import parse_prefill_groups, prefill_attention_ring_heap, prefill_index_validation_cases
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C1A full")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -1558,7 +1562,7 @@ if __name__ == "__main__":
     )
     for case in prefill_index_validation_cases(args, ratio=1):
         specs = build_c1a_specs(case, entry, mode="full")
-        run_kwargs["config"]["ring_heap"] = prefill_index_ring_heap(specs, PREFILL_ATTN_RING_HEAP)
+        run_kwargs["config"]["ring_heap"] = prefill_attention_ring_heap(specs)
         result = run(specs=specs, **run_kwargs)
         if not result.passed:
             raise SystemExit(result.error or 1)

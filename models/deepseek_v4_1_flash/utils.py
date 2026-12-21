@@ -315,26 +315,49 @@ def index_candidate_pool_fixture(lengths: torch.Tensor) -> torch.Tensor:
     return pool
 
 
-def prefill_index_ring_heap(specs, default, *, reindex=False):
-    """Budget the whole HBG graph and the shared Prefill entry scope in TMR."""
-    sizes = {
-        spec.name: spec.shape[1] for spec in specs
-        if spec.name in ("history_slots", "main_slots", "kv_write_slots", "index_ks")
-    }
-    rows = sizes["history_slots"] + sizes["main_slots"] + sizes["kv_write_slots"]
-    width = (min(sizes["main_slots"], M.max_position_embeddings) + 255) // 256 * 256
-    if reindex:
-        width = M.candidate_topk_blocks * M.candidate_block_size
+def prefill_attention_ring_heap(specs, *, reindex=False):
+    """Size standalone attention heaps from rank-local queries and the gathered KV extent."""
+    by_name = {spec.name: spec for spec in specs}
+    main_rows = by_name["main_slots"].shape[1]
+    rows = by_name["history_slots"].shape[1] + main_rows + by_name["kv_write_slots"].shape[1]
+    queries = by_name["q_window_indices"].shape[1]
     # KV, merged INT32 indices, the FP8 mHC payload and its INT16 scale
     # pairs stay live together. Round up the row pitch and allow alignment
     # space for each allocation even at an exact power-of-two boundary.
-    queries = sizes["index_ks"]
-    pitch = (max(queries, sizes["kv_write_slots"]) + 3) // 4 * 4
+    padded_queries = (queries + 255) // 256 * 256
     entry = 2 * rows * M.head_dim + 4 * queries * (M.sliding_window + M.index_topk)
-    entry += pitch * (M.hidden_size + 2 * (M.hidden_size // 64)) + 4 * 512
+    entry += padded_queries * (M.hidden_size + 2 * (M.hidden_size // 64)) + 4 * 512
+    # HBG can keep independent score tiles live together. The tiles use
+    # active rows, so their total row count is bounded by the local capacity.
+    tiled = reindex or "index_ks" in by_name
+    score_bytes = 0
+    if reindex:
+        score_bytes = 2 * queries * M.candidate_topk_blocks * M.candidate_block_size
+    elif tiled:
+        # Match dense_prefill_keys. Standalone specs have a leading rank dimension.
+        index_cache = by_name["index_cache"].shape
+        per_request = by_name["index_block_table"].shape[2] * index_cache[2]
+        keys = min(main_rows, per_request, M.max_position_embeddings)
+        # Full gathers packed keys and their scales across requests. C2A's
+        # direct mapper keeps one scratch row and allocates no score tiles.
+        pool = "q_pool_block_ids" in by_name
+        dense = pool or keys > M.index_topk
+        index_rows = main_rows if dense else 1
+        entry += index_rows * (index_cache[-1] + by_name["index_cache_scale"].shape[-1])
+        if dense:
+            width = (keys + 255) // 256 * 256
+            score_bytes = 2 * queries * width
+        if pool:
+            # C1A also selects from BF16 block maxima with one INT32 count per row.
+            blocks = (keys + M.candidate_block_size - 1) // M.candidate_block_size
+            block_width = (blocks + 511) // 512 * 512
+            score_bytes += queries * (2 * block_width + 4)
+    query_bytes = padded_queries * M.num_attention_heads * M.head_dim * 2
     # HBG allocates the graph in ring zero. TMR assigns scopes by depth.
-    graph = entry + 2 * queries * (width + 2 * M.num_attention_heads * M.head_dim)
-    return (max(default[0], 1 << graph.bit_length()), *(max(size, 1 << entry.bit_length()) for size in default[1:]))
+    graph = entry + score_bytes + 2 * query_bytes
+    # Reuse and SWA materialize the entire BF16 query in a nested scope.
+    nested = entry if tiled else max(entry, query_bytes)
+    return (1 << max(30, graph.bit_length()),) + (1 << max(30, nested.bit_length()),) * 3
 
 
 def prefill_store_tail(slots, query_lens, window=128):
