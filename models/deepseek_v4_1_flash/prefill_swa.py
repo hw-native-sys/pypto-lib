@@ -105,7 +105,8 @@ def prefill_swa(
         q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
         _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, active, write_latent=False)
         _query = qb_proj(
-            qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32,
+            qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
+            128, 256, 128, 32, pl.system.task_invalid(),
         )
 
         # Keep the full query and attention output in separate scope-depth rings.
@@ -341,7 +342,8 @@ def prefill_swa_cp(
         q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
         _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, q_token_count, write_latent=False)
         _query = qb_proj(
-            qb_payload, wq_b, qb_scales, wq_b_scale, q, q_token_count, pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32,
+            qb_payload, wq_b, qb_scales, wq_b_scale, q, q_token_count, pl.tensor.dim(wq_b, 1), 0,
+            128, 256, 128, 32, pl.system.task_invalid(),
         )
         with pl.scope():
             payload = pl.create_tensor([pl.max(1, q_token_count), Q_WIDTH], dtype=pl.FP8E4M3FN)

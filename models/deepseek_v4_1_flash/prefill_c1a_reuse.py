@@ -100,7 +100,7 @@ def prefill_c1a_reuse(
         _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, kv_token_count, write_latent=False)
         query = qb_proj(
             qb_payload, wq_b, qb_scales, wq_b_scale, q, kv_token_count, Q_WIDTH, 0,
-            128, 256, 128, 32,
+            128, 256, 128, 32, pl.system.task_invalid(),
         )
 
         # Keep Q and the full MLA payload in separate scope-depth rings.
@@ -355,7 +355,7 @@ def prefill_c1a_reuse_cp(
         _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, q_token_count, write_latent=False)
         query = qb_proj(
             qb_payload, wq_b, qb_scales, wq_b_scale, q, q_token_count, Q_WIDTH, 0,
-            128, 256, 128, 32,
+            128, 256, 128, 32, pl.system.task_invalid(),
         )
 
         # Keep Q and the full MLA payload in separate scope-depth rings.
