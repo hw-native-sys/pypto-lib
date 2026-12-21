@@ -163,6 +163,7 @@ def _lookup_rows_hccs(
     active_counts: pl.Tensor[[EP_SIZE], pl.INT32],
     previous_counts: pl.Tensor[[EP_SIZE], pl.INT32],
     rank: pl.Scalar[pl.INT32],
+    released: pl.Array[1, pl.TASK_ID],
 ):
     """Gather BF16 Engram rows using local-only Host MTE reads + draining HCCS puts.
 
@@ -370,9 +371,10 @@ def _lookup_rows_hccs(
         with pl.at(
             level=pl.Level.CORE_GROUP, name_hint="a3_engram_hccs_release_anchor",
             deps=[prev_done[0]], allow_early_resolve=False,
-        ):
+        ) as release:
             anchor = pl.read(flat_output, [0, 0])
             pl.write(flat_output, [0, 0], anchor)
+        released[0] = release
     return output
 
 
@@ -394,11 +396,12 @@ def l2_device_lookup(
 ):
     """Materialize one rank's two-layer BF16 Engram lookup wave via local Host MTE + draining HCCS puts."""
     output.bind_dynamic(1, T_DYN)
+    released = pl.array.create(1, pl.TASK_ID)
     return _lookup_rows_hccs(
         ids, table, scales,
         engram_req_ids, engram_out_win, engram_out_slots,
         engram_req_arrived, engram_resp_arrived, engram_done_arrived,
-        output, active_counts, previous_counts, rank,
+        output, active_counts, previous_counts, rank, released,
     )
 
 

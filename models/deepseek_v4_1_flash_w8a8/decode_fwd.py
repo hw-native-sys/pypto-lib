@@ -35,7 +35,7 @@ if __name__ == "__main__":
     C.configure(tp=4 if args.drafter else 1, input_dtype="BF16" if args.drafter else "I8", decode_capacity=16)
 
 from config import (
-    CAPTURE_DECODE_TAPS, PACKED_ROUTED_WEIGHTS, ROUTED_DOWN_K, ROUTED_DOWN_N, ROUTED_LAYOUT, ROUTED_UP_K,
+    CAPTURE_DECODE_TAPS, FUSED_MOE, PACKED_ROUTED_WEIGHTS, ROUTED_DOWN_K, ROUTED_DOWN_N, ROUTED_LAYOUT, ROUTED_UP_K,
     ROUTED_UP_N, SWA_LAYER_COUNT, TP_SIZE,
 )
 from dspark_context import TAP_ROWS_DYN, TAP_WIDTH, capture_tap
@@ -158,6 +158,7 @@ def _idle_round_entry(x_hc: pl.Tensor):
 
 @pl.jit.inline(auto_scope=False)
 def decode_encoder(
+    engram_released: pl.Array[1, pl.TASK_ID],
     engram_lookup: pl.Tensor[[2, LOCAL_T_DYN, ENGRAM_K], pl.BF16],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT], pl.BF16, pl.NZ],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -304,7 +305,18 @@ def decode_encoder(
     use_overlap = TP_SIZE == 1 and all_two_rows == 0
     prior_round = pl.array.create(1, pl.TASK_ID)
     idle_reuse = pl.array.create(1, pl.TASK_ID)
-    if TP_SIZE == 1:
+    # Layer 0 does not consume Engram. Before the full-chip EP collective,
+    # every rank must have serviced its peers, including ranks without tokens.
+    if FUSED_MOE:
+        if idle_rank:
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="fdm_idle_entry",
+                       deps=[engram_released], allow_early_resolve=False) as ready:
+                anchor = pl.read(x_hc, [0, 0, 0])
+                pl.write(x_hc, [0, 0, 0], anchor)
+            idle_reuse[0] = ready
+        else:
+            idle_reuse[0] = engram_released[0]
+    elif TP_SIZE == 1:
         if idle_rank:
             idle_reuse[0] = _idle_round_entry(x_hc)
     ffn_input = pl.create_tensor([tokens, D], dtype=pl.BF16)
@@ -399,7 +411,9 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[1, D], pl.FP32, pl.ND] = pl.slice(shared_w2_scale, [1, D], [layer * (1), 0])
             ffn_shared_w3_scale: pl.Tensor[[1, MOE_INTER], pl.FP32, pl.ND] = pl.slice(shared_w3_scale, [1, MOE_INTER], [layer * (1), 0])
             ffn_reuse_deps = pl.array.create(1, pl.TASK_ID)
-            if use_overlap:
+            if FUSED_MOE and layer == 0:
+                ffn_reuse_deps[0] = idle_reuse[0]
+            elif use_overlap:
                 if idle_rank and layer == 0:
                     ffn_reuse_deps[0] = idle_reuse[0]
                 elif layer > 0:
@@ -795,7 +809,9 @@ def l2_decode_fwd(
 ):
     compressed_token_rope_cos = pl.create_tensor([DECODE_CAPACITY, ROPE_DIM // 2], dtype=pl.FP32)
     compressed_token_rope_sin = pl.create_tensor([DECODE_CAPACITY, ROPE_DIM // 2], dtype=pl.FP32)
+    engram_released = pl.array.create(1, pl.TASK_ID)
     encoder_hidden, encoder_pre_mix, token_cos, token_sin = decode_encoder(
+        engram_released,
                                                                 engram_lookup, engram_wkv, engram_weight, engram_rotation, x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, q_norm_weight, wq_b, wkv, kv_norm_weight, attn_sink, wo_a, wo_b, swa_wo_a, swa_wo_b, freqs_cos, freqs_sin, compressed_token_rope_cos, compressed_token_rope_sin, window_slots, window_indices, window_cache_pool, window_cache_scale_pool, compressed_cache_pool, compressed_cache_scale_pool, token_to_req_indices, position_ids, index_cache_pool, index_cache_scale_pool, c2a_index_block_table, c2a_compressor_wkv, c2a_compressor_wgate, c1a_compressor_wkv, query_start_loc, state_block_table, state_cache_pool, compressor_norm_weight, c2a_compressed_slots, index_wk, index_norm_weight, index_wq_b, index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight, gate_weight, correction_bias, routed_w1, routed_w2, routed_w3,  shared_w13, shared_w2, recv_meta, recv_x, recv_weights, arrived, data_arrived, routed_output, combine_arrived, moe_num_tokens, attention_num_tokens, rank, wq_a_scale, wq_b_scale, wkv_scale, index_wq_b_scale, routed_w1_scale, routed_w2_scale, routed_w3_scale, shared_w1_scale, shared_w2_scale, shared_w3_scale, output_window, output_arrived, ffn_window, ffn_arrived,
                                                             )
     result = decode_decoder(
@@ -1268,7 +1284,9 @@ def l2_device_step(
     single_paged_rows(positions, c1a_index_block_table, c2a_index_block_table,
                       pl.cast(pl.tensor.dim(window_cache_pool, 0) // N_LAYERS - 1, pl.INT32),
                       win_slot, win_indices, full_slot, half_slot)
+    engram_released = pl.array.create(1, pl.TASK_ID)
     encoder_hidden, encoder_pre_mix, token_cos, token_sin = decode_encoder(
+        engram_released,
                                                                 engram_lookup, engram_wkv, engram_weight, engram_rotation, x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, q_norm_weight, wq_b, wkv, kv_norm_weight, attn_sink, wo_a, wo_b, swa_wo_a, swa_wo_b, freqs_cos, freqs_sin, compressed_token_rope_cos, compressed_token_rope_sin, win_slot, win_indices, window_cache_pool, window_cache_scale_pool, compressed_cache_pool, compressed_cache_scale_pool, token_to_req_indices, positions, index_cache_pool, index_cache_scale_pool, c2a_index_block_table, c2a_compressor_wkv, c2a_compressor_wgate, c1a_compressor_wkv, query_start_loc, state_block_table, state_cache_pool, compressor_norm_weight, half_slot, index_wk, index_norm_weight, index_wq_b, index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight, gate_weight, correction_bias, routed_w1, routed_w2, routed_w3,  shared_w13, shared_w2, recv_meta, recv_x, recv_weights, arrived, data_arrived, routed_output, combine_arrived, moe_num_tokens, attention_num_tokens, rank, wq_a_scale, wq_b_scale, wkv_scale, index_wq_b_scale, routed_w1_scale, routed_w2_scale, routed_w3_scale, shared_w1_scale, shared_w2_scale, shared_w3_scale, output_window, output_arrived, ffn_window, ffn_arrived,
                                                             )
     result = decode_decoder(
