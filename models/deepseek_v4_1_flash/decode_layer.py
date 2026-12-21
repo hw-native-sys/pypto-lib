@@ -43,6 +43,7 @@ from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, 
 
 
 # model config
+N_LAYERS = M.num_hidden_layers
 LOCAL_H = M.num_attention_heads
 LOCAL_O_GROUPS = M.o_groups
 LOCAL_O_WIDTH = M.o_groups * M.o_lora_rank
@@ -128,7 +129,7 @@ def l2_decode_layer(
     shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     moe_workspace: pld.DistributedTensor,
-    moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    local_moe_tokens: pl.Scalar[pl.INT32],
     window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
     compressed_cache: pl.InOut[pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
     index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
@@ -286,7 +287,6 @@ def l2_decode_layer(
             query, attention_output, attention_num_tokens,
         )
 
-    local_moe_tokens = pl.read(moe_num_tokens, [rank])
     force_topk = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
     if BALANCED_ROUTING:
         initialize_balanced_routes(force_topk, local_moe_tokens, rank, N_LOCAL_EXPERTS, TOPK)
@@ -393,6 +393,10 @@ def l3_decode_layer(
     moe_epoch: pl.Scalar[pl.INT32],
 ):
     """Launch one complete decode Block on the EP world."""
+    T_DYN = pl.dynamic("T_DYN")
+    TABLE_DYN = pl.dynamic("TABLE_DYN")
+    CACHE_ROWS_DYN = pl.dynamic("CACHE_ROWS_DYN")
+    previous.bind_dynamic(1, T_DYN)
     wqkv.bind_dynamic(1, WQKV_BYTES)
     window_cache.bind_dynamic(1, ORI_BLOCKS_DYN)
     compressed_cache.bind_dynamic(1, CMP_BLOCKS_DYN)
@@ -403,6 +407,9 @@ def l3_decode_layer(
     index_block_table.bind_dynamic(1, B_DYN)
     index_block_table.bind_dynamic(2, TABLE_DYN)
     state_cache.bind_dynamic(1, STATE_BLOCKS_DYN)
+    # Dense index scoring sets its launch width from the table's total token capacity.
+    score_width = TABLE_DYN * CACHE_ROWS_DYN
+    layer_bucket = score_width * N_LAYERS + layer_id
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
@@ -412,6 +419,11 @@ def l3_decode_layer(
         shared_w1_scale_rank: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w1_scale[rank]
         shared_w2_scale_rank: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = shared_w2_scale[rank]
         shared_w3_scale_rank: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w3_scale[rank]
+        # Each count lies in [0, MOE_TOKENS].
+        local_moe_tokens = pl.read(moe_num_tokens, [rank])
+        bucket = layer_bucket * (MOE_TOKENS + 1) + T_DYN
+        bucket = bucket * (MOE_TOKENS + 1) + attention_num_tokens
+        bucket = bucket * (MOE_TOKENS + 1) + local_moe_tokens
         l2_decode_layer(
             previous[rank], residual[rank], prev_post_mix[rank], prev_residual_mix[rank], pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -441,7 +453,7 @@ def l3_decode_layer(
             shared_w3[rank],
             shared_w3_scale_rank,
             moe_workspace,
-            moe_num_tokens,
+            local_moe_tokens,
             window_cache[rank],
             compressed_cache[rank], index_cache[rank], index_cache_scale[rank], state_cache[rank],
             topk_indices[rank], pool_block_ids[rank],
@@ -449,7 +461,7 @@ def l3_decode_layer(
             attention_residual[rank], attention_pre[rank],
             attention_post[rank], attention_mix[rank], output[rank], next_residual[rank], next_pre_mix[rank],
             next_post_mix[rank], next_residual_mix[rank], layer_id, rank, attention_num_tokens,
-            device=rank,
+            worker=rank, outer_calendar_hash=bucket,
         )
 
 

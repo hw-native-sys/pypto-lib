@@ -400,18 +400,16 @@ def l2_megamoe(
     shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
     shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
     moe_workspace: pld.DistributedTensor,
-    num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    local_num_tokens: pl.Scalar[pl.INT32],
     force_topk: pl.Tensor[[MOE_TOKENS, TOPK], pl.INT32],
     output: pl.InOut[pl.Tensor[[T_DYN, D], pl.BF16]],
     next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
     next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
     next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
-    ep_rank: pl.Scalar[pl.INT32],
     next_pre_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
 ):
     """Apply the previous attention post and run the current FFN."""
     previous.bind_dynamic(0, T_DYN)
-    local_num_tokens = pl.read(num_tokens, [ep_rank])
     mhc_rows = pl.tensor.dim(previous, 0)
     x_norm = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
     mega_mhc_moe(
@@ -479,6 +477,8 @@ def l3_megamoe(
         shared_w1_scale_r: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w1_scale[r]
         shared_w2_scale_r: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = shared_w2_scale[r]
         shared_w3_scale_r: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w3_scale[r]
+        # Read the count once on HOST. The CHIP schedule and its Calendar bucket use the same scalar.
+        local_num_tokens = pl.read(num_tokens, [r])
         l2_megamoe(
             previous[r], residual[r], prev_post_mix[r], prev_residual_mix[r], pre_mix[r],
             hc_ffn_fn[r], hc_ffn_scale[r], hc_ffn_base[r],
@@ -486,9 +486,9 @@ def l3_megamoe(
             routed_w1[r], routed_w1_scale_r, routed_w2[r], routed_w2_scale_r,
             routed_w3[r], routed_w3_scale_r, shared_w1[r], shared_w1_scale_r,
             shared_w2[r], shared_w2_scale_r, shared_w3[r], shared_w3_scale_r,
-            moe_workspace, num_tokens, force_topk[r], output[r], next_residual[r],
+            moe_workspace, local_num_tokens, force_topk[r], output[r], next_residual[r],
             next_post_mix[r],
-            next_residual_mix[r], r, next_pre_mix[r], device=r,
+            next_residual_mix[r], next_pre_mix[r], worker=r, outer_calendar_hash=local_num_tokens,
         )
 
 
