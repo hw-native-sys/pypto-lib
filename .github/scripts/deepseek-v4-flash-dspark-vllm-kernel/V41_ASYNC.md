@@ -1,0 +1,68 @@
+# Compare V4.1 pre-recording and asynchronous token delivery
+
+Use the same environment, checkpoint, prompts, eight ranks and pinned
+A5 graph as the [synchronous run in #2209](https://github.com/hw-native-sys/pypto-lib/pull/2209). The two optional
+workers reuse its prefill handoff, weights, state and decode code.
+Each mode requires a separate process and the same native reference.
+The checkout must include the graph from #2208 and the synchronous
+recipe from #2209. Before those changes land, use a clean integration
+branch based on current main and merge the three PR heads in order.
+
+```bash
+for pr in 2208 2209 2210; do
+  git fetch https://github.com/hw-native-sys/pypto-lib.git "refs/pull/$pr/head"
+  git merge --no-edit FETCH_HEAD
+done
+```
+
+| Worker | First recording | Result delivery |
+| --- | --- | --- |
+| `v41_worker.V41Worker` | First decode step | Synchronous |
+| `v41_async_worker.PreRecordedWorker` | Engine initialization | Synchronous |
+| `v41_async_worker.AsyncWorker` | Engine initialization | One outstanding result |
+
+Start with `native.json` and `sync.json` from the synchronous example.
+Use an identical `args` array for all runs. Inside each eight-device
+allocation, run one of the following commands with the same `pin`.
+
+```bash
+mixed=("${args[@]}" --decode "$out/kernel/decode" --sha256 "$pin" --reference "$out/native.json")
+bash "$recipe/run_v41_smoke.sh" "${mixed[@]}" \
+  --worker-class v41_async_worker.PreRecordedWorker --output "$out/pre.json"
+bash "$recipe/run_v41_smoke.sh" "${mixed[@]}" \
+  --worker-class v41_async_worker.AsyncWorker --output "$out/async.json"
+```
+
+Both workers require capture. If you enable lossy KV conversion, add
+`--allow-requantize` to **all three mixed** commands. Preserve each
+report. Run the comparison and host tests outside the allocation.
+
+```bash
+source .github/scripts/vllm_kernel_env.sh "$recipe" deepseek_v4_1_flash
+python "$recipe/compare_v41.py" "$out/sync.json" "$out/pre.json" "$out/async.json"
+GLOO_SOCKET_IFNAME=lo python -m pytest -q "$recipe/validate_v41_pipeline.py"
+```
+
+The comparison rejects different checkpoint fingerprints, graph
+digests, package versions, KV budgets, conversion policies, prompts,
+IDs or rank receipts. Compare
+the first two modes to isolate early recording. Compare the last two
+to isolate asynchronous delivery. Keep the devices and cache state
+comparable and repeat each run. Report the sample count with the median.
+
+Each result includes engine initialization time, time to first token,
+the first-to-second interval, average time per token after the second,
+request duration and engine start to last token. Arrival is measured
+when the offline engine exposes cumulative IDs. IDs returned in one
+step share a timestamp. The interval after the second token spans
+`(last - second) / (count - 2)`. Missing intervals are null. For serial
+requests the engine start to last token includes previous requests.
+
+The asynchronous worker alternates two destination slots. The owner
+enqueues copies to pinned CPU memory before recording a stream event.
+Each result thread binds its local device, waits for completion and
+exchanges errors on a separate Gloo group. Rank zero broadcasts the
+accepted sequence on that group. The scheduler can use the original
+group independently. A new launch waits for the previous result to
+protect shared device buffers. Finishing or shutting down drains the
+pending result before releasing the graph or changing the generation.
