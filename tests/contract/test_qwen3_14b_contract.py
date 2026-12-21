@@ -686,10 +686,19 @@ def test_feedback_compiles_to_one_chip_submission(monkeypatch, tmp_path, runtime
         host_ids = next(p for p in meta["params"] if _strip_ssa_suffix(p["name"]) == "host_ids")
         assert host_ids["shape"] == [-1, module.SAMPLED_IDS_PAD]
         assert [p.name for p in (root / "next_levels").iterdir() if p.is_dir()] == ["decode_feedback_fwd"]
-        host = ast.parse((root / "orchestration" / "host_orch.py").read_text())
-        submits = [n for n in ast.walk(host) if isinstance(n, ast.Call)
-                   and isinstance(n.func, ast.Name) and n.func.id == "_submit_chip"]
+        host = _function_def(root / "orchestration" / "host_orch.py", "qwen3_decode_feedback_host")
+        submits = [
+            call for call in ast.walk(host)
+            if isinstance(call, ast.Call) and ast.unparse(call.func) in {"_submit_chip", "orch.submit_next_level"}
+        ]
         assert len(submits) == 1
+        submit = submits[0]
+        # Older PyPTO passes the worker as the fifth argument to _submit_chip.
+        if ast.unparse(submit.func) == "_submit_chip" and len(submit.args) == 5:
+            worker = submit.args[4]
+        else:
+            (worker,) = [kw.value for kw in submit.keywords if kw.arg == "worker"]
+        assert ast.literal_eval(worker) == 0
         has_graph = any("rt_submit_graph(" in p.read_text()
                         for p in (root / "next_levels").rglob("orchestration/*.cpp"))
         assert has_graph == (runtime == "host_build_graph")

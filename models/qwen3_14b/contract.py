@@ -182,6 +182,7 @@ def qwen3_prefill_host(
         k_cache,
         v_cache,
         out,
+        worker=0,
     )
 
 
@@ -239,6 +240,7 @@ def qwen3_decode_host(
         out,
         sampled_ids,
         next_hidden,
+        worker=0,
     )
 
 
@@ -279,6 +281,7 @@ def qwen3_decode_logits_host(
         embed_weight, sampled_ids_in,
         k_cache, v_cache,
         out, next_hidden,
+        worker=0,
     )
 
 
@@ -338,6 +341,7 @@ def qwen3_decode_feedback_host(
         sampled_ids,
         next_hidden,
         host_ids,
+        worker=0,
     )
 
 
@@ -346,7 +350,7 @@ def qwen3_greedy_sample_host(
     logits: pl.Tensor,
     sampled_ids: pl.Out[pl.Tensor],
 ) -> pl.Tensor:
-    return greedy_sample_fwd(logits, sampled_ids)
+    return greedy_sample_fwd(logits, sampled_ids, worker=0)
 
 
 def build_prefill_compile_args(model_config: Any, runtime_config: Any) -> tuple[torch.Tensor, ...]:
