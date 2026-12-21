@@ -43,16 +43,18 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
                       args
 #endif
     );
-    // Routed W2 activations and scales alias W13's third L1 page.
-    // Finish its MTE1 reads before the first W2 MTE2 transfer.
+    // Routed W2 activations and their input scales alias W13's third L1 page.
+    // Finish its MTE1 reads before loading those inputs.
     pipe_barrier(PIPE_ALL);
 #ifdef STACK_OPEN_SHARED
     // The last W13 MAD has consumed both siblings' L1 packets. Reuse
     // the pages for the shared projection during the last activation.
     // W2's shared FIX still follows both acknowledgements so signal
     // 12 cannot be reused until both siblings have consumed it.
-    if (!jobs)
+    if (!jobs) {
         down::read_shared(arg(args, 9), arg(args, 10), arg(args, 11), arg(args, 12), worker);
+        down::prime_scales(arg(args, 5), worker, used, ids, jobs);
+    }
     down::start_shared(used);
     // Only FIX publishes the activation barrier and reuses tag 12.
     // Let MTE2 prepare the previously released prefix while FIX waits.

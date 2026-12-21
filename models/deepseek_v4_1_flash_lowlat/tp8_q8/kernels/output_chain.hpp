@@ -13,6 +13,25 @@
 #include "dense.hpp"
 namespace fast::dense {
 #ifdef __DAV_CUBE__
+__aicore__ inline void wo_b_panel(int k, int b) {
+    constexpr int N = 160, K = O, Step = 128;
+    load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)StageB, k * (Step / 16), 0,
+                    Step / 16, N / 32, K / 16, N / 16, true);
+    load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)StageScale, 0, k * Step / 64, N / 16, Step / 64, K / 64,
+                       Step / 64);
+}
+// The indexed path can reserve three 20 KiB panels. Each MX
+// address uses the same data-base / 16 convention as the MADs.
+constexpr int StagedB = 3, PanelB = 128 * 160;
+static_assert(StagedB * PanelB <= 65536 && (StagedB - 1) * PanelB / 16 + PanelB / 32 <= 4096);
+__aicore__ inline void preload_b() {
+    order<PIPE_MTE2, PIPE_MTE1>(6);
+#pragma unroll
+    for (int i = 0; i < StagedB; ++i)
+        wo_b_panel(i, i * PanelB);
+}
+
+template <bool Preloaded = false>
 __aicore__ inline void project_b(bytes x, bytes sx) {
     constexpr int N = 160, K = O, Step = 128;
     constexpr int X = 0, S = K * 16, Per = Step * N;
@@ -24,25 +43,26 @@ __aicore__ inline void project_b(bytes x, bytes sx) {
 #ifdef AO_QK_PAIR
     a_packets<Step, K / Step>(0, X, S);
 #endif
+    constexpr int Start = Preloaded ? StagedB : 0, Slots = Preloaded ? StagedB : 2;
+    static_assert(Per == PanelB);
+#pragma unroll
     for (int k = 0; k < K / Step; k++) {
-        int p = k & 1;
+        int p = k % Slots;
 #ifdef AO_QK_PAIR
         int a = k * Step * 16, b = p * Per;
-        if (k >= 2)
+        if (k >= Slots)
             take<PIPE_M, PIPE_MTE1>(p);
 #else
         int a = p * Step * 16, b = p * Per;
-        if (k >= 2)
+        if (k >= Slots)
             take<PIPE_M, PIPE_MTE1>(p);
         a_panel<Step>(a, X + k * Step * 16, S + k * Step / 2);
 #endif
-        load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)StageB, k * (Step / 16), 0,
-                        Step / 16, N / 32, K / 16, N / 16, true);
-        load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)StageScale, 0, k * Step / 64, N / 16, Step / 64, K / 64,
-                           Step / 64);
+        if (k >= Start)
+            wo_b_panel(k, b);
         order<PIPE_MTE1, PIPE_M>(p);
         dot<Step, N>(0, a, b, !k);
-        if (k + 2 < K / Step)
+        if (k + Slots < K / Step)
             signal<PIPE_M, PIPE_MTE1>(p);
     }
     order<PIPE_M, PIPE_FIX>();

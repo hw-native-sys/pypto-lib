@@ -58,6 +58,26 @@ constexpr int Factors = Rounded + 8 * N * 2, Table = Factors + Slots * 64;
 static_assert(Table + 256 <= 240 * 1024 && L1Sa + Depth * Sa <= 512 * 1024);
 
 #ifdef __DAV_CUBE__
+#ifdef W2_STAGE_SHARED
+// Reserve the unused W13 scale bank until all W2 readers finish.
+// The final W13 job uses (jobs - 1) & 1. Groups with no job use bank 0.
+constexpr int Initial = 3;
+static_assert(Initial <= Depth);
+__aicore__ inline int phase_scales(int jobs) {
+    constexpr int Bank = up::K * up::N / 32;
+    static_assert(Depth * Sb <= Bank && up::L1Sb + 2 * Bank <= 512 * 1024);
+    static_assert(up::L1Sb >= SharedL1 + B + A + Sb + Sa);
+    return up::L1Sb + (jobs & 1) * Bank;
+}
+__aicore__ inline void prime_scales(bytes sw, int col, int slots, index_list ids, int jobs) {
+    const int dst = phase_scales(jobs);
+#pragma unroll
+    for (int t = 0; t < Initial; ++t)
+        if (t < slots)
+            to_l1(dst + t * Sb, sw + (ids[t] * 32 + col) * Sb, Sb);
+}
+#endif
+
 __aicore__ inline void read_shared(bytes x, bytes sx, bytes w, bytes sw, int col) {
     constexpr int W = SharedL1, X = W + B, SW = X + A, SX = SW + Sb;
     SetLoop3Para();
@@ -104,6 +124,20 @@ __aicore__ inline void project(bytes x, bytes sx, bytes w, bytes sw, int col, in
 #ifdef W2_WAVE_RELEASE
     const int late = up::early_slots(slots);
 #endif
+#ifdef W2_STAGE_SHARED
+    const int jobs = (4 * slots + (slots + 1) / 2 + 31 - col) / 32;
+    const int scales = phase_scales(jobs);
+#else
+    constexpr int Initial = 0, scales = L1Sb;
+#endif
+#ifdef W2_ROW_INPUT
+    // Pairs never cross the end of the six-slot ring. Read the
+    // last activation separately when the expert count is odd.
+    constexpr int Batch = 2;
+    static_assert(Depth % Batch == 0 && 2 * Depth * A <= 65536);
+    static_assert((2 * Depth - 1) * A / 16 + Sa <= 4096);
+    const int grouped = slots / Batch * Batch;
+#endif
     for (int t = 0; t < slots + Depth - 1; ++t) {
         if (t < slots) {
             int ring = t % Depth;
@@ -114,7 +148,8 @@ __aicore__ inline void project(bytes x, bytes sx, bytes w, bytes sw, int col, in
                 expert = ids[t];
             if constexpr (!packed)
                 to_l1(L1B + ring * B, w + (expert * 32 + col) * B, B, ROUTED_READ_HINT);
-            to_l1(L1Sb + ring * Sb, sw + (expert * 32 + col) * Sb, Sb);
+            if (t >= Initial)
+                to_l1(scales + ring * Sb, sw + (expert * 32 + col) * Sb, Sb);
 #ifdef W2_WAVE_RELEASE
             if (late && t == late)
                 wait_flag_dev(PIPE_MTE2, 12);
@@ -127,25 +162,57 @@ __aicore__ inline void project(bytes x, bytes sx, bytes w, bytes sw, int col, in
 #ifdef W2_ROW_INPUT
             copy_gm_to_cbuf_multi_nd2nz((block)(uint64_t)(L1A + ring * A), x + t * A, 0, K, 0, Rows, K, 0,
                                         false);
+            if (t % Batch == Batch - 1 || t >= grouped) {
+                const int count = t < grouped ? Batch : 1;
+                const int head = ring + 1 - count;
+                to_l1(L1Sa + head * Sa, sx + (t + 1 - count) * Sa, count * Sa);
+                signal<PIPE_MTE2, PIPE_MTE1>(head);
+            }
 #else
             to_l1(L1A + ring * A, x + t * A, A);
-#endif
             to_l1(L1Sa + ring * Sa, sx + t * Sa, Sa);
             signal<PIPE_MTE2, PIPE_MTE1>(ring);
+#endif
         }
         if (t >= Depth - 1) {
             const int i = t - Depth + 1;
             const int ring = i % Depth;
             const int acc = ring * 16 * N * 4;
+#ifdef W2_ROW_INPUT
+            if (i % Batch == 0 || i >= grouped)
+                take<PIPE_MTE2, PIPE_MTE1>(ring);
+#else
             take<PIPE_MTE2, PIPE_MTE1>(ring);
+#endif
             // The entire 160 x 320 right matrix occupies 50 KiB in L0B.
             // Two 80-column subpanels allow the next transfer during MAD.
             static_assert(N == 160 && K == 320 && routed && packed);
             constexpr int First = N / 2;
+#ifdef W2_ROW_INPUT
+            // Retain the fixed zero stripe in both L0B halves.
+            constexpr int Live = 288;
+            static_assert(K == Live + 32 && First * K * 2 <= 65536);
+            const int blocks = i ? Live / 32 : K / 32;
+#else
+            constexpr int blocks = K / 32;
+#endif
             if (i == 0)
                 take<PIPE_M, PIPE_MTE1>(0);
+#ifdef W2_ROW_INPUT
+            // MTE1 alternates two full sets of six L0A pages.
+            // The 160-byte scales use a 320-byte L0A MX stride.
+            const int a = (i % (2 * Depth)) * A;
+            if (i % Batch == 0 || i >= grouped) {
+                const int count = i < grouped ? Batch : 1;
+                auto src = (__cbuf__ int8_t *)(uint64_t)(L1A + ring * A);
+                auto mx = (__cbuf__ void *)(uint64_t)(L1Sa + ring * Sa);
+                load_cbuf_to_ca((__ca__ int8_t *)(uint64_t)a, src, 0, 0, 1, count * (K / 32), 1, 1, false);
+                load_cbuf_to_ca_mx(a / 16, mx, 0, 0, count, K / 64, K / 64, K / 32);
+            }
+#else
             int a = (i & 1) * A;
             a_panel<K>(a, L1A + (i % LoadSlots) * A, L1Sa + (i % LoadSlots) * Sa);
+#endif
             recv2<PIPE_MTE1>(ring);
             if (i >= Depth)
                 take<PIPE_FIX, PIPE_M>(ring);
@@ -156,8 +223,8 @@ __aicore__ inline void project(bytes x, bytes sx, bytes w, bytes sw, int col, in
                 if (i)
                     take<PIPE_M, PIPE_MTE1>(p);
                 load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)(uint64_t)(L1B + ring * B),
-                                p * (First / 16), 0, width / 16, K / 32, N / 16, width / 16, false);
-                load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)(uint64_t)(L1Sb + ring * Sb + b / 32), 0, 0,
+                                p * (First / 16), 0, width / 16, blocks, N / 16, width / 16, false);
+                load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)(uint64_t)(scales + ring * Sb + b / 32), 0, 0,
                                    width / 16, K / 64, K / 64, K / 64);
                 if (p && i + Depth < slots) {
                     signal<PIPE_MTE1, PIPE_MTE2>(ring);
@@ -264,8 +331,8 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
     constexpr int Lead = packed ? Depth - 1 : 0;
     static_assert(packed && routed && K == 320 && N == 160);
     // Physical input stride remains K=320. Only 288 channels can be live.
-    // Install the last K stripe once for each L1 stage, then both vector
-    // lanes can issue exactly 45 instead of 50 packed fractal reads.
+    // The layer chain needs the L1 zero stripe only for the initial
+    // pair of L0B loads. The standalone entry fills every L1 page.
     constexpr int Piece = 288 * N / 2;
     constexpr int Blank = Table + 256;
 #ifdef W2_SEED_PAIR
@@ -282,8 +349,12 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
                 vsts(z, (row)Blank, i * 256, NORM_B8, mask);
         }
         order<PIPE_V, PIPE_MTE3>(6);
+#ifdef W2_ROW_INPUT
+        copy_ubuf_to_cbuf((block)(L1B + Piece * 2), (row)Blank, 0, 1, N, 0, 0);
+#else
         for (int ring = 0; ring < Depth && ring < slots; ++ring)
             copy_ubuf_to_cbuf((block)(L1B + ring * B + Piece * 2), (row)Blank, 0, 1, N, 0, 0);
+#endif
     }
     if constexpr (packed && routed)
         make_lut((row)Table);

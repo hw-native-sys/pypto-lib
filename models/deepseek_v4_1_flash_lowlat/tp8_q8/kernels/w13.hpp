@@ -12,6 +12,7 @@
 #if defined(W2_STAGE_SHARED) && defined(__DAV_CUBE__)
 namespace fast::down {
 __aicore__ inline void read_shared(bytes x, bytes sx, bytes w, bytes sw, int col);
+__aicore__ inline void prime_scales(bytes w, int col, int slots, index_list ids, int jobs);
 }
 #endif
 
@@ -198,6 +199,12 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
 #ifdef OVERLAP_SCALES
         if (job + 1 < jobs)
             prefetch_scales(sw, block_id, job + 1, route, used);
+        else if constexpr (routed) {
+            // The last job uses one MX bank. MTE1 has read the
+            // other bank for the last time, so W2 may claim it.
+            order<PIPE_MTE1, PIPE_MTE2>(4);
+            down::prime_scales(arg(layer, 5), block_id, used, route, jobs);
+        }
         const int sf = L1Sb + phase * (K * N / 32), c = phase * 16 * N * 4;
         if (job || !first_ready)
             take<PIPE_MTE2, PIPE_MTE1>(phase);

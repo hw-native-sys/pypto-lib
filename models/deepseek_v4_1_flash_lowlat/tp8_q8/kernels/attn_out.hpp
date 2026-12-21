@@ -1145,6 +1145,20 @@ __aicore__ inline void first(args_t args
     copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)Sx, (__gm__ uint16_t *)arg(args, 12), 0, K / 32, 0,
                                 K / 64, 7, 0, false);
 #else
+#ifdef AO_STAGE_A
+        // The two leading weight panels are already in L0B. Transfer
+        // all scale pairs, then let the first K512 start while the
+        // remaining 3584 columns are still moving into L1.
+        set_mte2_nz_para((uint64_t(K / 64) << 32) | (1ULL << 16) | 1);
+        copy_gm_to_cbuf_multi_dn2nz((__cbuf__ uint16_t *)Sx, (__gm__ uint16_t *)arg(args, 15), 0, K / 32, 0,
+                                    K / 64, 8, 0, false);
+        set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
+        auto input = arg(args, 14);
+        copy_gm_to_cbuf_multi_nd2nz((block)X, input, 0, K, 0, 8, Step, 0, false);
+        order<PIPE_MTE2, PIPE_MTE1>();
+        copy_gm_to_cbuf_multi_nd2nz((block)(Step * 16), input + Step, 0, K, 0, 8, K - Step, 0, false);
+        signal<PIPE_MTE2, PIPE_MTE1>(4);
+#else
     copy_gm_to_cbuf_multi_nd2nz((block)X, arg(args, 14), 0, K, 0, 8, K, 0, false);
 #ifdef AO_HEAD_FOLD
     set_mte2_nz_para((uint64_t(K / 64) << 32) | (1ULL << 16) | 1);
@@ -1154,10 +1168,17 @@ __aicore__ inline void first(args_t args
     to_l1(Sx, arg(args, 15), K / 2);
 #endif
 #endif
+#endif
 #ifdef STACK_DRAFT_CHAIN
     }
 #endif
-    order<PIPE_MTE2, PIPE_MTE1>();
+#ifdef AO_STAGE_A
+    constexpr bool Stream = !Draft;
+#else
+    constexpr bool Stream = false;
+#endif
+    if constexpr (!Stream)
+        order<PIPE_MTE2, PIPE_MTE1>();
 #ifdef AO_DEFER_B
     // B and its scales have disjoint L1 storage. The WO_A activation
     // above must not wait for the WO_B weights. project_b closes MTE2.
@@ -1168,19 +1189,23 @@ __aicore__ inline void first(args_t args
 #pragma unroll
 #endif
     for (int i = 0; i < K / Step; i++) {
-        int p = i & 1;
+        const int p = i & 1, b = p * Step * N;
+        if constexpr (Stream)
+            if (i == 1)
+                take<PIPE_MTE2, PIPE_MTE1>(4);
 #ifdef AO_QK_PAIR
-        int a = i * Step * 16, b = p * Step * N;
-        if (!(i % 4))
-            a_packets<Step, 4>(a, X + i * Step * 16, Sx + i * Step / 2);
-        if (i >= 2)
-            take<PIPE_M, PIPE_MTE1>(p);
+        constexpr bool BatchA = !Stream;
 #else
-        int a = p * Step * 16, b = p * Step * N;
+        constexpr bool BatchA = false;
+#endif
+        const int a = (BatchA ? i : p) * Step * 16;
+        if constexpr (BatchA)
+            if (!(i % 4))
+                a_packets<Step, 4>(a, X + i * Step * 16, Sx + i * Step / 2);
         if (i >= 2)
             take<PIPE_M, PIPE_MTE1>(p);
-        a_panel<Step>(a, X + i * Step * 16, Sx + i * Step / 2);
-#endif
+        if constexpr (!BatchA)
+            a_panel<Step>(a, X + i * Step * 16, Sx + i * Step / 2);
 #ifdef AO_STAGE_A
         if (i >= 2)
             stage_weight(i);
@@ -1200,6 +1225,12 @@ __aicore__ inline void first(args_t args
     // its two stores before the WO_B cross-core barrier.
     give_result<N, 8, 0>(dense::Result, 0);
     set_intra_block(PIPE_FIX, 1);
+    if constexpr (Stream) {
+        // L0B belongs to WO_A until its last multiply has retired.
+        // The data-and-scale handoff to the Vector lane is independent.
+        order<PIPE_M, PIPE_MTE1>(6);
+        dense::preload_b();
+    }
     wait_intra_block(PIPE_S, 2);
 }
 #endif
@@ -1226,6 +1257,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     inner_clock<5, 1>(args, tile);
 #endif
     ao::begin(args, tile);
+#ifdef AO_STAGE_A
+    if (col >= 16)
+        dense::preload_b();
+#endif
     recv2<PIPE_S>(4);
 #ifdef STACK_DETAIL_CLOCKS
     inner_clock<5, 3>(args, tile);
@@ -1245,7 +1280,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
 #ifdef STACK_DETAIL_CLOCKS
     inner_clock<5, 8>(args, tile);
 #endif
+#ifdef AO_STAGE_A
+    dense::project_b<true>(arg(args, 16), arg(args, 17));
+#else
     dense::project_b(arg(args, 16), arg(args, 17));
+#endif
 #if defined(STRIPE_OUTPUT) || defined(OWNER_OUTPUT)
     // The activation and partial HC workspaces are below this point
     // once the output projection starts. Each sibling gets four rows.
