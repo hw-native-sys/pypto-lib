@@ -69,6 +69,7 @@ from .config import (
 from .decode_metadata import (
     REJECTION_STATE_META_WIDTH,
     ROPE_HALF,
+    STATE_ENGRAM_HISTORY_START,
     STATE_TOKEN_WIDTH,
     WINDOW_TABLE_DYN,
     commit_drafts,
@@ -83,16 +84,14 @@ from .decode_metadata import ROPE_ROWS_DYN as DRAFT_ROPE_ROWS_DYN
 from .dspark_drafter import MAIN_IN, dspark_drafter
 from .engram import (
     ENGRAM_K,
-    ENGRAM_LOOKUPS_DYN,
     ENGRAM_ROWS,
     ENGRAM_SHARD_ROWS,
-    ENGRAM_PAYLOAD_INIT,
-    ENGRAM_SCALE_INIT,
     ENGRAM_STORAGE,
     ENGRAM_WINDOW_ROWS,
     KV_OUT_LOCAL,
     N_HASH_COLS,
-    build_random_engram_ids,
+    NGRAM_SIZE,
+    engram_hash,
 )
 from .hc import hc_head_norm, hc_head_norm_store
 from .lm_head import (
@@ -168,7 +167,10 @@ def decode_fwd_rank(
     target_window_table: pl.Tensor[[DECODE_BATCH, WINDOW_TABLE_DYN], pl.INT32],
     target_c2a_table: pl.Tensor[[DECODE_BATCH, FWD_C2A_TABLE_DYN], pl.INT32],
     target_c1a_table: pl.Tensor[[DECODE_BATCH, FWD_C1A_TABLE_DYN], pl.INT32],
-    engram_ids: pl.Tensor[[2 * PADDED_ROWS * N_HASH_COLS, 1], pl.INT32],
+    engram_token_map: pl.Tensor[[VOCAB], pl.INT32],
+    engram_multipliers: pl.Tensor[[2, NGRAM_SIZE], pl.INT64],
+    engram_primes: pl.Tensor[[2, N_HASH_COLS], pl.INT32],
+    engram_offsets: pl.Tensor[[2, N_HASH_COLS], pl.INT32],
     engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
@@ -227,7 +229,6 @@ def decode_fwd_rank(
     sampling_top_ks: pl.Tensor[[TARGET_ROWS], pl.INT32],
     sampling_top_ps: pl.Tensor[[TARGET_ROWS], pl.FP32],
     sampling_seeds: pl.Tensor[[TARGET_ROWS], pl.INT32],
-    sampling_positions: pl.Tensor[[TARGET_ROWS], pl.INT32],
     draft_table: pl.Tensor[[DSPARK_DRAFT_LAYERS, DECODE_BATCH, TABLE_DYN], pl.INT32],
     draft_cos: pl.Tensor[[DRAFT_ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
     draft_sin: pl.Tensor[[DRAFT_ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
@@ -364,6 +365,10 @@ def decode_fwd_rank(
         local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices,
         mesh_window, mesh_signal, rank,
     )
+    engram_ids = engram_hash(
+        state_tokens, state_meta, slot_ids, active_widths, engram_token_map,
+        engram_multipliers, engram_primes, engram_offsets, STATE_ENGRAM_HISTORY_START,
+    )
     # Device metadata masks unused verification rows in this fixed-capacity graph.
     decode_fwd(
         engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
@@ -421,7 +426,7 @@ def decode_fwd_rank(
         prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
         lm_verify_tp8(
             sample_shard, active_widths, proposals, state_meta,
-            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, local_position_ids,
             sampling_logits_window, sampling_logits_done, target_sampled_ids, rank, TARGET_ROWS,
         )
     else:
@@ -442,7 +447,7 @@ def decode_fwd_rank(
         prepare_rejection_proposals(slot_ids, generations, active_widths, state_tokens, state_meta, proposals)
         dspark_rejection_sample(
             sample_logits[:TARGET_ROWS, :], active_widths, proposals, state_meta,
-            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, local_position_ids,
             target_sampled_ids,
         )
     markov_row_indices = pl.create_tensor([LOGIT_ROWS], dtype=pl.INT32)
@@ -554,13 +559,18 @@ def decode_fwd_rank(
 
 @pl.jit.host
 def decode_fwd_lowlat(
+    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
     slot_ids: pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT32],
     generations: pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT32],
     target_embedding_weight: pl.Tensor[[TP_SIZE, VOCAB_PER_TP, D], pl.BF16],
     target_window_table: pl.Tensor[[TP_SIZE, DECODE_BATCH, WINDOW_TABLE_DYN], pl.INT32],
     target_c2a_table: pl.Tensor[[TP_SIZE, DECODE_BATCH, FWD_C2A_TABLE_DYN], pl.INT32],
     target_c1a_table: pl.Tensor[[TP_SIZE, DECODE_BATCH, FWD_C1A_TABLE_DYN], pl.INT32],
-    engram_ids: pl.Tensor[[TP_SIZE, 2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
+    engram_token_map: pl.Tensor[[TP_SIZE, VOCAB], pl.INT32],
+    engram_multipliers: pl.Tensor[[TP_SIZE, 2, NGRAM_SIZE], pl.INT64],
+    engram_primes: pl.Tensor[[TP_SIZE, 2, N_HASH_COLS], pl.INT32],
+    engram_offsets: pl.Tensor[[TP_SIZE, 2, N_HASH_COLS], pl.INT32],
     engram_wkv: pl.Tensor[[TP_SIZE, 2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[TP_SIZE, 2 * (ENGRAM_K // 32), KV_OUT_LOCAL], pl.FP8E8M0],
     engram_weight: pl.Tensor[[TP_SIZE, 2, HC_MULT, D], pl.FP32],
@@ -617,7 +627,6 @@ def decode_fwd_lowlat(
     sampling_top_ks: pl.Tensor[[TP_SIZE, TARGET_ROWS], pl.INT32],
     sampling_top_ps: pl.Tensor[[TP_SIZE, TARGET_ROWS], pl.FP32],
     sampling_seeds: pl.Tensor[[TP_SIZE, TARGET_ROWS], pl.INT32],
-    sampling_positions: pl.Tensor[[TP_SIZE, TARGET_ROWS], pl.INT32],
     draft_table: pl.Tensor[[TP_SIZE, DSPARK_DRAFT_LAYERS, DECODE_BATCH, TABLE_DYN], pl.INT32],
     draft_cos: pl.Tensor[[TP_SIZE, DRAFT_ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
     draft_sin: pl.Tensor[[TP_SIZE, DRAFT_ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
@@ -704,7 +713,6 @@ def decode_fwd_lowlat(
     target_window_table.bind_dynamic(2, WINDOW_TABLE_DYN)
     target_c2a_table.bind_dynamic(2, FWD_C2A_TABLE_DYN)
     target_c1a_table.bind_dynamic(2, FWD_C1A_TABLE_DYN)
-    engram_ids.bind_dynamic(1, ENGRAM_LOOKUPS_DYN)
     target_hidden_padded.bind_dynamic(1, T_DYN)
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
@@ -726,13 +734,6 @@ def decode_fwd_lowlat(
     draft_head_hidden.bind_dynamic(1, B_DYN)
     draft_ids.bind_dynamic(1, B_DYN)
     confidences.bind_dynamic(1, B_DYN)
-    engram_scale_buffer = pld.alloc_window_buffer(
-        [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8, memory_source=ENGRAM_STORAGE, init=ENGRAM_SCALE_INIT,
-    )
-    engram_payload_buffer = pld.alloc_window_buffer(
-        [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8,
-        memory_source=ENGRAM_STORAGE, init=ENGRAM_PAYLOAD_INIT,
-    )
     engram_kv_buf = pld.alloc_window_buffer([ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
     engram_signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
@@ -744,10 +745,6 @@ def decode_fwd_lowlat(
     target_winners_buf = pld.alloc_window_buffer([TARGET_ROWS * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
     markov_winners_buf = pld.alloc_window_buffer([DSPARK_QUERY_WIDTH * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        engram_scales = pld.window(engram_scale_buffer, [2 * ENGRAM_SHARD_ROWS, 8], dtype=pl.UINT8)
-        engram_payload = pld.window(
-            engram_payload_buffer, [2 * ENGRAM_SHARD_ROWS, 256], dtype=pl.UINT8,
-        )
         engram_kv_window = pld.window(engram_kv_buf, [ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
         engram_signal = pld.window(engram_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
         mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
@@ -761,7 +758,8 @@ def decode_fwd_lowlat(
         decode_fwd_rank(
             slot_ids[rank], generations[rank], target_embedding_weight[rank], target_window_table[rank],
             target_c2a_table[rank], target_c1a_table[rank],
-            engram_ids[rank], engram_scales, engram_payload, engram_wkv[rank],
+            engram_token_map[rank], engram_multipliers[rank], engram_primes[rank], engram_offsets[rank],
+            engram_scales, engram_payload, engram_wkv[rank],
             engram_wkv_scale[rank], engram_weight[rank], hc_attn_fn[rank], hc_attn_scale[rank],
             hc_attn_base[rank], attn_norm_weight[rank], wq_a[rank], wq_a_scale[rank],
             q_norm_weight[rank], wq_b[rank], wq_b_scale[rank],
@@ -776,7 +774,7 @@ def decode_fwd_lowlat(
             routed_w2_scale[rank], shared_w1[rank], shared_w1_scale[rank], shared_w2[rank],
             shared_w2_scale[rank], shared_w3[rank], shared_w3_scale[rank], final_norm_weight[rank],
             lm_head_weight[rank], sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank],
-            sampling_seeds[rank], sampling_positions[rank], draft_table[rank], draft_cos[rank],
+            sampling_seeds[rank], draft_table[rank], draft_cos[rank],
             draft_sin[rank], draft_main_proj_weight[rank], draft_main_proj_scale[rank],
             draft_main_norm_weight[rank], zero_prefill_tokens[rank], draft_embedding_weight[rank],
             draft_hc_attn_fn[rank], draft_hc_attn_scale[rank], draft_hc_attn_base[rank],
@@ -895,7 +893,10 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
         "final_norm_weight": 1.0,
         "sampling_temperatures": torch.full((TP_SIZE, TARGET_ROWS), 0.0 if greedy else 0.7),
         "sampling_seeds": torch.arange(DECODE_BATCH, dtype=torch.int32).repeat_interleave(DECODE_SEQ).repeat(TP_SIZE, 1),
-        "sampling_positions": torch.arange(DECODE_SEQ, dtype=torch.int32).repeat(DECODE_BATCH).repeat(TP_SIZE, 1),
+        "engram_token_map": torch.arange(VOCAB, dtype=torch.int32).repeat(TP_SIZE, 1),
+        "engram_multipliers": torch.arange(1, 2 * NGRAM_SIZE + 1).reshape(1, 2, NGRAM_SIZE).repeat(TP_SIZE, 1, 1),
+        "engram_primes": ENGRAM_ROWS,
+        "engram_offsets": 0,
     }
     if start_pos > 2:
         initial.update(index_cache_pool=0x21, index_cache_scale_pool=1.0)
@@ -904,22 +905,18 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
     }
     specs = {}
     for name, param in inspect.signature(entry._func).parameters.items():
+        if name in ("engram_scales", "engram_payload"):
+            continue
         ann = param.annotation
         if name in aliases:
             source = specs[aliases[name]]
-            specs[name] = TensorSpec(name, source.shape, source.dtype, init_value=source.init_value)
+            specs[name] = TensorSpec(name, source.shape, source.dtype, init_value=source.init_value, resident="stacked")
             continue
-        if name == "engram_ids":
-            shape = [TP_SIZE, 2 * PADDED_ROWS * N_HASH_COLS, 1]
-        else:
-            shape = [d if isinstance(d, int) else extents[d.name] for d in ann.shape]
+        shape = [d if isinstance(d, int) else extents[d.name] for d in ann.shape]
         dtype = _torch_dtype(ann.dtype)
         if ann.layout == pl.NZ:
             shape = block_nz_shape(shape, dtype)
         value = initial.get(name)
-        if name == "engram_ids":
-            active_tokens = active_requests * ROWS
-            value = build_random_engram_ids(1, PADDED_ROWS, active_tokens, ENGRAM_ROWS).repeat(TP_SIZE, 1, 1)
         if name == "draft_window_cache" or (start_pos > 2 and name in ("window_cache_pool", "compressed_cache_pool")):
             def cache_init(shape=tuple(shape), compressed=name == "compressed_cache_pool"):
                 payload = (0x21 if compressed else 0x20) if start_pos > 2 else 0
@@ -933,7 +930,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
             value = 1.0
         if 'routed_w' in name and value is None:
             value = SparseZero(shape, dtype)
-        specs[name] = TensorSpec(name, shape, dtype, init_value=value)
+        specs[name] = TensorSpec(name, shape, dtype, init_value=value, resident="stacked")
 
     for name in ("slot_ids", "generations", "state_meta", "state_tokens"):
         specs[name].init_value = specs[name].create_tensor()
@@ -946,6 +943,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
     meta[..., state_ops.STATE_COMMITTED] = start_pos
     meta[..., state_ops.STATE_DRAFT_COUNT] = ROWS - 1
     meta[..., state_ops.STATE_LIMIT] = limit
+    meta[..., STATE_ENGRAM_HISTORY_START:state_ops.STATE_META_WIDTH] = -1
     first_rejected = 1 if greedy else 0
     specs["state_tokens"].init_value[:, :active_requests, first_rejected + 1] = 1
     for offset in range(ROWS - 1):
@@ -953,7 +951,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
         meta[..., start + int(offset == first_rejected)] = torch.tensor(1.0).view(torch.int32)
 
     validate_table_capacities(specs["target_window_table"], specs["draft_table"])
-    return [specs[name] for name in entry.param_names]
+    return [specs[name] for name in entry.param_names if name in specs]
 
 
 def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, greedy=False):
@@ -1053,7 +1051,7 @@ if __name__ == "__main__":
     parser.add_argument("--weight-bank-size", type=int, choices=(1, FLASH.num_hidden_layers), default=WEIGHT_BANK_SIZE)
     parser.add_argument("--draft-weight-bank-size", type=int, choices=(1, DSPARK_DRAFT_LAYERS), default=DRAFT_WEIGHT_BANK_SIZE)
     parser.add_argument("-d", "--device", default=",".join(map(str, range(TP_SIZE))))
-    parser.add_argument("--engram-storage", "--engram-lookup", choices=("host", "device"), default="host")
+    parser.add_argument("--engram-storage", "--engram-lookup", choices=("host", "device"), default=ENGRAM_STORAGE)
     parser.add_argument("--engram-table-rows", type=int, default=ENGRAM_ROWS)
     parser.add_argument("--greedy", action="store_true", help="compile greedy decode and use zero temperatures in the smoke fixture")
     parser.add_argument("--compact-greedy-proposals", action="store_true", help="store greedy proposals as point masses")
@@ -1084,6 +1082,9 @@ if __name__ == "__main__":
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
     specs = build_tensor_specs(start_pos=args.start_pos, decode_steps=decode_steps, greedy=args.greedy)
     verify_outputs = not args.compile_only and not _bench_enabled()
+    if verify_outputs:
+        inputs = {spec.name: spec for spec in specs}
+        query = inputs["state_tokens"].init_value.clone()
     with zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources:
         result = run(
             a5_default_runtime="host_build_graph",
@@ -1105,5 +1106,13 @@ if __name__ == "__main__":
             raise RuntimeError("Decode smoke output readback is missing")
         if "accepted_ids" not in result.tensors:
             raise RuntimeError("Decode smoke accepted_ids readback is missing")
+        # The new anchor has not yet been processed by the target.
+        counts = result.tensors["accepted_counts"]
+        history = result.tensors["state_meta"][..., STATE_ENGRAM_HISTORY_START:state_ops.STATE_META_WIDTH]
+        for rank, count in enumerate(counts[:, 0].tolist()):
+            expected = torch.full_like(history[rank, 0], -1)
+            tail = query[rank, 0, :count].flip(0)[:state_ops.STATE_ENGRAM_HISTORY_WIDTH]
+            expected[:tail.numel()] = tail
+            torch.testing.assert_close(history[rank, 0], expected, rtol=0, atol=0)
         verify_decode_state_outputs(result.tensors, start_pos=args.start_pos, greedy=args.greedy)
         print("[DSPARK] Recurrent state and draft publication checks passed.", flush=True)

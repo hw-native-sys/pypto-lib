@@ -42,8 +42,10 @@ STATE_ANCHOR = 2
 STATE_COMMITTED = 3
 STATE_DRAFT_COUNT = 4
 STATE_LIMIT = 5
-STATE_META_WIDTH = 6
 STATE_PROPOSAL_FORMAT = 6
+STATE_ENGRAM_HISTORY_START = 7
+STATE_ENGRAM_HISTORY_WIDTH = FLASH.engram_max_ngram_size - 1
+STATE_META_WIDTH = STATE_ENGRAM_HISTORY_START + STATE_ENGRAM_HISTORY_WIDTH
 PROPOSAL_POINT_MASS = 0x44535001
 STATE_PROPOSAL_START = 16
 REJECTION_STATE_META_WIDTH = STATE_PROPOSAL_START + DSPARK_QUERY_WIDTH * VOCAB
@@ -263,7 +265,7 @@ def decode_accept(
                 slot = owned_slot
                 width = pl.read(active_widths, [request])
                 if slot >= 0 and slot < DECODE_BATCH and (width > 0) and (width <= ROWS):
-                    meta_row = pl.load(state_meta, [slot, 0], [1, 8], [1, STATE_META_WIDTH])
+                    meta_row = pl.load(state_meta, [slot, 0], [1, STATE_PROPOSAL_START])
                     valid = pl.read(meta_row, [0, STATE_VALID])
                     generation = pl.read(meta_row, [0, STATE_GENERATION])
                     expected = pl.read(generations, [request])
@@ -287,6 +289,16 @@ def decode_accept(
                                         still_matching = pl.cast(0, pl.INT32)
                         accepted = pl.cast(matched + 1, pl.INT32)
                         next_token = pl.cast(pl.read(sampled_ids, [request * ROWS + matched, 0]), pl.INT64)
+                        # Commit the old anchor and matched drafts before replacing the anchor.
+                        history = pl.tile.create([1, 8], pl.INT32)
+                        for h in pl.unroll(STATE_ENGRAM_HISTORY_WIDTH):
+                            if matched >= h:
+                                token = pl.cast(pl.read(state_tokens, [slot, matched - h]), pl.INT32)
+                            else:
+                                token = pl.tile.read(meta_row, [0, STATE_ENGRAM_HISTORY_START + h - matched - 1])
+                            pl.tile.write(history, [0, h], token)
+                        tail = pl.set_validshape(history, 1, STATE_ENGRAM_HISTORY_WIDTH)
+                        pl.store(tail, [slot, STATE_ENGRAM_HISTORY_START], state_meta)
                         element_state_tokens = pl.tile.create([1, 4], pl.INT64)
                         pl.tile.write(element_state_tokens, [0, 0], next_token)
                         pl.store(pl.set_validshape(element_state_tokens, 1, 1), [slot, 0], state_tokens)
