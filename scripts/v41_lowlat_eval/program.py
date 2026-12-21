@@ -40,8 +40,8 @@ def check_simpler():
 
 def _check_route_slots(target, draft):
     """Reject older graphs that can overflow when every verification row routes differently."""
-    for rows, module in ((WIDTH, target), (DRAFT_TOKENS, draft)):
-        slots = getattr(module, "ROUTE_SLOTS", 0)
+    for rows, module, field in ((WIDTH, target, "TARGET_ROUTE_SLOTS"), (DRAFT_TOKENS, draft, "DRAFT_ROUTE_SLOTS")):
+        slots = getattr(module, field, getattr(module, "ROUTE_SLOTS", 0))
         if slots < rows * module.TOPK or slots % 8:
             raise ValueError(f"Insufficient aligned MoE capacity for {rows} rows and Top{module.TOPK}")
 
@@ -56,7 +56,8 @@ def load_entry(tp: int, mode: str, storage="host"):
     before = sys.argv
     try:
         sys.argv = [
-            before[0], "--lowlat-fixed-five", "--tp", str(tp), "--weight-bank-size", str(banks[0]),
+            before[0], "--lowlat-fixed-five", "--spec-tokens", str(DRAFT_TOKENS),
+            "--tp", str(tp), "--weight-bank-size", str(banks[0]),
             "--draft-weight-bank-size", str(banks[1]), "--engram-table-rows", str(banks[2]),
             "--engram-storage", storage,
         ]

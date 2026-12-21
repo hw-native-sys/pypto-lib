@@ -25,8 +25,7 @@ _MANIFEST = ".lowlat-overlay.json"
 _SLOT_COMMENT = "# All rows may choose disjoint experts. Align the packed int32 IDs to 32 bytes."
 _DECISION = "            decision = pl.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)"
 
-# Only the ordinary rejection sampler is used by this suite. Recent upstream
-# models have another decision store in the optional compact greedy path.
+# Older revisions use the ordinary rejection sampler.
 _CONTROLS = {
     "config.py": [
         ("DECODE_BATCH = 1\nDSPARK_SPEC_TOKENS = 5\n",
@@ -76,8 +75,34 @@ DSPARK_SPEC_TOKENS = 7 if _fixed_five else 5
 }
 
 
-def _adapt(name: str, text: str) -> str:
-    for old, new, count in _CONTROLS[name]:
+# K=7 models with fused TP8 verification already size the graph and route
+# buffers. Apply the replay policy at the common commit point until the
+# selected revision exposes the native flag.
+_K7_CONTROLS = {
+    "config.py": [
+        ("_options = _parser.parse_known_args()[0]",
+         '_parser.add_argument("--lowlat-fixed-five", action="store_true")\n'
+         "_options = _parser.parse_known_args()[0]\n"
+         "FIXED_ACCEPT = 5 if _options.lowlat_fixed_five else 0", 1),
+    ],
+    "decode_metadata.py": [
+        ("    DSPARK_QUERY_WIDTH,\n", "    DSPARK_QUERY_WIDTH,\n    FIXED_ACCEPT,\n", 1),
+        ("                        accepted = pl.cast(matched + 1, pl.INT32)",
+         """                        if FIXED_ACCEPT > 0:
+                            matched = pl.min(count, FIXED_ACCEPT - 1)
+                        accepted = pl.cast(matched + 1, pl.INT32)""", 1),
+        ("                    token = pl.read(sampled_ids, [work, 0])",
+         """                    token = pl.read(sampled_ids, [work, 0])
+                    if FIXED_ACCEPT > 0:
+                        if offset < accepted - 1:
+                            slot = pl.read(slot_ids, [request])
+                            token = pl.cast(pl.read(state_tokens, [slot, offset + 1]), pl.INT32)""", 1),
+    ],
+}
+
+
+def _adapt(name: str, text: str, edits) -> str:
+    for old, new, count in edits:
         # Strip the exact already-adapted text when checking uniqueness. A
         # replacement can include its own anchor, as with the TOPK definitions.
         if text.count(new) == count and old not in text.replace(new, ""):
@@ -110,11 +135,15 @@ def _expected(source: Path) -> dict[Path, bytes]:
                 raise ValueError(f"Invalid model archive member: {path}")
             files[path] = archive.extractfile(member).read()
     changed = []
-    for name in _CONTROLS:
+    controls = _CONTROLS
+    config = files.get(_MODEL / "config.py", b"")
+    if b"TARGET_ROUTE_SLOTS =" in config:
+        controls = {} if b"--lowlat-fixed-five" in config else _K7_CONTROLS
+    for name, edits in controls.items():
         path = _MODEL / name
         if path not in files:
             raise ValueError(f"Missing upstream lowlat module: {path}")
-        result = _adapt(name, files[path].decode()).encode()
+        result = _adapt(name, files[path].decode(), edits).encode()
         ast.parse(result, filename=str(path))
         if result != files[path]:
             changed.append(str(path))

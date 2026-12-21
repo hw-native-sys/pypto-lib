@@ -384,9 +384,11 @@ def configure_versions(args, config: dict, *, quiet: bool = False) -> dict:
         if key == "pypto_serving" and lowlat:
             continue
         if key == "pypto_lib" and lowlat and not latest:
-            # A shallow PR clone also works. Check both imported trees against
-            # the original lowlat driver without requiring its Git parents.
-            source = Path(os.getenv("V41_LOWLAT_LIB_ROOT") or SOURCE_ROOT).resolve()
+            # The driver no longer carries the frozen lowlat model.
+            override = os.getenv("V41_LOWLAT_LIB_ROOT")
+            source = Path(override).resolve() if override else sources / "pypto-lib" / commit
+            if not override and not (source / ".git").exists() and args.command in ("sync", "prepare", "run"):
+                _get_source("pypto-lib", commit, source, SOURCE_ROOT)
             if (any(_git(source, "rev-parse", "HEAD:" + path) != tree for path, tree in _LOWLAT_TREES.items())
                     or _git(source, "status", "--porcelain", "--", *_LOWLAT_TREES) != ""):
                 raise ValueError("Fixed lowlat requires the original clean model and golden trees")

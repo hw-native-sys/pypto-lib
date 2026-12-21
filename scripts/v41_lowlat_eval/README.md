@@ -82,8 +82,9 @@ metadata.
 Use the [A5 environment](../../docs/get-started/installation.md) from the
 repository root. Keep PyPTO, Simpler, PTOAS, `PYTHONPATH` and
 `LD_LIBRARY_PATH` unchanged between preparation and measurement.
-In fixed mode `V41_LOWLAT_LIB_ROOT` can select another checkout containing the matching
-seven-draft graph and Golden harness.
+Fixed mode obtains the pinned model in a separate checkout during
+`sync`, `prepare` or `run`. Set `V41_LOWLAT_LIB_ROOT` to reuse a clean
+checkout containing the matching seven-draft graph and Golden harness.
 
 ```bash
 LL=scripts/v41_lowlat_eval/eval.py

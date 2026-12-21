@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Exercise both supported lowlat layouts without importing the model or native packages."""
+"""Exercise lowlat source layouts without importing the model or native packages."""
 
 import json
 from pathlib import Path
@@ -41,21 +41,18 @@ class ModelOverlayTest(unittest.TestCase):
         self.git("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "fixture")
 
     def test_unmodified_upstream_and_cache(self):
-        for name, edits in overlay._CONTROLS.items():
-            path = self.model / name
-            text = path.read_text()
-            for old, new, count in edits:
-                self.assertEqual(text.count(new), count)
-                text = text.replace(new, old)
-            path.write_text(text)
         self.commit()
         result = overlay.prepare_model(self.source, self.target)
         marker = result / overlay._MANIFEST
         manifest = json.loads(marker.read_text())
         self.assertEqual(manifest["source_commit"], self.git("rev-parse", "HEAD"))
         self.assertEqual(len(manifest["changed"]), 5)
-        for name in overlay._CONTROLS:
-            self.assertEqual((result / overlay._MODEL / name).read_bytes(), (self.driver / name).read_bytes())
+        for name, edits in overlay._CONTROLS.items():
+            text = (result / overlay._MODEL / name).read_text()
+            for old, new, count in edits:
+                self.assertEqual(text.count(new), count)
+                text = text.replace(new, old)
+            self.assertEqual(text, (self.driver / name).read_text())
         self.assertFalse((result / ".git").exists())
         self.assertEqual((result / "golden/example").read_text(), "unchanged")
         self.assertEqual(self.git("status", "--porcelain"), "")
@@ -63,7 +60,24 @@ class ModelOverlayTest(unittest.TestCase):
         self.assertEqual(overlay.prepare_model(self.source, result), result)
         self.assertEqual(marker.stat().st_ino, inode)
 
+    def test_fused_verification_and_native_flag(self):
+        config = self.model / "config.py"
+        config.write_text(config.read_text() + "\nTARGET_ROUTE_SLOTS = 48\n")
+        shutil.copyfile(self.driver / "decode_metadata.py", self.model / "decode_metadata.py")
+        self.commit()
+        result = overlay.prepare_model(self.source, self.target)
+        files = json.loads((result / overlay._MANIFEST).read_text())["changed"]
+        self.assertEqual(files, [str(overlay._MODEL / name) for name in ("config.py", "decode_metadata.py")])
+        for name in files:
+            shutil.copyfile(result / name, self.source / name)
+        self.commit()
+        native = overlay.prepare_model(self.source, self.target.with_name("native"))
+        self.assertEqual(json.loads((native / overlay._MANIFEST).read_text())["changed"], [])
+
     def test_native_controls_and_tampering(self):
+        for name, edits in overlay._CONTROLS.items():
+            path = self.model / name
+            path.write_text(overlay._adapt(name, path.read_text(), edits))
         self.commit()
         result = overlay.prepare_model(self.source, self.target)
         self.assertEqual(json.loads((result / overlay._MANIFEST).read_text())["changed"], [])
