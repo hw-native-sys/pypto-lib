@@ -121,6 +121,7 @@ from .sample import (
     SAMPLED_IDS_PAD,
     dspark_rejection_sample,
     dspark_verify_greedy,
+    golden_sampling,
     golden_uniform,
     lm_verify_tp8,
 )
@@ -955,7 +956,53 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
     return [specs[name] for name in entry.param_names]
 
 
-def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, greedy=False):
+def _prepare_sampling_case(specs, case):
+    """Set up the TP8 stochastic smoke inputs and sample the zero target logits independently."""
+    inputs = {spec.name: spec for spec in specs}
+    meta = inputs["state_meta"].init_value
+    tokens = inputs["state_tokens"].init_value
+    seeds = inputs["sampling_seeds"].init_value
+    if case == "point-mass":
+        meta[:, 0, state_ops.STATE_PROPOSAL_FORMAT] = state_ops.PROPOSAL_POINT_MASS
+        meta[:, 0, state_ops.STATE_PROPOSAL_START:] = 0
+        # Include token zero, both sides of a shard boundary and the last token.
+        ids = [0, VOCAB_PER_TP - 1, VOCAB_PER_TP, 32767, VOCAB - 1, 0, 2 * VOCAB_PER_TP]
+        tokens[:, 0, 1:] = torch.tensor(ids[:DSPARK_QUERY_WIDTH])
+        seeds[:, 1] = 58237  # Accept the second proposal against the uniform target.
+    elif case == "filtered":
+        inputs["sampling_top_ks"].init_value = 1
+
+        def w1():
+            weight = torch.zeros(TP_SIZE, VOCAB, MARKOV_RANK, dtype=torch.bfloat16)
+            weight[:, :, :2] = 1
+            return weight
+
+        def w2():
+            # The first token of shard one wins over the last of shard zero by 2**-20.
+            weight = torch.zeros(TP_SIZE, VOCAB, MARKOV_RANK, dtype=torch.bfloat16)
+            weight[:, VOCAB_PER_TP - 1:VOCAB_PER_TP + 1, 0] = 1
+            weight[:, VOCAB_PER_TP, 1] = 2**-20
+            return weight
+
+        inputs["markov_markov_w1"].init_value = w1
+        inputs["markov_markov_w2"].init_value = w2
+
+    proposals = torch.full((ROWS, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
+    proposals[:-1, 0] = tokens[0, 0, 1:]
+    proposals[:-1, 1] = 0
+    if case != "point-mass":
+        proposals[:-1, 2] = state_ops.STATE_PROPOSAL_START + torch.arange(DSPARK_QUERY_WIDTH) * VOCAB
+    decisions = torch.empty_like(proposals)
+    golden_sampling(dict(
+        logits=torch.zeros(ROWS, VOCAB), temperatures=inputs["sampling_temperatures"].init_value[0],
+        top_ks=torch.full((ROWS,), 1 if case == "filtered" else VOCAB), top_ps=torch.ones(ROWS),
+        seeds=seeds[0], positions=inputs["sampling_positions"].init_value[0], proposals=proposals,
+        state=meta[0], decisions=decisions, weights=torch.empty(ROWS, VOCAB), totals=torch.empty(ROWS, 1),
+    ))
+    return decisions[:, :2]
+
+
+def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, greedy=False, filtered=False):
     """Check the published state of each smoke-fixture request on every rank."""
     meta = outputs["state_meta"][:, :active_requests]
     tokens = outputs["state_tokens"][:, :active_requests]
@@ -992,6 +1039,11 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
                 raise ValueError("Greedy proposals are missing the point-mass state tag")
             probs = expected
         torch.testing.assert_close(probs, expected, rtol=0, atol=0)
+    elif filtered:
+        torch.testing.assert_close(drafts, torch.full_like(drafts, VOCAB_PER_TP), rtol=0, atol=0)
+        expected = torch.zeros_like(probs)
+        expected[..., VOCAB_PER_TP] = 1
+        torch.testing.assert_close(probs, expected, rtol=0, atol=0)
     else:
         # The zero-weight fixture emits uniform proposals, replacing the initial one-hot distributions.
         torch.testing.assert_close(probs, torch.full_like(probs, 1 / VOCAB), rtol=1e-4, atol=0,
@@ -1014,7 +1066,7 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
     check_replicated("confidences", confidences, rtol=1e-4, atol=1e-6)
     check_replicated("stored proposals", probs, rtol=1e-4, atol=1e-6)
 
-    if greedy:
+    if greedy or filtered:
         return
 
     # With uniform proposals the FP32 threshold directly indexes the vocabulary.
@@ -1045,6 +1097,8 @@ if __name__ == "__main__":
     parser.add_argument("--engram-storage", "--engram-lookup", choices=("host", "device"), default="host")
     parser.add_argument("--engram-table-rows", type=int, default=ENGRAM_ROWS)
     parser.add_argument("--greedy", action="store_true", help="compile greedy decode and use zero temperatures in the smoke fixture")
+    parser.add_argument("--sampling-case", choices=("point-mass", "filtered"),
+                        help="exercise TP8 stochastic verification with compact state or top-k=1")
     parser.add_argument("--compact-greedy-proposals", action="store_true", help="store greedy proposals as point masses")
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir", type=str, default=None)
@@ -1064,6 +1118,8 @@ if __name__ == "__main__":
 
     from .engram import zero_engram_window_sources
 
+    if args.sampling_case and (TP_SIZE != 8 or args.greedy or _bench_enabled()):
+        parser.error("--sampling-case selects a stochastic TP8 smoke test")
     config = dict(
         backend_type="a5", execution_mode=False,
         enable_chip_swimlane=args.enable_chip_swimlane,
@@ -1073,6 +1129,9 @@ if __name__ == "__main__":
     decode_steps = sum(_resident_loop_sizes()) if _bench_enabled() else 1
     specs = build_tensor_specs(start_pos=args.start_pos, decode_steps=decode_steps, greedy=args.greedy)
     verify_outputs = not args.compile_only and not _bench_enabled()
+    expected_decisions = None
+    if verify_outputs and TP_SIZE == 8 and not args.greedy:
+        expected_decisions = _prepare_sampling_case(specs, args.sampling_case)
     with zero_engram_window_sources(len(devices), ENGRAM_SHARD_ROWS, compile_only=args.compile_only) as sources:
         result = run(
             a5_default_runtime="host_build_graph",
@@ -1094,5 +1153,11 @@ if __name__ == "__main__":
             raise RuntimeError("Decode smoke output readback is missing")
         if "accepted_ids" not in result.tensors:
             raise RuntimeError("Decode smoke accepted_ids readback is missing")
-        verify_decode_state_outputs(result.tensors, start_pos=args.start_pos, greedy=args.greedy)
+        if expected_decisions is not None:
+            decisions = result.tensors["target_sampled_ids"][:, :ROWS, :2]
+            torch.testing.assert_close(decisions, expected_decisions.expand_as(decisions), rtol=0, atol=0)
+            if (result.tensors["state_meta"][:, 0, state_ops.STATE_PROPOSAL_FORMAT] != 0).any():
+                raise ValueError("Stochastic sampling did not publish dense proposals")
+        verify_decode_state_outputs(result.tensors, start_pos=args.start_pos, greedy=args.greedy,
+                                    filtered=args.sampling_case == "filtered")
         print("[DSPARK] Recurrent state and draft publication checks passed.", flush=True)

@@ -11,9 +11,9 @@ The model compiles from PyPTO and the C++ files registered with `@pl.jit.extern`
 | Shared and routed experts | PyPTO in `moe_tp.py` and `routed_expert.py` by default | The TP8 NZ layout uses a mixed C++ kernel for routed W13, activation quantization, W2 and accumulation. The six- or eight-row target with 384 experts also includes the router and shared W13 in this launch. |
 | Mesh and HC | PyPTO in `comm_mesh.py` | Each row pair waits for its own peer writes. The TP8 NZ target runs the attention reduction and HC update in `mega_mesh_moe_tp8`. For 30 reuse layers (15 C2A and 15 C1A), `mega_mesh_reuse_attn_tp8` combines the MoE reduction, HC update and attention through O-B. Four C1A reindex layers use the fused index prolog. |
 | DSpark draft layers | C++ externs in `dspark_attn.py` and `routed_expert.py` for TP8 NZ with five or seven tokens and 128 draft experts | `mega_dspark_attn_tp8` starts from the embedding on layer 0 and reduces the previous MoE partial on layers 1 and 2. It runs sliding-window attention through O-B. `mega_dspark_moe_tp8` reduces the attention partial and runs Top3 routing and both expert branches. A final mesh reduction updates the residual for the draft head. |
-| LM head, Markov and rejection sampling | PyPTO in `lm_head.py`, `markov.py` and `sample.py` | TP8 exchanges active logit rows when 64 AIVs are available. Markov reduces panel maxima in parallel. Categorical sampling retains the order of block sums. |
-| Q-B and full attention TopK | PyPTO in `qkv_proj_rope.py` and `index_topk.py` | With `--fuse-qb-topk` on C2A and C1A refresh, the Cube produces the query tiles. AIV0 drains the FIFO and applies RoPE. AIV1 scans the index scores in shuffled page order and maps 512 selected positions to physical cache rows. Both lanes use the same vector entry and branch on `pl.tile.get_subblock_idx()`. |
-| Sparse gather, index scoring and candidate selection | C++ externs in `sparse_attention.py`, `decode_indexer.py` and `lightning_indexer.py` | The default keeps Q-B independent of index scoring and uses the native attention selector. C1A candidate pool selection and reindex stay native in both modes. |
+| LM head, Markov and rejection sampling | PyPTO in `lm_head.py`, `markov.py` and `sample.py` | TP8 verifies dense and point-mass proposals on sharded logits. Filtered requests gather the logits and use the shared mixed Markov score kernel before sampling. Categorical sampling retains the order of block sums. |
+| Q-B and full attention TopK | PyPTO in `qkv_proj_rope.py` and `index_topk.py` with a C++ publication check in `publish_attention_topk.cpp` | With `--fuse-qb-topk` on C2A and C1A refresh, the Cube produces the query tiles. AIV0 drains the FIFO and applies RoPE. AIV1 scans the index scores in shuffled page order and maps 512 selected positions to physical cache rows. Both lanes use the same vector entry and branch on `pl.tile.get_subblock_idx()`. |
+| Sparse gather, index scoring and candidate selection | C++ externs in `sparse_attention.py`, `decode_indexer.py` and `lightning_indexer.py` | By default Q-B follows index scoring and runs separately from the native attention selector. C1A candidate pool selection and reindex stay native in both modes. |
 
 ## Language and compiler limits
 
@@ -29,11 +29,15 @@ The model compiles from PyPTO and the C++ files registered with `@pl.jit.extern`
 | CCU AllGather, experimental host graph | The generated CCU task requests an asynchronous context but its launch descriptor omits `may_defer`. | Use PyPTO mesh puts and completion counters. No change to the runtime descriptors is required. |
 | Explicit incore rank-three store and indexed argument to an SPMD wrapper, experimental lowering | Storing a reshaped `[2, 1, 16]` tile can omit one partition size. Passing `x[i]` directly to an explicit incore call in an SPMD context can fail argument mapping. | The mesh uses inline PyPTO helpers. For explicit incore probes use a two-dimensional view and bind the input slice before opening the SPMD region. |
 
+## TP8 sampling checks
+
+For stochastic TP8 decode, the smoke entry compares each target token and acceptance flag with the seeded Torch sampler. Use `--sampling-case point-mass` to read compact proposals after a switch from greedy sampling. Use `--sampling-case filtered` to check top-k selection and dense state publication with two nearly tied Markov scores on opposite sides of a vocabulary shard boundary. Both cases accept `--spec-tokens 5` and `--spec-tokens 7`.
+
 ## Optional Q-B and attention TopK fusion
 
-Pass `--fuse-qb-topk` when compiling `decode_fwd_lowlat.py` to use the mixed kernel on layers 2, 8, 14 and 20. The default launches Q-B earlier, independently of the score tensor. Both configurations leave the candidate pool and reindex kernels unchanged.
+Pass `--fuse-qb-topk` when compiling `decode_fwd_lowlat.py` to use the mixed kernel on layers 2, 8, 14 and 20. By default Q-B waits for index scoring and runs separately from TopK. Both configurations leave the candidate pool and reindex kernels unchanged.
 
-The score scan uses 2,048-element pages and processes eight pages at a time. The 512 retained candidates precede the new pages, so the histogram cutoff and stable compaction preserve scan order for equal scores. A batch uses 16-bit offsets. Global positions and physical rows use 32 bits.
+The score scan uses 2,048-element pages and processes eight pages at a time. The 512 retained candidates precede the new pages, so the histogram cutoff and stable compaction preserve scan order for equal scores. A batch uses 16-bit offsets. Global positions and physical rows use 32 bits. The scan checks both signs of BF16 NaNs within each visible row, including rows of at most 512 scores. The publisher traps on a rejected row before copying its indices to the attention output. Padding outside the visible length is ignored.
 
 ### Why the current selector does more work
 

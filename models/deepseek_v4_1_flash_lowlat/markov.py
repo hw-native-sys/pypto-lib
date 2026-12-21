@@ -53,7 +53,6 @@ LOGIT_ROWS = (DECODE_BATCH * DSPARK_QUERY_WIDTH + 15) // 16 * 16
 VOCAB_TILE = 256
 PUBLISH_TILE = 3232
 TP8_EXCHANGE_TAIL = TP8_VOCAB_PER_TP - 7 * 2048
-SCORE_TILE = 16
 MARKOV_SLOT_BYTES = 8 * VOCAB_TILE * 4
 MARKOV_RING_BYTES = 4 * MARKOV_SLOT_BYTES
 # Align the draft base with the original global Cube panels, including both edges of a TP shard.
@@ -205,8 +204,10 @@ def _markov_score_cube(
     base: pl.Tensor,
     embedding: pl.Tensor,
     w2: pl.Tensor,
+    handled: pl.Tensor,
     scores: pl.Out[pl.Tensor],
     step: pl.Scalar[pl.INDEX],
+    guarded: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True})
     peer = pl.system.import_peer_buffer(name="markov_score_bias", peer_func="_markov_score_vector")
@@ -214,6 +215,9 @@ def _markov_score_cube(
     block = pl.tile.get_block_idx()
     blocks = pl.tile.get_block_num()
     padded = pl.tensor.dim(embedding, 0)
+    if guarded:
+        if pl.read(handled, [0]) != 0:
+            padded = pl.cast(0, pl.INDEX)
     panels = (VOCAB // VOCAB_TILE - block + blocks - 1) // blocks
     # Hold the embedding in L1 while this worker streams its vocabulary panels.
     for row in pl.range(0, padded, 16):
@@ -231,8 +235,10 @@ def _markov_score_vector(
     base: pl.Tensor,
     embedding: pl.Tensor,
     w2: pl.Tensor,
+    handled: pl.Tensor,
     scores: pl.Out[pl.Tensor],
     step: pl.Scalar[pl.INDEX],
+    guarded: pl.constexpr,
 ):
     pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     ring = pl.system.reserve_buffer(name="markov_score_bias", size=MARKOV_RING_BYTES)
@@ -241,6 +247,9 @@ def _markov_score_vector(
     blocks = pl.tile.get_block_num()
     lane = pl.tile.get_subblock_idx()
     padded = pl.tensor.dim(embedding, 0)
+    if guarded:
+        if pl.read(handled, [0]) != 0:
+            padded = pl.cast(0, pl.INDEX)
     batch = pl.tensor.dim(scores, 0)
     # Drain panels in the same row-major order as the Cube producer.
     for first in pl.range(0, padded, 16):
@@ -270,11 +279,13 @@ def _markov_scores(
     base: pl.Tensor,
     embedding: pl.Tensor,
     w2: pl.Tensor,
+    handled: pl.Tensor,
     scores: pl.Out[pl.Tensor],
     step: pl.Scalar[pl.INDEX],
+    guarded: pl.constexpr,
 ):
-    scores = _markov_score_cube(base, embedding, w2, scores, step)
-    scores = _markov_score_vector(base, embedding, w2, scores, step)
+    scores = _markov_score_cube(base, embedding, w2, handled, scores, step, guarded)
+    scores = _markov_score_vector(base, embedding, w2, handled, scores, step, guarded)
     return scores
 
 
@@ -790,7 +801,7 @@ def markov_propose(
 
         scores_out = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
         with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_proposal_scores", sync_start=True):
-            scores = _markov_scores(base, embedding, markov_w2, scores_out, pl.cast(step, pl.INDEX))
+            scores = _markov_scores(base, embedding, markov_w2, top_ks, scores_out, pl.cast(step, pl.INDEX), False)
         filtered = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
         scratch = pl.create_tensor([batch, VOCAB], dtype=pl.FP32)
         row_stats = pl.create_tensor([batch, 8], dtype=pl.FP32)
@@ -869,25 +880,22 @@ def markov_filtered_fallback_tp8(
     handled: pl.Tensor[[8], pl.INT32],
     guard_task: pl.Scalar[pl.TASK_ID],
 ):
-    """Exchange TP8 logits, sample filtered proposals and commit them on one AIV."""
+    """Gather TP8 logits and score filtered proposals with the shared mixed kernel."""
     hidden = pl.reshape(head_hidden, [DSPARK_QUERY_WIDTH, D])
     base_logits = pl.create_tensor([LOGIT_ROWS, VOCAB], dtype=pl.FP32)
     base = pl.reshape(base_logits, [1, LOGIT_ROWS * VOCAB])
-    embedding = pl.create_tensor([1, MARKOV_RANK], dtype=pl.BF16)
-    scores = pl.create_tensor([1, VOCAB], dtype=pl.FP32)
-    scores_grid = pl.reshape(scores, [VOCAB // ARGMAX_WIDTH_TILE, ARGMAX_WIDTH_TILE])
     filtered = pl.create_tensor([1, VOCAB], dtype=pl.FP32)
     scratch = pl.create_tensor([1, VOCAB], dtype=pl.FP32)
     row_stats = pl.create_tensor([1, 8], dtype=pl.FP32)
     weights = pl.create_tensor([DSPARK_QUERY_WIDTH, VOCAB], dtype=pl.FP32)
     chunks = VOCAB // PROPOSAL_PANEL_WIDTH
     masses = pl.create_tensor([1, chunks * PROPOSAL_MASS_STRIDE], dtype=pl.FP32)
-    selected = pl.create_tensor([1, 8], dtype=pl.INT32)
+    previous_selected = pl.create_tensor([1, 8], dtype=pl.INT32)
     confidence_state = pl.create_tensor([1, DSPARK_QUERY_WIDTH * 16], dtype=pl.FP32)
     proposal_probs = pl.create_tensor([1, DSPARK_QUERY_WIDTH * VOCAB], dtype=pl.FP32)
 
     # All five output tensors share the fast kernel's storage across the predicate.
-    with pl.spmd(1, name_hint="markov_filtered_fallback", predicate=(handled[0] == 0), deps=[guard_task]):
+    with pl.spmd(1, name_hint="markov_filtered_gather", predicate=(handled[0] == 0), deps=[guard_task]):
         _worker = pl.tile.get_block_idx()
         for peer in pl.range(8):
             pld.tensor.put(
@@ -906,28 +914,31 @@ def markov_filtered_fallback_tp8(
             tail = pl.load(window, [0, tail_col], [DSPARK_QUERY_WIDTH, TP8_EXCHANGE_TAIL])
             pl.store(pl.cast(tail, pl.FP32), [0, tail_col], base_logits)
 
-        batch = pl.cast(1, pl.INDEX)
-        request = pl.cast(0, pl.INDEX)
-        workers = pl.cast(1, pl.INDEX)
-        temperature = pl.read(temperatures, [request])
-        top_k = pl.read(top_ks, [request])
-        top_p = pl.read(top_ps, [request])
-        previous = pl.cast(pl.read(anchor_ids, [request]), pl.INDEX)
-        for step in pl.unroll(DSPARK_QUERY_WIDTH):
-            embedding_bf16 = markov_w1[previous : previous + 1, :]
-            embedding[0:1, :] = embedding_bf16
-            embedding_fp32 = pl.cast(embedding_bf16, pl.FP32)
-            zeros = pl.full([SCORE_TILE, MARKOV_RANK], dtype=pl.FP32, value=0.0)
-            emb_bcast = pl.col_expand(zeros, embedding_fp32)
-            for col in pl.range(0, VOCAB, SCORE_TILE):
-                w2_tile = markov_w2[col : col + SCORE_TILE, 0:MARKOV_RANK]
-                w2_fp32 = pl.cast(w2_tile, pl.FP32)
-                products = pl.mul(w2_fp32, emb_bcast)
-                prod = pl.reshape(pl.row_sum(products), [1, SCORE_TILE])
-                start = step * VOCAB + col
-                logit = base[0:1, start : start + SCORE_TILE]
-                scores[0:1, col : col + SCORE_TILE] = pl.add(logit, prod)
-
+    batch = pl.cast(1, pl.INDEX)
+    workers = pl.cast(1, pl.INDEX)
+    padded = pl.cast(16, pl.INDEX)
+    clusters = pl.system.available_cluster_count()
+    for step in pl.unroll(DSPARK_QUERY_WIDTH):
+        embedding = pl.create_tensor([16, MARKOV_RANK], dtype=pl.BF16)
+        with pl.spmd(1, name_hint="markov_filtered_embedding", predicate=(handled[0] == 0), deps=[guard_task]):
+            worker = pl.tile.get_block_idx()
+            _markov_embedding_body(
+                anchor_ids, previous_selected, markov_w1, embedding,
+                step, batch, padded, worker, workers,
+            )
+        scores_out = pl.create_tensor([1, VOCAB], dtype=pl.FP32)
+        # Simpler accepts dispatch predicates only on single-worker tasks.
+        # Cube and both vector lanes skip the same panels when the fast path finished.
+        with pl.spmd(clusters, name_hint="markov_filtered_scores", sync_start=True):
+            scores = _markov_scores(base, embedding, markov_w2, handled, scores_out, pl.cast(step, pl.INDEX), True)
+        scores_grid = pl.reshape(scores, [VOCAB // ARGMAX_WIDTH_TILE, ARGMAX_WIDTH_TILE])
+        selected = pl.create_tensor([1, 8], dtype=pl.INT32)
+        with pl.spmd(1, name_hint="markov_filtered_sample", predicate=(handled[0] == 0), deps=[guard_task]):
+            _worker = pl.tile.get_block_idx()
+            request = pl.cast(0, pl.INDEX)
+            temperature = pl.read(temperatures, [request])
+            top_k = pl.read(top_ks, [request])
+            top_p = pl.read(top_ps, [request])
             maximum = _row_max(scores, request)
             if temperature >= SAMPLING_EPS:
                 if (top_k > 0 and top_k < VOCAB) or (top_p > 0.0 and top_p < 1.0):
@@ -949,9 +960,10 @@ def markov_filtered_fallback_tp8(
                 step, batch, _worker, workers,
             )
             _markov_publish_body(selected, confidence_state, draft_ids, confidences, step, batch)
-            previous_selected = selected
-            previous = pl.cast(pl.read(previous_selected, [request, 0]), pl.INDEX)
+        previous_selected = selected
 
+    with pl.spmd(1, name_hint="markov_filtered_normalize", predicate=(handled[0] == 0), deps=[guard_task]):
+        _worker = pl.tile.get_block_idx()
         _markov_normalize_body(weights, proposal_probs, temperatures, draft_ids, batch, _worker, workers)
         tiles = DSPARK_QUERY_WIDTH * VOCAB // PROPOSAL_COPY_TILE
         _store_proposal_probs_body(slot_ids, generations, state_meta, proposal_probs, _worker, tiles, workers)
