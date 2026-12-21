@@ -37,6 +37,7 @@ from .config import (
     DRAFT_WEIGHT_BANK_SIZE,
     DSPARK_DRAFT_LAYERS,
     DSPARK_QUERY_WIDTH,
+    FIXED_ACCEPT,
     FLASH,
     GREEDY_DECODE,
     INDEX_CACHE_GROUP,
@@ -977,11 +978,19 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
         if not valid.all():
             raise ValueError(f"decode smoke failed for {field} at {valid.logical_not().nonzero().tolist()}")
     probs = meta[..., state_ops.STATE_PROPOSAL_START:].view(torch.float32).unflatten(-1, (DSPARK_QUERY_WIDTH, VOCAB))
+    if FIXED_ACCEPT:
+        torch.testing.assert_close(accepted, torch.full_like(accepted, FIXED_ACCEPT), rtol=0, atol=0)
+        ids = outputs["accepted_ids"][:, :active_requests, :FIXED_ACCEPT]
+        expected_ids = torch.zeros_like(ids)
+        expected_ids[..., 1 if greedy else 0] = 1
+        expected_ids[..., -1] = outputs["last_sampled"][:, :active_requests]
+        torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
     if greedy:
-        torch.testing.assert_close(accepted, torch.full_like(accepted, 2), rtol=0, atol=0)
+        if not FIXED_ACCEPT:
+            torch.testing.assert_close(accepted, torch.full_like(accepted, 2), rtol=0, atol=0)
         sampled = outputs["last_sampled"][:, :active_requests]
         torch.testing.assert_close(sampled, torch.zeros_like(sampled), rtol=0, atol=0)
-        if "accepted_ids" in outputs:
+        if not FIXED_ACCEPT and "accepted_ids" in outputs:
             accepted_ids = outputs["accepted_ids"][:, :active_requests, :2]
             torch.testing.assert_close(accepted_ids, torch.zeros_like(accepted_ids), rtol=0, atol=0)
         torch.testing.assert_close(drafts, torch.zeros_like(drafts), rtol=0, atol=0)
@@ -1033,7 +1042,9 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("--start-pos", type=int, default=2, help="committed prefix length in the fixture")
-    parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=5)
+    parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=DSPARK_QUERY_WIDTH)
+    parser.add_argument("--lowlat-fixed-five", action="store_true",
+                        help="TP8 latency replay only. Use seven proposals and commit five tokens per full step.")
     parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
     parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
     parser.add_argument("--tp", type=int, choices=(2, 4, 8), default=TP_SIZE)

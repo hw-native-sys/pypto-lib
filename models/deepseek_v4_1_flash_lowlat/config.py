@@ -253,11 +253,15 @@ _parser.add_argument("--greedy", action="store_true")
 _parser.add_argument("--compact-greedy-proposals", action="store_true")
 _parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
 _parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
-_parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=5)
+_parser.add_argument("--spec-tokens", type=int, choices=(5, 7))
+_parser.add_argument("--lowlat-fixed-five", action="store_true")
 _options = _parser.parse_known_args()[0]
 
 DECODE_BATCH = 1
-DSPARK_SPEC_TOKENS = _options.spec_tokens
+FIXED_ACCEPT = 5 if _options.lowlat_fixed_five else 0
+if FIXED_ACCEPT and _options.spec_tokens == 5:
+    _parser.error("--lowlat-fixed-five requires seven proposals")
+DSPARK_SPEC_TOKENS = 7 if FIXED_ACCEPT else (_options.spec_tokens or 5)
 # Include the selected width in the external kernel fingerprint.
 DSPARK_INCLUDE_DIR = Path(__file__).parent / "kernels" / f"k{DSPARK_SPEC_TOKENS}"
 DECODE_SEQ = DSPARK_SPEC_TOKENS + 1
