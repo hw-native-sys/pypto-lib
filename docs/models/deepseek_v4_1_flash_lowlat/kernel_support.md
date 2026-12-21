@@ -38,6 +38,8 @@ For Q_A and KV, MTE1 fills both L0B banks from the staged weights before MTE2 wa
 
 On the 30 interior target layers with reused indices, the 28 Q_A and KV Cubes also stage the first 512 rows of Q_B during the preceding W2 exchange. Each Cube reserves the top 64 KiB of L1 for this input. Q_A and KV use the first 412.5 KiB. After their final reads, the remaining 768 rows and MX scales reuse the low part of L1. An MTE1-to-MTE2 event releases the high region to the selected keys after both leading K256 panels have reached L0B. The four HC Cubes retain six 64 KiB weight pages and four 32 KiB activation pages. They load Q_B after their HC projection completes.
 
+In the indexed layer entry, each HC Cube fetches eight FP32 rows for every residual panel. Sinkhorn reads only these rows. The ND-to-NZ transfer keeps the 16-row physical stride in each activation page, so the K256 reads and the partial sums use the original addresses and order. The initial window and draft entries keep their own 16-row transfers.
+
 The last launch runs all three draft layers. At each transition the Vector lanes keep the collapsed W2 result in UB while the Cubes load the next projection weights. Each draft attention call publishes seven KV rows and retains its three ordered 64-key reductions and original query masks.
 
 The launches that precede layers 2, 8, 20, 24, 28, 32 and 36 also prepare the next index query. The Vector lanes keep the collapsed W2 result in UB while the Cubes prefetch weights into L1. They compute the next normalization, Q and KV projections, HC mix and index projection before the launch ends. Layer 14 prepares its query after Engram. Score computation and top-k selection retain their own tasks.

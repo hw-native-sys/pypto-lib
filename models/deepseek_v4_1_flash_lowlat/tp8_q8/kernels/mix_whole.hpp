@@ -97,7 +97,14 @@ __aicore__ inline void load_w(__gm__ uint32_t *m, int group) {
 __aicore__ inline void load_x(__gm__ uint32_t *m, int group) {
     auto target = (__cbuf__ uint32_t *)(uint64_t)(Offset + (group % NX) * X);
     set_mte2_nz_para((16ULL << 32) | (1ULL << 16) | 1);
-    copy_gm_to_cbuf_multi_nd2nz(target, m + group * Block, 0, D * 4, 0, 16, Block, 0, false);
+    // The indexed chain feeds eight residual rows to Sinkhorn.
+    // Keep the NZ stride and the K256 accumulation order unchanged.
+#if !defined(SWA_ENTRY) && !defined(DRAFT_ENTRY)
+    constexpr int Rows = 8;
+#else
+    constexpr int Rows = 16;
+#endif
+    copy_gm_to_cbuf_multi_nd2nz(target, m + group * Block, 0, D * 4, 0, Rows, Block, 0, false);
     signal<PIPE_MTE2, PIPE_MTE1>(group % NX);
 }
 __aicore__ inline void project(__gm__ uint32_t *residual, __gm__ uint32_t *weights, __gm__ float *partials,
