@@ -24,12 +24,19 @@ _bound = False
 
 
 def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, request_slots=1,
-              decode_capacity=None, capture_decode_taps=False, engram_storage="host"):
-    """Select the graph topology, attention format and Decode tap mode before importing operators."""
-    global _attention, TP_SIZE, DP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY, CAPTURE_DECODE_TAPS
+              decode_capacity=None, capture_decode_taps=False, engram_storage="host", fused_moe=False):
+    """Select the graph topology, attention format and Decode tap mode before importing operators.
+
+    Enabling fused_moe also sets PACKED_ROUTED_WEIGHTS=True (Ascend INT8 NZ) for shared routed
+    weights across both Decode and Prefill; Prefill callers in the same process must supply
+    NZ-packed routed weights matching ROUTED_LAYOUT.
+    """
+    global _attention, FUSED_MOE, TP_SIZE, DP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY, CAPTURE_DECODE_TAPS
     global ENGRAM_STORAGE
     if not isinstance(capture_decode_taps, bool):
         raise ValueError("capture_decode_taps must be a boolean")
+    if not isinstance(fused_moe, bool):
+        raise ValueError("fused_moe must be a boolean")
     if tp not in SUPPORTED_TP_SIZES or ep != EP_SIZE or dp not in (None, EP_SIZE // tp):
         raise ValueError("A3 requires TP1/2/4 and DP * TP = EP = 16")
     if not 1 <= request_slots <= MAX_PACKED_REQUESTS_PER_DP:
@@ -37,9 +44,11 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
     capacity = DECODE_INPUT_MAX_TOKENS if decode_capacity is None else decode_capacity
     if capacity not in DECODE_CAPACITIES or request_slots > capacity:
         raise ValueError("decode_capacity must cover the request slots and be one of " + str(DECODE_CAPACITIES))
-    packed = (tp, request_slots) in ((2, 4), (4, 8))
+    # FusedMoE requires native Ascend INT8 NZ routed weights (shared with Prefill in the same process).
+    packed = fused_moe or (tp, request_slots) in ((2, 4), (4, 8))
     if _bound and (
-        (tp, packed, capacity) != (TP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY)
+        fused_moe != FUSED_MOE
+        or (tp, packed, capacity) != (TP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY)
         or capture_decode_taps != CAPTURE_DECODE_TAPS
         or engram_storage != ENGRAM_STORAGE
     ):
@@ -53,6 +62,7 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
     requested = AttentionFormat(input_dtype, rms_norm_eps)
     if _bound and requested != _attention:
         raise ValueError("Configure attention precision before importing the model operators")
+    FUSED_MOE = fused_moe
     CAPTURE_DECODE_TAPS = capture_decode_taps
     ENGRAM_STORAGE = engram_storage
     _attention = requested
@@ -306,6 +316,7 @@ SHARED_NZ_PANEL = 64
 
 # Parallel configuration.
 SUPPORTED_TP_SIZES = (1, 2, 4)
+FUSED_MOE = False
 PACKED_ROUTED_WEIGHTS = False
 CAPTURE_DECODE_TAPS = False
 ENGRAM_STORAGE = "host"
