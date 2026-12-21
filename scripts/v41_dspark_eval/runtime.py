@@ -504,6 +504,93 @@ def _render_optimized_loop(
     }
 
 
+# Newer PyPTO pre-binds the tensor descriptors and generates its own
+# _submit_chip helper. Let that helper compute each rank's Calendar key.
+# Simpler snapshots one CallConfig for the group, so the group key must
+# distinguish changes in *any* rank's scheduling inputs.
+_BOUND_GROUP = """
+class _EvalRankGroup:
+    def __init__(self, config):
+        self.config = config
+        self.tasks = []
+        self.keys = []
+
+    def submit_next_level(self, chip, args, config, *, worker):
+        if config is not self.config or worker != len(self.tasks):
+            raise ValueError("Inconsistent group config or worker order")
+        if self.tasks and chip is not self.chip:
+            raise ValueError("Mixed CHIP callables in rank loop")
+        self.chip = chip
+        self.tasks.append(args)
+        self.keys.append(config.outer_calendar_hash)
+
+    def publish(self, orch, world_size):
+        from hashlib import blake2b
+
+        if len(self.tasks) != world_size or not self.tasks:
+            raise ValueError("Incomplete rank group")
+        seed = self.config.outer_calendar_hash
+        digest = blake2b(repr(tuple(self.keys)).encode("ascii"), digest_size=8).digest()
+        self.config.outer_calendar_hash = int.from_bytes(digest, "little")
+        try:
+            return orch.submit_next_level_group(
+                self.chip, self.tasks, self.config, workers=list(range(world_size))
+            )
+        finally:
+            self.config.outer_calendar_hash = seed
+"""
+
+
+def _batch_bound_entry(source: str, entry: ast.FunctionDef) -> tuple[str, dict[str, Any]]:
+    """Batch exactly one argument-only rank loop with a terminal, unused submission."""
+    calls = [
+        node for node in ast.walk(entry)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "_submit_chip"
+    ]
+    invalid = {"optimized": False, "reason": "unsupported_bound_rank_loop", "loops_rewritten": 0}
+    if len(calls) != 1 or "_eval_group" in source or "_EvalRankGroup" in source:
+        return source, invalid
+    call = calls[0]
+    for loop in ast.walk(entry):
+        if not (isinstance(loop, ast.For) and isinstance(loop.target, ast.Name) and not loop.orelse
+                and isinstance(loop.body[-1], ast.Expr) and loop.body[-1].value is call):
+            continue
+        stop = _match_range_stop(loop.iter)
+        if not isinstance(stop, ast.Name):
+            return source, invalid
+        if stop.id != "world_size":
+            # A materialized pld.world_size() is emitted as a single SSA alias.
+            aliases = [n for n in ast.walk(entry) if isinstance(n, ast.Assign) and len(n.targets) == 1
+                       and isinstance(n.targets[0], ast.Name) and n.targets[0].id == stop.id]
+            if len(aliases) != 1 or ast.unparse(aliases[0].value) != "world_size":
+                return source, invalid
+        if not (len(call.args) == 4 and ast.unparse(call.args[0]) == "orch"
+                and ast.unparse(call.args[3]) == "config"
+                and isinstance(call.args[2], ast.Name)
+                and isinstance(call.args[1], ast.Subscript) and ast.unparse(call.args[1].value) == "callables"
+                and isinstance(call.args[1].slice, ast.Constant)
+                and len(call.keywords) == 1 and call.keywords[0].arg == "worker"
+                and ast.unparse(call.keywords[0].value) == loop.target.id):
+            return source, invalid
+        task = call.args[2].id
+        if not any(ast.unparse(stmt) == f"{task} = TaskArgs()" for stmt in loop.body):
+            return source, invalid
+        if _contains_other_submit(loop.body[:-1]) or any(
+            isinstance(node, (ast.Break, ast.Continue, ast.Return)) for node in ast.walk(loop)
+        ):
+            return source, invalid
+        lines = source.splitlines()
+        indent = " " * loop.col_offset
+        call.args[0] = ast.Name(id="_eval_group", ctx=ast.Load())
+        lines[loop.end_lineno:loop.end_lineno] = [indent + "_eval_group.publish(orch, world_size)"]
+        lines[call.lineno - 1:call.end_lineno] = [" " * call.col_offset + ast.unparse(call)]
+        lines.insert(loop.lineno - 1, indent + "_eval_group = _EvalRankGroup(config)")
+        result = OPT_MARKER + "\n" + "\n".join(lines) + "\n" + _BOUND_GROUP
+        compile(result, "<bound_host_orch>", "exec")
+        return result, dict(optimized=True, entry_name=entry.name, loops_rewritten=1, bound_descriptors=True)
+    return source, invalid
+
+
 def optimize_host_orch_source(source: str) -> tuple[str, dict[str, Any]]:
     """Rewrite generated PyPTO ``host_orch.py`` to hoist rank columns and batch group submits.
 
@@ -525,6 +612,8 @@ def optimize_host_orch_source(source: str) -> tuple[str, dict[str, Any]]:
     entry_fn = _find_entry_function(tree)
     if entry_fn is None:
         return source, {"optimized": False, "reason": "no_entry_function", "loops_rewritten": 0}
+    if any(isinstance(n, ast.FunctionDef) and n.name == "_submit_chip" for n in tree.body):
+        return _batch_bound_entry(source, entry_fn)
     loops = _find_candidate_rank_loops(entry_fn)
     if not loops:
         return source, {"optimized": False, "reason": "no_candidate_rank_loop", "loops_rewritten": 0}
