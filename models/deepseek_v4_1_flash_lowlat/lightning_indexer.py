@@ -119,11 +119,18 @@ def score_paged(
     candidates: pl.constexpr = False,
 ):
     active_rows = pl.cast(active, pl.INT64)
-    with pl.spmd(WORKERS, name_hint="qli_score"):
+    with pl.spmd(WORKERS, name_hint="qli_score") as completed:
         if candidates:
-            _score_candidates(query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata, scores, block_scores, SCORE_CANDIDATES, active_rows)
+            _score_candidates(
+                query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata,
+                scores, block_scores, SCORE_CANDIDATES, active_rows,
+            )
         else:
-            _score(query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata, scores, active_rows, SCORE)
+            _score(
+                query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata,
+                scores, active_rows, SCORE,
+            )
+    return completed
 
 
 @pl.jit.inline(auto_scope=False)

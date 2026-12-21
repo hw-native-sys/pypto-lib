@@ -20,13 +20,13 @@ import torch
 import torch.nn.functional as F
 
 from .comm_mesh import golden_comm, golden_mesh, mesh_case_inputs
-from .config import D, DRAFT_T, FLASH, ROUTED_INTER_TILE, ROUTED_W13_N_TILE, ROUTED_W2_N_TILE, T, T_PAD
+from .config import D, DRAFT_T, FLASH, ROUTED_INTER_TILE, ROUTED_NZ, ROUTED_W13_N_TILE, ROUTED_W2_N_TILE, T, T_PAD
 from .hc import golden_hc_post
 from .moe_tp import golden_moe_partial, golden_routes
 from .o_proj_tp import golden_o_partial
 from .quant import (
     FP4_VALUES, interleave_w13, pack_fp4_panels, pack_fp4_w13_lanes, pack_fp8_nz, pack_mx_b_scale,
-    pack_mx_b_scale_banks, unpack_fp4_panels, unpack_fp4_w13_lanes,
+    pack_mx_b_scale_banks, pack_routed_nz, unpack_fp4_panels, unpack_fp4_w13_lanes,
 )
 from .tp_embedding import golden_embedding
 from .validation import test_engram_projection
@@ -191,7 +191,7 @@ def check_moe():
         torch.testing.assert_close(weights, coeff)
         residual = torch.randn(rows, 4, D)
         post, comb = torch.rand(rows, 4), torch.rand(rows, 4, 4)
-        for tp in (2, 4, 8):
+        for tp in ((8,) if ROUTED_NZ else (2, 4, 8)):
             routed_out = torch.stack([expert_output([(w[e], s[e]) for w, s in routed], tp)
                                       for e in range(experts)], 2)
             local = expert_output(shared, tp)[:, :rows].clone()
@@ -220,8 +220,11 @@ def check_moe():
                             data.extend((pack_fp8_nz(w), pack_mx_b_scale(s).view(torch.float8_e8m0fnu)))
                     if banks is routed:
                         w1, s1, w2, s2, w3, s3 = data
-                        return (pack_fp4_w13_lanes(w1, w3), pack_mx_b_scale_banks(interleave_w13(s1, s3)),
-                                pack_fp4_panels(w2, ROUTED_W2_N_TILE), pack_mx_b_scale_banks(s2))
+                        gate_up = pack_fp4_w13_lanes(w1, w3)
+                        down = pack_fp4_panels(w2, 256)
+                        if ROUTED_NZ:
+                            gate_up, down = pack_routed_nz(gate_up, down)
+                        return (gate_up, pack_mx_b_scale_banks(interleave_w13(s1, s3)), down, pack_mx_b_scale_banks(s2))
                     return data
                 # Both expert paths consume the independently checked routing coefficients.
                 partials.append(golden_moe_partial(x[:rows], idx, coeff, shard(routed), shard(shared)))
@@ -244,4 +247,5 @@ if __name__ == "__main__":
     check_w13_lanes()
     print("W13 interleaved panels and both lane bursts matched logical weights", flush=True)
     check_moe()
-    print("TP2/TP4/TP8 routed and shared experts matched dense Top-6 and Top-3 MoE with HC post", flush=True)
+    layout = "TP8 NZ" if ROUTED_NZ else "TP2/TP4/TP8 native"
+    print(f"{layout} routed and shared experts matched dense Top-6 and Top-3 MoE with HC post", flush=True)

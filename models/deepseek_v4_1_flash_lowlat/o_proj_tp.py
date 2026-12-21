@@ -13,9 +13,10 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 if __name__ == "__main__" and not __package__:
     import sys
-    from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "models.deepseek_v4_1_flash_lowlat"
@@ -24,6 +25,7 @@ if __name__ == "__main__" and not __package__:
 import pypto.language as pl
 import pypto.language.distributed as pld
 import torch
+from pypto.runtime import pto_isa_include_dir
 
 from .comm_mesh import MESH_SIGNAL_ROWS, MESH_WINDOW_ROWS, all_reduce_mesh_hc_post_collapse, clear_mesh_signals
 from .config import (
@@ -31,6 +33,8 @@ from .config import (
 )
 from .config import (
     COMPRESSED_CACHE_BYTES,
+    DSPARK_INCLUDE_DIR,
+    DSPARK_SPEC_TOKENS,
     LOCAL_H,
     LOCAL_O_GROUPS,
     LOCAL_O_WIDTH,
@@ -41,7 +45,12 @@ from .config import (
 from .gemm import golden_mxfp8_linear_grouped_sum, mx_projection_tile
 from .qkv_proj_rope import golden_rope_interleave
 from .quant import unpack_fp8_nz, unstack_mx_b_banks
-from .sparse_attention import SPARSE_COMPACT_STAT_OFFSET, WINDOW_KEYS, gather_sparse_attention_partials
+from .sparse_attention import (
+    SPARSE_COMPACT_PARTIAL_STRIDE,
+    SPARSE_COMPACT_STAT_OFFSET,
+    WINDOW_KEYS,
+    gather_sparse_attention_partials,
+)
 
 # model config
 D = M.hidden_size
@@ -52,7 +61,15 @@ O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
 HC_MULT = M.hc_mult
 INDEX_TOPK = M.index_topk
 
-
+# tiling
+MEGA_O_PROJ_TP8 = (
+    TP_SIZE == 8 and LOCAL_H == 8 and LOCAL_O_GROUPS == 1 and O_LORA == 1024 and D == 5120
+    and T_PAD == 16 and HEAD_DIM == 512 and ROPE_DIM == 64 and O_GROUP_IN == 4096
+)
+MEGA_O_PROJ_FUSE_OB = 1
+MEGA_ATTN_TP8 = MEGA_O_PROJ_TP8 and WINDOW_KEYS == 128 and INDEX_TOPK == 512
+MEGA_ATTN_KEYS = INDEX_TOPK if MEGA_ATTN_TP8 else -1
+MEGA_ATTN_PRELOAD_MODE = 2  # 1 preloads high O-B panels during gather, 2 defers them to merge.
 O_OUT_TILE = 160
 O_QUANT_HEADS_PER_GROUP = 8
 O_QUANT_LANES = 64                      # FP32 lanes in one 256-byte vector register
@@ -64,6 +81,111 @@ MERGE_STRIPS_PER_HEAD = min(8, 64 // LOCAL_H)
 MERGE_STRIP_COLS = HEAD_DIM // MERGE_STRIPS_PER_HEAD
 MERGE_STRIP_SCALE_GROUPS = MERGE_STRIP_COLS // 32
 MERGE_STRIP_SCALE_BYTES = T_PAD * MERGE_STRIP_SCALE_GROUPS
+
+
+_MESH_REUSE_SOURCE = Path(__file__).parent / "kernels" / "mega_mesh_reuse_attn_tp8.cpp"
+MESH_REUSE_WORKSPACE_BYTES = 1080832 if DSPARK_SPEC_TOKENS == 5 else 1249792
+GATHER_PASSES = 1 if DSPARK_SPEC_TOKENS == 5 else 2
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_MESH_REUSE_SOURCE, aiv_source=_MESH_REUSE_SOURCE,
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
+def mega_mesh_reuse_attn_tp8(
+    attention_hidden: pl.Tensor,
+    moe_hc_mix: pl.Tensor,
+    attn_norm_weight: pl.Tensor,
+    hc_attn_fn: pl.Tensor,
+    hc_attn_scale: pl.Tensor,
+    hc_attn_base: pl.Tensor,
+    wq_a: pl.Tensor,
+    wq_a_scale: pl.Tensor,
+    q_norm_weight: pl.Tensor,
+    wq_b: pl.Tensor,
+    wq_b_scale: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    attn_sink: pl.Tensor,
+    wo_a: pl.Tensor,
+    wo_a_scale: pl.Tensor,
+    wo_b: pl.Tensor,
+    wo_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    window_slots: pl.Tensor,
+    window_indices: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed_cache: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor],
+    mesh_window: pl.InOut[pl.Tensor],
+    mesh_signal: pl.InOut[pl.Tensor],
+    x_hc: pl.InOut[pl.Tensor],
+    partial_bf16: pl.InOut[pl.Tensor],
+    attn_hc_mix: pl.Out[pl.Tensor],
+    workspace: pl.Out[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    tokens: pl.Scalar[pl.INT32],
+):
+    """Reduce the previous MoE partial and run TP8 reuse attention through O-B."""
+    ...
+
+
+_MEGA_ATTN_SOURCE = Path(__file__).parent / "kernels" / "mega_attn_tp8.cpp"
+_MEGA_O_SOURCE = Path(__file__).parent / "kernels" / "mega_o_proj_tp8.cpp"
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_MEGA_ATTN_SOURCE, aiv_source=_MEGA_ATTN_SOURCE,
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
+def _mega_attn_o_ab_tp8(
+    query: pl.Tensor,
+    window: pl.Tensor,
+    compressed: pl.Tensor,
+    window_indices: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    attn_sink: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    wo_a: pl.Tensor,
+    wo_a_scale: pl.Tensor,
+    wo_b: pl.Tensor,
+    wo_b_scale: pl.Tensor,
+    split_partials: pl.Out[pl.Tensor],
+    payload: pl.Out[pl.Tensor],
+    scales: pl.Out[pl.Tensor],
+    quant: pl.Out[pl.Tensor],
+    scales_b: pl.Out[pl.Tensor],
+    partial: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+    preload_mode: pl.Scalar[pl.INT32],
+):
+    """Gather five attention partitions, merge, inverse-rotate and project a TP8 shard."""
+    ...
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_MEGA_O_SOURCE, aiv_source=_MEGA_O_SOURCE,
+               include_dirs=(pto_isa_include_dir(),), dual_aiv_dispatch=True)
+def _mega_merge_o_ab_tp8(
+    split_partials: pl.Tensor,
+    attn_sink: pl.Tensor,
+    cosine: pl.Tensor,
+    sine: pl.Tensor,
+    wo_a: pl.Tensor,
+    wo_a_scale: pl.Tensor,
+    wo_b: pl.Tensor,
+    wo_b_scale: pl.Tensor,
+    payload: pl.Out[pl.Tensor],
+    scales: pl.Out[pl.Tensor],
+    quant: pl.Out[pl.Tensor],
+    scales_b: pl.Out[pl.Tensor],
+    partial: pl.Out[pl.Tensor],
+    num_tokens: pl.Scalar[pl.INT32],
+    fuse_ob: pl.Scalar[pl.INT32],
+):
+    """Merge five attention partitions, inverse-rotate and project a TP8 shard."""
+    ...
 
 
 @pl.jit.inline(auto_scope=False)
@@ -372,14 +494,89 @@ def o_proj_hc_post(
     mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], rows: pl.constexpr,
     pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor, active_only: pl.constexpr,
+    skip_mesh: pl.constexpr = False,
+    out_partial: pl.Tensor = None,
+    out_post_mix: pl.Tensor = None,
+    out_residual_mix: pl.Tensor = None,
 ):
     payload = pl.create_tensor([LOCAL_O_GROUPS * T_PAD, O_GROUP_IN], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([LOCAL_O_GROUPS, T_PAD * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
     _inverse_rope_quant(attended, cosine, sine, num_tokens, payload, scales)
+    scales_b = pl.create_tensor([1, T_PAD * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
     return _project_hc_post(
         payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, residual, post_mix, residual_mix, output,
-        mesh_window, mesh_signal, rank, epoch, rows, pre_mix, collapsed, sq_partials, active_only,
+        mesh_window, mesh_signal, rank, epoch, rows, pre_mix, collapsed, sq_partials, active_only, scales_b,
+        skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
     )
+
+
+@pl.jit.inline(auto_scope=False)
+def mega_sparse_attn_o_proj_hc_post(
+    query: pl.Tensor, window_indices: pl.Tensor, window: pl.Tensor,
+    compressed_indices: pl.Tensor, compressed: pl.Tensor, attn_sink: pl.Tensor, attended: pl.Tensor,
+    wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
+    cosine: pl.Tensor, sine: pl.Tensor, residual: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor,
+    output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+    mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], rows: pl.constexpr,
+    pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor, active_only: pl.constexpr,
+    compressed_keys: pl.constexpr,
+    skip_mesh: pl.constexpr = False,
+    out_partial: pl.Tensor = None,
+    out_post_mix: pl.Tensor = None,
+    out_residual_mix: pl.Tensor = None,
+):
+    workers = pl.system.available_cluster_count()
+    use_mega = pl.cast(0, pl.INT32)
+    if compressed_keys == MEGA_ATTN_KEYS:
+        if num_tokens > 0 and num_tokens * 5 <= workers * GATHER_PASSES:
+            use_mega = pl.cast(1, pl.INT32)
+        # Keep the inspection buffer live across the runtime branch.
+        partials_rows = pl.max(1, num_tokens * 5 * use_mega)
+        split_partials = pl.create_tensor([partials_rows, SPARSE_COMPACT_PARTIAL_STRIDE], dtype=pl.FP32)
+        use_split = use_mega
+        if use_mega == 0:
+            gather_sparse_attention_partials(
+                query, window_indices, window, compressed_indices, compressed,
+                attn_sink, attended, num_tokens, compressed_keys=compressed_keys,
+            )
+    else:
+        use_split, split_partials = gather_sparse_attention_partials(
+            query, window_indices, window, compressed_indices, compressed,
+            attn_sink, attended, num_tokens, compressed_keys=compressed_keys,
+        )
+
+    scales_b = pl.create_tensor([1, T_PAD * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
+    if use_mega != 0:
+        payload = pl.create_tensor([T_PAD, O_GROUP_IN], dtype=pl.FP8E4M3FN)
+        scales = pl.create_tensor([1, T_PAD * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
+        quant = pl.create_tensor([T_PAD, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
+        if skip_mesh:
+            partial = out_partial
+        else:
+            partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+        with pl.spmd(workers, name_hint="mega_attn_o_ab", sync_start=True, allow_early_resolve=True):
+            _mega_attn_o_ab_tp8(
+                query, window, compressed, window_indices, compressed_indices, attn_sink,
+                cosine, sine, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                split_partials, payload, scales, quant, scales_b, partial,
+                num_tokens, pl.cast(MEGA_ATTN_PRELOAD_MODE, pl.INT32),
+            )
+        if not skip_mesh:
+            all_reduce_mesh_hc_post_collapse(
+                partial, residual, post_mix, residual_mix, output, mesh_window, mesh_signal, rank, epoch, rows,
+                pre_mix, collapsed, sq_partials, active_only, collapse=active_only,
+            )
+    else:
+        o_proj_hc_post_partials(
+            attended, wo_a, wo_a_scale, wo_b, wo_b_scale, cosine, sine,
+            residual, post_mix, residual_mix, output, num_tokens,
+            mesh_window, mesh_signal, rank, epoch, rows,
+            pre_mix, collapsed, sq_partials, active_only,
+            split_partials, attn_sink, use_split, scales_b, split_parts=(WINDOW_KEYS + compressed_keys) // 128,
+            skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
+        )
+    return output, scales_b, use_split, split_partials
 
 
 @pl.jit.inline(auto_scope=False)
@@ -390,30 +587,68 @@ def o_proj_hc_post_partials(
     mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], rows: pl.constexpr,
     pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor, active_only: pl.constexpr,
-    split_partials: pl.Tensor, attn_sink: pl.Tensor, use_split: pl.Scalar[pl.INT32], split_parts: pl.constexpr,
+    split_partials: pl.Tensor, attn_sink: pl.Tensor, use_split: pl.Scalar[pl.INT32],
+    scales_b: pl.Tensor, split_parts: pl.constexpr,
+    skip_mesh: pl.constexpr = False,
+    out_partial: pl.Tensor = None,
+    out_post_mix: pl.Tensor = None,
+    out_residual_mix: pl.Tensor = None,
 ):
     payload = pl.create_tensor([LOCAL_O_GROUPS * T_PAD, O_GROUP_IN], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([LOCAL_O_GROUPS, T_PAD * (O_GROUP_IN // 32)], dtype=pl.FP8E8M0)
-    if use_split != 0:
-        for worker in pl.spmd(LOCAL_H * MERGE_STRIPS_PER_HEAD, name_hint="merge_inv_rope_quant", allow_early_resolve=True):
-            head = worker // MERGE_STRIPS_PER_HEAD
-            strip = worker % MERGE_STRIPS_PER_HEAD
-            col0 = strip * MERGE_STRIP_COLS
-            group = head // O_QUANT_HEADS_PER_GROUP
-            local_head = head % O_QUANT_HEADS_PER_GROUP
-            window = _merge_split_partials_strip(split_partials, attn_sink, head, col0, num_tokens, split_parts)
-            if strip == MERGE_STRIPS_PER_HEAD - 1:
-                _inverse_rope_tail(MERGE_STRIP_COLS, window, cosine, sine, num_tokens)
-            payload_col = local_head * HEAD_DIM + col0
-            scale_col = local_head * O_QUANT_SCALE_COLS + strip * MERGE_STRIP_SCALE_BYTES
-            _quantize_o_tile(MERGE_STRIP_COLS, MERGE_STRIP_SCALE_GROUPS, MERGE_STRIP_SCALE_BYTES,
-                             window, num_tokens, group, payload_col, scale_col, payload, scales)
+    if MEGA_O_PROJ_TP8 and split_parts == 5:
+        if use_split != 0:
+            quant = pl.create_tensor([T_PAD, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
+            if skip_mesh:
+                partial = out_partial
+            else:
+                partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+            workers = pl.system.available_cluster_count()
+            with pl.spmd(workers, name_hint="mega_merge_o_ab", sync_start=True, allow_early_resolve=True):
+                _mega_merge_o_ab_tp8(
+                    split_partials, attn_sink, cosine, sine,
+                    wo_a, wo_a_scale, wo_b, wo_b_scale,
+                    payload, scales, quant, scales_b, partial,
+                    num_tokens, pl.cast(MEGA_O_PROJ_FUSE_OB, pl.INT32),
+                )
+            if MEGA_O_PROJ_FUSE_OB == 0:
+                _proj_o_b(quant, scales_b, wo_b, wo_b_scale, partial)
+            if not skip_mesh:
+                all_reduce_mesh_hc_post_collapse(
+                    partial, residual, post_mix, residual_mix, output, mesh_window, mesh_signal, rank, epoch, rows,
+                    pre_mix, collapsed, sq_partials, active_only, collapse=active_only,
+                )
+        else:
+            _inverse_rope_quant(attended, cosine, sine, num_tokens, payload, scales)
+            _project_hc_post(
+                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, residual, post_mix, residual_mix, output,
+                mesh_window, mesh_signal, rank, epoch, rows, pre_mix, collapsed, sq_partials, active_only, scales_b,
+                skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
+            )
     else:
-        _inverse_rope_quant(attended, cosine, sine, num_tokens, payload, scales)
-    return _project_hc_post(
-        payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, residual, post_mix, residual_mix, output,
-        mesh_window, mesh_signal, rank, epoch, rows, pre_mix, collapsed, sq_partials, active_only,
-    )
+        if use_split != 0:
+            strips = LOCAL_H * MERGE_STRIPS_PER_HEAD
+            for worker in pl.spmd(strips, name_hint="merge_inv_rope_quant", allow_early_resolve=True):
+                head = worker // MERGE_STRIPS_PER_HEAD
+                strip = worker % MERGE_STRIPS_PER_HEAD
+                col0 = strip * MERGE_STRIP_COLS
+                group = head // O_QUANT_HEADS_PER_GROUP
+                local_head = head % O_QUANT_HEADS_PER_GROUP
+                window = _merge_split_partials_strip(split_partials, attn_sink, head, col0, num_tokens, split_parts)
+                if strip == MERGE_STRIPS_PER_HEAD - 1:
+                    _inverse_rope_tail(MERGE_STRIP_COLS, window, cosine, sine, num_tokens)
+                payload_col = local_head * HEAD_DIM + col0
+                scale_col = local_head * O_QUANT_SCALE_COLS + strip * MERGE_STRIP_SCALE_BYTES
+                _quantize_o_tile(MERGE_STRIP_COLS, MERGE_STRIP_SCALE_GROUPS, MERGE_STRIP_SCALE_BYTES,
+                                 window, num_tokens, group, payload_col, scale_col, payload, scales)
+        else:
+            _inverse_rope_quant(attended, cosine, sine, num_tokens, payload, scales)
+        _project_hc_post(
+            payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, residual, post_mix, residual_mix, output,
+            mesh_window, mesh_signal, rank, epoch, rows, pre_mix, collapsed, sq_partials, active_only, scales_b,
+            skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
+        )
+    return output, scales_b
 
 
 @pl.jit.inline(auto_scope=False)
@@ -423,9 +658,13 @@ def _project_hc_post(
     mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], rows: pl.constexpr,
     pre_mix: pl.Tensor, collapsed: pl.Tensor, sq_partials: pl.Tensor, active_only: pl.constexpr,
+    scales_b: pl.Tensor,
+    skip_mesh: pl.constexpr = False,
+    out_partial: pl.Tensor = None,
+    out_post_mix: pl.Tensor = None,
+    out_residual_mix: pl.Tensor = None,
 ):
     quant = pl.create_tensor([T_PAD, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
-    scales_b = pl.create_tensor([1, T_PAD * (LOCAL_O_WIDTH // 32)], dtype=pl.FP8E8M0)
     wa: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN, pl.NZ] = wo_a[:, :]
     workers = pl.min(pl.system.available_cluster_count(), LOCAL_O_WIDTH // 64)
     for worker in pl.spmd(workers, name_hint="proj_o_a_quant", allow_early_resolve=True):
@@ -444,7 +683,21 @@ def _project_hc_post(
             pl.store(data, [0, tile * 64], quant)
             pl.store(pl.reshape(scale, [1, 32]), [0, tile * 32], scales_b)
 
-    partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+    if skip_mesh:
+        partial = out_partial
+    else:
+        partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
+    _proj_o_b(quant, scales_b, wo_b, wo_b_scale, partial)
+    if not skip_mesh:
+        all_reduce_mesh_hc_post_collapse(
+            partial, residual, post_mix, residual_mix, output, mesh_window, mesh_signal, rank, epoch, rows,
+            pre_mix, collapsed, sq_partials, active_only, collapse=active_only,
+        )
+    return output, scales_b
+
+
+@pl.jit.inline(auto_scope=False)
+def _proj_o_b(quant: pl.Tensor, scales_b: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor, partial: pl.Tensor):
     wb: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN, pl.NZ] = wo_b[:, :]
     out_workers = pl.min(D // O_OUT_TILE, pl.system.available_cluster_count())
     for worker in pl.spmd(out_workers, name_hint="proj_o_b", allow_early_resolve=True):
@@ -455,11 +708,6 @@ def _project_hc_post(
                 banks=1, batched_nz=False, scale_slot=0,
             )
             pl.store(partial_tile, [0, col], partial)
-    all_reduce_mesh_hc_post_collapse(
-        partial, residual, post_mix, residual_mix, output, mesh_window, mesh_signal, rank, epoch, rows,
-        pre_mix, collapsed, sq_partials, active_only, collapse=active_only,
-    )
-    return output, scales_b
 
 
 def golden_o_latent(attended, cos, sin, wa, sa):
@@ -511,23 +759,27 @@ def projection_rank(
     rank: pl.Scalar[pl.INT32],
 ):
     attended = pl.create_tensor([T_PAD, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    use_split, partials = gather_sparse_attention_partials(
-        query, window_ids, window, compressed_ids, compressed, sink, attended, num_tokens, compressed_keys=INDEX_TOPK,
+    output, scales, use_split, partials = mega_sparse_attn_o_proj_hc_post(
+        query, window_ids, window, compressed_ids, compressed, sink, attended,
+        wa, sa, wb, sb, cos, sin,
+        residual, post, comb, output, num_tokens,
+        mesh_window, mesh_signal, rank, 1, TEST_TOKENS,
+        post, attended, comb, active_only=False, compressed_keys=INDEX_TOPK, skip_mesh=False,
+        out_partial=attended, out_post_mix=post, out_residual_mix=comb,
     )
     if use_split != 0:
-        for worker in pl.spmd(LOCAL_H * MERGE_STRIPS_PER_HEAD, name_hint="inspect_merged_attention"):
-            head = worker // MERGE_STRIPS_PER_HEAD
-            col = worker % MERGE_STRIPS_PER_HEAD * MERGE_STRIP_COLS
-            strip = _merge_split_partials_strip(partials, sink, head, col, num_tokens, 5)
-            pl.store(strip, [0, head * HEAD_DIM + col], merged)
+        strips = LOCAL_H * MERGE_STRIPS_PER_HEAD
+        inspect_workers = pl.min(strips, pl.system.available_aiv_count())
+        for worker in pl.spmd(inspect_workers, name_hint="inspect_merged_attention"):
+            for index in pl.range(worker, strips, pl.tile.get_block_num()):
+                head = index // MERGE_STRIPS_PER_HEAD
+                col = index % MERGE_STRIPS_PER_HEAD * MERGE_STRIP_COLS
+                strip = _merge_split_partials_strip(partials, sink, head, col, num_tokens, 5)
+                pl.store(strip, [0, head * HEAD_DIM + col], merged)
     else:
         for head in pl.spmd(LOCAL_H, name_hint="inspect_whole_attention"):
             tile = pl.load(attended, [0, head * HEAD_DIM], [T_PAD, HEAD_DIM], valid_shape=[num_tokens, HEAD_DIM])
             pl.store(pl.fillpad(tile, pad_value=pl.PadValue.zero), [0, head * HEAD_DIM], merged)
-    output, scales = o_proj_hc_post_partials(
-        attended, wa, sa, wb, sb, cos, sin, residual, post, comb, output, num_tokens,
-        mesh_window, mesh_signal, rank, 1, TEST_TOKENS, post, attended, comb, False, partials, sink, use_split, 5,
-    )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_latent_scales"):
         latent_scales[:, :] = scales[:, :]
     anchor = pl.reshape(output, [T_PAD * HC_MULT * D])
