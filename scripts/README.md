@@ -22,6 +22,15 @@ Keep the two toolchain environments separate when their revisions differ.
 
 The serving capture is a read-only input to the latency suite. The latency converter restores one request at a time and builds its own KV, sampling and draft state. Keep the prepared programs, weights and result files in separate directories. A throughput report cannot be replayed as a latency measurement.
 
+## Optional shared natural inputs
+
+The [natural prompt bank](v41_dataset/README.md) provides eight distinct
+book excerpts with matched 16K and 128K questions. Select it explicitly
+with `--dataset-dir` for a private comparison. Existing configurations
+continue to use their original prompts. The cached token rows and reviewed
+Serving snapshots have separate content-addressed locations so a comparison
+does not replace the inputs of the daily jobs.
+
 ## Optional device swimlanes
 
 Explicitly invoke [`$v41-device-swimlane`](../.claude/skills/v41-device-swimlane/SKILL.md)
