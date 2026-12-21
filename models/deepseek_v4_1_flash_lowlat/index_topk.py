@@ -9,14 +9,16 @@
 # ci: no-sim
 """Stable BF16 attention TopK for the second vector core of Q-B."""
 
+from pathlib import Path
+
 if __name__ == "__main__" and not __package__:
     import sys
-    from pathlib import Path
 
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "models.deepseek_v4_1_flash_lowlat"
 
 import pypto.language as pl
+from pypto.runtime import pto_isa_include_dir
 
 from .config import BLOCK_SIZE, FLASH, T_PAD
 
@@ -192,7 +194,12 @@ def _scan(
     seed1 = (pl.cast(pl.tile.read(bits, [1]), pl.INDEX) ^ (length // 65536)) % size
     pl.system.set_flag(pl.PipeType.S, pl.PipeType.V, 1)
     pl.system.wait_flag(pl.PipeType.S, pl.PipeType.V, 1)
-    previous = pl.tile.full([INDEX_TOPK], dtype=pl.INT32, value=0)
+    previous = pl.tile.create([INDEX_TOPK], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+    with pl.reg_scope():
+        for part in pl.hardware_loop(INDEX_TOPK // 64):
+            seq = pl.reg.index_gen(pl.cast(part * 64, pl.INT32), lanes=64, dtype=pl.INT32)
+            _logical = pl.reg.store(previous, part * 64, seq)
+    magnitudes = pl.tile.full([128], dtype=pl.UINT16, value=0)
     winners = pl.tile.full([INDEX_TOPK], dtype=pl.UINT16, value=0)
     for start in pl.range(0, pages, BATCH):
         count = pl.min(BATCH, pages - start)
@@ -237,7 +244,9 @@ def _scan(
             sign = pl.reg.broadcast(32768, lanes=128, dtype=pl.UINT16)
             for i in pl.hardware_loop(INDEX_TOPK // 128):
                 _prior = pl.reg.store(keys, i * 128, pl.reg.load(winners, i * 128, lanes=128))
-            for i in pl.hardware_loop(count * (PAGE // 128)):
+            initial = pl.reg.load(magnitudes, 0, lanes=128)
+            absolute = pl.reg.broadcast(32767, lanes=128, dtype=pl.UINT16)
+            for i, (peak,) in pl.hardware_loop(count * (PAGE // 128), init_values=(initial,)):
                 value = pl.reg.load(data, i * 128, lanes=128)
                 signed = pl.reg.interpret_cast(value, dtype=pl.INT16)
                 plane = pl.reg.interpret_cast(pl.reg.shift_rights(signed, 15, mask), dtype=pl.UINT16)
@@ -250,36 +259,48 @@ def _scan(
                 valid = pl.reg.compare(within, bound, mask, predicate="lt")
                 padded = pl.reg.select(valid, key, pl.reg.broadcast(0, lanes=128, dtype=pl.UINT16))
                 _key = pl.reg.store(keys, INDEX_TOPK + i * 128, padded)
+                magnitude = pl.reg.bitwise_and(value, absolute, valid)
+                maximum = pl.yield_(pl.reg.maximum(peak, magnitude, mask))
+            _peak = pl.reg.store(magnitudes, 0, maximum)
         pl.system.barrier(pipe=pl.PipeType.V)
-        picks = _compact(keys, INDEX_TOPK + count * PAGE)
-        next_pos = pl.tile.create([INDEX_TOPK], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-        pl.system.barrier(pipe=pl.PipeType.V)
-        with pl.reg_scope():
-            all16 = pl.reg.full_mask(lanes=128)
-            all32 = pl.reg.full_mask(lanes=64)
-            offset = pl.reg.broadcast(INDEX_TOPK, lanes=64, dtype=pl.INT32)
-            inner = pl.reg.broadcast(PAGE - 1, lanes=64, dtype=pl.INT32)
-            for part in pl.hardware_loop(INDEX_TOPK // 128):
-                pick = pl.reg.load(picks, part * 128, lanes=128)
-                _keys = pl.reg.store(winners, part * 128, pl.reg.gather(keys, pick, all16))
-            for part in pl.hardware_loop(INDEX_TOPK // 64):
-                pick32 = pl.reg.load(picks, part * 64, lanes=64)
-                slot = pl.reg.convert(pick32, dtype=pl.UINT32)
-                pos = pl.reg.interpret_cast(slot, dtype=pl.INT32)
-                old = pl.reg.compare(pos, offset, all32, predicate="lt")
-                new = pl.reg.compare(pos, offset, all32, predicate="ge")
-                carry = pl.reg.gather(previous, slot, old)
-                local = pl.reg.sub(pos, offset, new)
-                page = pl.reg.interpret_cast(pl.reg.shift_rights(local, 11, all32), dtype=pl.UINT32)
-                origin = pl.reg.gather(origins, page, new)
-                current = pl.reg.add(origin, pl.reg.bitwise_and(local, inner, new), new)
-                _pos = pl.reg.store(next_pos, part * 64, pl.reg.select(old, carry, current))
-        pl.system.barrier(pipe=pl.PipeType.V)
-        with pl.reg_scope():
-            for part in pl.hardware_loop(INDEX_TOPK // 64):
-                _carry = pl.reg.store(previous, part * 64, pl.reg.load(next_pos, part * 64, lanes=64))
-        pl.system.barrier(pipe=pl.PipeType.V)
-    return previous
+        if length > INDEX_TOPK:
+            picks = _compact(keys, INDEX_TOPK + count * PAGE)
+            next_pos = pl.tile.create([INDEX_TOPK], dtype=pl.INT32, target_memory=pl.Mem.Vec)
+            pl.system.barrier(pipe=pl.PipeType.V)
+            with pl.reg_scope():
+                all16 = pl.reg.full_mask(lanes=128)
+                all32 = pl.reg.full_mask(lanes=64)
+                offset = pl.reg.broadcast(INDEX_TOPK, lanes=64, dtype=pl.INT32)
+                inner = pl.reg.broadcast(PAGE - 1, lanes=64, dtype=pl.INT32)
+                for part in pl.hardware_loop(INDEX_TOPK // 128):
+                    pick = pl.reg.load(picks, part * 128, lanes=128)
+                    _keys = pl.reg.store(winners, part * 128, pl.reg.gather(keys, pick, all16))
+                for part in pl.hardware_loop(INDEX_TOPK // 64):
+                    pick32 = pl.reg.load(picks, part * 64, lanes=64)
+                    slot = pl.reg.convert(pick32, dtype=pl.UINT32)
+                    pos = pl.reg.interpret_cast(slot, dtype=pl.INT32)
+                    old = pl.reg.compare(pos, offset, all32, predicate="lt")
+                    new = pl.reg.compare(pos, offset, all32, predicate="ge")
+                    carry = pl.reg.gather(previous, slot, old)
+                    local = pl.reg.sub(pos, offset, new)
+                    page = pl.reg.interpret_cast(pl.reg.shift_rights(local, 11, all32), dtype=pl.UINT32)
+                    origin = pl.reg.gather(origins, page, new)
+                    current = pl.reg.add(origin, pl.reg.bitwise_and(local, inner, new), new)
+                    _pos = pl.reg.store(next_pos, part * 64, pl.reg.select(old, carry, current))
+            pl.system.barrier(pipe=pl.PipeType.V)
+            with pl.reg_scope():
+                for part in pl.hardware_loop(INDEX_TOPK // 64):
+                    _carry = pl.reg.store(previous, part * 64, pl.reg.load(next_pos, part * 64, lanes=64))
+            pl.system.barrier(pipe=pl.PipeType.V)
+    # Only NaNs have a BF16 magnitude greater than infinity, of either sign.
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=128)
+        high = pl.reg.reduce_max(pl.reg.load(magnitudes, 0, lanes=128), full)
+        _high = pl.reg.store(magnitudes, 0, pl.reg.broadcast(high, lanes=128, dtype=pl.UINT16))
+    pl.system.set_flag(pl.PipeType.V, pl.PipeType.S, 0)
+    pl.system.wait_flag(pl.PipeType.V, pl.PipeType.S, 0)
+    peak_bits = pl.cast(pl.tile.read(magnitudes, [0]), pl.INT32)
+    return previous, peak_bits
 
 
 @pl.jit.inline(auto_scope=False)
@@ -301,19 +322,17 @@ def attention_topk(
         pl.system.wait_flag(pl.PipeType.S, pl.PipeType.V, 0)
         result = pl.tile.full([INDEX_TOPK], dtype=pl.INT32, value=-1)
         if row < active and length > 0 and request >= 0 and request < pl.tensor.dim(table, 0) // columns:
-            if length > INDEX_TOPK:
-                selected = _scan(scores, row * stride, length)
-            else:
-                selected = pl.tile.create([INDEX_TOPK], dtype=pl.INT32, target_memory=pl.Mem.Vec)
-                with pl.reg_scope():
-                    for part in pl.hardware_loop(INDEX_TOPK // 64):
-                        seq = pl.reg.index_gen(pl.cast(part * 64, pl.INT32), lanes=64, dtype=pl.INT32)
-                        _logical = pl.reg.store(selected, part * 64, seq)
+            selected, peak_bits = _scan(scores, row * stride, length)
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
             pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 1)
             blocks = pl.tile.load(table, [request * columns], [MAX_BLOCKS], valid_shape=[columns],
                                    target_memory=pl.Mem.Vec)
             limit = pl.cast(length, pl.INT32)
+            fill = pl.cast(-1, pl.INT32)
+            if peak_bits > 32640:
+                # Mark this scratch row for rejection without gathering a cache address.
+                limit = pl.cast(0, pl.INT32)
+                fill = pl.cast(-2, pl.INT32)
             low = pl.cast((1 << shift) - 1, pl.INT32)
             amount = pl.cast(shift, pl.INT16)
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
@@ -321,7 +340,7 @@ def attention_topk(
             pl.system.barrier(pipe=pl.PipeType.V)
             with pl.reg_scope():
                 mask = pl.reg.full_mask(lanes=64)
-                invalid = pl.reg.broadcast(-1, lanes=64, dtype=pl.INT32)
+                invalid = pl.reg.broadcast(fill, lanes=64, dtype=pl.INT32)
                 inner = pl.reg.broadcast(low, lanes=64, dtype=pl.INT32)
                 for chunk in pl.hardware_loop(INDEX_TOPK // 64):
                     logical = pl.reg.load(selected, chunk * 64, lanes=64)
@@ -337,6 +356,13 @@ def attention_topk(
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 0)
     pl.system.fence()
     return output
+
+
+@pl.jit.extern(core_type="aiv", source=Path(__file__).parent / "kernels" / "publish_attention_topk.cpp",
+               include_dirs=(pto_isa_include_dir(),))
+def publish_attention_topk(candidates: pl.Tensor, output: pl.Out[pl.Tensor]) -> pl.Tensor:
+    """Reject NaN rows before publishing indices, as in the native attention selector."""
+    ...
 
 
 if __name__ == "__main__":
@@ -360,13 +386,22 @@ if __name__ == "__main__":
         cos: pl.Tensor[[16, 32], pl.FP32], sin: pl.Tensor[[16, 32], pl.FP32],
         scores: pl.Tensor[[16, 131328], pl.BF16], lengths: pl.Tensor[[16], pl.INT32],
         table: pl.Tensor[[1, 1026], pl.INT32], requests: pl.Tensor[[16], pl.INT32],
+        nan_lengths: pl.Tensor[[16], pl.INT32],
         out: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]], reference: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]],
         query: pl.Out[pl.Tensor[[16, QUERY_WIDTH], pl.BF16]],
+        checked: pl.Out[pl.Tensor[[16, INDEX_TOPK], pl.INT32]],
     ):
         active = pl.cast(15, pl.INT32)
         query_topk(payload, scales, weight, scale, cos, sin, scores, lengths, table, requests, 7, active, out, query)
         deepseek_select_attention(scores, lengths, table, requests, reference, active, 128, False)
-        return out, reference, query
+        # Inspect rejected scratch rows without triggering the device trap in the publisher.
+        panels = pl.reshape(scores, [16 * 1026, 128])
+        flat_table = pl.reshape(table, [1026])
+        with pl.spmd(pl.min(T_PAD, pl.system.available_aiv_count()), name_hint="check_nan_rows"):
+            _worker = pl.tile.get_block_idx()
+            _checked = attention_topk(panels, nan_lengths, flat_table, requests,
+                                      pl.cast(1026, pl.INDEX), active, pl.cast(7, pl.INT32), checked)
+        return out, reference, query, checked
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
@@ -381,9 +416,19 @@ if __name__ == "__main__":
     scores[9:12] = torch.randint(-2, 4, (3, 131328)).bfloat16()
     lengths = torch.tensor([0, 1, 511, 512, 513, 4096, 4097, 8192, 131078, 65538, 16384, 16385,
                             65536, 131072, 131078, 5000], dtype=torch.int32)
+    # Assign BF16 bits directly so Torch cannot canonicalize both NaN signs.
+    bits = scores.view(torch.uint16)
+    bits[2, 511] = 0xFFC0
+    scores[3, :512] = 0
+    bits[3, 512] = 0x7FC0
+    scores[4, 513:] = float("nan")
+    bits[12, 65536] = 0xFFC0
+    nan_lengths = lengths.clone()
+    nan_lengths[[2, 3, 4, 12]] += 1
     table = torch.arange(1025, -1, -1, dtype=torch.int32).reshape(1, -1)
     # Unit MX inputs give an exact Q-B dot product. A quarter turn also checks the RoPE stores.
-    inputs = dict(scores=scores, lengths=lengths, table=table, requests=torch.zeros(16, dtype=torch.int32),
+    inputs = dict(scores=scores, lengths=lengths, nan_lengths=nan_lengths, table=table,
+                  requests=torch.zeros(16, dtype=torch.int32),
                   payload=torch.ones(16, Q_LORA).to(torch.float8_e4m3fn),
                   weight=torch.ones(Q_LORA, QUERY_WIDTH).to(torch.float8_e4m3fn),
                   scales=torch.full((1, 16 * (Q_LORA // 32)), 127, dtype=torch.uint8).view(torch.float8_e8m0fnu),
@@ -396,7 +441,11 @@ if __name__ == "__main__":
         raise SystemExit(result.error or 1)
     if not args.compile_only:
         torch.testing.assert_close(result.tensors["out"], result.tensors["reference"], rtol=0, atol=0)
+        expected_rows = result.tensors["reference"].clone()
+        expected_rows[[2, 3, 4, 12]] = -2
+        torch.testing.assert_close(result.tensors["checked"], expected_rows, rtol=0, atol=0)
         actual = result.tensors["query"][:15].reshape(15, LOCAL_H, HEAD_DIM)
         expected = torch.full_like(actual, Q_LORA)
         expected[:, :, -ROPE_DIM::2] = -Q_LORA
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        print("Q-B, native TopK order and visible NaN rejection checks passed.")

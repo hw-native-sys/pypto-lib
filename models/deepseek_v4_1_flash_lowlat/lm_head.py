@@ -283,7 +283,8 @@ def logits_rank(
     gather_logits(shard, logits, window, signal, rank, T_PAD)
     lm_head_greedy(shard, winner_window, winner_signal, rank, VALIDATION_ROWS, winners)
     with pl.spmd(pl.system.available_cluster_count(), name_hint="markov_proposal_scores", sync_start=True):
-        scores = _markov_scores(logits, embedding, w2, scores, pl.cast(0, pl.INDEX))
+        # The unguarded specialization leaves the INT32 guard operand unread.
+        scores = _markov_scores(logits, embedding, w2, indices, scores, pl.cast(0, pl.INDEX), False)
     anchor = pl.reshape(scores, [T_PAD * VOCAB])
     clear_mesh_signals(anchor, signal, TP_SIZE)
     clear_mesh_signals(pl.reshape(target, [T_PAD * VOCAB]), target_signal, TP_SIZE)

@@ -1054,7 +1054,7 @@ def golden_sampling(tensors):
     tensors["totals"].zero_()
     for row, logits in enumerate(tensors["logits"]):
         scores = (logits - logits.max()) / tensors["temperatures"][row]
-        values, ids = scores.sort(descending=True)
+        values, ids = scores.sort(descending=True, stable=True)
         probabilities = values.softmax(0)
         mass_before = probabilities.cumsum(0) - probabilities
         keep = mass_before < tensors["top_ps"][row]

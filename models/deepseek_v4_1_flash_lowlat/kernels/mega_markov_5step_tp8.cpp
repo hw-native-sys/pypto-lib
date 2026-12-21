@@ -544,6 +544,8 @@ __aicore__ inline void publish(Args args, __gm__ Scratch* scratch, bool commit) 
     if (commit) {
         auto state_meta = tensor_data<int32_t>(args, STATE_META);
         flush_line(state_meta);
+        // store_probs publishes dense rows even after a compact greedy step.
+        state_meta[6] = 0;  // STATE_PROPOSAL_FORMAT
         state_meta[4] = STEPS;
         flush_line(state_meta);
     }

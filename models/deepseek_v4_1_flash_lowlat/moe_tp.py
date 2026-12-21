@@ -34,7 +34,6 @@ from .config import (
     ROUTED_NZ,
     ROUTED_W13_PANEL_BYTES,
     ROUTED_W13_PANELS,
-    ROUTED_W2_N_TILE,
     ROUTED_W2_PANEL_BYTES,
     ROUTED_W2_PANELS,
     T,
@@ -73,7 +72,6 @@ HC_MULT = FLASH.hc_mult
 LIMIT = FLASH.swiglu_limit
 INTER_TILE = ROUTED_INTER_TILE
 SHARED_K_TILE = 640
-OUT_TILE = ROUTED_W2_N_TILE
 MIX_HC = FLASH.mix_hc
 CASE_EXPERTS = 8
 TOPK = FLASH.num_experts_per_tok
@@ -497,7 +495,8 @@ def build_tensor_specs():
             return codes, F.pad(scales, (0, pad), value=127)
 
         w1, s1 = gate_up()
-        w2 = small_fp4_panels((*prefix, MOE_INTER_LOCAL, D), OUT_TILE, (0, 0, 0, pad))
+        # The NZ packer consumes native 256-column W2 panels.
+        w2 = small_fp4_panels((*prefix, MOE_INTER_LOCAL, D), 256, (0, 0, 0, pad))
         s2 = torch.randint(119, 123, (*prefix, MOE_INTER_LOCAL // MX_GROUP, D), dtype=torch.uint8)
         s2 = F.pad(s2, (0, 0, 0, pad // MX_GROUP), value=127)
         w3, s3 = gate_up()

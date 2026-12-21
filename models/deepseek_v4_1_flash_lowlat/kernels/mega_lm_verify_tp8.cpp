@@ -122,7 +122,7 @@ __aicore__ inline void exchange(Args args, int worker, int live) {
 }
 
 __aicore__ inline bool needs_filter(Args args, int live) {
-    // Each immutable parameter array has at most six 4-byte entries at a 32-byte aligned base.
+    // Each immutable parameter array fits in one aligned 32-byte block.
     auto temperatures = tensor_data<float>(args, TEMPERATURES);
     auto top_ks = tensor_data<int32_t>(args, TOP_KS);
     auto top_ps = tensor_data<float>(args, TOP_PS);
@@ -277,7 +277,10 @@ __aicore__ inline void accept(Args args, __gm__ Decision* result, int row, uint6
     if (proposal[1] >= 0) {
         int token = proposal[0];
         float target = __builtin_bit_cast(float, static_cast<uint32_t>(sums));
-        float draft_scaled = norm * fresh(draft_row(args, proposal) + token);
+        // A negative offset denotes a point mass at the proposal token.
+        float draft_scaled = norm;
+        if (proposal[2] >= 0)
+            draft_scaled *= fresh(draft_row(args, proposal) + token);
         float threshold = draw(args, row, ACCEPT_STREAM) * draft_scaled;
         if (threshold < target) {
             result->token = token;
@@ -310,19 +313,32 @@ __aicore__ inline void sample_weights(Args args, __gm__ Decision* result, int ro
     TASSIGN(scores, SCORES);
     TASSIGN(draft, AUX);
     TLOAD(raw, src);
+    bool dense = false;
+    int point = -1;
     if (result->flag < 0) {
         auto proposal = tensor_data<int32_t>(args, ROW_PROPOSALS) + row * 8;
         flush_line(proposal);
-        GlobalTensor<float, Dims, Steps<N>> gm(draft_row(args, proposal) + start, dims, Steps<N>());
-        TLOAD(draft, gm);
+        dense = proposal[2] >= 0;
+        if (dense) {
+            GlobalTensor<float, Dims, Steps<N>> gm(draft_row(args, proposal) + start, dims, Steps<N>());
+            TLOAD(draft, gm);
+        } else {
+            point = proposal[0] - start;
+        }
     }
     loaded();
     TCVT(scores, raw, RoundMode::CAST_ROUND, SaturationMode::OFF);
     exponentiate(scores, weights, result->maximum, tensor_data<float>(args, TEMPERATURES)[row]);
-    if (result->flag < 0) {
+    if (dense) {
         TMULS(scores, draft, result->normalizer);
         TSUB(draft, weights, scores);
         TMAXS(weights, draft, 0.0f);
+    } else if (point >= 0 && point < n) {
+        // For a point mass, max(p - q, 0) only clears the proposed token.
+        scalar_ready();
+        weights.SetValue(point, 0.0f);
+        set_flag(PIPE_S, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_S, PIPE_V, EVENT_ID0);
     }
 }
 
