@@ -21,3 +21,13 @@ Lowlat has its own [Simpler pin](v41_lowlat_eval/README.md#lowlat-simpler-pin).
 Keep the two toolchain environments separate when their revisions differ.
 
 The serving capture is a read-only input to the latency suite. The latency converter restores one request at a time and builds its own KV, sampling and draft state. Keep the prepared programs, weights and result files in separate directories. A throughput report cannot be replayed as a latency measurement.
+
+## Optional device swimlanes
+
+Explicitly invoke [`$v41-device-swimlane`](../.claude/skills/v41-device-swimlane/SKILL.md)
+for a case, for example `$v41-device-swimlane throughput EP64 B64`,
+`$v41-device-swimlane lowlat 128K` or `$v41-device-swimlane prefill 4096`.
+The private report includes an AIC/AIV SVG per rank, raw records and a
+selected Perfetto trace. Ordinary runs and daily jobs never invoke the
+skill. Decode uses a separate diagnostic replay whose timings are excluded
+from performance comparisons. Prefill reuses its existing device-span records.
