@@ -33,6 +33,9 @@ _SHARED = ("heads_and_engram", "backbone_layers", "draft_shared")
 # pack_engram_projection, its layout constants, config and quant stayed identical.
 _SHARED_4C1CEBCC = "5b747ae02c73a5ee994c2c7a1260e9c52e591f2758775585c4bebe7cf6928cdf"
 _SHARED_5B9CB874 = "08f44696db56cd1bfe5c559bf0724565e51eb9567942bbd723d5b1cc0423b8aa"
+# 5623019e removes only the standalone golden_index_query_fp4 reference
+# from quant.py. It is outside the checkpoint packing path.
+_SHARED_5623019E = "c7a28e62cbef7c52191916736f7efd46d838f2bf5158b6e56e8ea7539fdde243"
 _GENERATION = ".generation-"
 _PACKERS = {
     False: (io.prepack_shared_backbone, io._pack_target_engram_weights),
@@ -100,7 +103,7 @@ def _contract(routed: bool) -> dict:
 def _compatible_contract(saved: object, current: dict, *, routed: bool) -> bool:
     """Accept the reviewed shared pack in one direction, retaining all other checks."""
     return saved == current or (
-        not routed and current["layout"] == _SHARED_5B9CB874
+        not routed and current["layout"] in (_SHARED_5B9CB874, _SHARED_5623019E)
         and saved == dict(current, layout=_SHARED_4C1CEBCC)
     )
 
@@ -374,6 +377,11 @@ def test_weight_cache() -> None:
     check = TestCase()
     old = dict(_contract(False), layout=_SHARED_4C1CEBCC)
     new = dict(old, layout=_SHARED_5B9CB874)
+    reviewed = dict(old, layout=_SHARED_5623019E)
+    assert _compatible_contract(old, reviewed, routed=False)
+    assert not _compatible_contract(old, reviewed, routed=True)
+    assert not _compatible_contract(reviewed, old, routed=False)
+    assert not _compatible_contract(old, dict(reviewed, abi=2), routed=False)
     assert _compatible_contract(old, new, routed=False)
     assert not _compatible_contract(old, new, routed=True)
     assert not _compatible_contract(new, old, routed=False)
