@@ -386,7 +386,10 @@ the fixed simpler pin. Set `pins.pypto_lib` to
   a custom question or a different request file takes precedence. The
   capture from `c9e13c9a` is approved for equivalent-EP performance replay
   for the reviewed model hashes in `public_cache.json`, including
-  `c13c8208`, `5d3e0eeb`, `4c1cebcc` and `5b9cb874`. Tracking also accepts
+  `c13c8208`, `5d3e0eeb`, `4c1cebcc`, `5b9cb874`, `38ebe0a8` and `dce82b79`.
+  The last two revisions retain the capture layout across graph calendar
+  and Engram metadata placement changes. The EPLB entry still passes the
+  same lookup tensors to each rank's decode body. Tracking also accepts
   new commits with identical audited model and kernel sources. The
   manifest checksum and checkpoint must still match. Accuracy
   requires matching model sources. Native EP8 performance still needs a

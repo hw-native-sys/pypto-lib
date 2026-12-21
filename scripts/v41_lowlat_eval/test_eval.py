@@ -199,7 +199,11 @@ class DriverTest(unittest.TestCase):
             with _case_calendar(worker, specs):
                 first = submit().outer_calendar_hash
                 self.assertEqual(submit().outer_calendar_hash, first)
+                self.assertEqual(submit(0).outer_calendar_hash, first)
                 self.assertEqual(submit(17).outer_calendar_hash, 17)
+                legacy = SimpleNamespace()
+                worker._submit_native_dispatch(None, None, None, {}, legacy)
+                self.assertFalse(hasattr(legacy, "outer_calendar_hash"))
                 self.assertTrue(0 <= first < 2**64)
                 keys.append(first)
             self.assertIsNone(submit().outer_calendar_hash)

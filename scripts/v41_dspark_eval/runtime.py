@@ -684,13 +684,14 @@ def prepare_persistent(compiled, config, **kwargs):
 def dispatch_calendar(worker, layout):
     """Key A5 HBG calendars by tensor layout for this worker and registered callable."""
     # Hook the last step shared by normal and two-pass profiling dispatches.
-    # Older Simpler has no calendar field. Keep any key provided by PyPTO.
+    # Older Simpler has no calendar field. PyPTO uses either None or zero
+    # as the default host seed. Preserve any nonzero caller-supplied seed.
     key = int.from_bytes(hashlib.blake2b(repr(layout).encode(), digest_size=8).digest(), "little")
     submit = worker._submit_native_dispatch
     saved = vars(worker).get("_submit_native_dispatch")
 
     def dispatch(handle, frame, state, tensors, call_config):
-        if getattr(call_config, "outer_calendar_hash", False) is None:
+        if hasattr(call_config, "outer_calendar_hash") and call_config.outer_calendar_hash in (None, 0):
             call_config.outer_calendar_hash = key
         return submit(handle, frame, state, tensors, call_config)
 
