@@ -67,6 +67,12 @@ Python 3.11, NumPy, Git, the site allocator and an authenticated GitHub CLI
 with write access to the report fork and the two PR comments.
 
 Tracking uses `tracking/driver` and its expected `tracking/driver.sha`.
+To roll out TP8 NZ independently, install the reviewed lowlat checkout at
+`tracking/lowlat/driver` with its own `tracking/lowlat/driver.sha`. Point
+the lowlat environment, preflight and worker at that checkout and the
+same offline NZ pack as the warmer. The publisher verifies the selected
+driver and still requires the shared component lock. Throughput continues
+to use the original tracking checkout and its compiled programs.
 Install [sync.sh](sync.sh) at `tracking/sync.sh`. The local `site.sh`
 sets `TRACK`, `DRIVER`, `V41_DRIVER_SHA`, the throughput workspace `D`,
 its CLI `E`, the build root `BASE`, `V41_EVAL_SOURCES`, CANN and a trusted

@@ -95,9 +95,11 @@ def git_publish(state, suite, files, when):
 
 def tracking_revisions(home, suite, lock):
     """Compare the immutable run selection with both the driver and the deployment."""
-    checkout = home.parent / "driver"
+    # A lowlat-only deployment can update its entry without invalidating the throughput build.
+    release = home if suite == "lowlat" and (home / "driver.sha").exists() else home.parent
+    checkout = release / "driver"
     driver = cmd("git", "-C", str(checkout), "rev-parse", "HEAD")
-    require(driver == read(home.parent / "driver.sha").strip()
+    require(driver == read(release / "driver.sha").strip()
             and not cmd("git", "-C", str(checkout), "status", "--porcelain"), "Unexpected measurement driver")
     pins = json.loads(read(lock))
     require(set(pins) == {"pypto_lib", "pypto", "simpler", "pto_isa", "ptoas", "pypto_serving"}

@@ -120,6 +120,35 @@ class DailyTests(unittest.TestCase):
             self.assertEqual(header.count("|"), line.count("|"))
             self.assertEqual(header.count("|"), values.count("|"))
 
+    def test_lowlat_driver_selection_preserves_shared_lock(self):
+        home = self.root / "lowlat"
+        home.mkdir()
+        pins = dict.fromkeys(("pypto_lib", "pypto", "simpler", "pto_isa", "ptoas", "pypto_serving"), "v")
+        lock = self.root / "latest.json"
+        lock.write_text(json.dumps(pins))
+        saved = self.root / "run.json"
+        saved.write_text(json.dumps(pins))
+        (self.root / "driver.sha").write_text("shared")
+        releases = {str(self.root / "driver"): "shared", str(home / "driver"): "independent"}
+
+        def git(*args):
+            return releases[args[2]] if args[3] == "rev-parse" else ""
+
+        def select(expected):
+            data = dict(pins, driver=expected, version_mode="latest", serving=pins)
+            (home / "versions.json").write_text(json.dumps(data))
+            return publish.tracking_revisions(home, "lowlat", saved)
+
+        with patch.object(publish, "cmd", side_effect=git):
+            self.assertEqual(select("shared")["driver"], "shared")
+            (home / "driver.sha").write_text("independent")
+            self.assertEqual(select("independent")["driver"], "independent")
+            with self.assertRaisesRegex(ValueError, "component provenance"):
+                select("shared")
+            saved.write_text(json.dumps(dict(pins, simpler="changed")))
+            with self.assertRaisesRegex(ValueError, "Components changed"):
+                select("independent")
+
     def test_local_git_history(self):
         remote = self.root / "remote.git"
         subprocess.run(["git", "init", "--bare", "-q", remote], check=True)
