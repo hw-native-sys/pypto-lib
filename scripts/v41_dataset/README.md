@@ -101,3 +101,27 @@ The optional [Prefill Engram cache](../v41_prefill_eval/README.md) lives in
 It covers request 0 for the independent first-character check. Prefill
 copies and verifies the three files before use. With no cache, it builds
 the lookup privately from the checkpoint.
+
+## Compare two private runs
+
+Use the same pinned sources, weight layout and timing matrix for A and B.
+Keep the individual traces and the outputs of the Prefill alignment and
+accuracy checks. From the repository root run
+
+```bash
+python3 -m scripts.v41_dataset.compare \
+  --throughput "$OLD_EP64" "$NEW_EP64" \
+  --lowlat "$OLD_TP8" "$NEW_TP8" \
+  --prefill "$OLD_PREFILL" "$NEW_PREFILL" \
+  --out "$PRIVATE_REPORT"
+```
+
+Each pair takes the original results directory followed by the candidate
+directory. EP64 has six `ep64/gb*.json` files, TP8 has `results.json` and
+Prefill has `real-comparison.csv`, `real-samples.csv`, `versions.json` and
+`accuracy.json`. The tool writes `summary.json` and `summary.md`. Omit a
+suite while it is still running. A supplied pair with missing, invalid or
+incompatible data yields a nonzero exit code. The default
+`--threshold-pct 5` flags changes for retesting. Examine absolute times,
+the two accuracy checks and run-to-run variation before deciding whether
+to change the defaults. The comparison never updates daily results.
