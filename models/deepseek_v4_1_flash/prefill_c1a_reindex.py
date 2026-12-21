@@ -205,7 +205,8 @@ def prefill_c1a_reindex(
             q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
             _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
             _query = qb_proj(
-                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32,
+                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
+                128, 256, 128, 32, pl.system.task_invalid(),
             )
 
             chunk_cos = kv_rope_cos
@@ -552,7 +553,8 @@ def prefill_c1a_reindex_cp(
             q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
             _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
             _query = qb_proj(
-                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32,
+                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
+                128, 256, 128, 32, pl.system.task_invalid(),
             )
 
             chunk_cos = q_rope_cos

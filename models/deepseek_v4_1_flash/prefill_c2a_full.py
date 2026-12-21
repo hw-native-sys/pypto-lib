@@ -33,7 +33,7 @@ from o_proj import o_proj, retire_prefill_signals
 from prefill_indexer import (
     compare_compressed_topk, compare_prefill_output, dense_prefill_keys, dense_prefill_tile,
     golden_prefill_indexer, load_prefill_kv_native,
-    prefill_index_query, publish_c2a_index_key, score_prefill_dense_native,
+    pack_prefill_index_q, project_prefill_index_q, publish_c2a_index_key, score_prefill_dense_native,
 )
 from prefill_cp_allgather import prefill_cp_gather_rows, prefill_cp_input_allgather
 from qkv_proj_rope import (
@@ -113,7 +113,7 @@ def prefill_c2a_index_chunk(
     Index weights are the unscaled BF16 head projection (DeepInfer semantics, no historical /64).
     """
     # A shape bound avoids a length reduction or a readback on long requests.
-    index_ready = pl.system.task_invalid()
+    score_ready = pl.system.task_invalid()
     if max_row_keys <= INDEX_TOPK:
         workers = pl.min(active, pl.system.available_aiv_count())
         # The short path no longer reads Index-K. Keep the cache publication
@@ -126,19 +126,29 @@ def prefill_c2a_index_chunk(
                 base = pl.read(index_ks, [row])
                 selected = pl.tile.select(pl.tile.cmps(lanes, length, cmp_type=2), pl.add(lanes, base), -1)
                 pl.store(selected, [row, 0], chunk_topk_indices)
-        index_ready = mapped
+        score_ready = mapped
     else:
-        index_query_scale = pl.create_tensor([2 * active * INDEX_H, 2], dtype=pl.FP8E8M0)
-        index_query, index_weights = prefill_index_query(
-            qb_payload, qb_scales, chunk_hidden, chunk_rope_cos, chunk_rope_sin,
-            w_index_q, w_index_q_scale, w_index_score, index_query_scale, active,
-            positions=positions,
-        )
-        index_ready = score_prefill_dense_native(
-            index_query, index_query_scale, index_weights, index_kv, index_kv_sf, index_ks, index_ke, index_klen,
-            chunk_topk_indices, active, max_row_keys,
-        )
-    return index_ready
+        projected = project_prefill_index_q(qb_payload, qb_scales, w_index_q, w_index_q_scale, active)
+        score_tile = dense_prefill_tile(max_row_keys, max_query_rows=8192, score_budget_mib=1024)
+        for start in pl.range(0, active, score_tile):
+            count = pl.min(score_tile, active - start)
+            end = start + count
+            # The two scale planes use the score chunk's row count as their pitch.
+            scales = pl.create_tensor([2 * count * INDEX_H, 2], dtype=pl.FP8E8M0)
+            query, weights = pack_prefill_index_q(
+                projected[start:end, :], chunk_hidden[start:end, :], chunk_rope_cos, chunk_rope_sin,
+                w_index_score, scales, count, positions[start:end],
+            )
+            scored = score_prefill_dense_native(
+                query, scales, weights, index_kv, index_kv_sf, index_ks[start:end], index_ke[start:end],
+                index_klen[start:end], chunk_topk_indices[start:end, :], count, max_row_keys,
+            )
+            # Score chunks can finish out of submission order.
+            if start == 0:
+                score_ready = scored
+            else:
+                score_ready = pl.system.task_dummy(deps=[score_ready, scored])
+    return score_ready
 
 
 @pl.jit.inline(auto_scope=False)
@@ -206,7 +216,7 @@ def prefill_c2a_full(
     index_scales: pl.Tensor,
     rope_positions: pl.Tensor,
 ):
-    """Publish the window, compressed KV and index keys, then select and attend to each query chunk."""
+    """Publish the window, compressed KV and index keys, then attend to all active queries."""
     capacity = pl.tensor.dim(kv_hidden, 0)
     index_total_k, max_row_keys = c2a_score_rows(main_slots, index_cache, index_block_table)
     zero_bf16_padding(kv_hidden, kv_token_count)
@@ -244,41 +254,36 @@ def prefill_c2a_full(
             main_slots, index_cache, index_total_k, sparse=False,
             index_scales=index_scales,
         )
-        query_tile = dense_prefill_tile(max_row_keys)
-        for start in pl.range(0, kv_token_count, query_tile):
-            active = pl.min(query_tile, kv_token_count - start)
-            end = start + active
-            q_rows = (active + 255) // 256 * 256
-            q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
-            _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
-            qb_proj(
-                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32,
-            )
+        _latent, qb_payload, qb_scales = prefill_q_norm(
+            projected, wq_norm, 0, kv_token_count, write_latent=False,
+        )
+        score_ready = prefill_c2a_index_chunk(
+            qb_payload, qb_scales, kv_hidden, kv_rope_cos, kv_rope_sin,
+            w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
+            index_ks, index_ke, index_klen, max_row_keys, published, q_topk_indices, kv_token_count,
+            positions=rope_positions,
+        )
+        # Both GEMMs need the Cube cores. Run main Q-B alongside vector TopK after scoring.
+        q_rows = (kv_token_count + 255) // 256 * 256
+        q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
+        qb_proj(
+            qb_payload, wq_b, qb_scales, wq_b_scale, q, kv_token_count,
+            pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32, score_ready,
+        )
 
-            cos = kv_rope_cos
-            sin = kv_rope_sin
-            chunk_positions = rope_positions[start:start + active]
-            topk = q_topk_indices[start:end, :]
-            _selected = prefill_c2a_index_chunk(
-                qb_payload, qb_scales, kv_hidden[start:end, :], cos, sin,
-                w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
-                index_ks[start:end], index_ke[start:end], index_klen[start:end],
-                max_row_keys, published, topk, active,
-                positions=chunk_positions,
-            )
-            indices = merged_work[start:end, :]
-            _merged = merge_prefill_indices(indices, q_window_indices[start:end, :], topk, main_offset, active)
-            payload = pl.create_tensor([pl.max(1, active), Q_WIDTH], dtype=pl.FP8E4M3FN)
-            scale_rows = pl.max(16, (active + 15) // 16 * 16)
-            scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
-            prefill_mla(
-                q, indices, kv_work, attn_sink,
-                cos, sin, chunk_positions, payload, scales, active,
-            )
-            o_proj(
-                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                output[start:end, :], active, prefill=True,
-            )
+        _merged = merge_prefill_indices(
+            merged_work, q_window_indices, q_topk_indices, main_offset, kv_token_count,
+        )
+        payload = pl.create_tensor([pl.max(1, kv_token_count), Q_WIDTH], dtype=pl.FP8E4M3FN)
+        scale_rows = pl.max(16, (kv_token_count + 15) // 16 * 16)
+        scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+        prefill_mla(
+            q, merged_work, kv_work, attn_sink, kv_rope_cos, kv_rope_sin, rope_positions,
+            payload, scales, kv_token_count,
+        )
+        o_proj(
+            payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, kv_token_count, prefill=True,
+        )
 
     if kv_token_count < capacity:
         padding_workers = pl.min(capacity - kv_token_count, pl.system.available_aiv_count())
@@ -859,7 +864,7 @@ def prefill_c2a_full_cp(
             main_slots, index_cache, index_total_k, sparse=False,
             index_scales=index_scales,
         )
-        query_tile = dense_prefill_tile(max_row_keys)
+        query_tile = dense_prefill_tile(max_row_keys, max_query_rows=1024, score_budget_mib=512)
         for start in pl.range(0, q_token_count, query_tile):
             active = pl.min(query_tile, q_token_count - start)
             end = start + active
@@ -868,18 +873,20 @@ def prefill_c2a_full_cp(
             _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
             if kv_token_count >= CP_SIZE:
                 qb_proj(
-                    qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 24,
+                    qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
+                    128, 256, 128, 24, pl.system.task_invalid(),
                 )
             else:
                 qb_proj(
-                    qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32,
+                    qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
+                    128, 256, 128, 32, pl.system.task_invalid(),
                 )
 
             cos = q_rope_cos
             sin = q_rope_sin
             chunk_positions = q_positions[start:start + active]
             topk = q_topk_indices[start:end, :]
-            _selected = prefill_c2a_index_chunk(
+            _score_ready = prefill_c2a_index_chunk(
                 qb_payload, qb_scales, q_hidden[start:end, :], cos, sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],

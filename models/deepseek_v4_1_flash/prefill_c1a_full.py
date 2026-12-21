@@ -314,7 +314,7 @@ def prefill_c1a_full(
         gather_prefill_kv(main_slots, index_cache, index_scales, index_kv, index_kv_sf)
         dense_sf = index_kv_sf[:2 * index_total_k, :]
         max_row_keys = dense_prefill_keys(main_slots, index_cache, index_block_table)
-        query_tile = dense_prefill_tile(max_row_keys)
+        query_tile = dense_prefill_tile(max_row_keys, max_query_rows=1024, score_budget_mib=512)
         for start in pl.range(0, kv_token_count, query_tile):
             active = pl.min(query_tile, kv_token_count - start)
             chunk_hidden = pl.slice(kv_hidden, [active, D], [start, 0])
@@ -327,7 +327,10 @@ def prefill_c1a_full(
             chunk_topk_indices = pl.slice(q_topk_indices, [active, INDEX_TOPK], [start, 0])
             chunk_pool_block_ids = pl.slice(q_pool_block_ids, [active, POOL_TILE], [start, 0])
             _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
-            qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, q, active, LOCAL_H * HEAD_DIM, 0, 128, 256, 128, 32)
+            qb_proj(
+                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, LOCAL_H * HEAD_DIM, 0,
+                128, 256, 128, 32, pl.system.task_invalid(),
+            )
             _selected = prefill_c1a_index_chunk(
                 qb_payload, qb_scales, chunk_hidden, chunk_rope_cos, chunk_rope_sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, dense_sf,
@@ -723,7 +726,7 @@ def prefill_c1a_full_cp(
         gather_prefill_kv(main_slots, index_cache, index_scales, index_kv, index_kv_sf)
         dense_sf = index_kv_sf[:2 * index_total_k, :]
         max_row_keys = dense_prefill_keys(main_slots, index_cache, index_block_table)
-        query_tile = dense_prefill_tile(max_row_keys)
+        query_tile = dense_prefill_tile(max_row_keys, max_query_rows=1024, score_budget_mib=512)
         for start in pl.range(0, q_token_count, query_tile):
             active = pl.min(query_tile, q_token_count - start)
             end = start + active
@@ -734,7 +737,10 @@ def prefill_c1a_full_cp(
             q_rows = (active + 255) // 256 * 256
             q = pl.create_tensor([q_rows, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
             _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
-            qb_proj(qb_payload, wq_b, qb_scales, wq_b_scale, q, active, LOCAL_H * HEAD_DIM, 0, 128, 256, 128, 24)
+            qb_proj(
+                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, LOCAL_H * HEAD_DIM, 0,
+                128, 256, 128, 24, pl.system.task_invalid(),
+            )
             _selected = prefill_c1a_index_chunk(
                 qb_payload, qb_scales, q_hidden[start:end, :], chunk_cos, chunk_sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, dense_sf,
