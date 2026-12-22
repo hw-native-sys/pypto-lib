@@ -17,8 +17,7 @@ Run the commands below from the repository root with the root on `PYTHONPATH`
 [config.py](../../../models/qwen3_8_27b_w8a8/config.py) carries the values from the
 published `config.json` under their HuggingFace names, so they can be checked
 against it without a translation table. The prefill and decode factories
-default to `QWEN3_8_27B`. Pass `config=QWEN3_5_0_8B` to use the
-[Qwen3.5-0.8B dimensions](../qwen3_5_0_8b/index.md#serving-interface).
+default to `QWEN3_8_27B`.
 
 | Property | Value |
 | --- | --- |
@@ -307,9 +306,8 @@ adds embedding lookup and scores the final token of each packed request.
 Both forward entries default to one four-layer group at 512 tokens, and
 `--seq-len` takes any multiple of that. A bare device run adds a second case
 with two packed requests and two groups, which checks weight and cache indices
-across groups. Both entries accept `--model Qwen3.8-27B` (default, up to 16
-groups) or `--model Qwen3.5-0.8B` (up to 6 groups). The `--real` weight
-dumps are specific to Qwen3.8-27B.
+across groups. Both entries default to `--model Qwen3.8-27B` and support up to 16
+groups. The `--real` weight dumps are specific to Qwen3.8-27B.
 
 The stack takes these INT32 descriptors, where `R` is the number of requests:
 
@@ -364,8 +362,7 @@ kernel changes.
 
 ## Validating and benchmarking
 
-From the repository root, run the [GDN prefill benchmark](../qwen3_5_0_8b/index.md#benchmark-gated-deltanet-prefill)
-with `--model Qwen3.8-27B` or use `--model both` to include Qwen3.5-0.8B.
+Run the [GDN prefill benchmark](../../../models/qwen3_8_27b_w8a8/bench_gdn.py) from the repository root.
 
 ```bash
 python -m models.qwen3_8_27b_w8a8.bench_gdn --model Qwen3.8-27B -d "$TASK_DEVICE" --seq-len 4096,8192
@@ -459,9 +456,7 @@ weights and accepts an extracted layer for real-weight validation.
 `decode_layer.py` scores both mixer forms and the MLP against the Torch chain at
 random and real weights. `decode_fwd.py` is a smoke entry over the composed host
 program serving compiles. It builds and runs with random weights and no golden.
-Use `--model Qwen3.8-27B` (default) or `--model Qwen3.5-0.8B` to select the
-dimensions. Both default to two groups. For the full stack, use `--groups 16`
-for 27B or `--groups 6` for 0.8B.
+The default is `--model Qwen3.8-27B` with two groups. Use `--groups 16` for the full stack.
 
 ```bash
 python models/qwen3_8_27b_w8a8/decode_layer.py -p a2a3 -d "$TASK_DEVICE" --kind attn
