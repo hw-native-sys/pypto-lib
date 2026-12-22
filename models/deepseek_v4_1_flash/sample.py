@@ -14,7 +14,7 @@ import sys
 import pypto.language as pl
 
 from compact_remap import sample_remap
-from compact_topk import sample_lm_head_topk, sample_topk
+from compact_topk import PAGE_TILE, sample_lm_head_topk, sample_topk
 from config import DECODE_BATCH, DECODE_MAX_TOKENS, DECODE_SEQ, DSPARK_QUERY_WIDTH
 from config import FLASH as M
 
@@ -975,42 +975,48 @@ def sample_test(
 
 @pl.jit(auto_scope=False)
 def lm_head_topk_test(
-    logits: pl.Tensor[[2, VOCAB], pl.FP32],
-    values: pl.Out[pl.Tensor[[2, COMPACT_TOPK], pl.FP32]],
-    ids: pl.Out[pl.Tensor[[2, COMPACT_TOPK], pl.INT32]],
+    logits: pl.Tensor[[3, VOCAB], pl.FP32],
+    values: pl.Out[pl.Tensor[[3, COMPACT_TOPK], pl.FP32]],
+    ids: pl.Out[pl.Tensor[[3, COMPACT_TOPK], pl.INT32]],
 ):
-    # One worker also exercises prefetch of the second row's seed.
+    # One worker prefetches the next row's seed between scans.
     return _target_topk(logits, values, ids, pl.cast(1, pl.INDEX), lm_head_logits=True)
 
 
 def build_lm_head_topk_specs():
-    """Place 1,021 scores above each cutoff and five ties across vector boundaries."""
+    """Exercise cutoff ties across vector boundaries and across shuffled pages."""
     import torch
     from golden import TensorSpec
 
-    from compact_topk import PAGE_TILE
-
-    logits = torch.full((2, VOCAB), -32.0, dtype=torch.bfloat16)
+    logits = torch.full((3, VOCAB), -32.0, dtype=torch.bfloat16)
     offsets = torch.arange(COMPACT_TOPK + 2)
     for row, (start, cutoff) in enumerate(((VOCAB - PAGE_TILE, 1.0), (PAGE_TILE, -4.0))):
         scores = cutoff + 1.0 + (offsets % 31) / 32
         scores[[63, 64, 127, 128, 129]] = cutoff
         logits[row, start:start + scores.numel()] = scores.bfloat16()
+    # The first page visited changes from 6 for -32 to 20 for -64.
+    logits[2, 0] = -64.0
+    for page in (6, 20):
+        start = page * PAGE_TILE
+        logits[2, start:start + COMPACT_TOPK] = 1.0
     return [
-        TensorSpec("logits", [2, VOCAB], torch.float32, logits.float()),
-        TensorSpec("values", [2, COMPACT_TOPK], torch.float32),
-        TensorSpec("ids", [2, COMPACT_TOPK], torch.int32),
+        TensorSpec("logits", [3, VOCAB], torch.float32, logits.float()),
+        TensorSpec("values", [3, COMPACT_TOPK], torch.float32),
+        TensorSpec("ids", [3, COMPACT_TOPK], torch.int32),
     ]
 
 
 def golden_lm_head_topk(tensors):
-    """Break cutoff ties by token ID and return winners in page order."""
+    """Resolve cutoff ties and emit the winners in page visitation order."""
     import torch
 
     logits = tensors["logits"]
-    # All contenders in a row share one page, so visit order is increasing ID.
-    ranked = torch.argsort(logits, dim=1, descending=True, stable=True)
-    ids = ranked[:, :COMPACT_TOPK].sort(dim=1).values
+    # The first two rows have all contenders on one page in increasing ID order.
+    ranked = torch.argsort(logits[:2], dim=1, descending=True, stable=True)
+    single_page_ids = ranked[:, :COMPACT_TOPK].sort(dim=1).values
+    # Page 20 fills the last row before any tied token on page 6 is visited.
+    first_page_ids = 20 * PAGE_TILE + torch.arange(COMPACT_TOPK)
+    ids = torch.cat((single_page_ids, first_page_ids[None, :]))
     tensors["ids"].copy_(ids)
     tensors["values"].copy_(logits.gather(1, ids))
 
@@ -1136,7 +1142,7 @@ if __name__ == "__main__":
     uses_artifact = args.runtime_dir or args.golden_data or args.save_data
     if args.rejection or not (uses_custom_inputs or uses_artifact):
         cases.append((rejection_sample_test, build_rejection_specs(), golden_rejection_sample))
-    if not (uses_custom_inputs or uses_artifact):
+    if not (args.rejection or uses_custom_inputs or uses_artifact):
         cases.append((lm_head_topk_test, build_lm_head_topk_specs(), golden_lm_head_topk))
 
     for fn, specs, golden_fn in cases:
