@@ -809,91 +809,168 @@ def l3_decode_fwd_dspark(
     markov_hidden_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
     markov_logits_window_buf = pld.alloc_window_buffer([MARKOV_MAX_LOGIT_ROWS, MARKOV_VOCAB], dtype=pl.BF16)
     markov_logits_done_buf = pld.alloc_window_buffer([LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-    # Ranks are submitted consecutively. Carry the panel size across one TP group.
-    group_rows = 1
-    for rank in pl.range(pld.world_size()):
-        target_fwd_moe_workspace = pld.window(target_fwd_moe_workspace_buffer, [TARGET_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        sampling_hidden_window = pld.window(sample_hidden_buffer, [TARGET_FWD_GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
-        sampling_hidden_done = pld.window(sample_hidden_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        sampling_logits_window = pld.window(sample_logits_buffer, [TARGET_FWD_MAX_LOGIT_ROWS, TARGET_FWD_VOCAB], dtype=pl.BF16)
-        sampling_logits_done = pld.window(sample_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        draft_moe_workspace = pld.window(draft_moe_workspace_buf, [DRAFT_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        markov_hidden_window = pld.window(markov_hidden_window_buf, [MARKOV_GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
-        markov_hidden_done = pld.window(markov_hidden_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        markov_logits_window = pld.window(markov_logits_window_buf, [MARKOV_MAX_LOGIT_ROWS, MARKOV_VOCAB], dtype=pl.BF16)
-        markov_logits_done = pld.window(markov_logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        # The logit panel follows the busiest peer. Compact output rows can change independently.
-        local_moe_tokens = pl.read(moe_num_tokens, [rank])
-        attention_count = pl.read(attention_num_tokens, [rank])
-        if rank % LM_HEAD_TP_SIZE == 0:
-            group_rows = pl.max(1, attention_count)
-            for peer in pl.unroll(1, LM_HEAD_TP_SIZE):
-                group_rows = pl.max(group_rows, pl.read(attention_num_tokens, [rank + peer]))
-        bucket = pl.cast(attention_count, pl.INT64) * (PADDED_ROWS + 1) + local_moe_tokens
-        bucket = bucket * (PADDED_ROWS + 1) + group_rows
-        bucket = bucket * (DECODE_BATCH + 1) + output_requests
-        l2_decode_fwd_dspark(
-            slot_ids[rank], generations[rank],
-            wqkv[rank], wqkv_indexed[rank], draft_wqkv[rank],
-            target_embedding_weight[rank],
-            target_window_table[rank], target_c2a_table[rank], target_c1a_table[rank],
-            engram_token_map[rank], engram_multipliers[rank], engram_primes[rank], engram_offsets[rank],
-            engram_scales, engram_payload,
-            engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
-            hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
-            attn_norm_weight[rank],
-            kv_norm_weight[rank], attn_sink[rank], wo_a[rank], wo_a_scale[rank],
-            wo_b[rank], wo_b_scale[rank], qkv_rope_tables[rank],
-            c2a_index_block_table[rank], c1a_index_block_table[rank], c2a_compressor_wkv[rank], c2a_compressor_wgate[rank],
-            c1a_compressor_wkv[rank], state_block_table[rank], compressor_norm_weight[rank],
-            index_wk[rank], index_norm_weight[rank],
-            index_weights_proj[rank], hc_ffn_fn[rank], hc_ffn_scale[rank], hc_ffn_base[rank],
-            ffn_norm_weight[rank], gate_weight[rank], correction_bias[rank], routed_w1[rank],
-            routed_w1_scale[rank], routed_w2[rank], routed_w2_scale[rank], routed_w3[rank],
-            routed_w3_scale[rank], shared_w1[rank], shared_w1_scale[rank], shared_w2[rank],
-            shared_w2_scale[rank], shared_w3[rank], shared_w3_scale[rank],
-            local_moe_tokens, attention_count, group_rows, final_norm_weight[rank], lm_head_weight[rank],
-            sampling_temperatures[rank], sampling_top_ps[rank],
-            sampling_seeds[rank],
-            draft_table[rank], draft_rope_table[rank],
-            draft_main_proj_weight[rank], draft_main_proj_scale[rank], draft_main_norm_weight[rank], draft_embedding_weight[rank],
-            draft_hc_attn_fn[rank], draft_hc_attn_scale[rank], draft_hc_attn_base[rank], draft_attn_norm_weight[rank],
-            draft_wkv[rank], draft_wkv_scale[rank], draft_kv_norm_weight[rank],
-            draft_attn_sink[rank], draft_wo_a[rank], draft_wo_a_scale[rank], draft_wo_b[rank],
-            draft_wo_b_scale[rank], draft_hc_ffn_fn[rank], draft_hc_ffn_scale[rank],
-            draft_hc_ffn_base[rank], draft_ffn_norm_weight[rank], draft_gate_weight[rank], draft_correction_bias[rank],
-            draft_routed_w1[rank], draft_routed_w1_scale[rank], draft_routed_w2[rank], draft_routed_w2_scale[rank],
-            draft_routed_w3[rank], draft_routed_w3_scale[rank], draft_shared_w1[rank], draft_shared_w1_scale[rank],
-            draft_shared_w2[rank], draft_shared_w2_scale[rank], draft_shared_w3[rank], draft_shared_w3_scale[rank],
-            markov_final_norm_weight[rank], markov_lm_head_weight[rank],
-            markov_markov_w1[rank], markov_markov_w2[rank], markov_confidence_weight[rank],
-            target_fwd_moe_workspace,
-            draft_moe_workspace,
-            markov_hidden_window,
-            markov_hidden_done, markov_logits_window, markov_logits_done, sampling_hidden_window,
-            sampling_hidden_done, sampling_logits_window, sampling_logits_done,
-            state_tokens[rank], state_meta[rank],
-            mtp_token_ids_pool[rank], mtp_confidence_pool[rank],
-            mtp_logprobs_index_pool[rank], mtp_logprobs_pool[rank],
-            window_cache_pool[rank], compressed_cache_pool[rank], index_cache_pool[rank], index_cache_scale_pool[rank],
-            state_cache_pool[rank],
-            draft_window_cache[rank],
-            active_widths[rank],
-            x_hc[rank],
-            pre_mix[rank], position_ids[rank], request_ids[rank], window_slots[rank],
-            window_indices[rank], c2a_slots[rank], c1a_slots[rank], query_starts[rank],
-            target_hidden_padded[rank],
-            target_sampled_ids[rank], accepted_ids[rank],
-            accepted_counts[rank], num_sampled[rank],
-            last_sampled[rank], anchor_ids[rank], first_query_positions[rank],
-            context_slots[rank],
-            context_rope_cos[rank], context_rope_sin[rank], query_rope_cos[rank], query_rope_sin[rank],
-            draft_head_hidden[rank],
-            draft_ids[rank],
-            confidences[rank], committed[rank],
-            rank,
-            worker=rank, outer_calendar_hash=bucket,
-        )
+    target_fwd_moe_workspace = pld.window(target_fwd_moe_workspace_buffer, [TARGET_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
+    sampling_hidden_window = pld.window(sample_hidden_buffer, [TARGET_FWD_GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
+    sampling_hidden_done = pld.window(sample_hidden_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+    sampling_logits_window = pld.window(sample_logits_buffer, [TARGET_FWD_MAX_LOGIT_ROWS, TARGET_FWD_VOCAB], dtype=pl.BF16)
+    sampling_logits_done = pld.window(sample_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+    draft_moe_workspace = pld.window(draft_moe_workspace_buf, [DRAFT_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
+    markov_hidden_window = pld.window(markov_hidden_window_buf, [MARKOV_GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
+    markov_hidden_done = pld.window(markov_hidden_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+    markov_logits_window = pld.window(markov_logits_window_buf, [MARKOV_MAX_LOGIT_ROWS, MARKOV_VOCAB], dtype=pl.BF16)
+    markov_logits_done = pld.window(markov_logits_done_buf, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+
+    # One SPMD submission shares the CHIP scalars and the outer Calendar key.
+    first_moe = pl.read(moe_num_tokens, [0])
+    first_attention = pl.read(attention_num_tokens, [0])
+    uniform = pld.world_size() == EP_SIZE
+    for other in pl.unroll(1, EP_SIZE):
+        uniform = uniform and pl.read(moe_num_tokens, [other]) == first_moe
+        uniform = uniform and pl.read(attention_num_tokens, [other]) == first_attention
+    if uniform:
+        panel = pl.max(1, first_attention)
+        key = pl.cast(first_attention, pl.INT64) * (PADDED_ROWS + 1) + first_moe
+        key = key * (PADDED_ROWS + 1) + panel
+        key = key * (DECODE_BATCH + 1) + output_requests
+        with pld.spmd(EP_SIZE):
+            rank = pld.rank_idx()
+            l2_decode_fwd_dspark(
+                slot_ids[rank], generations[rank],
+                wqkv[rank], wqkv_indexed[rank], draft_wqkv[rank],
+                target_embedding_weight[rank],
+                target_window_table[rank], target_c2a_table[rank], target_c1a_table[rank],
+                engram_token_map[rank], engram_multipliers[rank], engram_primes[rank], engram_offsets[rank],
+                engram_scales, engram_payload,
+                engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
+                hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
+                attn_norm_weight[rank],
+                kv_norm_weight[rank], attn_sink[rank], wo_a[rank], wo_a_scale[rank],
+                wo_b[rank], wo_b_scale[rank], qkv_rope_tables[rank],
+                c2a_index_block_table[rank], c1a_index_block_table[rank], c2a_compressor_wkv[rank], c2a_compressor_wgate[rank],
+                c1a_compressor_wkv[rank], state_block_table[rank], compressor_norm_weight[rank],
+                index_wk[rank], index_norm_weight[rank],
+                index_weights_proj[rank], hc_ffn_fn[rank], hc_ffn_scale[rank], hc_ffn_base[rank],
+                ffn_norm_weight[rank], gate_weight[rank], correction_bias[rank], routed_w1[rank],
+                routed_w1_scale[rank], routed_w2[rank], routed_w2_scale[rank], routed_w3[rank],
+                routed_w3_scale[rank], shared_w1[rank], shared_w1_scale[rank], shared_w2[rank],
+                shared_w2_scale[rank], shared_w3[rank], shared_w3_scale[rank],
+                first_moe, first_attention, panel, final_norm_weight[rank], lm_head_weight[rank],
+                sampling_temperatures[rank], sampling_top_ps[rank],
+                sampling_seeds[rank],
+                draft_table[rank], draft_rope_table[rank],
+                draft_main_proj_weight[rank], draft_main_proj_scale[rank], draft_main_norm_weight[rank], draft_embedding_weight[rank],
+                draft_hc_attn_fn[rank], draft_hc_attn_scale[rank], draft_hc_attn_base[rank], draft_attn_norm_weight[rank],
+                draft_wkv[rank], draft_wkv_scale[rank], draft_kv_norm_weight[rank],
+                draft_attn_sink[rank], draft_wo_a[rank], draft_wo_a_scale[rank], draft_wo_b[rank],
+                draft_wo_b_scale[rank], draft_hc_ffn_fn[rank], draft_hc_ffn_scale[rank],
+                draft_hc_ffn_base[rank], draft_ffn_norm_weight[rank], draft_gate_weight[rank], draft_correction_bias[rank],
+                draft_routed_w1[rank], draft_routed_w1_scale[rank], draft_routed_w2[rank], draft_routed_w2_scale[rank],
+                draft_routed_w3[rank], draft_routed_w3_scale[rank], draft_shared_w1[rank], draft_shared_w1_scale[rank],
+                draft_shared_w2[rank], draft_shared_w2_scale[rank], draft_shared_w3[rank], draft_shared_w3_scale[rank],
+                markov_final_norm_weight[rank], markov_lm_head_weight[rank],
+                markov_markov_w1[rank], markov_markov_w2[rank], markov_confidence_weight[rank],
+                target_fwd_moe_workspace,
+                draft_moe_workspace,
+                markov_hidden_window,
+                markov_hidden_done, markov_logits_window, markov_logits_done, sampling_hidden_window,
+                sampling_hidden_done, sampling_logits_window, sampling_logits_done,
+                state_tokens[rank], state_meta[rank],
+                mtp_token_ids_pool[rank], mtp_confidence_pool[rank],
+                mtp_logprobs_index_pool[rank], mtp_logprobs_pool[rank],
+                window_cache_pool[rank], compressed_cache_pool[rank], index_cache_pool[rank], index_cache_scale_pool[rank],
+                state_cache_pool[rank],
+                draft_window_cache[rank],
+                active_widths[rank],
+                x_hc[rank],
+                pre_mix[rank], position_ids[rank], request_ids[rank], window_slots[rank],
+                window_indices[rank], c2a_slots[rank], c1a_slots[rank], query_starts[rank],
+                target_hidden_padded[rank],
+                target_sampled_ids[rank], accepted_ids[rank],
+                accepted_counts[rank], num_sampled[rank],
+                last_sampled[rank], anchor_ids[rank], first_query_positions[rank],
+                context_slots[rank],
+                context_rope_cos[rank], context_rope_sin[rank], query_rope_cos[rank], query_rope_sin[rank],
+                draft_head_hidden[rank],
+                draft_ids[rank],
+                confidences[rank], committed[rank],
+                rank,
+                outer_calendar_hash=key,
+            )
+    else:
+        # Different counts require per-rank keys and a separate maximum per TP group.
+        group_rows = 1
+        for rank in pl.range(pld.world_size()):
+            local_moe_tokens = pl.read(moe_num_tokens, [rank])
+            attention_count = pl.read(attention_num_tokens, [rank])
+            if rank % LM_HEAD_TP_SIZE == 0:
+                group_rows = pl.max(1, attention_count)
+                for peer in pl.unroll(1, LM_HEAD_TP_SIZE):
+                    group_rows = pl.max(group_rows, pl.read(attention_num_tokens, [rank + peer]))
+            bucket = pl.cast(attention_count, pl.INT64) * (PADDED_ROWS + 1) + local_moe_tokens
+            bucket = bucket * (PADDED_ROWS + 1) + group_rows
+            bucket = bucket * (DECODE_BATCH + 1) + output_requests
+            l2_decode_fwd_dspark(
+                slot_ids[rank], generations[rank],
+                wqkv[rank], wqkv_indexed[rank], draft_wqkv[rank],
+                target_embedding_weight[rank],
+                target_window_table[rank], target_c2a_table[rank], target_c1a_table[rank],
+                engram_token_map[rank], engram_multipliers[rank], engram_primes[rank], engram_offsets[rank],
+                engram_scales, engram_payload,
+                engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
+                hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
+                attn_norm_weight[rank],
+                kv_norm_weight[rank], attn_sink[rank], wo_a[rank], wo_a_scale[rank],
+                wo_b[rank], wo_b_scale[rank], qkv_rope_tables[rank],
+                c2a_index_block_table[rank], c1a_index_block_table[rank], c2a_compressor_wkv[rank], c2a_compressor_wgate[rank],
+                c1a_compressor_wkv[rank], state_block_table[rank], compressor_norm_weight[rank],
+                index_wk[rank], index_norm_weight[rank],
+                index_weights_proj[rank], hc_ffn_fn[rank], hc_ffn_scale[rank], hc_ffn_base[rank],
+                ffn_norm_weight[rank], gate_weight[rank], correction_bias[rank], routed_w1[rank],
+                routed_w1_scale[rank], routed_w2[rank], routed_w2_scale[rank], routed_w3[rank],
+                routed_w3_scale[rank], shared_w1[rank], shared_w1_scale[rank], shared_w2[rank],
+                shared_w2_scale[rank], shared_w3[rank], shared_w3_scale[rank],
+                local_moe_tokens, attention_count, group_rows, final_norm_weight[rank], lm_head_weight[rank],
+                sampling_temperatures[rank], sampling_top_ps[rank],
+                sampling_seeds[rank],
+                draft_table[rank], draft_rope_table[rank],
+                draft_main_proj_weight[rank], draft_main_proj_scale[rank], draft_main_norm_weight[rank], draft_embedding_weight[rank],
+                draft_hc_attn_fn[rank], draft_hc_attn_scale[rank], draft_hc_attn_base[rank], draft_attn_norm_weight[rank],
+                draft_wkv[rank], draft_wkv_scale[rank], draft_kv_norm_weight[rank],
+                draft_attn_sink[rank], draft_wo_a[rank], draft_wo_a_scale[rank], draft_wo_b[rank],
+                draft_wo_b_scale[rank], draft_hc_ffn_fn[rank], draft_hc_ffn_scale[rank],
+                draft_hc_ffn_base[rank], draft_ffn_norm_weight[rank], draft_gate_weight[rank], draft_correction_bias[rank],
+                draft_routed_w1[rank], draft_routed_w1_scale[rank], draft_routed_w2[rank], draft_routed_w2_scale[rank],
+                draft_routed_w3[rank], draft_routed_w3_scale[rank], draft_shared_w1[rank], draft_shared_w1_scale[rank],
+                draft_shared_w2[rank], draft_shared_w2_scale[rank], draft_shared_w3[rank], draft_shared_w3_scale[rank],
+                markov_final_norm_weight[rank], markov_lm_head_weight[rank],
+                markov_markov_w1[rank], markov_markov_w2[rank], markov_confidence_weight[rank],
+                target_fwd_moe_workspace,
+                draft_moe_workspace,
+                markov_hidden_window,
+                markov_hidden_done, markov_logits_window, markov_logits_done, sampling_hidden_window,
+                sampling_hidden_done, sampling_logits_window, sampling_logits_done,
+                state_tokens[rank], state_meta[rank],
+                mtp_token_ids_pool[rank], mtp_confidence_pool[rank],
+                mtp_logprobs_index_pool[rank], mtp_logprobs_pool[rank],
+                window_cache_pool[rank], compressed_cache_pool[rank], index_cache_pool[rank], index_cache_scale_pool[rank],
+                state_cache_pool[rank],
+                draft_window_cache[rank],
+                active_widths[rank],
+                x_hc[rank],
+                pre_mix[rank], position_ids[rank], request_ids[rank], window_slots[rank],
+                window_indices[rank], c2a_slots[rank], c1a_slots[rank], query_starts[rank],
+                target_hidden_padded[rank],
+                target_sampled_ids[rank], accepted_ids[rank],
+                accepted_counts[rank], num_sampled[rank],
+                last_sampled[rank], anchor_ids[rank], first_query_positions[rank],
+                context_slots[rank],
+                context_rope_cos[rank], context_rope_sin[rank], query_rope_cos[rank], query_rope_sin[rank],
+                draft_head_hidden[rank],
+                draft_ids[rank],
+                confidences[rank], committed[rank],
+                rank,
+                worker=rank, outer_calendar_hash=bucket,
+            )
 
 
 def _build_fixture_engram_inputs():
