@@ -166,7 +166,11 @@ def _sort_leaf_topk(
     row: pl.Scalar[pl.INDEX],
     leaf: pl.Scalar[pl.INDEX],
 ):
-    """Sort one 8192-wide leaf with hardware sort32+mrgsort and emit descending Top-1024 pairs."""
+    """Sort one 8192-wide leaf with hardware sort32+mrgsort and emit descending Top-1024 pairs.
+
+    Ascend A3 sort32+mrgsort preserves ascending token-ID order for tied logits, matching
+    lightning_indexer.py and torch.argsort(..., descending=True, stable=True).
+    """
     leaf_begin = leaf * SAMPLE_LEAF_TILE
     valid_count = pl.min(SAMPLE_LEAF_TILE, VOCAB - leaf_begin)
     raw = pl.load(logits, [row, leaf_begin], [1, SAMPLE_LEAF_TILE], valid_shape=[1, valid_count])
@@ -373,6 +377,7 @@ def _ub_cdf_sample_1024(
 @pl.jit.inline(auto_scope=False)
 def sample_rows(
     logits: pl.Tensor,
+    logit_row_indices: pl.Tensor,
     sampling_temperatures: pl.Tensor,
     sampling_top_ks: pl.Tensor,
     sampling_top_ps: pl.Tensor,
@@ -380,11 +385,16 @@ def sample_rows(
     sampling_positions: pl.Tensor,
     sampled_ids: pl.Tensor,
 ):
-    """Sample fresh tokens from logits[0..rows) using Split-N Top-1024 + UB sorted sampling."""
+    """Sample fresh tokens from logits[0..rows) using Split-N Top-1024 + UB sorted sampling.
+
+    Stochastic sampling operates on the descending COMPACT_TOPK (1024) candidate set even
+    when top_k is unrestricted, aligning with A5's compact sampler. Slots whose
+    logit_row_indices entry is negative are skipped without sorting and emit token ID 0.
+    """
     rows = pl.tensor.dim(logits, 0)
     arena = pl.create_tensor([rows * SAMPLE_NUM_GROUPS, SAMPLE_GROUP_WIDTH], dtype=pl.FP32)
 
-    # Stage 1: Split-N across all 16 leaves per row to saturate available AIV cores.
+    # Stage 1: Split-N across all 16 leaves per active row to saturate available AIV cores.
     total_leaves = rows * SAMPLE_NUM_LEAVES
     leaf_workers = pl.max(1, pl.min(total_leaves, pl.system.available_aiv_count()))
     with pl.spmd(leaf_workers, name_hint="a3_sample_leaf_topk"):
@@ -393,11 +403,13 @@ def sample_rows(
         for work in pl.range(worker, total_leaves, stride):
             row = work // SAMPLE_NUM_LEAVES
             leaf = work % SAMPLE_NUM_LEAVES
-            temperature = pl.read(sampling_temperatures, [row])
-            if temperature < SAMPLING_EPS:
-                _greedy_leaf_argmax(logits, arena, row, leaf)
-            else:
-                _sort_leaf_topk(logits, arena, row, leaf)
+            row_idx = pl.read(logit_row_indices, [row])
+            if row_idx >= 0:
+                temperature = pl.read(sampling_temperatures, [row])
+                if temperature < SAMPLING_EPS:
+                    _greedy_leaf_argmax(logits, arena, row, leaf)
+                else:
+                    _sort_leaf_topk(logits, arena, row, leaf)
 
     # Stage 2: 4x4 in-UB merge + fused temperature/top-k/top-p/CDF sampling.
     merge_workers = pl.max(1, pl.min(rows, pl.system.available_aiv_count()))
@@ -407,22 +419,25 @@ def sample_rows(
         pos_f = pl.cast(pl.tile.arange(0, [1, COMPACT_TOPK], dtype=pl.INT32), pl.FP32)
         tmp_32x32 = pl.create_tile([SAMPLE_TOPK_BLOCKS, SAMPLE_TOPK_BLOCK_LEN], dtype=pl.FP32)
         for row in pl.range(worker, rows, stride):
-            temperature = pl.read(sampling_temperatures, [row])
-            if temperature < SAMPLING_EPS:
-                token = _merge_greedy_leaves(arena, row)
-            else:
-                top_k = pl.read(sampling_top_ks, [row])
-                top_p = pl.read(sampling_top_ps, [row])
-                seed = pl.read(sampling_seeds, [row])
-                pos = pl.read(sampling_positions, [row])
-                top_vals, top_ids = _merge_leaves_to_top1024(arena, row)
-                ids_f = pl.cast(top_ids, pl.FP32)
-                weights, block_sums, total_w = _prepare_top1024_weights(
-                    top_vals, ids_f, pos_f, tmp_32x32, temperature, top_k, top_p
-                )
-                fallback_tok = pl.tile.read(top_ids, [0, 0])
-                u = _counter_uniform(seed, pos, TARGET_STREAM)
-                token = _ub_cdf_sample_1024(weights, top_ids, block_sums, total_w, u, fallback_tok)
+            row_idx = pl.read(logit_row_indices, [row])
+            token = pl.cast(0, pl.INT32)
+            if row_idx >= 0:
+                temperature = pl.read(sampling_temperatures, [row])
+                if temperature < SAMPLING_EPS:
+                    token = _merge_greedy_leaves(arena, row)
+                else:
+                    top_k = pl.read(sampling_top_ks, [row])
+                    top_p = pl.read(sampling_top_ps, [row])
+                    seed = pl.read(sampling_seeds, [row])
+                    pos = pl.read(sampling_positions, [row])
+                    top_vals, top_ids = _merge_leaves_to_top1024(arena, row)
+                    ids_f = pl.cast(top_ids, pl.FP32)
+                    weights, block_sums, total_w = _prepare_top1024_weights(
+                        top_vals, ids_f, pos_f, tmp_32x32, temperature, top_k, top_p
+                    )
+                    fallback_tok = pl.tile.read(top_ids, [0, 0])
+                    u = _counter_uniform(seed, pos, TARGET_STREAM)
+                    token = _ub_cdf_sample_1024(weights, top_ids, block_sums, total_w, u, fallback_tok)
             out_row = pl.tile.full([1, SAMPLED_IDS_PAD], dtype=pl.INT32, value=0)
             pl.tile.write(out_row, [0, 0], token)
             pl.store(out_row, [row, 0], sampled_ids)
@@ -442,7 +457,12 @@ def dspark_rejection_sample(
     sampled_ids: pl.Tensor,
     active_rows: pl.Scalar[pl.INT32],
 ):
-    """Perform per-row greedy or lossless stochastic rejection sampling via Split-N Top-1024."""
+    """Perform per-row greedy or lossless stochastic rejection sampling via Split-N Top-1024.
+
+    Stochastic candidate support is capped at COMPACT_TOPK (1024) descending logits,
+    matching A5's compact rejection sampler. Inactive verification rows (step >= width)
+    are skipped and emit (0, 0).
+    """
     if active_rows > 0:
         rows_cap = pl.tensor.dim(logits, 0)
         arena = pl.create_tensor([rows_cap * SAMPLE_NUM_GROUPS, SAMPLE_GROUP_WIDTH], dtype=pl.FP32)
@@ -544,6 +564,7 @@ TEST_DSPARK_ROWS = TEST_DSPARK_REQS * DSPARK_VERIFY_ROWS
 @pl.jit(auto_scope=False)
 def sample_test(
     logits: pl.Tensor[[TEST_SAMPLE_ROWS, VOCAB], pl.FP32],
+    logit_row_indices: pl.Tensor[[TEST_SAMPLE_ROWS], pl.INT32],
     sampling_temperatures: pl.Tensor[[TEST_SAMPLE_ROWS], pl.FP32],
     sampling_top_ks: pl.Tensor[[TEST_SAMPLE_ROWS], pl.INT32],
     sampling_top_ps: pl.Tensor[[TEST_SAMPLE_ROWS], pl.FP32],
@@ -552,7 +573,7 @@ def sample_test(
     sampled_ids: pl.Out[pl.Tensor[[TEST_SAMPLE_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
 ):
     return sample_rows(
-        logits, sampling_temperatures, sampling_top_ks, sampling_top_ps,
+        logits, logit_row_indices, sampling_temperatures, sampling_top_ks, sampling_top_ps,
         sampling_seeds, sampling_positions, sampled_ids,
     )
 
@@ -671,6 +692,9 @@ def golden_sample(tensors):
 
     tensors["sampled_ids"].zero_()
     for r in range(TEST_SAMPLE_ROWS):
+        if int(tensors["logit_row_indices"][r]) < 0:
+            tensors["sampled_ids"][r, 0] = 0
+            continue
         row = tensors["logits"][r].float()
         temp = float(tensors["sampling_temperatures"][r])
         top_k = int(tensors["sampling_top_ks"][r])
@@ -753,18 +777,23 @@ def build_sample_specs():
         logits[6:10].fill_(-40.0)
         logits[6:10, 17] = 0.0
         logits[6:10, 60000] = 1.0986122886681098
+        # Row 13 is disabled (logit_row_indices[13] == -1) with zero logits and positive temperature;
+        # device sampling must skip it and preserve sampled ID 0.
+        logits[13].zero_()
         return logits
 
+    row_indices = torch.arange(TEST_SAMPLE_ROWS, dtype=torch.int32)
+    row_indices[13] = -1
     temps = torch.tensor(
-        [0.0, 0.0, 0.7, 0.5, 0.8, 1.0, 0.7, 1.0, 0.5, 2.0, 0.6, 0.9, 1.2, 0.0, 0.4, 1.5],
+        [0.0, 0.0, 0.7, 0.5, 0.8, 1.0, 0.7, 1.0, 0.5, 2.0, 0.6, 0.9, 1.2, 0.8, 0.4, 1.5],
         dtype=torch.float32,
     )
     top_ks = torch.tensor(
-        [-1, -1, 2, 16, 100, -1, -1, 2, -1, 1, 50, 200, 1024, 32, 8, -1],
+        [-1, -1, 2, 16, 100, -1, -1, 2, -1, 1, 50, 200, 1024, -1, 8, -1],
         dtype=torch.int32,
     )
     top_ps = torch.tensor(
-        [1.0, 1.0, 0.9, 0.95, 0.8, 0.5, 0.95, 1.0, 0.6, 1.0, 0.9, 0.95, 0.85, 0.5, 0.7, 0.99],
+        [1.0, 1.0, 0.9, 0.95, 0.8, 0.5, 0.95, 1.0, 0.6, 1.0, 0.9, 0.95, 0.85, 1.0, 0.7, 0.99],
         dtype=torch.float32,
     )
     seeds = torch.tensor(
@@ -777,6 +806,7 @@ def build_sample_specs():
     )
     return [
         TensorSpec("logits", [TEST_SAMPLE_ROWS, VOCAB], torch.float32, init_value=init_logits),
+        TensorSpec("logit_row_indices", [TEST_SAMPLE_ROWS], torch.int32, init_value=row_indices),
         TensorSpec("sampling_temperatures", [TEST_SAMPLE_ROWS], torch.float32, init_value=temps),
         TensorSpec("sampling_top_ks", [TEST_SAMPLE_ROWS], torch.int32, init_value=top_ks),
         TensorSpec("sampling_top_ps", [TEST_SAMPLE_ROWS], torch.float32, init_value=top_ps),
@@ -791,15 +821,17 @@ def build_greedy_specs():
     from golden import TensorSpec
 
     specs = build_sample_specs()
+    row_indices = torch.arange(TEST_SAMPLE_ROWS, dtype=torch.int32)
     temps = torch.zeros(TEST_SAMPLE_ROWS, dtype=torch.float32)
     return [
         specs[0],
+        TensorSpec("logit_row_indices", [TEST_SAMPLE_ROWS], torch.int32, init_value=row_indices),
         TensorSpec("sampling_temperatures", [TEST_SAMPLE_ROWS], torch.float32, init_value=temps),
-        specs[2],
         specs[3],
         specs[4],
         specs[5],
         specs[6],
+        specs[7],
     ]
 
 

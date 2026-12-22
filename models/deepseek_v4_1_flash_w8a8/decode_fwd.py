@@ -1687,10 +1687,15 @@ def validate_single_row_output(device, sim):
 
 def validate_decode_capture(directory, devices, *, sim=False):
     """Replay all 40 layers on a saved B4/TP1 input and compare the resulting state, logits and IDs."""
+    import contextlib
     import inspect
+    from pathlib import Path
+    import tempfile
     import torch
     from golden import TensorSpec, run
     from pypto.ir import DistributedConfig
+
+    directory = Path(directory)
 
     def read(subdir, name, **kwargs):
         return torch.load(directory / subdir / f"{name}.pt", weights_only=True, mmap=True, **kwargs)
@@ -1711,6 +1716,7 @@ def validate_decode_capture(directory, devices, *, sim=False):
         "sampling_seeds": torch.zeros((EP_SIZE, MAX_LOGIT_ROWS), dtype=torch.int64),
         "sampling_positions": torch.zeros((EP_SIZE, MAX_LOGIT_ROWS), dtype=torch.int32),
     }
+    missing_sampling = {}
     for name in inspect.signature(l3_decode_fwd._func).parameters:
         if name == "execute_layers":
             continue
@@ -1722,7 +1728,8 @@ def validate_decode_capture(directory, devices, *, sim=False):
             specs.append(TensorSpec(name, list(tensor.shape), tensor.dtype))
         elif name in default_sampling:
             default = default_sampling[name]
-            specs.append(TensorSpec(name, list(default.shape), default.dtype, init_value=default))
+            missing_sampling[name] = default
+            specs.append(TensorSpec(name, list(default.shape), default.dtype))
         else:
             raise FileNotFoundError(f"Missing capture tensor {name!r} in {directory}")
     def exact_ids(actual, expected, **kwargs):
@@ -1731,10 +1738,23 @@ def validate_decode_capture(directory, devices, *, sim=False):
     from pypto.runtime import RunConfig
 
     program = l3_decode_fwd.lower(execute_layers=1, config=RunConfig(platform="a2a3"))
-    result = run(program, specs, golden_data=str(directory), rtol=0.01, atol=0.003,
-                 compare_fn={"sampled_ids": exact_ids},
-                 config=dict(backend_type="a2a3", execution_mode=sim,
-                             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0)))
+    with contextlib.ExitStack() as stack:
+        replay_dir = directory
+        if missing_sampling:
+            staged = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="decode-capture-replay-")))
+            in_dir = staged / "in"
+            in_dir.mkdir()
+            for src in (directory / "in").iterdir():
+                (in_dir / src.name).symlink_to(src.resolve())
+            for name, default in missing_sampling.items():
+                torch.save(default, in_dir / f"{name}.pt")
+            if (directory / "out").is_dir():
+                (staged / "out").symlink_to((directory / "out").resolve(), target_is_directory=True)
+            replay_dir = staged
+        result = run(program, specs, golden_data=str(replay_dir), rtol=0.01, atol=0.003,
+                     compare_fn={"sampled_ids": exact_ids},
+                     config=dict(backend_type="a2a3", execution_mode=sim,
+                                 distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0)))
     if not result.passed:
         raise RuntimeError(result.error)
 

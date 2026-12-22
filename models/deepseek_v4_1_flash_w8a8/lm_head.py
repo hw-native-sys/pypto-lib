@@ -555,6 +555,7 @@ def lm_head_with_device_sampling(
     )
     sample_rows(
         logits,
+        logit_row_indices,
         sampling_temperatures,
         sampling_top_ks,
         sampling_top_ps,
@@ -760,6 +761,7 @@ def local_final_output_with_sampling(
     _project_local_vocab(normalized, lm_head_weight, logits)
     sample_rows(
         logits,
+        logit_rows,
         sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
         sampled_ids,
     )
