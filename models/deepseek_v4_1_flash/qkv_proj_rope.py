@@ -2333,17 +2333,31 @@ def qkv_proj(
     """Project logical rows using a contiguous INT16 scale backing and native RoPE metadata."""
     clusters = pl.system.available_cluster_count()
     workers = pl.min(NATIVE_CORES, pl.min(clusters, pl.max(1, pl.system.available_aiv_count() // 2)))
-    if rows == QKV_TILE_ROWS and workers == QKV_CLUSTERS:
-        if query_width == QUERY_WIDTH:
-            query, window_cache = qkv_lora_incore(
-                payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
-                query, window_cache, QKV_TILE_ROWS, 128, 256, QUERY_WIDTH, 1, 64, deps, dep_count,
-            )
-        else:
-            query, window_cache = qkv_lora_incore(
-                payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
-                query, window_cache, QKV_TILE_ROWS, 128, 256, QUERY_WIDTH + INDEX_QUERY_WIDTH, 2, 64, deps, dep_count,
-            )
+    if rows > 128 and rows <= QKV_TILE_ROWS and workers == QKV_CLUSTERS:
+        query, window_cache = qkv_lora_incore(
+            payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
+            query, window_cache, QKV_TILE_ROWS, 128, 112, 256, query_width, deps, dep_count,
+        )
+    elif rows > 80 and rows <= 128 and workers == QKV_CLUSTERS:
+        query, window_cache = qkv_lora_incore(
+            payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
+            query, window_cache, 128, 128, 64, 512, query_width, deps, dep_count,
+        )
+    elif rows > 0 and rows <= 32 and workers == QKV_CLUSTERS:
+        query, window_cache = qkv_lora_incore(
+            payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
+            query, window_cache, 32, 32, 64, 512, query_width, deps, dep_count,
+        )
+    elif rows > 32 and rows <= 64 and workers == QKV_CLUSTERS:
+        query, window_cache = qkv_lora_incore(
+            payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
+            query, window_cache, 64, 64, 64, 512, query_width, deps, dep_count,
+        )
+    elif rows > 64 and rows <= 80 and workers == QKV_CLUSTERS:
+        query, window_cache = qkv_lora_incore(
+            payload, native_scales, wqkv, kv_norm, rope_table, positions, slots,
+            query, window_cache, 80, 80, 64, 512, query_width, deps, dep_count,
+        )
     else:
         qkv = pl.create_tensor([rows, QKV_WIDTH], dtype=pl.BF16)
         qa = pl.create_tensor([rows, Q_LORA], dtype=pl.FP8E4M3FN)
