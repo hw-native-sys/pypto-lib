@@ -43,6 +43,7 @@ from config import EP_SIZE, SUPPORTED_TP_SIZES, FLASH as M, TP_SIZE as CONFIG_TP
 import config as C
 from hc import golden_hc_collapse, hc_head, hc_head_at_rows
 from rmsnorm import golden_rms_norm_tiled, rms_norm_tiled
+from sample import sample_rows
 
 
 # model config
@@ -516,6 +517,54 @@ def lm_head_with_sampling(
     return logits, sampled_ids
 
 
+@pl.jit.inline(auto_scope=False)
+def lm_head_with_device_sampling(
+    hidden_states: pl.Tensor[[T_DYN, D], pl.BF16],
+    lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
+    logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[MAX_LOGIT_ROWS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[MAX_LOGIT_ROWS], pl.FP32],
+    sampling_seeds: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT64],
+    sampling_positions: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    logits: pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
+    sampled_ids: pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32],
+    hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
+    hidden_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
+    logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    group_base: pl.Scalar[pl.INT32],
+    tp_rank: pl.Scalar[pl.INT32],
+    done_epoch: pl.Scalar[pl.INT32],
+    completed_epochs: pl.Scalar[pl.INT32],
+):
+    """Project logits and run per-row greedy/stochastic device sampling."""
+    lm_head(
+        hidden_states,
+        lm_head_weight,
+        logit_row_indices,
+        logits,
+        hidden_window,
+        hidden_done,
+        logits_window,
+        logits_done,
+        group_base,
+        tp_rank,
+        done_epoch,
+        completed_epochs,
+    )
+    sample_rows(
+        logits,
+        sampling_temperatures,
+        sampling_top_ks,
+        sampling_top_ps,
+        sampling_seeds,
+        sampling_positions,
+        sampled_ids,
+    )
+    return logits, sampled_ids
+
+
 @pl.jit
 def l2_lm_head(
     hidden_states: pl.Tensor[[T_DYN, D], pl.BF16],
@@ -635,6 +684,45 @@ l2_final_output = pl.jit(_final_output)
 
 
 @pl.jit.inline(auto_scope=False)
+def final_output_with_sampling(
+    x_hc: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
+    pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
+    final_norm_weight: pl.Tensor[[D], pl.BF16],
+    lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
+    logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[MAX_LOGIT_ROWS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[MAX_LOGIT_ROWS], pl.FP32],
+    sampling_seeds: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT64],
+    sampling_positions: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    logits: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[MAX_LOGIT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
+    hidden_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
+    logits_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
+    group_base: pl.Scalar[pl.INT32],
+    tp_rank: pl.Scalar[pl.INT32],
+    done_epoch: pl.Scalar[pl.INT32],
+    completed_epochs: pl.Scalar[pl.INT32],
+):
+    """Compose final HC, Norm, LM head, and per-row device sampling."""
+    x_hc.bind_dynamic(0, T_DYN)
+    rows = pl.tensor.dim(x_hc, 0)
+    collapsed = pl.create_tensor([rows, D], dtype=pl.BF16)
+    hc_head(x_hc, pre_mix, collapsed)
+    normalized = pl.create_tensor([rows, D], dtype=pl.BF16)
+    _final_norm(collapsed, final_norm_weight, normalized)
+    lm_head_with_device_sampling(
+        normalized, lm_head_weight, logit_row_indices,
+        sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+        logits, sampled_ids,
+        hidden_window, hidden_done, logits_window, logits_done, group_base, tp_rank, done_epoch, completed_epochs,
+    )
+    return logits, sampled_ids
+
+
+@pl.jit.inline(auto_scope=False)
 def _prepare_output_rows(
     x_hc: pl.Tensor, pre_mix: pl.Tensor, final_norm_weight: pl.Tensor, logit_rows: pl.Tensor,
     normalized: pl.Tensor,
@@ -659,6 +747,26 @@ def local_final_output(
 
 
 @pl.jit.inline(auto_scope=False)
+def local_final_output_with_sampling(
+    x_hc: pl.Tensor, pre_mix: pl.Tensor, final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
+    logit_rows: pl.Tensor,
+    sampling_temperatures: pl.Tensor, sampling_top_ks: pl.Tensor, sampling_top_ps: pl.Tensor,
+    sampling_seeds: pl.Tensor, sampling_positions: pl.Tensor,
+    logits: pl.Tensor, sampled_ids: pl.Tensor,
+):
+    # The only vocabulary shard is local. Project directly into the caller's logits.
+    normalized = pl.create_tensor([MAX_LOGIT_ROWS, D], dtype=pl.BF16)
+    _prepare_output_rows(x_hc, pre_mix, final_norm_weight, logit_rows, normalized)
+    _project_local_vocab(normalized, lm_head_weight, logits)
+    sample_rows(
+        logits,
+        sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+        sampled_ids,
+    )
+    return logits, sampled_ids
+
+
+@pl.jit.inline(auto_scope=False)
 def _clear_output(logits: pl.Tensor, sampled_ids: pl.Tensor):
     # Disabled rows have zero logits and greedy ID 0, including after a live dispatch.
     tiles = MAX_LOGIT_ROWS * VOCAB // LOGITS_COMM_TILE
@@ -678,7 +786,10 @@ def _clear_output(logits: pl.Tensor, sampled_ids: pl.Tensor):
 @pl.jit.inline(auto_scope=False)
 def prefill_final_output(
     x_hc: pl.Tensor, pre_mix: pl.Tensor, final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
-    logit_rows: pl.Tensor, logits: pl.Tensor, sampled_ids: pl.Tensor,
+    logit_rows: pl.Tensor,
+    sampling_temperatures: pl.Tensor, sampling_top_ks: pl.Tensor, sampling_top_ps: pl.Tensor,
+    sampling_seeds: pl.Tensor, sampling_positions: pl.Tensor,
+    logits: pl.Tensor, sampled_ids: pl.Tensor,
     hidden_window: pld.DistributedTensor, hidden_done: pld.DistributedTensor,
     logits_window: pld.DistributedTensor, logits_done: pld.DistributedTensor,
     group_base: pl.Scalar[pl.INT32], tp_rank: pl.Scalar[pl.INT32], sample_dp_mask: pl.Scalar[pl.INT32],
@@ -689,7 +800,11 @@ def prefill_final_output(
         group_bits = group_bits // 2
     if group_bits % 2 != 0:
         if TP_SIZE == 1:
-            local_final_output(x_hc, pre_mix, final_norm_weight, lm_head_weight, logit_rows, logits, sampled_ids)
+            local_final_output_with_sampling(
+                x_hc, pre_mix, final_norm_weight, lm_head_weight, logit_rows,
+                sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+                logits, sampled_ids,
+            )
         elif pl.tensor.dim(x_hc, 0) > MAX_LOGIT_ROWS:
             normalized = pl.create_tensor([MAX_LOGIT_ROWS, D], dtype=pl.BF16)
             _prepare_output_rows(x_hc, pre_mix, final_norm_weight, logit_rows, normalized)
@@ -700,13 +815,17 @@ def prefill_final_output(
                         pl.write(compact_ids, [slot], pl.cast(slot, pl.INT32))
                     else:
                         pl.write(compact_ids, [slot], pl.cast(-1, pl.INT32))
-            lm_head_with_sampling(
-                normalized, lm_head_weight, compact_ids, logits, sampled_ids,
+            lm_head_with_device_sampling(
+                normalized, lm_head_weight, compact_ids,
+                sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+                logits, sampled_ids,
                 hidden_window, hidden_done, logits_window, logits_done, group_base, tp_rank, 1, 1,
             )
         else:
-            final_output(
-                x_hc, pre_mix, final_norm_weight, lm_head_weight, logit_rows, logits, sampled_ids,
+            final_output_with_sampling(
+                x_hc, pre_mix, final_norm_weight, lm_head_weight, logit_rows,
+                sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+                logits, sampled_ids,
                 hidden_window, hidden_done, logits_window, logits_done, group_base, tp_rank, 1, 1,
             )
     else:

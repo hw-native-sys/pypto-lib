@@ -39,7 +39,7 @@ from config import (
     ROUTED_UP_N, SWA_LAYER_COUNT, TP_SIZE,
 )
 from dspark_context import TAP_ROWS_DYN, TAP_WIDTH, capture_tap
-from lm_head import _clear_output, local_final_output
+from lm_head import _clear_output, local_final_output, local_final_output_with_sampling
 from o_proj import ATTN_PARTIAL_WIDTH
 DECODE_CAPACITY = C.DECODE_CAPACITY
 MOE_TOKENS = min(64, DECODE_CAPACITY)
@@ -56,7 +56,15 @@ from decode_c2a_full import decode_c2a_full
 from decode_swa import decode_swa
 from engram import ENGRAM_K, KV_OUT, engram_from_rows
 from input_pack import prepare_compressed_lens
-from lm_head import GROUP_LOGIT_ROWS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD, VOCAB, VOCAB_PER_TP, final_output
+from lm_head import (
+    GROUP_LOGIT_ROWS,
+    MAX_LOGIT_ROWS,
+    SAMPLED_IDS_PAD,
+    VOCAB,
+    VOCAB_PER_TP,
+    final_output,
+    final_output_with_sampling,
+)
 from decode_moe import META_COLS, META_ROWS, decode_moe_sublayer
 from moe import (
     AUX_WIDTH, EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, prefill_ffn_restore,
@@ -143,6 +151,29 @@ def _try_single_row_output(
             bits = bits // 2
         if bits % 2 != 0:
             local_final_output(hidden, pre_mix, norm, weight, rows, logits, sampled_ids)
+        else:
+            _clear_output(logits, sampled_ids)
+    return single_row_b4
+
+
+@pl.jit.inline(auto_scope=False)
+def _try_single_row_output_with_sampling(
+    hidden: pl.Tensor, pre_mix: pl.Tensor, norm: pl.Tensor, weight: pl.Tensor, rows: pl.Tensor,
+    sampling_temperatures: pl.Tensor, sampling_top_ks: pl.Tensor, sampling_top_ps: pl.Tensor,
+    sampling_seeds: pl.Tensor, sampling_positions: pl.Tensor,
+    logits: pl.Tensor, sampled_ids: pl.Tensor, rank: pl.Scalar[pl.INT32], counts: pl.Tensor,
+):
+    source_mask, single_row_b4, _ = _moe_source_mask(counts)
+    if single_row_b4:
+        bits = source_mask
+        for _rank in pl.range(rank):
+            bits = bits // 2
+        if bits % 2 != 0:
+            local_final_output_with_sampling(
+                hidden, pre_mix, norm, weight, rows,
+                sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+                logits, sampled_ids,
+            )
         else:
             _clear_output(logits, sampled_ids)
     return single_row_b4
@@ -779,6 +810,11 @@ def l2_decode_fwd(
     final_norm_weight: pl.Tensor[[D], pl.BF16],
     lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
     logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[MAX_LOGIT_ROWS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[MAX_LOGIT_ROWS], pl.FP32],
+    sampling_seeds: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT64],
+    sampling_positions: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
     hidden_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
@@ -821,18 +857,26 @@ def l2_decode_fwd(
     retire_prefill_signals(result, output_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     retire_prefill_signals(result, ffn_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     if TP_SIZE == 1:
-        handled = _try_single_row_output(result, encoder_pre_mix, final_norm_weight, lm_head_weight,
-                                         logit_row_indices, logits, sampled_ids, rank, moe_num_tokens)
+        handled = _try_single_row_output_with_sampling(
+            result, encoder_pre_mix, final_norm_weight, lm_head_weight,
+            logit_row_indices,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+            logits, sampled_ids, rank, moe_num_tokens,
+        )
         if not handled:
-            final_output(
+            final_output_with_sampling(
                 result, encoder_pre_mix, final_norm_weight, lm_head_weight,
-                logit_row_indices, logits, sampled_ids,
+                logit_row_indices,
+                sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+                logits, sampled_ids,
                 hidden_window, hidden_done, logits_window, logits_done, rank, pl.cast(0, pl.INT32), 1, 1,
             )
     else:
-        final_output(
+        final_output_with_sampling(
             result, encoder_pre_mix, final_norm_weight, lm_head_weight,
-            logit_row_indices, logits, sampled_ids,
+            logit_row_indices,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+            logits, sampled_ids,
             hidden_window, hidden_done, logits_window, logits_done,
             rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, 1, 1,
         )
@@ -917,6 +961,11 @@ def l3_decode_fwd(
     final_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
     lm_head_weight: pl.Tensor[[EP_SIZE, VOCAB_PER_TP, D], pl.BF16],
     logit_row_indices: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.FP32],
+    sampling_seeds: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT64],
+    sampling_positions: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT32],
     tap_row_indices: pl.Tensor[[EP_SIZE, TAP_ROWS_DYN], pl.INT32],
     x_hc: pl.InOut[pl.Tensor[[EP_SIZE, LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
     pre_mix: pl.InOut[pl.Tensor[[EP_SIZE, LOCAL_T_DYN, HC_MULT], pl.FP32]],
@@ -1084,6 +1133,8 @@ def l3_decode_fwd(
                 routed_w1_scale[rank], routed_w2_scale[rank], routed_w3_scale[rank],
                 shared_w1_scale[rank], shared_w2_scale[rank], shared_w3_scale[rank],
                 final_norm_weight[rank], lm_head_weight[rank], logit_row_indices[rank],
+                sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank],
+                sampling_seeds[rank], sampling_positions[rank],
                 head_hidden, head_hidden_done, head_logits, head_logits_done,
                 output_window, output_arrived,
                 ffn_window, ffn_arrived,
@@ -1653,12 +1704,27 @@ def validate_decode_capture(directory, devices, *, sim=False):
             raise ValueError(f"The capture must include reference {name}")
 
     specs = []
+    default_sampling = {
+        "sampling_temperatures": torch.zeros((EP_SIZE, MAX_LOGIT_ROWS), dtype=torch.float32),
+        "sampling_top_ks": torch.full((EP_SIZE, MAX_LOGIT_ROWS), -1, dtype=torch.int32),
+        "sampling_top_ps": torch.ones((EP_SIZE, MAX_LOGIT_ROWS), dtype=torch.float32),
+        "sampling_seeds": torch.zeros((EP_SIZE, MAX_LOGIT_ROWS), dtype=torch.int64),
+        "sampling_positions": torch.zeros((EP_SIZE, MAX_LOGIT_ROWS), dtype=torch.int32),
+    }
     for name in inspect.signature(l3_decode_fwd._func).parameters:
         if name == "execute_layers":
             continue
-        side = "in" if (directory / "in" / f"{name}.pt").is_file() else "out"
-        tensor = read(side, name, map_location="meta")
-        specs.append(TensorSpec(name, list(tensor.shape), tensor.dtype))
+        if (directory / "in" / f"{name}.pt").is_file():
+            tensor = read("in", name, map_location="meta")
+            specs.append(TensorSpec(name, list(tensor.shape), tensor.dtype))
+        elif (directory / "out" / f"{name}.pt").is_file():
+            tensor = read("out", name, map_location="meta")
+            specs.append(TensorSpec(name, list(tensor.shape), tensor.dtype))
+        elif name in default_sampling:
+            default = default_sampling[name]
+            specs.append(TensorSpec(name, list(default.shape), default.dtype, init_value=default))
+        else:
+            raise FileNotFoundError(f"Missing capture tensor {name!r} in {directory}")
     def exact_ids(actual, expected, **kwargs):
         return torch.equal(actual, expected), "sampled token IDs"
 
