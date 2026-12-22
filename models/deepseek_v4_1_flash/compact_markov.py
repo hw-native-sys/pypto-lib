@@ -28,12 +28,46 @@ LANES_TILE = 64
 
 
 @pl.jit.inline(auto_scope=False)
-def _markov_cdf(
+def _single_candidate(
+    probs: pl.Tile[[COMPACT_TOPK], pl.FP32, pl.Mem.Vec],
+    logs: pl.Tile[[COMPACT_TOPK], pl.FP32, pl.Mem.Vec],
+    max_p: pl.Scalar[pl.FP32],
+):
+    """Keep the first maximum in candidate order and its renormalized log probability."""
+    winner = pl.tile.create([LANES_TILE], pl.INT32, pl.Mem.Vec)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=LANES_TILE)
+        missing = pl.reg.broadcast(COMPACT_TOPK, lanes=LANES_TILE, dtype=pl.INT32)
+        peak = pl.reg.broadcast(max_p, lanes=LANES_TILE, dtype=pl.FP32)
+        best = missing
+        for group in pl.hardware_loop(COMPACT_TOPK // LANES_TILE):
+            off = group * LANES_TILE
+            pos = pl.reg.index_gen(pl.cast(off, pl.INT32), lanes=LANES_TILE, dtype=pl.INT32)
+            prob = pl.reg.load(probs, off, lanes=LANES_TILE)
+            match = pl.reg.compare(prob, peak, full, predicate="eq")
+            best = pl.reg.minimum(best, pl.reg.select(match, pos, missing), full)
+        first = pl.reg.reduce_min(best, full)
+        winner = pl.reg.store(winner, 0, first)
+        selected = pl.reg.group_broadcast(first, lanes=LANES_TILE)
+        log_mass = pl.reg.log(peak, full)
+        minus_inf = pl.reg.broadcast(COMPACT_NEG_INF, lanes=LANES_TILE, dtype=pl.FP32)
+        for group in pl.hardware_loop(COMPACT_TOPK // LANES_TILE):
+            off = group * LANES_TILE
+            pos = pl.reg.index_gen(pl.cast(off, pl.INT32), lanes=LANES_TILE, dtype=pl.INT32)
+            keep = pl.reg.compare(pos, selected, full, predicate="eq")
+            lp = pl.reg.load(logs, off, lanes=LANES_TILE)
+            adjusted = pl.reg.select(keep, pl.reg.sub(lp, log_mass, full), minus_inf)
+            _logs = pl.reg.store(logs, off, adjusted)
+    return logs, pl.tile.read(winner, [0])
+
+
+@pl.jit.inline(auto_scope=False)
+def _markov_distribution(
     values: pl.Tile[[COMPACT_TOPK], pl.FP32, pl.Mem.Vec],
     temperature: pl.Scalar[pl.FP32],
     top_p: pl.Scalar[pl.FP32],
 ):
-    """Normalize the compact row, filter ties in candidate order and build the quantized CDF."""
+    """Normalize the compact row and return a unique choice or a quantized CDF."""
     inv_temp = pl.const(1.0, pl.FP32) / temperature
     probs = pl.tile.create([COMPACT_TOPK], pl.FP32, pl.Mem.Vec)
     logs = pl.tile.create([COMPACT_TOPK], pl.FP32, pl.Mem.Vec)
@@ -73,16 +107,69 @@ def _markov_cdf(
         max_prob = pl.reg.reduce_max(max_probs, full)
         scratch = pl.reg.store(scratch, 7 * LANES_TILE, max_prob)
 
+    max_p = pl.tile.read(scratch, [7 * LANES_TILE])
+    choice = pl.const(-1, pl.INT32)
+    if top_p >= COMPACT_MIN_PROB and top_p < 1.0 and max_p >= top_p:
+        logs, choice = _single_candidate(probs, logs, max_p)
+    else:
+        logs, cdf = _markov_cdf(probs, logs, scratch, cdf, max_p, top_p)
+    return logs, cdf, choice
+
+
+@pl.jit.inline(auto_scope=False)
+def _runner_up(
+    probs: pl.Tile[[COMPACT_TOPK], pl.FP32, pl.Mem.Vec],
+    max_p: pl.Scalar[pl.FP32],
+):
+    """Find the second probability in descending order, including ties."""
+    result = pl.tile.create([LANES_TILE], pl.FP32, pl.Mem.Vec)
+    with pl.reg_scope():
+        full = pl.reg.full_mask(lanes=LANES_TILE)
+        peak = pl.reg.broadcast(max_p, lanes=LANES_TILE, dtype=pl.FP32)
+        zero = pl.reg.broadcast(0.0, lanes=LANES_TILE, dtype=pl.FP32)
+        next_best = zero
+        peak_sums = zero
+        for group in pl.hardware_loop(COMPACT_TOPK // LANES_TILE):
+            prob = pl.reg.load(probs, group * LANES_TILE, lanes=LANES_TILE)
+            match = pl.reg.compare(prob, peak, full, predicate="eq")
+            peak_sums = pl.reg.add(peak_sums, pl.reg.select(match, prob, zero), full)
+            next_best = pl.reg.maximum(next_best, pl.reg.select(match, zero, prob), full)
+        mass = pl.reg.group_broadcast(pl.reg.reduce_sum(peak_sums, full, reassoc=True), lanes=LANES_TILE)
+        second = pl.reg.group_broadcast(pl.reg.reduce_max(next_best, full), lanes=LANES_TILE)
+        tied = pl.reg.compare(mass, peak, full, predicate="gt")
+        result = pl.reg.store(result, 0, pl.reg.select(tied, peak, second))
+    bits = pl.reinterpret_view(result, pl.INT32)
+    return pl.tile.read(result, [0]), pl.tile.read(bits, [0])
+
+
+@pl.jit.inline(auto_scope=False)
+def _markov_cdf(
+    probs: pl.Tile[[COMPACT_TOPK], pl.FP32, pl.Mem.Vec],
+    logs: pl.Tile[[COMPACT_TOPK], pl.FP32, pl.Mem.Vec],
+    scratch: pl.Tile[[8 * LANES_TILE], pl.FP32, pl.Mem.Vec],
+    cdf: pl.Tile[[COMPACT_TOPK], pl.UINT32, pl.Mem.Vec],
+    max_p: pl.Scalar[pl.FP32],
+    top_p: pl.Scalar[pl.FP32],
+):
+    """Filter ties in candidate order and build the quantized CDF."""
     if top_p < 1.0:
         target = top_p
         if top_p <= 0.0:
             target = pl.const(0.0, pl.FP32)
-        max_p = pl.tile.read(scratch, [7 * LANES_TILE])
         bits = pl.reinterpret_view(scratch, pl.INT32)
         max_bits = pl.tile.read(bits, [7 * LANES_TILE])
         low = max_bits
         above = pl.const(0.0, pl.FP32)
-        if max_p < target:
+        # Two candidates can cover the target only if twice the peak reaches it.
+        search = max_p < target
+        if search and max_p + max_p >= target:
+            second, second_bits = _runner_up(probs, max_p)
+            search = max_p + second < target
+            if max_p + second >= target:
+                low = second_bits
+                if second < max_p:
+                    above = max_p
+        if search:
             # Search the positive IEEE-754 bit interval with seven pivots per pass.
             low = pl.const(MIN_PROB_BITS, pl.INT32)
             high = pl.cast(pl.min(max_bits + 1, MAX_PROB_BITS), pl.INT32)
@@ -365,13 +452,15 @@ def markov_topk(
             index_pool = pl.tile.store(id_row, [dest, 0], index_pool, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
         temperature = pl.tensor.read(temperatures, [row])
         top_p = pl.tensor.read(top_ps, [row])
-        logs, cdf = _markov_cdf(values, temperature, top_p)
+        logs, cdf, choice = _markov_distribution(values, temperature, top_p)
         if publish:
             log_row = pl.reshape(logs, [1, COMPACT_TOPK])
             prob_pool = pl.tile.store(log_row, [dest, 0], prob_pool, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
 
         # Locate the first CDF entry strictly greater than the draw.
-        total = pl.tile.read(cdf, [COMPACT_TOPK - 1])
+        total = pl.const(0, pl.UINT32)
+        if choice < 0:
+            total = pl.tile.read(cdf, [COMPACT_TOPK - 1])
         if total > pl.const(0, pl.UINT32):
             base = pl.tensor.read(seeds, [row], cache=pl.CachePolicy.DCACHE_BYPASS)
             position = pl.tensor.read(positions, [row], cache=pl.CachePolicy.DCACHE_BYPASS)
@@ -389,7 +478,9 @@ def markov_topk(
                     right = mid
                 else:
                     left = mid + 1
-            token = pl.tile.read(ids, [left])
+            choice = pl.cast(left, pl.INT32)
+        if choice >= 0:
+            token = pl.tile.read(ids, [pl.cast(choice, pl.INDEX)])
             pl.tensor.write(tokens, [row, col], token, cache=pl.CachePolicy.DCACHE_BYPASS)
         else:
             # A zero-mass row retains its existing proposal.
