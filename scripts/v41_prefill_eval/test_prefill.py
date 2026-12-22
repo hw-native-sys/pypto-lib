@@ -25,7 +25,7 @@ from common.init_engram import adapt_worker
 import board
 import check_pairs
 import daily
-from provision import ORDER, case_dir, flags, metadata, natural_case
+from provision import ORDER, _adapt_forward, _native_capacity, case_dir, flags, metadata, natural_case
 
 
 class PrefillTests(unittest.TestCase):
@@ -78,6 +78,44 @@ class PrefillTests(unittest.TestCase):
                 self.assertTrue(all(len(c) == 52 for c in counts))
         with self.assertRaises(ValueError):
             flags(12288)
+
+    def test_native_capacity_requires_both_kernels_and_indexer(self):
+        config = self.root / "config.py"
+        config.write_text("PREFILL_MAX_TOKENS = 8192\n")
+        self.assertFalse(_native_capacity(self.root))
+        config.write_text("PREFILL_MAX_TOKENS = 32768\n")
+        (self.root / "kernels").mkdir()
+        for filename, text in (
+            ("hc.py", "#define MHC_REPLAY_ROWS {max(MOE_TOKENS, 8192)}"),
+            ("kernels/mhc.cpp", "kMaxRows = MHC_REPLAY_ROWS;"),
+            ("prefill_moe.py", "#define MOE_PREFILL_ROWS {MOE_TOKENS}"),
+            ("kernels/megamoe.cpp", "kMaxTokensPerRank = MOE_PREFILL_ROWS;"),
+            ("prefill_indexer.py", "logits_width = (pl.min(max_row_keys, MAX_REQUEST_KEYS) + 255)\n"
+             "row_keys = pl.min(max_row_keys, MAX_REQUEST_KEYS)"),
+        ):
+            (self.root / filename).write_text(text)
+        self.assertTrue(_native_capacity(self.root))
+        (self.root / "kernels/megamoe.cpp").write_text("kMaxTokensPerRank = 8192;")
+        with self.assertRaisesRegex(ValueError, "megamoe.cpp"):
+            _native_capacity(self.root)
+        config.write_text("PREFILL_MAX_TOKENS = 327680\n")
+        with self.assertRaisesRegex(ValueError, "token limit"):
+            _native_capacity(self.root)
+
+    def test_overlay_preserves_draft_matrix_and_full_vocabulary(self):
+        entry = (
+            "vocab_rows = max(1, CAPACITY) + 17\n"
+            "specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)\n"
+            "fn=l3_prefill_fwd_dspark if args.runtime_dir else l3_prefill_fwd_dspark.specialize(),\n"
+        )
+        for n in ORDER:
+            result = _adapt_forward(entry, n)
+            self.assertIn("vocab_rows = VOCAB", result)
+            self.assertIn(f"dspark={n <= 8192}", result)
+            self.assertEqual("fn=l3_prefill_fwd_dspark " in result, n <= 8192)
+        for changed in (entry + entry, entry.replace("dspark=True", "dspark=auto")):
+            with self.assertRaises(ValueError):
+                _adapt_forward(changed, 16384)
 
     def test_natural_input_is_isolated(self):
         case = case_dir(self.root, 4096)

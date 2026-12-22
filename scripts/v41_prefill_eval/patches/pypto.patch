@@ -34,15 +34,6 @@
      packed_rows = d * inter // 256
      kv_sources = len(M.kv_source_layer_ids)
      index_sources = len(M.index_source_layer_ids)
-@@ -2258,7 +2257,7 @@
-     rank_values = []
-     for dp_rank, (group, prefixes) in enumerate(zip(lengths, starts)):
-         count = sum(group)
--        vocab_rows = max(1, CAPACITY) + 17
-+        vocab_rows = VOCAB
-         embedding_weight = torch.full((vocab_rows, D), 0.125 * (dp_rank + 1), dtype=torch.bfloat16)
-         positions = torch.arange(vocab_rows)
-         embedding_weight[:, 0] = (positions % 64 + 1).float() / 512
 @@ -2517,7 +2516,11 @@
      parser.add_argument("--cp", type=int, default=CP_SIZE, choices=[1, 2, 4, 8])
      parser.add_argument("--ep", type=int, default=RANKS, choices=[2, 4, 8])

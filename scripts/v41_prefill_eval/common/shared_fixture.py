@@ -21,7 +21,10 @@ import torch.multiprocessing as mp
 
 def stage_source(entry):
     source = entry.read_text()
-    start = source.index("        embedding_weight = torch.full((vocab_rows, D),")
+    marker = "        embedding_weight = torch.full("
+    if source.count(marker) != 1 or not source.split(marker)[1].lstrip().startswith("(vocab_rows, D),"):
+        raise ValueError("Unexpected embedding fixture layout")
+    start = source.index(marker)
     stop = source.index("        # Use nonsequential, repeated IDs", start)
     source = (
         source[:start]
@@ -41,6 +44,20 @@ def stage_source(entry):
             value = None
         elif name in weight_layouts:""".lstrip("\n"),
     )
+
+
+def replay_heap(source, tokens):
+    """Use the measured A5 linear heap for large cases, including the native 32K model."""
+    if tokens < 8192:
+        return source
+    heap = 18 if tokens == 32768 else 16
+    old = "SMOKE_RING_HEAP_BYTES = 4 * 1024**3"
+    current = "heap = prefill_forward_ring_heap(specs)"
+    if source.count(old) + source.count(current) != 1:
+        raise ValueError("Unknown replay heap configuration")
+    if current in source:
+        return source.replace(current, f"heap = ({heap} * 1024**3,) * 4")
+    return source.replace(old, f"SMOKE_RING_HEAP_BYTES = {heap} * 1024**3")
 
 
 def main():
@@ -212,8 +229,11 @@ def main():
         key = "    rank_values = []"
         assert source.count(key) == 1
         source = source.replace(key, "    window_table = rolling_layout(request_capacity)\n" + key)
+        layout = "request_capacity=request_capacity, max_seq_len=max_seq_len,"
+        if source.count(layout) != 2:
+            raise ValueError("Unexpected prefill window layout")
         source = source.replace(
-            "request_capacity=request_capacity, max_seq_len=max_seq_len,",
+            layout,
             "request_capacity=request_capacity, max_seq_len=max_seq_len, window_block_table=window_table,",
         )
         namespace = {
@@ -238,12 +258,7 @@ def main():
             specs.append(spec)
         return specs
 
-    source = entry.read_text()
-    if tokens >= 8192:
-        heap = 18 if tokens == 32768 else 16
-        old = "SMOKE_RING_HEAP_BYTES = 4 * 1024**3"
-        assert source.count(old) == 1
-        source = source.replace(old, f"SMOKE_RING_HEAP_BYTES = {heap} * 1024**3")
+    source = replay_heap(entry.read_text(), tokens)
     if tokens == 32768:
         # HBG uses a linear heap in the native runtime. The generic configuration
         # layer applies a power-of-two constraint intended for the ring allocator.

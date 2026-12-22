@@ -115,6 +115,53 @@ def metadata(checkpoint, target):
     (target / "config.json").write_text(json.dumps(config, indent=2) + "\n")
 
 
+def _native_capacity(model):
+    """Detect the coordinated upstream switch to per-case 32K support."""
+    limits = [
+        line for line in (model / "config.py").read_text().splitlines()
+        if line.startswith("PREFILL_MAX_TOKENS = ")
+    ]
+    if limits == ["PREFILL_MAX_TOKENS = 8192"]:
+        return False
+    if limits != ["PREFILL_MAX_TOKENS = 32768"]:
+        raise ValueError("Unknown prefill token limit")
+    required = (
+        ("hc.py", "#define MHC_REPLAY_ROWS {max(MOE_TOKENS, 8192)}"),
+        ("kernels/mhc.cpp", "kMaxRows = MHC_REPLAY_ROWS;"),
+        ("prefill_moe.py", "#define MOE_PREFILL_ROWS {MOE_TOKENS}"),
+        ("kernels/megamoe.cpp", "kMaxTokensPerRank = MOE_PREFILL_ROWS;"),
+        ("prefill_indexer.py", "logits_width = (pl.min(max_row_keys, MAX_REQUEST_KEYS)"),
+        ("prefill_indexer.py", "row_keys = pl.min(max_row_keys, MAX_REQUEST_KEYS)"),
+    )
+    for name, marker in required:
+        if (model / name).read_text().count(marker) != 1:
+            raise ValueError(f"Unknown prefill capacity contract in {name}")
+    return True
+
+
+def _adapt_forward(text, n):
+    """Select the checkpoint vocabulary and the exact measured graph in the private CLI."""
+    changes = [("vocab_rows = max(1, CAPACITY) + 17", "vocab_rows = VOCAB")]
+    if n > 8192:
+        changes.extend(
+            [
+                (
+                    "specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)",
+                    "specs = build_tensor_specs(args, dspark=False, max_seq_len=max_seq_len)",
+                ),
+                (
+                    "fn=l3_prefill_fwd_dspark if args.runtime_dir else l3_prefill_fwd_dspark.specialize(),",
+                    "fn=l3_prefill_fwd if args.runtime_dir else l3_prefill_fwd.specialize(),",
+                ),
+            ]
+        )
+    for old, new in changes:
+        if text.count(old) != 1:
+            raise ValueError(f"Unknown prefill entry point at {old}")
+        text = text.replace(old, new)
+    return text
+
+
 def provision(work, lib, revision, checkpoint):
     if git(lib, "rev-parse", "HEAD") != revision:
         raise ValueError("Source selection changed before provisioning")
@@ -142,13 +189,14 @@ def provision(work, lib, revision, checkpoint):
             subprocess.run(["tar", "-x", "-C", dst], stdin=archive.stdout, check=True)
             if archive.wait():
                 raise RuntimeError("Failed to export PyPTO-Lib")
-        patch = HERE / "patches" / ("pypto-large.patch" if n > 8192 else "pypto.patch")
-        data = patch.read_text()
-        if n == 32768:
-            # Raise the model, MHC Replay and MegaMoE limits together.
-            if data.count("16384") != 3:
+        model = dst / "models/deepseek_v4_1_flash"
+        data = (HERE / "patches/pypto.patch").read_text()
+        if n > 8192 and not _native_capacity(model):
+            # Only the original 8K model needs larger kernels and the per-request Indexer bound.
+            extra = (HERE / "patches/pypto-large.patch").read_text()
+            if extra.count("16384") != 3:
                 raise ValueError("Unexpected capacity patch")
-            data = data.replace("16384", "32768")
+            data += extra.replace("16384", str(n))
         subprocess.run(
             ["git", "apply", "--no-index", "-"],
             cwd=dst,
@@ -157,6 +205,8 @@ def provision(work, lib, revision, checkpoint):
             env={**os.environ, "GIT_CEILING_DIRECTORIES": str(case)},
             check=True,
         )
+        entry = model / "prefill_fwd.py"
+        entry.write_text(_adapt_forward(entry.read_text(), n))
 
 
 def natural_case(work):

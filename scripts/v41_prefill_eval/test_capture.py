@@ -86,6 +86,29 @@ class LookupTests(unittest.TestCase):
         self.module = load_module("real_engram")
         self.runtime = load_module("lookup_runtime")
 
+    def test_stage_both_embedding_layouts_and_replay_heaps(self):
+        fixture = load_module("shared_fixture", "common")
+        old = "SMOKE_RING_HEAP_BYTES = 4 * 1024**3"
+        native = "heap = prefill_forward_ring_heap(specs)"
+        for args in ("(vocab_rows, D), 0.0", "\n            (vocab_rows, D), 0.0, device=_FIXTURE_DEVICE"):
+            entry = Mock()
+            entry.read_text.return_value = (
+                f"        embedding_weight = torch.full({args})\n"
+                "        # Use nonsequential, repeated IDs\n"
+                "    resident_inputs = set()\n"
+                "        if name in weight_layouts:\n"
+            )
+            rewritten = fixture.stage_source(entry)
+            self.assertIn('dtype=torch.bfloat16, device="meta"', rewritten)
+            self.assertIn("[RANKS, VOCAB, D]", rewritten)
+        for source in (old, native):
+            self.assertEqual(fixture.replay_heap(source, 4096), source)
+            for tokens, gib in ((8192, 16), (16384, 16), (32768, 18)):
+                self.assertIn(f"{gib} * 1024**3", fixture.replay_heap(source, tokens))
+        for source in ("", native + old, native + native):
+            with self.assertRaises(ValueError):
+                fixture.replay_heap(source, 32768)
+
     def test_detect_overwritten_prefix_row(self):
         t = self.torch
         with patch.object(Path, "read_text", return_value="4096"):

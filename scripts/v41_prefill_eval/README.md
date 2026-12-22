@@ -23,10 +23,12 @@ Both engines use EP8, DP8, CP1 and LM Head TP1.
 | 32768 | 8 × 4096 | 126976 | off | 0 |
 
 The 2K case measures the last 2048 tokens. The source copies enable full
-vocabulary embeddings and 52 physical slots per rank. The two largest copies
-raise prefill, MHC Replay and MegaMoE capacity and bound Indexer scratch
-by one request's 128K visible keys. The A5 graph heap is 16 GiB for 8K and
-16K and 18 GiB for 32K. The latter uses the linear host-built graph heap.
+vocabulary embeddings and 52 physical slots per rank. For 16K and 32K,
+the driver checks whether upstream already supplies capacity-specific
+MHC Replay and MegaMoE kernels and a per-request Indexer bound. Only
+the earlier 8K source layout needs the extra capacity patch. An unknown
+layout stops preparation. Replay keeps the A5 graph heap at 16 GiB for
+8K and 16K and 18 GiB for 32K, using the linear host-built graph heap.
 
 ## Prerequisites
 
