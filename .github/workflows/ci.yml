@@ -442,28 +442,24 @@ jobs:
         working-directory: checkout
         run: |
           source activate.sh
-          : "${PYPTO_QWEN35_MODEL_DIR:?Configure Qwen3.5-0.8B weights on this runner}"
-          if [ ! -e "$PYPTO_QWEN35_MODEL_DIR" ]; then
+          checkpoint="${PYPTO_QWEN35_MODEL_DIR:?Configure Qwen3.5-0.8B weights on this runner}"
+          if [ ! -e "$checkpoint" ]; then
             echo "::error::Qwen3.5-0.8B checkpoint is missing"
             exit 1
+          fi
+          if [ -f "$checkpoint/model.safetensors" ]; then
+            checkpoint="$checkpoint/model.safetensors"
           fi
           uv pip install safetensors
           mkdir -p build_output
           python -c 'import json; print(json.dumps([[9707, 1879, 13, 220] * 256, [785, 35, 279, 25] * 256]))' \
             > build_output/prompts.json
-          export QWEN_CHECKOUT="$PWD"
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 1800 \
-            --env QWEN_CHECKOUT --env PYPTO_QWEN35_MODEL_DIR --run '
-              set -e
-              cd "$QWEN_CHECKOUT"
-              source activate.sh
-              checkpoint="$PYPTO_QWEN35_MODEL_DIR"
-              if [ -f "$checkpoint/model.safetensors" ]; then
-                checkpoint="$checkpoint/model.safetensors"
-              fi
-              python -m models.qwen3_8_27b.text_fwd --checkpoint "$checkpoint" \
-                --prompts build_output/prompts.json --packed --decode-steps 2 --check -d "$TASK_DEVICE"
-            '
+
+          # task-submit stores one line per command. Expand TASK_DEVICE only on the worker.
+          printf -v run_cmd 'set -e; cd %q; source activate.sh; python -m models.qwen3_8_27b.text_fwd --checkpoint %q' \
+            "$PWD" "$checkpoint"
+          run_cmd+=" --prompts build_output/prompts.json --packed --decode-steps 2 --check -d \"\$TASK_DEVICE\""
+          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 1800 --run "$run_cmd"
 
       - name: Kill orphaned task-submit tasks
         if: always()
