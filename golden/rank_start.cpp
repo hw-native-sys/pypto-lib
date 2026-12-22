@@ -15,14 +15,25 @@
 #include <dlfcn.h>
 
 #include <cstdio>
+#include <mutex>
+#include <optional>
 
 #include "platform_comm/comm.h"
 #include "platform_comm/comm_context.h"
 #include "worker/runtime_c_api.h"
+#include "rank_start_state.h"
 
 namespace {
 #if DEVICE_GATE
-CalendarStartGate gate{};
+struct DeviceGateState {
+    uint64_t local_base;
+    uint64_t config_base;
+    uint64_t lane_bytes;
+};
+
+DeviceGateState gate{};
+std::mutex gate_mutex;
+std::optional<golden::DeviceGateRuns<RuntimeHandle>> active_runs;
 
 // Model buffers live in dynamic CommDomains. The base pool is private to the
 // worker, survives domain resets, and is reclaimed on worker teardown.
@@ -35,7 +46,8 @@ bool init_gate(CommHandle comm, uint32_t rank, uint32_t size) {
     static_assert(offsetof(Config, windows) == sizeof(CalendarStartGateConfig));
     constexpr size_t arrivals = (CALENDAR_START_GATE_CONFIG_OFFSET + sizeof(Config) + alignment - 1)
                                / alignment * alignment;
-    const size_t bytes = arrivals + size * alignment;
+    const size_t lane_bytes = (arrivals + size * alignment + alignment - 1) / alignment * alignment;
+    const size_t bytes = lane_bytes * golden::kDeviceGateSlots;
     uint64_t device_ctx = 0;
     CommContext ctx{};
     if (comm_alloc_windows(comm, bytes, &device_ctx) != 0 ||
@@ -44,20 +56,21 @@ bool init_gate(CommHandle comm, uint32_t rank, uint32_t size) {
         ctx.rankId != rank || ctx.rankNum != size || ctx.winSize < bytes) {
         return false;
     }
-    Config config{{rank, size, arrivals}, {}};
     for (uint32_t i = 0; i < size; ++i) {
         if (!ctx.windowsIn[i] || ctx.windowsIn[i] % alignment != 0) return false;
-        config.windows[i] = ctx.windowsIn[i];
     }
     const uint64_t local = ctx.windowsIn[rank];
-    const uint64_t address = local + CALENDAR_START_GATE_CONFIG_OFFSET;
     // All ranks finish comm_init before the parent can submit any chip work.
-    if (aclrtMemset(reinterpret_cast<void *>(local), bytes, 0, bytes) != ACL_SUCCESS ||
-        aclrtMemcpy(reinterpret_cast<void *>(address), sizeof(config), &config, sizeof(config),
-                    ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) {
-        return false;
+    if (aclrtMemset(reinterpret_cast<void *>(local), bytes, 0, bytes) != ACL_SUCCESS) return false;
+    for (uint64_t slot = 0; slot < golden::kDeviceGateSlots; ++slot) {
+        Config config{{rank, size, arrivals}, {}};
+        for (uint32_t i = 0; i < size; ++i) config.windows[i] = ctx.windowsIn[i] + slot * lane_bytes;
+        const uint64_t address = local + slot * lane_bytes + CALENDAR_START_GATE_CONFIG_OFFSET;
+        if (aclrtMemcpy(reinterpret_cast<void *>(address), sizeof(config), &config, sizeof(config),
+                        ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) return false;
     }
-    gate = {local, address, 0};
+    gate = {local, local + CALENDAR_START_GATE_CONFIG_OFFSET, lane_bytes};
+    active_runs.emplace(local, lane_bytes);
     return true;
 }
 #else
@@ -101,13 +114,18 @@ extern "C" CommHandle comm_init(int rank, int size, void *stream, const char *ro
 #if DEVICE_GATE
 extern "C" int simpler_prepare_run(DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id,
                                    const void *args, const CallConfig *config, const NativeRunDescriptor *descriptor) {
-    if (!gate.local_address || !descriptor) return PTO_RUNTIME_ERR_INVALID_STATE;
-    auto next = gate;
-    ++next.epoch;
+    std::lock_guard<std::mutex> lock(gate_mutex);
+    golden::DeviceGateRun run{};
+    if (!gate.local_base || !descriptor || !active_runs || !active_runs->candidate(runtime, &run))
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    const CalendarStartGate next{
+        run.local_address,
+        gate.config_base + (run.local_address - gate.local_base),
+        run.epoch,
+    };
     const int rc = simpler_prepare_run_with_calendar_start_gate(
         ctx, runtime, callable_id, args, config, descriptor, &next);
-    // A retry of the same preparation must use the same epoch.
-    if (rc == 0) gate = next;
+    if (rc == 0 && !active_runs->commit(runtime, run)) return PTO_RUNTIME_ERR_INTERNAL;
     return rc;
 }
 
@@ -115,15 +133,30 @@ extern "C" int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, Runti
     static auto finalize = reinterpret_cast<decltype(&simpler_finalize_run_with_delivery)>(
         dlsym(RTLD_NEXT, "simpler_finalize_run_with_delivery"));
     if (!finalize) return PTO_RUNTIME_ERR_INTERNAL;
+    golden::DeviceGateRun run{};
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        if (!active_runs || !active_runs->find(runtime, &run)) return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
     const int rc = finalize(ctx, runtime, deliver);
-    if (rc != 0 || !deliver) return rc;
+    if (rc != 0) return rc;
+    if (!deliver) {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        active_runs->retire(runtime);
+        return rc;
+    }
     // Verify the completed epoch outside the measured kernel window. A stale
     // signal or a launch path bypassing prepare must never yield a timing.
     uint64_t result[2]{};
-    const auto *address = reinterpret_cast<void *>(gate.local_address + CALENDAR_START_GATE_RESULT_OFFSET);
-    if (copy_from_device_ctx(ctx, result, address, sizeof(result)) != 0 ||
-        !gate.epoch || result[0] != gate.epoch || result[1] != gate.epoch) {
-        std::fprintf(stderr, "[golden] missing device start gate completion for epoch %lu\n", gate.epoch);
+    const auto *address = reinterpret_cast<void *>(run.local_address + CALENDAR_START_GATE_RESULT_OFFSET);
+    const bool completed = copy_from_device_ctx(ctx, result, address, sizeof(result)) == 0 &&
+                           result[0] == run.epoch && result[1] == run.epoch;
+    {
+        std::lock_guard<std::mutex> lock(gate_mutex);
+        active_runs->retire(runtime);
+    }
+    if (!completed) {
+        std::fprintf(stderr, "[golden] missing device start gate completion for epoch %lu\n", run.epoch);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     return 0;

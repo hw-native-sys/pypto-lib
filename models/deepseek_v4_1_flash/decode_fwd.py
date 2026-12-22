@@ -15,7 +15,7 @@ import pypto.language as pl
 
 import pypto.language.distributed as pld
 import config as C
-from utils import forward_replay_weight_shapes
+from utils import forward_replay_weight_shapes, forward_tensor_annotation
 
 if C.EP_SIZE % C.LM_HEAD_TP_SIZE:
     raise ValueError("EP must be divisible by LM head TP")
@@ -1197,29 +1197,29 @@ def l3_decode_fwd(
     ffn_norm_weight: pl.Tensor[[EP_SIZE, WEIGHT_BANK_SIZE * D], pl.BF16],
     gate_weight: pl.Tensor[[EP_SIZE, WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
     correction_bias: pl.Tensor[[EP_SIZE, WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32],
-    routed_w1: pl.Tensor[
-        [EP_SIZE, WEIGHT_BANK_SIZE * N_LOCAL_EXPERTS, W1_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8
-    ],
-    routed_w1_scale: pl.Tensor[
-        [EP_SIZE, WEIGHT_BANK_SIZE * (N_LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0
-    ],
-    routed_w2: pl.Tensor[
-        [EP_SIZE, WEIGHT_BANK_SIZE * N_LOCAL_EXPERTS, W2_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8
-    ],
-    routed_w2_scale: pl.Tensor[
-        [EP_SIZE, WEIGHT_BANK_SIZE * (N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP)), D], pl.FP8E8M0
-    ],
-    routed_w3: pl.Tensor[
-        [EP_SIZE, WEIGHT_BANK_SIZE * N_LOCAL_EXPERTS, W3_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8
-    ],
-    routed_w3_scale: pl.Tensor[
-        [EP_SIZE, WEIGHT_BANK_SIZE * (N_LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0
-    ],
-    shared_w1: pl.Tensor[[EP_SIZE, WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
+    routed_w1: pl.Array[EP_SIZE, pl.Tensor[
+        [WEIGHT_BANK_SIZE * N_LOCAL_EXPERTS, W1_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8
+    ]],
+    routed_w1_scale: pl.Array[EP_SIZE, pl.Tensor[
+        [WEIGHT_BANK_SIZE * (N_LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0
+    ]],
+    routed_w2: pl.Array[EP_SIZE, pl.Tensor[
+        [WEIGHT_BANK_SIZE * N_LOCAL_EXPERTS, W2_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8
+    ]],
+    routed_w2_scale: pl.Array[EP_SIZE, pl.Tensor[
+        [WEIGHT_BANK_SIZE * (N_LOCAL_EXPERTS * (MOE_INTER // MX_GROUP)), D], pl.FP8E8M0
+    ]],
+    routed_w3: pl.Array[EP_SIZE, pl.Tensor[
+        [WEIGHT_BANK_SIZE * N_LOCAL_EXPERTS, W3_DEVICE_ROWS, WEIGHT_PANEL_BYTES], pl.UINT8
+    ]],
+    routed_w3_scale: pl.Array[EP_SIZE, pl.Tensor[
+        [WEIGHT_BANK_SIZE * (N_LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0
+    ]],
+    shared_w1: pl.Array[EP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN]],
     shared_w1_scale: pl.Tensor[[EP_SIZE, WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
-    shared_w2: pl.Tensor[[EP_SIZE, WEIGHT_BANK_SIZE, MOE_INTER, D], pl.FP8E4M3FN],
+    shared_w2: pl.Array[EP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, MOE_INTER, D], pl.FP8E4M3FN]],
     shared_w2_scale: pl.Tensor[[EP_SIZE, WEIGHT_BANK_SIZE * (MOE_INTER // MX_GROUP), D], pl.FP8E8M0],
-    shared_w3: pl.Tensor[[EP_SIZE, WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
+    shared_w3: pl.Array[EP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN]],
     shared_w3_scale: pl.Tensor[[EP_SIZE, WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
@@ -1590,8 +1590,8 @@ def build_tensor_specs(*, sparse_zero_routed=False):
     for name in l3_decode_fwd.param_names:
         if name in ("engram_scales", "engram_payload"):
             continue
-        annotation = signature.parameters[name].annotation
-        shape = [_fixture_extent(dim) for dim in annotation.shape]
+        annotation, dims = forward_tensor_annotation(signature.parameters[name].annotation)
+        shape = [_fixture_extent(dim) for dim in dims]
         dtype = _torch_dtype(annotation.dtype)
         if name == "engram_ids":
             shape = [EP_SIZE, 2 * MOE_TOKENS * N_HASH_COLS, 1]

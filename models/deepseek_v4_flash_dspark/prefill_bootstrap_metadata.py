@@ -217,29 +217,26 @@ def prepare_bootstrap_metadata_rank(
 @pl.jit.host
 def l3_prepare_bootstrap_metadata(
     descriptors: pl.Tensor[[EP, BATCH, 11], pl.INT32],
-    meta: pl.Tensor[[EP, LEASES_DYN, 6], pl.INT32],
-    full_cos: pl.Tensor[[EP, POSITIONS_DYN, ROPE_DIM], pl.BF16],
-    full_sin: pl.Tensor[[EP, POSITIONS_DYN, ROPE_DIM], pl.BF16],
-    tail_selectors: pl.Out[pl.Tensor[[EP, BATCH, 4], pl.INT32]],
-    num_sampled: pl.Out[pl.Tensor[[EP, BATCH], pl.INT32]],
-    last_sampled: pl.Out[pl.Tensor[[EP, BATCH], pl.INT64]],
-    anchor_positions: pl.Out[pl.Tensor[[EP, BATCH], pl.INT32]],
-    block_tables: pl.Out[pl.Tensor[[EP, 3, BATCH, TABLE_DEPTH], pl.INT32]],
-    context_group_position_ids: pl.Out[pl.Tensor[[EP, CONTEXT], pl.INT32]],
-    context_group_slot_mapping: pl.Out[pl.Tensor[[EP, 3, CONTEXT], pl.INT64]],
-    context_group_freqs_cos: pl.Out[pl.Tensor[[EP, CONTEXT, ROPE_DIM], pl.BF16]],
-    context_group_freqs_sin: pl.Out[pl.Tensor[[EP, CONTEXT, ROPE_DIM], pl.BF16]],
-    query_group_position_ids: pl.Out[pl.Tensor[[EP, GROUP_QUERY], pl.INT32]],
-    query_group_slot_mapping: pl.Out[pl.Tensor[[EP, 3, GROUP_QUERY], pl.INT64]],
-    query_freqs_cos: pl.Out[pl.Tensor[[EP, QUERY, ROPE_DIM], pl.BF16]],
-    query_freqs_sin: pl.Out[pl.Tensor[[EP, QUERY, ROPE_DIM], pl.BF16]],
-    query_group_freqs_cos: pl.Out[pl.Tensor[[EP, GROUP_QUERY, ROPE_DIM], pl.BF16]],
-    query_group_freqs_sin: pl.Out[pl.Tensor[[EP, GROUP_QUERY, ROPE_DIM], pl.BF16]],
-    logit_row_indices: pl.Out[pl.Tensor[[EP, MAX_LOGIT_ROWS], pl.INT32]],
+    meta: pl.Array[EP, pl.Tensor[[LEASES_DYN, 6], pl.INT32]],
+    full_cos: pl.Array[EP, pl.Tensor[[POSITIONS_DYN, ROPE_DIM], pl.BF16]],
+    full_sin: pl.Array[EP, pl.Tensor[[POSITIONS_DYN, ROPE_DIM], pl.BF16]],
+    tail_selectors: pl.Out[pl.Array[EP, pl.Tensor[[BATCH, 4], pl.INT32]]],
+    num_sampled: pl.Out[pl.Array[EP, pl.Tensor[[BATCH], pl.INT32]]],
+    last_sampled: pl.Out[pl.Array[EP, pl.Tensor[[BATCH], pl.INT64]]],
+    anchor_positions: pl.Out[pl.Array[EP, pl.Tensor[[BATCH], pl.INT32]]],
+    block_tables: pl.Out[pl.Array[EP, pl.Tensor[[3, BATCH, TABLE_DEPTH], pl.INT32]]],
+    context_group_position_ids: pl.Out[pl.Array[EP, pl.Tensor[[CONTEXT], pl.INT32]]],
+    context_group_slot_mapping: pl.Out[pl.Array[EP, pl.Tensor[[3, CONTEXT], pl.INT64]]],
+    context_group_freqs_cos: pl.Out[pl.Array[EP, pl.Tensor[[CONTEXT, ROPE_DIM], pl.BF16]]],
+    context_group_freqs_sin: pl.Out[pl.Array[EP, pl.Tensor[[CONTEXT, ROPE_DIM], pl.BF16]]],
+    query_group_position_ids: pl.Out[pl.Array[EP, pl.Tensor[[GROUP_QUERY], pl.INT32]]],
+    query_group_slot_mapping: pl.Out[pl.Array[EP, pl.Tensor[[3, GROUP_QUERY], pl.INT64]]],
+    query_freqs_cos: pl.Out[pl.Array[EP, pl.Tensor[[QUERY, ROPE_DIM], pl.BF16]]],
+    query_freqs_sin: pl.Out[pl.Array[EP, pl.Tensor[[QUERY, ROPE_DIM], pl.BF16]]],
+    query_group_freqs_cos: pl.Out[pl.Array[EP, pl.Tensor[[GROUP_QUERY, ROPE_DIM], pl.BF16]]],
+    query_group_freqs_sin: pl.Out[pl.Array[EP, pl.Tensor[[GROUP_QUERY, ROPE_DIM], pl.BF16]]],
+    logit_row_indices: pl.Out[pl.Array[EP, pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32]]],
 ):
-    meta.bind_dynamic(1, LEASES_DYN)
-    full_cos.bind_dynamic(1, POSITIONS_DYN)
-    full_sin.bind_dynamic(1, POSITIONS_DYN)
     for rank in pl.range(pld.world_size()):
         prepare_bootstrap_metadata_rank(
             descriptors[rank],

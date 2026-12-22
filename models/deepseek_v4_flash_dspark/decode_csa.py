@@ -641,36 +641,36 @@ decode_csa_test = pl.jit(auto_scope=False)(_decode_csa)
 @pl.jit.host
 def l3_decode_csa(
     x_hc: pl.Tensor[[TP_SIZE, T_DYN, HC_MULT, D], pl.FP32],
-    hc_attn_fn: pl.Tensor[[TP_SIZE, MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[TP_SIZE, 3], pl.FP32],
-    hc_attn_base: pl.Tensor[[TP_SIZE, MIX_HC], pl.FP32],
-    attn_norm_w: pl.Tensor[[TP_SIZE, D], pl.BF16],
-    wq_a: pl.Tensor[[TP_SIZE, D, Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[TP_SIZE, Q_LORA, H * HEAD_DIM], pl.INT8],
-    wq_b_scale: pl.Tensor[[TP_SIZE, H * HEAD_DIM], pl.FP32],
-    wkv: pl.Tensor[[TP_SIZE, D, HEAD_DIM], pl.BF16],
-    gamma_cq: pl.Tensor[[TP_SIZE, Q_LORA], pl.BF16],
-    gamma_ckv: pl.Tensor[[TP_SIZE, HEAD_DIM], pl.BF16],
+    hc_attn_fn: pl.Array[TP_SIZE, pl.Tensor[[MIX_HC, HC_DIM], pl.FP32]],
+    hc_attn_scale: pl.Array[TP_SIZE, pl.Tensor[[3], pl.FP32]],
+    hc_attn_base: pl.Array[TP_SIZE, pl.Tensor[[MIX_HC], pl.FP32]],
+    attn_norm_w: pl.Array[TP_SIZE, pl.Tensor[[D], pl.BF16]],
+    wq_a: pl.Array[TP_SIZE, pl.Tensor[[D, Q_LORA], pl.BF16]],
+    wq_b: pl.Array[TP_SIZE, pl.Tensor[[Q_LORA, H * HEAD_DIM], pl.INT8]],
+    wq_b_scale: pl.Array[TP_SIZE, pl.Tensor[[H * HEAD_DIM], pl.FP32]],
+    wkv: pl.Array[TP_SIZE, pl.Tensor[[D, HEAD_DIM], pl.BF16]],
+    gamma_cq: pl.Array[TP_SIZE, pl.Tensor[[Q_LORA], pl.BF16]],
+    gamma_ckv: pl.Array[TP_SIZE, pl.Tensor[[HEAD_DIM], pl.BF16]],
     freqs_cos: pl.Tensor[[TP_SIZE, T_DYN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[TP_SIZE, T_DYN, ROPE_HEAD_DIM], pl.BF16],
     cmp_freqs_cos: pl.Tensor[[TP_SIZE, KV_T_DYN, ROPE_HEAD_DIM], pl.BF16],
     cmp_freqs_sin: pl.Tensor[[TP_SIZE, KV_T_DYN, ROPE_HEAD_DIM], pl.BF16],
-    cmp_wkv: pl.Tensor[[TP_SIZE, MAIN_OUT_DIM, D], pl.BF16],
-    cmp_wgate: pl.Tensor[[TP_SIZE, MAIN_OUT_DIM, D], pl.BF16],
-    cmp_ape: pl.Tensor[[TP_SIZE, COMPRESS_RATIO, MAIN_OUT_DIM], pl.FP32],
-    cmp_norm_w: pl.Tensor[[TP_SIZE, HEAD_DIM], pl.BF16],
-    compress_state_block_table: pl.Tensor[[TP_SIZE, KV_B_DYN, MAIN_STATE_MAX_BLOCKS], pl.INT32],
-    idx_wq_b: pl.Tensor[[TP_SIZE, Q_LORA, IDX_N_HEADS * IDX_HEAD_DIM], pl.INT8],
-    idx_wq_b_scale: pl.Tensor[[TP_SIZE, IDX_N_HEADS * IDX_HEAD_DIM], pl.FP32],
-    weights_proj: pl.Tensor[[TP_SIZE, D, IDX_N_HEADS], pl.BF16],
-    hadamard_idx: pl.Tensor[[TP_SIZE, IDX_HEAD_DIM, IDX_HEAD_DIM], pl.BF16],
-    inner_wkv: pl.Tensor[[TP_SIZE, INNER_OUT_DIM, D], pl.BF16],
-    inner_wgate: pl.Tensor[[TP_SIZE, INNER_OUT_DIM, D], pl.BF16],
-    inner_ape: pl.Tensor[[TP_SIZE, COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32],
-    inner_norm_w: pl.Tensor[[TP_SIZE, IDX_HEAD_DIM], pl.BF16],
-    inner_compress_state_block_table: pl.Tensor[[TP_SIZE, KV_B_DYN, INNER_STATE_MAX_BLOCKS], pl.INT32],
-    cmp_block_table: pl.Tensor[[TP_SIZE, B_DYN, CMP_MAX_BLOCKS], pl.INT32],
-    idx_block_table: pl.Tensor[[TP_SIZE, B_DYN, IDX_MAX_BLOCKS], pl.INT32],
+    cmp_wkv: pl.Array[TP_SIZE, pl.Tensor[[MAIN_OUT_DIM, D], pl.BF16]],
+    cmp_wgate: pl.Array[TP_SIZE, pl.Tensor[[MAIN_OUT_DIM, D], pl.BF16]],
+    cmp_ape: pl.Array[TP_SIZE, pl.Tensor[[COMPRESS_RATIO, MAIN_OUT_DIM], pl.FP32]],
+    cmp_norm_w: pl.Array[TP_SIZE, pl.Tensor[[HEAD_DIM], pl.BF16]],
+    compress_state_block_table: pl.Array[TP_SIZE, pl.Tensor[[KV_B_DYN, MAIN_STATE_MAX_BLOCKS], pl.INT32]],
+    idx_wq_b: pl.Array[TP_SIZE, pl.Tensor[[Q_LORA, IDX_N_HEADS * IDX_HEAD_DIM], pl.INT8]],
+    idx_wq_b_scale: pl.Array[TP_SIZE, pl.Tensor[[IDX_N_HEADS * IDX_HEAD_DIM], pl.FP32]],
+    weights_proj: pl.Array[TP_SIZE, pl.Tensor[[D, IDX_N_HEADS], pl.BF16]],
+    hadamard_idx: pl.Array[TP_SIZE, pl.Tensor[[IDX_HEAD_DIM, IDX_HEAD_DIM], pl.BF16]],
+    inner_wkv: pl.Array[TP_SIZE, pl.Tensor[[INNER_OUT_DIM, D], pl.BF16]],
+    inner_wgate: pl.Array[TP_SIZE, pl.Tensor[[INNER_OUT_DIM, D], pl.BF16]],
+    inner_ape: pl.Array[TP_SIZE, pl.Tensor[[COMPRESS_RATIO, INNER_OUT_DIM], pl.FP32]],
+    inner_norm_w: pl.Array[TP_SIZE, pl.Tensor[[IDX_HEAD_DIM], pl.BF16]],
+    inner_compress_state_block_table: pl.Array[TP_SIZE, pl.Tensor[[KV_B_DYN, INNER_STATE_MAX_BLOCKS], pl.INT32]],
+    cmp_block_table: pl.Array[TP_SIZE, pl.Tensor[[B_DYN, CMP_MAX_BLOCKS], pl.INT32]],
+    idx_block_table: pl.Array[TP_SIZE, pl.Tensor[[B_DYN, IDX_MAX_BLOCKS], pl.INT32]],
     ori_slot_mapping: pl.Tensor[[TP_SIZE, KV_T_DYN], pl.INT64],
     window_swa_indices: pl.Tensor[[TP_SIZE, T_DYN, WIN], pl.INT32],
     window_swa_lens: pl.Tensor[[TP_SIZE, T_DYN], pl.INT32],
@@ -681,16 +681,16 @@ def l3_decode_csa(
     position_ids_local: pl.Tensor[[TP_SIZE, T_DYN], pl.INT32],
     position_ids: pl.Tensor[[TP_SIZE, KV_T_DYN], pl.INT32],
     kv_seq_lens: pl.Tensor[[TP_SIZE, B_DYN], pl.INT32],
-    attn_sink: pl.Tensor[[TP_SIZE, H], pl.FP32],
-    wo_a: pl.Tensor[[TP_SIZE, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16],
-    wo_b: pl.Tensor[[TP_SIZE, LOCAL_O_GROUPS, D, O_LORA], pl.INT8],
-    wo_b_scale: pl.Tensor[[TP_SIZE, D], pl.FP32],
-    compress_state: pl.InOut[pl.Tensor[[TP_SIZE, MAIN_STATE_BLOCK_NUM_DYN, MAIN_STATE_BLOCK_SIZE, MAIN_STATE_DIM], pl.FP32]],
-    inner_compress_state: pl.InOut[pl.Tensor[[TP_SIZE, INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32]],
-    kv_cache: pl.InOut[pl.Tensor[[TP_SIZE, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    cmp_kv: pl.InOut[pl.Tensor[[TP_SIZE, CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    idx_kv_cache: pl.InOut[pl.Tensor[[TP_SIZE, IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]],
-    idx_kv_scale: pl.InOut[pl.Tensor[[TP_SIZE, IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, 1], pl.FP32]],
+    attn_sink: pl.Array[TP_SIZE, pl.Tensor[[H], pl.FP32]],
+    wo_a: pl.Array[TP_SIZE, pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16]],
+    wo_b: pl.Array[TP_SIZE, pl.Tensor[[LOCAL_O_GROUPS, D, O_LORA], pl.INT8]],
+    wo_b_scale: pl.Array[TP_SIZE, pl.Tensor[[D], pl.FP32]],
+    compress_state: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[MAIN_STATE_BLOCK_NUM_DYN, MAIN_STATE_BLOCK_SIZE, MAIN_STATE_DIM], pl.FP32]]],
+    inner_compress_state: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[INNER_STATE_BLOCK_NUM_DYN, INNER_STATE_BLOCK_SIZE, INNER_STATE_DIM], pl.FP32]]],
+    kv_cache: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]]],
+    cmp_kv: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[CMP_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]]],
+    idx_kv_cache: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, IDX_HEAD_DIM], pl.INT8]]],
+    idx_kv_scale: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[IDX_CACHE_BLOCK_NUM_DYN, BLOCK_SIZE, 1, 1], pl.FP32]]],
     x_out: pl.Out[pl.Tensor[[TP_SIZE, T_DYN, HC_MULT, D], pl.FP32]],
     local_t: pl.Scalar[pl.INT32],
 ) -> None:
@@ -700,16 +700,6 @@ def l3_decode_csa(
     freqs_sin.bind_dynamic(1, T_DYN)
     cmp_freqs_cos.bind_dynamic(1, KV_T_DYN)
     cmp_freqs_sin.bind_dynamic(1, KV_T_DYN)
-    compress_state.bind_dynamic(1, MAIN_STATE_BLOCK_NUM_DYN)
-    compress_state_block_table.bind_dynamic(1, KV_B_DYN)
-    inner_compress_state.bind_dynamic(1, INNER_STATE_BLOCK_NUM_DYN)
-    inner_compress_state_block_table.bind_dynamic(1, KV_B_DYN)
-    kv_cache.bind_dynamic(1, ORI_BLOCK_NUM_DYN)
-    cmp_kv.bind_dynamic(1, CMP_BLOCK_NUM_DYN)
-    cmp_block_table.bind_dynamic(1, B_DYN)
-    idx_kv_cache.bind_dynamic(1, IDX_CACHE_BLOCK_NUM_DYN)
-    idx_kv_scale.bind_dynamic(1, IDX_CACHE_BLOCK_NUM_DYN)
-    idx_block_table.bind_dynamic(1, B_DYN)
     ori_slot_mapping.bind_dynamic(1, KV_T_DYN)
     window_swa_indices.bind_dynamic(1, T_DYN)
     window_swa_lens.bind_dynamic(1, T_DYN)

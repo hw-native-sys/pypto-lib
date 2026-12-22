@@ -378,27 +378,27 @@ decode_swa_test = pl.jit(auto_scope=False)(_decode_swa)
 @pl.jit.host
 def l3_decode_swa(
     x_hc: pl.Tensor[[TP_SIZE, T_DYN, HC_MULT, D], pl.FP32],
-    hc_attn_fn: pl.Tensor[[TP_SIZE, MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[TP_SIZE, 3], pl.FP32],
-    hc_attn_base: pl.Tensor[[TP_SIZE, MIX_HC], pl.FP32],
-    attn_norm_w: pl.Tensor[[TP_SIZE, D], pl.BF16],
-    wq_a: pl.Tensor[[TP_SIZE, D, Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[TP_SIZE, Q_LORA, H * HEAD_DIM], pl.INT8],
-    wq_b_scale: pl.Tensor[[TP_SIZE, H * HEAD_DIM], pl.FP32],
-    wkv: pl.Tensor[[TP_SIZE, D, HEAD_DIM], pl.BF16],
-    gamma_cq: pl.Tensor[[TP_SIZE, Q_LORA], pl.BF16],
-    gamma_ckv: pl.Tensor[[TP_SIZE, HEAD_DIM], pl.BF16],
+    hc_attn_fn: pl.Array[TP_SIZE, pl.Tensor[[MIX_HC, HC_DIM], pl.FP32]],
+    hc_attn_scale: pl.Array[TP_SIZE, pl.Tensor[[3], pl.FP32]],
+    hc_attn_base: pl.Array[TP_SIZE, pl.Tensor[[MIX_HC], pl.FP32]],
+    attn_norm_w: pl.Array[TP_SIZE, pl.Tensor[[D], pl.BF16]],
+    wq_a: pl.Array[TP_SIZE, pl.Tensor[[D, Q_LORA], pl.BF16]],
+    wq_b: pl.Array[TP_SIZE, pl.Tensor[[Q_LORA, H * HEAD_DIM], pl.INT8]],
+    wq_b_scale: pl.Array[TP_SIZE, pl.Tensor[[H * HEAD_DIM], pl.FP32]],
+    wkv: pl.Array[TP_SIZE, pl.Tensor[[D, HEAD_DIM], pl.BF16]],
+    gamma_cq: pl.Array[TP_SIZE, pl.Tensor[[Q_LORA], pl.BF16]],
+    gamma_ckv: pl.Array[TP_SIZE, pl.Tensor[[HEAD_DIM], pl.BF16]],
     freqs_cos: pl.Tensor[[TP_SIZE, T_DYN, ROPE_HEAD_DIM], pl.BF16],
     freqs_sin: pl.Tensor[[TP_SIZE, T_DYN, ROPE_HEAD_DIM], pl.BF16],
     swa_slot_mapping: pl.Tensor[[TP_SIZE, KV_T_DYN], pl.INT64],
     swa_indices: pl.Tensor[[TP_SIZE, T_DYN, WIN], pl.INT32],
     swa_lens: pl.Tensor[[TP_SIZE, T_DYN], pl.INT32],
     position_ids: pl.Tensor[[TP_SIZE, T_DYN], pl.INT32],
-    attn_sink: pl.Tensor[[TP_SIZE, H], pl.FP32],
-    wo_a: pl.Tensor[[TP_SIZE, LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16],
-    wo_b: pl.Tensor[[TP_SIZE, LOCAL_O_GROUPS, D, O_LORA], pl.INT8],
-    wo_b_scale: pl.Tensor[[TP_SIZE, D], pl.FP32],
-    kv_cache: pl.InOut[pl.Tensor[[TP_SIZE, ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
+    attn_sink: pl.Array[TP_SIZE, pl.Tensor[[H], pl.FP32]],
+    wo_a: pl.Array[TP_SIZE, pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.BF16]],
+    wo_b: pl.Array[TP_SIZE, pl.Tensor[[LOCAL_O_GROUPS, D, O_LORA], pl.INT8]],
+    wo_b_scale: pl.Array[TP_SIZE, pl.Tensor[[D], pl.FP32]],
+    kv_cache: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[ORI_BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]]],
     x_out: pl.Out[pl.Tensor[[TP_SIZE, T_DYN, HC_MULT, D], pl.FP32]],
     local_t: pl.Scalar[pl.INT32],
 ) -> None:
@@ -406,7 +406,6 @@ def l3_decode_swa(
     x_hc.bind_dynamic(1, T_DYN)
     freqs_cos.bind_dynamic(1, T_DYN)
     freqs_sin.bind_dynamic(1, T_DYN)
-    kv_cache.bind_dynamic(1, ORI_BLOCK_NUM_DYN)
     swa_slot_mapping.bind_dynamic(1, KV_T_DYN)
     swa_indices.bind_dynamic(1, T_DYN)
     swa_lens.bind_dynamic(1, T_DYN)

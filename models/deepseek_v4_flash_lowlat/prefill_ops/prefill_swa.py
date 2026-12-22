@@ -592,46 +592,36 @@ def prefill_attention_swa_cp_test(
 
 @pl.jit.host
 def l3_prefill_attention_swa_cp(
-    x_hc_full: pl.Tensor[[TP_SIZE, CP_KV_T_DYN, HC_MULT, D], pl.FP32],
-    hc_attn_fn: pl.Tensor[[TP_SIZE, MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[TP_SIZE, 3], pl.FP32],
-    hc_attn_base: pl.Tensor[[TP_SIZE, MIX_HC], pl.FP32],
-    attn_norm_w: pl.Tensor[[TP_SIZE, D], pl.BF16],
-    wq_a: pl.Tensor[[TP_SIZE, D, Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[TP_SIZE, Q_LORA, H * HEAD_DIM], pl.INT8],
-    wq_b_scale: pl.Tensor[[TP_SIZE, H * HEAD_DIM], pl.FP32],
-    wkv: pl.Tensor[[TP_SIZE, D, HEAD_DIM], pl.BF16],
-    gamma_cq: pl.Tensor[[TP_SIZE, Q_LORA], pl.BF16],
-    gamma_ckv: pl.Tensor[[TP_SIZE, HEAD_DIM], pl.BF16],
-    freqs_cos: pl.Tensor[[TP_SIZE, CP_KV_T_DYN, ROPE_HEAD_DIM], pl.BF16],
-    freqs_sin: pl.Tensor[[TP_SIZE, CP_KV_T_DYN, ROPE_HEAD_DIM], pl.BF16],
-    block_table: pl.Tensor[[TP_SIZE, REQUESTS_DYN, BLOCK_TABLE_BLOCKS], pl.INT32],
-    ori_slot_mapping_full: pl.Tensor[[TP_SIZE, CP_KV_T_DYN], pl.INT64],
-    position_ids_local: pl.Tensor[[TP_SIZE, CP_Q_T_DYN], pl.INT32],
-    position_ids_full: pl.Tensor[[TP_SIZE, CP_KV_T_DYN], pl.INT32],
-    local_request_ids: pl.Tensor[[TP_SIZE, CP_Q_T_DYN], pl.INT32],
-    attn_sink: pl.Tensor[[TP_SIZE, H], pl.FP32],
-    wo_a: pl.Tensor[[TP_SIZE, O_PROJ_LOCAL_GROUPS, O_LORA, O_GROUP_IN], pl.BF16],
-    wo_b: pl.Tensor[[TP_SIZE, O_PROJ_LOCAL_GROUPS, D, O_LORA], pl.INT8],
-    wo_b_scale: pl.Tensor[[TP_SIZE, D], pl.FP32],
-    projection_peers: pl.Tensor[[TP_SIZE, 3, PROJECTION_RANKS], pl.INT32],
-    projection_epoch_bases: pl.Tensor[[TP_SIZE, PROJECTION_KINDS], pl.INT32],
-    causal_epoch_bases: pl.Tensor[[TP_SIZE, 1], pl.INT32],
-    causal_query_start_loc: pl.Tensor[[TP_SIZE, CAUSAL_QUERY_START_LOC_DYN], pl.INT32],
-    kv_cache: pl.InOut[pl.Tensor[[TP_SIZE, BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]],
-    x_out_full: pl.Out[pl.Tensor[[TP_SIZE, CP_KV_T_DYN, HC_MULT, D], pl.FP32]],
+    x_hc_full: pl.Array[TP_SIZE, pl.Tensor[[CP_KV_T_DYN, HC_MULT, D], pl.FP32]],
+    hc_attn_fn: pl.Array[TP_SIZE, pl.Tensor[[MIX_HC, HC_DIM], pl.FP32]],
+    hc_attn_scale: pl.Array[TP_SIZE, pl.Tensor[[3], pl.FP32]],
+    hc_attn_base: pl.Array[TP_SIZE, pl.Tensor[[MIX_HC], pl.FP32]],
+    attn_norm_w: pl.Array[TP_SIZE, pl.Tensor[[D], pl.BF16]],
+    wq_a: pl.Array[TP_SIZE, pl.Tensor[[D, Q_LORA], pl.BF16]],
+    wq_b: pl.Array[TP_SIZE, pl.Tensor[[Q_LORA, H * HEAD_DIM], pl.INT8]],
+    wq_b_scale: pl.Array[TP_SIZE, pl.Tensor[[H * HEAD_DIM], pl.FP32]],
+    wkv: pl.Array[TP_SIZE, pl.Tensor[[D, HEAD_DIM], pl.BF16]],
+    gamma_cq: pl.Array[TP_SIZE, pl.Tensor[[Q_LORA], pl.BF16]],
+    gamma_ckv: pl.Array[TP_SIZE, pl.Tensor[[HEAD_DIM], pl.BF16]],
+    freqs_cos: pl.Array[TP_SIZE, pl.Tensor[[CP_KV_T_DYN, ROPE_HEAD_DIM], pl.BF16]],
+    freqs_sin: pl.Array[TP_SIZE, pl.Tensor[[CP_KV_T_DYN, ROPE_HEAD_DIM], pl.BF16]],
+    block_table: pl.Array[TP_SIZE, pl.Tensor[[REQUESTS_DYN, BLOCK_TABLE_BLOCKS], pl.INT32]],
+    ori_slot_mapping_full: pl.Array[TP_SIZE, pl.Tensor[[CP_KV_T_DYN], pl.INT64]],
+    position_ids_local: pl.Array[TP_SIZE, pl.Tensor[[CP_Q_T_DYN], pl.INT32]],
+    position_ids_full: pl.Array[TP_SIZE, pl.Tensor[[CP_KV_T_DYN], pl.INT32]],
+    local_request_ids: pl.Array[TP_SIZE, pl.Tensor[[CP_Q_T_DYN], pl.INT32]],
+    attn_sink: pl.Array[TP_SIZE, pl.Tensor[[H], pl.FP32]],
+    wo_a: pl.Array[TP_SIZE, pl.Tensor[[O_PROJ_LOCAL_GROUPS, O_LORA, O_GROUP_IN], pl.BF16]],
+    wo_b: pl.Array[TP_SIZE, pl.Tensor[[O_PROJ_LOCAL_GROUPS, D, O_LORA], pl.INT8]],
+    wo_b_scale: pl.Array[TP_SIZE, pl.Tensor[[D], pl.FP32]],
+    projection_peers: pl.Array[TP_SIZE, pl.Tensor[[3, PROJECTION_RANKS], pl.INT32]],
+    projection_epoch_bases: pl.Array[TP_SIZE, pl.Tensor[[PROJECTION_KINDS], pl.INT32]],
+    causal_epoch_bases: pl.Array[TP_SIZE, pl.Tensor[[1], pl.INT32]],
+    causal_query_start_loc: pl.Array[TP_SIZE, pl.Tensor[[CAUSAL_QUERY_START_LOC_DYN], pl.INT32]],
+    kv_cache: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[BLOCK_NUM_DYN, BLOCK_SIZE, 1, HEAD_DIM], pl.BF16]]],
+    x_out_full: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[CP_KV_T_DYN, HC_MULT, D], pl.FP32]]],
 ):
     """Launch one CP group's SWA block, one child per rank."""
-    x_hc_full.bind_dynamic(1, CP_KV_T_DYN)
-    freqs_cos.bind_dynamic(1, CP_KV_T_DYN)
-    freqs_sin.bind_dynamic(1, CP_KV_T_DYN)
-    kv_cache.bind_dynamic(1, BLOCK_NUM_DYN)
-    block_table.bind_dynamic(1, REQUESTS_DYN)
-    ori_slot_mapping_full.bind_dynamic(1, CP_KV_T_DYN)
-    position_ids_local.bind_dynamic(1, CP_Q_T_DYN)
-    position_ids_full.bind_dynamic(1, CP_KV_T_DYN)
-    local_request_ids.bind_dynamic(1, CP_Q_T_DYN)
-    x_out_full.bind_dynamic(1, CP_KV_T_DYN)
 
     gather_window_buf = pld.alloc_window_buffer([PREFILL_GROUP_CAP, D], dtype=pl.BF16)
     gather_signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)

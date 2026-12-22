@@ -67,16 +67,12 @@ def extract_prefill_tail_rank(
 @pl.jit.host
 def l3_extract_prefill_tail(
     selectors: pl.Tensor[[EP, 4], pl.INT32],
-    state_meta: pl.Tensor[[EP, LEASES_DYN, META_WIDTH], pl.INT32],
-    tail: pl.Tensor[[EP, LEASES_DYN, TAIL_ROWS, MAIN_DIM], pl.BF16],
-    positions: pl.Tensor[[EP, LEASES_DYN, TAIL_ROWS], pl.INT32],
-    hidden: pl.Out[pl.Tensor[[EP, LOCAL_ROWS_DYN, MAIN_DIM], pl.BF16]],
+    state_meta: pl.Array[EP, pl.Tensor[[LEASES_DYN, META_WIDTH], pl.INT32]],
+    tail: pl.Array[EP, pl.Tensor[[LEASES_DYN, TAIL_ROWS, MAIN_DIM], pl.BF16]],
+    positions: pl.Array[EP, pl.Tensor[[LEASES_DYN, TAIL_ROWS], pl.INT32]],
+    hidden: pl.Out[pl.Array[EP, pl.Tensor[[LOCAL_ROWS_DYN, MAIN_DIM], pl.BF16]]],
 ):
     """Feed ring-backed context to the existing drafter target-hidden ABI."""
-    state_meta.bind_dynamic(1, LEASES_DYN)
-    tail.bind_dynamic(1, LEASES_DYN)
-    positions.bind_dynamic(1, LEASES_DYN)
-    hidden.bind_dynamic(1, LOCAL_ROWS_DYN)
     for rank in pl.range(pld.world_size()):
         extract_prefill_tail_rank(
             selectors[rank], state_meta[rank], tail[rank], positions[rank], hidden[rank], rank % TP,
@@ -126,16 +122,12 @@ def extract_prefill_tails_rank(
 
 @pl.jit.host
 def l3_extract_prefill_tails(
-    selectors: pl.Tensor[[EP, BOOTSTRAP_BATCH, 4], pl.INT32],
-    state_meta: pl.Tensor[[EP, LEASES_DYN, META_WIDTH], pl.INT32],
-    tail: pl.Tensor[[EP, LEASES_DYN, TAIL_ROWS, MAIN_DIM], pl.BF16],
-    positions: pl.Tensor[[EP, LEASES_DYN, TAIL_ROWS], pl.INT32],
-    hidden: pl.Out[pl.Tensor[[EP, LOCAL_ROWS_DYN, MAIN_DIM], pl.BF16]],
+    selectors: pl.Array[EP, pl.Tensor[[BOOTSTRAP_BATCH, 4], pl.INT32]],
+    state_meta: pl.Array[EP, pl.Tensor[[LEASES_DYN, META_WIDTH], pl.INT32]],
+    tail: pl.Array[EP, pl.Tensor[[LEASES_DYN, TAIL_ROWS, MAIN_DIM], pl.BF16]],
+    positions: pl.Array[EP, pl.Tensor[[LEASES_DYN, TAIL_ROWS], pl.INT32]],
+    hidden: pl.Out[pl.Array[EP, pl.Tensor[[LOCAL_ROWS_DYN, MAIN_DIM], pl.BF16]]],
 ):
-    state_meta.bind_dynamic(1, LEASES_DYN)
-    tail.bind_dynamic(1, LEASES_DYN)
-    positions.bind_dynamic(1, LEASES_DYN)
-    hidden.bind_dynamic(1, LOCAL_ROWS_DYN)
     for rank in pl.range(pld.world_size()):
         extract_prefill_tails_rank(
             selectors[rank], state_meta[rank], tail[rank], positions[rank], hidden[rank], rank % TP,
@@ -275,17 +267,13 @@ def capture_prefill_tail_rank(
 @pl.jit.host
 def l3_capture_prefill_tail(
     descriptors: pl.Tensor[[EP, REQUESTS_DYN, DESCRIPTOR_WIDTH], pl.INT32],
-    state_meta: pl.Tensor[[EP, LEASES_DYN, META_WIDTH], pl.INT32],
-    hidden_local: pl.Tensor[[EP, LOCAL_ROWS_DYN, MAIN_DIM], pl.BF16],
-    tail: pl.InOut[pl.Tensor[[EP, LEASES_DYN, TAIL_ROWS, MAIN_DIM], pl.BF16]],
-    positions: pl.InOut[pl.Tensor[[EP, LEASES_DYN, TAIL_ROWS], pl.INT32]],
+    state_meta: pl.Array[EP, pl.Tensor[[LEASES_DYN, META_WIDTH], pl.INT32]],
+    hidden_local: pl.Array[EP, pl.Tensor[[LOCAL_ROWS_DYN, MAIN_DIM], pl.BF16]],
+    tail: pl.InOut[pl.Array[EP, pl.Tensor[[LEASES_DYN, TAIL_ROWS, MAIN_DIM], pl.BF16]]],
+    positions: pl.InOut[pl.Array[EP, pl.Tensor[[LEASES_DYN, TAIL_ROWS], pl.INT32]]],
 ):
     """Capture every TP group's local prefill taps into replicated lease rings."""
     descriptors.bind_dynamic(1, REQUESTS_DYN)
-    state_meta.bind_dynamic(1, LEASES_DYN)
-    hidden_local.bind_dynamic(1, LOCAL_ROWS_DYN)
-    tail.bind_dynamic(1, LEASES_DYN)
-    positions.bind_dynamic(1, LEASES_DYN)
     window_buffer = pld.alloc_window_buffer([GROUP_CAP, MAIN_DIM], dtype=pl.BF16)
     signal_buffer = pld.alloc_window_buffer([TP, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
