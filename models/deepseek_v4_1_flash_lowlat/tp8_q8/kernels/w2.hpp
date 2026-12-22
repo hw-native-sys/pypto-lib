@@ -335,12 +335,18 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
     // pair of L0B loads. The standalone entry fills every L1 page.
     constexpr int Piece = 288 * N / 2;
     constexpr int Blank = Table + 256;
+    static_assert(Blank + 32 * N <= 240 * 1024);
 #ifdef W2_SEED_PAIR
     static_assert(Depth == 6 && Expand == up::Expand && L1B == 0 && RawPitch == 16384);
     const bool seeded = slots >= 2 && col < 4 * slots + (slots + 1) / 2;
+    static_assert(Piece == up::DownPiece && up::DownPitch + Piece == B);
+    constexpr int Pitch = up::DownPitch;
+    const bool sent = slots >= up::FirstPush;
+#else
+    constexpr int Pitch = B / 2;
+    constexpr bool sent = false;
 #endif
-    static_assert(Blank + 32 * N <= 240 * 1024);
-    if (lane == 1 && slots > 0) {
+    if (lane == 1 && slots > 0 && !sent) {
         __VEC_SCOPE__ {
             vector_u8 z;
             auto mask = pset_b8(PAT_ALL);
@@ -418,7 +424,7 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
                 int ring = k % Depth;
 #endif
                 int half = k % 2;
-                int dest = Expand + half * B / 2;
+                int dest = Expand + half * Pitch;
                 take<PIPE_MTE2, PIPE_V>(ring);
                 if (k >= 2)
                     take<PIPE_MTE3, PIPE_V>(half);
@@ -428,11 +434,15 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
                     unpack<Piece>((row)DOWN_RAW(ring), (row)Table, (row)dest);
                 if (k + Depth < slots)
                     signal<PIPE_V, PIPE_MTE2>(ring);
-                order<PIPE_V, PIPE_MTE3>();
-                if (k >= Depth)
-                    wait_intra_block(PIPE_MTE3, ring);
-                copy_ubuf_to_cbuf((block)(L1B + ring * B + lane * Piece), (row)dest, 0, 1, Piece / 32, 0, 0);
-                set_intra_block(PIPE_MTE3, ring);
+                // Return both credits at the usual point, even for the
+                // first pair of weight halves already in L1.
+                if (k || !sent) {
+                    order<PIPE_V, PIPE_MTE3>();
+                    if (k >= Depth)
+                        wait_intra_block(PIPE_MTE3, ring);
+                    copy_ubuf_to_cbuf((block)(L1B + ring * B + lane * Piece), (row)dest, 0, 1, Piece / 32, 0, 0);
+                    set_intra_block(PIPE_MTE3, ring);
+                }
                 if (k + 2 < slots)
                     signal<PIPE_MTE3, PIPE_V>(half);
 #ifdef STACK_LOCAL_FOLD

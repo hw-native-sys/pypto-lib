@@ -612,16 +612,37 @@ __aicore__ inline void activate(int job, int jobs, int id, bytes y, bytes sy, in
 // The last W13 activation uses Pair, Hidden and Data above both
 // expansion buffers. Reclaim buffer zero as two independent W2 tiles
 // during the final W13 FIX. Each W2 lane owns 45 live fractals.
-__aicore__ inline void seed_down() {
-    constexpr int Stride = 320 * 160, Piece = 288 * 160 / 2;
-    static_assert(Expand == 6 * 16384 && Stride <= Chunk / 2);
-    static_assert(Depth == 3 && PerJob == 5);
-    // Wait for both packed reads and the last W13 copy from buffer zero.
-    take<PIPE_MTE2, PIPE_V>(7);
+// At 15 active slots every group has a W13 job and both packed
+// W2 inputs. Smaller waves keep the ordinary W2 publication path.
+constexpr int FirstPush = 15;
+constexpr int DownPiece = 288 * 160 / 2, DownPitch = DownPiece + 32 * 160;
+static_assert(DownPiece + DownPitch == 320 * 160 && DownPiece + DownPitch <= Chunk / 2);
+__aicore__ inline void seed_down(int lane, bool send) {
+    static_assert(Expand == 6 * 16384 && Depth == 3 && PerJob == 5);
     take<PIPE_MTE3, PIPE_V>(7);
-#pragma unroll
-    for (int k = 0; k < 2; ++k)
-        unpack<Piece>((row)(uint64_t)(Raw + k * 16384), (row)Table, (row)(uint64_t)(Expand + k * Stride / 2));
+    // Keep the zero strip contiguous with the second sibling's bytes.
+    // The other predecoded input starts just beyond that strip.
+    if (send && lane) {
+        __VEC_SCOPE__ {
+            vector_u8 z;
+            auto mask = pset_b8(PAT_ALL);
+            vbr(z, (uint8_t)0);
+            for (uint16_t i = 0; i < 20; ++i)
+                vsts(z, (row)(Expand + DownPiece), i * 256, NORM_B8, mask);
+        }
+    }
+    take<PIPE_MTE2, PIPE_V>(7);
+    unpack<DownPiece>((row)Raw, (row)Table, (row)Expand);
+    if (send) {
+        // FIX 12 follows the last W13 read of the full L1 B ring.
+        // Post tag zero on the same pipe as the payload and zero tail.
+        wait_intra_block(PIPE_MTE3, 12);
+        order<PIPE_V, PIPE_MTE3>(3);
+        copy_ubuf_to_cbuf((block)(uint64_t)(lane * DownPiece), (row)Expand, 0, 1,
+                          (lane ? DownPitch : DownPiece) / 32, 0, 0);
+        set_intra_block(PIPE_MTE3, 0);
+    }
+    unpack<DownPiece>((row)(Raw + 16384), (row)Table, (row)(Expand + DownPitch));
 }
 #endif
 template <bool routed = false>
@@ -828,8 +849,9 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
         }
     }
 #ifdef W2_SEED_PAIR
+    const bool sent = used >= FirstPush;
     if (used >= 2)
-        seed_down();
+        seed_down(lane, sent);
 #endif
     if (launches) {
 #ifdef W13_CURSOR
@@ -842,7 +864,10 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
     // Both lanes acknowledge the last W13 transfer on the same pipe
     // that writes the activation. W2 can then reuse the upper expansion
     // buffer for its shared result and its local FP4 lookup table.
-    wait_intra_block(PIPE_MTE3, 12);
+#ifdef W2_SEED_PAIR
+    if (!sent)
+#endif
+        wait_intra_block(PIPE_MTE3, 12);
     set_intra_block(PIPE_MTE3, 13);
     order<PIPE_MTE3, PIPE_V>(5);
 #else

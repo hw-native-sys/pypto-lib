@@ -26,8 +26,15 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     using namespace fast;
     int worker = get_block_idx(args);
     auto ids = arg<int32_t>(args, 6);
+#ifdef BOUND_LAYER_VIEWS
+    // All siblings have observed the slot scan on FFTS 15.
+    // The count is a one-use scalar. Read it without allocating a
+    // private cache line. The list has multiple later consumers.
+    const int used = int(ld_dev(arg<uint32_t>(args, 7), 0));
+#else
     int used = fresh_count(arg<int32_t>(args, 7));
     invalidate_list(ids, used);
+#endif
     int jobs = (4 * used + (used + 1) / 2 + 31 - worker) / 32;
     auto old = get_ctrl();
     auto y = arg(args, 13), sy = arg(args, 14);

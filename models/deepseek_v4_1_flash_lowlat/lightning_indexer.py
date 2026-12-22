@@ -14,7 +14,7 @@ from pathlib import Path
 import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
-from .config import FLASH
+from .config import FLASH, RESIDENT_Q8
 
 # model config
 INDEX_H = FLASH.index_n_heads
@@ -35,6 +35,10 @@ WORKERS = 32
 
 LI_INCLUDES = (pto_isa_include_dir(), CANN / "asc", CANN / "asc/include",
                CANN / "asc/include/basic_api", CANN / "include")
+# Only the resident scorer has one request and eight padded query rows.
+# The paged selectors and metadata retain their shared implementation.
+SCORE_SOURCE = KERNEL_DIR.parent / "tp8_q8" / "kernels" / "index_score.cpp" if RESIDENT_Q8 else LI_SOURCE
+SCORE_INCLUDES = (pto_isa_include_dir(), SCORE_SOURCE.parent) if RESIDENT_Q8 else LI_INCLUDES
 # Stage tags in the lightning_indexer.cpp task ABI.
 METADATA, ATTENTION, SCORE, POOL, SCORE_CANDIDATES = range(5)
 
@@ -50,8 +54,13 @@ def _score_prepare(
     ...
 
 
-@pl.jit.extern(core_type="mixed", aic_source=LI_SOURCE, aiv_source=LI_SOURCE,
-               dual_aiv_dispatch=True, include_dirs=LI_INCLUDES)
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=SCORE_SOURCE,
+    aiv_source=SCORE_SOURCE,
+    dual_aiv_dispatch=True,
+    include_dirs=SCORE_INCLUDES,
+)
 def _score(
     query: pl.Tensor,
     query_scale: pl.Tensor,
@@ -69,8 +78,13 @@ def _score(
     ...
 
 
-@pl.jit.extern(core_type="mixed", aic_source=LI_SOURCE, aiv_source=LI_SOURCE,
-               dual_aiv_dispatch=True, include_dirs=LI_INCLUDES)
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=SCORE_SOURCE,
+    aiv_source=SCORE_SOURCE,
+    dual_aiv_dispatch=True,
+    include_dirs=SCORE_INCLUDES,
+)
 def _score_candidates(
     query: pl.Tensor,
     query_scale: pl.Tensor,

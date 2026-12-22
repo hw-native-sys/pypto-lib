@@ -882,6 +882,10 @@ __aicore__ inline void layer(args_t frame, int group, int lane, bool first_layer
     pipe_barrier(PIPE_ALL);
     set_ctrl(ctrl);
     mark(time, 9);
+    // The compact expert list has private, read-only scalar cache
+    // lines. Discard them before W13 primes its first packets. The
+    // compact list can only be read after both siblings see FFTS 15.
+    invalidate_list(arg<int32_t>(op(frame, 17), 6), draft ? 24 : 48);
     if (group >= MixFirst) {
         ffts_cross_core_sync(PIPE_FIX, (9u << 8) | 1u);
         wait_flag_dev(PIPE_S, 9);
@@ -926,6 +930,9 @@ __aicore__ inline void layer(args_t frame, int group, int lane, bool first_layer
     if (group < MixFirst)
         set_intra_block(PIPE_S, 6);
     mark(time, 9);
+    // FFTS 14 separates the local invalidation from the scan. The
+    // list still cannot be read until its producer has released 15.
+    invalidate_list(arg<int32_t>(op(frame, 17), 6), draft ? 24 : 48);
     // Only the eight top-k producers feed the scan. The other lanes can
     // release this barrier before their own shared and HC work starts.
     if (worker >= 8)
