@@ -44,8 +44,8 @@ task would make a `[1, 1]` FP32 result -- four bytes, which is not a legal tile 
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
-from utils import _check, _report
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.utils import _check, _report
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                     # decode tokens, one per sequence
@@ -78,8 +78,11 @@ COL_REP_INV = 1.0 / COL_REP
 EARLY_RESOLVE = True
 
 
-def build_kernel(head_tile: int = HEAD_TILE):
+def build_kernel(head_tile: int = HEAD_TILE, *, heads: int = H, key_heads: int = HG):
     """The decode recurrence at a given `HEAD_TILE`; returns `(inline, jit)` forms."""
+    H = heads
+    HG = key_heads
+    GRP = H // HG
     if H % head_tile:
         raise ValueError(f"HEAD_TILE={head_tile} must divide H={H}")
     inner = head_tile * LANES
@@ -232,7 +235,7 @@ def golden_step(q, k, v, beta, g, state, rows):
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     tokens = q.shape[0]
     s = state.double().clone()
@@ -337,7 +340,7 @@ def _check_against_chunked(h: int, hg: int) -> bool:
     through six stages, the recurrent path walks them one at a time. Any disagreement
     beyond float64 regrouping is a real difference in the maths.
     """
-    import reference
+    from models.qwen3_8_27b import reference
 
     st = reference.make_inputs(CHECK_T, h, D, hg, seed=42)
     chunked = reference.delta_rule(st["q"], st["k"], st["v"], st["beta"], st["g"], CHECK_CHUNK)
@@ -359,7 +362,7 @@ def _check_against_transformers(h: int, hg: int) -> bool:
     is applied to ours here -- that scale is the one piece of the chain `reference.py`
     historically did not carry.
     """
-    import reference
+    from models.qwen3_8_27b import reference
 
     try:
         from transformers.models.qwen3_5.modeling_qwen3_5 import (
@@ -405,7 +408,7 @@ def _check_module_decode(steps: int = 128) -> bool:
 
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     try:
         from transformers.models.qwen3_5 import modeling_qwen3_5
@@ -491,7 +494,7 @@ def _check_real_weight_ranges() -> bool:
 
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     # Anchored to the repository, not the working directory: a relative path here makes
     # the check SKIP when the entry is run from this directory rather than the root, which
@@ -529,7 +532,7 @@ def _check_kernel_golden() -> bool:
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     tokens, pool_rows, row = 24, 3, 2
     gen = torch.Generator().manual_seed(7)
@@ -595,7 +598,7 @@ if __name__ == "__main__":
     import torch
     from golden import run
 
-    from utils import rel_frobenius
+    from models.qwen3_8_27b.utils import rel_frobenius
 
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")

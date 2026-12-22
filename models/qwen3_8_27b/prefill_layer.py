@@ -35,16 +35,11 @@ the mixer's own granularity, 2048 for the GDN variant and 256 for the attention 
 """
 import pypto.language as pl
 
-import gated_attention
-import gdn_block
-import mlp
-import rmsnorm
-import short_conv
-import utils
-from chunk_h import FSTATE_DYN
-from chunk_cumsum import CHUNK_TILE
-from config import KV_PAGE_SIZE, QWEN3_8_27B
-from prefill_kv_write import KVROWS_DYN
+from models.qwen3_8_27b import gated_attention, gdn_block, mlp, rmsnorm, short_conv, utils
+from models.qwen3_8_27b.chunk_h import FSTATE_DYN
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
+from models.qwen3_8_27b.config import KV_PAGE_SIZE, QWEN3_8_27B
+from models.qwen3_8_27b.prefill_kv_write import KVROWS_DYN
 
 # model config
 C = QWEN3_8_27B.hidden_size                 # the residual stream
@@ -98,12 +93,17 @@ def build_kernel(kind: str, t: int = BENCH_SEQ, rows: int = 1, inline: bool = Fa
 
 
 def build_packed_gdn_kernel(t: int, rows: int, chunk: int = CHUNK_TILE,
-                            inline: bool = False):
+                            inline: bool = False, config=QWEN3_8_27B):
     """Residual/MLP layer around the packed multi-owner GDN block."""
-    norm_in = rmsnorm.build_residual_kernel(inline=True)
-    norm_post = rmsnorm.build_residual_kernel(inline=True)
-    mixer = gdn_block.build_packed_kernel(t=t, rows=rows, chunk=chunk, inline=True)
-    op_mlp = mlp.build_kernel(t=t, inline=True)
+    C = config.hidden_size
+    INTER = config.intermediate_size
+    CQKV = config.qkv_width
+    CV = config.value_width
+    H = config.linear_num_value_heads
+    norm_in = rmsnorm.build_residual_kernel(inline=True, hidden=C)
+    norm_post = rmsnorm.build_residual_kernel(inline=True, hidden=C)
+    mixer = gdn_block.build_packed_kernel(t=t, rows=rows, chunk=chunk, inline=True, config=config)
+    op_mlp = mlp.build_kernel(t=t, hidden=C, inter=INTER, inline=True)
 
     @(pl.jit.inline if inline else pl.jit)
     def qwen3_prefill_gdn_layer_packed(
@@ -161,12 +161,17 @@ def build_packed_gdn_kernel(t: int, rows: int, chunk: int = CHUNK_TILE,
 
 
 def build_packed_attn_kernel(t: int, rows: int, max_pages: int,
-                             inline: bool = False):
+                             inline: bool = False, config=QWEN3_8_27B):
     """Residual/MLP layer around packed multi-owner full attention."""
-    norm_in = rmsnorm.build_residual_kernel(inline=True)
-    norm_post = rmsnorm.build_residual_kernel(inline=True)
-    mixer = gated_attention.build_kernel(t=t, rows=rows, max_pages=max_pages, inline=True)
-    op_mlp = mlp.build_kernel(t=t, inline=True)
+    C = config.hidden_size
+    INTER = config.intermediate_size
+    O_WIDTH = config.attention_q_width
+    KV_WIDTH = config.attention_kv_width
+    QG_WIDTH = 2 * config.attention_q_width
+    norm_in = rmsnorm.build_residual_kernel(inline=True, hidden=C)
+    norm_post = rmsnorm.build_residual_kernel(inline=True, hidden=C)
+    mixer = gated_attention.build_kernel(t=t, rows=rows, max_pages=max_pages, inline=True, config=config)
+    op_mlp = mlp.build_kernel(t=t, hidden=C, inter=INTER, inline=True)
     bias_width = 2 * gated_attention.attn_core.KV_TILE - gated_attention.attn_core.ROW_TILE
 
     @(pl.jit.inline if inline else pl.jit)
@@ -305,7 +310,7 @@ def build_tensor_specs(kind: str, t: int = BENCH_SEQ, weights: str | None = None
 # ---------------------------------------------------------------------------
 
 
-def mixer_oracle(kind: str, tensors, t: int, quant: bool, chunk: int = CHUNK_TILE):
+def mixer_oracle(kind: str, tensors, t: int, quant: bool, chunk: int = CHUNK_TILE, config=QWEN3_8_27B):
     """One mixer oracle closed over the harness's own tensors.
 
     **One weight dict serves both chains, and it is the kernel's own.** The projections are
@@ -318,7 +323,7 @@ def mixer_oracle(kind: str, tensors, t: int, quant: bool, chunk: int = CHUNK_TIL
     The GDN chain quantises the hidden states per token and nothing else, `out_proj` being
     bf16 both sides; the attention chain has two oracles and `quant` picks between them.
     """
-    import reference
+    from models.qwen3_8_27b import reference
 
     if kind == "gdn":
         w = gdn_block.block_weights(tensors)
@@ -327,7 +332,7 @@ def mixer_oracle(kind: str, tensors, t: int, quant: bool, chunk: int = CHUNK_TIL
         state_in = tensors["final_state"][row].transpose(-2, -1).contiguous().clone()
 
         def mixer(x):
-            st = reference.block(x, w, QWEN3_8_27B, chunk, quant_x=quant, quant_y=False,
+            st = reference.block(x, w, config, chunk, quant_x=quant, quant_y=False,
                                  conv_state=conv_in, state=state_in)
             conv_out = st["conv_state_out"]
             state_out = st["final_state"].transpose(-2, -1)
@@ -352,7 +357,7 @@ def mixer_oracle(kind: str, tensors, t: int, quant: bool, chunk: int = CHUNK_TIL
 
     def mixer(x):
         out, k_current, v_current = step(
-            x, w, tensors["rope_cos"], tensors["rope_sin"], QWEN3_8_27B,
+            x, w, tensors["rope_cos"], tensors["rope_sin"], config,
             prefix_k, prefix_v, return_cache=True)
         if quant:
             reference.write_kv_pages(tensors["k_pages"][layer_base:],
@@ -385,7 +390,7 @@ def golden_prefill_layer_packed(kind: str, t: int):
     """Run each packed row as an independent layer with its own initial cache."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def golden(tensors):
         reference.host_torch_setup()
@@ -495,7 +500,7 @@ def compare_packed_cache(name: str, kind: str, state_rows: tuple[int, ...]):
     def compare(actual, expected, inputs=None, **_kwargs):
         import torch
 
-        import reference
+        from models.qwen3_8_27b import reference
 
         if inputs is None:
             return False, f"{name}: missing cache ownership descriptors"
@@ -585,8 +590,8 @@ def compare_vs_floor(name: str, *, max_over_floor: float = MAX_OVER_FLOOR,
 
     `valid_rows_input` names a runtime scalar delimiting the written output prefix.
     """
-    def compare(actual, expected, inputs=None, **_kwargs):
-        truth = _TRUTH[name].double()
+    def compare(actual, expected, inputs=None, truth=None, **_kwargs):
+        truth = (_TRUTH[name] if truth is None else truth).double()
         fq = expected.double()
         dev = actual.double()
         if valid_rows_input is not None:
@@ -641,7 +646,7 @@ if __name__ == "__main__":
     import argparse
     import os
 
-    import weights
+    from models.qwen3_8_27b import weights
     from golden import run
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

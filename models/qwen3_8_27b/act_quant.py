@@ -13,9 +13,11 @@
 One token at a time, the row viewed as `[ROW_TILE, COL_TILE]`: a `[1, 1]`
 reduction result is a 4-byte tile ptoas will not allocate.
 """
+from math import gcd
+
 import pypto.language as pl
 
-from config import GDN_QUANT, QWEN3_8_27B
+from models.qwen3_8_27b.config import GDN_QUANT, QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -34,60 +36,58 @@ DEFAULT_CASES = (16, 32)
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 # tiling
-TOK_TILE = 16           # tokens per block; 16 scalar scale writes fill one 64-byte line
+TOK_TILE = 16           # tokens per tile; 16 scalar scale writes fill one 64-byte line
 COL_TILE = 128          # the activation row viewed as (INTER // COL_TILE) x COL_TILE
 
 
 ROW_TILE = INTER // COL_TILE            # the activation row's other axis
 
 
-def _qwen3_act_quant(
-    act: pl.Tensor[[T_DYN, INTER], pl.BF16],
-    act_q: pl.Out[pl.Tensor[[T_DYN, INTER], pl.INT8]],
-    act_scale: pl.Out[pl.Tensor[[1, T_DYN], pl.FP32]],
-):
-    """Any token count. A block walks one whole tile; the last one repeats its last token.
+def build_kernel(intermediate: int = INTER, *, inline: bool = False):
+    col_tile = gcd(COL_TILE, intermediate // 8)
+    ROW_TILE = intermediate // col_tile
 
-    **The block count is a ceiling and the row index is clamped**, which is what makes a
-    ragged token count correct. A floor division dropped the final partial tile silently --
-    up to `TOK_TILE - 1` tokens left with `act_q` and `act_scale` untouched, no error, which
-    is the hazard `decode_projection.check_tile` was added for on the other path. The
-    clamp costs the last tile up to 15 redundant single-token passes, 0.18% at T = 8192, and
-    every one of them recomputes a row it already wrote with the identical value: the body is
-    a pure function of its own row, so repeating it is idempotent.
+    @(pl.jit.inline if inline else pl.jit)
+    def _qwen3_act_quant(
+        act: pl.Tensor[[T_DYN, intermediate], pl.BF16],
+        act_q: pl.Out[pl.Tensor[[T_DYN, intermediate], pl.INT8]],
+        act_scale: pl.Out[pl.Tensor[[1, T_DYN], pl.FP32]],
+    ):
+        """Each worker quantizes whole token tiles, repeating the last row of a partial tile."""
+        act.bind_dynamic(0, T_DYN)
+        act_q.bind_dynamic(0, T_DYN)
+        act_scale.bind_dynamic(1, T_DYN)
+        t_dim = pl.tensor.dim(act, 0)
+        tiles = (t_dim + TOK_TILE - 1) // TOK_TILE
+        blocks = pl.min(tiles, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks, name_hint="act_quant"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            ones_col = pl.full([ROW_TILE, 8], dtype=pl.FP32, value=1.0)
+            for tile in pl.range(blk, tiles, workers):
+                t0 = tile * TOK_TILE
+                for i in pl.pipeline(TOK_TILE, stage=1):
+                    r0 = pl.min(t0 + i, t_dim - 1)
+                    act_run = pl.cast(act[r0 : r0 + 1, :], target_type=pl.FP32)
+                    act_tile = pl.reshape(act_run, [ROW_TILE, col_tile])
 
-    A full tile is untouched by this -- `t0 + i < t_dim` throughout, so the clamp is a no-op
-    and the `pl.pipeline` trip count stays compile-time, which is why the fast path keeps its
-    overlap.
-    """
-    act.bind_dynamic(0, T_DYN)
-    act_q.bind_dynamic(0, T_DYN)
-    act_scale.bind_dynamic(1, T_DYN)
-    t_dim = pl.tensor.dim(act, 0)
-    for blk in pl.spmd((t_dim + TOK_TILE - 1) // TOK_TILE, name_hint="act_quant"):
-        t0 = blk * TOK_TILE
-        ones_col = pl.full([ROW_TILE, 8], dtype=pl.FP32, value=1.0)
-        for i in pl.pipeline(TOK_TILE, stage=1):
-            r0 = pl.min(t0 + i, t_dim - 1)
-            act_run = pl.cast(act[r0 : r0 + 1, :], target_type=pl.FP32)
-            act_tile = pl.reshape(act_run, [ROW_TILE, COL_TILE])
+                    # fold the token's maximum to [1, 8], clamp it there, then
+                    # broadcast down the row axis so row_max lands it in every row
+                    col_amax = pl.reshape(pl.col_max(pl.abs(act_tile)), [col_tile // 8, 8])
+                    part_8 = pl.maximum(pl.col_max(col_amax), pl.full([1, 8], dtype=pl.FP32, value=AMAX_EPS))
+                    amax = pl.row_max(pl.col_expand_mul(ones_col, part_8))
+                    pl.write(act_scale, [0, r0], pl.read(amax, [0, 0]) / SCALE_MAX)
 
-            # fold the token's maximum to [1, 8], clamp it there, then
-            # broadcast down the row axis so row_max lands it in every row
-            col_amax = pl.reshape(pl.col_max(pl.abs(act_tile)), [COL_TILE // 8, 8])
-            part_8 = pl.maximum(pl.col_max(col_amax), pl.full([1, 8], dtype=pl.FP32, value=AMAX_EPS))
-            amax = pl.row_max(pl.col_expand_mul(ones_col, part_8))
-            pl.write(act_scale, [0, r0], pl.read(amax, [0, 0]) / SCALE_MAX)
+                    # no clamp: amax is the row's own maximum, so |a| * SCALE_MAX / amax <= 127
+                    q = pl.row_expand_mul(act_tile, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
+                    # INT32 then INT8, not FP32 straight to INT8: the direct cast rounds through
+                    # FP16, whose spacing at 127 is a sixteenth of an INT8 step, and that moves
+                    # 0.9% of the output by one step. `quant_x` carries the measurement.
+                    q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
+                    q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
+                    act_q[r0 : r0 + 1, :] = pl.reshape(q_i8, [1, intermediate])
+        return act_q, act_scale
 
-            # no clamp: amax is the row's own maximum, so |a| * SCALE_MAX / amax <= 127
-            q = pl.row_expand_mul(act_tile, pl.mul(pl.recip(amax, high_precision=True), SCALE_MAX))
-            # INT32 then INT8, not FP32 straight to INT8: the direct cast rounds through
-            # FP16, whose spacing at 127 is a sixteenth of an INT8 step, and that moves
-            # 0.9% of the output by one step. `quant_x` carries the measurement.
-            q32 = pl.cast(q, target_type=pl.INT32, mode="rint")
-            q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
-            act_q[r0 : r0 + 1, :] = pl.reshape(q_i8, [1, INTER])
-    return act_q, act_scale
+    return _qwen3_act_quant
 
 
 # Column groups the decode form splits the reduction over; see `build_fanned_kernel`.
@@ -100,7 +100,7 @@ EARLY_RESOLVE = True
 
 
 def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TOK_TILE,
-                        inline: bool = False):
+                        inline: bool = False, *, intermediate: int = INTER):
     """The decode form: the per-token reduction split across the column axis.
 
     The body above gives one task a whole token tile and walks its 16 rows with `stage=1`, so
@@ -126,8 +126,12 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
     `amax`; the clamp commutes with it; and the rescale applies the same
     `recip(amax) * SCALE_MAX` to the same values.
 
-    **`col_groups` must divide `INTER // 128 = 136`, so that every INT8 store covers whole
-    128-element groups.** A partial group was observed to write wrong values into the leading
+    The default of 17 column groups is for `intermediate=17408`. For any other width, pass
+    `col_groups` explicitly. The width must be a multiple of 128, and `col_groups` must divide
+    `intermediate // 128` so each task stores whole 128-element groups. For example,
+    `intermediate=3584, col_groups=4` gives each task seven such groups (896 columns).
+
+    A partial group was observed to write wrong values into the leading
     half of the remainder, deterministically and with no compiler diagnostic, with the errors
     at or past the last whole group in its leading `(width % 128) / 2` columns; only the INT8
     cast and store were affected, an FP32 store of the same tile being exact at the same
@@ -140,9 +144,10 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
     sweep has never scored.
 
     `col_groups` also sets the per-task tile: the apply pass holds `[tok_tile, width]` as
-    FP32 twice plus the INT8 result, so 8 groups overflows the vector buffer and is refused
-    at build rather than left to die in `MemoryReuse`.
+    FP32 twice plus the INT8 result. At the default width and token tile, 8 groups overflow
+    the vector buffer and the builder rejects that configuration.
     """
+    INTER = intermediate
     if m % tok_tile:
         raise ValueError(f"m={m} must be a multiple of tok_tile={tok_tile}")
     if INTER % col_groups:
@@ -206,15 +211,15 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
     return _qwen3_act_quant_fanned
 
 
-qwen3_act_quant = pl.jit.inline(_qwen3_act_quant)
-qwen3_act_quant_test = pl.jit(_qwen3_act_quant)
+qwen3_act_quant = build_kernel(inline=True)
+qwen3_act_quant_test = build_kernel()
 
 
 def build_tensor_specs(t: int = BENCH_SEQ, inter: int = INTER, weights: str | None = None):
     import torch
     from golden import TensorSpec
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def init_act():
         names = ("x_q", "x_scale", "w_gate", "w_gate_scale", "w_up", "w_up_scale")
@@ -229,7 +234,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, inter: int = INTER, weights: str | No
 
 
 def golden_qwen3_act_quant(tensors):
-    import reference
+    from models.qwen3_8_27b import reference
 
     act_q, scale = reference.quantize_rows(tensors["act"])
     tensors["act_q"].copy_(act_q)
@@ -241,7 +246,7 @@ if __name__ == "__main__":
 
     from golden import run
 
-    from utils import int8_step_and_exact
+    from models.qwen3_8_27b.utils import int8_step_and_exact
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")

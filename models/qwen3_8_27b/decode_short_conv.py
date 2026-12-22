@@ -32,8 +32,8 @@ incoming token.
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
-from utils import _check, _report
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.utils import _check, _report
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                     # decode tokens, one per sequence
@@ -60,8 +60,13 @@ DEFAULT_CASES = (1, 5)
 C_TILE = 2048           # channels per task: the widest that does not straddle q/k/v
 TOK_TILE = 4            # tokens one task walks; see the table above
 
-def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE):
+def build_kernel(c_tile: int = C_TILE, tok_tile: int = TOK_TILE, *, heads: int = H, key_heads: int = HG):
     """The decode convolution at a given tiling; returns `(inline, jit)` forms."""
+    H = heads
+    HG = key_heads
+    KEY_WIDTH = HG * D
+    VAL_WIDTH = H * D
+    C = 2 * KEY_WIDTH + VAL_WIDTH
     if C % c_tile or KEY_WIDTH % c_tile:
         raise ValueError(f"c_tile={c_tile} must divide C={C} and KEY_WIDTH={KEY_WIDTH}, "
                          "so that no tile straddles the q/k/v boundaries")
@@ -255,7 +260,7 @@ def run_short_conv_goldens() -> None:
     """`reference.recurrent_short_conv` against the chunked form, a hand-off and the module."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     c, k, t = C, K, CHECK_T
     gen = torch.Generator().manual_seed(5)
@@ -313,7 +318,7 @@ if __name__ == "__main__":
     import torch
     from golden import run
 
-    from utils import rel_frobenius
+    from models.qwen3_8_27b.utils import rel_frobenius
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")

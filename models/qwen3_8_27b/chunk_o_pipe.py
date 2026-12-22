@@ -10,11 +10,12 @@
 import pypto.language as pl
 import torch
 
-from chunk_cumsum import CHUNK_TILE
-from config import QWEN3_8_27B
-from delta_rule_reference import (chunk_h_ref, chunk_o_ref, cumsum_ref, kkt_ref,
-                                  solve_tril_ref, wy_fast_ref)
-from reference import flat_state, frob_ok, make_inputs, to_hT
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.delta_rule_reference import (
+    chunk_h_ref, chunk_o_ref, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref,
+)
+from models.qwen3_8_27b.reference import flat_state, frob_ok, make_inputs, to_hT
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -42,67 +43,74 @@ DEFAULT_CASES = (128, 256)
 BENCH_SEQ = 8192
 
 
-def _gdn_chunk_o_pipe(
-    q: pl.Tensor[[T_DYN, HG, D], pl.FP16],
-    k: pl.Tensor[[T_DYN, HG, D], pl.FP16],
-    v: pl.Tensor[[T_DYN, H, D], pl.FP16],
-    state: pl.Tensor[[STATE_DYN, D], pl.FP16],
-    g_sum: pl.Tensor[[H, T_DYN], pl.FP32],
-    mask: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
-    o_out: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
-):
-    """Combine gated intra-chunk attention with exp(g_sum) * (Q @ state) per chunk and value head."""
-    q.bind_dynamic(0, T_DYN)
-    k.bind_dynamic(0, T_DYN)
-    v.bind_dynamic(0, T_DYN)
-    state.bind_dynamic(0, STATE_DYN)
-    g_sum.bind_dynamic(1, T_DYN)
-    o_out.bind_dynamic(0, T_DYN)
-    t_dim = pl.tensor.dim(q, 0)
-    tasks = (t_dim // CHUNK_TILE) * H
-    clusters = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // AIV_LANES)
-    workers = pl.min(tasks, clusters)
-    q_flat = pl.reshape(q, [t_dim, KEY_WIDTH])
-    k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
-    v_flat = pl.reshape(v, [t_dim, VAL_WIDTH])
-    o_flat = pl.reshape(o_out, [t_dim, VAL_WIDTH])
-    for worker in pl.spmd(workers, name_hint="chunk_o_pipe", optimizations=[pl.cross_core_slot(slot_num=1)]):
-        for task in pl.range(worker, tasks, workers):
-            t0 = (task // H) * CHUNK_TILE
-            hh = task % H
-            dg0 = (hh // GRP) * D
-            d0 = hh * D
-            qc = q_flat[t0 : t0 + CHUNK_TILE, dg0 : dg0 + D]
-            kc = k_flat[t0 : t0 + CHUNK_TILE, dg0 : dg0 + D]
-            qk = pl.matmul(qc, kc, b_trans=True, out_dtype=pl.FP32)
-            for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                r0 = lane * ROW_TILE
-                g_row = g_sum[hh : hh + 1, t0 : t0 + CHUNK_TILE]
-                g_lane = g_sum[hh : hh + 1, t0 + r0 : t0 + r0 + ROW_TILE]
-                zero = pl.full([ROW_TILE, CHUNK_TILE], dtype=pl.FP32, value=0.0)
-                g_col = pl.reshape(g_lane, [ROW_TILE, 1])
-                diff = pl.col_expand_sub(pl.row_expand_add(zero, g_col), g_row)
-                decay = pl.exp(pl.minimum(diff, 0.0))
-                gate = pl.mul(decay, mask[r0 : r0 + ROW_TILE, :])
-                scores = pl.mul(pl.aiv_shard(qk), gate)
-                gated = pl.aic_gather(pl.cast(scores, target_type=pl.FP16, mode="rint"))
+def build_kernel(heads: int = H, key_heads: int = HG, *, inline: bool = False):
+    GRP = heads // key_heads
+    KEY_WIDTH = key_heads * D
+    VAL_WIDTH = heads * D
 
-            s_row = task * D
-            qs = pl.matmul(qc, state[s_row : s_row + D, :], out_dtype=pl.FP32)
-            vc = v_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D]
-            intra = pl.matmul(gated, vc, out_dtype=pl.FP32)
-            for out_lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                row = t0 + out_lane * ROW_TILE
-                g_out = g_sum[hh : hh + 1, row : row + ROW_TILE]
-                scale = pl.reshape(pl.exp(g_out), [ROW_TILE, 1])
-                inter = pl.row_expand_mul(pl.aiv_shard(qs), scale)
-                result = pl.add(inter, pl.aiv_shard(intra))
-                o_flat[row : row + ROW_TILE, d0 : d0 + D] = pl.cast(result, target_type=pl.FP16, mode="rint")
-    return o_out
+    @(pl.jit.inline if inline else pl.jit)
+    def _gdn_chunk_o_pipe(
+        q: pl.Tensor[[T_DYN, key_heads, D], pl.FP16],
+        k: pl.Tensor[[T_DYN, key_heads, D], pl.FP16],
+        v: pl.Tensor[[T_DYN, heads, D], pl.FP16],
+        state: pl.Tensor[[STATE_DYN, D], pl.FP16],
+        g_sum: pl.Tensor[[heads, T_DYN], pl.FP32],
+        mask: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
+        o_out: pl.Out[pl.Tensor[[T_DYN, heads, D], pl.FP16]],
+    ):
+        """Combine gated intra-chunk attention with exp(g_sum) * (Q @ state) per chunk and value head."""
+        q.bind_dynamic(0, T_DYN)
+        k.bind_dynamic(0, T_DYN)
+        v.bind_dynamic(0, T_DYN)
+        state.bind_dynamic(0, STATE_DYN)
+        g_sum.bind_dynamic(1, T_DYN)
+        o_out.bind_dynamic(0, T_DYN)
+        t_dim = pl.tensor.dim(q, 0)
+        tasks = (t_dim // CHUNK_TILE) * heads
+        clusters = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // AIV_LANES)
+        workers = pl.min(tasks, clusters)
+        q_flat = pl.reshape(q, [t_dim, KEY_WIDTH])
+        k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
+        v_flat = pl.reshape(v, [t_dim, VAL_WIDTH])
+        o_flat = pl.reshape(o_out, [t_dim, VAL_WIDTH])
+        for worker in pl.spmd(workers, name_hint="chunk_o_pipe", optimizations=[pl.cross_core_slot(slot_num=1)]):
+            for task in pl.range(worker, tasks, workers):
+                t0 = (task // heads) * CHUNK_TILE
+                hh = task % heads
+                dg0 = (hh // GRP) * D
+                d0 = hh * D
+                qc = q_flat[t0 : t0 + CHUNK_TILE, dg0 : dg0 + D]
+                kc = k_flat[t0 : t0 + CHUNK_TILE, dg0 : dg0 + D]
+                qk = pl.matmul(qc, kc, b_trans=True, out_dtype=pl.FP32)
+                for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                    r0 = lane * ROW_TILE
+                    g_row = g_sum[hh : hh + 1, t0 : t0 + CHUNK_TILE]
+                    g_lane = g_sum[hh : hh + 1, t0 + r0 : t0 + r0 + ROW_TILE]
+                    zero = pl.full([ROW_TILE, CHUNK_TILE], dtype=pl.FP32, value=0.0)
+                    g_col = pl.reshape(g_lane, [ROW_TILE, 1])
+                    diff = pl.col_expand_sub(pl.row_expand_add(zero, g_col), g_row)
+                    decay = pl.exp(pl.minimum(diff, 0.0))
+                    gate = pl.mul(decay, mask[r0 : r0 + ROW_TILE, :])
+                    scores = pl.mul(pl.aiv_shard(qk), gate)
+                    gated = pl.aic_gather(pl.cast(scores, target_type=pl.FP16, mode="rint"))
 
+                s_row = task * D
+                qs = pl.matmul(qc, state[s_row : s_row + D, :], out_dtype=pl.FP32)
+                vc = v_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D]
+                intra = pl.matmul(gated, vc, out_dtype=pl.FP32)
+                for out_lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                    row = t0 + out_lane * ROW_TILE
+                    g_out = g_sum[hh : hh + 1, row : row + ROW_TILE]
+                    scale = pl.reshape(pl.exp(g_out), [ROW_TILE, 1])
+                    inter = pl.row_expand_mul(pl.aiv_shard(qs), scale)
+                    result = pl.add(inter, pl.aiv_shard(intra))
+                    o_flat[row : row + ROW_TILE, d0 : d0 + D] = pl.cast(result, target_type=pl.FP16, mode="rint")
+        return o_out
 
-gdn_chunk_o_pipe = pl.jit.inline(_gdn_chunk_o_pipe)
-gdn_chunk_o_pipe_test = pl.jit(_gdn_chunk_o_pipe)
+    return _gdn_chunk_o_pipe
+
+gdn_chunk_o_pipe = build_kernel(inline=True)
+gdn_chunk_o_pipe_test = build_kernel()
 
 
 _INPUTS: dict = {}

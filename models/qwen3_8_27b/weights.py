@@ -61,35 +61,18 @@ from typing import Any, BinaryIO
 
 import torch
 
-if __package__:
-    from . import reference
-    from .utils import _report
-    from .config import FULL_ATTENTION, LINEAR_ATTENTION, QWEN3_8_27B, Qwen38Config
-    from .contract import (
-        BF16,
-        FP32,
-        INT8,
-        QWEN3_8_27B_TEXT_CONTRACT,
-        Qwen38TextContract,
-        WeightSpec,
-        make_text_contract,
-    )
-else:
-    _REPO_ROOT = str(Path(__file__).resolve().parents[2])
-    if _REPO_ROOT not in sys.path:
-        sys.path.insert(0, _REPO_ROOT)
-    from models.qwen3_8_27b import reference
-    from models.qwen3_8_27b.utils import _report
-    from models.qwen3_8_27b.config import FULL_ATTENTION, LINEAR_ATTENTION, QWEN3_8_27B, Qwen38Config
-    from models.qwen3_8_27b.contract import (
-        BF16,
-        FP32,
-        INT8,
-        QWEN3_8_27B_TEXT_CONTRACT,
-        Qwen38TextContract,
-        WeightSpec,
-        make_text_contract,
-    )
+from models.qwen3_8_27b import reference
+from models.qwen3_8_27b.config import FULL_ATTENTION, LINEAR_ATTENTION, QWEN3_8_27B, Qwen38Config
+from models.qwen3_8_27b.contract import (
+    BF16,
+    FP32,
+    INT8,
+    QWEN3_8_27B_TEXT_CONTRACT,
+    Qwen38TextContract,
+    WeightSpec,
+    make_text_contract,
+)
+from models.qwen3_8_27b.utils import _report
 
 
 BF16_REPO = "Qwen/Qwen3.8-27B"
@@ -406,10 +389,10 @@ def _weight_map(index: Any) -> dict[str, str]:
     return weights
 
 
-def _load_checkpoint_index(checkpoint_dir: str | Path) -> dict[str, str]:
-    path = Path(checkpoint_dir) / ECO_INDEX
+def load_checkpoint_index(checkpoint_dir: str | Path, filename: str = ECO_INDEX) -> dict[str, str]:
+    path = Path(checkpoint_dir) / filename
     if not path.is_file():
-        raise FileNotFoundError(f"missing Eco-Tech checkpoint index: {path}")
+        raise FileNotFoundError(f"missing safetensors checkpoint index: {path}")
     return _weight_map(json.loads(path.read_text()))
 
 
@@ -516,7 +499,7 @@ def checkpoint_summary(
     checkpoint_dir = Path(checkpoint_dir)
     with _shared_fetch_lock(checkpoint_dir):
         _check_checkpoint_revision(checkpoint_dir, revision)
-        shards = _text_shards(_load_checkpoint_index(checkpoint_dir), contract)
+        shards = _text_shards(load_checkpoint_index(checkpoint_dir), contract)
         _check_local_shards(checkpoint_dir, shards)
         summary = _verify_text_shard_headers(
             shards, contract, lambda shard: _local_header(checkpoint_dir / shard),
@@ -696,7 +679,7 @@ def prepare_qwen38_weights(
     prepared: dict[str, Any] = {}
     with _shared_fetch_lock(checkpoint_dir):
         _check_checkpoint_revision(checkpoint_dir, revision)
-        shards = _text_shards(_load_checkpoint_index(checkpoint_dir), contract)
+        shards = _text_shards(load_checkpoint_index(checkpoint_dir), contract)
         _check_local_shards(checkpoint_dir, shards)
 
         for shard, specs in shards.items():

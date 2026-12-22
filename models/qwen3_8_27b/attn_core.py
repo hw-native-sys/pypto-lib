@@ -10,7 +10,7 @@
 
 import pypto.language as pl
 
-from config import KV_PAGE_SIZE, QWEN3_8_27B
+from models.qwen3_8_27b.config import KV_PAGE_SIZE, QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -97,80 +97,87 @@ def row_owner_table(t: int, rows: int = 1):
     ])
 
 
-def _qwen3_attn_core(
-    q: pl.Tensor[[T_DYN, Q_WIDTH], pl.BF16],
-    k: pl.Tensor[[K_DYN, KV_WIDTH], pl.BF16],
-    v: pl.Tensor[[K_DYN, KV_WIDTH], pl.BF16],
-    mask_bias: pl.Tensor[[ROW_TILE, BIAS_WIDTH], pl.FP32],
-    row_base: pl.Tensor[[T_DYN], pl.INT32],
-    row_owner: pl.Tensor[[T_DYN], pl.INT32],
-    page_bases: pl.Tensor[[ROW_DYN], pl.INT32],
-    out: pl.Out[pl.Tensor[[T_DYN, Q_WIDTH], pl.BF16]],
-):
-    """Attend to whole KV tiles within each request, masking only the diagonal tile."""
-    q.bind_dynamic(0, T_DYN)
-    k.bind_dynamic(0, K_DYN)
-    v.bind_dynamic(0, K_DYN)
-    row_base.bind_dynamic(0, T_DYN)
-    row_owner.bind_dynamic(0, T_DYN)
-    page_bases.bind_dynamic(0, ROW_DYN)
-    out.bind_dynamic(0, T_DYN)
-    t_dim = pl.tensor.dim(q, 0)
-    key_stride = pl.tensor.dim(k, 0) // pl.tensor.dim(page_bases, 0)
-    tasks = (t_dim // ROW_TILE) * HQ
-    clusters = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // AIV_LANES)
-    workers = pl.min(tasks, clusters)
-    for worker in pl.spmd(workers, name_hint="attn_core", optimizations=[pl.cross_core_slot(slot_num=1)]):
-        for task in pl.range(worker, tasks, workers):
-            r0 = (task // HQ) * ROW_TILE
-            hh = task % HQ
-            qd0 = hh * D
-            kd0 = (hh // GROUP) * D
-            base = pl.cast(pl.read(row_base, [r0]), pl.INDEX)
-            owner = pl.cast(pl.read(row_owner, [r0]), pl.INDEX)
-            prefix = pl.cast(pl.read(page_bases, [owner]), pl.INDEX) * KV_PAGE_SIZE
-            key_base = owner * key_stride
-            position = prefix + r0 - base
-            diagonal = position // KV_TILE
-            bias_c0 = KV_TILE - ROW_TILE - (position % KV_TILE)
-            q_tile = q[r0 : r0 + ROW_TILE, qd0 : qd0 + D]
-            for _ in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
-                zero_col = pl.row_max(pl.full([LANE_TILE, KV_TILE], dtype=pl.FP32, value=0.0))
-                m_init = pl.add(zero_col, M_SEED)
-                o_init = pl.full([LANE_TILE, D], dtype=pl.FP32, value=0.0)
+def build_kernel(heads: int = HQ, kv_heads: int = HKV, *, inline: bool = False):
+    GROUP = heads // kv_heads
+    Q_WIDTH = heads * D
+    KV_WIDTH = kv_heads * D
 
-            for step, (m_run, l_run, o_run) in pl.range(diagonal + 1, init_values=(m_init, zero_col, o_init)):
-                k0 = key_base + step * KV_TILE
-                k_tile = k[k0 : k0 + KV_TILE, kd0 : kd0 + D]
-                qk = pl.matmul(q_tile, k_tile, b_trans=True, out_dtype=pl.FP32)
-                for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                    scores = pl.aiv_shard(qk)
-                    if step == diagonal:
-                        row = lane * LANE_TILE
-                        bias = mask_bias[row : row + LANE_TILE, bias_c0 : bias_c0 + KV_TILE]
-                        scores = pl.add(scores, bias)
-                    m_new = pl.maximum(m_run, pl.row_max(scores))
-                    rescale = pl.exp(pl.sub(m_run, m_new))
-                    probs = pl.exp(pl.row_expand_sub(scores, m_new))
-                    l_new = pl.add(pl.mul(l_run, rescale), pl.row_sum(probs))
-                    probs_bf = pl.cast(probs, target_type=pl.BF16, mode="rint")
-                    p_tile = pl.aic_gather(probs_bf)
+    @(pl.jit.inline if inline else pl.jit)
+    def _qwen3_attn_core(
+        q: pl.Tensor[[T_DYN, Q_WIDTH], pl.BF16],
+        k: pl.Tensor[[K_DYN, KV_WIDTH], pl.BF16],
+        v: pl.Tensor[[K_DYN, KV_WIDTH], pl.BF16],
+        mask_bias: pl.Tensor[[ROW_TILE, BIAS_WIDTH], pl.FP32],
+        row_base: pl.Tensor[[T_DYN], pl.INT32],
+        row_owner: pl.Tensor[[T_DYN], pl.INT32],
+        page_bases: pl.Tensor[[ROW_DYN], pl.INT32],
+        out: pl.Out[pl.Tensor[[T_DYN, Q_WIDTH], pl.BF16]],
+    ):
+        """Attend to whole KV tiles within each request, masking only the diagonal tile."""
+        q.bind_dynamic(0, T_DYN)
+        k.bind_dynamic(0, K_DYN)
+        v.bind_dynamic(0, K_DYN)
+        row_base.bind_dynamic(0, T_DYN)
+        row_owner.bind_dynamic(0, T_DYN)
+        page_bases.bind_dynamic(0, ROW_DYN)
+        out.bind_dynamic(0, T_DYN)
+        t_dim = pl.tensor.dim(q, 0)
+        key_stride = pl.tensor.dim(k, 0) // pl.tensor.dim(page_bases, 0)
+        tasks = (t_dim // ROW_TILE) * heads
+        clusters = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // AIV_LANES)
+        workers = pl.min(tasks, clusters)
+        for worker in pl.spmd(workers, name_hint="attn_core", optimizations=[pl.cross_core_slot(slot_num=1)]):
+            for task in pl.range(worker, tasks, workers):
+                r0 = (task // heads) * ROW_TILE
+                hh = task % heads
+                qd0 = hh * D
+                kd0 = (hh // GROUP) * D
+                base = pl.cast(pl.read(row_base, [r0]), pl.INDEX)
+                owner = pl.cast(pl.read(row_owner, [r0]), pl.INDEX)
+                prefix = pl.cast(pl.read(page_bases, [owner]), pl.INDEX) * KV_PAGE_SIZE
+                key_base = owner * key_stride
+                position = prefix + r0 - base
+                diagonal = position // KV_TILE
+                bias_c0 = KV_TILE - ROW_TILE - (position % KV_TILE)
+                q_tile = q[r0 : r0 + ROW_TILE, qd0 : qd0 + D]
+                for _ in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                    zero_col = pl.row_max(pl.full([LANE_TILE, KV_TILE], dtype=pl.FP32, value=0.0))
+                    m_init = pl.add(zero_col, M_SEED)
+                    o_init = pl.full([LANE_TILE, D], dtype=pl.FP32, value=0.0)
 
-                v_tile = v[k0 : k0 + KV_TILE, kd0 : kd0 + D]
-                pv = pl.matmul(p_tile, v_tile, out_dtype=pl.FP32)
-                for _ in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                    o_new = pl.add(pl.row_expand_mul(o_run, rescale), pl.aiv_shard(pv))
-                m_end, l_end, o_end = pl.yield_(m_new, l_new, o_new)
+                for step, (m_run, l_run, o_run) in pl.range(diagonal + 1, init_values=(m_init, zero_col, o_init)):
+                    k0 = key_base + step * KV_TILE
+                    k_tile = k[k0 : k0 + KV_TILE, kd0 : kd0 + D]
+                    qk = pl.matmul(q_tile, k_tile, b_trans=True, out_dtype=pl.FP32)
+                    for lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                        scores = pl.aiv_shard(qk)
+                        if step == diagonal:
+                            row = lane * LANE_TILE
+                            bias = mask_bias[row : row + LANE_TILE, bias_c0 : bias_c0 + KV_TILE]
+                            scores = pl.add(scores, bias)
+                        m_new = pl.maximum(m_run, pl.row_max(scores))
+                        rescale = pl.exp(pl.sub(m_run, m_new))
+                        probs = pl.exp(pl.row_expand_sub(scores, m_new))
+                        l_new = pl.add(pl.mul(l_run, rescale), pl.row_sum(probs))
+                        probs_bf = pl.cast(probs, target_type=pl.BF16, mode="rint")
+                        p_tile = pl.aic_gather(probs_bf)
 
-            for out_lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
-                start = r0 + out_lane * LANE_TILE
-                ctx = pl.row_expand_mul(o_end, pl.recip(l_end, high_precision=True))
-                out[start : start + LANE_TILE, qd0 : qd0 + D] = pl.cast(ctx, target_type=pl.BF16, mode="rint")
-    return out
+                    v_tile = v[k0 : k0 + KV_TILE, kd0 : kd0 + D]
+                    pv = pl.matmul(p_tile, v_tile, out_dtype=pl.FP32)
+                    for _ in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                        o_new = pl.add(pl.row_expand_mul(o_run, rescale), pl.aiv_shard(pv))
+                    m_end, l_end, o_end = pl.yield_(m_new, l_new, o_new)
 
+                for out_lane in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.NONE):
+                    start = r0 + out_lane * LANE_TILE
+                    ctx = pl.row_expand_mul(o_end, pl.recip(l_end, high_precision=True))
+                    out[start : start + LANE_TILE, qd0 : qd0 + D] = pl.cast(ctx, target_type=pl.BF16, mode="rint")
+        return out
 
-qwen3_attn_core = pl.jit.inline(_qwen3_attn_core)
-qwen3_attn_core_test = pl.jit(_qwen3_attn_core)
+    return _qwen3_attn_core
+
+qwen3_attn_core = build_kernel(inline=True)
+qwen3_attn_core_test = build_kernel()
 
 
 # host only: the spread of the scores the input draw produces. q is drawn at
@@ -240,7 +247,7 @@ def compare_out(actual, expected, **_kwargs):
 def golden_qwen3_attn_core(tensors):
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     q, k, v = tensors["q"], tensors["k"], tensors["v"]
     hkv = k.shape[1] // D

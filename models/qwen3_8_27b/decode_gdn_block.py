@@ -43,17 +43,13 @@ twice.
 """
 import pypto.language as pl
 
-import decode_delta_rule
-import decode_gate
-import decode_projection
-import decode_short_conv
-import in_proj_ab
-import quant_x
-import utils
-from config import QWEN3_8_27B
-import gated_rmsnorm
-from decode_projection import check_batch, check_tile, padded_batch
-from utils import _check, _report
+from models.qwen3_8_27b import (
+    decode_delta_rule, decode_gate, decode_projection, decode_short_conv, in_proj_ab, quant_x, utils,
+)
+from models.qwen3_8_27b.config import QWEN3_8_27B, Qwen38Config
+from models.qwen3_8_27b import gated_rmsnorm
+from models.qwen3_8_27b.decode_projection import check_batch, check_tile, padded_batch
+from models.qwen3_8_27b.utils import _check, _report
 
 # model config
 C = QWEN3_8_27B.hidden_size                 # the residual stream
@@ -94,8 +90,16 @@ def run_config(backend_type: str = "a2a3", sim: bool = False, device: int = 0,
                 enable_chip_swimlane=swimlane)
 
 
-def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, active_rows: int = 0):
+def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, active_rows: int = 0, *, config: Qwen38Config = QWEN3_8_27B):
     """The block at one decode batch, composing nine operators as inlined callees."""
+    C = config.hidden_size
+    CQKV = config.qkv_width
+    CV = config.value_width
+    H = config.linear_num_value_heads
+    D = config.linear_value_head_dim
+    KCONV = config.linear_conv_kernel_dim
+    HG = config.linear_num_key_heads
+    STATE_LEN = KCONV - 1
     m = padded_batch(batch)
     check_batch(m)
     rows = active_rows or m
@@ -106,15 +110,15 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
     check_tile("AB_M_TILE", AB_M_TILE, m)
     check_tile("GATE_TOK_TILE", GATE_TOK_TILE, m)
 
-    quant = quant_x.build_fanned_kernel(m, col_groups=QUANT_GROUPS, inline=True)
-    op_qkv = decode_projection.build_kernel("in_proj_qkv", m, inline=True)
-    op_z = decode_projection.build_kernel("in_proj_z", m, inline=True)
-    op_ab = in_proj_ab.build_kernel(m_tile=AB_M_TILE, k_tile=AB_K_TILE, inline=True)
-    conv, _ = decode_short_conv.build_kernel(c_tile=CONV_C_TILE, tok_tile=CONV_TOK_TILE)
-    gate = decode_gate.build_kernel(tok_tile=GATE_TOK_TILE, inline=True)
-    delta, _ = decode_delta_rule.build_kernel(head_tile=head_tile)
-    op_out = decode_projection.build_kernel("out_proj", m, inline=True)
-    norm = (gated_rmsnorm.build_fanned_bf16_kernel(m, inline=True) if GATED_NORM_FANNED
+    quant = quant_x.build_fanned_kernel(m, col_groups=QUANT_GROUPS, inline=True, hidden=C)
+    op_qkv = decode_projection.build_kernel("in_proj_qkv", m, inline=True, config=config)
+    op_z = decode_projection.build_kernel("in_proj_z", m, inline=True, config=config)
+    op_ab = in_proj_ab.build_kernel(m_tile=AB_M_TILE, k_tile=AB_K_TILE, inline=True, hidden=C, heads=H)
+    conv, _ = decode_short_conv.build_kernel(c_tile=CONV_C_TILE, tok_tile=CONV_TOK_TILE, heads=H, key_heads=HG)
+    gate = decode_gate.build_kernel(tok_tile=GATE_TOK_TILE, inline=True, heads=H)
+    delta, _ = decode_delta_rule.build_kernel(head_tile=head_tile, heads=H, key_heads=HG)
+    op_out = decode_projection.build_kernel("out_proj", m, inline=True, config=config)
+    norm = (gated_rmsnorm.build_fanned_bf16_kernel(m, inline=True, heads=H) if GATED_NORM_FANNED
             else gated_rmsnorm.gdn_gated_rmsnorm_bf16)
 
     @(pl.jit.inline if inline else pl.jit)
@@ -202,8 +206,8 @@ def build_tensor_specs(batch: int = 16, pool_rows: int | None = None,
     import torch
     from golden import TensorSpec
 
-    import reference
-    from weights import quantized_weight
+    from models.qwen3_8_27b import reference
+    from models.qwen3_8_27b.weights import quantized_weight
 
     m = padded_batch(batch)
     rows = pool_rows if pool_rows is not None else m + first_row
@@ -283,7 +287,7 @@ def golden_decode_gdn_block(weights: str | None = None, active_rows: int = 0):
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def golden(tensors):
         # Quantised, as the device's weights are. `build_tensor_specs` loads `in_proj_qkv`
@@ -336,7 +340,7 @@ def _truth(batch: int, weights: str | None, quant: bool, seed: int = 11, first_r
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     reference.host_torch_setup()
     m = padded_batch(batch)
@@ -424,7 +428,10 @@ def compare_out(batch: int, weights: str | None, active_rows: int = 0):
     return compare
 
 
-def compare_pool(name: str, live: int = 0, threshold: float = 2e-2):
+STATE_RTOL = 2e-2
+
+
+def compare_pool(name: str, live: int = 0, threshold: float = STATE_RTOL):
     """A state pool matches the oracle where this step wrote and is untouched elsewhere.
 
     `state_rows` names each sequence's row in both pools. `live` is the kernel's
@@ -467,7 +474,7 @@ def run_handoff_goldens() -> None:
     the one check that exercises the interface the decode path depends on, and a layout or
     decay-convention error shows here and nowhere else.
     """
-    import reference
+    from models.qwen3_8_27b import reference
 
     total = HANDOFF_T + HANDOFF_CHUNK
     st = reference.make_inputs(total, H, D, HG, seed=42)

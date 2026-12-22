@@ -8,14 +8,17 @@
 # -----------------------------------------------------------------------------------------------------------
 """Lightweight Qwen3.8 kernel shape and scheduling capabilities for serving."""
 
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
-try:    # imported as `models.qwen3_8_27b.serving_contract`, by the contract test
-    from .config import (DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH,
-                         MAX_PREFILL_TOKENS, PREFILL_REQUEST_ALIGN, PREFILL_TILE_TOKENS)
-except ImportError:     # imported with the model directory on `sys.path`, by the kernels
-    from config import (DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH,
-                        MAX_PREFILL_TOKENS, PREFILL_REQUEST_ALIGN, PREFILL_TILE_TOKENS)
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
+from models.qwen3_8_27b.config import (
+    DECODE_BATCH_TILE, KV_PAGE_SIZE, MAX_DECODE_BATCH,
+    PREFILL_REQUEST_ALIGN, PREFILL_TILE_TOKENS, QWEN3_8_27B, Qwen38Config,
+)
 
 
 @dataclass(frozen=True)
@@ -38,22 +41,26 @@ class Qwen38ServingContract:
             raise TypeError("prefill tokens must be an int")
         if not self.prefill_tile_tokens <= num_tokens <= self.max_prefill_tokens_per_request:
             raise ValueError(
-                f"Qwen3.8 prefill requires {self.prefill_tile_tokens} to "
+                f"Packed prefill requires {self.prefill_tile_tokens} to "
                 f"{self.max_prefill_tokens_per_request} tokens"
             )
         if num_tokens % self.prefill_tile_tokens:
-            raise ValueError(f"Qwen3.8 prefill requires a multiple of {self.prefill_tile_tokens} tokens")
+            raise ValueError(f"Packed prefill requires a multiple of {self.prefill_tile_tokens} tokens")
 
 
 # `config` owns the capacities; this carries them to serving under the ABI's own names.
-QWEN3_8_27B_SERVING_CONTRACT = Qwen38ServingContract(
-    schema_version="1",
-    prefill_tile_tokens=PREFILL_TILE_TOKENS,
-    prefill_request_alignment=PREFILL_REQUEST_ALIGN,
-    max_prefill_tokens_per_request=MAX_PREFILL_TOKENS,
-    decode_batch_tile=DECODE_BATCH_TILE,
-    max_decode_batch_size=MAX_DECODE_BATCH,
-    kv_page_tokens=KV_PAGE_SIZE,
-    requires_homogeneous_prefill_decode=True,
-    preserve_prefill_chunks=True,
-)
+def make_serving_contract(config: Qwen38Config) -> Qwen38ServingContract:
+    return Qwen38ServingContract(
+        schema_version="1",
+        prefill_tile_tokens=PREFILL_TILE_TOKENS,
+        prefill_request_alignment=PREFILL_REQUEST_ALIGN,
+        max_prefill_tokens_per_request=config.max_packed_prefill_tokens,
+        decode_batch_tile=DECODE_BATCH_TILE,
+        max_decode_batch_size=MAX_DECODE_BATCH,
+        kv_page_tokens=KV_PAGE_SIZE,
+        requires_homogeneous_prefill_decode=True,
+        preserve_prefill_chunks=True,
+    )
+
+
+QWEN3_8_27B_SERVING_CONTRACT = make_serving_contract(QWEN3_8_27B)

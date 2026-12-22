@@ -28,7 +28,7 @@ gate is exact.
 """
 import pypto.language as pl
 
-from config import KV_PAGE_SIZE, QWEN3_8_27B
+from models.qwen3_8_27b.config import KV_PAGE_SIZE, QWEN3_8_27B
 
 # Dynamic shape variables.
 KVROWS_DYN = pl.dynamic("KVROWS_DYN")       # rows of the page pool
@@ -52,7 +52,7 @@ ROW_TILE = 16           # tokens per copy; [16, 1024] BF16 is 32 KiB of UB
 
 
 def build_kernel(t: int, rows: int, max_pages: int, page: int = KV_PAGE_SIZE,
-                 row_tile: int = ROW_TILE, inline: bool = False):
+                 row_tile: int = ROW_TILE, inline: bool = False, *, kv_width: int = KV_WIDTH):
     """Scatter the packed chunk's full pages to each request's own cache allocation.
 
     `row_base[token]` gives that request's start in the packed token buffer and
@@ -68,15 +68,15 @@ def build_kernel(t: int, rows: int, max_pages: int, page: int = KV_PAGE_SIZE,
 
     @(pl.jit.inline if inline else pl.jit)
     def qwen3_prefill_kv_write(
-        k_rot: pl.Tensor[[t, KV_WIDTH], pl.BF16],
-        v: pl.Tensor[[t, KV_WIDTH], pl.BF16],
+        k_rot: pl.Tensor[[t, kv_width], pl.BF16],
+        v: pl.Tensor[[t, kv_width], pl.BF16],
         row_base: pl.Tensor[[t], pl.INT32],
         row_owner: pl.Tensor[[t], pl.INT32],
         page_bases: pl.Tensor[[rows], pl.INT32],
         block_table: pl.Tensor[[rows, max_pages], pl.INT32],
         layer_base: pl.Scalar[pl.INDEX],
-        k_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
-        v_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16]],
+        k_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, kv_width], pl.BF16]],
+        v_pages: pl.InOut[pl.Tensor[[KVROWS_DYN, kv_width], pl.BF16]],
     ):
         k_pages.bind_dynamic(0, KVROWS_DYN)
         v_pages.bind_dynamic(0, KVROWS_DYN)
@@ -177,7 +177,7 @@ def build_tensor_specs(t: int = 768, starts: tuple[int, ...] = (0,),
 
 
 def golden_qwen3_prefill_kv_write(tensors):
-    import reference
+    from models.qwen3_8_27b import reference
 
     owners = tensors["row_owner"]
     bases = tensors["row_base"]
@@ -208,7 +208,7 @@ def owner_control(t: int, starts: tuple[int, ...], bases: tuple[int, ...],
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     control_pages = max(max_pages, max(bases) + t // page)
     values = _inputs(t, starts, bases, control_pages, page)

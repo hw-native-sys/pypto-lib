@@ -9,7 +9,7 @@
 """Qwen3.8-27B token embedding: out[t, :] = embed_weight[input_ids[t], :]."""
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -21,57 +21,52 @@ VOCAB = QWEN3_8_27B.vocab_size
 DEFAULT_CASES = (64, 128)
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
-# tiling
-# The whole row in one piece. A table row is 10240 bytes and the gather is
-# scattered across 2.54 GiB, so splitting it costs: at 512 the same work
-# measures 755.5 us against 122.3, ten 1024-byte reads per token rather than
-# one. Narrower pieces only help if a row stops fitting.
-K_TILE = HIDDEN
-SPMD_BLOCKS = 48        # one per vector core
-
 # host only: rows per band of the input draw
 INIT_ROW_BAND = 16384
 
 
-K_BLOCKS = HIDDEN // K_TILE             # column tiles of one embedding row
+# The whole row in one piece. A table row is 10240 bytes and the gather is
+# scattered across 2.54 GiB, so splitting it costs: at 512 the same work
+# measures 755.5 us against 122.3, ten 1024-byte reads per token rather than
+# one. Narrower pieces only help if a row stops fitting.
+def build_kernel(hidden: int = HIDDEN, *, inline: bool = False):
+    @(pl.jit.inline if inline else pl.jit)
+    def _qwen3_embedding(
+        input_ids: pl.Tensor[[T_DYN], pl.INT32],
+        embed_weight: pl.Tensor[[VOCAB, hidden], pl.BF16],
+        out: pl.Out[pl.Tensor[[T_DYN, hidden], pl.BF16]],
+    ):
+        """Gather one embedding row per token ID."""
+        input_ids.bind_dynamic(0, T_DYN)
+        out.bind_dynamic(0, T_DYN)
+        t_dim = pl.tensor.dim(input_ids, 0)
+        blocks = pl.min(t_dim, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for core in pl.spmd(blocks, name_hint="embedding"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for ti in pl.range(core, t_dim, workers):
+                token_id = pl.tensor.read(input_ids, [ti])
+                token_row = pl.cast(token_id, target_type=pl.INDEX)
+                out[ti : ti + 1, :] = pl.slice(embed_weight, [1, hidden], [token_row, 0])
+        return out
+
+    return _qwen3_embedding
 
 
-def _qwen3_embedding(
-    input_ids: pl.Tensor[[T_DYN], pl.INT32],
-    embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
-    out: pl.Out[pl.Tensor[[T_DYN, HIDDEN], pl.BF16]],
-):
-    """One work item is one column tile of one token's row."""
-    input_ids.bind_dynamic(0, T_DYN)
-    out.bind_dynamic(0, T_DYN)
-    t_dim = pl.tensor.dim(input_ids, 0)
-    work_items = t_dim * K_BLOCKS
-    for core in pl.spmd(SPMD_BLOCKS, name_hint="embedding"):
-        for work in pl.range(core, work_items, SPMD_BLOCKS):
-            ti = work // K_BLOCKS
-            k0 = (work - ti * K_BLOCKS) * K_TILE
-            token_id = pl.tensor.read(input_ids, [ti])
-            token_row = pl.cast(token_id, target_type=pl.INDEX)
-            row_piece = pl.slice(embed_weight, [1, K_TILE], [token_row, k0])
-            out[ti : ti + 1, k0 : k0 + K_TILE] = row_piece
-    return out
+qwen3_embedding = build_kernel(inline=True)
+qwen3_embedding_test = build_kernel()
 
 
-qwen3_embedding = pl.jit.inline(_qwen3_embedding)
-qwen3_embedding_test = pl.jit(_qwen3_embedding)
-
-
-def build_l3_kernel(batch: int):
+def build_l3_kernel(batch: int, *, hidden: int = HIDDEN):
     """Build a HOST entry for a fixed token-row extent."""
     if batch < 1:
         raise ValueError("embedding requires at least one token")
-    kernel = qwen3_embedding_test
+    kernel = build_kernel(hidden)
 
     @pl.jit.host
     def l3_embedding(
         input_ids: pl.Tensor[[batch], pl.INT32],
-        embed_weight: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
-        out: pl.Out[pl.Tensor[[batch, HIDDEN], pl.BF16]],
+        embed_weight: pl.Tensor[[VOCAB, hidden], pl.BF16],
+        out: pl.Out[pl.Tensor[[batch, hidden], pl.BF16]],
     ):
         return kernel(input_ids, embed_weight, out)
 
@@ -98,7 +93,7 @@ def _banded_normal(rows: int, cols: int, seed: int, scale: float = 1.0):
         out[r0 : r0 + rows_here] = band.to(torch.bfloat16)
     return out
 
-def build_tensor_specs(t: int = BENCH_SEQ):
+def build_tensor_specs(t: int = BENCH_SEQ, *, hidden: int = HIDDEN):
     """Fixtures for `t` ids. The table's shape is the kernel's, which is compiled in."""
     import torch
     from golden import TensorSpec
@@ -108,12 +103,12 @@ def build_tensor_specs(t: int = BENCH_SEQ):
         return torch.randint(0, VOCAB, (t,), generator=gen, dtype=torch.int32)
 
     def init_table():
-        return _banded_normal(VOCAB, HIDDEN, seed=43)
+        return _banded_normal(VOCAB, hidden, seed=43)
 
     return [
         TensorSpec("input_ids", [t], torch.int32, init_value=init_ids),
-        TensorSpec("embed_weight", [VOCAB, HIDDEN], torch.bfloat16, init_value=init_table),
-        TensorSpec("out", [t, HIDDEN], torch.bfloat16),
+        TensorSpec("embed_weight", [VOCAB, hidden], torch.bfloat16, init_value=init_table),
+        TensorSpec("out", [t, hidden], torch.bfloat16),
     ]
 
 

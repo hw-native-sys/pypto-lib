@@ -18,7 +18,7 @@ needs a head-padding special case. No bias: the model's conv1d has none.
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_8_27B
 
 # Rows of the conv-state pool decode resumes from. Prefill declares its own dynamic for
 # it, as `chunk_h` declares `FSTATE_DYN` against `decode_delta_rule`'s `DSTATE_DYN`: a
@@ -180,8 +180,9 @@ def build_packed_state_swap_kernel(t: int, rows: int, c: int = C, k: int = K,
         row_halos: pl.Out[pl.Tensor[[rows * (k - 1), c], pl.BF16]],
     ):
         conv_state.bind_dynamic(0, CSTATE_DYN)
-        state_len = pl.tensor.dim(conv_state, 0) * (k - 1)
-        cs = pl.reshape(conv_state, [state_len, c])
+        state_count = pl.tensor.dim(conv_state, 0)
+        state_rows_flat = state_count * (k - 1)
+        cs = pl.reshape(conv_state, [state_rows_flat, c])
         bands = c // STATE_TILE
         for block in pl.spmd(rows * bands, name_hint="conv_state_swap"):
             owner = block // bands
@@ -442,7 +443,7 @@ def _pad_input(t: int, c: int, k: int, chunk: int, weights: str | None):
     """The projection output with k-1 zero rows in front, bf16. -> [T + k - 1, C]."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     src = reference.block_inputs("qkv", t, QWEN3_8_27B, chunk, weights=weights)
 
@@ -457,7 +458,7 @@ def _taps(c: int, k: int, weights: str | None):
     """`conv1d.weight` as [K, C] fp32: a row per tap, which is what the tile loop reads."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def load():
         if weights is None:
@@ -533,7 +534,7 @@ def compare_y(t: int, chunk: int, weights: str | None):
     """The bf16 gate, plus the distance from the float64 reference the roadmap set."""
     from golden import ratio_allclose
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     gate = ratio_allclose(atol=3e-3, rtol=3e-3, max_error_ratio=0.02)
 

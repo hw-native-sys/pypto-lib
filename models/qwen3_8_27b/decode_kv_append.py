@@ -31,7 +31,7 @@ sequences cannot share a cache line however their slots fall.
 """
 import pypto.language as pl
 
-from config import KV_PAGE_SIZE, QWEN3_8_27B
+from models.qwen3_8_27b.config import KV_PAGE_SIZE, QWEN3_8_27B
 
 # Dynamic shape variables.
 B_DYN = pl.dynamic("B_DYN")                 # decode sequences, one token each
@@ -96,15 +96,17 @@ def build_kernel(max_pages: int, page: int = PAGE, inline: bool = False):
     return _gdn_decode_kv_append
 
 
-def build_fused_kernel(max_pages: int, page: int = PAGE, inline: bool = False):
+def build_fused_kernel(max_pages: int, page: int = PAGE, inline: bool = False, *, q_width: int = QWEN3_8_27B.attention_q_width, kv_width: int = KV_WIDTH):
     """The same append with v read out of the fused projection output.
 
     k arrives narrow because it has been through the norm and RoPE, which is what goes in
     the cache; v is never touched between the projection and here, so fused it stays a
     channel range of `[B, ATTN_QKV_WIDTH]` and no pass copies it out. The slot arithmetic is
-    the one above, unchanged, and the offset comes from `decode_projection`.
+    the one above, and the V offset follows the query/gate and K columns.
     """
-    from decode_projection import ATTN_QKV_WIDTH, QKV_V_BASE
+    KV_WIDTH = kv_width
+    QKV_V_BASE = 2 * q_width + kv_width
+    ATTN_QKV_WIDTH = QKV_V_BASE + kv_width
 
     @(pl.jit.inline if inline else pl.jit)
     def _gdn_decode_kv_append_fused(
@@ -191,7 +193,7 @@ def golden_gdn_decode_kv_append(page: int = PAGE):
     """The oracle at one page size, which must be the one the kernel was built with."""
 
     def golden(tensors):
-        import reference
+        from models.qwen3_8_27b import reference
 
         reference.append_kv_pages(
             tensors["k_pages"], tensors["v_pages"], tensors["block_table"],

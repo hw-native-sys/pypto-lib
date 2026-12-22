@@ -9,7 +9,7 @@
 """Qwen3.8-27B final RMSNorm and BF16 LM head over selected residual-stream rows."""
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_8_27B
 
 # Dynamic shape variables.
 ROWS_DYN = pl.dynamic("ROWS_DYN")           # rows the head scores
@@ -47,7 +47,7 @@ HIDDEN_INV = 1.0 / HIDDEN
 
 def build_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE,
                  lm_k_tile: int = LM_K_TILE, vocab_tile: int = VOCAB_TILE,
-                 lm_cores: int = LM_CORES, inline: bool = False):
+                 lm_cores: int = LM_CORES, inline: bool = False, *, hidden: int = HIDDEN):
     """The norm and head at given tiles, over a padded row extent and a valid row count.
 
     **The row extent is padded; `valid_rows` says how many of them are real.** Without that
@@ -61,6 +61,9 @@ def build_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE,
     tile of arithmetic and keeps every read inside the tensor. `qwen3_14b/rms_lm_head.py`
     carries the same idiom.
     """
+
+    HIDDEN = hidden
+    HIDDEN_INV = 1.0 / hidden
 
     @(pl.jit.inline if inline else pl.jit)
     def _qwen3_rms_lm_head(
@@ -121,11 +124,12 @@ def build_kernel(row_tile: int = ROW_TILE, rms_k_tile: int = RMS_K_TILE,
     return _qwen3_rms_lm_head
 
 
-def build_l3_kernel(batch: int):
+def build_l3_kernel(batch: int, *, hidden: int = HIDDEN):
     """Build a HOST entry for a fixed token-row extent."""
+    HIDDEN = hidden
     if batch < ROW_TILE or batch % ROW_TILE:
         raise ValueError("LM head rows must be a positive multiple of ROW_TILE")
-    kernel = build_kernel()
+    kernel = build_kernel(hidden=hidden)
 
     @pl.jit.host
     def l3_rms_lm_head(
@@ -170,7 +174,7 @@ def padded_rows(rows: int, row_tile: int = ROW_TILE) -> int:
     return max(row_tile, (rows + row_tile - 1) // row_tile * row_tile)
 
 
-def build_tensor_specs(rows: int = ROWS, row_tile: int = ROW_TILE):
+def build_tensor_specs(rows: int = ROWS, row_tile: int = ROW_TILE, *, hidden: int = HIDDEN):
     """Fixtures for `rows` real rows, in a tensor padded up to `row_tile`.
 
     The hidden size and the vocabulary are the kernel's, which is compiled at them.
@@ -184,24 +188,24 @@ def build_tensor_specs(rows: int = ROWS, row_tile: int = ROW_TILE):
 
     def init_residual():
         gen = torch.Generator().manual_seed(42)
-        return torch.randn(padded, HIDDEN, generator=gen)
+        return torch.randn(padded, hidden, generator=gen)
 
     def init_delta():
         gen = torch.Generator().manual_seed(45)
-        return torch.randn(padded, HIDDEN, generator=gen).to(torch.bfloat16)
+        return torch.randn(padded, hidden, generator=gen).to(torch.bfloat16)
 
     def init_norm_w():
         gen = torch.Generator().manual_seed(43)
-        return torch.randn(HIDDEN, generator=gen).to(torch.bfloat16)
+        return torch.randn(hidden, generator=gen).to(torch.bfloat16)
 
     def init_lm_w():
-        return _banded_normal(VOCAB, HIDDEN, seed=44, scale=HIDDEN ** -0.5)
+        return _banded_normal(VOCAB, hidden, seed=44, scale=hidden ** -0.5)
 
     return [
-        TensorSpec("residual", [padded, HIDDEN], torch.float32, init_value=init_residual),
-        TensorSpec("delta", [padded, HIDDEN], torch.bfloat16, init_value=init_delta),
-        TensorSpec("norm_w", [HIDDEN], torch.bfloat16, init_value=init_norm_w),
-        TensorSpec("lm_w", [VOCAB, HIDDEN], torch.bfloat16, init_value=init_lm_w),
+        TensorSpec("residual", [padded, hidden], torch.float32, init_value=init_residual),
+        TensorSpec("delta", [padded, hidden], torch.bfloat16, init_value=init_delta),
+        TensorSpec("norm_w", [hidden], torch.bfloat16, init_value=init_norm_w),
+        TensorSpec("lm_w", [VOCAB, hidden], torch.bfloat16, init_value=init_lm_w),
         TensorSpec("logits", [padded, VOCAB], torch.float32),
         # A runtime parameter, not specialised into the artifact: one compiled program has
         # to serve every row count, which is the whole point of the trim.
@@ -213,7 +217,7 @@ def golden_qwen3_rms_lm_head(tensors):
     """The oracle at `EPS`, which is the eps the kernel is compiled with."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     # The kernel narrows the normed rows to BF16 before the head, as the module does;
     # leaving them in float64 would score the dtype rather than the kernel.
@@ -221,7 +225,7 @@ def golden_qwen3_rms_lm_head(tensors):
     rows = tensors["valid_rows"]
     # The addition in fp32, as the kernel computes it, and the norm of that sum.
     total = (tensors["residual"][:rows].double() + tensors["delta"][:rows].double()).float()
-    normed = reference.rmsnorm(total.double(), tensors["norm_w"], EPS)
+    normed = reference.rmsnorm(total, tensors["norm_w"], EPS, torch.float32)
     normed_bf = normed.to(torch.bfloat16).to(reference.REF_DTYPE)
     lm_w, out = tensors["lm_w"], tensors["logits"]
     # Widen the weight one vocabulary band at a time. Whole, it is 9.47 GiB

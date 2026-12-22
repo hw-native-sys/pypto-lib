@@ -17,8 +17,8 @@ nothing. The decode callers pass their own values.
 """
 import pypto.language as pl
 
-from chunk_cumsum import CHUNK_TILE
-from config import GDN_QUANT, QWEN3_8_27B
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE
+from models.qwen3_8_27b.config import GDN_QUANT, QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -38,14 +38,17 @@ MIN_EXACT_VS_REFERENCE = 0.999  # of x_q elements identical to the fake-quant re
 # tiling
 TOK_TILE = 16           # tokens per pipelined step
 CH_TILE = 1024          # columns per reduction and per quantization step
-GROUP = 4               # pipelined steps per block
+GROUP = 4               # pipelined steps per tile
 STORE_GROUP = 128       # elements per INT8 store group
 DEFAULT_CASES = (128, 1024, TOK_TILE * GROUP + 1, TOK_TILE * (GROUP + 1) - 1)
 
 
-def build_kernel(tok_tile: int = TOK_TILE, ch_tile: int = CH_TILE, group: int = GROUP,
-                 inline: bool = False):
+def build_kernel(tok_tile: int = TOK_TILE, ch_tile: int | None = None, group: int = GROUP,
+                 inline: bool = False, *, hidden: int = C):
     """Quantize token rows with disjoint scale cache lines and a masked tail."""
+    C = hidden
+    if ch_tile is None:
+        ch_tile = min(CH_TILE, hidden // 2)
     if tok_tile <= 0 or tok_tile % TOK_TILE or group <= 0:
         raise ValueError(f"tok_tile must be a positive multiple of {TOK_TILE} and group must be positive")
     if ch_tile <= 0 or C % ch_tile or ch_tile % STORE_GROUP:
@@ -62,53 +65,57 @@ def build_kernel(tok_tile: int = TOK_TILE, ch_tile: int = CH_TILE, group: int = 
         x_q.bind_dynamic(0, T_DYN)
         x_scale.bind_dynamic(1, T_DYN)
         t_dim = pl.tensor.dim(x, 0)
-        for blk in pl.spmd((t_dim + rows_tile - 1) // rows_tile, name_hint="quant_x"):
-            r0 = blk * rows_tile
-            tile_count = pl.min(group, (t_dim - r0 + tok_tile - 1) // tok_tile)
-            for i in pl.pipeline(tile_count, stage=2):
-                t0 = r0 + i * tok_tile
-                live = pl.min(tok_tile, t_dim - t0)
-                # amax as max(max, -min), not max(abs): the two reductions replace an
-                # abs pass over the whole tile with one negate of a [tok, 1] column.
-                # The fp32 cast is not optional -- ptoas takes no bf16 reduction --
-                # but it is exact, so this amax is the reference's amax.
-                xf0 = pl.cast(pl.slice(x, [tok_tile, ch_tile], [t0, 0],
-                                       valid_shape=[live, ch_tile]), target_type=pl.FP32)
-                mx0 = pl.row_max(xf0)
-                mn0 = pl.row_min(xf0)
-                # pl.range, not pl.unroll: an unrolled column loop keeps every
-                # iteration's temporaries live at once and overflows the vector
-                # buffer by 3x.
-                for cb, (mx, mn) in pl.range(1, C // ch_tile, init_values=(mx0, mn0)):
-                    c0 = cb * ch_tile
-                    xbf = pl.cast(pl.slice(x, [tok_tile, ch_tile], [t0, c0],
+        tiles = (t_dim + rows_tile - 1) // rows_tile
+        blocks = pl.min(tiles, pl.cast(pl.system.available_aiv_count(), pl.INDEX))
+        for blk in pl.spmd(blocks, name_hint="quant_x"):
+            workers = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+            for tile in pl.range(blk, tiles, workers):
+                r0 = tile * rows_tile
+                tile_count = pl.min(group, (t_dim - r0 + tok_tile - 1) // tok_tile)
+                for i in pl.pipeline(tile_count, stage=2):
+                    t0 = r0 + i * tok_tile
+                    live = pl.min(tok_tile, t_dim - t0)
+                    # amax as max(max, -min), not max(abs): the two reductions replace an
+                    # abs pass over the whole tile with one negate of a [tok, 1] column.
+                    # The fp32 cast is not optional -- ptoas takes no bf16 reduction --
+                    # but it is exact, so this amax is the reference's amax.
+                    xf0 = pl.cast(pl.slice(x, [tok_tile, ch_tile], [t0, 0],
                                            valid_shape=[live, ch_tile]), target_type=pl.FP32)
-                    mx_end, mn_end = pl.yield_(pl.maximum(mx, pl.row_max(xbf)),
-                                               pl.minimum(mn, pl.row_min(xbf)))
-                amax = pl.maximum(pl.maximum(mx_end, pl.neg(mn_end)), AMAX_EPS)
-                scale_row = pl.reshape(pl.mul(amax, 1.0 / SCALE_MAX), [1, tok_tile])
-                x_scale[0:1, t0 : t0 + tok_tile] = pl.tensor.set_validshape(scale_row, 1, live)
+                    mx0 = pl.row_max(xf0)
+                    mn0 = pl.row_min(xf0)
+                    # pl.range, not pl.unroll: an unrolled column loop keeps every
+                    # iteration's temporaries live at once and overflows the vector
+                    # buffer by 3x.
+                    for cb, (mx, mn) in pl.range(1, C // ch_tile, init_values=(mx0, mn0)):
+                        c0 = cb * ch_tile
+                        xbf = pl.cast(pl.slice(x, [tok_tile, ch_tile], [t0, c0],
+                                               valid_shape=[live, ch_tile]), target_type=pl.FP32)
+                        mx_end, mn_end = pl.yield_(pl.maximum(mx, pl.row_max(xbf)),
+                                                   pl.minimum(mn, pl.row_min(xbf)))
+                    amax = pl.maximum(pl.maximum(mx_end, pl.neg(mn_end)), AMAX_EPS)
+                    scale_row = pl.reshape(pl.mul(amax, 1.0 / SCALE_MAX), [1, tok_tile])
+                    x_scale[0:1, t0 : t0 + tok_tile] = pl.tensor.set_validshape(scale_row, 1, live)
 
-                # The numerator shares the row reduction's layout and valid rows.
-                zero_scale = pl.mul(amax, 0.0)
-                scale_max = pl.add(zero_scale, SCALE_MAX)
-                inv = pl.div(scale_max, amax)
-                for cb in pl.range(C // ch_tile):
-                    c0 = cb * ch_tile
-                    xf = pl.cast(pl.slice(x, [tok_tile, ch_tile], [t0, c0],
-                                          valid_shape=[live, ch_tile]), target_type=pl.FP32)
-                    # No clamp: amax is the row's own maximum, so |x| * 127 / amax
-                    # <= 127 and a +-127 clamp cannot bind.
-                    # INT32 and then INT8, not fp32 straight to INT8: the direct
-                    # cast rounds the value to FP16 on the way, whose spacing at 127
-                    # is a sixteenth of an INT8 step, and that moves 0.9% of the
-                    # output by one step. Rounding to INT32 first makes the last cast
-                    # a truncation of an exact integer.
-                    q32 = pl.cast(pl.row_expand_mul(xf, inv), target_type=pl.INT32,
-                                  mode="rint")
-                    q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
-                    x_q[t0 : t0 + tok_tile, c0 : c0 + ch_tile] = pl.tensor.set_validshape(
-                        q_i8, live, ch_tile)
+                    # The numerator shares the row reduction's layout and valid rows.
+                    zero_scale = pl.mul(amax, 0.0)
+                    scale_max = pl.add(zero_scale, SCALE_MAX)
+                    inv = pl.div(scale_max, amax)
+                    for cb in pl.range(C // ch_tile):
+                        c0 = cb * ch_tile
+                        xf = pl.cast(pl.slice(x, [tok_tile, ch_tile], [t0, c0],
+                                              valid_shape=[live, ch_tile]), target_type=pl.FP32)
+                        # No clamp: amax is the row's own maximum, so |x| * 127 / amax
+                        # <= 127 and a +-127 clamp cannot bind.
+                        # INT32 and then INT8, not fp32 straight to INT8: the direct
+                        # cast rounds the value to FP16 on the way, whose spacing at 127
+                        # is a sixteenth of an INT8 step, and that moves 0.9% of the
+                        # output by one step. Rounding to INT32 first makes the last cast
+                        # a truncation of an exact integer.
+                        q32 = pl.cast(pl.row_expand_mul(xf, inv), target_type=pl.INT32,
+                                      mode="rint")
+                        q_i8 = pl.cast(q32, target_type=pl.INT8, mode="trunc")
+                        x_q[t0 : t0 + tok_tile, c0 : c0 + ch_tile] = pl.tensor.set_validshape(
+                            q_i8, live, ch_tile)
         return x_q, x_scale
 
     return _gdn_quant_x
@@ -125,7 +132,7 @@ EARLY_RESOLVE = True
 
 
 def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TOK_TILE,
-                        inline: bool = False):
+                        inline: bool = False, *, hidden: int = C):
     """The decode form: the per-token reduction split across the column axis.
 
     Same shape of fix as `act_quant.build_fanned_kernel`, and the same reason. The body above
@@ -150,6 +157,7 @@ def build_fanned_kernel(m: int, col_groups: int = COL_GROUPS, tok_tile: int = TO
     capacity-bound from the other side: 2 groups needs 327808 B of the 188416 B vector
     buffer, which leaves 4, 5, 8, 10, 20 and 40.
     """
+    C = hidden
     if m % tok_tile:
         raise ValueError(f"m={m} must be a multiple of tok_tile={tok_tile}")
     if C % col_groups:
@@ -222,7 +230,7 @@ gdn_quant_x_test = build_kernel()
 
 def golden_gdn_quant_x(tensors):
     """`reference.quantize_rows` verbatim: it is already the kernel's arithmetic."""
-    import reference
+    from models.qwen3_8_27b import reference
 
     q, scale = reference.quantize_rows(tensors["x"])
     tensors["x_q"].copy_(q)
@@ -234,7 +242,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, c: int = C, chunk: int = CHUNK_TILE,
     import torch
     from golden import TensorSpec
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     return [
         TensorSpec("x", [t, c], torch.bfloat16,

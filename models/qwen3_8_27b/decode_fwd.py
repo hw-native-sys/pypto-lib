@@ -6,15 +6,12 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Qwen3.8 decoder layer groups over stacked weights and shared hybrid caches."""
+"""Qwen decoder layer groups over stacked weights and shared hybrid caches."""
 import pypto.language as pl
 
-import decode_delta_rule
-import decode_kv_append
-import decode_layer
-import decode_short_conv
-from config import QWEN3_8_27B
-from decode_projection import check_batch, padded_batch
+from models.qwen3_8_27b import decode_delta_rule, decode_kv_append, decode_layer, decode_short_conv
+from models.qwen3_8_27b.config import QWEN3_5_0_8B, QWEN3_8_27B, Qwen38Config
+from models.qwen3_8_27b.decode_projection import check_batch, padded_batch
 
 # model config
 C = QWEN3_8_27B.hidden_size
@@ -51,9 +48,29 @@ STATE_FIRST_ROW = 2                 # offsets every state row off the request in
 NORM_W_SCALE = decode_layer.NORM_W_SCALE
 
 
-def build_kernel(batch: int = 16, max_pages: int = 32, groups: int = GROUPS,
-                 groups_per_call: int | None = None, inline: bool = False, active_rows: int = 0):
+def build_kernel(batch: int = 16, max_pages: int = 32, groups: int | None = None,
+                 groups_per_call: int | None = None, inline: bool = False, active_rows: int = 0,
+                 *, config: Qwen38Config = QWEN3_8_27B):
     """Run consecutive LLLA groups starting at the supplied group index."""
+    C = config.hidden_size
+    INTER = config.intermediate_size
+    INTERVAL = config.full_attention_interval
+    GDN_PER_GROUP = INTERVAL - 1
+    CQKV = config.qkv_width
+    CV = config.value_width
+    H = config.linear_num_value_heads
+    D = config.linear_value_head_dim
+    KCONV = config.linear_conv_kernel_dim
+    ATT_WIDTH = config.attention_q_width
+    KV_WIDTH = config.attention_kv_width
+    QKV_WIDTH = config.attention_qkv_width
+    ROT = config.rotary_dim
+    HEAD_DIM = config.head_dim
+    GROUPS = config.num_full_attention_layers
+    if groups is None:
+        groups = GROUPS
+    if INTERVAL != 4:
+        raise ValueError("Decode groups require three Gated DeltaNet layers and one full-attention layer")
     if not 1 <= groups <= GROUPS:
         raise ValueError(f"groups must be in [1, {GROUPS}]")
     count = groups if groups_per_call is None else groups_per_call
@@ -63,13 +80,13 @@ def build_kernel(batch: int = 16, max_pages: int = 32, groups: int = GROUPS,
     check_batch(m)
     layers = groups * INTERVAL
     gdn_layers = groups * GDN_PER_GROUP
-    gdn_options = {"inline": True, "active_rows": active_rows}
+    gdn_options = {"inline": True, "active_rows": active_rows, "config": config}
     if active_rows:
         gdn_options["head_tile"] = ACTIVE_HEAD_TILE
     linear_0 = decode_layer.build_gdn_kernel(m, **gdn_options)
     linear_1 = decode_layer.build_gdn_kernel(m, **gdn_options)
     linear_2 = decode_layer.build_gdn_kernel(m, **gdn_options)
-    full = decode_layer.build_attn_kernel(m, max_pages, inline=True)
+    full = decode_layer.build_attn_kernel(m, max_pages, inline=True, config=config)
     jit = pl.jit.inline if inline else pl.jit
 
     @jit(auto_scope=False)
@@ -249,16 +266,36 @@ def build_kernel(batch: int = 16, max_pages: int = 32, groups: int = GROUPS,
 
 
 def build_l3_kernel(batch: int, *, max_pages: int, kv_rows: int, state_count: int,
-                    groups: int = GROUPS, active_rows: int = 0):
+                    groups: int | None = None, active_rows: int = 0, config: Qwen38Config = QWEN3_8_27B):
     """Build a HOST decoder entry over stacked weights and resident hybrid caches."""
+    C = config.hidden_size
+    INTER = config.intermediate_size
+    INTERVAL = config.full_attention_interval
+    GDN_PER_GROUP = INTERVAL - 1
+    CQKV = config.qkv_width
+    CV = config.value_width
+    H = config.linear_num_value_heads
+    D = config.linear_value_head_dim
+    KCONV = config.linear_conv_kernel_dim
+    ATT_WIDTH = config.attention_q_width
+    KV_WIDTH = config.attention_kv_width
+    QKV_WIDTH = config.attention_qkv_width
+    ROT = config.rotary_dim
+    HEAD_DIM = config.head_dim
+    if groups is None:
+        groups = config.num_full_attention_layers
+    if type(batch) is not int or batch < 1:
+        raise ValueError("Decode batch must be a positive integer")
     m = padded_batch(batch)
     check_batch(m)
+    if type(active_rows) is not int or not 0 <= active_rows <= m:
+        raise ValueError("Active GDN rows must be an integer within the padded decode batch")
     if max_pages < 1 or kv_rows < groups * max_pages * PAGE or state_count < groups * GDN_PER_GROUP:
         raise ValueError("decode cache extents must cover every layer")
     layers = groups * INTERVAL
     gdn_layers = groups * GDN_PER_GROUP
     states = state_count
-    kernel = build_kernel(m, max_pages, groups=groups, active_rows=active_rows)
+    kernel = build_kernel(m, max_pages, groups=groups, active_rows=active_rows, config=config)
 
     @pl.jit.host
     def l3_decode_fwd(
@@ -331,7 +368,7 @@ def smoke_pools(batch: int, groups: int, max_pages: int) -> tuple[int, int]:
 
 
 def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
-                       context: int = SMOKE_CONTEXT, seed: int = 17):
+                       context: int = SMOKE_CONTEXT, seed: int = 17, *, config: Qwen38Config = QWEN3_8_27B):
     """Random fixtures at the composed entry's shapes, for a smoke run.
 
     **`groups` has no default here on purpose.** It is the one shape argument
@@ -358,9 +395,22 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
     import torch
     from golden import ScalarSpec, TensorSpec
 
-    import decode_attention
-    import reference
+    from models.qwen3_8_27b import decode_attention, reference
 
+    C = config.hidden_size
+    INTER = config.intermediate_size
+    INTERVAL = config.full_attention_interval
+    GDN_PER_GROUP = INTERVAL - 1
+    CQKV = config.qkv_width
+    CV = config.value_width
+    H = config.linear_num_value_heads
+    D = config.linear_value_head_dim
+    KCONV = config.linear_conv_kernel_dim
+    ATT_WIDTH = config.attention_q_width
+    KV_WIDTH = config.attention_kv_width
+    QKV_WIDTH = config.attention_qkv_width
+    ROT = config.rotary_dim
+    HEAD_DIM = config.head_dim
     m = padded_batch(batch)
     check_batch(m)
     layers = groups * INTERVAL
@@ -369,7 +419,6 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
     if pages > max_pages:
         raise ValueError(f"context={context} needs {pages} pages, over max_pages={max_pages}")
     kv_rows, states = smoke_pools(batch, groups, max_pages)
-    pool_pages = kv_rows // PAGE
 
     def gen(offset):
         return torch.Generator().manual_seed(seed + offset)
@@ -389,26 +438,27 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
 
     def rope(index):
         return lambda: reference.rotary_cos_sin(
-            torch.full((m,), context - 1), QWEN3_8_27B)[index].float()
+            torch.full((m,), context - 1), config)[index].float()
 
     def rowmap():
         order = torch.randperm(states - STATE_FIRST_ROW, generator=gen(40))
         return (order[:gdn_layers * m] + STATE_FIRST_ROW).to(torch.int32)
 
-    table_rows = torch.zeros(groups * m, max_pages, dtype=torch.int32)
-    for row in range(groups * m):
-        for p in range(pages):
-            table_rows[row, p] = (p * groups * m + row) % pool_pages
+    def smoke_table():
+        table = torch.zeros(groups * m, max_pages, dtype=torch.int32)
+        table[:, :pages] = torch.arange(pages * groups * m, dtype=torch.int32).reshape(pages, -1).T
+        return table
+
     # The rows no sequence owns are zero, which is `decode_attention`'s contract: the
     # mask closes an unowned column only after its score exists, so a large value there
     # still reaches `row_max` and the PV matmul. Serving must hold the same, and this
     # fixture would otherwise run the composed entry at a cache state it must never see.
     seq_lens_vec = torch.full((m,), context, dtype=torch.int32)
-    owned = decode_attention.owned_mask(table_rows, seq_lens_vec, kv_rows)
 
     def pool(offset):
         def make():
             t = torch.randn(kv_rows, KV_WIDTH, generator=gen(offset)) * 0.5
+            owned = decode_attention.owned_mask(smoke_table(), seq_lens_vec, kv_rows)
             t[~owned] = 0.0
             return t.to(torch.bfloat16)
         return make
@@ -465,7 +515,7 @@ def build_tensor_specs(batch: int, groups: int, max_pages: int = SMOKE_PAGES,
         TensorSpec("rope_sin", [m, ROT], torch.float32, init_value=rope(1)),
         TensorSpec("state_rows", [gdn_layers * m], torch.int32, init_value=rowmap),
         TensorSpec("block_tables", [groups * m, max_pages], torch.int32,
-                   init_value=lambda: table_rows),
+                   init_value=smoke_table),
         TensorSpec("seq_lens", [m], torch.int32, init_value=lambda: seq_lens_vec),
         TensorSpec("tail_mask", [PAGE + 1, PAGE], torch.float32,
                    init_value=lambda: decode_attention.build_tail_mask()),
@@ -487,13 +537,15 @@ if __name__ == "__main__":
 
     from golden import run
 
+    models = {model.name: model for model in (QWEN3_5_0_8B, QWEN3_8_27B)}
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a2a3", "a5"], default="a2a3")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)
+    parser.add_argument("--model", choices=models, default=QWEN3_8_27B.name, help="Model dimensions (default %(default)s)")
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--groups", type=int, default=SMOKE_GROUPS,
-                        help=f"LLLA groups to stack; {GROUPS} is the whole model")
+                        help="LLLA groups to stack (default %(default)s)")
     parser.add_argument("--max-pages", type=int, default=SMOKE_PAGES,
                         help="pages per sequence per full-attention layer")
     parser.add_argument("--context", type=int, default=SMOKE_CONTEXT,
@@ -505,15 +557,19 @@ if __name__ == "__main__":
                         choices=range(5))
     args = parser.parse_args()
 
+    config = models[args.model]
+    max_groups = config.num_hidden_layers // config.full_attention_interval
+    if not 1 <= args.groups <= max_groups:
+        parser.error(f"--groups must be in [1, {max_groups}] for {config.name}")
     kv_rows, state_count = smoke_pools(args.batch, args.groups, args.max_pages)
-    print(f"[case] decode_fwd batch={args.batch} groups={args.groups} "
-          f"layers={args.groups * INTERVAL} active_rows={args.active_rows}", flush=True)
+    print(f"[case] decode_fwd model={config.name} batch={args.batch} groups={args.groups} "
+          f"layers={args.groups * config.full_attention_interval} active_rows={args.active_rows}", flush=True)
     result = run(
         fn=build_l3_kernel(args.batch, max_pages=args.max_pages, kv_rows=kv_rows,
                            state_count=state_count, groups=args.groups,
-                           active_rows=args.active_rows),
+                           active_rows=args.active_rows, config=config),
         specs=build_tensor_specs(batch=args.batch, groups=args.groups,
-                                 max_pages=args.max_pages, context=args.context),
+                                 max_pages=args.max_pages, context=args.context, config=config),
         # Smoke only, as three of the four composed decode entries in this tree are:
         # `deepseek_v4_flash_mtp`, `_dspark` and `deepseek_v4_1_flash` all run
         # `l3_decode_fwd` with no golden, and only `_lowlat` carries one. The per-layer

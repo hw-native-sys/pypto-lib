@@ -22,7 +22,7 @@ at a decode batch the prefill value makes that quotient zero. The decode path us
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -51,9 +51,10 @@ SCALE = D ** -0.5
 
 
 def build_kernel(row_tile: int = ROW_TILE, group: int = GROUP, tok_tile: int = TOK_TILE,
-                 inline: bool = False):
+                 inline: bool = False, *, heads: int = H, key_heads: int = HG):
     """Norm and gate at given tiles; `t * HG` must divide by `row_tile * group` and `t` by `tok_tile`."""
 
+    H, HG = heads, key_heads
     rows_tile = row_tile * group            # (token, head) rows one block walks
 
     @(pl.jit.inline if inline else pl.jit)
@@ -157,7 +158,7 @@ def _split(which: int, t: int, hg: int, d: int, chunk: int, weights: str | None)
     """q (0) or k (1) out of the conv output: the chain keeps only their normed forms."""
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     src = reference.block_inputs("qkv_conv", t, QWEN3_8_27B, chunk, weights=weights)
     width = hg * d
@@ -172,7 +173,7 @@ def _split(which: int, t: int, hg: int, d: int, chunk: int, weights: str | None)
 def _proj(key: str, t: int, chunk: int, weights: str | None):
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     src = reference.block_inputs(key, t, QWEN3_8_27B, chunk, weights=weights)
     return lambda: src().to(torch.bfloat16)
@@ -181,7 +182,7 @@ def _proj(key: str, t: int, chunk: int, weights: str | None):
 def _param(name: str, weights: str | None):
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def load():
         w = (reference.make_block_weights(QWEN3_8_27B) if weights is None
@@ -212,7 +213,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, h: int = H, hg: int = HG, d: int = D,
 
 def compare_against_reference(t: int, chunk: int, weights: str | None):
     """Report each output's distance from the float64 reference beside the golden gate."""
-    import reference
+    from models.qwen3_8_27b import reference
 
     def make(key, transform=None):
         def compare(actual, expected, **kw):

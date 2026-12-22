@@ -28,19 +28,12 @@ default to what the layer ships; see the optimization page for what they cost.
 """
 import pypto.language as pl
 
-import a8w8_linear
-import act_quant
-import decode_attention
-import decode_delta_rule
-import decode_gated_attention
-import decode_gdn_block
-import decode_kv_append
-import decode_short_conv
-import gate_up_swiglu
-import quant_x
-import rmsnorm
-from config import LINEAR_ATTENTION, QWEN3_8_27B
-from decode_projection import M_FRACTAL, check_batch, padded_batch
+from models.qwen3_8_27b import (
+    a8w8_linear, act_quant, decode_attention, decode_delta_rule, decode_gated_attention,
+    decode_gdn_block, decode_kv_append, decode_short_conv, gate_up_swiglu, quant_x, rmsnorm,
+)
+from models.qwen3_8_27b.config import LINEAR_ATTENTION, QWEN3_8_27B, Qwen38Config
+from models.qwen3_8_27b.decode_projection import M_FRACTAL, check_batch, padded_batch
 
 # model config
 C = QWEN3_8_27B.hidden_size                 # the residual stream
@@ -100,7 +93,7 @@ def run_config(backend_type: str = "a2a3", sim: bool = False, device: int = 0,
                 enable_chip_swimlane=swimlane)
 
 
-def _build_mlp(batch: int, fanned: bool = True):
+def _build_mlp(batch: int, fanned: bool = True, *, config: Qwen38Config = QWEN3_8_27B):
     """The four decode MLP stages as one program: quantise, gate and up with SwiGLU,
     quantise again, then down.
 
@@ -126,16 +119,20 @@ def _build_mlp(batch: int, fanned: bool = True):
     `a8w8_linear` requires an even `n_group`, its inner loop pairing n-tiles, so `down_proj`
     cannot run one n-tile per block.
     """
+    C = config.hidden_size
+    INTER = config.intermediate_size
     check_batch(batch)
     up_n_tile, up_k_tile, up_n_group = MLP_TILES["gate_up_swiglu"]
     down_n_tile, down_k_tile, down_n_group = MLP_TILES["down_proj"]
 
     if fanned:
-        quant = quant_x.build_fanned_kernel(batch, col_groups=X_COL_GROUPS, inline=True)
-        act_q_op = act_quant.build_fanned_kernel(batch, col_groups=ACT_COL_GROUPS, inline=True)
+        quant = quant_x.build_fanned_kernel(batch, col_groups=X_COL_GROUPS, inline=True, hidden=C)
+        group_width = QWEN3_8_27B.intermediate_size // ACT_COL_GROUPS
+        act_groups = (INTER + group_width - 1) // group_width
+        act_q_op = act_quant.build_fanned_kernel(batch, col_groups=act_groups, inline=True, intermediate=INTER)
     else:
-        quant = quant_x.build_kernel(tok_tile=M_FRACTAL, group=1, inline=True)
-        act_q_op = act_quant.qwen3_act_quant
+        quant = quant_x.build_kernel(tok_tile=M_FRACTAL, group=1, inline=True, hidden=C)
+        act_q_op = act_quant.build_kernel(INTER, inline=True)
     op_gate_up = gate_up_swiglu.build_kernel(m=batch, k=C, n=INTER, inline=True,
                                              m_tile=batch, n_tile=up_n_tile, k_tile=up_k_tile,
                                              m_group=1, n_group=up_n_group,
@@ -177,7 +174,7 @@ def _build_mlp(batch: int, fanned: bool = True):
 
 
 def _parts(batch: int, norm_col_groups: int | None = NORM_COL_GROUPS,
-           mlp_fanned: bool = True):
+           mlp_fanned: bool = True, *, config: Qwen38Config = QWEN3_8_27B):
     """The padded batch, the two add-and-norm stages and the MLP, which both layers share.
 
     The two norms are separate instances of one builder rather than one callee called
@@ -187,26 +184,38 @@ def _parts(batch: int, norm_col_groups: int | None = NORM_COL_GROUPS,
     `norm_col_groups=None` builds each add-and-norm's unfanned form and `mlp_fanned=False`
     the MLP quantisers' unfanned form. Both default to what the layer ships.
     """
+    hidden = config.hidden_size
+    if norm_col_groups == NORM_COL_GROUPS:
+        units = hidden // rmsnorm.STORE_GROUP
+        norm_col_groups = max(n for n in range(1, NORM_COL_GROUPS + 1) if units % n == 0)
     m = padded_batch(batch)
     check_batch(m)
     if norm_col_groups is None:
         def norm():
             return rmsnorm.build_residual_kernel(tok_tile=NORM_TOK_TILE, k_tile=NORM_K_TILE,
-                                                 inline=True)
+                                                 inline=True, hidden=hidden)
     else:
         def norm():
             return rmsnorm.build_fanned_residual_kernel(m, col_groups=norm_col_groups,
-                                                        inline=True)
-    mlp = _build_mlp(m, fanned=mlp_fanned)
+                                                        inline=True, hidden=hidden)
+    mlp = _build_mlp(m, fanned=mlp_fanned, config=config)
     return m, norm(), norm(), mlp
 
 
 def build_gdn_kernel(batch: int, head_tile: int = decode_gdn_block.HEAD_TILE,
                      norm_col_groups: int | None = NORM_COL_GROUPS, mlp_fanned: bool = True,
-                     inline: bool = False, active_rows: int = 0):
+                     inline: bool = False, active_rows: int = 0, *, config: Qwen38Config = QWEN3_8_27B):
     """A linear-attention layer: the Gated DeltaNet mixer between the two norms."""
-    m, norm_in, norm_post, mlp = _parts(batch, norm_col_groups, mlp_fanned)
-    mixer = decode_gdn_block.build_kernel(m, head_tile=head_tile, inline=True, active_rows=active_rows)
+    C = config.hidden_size
+    INTER = config.intermediate_size
+    CQKV = config.qkv_width
+    CV = config.value_width
+    H = config.linear_num_value_heads
+    D = config.linear_value_head_dim
+    KCONV = config.linear_conv_kernel_dim
+    STATE_LEN = KCONV - 1
+    m, norm_in, norm_post, mlp = _parts(batch, norm_col_groups, mlp_fanned, config=config)
+    mixer = decode_gdn_block.build_kernel(m, head_tile=head_tile, inline=True, active_rows=active_rows, config=config)
 
     @(pl.jit.inline if inline else pl.jit)
     def decode_gdn_layer(
@@ -256,11 +265,18 @@ def build_gdn_kernel(batch: int, head_tile: int = decode_gdn_block.HEAD_TILE,
 
 def build_attn_kernel(batch: int, max_pages: int, splits: int | None = None,
                       norm_col_groups: int | None = NORM_COL_GROUPS, mlp_fanned: bool = True,
-                      inline: bool = False):
+                      inline: bool = False, *, config: Qwen38Config = QWEN3_8_27B):
     """A full-attention layer: the gated-attention mixer between the two norms."""
-    m, norm_in, norm_post, mlp = _parts(batch, norm_col_groups, mlp_fanned)
+    C = config.hidden_size
+    INTER = config.intermediate_size
+    ATT_WIDTH = config.attention_q_width
+    KV_WIDTH = config.attention_kv_width
+    QKV_WIDTH = config.attention_qkv_width
+    ROT = config.rotary_dim
+    HEAD_DIM = config.head_dim
+    m, norm_in, norm_post, mlp = _parts(batch, norm_col_groups, mlp_fanned, config=config)
     mixer = decode_gated_attention.build_kernel(m, max_pages=max_pages, splits=splits,
-                                                inline=True)
+                                                inline=True, config=config)
 
     @(pl.jit.inline if inline else pl.jit)
     def decode_attn_layer(
@@ -347,7 +363,7 @@ def build_tensor_specs(kind: str, batch: int = 16, weights: str | None = None,
     import torch
     from golden import TensorSpec
 
-    import mlp
+    from models.qwen3_8_27b import mlp
 
     m = padded_batch(batch)
     if kind == "gdn":
@@ -429,7 +445,7 @@ def _gdn_mixer(tensors, quant: bool):
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     w = gdn_weights(tensors)
     rows = tensors["state_rows"].tolist()
@@ -462,7 +478,7 @@ def _attn_mixer(tensors, quant: bool):
     harness's own pages -- which is what the page gates then compare -- and the truth is
     given clones taken before that happens.
     """
-    import reference
+    from models.qwen3_8_27b import reference
 
     w = decode_gated_attention.attn_weights(tensors)
     if quant:
@@ -507,7 +523,7 @@ def golden_decode_layer(kind: str):
     """
     import torch
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     def golden(tensors):
         reference.host_torch_setup()
@@ -598,7 +614,7 @@ def compare_fns(kind: str) -> dict:
 if __name__ == "__main__":
     import argparse
 
-    import weights
+    from models.qwen3_8_27b import weights
     from golden import run
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])

@@ -43,14 +43,11 @@ from collections.abc import Callable
 import torch
 import torch.nn.functional as F
 
-if __package__:
-    from .config import GDN_QUANT, QWEN3_8_27B, Qwen38Config
-    from .utils import _check, _report
-    from .delta_rule_reference import REF_DTYPE, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref, chunk_h_ref, chunk_o_ref
-else:
-    from config import GDN_QUANT, QWEN3_8_27B, Qwen38Config
-    from utils import _check, _report
-    from delta_rule_reference import REF_DTYPE, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref, chunk_h_ref, chunk_o_ref
+from models.qwen3_8_27b.config import GDN_QUANT, QWEN3_8_27B, Qwen38Config
+from models.qwen3_8_27b.delta_rule_reference import (
+    REF_DTYPE, chunk_h_ref, chunk_o_ref, cumsum_ref, kkt_ref, solve_tril_ref, wy_fast_ref,
+)
+from models.qwen3_8_27b.utils import _check, _report
 
 MAX_THREADS = 32
 
@@ -171,7 +168,7 @@ def delta_rule(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
 
 def recurrent_delta_rule(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
                          beta: torch.Tensor, g: torch.Tensor,
-                         initial_state: torch.Tensor | None = None
+                         initial_state: torch.Tensor | None = None, *, narrow_state: bool = False
                          ) -> tuple[torch.Tensor, torch.Tensor]:
     """The decode form: one token at a time, carrying the recurrent state.
 
@@ -191,7 +188,8 @@ def recurrent_delta_rule(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
     straight in. Returns `o` as `[T, H, D]` and the state leaving the last
     token.
 
-    Float64 throughout: this is the oracle the device kernel is gated against,
+    With narrow_state the recurrent handoff rounds to FP32 after each token.
+    The default uses float64 throughout: this is the oracle the device kernel is gated against,
     and the state accumulates over every token, so a narrow reference would
     drift from the thing being measured rather than bound it.
     """
@@ -211,6 +209,8 @@ def recurrent_delta_rule(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor,
             delta = (vf[i, hh, :] - s.T @ k_t) * bf[i, hh]
             s = s + k_t[:, None] * delta[None, :]
             o[i, hh, :] = s.T @ qf[i, kh, :]
+            if narrow_state:
+                s = s.float().to(REF_DTYPE)
         state[hh] = s
     return o, state
 
@@ -312,6 +312,12 @@ def quantize_rows(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, amax / GDN_QUANT.scale_max
 
 
+def w8a8_linear(a_q, a_scale, w_q, w_scale):
+    """Apply the FP32 channel and token scales to the integer dot product, in kernel order."""
+    acc = a_q.float() @ w_q.float().t()
+    return acc * w_scale.float()[None, :] * a_scale.float().reshape(-1, 1)
+
+
 def dequantize(q: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     """int8 rows times their fp32 scale, in float64: exact, the integers being small."""
     return q.to(REF_DTYPE) * scale.to(REF_DTYPE)[:, None]
@@ -345,9 +351,9 @@ def weight(w: dict[str, torch.Tensor], module: str) -> torch.Tensor:
     return value.to(REF_DTYPE)
 
 
-def linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+def linear(x: torch.Tensor, weight: torch.Tensor, dtype=REF_DTYPE) -> torch.Tensor:
     """`nn.Linear` without bias: `x @ W^T`, W stored `[out, in]`."""
-    return x.to(REF_DTYPE) @ weight.to(REF_DTYPE).t()
+    return x.to(dtype) @ weight.to(dtype).t()
 
 
 def short_conv(x: torch.Tensor, weight: torch.Tensor,
@@ -594,15 +600,15 @@ def make_text_inputs(t: int, cfg: Qwen38Config, seed: int = 42) -> torch.Tensor:
     return torch.randint(0, cfg.vocab_size, (t,), generator=gen, dtype=torch.int64)
 
 
-def rmsnorm(x: torch.Tensor, norm_weight: torch.Tensor, eps: float) -> torch.Tensor:
+def rmsnorm(x: torch.Tensor, norm_weight: torch.Tensor, eps: float, dtype=REF_DTYPE) -> torch.Tensor:
     """Qwen3.5's zero-centred RMSNorm: ``norm(x) * (1 + weight)``.
 
     This is distinct from the GDN block's :func:`gated_rmsnorm`, whose weight is
     centred at one and whose gate follows the norm.
     """
-    xf = x.to(REF_DTYPE)
+    xf = x.to(dtype)
     variance = (xf * xf).mean(dim=-1, keepdim=True)
-    return xf * torch.rsqrt(variance + eps) * (1.0 + norm_weight.to(REF_DTYPE))
+    return xf * torch.rsqrt(variance + eps) * (1.0 + norm_weight.to(dtype))
 
 
 def swiglu_act(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
@@ -653,10 +659,7 @@ def mlp_inputs(key: str, t: int, hidden: int, inter: int, seed: int = 42,
                 st[name] = q
                 st[name + "_scale"] = scale
         else:
-            if __package__:
-                from .weights import modelslim_quantize_rows
-            else:
-                from weights import modelslim_quantize_rows
+            from models.qwen3_8_27b.weights import modelslim_quantize_rows
 
             layer = torch.load(weights, weights_only=True)
             for name, module in MLP_MODULES:
@@ -676,17 +679,16 @@ def gate_up_swiglu(a_q: torch.Tensor, a_scale: torch.Tensor,
     is where the unfused pair stored them and the fused kernel keeps the same
     narrowing. `a_scale` is the `[1, M]` row the kernels read.
     """
-    af = dequantize(a_q, a_scale.reshape(-1))
-    gate = (af @ dequantize(w_gate, w_gate_scale).t()).to(MODEL_DTYPE)
-    up = (af @ dequantize(w_up, w_up_scale).t()).to(MODEL_DTYPE)
-    return swiglu_act(gate, up)
+    gate = w8a8_linear(a_q, a_scale, w_gate, w_gate_scale).to(MODEL_DTYPE).float()
+    up = w8a8_linear(a_q, a_scale, w_up, w_up_scale).to(MODEL_DTYPE).float()
+    return ((gate / (torch.exp(-gate) + 1.0)) * up).to(REF_DTYPE)
 
 
 def mlp_w8a8(x: torch.Tensor, w_gate: torch.Tensor, w_gate_scale: torch.Tensor,
              w_up: torch.Tensor, w_up_scale: torch.Tensor,
              w_down: torch.Tensor, w_down_scale: torch.Tensor,
              act_bf16: bool = False) -> torch.Tensor:
-    """The MLP as the kernels compute it: int8 both sides, float64 in between.
+    """The W8A8 MLP with FP32 dequantization and BF16 projection outputs.
 
     The fake-quant reference rather than the float64 truth. The activation
     entering `down_proj` is quantised per token exactly as `swiglu_quant`
@@ -709,14 +711,11 @@ def mlp_w8a8(x: torch.Tensor, w_gate: torch.Tensor, w_gate_scale: torch.Tensor,
     implements.
     """
     x_q, x_scale = quantize_rows(x)
-    xf = dequantize(x_q, x_scale)
-    gate = (xf @ dequantize(w_gate, w_gate_scale).t()).to(MODEL_DTYPE)
-    up = (xf @ dequantize(w_up, w_up_scale).t()).to(MODEL_DTYPE)
-    act = swiglu_act(gate, up)
+    act = gate_up_swiglu(x_q, x_scale, w_gate, w_gate_scale, w_up, w_up_scale)
     if act_bf16:
-        act = act.to(MODEL_DTYPE).to(REF_DTYPE)
+        act = act.to(MODEL_DTYPE)
     act_q, act_scale = quantize_rows(act)
-    out = dequantize(act_q, act_scale) @ dequantize(w_down, w_down_scale).t()
+    out = w8a8_linear(act_q, act_scale, w_down, w_down_scale)
     return out.to(MODEL_DTYPE).to(REF_DTYPE)
 
 
@@ -784,9 +783,9 @@ def _apply_partial_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -
 
 def attn_qk_norm_rope(qg: torch.Tensor, k: torch.Tensor, q_norm_w: torch.Tensor,
                       k_norm_w: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor,
-                      heads: int, kv_heads: int, head_dim: int, eps: float
+                      heads: int, kv_heads: int, head_dim: int, eps: float, dtype=REF_DTYPE
                       ) -> tuple[torch.Tensor, torch.Tensor]:
-    """The attention q/k norm and partial RoPE on the kernels' flat layout, in float64.
+    """The attention q/k norm and partial RoPE on the kernels' flat layout.
 
     `qg` is the `q_proj` output, `[T, heads * 2 * head_dim]` with head `h`'s
     query in the first half of its `2 * head_dim` columns and its gate in the
@@ -795,25 +794,25 @@ def attn_qk_norm_rope(qg: torch.Tensor, k: torch.Tensor, q_norm_w: torch.Tensor,
     `q` as `[T, heads * head_dim]` and `k` as `[T, kv_heads * head_dim]`.
     """
     t = qg.shape[0]
-    q = qg.to(REF_DTYPE).reshape(t, heads, 2 * head_dim)[..., :head_dim]
-    kk = k.to(REF_DTYPE).reshape(t, kv_heads, head_dim)
-    q = rmsnorm(q, q_norm_w, eps) * head_dim ** -0.5
-    kk = rmsnorm(kk, k_norm_w, eps)
-    cos, sin = cos.to(REF_DTYPE), sin.to(REF_DTYPE)
+    q = qg.reshape(t, heads, 2 * head_dim)[..., :head_dim]
+    kk = k.reshape(t, kv_heads, head_dim)
+    q = rmsnorm(q, q_norm_w, eps, dtype) * head_dim ** -0.5
+    kk = rmsnorm(kk, k_norm_w, eps, dtype)
+    cos, sin = cos.to(dtype), sin.to(dtype)
     q = _apply_partial_rope(q, cos, sin).reshape(t, heads * head_dim)
     kk = _apply_partial_rope(kk, cos, sin).reshape(t, kv_heads * head_dim)
     return q, kk
 
 
-def attn_gate(attended: torch.Tensor, qg: torch.Tensor, heads: int, head_dim: int) -> torch.Tensor:
-    """`attended * sigmoid(gate)` on the kernels' flat layout, in float64.
+def attn_gate(attended: torch.Tensor, qg: torch.Tensor, heads: int, head_dim: int, dtype=REF_DTYPE) -> torch.Tensor:
+    """`attended * sigmoid(gate)` on the kernels' flat layout.
 
     `gate` is the second half of each head's `2 * head_dim` columns of the
     `q_proj` output `qg`; `attended` is `[T, heads * head_dim]`.
     """
     t = qg.shape[0]
-    gate = qg.to(REF_DTYPE).reshape(t, heads, 2 * head_dim)[..., head_dim:].reshape(t, heads * head_dim)
-    return attended.to(REF_DTYPE) * torch.sigmoid(gate)
+    gate = qg.to(dtype).reshape(t, heads, 2 * head_dim)[..., head_dim:].reshape(t, heads * head_dim)
+    return attended.to(dtype) * torch.reciprocal(torch.exp(-gate) + 1.0)
 
 
 ATTN_WEIGHTS = ("q_proj", "k_proj", "v_proj", "o_proj")
@@ -846,10 +845,7 @@ def attn_inputs(key: str, t: int, cfg: Qwen38Config, weights: str | None = None,
                 dense[name] = (torch.randn(cfg.head_dim, generator=gen) * 0.5).to(MODEL_DTYPE)
             quantize = quantize_rows
         else:
-            if __package__:
-                from .weights import modelslim_quantize_rows
-            else:
-                from weights import modelslim_quantize_rows
+            from models.qwen3_8_27b.weights import modelslim_quantize_rows
 
             layer = torch.load(weights, weights_only=True)
             dense = {name: layer[name + ".weight"] for name in (*ATTN_WEIGHTS, "q_norm", "k_norm")}
@@ -867,11 +863,17 @@ def attn_inputs(key: str, t: int, cfg: Qwen38Config, weights: str | None = None,
     return st[key]
 
 
+def _attn_qkv(x, w):
+    x_q, scale = quantize_rows(x)
+    return tuple(w8a8_linear(x_q, scale, w[name], w[name + "_scale"]).to(MODEL_DTYPE)
+                 for name in ("w_q", "w_k", "w_v"))
+
+
 def attn_w8a8(x: torch.Tensor, w: dict[str, torch.Tensor], cos: torch.Tensor, sin: torch.Tensor,
               cfg: Qwen38Config, prefix_k: torch.Tensor | None = None,
               prefix_v: torch.Tensor | None = None,
               return_cache: bool = False):
-    """The gated-attention mixer as the kernels compute it: int8 both sides, float64 between.
+    """The gated-attention mixer with W8A8 projections and BF16 hand-offs.
 
     The fake-quant reference, not the truth. Every hand-off the kernels make
     in BF16 is rounded to BF16 here -- the three projections, the normed and
@@ -879,20 +881,17 @@ def attn_w8a8(x: torch.Tensor, w: dict[str, torch.Tensor], cos: torch.Tensor, si
     the kernels' per-token quantiser. *w* holds the `attn_inputs` keys.
     """
     h, hkv, d = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
-    x_q, x_scale = quantize_rows(x)
-    xf = dequantize(x_q, x_scale)
-    qg = (xf @ dequantize(w["w_q"], w["w_q_scale"]).t()).to(MODEL_DTYPE)
-    k = (xf @ dequantize(w["w_k"], w["w_k_scale"]).t()).to(MODEL_DTYPE)
-    v = (xf @ dequantize(w["w_v"], w["w_v_scale"]).t()).to(MODEL_DTYPE)
-    q_rot, k_rot = attn_qk_norm_rope(qg, k, w["q_norm_w"], w["k_norm_w"], cos, sin, h, hkv, d, cfg.rms_norm_eps)
+    qg, k, v = _attn_qkv(x, w)
+    q_rot, k_rot = attn_qk_norm_rope(qg, k, w["q_norm_w"], w["k_norm_w"], cos, sin,
+                                     h, hkv, d, cfg.rms_norm_eps, torch.float32)
     k_attn = k_rot.to(MODEL_DTYPE)
     v_attn = v
     if prefix_k is not None:
         k_attn = torch.cat([prefix_k, k_attn])
         v_attn = torch.cat([prefix_v, v_attn])
     attended = causal_gqa_attention(q_rot.to(MODEL_DTYPE), k_attn, v_attn, h, hkv, d).to(MODEL_DTYPE)
-    act_q, act_scale = quantize_rows(attn_gate(attended, qg, h, d))
-    out = dequantize(act_q, act_scale) @ dequantize(w["w_o"], w["w_o_scale"]).t()
+    act_q, act_scale = quantize_rows(attn_gate(attended, qg, h, d, torch.float32))
+    out = w8a8_linear(act_q, act_scale, w["w_o"], w["w_o_scale"])
     result = out.to(MODEL_DTYPE).to(REF_DTYPE)
     return (result, k_rot.to(MODEL_DTYPE), v) if return_cache else result
 
@@ -1185,20 +1184,16 @@ def attn_w8a8_decode(x: torch.Tensor, w: dict[str, torch.Tensor], cos: torch.Ten
     attention call takes `scale = 1.0`. `k_pages` and `v_pages` are updated in place.
     """
     h, hkv, d = cfg.num_attention_heads, cfg.num_key_value_heads, cfg.head_dim
-    x_q, x_scale = quantize_rows(x)
-    xf = dequantize(x_q, x_scale)
-    qg = (xf @ dequantize(w["w_q"], w["w_q_scale"]).t()).to(MODEL_DTYPE)
-    k = (xf @ dequantize(w["w_k"], w["w_k_scale"]).t()).to(MODEL_DTYPE)
-    v = (xf @ dequantize(w["w_v"], w["w_v_scale"]).t()).to(MODEL_DTYPE)
+    qg, k, v = _attn_qkv(x, w)
     q_rot, k_rot = attn_qk_norm_rope(qg, k, w["q_norm_w"], w["k_norm_w"], cos, sin,
-                                     h, hkv, d, cfg.rms_norm_eps)
+                                     h, hkv, d, cfg.rms_norm_eps, torch.float32)
     append_kv_pages(k_pages, v_pages, block_table, seq_lens,
                     k_rot.to(MODEL_DTYPE), v, page_size)
     attended = decode_gqa_attention(q_rot.to(MODEL_DTYPE), k_pages, v_pages, block_table,
                                     seq_lens, h, hkv, d, page_size,
                                     scale=1.0).to(MODEL_DTYPE)
-    act_q, act_scale = quantize_rows(attn_gate(attended, qg, h, d))
-    out = dequantize(act_q, act_scale) @ dequantize(w["w_o"], w["w_o_scale"]).t()
+    act_q, act_scale = quantize_rows(attn_gate(attended, qg, h, d, torch.float32))
+    out = w8a8_linear(act_q, act_scale, w["w_o"], w["w_o_scale"])
     return out.to(MODEL_DTYPE).to(REF_DTYPE)
 
 
@@ -1308,13 +1303,14 @@ def residual_layer(residual: torch.Tensor, delta: torch.Tensor, norm_in_w: torch
     def narrow(x: torch.Tensor) -> torch.Tensor:
         return x.to(MODEL_DTYPE).to(REF_DTYPE) if quant else x
 
+    norm_dtype = torch.float32 if quant else REF_DTYPE
     st = {}
     st["residual"] = resid(residual.to(REF_DTYPE) + delta.to(REF_DTYPE))
-    st["input_norm"] = narrow(rmsnorm(st["residual"], norm_in_w, cfg.rms_norm_eps))
+    st["input_norm"] = narrow(rmsnorm(st["residual"], norm_in_w, cfg.rms_norm_eps, norm_dtype))
     st["mixer"] = narrow(mixer(st["input_norm"]))
     st["residual_out"] = resid(st["residual"] + st["mixer"])
     st["post_attention_norm"] = narrow(
-        rmsnorm(st["residual_out"], norm_post_w, cfg.rms_norm_eps))
+        rmsnorm(st["residual_out"], norm_post_w, cfg.rms_norm_eps, norm_dtype))
     args = (st["post_attention_norm"], mlp_w["w_gate"], mlp_w["w_gate_scale"],
             mlp_w["w_up"], mlp_w["w_up_scale"], mlp_w["w_down"], mlp_w["w_down_scale"])
     st["mlp_out"] = mlp_w8a8(*args, act_bf16=True) if quant else mlp_truth(*args)
@@ -1324,13 +1320,15 @@ def residual_layer(residual: torch.Tensor, delta: torch.Tensor, norm_in_w: torch
 
 def text_prefill(input_ids: torch.Tensor, w: dict[str, torch.Tensor], cfg: Qwen38Config,
                  chunk: int, position_ids: torch.Tensor | None = None,
-                 capture_intermediates: bool = False) -> dict[str, torch.Tensor]:
+                 capture_intermediates: bool = False, *,
+                 logit_positions: torch.Tensor | None = None) -> dict[str, torch.Tensor]:
     """Complete text-only prefill for one sequence, from token ids to logits.
 
     ``w`` uses the checkpoint's native ``Qwen3_5ForConditionalGeneration`` key
     names. The returned ``hidden`` and ``logits`` are always present. With
     ``capture_intermediates``, the dictionary also contains the embedding and
     every decoder-layer boundary used by the Transformers equivalence test.
+    Supply logit_positions to project only the requested hidden rows onto the vocabulary.
     """
     if input_ids.ndim != 1:
         raise ValueError(f"text_prefill expects one packed sequence [T], got {tuple(input_ids.shape)}")
@@ -1346,8 +1344,8 @@ def text_prefill(input_ids: torch.Tensor, w: dict[str, torch.Tensor], cfg: Qwen3
     if position_ids.shape != (t,):
         raise ValueError(f"position_ids must have shape ({t},), got {tuple(position_ids.shape)}")
 
-    embedding_weight = w["model.language_model.embed_tokens.weight"].to(REF_DTYPE)
-    hidden = F.embedding(input_ids.to(torch.int64), embedding_weight)
+    embedding_weight = w["model.language_model.embed_tokens.weight"]
+    hidden = F.embedding(input_ids.to(torch.int64), embedding_weight).to(REF_DTYPE)
     state = {"embedding": hidden} if capture_intermediates else {}
     for layer_idx in range(cfg.num_hidden_layers):
         layer = decoder_layer(hidden, w, cfg, layer_idx, chunk, position_ids)
@@ -1356,7 +1354,8 @@ def text_prefill(input_ids: torch.Tensor, w: dict[str, torch.Tensor], cfg: Qwen3
             state.update({f"layers.{layer_idx}.{name}": value for name, value in layer.items()})
 
     hidden = rmsnorm(hidden, w["model.language_model.norm.weight"], cfg.rms_norm_eps)
-    logits = linear(hidden, weight(w, "lm_head"))
+    selected = hidden if logit_positions is None else hidden[logit_positions]
+    logits = linear(selected, weight(w, "lm_head"))
     state.update(hidden=hidden, logits=logits)
     return state
 

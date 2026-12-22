@@ -11,10 +11,10 @@ A[i, j] = (k_i . k_j) * exp(min(g_i - g_j, 0)) * beta_i for j < i, else 0."""
 import pypto.language as pl
 import torch
 
-from chunk_cumsum import CHUNK_TILE, cumsum_ref
-from config import QWEN3_8_27B
-from delta_rule_reference import kkt_ref
-from reference import make_inputs, to_hT
+from models.qwen3_8_27b.chunk_cumsum import CHUNK_TILE, cumsum_ref
+from models.qwen3_8_27b.config import QWEN3_8_27B
+from models.qwen3_8_27b.delta_rule_reference import kkt_ref
+from models.qwen3_8_27b.reference import make_inputs, to_hT
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -41,59 +41,67 @@ DEFAULT_CASES = (128, 256, 1024)
 BENCH_SEQ = 8192        # prefill tokens, selected explicitly with --seq-len
 
 
-def _gdn_scaled_dot_kkt(
-    k: pl.Tensor[[T_DYN, HG, D], pl.FP16],
-    beta: pl.Tensor[[H, T_DYN], pl.FP32],
-    g_sum: pl.Tensor[[H, T_DYN], pl.FP32],
-    mask: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
-    a_out: pl.Out[pl.Tensor[[T_DYN, H, CHUNK_TILE], pl.FP16]],
-):
-    """The token count must be a multiple of CHUNK_TILE; a block walks one whole chunk."""
-    k.bind_dynamic(0, T_DYN)
-    beta.bind_dynamic(1, T_DYN)
-    g_sum.bind_dynamic(1, T_DYN)
-    a_out.bind_dynamic(0, T_DYN)
-    t_dim = pl.tensor.dim(k, 0)
-    # BSND [T, Hg, D] viewed as [T, Hg*D]: a per-head slice is a strided 2D window
-    k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
-    a_flat = pl.reshape(a_out, [t_dim, A_WIDTH])
-    for c0 in pl.spmd(
-        t_dim // CHUNK_TILE, name_hint="scaled_dot_kkt",
-        optimizations=[pl.cross_core_slot(slot_num=SLOT_NUM)],
+def build_kernel(heads: int = H, key_heads: int = HG, *, inline: bool = False):
+    GRP = heads // key_heads
+    KEY_WIDTH = key_heads * D
+    A_WIDTH = heads * CHUNK_TILE
+
+    @(pl.jit.inline if inline else pl.jit)
+    def _gdn_scaled_dot_kkt(
+        k: pl.Tensor[[T_DYN, key_heads, D], pl.FP16],
+        beta: pl.Tensor[[heads, T_DYN], pl.FP32],
+        g_sum: pl.Tensor[[heads, T_DYN], pl.FP32],
+        mask: pl.Tensor[[CHUNK_TILE, CHUNK_TILE], pl.FP32],
+        a_out: pl.Out[pl.Tensor[[T_DYN, heads, CHUNK_TILE], pl.FP16]],
     ):
-        t0 = c0 * CHUNK_TILE
-        msk = mask[:, :]                       # constant, held for the whole scope
-        for hh in pl.range(H):
-            # GQA: value head hh reads key head hh // grp, the same mapping the
-            # model reaches by repeat_interleave. GRP == 1 leaves this an identity.
-            d0 = (hh // GRP) * D
-            kc = k_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D]
-            for j0 in pl.unroll(0, CHUNK_TILE, COL_TILE):
-                kj = k_flat[t0 + j0 : t0 + j0 + COL_TILE, d0 : d0 + D]
-                scores = pl.matmul(kc, kj, b_trans=True)
-                # The columns are whole; only the score rows split across the lanes.
-                g_row = g_sum[hh : hh + 1, t0 + j0 : t0 + j0 + COL_TILE]
-                for score_aiv in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
-                    r0 = score_aiv * ROW_TILE
-                    # g_sum and beta are head-major [H, T]: this lane's rows view as
-                    # [1, ROW_TILE] from the tensor and [ROW_TILE, 1] for a column broadcast.
-                    g_col = pl.reshape(g_sum[hh : hh + 1, t0 + r0 : t0 + r0 + ROW_TILE], [ROW_TILE, 1])
-                    beta_col = pl.reshape(beta[hh : hh + 1, t0 + r0 : t0 + r0 + ROW_TILE], [ROW_TILE, 1])
-                    diff = pl.full([ROW_TILE, COL_TILE], dtype=pl.FP32, value=0.0)
-                    diff = pl.row_expand_add(diff, g_col)
-                    diff = pl.col_expand_sub(diff, g_row)
-                    decay = pl.exp(pl.minimum(diff, 0.0))
-                    gated = pl.mul(pl.aiv_shard(scores), decay)
-                    gated = pl.row_expand_mul(gated, beta_col)
-                    masked = pl.mul(gated, msk[r0 : r0 + ROW_TILE, j0 : j0 + COL_TILE])
-                    masked16 = pl.cast(masked, target_type=pl.FP16, mode="rint")
-                    col = hh * CHUNK_TILE + j0
-                    a_flat[t0 + r0 : t0 + r0 + ROW_TILE, col : col + COL_TILE] = masked16
-    return a_out
+        """The token count must be a multiple of CHUNK_TILE; a block walks one whole chunk."""
+        k.bind_dynamic(0, T_DYN)
+        beta.bind_dynamic(1, T_DYN)
+        g_sum.bind_dynamic(1, T_DYN)
+        a_out.bind_dynamic(0, T_DYN)
+        t_dim = pl.tensor.dim(k, 0)
+        # BSND [T, Hg, D] viewed as [T, Hg*D]: a per-head slice is a strided 2D window
+        k_flat = pl.reshape(k, [t_dim, KEY_WIDTH])
+        a_flat = pl.reshape(a_out, [t_dim, A_WIDTH])
+        for c0 in pl.spmd(
+            t_dim // CHUNK_TILE, name_hint="scaled_dot_kkt",
+            optimizations=[pl.cross_core_slot(slot_num=SLOT_NUM)],
+        ):
+            t0 = c0 * CHUNK_TILE
+            msk = mask[:, :]                       # constant, held for the whole scope
+            for hh in pl.range(heads):
+                # GQA: value head hh reads key head hh // grp, the same mapping the
+                # model reaches by repeat_interleave. GRP == 1 leaves this an identity.
+                d0 = (hh // GRP) * D
+                kc = k_flat[t0 : t0 + CHUNK_TILE, d0 : d0 + D]
+                for j0 in pl.unroll(0, CHUNK_TILE, COL_TILE):
+                    kj = k_flat[t0 + j0 : t0 + j0 + COL_TILE, d0 : d0 + D]
+                    scores = pl.matmul(kc, kj, b_trans=True)
+                    # The columns are whole; only the score rows split across the lanes.
+                    g_row = g_sum[hh : hh + 1, t0 + j0 : t0 + j0 + COL_TILE]
+                    for score_aiv in pl.split_aiv(AIV_LANES, mode=pl.SplitMode.UP_DOWN):
+                        r0 = score_aiv * ROW_TILE
+                        # g_sum and beta are head-major [heads, T]: this lane's rows view as
+                        # [1, ROW_TILE] from the tensor and [ROW_TILE, 1] for a column broadcast.
+                        g_col = pl.reshape(g_sum[hh : hh + 1, t0 + r0 : t0 + r0 + ROW_TILE], [ROW_TILE, 1])
+                        beta_col = pl.reshape(beta[hh : hh + 1, t0 + r0 : t0 + r0 + ROW_TILE], [ROW_TILE, 1])
+                        diff = pl.full([ROW_TILE, COL_TILE], dtype=pl.FP32, value=0.0)
+                        diff = pl.row_expand_add(diff, g_col)
+                        diff = pl.col_expand_sub(diff, g_row)
+                        decay = pl.exp(pl.minimum(diff, 0.0))
+                        gated = pl.mul(pl.aiv_shard(scores), decay)
+                        gated = pl.row_expand_mul(gated, beta_col)
+                        masked = pl.mul(gated, msk[r0 : r0 + ROW_TILE, j0 : j0 + COL_TILE])
+                        masked16 = pl.cast(masked, target_type=pl.FP16, mode="rint")
+                        col = hh * CHUNK_TILE + j0
+                        a_flat[t0 + r0 : t0 + r0 + ROW_TILE, col : col + COL_TILE] = masked16
+        return a_out
+
+    return _gdn_scaled_dot_kkt
 
 
-gdn_scaled_dot_kkt = pl.jit.inline(_gdn_scaled_dot_kkt)
-gdn_scaled_dot_kkt_test = pl.jit(_gdn_scaled_dot_kkt)
+gdn_scaled_dot_kkt = build_kernel(inline=True)
+gdn_scaled_dot_kkt_test = build_kernel()
 
 
 _INPUTS: dict = {}

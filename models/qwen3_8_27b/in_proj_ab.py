@@ -18,7 +18,7 @@ the decode value.
 """
 import pypto.language as pl
 
-from config import QWEN3_8_27B
+from models.qwen3_8_27b.config import QWEN3_8_27B
 
 # Dynamic shape variables.
 T_DYN = pl.dynamic("T_DYN")                 # tokens
@@ -42,8 +42,11 @@ K_TILE = 256            # contraction step; bf16 halves the useful K tile
 AB_WIDTH = 2 * H
 
 
-def build_kernel(m_tile: int = M_TILE, k_tile: int = K_TILE, inline: bool = False):
+def build_kernel(m_tile: int = M_TILE, k_tile: int = K_TILE, inline: bool = False, *, hidden: int = K, heads: int = H):
     """The a/b projection at a given token tile; `t` must be a multiple of `m_tile`."""
+    K = hidden
+    H = heads
+    AB_WIDTH = 2 * heads
     if k_tile <= 0 or K % k_tile:
         raise ValueError(f"k_tile must be a positive divisor of {K}")
 
@@ -86,7 +89,7 @@ gdn_in_proj_ab_test = build_kernel()
 def golden_fn(tensors):
     import torch
 
-    from reference import host_torch_setup
+    from models.qwen3_8_27b.reference import host_torch_setup
 
     host_torch_setup()
     h = tensors["a_proj"].shape[1]
@@ -97,7 +100,7 @@ def golden_fn(tensors):
 
 def _stacked_weight(weights: str | None):
     """`in_proj_a.weight` on top of `in_proj_b.weight`: the [2H, K] the kernel reads."""
-    from weights import load_weights, stacked_ab_weight
+    from models.qwen3_8_27b.weights import load_weights, stacked_ab_weight
 
     def load():
         w = load_weights(QWEN3_8_27B, weights)
@@ -111,7 +114,7 @@ def build_tensor_specs(t: int = BENCH_SEQ, k: int = K, h: int = H, weights: str 
     import torch
     from golden import TensorSpec
 
-    import reference
+    from models.qwen3_8_27b import reference
 
     return [
         TensorSpec("x", [t, k], torch.bfloat16,
@@ -130,8 +133,8 @@ def compare(name: str, t: int, weights: str | None):
     """
     from golden import ratio_allclose
 
-    import reference
-    from weights import load_weights
+    from models.qwen3_8_27b import reference
+    from models.qwen3_8_27b.weights import load_weights
 
     module = "in_proj_a" if name == "a_proj" else "in_proj_b"
     gate = ratio_allclose(atol=3e-3, rtol=3e-3, max_error_ratio=0.02)

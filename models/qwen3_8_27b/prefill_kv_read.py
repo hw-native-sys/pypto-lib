@@ -10,8 +10,8 @@
 
 import pypto.language as pl
 
-from config import KV_PAGE_SIZE, QWEN3_8_27B
-from prefill_kv_write import KVROWS_DYN
+from models.qwen3_8_27b.config import KV_PAGE_SIZE, QWEN3_8_27B
+from models.qwen3_8_27b.prefill_kv_write import KVROWS_DYN
 
 # model config
 HKV = QWEN3_8_27B.num_key_value_heads
@@ -29,7 +29,7 @@ ROW_TILE = 16
 
 
 def build_kernel(rows: int, max_pages: int, page: int = KV_PAGE_SIZE,
-                 row_tile: int = ROW_TILE, inline: bool = False):
+                 row_tile: int = ROW_TILE, inline: bool = False, *, kv_width: int = KV_WIDTH):
     """Gather each packed request's visible pages into its own contiguous scratch band.
 
     One request is the same program with a one-entry descriptor set, so there is no
@@ -41,13 +41,13 @@ def build_kernel(rows: int, max_pages: int, page: int = KV_PAGE_SIZE,
 
     @(pl.jit.inline if inline else pl.jit)
     def qwen3_prefill_kv_read(
-        k_pages: pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16],
-        v_pages: pl.Tensor[[KVROWS_DYN, KV_WIDTH], pl.BF16],
+        k_pages: pl.Tensor[[KVROWS_DYN, kv_width], pl.BF16],
+        v_pages: pl.Tensor[[KVROWS_DYN, kv_width], pl.BF16],
         block_table: pl.Tensor[[rows, max_pages], pl.INT32],
         visible_pages: pl.Tensor[[rows], pl.INT32],
         layer_base: pl.Scalar[pl.INDEX],
-        k_all: pl.InOut[pl.Tensor[[rows * max_pages * page, KV_WIDTH], pl.BF16]],
-        v_all: pl.InOut[pl.Tensor[[rows * max_pages * page, KV_WIDTH], pl.BF16]],
+        k_all: pl.InOut[pl.Tensor[[rows * max_pages * page, kv_width], pl.BF16]],
+        v_all: pl.InOut[pl.Tensor[[rows * max_pages * page, kv_width], pl.BF16]],
     ):
         k_pages.bind_dynamic(0, KVROWS_DYN)
         v_pages.bind_dynamic(0, KVROWS_DYN)
@@ -76,7 +76,7 @@ def _inputs(t: int, starts: tuple[int, ...], bases: tuple[int, ...],
                    max_pages: int, page: int):
     import torch
 
-    import prefill_kv_write
+    from models.qwen3_8_27b import prefill_kv_write
 
     values = prefill_kv_write._inputs(t, starts, bases, max_pages, page)
     ends = (*starts[1:], t)
@@ -119,7 +119,7 @@ def build_tensor_specs(t: int = 768, starts: tuple[int, ...] = (0,),
 
 
 def golden_qwen3_prefill_kv_read(tensors):
-    import reference
+    from models.qwen3_8_27b import reference
 
     table = tensors["block_table"]
     max_pages = table.shape[1]
@@ -139,7 +139,7 @@ def owner_control() -> None:
     """Reading another owner's table must move the gather, and a write must round-trip."""
     import torch
 
-    import prefill_kv_write
+    from models.qwen3_8_27b import prefill_kv_write
 
     values = _inputs(768, (0, 256), (0, 4), 10, KV_PAGE_SIZE)
     truth = {name: value.clone() for name, value in values.items()}

@@ -9,11 +9,16 @@ Qwen3.8-27B interleaves three Gated DeltaNet layers with one gated-attention
 layer, `LLLA` repeated sixteen times over 64 layers, so 48 of its layers run the
 operators in this directory.
 
+Run the commands below from the repository root with the root on `PYTHONPATH`
+(for example, `export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"`).
+
 ## Model configuration
 
 [config.py](../../../models/qwen3_8_27b/config.py) carries the values from the
 published `config.json` under their HuggingFace names, so they can be checked
-against it without a translation table.
+against it without a translation table. The prefill and decode factories
+default to `QWEN3_8_27B`. Pass `config=QWEN3_5_0_8B` to use the
+[Qwen3.5-0.8B dimensions](../qwen3_5_0_8b/index.md#serving-interface).
 
 | Property | Value |
 | --- | --- |
@@ -302,7 +307,9 @@ adds embedding lookup and scores the final token of each packed request.
 Both forward entries default to one four-layer group at 512 tokens, and
 `--seq-len` takes any multiple of that. A bare device run adds a second case
 with two packed requests and two groups, which checks weight and cache indices
-across groups; `--groups` selects any count up to the model's 16.
+across groups. Both entries accept `--model Qwen3.8-27B` (default, up to 16
+groups) or `--model Qwen3.5-0.8B` (up to 6 groups). The `--real` weight
+dumps are specific to Qwen3.8-27B.
 
 The stack takes these INT32 descriptors, where `R` is the number of requests:
 
@@ -357,6 +364,17 @@ kernel changes.
 
 ## Validating and benchmarking
 
+From the repository root, run the [GDN prefill benchmark](../qwen3_5_0_8b/index.md#benchmark-gated-deltanet-prefill)
+with `--model Qwen3.8-27B` or use `--model both` to include Qwen3.5-0.8B.
+
+```bash
+python -m models.qwen3_8_27b.bench_gdn --model Qwen3.8-27B -d "$TASK_DEVICE" --seq-len 4096,8192
+```
+
+Use `-p a5` to select A5 instead of the default A2/A3 backend.
+With `--model Qwen3.8-27B`, you can also time individual block kernels
+with `--stages quant_x,in_proj_qkv,in_proj_z,in_proj_ab,short_conv,qk_norm_gate,gated_rmsnorm,out_proj`.
+
 Each operator file provides a golden and validation entry. The delta-rule
 entries share the Torch stage operations in
 [delta_rule_reference.py](../../../models/qwen3_8_27b/delta_rule_reference.py)
@@ -367,13 +385,13 @@ A default invocation runs each entry's own bounded correctness cases, and `--seq
 runs one shape instead. `PYPTO_BENCH=1` turns any of them into a benchmark, and the
 harness prints the median `effective_us`.
 
-[bench.py](../../../models/qwen3_8_27b/bench.py) times all six GDN stages
-individually at 8192 tokens by default. Its total sums the stage means.
+[bench_gdn.py](../../../models/qwen3_8_27b/bench_gdn.py) times all six GDN stages
+individually at 8192 tokens by default.
 Use `gdn_layer.py` to check the combined output and recurrent state against
 Torch. On an allocated A5 device, run both with
 
 ```bash
-python models/qwen3_8_27b/bench.py -p a5 -d "$TASK_DEVICE"
+python models/qwen3_8_27b/bench_gdn.py --model Qwen3.8-27B -p a5 -d "$TASK_DEVICE"
 python models/qwen3_8_27b/gdn_layer.py -p a5 -d "$TASK_DEVICE" --seq-len 512 --packed --resume
 ```
 
@@ -440,7 +458,10 @@ weights and accepts an extracted layer for real-weight validation.
 
 `decode_layer.py` scores both mixer forms and the MLP against the Torch chain at
 random and real weights. `decode_fwd.py` is a smoke entry over the composed host
-program serving compiles: it builds and runs it, without a golden.
+program serving compiles. It builds and runs with random weights and no golden.
+Use `--model Qwen3.8-27B` (default) or `--model Qwen3.5-0.8B` to select the
+dimensions. Both default to two groups. For the full stack, use `--groups 16`
+for 27B or `--groups 6` for 0.8B.
 
 ```bash
 python models/qwen3_8_27b/decode_layer.py -p a2a3 -d "$TASK_DEVICE" --kind attn
