@@ -9,13 +9,12 @@
 # ci: no-sim
 """Greedy, stochastic, and rejection sampling for DeepSeek-V4.1 logits."""
 
-import os
 import sys
-from pathlib import Path
 
 import pypto.language as pl
-from pypto.runtime import pto_isa_include_dir
 
+from compact_remap import sample_remap
+from compact_topk import sample_lm_head_topk, sample_topk
 from config import DECODE_BATCH, DECODE_MAX_TOKENS, DECODE_SEQ, DSPARK_QUERY_WIDTH
 from config import FLASH as M
 
@@ -60,22 +59,6 @@ COMPACT_NEG_INF = float("-inf")
 COMPACT_SCALE = 2147483648.0
 COMPACT_LOOKUP_THREADS = 64
 
-# Select before compiling. The PyPTO comparison path requires logits without NaNs.
-SAMPLING_IMPL = os.environ.get("PYPTO_V41_COMPACT_SAMPLING", "cpp")
-if SAMPLING_IMPL not in ("cpp", "pypto"):
-    raise ValueError("PYPTO_V41_COMPACT_SAMPLING must be 'cpp' or 'pypto'")
-USE_PYPTO_SAMPLING = SAMPLING_IMPL == "pypto"
-
-SAMPLING_KERNEL_DIR = Path(__file__).parent / "kernels"
-SAMPLING_CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
-SAMPLING_ASC = SAMPLING_CANN / "asc/include"
-SAMPLING_CANN_INCLUDES = (
-    SAMPLING_ASC, SAMPLING_ASC.parent, SAMPLING_ASC / "basic_api",
-    SAMPLING_ASC / "interface", SAMPLING_CANN / "include",
-)
-SAMPLING_INCLUDES = (SAMPLING_KERNEL_DIR, pto_isa_include_dir(),
-                     *(path for path in SAMPLING_CANN_INCLUDES if path.is_dir()))
-
 
 @pl.jit.inline(auto_scope=False)
 def prepare_read_rows(
@@ -119,41 +102,6 @@ def prepare_read_rows(
             pl.store(pl.set_validshape(verify, 1, count * DECODE_SEQ), [0, base], verify_view)
             pl.store(pl.set_validshape(requests, 1, count * DECODE_SEQ), [0, base], request_view)
     return read_rows, is_verify, row_to_req
-
-
-if USE_PYPTO_SAMPLING:
-    from compact_remap import sample_remap
-    from compact_topk import sample_lm_head_topk, sample_topk
-else:
-    @pl.jit.extern(
-        source=SAMPLING_KERNEL_DIR / 'sample_topk.cpp', core_type='aiv',
-        include_dirs=SAMPLING_INCLUDES,
-    )
-    def sample_topk(
-        logits: pl.Tensor,
-        values: pl.Out[pl.Tensor],
-        ids: pl.Out[pl.Tensor],
-    ):
-        return values, ids
-
-    sample_lm_head_topk = sample_topk
-
-    @pl.jit.extern(
-        source=SAMPLING_KERNEL_DIR / 'sample_remap.cpp', core_type='aiv',
-        include_dirs=SAMPLING_INCLUDES,
-    )
-    def sample_remap(
-        draft_ids: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
-        draft_lp: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
-        draft_tokens: pl.Tensor[[COMPACT_POOL_ROWS], pl.INT32],
-        read_rows: pl.Tensor[[COMPACT_ROWS], pl.INT32],
-        target_ids: pl.Tensor[[COMPACT_ROWS, COMPACT_TOPK], pl.INT32],
-        aligned: pl.Out[pl.Tensor[[COMPACT_ROWS, COMPACT_TOPK], pl.FP32]],
-        local_ids: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
-        identity: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
-        outside: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
-    ):
-        return aligned, local_ids, identity, outside
 
 
 @pl.jit.aiv

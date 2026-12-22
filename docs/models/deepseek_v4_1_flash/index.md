@@ -112,6 +112,11 @@ selected logical experts.
 
 ### Sampling ABI
 
+The PyPTO TopK kernels require logits without NaNs. They do not trap on
+NaN inputs. DSpark target sampling uses the upper 16 bits of FP32 logits
+expanded from BF16 by the LM head. General FP32 and Markov sampling use
+all 32 bits.
+
 Prefill and the ordinary generation head share compact sampling with a fixed
 TopK candidate width of 1,024. The sampling inputs are per request:
 

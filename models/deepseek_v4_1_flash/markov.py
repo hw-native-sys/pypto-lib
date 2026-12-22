@@ -12,17 +12,14 @@
 import pypto.language as pl
 import torch
 
+from compact_markov import markov_topk, markov_topk_shard
 from config import (
     B_DYN as B_DYN, DP_SIZE,
     DSPARK_MARKOV_RANK, DSPARK_QUERY_WIDTH,
     EP_SIZE, FLASH, DECODE_BATCH, MAX_DECODE_BATCH,
     SUPPORTED_EP_SIZES, SUPPORTED_LM_HEAD_TP_SIZES, LM_HEAD_TP_SIZE,
 )
-
-from sample import (
-    COMPACT_POOL_ROWS, COMPACT_POOL_SLOTS, COMPACT_TOPK, SAMPLING_INCLUDES, SAMPLING_KERNEL_DIR, USE_PYPTO_SAMPLING,
-)
-from compact_markov import markov_topk as pypto_markov_topk, markov_topk_shard
+from sample import COMPACT_POOL_ROWS, COMPACT_POOL_SLOTS, COMPACT_TOPK
 
 
 # model config
@@ -58,9 +55,6 @@ if DECODE_BATCH <= 16:
 else:
     SPLIT_N_SHARDS = 1
 SHARD_BUF_ROWS = DECODE_BATCH * SPLIT_N_SHARDS if SPLIT_N_SHARDS > 1 else 1
-_MARKOV_MODE_DIRECT = 0
-_MARKOV_MODE_SHARD = 1
-_MARKOV_MODE_MERGE = 2
 
 # L2 cache policy: pin W2 across steps 0->1, hit L2 and demote on step 2, keep logits L2-warm for TopK.
 W2_CACHE_EARLY = pl.CachePolicy.NORMAL_PERSISTENT
@@ -326,31 +320,6 @@ def markov_confidence_all(
     return out, confidence_pool
 
 
-@pl.jit.extern(core_type="aiv", source=SAMPLING_KERNEL_DIR / "markov_topk.cpp", include_dirs=SAMPLING_INCLUDES)
-def markov_topk(
-    logits: pl.Tensor[[DECODE_BATCH * DSPARK_QUERY_WIDTH, VOCAB], pl.FP32],
-    temperatures: pl.Tensor[[DECODE_BATCH], pl.FP32],
-    top_ps: pl.Tensor[[DECODE_BATCH], pl.FP32],
-    offsets: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    positions: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    seeds: pl.Tensor[[DECODE_BATCH], pl.INT64],
-    slots: pl.Tensor[[DECODE_BATCH], pl.INT32],
-    w1: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
-    confidence_dep: pl.Tensor[[DECODE_BATCH, DSPARK_QUERY_WIDTH], pl.FP32],
-    tokens: pl.InOut[pl.Tensor[[DECODE_BATCH, DSPARK_QUERY_WIDTH], pl.INT32]],
-    token_pool: pl.InOut[pl.Tensor[[COMPACT_POOL_ROWS], pl.INT32]],
-    index_pool: pl.InOut[pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32]],
-    prob_pool: pl.InOut[pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32]],
-    next_emb: pl.InOut[pl.Tensor[[DECODE_BATCH, MARKOV_RANK], pl.BF16]],
-    shard_vals: pl.InOut[pl.Tensor[[SHARD_BUF_ROWS, COMPACT_TOPK], pl.FP32]],
-    shard_ids: pl.InOut[pl.Tensor[[SHARD_BUF_ROWS, COMPACT_TOPK], pl.INT32]],
-    step: pl.Scalar[pl.INT64],
-    shards: pl.Scalar[pl.INT64],
-    mode: pl.Scalar[pl.INT64],
-):
-    ...
-
-
 @pl.jit.inline(auto_scope=False)
 def _markov_sample_step(
     logits: pl.Tensor[[DECODE_BATCH * DSPARK_QUERY_WIDTH, VOCAB], pl.FP32],
@@ -373,40 +342,18 @@ def _markov_sample_step(
 ):
     """Dispatch either 2-stage Split-N (B <= 16) or 1-stage fused sampling via markov_topk."""
     workers = pl.min(DECODE_BATCH, pl.system.available_aiv_count())
-    if USE_PYPTO_SAMPLING:
-        if SPLIT_N_SHARDS > 1:
-            shard_workers = pl.min(DECODE_BATCH * SPLIT_N_SHARDS, pl.system.available_aiv_count())
-            with pl.spmd(shard_workers, name_hint="markov_topk_shard"):
-                shard_vals, shard_ids = markov_topk_shard(
-                    logits, shard_vals, shard_ids, pl.cast(step, pl.INT64), SPLIT_N_SHARDS,
-                )
-        with pl.spmd(workers, name_hint="markov_topk_sample"):
-            draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids = pypto_markov_topk(
-                logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
-                draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids,
-                pl.cast(step, pl.INT64), SPLIT_N_SHARDS,
-            )
-    elif SPLIT_N_SHARDS > 1:
+    if SPLIT_N_SHARDS > 1:
         shard_workers = pl.min(DECODE_BATCH * SPLIT_N_SHARDS, pl.system.available_aiv_count())
         with pl.spmd(shard_workers, name_hint="markov_topk_shard"):
-            markov_topk(
-                logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
-                draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids,
-                pl.cast(step, pl.INT64), pl.cast(SPLIT_N_SHARDS, pl.INT64), pl.cast(_MARKOV_MODE_SHARD, pl.INT64),
+            shard_vals, shard_ids = markov_topk_shard(
+                logits, shard_vals, shard_ids, pl.cast(step, pl.INT64), SPLIT_N_SHARDS,
             )
-        with pl.spmd(workers, name_hint="markov_topk_merge_sample"):
-            markov_topk(
-                logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
-                draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids,
-                pl.cast(step, pl.INT64), pl.cast(SPLIT_N_SHARDS, pl.INT64), pl.cast(_MARKOV_MODE_MERGE, pl.INT64),
-            )
-    else:
-        with pl.spmd(workers, name_hint="markov_topk_sample"):
-            markov_topk(
-                logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
-                draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids,
-                pl.cast(step, pl.INT64), pl.cast(SPLIT_N_SHARDS, pl.INT64), pl.cast(_MARKOV_MODE_DIRECT, pl.INT64),
-            )
+    with pl.spmd(workers, name_hint="markov_topk_sample"):
+        draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids = markov_topk(
+            logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
+            draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids,
+            pl.cast(step, pl.INT64), SPLIT_N_SHARDS,
+        )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -432,11 +379,11 @@ def markov_propose(
     prob_pool: pl.InOut[pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32]],
 ):
     """Run the Markov recurrence with fused TopK+Sample+Pool+Gather (and optional Split-N)."""
-    pl.static_assert(VOCAB == 129280, "VOCAB must match markov_topk.cpp")
-    pl.static_assert(MARKOV_RANK == 256, "MARKOV_RANK must match markov_topk.cpp")
-    pl.static_assert(COMPACT_TOPK == 1024, "COMPACT_TOPK must match markov_topk.cpp")
+    pl.static_assert(VOCAB == 129280, "Markov TopK requires a vocabulary of 129280 tokens")
+    pl.static_assert(MARKOV_RANK == 256, "Markov projection requires rank 256")
+    pl.static_assert(COMPACT_TOPK == 1024, "Markov sampling requires 1024 candidates")
     pl.static_assert(COMPACT_POOL_SLOTS > DECODE_BATCH, "Markov needs one reserved slot and one per request")
-    pl.static_assert(DSPARK_QUERY_WIDTH == 3, "DSPARK_QUERY_WIDTH must match markov_topk.cpp")
+    pl.static_assert(DSPARK_QUERY_WIDTH == 3, "Markov recurrence requires three proposals")
     pl.static_assert(1 <= DECODE_BATCH <= MAX_DECODE_BATCH, "Invalid Markov decode batch")
     with pl.scope():
         initial_view = pl.reshape(initial, [1, DECODE_BATCH])

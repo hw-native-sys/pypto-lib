@@ -8,8 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Streaming radix TopK for target and Markov logits without NaNs.
 
-The merge keeps ties in page visitation order. This opt-in path requires
-non-NaN logits because PyPTO cannot issue the native NaN trap here.
+The merge keeps ties in page visitation order. Callers must supply logits
+without NaNs because these kernels do not trap on NaN inputs.
 """
 
 import pypto.language as pl
