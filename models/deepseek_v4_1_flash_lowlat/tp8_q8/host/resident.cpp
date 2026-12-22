@@ -292,13 +292,6 @@ int dispatch(int device, int rank, path stack, path folder, path target, int rep
     auto field = [&](const std::string &key) -> TensorArg & { return args.at(fields.at(key)); };
     Barrier barrier(target, rank, tp);
     Environment env(device, stack);
-    if (model) {
-        uint64_t heaps[] = {2UL << 30, 2UL << 30, 1UL << 30, 512UL << 20};
-        for (int i = 0; i < 4; i++) {
-            env.config.runtime_env.ring_heap[i] = heaps[i];
-            env.config.runtime_env.ring_dep_pool[i] = 131072;
-        }
-    }
     Group group(env, rank, tp, target, size);
     progress.log("group ready");
     {
@@ -397,9 +390,6 @@ int dispatch(int device, int rank, path stack, path folder, path target, int rep
             throw std::logic_error("invalid B=1 K=7 prefix or position limit");
     }
 
-    auto cost_file = folder / "durations.txt";
-    if (setenv("LAT_DURATION_TABLE", cost_file.c_str(), 1))
-        throw std::runtime_error("duration table");
     env.config.enable_chip_swimlane = 0;
     env.config.output_prefix[0] = 0;
     for (auto &arg : args)

@@ -571,14 +571,14 @@ __attribute__((noinline)) __aicore__ inline void index_front(args_t frame, int g
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     using namespace fast;
-    auto frame = (args_t)args[6];
+    auto frame = (args_t)args[8];
 #if defined(SWA_ENTRY)
     constexpr int n = 1;
-    const int first = (int)args[8];
+    const int first = (int)args[10];
 #elif defined(DRAFT_ENTRY)
     constexpr int n = 3, first = 40;
 #else
-    int n = (int)args[7], first = (int)args[8];
+    int n = (int)args[9], first = (int)args[10];
 #endif
     stacked::warm_start(frame, true);
     int group = get_block_idx(args);

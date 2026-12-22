@@ -14,6 +14,7 @@
 #include "host_build_graph/runtime_core.h"
 #include "host_build_graph/shared_memory.h"
 #include <dlfcn.h>
+#include "host_build_graph/host/heap_planner.h"
 #include <cstdio>
 #include <fstream>
 #include <string>
@@ -63,7 +64,7 @@ extern "C" __attribute__((visibility("default"))) int inspect_hbg(const char *im
         args.add_scalar(uint64_t(1) << 40);
     std::vector<uint64_t> frames;
     if (publish & 2) {
-        frames.resize(q8frame::Words);
+        frames.resize(q8frame::HostWords);
         args.add_scalar(uint64_t(1) << 39);
         args.add_scalar(uint64_t(frames.data()));
     }
@@ -86,7 +87,7 @@ extern "C" __attribute__((visibility("default"))) int inspect_hbg(const char *im
     auto offsets = sm_layout::segment_offsets(max_tasks);
     std::memset(memory, 0, offsets.storage);
     OrchestratorState state{};
-    if (!state.init(memory, (void *)(1ULL << 41), 1ULL << 38, max_tasks))
+    if (!state.init(memory, (void *)HEAP_VIRTUAL_BASE, 1ULL << 38, max_tasks))
         return 7;
     SharedMemoryHandle sm{};
     if (!sm.init(memory, size, max_tasks))
@@ -95,6 +96,12 @@ extern "C" __attribute__((visibility("default"))) int inspect_hbg(const char *im
     oc.orchestrator = &state;
     oc.retain_graph_config_id = true;
     orch_bind_ops(&oc);
+    auto target = *oc.ops;
+    target.submit_indirect_task = [](OrchContext *c, const MixedKernels &k, const CoreTaskArgs &a,
+                                     const simpler::hbg::IndirectTensorInput *r, uint32_t n) {
+        return c->orchestrator->submit_task(k, a, r, n);
+    };
+    oc.ops = &target;
     state.total_cluster_count = 32;
     state.total_aiv_count = 64;
     bind(&oc);
@@ -118,7 +125,7 @@ extern "C" __attribute__((visibility("default"))) int inspect_hbg(const char *im
         out << " |";
         for (int j = 0; j < p.tensor_count; ++j) {
             auto &x = p.tensor_data()[j];
-            out << " " << x.buffer.addr << "/" << x.start_offset;
+            out << " " << x.buffer.addr << "/" << x.start_offset << "/" << x.buffer.size;
         }
         out << " |";
         for (int j = 0; j < p.scalar_count; ++j)
@@ -131,6 +138,7 @@ extern "C" __attribute__((visibility("default"))) int inspect_hbg(const char *im
         if (!raw.good())
             return 10;
     }
+    if (state.is_fatal()) return 12;
     dlclose(lib);
     return out.good() ? 0 : 9;
 }

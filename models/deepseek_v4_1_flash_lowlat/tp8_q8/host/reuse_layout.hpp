@@ -8,7 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 #pragma once
 // No tensor payloads are embedded in the descriptor table. All offsets
-// are in the original tensor's units. One row holds one PyPTO operation.
+// are in bytes. One row holds one PyPTO operation.
 namespace q8frame {
 constexpr int Slots = 48, Ops = 19, Steps = 8, Extended = 43;
 constexpr int Layers = Extended;
@@ -25,6 +25,9 @@ constexpr int LayerWords = RowWords;
 constexpr int StepWords = Layers * LayerWords;
 constexpr int Header = 64;
 constexpr int Words = Header + Steps * StepWords;
+// The extra words are only for HBG to return the planned addresses.
+constexpr int Bases = 128;
+constexpr int HostWords = Words + Steps * Bases;
 
 constexpr unsigned long long Magic = 0x47524f5550513801ULL;
 constexpr unsigned long long OpMagic = 0x716c310000000000ULL;

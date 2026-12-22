@@ -64,20 +64,17 @@ def context_axes(capacity):
 @dataclass(frozen=True)
 class View:
     name: str
-    shape: tuple
+    shapes: tuple
     dtype: str
     action: str
     storage: str = "-"
     offset: int = 0
     stride: int = 0
 
-    def __getitem__(self, subscript):
-        rank, *intervals = subscript
-        if not 0 <= rank < RANKS or any(
-            item != slice(0, size) for item, size in zip(intervals, self.shape[1:], strict=True)
-        ):
+    def __getitem__(self, rank):
+        if not isinstance(rank, int) or not 0 <= rank < RANKS:
             raise ValueError(f"unexpected TP slice for {self.name}")
-        return replace(self, shape=self.shape[1:], offset=self.offset + rank * self.stride)
+        return replace(self, shapes=self.shapes[1:], offset=self.offset + rank * self.stride)
 
     def line(self):
         dtype, size = DTYPES[self.dtype]
@@ -86,10 +83,10 @@ class View:
             self.name,
             self.storage,
             self.offset,
-            prod(self.shape) * size,
+            prod(self.shapes) * size,
             dtype,
-            len(self.shape),
-            *self.shape,
+            len(self.shapes),
+            *self.shapes,
         ]
         return " ".join(map(str, values))
 
@@ -119,11 +116,6 @@ class Window:
         if prod(shape) * DTYPES[label][1] > self.capacity:
             raise ValueError(f"TP window overflow for {self.name}")
         return View(self.name, tuple(shape), label, "window", offset=self.offset)
-
-
-class Domain(list):
-    def device_context(self, rank):
-        return self[rank].device_ctx
 
 
 def _view(parameter, shapes):
@@ -169,27 +161,20 @@ def rank_layout(step, specs):
             window_bytes += buf.nbytes
         if window_bytes != window_size:
             raise ValueError("unexpected communication window alignment")
-        return Domain(SimpleNamespace(device_ctx="window", buffers=windows) for _ in members)
+        return [SimpleNamespace(device_ctx="window", buffers=windows) for _ in members]
 
-    def append(args, worker, tensor, tag, callables, name, index):
-        if index != len(args.tensors):
-            raise ValueError("rank tensor order changed")
-        args.add_tensor(tensor, tag)
-
-    def submit(orch, func, args, config, rank):
-        if rank in records or args.scalars[0] != rank or set(args.scalars[1:]) != {"window"}:
+    def submit(func, args, config, *, worker):
+        if worker in records or args.scalars[0] != worker or set(args.scalars[1:]) != {"window"}:
             raise ValueError("unexpected distributed call")
-        records[rank] = args
+        records[worker] = args
 
+    # Execute PyPTO's actual host entry. Only the tensor handles and the
+    # destination of each rank submission are symbolic on the build host.
     module.TaskArgs = Call
-    module.add_chip_tensor_arg = append
-    module.make_tensor_arg = lambda value, tag: None
-    module._submit_chip = submit
-    module.prepare_rank_column = lambda *args, **kwargs: None
     module.decode_fwd_lowlat(
-        SimpleNamespace(_worker=None, get_or_allocate_domain=domain),
+        SimpleNamespace(get_or_allocate_domain=domain, submit_next_level=submit),
         None,
-        None,
+        SimpleNamespace(outer_calendar_hash=0),
         tensors=fields,
         callables={"decode_fwd_rank": 0},
         sub_ids=None,

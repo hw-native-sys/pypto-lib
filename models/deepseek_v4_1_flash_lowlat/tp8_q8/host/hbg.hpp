@@ -10,7 +10,6 @@
 #pragma once
 
 #include <acl/acl.h>
-#include <dlfcn.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
@@ -29,91 +28,23 @@
 #include "reuse_layout.hpp"
 #include <cstdint>
 
-// Cold-path binding of the original PyPTO binary via Simpler's KERNEL API.
-// Fully bound, single-device descriptors. Resolve offsets once at
-// capture. Offsets are in the units of the original CCEC arg<T> access.
-
+// The HBG caller owns the layer table for the lifetime of one recording.
 namespace host {
-inline unsigned element_width(int op, int arg, unsigned attention_inputs) {
-    // Both window entries take the index and sink before the first
-    // projection's FP8 weights and scales. Draft KV slots use int64.
-    if (attention_inputs == 16 && op == 4 && arg == 4)
-        return 8;
-    if ((attention_inputs == 15 || attention_inputs == 16) && op == 5) {
-        if (arg == 2 || arg == 3)
-            return 4;
-        if (arg == 6 || arg == 7)
-            return 1;
-    }
-    switch (op) {
-    case 2:
-        if (arg == 12 || arg == 13)
-            return 2;
-        // The indexed front also supplies the FP8 weight and E8M0 scale.
-        if (arg == 3 || arg == 4)
-            return 1;
-        [[fallthrough]];
-    case 0:
-    case 9:
-        if (arg == 2)
-            return 2;
-        break;
-    case 3:
-        if (arg == 0)
-            return 1;
-        [[fallthrough]];
-    case 1:
-    case 10:
-        if (arg >= 2 && arg < 6)
-            return 1;
-        break;
-    case 4:
-        if (arg == 1)
-            return 2;
-        if (arg == 5)
-            return 1;
-        break;
-    case 5:
-        if (arg == 1 || (arg >= 8 && arg <= 11))
-            return 1;
-        if (arg == 5)
-            return 4;
-        break;
-    case 6:
-    case 13:
-    case 15:
-        if (arg == 1)
-            return 4;
-        break;
-    case 7:
-    case 16:
-        if (arg == 2 || arg == 3)
-            return 4;
-        break;
-    case 12:
-        if (arg == 1)
-            return 2;
-        break;
-    case 17:
-        if ((arg >= 2 && arg <= 5) || arg == 11 || arg == 12)
-            return 1;
-        break;
-    }
-    throw std::logic_error("unexpected strided view in the fixed layer");
-}
-
-inline void pack_layer(uint64_t *frame, const uint64_t *windows, uint64_t capacity) {
+inline void pack_layer(uint64_t *frame, const uint64_t *windows, uint64_t capacity,
+                       const uint64_t *bases) {
     constexpr unsigned Short = 24;
     constexpr uint64_t stride = 16u * 5120 * 2;
     using namespace q8frame;
     static_assert(Slots == 2 * Short);
-    const auto attention_inputs = frame[5 * Slots + 44];
     for (int op = 0; op < Ops; ++op) {
         uint64_t *d = frame + op * Slots;
         for (unsigned a = 0; a < d[44]; ++a) {
-            uint64_t off = d[24 + a];
-            if (off)
-                d[a] += element_width(op, a, attention_inputs) * off;
+            auto slot = d[Short + a];
+            if (slot) {
+                if (slot > Bases || !bases[slot - 1])
+                    throw std::runtime_error("missing HBG allocation");
+                d[a] += bases[slot - 1];
+            }
         }
         if (op == 8 || op == 18) {
             int rank = int(d[9]);
@@ -174,8 +105,13 @@ struct Environment {
         ctx = create_device_context();
         if (!ctx)
             throw std::runtime_error("No Simpler context");
+        // A5 uses one Calendar bucket per registered rank program.
+        config.set_outer_calendar_hash(0);
+        RuntimeEnv memory{};
+        memory.ring_heap[0] = 2ULL << 30;
+        memory.ring_dep_pool[0] = 131072;
         CHECK(simpler_kernel_mode_init(ctx, d, cpu.data(), cpu.size(), core.data(), core.size(),
-                                       dispatcher.data(), dispatcher.size(), &config, 1));
+                                       dispatcher.data(), dispatcher.size(), &memory, 1));
     }
     void close() {
         CHECK(finalize_device(ctx));
@@ -228,10 +164,10 @@ struct Bound {
     void attach_frames() {
         if (frame_device)
             throw std::logic_error("duplicate layer table");
-        frames.resize(q8frame::Words);
+        frames.resize(q8frame::HostWords);
         frame_layers = q8frame::Layers;
         trace_bytes = StampBytes * frame_layers * q8frame::Steps;
-        word_bytes = sizeof(uint64_t) * frames.size();
+        word_bytes = sizeof(uint64_t) * q8frame::Words;
         frame_device = std::make_unique<Allocation>(word_bytes + trace_bytes);
         args.add_scalar(uint64_t(frame_device->ptr));
         // Only the Host builder reads this caller-owned pointer. Chip
@@ -240,9 +176,6 @@ struct Bound {
     }
     void publish_frames() {
         using namespace q8frame;
-        auto relocate = (int (*)(uint64_t *, size_t))dlsym(RTLD_DEFAULT, "relocate_layer_views");
-        if (!relocate || relocate(frames.data() + Header, Steps * frame_layers * Ops) <= 0)
-            throw std::runtime_error("unresolved retained layer views");
         for (int seq = 0; seq < Steps; ++seq) {
             if (frames[seq] != Magic)
                 throw std::runtime_error("missing layer descriptors");
@@ -274,7 +207,7 @@ struct Bound {
             }
             for (int i = 0; i < Steps * frame_layers; ++i) {
                 auto frame = frames.data() + Header + i * LayerWords;
-                pack_layer(frame, peer_windows, peer_capacity);
+                pack_layer(frame, peer_windows, peer_capacity, frames.data() + Words + (i / Layers) * Bases);
                 // The last word follows the eight bound peer pointers.
                 // Leave it zero in every ordinary replay.
                 if (env.config.enable_chip_swimlane) {
@@ -334,16 +267,8 @@ struct Bound {
         if (frame_device)
             publish_frames();
     }
-    void initialize_arguments() {
-        // Optional local adapter. Its ordered copies are replayed as part
-        // of the very same ACL graph as the original HBG submit.
-        auto init = (int (*)(aclrtStream))dlsym(RTLD_DEFAULT, "initialize_hbg_arguments");
-        if (init)
-            CHECK(init(env.stream));
-    }
     void record() {
         CHECK(aclmdlRICaptureBegin(env.stream, ACL_MODEL_RI_CAPTURE_MODE_GLOBAL));
-        initialize_arguments();
         const int req = simpler_submit_run_on_stream(env.ctx, run, env.stream);
         const int done = aclmdlRICaptureEnd(env.stream, &model);
         CHECK(req);
@@ -352,7 +277,6 @@ struct Bound {
             throw std::runtime_error("Empty graph");
     }
     void eager() {
-        initialize_arguments();
         CHECK(simpler_submit_run_on_stream(env.ctx, run, env.stream));
         env.sync();
     }
@@ -364,9 +288,6 @@ struct Bound {
             model = nullptr;
         }
         if (live) {
-            auto verify = (int (*)())dlsym(RTLD_DEFAULT, "verify_static_arguments");
-            if (verify)
-                CHECK(verify());
             CHECK(simpler_finalize_run(env.ctx, run));
             live = false;
         }

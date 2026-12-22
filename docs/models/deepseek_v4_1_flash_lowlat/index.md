@@ -93,9 +93,9 @@ The entry uses the 1017 checkpoint's RMSNorm epsilon of `1e-20`, including the C
 
 ### Build on the host
 
-Use a Linux AArch64 environment with the A5 CANN toolkit, a C++17 compiler, OpenSSL development headers, PyPTO and an installed Simpler built from the matching source tree. Set `ASCEND_HOME_PATH` and `SIMPLER_ROOT` in that environment. Run from the repository root.
+Use a Linux AArch64 environment with the A5 CANN toolkit, a C++17 compiler, OpenSSL development headers and PyPTO. Set `ASCEND_HOME_PATH` and run from the repository root. Install the Simpler package with its A5 headers and onboard `host_build_graph` runtime in the same Python environment.
 
-The host adapter uses Simpler's HBG task and heap layouts. The reference stack uses PyPTO `d02e3966a`, Simpler `bba607829` and PTOAS 0.80. Retain the A5 `sim` and `onboard` host_build_graph build directories under `$SIMPLER_ROOT/build/cache`, including their objects, linker commands and `compile_commands.json`. The build checks the runtime binaries before linking the adapter into the output directory. The installed runtime stays unchanged.
+The reference build uses PyPTO `0b6d7f34a` with its `runtime` submodule updated to Simpler `25ba7e168`, PTO ISA `0beeffdd` and PTOAS 0.80. CPU graph inspection and device execution both link against the installed `onboard/host_build_graph/libhost_runtime.so`. Keep that package available when running the generated program. Rebuild the program when changing the runtime.
 
 ```bash
 module=models.deepseek_v4_1_flash_lowlat.tp8_q8

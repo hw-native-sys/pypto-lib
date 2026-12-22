@@ -6,13 +6,11 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Compile the private host adapter and link the contracted PyPTO rank program."""
+"""Link the contracted PyPTO program against the installed A5 HBG runtime."""
 
 import ctypes
-import hashlib
 import json
 import os
-import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -28,101 +26,45 @@ from .layout import STEPS, rank_layout
 RUNTIME = "libhost_runtime.so"
 
 
-def _compile(build, output, source, defines=()):
-    commands = json.loads((build / "compile_commands.json").read_text())
-    unit = next(row for row in commands if row["file"].endswith("/runtime_maker.cpp"))
-    command = shlex.split(unit["command"])
-    index = command.index("-o")
-    args = [*command[:index], *defines, "-o", output, "-c", HOST / source]
-    subprocess.run(args, cwd=build, check=True)
-
-
-def _symbols(build):
-    commands = json.loads((build / "compile_commands.json").read_text())
-    unit = next(row for row in commands if row["file"].endswith("/runtime_maker.cpp"))
-    command = shlex.split(unit["command"])
-    symbols = subprocess.check_output(["nm", command[command.index("-o") + 1]], cwd=build, text=True)
-    (planner,) = [
-        v.split()[-1] for v in symbols.splitlines() if " U " in v and "26plan_and_rewrite_host_heap" in v
-    ]
-    (calendar,) = [
-        v.split()[-1]
-        for v in symbols.splitlines()
-        if " W _ZN7simpler10percounter21build_static_calendar" in v
-    ]
-    return planner, calendar
-
-
-def _link(build, destination, extra):
-    # Use the original object order. CMake may use a different generator
-    # for its CPU and device builds.
-    link = build / "CMakeFiles/host_runtime.dir/link.txt"
-    if link.exists():
-        command = shlex.split(link.read_text())
-    else:
-        commands = subprocess.check_output(["ninja", "-t", "commands", RUNTIME], cwd=build, text=True)
-        command = shlex.split(commands.strip().splitlines()[-1].split("&&")[1])
-    command[command.index("-o") + 1] = destination
-    subprocess.run([*command, *extra], cwd=build, check=True)
-
-
-def _runner(output):
+def compile_host(output):
+    """Use the same installed A5 ABI for CPU graph inspection and device execution."""
     sdk = Path(os.environ["ASCEND_HOME_PATH"])
     common = ASSETS / "src/common"
-    includes = [common, common / "platform/include", common / "task_interface", sdk / "include"]
+    inputs = [
+        common,
+        common / "task_interface",
+        common / "host_build_graph",
+        common / "log/include",
+        common / "platform/include",
+        ASSETS / "src/a5/platform/include",
+        sdk / "include",
+    ]
+    (output / RUNTIME).symlink_to(STACK / "onboard/host_build_graph" / RUNTIME)
     libraries = [output, Path(os.getenv("CONDA_PREFIX", sys.prefix)) / "lib", sdk / "lib64"]
-    subprocess.run(
-        [
-            "g++",
-            "-std=c++17",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-pthread",
-            *["-I" + str(path) for path in includes],
-            HOST / "resident.cpp",
-            *["-L" + str(path) for path in libraries],
-            "-Wl,-rpath,$ORIGIN:" + str(libraries[1]),
-            "-lhost_runtime",
-            "-lascendcl",
-            "-ldl",
-            "-lcrypto",
-            "-o",
-            output / "resident",
-        ],
-        check=True,
-    )
-
-
-def compile_host(output):
-    simpler = Path(os.environ["SIMPLER_ROOT"]).resolve()
-
-    def build_path(target):
-        build = simpler / "build/cache/a5" / target / "host_build_graph/host"
-        library = simpler / "build/lib/a5" if target == "sim" else STACK
-        reference = library / target / "host_build_graph" / RUNTIME
-        if (
-            hashlib.sha256((build / RUNTIME).read_bytes()).digest()
-            != hashlib.sha256(reference.read_bytes()).digest()
-        ):
-            raise ValueError(f"source tree and installed {target} HBG objects disagree")
-        return build
-
-    sim = build_path("sim")
-    _compile(sim, output / "inspect.o", "inspect.cpp")
-    _link(sim, output / "libinspect.so", [output / "inspect.o"])
-    device = build_path("onboard")
-    planner, calendar = _symbols(device)
-    adapter = output / "static_args.o"
-    guide = output / "guided.o"
-    _compile(device, adapter, "static_args.cpp", [f'-DHEAP_PLANNER_NAME="{planner}"'])
-    _compile(device, guide, "guided.cpp", [f'-DCALENDAR_ENTRY="{calendar}"'])
-    _link(
-        device,
-        output / RUNTIME,
-        [adapter, "-Wl,--wrap=publish_run_image_impl", "-Wl,--wrap=" + planner, guide],
-    )
-    _runner(output)
+    for source, name, flags in (
+        ("inspect.cpp", "libinspect.so", ["-fPIC", "-shared", "-Wl,-z,defs"]),
+        ("resident.cpp", "resident", ["-lascendcl", "-lcrypto"]),
+    ):
+        subprocess.run(
+            [
+                "g++",
+                "-std=c++17",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-pthread",
+                *["-I" + str(path) for path in inputs],
+                HOST / source,
+                *["-L" + str(path) for path in libraries],
+                "-Wl,-rpath,$ORIGIN:" + str(libraries[1]),
+                "-lhost_runtime",
+                "-ldl",
+                *flags,
+                "-o",
+                output / name,
+            ],
+            check=True,
+        )
 
 
 class LayerCompiler(KernelCompiler):
@@ -145,8 +87,6 @@ class LayerCompiler(KernelCompiler):
 def _inspect(output, names, image, *, fused):
     # The host builder sees tagged virtual addresses. All aliases and views
     # are preserved, and the CPU never reads a tensor payload.
-    sim = Path(os.environ["SIMPLER_ROOT"]) / "build/lib/libcpu_sim_context.so"
-    ctypes.CDLL(str(sim), mode=ctypes.RTLD_GLOBAL)
     lib = ctypes.CDLL(str(output / "libinspect.so"))
     lib.inspect_hbg.argtypes = [ctypes.c_char_p] * 3 + [ctypes.c_int]
     dest = image.with_suffix(".tasks")
@@ -155,6 +95,8 @@ def _inspect(output, names, image, *, fused):
     if rc:
         raise RuntimeError(f"could not bind the CPU graph ({rc})")
     tasks = []
+    buffers = {}
+    allocation = 0
     for row in dest.read_text().splitlines():
         meta, fanin, tensors, values = row.split("|")
         index, kind, blocks, *ids = map(int, meta.split())
@@ -163,6 +105,17 @@ def _inspect(output, names, image, *, fused):
         name = "+".join(names[k] for k in sorted(set(ids)) if k != -1) or "-"
         if index != len(tasks) or any(d < 0 or d >= index for d in deps):
             raise ValueError(f"invalid predecessor of task {index}")
+        # Normalise by allocation and output ordinal. The scratch added
+        # to the first allocation can otherwise renumber all later buffers.
+        views = []
+        sizes = []
+        for j, token in enumerate(tensors.split()):
+            address, offset, size = map(int, token.split("/"))
+            if kind == 1:
+                buffers[address] = (allocation, j)
+            views.append((buffers.get(address, address), offset))
+            sizes.append(size)
+        allocation += int(kind == 1)
         tasks.append(
             dict(
                 t=index,
@@ -171,7 +124,8 @@ def _inspect(output, names, image, *, fused):
                 mask=mask,
                 name=name,
                 deps=deps,
-                tensors=tensors.split(),
+                tensors=views,
+                sizes=sizes,
                 scalars=list(map(int, values.split())),
             )
         )
@@ -243,12 +197,12 @@ def link(output, specs, *, placement=None):
             "aiv",
             ["IN"] * len(fusion.REPLICA_FIELDS) + ["IN", "OUT", "INOUT", "INOUT", "INOUT", "INOUT"],
         ),
-        ("reuse_stack_aic", "layer_chain.cpp", "aic", ["INOUT"] * 6),
-        ("reuse_stack_aiv", "layer_chain.cpp", "aiv", ["INOUT"] * 6),
-        ("reuse_stack_0_aic", "layer_chain.cpp", "aic", ["INOUT"] * 6),
-        ("reuse_stack_0_aiv", "layer_chain.cpp", "aiv", ["INOUT"] * 6),
-        ("reuse_stack_40_aic", "layer_chain.cpp", "aic", ["INOUT"] * 6),
-        ("reuse_stack_40_aiv", "layer_chain.cpp", "aiv", ["INOUT"] * 6),
+        ("reuse_stack_aic", "layer_chain.cpp", "aic", ["INOUT"] * fusion.CHAIN_ARGS),
+        ("reuse_stack_aiv", "layer_chain.cpp", "aiv", ["INOUT"] * fusion.CHAIN_ARGS),
+        ("reuse_stack_0_aic", "layer_chain.cpp", "aic", ["INOUT"] * fusion.CHAIN_ARGS),
+        ("reuse_stack_0_aiv", "layer_chain.cpp", "aiv", ["INOUT"] * fusion.CHAIN_ARGS),
+        ("reuse_stack_40_aic", "layer_chain.cpp", "aic", ["INOUT"] * fusion.CHAIN_ARGS),
+        ("reuse_stack_40_aiv", "layer_chain.cpp", "aiv", ["INOUT"] * fusion.CHAIN_ARGS),
     ]
     compiler = KernelCompiler("a5")
     layers = {
@@ -263,10 +217,11 @@ def link(output, specs, *, placement=None):
     recurrent = fusion.repeat_step(src.read_text(), signal, fid, mail_index)
     _, before = _orchestrate(output, compiler, names, recurrent, False)
     layout = fusion.contract(before)
-    code = fusion.fuse(recurrent, fid + 2, mail_index, layout)
+    signatures = {k["name"]: k["signature"] for k in kernels}
+    signatures.update({name: sig for name, _, _, sig in additions})
+    code = fusion.fuse(recurrent, fid + 2, mail_index, layout, before, signatures)
     binary, after = _orchestrate(output, compiler, names, code, True)
     fusion.check_dependencies(before, after, layout)
-    _costs(output, after)
     (output / "kernel_names.json").write_text(json.dumps(names, indent=2))
     include = Path(pto_isa_include_dir())
     for i, (name, file, kind, signature) in enumerate(additions):
@@ -286,86 +241,3 @@ def link(output, specs, *, placement=None):
     (weights,) = load_prebuilt(placement or output / "weights", "a5", BuildKind.DISTRIBUTED).values()
     _export(output / "weights.bin", weights[0])
     print(f"TP8 HBG has {len(after) // STEPS} tasks and {len(fusion.CHAINS)} layer chains per decode step")
-
-
-# Scheduling hints in nanoseconds per participating lane. The static
-# calendar also checks the block mask and block count for every launch.
-# Chain estimates account for the missing prologue of an indexing layer.
-LANE_NS = {
-    "accept_rows/16": 5177,
-    "accept_state/1": 5474,
-    "clear_hc_padding/32": 890,
-    "clear_hc_padding/36": 1406,
-    "compare_replicas/64": 41686,
-    "decode_fwd_rank_incore/16": 5697,
-    "decode_prepare/16": 6882,
-    "decode_publish/16": 8792,
-    "deepseek_select/16": 8945,
-    "deepseek_select/64": 8945,
-    "deepseek_select_pool/16": 9458,
-    "draft_head/96": 125000,
-    "dspark_commit_drafts/1": 1301,
-    "dspark_metadata/48": 3619,
-    "draft_exchange/16": 11300,
-    "dspark_rejection_proposals/8": 1637,
-    "engram_allgather/8": 3646,
-    "engram_gate/64": 5314,
-    "engram_proj/25": 13936,
-    "engram_publish/7": 5805,
-    "hc_collapse_norm/4": 5534,
-    "hc_collapse_norm/7": 2387,
-    "hc_collapse_norm/8": 3240,
-    "hc_four/4": 5672,
-    "idx_plan_pool/32": 2109,
-    "idx_plan_reindex/1": 1381,
-    "idx_score_topk/96": 17402,
-    "index_seed/96": 5400,
-    "latent_kv/84": 4726,
-    "lm_head_select/16": 1632,
-    "lookup_rows/16": 11500,
-    "mhc_sinkhorn/3": 2422,
-    "norm_rope_publish/8": 3250,
-    "plane_rms/16": 4000,
-    "pool_eight/12": 5100,
-    "pool_single/12": 4800,
-    "prepare_compressed_lens/1": 963,
-    "proj_cmp/32": 6112,
-    "proj_idx_w/4": 2738,
-    "proj_kv/48": 4493,
-    "query_rotate/96": 2968,
-    "reduce_idx_w/1": 1400,
-    "reuse_stack_short_1/96": 60000,
-    "reuse_stack_short_3/96": 260000,
-    "reuse_stack_short_4/96": 360000,
-    "reuse_stack_short_6/96": 560000,
-    "sample_draft/96": 306797,
-    "sample_target/96": 93007,
-    "score/96": 10970,
-    "score_candidates/96": 19089,
-    "score_prepare/1": 5705,
-    "spark_out/96": 15500,
-    "spark_window/7": 1400,
-    "step_gate/1": 4628,
-    "swa_out/96": 13500,
-    "table_row/64": 3200,
-    "target_head/96": 60500,
-    "up_input/64": 2243,
-    "up_query/20": 1849,
-    "v41_rope_rows/32": 1870,
-}
-
-
-def _costs(output, tasks):
-    rows = []
-    for task in tasks:
-        if not task["mask"]:
-            continue
-        name = fusion.canonical(task["name"].split("+")[0])
-        lanes = task["blocks"] * task["mask"].bit_count()
-        if name == "reuse_stack":
-            _, layers, start = task["scalars"]
-            kind = "short" if start in fusion.TAILS else "full"
-            name = f"reuse_stack_{kind}_{layers}"
-        ns = LANE_NS[f"{name}/{lanes}"]
-        rows.append(f"{task['blocks']} {task['mask']} {ns}")
-    (output / "durations.txt").write_text(f"{len(rows)} 1\n" + "\n".join(rows) + "\n")

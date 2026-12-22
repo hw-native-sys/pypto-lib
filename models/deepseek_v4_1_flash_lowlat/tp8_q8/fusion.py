@@ -459,7 +459,71 @@ def contract(graph):
     return keep, finish, fans, contraction
 
 
-def fuse(code, fid, mail_index, layout):
+# Reserve one ordinary INOUT for chain scratch and up to seven for
+# outputs shared with standalone PyPTO tasks.
+CHAIN_ARGS = 8
+
+
+def _storage(step, owners, signatures):
+    """Express the layer table with the current run's HBG tensor handles.
+
+    Some views are evaluated after the submission that consumes them.
+    The allocation itself is always available at submission. Register its
+    base once per reader and keep the view's own byte offset in the table.
+    """
+    roots = {}
+    sizes = {}
+    independent = set()
+    readers = {k: set() for k in sorted(set(owners.values()))}
+    writers = {k: set() for k in readers}
+    fields = []
+    for row in step:
+        key = row["t"]
+        views = [v[0] for v in row["tensors"]]
+        if row["kind"] == 1:
+            for v, size in zip(views, row["sizes"], strict=True):
+                roots[v] = len(roots)
+                sizes[v] = size
+        if key not in owners:
+            if row["kind"] != 1:
+                independent.update(v for v in views if v in roots)
+            fields.append([])
+            continue
+        target = owners[key]
+        directions = signatures[row["name"].split("+")[0]]
+        for v, direction in zip(views, directions, strict=True):
+            if v in roots:
+                readers[target].add(v)
+                if direction != "IN":
+                    writers[target].add(v)
+        fields.append([roots.get(v, -1) for v in views])
+
+    shared = independent.intersection(set().union(*readers.values()))
+    # Slot zero is a complete external address. Slot one holds the
+    # workspace. Others are ordinary HBG allocations shared across tasks.
+    slots = {v: i + 2 for i, v in enumerate(sorted(shared))}
+    scratch = 0
+    locations = []
+    for v in roots:
+        if v in independent:
+            locations.append((slots.get(v, 0), 0))
+        else:
+            locations.append((1, scratch))
+            scratch += (sizes[v] + 1023) & ~1023
+    if not 0 < scratch < 2**32:
+        raise ValueError("invalid layer workspace size")
+
+    reads, writes = [], []
+    for target, used in readers.items():
+        reads.append([roots[v] for v in sorted(shared & used)])
+        output = [roots[v] for v in sorted(shared & writers[target])]
+        if not 1 <= len(output) < CHAIN_ARGS:
+            raise ValueError("unexpected number of shared layer outputs")
+        writes.append(output + [-1] * (CHAIN_ARGS - 1 - len(output)))
+    return locations, scratch, fields, reads, writes
+
+
+def fuse(code, fid, mail_index, layout, graph, signatures):
     """Replace only the task submissions inside the emitted entry."""
     keep, finish, fans, _ = layout
     n = len(keep)
@@ -470,7 +534,20 @@ def fuse(code, fid, mail_index, layout):
     def numbers(a):
         return ",".join(map(str, a))
 
+    def table(rows):
+        return ",\n".join("{" + numbers(row) + "}" for row in rows)
+
+    locations, size, fields, reads, writes = _storage(graph[:n], layout[3], signatures)
+    width = max(map(len, reads)) + 1
     keys = dict(
+        LOCATIONS=table(locations),
+        SCRATCH=size,
+        FIELDS=table(fields),
+        READS=table([r + [-1] * (width - len(r)) for r in reads]),
+        WIDTH=width,
+        WRITES=table(writes),
+        OUTPUTS=CHAIN_ARGS - 1,
+        PACKETS=len(reads),
         DEVICE_INDEX=mail_index + 1,
         HOST_INDEX=mail_index + 2,
         TOTAL=n,
@@ -483,7 +560,7 @@ def fuse(code, fid, mail_index, layout):
         WINDOW_VECTOR=fid + 3,
         DRAFT_CUBE=fid + 4,
         DRAFT_VECTOR=fid + 5,
-        FANS=",\n".join("{" + numbers(line) + "}" for line in fans),
+        FANS=table(fans),
     )
     snippet = (HOST / "reuse_orch.inc").read_text()
     for k, v in keys.items():
@@ -513,11 +590,13 @@ def fuse(code, fid, mail_index, layout):
     tail = tail.replace(
         stop,
         f"""    checked(offset=={n});
+    checked(group=={len(reads)} && next_root==nroots);
     host_words[seq]=q8frame::Magic;
 """
         + stop,
     )
-    return header + code[:start] + snippet + "\n" + tail
+    body = code[:start].replace("    TaskId prior_step=", "    Tensor scratch;\n    TaskId prior_step=")
+    return header + body + snippet + "\n" + tail
 
 
 def check_dependencies(before, after, layout):
@@ -528,6 +607,9 @@ def check_dependencies(before, after, layout):
     base = len(keep)
     if len(before) != base * STEPS:
         raise ValueError("unexpected task count")
+    if len(after[0]["tensors"]) != len(before[0]["tensors"]) + 1:
+        raise ValueError("expected one workspace backing the layer table")
+    after = [{**after[0], "tensors": after[0]["tensors"][:-1]}, *after[1:]]
     for row in before:
         local = row["t"] % base
         index[row["t"]] = j

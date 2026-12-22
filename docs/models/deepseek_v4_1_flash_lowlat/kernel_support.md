@@ -176,4 +176,6 @@ A token with probability greater than one half that reaches top-p is the unique 
 
 If the number of tokens at or above the nucleus boundary fits top-k, the second filter has no effect. For top-k from 1 through 128, bit masks let the scalar sampler skip exactly zero masses while still visiting every positive mass in order.
 
-The native runner waits briefly for HBM from previous jobs to become available. All eight ranks reserve their tensors before any rank uploads its weights. The runner binds the rank-local tensors and peer window addresses once. The host adapter keeps intermediate allocations live across the recorded steps. The static calendar checks the block count and lane mask of each task before using its timing hints.
+The native runner waits briefly for HBM from previous jobs to become available. All eight ranks reserve their tensors before any rank uploads its weights. Each rank binds its tensors and peer windows once per recording and uses the default Simpler static calendar.
+
+Each layer chain declares its private workspace and shared outputs as ordinary `INOUT` tensors. It registers the base of each allocation it reads through the layer table with `IndirectTensorInput`. Simpler plans their lifetimes and returns the addresses during each prepare. The host adds each view's byte offset to its base and uploads the resulting table before capture. The same read-only table stays alive for every replay of that recording.

@@ -6,11 +6,8 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-// Executed by the native HOST builder on the caller's thread. Static
-// reuse ranges and the original data-flow references are generated on
-// the CPU from the verified unmodified HBG. All intermediate allocation
-// requests still go to Simpler. The streaming runner requires its retained
-// heap mode so those addresses never move after binding.
+// Every prepare owns a new set of handles. The static plan contains
+// allocation ordinals, slot numbers and byte offsets only.
 const auto device_table=orch_args.scalar<uint64_t>(@DEVICE_INDEX@);
 auto host_words=reinterpret_cast<uint64_t*>(orch_args.scalar<uint64_t>(@HOST_INDEX@));
 auto checked=[](bool condition) { if(!condition)__builtin_trap(); };
@@ -20,19 +17,55 @@ static constexpr int16_t retained[@TOTAL@]={@PICKS@};
 static constexpr int16_t finish[@TOTAL@]={@FINISH@};
 static constexpr int16_t fans[@TOTAL@][@FANIN@]={@FANS@};
 TaskId history[@TOTAL@];
-Tensor counts[6];
 int offset=0;
 auto remember=[&](TaskOutputTensors values) {
     checked(offset<@TOTAL@);
     history[offset++]=values.task_id();
     return values;
 };
-auto allocate=[&](const auto&... list) {return remember(alloc_tensors(list...));};
+struct Location { unsigned slot, bytes; };
+static constexpr Location location[] = {@LOCATIONS@};
+static constexpr int16_t fields[@TOTAL@][24] = {@FIELDS@};
+static constexpr int16_t reads[][@WIDTH@] = {@READS@};
+static constexpr int16_t writes[][@OUTPUTS@] = {@WRITES@};
+constexpr unsigned nroots = sizeof(location) / sizeof(location[0]);
+const Tensor *roots[nroots];
+unsigned next_root = 0, group = 0;
+uint64_t *bases = host_words + q8frame::Words + seq * q8frame::Bases;
+auto allocate=[&](const auto&... list) {
+    TaskOutputTensors result;
+    if(!offset && !seq) {
+        uint32_t shape[]={@SCRATCH@};
+        result=remember(alloc_tensors(list...,TensorCreateInfo(shape,1,DataType::UINT8)));
+        scratch=result.get_ref(sizeof...(list));
+    } else {
+        result=remember(alloc_tensors(list...));
+    }
+    checked(next_root+sizeof...(list)<=nroots);
+    for(unsigned i=0;i<sizeof...(list);i++)roots[next_root++]=&result.get_ref(i);
+    return result;
+};
 auto dummy=[&](const CoreTaskArgs& p) {return remember(rt_submit_dummy_task(p));};
 auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
     using namespace q8frame;
     const int loc=offset;
     checked(loc<@TOTAL@);
+    auto retain=[&](uint64_t *row, int column, int arg) {
+        const auto& t=args.tensor(arg).ref();
+        checked(t.buffer.addr && t.numel() && t.nbytes()<=t.buffer.size);
+        const auto bytes=t.start_offset*get_element_size(t.dtype);
+        const int root=fields[loc][arg];
+        if(root<0) {
+            row[column]=t.buffer.addr+bytes;
+            row[24+column]=0;
+        } else {
+            checked(unsigned(root)<next_root && roots[root]->buffer.addr==t.buffer.addr);
+            const auto place=location[root];
+            checked(place.slot && place.slot<=q8frame::Bases);
+            row[column]=place.bytes+bytes;
+            row[24+column]=place.slot;
+        }
+    };
     TaskId deps[128];
     unsigned n=0;
     for(int v:fans[loc]) {
@@ -56,10 +89,8 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         checked(args.tensor_count()==(output?2:3));
         uint64_t *row=frame_base+(layer*Ops+2)*Slots;
         const int slot=output?13:12;
-        const auto& item=args.tensor(1).ref();
-        checked(row[44]==uint64_t(slot) && !row[45] && item.buffer.addr && item.numel());
-        row[slot]=item.buffer.addr;
-        row[slot+24]=item.start_offset;
+        checked(row[44]==uint64_t(slot) && !row[45]);
+        retain(row,slot,1);
         row[44]++;
         return remember(TaskOutputTensors());
     }
@@ -73,12 +104,7 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         for(int op=3;op<=5;op+=2) {
             uint64_t* row=frame_base+(layer*Ops+op)*Slots;
             const int nt=op==3?5:19;
-            for(int t=0;t<nt;++t) {
-                const auto& item=args.tensor(op==3?t:order[t]).ref();
-                checked(item.buffer.addr && item.numel() && item.nbytes()<=item.buffer.size);
-                row[t]=item.buffer.addr;
-                row[24+t]=item.start_offset;
-            }
+            for(int t=0;t<nt;++t)retain(row,t,op==3?t:order[t]);
             row[44]=nt;
             row[45]=0;
             row[46]=mk.aic_kernel_id;
@@ -95,7 +121,7 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         uint64_t limits[2]{};
         args.pack_scalars(limits);
         checked(limits[0]==8 && limits[1]==uint64_t(prior-36)*5120);
-        row[3]=output.buffer.addr;
+        retain(row,3,1);
         row[4]=limits[1];
         row[44]=4;
         row[45]=1;
@@ -125,7 +151,7 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
     const int layer=kept/Ops;
     const int local=finish[loc]>>4;
     const int total=finish[loc]&15;
-    checked(kept<Layers*Ops && local>=0 && local<int(sizeof(counts)/sizeof(counts[0])));
+    checked(kept<Layers*Ops && local>=0 && local<6);
     uint64_t* row=frame_base+kept*Slots;
     const int nt=args.tensor_count(),ns=args.scalar_count();
     if(gather) {
@@ -140,37 +166,20 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
             constexpr uint64_t sizes[]={32,102400,1638400,819200};
             checked(item.buffer.addr && item.nbytes()==sizes[k] && !item.start_offset &&
                     item.nbytes()<=item.buffer.size);
-            hc[7+k]=item.buffer.addr;
+            retain(hc,7+k,k);
         }
         hc[44]=11;
         hc[45]=1;
         hc[11]=v[3];
     } else {
         checked(nt>0 && nt<=20 && nt+ns<=24 && !args.has_error());
-        for(int t=0;t<nt;++t) {
-            const auto& tensor=args.tensor(t).ref();
-            checked(tensor.buffer.addr && tensor.numel() && tensor.nbytes()<=tensor.buffer.size);
-            row[t]=tensor.buffer.addr;
-            row[t+24]=tensor.start_offset;
-        }
+        for(int t=0;t<nt;++t)retain(row,t,t);
         args.pack_scalars(row+nt);
         row[44]=nt;
         row[45]=ns;
         row[46]=mk.aic_kernel_id>=0?mk.aic_kernel_id:mk.aiv0_kernel_id;
         row[47]=OpMagic+kept;
         checked(idx>=8 || !indexed_start(layer) || index_prologue(layer,idx));
-    }
-    if(idx==17) {
-        // Expose the six independent count handles needed by post-DFX
-        // inspection. Unused handles reference this frame's own temporaries.
-        if(!local) {
-            counts[1]=args.tensor(6).ref();
-            counts[2]=args.tensor(8).ref();
-            counts[3]=args.tensor(13).ref();
-            counts[4]=args.tensor(14).ref();
-            counts[5]=args.tensor(15).ref();
-        }
-        counts[local]=args.tensor(7).ref();
     }
     if(total==0) {
         checked(n==0);
@@ -180,7 +189,14 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
     const int first=layer-local-int(adjacent);
     checked((idx==18 || adjacent) && total==local+1 && total>=1 && total<=6 && n>0);
     CoreTaskArgs packet;
-    for(const auto& tensor:counts)packet.add_inout(tensor);
+    checked(group<@PACKETS@);
+    // A fixed signature keeps the scalar words at the same indices in
+    // every entry. Unused INOUTs alias the same private scratch.
+    packet.add_inout(scratch);
+    for(int root:writes[group]) {
+        checked(root<0 || unsigned(root)<next_root);
+        packet.add_inout(root<0?scratch:*roots[root]);
+    }
     packet.add_scalar(device_table+8*(Header+seq*StepWords+first*LayerWords));
     packet.add_scalar(int32_t(total));
     packet.add_scalar(int32_t(first));
@@ -192,7 +208,16 @@ auto launch=[&](const MixedKernels& mk,CoreTaskArgs& args) {
         first < 2 ? MixedKernels{@WINDOW_CUBE@,@WINDOW_VECTOR@,@WINDOW_VECTOR@} :
         first == 40 ? MixedKernels{@DRAFT_CUBE@,@DRAFT_VECTOR@,@DRAFT_VECTOR@} :
                       MixedKernels{@CUBE@,@VECTOR@,@VECTOR@};
-    return remember(rt_submit_task(entry,packet));
+    std::vector<simpler::hbg::IndirectTensorInput> inputs{{scratch,bases[0]}};
+    for(int root:reads[group]) {
+        if(root<0)break;
+        checked(unsigned(root)<next_root);
+        unsigned slot=location[root].slot;
+        checked(slot>1 && slot<=Bases);
+        inputs.push_back({*roots[root],bases[slot-1]});
+    }
+    ++group;
+    return remember(rt_submit_task(entry,packet,inputs.data(),uint32_t(inputs.size())));
 };
 auto launch_aiv=[&](int id,CoreTaskArgs& a) {
     MixedKernels single;

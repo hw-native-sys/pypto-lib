@@ -175,11 +175,9 @@ def bind(build, output, checkpoint, weights, inputs, requests, max_steps, sampli
 
 
 def launch(build, output, devices, repeats, trace):
-    # Every rank owns a single stream and a separate instance of the HBG
-    # binding adapter. All requests run sequentially with the same weights.
+    # Ranks bind independent streams and reuse their weights for all requests.
     env = dict(os.environ)
     env["LD_LIBRARY_PATH"] = os.pathsep.join(filter(None, (str(build), env.get("LD_LIBRARY_PATH"))))
-    env.pop("LAT_DURATION_TABLE", None)
     processes = []
     try:
         for rank, device in enumerate(devices):
