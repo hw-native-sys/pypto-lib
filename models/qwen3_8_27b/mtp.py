@@ -255,7 +255,6 @@ def drafter_mtp3_body(
             draft_publish_local_proposal(decision0, proposal_tokens, proposal_scores, 0, 0,
                                          "qwen_mtp3_candidate_publish")
     if num_steps > 1:
-        rows = pl.tensor.dim(step_ids, 0)
         with pl.scope():
             embedded = pl.create_tensor([rows, 5120], dtype=pl.BF16)
             embed(step_ids, embedding, step_sequences, embedded)
@@ -335,7 +334,6 @@ def drafter_mtp3_body(
             draft_publish_local_proposal(decision1, proposal_tokens, proposal_scores, 1, 0,
                                          "qwen_mtp3_candidate_publish_second")
     if num_steps > 2:
-        rows = pl.tensor.dim(step_ids2, 0)
         with pl.scope():
             embedded2 = pl.create_tensor([rows, 5120], dtype=pl.BF16)
             embed(step_ids2, embedding, step_sequences2, embedded2)
