@@ -8,22 +8,33 @@ full-attention layer. The hidden width is 1024 and the MLP width is 3584.
 [Upstream configuration](https://huggingface.co/Qwen/Qwen3.5-0.8B/blob/main/config.json)
 · [Shared kernel architecture](../qwen3_8_27b/index.md)
 
+## Download the model weights
+
+In your [PyPTO environment](../../get-started/installation.md), install the
+Hugging Face CLI and download the [checkpoint and tokenizer](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/main)
+to a local directory.
+
+```bash
+python -m pip install -U huggingface_hub
+CHECKPOINT="$HOME/models/Qwen3.5-0.8B"
+hf download Qwen/Qwen3.5-0.8B --local-dir "$CHECKPOINT"
+```
+
+If you already have the weights, set `CHECKPOINT` to the directory containing
+`model.safetensors.index.json` and its referenced shards. If all the weights
+are in one safetensors file, you can set `CHECKPOINT` to that file instead.
+
 ## Run a text forward
 
-Run from the repository root with PyPTO and the Python `safetensors` package
-installed. Set `CHECKPOINT` to a local snapshot directory containing
-`model.safetensors.index.json` and its referenced shards. If all the weights
-are in one safetensors file, you can pass the file path directly. Supply
-integer token IDs from the checkpoint tokenizer.
-[Environment setup](../../get-started/installation.md) ·
-[Checkpoint and tokenizer](https://huggingface.co/Qwen/Qwen3.5-0.8B/tree/main)
+Run from the repository root in the same shell with PyPTO and the Python
+`safetensors` package installed. Supply integer token IDs from the checkpoint
+tokenizer.
 
 To check a short prompt, run the two-token prefix on the simulator. The CLI
 prints the five highest-scoring next-token IDs for each request. To run on
 hardware, replace `--sim` with `-d <device-id>` for your allocated device.
 
 ```bash
-CHECKPOINT=/path/to/Qwen3.5-0.8B
 python -m models.qwen3_8_27b.text_fwd \
     --checkpoint "$CHECKPOINT" --tokens 9707 1879 --sim --check
 ```
