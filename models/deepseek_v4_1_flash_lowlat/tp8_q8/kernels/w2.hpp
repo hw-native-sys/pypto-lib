@@ -31,7 +31,24 @@ constexpr int LoadSlots = Depth, SharedL1 = (Depth == 8   ? 455
                                                           : 256) *
                                             1024;
 #endif
-constexpr int L1B = 0, L1A = B * Depth, L1Sb = L1A + LoadSlots * A, L1Sa = L1Sb + Depth * Sb;
+#ifdef STACK_INDEXED_ENTRY
+// The reader usually trails the writer by four packets. Alternate
+// groups of four pages between the two 256 KiB halves. The final
+// two pages can overlap the shared expert. Their first writes wait
+// for MTE1 credits 0 and 1, both issued after its final read.
+constexpr int L1B = 0, L1A = 4 * B;
+static_assert(Depth == 6 && L1A + LoadSlots * (A + Sa) + Depth * Sb <= 256 * 1024);
+static_assert(256 * 1024 + 4 * B <= up::L1Sb);
+__aicore__ inline int panel_address(int slot, int ring) {
+    return ((slot & 4) << 16) + (slot & 3) * B;
+}
+#else
+constexpr int L1B = 0, L1A = B * Depth;
+__aicore__ inline int panel_address(int slot, int ring) {
+    return L1B + ring * B;
+}
+#endif
+constexpr int L1Sb = L1A + LoadSlots * A, L1Sa = L1Sb + Depth * Sb;
 static_assert(L1Sa + LoadSlots * Sa <= SharedL1 && SharedL1 + B + A + Sb + Sa <= 512 * 1024);
 #ifdef W2_STAGE_SHARED
 static_assert(SharedL1 == up::L1A && B + A + Sb + Sa <= 16 * 4096);
@@ -52,8 +69,16 @@ constexpr int RawPitch = B / 4;
 static_assert(RawPitch * 4 == B);
 #define DOWN_RAW(index) (Raw + (index) * B / 4)
 #endif
-constexpr int Raw = 0, Expand = Raw + Depth * RawPitch, Result = Expand + 2 * B / 2;
-constexpr int Total = Result + Depth * 8 * N * 4, Rounded = Total + 8 * N * 4;
+constexpr int Raw = 0, Expand = Raw + Depth * RawPitch, Result = Expand + B;
+#ifdef STACK_INDEXED_ENTRY
+// Shift each consecutive FP32 result by one UB bank. The accumulator
+// starts on the opposite bank from the first result of every pair.
+constexpr int ResultPad = 256;
+#else
+constexpr int ResultPad = 0;
+#endif
+constexpr int ResultStep = 8 * N * 4 + ResultPad;
+constexpr int Total = Result + Depth * ResultStep + ResultPad, Rounded = Total + 8 * N * 4;
 constexpr int Factors = Rounded + 8 * N * 2, Table = Factors + Slots * 64;
 static_assert(Table + 256 <= 240 * 1024 && L1Sa + Depth * Sa <= 512 * 1024);
 
@@ -222,8 +247,9 @@ __aicore__ inline void project(bytes x, bytes sx, bytes w, bytes sw, int col, in
                 int width = p ? N - First : First;
                 if (i)
                     take<PIPE_M, PIPE_MTE1>(p);
-                load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b, (__cbuf__ int8_t *)(uint64_t)(L1B + ring * B),
-                                p * (First / 16), 0, width / 16, blocks, N / 16, width / 16, false);
+                load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b,
+                                (__cbuf__ int8_t *)(uint64_t)panel_address(i, ring), p * (First / 16), 0,
+                                width / 16, blocks, N / 16, width / 16, false);
                 load_cbuf_to_cb_mx(b / 16, (__cbuf__ void *)(uint64_t)(scales + ring * Sb + b / 32), 0, 0,
                                    width / 16, K / 64, K / 64, K / 64);
                 if (p && i + Depth < slots) {
@@ -241,7 +267,7 @@ __aicore__ inline void project(bytes x, bytes sx, bytes w, bytes sw, int col, in
             order<PIPE_M, PIPE_FIX>();
             if (i >= Depth)
                 recv2<PIPE_FIX>(Depth + ring);
-            give_result<N, Rows>(Result + ring * 8 * N * 4, acc);
+            give_result<N, Rows>(Result + ring * ResultStep, acc);
             send2<PIPE_FIX>(Depth + ring);
             if (i + Depth < slots)
                 signal<PIPE_FIX, PIPE_M>(ring);
@@ -264,7 +290,7 @@ template <bool Second> __aicore__ inline void sum_pair(__ubuf__ float *acc, __ub
             vlds(y, acc, 64 * i, NORM);
             vlds(a, src, 64 * i, NORM);
             if constexpr (Second)
-                vlds(b, src + 8 * N, 64 * i, NORM);
+                vlds(b, src + ResultStep / sizeof(float), 64 * i, NORM);
             vadd(y, y, a, full, MODE_ZEROING);
             if constexpr (Second)
                 vadd(y, y, b, full, MODE_ZEROING);
@@ -440,7 +466,8 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
                     order<PIPE_V, PIPE_MTE3>();
                     if (k >= Depth)
                         wait_intra_block(PIPE_MTE3, ring);
-                    copy_ubuf_to_cbuf((block)(L1B + ring * B + lane * Piece), (row)dest, 0, 1, Piece / 32, 0, 0);
+                    copy_ubuf_to_cbuf((block)(uint64_t)(panel_address(k, ring) + lane * Piece), (row)dest,
+                                      0, 1, Piece / 32, 0, 0);
                     set_intra_block(PIPE_MTE3, ring);
                 }
                 if (k + 2 < slots)
@@ -465,13 +492,13 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
                 wait_intra_block(PIPE_V, SharedEvent);
             wait_intra_block(PIPE_V, Depth + ring);
             if (j & 1) {
-                sum_pair<true>((__ubuf__ float *)Total, (__ubuf__ float *)(Result + (ring - 1) * 8 * N * 4));
+                sum_pair<true>((__ubuf__ float *)Total, (__ubuf__ float *)(Result + (ring - 1) * ResultStep));
                 if (j - 1 + Depth < slots)
                     set_intra_block(PIPE_V, Depth - 1 + ring);
                 if (j + Depth < slots)
                     set_intra_block(PIPE_V, Depth + ring);
             } else if (j + 1 == slots) {
-                sum_pair<false>((__ubuf__ float *)Total, (__ubuf__ float *)(Result + ring * 8 * N * 4));
+                sum_pair<false>((__ubuf__ float *)Total, (__ubuf__ float *)(Result + ring * ResultStep));
             }
         }
 #else
@@ -482,7 +509,7 @@ __aicore__ inline void finish(bytes w, bytes weights, bytes lut, bytes out, int 
                 if (j == 0)
                     wait_intra_block(PIPE_V, SharedEvent);
             wait_intra_block(PIPE_V, Depth + ring);
-            increment((__ubuf__ float *)Total, (__ubuf__ float *)(Result + ring * 8 * N * 4),
+            increment((__ubuf__ float *)Total, (__ubuf__ float *)(Result + ring * ResultStep),
                       (__ubuf__ float *)Factors + j * 16 + lane * Per, !routed && j == 0);
             if (j + Depth < slots)
                 set_intra_block(PIPE_V, Depth + ring);

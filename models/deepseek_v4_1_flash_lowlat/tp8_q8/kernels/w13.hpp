@@ -38,6 +38,21 @@ constexpr int LeadLane = 1;
 #endif
 constexpr int L1B = 0, L1A = Depth * Chunk, L1Sa = L1A + K * 16, L1Sb = L1Sa + 16 * K / 32;
 constexpr int Raw = 0, Expand = Depth * Chunk / 4, Pair = Expand + Chunk;
+#ifdef STACK_INDEXED_ENTRY
+// Issue three event IDs for the compressed UB ring but place the
+// expanded packets at 256 KiB and 0 in alternation. One MTE1 read
+// and the next pair of MTE3 writes can then use different halves.
+constexpr int WeightPages = 2;
+static_assert(Depth == 3 && Chunk == 131072 && L1A == 384 * 1024);
+__aicore__ inline int weight_page(int packet, int ring) {
+    return ((packet & 1) ^ 1) * 2;
+}
+#else
+constexpr int WeightPages = Depth;
+__aicore__ inline int weight_page(int packet, int ring) {
+    return ring;
+}
+#endif
 constexpr int Hidden = Pair + 2 * 16 * N * 4, Data = Hidden + 16 * H * 4;
 constexpr int Scale = Data + 16 * H, Max = Scale + 256, Inv = Max + 256, Table = Inv + 256;
 static_assert(L1Sb + 2 * K * N / 32 <= 512 * 1024 && Table + 256 <= 248 * 1024);
@@ -156,9 +171,9 @@ __aicore__ inline void begin_projection(int worker) {
                            K / 64, Step / 64);
         wait_half(ring, sub, twin);
         load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b,
-                        (__cbuf__ int8_t *)(uint64_t)(L1B + ring * Chunk + sub * B), 0, 0, N / 16, Step / 32,
-                        N / 16, N / 16, false);
-        if (sub + 1 == Group && ring + Depth < PerJob)
+                        (__cbuf__ int8_t *)(uint64_t)(L1B + weight_page(ring, ring) * Chunk + sub * B),
+                        0, 0, N / 16, Step / 32, N / 16, N / 16, false);
+        if (sub + 1 == Group && ring + WeightPages < PerJob)
             send2<PIPE_MTE1>(ring);
         order<PIPE_MTE1, PIPE_M>(p);
         dot<Step, N>(0, k * Step * 16, b, k == 0);
@@ -187,9 +202,9 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
     to_l1(L1Sa, sx, K / 2);
 #endif
 #ifdef OVERLAP_SCALES
-    // The third packet is reused only if another job follows. Defer
-    // the third L1 release until the number of active jobs is known.
-    if (first_ready && jobs > 1)
+    // In the three-page layout only another job reuses page 2.
+    // With two pages the first job already consumes all three credits.
+    if (WeightPages == 3 && first_ready && jobs > 1)
         send2<PIPE_MTE1>(2);
     if (!first_ready && jobs)
         prefetch_scales(sw, block_id, 0, route, used);
@@ -282,9 +297,11 @@ __aicore__ inline void project(bytes x, bytes sx, bytes sw, int block_id, int jo
                     recv2<PIPE_MTE1>(idx);
 #endif
                 load_cbuf_to_cb((__cb__ int8_t *)(uint64_t)b,
-                                (__cbuf__ int8_t *)(uint64_t)(L1B + idx * Chunk + sub * B), 0, 0, N / 16,
+                                (__cbuf__ int8_t *)(uint64_t)(
+                                    L1B + weight_page(job * PerJob + k / Group, idx) * Chunk + sub * B),
+                                0, 0, N / 16,
                                 Step / 32, N / 16, N / 16, false);
-                if (sub == Group - 1 && (job + 1 < jobs || k + Depth * Group < Steps))
+                if (sub == Group - 1 && (job + 1 < jobs || k + WeightPages * Group < Steps))
                     send2<PIPE_MTE1>(idx);
                 order<PIPE_MTE1, PIPE_M>(p);
                 dot<Step, N>(c, a, b, k == 0);
@@ -366,9 +383,10 @@ __aicore__ inline void begin_weights(bytes w, index_list first, int group, int l
     signal<PIPE_V, PIPE_MTE2>(0);
     order<PIPE_V, PIPE_MTE3>();
     if (twin)
-        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + lane * 1024), (row)Expand, 0, Group * 16, 32, 0, 32);
+        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + weight_page(0, 0) * Chunk + lane * 1024),
+                          (row)Expand, 0, Group * 16, 32, 0, 32);
     else
-        transfer_half(0, lane, Expand);
+        transfer_half(weight_page(0, 0), lane, Expand);
     set_intra_block(PIPE_MTE3, 0);
     signal<PIPE_MTE3, PIPE_V>(0);
     // Once the original second DMA has finished its 64 KiB read, it
@@ -378,10 +396,10 @@ __aicore__ inline void begin_weights(bytes w, index_list first, int group, int l
     signal<PIPE_V, PIPE_MTE2>(1);
     order<PIPE_V, PIPE_MTE3>(1);
     if (twin)
-        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + Chunk + lane * 1024), (row)(Expand + Chunk / 2), 0,
-                          Group * 16, 32, 0, 32);
+        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + weight_page(1, 1) * Chunk + lane * 1024),
+                          (row)(Expand + Chunk / 2), 0, Group * 16, 32, 0, 32);
     else
-        transfer_half(1, lane, Expand + Chunk / 2);
+        transfer_half(weight_page(1, 1), lane, Expand + Chunk / 2);
     set_intra_block(PIPE_MTE3, 1);
     signal<PIPE_MTE3, PIPE_V>(1);
     // Packet two was part of packet one's 64 KiB transfer. Consume
@@ -390,11 +408,13 @@ __aicore__ inline void begin_weights(bytes w, index_list first, int group, int l
     unpack<Chunk / 2>((row)(Raw + Chunk / 2), (row)Table, (row)Expand);
     signal<PIPE_V, PIPE_MTE2>(2);
     order<PIPE_V, PIPE_MTE3>(2);
+    if constexpr (WeightPages == 2)
+        wait_intra_block(PIPE_MTE3, 0);
     if (twin)
-        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + 2 * Chunk + lane * 1024), (row)Expand, 0, Group * 16, 32, 0,
-                          32);
+        copy_ubuf_to_cbuf((block)(uint64_t)(L1B + weight_page(2, 2) * Chunk + lane * 1024),
+                          (row)Expand, 0, Group * 16, 32, 0, 32);
     else
-        transfer_half(2, lane, Expand);
+        transfer_half(weight_page(2, 2), lane, Expand);
     set_intra_block(PIPE_MTE3, 2);
     signal<PIPE_MTE3, PIPE_V>(0);
     // The raw pages of both expanded packets can already serve the
@@ -803,18 +823,21 @@ __aicore__ inline void present(bytes w, bytes lut, bytes y, bytes sy, int block_
             }
 #endif
             order<PIPE_V, PIPE_MTE3>(buf);
-            if (k >= Depth)
-                wait_intra_block(PIPE_MTE3, ring);
+            if (k >= WeightPages) {
+                // Packet k reuses the page last read by k - WeightPages.
+                const int credit = WeightPages == Depth ? ring : (ring + Depth - WeightPages) % Depth;
+                wait_intra_block(PIPE_MTE3, credit);
+            }
 #ifdef W13_CURSOR
             if ((packet < Lead ? prior : issued) >= used * 4)
 #else
             if (work(block_id, k / PerJob, used) >= used * 4)
 #endif
-                copy_ubuf_to_cbuf((block)(L1B + ring * Chunk + lane * 1024), (row)dst, 0, Group * 16, 32, 0,
-                                  32);
+                copy_ubuf_to_cbuf((block)(L1B + weight_page(k, ring) * Chunk + lane * 1024),
+                                  (row)dst, 0, Group * 16, 32, 0, 32);
             else
 #ifdef W13_PACK_K
-                transfer_half(ring, lane, dst);
+                transfer_half(weight_page(k, ring), lane, dst);
 #else
                 copy_ubuf_to_cbuf((block)(L1B + ring * Chunk + lane * B / 2), (row)dst, 0, Group, B / 64, 0,
                                   B / 64);

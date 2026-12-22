@@ -50,8 +50,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
                       args
 #endif
     );
-    // Routed W2 activations and their input scales alias W13's third L1 page.
-    // Finish its MTE1 reads before loading those inputs.
+    // Finish all W13 reads before W2 takes over the shared L1 storage.
     pipe_barrier(PIPE_ALL);
 #ifdef STACK_OPEN_SHARED
     // The last W13 MAD has consumed both siblings' L1 packets. Reuse
