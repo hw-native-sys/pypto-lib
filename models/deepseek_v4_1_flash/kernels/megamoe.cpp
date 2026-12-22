@@ -1495,11 +1495,11 @@ __aicore__ __attribute__((always_inline)) inline uint32_t take_linear_task(
 
 namespace deep_gemm::mega_moe {
 
-template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
+template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M, uint32_t kNumRowsPerIteration>
 __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
                                         __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
                                         uint32_t valid_m, float activation_clamp) {
-    constexpr uint32_t kNumRowsPerIteration = 2;
+    static_assert(kNumRowsPerIteration == 1 || kNumRowsPerIteration == 4);
     constexpr uint32_t kNumPairsPerRow = (layout::BLOCK_N / 2) / MX_SF_DIVISOR;
     constexpr uint32_t kNumPairs = kNumRowsPerIteration * kNumPairsPerRow;
     static_assert(layout::BLOCK_N == 256);
@@ -1512,6 +1512,9 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
     vector_uint32_t high_group_idx;
     asc_arange(arange_b32, 0);
     asc_add_scalar(high_group_idx, reinterpret_cast<vector_uint32_t&>(arange_b32), MX_SF_DIVISOR / 2, group_mask_b32);
+    // The two halves of each FP32 vector use independent MX scales.
+    vector_bool upper_mask_b32;
+    asc_not(upper_mask_b32, group_mask_b32, pair_mask_b32);
     vector_uint32_t exponent_mask, inv_scale_bias;
     asc_duplicate_scalar(exponent_mask, 0xff800000u);
     asc_duplicate_scalar(inv_scale_bias, 0x7f000000u);
@@ -1526,28 +1529,19 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
         for (uint32_t m_offset = 0; m_offset < kNumRowsPerIteration; ++ m_offset) {
             const uint32_t pair_idx = m_offset * kNumPairsPerRow;
             vector_bfloat16_t gate_bf16, up_bf16;
-            if (m_idx + m_offset < valid_m) {
-                asc_loadalign_postupdate(gate_bf16, gate_ptr, layout::BLOCK_N);
-                asc_loadalign_postupdate(up_bf16, up_ptr, layout::BLOCK_N);
-                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx]),
-                          reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx + 1]), zero_bf16, gate_bf16);
-                asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[pair_idx]),
-                          reinterpret_cast<vector_bfloat16_t&>(up[pair_idx + 1]), zero_bf16, up_bf16);
-            } else {
-                asc_duplicate_scalar(gate[pair_idx], 0.0f);
-                asc_duplicate_scalar(gate[pair_idx + 1], 0.0f);
-                asc_duplicate_scalar(up[pair_idx], 0.0f);
-                asc_duplicate_scalar(up[pair_idx + 1], 0.0f);
-            }
+            asc_loadalign_postupdate(gate_bf16, gate_ptr, layout::BLOCK_N);
+            asc_loadalign_postupdate(up_bf16, up_ptr, layout::BLOCK_N);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx]),
+                      reinterpret_cast<vector_bfloat16_t&>(gate[pair_idx + 1]), zero_bf16, gate_bf16);
+            asc_intlv(reinterpret_cast<vector_bfloat16_t&>(up[pair_idx]),
+                      reinterpret_cast<vector_bfloat16_t&>(up[pair_idx + 1]), zero_bf16, up_bf16);
         }
 
         vector_float route_weight[kNumRowsPerIteration];
         if constexpr (kApplyRouteWeight) {
-            asc_loadalign_brc_postupdate(route_weight[0], route_weights, 1);
-            if (m_idx + 1 < valid_m)
-                asc_loadalign_brc_postupdate(route_weight[1], route_weights, 1);
-            else
-                asc_duplicate_scalar(route_weight[1], 0.0f);
+            #pragma unroll
+            for (uint32_t r = 0; r < kNumRowsPerIteration; ++r)
+                asc_loadalign_brc_postupdate(route_weight[r], route_weights, 1);
         }
 
         #pragma unroll
@@ -1572,18 +1566,13 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
         for (uint32_t pair_idx = 0; pair_idx < kNumPairs; ++ pair_idx) {
             const uint32_t m_offset = pair_idx / kNumPairsPerRow;
             const uint32_t sf_pair_idx = pair_idx % kNumPairsPerRow;
-            if (m_idx + m_offset >= valid_m) continue;
             vector_float maximum[2];
             vector_uint32_t bits[2];
             asc_abs(maximum[0], value[pair_idx], pair_mask_b32);
-            asc_gather(reinterpret_cast<vector_uint32_t&>(maximum[1]),
-                       reinterpret_cast<vector_uint32_t&>(maximum[0]), high_group_idx);
-            #pragma unroll
-            for (uint32_t group_idx = 0; group_idx < 2; ++ group_idx) {
-                asc_reduce_max(maximum[group_idx], maximum[group_idx], group_mask_b32);
-                asc_duplicate(maximum[group_idx], maximum[group_idx], pair_mask_b32);
-            }
-
+            asc_reduce_max(maximum[1], maximum[0], upper_mask_b32);
+            asc_reduce_max(maximum[0], maximum[0], group_mask_b32);
+            asc_duplicate(maximum[1], maximum[1], pair_mask_b32);
+            asc_duplicate(maximum[0], maximum[0], pair_mask_b32);
             asc_select(maximum[0], maximum[0], maximum[1], group_mask_b32);
             asc_max_scalar(maximum[0], maximum[0], 1e-4f, pair_mask_b32);
             asc_mul_scalar(maximum[0], maximum[0], 1.0f / 448.0f, pair_mask_b32);
@@ -1611,6 +1600,22 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
             asc_storealign_1st(output_sf + sf_pair_idx * STORE_BLOCK_M,
                                reinterpret_cast<vector_int16_t&>(packed_sf_half), m_idx + m_offset);
         }
+    }
+}
+
+template <bool kApplyRouteWeight, uint32_t STORE_BLOCK_M>
+__aicore__ inline void swiglu_quant(
+    __ubuf__ bfloat16_t* input, __ubuf__ float8_e4m3_t* output,
+    __ubuf__ int16_t* output_sf, __ubuf__ float* route_weights,
+    uint32_t valid_m, float activation_clamp) {
+    // Group four rows only when every load and store is live. Ragged
+    // tiles use the same computation one row at a time.
+    if (valid_m % 4 == 0) {
+        vf_swiglu_quant<kApplyRouteWeight, STORE_BLOCK_M, 4>(
+            input, output, output_sf, route_weights, valid_m, activation_clamp);
+    } else {
+        vf_swiglu_quant<kApplyRouteWeight, STORE_BLOCK_M, 1>(
+            input, output, output_sf, route_weights, valid_m, activation_clamp);
     }
 }
 
@@ -3237,9 +3242,9 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
             const auto ub_output = reinterpret_cast<__ubuf__ float8_e4m3_t*>(ub_input);
             const auto ub_output_sf_ptr = ub_output_sf[stage_idx].ptr();
             if (is_shared) {
-                vf_swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
+                swiglu_quant<false, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, nullptr, stage_valid_m, activation_clamp);
             } else {
-                vf_swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
+                swiglu_quant<true, STORE_BLOCK_M>(ub_input, ub_output, ub_output_sf_ptr, ub_route_weights.ptr(), stage_valid_m, activation_clamp);
             }
             epi.m_idx_in_block += stage_valid_m;
 
