@@ -252,18 +252,26 @@ def prefill_arguments(metadata, bindings):
     return tuple(bindings[name] for name in names)
 
 
-def _checked_arguments(metadata, bindings):
+def _binding_shape(row):
+    """Restore the rank axis for the caller's stacked storage."""
+    shape = row.get("shape")
+    extent = row.get("array_extent")
+    return [extent, *shape] if extent is not None else shape
+
+
+def _checked_arguments(worker, metadata, bindings):
     """Check all component arguments before the first device dispatch."""
     import torch
+    from golden import bind_host_array
     from pypto.runtime import StackedDeviceTensor
 
     rows = metadata["params"]
-    arguments = prefill_arguments(metadata, bindings)
+    arguments = list(prefill_arguments(metadata, bindings))
     aliases = {"fp32": "float32", "bf16": "bfloat16", "i8": "int8", "i16": "int16",
                "i32": "int32", "i64": "int64"}
-    for row, value in zip(rows, arguments, strict=True):
+    for index, (row, value) in enumerate(zip(rows, arguments, strict=True)):
         name = row["name"].split("__ssa", 1)[0]
-        expected = row.get("shape")
+        expected = _binding_shape(row)
         dtype = aliases.get(row["dtype"], row["dtype"])
         if expected is None:
             if type(value) is not int or dtype != "int32" or not -(2**31) <= value < 2**31:
@@ -278,9 +286,11 @@ def _checked_arguments(metadata, bindings):
         if isinstance(value, torch.Tensor):
             if value.device.type != "cpu" or not value.is_contiguous() or not value.is_shared():
                 raise ValueError(f"{name} must use contiguous pre-fork shared CPU storage")
+            if row.get("array_extent") is not None:
+                arguments[index] = bind_host_array(worker, value)
         elif value.worker_ids != tuple(range(_RANKS)):
             raise ValueError(f"{name} must follow the TP8 worker order")
-    return arguments
+    return tuple(arguments)
 
 
 def prepare_projection_bindings(*, topology=None, projection_degrees=None, epoch_bases=None):
@@ -386,10 +396,11 @@ def _layer_view(worker, root, layer, layers, shape):
 
 
 def _layer_weight(worker, bindings, rows, param, source, index, count):
-    shape = rows[param].get("shape")
-    if not isinstance(shape, list) or shape[0] != _RANKS or any(size <= 0 for size in shape[1:]):
+    row = rows[param]
+    shape = row.get("shape")
+    if row.get("array_extent") != _RANKS or not shape or any(size <= 0 for size in shape):
         raise ValueError(f"Actual metadata lacks a static per-layer shape for {param}")
-    return _layer_view(worker, bindings[source], index, count, tuple(shape[1:]))
+    return _layer_view(worker, bindings[source], index, count, tuple(shape))
 
 
 def _layer_cache(worker, bindings, name, index, count):
@@ -484,12 +495,12 @@ def _submit_chunk(worker, program, metadata, bindings, group_tokens, terminal, c
             actual[name] = int(terminal)
             continue
         value = bindings[aliases.get(name, name)]
-        expected = row.get("shape")
+        expected = _binding_shape(row)
         if expected is not None and list(value.shape) != expected:
             if all(size > 0 for size in expected) and expected[0] == _RANKS:
                 value = _layer_view(worker, value, 0, 1, tuple(expected[1:]))
         actual[name] = value
-    arguments = _checked_arguments(metadata, actual)
+    arguments = _checked_arguments(worker, metadata, actual)
     worker.submit(program, *arguments, config=config).result()
     return {"x_hc_next": bindings["x_hc"], **{name: bindings[name] for name in (
         "target_hidden", "x_out", "logits", "sampled_ids")}}
@@ -546,18 +557,18 @@ def submit_prefill(worker, programs, metadata, bindings, *, group_tokens, termin
     plan = []
     for layer in range(_LAYERS):
         kind, attention = _attention_bindings(worker, metadata, bindings, layer, x_hc)
-        plan.append((kind, _checked_arguments(metadata[kind], attention)))
-        plan.append(("moe", _checked_arguments(metadata["moe"], _moe_bindings(worker, metadata, bindings, layer, group_tokens))))
+        plan.append((kind, _checked_arguments(worker, metadata[kind], attention)))
+        plan.append(("moe", _checked_arguments(worker, metadata["moe"], _moe_bindings(worker, metadata, bindings, layer, group_tokens))))
         x_hc = bindings["x_hc_next"]
         if layer >= 40:
             tap = {"x_hc": x_hc, "target_hidden": bindings["target_hidden"],
                    "tap_index": layer - 40, "group_tokens": group_tokens}
-            plan.append(("tap", _checked_arguments(metadata["tap"], tap)))
+            plan.append(("tap", _checked_arguments(worker, metadata["tap"], tap)))
     if terminal:
         head = {"x_hc": x_hc, **{name: bindings[name] for name in (
             "hc_head_fn", "hc_head_scale", "hc_head_base", "final_norm_w", "lm_head_weight",
             "logit_row_indices", "grammar_mask", "x_out", "logits", "sampled_ids")}}
-        plan.append(("head", _checked_arguments(metadata["head"], head)))
+        plan.append(("head", _checked_arguments(worker, metadata["head"], head)))
     for name, arguments in plan:
         worker.submit(programs[name], *arguments, config=config).result()
     return {name: bindings[name] for name in ("x_hc_next", "target_hidden", "x_out", "logits", "sampled_ids")}

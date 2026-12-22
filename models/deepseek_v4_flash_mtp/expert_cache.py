@@ -11,6 +11,10 @@
 import pypto.language as pl
 
 
+EXPERT_SLOT_COUNT = pl.dynamic("EXPERT_SLOT_COUNT")
+EXPERT_STATE_ROWS = pl.dynamic("EXPERT_STATE_ROWS")
+
+
 def expert_cache_shape(capacity: int, layers: int, experts: int) -> tuple[int, int]:
     if capacity < 1 or layers < 1 or experts < 1:
         raise ValueError("Expert cache capacity, layers, and experts must all be positive")
@@ -219,19 +223,21 @@ def _copy_field(
     win_start: pl.Scalar[pl.INDEX],
     valid_begin: pl.Scalar[pl.INDEX],
     valid_end: pl.Scalar[pl.INDEX],
-    expert_elements: pl.constexpr,
+    rows: pl.constexpr,
+    cols: pl.constexpr,
     tiling: pl.constexpr,
     batch: pl.constexpr,
 ) -> pl.Scalar[pl.TASK_ID]:
     # tiling = (tile_elements, blocks, tiles_per_block).
-    # NZ flattening requires shape arithmetic to fold with a scalar constexpr expert_elements.
+    # W1 and W2 have equal storage sizes but transposed shapes. Specialize on
+    # both dimensions before flattening so their input signatures stay distinct.
     # Direct tiling[i] indexing keeps InitMemRef tile dimensions static.
     experts = source.shape[0]
     slots = destination.shape[0]
-    src_flat = pl.reshape(source, [experts * expert_elements])
-    src_rows = pl.reshape(src_flat, [experts, expert_elements])
-    dst_flat = pl.reshape(destination, [slots * expert_elements])
-    dst_rows = pl.reshape(dst_flat, [slots, expert_elements])
+    src_flat = pl.reshape(source, [experts * (rows * cols)])
+    src_rows = pl.reshape(src_flat, [experts, rows * cols])
+    dst_flat = pl.reshape(destination, [slots * (rows * cols)])
+    dst_rows = pl.reshape(dst_flat, [slots, rows * cols])
     workers = pl.min(pl.cast(tiling[1], pl.INT32), pl.system.available_aiv_count())
     with pl.spmd(workers, deps=[planned], allow_early_resolve=False, name_hint="expert_field_copy") as ready:
         worker = pl.tile.get_block_idx()
@@ -284,7 +290,7 @@ def _copy_weight_chunks(
             dst_chunk = pl.slice(destination, [chunk_slots, rows, cols], [win_start, 0, 0])
             chunk_ready = _copy_field(
                 source, dst_chunk, misses, prev_ready, win_start, base, valid_end,
-                rows * cols, _copy_tiling(rows * cols, 1), True,
+                rows, cols, _copy_tiling(rows * cols, 1), True,
             )
             last_ready[0] = chunk_ready
     return last_ready[0]
@@ -320,25 +326,25 @@ def copy_expert_slot(
     zero = pl.cast(0, pl.INDEX)
     _copy_field(
         src_w1, dst_w1, no_misses, planned, zero, zero, zero,
-        hidden * intermediate, _copy_tiling(hidden * intermediate, 1), False,
+        intermediate, hidden, _copy_tiling(hidden * intermediate, 1), False,
     )
     _copy_field(
         src_s1, dst_s1, no_misses, planned, zero, zero, zero,
-        intermediate, _copy_tiling(intermediate, 4), False,
+        intermediate, 1, _copy_tiling(intermediate, 4), False,
     )
     _copy_field(
         src_w3, dst_w3, no_misses, planned, zero, zero, zero,
-        hidden * intermediate, _copy_tiling(hidden * intermediate, 1), False,
+        intermediate, hidden, _copy_tiling(hidden * intermediate, 1), False,
     )
     _copy_field(
         src_s3, dst_s3, no_misses, planned, zero, zero, zero,
-        intermediate, _copy_tiling(intermediate, 4), False,
+        intermediate, 1, _copy_tiling(intermediate, 4), False,
     )
     _copy_field(
         src_w2, dst_w2, no_misses, planned, zero, zero, zero,
-        hidden * intermediate, _copy_tiling(hidden * intermediate, 1), False,
+        hidden, intermediate, _copy_tiling(hidden * intermediate, 1), False,
     )
-    _copy_field(src_s2, dst_s2, no_misses, planned, zero, zero, zero, hidden, _copy_tiling(hidden, 4), False)
+    _copy_field(src_s2, dst_s2, no_misses, planned, zero, zero, zero, hidden, 1, _copy_tiling(hidden, 4), False)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -376,7 +382,7 @@ def supply_experts(
     )
     s1_ready = _copy_field(
         source_s1, slot_s1, miss_slots, planned, zero, zero, pl.cast(slot_s1.shape[0], pl.INDEX),
-        intermediate, _copy_tiling(intermediate, 4), True,
+        intermediate, 1, _copy_tiling(intermediate, 4), True,
     )
     w3_ready = _copy_weight_chunks(
         source_w3, slot_w3, miss_slots, planned, intermediate, hidden,
@@ -384,7 +390,7 @@ def supply_experts(
     )
     s3_ready = _copy_field(
         source_s3, slot_s3, miss_slots, planned, zero, zero, pl.cast(slot_s3.shape[0], pl.INDEX),
-        intermediate, _copy_tiling(intermediate, 4), True,
+        intermediate, 1, _copy_tiling(intermediate, 4), True,
     )
     w2_ready = _copy_weight_chunks(
         source_w2, slot_w2, miss_slots, planned, hidden, intermediate,
@@ -392,7 +398,7 @@ def supply_experts(
     )
     s2_ready = _copy_field(
         source_s2, slot_s2, miss_slots, planned, zero, zero, pl.cast(slot_s2.shape[0], pl.INDEX),
-        hidden, _copy_tiling(hidden, 4), True,
+        hidden, 1, _copy_tiling(hidden, 4), True,
     )
     ready_map = pl.reshape(published_slots, [1, experts])
     planned_map = pl.reshape(slot_map, [1, experts])

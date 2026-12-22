@@ -75,9 +75,9 @@ class TensorSpec:
               ``resident=0`` explicitly means "whole-tensor on card 0".
             - ``"stacked"`` — leading-dim sharded per rank (via
               ``alloc_stacked_tensor``): shard ``i`` of a ``[world_size, *tail]``
-              parameter is uploaded to card ``i``. Use for the canonical
-              ``for r in range(world_size): child(x[r], device=r)`` program, where
-              each rank's slice must reside on the card that consumes it.
+              host buffer is uploaded to card ``i``. Declare the HOST parameter
+              as ``pl.Array[world_size, pl.Tensor[tail, dtype]]``. The array
+              extent counts shards and the tensor shape describes one shard.
 
             ``True`` is rejected as ambiguous — pass an int worker id instead.
         pack_for_upload: Convert canonical host tensors to the physical layout of

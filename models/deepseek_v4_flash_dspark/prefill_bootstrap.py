@@ -50,11 +50,10 @@ def prepare_bootstrap_token_rank(
 @pl.jit.host
 def l3_prepare_bootstrap_tokens(
     descriptors: pl.Tensor[[EP, REQUESTS_DYN, DESCRIPTOR_WIDTH], pl.INT32],
-    sampled_ids: pl.Tensor[[EP, MAX_REQUESTS, SAMPLED_IDS_PAD], pl.INT32],
-    next_tokens: pl.Out[pl.Tensor[[EP, REQUESTS_DYN], pl.INT64]],
+    sampled_ids: pl.Array[EP, pl.Tensor[[MAX_REQUESTS, SAMPLED_IDS_PAD], pl.INT32]],
+    next_tokens: pl.Out[pl.Array[EP, pl.Tensor[[REQUESTS_DYN], pl.INT64]]],
 ):
     descriptors.bind_dynamic(1, REQUESTS_DYN)
-    next_tokens.bind_dynamic(1, REQUESTS_DYN)
     for rank in pl.range(pld.world_size()):
         prepare_bootstrap_token_rank(descriptors[rank], sampled_ids[rank], next_tokens[rank], rank % TP, device=rank)
 
@@ -180,15 +179,12 @@ def publish_bootstrap_rank(
 @pl.jit.host
 def l3_publish_bootstrap(
     descriptors: pl.Tensor[[EP, REQUESTS_DYN, DESCRIPTOR_WIDTH], pl.INT32],
-    sampled_ids: pl.Tensor[[EP, MAX_REQUESTS, SAMPLED_IDS_PAD], pl.INT32],
-    drafts: pl.Tensor[[EP, REQUESTS_DYN, QUERY_WIDTH], pl.INT32],
-    tokens: pl.InOut[pl.Tensor[[EP, LEASES_DYN, DECODE_SEQ], pl.INT64]],
-    meta: pl.InOut[pl.Tensor[[EP, LEASES_DYN, 6], pl.INT32]],
+    sampled_ids: pl.Array[EP, pl.Tensor[[MAX_REQUESTS, SAMPLED_IDS_PAD], pl.INT32]],
+    drafts: pl.Array[EP, pl.Tensor[[REQUESTS_DYN, QUERY_WIDTH], pl.INT32]],
+    tokens: pl.InOut[pl.Array[EP, pl.Tensor[[LEASES_DYN, DECODE_SEQ], pl.INT64]]],
+    meta: pl.InOut[pl.Array[EP, pl.Tensor[[LEASES_DYN, 6], pl.INT32]]],
 ):
     descriptors.bind_dynamic(1, REQUESTS_DYN)
-    drafts.bind_dynamic(1, REQUESTS_DYN)
-    tokens.bind_dynamic(1, LEASES_DYN)
-    meta.bind_dynamic(1, LEASES_DYN)
     window_buffer = pld.alloc_window_buffer([TP * MAX_REQUESTS, PAYLOAD_WIDTH], dtype=pl.INT64)
     signal_buffer = pld.alloc_window_buffer([TP, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
