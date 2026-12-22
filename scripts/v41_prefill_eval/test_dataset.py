@@ -10,8 +10,10 @@
 
 from contextlib import redirect_stderr
 from importlib.util import find_spec
+import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
@@ -31,6 +33,7 @@ def dataset():
     ids = [[r] * (bank.CONTEXT - 1) + [r + 1] for r in range(8)]
     return dict(
         dataset_id="d" * 64,
+        tokenizer_sha256=hashlib.sha256(b"tokenizer").hexdigest(),
         prompts=ids,
         questions=[f"Question {i}" for i in range(8)],
         answers=["3 people", *map(str, range(1, 8))],
@@ -48,15 +51,55 @@ class DatasetTests(unittest.TestCase):
         self.pins = self.work / "versions.json"
         self.pins.write_text("{}")
 
-    def prepare(self):
+        (self.work / "tokenizer.json").write_bytes(b"tokenizer")
+        self.enterContext(patch.dict(os.environ, PREFILL_CHECKPOINT=str(self.work)))
+
+    def prepare(self, *, use_default=False):
         source = self.work / "source"
         source.mkdir()
-        mock = Mock(return_value=dataset())
-        with patch.dict(sys.modules, {"scripts.v41_dataset.dataset": SimpleNamespace(load=mock)}):
-            accuracy.prepare_dataset(self.work, source)
+        data = dataset()
+        records = [
+            dict(question=q, answer=a, input_sha256=h)
+            for q, a, h in zip(data["questions"], data["answers"], data["hashes"], strict=True)
+        ]
+        manifest = dict(
+            dataset_id=data["dataset_id"], records=records, tokenizer_sha256=data["tokenizer_sha256"]
+        )
+        self.enterContext(patch.object(bank, "MANIFEST_SHA", bank.digest(manifest)))
+        module = SimpleNamespace(load=Mock(return_value=data), default_directory=Mock(return_value=source))
+        with patch.dict(sys.modules, {"scripts.v41_dataset.dataset": module}):
+            if use_default:
+                accuracy.prepare_dataset(self.work)
+                module.default_directory.assert_called_once_with()
+            else:
+                accuracy.prepare_dataset(self.work, source)
+                module.default_directory.assert_not_called()
         source.rmdir()
-        mock.assert_called_once_with(source, length=131072)
+        module.load.assert_called_once_with(source, length=131072)
         return bank.load_manifest(self.root)
+
+    def test_default_is_the_shared_release_and_never_regenerates_tokens(self):
+        with self.assertRaises(ValueError):
+            bank.load_manifest(self.root)
+        self.prepare(use_default=True)
+        (self.root / "dataset.json").unlink()
+        with self.assertRaises(ValueError):
+            bank.load_manifest(self.root)
+
+    def test_missing_release_or_wrong_tokenizer_cannot_prepare(self):
+        source = self.work / "missing"
+        with self.assertRaises(ValueError):
+            accuracy.prepare_dataset(self.work, source)
+        self.assertFalse((self.root / "fixed-input.json").exists())
+        (self.work / "tokenizer.json").write_bytes(b"different")
+        with self.assertRaisesRegex(ValueError, "tokenizers differ"):
+            self.prepare(use_default=True)
+        self.assertFalse((self.root / "fixed-input.json").exists())
+
+    def test_reject_unreviewed_release_even_if_locally_consistent(self):
+        with self.assertRaisesRegex(ValueError, "Unexpected natural prompt release"):
+            bank.freeze(self.root, dataset())
+        self.assertFalse((self.root / "dataset.json").exists())
 
     def test_cli_rejects_late_or_relative_selection(self):
         for args in (["report", "--dataset-dir", str(self.work)], ["prepare", "--dataset-dir", "relative"]):
@@ -90,6 +133,9 @@ class DatasetTests(unittest.TestCase):
             bank.read_prompt(self.root, manifest, 7)
         manifest["records"][0]["answer"] = "wrong"
         (self.root / "dataset.json").write_bytes(bank.encode(manifest))
+        self.pins.write_text(
+            json.dumps(dict(dataset_id=manifest["dataset_id"], dataset_sha256=bank.digest(manifest)))
+        )
         with self.assertRaises(ValueError):
             bank.load_manifest(natural)
 

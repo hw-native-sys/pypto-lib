@@ -79,12 +79,11 @@ metadata.
 
 ## Inputs and preparation
 
-The [optional natural-language comparison](../v41_dataset/README.md) uses
-rank 0, request 0 from the reviewed 16K and 128K Serving captures. Use a
-fresh work directory for this arm and pass `--dataset-dir "$DATASET"` to
-both `prepare` and `perf`. Omit any legacy snapshot arguments. Keep the
-same TP8 weight pack and routed layout in both runs. The capture recipe
-below with `requests.txt` applies only to the original prompts.
+The [shared natural-language prompts](../v41_dataset/README.md) are the
+only performance inputs. Both lengths default to rank 0, request 0. The
+16K prompt contains the start of the same book and the same reading
+question as the 128K prompt. Each context has independent Serving state,
+including its sliding window, compressor and index history.
 
 Use the [A5 environment](../../docs/get-started/installation.md) from the
 repository root. Keep PyPTO, Simpler, PTOAS, `PYTHONPATH` and
@@ -102,25 +101,20 @@ TP8_PACK=/data/disk2/shared/DeepSeek-V4.1-Flash-1017-lowlat-tp8-nz
 
 ### 1. Locate both real serving snapshots
 
-By default the driver looks under `$WORK/snapshots` and then under the
-checkpoint-specific [shared cache](../v41_dspark_eval/README.md#shared-a5-cache).
-The names are `full_16k_r1` and `full_128k_r1`. To provide other paths, repeat
-`--snapshot-dir` once per snapshot. The actual prompt length is read from each
-manifest. Each length needs its own prefill, including the sliding window,
-compressor and index state. Truncating a longer capture gives the wrong history.
+The driver automatically selects the reviewed 16K and 128K captures under
+`dataset_snapshots/<dataset_id>/<checkpoint_id>/` in the
+[shared cache](../v41_dataset/README.md#site-cache-inventory). It checks
+the prompt tokens, producer, manifest and all KV payloads against the
+[release lock](../v41_dspark_eval/snapshot_lock.json) during preparation
+and again before performance replay. Local snapshots in the work directory
+are ignored. Missing or changed inputs stop the run.
 
-If a capture is missing, follow the [serving setup](../v41_dspark_eval/README.md)
-and precompile serving on CPU. In an allocation with eight devices, run only
-the missing capture with the same requests and checkpoint.
-
-```bash
-N=16384  # Use 131072 for a missing 128K capture.
-python scripts/v41_dspark_eval/eval.py dump --config eval_config.json \
-  --prompt-tokens "$N" --requests-per-rank 1 \
-  --prompts-file scripts/v41_dspark_eval/requests.txt \
-  --temperature 0 --top-p 1 --warmup-steps 2 --verify-steps 40 \
-  --output-dir "$WORK/snapshots/full_$((N / 1024))k_r1" -d "$TASK_DEVICE"
-```
+No input flags are needed. To read an exact copy of the prompt bank, pass
+`--dataset-dir` with its absolute directory to `prepare` and `perf` or
+`run`. This option keeps the same locked KV paths. If you specify
+`--snapshot-dir`, supply each selected context's exact shared path once.
+The option cannot substitute an arbitrary capture. Use `--contexts` to
+select a single length.
 
 ### 2. Prepare the TP8 weight pack
 
@@ -167,12 +161,12 @@ plus KV, scratch and runtime memory. The optional `--engram-storage host`
 mode needs about 189 GiB of host shared memory for full tables.
 `--warm-cache` reads the files on CPU before requesting devices.
 
-Source rank 0, request 0 is the default for both snapshots. A comma-separated
-`--rank` list selects additional independent streams, each replayed sequentially.
-`--contexts` can select either length for a separate job. One dynamic program
-covers both lengths. The plan records capture IDs, actual decode anchors,
+A comma-separated `--rank` list selects additional independent prompts,
+each replayed sequentially. Each rank contains one request at index 0.
+One dynamic program covers both lengths. The plan records the dataset ID,
+token digests, capture IDs, producer revisions, actual decode anchors,
 source ranks, checkpoint and weight identities, and the program build key.
-Old plans must be prepared again.
+Rerun `prepare` to replace any plan created with the retired inputs.
 
 ## Measure
 
@@ -203,6 +197,10 @@ python "$LL" report "$RESULT_DIR" --output-dir build_output/lowlat-report-en --l
 python -m unittest discover -s scripts/v41_lowlat_eval -p 'test_*.py'
 ```
 
-The reader also supports archived v1 reports separately. The current
-driver rejects old plans, invalid widths and any deviation from the fixed
-acceptance schedule, even if the mean token count happens to be five.
+Reports show the dataset ID and prompt-bank hash. The reader checks the
+recorded snapshot, producer and prompt identities against the repository
+lock without requiring the shared files. For historical v1 or pre-dataset
+v2 results, use `report --archive` separately. Archived data cannot enter
+the normal report, preparation or measurement paths. The driver rejects
+invalid widths and any deviation from the fixed acceptance schedule,
+even if the mean token count happens to be five.

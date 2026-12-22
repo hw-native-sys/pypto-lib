@@ -16,10 +16,9 @@ from datetime import datetime
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 
-from reports import BEIJING, MARKER, SUITES, bundle, clean, comment, encode, read, require
+from reports import BEIJING, MARKER, SUITES, bundle, check_inputs, clean, comment, encode, read, require
 
 REPO = "hw-native-sys/pypto-lib"
 FORK = "lwDavid/pypto-lib"
@@ -108,59 +107,25 @@ def tracking_revisions(home, suite, lock):
     require(info["driver"] == driver and info["version_mode"] == "latest"
             and all(info.get(k) == v for k, v in pins.items() if k != "pypto_serving")
             and info["serving"]["pypto_serving"] == pins["pypto_serving"], "Incorrect component provenance")
+    check_inputs(suite, info)
     if suite == "throughput":
         cfg = json.loads(read(home / "config.json"))
         manifest = read(Path(cfg["paths"]["snapshot_dir"]) / "manifest.json")
-        catalog = json.loads(read(checkout / "scripts/v41_dspark_eval/public_cache.json"))["replay"]
         require(cfg["version_mode"] == "latest" and cfg["pins"] == pins
-                and hashlib.sha256(manifest.encode()).hexdigest() == catalog["manifest_sha256"]
+                and hashlib.sha256(manifest.encode()).hexdigest() == info["capture_manifest_sha256"]
                 and info["snapshot_id"] == json.loads(manifest)["snapshot_id"], "Wrong performance snapshot")
     return {**info, **pins}
 
 
 def revisions(home, suite):
-    """Record the actual decode checkout separately from the producer of the real KV."""
-    checkout = home / ("replay" if suite == "throughput" else "driver")
+    """Fixed components must still use the same reviewed natural-language inputs."""
+    checkout = home / "driver"
     driver = cmd("git", "-C", str(checkout), "rev-parse", "HEAD")
-    require(not cmd("git", "-C", str(checkout), "status", "--porcelain"), "Dirty benchmark checkout")
-    if suite == "lowlat":
-        info = json.loads(read(home / "versions.json"))
-        require(info["pypto_lib"] == driver, "Different lowlat model")
-        if "base_driver" in info:
-            require(cmd("git", "-C", str(checkout), "rev-parse", "HEAD^") == info["base_driver"]
-                    and cmd("git", "-C", str(checkout), "rev-parse", "HEAD:models/deepseek_v4_1_flash_lowlat")
-                    == info["model_tree"], "Mismatched lowlat model or adapter")
-    else:
-        cfg = json.loads(read(home / "config.json"))
-        info = dict(cfg["pins"])
-        match = re.search(r"/cann-([0-9.]+)(?:/|$)", read(home / "env.sh"), re.M)
-        require(match, "Unspecified CANN version")
-        capture_dir = Path(cfg["paths"]["snapshot_dir"]).resolve()
-        manifest = read(capture_dir / "manifest.json")
-        capture = json.loads(manifest)
-        catalog = "scripts/v41_dspark_eval/public_cache.json"
-        current = json.loads(read(checkout / catalog))["replay"]
-        parent = cmd("git", "-C", str(checkout), "rev-parse", "HEAD^")
-        require(parent == cmd("git", "-C", str(home / "driver"), "rev-parse", "HEAD")
-                and cmd("git", "-C", str(checkout), "diff", "--name-only", parent, driver) == catalog,
-                "Replay driver must be a catalog-only change to the declared base")
-        old = json.loads(cmd("git", "-C", str(checkout), "show", f"{parent}:{catalog}"))
-        consumer = current["consumers"][info["pypto_lib"]]
-        old["replay"]["consumers"][info["pypto_lib"]] = consumer
-        require(old == json.loads(read(checkout / catalog)), "Unexpected changes to the replay policy")
-        digest = hashlib.sha256(manifest.encode()).hexdigest()
-        recorded = json.loads(read(home / "replay-provenance.json"))
-        patch = cmd("git", "-C", str(checkout), "diff", parent, driver) + "\n"
-        require(recorded["base_driver"] == parent and recorded["driver"] == driver
-                and recorded["pins"] == cfg["pins"] and recorded["decode_source_identity"] == consumer
-                and recorded["replay_patch_sha256"] == hashlib.sha256(patch.encode()).hexdigest()
-                and current["manifest_sha256"] == digest == recorded["capture_manifest_sha256"]
-                and recorded["snapshot_id"] == capture["snapshot_id"]
-                and recorded["capture_source_identity"] == capture["dump_config"]["model_source_identity"]
-                and recorded["serving_build"] == capture["dump_config"]["serving_build"]
-                and recorded["capture_pins"]["pypto_serving"] == info["pypto_serving"], "Different serving capture")
-        info.update(recorded, serving=recorded["capture_pins"], cann=match[1])
-    info["driver"] = driver
+    info = json.loads(read(home / "versions.json"))
+    require(driver == read(home / "driver.sha").strip() == info["driver"]
+            and not cmd("git", "-C", str(checkout), "status", "--porcelain"), "Unexpected fixed driver")
+    require(info["version_mode"] == "fixed", "Wrong fixed deployment mode")
+    check_inputs(suite, info)
     return info
 
 
@@ -191,10 +156,6 @@ def publish(state, suite, source, *, operation="preview"):
     when = max(dates).date().isoformat()
     info["measured_at"] = datetime.fromtimestamp(measured, BEIJING).isoformat(timespec="seconds")
     files["versions.json"] = clean(encode(info))
-    if "base_driver" in info:
-        name, checkout = ("replay", "replay") if suite == "throughput" else ("calendar", "driver")
-        patch = cmd("git", "-C", str(home / checkout), "diff", info["base_driver"], info["driver"])
-        files[f"{name}-compat.patch"] = clean(patch) + "\n"
     dest = source / "publication"
     dest.mkdir(exist_ok=True)
     for name, text in files.items():

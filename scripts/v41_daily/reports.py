@@ -18,10 +18,15 @@ import math
 from pathlib import Path
 import re
 import socket
+import sys
 from statistics import median
 from zoneinfo import ZoneInfo
 
 from host_report import add_swimlanes, collect
+
+# The standalone scheduler runs from a pinned checkout, without a model environment.
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from scripts.v41_dataset import dataset
 
 SUITES = ("throughput", "lowlat")
 BATCHES = (8, 16, 32, 64, 128, 256)
@@ -78,6 +83,33 @@ def clean(text, hosts=()):
     return text
 
 
+def input_versions(suite):
+    """Derive provenance for the site adapters from the checked-in release, without loading Torch."""
+    require(suite in SUITES, "Unknown suite")
+    records = dataset.snapshot_records()
+    long = records["131072"]
+    shared = dict(dataset_id=long["dataset_id"], checkpoint_identity=long["checkpoint_identity"],
+                  serving=long["capture_pins"], serving_build=long["serving_build"])
+    if suite == "throughput":
+        return dict(**shared, snapshot_id=long["snapshot_id"], prompt_sha256=long["prompt_sha256"],
+                    capture_manifest_sha256=long["manifest_sha256"],
+                    capture_source_identity=long["model_source_identity"])
+    return dict(**shared, snapshot_ids={k: r["snapshot_id"] for k, r in records.items()},
+                prompt_sha256_by_context={k: r["prompt_sha256"] for k, r in records.items()})
+
+
+def check_inputs(suite, versions):
+    expected = input_versions(suite)
+    require(all(versions.get(k) == v for k, v in expected.items()), "Wrong natural dataset or Serving capture")
+
+
+def dataset_note(suite, versions):
+    check_inputs(suite, versions)
+    selection = "每卡对应一条书摘" if suite == "throughput" else "两种长度均使用第 0 题"
+    return (f"自然语言输入基线 · 题库 `{versions['dataset_id'][:12]}` · {selection}。"
+            "切换前的旧输入数据单独比较。")
+
+
 def _throughput(folder, versions):
     report = folder / "report"
     raw = json.loads(one(report, "*.json"))
@@ -91,8 +123,8 @@ def _throughput(folder, versions):
     logs, rows, identities, hosts = {}, [], set(), {raw["environment"]["hostname"]}
     for batch, entry, exported in zip(BATCHES, entries, csv_rows, strict=True):
         row = json.loads(read(folder / "ep64" / f"gb{8 * batch}.json"))
-        require("dataset_id" not in row and "dataset_id" not in entry,
-                "Dataset trials cannot replace daily throughput results")
+        dataset.check_capture(row, 131072)
+        dataset.check_capture(entry, 131072)
         require(row["run_identity"] == entry["run_identity"] and row["strace"] == entry["strace"]
                 and row.get("trace_sha256") == entry.get("trace_sha256") and row["devices"] == entry["devices"],
                 "Measured case and report differ")
@@ -150,7 +182,7 @@ def _lowlat(folder, versions):
     require(versions.get("routed_layout", layout) == layout, "Incorrect lowlat deployment layout")
     for row in records:
         require(row.get("routed_layout", "native") == layout, "Wrong lowlat routed layout")
-        require("dataset_id" not in row, "Dataset trials cannot replace daily lowlat results")
+        dataset.check_capture(row, row["prompt_tokens"], producer=True)
         expected = dict(tp=8, batch=1, mode="real", draft_tokens=7, verify_width=8, fixed_accept=5,
                         stage="perf", runtime="host_build_graph", engram_storage="device", warmup=10,
                         rounds=100, rank=0, request=0, temperature=0, top_p=1, seed=0,
@@ -186,9 +218,11 @@ def _lowlat(folder, versions):
 
 
 def bundle(suite, folder, versions, *, env):
+    check_inputs(suite, versions)
     rows, raw, md, csv_text, screen, hosts = (_throughput if suite == "throughput" else _lowlat)(folder, versions)
     require(len(list(csv.DictReader(io.StringIO(csv_text)))) == (6 if suite == "throughput" else 4),
             "Wrong number of report CSV rows")
+    md = md.rstrip() + "\n\n" + dataset_note(suite, versions) + "\n"
     files = {"report.md": md, "report.csv": csv_text, "display.log": screen, "versions.json": encode(versions)}
     samples = []
     if suite == "throughput":
@@ -231,6 +265,7 @@ def comment(suite, rows, versions, base, measured):
     if not high:
         scenario += " · TP8 NZ" if versions.get("version_mode") == "latest" else " · TP8 native"
     lines = [MARKER.format(suite=suite), f"### {name}", "", f"{when} 北京时间 · 8 × A5 · 真实权重与 KV 回放 · {scenario}", ""]
+    lines += [dataset_note(suite, versions), ""]
     images = []
     for row in rows:
         key = f"B{row[0]}" if high else row[0]

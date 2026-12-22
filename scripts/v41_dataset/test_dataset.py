@@ -37,6 +37,20 @@ class DatasetTests(unittest.TestCase):
             self.assertEqual([row["id"] for row in rows], [b["id"] for b in books])
             self.assertEqual(len({row["sha256"] for row in rows}), 8)
 
+    def test_decode_bindings_are_release_specific(self):
+        rows = ds.snapshot_records()
+        for n in ds.LENGTHS:
+            r = rows[str(n)]
+            ds.check_capture(r, n, producer=True)
+            for key in ("dataset_id", "prompt_sha256", "snapshot_id", "checkpoint_identity",
+                        "capture_pins", "model_source_identity", "serving_build"):
+                with self.subTest(n=n, key=key), self.assertRaisesRegex(ValueError, key):
+                    ds.check_capture({k: v for k, v in r.items() if k != key}, n, producer=True)
+        with self.assertRaises(ValueError):
+            ds.check_capture(rows["16384"], 131072)
+        with self.assertRaises(ValueError):
+            ds.check_capture(rows["16384"], 8192)
+
     def test_source_bytes_checked_before_normalization(self):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp)

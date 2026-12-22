@@ -23,7 +23,7 @@ for attempt in 1 2 3; do
     if [[ $attempt == 3 ]]; then exit 1; fi
     sleep 15
 done
-"$V41_SEED_VENV/bin/python" -u "$TRACK/select.py"
+"$V41_SEED_VENV/bin/python" -u "$DRIVER/scripts/v41_daily/select_run.py"
 source "$TRACK/resolved.sh"
 cd "$DRIVER"
 export CCACHE_DIR="$BASE/ccache"

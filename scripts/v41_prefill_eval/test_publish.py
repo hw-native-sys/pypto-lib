@@ -21,6 +21,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from common import prompt_bank as bank
+import daily
+
 # Load the sibling module even if another test suite imported its own publish.py first.
 spec = importlib.util.spec_from_file_location("prefill_publish", Path(__file__).with_name("publish.py"))
 publish = importlib.util.module_from_spec(spec)
@@ -44,6 +47,23 @@ class PrefillPublication(unittest.TestCase):
         self.pins.update(
             date=datetime.now(publish.BEIJING).date().isoformat(), ptoas="0.80", private="SECRET"
         )
+        self.root = self.work / "real-di"
+        self.root.mkdir()
+        self.enterContext(patch.object(bank, "CONTEXT", 16))
+        ids = [[r] * bank.CONTEXT for r in range(8)]
+        self.manifest = dict(
+            dataset_id="d" * 64,
+            records=[
+                dict(question=f"private question {r}", answer=str((3 + r) % 10), input_sha256=bank.digest(row))
+                for r, row in enumerate(ids)
+            ],
+            tokenizer_sha256="b" * 64,
+        )
+        self.enterContext(patch.object(bank, "MANIFEST_SHA", bank.digest(self.manifest)))
+        (self.root / "dataset.json").write_bytes(bank.encode(self.manifest))
+        for r, row in enumerate(ids):
+            (self.root / ("fixed-input.json" if not r else f"prompt-{r}.json")).write_bytes(bank.encode(row))
+        self.pins.update(dataset_id=self.manifest["dataset_id"], dataset_sha256=bank.MANIFEST_SHA)
         (self.work / "versions.json").write_text(json.dumps(self.pins))
         self.cases, self.samples, self.audit = [], [], []
         for n in (2048, 4096, 8192, 16384, 32768):
@@ -64,6 +84,7 @@ class PrefillPublication(unittest.TestCase):
                     dflash_stores_per_rank_per_step=3 if draft else 0,
                     route_audit_records=640,
                     pypto_task="SECRET",
+                    prompts=[bank.identity(self.manifest, r) for r in range(8)],
                 )
             )
             pto, di = 80 * n / 2048, 100 * n / 2048
@@ -91,11 +112,17 @@ class PrefillPublication(unittest.TestCase):
         export(self.work / "real-samples.csv", self.samples)
         (self.work / "alignment-summary.json").write_text(json.dumps(self.audit))
         self.accuracy = dict(
-            input_sha256=publish.INPUT_SHA,
+            **bank.identity(self.manifest, 0),
             routing="natural",
-            engram_checkpoint_rows=6265676,
+            engram_checkpoint_rows=4436356,
             ranks=[
-                dict(rank=r, pypto=dict(id=22, char="4"), deepinfer=dict(id=22, char="4")) for r in range(8)
+                dict(
+                    rank=r,
+                    pypto=dict(id=21, char="3"),
+                    deepinfer=dict(id=21, char="3"),
+                    **bank.identity(self.manifest, 0),
+                )
+                for r in range(8)
             ],
         )
         (self.work / "accuracy.json").write_text(json.dumps(self.accuracy))
@@ -119,15 +146,15 @@ class PrefillPublication(unittest.TestCase):
 
     def test_accuracy(self):
         self.assertIn("首字符精度 · 通过", publish.render(self.work))
-        self.accuracy["ranks"][1]["pypto"] = dict(id=21, char="3")
-        self.accuracy["ranks"][0]["pypto"] = dict(id=23, char="4")
+        self.accuracy["ranks"][1]["pypto"] = dict(id=22, char="4")
+        self.accuracy["ranks"][0]["pypto"] = dict(id=99, char="3")
         data = self.work / "accuracy.json"
         data.write_text(json.dumps(self.accuracy))
         body = publish.render(self.work)
         self.assertIn("首字符精度 · 未通过", body)
         self.assertIn("首字符一致 7/8，首 token ID 一致 6/8", body)
-        self.accuracy["ranks"][1]["pypto"]["char"] = None
-        self.accuracy["ranks"][1]["deepinfer"]["char"] = None
+        self.accuracy["ranks"][1]["pypto"] = dict(id=99, char=None)
+        self.accuracy["ranks"][1]["deepinfer"] = dict(id=99, char=None)
         data.write_text(json.dumps(self.accuracy))
         self.assertIn("首字符一致 7/8", publish.render(self.work))
         for change in (
@@ -143,40 +170,48 @@ class PrefillPublication(unittest.TestCase):
         with self.assertRaises(FileNotFoundError):
             publish.render(self.work)
 
-    def test_dataset_report_is_isolated_from_daily_publication(self):
-        from common import prompt_bank as bank
-
-        root = self.work / "real-di"
-        root.mkdir()
-        manifest = dict(
-            dataset_id="a" * 64,
-            records=[
-                dict(question=f"private question {r}", answer="3 or more", input_sha256=str(r) * 64)
-                for r in range(8)
-            ],
-        )
-        (root / "dataset.json").write_bytes(bank.encode(manifest))
-        self.pins.update(dataset_id=manifest["dataset_id"], dataset_sha256=bank.digest(manifest))
-        (self.work / "versions.json").write_text(json.dumps(self.pins))
-        natural = bank.identity(manifest, 0)
-        self.accuracy.update(natural)
-        for row in self.accuracy["ranks"]:
-            row.update(natural, pypto=dict(id=21, char="3"), deepinfer=dict(id=21, char="3"))
-        (self.work / "accuracy.json").write_text(json.dumps(self.accuracy))
-        with self.assertRaises(ValueError):
-            publish.render(self.work)
-        for row in self.audit:
-            row["prompts"] = [bank.identity(manifest, i) for i in range(8)]
-        (self.work / "alignment-summary.json").write_text(json.dumps(self.audit))
-        body = publish.render(self.work)
+    def test_daily_archive_verifies_all_inputs_and_rejects_changed_payload(self):
+        dest = self.work / "archive"
+        dest.mkdir()
+        daily.save_logs(self.work, dest)
+        body = publish.render(dest)
         self.assertIn("首字符精度 · 通过", body)
         self.assertIn("期望 `3`", body)
-        self.assertIn(manifest["dataset_id"], body)
+        self.assertIn(self.manifest["dataset_id"], body)
         self.assertNotIn("private question", body)
-        self.assertNotIn(publish.MARKER, body)
+        self.assertIn("自然语言输入基线", body)
+        self.assertTrue(body.startswith(publish.MARKER + "\n"))
+        (dest / "real-di/prompt-7.json").write_text("[]")
         with patch.object(publish, "api") as api, self.assertRaises(ValueError):
-            publish.publish(self.work, self.work)
+            publish.publish(dest, self.state)
         api.assert_not_called()
+
+    def test_refuse_legacy_unpinned_or_mixed_results(self):
+        with patch.object(publish, "api") as api:
+            versions = self.work / "versions.json"
+            for change in (
+                dict(local_comparison=True),
+                dict(comparison_arm="B"),
+                dict(dataset_id="0" * 64),
+                dict(dataset_sha256="0" * 64),
+            ):
+                versions.write_text(json.dumps(dict(self.pins, **change)))
+                with self.assertRaises(ValueError):
+                    publish.publish(self.work, self.state)
+            versions.write_text(json.dumps(self.pins))
+            self.audit[0]["prompts"].reverse()
+            (self.work / "alignment-summary.json").write_text(json.dumps(self.audit))
+            with self.assertRaises(ValueError):
+                publish.publish(self.work, self.state)
+            self.audit[0].pop("prompts")
+            (self.work / "alignment-summary.json").write_text(json.dumps(self.audit))
+            (self.root / "dataset.json").unlink()
+            for key in ("dataset_id", "dataset_sha256"):
+                self.pins.pop(key)
+            versions.write_text(json.dumps(self.pins))
+            with self.assertRaises(ValueError):
+                publish.publish(self.work, self.state)
+            api.assert_not_called()
 
     def test_incomplete_or_corrupt_samples(self):
         first = self.samples[0]

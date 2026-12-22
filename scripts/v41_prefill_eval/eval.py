@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Run the EP8 prefill matrix independently of any decode job or input cache."""
+"""Run the EP8 prefill matrix with the shared natural prompts and independent input histories."""
 
 from __future__ import annotations
 
@@ -21,7 +21,7 @@ import shutil
 import subprocess
 
 from board import capture, replay
-from common.prompt_bank import load_manifest
+from common.prompt_bank import check_tokenizer, verify_bank
 from provision import DEEPINFER, HERE, ORDER, case_dir, deepinfer, git, natural_case, provision
 from publish import BEIJING, render, versions
 import sync
@@ -58,7 +58,8 @@ def activate(work):
 
 def check(work):
     pins = versions(work)
-    load_manifest(work / "real-di")
+    manifest = verify_bank(work / "real-di")
+    check_tokenizer(manifest, path("PREFILL_CHECKPOINT") / "tokenizer.json")
     if pins["driver"] != git(HERE, "rev-parse", "HEAD") or pins["deepinfer"] != DEEPINFER:
         raise ValueError("Driver or reference changed")
     if pins["date"] != today():
@@ -214,7 +215,9 @@ def main():
     parser.add_argument("--sources", type=Path, help="Private source/build cache for prepare and run")
     parser.add_argument("--tokens", type=int, nargs="+", choices=ORDER)
     parser.add_argument(
-        "--dataset-dir", type=Path, help="Absolute path to the optional natural prompt dataset"
+        "--dataset-dir",
+        type=Path,
+        help="Absolute path to a mirror of the pinned prompts. Defaults to the shared release.",
     )
     args = parser.parse_args()
     if args.dataset_dir is not None and (

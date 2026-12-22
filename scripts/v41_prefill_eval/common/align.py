@@ -124,13 +124,11 @@ def align(tensors, expected_weights):
     for r in range(8):
         v = {k: t[r] for k, t in tensors.items()}
         src = read(f"input-{r}")
-        index = r if manifest and not natural else 0
-        if manifest or (tokens == 4096 and prefix is None):
-            prompt = read_prompt(root, manifest, index)
-            if manifest:
-                check_suffix(src, prompt, tokens, identity(manifest, index))
-            if tokens == 4096 and (prefix is None or index):
-                prefix = prefix_keys(embedding, prompt)
+        index = 0 if natural else r
+        prompt = read_prompt(root, manifest, index)
+        check_suffix(src, prompt, tokens, identity(manifest, index))
+        if tokens == 4096 and (prefix is None or index):
+            prefix = prefix_keys(embedding, prompt)
         ids = src["input_ids"].reshape(-1).long()
         v["embedding_ids"].copy_(ids)
         v["embedding_weight"].copy_(embedding)
@@ -187,7 +185,7 @@ def align(tensors, expected_weights):
             dict(
                 rank=r,
                 history=h,
-                **({"prompt": src["prompt"]} if manifest else {}),
+                prompt=src["prompt"],
                 embedding_match=True,
                 per_layer=sorted(keys),
                 other=sorted(base.keys() - keys),

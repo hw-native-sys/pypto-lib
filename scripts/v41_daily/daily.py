@@ -27,7 +27,7 @@ import time
 import traceback
 
 from publish import publish, target
-from reports import BEIJING, SUITES, read, require
+from reports import BEIJING, SUITES, check_inputs, read, require
 
 
 def log(*args):
@@ -60,6 +60,8 @@ def preflight(state, suite, work, mode="fixed", *, prepare=False):
     require(shutil.disk_usage(work).free > 2 << 30, "Less than 2 GiB for logs and reports")
     if mode == "latest" and prepare:
         run(["bash", home / "prepare.sh"], work / f"{suite}-prepare.log", 7200)
+    # Never allocate hardware for a site deployment that still points at the retired inputs.
+    check_inputs(suite, json.loads(read(home / "versions.json")))
     command = ["bash", home / "preflight.sh"]
     if suite == "throughput":
         command += ["perf", "8,16,32,64,128,256"]

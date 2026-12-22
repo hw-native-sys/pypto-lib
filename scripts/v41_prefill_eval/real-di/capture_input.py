@@ -6,7 +6,6 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,9 +16,10 @@ from deepinfer.utils import allow_cuda_sync
 from dump_kv import dump_kv
 
 
-def install(model, directory, rank, prompt=None, fixed_ids=None):
+def install(model, directory, rank, prompt, fixed_ids):
     directory = Path(directory)
     from dump_engram import dump_engram
+    from prompt_bank import check_suffix
 
     dump_engram(model, directory, rank)
     if rank == 0 and os.getenv("DI_EXPORT_DENSE_BANK") == "1":
@@ -54,12 +54,8 @@ def install(model, directory, rank, prompt=None, fixed_ids=None):
         positions = metadata.positions.detach().contiguous().cpu()
         weight = model.model.embed_tokens.weight
         embedded = weight[metadata.input_ids.reshape(-1).long()].detach().contiguous().cpu()
-        inputs = {"input_ids": tokens, "positions": positions, "x": embedded}
-        if prompt:
-            from prompt_bank import check_suffix
-
-            inputs["prompt"] = prompt
-            check_suffix(inputs, fixed_ids, tokens_per_rank, prompt)
+        inputs = {"input_ids": tokens, "positions": positions, "x": embedded, "prompt": prompt}
+        check_suffix(inputs, fixed_ids, tokens_per_rank, prompt)
         torch.save(inputs, directory / f"input-{rank}.pt")
         if tokens_per_rank == 4096:
             dump_kv(cache, metadata, directory, rank)
@@ -110,10 +106,7 @@ def install(model, directory, rank, prompt=None, fixed_ids=None):
         (row,) = saved
         if tuple(row.shape) != (1, 129280) or not bool(torch.isfinite(row).all()):
             raise ValueError("Invalid DeepInfer terminal logits")
-        identity = prompt or {
-            "input_sha256": hashlib.sha256((directory.parent / "fixed-input.json").read_bytes()).hexdigest()
-        }
-        record = {"rank": rank, "greedy": int(row[0].argmax()), **identity}
+        record = {"rank": rank, "greedy": int(row[0].argmax()), **prompt}
         (directory / f"greedy-{rank}.json").write_text(json.dumps(record))
         return result
 

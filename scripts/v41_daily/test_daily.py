@@ -101,13 +101,18 @@ class DailyTests(unittest.TestCase):
 
     def test_comment_swimlanes(self):
         pins = {k: "a"*40 for k in ("driver", "pypto", "pypto_lib", "simpler", "pto_isa", "pypto_serving")}
-        info = dict(**pins, serving=pins, cann="9.3", ptoas="0.80", version_mode="latest")
+        info = dict(**pins, cann="9.3", ptoas="0.80", version_mode="latest")
         base = "https://github.com/example/repository/blob/" + "a"*40
         for suite, rows, label, early in (
             ("throughput", [(8, 64, 7., 8., 2., 500., 4000., 3.25, 4, 9)], "b8", "4/9"),
             ("lowlat", [("128K", 7., 8., 2., 500., 3.25, 0, 99)], "128k", "0/99"),
         ):
+            info.update(reports.input_versions(suite))
             body = reports.comment(suite, rows, info, base, 1_800_000_000)
+            self.assertIn("自然语言输入基线", body)
+            self.assertIn(info["dataset_id"][:12], body)
+            with self.assertRaisesRegex(ValueError, "natural dataset"):
+                reports.comment(suite, rows, dict(info, dataset_id="0" * 64), base, 1_800_000_000)
             if suite == "lowlat":
                 self.assertIn("TP8 NZ", body)
             self.assertIn("步间隔 ms", body)
@@ -124,6 +129,7 @@ class DailyTests(unittest.TestCase):
         home = self.root / "lowlat"
         home.mkdir()
         pins = dict.fromkeys(("pypto_lib", "pypto", "simpler", "pto_isa", "ptoas", "pypto_serving"), "v")
+        pins["pypto_serving"] = reports.input_versions("lowlat")["serving"]["pypto_serving"]
         lock = self.root / "latest.json"
         lock.write_text(json.dumps(pins))
         saved = self.root / "run.json"
@@ -135,7 +141,7 @@ class DailyTests(unittest.TestCase):
             return releases[args[2]] if args[3] == "rev-parse" else ""
 
         def select(expected):
-            data = dict(pins, driver=expected, version_mode="latest", serving=pins)
+            data = dict(pins, driver=expected, version_mode="latest", **reports.input_versions("lowlat"))
             (home / "versions.json").write_text(json.dumps(data))
             return publish.tracking_revisions(home, "lowlat", saved)
 
@@ -159,6 +165,21 @@ class DailyTests(unittest.TestCase):
         for rev, suite, text in ((first, "throughput", "first"), (latest, "throughput", "new"), (latest, "lowlat", "second")):
             self.assertEqual(publish.cmd("git", "show", f"{rev}:{suite}/report.md", cwd=remote), text)
 
+    def test_cannot_schedule_or_publish_a_retired_dataset(self):
+        for suite in reports.SUITES:
+            versions = reports.input_versions(suite)
+            reports.check_inputs(suite, versions)
+            for field in versions:
+                with self.subTest(suite=suite, field=field), self.assertRaises(ValueError):
+                    reports.check_inputs(suite, {k: v for k, v in versions.items() if k != field})
+            home = self.root / suite
+            home.mkdir()
+            (home / "versions.json").write_text("{}")
+            with patch.object(daily, "target"), patch.object(daily, "run") as run:
+                with self.assertRaisesRegex(ValueError, "natural dataset"):
+                    daily.preflight(self.root, suite, self.root)
+                run.assert_not_called()
+
     def test_lowlat_complete_pair(self):
         raw = self.root / "lowlat"
         raw.mkdir()
@@ -167,14 +188,17 @@ class DailyTests(unittest.TestCase):
         csv_text = StringIO()
         csv.writer(csv_text).writerows([["prompt_tokens"], [16384], [16384], [131072], [131072]])
         (raw / "report.csv").write_text(csv_text.getvalue())
-        versions = dict(pypto_lib="a", simpler="b", checkpoint_identity="ckpt", build_id="ready",
-                        snapshot_ids={"16384": "short", "131072": "long"})
+        versions = dict(pypto_lib="a", simpler="b", build_id="ready", **reports.input_versions("lowlat"))
         data = []
         for n in reports.CONTEXTS:
             clocks = ("aicore_wall_us", "device_wall_us")
+            record = reports.dataset.snapshot_records()[str(n)]
             data.append(dict(tp=8, devices=list(range(8)), mode="real", stage="perf", prompt_tokens=n, warmup=10, rounds=100, rank=0,
                              request=0, temperature=0, seed=0, top_p=1, model_revision="a", simpler_commit="b",
-                             checkpoint_identity="ckpt", build_id="ready", snapshot_id=versions["snapshot_ids"][str(n)],
+                             checkpoint_identity=versions["checkpoint_identity"], build_id="ready",
+                             snapshot_id=versions["snapshot_ids"][str(n)], dataset_id=versions["dataset_id"],
+                             prompt_sha256=record["prompt_sha256"], capture_pins=record["capture_pins"],
+                             serving_build=record["serving_build"], model_source_identity=record["model_source_identity"],
                              engram_storage="device", batch=1, verify_width=8, draft_tokens=7, fixed_accept=5,
                              runtime="host_build_graph", anchor=n, final_anchor=n+546, accepted_counts=[1]+[5]*109,
                              samples={name: [[1000]*7+[4000]]*100 for name in clocks},
@@ -203,6 +227,10 @@ class DailyTests(unittest.TestCase):
             self.assertEqual(edges, list(range(1, 801)))
         self.assertEqual(json.loads(files["raw.json"])[1]["step_boundaries"], 99)
         for invalid in (data[:1], [data[0], dict(data[1], accepted_counts=[1]+[5]*107+[4, 6])],
+                        [{k: v for k, v in data[0].items() if k != "dataset_id"}, data[1]],
+                        [dict(data[0], prompt_sha256=data[1]["prompt_sha256"]), data[1]],
+                        [dict(data[0], capture_pins={}), data[1]],
+                        [dict(data[0], snapshot_id="0"*32), data[1]],
                         [dict(data[0], dataset_id="a"*64), data[1]]):
             path.write_text(json.dumps(invalid))
             with self.assertRaises(ValueError):

@@ -11,6 +11,7 @@
 from copy import deepcopy
 import hashlib
 import json
+import struct
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -87,8 +88,11 @@ class DatasetInputsTest(unittest.TestCase):
             load(self.length)
         parser = high.build_parser()
         args = parser.parse_args(["dump", "--dataset-dir", str(self.directory)])
-        with self.assertRaisesRegex(ValueError, "explicit private"):
+        args.workdir = self.root
+        with patch.object(high, "run_serving_dump") as dump:
             high._cmd_dump(args)
+            self.assertEqual(Path(dump.call_args.kwargs["dataset_dir"]), self.directory)
+            self.assertEqual(dump.call_args.kwargs["output_dir"], self.root / "snapshots/full_128k_r1")
         args.output_dir = self.root / "fresh"
         args.prompts_file = Path("legacy.txt")
         with self.assertRaisesRegex(ValueError, "other prompt"):
@@ -118,13 +122,63 @@ class DatasetInputsTest(unittest.TestCase):
             reviewed.return_value = False
             self.assertFalse(high._compatible_snapshot(path, manifest, self.root))
         high._check_request_config(dict(dataset_dir=self.directory), manifest, performance=True)
-        with self.assertRaises(ValueError):
-            high._check_request_config({}, manifest, performance=True)
+        high._check_request_config({}, manifest, performance=True)
+        high._check_request_config({}, manifest, performance=False)
         legacy = deepcopy(manifest)
         legacy["dump_config"].pop("dataset_id")
         with self.assertRaises(ValueError):
             high._check_request_config(dict(dataset_dir=self.directory), legacy, performance=True)
         self.assertFalse(high._compatible_snapshot(None, legacy, self.root))
+
+    def test_default_and_private_natural_replay(self):
+        selected, manifest = self.capture(self.length)
+        parser = high.build_parser()
+        cfg = high.default_config_template(workdir=self.root)
+        self.assertEqual(cfg["dump"]["dataset_dir"], str(self.directory))
+        for command in ("prepare", "dump", "accuracy", "perf", "run"):
+            options = high._dump_options(parser.parse_args([command]), {})
+            self.assertEqual(options["dataset_dir"], str(self.directory))
+        self.assertEqual(public_cache.snapshot(self.identity), selected)
+        private = Path(cfg["paths"]["snapshot_dir"])
+        with (
+            patch.object(high, "snapshot_ready", return_value=True),
+            patch.object(high, "checkpoint_identity", return_value=self.identity),
+            patch.object(high, "source_tree_identity", return_value="consumer") as source,
+            patch.object(public_cache, "verified_consumer", return_value=True),
+        ):
+            for perf_only in (True, False):
+                args = parser.parse_args(["run"])
+                path = high._snapshot_input(args, cfg, self.root, self.root, perf_only=perf_only)
+                self.assertEqual(path, selected if perf_only else private)
+            source.return_value = manifest["dump_config"]["model_source_identity"]
+            self.assertTrue(high._compatible_snapshot(private, manifest, self.root, performance=False))
+            self.assertTrue(high._compatible_snapshot(selected, manifest, self.root, performance=False))
+            old = deepcopy(manifest)
+            old["dump_config"].pop("dataset_id")
+            self.assertFalse(high._compatible_snapshot(selected, old, self.root))
+            with self.assertRaises(ValueError):
+                high._check_request_config({}, old, performance=False)
+
+    def test_native_bank_uses_every_book_per_rank(self):
+        args = high.build_parser().parse_args(["dump", "--ep8-perf"])
+        args.workdir = self.root
+        with patch.object(high, "run_serving_dump") as dump:
+            high._cmd_dump(args)
+            self.assertEqual(Path(dump.call_args.kwargs["dataset_dir"]), self.directory)
+            self.assertEqual(dump.call_args.kwargs["requests_per_rank"], 8)
+        data = kv.dataset(self.directory, 16384, requests_per_rank=8)
+        self.assertEqual(len(data["prompts"]), 64)
+        digest = hashlib.sha256()
+        for rank in range(8):
+            for slot in range(8):
+                ids = data["prompts"][rank * 8 + slot]
+                self.assertEqual(ids[0], (rank + slot) % 8)
+                digest.update(struct.pack("<16384i", *ids))
+        self.assertEqual(digest.hexdigest(), data["prompt_sha256"])
+        out = self.root / "ep8"
+        kv.capture_inputs(self.directory, 16384, out, resumable=True, requests_per_rank=8)
+        with self.assertRaises(ValueError):
+            kv.capture_inputs(self.directory, 16384, out, resumable=True)
 
     def test_lock_rejects_modified_prompt_pool_and_state(self):
         path, manifest = self.capture(self.length)
@@ -145,10 +199,11 @@ class DatasetInputsTest(unittest.TestCase):
         args = low.parser().parse_args(["prepare", "--dataset-dir", str(self.directory)])
         self.assertEqual(low._snapshots(args, self.root, self.identity), expected)
         plan = dict(dataset_id=self.directory.name, checkpoint_identity=self.identity,
-                    cases=list(json.loads(self.lock.read_bytes())["snapshots"].values()))
+                    cases=[dict(row, rank=0, request=0)
+                           for row in json.loads(self.lock.read_bytes())["snapshots"].values()])
         low._check_dataset_plan(plan, self.directory)
-        with self.assertRaises(ValueError):
-            low._check_dataset_plan(plan, None)
+        low._check_dataset_plan(plan, None)
+        self.assertEqual(low._snapshots(low.parser().parse_args(["prepare"]), self.root, self.identity), expected)
         plan["cases"][0]["snapshot_id"] = plan["cases"][1]["snapshot_id"]
         with self.assertRaises(ValueError):
             low._check_dataset_plan(plan, self.directory)

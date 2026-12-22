@@ -23,8 +23,7 @@ from statistics import median
 import subprocess
 from zoneinfo import ZoneInfo
 
-from accuracy import INPUT_SHA, VOCAB
-from common.prompt_bank import identity, load_manifest
+from common.prompt_bank import VOCAB, identity, load_manifest, verify_bank
 
 SIZES = (2048, 4096, 8192, 16384, 32768)
 BEIJING = ZoneInfo("Asia/Shanghai")
@@ -67,8 +66,8 @@ def verify(work: Path):
         return median(maxima)
 
     results = []
-    manifest = load_manifest(work / "real-di")
-    prompts = [identity(manifest, rank) for rank in range(8)] if manifest else None
+    manifest = verify_bank(work / "real-di")
+    prompts = [identity(manifest, rank) for rank in range(8)]
     for n, case, audit in zip(SIZES, comparisons, alignment, strict=True):
         require(audit.get("prompts") == prompts, f"Wrong prefill dataset for {n} tokens")
         requests = n // min(n, 4096)
@@ -128,24 +127,18 @@ def accuracy_line(work):
     require(type(count) is int and 0 < count <= 131072 * 48, "Missing real Engram evidence")
     rows = result["ranks"]
     manifest = load_manifest(work / "real-di")
-    if manifest:
-        expected = identity(manifest, 0)
-        for row in (result, *rows):
-            require(all(row.get(k) == v for k, v in expected.items()), "Wrong natural-routing dataset")
-        answer = expected["expected_char"]
-        label = f"128K 题库 `{manifest['dataset_id']}`，性能档各卡使用题号 0–7，精度档八卡统一使用题号 0"
-    else:
-        require(
-            "dataset_id" not in result and result["input_sha256"] == INPUT_SHA, "Unexpected accuracy prompt"
-        )
-        answer = "4"
-        label = f"固定 128K 输入（`{INPUT_SHA[:12]}`），末尾 `2+2=`"
+    expected = identity(manifest, 0)
+    for row in (result, *rows):
+        require(all(row.get(k) == v for k, v in expected.items()), "Wrong natural-routing dataset")
+    answer = expected["expected_char"]
     require(len(rows) == 8 and [row["rank"] for row in rows] == list(range(8)), "Missing accuracy rank")
     for row in rows:
         for key in ("pypto", "deepinfer"):
             piece = row[key]
             ch = piece["char"]
             require(type(piece["id"]) is int and 0 <= piece["id"] < VOCAB, "Invalid token ID")
+            if 18 <= piece["id"] <= 27:
+                require(ch == str(piece["id"] - 18), "Inconsistent Flash digit token")
             require(
                 ch is None or isinstance(ch, str) and len(ch) == 1 and ch != "\ufffd",
                 "Invalid first character",
@@ -170,17 +163,16 @@ def accuracy_line(work):
     if "balanced" in result:
         forced = result["balanced"]
         require([r["rank"] for r in forced] == list(range(8)), "Incomplete balanced comparison")
-        if manifest:
-            for rank, row in enumerate(forced):
-                require(
-                    all(row.get(k) == v for k, v in identity(manifest, rank).items()), "Wrong balanced prompt"
-                )
-        p = sum(r["pypto"]["char"] == (r["expected_char"] if manifest else answer) for r in forced)
-        d = sum(r["deepinfer"]["char"] == (r["expected_char"] if manifest else answer) for r in forced)
+        for rank, row in enumerate(forced):
+            require(
+                all(row.get(k) == v for k, v in identity(manifest, rank).items()), "Wrong balanced prompt"
+            )
+        p = sum(r["pypto"]["char"] == r["expected_char"] for r in forced)
+        d = sum(r["deepinfer"]["char"] == r["expected_char"] for r in forced)
         note = f"\n\n性能档使用固定 Engram 表值和强制均衡路由，首字命中 PyPTO {p}/8、DeepInfer {d}/8，仅供排查，不计入精度判定。"
 
     return (
-        f"**首字符精度 · {verdict}**　自然路由，使用真实 Engram，独立 4K 回放，{label}，期望 `{safe_char(answer)}`。"
+        f"**首字符精度 · {verdict}**　自然路由，使用真实 Engram，独立 4K 回放，期望 `{safe_char(answer)}`。"
         f"按采样前 logits 贪心选择，rank 0 的 PyPTO 输出 {display(rows[0]['pypto'])}，"
         f"DeepInfer 输出 {display(rows[0]['deepinfer'])}。"
         f"八卡命中期望值的数量为 PyPTO {correct}/8、DeepInfer {reference}/8。"
@@ -191,9 +183,13 @@ def accuracy_line(work):
 def render(work: Path) -> str:
     """Emit only validated numbers and revision links. Traces and raw metadata stay local."""
     pins = versions(work)
+    results = verify(work)
     lines = [
-        "<!-- prefill-dataset-local -->" if "dataset_id" in pins else MARKER,
+        MARKER,
         "### 整网 Prefill · EP8 · 128K",
+        "",
+        f"**自然语言输入基线** · 题库 `{pins['dataset_id']}`。性能档按卡使用题号 0–7，"
+        "精度档八卡统一使用题号 0。此前使用旧输入的结果需单独比较。",
         "",
         f"{pins['date']} 北京时间 · 8 × A5 · DP8 · CP1 · LM Head TP1 · EPLB · 均衡路由",
         "",
@@ -201,7 +197,7 @@ def render(work: Path) -> str:
         "耗时变化 | PyPTO tok/s/卡 | DeepInfer tok/s/卡 |",
         "|---:|---:|:---:|---:|---:|---:|---:|---:|",
     ]
-    for n, pto, di, delta in verify(work):
+    for n, pto, di, delta in results:
         q = min(n, 4096)
         lines.append(
             f"| {n // 1024}K | {n // q} × {q} | {'开' if n <= 8192 else '关'} | "
@@ -306,12 +302,14 @@ def publish(work: Path, state: Path, *, create=False):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        pins = versions(work)
         require(
-            "dataset_id" not in versions(work), "Dataset runs cannot update the fixed-input daily comment"
+            not pins.get("local_comparison") and "comparison_arm" not in pins,
+            "Local comparisons cannot update the daily comment",
         )
         today = datetime.now(BEIJING).date().isoformat()
         require(
-            versions(work)["date"] == today
+            pins["date"] == today
             and all(
                 datetime.fromtimestamp((work / name).stat().st_mtime, BEIJING).date().isoformat() == today
                 for name in REPORTS

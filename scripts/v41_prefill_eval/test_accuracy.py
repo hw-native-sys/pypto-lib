@@ -37,20 +37,25 @@ class AccuracyTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 accuracy.first(tokenizer, token)
 
-    def test_prompt_is_stable(self):
-        class Encoder(Tokenizer):
-            def encode(self, text, add_special_tokens):
-                assert not add_special_tokens and text.endswith("2+2=")
-                return type("Encoding", (), {"ids": [20, 13, 20, 31]})
+    def test_pinned_prompt_bank_matches_the_shared_release(self):
+        from common import prompt_bank as bank
 
-        tok = Encoder({0: "pad"})
-        ids = accuracy.fixed_input(tok)
-        self.assertEqual(len(ids), 131072)
-        self.assertNotIn(0, ids)
-        self.assertEqual(ids[-4:], [20, 13, 20, 31])
-        self.assertEqual(accuracy.digest(ids), accuracy.digest(accuracy.fixed_input(tok)))
-        ids[0] += 1
-        self.assertNotEqual(accuracy.digest(ids), accuracy.digest(accuracy.fixed_input(tok)))
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+        from scripts.v41_dataset import dataset
+
+        metadata = dataset.release()
+        self.assertEqual(len(metadata["contexts"]["131072"]["rows"]), 8)
+        records = [
+            dict(question=book["question"], answer=book["answer"], input_sha256=row["sha256"])
+            for book, row in zip(dataset._books(), metadata["contexts"]["131072"]["rows"], strict=True)
+        ]
+        manifest = dict(
+            dataset_id=dataset.default_directory().name,
+            records=records,
+            tokenizer_sha256=metadata["tokenizer_sha256"],
+        )
+        self.assertEqual(bank.digest(manifest), bank.MANIFEST_SHA)
+        self.assertEqual(bank.identity(manifest, 0)["expected_char"], "3")
 
 
 if __name__ == "__main__":

@@ -187,10 +187,9 @@ def natural_case(work):
     dest = separate / "real-di"
     shutil.copytree(HERE / "real-di", dest, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copy2(HERE / "common/prompt_bank.py", dest)
-    if (work / "real-di/dataset.json").is_file():
-        (dest / "dataset.json").symlink_to("../../real-di/dataset.json")
-        (separate / "versions.json").symlink_to("../versions.json")
+    (separate / "versions.json").symlink_to("../versions.json")
     for name in (
+        "dataset.json",
         "fixed-input.json",
         "checkpoint-engram-div4",
         "real-dense-dir",

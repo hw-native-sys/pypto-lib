@@ -4,13 +4,12 @@ This experimental suite is for standalone evaluation and is excluded from mainli
 Run `python scripts/v41_dspark_eval/eval.py` from the pypto-lib repository root.
 The suite uses eight physical A5 devices and four verification rows per request (three draft tokens).
 
-For the [optional natural-language comparison](../v41_dataset/README.md),
-use the normal equivalent EP64 preparation. Add `--dataset-dir "$DATASET"`
-to `perf` and select a separate output directory. This selects the reviewed
-128K Serving capture for the release and checkpoint. Omit any old
-`--snapshot-dir`, `--prompts-file` or sample question. Each of the eight
-ranks keeps one request and expands its own KV into private batch pages.
-The default inputs, native EP8 checks and daily reports are unchanged.
+The [shared natural prompt bank](../v41_dataset/README.md) is the default
+for capture, accuracy, performance and orchestration. Normal runs need no
+input flag. To read a verified private copy of the same release, set
+`dump.dataset_dir` or pass `--dataset-dir "$DATASET"`. Use a fresh
+workspace when migrating. Clear any old question file or snapshot paths.
+Legacy KV cannot be used as natural input.
 
 ## Quick start and terminal logs
 
@@ -389,19 +388,15 @@ the fixed simpler pin. Set `pins.pypto_lib` to
   verified payloads into a private generation and builds only missing
   profiles. The site installation includes native EP8, equivalent EP32
   with EPLB, and equivalent EP64 with EPLB on and off.
-- `snapshots/<checkpoint>/full_128k_r1` holds the eight real 128K requests
-  from `requests.txt`. An explicit snapshot path, an existing local capture,
-  a custom question or a different request file takes precedence. The
-  capture from `c9e13c9a` is approved for equivalent-EP performance replay
-  for the reviewed model hashes in `public_cache.json`, including
-  `c13c8208`, `5d3e0eeb`, `4c1cebcc`, `5b9cb874`, `38ebe0a8` and `dce82b79`.
-  The last two revisions retain the capture layout across graph calendar
-  and Engram metadata placement changes. The EPLB entry still passes the
-  same lookup tensors to each rank's decode body. Tracking also accepts
-  new commits with identical audited model and kernel sources. The
-  manifest checksum and checkpoint must still match. Accuracy
-  requires matching model sources. Native EP8 performance still needs a
-  separate eight-request-per-card capture. Dumps always use private storage.
+- `dataset_snapshots/<dataset_id>/<checkpoint>/full_128k_r1` holds the
+  reviewed natural 128K serving snapshot for all eight ranks. Its
+  [release lock](snapshot_lock.json) binds prompt IDs, producer versions,
+  manifest and 51 payload checksums. Equivalent-EP performance supports
+  the reviewed consumer sources in `public_cache.json`. Tracking also
+  accepts new commits with identical audited model and kernel sources.
+  Accuracy requires identical model sources. Use a private natural capture
+  if the serving producer and the evaluated model differ. Native EP8
+  performance uses a separate eight-request-per-rank capture.
 - `artifacts/<model revision>` holds fully prebuilt A5 programs for the
   six equivalent EP64 batches on `c13c8208` and `5d3e0eeb`. For a missing
   local case, `prepare` and `perf` check the archive SHA-256 against
@@ -469,30 +464,34 @@ Run device commands with the eight physical IDs assigned by the host allocator.
 The following examples use `TASK_DEVICE` from that allocation. Keep preparation
 and report generation outside the allocation on shared hosts.
 
-The bundled [requests.txt](requests.txt) contains the eight Chinese questions
-used for the 128K accuracy check and the equivalent EP64 snapshot. From
-the repository root, set `dump.prompts_file` to
-`scripts/v41_dspark_eval/requests.txt` or pass the path as shown below.
-Keep the file unchanged when reusing the snapshot. The suite checks its
-SHA-256 digest.
+The default input matches the immutable 128K token IDs of the eight book
+excerpts. Each rank starts with its assigned question and a private KV
+history. `perf` uses the approved site capture when the standard private
+location is absent. A configured or explicit private snapshot must match
+the dataset, model sources, checkpoint and geometry. A mismatch stops
+the run. Never truncate 128K KV to create a 16K input.
 
-For custom inputs, write one question per nonempty line to a UTF-8 file.
-Choose up to eight questions for the default one request per rank. With fewer
-questions the assignment cycles across requests. Each question appears once
-at the end of its own context, after a deterministic background. Empty files
-and questions exceeding the token budget are rejected. Use `--prompts-file` with
-`dump` or `run`, or set `dump.prompts_file` in the config. Omit it to use the
-built-in inputs. Use a fresh snapshot directory for a different question file.
-The file and `--sample-question` are mutually exclusive.
+For equivalent EP64 performance with approved site inputs, run
+
+```bash
+python "$EVAL" perf -d "$TASK_DEVICE" --config eval_config.json \
+  --output-dir "$EVAL_WORKDIR/results/perf" --resume
+```
+
+For a private capture and same-source accuracy check, run
 
 ```bash
 SNAP="$EVAL_WORKDIR/snapshots/full_128k_r1"
-python "$EVAL" dump -d "$TASK_DEVICE" --config eval_config.json --output-dir "$SNAP" \
-  --prompts-file scripts/v41_dspark_eval/requests.txt --verify-steps 40
+python "$EVAL" dump -d "$TASK_DEVICE" --config eval_config.json --output-dir "$SNAP" --verify-steps 40
 python "$EVAL" accuracy -d "$TASK_DEVICE" --config eval_config.json --snapshot-dir "$SNAP" --max-steps 40
-python "$EVAL" perf -d "$TASK_DEVICE" --config eval_config.json --snapshot-dir "$SNAP" \
-  --output-dir "$EVAL_WORKDIR/results/perf" --resume
 ```
+
+Explicit long-context questions use the released book excerpts as
+background. Supply one UTF-8 question per nonempty line with
+`--prompts-file` or `dump.prompts_file`. A short file cycles the questions
+across requests. Use the same custom flags for capture and replay. A
+question file, `--sample-question` and an explicit `--dataset-dir` are
+mutually exclusive. Use a separate private directory for custom captures.
 
 The serving worker prefills and runs two natural decode steps by default. It
 saves KV, DSpark state and a continuation trace, then exits. The default
@@ -510,12 +509,13 @@ Run the first command offline and the device commands inside an allocation.
 python "$EVAL" prepare --config eval_config.json --ep-mode 8,64 --serving-precompile
 python "$EVAL" dump -d "$TASK_DEVICE" --config eval_config.json --ep8-perf
 python "$EVAL" perf -d "$TASK_DEVICE" --config eval_config.json --ep-mode 8,64 \
-  --snapshot-dir "$SNAP" --output-dir "$EVAL_WORKDIR/results/perf" --resume
+  --output-dir "$EVAL_WORKDIR/results/perf" --resume
 ```
 
-`dump --ep8-perf` reads the [64 example questions](ep8_prompts.txt) in rank
-order, eight per card. Each has its own 131,072-token context, KV pages,
-slot, token history and draft state. The default capture processes 4,096
+`dump --ep8-perf` assigns all eight books to each rank. The source index
+is `(rank + local_slot) % 8`, so slot zero always matches the equivalent-EP
+prompt for this rank. These 64 requests have independent 131,072-token
+contexts, KV pages, slots, token histories and draft state. The default capture processes 4,096
 tokens per card per chunk (512 per request) and saves one reference step.
 This performance capture is separate from the accuracy reference.
 Use `--ep8-prompts-file` or `perf.ep8_prompts_file` to supply 64 distinct

@@ -143,12 +143,8 @@ def main(dp_size: int, dp_rank: int) -> None:
     root = args.tracing_path.parent
     manifest = load_manifest(root)
     index = 0 if os.environ.get("DI_ACCURACY_ONLY") == "1" else dp_rank
-    prompt = identity(manifest, index) if manifest else None
-    fixed = (
-        read_prompt(root, manifest, index if manifest else 0)
-        if manifest or full_prefill_tokens == 4096
-        else None
-    )
+    prompt = identity(manifest, index)
+    fixed = read_prompt(root, manifest, index)
     llm = setup_llm(dp_rank)
 
     import torch
@@ -175,31 +171,19 @@ def main(dp_size: int, dp_rank: int) -> None:
     def params_for_request(index: int) -> SamplingParams:
         return sampling_params if index < args.decode_num_requests else prefill_only_sampling_params
 
-    vocab_size = llm.llm_engine.model_config.get_vocab_size()
-    special_tokens = llm.llm_engine.tokenizer.added_tokens_decoder
-    non_special_tokens = torch.tensor(
-        [token for token in range(vocab_size) if token not in special_tokens], dtype=torch.int32
-    )
-
     def add_requests(request_count: int) -> list[Sequence]:
         """Add request_count requests, allocate them, and return their sequences."""
         seqs: list[Sequence] = []
         for i in range(request_count):
-            if fixed is not None:
-                # A DP group forks requests only from its own complete token sequence.
-                prompt_token_ids = fixed.copy()
-            else:
-                prompt_token_ids = non_special_tokens[
-                    torch.randint(0, len(non_special_tokens), (args.context_length,))
-                ].tolist()
+            # Each rank forks requests from its own complete sequence.
             multi_modal_data = None
             seq = llm._add_request(
                 prompt=None,
-                prompt_token_ids=prompt_token_ids,
+                prompt_token_ids=fixed.copy(),
                 sampling_params=params_for_request(i),
                 multi_modal_data=multi_modal_data,
             )
-            if prompt and seq.data.get_token_ids() != fixed:
+            if seq.data.get_token_ids() != fixed:
                 raise ValueError("DeepInfer did not retain the complete frozen rank prompt")
             seqs.append(seq)
         while llm.llm_engine.so_builder_has_pending():
@@ -371,7 +355,7 @@ def main(dp_size: int, dp_rank: int) -> None:
                     "device": os.environ["ASCEND_RT_VISIBLE_DEVICES"],
                     "kernels": kernels,
                     "steady_step_ms": samples_ms,
-                    **({"prompt": prompt} if prompt else {}),
+                    "prompt": prompt,
                 },
                 indent=2,
             )

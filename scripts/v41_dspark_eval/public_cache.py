@@ -10,7 +10,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,7 +27,10 @@ def private_output(path: Path) -> Path:
 
 
 def snapshot(identity: str) -> Path:
-    return ROOT / "snapshots" / identity / "full_128k_r1"
+    from scripts.v41_dataset.dataset import default_directory
+    from scripts.v41_dspark_eval.dataset_kv import path_for
+
+    return path_for(default_directory().name, identity, 131072)
 
 
 def model_revision() -> str | None:
@@ -54,15 +56,6 @@ def verified_consumer(consumer: str) -> bool:
     elif os.environ.get("V41_EVAL_VERSION_MODE") != "latest" or consumer not in consumers.values():
         return False
     return True
-
-
-def verified_replay(directory: Path, manifest: dict, consumer: str) -> bool:
-    if not verified_consumer(consumer):
-        return False
-    release = catalog()["replay"]
-    capture = (directory / "manifest.json").read_bytes()
-    return (hashlib.sha256(capture).hexdigest() == release["manifest_sha256"]
-            and manifest == json.loads(capture))
 
 
 def catalog() -> dict:

@@ -33,6 +33,9 @@ def save_logs(work, out):
         "pypto-real-*/task-*",
         "real-di/real-*/task-*",
         "real-di/real-*/task.log",
+        "real-di/dataset.json",
+        "real-di/fixed-input.json",
+        "real-di/prompt-[1-7].json",
         "natural/lookup.log",
         "natural/real-di/real-4096/task*",
         "natural/pypto-real-4k/*.log",
@@ -75,7 +78,7 @@ def daily(args):
     with (state / "daily.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if git(HERE, "rev-parse", "HEAD") != (state / "driver.sha").read_text().strip() or git(
-            HERE, "status", "--porcelain", "--", "."
+            HERE, "status", "--porcelain", "--", ".", "../v41_dataset"
         ):
             raise RuntimeError("Unexpected prefill driver revision or local changes")
         stamp = datetime.now(BEIJING)

@@ -185,6 +185,39 @@ def default_directory():
     return ROOT / _identity(release())
 
 
+def snapshot_records():
+    """Read the approved Decode identities without importing a model or accessing the site cache."""
+    meta = release()
+    path = HERE.parent / "v41_dspark_eval" / "snapshot_lock.json"
+    lock = json.loads(path.read_bytes())
+    _require(lock["format"] == "v41_dataset_snapshots_v1", "Unsupported Serving snapshot lock")
+    records = lock["snapshots"]
+    _require(set(records) == set(meta["contexts"]) == set(map(str, LENGTHS)), "Incomplete Serving lock")
+    for length, row in records.items():
+        _require(
+            row["dataset_id"] == _identity(meta)
+            and row["prompt_tokens"] == int(length)
+            and row["prompt_sha256"] == meta["contexts"][length]["prompt_sha256"]
+            and re.fullmatch("[0-9a-f]{32}", row["snapshot_id"])
+            and re.fullmatch("[0-9a-f]{64}", row["checkpoint_identity"]),
+            f"Wrong Serving snapshot for {length} tokens",
+        )
+    _require(len({r["checkpoint_identity"] for r in records.values()}) == 1, "Mixed checkpoints")
+    _require(len({r["snapshot_id"] for r in records.values()}) == len(LENGTHS), "Repeated snapshot")
+    return records
+
+
+def check_capture(row, length, *, producer=False):
+    """Check measured identities against the release. The runtime separately verifies all KV files."""
+    _require(type(length) is int and length in LENGTHS, "Unknown Serving context")
+    expected = snapshot_records()[str(length)]
+    keys = ("dataset_id", "prompt_sha256", "snapshot_id", "checkpoint_identity")
+    if producer:
+        keys += ("capture_pins", "serving_build", "model_source_identity")
+    for key in keys:
+        _require(row.get(key) == expected[key], f"Unapproved {key} for {length} tokens")
+
+
 def _checked(path, digest, expected_size=None):
     _require(path.is_file() and not path.is_symlink(), f"Missing regular file {path.name}")
     if expected_size is not None:

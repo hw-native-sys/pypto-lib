@@ -1,11 +1,13 @@
 # Shared natural prompts for V4.1 Flash
 
-This opt-in dataset has eight requests at exactly 16,384 and 131,072 tokens.
+The default benchmark dataset has eight requests at exactly 16,384 and 131,072 tokens.
 Each request contains a continuous excerpt from one book, its title and a
 reading question with a one-digit answer. Each shorter excerpt is the
 beginning of the longer excerpt for that rank. Both end with the same
 question. The lengths include the chat template and generation marker.
-The legacy benchmark inputs remain the default.
+All three benchmarks select this release automatically. The upstream
+component policy controls the model and toolchain independently. Switching
+between fixed and tracking components never selects older prompts.
 
 [Sources and questions](sources.json) pins each UTF-8 file by Git revision
 and SHA-256, with author, language, extraction markers and answer. The
@@ -74,15 +76,20 @@ tokenizer round trip. No padding IDs, random tokens or cycled passages are
 added. An existing release is verified in place. A broken release stops the
 build. Publish only fully verified, immutable revisions.
 
-## Paired inputs
+## Consumer defaults
 
-Use `--dataset-dir "$DATASET"` explicitly on the following commands. Keep
-results, converted state and log directories private and separate by arm.
+No prompt argument is needed on the A5 host. An optional
+`--dataset-dir "$DATASET"` points to an absolute, byte-identical copy
+of this release. Keep converted state, results and logs private. When
+migrating, start with a fresh work directory, regenerate any old throughput
+config with `init-config`, and run TP8 and Prefill `prepare` again.
+Remove old prompt file and snapshot arguments from benchmark launchers.
+Do not reuse an output directory containing retired inputs.
 
 * [Throughput](../v41_dspark_eval/README.md) uses the 128K bank on
   `perf`. Each rank expands its own request into independent KV pages.
 * [Low latency](../v41_lowlat_eval/README.md) uses rank 0, request 0 at
-  16K and 128K. Supply the flag on both `prepare` and `perf`.
+  16K and 128K. Use the same release for `prepare` and `perf`.
 * [Prefill](../v41_prefill_eval/README.md) consumes the 128K prompts on
   `prepare` or `run`. Its five timed cases use one source per rank and
   the same suffix lengths as the existing matrix. The separate natural
@@ -132,9 +139,11 @@ for n in LENGTHS:
 PYVERIFY
 ```
 
-## Compare two private runs
+## Audit the baseline change offline
 
-Use the same pinned sources, weight layout and timing matrix for A and B.
+The A/B reader accepts archived measurements from the retired inputs as A.
+It cannot generate them or start a benchmark. Use matching pinned sources,
+weight layouts and timing matrices for A and B.
 Keep the individual traces and the outputs of the Prefill alignment and
 accuracy checks. From the repository root run
 
@@ -146,12 +155,11 @@ python3 -m scripts.v41_dataset.compare \
   --out "$PRIVATE_REPORT"
 ```
 
-Each pair takes the original results directory followed by the candidate
-directory. EP64 has six `ep64/gb*.json` files, TP8 has `results.json` and
+Each pair takes the archived results directory followed by the natural
+input results directory. EP64 has six `ep64/gb*.json` files, TP8 has `results.json` and
 Prefill has `real-comparison.csv`, `real-samples.csv`, `versions.json` and
 `accuracy.json`. The tool writes `summary.json` and `summary.md`. Omit a
 suite while it is still running. A supplied pair with missing, invalid or
 incompatible data yields a nonzero exit code. The default
 `--threshold-pct 5` flags changes for retesting. Examine absolute times,
-the two accuracy checks and run-to-run variation before deciding whether
-to change the defaults. The comparison never updates daily results.
+the two accuracy checks and run-to-run variation when interpreting a change. The comparison never updates daily results.

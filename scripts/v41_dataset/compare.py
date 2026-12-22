@@ -28,13 +28,15 @@ from scripts.v41_daily.trace_data import extract
 from scripts.v41_dataset import dataset
 from scripts.v41_lowlat_eval import scenario
 from scripts.v41_lowlat_eval.metrics import summarize
-from scripts.v41_prefill_eval.common.prompt_bank import INPUT_SHA, VOCAB, digest, identity
+from scripts.v41_prefill_eval.common.prompt_bank import VOCAB, digest, identity
 
 BATCHES = (8, 16, 32, 64, 128, 256)
 SIZES = (2048, 4096, 8192, 16384, 32768)
 PIN_KEYS = ("pypto_lib", "pypto", "simpler", "pto_isa", "ptoas")
 # The original TP8 records lack prompt hashes. Bind A to the reviewed serving captures.
 LEGACY = {16384: "8e7ee95bfa7641a1b70baf4e5e1e1709", 131072: "91e8721935ee45a9a62ffcbb2f11ef13"}
+# Only for identifying archived measurements. The retired input is never generated.
+INPUT_SHA = "bb8cc310922faea502f4a3bb6cb42140285079a90016e863a8266d4b01309f79"
 OLD_PROMPT = "c3f96b7af67cca2ab59310d947a4905a0674415c6ebbf9be69b7b85c9ded026c"
 LOCK = Path(__file__).resolve().parents[1] / "v41_dspark_eval/snapshot_lock.json"
 

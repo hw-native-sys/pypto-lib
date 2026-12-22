@@ -2,8 +2,10 @@
 
 Compare PyPTO-Lib and DeepInfer on eight Ascend 950 devices. The driver owns
 its CLI, source cache, model overlays, checkpoint packing, task submissions,
-results and daily comment. It works with both decode suites absent. Run the
-commands below from this directory in a clean Git checkout.
+results and daily comment. It reads the [shared natural prompts](../v41_dataset/README.md)
+at preparation time and builds its own DeepInfer histories. Neither Decode
+suite, its KV snapshots nor its daily job is required. Run the commands
+below from this directory in a clean Git checkout.
 
 ## Workload
 
@@ -89,18 +91,21 @@ the [InitMemRef patch](patches/init_memref.patch) remaps dynamic return
 dimensions to the rebuilt parameters. The signature verifier stays active.
 The report identifies patched builds. No PR push changes the deployed driver.
 
-## Optional dataset comparison
+## Natural prompt baseline
 
-The default input and the daily publication contract remain unchanged. To
-compare a natural text dataset, prepare a fresh run with an absolute dataset
-directory. The same option is available on the one-command `run` action.
+Manual and scheduled runs use the same eight 128K book excerpts and
+reading questions. The default directory is the content-addressed release
+under `/data/disk2/models/pypto-lib/v41_dspark_eval/datasets`. To use a local
+mirror, pass an absolute directory containing the same verified release to
+`prepare` or `run`. Missing or changed inputs stop the run. A previous
+work directory without the frozen release cannot be reused.
 
 ```bash
 python3 eval.py prepare --workdir "$WORK" --sources "$CACHE" --dataset-dir "$DATASET_DIR"
 ```
 
 Preparation calls `scripts.v41_dataset.dataset.load` for 131072 tokens.
-It freezes the first eight prompts, question texts, answers and token
+It freezes all eight prompts, question texts, answers and token
 hashes under `real-di/`. The run pins the dataset ID and manifest SHA-256 in
 `versions.json`. Later stages take only the work directory and can proceed
 without the source dataset or either decode job.
@@ -115,9 +120,10 @@ and SWA checks use the frozen question 0 sequence. The separate balanced
 4K diagnostic compares each rank against its own answer.
 
 `alignment-summary.json` and `accuracy.json` record the dataset ID, question
-indices, expected first characters and full input hashes. The resulting
-report is local. Both `--create` and `--refresh` refuse dataset reports to
-protect the fixed-input daily series.
+indices, expected first characters and full input hashes. The daily comment
+identifies the new natural-language baseline. Keep measurements from before
+the input change separate. Publication validates all eight frozen prompts
+and rejects incomplete evidence or a result marked as a local comparison.
 
 ### Shared checkpoint rows for dataset accuracy
 
@@ -135,8 +141,8 @@ staging directory and checks all three lengths and SHA-256 digests before
 deserialization. This replaces a scan of the two large Engram shards with
 about 1.24 GB of reads. Missing releases fall back to normal preparation.
 An incomplete, writable, symlinked or mismatched release stops preparation.
-The suite never writes to this cache. The default synthetic prompt,
-all timed cases and device readback checks are unchanged.
+The suite never writes to this cache. Only the accuracy capture uses this
+lookup. The timed cases keep the fixed Engram values.
 
 ## Fixed-input accuracy
 
@@ -147,11 +153,11 @@ fresh input snapshot with the balanced ID override disabled. PyPTO uses the
 gate-selected logical IDs directly. History, overwritten rows and binaries
 are private to that pair. The five timed cases retain forced physical routing.
 
-By default, both 4K runs supply the same fixed 131072-token input to all eight ranks.
-[accuracy.py](accuracy.py) generates the background from ordinary checkpoint
-token IDs with seed 2198 and appends a short instruction ending in `2+2=`.
-The token sequence is pinned by SHA-256. Each capture checks the terminal
-4096 input IDs and positions again when reporting.
+The accuracy graph uses request 0 on all eight ranks. It asks how many
+people took the Peach Garden oath in *Romance of the Three Kingdoms*.
+The expected first character is `3`. [accuracy.py](accuracy.py) verifies
+the full prompt hash and checks the terminal 4096 input IDs and positions
+again when reporting.
 
 The accuracy run uses the full checkpoint vocabulary for both the 126976
 prefix tokens and the 4096-token tail. [CPU preparation](real-di/real_engram.py)
@@ -162,20 +168,22 @@ captured hashes and reads back every uploaded FP8 value and E8M0 scale.
 The reduced allocation provides storage only. Its vocabulary and constant
 performance fixture do not determine the accuracy lookup values.
 
-Preparation reads the two Engram shards directly by default. A site with
+Without the shared lookup, preparation reads the two Engram shards.
+A site with
 an immutable local replica can set both `PREFILL_ENGRAM_CACHE` (directory)
 and `PREFILL_ENGRAM_RECEIPT` (trusted JSON file). The receipt maps each
 checkpoint shard filename to `original` and `cache` resolved paths,
 `original_id` and `cache_id` arrays of device, inode, size, mtime and ctime
 in nanoseconds, `chunk` of 4194304, and the ordered `sha256` block digests
 obtained from that checkpoint. Each use checks the file identities and
-every block before extracting rows. The lookup bank occupies about 1.7 GB
-of private disk space. No Decode suite directories are required.
+every block before extracting rows. The lookup bank occupies about 1.24 GB
+of private disk space.
 
 DeepInfer copies the unmasked target logits once during input capture.
 PyPTO reads the active terminal logits after replay. Both use greedy argmax
 outside the timed window. Decode each first token with the checkpoint
-tokenizer and compare its first Unicode character to `4`. Report the two
+tokenizer and compare its first Unicode character to the expected answer.
+Report the two
 rank-zero characters and token IDs, each engine's eight-rank hit count,
 character agreement and token-ID agreement. A special token or incomplete
 UTF-8 character cannot pass. This is a single-prompt check under natural
@@ -196,7 +204,7 @@ historical K, Index K and scales, SWA rows, sampling controls and Engram
 hashes outside the timing window. The prefix builder counts both committed
 and in-flight tokens and drains scheduled writes at the checkpoint before
 forking. Advancing by another step would overwrite the sliding window with
-tail rows. For both fixed 4K runs, CPU staging projects the last 127 prefix
+tail rows. For both 4K runs, CPU staging projects the last 127 prefix
 keys directly from the checkpoint embeddings. Every first-layer SWA row
 must exceed 0.98 cosine similarity on its 448 non-rotary channels, allowing
 for FP8 quantization. This checks contents even if ring indices still match.
@@ -240,8 +248,8 @@ The first command tests synchronization, building and provisioning without
 requesting cards. The second requires an authenticated GitHub CLI and
 the prefill comment ID. Omit both switches for a private daily run.
 One lock and one dated directory prevent overlapping or duplicate attempts.
-The job keeps logs, the version lock, verified samples and the summary in
-`$STATE/run/YYYY-MM-DD`. Temporary weights, raw traces and KV are released
+The job keeps logs, the version lock, frozen prompts, verified samples and
+the summary in `$STATE/run/YYYY-MM-DD`. Temporary weights, raw traces and KV are released
 after processing. A failure preserves the last published comparison.
 
 Preview a complete same-day run with `python3 publish.py "$WORK"`.

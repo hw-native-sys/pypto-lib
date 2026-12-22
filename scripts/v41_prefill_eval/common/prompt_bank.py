@@ -15,7 +15,9 @@ import re
 
 CONTEXT = 131072
 VOCAB = 129280
-INPUT_SHA = "bb8cc310922faea502f4a3bb6cb42140285079a90016e863a8266d4b01309f79"
+# Pin the eight hashes, ordered questions, answers, tokenizer and release ID together.
+# This module is copied into each worker without the rest of the repository.
+MANIFEST_SHA = "9b9c6f4405287a8031efc6c0ba0dfb23a7163afa26c75af57c6e7d91204b94fc"
 
 
 def encode(value):
@@ -44,7 +46,7 @@ def freeze(root, dataset):
     """Keep only the eight performance prompts. Accuracy uses the first of those prompts."""
     dataset_id = dataset["dataset_id"]
     fields = ("prompts", "questions", "answers", "hashes")
-    if not re.fullmatch("[0-9a-f]{64}", dataset_id) or any(len(dataset[k]) < 8 for k in fields):
+    if not re.fullmatch("[0-9a-f]{64}", dataset_id) or any(len(dataset[k]) != 8 for k in fields):
         raise ValueError("Expected eight 128K dataset prompts with a SHA-256 dataset ID")
     records = []
     for index in range(8):
@@ -53,20 +55,19 @@ def freeze(root, dataset):
         if not all(isinstance(s, str) and s.strip() for s in (question, answer)):
             raise ValueError("Each prompt needs a question and an expected answer")
         records.append(dict(question=question, answer=answer, input_sha256=sha))
-    manifest = dict(dataset_id=dataset_id, records=records)
-    if "tokenizer_sha256" in dataset:
-        manifest["tokenizer_sha256"] = dataset["tokenizer_sha256"]
-    for index in range(8):
-        _path(root, index).write_bytes(encode(dataset["prompts"][index]))
-    (root / "dataset.json").write_bytes(encode(manifest))
-    return dict(dataset_id=dataset_id, dataset_sha256=digest(manifest))
+    manifest = dict(dataset_id=dataset_id, records=records, tokenizer_sha256=dataset["tokenizer_sha256"])
+    if digest(manifest) != MANIFEST_SHA:
+        raise ValueError("Unexpected natural prompt release")
+    for index, tokens in enumerate(dataset["prompts"]):
+        with _path(root, index).open("xb") as stream:
+            stream.write(encode(tokens))
+    with (root / "dataset.json").open("xb") as stream:
+        stream.write(encode(manifest))
+    return dict(dataset_id=dataset_id, dataset_sha256=MANIFEST_SHA)
 
 
 def check_tokenizer(data, tokenizer):
-    if (
-        "tokenizer_sha256" in data
-        and hashlib.sha256(tokenizer.read_bytes()).hexdigest() != data["tokenizer_sha256"]
-    ):
+    if hashlib.sha256(tokenizer.read_bytes()).hexdigest() != data.get("tokenizer_sha256"):
         raise ValueError("Dataset and checkpoint tokenizers differ")
 
 
@@ -75,15 +76,13 @@ def load_manifest(root):
     path = root / "dataset.json"
     pins = root.parent / "versions.json"
     versions = json.loads(pins.read_bytes()) if pins.exists() else {}
-    if "dataset_id" not in versions and "dataset_sha256" not in versions and not path.exists():
-        return None
     if not path.is_file() or not re.fullmatch("[0-9a-f]{64}", versions.get("dataset_id", "")):
         raise ValueError("Missing prefill dataset identity")
     data = json.loads(path.read_bytes())
     if (
-        data["dataset_id"] != versions["dataset_id"]
-        or len(data["records"]) != 8
-        or digest(data) != versions.get("dataset_sha256")
+        versions.get("dataset_sha256") != MANIFEST_SHA
+        or digest(data) != MANIFEST_SHA
+        or data["dataset_id"] != versions["dataset_id"]
     ):
         raise ValueError("Changed prefill dataset manifest")
     return data
@@ -100,10 +99,18 @@ def identity(manifest, index):
 
 
 def read_prompt(root, manifest, index):
-    sha = identity(manifest, index)["input_sha256"] if manifest else INPUT_SHA
+    sha = identity(manifest, index)["input_sha256"]
     ids = json.loads(_path(root, index).read_bytes())
     _validate(ids, sha)
     return ids
+
+
+def verify_bank(root):
+    """Reject missing or altered private inputs before queuing a job or publishing a result."""
+    manifest = load_manifest(root)
+    for rank in range(8):
+        read_prompt(root, manifest, rank)
+    return manifest
 
 
 def check_suffix(snapshot, ids, tokens, expected):

@@ -88,25 +88,21 @@ def inspect(n):
     assert "DI_NEXTN=" + str(5 if dflash else 0) + " " in (di / "command").read_text()
     row["route_range_per_local_expert"] = inspect_routes(di, n, keep)
     devices = set()
-    if (di.parent / "dataset.json").exists():
-        import torch
+    import torch
 
-        sys.path.insert(0, str(di.parent))
-        from prompt_bank import check_suffix, identity, load_manifest, read_prompt
+    sys.path.insert(0, str(di.parent))
+    from prompt_bank import check_suffix, identity, load_manifest, read_prompt
 
-        manifest = load_manifest(di.parent)
-        row["prompts"] = [identity(manifest, r) for r in range(8)]
+    manifest = load_manifest(di.parent)
+    row["prompts"] = [identity(manifest, r) for r in range(8)]
     for rank in range(8):
         doc = json.loads((di / f"prefill-rank{rank}.shape.json").read_text())
         devices.add(doc["device"])
-        if "prompts" in row:
-            prompt = row["prompts"][rank]
-            if doc.get("prompt") != prompt:
-                raise ValueError(f"Wrong DeepInfer prompt for {n} tokens on rank {rank}")
-            source = torch.load(di / f"input-{rank}.pt", weights_only=True, map_location="cpu", mmap=True)
-            check_suffix(source, read_prompt(di.parent, manifest, rank), n, prompt)
-        elif "prompt" in doc:
-            raise ValueError("Untracked DeepInfer dataset")
+        prompt = row["prompts"][rank]
+        if doc.get("prompt") != prompt:
+            raise ValueError(f"Wrong DeepInfer prompt for {n} tokens on rank {rank}")
+        source = torch.load(di / f"input-{rank}.pt", weights_only=True, map_location="cpu", mmap=True)
+        check_suffix(source, read_prompt(di.parent, manifest, rank), n, prompt)
         assert doc["tokens"] == n and doc["context"] == 131072
         assert doc["cached_prefix_tokens"] == 131072 - q and doc["uncached_tokens_per_request"] == q
         assert doc["yoco_keep_tokens"] == 140 and doc["kernels"] > 0
@@ -129,7 +125,7 @@ def inspect(n):
     assert len(aligned) == 8
     for rank, a in enumerate(aligned):
         assert a["rank"] == rank and a["layers"] == 40 and a["embedding_match"]
-        if a.get("prompt") != (row["prompts"][rank] if "prompts" in row else None):
+        if a.get("prompt") != row["prompts"][rank]:
             raise ValueError(f"Wrong PyPTO prompt for {n} tokens on rank {rank}")
         h = a["history"]
         assert not h["capture_errors"]

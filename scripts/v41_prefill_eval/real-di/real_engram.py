@@ -189,14 +189,12 @@ def prepare(directory):
     if destination.exists() or destination.is_symlink():
         raise FileExistsError(destination)
     from prompt_bank import digest, load_manifest, read_prompt
+    from shared_engram import restore
 
     manifest = load_manifest(directory)
     ids = read_prompt(directory, manifest, 0)
-    if manifest:
-        from shared_engram import restore
-
-        if restore(directory, checkpoint, manifest["dataset_id"], digest(ids)):
-            return
+    if restore(directory, checkpoint, manifest["dataset_id"], digest(ids)):
+        return
 
     cache, receipt = os.getenv("PREFILL_ENGRAM_CACHE"), os.getenv("PREFILL_ENGRAM_RECEIPT")
     if bool(cache) != bool(receipt):

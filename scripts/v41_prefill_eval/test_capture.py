@@ -116,8 +116,6 @@ class LookupTests(unittest.TestCase):
                     accuracy.verify_banks(Path(tmp), plan)
 
     def test_shared_engram_cache_matches_before_loading(self):
-        from common import prompt_bank
-
         cache = load_module("shared_engram")
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -149,7 +147,7 @@ class LookupTests(unittest.TestCase):
                     )
                     file.chmod(0o444)
                 with self.assertRaises(ValueError):
-                    cache.restore(work, checkpoint, cache.DATASET, prompt_bank.INPUT_SHA)
+                    cache.restore(work, checkpoint, cache.DATASET, "0" * 64)
                 (checkpoint / "config.json").write_text('{"different":true}')
                 with self.assertRaises(ValueError):
                     restore()
@@ -215,7 +213,7 @@ class LookupTests(unittest.TestCase):
                 t.save(blob, ref / f"engram-rank{rank}.pt")
             self.assertEqual(accuracy.validate_lookup(work, sha), 2)
             with self.assertRaises(ValueError):
-                accuracy.validate_lookup(work)
+                accuracy.validate_lookup(work, "e" * 64)
             t.save(dict(blob, hashes=hashes + 1), ref / "engram-rank7.pt")
             with self.assertRaises(ValueError):
                 accuracy.validate_lookup(work, sha)

@@ -15,6 +15,7 @@ import re
 from pathlib import Path
 from statistics import stdev
 
+from scripts.v41_dataset import dataset
 from scripts.v41_lowlat_eval.metrics import summarize
 from scripts.v41_lowlat_eval.scenario import CONTEXTS, RESULT, check_counts, check_scenario
 
@@ -110,6 +111,7 @@ def _rows(record: dict, number: int) -> list[dict]:
         replay_passed = record["step_digests"] == record["replay_digests"]
     common = {
         "routed_layout": record.get("routed_layout", "native"),
+        "dataset_id": record.get("dataset_id"), "prompt_sha256": record.get("prompt_sha256"),
         "case": number, "engram_storage": record.get("engram_storage", "unknown"), **{name: record[name] for name in _FIELDS}, "devices": json.dumps(devices),
         "version_mode": record.get("version_mode"),
         "pypto_commit": record.get("pins", {}).get("pypto"),
@@ -194,6 +196,10 @@ def _markdown(rows: list[dict], lang: str) -> str:
         source = ""
         if row["mode"] == "real":
             source = f" · snapshot `{row['snapshot_id']}` · rank {row['rank']} · request {row['request']}"
+        if row["dataset_id"]:
+            source += f" · dataset `{row['dataset_id']}` · prompt bank `{row['prompt_sha256']}`"
+        else:
+            source += tr(" · 历史输入归档", " · Archived inputs")
         runtime = f" · Simpler `{row['simpler_commit']}`" if row["simpler_commit"] else ""
         if row["pypto_commit"]:
             runtime = f" · PyPTO `{row['pypto_commit']}`{runtime} · `{row['version_mode']}`"
@@ -205,13 +211,23 @@ def _markdown(rows: list[dict], lang: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def write_report(directory: Path, records: list[dict], lang: str = "zh") -> None:
+def write_report(directory: Path, records: list[dict], lang: str = "zh", *, archive: bool = False) -> None:
     """Validate each result independently and write two CSV rows per case, one per clock."""
     if lang not in ("zh", "en") or not records:
         raise ValueError("Provide at least one result and select zh or en")
     if len({r.get("format") for r in records if isinstance(r, dict)}) > 1:
         raise ValueError("Report historical and fixed-acceptance samples separately")
     rows = [row for index, record in enumerate(records, 1) for row in _rows(record, index)]
+    for record in records:
+        if archive:
+            if any(k in record for k in ("dataset_id", "prompt_sha256", "capture_pins", "serving_build")):
+                raise ValueError("Archive reports accept only pre-dataset records")
+        else:
+            if record["format"] != RESULT or not record.get("dataset_id"):
+                raise ValueError("Expected natural prompt results. Use report --archive for pre-dataset files")
+            if record["request"] != 0:
+                raise ValueError("The released dataset has one request per rank")
+            dataset.check_capture(record, record["prompt_tokens"], producer=True)
     markdown = _markdown(rows, lang)
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "report.csv").open("w", encoding="utf-8", newline="") as output:

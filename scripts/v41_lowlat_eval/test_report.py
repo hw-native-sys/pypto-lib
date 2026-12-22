@@ -14,6 +14,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 
+from scripts.v41_dataset import dataset
 from scripts.v41_lowlat_eval.report import write_report
 
 
@@ -33,6 +34,16 @@ def _record(tp=8, *, mode="real", stage="perf"):
     }
 
 
+def new_result():
+    from scripts.v41_lowlat_eval.scenario import RESULT, scenario_fields
+
+    capture = dataset.snapshot_records()["16384"]
+    inputs = {key: capture[key] for key in ("dataset_id", "prompt_sha256", "snapshot_id", "checkpoint_identity",
+                                              "capture_pins", "serving_build", "model_source_identity")}
+    return dict(_record(), **scenario_fields(), **inputs, format=RESULT, accepted_counts=[1, 5, 5],
+                request=0, engram_storage="device")
+
+
 class ReportTest(unittest.TestCase):
     def setUp(self):
         directory = TemporaryDirectory()
@@ -44,10 +55,10 @@ class ReportTest(unittest.TestCase):
     def test_replay_in_both_languages(self):
         records = [_record(), _record(2, mode="smoke", stage="run")]
         records[0]["summary"] = {"accepted_tokens": 800}
-        write_report(self.root, records)
+        write_report(self.root, records, archive=True)
         self.assertIn("合成冒烟", self.md.read_text(encoding="utf-8"))
         original = self.csv.read_bytes()
-        write_report(self.root, records, "en")
+        write_report(self.root, records, "en", archive=True)
         self.assertEqual(self.csv.read_bytes(), original)
         text = self.md.read_text(encoding="utf-8")
         self.assertIn("Synthetic smoke", text)
@@ -68,17 +79,14 @@ class ReportTest(unittest.TestCase):
 
     def test_report_preserves_component_selection(self):
         record = dict(_record(), version_mode="latest", pins={"pypto": "b" * 40}, simpler_commit="c" * 40)
-        write_report(self.root, [record], "en")
+        write_report(self.root, [record], "en", archive=True)
         self.assertIn("PyPTO `" + "b" * 40 + "`", self.md.read_text())
         self.assertIn("Simpler `" + "c" * 40 + "`", self.md.read_text())
         with self.csv.open(encoding="utf-8") as source:
             self.assertTrue(all(row["version_mode"] == "latest" for row in csv.DictReader(source)))
 
     def test_real_tp8_performance_contract(self):
-        from scripts.v41_lowlat_eval.scenario import RESULT, scenario_fields
-
-        fixed = dict(_record(), **scenario_fields(), format=RESULT, accepted_counts=[1, 5, 5],
-                     engram_storage="device")
+        fixed = new_result()
         write_report(self.root, [fixed], "en")
         self.assertIn("fixed 5", self.md.read_text())
         write_report(self.root, [dict(fixed, routed_layout="nz")], "en")
@@ -100,13 +108,36 @@ class ReportTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             write_report(self.root, [fixed, _record()])
 
+    def test_locked_capture_and_archived_report_are_separate(self):
+        current = new_result()
+        archived = {k: v for k, v in current.items()
+                    if k not in ("dataset_id", "prompt_sha256", "capture_pins", "serving_build")}
+        archived["snapshot_id"] = "old"
+        with self.assertRaisesRegex(ValueError, "archive"):
+            write_report(self.root, [archived], "en")
+        write_report(self.root, [archived], "en", archive=True)
+        self.assertIn("Archived inputs", self.md.read_text())
+        for archive in (True, False):
+            with self.subTest(archive=archive), self.assertRaises(ValueError):
+                write_report(self.root, [archived, current], "en", archive=archive)
+        write_report(self.root, [current], "en")
+        self.assertIn(current["dataset_id"], self.md.read_text())
+        with self.csv.open() as stream:
+            for row in csv.DictReader(stream):
+                self.assertEqual(row["prompt_sha256"], current["prompt_sha256"])
+        for field, value in (("dataset_id", "other"), ("prompt_sha256", "other"), ("snapshot_id", "old"),
+                             ("capture_pins", {}), ("serving_build", "old"), ("model_source_identity", "old"),
+                             ("request", 1), ("checkpoint_identity", "other")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                write_report(self.root, [dict(current, **{field: value})])
+
     def test_failed_reference_comparison(self):
         record = _record(stage="accuracy")
         record["accuracy"] = {"passed": False, "matched": 2, "required": 4, "first_mismatch": 2}
-        write_report(self.root, [record], "en")
+        write_report(self.root, [record], "en", archive=True)
         self.assertIn("Fail 2/4, first mismatch 2", self.md.read_text(encoding="utf-8"))
         record["accuracy"].update(passed=True, matched=4, first_mismatch=None)
-        write_report(self.root, [record], "en")
+        write_report(self.root, [record], "en", archive=True)
         self.assertIn("Pass 4/4", self.md.read_text(encoding="utf-8"))
 
     def test_reject_unsupported_accuracy_claims(self):

@@ -54,7 +54,8 @@ if __name__ == "__main__" and not os.environ.get("V41_EVAL_LOG_FILE") and not {"
 
 import torch
 
-from scripts.v41_dspark_eval import public_cache
+from scripts.v41_dataset import dataset as prompt_bank
+from scripts.v41_dspark_eval import dataset_kv, public_cache
 from scripts.v41_dspark_eval.token_check import TokenCheck, select_accuracy
 from scripts.v41_dspark_eval.data_io import (
     BLOCK_SIZE,
@@ -147,7 +148,6 @@ from scripts.v41_dspark_eval.weight_cache import cache_path, logical_path, prepa
 REPORT_SCHEMA_VERSION = "v41_dspark_eval_report/v2"
 DEFAULT_PERF_EPLB = True
 EP8_SOURCE_REQUESTS = 8
-EP8_PROMPTS = Path(__file__).with_name("ep8_prompts.txt")
 
 
 # ---------------------------------------------------------------------------
@@ -248,6 +248,7 @@ def default_config_template(
     model_dir: Path | None = None,
     workdir: Path | None = None,
     serving_dir: Path | None = None,
+    dataset_dir: Path | None = None,
 ) -> dict[str, Any]:
     wd = (workdir or default_workdir()).resolve()
     mdir = (model_dir or default_model_dir()).resolve()
@@ -276,6 +277,7 @@ def default_config_template(
             "hbm_gib_per_card": DEFAULT_HBM_GIB_PER_CARD,
         },
         "dump": {
+            "dataset_dir": str((dataset_dir or prompt_bank.default_directory()).resolve()),
             "sample_question": None,
             "question_only": False,
             "prompts_file": None,
@@ -583,12 +585,20 @@ def _check_accuracy_options(accuracy: dict) -> None:
 
 def _dump_options(args: argparse.Namespace, config: dict) -> dict:
     dump = dict(config.get("dump", {}))
-    if dataset_dir := getattr(args, "dataset_dir", None):
-        dump.update(dataset_dir=str(dataset_dir), prompts_file=None)
     for field in ("prompts_file", "sample_question", "question_only"):
         value = getattr(args, field, None)
         if value is not None:
             dump[field] = value
+    if getattr(args, "command", None) == "dump" and not dump.get("sample_question"):
+        dump["sample_question"] = os.environ.get("V41_EVAL_QUESTION")
+    selected = getattr(args, "dataset_dir", None)
+    if dump.get("sample_question") is not None or dump.get("question_only") or dump.get("prompts_file"):
+        if selected:
+            raise ValueError("--dataset-dir cannot be combined with other prompt options")
+        dump.pop("dataset_dir", None)
+    else:
+        dump["dataset_dir"] = str(selected or dump.get("dataset_dir") or prompt_bank.default_directory())
+        dump.setdefault("requests_per_rank", 1)
     return dump
 
 
@@ -598,9 +608,18 @@ def _ep8_snapshot(args, config: dict, workdir: Path) -> Path:
 
 
 def _ep8_dump_options(args, config: dict) -> dict:
-    """Use eight distinct questions per rank, independent of the accuracy/EP64 input."""
+    """Use eight different requests per rank with separate KV pages."""
     path = getattr(args, "ep8_prompts_file", None) or config.get("perf", {}).get("ep8_prompts_file")
-    path = Path(path or EP8_PROMPTS).resolve()
+    dump = dict(config.get("dump", {}), requests_per_rank=EP8_SOURCE_REQUESTS,
+                prompts_file=None, sample_question=None, question_only=False,
+                prompt_tokens=PERF_CONTEXT_TOKENS, prefill_chunk_tokens=4096, verify_steps=1)
+    if not path:
+        dump["dataset_dir"] = str(getattr(args, "dataset_dir", None) or dump.get("dataset_dir")
+                                  or prompt_bank.default_directory())
+        return dump
+    if getattr(args, "dataset_dir", None):
+        raise ValueError("--dataset-dir cannot be combined with --ep8-prompts-file")
+    path = Path(path).resolve()
     count = WORLD_SIZE * EP8_SOURCE_REQUESTS
     questions = [s.strip() for s in path.read_text(encoding="utf-8-sig").splitlines() if s.strip()]
     if len(questions) != count or len(set(questions)) != count:
@@ -608,9 +627,9 @@ def _ep8_dump_options(args, config: dict) -> dict:
             f"原生 EP8 性能测试需要 {count} 条不同的问题，每卡 {EP8_SOURCE_REQUESTS} 条。",
             f"Native EP8 performance requires {count} distinct questions ({EP8_SOURCE_REQUESTS} per rank).",
         ))
-    return dict(config.get("dump", {}), requests_per_rank=EP8_SOURCE_REQUESTS,
-                prompts_file=path, sample_question=None, question_only=False,
-                prompt_tokens=PERF_CONTEXT_TOKENS, prefill_chunk_tokens=4096, verify_steps=1)
+    dump.pop("dataset_dir", None)
+    dump["prompts_file"] = path
+    return dump
 
 
 def _check_request_config(
@@ -622,14 +641,6 @@ def _check_request_config(
     directory = dump.get("dataset_dir")
     if directory and (dump.get("sample_question") or dump.get("question_only") or dump.get("prompts_file")):
         raise ValueError("Cannot mix dataset and custom prompts")
-    if manifest and (directory or recorded.get("dataset_id")):
-        from scripts.v41_dspark_eval.dataset_kv import binding, dataset
-
-        if not directory or not performance:
-            raise ValueError("Dataset snapshots require explicit dataset performance mode")
-        expected_data = binding(dataset(directory, geometry["prompt_tokens"]))
-        if any(recorded.get(k) != v for k, v in expected_data.items()):
-            raise ValueError("Selected dataset and snapshot disagree")
     direct = dump.get("question_only", False)
     if direct and (performance or not dump.get("sample_question")):
         raise ValueError(LOG.text("纯问答需要 --sample-question，使用 run 时请指定 --skip-perf。",
@@ -652,7 +663,25 @@ def _check_request_config(
     question = dump.get("sample_question")
     if path and question is not None:
         raise ValueError("--prompts-file and --sample-question cannot be combined")
-    count = int(geometry.get("requests_per_rank", dump.get("requests_per_rank", 1))) * WORLD_SIZE
+    width = geometry.get("requests_per_rank", dump.get("requests_per_rank", 1))
+    if not directory and not path and not question:
+        directory = prompt_bank.default_directory()
+    if directory:
+        if not manifest:
+            return
+        if not recorded.get("dataset_id") or recorded.get("prompts_file_sha256") or recorded.get("sample_question_sha256"):
+            raise ValueError("Expected a natural dataset capture. Select a fresh snapshot directory")
+        expected_data = dataset_kv.binding(
+            dataset_kv.dataset(directory, geometry["prompt_tokens"], requests_per_rank=width)
+        )
+        if recorded.get("question_only") or any(recorded.get(k) != v for k, v in expected_data.items()):
+            raise ValueError("Selected dataset and snapshot disagree")
+        return
+    if recorded.get("dataset_id"):
+        raise ValueError("Custom questions need a separate capture")
+    if manifest and not direct and recorded.get("background_dataset_id") != prompt_bank.default_directory().name:
+        raise ValueError("Recapture custom long questions with the natural book backgrounds")
+    count = int(width) * WORLD_SIZE
     if path:
         digest = prompts_file_digest(Path(path), count)
         if manifest and digest != recorded.get("prompts_file_sha256"):
@@ -700,63 +729,53 @@ def _check_decode_positions(manifest: dict, state: dict, host: dict) -> None:
         raise ValueError("Snapshot decode positions do not match the prepared KV and sequence lengths")
 
 
-def _compatible_snapshot(directory: Path | None, manifest: dict, model_dir: Path) -> bool:
-    source = manifest.get("dump_config", {}).get("model_source_identity")
+def _compatible_snapshot(
+    directory: Path | None, manifest: dict, model_dir: Path, *, performance: bool = True, dataset_dir=None,
+) -> bool:
+    config = manifest.get("dump_config", {})
+    source = config.get("model_source_identity")
     consumer = source_tree_identity(repo_root() / "models/deepseek_v4_1_flash")
-    if manifest.get("dump_config", {}).get("dataset_id"):
-        from scripts.v41_dataset.dataset import default_directory
-        from scripts.v41_dspark_eval.dataset_kv import verified_snapshot
-
-        if directory is None or not public_cache.verified_consumer(consumer):
-            return False
-        verified_snapshot(default_directory(), checkpoint_identity(model_dir),
-                          PERF_CONTEXT_TOKENS, path=directory, manifest=manifest)
-        return True
-    if source and source == consumer:
-        return True
-    if directory is None or directory != public_cache.snapshot(checkpoint_identity(model_dir)):
+    same_source = bool(source and source == consumer)
+    if directory is None or not directory.is_relative_to(public_cache.ROOT):
+        return same_source
+    if not config.get("dataset_id") or not (same_source or (performance and public_cache.verified_consumer(consumer))):
         return False
-    return public_cache.verified_replay(directory, manifest, consumer)
+    dataset_kv.verified_snapshot(
+        dataset_dir or prompt_bank.default_directory(), checkpoint_identity(model_dir),
+        manifest["pool_geometry"]["prompt_tokens"], path=directory, manifest=manifest,
+    )
+    return True
 
 
 def _snapshot_input(args, config: dict, wd: Path, model_dir: Path, *, perf_only: bool) -> Path:
-    """Prefer explicit or existing captures. Never redirect a dump into the site cache."""
-    default = wd / "snapshots" / "full_128k_r1"
-    explicit = getattr(args, "snapshot_dir", None)
-    local = Path(explicit or config.get("paths", {}).get("snapshot_dir") or default).resolve()
+    """Only the locked natural inputs may cross model versions, and only for performance."""
     dump = _dump_options(args, config)
-    if directory := dump.get("dataset_dir"):
-        from scripts.v41_dspark_eval.dataset_kv import dataset, path_for
-
-        if not perf_only:
-            raise ValueError("Dataset KV is restricted to performance replay")
-        data = dataset(directory, PERF_CONTEXT_TOKENS)
-        expected = path_for(data["dataset_id"], checkpoint_identity(model_dir), PERF_CONTEXT_TOKENS)
-        if explicit and local != expected:
-            raise ValueError("Explicit snapshot and dataset paths disagree")
-        return expected
-    if (explicit or local != default or local.exists() or dump.get("sample_question")
-            or dump.get("question_only") or not model_dir.is_dir()):
+    length = dump.get("prompt_tokens", PERF_CONTEXT_TOKENS)
+    width = dump.get("requests_per_rank", 1)
+    default = wd / "snapshots" / f"full_{length // 1024}k_r{width}"
+    explicit = getattr(args, "snapshot_dir", None)
+    configured = config.get("paths", {}).get("snapshot_dir")
+    if configured and Path(configured).resolve() == wd / "snapshots" / "full_128k_r1":
+        configured = None
+    local = Path(explicit or configured or default).resolve()
+    if (explicit or local != default or local.exists() or not dump.get("dataset_dir")
+            or not model_dir.is_dir() or width != 1):
         return local
-    shared = public_cache.snapshot(checkpoint_identity(model_dir))
+    shared = dataset_kv.path_for(prompt_bank.default_directory().name, checkpoint_identity(model_dir), length)
     if snapshot_ready(shared, require_trace=not perf_only):
         manifest = load_json(shared / "manifest.json")
-        try:
-            _check_request_config(dump, manifest, performance=perf_only)
-        except ValueError:
-            return local
-        if _compatible_snapshot(shared if perf_only else None, manifest, model_dir):
+        if _compatible_snapshot(shared, manifest, model_dir, performance=perf_only, dataset_dir=dump["dataset_dir"]):
             LOG.info("KVCACHE", LOG.text("复用公共快照  ", "Using site snapshot  ") + str(shared))
             return shared
     return local
 
 
 def _snapshot_tables(
-    model_dir: Path, manifest: dict, host_meta: dict, mode: str, *, perf_dir: Path | None = None,
+    model_dir: Path, manifest: dict, host_meta: dict, mode: str, *, directory: Path, performance: bool, dataset_dir=None,
 ) -> tuple[EngramHashTables, str]:
     """Validate the lookup contract before any device is initialized."""
     snapshot_engram_mode(manifest)
-    if not _compatible_snapshot(perf_dir, manifest, model_dir):
+    if not _compatible_snapshot(directory, manifest, model_dir, performance=performance, dataset_dir=dataset_dir):
         raise ValueError(LOG.text("快照缺少模型源码指纹或指纹不匹配，请用新目录重新采集。",
                                   "Missing or mismatched model source identity. Capture fresh KV in a new directory."))
     expected = manifest.get("dump_config", {}).get("checkpoint_identity")
@@ -784,12 +803,14 @@ def _check_existing_snapshot(
     if (directory / "host_meta.pt").is_file() and (directory / "dspark_state.pt").is_file():
         _, state, host = load_snapshot_metadata(directory)
         _check_decode_positions(manifest, state, host)
-        _snapshot_tables(model_dir, manifest, host, mode, perf_dir=directory if performance and not accuracy else None)
+        _snapshot_tables(model_dir, manifest, host, mode, directory=directory, performance=performance and not accuracy,
+                         dataset_dir=dump.get("dataset_dir"))
 
 
 def run_accuracy_eval(
     *,
     snapshot_dir: Path,
+    request_config: dict | None = None,
     device: str = "0,1,2,3,4,5,6,7",
     model_dir: Path | None = None,
     workdir: Path | None = None,
@@ -828,6 +849,8 @@ def run_accuracy_eval(
 
     LOG.detail("ACCURACY", LOG.text("读取快照元数据、请求槽位与 MTP 状态", "Reading snapshot metadata, request slots and MTP state"))
     manifest, dspark_state, host_meta = load_snapshot_metadata(snap_dir)
+    request_config = request_config or {}
+    _check_request_config(request_config, manifest, performance=False)
     resolved_engram = snapshot_engram_mode(manifest)
     _check_decode_positions(manifest, dspark_state, host_meta)
     LOG.detail("ACCURACY", LOG.text("核验参考轨迹的快照标识、步数与顺序", "Checking the reference trace ID, step count and order"))
@@ -842,7 +865,8 @@ def run_accuracy_eval(
         raise ValueError(f"Snapshot requires LM-head TP={resolved_tp}, got {lm_head_tp}")
     if engram_mode is not None and resolved_engram != engram_mode:
         raise ValueError(f"Snapshot requires Engram mode {resolved_engram}, got {engram_mode}")
-    tables, hash_identity = _snapshot_tables(mdir, manifest, host_meta, resolved_engram)
+    tables, hash_identity = _snapshot_tables(mdir, manifest, host_meta, resolved_engram, directory=snap_dir,
+                                              performance=False, dataset_dir=request_config.get("dataset_dir"))
     expected_checkpoint = manifest.get("dump_config", {}).get("checkpoint_identity")
     context = ref_trace.get("sample_context") if check_state and expected_checkpoint else None
     if context and (
@@ -1072,6 +1096,8 @@ def run_accuracy_eval(
         "verified_steps": steps_to_run,
         "post_state_checked": check_state,
         "snapshot_id": manifest.get("snapshot_id"),
+        "dataset_id": manifest.get("dump_config", {}).get("dataset_id"),
+        "prompt_sha256": manifest.get("dump_config", {}).get("prompt_sha256"),
         "passed_steps": sum(1 for s in step_reports if s["passed"]),
         "exact_match_steps": sum(1 for s in step_reports if s["exact"]),
         "step0_hidden_metrics": step0_hidden_metrics,
@@ -1161,8 +1187,9 @@ def _test_accuracy() -> None:
         "max_seq_len", "requests_per_rank", "prompt_tokens",
     ), 1)
     geometry.update(serving_decode_batch=2, dump_seq_lens=[2] * WORLD_SIZE, engram_mode=DEFAULT_ENGRAM_MODE)
+    chat = dict(question_only=True, sample_question_sha256=hashlib.sha256(DEFAULT_SAMPLE_QUESTION.encode()).hexdigest())
     manifest = {
-        "pool_geometry": geometry, "verify_steps": 1, "snapshot_id": "test",
+        "pool_geometry": geometry, "verify_steps": 1, "snapshot_id": "test", "dump_config": chat,
         "pool_layouts": {name: {"storage": "host"} for name in CACHE_POOL_NAMES},
     }
     inputs = {name: torch.ones(WORLD_SIZE, 2, dtype=torch.int32) for name in (
@@ -1212,6 +1239,7 @@ def _test_accuracy() -> None:
 
         def evaluate(**options):
             options.setdefault("model_dir", root)
+            options.setdefault("request_config", dict(question_only=True, sample_question=DEFAULT_SAMPLE_QUESTION))
             return run_accuracy_eval(snapshot_dir=root, output_dir=root, emit_report=False, **options)
 
         for invalid in ({"steps": [], "verify_steps": 0}, {"steps": [step], "verify_steps": 1}):
@@ -1277,7 +1305,8 @@ def _test_accuracy() -> None:
                 select_accuracy(missing, "token", root, root)
         with TestCase().assertRaisesRegex(ValueError, "snapshot_id"):
             select_accuracy(dict(legacy, snapshot_id="other"), "token", root, root)
-        del manifest["engram_hash_identity"], manifest["dump_config"]
+        del manifest["engram_hash_identity"]
+        manifest["dump_config"] = chat
         del manifest["snapshot_id"], step["post_state"]
         save_json(root / "manifest.json", manifest)
         torch.save({"steps": [step], "verify_steps": 1}, trace)
@@ -1306,7 +1335,7 @@ def _test_accuracy() -> None:
             context = _sample_prompt(adapter, prompt, DEFAULT_SAMPLE_QUESTION, custom_context=False)
             assert len(prompt) == 256 and bytes(prompt).endswith(context["prompt"].encode())
             manifest.update(
-                snapshot_id="test", verify_steps=2, dump_config={"checkpoint_identity": checkpoint_identity(root)},
+                snapshot_id="test", verify_steps=2, dump_config=dict(chat, checkpoint_identity=checkpoint_identity(root)),
             )
             save_json(root / "manifest.json", manifest)
             steps = []
@@ -1509,6 +1538,7 @@ def run_single_batch_perf(
     rounds: int = 10,
     snapshot_dir: Path | None = None,
     dataset_dir: str | None = None,
+    custom_prompt_sha256: str | None = None,
     synthetic_kv: bool = False,
     synthetic_weights: bool = False,
     zero_engram: bool = False,
@@ -1586,12 +1616,20 @@ def run_single_batch_perf(
         snap_resolved = Path(snapshot_dir).resolve()
         manifest, dspark_state, host_meta = load_snapshot_metadata(snap_resolved)
         required = {"requests_per_rank": EP8_SOURCE_REQUESTS} if ep_mode == 8 else {}
-        if dataset_dir:
+        if custom_prompt_sha256:
+            recorded = manifest["dump_config"]
+            if (dataset_dir or recorded.get("dataset_id") or recorded.get("prompt_sha256") != custom_prompt_sha256
+                    or recorded.get("background_dataset_id") != prompt_bank.default_directory().name
+                    or not (recorded.get("sample_question_sha256") or recorded.get("prompts_file_sha256"))):
+                raise ValueError("Changed custom performance snapshot")
+        else:
+            dataset_dir = dataset_dir or str(prompt_bank.default_directory())
             required["dataset_dir"] = dataset_dir
-        _check_request_config(required, manifest, performance=True)
+            _check_request_config(required, manifest, performance=True)
         _check_decode_positions(manifest, dspark_state, host_meta)
         tables, hash_identity = _snapshot_tables(
-            mdir, manifest, host_meta, engram_mode, perf_dir=snap_resolved if ep_mode != WORLD_SIZE else None,
+            mdir, manifest, host_meta, engram_mode, directory=snap_resolved, performance=ep_mode != WORLD_SIZE,
+            dataset_dir=dataset_dir,
         )
         LOG.detail("KVCACHE", LOG.text(f"规划每卡 {per_rank_batch} 个请求的独立 KV 页面",
                                        f"Planning disjoint KV pages for {per_rank_batch} requests per card"))
@@ -2323,7 +2361,8 @@ def _check_sweep(rows: list[dict[str, Any]]) -> None:
     # Only native EP8 has a separate source set. Older results combined the
     # environment and snapshot in input_identity and must keep matching it.
     snapshot_fields = (
-        "input_identity", "kv_source", "snapshot_id", "snapshot_requests_per_rank", "prompt_sha256", "dump_seq_lens",
+        "input_identity", "kv_source", "snapshot_id", "snapshot_requests_per_rank", "dataset_id", "prompt_sha256",
+        "dump_seq_lens",
     )
     native = [r for r in rows if r["ep_mode"] == WORLD_SIZE]
     equivalent = [r for r in rows if r["ep_mode"] != WORLD_SIZE]
@@ -3018,7 +3057,7 @@ def generate_timestamped_report(
             "decode_calls_per_step", "verified_requests", "mtp_pool_rows_per_rank",
             "target_routed_panel_bytes", "draft_routed_panel_bytes",
             "ep_mode", "physical_ep", "equivalent_ep", "eplb", "routing_mode", "engram_mode", "lm_head_tp",
-            "snapshot_id", "snapshot_requests_per_rank",
+            "snapshot_id", "dataset_id", "prompt_sha256", "checkpoint_identity", "snapshot_requests_per_rank",
             "engram_scope", "engram_hash_identity", "zero_engram",
             "context_tokens", "accept_control", "target_accept_rate", "planned_accept_rate", "measured_accept_rate",
             "timing_source", "fastest_rank_median_ms", "slowest_rank_median_ms",
@@ -3800,10 +3839,11 @@ def _test_evaluation_pipeline() -> None:
         for invalid in ({"ep_mode": 64}, {"eplb": True}, {"routing_mode": "balanced"}):
             with check.assertRaises(ValueError):
                 _check_accuracy_options(invalid)
-        prompts = wd / "requests.txt"
+        prompts = wd / "custom-questions.txt"
         prompts.write_text("Request A\nRequest B\n", encoding="utf-8")
         native = _ep8_dump_options(parser.parse_args(["perf"]), cfg)
-        assert native["requests_per_rank"] == EP8_SOURCE_REQUESTS and native["prompts_file"] == EP8_PROMPTS.resolve()
+        assert native["requests_per_rank"] == EP8_SOURCE_REQUESTS and native["prompts_file"] is None
+        assert native["dataset_dir"] == cfg["dump"]["dataset_dir"]
         assert _ep8_snapshot(parser.parse_args(["run"]), cfg, wd) != Path(cfg["paths"]["snapshot_dir"])
         with check.assertRaises(ValueError):
             _ep8_dump_options(parser.parse_args(["perf", "--ep8-prompts-file", str(prompts)]), cfg)
@@ -3817,7 +3857,8 @@ def _test_evaluation_pipeline() -> None:
             capture = run_serving_dump.call_args.kwargs
             assert capture["output_dir"] == wd / "snapshots" / "full_128k_r8"
             assert capture["requests_per_rank"] == 8 and capture["prompt_tokens"] == PERF_CONTEXT_TOKENS
-            assert capture["prompts_file"] == EP8_PROMPTS.resolve() and not capture["question_only"]
+            assert capture["prompts_file"] is None and not capture["question_only"]
+            assert capture["dataset_dir"] == cfg["dump"]["dataset_dir"]
             assert capture["prefill_chunk_tokens"] == 4096
             for flag in ("--ep8-prompts-file", "--ep8-snapshot-dir"):
                 with check.assertRaisesRegex(ValueError, "--ep8-perf"):
@@ -3830,41 +3871,21 @@ def _test_evaluation_pipeline() -> None:
         with check.assertRaisesRegex(ValueError, "requests_per_rank"):
             _check_request_config(native, {"pool_geometry": {"prompt_tokens": 131072, "requests_per_rank": 1}},
                                   performance=True)
-        options = dict(cfg["dump"], prompts_file=prompts)
+        options = _dump_options(parser.parse_args(["run", "--prompts-file", str(prompts)]), cfg)
         geometry = {"prompt_tokens": PERF_CONTEXT_TOKENS, "requests_per_rank": 1}
-        recorded = dict(geometry, prompts_file_sha256=prompts_file_digest(prompts, WORLD_SIZE))
+        recorded = dict(geometry, prompts_file_sha256=prompts_file_digest(prompts, WORLD_SIZE),
+                        background_dataset_id=prompt_bank.default_directory().name)
         manifest = {"pool_geometry": geometry, "dump_config": recorded}
         _check_request_config(options, manifest, performance=True)
-        with (
-            patch.object(public_cache, "ROOT", wd / "site"),
-            patch.object(public_cache, "model_revision", return_value="tested"),
-            patch.dict(os.environ, V41_EVAL_VERSION_MODE="fixed"),
-            patch.dict(globals(), {"snapshot_ready": Mock(return_value=True), "checkpoint_identity": Mock(return_value="id"),
-                                   "source_tree_identity": Mock(return_value="consumer")}),
-        ):
-            released = public_cache.snapshot("id")
-            local = Path(cfg["paths"]["snapshot_dir"])
-            capture = released / "manifest.json"
-            save_json(capture, dict(manifest, dump_config=dict(recorded, model_source_identity="producer")))
-            replay = dict(consumers={"tested": "consumer"}, manifest_sha256=hashlib.sha256(capture.read_bytes()).hexdigest())
-            with patch.object(public_cache, "catalog", return_value={"replay": replay}):
-                def choose(*flags, perf_only=True):
-                    return _snapshot_input(parser.parse_args(["perf", *flags]), cfg, wd, wd, perf_only=perf_only)
-
-                assert choose() == released and choose(perf_only=False) == local
-                assert choose("--snapshot-dir", str(local)) == local
-                assert not _compatible_snapshot(local, load_json(capture), wd)
-                with patch.object(public_cache, "model_revision", return_value="untested"):
-                    assert choose() == local
-                    with patch.dict(os.environ, V41_EVAL_VERSION_MODE="latest"):
-                        assert choose() == released and choose(perf_only=False) == local
-                        with patch.dict(globals(), {"source_tree_identity": Mock(return_value="different")}):
-                            assert choose() == local
-                        with patch.object(public_cache, "model_revision", return_value=None):
-                            assert choose() == local
-                        assert not _compatible_snapshot(released, {}, wd)
-                capture.write_bytes(capture.read_bytes() + b" ")
-                assert choose() == local
+        with check.assertRaises(ValueError):
+            _check_request_config(cfg["dump"], manifest, performance=True)
+        with patch.object(public_cache, "catalog", return_value={"replay": {"consumers": {"tested": "consumer"}}}):
+            with patch.object(public_cache, "model_revision", return_value="untested"):
+                with patch.dict(os.environ, V41_EVAL_VERSION_MODE="fixed"):
+                    assert not public_cache.verified_consumer("consumer")
+                with patch.dict(os.environ, V41_EVAL_VERSION_MODE="latest"):
+                    assert public_cache.verified_consumer("consumer")
+                    assert not public_cache.verified_consumer("different")
         prompts.write_text("Request C\n", encoding="utf-8")
         with check.assertRaises(ValueError):
             _check_request_config(options, manifest, performance=True)
@@ -3965,7 +3986,7 @@ def _test_evaluation_pipeline() -> None:
             marker.touch()
             args = parser.parse_args(["run", *common, "--skip-prepare", "--dump-if-missing", "--prompts-file", str(prompts)])
             with patch.object(subprocess, "run") as sub, patch.dict(globals(), {
-                "run_accuracy_eval": Mock(), "EP8_PROMPTS": wd / "missing-ep8-prompts.txt",
+                "run_accuracy_eval": Mock(),
             }):
                 assert _cmd_run(args) == 0 and not run_accuracy_eval.called
                 sub.assert_called_once()
@@ -4038,6 +4059,7 @@ def _cmd_init_config(args: argparse.Namespace) -> int:
         model_dir=args.model_dir,
         workdir=args.workdir,
         serving_dir=args.serving_dir,
+        dataset_dir=args.dataset_dir,
     )
     tpl["version_mode"] = version_mode(args, {})
     tpl["pins"] = resolve_pins(args, {})
@@ -4169,13 +4191,8 @@ def _cmd_dump(args: argparse.Namespace) -> int:
     cfg_file = _load_optional_config(args.config)
     paths_cfg = cfg_file.get("paths", {})
     hw_cfg = cfg_file.get("hardware", {})
-    dump_cfg = cfg_file.get("dump", {})
-
     mdir = Path(args.model_dir or paths_cfg.get("model_dir") or default_model_dir()).resolve()
     wd = Path(args.workdir or paths_cfg.get("workdir") or default_workdir()).resolve()
-    dataset_dir = getattr(args, "dataset_dir", None)
-    if dataset_dir and (args.ep8_perf or args.prompts_file or args.sample_question or args.question_only):
-        raise ValueError("--dataset-dir cannot be combined with other prompt options")
     if args.ep8_perf:
         if (args.question_only or args.sample_question or args.prompts_file
                 or args.requests_per_rank not in (None, EP8_SOURCE_REQUESTS)
@@ -4188,6 +4205,9 @@ def _cmd_dump(args: argparse.Namespace) -> int:
             raise ValueError("Use a separate EP8 performance snapshot directory")
     elif args.ep8_prompts_file or args.ep8_snapshot_dir:
         raise ValueError("Use --ep8-perf with --ep8-prompts-file or --ep8-snapshot-dir")
+    else:
+        dump_cfg = _dump_options(args, cfg_file)
+    dataset_dir = dump_cfg.get("dataset_dir")
     sdir_raw = args.serving_dir or paths_cfg.get("serving_dir")
     sdir = Path(sdir_raw).resolve() if sdir_raw else default_serving_dir(wd)
     engram_mode = str(args.engram_mode or dump_cfg.get("engram_mode", DEFAULT_ENGRAM_MODE))
@@ -4205,16 +4225,14 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         return 0
 
     prompt_tokens = int(args.prompt_tokens if args.prompt_tokens is not None else dump_cfg.get("prompt_tokens", PERF_CONTEXT_TOKENS))
-    if dataset_dir and not args.output_dir:
-        raise ValueError("--dataset-dir requires an explicit private --output-dir for dump")
-    prompts_file = None if dataset_dir else args.prompts_file or dump_cfg.get("prompts_file")
+    prompts_file = dump_cfg.get("prompts_file")
+    configured = paths_cfg.get("snapshot_dir")
+    if configured and Path(configured).resolve() == wd / "snapshots" / "full_128k_r1":
+        configured = None
     out_dir = Path(
-        args.output_dir
-        or paths_cfg.get("snapshot_dir")
-        or (wd / "snapshots" / f"full_{prompt_tokens // 1024}k_r{args.requests_per_rank or dump_cfg.get('requests_per_rank', 1)}")
+        args.output_dir or configured or (wd / "snapshots" / f"full_{prompt_tokens // 1024}k_r{requests_per_rank}")
     ).resolve()
-    question = None if args.ep8_perf else (args.sample_question or os.environ.get("V41_EVAL_QUESTION")
-                                          or dump_cfg.get("sample_question"))
+    question = dump_cfg.get("sample_question")
     if question_only and not question:
         raise ValueError("--question-only requires --sample-question")
     if question_only and not args.output_dir:
@@ -4267,17 +4285,13 @@ def _cmd_accuracy(args: argparse.Namespace) -> int:
     snap = _snapshot_input(args, cfg_file, wd, mdir, perf_only=False)
 
     _check_accuracy_options(acc_cfg)
-    dump = cfg_file.get("dump", {})
+    dump = _dump_options(args, cfg_file)
     if not args.snapshot_dir and dump.get("question_only") and dump.get("sample_question"):
         snap = question_snapshot_dir(wd, dump["sample_question"])
-    captured = load_json(Path(snap) / "manifest.json")
-    if args.snapshot_dir and captured.get("dump_config", {}).get("question_only") and not dump.get("sample_question"):
-        dump = {k: v for k, v in dump.items() if k != "prompt_tokens"}
-    _check_request_config(dump, captured, performance=False)
     sdir = args.serving_dir or paths_cfg.get("serving_dir")
     bootstrap_python_paths(Path(sdir) if sdir else default_serving_dir(wd))
     res = run_accuracy_eval(
-        snapshot_dir=Path(snap),
+        snapshot_dir=Path(snap), request_config=dump,
         device=str(args.device or hw_cfg.get("devices", "0,1,2,3,4,5,6,7")),
         model_dir=mdir,
         workdir=wd,
@@ -4357,10 +4371,8 @@ def _cmd_perf(args: argparse.Namespace) -> int:
     LOG.detail("CONFIG", LOG.text(f"共 {len(cases)} 个性能用例，逐项核验输入和编译产物。",
                                   f"Checking inputs and compiled programs for {len(cases)} performance cases."))
     snapshots = {}
-    dataset_dir = _dump_options(args, config).get("dataset_dir")
-    if dataset_dir and (args.synthetic_kv or args.synthetic_weights or args.zero_engram
-                        or any(c.ep_mode == WORLD_SIZE for c in cases)):
-        raise ValueError("Dataset performance requires real equivalent-EP replay")
+    if args.dataset_dir and (args.synthetic_kv or args.synthetic_weights or args.zero_engram):
+        raise ValueError("Explicit dataset performance requires real inputs")
     if not args.synthetic_kv:
         if any(c.ep_mode != WORLD_SIZE for c in cases):
             shared = _snapshot_input(args, config, wd, mdir, perf_only=True)
@@ -4419,8 +4431,12 @@ def _cmd_perf(args: argparse.Namespace) -> int:
             import_site_program(artifact, case, optimize_host_orch=optimize)
         validate_artifact(artifact, case, optimize_host_orch=optimize)
         request = {**asdict(case), **options, "snapshot_dir": str(snap) if snap else None}
-        if dataset_dir:
-            request["dataset_dir"] = str(Path(dataset_dir).resolve())
+        if snap:
+            expected = snapshots[case.ep_mode == WORLD_SIZE][1]
+            if expected.get("dataset_dir"):
+                request["dataset_dir"] = str(Path(expected["dataset_dir"]).resolve())
+            else:
+                request["custom_prompt_sha256"] = load_json(snap / "manifest.json")["dump_config"]["prompt_sha256"]
         key = {
             **inputs, "request": dict(request, prepacked_dir=str(stable_root)), "routed": routed.get(profile),
             "artifact": hashlib.sha256((artifact / "manifest.json").read_bytes()).hexdigest(),
@@ -4596,8 +4612,12 @@ def _run_with_weights(args: argparse.Namespace, stack: ExitStack) -> int:
             flags = ["--output-dir", str(public_cache.private_output(path)), "-d", device]
             if args.engram_mode:
                 flags.extend(["--engram-mode", args.engram_mode])
+            if expected.get("dataset_dir"):
+                flags.extend(["--dataset-dir", str(Path(expected["dataset_dir"]).resolve())])
             if dedicated:
-                flags.extend(["--ep8-perf", "--ep8-prompts-file", str(expected["prompts_file"])])
+                flags.append("--ep8-perf")
+                if expected.get("prompts_file"):
+                    flags.extend(["--ep8-prompts-file", str(expected["prompts_file"])])
             else:
                 if args.prompts_file:
                     flags.extend(["--prompts-file", str(args.prompts_file.resolve())])
@@ -4627,7 +4647,7 @@ def _run_with_weights(args: argparse.Namespace, stack: ExitStack) -> int:
         LOG.detail("RUN", t("进入精度阶段，使用真实权重和自然接受策略。",
                             "Starting accuracy checks with real weights and natural acceptance."))
         acc_res = run_accuracy_eval(
-            snapshot_dir=snap_dir, device=device, model_dir=mdir, workdir=wd,
+            snapshot_dir=snap_dir, device=device, model_dir=mdir, workdir=wd, request_config=dump,
             output_dir=run_out_dir / "accuracy", prepacked_dir=args.prepacked_dir,
             lm_head_tp=acc_cfg.get("lm_head_tp"), engram_mode=args.engram_mode or acc_cfg.get("engram_mode"),
             max_steps=args.verify_steps if args.verify_steps is not None else acc_cfg.get("max_steps"),
@@ -4820,6 +4840,7 @@ def build_parser() -> argparse.ArgumentParser:
     # accuracy
     p_acc = sub.add_parser("accuracy", parents=[common], allow_abbrev=False, help=LOG.text("使用原生 EP8、关闭 EPLB 验证独立解码精度", "Verify standalone pypto-lib DSpark continuation (EP8, EPLB OFF)"))
     p_acc.add_argument("--config", type=Path, default=None)
+    p_acc.add_argument("--question-only", action="store_true", default=None, help=question_only_help)
     p_acc.add_argument("--snapshot-dir", type=Path, default=None)
     p_acc.add_argument("--model-dir", type=Path, default=None)
     p_acc.add_argument("--serving-dir", type=Path)
@@ -4919,8 +4940,11 @@ def build_parser() -> argparse.ArgumentParser:
         command.add_argument("--ep8-snapshot-dir", type=Path, help=LOG.text(
             "原生 EP8 性能快照目录", "Independent native EP8 performance snapshot directory",
         ))
-    for command in (p_dump, p_perf):
-        command.add_argument("--dataset-dir", type=Path, help="Use an immutable release of eight tokenized prompts")
+    for command in (p_init, p_doc, p_prep, p_dump, p_acc, p_perf, p_run):
+        command.add_argument("--dataset-dir", type=Path, help="Override the directory for the locked natural prompts")
+    for command in (p_acc, p_perf):
+        command.add_argument("--prompts-file", type=Path, help="Recheck an explicit custom capture against its questions")
+        command.add_argument("--sample-question", nargs="?", const=DEFAULT_SAMPLE_QUESTION)
     for command in (p_dump, p_perf, p_run):
         command.add_argument("--ep8-prompts-file", type=Path, help=LOG.text(
             "原生 EP8 性能专用的 64 条问题，每行一条。", "64 distinct native EP8 questions, one per line.",

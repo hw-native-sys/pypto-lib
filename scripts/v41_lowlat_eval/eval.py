@@ -26,6 +26,7 @@ if __name__ == "__main__" and not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     __package__ = "scripts.v41_lowlat_eval"
 
+from scripts.v41_dataset import dataset
 from scripts.v41_dspark_eval import versions
 
 from . import program
@@ -41,16 +42,24 @@ def _integers(value):
     return numbers
 
 
+def _dataset_directory(value):
+    directory = dataset.default_directory() if value is None else Path(value)
+    if not directory.is_absolute():
+        raise ValueError("Use an absolute path to the released prompt bank")
+    return directory
+
+
 def parser():
     cli = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     commands = cli.add_subparsers(dest="command", required=True)
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--workdir", type=Path, default=Path("build_output/v41_lowlat_eval"))
     common.set_defaults(lowlat=True)
-    common.add_argument("--dataset-dir", type=Path, help="Use approved real KV from a fixed token dataset")
     versions.add_mode_arg(common)
     commands.add_parser("sync", parents=[common], help="Resolve the source lock and prepare checkouts")
 
+    common.add_argument("--dataset-dir", type=_dataset_directory, default=dataset.default_directory(),
+                        help="Absolute copy of the locked natural prompts (default: shared release)")
     common.add_argument("--warmup", type=int, help="Warmup steps, default 10")
     common.add_argument("--rounds", type=int, help="Measured steps, default 100")
     prep = commands.add_parser("prepare", parents=[common], help="Convert inputs and prebuild on CPU")
@@ -60,9 +69,9 @@ def parser():
     prep.add_argument("--weights-dir", type=Path, default=os.getenv("V41_LOWLAT_WEIGHTS"), help="Offline TP8 pack")
     prep.add_argument("--routed-layout", choices=("nz", "native"), help="Default nz in latest, native in fixed")
     prep.add_argument("--checkpoint", type=Path, help="Original checkpoint including both full Engram banks")
-    prep.add_argument("--snapshot-dir", action="append", type=Path, help="One independent real capture per context")
+    prep.add_argument("--snapshot-dir", action="append", type=Path, help="Confirm the locked KV path per context")
     prep.add_argument("--rank", type=_integers, help="Source ranks, replayed separately. Default 0")
-    prep.add_argument("--request", type=int, default=0, help="Local request on the selected source rank")
+    prep.add_argument("--request", type=int, default=0, choices=(0,), help="One prompt per source rank")
     prep.add_argument("--warm-cache", action="store_true", help="Read weight files before device allocation")
     for name in ("run", "perf"):
         run = commands.add_parser(name, parents=[common], allow_abbrev=False,
@@ -77,6 +86,7 @@ def parser():
     report = commands.add_parser("report", help="Regenerate reports from raw result JSON without an NPU")
     report.add_argument("results", type=Path, nargs="+", help="Results directories or results.json files")
     report.add_argument("--output-dir", type=Path, required=True)
+    report.add_argument("--archive", action="store_true", help="Read pre-dataset results separately, offline only")
     report.add_argument("--lang", choices=("zh", "en"), default="zh")
     return cli
 
@@ -122,39 +132,17 @@ def _sizes(args, defaults):
 
 
 def _snapshots(args, work, identity):
-    from scripts.v41_dspark_eval.public_cache import ROOT as site
+    """Never source KV from an existing work directory or an unreviewed capture."""
+    from scripts.v41_dspark_eval.dataset_kv import verified_snapshot
 
     contexts = args.contexts or CONTEXTS
     if not set(contexts) <= set(CONTEXTS):
         raise ValueError("Use 16384 and/or 131072 for --contexts")
-    paths = {}
-    if dataset_dir := getattr(args, "dataset_dir", None):
-        from scripts.v41_dspark_eval.dataset_kv import verified_snapshot
-
-        selected = [verified_snapshot(dataset_dir, identity, length)[0] for length in contexts]
-        if args.snapshot_dir and set(selected) != {p.resolve() for p in args.snapshot_dir}:
-            raise ValueError("Dataset and explicit TP8 snapshot paths disagree")
-        return selected
-    if args.snapshot_dir:
-        for path in args.snapshot_dir:
-            length = json.loads((path / "manifest.json").read_text())["pool_geometry"]["prompt_tokens"]
-            if length not in CONTEXTS or length in paths:
-                raise ValueError("Provide one independent real snapshot per context (16K and/or 128K)")
-            paths[length] = path.resolve()
-        if args.contexts and set(contexts) != set(paths):
-            raise ValueError("--contexts must match the explicit snapshots")
-        return [paths[n] for n in contexts if n in paths]
-    for length in contexts:
-        name = f"full_{length // 1024}k_r1"
-        path = work / "snapshots" / name
-        if not path.exists():
-            path = site / "snapshots" / identity / name
-        if not (path / "manifest.json").is_file():
-            raise FileNotFoundError(f"Missing real {length}-token snapshot. Capture it separately and use --snapshot-dir")
-        if json.loads((path / "manifest.json").read_text())["pool_geometry"]["prompt_tokens"] != length:
-            raise ValueError(f"Wrong context length in {path}")
-        paths[length] = path
-    return list(paths.values())
+    directory = _dataset_directory(args.dataset_dir)
+    selected = [verified_snapshot(directory, identity, length)[0] for length in contexts]
+    if args.snapshot_dir and (len(args.snapshot_dir) != len(selected) or set(args.snapshot_dir) != set(selected)):
+        raise ValueError("Explicit TP8 snapshots must match the locked paths for the selected contexts")
+    return selected
 
 
 def _prepare(args):
@@ -192,19 +180,16 @@ def _prepare(args):
     plan["weight_id"] = pack.identity
     plan["pack_checkpoint_bound"] = pack.checkpoint_bound
     plan["converter"] = _sha(Path(__file__).with_name("snapshot.py"))
+    plan["dataset_id"] = dataset.default_directory().name
     if not pack.checkpoint_bound:
         print("Legacy v1 pack records a checkpoint path only. Use pack --verify-only to check source samples.")
     for directory, rank in product(_snapshots(args, work, identity), args.rank or (0,)):
         config = json.loads((directory / "manifest.json").read_bytes())["dump_config"]
-        if bool(config.get("dataset_id")) != bool(getattr(args, "dataset_dir", None)):
-            raise ValueError("Dataset snapshots require --dataset-dir")
         case = prepare_snapshot(directory, rank=rank, request=args.request, steps=steps)
         metadata = case["metadata"]
-        if config.get("dataset_id"):
-            if plan.setdefault("dataset_id", config["dataset_id"]) != config["dataset_id"]:
-                raise ValueError("Mixed TP8 prompt datasets")
-            metadata.update(dataset_id=config["dataset_id"], prompt_sha256=config["prompt_sha256"],
-                            capture_pins=config["capture_pins"], serving_build=config["serving_build"])
+        metadata.update(dataset_id=config["dataset_id"], prompt_sha256=config["prompt_sha256"],
+                        capture_pins=config["capture_pins"], serving_build=config["serving_build"])
+        dataset.check_capture(metadata, metadata["prompt_tokens"], producer=True)
         if metadata["checkpoint_identity"] != identity:
             raise ValueError("Snapshot and lowlat weights refer to different checkpoints")
         if any((metadata["snapshot_id"], rank) == (saved["snapshot_id"], saved["rank"]) for saved in plan["cases"]):
@@ -271,16 +256,24 @@ def _load_cases(args, work, plan, model):
     return cases
 
 
-def _check_dataset_plan(plan, directory):
-    if not directory:
-        if plan.get("dataset_id") or any(case.get("dataset_id") for case in plan["cases"]):
-            raise ValueError("Prepared TP8 dataset requires --dataset-dir")
-        return
+def _check_dataset_plan(plan, directory=None):
     from scripts.v41_dspark_eval.dataset_kv import verified_snapshot
 
+    directory = _dataset_directory(directory)
+    if plan.get("dataset_id") != dataset.default_directory().name or not plan.get("cases"):
+        raise ValueError("Expected the released TP8 prompt dataset. Rerun prepare")
+    verified = {}
+    seen = set()
     for case in plan["cases"]:
-        _, checked = verified_snapshot(directory, plan["checkpoint_identity"], case["prompt_tokens"])
-        if plan.get("dataset_id") != checked["dataset_id"] or any(
+        length, rank, request = case.get("prompt_tokens"), case.get("rank"), case.get("request")
+        if (type(length) is not int or length not in CONTEXTS or type(rank) is not int or not 0 <= rank < TP
+                or type(request) is not int or request != 0 or (length, rank) in seen):
+            raise ValueError("Expected distinct TP8 dataset cases with one request per rank")
+        seen.add((length, rank))
+        if length not in verified:
+            _, verified[length] = verified_snapshot(directory, plan["checkpoint_identity"], length)
+        checked = verified[length]
+        if plan["dataset_id"] != checked["dataset_id"] or any(
             case.get(key) != checked[key]
             for key in ("dataset_id", "prompt_sha256", "snapshot_id", "checkpoint_identity",
                         "capture_pins", "serving_build", "model_source_identity")
@@ -358,8 +351,8 @@ def _run(args):
     return _report(output, records, args.lang)
 
 
-def _report(output, records, lang):
-    write_report(output, records, lang)
+def _report(output, records, lang, *, archive=False):
+    write_report(output, records, lang, archive=archive)
     print((output / "report.md").read_text(encoding="utf-8"))
     print(f"Report · {output / 'report.md'}")
     return int(any((row["accuracy"] is not None and not row["accuracy"]["passed"])
@@ -384,7 +377,7 @@ def main(argv=None):
             if not isinstance(rows, list) or not rows:
                 raise ValueError(f"Expected a nonempty list of lowlat results in {path}")
             records.extend(rows)
-        return _report(args.output_dir, records, args.lang)
+        return _report(args.output_dir, records, args.lang, archive=args.archive)
     return _run(args)
 
 

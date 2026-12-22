@@ -15,6 +15,7 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import struct
 
 from scripts.v41_dspark_eval import public_cache
 
@@ -28,7 +29,7 @@ def _digest(value):
     return value
 
 
-def dataset(directory, length):
+def dataset(directory, length, *, requests_per_rank=1):
     from scripts.v41_dataset.dataset import load
 
     if length not in LENGTHS:
@@ -44,7 +45,23 @@ def dataset(directory, length):
             json.dumps(prompt, separators=(",", ":")).encode()
         ).hexdigest() != _digest(digest):
             raise ValueError("Dataset prompt differs from the selected token sequence")
-    return result
+    if type(requests_per_rank) is not int or not 1 <= requests_per_rank <= 16:
+        raise ValueError("Expected 1 to 16 requests per rank")
+    if requests_per_rank == 1:
+        return result
+
+    # Serving enumerates local slots before ranks. Preserve the rank's
+    # standard request in slot zero and give EP8 all eight distinct books.
+    order = [(rank + slot) % 8 for rank in range(8) for slot in range(requests_per_rank)]
+    rows = [struct.pack(f"<{length}i", *prompt) for prompt in result["prompts"]]
+    digest = hashlib.sha256()
+    for index in order:
+        digest.update(rows[index])
+    expanded = dict(result, prompt_sha256=digest.hexdigest())
+    for key in ("prompts", "hashes", "questions", "answers"):
+        if key in result:
+            expanded[key] = [result[key][i] for i in order]
+    return expanded
 
 
 def binding(data):
@@ -52,9 +69,9 @@ def binding(data):
                 prompt_hashes=data["hashes"], tokenizer_sha256=data["tokenizer_sha256"])
 
 
-def capture_inputs(directory, length, output, *, resumable):
+def capture_inputs(directory, length, output, *, resumable, requests_per_rank=1):
     """Use a fresh private output, or resume exactly the same prompt set."""
-    data = dataset(directory, length)
+    data = dataset(directory, length, requests_per_rank=requests_per_rank)
     out = public_cache.private_output(Path(output).resolve())
     if out.is_relative_to(Path(directory).resolve()):
         raise ValueError("Cannot write a serving snapshot into the dataset")

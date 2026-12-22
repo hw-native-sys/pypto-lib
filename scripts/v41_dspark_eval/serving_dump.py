@@ -259,6 +259,25 @@ def _sample_prompt(
     }
 
 
+def _book_backgrounds(tokenizer: Any) -> list[list[int]]:
+    """Remove the stock chat and question before adding an explicit custom question."""
+    from scripts.v41_dataset import dataset
+
+    directory = dataset.default_directory()
+    rows = dataset.release()["contexts"]["131072"]["rows"]
+    backgrounds = []
+    for row in rows:
+        path = directory / "131072" / (row["id"] + ".txt")
+        raw = path.read_bytes()
+        if path.is_symlink() or hashlib.sha256(raw).hexdigest() != row["text_sha256"]:
+            raise ValueError(f"Unverified book excerpt: {path.name}")
+        body, separator, _ = raw.decode("utf-8").rpartition("\n\n")
+        if not separator or not body.startswith(dataset.BEGIN):
+            raise ValueError("Invalid chat template in custom prompt source")
+        backgrounds.append(list(tokenizer.encode(body.removeprefix(dataset.BEGIN) + "\n\n")))
+    return backgrounds
+
+
 def _make_custom_prompts(
     tokenizer: Any,
     *,
@@ -266,63 +285,28 @@ def _make_custom_prompts(
     prompt_tokens: int,
     prompts_file: Path | None = None,
     request_lines: tuple[str, ...] = (),
+    backgrounds: list[list[int]] | None = None,
 ) -> list[list[int]]:
-    """Build deterministic real-tokenized prompt sequences of exact length ``prompt_tokens``."""
-    base_texts = [
-        (
-            "You are a senior systems and machine learning engineer analyzing sparse mixture-of-experts "
-            "transformers and speculative decoding on Ascend NPU accelerators. Explain step by step how "
-            "key-value cache compression, sliding-window attention, hyper-connections, and Markov draft "
-            "proposals interact during long-context autoregressive decoding. Include concrete mathematical "
-            "definitions, memory bandwidth calculations, and synchronization invariants.\n\n"
-        ),
-        (
-            "In distributed deep learning inference, expert parallelism partitions routed feed-forward "
-            "experts across accelerator cards while data parallelism shards independent user requests. "
-            "When expert load balancing introduces redundant physical replicas for hot experts, each rank "
-            "maintains a logical-to-physical mapping table and replica counts per layer. Analyze the "
-            "communication volume and tail latency behavior across batch sizes from 8 to 256.\n\n"
-        ),
-        (
-            "Write a comprehensive technical monograph covering modern compiler design for tile-based "
-            "matrix multiplication engines, double-buffered DMA pipelines, explicit event synchronization, "
-            "block-scaled MXFP4 and MXFP8 quantization formats, and deterministic rejection sampling for "
-            "multi-token speculative verification.\n\n"
-        ),
-        (
-            "Derive the rotary positional embedding equations with YaRN context extension up to one "
-            "million tokens, contrasting full compressed attention layers against local sliding-window "
-            "attention layers and analyzing numerical stability under bfloat16 and float32 accumulation.\n\n"
-        ),
-    ]
+    """Build explicit custom questions from real book excerpts, without synthetic padding."""
     if prompts_file is not None:
         request_lines, _ = _read_prompts_file(prompts_file, num_requests)
     questions = [_question_tokens(tokenizer, line, prompt_tokens) for line in request_lines]
-
-    backend = getattr(tokenizer, "tokenizer", tokenizer)
-    backend = getattr(backend, "_tokenizer", backend)
-    backend = getattr(backend, "backend_tokenizer", backend)
+    if backgrounds is None:
+        backgrounds = _book_backgrounds(tokenizer)
 
     sequences: list[list[int]] = []
     for i in range(num_requests):
         head, tail = questions[i % len(questions)] if questions else ([], [])
-        background_tokens = prompt_tokens - len(head) - len(tail)
-        text = base_texts[i % len(base_texts)]
-        header = f"[Eval Request #{i} | Context={prompt_tokens} tokens]\n"
-        enc = backend.encode(header + text)
-        ids = list(enc.ids if hasattr(enc, "ids") else enc)
-        if not ids:
-            raise ValueError("Tokenizer produced empty prompt")
-        out = list(ids)
-        chunk_idx = 1
-        while len(out) < background_tokens:
-            sep = backend.encode(
-                f"\n--- Section {i}.{chunk_idx} ---\n" + base_texts[(i + chunk_idx) % len(base_texts)]
-            )
-            sep_ids = list(sep.ids if hasattr(sep, "ids") else sep)
-            out.extend(sep_ids)
-            chunk_idx += 1
-        sequences.append(head + out[:background_tokens] + tail)
+        budget = prompt_tokens - len(head) - len(tail)
+        context = []
+        for j in range(len(backgrounds)):
+            text = backgrounds[(i + j) % len(backgrounds)]
+            context.extend(text[:budget - len(context)])
+            if len(context) == budget:
+                break
+        if len(context) != budget:
+            raise ValueError("Custom prompt exceeds the available book excerpts")
+        sequences.append(head + context + tail)
     return sequences
 
 
@@ -348,7 +332,8 @@ def _test_custom_prompts() -> None:
     check.assertEqual(prompts_file_digest(path, 3), hashlib.sha256(raw).hexdigest())
     check.assertIsNone(prompts_file_digest(None, 3))
     check.assertEqual(bytes(_chat_tokens(tok, "A question")), b"A question<assistant>")
-    prompts = _make_custom_prompts(tok, num_requests=3, prompt_tokens=512, prompts_file=path)
+    prompts = _make_custom_prompts(tok, num_requests=3, prompt_tokens=512, prompts_file=path,
+                                   backgrounds=[[65] * 250, [66] * 260, [67] * 300])
     for ids, question, other in zip(
         prompts, ("Request-A", "第二个问题", "Request-A"), ("第二个问题", "Request-A", "第二个问题"), strict=True,
     ):
@@ -1147,12 +1132,17 @@ def run_serving_dump(
         raise ValueError("--prompts-file and --sample-question cannot be combined")
     total_reqs = WORLD_SIZE * requests_per_rank
     dataset = None
+    if dataset_dir is None and prompts_file is None and sample_question is None and not question_only:
+        from scripts.v41_dataset.dataset import default_directory
+
+        dataset_dir = default_directory()
     if dataset_dir is not None:
         from scripts.v41_dspark_eval.dataset_kv import capture_inputs
 
-        if prompts_file is not None or sample_question is not None or question_only or requests_per_rank != 1:
-            raise ValueError("Dataset capture needs exactly one dataset prompt per rank")
-        dataset = capture_inputs(dataset_dir, prompt_tokens, output_dir, resumable=resumable)
+        if prompts_file is not None or sample_question is not None or question_only:
+            raise ValueError("Cannot combine the dataset with custom questions")
+        dataset = capture_inputs(dataset_dir, prompt_tokens, output_dir, resumable=resumable,
+                                 requests_per_rank=requests_per_rank)
     request_lines, file_digest = _read_prompts_file(prompts_file, total_reqs)
     if warmup_steps < 0 or not math.isfinite(max_wall_sec) or max_wall_sec < 0:
         raise ValueError("Warmup steps and wall time must be nonnegative")
@@ -1163,6 +1153,8 @@ def run_serving_dump(
     t_run_start = time.perf_counter()
     wd = (workdir or default_workdir()).resolve()
     mdir = (model_dir or default_model_dir()).resolve()
+    if dataset is not None and hashlib.sha256((mdir / "tokenizer.json").read_bytes()).hexdigest() != dataset["tokenizer_sha256"]:
+        raise ValueError("Checkpoint tokenizer differs from the natural prompt release")
     out_dir = Path(output_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     pp_dir = prepacked_dir.resolve() if prepacked_dir is not None else (wd / "prepacked")
@@ -1378,6 +1370,10 @@ def run_serving_dump(
                 from scripts.v41_dspark_eval.dataset_kv import capture_metadata
 
                 dump_config.update(capture_metadata(dataset, dump_config))
+            elif not question_only:
+                from scripts.v41_dataset.dataset import default_directory
+
+                dump_config["background_dataset_id"] = default_directory().name
             resume_start = 0
             pool_generation = 0
             if resumable and ckpt_meta_path.is_file():

@@ -12,7 +12,8 @@ distinguishes the decode components from the producer of the real KV.
 
 Store `fixed` or `latest` in the host's private `version-mode` file to
 select a deployment. An explicit `--version-mode` overrides it. Fixed mode
-keeps the original separate environments and skips the upstream sync.
+keeps the pinned component environments and skips upstream sync.
+Both modes require the same [natural input release](../v41_dataset/README.md).
 A failed sync stops both tracking jobs. Later failures affect only the
 suite that failed and leave its previous measurement visible.
 
@@ -20,6 +21,16 @@ suite that failed and leave its previous measurement visible.
 |---|---|---|
 | Throughput | 128K, equivalent EP64, balanced EPLB, K=3, 3.5 tokens per step, B8/16/32/64/128/256 per card, 3+10 steps | Minimum per-rank median. Rates use this Device wall time. The raw suite report also shows slowest-rank results. |
 | Lowlat | TP8, batch one, 16K and 128K with separate real snapshots, K=7, fixed five tokens, 10+100 steps | Minimum per-rank median. Group TPOT uses the sum of step maxima divided by 500 tokens. |
+
+## Natural input baseline
+
+The daily comments and raw reports identify the natural-language release.
+Throughput uses all eight requests at 128K. TP8 selects rank 0, request 0
+at 16K and 128K. Old prompt files, previously converted TP8 plans and
+measurements without a matching dataset and snapshot identity are
+ineligible for this baseline. Keep historical reports separate.
+Each preflight checks the manifest and the appropriate private plan or
+configuration against the [Serving lock](../v41_dspark_eval/snapshot_lock.json).
 
 ## Host swimlanes and gaps between decode steps
 
@@ -76,8 +87,9 @@ to use the original tracking checkout and its compiled programs.
 Install [sync.sh](sync.sh) at `tracking/sync.sh`. The local `site.sh`
 sets `TRACK`, `DRIVER`, `V41_DRIVER_SHA`, the throughput workspace `D`,
 its CLI `E`, the build root `BASE`, `V41_EVAL_SOURCES`, CANN and a trusted
-Python 3.11 `V41_SEED_VENV`. The site-specific `select.py` reads the
-checked `resolved.json` and writes `resolved.sh` with the selected
+Python 3.11 `V41_SEED_VENV`. The [input selector](select_run.py) reads the checked `resolved.json`,
+`tracking/inputs.json` and the local throughput configuration. It binds
+the approved release and writes `resolved.sh` with the selected
 `PYPTO_SRC`, `SIMPLER_ROOT`, `PTO_ISA_ROOT` and `PTOAS_ROOT` plus the
 workload input paths and per-suite configuration.
 The sync script checks the checkout, runs
@@ -88,20 +100,16 @@ under `tracking/`, `prepare.sh` checks the public inputs and prepares the
 matching programs on CPU. Site adapters supply paths, CANN and the
 preinstalled Python dependencies. `versions.json` records the lock, driver,
 capture and build information for verification before publication.
-The following legacy adapters remain available in fixed mode.
 
-For the fixed EP64 job `throughput/replay/` is a detached checkout with exactly
-one entry added to the performance KV catalog of `throughput/driver/`. Its
-consumer source hash and the existing capture SHA-256 are checked at runtime.
-`replay-provenance.json` records the independent capture and decode revisions.
-The report includes the one-line patch for audit. Accuracy checks still
-require a capture from the selected model.
-
-The lowlat deployment keeps the model tree and the locked Simpler revision.
-The driver supplies a deterministic per-layout outer calendar key for the
-pinned PyPTO version. Default A5 calendar PGO stays enabled. The 16K and
-128K requests use different keys. The report records the driver commit
-and includes its source patch.
+Run the scheduler and publisher from the same clean checkout as the
+release locks. For a private `bin/` deployment, link the entry points to
+that checkout so its `scripts/v41_dataset/` and snapshot lock stay together.
+Each site's `versions.json` must include the fields returned by
+`reports.input_versions(suite)`, derived from the immutable release.
+Check the actual inputs independently before recording them. A fixed
+deployment also needs a clean `driver/` with `driver.sha`, its own component
+metadata and the same natural KV inputs. Retire old site adapters that
+select prompt files or unversioned snapshots.
 
 The scripts under the state directory are trusted site adapters. On the
 deployment host the following interfaces are used.

@@ -22,6 +22,8 @@ from unittest.mock import patch
 
 import torch
 
+from scripts.v41_dataset import dataset
+from scripts.v41_dspark_eval import dataset_kv
 from scripts.v41_lowlat_eval import eval, validation
 from scripts.v41_lowlat_eval.test_report import _record
 
@@ -268,7 +270,9 @@ class DriverTest(unittest.TestCase):
         with contextlib.redirect_stderr(io.StringIO()):
             for args in (["prepare", "--ep-mode", "8"], ["run", "--device", "0,0"],
                          ["prepare", "--tp", "2"], ["prepare", "--tp", "4"], ["prepare", "--smoke"],
-                         ["accuracy"], ["prepare", "--contexts", "1,1"]):
+                         ["accuracy"], ["prepare", "--contexts", "1,1"], ["prepare", "--request", "1"],
+                         ["prepare", "--dataset-dir", "relative"], ["perf", "--dataset-dir", "relative"],
+                         ["run", "--dataset-dir", "relative"], ["perf", "--archive"]):
                 with self.assertRaises(SystemExit):
                     eval.parser().parse_args(args)
         for args in (["prepare", "--rounds", "0"], ["prepare", "--warmup", "0"]):
@@ -276,28 +280,78 @@ class DriverTest(unittest.TestCase):
                 eval.main(args)
 
     def test_context_selection_and_capture_identity(self):
-        with tempfile.TemporaryDirectory() as directory:
+        records = dataset.snapshot_records()
+        identity = records["16384"]["checkpoint_identity"]
+        paths = [dataset_kv.path_for(dataset.default_directory().name, identity, n) for n in eval.CONTEXTS]
+
+        def verified(directory, checkpoint, length):
+            self.assertEqual(directory, dataset.default_directory())
+            self.assertEqual(checkpoint, identity)
+            return paths[eval.CONTEXTS.index(length)], records[str(length)]
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(dataset_kv, "verified_snapshot", verified):
             root = Path(directory)
-            for n in (16384, 131072):
+            for n in eval.CONTEXTS:
                 path = root / "snapshots" / f"full_{n // 1024}k_r1"
                 path.mkdir(parents=True)
                 (path / "manifest.json").write_text(json.dumps({"pool_geometry": {"prompt_tokens": n}}))
             args = eval.parser().parse_args(["prepare"])
-            paths = eval._snapshots(args, root, "test")
-            self.assertEqual([p.name for p in paths], ["full_16k_r1", "full_128k_r1"])
+            self.assertEqual(eval._snapshots(args, root, identity), paths)
             args.snapshot_dir = paths[::-1]
-            self.assertEqual(eval._snapshots(args, root, "test"), paths)
+            self.assertEqual(eval._snapshots(args, root, identity), paths)
+            for invalid in ([paths[0], paths[0]], [paths[0], path], [*paths, paths[0]]):
+                args.snapshot_dir = invalid
+                with self.assertRaises(ValueError):
+                    eval._snapshots(args, root, identity)
+            args.snapshot_dir = None
             args.contexts = (4096,)
             with self.assertRaises(ValueError):
-                eval._snapshots(args, root, "test")
+                eval._snapshots(args, root, identity)
             args.contexts = (16384,)
+            self.assertEqual(eval._snapshots(args, root, identity), paths[:1])
             args.snapshot_dir = [paths[1]]
             with self.assertRaises(ValueError):
-                eval._snapshots(args, root, "test")
+                eval._snapshots(args, root, identity)
             args.snapshot_dir = None
-            (paths[0] / "manifest.json").write_bytes((paths[1] / "manifest.json").read_bytes())
-            with self.assertRaises(ValueError):
-                eval._snapshots(args, root, "test")
+            with patch.object(dataset_kv, "verified_snapshot", side_effect=FileNotFoundError):
+                with self.assertRaises(FileNotFoundError):
+                    eval._snapshots(args, root, identity)
+
+    def test_default_plan_has_no_legacy_fallback(self):
+        records = dataset.snapshot_records()
+        cases = [dict(records[str(n)], rank=0, request=0) for n in eval.CONTEXTS]
+        plan = dict(dataset_id=dataset.default_directory().name, checkpoint_identity=cases[0]["checkpoint_identity"],
+                    cases=cases + [dict(cases[0], rank=1)])
+        for command in ("prepare", "run", "perf"):
+            self.assertEqual(eval.parser().parse_args([command]).dataset_dir, dataset.default_directory())
+        with patch.object(dataset_kv, "verified_snapshot", side_effect=lambda d, c, n: (None, records[str(n)])) as verify:
+            eval._check_dataset_plan(plan)
+            self.assertEqual(verify.call_count, len(eval.CONTEXTS))
+            other = Path("/private/copy")
+            eval._check_dataset_plan(plan, other)
+            verify.assert_called_with(other, plan["checkpoint_identity"], 131072)
+            for key in ("prompt_sha256", "capture_pins", "snapshot_id", "checkpoint_identity",
+                        "dataset_id", "serving_build", "model_source_identity"):
+                wrong = [cases[0], dict(cases[1], **{key: "stale"})]
+                with self.subTest(field=key), self.assertRaises(ValueError):
+                    eval._check_dataset_plan(dict(plan, cases=wrong))
+            for row in (cases[0], dict(cases[1], request=1), dict(cases[1], rank=8)):
+                with self.assertRaisesRegex(ValueError, "distinct TP8"):
+                    eval._check_dataset_plan(dict(plan, cases=[cases[0], row]))
+        with self.assertRaisesRegex(ValueError, "Rerun prepare"):
+            eval._check_dataset_plan(dict(cases=cases))
+
+    def test_old_plan_fails_before_loading_the_model(self):
+        from scripts.v41_lowlat_eval.scenario import PLAN, scenario_fields
+
+        plan = dict(format=PLAN, **scenario_fields(), routed_layout="nz", engram_storage="device",
+                    warmup=10, rounds=100, cases=[dict(prompt_tokens=16384, snapshot_id="old")])
+        with tempfile.TemporaryDirectory() as directory, patch.object(eval, "_configure") as configure:
+            (Path(directory) / "plan.json").write_text(json.dumps(plan))
+            for command in ("run", "perf"):
+                with self.assertRaisesRegex(ValueError, "Rerun prepare"):
+                    eval.main([command, "--workdir", directory])
+            configure.assert_not_called()
 
     def test_report_returns_failure_when_reference_differs(self):
         with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
@@ -305,7 +359,9 @@ class DriverTest(unittest.TestCase):
             result = _record(stage="run")
             result["accuracy"] = dict(passed=False, matched=2, required=3, first_mismatch=2)
             (root / "results.json").write_text(json.dumps([result]))
-            self.assertEqual(eval.main(["report", directory, "--output-dir", directory]), 1)
+            with self.assertRaisesRegex(ValueError, "archive"):
+                eval.main(["report", directory, "--output-dir", directory])
+            self.assertEqual(eval.main(["report", directory, "--output-dir", directory, "--archive"]), 1)
             self.assertTrue((root / "report.csv").is_file())
 
     def test_replay_does_not_override_serving_failure(self):
@@ -314,15 +370,15 @@ class DriverTest(unittest.TestCase):
             result = _record(stage="run")
             result.update(step_digests=["1" * 64] * 3, replay_digests=["1" * 64] * 3)
             result["accuracy"] = dict(passed=False, matched=2, required=3, first_mismatch=2)
-            self.assertEqual(eval._report(root, [result], "en"), 1)
+            self.assertEqual(eval._report(root, [result], "en", archive=True), 1)
             self.assertIn("Fail 2/3, first mismatch 2 | Pass |", (root / "report.md").read_text())
             result["accuracy"] = dict(passed=True, matched=3, required=3, first_mismatch=None)
-            self.assertEqual(eval._report(root, [result], "en"), 0)
+            self.assertEqual(eval._report(root, [result], "en", archive=True), 0)
             result["replay_digests"][1] = "a" * 64
-            self.assertEqual(eval._report(root, [result], "en"), 1)
+            self.assertEqual(eval._report(root, [result], "en", archive=True), 1)
             result["replay_digests"].pop()
             with self.assertRaisesRegex(ValueError, "SHA-256"):
-                eval._report(root, [result], "en")
+                eval._report(root, [result], "en", archive=True)
 
     def test_exceeding_allocated_steps_fails_before_model_access(self):
         args = eval.parser().parse_args(["perf", "--rounds", "11"])
