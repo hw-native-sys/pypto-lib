@@ -8,8 +8,8 @@
 # -----------------------------------------------------------------------------------------------------------
 """Streaming radix TopK for target and Markov logits without NaNs.
 
-The merge keeps ties in page visitation order. The histogram also records
-unordered lanes, but this comparison path cannot issue the native NaN trap.
+The merge keeps ties in page visitation order. This opt-in path requires
+non-NaN logits because PyPTO cannot issue the native NaN trap here.
 """
 
 import pypto.language as pl
@@ -37,7 +37,6 @@ def _radix_threshold(
     high_count: pl.Tile[[BINS_TILE], pl.UINT16, pl.Mem.Vec],
 ):
     """Accumulate the high-byte histogram and refine the Kth value by three low-byte passes."""
-    nan_count = pl.tile.create([8], dtype=pl.INT32, target_memory=pl.Mem.Vec)
     byte_tile = pl.reinterpret_view(values, pl.UINT8)
     count = pl.tile.create([3 * BINS_TILE], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
     pivot_word = pl.tile.create([LANES_TILE], dtype=pl.INT32, target_memory=pl.Mem.Vec)
@@ -53,9 +52,6 @@ def _radix_threshold(
         first = (begin >> 8) * BINS_TILE
         chunks = (length - first + BINS_TILE - 1) >> 8
 
-        # Every NaN passes the unordered page filter, including in a short final page.
-        full = pl.reg.full_mask(lanes=LANES_TILE)
-        nan_mask = pl.reg.active_mask(0, lanes=LANES_TILE)
         accum = pl.reg.load(high_count, lanes=BINS_TILE)
         update_mask = pl.reg.full_mask(lanes=BINS_TILE)
         update_flip = pl.reg.broadcast(127, lanes=BINS_TILE, dtype=pl.UINT8)
@@ -66,16 +62,6 @@ def _radix_threshold(
             update_b = pl.reg.load(byte_tile, update_off + BINS_TILE, lanes=BINS_TILE)
             update_c = pl.reg.load(byte_tile, update_off + 2 * BINS_TILE, lanes=BINS_TILE)
             update_d = pl.reg.load(byte_tile, update_off + 3 * BINS_TILE, lanes=BINS_TILE)
-            score_a = pl.reg.interpret_cast(update_a, dtype=pl.FP32)
-            score_b = pl.reg.interpret_cast(update_b, dtype=pl.FP32)
-            score_c = pl.reg.interpret_cast(update_c, dtype=pl.FP32)
-            score_d = pl.reg.interpret_cast(update_d, dtype=pl.FP32)
-            invalid_a = pl.reg.compare(score_a, score_a, full, predicate="ne")
-            invalid_b = pl.reg.compare(score_b, score_b, full, predicate="ne")
-            invalid_c = pl.reg.compare(score_c, score_c, full, predicate="ne")
-            invalid_d = pl.reg.compare(score_d, score_d, full, predicate="ne")
-            invalid = pl.reg.mask_or(pl.reg.mask_or(invalid_a, invalid_b), pl.reg.mask_or(invalid_c, invalid_d))
-            nan_mask = pl.reg.mask_or(nan_mask, invalid)
             _even_ab, odd_ab = pl.reg.dintlv(update_a, update_b)
             _even_cd, odd_cd = pl.reg.dintlv(update_c, update_d)
             _byte_one, high_byte = pl.reg.dintlv(odd_ab, odd_cd)
@@ -83,8 +69,6 @@ def _radix_threshold(
             high_nonnegative = pl.reg.compares(high_signed, 0, update_mask, predicate="ge")
             high_digit = pl.reg.bitwise_xor(high_byte, update_flip, high_nonnegative, pmode="merge")
             accum = pl.reg.chist(accum, high_digit, update_mask)
-        any_nan = pl.reg.broadcast(1, nan_mask, lanes=LANES_TILE, dtype=pl.INT32)
-        _nan = pl.reg.store(nan_count, 0, pl.reg.reduce_sum(any_nan, full))
         bins_mask = pl.reg.full_mask(lanes=BINS_TILE)
         accum = pl.reg.minimums(accum, TOPK + 1, bins_mask)
         pl.reg.mem_bar("VLD_VST")
@@ -189,6 +173,17 @@ def _radix_threshold(
                     raw1_byte, _raw1_padding = pl.reg.dintlv(raw1_bits, raw1_bits)
                 else:
                     raw0_16 = raw_digit
+                    # A zero quota signals that no ties straddle the cutoff. The Kth value
+                    # must then be the first occurrence of this byte in ascending order.
+                    prev = pl.reg.adds(bucket16, -1, mask16)
+                    off16 = pl.reg.bitwise_and(prev, last16, mask16)
+                    use_high = pl.reg.compares(prev, 128, mask16, predicate="ge")
+                    previous = pl.reg.gather_lanes(pl.reg.select(use_high, high, low), off16)
+                    initial = pl.reg.compares(bucket16, 0, mask16, predicate="eq")
+                    smaller = pl.reg.select(initial, zero16, previous)
+                    first_rank = pl.reg.adds(smaller, 1, mask16)
+                    keep_all = pl.reg.compare(first_rank, sought16, mask16, predicate="eq")
+                    rank16 = pl.reg.select(keep_all, zero16, rank16)
         upper = pl.reg.bitwise_or(pl.reg.shift_lefts(raw3_16, 8, mask16), raw2_16, mask16)
         lower = pl.reg.bitwise_or(pl.reg.shift_lefts(raw1_16, 8, mask16), raw0_16, mask16)
         # Interleave the two halves of the pivot and zero-extend the remaining tie quota.
@@ -198,19 +193,18 @@ def _radix_threshold(
         quota = pl.reg.interpret_cast(quota_bits, dtype=pl.INT32)
         pivot_word = pl.reg.store(pivot_word, 0, threshold)
         rank_word = pl.reg.store(rank_word, 0, quota)
-    return pivot_word, rank_word, nan_count
+    return pivot_word, rank_word
 
 
 @pl.jit.inline(auto_scope=False)
-def _select_candidates(
+def _keep_candidates(
     values: pl.Tile[[CAPACITY_TILE], pl.FP32, pl.Mem.Vec],
     ids: pl.Tile[[CAPACITY_TILE], pl.INT32, pl.Mem.Vec],
     length: pl.Scalar[pl.INDEX],
-    begin: pl.Scalar[pl.INDEX],
-    high_count: pl.Tile[[BINS_TILE], pl.UINT16, pl.Mem.Vec],
+    pivot_word: pl.Tile[[LANES_TILE], pl.INT32, pl.Mem.Vec],
+    rank_word: pl.Tile[[LANES_TILE], pl.INT32, pl.Mem.Vec],
+    keep_all: pl.constexpr,
 ):
-    """Keep all larger values and the first remaining ties in visitation order."""
-    pivot_word, rank_word, nan_count = _radix_threshold(values, length, begin, high_count)
     positions = pl.tile.create([TOPK], dtype=pl.UINT32, target_memory=pl.Mem.Vec)
     with pl.reg_scope(auto_sync=False):
         full = pl.reg.full_mask(lanes=LANES_TILE)
@@ -223,23 +217,36 @@ def _select_candidates(
         stream = pl.reg.squeeze_store_init(positions)
         chunks = (length + LANES_TILE - 1) >> 6
         indices = pl.reg.index_gen(0, lanes=LANES_TILE, dtype=pl.INT32)
-        for chunk, (state, seen, index) in pl.range(chunks, init_values=(stream, zero, indices)):
-            off = chunk * LANES_TILE
-            active = pl.reg.compares(index, pl.cast(length, pl.INT32), full, predicate="lt")
-            data = pl.reg.load(values, off, lanes=LANES_TILE)
-            bits = pl.reg.interpret_cast(data, dtype=pl.INT32)
-            key = pl.reg.bitwise_xor(bits, flip, active)
-            greater = pl.reg.compare(key, limit, active, predicate="gt")
-            equal = pl.reg.compare(key, limit, active, predicate="eq")
-            prefix = pl.reg.mask_prefix_sum(equal)
-            inclusive = pl.reg.select(equal, pl.reg.adds(prefix, 1, full), prefix)
-            running = pl.reg.add(seen, inclusive, full)
-            take_tie = pl.reg.compare(quota, running, equal, predicate="ge")
-            keep = pl.reg.mask_or(greater, take_tie, active)
-            pos = pl.reg.interpret_cast(index, dtype=pl.UINT32)
-            updated = pl.reg.squeeze_store_step(state, positions, pos, keep)
-            next_index = pl.reg.adds(index, LANES_TILE, full)
-            done, _seen, _last_index = pl.yield_(updated, pl.reg.duplicate_highest(running), next_index)
+        if keep_all:
+            for chunk, (state, index) in pl.range(chunks, init_values=(stream, indices)):
+                off = chunk * LANES_TILE
+                active = pl.reg.compares(index, pl.cast(length, pl.INT32), full, predicate="lt")
+                data = pl.reg.load(values, off, lanes=LANES_TILE)
+                bits = pl.reg.interpret_cast(data, dtype=pl.INT32)
+                key = pl.reg.bitwise_xor(bits, flip, active)
+                keep = pl.reg.compare(key, limit, active, predicate="ge")
+                pos = pl.reg.interpret_cast(index, dtype=pl.UINT32)
+                updated = pl.reg.squeeze_store_step(state, positions, pos, keep)
+                next_index = pl.reg.adds(index, LANES_TILE, full)
+                done, _last_index = pl.yield_(updated, next_index)
+        else:
+            for chunk, (state, seen, index) in pl.range(chunks, init_values=(stream, zero, indices)):
+                off = chunk * LANES_TILE
+                active = pl.reg.compares(index, pl.cast(length, pl.INT32), full, predicate="lt")
+                data = pl.reg.load(values, off, lanes=LANES_TILE)
+                bits = pl.reg.interpret_cast(data, dtype=pl.INT32)
+                key = pl.reg.bitwise_xor(bits, flip, active)
+                greater = pl.reg.compare(key, limit, active, predicate="gt")
+                equal = pl.reg.compare(key, limit, active, predicate="eq")
+                prefix = pl.reg.mask_prefix_sum(equal)
+                inclusive = pl.reg.select(equal, pl.reg.adds(prefix, 1, full), prefix)
+                running = pl.reg.add(seen, inclusive, full)
+                take_tie = pl.reg.compare(quota, running, equal, predicate="ge")
+                keep = pl.reg.mask_or(greater, take_tie, active)
+                pos = pl.reg.interpret_cast(index, dtype=pl.UINT32)
+                updated = pl.reg.squeeze_store_step(state, positions, pos, keep)
+                next_index = pl.reg.adds(index, LANES_TILE, full)
+                done, _seen, _last_index = pl.yield_(updated, pl.reg.duplicate_highest(running), next_index)
         selected = pl.reg.squeeze_store_flush(done, positions)
         pl.reg.mem_bar("VST_VLD")
         # Positions increase monotonically, so every read precedes its in-place overwrite.
@@ -250,7 +257,24 @@ def _select_candidates(
             selected_id = pl.reg.gather(ids, selected_pos, full)
             _values = pl.reg.store(values, start, selected_val)
             _ids = pl.reg.store(ids, start, selected_id)
-    return pl.tile.read(pivot_word, [0]), pl.tile.read(nan_count, [0])
+    return values, ids
+
+
+@pl.jit.inline(auto_scope=False)
+def _select_candidates(
+    values: pl.Tile[[CAPACITY_TILE], pl.FP32, pl.Mem.Vec],
+    ids: pl.Tile[[CAPACITY_TILE], pl.INT32, pl.Mem.Vec],
+    length: pl.Scalar[pl.INDEX],
+    begin: pl.Scalar[pl.INDEX],
+    high_count: pl.Tile[[BINS_TILE], pl.UINT16, pl.Mem.Vec],
+):
+    """Keep all larger values and the first remaining ties in visitation order."""
+    pivot_word, rank_word = _radix_threshold(values, length, begin, high_count)
+    if pl.tile.read(rank_word, [0]) == 0:
+        values, ids = _keep_candidates(values, ids, length, pivot_word, rank_word, True)
+    else:
+        values, ids = _keep_candidates(values, ids, length, pivot_word, rank_word, False)
+    return pl.tile.read(pivot_word, [0])
 
 
 @pl.jit.inline(auto_scope=False)
@@ -273,16 +297,15 @@ def _append_block(
         bits = pl.reg.broadcast(threshold, lanes=LANES_TILE, dtype=pl.INT32)
         cut = pl.reg.interpret_cast(bits, dtype=pl.FP32)
         stream = pl.reg.squeeze_store_init(positions, offset=length)
-        for chunk, (state,) in pl.range(count >> 6, init_values=(stream,)):
+        indices = pl.reg.index_gen(0, lanes=LANES_TILE, dtype=pl.INT32)
+        for chunk, (state, index) in pl.range(count >> 6, init_values=(stream, indices)):
             start = chunk * LANES_TILE
             data = pl.reg.load(stage, start, lanes=LANES_TILE)
             full = pl.reg.full_mask(lanes=LANES_TILE)
-            below = pl.reg.compare(data, cut, full, predicate="le")
-            keep = pl.reg.mask_not(below, full)
-            index = pl.reg.index_gen(pl.cast(start, pl.INT32), lanes=LANES_TILE, dtype=pl.INT32)
+            keep = pl.reg.compare(data, cut, full, predicate="gt")
             pos = pl.reg.interpret_cast(index, dtype=pl.UINT32)
             updated = pl.reg.squeeze_store_step(state, positions, pos, keep)
-            done = pl.yield_(updated)
+            done, _last = pl.yield_(updated, pl.reg.adds(index, LANES_TILE, full))
         selected = pl.reg.squeeze_store_flush(done, positions)
         pl.reg.mem_bar("VST_VLD")
         status = pl.reg.squeeze_store_status(selected, status)
@@ -338,7 +361,9 @@ def _prefetch_pages(
     d2 = pl.cast(0, pl.INT32)
     d3 = pl.cast(0, pl.INT32)
     for slot in pl.unroll(4):
-        base = start + ((first + slot * stride) % size) * PAGE_TILE
+        logical = pl.cast(first, pl.UINT32) + pl.cast(slot * stride, pl.UINT32)
+        page_id = logical % pl.cast(size, pl.UINT32)
+        base = start + pl.cast(page_id, pl.INDEX) * PAGE_TILE
         stage = pl.tile.gather_row(
             stage, logits, [0, slot * PAGE_TILE], [row, base], [1, PAGE_TILE],
             cache=pl.CachePolicy.NOT_ALLOC_CLEAN,
@@ -422,7 +447,7 @@ def topk_row(
                 index = pl.reg.adds(index, LANES_TILE, full)
     zero = pl.cast(0, pl.INDEX)
     length = pl.cast(initial, pl.INDEX)
-    threshold, nan_count = _select_candidates(values, ids, length, zero, histogram)
+    threshold = _select_candidates(values, ids, length, zero, histogram)
     length = pl.cast(TOPK, pl.INDEX)
     counted = pl.cast(TOPK, pl.INDEX)
     # Each half of the pair loads the next pages into the other buffer.
@@ -462,12 +487,11 @@ def topk_row(
             d2 = n2
             d3 = n3
             if next_block == blocks or length > TOPK + FILTER_TILE:
-                threshold, detected = _select_candidates(values, ids, length, counted, histogram)
-                nan_count = nan_count + detected
+                threshold = _select_candidates(values, ids, length, counted, histogram)
                 length = pl.cast(TOPK, pl.INDEX)
     winners = pl.reshape(pl.tile.slice(pl.reshape(values, [1, CAPACITY_TILE]), [1, TOPK], [0, 0]), [TOPK])
     tokens = pl.reshape(pl.tile.slice(pl.reshape(ids, [1, CAPACITY_TILE]), [1, TOPK], [0, 0]), [TOPK])
-    return winners, tokens, nan_count
+    return winners, tokens
 
 
 @pl.jit.inline(auto_scope=False)
@@ -488,10 +512,10 @@ def merge_topk(
     ids = pl.reshape(raw_ids, [CAPACITY_TILE])
     histogram = pl.tile.full([BINS_TILE], pl.UINT16, 0)
     count = pl.cast(shards * TOPK, pl.INDEX)
-    _pivot, nan_count = _select_candidates(values, ids, count, pl.cast(0, pl.INDEX), histogram)
+    _pivot = _select_candidates(values, ids, count, pl.cast(0, pl.INDEX), histogram)
     winners = pl.reshape(pl.tile.slice(pl.reshape(values, [1, CAPACITY_TILE]), [1, TOPK], [0, 0]), [TOPK])
     tokens = pl.reshape(pl.tile.slice(pl.reshape(ids, [1, CAPACITY_TILE]), [1, TOPK], [0, 0]), [TOPK])
-    return winners, tokens, nan_count
+    return winners, tokens
 
 
 @pl.jit.aiv
@@ -504,7 +528,7 @@ def sample_topk(
     workers = pl.tile.get_block_num()
     rows = pl.tensor.dim(logits, 0)
     for row in pl.range(pl.tile.get_block_idx(), rows, workers):
-        winners, tokens, _nan_count = topk_row(logits, row, pl.cast(0, pl.INDEX), VOCAB)
+        winners, tokens = topk_row(logits, row, pl.cast(0, pl.INDEX), VOCAB)
         values = pl.tile.store(pl.reshape(winners, [1, TOPK]), [row, 0], values)
         ids = pl.tile.store(pl.reshape(tokens, [1, TOPK]), [row, 0], ids)
     return values, ids

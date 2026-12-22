@@ -316,7 +316,7 @@ def markov_topk_shard(
         row = item // shards
         start = (item % shards) * (VOCAB // shards)
         source = row * DSPARK_QUERY_WIDTH + col
-        values, ids, _nan_count = topk_row(logits, source, start, VOCAB // shards)
+        values, ids = topk_row(logits, source, start, VOCAB // shards)
         shard_vals = pl.tile.store(pl.reshape(values, [1, COMPACT_TOPK]), [item, 0], shard_vals)
         shard_ids = pl.tile.store(pl.reshape(ids, [1, COMPACT_TOPK]), [item, 0], shard_ids)
         pl.system.barrier(pipe=pl.PipeType.ALL)
@@ -351,10 +351,10 @@ def markov_topk(
     col = pl.cast(step, pl.INDEX)
     for row in pl.range(worker, DECODE_BATCH, workers):
         if shards > 1:
-            values, ids, _nan_count = merge_topk(shard_vals, shard_ids, row, shards)
+            values, ids = merge_topk(shard_vals, shard_ids, row, shards)
         else:
             source = row * DSPARK_QUERY_WIDTH + col
-            values, ids, _nan_count = topk_row(logits, source, pl.cast(0, pl.INDEX), VOCAB)
+            values, ids = topk_row(logits, source, pl.cast(0, pl.INDEX), VOCAB)
 
         # Publish the candidate pool for live request slots.
         slot = pl.tensor.read(slots, [row], cache=pl.CachePolicy.DCACHE_BYPASS)
