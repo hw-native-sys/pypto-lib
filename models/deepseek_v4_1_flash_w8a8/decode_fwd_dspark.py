@@ -108,6 +108,7 @@ from lm_head import (
     VOCAB,
     _final_norm,
 )
+from sample import dspark_rejection_sample
 from decode_moe import META_COLS, META_ROWS
 from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore
 from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz, decode_tp_output_post, retire_prefill_signals
@@ -765,6 +766,10 @@ def l2_decode_fwd_dspark(
     propose_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    sampling_temperatures: pl.Tensor[[DSPARK_MAX_REQS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[DSPARK_MAX_REQS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[DSPARK_MAX_REQS], pl.FP32],
+    sampling_seeds: pl.Tensor[[DSPARK_MAX_REQS], pl.INT64],
     # Resident embeddings and Engram tables.
     target_embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     draft_embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
@@ -1092,7 +1097,7 @@ def l2_decode_fwd_dspark(
     retire_prefill_signals(target_result, output_arrived, rank, pl.cast(0, pl.INT32))
     retire_prefill_signals(target_result, ffn_arrived, rank, pl.cast(0, pl.INT32))
 
-    # 4. Local TP1 target LM head + active-row greedy sampling.
+    # 4. Local TP1 target LM head + active-row greedy/stochastic rejection sampling.
     target_sampled_ids = pl.create_tensor([TARGET_CAPACITY, SAMPLED_IDS_PAD], dtype=pl.INT32)
     if verify_active_tokens > 0:
         target_collapsed = pl.create_tensor([TARGET_CAPACITY, D], dtype=pl.BF16)
@@ -1103,7 +1108,11 @@ def l2_decode_fwd_dspark(
         _project_local_vocab_active(
             target_normalized, lm_head_weight, target_logits, verify_active_tokens
         )
-        _greedy_sample_active(target_logits, target_sampled_ids, verify_active_tokens)
+        dspark_rejection_sample(
+            target_logits, draft_ids, active_widths,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds,
+            position_ids, target_sampled_ids, verify_active_tokens,
+        )
 
     # 5. On-device greedy accept + state/Engram-history advance + batched draft KV context publish.
     ctx_slots = pl.create_tensor([TARGET_CAPACITY], dtype=pl.INT64)
@@ -1136,6 +1145,10 @@ def l3_decode_fwd_dspark(
     propose_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
     attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],
+    sampling_temperatures: pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.FP32],
+    sampling_seeds: pl.Tensor[[EP_SIZE, DSPARK_MAX_REQS], pl.INT64],
     # Resident embeddings and Engram tables (In).
     target_embedding_weight: pl.Tensor[[EP_SIZE, VOCAB_DYN, D], pl.BF16],
     draft_embedding_weight: pl.Tensor[[EP_SIZE, VOCAB_DYN, D], pl.BF16],
@@ -1366,6 +1379,7 @@ def l3_decode_fwd_dspark(
             window_table[rank], window_ring_lens[rank],
             c2a_index_block_table[rank], c1a_index_block_table[rank],
             propose_num_tokens, moe_num_tokens, attention_num_tokens,
+            sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank], sampling_seeds[rank],
             target_embedding_weight[rank], draft_embedding_weight[rank],
             engram_token_map[rank], engram_multipliers[rank], engram_primes[rank], engram_offsets[rank],
             engram_payload, engram_scales,
