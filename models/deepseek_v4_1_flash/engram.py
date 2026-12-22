@@ -90,13 +90,14 @@ if _shape_options.engram_table_rows <= 0:
 if _shape_options.engram_parallel_size < 0:
     _shape_parser.error("--engram-parallel-size must be nonnegative")
 ENGRAM_STORAGE = _shape_options.engram_storage
-ENGRAM_PAYLOAD_INIT = "engram_payload" if ENGRAM_STORAGE == "host" else None
-ENGRAM_SCALES_INIT = "engram_scales" if ENGRAM_STORAGE == "host" else None
+ENGRAM_SCALE_BYTES = HEAD_DIM // MX_GROUP
+ENGRAM_ROW_BYTES = HEAD_DIM + ENGRAM_SCALE_BYTES
+ENGRAM_LOAD_BYTES = HEAD_DIM + MX_GROUP
 _ENGRAM_COMPILE_LOCK = RLock()
 ENGRAM_PARALLEL_SIZE = _shape_options.engram_parallel_size
 ENGRAM_GROUP_SIZE = ENGRAM_PARALLEL_SIZE or EP_SIZE
-# With a single remote peer, two-head DMA waves improve combined lookup and projection time.
-LOOKUP_STAGES = 1 if ENGRAM_GROUP_SIZE == 2 else 2
+# Two-head DMA waves for two-rank groups; 8-stage host pipeline for larger groups.
+LOOKUP_STAGES = 8 if (ENGRAM_STORAGE == "host" and ENGRAM_GROUP_SIZE > 2) else (1 if ENGRAM_GROUP_SIZE == 2 else 2)
 ENGRAM_SHARD_ROWS = (_shape_options.engram_table_rows + ENGRAM_GROUP_SIZE - 1) // ENGRAM_GROUP_SIZE
 ENGRAM_ROWS = ENGRAM_SHARD_ROWS * ENGRAM_GROUP_SIZE
 
@@ -124,6 +125,16 @@ def engram_projection_codegen():
             yield
         finally:
             pto_backend._run_ptoas = compile_pto
+
+
+def pack_engram_table(payload, scales):
+    """Pack [..., 256] FP8 payload and [..., 8] UE8M0 scales into [..., 264] uint8 rows."""
+    payload_bytes = payload.contiguous().view(torch.uint8)
+    scale_bytes = scales.contiguous().view(torch.uint8)
+    packed = torch.empty((*payload_bytes.shape[:-1], ENGRAM_ROW_BYTES), dtype=torch.uint8, device=payload_bytes.device)
+    packed[..., :HEAD_DIM] = payload_bytes
+    packed[..., HEAD_DIM:] = scale_bytes
+    return packed
 
 
 def pack_engram_projection(weight, scale):
@@ -320,30 +331,40 @@ def _pack_table_panel(
 @pl.jit.inline(auto_scope=False)
 def _load_table_head(
     table: pld.DistributedTensor,
-    table_scales: pld.DistributedTensor,
     idx: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INDEX],
     shard_rows: pl.constexpr,
     first_table_row: pl.Scalar[pl.INDEX],
 ):
-    """Issue one head's payload and scale DMA reads via unified window addressing."""
+    """Load one 264B packed row ([256B payload | 8B scale]) into a 288B Vec tile."""
     safe_idx = pl.max(idx, 0)
     owner = safe_idx // shard_rows
     if ENGRAM_PARALLEL_SIZE > 0:
         owner = owner + rank // ENGRAM_PARALLEL_SIZE * ENGRAM_PARALLEL_SIZE
     source = first_table_row + safe_idx % shard_rows
-    raw = pld.tile.remote_load(table, peer=owner, offsets=[source, 0], shape=[1, HEAD_DIM])
-    scale_bytes = pld.tile.remote_load(
-        table_scales, peer=owner, offsets=[source, 0], shape=[1, MX_GROUP],
-        valid_shape=[1, HEAD_DIM // MX_GROUP],
+    return pld.tile.remote_load(
+        table, peer=owner, offsets=[source, 0], shape=[1, ENGRAM_LOAD_BYTES],
+        valid_shape=[1, ENGRAM_ROW_BYTES],
     )
+
+
+@pl.jit.inline(auto_scope=False)
+def _unpack_table_head(
+    packed: pl.Tile[[1, ENGRAM_LOAD_BYTES], pl.UINT8, pl.Mem.Vec],
+):
+    """Split a loaded 288B Vec tile into [1, 256] payload and [1, 32] scale tiles."""
+    packed_full = pl.set_validshape(packed, 1, ENGRAM_LOAD_BYTES)
+    packed_s8 = pl.reinterpret_view(packed_full, pl.INT8, shape=[1, ENGRAM_LOAD_BYTES])
+    raw_s8 = pl.tile.extract(packed_s8, 0, 0, [1, HEAD_DIM], target_memory=pl.Mem.Vec)
+    scale_s8 = pl.tile.extract(packed_s8, 0, HEAD_DIM, [1, MX_GROUP], target_memory=pl.Mem.Vec)
+    raw = pl.reinterpret_view(raw_s8, pl.UINT8, shape=[1, HEAD_DIM])
+    scale_bytes = pl.reinterpret_view(scale_s8, pl.UINT8, shape=[1, MX_GROUP])
     return raw, scale_bytes
 
 
 @pl.jit.inline(auto_scope=False)
 def _gather_active_4_heads(
     table: pld.DistributedTensor,
-    table_scales: pld.DistributedTensor,
     idx0: pl.Scalar[pl.INT32],
     idx1: pl.Scalar[pl.INT32],
     idx2: pl.Scalar[pl.INT32],
@@ -352,27 +373,31 @@ def _gather_active_4_heads(
     shard_rows: pl.constexpr,
     first_table_row: pl.Scalar[pl.INDEX],
 ):
-    """Prefetch up to four payloads and their scales ahead of vector assembly."""
+    """Prefetch up to four packed rows ahead of vector unpacking and assembly."""
     raw_tile = pl.tile.full([HEADS_PER_TILE, HEAD_DIM], dtype=pl.UINT8, value=0)
     code_tile = pl.tile.full([HEADS_PER_TILE, MX_GROUP], dtype=pl.UINT8, value=0)
-    r0, c0 = _load_table_head(table, table_scales, idx0, rank, shard_rows, first_table_row)
-    r1, c1 = _load_table_head(table, table_scales, idx1, rank, shard_rows, first_table_row)
-    if LOOKUP_STAGES == 2:
-        r2, c2 = _load_table_head(table, table_scales, idx2, rank, shard_rows, first_table_row)
-        r3, c3 = _load_table_head(table, table_scales, idx3, rank, shard_rows, first_table_row)
+    p0 = _load_table_head(table, idx0, rank, shard_rows, first_table_row)
+    p1 = _load_table_head(table, idx1, rank, shard_rows, first_table_row)
+    if LOOKUP_STAGES >= 2:
+        p2 = _load_table_head(table, idx2, rank, shard_rows, first_table_row)
+        p3 = _load_table_head(table, idx3, rank, shard_rows, first_table_row)
     if idx0 >= 0:
+        r0, c0 = _unpack_table_head(p0)
         raw_tile = pl.tile.assemble(raw_tile, r0, [0, 0])
         code_tile = pl.tile.assemble(code_tile, c0, [0, 0])
     if idx1 >= 0:
+        r1, c1 = _unpack_table_head(p1)
         raw_tile = pl.tile.assemble(raw_tile, r1, [1, 0])
         code_tile = pl.tile.assemble(code_tile, c1, [1, 0])
-    if LOOKUP_STAGES == 1:
-        r2, c2 = _load_table_head(table, table_scales, idx2, rank, shard_rows, first_table_row)
-        r3, c3 = _load_table_head(table, table_scales, idx3, rank, shard_rows, first_table_row)
+    if LOOKUP_STAGES < 2:
+        p2 = _load_table_head(table, idx2, rank, shard_rows, first_table_row)
+        p3 = _load_table_head(table, idx3, rank, shard_rows, first_table_row)
     if idx2 >= 0:
+        r2, c2 = _unpack_table_head(p2)
         raw_tile = pl.tile.assemble(raw_tile, r2, [2, 0])
         code_tile = pl.tile.assemble(code_tile, c2, [2, 0])
     if idx3 >= 0:
+        r3, c3 = _unpack_table_head(p3)
         raw_tile = pl.tile.assemble(raw_tile, r3, [3, 0])
         code_tile = pl.tile.assemble(code_tile, c3, [3, 0])
     return raw_tile, code_tile
@@ -382,7 +407,6 @@ def _gather_active_4_heads(
 def engram_vector_panels(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    table_scales: pld.DistributedTensor,
     payload: pl.Tensor,
     activation_scales: pl.Tensor,
     panel_sums: pl.Tensor,
@@ -431,7 +455,7 @@ def engram_vector_panels(
                 idx3 = pl.read(ids, [base + 3, 0])
                 if idx0 >= 0 or idx1 >= 0 or idx2 >= 0 or idx3 >= 0:
                     raw_tile, code_tile = _gather_active_4_heads(
-                        table, table_scales, idx0, idx1, idx2, idx3, rank, shard_rows, first_table_row,
+                        table, idx0, idx1, idx2, idx3, rank, shard_rows, first_table_row,
                     )
                     packed, scale_row = _pack_table_panel(raw_tile, code_tile)
                     if mask_zero_rows:
@@ -470,7 +494,6 @@ def engram_vector_panels(
 def _gather_k_chunk_panels(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    table_scales: pld.DistributedTensor,
     payload: pl.Tensor,
     activation_scales: pl.Tensor,
     layer: pl.Scalar[pl.INDEX],
@@ -506,7 +529,7 @@ def _gather_k_chunk_panels(
             idx3 = pl.read(ids, [base + 3, 0])
             if idx0 >= 0 or idx1 >= 0 or idx2 >= 0 or idx3 >= 0:
                 raw_tile, code_tile = _gather_active_4_heads(
-                    table, table_scales, idx0, idx1, idx2, idx3, rank, shard_rows, first_table_row,
+                    table, idx0, idx1, idx2, idx3, rank, shard_rows, first_table_row,
                 )
                 packed, scale_row = _pack_table_panel(raw_tile, code_tile)
             else:
@@ -530,7 +553,6 @@ def _gather_k_chunk_panels(
 def engram_dual_lookup_aiv(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    table_scales: pld.DistributedTensor,
     payload_both: pl.InOut[pl.Tensor],
     scales_both: pl.InOut[pl.Tensor],
     tokens: pl.Scalar[pl.INDEX],
@@ -548,7 +570,7 @@ def engram_dual_lookup_aiv(
     vector_workers = workers * 2
     for chunk in pl.unroll(k_chunks):
         payload_both, scales_both = _gather_k_chunk_panels(
-            ids, table, table_scales, payload_both, scales_both,
+            ids, table, payload_both, scales_both,
             0, shard_rows, tokens, m, row_offset, 0, chunk * m,
             k_chunks, chunk, vector_worker, vector_workers,
         )
@@ -556,7 +578,7 @@ def engram_dual_lookup_aiv(
         pl.system.set_intra_block(pl.cast(chunk, pl.INT32), pipe=pl.PipeType.MTE3)
     for chunk in pl.unroll(k_chunks):
         payload_both, scales_both = _gather_k_chunk_panels(
-            ids, table, table_scales, payload_both, scales_both,
+            ids, table, payload_both, scales_both,
             1, shard_rows, tokens, m, row_offset, m, (k_chunks + chunk) * m,
             k_chunks, chunk, vector_worker, vector_workers,
         )
@@ -878,7 +900,6 @@ def engram_mxfp8_project_large_dual_aic(
 def engram_dual_mix_group(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    table_scales: pld.DistributedTensor,
     wkv: pl.Tensor,
     wkv_scale: pl.Tensor,
     payload_both: pl.InOut[pl.Tensor],
@@ -895,7 +916,7 @@ def engram_dual_mix_group(
 ):
     """Run both Engram layers' lookup and projection in one fused MIX core group."""
     payload_both, scales_both = engram_dual_lookup_aiv(
-        ids, table, table_scales, payload_both, scales_both,
+        ids, table, payload_both, scales_both,
         rows, row_offset, shard_rows, m, k_chunks,
     )
     kv0, kv1 = engram_mxfp8_project_dual_aic(
@@ -909,7 +930,6 @@ def engram_dual_mix_group(
 def engram_dual_mix_large_group(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    table_scales: pld.DistributedTensor,
     wkv: pl.Tensor,
     wkv_scale: pl.Tensor,
     payload_both: pl.InOut[pl.Tensor],
@@ -926,7 +946,7 @@ def engram_dual_mix_large_group(
 ):
     """Run both Engram layers' lookup and large-M projection in one fused MIX core group."""
     payload_both, scales_both = engram_dual_lookup_aiv(
-        ids, table, table_scales, payload_both, scales_both,
+        ids, table, payload_both, scales_both,
         rows, row_offset, shard_rows, m, k_chunks,
     )
     kv0, kv1 = engram_mxfp8_project_large_dual_aic(
@@ -940,7 +960,6 @@ def engram_dual_mix_large_group(
 def engram_dual_lookup_asym_aiv(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    table_scales: pld.DistributedTensor,
     payload_both: pl.InOut[pl.Tensor],
     scales_l0: pl.InOut[pl.Tensor],
     scales_l1: pl.InOut[pl.Tensor],
@@ -960,7 +979,7 @@ def engram_dual_lookup_asym_aiv(
     vector_workers = workers * 2
     for chunk in pl.unroll(k_chunks_l0):
         payload_both, scales_l0 = _gather_k_chunk_panels(
-            ids, table, table_scales, payload_both, scales_l0,
+            ids, table, payload_both, scales_l0,
             0, shard_rows, tokens, m, row_offset, 0, chunk * m,
             k_chunks_l0, chunk, vector_worker, vector_workers,
         )
@@ -968,7 +987,7 @@ def engram_dual_lookup_asym_aiv(
         pl.system.set_intra_block(pl.cast(chunk, pl.INT32), pipe=pl.PipeType.MTE3)
     for chunk in pl.unroll(k_chunks_l1):
         payload_both, scales_l1 = _gather_k_chunk_panels(
-            ids, table, table_scales, payload_both, scales_l1,
+            ids, table, payload_both, scales_l1,
             1, shard_rows, tokens, m, row_offset, m, chunk * m,
             k_chunks_l1, chunk, vector_worker, vector_workers,
         )
@@ -1541,7 +1560,6 @@ def engram_mxfp8_project_dual_chunk_outer_aic(
 def engram_dual_mix_small_group(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    table_scales: pld.DistributedTensor,
     wkv: pl.Tensor,
     wkv_scale: pl.Tensor,
     payload_both: pl.InOut[pl.Tensor],
@@ -1559,7 +1577,7 @@ def engram_dual_mix_small_group(
     weight_slots: pl.constexpr,
 ):
     payload_both, scales_l0, scales_l1 = engram_dual_lookup_asym_aiv(
-        ids, table, table_scales, payload_both, scales_l0, scales_l1,
+        ids, table, payload_both, scales_l0, scales_l1,
         rows, row_offset, shard_rows, m, k_chunks_l0, k_chunks_l1,
     )
     kv0, kv1 = engram_mxfp8_project_dual_chunk_outer_aic(
@@ -1857,7 +1875,6 @@ def engram_mxfp8_project_large(
 def engram_gather_activations(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    scales: pld.DistributedTensor,
     layer: pl.Scalar[pl.INDEX],
     shard_rows: pl.constexpr,
     panel_sums: pl.Tensor,
@@ -1877,7 +1894,7 @@ def engram_gather_activations(
         worker = pl.tile.get_block_idx()
         worker_count = pl.tile.get_block_num()
         payload, activation_scales = engram_vector_panels(
-            ids, table, scales, payload, activation_scales, panel_sums, mask_zero_rows,
+            ids, table, payload, activation_scales, panel_sums, mask_zero_rows,
             layer, shard_rows, input_row, tokens, padded_rows, worker, worker_count, scale_rows,
         )
     return payload, activation_scales, ready
@@ -1887,7 +1904,6 @@ def engram_gather_activations(
 def engram_project_large(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    scales: pld.DistributedTensor,
     layer: pl.Scalar[pl.INDEX],
     shard_rows: pl.constexpr,
     wkv_weight: pl.Tensor,
@@ -1900,7 +1916,7 @@ def engram_project_large(
 ):
     """Project the gathered rows of a single Engram layer in one grid."""
     payload, activation_scales, ready = engram_gather_activations(
-        ids, table, scales, layer, shard_rows, panel_sums, mask_zero_rows,
+        ids, table, layer, shard_rows, panel_sums, mask_zero_rows,
         input_row, tokens, PROJ_M_TILE, MX_ZZ_ROWS,
     )
     with pl.spmd(pl.system.available_cluster_count(), deps=[ready]) as done:
@@ -1914,7 +1930,6 @@ def engram_project_large(
 def engram_project_small(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    scales: pld.DistributedTensor,
     layer: pl.Scalar[pl.INDEX],
     shard_rows: pl.constexpr,
     wkv_weight: pl.Tensor,
@@ -1928,7 +1943,7 @@ def engram_project_small(
 ):
     """Use row-major scales for a short prefill fitting in one M tile."""
     payload, activation_scales, ready = engram_gather_activations(
-        ids, table, scales, layer, shard_rows, panel_sums, True, input_row, tokens, row_tile, 1,
+        ids, table, layer, shard_rows, panel_sums, True, input_row, tokens, row_tile, 1,
     )
     with pl.spmd(pl.system.available_cluster_count(), deps=[ready]):
         kv = engram_mxfp8_project(
@@ -1941,7 +1956,6 @@ def engram_project_small(
 def engram_dual_project(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    scales: pld.DistributedTensor,
     shard_rows: pl.constexpr,
     wkv: pl.Tensor,
     wkv_scale: pl.Tensor,
@@ -1963,7 +1977,7 @@ def engram_dual_project(
             scales1_16 = pl.create_tensor([16, ENGRAM_K // MX_GROUP], dtype=pl.FP8E8M0)
             with pl.spmd(workers, sync_start=True, name_hint="engram_dual_m16") as tid_16:
                 engram_dual_mix_small_group(
-                    ids, table, scales, wkv_flat, wkv_scale_flat,
+                    ids, table, wkv_flat, wkv_scale_flat,
                     payload_16, scales0_16, scales1_16, kv0, kv1,
                     0, tokens, shard_rows, 16, 4, 2, 1, weight_slots,
                 )
@@ -1975,7 +1989,7 @@ def engram_dual_project(
             scales1_32 = pl.create_tensor([3 * 32, ENGRAM_K // MX_GROUP // 3], dtype=pl.FP8E8M0)
             with pl.spmd(workers, sync_start=True, name_hint="engram_dual_m32") as tid_32:
                 engram_dual_mix_small_group(
-                    ids, table, scales, wkv_flat, wkv_scale_flat,
+                    ids, table, wkv_flat, wkv_scale_flat,
                     payload_32, scales0_32, scales1_32, kv0, kv1,
                     0, tokens, shard_rows, 32, 4, 3, 3, weight_slots,
                 )
@@ -1987,7 +2001,7 @@ def engram_dual_project(
             scales1_64 = pl.create_tensor([3 * 64, ENGRAM_K // MX_GROUP // 3], dtype=pl.FP8E8M0)
             with pl.spmd(workers, sync_start=True, name_hint="engram_dual_m64") as tid_64:
                 engram_dual_mix_small_group(
-                    ids, table, scales, wkv_flat, wkv_scale_flat,
+                    ids, table, wkv_flat, wkv_scale_flat,
                     payload_64, scales0_64, scales1_64, kv0, kv1,
                     0, tokens, shard_rows, 64, 4, 3, 3, weight_slots,
                 )
@@ -1998,7 +2012,7 @@ def engram_dual_project(
             scales_128 = pl.create_tensor([4 * 128, ENGRAM_K // MX_GROUP // 2], dtype=pl.FP8E8M0)
             with pl.spmd(workers, sync_start=True, name_hint="engram_dual_m128") as tid_128:
                 engram_dual_mix_group(
-                    ids, table, scales, wkv_flat, wkv_scale_flat,
+                    ids, table, wkv_flat, wkv_scale_flat,
                     payload_128, scales_128, kv0, kv1, 0, tokens, shard_rows, 128, 3, 2, weight_slots,
                 )
             p0_done = tid_128
@@ -2008,7 +2022,7 @@ def engram_dual_project(
             scales_256 = pl.create_tensor([4 * 256, ENGRAM_K // MX_GROUP // 2], dtype=pl.FP8E8M0)
             with pl.spmd(workers, sync_start=True, name_hint="engram_dual_m256") as tid_256:
                 engram_dual_mix_large_group(
-                    ids, table, scales, wkv_flat, wkv_scale_flat,
+                    ids, table, wkv_flat, wkv_scale_flat,
                     payload_256, scales_256, kv0, kv1, 0, tokens, shard_rows, 256, 3, 2, weight_slots,
                 )
             p0_done = tid_256
@@ -2023,11 +2037,11 @@ def engram_dual_project(
             )
             # Unmasked gates omit panel sums. The unused argument aliases the KV output.
             _, p0_done = engram_project_large(
-                ids, table, scales, 0, shard_rows, wkv0, wkv_scale0,
+                ids, table, 0, shard_rows, wkv0, wkv_scale0,
                 kv0, kv0, False, 0, tokens,
             )
             _, p1_done = engram_project_large(
-                ids, table, scales, 1, shard_rows, wkv1, wkv_scale1,
+                ids, table, 1, shard_rows, wkv1, wkv_scale1,
                 kv1, kv1, False, 0, tokens,
             )
     return p0_done, p1_done
@@ -2053,7 +2067,6 @@ def engram_gate_apply(
 def engram(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
-    scales: pld.DistributedTensor,
     layer: pl.Scalar[pl.INDEX],
     shard_rows: pl.constexpr,
     wkv_weight: pl.Tensor[[ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
@@ -2079,22 +2092,22 @@ def engram(
         panel_sums = pl.create_tensor([rows, ROW_SUMS], dtype=pl.FP32)
         if rows <= 32:
             projected = engram_project_small(
-                ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale,
+                ids, table, layer, shard_rows, wkv_weight, wkv_scale,
                 kv, panel_sums, start, rows, 32, 4,
             )
         elif rows <= 64:
             projected = engram_project_small(
-                ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale,
+                ids, table, layer, shard_rows, wkv_weight, wkv_scale,
                 kv, panel_sums, start, rows, 64, 4,
             )
         elif rows <= 128:
             projected = engram_project_small(
-                ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale,
+                ids, table, layer, shard_rows, wkv_weight, wkv_scale,
                 kv, panel_sums, start, rows, 128, 3,
             )
         else:
             projected, _ = engram_project_large(
-                ids, table, scales, layer, shard_rows, wkv_weight, wkv_scale,
+                ids, table, layer, shard_rows, wkv_weight, wkv_scale,
                 kv, panel_sums, True, start, rows,
             )
         out = _engram_gate_masked(projected, weight, x, out, panel_sums, start, rows)
@@ -2112,16 +2125,15 @@ def engram(
 
 
 @contextmanager
-def zero_engram_window_sources(rank_count, shard_rows, *, compile_only=False, scale_key="engram_scales"):
-    """Bind sparse zero-filled files for Host-backed fixture shards."""
+def zero_engram_window_sources(rank_count, shard_rows, *, compile_only=False):
+    """Bind a sparse zero-filled file for Host-backed fixture shards."""
     if compile_only or ENGRAM_STORAGE == "device":
         yield None
         return
     rows = len(M.engram_layer_ids) * shard_rows
-    with TemporaryFile() as payload, TemporaryFile() as scales:
-        payload.truncate(rows * HEAD_DIM)
-        scales.truncate(rows * (HEAD_DIM // 32))
-        yield {"engram_payload": [payload] * rank_count, scale_key: [scales] * rank_count}
+    with TemporaryFile() as payload:
+        payload.truncate(rows * ENGRAM_ROW_BYTES)
+        yield {"engram_payload": [payload] * rank_count}
 
 
 def build_random_engram_ids(ranks, capacity, active_tokens, table_rows):
@@ -2374,8 +2386,7 @@ def engram_gate_pairs(
 @pl.jit
 def l2_engram(
     ids: pl.Tensor[[TEST_LOOKUPS_DYN, 1], pl.INT32],
-    table: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM], pl.UINT8],
-    scales: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM // 32], pl.UINT8],
+    table: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     wkv: pl.Tensor[[ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[ENGRAM_K // 32, ENGRAM_WEIGHT_N], pl.FP8E8M0],
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
@@ -2387,7 +2398,7 @@ def l2_engram(
     kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     kv1 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     engram_dual_project(
-        ids, table, scales, TEST_SHARD_ROWS, wkv, wkv_scale, kv0, kv1, tokens, 1,
+        ids, table, TEST_SHARD_ROWS, wkv, wkv_scale, kv0, kv1, tokens, 1,
     )
     engram_gate_apply(kv0, weight, x[0], out[0], tokens)
     engram_gate_apply(kv1, weight, x[1], out[1], tokens)
@@ -2397,8 +2408,7 @@ def l2_engram(
 @pl.jit
 def l2_engram_two_bank(
     ids: pl.Tensor[[TEST_LOOKUPS_DYN, 1], pl.INT32],
-    table: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM], pl.UINT8],
-    scales: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM // 32], pl.UINT8],
+    table: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -2410,7 +2420,7 @@ def l2_engram_two_bank(
     kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     kv1 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     engram_dual_project(
-        ids, table, scales, TEST_SHARD_ROWS, wkv, wkv_scale, kv0, kv1, tokens, 2,
+        ids, table, TEST_SHARD_ROWS, wkv, wkv_scale, kv0, kv1, tokens, 2,
     )
     engram_gate_apply(kv0, weight[0], x[0], out[0], tokens)
     engram_gate_apply(kv1, weight[1], x[1], out[1], tokens)
@@ -2428,15 +2438,11 @@ def l3_engram(
 ):
     """Dispatch the full Engram validation on each participating rank."""
     table_buffer = pld.alloc_window_buffer(
-        [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8, memory_source="host", init="table",
-    )
-    scale_buffer = pld.alloc_window_buffer(
-        [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8, memory_source="host", init="scales",
+        [2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], dtype=pl.UINT8, memory_source="host", init="table",
     )
     for rank in pl.range(pld.world_size()):
-        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
-        scales = pld.window(scale_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8)
-        l2_engram(ids[rank], table, scales, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
+        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], dtype=pl.UINT8)
+        l2_engram(ids[rank], table, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
 
 
 @pl.jit.host
@@ -2450,23 +2456,17 @@ def l3_engram_two_bank(
 ):
     """Dispatch the distinct two-bank Engram validation on each participating rank."""
     table_buffer = pld.alloc_window_buffer(
-        [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8, memory_source="host", init="table",
-    )
-    scale_buffer = pld.alloc_window_buffer(
-        [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8, memory_source="host", init="scales",
+        [2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], dtype=pl.UINT8, memory_source="host", init="table",
     )
     for rank in pl.range(pld.world_size()):
-        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
-        scales = pld.window(scale_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8)
-        l2_engram_two_bank(ids[rank], table, scales, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
-
+        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], dtype=pl.UINT8)
+        l2_engram_two_bank(ids[rank], table, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
 
 
 @pl.jit
 def l2_engram_prefill(
     ids: pl.Tensor[[TEST_LOOKUPS_DYN, 1], pl.INT32],
-    table: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM], pl.UINT8],
-    scales: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], pl.UINT8],
+    table: pld.DistributedTensor[[2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     wkv: pl.Tensor[[ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[ENGRAM_K // MX_GROUP, ENGRAM_WEIGHT_N], pl.FP8E8M0],
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
@@ -2478,7 +2478,7 @@ def l2_engram_prefill(
     for layer in pl.range(2):
         residual = x[layer]
         engram(
-            ids, table, scales, layer, TEST_SHARD_ROWS, wkv, wkv_scale, weight,
+            ids, table, layer, TEST_SHARD_ROWS, wkv, wkv_scale, weight,
             residual, residual, pre_mix[layer], active,
         )
     return x, pre_mix
@@ -2495,44 +2495,35 @@ def l3_engram_prefill(
 ):
     """Run prefill with the same nonzero sharded fixture as decode."""
     table_buffer = pld.alloc_window_buffer(
-        [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8, memory_source="host", init="table",
-    )
-    scale_buffer = pld.alloc_window_buffer(
-        [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8, memory_source="host", init="scales",
+        [2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], dtype=pl.UINT8, memory_source="host", init="table",
     )
     for rank in pl.range(pld.world_size()):
-        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
-        scales = pld.window(scale_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8)
+        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], dtype=pl.UINT8)
         l2_engram_prefill(
-            ids[rank], table, scales, wkv, wkv_scale, weight, x[rank], pre_mix[rank], device=rank,
+            ids[rank], table, wkv, wkv_scale, weight, x[rank], pre_mix[rank], device=rank,
         )
 
 
 @pl.jit
 def l2_initialize_engram(
-    payload: pl.Tensor[[2 * TEST_SHARD_ROWS, HEAD_DIM], pl.UINT8],
-    scales: pl.Tensor[[2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], pl.UINT8],
+    payload: pl.Tensor[[2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     signal: pld.DistributedTensor[[RANKS_DYN], pl.INT32],
-    table: pl.InOut[pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM], pl.UINT8]],
-    table_scales: pl.InOut[pld.DistributedTensor[[2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], pl.UINT8]],
+    table: pl.InOut[pld.DistributedTensor[[2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8]],
 ):
     """Populate the Device lookup fixture before any rank gathers from it."""
     with pl.spmd(pl.system.available_aiv_count()):
         worker = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
         for row in pl.range(worker, 2 * TEST_SHARD_ROWS, workers):
-            values = pl.load(payload, [row, 0], [1, HEAD_DIM])
-            codes = pl.load(scales, [row, 0], [1, MX_GROUP], valid_shape=[1, HEAD_DIM // MX_GROUP])
+            values = pl.load(payload, [row, 0], [1, ENGRAM_LOAD_BYTES], valid_shape=[1, ENGRAM_ROW_BYTES])
             table = pl.store(values, [row, 0], table)
-            table_scales = pl.store(codes, [row, 0], table_scales)
-    return table, table_scales
+    return table
 
 
 @pl.jit.host
 def l3_engram_device(
     ids: pl.Tensor[[RANKS_DYN, TEST_LOOKUPS_DYN, 1], pl.INT32],
-    payload: pl.Tensor[[RANKS_DYN, 2 * TEST_SHARD_ROWS, HEAD_DIM], pl.UINT8],
-    scales: pl.Tensor[[RANKS_DYN, 2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], pl.UINT8],
+    payload: pl.Tensor[[RANKS_DYN, 2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     wkv: pl.Tensor[[ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     wkv_scale: pl.Tensor[[ENGRAM_K // 32, ENGRAM_WEIGHT_N], pl.FP8E8M0],
     weight: pl.Tensor[[HC_MULT, D], pl.FP32],
@@ -2542,20 +2533,15 @@ def l3_engram_device(
     """Validate Device-backed lookup with nonzero per-rank fixture data."""
     ranks = pld.world_size()
     signal_buffer = pld.alloc_window_buffer([ranks], dtype=pl.INT32)
-    table_buffer = pld.alloc_window_buffer([2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
-    scales_buffer = pld.alloc_window_buffer([2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8)
+    table_buffer = pld.alloc_window_buffer([2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], dtype=pl.UINT8)
     signal = pld.window(signal_buffer, [ranks], dtype=pl.INT32)
     for rank in pl.range(ranks):
-        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
-        table_scales = pld.window(scales_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8)
-        l2_initialize_engram(
-            payload[rank], scales[rank], signal, table, table_scales, device=rank,
-        )
+        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], dtype=pl.UINT8)
+        l2_initialize_engram(payload[rank], signal, table, device=rank)
     pld.tensor.barrier(signal)
     for rank in pl.range(ranks):
-        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
-        table_scales = pld.window(scales_buffer, [2 * TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], dtype=pl.UINT8)
-        l2_engram(ids[rank], table, table_scales, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
+        table = pld.window(table_buffer, [2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], dtype=pl.UINT8)
+        l2_engram(ids[rank], table, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
 
 
 def build_tensor_specs(ranks, tokens, *, weight_slots=1, prefill=False):
@@ -2778,15 +2764,15 @@ if __name__ == "__main__":
             entry = l3_engram_prefill
             golden = golden_engram_prefill
             compare = {"x": compare_engram_prefill, "pre_mix": ratio_allclose(atol=0, rtol=0, max_error_ratio=0)}
+        packed_table = pack_engram_table(payload, scales)
         sources = None
         if ENGRAM_STORAGE == "device":
             entry = l3_engram_device
             specs[1:1] = [
-                TensorSpec("payload", list(payload.shape), payload.dtype, init_value=payload),
-                TensorSpec("scales", list(scales.shape), scales.dtype, init_value=scales),
+                TensorSpec("payload", list(packed_table.shape), packed_table.dtype, init_value=packed_table),
             ]
         elif not args.compile_only:
-            sources = {"table": list(payload.unbind(0)), "scales": list(scales.unbind(0))}
+            sources = {"table": list(packed_table.unbind(0))}
         # Ring zero holds two BF16 projections and their padded MXFP8 payloads and scales.
         padded_rows = (capacity + 255) // 256 * 256
         graph_bytes = 2 * padded_rows * (2 * KV_OUT + ENGRAM_K + ENGRAM_K // MX_GROUP)

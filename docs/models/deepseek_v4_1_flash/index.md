@@ -180,12 +180,16 @@ INT32 seed interface.
 ### Engram storage
 
 `--engram-lookup host|device` selects Host or NPU memory for Engram tables.
-Host is the default. `--engram-storage` is an alias. The projection uses
-the table's original MXFP8 values and scales. Pack weights with
-`engram.pack_engram_projection` before upload.
+Host is the default. `--engram-storage` is an alias. Both backing modes share a
+single distributed window `engram_payload` of shape
+`[2 * ENGRAM_SHARD_ROWS, 264]` (`UINT8`), storing each row as
+`[256B MXFP8 payload | 8B UE8M0 scales]` with no separate `engram_scales`
+window. Pack logical payload and scale tables with `engram.pack_engram_table`
+and projection weights with `engram.pack_engram_projection` before upload.
 
 Recompile when changing lookup backing, `--engram-parallel-size`, or
-`--engram-table-rows`.
+`--engram-table-rows`, and when migrating from the previous two-window
+(`engram_scales` + `engram_payload`) Engram ABI.
 Lookup IDs are relative to each contiguous Engram group when grouping is enabled.
 
 ## Vision
