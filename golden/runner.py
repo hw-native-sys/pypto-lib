@@ -29,7 +29,7 @@ import threading
 import time
 import warnings
 import zipfile
-from collections import Counter
+from collections import Counter, deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence, Set
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
@@ -1014,6 +1014,57 @@ def _rank_submissions(loop: ast.For, index: str, round_index: str | None, column
     return submits
 
 
+def _group_rank_loop(
+    statements: list[ast.stmt], position: int, uses: Counter[str],
+) -> ast.For | None:
+    """Reduce the generated Group/fallback pair only when both submit the same rank arguments."""
+    if position < 2 or position + 1 >= len(statements):
+        return None
+    match statements[position - 2:position + 2]:
+        case [
+            ast.Assign(targets=[ast.Name(id=workers)], value=bounds),
+            ast.Assign(targets=[ast.Name(id=group)], value=ast.IfExp(
+                test=ast.Call(func=ast.Name(id="_can_group_chip_dispatch"),
+                              args=[ast.Name(id="orch"), ast.Name(id=source), ast.Name(id="tensors"), ast.Tuple()],
+                              keywords=[]),
+                body=ast.List(elts=[]), orelse=ast.Constant(value=None),
+            )),
+            ast.For(target=ast.Name(id=rank), iter=ast.Name(id=alias), body=[*bindings, branch], orelse=[]) as loop,
+            ast.If(test=guard, body=[publish], orelse=[]),
+        ] if source == alias == workers:
+            pass
+        case _:
+            return None
+
+    # No extra uses or rebindings of the range or accumulator are allowed.
+    if uses[workers] != 4 or uses[group] != 5 or "list" in (workers, group, rank):
+        return None
+    match branch:
+        case ast.If(
+            test=condition,
+            body=[ast.Expr(value=ast.Call(
+                func=ast.Name(id="_submit_chip"),
+                args=[ast.Name(id="orch"), chip, ast.Name(id=args), ast.Name(id="config"), ast.Name(id=worker)],
+                keywords=[],
+            )) as direct],
+            orelse=[append],
+        ) if worker == rank:
+            pass
+        case _:
+            return None
+    if (
+        ast.unparse(condition) != f"{group} is None"
+        or ast.unparse(append) != f"{group}.append(({args}, None))"
+        or ast.unparse(guard) != f"{group} is not None"
+        or ast.unparse(publish) != (
+            f"_submit_chip_group(orch, {ast.unparse(chip)}, {group}, config, workers=list({workers}))"
+        )
+        or not any(ast.unparse(stmt) == f"{args} = TaskArgs()" for stmt in bindings)
+    ):
+        return None
+    return ast.For(target=loop.target, iter=bounds, body=[*bindings, direct], orelse=[])
+
+
 def _is_collective_schedule(path: Path, world_size: int) -> bool:
     """Prove every chip dispatch in the generated entry occurs once on every rank."""
     if world_size < 2:
@@ -1031,7 +1082,11 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
     loop_writes = Counter(
         n.target.id for n in ast.walk(entry) if isinstance(n, ast.For) and isinstance(n.target, ast.Name)
     )
-    if any(writes[name] for name in ("world_size", "range", "_submit_chip", "_domain_provider", "orch")):
+    uses = Counter(n.id for n in names)
+    if any(writes[name] for name in (
+        "world_size", "range", "list", "_submit_chip", "_submit_chip_group",
+        "_can_group_chip_dispatch", "_domain_provider", "orch",
+    )):
         return False
     if any(n.id == "sub_ids" for n in names) or any(
         isinstance(n, (ast.Break, ast.Continue, ast.Return, ast.Try, ast.Raise, ast.NamedExpr))
@@ -1045,9 +1100,11 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
     columns: dict[str, str] = {}
     submits = 0
 
+    groups = 0
+
     def collect(stmts: list[ast.stmt], round_index: str | None = None) -> None:
-        nonlocal submits
-        for stmt in stmts:
+        nonlocal submits, groups
+        for position, stmt in enumerate(stmts):
             match stmt:
                 case ast.With(items=[ast.withitem(context_expr=ast.Call(func=func))]):
                     if ast.unparse(func) == "_domain_provider or orch.allocate_domain":
@@ -1066,11 +1123,14 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
                     # live round or reassigning an index breaks the proof.
                     if index == round_index or writes[index] != loop_writes[index]:
                         continue
-                    stop = _loop_stop(stmt)
+                    grouped = _group_rank_loop(stmts, position, uses) if isinstance(stmt.iter, ast.Name) else None
+                    stop = _loop_stop(grouped or stmt)
                     full_world = stop == world_size or (isinstance(stop, str) and stop in sizes)
-                    direct = _rank_submissions(stmt, index, round_index, columns) if full_world else 0
+                    direct = _rank_submissions(grouped or stmt, index, round_index, columns) if full_world else 0
                     if direct:
                         submits += direct
+                        if grouped is not None:
+                            groups += 1
                     elif round_index is None and isinstance(stop, int):
                         # The static round count may equal world_size. Prove
                         # coverage at the inner loop that submits the work.
@@ -1079,7 +1139,7 @@ def _is_collective_schedule(path: Path, world_size: int) -> bool:
     # Window setup can have its own conditionals and loops. Only count direct,
     # unconditional submissions, then check that none were hidden elsewhere.
     collect(entry.body)
-    return submits > 0 and submits == sum(n.id == "_submit_chip" for n in names)
+    return submits > 0 and submits == uses["_submit_chip"] and groups == uses["_submit_chip_group"]
 
 
 _rank_start_lock = threading.RLock()
@@ -1094,6 +1154,7 @@ def _build_rank_start_adapter(host: Path, work_dir: Path, *, device_gate: bool) 
     source = Path(__file__).with_name("rank_start.cpp")
     stamp = host.stat()
     key = hashlib.sha256(source.read_bytes())
+    key.update(source.with_name("rank_start_state.h").read_bytes())
     key.update(f"{host}:{stamp.st_mtime_ns}:{stamp.st_size}:{sdk}:{device_gate}".encode())
     target = work_dir / f"libgolden_rank_start_{key.hexdigest()[:16]}.so"
     if target.is_file():
@@ -2291,6 +2352,7 @@ def _run_l3_resident(
     reset_persistent_windows: bool | None = None,
     readback_outputs: bool = False,
     replay: _ReplayInputs | None = None,
+    dispatch_slots: int = 1,
 ) -> Any:
     """Dispatch an L3 program keeping resident weights device-resident.
 
@@ -2327,12 +2389,44 @@ def _run_l3_resident(
             "resident specs and window_sources are only supported for L3 distributed "
             "programs (a @pl.jit.host kernel compiled with distributed_config)."
         )
+    if dispatch_slots not in (1, 2):
+        raise ValueError("dispatch_slots must be 1 or 2")
+    if dispatch_slots > 1 and not persistent:
+        raise ValueError("dispatch_slots > 1 requires persistent=True")
 
     # Per-call IO + resident upload sources must be shared memory before prepare().
     pure_out_names = _l3_pure_out_names(compiled)
     run_config = cfg
+    bench = _bench_enabled() if benchmark_enabled is None else benchmark_enabled
     tensor_specs = [spec for spec in specs if isinstance(spec, TensorSpec)]
     resident_specs = [spec for spec in tensor_specs if spec.is_resident]
+    output_specs = [s for s in tensor_specs if s.direction == "out" and not s.is_resident]
+    if dispatch_slots == 2:
+        if not bench:
+            raise ValueError("dispatch_slots=2 requires a benchmark (PYPTO_BENCH=1)")
+        # PyPTO orders shared communication windows, not arbitrary resident handles.
+        # Cloning recurrent state would lose updates from the preceding dispatch.
+        writable = [s.name for s in resident_specs if s.direction != "in"]
+        if writable:
+            raise ValueError(
+                "dispatch_slots=2 cannot share writable resident state without ordered runtime support: "
+                + ", ".join(writable)
+            )
+        if any(s.direction not in ("in", "out") for s in tensor_specs):
+            raise ValueError("dispatch_slots=2 requires read-only inputs and slot-local pure outputs")
+    slot_outputs = (
+        [
+            {
+                s.name: torch.empty_like(
+                    tensors[s.name], device="cpu", memory_format=torch.contiguous_format,
+                ).share_memory_()
+                for s in output_specs
+            }
+            for _ in range(dispatch_slots)
+        ]
+        if bench and dispatch_slots > 1
+        else []
+    )
     pre_share_outputs = {n: tensors[n] for n in _output_spec_names(tensor_specs) if n in tensors}
     resident_out_names = _output_spec_names(resident_specs)
     overrides = _packed_resident_inputs(compiled, specs, tensors)
@@ -2350,11 +2444,15 @@ def _run_l3_resident(
     _share_in_place(
         tensors, overrides=overrides, readonly=readonly, mapped=mapped, preserve_storage=caller_outputs,
     )
-    upload = {**tensors, **overrides} if overrides else tensors
+    slot_upload = {
+        f"__dispatch_slot_{slot}_{spec.name}": slot_outputs[slot][spec.name]
+        for slot in range(len(slot_outputs))
+        for spec in output_specs
+    }
+    upload = {**tensors, **overrides, **slot_upload}
     res_views = {n: o for n, o in pre_share_outputs.items() if n in resident_out_names and tensors.get(n) is not o}
     io_views = {n: o for n, o in pre_share_outputs.items() if n not in resident_out_names and tensors.get(n) is not o}
     del pre_share_outputs
-    bench = _bench_enabled() if benchmark_enabled is None else benchmark_enabled
 
     def _dispatch_resident(
         dispatch_fn: "Callable[[Any, Callable[[int | None], list[Any]], list], None]",
@@ -2388,8 +2486,24 @@ def _run_l3_resident(
             prepare_kwargs["window_sources"] = window_sources
         if upload and _prepare_accepts_inherited_host_tensors(compiled):
             inherited = _inherited_upload_entries(upload, readonly)
+            if any(slot_outputs):
+                inherited_ptrs = {
+                    entry.data_ptr() for entry in inherited if isinstance(entry, torch.Tensor)
+                }
+                if any(
+                    output.data_ptr() not in inherited_ptrs
+                    for slot in slot_outputs
+                    for output in slot.values()
+                ):
+                    raise ValueError(
+                        "two-slot dispatch output buffers must be registered before worker startup"
+                    )
             if inherited:
                 prepare_kwargs["inherited_host_tensors"] = inherited
+        elif any(slot_outputs):
+            raise ValueError(
+                "dispatch_slots > 1 requires prepare() to support inherited_host_tensors"
+            )
         with _rank_start(compiled, run_config):
             if prepare_kwargs:
                 # Prewarm the runtime arena with the same ring sizing the dispatch uses.
@@ -2437,12 +2551,16 @@ def _run_l3_resident(
                     for name, handle, stacked, _ in resident_handles
                 }
 
-                def _dispatch_args(benchmark_dispatch_index: int | None) -> list[Any]:
+                def _dispatch_args(
+                    benchmark_dispatch_index: int | None,
+                    frame_outputs: Mapping[str, torch.Tensor] | None = None,
+                ) -> list[Any]:
+                    arg_overrides = {**resident_args, **(frame_outputs or {})}
                     regular_args = _ordered_args(
                         specs, tensors, scalar_specs_eff,
                         ctypes_scalars=False,
                         benchmark_dispatch_index=benchmark_dispatch_index,
-                        overrides=resident_args,
+                        overrides=arg_overrides,
                     )
                     if not external_windows:
                         return regular_args
@@ -2525,10 +2643,42 @@ def _run_l3_resident(
         _sync_caller_outputs(io_views, tensors)
         if golden_outputs is not None:
             _readback_and_validate(rt, resident_handles)
-        for _ in range(warmup - 1):
-            _run_one()
-        for _ in range(rounds):
-            _run_one()
+        if dispatch_slots == 1:
+            for _ in range(warmup - 1):
+                _run_one()
+            for _ in range(rounds):
+                _run_one()
+        else:
+            pending = deque()
+            latest_slot = 0
+            try:
+                for _ in range(warmup - 1 + rounds):
+                    slot = dispatch_index % dispatch_slots
+                    args = ordered_args(dispatch_index, slot_outputs[slot])
+                    pending.append((rt.submit(compiled, *args, config=run_config), slot))
+                    dispatch_index += 1
+                    latest_slot = slot
+                    if len(pending) == dispatch_slots:
+                        handle, _ = pending[0]
+                        handle.result()
+                        pending.popleft()
+                while pending:
+                    handle, _ = pending[0]
+                    handle.result()
+                    pending.popleft()
+            except BaseException:
+                while pending:
+                    try:
+                        pending[0][0].result()
+                    except BaseException:
+                        pass
+                    pending.popleft()
+                raise
+            for spec in output_specs:
+                target = tensors[spec.name]
+                caller_inf = torch.is_inference_mode_enabled()
+                with torch.inference_mode(caller_inf or target.is_inference()), torch.no_grad():
+                    target.copy_(slot_outputs[latest_slot][spec.name])
         _sync_caller_outputs(io_views, tensors)
         if readback_outputs:
             _readback_and_sync(rt, resident_handles)
@@ -2732,6 +2882,7 @@ def _run_pipeline(
     window_memory_source: str = "host",
     persistent: bool = False,
     reset_persistent_windows: bool | None = None,
+    dispatch_slots: int = 1,
     return_tensors: bool = False,
     prepare_device_dispatch: Callable | None = None,
 ) -> RunResult:
@@ -2765,6 +2916,14 @@ def _run_pipeline(
             passed=False, error=error,
             execution_time=time.time() - start, work_dir=work_dir,
         )
+
+    if dispatch_slots not in (1, 2):
+        return _fail("dispatch_slots must be 1 or 2")
+    if dispatch_slots == 2 and not compile_only:
+        if not _bench_enabled() or not persistent:
+            return _fail("dispatch_slots=2 requires PYPTO_BENCH=1 and persistent=True")
+        if not any(s.is_resident for s in tensor_specs) and window_sources is None:
+            return _fail("dispatch_slots=2 requires a prepared L3 worker with resident tensors or windows")
 
     compile_state: Any = None
     try:
@@ -2841,13 +3000,19 @@ def _run_pipeline(
         )
 
     benchmark_enabled = device_dispatch is None and _bench_enabled()
+    if dispatch_slots == 2 and device_dispatch is not None:
+        return _fail("dispatch_slots=2 is unavailable through one-shot device dispatch")
     if benchmark_enabled and _rank_start_supported(compiled, cfg) is False:
+        if dispatch_slots == 2:
+            return _fail("dispatch_slots=2 requires a uniform all-rank dispatch for the start gate")
         # Keep correctness coverage for partial or dependent rank schedules,
         # but never publish a multi-card timing without a common start.
         print("[RUN] benchmark skipped: no uniform all-rank dispatch for the start gate", flush=True)
         benchmark_enabled = False
     stepped = sorted(n for n, s in scalar_specs_eff.items() if s.has_benchmark_step)
     if benchmark_enabled and runtime_dir is not None and stepped:
+        if dispatch_slots == 2:
+            return _fail("dispatch_slots=2 cannot replay stepped scalars from runtime_dir")
         print(
             "[RUN]   benchmark skipped: runtime_dir replay cannot prove stepped "
             f"scalar(s) {stepped} reach the kernel; recompile to benchmark",
@@ -2887,11 +3052,14 @@ def _run_pipeline(
                     window_memory_source=window_memory_source,
                     persistent=persistent,
                     reset_persistent_windows=reset_persistent_windows,
+                    dispatch_slots=dispatch_slots,
                     readback_outputs=return_tensors,
                     replay=replay,
                 )
             except (AssertionError, ValueError) as e:
                 return _fail(str(e))
+        if dispatch_slots == 2 and bench is None:
+            return _fail("dispatch_slots=2 benchmark produced no timing samples")
         return _pass(bench)
 
     with _Stage("runtime"):
@@ -3058,6 +3226,8 @@ def run(
     reset_persistent_windows: bool | None = None,
     return_tensors: bool = False,
     constexpr: Mapping[str, Any] | None = None,
+    *,
+    dispatch_slots: int = 1,
 ) -> RunResult:
     """Compile *fn*, run it on device, and validate against golden.
 
@@ -3167,6 +3337,7 @@ def run(
             window_memory_source=window_memory_source,
             persistent=persistent,
             reset_persistent_windows=reset_persistent_windows,
+            dispatch_slots=dispatch_slots,
             return_tensors=return_tensors,
             prepare_device_dispatch=prepare_device_dispatch,
         )
