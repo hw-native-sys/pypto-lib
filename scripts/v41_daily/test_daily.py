@@ -145,7 +145,7 @@ class DailyTests(unittest.TestCase):
         pins = {k: "a"*40 for k in ("driver", "pypto", "pypto_lib", "simpler", "pto_isa", "pypto_serving")}
         base = "https://github.com/example/repository/blob/" + "a"*40
         for suite, rows, title in (
-            ("throughput", [(8, 64, 7., 8., 10.1234, 2., 4000., 3.25, 4, 9)], "高吞吐 · 128K · 等效 EP64"),
+            ("throughput", [(8, 64, 7., 8., 10.1234, "run_duration", 2., 4000., 3.25, 4, 9)], "高吞吐 · 128K · 等效 EP64"),
             ("lowlat", [("128K", 7., 8., 2., 500., 3.25, 0, 99)], "低延迟 · TP8 · Batch 1"),
         ):
             info = dict(**pins, cann="9.3", ptoas="0.80", **reports.input_versions(suite))
@@ -199,6 +199,18 @@ class DailyTests(unittest.TestCase):
                 self.assertIn(f"[大图]({stem}.svg)", section)
                 self.assertIn(f"[Perfetto JSON]({stem}.json?raw=1)", section)
                 self.assertIn(f"![{key} Host 泳道图]({stem}.svg?raw=1)", section)
+
+    def test_throughput_comment_uses_measured_host_timing(self):
+        pins = dict.fromkeys(("driver", "pypto", "pypto_lib", "simpler", "pto_isa"), "a" * 40)
+        info = dict(**pins, cann="9.3", ptoas="0.80", version_mode="latest", **reports.input_versions("throughput"))
+        row = (8, 64, 7., 8., 9.1234, "result_interval", 2., 4000., 0.125, 9, 9)
+        body = reports.comment("throughput", [row], info, "https://example.org", 1_800_000_000)
+        self.assertIn("Host 结果间隔 ms/步", body)
+        self.assertNotIn("Host 端到端", body)
+        self.assertIn("| 9.1234 | 0.1250 |", body)
+        other = (16, 128, 9., 10., 12., "run_duration", 2.5, 6400., 1., 0, 9)
+        with self.assertRaisesRegex(ValueError, "Mixed Host timing"):
+            reports.comment("throughput", [row, other], info, "https://example.org", 1_800_000_000)
 
     def test_lowlat_driver_selection_preserves_shared_lock(self):
         home = self.root / "lowlat"

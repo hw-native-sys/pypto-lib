@@ -77,7 +77,15 @@ def parser():
         run = commands.add_parser(name, parents=[common], allow_abbrev=False,
                                   help="Measure real TP8 decode with fixed acceptance (performance only)")
         run.add_argument("-d", "--device", type=_integers, default=os.environ.get("TASK_DEVICE"))
-        run.add_argument("--check-replay", action="store_true", help="Restore each request and verify a second decode")
+        replay = run.add_mutually_exclusive_group()
+        replay.add_argument("--check-replay", action="store_true", help="Restore each request and verify a second decode")
+        if name == "perf":
+            replay.add_argument(
+                "--two-inflight", action="store_true",
+                help="Overlap two TP8 steps only if peers finish resetting counters before the next notifications",
+            )
+        else:
+            run.set_defaults(two_inflight=False)
         run.add_argument("--cases", type=_integers, help="Run only these zero-based prepared case indices")
         run.add_argument("--output-dir", type=Path, help="New result directory")
         run.add_argument("--lang", choices=("zh", "en"), default="zh")
@@ -206,14 +214,12 @@ def _prepare(args):
     if args.warm_cache:
         warm_page_cache(pack.files, label="lowlat TP8")
     compiled_dir = program.compile_model(work, model, key, args.tp)
-    from golden.runner import _validate_compiled_spec_abi
-
     for i, case in enumerate(plan["cases"]):
         specs = model.build_tensor_specs(start_pos=case["anchor"], decode_steps=steps)
         if i == 0:
-            compiled = program.open_program(compiled_dir, program.run_config(range(args.tp)), key, specs)
+            compiled = program.open_program(compiled_dir, program.run_config(range(args.tp)), key, specs, storage)
         else:
-            _validate_compiled_spec_abi(compiled, specs)
+            program.validate_abi(compiled, specs, storage)
     _write(work / "plan.json", plan)
     print(f"Ready · {mode} TP{args.tp} · {len(plan['cases'])} cases · {work / 'plan.json'}")
 
@@ -295,6 +301,8 @@ def _run(args):
         raise ValueError("The lowlat Simpler pin changed. Rerun prepare with the pinned A5 runtime.")
     program.check_simpler()
     tp, mode, storage = plan["tp"], plan["mode"], plan["engram_storage"]
+    if args.two_inflight and not program.rank_arrays(storage):
+        raise ValueError("--two-inflight requires latest mode and Device Engram")
     if not args.device or len(args.device) != tp:
         raise ValueError(f"Pass {tp} allocated devices with -d or TASK_DEVICE")
     if os.environ.get("TASK_DEVICE") and set(args.device) != set(_integers(os.environ["TASK_DEVICE"])):
@@ -309,11 +317,9 @@ def _run(args):
         )
     cases = _load_cases(args, work, plan, model)
     config = program.run_config(args.device)
-    compiled = program.open_program(work / "artifacts" / key, config, key, cases[0][1])
-    from golden.runner import _validate_compiled_spec_abi
-
+    compiled = program.open_program(work / "artifacts" / key, config, key, cases[0][1], storage)
     for _, specs in cases[1:]:
-        _validate_compiled_spec_abi(compiled, specs)
+        program.validate_abi(compiled, specs, storage)
     from scripts.v41_dspark_eval.data_io import checkpoint_identity
     from .weights import WeightPack
 
@@ -336,7 +342,10 @@ def _run(args):
     with ExitStack() as stack:
         if startup and "prewarm_config" in inspect.signature(startup).parameters:
             stack.enter_context(worker_capacity_at_init())
-        records = run_cases(model, compiled, config, cases, pack, checkpoint, trace, check_replay=args.check_replay)
+        records = run_cases(
+            model, compiled, config, cases, pack, checkpoint, trace, check_replay=args.check_replay,
+            pipelined=args.two_inflight,
+        )
     digest = hashlib.sha256(trace.read_bytes()).hexdigest()
     for row in records:
         row.update(

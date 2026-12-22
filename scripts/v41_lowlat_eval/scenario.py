@@ -17,6 +17,11 @@ ACCEPT = 5
 PLAN = "v41_lowlat_fixed_plan_v2"
 RESULT = "v41_lowlat_fixed_v2"
 
+# These are the only rank-major outputs copied back on every step.
+STEP_OUTPUTS = ("accepted_ids", "accepted_counts", "active_widths", "last_sampled", "draft_ids",
+                "confidences", "committed")
+HOST_FEEDBACK = (*STEP_OUTPUTS, "first_query_positions")
+
 
 def scenario_fields():
     return dict(tp=TP, batch=BATCH, mode="real", draft_tokens=DRAFT_TOKENS, verify_width=WIDTH,

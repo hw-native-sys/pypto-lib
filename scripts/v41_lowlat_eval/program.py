@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from copy import copy
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ from pathlib import Path
 import sys
 import tempfile
 
-from .scenario import ACCEPT, DRAFT_TOKENS, TP, WIDTH
+from .scenario import ACCEPT, DRAFT_TOKENS, HOST_FEEDBACK, TP, WIDTH
 
 SIMPLER_COMMIT = Path(__file__).with_name("simpler.pin").read_text(encoding="ascii").strip()
 MODEL = "deepseek_v4_1_flash_lowlat"
@@ -90,6 +91,10 @@ def load_entry(tp: int, mode: str, storage="host", *, layout="native"):
     return model
 
 
+def rank_arrays(storage):
+    return storage == "device" and os.environ.get("V41_EVAL_VERSION_MODE") == "latest"
+
+
 def build_key(tp: int, mode: str, storage="host", *, layout="native") -> str:
     from pypto.jit._toolchain import capture_toolchain
 
@@ -98,6 +103,15 @@ def build_key(tp: int, mode: str, storage="host", *, layout="native") -> str:
         raise RuntimeError(f"Cannot identify A5 toolchain: {tools.failures}")
     digest = hashlib.sha256(f"{MODEL}:fixed-k7-accept5:{SIMPLER_COMMIT}:{tp}:{mode}:{tools.digest}".encode())
     digest.update(f":routed={layout}".encode())
+    if rank_arrays(storage):
+        from scripts.v41_dspark_eval import resident_abi
+
+        digest.update(Path(resident_abi.__file__).read_bytes())
+        digest.update(repr(HOST_FEEDBACK).encode())
+    elif os.environ.get("V41_EVAL_VERSION_MODE") == "latest":
+        from scripts.v41_dspark_eval.runtime import GROUP_REWRITE_VERSION
+
+        digest.update(f":{GROUP_REWRITE_VERSION}".encode())
     if storage == "device":
         digest.update(Path(__file__).with_name("device_entry.py").read_bytes())
     for folder in (ROOT / "models" / MODEL, ROOT / "golden"):
@@ -126,6 +140,15 @@ def _fingerprint(directory):
     return hashes
 
 
+def _group_host_entry(program: Path) -> None:
+    """Apply the same checked rank-loop rewrite as the throughput driver."""
+    from scripts.v41_dspark_eval.runtime import optimize_host_orch_file
+
+    stats = optimize_host_orch_file(program / "orchestration" / "host_orch.py")
+    if not (stats["optimized"] or stats.get("native_batched")):
+        print(f"Keeping original TP8 rank loop ({stats['reason']})", flush=True)
+
+
 def compile_model(workdir: Path, model, key: str, tp: int) -> Path:
     """Compile once on CPU. Reuse one dynamic program across both context lengths."""
     from pypto.pypto_core import passes
@@ -149,9 +172,15 @@ def compile_model(workdir: Path, model, key: str, tp: int) -> Path:
                     from .device_entry import get_entry
 
                     entry = get_entry(model)
+                if rank_arrays(model.ENGRAM_STORAGE):
+                    from scripts.v41_dspark_eval.resident_abi import as_rank_arrays
+
+                    entry = as_rank_arrays(entry, frozenset(HOST_FEEDBACK))
                 compiled = entry.compile(config=cfg)
             if Path(compiled.output_dir).resolve() != program.resolve():
                 raise RuntimeError(f"Unexpected build location {compiled.output_dir}")
+            if os.environ.get("V41_EVAL_VERSION_MODE") == "latest" and not rank_arrays(model.ENGRAM_STORAGE):
+                _group_host_entry(program)
             print("Prebuilding distributed A5 binaries on CPU", flush=True)
             prepare_prebuilt(program, "a5", BuildKind.DISTRIBUTED)
             (program / "lowlat.json").write_text(json.dumps({"build_id": key, "files": _fingerprint(program)}))
@@ -185,8 +214,40 @@ def _ready_handle(directory, key):
     return ArtifactHandle(directory, program_key, spec, directory.parent)
 
 
-def open_program(directory: Path, config, key: str, specs):
+def _element_specs(infos, specs):
+    """Compare a resident parameter with one shard, preserving the upload shape for the pack."""
+    result = []
+    for info, spec in zip(infos, specs, strict=True):
+        expected = None if spec.name in HOST_FEEDBACK else TP
+        if info.array_extent != expected:
+            raise ValueError(f"{spec.name}: expected array_extent={expected}, got {info.array_extent}")
+        if expected is None:
+            result.append(spec)
+            continue
+        if not spec.shape or spec.shape[0] != TP:
+            raise ValueError(f"{spec.name}: expected {TP} resident shards")
+        element = copy(spec)
+        element.shape = spec.shape[1:]
+        result.append(element)
+    return result
+
+
+def validate_abi(compiled, specs, storage):
     from golden.runner import _validate_compiled_spec_abi
+
+    if not rank_arrays(storage):
+        _validate_compiled_spec_abi(compiled, specs)
+        return
+    from golden.runner import _check_param_abi, _l3_pure_out_names, _stamp_directions
+
+    infos = [info for info in compiled._get_metadata()[0] if not info.is_distributed]
+    _check_param_abi(infos, _element_specs(infos, specs))
+    _stamp_directions(specs, infos)
+    if not set(HOST_FEEDBACK).issubset(_l3_pure_out_names(compiled)):
+        raise ValueError("Decode feedback must use write-only chip outputs")
+
+
+def open_program(directory: Path, config, key: str, specs, storage="device"):
     from pypto.jit.artifact_cache import ArtifactStore
     from pypto.runtime._artifact_runtime import restore_artifact
     from pypto.runtime._prebuilt import BuildKind, read_prebuilt
@@ -202,5 +263,5 @@ def open_program(directory: Path, config, key: str, specs):
         ArtifactStore(directory.parent, readonly=True), handle, directory.parent.parent / "runtime" / key,
         distributed_config=config.distributed_config,
     )
-    _validate_compiled_spec_abi(compiled, specs)
+    validate_abi(compiled, specs, storage)
     return compiled

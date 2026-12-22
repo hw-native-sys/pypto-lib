@@ -78,6 +78,7 @@ from scripts.v41_dspark_eval.data_io import (
 # ---------------------------------------------------------------------------
 
 OPT_MARKER = "# [v41_dspark_eval:host_orch_opt_v1]"
+GROUP_REWRITE_VERSION = "rank-array-spmd-v1"
 
 _HELPER_BLOCK = """\
 # --- v41_dspark_eval host_orch_opt helpers (self-contained, no sys.path dependency) ---
@@ -530,8 +531,11 @@ class _EvalRankGroup:
         if len(self.tasks) != world_size or not self.tasks:
             raise ValueError("Incomplete rank group")
         seed = self.config.outer_calendar_hash
-        digest = blake2b(repr(tuple(self.keys)).encode("ascii"), digest_size=8).digest()
-        self.config.outer_calendar_hash = int.from_bytes(digest, "little")
+        bucket = self.keys[0]
+        if any(key != bucket for key in self.keys):
+            digest = blake2b(repr(tuple(self.keys)).encode("ascii"), digest_size=8).digest()
+            bucket = int.from_bytes(digest, "little")
+        self.config.outer_calendar_hash = bucket
         try:
             return orch.submit_next_level_group(
                 self.chip, self.tasks, self.config, workers=list(range(world_size))
@@ -602,16 +606,25 @@ def optimize_host_orch_source(source: str) -> tuple[str, dict[str, Any]]:
             "optimized": True, "already_optimized": True, "loops_rewritten": 0,
             "hoisted_rank_columns": 0, "inlined_rank_columns": 0, "hoisted_invariant_tensors": 0,
         }
-    if "submit_next_level_group" in source:
+    tree = ast.parse(source)
+    entry_fn = _find_entry_function(tree)
+    if entry_fn is None:
+        return source, {"optimized": False, "reason": "no_entry_function", "loops_rewritten": 0}
+    # The generated Calendar helper contains both submit methods. The entry
+    # selects a single rank with worker= and a native group with workers=.
+    if any(
+        isinstance(call, ast.Call) and (
+            (isinstance(call.func, ast.Attribute) and call.func.attr == "submit_next_level_group")
+            or (isinstance(call.func, ast.Name) and call.func.id == "_submit_chip"
+                and any(kw.arg == "workers" for kw in call.keywords))
+        )
+        for call in ast.walk(entry_fn)
+    ):
         return source, {
             "optimized": False, "native_batched": True, "loops_rewritten": 0,
             "hoisted_rank_columns": 0, "inlined_rank_columns": 0, "hoisted_invariant_tensors": 0,
         }
 
-    tree = ast.parse(source)
-    entry_fn = _find_entry_function(tree)
-    if entry_fn is None:
-        return source, {"optimized": False, "reason": "no_entry_function", "loops_rewritten": 0}
     if any(isinstance(n, ast.FunctionDef) and n.name == "_submit_chip" for n in tree.body):
         return _batch_bound_entry(source, entry_fn)
     loops = _find_candidate_rank_loops(entry_fn)
@@ -950,7 +963,7 @@ def _prepare_graph_calendars(directory: Path, batch: int) -> None:
             LOG.info("COMPILE", f"{path.name} · {_GRAPH_CALENDAR_ABI} · B{batch}")
 
 
-def _adapt_count_abi(source: bytes, model: bytes) -> bytes:
+def _adapt_count_abi(source: bytes, model: bytes, *, uniform_counts: bool = False) -> bytes:
     """Keep the public HOST tensor ABI while forwarding scalar CHIP counts on newer models."""
     bodies = [node for node in ast.parse(model).body
               if isinstance(node, ast.FunctionDef) and node.name == "_decode_fwd_dspark_body"]
@@ -966,18 +979,20 @@ def _adapt_count_abi(source: bytes, model: bytes) -> bytes:
             or any(ast.unparse(p.annotation) != "pl.Scalar[pl.INT32]" for p in counts)):
         raise ValueError("Unknown DSpark token-count ABI")
 
-    # Compute the upstream TP maximum independently per rank so each
-    # submission stays last in the rank loop. The output capacity is fixed.
-    edits = (
-        ("    moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],\n"
-         "    attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],",
-         "    local_moe_tokens: pl.Scalar[pl.INT32],\n"
-         "    attention_count: pl.Scalar[pl.INT32],\n"
-         "    group_rows: pl.Scalar[pl.INT32],"),
-        ("        moe_num_tokens, attention_num_tokens, final_norm_weight, lm_head_weight,",
-         "        local_moe_tokens, attention_count, group_rows, final_norm_weight, lm_head_weight,"),
-        ("        l2_decode_fwd_dspark_eval(",
-         """        local_moe_tokens = pl.read(moe_num_tokens, [rank])
+    # Perf replay checks that the two count vectors are uniform before
+    # dispatch. Read them once before SPMD so all members share a bucket.
+    loop = "    for rank in pl.range(pld.world_size()):"
+    launch = "        l2_decode_fwd_dspark_eval("
+    if uniform_counts:
+        scalar_edit = (loop, """    local_moe_tokens = pl.read(moe_num_tokens, [0])
+    attention_count = pl.read(attention_num_tokens, [0])
+    group_rows = pl.max(1, attention_count)
+    bucket = pl.cast(attention_count, pl.INT64) * (PADDED_ROWS + 1) + local_moe_tokens
+    bucket = bucket * (PADDED_ROWS + 1) + group_rows
+    bucket = bucket * (DECODE_BATCH + 1) + DECODE_BATCH
+""" + loop)
+    else:
+        scalar_edit = (launch, """        local_moe_tokens = pl.read(moe_num_tokens, [rank])
         attention_count = pl.read(attention_num_tokens, [rank])
         group_rows = pl.max(1, attention_count)
         if LM_HEAD_TP_SIZE > 1:
@@ -987,7 +1002,16 @@ def _adapt_count_abi(source: bytes, model: bytes) -> bytes:
         bucket = pl.cast(attention_count, pl.INT64) * (PADDED_ROWS + 1) + local_moe_tokens
         bucket = bucket * (PADDED_ROWS + 1) + group_rows
         bucket = bucket * (DECODE_BATCH + 1) + DECODE_BATCH
-        l2_decode_fwd_dspark_eval("""),
+""" + launch)
+    edits = (
+        ("    moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],\n"
+         "    attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],",
+         "    local_moe_tokens: pl.Scalar[pl.INT32],\n"
+         "    attention_count: pl.Scalar[pl.INT32],\n"
+         "    group_rows: pl.Scalar[pl.INT32],"),
+        ("        moe_num_tokens, attention_num_tokens, final_norm_weight, lm_head_weight,",
+         "        local_moe_tokens, attention_count, group_rows, final_norm_weight, lm_head_weight,"),
+        scalar_edit,
         ("shared_w3_scale[rank], moe_num_tokens,\n"
          "            attention_num_tokens, final_norm_weight[rank], lm_head_weight[rank],",
          "shared_w3_scale[rank],\n"
@@ -1003,7 +1027,7 @@ def _adapt_count_abi(source: bytes, model: bytes) -> bytes:
     return text.encode()
 
 
-def _entry_source() -> bytes:
+def _entry_source(*, uniform_counts: bool = False) -> bytes:
     """Specialize the driver's draft output to its allocated capacity in tracking builds."""
     source = Path(__file__).with_name("entries.py").read_bytes()
     if os.getenv("V41_EVAL_VERSION_MODE") != "latest":
@@ -1019,10 +1043,10 @@ def _entry_source() -> bytes:
 
     source = source.replace(dim, b"DECODE_BATCH, DRAFT_DSPARK_QUERY_WIDTH").replace(bind, b"")
     model = repo_root() / "models/deepseek_v4_1_flash/decode_fwd_dspark.py"
-    return _adapt_count_abi(source, model.read_bytes())
+    return _adapt_count_abi(source, model.read_bytes(), uniform_counts=uniform_counts)
 
 
-def _compile_entries(artifact_dir: Path):
+def _compile_entries(artifact_dir: Path, *, uniform_counts: bool = False):
     if os.getenv("V41_EVAL_VERSION_MODE") != "latest":
         from scripts.v41_dspark_eval import entries
 
@@ -1030,7 +1054,7 @@ def _compile_entries(artifact_dir: Path):
     # PyPTO inspects Python source during compilation. Keep the exact driver
     # entry with the artifact and bind its bytes into the build identity.
     path = artifact_dir / "capacity_entry.py"
-    path.write_bytes(_entry_source())
+    path.write_bytes(_entry_source(uniform_counts=uniform_counts))
     spec = importlib.util.spec_from_file_location("v41_capacity_entry", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -1071,7 +1095,11 @@ def suite_build_identity(*, portable: bool = False) -> str:
         tool_id,
     )
     if os.getenv("V41_EVAL_VERSION_MODE") == "latest":
-        inputs += (_GRAPH_CALENDAR_ABI,)
+        inputs += (
+            _GRAPH_CALENDAR_ABI, GROUP_REWRITE_VERSION,
+            hashlib.sha256(_entry_source(uniform_counts=True)).hexdigest(),
+            hashlib.sha256(Path(__file__).with_name("resident_abi.py").read_bytes()).hexdigest(),
+        )
     return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
 
 
@@ -1187,8 +1215,12 @@ def compile_single_in_process(
     from pypto.pypto_core import passes
     from pypto.runtime import RunConfig
 
-    eval_mod = _compile_entries(artifact_dir)
+    eval_mod = _compile_entries(artifact_dir, uniform_counts=cfg.accept_control)
     entry = eval_mod.select_dspark_entry()
+    if os.getenv("V41_EVAL_VERSION_MODE") == "latest":
+        from scripts.v41_dspark_eval.resident_abi import as_rank_arrays
+
+        entry = as_rank_arrays(entry, HOST_STEP_INPUT_NAMES | HOST_STEP_OUTPUT_NAMES, group=cfg.accept_control)
     if (
         entry.__name__ != _entry_name(cfg)
         or eval_mod.EPLB_ENABLED != cfg.eplb
@@ -1247,6 +1279,17 @@ def compile_single_in_process(
                         prebuild_l2=prebuild_l2, optimize_host_orch=optimize_host_orch)
 
 
+def _session_shape(info) -> tuple[int, ...]:
+    """The manifest and device allocation use the full shape including the shard count."""
+    shape = tuple(int(dim) for dim in info.shape)
+    extent = getattr(info, "array_extent", None)
+    if extent is None:
+        return shape
+    if extent != WORLD_SIZE:
+        raise ValueError(f"Expected {WORLD_SIZE} shards for {info.name}, got {extent}")
+    return (extent, *shape)
+
+
 def _finish_compilation(cfg, artifact_dir, entry, compiled, build_identity, t0, *, prebuild_l2, optimize_host_orch):
     """Build the generated A5 program and publish it after checking the inputs."""
     actual_dir = artifact_dir / "compiled"
@@ -1268,7 +1311,7 @@ def _finish_compilation(cfg, artifact_dir, entry, compiled, build_identity, t0, 
         ))
 
     host_orch_opt_stats: dict[str, Any] = {"optimized": False}
-    if optimize_host_orch:
+    if optimize_host_orch and os.getenv("V41_EVAL_VERSION_MODE") != "latest":
         host_orch_path = actual_dir / "orchestration" / "host_orch.py"
         host_orch_opt_stats = optimize_host_orch_file(host_orch_path)
         LOG.info(
@@ -1287,7 +1330,7 @@ def _finish_compilation(cfg, artifact_dir, entry, compiled, build_identity, t0, 
 
     infos, _, _ = compiled._get_metadata()
     param_meta = [
-        {"name": name, "shape": list(info.shape), "dtype": str(info.dtype)}
+        {"name": name, "shape": list(_session_shape(info)), "dtype": str(info.dtype)}
         for name, info in zip(entry.param_names, infos, strict=True)
     ]
     from scripts.v41_dspark_eval.versions import pinned_sources
@@ -1631,6 +1674,18 @@ def check_snapshot_engram(
     return identity
 
 
+def _host_replay_slots(buffers: dict[str, torch.Tensor], pipelined: bool) -> tuple[dict[str, torch.Tensor], ...]:
+    """Allocate each mutable Host argument twice before the workers fork."""
+    if not pipelined:
+        return (buffers,)
+    second = {
+        name: torch.zeros_like(tensor).share_memory_()
+        for name, tensor in buffers.items()
+        if name == "forced_accept_counts" or name in HOST_STEP_OUTPUT_NAMES
+    }
+    return buffers, second
+
+
 class StandaloneDSparkSession:
     """Own a compiled DSpark program, persistent DistributedWorker, weights, Engram, and KV pools."""
 
@@ -1646,6 +1701,7 @@ class StandaloneDSparkSession:
         synthetic_weights: bool = False,
         zero_engram: bool = False,
         enable_chip_swimlane: int | None = None,
+        pipelined: bool = False,
     ) -> None:
         bootstrap_python_paths()
         from pypto.ir import DistributedCompiledProgram, DistributedConfig
@@ -1691,7 +1747,7 @@ class StandaloneDSparkSession:
         if len(infos) != len(self.param_names):
             raise RuntimeError(f"Compiled metadata count ({len(infos)}) != manifest param_names ({len(self.param_names)})")
         for meta, info in zip(self.manifest["param_meta"], infos, strict=True):
-            if list(info.shape) != meta["shape"] or str(info.dtype) != meta["dtype"]:
+            if list(_session_shape(info)) != meta["shape"] or str(info.dtype) != meta["dtype"]:
                 raise RuntimeError(f"Compiled argument {meta['name']} does not match its manifest. Rerun prepare.")
         self.param_infos = dict(zip(self.param_names, infos, strict=True))
         self.param_dtypes: dict[str, torch.dtype] = {}
@@ -1700,7 +1756,7 @@ class StandaloneDSparkSession:
             if getattr(info, "is_distributed", False):
                 continue
             self.param_dtypes[name] = _to_torch_dtype(info.dtype)
-            self.param_raw_shapes[name] = tuple(int(d) for d in info.shape)
+            self.param_raw_shapes[name] = _session_shape(info)
 
         self.concrete_shapes = self._resolve_concrete_shapes()
         LOG.detail("SESSION", t(
@@ -1725,6 +1781,7 @@ class StandaloneDSparkSession:
                 dtype = self.param_dtypes[name]
                 self.host_buffers[name] = torch.zeros(shape, dtype=dtype).share_memory_()
 
+        self.host_slots = _host_replay_slots(self.host_buffers, pipelined)
         for k, v in self.engram_tables.as_dict().items():
             if k in self.host_buffers:
                 self.host_buffers[k].copy_(v.to(self.host_buffers[k].dtype))
@@ -1841,7 +1898,7 @@ class StandaloneDSparkSession:
                 f"host_orch_opt={self.manifest.get('host_orch_opt', {}).get('optimized', False)}",
             ),
         )
-        inherited: list[Any] = list(self.host_buffers.values())
+        inherited: list[Any] = [tensor for slot in self.host_slots for tensor in slot.values()]
         if not self.synthetic_weights:
             from scripts.v41_dspark_eval.data_io import validate_prepacked_model
 
@@ -1997,22 +2054,24 @@ class StandaloneDSparkSession:
                 f"session_init={fmt_duration(time.perf_counter() - t_enter)}",
             ),
         )
-        self._bound_args = self._assemble_bound_args()
+        self._slot_args = tuple(self._assemble_bound_args(slot) for slot in self.host_slots)
         LOG.detail("SESSION", t(
-            f"会话就绪，已绑定 {len(self._bound_args)} 个参数。",
-            f"Session ready with {len(self._bound_args)} arguments bound.",
+            f"会话就绪，已绑定 {len(self.param_names)} 个参数。",
+            f"Session ready with {len(self.param_names)} arguments bound.",
         ))
         return self
 
-    def _assemble_bound_args(self) -> tuple[Any, ...]:
+    def _assemble_bound_args(self, slot: dict[str, torch.Tensor]) -> tuple[Any, ...]:
+        # Read-only Host inputs and the ordered device KV/state stay resident.
+        host = self.host_buffers | slot
         args: list[Any] = []
         for name in self.param_names:
             if name == "engram_scales":
                 args.append(self.engram_scales)
             elif name == "engram_payload":
                 args.append(self.engram_payload)
-            elif name in self.host_buffers:
-                args.append(self.host_buffers[name])
+            elif name in host:
+                args.append(host[name])
             elif name in self.device_buffers:
                 args.append(self.device_buffers[name])
             else:
@@ -2142,7 +2201,14 @@ class StandaloneDSparkSession:
         return kv_tel
 
     def step(self) -> None:
-        self.worker.run(self.compiled, *self._bound_args, config=self.run_config)
+        self.worker.run(self.compiled, *self._slot_args[0], config=self.run_config)
+
+    def submit_step(self, slot: int):
+        for name in ("attention_num_tokens", "moe_num_tokens"):
+            counts = self.host_buffers[name]
+            if counts.shape != (WORLD_SIZE,) or not torch.equal(counts, counts[:1].expand_as(counts)):
+                raise ValueError(f"Group replay requires identical {name} across all ranks")
+        return self.worker.submit(self.compiled, *self._slot_args[slot], config=self.run_config)
 
     def read_device_buffer(self, name: str) -> torch.Tensor:
         return copy_stacked_to_cpu(self.device_buffers[name], self.worker)

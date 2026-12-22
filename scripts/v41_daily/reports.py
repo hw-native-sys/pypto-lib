@@ -33,6 +33,7 @@ BATCHES = (8, 16, 32, 64, 128, 256)
 CONTEXTS = (16384, 131072)
 BEIJING = ZoneInfo("Asia/Shanghai")
 RANKS = {str(i) for i in range(8)}
+HOST_LABELS = {"run_duration": "Host 端到端 ms/步", "result_interval": "Host 结果间隔 ms/步"}
 MARKER = "<!-- pypto-lib-2198-{suite} -->"
 
 
@@ -161,8 +162,10 @@ def _throughput(folder, versions):
         device = min(walls.values())
         host = row.get("host_wall_median_ms")
         require(positive(host), f"Missing or invalid Host step time for B{batch}")
+        timing = row.get("host_timing")
+        require(timing in HOST_LABELS and timing == entry.get("host_timing"), f"Invalid Host timing for B{batch}")
         tpot = device / row["measured_accept_rate"]
-        rows.append((batch, batch * 8, core, device, host, tpot, batch * 1000 / tpot))
+        rows.append((batch, batch * 8, core, device, host, timing, tpot, batch * 1000 / tpot))
         log = Path(env["terminal_log"])
         require(log.parent.resolve() == folder.resolve() and re.fullmatch(r"display-[\d_]+\.log", log.name),
                 "Unexpected source of the terminal log")
@@ -278,9 +281,12 @@ def comment(suite, rows, versions, base, measured):
     name = "高吞吐 · 128K · 等效 EP64" if high else "低延迟 · TP8 · Batch 1"
     lines = [MARKER.format(suite=suite), f"### [{name} · {when} 北京时间 · 8 × A5]({base}/report.md)", ""]
     if high:
-        lines += ["| B/卡 | GB | AICore ms | Device ms | Host 端到端 ms/步 | 步间隔 ms | ms/token | tok/s/卡 |",
+        timings = {row[5] for row in rows}
+        require(len(timings) == 1, "Mixed Host timing across throughput batches")
+        label = HOST_LABELS[timings.pop()]
+        lines += [f"| B/卡 | GB | AICore ms | Device ms | {label} | 步间隔 ms | ms/token | tok/s/卡 |",
                   "|---:|---:|---:|---:|---:|---:|---:|---:|"]
-        for batch, gb, core, device, host, tpot, card, gap, _, _ in rows:
+        for batch, gb, core, device, host, _, tpot, card, gap, _, _ in rows:
             lines.append(f"| {batch} | {gb} | {core:.4f} | {device:.4f} | {host:.4f} | {gap:.4f} | {tpot:.4f} | {card:,.2f} |")
     else:
         lines += ["| 上下文 | AICore ms | Device ms | 步间隔 ms | 整组 TPOT ms | 单请求 tok/s |", "|---:|---:|---:|---:|---:|---:|"]
