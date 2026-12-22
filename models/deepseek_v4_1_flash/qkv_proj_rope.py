@@ -306,11 +306,13 @@ def norm_projection_tile(
     """Normalize a 16 x 1280 Q tile or a 4 x 5120 draft context tile in BF16."""
     fold_chunks = width // 5 // 64
     partial_count = 4 * fold_chunks
-    partials = pl.create_tile([rows * (width * 4 // 5 // 64)], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+    partials = pl.create_tile([rows * (width * 4 // 5 // 64) + 64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     inverse_rows = pl.create_tile([64], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     rounded = pl.create_tile([rows * width], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     with pl.reg_scope():
         mask64 = pl.reg.full_mask(lanes=64)
+        zeros = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
+        _pad = pl.reg.store(partials, rows * partial_count, zeros)
         # Fold the final fifth onto the first fifth before reducing the 64-lane partial sums.
         for row_idx in pl.hardware_loop(rows):
             base_offset = row_idx * width
@@ -335,16 +337,18 @@ def norm_projection_tile(
                 square_sum = pl.reg.reduce_sum(pl.reg.mul(x, x, mask64), mask64, reassoc=True)
                 _sum64 = pl.reg.store(partials, row_idx * partial_count + body_chunk + fold_chunks, square_sum)
         pl.reg.mem_bar("VST_VLD")
-        partial_mask = pl.reg.full_mask(lanes=width * 4 // 5 // 64)
+        partial_mask = pl.reg.active_mask(width * 4 // 5 // 64, lanes=64)
         for row in pl.hardware_loop(rows):
-            row_partial = pl.reg.load(partials, row * partial_count, lanes=width * 4 // 5 // 64)
-            total = pl.reg.reduce_sum(row_partial, partial_mask, reassoc=True)
+            values = pl.reg.load(partials, row * partial_count, lanes=64)
+            total = pl.reg.reduce_sum(values, partial_mask, reassoc=True)
             _sum = pl.reg.store(inverse_rows, row, total)
         pl.reg.mem_bar("VST_VLD")
         inverse_store_mask = pl.reg.full_mask(lanes=64)
-        row_sums = pl.reg.load(inverse_rows, 0, lanes=64)
-        # Correct the reciprocal square root for all active rows together.
+        # Read only the initialized row sums.
         active_mask = pl.reg.active_mask(rows, lanes=64)
+        lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+        row_sums = pl.reg.gather(inverse_rows, lane, active_mask)
+        # Correct the reciprocal square root for all active rows together.
         one = pl.reg.broadcast(1.0, lanes=64, dtype=pl.FP32)
         half = pl.reg.broadcast(0.5, lanes=64, dtype=pl.FP32)
         three_halves = pl.reg.broadcast(1.5, lanes=64, dtype=pl.FP32)
@@ -375,18 +379,18 @@ def norm_projection_tile(
         _inverses_written = pl.reg.store(inverse_rows, 0, inverses, inverse_store_mask)
 
         pl.reg.mem_bar("VST_VLD")
-        channel_mask = pl.reg.full_mask(lanes=64)
+        channel_mask = pl.reg.full_mask(lanes=128)
         # Round once to BF16 so both output paths quantize the same values.
-        for channel_chunk in pl.hardware_loop(width // 64):
+        for channel_chunk in pl.hardware_loop(width // 128):
             weight_part = pl.reg.convert(
-                pl.reg.load(gamma, channel_chunk * 64, lanes=64), dtype=pl.FP32
+                pl.reg.load(gamma, channel_chunk * 128, lanes=128), dtype=pl.FP32
             )
             for row in pl.hardware_loop(rows):
-                offset = row * width + channel_chunk * 64
+                offset = row * width + channel_chunk * 128
                 row_inverse = pl.reg.load(inverse_rows, row, lanes=1)
-                inverse = pl.reg.broadcast(row_inverse, lanes=64, dtype=pl.FP32)
+                inverse = pl.reg.broadcast(row_inverse, lanes=128, dtype=pl.FP32)
                 normalize_input = pl.reg.convert(
-                    pl.reg.load(input_flat, offset, lanes=64), dtype=pl.FP32
+                    pl.reg.load(input_flat, offset, lanes=128), dtype=pl.FP32
                 )
                 result = pl.reg.mul(
                     pl.reg.mul(normalize_input, inverse, channel_mask), weight_part, channel_mask
@@ -2748,6 +2752,8 @@ def packed_q_window_specs(rows, active):
     row = torch.arange(rows)[:, None]
     column = torch.arange(QKV_WIDTH)[None, :]
     values = torch.exp2(((row + column // 32) % 5 - 2).float())
+    # Give all 16 rows in each Q tile distinct sums of squares to expose cross-row reductions.
+    values[:, :Q_LORA] *= (row % MX_M_TILE + 1).float()
     sign = torch.randint(2, values.shape, generator=torch.Generator().manual_seed(31)) * 2 - 1
     slots = torch.arange(rows)
     slots = torch.where(slots % 512 >= 384, slots // 512 * 128 + slots % 128, -1)
