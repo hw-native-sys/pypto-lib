@@ -1252,6 +1252,14 @@ def _dispatch(
     differ only in scalar marshalling — L3 reads args through the fork-inherited
     shared mapping and takes Python scalars, L2 takes ctypes.
     """
+    # Standalone replay can reach this path with only host-backed array
+    # arguments. Their descriptors belong to a specific prepared worker.
+    if _has_tensor_arrays(compiled):
+        _run_l3_resident(
+            compiled, specs, tensors, scalar_specs_eff, cfg, None, 0, 0, {},
+            benchmark_enabled=False,
+        )
+        return
     ordered = _ordered_args(
         specs, tensors, scalar_specs_eff, ctypes_scalars=not _is_l3(compiled)
     )
@@ -1961,6 +1969,27 @@ def _matches_shape(artifact: tuple[int, ...], shape: Sequence[int]) -> bool:
     return len(artifact) == len(shape) and all(a == -1 or a == s for a, s in zip(artifact, shape, strict=True))
 
 
+def _has_tensor_arrays(compiled: Any) -> bool:
+    metadata = compiled._get_metadata() if hasattr(compiled, "_get_metadata") else None
+    return isinstance(metadata, tuple) and any(
+        getattr(info, "array_extent", None) is not None for info in metadata[0]
+    )
+
+
+def _matches_spec_shape(info: Any, shape: Sequence[int]) -> bool:
+    """Compare a stacked upload's leading shard count and local element shape."""
+    extent = getattr(info, "array_extent", None)
+    if extent is not None:
+        if not shape or shape[0] != extent:
+            return False
+        shape = shape[1:]
+        if getattr(info, "layout", None) == "NZ":
+            from pypto.ir.param_info import arg_shape_as_declared
+
+            shape = arg_shape_as_declared(shape, info)
+    return _matches_shape(tuple(info.shape), shape)
+
+
 def _check_param_abi(param_infos: Any, specs: list[TensorSpec | ScalarSpec]) -> None:
     """Reject any drift between the artifact's parameters and *specs*.
 
@@ -2015,10 +2044,16 @@ def _check_param_abi(param_infos: Any, specs: list[TensorSpec | ScalarSpec]) -> 
             if artifact_shape is None:
                 mismatches.append(f"{name}: expected tensor shape={expected_shape}, artifact is scalar")
             else:
-                canonical = _matches_shape(artifact_shape, expected_shape)
-                packed = spec.upload_shape is not None and _matches_shape(artifact_shape, spec.upload_shape)
+                extent = getattr(info, "array_extent", None)
+                if extent is not None and spec.is_resident and spec.resident != "stacked":
+                    mismatches.append(f"{name}: a tensor array cannot reside on a single worker")
+                if extent is None and spec.resident == "stacked":
+                    mismatches.append(f"{name}: stacked residency requires a pl.Array of tensors")
+                canonical = _matches_spec_shape(info, expected_shape)
+                packed = spec.upload_shape is not None and _matches_spec_shape(info, spec.upload_shape)
                 if not (canonical or packed):
-                    mismatches.append(f"{name}: shape spec={expected_shape} artifact={artifact_shape}")
+                    declared = artifact_shape if extent is None else (extent, *artifact_shape)
+                    mismatches.append(f"{name}: shape spec={expected_shape} artifact={declared}")
                 elif packed and (canonical or directions.get(info.direction) != "in"):
                     mismatches.append(f"{name}: packed ABI requires an unambiguous input-only parameter")
 
@@ -2120,6 +2155,18 @@ def _alloc_empty_stacked_tensor(rt: Any, spec: TensorSpec) -> Any:
         raise
 
 
+def bind_host_array(worker: Any, tensor: torch.Tensor) -> tuple[Any, ...]:
+    """Bind shared CPU rows to an ordered HOST tensor array without copying.
+
+    Keep the original tensor alive until the prepared worker completes the run.
+    """
+    from pypto.runtime.distributed_runner import bind_host_tensors
+
+    if tensor.device.type != "cpu" or not tensor.is_shared() or tensor.ndim < 2:
+        raise ValueError("A HOST tensor array requires a shared CPU tensor shaped [ranks, *element_shape]")
+    return bind_host_tensors(worker._w, {"shards": list(tensor.unbind(0))})["shards"]
+
+
 def _stacked_nz_argument(rt: Any, storage: Any) -> Any:
     """Bind packed NZ storage with logical dimensions and whole-rank blocked views."""
     from pypto.runtime import StackedDeviceTensor
@@ -2192,11 +2239,11 @@ def _packed_resident_inputs(
     if not candidates:
         return {}
     infos, _, _ = compiled._get_metadata()
-    shapes = {_strip_ssa_suffix(info.name): info.shape for info in infos}
+    by_name = {_strip_ssa_suffix(info.name): info for info in infos}
     active: list[TensorSpec] = []
     for spec in candidates:
         assert spec.upload_shape is not None and spec.pack_for_upload is not None
-        if _matches_shape(tuple(shapes[spec.name]), spec.upload_shape):
+        if _matches_spec_shape(by_name[spec.name], spec.upload_shape):
             active.append(spec)
     if not active:
         return {}
@@ -2545,17 +2592,30 @@ def _run_l3_resident(
                 nz_names = {
                     _strip_ssa_suffix(info.name) for info in param_infos
                     if getattr(info, "layout", None) == "NZ" and len(info.shape or ()) == 5
+                    and getattr(info, "array_extent", None) is None
                 }
                 resident_args = {
                     name: _stacked_nz_argument(rt, handle) if stacked and name in nz_names else handle
                     for name, handle, stacked, _ in resident_handles
                 }
+                # A model may keep the same array ABI for resident state and
+                # per-step CPU inputs. Bind the latter once after worker init.
+                host_arrays = {
+                    _strip_ssa_suffix(info.name) for info in param_infos
+                    if getattr(info, "array_extent", None) is not None
+                } - resident_args.keys()
+                resident_args.update(
+                    (name, bind_host_array(rt, tensors[name])) for name in host_arrays
+                )
 
                 def _dispatch_args(
                     benchmark_dispatch_index: int | None,
                     frame_outputs: Mapping[str, torch.Tensor] | None = None,
                 ) -> list[Any]:
                     arg_overrides = {**resident_args, **(frame_outputs or {})}
+                    if frame_outputs:
+                        for name in host_arrays.intersection(frame_outputs):
+                            arg_overrides[name] = bind_host_array(rt, frame_outputs[name])
                     regular_args = _ordered_args(
                         specs, tensors, scalar_specs_eff,
                         ctypes_scalars=False,
@@ -3039,7 +3099,9 @@ def _run_pipeline(
     # any benchmark rounds (validation + benchmark are handled inside; return
     # early). A Host-window entry needs the prepared worker even with no
     # resident specs because the one-shot dispatch cannot bind window sources.
-    if device_dispatch is None and (any(s.is_resident for s in tensor_specs) or window_sources is not None):
+    if device_dispatch is None and (
+        any(s.is_resident for s in tensor_specs) or window_sources is not None or _has_tensor_arrays(compiled)
+    ):
         if window_sources is not None and not _is_l3(compiled):
             return _fail("window_sources require an L3 distributed program")
         with _Stage("runtime"):
@@ -3113,8 +3175,8 @@ def _program_entry(
     return _compile, None, "Program compile"
 
 
-def _has_distributed_param(fn: Any) -> bool:
-    """Return whether ``fn`` declares any external ``DistributedTensor`` parameter."""
+def _requires_signature_compile(fn: Any) -> bool:
+    """Identify parameters whose binding cannot be represented by a single tensor sample."""
     func = getattr(fn, "_func", fn)
     if not callable(func):
         return False
@@ -3123,6 +3185,7 @@ def _has_distributed_param(fn: Any) -> bool:
     except (TypeError, ValueError):
         return False
     try:
+        import pypto.language as pl
         from pypto.language.distributed.typing import DistributedTensor  # noqa: PLC0415
     except ImportError:
         return False
@@ -3132,6 +3195,8 @@ def _has_distributed_param(fn: Any) -> bool:
             continue
         inner = getattr(ann, "inner", ann)
         if isinstance(inner, DistributedTensor) or inner is DistributedTensor:
+            return True
+        if isinstance(inner, pl.Array) and isinstance(inner.dtype, pl.Tensor):
             return True
     return False
 
@@ -3176,10 +3241,10 @@ def _jit_entry(
 
     def _compile(cfg: Any, compile_scalars: dict[str, ScalarSpec]) -> Any:
         scalar_specs = [s for s in specs if isinstance(s, ScalarSpec)]
-        if any(spec.compile_runtime for spec in scalar_specs) or _has_distributed_param(fn):
+        if any(spec.compile_runtime for spec in scalar_specs) or _requires_signature_compile(fn):
             import pypto.language as pl
 
-            # pl.RUNTIME and external DistributedTensor parameters require
+            # Runtime scalars, external windows and tensor arrays use
             # annotation-driven signature compilation: omit every tensor sample
             # and provide all scalar parameters by name.
             scalar_compile_args = {

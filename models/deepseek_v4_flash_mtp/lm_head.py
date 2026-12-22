@@ -367,7 +367,7 @@ lm_head_with_sampling_test = pl.jit(_lm_head_with_sampling)
 @pl.jit.host
 def l3_lm_head(
     hidden_states: pl.Tensor[[WORLD_SIZE, TEST_TOKENS, D], pl.BF16],
-    lm_head_weight: pl.Tensor[[WORLD_SIZE, VOCAB_PER_TP, D], pl.BF16],
+    lm_head_weight: pl.Array[WORLD_SIZE, pl.Tensor[[VOCAB_PER_TP, D], pl.BF16]],
     sampling_temperatures: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.FP32],
     sampling_top_ks: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.INT32],
     sampling_seeds: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.INT32],
@@ -403,7 +403,7 @@ def l3_lm_head(
 @pl.jit.host
 def l3_lm_head_projection(
     hidden_states: pl.Tensor[[WORLD_SIZE, TEST_TOKENS, D], pl.BF16],
-    lm_head_weight: pl.Tensor[[WORLD_SIZE, VOCAB_PER_TP, D], pl.BF16],
+    lm_head_weight: pl.Array[WORLD_SIZE, pl.Tensor[[VOCAB_PER_TP, D], pl.BF16]],
     logit_row_indices: pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS], pl.INT32],
     logits: pl.Out[pl.Tensor[[WORLD_SIZE, MAX_LOGIT_ROWS, VOCAB], pl.FP32]],
 ):

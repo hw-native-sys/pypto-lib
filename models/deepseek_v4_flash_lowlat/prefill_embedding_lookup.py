@@ -59,13 +59,9 @@ def l2_lookup_prefill_input(
 
 @pl.jit.host
 def l3_lookup_prefill_input(
-    embedding_weight: pl.Tensor[[RANKS, LOOKUP_VOCAB, HIDDEN], pl.BF16],
-    input_ids: pl.Tensor[[RANKS, LOOKUP_ROWS], pl.INT64],
-    x_hc: pl.Out[pl.Tensor[[RANKS, LOOKUP_ROWS, HC_MULT, HIDDEN], pl.FP32]],
+    embedding_weight: pl.Array[RANKS, pl.Tensor[[LOOKUP_VOCAB, HIDDEN], pl.BF16]],
+    input_ids: pl.Array[RANKS, pl.Tensor[[LOOKUP_ROWS], pl.INT64]],
+    x_hc: pl.Out[pl.Array[RANKS, pl.Tensor[[LOOKUP_ROWS, HC_MULT, HIDDEN], pl.FP32]]],
 ):
-    embedding_weight.bind_dynamic(1, LOOKUP_VOCAB)
-    input_ids.bind_dynamic(1, LOOKUP_ROWS)
-    x_hc.bind_dynamic(1, LOOKUP_ROWS)
     for rank in pl.range(pld.world_size()):
         l2_lookup_prefill_input(embedding_weight[rank], input_ids[rank], x_hc[rank], device=rank)
-    return x_hc

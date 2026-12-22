@@ -294,7 +294,7 @@ SUPPORTED_CP_SIZES = (1, 2, 4, 8)
 SUPPORTED_EP_SIZES = (2, 4, 8)
 
 
-def _parse_parallel_size(name: str, default: int, choices: Tuple[int, ...]) -> int:
+def _parse_parallel_size(name: str, default: int, choices: Tuple[int, ...] = ()) -> int:
     flag = f"--{name}"
     size = default
     for index, argument in enumerate(sys.argv):
@@ -304,13 +304,15 @@ def _parse_parallel_size(name: str, default: int, choices: Tuple[int, ...]) -> i
             size = int(sys.argv[index + 1])
         elif argument.startswith(f"{flag}="):
             size = int(argument.split("=", 1)[1])
-    if size not in choices:
+    if choices and size not in choices:
         raise ValueError(f"{flag} must be one of {choices}, got {size}")
     return size
 
 
 LM_HEAD_TP_SIZE = _parse_parallel_size("lm-head-tp", 1, SUPPORTED_LM_HEAD_TP_SIZES)
 CP_SIZE = _parse_parallel_size("cp", 1, SUPPORTED_CP_SIZES)
+# Standalone attention validates its own DP choices and uses one tensor per CP and DP rank.
+PREFILL_ATTN_RANKS = CP_SIZE * _parse_parallel_size("dp", 1)
 EP_SIZE = _parse_parallel_size("ep", 2, SUPPORTED_EP_SIZES)
 DP_SIZE = EP_SIZE // CP_SIZE
 
