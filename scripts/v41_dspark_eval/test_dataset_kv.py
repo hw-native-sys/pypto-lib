@@ -154,5 +154,28 @@ class DatasetInputsTest(unittest.TestCase):
             low._check_dataset_plan(plan, self.directory)
 
 
+class ReviewedSnapshots(unittest.TestCase):
+    def test_locks_cover_both_released_banks(self):
+        release = prompts.release()
+        lock = json.loads(kv.LOCK.read_bytes())
+        self.assertEqual(lock["format"], "v41_dataset_snapshots_v1")
+        records = lock["snapshots"]
+        self.assertEqual(set(records), set(release["contexts"]))
+        self.assertEqual(len({row["snapshot_id"] for row in records.values()}), 2)
+        self.assertEqual(len({row["checkpoint_identity"] for row in records.values()}), 1)
+        expected = {"host_meta.pt", "dspark_state.pt", "reference_trace.pt"}
+        expected.update(
+            f"pools/{pool}.rank{rank}.lz4b" for pool in CACHE_POOL_NAMES for rank in range(8)
+        )
+        for length, row in records.items():
+            with self.subTest(length=length):
+                self.assertEqual(row["dataset_id"], prompts.default_directory().name)
+                self.assertEqual(row["prompt_tokens"], int(length))
+                self.assertEqual(row["prompt_sha256"], release["contexts"][length]["prompt_sha256"])
+                self.assertEqual(set(row["files"]), expected)
+                for digest in [row["manifest_sha256"], *row["files"].values()]:
+                    self.assertRegex(digest, r"^[0-9a-f]{64}$")
+
+
 if __name__ == "__main__":
     unittest.main()

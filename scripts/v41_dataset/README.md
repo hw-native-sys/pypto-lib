@@ -102,6 +102,36 @@ It covers request 0 for the independent first-character check. Prefill
 copies and verifies the three files before use. With no cache, it builds
 the lookup privately from the checkpoint.
 
+## Site cache inventory
+
+On the A5 host the shared root is
+`/data/disk2/models/pypto-lib/v41_dspark_eval`. For the published release
+the following paths contain about 2.39 GiB in total. The dataset ID comes
+from the release lock. The checkpoint ID identifies Flash-1017.
+
+| Content | Path below the shared root | Files | Consumers |
+|---|---|---:|---|
+| Prompts and token IDs | `datasets/<dataset_id>/` | 19 | All three |
+| Serving state, pools and reference traces | `dataset_snapshots/<dataset_id>/<checkpoint_id>/` | 104 | Both Decode suites |
+| First-question Engram rows | `dataset_engram/<dataset_id>/<checkpoint_id>/` | 3 | Prefill accuracy |
+
+Consumers have read access. Keep per-run weights, intermediate state,
+reports and traces in a separate writable workspace. The prompts can be
+verified without a model installation. Use the Decode environment for an
+optional CPU check of both published Serving captures from the repo root.
+
+```bash
+python3 - <<'PYVERIFY'
+from scripts.v41_dataset.dataset import default_directory
+from scripts.v41_dspark_eval.dataset_kv import LENGTHS, verified_snapshot
+
+checkpoint = "d7695d5e35774fff0a50a9d1d99f12781654fd11e5011a19a7c859955d57b114"
+for n in LENGTHS:
+    path, record = verified_snapshot(default_directory(), checkpoint, n)
+    print(n, record["snapshot_id"], path)
+PYVERIFY
+```
+
 ## Compare two private runs
 
 Use the same pinned sources, weight layout and timing matrix for A and B.
