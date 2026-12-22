@@ -286,7 +286,10 @@ def throughput(source, candidate):
         for dispatch in trace["per_rank_dispatches_per_round"].values():
             require(all(type(value) is int for value in dispatch), "Invalid EP64 dispatch count")
         key = f"B{b}"
-        cases[key] = dict(device_ms=min(map(number, medians.values())))
+        device = min(map(number, medians.values()))
+        # The daily rate uses Device wall. The raw performance JSON also contains an AICore rate.
+        tpot = device / row["measured_accept_rate"]
+        cases[key] = dict(device_ms=device, per_card_tokens_per_s=b * 1000 / tpot)
         walls[key] = []
         if samples:
             for i in range(1, 11):
@@ -582,6 +585,7 @@ def compare(suite, paths, threshold):
 
 LABELS = {
     "device_ms": "Device",
+    "per_card_tokens_per_s": "每卡 tok/s",
     "group_tpot_ms": "TPOT",
     "p50_ms": "p50",
     "p99_ms": "p99",
@@ -612,7 +616,8 @@ def markdown(report):
         "A 为原输入，B 为固定题库。耗时单位为 ms，变化率按 (B / A − 1) × 100% 计算。"
         f"变化率绝对值超过 {report['threshold_pct']:g}% 时提示复测。此工具不切换输入或更新线上报告。",
         "",
-        "Device 取八卡各自中位数的最小值。TP8 的 p50、p99 取每步最慢卡，整组 TPOT 用其总耗时除以 500。"
+        "Device 取八卡各自中位数的最小值。每卡吞吐按每卡批量 × 实测接受数 × 1000 ÷ Device 耗时折算。"
+        "TP8 的 p50、p99 取每步最慢卡，整组 TPOT 用其总耗时除以 500。"
         "Prefill 每端各取五轮最慢卡耗时的中位数。",
         "",
         "Device gap 取每个相邻步边界的最大同卡间隔，再取中位数。Host Δ 取下一步最早提交减去上一步最晚完成的中位数。"

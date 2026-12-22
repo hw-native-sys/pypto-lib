@@ -286,7 +286,10 @@ class ComparisonTests(unittest.TestCase):
         def check():
             return c.compare("throughput", self.pair, 5)
 
-        self.assertEqual(check()["changes"]["B256"]["device_ms"]["new"], 1.0)
+        changes = check()["changes"]
+        self.assertEqual(changes["B256"]["device_ms"]["new"], 1.0)
+        self.assertEqual(changes["B256"]["per_card_tokens_per_s"]["new"], 896000.0)
+        self.assertEqual(changes["B8"]["per_card_tokens_per_s"]["new"], 28000.0)
         for path in self.pair[1].glob("ep64/*.json"):
             data = json.loads(path.read_text())
             data["environment"]["pins"]["pypto"].update(actual="e" * 40, requested="e" * 40)
