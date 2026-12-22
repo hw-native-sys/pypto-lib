@@ -578,6 +578,10 @@ def _qkv_cube(
     pl.system.set_intra_block(DOWN_DONE + 16, pipe=pl.PipeType.FIX)
     for lane in pl.unroll(2):
         pl.system.set_intra_block(pl.cast(1 + lane * 16, pl.INT32), pipe=pl.PipeType.FIX)
+    # TEXTRACT lays out a full physical M in L0A. MAD must use that
+    # same pitch for every K panel, including partially filled tiles.
+    # A phased store must consume the final MAD result directly. Use an
+    # explicit M/FIX handoff when the store needs a narrower valid shape.
     up_scale_offset = UP_OFFSET + query_width * Q_LORA
     up_scale_bytes = pl.tensor.view(weights, [query_width * (Q_LORA // 32)], offsets=[up_scale_offset])
     up_wkv_scale = pl.tensor.view(up_scale_bytes, [Q_LORA // 64, 2 * query_width])
@@ -700,8 +704,8 @@ def _qkv_cube(
             # Both AIVs contribute 64 columns to the same physical N128 tile.
             # The full waves have already loaded every Q panel and both scale regions.
             narrow_valid_n = 128
-            narrow_seed0 = pl.tile.create([rows, 128], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
-            narrow_up_acc0 = pl.set_validshape(narrow_seed0, valid_m, narrow_valid_n)
+            narrow_seed0 = pl.tile.create([rows, 128], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            narrow_up_acc0 = pl.set_validshape(narrow_seed0, rows, narrow_valid_n)
             for phase in pl.unroll(3):
                 if phase == 0:
                     begin, end = 0, 1
@@ -741,7 +745,7 @@ def _qkv_cube(
                     # L0 payload copies can issue before the scale DMA completes.
                     if phase == 0:
                         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, sf_ready, core_type=pl.KernelType.AIC)
-                    lhs0 = pl.set_validshape(up_left0, valid_m, UP_K_TILE)
+                    lhs0 = pl.set_validshape(up_left0, rows, UP_K_TILE)
                     narrow_rhs0 = pl.set_validshape(narrow_up_right0, UP_K_TILE, narrow_valid_n)
                     tail_scales = pl.tile.transpose_view(tail_nn)
                     if phase == 0:
@@ -782,7 +786,7 @@ def _qkv_cube(
                         ] = pl.tile.extract(
                             activation, 0, UP_K_TILE, [rows, UP_K_TILE], target_memory=pl.Mem.Left,
                         )
-                        lhs1 = pl.set_validshape(up_left1, valid_m, UP_K_TILE)
+                        lhs1 = pl.set_validshape(up_left1, rows, UP_K_TILE)
                         up_scale1: pl.Tile[
                             [rows, UP_K_TILE // 32], pl.FP8E8M0, pl.MemRef('kv_decode_left_scale', slots=3)[2], pl.Mem.LeftScale,
                         ] = pl.tile.extract(
@@ -796,7 +800,7 @@ def _qkv_cube(
                         ] = pl.tile.extract(
                             activation, 0, UP_K_TILE, [rows, UP_K_TILE], target_memory=pl.Mem.Left,
                         )
-                        lhs1 = pl.set_validshape(up_left1, valid_m, UP_K_TILE)
+                        lhs1 = pl.set_validshape(up_left1, rows, UP_K_TILE)
                         up_scale1: pl.Tile[
                             [rows, UP_K_TILE // 32], pl.FP8E8M0, pl.MemRef('kv_decode_left_scale', slots=3)[2], pl.Mem.LeftScale,
                         ] = pl.tile.extract(
@@ -829,10 +833,20 @@ def _qkv_cube(
                     pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
                     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
                     if phase == 2:
-                        narrow_up_acc0 = pl.matmul_mx_acc(
-                            narrow_up_acc0, lhs1, up_scale1, narrow_rhs1, narrow_up_right_scale1, acc_phase=pl.AccPhase.Final,
-                        )
-                        query = pl.store(narrow_up_acc0, [up_row, up_col], query, st_phase=pl.STPhase.Final)
+                        if valid_m == rows:
+                            narrow_up_acc0 = pl.matmul_mx_acc(
+                                narrow_up_acc0, lhs1, up_scale1, narrow_rhs1, narrow_up_right_scale1, acc_phase=pl.AccPhase.Final,
+                            )
+                            query = pl.store(narrow_up_acc0, [up_row, up_col], query, st_phase=pl.STPhase.Final)
+                        else:
+                            narrow_up_acc0 = pl.matmul_mx_acc(
+                                narrow_up_acc0, lhs1, up_scale1, narrow_rhs1, narrow_up_right_scale1,
+                            )
+                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+                            query = pl.store(pl.set_validshape(narrow_up_acc0, valid_m, narrow_valid_n), [up_row, up_col], query)
+                            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+                            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
                     else:
                         narrow_up_acc0 = pl.matmul_mx_acc(
                             narrow_up_acc0, lhs1, up_scale1, narrow_rhs1, narrow_up_right_scale1, acc_phase=pl.AccPhase.Partial,
@@ -844,10 +858,10 @@ def _qkv_cube(
             valid_n = up_n_tile // 2
             if is_tail:
                 valid_n = up_tail_n
-            seed0 = pl.tile.create([rows, up_n_tile // 2], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
-            seed1 = pl.tile.create([rows, up_n_tile // 2], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
-            up_acc0 = pl.set_validshape(seed0, valid_m, valid_n)
-            up_acc1 = pl.set_validshape(seed1, valid_m, up_n_tile // 2)
+            seed0 = pl.tile.create([rows, up_n_tile // 2], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            seed1 = pl.tile.create([rows, up_n_tile // 2], dtype=pl.FP32, target_memory=pl.Mem.Acc)
+            up_acc0 = pl.set_validshape(seed0, rows, valid_n)
+            up_acc1 = pl.set_validshape(seed1, rows, up_n_tile // 2)
             for phase in pl.unroll(3):
                 if phase == 0:
                     begin, end = 0, 1
@@ -915,7 +929,7 @@ def _qkv_cube(
                         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, sf_ready, core_type=pl.KernelType.AIC)
                     elif up_task == cube and step == 1:
                         pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, Q_PANELS + 1, core_type=pl.KernelType.AIC)
-                    lhs0 = pl.set_validshape(up_left0, valid_m, UP_K_TILE)
+                    lhs0 = pl.set_validshape(up_left0, rows, UP_K_TILE)
                     rhs0 = pl.set_validshape(up_right0, UP_K_TILE, valid_n)
                     tail_scales = pl.tile.transpose_view(tail_nn)
                     if phase == 0:
@@ -956,7 +970,7 @@ def _qkv_cube(
                         ] = pl.tile.extract(
                             activation, 0, UP_K_TILE, [rows, UP_K_TILE], target_memory=pl.Mem.Left,
                         )
-                        lhs1 = pl.set_validshape(up_left1, valid_m, UP_K_TILE)
+                        lhs1 = pl.set_validshape(up_left1, rows, UP_K_TILE)
                         up_scale1: pl.Tile[
                             [rows, UP_K_TILE // 32], pl.FP8E8M0, pl.MemRef('kv_decode_left_scale', slots=3)[2], pl.Mem.LeftScale,
                         ] = pl.tile.extract(
@@ -970,7 +984,7 @@ def _qkv_cube(
                         ] = pl.tile.extract(
                             activation, 0, UP_K_TILE, [rows, UP_K_TILE], target_memory=pl.Mem.Left,
                         )
-                        lhs1 = pl.set_validshape(up_left1, valid_m, UP_K_TILE)
+                        lhs1 = pl.set_validshape(up_left1, rows, UP_K_TILE)
                         up_scale1: pl.Tile[
                             [rows, UP_K_TILE // 32], pl.FP8E8M0, pl.MemRef('kv_decode_left_scale', slots=3)[2], pl.Mem.LeftScale,
                         ] = pl.tile.extract(
@@ -1004,10 +1018,20 @@ def _qkv_cube(
                     pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
                     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
                     if phase == 2:
-                        up_acc0 = pl.matmul_mx_acc(
-                            up_acc0, lhs1, up_scale1, rhs1, up_right_scale1, acc_phase=pl.AccPhase.Final,
-                        )
-                        query = pl.store(up_acc0, [up_row, up_col], query, st_phase=pl.STPhase.Final)
+                        if valid_m == rows:
+                            up_acc0 = pl.matmul_mx_acc(
+                                up_acc0, lhs1, up_scale1, rhs1, up_right_scale1, acc_phase=pl.AccPhase.Final,
+                            )
+                            query = pl.store(up_acc0, [up_row, up_col], query, st_phase=pl.STPhase.Final)
+                        else:
+                            up_acc0 = pl.matmul_mx_acc(
+                                up_acc0, lhs1, up_scale1, rhs1, up_right_scale1,
+                            )
+                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+                            pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+                            query = pl.store(pl.set_validshape(up_acc0, valid_m, valid_n), [up_row, up_col], query)
+                            pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+                            pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
                     else:
                         up_acc0 = pl.matmul_mx_acc(
                             up_acc0, lhs1, up_scale1, rhs1, up_right_scale1, acc_phase=pl.AccPhase.Partial,
@@ -1073,11 +1097,21 @@ def _qkv_cube(
                         pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
                         pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1, core_type=pl.KernelType.AIC)
                         if phase == 2:
-                            up_acc1 = pl.matmul_mx_acc(
-                                up_acc1, lhs1, up_scale1, up_right1, up_right_scale1,
-                                acc_phase=pl.AccPhase.Final,
-                            )
-                            query = pl.store(up_acc1, [up_row, up_col + n_offset], query, st_phase=pl.STPhase.Final)
+                            if valid_m == rows:
+                                up_acc1 = pl.matmul_mx_acc(
+                                    up_acc1, lhs1, up_scale1, up_right1, up_right_scale1,
+                                    acc_phase=pl.AccPhase.Final,
+                                )
+                                query = pl.store(up_acc1, [up_row, up_col + n_offset], query, st_phase=pl.STPhase.Final)
+                            else:
+                                up_acc1 = pl.matmul_mx_acc(
+                                    up_acc1, lhs1, up_scale1, up_right1, up_right_scale1,
+                                )
+                                pl.system.set_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+                                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.FIX, 0, core_type=pl.KernelType.AIC)
+                                query = pl.store(pl.set_validshape(up_acc1, valid_m, up_n_tile // 2), [up_row, up_col + n_offset], query)
+                                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+                                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
                         else:
                             up_acc1 = pl.matmul_mx_acc(
                                 up_acc1, lhs1, up_scale1, up_right1, up_right_scale1,
