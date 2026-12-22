@@ -21,7 +21,7 @@ LANES_TILE = 64
 VOCAB_TILE = ((VOCAB + 3 * LANES_TILE - 1) // (3 * LANES_TILE)) * LANES_TILE
 
 NEG_INF = float("-inf")
-MISSING = 2147483647
+MISSING = 0xFFFFFFFF  # UINT32 max becomes -1 when read as INT32.
 MASS_SCALE = 2147483648.0
 LOAD_POLICY = pl.CachePolicy.NORMAL_FIRST_VICTIM
 
@@ -42,15 +42,25 @@ def sample_remap(
     workers = pl.tile.get_block_num()
     rows = pl.tensor.dim(target_ids, 0)
     pool = pl.tile.create([VOCAB_TILE], pl.FP32, pl.Mem.Vec)
-    local_ub = pl.tile.create([LANES_TILE], pl.INT32, pl.Mem.Vec)
+    local_ub = pl.tile.create([8], pl.INT32, pl.Mem.Vec)
     outside_ub = pl.tile.create([8], pl.UINT32, pl.Mem.Vec)
+
+    # Stage both indirections once per worker. Pad the UB allocation to 32 bytes
+    # but load only the valid entries, including for an odd batch or pool size.
+    pool_rows = pl.tensor.dim(draft_tokens, 0)
+    sources = pl.tile.load(
+        read_rows, [0], [(rows + 7) // 8 * 8], valid_shape=[rows], target_memory=pl.Mem.Vec, cache=LOAD_POLICY
+    )
+    tokens = pl.tile.load(
+        draft_tokens, [0], [(pool_rows + 7) // 8 * 8], valid_shape=[pool_rows], target_memory=pl.Mem.Vec, cache=LOAD_POLICY
+    )
     for row in pl.range(block, rows, workers):
         target = pl.tile.load(target_ids, [row, 0], [1, TOPK], target_memory=pl.Mem.Vec, cache=LOAD_POLICY)
-        source_row = pl.tensor.read(read_rows, [row], cache=pl.CachePolicy.DCACHE_BYPASS)
+        source_row = pl.tile.read(sources, [row])
         source = pl.cast(source_row, pl.INDEX)
         draft = pl.tile.load(draft_ids, [source, 0], [1, TOPK], target_memory=pl.Mem.Vec, cache=LOAD_POLICY)
         logs = pl.tile.load(draft_lp, [source, 0], [1, TOPK], target_memory=pl.Mem.Vec, cache=LOAD_POLICY)
-        token = pl.tensor.read(draft_tokens, [source], cache=pl.CachePolicy.DCACHE_BYPASS)
+        token = pl.tile.read(tokens, [source])
         target = pl.reshape(target, [TOPK])
         draft = pl.reshape(draft, [TOPK])
         logs = pl.reshape(logs, [TOPK])
@@ -60,7 +70,7 @@ def sample_remap(
         with pl.reg_scope(auto_sync=False):
             mask = pl.reg.full_mask(lanes=LANES_TILE)
             blank = pl.reg.broadcast(NEG_INF, lanes=LANES_TILE, dtype=pl.FP32)
-            missing = pl.reg.broadcast(MISSING, lanes=LANES_TILE, dtype=pl.INT32)
+            missing = pl.reg.broadcast(MISSING, lanes=LANES_TILE, dtype=pl.UINT32)
             best = missing
             # Keep each final scatter outside the loop. Full 16-trip loops lose matches on A5.
             for band in pl.unroll(3):
@@ -69,7 +79,7 @@ def sample_remap(
                     offset = i * LANES_TILE
                     query = pl.reg.load(target, offset, lanes=LANES_TILE)
                     if band == 0:
-                        pos = pl.reg.index_gen(pl.cast(offset, pl.INT32), lanes=LANES_TILE, dtype=pl.INT32)
+                        pos = pl.reg.index_gen(pl.cast(offset, pl.UINT32), lanes=LANES_TILE, dtype=pl.UINT32)
                         match = pl.reg.compares(query, token, mask, predicate="eq")
                         candidate = pl.reg.select(match, pos, missing)
                         best = pl.reg.minimum(best, candidate, mask)
@@ -82,7 +92,7 @@ def sample_remap(
                 offset = TOPK - LANES_TILE
                 query = pl.reg.load(target, offset, lanes=LANES_TILE)
                 if band == 0:
-                    pos = pl.reg.index_gen(pl.cast(offset, pl.INT32), lanes=LANES_TILE, dtype=pl.INT32)
+                    pos = pl.reg.index_gen(pl.cast(offset, pl.UINT32), lanes=LANES_TILE, dtype=pl.UINT32)
                     match = pl.reg.compares(query, token, mask, predicate="eq")
                     candidate = pl.reg.select(match, pos, missing)
                     best = pl.reg.minimum(best, candidate, mask)
@@ -129,13 +139,9 @@ def sample_remap(
                     pl.reg.mem_bar("VLD_VST")
 
             # Locate the draft token in target order, or report -1 if absent.
-            first = pl.reg.active_mask(1, lanes=LANES_TILE)
             minimum = pl.reg.reduce_min(best, mask)
-            position = pl.reg.group_broadcast(minimum, lanes=LANES_TILE)
-            absent = pl.reg.compares(position, MISSING, mask, predicate="eq")
-            sentinel = pl.reg.broadcast(-1, lanes=LANES_TILE, dtype=pl.INT32)
-            local = pl.reg.select(absent, sentinel, position)
-            _position = pl.reg.store(local_ub, 0, local, first)
+            local = pl.reg.interpret_cast(minimum, dtype=pl.INT32)
+            _position = pl.reg.store(local_ub, 0, local)
 
         aligned_row = pl.reshape(mapped, [1, TOPK])
         aligned = pl.tile.store(aligned_row, [row, 0], aligned, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
