@@ -13,9 +13,9 @@ from pathlib import Path
 
 import pytest
 
-from models.qwen3_8_27b import config
-from models.qwen3_8_27b.serving_contract import QWEN3_8_27B_SERVING_CONTRACT as CONTRACT
-from models.qwen3_8_27b.serving_contract import make_serving_contract
+from models.qwen3_8_27b_w8a8 import config
+from models.qwen3_8_27b_w8a8.serving_contract import QWEN3_8_27B_SERVING_CONTRACT as CONTRACT
+from models.qwen3_8_27b_w8a8.serving_contract import make_serving_contract
 
 
 @pytest.mark.parametrize("num_tokens", [2048, 4096, 32768])

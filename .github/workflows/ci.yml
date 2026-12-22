@@ -143,7 +143,7 @@ jobs:
             echo "run_qwen_serving_tests=true" >> "$GITHUB_OUTPUT"
           fi
           if [ "${{ github.event_name }}" = "pull_request" ] &&
-            printf '%s\n' "$CHANGED_FILES" | grep -qE '^models/qwen3_8_27b/'; then
+            printf '%s\n' "$CHANGED_FILES" | grep -qE '^models/qwen3_8_27b_w8a8/'; then
             echo "run_qwen35_serving_tests=true" >> "$GITHUB_OUTPUT"
           fi
           if [ "${{ github.event_name }}" = "pull_request" ] &&
@@ -456,7 +456,7 @@ jobs:
             > build_output/prompts.json
 
           # task-submit stores one line per command. Expand TASK_DEVICE only on the worker.
-          printf -v run_cmd 'set -e; cd %q; source activate.sh; python -m models.qwen3_8_27b.text_fwd --checkpoint %q' \
+          printf -v run_cmd 'set -e; cd %q; source activate.sh; python -m models.qwen3_8_27b_w8a8.text_fwd --checkpoint %q' \
             "$PWD" "$checkpoint"
           run_cmd+=" --prompts build_output/prompts.json --packed --decode-steps 2 --check -d \"\$TASK_DEVICE\""
           task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 1800 --run "$run_cmd"

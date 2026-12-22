@@ -15,7 +15,7 @@ tracked runnable set.
 | [deepseek_v4_1_flash_w8a8](deepseek_v4_1_flash_w8a8/index.md) | DeepSeek V4.1 Flash W8A8 Prefill and Decode with resident weights and paged caches on 16 A3 devices (DP4/TP4/EP16) | No model-specific job |
 | [glm5_3_flash](glm5_3_flash/index.md) | W8A8 prefill and decode on A2/A3 at TP8/EP8 or TP16/EP16, with hybrid KDA and NoPE-MLA attention, MoE, MTP, and a vision encoder | No model-specific job |
 | [qwen3_5_0_8b](qwen3_5_0_8b/index.md) | Qwen3.5-0.8B text prefill and decode from the official checkpoint with the shared Qwen3.8-27B W8A8/BF16 kernels | No model-specific job |
-| [qwen3_8_27b](qwen3_8_27b/index.md) | W8A8 Gated DeltaNet and gated-attention operators, decoder layers, and text entries with packed prefill cache ownership; model and serving integration are under development | No model-specific job |
+| [qwen3_8_27b_w8a8](qwen3_8_27b_w8a8/index.md) | W8A8 Gated DeltaNet and gated-attention operators, decoder layers, and text entries with packed prefill cache ownership; model and serving integration are under development | No model-specific job |
 | [qwen3_8_27b_bf16](qwen3_8_27b_bf16/index.md) | Unified TP2 BF16 64-layer Qwen3.8-27B prefill/decode (48 GDN + 16 full GQA attention) with NZ-packed SwiGLU FFN, 1-bank snapshots, and fused MTP3 drafter | No model-specific job |
 
 Each page covers that directory's deployment configuration and how its files
@@ -23,7 +23,7 @@ compose. The Qwen3-14B, V4-Flash MTP and Qwen3.8-27B pages also carry the
 optimization history of their tuned path —
 [Qwen3-14B optimization](qwen3_14b/optimization.md),
 [V4-Flash decode optimization](deepseek_v4_flash_mtp/decode_optimization.md) and
-[Qwen3.8-27B decode optimization](qwen3_8_27b/optimization.md) —
+[Qwen3.8-27B decode optimization](qwen3_8_27b_w8a8/optimization.md) —
 which record which levers moved the number and what each one cost.
 
 Entry points take script-specific platform and device arguments; inspect
