@@ -140,7 +140,7 @@ def build_l3_kernel(batch: int, *, hidden: int = HIDDEN):
         logits: pl.Out[pl.Tensor[[batch, VOCAB], pl.FP32]],
         valid_rows: pl.Scalar[pl.INDEX],
     ):
-        return kernel(residual, delta, norm_w, lm_w, logits, valid_rows)
+        return kernel(residual, delta, norm_w, lm_w, logits, valid_rows, worker=0)
 
     return l3_rms_lm_head
 

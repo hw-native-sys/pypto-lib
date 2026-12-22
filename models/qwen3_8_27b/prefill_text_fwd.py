@@ -292,6 +292,7 @@ def build_l3_kernel(t: int, *, rows: int, max_pages: int, kv_layer_stride: int,
             page_bases, visible_pages, block_table, final_norm_w, lm_w, logit_ids,
             conv_state, final_state, k_pages, v_pages,
             residual_out, mlp_out, logits, valid_rows,
+            worker=0,
         )
 
     return l3_prefill_fwd

@@ -68,7 +68,7 @@ def build_l3_kernel(batch: int, *, hidden: int = HIDDEN):
         embed_weight: pl.Tensor[[VOCAB, hidden], pl.BF16],
         out: pl.Out[pl.Tensor[[batch, hidden], pl.BF16]],
     ):
-        return kernel(input_ids, embed_weight, out)
+        return kernel(input_ids, embed_weight, out, worker=0)
 
     return l3_embedding
 
