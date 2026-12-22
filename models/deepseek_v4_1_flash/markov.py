@@ -19,7 +19,10 @@ from config import (
     SUPPORTED_EP_SIZES, SUPPORTED_LM_HEAD_TP_SIZES, LM_HEAD_TP_SIZE,
 )
 
-from sample import COMPACT_TOPK, COMPACT_POOL_SLOTS, COMPACT_POOL_ROWS, SAMPLING_KERNEL_DIR, SAMPLING_INCLUDES
+from sample import (
+    COMPACT_POOL_ROWS, COMPACT_POOL_SLOTS, COMPACT_TOPK, SAMPLING_INCLUDES, SAMPLING_KERNEL_DIR, USE_PYPTO_SAMPLING,
+)
+from compact_markov import markov_topk as pypto_markov_topk, markov_topk_shard
 
 
 # model config
@@ -370,7 +373,20 @@ def _markov_sample_step(
 ):
     """Dispatch either 2-stage Split-N (B <= 16) or 1-stage fused sampling via markov_topk."""
     workers = pl.min(DECODE_BATCH, pl.system.available_aiv_count())
-    if SPLIT_N_SHARDS > 1:
+    if USE_PYPTO_SAMPLING:
+        if SPLIT_N_SHARDS > 1:
+            shard_workers = pl.min(DECODE_BATCH * SPLIT_N_SHARDS, pl.system.available_aiv_count())
+            with pl.spmd(shard_workers, name_hint="markov_topk_shard"):
+                shard_vals, shard_ids = markov_topk_shard(
+                    logits, shard_vals, shard_ids, pl.cast(step, pl.INT64), SPLIT_N_SHARDS,
+                )
+        with pl.spmd(workers, name_hint="markov_topk_sample"):
+            draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids = pypto_markov_topk(
+                logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
+                draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids,
+                pl.cast(step, pl.INT64), SPLIT_N_SHARDS,
+            )
+    elif SPLIT_N_SHARDS > 1:
         shard_workers = pl.min(DECODE_BATCH * SPLIT_N_SHARDS, pl.system.available_aiv_count())
         with pl.spmd(shard_workers, name_hint="markov_topk_shard"):
             markov_topk(

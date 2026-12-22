@@ -60,6 +60,12 @@ COMPACT_NEG_INF = float("-inf")
 COMPACT_SCALE = 2147483648.0
 COMPACT_LOOKUP_THREADS = 64
 
+# Select before compiling. The PyPTO comparison path requires logits without NaNs.
+SAMPLING_IMPL = os.environ.get("PYPTO_V41_COMPACT_SAMPLING", "cpp")
+if SAMPLING_IMPL not in ("cpp", "pypto"):
+    raise ValueError("PYPTO_V41_COMPACT_SAMPLING must be 'cpp' or 'pypto'")
+USE_PYPTO_SAMPLING = SAMPLING_IMPL == "pypto"
+
 SAMPLING_KERNEL_DIR = Path(__file__).parent / "kernels"
 SAMPLING_CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
 SAMPLING_ASC = SAMPLING_CANN / "asc/include"
@@ -115,34 +121,37 @@ def prepare_read_rows(
     return read_rows, is_verify, row_to_req
 
 
-@pl.jit.extern(
-    source=SAMPLING_KERNEL_DIR / 'sample_topk.cpp', core_type='aiv',
-    include_dirs=SAMPLING_INCLUDES,
-)
-def sample_topk(
-    logits: pl.Tensor,
-    values: pl.Out[pl.Tensor],
-    ids: pl.Out[pl.Tensor],
-):
-    return values, ids
+if USE_PYPTO_SAMPLING:
+    from compact_remap import sample_remap
+    from compact_topk import sample_topk
+else:
+    @pl.jit.extern(
+        source=SAMPLING_KERNEL_DIR / 'sample_topk.cpp', core_type='aiv',
+        include_dirs=SAMPLING_INCLUDES,
+    )
+    def sample_topk(
+        logits: pl.Tensor,
+        values: pl.Out[pl.Tensor],
+        ids: pl.Out[pl.Tensor],
+    ):
+        return values, ids
 
-
-@pl.jit.extern(
-    source=SAMPLING_KERNEL_DIR / 'sample_remap.cpp', core_type='aiv',
-    include_dirs=SAMPLING_INCLUDES,
-)
-def sample_remap(
-    draft_ids: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
-    draft_lp: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
-    draft_tokens: pl.Tensor[[COMPACT_POOL_ROWS], pl.INT32],
-    read_rows: pl.Tensor[[COMPACT_ROWS], pl.INT32],
-    target_ids: pl.Tensor[[COMPACT_ROWS, COMPACT_TOPK], pl.INT32],
-    aligned: pl.Out[pl.Tensor[[COMPACT_ROWS, COMPACT_TOPK], pl.FP32]],
-    local_ids: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
-    identity: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
-    outside: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
-):
-    return aligned, local_ids, identity, outside
+    @pl.jit.extern(
+        source=SAMPLING_KERNEL_DIR / 'sample_remap.cpp', core_type='aiv',
+        include_dirs=SAMPLING_INCLUDES,
+    )
+    def sample_remap(
+        draft_ids: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
+        draft_lp: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
+        draft_tokens: pl.Tensor[[COMPACT_POOL_ROWS], pl.INT32],
+        read_rows: pl.Tensor[[COMPACT_ROWS], pl.INT32],
+        target_ids: pl.Tensor[[COMPACT_ROWS, COMPACT_TOPK], pl.INT32],
+        aligned: pl.Out[pl.Tensor[[COMPACT_ROWS, COMPACT_TOPK], pl.FP32]],
+        local_ids: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
+        identity: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
+        outside: pl.Out[pl.Tensor[[COMPACT_ROWS], pl.INT32]],
+    ):
+        return aligned, local_ids, identity, outside
 
 
 @pl.jit.aiv
@@ -722,11 +731,11 @@ def sample(
 ):
     """Sample fresh tokens using the shared compact sampling kernels."""
     rows = pl.tensor.dim(logits, 0)
-    values = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.FP32)
-    indices = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.INT32)
+    value_buffer = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.FP32)
+    index_buffer = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.INT32)
     workers = pl.min(rows, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="sample_topk"):
-        values, indices = sample_topk(logits, values, indices)
+        values, indices = sample_topk(logits, value_buffer, index_buffer)
     p_cdf = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.INT32)
     q_cdf = pl.create_tensor([1, COMPACT_TOPK], dtype=pl.INT32)
     logprobs = pl.create_tensor([rows, COMPACT_TOPK], dtype=pl.FP32)
@@ -735,13 +744,13 @@ def sample(
     no_verify = pl.create_tensor([1], dtype=pl.INT8)
     selected_draft_lp = pl.create_tensor([1], dtype=pl.FP32)
     with pl.spmd(workers, name_hint="fused_sampling"):
-        p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp = fused_sampling_aiv(
+        _p_cdf, _q_cdf, _logprobs, picked, _accepted, _draft_lp = fused_sampling_aiv(
             values, temperatures, top_ps, top_ks, values, positions, positions, positions,
             seeds, positions, no_verify, p_cdf, q_cdf, logprobs, selected, accepted, selected_draft_lp, False, 1,
         )
     lookup_tiles = (rows + COMPACT_LOOKUP_THREADS - 1) // COMPACT_LOOKUP_THREADS
     with pl.spmd(pl.min(lookup_tiles, workers), name_hint="sample_lookup"):
-        sampled_ids = lookup_aiv(indices, selected, sampled_ids, True)
+        sampled_ids = lookup_aiv(indices, picked, sampled_ids, True)
     return sampled_ids
 
 
