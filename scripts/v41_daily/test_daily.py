@@ -151,8 +151,8 @@ class DailyTests(unittest.TestCase):
         ):
             info.update(reports.input_versions(suite))
             body = reports.comment(suite, rows, info, base, 1_800_000_000)
-            self.assertIn("自然语言输入基线", body)
-            self.assertIn(info["dataset_id"][:12], body)
+            self.assertNotIn(info["dataset_id"][:12], body)
+            self.assertNotRegex(body, "题库|书摘|自然语言输入|旧输入")
             with self.assertRaisesRegex(ValueError, "natural dataset"):
                 reports.comment(suite, rows, dict(info, dataset_id="0" * 64), base, 1_800_000_000)
             if suite == "lowlat":
@@ -260,6 +260,7 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(rows[0], ("16K", 1.0, 1.0, 0.8, 1250.0, 2.4, 0, 99))
         self.assertEqual(len(files["host-gaps.csv"].splitlines()), 199)
         self.assertIn("device_gap_ms", files["report.csv"])
+        self.assertIn(versions["dataset_id"][:12], files["report.md"])
         self.assertIn("host-16k.svg", files["report.md"])
         self.assertIn("<svg", files["host-128k.svg"])
         trace = json.loads(files["host-16k.json"])

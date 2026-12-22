@@ -177,9 +177,10 @@ class PrefillPublication(unittest.TestCase):
         body = publish.render(dest)
         self.assertIn("首字符精度 · 通过", body)
         self.assertIn("期望 `3`", body)
-        self.assertIn(self.manifest["dataset_id"], body)
+        self.assertNotIn(self.manifest["dataset_id"][:12], body)
         self.assertNotIn("private question", body)
-        self.assertIn("自然语言输入基线", body)
+        self.assertNotRegex(body, "题库|题号|自然语言输入|旧输入")
+        self.assertIn(self.manifest["dataset_id"], publish.render(dest, include_inputs=True))
         self.assertTrue(body.startswith(publish.MARKER + "\n"))
         (dest / "real-di/prompt-7.json").write_text("[]")
         with patch.object(publish, "api") as api, self.assertRaises(ValueError):

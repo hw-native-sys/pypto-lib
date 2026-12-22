@@ -24,7 +24,7 @@ suite that failed and leave its previous measurement visible.
 
 ## Natural input baseline
 
-The daily comments and raw reports identify the natural-language release.
+The raw reports and version files identify the input release.
 Throughput uses all eight requests at 128K. TP8 selects rank 0, request 0
 at 16K and 128K. Old prompt files, previously converted TP8 plans and
 measurements without a matching dataset and snapshot identity are

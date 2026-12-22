@@ -256,6 +256,7 @@ def link(name, repo, revision):
 
 
 def comment(suite, rows, versions, base, measured):
+    check_inputs(suite, versions)
     require(all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", versions[k]) for k in ("cann", "ptoas")),
             "Invalid CANN or PTOAS version")
     high = suite == "throughput"
@@ -265,7 +266,6 @@ def comment(suite, rows, versions, base, measured):
     if not high:
         scenario += " · TP8 NZ" if versions.get("version_mode") == "latest" else " · TP8 native"
     lines = [MARKER.format(suite=suite), f"### {name}", "", f"{when} 北京时间 · 8 × A5 · 真实权重与 KV 回放 · {scenario}", ""]
-    lines += [dataset_note(suite, versions), ""]
     images = []
     for row in rows:
         key = f"B{row[0]}" if high else row[0]

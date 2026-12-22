@@ -180,17 +180,22 @@ def accuracy_line(work):
     )
 
 
-def render(work: Path) -> str:
-    """Emit only validated numbers and revision links. Traces and raw metadata stay local."""
+def render(work: Path, *, include_inputs: bool = False) -> str:
+    """Render the PR comment or include the input provenance for the local report."""
     pins = versions(work)
     results = verify(work)
     lines = [
         MARKER,
         "### 整网 Prefill · EP8 · 128K",
         "",
-        f"**自然语言输入基线** · 题库 `{pins['dataset_id']}`。性能档按卡使用题号 0–7，"
-        "精度档八卡统一使用题号 0。此前使用旧输入的结果需单独比较。",
-        "",
+    ]
+    if include_inputs:
+        lines += [
+            f"**自然语言输入基线** · 题库 `{pins['dataset_id']}`。性能档按卡使用题号 0–7，"
+            "精度档八卡统一使用题号 0。此前使用旧输入的结果需单独比较。",
+            "",
+        ]
+    lines += [
         f"{pins['date']} 北京时间 · 8 × A5 · DP8 · CP1 · LM Head TP1 · EPLB · 均衡路由",
         "",
         "| 新增 token/卡 | 请求数 × 新增 token | DSpark/DFlash | PyPTO ms | DeepInfer ms | "

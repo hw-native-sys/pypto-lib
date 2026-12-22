@@ -122,9 +122,9 @@ and SWA checks use the frozen question 0 sequence. The separate balanced
 4K diagnostic compares each rank against its own answer.
 
 `alignment-summary.json` and `accuracy.json` record the dataset ID, question
-indices, expected first characters and full input hashes. The daily comment
-identifies the new natural-language baseline. Keep measurements from before
-the input change separate. Publication validates all eight frozen prompts
+indices, expected first characters and full input hashes. The local
+`result.md` retains the dataset ID and request assignment. Keep measurements
+from before the input change separate. Publication validates all eight frozen prompts
 and rejects incomplete evidence or a result marked as a local comparison.
 
 ### Shared checkpoint rows for dataset accuracy

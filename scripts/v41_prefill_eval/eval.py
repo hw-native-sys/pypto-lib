@@ -149,7 +149,7 @@ def stage(work):
 def report(work):
     for name in ("check_pairs.py", "compare.py", "summarize-deepinfer-megamoe.py"):
         cpu(work, path("PREFILL_PTO_PYTHON"), name)
-    body = render(work)
+    body = render(work, include_inputs=True)
     (work / "result.md").write_text(body + "\n")
     print(body)
 
