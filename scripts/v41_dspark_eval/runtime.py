@@ -569,7 +569,7 @@ def _batch_bound_entry(source: str, entry: ast.FunctionDef) -> tuple[str, dict[s
                 and isinstance(call.args[2], ast.Name)
                 and isinstance(call.args[1], ast.Subscript) and ast.unparse(call.args[1].value) == "callables"
                 and isinstance(call.args[1].slice, ast.Constant)
-                and len(call.keywords) == 1 and call.keywords[0].arg == "worker"
+                and [kw.arg for kw in call.keywords] in (["worker"], ["worker", "outer_calendar_hash"])
                 and ast.unparse(call.keywords[0].value) == loop.target.id):
             return source, invalid
         task = call.args[2].id
@@ -950,6 +950,59 @@ def _prepare_graph_calendars(directory: Path, batch: int) -> None:
             LOG.info("COMPILE", f"{path.name} · {_GRAPH_CALENDAR_ABI} · B{batch}")
 
 
+def _adapt_count_abi(source: bytes, model: bytes) -> bytes:
+    """Keep the public HOST tensor ABI while forwarding scalar CHIP counts on newer models."""
+    bodies = [node for node in ast.parse(model).body
+              if isinstance(node, ast.FunctionDef) and node.name == "_decode_fwd_dspark_body"]
+    if len(bodies) != 1:
+        raise ValueError("Expected exactly one DSpark inline body")
+    params = bodies[0].args.args
+    names = [param.arg for param in params]
+    start = names.index("shared_w3_scale") + 1
+    counts = params[start:names.index("final_norm_weight")]
+    if [p.arg for p in counts] == ["moe_num_tokens", "attention_num_tokens"]:
+        return source
+    if ([p.arg for p in counts] != ["local_moe_tokens", "attention_count", "group_rows"]
+            or any(ast.unparse(p.annotation) != "pl.Scalar[pl.INT32]" for p in counts)):
+        raise ValueError("Unknown DSpark token-count ABI")
+
+    # Compute the upstream TP maximum independently per rank so each
+    # submission stays last in the rank loop. The output capacity is fixed.
+    edits = (
+        ("    moe_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],\n"
+         "    attention_num_tokens: pl.Tensor[[EP_SIZE], pl.INT32],",
+         "    local_moe_tokens: pl.Scalar[pl.INT32],\n"
+         "    attention_count: pl.Scalar[pl.INT32],\n"
+         "    group_rows: pl.Scalar[pl.INT32],"),
+        ("        moe_num_tokens, attention_num_tokens, final_norm_weight, lm_head_weight,",
+         "        local_moe_tokens, attention_count, group_rows, final_norm_weight, lm_head_weight,"),
+        ("        l2_decode_fwd_dspark_eval(",
+         """        local_moe_tokens = pl.read(moe_num_tokens, [rank])
+        attention_count = pl.read(attention_num_tokens, [rank])
+        group_rows = pl.max(1, attention_count)
+        if LM_HEAD_TP_SIZE > 1:
+            tp_base = rank // LM_HEAD_TP_SIZE * LM_HEAD_TP_SIZE
+            for peer in pl.unroll(LM_HEAD_TP_SIZE):
+                group_rows = pl.max(group_rows, pl.read(attention_num_tokens, [tp_base + peer]))
+        bucket = pl.cast(attention_count, pl.INT64) * (PADDED_ROWS + 1) + local_moe_tokens
+        bucket = bucket * (PADDED_ROWS + 1) + group_rows
+        bucket = bucket * (DECODE_BATCH + 1) + DECODE_BATCH
+        l2_decode_fwd_dspark_eval("""),
+        ("shared_w3_scale[rank], moe_num_tokens,\n"
+         "            attention_num_tokens, final_norm_weight[rank], lm_head_weight[rank],",
+         "shared_w3_scale[rank],\n"
+         "            local_moe_tokens, attention_count, group_rows, final_norm_weight[rank], lm_head_weight[rank],"),
+        ("            device=rank,", "            worker=rank, outer_calendar_hash=bucket,"),
+    )
+    text = source.decode()
+    for index, (before, after) in enumerate(edits):
+        # L3 retains the original pair of tensor arguments.
+        if text.count(before) != (2 if index == 0 else 1):
+            raise ValueError("Unexpected DSpark wrapper for scalar counts")
+        text = text.replace(before, after, 1)
+    return text.encode()
+
+
 def _entry_source() -> bytes:
     """Specialize the driver's draft output to its allocated capacity in tracking builds."""
     source = Path(__file__).with_name("entries.py").read_bytes()
@@ -962,7 +1015,11 @@ def _entry_source() -> bytes:
     bind = b"    draft_head_hidden.bind_dynamic(1, DRAFT_B_DYN)\n"
     if source.count(dim) != 2 or source.count(bind) != 1:
         raise ValueError("Unexpected DSpark draft output signature")
-    return source.replace(dim, b"DECODE_BATCH, DRAFT_DSPARK_QUERY_WIDTH").replace(bind, b"")
+    from scripts.v41_dspark_eval.data_io import repo_root
+
+    source = source.replace(dim, b"DECODE_BATCH, DRAFT_DSPARK_QUERY_WIDTH").replace(bind, b"")
+    model = repo_root() / "models/deepseek_v4_1_flash/decode_fwd_dspark.py"
+    return _adapt_count_abi(source, model.read_bytes())
 
 
 def _compile_entries(artifact_dir: Path):

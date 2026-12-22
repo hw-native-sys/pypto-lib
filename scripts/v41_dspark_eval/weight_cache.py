@@ -36,6 +36,11 @@ _SHARED_5B9CB874 = "08f44696db56cd1bfe5c559bf0724565e51eb9567942bbd723d5b1cc0423
 # 5623019e removes only the standalone golden_index_query_fp4 reference
 # from quant.py. It is outside the checkpoint packing path.
 _SHARED_5623019E = "c7a28e62cbef7c52191916736f7efd46d838f2bf5158b6e56e8ea7539fdde243"
+# In e269e776 only PREFILL_MAX_TOKENS changed among the packer inputs.
+# Decode weights, logical expert mapping, quantization and layout are unchanged.
+_SHARED_E269E776 = "146fb7d39b7c7df81722fcff21b35e83deb09eb28b68d0d2b4ad2512e9727e86"
+_ROUTED_5623019E = "d8eb508ef970f0b501e337fa212ec1ac94fe2a916234cc00adea21833f4d9b1e"
+_ROUTED_E269E776 = "a23721d247d081fae68c4babe890fd21adc3174e84630e9a7c129f5f9dce60ab"
 _GENERATION = ".generation-"
 _PACKERS = {
     False: (io.prepack_shared_backbone, io._pack_target_engram_weights),
@@ -102,10 +107,12 @@ def _contract(routed: bool) -> dict:
 
 def _compatible_contract(saved: object, current: dict, *, routed: bool) -> bool:
     """Accept the reviewed shared pack in one direction, retaining all other checks."""
-    return saved == current or (
-        not routed and current["layout"] in (_SHARED_5B9CB874, _SHARED_5623019E)
-        and saved == dict(current, layout=_SHARED_4C1CEBCC)
-    )
+    if saved == current:
+        return True
+    if routed:
+        return current["layout"] == _ROUTED_E269E776 and saved == dict(current, layout=_ROUTED_5623019E)
+    return (current["layout"] in (_SHARED_5B9CB874, _SHARED_5623019E, _SHARED_E269E776)
+            and saved == dict(current, layout=_SHARED_4C1CEBCC))
 
 
 def _record(path: Path) -> dict:

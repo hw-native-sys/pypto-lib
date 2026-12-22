@@ -19,6 +19,9 @@ import shlex
 from reports import dataset, encode, input_versions, read, require
 
 
+PTOAS_HOME = Path("/usr/local/ptoas")
+
+
 def replace(path, text):
     temp = path.with_suffix(".new")
     temp.write_text(text, encoding="utf-8")
@@ -32,7 +35,7 @@ def main():
     env = json.loads(read(sources / "resolved.json"))
     require(all(env[k]["actual"] == v and env[k]["status"] == "ok"
                 for k, v in pins.items() if k != "ptoas"), "Unverified component selection")
-    tools = Path("/usr/local/ptoas") / pins["ptoas"]
+    tools = PTOAS_HOME / pins["ptoas"]
     require(tools.is_dir(), "Selected PTOAS missing")
     inputs = json.loads(read(base / "inputs.json"))
     home = base / "throughput"

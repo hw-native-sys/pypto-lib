@@ -9,6 +9,7 @@
 """Local checks for the daily report boundary. No GitHub, allocator or hardware is required."""
 
 import csv
+import hashlib
 from io import StringIO
 import json
 import os
@@ -24,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import daily
 import publish
 import reports
+import select_run
 from test_swimlane import steps
 
 
@@ -52,6 +54,46 @@ class DailyTests(unittest.TestCase):
                 publish.target(self.root, "throughput")
         with patch.object(publish, "api", return_value={**pr, "state": "closed"}), self.assertRaises(ValueError):
             publish.target(self.root, "throughput")
+
+    def test_tracking_sync_replaces_old_prompts_and_config_paths(self):
+        source = self.root / "sources"
+        home = self.root / "throughput"
+        source.mkdir()
+        home.mkdir()
+        tools = self.root / "0.80"
+        tools.mkdir()
+        pins = dict.fromkeys(("pypto_lib", "pypto", "simpler", "pto_isa", "pypto_serving"), "a" * 40)
+        resolved = {k: {"actual": v, "path": str(source / k), "status": "ok"} for k, v in pins.items()}
+        (source / "latest.json").write_text(json.dumps(dict(pins, ptoas="0.80")))
+        (source / "resolved.json").write_text(json.dumps(resolved))
+        (self.root / "inputs.json").write_text(json.dumps(dict(
+            checkpoint="model", throughput="packed", lowlat="native")))
+        config = dict(dump=dict(prompts_file="old", question_only=True, sample_question="old"),
+                      perf=dict(ep8_prompts_file="old"), paths=dict(snapshot_dir="old"))
+        (home / "config.json").write_text(json.dumps(config))
+        expected = reports.input_versions("throughput")
+        bank = self.root / "datasets" / expected["dataset_id"]
+        snap = self.root / "dataset_snapshots" / bank.name / expected["checkpoint_identity"] / "full_128k_r1"
+        snap.mkdir(parents=True)
+        (snap / "manifest.json").write_bytes(b"snapshot")
+        expected["capture_manifest_sha256"] = hashlib.sha256(b"snapshot").hexdigest()
+        env = dict(TRACK=str(self.root), V41_EVAL_SOURCES=str(source), V41_DRIVER_SHA="d" * 40,
+                   ASCEND_HOME_PATH="cann-9.3.0")
+        with patch.dict(os.environ, env), patch.object(select_run, "input_versions", return_value=expected), \
+                patch.object(reports.dataset, "default_directory", return_value=bank), \
+                patch.object(reports.dataset, "load", return_value={"dataset_id": bank.name}), \
+                patch.object(select_run, "PTOAS_HOME", self.root):
+            select_run.main()
+            saved = json.loads((home / "config.json").read_text())
+            self.assertEqual(saved["paths"]["snapshot_dir"], str(snap))
+            self.assertEqual(saved["dump"]["dataset_dir"], str(bank))
+            self.assertFalse(saved["dump"]["prompts_file"] or saved["dump"]["question_only"])
+            self.assertIsNone(saved["dump"]["sample_question"])
+            self.assertNotIn("ep8_prompts_file", saved["perf"])
+            self.assertIn(str(bank), (self.root / "resolved.sh").read_text())
+            (snap / "manifest.json").write_bytes(b"unapproved")
+            with self.assertRaisesRegex(ValueError, "Unapproved"):
+                select_run.main()
 
     def test_daily_isolation_and_no_duplicates(self):
         with patch.object(daily.shutil, "which", return_value="/bin/true"), \
