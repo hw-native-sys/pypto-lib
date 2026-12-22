@@ -79,6 +79,13 @@ metadata.
 
 ## Inputs and preparation
 
+The [optional natural-language comparison](../v41_dataset/README.md) uses
+rank 0, request 0 from the reviewed 16K and 128K Serving captures. Use a
+fresh work directory for this arm and pass `--dataset-dir "$DATASET"` to
+both `prepare` and `perf`. Omit any legacy snapshot arguments. Keep the
+same TP8 weight pack and routed layout in both runs. The capture recipe
+below with `requests.txt` applies only to the original prompts.
+
 Use the [A5 environment](../../docs/get-started/installation.md) from the
 repository root. Keep PyPTO, Simpler, PTOAS, `PYTHONPATH` and
 `LD_LIBRARY_PATH` unchanged between preparation and measurement.

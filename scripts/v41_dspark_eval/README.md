@@ -4,6 +4,14 @@ This experimental suite is for standalone evaluation and is excluded from mainli
 Run `python scripts/v41_dspark_eval/eval.py` from the pypto-lib repository root.
 The suite uses eight physical A5 devices and four verification rows per request (three draft tokens).
 
+For the [optional natural-language comparison](../v41_dataset/README.md),
+use the normal equivalent EP64 preparation. Add `--dataset-dir "$DATASET"`
+to `perf` and select a separate output directory. This selects the reviewed
+128K Serving capture for the release and checkpoint. Omit any old
+`--snapshot-dir`, `--prompts-file` or sample question. Each of the eight
+ranks keeps one request and expands its own KV into private batch pages.
+The default inputs, native EP8 checks and daily reports are unchanged.
+
 ## Quick start and terminal logs
 
 The operator display and Markdown report default to Chinese. Use `--lang en`
