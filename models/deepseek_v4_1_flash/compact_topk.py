@@ -339,9 +339,7 @@ def _append_block(
             # CAPACITY_TILE reserves a full histogram window after the last valid element.
             _values = pl.reg.store(values, dest, kept)
             _ids = pl.reg.store(ids, dest, token)
-    appended = pl.cast(pl.tile.read(status, [0]), pl.INDEX) >> 2
-    aligned = ((appended + 7) >> 3) * 8
-    return length + aligned
+    return status
 
 
 @pl.jit.inline(auto_scope=False)
@@ -377,6 +375,58 @@ def _prefetch_pages(
         else:
             d3 = pl.cast(base - 3 * PAGE_TILE, pl.INT32)
     return stage, d0, d1, d2, d3
+
+
+@pl.jit.inline(auto_scope=False)
+def _scan_block(
+    read: pl.Tile[[1, BLOCK_TILE], pl.FP32, pl.Mem.Vec],
+    write: pl.Tile[[1, BLOCK_TILE], pl.FP32, pl.Mem.Vec],
+    logits: pl.Tensor,
+    row: pl.Scalar[pl.INDEX],
+    start: pl.Scalar[pl.INDEX],
+    width: pl.constexpr,
+    base_page: pl.Scalar[pl.INDEX],
+    next_block: pl.Scalar[pl.INDEX],
+    d0: pl.Scalar[pl.INT32],
+    d1: pl.Scalar[pl.INT32],
+    d2: pl.Scalar[pl.INT32],
+    d3: pl.Scalar[pl.INT32],
+    threshold: pl.Scalar[pl.INT32],
+    values: pl.Tile[[CAPACITY_TILE], pl.FP32, pl.Mem.Vec],
+    ids: pl.Tile[[CAPACITY_TILE], pl.INT32, pl.Mem.Vec],
+    length: pl.Scalar[pl.INDEX],
+):
+    """Overlap the next four page loads with filtering the current block."""
+    pages = (width + PAGE_TILE - 1) // PAGE_TILE
+    blocks = pages // 4
+    size = pages - 2
+    stride = (size - (65537 * 65521) % size) % size
+    tail = (width - PAGE_TILE + 127) // 128 * 128
+    n0 = d0
+    n1 = d1
+    n2 = d2
+    n3 = d3
+    data = pl.reshape(read, [BLOCK_TILE])
+    count = pl.cast(BLOCK_TILE, pl.INDEX)
+    if next_block == blocks:
+        count = pl.cast(tail - size * PAGE_TILE, pl.INDEX)
+    status = _append_block(data, d0, d1, d2, d3, count, threshold, values, ids, length)
+    if next_block < blocks - 1:
+        next_page = base_page + (next_block * 4 + 2) * stride
+        write, n0, n1, n2, n3 = _prefetch_pages(
+            write, logits, row, start, next_page, width,
+        )
+    elif next_block == blocks - 1:
+        base = start + size * PAGE_TILE
+        write = pl.tile.gather_row(
+            write, logits, [0, 0], [row, base], [1, PAGE_TILE],
+            valid_shape=[1, tail - size * PAGE_TILE], cache=pl.CachePolicy.NOT_ALLOC_CLEAN,
+        )
+        n0 = pl.cast(base, pl.INT32)
+    # Read the vector result only after issuing the independent transfers.
+    appended = pl.cast(pl.tile.read(status, [0]), pl.INDEX) >> 2
+    length = length + ((appended + 7) >> 3) * 8
+    return length, n0, n1, n2, n3
 
 
 @pl.jit.inline(auto_scope=False)
@@ -445,50 +495,31 @@ def topk_row(
             for vec in pl.hardware_loop(PAGE_TILE // LANES_TILE):
                 _id = pl.reg.store(ids, page * PAGE_TILE + vec * LANES_TILE, index)
                 index = pl.reg.adds(index, LANES_TILE, full)
-    zero = pl.cast(0, pl.INDEX)
     length = pl.cast(initial, pl.INDEX)
-    threshold = _select_candidates(values, ids, length, zero, histogram)
-    length = pl.cast(TOPK, pl.INDEX)
-    counted = pl.cast(TOPK, pl.INDEX)
-    # Each half of the pair loads the next pages into the other buffer.
-    # The last iteration drains the short page without another prefetch.
-    for pair in pl.range(blocks // 2):
-        for side in pl.unroll(2):
-            next_block = pair * 2 + side + 1
-            if side == 0:
-                read = stage_a
-                write = stage_b
+    counted = pl.cast(0, pl.INDEX)
+    threshold = pl.cast(0, pl.INT32)
+    # Iteration zero selects the seed pages. Sharing one selection site
+    # across warmup and both buffers avoids duplicating the radix kernels.
+    for next_block in pl.range(blocks + 1):
+        if next_block != 0:
+            if (next_block & 1) == 1:
+                length, n0, n1, n2, n3 = _scan_block(
+                    stage_a, stage_b, logits, row, start, width, base_page, next_block,
+                    d0, d1, d2, d3, threshold, values, ids, length,
+                )
             else:
-                read = stage_b
-                write = stage_a
-            n0 = d0
-            n1 = d1
-            n2 = d2
-            n3 = d3
-            if next_block < blocks - 1:
-                next_page = base_page + (next_block * 4 + 2) * stride
-                write, n0, n1, n2, n3 = _prefetch_pages(
-                    write, logits, row, start, next_page, width,
+                length, n0, n1, n2, n3 = _scan_block(
+                    stage_b, stage_a, logits, row, start, width, base_page, next_block,
+                    d0, d1, d2, d3, threshold, values, ids, length,
                 )
-            elif next_block == blocks - 1:
-                base = start + size * PAGE_TILE
-                write = pl.tile.gather_row(
-                    write, logits, [0, 0], [row, base], [1, PAGE_TILE],
-                    valid_shape=[1, tail - size * PAGE_TILE], cache=pl.CachePolicy.NOT_ALLOC_CLEAN,
-                )
-                n0 = pl.cast(base, pl.INT32)
-            data = pl.reshape(read, [BLOCK_TILE])
-            count = pl.cast(BLOCK_TILE, pl.INDEX)
-            if next_block == blocks:
-                count = pl.cast(tail - size * PAGE_TILE, pl.INDEX)
-            length = _append_block(data, d0, d1, d2, d3, count, threshold, values, ids, length)
             d0 = n0
             d1 = n1
             d2 = n2
             d3 = n3
-            if next_block == blocks or length > TOPK + FILTER_TILE:
-                threshold = _select_candidates(values, ids, length, counted, histogram)
-                length = pl.cast(TOPK, pl.INDEX)
+        if next_block == 0 or next_block == blocks or length > TOPK + FILTER_TILE:
+            threshold = _select_candidates(values, ids, length, counted, histogram)
+            length = pl.cast(TOPK, pl.INDEX)
+            counted = pl.cast(TOPK, pl.INDEX)
     winners = pl.reshape(pl.tile.slice(pl.reshape(values, [1, CAPACITY_TILE]), [1, TOPK], [0, 0]), [TOPK])
     tokens = pl.reshape(pl.tile.slice(pl.reshape(ids, [1, CAPACITY_TILE]), [1, TOPK], [0, 0]), [TOPK])
     return winners, tokens
