@@ -705,6 +705,23 @@ def sample(
 
 
 @pl.jit.inline(auto_scope=False)
+def _target_topk(
+    logits: pl.Tensor,
+    values: pl.Out[pl.Tensor],
+    ids: pl.Out[pl.Tensor],
+    workers: pl.Scalar[pl.INDEX],
+    *,
+    lm_head_logits: pl.constexpr,
+):
+    with pl.spmd(workers, name_hint="sample_topk"):
+        if lm_head_logits:
+            values, ids = sample_lm_head_topk(logits, values, ids)
+        else:
+            values, ids = sample_topk(logits, values, ids)
+    return values, ids
+
+
+@pl.jit.inline(auto_scope=False)
 def dspark_rejection_sample(
     logits: pl.Tensor[[COMPACT_ROWS, VOCAB], pl.FP32],
     proposals: pl.Tensor,
@@ -737,11 +754,7 @@ def dspark_rejection_sample(
     identity = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
     outside = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
     workers = pl.min(COMPACT_ROWS, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="sample_topk"):
-        if lm_head_logits:
-            topk_values, target_ids = sample_lm_head_topk(logits, topk_values, target_ids)
-        else:
-            topk_values, target_ids = sample_topk(logits, topk_values, target_ids)
+    topk_values, target_ids = _target_topk(logits, topk_values, target_ids, workers, lm_head_logits=lm_head_logits)
     with pl.spmd(workers, name_hint="sample_remap"):
         aligned, local, identity, outside = sample_remap(index_pool, prob_pool, token_pool, read_rows,
                                                         target_ids, aligned, local, identity, outside)
@@ -961,6 +974,48 @@ def sample_test(
 
 
 @pl.jit(auto_scope=False)
+def lm_head_topk_test(
+    logits: pl.Tensor[[2, VOCAB], pl.FP32],
+    values: pl.Out[pl.Tensor[[2, COMPACT_TOPK], pl.FP32]],
+    ids: pl.Out[pl.Tensor[[2, COMPACT_TOPK], pl.INT32]],
+):
+    # One worker also exercises prefetch of the second row's seed.
+    return _target_topk(logits, values, ids, pl.cast(1, pl.INDEX), lm_head_logits=True)
+
+
+def build_lm_head_topk_specs():
+    """Place 1,021 scores above each cutoff and five ties across vector boundaries."""
+    import torch
+    from golden import TensorSpec
+
+    from compact_topk import PAGE_TILE
+
+    logits = torch.full((2, VOCAB), -32.0, dtype=torch.bfloat16)
+    offsets = torch.arange(COMPACT_TOPK + 2)
+    for row, (start, cutoff) in enumerate(((VOCAB - PAGE_TILE, 1.0), (PAGE_TILE, -4.0))):
+        scores = cutoff + 1.0 + (offsets % 31) / 32
+        scores[[63, 64, 127, 128, 129]] = cutoff
+        logits[row, start:start + scores.numel()] = scores.bfloat16()
+    return [
+        TensorSpec("logits", [2, VOCAB], torch.float32, logits.float()),
+        TensorSpec("values", [2, COMPACT_TOPK], torch.float32),
+        TensorSpec("ids", [2, COMPACT_TOPK], torch.int32),
+    ]
+
+
+def golden_lm_head_topk(tensors):
+    """Break cutoff ties by token ID and return winners in page order."""
+    import torch
+
+    logits = tensors["logits"]
+    # All contenders in a row share one page, so visit order is increasing ID.
+    ranked = torch.argsort(logits, dim=1, descending=True, stable=True)
+    ids = ranked[:, :COMPACT_TOPK].sort(dim=1).values
+    tensors["ids"].copy_(ids)
+    tensors["values"].copy_(logits.gather(1, ids))
+
+
+@pl.jit(auto_scope=False)
 def rejection_sample_test(
     logits: pl.Tensor[[COMPACT_ROWS, VOCAB], pl.FP32],
     proposals: pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32],
@@ -1081,6 +1136,8 @@ if __name__ == "__main__":
     uses_artifact = args.runtime_dir or args.golden_data or args.save_data
     if args.rejection or not (uses_custom_inputs or uses_artifact):
         cases.append((rejection_sample_test, build_rejection_specs(), golden_rejection_sample))
+    if not (uses_custom_inputs or uses_artifact):
+        cases.append((lm_head_topk_test, build_lm_head_topk_specs(), golden_lm_head_topk))
 
     for fn, specs, golden_fn in cases:
         result = run(
