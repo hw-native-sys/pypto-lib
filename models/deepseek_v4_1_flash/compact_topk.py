@@ -35,8 +35,9 @@ def _radix_threshold(
     length: pl.Scalar[pl.INDEX],
     begin: pl.Scalar[pl.INDEX],
     high_count: pl.Tile[[BINS_TILE], pl.UINT16, pl.Mem.Vec],
+    radix_passes: pl.constexpr,
 ):
-    """Accumulate the high-byte histogram and refine the Kth value by three low-byte passes."""
+    """Find the Kth value by scanning two or four bytes from most to least significant."""
     byte_tile = pl.reinterpret_view(values, pl.UINT8)
     count = pl.tile.create([3 * BINS_TILE], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
     pivot_word = pl.tile.create([LANES_TILE], dtype=pl.INT32, target_memory=pl.Mem.Vec)
@@ -95,7 +96,8 @@ def _radix_threshold(
         raw3_byte = flip8
         raw2_byte = flip8
         raw1_byte = flip8
-        for step in pl.unroll(4):
+        # The LM head expands BF16 to FP32. Its two low bytes are always zero.
+        for step in pl.unroll(radix_passes):
             if step == 0:
                 low = pl.reg.load(high_count, 0, lanes=128)
                 high = pl.reg.load(high_count, 128, lanes=128)
@@ -267,10 +269,14 @@ def _select_candidates(
     length: pl.Scalar[pl.INDEX],
     begin: pl.Scalar[pl.INDEX],
     high_count: pl.Tile[[BINS_TILE], pl.UINT16, pl.Mem.Vec],
+    radix_passes: pl.constexpr,
 ):
     """Keep all larger values and the first remaining ties in visitation order."""
-    pivot_word, rank_word = _radix_threshold(values, length, begin, high_count)
-    if pl.tile.read(rank_word, [0]) == 0:
+    pivot_word, rank_word = _radix_threshold(values, length, begin, high_count, radix_passes)
+    if radix_passes == 2:
+        # Two passes leave the exact quota, including when every tie fits.
+        values, ids = _keep_candidates(values, ids, length, pivot_word, rank_word, False)
+    elif pl.tile.read(rank_word, [0]) == 0:
         values, ids = _keep_candidates(values, ids, length, pivot_word, rank_word, True)
     else:
         values, ids = _keep_candidates(values, ids, length, pivot_word, rank_word, False)
@@ -430,11 +436,12 @@ def _scan_block(
 
 
 @pl.jit.inline(auto_scope=False)
-def topk_row(
+def _topk_row(
     logits: pl.Tensor,
     row: pl.Scalar[pl.INDEX],
     start: pl.Scalar[pl.INDEX],
     width: pl.constexpr,
+    radix_passes: pl.constexpr,
 ):
     """Visit three seed pages, then scan four pages per block using a running threshold."""
     pages = (width + PAGE_TILE - 1) // PAGE_TILE
@@ -517,12 +524,22 @@ def topk_row(
             d2 = n2
             d3 = n3
         if next_block == 0 or next_block == blocks or length > TOPK + FILTER_TILE:
-            threshold = _select_candidates(values, ids, length, counted, histogram)
+            threshold = _select_candidates(values, ids, length, counted, histogram, radix_passes)
             length = pl.cast(TOPK, pl.INDEX)
             counted = pl.cast(TOPK, pl.INDEX)
     winners = pl.reshape(pl.tile.slice(pl.reshape(values, [1, CAPACITY_TILE]), [1, TOPK], [0, 0]), [TOPK])
     tokens = pl.reshape(pl.tile.slice(pl.reshape(ids, [1, CAPACITY_TILE]), [1, TOPK], [0, 0]), [TOPK])
     return winners, tokens
+
+
+@pl.jit.inline(auto_scope=False)
+def topk_row(
+    logits: pl.Tensor,
+    row: pl.Scalar[pl.INDEX],
+    start: pl.Scalar[pl.INDEX],
+    width: pl.constexpr,
+):
+    return _topk_row(logits, row, start, width, 4)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -543,10 +560,27 @@ def merge_topk(
     ids = pl.reshape(raw_ids, [CAPACITY_TILE])
     histogram = pl.tile.full([BINS_TILE], pl.UINT16, 0)
     count = pl.cast(shards * TOPK, pl.INDEX)
-    _pivot = _select_candidates(values, ids, count, pl.cast(0, pl.INDEX), histogram)
+    _pivot = _select_candidates(values, ids, count, pl.cast(0, pl.INDEX), histogram, 4)
     winners = pl.reshape(pl.tile.slice(pl.reshape(values, [1, CAPACITY_TILE]), [1, TOPK], [0, 0]), [TOPK])
     tokens = pl.reshape(pl.tile.slice(pl.reshape(ids, [1, CAPACITY_TILE]), [1, TOPK], [0, 0]), [TOPK])
     return winners, tokens
+
+
+@pl.jit.inline(auto_scope=False)
+def _sample_topk(
+    logits: pl.Tensor,
+    values: pl.Out[pl.Tensor],
+    ids: pl.Out[pl.Tensor],
+    radix_passes: pl.constexpr,
+):
+    """Select the largest 1,024 logits for each non-NaN input row."""
+    workers = pl.tile.get_block_num()
+    rows = pl.tensor.dim(logits, 0)
+    for row in pl.range(pl.tile.get_block_idx(), rows, workers):
+        winners, tokens = _topk_row(logits, row, pl.cast(0, pl.INDEX), VOCAB, radix_passes)
+        values = pl.tile.store(pl.reshape(winners, [1, TOPK]), [row, 0], values)
+        ids = pl.tile.store(pl.reshape(tokens, [1, TOPK]), [row, 0], ids)
+    return values, ids
 
 
 @pl.jit.aiv
@@ -555,11 +589,14 @@ def sample_topk(
     values: pl.Out[pl.Tensor],
     ids: pl.Out[pl.Tensor],
 ):
-    """Select the largest 1,024 logits for each non-NaN input row."""
-    workers = pl.tile.get_block_num()
-    rows = pl.tensor.dim(logits, 0)
-    for row in pl.range(pl.tile.get_block_idx(), rows, workers):
-        winners, tokens = topk_row(logits, row, pl.cast(0, pl.INDEX), VOCAB)
-        values = pl.tile.store(pl.reshape(winners, [1, TOPK]), [row, 0], values)
-        ids = pl.tile.store(pl.reshape(tokens, [1, TOPK]), [row, 0], ids)
-    return values, ids
+    return _sample_topk(logits, values, ids, 4)
+
+
+@pl.jit.aiv
+def sample_lm_head_topk(
+    logits: pl.Tensor,
+    values: pl.Out[pl.Tensor],
+    ids: pl.Out[pl.Tensor],
+):
+    """Select from BF16-expanded LM head logits and zero-filled inactive rows."""
+    return _sample_topk(logits, values, ids, 2)

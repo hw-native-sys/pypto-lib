@@ -123,7 +123,7 @@ def prepare_read_rows(
 
 if USE_PYPTO_SAMPLING:
     from compact_remap import sample_remap
-    from compact_topk import sample_topk
+    from compact_topk import sample_lm_head_topk, sample_topk
 else:
     @pl.jit.extern(
         source=SAMPLING_KERNEL_DIR / 'sample_topk.cpp', core_type='aiv',
@@ -135,6 +135,8 @@ else:
         ids: pl.Out[pl.Tensor],
     ):
         return values, ids
+
+    sample_lm_head_topk = sample_topk
 
     @pl.jit.extern(
         source=SAMPLING_KERNEL_DIR / 'sample_remap.cpp', core_type='aiv',
@@ -767,6 +769,8 @@ def dspark_rejection_sample(
     index_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
     prob_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
     sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    *,
+    lm_head_logits: pl.constexpr,
 ):
     """Produce raw target decisions; decode_accept owns prefix and cache commit."""
     read_rows = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
@@ -786,7 +790,10 @@ def dspark_rejection_sample(
     outside = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
     workers = pl.min(COMPACT_ROWS, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="sample_topk"):
-        topk_values, target_ids = sample_topk(logits, topk_values, target_ids)
+        if lm_head_logits:
+            topk_values, target_ids = sample_lm_head_topk(logits, topk_values, target_ids)
+        else:
+            topk_values, target_ids = sample_topk(logits, topk_values, target_ids)
     with pl.spmd(workers, name_hint="sample_remap"):
         aligned, local, identity, outside = sample_remap(index_pool, prob_pool, token_pool, read_rows,
                                                         target_ids, aligned, local, identity, outside)
@@ -1020,7 +1027,7 @@ def rejection_sample_test(
     sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
 ):
     return dspark_rejection_sample(logits, proposals, active_widths, temperatures, top_ps, seeds,
-                                   positions, token_pool, index_pool, prob_pool, sampled_ids)
+                                   positions, token_pool, index_pool, prob_pool, sampled_ids, lm_head_logits=False)
 
 
 def build_rejection_specs():

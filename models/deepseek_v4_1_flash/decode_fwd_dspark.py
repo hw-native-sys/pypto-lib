@@ -410,6 +410,8 @@ def _decode_fwd_dspark_body(
         sample_logits, proposals, active_widths, sampling_temperatures, sampling_top_ps,
         sampling_seeds, local_sampling_positions, mtp_token_ids_pool,
         mtp_logprobs_index_pool, mtp_logprobs_pool, target_sampled_ids,
+        # LM head expansion and zero padding both leave the low two bytes clear.
+        lm_head_logits=True,
     )
     target_hidden = decode_accept(
         slot_ids, generations, active_widths, target_sampled_ids,
