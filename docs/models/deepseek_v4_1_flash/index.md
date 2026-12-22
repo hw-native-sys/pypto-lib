@@ -66,26 +66,35 @@ rejection sampling.
 
 ### PTO Pro RMSNorm for DSpark decode
 
-To use the A5 PTO Pro RMSNorm after the draft context projection, export
-[the kernel](../../../models/deepseek_v4_1_flash/dspark_rmsnorm_pro.py) once
-in the CANN PyPTO Pro Python environment.
+With CANN's PyPTO Pro headers installed, select the checked-in A5 kernel
+before compiling [DSpark decode](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py)
+in the PTO3 environment. Run from the repository root after sourcing CANN.
 
 ```bash
-python models/deepseek_v4_1_flash/dspark_rmsnorm_pro.py --emit /tmp/dspark-rmsnorm-pro
+model=models/deepseek_v4_1_flash
+export PYPTO_DSPARK_RMSNORM_PRO_DIR="$PWD/$model/kernels/dspark_rmsnorm_pro"
 ```
 
-In the PTO3 environment, source CANN and set the export directory before
-compiling [DSpark decode](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py).
-
-```bash
-export PYPTO_DSPARK_RMSNORM_PRO_DIR=/tmp/dspark-rmsnorm-pro
-```
-
-[Decode context KV](../../../models/deepseek_v4_1_flash/dspark_attn.py)
-passes the BF16 output directly to the QKV quantizer. Keep the export
-directory available for replay. Re-export and recompile after changing
-the kernel. Unset the variable and recompile to use the default RMSNorm.
+[Decode context KV](../../../models/deepseek_v4_1_flash/dspark_attn.py) runs
+RMSNorm after the draft context projection and passes its BF16 output to
+the QKV quantizer. The [CCE adapter](../../../models/deepseek_v4_1_flash/kernels/dspark_rmsnorm_pro.cpp)
+includes [the header](../../../models/deepseek_v4_1_flash/kernels/dspark_rmsnorm_pro/dspark_rmsnorm_pro_generated.h),
+which includes the generated [kernel.cpp](../../../models/deepseek_v4_1_flash/kernels/dspark_rmsnorm_pro/kernel.cpp).
 Prefill retains its fused normalization and quantization.
+
+After editing [the PTO Pro kernel](../../../models/deepseek_v4_1_flash/dspark_rmsnorm_pro.py),
+regenerate the checked-in source in the CANN PyPTO Pro Python environment.
+
+```bash
+model=models/deepseek_v4_1_flash
+python "$model/dspark_rmsnorm_pro.py" --emit "$model/kernels/dspark_rmsnorm_pro"
+```
+
+To export a separate copy with the PyPTO Pro support headers, pass an
+external directory to `--emit` and set `PYPTO_DSPARK_RMSNORM_PRO_DIR` to
+that directory in PTO3. Recompile after changing kernels and keep the
+selected directory available for replay. Unset the variable and recompile
+to restore the default RMSNorm.
 
 ### Static EPLB placement for decode
 

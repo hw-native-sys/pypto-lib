@@ -107,9 +107,12 @@ if __name__ == "__main__":
         import pypto_pro
 
         compiled = dspark_rmsnorm_pro._compile_for_key()
-        headers = Path(pypto_pro.__file__).with_name("include")
-        shutil.copytree(headers, args.emit, dirs_exist_ok=True)
-        source = args.emit / "dspark_rmsnorm_pro_generated.h"
+        bundled = Path(__file__).with_name("kernels") / "dspark_rmsnorm_pro"
+        if args.emit.resolve() != bundled.resolve():
+            headers = Path(pypto_pro.__file__).with_name("include")
+            shutil.copytree(headers, args.emit, dirs_exist_ok=True)
+            shutil.copy(bundled / "dspark_rmsnorm_pro_generated.h", args.emit)
+        source = args.emit / "kernel.cpp"
         shutil.copyfile(Path(compiled.build_dir, "kernel.cpp"), source)
         print(source.resolve())
     elif args.device is None:

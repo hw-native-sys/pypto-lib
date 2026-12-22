@@ -115,6 +115,9 @@ if _USE_PRO_RMSNORM:
         _pro_headers, _cann_asc, _cann_asc / "include", _cann_asc / "include/basic_api",
         _cann_asc / "include/comm_api/aicore", _cann_root / "include",
     )
+    _cann_pro = _cann_root / "python/site-packages/pypto_pro/include"
+    if _cann_pro.is_dir():
+        _pro_includes += (_cann_pro,)
     _pro_adapter = Path(__file__).with_name("kernels") / "dspark_rmsnorm_pro.cpp"
 
     @pl.jit.extern(core_type="aiv", source=_pro_adapter, include_dirs=_pro_includes)
