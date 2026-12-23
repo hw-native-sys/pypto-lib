@@ -576,6 +576,11 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
         mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE2>();
         publish_window_row(args, v - 20, active);
+        // Retire window TSTORE from UB before attention_query reuses UB on PIPE_V/PIPE_MTE2.
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
         mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
     } else {
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();

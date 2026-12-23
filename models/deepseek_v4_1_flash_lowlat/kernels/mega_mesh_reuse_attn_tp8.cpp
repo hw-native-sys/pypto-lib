@@ -291,12 +291,21 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
         mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE2>();
         query_norm_quant(args, worker, active);
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
+        // Retire this AIV's own Q-B norm TSTORE before prepare_kv reuses low UB on PIPE_V/PIPE_MTE2.
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
         mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
     } else if (lane == 1 && worker < active) {
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
         mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE2>();
         publish_window_row(args, worker, active);
         mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
         mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
     } else {
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
@@ -328,8 +337,13 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
     // Notify only this cluster's Cube that its private L1 KV tiles are staged.
     set_intra_block(PIPE_MTE3, ATTN_LOCAL_KV_STAGED);
 
-    if (lane == 0)
+    if (lane == 0) {
+        if (dual || has_part) {
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        }
         query_rope(args, worker);
+    }
     mega_sync::aiv_signal<ATTN_AIV_QUERY_DONE>();
     mega_sync::aiv_forward_to_aic<ATTN_AIV_QUERY_DONE, ATTN_LOCAL_QUERY_READY>(lane == 0);
 }

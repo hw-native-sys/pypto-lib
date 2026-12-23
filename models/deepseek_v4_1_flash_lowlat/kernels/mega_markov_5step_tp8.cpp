@@ -656,18 +656,21 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                     dsb(DSB_DDR);
                 else
                     notify(args, 2 * step + 1, peer);
+            } else if (lane == 1 && step == STEPS - 1 && worker < 2 * (TP - 1)) {
+                // send_exp_row reads exp_row(step) via PIPE_MTE2; wait on PIPE_MTE2 before loading.
+                if (even)
+                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE, PIPE_MTE2>();
+                else
+                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE + 1, PIPE_MTE2>();
+                send_exp_row(args, rank, worker, step);
             } else {
                 if (even)
                     mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE, PIPE_MTE3>();
                 else
                     mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE + 1, PIPE_MTE3>();
             }
-            if (lane == 1) {
-                if (step == STEPS - 1)
-                    send_exp_row(args, rank, worker, step);
-                if (worker == 2 * (TP - 1))
-                    store_confidence(args, scratch, step);
-            }
+            if (lane == 1 && worker == 2 * (TP - 1))
+                store_confidence(args, scratch, step);
             if (id == 0) {
                 float draw = uniform(seed, position + step, PROPOSAL_STREAM);
                 wait_peers(args, 2 * step + 1);

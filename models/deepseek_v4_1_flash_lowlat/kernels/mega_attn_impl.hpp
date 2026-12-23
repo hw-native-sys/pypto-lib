@@ -1194,6 +1194,11 @@ __aicore__ inline void vector_project(Args args, int worker, int workers) {
         quantize<4096, LiveRows>(live, data<int8_t>(args, PAYLOAD), data<uint8_t>(args, SCALES), w);
     }
     mega_sync::aiv_signal<ATTN_AIV_MERGE_DONE>();
+    if (lane == 1) {
+        // Retire this AIV's own merge TSTORE from UB before OnIdleOA::run loads into UB.
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+    }
     mega_sync::aiv_forward_to_aic<ATTN_AIV_MERGE_DONE, ATTN_LOCAL_MERGE_READY>(lane == 0);
 
     // Phase 2. Lane 0 consumes the unsplit O-A accumulator while lane 1 runs idle work (e.g. Sinkhorn).

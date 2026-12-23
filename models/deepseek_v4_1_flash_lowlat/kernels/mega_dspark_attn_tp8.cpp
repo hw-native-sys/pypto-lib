@@ -528,6 +528,8 @@ __aicore__ inline void embedding_normalize(Args args, int v, int active, __gm__ 
         TFILLPAD<TFillPadMode::InPlace>(padded, source);
         quantize_norm<5120, 0>(args, col, X, SX);
     } else if (v == 40) {
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
         embedding_inv_rms(args, active);
     }
     mega_sync::aiv_signal<mega_sync::AIV_NORM_DONE>();
@@ -569,6 +571,8 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
         mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE2>();
         query_norm_quant(args, worker, active);
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
         mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
     } else if (lane == 1 && worker < active) {
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
@@ -906,6 +910,8 @@ __aicore__ inline void draft_vector(Args args, int worker, int active) {
     }
     stage_keys(args, v);
     mega_sync::aiv_signal<DSPARK_AIV_KV_STAGE_DONE>();
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
     mega_sync::aiv_forward_to_aic<DSPARK_AIV_KV_STAGE_DONE, DSPARK_LOCAL_KV_STAGE_READY>(lane == 0);
 
     if (worker < active) {
