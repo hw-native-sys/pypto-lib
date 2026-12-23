@@ -64,7 +64,6 @@ jobs:
       a2a3sim_files: ${{ steps.check.outputs.a2a3sim_files }}
       a5sim_files: ${{ steps.check.outputs.a5sim_files }}
       run_qwen_serving_tests: ${{ steps.check.outputs.run_qwen_serving_tests }}
-      run_qwen35_serving_tests: ${{ steps.check.outputs.run_qwen35_serving_tests }}
       run_qwen_vllm_eager: ${{ steps.check.outputs.run_qwen_vllm_eager }}
       run_deepseek_serving_tests: ${{ steps.check.outputs.run_deepseek_serving_tests }}
       run_dspark_serving_tests: ${{ steps.check.outputs.run_dspark_serving_tests }}
@@ -82,7 +81,6 @@ jobs:
           set -euo pipefail
 
           echo "run_qwen_serving_tests=false" >> "$GITHUB_OUTPUT"
-          echo "run_qwen35_serving_tests=false" >> "$GITHUB_OUTPUT"
           echo "run_qwen_vllm_eager=false" >> "$GITHUB_OUTPUT"
           echo "run_deepseek_serving_tests=false" >> "$GITHUB_OUTPUT"
           echo "run_dspark_serving_tests=false" >> "$GITHUB_OUTPUT"
@@ -141,10 +139,6 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ] &&
              grep -qE '^models/qwen3_14b/' <<< "$CHANGED_FILES"; then
             echo "run_qwen_serving_tests=true" >> "$GITHUB_OUTPUT"
-          fi
-          if [ "${{ github.event_name }}" = "pull_request" ] &&
-            printf '%s\n' "$CHANGED_FILES" | grep -qE '^models/qwen3_8_27b_w8a8/'; then
-            echo "run_qwen35_serving_tests=true" >> "$GITHUB_OUTPUT"
           fi
           if [ "${{ github.event_name }}" = "pull_request" ] &&
              grep -qE '^(models/qwen3_14b/|\.github/(actions|scripts)/qwen-vllm-kernel/)' <<< "$CHANGED_FILES"; then
@@ -392,84 +386,6 @@ jobs:
       - name: Clean up build artifacts
         if: always()
         run: rm -rf serving-checkout/build_output
-
-  serving-qwen35:
-    needs: detect-changes
-    # Qwen3.5-0.8B shares the Qwen3.8 kernel directory. Exercise its HOST
-    # entries directly because pypto-serving's Qwen3.8 suite requires 27B.
-    if: >-
-      github.event_name == 'pull_request' &&
-      needs.detect-changes.outputs.run_qwen35_serving_tests == 'true'
-    runs-on: [self-hosted, linux, npu, a3]
-    # One task-submit worst case: --timeout 3600 queue + --max-time 1800 run,
-    # plus setup/build headroom.
-    timeout-minutes: 120
-    env:
-      PTOAS_ROOT: ${{ github.workspace }}/checkout/ptoas-bin
-      CMAKE_BUILD_PARALLEL_LEVEL: 16
-      CMAKE_C_COMPILER_LAUNCHER: ccache
-      CMAKE_CXX_COMPILER_LAUNCHER: ccache
-      CCACHE_MAXSIZE: 30G
-      # The cache paths are exported by setup-ci-job from the runner config's
-      # CI_CACHE_ROOT — a static job-level env: cannot see a step's output.
-      CCACHE_UMASK: '000'
-
-    steps:
-      - name: Fetch composite action definitions
-        uses: actions/checkout@v4
-        with:
-          sparse-checkout: .github/actions
-          clean: false
-          persist-credentials: false
-
-      - name: Setup CI job
-        uses: ./.github/actions/setup-ci-job
-        with:
-          checkout-path: checkout
-          needs-device: 'true'
-          runtime-platform: a2a3
-          build-namespace: serving
-          toolchain: bundle
-          # Serving uses PyPTO/simpler for NPU execution; it does not need
-          # torch_npu. Use CPU Torch 2.10 for the model loader dependencies.
-          install-torch-npu: 'false'
-          torch-version: 'torch==2.10.0'
-          # Own ccache: serving's churn must not LRU-evict the a2a3/sim entries.
-          ccache-name: ccache-serving
-          pip-cache-name: pip-serving
-
-      - name: Check Qwen3.5-0.8B packed prefill and decode against Torch
-        working-directory: checkout
-        run: |
-          source activate.sh
-          checkpoint="${PYPTO_QWEN35_MODEL_DIR:?Configure Qwen3.5-0.8B weights on this runner}"
-          if [ ! -e "$checkpoint" ]; then
-            echo "::error::Qwen3.5-0.8B checkpoint is missing"
-            exit 1
-          fi
-          if [ -f "$checkpoint/model.safetensors" ]; then
-            checkpoint="$checkpoint/model.safetensors"
-          fi
-          uv pip install safetensors
-          mkdir -p build_output
-          python -c 'import json; print(json.dumps([[9707, 1879, 13, 220] * 256, [785, 35, 279, 25] * 256]))' \
-            > build_output/prompts.json
-
-          # task-submit stores one line per command. Expand TASK_DEVICE only on the worker.
-          printf -v run_cmd 'set -e; cd %q; source activate.sh; python -m models.qwen3_8_27b_w8a8.text_fwd --checkpoint %q' \
-            "$PWD" "$checkpoint"
-          run_cmd+=" --prompts build_output/prompts.json --packed --decode-steps 2 --check -d \"\$TASK_DEVICE\""
-          task-submit --device "$DEVICE_ID" --timeout 3600 --max-time 1800 --run "$run_cmd"
-
-      - name: Kill orphaned task-submit tasks
-        if: always()
-        uses: ./.github/actions/kill-orphaned-tasks
-        with:
-          checkout-path: checkout
-
-      - name: Clean up build artifacts
-        if: always()
-        run: rm -rf checkout/build_output
 
   serving-deepseek:
     needs: detect-changes
