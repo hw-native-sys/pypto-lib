@@ -10,6 +10,8 @@
 
 import ctypes as ct
 import os
+import subprocess
+from importlib.util import find_spec
 from pathlib import Path
 from typing import NamedTuple
 
@@ -39,13 +41,42 @@ def _call(fn, *args):
         raise RuntimeError(f"{fn.__name__} failed with status {status}")
 
 
+def validation_library(stage, library):
+    """Build this checkout unless the caller explicitly requests a saved binary."""
+    if library is not None:
+        return library
+    root = Path(__file__).resolve().parents[2]
+    build = Path(os.environ.get("PYPTO_PROG_BUILD_DIR") or root / "build_output").resolve()
+    env = {**os.environ, "PYPTO_PROG_BUILD_DIR": str(build)}
+    subprocess.run(["bash", str(Path(__file__).with_name("build.sh")), stage], env=env, check=True)
+    return build / "Kimi" / (stage + ".so")
+
+
 class Kernels:
     """The caller owns the tensors and keeps them live on the current stream."""
 
     def __init__(self, library: Path, device: int | None):
+        self.index = 0 if device is None else device
         if device is None:
             self.runtime = ct.CDLL("libruntime_cmodel.so", mode=ct.RTLD_GLOBAL)
             self.device = torch.device("cpu")
+        elif find_spec("torch_npu") is None:
+            # Device CI can use a CPU-only PyTorch wheel. Keep tensors on
+            # the host and run the same CCE binary through CANN directly.
+            self.runtime = ct.CDLL("libruntime.so", mode=ct.RTLD_GLOBAL)
+            self.device = torch.device("cpu")
+            acl = ct.CDLL("libascendcl.so", mode=ct.RTLD_GLOBAL)
+            _call(acl.aclInit, None)
+            _call(acl.aclrtSetDevice, device)
+            acl.aclrtGetSocName.restype = ct.c_char_p
+            name = acl.aclrtGetSocName()
+            cube, vector = ct.c_int64(), ct.c_int64()
+            # ACL_DEV_ATTR_CUBE_CORE_NUM and ACL_DEV_ATTR_VECTOR_CORE_NUM.
+            _call(acl.aclrtGetDeviceInfo, device, 102, ct.byref(cube))
+            _call(acl.aclrtGetDeviceInfo, device, 201, ct.byref(vector))
+            if not name or b"950" not in name or cube.value < 32 or vector.value < 64:
+                raise RuntimeError("Expected an Ascend 950 with 32 Cube and 64 Vector cores")
+            print(f"CANN device {device} {name.decode()}")
         else:
             import torch_npu  # noqa: F401
 
@@ -67,7 +98,7 @@ class Kernels:
         if any(not t.is_contiguous() or t.device != self.device for t in tensors):
             raise ValueError("Kernel arguments must be contiguous and on the selected device")
         if self.device.type == "cpu":
-            self._simulate(fn, tensors, scalars)
+            self._run_from_host(fn, tensors, scalars)
         else:
             current = torch.npu.current_stream(self.device)
             quota = torch.npu.get_stream_limit(current)
@@ -76,11 +107,11 @@ class Kernels:
             stream = ct.c_void_p(current.npu_stream)
             fn(stream, *(ct.c_void_p(t.data_ptr()) for t in tensors), *scalars)
 
-    def _simulate(self, fn, tensors, scalars):
+    def _run_from_host(self, fn, tensors, scalars):
         rt = self.runtime
         buffers = []
         stream = ct.c_void_p()
-        _call(rt.rtSetDevice, 0)
+        _call(rt.rtSetDevice, self.index)
         try:
             _call(rt.rtStreamCreate, ct.byref(stream), 0)
             for tensor in tensors:
@@ -99,7 +130,7 @@ class Kernels:
                 _call(rt.rtFree, address)
             if stream:
                 _call(rt.rtStreamDestroy, stream)
-            _call(rt.rtDeviceReset, 0)
+            _call(rt.rtDeviceReset, self.index)
 
 
 class Weights(NamedTuple):

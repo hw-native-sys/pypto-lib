@@ -1,8 +1,8 @@
 # K3.1 MegaKDA verification
 
-[Decode](../../../models/Kimi/decode.py) runs all projections, the
+[Decode](../decode.py) runs all projections, the
 causal convolution, the eight-position recurrence, RMSNorm and output
-gating in one mixed Cube and Vector kernel. See the [KDA setup](index.md)
+gating in one mixed Cube and Vector kernel. See the [KDA setup](../README.md)
 for device and build requirements.
 
 ## Workload
@@ -49,7 +49,7 @@ assigned device index in `TASK_DEVICE`.
 ```bash
 bash models/Kimi/build.sh decode
 python -m models.Kimi.decode --requests-per-rank 1 --save-data build_output/Kimi/decode.pt
-TASK_QUEUE_ENABLE=0 python -m models.Kimi.decode --device "$TASK_DEVICE" --golden-data build_output/Kimi/decode.pt
+TASK_QUEUE_ENABLE=0 python -m models.Kimi.decode --device "$TASK_DEVICE" --library build_output/Kimi/decode.so --golden-data build_output/Kimi/decode.pt
 ```
 
 The check compares output, convolution history and all three replay

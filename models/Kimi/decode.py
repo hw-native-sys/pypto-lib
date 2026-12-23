@@ -11,15 +11,27 @@
 
 import argparse
 import ctypes as ct
+import os
 from pathlib import Path
 from typing import NamedTuple
+
+if __name__ == "__main__":
+    os.environ.setdefault("TASK_QUEUE_ENABLE", "0")
 
 import torch
 import torch.nn.functional as F
 
 from golden import validate_golden
 from models.Kimi.config import DIM, HEADS, P, TP, WIDTH
-from models.Kimi.utils import Kernels, Weights, check, check_weights, pack_weights, random_weights
+from models.Kimi.utils import (
+    Kernels,
+    Weights,
+    check,
+    check_weights,
+    pack_weights,
+    random_weights,
+    validation_library,
+)
 
 MAX_REQUESTS_PER_RANK = 32
 STEPS = 8
@@ -193,7 +205,8 @@ if __name__ == "__main__":
     modes.add_argument("--device", "-d", type=int)
     modes.add_argument("--sim", action="store_true")
     parser.add_argument("--golden-data", type=Path)
-    parser.add_argument("--library", type=Path, default=Path("build_output/Kimi/decode.so"))
+    parser.add_argument("--platform", "-p", choices=("a5",), default="a5")
+    parser.add_argument("--library", type=Path)
     parser.add_argument("--seed", type=int, default=31)
     parser.add_argument("--requests-per-rank", type=int, choices=range(1, MAX_REQUESTS_PER_RANK + 1))
     args = parser.parse_args()
@@ -203,7 +216,7 @@ if __name__ == "__main__":
         args.save_data.parent.mkdir(parents=True, exist_ok=True)
         torch.save(fixture(args.seed, args.requests_per_rank or 1), args.save_data)
     else:
-        kernels = Kernels(args.library, args.device)
+        kernels = Kernels(validation_library("decode", args.library), args.device)
         case = (
             torch.load(args.golden_data, weights_only=True, map_location="cpu", mmap=True)
             if args.golden_data

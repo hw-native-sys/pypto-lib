@@ -17,7 +17,7 @@ if [[ "$mode" != decode && "$mode" != prefill ]] || [[ ! -d "models/Kimi/$mode" 
     exit 2
 fi
 
-out=build_output/Kimi
+out="${PYPTO_PROG_BUILD_DIR:-build_output}/Kimi"
 mkdir -p "$out"
 bisheng -O3 -std=c++17 -xcce --npu-arch=dav-3510 -fPIC -shared \
     -I"$ASCEND_HOME_PATH/asc/include" "models/Kimi/$mode"/*.cpp \

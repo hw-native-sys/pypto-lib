@@ -20,15 +20,16 @@ attention residual and MoE. The kernels use CCE C++ and a PyTorch launcher.
 ## Running a kernel
 
 Use the repository root as the working directory and load the CANN
-environment for `bisheng` and `dav-3510`. The stage-specific pages in this
-directory document the input shapes and validation options. Build the
+environment for `bisheng` and `dav-3510`. The README files in each stage
+subdirectory document the input shapes and validation options. Build the
 matching implementation with `bash models/Kimi/build.sh <stage>`.
 Generated libraries and saved fixtures belong in `build_output/Kimi`.
 
 The Python entry points call the current NPU stream directly. Launch them
 with `TASK_QUEUE_ENABLE=0` set before importing Torch. Keep all inputs,
 outputs and scratch buffers live on that stream until the work completes.
-Use contiguous ND tensors, including the explicitly packed weight buffers.
+With a CPU-only build of Torch the validation entry uses CANN runtime
+copies on the requested device. Use contiguous ND tensors, including the explicitly packed weight buffers.
 For a functional run with the CANN PV simulator, put the matching CANN
 simulator library directory first in `LD_LIBRARY_PATH` and use `--sim`.
 PV execution checks precision only.
