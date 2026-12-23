@@ -99,6 +99,21 @@ if __name__ == "__main__":
             self.assertTrue(callable(model.engram_projection_codegen))
 
         @unittest.skipUnless(find_spec("pypto"), "Kernel restore imports PyPTO")
+        def test_wrong_compiled_profile_rejected(self):
+            from types import SimpleNamespace
+            from dspark_kernel import _validate_native_w13
+            from pypto.pypto_core import DataType
+            from pypto.pypto_core.ir import ParamDirection
+
+            output = SimpleNamespace(
+                name="accepted_ids", direction=ParamDirection.Out, is_distributed=False,
+                shape=(10, 6) if WIDTH == 3 else (8, 4), dtype=DataType.INT32,
+            )
+            metadata = SimpleNamespace(parameters=[output], comm_context_bindings=())
+            with self.assertRaisesRegex(ValueError, "accepted_ids"):
+                _validate_native_w13(SimpleNamespace(platform="a5", metadata=metadata))
+
+        @unittest.skipUnless(find_spec("pypto"), "Kernel restore imports PyPTO")
         def test_mismatched_graph_rejected_before_restore(self):
             from dspark_kernel import load_dspark_kernel
 

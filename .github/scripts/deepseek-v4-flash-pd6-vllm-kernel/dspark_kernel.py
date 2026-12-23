@@ -133,6 +133,17 @@ def _validate_native_w13(artifact: CompiledArtifact) -> None:
         raise ValueError("Expected A5 metadata for native W13")
     params = _parameter_map(metadata.parameters)
     distributed = {_strip_ssa_suffix(metadata.parameters[i].name) for _, i in metadata.comm_context_bindings or ()}
+    from pd6_geometry import serving_geometry
+
+    width, batch = serving_geometry()
+    # The manifest digest does not cover the request in kernel.json.
+    for name, shape in (("accepted_ids", (batch, width + 1)), ("accepted_counts", (batch,))):
+        param = params.get(name)
+        if (
+            param is None or param.direction != ParamDirection.Out or param.is_distributed or name in distributed
+            or param.shape != shape or _to_torch_dtype(param.dtype) != torch.int32
+        ):
+            raise ValueError(f"Expected PD6 K={width} output {name} with shape {shape}")
     for name in ("routed_w1", "routed_w2", "routed_w3"):
         param = params.get(name)
         if (

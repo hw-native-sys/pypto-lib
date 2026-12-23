@@ -41,8 +41,10 @@ if __name__ == "__main__":
     test_experts = args.ep * args.experts_per_rank
     if args.experts_per_rank <= 0 or not config.FLASH.num_experts_per_tok <= test_experts <= 384:
         parser.error("--experts-per-rank must give between TopK and 384 total routed experts")
-    if args.case == "native_w13" and (args.ep, args.experts_per_rank, config.MOE_TOKENS) != (8, 48, 64):
-        parser.error("native_w13 requires --ep 8 --experts-per-rank 48 and 64 physical tokens")
+    if args.case == "native_w13" and (
+        (args.ep, args.experts_per_rank) != (8, 48) or config.MOE_TOKENS not in (32, 64)
+    ):
+        parser.error("native_w13 requires --ep 8 --experts-per-rank 48 and 32 or 64 physical tokens")
     device_ids = list(range(args.ep)) if args.device is None else [int(value) for value in args.device.split(",")]
     if len(device_ids) != args.ep or len(set(device_ids)) != args.ep:
         parser.error("--device must name one distinct device per EP rank")
