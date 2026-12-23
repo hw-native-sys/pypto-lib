@@ -230,9 +230,9 @@ __aicore__ inline void input_tile(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, 
     auto in = x + row * Hidden;
     int local = row % RingRows;
     if (tile < QKV)
-        project<Cols>(in, wqkv, raw + local * 3 * P, 3 * P, Hidden, tile);
+        project_input<Cols>(in, wqkv, raw + local * 3 * P, 3 * P, tile);
     else if (tile < QKV + Side)
-        project<Cols>(in, wg, gate + local * P, P, Hidden, tile - QKV);
+        project_input<Cols>(in, wg, gate + local * P, P, tile - QKV);
     else if (tile == QKV + Side) {
         project<D, true, BF>(in, wa, nullptr, D, Hidden, 0, wb);
         decay_b(g + local * P);
@@ -294,36 +294,51 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
         if (output >= 0) {
             int count = groups - output < Wave ? groups - output : Wave;
             int total = count * OutputTiles;
-            int start = job - tasks, stop = total, step = workers;
-            // With idle Cube workers, assign one output tile to each full
-            // projection and two to the narrow beta projection. The
-            // remaining workers share the contiguous output tail.
-            int idle = workers - tasks;
-            int extra = total - tasks;
-            if (active > 0 && !split && idle > 0 && extra > 0 && extra <= 8 * idle) {
-                step = 1;
+
+            // With enough spare workers, stream groups of adjacent output
+            // columns. The narrow decay and beta projections finish first.
+            // Give them part of the output while QKV and gate finish.
+            int extra = workers - tasks;
+            if (active > 0 && active == count && !split && extra >= active * 2) {
+                // A block has 28 output tiles. Balance the two short
+                // input jobs with the workers that have no input tile.
+                constexpr int ForDecay = 3, ForBeta = 5;
+                constexpr int Begin = ForDecay + ForBeta;
+                constexpr int Left = OutputTiles - Begin;
+                static_assert(Left > 0);
+                int group = 0, column = 0, length = 0;
                 if (id < tasks) {
-                    int tile = id % InputTiles, block = id / InputTiles;
-                    int major = InputTiles - 2;
-                    if (tile < major) {
-                        start = block * major + tile;
-                        stop = start + 1;
-                    } else {
-                        start = active * major + block * 2;
-                        stop = start + (tile == major ? 0 : 2);
+                    group = id / InputTiles;
+                    int tile = id % InputTiles;
+                    if (tile == InputTiles - 2)
+                        length = ForDecay;
+                    else if (tile == InputTiles - 1) {
+                        column = ForDecay;
+                        length = ForBeta;
                     }
                 } else {
-                    start = tasks + (id - tasks) * extra / idle;
-                    stop = tasks + (id - tasks + 1) * extra / idle;
+                    int rank = id - tasks;
+                    group = rank % active;
+                    int index = rank / active;
+                    int slots = (extra + active - 1 - group) / active;
+                    column = Begin + index * Left / slots;
+                    length = Begin + (index + 1) * Left / slots - column;
                 }
-            }
-            for (int i = start; i < stop; i += step) {
-                int row = (output + i / OutputTiles) * M;
-                if (wave == rounds + 1 && i == id)
-                    cached_projection(gated + (row % RingRows) * P, out + row * Hidden, i % OutputTiles);
-                else
-                    project<2 * D>(gated + (row % RingRows) * P, wo, out + row * Hidden, Hidden, P,
-                                   i % OutputTiles);
+                if (length) {
+                    int row = (output + group) * M;
+                    output_strip(gated + (row % RingRows) * P, wo, out + row * Hidden, column, length);
+                }
+            } else {
+                // 'job' is the first unassigned item in this worker's
+                // input stride. Continue the stride through the output.
+                for (int i = job - tasks; i < total; i += workers) {
+                    int row = (output + i / OutputTiles) * M;
+                    if (wave == rounds + 1 && i == id)
+                        cached_projection(gated + (row % RingRows) * P, out + row * Hidden, i % OutputTiles);
+                    else
+                        project<2 * D>(gated + (row % RingRows) * P, wo, out + row * Hidden, Hidden, P,
+                                       i % OutputTiles);
+                }
             }
         }
         // The final iteration has no input tiles. Its first output job
