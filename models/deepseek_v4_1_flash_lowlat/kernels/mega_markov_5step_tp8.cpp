@@ -407,18 +407,19 @@ __aicore__ inline float confidence(Args args, __gm__ Scratch* scratch, int step)
 }
 
 // Lane one sends both halves of each shard concurrently with the next projection.
-__aicore__ inline void gather_row(Args args, __gm__ Scratch* scratch, int rank, int worker,
-                                 int step, bool stochastic) {
-    if (stochastic && worker < 2 * (TP - 1)) {
+__aicore__ inline void send_exp_row(Args args, int rank, int worker, int step) {
+    if (worker < 2 * (TP - 1)) {
         int index = worker / 2;
         int peer = index >= rank ? index + 1 : index;
         auto src = exp_row(args, step) + rank * SHARD_SIZE + (worker % 2) * (SHARD_SIZE / 2);
         put<SHARD_SIZE / 2>(src, args[WIN_CTX], peer);
         stores_ready();
-    } else if (worker == 2 * (TP - 1)) {
-        scratch->confidence[step].value = confidence(args, scratch, step);
-        flush_line(&scratch->confidence[step]);
     }
+}
+
+__aicore__ inline void store_confidence(Args args, __gm__ Scratch* scratch, int step) {
+    scratch->confidence[step].value = confidence(args, scratch, step);
+    flush_line(&scratch->confidence[step]);
 }
 
 __aicore__ inline float partial_sum(__gm__ float* row, int lane) {
@@ -511,7 +512,7 @@ __aicore__ inline void store_probs(Args args, __gm__ Scratch* scratch, int id, b
         }
         ND<float, 1, WIDTH> dst(probs + tile * WIDTH);
         computed();
-        TSTORE(dst, values);
+        TSTORE<pto::TStoreL2Hint::NotAllocClean>(dst, values);
     }
 }
 
@@ -568,8 +569,8 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                 score_panel<TAIL>(args, scratch, worker, step, rank);
             else
                 score_panel<PANEL>(args, scratch, worker, step, rank);
-        } else if (step > 0) {
-            gather_row(args, scratch, rank, worker, step - 1, stochastic);
+        } else if (stochastic && step > 0) {
+            send_exp_row(args, rank, worker, step - 1);
         }
         sync_vec();
         exchange_max(args, scratch, id, rank, step);
@@ -591,7 +592,7 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
             }
             // Release local exp scores before advertising the mass slot to any peer.
             sync_vec();
-            // Pack directly into each destination. Lane one can still send the final score row.
+            // Pack directly into each destination. Lane one overlaps confidence and the final row send.
             if (lane == 0 && worker < TP) {
                 auto payload = mailbox(args, MASS_MAILBOX_BASE, step, rank);
                 int peer = (rank + worker) % TP;
@@ -603,16 +604,21 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                 else
                     notify(args, 2 * step + 1, peer);
             }
-            if (step == STEPS - 1 && lane == 1)
-                gather_row(args, scratch, rank, worker, step, true);
+            if (lane == 1) {
+                if (step == STEPS - 1)
+                    send_exp_row(args, rank, worker, step);
+                if (worker == 2 * (TP - 1))
+                    store_confidence(args, scratch, step);
+            }
             if (id == 0) {
                 float draw = uniform(seed, position + step, PROPOSAL_STREAM);
                 wait_peers(args, 2 * step + 1);
                 scratch->selected[step].token = sample_step(args, step, draw);
                 flush_line(&scratch->selected[step]);
             }
-        } else if (step == STEPS - 1 && lane == 1) {
-            gather_row(args, scratch, rank, worker, step, false);
+        } else if (lane == 1 && worker == 2 * (TP - 1)) {
+            // Overlap each greedy step's confidence dot product with cross-rank max exchange.
+            store_confidence(args, scratch, step);
         }
         sync_mix();
     }
