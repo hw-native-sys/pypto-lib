@@ -10,7 +10,6 @@
 from pathlib import Path
 
 import pypto.language as pl
-from pypto.runtime import pto_isa_include_dir
 
 HIDDEN = 5120
 INTERMEDIATE = 17408
@@ -21,10 +20,16 @@ MLP_TILE = 256
 PACKED_MLP = 2 * INTERMEDIATE
 
 
-@pl.jit.extern(core_type="aic", aic_source=Path(__file__).parent / "native/projection.cpp",
-               include_dirs=(pto_isa_include_dir(),))
-def cube_dot(x: pl.Tensor, weight: pl.Tensor, out: pl.Out[pl.Tensor],
-                width: pl.Scalar[pl.INDEX], columns: pl.Scalar[pl.INDEX], bf16: pl.Scalar[pl.INDEX], rows: pl.Scalar[pl.INDEX]) -> pl.Tensor: ...
+@pl.jit.extern(core_type="aic", aic_source=Path(__file__).parent / "native/projection.cpp")
+def cube_dot(
+    x: pl.Tensor,
+    weight: pl.Tensor,
+    out: pl.Out[pl.Tensor],
+    width: pl.Scalar[pl.INDEX],
+    columns: pl.Scalar[pl.INDEX],
+    bf16: pl.Scalar[pl.INDEX],
+    rows: pl.Scalar[pl.INDEX],
+) -> pl.Tensor: ...
 
 
 def projection(width, columns, rows=ROW_TILE):
@@ -37,16 +42,80 @@ def projection(width, columns, rows=ROW_TILE):
     return project
 
 
-@pl.jit.extern(core_type="aiv", aiv_source=Path(__file__).parent / "native/single_row.cpp",
-               include_dirs=(pto_isa_include_dir(),))
-def quantize_single(x: pl.Tensor, quantized: pl.Out[pl.Tensor], scale: pl.Out[pl.Tensor],
-                    width: pl.Scalar[pl.INDEX]) -> pl.Tensor: ...
+def build_norm_row(post):
+    @pl.jit.inline
+    def normalize(x: pl.Tensor, branch: pl.Tensor, gamma: pl.Tensor, out: pl.Tensor, r: pl.Scalar[pl.INDEX]):
+        vals = pl.cast(x[r : r + 1, :], target_type=pl.FP32)
+        if post:
+            residual = pl.cast(branch[r : r + 1, :], target_type=pl.FP32)
+            skip = pl.cast(pl.add(vals, residual), target_type=pl.BF16, mode="rint")
+            out[r : r + 1, :] = skip
+            vals = pl.cast(skip, target_type=pl.FP32)
+
+        # Match the eight 640-wide reductions in the batched RMSNorm, including
+        # their FP32 addition order. A scalar reduction tile is not DMA aligned.
+        squares = pl.reshape(pl.mul(vals, vals), [8, 640])
+        sums = pl.reshape(pl.row_sum(squares), [1, 8])
+        ss = pl.read(sums, [0, 0])
+        for lane in pl.unroll(1, 8):
+            ss = ss + pl.read(sums, [0, lane])
+        total = pl.mul(pl.full([1, 8], dtype=pl.FP32, value=1.0), ss)
+        inv = pl.rsqrt(pl.add(pl.mul(total, 1.0 / HIDDEN), 1e-6), high_precision=True)
+        weighted = pl.mul(pl.mul(vals, pl.read(inv, [0, 0])), gamma[:, :])
+        normed = pl.cast(weighted, target_type=pl.BF16, mode="rint")
+        if not post:
+            out[r : r + 1, :] = normed
+        return out, normed
+
+    return normalize
 
 
-@pl.jit.extern(core_type="aiv", aiv_source=Path(__file__).parent / "native/single_row.cpp",
-               include_dirs=(pto_isa_include_dir(),))
-def normalize_single(x: pl.Tensor, gamma: pl.Tensor, out: pl.Out[pl.Tensor],
-                     operation: pl.Scalar[pl.INDEX]) -> pl.Tensor: ...
+def build_quantize(width, rows, *, normalize=False, post=False):
+    """Quantize one row per vector core, optionally fusing input or residual RMSNorm."""
+    # Keep both halves of a wide MLP row resident while sharing a single scale.
+    panels = 2 if width == INTERMEDIATE else 1
+    panel = width // panels
+    strip = panel // 8
+    normalize_row = build_norm_row(post)
+
+    @pl.jit.inline
+    def quantize(x: pl.Tensor, branch: pl.Tensor, gamma: pl.Tensor, out: pl.Tensor, q: pl.Tensor, scales: pl.Tensor):
+        for r in pl.spmd(rows, name_hint="quantize_row"):
+            if normalize:
+                out, source = normalize_row(x, branch, gamma, out, r)
+            else:
+                source = x[r : r + 1, :panel]
+            left = pl.reshape(pl.cast(source, target_type=pl.FP32), [8, strip])
+            partial = pl.row_max(pl.abs(left))
+            if panels == 2:
+                right = pl.reshape(pl.cast(x[r : r + 1, panel:], target_type=pl.FP32), [8, strip])
+                partial = pl.maximum(partial, pl.row_max(pl.abs(right)))
+
+            # Broadcast the eight strip maxima before the final reduction. This
+            # keeps the scale vector aligned and gives both panels the same peak.
+            ones = pl.full([8, 8], dtype=pl.FP32, value=1.0)
+            peaks = pl.col_expand_mul(ones, pl.reshape(partial, [1, 8]))
+            peak = pl.maximum(pl.row_max(peaks), 1e-4)
+            scales[r : r + 1, :] = pl.mul(pl.reshape(peak, [1, 8]), 1.0 / 127)
+            scaled = pl.row_expand_div(pl.mul(left, 127.0), peak)
+            rounded = pl.cast(scaled, target_type=pl.INT32, mode="rint")
+            q[r : r + 1, :panel] = pl.reshape(pl.cast(rounded, target_type=pl.INT8, mode="trunc"), [1, panel])
+            if panels == 2:
+                scaled = pl.row_expand_div(pl.mul(right, 127.0), peak)
+                rounded = pl.cast(scaled, target_type=pl.INT32, mode="rint")
+                q[r : r + 1, panel:] = pl.reshape(pl.cast(rounded, target_type=pl.INT8, mode="trunc"), [1, panel])
+        return out, q, scales
+
+    if normalize:
+        return quantize
+
+    @pl.jit.inline
+    def from_bf16(x: pl.Tensor, q: pl.Tensor, scales: pl.Tensor):
+        # The normalization arguments disappear at specialization time.
+        _, q, scales = quantize(x, x, x, x, q, scales)
+        return q, scales
+
+    return from_bf16
 
 
 def build_quantized_projection(width, columns, rows, add_residual=False):
@@ -58,6 +127,7 @@ def build_quantized_projection(width, columns, rows, add_residual=False):
     postop = 2 if add_residual else 0
     chunk = 1024
     dequant_rows = min(16, rows)
+    quantize = build_quantize(width, rows)
 
     @pl.jit.inline
     def project(
@@ -71,18 +141,18 @@ def build_quantized_projection(width, columns, rows, add_residual=False):
         if mixed:
             int_input = pl.create_tensor([rows, width], dtype=pl.INT8)
             scales_by_row = pl.create_tensor([rows, 8], dtype=pl.FP32)
-            with pl.spmd(rows, name_hint="quantize_row"):
-                int_input = quantize_single(x, int_input, scales_by_row, width)
+            int_input, scales_by_row = quantize(x, int_input, scales_by_row)
             scratch = pl.reshape(workspace[: 48 * cube_rows * 256], [48, cube_rows * 256])
             with pl.spmd(24, name_hint="mixed_projection"):
-                out = paired_dot(int_input, weight, scales, scales_by_row, scratch, out, residual,
-                                 width, columns, rows, postop)
+                paired_dot(
+                    int_input, weight, scales, scales_by_row, residual, scratch, out,
+                    width, columns, rows, postop,
+                )
         else:
             quantized = pl.create_tensor([rows, width], dtype=pl.INT8)
             if rows == 1:
                 row_scales = pl.create_tensor([1, 8], dtype=pl.FP32)
-                with pl.spmd(1, name_hint="quantize_row"):
-                    quantized = quantize_single(x, quantized, row_scales, width)
+                quantized, row_scales = quantize(x, quantized, row_scales)
             else:
                 row_scales = pl.create_tensor([1, rows], dtype=pl.FP32)
                 for half in pl.spmd(rows // 8, name_hint="quantize_row"):
@@ -176,6 +246,8 @@ def quantized_projection(width, columns, rows=ROW_TILE):
 
 
 def build_norm(rows):
+    normalize_row = build_norm_row(False)
+
     @pl.jit.inline
     def normalize(
         x: pl.Tensor,
@@ -183,8 +255,8 @@ def build_norm(rows):
         out: pl.Tensor,
     ):
         if rows == 1:
-            with pl.spmd(1, name_hint="rms"):
-                out = normalize_single(x, gamma, out, 0)
+            for r in pl.spmd(1, name_hint="rms"):
+                out, _ = normalize_row(x, x, gamma, out, r)
         else:
             for half in pl.spmd(rows // 8, name_hint="rms"):
                 r = half * 8
@@ -210,36 +282,20 @@ def build_norm(rows):
     aic_source=Path(__file__).parent / "native/gate_dot.cpp",
     aiv_source=Path(__file__).parent / "native/gate_activation.cpp",
     dual_aiv_dispatch=True,
-    include_dirs=(pto_isa_include_dir(),),
 )
 def paired_dot(
     activations: pl.Tensor,
     weight: pl.Tensor,
     channel_scales: pl.Tensor,
     row_scales: pl.Tensor,
+    residual: pl.Tensor,
     scratch: pl.InOut[pl.Tensor],
     out: pl.Out[pl.Tensor],
-    residual: pl.Tensor,
     width: pl.Scalar[pl.INDEX],
     columns: pl.Scalar[pl.INDEX],
     rows: pl.Scalar[pl.INDEX],
     postop: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
-
-@pl.jit.extern(
-    core_type="aiv",
-    aiv_source=Path(__file__).parent / "native/norm_quant.cpp",
-    include_dirs=(pto_isa_include_dir(),),
-)
-def normalize_quantize(
-    x: pl.Tensor,
-    branch: pl.Tensor,
-    weight: pl.Tensor,
-    output: pl.Out[pl.Tensor],
-    quant: pl.InOut[pl.Tensor],
-    scale: pl.InOut[pl.Tensor],
-    post: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
+) -> None: ...
 
 
 def build_norm_projection(columns, rows):
@@ -257,14 +313,14 @@ def build_norm_projection(columns, rows):
     ):
         scratch = pl.reshape(workspace[: 48 * cube_rows * 256], [48, cube_rows * 256])
         with pl.spmd(24, name_hint="norm_projection"):
-            out = paired_dot(
+            paired_dot(
                 quantized,
                 weight,
                 channel_scales,
                 row_scales,
+                quantized,
                 scratch,
                 out,
-                quantized,
                 HIDDEN,
                 columns,
                 rows,
@@ -295,14 +351,14 @@ def build_quantized_mlp(rows):
         activated = pl.create_tensor([rows, INTERMEDIATE], dtype=pl.BF16)
         scratch = pl.reshape(workspace[: 48 * cube_rows * 256], [48, cube_rows * 256])
         with pl.spmd(24, name_hint="gate_projection_swiglu"):
-            activated = paired_dot(
+            paired_dot(
                 quantized,
                 gate_up,
                 gate_scales,
                 row_scales,
+                quantized,
                 scratch,
                 activated,
-                quantized,
                 HIDDEN,
                 PACKED_MLP,
                 rows,
@@ -317,6 +373,7 @@ def build_quantized_mlp(rows):
 def build_mlp(rows, normalize, *, prenormalized=False):
     """Run the MLP with a normalized activation or the caller's RMSNorm weights."""
     quantized_mlp = build_quantized_mlp(rows)
+    quantize = build_quantize(HIDDEN, rows)
 
     @pl.jit.inline
     def from_normalized(
@@ -331,8 +388,7 @@ def build_mlp(rows, normalize, *, prenormalized=False):
     ):
         quantized = pl.create_tensor([rows, HIDDEN], dtype=pl.INT8)
         row_scales = pl.create_tensor([rows, 8], dtype=pl.FP32)
-        with pl.spmd(rows, name_hint="gate_quantize"):
-            quantized = quantize_single(normed, quantized, row_scales, HIDDEN)
+        quantized, row_scales = quantize(normed, quantized, row_scales)
         out = quantized_mlp(
             skip, quantized, row_scales, gate_up, gate_scales, down, down_scales, out, workspace
         )

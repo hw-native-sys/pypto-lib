@@ -20,8 +20,8 @@ __aicore__ inline void scale(__gm__ int64_t *args) {
   int blocks = get_block_num(args), tasks = rows / Active * (columns / N);
   auto ws = ptr<float>(args, 2);
   auto xs = ptr<float>(args, 3);
-  auto sums = ptr<int32_t>(args, 4);
-  auto output = ptr<bfloat16_t>(args, 5);
+  auto sums = ptr<int32_t>(args, 5);
+  auto output = ptr<bfloat16_t>(args, 6);
   Tile<TileType::Vec, int32_t, R, N> src;
   Tile<TileType::Vec, float, R, N> f;
   Tile<TileType::Vec, bfloat16_t, R, N> dst;
@@ -111,7 +111,7 @@ __aicore__ inline void scale(__gm__ int64_t *args) {
       if (args[10] == 2) {
         TCVT(f, dst, RoundMode::CAST_NONE);
         pipe_barrier(PIPE_ALL);
-        auto skip = ptr<bfloat16_t>(args, 6);
+        auto skip = ptr<bfloat16_t>(args, 4);
         GM<bfloat16_t, R, N> res(skip + int64_t(row) * columns + col,
                                  {1, 1, 1, R, N}, {1, 1, 1, columns, 1});
         TLOAD(dst, res);

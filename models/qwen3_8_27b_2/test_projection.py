@@ -13,15 +13,15 @@ import pypto.torch
 import torch_npu  # noqa: F401 - registers the NPU device.
 
 from models.qwen3_8_27b_2.model import panel_weight
-from models.qwen3_8_27b_2.projection import DECODE_TILE, HIDDEN, ROW_TILE, quantized_projection
+from models.qwen3_8_27b_2.projection import DECODE_TILE, HIDDEN, INTERMEDIATE, ROW_TILE, quantized_projection
 
-def build_test_projection(rows, columns):
-    project = quantized_projection(HIDDEN, columns, rows)
+def build_test_projection(rows, columns, width):
+    project = quantized_projection(width, columns, rows)
 
     @pl.jit
     def run(
-        x: pl.Tensor[[rows, HIDDEN], pl.BF16],
-        w: pl.Tensor[[columns, HIDDEN], pl.INT8],
+        x: pl.Tensor[[rows, width], pl.BF16],
+        w: pl.Tensor[[columns, width], pl.INT8],
         scales: pl.Tensor[[1, columns], pl.FP32],
         out: pl.Out[pl.Tensor[[rows, columns], pl.BF16]],
     ):
@@ -31,15 +31,15 @@ def build_test_projection(rows, columns):
     return run
 
 
-def check_projection(device, rows, columns):
+def check_projection(device, rows, columns, width=HIDDEN):
     # The first half-panel exposes signed nearest-even rounding directly. The
     # remaining channels span every K panel and use distinct channel scales.
-    weights = torch.randint(-127, 128, (columns, HIDDEN), dtype=torch.int8)
+    weights = torch.randint(-127, 128, (columns, width), dtype=torch.int8)
     weights[:64].zero_()
     weights[:64, :64] = torch.eye(64, dtype=torch.int8)
     channel = torch.linspace(0.125, 1.0, columns).reshape(1, -1)
     channel[:, :64] = 1
-    x = torch.randn(rows, HIDDEN).bfloat16()
+    x = torch.randn(rows, width).bfloat16()
     if rows >= 3:
         x[0].zero_()
         x[1] *= 1e-6
@@ -51,9 +51,9 @@ def check_projection(device, rows, columns):
     expected = (accum.float() * channel * (maximum * (1.0 / 127))).bfloat16()
     tensors = [t.to(device) for t in (x, panel_weight(weights), channel)]
     observed = torch.empty(expected.shape, dtype=expected.dtype, device=device)
-    build_test_projection(rows, columns)(*tensors, observed)
+    build_test_projection(rows, columns, width)(*tensors, observed)
     torch.testing.assert_close(observed.cpu(), expected, rtol=0, atol=0)
-    print(f"All {expected.numel()} projection outputs matched at {rows} rows and {columns} columns.")
+    print(f"All {expected.numel()} projection outputs matched for [{rows}, {width}] x [{columns}, {width}]^T.")
 
 
 def main():
@@ -71,7 +71,9 @@ def main():
     # Exercise the narrow fallback, mixed decode and the full 128 KiB L0C tile.
     for rows, columns in ((ROW_TILE, 128), (1, 256), (8, 256), (DECODE_TILE, 49 * 256), (256, 512)):
         check_projection(device, rows, columns)
-
+    # The final channel sets the scale for both panels, including ties in the first.
+    check_projection(device, 8, 256, 6144)
+    check_projection(device, 1, 256, INTERMEDIATE)
 
 
 if __name__ == "__main__":

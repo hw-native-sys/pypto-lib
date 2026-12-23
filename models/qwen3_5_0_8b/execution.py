@@ -47,38 +47,34 @@ class Execution:
         self.device = torch.device("npu", device)
         self.stream = torch.npu.Stream(device=self.device)
         self.bindings = {}
-
-        # The model's annotated dynamic axes cover all request shapes. Resolve
-        # its immutable sources once, then use PyPTO's ordinary frame validation,
-        # registration, stream ordering and resource ownership on every call.
-        self.config = get_process_kernel_state().require_config()
         self.programs = {}
 
-    def _resolve(self, kernel):
+    def prepare(self, kernel):
+        """Return a PyPTO launch for the annotated signature, without touching live state."""
+        if kernel in self.programs:
+            return self.programs[kernel]
+
+        # Public JIT warmup builds a standalone program. Torch capture needs
+        # a registered KERNEL artifact and cannot specialize during recording.
+        state = get_process_kernel_state()
+        config = state.require_config()
         artifact, _, _ = kernel._resolve_compiled(
             (), {"config": CompileOptions()}, allow_signature_mode=True,
-            _contract=ArtifactExecutionMode.KERNEL, _kernel_config=self.config,
+            _contract=ArtifactExecutionMode.KERNEL, _kernel_config=config,
         )
         artifact.execution_capabilities.require(ArtifactExecutionMode.KERNEL)
         metadata = artifact.metadata
         signature = CallSignature(
-            metadata.parameters, return_aliases=metadata.return_aliases, platform=self.config.platform,
+            metadata.parameters, return_aliases=metadata.return_aliases, platform=config.platform,
         )
-        return artifact, signature
+        state.ensure_callable(artifact, config)
 
-    def prepare(self, kernel):
-        """Compile and register once without submitting a step or touching request state."""
-        if kernel not in self.programs:
-            artifact, signature = self._resolve(kernel)
-            get_process_kernel_state().ensure_callable(artifact, self.config)
-            self.programs[kernel] = artifact, signature
+        def run(*args):
+            launch.check_eager_call(config)
+            return launch.invoke(artifact, signature.describe_call(args), config)
 
-    def _invoke(self, kernel, args):
-        self.prepare(kernel)
-        artifact, signature = self.programs[kernel]
-        launch.check_eager_call(self.config)
-        frame = signature.describe_call(args)
-        launch.invoke(artifact, frame, self.config)
+        self.programs[kernel] = run
+        return run
 
     def forward(
         self, kernel, inputs, page_size, mode, weights, caches, logits, sampled, slot, capture, extra_scalars,
@@ -100,15 +96,16 @@ class Execution:
             binding.stage(inputs)
             if not capture or binding.graph is None:
                 ids, positions, owners, table, rows = binding.inputs
+                run = self.prepare(kernel)
                 args = (ids, positions, owners, table, page_size, mode, *extra_scalars, rows, *weights, *caches,
                         binding.logits, binding.sampled)
                 if first or not capture:
                     # Execute a new shape once before capture. Never warm up on live cache state twice.
-                    self._invoke(kernel, args)
+                    run(*args)
                 else:
                     binding.graph = torch.npu.NPUGraph()
                     with torch.npu.graph(binding.graph, stream=self.stream):
-                        self._invoke(kernel, args)
+                        run(*args)
             if capture and binding.graph is not None:
                 binding.graph.replay()
             if mode:
@@ -125,4 +122,5 @@ class Execution:
             if binding.graph is not None:
                 binding.graph.reset()
         self.bindings.clear()
+        self.programs.clear()
         get_process_kernel_state().drain()

@@ -65,9 +65,9 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int end) {
   using State =
       GlobalTensor<float, Shape<1, 1, 1, D, D>, pto::Stride<1, 1, 1, D, 1>>;
   auto d = ptr<float>(args, 1), b = ptr<float>(args, 2);
-  auto out = ptr<bfloat16_t>(args, 3), packed = ptr<bfloat16_t>(args, 5),
-       norm_weight = ptr<bfloat16_t>(args, 6);
-  auto state = ptr<float>(args, 4);
+  auto out = ptr<bfloat16_t>(args, 7), packed = ptr<bfloat16_t>(args, 3),
+       norm_weight = ptr<bfloat16_t>(args, 4);
+  auto state = ptr<float>(args, 6);
   Matrix carry, prod;
   TASSIGN(carry, 0);
   TASSIGN(prod, 65536);
@@ -121,7 +121,7 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int end) {
     for (int t = 0; t < n; ++t) {
       int owner = 0;
       if constexpr (Independent) {
-        owner = ptr<int32_t>(args, 7)[base + t];
+        owner = ptr<int32_t>(args, 5)[base + t];
         State current(state + (int64_t(owner) * 48 + head) * D * D);
         TLOAD(carry, current);
       }

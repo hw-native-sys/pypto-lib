@@ -10,7 +10,7 @@
 import pypto.language as pl
 
 from models.qwen3_5_0_8b.attention import attention_rows, input_projection, output_projection
-from models.qwen3_5_0_8b.gdn_layer import gdn_sequence, in_projection, out_projection
+from models.qwen3_5_0_8b.gdn_layer import PACKED, gdn_sequence, in_projection, out_projection
 from models.qwen3_5_0_8b.projection import HIDDEN, MAX_ROWS, RMS_TILE, ROW_TILE, mlp, normalize, projection
 
 # Dynamic shape variables.
@@ -77,7 +77,7 @@ def forward(
     post: pl.Tensor[[24, HIDDEN], pl.FP32],
     gate_up: pl.Tensor[[24, 7168, HIDDEN], pl.BF16],
     down: pl.Tensor[[24, HIDDEN, 3584], pl.BF16],
-    lin_in: pl.Tensor[[18, 8224, HIDDEN], pl.BF16],
+    lin_in: pl.Tensor[[18, PACKED, HIDDEN], pl.BF16],
     taps: pl.Tensor[[18, 4, 6144], pl.BF16],
     rate: pl.Tensor[[18, 16], pl.FP32],
     bias: pl.Tensor[[18, 16], pl.FP32],
@@ -139,7 +139,7 @@ def forward(
             if layer % 4 < 3:
                 j = group * 3 + layer % 4
 
-                packed = pl.create_tensor([rows, 8224], dtype=pl.BF16)
+                packed = pl.create_tensor([rows, PACKED], dtype=pl.BF16)
                 packed = in_projection(normed, lin_in[j], packed)
                 lane, hist, st = gdn_sequence(
                     packed[0:tokens, :], taps[j], rate[j:j + 1, :], bias[j:j + 1, :], gn[j:j + 1, :],

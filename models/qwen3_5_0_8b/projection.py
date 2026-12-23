@@ -7,10 +7,7 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 """BF16 checkpoint projections and residual MLP for 16- and 32-row activation tiles."""
-from pathlib import Path
-
 import pypto.language as pl
-from pypto.runtime import pto_isa_include_dir
 
 # model config
 HIDDEN = 1024
@@ -24,23 +21,13 @@ RMS_TILE = 8
 MLP_TILE = 256
 
 
-@pl.jit.extern(
-    core_type="aic", aic_source=Path(__file__).parent / "native/projection.cpp",
-    include_dirs=(pto_isa_include_dir(),),
-)
-def cube_projection(
-    x: pl.Tensor,
-    weight: pl.Tensor,
-    out: pl.Out[pl.Tensor],
-    width: pl.Scalar[pl.INDEX],
-    columns: pl.Scalar[pl.INDEX],
-    rows: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
-
-
 def projection(width, columns):
     if width not in (1024, 2048, 3584) or columns <= 0 or columns % 32:
         raise ValueError("Unsupported Qwen3.5 projection dimensions")
+
+    tile_n = 64 if columns % 64 == 0 else 32
+    tile_k = 256
+    blocks = columns // tile_n
 
     @pl.jit.inline
     def project(
@@ -49,8 +36,24 @@ def projection(width, columns):
         out: pl.Tensor,
     ):
         rows = pl.tensor.dim(x, 0)
-        with pl.spmd(24, name_hint="linear"):
-            out = cube_projection(x, weight, out, width, columns, rows)
+        # Keep the FP32 accumulator on the cube. Its writeback rounds to BF16.
+        for worker in pl.spmd(24, name_hint="linear"):
+            # Each worker streams disjoint panels of immutable checkpoint weights.
+            pl.set_cache_policy(weight, pl.CachePolicy.BYPASS)
+            lhs = pl.tile.load(
+                x, [0, 0], [MAX_ROWS, width], valid_shape=[rows, width], target_memory=pl.Mem.Mat,
+            )
+            for block in pl.range(worker, blocks, 24):
+                col = block * tile_n
+                acc = pl.tile.create([MAX_ROWS, tile_n], pl.FP32, target_memory=pl.Mem.Acc)
+                for step in pl.pipeline(width // tile_k, stage=2):
+                    k = step * tile_k
+                    rhs = pl.tile.load(weight, [col, k], [tile_n, tile_k], target_memory=pl.Mem.Mat)
+                    left = pl.tile.extract(lhs, 0, k, [MAX_ROWS, tile_k], target_memory=pl.Mem.Left)
+                    right = pl.tile.move(pl.tile.transpose_view(rhs), pl.Mem.Right)
+                    acc = pl.tile.matmul_acc(acc, left, right, init_cond=(step == 0))
+                active = pl.tile.set_validshape(acc, rows, tile_n)
+                out = pl.tile.store(active, [0, col], out)
         return out
 
     return project

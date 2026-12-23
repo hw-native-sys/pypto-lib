@@ -9,7 +9,7 @@
 """Compiled text forward over the 64 mixed-precision Qwen3.8-27B decoder layers."""
 import pypto.language as pl
 
-from models.qwen3_8_27b_2.attention import attention_rows, grouped_rows, matrix_rows
+from models.qwen3_8_27b_2.attention import attention_rows, grouped_rows, matrix_rows, prepare
 from models.qwen3_5_0_8b.forward import greedy
 from models.qwen3_8_27b_2.projection import (
     HIDDEN,
@@ -18,9 +18,9 @@ from models.qwen3_8_27b_2.projection import (
     ROW_TILE,
     build_norm,
     build_norm_projection,
+    build_quantize,
     build_quantized_mlp,
     build_quantized_projection,
-    normalize_quantize,
     projection,
 )
 from models.qwen3_8_27b_2.recurrent import gdn_sequence, gdn_steps, interleaved_steps, ordered_sequence
@@ -85,6 +85,8 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
     head_rows = row_tile if row_tile <= DECODE_TILE else ROW_TILE
     head_projection = projection(HIDDEN, VOCAB, head_rows)
     head_norm = build_norm(head_rows)
+    pre_norm = build_quantize(HIDDEN, row_tile, normalize=True)
+    post_norm = build_quantize(HIDDEN, row_tile, normalize=True, post=True)
     ab_projection = projection(HIDDEN, 96, row_tile)
     out_projection = projection(6144, HIDDEN, row_tile)
     output_projection = build_quantized_projection(6144, HIDDEN, row_tile)
@@ -189,10 +191,9 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
                 quantized_input = pl.create_tensor([row_tile, HIDDEN], dtype=pl.INT8)
                 input_scale = pl.create_tensor([row_tile, 8], dtype=pl.FP32)
                 pre_weight = pre[layer : layer + 1, :]
-                with pl.spmd(row_tile, name_hint="pre_norm_quantize"):
-                    normed = normalize_quantize(
-                        hidden, hidden, pre_weight, normed, quantized_input, input_scale, 0
-                    )
+                normed, quantized_input, input_scale = pre_norm(
+                    hidden, hidden, pre_weight, normed, quantized_input, input_scale
+                )
 
                 lanes = lanes_buf
                 group = layer // 4
@@ -252,21 +253,25 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
                         packed_attn,
                         workspace,
                     )
-                    # Use the same attention arithmetic for a request inside a wave and in isolation.
+                    # Publish the entire active prefix once. Segment-local causal
+                    # attention still uses each request's page table and positions.
+                    query, key_cache, value_cache = prepare(
+                        packed_attn, qn[group:group + 1, :], kn[group:group + 1, :], cos, sin,
+                        positions[base:base + tokens], owners[base:base + tokens], table, page_size,
+                        keys[group], values[group],
+                    )
                     if batch_prefill and matrix_prefill:
                         for seg in pl.range(segments):
                             begin, end = segment_bounds(seg, tokens, end0, end1, end2)
-                            attention_out, keys_out, values_out = matrix_rows(
-                                packed_attn[begin:end,:],qn[group:group+1,:],kn[group:group+1,:],cos,sin,
-                                positions[base+begin:base+end],owners[base+begin:base+end],table,page_size,
-                                keys[group],values[group],lanes[begin:end,:],
+                            attention_out = matrix_rows(
+                                query[begin:end, :, :], packed_attn[begin:end, :],
+                                positions[base + begin:base + end], owners[base + begin:base + end],
+                                table, page_size, key_cache, value_cache, lanes[begin:end, :],
                             )
                     else:
-                        lanes, kc, vc = attend(
-                            packed_attn, qn[group:group + 1, :], kn[group:group + 1, :], cos, sin,
-                            positions[base:base + tokens], owners[base:base + tokens], table, page_size,
-                            keys[group], values[group],
-                            lanes,
+                        lanes = attend(
+                            query, packed_attn, positions[base:base + tokens], owners[base:base + tokens],
+                            table, page_size, key_cache, value_cache, lanes,
                         )
                     mixed = output_projection(lanes, attn_out[group], attn_out_scale[group:group+1, :], mixed, workspace)
 
@@ -274,8 +279,7 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
                 mlp_input = pl.create_tensor([row_tile, HIDDEN], dtype=pl.INT8)
                 mlp_scale = pl.create_tensor([row_tile, 8], dtype=pl.FP32)
                 post_weight = post[layer : layer + 1, :]
-                with pl.spmd(row_tile, name_hint="post_norm_quantize"):
-                    skip = normalize_quantize(hidden, mixed, post_weight, skip, mlp_input, mlp_scale, 1)
+                skip, mlp_input, mlp_scale = post_norm(hidden, mixed, post_weight, skip, mlp_input, mlp_scale)
                 next_hidden = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
                 hidden = mlp(
                     skip,
@@ -325,7 +329,7 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
                                 src = pl.cast(pl.read(output_rows, [r]), pl.INDEX)
                             for c in pl.range(panel * LOGIT_TILE, VOCAB, 16 * LOGIT_TILE):
                                 logits[r:r + 1, c:c + LOGIT_TILE] = full[src:src + 1, c:c + LOGIT_TILE]
-        return logits, sampled, history, state, keys, values
+        return history, state, keys, values, logits, sampled
 
 
     return forward

@@ -15,7 +15,7 @@ from models.qwen3_5_0_8b.projection import HIDDEN, projection
 # model config
 CHANNELS = 6144
 GDN_WIDTH = 2048
-PACKED = 8224
+PACKED = 8256  # 8192 QKV/Z channels, 32 B/A channels and 32 padding columns.
 
 in_projection = projection(HIDDEN, PACKED)
 out_projection = projection(GDN_WIDTH, HIDDEN)

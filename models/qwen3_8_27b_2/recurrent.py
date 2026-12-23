@@ -11,7 +11,6 @@
 from pathlib import Path
 
 import pypto.language as pl
-from pypto.runtime import pto_isa_include_dir
 
 # Dynamic shape variables.
 TOKENS = pl.dynamic("tokens")
@@ -28,39 +27,37 @@ CONV_TILE = 2048
 @pl.jit.extern(
     core_type="aiv",
     aiv_source=Path(__file__).parent / "native/recurrent.cpp",
-    include_dirs=(pto_isa_include_dir(),),
 )
 def head_sequence(
     mixed: pl.Tensor,
     decay: pl.Tensor,
     beta: pl.Tensor,
-    out: pl.Out[pl.Tensor],
-    state: pl.InOut[pl.Tensor],
     flat: pl.Tensor,
     norm: pl.Tensor,
     unused: pl.Tensor,
+    state: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
     length: pl.Scalar[pl.INDEX],
     mode: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
+) -> None: ...
 
 
 @pl.jit.extern(
     core_type="aiv",
     aiv_source=Path(__file__).parent / "native/recurrent.cpp",
-    include_dirs=(pto_isa_include_dir(),),
 )
 def head_segments(
     mixed: pl.Tensor,
     decay: pl.Tensor,
     beta: pl.Tensor,
-    out: pl.Out[pl.Tensor],
-    state: pl.InOut[pl.Tensor],
     flat: pl.Tensor,
     norm: pl.Tensor,
     owners: pl.Tensor,
+    state: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
     length: pl.Scalar[pl.INDEX],
     mode: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
+) -> None: ...
 
 
 @pl.jit.inline
@@ -97,36 +94,75 @@ def prepare_sequence(ab: pl.Tensor, rate: pl.Tensor, bias: pl.Tensor, length: pl
     aic_source=Path(__file__).parent / "native/delta_dot.cpp",
     aiv_source=Path(__file__).parent / "native/delta_update.cpp",
     dual_aiv_dispatch=True,
-    include_dirs=(pto_isa_include_dir(), Path(__file__).parent / "native"),
+    include_dirs=(Path(__file__).parent / "native",),
 )
 def solve_delta_block(
     stacked: pl.Tensor,
     mixed: pl.Tensor,
     decay: pl.Tensor,
     beta: pl.Tensor,
-    out: pl.Out[pl.Tensor],
-    state: pl.InOut[pl.Tensor],
-    scratch: pl.InOut[pl.Tensor],
-    base: pl.Scalar[pl.INDEX],
-    valid: pl.Scalar[pl.INDEX],
     gates: pl.Tensor,
     weight: pl.Tensor,
-) -> pl.Tensor: ...
+    state: pl.InOut[pl.Tensor],
+    scratch: pl.InOut[pl.Tensor],
+    out: pl.Out[pl.Tensor],
+    base: pl.Scalar[pl.INDEX],
+    valid: pl.Scalar[pl.INDEX],
+) -> None: ...
 
 
-@pl.jit.extern(
-    core_type="aiv",
-    aiv_source=Path(__file__).parent / "native/conv_prepare.cpp",
-    include_dirs=(pto_isa_include_dir(),),
-)
-def conv_pack(
-    packed: pl.Tensor,
-    taps: pl.Tensor,
-    history: pl.InOut[pl.Tensor],
-    stacked: pl.Out[pl.Tensor],
-    mixed: pl.InOut[pl.Tensor],
-    length: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
+@pl.jit.inline
+def conv_pack(packed: pl.Tensor, taps: pl.Tensor, history: pl.Tensor, stacked: pl.Tensor, mixed: pl.Tensor):
+    """Prepare a 64 to 128 token block for the FP32 delta solve."""
+    length = pl.tensor.dim(packed, 0)
+    for h in pl.spmd(80, name_hint="conv_prepare"):
+        c = h * DIM
+        w0 = pl.cast(taps[0:1, c : c + DIM], target_type=pl.FP32)
+        w1 = pl.cast(taps[1:2, c : c + DIM], target_type=pl.FP32)
+        w2 = pl.cast(taps[2:3, c : c + DIM], target_type=pl.FP32)
+        w3 = pl.cast(taps[3:4, c : c + DIM], target_type=pl.FP32)
+        # Each key head owns adjacent 128-row K and Q panels, including
+        # zeros after the last token. The remaining 48 heads write V directly.
+        for j in pl.range(4):
+            t = j * 32
+            if t < length:
+                n = pl.min(32, length - t)
+                window = pl.full([35, DIM], dtype=pl.BF16, value=0.0)
+                if j == 0:
+                    window = pl.assemble(window, history[1:4, c : c + DIM], [0, 0])
+                    window = pl.assemble(window, packed[:32, c : c + DIM], [3, 0])
+                else:
+                    source = pl.slice(packed, [35, DIM], [t - 3, c], valid_shape=[n + 3, DIM])
+                    window = pl.assemble(window, source, [0, 0])
+                v = pl.cast(window, target_type=pl.FP32)
+                a = pl.col_expand_mul(v[:32, :], w0)
+                b = pl.col_expand_mul(v[1:33, :], w1)
+                d = pl.col_expand_mul(v[2:34, :], w2)
+                e = pl.col_expand_mul(v[3:35, :], w3)
+                total = pl.add(pl.add(pl.add(a, b), d), e)
+                conv = pl.cast(pl.cast(total, target_type=pl.BF16, mode="rint"), target_type=pl.FP32)
+                value = pl.cast(
+                    pl.div(conv, pl.add(pl.exp(pl.neg(conv)), 1.0)), target_type=pl.BF16, mode="rint"
+                )
+                if h < 32:
+                    z = pl.cast(value, target_type=pl.FP32)
+                    inv = pl.rsqrt(pl.add(pl.row_sum(pl.mul(z, z)), 1e-6), high_precision=True)
+                    unit = pl.row_expand_mul(z, inv)
+                    live = pl.set_validshape(unit, n, DIM)
+                    norm = pl.set_validshape(pl.fillpad(live, pad_value=0), 32, DIM)
+                    if h < KEY_HEADS:
+                        idx = h * 256 + 128 + t
+                        stacked[idx : idx + 32, :] = pl.mul(norm, 0.08838834764831845)
+                    else:
+                        idx = (h - KEY_HEADS) * 256 + t
+                        stacked[idx : idx + 32, :] = norm
+                else:
+                    mixed[t : t + 32, c : c + DIM] = pl.set_validshape(value, n, DIM)
+            elif h < 32:
+                blank = h % KEY_HEADS * 256 + (1 - h // KEY_HEADS) * 128 + t
+                stacked[blank : blank + 32, :] = pl.full([32, DIM], dtype=pl.FP32, value=0.0)
+        history[:, c : c + DIM] = packed[length - 4 : length, c : c + DIM]
+    return history, stacked, mixed
 
 
 def build_gdn_sequence(blocked):
@@ -151,14 +187,12 @@ def build_gdn_sequence(blocked):
         gate_flat = pl.reshape(packed, [length * 16384])
         if blocked and length >= 64 and length <= 128:
             stacked = pl.create_tensor([4096, 128], dtype=pl.FP32)
-            flat_mix = pl.reshape(mixed, [length * 10240])
+            history, stacked, flat_mix = conv_pack(packed, taps, history, stacked, flat)
             flat_dest = pl.reshape(dest, [length * 6144])
-            with pl.spmd(80, name_hint="conv_prepare"):
-                stacked = conv_pack(gate_flat, taps, history, stacked, flat_mix, length)
             # One workspace per value head holds the Gram, triangular solve and state products.
             with pl.spmd(24, name_hint="factored_gdn"):
-                flat_dest = solve_delta_block(
-                    stacked, flat_mix, decay, beta, flat_dest, state, scratch, 0, length, gate_flat, norm_weight
+                solve_delta_block(
+                    stacked, flat_mix, decay, beta, gate_flat, norm_weight, state, scratch, flat_dest, 0, length
                 )
         else:
             for part in pl.spmd(40, name_hint="causal_conv"):
@@ -239,7 +273,7 @@ def build_gdn_sequence(blocked):
                     history[:, c : c + 256] = packed[length - 4 : length, c : c + 256]
 
             with pl.spmd(48, name_hint="recurrent_gated_norm"):
-                dest = head_sequence(mixed, decay, beta, dest, state, gate_flat, norm_weight, rate, length, 0)
+                head_sequence(mixed, decay, beta, gate_flat, norm_weight, rate, state, dest, length, 0)
         return dest, history, state
 
     return gdn_sequence
@@ -308,7 +342,7 @@ def build_steps(independent):
                 history[owner, 3:4, c : c + conv_tile] = x3
         gate_flat = pl.reshape(packed, [length * 16384])
         with pl.spmd(48, name_hint="recurrent_gated_norm_steps"):
-            dest = head_segments(mixed, decay, beta, dest, state, gate_flat, norm_weight, owners, length, 1)
+            head_segments(mixed, decay, beta, gate_flat, norm_weight, owners, state, dest, length, 1)
         return dest, history, state
 
     return gdn_steps

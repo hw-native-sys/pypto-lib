@@ -11,16 +11,12 @@
 from pathlib import Path
 
 import pypto.language as pl
-from pypto.runtime import pto_isa_include_dir
 
-from models.qwen3_5_0_8b.attention import build_prepare
-
-prepare = build_prepare(24, 4)
 KV_TILE = 16
 
 
 @pl.jit.inline
-def attention_rows(
+def prepare(
     packed: pl.Tensor,
     q_norm: pl.Tensor,
     k_norm: pl.Tensor,
@@ -32,11 +28,77 @@ def attention_rows(
     page_size: pl.Scalar[pl.INDEX],
     keys: pl.Tensor,
     values: pl.Tensor,
+):
+    """Normalize and rotate each Q and K once, then publish paged K/V before attention."""
+    tokens = pl.tensor.dim(positions, 0)
+    rows = pl.tensor.dim(packed, 0)
+    query_gate = pl.reshape(packed, [rows, 28, 512])
+    kv = pl.reshape(packed, [rows, 56, 256])
+    q = pl.create_tensor([tokens, 24, 256], dtype=pl.BF16)
+    # Three groups of eight query heads and one group of four keys plus four
+    # values. Eight rows keep the FP32 reduction aligned. Values stay in BF16.
+    for worker in pl.spmd(48, name_hint="prepare_grouped"):
+        for task in pl.range(worker, tokens * 4, 48):
+            t = task // 4
+            group = task % 4
+            pos = pl.cast(pl.read(positions, [t]), pl.INDEX)
+            if group < 3:
+                xf = pl.cast(query_gate[t, group * 8 : group * 8 + 8, :256], target_type=pl.FP32)
+                weight = q_norm[:, :]
+            else:
+                xf = pl.cast(kv[t, 48:56, :], target_type=pl.FP32)
+                weight = k_norm[:, :]
+
+            ms = pl.mul(pl.row_sum(pl.mul(xf, xf)), 1.0 / 256)
+            inv = pl.rsqrt(pl.add(ms, 1e-6), high_precision=True)
+            scaled = pl.col_expand_mul(pl.row_expand_mul(xf, inv), weight)
+            rounded = pl.cast(scaled, target_type=pl.BF16, mode="rint")
+            normed = pl.cast(rounded, target_type=pl.FP32)
+            c = pl.cast(cos[pos : pos + 1, :], target_type=pl.FP32)
+            s = pl.cast(sin[pos : pos + 1, :], target_type=pl.FP32)
+            # Round both products before the rotary add/subtract, as in the checkpoint model.
+            lo = pl.cast(pl.col_expand_mul(normed[:, :32], c), target_type=pl.BF16, mode="rint")
+            hi = pl.cast(pl.col_expand_mul(normed[:, 32:64], s), target_type=pl.BF16, mode="rint")
+            left = pl.cast(
+                pl.sub(pl.cast(lo, target_type=pl.FP32), pl.cast(hi, target_type=pl.FP32)),
+                target_type=pl.BF16, mode="rint",
+            )
+            a = pl.cast(pl.col_expand_mul(normed[:, 32:64], c), target_type=pl.BF16, mode="rint")
+            b = pl.cast(pl.col_expand_mul(normed[:, :32], s), target_type=pl.BF16, mode="rint")
+            right = pl.cast(
+                pl.add(pl.cast(a, target_type=pl.FP32), pl.cast(b, target_type=pl.FP32)),
+                target_type=pl.BF16, mode="rint",
+            )
+            if group < 3:
+                q[t, group * 8 : group * 8 + 8, :32] = left
+                q[t, group * 8 : group * 8 + 8, 32:64] = right
+                # A 192-column tail is strided within the 256-column source.
+                for j in pl.unroll(8):
+                    q[t, group * 8 + j : group * 8 + j + 1, 64:256] = rounded[j : j + 1, 64:256]
+            else:
+                owner = pl.cast(pl.read(owners, [t]), pl.INDEX)
+                page = pl.cast(pl.read(table, [owner, pos // page_size]), pl.INDEX)
+                row = page * page_size + pos % page_size
+                for head in pl.unroll(4):
+                    keys[head, row : row + 1, :32] = left[head : head + 1, :]
+                    keys[head, row : row + 1, 32:64] = right[head : head + 1, :]
+                    keys[head, row : row + 1, 64:256] = rounded[head : head + 1, 64:256]
+                    values[head, row : row + 1, :] = kv[t, 52 + head : 53 + head, :]
+    return q, keys, values
+
+
+@pl.jit.inline
+def attention_rows(
+    q: pl.Tensor,
+    packed: pl.Tensor,
+    positions: pl.Tensor,
+    owners: pl.Tensor,
+    table: pl.Tensor,
+    page_size: pl.Scalar[pl.INDEX],
+    keys: pl.Tensor,
+    values: pl.Tensor,
     dest: pl.Tensor,
 ):
-    q, keys, values = prepare(
-        packed, q_norm, k_norm, cos, sin, positions, owners, table, page_size, keys, values
-    )
     tokens = pl.tensor.dim(positions, 0)
     for worker in pl.spmd(48, name_hint="causal_attention"):
         for group in pl.range(worker, tokens * 24, 48):
@@ -86,13 +148,13 @@ def attention_rows(
             sigmoid = pl.cast(pl.recip(pl.add(pl.exp(pl.neg(gate)), 1.0)), target_type=pl.BF16, mode="rint")
             gated = pl.mul(pl.cast(context, target_type=pl.FP32), pl.cast(sigmoid, target_type=pl.FP32))
             dest[t : t + 1, head * 256 : head * 256 + 256] = pl.cast(gated, pl.BF16, mode="rint")
-    return dest, keys, values
+    return dest
 
 
 @pl.jit.extern(
     core_type="aiv",
     aiv_source=Path(__file__).parent / "native/grouped.cpp",
-    include_dirs=(pto_isa_include_dir(), Path(__file__).parent / "native"),
+    include_dirs=(Path(__file__).parent / "native",),
 )
 def causal(
     q: pl.Tensor,
@@ -110,37 +172,10 @@ def causal(
 ) -> pl.Tensor: ...
 
 
-@pl.jit.extern(
-    core_type="aiv",
-    aiv_source=Path(__file__).parent / "native/prepare.cpp",
-    include_dirs=(pto_isa_include_dir(),),
-)
-def publish(
-    packed: pl.Tensor,
-    qw: pl.Tensor,
-    kw: pl.Tensor,
-    cos: pl.Tensor,
-    sin: pl.Tensor,
-    positions: pl.Tensor,
-    owners: pl.Tensor,
-    table: pl.Tensor,
-    q: pl.Out[pl.Tensor],
-    keys: pl.InOut[pl.Tensor],
-    values: pl.InOut[pl.Tensor],
-    page: pl.Scalar[pl.INDEX],
-    blocks: pl.Scalar[pl.INDEX],
-    pool: pl.Scalar[pl.INDEX],
-    rows: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
-
-
 @pl.jit.inline
 def grouped_rows(
+    q: pl.Tensor,
     packed: pl.Tensor,
-    q_norm: pl.Tensor,
-    k_norm: pl.Tensor,
-    cos: pl.Tensor,
-    sin: pl.Tensor,
     positions: pl.Tensor,
     owners: pl.Tensor,
     table: pl.Tensor,
@@ -152,30 +187,11 @@ def grouped_rows(
     tokens = pl.tensor.dim(positions, 0)
     blocks = pl.tensor.dim(table, 1)
     pool = pl.tensor.dim(keys, 1)
-    query = pl.create_tensor([tokens * 6144], dtype=pl.BF16)
-    with pl.spmd(48, name_hint="prepare_grouped"):
-        query = publish(
-            packed,
-            q_norm,
-            k_norm,
-            cos,
-            sin,
-            positions,
-            owners,
-            table,
-            query,
-            keys,
-            values,
-            page_size,
-            blocks,
-            pool,
-            tokens,
-        )
     with pl.spmd(48, name_hint="grouped_attention"):
         dest = causal(
-            query, keys, values, packed, positions, owners, table, dest, page_size, blocks, pool, tokens
+            q, keys, values, packed, positions, owners, table, dest, page_size, blocks, pool, tokens
         )
-    return dest, keys, values
+    return dest
 
 
 @pl.jit.extern(
@@ -183,7 +199,7 @@ def grouped_rows(
     aic_source=Path(__file__).parent / "native/attention_dot.cpp",
     aiv_source=Path(__file__).parent / "native/attention_mass.cpp",
     dual_aiv_dispatch=True,
-    include_dirs=(pto_isa_include_dir(), Path(__file__).parent / "native"),
+    include_dirs=(Path(__file__).parent / "native",),
 )
 def matrix_attention(
     q: pl.Tensor,
@@ -193,22 +209,19 @@ def matrix_attention(
     pos: pl.Tensor,
     owners: pl.Tensor,
     table: pl.Tensor,
-    out: pl.Out[pl.Tensor],
+    out: pl.InOut[pl.Tensor],
     scratch: pl.InOut[pl.Tensor],
     page: pl.Scalar[pl.INDEX],
     cols: pl.Scalar[pl.INDEX],
     pool: pl.Scalar[pl.INDEX],
     rows: pl.Scalar[pl.INDEX],
-) -> pl.Tensor: ...
+) -> None: ...
 
 
 @pl.jit.inline
 def matrix_rows(
+    q: pl.Tensor,
     packed: pl.Tensor,
-    q_norm: pl.Tensor,
-    k_norm: pl.Tensor,
-    cos: pl.Tensor,
-    sin: pl.Tensor,
     positions: pl.Tensor,
     owners: pl.Tensor,
     table: pl.Tensor,
@@ -218,28 +231,9 @@ def matrix_rows(
     dest: pl.Tensor,
 ):
     tokens = pl.tensor.dim(positions, 0)
-    q = pl.create_tensor([tokens * 6144], dtype=pl.BF16)
-    with pl.spmd(48, name_hint="prepare_grouped"):
-        q = publish(
-            packed,
-            q_norm,
-            k_norm,
-            cos,
-            sin,
-            positions,
-            owners,
-            table,
-            q,
-            keys,
-            values,
-            page_size,
-            pl.tensor.dim(table, 1),
-            pl.tensor.dim(keys, 1),
-            tokens,
-        )
     scratch = pl.create_tensor([24, 65536], dtype=pl.FP32)
     with pl.spmd(24, name_hint="matrix_attention"):
-        dest = matrix_attention(
+        matrix_attention(
             q,
             keys,
             values,
@@ -254,4 +248,4 @@ def matrix_rows(
             pl.tensor.dim(keys, 1),
             tokens,
         )
-    return dest, keys, values
+    return dest

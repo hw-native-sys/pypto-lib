@@ -183,8 +183,8 @@ __aicore__ inline void load(M &tile, __gm__ float *p) {
   TLOAD(tile, gm);
 }
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
-  auto stacked = ptr<float>(args, 0), state = ptr<float>(args, 5),
-       ws = ptr<float>(args, 6);
+  auto stacked = ptr<float>(args, 0), state = ptr<float>(args, 6),
+       ws = ptr<float>(args, 7);
   M k, q, st;
   MT kt, qt;
   TASSIGN(k, 0);

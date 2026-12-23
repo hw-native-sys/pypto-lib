@@ -52,7 +52,7 @@ def main():
     model = Model(args.model, 256, device=args.device, slots=5, page_size=32, graph=True, prefill_graph=True)
     try:
         # Keep one inactive owner. Use different owner orders at identical segment lengths.
-        for lengths in ((33, 17, 7, 45), (64, 64, 64, 64), (130, 172, 129, 188)):
+        for lengths in ((33, 17, 7, 45), (64, 64, 64, 64), (65, 83, 96, 127), (130, 172, 129, 188)):
             check_group(model, lengths, (2, 0, 4, 1), generator)
             check_group(model, lengths, (1, 4, 2, 3), generator)
     finally:

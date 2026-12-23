@@ -15,6 +15,7 @@ import torch
 from safetensors import safe_open
 
 from models.qwen3_5_0_8b.forward import VOCAB, forward
+from models.qwen3_5_0_8b.gdn_layer import PACKED
 from models.qwen3_5_0_8b.projection import MAX_ROWS, ROW_TILE
 
 # tiling
@@ -59,30 +60,27 @@ def load_weights(path):
     def scale(v):
         return v.float() + 1
 
-    def panels(weight):
-        # The tied embedding keeps its row-major layout. Pack only the
-        # per-layer projections into contiguous 32-byte K fragments.
-        n, k = weight.shape
-        channels = 64 if k == 1024 and n % 64 == 0 else 32
-        return weight.reshape(n // channels, channels, k // 16, 16).transpose(1, 2).reshape(n, k)
+    def pad_mixer(weight):
+        # A full final weight tile keeps the transposed cube input aligned.
+        return torch.nn.functional.pad(weight, (0, 0, 0, PACKED - weight.shape[0]))
 
     all_layers = range(24)
     linear = [i for i in all_layers if i % 4 != 3]
     full = range(3, 24, 4)
     yield collect("input_layernorm.weight", all_layers, scale)
     yield collect("post_attention_layernorm.weight", all_layers, scale)
-    yield collect("mlp.gate_proj.weight mlp.up_proj.weight", all_layers, panels)
-    yield collect("mlp.down_proj.weight", all_layers, panels)
-    yield collect(" ".join(f"linear_attn.in_proj_{n}.weight" for n in ("qkv", "z", "b", "a")), linear, panels)
+    yield collect("mlp.gate_proj.weight mlp.up_proj.weight", all_layers)
+    yield collect("mlp.down_proj.weight", all_layers)
+    yield collect(" ".join(f"linear_attn.in_proj_{n}.weight" for n in ("qkv", "z", "b", "a")), linear, pad_mixer)
     yield collect("linear_attn.conv1d.weight", linear, lambda v: v[:, 0].T)
     yield collect("linear_attn.A_log", linear, lambda v: -v.float().exp())
     yield collect("linear_attn.dt_bias", linear, lambda v: v.float())
     yield collect("linear_attn.norm.weight", linear)
-    yield collect("linear_attn.out_proj.weight", linear, panels)
-    yield collect(" ".join(f"self_attn.{n}_proj.weight" for n in ("q", "k", "v")), full, panels)
+    yield collect("linear_attn.out_proj.weight", linear)
+    yield collect(" ".join(f"self_attn.{n}_proj.weight" for n in ("q", "k", "v")), full)
     yield collect("self_attn.q_norm.weight", full, scale)
     yield collect("self_attn.k_norm.weight", full, scale)
-    yield collect("self_attn.o_proj.weight", full, panels)
+    yield collect("self_attn.o_proj.weight", full)
     yield scale(weights.pop("norm.weight"))[None]
 
 

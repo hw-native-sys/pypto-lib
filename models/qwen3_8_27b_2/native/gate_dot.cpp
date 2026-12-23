@@ -23,7 +23,7 @@ __aicore__ inline void project(__gm__ int64_t *args) {
   int width = args[7], columns = args[8], rows = args[9];
   auto x = data<T>(args, 0);
   auto w = data<T>(args, 1);
-  auto sums = data<Out>(args, 4);
+  auto sums = data<Out>(args, 5);
   using X = Tile<TileType::Mat, T, M, K, BLayout::ColMajor, Active, K,
                  SLayout::RowMajor, 512>;
   using W = Tile<TileType::Mat, T, N, K, BLayout::ColMajor, N, K,

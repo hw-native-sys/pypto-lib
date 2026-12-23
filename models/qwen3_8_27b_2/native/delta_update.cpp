@@ -147,12 +147,12 @@ __aicore__ inline bool nonzero(__gm__ float *state, __gm__ float *flag) {
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
   int h = get_block_idx(args) * 2 + get_sub_block_id(args), base = args[9],
       valid = args[10];
-  auto work = ptr<float>(args, 6) + h * Span;
+  auto work = ptr<float>(args, 7) + h * Span;
   auto v = ptr<bfloat16_t>(args, 1);
   auto d = ptr<float>(args, 2), b = ptr<float>(args, 3),
-       state = ptr<float>(args, 5), stacked = ptr<float>(args, 0);
-  auto out = ptr<bfloat16_t>(args, 4), packed = ptr<bfloat16_t>(args, 7),
-       norm_weight = ptr<bfloat16_t>(args, 8);
+       state = ptr<float>(args, 6), stacked = ptr<float>(args, 0);
+  auto out = ptr<bfloat16_t>(args, 8), packed = ptr<bfloat16_t>(args, 4),
+       norm_weight = ptr<bfloat16_t>(args, 5);
   // Initialize vector mask mode and enabled lanes before the first state scan.
   set_mask_norm();
   set_vector_mask(-1, -1);

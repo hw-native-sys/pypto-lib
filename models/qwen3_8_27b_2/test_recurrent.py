@@ -30,8 +30,8 @@ def run(
 ):
     scratch = pl.create_tensor([48, 196736], dtype=pl.FP32)
     with pl.spmd(24, name_hint="delta_rule_test"):
-        written = solve_delta_block(stacked, mixed, decay, beta, out, state, scratch, 0, count, gates, weight)
-    return out, state
+        solve_delta_block(stacked, mixed, decay, beta, gates, weight, state, scratch, out, 0, count)
+    return state, out
 
 
 @pl.jit
@@ -47,8 +47,8 @@ def independent(
     count: pl.Scalar[pl.INDEX],
 ):
     with pl.spmd(48, name_hint="independent_heads"):
-        written = head_segments(mixed, decay, beta, out, state, gates, weight, owners, count, 1)
-    return out, state
+        head_segments(mixed, decay, beta, gates, weight, owners, state, out, count, 1)
+    return state, out
 
 
 def check_independent(device):
