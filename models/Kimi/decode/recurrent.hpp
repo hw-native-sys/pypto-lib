@@ -16,6 +16,7 @@ __aicore__ inline void normalize(__ubuf__ BF *raw, __ubuf__ float *out, uint16_t
         auto all = pset_b32(PAT_ALL);
         vector_f32 one;
         vbr(one, 1.f);
+        mem_bar(VST_VLD);
         for (uint16_t t = 0; t < n; ++t) {
             vector_bf16 a, b;
             vector_f32 x, y, sq, sum, r;
@@ -79,60 +80,140 @@ __aicore__ inline void gates(__ubuf__ BF *g, __ubuf__ BF *beta, __ubuf__ float *
     }
 }
 
-constexpr int Rows = 64;
-__aicore__ inline void scan(__ubuf__ float *state, __ubuf__ float *q, __ubuf__ float *k, __ubuf__ BF *v,
-                            __ubuf__ float *decay, __ubuf__ float *beta, __ubuf__ float *out, __ubuf__ float *u,
-                            uint16_t n) {
+// Expand S_t = S_(t-1) * decay_t + u_t k_t^T over the fixed DSpark window.
+// For step t, walk backwards with the key and query scaled by the decays
+// between j and t. Dotting with k_j gives the two triangular coefficients.
+// The final vectors include decay_0 and multiply the input checkpoint.
+// This avoids reconstructing a full 128 x 128 matrix after each proposal.
+static_assert(S == 8);
+__aicore__ inline void coefficients(__ubuf__ float *q, __ubuf__ float *k, __ubuf__ float *d, __ubuf__ float *p,
+                                    __ubuf__ float *kk, __ubuf__ float *kq) {
     __VEC_SCOPE__ {
+        mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
         auto first = pset_b32(PAT_VL1);
-        for (uint16_t group = 0; group < static_cast<uint16_t>(Rows / 4); ++group) {
-            vector_f32 lo[4], hi[4];
-#pragma unroll
-            for (uint16_t i = 0; i < 4; ++i) {
-                vlds(lo[i], state, (group * 4 + i) * D, NORM);
-                vlds(hi[i], state, (group * 4 + i) * D + 64, NORM);
+        for (uint16_t t = 0; t < static_cast<uint16_t>(S); ++t) {
+            vector_f32 q0, q1, k0, k1;
+            vlds(q0, q, t * D, NORM);
+            vlds(q1, q, t * D + 64, NORM);
+            vlds(k0, k, t * D, NORM);
+            vlds(k1, k, t * D + 64, NORM);
+            for (uint16_t back = 0; back < static_cast<uint16_t>(t + 1); ++back) {
+                const int s = t - back;
+                vector_f32 a, b, w, z, u, y, d0, d1;
+                vlds(a, k, s * D, NORM);
+                vlds(b, k, s * D + 64, NORM);
+                vmul(w, k0, a, all, MODE_ZEROING);
+                vmula(w, k1, b, all);
+                vmul(z, q0, a, all, MODE_ZEROING);
+                vmula(z, q1, b, all);
+                vcadd(u, w, all, MODE_ZEROING);
+                vcadd(y, z, all, MODE_ZEROING);
+                // The key prediction is subtracted from v_t.
+                vmuls(u, u, -1.f, all, MODE_ZEROING);
+                vsts(u, kk, t * S + s, ONEPT_B32, first);
+                vsts(y, kq, t * S + s, ONEPT_B32, first);
+                vlds(d0, d, s * D, NORM);
+                vlds(d1, d, s * D + 64, NORM);
+                vmul(q0, q0, d0, all, MODE_ZEROING);
+                vmul(q1, q1, d1, all, MODE_ZEROING);
+                vmul(k0, k0, d0, all, MODE_ZEROING);
+                vmul(k1, k1, d1, all, MODE_ZEROING);
             }
-            for (uint16_t t = 0; t < n; ++t) {
-                vector_f32 d0, d1, k0, k1, q0, q1, b;
-                vlds(d0, decay, t * D, NORM);
-                vlds(d1, decay, t * D + 64, NORM);
-                vlds(k0, k, t * D, NORM);
-                vlds(k1, k, t * D + 64, NORM);
-                vlds(q0, q, t * D, NORM);
-                vlds(q1, q, t * D + 64, NORM);
-                vlds(b, beta, t, BRC_B32);
+            vsts(k0, p, t * D, NORM_B32, all);
+            vsts(k1, p, t * D + 64, NORM_B32, all);
+            vsts(q0, p, (t + S) * D, NORM_B32, all);
+            vsts(q1, p, (t + S) * D + 64, NORM_B32, all);
+        }
+    }
+}
+
+// Sixteen dot products per state row cover both the eight predictions
+// and the eight outputs. Keep eight checkpoint rows live across all of them.
+__aicore__ inline void project_state(__ubuf__ float *state, __ubuf__ float *p, __ubuf__ float *dots) {
+    __VEC_SCOPE__ {
+        mem_bar(VST_VLD);
+        auto all = pset_b32(PAT_ALL);
+        auto first = pset_b32(PAT_VL1);
+        constexpr int R = 8;
+        for (uint16_t g = 0; g < static_cast<uint16_t>(D / R); ++g) {
+            int row = g * R;
+            vector_f32 lo[R], hi[R];
 #pragma unroll
-                for (uint16_t i = 0; i < 4; ++i) {
-                    int pos = t * Rows + group * 4 + i;
-                    vector_bf16 raw;
-                    vector_f32 x, y, r, delta;
-                    vlds(raw, v, pos, BRC_B16);
-                    vcvt(x, raw, all, PART_EVEN);
-                    vmul(lo[i], lo[i], d0, all, MODE_ZEROING);
-                    vmul(hi[i], hi[i], d1, all, MODE_ZEROING);
-                    vmul(y, lo[i], k0, all, MODE_ZEROING);
-                    vmula(y, hi[i], k1, all);
-                    vcadd(r, y, all, MODE_ZEROING);
-                    vdup(delta, r, all, POS_LOWEST, MODE_ZEROING);
-                    vsub(delta, x, delta, all, MODE_ZEROING);
-                    vmul(delta, b, delta, all, MODE_ZEROING);
-                    vsts(delta, u, pos, ONEPT_B32, first);
-                    vmula(lo[i], delta, k0, all);
-                    vmula(hi[i], delta, k1, all);
-                    vmul(y, lo[i], q0, all, MODE_ZEROING);
-                    vmula(y, hi[i], q1, all);
-                    vcadd(r, y, all, MODE_ZEROING);
-                    vsts(r, out, pos, ONEPT_B32, first);
+            for (uint16_t i = 0; i < static_cast<uint16_t>(R); ++i) {
+                vlds(lo[i], state, (row + i) * D, NORM);
+                vlds(hi[i], state, (row + i) * D + 64, NORM);
+            }
+            for (uint16_t t = 0; t < static_cast<uint16_t>(2 * S); ++t) {
+                vector_f32 a, b;
+                vlds(a, p, t * D, NORM);
+                vlds(b, p, t * D + 64, NORM);
+#pragma unroll
+                for (uint16_t i = 0; i < static_cast<uint16_t>(R); ++i) {
+                    vector_f32 r, y;
+                    vmul(r, lo[i], a, all, MODE_ZEROING);
+                    vmula(r, hi[i], b, all);
+                    vcadd(y, r, all, MODE_ZEROING);
+                    vsts(y, dots, t * D + row + i, ONEPT_B32, first);
                 }
             }
         }
     }
 }
 
+// Forward substitution in time, parallel across value channels. Dots
+// holds the key products in rows 0..7 and the query products in rows 8..15.
+// Overwrite them with U and the attention output, respectively.
+__aicore__ inline void triangular_solve(__ubuf__ float *dots, __ubuf__ float *kk, __ubuf__ float *kq,
+                                        __ubuf__ float *beta, __ubuf__ float *val) {
+    __VEC_SCOPE__ {
+        mem_bar(VST_VLD);
+        auto all = pset_b32(PAT_ALL);
+        for (uint16_t i = 0; i < 2; ++i) {
+            // Constant loop bounds let CCE keep the updates in registers.
+            vector_f32 u[S];
+#pragma unroll
+            for (uint16_t t = 0; t < static_cast<uint16_t>(S); ++t) {
+                vector_f32 a, b, c, w, y;
+                vlds(a, val, t * D + i * 64, NORM);
+                vlds(b, dots, t * D + i * 64, NORM);
+                vlds(y, dots, (t + S) * D + i * 64, NORM);
+                vlds(w, beta, t, BRC_B32);
+                vsub(u[t], a, b, all, MODE_ZEROING);
+#pragma unroll
+                for (uint16_t j = 0; j < static_cast<uint16_t>(S); ++j) {
+                    if (j < t) {
+                        vlds(c, kk, t * S + j, BRC_B32);
+                        vmula(u[t], c, u[j], all);
+                        vlds(c, kq, t * S + j, BRC_B32);
+                        vmula(y, c, u[j], all);
+                    }
+                }
+                vmul(u[t], u[t], w, all, MODE_ZEROING);
+                vlds(c, kq, t * (S + 1), BRC_B32);
+                vmula(y, c, u[t], all);
+                vsts(u[t], dots, t * D + i * 64, NORM_B32, all);
+                vsts(y, dots, (t + S) * D + i * 64, NORM_B32, all);
+            }
+        }
+    }
+}
+__aicore__ inline void expand_value(__ubuf__ BF *v, __ubuf__ float *value) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        for (uint16_t j = 0; j < static_cast<uint16_t>(D * S / 64); ++j) {
+            vector_bf16 raw;
+            vector_f32 x;
+            vlds(raw, v, j * 64, UNPK_B16);
+            vcvt(x, raw, all, PART_EVEN);
+            vsts(x, value, j * 64, NORM_B32, all);
+        }
+    }
+}
 __aicore__ inline void pack(__ubuf__ half *dst, __ubuf__ float *src, uint16_t parts) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
+        mem_bar(VST_VLD);
         for (uint16_t i = 0; i < parts; ++i) {
             vector_f32 x;
             vector_f16 y;
@@ -140,59 +221,5 @@ __aicore__ inline void pack(__ubuf__ half *dst, __ubuf__ float *src, uint16_t pa
             vcvt(y, x, all, ROUND_R, RS_DISABLE, PART_EVEN);
             vsts(y, dst, i * 64, PK_B32, all);
         }
-    }
-}
-
-// Each stripe owns 64 value rows. The first stripe also publishes K and
-// decay. U and K round to FP16 only in the replay buffers.
-__aicore__ inline void verify(int worker, __gm__ BF *mixed, __gm__ BF *g, __gm__ BF *beta, __gm__ float *log_a,
-                              __gm__ float *bias, __gm__ float *checkpoint, __gm__ float *out, __gm__ half *u,
-                              __gm__ half *key, __gm__ float *decay, float lower, int batch_size) {
-    auto st = ub<float>(0);
-    auto q = ub<BF>(32768);
-    auto k = ub<BF>(34816);
-    auto raw = ub<BF>(36864);
-    auto v = ub<BF>(38912);
-    auto br = ub<BF>(39936);
-    auto ar = ub<float>(40192);
-    auto dt = ub<float>(40224);
-    auto w = ub<float>(40736);
-    auto qn = ub<float>(40960);
-    auto kn = ub<float>(45056);
-    auto d = ub<float>(49152);
-    auto y = ub<float>(53248);
-    auto delta = ub<float>(55296);
-    auto up = ub<half>(57344);
-    auto kp = ub<half>(58368);
-    for (int i = worker; i < batch_size * H * 2; i += AIV) {
-        int batch = i / (H * 2), head = i / 2 % H, row = i % 2 * Rows;
-        int off = batch * S * P + head * D;
-        auto x = mixed + batch * S * 3 * P + head * D;
-        load(st, checkpoint + ((batch * H + head) * D + row) * D, 1, Rows * D, Rows * D);
-        load(ar, log_a + head, 1, 1, 1);
-        load(dt, bias + head * D, 1, D, D);
-        load(q, x, S, D, 3 * P);
-        load(k, x + P, S, D, 3 * P);
-        load(v, x + 2 * P + row, S, Rows, 3 * P);
-        load(raw, g + off, S, D, P);
-        load(br, beta + batch * S * 16, 1, S * 16, S * 16);
-        sync<PIPE_MTE2, PIPE_V>();
-        normalize(q, qn, S, 0.08838834764831845f);
-        normalize(k, kn, S, 1.f);
-        gates<16>(raw, br + head, dt, ar, d, w, S, lower);
-        pipe_barrier(PIPE_ALL);
-        scan(st, qn, kn, v, d, w, y, delta, S);
-        pipe_barrier(PIPE_ALL);
-        pack(up, delta, S);
-        if (row == 0)
-            pack(kp, kn, S * 2);
-        sync<PIPE_V, PIPE_MTE3>();
-        store(out + off + row, y, S, Rows, P);
-        store(u + off + row, up, S, Rows, P);
-        if (row == 0) {
-            store(key + off, kp, S, D, P);
-            store(decay + off, d, S, D, P);
-        }
-        pipe_barrier(PIPE_ALL);
     }
 }

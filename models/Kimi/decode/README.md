@@ -7,9 +7,16 @@ for device and build requirements.
 
 ## Workload
 
+This is the main model's Verify step for DSpark with `next_n=7` and
+ReplaySSM. Each active request normally has one anchor token and seven
+drafts. Regardless of how many drafts were accepted in the previous
+round, the kernel computes all eight positions and writes all eight
+replay records.
+The DSpark proposal model, Commit, AllGather and ReduceScatter are outside
+this kernel.
+
 Let `R` be requests per rank before gathering and `B = 16 * R` be
-requests presented to one MegaKDA call. Each request has one current
-token and seven draft positions. The default K3.1 32-device deployment
+requests presented to one MegaKDA call. The default K3.1 32-device deployment
 with two attention DP groups uses `R = 1`. The other cases measure the
 operator with larger gathered batches. A single binary handles integer
 `R` from 1 through 32.
@@ -23,8 +30,35 @@ operator with larger gathered batches. A single binary handles integer
 | 16 | 256 | 2048 |
 | 32 | 512 | 4096 |
 
+## Kernel schedule
+
+A wave covers up to 32 gathered requests. Cube prepares the input
+projections for one wave and projects the local output from two waves
+earlier. In parallel, Vector consumes the intervening wave. Two scratch
+regions alternate across these handoffs. When there is enough parallel
+capacity, the projection splits its columns across more workers.
+
+For each request and head, Vector computes all eight key and query
+products with the incoming checkpoint. Two lower triangular matrices
+describe how earlier updates affect each later position. An eight-step
+forward substitution then yields the updates and outputs without
+writing a full state matrix for each draft. All intermediate state
+products and the solve use FP32. The caller receives FP16 replay updates
+and keys and FP32 decay factors.
+
 ## State ownership
 
+- The first call after Prefill uses one real token and seven placeholders.
+  The caller selects the Prefill convolution tail with a count of eight
+  and commits zero previous records. Only the first input advances the
+  checkpoint on the following call.
+- During steady-state decoding, DSpark proposes seven drafts. If the
+  target model accepts the first `k`, the caller commits the records for
+  the current anchor and those `k` drafts before the next verification.
+  The replacement or bonus token becomes the next anchor.
+- Inactive requests can share a batch with live requests. The caller
+  tracks the validity of the previous replay window separately from
+  the current convolution slot.
 - `verify` receives gathered BF16 `[B,8,7168]` and returns the BF16 local
   output of the same shape. Pack static output-major weights once with
   `pack_weights`. Allocate private BF16 scratch using `scratch_shape(B)`.
@@ -53,6 +87,15 @@ TASK_QUEUE_ENABLE=0 python -m models.Kimi.decode --device "$TASK_DEVICE" --libra
 ```
 
 The check compares output, convolution history and all three replay
-buffers. It checks the checkpoint and unassigned slots exactly. The
-default fixture includes null slots, shuffled live slots and a mixture
-of accepted counts. Use `--seed` to change the input distribution sample.
+buffers. It checks the checkpoint and unassigned slots exactly. Choose
+the scenario when generating the fixture. The fixtures use synthetic
+hidden states and model the KDA metadata for each case. Use `--seed` to
+vary the data. The default `--norm-eps 1e-6` follows the main model's
+configuration default. Use the checkpoint's `rms_norm_eps` and
+`gate_lower_bound` when calling `verify` in a model.
+
+| Scenario | Active requests | Convolution counts |
+| --- | --- | --- |
+| `--scenario verify` (default) | All | Cycle through 1 to 8, including the current token |
+| `--scenario first` | All | 8, selecting the three-row Prefill tail |
+| `--scenario padded` | Shuffled live slots and inactive requests | Cycle through 0 to 8 |

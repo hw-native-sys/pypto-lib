@@ -41,6 +41,14 @@ def _call(fn, *args):
         raise RuntimeError(f"{fn.__name__} failed with status {status}")
 
 
+def _core_pairs(limit, cube, vector):
+    """Each mixed worker uses a Cube core and two Vector cores."""
+    workers = min(limit, int(cube), int(vector) // 2)
+    if workers < 1:
+        raise RuntimeError(f"No mixed workers available ({cube} Cube, {vector} Vector)")
+    return workers
+
+
 def validation_library(stage, library):
     """Build this checkout unless the caller explicitly requests a saved binary."""
     if library is not None:
@@ -57,6 +65,8 @@ class Kernels:
 
     def __init__(self, library: Path, device: int | None):
         self.index = 0 if device is None else device
+        self.acl = None
+        self.limit = 32
         if device is None:
             self.runtime = ct.CDLL("libruntime_cmodel.so", mode=ct.RTLD_GLOBAL)
             self.device = torch.device("cpu")
@@ -65,7 +75,7 @@ class Kernels:
             # the host and run the same CCE binary through CANN directly.
             self.runtime = ct.CDLL("libruntime.so", mode=ct.RTLD_GLOBAL)
             self.device = torch.device("cpu")
-            acl = ct.CDLL("libascendcl.so", mode=ct.RTLD_GLOBAL)
+            self.acl = acl = ct.CDLL("libascendcl.so", mode=ct.RTLD_GLOBAL)
             _call(acl.aclInit, None)
             _call(acl.aclrtSetDevice, device)
             acl.aclrtGetSocName.restype = ct.c_char_p
@@ -74,9 +84,12 @@ class Kernels:
             # ACL_DEV_ATTR_CUBE_CORE_NUM and ACL_DEV_ATTR_VECTOR_CORE_NUM.
             _call(acl.aclrtGetDeviceInfo, device, 102, ct.byref(cube))
             _call(acl.aclrtGetDeviceInfo, device, 201, ct.byref(vector))
-            if not name or b"950" not in name or cube.value < 32 or vector.value < 64:
-                raise RuntimeError("Expected an Ascend 950 with 32 Cube and 64 Vector cores")
-            print(f"CANN device {device} {name.decode()}")
+            if not name or b"950" not in name:
+                raise RuntimeError(f"Expected Ascend 950, got {name!r}")
+            self.limit = _core_pairs(self.limit, cube.value, vector.value)
+            print(
+                f"CANN device {device} {name.decode()} with {cube.value} Cube and {vector.value} Vector cores"
+            )
         else:
             import torch_npu  # noqa: F401
 
@@ -87,8 +100,9 @@ class Kernels:
             self.device = torch.device("npu", device)
             torch.npu.set_device(self.device)
             props = torch.npu.get_device_properties(device)
-            if "950" not in props.name or props.cube_core_num < 32 or props.vector_core_num < 64:
-                raise RuntimeError("Expected an Ascend 950 with 32 Cube and 64 Vector cores")
+            if "950" not in props.name:
+                raise RuntimeError(f"Expected Ascend 950, got {props.name}")
+            self.limit = _core_pairs(self.limit, props.cube_core_num, props.vector_core_num)
             self.runtime = ct.CDLL("libruntime.so", mode=ct.RTLD_GLOBAL)
         self.library = ct.CDLL(str(library.resolve()))
 
@@ -101,11 +115,8 @@ class Kernels:
             self._run_from_host(fn, tensors, scalars)
         else:
             current = torch.npu.current_stream(self.device)
-            quota = torch.npu.get_stream_limit(current)
-            if quota["cube_core_num"] < 32 or quota["vector_core_num"] < 64:
-                raise RuntimeError("Kimi requires an unrestricted 32 AIC / 64 AIV stream")
             stream = ct.c_void_p(current.npu_stream)
-            fn(stream, *(ct.c_void_p(t.data_ptr()) for t in tensors), *scalars)
+            fn(stream, *(ct.c_void_p(t.data_ptr()) for t in tensors), *scalars, self.limit)
 
     def _run_from_host(self, fn, tensors, scalars):
         rt = self.runtime
@@ -120,7 +131,7 @@ class Kernels:
                 _call(rt.rtMalloc, ct.byref(address), size, 0, 0)
                 buffers.append(address)
                 _call(rt.rtMemcpy, address, size, ct.c_void_p(tensor.data_ptr()), size, 1)
-            fn(stream, *buffers, *scalars)
+            fn(stream, *buffers, *scalars, self.limit)
             _call(rt.rtStreamSynchronize, stream)
             for tensor, address in zip(tensors, buffers, strict=True):
                 size = ct.c_uint64(tensor.nbytes)

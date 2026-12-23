@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Single-rank Kimi K3.1 ReplaySSM with a fixed TP16, eight-position verification window."""
+"""Kimi K3.1 ReplaySSM verification on a TP16 shard with seven DSpark drafts."""
 # ci: no-sim
 
 import argparse
@@ -34,13 +34,19 @@ from models.Kimi.utils import (
 )
 
 MAX_REQUESTS_PER_RANK = 32
-STEPS = 8
+STEPS = 1 + 7  # Current token and DSpark's next_n=7 proposals.
+NORM_EPS = 1e-6  # Default in the main model configuration.
 BF = torch.bfloat16
 
 
 def scratch_shape(batch):
-    """Size BF16 storage for FP32 QKV, mixed QKV, two decay stages, beta, gates and attention."""
-    return batch * STEPS, 14 * P + DIM + 16
+    """Reserve two waves of FP32 QKV, BF16 decay, beta, gate and gated output.
+
+    Decay's 128-column bottleneck is exchanged directly through L1.
+    Input projections and the preceding scan use opposite halves of the
+    buffer. The earlier wave's output occupies disjoint channels.
+    """
+    return min(batch, 4 * TP) * STEPS, 9 * P + 16
 
 
 class Replay(NamedTuple):
@@ -71,7 +77,7 @@ def verify(
     scratch,
     *,
     lower_bound=-5.0,
-    norm_eps=1e-5,
+    norm_eps=NORM_EPS,
 ):
     """Consume the gathered batch and write the local output immediately before ReduceScatter.
 
@@ -139,7 +145,7 @@ def golden_verify(x, w, pool, state, ids, counts, lower_bound, norm_eps):
     return y, pool, Replay(torch.stack(updates, 1).half(), k.half(), decay)
 
 
-def fixture(seed, requests):
+def fixture(seed, requests, scenario="verify", norm_eps=NORM_EPS):
     batch = requests * TP
     gen = torch.Generator().manual_seed(seed)
 
@@ -150,11 +156,21 @@ def fixture(seed, requests):
     w = random_weights(sample)
     pool = sample(batch + 1, STEPS + 2, 3 * P)
     state = sample(batch, HEADS, DIM, DIM, dtype=torch.float32, scale=0.002)
-    slots = torch.randperm(batch, generator=gen).int() + 1
-    slots[::7] = 0
-    counts = torch.arange(batch, dtype=torch.int32) % (STEPS + 1)
-    out, cache, records = golden_verify(x, w, pool, state, slots, counts, -5.0, 1e-5)
+    slots = torch.arange(1, batch + 1, dtype=torch.int32)
+    if scenario == "verify":
+        counts = torch.arange(batch, dtype=torch.int32) % STEPS + 1
+    elif scenario == "first":
+        # Read the last three entries of the convolution pool after Prefill.
+        counts = torch.full_like(slots, STEPS)
+    elif scenario == "padded":
+        slots = torch.randperm(batch, generator=gen).int() + 1
+        slots[::7] = 0
+        counts = torch.arange(batch, dtype=torch.int32) % (STEPS + 1)
+    else:
+        raise ValueError(f"Unknown Verify scenario {scenario!r}")
+    out, cache, records = golden_verify(x, w, pool, state, slots, counts, -5.0, norm_eps)
     return dict(
+        norm_eps=norm_eps,
         x=x,
         weights=list(pack_weights(w)),
         pool=pool,
@@ -185,6 +201,7 @@ def validate(kernels, case):
         case["slots"].to(device),
         case["counts"].to(device),
         scratch,
+        norm_eps=case.get("norm_eps", 1e-5),
     )
     validate_golden({"checkpoint": state}, {"checkpoint": case["state"]}, atol=0, rtol=0)
     validate_golden({"out": out}, {"out": case["out"]}, atol=5e-5, rtol=0.005)
@@ -208,19 +225,31 @@ if __name__ == "__main__":
     parser.add_argument("--platform", "-p", choices=("a5",), default="a5")
     parser.add_argument("--library", type=Path)
     parser.add_argument("--seed", type=int, default=31)
+    parser.add_argument("--scenario", choices=("verify", "first", "padded"))
+    parser.add_argument("--norm-eps", type=float)
     parser.add_argument("--requests-per-rank", type=int, choices=range(1, MAX_REQUESTS_PER_RANK + 1))
     args = parser.parse_args()
     if args.save_data and args.golden_data:
         parser.error("--save-data and --golden-data are mutually exclusive")
+    if args.golden_data and (args.scenario or args.norm_eps is not None):
+        parser.error("--scenario and --norm-eps select generated data only")
+    if args.norm_eps is not None and not 0 < args.norm_eps < float("inf"):
+        parser.error("Expected a positive finite --norm-eps")
+
+    def generate():
+        return fixture(
+            args.seed, args.requests_per_rank or 1, args.scenario or "verify", args.norm_eps or NORM_EPS
+        )
+
     if args.save_data:
         args.save_data.parent.mkdir(parents=True, exist_ok=True)
-        torch.save(fixture(args.seed, args.requests_per_rank or 1), args.save_data)
+        torch.save(generate(), args.save_data)
     else:
         kernels = Kernels(validation_library("decode", args.library), args.device)
         case = (
             torch.load(args.golden_data, weights_only=True, map_location="cpu", mmap=True)
             if args.golden_data
-            else fixture(args.seed, args.requests_per_rank or 1)
+            else generate()
         )
         if args.requests_per_rank and case["x"].size(0) != args.requests_per_rank * TP:
             parser.error("Saved batch and --requests-per-rank differ")

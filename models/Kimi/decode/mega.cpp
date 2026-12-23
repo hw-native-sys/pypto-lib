@@ -8,104 +8,72 @@
 // -----------------------------------------------------------------------------------------------------------
 #include "config.hpp"
 
+// One full wave contains 192 independent heads. The two workspace
+// halves alternate between producing and consuming the projected rows.
+constexpr int Wave = 2, RingRows = 2 * Wave * M;
+constexpr int InputTiles = 4 * P / (2 * D) + 2, OutputTiles = Hidden / (2 * D);
+static_assert(P % (2 * D) == 0 && Hidden % (2 * D) == 0);
+
 #ifdef __DAV_VEC__
 #include "recurrent.hpp"
 
-// A null slot emits zero and has no write owner. Other slot IDs are unique.
-// History is rounded to BF16, but the current projection stays in FP32.
-__aicore__ inline void conv(int worker, __gm__ float *raw, __gm__ BF *filter, __gm__ BF *pool, __gm__ int *ids,
-                            __gm__ int *accepted, __gm__ BF *mixed, int batch_size) {
-    constexpr int C = 3 * P;
-    for (int task = worker; task < batch_size * 3 * H; task += AIV) {
-        int b = task / (3 * H), h = task % (3 * H);
-        int slot = ids[b], n = accepted[b];
-        int base = b * S * C + h * D;
-        auto hist = ub<BF>(0);
-        auto x = ub<float>(4096);
-        auto f = ub<BF>(8192);
-        auto out = ub<BF>(9216);
-        if (slot <= 0 || slot > batch_size || n < 0 || n > S) {
-            __VEC_SCOPE__ {
-                vector_u16 z;
-                vbr(z, (uint16_t)0);
-                for (uint16_t t = 0; t < static_cast<uint16_t>(S); ++t)
-                    vsts(z, (__ubuf__ uint16_t *)out, t * D, NORM_B16, pset_b16(PAT_ALL));
-            }
-        } else {
-            int start = n > 0 ? n - 1 : 0;
-            auto cache = pool + slot * (S + 2) * C + h * D;
-            load(hist, cache + start * C, 3, D, C);
-            load(x, raw + base, S, D, C);
-            load(f, filter + h * 4 * D, 1, 4 * D, 4 * D);
-            sync<PIPE_MTE2, PIPE_V>();
-            __VEC_SCOPE__ {
-                auto all = pset_b32(PAT_ALL);
-                vector_f32 one;
-                vbr(one, 1.f);
-                for (uint16_t j = 0; j < 2; ++j) {
-                    vector_f32 a, b0, c, w[4];
-                    vector_bf16 a16, b16, c16;
-                    vlds(a16, hist, j * 64, UNPK_B16);
-                    vlds(b16, hist, D + j * 64, UNPK_B16);
-                    vlds(c16, hist, 2 * D + j * 64, UNPK_B16);
-                    vcvt(a, a16, all, PART_EVEN);
-                    vcvt(b0, b16, all, PART_EVEN);
-                    vcvt(c, c16, all, PART_EVEN);
-#pragma unroll
-                    for (uint16_t i = 0; i < 4; ++i) {
-                        vector_bf16 w16;
-                        vlds(w16, f, i * D + j * 64, UNPK_B16);
-                        vcvt(w[i], w16, all, PART_EVEN);
-                    }
-                    for (uint16_t t = 0; t < static_cast<uint16_t>(S); ++t) {
-                        vector_f32 cur, left, right, y, exp;
-                        vector_bf16 rounded, act;
-                        vlds(cur, x, t * D + j * 64, NORM);
-                        vmul(left, a, w[0], all, MODE_ZEROING);
-                        vmula(left, b0, w[1], all);
-                        vmul(right, c, w[2], all, MODE_ZEROING);
-                        vmula(right, cur, w[3], all);
-                        vadd(y, left, right, all, MODE_ZEROING);
-                        vmuls(exp, y, -1.f, all, MODE_ZEROING);
-                        vexp(exp, exp, all, MODE_ZEROING);
-                        vadd(exp, exp, one, all, MODE_ZEROING);
-                        vdiv(y, y, exp, all, MODE_ZEROING);
-                        vcvt(act, y, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                        vsts(act, out, t * D + j * 64, PK_B32, all);
-                        vcvt(rounded, cur, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                        vsts(rounded, hist, (t + 3) * D + j * 64, PK_B32, all);
-                        a = b0;
-                        b0 = c;
-                        vcvt(c, rounded, all, PART_EVEN);
-                    }
-                }
-            }
-            sync<PIPE_V, PIPE_MTE3>();
-            store(cache, hist + D, S + 2, D, C);
-        }
-        sync<PIPE_V, PIPE_MTE3>();
-        store(mixed + base, out, S, D, C);
-        pipe_barrier(PIPE_ALL);
-    }
-}
-
-__aicore__ inline void gate_output(int worker, __gm__ float *x, __gm__ BF *gate, __gm__ float *norm, __gm__ BF *out,
-                                   float eps) {
-    constexpr int Rows = M * H / AIV;
-    const int off = worker * Rows * D;
-    auto value = ub<float>(0);
-    auto g = ub<BF>(8192);
-    auto w = ub<float>(12288);
-    auto y = ub<BF>(13312);
-    load(value, x + off, 1, Rows * D, Rows * D);
-    load(g, gate + off, 1, Rows * D, Rows * D);
-    load(w, norm, 1, D, D);
-    sync<PIPE_MTE2, PIPE_V>();
+// Three depthwise filters use BF16 history. Only the current tap
+// consumes the unrounded projection. The next history includes raw QKV.
+__aicore__ inline void mix(__ubuf__ float *x, __ubuf__ BF *hist, __ubuf__ BF *f, __ubuf__ BF *out) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         vector_f32 one;
         vbr(one, 1.f);
-        for (uint16_t r = 0; r < static_cast<uint16_t>(Rows); ++r) {
+        for (uint16_t z = 0; z < 3; ++z) {
+#pragma unroll
+            for (uint16_t j = 0; j < 2; ++j) {
+                vector_f32 a, b0, c, w[4];
+                vector_bf16 a16, b16, c16;
+                vlds(a16, hist, z * D + j * 64, UNPK_B16);
+                vlds(b16, hist, (3 + z) * D + j * 64, UNPK_B16);
+                vlds(c16, hist, (6 + z) * D + j * 64, UNPK_B16);
+                vcvt(a, a16, all, PART_EVEN);
+                vcvt(b0, b16, all, PART_EVEN);
+                vcvt(c, c16, all, PART_EVEN);
+#pragma unroll
+                for (uint16_t i = 0; i < 4; ++i) {
+                    vector_bf16 w16;
+                    vlds(w16, f, (z * 4 + i) * D + j * 64, UNPK_B16);
+                    vcvt(w[i], w16, all, PART_EVEN);
+                }
+                for (uint16_t t = 0; t < static_cast<uint16_t>(S); ++t) {
+                    vector_f32 cur, left, right, y, exp;
+                    vector_bf16 rounded, act;
+                    vlds(cur, x, (t * 3 + z) * D + j * 64, NORM);
+                    vmul(left, a, w[0], all, MODE_ZEROING);
+                    vmula(left, b0, w[1], all);
+                    vmul(right, c, w[2], all, MODE_ZEROING);
+                    vmula(right, cur, w[3], all);
+                    vadd(y, left, right, all, MODE_ZEROING);
+                    vmuls(exp, y, -1.f, all, MODE_ZEROING);
+                    vexp(exp, exp, all, MODE_ZEROING);
+                    vadd(exp, exp, one, all, MODE_ZEROING);
+                    vdiv(y, y, exp, all, MODE_ZEROING);
+                    vcvt(act, y, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                    vsts(act, out, (z * S + t) * D + j * 64, PK_B32, all);
+                    vcvt(rounded, cur, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                    vsts(rounded, hist, ((t + 3) * 3 + z) * D + j * 64, PK_B32, all);
+                    a = b0;
+                    b0 = c;
+                    vcvt(c, rounded, all, PART_EVEN);
+                }
+            }
+        }
+    }
+}
+__aicore__ inline void gate_output(__ubuf__ float *value, __ubuf__ BF *g, __ubuf__ float *w, __ubuf__ BF *y,
+                                   float eps) {
+    __VEC_SCOPE__ {
+        mem_bar(VST_VLD);
+        auto all = pset_b32(PAT_ALL);
+        vector_f32 one;
+        vbr(one, 1.f);
+        for (uint16_t r = 0; r < static_cast<uint16_t>(S); ++r) {
             vector_f32 a[2], sq, sum, inv;
             vlds(a[0], value, r * D, NORM);
             vlds(a[1], value, r * D + 64, NORM);
@@ -135,17 +103,146 @@ __aicore__ inline void gate_output(int worker, __gm__ float *x, __gm__ BF *gate,
             }
         }
     }
-    sync<PIPE_V, PIPE_MTE3>();
-    store(out + off, y, 1, Rows * D, Rows * D);
-    pipe_barrier(PIPE_ALL);
 }
 
+// At startup, the Cube cores own all the input GEMMs. The Vector
+// subblocks can fetch the first checkpoint before those GEMMs complete.
+template <bool Prepare>
+__aicore__ inline void vector_wave(int first, int count, int capacity, __gm__ float *raw, __gm__ BF *filter,
+                                   __gm__ BF *pool, __gm__ int *ids, __gm__ int *accepted, __gm__ BF *g,
+                                   __gm__ BF *beta, __gm__ float *log_a, __gm__ float *bias, __gm__ float *state,
+                                   __gm__ half *u, __gm__ half *key, __gm__ float *decay, __gm__ BF *gate,
+                                   __gm__ float *norm, __gm__ BF *gated, float lower, float eps) {
+    // A single worker owns a complete (request, head). Two private
+    // 120 KiB regions let it load the next checkpoint during the scan.
+    constexpr int N = 120 * 1024;
+    static_assert(2 * N + D * sizeof(float) <= 248 * 1024);
+    int worker = get_block_idx() * 2 + get_subblockid();
+    int workers = get_block_num() * 2;
+    auto gain = ub<float>(2 * N);
+    if constexpr (Prepare)
+        load(gain, norm, 1, D, D);
+    constexpr int Resident = 1;
+    int tasks = Prepare && count * H > Resident * workers ? Resident * workers : count * H;
+    for (int task = worker; task < tasks; task += workers) {
+        int batch = first + task / H, head = task % H;
+        int slot = ids[batch], n = accepted[batch];
+        bool live = slot > 0 && slot <= capacity && n >= 0 && n <= S;
+        int row = batch * S;
+        int local = row % RingRows;
+        int off = local * P + head * D;
+        int record = row * P + head * D;
+        int bank = (task / workers) & 1;
+        int base = bank * N;
+        auto ev = static_cast<event_t>(bank);
+        // The first 64 KiB hold the FP32 checkpoint in [Dv,Dk] order.
+        auto st = ub<float>(base);
+        auto x = ub<float>(base + 65536);
+        auto hist = ub<BF>(base + 77824);
+        auto f = ub<BF>(base + 86272);
+        auto go = ub<BF>(base + 89344);
+        auto raw_g = ub<BF>(base + 91392);
+        auto br = ub<BF>(base + 93440);
+        auto alpha = ub<float>(base + 93696);
+        auto dt = ub<float>(base + 93728);
+        auto weight = ub<float>(base + 94240);
+        auto qkv = ub<BF>(base + 94272);
+        auto qn = ub<float>(base + 100416);
+        auto kn = ub<float>(base + 104512);
+        auto d = ub<float>(base + 108608);
+        auto u_values = ub<float>(base + 112704);
+        auto attention = u_values + S * D;
+        // ShortConv has consumed the raw projection before these writes.
+        // Reuse its 12 KiB for the expanded value and packed outputs.
+        auto vals = ub<float>(base + 65536);
+        auto out = ub<BF>(base + 69632);
+        auto up = ub<half>(base + 71680);
+        auto kp = ub<half>(base + 73728);
+        if (task >= workers * 2)
+            wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+        if (Prepare || first != 0 || task >= Resident * workers) {
+            load(st, state + (batch * H + head) * D * D, 1, D * D, D * D);
+            load(alpha, log_a + head, 1, 1, 1);
+            load(dt, bias + head * D, 1, D, D);
+            if (live) {
+                int start = n > 0 ? n - 1 : 0;
+                load(hist, pool + ((slot * (S + 2) + start) * 3) * P + head * D, 9, D, P);
+                load(f, filter + head * 4 * D, 3, 4 * D, 4 * P);
+            }
+        }
+        if constexpr (Prepare)
+            continue;
+        load(go, gate + off, S, D, P);
+        load(raw_g, g + off, S, D, P);
+        load(br, beta + local * 16, 1, S * 16, S * 16);
+        if (live)
+            load(x, raw + local * 3 * P + head * D, 3 * S, D, P);
+        set_flag(PIPE_MTE2, PIPE_V, ev);
+        wait_flag(PIPE_MTE2, PIPE_V, ev);
+        if (live) {
+            mix(x, hist, f, qkv);
+            set_flag(PIPE_V, PIPE_MTE3, ev);
+            wait_flag(PIPE_V, PIPE_MTE3, ev);
+            store(pool + slot * (S + 2) * 3 * P + head * D, hist + 3 * D, (S + 2) * 3, D, P);
+        } else {
+            __VEC_SCOPE__ {
+                vector_u16 zero;
+                vbr(zero, (uint16_t)0);
+                for (uint16_t i = 0; i < static_cast<uint16_t>(3 * S); ++i)
+                    vsts(zero, (__ubuf__ uint16_t *)qkv, i * D, NORM_B16, pset_b16(PAT_ALL));
+            }
+        }
+        gates<16>(raw_g, br + head, dt, alpha, d, weight, S, lower);
+        normalize(qkv, qn, S, 0.08838834764831845f);
+        normalize(qkv + S * D, kn, S, 1.f);
+        expand_value(qkv + 2 * S * D, vals);
+        // K and Q dot products reuse the contiguous 8 KiB projection
+        // buffers. The two 8 x 8 coefficient matrices fit in the slot tail.
+        auto weighted = ub<float>(base + 69632);
+        auto kk = ub<float>(base + 120896);
+        auto kq = ub<float>(base + 121152);
+        static_assert(121152 + S * S * sizeof(float) <= N);
+        coefficients(qn, kn, d, weighted, kk, kq);
+        project_state(st, weighted, u_values);
+        triangular_solve(u_values, kk, kq, weight, vals);
+        gate_output(attention, go, gain, out, eps);
+        pack(up, u_values, 2 * S);
+        pack(kp, kn, 2 * S);
+        set_flag(PIPE_V, PIPE_MTE3, ev);
+        wait_flag(PIPE_V, PIPE_MTE3, ev);
+        store(gated + off, out, S, D, P);
+        store(u + record, up, S, D, P);
+        store(key + record, kp, S, D, P);
+        store(decay + record, d, S, D, P);
+        if (task + 2 * workers < count * H)
+            set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+    }
+    pipe_barrier(PIPE_ALL);
+}
 #elif defined(__DAV_CUBE__)
 #include "projection.hpp"
+template <int Cols>
+__aicore__ inline void input_tile(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, __gm__ BF *wb, __gm__ BF *wbeta,
+                                  __gm__ BF *wg, __gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate,
+                                  int first, int job) {
+    constexpr int QKV = 3 * P / Cols, Side = P / Cols, Tiles = QKV + Side + 2;
+    int tile = job % Tiles, row = (first + job / Tiles) * M;
+    auto in = x + row * Hidden;
+    int local = row % RingRows;
+    if (tile < QKV)
+        project<Cols>(in, wqkv, raw + local * 3 * P, 3 * P, Hidden, tile);
+    else if (tile < QKV + Side)
+        project<Cols>(in, wg, gate + local * P, P, Hidden, tile - QKV);
+    else if (tile == QKV + Side) {
+        project<D, true, BF>(in, wa, nullptr, D, Hidden, 0, wb);
+        decay_b(g + local * P);
+    } else
+        project<16>(in, wbeta, beta + local * 16, 16, Hidden, 0);
+}
 #endif
 
-// Arrive from both Vector subblocks, synchronize the 32 Cube workers and
-// then let both subblocks advance. All workers participate in every phase.
+// Arrive from both Vector subblocks, synchronize all Cube workers and
+// then let the subblocks advance. Idle workers participate in each barrier.
 __aicore__ inline void barrier() {
     pipe_barrier(PIPE_ALL);
 #ifdef __DAV_CUBE__
@@ -164,68 +261,97 @@ __aicore__ inline void barrier() {
 extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
     __gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, __gm__ BF *wb, __gm__ BF *wbeta, __gm__ BF *wg,
     __gm__ float *norm, __gm__ BF *wo, __gm__ BF *filter, __gm__ BF *pool, __gm__ float *state, __gm__ half *u,
-    __gm__ half *k, __gm__ float *d, __gm__ int32_t *ids, __gm__ int32_t *accepted, __gm__ float *a,
+    __gm__ half *k, __gm__ float *d_out, __gm__ int32_t *ids, __gm__ int32_t *accepted, __gm__ float *a_log,
     __gm__ float *bias, __gm__ BF *out, __gm__ BF *scratch, float lower, float eps, int groups) {
-    int Tokens = groups * M;
-    auto raw = (__gm__ float *)scratch;
-    auto mixed = scratch + Tokens * 6 * P;
-    auto bottleneck = mixed + Tokens * 3 * P;
-    auto g = bottleneck + Tokens * D;
-    auto beta = g + Tokens * P;
-    auto gate = beta + Tokens * 16;
-    auto y = (__gm__ float *)(gate + Tokens * P);
-    auto gated = (__gm__ BF *)(y + Tokens * P);
 
+    int rows = groups * M < RingRows ? groups * M : RingRows;
+    auto raw = (__gm__ float *)scratch;
+    auto g = scratch + rows * 6 * P;
+    auto beta = g + rows * P;
+    auto gate = beta + rows * 16;
+    auto gated = gate + rows * P;
+    int workers = get_block_num();
     int id = get_block_idx();
+    int rounds = (groups + Wave - 1) / Wave;
+    // Cube reads the previous gated output and prepares the next input
+    // while Vector scans the current wave. Two iterations drain the pipeline.
+    for (int wave = 0; wave < rounds + 2; ++wave) {
+        int input = wave * Wave;
+        int current = input - Wave;
+        int output = current - Wave;
 #ifdef __DAV_CUBE__
-    // Tile the gathered batch in groups of 16 requests, with 8 rows per request.
-    constexpr int Tiles = 4 * H + 2;
-    for (int job = id; job < groups * Tiles; job += get_block_num()) {
-        int tile = job % Tiles, row = job / Tiles * M;
-        auto in = x + row * Hidden;
-        if (tile < 3 * H)
-            project<D>(in, wqkv, raw + row * 3 * P, 3 * P, Hidden, tile);
-        else if (tile < 4 * H)
-            project<D>(in, wg, gate + row * P, P, Hidden, tile - 3 * H);
-        else if (tile == 4 * H)
-            project<D>(in, wa, bottleneck + row * D, D, Hidden, 0);
-        else
-            project<16>(in, wbeta, beta + row * 16, 16, Hidden, 0);
-    }
+        int active = input >= groups ? 0 : (groups - input < Wave ? groups - input : Wave);
+        // Split wide panels when both halves have an available worker.
+        bool split = active * InputTiles * 2 <= workers;
+        int tasks = active * (split ? 4 * H + 2 : InputTiles);
+        int job = id;
+        for (; job < tasks; job += workers) {
+            if (split)
+                input_tile<D>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job);
+            else
+                input_tile<2 * D>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job);
+        }
+        if (output >= 0) {
+            int count = groups - output < Wave ? groups - output : Wave;
+            int total = count * OutputTiles;
+            int start = job - tasks, stop = total, step = workers;
+            // With idle Cube workers, assign one output tile to each full
+            // projection and two to the narrow beta projection. The
+            // remaining workers share the contiguous output tail.
+            int idle = workers - tasks;
+            int extra = total - tasks;
+            if (active > 0 && !split && idle > 0 && extra > 0 && extra <= 8 * idle) {
+                step = 1;
+                if (id < tasks) {
+                    int tile = id % InputTiles, block = id / InputTiles;
+                    int major = InputTiles - 2;
+                    if (tile < major) {
+                        start = block * major + tile;
+                        stop = start + 1;
+                    } else {
+                        start = active * major + block * 2;
+                        stop = start + (tile == major ? 0 : 2);
+                    }
+                } else {
+                    start = tasks + (id - tasks) * extra / idle;
+                    stop = tasks + (id - tasks + 1) * extra / idle;
+                }
+            }
+            for (int i = start; i < stop; i += step) {
+                int row = (output + i / OutputTiles) * M;
+                if (wave == rounds + 1 && i == id)
+                    cached_projection(gated + (row % RingRows) * P, out + row * Hidden, i % OutputTiles);
+                else
+                    project<2 * D>(gated + (row % RingRows) * P, wo, out + row * Hidden, Hidden, P,
+                                   i % OutputTiles);
+            }
+        }
+        // The final iteration has no input tiles. Its first output job
+        // per worker is known before the last Vector wave is finished.
+        if (wave == rounds && id < (groups - current) * OutputTiles)
+            cache_weight(wo, id % OutputTiles);
 #elif defined(__DAV_VEC__)
-    int worker = id * 2 + get_subblockid();
+        if (current >= 0 && current < groups) {
+            int count = groups - current < Wave ? groups - current : Wave;
+            vector_wave<false>(current * TP, count * TP, groups * TP, raw, filter, pool, ids, accepted, g, beta,
+                               a_log, bias, state, u, k, d_out, gate, norm, gated, lower, eps);
+        }
+        if (wave == 0) {
+            int count = groups - input < Wave ? groups - input : Wave;
+            vector_wave<true>(input * TP, count * TP, groups * TP, raw, filter, pool, ids, accepted, g, beta, a_log,
+                              bias, state, u, k, d_out, gate, norm, gated, lower, eps);
+        }
 #endif
-    barrier();
-#ifdef __DAV_CUBE__
-    for (int job = id; job < groups * H; job += get_block_num()) {
-        int row = job / H * M;
-        project<D>(bottleneck + row * D, wb, g + row * P, P, D, job % H);
+        if (wave + 1 < rounds + 2)
+            barrier();
     }
-#elif defined(__DAV_VEC__)
-    conv(worker, raw, filter, pool, ids, accepted, mixed, groups * TP);
-#endif
-    barrier();
-#ifdef __DAV_VEC__
-    verify(worker, mixed, g, beta, a, bias, state, y, u, k, d, lower, groups * TP);
-#endif
-    barrier();
-#ifdef __DAV_VEC__
-    for (int i = worker; i < groups * AIV; i += AIV)
-        gate_output(i, y, gate, norm, gated, eps);
-#endif
-    barrier();
-#ifdef __DAV_CUBE__
-    for (int job = id; job < groups * (Hidden / D); job += get_block_num()) {
-        int row = job / (Hidden / D) * M;
-        project<D>(gated + row * P, wo, out + row * Hidden, Hidden, P, job % (Hidden / D));
-    }
-#endif
     pipe_barrier(PIPE_ALL);
 }
 
 extern "C" void run_mega(void *stream, BF *x, BF *wqkv, BF *wa, BF *wb, BF *wbeta, BF *wg, float *norm, BF *wo,
                          BF *filter, BF *pool, float *state, half *u, half *k, float *d, int *ids, int *accepted,
-                         float *a, float *bias, BF *out, BF *scratch, float lower, float eps, int groups) {
-    kimi_mega<<<32, nullptr, stream>>>(x, wqkv, wa, wb, wbeta, wg, norm, wo, filter, pool, state, u, k, d, ids,
-                                       accepted, a, bias, out, scratch, lower, eps, groups);
+                         float *a, float *bias, BF *out, BF *scratch, float lower, float eps, int groups,
+                         int workers) {
+    kimi_mega<<<workers, nullptr, stream>>>(x, wqkv, wa, wb, wbeta, wg, norm, wo, filter, pool, state, u, k, d, ids,
+                                            accepted, a, bias, out, scratch, lower, eps, groups);
 }

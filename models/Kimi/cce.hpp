@@ -9,7 +9,6 @@
 #pragma once
 #include <cstdint>
 
-constexpr int AIV = 64;
 using BF = bfloat16_t;
 
 template <class T> __aicore__ inline __ubuf__ T *ub(int offset) { return (__ubuf__ T *)(uintptr_t)offset; }
