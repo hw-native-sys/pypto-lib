@@ -163,7 +163,7 @@ def index_k_publish(
 ):
     """Index-K RMSNorm, BF16 RoPE, group-32 UE8M0 quantization, and page-owned cache publication."""
     # Page ownership keeps payload and adjacent scale writes on the same AIV.
-    workers = pl.max(1, pl.min(num_tokens, pl.system.available_aiv_count()))
+    workers = pl.max(1, pl.min(pl.tensor.dim(input, 0), pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_k_publish"):
         publish_index_rows(
             input, weight, angles, angles, slots, positions, index_scales, key_cache, num_tokens, page_rows, pair_start,
@@ -196,10 +196,9 @@ def _decode_score_workers():
 
 
 @pl.jit.inline(auto_scope=False)
-def _decode_select_workers(tokens: pl.Scalar[pl.INDEX], num_tokens: pl.Scalar[pl.INT32]):
-    # A worker must publish padding even when a rank has no active queries.
-    live = pl.min(tokens, pl.cast(num_tokens, pl.INDEX))
-    return pl.max(1, pl.min(live, pl.system.available_aiv_count()))
+def _decode_select_workers(query: pl.Tensor):
+    # The query view sets the launch size. Scores cover the full output for TopK's -1 tail fill.
+    return pl.max(1, pl.min(pl.tensor.dim(query, 0), pl.system.available_aiv_count()))
 
 
 @pl.jit.inline(auto_scope=False)
@@ -237,22 +236,19 @@ def score_dense_native(
     schedule: pl.Tensor,
     index_scales: pl.Tensor,
 ):
-    tokens = pl.tensor.dim(query, 0)
+    output_rows = pl.tensor.dim(output, 0)
     page_stride = page_rows * (INDEX_DIM // 2)
     width = table_width * page_rows
     logits_width = (width + 255) // 256 * 256
-    # Bound the launch from existing shape metadata without reading back lengths.
     # The scorer strides over all 32 logical partitions, including on smaller devices.
-    splits = (width + 511) // 512
-    work = pl.max(1, pl.cast(num_tokens, pl.INDEX) * splits)
-    score_workers = pl.min(_decode_score_workers(), work)
-    select_workers = _decode_select_workers(tokens, num_tokens)
-    logits = pl.create_tensor([tokens, logits_width], dtype=pl.BF16)
+    score_workers = _decode_score_workers()
+    select_workers = _decode_select_workers(query)
+    logits = pl.create_tensor([output_rows, logits_width], dtype=pl.BF16)
     if produce_pool:
         block_count = pl.max(1, (width + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE)
         block_width = (block_count + 511) // 512 * 512
-        block_scores = pl.create_tensor([tokens, block_width], dtype=pl.BF16)
-        valid_blocks = pl.create_tensor([tokens], dtype=pl.INT32)
+        block_scores = pl.create_tensor([output_rows, block_width], dtype=pl.BF16)
+        valid_blocks = pl.create_tensor([output_rows], dtype=pl.INT32)
         with pl.spmd(score_workers, name_hint="dense_candidate_logits") as scored:
             _candidate_score(
                 index_scales,
@@ -305,7 +301,7 @@ def score_reindex_native(
     table_width: pl.Scalar[pl.INDEX],
     index_scales: pl.Tensor,
 ):
-    tokens = pl.tensor.dim(query, 0)
+    output_rows = pl.tensor.dim(output, 0)
     candidate_width = CANDIDATE_TOPK_BLOCKS * CANDIDATE_BLOCK_SIZE
     # Each worker strides over the fixed metadata partitions on smaller allocations.
     workers = pl.min(64, pl.system.available_aiv_count())
@@ -321,8 +317,8 @@ def score_reindex_native(
             num_tokens, table_stride, page_rows, pl.const(1, pl.INT32),
         )
     score_workers = _decode_score_workers()
-    select_workers = _decode_select_workers(tokens, num_tokens)
-    logits = pl.create_tensor([tokens, candidate_width], dtype=pl.BF16)
+    select_workers = _decode_select_workers(query)
+    logits = pl.create_tensor([output_rows, candidate_width], dtype=pl.BF16)
     with pl.spmd(score_workers, name_hint="sparse_logits", deps=[prepared]) as scored:
         _sparse_score(
             index_scales,
@@ -355,13 +351,14 @@ def score_reindex_reuse_native(
     page_rows: pl.Scalar[pl.INDEX],
     table_stride: pl.Scalar[pl.INDEX],
     table_width: pl.Scalar[pl.INDEX],
-    request_ids: pl.Tensor, index_scales: pl.Tensor,
+    request_ids: pl.Tensor,
+    index_scales: pl.Tensor,
 ):
-    tokens = pl.tensor.dim(query, 0)
+    output_rows = pl.tensor.dim(output, 0)
     candidate_width = CANDIDATE_TOPK_BLOCKS * CANDIDATE_BLOCK_SIZE
     score_workers = _decode_score_workers()
-    select_workers = _decode_select_workers(tokens, num_tokens)
-    logits = pl.create_tensor([tokens, candidate_width], dtype=pl.BF16)
+    select_workers = _decode_select_workers(query)
+    logits = pl.create_tensor([output_rows, candidate_width], dtype=pl.BF16)
     with pl.spmd(score_workers, name_hint="sparse_reuse_logits") as scored:
         _sparse_score(
             index_scales,

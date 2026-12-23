@@ -296,7 +296,8 @@ def prefill_moe(
                 else:
                     mega_gate(
                         normalized, gate_weight, correction_bias, active, indices, weights,
-                        n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
+                        n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS,
+                        fused_prefill=True, max_token=MOE_TOKENS,
                     )
                 ready = prefill_megamoe(
                     indices, normalized, weights, output,
@@ -318,7 +319,8 @@ def prefill_moe(
                             padded_input[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
                 mega_gate(
                     padded_input, gate_weight, correction_bias, active, indices, weights,
-                    n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
+                    n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS,
+                    fused_prefill=True, max_token=MOE_TOKENS,
                 )
                 moe_ready = prefill_megamoe(
                     indices, padded_input, weights, padded_output,

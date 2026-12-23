@@ -73,7 +73,7 @@ def decode_reuse_attention(
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
-    window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
+    window_indices: pl.Tensor,
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     compressed_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
@@ -83,6 +83,7 @@ def decode_reuse_attention(
 ):
     """Update the window and write the next HC state and attention output.
 
+    The previous view covers the planned rows.
     The projected query and the normalized, payload and scale buffers are scratch.
     """
     mhc_project(

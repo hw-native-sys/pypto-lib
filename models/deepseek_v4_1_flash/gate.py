@@ -327,12 +327,13 @@ def _launch_general_gate(
     aiv_workers: pl.Scalar[pl.INDEX],
     experts: pl.constexpr,
     topk: pl.constexpr,
+    launch_rows: pl.Scalar[pl.INDEX],
 ):
     """Project expert panels and route active rows using the available workers."""
-    row_tiles = (active + GATE_M_TILE - 1) // GATE_M_TILE
+    row_tiles = (launch_rows + GATE_M_TILE - 1) // GATE_M_TILE
     column_tiles = (experts + GATE_GENERAL_N_TILE - 1) // GATE_GENERAL_N_TILE
     cube_workers = pl.min(clusters, row_tiles * column_tiles)
-    select_tiles = (active + GATE_T_TILE - 1) // GATE_T_TILE
+    select_tiles = (launch_rows + GATE_T_TILE - 1) // GATE_T_TILE
     select_workers = pl.min(aiv_workers, select_tiles)
     if experts <= GATE_DRAFT_COLUMNS and topk == DSPARK_NUM_EXPERTS_PER_TOK:
         draft_logits = pl.create_tensor([row_tiles * GATE_M_TILE, GATE_DRAFT_COLUMNS], dtype=pl.FP32)
@@ -359,14 +360,15 @@ def _launch_compact_replay(
     active: pl.Scalar[pl.INDEX],
     experts: pl.constexpr,
     capacity: pl.constexpr,
+    launch_rows: pl.Scalar[pl.INDEX],
 ):
-    """Run token-major Split-K with a workspace sized to the live rows."""
-    plane_rows = (active + GATE_M_TILE - 1) // GATE_M_TILE * GATE_M_TILE
+    """Run token-major Split-K with the selected launch extent."""
+    plane_rows = (launch_rows + GATE_M_TILE - 1) // GATE_M_TILE * GATE_M_TILE
     plane_rows = pl.min(pl.tensor.dim(xg_buf, 0), plane_rows)
     # Match the native vector score layout while keeping the input expert width.
     padded_experts = (experts + 63) // 64 * 64
     partials = pl.create_tensor([plane_rows, padded_experts * GATE_SPLITK_SHORT_SLICES], dtype=pl.FP32)
-    if experts == 48 and active > GATE_SPLITK_REPLAY_M_TILE:
+    if experts == 48 and launch_rows > GATE_SPLITK_REPLAY_M_TILE:
         with pl.spmd(GATE_SPLITK_CLUSTERS, sync_start=True, name_hint="gate_project_select_panel"):
             _gate_replay_48_panel(xg_buf, gate_w, bias, partials, indices, weights, active)
     else:
@@ -476,6 +478,7 @@ def _gate_prefill_native(
         else:
             _launch_compact_replay(
                 xg_buf, gate_w, bias, indices, weights, active_tokens, GATE_SPLITK_EXPERTS, capacity,
+                active_tokens,
             )
     elif active_tokens <= GATE_SPLITK_SHORT_ROWS:
         _gate_splitk(
@@ -503,11 +506,18 @@ def mega_gate(
     topk: pl.constexpr,
     capacity: pl.constexpr,
     fused_prefill: pl.constexpr,
+    max_token: pl.Scalar[pl.INDEX],
 ):
-    """Write routes for active rows."""
+    """Write routes for active rows using the planned decode extent."""
     bias = pl.reshape(gate_bias, [pl.tensor.dim(gate_bias, 0) // n_experts, n_experts])
     row_limit = pl.min(capacity, pl.tensor.dim(xg_buf, 0))
-    active_tokens = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), row_limit))
+    live_rows = pl.max(0, pl.min(pl.cast(num_tokens, pl.INDEX), row_limit))
+    if fused_prefill:
+        active_tokens = live_rows
+        launch_rows = live_rows
+    else:
+        launch_rows = pl.min(max_token, row_limit)
+        active_tokens = pl.cast(pl.min(live_rows, launch_rows), pl.INT32)
     target_gate = n_experts == GATE_SPLITK_EXPERTS and topk == TOPK
     draft_gate = n_experts == DSPARK_N_ROUTED_EXPERTS and topk == DSPARK_NUM_EXPERTS_PER_TOK
     # EP64-, EP32-, and EP16-equivalent Decode on physical EP8.
@@ -521,7 +531,7 @@ def mega_gate(
     pl.static_assert(GATE_NATIVE_SUPPORTED, "V4.1 Gate requires hidden size 5120 and route scale 1.5")
     pl.static_assert(0 < n_experts and n_experts <= GATE_SPLITK_EXPERTS, "Gate supports 1 to 384 experts")
     pl.static_assert(0 < topk and topk <= TOPK_PAD and topk <= n_experts, "Invalid Gate top-k")
-    if active_tokens > 0:
+    if not fused_prefill or active_tokens > 0:
         clusters = pl.system.available_cluster_count()
         aiv_workers = pl.system.available_aiv_count()
         has_replay_grid = aligned_capacity and pl.min(clusters, aiv_workers) >= GATE_SPLITK_CLUSTERS
@@ -531,10 +541,13 @@ def mega_gate(
                 capacity, _native_replay_m_tile(capacity),
             )
         elif native_decode and has_replay_grid and pl.tensor.dim(bias, 0) == 1:
-            _launch_compact_replay(xg_buf, gate_w, bias, indices, weights, active_tokens, n_experts, capacity)
+            _launch_compact_replay(
+                xg_buf, gate_w, bias, indices, weights, active_tokens, n_experts, capacity, launch_rows,
+            )
         else:
             _launch_general_gate(
-                xg_buf, gate_w, bias, indices, weights, active_tokens, clusters, aiv_workers, n_experts, topk,
+                xg_buf, gate_w, bias, indices, weights, active_tokens, clusters, aiv_workers,
+                n_experts, topk, launch_rows,
             )
     return weights
 
@@ -668,7 +681,7 @@ def gate(
     topk: pl.constexpr = TOPK,
 ):
     quantize_expert_input(xg_buf, x_norm_mx, x_norm_scale)
-    return mega_gate(xg_buf, gate_w, gate_bias, num_tokens, indices, weights, n_experts, topk, T, False)
+    return mega_gate(xg_buf, gate_w, gate_bias, num_tokens, indices, weights, n_experts, topk, T, False, T)
 
 
 @pl.jit
@@ -711,7 +724,7 @@ def _make_route_validation(capacity, experts, topk, *, fused_prefill, output_wid
         gate_bias.bind_dynamic(0, BIAS_DYN)
         mega_gate(
             x_normed, gate_w, gate_bias, num_tokens, indices, weights,
-            experts, topk, capacity, fused_prefill,
+            experts, topk, capacity, fused_prefill, capacity,
         )
         return indices, weights
 
@@ -1209,6 +1222,7 @@ if __name__ == "__main__":
         # Experts, TopK, active rows, per-token bias, extreme scores, optional (capacity, output width).
         decode_cases = [
             (_PREFILL_VALIDATION_EXPERTS, TOPK, decode_capacity - 1, True, False),
+            (_PREFILL_VALIDATION_EXPERTS, TOPK, 0, False, False, 32, TOPK),
             (DSPARK_N_ROUTED_EXPERTS, DSPARK_NUM_EXPERTS_PER_TOK, 17, False, False),
             (96, TOPK, min(72, T), True, False),
             (160, TOPK, 41, False, False),
@@ -1228,6 +1242,7 @@ if __name__ == "__main__":
                 (64, DSPARK_NUM_EXPERTS_PER_TOK, decode_capacity - 1, False, False),
                 (_PREFILL_VALIDATION_EXPERTS, TOPK, 4, False, True),
                 (_PREFILL_VALIDATION_EXPERTS, TOPK, 4, True, True),
+                (70, 4, 0, True, False),
                 (70, TOPK_PAD, 19, False, False),
             ])
         decode_runtimes = {}

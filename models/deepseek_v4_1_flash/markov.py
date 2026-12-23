@@ -908,34 +908,6 @@ def markov_propose(
     return draft_ids, confidence, token_pool, confidence_pool, index_pool, prob_pool
 
 
-@pl.jit.inline(auto_scope=False)
-def pad_proposal_hidden(
-    source: pl.Tensor,
-    hidden: pl.Tensor[[DECODE_BATCH * DSPARK_QUERY_WIDTH, D], pl.BF16],
-    live_rows: pl.Scalar[pl.INDEX],
-    copy_live: pl.constexpr,
-):
-    """Copy live rows when needed and initialize the padded proposal rows."""
-    workers = pl.min(DECODE_BATCH * DSPARK_QUERY_WIDTH, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="compact_pad_hidden"):
-        worker = pl.tile.get_block_idx()
-        if not copy_live and worker == 0 and live_rows > 0:
-            anchor = pl.load(hidden, [0, 0], [1, 32], target_memory=pl.Mem.Vec)
-            hidden = pl.store(anchor, [0, 0], hidden)
-        for row in pl.range(worker, DECODE_BATCH * DSPARK_QUERY_WIDTH, pl.tile.get_block_num()):
-            if row < live_rows:
-                if copy_live:
-                    source_row = pl.load(source, [row, 0], [1, D], target_memory=pl.Mem.Vec)
-                    hidden = pl.store(source_row, [row, 0], hidden)
-                    pl.system.barrier(pipe=pl.PipeType.ALL)
-            else:
-                zero_bits = pl.tile.full([1, D], pl.UINT16, 0)
-                zeros = pl.reinterpret_view(zero_bits, pl.BF16)
-                hidden = pl.store(zeros, [row, 0], hidden)
-                pl.system.barrier(pipe=pl.PipeType.ALL)
-    return hidden
-
-
 @pl.jit(auto_scope=False)
 def markov_proposal_test(
     hidden: pl.Tensor[[DECODE_BATCH * DSPARK_QUERY_WIDTH, D], pl.BF16],
