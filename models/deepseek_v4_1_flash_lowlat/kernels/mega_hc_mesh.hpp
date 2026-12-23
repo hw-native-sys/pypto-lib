@@ -758,40 +758,6 @@ __aicore__ inline void packed_sinkhorn(Args args, int start, __gm__ float* next_
     store_vec<float, R, 16>(packed + 128 + start * 16, comb);
 }
 
-#ifndef MEGA_NO_LEGACY_MESH_NORMALIZE
-__aicore__ inline void mesh_normalize(Args args, int v, int active, __gm__ float* pre, __gm__ float* post,
-                                      __gm__ float* comb, __gm__ BF* bf16 = nullptr) {
-    if (v < 60) {
-        // Each AIV handles one 256-column strip. Reserve four for MIXES.
-        constexpr int workers = 60 / MESH_GROUPS;
-        const int group = v / workers, strip = v % workers;
-        if constexpr (MESH_GROUPS == 4) {
-            if (v < 40)
-                mesh_pair<3>(args, group, strip, pre, post, comb);
-            else
-                mesh_pair<2>(args, group, strip, pre, post, comb);
-        } else {
-            mesh_pair<2>(args, group, strip, pre, post, comb);
-        }
-    } else {
-        Vec<float, 16, 32> zero;
-        TASSIGN(zero, 0);
-        TEXPANDS(zero, 0.0f);
-        computed();
-        store_vec<float, 16, 32>(data<float>(args, MIXES) + (v - 60) * 512, zero);
-        mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
-        mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_MTE3>();
-    }
-    sync_mix();
-
-    if (v < 40)
-        normalize(args, v, active, bf16);
-    else if (v == 40)
-        compute_inv_rms(args, active);
-    sync_mix();
-}
-#endif
-
 // Fine-grained FFTS ticket replacement for mesh_normalize (zero SYNCALL<Mix>, zero SYNCALL<AIVOnly>).
 // Releases RESIDUAL one-way to HC Cubes [HcStart, HcEnd) on LocalResidualFlag while AIVs immediately
 // start normalize() without waiting for cold Cube weight preloads, then releases X/SX one-way to

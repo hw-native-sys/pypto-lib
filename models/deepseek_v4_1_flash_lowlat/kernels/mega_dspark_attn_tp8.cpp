@@ -73,10 +73,22 @@ constexpr Field PARTS = ATTN_OUT;
 #include "mega_reuse_qkv_vf.hpp"
 
 namespace {
-// Keep intra-cluster transfers clear of the QKV/O pipes and SYNCALL flags 12 and 13.
+// Keep intra-cluster transfers clear of the QKV/O pipes (0,1) and attention flags (4..6).
 constexpr int SCORE_READY = 4;
 constexpr int PROB_READY = 5;
 constexpr int VALUE_READY = 6;
+constexpr uint16_t DSPARK_AIV_KV_STAGE_DONE = 8;
+constexpr uint16_t DSPARK_AIV_ATTN_OUT_DONE = 9;
+constexpr uint16_t DSPARK_AIV_PAYLOAD_DONE = 10;
+constexpr uint16_t DSPARK_AIV_OA_DONE = 11;
+constexpr int DSPARK_LOCAL_RESIDUAL_READY = 7;  // V0 -> C (HC clusters 28..31 only)
+constexpr int DSPARK_LOCAL_NORM_READY = 8;      // V0 -> C (Q-A/KV clusters 0..27 only)
+constexpr int DSPARK_LOCAL_QBNORM_READY = 9;    // V0 -> C (all 32)
+constexpr int DSPARK_LOCAL_QUERY_READY = 10;    // V0 -> C (all 32)
+constexpr int DSPARK_LOCAL_KV_STAGE_READY = 11; // V0 -> C (all 32)
+constexpr int DSPARK_LOCAL_PAYLOAD_READY = 12;  // V0 -> C (all 32)
+constexpr int DSPARK_LOCAL_OA_READY = 13;       // V0 -> C (all 32)
+constexpr int DSPARK_LOCAL_HC_READY = 15;       // C -> V0 & V1 (all 32, 15 & 31)
 constexpr int KEY_L1 = 0;
 constexpr int QUERY_L1 = KEY_L1 + 3 * 64 * 512 * 2;
 constexpr int PROB_L1 = QUERY_L1 + 16 * 512 * 2;
@@ -115,7 +127,7 @@ __aicore__ inline void preload(Args args, Arg weight, Arg scale, int panel) {
     load_panel<K, N, Width>(w, sw, data<F8>(args, weight), data<E8>(args, scale), panel);
 }
 
-template <int FullK, int K, int N, int Base, class Pipe, int WeightBase = 0>
+template <int FullK, int K, int N, int Base, class Pipe, int WeightBase = 0, bool WaitPreloadEv2 = false>
 __aicore__ inline void project_panel(Args args, int worker, Field input, Field scales) {
     Mat<FullK, N> w;
     ScaleB<FullK, N> sw;
@@ -125,6 +137,8 @@ __aicore__ inline void project_panel(Args args, int worker, Field input, Field s
     ScaleA<FullK> sx;
     load_activation<FullK, Base, Base + 16 * FullK, 8>(
         x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
+    if constexpr (WaitPreloadEv2)
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
     Acc<N> acc;
     project<FullK, K, N>(x, sx, w, sw, acc, true);
     // Each projection drains its local pipe before the next phase reuses its flags.
@@ -136,41 +150,54 @@ __aicore__ inline void project_panel(Args args, int worker, Field input, Field s
 }
 
 __aicore__ inline void reuse_cube(Args args, int worker, int active) {
-    // The four HC accumulators remain in L0C across normalization and Q-A/KV.
+    // The four HC accumulators remain in L0C across all 10 continuous HC slices.
     const auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
     HcAcc acc(active);
     TASSIGN(acc, 0);
-    if (worker < 20)
-        preload<5120, 64, 1280>(args, WQA, SQA, worker);
-    else if (worker < 28)
-        preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
-    else {
-        preload<1280, 128, 4096, WQB_HC_BASE>(args, WQB, SQB, worker);
-        if (active > 0)
-            preload_hc<0, 4>(args, worker - 28);
-    }
-    sync_mix();
-
-    if (worker >= 28 && active > 0)
-        hc_slice<HC_WEIGHT_BASE>(args, worker - 28, active, acc, 0, 4, false);
-    sync_mix();
-
     if (worker < 28) {
-        project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>>(args, worker, X, SX);
+        mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
+        if (worker < 20)
+            preload<5120, 64, 1280>(args, WQA, SQA, worker);
+        else
+            preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_NORM_READY, PIPE_MTE2>();
+        project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>, 0, true>(args, worker, X, SX);
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         preload<1280, 128, 4096>(args, WQB, SQB, worker);
-    } else if (active > 0) {
-        hc_slice(args, worker - 28, active, acc, 4, 10, true);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QBNORM_READY, PIPE_MTE2>();
+        project_panel<1280, 256, 128, QB_X_BASE, QBPipe, 0, true>(args, worker, QB_X, QB_SX);
+    } else {
+        preload<1280, 128, 4096, WQB_HC_BASE>(args, WQB, SQB, worker);
+        if (active > 0)
+            preload_hc<0, 4>(args, worker - 28);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_RESIDUAL_READY, PIPE_MTE2>();
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        if (active > 0) {
+            hc_slice<HC_WEIGHT_BASE>(args, worker - 28, active, acc, 0, 4, false);
+            hc_slice(args, worker - 28, active, acc, 4, 10, true);
+        }
+        mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
+        // Release Sinkhorn (v = 60..63 on workers 30..31) immediately after HC finishes.
+        mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, DSPARK_LOCAL_HC_READY, true, true>();
+        if (active > 0) {
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        }
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QBNORM_READY, PIPE_MTE2>();
+        project_panel<1280, 256, 128, QB_X_HC_BASE, QBPipe, WQB_HC_BASE, false>(args, worker, QB_X, QB_SX);
     }
-    sync_mix();
-
-    if (worker < 28)
-        project_panel<1280, 256, 128, QB_X_BASE, QBPipe>(args, worker, QB_X, QB_SX);
-    else
-        project_panel<1280, 256, 128, QB_X_HC_BASE, QBPipe, WQB_HC_BASE>(args, worker, QB_X, QB_SX);
-    sync_mix();
+    // Retire Q-B L1 and QBPipe L0C before draft_cube preloads WOA/WOB/QUERY_L1.
+    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+    set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
     set_ctrl(saved);
 }
 #endif
@@ -472,7 +499,19 @@ __aicore__ inline void embedding_normalize(Args args, int v, int active, __gm__ 
         computed();
         store_vec<float, 16, 32>(data<float>(args, MIXES) + (v - 60) * 512, zero);
     }
-    sync_mix();
+    mega_sync::aiv_signal<mega_sync::AIV_MESH_DONE>();
+    const int worker = v >> 1;
+    const int lane = v & 1;
+    const bool fwd_hc = lane == 0 && worker >= 28 && worker < 32;
+    if (fwd_hc) {
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
+        set_intra_block(PIPE_MTE3, DSPARK_LOCAL_RESIDUAL_READY);
+    } else if (v <= 40) {
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE2>();
+    } else {
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
+    }
+
     if (v < 40) {
         const int col = v * 128;
         Tile<TileType::Vec, BF, 16, 128, BLayout::RowMajor, -1, 128> source(active);
@@ -491,31 +530,64 @@ __aicore__ inline void embedding_normalize(Args args, int v, int active, __gm__ 
     } else if (v == 40) {
         embedding_inv_rms(args, active);
     }
-    sync_mix();
+    mega_sync::aiv_signal<mega_sync::AIV_NORM_DONE>();
+    const bool fwd_norm = lane == 0 && worker < 28;
+    if (fwd_norm) {
+        mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE3>();
+        set_intra_block(PIPE_MTE3, DSPARK_LOCAL_NORM_READY);
+    } else {
+        mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE2>();
+    }
 }
 
 __aicore__ inline void reuse_vector(Args args, int worker, int active) {
     const int lane = get_sub_block_id(args);
     auto mix = data<float>(args, MOE_MIX);
     if (args[DO_MESH])
-        mesh_normalize(args, worker * 2 + lane, active, mix, mix + 64, mix + 128);
+        mesh_normalize_tickets<28, 32, 0, 28, DSPARK_LOCAL_RESIDUAL_READY, DSPARK_LOCAL_NORM_READY>(
+            args, worker * 2 + lane, active, mix, mix + 64, mix + 128);
     else
         embedding_normalize(args, worker * 2 + lane, active, mix);
 
-    if (lane == 0 && worker < 28)
+    // Separate Q-A (workers 0..19) and KV (workers 20..27) publication into independent FFTS tickets.
+    if (lane == 0 && worker < 20) {
+        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
         store_qkv(args, worker, active);
-    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
-    SYNCALL<SyncCoreType::AIVOnly>();
+        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
+    } else if (lane == 0 && worker < 28) {
+        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
+        store_qkv(args, worker, active);
+        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
+    } else {
+        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
+        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
+    }
 
-    if (lane == 0 && worker < 20)
+    // Decouple query_norm_quant (Q-A) from publish_window_row (KV).
+    if (lane == 0 && worker < 20) {
+        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
+        mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE2>();
         query_norm_quant(args, worker, active);
-    else if (lane == 1 && worker < active)
+        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
+        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
+    } else if (lane == 1 && worker < active) {
+        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
+        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE2>();
         publish_window_row(args, worker, active);
-    sync_mix();
+        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
+        mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
+    } else {
+        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
+        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
+        mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
+        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
+    }
+    mega_sync::aiv_forward_to_aic<ATTN_AIV_QBNORM_DONE, DSPARK_LOCAL_QBNORM_READY>(lane == 0);
 
     if (lane == 0)
         query_rope(args, worker);
-    sync_mix();
+    mega_sync::aiv_signal<ATTN_AIV_QUERY_DONE>();
+    mega_sync::aiv_forward_to_aic<ATTN_AIV_QUERY_DONE, DSPARK_LOCAL_QUERY_READY>(lane == 0);
 }
 
 __aicore__ inline void sinkhorn_job(Args args, int job) {
@@ -826,29 +898,57 @@ __aicore__ inline void quantize_latent(Args args, Strip& acc, int worker) {
 __aicore__ inline void draft_vector(Args args, int worker, int active) {
     const int lane = get_sub_block_id(args);
     const int v = worker * 2 + lane;
+    // stage_keys reads only WINDOW (ready at ATTN_AIV_WINDOW_DONE); lane 1 starts ahead of query_rope.
+    mega_sync::aiv_wait<ATTN_AIV_WINDOW_DONE, PIPE_MTE2>();
+    if (lane == 0) {
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+    }
     stage_keys(args, v);
-    sync_mix();
-    if (worker < active)
+    mega_sync::aiv_signal<DSPARK_AIV_KV_STAGE_DONE>();
+    mega_sync::aiv_forward_to_aic<DSPARK_AIV_KV_STAGE_DONE, DSPARK_LOCAL_KV_STAGE_READY>(lane == 0);
+
+    if (worker < active) {
         attend_draft(args, worker, lane);
-    else if (v >= 60 && v < 64)
-        sinkhorn_job(args, v - 60);
-    sync_mix();
+        mega_sync::aiv_signal<DSPARK_AIV_ATTN_OUT_DONE>();
+    } else {
+        // Non-attention workers pre-arrive ATTN_OUT completion before Sinkhorn.
+        mega_sync::aiv_signal<DSPARK_AIV_ATTN_OUT_DONE>();
+        if (v >= 60 && v < 64) {
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+            wait_intra_block(PIPE_MTE2, DSPARK_LOCAL_HC_READY);
+            sinkhorn_job(args, v - 60);
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        }
+    }
+    mega_sync::aiv_wait<DSPARK_AIV_ATTN_OUT_DONE, PIPE_MTE2>();
 
     if (v % 8 == 7)
         quantize_attention<true>(args, v, active);
     else
         quantize_attention<false>(args, v, active);
-    sync_mix();
+    mega_sync::aiv_signal<DSPARK_AIV_PAYLOAD_DONE>();
+    mega_sync::aiv_forward_to_aic<DSPARK_AIV_PAYLOAD_DONE, DSPARK_LOCAL_PAYLOAD_READY>(lane == 0);
 
     OAPipe pipe(nullptr, 0, 0);
     wait_intra_block(PIPE_MTE3, 14);
-    if (lane == 0 && worker < 16) {
-        Strip acc;
-        TPOP<OAPipe, Strip, ONE>(pipe, acc);
-        quantize_latent(args, acc, worker);
-        TFREE<OAPipe, ONE>(pipe);
+    if (lane == 0) {
+        if (worker < 16) {
+            Strip acc;
+            TPOP<OAPipe, Strip, ONE>(pipe, acc);
+            quantize_latent(args, acc, worker);
+            TFREE<OAPipe, ONE>(pipe);
+        }
+        mega_sync::aiv_signal<DSPARK_AIV_OA_DONE>();
+        mega_sync::aiv_forward_to_aic<DSPARK_AIV_OA_DONE, DSPARK_LOCAL_OA_READY>(true);
+    } else {
+        mega_sync::aiv_signal<DSPARK_AIV_OA_DONE>();
+        mega_sync::aiv_wait<DSPARK_AIV_OA_DONE, PIPE_MTE3>();
     }
-    sync_mix();
+    if (v < 60)
+        wait_intra_block(PIPE_MTE3, DSPARK_LOCAL_HC_READY);
 }
 #endif
 
@@ -969,32 +1069,42 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
     // On active attention workers, WOB at WOB_BASE_LO (270336) is disjoint from KEY/QUERY/PROB L1.
     if (worker < active) {
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QUERY_READY, PIPE_MTE2>();
         gather::QLoad<512> query(8);
         TASSIGN(query, QUERY_L1);
         load_rows<BF, 512, 512>(query, data<BF>(args, QUERY) + worker * 4096, 8);
-    } else if (worker < 16) {
-        load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
-        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
-    } else {
-        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
-    }
-    sync_mix();
-
-    if (worker < active) {
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_MTE2>();
         set_ctrl(sbitset0(get_ctrl(), 51));
         attention_cube(args);
         set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
-    }
-    sync_mix();
-
-    if (worker < active)
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        // Load WOA immediately after this cluster's own attention finishes, overlapping quantize_attention.
         load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
-    sync_mix();
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+    } else if (worker < 16) {
+        load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QUERY_READY, PIPE_MTE2>();
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_MTE2>();
+    } else {
+        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QUERY_READY, PIPE_MTE2>();
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_MTE2>();
+    }
 
+    mega_sync::aic_wait_aiv0<DSPARK_LOCAL_PAYLOAD_READY, PIPE_MTE2>();
     OAPipe pipe(nullptr, 0, 0);
     set_intra_block(PIPE_MTE1, 14);
     set_intra_block(PIPE_MTE1, 30);
     if (worker < 16) {
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
         Mat<16, 4096> x;
         ScaleA<4096> sx;
         load_activation<4096, ACT_BASE, SACT_BASE, 8>(
@@ -1002,9 +1112,14 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
         Acc<64> acc;
         project<4096, 512, 64>(x, sx, wa, sa, acc, true);
         TPUSH<OAPipe, Acc<64>, ONE>(pipe, acc);
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
     }
-    sync_mix();
 
+    mega_sync::aic_wait_aiv0<DSPARK_LOCAL_OA_READY, PIPE_MTE2>();
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     Mat<16, 1024> x;
     ScaleA<1024> sx;
     load_activation<1024, ACT_BASE, SACT_BASE, 8>(
@@ -1013,6 +1128,8 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
     project<1024, 128, 160>(x, sx, wb, sb, acc, true);
     ND<BF, 16, 160, 5120> out(data<BF>(args, OUT) + worker * 160);
     TSTORE(out, acc);
+    if (worker < 28)
+        mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, DSPARK_LOCAL_HC_READY, true, true>();
     set_ctrl(saved);
 }
 #endif

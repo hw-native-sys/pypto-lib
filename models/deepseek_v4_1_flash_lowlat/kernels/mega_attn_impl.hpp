@@ -64,13 +64,6 @@ constexpr int ATTN_LOCAL_PARTS_C2V = 8;      // C -> V0 & V1 (all 32, 8 & 24, pa
 constexpr int ATTN_LOCAL_MERGE_READY = 9;    // V0 -> C (all 32)
 constexpr int ATTN_LOCAL_OA_READY = 10;      // V0 -> C (all 32)
 
-#ifndef MEGA_NO_LEGACY_MESH_NORMALIZE
-__aicore__ inline void sync_mix() {
-    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
-    SYNCALL<SyncCoreType::Mix>();
-}
-#endif
-
 // Low clusters keep O-A throughout gather. High clusters can preload O-B below Q.
 constexpr int WOA_BASE = 0;
 constexpr int SWA_BASE = WOA_BASE + 4096 * 64;

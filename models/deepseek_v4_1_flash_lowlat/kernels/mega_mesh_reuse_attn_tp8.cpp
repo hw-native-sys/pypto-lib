@@ -54,7 +54,6 @@ __aicore__ inline int64_t row_stride(__gm__ int64_t*, Field) { return 4096; }
 } // namespace gather
 #endif
 } // namespace
-#define MEGA_NO_LEGACY_MESH_NORMALIZE
 #include "mega_attn_impl.hpp"
 #include "mega_hc_mesh.hpp"
 #include "mega_reuse_qkv_vf.hpp"

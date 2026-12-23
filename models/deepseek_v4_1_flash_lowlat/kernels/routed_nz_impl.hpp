@@ -135,7 +135,6 @@ __aicore__ inline void twin_w13_panels(Args args, int job, int used, int& p0, in
 }
 
 // Fine-grained FFTS and intra-cluster ticket map for routed/shared MoE kernels.
-#define MEGA_NO_LEGACY_MESH_NORMALIZE
 // AIV FFTS [0..6] (0..2 owned by mega_hc_mesh.hpp), AIC FFTS [0..2].
 // Intra-block [0..7] owned by W13Pipe/YPipe/W2Pipe/OutPipe; [8..15] (+16 for AIV1) used below.
 constexpr uint16_t MOE_AIV_ROUTE_DONE = 3;

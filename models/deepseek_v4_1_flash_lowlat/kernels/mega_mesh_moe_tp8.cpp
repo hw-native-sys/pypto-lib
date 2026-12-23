@@ -379,6 +379,8 @@ __aicore__ inline void vector_prolog(Args args, int worker, int active, int slot
                 shared_swiglu<64>(args, worker, active);
             else
                 shared_swiglu<32>(args, 4, active);
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
         }
         mega_sync::aiv_signal<MOE_AIV_SHARED_X_DONE>();
         mega_sync::aiv_wait<MOE_AIV_ROUTE_DONE, PIPE_MTE3>();
