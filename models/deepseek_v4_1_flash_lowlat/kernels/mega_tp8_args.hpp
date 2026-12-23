@@ -10,6 +10,7 @@
 
 #include <cstdint>
 #include <pto/pto-inst.hpp>
+#include "mega_sync.hpp"
 #include "tensor.h"
 #include "intrinsic.h"
 
@@ -199,10 +200,9 @@ void firstGroupVF(typename Index::TileDType __out__ result, typename Prefix::Til
 } // namespace pto
 
 namespace {
-// SYNCALL drains the local pipes. Order device stores before signaling the other AIVs.
+// Fine-grained AIV FFTS barrier with DDR ordering (no pipe_barrier(PIPE_ALL) stall).
 __aicore__ inline void sync_vec() {
-    dsb(DSB_DDR);
-    SYNCALL<SyncCoreType::AIVOnly>();
+    mega_sync::aiv_barrier_ddr<pto::SYNC_AIV_ONLY_ALL>();
 }
 
 template <class T>

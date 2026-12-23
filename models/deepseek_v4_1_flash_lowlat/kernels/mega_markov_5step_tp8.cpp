@@ -120,10 +120,13 @@ __aicore__ inline int previous(Args args, __gm__ Scratch* scratch, int step) {
     return token >= 0 && token < VOCAB ? static_cast<int>(token) : 0;
 }
 
-__aicore__ inline void sync_mix() {
-    dsb(DSB_DDR);
-    SYNCALL<SyncCoreType::Mix>();
-}
+// Fine-grained per-step ping-pong FFTS and intra-cluster ticket IDs (zero SYNCALL<Mix>).
+// Epilogue sync_vec() uses pto::SYNC_AIV_ONLY_ALL (14), disjoint from [0..7].
+constexpr uint16_t MARKOV_AIV_PANELS_BASE = 0; // 0, 1 (score_panel -> exchange_max)
+constexpr uint16_t MARKOV_AIV_STEP_BASE = 2;   // 2, 3 (step token ready -> Cube next step)
+constexpr uint16_t MARKOV_AIV_MAX_BASE = 4;    // 4, 5 (reduce_max -> exponentiate, stochastic)
+constexpr uint16_t MARKOV_AIV_EXP_BASE = 6;    // 6, 7 (exponentiate -> pack_masses, stochastic)
+constexpr int MARKOV_LOCAL_STEP_BASE = 8;      // 8, 9 (V0 -> C, step + 1 < STEPS)
 
 #if defined(__DAV_CUBE__)
 // L1 holds the NZ W2 panel and a 16-row NZ embedding with one valid row.
@@ -203,7 +206,17 @@ __aicore__ inline void cube(Args args, int worker, int rank) {
         wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
         TINSERT<decltype(product), decltype(first_row), AccToVecMode::SingleModeVec0>(product, first_row, 0, 0);
         set_intra_block(PIPE_FIX, PRODUCT_READY);
-        sync_mix(); // Selected token ready for the next embedding.
+        // Wait one-way for the next step's selected token and PRODUCT UB retirement;
+        // on the final step Cube exits immediately without waiting on exchange/confidence.
+        if (step + 1 < STEPS) {
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            if ((step & 1) == 0)
+                mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE, PIPE_S>();
+            else
+                mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE + 1, PIPE_S>();
+            dsb(DSB_DDR);
+        }
     }
     set_ctrl(saved);
 }
@@ -564,23 +577,52 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
         position = fresh(tensor_data<int32_t>(args, FIRST_POSITIONS));
     }
     for (int step = 0; step < STEPS; ++step) {
+        const bool even = (step & 1) == 0;
         if (lane == 0) {
             if (worker == 31)
                 score_panel<TAIL>(args, scratch, worker, step, rank);
             else
                 score_panel<PANEL>(args, scratch, worker, step, rank);
-        } else if (stochastic && step > 0) {
-            send_exp_row(args, rank, worker, step - 1);
-        }
-        sync_vec();
-        exchange_max(args, scratch, id, rank, step);
-        if (id == 0) {
-            wait_peers(args, 2 * step);
-            reduce_max(args, step, &scratch->selected[step]);
+            if (even)
+                mega_sync::aiv_signal_after_scalar<MARKOV_AIV_PANELS_BASE>();
+            else
+                mega_sync::aiv_signal_after_scalar<MARKOV_AIV_PANELS_BASE + 1>();
+            if (worker < TP) {
+                if (even)
+                    mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE, PIPE_MTE2>();
+                else
+                    mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE + 1, PIPE_MTE2>();
+                exchange_max(args, scratch, worker, rank, step);
+                if (worker == 0) {
+                    wait_peers(args, 2 * step);
+                    reduce_max(args, step, &scratch->selected[step]);
+                }
+            } else {
+                if (even)
+                    mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE, PIPE_MTE3>();
+                else
+                    mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE + 1, PIPE_MTE3>();
+            }
+        } else {
+            // Lane 1 writes no panel scores; pre-arrive so send_exp_row(step-1) overlaps
+            // across score_panel, exchange_max, and cross-rank max wait_peers!
+            if (even)
+                mega_sync::aiv_signal<MARKOV_AIV_PANELS_BASE>();
+            else
+                mega_sync::aiv_signal<MARKOV_AIV_PANELS_BASE + 1>();
+            if (stochastic && step > 0)
+                send_exp_row(args, rank, worker, step - 1);
+            if (even)
+                mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE, PIPE_MTE3>();
+            else
+                mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE + 1, PIPE_MTE3>();
         }
 
         if (stochastic) {
-            sync_vec();
+            if (even)
+                mega_sync::aiv_barrier_ddr<MARKOV_AIV_MAX_BASE>();
+            else
+                mega_sync::aiv_barrier_ddr<MARKOV_AIV_MAX_BASE + 1>();
             if (lane == 0) {
                 auto dst = exp_row(args, step) + rank * SHARD_SIZE;
                 flush_line(&scratch->selected[step]);
@@ -589,11 +631,22 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                     exponentiate<TAIL>(scratch, dst, worker, maximum, temp);
                 else
                     exponentiate<PANEL>(scratch, dst, worker, maximum, temp);
+                if (even)
+                    mega_sync::aiv_signal<MARKOV_AIV_EXP_BASE>();
+                else
+                    mega_sync::aiv_signal<MARKOV_AIV_EXP_BASE + 1>();
+            } else {
+                if (even)
+                    mega_sync::aiv_signal<MARKOV_AIV_EXP_BASE>();
+                else
+                    mega_sync::aiv_signal<MARKOV_AIV_EXP_BASE + 1>();
             }
             // Release local exp scores before advertising the mass slot to any peer.
-            sync_vec();
-            // Pack directly into each destination. Lane one overlaps confidence and the final row send.
             if (lane == 0 && worker < TP) {
+                if (even)
+                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE, PIPE_MTE2>();
+                else
+                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE + 1, PIPE_MTE2>();
                 auto payload = mailbox(args, MASS_MAILBOX_BASE, step, rank);
                 int peer = (rank + worker) % TP;
                 auto dst = worker == 0 ? payload : peer_address(payload, args[WIN_CTX], peer);
@@ -603,6 +656,11 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                     dsb(DSB_DDR);
                 else
                     notify(args, 2 * step + 1, peer);
+            } else {
+                if (even)
+                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE, PIPE_MTE3>();
+                else
+                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE + 1, PIPE_MTE3>();
             }
             if (lane == 1) {
                 if (step == STEPS - 1)
@@ -620,7 +678,19 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
             // Overlap each greedy step's confidence dot product with cross-rank max exchange.
             store_confidence(args, scratch, step);
         }
-        sync_mix();
+
+        // Order all step MTE3 stores (send_exp_row) and scalar updates (selected/confidence),
+        // then forward one-way to Cube only when another step follows.
+        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
+        const bool forward_cube = lane == 0 && step + 1 < STEPS;
+        if (even) {
+            mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE>();
+            mega_sync::aiv_forward_to_aic_scalar<MARKOV_AIV_STEP_BASE, MARKOV_LOCAL_STEP_BASE>(forward_cube);
+        } else {
+            mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE + 1>();
+            mega_sync::aiv_forward_to_aic_scalar<MARKOV_AIV_STEP_BASE + 1, MARKOV_LOCAL_STEP_BASE + 1>(forward_cube);
+        }
     }
 
     if (stochastic) {
