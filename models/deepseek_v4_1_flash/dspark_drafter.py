@@ -691,6 +691,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="V4.1 DSpark context KV validation", allow_abbrev=False)
     parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
+    parser.add_argument("--decode-seq", type=int, default=C.DECODE_SEQ)
     parser.add_argument("--ep", type=int, default=C.EP_SIZE, choices=C.SUPPORTED_EP_SIZES)
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(EP_SIZE)))

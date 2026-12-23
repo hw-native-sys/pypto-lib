@@ -53,6 +53,7 @@ COMPACT_POOL_ROWS = COMPACT_POOL_SLOTS * DSPARK_QUERY_WIDTH
 # Compact target sampling geometry.
 COMPACT_REQUEST_TILE = 8
 COMPACT_ROW_TILE = COMPACT_REQUEST_TILE * DECODE_SEQ
+COMPACT_ROW_TILE_ALLOC = (COMPACT_ROW_TILE + 31) // 32 * 32
 COMPACT_ROWS = DECODE_BATCH * DECODE_SEQ
 COMPACT_LANES_TILE = 64
 COMPACT_SEARCH_ROUNDS = 16
@@ -749,9 +750,9 @@ def prepare_read_rows(
         for tile in pl.range(pl.tile.get_block_idx(), tiles, pl.tile.get_block_num()):
             start_request = tile * COMPACT_REQUEST_TILE
             base = start_request * DECODE_SEQ
-            reads = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT32, 0)
-            verify = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT8, 0)
-            requests = pl.tile.full([1, COMPACT_ROW_TILE], pl.INT32, -1)
+            reads = pl.tile.full([1, COMPACT_ROW_TILE_ALLOC], pl.INT32, 0)
+            verify = pl.tile.full([1, COMPACT_ROW_TILE_ALLOC], pl.INT8, 0)
+            requests = pl.tile.full([1, COMPACT_ROW_TILE_ALLOC], pl.INT32, -1)
             for i in pl.range(COMPACT_REQUEST_TILE):
                 req = start_request + i
                 if req < DECODE_BATCH:
@@ -1930,6 +1931,7 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--rows", type=int, default=SAMPLE_ROWS)
     parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH, help="Requests per rank for DSpark rejection")
+    parser.add_argument("--decode-seq", type=int, default=DECODE_SEQ, help="Verification rows per request for DSpark rejection")
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--enable-chip-swimlane", nargs="?", const=1, type=int, choices=(1, 2, 3, 4), default=0)

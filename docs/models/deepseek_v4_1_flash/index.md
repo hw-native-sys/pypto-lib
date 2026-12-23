@@ -61,8 +61,8 @@ attention work across context-parallel ranks. MoE distributes experts across
 ranks in both phases, and the vocabulary projection can be sharded independently.
 
 [DSpark](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) uses a draft
-model to propose three tokens. The target model verifies the draft and applies
-rejection sampling.
+model to propose `K` speculative tokens (default 3; configurable from 1 through
+7). The target model verifies the draft and applies rejection sampling.
 
 ### Static EPLB placement for decode
 
@@ -139,24 +139,28 @@ sampled IDs. The caller pads the LM-head row-index list with -1 to its aligned
 capacity. Select the rank-local request capacity with `--max-requests`; the
 LM-head row capacity is rounded up to a multiple of 16.
 
-DSpark proposes three tokens per request. Its batch capacity `B` is
-configured in [`config.py`](../../../models/deepseek_v4_1_flash/config.py).
-Draft and target sampling share the per-request temperatures, top-p
-thresholds, and seeds of shape `[B]`. DSpark uses the fixed candidate width
-without an additional per-request top-k limit. The caller supplies logical
-`slot_ids` and `generations`; the device maintains current sampling positions
-in recurrent state. Markov confidence weights use BF16.
+DSpark proposes `K = DECODE_SEQ - 1` tokens per request (default `K = 3`,
+`DECODE_SEQ = 4`). Set `--decode-seq` or `PYPTO_V41_DECODE_SEQ` to an integer
+from 2 through 8 (`K` from 1 through 7). Its batch capacity `B` is configured
+in [`config.py`](../../../models/deepseek_v4_1_flash/config.py). Draft and
+target sampling share the per-request temperatures, top-p thresholds, and seeds
+of shape `[B]`. DSpark uses the fixed candidate width without an additional
+per-request top-k limit. The caller supplies logical `slot_ids` and
+`generations`; the device maintains current sampling positions in recurrent
+state. Markov confidence weights use BF16.
 
 Set `--decode-batch` to the request capacity **per rank**. Supported
-capacities are 1 through 64, 128 and 256. Each request has space for four
-verification rows. In the standalone `decode_fwd_dspark.py` fixture,
-`--active-requests` selects the number submitted per rank and defaults to 1.
-With `--decode-batch 256 --active-requests 256` on eight physical cards,
-one call submits 2,048 requests with 8,192 verification rows.
+capacities are 1 through 64, 128 and 256. Each request has space for
+`DECODE_SEQ = K + 1` verification rows (four by default). In the standalone
+`decode_fwd_dspark.py` fixture, `--active-requests` selects the number
+submitted per rank and defaults to 1. With
+`--decode-batch 256 --active-requests 256` and the default `--decode-seq 4` on
+eight physical cards, one call submits 2,048 requests with 8,192 verification
+rows.
 
 The per-rank persistent MTP pool uses `max(65, B + 1)` slots, including
-reserved slot 0. Each slot has three rows. The row count `P` is 195 for
-B up to 64, 387 for B=128 and 771 for B=256.
+reserved slot 0. Each slot has `K` rows, so `P = max(65, B + 1) * K` (at the
+default `K = 3`, `P` is 195 for B up to 64, 387 for B=128 and 771 for B=256).
 
 | Tensor | Shape | Dtype |
 |---|---|---|
@@ -166,16 +170,16 @@ B up to 64, 387 for B=128 and 771 for B=256.
 | `mtp_logprobs_pool` | `[P, 1024]` | FP32 |
 
 Logical slot `s` maps to physical slot `s+1`; zero-based proposal `j` is stored
-at row `(s+1)*3+j`. Initialize each reserved slot-0 row with token
+at row `(s+1)*K+j`. Initialize each reserved slot-0 row with token
 `vocab_size-1`, confidence 1, candidate IDs `[vocab_size-1, 1, ..., 1023]`,
 and log probabilities `[0, -inf, ...]`. Other rows hold the proposal
 tokens, confidence scores, unsorted candidate IDs, and normalized log probabilities.
 
 The distributed entry adds an `EP_SIZE` leading dimension to the per-rank
-shapes. Recompile the model and reinitialize the MTP state when migrating
-from the previous dense sampling ABI. The ordinary sampling ABI also requires
-INT64 seeds; recompile generation and prefill artifacts using the previous
-INT32 seed interface.
+shapes. Recompile the model and reinitialize the MTP state when changing
+`--decode-seq` or migrating from the previous dense sampling ABI. The ordinary
+sampling ABI also requires INT64 seeds; recompile generation and prefill
+artifacts using the previous INT32 seed interface.
 
 ### Engram storage
 

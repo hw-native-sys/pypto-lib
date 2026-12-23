@@ -334,6 +334,38 @@ MOE_RECV_MAX = EP_SIZE * MOE_TOKENS
 DECODE_INPUT_MAX_TOKENS = max(DECODE_MAX_TOKENS, MOE_TOKENS)
 
 
+def _apply_runtime_decode_seq() -> None:
+    """Allow CLI/env override of DECODE_SEQ (and DSPARK_SPEC_TOKENS = DECODE_SEQ - 1) without altering AST defaults."""
+    requested = None
+    for index, argument in enumerate(sys.argv):
+        if argument == "--decode-seq":
+            if index + 1 == len(sys.argv):
+                raise ValueError("--decode-seq requires an integer")
+            requested = int(sys.argv[index + 1])
+        elif argument.startswith("--decode-seq="):
+            requested = int(argument.split("=", 1)[1])
+    if requested is None:
+        env_seq = os.environ.get("PYPTO_V41_DECODE_SEQ")
+        if env_seq not in (None, ""):
+            requested = int(env_seq)
+    if requested is None or requested == DECODE_SEQ:
+        return
+    if not 2 <= requested <= 8:
+        raise ValueError(f"--decode-seq must be in [2, 8], got {requested}")
+    spec_tokens = requested - 1
+    max_tokens = DECODE_BATCH * requested
+    moe_tokens = (max_tokens + 15) // 16 * 16
+    globals()["DECODE_SEQ"] = requested
+    globals()["DSPARK_SPEC_TOKENS"] = spec_tokens
+    globals()["DSPARK_QUERY_WIDTH"] = spec_tokens
+    globals()["DSPARK_SWA_INDEX_WIDTH"] = (FLASH.sliding_window + spec_tokens + 63) // 64 * 64
+    globals()["STATE_CAPACITY"] = (requested + 7) // 8 * 8
+    globals()["DECODE_MAX_TOKENS"] = max_tokens
+    globals()["MOE_TOKENS"] = moe_tokens
+    globals()["MOE_RECV_MAX"] = EP_SIZE * moe_tokens
+    globals()["DECODE_INPUT_MAX_TOKENS"] = max(max_tokens, moe_tokens)
+
+
 def _apply_runtime_decode_batch() -> None:
     """Allow CLI/env override of per-rank DECODE_BATCH without altering AST defaults."""
     requested = None
@@ -361,4 +393,5 @@ def _apply_runtime_decode_batch() -> None:
     globals()["DECODE_INPUT_MAX_TOKENS"] = max(max_tokens, moe_tokens)
 
 
+_apply_runtime_decode_seq()
 _apply_runtime_decode_batch()
