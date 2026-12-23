@@ -61,6 +61,18 @@ SOFTWARE.
 #define DG_IS_AIV ASCEND_IS_AIV
 #endif
 
+#ifdef MHC_PREFILL_REUSE
+namespace prefill_reuse {
+constexpr unsigned kPrefixReady = 11;
+// Split only at a complete wave of 32 AIVs x 16 rows per transform.
+// The first part must cover at least one full M256 x N224 projection wave.
+__aicore__ inline unsigned prefix_rows(unsigned rows, unsigned workers) {
+    constexpr unsigned wave = 32 * 16;
+    return workers == 32 && rows >= 4 * wave ? rows / (2 * wave) * wave : 0;
+}
+}  // namespace prefill_reuse
+#endif
+
 namespace deep_gemm {
 
 #ifdef __CCE__
@@ -1991,6 +2003,15 @@ struct NormQuantEpilogue {
             store_sf_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
 
         norm_quant_step_idx += num_rows;
+#ifdef MHC_PREFILL_REUSE
+        // H slices are distributed round-robin. A complete prefix has the
+        // same number of norm steps on every AIV, including the last SF store.
+        if constexpr (kFixedAIVs == kNumAIVs) {
+            const unsigned prefix = prefill_reuse::prefix_rows(shape_m, kFixedAIVs / 2);
+            if (norm_quant_step_idx * kFixedAIVs == prefix * kNumHBlocks)
+                asc_sync_intra_arrive(PIPE_MTE3, prefill_reuse::kPrefixReady + 16 * (aiv_idx & 1));
+        }
+#endif
         if (use_block)
             prefetch_step_idx = norm_quant_step_idx;
     }
@@ -2730,7 +2751,11 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
     constexpr uint32_t kIntraL1XFlagOffset = kIntraL1NewResidualFlagOffset + kNumL1NewResidualStages;
     constexpr uint32_t kIntraUBNewResidualFlagOffset = kIntraL1XFlagOffset + kNumL1XStages;
     constexpr uint32_t kIntraPrenormFlagOffset = kIntraUBNewResidualFlagOffset + kNumPostVFBlocks * kNumUBNewResidualStages;
+#if defined(MHC_PREFILL_REUSE)
+    static_assert(kIntraPrenormFlagOffset + kNumChunkStages <= 11);
+#else
     static_assert(kIntraPrenormFlagOffset + kNumChunkStages <= 16);
+#endif
 
     // Workspace for Prenorm partials and HC/RMS square sums
     const MegaHCWorkspaceLayout<kNumHCOutputs, kNumKSplits> workspace_layout(shape_m);
@@ -3483,7 +3508,10 @@ using namespace deep_gemm::layout::mega_mhc;
 
 // The mixed entries insert inputs before the HC outputs.
 // Only the gate appends results before the window offsets and mode.
-#if defined(MHC_QKV)
+#if defined(MHC_PREFILL_REUSE)
+constexpr int kExtraInputs = 14;
+constexpr int kGateResults = 0;
+#elif defined(MHC_QKV)
 constexpr int kExtraInputs = 6;
 constexpr int kGateResults = 0;
 #elif defined(MEGA_MHC_FFN)
@@ -3507,7 +3535,11 @@ constexpr int kGateResults = 0;
 #endif
 constexpr int kHcOffsets = 16 + kExtraInputs + kGateResults;
 constexpr int kHcWorkspace = 15 + kExtraInputs;
+#if defined(MHC_PREFILL_REUSE)
+constexpr int kHcScales = kHcWorkspace;
+#else
 constexpr int kHcScales = 16 + kExtraInputs;
+#endif
 
 __aicore__ inline bool is_moe_window(__gm__ int64_t* slots) {
 #if defined(MHC_QKV) || defined(MHC_REPLAY)
@@ -3527,13 +3559,23 @@ __aicore__ inline __gm__ T* mhc_data(__gm__ int64_t* slots, int index) {
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
+__aicore__ inline __gm__ float* mhc_workspace(__gm__ int64_t* slots) {
+#if defined(MHC_PREFILL_REUSE)
+    // The first 80 rows hold the MX scale pairs, followed by aligned HC scratch.
+    const auto pitch = mhc_tensor(slots, kHcScales)->shapes[1];
+    return reinterpret_cast<__gm__ float*>(mhc_data<uint16_t>(slots, kHcScales) + (5120 / 64) * pitch);
+#else
+    return mhc_data<float>(slots, kHcWorkspace);
+#endif
+}
+
 __aicore__ __attribute__((always_inline)) inline KernelArgs make_kernel_args(__gm__ int64_t* slots, uint32_t rows) {
     constexpr uint32_t hidden = 5120;
 #if defined(__DAV_CUBE__)
     return KernelArgs{
         .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1))},
         .gm_fn = {4 * hidden, uintptr_t(mhc_data<float>(slots, 5))},
-        .workspace = mhc_data<float>(slots, kHcWorkspace),
+        .workspace = mhc_workspace(slots),
         .norm_args = {
             .shape_m = rows,
             .weight = {0, 0},
@@ -3576,7 +3618,7 @@ __aicore__ __attribute__((always_inline)) inline KernelArgs make_kernel_args(__g
     return KernelArgs{
         .gm_residual = {4 * hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 1))},
         .gm_fn = {4 * hidden, 0},
-        .workspace = mhc_data<float>(slots, kHcWorkspace),
+        .workspace = mhc_workspace(slots),
         .norm_args = {
             .shape_m = rows,
             .weight = {hidden, uintptr_t(mhc_data<bfloat16_t>(slots, 8))},
@@ -3842,7 +3884,9 @@ __aicore__ inline void normalize_mhc(__gm__ int64_t* slots, uint32_t rows) {
 #if defined(MHC_QKV) || defined(MEGA_MHC_GATE)
 constexpr unsigned kProjectionRowsReady = 11;
 constexpr unsigned kProjectionInputReady = 12;
-#ifdef MHC_QKV
+#if defined(MHC_PREFILL_REUSE)
+#include "prefill_reuse_qkv.hpp"
+#elif defined(MHC_QKV)
 #include "qkv.cpp"
 #else
 #include "mega_gate.cpp"
@@ -3873,6 +3917,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
 #endif
 #else
     const uint32_t rows = prev_rows < res_rows ? prev_rows : res_rows;
+#ifdef MHC_PREFILL_REUSE
+    // Every cluster must own a Q-B column tile to participate in its barrier.
+    if (get_block_num(slots) > deep_gemm::kNumAICores || prefill_reuse::active_rows(slots) > rows)
+        trap();
+#endif
     if (rows == 0)
         return;
     normalize_mhc(slots, rows);
@@ -3887,7 +3936,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     // Prefetch the projection code after the normalization handoff.
     const int64_t projection_pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
     asc_icache_preload(reinterpret_cast<void*>(projection_pc), 4);
-#ifdef MHC_QKV
+#if defined(MHC_PREFILL_REUSE)
+    prepare_reuse_qkv(slots, prefill_reuse::prefix_rows(rows, get_block_num(slots)));
+#elif defined(MHC_QKV)
     project_query(slots);
 #else
     project_gate(slots);
