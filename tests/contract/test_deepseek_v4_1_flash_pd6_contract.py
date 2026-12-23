@@ -150,6 +150,52 @@ if __name__ == "__main__":
             self.assertTrue(torch.equal(converted[:, 8:256], packed[:, 8:256]))
             self.assertTrue(torch.equal(native, original))
 
+        @unittest.skipUnless(find_spec("pypto"), "Rank validation imports PyPTO")
+        def test_two_step_decode_validation(self):
+            from contextlib import nullcontext
+            from types import SimpleNamespace
+
+            import torch
+            from v41_rank import _check_decode_step, validate_two_steps
+
+            cache = torch.arange(3 * 4 * 8, dtype=torch.uint8).view(3, 4, 1, 1, 8)
+            values = {
+                "target_hidden_padded": torch.ones(ROWS + 1, 3, dtype=torch.bfloat16),
+                "sample_logits_buf": torch.ones(ROWS + 1, 4),
+                "accepted_counts": torch.tensor([1], dtype=torch.int32),
+                "accepted_ids": torch.tensor([[7, -1]], dtype=torch.int32),
+                "context_slots": torch.tensor([[1], [2], [3]]),
+                "draft_window_cache": cache,
+            }
+            expected = {
+                "target_hidden_padded": values["target_hidden_padded"][:ROWS].clone(),
+                "sample_logits_buf": values["sample_logits_buf"][:ROWS].clone(),
+                "accepted_ids": torch.tensor([7], dtype=torch.int32),
+                "context_slots": values["context_slots"].clone(),
+                "draft_kv": cache[[0, 1, 2], [1, 2, 3]].reshape(3, 1, 8),
+            }
+            worker = SimpleNamespace(
+                rank=0, group=None, request=SimpleNamespace(active=True, values=values),
+                accepted=[], limit=2 * ROWS + 1, delivered=1,
+            )
+
+            def step():
+                worker.accepted.append(1)
+                values["accepted_ids"][0, 0] += 1
+
+            worker.step = step
+            with patch("v41_rank.rank_local_stage", return_value=nullcontext()):
+                validate_two_steps(worker, [dict(expected, accepted_ids=expected["accepted_ids"] + i) for i in (1, 2)])
+            self.assertEqual(worker.accepted, [1, 1])
+            values["accepted_ids"][0, 0] = 7
+            for name in expected:
+                bad = dict(expected, **{name: expected[name] + 1})
+                with self.subTest(name=name), self.assertRaises(AssertionError):
+                    _check_decode_step(values, bad)
+            values["accepted_counts"][0] = 2
+            with self.assertRaisesRegex(AssertionError, "accepted length"):
+                _check_decode_step(values, expected)
+
         def test_acceptance_ignores_stale_rows(self):
             from v41_state import accepted_tokens
 

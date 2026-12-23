@@ -209,3 +209,43 @@ class DecodeRank:
         if self.scratch is not None:
             self.scratch.cleanup()
             self.scratch = None
+
+
+def _check_decode_step(values, expected):
+    """Compare only the live request and the draft rows published for its next step."""
+    count = int(values["accepted_counts"][0].item())
+    ids = expected["accepted_ids"]
+    if ids.ndim != 1 or count != ids.numel() or not 1 <= count <= ROWS:
+        raise AssertionError("Unexpected accepted length")
+    torch.testing.assert_close(values["accepted_ids"][0, :count].cpu(), ids)
+    for name in ("target_hidden_padded", "sample_logits_buf"):
+        actual = values[name][:ROWS].cpu()
+        if not torch.isfinite(actual).all():
+            raise AssertionError(f"Non-finite {name}")
+        torch.testing.assert_close(actual, expected[name], rtol=0, atol=0)
+
+    slots = values["context_slots"][:, :count].cpu()
+    torch.testing.assert_close(slots, expected["context_slots"])
+    cache = values["draft_window_cache"]
+    rows = cache.view(cache.shape[0], -1, cache.shape[-1])
+    if (slots < 0).any() or (slots >= rows.shape[1]).any():
+        raise AssertionError("Missing or invalid draft cache slot")
+    published = torch.stack([
+        layer.index_select(0, indices.to(layer.device)).cpu()
+        for layer, indices in zip(rows, slots, strict=True)
+    ])
+    torch.testing.assert_close(published, expected["draft_kv"])
+
+
+def validate_two_steps(worker, reference):
+    """Run two consecutive full-graph calls on an initialized EP8 handoff."""
+    with rank_local_stage(worker.group, "check two-step validation inputs"):
+        if not worker.request.active or worker.accepted or worker.limit - worker.delivered < 2 * ROWS:
+            raise ValueError("Expected a fresh handoff with room for two complete steps")
+        if worker.rank == 0 and len(reference) != 2:
+            raise ValueError("Expected two independent reference steps")
+    for step in range(2):
+        worker.step()
+        with rank_local_stage(worker.group, f"compare PD6 decode step {step}"):
+            if worker.rank == 0:
+                _check_decode_step(worker.request.values, reference[step])

@@ -62,3 +62,26 @@ signature, weight layout, compiler or runtime changes.
 Run `python -m pytest -q tests/contract/test_deepseek_v4_1_flash_pd6_contract.py`
 in a PyPTO environment with Torch. This checks the graph interface,
 borrowed KV rows and acceptance boundaries without allocating an NPU.
+
+## Two-step replay check
+
+For a deterministic short prompt, call `validate_two_steps(decode_rank, reference)`
+from `v41_rank` on every EP rank after a fresh native handoff, in place of
+the ordinary decode loop. Reserve at least `1 + 2 * (K + 1)` output tokens.
+Use a prompt far enough from the context limit to allow both draft writes.
+Retire the request with `finish()` after the check. No service request runs
+this validation automatically.
+
+On rank zero supply two CPU tensor dictionaries from a known-good run with
+the same weights, layout, prompt, sampling seeds and page allocation. Other
+ranks may pass `None`. Each dictionary contains the following exact values.
+
+- `target_hidden_padded` and `sample_logits_buf` hold only the first K + 1 rows.
+- `accepted_ids` is the unpadded INT32 vector. Its length is the expected count.
+- `context_slots` is the INT64 slot matrix for the accepted prefix across
+  three layers. `draft_kv` holds the corresponding UINT8 rows in layer order
+  with shape `[3, count, 528]`.
+
+The second call consumes the first call's state without a reset. The check
+requires an independent reference and compares exact outputs. It does not
+derive expected results from the graph under test.
