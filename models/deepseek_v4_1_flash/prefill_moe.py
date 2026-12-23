@@ -89,11 +89,11 @@ def local_active_rows(count: pl.Scalar[pl.INT32], cp_rank: pl.Scalar[pl.INT32]):
 
 
 @pl.jit.inline(auto_scope=False)
-def replay_moe_rows(counts: pl.Tensor):
-    """Bound all EP ranks by the same maximum, including ranks with no input."""
+def stage_moe_rows(counts: pl.Tensor, stage: pl.constexpr):
+    """Use a common live-row bound for each stage, including EP peers with no input."""
     limit = pl.cast(0, pl.INT32)
     for peer in pl.range(EP_SIZE):
-        rows = pl.read(counts, [peer, 1])
+        rows = pl.read(counts, [peer, stage])
         if CP_SIZE > 1:
             rows = local_active_rows(rows, pl.cast(peer % CP_SIZE, pl.INT32))
         limit = pl.max(limit, rows)
@@ -144,9 +144,11 @@ def prefill_megamoe(
     shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     moe_workspace: pld.DistributedTensor, num_tokens: pl.Scalar[pl.INT32],
     prev_ready: pl.Scalar[pl.TASK_ID],
-    capacity: pl.constexpr, skip_tail_zero: pl.constexpr,
+    ep_rows: pl.Scalar[pl.INT32], skip_tail_zero: pl.constexpr,
 ):
     """Launch native MegaMoE on a prepared Prefill chunk."""
+    # Use the EP-wide bound so locally idle peers follow the same communication schedule.
+    prepared_rows = pl.cast(pl.min(ep_rows, pl.tensor.dim(indices, 0)), pl.INDEX)
     # The workspace InOut dependency orders expert reads after MegaMHC.
     clusters = pl.system.available_cluster_count()
     if skip_tail_zero:
@@ -155,7 +157,7 @@ def prefill_megamoe(
                 indices, normalized, weights,
                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                 shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                moe_workspace, output, num_tokens, capacity, 0,
+                moe_workspace, output, num_tokens, prepared_rows, 0,
             )
     else:
         with pl.spmd(clusters, sync_start=True, name_hint="megamoe", deps=[prev_ready]) as ready:
@@ -163,7 +165,7 @@ def prefill_megamoe(
                 indices, normalized, weights,
                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale, routed_w2, routed_w2_scale,
                 shared_w1, shared_w1_scale, shared_w3, shared_w3_scale, shared_w2, shared_w2_scale,
-                moe_workspace, output, num_tokens, capacity, 0,
+                moe_workspace, output, num_tokens, prepared_rows, 0,
             )
     return ready
 
@@ -225,7 +227,7 @@ def prefill_moe(
                     routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
                     shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
                     moe_workspace, active, prev_ready,
-                    capacity=capacity, skip_tail_zero=active_prefix_only,
+                    ep_rows=ep_rows, skip_tail_zero=active_prefix_only,
                 )
             else:
                 # Pad a short CP chunk to the physical Gate and MegaMoE extent.
@@ -247,7 +249,7 @@ def prefill_moe(
                     routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
                     shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
                     moe_workspace, active, prev_ready,
-                    capacity=capacity, skip_tail_zero=active_prefix_only,
+                    ep_rows=ep_rows, skip_tail_zero=active_prefix_only,
                 )
                 with pl.spmd(32, name_hint="prefill_moe_results", deps=[moe_ready]) as copied:
                     worker = pl.tile.get_block_idx()

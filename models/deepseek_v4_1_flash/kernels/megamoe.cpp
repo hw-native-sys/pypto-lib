@@ -1210,6 +1210,11 @@ void build_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_idx, __gm
             const uint64_t prev_meta_end = asc_ldcg(const_cast<__gm__ uint64_t*>(&retired_ptr->metadata_end));
             next_epoch = prev_epoch + 1;
             const bool metadata_reusable = prev_epoch == 0 or (
+#if defined(MOE_PREFILL_ROWS)
+                // A short replay can follow a full Prefill layer. Preserve the large
+                // workspace's retirement wait before publishing the next counts.
+                kConfig.num_max_tokens_per_rank <= layout::kLowLatencyTokenLimit and
+#endif
                 kLowLatency and prev_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= prev_meta_end);
             for (uint32_t peer_idx = dst_rank_begin + thread_idx;
@@ -4053,18 +4058,27 @@ __aicore__ __attribute__((always_inline)) inline void run(__gm__ int64_t* args, 
     if (topk_raw != 3 && topk_raw != 6)
         trap();
     const uint32_t topk = static_cast<uint32_t>(topk_raw);
+#if defined(MOE_PREFILL_ROWS)
+    // Prepared rows bound the live prefix across EP, including peers with no local queries.
+    // Keep the physical capacity for workspace layout and use the bound for scheduling only.
+    const int64_t prepared_rows = args[kPreparedRowsArg];
+    const bool low_latency = max_tokens <= kLowLatencyTokenLimit ||
+                             (prepared_rows > 0 && prepared_rows <= kLowLatencyTokenLimit);
+#else
+    const bool low_latency = max_tokens <= kLowLatencyTokenLimit;
+#endif
     if (total_experts < topk || total_experts > kNumMaxExperts)
         trap();
 #ifdef __DAV_CUBE__
-    run_variant<0, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores, topk, max_tokens <= kLowLatencyTokenLimit);
+    run_variant<0, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores, topk, low_latency);
 #else
     if (topk == 3) {
-        if (max_tokens <= kLowLatencyTokenLimit)
+        if (low_latency)
             run_variant<3, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
         else
             run_variant<3, false, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
     } else {
-        if (max_tokens <= kLowLatencyTokenLimit)
+        if (low_latency)
             run_variant<6, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
         else
             run_variant<6, false, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
