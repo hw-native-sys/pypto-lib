@@ -270,7 +270,10 @@ def engram_proj(
                 if (row * col_tiles + col) % block_num == worker:
                     n0 = col * n_tile
                     sa_l1 = pl.load(activation_scale, [m0, 0], [row_tile, scale_groups], target_memory=pl.Mem.Mat)
-                    sb_l1 = pl.load(packed_weight_scale, [0, n0], [scale_groups, n_tile], target_memory=pl.Mem.Mat)
+                    sb_l1 = pl.load(
+                        packed_weight_scale, [0, n0], [scale_groups, n_tile],
+                        target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+                    )
                     acc = pl.create_tile([row_tile, n_tile], dtype=pl.FP32, target_memory=pl.Mem.Acc)
                     # Load the initial activation panels into L1.
                     a_even = pl.load(payload, [m0, 0], [row_tile, k_tile], target_memory=pl.Mem.Mat)

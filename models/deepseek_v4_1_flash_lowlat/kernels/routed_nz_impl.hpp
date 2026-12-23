@@ -205,7 +205,16 @@ __aicore__ inline void bind_w2_inputs(Activation& a, ScaleA<320>& sa, ScaleB<320
     TASSIGN(sb, bank < 0 ? W2_SHARED_SB : W2_SB_BASE + bank * 2048);
 }
 
-__aicore__ inline void load_w2_inputs(Args args, int panel, int slot) {
+__aicore__ inline void load_w2_s2(Args args, int panel, int slot) {
+    const int bank = slot % W2_BANKS;
+    ScaleB<320, 160> sb;
+    TASSIGN(sb, W2_SB_BASE + bank * 2048);
+    int expert = data<int32_t>(args, IDS)[slot];
+    Scale<10, 160, Layout::MX_B_NN> gsb(data<E8>(args, S2) + (expert * 32 + panel) * 1600);
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sb, gsb);
+}
+
+__aicore__ inline void load_w2_inputs(Args args, int panel, int slot, bool load_s2 = true) {
     const bool shared = slot < 0;
     const int bank = slot % W2_BANKS;
     // Preloaded kernels have at most eight live rows. TLOAD uses valid rows for N
@@ -228,7 +237,7 @@ __aicore__ inline void load_w2_inputs(Args args, int panel, int slot) {
         Scale<16, 10, Layout::MX_A_ZZ> gsa(shared ? data<E8>(args, SHARED_SX) : data<E8>(args, SY) + slot * 160);
         TLOAD(sa, gsa);
     }
-    if (!shared) {
+    if (!shared && load_s2) {
         int expert = data<int32_t>(args, IDS)[slot];
         Scale<10, 160, Layout::MX_B_NN> gsb(data<E8>(args, S2) + (expert * 32 + panel) * 1600);
         TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sb, gsb);
@@ -458,6 +467,17 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
             pipe_barrier(PIPE_ALL);
         if (worker >= total_jobs || panel != worker)
             stage_shared_w2(args, panel);
+        // Preload the first W2_BANKS cold S2 scale panels while Shared W2 and publish() run.
+        // W2_SB_BASE is disjoint from both W2_SHARED_* and the W2 weight ring.
+        const bool preloaded_s2 = panel == worker && used > 0;
+        if (preloaded_s2) {
+            if (worker < total_jobs) {
+                set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+                wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+            }
+            for (int i = 0; i < W2_BANKS && i < used; ++i)
+                load_w2_s2(args, panel, i);
+        }
         for (int slot = -1; slot < used; ++slot) {
             const int bank = slot % W2_BANKS;
             auto input_ev = slot < 0 ? EVENT_ID6 : static_cast<event_t>(bank);
@@ -510,7 +530,7 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
                 if (panel == worker)
                     publish();
                 for (int i = 0; i < W2_BANKS && i < used; ++i)
-                    load_w2_inputs(args, panel, i);
+                    load_w2_inputs(args, panel, i, !preloaded_s2);
             }
         }
     }
@@ -806,14 +826,12 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
             int first = worker - rem;
             if (first < 0)
                 first += workers;
-            for (int job = first; job < 3; job += workers) {
+            for (int job = first; job < 4; job += workers) {
                 // Sinkhorn uses the retired W13 raw banks before W2 prefetch.
+                // Four 4-row strips align every NEXT_MIX/HC_MIX store on 64-byte boundaries.
                 pipe_barrier(PIPE_ALL);
                 set_ctrl(sbitset0(get_ctrl(), 60));
-                if (job < 2)
-                    sinkhorn<6>(args, job * 6);
-                else
-                    sinkhorn<4>(args, 12);
+                sinkhorn<4>(args, job * 4);
                 pipe_barrier(PIPE_ALL);
                 set_ctrl(sbitset1(get_ctrl(), 60));
             }

@@ -378,11 +378,18 @@ __aicore__ inline void cube_prolog(Args args, int worker, int active) {
     }
     sync_mix();
 
-    // Phase 2. The routed input replaces the gate and shared W13 tiles.
-    if (worker < 14) {
-        load_x(args, x, sx);
-    } else if (hc && active > 0) {
+    // Phase 2. Finish HC before reusing L0A for the resident W13 packets.
+    if (hc && active > 0)
         hc_slice<HC_LAST_BASE>(args, worker - 14, active, acc, 7, 10, true);
+    if (worker < 18) {
+        load_x(args, x, sx);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
+    }
+    if (worker < 32) {
+        // The phase 1 barrier completed the X and SX loads on workers 18 through 31.
+        load_a_packet(x, sx, 0);
+        load_a_packet(x, sx, 4);
     }
     sync_mix();
 }
@@ -537,8 +544,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #if defined(__DAV_CUBE__)
     set_intra_block(PIPE_MTE1, 14);
     set_intra_block(PIPE_MTE1, 30);
-    const bool x_preloaded = worker < 14 || worker >= 18;
-    project(args, worker, workers, used, w13, y, out, x_preloaded);
+    const bool preloaded = worker < 32;
+    project(args, worker, workers, used, w13, y, out, preloaded, preloaded);
 #elif defined(__DAV_VEC__)
     wait_intra_block(PIPE_MTE3, 14);
     activate(args, worker, workers, used, w13, y, out, active);
