@@ -287,14 +287,14 @@ def make_eplb_transfer(*, ranks: int, local_slots: int, hidden_size: int, interm
     def l3_eplb_transfer_layer(
         routes: pl.Tensor[[R, 1 + R * C, 3], pl.INT32],
         installs: pl.Tensor[[R, 1 + C], pl.INT32],
-        w1: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
-        w1_scale: pl.InOut[pl.Tensor[[R, C, I], pl.FP32]],
-        w3: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
-        w3_scale: pl.InOut[pl.Tensor[[R, C, I], pl.FP32]],
-        w2: pl.InOut[pl.Tensor[[R, C, W], pl.INT8]],
-        w2_scale: pl.InOut[pl.Tensor[[R, C, D], pl.FP32]],
+        w1: pl.InOut[pl.Array[R, pl.Tensor[[C, W], pl.INT8]]],
+        w1_scale: pl.InOut[pl.Array[R, pl.Tensor[[C, I], pl.FP32]]],
+        w3: pl.InOut[pl.Array[R, pl.Tensor[[C, W], pl.INT8]]],
+        w3_scale: pl.InOut[pl.Array[R, pl.Tensor[[C, I], pl.FP32]]],
+        w2: pl.InOut[pl.Array[R, pl.Tensor[[C, W], pl.INT8]]],
+        w2_scale: pl.InOut[pl.Array[R, pl.Tensor[[C, D], pl.FP32]]],
         epoch: pl.Scalar[pl.INT32],
-    ):
+    ) -> None:
         """EPLB HOST ABI v2: six-tensor migration and completion epochs."""
         receive_w1_buf = pld.alloc_window_buffer([C, W], dtype=pl.INT8)
         receive_w1_scale_buf = pld.alloc_window_buffer([C, I], dtype=pl.FP32)
@@ -320,7 +320,6 @@ def make_eplb_transfer(*, ranks: int, local_slots: int, hidden_size: int, interm
                 w1[rank], w1_scale[rank], w3[rank], w3_scale[rank], w2[rank], w2_scale[rank],
                 rank, epoch, device=rank,
             )
-        return w1, w1_scale, w3, w3_scale, w2, w2_scale
 
     return l3_eplb_transfer_layer
 

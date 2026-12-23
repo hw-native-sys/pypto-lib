@@ -561,179 +561,155 @@ def decode_fwd_rank(
 def decode_fwd_lowlat(
     engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
     engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
-    slot_ids: pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT32],
-    generations: pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT32],
-    target_embedding_weight: pl.Tensor[[TP_SIZE, VOCAB_PER_TP, D], pl.BF16],
-    target_window_table: pl.Tensor[[TP_SIZE, DECODE_BATCH, WINDOW_TABLE_DYN], pl.INT32],
-    target_c2a_table: pl.Tensor[[TP_SIZE, DECODE_BATCH, FWD_C2A_TABLE_DYN], pl.INT32],
-    target_c1a_table: pl.Tensor[[TP_SIZE, DECODE_BATCH, FWD_C1A_TABLE_DYN], pl.INT32],
-    engram_token_map: pl.Tensor[[TP_SIZE, VOCAB], pl.INT32],
-    engram_multipliers: pl.Tensor[[TP_SIZE, 2, NGRAM_SIZE], pl.INT64],
-    engram_primes: pl.Tensor[[TP_SIZE, 2, N_HASH_COLS], pl.INT32],
-    engram_offsets: pl.Tensor[[TP_SIZE, 2, N_HASH_COLS], pl.INT32],
-    engram_wkv: pl.Tensor[[TP_SIZE, 2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
-    engram_wkv_scale: pl.Tensor[[TP_SIZE, 2 * (ENGRAM_K // 32), KV_OUT_LOCAL], pl.FP8E8M0],
-    engram_weight: pl.Tensor[[TP_SIZE, 2, HC_MULT, D], pl.FP32],
-    hc_attn_fn: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * MIX_HC, HC_DIM], pl.FP32],
-    hc_attn_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * 3], pl.FP32],
-    hc_attn_base: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
-    attn_norm_weight: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * D], pl.BF16],
-    wq_a: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE, D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * (D // MX_GROUP), Q_LORA], pl.FP8E8M0],
-    q_norm_weight: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    wkv: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0],
-    kv_norm_weight: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16],
-    attn_sink: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE, LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE, LOCAL_O_GROUPS * O_GROUP_IN // 32, O_LORA], pl.FP8E8M0],
-    wo_b: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // MX_GROUP), D], pl.FP8E8M0],
-    freqs_cos: pl.Tensor[[TP_SIZE, 2, ROPE_ROWS_DYN, ROPE_DIM // 2], pl.FP32],
-    freqs_sin: pl.Tensor[[TP_SIZE, 2, ROPE_ROWS_DYN, ROPE_DIM // 2], pl.FP32],
-    c2a_index_block_table: pl.Tensor[[TP_SIZE, B_DYN, FWD_C2A_TABLE_DYN], pl.INT32],
-    c1a_index_block_table: pl.Tensor[[TP_SIZE, B_DYN, FWD_C1A_TABLE_DYN], pl.INT32],
-    c2a_compressor_wkv: pl.Tensor[[TP_SIZE, C2A_SOURCE_COUNT, D, HEAD_DIM], pl.BF16],
-    c2a_compressor_wgate: pl.Tensor[[TP_SIZE, C2A_SOURCE_COUNT, D, HEAD_DIM], pl.BF16],
-    c1a_compressor_wkv: pl.Tensor[[TP_SIZE, D, HEAD_DIM], pl.BF16],
-    state_block_table: pl.Tensor[[TP_SIZE, B_DYN, 1], pl.INT32],
-    compressor_norm_weight: pl.Tensor[[TP_SIZE, KV_SOURCE_COUNT * HEAD_DIM], pl.BF16],
-    index_wk: pl.Tensor[[TP_SIZE, INDEX_SOURCE_COUNT, HEAD_DIM, INDEX_DIM], pl.BF16],
-    index_norm_weight: pl.Tensor[[TP_SIZE, INDEX_SOURCE_COUNT * INDEX_DIM], pl.BF16],
-    index_wq_b: pl.Tensor[[TP_SIZE, INDEX_SOURCE_COUNT, Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN],
-    index_wq_b_scale: pl.Tensor[[TP_SIZE, INDEX_SOURCE_COUNT * (Q_LORA // MX_GROUP), INDEX_H * INDEX_DIM], pl.FP8E8M0],
-    index_weights_proj: pl.Tensor[[TP_SIZE, INDEX_SOURCE_COUNT, D, INDEX_H], pl.BF16],
-    hc_ffn_fn: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * MIX_HC, HC_DIM], pl.FP32],
-    hc_ffn_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * 3], pl.FP32],
-    hc_ffn_base: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * MIX_HC], pl.FP32],
-    ffn_norm_weight: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * D], pl.BF16],
-    gate_weight: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16],
-    correction_bias: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32],
-    routed_w13: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
-    routed_w13_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
-    routed_w2: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
-    routed_w2_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
-    shared_w1: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE, D, MOE_INTER_LOCAL], pl.FP8E4M3FN],
-    shared_w1_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER_LOCAL], pl.FP8E8M0],
-    shared_w2: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN],
-    shared_w2_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * (W2_K // MX_GROUP), D], pl.FP8E8M0],
-    shared_w3: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE, D, MOE_INTER_LOCAL], pl.FP8E4M3FN],
-    shared_w3_scale: pl.Tensor[[TP_SIZE, WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER_LOCAL], pl.FP8E8M0],
-    final_norm_weight: pl.Tensor[[TP_SIZE, D], pl.BF16],
-    lm_head_weight: pl.Tensor[[TP_SIZE, D, VOCAB_PER_TP], pl.BF16],
-    sampling_temperatures: pl.Tensor[[TP_SIZE, TARGET_ROWS], pl.FP32],
-    sampling_top_ks: pl.Tensor[[TP_SIZE, TARGET_ROWS], pl.INT32],
-    sampling_top_ps: pl.Tensor[[TP_SIZE, TARGET_ROWS], pl.FP32],
-    sampling_seeds: pl.Tensor[[TP_SIZE, TARGET_ROWS], pl.INT32],
-    draft_table: pl.Tensor[[TP_SIZE, DSPARK_DRAFT_LAYERS, DECODE_BATCH, TABLE_DYN], pl.INT32],
-    draft_cos: pl.Tensor[[TP_SIZE, DRAFT_ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
-    draft_sin: pl.Tensor[[TP_SIZE, DRAFT_ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
-    draft_main_proj_weight: pl.Tensor[[TP_SIZE, MAIN_IN, D], pl.FP8E4M3FN],
-    draft_main_proj_scale: pl.Tensor[[TP_SIZE, MAIN_IN // MX_GROUP, D], pl.FP8E8M0],
-    draft_main_norm_weight: pl.Tensor[[TP_SIZE, D], pl.BF16],
-    zero_prefill_tokens: pl.Tensor[[TP_SIZE, B_DYN], pl.INT64],
-    draft_embedding_weight: pl.Tensor[[TP_SIZE, VOCAB_PER_TP, D], pl.BF16],
-    draft_hc_attn_fn: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, MIX_HC, HC_DIM], pl.FP32],
-    draft_hc_attn_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, 3], pl.FP32],
-    draft_hc_attn_base: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, MIX_HC], pl.FP32],
-    draft_attn_norm_weight: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, D], pl.BF16],
-    draft_wq_a: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, D, Q_LORA], pl.FP8E4M3FN],
-    draft_wq_a_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, Q_LORA], pl.FP8E8M0],
-    draft_q_norm_weight: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, Q_LORA], pl.BF16],
-    draft_wq_b: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    draft_wq_b_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0],
-    draft_wkv: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN],
-    draft_wkv_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, HEAD_DIM], pl.FP8E8M0],
-    draft_kv_norm_weight: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, HEAD_DIM], pl.BF16],
-    draft_attn_sink: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, LOCAL_H], pl.FP32],
-    draft_wo_a: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN],
-    draft_wo_a_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, LOCAL_O_GROUPS * O_GROUP_IN // MX_GROUP, O_LORA], pl.FP8E8M0],
-    draft_wo_b: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, LOCAL_O_WIDTH, D], pl.FP8E4M3FN],
-    draft_wo_b_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0],
-    draft_hc_ffn_fn: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, MIX_HC, HC_DIM], pl.FP32],
-    draft_hc_ffn_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, 3], pl.FP32],
-    draft_hc_ffn_base: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, MIX_HC], pl.FP32],
-    draft_ffn_norm_weight: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, D], pl.BF16],
-    draft_gate_weight: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, DRAFT_EXPERTS, D], pl.BF16],
-    draft_correction_bias: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, DRAFT_EXPERTS], pl.FP32],
-    draft_routed_w13: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE * DRAFT_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8],
-    draft_routed_w13_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE * DRAFT_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0],
-    draft_routed_w2: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, DRAFT_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8],
-    draft_routed_w2_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE * DRAFT_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0],
-    draft_shared_w1: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, D, MOE_INTER_LOCAL], pl.FP8E4M3FN],
-    draft_shared_w1_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, MOE_INTER_LOCAL], pl.FP8E8M0],
-    draft_shared_w2: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN],
-    draft_shared_w2_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, W2_K // MX_GROUP, D], pl.FP8E8M0],
-    draft_shared_w3: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, D, MOE_INTER_LOCAL], pl.FP8E4M3FN],
-    draft_shared_w3_scale: pl.Tensor[[TP_SIZE, DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, MOE_INTER_LOCAL], pl.FP8E8M0],
-    markov_final_norm_weight: pl.Tensor[[TP_SIZE, D], pl.BF16],
-    markov_lm_head_weight: pl.Tensor[[TP_SIZE, D, VOCAB_PER_TP], pl.BF16],
-    markov_markov_w1: pl.Tensor[[TP_SIZE, VOCAB, MARKOV_RANK], pl.BF16],
-    markov_markov_w2: pl.Tensor[[TP_SIZE, VOCAB, MARKOV_RANK], pl.BF16],
-    markov_confidence_weight: pl.Tensor[[TP_SIZE, 1, D + MARKOV_RANK], pl.FP32],
-    state_tokens: pl.InOut[pl.Tensor[[TP_SIZE, DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64]],
-    state_meta: pl.InOut[pl.Tensor[[TP_SIZE, DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]],
-    window_cache_pool: pl.InOut[pl.Tensor[[TP_SIZE, FWD_ORI_BLOCKS_DYN, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    compressed_cache_pool: pl.InOut[pl.Tensor[[TP_SIZE, FWD_CMP_BLOCKS_DYN, COMPRESSED_POOL_UNIT_ROWS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
-    index_cache_pool: pl.InOut[pl.Tensor[[TP_SIZE, FWD_INDEX_BLOCKS_DYN, COMPRESSED_POOL_UNIT_ROWS, 1, INDEX_DIM // 2], pl.UINT8]],
-    index_cache_scale_pool: pl.InOut[pl.Tensor[[TP_SIZE, FWD_INDEX_BLOCKS_DYN, COMPRESSED_POOL_UNIT_ROWS, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
-    state_cache_pool: pl.InOut[pl.Tensor[[TP_SIZE, FWD_STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
-    draft_window_cache: pl.InOut[pl.Tensor[[TP_SIZE, DSPARK_DRAFT_LAYERS, ORI_BLOCKS_DYN, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    active_widths: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT32]],
-    x_hc: pl.Out[pl.Tensor[[TP_SIZE, PADDED_ROWS, HC_MULT, D], pl.FP32]],
-    pre_mix: pl.Out[pl.Tensor[[TP_SIZE, PADDED_ROWS, HC_MULT], pl.FP32]],
-    position_ids: pl.Out[pl.Tensor[[TP_SIZE, PADDED_ROWS], pl.INT32]],
-    request_ids: pl.Out[pl.Tensor[[TP_SIZE, PADDED_ROWS], pl.INT32]],
-    window_slots: pl.Out[pl.Tensor[[TP_SIZE, PADDED_ROWS], pl.INT64]],
-    window_indices: pl.Out[pl.Tensor[[TP_SIZE, PADDED_ROWS, WINDOW], pl.INT32]],
-    c2a_slots: pl.Out[pl.Tensor[[TP_SIZE, PADDED_ROWS], pl.INT64]],
-    c1a_slots: pl.Out[pl.Tensor[[TP_SIZE, PADDED_ROWS], pl.INT64]],
-    query_starts: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH + 1], pl.INT32]],
-    target_hidden_padded: pl.Out[pl.Tensor[[TP_SIZE, T_DYN, DSPARK_MAIN_IN], pl.BF16]],
-    target_sampled_ids: pl.Out[pl.Tensor[[TP_SIZE, TARGET_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
-    accepted_ids: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH, DECODE_SEQ], pl.INT32]],
-    accepted_counts: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT32]],
-    num_sampled: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT32]],
-    last_sampled: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT64]],
-    anchor_ids: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT64]],
-    first_query_positions: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT32]],
-    context_slots: pl.Out[pl.Tensor[[TP_SIZE, DSPARK_DRAFT_LAYERS, DECODE_BATCH * DECODE_SEQ], pl.INT64]],
-    context_rope_cos: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH * DECODE_SEQ, ROPE_HALF], pl.FP32]],
-    context_rope_sin: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH * DECODE_SEQ, ROPE_HALF], pl.FP32]],
-    query_rope_cos: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH * DSPARK_QUERY_WIDTH, ROPE_HALF], pl.FP32]],
-    query_rope_sin: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH * DSPARK_QUERY_WIDTH, ROPE_HALF], pl.FP32]],
-    draft_head_hidden: pl.Out[pl.Tensor[[TP_SIZE, B_DYN, DSPARK_QUERY_WIDTH, D], pl.BF16]],
-    draft_ids: pl.Out[pl.Tensor[[TP_SIZE, B_DYN, DSPARK_QUERY_WIDTH], pl.INT32]],
-    confidences: pl.Out[pl.Tensor[[TP_SIZE, B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]],
-    committed: pl.Out[pl.Tensor[[TP_SIZE, DECODE_BATCH], pl.INT32]],
+    slot_ids: pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    generations: pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]],
+    target_embedding_weight: pl.Array[TP_SIZE, pl.Tensor[[VOCAB_PER_TP, D], pl.BF16]],
+    target_window_table: pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH, WINDOW_TABLE_DYN], pl.INT32]],
+    target_c2a_table: pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH, FWD_C2A_TABLE_DYN], pl.INT32]],
+    target_c1a_table: pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH, FWD_C1A_TABLE_DYN], pl.INT32]],
+    engram_token_map: pl.Array[TP_SIZE, pl.Tensor[[VOCAB], pl.INT32]],
+    engram_multipliers: pl.Array[TP_SIZE, pl.Tensor[[2, NGRAM_SIZE], pl.INT64]],
+    engram_primes: pl.Array[TP_SIZE, pl.Tensor[[2, N_HASH_COLS], pl.INT32]],
+    engram_offsets: pl.Array[TP_SIZE, pl.Tensor[[2, N_HASH_COLS], pl.INT32]],
+    engram_wkv: pl.Array[TP_SIZE, pl.Tensor[[2, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN]],
+    engram_wkv_scale: pl.Array[TP_SIZE, pl.Tensor[[2 * (ENGRAM_K // 32), KV_OUT_LOCAL], pl.FP8E8M0]],
+    engram_weight: pl.Array[TP_SIZE, pl.Tensor[[2, HC_MULT, D], pl.FP32]],
+    hc_attn_fn: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC, HC_DIM], pl.FP32]],
+    hc_attn_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * 3], pl.FP32]],
+    hc_attn_base: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC], pl.FP32]],
+    attn_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16]],
+    wq_a: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, D, Q_LORA], pl.FP8E4M3FN]],
+    wq_a_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), Q_LORA], pl.FP8E8M0]],
+    q_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * Q_LORA], pl.BF16]],
+    wq_b: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN]],
+    wq_b_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * (Q_LORA // MX_GROUP), LOCAL_H * HEAD_DIM], pl.FP8E8M0]],
+    wkv: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN]],
+    wkv_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), HEAD_DIM], pl.FP8E8M0]],
+    kv_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * HEAD_DIM], pl.BF16]],
+    attn_sink: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * LOCAL_H], pl.FP32]],
+    wo_a: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN]],
+    wo_a_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, LOCAL_O_GROUPS * O_GROUP_IN // 32, O_LORA], pl.FP8E8M0]],
+    wo_b: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, LOCAL_O_WIDTH, D], pl.FP8E4M3FN]],
+    wo_b_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // MX_GROUP), D], pl.FP8E8M0]],
+    freqs_cos: pl.Array[TP_SIZE, pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_DIM // 2], pl.FP32]],
+    freqs_sin: pl.Array[TP_SIZE, pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_DIM // 2], pl.FP32]],
+    c2a_index_block_table: pl.Array[TP_SIZE, pl.Tensor[[B_DYN, FWD_C2A_TABLE_DYN], pl.INT32]],
+    c1a_index_block_table: pl.Array[TP_SIZE, pl.Tensor[[B_DYN, FWD_C1A_TABLE_DYN], pl.INT32]],
+    c2a_compressor_wkv: pl.Array[TP_SIZE, pl.Tensor[[C2A_SOURCE_COUNT, D, HEAD_DIM], pl.BF16]],
+    c2a_compressor_wgate: pl.Array[TP_SIZE, pl.Tensor[[C2A_SOURCE_COUNT, D, HEAD_DIM], pl.BF16]],
+    c1a_compressor_wkv: pl.Array[TP_SIZE, pl.Tensor[[D, HEAD_DIM], pl.BF16]],
+    state_block_table: pl.Array[TP_SIZE, pl.Tensor[[B_DYN, 1], pl.INT32]],
+    compressor_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[KV_SOURCE_COUNT * HEAD_DIM], pl.BF16]],
+    index_wk: pl.Array[TP_SIZE, pl.Tensor[[INDEX_SOURCE_COUNT, HEAD_DIM, INDEX_DIM], pl.BF16]],
+    index_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[INDEX_SOURCE_COUNT * INDEX_DIM], pl.BF16]],
+    index_wq_b: pl.Array[TP_SIZE, pl.Tensor[[INDEX_SOURCE_COUNT, Q_LORA, INDEX_H * INDEX_DIM], pl.FP8E4M3FN]],
+    index_wq_b_scale: pl.Array[TP_SIZE, pl.Tensor[[INDEX_SOURCE_COUNT * (Q_LORA // MX_GROUP), INDEX_H * INDEX_DIM], pl.FP8E8M0]],
+    index_weights_proj: pl.Array[TP_SIZE, pl.Tensor[[INDEX_SOURCE_COUNT, D, INDEX_H], pl.BF16]],
+    hc_ffn_fn: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC, HC_DIM], pl.FP32]],
+    hc_ffn_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * 3], pl.FP32]],
+    hc_ffn_base: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC], pl.FP32]],
+    ffn_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * D], pl.BF16]],
+    gate_weight: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D], pl.BF16]],
+    correction_bias: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS], pl.FP32]],
+    routed_w13: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8]],
+    routed_w13_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, D // MX_GROUP * (2 * W2_K)], pl.FP8E8M0]],
+    routed_w2: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8]],
+    routed_w2_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * N_EXPERTS, W2_K // MX_GROUP * D], pl.FP8E8M0]],
+    shared_w1: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER_LOCAL], pl.FP8E4M3FN]],
+    shared_w1_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER_LOCAL], pl.FP8E8M0]],
+    shared_w2: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN]],
+    shared_w2_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * (W2_K // MX_GROUP), D], pl.FP8E8M0]],
+    shared_w3: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER_LOCAL], pl.FP8E4M3FN]],
+    shared_w3_scale: pl.Array[TP_SIZE, pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER_LOCAL], pl.FP8E8M0]],
+    final_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[D], pl.BF16]],
+    lm_head_weight: pl.Array[TP_SIZE, pl.Tensor[[D, VOCAB_PER_TP], pl.BF16]],
+    sampling_temperatures: pl.Array[TP_SIZE, pl.Tensor[[TARGET_ROWS], pl.FP32]],
+    sampling_top_ks: pl.Array[TP_SIZE, pl.Tensor[[TARGET_ROWS], pl.INT32]],
+    sampling_top_ps: pl.Array[TP_SIZE, pl.Tensor[[TARGET_ROWS], pl.FP32]],
+    sampling_seeds: pl.Array[TP_SIZE, pl.Tensor[[TARGET_ROWS], pl.INT32]],
+    draft_table: pl.Array[TP_SIZE, pl.Tensor[[DSPARK_DRAFT_LAYERS, DECODE_BATCH, TABLE_DYN], pl.INT32]],
+    draft_cos: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_ROPE_ROWS_DYN, ROPE_HALF], pl.FP32]],
+    draft_sin: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_ROPE_ROWS_DYN, ROPE_HALF], pl.FP32]],
+    draft_main_proj_weight: pl.Array[TP_SIZE, pl.Tensor[[MAIN_IN, D], pl.FP8E4M3FN]],
+    draft_main_proj_scale: pl.Array[TP_SIZE, pl.Tensor[[MAIN_IN // MX_GROUP, D], pl.FP8E8M0]],
+    draft_main_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[D], pl.BF16]],
+    zero_prefill_tokens: pl.Array[TP_SIZE, pl.Tensor[[B_DYN], pl.INT64]],
+    draft_embedding_weight: pl.Array[TP_SIZE, pl.Tensor[[VOCAB_PER_TP, D], pl.BF16]],
+    draft_hc_attn_fn: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, MIX_HC, HC_DIM], pl.FP32]],
+    draft_hc_attn_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, 3], pl.FP32]],
+    draft_hc_attn_base: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, MIX_HC], pl.FP32]],
+    draft_attn_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D], pl.BF16]],
+    draft_wq_a: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D, Q_LORA], pl.FP8E4M3FN]],
+    draft_wq_a_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, Q_LORA], pl.FP8E8M0]],
+    draft_q_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, Q_LORA], pl.BF16]],
+    draft_wq_b: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN]],
+    draft_wq_b_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0]],
+    draft_wkv: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D, HEAD_DIM], pl.FP8E4M3FN]],
+    draft_wkv_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, HEAD_DIM], pl.FP8E8M0]],
+    draft_kv_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, HEAD_DIM], pl.BF16]],
+    draft_attn_sink: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, LOCAL_H], pl.FP32]],
+    draft_wo_a: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN]],
+    draft_wo_a_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, LOCAL_O_GROUPS * O_GROUP_IN // MX_GROUP, O_LORA], pl.FP8E8M0]],
+    draft_wo_b: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, LOCAL_O_WIDTH, D], pl.FP8E4M3FN]],
+    draft_wo_b_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0]],
+    draft_hc_ffn_fn: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, MIX_HC, HC_DIM], pl.FP32]],
+    draft_hc_ffn_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, 3], pl.FP32]],
+    draft_hc_ffn_base: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, MIX_HC], pl.FP32]],
+    draft_ffn_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D], pl.BF16]],
+    draft_gate_weight: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, DRAFT_EXPERTS, D], pl.BF16]],
+    draft_correction_bias: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, DRAFT_EXPERTS], pl.FP32]],
+    draft_routed_w13: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE * DRAFT_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8]],
+    draft_routed_w13_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE * DRAFT_EXPERTS, D // MX_GROUP * (2 * W2_K)], pl.FP8E8M0]],
+    draft_routed_w2: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, DRAFT_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8]],
+    draft_routed_w2_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE * DRAFT_EXPERTS, W2_K // MX_GROUP * D], pl.FP8E8M0]],
+    draft_shared_w1: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D, MOE_INTER_LOCAL], pl.FP8E4M3FN]],
+    draft_shared_w1_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, MOE_INTER_LOCAL], pl.FP8E8M0]],
+    draft_shared_w2: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, W2_K, D], pl.FP8E4M3FN]],
+    draft_shared_w2_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, W2_K // MX_GROUP, D], pl.FP8E8M0]],
+    draft_shared_w3: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D, MOE_INTER_LOCAL], pl.FP8E4M3FN]],
+    draft_shared_w3_scale: pl.Array[TP_SIZE, pl.Tensor[[DRAFT_WEIGHT_BANK_SIZE, D // MX_GROUP, MOE_INTER_LOCAL], pl.FP8E8M0]],
+    markov_final_norm_weight: pl.Array[TP_SIZE, pl.Tensor[[D], pl.BF16]],
+    markov_lm_head_weight: pl.Array[TP_SIZE, pl.Tensor[[D, VOCAB_PER_TP], pl.BF16]],
+    markov_markov_w1: pl.Array[TP_SIZE, pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16]],
+    markov_markov_w2: pl.Array[TP_SIZE, pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16]],
+    markov_confidence_weight: pl.Array[TP_SIZE, pl.Tensor[[1, D + MARKOV_RANK], pl.FP32]],
+    state_tokens: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH, STATE_TOKEN_WIDTH], pl.INT64]]],
+    state_meta: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH, REJECTION_STATE_META_WIDTH], pl.INT32]]],
+    window_cache_pool: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[FWD_ORI_BLOCKS_DYN, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]]],
+    compressed_cache_pool: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[FWD_CMP_BLOCKS_DYN, COMPRESSED_POOL_UNIT_ROWS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]]],
+    index_cache_pool: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[FWD_INDEX_BLOCKS_DYN, COMPRESSED_POOL_UNIT_ROWS, 1, INDEX_DIM // 2], pl.UINT8]]],
+    index_cache_scale_pool: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[FWD_INDEX_BLOCKS_DYN, COMPRESSED_POOL_UNIT_ROWS, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]]],
+    state_cache_pool: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[FWD_STATE_BLOCKS_DYN, STATE_CAPACITY, STATE_WIDTH], pl.FP32]]],
+    draft_window_cache: pl.InOut[pl.Array[TP_SIZE, pl.Tensor[[DSPARK_DRAFT_LAYERS, ORI_BLOCKS_DYN, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]]],
+    active_widths: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]]],
+    x_hc: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[PADDED_ROWS, HC_MULT, D], pl.FP32]]],
+    pre_mix: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[PADDED_ROWS, HC_MULT], pl.FP32]]],
+    position_ids: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[PADDED_ROWS], pl.INT32]]],
+    request_ids: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[PADDED_ROWS], pl.INT32]]],
+    window_slots: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[PADDED_ROWS], pl.INT64]]],
+    window_indices: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[PADDED_ROWS, WINDOW], pl.INT32]]],
+    c2a_slots: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[PADDED_ROWS], pl.INT64]]],
+    c1a_slots: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[PADDED_ROWS], pl.INT64]]],
+    query_starts: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH + 1], pl.INT32]]],
+    target_hidden_padded: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[T_DYN, DSPARK_MAIN_IN], pl.BF16]]],
+    target_sampled_ids: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[TARGET_ROWS, SAMPLED_IDS_PAD], pl.INT32]]],
+    accepted_ids: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH, DECODE_SEQ], pl.INT32]]],
+    accepted_counts: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]]],
+    num_sampled: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]]],
+    last_sampled: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT64]]],
+    anchor_ids: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT64]]],
+    first_query_positions: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]]],
+    context_slots: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DSPARK_DRAFT_LAYERS, DECODE_BATCH * DECODE_SEQ], pl.INT64]]],
+    context_rope_cos: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH * DECODE_SEQ, ROPE_HALF], pl.FP32]]],
+    context_rope_sin: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH * DECODE_SEQ, ROPE_HALF], pl.FP32]]],
+    query_rope_cos: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH * DSPARK_QUERY_WIDTH, ROPE_HALF], pl.FP32]]],
+    query_rope_sin: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH * DSPARK_QUERY_WIDTH, ROPE_HALF], pl.FP32]]],
+    draft_head_hidden: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH, D], pl.BF16]]],
+    draft_ids: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.INT32]]],
+    confidences: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[B_DYN, DSPARK_QUERY_WIDTH], pl.FP32]]],
+    committed: pl.Out[pl.Array[TP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]]],
 ):
     """Run one complete recurrent DSpark L2 per rank."""
-    target_window_table.bind_dynamic(2, WINDOW_TABLE_DYN)
-    target_c2a_table.bind_dynamic(2, FWD_C2A_TABLE_DYN)
-    target_c1a_table.bind_dynamic(2, FWD_C1A_TABLE_DYN)
-    target_hidden_padded.bind_dynamic(1, T_DYN)
-    freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
-    freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
-    window_cache_pool.bind_dynamic(1, FWD_ORI_BLOCKS_DYN)
-    compressed_cache_pool.bind_dynamic(1, FWD_CMP_BLOCKS_DYN)
-    index_cache_pool.bind_dynamic(1, FWD_INDEX_BLOCKS_DYN)
-    index_cache_scale_pool.bind_dynamic(1, FWD_INDEX_BLOCKS_DYN)
-    c2a_index_block_table.bind_dynamic(1, B_DYN)
-    c2a_index_block_table.bind_dynamic(2, FWD_C2A_TABLE_DYN)
-    c1a_index_block_table.bind_dynamic(1, B_DYN)
-    c1a_index_block_table.bind_dynamic(2, FWD_C1A_TABLE_DYN)
-    state_block_table.bind_dynamic(1, B_DYN)
-    state_cache_pool.bind_dynamic(1, FWD_STATE_BLOCKS_DYN)
-    draft_table.bind_dynamic(3, TABLE_DYN)
-    draft_cos.bind_dynamic(1, DRAFT_ROPE_ROWS_DYN)
-    draft_sin.bind_dynamic(1, DRAFT_ROPE_ROWS_DYN)
-    zero_prefill_tokens.bind_dynamic(1, B_DYN)
-    draft_window_cache.bind_dynamic(2, ORI_BLOCKS_DYN)
-    draft_head_hidden.bind_dynamic(1, B_DYN)
-    draft_ids.bind_dynamic(1, B_DYN)
-    confidences.bind_dynamic(1, B_DYN)
     engram_kv_buf = pld.alloc_window_buffer([ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
     engram_signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     mesh_window_buf = pld.alloc_window_buffer([MESH_WINDOW_ROWS, D], dtype=pl.BF16)
@@ -744,17 +720,18 @@ def decode_fwd_lowlat(
     markov_logits_done_buf = pld.alloc_window_buffer([DSPARK_QUERY_WIDTH * TP_SIZE, 1], dtype=pl.INT32)
     target_winners_buf = pld.alloc_window_buffer([TARGET_ROWS * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
     markov_winners_buf = pld.alloc_window_buffer([DSPARK_QUERY_WIDTH * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
-    for rank in pl.range(pld.world_size()):
-        engram_kv_window = pld.window(engram_kv_buf, [ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
-        engram_signal = pld.window(engram_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
-        mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-        mesh_signal = pld.window(mesh_signal_buf, [MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
-        sampling_logits_window = pld.window(sample_logits_buffer, [PADDED_ROWS, VOCAB], dtype=pl.BF16)
-        sampling_logits_done = pld.window(sample_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        markov_logits_window = pld.window(markov_logits_window_buf, [LOGIT_ROWS, VOCAB], dtype=pl.BF16)
-        markov_logits_done = pld.window(markov_logits_done_buf, [DSPARK_QUERY_WIDTH * TP_SIZE, 1], dtype=pl.INT32)
-        target_winners = pld.window(target_winners_buf, [TARGET_ROWS * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
-        markov_winners = pld.window(markov_winners_buf, [DSPARK_QUERY_WIDTH * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
+    engram_kv_window = pld.window(engram_kv_buf, [ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
+    engram_signal = pld.window(engram_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
+    mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
+    mesh_signal = pld.window(mesh_signal_buf, [MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
+    sampling_logits_window = pld.window(sample_logits_buffer, [PADDED_ROWS, VOCAB], dtype=pl.BF16)
+    sampling_logits_done = pld.window(sample_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+    markov_logits_window = pld.window(markov_logits_window_buf, [LOGIT_ROWS, VOCAB], dtype=pl.BF16)
+    markov_logits_done = pld.window(markov_logits_done_buf, [DSPARK_QUERY_WIDTH * TP_SIZE, 1], dtype=pl.INT32)
+    target_winners = pld.window(target_winners_buf, [TARGET_ROWS * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
+    markov_winners = pld.window(markov_winners_buf, [DSPARK_QUERY_WIDTH * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
+    with pld.spmd(TP_SIZE):
+        rank = pld.rank_idx()
         decode_fwd_rank(
             slot_ids[rank], generations[rank], target_embedding_weight[rank], target_window_table[rank],
             target_c2a_table[rank], target_c1a_table[rank],
@@ -802,7 +779,6 @@ def decode_fwd_lowlat(
             context_rope_cos[rank], context_rope_sin[rank],
             query_rope_cos[rank], query_rope_sin[rank],
             draft_head_hidden[rank], draft_ids[rank], confidences[rank], committed[rank], rank,
-            device=rank,
         )
 
 
@@ -907,7 +883,8 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
     for name, param in inspect.signature(entry._func).parameters.items():
         if name in ("engram_scales", "engram_payload"):
             continue
-        ann = param.annotation
+        array = param.annotation
+        ann = array.dtype
         if name in aliases:
             source = specs[aliases[name]]
             specs[name] = TensorSpec(name, source.shape, source.dtype, init_value=source.init_value, resident="stacked")
@@ -916,6 +893,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, greedy
         dtype = _torch_dtype(ann.dtype)
         if ann.layout == pl.NZ:
             shape = block_nz_shape(shape, dtype)
+        shape = [array.extent, *shape]
         value = initial.get(name)
         if name == "draft_window_cache" or (start_pos > 2 and name in ("window_cache_pool", "compressed_cache_pool")):
             def cache_init(shape=tuple(shape), compressed=name == "compressed_cache_pool"):

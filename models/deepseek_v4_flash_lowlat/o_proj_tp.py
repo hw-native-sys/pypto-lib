@@ -457,11 +457,11 @@ def o_proj_tp_test(
 @pl.jit.host
 def l3_o_proj_tp(
     o_packed: pl.Tensor[[N_RANKS, O_GROUPS * T, O_GROUP_IN], pl.BF16],
-    wo_a_shard: pl.Tensor[[N_RANKS, GROUPS_PER_RANK, O_LORA, O_GROUP_IN], pl.BF16],
-    wo_b_shard: pl.Tensor[[N_RANKS, GROUPS_PER_RANK, D, O_LORA], pl.INT8],
+    wo_a_shard: pl.Array[N_RANKS, pl.Tensor[[GROUPS_PER_RANK, O_LORA, O_GROUP_IN], pl.BF16]],
+    wo_b_shard: pl.Array[N_RANKS, pl.Tensor[[GROUPS_PER_RANK, D, O_LORA], pl.INT8]],
     wo_b_scale: pl.Tensor[[N_RANKS, D], pl.FP32],
-    l2_evict: pl.Tensor[[N_RANKS, EVICT_BLOCKS, EVICT_PER_BLOCK], pl.INT8],
-    l2_evict_sink: pl.Tensor[[N_RANKS, EVICT_BLOCKS, EVICT_CHUNK], pl.INT8],
+    l2_evict: pl.Array[N_RANKS, pl.Tensor[[EVICT_BLOCKS, EVICT_PER_BLOCK], pl.INT8]],
+    l2_evict_sink: pl.Array[N_RANKS, pl.Tensor[[EVICT_BLOCKS, EVICT_CHUNK], pl.INT8]],
     attn_out: pl.Out[pl.Tensor[[N_RANKS, T, D], pl.BF16]],
 ):
     reduce_window_buf = pld.alloc_window_buffer([REDUCE_WINDOW_ROWS, D], dtype=pl.FP32)
@@ -527,11 +527,11 @@ def o_proj_tp_reuse_test(
 def l3_o_proj_tp_reuse(
     o_packed: pl.Tensor[[N_RANKS, O_GROUPS * T, O_GROUP_IN], pl.BF16],
     o_packed_epoch2: pl.Tensor[[N_RANKS, O_GROUPS * T, O_GROUP_IN], pl.BF16],
-    wo_a_shard: pl.Tensor[[N_RANKS, GROUPS_PER_RANK, O_LORA, O_GROUP_IN], pl.BF16],
-    wo_b_shard: pl.Tensor[[N_RANKS, GROUPS_PER_RANK, D, O_LORA], pl.INT8],
+    wo_a_shard: pl.Array[N_RANKS, pl.Tensor[[GROUPS_PER_RANK, O_LORA, O_GROUP_IN], pl.BF16]],
+    wo_b_shard: pl.Array[N_RANKS, pl.Tensor[[GROUPS_PER_RANK, D, O_LORA], pl.INT8]],
     wo_b_scale: pl.Tensor[[N_RANKS, D], pl.FP32],
-    l2_evict: pl.Tensor[[N_RANKS, EVICT_BLOCKS, EVICT_PER_BLOCK], pl.INT8],
-    l2_evict_sink: pl.Tensor[[N_RANKS, EVICT_BLOCKS, EVICT_CHUNK], pl.INT8],
+    l2_evict: pl.Array[N_RANKS, pl.Tensor[[EVICT_BLOCKS, EVICT_PER_BLOCK], pl.INT8]],
+    l2_evict_sink: pl.Array[N_RANKS, pl.Tensor[[EVICT_BLOCKS, EVICT_CHUNK], pl.INT8]],
     attn_out: pl.Out[pl.Tensor[[N_RANKS, T, D], pl.BF16]],
     attn_out_epoch2: pl.Out[pl.Tensor[[N_RANKS, T, D], pl.BF16]],
 ):

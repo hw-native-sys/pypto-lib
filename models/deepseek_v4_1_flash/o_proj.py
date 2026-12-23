@@ -443,9 +443,8 @@ def o_proj_fused_m128_cube(
         pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, stage, core_type=pl.KernelType.AIC)
     pl.system.wait_intra_block(15, pipe=pl.PipeType.MTE1)
     pl.system.wait_intra_block(31, pipe=pl.PipeType.MTE1)
-    # Drain PIPE_FIX stores to GM before kernel exit.
-    pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
-    pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+    # Drain all AIC pipes before returning to the calendar loop.
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return mid, ms, y
 
 
@@ -1065,9 +1064,8 @@ def o_proj_fused_m256_cube(
     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 5, core_type=pl.KernelType.AIC)
     pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
     pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 5, core_type=pl.KernelType.AIC)
-    # Drain PIPE_FIX stores to GM before kernel exit.
-    pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
-    pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+    # Drain all AIC pipes before returning to the calendar loop.
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return mid, ms, y
 
 
@@ -1533,9 +1531,8 @@ def o_proj_fused_tail_cube(
     # Publish the last GM store to both vector lanes of this worker.
     pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
     pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
-    # Drain PIPE_FIX stores to GM before kernel exit.
-    pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
-    pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+    # Drain all AIC pipes before returning to the calendar loop.
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return mid, ms, y
 
 
@@ -2513,9 +2510,8 @@ def _o_proj_prefill_cube(
         if joined:
             pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
             pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
-        # FIX-to-M protects accumulator reuse, but only FIX-to-S delays task completion.
-        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
-        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+        # Drain all AIC pipes before returning to the calendar loop.
+        pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return mid, ms, y
 
 
