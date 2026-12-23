@@ -8,8 +8,9 @@
 // -----------------------------------------------------------------------------------------------------------
 #include "config.hpp"
 
-// One full wave contains 192 independent heads. The two workspace
-// halves alternate between producing and consuming the projected rows.
+// One wave handles two tiles of 128 or 256 rows. The two ring slots
+// alternate between producing and consuming the projected rows.
+constexpr int FullGrid = 32;
 constexpr int Wave = 2, RingRows = 2 * Wave * M;
 constexpr int InputTiles = 4 * P / (2 * D) + 2, OutputTiles = Hidden / (2 * D);
 static_assert(P % (2 * D) == 0 && Hidden % (2 * D) == 0);
@@ -112,7 +113,7 @@ __aicore__ inline void vector_wave(int first, int count, int capacity, __gm__ fl
                                    __gm__ BF *pool, __gm__ int *ids, __gm__ int *accepted, __gm__ BF *g,
                                    __gm__ BF *beta, __gm__ float *log_a, __gm__ float *bias, __gm__ float *state,
                                    __gm__ half *u, __gm__ half *key, __gm__ float *decay, __gm__ BF *gate,
-                                   __gm__ float *norm, __gm__ BF *gated, float lower, float eps) {
+                                   __gm__ float *norm, __gm__ BF *gated, float lower, float eps, int ring_rows) {
     // A single worker owns a complete (request, head). Two private
     // 120 KiB regions let it load the next checkpoint during the scan.
     constexpr int N = 120 * 1024;
@@ -129,7 +130,7 @@ __aicore__ inline void vector_wave(int first, int count, int capacity, __gm__ fl
         int slot = ids[batch], n = accepted[batch];
         bool live = slot > 0 && slot <= capacity && n >= 0 && n <= S;
         int row = batch * S;
-        int local = row % RingRows;
+        int local = row % ring_rows;
         int off = local * P + head * D;
         int record = row * P + head * D;
         int bank = (task / workers) & 1;
@@ -229,6 +230,7 @@ __aicore__ inline void vector_wave(int first, int count, int capacity, __gm__ fl
 constexpr int PanelWorkers = 7;
 constexpr int ProjectionWorkers = 4 * PanelWorkers;
 constexpr int InputWorkers = ProjectionWorkers + 4;
+static_assert(InputWorkers == FullGrid);
 static_assert(P == (PanelWorkers - 1) * 112 + 96);
 
 template <int Rows, class T>
@@ -269,23 +271,25 @@ __aicore__ inline void full_input(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, 
     }
 }
 
-template <int Cols>
+template <int Cols, int Height = M>
 __aicore__ inline void input_tile(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, __gm__ BF *wb, __gm__ BF *wbeta,
                                   __gm__ BF *wg, __gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate,
                                   int first, int job) {
+    constexpr int Window = 2 * Wave * Height;
     constexpr int QKV = 3 * P / Cols, Side = P / Cols, Tiles = QKV + Side + 2;
-    int tile = job % Tiles, row = (first + job / Tiles) * M;
+    int tile = job % Tiles, row = (first + job / Tiles) * Height;
     auto in = x + row * Hidden;
-    int local = row % RingRows;
+    int local = row % Window;
     if (tile < QKV)
-        project_input<Cols>(in, wqkv, raw + local * 3 * P, 3 * P, tile);
+        project_input<Cols, Height>(in, wqkv, raw + local * 3 * P, 3 * P, tile);
     else if (tile < QKV + Side)
-        project_input<Cols>(in, wg, gate + local * P, P, tile - QKV);
+        project_input<Cols, Height>(in, wg, gate + local * P, P, tile - QKV);
     else if (tile == QKV + Side) {
-        project_input<D, M, true, BF>(in, wa, nullptr, D, 0, wb);
-        decay_b(g + local * P);
-    } else
-        project_input<16>(in, wbeta, beta + local * 16, 16, 0);
+        // A and beta use a single activation panel. Reserve the last
+        // job of this group for the preceding wave's output tiles.
+        project_input<D + 16, Height, true, BF>(in, wa, nullptr, D + 16, 0, wb, wbeta, beta + local * 16);
+        decay_b<Height>(g + local * P);
+    }
 }
 #endif
 
@@ -312,7 +316,13 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
     __gm__ half *k, __gm__ float *d_out, __gm__ int32_t *ids, __gm__ int32_t *accepted, __gm__ float *a_log,
     __gm__ float *bias, __gm__ BF *out, __gm__ BF *scratch, float lower, float eps, int groups) {
 
-    int rows = groups * M < RingRows ? groups * M : RingRows;
+    // Use larger M only for complete four-group waves. Partial waves
+    // and devices with fewer Cube cores use the 128-row scheduler.
+    const bool tall = get_block_num() == FullGrid && groups >= 16 && (groups % 4) == 0;
+    const int factor = tall ? 2 : 1;
+    const int height = M * factor, ring_rows = 2 * Wave * height;
+    groups /= factor;
+    int rows = groups * height < ring_rows ? groups * height : ring_rows;
     auto raw = (__gm__ float *)scratch;
     auto g = scratch + rows * 6 * P;
     auto beta = g + rows * P;
@@ -334,14 +344,16 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
         int tasks = active * (split ? 4 * H + 2 : InputTiles);
         int job = id;
         // Use the extra Cube workers only when they have no simultaneous output.
-        if (output < 0 && workers == InputWorkers && active > 0) {
+        if (!tall && output < 0 && workers == InputWorkers && active > 0) {
             if (active == 1)
                 full_input<M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id);
             else
                 full_input<2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id);
         } else {
             for (; job < tasks; job += workers) {
-                if (split)
+                if (tall)
+                    input_tile<2 * D, 2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job);
+                else if (split)
                     input_tile<D>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job);
                 else
                     input_tile<2 * D>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job);
@@ -352,16 +364,17 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
             int total = count * OutputTiles;
 
             // With enough spare workers, stream groups of adjacent output
-            // columns. The narrow decay and beta projections finish first.
-            // Give them part of the output while QKV and gate finish.
+            // columns. Reuse the shared decay and beta worker once
+            // the narrow projection has completed.
             int extra = workers - tasks;
             if (active > 0 && active == count && !split && extra >= active * 2) {
-                // A block has 28 output tiles. Balance the two short
-                // input jobs with the workers that have no input tile.
-                constexpr int ForDecay = 3, ForBeta = 5;
-                constexpr int Begin = ForDecay + ForBeta;
+                // One output tile follows the shared decay job. The
+                // reserved worker and two more workers take nine each.
+                constexpr int ForDecay = 1, ForOutput = 9;
+                constexpr int Begin = ForDecay + ForOutput;
                 constexpr int Left = OutputTiles - Begin;
                 static_assert(Left > 0);
+
                 int group = 0, column = 0, length = 0;
                 if (id < tasks) {
                     group = id / InputTiles;
@@ -370,7 +383,7 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
                         length = ForDecay;
                     else if (tile == InputTiles - 1) {
                         column = ForDecay;
-                        length = ForBeta;
+                        length = ForOutput;
                     }
                 } else {
                     int rank = id - tasks;
@@ -381,12 +394,19 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
                     length = Begin + (index + 1) * Left / slots - column;
                 }
                 if (length) {
-                    int row = (output + group) * M;
-                    output_strip(gated + (row % RingRows) * P, wo, out + row * Hidden, column, length);
+                    int row = (output + group) * height;
+                    if (tall)
+                        output_strip<2 * M>(gated + (row % ring_rows) * P, wo, out + row * Hidden, column, length);
+                    else
+                        output_strip<M>(gated + (row % ring_rows) * P, wo, out + row * Hidden, column, length);
                 }
             } else if (!active && workers >= OutputTiles) {
-                if (id < OutputTiles)
-                    last_projection(gated, wo, out, output, count, id, wave == rounds);
+                if (id < OutputTiles) {
+                    if (tall)
+                        last_projection<2 * M>(gated, wo, out, output, count, id, wave == rounds);
+                    else
+                        last_projection<M>(gated, wo, out, output, count, id, wave == rounds);
+                }
             } else {
                 // 'job' is the first unassigned item in this worker's
                 // input stride. Continue the stride through the output.
@@ -402,13 +422,15 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
 #elif defined(__DAV_VEC__)
         if (current >= 0 && current < groups) {
             int count = groups - current < Wave ? groups - current : Wave;
-            vector_wave<false>(current * TP, count * TP, groups * TP, raw, filter, pool, ids, accepted, g, beta,
-                               a_log, bias, state, u, k, d_out, gate, norm, gated, lower, eps);
+            vector_wave<false>(current * TP * factor, count * TP * factor, groups * TP * factor, raw, filter, pool,
+                               ids, accepted, g, beta, a_log, bias, state, u, k, d_out, gate, norm, gated, lower,
+                               eps, ring_rows);
         }
         if (wave == 0) {
             int count = groups - input < Wave ? groups - input : Wave;
-            vector_wave<true>(input * TP, count * TP, groups * TP, raw, filter, pool, ids, accepted, g, beta, a_log,
-                              bias, state, u, k, d_out, gate, norm, gated, lower, eps);
+            vector_wave<true>(input * TP * factor, count * TP * factor, groups * TP * factor, raw, filter, pool,
+                              ids, accepted, g, beta, a_log, bias, state, u, k, d_out, gate, norm, gated, lower,
+                              eps, ring_rows);
         }
 #endif
         if (wave + 1 < rounds + 2)

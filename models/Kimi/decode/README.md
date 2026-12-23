@@ -32,21 +32,30 @@ operator with larger gathered batches. A single binary handles integer
 
 ## Kernel schedule
 
-A wave covers up to 32 gathered requests. Cube prepares the input
-projections for one wave and projects the local output from two waves
-earlier. In parallel, Vector consumes the intervening wave. Two scratch
-regions alternate across these handoffs.
+A single mixed kernel selects the tile height from the number of
+requests and the physical worker count. A wave has two tiles. With 32
+Cube workers, at least 16 requests per rank and a multiple of four
+requests per rank, each tile spans 256 rows. This processes 64 gathered
+requests in one wave. Other cases use 128 rows per tile and handle
+up to 32 gathered requests in one wave.
 
-On a 32-Cube grid the first input waves have 21 QKV workers, seven
-gate workers and two workers each for decay and beta. Each group of
-seven workers owns 768 columns. For a 128-row input this is six
-112-column tiles and one 96-column tile. For 256 rows, pairs of
-workers split both rows and columns to reduce redundant reads.
+Cube prepares the input for one wave and projects the gated output
+from two waves earlier. Vector consumes the intervening wave. The two
+scratch regions alternate across these handoffs. `scratch_shape` allows
+up to 1024 rows for both regions together.
 
-Once the local output is ready, narrow input workers share its tiles
-with workers that have no input tile. The final two output waves
-reuse a resident output weight panel. Smaller grids distribute the
-same projections by striding over the available worker count.
+Before the first output, the 128-row path on 32 cores dedicates 21
+workers to QKV, seven to the gate, and two each to decay and beta.
+With one tile, seven workers process six 112-column strips and a final
+96-column strip. With two tiles, the first six workers split the rows
+and each processes 224 columns.
+
+The 256-row path and steady waves share each activation panel between
+decay A and beta. FIX writes beta to the workspace and the BF16
+bottleneck to L1 for the expansion. In a full steady wave on 32 cores,
+the bottleneck worker takes one output tile after the expansion. Three
+other workers take nine tiles each. The final two waves keep output
+weights resident in L1. Smaller grids distribute jobs by worker stride.
 
 For each request and head, Vector computes all eight key and query
 products with the incoming checkpoint. Two lower triangular matrices

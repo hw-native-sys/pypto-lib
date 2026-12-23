@@ -42,11 +42,13 @@ BF = torch.bfloat16
 def scratch_shape(batch):
     """Reserve two waves of FP32 QKV, BF16 decay, beta, gate and gated output.
 
+    Each wave contains at most four TP16 groups. The device chooses
+    its actual height using the request count and available workers.
     Decay's 128-column bottleneck is exchanged directly through L1.
     Input projections and the preceding scan use opposite halves of the
     buffer. The earlier wave's output occupies disjoint channels.
     """
-    return min(batch, 4 * TP) * STEPS, 9 * P + 16
+    return min(batch, 8 * TP) * STEPS, 9 * P + 16
 
 
 class Replay(NamedTuple):
