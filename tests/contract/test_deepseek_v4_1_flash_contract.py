@@ -56,6 +56,30 @@ def _real_pypto():
     return importlib.util.find_spec("pypto") is not None
 
 
+@pytest.mark.skipif(not _real_pypto(), reason="Kernel restore imports PyPTO")
+def test_a5_loader_explains_unsupported_layout_before_importing_a2_config():
+    _run("""
+        import json
+        import tempfile
+        from pathlib import Path
+
+        import pytest
+        from dspark_kernel import load_dspark_kernel
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for layout, digest, message in (
+                ("banked", None, "--routed-w13-layout native_w13"),
+                ("banked", "pinned", "--routed-w13-layout native_w13"),
+                ("native_w13", None, "pinned manifest digest"),
+            ):
+                pointer = {"platform": "a5", "routed_w13_layout": layout}
+                (root / "kernel.json").write_text(json.dumps(pointer))
+                with pytest.raises(ValueError, match=message):
+                    load_dspark_kernel(root, root / "scratch", "decode", native_w13_sha256=digest)
+    """)
+
+
 @pytest.mark.skipif(not _real_pypto(), reason="Needs actual JIT annotations")
 @pytest.mark.parametrize("layout", ["banked", "native_w13"])
 def test_rank_signature_and_pinned_layout(layout):
