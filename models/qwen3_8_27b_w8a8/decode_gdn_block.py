@@ -119,7 +119,7 @@ def build_kernel(batch: int, head_tile: int = HEAD_TILE, inline: bool = False, a
     delta, _ = decode_delta_rule.build_kernel(head_tile=head_tile, heads=H, key_heads=HG)
     op_out = decode_projection.build_kernel("out_proj", m, inline=True, config=config)
     norm = (gated_rmsnorm.build_fanned_bf16_kernel(m, inline=True, heads=H) if GATED_NORM_FANNED
-            else gated_rmsnorm.gdn_gated_rmsnorm_bf16)
+            else gated_rmsnorm.build_bf16_kernel(H, inline=True))
 
     @(pl.jit.inline if inline else pl.jit)
     def decode_gdn_block(
