@@ -31,8 +31,7 @@ using OAPipe = TPipe<0, Direction::DIR_C2V, 4096, 2, 2, true>;
 constexpr auto ONE = TileSplitAxis::TILE_NO_SPLIT;
 
 __aicore__ inline void sync_mix() {
-    pipe_barrier(PIPE_ALL);
-    dsb(DSB_DDR);
+    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::Mix>();
 }
 
@@ -68,27 +67,43 @@ __aicore__ inline void load_panel(Mat<K, N>& w, ScaleB<K, N>& sw, __gm__ F8* wei
 }
 
 template <int K>
-__aicore__ inline void load_activation(Mat<16, K>& a, ScaleA<K>& sa, __gm__ F8* x, __gm__ E8* scales) {
+__aicore__ inline void load_activation(Mat<16, K>& a, ScaleA<K>& sa, __gm__ F8* x, __gm__ E8* scales,
+                                       bool scales_first = false) {
     TASSIGN(a, ACT_BASE);
     TASSIGN(sa, SACT_BASE);
     ND<F8, 16, K> gx(x);
     Scale<16, K / 32, Layout::MX_A_ZZ> gs(scales);
-    TLOAD(a, gx);
+    if (!scales_first)
+        TLOAD(a, gx);
     TLOAD(sa, gs);
+    if (scales_first)
+        TLOAD(a, gx);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
 }
 
 // Both projections take eight K steps. L0 MX scale addresses track the operand addresses divided by 16.
 template <int FullK, int K, int N>
 __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, N>& w, ScaleB<FullK, N>& sw,
-                               Acc<N>& acc) {
+                               Acc<N>& acc, bool weight_ready = false) {
     constexpr int A_BYTES = 16 * K;
     constexpr int B_BYTES = K * N;
     static_assert(FullK == 8 * K && K % 64 == 0);
+    static_assert(K % 32 == 0 && N % 32 == 0);
     static_assert(2 * A_BYTES <= 65536 && 2 * B_BYTES <= 65536);
     static_assert(2 * (A_BYTES / 16) <= 4096 && 2 * (B_BYTES / 16) <= 4096);
     static_assert(16 * N * sizeof(float) <= 256 * 1024);
     TASSIGN(acc, 0);
+    if (weight_ready) {
+#pragma unroll
+        for (int s = 0; s < 2; ++s) {
+            Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
+            Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
+            TASSIGN(b, s * B_BYTES);
+            TASSIGN(sb, s * (B_BYTES / 16));
+            TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), s * K, 0);
+            TEXTRACT(sb, sw, s * (K / 32), 0);
+        }
+    }
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     for (int step = 0; step < FullK / K; ++step) {
         int bank = step & 1;
@@ -105,8 +120,10 @@ __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, 
             wait_flag(PIPE_M, PIPE_MTE1, flag);
         TEXTRACT(a, x, 0, step * K);
         TEXTRACT(sa, sx, 0, step * (K / 32));
-        TEXTRACT(b, w, step * K, 0);
-        TEXTRACT(sb, sw, step * (K / 32), 0);
+        if (!weight_ready || step >= 2) {
+            TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), step * K, 0);
+            TEXTRACT(sb, sw, step * (K / 32), 0);
+        }
         set_flag(PIPE_MTE1, PIPE_M, flag);
         wait_flag(PIPE_MTE1, PIPE_M, flag);
         if (step == 0)
@@ -144,14 +161,14 @@ __aicore__ inline void cube(Args args, int worker, int workers, bool fuse_ob, OA
         }
         Mat<16, 4096> x;
         ScaleA<4096> sx;
-        load_activation<4096>(x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES));
+        load_activation<4096>(x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES), (worker & 1) != 0);
         // MTE1 can extract O-A while MTE2 fetches the first O-B panel.
         if (fuse_ob && tile == worker) {
             load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
             set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
         }
         Acc<64> acc;
-        project<4096, 512, 64>(x, sx, wa, sa, acc);
+        project<4096, 512, 64>(x, sx, wa, sa, acc, tile < workers);
         TPUSH<OAPipe, Acc<64>, ONE>(pipe, acc);
     }
     if (!fuse_ob)
@@ -167,9 +184,9 @@ __aicore__ inline void cube(Args args, int worker, int workers, bool fuse_ob, OA
         }
         Mat<16, 1024> x;
         ScaleA<1024> sx;
-        load_activation<1024>(x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B));
+        load_activation<1024>(x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B), (worker & 1) != 0);
         Acc<160> acc;
-        project<1024, 128, 160>(x, sx, wb, sb, acc);
+        project<1024, 128, 160>(x, sx, wb, sb, acc, block < workers);
         ND<bfloat16_t, 16, 160, 5120> out(data<bfloat16_t>(args, PARTIAL) + block * 160);
         TSTORE(out, acc);
     }

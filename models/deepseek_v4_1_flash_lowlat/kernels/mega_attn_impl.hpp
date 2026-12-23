@@ -836,7 +836,8 @@ __aicore__ inline void load_panel(Mat<K, N>& w, ScaleB<K, N>& sw, __gm__ F8* wei
 }
 
 template <int K, int Base = ACT_BASE, int ScaleBase = SACT_BASE, int LiveRows = 16>
-__aicore__ inline void load_activation(Mat<16, K>& a, ScaleA<K>& sa, __gm__ F8* x, __gm__ E8* scales) {
+__aicore__ inline void load_activation(Mat<16, K>& a, ScaleA<K>& sa, __gm__ F8* x, __gm__ E8* scales,
+                                       bool scales_first = false) {
     TASSIGN(a, Base);
     TASSIGN(sa, ScaleBase);
     // The fused paths use at most eight rows. Retain the 16-row NZ pitch
@@ -845,24 +846,42 @@ __aicore__ inline void load_activation(Mat<16, K>& a, ScaleA<K>& sa, __gm__ F8* 
     TASSIGN(live, Base);
     ND<F8, LiveRows, K> gx(x);
     Scale<16, K / 32, Layout::MX_A_ZZ> gs(scales);
-    TLOAD(live, gx);
+    // Alternate payload and scale issue order across adjacent clusters to reduce L2 contention.
+    if (!scales_first)
+        TLOAD(live, gx);
     TLOAD(sa, gs);
+    if (scales_first)
+        TLOAD(live, gx);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
 }
 
 // L0 MX scale addresses track the operand addresses divided by 16.
 template <int FullK, int K, int N>
 __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, N>& w, ScaleB<FullK, N>& sw,
-                               Acc<N>& acc) {
+                               Acc<N>& acc, bool weight_ready = false) {
     constexpr int A_BYTES = 16 * K;
     constexpr int B_BYTES = K * N;
     // K640 x N64 and K320 x N128 each occupy 40 KiB of L0B.
     constexpr int Banks = B_BYTES > 32768 ? 1 : 2;
+    constexpr int PreloadSteps = FullK / K < Banks ? FullK / K : Banks;
     static_assert(FullK % K == 0 && K % 64 == 0);
     static_assert(Banks * A_BYTES <= 65536 && Banks * B_BYTES <= 65536);
     static_assert(Banks * (A_BYTES / 16) <= 4096 && Banks * (B_BYTES / 16) <= 4096);
     static_assert(16 * N * sizeof(float) <= 256 * 1024);
+    static_assert(K % 32 == 0 && N % 32 == 0);
     TASSIGN(acc, 0);
+    if (weight_ready) {
+        // Pre-stage initial L0B banks from resident L1 weights while activation MTE2 is in flight.
+#pragma unroll
+        for (int s = 0; s < PreloadSteps; ++s) {
+            Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
+            Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
+            TASSIGN(b, s * B_BYTES);
+            TASSIGN(sb, s * (B_BYTES / 16));
+            TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), s * K, 0);
+            TEXTRACT(sb, sw, s * (K / 32), 0);
+        }
+    }
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     for (int step = 0; step < FullK / K; ++step) {
         int bank = step % Banks;
@@ -879,10 +898,11 @@ __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, 
             wait_flag(PIPE_M, PIPE_MTE1, flag);
         TEXTRACT(a, x, 0, step * K);
         TEXTRACT(sa, sx, 0, step * (K / 32));
-        // K and N are aligned and the destination contains full B8 fractals.
-        static_assert(K % 32 == 0 && N % 32 == 0);
-        TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), step * K, 0);
-        TEXTRACT(sb, sw, step * (K / 32), 0);
+        if (!weight_ready || step >= PreloadSteps) {
+            // K and N are aligned and the destination contains full B8 fractals.
+            TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), step * K, 0);
+            TEXTRACT(sb, sw, step * (K / 32), 0);
+        }
         set_flag(PIPE_MTE1, PIPE_M, flag);
         wait_flag(PIPE_MTE1, PIPE_M, flag);
         if (step == 0)
@@ -949,9 +969,10 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
         }
         Mat<16, 4096> x;
         ScaleA<4096> sx;
-        load_activation<4096, ACT_BASE, SACT_BASE, LiveRows>(x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES));
+        load_activation<4096, ACT_BASE, SACT_BASE, LiveRows>(
+            x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES), (worker & 1) != 0);
         Acc<64> acc;
-        project<4096, 512, 64>(x, sx, wa, sa, acc);
+        project<4096, 512, 64>(x, sx, wa, sa, acc, tile < workers);
         using LiveAcc = Tile<TileType::Acc, float, 16, 64, BLayout::ColMajor, LiveRows, 64, SLayout::RowMajor, 1024>;
         LiveAcc live;
         TASSIGN(live, 0);
@@ -969,9 +990,10 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
         }
         Mat<16, 1024> x;
         ScaleA<1024> sx;
-        load_activation<1024, ACT_BASE, SACT_BASE, LiveRows>(x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B));
+        load_activation<1024, ACT_BASE, SACT_BASE, LiveRows>(
+            x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B), (worker & 1) != 0);
         Acc<160> acc;
-        project<1024, 128, 160>(x, sx, wb, sb, acc);
+        project<1024, 128, 160>(x, sx, wb, sb, acc, block < workers);
         ND<bfloat16_t, 16, 160, 5120> out(data<bfloat16_t>(args, PARTIAL) + block * 160);
         TSTORE(out, acc);
     }
@@ -1066,7 +1088,11 @@ struct NoIdleGather {
     __aicore__ static inline void run(Args, int, int) {}
 };
 
-template <class OnIdleGather = NoIdleGather, bool KvReady = false, int LiveRows = 16>
+struct NoIdleOA {
+    __aicore__ static inline void run(Args, int, int) {}
+};
+
+template <class OnIdleGather = NoIdleGather, bool KvReady = false, int LiveRows = 16, class OnIdleOA = NoIdleOA>
 __aicore__ inline void vector_project(Args args, int worker, int workers) {
     int lane = get_sub_block_id(args);
     int rows = args[TOKENS];
@@ -1101,7 +1127,7 @@ __aicore__ inline void vector_project(Args args, int worker, int workers) {
     }
     sync_mix();
 
-    // Phase 2. Lane 0 consumes the unsplit O-A accumulator.
+    // Phase 2. Lane 0 consumes the unsplit O-A accumulator while lane 1 is free for idle work.
     ProjectionPipe<LiveRows> pipe(nullptr, 0, 0);
     wait_intra_block(PIPE_MTE3, 14);
     if (lane == 0) {
@@ -1113,6 +1139,8 @@ __aicore__ inline void vector_project(Args args, int worker, int workers) {
             quantize<1024, LiveRows>(acc, data<int8_t>(args, QUANT), data<uint8_t>(args, SCALES_B), tile);
             TFREE<ProjectionPipe<LiveRows>, ONE>(pipe);
         }
+    } else {
+        OnIdleOA::run(args, worker, lane);
     }
     sync_mix();
 }

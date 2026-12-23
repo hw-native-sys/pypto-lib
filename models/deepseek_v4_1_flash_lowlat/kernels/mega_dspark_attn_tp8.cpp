@@ -92,7 +92,8 @@ static_assert(PROB_L1 + 3 * 16 * 64 * 2 <= 512 * 1024);
 static_assert(SCORE_UB + 3 * 4 * 64 * 4 <= PROB_UB && PROB_UB + 3 * 5 * 64 * 2 <= STATE_UB);
 static_assert(STATE_UB + 3 * 64 * 4 <= SLOTS_UB && SLOTS_UB + 192 * 4 <= SINK_UB);
 static_assert(SINK_UB + 8 * 4 <= VALUE_UB && RESULT_UB + 4 * 512 * 2 <= 240 * 1024);
-using QBPipe = TPipe<0, Direction::DIR_C2V, 8192, 2, 2, true>;
+static_assert(PROB_L1 + 3 * 16 * 64 * 2 <= WOB_BASE_LO);
+using QBPipe = TPipe<0, Direction::DIR_C2V, 4096, 2, 2, true>;
 
 #if defined(__DAV_CUBE__)
 constexpr int QKV_X_BASE = 337920;
@@ -115,19 +116,23 @@ __aicore__ inline void preload(Args args, Arg weight, Arg scale, int panel) {
 }
 
 template <int FullK, int K, int N, int Base, class Pipe, int WeightBase = 0>
-__aicore__ inline void project_panel(Args args, Field input, Field scales) {
+__aicore__ inline void project_panel(Args args, int worker, Field input, Field scales) {
     Mat<FullK, N> w;
     ScaleB<FullK, N> sw;
     TASSIGN(w, WeightBase);
     TASSIGN(sw, WeightBase + FullK * N);
     Mat<16, FullK> x;
     ScaleA<FullK> sx;
-    load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(
+        x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
     Acc<N> acc;
-    project<FullK, K, N>(x, sx, w, sw, acc);
+    project<FullK, K, N>(x, sx, w, sw, acc, true);
     // Each projection drains its local pipe before the next phase reuses its flags.
     Pipe pipe(nullptr, 0, 0);
-    TPUSH<Pipe, Acc<N>, ONE>(pipe, acc);
+    using LiveAcc = Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 8, N, SLayout::RowMajor, 1024>;
+    LiveAcc live;
+    TASSIGN(live, 0);
+    TPUSH<Pipe, LiveAcc, ONE>(pipe, live);
 }
 
 __aicore__ inline void reuse_cube(Args args, int worker, int active) {
@@ -152,7 +157,7 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
     sync_mix();
 
     if (worker < 28) {
-        project_panel<5120, 512, 64, QKV_X_BASE, OAPipe>(args, X, SX);
+        project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>>(args, worker, X, SX);
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         preload<1280, 128, 4096>(args, WQB, SQB, worker);
@@ -162,9 +167,9 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
     sync_mix();
 
     if (worker < 28)
-        project_panel<1280, 256, 128, QB_X_BASE, QBPipe>(args, QB_X, QB_SX);
+        project_panel<1280, 256, 128, QB_X_BASE, QBPipe>(args, worker, QB_X, QB_SX);
     else
-        project_panel<1280, 256, 128, QB_X_HC_BASE, QBPipe, WQB_HC_BASE>(args, QB_X, QB_SX);
+        project_panel<1280, 256, 128, QB_X_HC_BASE, QBPipe, WQB_HC_BASE>(args, worker, QB_X, QB_SX);
     sync_mix();
     set_ctrl(saved);
 }
@@ -177,9 +182,9 @@ static_assert(47104 + 2 * 256 * 2 <= 240 * 1024 && 10240 + 5120 * 4 <= 240 * 102
 static_assert(NUM_BASE + 16 * 64 * 2 <= COS_BASE && SIN_BASE + 16 * 32 * 4 <= MERGED_BASE);
 
 template <int N, class Pipe>
-__aicore__ inline void pop_projection(Vec<BF, 16, N>& rounded) {
+__aicore__ inline void pop_projection(Vec<BF, 8, N>& rounded) {
     Pipe pipe(nullptr, 0, 0);
-    Vec<float, 16, N> acc;
+    Vec<float, 8, N> acc;
     TPOP<Pipe, decltype(acc), ONE>(pipe, acc);
     TASSIGN(rounded, 16384);
     TCVT(rounded, acc, RoundMode::CAST_RINT, SaturationMode::OFF);
@@ -187,34 +192,50 @@ __aicore__ inline void pop_projection(Vec<BF, 16, N>& rounded) {
 }
 
 __aicore__ inline void store_qkv(Args args, int worker, int active) {
-    Vec<BF, 16, 64> rounded;
-    pop_projection<64, OAPipe>(rounded);
+    Vec<BF, 8, 64> rounded;
+    pop_projection<64, ProjectionPipe<8>>(rounded);
     if (worker < 20) {
         Vec<float, 1, 16> sums;
         TASSIGN(sums, 18432);
         querySquaresVF<decltype(rounded), decltype(sums)>(sums.data(), rounded.data(), active);
         computed();
-        store_vec<BF, 16, 64, 1280>(data<BF>(args, Q_PROJ) + worker * 64, rounded);
+        store_vec<BF, 8, 64, 1280>(data<BF>(args, Q_PROJ) + worker * 64, rounded);
         store_vec<float, 1, 16>(data<float>(args, Q_SQ) + worker * 16, sums);
     } else {
         computed();
-        store_vec<BF, 16, 64, 512>(data<BF>(args, KV_PROJ) + (worker - 20) * 64, rounded);
+        store_vec<BF, 8, 64, 512>(data<BF>(args, KV_PROJ) + (worker - 20) * 64, rounded);
     }
 }
 
-__aicore__ inline void query_norm_quant(Args args, int worker, int active) {
-    int col = worker * 128;
-    Vec<BF, 16, 128> source, normalized;
+__aicore__ inline void query_norm_quant(Args args, int strip, int active) {
+    // 20-way 64-column strips emit single-pair MX_A_ZZ exponents directly without a scale transpose.
+    const int col = strip * 64;
+    Vec<BF, 16, 64> source, normalized;
     Vec<float, 20, 16> sums;
-    Vec<BF, 1, 128> gamma;
-    load_vec<BF, 16, 128, 1280>(source, 0, data<BF>(args, Q_PROJ) + col);
-    load_vec<float, 20, 16>(sums, 4096, data<float>(args, Q_SQ));
-    load_vec<BF, 1, 128>(gamma, 5632, data<BF>(args, Q_NORM) + col);
-    TASSIGN(normalized, 6144);
+    Vec<BF, 1, 64> gamma;
+    TASSIGN(source, 0);
+    if (active > 0) {
+        Tile<TileType::Vec, BF, 16, 64, BLayout::RowMajor, -1, 64> live(active);
+        TASSIGN(live, 0);
+        load_rows<BF, 64, 1280>(live, data<BF>(args, Q_PROJ) + col, active);
+    }
+    load_vec<float, 20, 16>(sums, 2048, data<float>(args, Q_SQ));
+    load_vec<BF, 1, 64>(gamma, 3584, data<BF>(args, Q_NORM) + col);
+    TASSIGN(normalized, 4096);
     loaded();
     queryNormVF<decltype(source), decltype(sums), decltype(gamma)>(
         normalized.data(), source.data(), sums.data(), gamma.data(), active);
-    quantize_norm<1280, 6144>(args, col, QB_X, QB_SX);
+    Vec<int8_t, 16, 64> packed;
+    Vec<BF, 1, 32> maximum, scale;
+    Tile<TileType::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 32> exponents;
+    TASSIGN(packed, 6144);
+    TASSIGN(maximum, 7168);
+    TASSIGN(scale, 7424);
+    TASSIGN(exponents, 7680);
+    TQUANT<1, MxQuantAlg::OcpMxFp8E4M3>(packed, normalized, &exponents, &maximum, &scale);
+    computed();
+    store_vec<int8_t, 16, 64, 1280>(data<int8_t>(args, QB_X) + col, packed);
+    store_vec<uint8_t, 1, 32>(data<uint8_t>(args, QB_SX) + strip * 32, exponents);
 }
 
 __aicore__ inline void publish_window_row(Args args, int row, int active) {
@@ -247,13 +268,13 @@ __aicore__ inline void publish_window_row(Args args, int row, int active) {
 }
 
 __aicore__ inline void query_rope(Args args, int worker) {
-    Vec<BF, 16, 128> rounded;
+    Vec<BF, 8, 128> rounded;
     pop_projection<128, QBPipe>(rounded);
     if (worker % 4 == 3) {
-        Vec<float, 16, 32> cos, sin;
-        Vec<BF, 16, 64> tail;
-        load_vec<float, 16, 32>(cos, 20480, data<float>(args, COSINE));
-        load_vec<float, 16, 32>(sin, 22528, data<float>(args, SINE));
+        Vec<float, 8, 32> cos, sin;
+        Vec<BF, 8, 64> tail;
+        load_vec<float, 8, 32>(cos, 20480, data<float>(args, COSINE));
+        load_vec<float, 8, 32>(sin, 22528, data<float>(args, SINE));
         TASSIGN(tail, 24576);
         loaded();
         queryRopeVF<decltype(rounded), decltype(cos), decltype(tail)>(
@@ -261,7 +282,7 @@ __aicore__ inline void query_rope(Args args, int worker) {
         TINSERT(rounded, tail, 0, 64);
     }
     computed();
-    store_vec<BF, 16, 128, 4096>(data<BF>(args, QUERY) + worker * 128, rounded);
+    store_vec<BF, 8, 128, 4096>(data<BF>(args, QUERY) + worker * 128, rounded);
 }
 
 template <class Streams, class Mix, class Row>
@@ -486,24 +507,21 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
     // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::AIVOnly>();
 
-    if (lane == 0 && worker < 10)
+    if (lane == 0 && worker < 20)
         query_norm_quant(args, worker, active);
+    else if (lane == 1 && worker < active)
+        publish_window_row(args, worker, active);
     sync_mix();
 
     if (lane == 0)
         query_rope(args, worker);
-    else if (lane == 1 && worker < active)
-        publish_window_row(args, worker, active);
     sync_mix();
 }
 
 __aicore__ inline void sinkhorn_job(Args args, int job) {
     const auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, 60));
-    if (job < 2)
-        packed_sinkhorn<6>(args, job * 6);
-    else
-        packed_sinkhorn<4>(args, 12);
+    packed_sinkhorn<4>(args, job * 4);
     set_ctrl(saved);
 }
 
@@ -562,15 +580,23 @@ __aicore__ inline void stage_keys(Args args, int v) {
     TASSIGN(raw, 256);
     TASSIGN(decoded, 2048);
     static_assert(256 + 3 * 544 <= 2048 && 2048 + 3 * 512 * 2 <= 240 * 1024);
-    for (int i = 0; i < 3; ++i) {
-        const int64_t slot = ids.GetValue(i);
-        Vec<uint8_t, 1, 544> line;
-        TASSIGN(line, 256 + i * 544);
-        if (slot >= 0) {
-            ND<uint8_t, 1, 544> gm(data<uint8_t>(args, WINDOW) + slot * 544);
-            TLOAD(line, gm);
-        } else {
-            TEXPANDS(line, uint8_t{0});
+    const int64_t s0 = ids.GetValue(0);
+    const int64_t s1 = ids.GetValue(1);
+    const int64_t s2 = ids.GetValue(2);
+    if (s0 >= 0 && s1 == s0 + 1 && s2 == s0 + 2) {
+        ND<uint8_t, 3, 544> gm(data<uint8_t>(args, WINDOW) + s0 * 544);
+        TLOAD(raw, gm);
+    } else {
+        for (int i = 0; i < 3; ++i) {
+            const int64_t slot = ids.GetValue(i);
+            Vec<uint8_t, 1, 544> line;
+            TASSIGN(line, 256 + i * 544);
+            if (slot >= 0) {
+                ND<uint8_t, 1, 544> gm(data<uint8_t>(args, WINDOW) + slot * 544);
+                TLOAD(line, gm);
+            } else {
+                TEXPANDS(line, uint8_t{0});
+            }
         }
     }
     loaded();
@@ -804,7 +830,7 @@ __aicore__ inline void draft_vector(Args args, int worker, int active) {
     sync_mix();
     if (worker < active)
         attend_draft(args, worker, lane);
-    else if (v >= 60 && v < 63)
+    else if (v >= 60 && v < 64)
         sinkhorn_job(args, v - 60);
     sync_mix();
 
@@ -847,10 +873,8 @@ __aicore__ inline void send_heads(int ub, int l0c) {
     TINSERT<decltype(dst), Live, AccToVecMode::DualModeSplitM>(dst, src, 0, 0);
 }
 
-__aicore__ inline void attention_cube(Args args, int token) {
-    gather::QLoad<512> query(8);
-    TASSIGN(query, QUERY_L1);
-    load_rows<BF, 512, 512>(query, data<BF>(args, QUERY) + token * 4096, 8);
+__aicore__ inline void attention_cube(Args args) {
+    // Query was preloaded into QUERY_L1 during stage_keys and drained by sync_mix.
     gather::Mat<16, 512> padded;
     TASSIGN(padded, QUERY_L1);
     gather::KVTile kv[3];
@@ -941,23 +965,30 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
     TASSIGN(sa, SWA_BASE);
     TASSIGN(wb, worker < 16 ? WOB_BASE_LO : WOB_BASE_HI);
     TASSIGN(sb, worker < 16 ? SWB_BASE_LO : SWB_BASE_HI);
+    // Overlap all WOB[0..31], WOA[active..15], and QUERY[0..active-1] preloads with stage_keys.
+    // On active attention workers, WOB at WOB_BASE_LO (270336) is disjoint from KEY/QUERY/PROB L1.
+    if (worker < active) {
+        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
+        gather::QLoad<512> query(8);
+        TASSIGN(query, QUERY_L1);
+        load_rows<BF, 512, 512>(query, data<BF>(args, QUERY) + worker * 4096, 8);
+    } else if (worker < 16) {
+        load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
+        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
+    } else {
+        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
+    }
     sync_mix();
 
     if (worker < active) {
         set_ctrl(sbitset0(get_ctrl(), 51));
-        attention_cube(args, worker);
+        attention_cube(args);
         set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
-    } else if (worker >= 16) {
-        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
-    } else if (worker >= DRAFT_T) {
-        load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
     }
     sync_mix();
 
-    if (worker < DRAFT_T)
+    if (worker < active)
         load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
-    if (worker < 16)
-        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
     sync_mix();
 
     OAPipe pipe(nullptr, 0, 0);
@@ -966,18 +997,20 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
     if (worker < 16) {
         Mat<16, 4096> x;
         ScaleA<4096> sx;
-        load_activation<4096, ACT_BASE, SACT_BASE, 8>(x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES));
+        load_activation<4096, ACT_BASE, SACT_BASE, 8>(
+            x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES), (worker & 1) != 0);
         Acc<64> acc;
-        project<4096, 512, 64>(x, sx, wa, sa, acc);
+        project<4096, 512, 64>(x, sx, wa, sa, acc, true);
         TPUSH<OAPipe, Acc<64>, ONE>(pipe, acc);
     }
     sync_mix();
 
     Mat<16, 1024> x;
     ScaleA<1024> sx;
-    load_activation<1024, ACT_BASE, SACT_BASE, 8>(x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B));
+    load_activation<1024, ACT_BASE, SACT_BASE, 8>(
+        x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B), (worker & 1) != 0);
     Acc<160> acc;
-    project<1024, 128, 160>(x, sx, wb, sb, acc);
+    project<1024, 128, 160>(x, sx, wb, sb, acc, true);
     ND<BF, 16, 160, 5120> out(data<BF>(args, OUT) + worker * 160);
     TSTORE(out, acc);
     set_ctrl(saved);

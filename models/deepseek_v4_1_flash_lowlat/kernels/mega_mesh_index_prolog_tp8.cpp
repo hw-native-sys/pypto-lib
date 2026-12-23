@@ -75,16 +75,17 @@ __aicore__ inline void preload(Args args, Arg weight, Arg scale, int panel) {
 }
 
 template <int FullK, int K, int N, int Base, class Pipe>
-__aicore__ inline void project_panel(Args args, Field input, Field scales) {
+__aicore__ inline void project_panel(Args args, int worker, Field input, Field scales) {
     Mat<FullK, N> w;
     ScaleB<FullK, N> sw;
     TASSIGN(w, 0);
     TASSIGN(sw, FullK * N);
     Mat<16, FullK> x;
     ScaleA<FullK> sx;
-    load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(
+        x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
     Acc<N> acc;
-    project<FullK, K, N>(x, sx, w, sw, acc);
+    project<FullK, K, N>(x, sx, w, sw, acc, true);
     // Scope the pipe to this phase. Lane 0 consumes flag 0 before the next mixed barrier.
     Pipe pipe(nullptr, 0, 0);
     TPUSH<Pipe, Acc<N>, ONE>(pipe, acc);
@@ -99,7 +100,7 @@ __aicore__ inline void preload_panels(Args args, int block, Arg weight, Arg scal
     preload<FullK, N, Width, PanelBytes<FullK, N>>(args, weight, scale, block * 2 + 1);
 }
 
-template <int FullK, int K, int N>
+template <int FullK, int K, int N, bool Preloaded = false>
 __aicore__ inline void project_panels(Mat<16, FullK>& x, ScaleA<FullK>& sx) {
     Mat<FullK, N> w0, w1;
     ScaleB<FullK, N> sw0, sw1;
@@ -111,7 +112,7 @@ __aicore__ inline void project_panels(Mat<16, FullK>& x, ScaleA<FullK>& sx) {
     Acc<N> acc;
     Vec<float, 16, N> dst;
     TASSIGN(dst, QB_ACC);
-    project<FullK, K, N>(x, sx, w0, sw0, acc);
+    project<FullK, K, N>(x, sx, w0, sw0, acc, Preloaded);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     TMOV<decltype(dst), Acc<N>, AccToVecMode::SingleModeVec0>(dst, acc);
     set_intra_block(PIPE_FIX, 0);
@@ -122,21 +123,22 @@ __aicore__ inline void project_panels(Mat<16, FullK>& x, ScaleA<FullK>& sx) {
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-    project<FullK, K, N>(x, sx, w1, sw1, acc);
+    project<FullK, K, N>(x, sx, w1, sw1, acc, false);
     TMOV<decltype(dst), Acc<N>, AccToVecMode::SingleModeVec1>(dst, acc);
     set_intra_block(PIPE_FIX, 16);
 }
 
 template <int FullK, int K, int N, int Width>
-__aicore__ inline void panels_preloaded(Args args, Field input, Field scales) {
+__aicore__ inline void panels_preloaded(Args args, int worker, Field input, Field scales) {
     constexpr int Base = 2 * PanelBytes<FullK, N>;
     static_assert(N == 128 && Width == 32 * N);
     static_assert(Base + 16 * (FullK + FullK / 32) <= 512 * 1024);
     Mat<16, FullK> x;
     ScaleA<FullK> sx;
     // sync_mix drained both panel loads. The activation signals the first project.
-    load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
-    project_panels<FullK, K, N>(x, sx);
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(
+        x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
+    project_panels<FullK, K, N, true>(x, sx);
 }
 
 // Overlap the second weight load with the first MMADs on workers busy through phase two.
@@ -150,7 +152,7 @@ __aicore__ inline void panels(Args args, int block, Field input, Field scales, A
     preload<FullK, N, Width>(args, weight, scale, block * 2);
     load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
     preload<FullK, N, Width, PanelBytes<FullK, N>>(args, weight, scale, block * 2 + 1);
-    project_panels<FullK, K, N>(x, sx);
+    project_panels<FullK, K, N, false>(x, sx);
 }
 
 // Four consecutive NZ accumulators appear as one [16,64] tile to FIX.
@@ -226,9 +228,9 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active) {
     sync_mix(); // Both BF16 and MXFP8 normalized inputs are ready.
 
     if (worker < 20) {
-        project_panel<5120, 512, 64, QKV_X_BASE, OAPipe>(args, X, SX);
+        project_panel<5120, 512, 64, QKV_X_BASE, OAPipe>(args, worker, X, SX);
     } else if (worker < 28) {
-        project_panel<5120, 640, 64, QKV_X_BASE, OAPipe>(args, X, SX);
+        project_panel<5120, 640, 64, QKV_X_BASE, OAPipe>(args, worker, X, SX);
         if (worker < 22) {
             // KV and the BF16 projection reuse L1, L0A/B and L0C.
             set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
@@ -250,9 +252,9 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active) {
     sync_mix(); // Q-B inputs, preloaded weights, the window and HC partials are ready.
 
     if (worker < 16)
-        panels_preloaded<1280, 320, 128, 4096>(args, QB_X, QB_SX);
+        panels_preloaded<1280, 320, 128, 4096>(args, worker, QB_X, QB_SX);
     else if (preload_index)
-        panels_preloaded<1280, 256, 128, 4096>(args, QB_X, QB_SX);
+        panels_preloaded<1280, 256, 128, 4096>(args, worker, QB_X, QB_SX);
     else
         panels<1280, 256, 128, 4096>(args, worker - 16, QB_X, QB_SX, INDEX_WQB, INDEX_SQB);
     set_ctrl(saved);
@@ -531,11 +533,8 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
         publish_window_row(args, v - 20, active);
     sync_mix();
 
-    if (v >= 60 && v < 63) {
-        if (v < 62)
-            packed_sinkhorn<6>(args, (v - 60) * 6);
-        else
-            packed_sinkhorn<4>(args, 12);
+    if (v >= 60 && v < 64) {
+        packed_sinkhorn<4>(args, (v - 60) * 4);
         pipe_barrier(PIPE_ALL);
     }
     if (worker < 16) {

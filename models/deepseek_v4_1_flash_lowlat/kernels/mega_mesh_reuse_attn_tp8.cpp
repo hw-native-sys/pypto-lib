@@ -85,19 +85,20 @@ __aicore__ inline void preload(Args args, Arg weight, Arg scale, int panel) {
 }
 
 template <int FullK, int K, int N, int Base, class Pipe, int WeightBase = 0>
-__aicore__ inline void project_panel(Args args, Field input, Field scales) {
+__aicore__ inline void project_panel(Args args, int worker, Field input, Field scales) {
     Mat<FullK, N> w;
     ScaleB<FullK, N> sw;
     TASSIGN(w, WeightBase);
     TASSIGN(sw, WeightBase + FullK * N);
     Mat<16, FullK> x;
     ScaleA<FullK> sx;
-    load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(
+        x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
     Acc<N> acc;
-    project<FullK, K, N>(x, sx, w, sw, acc);
+    project<FullK, K, N>(x, sx, w, sw, acc, true);
     // Drain the local pipe's free credit before gather reuses the intra-block flags.
     Pipe pipe(nullptr, 0, 0);
-    // Q-A, KV and Q-B each have up to six live rows.
+    // Q-A, KV and Q-B each have up to eight live rows.
     using LiveAcc = Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 8, N, SLayout::RowMajor, 1024>;
     LiveAcc live;
     TASSIGN(live, 0);
@@ -126,7 +127,7 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
     sync_mix();
 
     if (worker < 28) {
-        project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>>(args, X, SX);
+        project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>>(args, worker, X, SX);
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         preload<1280, 128, 4096>(args, WQB, SQB, worker);
@@ -135,7 +136,7 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
     }
     sync_mix();
 
-    project_panel<1280, 256, 128, QB_X_BASE, QBPipe>(args, QB_X, QB_SX);
+    project_panel<1280, 256, 128, QB_X_BASE, QBPipe>(args, worker, QB_X, QB_SX);
     sync_mix();
     set_ctrl(saved);
 }
@@ -275,22 +276,16 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
     sync_mix();
 }
 
-__aicore__ inline void sinkhorn_job(Args args, int job) {
-    const auto saved = get_ctrl();
-    set_ctrl(sbitset0(saved, 60));
-    if (job < 2)
-        packed_sinkhorn<6>(args, job * 6);
-    else
-        packed_sinkhorn<4>(args, 12);
-    set_ctrl(saved);
-}
-
-constexpr int SINKHORN_START = 30;
-struct GatherSinkhorn {
-    __aicore__ static inline void run(Args args, int worker, int lane) {
-        const int job = (worker - SINKHORN_START) * 2 + lane;
-        if (job >= 0 && job < 3)
-            sinkhorn_job(args, job);
+// Run four 64-byte-aligned Sinkhorn strips on idle lane-1 AIVs during O-A so both K=5
+// and K=7 hide Sinkhorn completely behind O-A instead of extending past O-B.
+struct OASinkhorn {
+    __aicore__ static inline void run(Args args, int worker, int) {
+        if (worker < 4) {
+            const auto saved = get_ctrl();
+            set_ctrl(sbitset0(saved, 60));
+            packed_sinkhorn<4>(args, worker * 4);
+            set_ctrl(saved);
+        }
     }
 };
 #endif
@@ -314,10 +309,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_ctrl(sbitset1(get_ctrl(), 60));
     set_mask_norm();
     set_vector_mask(-1, -1);
-    // INV_RMS and MIXES are published before Gather, which writes only PARTS.
-    vector_project<GatherSinkhorn, true, 8>(args, worker, 32);
-    if (active * PART_COUNT > SINKHORN_START && get_sub_block_id(args) == 1 && worker < 3)
-        sinkhorn_job(args, worker);
+    // INV_RMS and MIXES are published before Gather; O-A leaves lane 1 free for Sinkhorn.
+    vector_project<NoIdleGather, true, 8, OASinkhorn>(args, worker, 32);
 #endif
     pipe_barrier(PIPE_ALL);
 }
