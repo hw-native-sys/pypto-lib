@@ -113,6 +113,38 @@ __aicore__ inline void advance(__ubuf__ float *prev, __ubuf__ float *decay, __ub
         }
     }
 }
+
+// Produce both forms of the next carry directly from the update.
+// The matrix path reads NZ BF16. The decay path reads the same rounded
+// values widened to FP32. Only the final carry stays in full precision.
+template <int Rows>
+__aicore__ inline void advance_pack(__ubuf__ float *current, __ubuf__ float *factors, __ubuf__ float *change,
+                                    __ubuf__ BF *packed) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        auto full = pset_b16(PAT_ALL);
+        vector_f32 decay[2];
+        vlds(decay[0], factors, 0, NORM);
+        vlds(decay[1], factors, 64, NORM);
+        for (uint16_t i = 0; i < static_cast<uint16_t>(Rows); ++i) {
+            vector_bf16 q[2], p, tmp;
+#pragma unroll
+            for (uint16_t j = 0; j < 2; ++j) {
+                vector_f32 x, y;
+                vlds(x, current, i * Dim + j * 64, NORM);
+                vlds(y, change, i * Dim + j * 64, NORM);
+                vmula(y, x, decay[j], all);
+                vcvt(q[j], y, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(y, q[j], all, PART_EVEN);
+                vsts(y, current, i * Dim + j * 64, NORM_B32, all);
+            }
+            vdintlv(p, tmp, q[0], q[1]);
+            auto ptr = (__ubuf__ uint16_t *)packed + i * 16;
+            vsstb((vector_u16 &)p, ptr, uint32_t((Rows + 1) << 16), full, POST_UPDATE);
+        }
+    }
+}
+
 #endif
 
 // Split value rows across mixed workers. Both vector lanes send their
@@ -164,22 +196,58 @@ __aicore__ inline void recurse(__gm__ BF *qg, __gm__ BF *kg, __gm__ BF *u, __gm_
         fetch<Chunk, Dim>(stage + K, kg + pos, Width, n);
         set_flag(PIPE_MTE2, PIPE_MTE1, ev);
         wait_flag(PIPE_MTE2, PIPE_MTE1, ev);
+
+        // W and Q occupy 16 KiB each in L0A. The causal matrix and
+        // transposed delta need at most 8 KiB each. In L0B, keep the
+        // incoming state resident for the correction and the output.
+        static_assert(V <= 64 && Dim == 128 && Chunk == 64);
+        auto aw = (__ca__ uint16_t *)0;
+        auto aq = (__ca__ uint16_t *)16384;
+        auto am = (__ca__ uint16_t *)32768;
+        auto ad = (__ca__ uint16_t *)40960;
+        auto bs = (__cb__ uint16_t *)0;
+        auto bd = (__cb__ uint16_t *)16384;
+        auto bk = (__cb__ uint16_t *)32768;
+        // Retire the previous chunk's operands before loading W and Q.
+        // Both transfers can proceed while Vector prepares the carry.
+        if (chunk)
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
+        load_cbuf_to_ca(aw, l1(stage + W), 0, 0, Chunk / 16, Dim / 16, Chunk / 16, Chunk / 16, false);
+        if constexpr (!Summary)
+            load_cbuf_to_ca(aq, l1(stage + Q), 0, 0, Chunk / 16, Dim / 16, Chunk / 16, Chunk / 16, false);
         join<PIPE_MTE1>(0);
-        product<Chunk, V, Dim>(Corr, stage + W, State);
+        load_cbuf_to_cb(bs, l1(State), 0, 0, V / 16, Dim / 16, V / 16, V / 16, false);
+        sync<PIPE_MTE1, PIPE_M>();
+        mad((__cc__ float *)Corr, (__ca__ BF *)aw, (__cb__ BF *)bs, Chunk, Dim, V, 0, false, false, true);
         to_vec<Chunk, V, 2>(Fix, Corr);
         both<PIPE_FIX>(1);
-        if constexpr (!Summary)
-            product<Chunk, V, Dim>(Output, stage + Q, State);
-        join<PIPE_MTE1>(2);
         if constexpr (!Summary) {
-            product<Chunk, V, Chunk, false, true>(Output, stage + A, Delta, false);
-            publish<Chunk, V>(out + pos + vbase, Output, Width, n);
+            if (chunk)
+                wait_flag(PIPE_FIX, PIPE_M, EVENT_ID3);
+            mad((__cc__ float *)Output, (__ca__ BF *)aq, (__cb__ BF *)bs, Chunk, Dim, V, 0, false, false, true);
+            load_cbuf_to_ca(am, l1(stage + A), 0, 0, Chunk / 16, Chunk / 16, Chunk / 16, Chunk / 16, false);
         }
-        product<V, Dim, Chunk, true, true>(Update, Delta, stage + K);
+        load_cbuf_to_cb(bk, l1(stage + K), 0, 0, Chunk / 16, Dim / 16, Chunk / 16, Dim / 16, true);
         if (chunk + 2 < count)
             set_flag(PIPE_MTE1, PIPE_MTE2, ev);
+        join<PIPE_MTE1>(2);
+        load_cbuf_to_ca(ad, l1(Delta), 0, 0, Chunk / 16, V / 16, Chunk / 16, V / 16, true);
+        if constexpr (!Summary)
+            load_cbuf_to_cb(bd, l1(Delta), 0, 0, Chunk / 16, V / 16, Chunk / 16, V / 16, true);
+        sync<PIPE_MTE1, PIPE_M>();
+        // Send the update back first so Vector can pack the next state
+        // while Cube finishes the causal output and Fixpipe writes it.
+        mad((__cc__ float *)Update, (__ca__ BF *)ad, (__cb__ BF *)bk, V, Chunk, Dim, 0, false, false, true);
         to_vec<V, Dim>(Fix, Update);
         both<PIPE_FIX>(3);
+        if constexpr (!Summary) {
+            mad((__cc__ float *)Output, (__ca__ BF *)am, (__cb__ BF *)bd, Chunk, Chunk, V, 0, false, false, false);
+            publish<Chunk, V>(out + pos + vbase, Output, Width, n);
+            if (chunk + 1 < count)
+                set_flag(PIPE_FIX, PIPE_M, EVENT_ID3);
+        }
+        if (chunk + 1 < count)
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID3);
 #elif defined(__DAV_VEC__)
         auto factors = ub<float>(Factors + slot * 16384);
         auto values = ub<BF>(Values + slot * 16384);
@@ -188,7 +256,8 @@ __aicore__ inline void recurse(__gm__ BF *qg, __gm__ BF *kg, __gm__ BF *u, __gm_
         load(factors, decay + part * Dim, 1, Dim, Dim);
         if constexpr (!Linear)
             load(values, u + pos + col, n, R, Width);
-        pack_state<R>(raw, packed, current);
+        if (chunk == 0)
+            pack_state<R>(raw, packed, current);
         sync<PIPE_V, PIPE_MTE3>();
         to_l1(State + lane * R * 32, packed, Dim / 16, R, 1, R);
         set_intra_block(PIPE_MTE3, 0);
@@ -205,7 +274,10 @@ __aicore__ inline void recurse(__gm__ BF *qg, __gm__ BF *kg, __gm__ BF *u, __gm_
         }
         set_intra_block(PIPE_MTE3, 2);
         wait_intra_block(PIPE_V, 3);
-        advance<R>(current, factors, fix, raw);
+        if (chunk + 1 < count)
+            advance_pack<R>(current, factors, fix, packed);
+        else
+            advance<R>(current, factors, fix, raw);
         if (chunk + 2 < count)
             set_flag(PIPE_V, PIPE_MTE2, ev);
 #endif
