@@ -276,19 +276,20 @@ def prefill_c2a_full(
             pl.tensor.dim(wq_b, 1), 0, 128, 256, 128, 32, score_ready,
         )
 
-        _merged = merge_prefill_indices(
-            merged_work, q_window_indices, q_topk_indices, main_offset, kv_token_count,
-        )
-        payload = pl.create_tensor([pl.max(1, kv_token_count), Q_WIDTH], dtype=pl.FP8E4M3FN)
-        scale_rows = pl.max(16, (kv_token_count + 15) // 16 * 16)
-        scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
-        prefill_mla(
-            q, merged_work, kv_work, attn_sink, kv_rope_cos, kv_rope_sin, rope_positions,
-            payload, scales, kv_token_count,
-        )
-        o_proj(
-            payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, kv_token_count, prefill=True,
-        )
+        with pl.graph("prefill_c2a_full_chunk", calendar_hash=kv_token_count):
+            _merged = merge_prefill_indices(
+                merged_work, q_window_indices, q_topk_indices, main_offset, kv_token_count,
+            )
+            payload = pl.create_tensor([pl.max(1, kv_token_count), Q_WIDTH], dtype=pl.FP8E4M3FN)
+            scale_rows = pl.max(16, (kv_token_count + 15) // 16 * 16)
+            scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+            prefill_mla(
+                q, merged_work, kv_work, attn_sink, kv_rope_cos, kv_rope_sin, rope_positions,
+                payload, scales, kv_token_count,
+            )
+            o_proj(
+                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, kv_token_count, prefill=True,
+            )
 
     if kv_token_count < capacity:
         padding_workers = pl.min(capacity - kv_token_count, pl.system.available_aiv_count())

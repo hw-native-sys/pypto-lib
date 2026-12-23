@@ -183,7 +183,7 @@ def prefill_moe(
     shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
     output: pl.Tensor,
     moe_workspace: pld.DistributedTensor, num_tokens: pl.Scalar[pl.INT32],
-    ep_rows: pl.Scalar[pl.INT32], prev_ready: pl.Scalar[pl.TASK_ID],
+    ep_active: pl.Scalar[pl.BOOL], prev_ready: pl.Scalar[pl.TASK_ID],
     payload_offset: pl.constexpr, scale_offset: pl.constexpr,
     capacity: pl.constexpr, local_experts: pl.constexpr,
     active_prefix_only: pl.constexpr,
@@ -209,7 +209,7 @@ def prefill_moe(
 
     ready = pl.system.task_invalid()
     # Locally idle ranks still serve remote experts.
-    if ep_rows > 0:
+    if ep_active:
         with pl.scope():
             rows = pl.min(capacity, pl.min(ffn_rows, pl.tensor.dim(output, 0)))
             active = pl.max(0, pl.min(rows, num_tokens))
@@ -300,7 +300,7 @@ def l2_prefill_megamoe(
         gate_weight, correction_bias,
         routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
         shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-        output, moe_workspace, num_active, VALIDATION_TOKENS, pl.system.task_invalid(),
+        output, moe_workspace, num_active, True, pl.system.task_invalid(),
         payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
         capacity=VALIDATION_TOKENS, local_experts=N_LOCAL_EXPERTS, active_prefix_only=False,
     )

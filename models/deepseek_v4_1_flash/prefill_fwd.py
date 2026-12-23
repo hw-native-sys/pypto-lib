@@ -1015,14 +1015,13 @@ def prefill_fwd(
         elif CP_SIZE == 1 and layer == 20:
             # CP1 decoder rows are in request order. Publish every encoder KV input,
             # but write lazy HC state and both QKV input formats in replay order.
-            with pl.graph("prefill_mega_mhc_replay"):
-                mega_mhc_replay(
-                    moe_output, moe_residual, moe_pre, moe_post, moe_mix,
-                    layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
-                    replay_rows, local_encoder_active, local_active,
-                    attn_residual, attn_pre, attn_post, attn_mix, q_hidden, kv_hidden,
-                    attn_payload, attn_scales,
-                )
+            mega_mhc_replay(
+                moe_output, moe_residual, moe_pre, moe_post, moe_mix,
+                layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                replay_rows, local_encoder_active, local_active,
+                attn_residual, attn_pre, attn_post, attn_mix, q_hidden, kv_hidden,
+                attn_payload, attn_scales,
+            )
             _encoder_ready = prefill_publish_decoder(
                 kv_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
                 compressed_cos, compressed_sin, c1a_compressed_slots, c1a_cache, c1a_index, encoder_count,
@@ -1038,13 +1037,12 @@ def prefill_fwd(
                 # Publish compressed KV from the full encoder rows.
                 encoder_hidden = pl.create_tensor([LOCAL_CAPACITY, D], dtype=pl.BF16)
                 if local_encoder_active > 0:
-                    with pl.graph("prefill_encoder_mhc"):
-                        mega_mhc(
-                            moe_output[:local_encoder_active, :], moe_residual, moe_pre, moe_post, moe_mix,
-                            layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
-                            attn_residual, attn_pre, attn_post, attn_mix, encoder_hidden,
-                            attn_payload, attn_scales,
-                        )
+                    mega_mhc(
+                        moe_output[:local_encoder_active, :], moe_residual, moe_pre, moe_post, moe_mix,
+                        layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                        attn_residual, attn_pre, attn_post, attn_mix, encoder_hidden,
+                        attn_payload, attn_scales,
+                    )
                 _encoder_ready, _encoder_read = prefill_publish_decoder_cp(
                     encoder_hidden, c1a_compressor_wkv, layer_compressor_norm, layer_index_wk, layer_index_norm,
                     compressed_cos, compressed_sin, c1a_compressed_slots, c1a_cache, c1a_index,
@@ -1060,34 +1058,37 @@ def prefill_fwd(
                     cp_group_base, cp_rank, hc_epoch, local_encoder_active, local_active,
                 )
 
-            # Resolve CP at compile time so only CP1 builds the local Reuse graph.
             if CP_SIZE == 1:
                 if cp1_reuse:
                     with pl.scope():
                         if local_active > 0:
-                            prefill_c1a_reuse(
-                                mhc_previous[:local_active, :], mhc_residual, mhc_pre, mhc_post, mhc_mix,
-                                layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
-                                layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
-                                layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink,
-                                layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
-                                history_slots[stage], kv_work, merged_work, compressed_cos, compressed_sin, position_ids[stage],
-                                reuse_slots[stage], active, window_cache[layer],
-                                attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
-                                attn_payload, attn_output, STAGE_REUSE_SLOTS,
-                            )
+                            reuse_previous = mhc_previous[:local_active, :]
+                            reuse_history = history_slots[stage]
+                            reuse_positions = position_ids[stage]
+                            reuse_stage_slots = reuse_slots[stage]
+                            reuse_cache = window_cache[layer]
+                            with pl.graph("prefill_reuse_mhc_attention", calendar_hash=active):
+                                prefill_c1a_reuse(
+                                    reuse_previous, mhc_residual, mhc_pre, mhc_post, mhc_mix,
+                                    layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                                    layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                                    layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink,
+                                    layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+                                    reuse_history, kv_work, merged_work, compressed_cos, compressed_sin,
+                                    reuse_positions, reuse_stage_slots, active, reuse_cache,
+                                    attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
+                                    attn_payload, attn_output, STAGE_REUSE_SLOTS,
+                                )
                         # Replay MoE reads only the valid rows.
                         if mode == 2:
                             zero_bf16_padding(attn_output, active)
             if not cp1_reuse and local_active > 0:
-                # Per-layer graph boundaries reuse A5 calendar notification counters.
-                with pl.graph("prefill_mega_mhc"):
-                    mega_mhc(
-                        mhc_previous[:local_active, :], mhc_residual, mhc_pre, mhc_post, mhc_mix,
-                        layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
-                        attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
-                        attn_payload, attn_scales,
-                    )
+                mega_mhc(
+                    mhc_previous[:local_active, :], mhc_residual, mhc_pre, mhc_post, mhc_mix,
+                    layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                    attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
+                    attn_payload, attn_scales,
+                )
 
         if DSPARK_TARGET_LAYER_IDS[0] <= layer and layer <= DSPARK_LAST_TARGET_LAYER:
             target_column = pl.cast((layer - DSPARK_TARGET_LAYER_IDS[0]) * D, pl.INT32)
@@ -1165,21 +1166,23 @@ def prefill_fwd(
                 )
             last_attention_epoch[0] = window_epoch
 
-        layer_moe_ready = prefill_moe(
-            attn_output, attn_residual, attn_pre, attn_post, attn_mix,
-            layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm,
-            moe_residual, moe_pre, moe_post, moe_mix,
-            layer_gate_weight, layer_gate_bias,
-            layer_routed_w1, layer_routed_w1_scale, layer_routed_w2, layer_routed_w2_scale,
-            layer_routed_w3, layer_routed_w3_scale,
-            layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
-            layer_shared_w3, layer_shared_w3_scale,
-            moe_output, moe_workspace, local_active, moe_rows, prev_ready,
-            payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
-            capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_prefix_only=True,
-        )
         if moe_rows > 0:
-            moe_ready = layer_moe_ready
+            # Keep remote experts active even on ranks with no local query rows.
+            with pl.graph("prefill_moe", calendar_hash=local_active, deps=[prev_ready]) as moe_graph_ready:
+                prefill_moe(
+                    attn_output, attn_residual, attn_pre, attn_post, attn_mix,
+                    layer_ffn_fn, layer_ffn_scale, layer_ffn_base, layer_ffn_norm,
+                    moe_residual, moe_pre, moe_post, moe_mix,
+                    layer_gate_weight, layer_gate_bias,
+                    layer_routed_w1, layer_routed_w1_scale, layer_routed_w2, layer_routed_w2_scale,
+                    layer_routed_w3, layer_routed_w3_scale,
+                    layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
+                    layer_shared_w3, layer_shared_w3_scale,
+                    moe_output, moe_workspace, local_active, True, pl.system.task_invalid(),
+                    payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
+                    capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_prefix_only=True,
+                )
+            moe_ready = moe_graph_ready
 
     decoder_rows = pl.cast(decoder_count, pl.INDEX)
     local_mix = pl.reshape(moe_pre, [LOCAL_CAPACITY, HC_MULT])
@@ -1207,12 +1210,10 @@ def prefill_fwd(
         _prefill_hc_post(moe_output, moe_residual, moe_post, moe_mix, final_hc, local_decoder_active, moe_ready)
 
     if decoder_count > 0:
-        # The graph boundary separates head normalization from the layer calendars.
-        with pl.graph("prefill_head_norm"):
-            hc_head_norm(
-                final_hc[:decoder_rows], final_mix[:decoder_rows],
-                final_norm_weight, hidden_states[:decoder_rows], worker_limit=64,
-            )
+        hc_head_norm(
+            final_hc[:decoder_rows], final_mix[:decoder_rows],
+            final_norm_weight, hidden_states[:decoder_rows], worker_limit=64,
+        )
     # Order the TP-sharded LM-head collective after the final MoE collective on
     # ranks with decoder_count == 0, where _prefill_hc_post and hc_head_norm
     # are skipped and would otherwise leave lm_head without a dependency edge
