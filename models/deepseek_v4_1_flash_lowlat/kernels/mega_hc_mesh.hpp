@@ -8,6 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 #pragma once
 #include "dspark_width.hpp"
+#include "mega_sync.hpp"
 
 #if defined(__DAV_VEC__)
 namespace pto {
@@ -604,6 +605,7 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
             ND<int32_t, 1, 8> dst(completion);
             wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
             TSTORE(dst, stamp);
+            mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
         }
         if (strip >= 7 && strip < 14) {
             int index = strip - 7;
@@ -615,21 +617,30 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
             // Reset even when the same epoch repeats next invocation.
             // A sender must finish the opposite bank before reusing this one.
             st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(flag), 0);
-            dsb(DSB_DDR);
+            mega_sync::aiv_signal_after_scalar<mega_sync::AIV_MESH_READY, EVENT_ID6>();
         } else if (strip == 14) {
             // Preserve the cumulative count expected by unfused
             // exchanges. This bank cannot be reused before all seven
             // receivers have reached the barrier below.
             Signal progress(signals + signalOffset);
             pto::comm::TNOTIFY(progress, 7, pto::comm::NotifyOp::AtomicAdd);
+            mega_sync::aiv_signal_after_scalar<mega_sync::AIV_MESH_READY, EVENT_ID6>();
         }
     } else {
         Signal ready(signals + signalOffset);
         // At K=5 one receiver per pair still polls the shared counter.
-        if (strip == 7)
+        if (strip == 7) {
             pto::comm::TWAIT(ready, ((epoch + 1) / 2) * 7, pto::comm::WaitCmp::GE);
+            mega_sync::aiv_signal_after_scalar<mega_sync::AIV_MESH_READY, EVENT_ID6>();
+        } else if (strip < 7) {
+            mega_sync::aiv_signal_after_scalar<mega_sync::AIV_MESH_READY, EVENT_ID6>();
+        } else {
+            mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
+        }
     }
-    SYNCALL<SyncCoreType::AIVOnly>();
+    // Wait without pipe_barrier(PIPE_ALL) so overlapped residual/coeff MTE2 loads stay in flight.
+    mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_S>();
+    dsb(DSB_DDR);
 
     GlobalTensor<BF, Shape<1, 1, 8, Rows, 256>, pto::Stride<655360, 655360, 81920, 5120, 1>> ranks(
         window + laneRow * 5120 + start * 5120 + col);
@@ -747,6 +758,7 @@ __aicore__ inline void packed_sinkhorn(Args args, int start, __gm__ float* next_
     store_vec<float, R, 16>(packed + 128 + start * 16, comb);
 }
 
+#ifndef MEGA_NO_LEGACY_MESH_NORMALIZE
 __aicore__ inline void mesh_normalize(Args args, int v, int active, __gm__ float* pre, __gm__ float* post,
                                       __gm__ float* comb, __gm__ BF* bf16 = nullptr) {
     if (v < 60) {
@@ -767,7 +779,8 @@ __aicore__ inline void mesh_normalize(Args args, int v, int active, __gm__ float
         TEXPANDS(zero, 0.0f);
         computed();
         store_vec<float, 16, 32>(data<float>(args, MIXES) + (v - 60) * 512, zero);
-        SYNCALL<SyncCoreType::AIVOnly>();
+        mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_MTE3>();
     }
     sync_mix();
 
@@ -776,6 +789,66 @@ __aicore__ inline void mesh_normalize(Args args, int v, int active, __gm__ float
     else if (v == 40)
         compute_inv_rms(args, active);
     sync_mix();
+}
+#endif
+
+// Fine-grained FFTS ticket replacement for mesh_normalize (zero SYNCALL<Mix>, zero SYNCALL<AIVOnly>).
+// Releases RESIDUAL one-way to HC Cubes [HcStart, HcEnd) on LocalResidualFlag while AIVs immediately
+// start normalize() without waiting for cold Cube weight preloads, then releases X/SX one-way to
+// Cubes [NormCubeStart, NormCubeEnd) on LocalNormFlag.
+template <int HcStart, int HcEnd, int NormCubeStart, int NormCubeEnd, int LocalResidualFlag, int LocalNormFlag>
+__aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm__ float* pre, __gm__ float* post,
+                                              __gm__ float* comb, __gm__ BF* bf16 = nullptr) {
+    if (v < 60) {
+        constexpr int workers = 60 / MESH_GROUPS;
+        const int group = v / workers, strip = v % workers;
+        if constexpr (MESH_GROUPS == 4) {
+            if (v < 40)
+                mesh_pair<3>(args, group, strip, pre, post, comb);
+            else
+                mesh_pair<2>(args, group, strip, pre, post, comb);
+        } else {
+            mesh_pair<2>(args, group, strip, pre, post, comb);
+        }
+    } else {
+        Vec<float, 16, 32> zero;
+        TASSIGN(zero, 0);
+        TEXPANDS(zero, 0.0f);
+        computed();
+        store_vec<float, 16, 32>(data<float>(args, MIXES) + (v - 60) * 512, zero);
+        mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_MTE3>();
+    }
+    mega_sync::aiv_signal<mega_sync::AIV_MESH_DONE>();
+    const int worker = v >> 1;
+    const int lane = v & 1;
+    const bool fwd_hc = lane == 0 && worker >= HcStart && worker < HcEnd;
+    if (fwd_hc) {
+        if (v <= 40) {
+            mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_S>();
+            set_intra_block(PIPE_S, LocalResidualFlag);
+        } else {
+            mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
+            set_intra_block(PIPE_MTE3, LocalResidualFlag);
+        }
+    } else if (v <= 40) {
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE2>();
+    } else {
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
+    }
+
+    if (v < 40)
+        normalize(args, v, active, bf16);
+    else if (v == 40)
+        compute_inv_rms(args, active);
+    mega_sync::aiv_signal<mega_sync::AIV_NORM_DONE>();
+    const bool fwd_norm = lane == 0 && worker >= NormCubeStart && worker < NormCubeEnd;
+    if (fwd_norm) {
+        mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE3>();
+        set_intra_block(PIPE_MTE3, LocalNormFlag);
+    } else {
+        mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE2>();
+    }
 }
 #endif
 } // namespace

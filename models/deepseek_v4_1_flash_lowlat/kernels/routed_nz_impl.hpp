@@ -10,6 +10,7 @@
 
 // The three entry points supply their argument indices and FP8 payload offsets.
 #include "dspark_width.hpp"
+#include "mega_sync.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -133,16 +134,29 @@ __aicore__ inline void twin_w13_panels(Args args, int job, int used, int& p0, in
     p1 = ids[s1] * 5 + 4;
 }
 
-__aicore__ inline void publish() {
-    if constexpr (!PRELOADED) {
-        pipe_barrier(PIPE_ALL);
-        dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
-        dsb(DSB_DDR);
-    }
-    SYNCALL<SyncCoreType::Mix>();
-    if constexpr (!PRELOADED)
-        dcci((__gm__ void*)0, cache_line_t::ENTIRE_DATA_CACHE);
-}
+// Fine-grained FFTS and intra-cluster ticket map for routed/shared MoE kernels.
+#define MEGA_NO_LEGACY_MESH_NORMALIZE
+// AIV FFTS [0..6] (0..2 owned by mega_hc_mesh.hpp), AIC FFTS [0..2].
+// Intra-block [0..7] owned by W13Pipe/YPipe/W2Pipe/OutPipe; [8..15] (+16 for AIV1) used below.
+constexpr uint16_t MOE_AIV_ROUTE_DONE = 3;
+constexpr uint16_t MOE_AIV_PLAN_DONE = 4;
+constexpr uint16_t MOE_AIV_SHARED_X_DONE = 5;
+constexpr uint16_t MOE_AIV_W13_Y_DONE = 6;
+constexpr uint16_t MOE_AIC_GATE_DONE = 0;
+constexpr uint16_t MOE_AIC_SHARED_DONE = 1;
+constexpr uint16_t MOE_AIC_HC_DONE = 2;
+constexpr int MOE_LOCAL_RESIDUAL_READY = 8; // V0 -> C (HC clusters only)
+constexpr int MOE_LOCAL_NORM_READY = 9;     // V0 -> C (all 32 clusters)
+constexpr int MOE_LOCAL_GATE_READY = 10;    // C -> V0 (all 32 clusters)
+constexpr int MOE_LOCAL_SHARED_READY = 10;  // C -> V1 (all 32 clusters, +16 on C)
+constexpr int MOE_LOCAL_PLAN_READY = 11;    // V0 -> C (all 32 clusters)
+constexpr int MOE_LOCAL_HC_READY = 11;      // C -> V1 (all 32 clusters, +16 on C)
+constexpr int MOE_LOCAL_SHARED_X_READY = 12; // V0 -> C (all 32 clusters)
+constexpr int MOE_LOCAL_W13_L1_FREE = 13;   // C -> V0 & V1 (all 32 clusters, 13 & 29)
+constexpr int MOE_LOCAL_Y_READY = 15;       // V0 -> C (all 32 clusters)
+static_assert(MOE_AIV_ROUTE_DONE > mega_sync::AIV_NORM_DONE && MOE_AIV_W13_Y_DONE < 16);
+static_assert(MOE_LOCAL_RESIDUAL_READY >= 8 && MOE_LOCAL_Y_READY < 16);
+static_assert(MOE_LOCAL_W13_L1_FREE != 14 && MOE_LOCAL_Y_READY != 14);
 
 #if defined(__DAV_CUBE__)
 template <int FullK, int BRows, int K, int N, bool Init>
@@ -246,8 +260,14 @@ __aicore__ inline void load_w2_inputs(Args args, int panel, int slot, bool load_
 }
 
 // The input load posts event 6 after all four shared transfers on MTE2.
-__aicore__ inline void stage_shared_w2(Args args, int panel) {
+// When wait_shared_x is true, load_shared_w2 overlaps with shared_swiglu before
+// MTE2 waits on MOE_LOCAL_SHARED_X_READY for SHARED_X / SHARED_SX.
+__aicore__ inline void stage_shared_w2(Args args, int panel, bool wait_shared_x = false) {
     load_shared_w2(args, panel);
+    if constexpr (PRELOADED) {
+        if (wait_shared_x)
+            mega_sync::aic_wait_aiv0<MOE_LOCAL_SHARED_X_READY, PIPE_MTE2>();
+    }
     load_w2_inputs(args, panel, -1);
 }
 
@@ -437,7 +457,7 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
                         // Only packet 4 and the separate X scales remain live in L1.
                         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
                         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-                        stage_shared_w2(args, worker);
+                        stage_shared_w2(args, worker, true);
                     }
                 }
                 w13_mad(k, a_base + sub, base + sub * W13_BYTES, sw, acc);
@@ -458,15 +478,22 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
     }
-    if (worker >= 32)
-        publish();
+    // Release W13 L1 [0, 3*W13_CHUNK) to this cluster's AIV0/AIV1 as soon as W13 MTE1 retires.
+    // W2_BASE + W2_DEPTH*W2_BYTES (307,200) is strictly below W2_SB_BASE (340,992) and
+    // W2_SHARED_BASE (393,216), so zero_w2_tails / feed_w2 overlap safely with Shared W2.
+    mega_sync::aic_signal_both<MOE_LOCAL_W13_L1_FREE, PIPE_MTE1>();
+    if (worker >= 32) {
+        if constexpr (PRELOADED)
+            mega_sync::aic_wait_aiv0<MOE_LOCAL_SHARED_X_READY, PIPE_MTE2>();
+        mega_sync::aic_wait_aiv0<MOE_LOCAL_Y_READY, PIPE_MTE2>();
+    }
     for (int panel = worker; panel < 32; panel += workers) {
         // Restart the weight FIFO at slot zero so short panels reuse the same pre-zeroed tails.
         W2Pipe w2(nullptr, W2_BASE, W2_BASE);
         if (panel != worker)
             pipe_barrier(PIPE_ALL);
         if (worker >= total_jobs || panel != worker)
-            stage_shared_w2(args, panel);
+            stage_shared_w2(args, panel, panel == worker);
         // Preload the first W2_BANKS cold S2 scale panels while Shared W2 and publish() run.
         // W2_SB_BASE is disjoint from both W2_SHARED_* and the W2 weight ring.
         const bool preloaded_s2 = panel == worker && used > 0;
@@ -527,8 +554,11 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
             TPUSH<OutPipe, OutAcc, BOTH>(out, out_acc);
             set_flag(PIPE_FIX, PIPE_M, acc_ev);
             if (slot < 0) {
-                if (panel == worker)
-                    publish();
+                if (panel == worker) {
+                    mega_sync::aic_wait_aiv0<MOE_LOCAL_Y_READY, PIPE_MTE2>();
+                    if constexpr (!PRELOADED)
+                        dsb(DSB_DDR);
+                }
                 for (int i = 0; i < W2_BANKS && i < used; ++i)
                     load_w2_inputs(args, panel, i, !preloaded_s2);
             }
@@ -820,8 +850,11 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
     if constexpr (RAW_SLOTS == 3)
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
     const int rem = total_jobs % workers;
-    if constexpr (PRELOADED) {
-        if (lane == 1) {
+    if (lane == 1) {
+        // Lane 1 produces no Y/SY gate stores; pre-arrive W13 Y completion before Sinkhorn and W2 prime.
+        mega_sync::aiv_signal<MOE_AIV_W13_Y_DONE>();
+        if constexpr (PRELOADED) {
+            wait_intra_block(PIPE_MTE2, MOE_LOCAL_HC_READY);
             // Start at the first worker without an extra W13 panel and wrap around the grid.
             int first = worker - rem;
             if (first < 0)
@@ -845,13 +878,19 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID6);
         prime_w2(args, worker, lane, used);
     }
-    if (lane == 0 && worker < total_jobs) {
-        int last = worker + ((total_jobs - 1 - worker) / workers) * workers;
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
-        finish_gate(args, last, used, y, active);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+    if (lane == 0) {
+        if (worker < total_jobs) {
+            int last = worker + ((total_jobs - 1 - worker) / workers) * workers;
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+            finish_gate(args, last, used, y, active);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+        }
+        mega_sync::aiv_signal<MOE_AIV_W13_Y_DONE>();
     }
-    publish();
+    // One-way AIV -> AIC Y/SY publication without stalling AIVs on Shared W2.
+    mega_sync::aiv_forward_to_aic<MOE_AIV_W13_Y_DONE, MOE_LOCAL_Y_READY>(lane == 0);
+    // Wait only for this cluster's own W13 L1 release before writing W2 tails / W2Pipe into L1.
+    wait_intra_block(PIPE_MTE3, MOE_LOCAL_W13_L1_FREE);
     if (lane == 1 && worker < 32 && used > 0)
         zero_w2_tails(used);
     // Load coefficients once per lane with live output rows and a W2 panel.

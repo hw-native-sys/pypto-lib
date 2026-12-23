@@ -249,12 +249,6 @@ void compactDraftVF(typename Active::TileDType __out__ ids, typename Coeff::Tile
 } // namespace pto
 #endif
 
-namespace {
-__aicore__ inline void sync_mix() {
-    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
-    SYNCALL<SyncCoreType::Mix>();
-}
-} // namespace
 #include "mega_hc_mesh.hpp"
 
 namespace {
@@ -337,61 +331,115 @@ __aicore__ inline void load_shared_w13(Args args, int panel) {
 
 __aicore__ inline void cube_prolog(Args args, int worker, int active) {
     set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
+    const bool gate = worker < 4;
+    const bool shared = worker >= 4 && worker < 14;
     const bool hc = worker >= 14 && worker < 18;
     HcAcc acc(active);
     TASSIGN(acc, 0);
     Mat<16, 5120> x;
     ScaleA<5120> sx;
 
-    // Phase -1. Load gate and shared W13 weights during the attention exchange.
-    if (worker < 4)
+    // Non-producers pre-arrive independent AIC FFTS cohorts upfront so Gate, Shared W13 and HC
+    // release their downstream AIV consumers independently without full-chip barriers.
+    if (!gate)
+        mega_sync::aic_signal<MOE_AIC_GATE_DONE>();
+    if (!shared)
+        mega_sync::aic_signal<MOE_AIC_SHARED_DONE>();
+    if (!hc)
+        mega_sync::aic_signal<MOE_AIC_HC_DONE>();
+
+    if (gate) {
         load_gate(args, worker);
-    else if (worker < 14)
-        load_shared_w13(args, worker - 4);
-    else if (hc && active > 0) {
-        preload_hc<0, 3>(args, worker - 14);
-        preload_hc<7, 10, HC_LAST_BASE>(args, worker - 14);
-    }
-    sync_mix();
-
-    // Phase 0. Four clusters retain their HC accumulators through phase 2.
-    if (hc && active > 0)
-        hc_slice<HC_WEIGHT_BASE>(args, worker - 14, active, acc, 0, 3, false);
-    sync_mix();
-
-    // Phase 1. Project the gate and both shared branches from resident weights.
-    if (worker < 4) {
+        mega_sync::aic_wait_aiv0<MOE_LOCAL_NORM_READY, PIPE_MTE2>();
         if (active > 0)
             gate_project<32>(args, worker, active);
-    } else if (worker < 14) {
-        int panel = worker - 4;
+        mega_sync::aic_signal<MOE_AIC_GATE_DONE>();
+        mega_sync::aic_forward_to_aiv<MOE_AIC_GATE_DONE, MOE_LOCAL_GATE_READY, true, false>();
+        if (active > 0) {
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        }
+        load_x(args, x, sx);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
+        load_a_packet(x, sx, 0);
+        load_a_packet(x, sx, 4);
+        if (active > 0) {
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        }
+        mega_sync::aic_forward_to_aiv<MOE_AIC_SHARED_DONE, MOE_LOCAL_SHARED_READY, false, true>();
+        mega_sync::aic_forward_to_aiv<MOE_AIC_HC_DONE, MOE_LOCAL_HC_READY, false, true>();
+    } else if (shared) {
+        const int panel = worker - 4;
+        load_shared_w13(args, panel);
+        // Forward Gate completion on PIPE_FIX concurrently with Shared W13 MTE2/MTE1/M.
+        mega_sync::aic_forward_to_aiv<MOE_AIC_GATE_DONE, MOE_LOCAL_GATE_READY, true, false>();
+        mega_sync::aic_wait_aiv0<MOE_LOCAL_NORM_READY, PIPE_MTE2>();
         load_x<SHARED_X_TMP>(args, x, sx);
         if (panel % 5 == 4)
             shared_project<32>(args, panel, x, sx);
         else
             shared_project<64>(args, panel, x, sx);
-    } else if (hc) {
-        if (active > 0)
-            hc_slice(args, worker - 14, active, acc, 3, 7, false);
-    } else {
-        load_x(args, x, sx);
-    }
-    sync_mix();
-
-    // Phase 2. Finish HC before reusing L0A for the resident W13 packets.
-    if (hc && active > 0)
-        hc_slice<HC_LAST_BASE>(args, worker - 14, active, acc, 7, 10, true);
-    if (worker < 18) {
+        mega_sync::aic_signal<MOE_AIC_SHARED_DONE>();
+        mega_sync::aic_forward_to_aiv<MOE_AIC_SHARED_DONE, MOE_LOCAL_SHARED_READY, false, true>();
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         load_x(args, x, sx);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
-    }
-    if (worker < 32) {
-        // The phase 1 barrier completed the X and SX loads on workers 18 through 31.
         load_a_packet(x, sx, 0);
         load_a_packet(x, sx, 4);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        mega_sync::aic_forward_to_aiv<MOE_AIC_HC_DONE, MOE_LOCAL_HC_READY, false, true>();
+    } else if (hc) {
+        if (active > 0) {
+            preload_hc<0, 3>(args, worker - 14);
+            preload_hc<7, 10, HC_LAST_BASE>(args, worker - 14);
+        }
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        mega_sync::aic_forward_to_aiv<MOE_AIC_GATE_DONE, MOE_LOCAL_GATE_READY, true, false>();
+        mega_sync::aic_forward_to_aiv<MOE_AIC_SHARED_DONE, MOE_LOCAL_SHARED_READY, false, true>();
+        mega_sync::aic_wait_aiv0<MOE_LOCAL_RESIDUAL_READY, PIPE_MTE2>();
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        if (active > 0) {
+            hc_slice<HC_WEIGHT_BASE>(args, worker - 14, active, acc, 0, 3, false);
+            hc_slice(args, worker - 14, active, acc, 3, 7, false);
+            hc_slice<HC_LAST_BASE>(args, worker - 14, active, acc, 7, 10, true);
+        }
+        mega_sync::aic_signal<MOE_AIC_HC_DONE>();
+        mega_sync::aic_forward_to_aiv<MOE_AIC_HC_DONE, MOE_LOCAL_HC_READY, false, true>();
+        mega_sync::aic_wait_aiv0<MOE_LOCAL_NORM_READY, PIPE_MTE2>();
+        if (active > 0) {
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        }
+        load_x(args, x, sx);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
+        load_a_packet(x, sx, 0);
+        load_a_packet(x, sx, 4);
+        if (active > 0) {
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        }
+    } else if (worker < 32) {
+        mega_sync::aic_wait_aiv0<MOE_LOCAL_NORM_READY, PIPE_MTE2>();
+        load_x(args, x, sx);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
+        load_a_packet(x, sx, 0);
+        load_a_packet(x, sx, 4);
+        mega_sync::aic_forward_to_aiv<MOE_AIC_GATE_DONE, MOE_LOCAL_GATE_READY, true, false>();
+        mega_sync::aic_forward_to_aiv<MOE_AIC_SHARED_DONE, MOE_LOCAL_SHARED_READY, false, true>();
+        mega_sync::aic_forward_to_aiv<MOE_AIC_HC_DONE, MOE_LOCAL_HC_READY, false, true>();
+    } else {
+        mega_sync::aic_forward_to_aiv<MOE_AIC_GATE_DONE, MOE_LOCAL_GATE_READY, true, false>();
+        mega_sync::aic_forward_to_aiv<MOE_AIC_SHARED_DONE, MOE_LOCAL_SHARED_READY, false, true>();
+        mega_sync::aic_forward_to_aiv<MOE_AIC_HC_DONE, MOE_LOCAL_HC_READY, false, true>();
     }
-    sync_mix();
+    mega_sync::aic_wait_aiv0<MOE_LOCAL_PLAN_READY, PIPE_S>();
 }
 #endif
 
@@ -484,31 +532,50 @@ __aicore__ inline void vector_prolog(Args args, int worker, int active) {
     int lane = get_sub_block_id(args);
     int v = worker * 2 + lane;
     if (worker < 32) {
-        mesh_normalize(args, v, active, data<float>(args, ATTN_PRE), data<float>(args, ATTN_POST),
-                       data<float>(args, ATTN_COMB), data<BF>(args, NORMALIZED));
+        mesh_normalize_tickets<14, 18, 0, 32, MOE_LOCAL_RESIDUAL_READY, MOE_LOCAL_NORM_READY>(
+            args, v, active, data<float>(args, ATTN_PRE), data<float>(args, ATTN_POST),
+            data<float>(args, ATTN_COMB), data<BF>(args, NORMALIZED));
     } else {
-        // Extra W13 workers join all three mesh barriers.
-        SYNCALL<SyncCoreType::AIVOnly>();
-        sync_mix();
-        sync_mix();
+        mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_MTE3>();
+        mega_sync::aiv_signal<mega_sync::AIV_MESH_DONE>();
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
+        mega_sync::aiv_signal<mega_sync::AIV_NORM_DONE>();
+        mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE3>();
     }
-    // Phase 1 is Cube-only.
-    sync_mix();
 
-    if (lane == 0 && worker < active)
-        route_row(args, worker);
-    if (lane == 1 && worker < 5) {
-        if (worker < 4)
-            shared_swiglu<64>(args, worker, active);
-        else
-            shared_swiglu<32>(args, 4, active);
+    if (lane == 0) {
+        mega_sync::aiv_signal<MOE_AIV_SHARED_X_DONE>();
+        wait_intra_block(PIPE_MTE2, MOE_LOCAL_GATE_READY);
+        if (worker < active)
+            route_row(args, worker);
+        mega_sync::aiv_signal<MOE_AIV_ROUTE_DONE>();
+        if (worker == 0) {
+            mega_sync::aiv_wait<MOE_AIV_ROUTE_DONE, PIPE_MTE2>();
+            compact<DRAFT_SLOTS>(args, active);
+            mega_sync::aiv_signal<MOE_AIV_PLAN_DONE>();
+        } else {
+            mega_sync::aiv_wait<MOE_AIV_ROUTE_DONE, PIPE_MTE3>();
+            mega_sync::aiv_signal<MOE_AIV_PLAN_DONE>();
+        }
+        mega_sync::aiv_forward_to_aic_scalar<MOE_AIV_PLAN_DONE, MOE_LOCAL_PLAN_READY>(true);
+        mega_sync::aiv_forward_to_aic<MOE_AIV_SHARED_X_DONE, MOE_LOCAL_SHARED_X_READY>(true);
+    } else {
+        mega_sync::aiv_signal<MOE_AIV_ROUTE_DONE>();
+        mega_sync::aiv_signal<MOE_AIV_PLAN_DONE>();
+        wait_intra_block(PIPE_MTE2, MOE_LOCAL_SHARED_READY);
+        if (worker < 5) {
+            if (worker < 4)
+                shared_swiglu<64>(args, worker, active);
+            else
+                shared_swiglu<32>(args, 4, active);
+        }
+        mega_sync::aiv_signal<MOE_AIV_SHARED_X_DONE>();
+        mega_sync::aiv_wait<MOE_AIV_ROUTE_DONE, PIPE_MTE3>();
+        mega_sync::aiv_wait<MOE_AIV_SHARED_X_DONE, PIPE_MTE3>();
+        mega_sync::aiv_wait<MOE_AIV_PLAN_DONE, PIPE_S>();
+        dsb(DSB_DDR);
     }
-    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
-    SYNCALL<SyncCoreType::AIVOnly>();
-
-    if (worker == 0 && lane == 0)
-        compact<DRAFT_SLOTS>(args, active);
-    sync_mix();
 }
 #endif
 
