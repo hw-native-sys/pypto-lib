@@ -1,0 +1,394 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+#include "block.hpp"
+
+namespace cp {
+namespace prep {
+// Each mixed block owns one head in one 64-token chunk. The two vector
+// lanes produce the query and key halves of the stacked [Q;K] products.
+constexpr int Left = 0, Right = 65536, Values = 81920, Keys = 98304, Inverse = 114688;
+constexpr int Gram = 0, Result = 32768;
+constexpr int Data = 0, Gate = 16384, Norm = 32768, Log = 65536, Fix = 98304, Rows = 114688;
+constexpr int Packed = 131072, LeftBuf = 147968, RightBuf = 181760, Extra = 198656, Aux = 215552;
+constexpr int Bias = Aux, Rate = Bias + 512, Beta = Rate + 32, Weight = Beta + 128, Factor = Weight + 256;
+static_assert(Factor + Dim * sizeof(float) <= 248 * 1024);
+constexpr float Scale = 0.08838834764831845f;
+
+#ifdef __DAV_VEC__
+__aicore__ inline void normalize(__ubuf__ BF *raw, __ubuf__ float *norm, uint16_t n) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        vector_f32 one, zero;
+        vbr(one, 1.f);
+        vbr(zero, 0.f);
+        for (uint16_t i = 0; i < n; ++i) {
+            vector_bf16 a, b;
+            vector_f32 x, y, s, r;
+            vlds(a, raw, i * Dim, UNPK_B16);
+            vlds(b, raw, i * Dim + 64, UNPK_B16);
+            vcvt(x, a, all, PART_EVEN);
+            vcvt(y, b, all, PART_EVEN);
+            vmul(s, x, x, all, MODE_ZEROING);
+            vmula(s, y, y, all);
+            vcadd(s, s, all, MODE_ZEROING);
+            vdup(r, s, all, POS_LOWEST, MODE_ZEROING);
+            vadds(r, r, 1.e-6f, all, MODE_ZEROING);
+            vsqrt(r, r, all, MODE_ZEROING);
+            vdiv(r, one, r, all, MODE_ZEROING);
+            vmul(x, x, r, all, MODE_ZEROING);
+            vmul(y, y, r, all, MODE_ZEROING);
+            vcvt(a, x, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(b, y, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(x, a, all, PART_EVEN);
+            vcvt(y, b, all, PART_EVEN);
+            vsts(x, norm, i * Dim, NORM_B32, all);
+            vsts(y, norm, i * Dim + 64, NORM_B32, all);
+        }
+        for (uint16_t i = n; i < static_cast<uint16_t>(Chunk); ++i) {
+            vsts(zero, norm, i * Dim, NORM_B32, all);
+            vsts(zero, norm, i * Dim + 64, NORM_B32, all);
+        }
+    }
+}
+
+__aicore__ inline void prefix(__ubuf__ BF *gate, __ubuf__ float *bias, __ubuf__ float *rate, __ubuf__ float *log,
+                              __ubuf__ float *factor, uint16_t n, float lower) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        vector_f32 a, one;
+        vbr(one, 1.f);
+        vlds(a, rate, 0, BRC_B32);
+        vexp(a, a, all, MODE_ZEROING);
+        vmuls(a, a, -1.f, all, MODE_ZEROING);
+#pragma unroll
+        for (uint16_t j = 0; j < 2; ++j) {
+            vector_f32 offset, acc;
+            vlds(offset, bias, j * 64, NORM);
+            vbr(acc, 0.f);
+            for (uint16_t i = 0; i < n; ++i) {
+                vector_bf16 val;
+                vector_f32 x;
+                vlds(val, gate, i * Dim + j * 64, UNPK_B16);
+                vcvt(x, val, all, PART_EVEN);
+                vadd(x, x, offset, all, MODE_ZEROING);
+                vmul(x, x, a, all, MODE_ZEROING);
+                vexp(x, x, all, MODE_ZEROING);
+                vadd(x, x, one, all, MODE_ZEROING);
+                vdiv(x, one, x, all, MODE_ZEROING);
+                vmuls(x, x, lower, all, MODE_ZEROING);
+                vadd(acc, acc, x, all, MODE_ZEROING);
+                vsts(acc, log, i * Dim + j * 64, NORM_B32, all);
+            }
+            for (uint16_t i = n; i < static_cast<uint16_t>(Chunk); ++i)
+                vsts(acc, log, i * Dim + j * 64, NORM_B32, all);
+            vexp(acc, acc, all, MODE_ZEROING);
+            vsts(acc, factor, j * 64, NORM_B32, all);
+        }
+    }
+}
+
+// Recenter each 32-column panel to bound the positive exponent by 16*5.
+// Rows above the panel do not contribute to either causal product.
+template <int Start, bool RHS>
+__aicore__ inline void panel(__ubuf__ float *x, __ubuf__ float *log, __ubuf__ BF *dst) {
+    constexpr int Height = RHS ? 32 : Chunk;
+    constexpr int First = RHS ? Start : 0;
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        auto full = pset_b16(PAT_ALL);
+        vector_f32 pivot[2];
+        vlds(pivot[0], log, (Start + 15) * Dim, NORM);
+        vlds(pivot[1], log, (Start + 15) * Dim + 64, NORM);
+        for (uint16_t r = 0; r < static_cast<uint16_t>(Height); ++r) {
+            vector_bf16 piece[2], packed, tmp;
+#pragma unroll
+            for (uint16_t j = 0; j < 2; ++j) {
+                vector_f32 a, d;
+                vlds(a, x, (r + First) * Dim + j * 64, NORM);
+                vlds(d, log, (r + First) * Dim + j * 64, NORM);
+                if constexpr (RHS)
+                    vsub(d, pivot[j], d, all, MODE_ZEROING);
+                else
+                    vsub(d, d, pivot[j], all, MODE_ZEROING);
+                if constexpr (!RHS && Start > 0)
+                    vmins(d, d, 80.f, all, MODE_ZEROING);
+                vexp(d, d, all, MODE_ZEROING);
+                vmul(a, a, d, all, MODE_ZEROING);
+                vcvt(piece[j], a, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            }
+            vdintlv(packed, tmp, piece[0], piece[1]);
+            auto ptr = (__ubuf__ uint16_t *)dst + r * 16;
+            vsstb((vector_u16 &)packed, ptr, uint32_t((Height + 1) << 16), full, POST_UPDATE);
+        }
+    }
+}
+
+template <bool Key>
+__aicore__ inline void transform(__ubuf__ float *x, __ubuf__ float *log, __ubuf__ BF *out, __ubuf__ BF *tilde) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        auto full = pset_b16(PAT_ALL);
+        vector_f32 last[2];
+        vlds(last[0], log, (Chunk - 1) * Dim, NORM);
+        vlds(last[1], log, (Chunk - 1) * Dim + 64, NORM);
+        for (uint16_t r = 0; r < static_cast<uint16_t>(Chunk); ++r) {
+            vector_bf16 packed, tmp, piece[2];
+#pragma unroll
+            for (uint16_t j = 0; j < 2; ++j) {
+                vector_f32 a, d, g, f;
+                vector_bf16 b;
+                vlds(a, x, r * Dim + j * 64, NORM);
+                vlds(d, log, r * Dim + j * 64, NORM);
+                vexp(g, d, all, MODE_ZEROING);
+                vmul(f, a, g, all, MODE_ZEROING);
+                if constexpr (Key) {
+                    vmuls(f, f, -1.f, all, MODE_ZEROING);
+                    vcvt(piece[j], f, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                    vsub(d, last[j], d, all, MODE_ZEROING);
+                    vexp(d, d, all, MODE_ZEROING);
+                    vmul(f, a, d, all, MODE_ZEROING);
+                } else
+                    vmuls(f, f, Scale, all, MODE_ZEROING);
+                vcvt(b, f, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vsts(b, out, r * Dim + j * 64, PK_B32, all);
+            }
+            if constexpr (Key) {
+                vdintlv(packed, tmp, piece[0], piece[1]);
+                auto ptr = (__ubuf__ uint16_t *)tilde + r * 16;
+                vsstb((vector_u16 &)packed, ptr, uint32_t((Chunk + 1) << 16), full, POST_UPDATE);
+            }
+        }
+    }
+}
+
+__aicore__ inline void mask_query(__ubuf__ float *gram, __ubuf__ BF *mqk) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        vector_s32 col;
+        vector_f32 zero;
+        vci(col, 0, INC_ORDER);
+        vbr(zero, 0.f);
+        for (uint16_t i = 0; i < static_cast<uint16_t>(Chunk); ++i) {
+            vector_f32 x;
+            vector_bf16 b;
+            vector_bool lower;
+            vlds(x, gram, i * Chunk, NORM);
+            vcmps_lt(lower, col, (int32_t)(i + 1), all);
+            vsel(x, x, zero, lower);
+            vmuls(x, x, Scale, all, MODE_ZEROING);
+            vcvt(b, x, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vsts(b, mqk, i * Chunk, PK_B32, all);
+        }
+    }
+}
+
+__aicore__ inline void beta_sigmoid(__ubuf__ BF *beta, __ubuf__ float *weight, uint16_t n) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        vector_bf16 raw;
+        vector_f32 b, one, zero;
+        vector_s32 idx;
+        vector_bool active;
+        vbr(one, 1.f);
+        vbr(zero, 0.f);
+        vlds(raw, beta, 0, UNPK_B16);
+        vcvt(b, raw, all, PART_EVEN);
+        vmuls(b, b, -1.f, all, MODE_ZEROING);
+        vexp(b, b, all, MODE_ZEROING);
+        vadd(b, b, one, all, MODE_ZEROING);
+        vdiv(b, one, b, all, MODE_ZEROING);
+        vci(idx, 0, INC_ORDER);
+        vcmps_lt(active, idx, (int32_t)n, all);
+        vsel(b, b, zero, active);
+        vsts(b, weight, 0, NORM_B32, all);
+    }
+}
+// Solve (I + diag(beta) tril(KK,-1)) A = diag(beta). The next four rows
+// share the already solved prefix. Forward substitution within the group
+// feeds each new row directly to the other accumulators.
+constexpr uint16_t Group = 4;
+__aicore__ inline void solve(__ubuf__ float *gram, __ubuf__ float *weight, __ubuf__ float *rows,
+                             __ubuf__ BF *packed) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        auto half = pset_b16(PAT_VL64);
+        vector_s32 col;
+        vector_f32 zero, one;
+        vci(col, 0, INC_ORDER);
+        vbr(one, 1.f);
+        vbr(zero, 0.f);
+        for (uint16_t group = 0; group < static_cast<uint16_t>(Chunk / Group); ++group) {
+            vector_f32 sums[Group];
+#pragma unroll
+            for (uint16_t i = 0; i < Group; ++i)
+                vbr(sums[i], 0.f);
+            for (uint16_t k = 0; k < static_cast<uint16_t>(group * Group); ++k) {
+                vector_f32 row;
+                vlds(row, rows, k * Chunk, NORM);
+#pragma unroll
+                for (uint16_t i = 0; i < Group; ++i) {
+                    vector_f32 coeff;
+                    vlds(coeff, gram, (group * Group + i) * Chunk + k, BRC_B32);
+                    vmula(sums[i], coeff, row, all);
+                }
+            }
+#pragma unroll
+            for (uint16_t i = 0; i < Group; ++i) {
+                vector_f32 b, d;
+                vector_bf16 part, out, tmp;
+                vector_bool diag;
+                int idx = group * Group + i;
+                vlds(b, weight, idx, BRC_B32);
+                vcmps_eq(diag, col, (int32_t)idx, all);
+                vsel(d, one, zero, diag);
+                vsub(d, d, sums[i], all, MODE_ZEROING);
+                vmul(d, d, b, all, MODE_ZEROING);
+#pragma unroll
+                for (uint16_t j = 0; j < Group; ++j) {
+                    if (j > i) {
+                        vector_f32 coeff;
+                        vlds(coeff, gram, (group * Group + j) * Chunk + idx, BRC_B32);
+                        vmula(sums[j], coeff, d, all);
+                    }
+                }
+                vsts(d, rows, idx * Chunk, NORM_B32, all);
+                vcvt(part, d, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vdintlv(out, tmp, part, part);
+                auto ptr = (__ubuf__ uint16_t *)packed + idx * 16;
+                vsstb((vector_u16 &)out, ptr, uint32_t((Chunk + 1) << 16), half, POST_UPDATE);
+            }
+            mem_bar(VST_VLD);
+        }
+    }
+}
+#endif
+
+__aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF *g, __gm__ BF *beta,
+                             __gm__ float *log_a, __gm__ float *bias, __gm__ float *decay, __gm__ BF *qg,
+                             __gm__ BF *kg, __gm__ BF *u, __gm__ BF *w, __gm__ BF *mqk, int tokens, float lower,
+                             int index) {
+    int head = index % Heads;
+    int row = index / Heads * Chunk;
+    int n = tokens - row < Chunk ? tokens - row : Chunk;
+    int pos = row * Width + head * Dim;
+    int part = head * ((tokens + Chunk - 1) / Chunk) + index / Heads;
+#ifdef __DAV_CUBE__
+    fetch<Chunk, Dim>(Values, v + pos, Width, n);
+    sync<PIPE_MTE2, PIPE_MTE1>();
+    join<PIPE_MTE1>(0);
+    product<2 * Chunk, 32, Dim>(Gram, Left, Right);
+    to_vec<2 * Chunk, 32>(Fix, Gram, Chunk);
+    join<PIPE_MTE1>(1);
+    product<2 * Chunk, 32, Dim>(Gram + 16384, Left + 32768, Right + 8192);
+    to_vec<2 * Chunk, 32>(Fix + 128, Gram + 16384, Chunk);
+    both<PIPE_FIX>(2);
+    wait_intra_block(PIPE_MTE1, 19);
+    product<Chunk, Dim, Chunk, false, true>(Result, Inverse, Values);
+    publish<Chunk, Dim>(u + pos, Result, Width, n);
+    product<Chunk, Dim, Chunk, false, true>(Result + 32768, Inverse, Keys);
+    publish<Chunk, Dim>(w + pos, Result + 32768, Width, n);
+    both<PIPE_FIX>(4);
+#elif defined(__DAV_VEC__)
+    int lane = get_subblockid();
+    auto raw = ub<BF>(Data);
+    auto gate = ub<BF>(Gate);
+    auto norm = ub<float>(Norm);
+    auto log = ub<float>(Log);
+    auto left = ub<BF>(LeftBuf);
+    auto right = ub<BF>(RightBuf);
+    auto packed = ub<BF>(Packed);
+    auto extra = ub<BF>(Extra);
+    // The beta VF reads 64 elements, including the final partial chunk.
+    if (lane && n < Chunk) {
+        auto dst = ub<uint16_t>(Beta);
+        __VEC_SCOPE__ {
+            vector_u16 blank;
+            vbr(blank, (uint16_t)0);
+            vsts(blank, dst, 0, NORM_B16, pset_b16(PAT_VL64));
+        }
+        sync<PIPE_V, PIPE_MTE2>();
+    }
+    load(raw, (lane ? k : q) + pos, n, Dim, Width);
+    load(gate, g + pos, n, Dim, Width);
+    load(ub<float>(Bias), bias + head * Dim, 1, Dim, Dim);
+    load(ub<float>(Rate), log_a + head, 1, 1, 1);
+    if (lane)
+        load(ub<BF>(Beta), beta + row * Heads + head, n, 1, Heads);
+    sync<PIPE_MTE2, PIPE_V>();
+    if (lane)
+        beta_sigmoid(ub<BF>(Beta), ub<float>(Weight), n);
+    normalize(raw, norm, n);
+    prefix(gate, ub<float>(Bias), ub<float>(Rate), log, ub<float>(Factor), n, lower);
+    pipe_barrier(PIPE_ALL);
+    panel<0, false>(norm, log, left);
+    if (lane)
+        panel<0, true>(norm, log, right);
+    sync<PIPE_V, PIPE_MTE3>();
+    to_l1(Left + lane * 2048, left, Dim / 16, Chunk, 1, Chunk);
+    if (lane)
+        to_l1(Right, right, Dim / 16, 32, 1, 0);
+    set_intra_block(PIPE_MTE3, 0);
+    panel<32, false>(norm, log, left + 8 * 65 * 16);
+    if (lane)
+        panel<32, true>(norm, log, right + 8 * 33 * 16);
+    sync<PIPE_V, PIPE_MTE3>();
+    to_l1(Left + 32768 + lane * 2048, left + 8 * 65 * 16, Dim / 16, Chunk, 1, Chunk);
+    if (lane)
+        to_l1(Right + 8192, right + 8 * 33 * 16, Dim / 16, 32, 1, 0);
+    set_intra_block(PIPE_MTE3, 1);
+    if (lane)
+        transform<true>(norm, log, packed, extra);
+    else
+        transform<false>(norm, log, packed, extra);
+    sync<PIPE_V, PIPE_MTE3>();
+    store((lane ? kg : qg) + pos, packed, n, Dim, Width);
+    if (lane)
+        to_l1(Keys, extra, Dim / 16, Chunk, 1, 0);
+    else
+        store(decay + part * Dim, ub<float>(Factor), 1, Dim, Dim);
+    wait_intra_block(PIPE_V, 2);
+    if (lane) {
+        solve(ub<float>(Fix), ub<float>(Weight), ub<float>(Rows), raw);
+        sync<PIPE_V, PIPE_MTE3>();
+        to_l1(Inverse, raw, 4, Chunk, 1, 0);
+        set_intra_block(PIPE_MTE3, 3);
+    } else {
+        mask_query(ub<float>(Fix), raw);
+        sync<PIPE_V, PIPE_MTE3>();
+        store(mqk + part * Chunk * Chunk, raw, 1, Chunk * Chunk, Chunk * Chunk);
+    }
+    wait_intra_block(PIPE_MTE3, 4);
+#endif
+    pipe_barrier(PIPE_ALL);
+}
+} // namespace prep
+} // namespace cp
+
+extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_preprocess(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v,
+                                                                    __gm__ BF *g, __gm__ BF *beta,
+                                                                    __gm__ float *log_a, __gm__ float *bias,
+                                                                    __gm__ float *decay, __gm__ BF *qg,
+                                                                    __gm__ BF *kg, __gm__ BF *u, __gm__ BF *w,
+                                                                    __gm__ BF *mqk, int tokens, float lower) {
+#ifdef __DAV_CUBE__
+    set_loop3_para(1);
+#endif
+    int count = (tokens + cp::Chunk - 1) / cp::Chunk * cp::Heads;
+    for (int i = get_block_idx(); i < count; i += get_block_num())
+        cp::prep::chunk(q, k, v, g, beta, log_a, bias, decay, qg, kg, u, w, mqk, tokens, lower, i);
+}
+
+extern "C" void run_preprocess(void *stream, BF *q, BF *k, BF *v, BF *g, BF *beta, float *log_a, float *bias,
+                               float *decay, BF *qg, BF *kg, BF *u, BF *w, BF *mqk, int tokens, float lower,
+                               int workers) {
+    int count = (tokens + cp::Chunk - 1) / cp::Chunk * cp::Heads;
+    int blocks = count < workers ? count : workers;
+    kimi_preprocess<<<blocks, nullptr, stream>>>(q, k, v, g, beta, log_a, bias, decay, qg, kg, u, w, mqk, tokens,
+                                                 lower);
+}

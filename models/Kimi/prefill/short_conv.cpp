@@ -1,0 +1,194 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+#include "block.hpp"
+
+namespace cp {
+constexpr int Tile = 128;
+constexpr int Channels = 3 * Width;
+constexpr int Tail = 3;
+__aicore__ inline void mix(__ubuf__ BF *x, __ubuf__ BF *taps, __ubuf__ BF *mixed, uint16_t rows) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        vector_f32 one;
+        vbr(one, 1.f);
+#pragma unroll
+        for (uint16_t side = 0; side < 2; ++side) {
+            vector_f32 history[3], filter[4];
+#pragma unroll
+            for (uint16_t j = 0; j < 3; ++j) {
+                vector_bf16 raw;
+                vlds(raw, x, j * Dim + side * 64, UNPK_B16);
+                vcvt(history[j], raw, all, PART_EVEN);
+            }
+#pragma unroll
+            for (uint16_t j = 0; j < 4; ++j) {
+                vector_bf16 raw;
+                vlds(raw, taps, j * Dim + side * 64, UNPK_B16);
+                vcvt(filter[j], raw, all, PART_EVEN);
+            }
+            for (uint16_t t = 0; t < rows; ++t) {
+                vector_bf16 raw, packed;
+                vector_f32 cur, a, b, y;
+                vlds(raw, x, (t + 3) * Dim + side * 64, UNPK_B16);
+                vcvt(cur, raw, all, PART_EVEN);
+                vmul(a, history[0], filter[0], all, MODE_ZEROING);
+                vmula(a, history[1], filter[1], all);
+                vmul(b, history[2], filter[2], all, MODE_ZEROING);
+                vmula(b, cur, filter[3], all);
+                vadd(y, a, b, all, MODE_ZEROING);
+                vmuls(b, y, -1.f, all, MODE_ZEROING);
+                vexp(b, b, all, MODE_ZEROING);
+                vadd(b, b, one, all, MODE_ZEROING);
+                vdiv(y, y, b, all, MODE_ZEROING);
+                vcvt(packed, y, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vsts(packed, mixed, t * Dim + side * 64, PK_B32, all);
+                history[0] = history[1];
+                history[1] = history[2];
+                history[2] = cur;
+            }
+        }
+    }
+}
+
+__aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ float *norm, __ubuf__ BF *out,
+                                   uint16_t n, float eps) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        vector_f32 one, weight[2];
+        vbr(one, 1.f);
+#pragma unroll
+        for (uint16_t j = 0; j < 2; ++j) {
+            vector_bf16 r;
+            vlds(weight[j], norm, j * 64, NORM);
+            vcvt(r, weight[j], all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(weight[j], r, all, PART_EVEN);
+        }
+        for (uint16_t t = 0; t < n; ++t) {
+            vector_bf16 a, b;
+            vector_f32 part[2], sum, inv;
+            vlds(a, x, t * Dim, UNPK_B16);
+            vlds(b, x, t * Dim + 64, UNPK_B16);
+            vcvt(part[0], a, all, PART_EVEN);
+            vcvt(part[1], b, all, PART_EVEN);
+            vmul(sum, part[0], part[0], all, MODE_ZEROING);
+            vmula(sum, part[1], part[1], all);
+            vcadd(sum, sum, all, MODE_ZEROING);
+            vdup(inv, sum, all, POS_LOWEST, MODE_ZEROING);
+            vmuls(inv, inv, 1.f / Dim, all, MODE_ZEROING);
+            vadds(inv, inv, eps, all, MODE_ZEROING);
+            vsqrt(inv, inv, all, MODE_ZEROING);
+            vdiv(inv, one, inv, all, MODE_ZEROING);
+#pragma unroll
+            for (uint16_t j = 0; j < 2; ++j) {
+                vector_bf16 gate, y;
+                vector_f32 z, p;
+                vlds(gate, g, t * Dim + j * 64, UNPK_B16);
+                vcvt(z, gate, all, PART_EVEN);
+                vmuls(z, z, -1.f, all, MODE_ZEROING);
+                vexp(z, z, all, MODE_ZEROING);
+                vadd(z, z, one, all, MODE_ZEROING);
+                vdiv(z, one, z, all, MODE_ZEROING);
+                vmul(p, part[j], inv, all, MODE_ZEROING);
+                vmul(p, p, weight[j], all, MODE_ZEROING);
+                // Preserve the two BF16 inputs to the elementwise gate.
+                vcvt(gate, z, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(y, p, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(z, gate, all, PART_EVEN);
+                vcvt(p, y, all, PART_EVEN);
+                vmul(p, p, z, all, MODE_ZEROING);
+                vcvt(y, p, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vsts(y, out, t * Dim + j * 64, PK_B32, all);
+            }
+        }
+    }
+}
+} // namespace cp
+
+// Each tile reads a three-row halo. Only the first tile uses the halo
+// from the preceding rank. Only the last tile exports the next halo.
+extern "C" __global__ __vector__ void kimi_short_conv(__gm__ BF *x, __gm__ BF *taps, __gm__ BF *previous,
+                                                      __gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF *next,
+                                                      int tokens) {
+    using namespace cp;
+    int tasks = ((tokens + Tile - 1) / Tile) * 3 * Heads;
+    for (int i = get_block_idx(); i < tasks; i += get_block_num()) {
+        int start = i / (3 * Heads) * Tile;
+        int channel = i % (3 * Heads);
+        int h = channel % Heads;
+        int n = tokens - start < Tile ? tokens - start : Tile;
+        int slot = (i / get_block_num()) & 1;
+        auto ev = static_cast<event_t>(slot);
+        auto raw = ub<BF>(slot * 81920);
+        auto weights = raw + (Tile + Tail) * Dim;
+        auto output = weights + 4 * Dim;
+        if (i >= 2 * get_block_num())
+            wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+        load(weights, taps + channel * 4 * Dim, 1, 4 * Dim, 4 * Dim);
+        if (start)
+            load(raw, x + (start - Tail) * Channels + channel * Dim, n + Tail, Dim, Channels);
+        else {
+            load(raw, previous + channel * Dim, Tail, Dim, Channels);
+            load(raw + Tail * Dim, x + channel * Dim, n, Dim, Channels);
+        }
+        set_flag(PIPE_MTE2, PIPE_V, ev);
+        wait_flag(PIPE_MTE2, PIPE_V, ev);
+        mix(raw, weights, output, n);
+        set_flag(PIPE_V, PIPE_MTE3, ev);
+        wait_flag(PIPE_V, PIPE_MTE3, ev);
+        auto dst = channel < Heads ? q : (channel < 2 * Heads ? k : v);
+        store(dst + start * Width + h * Dim, output, n, Dim, Width);
+        if (start + n == tokens)
+            store(next + channel * Dim, raw + n * Dim, Tail, Dim, Channels);
+        if (i + 2 * get_block_num() < tasks)
+            set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+    }
+    pipe_barrier(PIPE_ALL);
+}
+
+extern "C" __global__ __vector__ void kimi_gate(__gm__ BF *x, __gm__ BF *gate, __gm__ float *norm, __gm__ BF *out,
+                                                int tokens, float eps) {
+    using namespace cp;
+    auto gamma = ub<float>(204800);
+    load(gamma, norm, 1, Dim, Dim);
+    int count = (tokens * Heads + Tile - 1) / Tile;
+    for (int i = get_block_idx(); i < count; i += get_block_num()) {
+        int start = i * Tile;
+        int n = tokens * Heads - start < Tile ? tokens * Heads - start : Tile;
+        int slot = (i / get_block_num()) & 1;
+        auto ev = static_cast<event_t>(slot);
+        auto input = ub<BF>(slot * 98304);
+        auto g = input + Tile * Dim;
+        auto y = g + Tile * Dim;
+        if (i >= 2 * get_block_num())
+            wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+        load(input, x + start * Dim, 1, n * Dim, n * Dim);
+        load(g, gate + start * Dim, 1, n * Dim, n * Dim);
+        set_flag(PIPE_MTE2, PIPE_V, ev);
+        wait_flag(PIPE_MTE2, PIPE_V, ev);
+        gate_output(input, g, gamma, y, n, eps);
+        set_flag(PIPE_V, PIPE_MTE3, ev);
+        wait_flag(PIPE_V, PIPE_MTE3, ev);
+        store(out + start * Dim, y, 1, n * Dim, n * Dim);
+        if (i + 2 * get_block_num() < count)
+            set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+    }
+    pipe_barrier(PIPE_ALL);
+}
+
+extern "C" void run_conv(void *stream, BF *x, BF *taps, BF *previous, BF *q, BF *k, BF *v, BF *next, int tokens,
+                         int workers) {
+    int tasks = (tokens + cp::Tile - 1) / cp::Tile * 3 * cp::Heads;
+    int blocks = tasks < workers * 2 ? tasks : workers * 2;
+    kimi_short_conv<<<blocks, nullptr, stream>>>(x, taps, previous, q, k, v, next, tokens);
+}
+extern "C" void run_gate(void *stream, BF *x, BF *gate, float *norm, BF *out, int tokens, float eps, int workers) {
+    int tasks = (tokens * cp::Heads + cp::Tile - 1) / cp::Tile;
+    int blocks = tasks < workers * 2 ? tasks : workers * 2;
+    kimi_gate<<<blocks, nullptr, stream>>>(x, gate, norm, out, tokens, eps);
+}
