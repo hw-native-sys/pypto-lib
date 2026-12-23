@@ -183,6 +183,14 @@ def c1a_compressor_project(
         launch_rows = num_tokens
     width, height, _, workers = _projection_grid(launch_rows, 1, m_tile, n_tile, m_group)
     columns = HEAD_DIM // width
+    if n_tile > PROJ_NARROW_N:
+        # Masked prefill tiles may be larger than the CP shard.
+        live_rows = pl.max(1, num_tokens)
+        active_source = pl.slice(source, [live_rows, D], [0, 0])
+        active_output = pl.slice(output, [live_rows, HEAD_DIM], [0, 0])
+    else:
+        active_source = source
+        active_output = output
     with pl.spmd(workers, name_hint="proj_cmp") as projected:
         with pl.at(level=pl.Level.CORE_GROUP):
             worker = pl.tile.get_block_idx()
@@ -190,8 +198,8 @@ def c1a_compressor_project(
             for block in pl.range(worker, tasks, workers):
                 row = block // columns * height
                 rows = pl.min(height, num_tokens - row)
-                output = _projection_panel(
-                    source, weight, output, row, block, rows, width,
+                _written = _projection_panel(
+                    active_source, weight, active_output, row, block, rows, width,
                     m_tile, n_tile, k_tile, weight_cache,
                 )
     return output, projected
@@ -518,6 +526,15 @@ def c2a_compressor_project(
         launch_rows = num_tokens
     width, height, _, workers = _projection_grid(launch_rows, 2, m_tile, n_tile, m_group)
     columns = HEAD_DIM // width
+    if n_tile > PROJ_NARROW_N:
+        live_rows = pl.max(1, num_tokens)
+        active_source = pl.slice(x, [live_rows, D], [0, 0])
+        active_kv = pl.slice(kv_out, [live_rows, HEAD_DIM], [0, 0])
+        active_score = pl.slice(score_out, [live_rows, HEAD_DIM], [0, 0])
+    else:
+        active_source = x
+        active_kv = kv_out
+        active_score = score_out
     with pl.spmd(workers, name_hint="proj_cmp"):
         worker = pl.tile.get_block_idx()
         tasks = (num_tokens + height - 1) // height * (2 * columns)
@@ -526,13 +543,13 @@ def c2a_compressor_project(
             row = block // (2 * columns) * height
             rows = pl.min(height, num_tokens - row)
             if panel < columns:
-                kv_out = _projection_panel(
-                    x, wkv, kv_out, row, block, rows, width,
+                _kv = _projection_panel(
+                    active_source, wkv, active_kv, row, block, rows, width,
                     m_tile, n_tile, k_tile, weight_cache,
                 )
             else:
-                score_out = _projection_panel(
-                    x, wgate, score_out, row, block, rows, width,
+                _score = _projection_panel(
+                    active_source, wgate, active_score, row, block, rows, width,
                     m_tile, n_tile, k_tile, weight_cache,
                 )
     return kv_out, score_out
