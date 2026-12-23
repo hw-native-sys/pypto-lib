@@ -82,6 +82,7 @@ TARGET_FWD_ENGRAM_K = target_fwd.ENGRAM_K
 TARGET_FWD_ENGRAM_WEIGHT_N = target_fwd.ENGRAM_WEIGHT_N
 TARGET_FWD_ENGRAM_ROWS = target_fwd.ENGRAM_ROWS
 TARGET_FWD_ENGRAM_SHARD_ROWS = target_fwd.ENGRAM_SHARD_ROWS
+TARGET_FWD_ENGRAM_ROW_BYTES = target_fwd.ENGRAM_ROW_BYTES
 TARGET_FWD_N_HASH_COLS = target_fwd.N_HASH_COLS
 TARGET_FWD_DSPARK_MAIN_IN = target_fwd.DSPARK_MAIN_IN
 TARGET_FWD_WEIGHT_BANK_SIZE = target_fwd.WEIGHT_BANK_SIZE
@@ -171,7 +172,7 @@ def _decode_fwd_dspark_body(
     slot_ids: pl.Tensor, generations: pl.Tensor, wqkv: pl.Tensor, wqkv_indexed: pl.Tensor, draft_wqkv: pl.Tensor,
     target_embedding_weight: pl.Tensor, target_window_table: pl.Tensor, target_c2a_table: pl.Tensor, target_c1a_table: pl.Tensor,
     engram_token_map: pl.Tensor, engram_multipliers: pl.Tensor, engram_primes: pl.Tensor, engram_offsets: pl.Tensor,
-    engram_scales: pld.DistributedTensor, engram_payload: pld.DistributedTensor, engram_wkv: pl.Tensor, engram_wkv_scale: pl.Tensor, engram_weight: pl.Tensor,
+    engram_payload: pld.DistributedTensor, engram_wkv: pl.Tensor, engram_wkv_scale: pl.Tensor, engram_weight: pl.Tensor,
     hc_attn_fn: pl.Tensor, hc_attn_scale: pl.Tensor, hc_attn_base: pl.Tensor, attn_norm_weight: pl.Tensor, kv_norm_weight: pl.Tensor, attn_sink: pl.Tensor,
     wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor, qkv_rope_tables: pl.Tensor,
     c2a_index_block_table: pl.Tensor, c1a_index_block_table: pl.Tensor, c2a_compressor_wkv: pl.Tensor, c2a_compressor_wgate: pl.Tensor,
@@ -357,7 +358,7 @@ def _decode_fwd_dspark_body(
     draft_table.bind_dynamic(2, STATE_OPS_TABLE_DYN)
     draft_rope_table.bind_dynamic(0, STATE_OPS_ROPE_ROWS_DYN)
     decode_fwd(
-        engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
+        engram_ids, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
         wqkv, wqkv_indexed,
         local_x_hc, local_pre_mix, local_target_hidden_padded, hc_attn_fn,
         hc_attn_scale, hc_attn_base, attn_norm_weight,
@@ -457,8 +458,7 @@ def l2_decode_fwd_dspark(
     engram_multipliers: pl.Tensor[[2, ENGRAM_HISTORY + 1], pl.INT64],
     engram_primes: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
     engram_offsets: pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, TARGET_FWD_ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[2, TARGET_FWD_ENGRAM_K, TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (TARGET_FWD_ENGRAM_K // 32), TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -605,7 +605,7 @@ def l2_decode_fwd_dspark(
         slot_ids, generations, wqkv, wqkv_indexed, draft_wqkv,
         target_embedding_weight, target_window_table, target_c2a_table, target_c1a_table,
         engram_token_map, engram_multipliers, engram_primes, engram_offsets,
-        engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
+        engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, kv_norm_weight, attn_sink,
         wo_a, wo_a_scale, wo_b, wo_b_scale, qkv_rope_tables,
         c2a_index_block_table, c1a_index_block_table, c2a_compressor_wkv, c2a_compressor_wgate,
@@ -663,8 +663,7 @@ def l3_decode_fwd_dspark(
     engram_multipliers: pl.Array[EP_SIZE, pl.Tensor[[2, ENGRAM_HISTORY + 1], pl.INT64]],
     engram_primes: pl.Array[EP_SIZE, pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32]],
     engram_offsets: pl.Array[EP_SIZE, pl.Tensor[[2, TARGET_FWD_N_HASH_COLS], pl.INT32]],
-    engram_scales: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, TARGET_FWD_ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Array[EP_SIZE, pl.Tensor[[2, TARGET_FWD_ENGRAM_K, TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E4M3FN]],
     engram_wkv_scale: pl.Array[EP_SIZE, pl.Tensor[[2 * (TARGET_FWD_ENGRAM_K // 32), TARGET_FWD_ENGRAM_WEIGHT_N], pl.FP8E8M0]],
     engram_weight: pl.Array[EP_SIZE, pl.Tensor[[2, HC_MULT, D], pl.FP32]],
@@ -840,7 +839,7 @@ def l3_decode_fwd_dspark(
                 target_embedding_weight[rank],
                 target_window_table[rank], target_c2a_table[rank], target_c1a_table[rank],
                 engram_token_map[rank], engram_multipliers[rank], engram_primes[rank], engram_offsets[rank],
-                engram_scales, engram_payload,
+                engram_payload,
                 engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
                 hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
                 attn_norm_weight[rank],
@@ -915,7 +914,7 @@ def l3_decode_fwd_dspark(
                 target_embedding_weight[rank],
                 target_window_table[rank], target_c2a_table[rank], target_c1a_table[rank],
                 engram_token_map[rank], engram_multipliers[rank], engram_primes[rank], engram_offsets[rank],
-                engram_scales, engram_payload,
+                engram_payload,
                 engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
                 hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
                 attn_norm_weight[rank],
@@ -1142,7 +1141,7 @@ def build_tensor_specs(active_requests=1, *, start_pos=2, decode_steps=1, host_s
     specs = {}
     scalars = {}
     for name, param in inspect.signature(entry._func).parameters.items():
-        if name in ("engram_scales", "engram_payload"):
+        if name == "engram_payload":
             continue
         ann, dims = forward_tensor_annotation(param.annotation)
         if dims is None:

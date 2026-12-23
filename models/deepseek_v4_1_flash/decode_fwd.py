@@ -65,7 +65,7 @@ from engram import (
     ENGRAM_STORAGE,
     KV_OUT,
     add_engram_arguments, engram_dual_project, engram_gate_apply, engram_projection_codegen, validate_engram_group,
-    ENGRAM_K, ENGRAM_LOOKUPS_DYN, ENGRAM_ROWS, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
+    ENGRAM_K, ENGRAM_LOOKUPS_DYN, ENGRAM_ROW_BYTES, ENGRAM_ROWS, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
     build_random_engram_ids, zero_engram_window_sources,
 )
 from mega_moe import (
@@ -269,8 +269,7 @@ def _target_ffn(
 @pl.jit.inline(auto_scope=False)
 def decode_encoder(
     engram_ids: pl.Tensor[[2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -444,7 +443,7 @@ def decode_encoder(
                         if layer == 1:
                             engram_kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
                             _, engram_proj1_done = engram_dual_project(
-                                engram_ids, engram_payload, engram_scales, ENGRAM_SHARD_ROWS,
+                                engram_ids, engram_payload, ENGRAM_SHARD_ROWS,
                                 engram_wkv, engram_wkv_scale, engram_kv0, engram_kv1, tokens, 2,
                             )
                             engram_gate_apply(
@@ -879,8 +878,7 @@ def decode_decoder(
 @pl.jit.inline(auto_scope=False)
 def decode_fwd(
     engram_ids: pl.Tensor[[2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -958,7 +956,7 @@ def decode_fwd(
     moe_post = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, HC_MULT, 1], dtype=pl.FP32)
     moe_mix = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, HC_MULT, HC_MULT], dtype=pl.FP32)
     decode_encoder(
-        engram_ids, engram_scales, engram_payload,
+        engram_ids, engram_payload,
         engram_wkv, engram_wkv_scale, engram_weight,
         wqkv, wqkv_indexed,
         x_hc, pre_mix,
@@ -1028,8 +1026,7 @@ def decode_fwd(
 @pl.jit(auto_scope=False)
 def l2_decode_fwd(
     engram_ids: pl.Tensor[[2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -1098,7 +1095,7 @@ def l2_decode_fwd(
     x_hc = pl.reshape(x_hc, [MOE_TOKENS, HC_MULT, D])
     pre_mix = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT])
     decode_fwd(
-        engram_ids, engram_scales, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
+        engram_ids, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
         wqkv, wqkv_indexed,
         x_hc, pre_mix, dspark_target_hidden,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
@@ -1127,8 +1124,7 @@ def l2_decode_fwd(
 @pl.jit.host
 def l3_decode_fwd(
     engram_ids: pl.Tensor[[EP_SIZE, 2 * T_DYN * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[EP_SIZE, 2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[EP_SIZE, 2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[EP_SIZE, 2, HC_MULT, D], pl.FP32],
@@ -1285,7 +1281,7 @@ def l3_decode_fwd(
         local_moe_tokens = pl.read(moe_num_tokens, [rank])
         bucket = pl.cast(attention_count, pl.INT64) * (MOE_TOKENS + 1) + local_moe_tokens
         l2_decode_fwd(
-            engram_ids[rank], engram_scales, engram_payload,
+            engram_ids[rank], engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
             wqkv[rank], wqkv_indexed[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -1559,7 +1555,7 @@ def build_tensor_specs(*, sparse_zero_routed=False):
     request_ids = torch.nn.functional.pad(request_ids, (0, MOE_TOKENS - FIXTURE_TOKENS), value=-1)
     position_ids = torch.nn.functional.pad(position_ids, (0, MOE_TOKENS - FIXTURE_TOKENS), value=-1)
     for name in l3_decode_fwd.param_names:
-        if name in ("engram_scales", "engram_payload"):
+        if name == "engram_payload":
             continue
         annotation, dims = forward_tensor_annotation(signature.parameters[name].annotation)
         shape = [_fixture_extent(dim) for dim in dims]

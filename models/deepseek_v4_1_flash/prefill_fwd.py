@@ -74,7 +74,7 @@ from rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
 from engram import (
     ENGRAM_STORAGE,
     add_engram_arguments, engram_projection_codegen, validate_engram_group,
-    ENGRAM_K, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
+    ENGRAM_K, ENGRAM_ROW_BYTES, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
     engram, zero_engram_window_sources,
 )
 from utils import paged_slots, window_metadata
@@ -669,8 +669,7 @@ def prefill_replay_hc(
 def prefill_fwd(
     embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -995,7 +994,7 @@ def prefill_fwd(
                 engram_scale_offset = engram_slot * (ENGRAM_K // 32)
                 layer_engram_scale = engram_wkv_scale[engram_scale_offset : engram_scale_offset + ENGRAM_K // 32]
                 engram(
-                    local_engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
+                    local_engram_ids, engram_payload, engram_slot, ENGRAM_SHARD_ROWS,
                     engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
                     attn_residual, attn_residual, pre_mix=local_pre,
                     active_rows=pl.cast(local_encoder_active, pl.INDEX),
@@ -1225,8 +1224,7 @@ def prefill_fwd(
 def l2_prefill_fwd(
     embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -1324,7 +1322,7 @@ def l2_prefill_fwd(
 ) -> None:
     prefill_fwd(
         embedding_weight,
-        engram_ids, engram_scales, engram_payload,
+        engram_ids, engram_payload,
         engram_wkv, engram_wkv_scale, engram_weight,
         embedding_ids, initial_pre, identity_rows,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
@@ -1367,8 +1365,7 @@ def l2_prefill_fwd(
 def l3_prefill_fwd(
     embedding_weight: pl.Tensor[[RANKS, VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[RANKS, 2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Array[RANKS, pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN]],
     engram_wkv_scale: pl.Array[RANKS, pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0]],
     engram_weight: pl.Array[RANKS, pl.Tensor[[2, HC_MULT, D], pl.FP32]],
@@ -1495,7 +1492,7 @@ def l3_prefill_fwd(
         head_logits_done = pld.window(head_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         l2_prefill_fwd(
             embedding_weight[rank],
-            engram_ids[rank], engram_scales, engram_payload,
+            engram_ids[rank], engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
             embedding_ids[rank], initial_pre[rank], identity_rows[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -1539,8 +1536,7 @@ def l3_prefill_fwd(
 def l2_prefill_fwd_dspark(
     embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -1649,7 +1645,7 @@ def l2_prefill_fwd_dspark(
 ) -> None:
     prefill_fwd(
         embedding_weight,
-        engram_ids, engram_scales, engram_payload,
+        engram_ids, engram_payload,
         engram_wkv, engram_wkv_scale, engram_weight,
         embedding_ids, initial_pre, identity_rows,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
@@ -1699,8 +1695,7 @@ def l2_prefill_fwd_dspark(
 def l3_prefill_fwd_dspark(
     embedding_weight: pl.Tensor[[RANKS, VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[RANKS, 2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Array[RANKS, pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN]],
     engram_wkv_scale: pl.Array[RANKS, pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0]],
     engram_weight: pl.Array[RANKS, pl.Tensor[[2, HC_MULT, D], pl.FP32]],
@@ -1840,7 +1835,7 @@ def l3_prefill_fwd_dspark(
         head_logits_done = pld.window(head_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         l2_prefill_fwd_dspark(
             embedding_weight[rank],
-            engram_ids[rank], engram_scales, engram_payload,
+            engram_ids[rank], engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
             embedding_ids[rank], initial_pre[rank], identity_rows[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -1885,7 +1880,7 @@ def l3_prefill_fwd_dspark(
         )
 
 
-_ENGRAM_WINDOWS = ("engram_scales", "engram_payload")
+_ENGRAM_WINDOWS = ("engram_payload",)
 PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd.param_names if name not in _ENGRAM_WINDOWS)
 DSPARK_PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd_dspark.param_names if name not in _ENGRAM_WINDOWS)
 
