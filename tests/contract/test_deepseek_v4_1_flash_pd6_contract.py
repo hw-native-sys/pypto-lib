@@ -45,6 +45,7 @@ if __name__ == "__main__":
     ROWS = WIDTH + 1
 
     class PD6Contract(unittest.TestCase):
+        @unittest.skipUnless(find_spec("pypto"), "HOST tensor annotations require PyPTO")
         def test_stacked_host_weights(self):
             import decode_moe
             import lm_head
