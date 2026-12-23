@@ -51,7 +51,7 @@ def _gdn_wy_fast(
     w_out: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
     u_out: pl.Out[pl.Tensor[[T_DYN, H, D], pl.FP16]],
 ):
-    """The token count must be a multiple of CHUNK_TILE; a block walks one whole chunk."""
+    """Compute W and U per chunk and value head. The token count must be a multiple of CHUNK_TILE."""
     k.bind_dynamic(0, T_DYN)
     v.bind_dynamic(0, T_DYN)
     a_in.bind_dynamic(0, T_DYN)
@@ -65,9 +65,15 @@ def _gdn_wy_fast(
     a_flat = pl.reshape(a_in, [t_dim, A_WIDTH])
     w_flat = pl.reshape(w_out, [t_dim, VAL_WIDTH])
     u_flat = pl.reshape(u_out, [t_dim, VAL_WIDTH])
-    for c0 in pl.spmd(t_dim // CHUNK_TILE, name_hint="wy_fast"):
-        t0 = c0 * CHUNK_TILE
-        for hh in pl.range(H):
+    tasks = (t_dim // CHUNK_TILE) * H
+    # Each worker pairs one Cube core with one vector core.
+    clusters = pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count())
+    workers = pl.min(tasks, clusters)
+    for worker in pl.spmd(workers, name_hint="wy_fast"):
+        stride = pl.cast(pl.tile.get_block_num(), pl.INDEX)
+        for task in pl.range(worker, tasks, stride):
+            t0 = (task // H) * CHUNK_TILE
+            hh = task % H
             col = hh * CHUNK_TILE
             a_chunk = a_flat[t0 : t0 + CHUNK_TILE, col : col + CHUNK_TILE]
             beta_row = beta[hh : hh + 1, t0 : t0 + CHUNK_TILE]
