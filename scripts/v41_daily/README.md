@@ -22,10 +22,12 @@ suite that failed and leave its previous measurement visible.
 | Throughput | 128K, equivalent EP64, balanced EPLB, K=3, 3.5 tokens per step, B8/16/32/64/128/256 per card, 3+10 steps | Minimum per-rank median. Rates use this Device wall time. The raw suite report also shows slowest-rank results. |
 | Lowlat | TP8, batch one, 16K and 128K with separate real snapshots, K=7, fixed five tokens, 10+100 steps | Minimum per-rank median. Group TPOT uses the sum of step maxima divided by 500 tokens. |
 
-The throughput comment shows the median Host wall time in milliseconds
-from entry to return of `session.step()` over the ten measured steps.
-The publisher reads `host_wall_median_ms` from each measured case.
-This excludes input preparation and checks outside the call. The per-card
+The throughput comment labels `host_wall_median_ms` according to
+`host_timing` across all six batches. Synchronous replay measures
+the duration of `session.step()` (`run_duration`), excluding work outside
+the call. Pipelined replay measures the time between consecutive Host
+result returns (`result_interval`). The publisher rejects mixed timing
+modes. Both use the median over the ten measured steps. The per-card
 rate and milliseconds per token still use Device wall time. The full
 report retains per-user and eight-card rates.
 

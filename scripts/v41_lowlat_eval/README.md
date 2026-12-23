@@ -22,10 +22,41 @@ tokens after the restored anchor. Each 100-step timing interval commits 500
 tokens across the entire group.
 
 This is controlled performance replay. Forced output IDs are unsuitable
-for testing agreement with serving. Each dispatch still checks rank
-agreement, draft-prefix consistency, acceptance count, generation and
-position advancement. The first and last steps also check proposal
-distributions. A failed check invalidates the run.
+for testing agreement with serving. A failed check invalidates the run.
+
+## Host execution and validation
+
+In `latest` mode with Device Engram, preparation declares resident shards
+as `pl.Array` inputs and lowers one `pld.spmd` scope to a native TP8 Group.
+Host feedback keeps its dense tensor shape and Engram uses read-only
+windows. Each step executes its own HOST orchestration. Rerun `prepare`
+to rebuild the program with the new cache key.
+
+By default, `perf` and `run` wait for each TP8 step to finish on all
+ranks. A fast rank can otherwise send the next step's notification
+before a slower rank resets its local counter, losing that notification.
+Only use `perf --two-inflight` with a model that guarantees this ordering
+across ranks. This experimental option requires latest mode with Device
+Engram and cannot be combined with `--check-replay`. It enables the
+[ordered two-step replay](../v41_dspark_eval/README.md#host-feedback-during-performance-replay).
+After checking the first step alone, it submits N+1 before waiting for N.
+Only the Host outputs alternate between two slots. Both steps reuse
+the program's communication windows and read-only Engram. Each chip
+updates its resident KV history in order.
+The first and last state reads run with no other outstanding dispatch.
+The raw `host_result_monotonic_ns` list records Host result returns
+in step order, including warmup.
+
+The `ordered_two_inflight` path checks the returned count and live token IDs
+immediately. Before reusing a Host slot, it saves all ranks' feedback
+(896 bytes per intermediate step). After the final result it verifies
+every saved step in order, including active width, commit, accepted prefix,
+draft IDs, confidences and first query position. Any failed check invalidates
+the run. It reads the full recurrent state on the first and last steps
+to check generation, position, saved drafts, Engram history and proposal
+distributions. The raw results record `replay_mode` and `state_checks`.
+Use `run` or `--check-replay` for synchronous per-step state checks.
+Fixed mode, diagnostics and Host-side Engram ID updates retain that path.
 
 ## Component modes
 
@@ -175,7 +206,7 @@ Rerun `prepare` to replace any plan created with the retired inputs.
 python "$LL" perf --workdir "$WORK" -d "$TASK_DEVICE"
 ```
 
-`run` is an alias for this performance measurement. The sampler uses the
+The sampler uses the
 snapshot policy unless `--temperature` or `--seed` is supplied.
 `--cases` selects zero-based plan indices. Shorter runs must retain at least
 one warmup and one timed step. `--check-replay` restores each request and

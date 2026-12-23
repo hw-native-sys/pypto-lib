@@ -38,8 +38,13 @@ def compare_tokens(tokens, expected):
 
 def verify_step(outputs, *, anchor, generation, limit, previous, width, vocab, greedy):
     """Check the live prefix on every rank, including the proposal consumed by the next step."""
-    meta = outputs["state_meta"][:, 0]
-    state = outputs["state_tokens"][:, 0]
+    accepted = verify_feedback(outputs, anchor=anchor, previous_drafts=previous[1:], width=width, vocab=vocab)
+    verify_state(outputs, anchor=anchor, generation=generation, limit=limit, accepted=accepted, vocab=vocab, greedy=greedy)
+    return accepted
+
+
+def verify_feedback(outputs, *, anchor, previous_drafts, width, vocab):
+    """Check the values returned by the chip into this dispatch's output slot."""
     counts = outputs["accepted_counts"].flatten()
     count = int(counts[0])
     if (counts.numel() != TP or width not in (1, WIDTH) or count != min(width, ACCEPT)
@@ -48,23 +53,17 @@ def verify_step(outputs, *, anchor, generation, limit, previous, width, vocab, g
     live = outputs["accepted_ids"][:, 0, :count]
     if not live.eq(live[:1]).all() or live.min() < 0 or live.max() >= vocab:
         raise ValueError(f"Invalid or divergent accepted IDs at position {anchor}")
-    if not live[0, :-1].eq(previous[1:count]).all():
+    if not live[0, :-1].eq(previous_drafts[:count - 1]).all():
         raise ValueError("Accepted prefix disagrees with the previous draft")
-    new = anchor + count
-    header = meta.new_tensor([1, generation, new, new, DRAFT_TOKENS, limit])
     drafts = outputs["draft_ids"][:, 0]
     conf = outputs["confidences"][:, 0]
-    if (tuple(state.shape) != (TP, WIDTH) or tuple(drafts.shape) != (TP, DRAFT_TOKENS)
-            or conf.shape != drafts.shape):
+    if tuple(drafts.shape) != (TP, DRAFT_TOKENS) or conf.shape != drafts.shape:
         raise ValueError("Expected seven drafts per TP rank")
     checks = {
         "active width": outputs["active_widths"].eq(width),
         "commit": outputs["committed"].eq(1),
-        "request position, generation or capacity": meta[:, :6].eq(header),
         "last sampled token": outputs["last_sampled"].flatten().eq(live[:, -1]),
-        "next anchor token": state[:, 0].eq(live[:, -1]),
         "draft range": (drafts >= 0) & (drafts < vocab),
-        "saved draft tokens": state[:, 1:].eq(drafts),
         "replicated drafts": drafts.eq(drafts[:1]),
         "confidence range": (conf >= 0) & (conf <= 1),
         "replicated confidences": torch.isclose(conf, conf[:1], rtol=1e-4, atol=1e-6),
@@ -72,6 +71,22 @@ def verify_step(outputs, *, anchor, generation, limit, previous, width, vocab, g
     for name, valid in checks.items():
         if not valid.all():
             raise ValueError(f"Invalid {name} at position {anchor}")
+    return live[0].tolist()
+
+
+def verify_state(outputs, *, anchor, generation, limit, accepted, vocab, greedy):
+    """Read recurrent state only at a boundary where no successor can overwrite it."""
+    meta = outputs["state_meta"][:, 0]
+    state = outputs["state_tokens"][:, 0]
+    drafts = outputs["draft_ids"][:, 0]
+    new = anchor + len(accepted)
+    header = meta.new_tensor([1, generation, new, new, DRAFT_TOKENS, limit])
+    if not meta[:, :6].eq(header).all():
+        raise ValueError(f"Invalid request position, generation or capacity at position {anchor}")
+    if tuple(state.shape) != (TP, WIDTH) or not state[:, 0].eq(accepted[-1]).all():
+        raise ValueError(f"Invalid next anchor token at position {anchor}")
+    if not state[:, 1:].eq(drafts).all():
+        raise ValueError(f"Invalid saved draft tokens at position {anchor}")
     if meta.shape[-1] > 16:
         probs = meta[:, 16:].view(torch.float32).reshape(len(meta), DRAFT_TOKENS, vocab)
         sums = probs.sum(-1)
@@ -80,4 +95,3 @@ def verify_step(outputs, *, anchor, generation, limit, previous, width, vocab, g
         torch.testing.assert_close(probs, probs[:1].expand_as(probs), rtol=1e-4, atol=1e-6)
         if greedy and not probs.gather(-1, drafts.long().unsqueeze(-1)).eq(1).all():
             raise ValueError("Greedy proposal distribution disagrees with the published draft IDs")
-    return live[0].tolist()

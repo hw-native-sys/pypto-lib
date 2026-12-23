@@ -15,13 +15,14 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from host_report import add_swimlanes
 from trace_data import extract
 
 
 DEVICES = [21, 20, 7, 6, 3, 2, 1, 0]
 
 
-def capture(group):
+def capture(group, *, overlap=False):
     """Use shuffled physical device IDs, unrelated counter epochs and two clock rates."""
     events, edges, chips = [], [], []
     pids = list(range(100, 108))
@@ -52,6 +53,8 @@ def capture(group):
         ))
     walls = []
     starts = [0, 200, 230, 270, 1000, 2000, 2100, 2300]
+    if overlap:
+        starts[2:4] = [211, 222]
     for index, start in enumerate(starts):
         run = index + 2
         if group:
@@ -64,7 +67,7 @@ def capture(group):
             shared = dict(run_id=run, worker_id=rank, task_slot=0 if group else rank)
             if not group:
                 submit = span("node.submit", 17, start + rank * 0.2, group_size=1, **shared)
-            native = dict(dispatch_id=index + 1, generation=run, slot_id=0)
+            native = dict(dispatch_id=index + 1, generation=run, slot_id=index % 2)
             task = dict(**shared, group_index=rank if group else 0)
             sent = span("node.dispatch", 17, start + 3, **task, **native)
             flow("submit to dispatch", submit, sent)
@@ -87,6 +90,22 @@ def capture(group):
 
 
 class TraceDataTests(unittest.TestCase):
+    def test_overlapping_groups_reuse_slots_and_keep_same_card_gaps(self):
+        trace, cases = capture(True, overlap=True)
+        trace["traceEvents"].reverse()
+        data = extract(trace, DEVICES, cases)
+        steps = data["A"]["steps"]
+        self.assertLess(steps[1]["prepare"][7][1], steps[0]["device"][7][1])
+        self.assertEqual(data["A"]["gaps_us"], [list(range(10, 2, -1))] * 2)
+        files = {"report.csv": "prompt_tokens\n16384\n131072\n", "report.md": "# TP8\n"}
+        metrics = add_swimlanes(files, "lowlat", [{}, {}], {"16K": data["A"], "128K": data["B"]})
+        self.assertEqual(metrics, [(0.010, 2, 2), (0.149, 0, 2)])
+        prepare = next(e["args"] for e in trace["traceEvents"]
+                       if e.get("args", {}).get("source_event_name") == "chip.run.bind")
+        prepare["slot_id"] ^= 1
+        with self.assertRaisesRegex(ValueError, "Invalid native invocation identity"):
+            extract(trace, DEVICES, cases)
+
     def test_warmups_and_gaps_between_cases_are_excluded(self):
         for grouped in (True, False):
             trace, cases = capture(grouped)

@@ -11,6 +11,38 @@ input flag. To read a verified private copy of the same release, set
 workspace when migrating. Clear any old question file or snapshot paths.
 Legacy KV cannot be used as natural input.
 
+## Host feedback during performance replay
+
+With the latest components, `perf` uses `replay_mode=ordered_two_inflight`.
+It submits step zero alone and checks its result. In steady state it
+submits step N+1 before waiting for N. It validates N before reusing
+that Host slot for N+2. Each step executes its own HOST entry. The last
+step drains before the driver checks the final KV positions. A failed
+submission, result or check drains outstanding work and invalidates
+the measurement. Fixed mode and accuracy replay stay synchronous.
+
+Only the forced counts and Host outputs alternate between the two slots.
+Each submission reuses the program's communication windows, read-only
+Engram and weights. Each chip advances its own resident KV history in
+submission order. Ranks may progress at different speeds. The model must
+finish all remote uses before overwriting a shared communication buffer
+and distinguish successive notifications. If a model requires all ranks
+to finish a step before starting the next one, wait for the result before
+submitting the next step.
+Verify actual enqueue overlap with both stream records in the Host trace.
+
+Preparation declares the per-rank resident tensors as `pl.Array` parameters.
+For controlled performance replay, all ranks have the same MoE and attention
+row counts. The HOST entry reads those counts once and submits one native
+`pld.spmd` Group. Accuracy replay retains per-rank counts. Regenerate the
+compiled artifacts after switching to this interface.
+
+In ordered replay, `host_result_monotonic_ns` records the Host clock at
+each successful result return, including warmup. `host_timing=result_interval`
+measures the time between those returns, starting at the first submission
+for step zero. Fixed mode measures `run_duration`. Device wall time and
+the same-card gap use the existing hardware counters.
+
 ## Quick start and terminal logs
 
 The operator display and Markdown report default to Chinese. Use `--lang en`

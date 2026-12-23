@@ -11,6 +11,7 @@
 import ast
 import os
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -41,6 +42,22 @@ def _submit_chip(orch, chip, args, config, **kwargs):
 """
 
 
+# PyPTO's Calendar code generator emits this dual-purpose helper even
+# when the entry consists entirely of one-worker submissions.
+CALENDAR_SOURCE = SOURCE.split("def _submit_chip", 1)[0] + """
+def _submit_chip(orch, chip, args, config, *, outer_calendar_hash=None, **kwargs):
+    submit = orch.submit_next_level_group if "workers" in kwargs else orch.submit_next_level
+    default_bucket = config.outer_calendar_hash
+    if outer_calendar_hash is None and default_bucket is not None:
+        return submit(chip, args, config, **kwargs)
+    config.outer_calendar_hash = 0 if outer_calendar_hash is None else outer_calendar_hash
+    try:
+        return submit(chip, args, config, **kwargs)
+    finally:
+        config.outer_calendar_hash = default_bucket
+"""
+
+
 def execute(source, tasks, orch, config):
     scope = {"TaskArgs": list}
     exec(compile(source, "<sample_host>", "exec"), scope)
@@ -51,6 +68,56 @@ def execute(source, tasks, orch, config):
 
 
 class BoundHostTest(unittest.TestCase):
+    def test_tp8_compile_uses_one_group_and_leaves_unknown_loops_intact(self):
+        from scripts.v41_lowlat_eval.program import _group_host_entry
+
+        config = SimpleNamespace(outer_calendar_hash=13)
+        with tempfile.TemporaryDirectory() as directory:
+            entry = Path(directory) / "orchestration" / "host_orch.py"
+            entry.parent.mkdir()
+            entry.write_text(CALENDAR_SOURCE)
+            _group_host_entry(entry.parent.parent)
+            orch = Mock()
+            execute(entry.read_text(), list(range(8)), orch, config)
+            orch.submit_next_level.assert_not_called()
+            orch.submit_next_level_group.assert_called_once()
+            self.assertEqual(orch.submit_next_level_group.call_args.kwargs["workers"], list(range(8)))
+            unsupported = CALENDAR_SOURCE.replace("range(0, world_size, 1)", "range(0, world_size - 1, 1)")
+            entry.write_text(unsupported)
+            _group_host_entry(entry.parent.parent)
+            self.assertEqual(entry.read_text(), unsupported)
+
+    def test_calendar_helper_batches_singles_and_keeps_the_effective_bucket(self):
+        config = SimpleNamespace(outer_calendar_hash=27)
+        rows = list(range(8))
+        original = Mock()
+        expected = execute(CALENDAR_SOURCE, rows, original, config)
+        self.assertEqual(original.submit_next_level.call_count, 8)
+        original.submit_next_level_group.assert_not_called()
+        for bucket, key in ((None, 0), (0, 0), (27, 27)):
+            config.outer_calendar_hash = bucket
+            source, stats = optimize_host_orch_source(CALENDAR_SOURCE)
+            self.assertTrue(stats["optimized"])
+            orch = Mock()
+            keys = []
+            orch.submit_next_level_group.side_effect = lambda *args, **kw: keys.append(args[2].outer_calendar_hash)
+            self.assertEqual(execute(source, rows, orch, config), expected)
+            self.assertEqual(keys, [key])
+            self.assertEqual(config.outer_calendar_hash, bucket)
+            orch.submit_next_level.assert_not_called()
+
+    def test_native_group_entry_keeps_its_template(self):
+        for submit in (
+            "orch.submit_next_level_group(callables['decoder'], args, config, workers=[0, 1])",
+            "_submit_chip(orch, callables['decoder'], args, config, workers=[0, 1], outer_calendar_hash=7)",
+        ):
+            source = f"def entry(orch, args, config, *, callables):\n    handle = {submit}\n"
+            if submit.startswith("_submit_chip"):
+                source += CALENDAR_SOURCE[CALENDAR_SOURCE.index("def _submit_chip"):]
+            result, stats = optimize_host_orch_source(source)
+            self.assertEqual(result, source)
+            self.assertTrue(stats["native_batched"])
+
     def test_group_matches_individual_arguments_and_preserves_calendar(self):
         source, stats = optimize_host_orch_source(SOURCE)
         self.assertTrue(stats["bound_descriptors"])
@@ -96,8 +163,7 @@ class BoundHostTest(unittest.TestCase):
             self.assertFalse(stats["optimized"])
 
     def test_explicit_calendar_group_includes_all_ranks(self):
-        keyed = SOURCE.replace("worker=rank)", "worker=rank, outer_calendar_hash=tensors['data'][rank])")
-        keyed = keyed.replace("seed + args[0]", "kwargs.pop('outer_calendar_hash')")
+        keyed = CALENDAR_SOURCE.replace("worker=rank)", "worker=rank, outer_calendar_hash=tensors['data'][rank])")
         source, stats = optimize_host_orch_source(keyed)
         self.assertTrue(stats["optimized"])
         keys = []
@@ -113,6 +179,33 @@ class BoundHostTest(unittest.TestCase):
 
 
 class CountAdapterTest(unittest.TestCase):
+    def test_distributed_metadata_keeps_local_array_and_global_buffer_shapes_distinct(self):
+        resident = SimpleNamespace(name="qkv_rope_tables", shape=[2, -1, 64], array_extent=8)
+        self.assertEqual(runtime._session_shape(resident), (8, 2, -1, 64))
+        self.assertEqual(resident.shape, [2, -1, 64])
+        for plain in (SimpleNamespace(shape=[8, 32]), SimpleNamespace(shape=[12, 8], array_extent=None)):
+            self.assertEqual(runtime._session_shape(plain), tuple(plain.shape))
+        resident.array_extent = 4
+        with self.assertRaisesRegex(ValueError, "qkv_rope_tables"):
+            runtime._session_shape(resident)
+
+    def test_uniform_counts_are_bound_before_group(self):
+        source = Path(runtime.__file__).with_name("entries.py").read_bytes()
+        model = (b"def _decode_fwd_dspark_body(shared_w3_scale, local_moe_tokens: pl.Scalar[pl.INT32], "
+                 b"attention_count: pl.Scalar[pl.INT32], group_rows: pl.Scalar[pl.INT32], final_norm_weight): pass")
+        tree = ast.parse(runtime._adapt_count_abi(source, model, uniform_counts=True))
+        host = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "l3_decode_fwd_dspark_eval")
+        loop = next(n for n in host.body if isinstance(n, ast.For))
+        self.assertNotIn("pl.read", ast.unparse(loop))
+        self.assertIn("outer_calendar_hash=bucket", ast.unparse(loop))
+        start = next(i for i, stmt in enumerate(host.body) if ast.unparse(stmt).startswith("local_moe_tokens ="))
+        prefix = compile(ast.Module(body=host.body[start:host.body.index(loop)], type_ignores=[]), "<counts>", "exec")
+        for attention, moe in ((32, 32), (0, 4), (8, 0)):
+            pl = SimpleNamespace(read=lambda x, ix: x[ix[0]], cast=lambda x, _: x, max=max, INT64=64)
+            args = dict(pl=pl, DECODE_BATCH=8, PADDED_ROWS=32, moe_num_tokens=[moe]*8, attention_num_tokens=[attention]*8)
+            exec(prefix, args)
+            self.assertEqual(args["bucket"], ((attention * 33 + moe) * 33 + max(1, attention)) * 9 + 8)
+
     def test_selected_count_signature(self):
         entry = Path(runtime.__file__).with_name("entries.py").read_bytes()
         old = b"moe_num_tokens: pl.Tensor, attention_num_tokens: pl.Tensor"

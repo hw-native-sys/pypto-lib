@@ -1517,6 +1517,70 @@ def _check_perf_slots(initial: torch.Tensor, final: torch.Tensor, accepted: torc
         raise RuntimeError("Native decode did not advance every request by its recorded acceptance count")
 
 
+def _replay_perf(
+    session: StandaloneDSparkSession, accept_plan: torch.Tensor, warmup: int,
+) -> tuple[list[float], list[float], list[float], list[int]]:
+    """Validate each result before its Host buffers can be reused."""
+    total_steps, ranks, batch = accept_plan.shape
+    rounds = total_steps - warmup
+    timings: list[float] = []
+    accepted: list[float] = []
+    widths: list[float] = []
+    t = LOG.text
+    pipelined = len(session.host_slots) == 2
+    label = t("结果间隔 ", "Result interval ") if pipelined else t("主机 ", "Host ")
+    started = time.perf_counter()
+
+    def prepare(index, slot):
+        buf = session.host_slots[slot]["forced_accept_counts"]
+        buf.zero_()
+        buf[:, :batch].copy_(accept_plan[index])
+
+    def submit(index, slot):
+        prepare(index, slot)
+        return session.submit_step(slot)
+
+    def consume(index, slot, elapsed_ms):
+        nonlocal started
+        outputs = session.host_slots[slot]
+        counts = outputs["accepted_counts"]
+        active = outputs["active_widths"][:, :batch]
+        if batch < counts.shape[1] and bool((counts[:, batch:] != 0).any()):
+            raise RuntimeError("Inactive padding slot committed tokens unexpectedly")
+        if bool((active != DECODE_SEQ).any()):
+            raise RuntimeError(f"Missing active verification rows at step {index}")
+        if not torch.equal(counts[:, :batch], accept_plan[index]):
+            raise RuntimeError(f"Per-request acceptance diverged from plan at step {index}")
+        step_acc = float(counts[:, :batch].float().mean().item())
+        step_wid = float(active.float().mean().item())
+        detail = label + f"{elapsed_ms:.2f} ms  ·  " + t("接受数 ", "Accepted ") + f"{step_acc:.3f}"
+        if index < warmup:
+            LOG.info("WARMUP", f"{index + 1}/{warmup}  " + detail)
+            started = time.perf_counter()
+            return
+        timings.append(elapsed_ms)
+        accepted.append(step_acc)
+        widths.append(step_wid)
+        n = index - warmup + 1
+        LOG.progress(
+            "PERF", n, rounds, f"B{batch} · GB{batch * ranks}  " + t("测量 ", "Round ") + f"{n}/{rounds}",
+            elapsed_sec=time.perf_counter() - started, extra=detail + f"  ·  s={step_wid:.2f}",
+        )
+
+    if pipelined:
+        from scripts.v41_dspark_eval.replay import replay_steps
+
+        results = replay_steps(total_steps, submit, consume)
+    else:
+        results = []
+        for index in range(total_steps):
+            prepare(index, 0)
+            before = time.perf_counter()
+            session.step()
+            consume(index, 0, (time.perf_counter() - before) * 1000)
+    return timings, accepted, widths, results
+
+
 def run_single_batch_perf(
     *,
     global_batch: int,
@@ -1688,7 +1752,11 @@ def run_single_batch_perf(
     )
     from pypto.runtime.log_config import configure_log, current_level
 
+    pipelined = os.getenv("V41_EVAL_VERSION_MODE") == "latest"
     case_info = {
+        "replay_mode": "ordered_two_inflight" if pipelined else "synchronous",
+        "host_buffer_slots": 2 if pipelined else 1,
+        "host_timing": "result_interval" if pipelined else "run_duration",
         "case_key": cfg.case_key,
         "artifact_case_key": cfg.artifact_case_key,
         "ep_mode": ep_mode,
@@ -1736,9 +1804,6 @@ def run_single_batch_perf(
         "hbm_budget_bytes": hbm_gib_per_card * (1 << 30),
     }
 
-    host_round_ms: list[float] = []
-    measured_accepted_counts: list[float] = []
-    measured_active_widths: list[float] = []
     session_telemetry: dict[str, Any] = {}
 
     prior_level = current_level()
@@ -1758,6 +1823,7 @@ def run_single_batch_perf(
                         engram_tables=tables,
                         synthetic_weights=synthetic_weights,
                         zero_engram=zero_engram,
+                        pipelined=pipelined,
                     )
                     plan = session.planned_hbm_per_card()
                     case_info["hbm_plan"] = plan
@@ -1785,46 +1851,10 @@ def run_single_batch_perf(
 
                         LOG.detail("RUN", t("输入已就绪，开始解码。预热轮不计入统计。",
                                             "Inputs ready. Starting decode. Warmup is excluded from statistics."))
-                        t_loop = time.perf_counter()
-                        for step_idx in range(total_steps):
-                            if step_idx == warmup:
-                                LOG.detail("PERF", t(f"开始 {rounds} 轮正式测量，逐轮记录主机耗时和接受数。",
-                                                     f"Starting {rounds} measured rounds. Recording host time and acceptance."))
-                                t_loop = time.perf_counter()
-                            buf = session.host_buffers["forced_accept_counts"]
-                            buf.zero_()
-                            buf[:, :per_rank_batch].copy_(accept_plan[step_idx])
-                            t_step = time.perf_counter()
-                            session.step()
-                            elapsed_ms = (time.perf_counter() - t_step) * 1000.0
-                            acc_all = session.host_buffers["accepted_counts"]
-                            wid_all = session.host_buffers["active_widths"]
-                            step_acc = float(acc_all[:, :per_rank_batch].float().mean().item())
-                            step_wid = float(wid_all[:, :per_rank_batch].float().mean().item())
-                            if per_rank_batch < compiled_batch and bool((acc_all[:, per_rank_batch:] != 0).any()):
-                                raise RuntimeError("Inactive padding slot committed tokens unexpectedly")
-                            if bool((wid_all[:, :per_rank_batch] != DECODE_SEQ).any()):
-                                raise RuntimeError(f"Missing active verification rows at step {step_idx}")
-                            if not torch.equal(acc_all[:, :per_rank_batch], accept_plan[step_idx]):
-                                raise RuntimeError(f"Per-request acceptance diverged from plan at step {step_idx}")
-                            if step_idx < warmup:
-                                LOG.info(
-                                    "WARMUP",
-                                    f"{step_idx + 1}/{warmup}  " + t("主机耗时 ", "Host ")
-                                    + f"{elapsed_ms:.2f} ms  ·  " + t("接受数 ", "Accepted ") + f"{step_acc:.3f}",
-                                )
-                            else:
-                                host_round_ms.append(elapsed_ms)
-                                measured_accepted_counts.append(step_acc)
-                                measured_active_widths.append(step_wid)
-                                r_num = step_idx - warmup + 1
-                                LOG.progress(
-                                    "PERF", r_num, rounds,
-                                    f"B{per_rank_batch} · GB{global_batch}  " + t("测量 ", "Round ") + f"{r_num}/{rounds}",
-                                    elapsed_sec=time.perf_counter() - t_loop,
-                                    extra=t("主机 ", "Host ") + f"{elapsed_ms:.2f} ms  ·  "
-                                    + t("接受数 ", "Accepted ") + f"{step_acc:.3f}  ·  s={step_wid:.2f}",
-                                )
+                        replay = _replay_perf(session, accept_plan, warmup)
+                        host_round_ms, measured_accepted_counts, measured_active_widths, results = replay
+                        if results:
+                            case_info["host_result_monotonic_ns"] = results
                         initial = (torch.full((WORLD_SIZE, per_rank_batch), start_pos, dtype=torch.int32)
                                    if synthetic_kv else expanded_plan.state_meta[:, :per_rank_batch, STATE_ANCHOR])
                         _check_perf_slots(initial, session.read_device_buffer("state_meta"), accept_plan)
@@ -4407,6 +4437,7 @@ def _cmd_perf(args: argparse.Namespace) -> int:
             pp_dir / "shared_backbone", logical=stable_root / "shared_backbone",
         ),
         "build": suite_build_identity(),
+        "version_mode": os.getenv("V41_EVAL_VERSION_MODE"),
         "versions": {k: v["requested"] for k, v in active_versions().items()},
         "suite": {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in Path(__file__).parent.glob("*.py")},
     }

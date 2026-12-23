@@ -12,18 +12,21 @@ from __future__ import annotations
 
 from contextlib import ExitStack
 import hashlib
+import inspect
 import shutil
 from pathlib import Path
 
 import torch
 
 from .metrics import attach_samples, capture_trace, parse_trace
-from .scenario import TP, WIDTH, check_counts
+from .program import rank_arrays
+from .scenario import HOST_FEEDBACK as _FEEDBACK
+from .scenario import ACCEPT, STEP_OUTPUTS, TP, WIDTH, check_counts
 from .snapshot import update_inputs
-from .validation import compare_tokens, verify_step
+from .validation import compare_tokens, verify_feedback, verify_state, verify_step
 
-_READBACK = ("accepted_ids", "accepted_counts", "active_widths", "last_sampled", "draft_ids", "confidences",
-             "committed", "state_tokens")
+_READBACK = (*STEP_OUTPUTS, "state_tokens")
+_RECURRENT = ("state_tokens", "state_meta")
 
 
 def _engram(stack, worker, checkpoint, data):
@@ -60,16 +63,16 @@ def _upload(worker, target, value):
     copy_cpu_to_stacked(value, target, worker)
 
 
-def _step_buffers(specs):
+def _step_buffers(specs, names=(*_READBACK, "state_meta", "engram_ids", "sampling_positions")):
     """Register these small transfers once before the chip workers fork."""
-    names = {*_READBACK, "state_meta", "engram_ids", "sampling_positions"}
     return {spec.name: torch.empty(spec.shape, dtype=spec.dtype).share_memory_()
             for spec in specs if spec.name in names}
 
 
 def _read_step(worker, buffers, host, full):
     for name in _READBACK:
-        worker.copy_stacked_from(buffers[name], host[name])
+        if buffers[name] is not host[name]:
+            worker.copy_stacked_from(buffers[name], host[name])
     out = {name: host[name] for name in _READBACK}
     # Read only the fixed header between the first and last probability checks.
     meta = buffers["state_meta"]
@@ -172,7 +175,108 @@ def _decode(model, worker, compiled, config, buffers, host, data, diag):
     }
 
 
-def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, check_replay=False, diagnostics=None):
+def _decode_feedback(model, worker, compiled, config, buffers, host, data, slots):
+    """Save completed feedback before slot reuse and check every step in order."""
+    from golden.runner import _strip_ssa_suffix
+    from scripts.v41_dspark_eval.replay import replay_steps
+
+    names = [_strip_ssa_suffix(param.name) for param in compiled._get_metadata()[0]]
+    args = [tuple(slot[name] if name in slot else buffers[name] for name in names) for slot in slots]
+    inputs = data["tensors"]
+    meta = data["metadata"]
+    anchor = meta["anchor"]
+    generation = int(inputs["generations"].flatten()[0])
+    previous_drafts = inputs["state_tokens"].reshape(-1, WIDTH)[0, 1:]
+    width = int(inputs["state_meta"].reshape(-1, model.REJECTION_STATE_META_WIDTH)[0, 4]) + 1
+    history = []
+    counts = []
+    digests = []
+    last = meta["steps"] - 1
+    # Only the two shared slots are dispatch arguments. The private CPU copy
+    # holds 896 bytes per intermediate TP8 step, including non-owner ranks.
+    saved = {name: value.new_empty((max(0, last - 1), *value.shape)) for name, value in slots[0].items()}
+
+    def submit(_index, slot):
+        return worker.submit(compiled, *args[slot], config=config)
+
+    def check(index, outputs):
+        nonlocal anchor, previous_drafts, width
+        accepted = verify_feedback(outputs, anchor=anchor, previous_drafts=previous_drafts, width=width,
+                                   vocab=model.VOCAB)
+        count = len(accepted)
+        if not outputs["first_query_positions"].eq(anchor + count).all():
+            raise ValueError(f"Invalid first query position after {anchor}")
+        history.extend(accepted)
+        counts.append(count)
+        digest = hashlib.sha256()
+        for name in _FEEDBACK:
+            value = outputs[name]
+            if name == "accepted_ids":
+                value = value[..., :count]
+            digest.update(value.contiguous().numpy().tobytes())
+
+        if index == 0 or index == last:
+            # No other dispatch is active at either boundary.
+            for name in _RECURRENT:
+                worker.copy_stacked_from(buffers[name], host[name])
+            full = {**outputs, **host}
+            verify_state(full, anchor=anchor, generation=generation, limit=meta["limit"], accepted=accepted,
+                         vocab=model.VOCAB, greedy=meta["temperature"] < 1e-5)
+            start = model.STATE_ENGRAM_HISTORY_START
+            expected = (history[-2::-1] + [data["current_token"]] + data["history"])[:3]
+            tail = full["state_meta"][:, 0, start:start + len(expected)]
+            if not tail.eq(tail.new_tensor(expected)).all():
+                raise ValueError(f"Invalid Engram history at position {anchor + count}")
+            digest.update(bytes.fromhex(_step_digest(full, count)))
+        digests.append(digest.hexdigest())
+        previous_drafts = outputs["draft_ids"][0, 0].clone()
+        width = WIDTH
+        anchor += count
+
+    def consume(index, slot, _elapsed_ms):
+        outputs = slots[slot]
+        if index == 0:
+            check(index, outputs)
+            return
+
+        # Read the actual live prefix now. Never use the fixed acceptance
+        # target to slice an unvalidated buffer or consume unspecified IDs.
+        count = int(outputs["accepted_counts"][0, 0])
+        if count != ACCEPT:
+            raise ValueError(f"Invalid acceptance at step {index}: {count}")
+        accepted = outputs["accepted_ids"][0, 0, :count].tolist()
+        if len(accepted) != count or any(token < 0 or token >= model.VOCAB for token in accepted):
+            raise ValueError(f"Invalid accepted IDs at step {index}")
+        if index < last:
+            for name, values in saved.items():
+                values[index - 1].copy_(outputs[name])
+            return
+
+        # The final handle has returned. Check the snapshots in order, then
+        # check the still-live last slot and its full recurrent state.
+        for step in range(1, last):
+            check(step, {name: values[step - 1] for name, values in saved.items()})
+        check(last, outputs)
+
+    results = replay_steps(meta["steps"], submit, consume)
+    check_counts(counts, meta["warmup"], meta["rounds"])
+    return {
+        "host_result_monotonic_ns": results,
+        "accepted_counts": counts, "final_anchor": anchor, "step_digests": digests,
+        "accuracy": compare_tokens(history, data["expected"]) if data.get("expected") else None,
+    }
+
+
+def _resident_outputs(entry):
+    # A rank can produce a temporary and read it later in the same CHIP
+    # invocation. Its lowered array may be InOut even though the HOST
+    # declaration correctly excludes it from snapshot inputs.
+    return {name for name, p in inspect.signature(entry._func).parameters.items()
+            if getattr(p.annotation, "_param_direction", None) == "Out"}
+
+
+def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, check_replay=False, diagnostics=None,
+              pipelined=False):
     """Use one worker for the sweep. Each case restores all its own KV, state and inputs."""
     from golden.runner import _l3_pure_out_names
     from scripts.v41_dspark_eval.runtime import prepare_persistent
@@ -189,6 +293,15 @@ def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, 
     outputs = _l3_pure_out_names(compiled)
     aliases = pack.aliases
     names = pack.names
+    arrays = rank_arrays(model.ENGRAM_STORAGE)
+    if arrays:
+        if not set(_FEEDBACK).issubset(outputs):
+            raise ValueError("Decode feedback must use write-only chip outputs")
+        outputs = outputs | _resident_outputs(model.decode_fwd_lowlat)
+        for source, specs in cases:
+            missing = {spec.name for spec in specs} - outputs - names - set(aliases) - source["tensors"].keys()
+            if missing:
+                raise ValueError(f"Missing recurrent inputs: {sorted(missing)}")
     records = []
     with capture_trace(trace), ExitStack() as stack:
         sources = None
@@ -197,8 +310,15 @@ def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, 
             sources = stack.enter_context(window)
         first, specs = cases[0]
         host_domain = not external and "engram_token_map" in first["tensors"]
-        host = _step_buffers(specs)
-        inherited = tuple(host.values())
+        # A graph with Host-side hashing needs the prior result to upload the next inputs.
+        overlap = (arrays and pipelined and not check_replay and diagnostics is None
+                   and all("engram_token_map" in source["tensors"] for source, _ in cases))
+        slots = [_step_buffers(specs, _FEEDBACK) for _ in range(2)] if overlap else []
+        host = _step_buffers(specs, _RECURRENT) if overlap else _step_buffers(specs)
+        if arrays and not overlap:
+            # Strict replay uses the same compiled entry with one Host output slot.
+            host.update(_step_buffers(specs, ("first_query_positions",)))
+        inherited = tuple(host.values()) + tuple(t for slot in slots for t in slot.values())
         inherited += pack.inherited_host_tensors()
         worker = stack.enter_context(prepare_persistent(
             compiled, config, window_sources=None if host_domain else sources, inherited_host_tensors=inherited,
@@ -230,16 +350,26 @@ def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, 
                 diagnostics.append(diag)
             print(f"Restoring single request at position {data['metadata']['anchor']}", flush=True)
             with ExitStack() as case:
-                dynamic = [spec for spec in specs if spec.name not in shared]
+                dynamic = [spec for spec in specs if spec.name not in shared
+                           and not (arrays and spec.name in _FEEDBACK)]
                 buffers = {**shared, **_allocate(case, worker, dynamic)}
+                if arrays and not overlap:
+                    buffers.update((name, host[name]) for name in _FEEDBACK)
                 for spec in dynamic:
                     if spec.name in outputs:
                         continue
                     value = data["tensors"][spec.name].expand(*spec.shape)
                     _upload(worker, buffers[spec.name], value)
                 with _case_calendar(worker, specs):
-                    checked = _decode(model, worker, compiled, config, buffers, host, data, diag)
-                records.append({**data["metadata"], **checked})
+                    if overlap:
+                        checked = _decode_feedback(model, worker, compiled, config, buffers, host, data, slots)
+                    else:
+                        checked = _decode(model, worker, compiled, config, buffers, host, data, diag)
+                records.append({
+                    **data["metadata"], **checked,
+                    "replay_mode": "ordered_two_inflight" if overlap else "synchronous",
+                    "state_checks": "first_last" if overlap else "every_step",
+                })
 
     # The trace covers one worker lifetime. Drop each case's own warmup after validating every dispatch.
     total = sum(case["steps"] for case in records)

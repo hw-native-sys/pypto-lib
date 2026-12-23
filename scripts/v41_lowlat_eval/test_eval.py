@@ -171,6 +171,65 @@ class TransitionTest(unittest.TestCase):
 
 
 class DriverTest(unittest.TestCase):
+    def test_snapshot_uses_host_output_ownership_even_when_chip_reads_temporary(self):
+        from scripts.v41_lowlat_eval import session
+
+        def host(cache: SimpleNamespace(_param_direction="InOut"),
+                 context_rope_cos: SimpleNamespace(_param_direction="Out"), slot_ids):
+            pass
+
+        entry = SimpleNamespace(_func=host)
+        self.assertEqual(session._resident_outputs(entry), {"context_rope_cos"})
+        model = SimpleNamespace(ENGRAM_STORAGE="device", decode_fwd_lowlat=entry)
+        config = SimpleNamespace(distributed_config=SimpleNamespace(device_ids=tuple(range(8))))
+        pack = SimpleNamespace(names=set(), aliases={})
+        specs = [SimpleNamespace(name=name) for name in ("slot_ids", "context_rope_cos", "cache")]
+        mock = SimpleNamespace(_l3_pure_out_names=lambda compiled: set(session._FEEDBACK))
+        with patch.dict(sys.modules, {"golden.runner": mock}), patch.dict(os.environ, V41_EVAL_VERSION_MODE="latest"):
+            with self.assertRaisesRegex(ValueError, r"Missing recurrent inputs: \['cache'\]"):
+                session.run_cases(model, None, config, [({"tensors": {"slot_ids": None}}, specs)],
+                                  pack, None, Path("unused"))
+
+    def test_tp8_array_contract_checks_each_shard_and_preserves_pack_shape(self):
+        device = SimpleNamespace(name="slot_ids", shape=[8, 1])
+        host = SimpleNamespace(name="accepted_counts", shape=[8, 1])
+        infos = [SimpleNamespace(array_extent=8), SimpleNamespace(array_extent=None)]
+        elements = eval.program._element_specs(infos, [device, host])
+        self.assertEqual(elements[0].shape, [1])
+        self.assertEqual(device.shape, [8, 1])
+        self.assertIs(elements[1], host)
+        for rank, extent in ((0, None), (0, 4), (1, 8)):
+            bad = infos.copy()
+            bad[rank] = SimpleNamespace(array_extent=extent)
+            with self.subTest(rank=rank, extent=extent), self.assertRaisesRegex(ValueError, "array_extent"):
+                eval.program._element_specs(bad, [device, host])
+        device.shape = [1, 1]
+        with self.assertRaisesRegex(ValueError, "8 resident shards"):
+            eval.program._element_specs(infos, [device, host])
+
+    def test_synchronous_array_feedback_uses_host_slot_and_reads_state(self):
+        from scripts.v41_lowlat_eval import session
+
+        values, options = _step(5)
+        specs = [SimpleNamespace(name=name, shape=value.shape, dtype=value.dtype)
+                 for name, value in values.items()]
+        host = session._step_buffers(specs)
+        buffers = dict(values)
+        for name in session.STEP_OUTPUTS:
+            host[name].copy_(values[name])
+            buffers[name] = host[name]
+        copied = []
+
+        def read(source, target):
+            copied.append(source)
+            target.copy_(source)
+
+        outputs = session._read_step(SimpleNamespace(copy_stacked_from=read), buffers, host, True)
+        self.assertEqual(validation.verify_step(outputs, **options), [0, 1, 2, 3, 9])
+        self.assertEqual(len(copied), 2)
+        self.assertIs(copied[0], buffers["state_tokens"])
+        self.assertIs(copied[1], buffers["state_meta"])
+
     def test_persistent_worker_signatures(self):
         from scripts.v41_dspark_eval.runtime import prepare_persistent
 
@@ -212,6 +271,141 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(keys[0], keys[2])
         self.assertNotEqual(keys[0], keys[1])
 
+    def _feedback_run(self, corrupt=None):
+        from scripts.v41_lowlat_eval import session
+
+        out, _ = _step(1)
+        out["first_query_positions"] = torch.zeros(8, 1, dtype=torch.int32)
+        specs = [SimpleNamespace(name=k, shape=t.shape, dtype=t.dtype) for k, t in out.items()]
+        model = SimpleNamespace(ENGRAM_STORAGE="device", decode_fwd_lowlat=SimpleNamespace(_func=lambda: None),
+                                VOCAB=12, REJECTION_STATE_META_WIDTH=100,
+                                STATE_ENGRAM_HISTORY_START=8)
+        data = dict(metadata=dict(steps=4, warmup=1, rounds=3, anchor=100, temperature=0., limit=1024),
+                    tensors=dict(engram_token_map=torch.empty(0), generations=torch.tensor([7]),
+                                 state_tokens=torch.zeros(1, 8), state_meta=torch.zeros(1, 100)),
+                    current_token=0, history=[2, 3, 4])
+        submissions = []
+        reads = []
+        outstanding = set()
+
+        def submit(program, *args, config):
+            step = len(submissions)
+            self.assertIs(program, compiled)
+            self.assertEqual(outstanding, set() if step < 2 else {step - 1})
+            bound = dict(zip(out, args))
+            submissions.append(bound)
+            outstanding.add(step)
+
+            def result():
+                self.assertEqual(min(outstanding), step)
+                outstanding.remove(step)
+                feedback, _ = _step(5 if step else 1)
+                if step:
+                    feedback["accepted_ids"][:, 0, :4] += 1
+                else:
+                    feedback["active_widths"].fill_(1)
+                pos = 101 + 5 * step
+                feedback["first_query_positions"] = torch.full((8, 1), pos)
+                feedback["state_meta"][:, 0, 2:4] = pos
+                feedback["state_meta"][:, 0, 8:11] = torch.tensor([4, 3, 2] if step else [0, 2, 3])
+                if corrupt:
+                    corrupt(step, feedback)
+                for name, value in feedback.items():
+                    bound[name].copy_(value)
+            return SimpleNamespace(result=result)
+
+        def read(src, dst):
+            self.assertFalse(outstanding)
+            reads.append(len(submissions))
+            dst.copy_(src)
+
+        worker = SimpleNamespace(submit=submit, copy_stacked_from=read, _submit_native_dispatch=lambda *args: None)
+        compiled = SimpleNamespace(prepare=lambda *args, **kwargs: contextlib.nullcontext(worker),
+                                   _get_metadata=lambda: (specs, None, None))
+        config = SimpleNamespace(distributed_config=SimpleNamespace(device_ids=tuple(range(8))))
+        pack = SimpleNamespace(aliases={}, names=set(), inherited_host_tensors=lambda: (), upload=lambda *args: None)
+        mocks = {"golden.runner": SimpleNamespace(_l3_pure_out_names=lambda program: set(session._FEEDBACK),
+                                                  _strip_ssa_suffix=lambda name: name)}
+        samples = {metric: [[1] * 8 for _ in range(4)] for metric in ("device_wall_us", "aicore_wall_us")}
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, V41_EVAL_VERSION_MODE="latest"))
+            stack.enter_context(patch.dict(sys.modules, mocks))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            stack.enter_context(patch.object(session, "_engram", return_value={}))
+            stack.enter_context(patch.object(session, "_allocate", side_effect=lambda stack, w, specs:
+                                              {s.name: torch.empty_like(out[s.name]) for s in specs}))
+            stack.enter_context(patch.object(session, "_upload"))
+            stack.enter_context(patch.object(session, "capture_trace", return_value=contextlib.nullcontext()))
+            stack.enter_context(patch.object(session, "parse_trace", return_value=samples))
+            result, = session.run_cases(model, compiled, config, [(data, specs)], pack, None, Path("unused"),
+                                        pipelined=True)
+        self.assertEqual(reads, [1, 1, 4, 4])
+        for name in session._FEEDBACK:
+            self.assertTrue(submissions[0][name].is_shared())
+            self.assertIsNot(submissions[0][name], submissions[1][name])
+            self.assertIs(submissions[0][name], submissions[2][name])
+        for name in ("state_tokens", "state_meta"):
+            self.assertIs(submissions[0][name], submissions[1][name])
+        return result
+
+    def test_two_ordered_steps_share_device_history(self):
+        row = self._feedback_run()
+        self.assertEqual(row["accepted_counts"], [1, 5, 5, 5])
+        self.assertEqual(row["final_anchor"], 116)
+        self.assertEqual(row["replay_mode"], "ordered_two_inflight")
+        results = row["host_result_monotonic_ns"]
+        self.assertEqual(len(results), 4)
+        self.assertEqual(results, sorted(results))
+        self.assertEqual(row["state_checks"], "first_last")
+        self.assertEqual(len(set(row["step_digests"])), 4)
+
+    def test_intermediate_feedback_survives_slot_reuse(self):
+        from scripts.v41_lowlat_eval import session
+
+        baseline = self._feedback_run()
+        events = []
+
+        def returned(step, out):
+            events.append(("result", step))
+            if step == 1:
+                out["confidences"].fill_(0.75)
+            if step == 2:
+                out["accepted_ids"][:, 0, 5:].fill_(-1)  # Inactive suffix must not enter the digest.
+
+        def check(outputs, **kwargs):
+            events.append(("check", kwargs["anchor"]))
+            return validation.verify_feedback(outputs, **kwargs)
+
+        with patch.object(session, "verify_feedback", side_effect=check):
+            row = self._feedback_run(returned)
+        self.assertEqual(events, [("result", 0), ("check", 100), ("result", 1), ("result", 2),
+                                  ("result", 3), ("check", 101), ("check", 106), ("check", 111)])
+        differences = [i for i, pair in enumerate(zip(row["step_digests"], baseline["step_digests"]))
+                       if pair[0] != pair[1]]
+        self.assertEqual(differences, [1])
+
+    def test_invalid_live_prefix_stops_submission_and_drains_next_step(self):
+        for name, value in (("accepted_counts", 9), ("accepted_ids", 12)):
+            returned = []
+
+            def corrupt(step, out):
+                returned.append(step)
+                if step == 1:
+                    out[name][0].flatten()[0] = value
+
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "step 1"):
+                self._feedback_run(corrupt)
+            self.assertEqual(returned, [0, 1, 2])
+
+    def test_feedback_and_boundary_failures(self):
+        for step, name in [(0, "state_meta"), (1, "first_query_positions"), (2, "committed"),
+                           (2, "accepted_ids"), (3, "state_tokens")]:
+            def corrupt(index, out):
+                if index == step:
+                    out[name][-1].flatten()[0] = -1
+            with self.subTest(step=step, name=name), self.assertRaises(ValueError):
+                self._feedback_run(corrupt)
+
     def test_repeat_restores_every_request_and_excludes_control_timings(self):
         from scripts.v41_lowlat_eval import session
 
@@ -241,6 +435,7 @@ class DriverTest(unittest.TestCase):
         samples = {metric: [[n] * 8 for n in range(1, 13)] for metric in ("device_wall_us", "aicore_wall_us")}
         diagnostics = []
         with contextlib.ExitStack() as stack:
+            stack.enter_context(patch.dict(os.environ, V41_EVAL_VERSION_MODE="fixed"))
             stack.enter_context(patch.dict(sys.modules, mocks))
             stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
             stack.enter_context(patch.object(session, "_engram", return_value={}))
@@ -249,12 +444,14 @@ class DriverTest(unittest.TestCase):
             stack.enter_context(patch.object(session, "capture_trace", return_value=contextlib.nullcontext()))
             stack.enter_context(patch.object(session, "parse_trace", return_value=samples))
             result = session.run_cases(model, compiled, config, cases, pack, None, Path("unused"),
-                                       check_replay=True, diagnostics=diagnostics)
+                                       check_replay=True, diagnostics=diagnostics, pipelined=True)
         self.assertEqual(visited, [0, 2, 0, 2])
         self.assertEqual([item["rank"] for item in diagnostics], [0, 2])
         self.assertEqual([item["samples"]["device_wall_us"][0][0] for item in result], [2, 5])
         for item in result:
             self.assertEqual(item["step_digests"], item["replay_digests"])
+            self.assertEqual(item["replay_mode"], "synchronous")
+            self.assertEqual(item["state_checks"], "every_step")
 
     def test_layout_defaults_and_fixed_model(self):
         self.assertEqual(eval.program.routed_layout("latest", None), "nz")
@@ -263,6 +460,16 @@ class DriverTest(unittest.TestCase):
         self.assertEqual(eval.program.routed_layout("latest", args.routed_layout), "native")
         with self.assertRaisesRegex(ValueError, "Fixed"):
             eval.program.routed_layout("fixed", "nz")
+
+    def test_tp8_overlap_requires_explicit_perf_request(self):
+        parser = eval.parser()
+        for command in ("perf", "run"):
+            self.assertFalse(parser.parse_args([command]).two_inflight)
+        self.assertTrue(parser.parse_args(["perf", "--two-inflight"]).two_inflight)
+        with contextlib.redirect_stderr(io.StringIO()):
+            for command in (["run"], ["perf", "--check-replay"]):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args([*command, "--two-inflight"])
 
     def test_independent_options(self):
         with patch.dict(os.environ, TASK_DEVICE="7,6,5,4,3,2,1,0"):
