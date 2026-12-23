@@ -35,8 +35,18 @@ operator with larger gathered batches. A single binary handles integer
 A wave covers up to 32 gathered requests. Cube prepares the input
 projections for one wave and projects the local output from two waves
 earlier. In parallel, Vector consumes the intervening wave. Two scratch
-regions alternate across these handoffs. When there is enough parallel
-capacity, the projection splits its columns across more workers.
+regions alternate across these handoffs.
+
+On a 32-Cube grid the first input waves have 21 QKV workers, seven
+gate workers and two workers each for decay and beta. Each group of
+seven workers owns 768 columns. For a 128-row input this is six
+112-column tiles and one 96-column tile. For 256 rows, pairs of
+workers split both rows and columns to reduce redundant reads.
+
+Once the local output is ready, narrow input workers share its tiles
+with workers that have no input tile. The final two output waves
+reuse a resident output weight panel. Smaller grids distribute the
+same projections by striding over the available worker count.
 
 For each request and head, Vector computes all eight key and query
 products with the incoming checkpoint. Two lower triangular matrices
