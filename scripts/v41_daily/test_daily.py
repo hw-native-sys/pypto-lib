@@ -145,7 +145,7 @@ class DailyTests(unittest.TestCase):
         pins = {k: "a"*40 for k in ("driver", "pypto", "pypto_lib", "simpler", "pto_isa", "pypto_serving")}
         base = "https://github.com/example/repository/blob/" + "a"*40
         for suite, rows, title in (
-            ("throughput", [(8, 64, 7., 8., 2., 500., 4000., 3.25, 4, 9)], "高吞吐 · 128K · 等效 EP64"),
+            ("throughput", [(8, 64, 7., 8., 10.1234, 2., 4000., 3.25, 4, 9)], "高吞吐 · 128K · 等效 EP64"),
             ("lowlat", [("128K", 7., 8., 2., 500., 3.25, 0, 99)], "低延迟 · TP8 · Batch 1"),
         ):
             info = dict(**pins, cann="9.3", ptoas="0.80", **reports.input_versions(suite))
@@ -160,6 +160,11 @@ class DailyTests(unittest.TestCase):
                     self.assertIn("3.250", values)
                     self.assertEqual(header.count("|"), line.count("|"))
                     self.assertEqual(header.count("|"), values.count("|"))
+                    if suite == "throughput":
+                        self.assertEqual(header, "| B/卡 | GB | AICore ms | Device ms | Host 端到端 ms/步 | 步间隔 ms | ms/token | tok/s/卡 |")
+                        self.assertEqual(values, "| 8 | 64 | 7.0000 | 8.0000 | 10.1234 | 3.2500 | 2.0000 | 4,000.00 |")
+                    else:
+                        self.assertNotIn("Host 端到端", header)
                     parts = versions.split(" · ")
                     self.assertEqual(parts[-2:], ["CANN 9.3", "PTOAS 0.80"])
                     labels = ["pypto-lib", "PyPTO", "Simpler", "PTO ISA"]

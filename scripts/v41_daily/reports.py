@@ -159,8 +159,10 @@ def _throughput(folder, versions):
                     and dispatches[rank] == [1] * 10, "Invalid EP64 timing or dispatch count")
         core = min(median(values) for values in times.values()) / 1000
         device = min(walls.values())
+        host = row.get("host_wall_median_ms")
+        require(positive(host), f"Missing or invalid Host step time for B{batch}")
         tpot = device / row["measured_accept_rate"]
-        rows.append((batch, batch * 8, core, device, tpot, 1000 / tpot, batch * 1000 / tpot))
+        rows.append((batch, batch * 8, core, device, host, tpot, batch * 1000 / tpot))
         log = Path(env["terminal_log"])
         require(log.parent.resolve() == folder.resolve() and re.fullmatch(r"display-[\d_]+\.log", log.name),
                 "Unexpected source of the terminal log")
@@ -264,10 +266,10 @@ def comment(suite, rows, versions, base, measured):
     name = "高吞吐 · 128K · 等效 EP64" if high else "低延迟 · TP8 · Batch 1"
     lines = [MARKER.format(suite=suite), f"### [{name} · {when} 北京时间 · 8 × A5]({base}/report.md)", ""]
     if high:
-        lines += ["| B/卡 | GB | AICore ms | Device ms | 步间隔 ms | ms/token | tok/s/用户 | tok/s/卡 | tok/s/8卡 |",
-                  "|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
-        for batch, gb, core, device, tpot, user, card, gap, _, _ in rows:
-            lines.append(f"| {batch} | {gb} | {core:.4f} | {device:.4f} | {gap:.4f} | {tpot:.4f} | {user:,.2f} | {card:,.2f} | {8 * card:,.2f} |")
+        lines += ["| B/卡 | GB | AICore ms | Device ms | Host 端到端 ms/步 | 步间隔 ms | ms/token | tok/s/卡 |",
+                  "|---:|---:|---:|---:|---:|---:|---:|---:|"]
+        for batch, gb, core, device, host, tpot, card, gap, _, _ in rows:
+            lines.append(f"| {batch} | {gb} | {core:.4f} | {device:.4f} | {host:.4f} | {gap:.4f} | {tpot:.4f} | {card:,.2f} |")
     else:
         lines += ["| 上下文 | AICore ms | Device ms | 步间隔 ms | 整组 TPOT ms | 单请求 tok/s |", "|---:|---:|---:|---:|---:|---:|"]
         for context, core, device, tpot, rate, gap, _, _ in rows:
