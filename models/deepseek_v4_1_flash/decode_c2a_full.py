@@ -23,8 +23,9 @@ from config import (
     Q_START_DYN, STATE_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_CACHE_GROUP, STATE_CAPACITY,
     WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
-from compressor import STATE_WIDTH, c2a_compressor_project
-from compressor import c2a_compressor_publish
+from compressor import (
+    C2A_PROJ_K_TILE, C2A_PROJ_M_TILE, PROJ_NARROW_N, STATE_WIDTH, c2a_compressor_project, c2a_compressor_publish,
+)
 from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
@@ -125,7 +126,8 @@ def decode_c2a_full(
     compressor_score = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.FP32)
     c2a_compressor_project(
         x_norm, compressor_wkv, compressor_wgate, compressor_kv, compressor_score, num_tokens,
-        n_tile=64, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+        m_tile=C2A_PROJ_M_TILE, n_tile=PROJ_NARROW_N, k_tile=C2A_PROJ_K_TILE,
+        m_group=1, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
     latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c2a_compressor_publish(

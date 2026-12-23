@@ -22,7 +22,9 @@ from config import (
     CP_SIZE, PREFILL_ATTN_RANKS, PREFILL_MAX_TOKENS,
     WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES,
 )
-from compressor import PREFILL_STORE_BATCH, _prefill_store, c1a_compressor_project
+from compressor import (
+    PREFILL_STORE_BATCH, PREFILL_WIDE_K, PREFILL_WIDE_M, PREFILL_WIDE_N, _prefill_store, c1a_compressor_project,
+)
 from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
     make_hc_inputs, golden_hc_head_norm, zero_bf16_padding,
@@ -137,7 +139,9 @@ def prefill_publish_decoder(
     tokens = pl.tensor.dim(x, 0)
     compressed_projection = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_project(
-        x, w_compressor_kv, compressed_projection, num_tokens, m_tile=128, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
+        x, w_compressor_kv, compressed_projection, num_tokens,
+        m_tile=PREFILL_WIDE_M, n_tile=PREFILL_WIDE_N, k_tile=PREFILL_WIDE_K,
+        m_group=1, weight_cache=pl.CachePolicy.DEFAULT,
     )
     return publish_decoder_projection(
         compressed_projection, w_compressor_norm, w_index_k, w_index_norm, compressed_rope_cos, compressed_rope_sin,
@@ -175,7 +179,8 @@ def prefill_publish_decoder_cp(
     local_projection = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.BF16)
     local, encoder_read = c1a_compressor_project(
         q_hidden, w_compressor_kv, local_projection, local_tokens,
-        m_tile=128, n_tile=128, weight_cache=pl.CachePolicy.DEFAULT,
+        m_tile=PREFILL_WIDE_M, n_tile=PREFILL_WIDE_N, k_tile=PREFILL_WIDE_K,
+        m_group=1, weight_cache=pl.CachePolicy.DEFAULT,
     )
     global_rows = pl.tensor.dim(kv_restore_indices, 0)
     global_projection = pl.create_tensor([global_rows, HEAD_DIM], dtype=pl.BF16)

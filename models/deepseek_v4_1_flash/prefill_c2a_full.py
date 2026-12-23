@@ -22,7 +22,10 @@ from config import (
     STATE_BLOCKS_DYN, STATE_CAPACITY, Q_START_DYN, CP_SIZE, PREFILL_ATTN_RANKS, PREFILL_MAX_TOKENS,
     WINDOW_CACHE_BYTES, CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, C2A_STORAGE_ROWS,
 )
-from compressor import STATE_WIDTH, c2a_compressor_project, c2a_pool_normalize, prefill_c2a_compressor, store_c2a_latent
+from compressor import (
+    PREFILL_WIDE_K, PREFILL_WIDE_M, PREFILL_WIDE_N, STATE_WIDTH, c2a_compressor_project, c2a_pool_normalize,
+    prefill_c2a_compressor, store_c2a_latent,
+)
 from input_pack import pack_c2a_metadata, prepare_c2a_metadata
 from hc import build_stacked_hc_specs, golden_prefill_attention_hc, mega_mhc
 from hc import (
@@ -584,8 +587,11 @@ def _prefill_c2a_compressor_cp(
     local_hidden = pl.reshape(hidden, [local_rows, D])
     values = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.FP32)
     scores = pl.create_tensor([local_rows, HEAD_DIM], dtype=pl.FP32)
-    c2a_compressor_project(local_hidden, wkv, wgate, values, scores, local_count, n_tile=128,
-                           weight_cache=pl.CachePolicy.DEFAULT)
+    c2a_compressor_project(
+        local_hidden, wkv, wgate, values, scores, local_count,
+        m_tile=PREFILL_WIDE_M, n_tile=PREFILL_WIDE_N, k_tile=PREFILL_WIDE_K,
+        m_group=1, weight_cache=pl.CachePolicy.DEFAULT,
+    )
     local_tails = pl.create_tensor([2 * STATE_CAPACITY, 4 * HEAD_DIM], dtype=pl.BF16)
     with pl.spmd(pl.min(2 * STATE_CAPACITY, pl.system.available_aiv_count()), name_hint="c2a_pack_cp_tails"):
         worker = pl.tile.get_block_idx()

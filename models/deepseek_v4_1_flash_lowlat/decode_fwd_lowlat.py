@@ -720,17 +720,18 @@ def decode_fwd_lowlat(
     markov_logits_done_buf = pld.alloc_window_buffer([DSPARK_QUERY_WIDTH * TP_SIZE, 1], dtype=pl.INT32)
     target_winners_buf = pld.alloc_window_buffer([TARGET_ROWS * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
     markov_winners_buf = pld.alloc_window_buffer([DSPARK_QUERY_WIDTH * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
-    for rank in pl.range(pld.world_size()):
-        engram_kv_window = pld.window(engram_kv_buf, [ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
-        engram_signal = pld.window(engram_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
-        mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
-        mesh_signal = pld.window(mesh_signal_buf, [MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
-        sampling_logits_window = pld.window(sample_logits_buffer, [PADDED_ROWS, VOCAB], dtype=pl.BF16)
-        sampling_logits_done = pld.window(sample_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
-        markov_logits_window = pld.window(markov_logits_window_buf, [LOGIT_ROWS, VOCAB], dtype=pl.BF16)
-        markov_logits_done = pld.window(markov_logits_done_buf, [DSPARK_QUERY_WIDTH * TP_SIZE, 1], dtype=pl.INT32)
-        target_winners = pld.window(target_winners_buf, [TARGET_ROWS * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
-        markov_winners = pld.window(markov_winners_buf, [DSPARK_QUERY_WIDTH * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
+    engram_kv_window = pld.window(engram_kv_buf, [ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
+    engram_signal = pld.window(engram_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
+    mesh_window = pld.window(mesh_window_buf, [MESH_WINDOW_ROWS, D], dtype=pl.BF16)
+    mesh_signal = pld.window(mesh_signal_buf, [MESH_SIGNAL_ROWS, 32], dtype=pl.INT32)
+    sampling_logits_window = pld.window(sample_logits_buffer, [PADDED_ROWS, VOCAB], dtype=pl.BF16)
+    sampling_logits_done = pld.window(sample_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
+    markov_logits_window = pld.window(markov_logits_window_buf, [LOGIT_ROWS, VOCAB], dtype=pl.BF16)
+    markov_logits_done = pld.window(markov_logits_done_buf, [DSPARK_QUERY_WIDTH * TP_SIZE, 1], dtype=pl.INT32)
+    target_winners = pld.window(target_winners_buf, [TARGET_ROWS * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
+    markov_winners = pld.window(markov_winners_buf, [DSPARK_QUERY_WIDTH * TP_SIZE, WINNER_WORDS], dtype=pl.INT32)
+    with pld.spmd(TP_SIZE):
+        rank = pld.rank_idx()
         decode_fwd_rank(
             slot_ids[rank], generations[rank], target_embedding_weight[rank], target_window_table[rank],
             target_c2a_table[rank], target_c1a_table[rank],
@@ -778,7 +779,6 @@ def decode_fwd_lowlat(
             context_rope_cos[rank], context_rope_sin[rank],
             query_rope_cos[rank], query_rope_sin[rank],
             draft_head_hidden[rank], draft_ids[rank], confidences[rank], committed[rank], rank,
-            device=rank,
         )
 
 

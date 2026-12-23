@@ -232,7 +232,6 @@ def _lm_head_project_push(
             slot_size=slot_bytes,
             slot_num=2,
             ptoas_plan_memory=multi_row_tiles,
-            ptoas_buffer_id_sync=True,
         )
         buffer = pl.reserve_buffer(name="projection_panels", size=fifo_bytes)
         pl.aiv_initialize_pipe(
@@ -241,7 +240,6 @@ def _lm_head_project_push(
             slot_size=slot_bytes,
             slot_num=2,
             ptoas_plan_memory=multi_row_tiles,
-            ptoas_buffer_id_sync=True,
         )
         # Each Vector lane grants its initial UB slot when it owns the worker.
         pl.system.set_intra_block(LM_HEAD_RECEIVER_READY, pipe=pl.PipeType.V, core_type=pl.KernelType.AIV)
@@ -512,6 +510,9 @@ def _lm_head_project_push(
                             received, tp_rank, group_base, row, column, lane,
                             selected_rows, num_rows, group_rows, row_tile, LM_HEAD_TAIL_TILE,
                         )
+        # Drain in-flight AIC load/matmul/C2V pipes before returning to the
+        # calendar loop so a subsequent Cube task cannot overwrite L1/L0C.
+        pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return logits_pushed
 
 
@@ -537,10 +538,10 @@ def _lm_head_select_rows(
             else:
                 source_raw = pl.read(logit_row_indices, [row])
             source = pl.cast(pl.max(pl.min(source_raw, hidden_rows - 1), 0), pl.INDEX)
-            selected = pl.full([1, D], dtype=pl.BF16, value=0.0)
             if source_raw >= 0:
-                selected = hidden_states[source:source + 1, :]
-            selected_hidden[row:row + 1, :] = selected
+                selected_hidden[row:row + 1, :] = hidden_states[source:source + 1, :]
+            else:
+                selected_hidden[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
     return selected_hidden, selected_ready
 
 

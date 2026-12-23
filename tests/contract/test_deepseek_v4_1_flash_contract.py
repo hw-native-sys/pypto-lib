@@ -80,8 +80,9 @@ def test_rank_signature_and_pinned_layout(layout):
         for key in ("local_moe_tokens", "attention_count"):
             assert program[key].annotation.dtype == kernel[key].annotation.dtype == DataType.INT32
         assert kernel.keys() - program.keys() == {
-            "engram_payload_layer14", "engram_scales_layer14",
+            "engram_scales", "engram_payload_layer14", "engram_scales_layer14",
         }
+        assert tuple(program["engram_payload"].annotation.shape) == (2 * fused.TARGET_FWD_ENGRAM_SHARD_ROWS, 264)
         assert len(kernel) == 157
         shapes = {k: tuple(p.annotation.shape) for k, p in kernel.items() if hasattr(p.annotation, "shape")}
         for k in ("routed_w1", "routed_w3"):

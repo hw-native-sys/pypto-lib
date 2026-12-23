@@ -74,7 +74,7 @@ from rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
 from engram import (
     ENGRAM_STORAGE,
     add_engram_arguments, engram_projection_codegen, validate_engram_group,
-    ENGRAM_K, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
+    ENGRAM_K, ENGRAM_ROW_BYTES, ENGRAM_SHARD_ROWS, ENGRAM_WEIGHT_N, N_HASH_COLS,
     engram, zero_engram_window_sources,
 )
 from utils import paged_slots, window_metadata
@@ -669,8 +669,7 @@ def prefill_replay_hc(
 def prefill_fwd(
     embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -767,6 +766,8 @@ def prefill_fwd(
     rank: pl.Scalar[pl.INT32],
 ):
     """Run both CED stages and retire communication signals after the decoder."""
+    embedding_weight.bind_dynamic(0, VOCAB_DYN)
+    hidden_states.bind_dynamic(0, HIDDEN_ROWS_DYN)
     compressed_cache.bind_dynamic(1, PAGES)
     index_cache.bind_dynamic(1, PAGES)
     index_scales.bind_dynamic(1, PAGES)
@@ -995,7 +996,7 @@ def prefill_fwd(
                 engram_scale_offset = engram_slot * (ENGRAM_K // 32)
                 layer_engram_scale = engram_wkv_scale[engram_scale_offset : engram_scale_offset + ENGRAM_K // 32]
                 engram(
-                    local_engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
+                    local_engram_ids, engram_payload, engram_slot, ENGRAM_SHARD_ROWS,
                     engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
                     attn_residual, attn_residual, pre_mix=local_pre,
                     active_rows=pl.cast(local_encoder_active, pl.INDEX),
@@ -1225,8 +1226,7 @@ def prefill_fwd(
 def l2_prefill_fwd(
     embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -1324,7 +1324,7 @@ def l2_prefill_fwd(
 ) -> None:
     prefill_fwd(
         embedding_weight,
-        engram_ids, engram_scales, engram_payload,
+        engram_ids, engram_payload,
         engram_wkv, engram_wkv_scale, engram_weight,
         embedding_ids, initial_pre, identity_rows,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
@@ -1365,15 +1365,14 @@ def l2_prefill_fwd(
 
 @pl.jit.host
 def l3_prefill_fwd(
-    embedding_weight: pl.Tensor[[RANKS, VOCAB_DYN, D], pl.BF16],
+    embedding_weight: pl.Array[RANKS, pl.Tensor[[VOCAB_DYN, D], pl.BF16]],
     engram_ids: pl.Tensor[[RANKS, 2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Array[RANKS, pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN]],
     engram_wkv_scale: pl.Array[RANKS, pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0]],
     engram_weight: pl.Array[RANKS, pl.Tensor[[2, HC_MULT, D], pl.FP32]],
     embedding_ids: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
-    initial_pre: pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32],
+    initial_pre: pl.Array[RANKS, pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
     identity_rows: pl.Tensor[[RANKS, CAPACITY], pl.INT32],
     hc_attn_fn: pl.Array[RANKS, pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC, HC_DIM], pl.FP32]],
     hc_attn_scale: pl.Array[RANKS, pl.Tensor[[WEIGHT_BANK_SIZE * 3], pl.FP32]],
@@ -1439,19 +1438,19 @@ def l3_prefill_fwd(
     final_norm_weight: pl.Array[RANKS, pl.Tensor[[D], pl.BF16]],
     lm_head_weight: pl.Array[RANKS, pl.Tensor[[D, VOCAB // LM_HEAD_TP_SIZE], pl.BF16]],
     logit_rows: pl.Tensor[[RANKS, PREFILL_LOGIT_ROWS], pl.INT32],
-    sampling_temperatures: pl.Tensor[[RANKS, B_DYN], pl.FP32],
-    sampling_top_ks: pl.Tensor[[RANKS, B_DYN], pl.INT32],
-    sampling_top_ps: pl.Tensor[[RANKS, B_DYN], pl.FP32],
-    sampling_seeds: pl.Tensor[[RANKS, B_DYN], pl.INT64],
-    sampling_positions: pl.Tensor[[RANKS, B_DYN], pl.INT32],
+    sampling_temperatures: pl.Array[RANKS, pl.Tensor[[B_DYN], pl.FP32]],
+    sampling_top_ks: pl.Array[RANKS, pl.Tensor[[B_DYN], pl.INT32]],
+    sampling_top_ps: pl.Array[RANKS, pl.Tensor[[B_DYN], pl.FP32]],
+    sampling_seeds: pl.Array[RANKS, pl.Tensor[[B_DYN], pl.INT64]],
+    sampling_positions: pl.Array[RANKS, pl.Tensor[[B_DYN], pl.INT32]],
     window_cache: pl.InOut[pl.Array[RANKS, pl.Tensor[[40, WINDOW_PAGES, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]]],
     compressed_cache: pl.InOut[pl.Array[RANKS, pl.Tensor[[5, PAGES, 64, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]]],
     index_cache: pl.InOut[pl.Array[RANKS, pl.Tensor[[5, PAGES, 64, 1, 64], pl.UINT8]]],
     index_scales: pl.InOut[pl.Array[RANKS, pl.Tensor[[5, PAGES, 64, 1, 4], pl.FP8E8M0]]],
     state_cache: pl.InOut[pl.Array[RANKS, pl.Tensor[[3, STATE_BLOCKS_DYN, C.STATE_CAPACITY, STATE_WIDTH], pl.FP32]]],
-    hidden_states: pl.Out[pl.Tensor[[RANKS, HIDDEN_ROWS_DYN, D], pl.BF16]],
-    dspark_target_hidden: pl.Out[pl.Tensor[[RANKS, CAPACITY, DSPARK_MAIN_IN], pl.BF16]],
-    logits: pl.Out[pl.Tensor[[RANKS, PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
+    hidden_states: pl.Out[pl.Array[RANKS, pl.Tensor[[HIDDEN_ROWS_DYN, D], pl.BF16]]],
+    dspark_target_hidden: pl.Out[pl.Array[RANKS, pl.Tensor[[CAPACITY, DSPARK_MAIN_IN], pl.BF16]]],
+    logits: pl.Out[pl.Array[RANKS, pl.Tensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]]],
     sampled_ids: pl.Out[pl.Tensor[[RANKS, B_DYN, 8], pl.INT32]],
 ):
     """Append a packed CED chunk. Each DP group owns its requests and caches across calls.
@@ -1466,8 +1465,6 @@ def l3_prefill_fwd(
     Supply base then compressed RoPE tables covering the retained history. Logit rows index decoder replay.
     Keep cache pages and request slots until completion. Restore or reset cache state before retrying.
     """
-    embedding_weight.bind_dynamic(1, VOCAB_DYN)
-    hidden_states.bind_dynamic(1, HIDDEN_ROWS_DYN)
     state_block_table.bind_dynamic(1, B_DYN)
     c2a_index_block_table.bind_dynamic(1, B_DYN)
     c2a_index_block_table.bind_dynamic(2, C2A_TABLE_DYN)
@@ -1495,7 +1492,7 @@ def l3_prefill_fwd(
         head_logits_done = pld.window(head_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         l2_prefill_fwd(
             embedding_weight[rank],
-            engram_ids[rank], engram_scales, engram_payload,
+            engram_ids[rank], engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
             embedding_ids[rank], initial_pre[rank], identity_rows[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -1539,8 +1536,7 @@ def l3_prefill_fwd(
 def l2_prefill_fwd_dspark(
     embedding_weight: pl.Tensor[[VOCAB_DYN, D], pl.BF16],
     engram_ids: pl.Tensor[[2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
     engram_wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -1649,7 +1645,7 @@ def l2_prefill_fwd_dspark(
 ) -> None:
     prefill_fwd(
         embedding_weight,
-        engram_ids, engram_scales, engram_payload,
+        engram_ids, engram_payload,
         engram_wkv, engram_wkv_scale, engram_weight,
         embedding_ids, initial_pre, identity_rows,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
@@ -1697,15 +1693,14 @@ def l2_prefill_fwd_dspark(
 
 @pl.jit.host
 def l3_prefill_fwd_dspark(
-    embedding_weight: pl.Tensor[[RANKS, VOCAB_DYN, D], pl.BF16],
+    embedding_weight: pl.Array[RANKS, pl.Tensor[[VOCAB_DYN, D], pl.BF16]],
     engram_ids: pl.Tensor[[RANKS, 2 * CAPACITY * N_HASH_COLS, 1], pl.INT32],
-    engram_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 256], pl.UINT8],
+    engram_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8],
     engram_wkv: pl.Array[RANKS, pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN]],
     engram_wkv_scale: pl.Array[RANKS, pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0]],
     engram_weight: pl.Array[RANKS, pl.Tensor[[2, HC_MULT, D], pl.FP32]],
     embedding_ids: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
-    initial_pre: pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32],
+    initial_pre: pl.Array[RANKS, pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
     identity_rows: pl.Tensor[[RANKS, CAPACITY], pl.INT32],
     hc_attn_fn: pl.Array[RANKS, pl.Tensor[[WEIGHT_BANK_SIZE * MIX_HC, HC_DIM], pl.FP32]],
     hc_attn_scale: pl.Array[RANKS, pl.Tensor[[WEIGHT_BANK_SIZE * 3], pl.FP32]],
@@ -1771,11 +1766,11 @@ def l3_prefill_fwd_dspark(
     final_norm_weight: pl.Array[RANKS, pl.Tensor[[D], pl.BF16]],
     lm_head_weight: pl.Array[RANKS, pl.Tensor[[D, VOCAB // LM_HEAD_TP_SIZE], pl.BF16]],
     logit_rows: pl.Tensor[[RANKS, PREFILL_LOGIT_ROWS], pl.INT32],
-    sampling_temperatures: pl.Tensor[[RANKS, B_DYN], pl.FP32],
-    sampling_top_ks: pl.Tensor[[RANKS, B_DYN], pl.INT32],
-    sampling_top_ps: pl.Tensor[[RANKS, B_DYN], pl.FP32],
-    sampling_seeds: pl.Tensor[[RANKS, B_DYN], pl.INT64],
-    sampling_positions: pl.Tensor[[RANKS, B_DYN], pl.INT32],
+    sampling_temperatures: pl.Array[RANKS, pl.Tensor[[B_DYN], pl.FP32]],
+    sampling_top_ks: pl.Array[RANKS, pl.Tensor[[B_DYN], pl.INT32]],
+    sampling_top_ps: pl.Array[RANKS, pl.Tensor[[B_DYN], pl.FP32]],
+    sampling_seeds: pl.Array[RANKS, pl.Tensor[[B_DYN], pl.INT64]],
+    sampling_positions: pl.Array[RANKS, pl.Tensor[[B_DYN], pl.INT32]],
     draft_main_proj_weight: pl.Array[RANKS, pl.Tensor[[D, DSPARK_MAIN_IN], pl.FP8E4M3FN]],
     draft_main_proj_scale: pl.Array[RANKS, pl.Tensor[[DSPARK_MAIN_IN // MX_GROUP, D], pl.FP8E8M0]],
     draft_main_norm_weight: pl.Array[RANKS, pl.Tensor[[D], pl.BF16]],
@@ -1792,9 +1787,9 @@ def l3_prefill_fwd_dspark(
     index_scales: pl.InOut[pl.Array[RANKS, pl.Tensor[[5, PAGES, 64, 1, 4], pl.FP8E8M0]]],
     state_cache: pl.InOut[pl.Array[RANKS, pl.Tensor[[3, STATE_BLOCKS_DYN, C.STATE_CAPACITY, STATE_WIDTH], pl.FP32]]],
     draft_window_cache: pl.InOut[pl.Array[RANKS, pl.Tensor[[DSPARK_DRAFT_LAYERS, ORI_BLOCKS_DYN, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], pl.UINT8]]],
-    hidden_states: pl.Out[pl.Tensor[[RANKS, HIDDEN_ROWS_DYN, D], pl.BF16]],
-    dspark_target_hidden: pl.Out[pl.Tensor[[RANKS, CAPACITY, DSPARK_MAIN_IN], pl.BF16]],
-    logits: pl.Out[pl.Tensor[[RANKS, PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]],
+    hidden_states: pl.Out[pl.Array[RANKS, pl.Tensor[[HIDDEN_ROWS_DYN, D], pl.BF16]]],
+    dspark_target_hidden: pl.Out[pl.Array[RANKS, pl.Tensor[[CAPACITY, DSPARK_MAIN_IN], pl.BF16]]],
+    logits: pl.Out[pl.Array[RANKS, pl.Tensor[[PREFILL_LOGIT_ROWS, VOCAB], pl.FP32]]],
     sampled_ids: pl.Out[pl.Tensor[[RANKS, B_DYN, 8], pl.INT32]],
 ):
     """Append a packed CED chunk. Each DP group owns its requests and caches across calls.
@@ -1811,8 +1806,6 @@ def l3_prefill_fwd_dspark(
     draft_num_tokens selects a prefix of the replay and is bounded by the decoder count.
     Keep cache pages and request slots until completion. Restore or reset cache state before retrying.
     """
-    embedding_weight.bind_dynamic(1, VOCAB_DYN)
-    hidden_states.bind_dynamic(1, HIDDEN_ROWS_DYN)
     state_block_table.bind_dynamic(1, B_DYN)
     c2a_index_block_table.bind_dynamic(1, B_DYN)
     c2a_index_block_table.bind_dynamic(2, C2A_TABLE_DYN)
@@ -1840,7 +1833,7 @@ def l3_prefill_fwd_dspark(
         head_logits_done = pld.window(head_logits_done_buffer, [LM_HEAD_TP_SIZE, 1], dtype=pl.INT32)
         l2_prefill_fwd_dspark(
             embedding_weight[rank],
-            engram_ids[rank], engram_scales, engram_payload,
+            engram_ids[rank], engram_payload,
             engram_wkv[rank], engram_wkv_scale[rank], engram_weight[rank],
             embedding_ids[rank], initial_pre[rank], identity_rows[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -1885,7 +1878,7 @@ def l3_prefill_fwd_dspark(
         )
 
 
-_ENGRAM_WINDOWS = ("engram_scales", "engram_payload")
+_ENGRAM_WINDOWS = ("engram_payload",)
 PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd.param_names if name not in _ENGRAM_WINDOWS)
 DSPARK_PREFILL_TENSORS = tuple(name for name in l3_prefill_fwd_dspark.param_names if name not in _ENGRAM_WINDOWS)
 
