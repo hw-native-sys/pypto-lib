@@ -9,8 +9,10 @@ rows for TP16. Each rank projects six local heads.
 ## Operator boundary
 
 1. `project_inputs` consumes BF16 `[T,7168]` and packed [weights](../utils.py).
-   It computes the output gate, QKV, two decay projections and beta. The
-   causal convolution reads three preceding BF16 QKV rows of width 2304
+   It computes the output gate, QKV, two decay projections and beta.
+   The first decay projection and beta share one read of the input.
+   Their weights remain separate. The kernel combines both panels in L1
+   and writes the two results separately. The causal convolution reads three preceding BF16 QKV rows of width 2304
    and returns three rows for the next shard. Supply zeros at the start
    of a sequence.
 2. [`preprocess`](../cp.py) produces two FP32 state summaries and six
@@ -26,6 +28,13 @@ The single-rank `prefill` entry accepts the three preceding rows and
 a local initial state. Its five outputs are the local projection, the
 three new convolution rows, the final state, the transition matrix and
 the additive state term. The incoming tensors stay unchanged.
+
+The host selects projection tiles using the number of available workers,
+the number of rounds of tiles and the compute and transfer cost of each
+tile. This allows short sequences and long CP shards to share a binary.
+The preprocessing kernel fetches the next head or chunk while it solves
+the current chunk. The scan starts the next state update before writing
+the current output.
 
 ## Context-parallel interface
 

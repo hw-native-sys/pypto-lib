@@ -17,7 +17,6 @@ constexpr int Gram = 0, Result = 32768;
 constexpr int Data = 0, Gate = 16384, Norm = 32768, Log = 65536, Fix = 98304, Rows = 114688;
 constexpr int Packed = 131072, LeftBuf = 147968, RightBuf = 181760, Extra = 198656, Aux = 215552;
 constexpr int Bias = Aux, Rate = Bias + 512, Beta = Rate + 32, Weight = Beta + 128, Factor = Weight + 256;
-static_assert(Factor + Dim * sizeof(float) <= 248 * 1024);
 constexpr float Scale = 0.08838834764831845f;
 
 #ifdef __DAV_VEC__
@@ -188,6 +187,9 @@ __aicore__ inline void mask_query(__ubuf__ float *gram, __ubuf__ BF *mqk) {
     }
 }
 
+// Solve (I + diag(beta) tril(KK,-1)) A = diag(beta). Each VF register
+// holds an entire row. Only strictly lower entries of KK are consumed.
+constexpr uint16_t Group = 4;
 __aicore__ inline void beta_sigmoid(__ubuf__ BF *beta, __ubuf__ float *weight, uint16_t n) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
@@ -209,10 +211,6 @@ __aicore__ inline void beta_sigmoid(__ubuf__ BF *beta, __ubuf__ float *weight, u
         vsts(b, weight, 0, NORM_B32, all);
     }
 }
-// Solve (I + diag(beta) tril(KK,-1)) A = diag(beta). The next four rows
-// share the already solved prefix. Forward substitution within the group
-// feeds each new row directly to the other accumulators.
-constexpr uint16_t Group = 4;
 __aicore__ inline void solve(__ubuf__ float *gram, __ubuf__ float *weight, __ubuf__ float *rows,
                              __ubuf__ BF *packed) {
     __VEC_SCOPE__ {
@@ -267,6 +265,34 @@ __aicore__ inline void solve(__ubuf__ float *gram, __ubuf__ float *weight, __ubu
         }
     }
 }
+
+// Raw Q/K is reused for the solve output. A second 16 KiB buffer
+// accommodates the next job without overwriting the current result.
+constexpr int Next = 220 * 1024;
+static_assert(Next + Chunk * Dim * sizeof(BF) <= 248 * 1024 && Factor + Dim * sizeof(float) <= Next);
+__aicore__ inline void load_input(__ubuf__ BF *raw, __ubuf__ BF *gate, __gm__ BF *q, __gm__ BF *k, __gm__ BF *g,
+                                  __gm__ BF *beta, __gm__ float *bias, __gm__ float *log_a, int index, int tokens,
+                                  int lane) {
+    int head = index % Heads;
+    int row = index / Heads * Chunk;
+    int n = tokens - row < Chunk ? tokens - row : Chunk;
+    int pos = row * Width + head * Dim;
+    if (lane && n < Chunk) {
+        auto dst = ub<uint16_t>(Beta);
+        __VEC_SCOPE__ {
+            vector_u16 blank;
+            vbr(blank, (uint16_t)0);
+            vsts(blank, dst, 0, NORM_B16, pset_b16(PAT_VL64));
+        }
+        sync<PIPE_V, PIPE_MTE2>();
+    }
+    load(raw, (lane ? k : q) + pos, n, Dim, Width);
+    load(gate, g + pos, n, Dim, Width);
+    load(ub<float>(Bias), bias + head * Dim, 1, Dim, Dim);
+    load(ub<float>(Rate), log_a + head, 1, 1, 1);
+    if (lane)
+        load(ub<BF>(Beta), beta + row * Heads + head, n, 1, Heads);
+}
 #endif
 
 __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF *g, __gm__ BF *beta,
@@ -288,15 +314,29 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
     product<2 * Chunk, 32, Dim>(Gram + 16384, Left + 32768, Right + 8192);
     to_vec<2 * Chunk, 32>(Fix + 128, Gram + 16384, Chunk);
     both<PIPE_FIX>(2);
+
+    // Stage V and the transformed K separately. The key lane signals
+    // K on event 5, then the solved matrix on event 3. Both products
+    // consume that matrix without another L1-to-L0A transfer.
+    auto iv = (__ca__ uint16_t *)0;
+    auto vb = (__cb__ uint16_t *)0;
+    auto kb = (__cb__ uint16_t *)16384;
+    load_cbuf_to_cb(vb, l1(Values), 0, 0, Chunk / 16, Dim / 16, Chunk / 16, Dim / 16, true);
+    wait_intra_block(PIPE_MTE1, 21);
+    load_cbuf_to_cb(kb, l1(Keys), 0, 0, Chunk / 16, Dim / 16, Chunk / 16, Dim / 16, true);
     wait_intra_block(PIPE_MTE1, 19);
-    product<Chunk, Dim, Chunk, false, true>(Result, Inverse, Values);
+    load_cbuf_to_ca(iv, l1(Inverse), 0, 0, Chunk / 16, Chunk / 16, Chunk / 16, Chunk / 16, false);
+    sync<PIPE_MTE1, PIPE_M>();
+    mad((__cc__ float *)Result, (__ca__ BF *)iv, (__cb__ BF *)vb, Chunk, Chunk, Dim, 0, false, false, true);
     publish<Chunk, Dim>(u + pos, Result, Width, n);
-    product<Chunk, Dim, Chunk, false, true>(Result + 32768, Inverse, Keys);
+    mad((__cc__ float *)(Result + 32768), (__ca__ BF *)iv, (__cb__ BF *)kb, Chunk, Chunk, Dim, 0, false, false,
+        true);
     publish<Chunk, Dim>(w + pos, Result + 32768, Width, n);
     both<PIPE_FIX>(4);
 #elif defined(__DAV_VEC__)
     int lane = get_subblockid();
-    auto raw = ub<BF>(Data);
+    int bank = (index / get_block_num()) & 1;
+    auto raw = ub<BF>(bank ? Next : Data);
     auto gate = ub<BF>(Gate);
     auto norm = ub<float>(Norm);
     auto log = ub<float>(Log);
@@ -304,28 +344,19 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
     auto right = ub<BF>(RightBuf);
     auto packed = ub<BF>(Packed);
     auto extra = ub<BF>(Extra);
-    // The beta VF reads 64 elements, including the final partial chunk.
-    if (lane && n < Chunk) {
-        auto dst = ub<uint16_t>(Beta);
-        __VEC_SCOPE__ {
-            vector_u16 blank;
-            vbr(blank, (uint16_t)0);
-            vsts(blank, dst, 0, NORM_B16, pset_b16(PAT_VL64));
-        }
-        sync<PIPE_V, PIPE_MTE2>();
-    }
-    load(raw, (lane ? k : q) + pos, n, Dim, Width);
-    load(gate, g + pos, n, Dim, Width);
-    load(ub<float>(Bias), bias + head * Dim, 1, Dim, Dim);
-    load(ub<float>(Rate), log_a + head, 1, 1, 1);
-    if (lane)
-        load(ub<BF>(Beta), beta + row * Heads + head, n, 1, Heads);
+    if (index < get_block_num())
+        load_input(raw, gate, q, k, g, beta, bias, log_a, index, tokens, lane);
     sync<PIPE_MTE2, PIPE_V>();
     if (lane)
         beta_sigmoid(ub<BF>(Beta), ub<float>(Weight), n);
     normalize(raw, norm, n);
     prefix(gate, ub<float>(Bias), ub<float>(Rate), log, ub<float>(Factor), n, lower);
     pipe_barrier(PIPE_ALL);
+    // Gate, bias, rate and beta are dead after prefix and normalization.
+    // Start the next MTE2 read before computing the current Gram blocks.
+    int next = index + get_block_num();
+    if (next / Heads * Chunk < tokens)
+        load_input(ub<BF>(bank ? Data : Next), gate, q, k, g, beta, bias, log_a, next, tokens, lane);
     panel<0, false>(norm, log, left);
     if (lane)
         panel<0, true>(norm, log, right);
@@ -348,9 +379,10 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
         transform<false>(norm, log, packed, extra);
     sync<PIPE_V, PIPE_MTE3>();
     store((lane ? kg : qg) + pos, packed, n, Dim, Width);
-    if (lane)
+    if (lane) {
         to_l1(Keys, extra, Dim / 16, Chunk, 1, 0);
-    else
+        set_intra_block(PIPE_MTE3, 5);
+    } else
         store(decay + part * Dim, ub<float>(Factor), 1, Dim, Dim);
     wait_intra_block(PIPE_V, 2);
     if (lane) {

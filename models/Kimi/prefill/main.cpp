@@ -66,6 +66,59 @@ __aicore__ inline void pack_state(__ubuf__ float *state, __ubuf__ BF *nz, __ubuf
     }
 }
 
+// Each summary lane handles 32 columns. Pack four corrected rows into
+// two 16-column NZ panels while they are still in registers. A single
+// contiguous transfer to L1 replaces two strided transfers per lane.
+template <int Rows, bool AddValue, bool Tail>
+__aicore__ inline void delta_nz(__ubuf__ float *projected, __ubuf__ BF *values, __ubuf__ BF *delta, int n) {
+    static_assert(Rows == 32);
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        vector_s32 idx;
+        vector_f32 zero;
+        vbr(zero, 0.f);
+        vci(idx, 0, INC_ORDER);
+
+        vector_s16 sel, row, low, high;
+        auto first = pset_b16(PAT_VL64);
+        vci(sel, (int16_t)0, INC_ORDER);
+        vshrs(row, sel, (int16_t)4, first, MODE_ZEROING);
+        vshls(row, row, (int16_t)4, first, MODE_ZEROING);
+        vadd(low, sel, row, first, MODE_ZEROING);
+        vadds(high, low, (int16_t)16, first, MODE_ZEROING);
+
+        constexpr int Vectors = 2;
+        for (uint16_t i = 0; i < static_cast<uint16_t>(Chunk * Rows / (64 * Vectors)); ++i) {
+            vector_bf16 pack[Vectors];
+#pragma unroll
+            for (uint16_t j = 0; j < static_cast<uint16_t>(Vectors); ++j) {
+                int at = (i * Vectors + j) * 64;
+                vector_f32 x;
+                vlds(x, projected, at, NORM);
+                if constexpr (AddValue) {
+                    vector_f32 u;
+                    vector_bf16 v;
+                    vlds(v, values, at, UNPK_B16);
+                    vcvt(u, v, all, PART_EVEN);
+                    vadd(x, x, u, all, MODE_ZEROING);
+                }
+                if constexpr (Tail) {
+                    vector_bool live;
+                    vcmps_lt(live, idx, (int32_t)(n * Rows - at), all);
+                    vsel(x, x, zero, live);
+                }
+                vcvt(pack[j], x, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            }
+
+            vector_bf16 whole, tmp, left, right;
+            vdintlv(whole, tmp, pack[0], pack[1]);
+            vselr(left, whole, (vector_u16 &)low);
+            vselr(right, whole, (vector_u16 &)high);
+            vsts(left, delta, i * 64, NORM_B16, first);
+            vsts(right, delta, i * 64 + 16 * Chunk, NORM_B16, first);
+        }
+    }
+}
 template <int Rows, bool AddValue>
 __aicore__ inline void correction(__ubuf__ float *projected, __ubuf__ BF *values, __ubuf__ BF *delta, int n) {
     __VEC_SCOPE__ {
@@ -264,14 +317,17 @@ __aicore__ inline void recurse(__gm__ BF *qg, __gm__ BF *kg, __gm__ BF *u, __gm_
         set_flag(PIPE_MTE2, PIPE_V, ev);
         wait_flag(PIPE_MTE2, PIPE_V, ev);
         wait_intra_block(PIPE_V, 1);
-        correction<R, !Linear>(fix, values, delta, n);
-        sync<PIPE_V, PIPE_MTE3>();
-        if constexpr (R == 16) {
-            to_l1(Delta + lane * Chunk * 32, delta, 1, Chunk, 0, 0);
+        if constexpr (R == 32) {
+            if (n == Chunk)
+                delta_nz<R, !Linear, false>(fix, values, delta, n);
+            else
+                delta_nz<R, !Linear, true>(fix, values, delta, n);
         } else {
-            for (int j = 0; j < R / 16; ++j)
-                to_l1(Delta + (lane * (R / 16) + j) * Chunk * 32, delta + j * 16, Chunk, 1, R / 16 - 1, 0);
+            static_assert(R == 16);
+            correction<R, !Linear>(fix, values, delta, n);
         }
+        sync<PIPE_V, PIPE_MTE3>();
+        to_l1(Delta + lane * (R / 16) * Chunk * 32, delta, 1, Chunk * (R / 16), 0, 0);
         set_intra_block(PIPE_MTE3, 2);
         wait_intra_block(PIPE_V, 3);
         if (chunk + 1 < count)

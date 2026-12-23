@@ -72,6 +72,7 @@ __aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ floa
         for (uint16_t t = 0; t < n; ++t) {
             vector_bf16 a, b;
             vector_f32 part[2], sum, inv;
+            vector_bf16 left[2], right[2], normed, sigmoid, unused, result;
             vlds(a, x, t * Dim, UNPK_B16);
             vlds(b, x, t * Dim + 64, UNPK_B16);
             vcvt(part[0], a, all, PART_EVEN);
@@ -86,7 +87,7 @@ __aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ floa
             vdiv(inv, one, inv, all, MODE_ZEROING);
 #pragma unroll
             for (uint16_t j = 0; j < 2; ++j) {
-                vector_bf16 gate, y;
+                vector_bf16 gate;
                 vector_f32 z, p;
                 vlds(gate, g, t * Dim + j * 64, UNPK_B16);
                 vcvt(z, gate, all, PART_EVEN);
@@ -97,14 +98,14 @@ __aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ floa
                 vmul(p, part[j], inv, all, MODE_ZEROING);
                 vmul(p, p, weight[j], all, MODE_ZEROING);
                 // Preserve the two BF16 inputs to the elementwise gate.
-                vcvt(gate, z, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vcvt(y, p, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vcvt(z, gate, all, PART_EVEN);
-                vcvt(p, y, all, PART_EVEN);
-                vmul(p, p, z, all, MODE_ZEROING);
-                vcvt(y, p, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vsts(y, out, t * Dim + j * 64, PK_B32, all);
+                vcvt(left[j], z, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(right[j], p, all, ROUND_R, RS_DISABLE, PART_EVEN);
             }
+            vdintlv(sigmoid, unused, left[0], left[1]);
+            vdintlv(normed, unused, right[0], right[1]);
+            auto full = pset_b16(PAT_ALL);
+            vmul(result, sigmoid, normed, full, MODE_ZEROING);
+            vsts(result, out, t * Dim, NORM_B16, full);
         }
     }
 }

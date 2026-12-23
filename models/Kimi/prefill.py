@@ -66,8 +66,12 @@ def project_inputs(kernels: Kernels, x, w: Weights, previous):
     q, k, v = [torch.empty((tokens, HEADS, DIM), device=device, dtype=BF) for _ in range(3)]
     history = torch.empty_like(previous)
     kernels.launch("conv", [raw, w.conv, previous, q, k, v, history], tokens)
-    g = _linear(kernels, _linear(kernels, x, w.decay_a), w.decay_b)
-    beta = _linear(kernels, x, w.beta)[:, :HEADS].contiguous()
+    # The two narrow projections share the read of the 7168-wide activations.
+    bottleneck = torch.empty((tokens, DIM), device=device, dtype=BF)
+    padded_beta = torch.empty((tokens, 16), device=device, dtype=BF)
+    kernels.launch("projection_pair", [x, w.decay_a, w.beta, bottleneck, padded_beta], tokens)
+    g = _linear(kernels, bottleneck, w.decay_b)
+    beta = padded_beta[:, :HEADS].contiguous()
     return Inputs(q, k, v, g.view_as(q), beta), gate, history
 
 
