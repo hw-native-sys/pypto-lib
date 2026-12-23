@@ -2296,13 +2296,14 @@ def kv_proj(
                 kv_projection = pl.store(valid, [layer_row, col % HEAD_DIM], kv_projection)
             else:
                 kv_projection = pl.store(valid, [row, col], kv_projection)
-            # Finish this tile before loading the next tile into the same L1 banks.
+            # Finish this tile before reusing the L1 banks and L0C accumulator.
             if task + pl.tile.get_block_num() < tasks:
                 pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
                 pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.MTE2, 0, core_type=pl.KernelType.AIC)
-        # Wait for the final output store before this worker returns.
-        pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
-        pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+                pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+                pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 0, core_type=pl.KernelType.AIC)
+        # Drain all AIC pipes before returning to the calendar loop.
+        pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return kv_projection
 
 
@@ -3432,9 +3433,8 @@ def _qkv_cube(
             pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 7, core_type=pl.KernelType.AIC)
     for slot in pl.unroll(2):
         pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, slot, core_type=pl.KernelType.AIC)
-    # Wait for the final output store before this cube returns.
-    pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
-    pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.S, 0, core_type=pl.KernelType.AIC)
+    # Drain all AIC pipes before returning to the calendar loop.
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return down, query
 
 
