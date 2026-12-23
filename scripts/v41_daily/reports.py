@@ -257,6 +257,18 @@ def link(name, repo, revision):
     return f"[{name} `{revision[:8]}`](https://github.com/{repo}/commit/{revision})"
 
 
+def comment_swimlanes(suite, cases, base):
+    """Link each measured case to its Host trace in the same report revision."""
+    lines = ["<details>", "<summary>Host 泳道图 · 展开查看所有场景</summary>", ""]
+    for case in cases:
+        key = f"B{case}" if suite == "throughput" else case
+        stem = f"{base}/host-{key.lower()}"
+        lines += [f"**{key}** · [大图]({stem}.svg) · [Perfetto JSON]({stem}.json?raw=1)",
+                  "", f"![{key} Host 泳道图]({stem}.svg?raw=1)", ""]
+    lines.append("</details>")
+    return "\n".join(lines)
+
+
 def comment(suite, rows, versions, base, measured):
     check_inputs(suite, versions)
     require(all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", versions[k]) for k in ("cann", "ptoas")),
@@ -286,5 +298,5 @@ def comment(suite, rows, versions, base, measured):
     parts.append(link("Serving", "hw-native-sys/pypto-serving", serving["pypto_serving"]))
     parts.append(link("KV 模型", "hw-native-sys/pypto-lib", serving["pypto_lib"]))
     parts.extend([f"CANN {versions['cann']}", f"PTOAS {versions['ptoas']}"])
-    lines += ["", " · ".join(parts)]
+    lines += ["", comment_swimlanes(suite, (row[0] for row in rows), base), "", " · ".join(parts)]
     return clean("\n".join(lines))

@@ -41,11 +41,12 @@ configuration against the [Serving lock](../v41_dspark_eval/snapshot_lock.json).
 
 ## Host swimlanes and gaps between decode steps
 
-Each PR comment contains a linked title, the performance table and the
-component versions. Follow the title to the full report for the Host
-swimlanes and earlier submission counts. Both published reports require
-one Host swimlane per case. Each figure shows all measured steps and
-four consecutive steps in detail.
+Each Decode comment includes a collapsible Host swimlane section between
+the performance table and component versions. Expand it to see every
+measured case with links to the full-size SVG and Perfetto JSON.
+The title links to the full report with the same swimlanes and earlier
+submission counts. Each figure shows all measured steps and four
+consecutive steps in detail.
 Download the adjacent JSON and open it in Perfetto to zoom into any
 step. The public trace uses relative time and logical tracks for Submit,
 Dispatch, Native Prepare, Device execution and Complete. Its track IDs

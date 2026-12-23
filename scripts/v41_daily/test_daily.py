@@ -152,7 +152,16 @@ class DailyTests(unittest.TestCase):
             for mode in ("fixed", "latest"):
                 with self.subTest(suite=suite, mode=mode):
                     body = reports.comment(suite, rows, dict(info, version_mode=mode), base, 1_800_000_000)
-                    heading, table, versions = body.split("\n\n")
+                    heading, table, rest = body.split("\n\n", 2)
+                    swimlanes, versions = rest.rsplit("\n\n", 1)
+                    key = "B8" if suite == "throughput" else "128K"
+                    stem = f"{base}/host-{key.lower()}"
+                    self.assertEqual(
+                        swimlanes,
+                        "<details>\n<summary>Host 泳道图 · 展开查看所有场景</summary>\n\n"
+                        f"**{key}** · [大图]({stem}.svg) · [Perfetto JSON]({stem}.json?raw=1)\n\n"
+                        f"![{key} Host 泳道图]({stem}.svg?raw=1)\n\n</details>",
+                    )
                     marker = reports.MARKER.format(suite=suite)
                     self.assertEqual(heading, f"{marker}\n### [{title} · 2027-01-15 16:00 北京时间 · 8 × A5]({base}/report.md)")
                     header, line, values = table.splitlines()
@@ -177,6 +186,19 @@ class DailyTests(unittest.TestCase):
                     self.assertNotRegex(body, "题库|书摘|自然语言输入|旧输入|DeepInfer")
             with self.assertRaisesRegex(ValueError, "natural dataset"):
                 reports.comment(suite, rows, dict(info, dataset_id="0" * 64), base, 1_800_000_000)
+
+    def test_swimlanes_cover_every_decode_case_in_one_section(self):
+        for suite, cases in (("throughput", reports.BATCHES), ("lowlat", ("16K", "128K"))):
+            base = f"https://github.com/example/repository/blob/PREVIEW/{suite}"
+            section = reports.comment_swimlanes(suite, cases, base)
+            self.assertEqual(section.count("<details>"), 1)
+            self.assertEqual(section.count("!["), len(cases))
+            for case in cases:
+                key = f"B{case}" if suite == "throughput" else case
+                stem = f"{base}/host-{key.lower()}"
+                self.assertIn(f"[大图]({stem}.svg)", section)
+                self.assertIn(f"[Perfetto JSON]({stem}.json?raw=1)", section)
+                self.assertIn(f"![{key} Host 泳道图]({stem}.svg?raw=1)", section)
 
     def test_lowlat_driver_selection_preserves_shared_lock(self):
         home = self.root / "lowlat"
