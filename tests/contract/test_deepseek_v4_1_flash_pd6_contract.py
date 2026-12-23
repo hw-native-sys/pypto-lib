@@ -45,6 +45,28 @@ if __name__ == "__main__":
     ROWS = WIDTH + 1
 
     class PD6Contract(unittest.TestCase):
+        def test_stacked_host_weights(self):
+            import decode_moe
+            import lm_head
+            import mega_moe
+            import pypto.language as pl
+
+            cases = (
+                (decode_moe.l3_megamoe, decode_moe.build_moe_specs(initialize=False, lazy_hc=True)),
+                (lm_head.l3_lm_head, lm_head.build_tensor_specs()),
+                (mega_moe.distributed_compute_test, mega_moe.build_distributed_tensor_specs()),
+            )
+            for entry, specs in cases:
+                params = inspect.signature(entry._func).parameters
+                stacked = [spec for spec in specs if getattr(spec, "resident", None) == "stacked"]
+                self.assertTrue(stacked, entry.__name__)
+                for spec in stacked:
+                    with self.subTest(entry=entry.__name__, weight=spec.name):
+                        annotation = params[spec.name].annotation
+                        self.assertIsInstance(annotation, pl.Array)
+                        self.assertIsInstance(annotation.dtype, pl.Tensor)
+                        self.assertEqual(annotation.extent, spec.shape[0])
+
         def check_inputs(self, names):
             for layer in (2, 8, 14, 20):
                 self.assertIn(f"native_raw_{layer}", names)
