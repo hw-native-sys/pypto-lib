@@ -88,6 +88,7 @@ nav:
   - Models:
       - Overview: models/index.md
       - Qwen3.5-0.8B: models/qwen3_5_0_8b/index.md
+      - Qwen3.8-27B (A8W8 text decoder): models/qwen3_8_27b_2/index.md
       - Qwen3-14B:
           - Model overview: models/qwen3_14b/index.md
           - PyPTO Page Attention: models/qwen3_14b/paged_attention_pypto.md
@@ -104,7 +105,6 @@ nav:
       - DeepSeek V4.1-Flash: models/deepseek_v4_1_flash/index.md
       - GLM-5.3-Flash: models/glm5_3_flash/index.md
       - Qwen3.8-27B (GDN): models/qwen3_8_27b/index.md
-      - Qwen3.8-27B (text decoder): models/qwen3_8_27b_2/index.md
   - Debug and Tune:
       - Overview: debug-and-tune/index.md
       - Debugging: debug-and-tune/debugging.md

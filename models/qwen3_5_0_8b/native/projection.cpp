@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Cube-only PyPTO task for the model's 16-row, transposed-weight projections.
+// Cube-only PyPTO task for the transposed-weight projections.
 #include <pto/pto-inst.hpp>
 #include "intrinsic.h"
 #include "tensor.h"
@@ -13,15 +13,21 @@ __aicore__ inline __gm__ bfloat16_t* tensor_data(__gm__ int64_t* args, int index
 }
 
 template<int Columns, int Width, typename Tile>
-__aicore__ inline void load_panel(Tile& tile, __gm__ bfloat16_t* weights, int index) {
+__aicore__ inline void load_panel(Tile& tile, __gm__ bfloat16_t* weights, int index, int columns) {
+    // The tied vocabulary matrix also supplies embedding rows.
+    if (columns != 248320) {
+        copy_gm_to_cbuf(tile.data(), weights + index * Columns * Width, 0, 1,
+                        Columns * Width / 16, 0, 0, (pad_t)0);
+        return;
+    }
     using Matrix = GlobalTensor<bfloat16_t, Shape<1, 1, 1, Columns, Width>, pto::Stride<1, 1, 1, Width, 1>>;
     Matrix panel(weights + index * Columns * Width);
     TLOAD(tile, panel);
 }
 
-template<int ColumnsPerTile, int Width>
+template<int Rows, int ColumnsPerTile, int Width>
 __aicore__ inline void project(__gm__ int64_t* args, int columns) {
-    constexpr int Rows = 16, Step = 256;
+    constexpr int Step = 256;
     using Matrix = GlobalTensor<bfloat16_t, Shape<1, 1, 1, DYNAMIC, DYNAMIC>, pto::Stride<1, 1, 1, DYNAMIC, 1>>;
     using Weight = Tile<TileType::Mat, bfloat16_t, ColumnsPerTile, Width, BLayout::ColMajor,
                         ColumnsPerTile, Width, SLayout::RowMajor, 512>;
@@ -45,7 +51,7 @@ __aicore__ inline void project(__gm__ int64_t* args, int columns) {
     int stage_index = 0;
     Weight weight;
     TASSIGN(weight, Rows * Width * sizeof(bfloat16_t));
-    load_panel<ColumnsPerTile, Width>(weight, weights, first);
+    load_panel<ColumnsPerTile, Width>(weight, weights, first, columns);
     for (int tile = first; tile < count; tile += stride) {
         int column = tile * ColumnsPerTile;
         TASSIGN(weight, Rows * Width * sizeof(bfloat16_t) + stage_index * weight_bytes);
@@ -58,7 +64,7 @@ __aicore__ inline void project(__gm__ int64_t* args, int columns) {
             if (tile + stride < count) {
                 Weight next;
                 TASSIGN(next, Rows * Width * sizeof(bfloat16_t) + stage_index * weight_bytes);
-                load_panel<ColumnsPerTile, Width>(next, weights, tile + stride);
+                load_panel<ColumnsPerTile, Width>(next, weights, tile + stride, columns);
             }
         }
         TileAcc<float, Rows, ColumnsPerTile> accumulator;
@@ -90,17 +96,23 @@ __aicore__ inline void project(__gm__ int64_t* args, int columns) {
         pipe_barrier(PIPE_ALL);
         if constexpr (!overlap) {
             if (tile + stride < count) {
-                load_panel<ColumnsPerTile, Width>(weight, weights, tile + stride);
+                load_panel<ColumnsPerTile, Width>(weight, weights, tile + stride, columns);
             }
         }
     }
 }
 }  // namespace
 
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+template<int Rows>
+__aicore__ inline void project_rows(__gm__ int64_t* args) {
     int width = args[3], columns = args[4];
-    if (width == 1024 && columns % 64 == 0) project<64, 1024>(args, columns);
-    else if (width == 1024) project<32, 1024>(args, columns);
-    else if (width == 2048) project<32, 2048>(args, columns);
-    else project<32, 3584>(args, columns);
+    if (width == 1024 && columns % 64 == 0) project<Rows, 64, 1024>(args, columns);
+    else if (width == 1024) project<Rows, 32, 1024>(args, columns);
+    else if (width == 2048) project<Rows, 32, 2048>(args, columns);
+    else project<Rows, 32, 3584>(args, columns);
+}
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+    if (args[5] == 32) project_rows<32>(args);
+    else project_rows<16>(args);
 }

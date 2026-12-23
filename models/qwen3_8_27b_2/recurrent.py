@@ -21,6 +21,9 @@ HEADS = 48
 KEY_HEADS = 16
 DIM = 128
 
+# tiling
+CONV_TILE = 2048
+
 
 @pl.jit.extern(
     core_type="aiv",
@@ -60,28 +63,33 @@ def head_segments(
 ) -> pl.Tensor: ...
 
 
-def build_delta_stages():
-    @pl.jit.inline
-    def prepare_delta(ab: pl.Tensor, rate: pl.Tensor, bias: pl.Tensor, length: pl.Scalar[pl.INDEX]):
-        beta = pl.create_tensor([length, HEADS], dtype=pl.FP32)
-        decay = pl.create_tensor([length, HEADS], dtype=pl.FP32)
-        for worker in pl.spmd(pl.min(length, 48), name_hint="prepare_delta"):
-            for t in pl.range(worker, length, 48):
-                b = pl.cast(ab[t : t + 1, 0:HEADS], target_type=pl.FP32)
-                a = pl.cast(ab[t : t + 1, HEADS : 2 * HEADS], target_type=pl.FP32)
-                beta_bf = pl.cast(pl.recip(pl.add(pl.exp(pl.neg(b)), 1.0)), target_type=pl.BF16, mode="rint")
-                beta[t : t + 1, :] = pl.cast(beta_bf, target_type=pl.FP32)
-                shifted = pl.add(a, bias[:, :])
-                softplus = pl.maximum(pl.log(pl.add(pl.exp(pl.minimum(shifted, 20.0)), 1.0)), shifted)
-                decay[t : t + 1, :] = pl.exp(pl.mul(softplus, rate[:, :]))
+@pl.jit.inline
+def prepare_row(
+    ab: pl.Tensor,
+    rate: pl.Tensor,
+    bias: pl.Tensor,
+    t: pl.Scalar[pl.INDEX],
+    decay: pl.Tensor,
+    beta: pl.Tensor,
+):
+    b = pl.cast(ab[t : t + 1, 0:HEADS], target_type=pl.FP32)
+    a = pl.cast(ab[t : t + 1, HEADS : 2 * HEADS], target_type=pl.FP32)
+    beta_bf = pl.cast(pl.recip(pl.add(pl.exp(pl.neg(b)), 1.0)), target_type=pl.BF16, mode="rint")
+    beta[t : t + 1, :] = pl.cast(beta_bf, target_type=pl.FP32)
+    shifted = pl.add(a, bias[:, :])
+    softplus = pl.maximum(pl.log(pl.add(pl.exp(pl.minimum(shifted, 20.0)), 1.0)), shifted)
+    decay[t : t + 1, :] = pl.exp(pl.mul(softplus, rate[:, :]))
+    return decay, beta
 
-        return decay, beta
 
-    return prepare_delta
-
-
-prepare_sequence = build_delta_stages()
-prepare_steps = build_delta_stages()
+@pl.jit.inline
+def prepare_sequence(ab: pl.Tensor, rate: pl.Tensor, bias: pl.Tensor, length: pl.Scalar[pl.INDEX]):
+    beta = pl.create_tensor([length, HEADS], dtype=pl.FP32)
+    decay = pl.create_tensor([length, HEADS], dtype=pl.FP32)
+    for worker in pl.spmd(pl.min(length, 48), name_hint="prepare_delta"):
+        for t in pl.range(worker, length, 48):
+            decay, beta = prepare_row(ab, rate, bias, t, decay, beta)
+    return decay, beta
 
 
 @pl.jit.extern(
@@ -134,6 +142,7 @@ def build_gdn_sequence(blocked):
         history: pl.Tensor,
         state: pl.Tensor,
         dest: pl.Tensor,
+        scratch: pl.Tensor,
     ):
         length = pl.tensor.dim(packed, 0)
         mixed = pl.create_tensor([length, 80, 128], dtype=pl.BF16)
@@ -147,7 +156,6 @@ def build_gdn_sequence(blocked):
             with pl.spmd(80, name_hint="conv_prepare"):
                 stacked = conv_pack(gate_flat, taps, history, stacked, flat_mix, length)
             # One workspace per value head holds the Gram, triangular solve and state products.
-            scratch = pl.create_tensor([48, 196736], dtype=pl.FP32)
             with pl.spmd(24, name_hint="factored_gdn"):
                 flat_dest = solve_delta_block(
                     stacked, flat_mix, decay, beta, flat_dest, state, scratch, 0, length, gate_flat, norm_weight
@@ -241,52 +249,70 @@ gdn_sequence = build_gdn_sequence(True)
 ordered_sequence = build_gdn_sequence(False)
 
 
-@pl.jit.inline
-def gdn_steps(
-    packed: pl.Tensor,
-    ab: pl.Tensor,
-    taps: pl.Tensor,
-    rate: pl.Tensor,
-    bias: pl.Tensor,
-    norm_weight: pl.Tensor,
-    history: pl.Tensor,
-    state: pl.Tensor,
-    dest: pl.Tensor,
-    owners: pl.Tensor,
-):
-    length = pl.tensor.dim(packed, 0)
-    mixed = pl.create_tensor([length, 80, 128], dtype=pl.BF16)
-    flat = pl.reshape(mixed, [length, 10240])
-    for worker in pl.spmd(48, name_hint="causal_conv_steps"):
-        for task in pl.range(worker, length * 40, 48):
-            t = task // 40
-            owner = pl.cast(pl.read(owners, [t]), pl.INDEX)
-            c = (task % 40) * 256
-            w0 = pl.cast(taps[0:1, c : c + 256], target_type=pl.FP32)
-            w1 = pl.cast(taps[1:2, c : c + 256], target_type=pl.FP32)
-            w2 = pl.cast(taps[2:3, c : c + 256], target_type=pl.FP32)
-            w3 = pl.cast(taps[3:4, c : c + 256], target_type=pl.FP32)
-            x0 = history[owner, 1:2, c : c + 256]
-            x1 = history[owner, 2:3, c : c + 256]
-            x2 = history[owner, 3:4, c : c + 256]
-            x3 = packed[t : t + 1, c : c + 256]
-            prefix_tap0 = pl.col_expand_mul(pl.cast(x0, target_type=pl.FP32), w0)
-            prefix_tap1 = pl.col_expand_mul(pl.cast(x1, target_type=pl.FP32), w1)
-            prefix_tap2 = pl.col_expand_mul(pl.cast(x2, target_type=pl.FP32), w2)
-            prefix_tap3 = pl.col_expand_mul(pl.cast(x3, target_type=pl.FP32), w3)
-            prefix_sum = pl.add(pl.add(pl.add(prefix_tap0, prefix_tap1), prefix_tap2), prefix_tap3)
-            prefix_value = pl.cast(pl.cast(prefix_sum, target_type=pl.BF16, mode="rint"), target_type=pl.FP32)
-            flat[t : t + 1, c : c + 256] = pl.cast(
-                pl.div(prefix_value, pl.add(pl.exp(pl.neg(prefix_value)), 1.0)),
-                target_type=pl.BF16,
-                mode="rint",
-            )
-            history[owner, 0:1, c : c + 256] = x0
-            history[owner, 1:2, c : c + 256] = x1
-            history[owner, 2:3, c : c + 256] = x2
-            history[owner, 3:4, c : c + 256] = x3
-    decay, beta = prepare_steps(ab, rate, bias, length)
-    gate_flat = pl.reshape(packed, [length * 16384])
-    with pl.spmd(48, name_hint="recurrent_gated_norm_steps"):
-        dest = head_segments(mixed, decay, beta, dest, state, gate_flat, norm_weight, owners, length, 1)
-    return dest, history, state
+def build_steps(independent):
+    # For repeated owners, give each worker the same channel slice across
+    # every token, so reads of convolution history follow the previous write.
+    conv_tile = CONV_TILE if independent else 256
+    parts = 10240 // conv_tile
+    workers = 48 if independent else parts
+
+    @pl.jit.inline
+    def gdn_steps(
+        packed: pl.Tensor,
+        ab: pl.Tensor,
+        taps: pl.Tensor,
+        rate: pl.Tensor,
+        bias: pl.Tensor,
+        norm_weight: pl.Tensor,
+        history: pl.Tensor,
+        state: pl.Tensor,
+        dest: pl.Tensor,
+        owners: pl.Tensor,
+    ):
+        length = pl.tensor.dim(packed, 0)
+        mixed = pl.create_tensor([length, 80, 128], dtype=pl.BF16)
+        flat = pl.reshape(mixed, [length, 10240])
+        decay = pl.create_tensor([length, HEADS], dtype=pl.FP32)
+        beta = pl.create_tensor([length, HEADS], dtype=pl.FP32)
+        # Both inputs to the recurrence are independent functions of the
+        # projections. Prepare the row gates on the same vector workers.
+        for worker in pl.spmd(workers, name_hint="causal_conv_steps"):
+            for row in pl.range(worker, length, workers):
+                decay, beta = prepare_row(ab, rate, bias, row, decay, beta)
+            for task in pl.range(worker, length * parts, workers):
+                t = task // parts
+                owner = pl.cast(pl.read(owners, [t]), pl.INDEX)
+                c = (task % parts) * conv_tile
+                w0 = pl.cast(taps[0:1, c : c + conv_tile], target_type=pl.FP32)
+                w1 = pl.cast(taps[1:2, c : c + conv_tile], target_type=pl.FP32)
+                w2 = pl.cast(taps[2:3, c : c + conv_tile], target_type=pl.FP32)
+                w3 = pl.cast(taps[3:4, c : c + conv_tile], target_type=pl.FP32)
+                x0 = history[owner, 1:2, c : c + conv_tile]
+                x1 = history[owner, 2:3, c : c + conv_tile]
+                x2 = history[owner, 3:4, c : c + conv_tile]
+                x3 = packed[t : t + 1, c : c + conv_tile]
+                prefix_tap0 = pl.col_expand_mul(pl.cast(x0, target_type=pl.FP32), w0)
+                prefix_tap1 = pl.col_expand_mul(pl.cast(x1, target_type=pl.FP32), w1)
+                prefix_tap2 = pl.col_expand_mul(pl.cast(x2, target_type=pl.FP32), w2)
+                prefix_tap3 = pl.col_expand_mul(pl.cast(x3, target_type=pl.FP32), w3)
+                prefix_sum = pl.add(pl.add(pl.add(prefix_tap0, prefix_tap1), prefix_tap2), prefix_tap3)
+                prefix_value = pl.cast(pl.cast(prefix_sum, target_type=pl.BF16, mode="rint"), target_type=pl.FP32)
+                flat[t : t + 1, c : c + conv_tile] = pl.cast(
+                    pl.div(prefix_value, pl.add(pl.exp(pl.neg(prefix_value)), 1.0)),
+                    target_type=pl.BF16,
+                    mode="rint",
+                )
+                history[owner, 0:1, c : c + conv_tile] = x0
+                history[owner, 1:2, c : c + conv_tile] = x1
+                history[owner, 2:3, c : c + conv_tile] = x2
+                history[owner, 3:4, c : c + conv_tile] = x3
+        gate_flat = pl.reshape(packed, [length * 16384])
+        with pl.spmd(48, name_hint="recurrent_gated_norm_steps"):
+            dest = head_segments(mixed, decay, beta, dest, state, gate_flat, norm_weight, owners, length, 1)
+        return dest, history, state
+
+    return gdn_steps
+
+
+gdn_steps = build_steps(True)
+interleaved_steps = build_steps(False)

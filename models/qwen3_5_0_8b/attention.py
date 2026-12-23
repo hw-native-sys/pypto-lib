@@ -123,8 +123,8 @@ def attention_rows(
     length = pl.tensor.dim(positions, 0)
     q, keys, values = prepare_attention(packed, q_norm, k_norm, cos, sin, positions, owners,
                                         table, page_size, keys, values)
-    for worker in pl.spmd(16, name_hint="group_attention"):
-        for group in pl.range(worker, length * 8, 16):
+    for worker in pl.spmd(48, name_hint="group_attention"):
+        for group in pl.range(worker, length * 8, 48):
             token_row = group // 8
             head = group % 8
             kv_head = head // 4

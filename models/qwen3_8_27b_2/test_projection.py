@@ -9,12 +9,11 @@
 """Exercise full-width row quantization, signed ties, scale order and INT8 CUBE accumulation on an NPU."""
 import torch
 import pypto.language as pl
-from pypto.pypto_core import passes
-from pypto.runtime import ExecutionMode, RunConfig
+import pypto.torch
+import torch_npu  # noqa: F401 - registers the NPU device.
 
-from models.qwen3_5_0_8b.capture import CaptureWorker, Resident
 from models.qwen3_8_27b_2.model import panel_weight
-from models.qwen3_8_27b_2.projection import HIDDEN, ROW_TILE, quantized_projection
+from models.qwen3_8_27b_2.projection import DECODE_TILE, HIDDEN, ROW_TILE, quantized_projection
 
 def build_test_projection(rows, columns):
     project = quantized_projection(HIDDEN, columns, rows)
@@ -26,13 +25,13 @@ def build_test_projection(rows, columns):
         scales: pl.Tensor[[1, columns], pl.FP32],
         out: pl.Out[pl.Tensor[[rows, columns], pl.BF16]],
     ):
-        return project(x, w, scales, out)
+        written = project(x, w, scales, out)
+        return out
 
-    with passes.PassContext([], runtime=passes.runtime_kind_from_name("host_build_graph")):
-        return run.compile(config=RunConfig(execution_mode=ExecutionMode.ONBOARD, device_id=0))
+    return run
 
 
-def check_projection(worker, rows, columns):
+def check_projection(device, rows, columns):
     # The first half-panel exposes signed nearest-even rounding directly. The
     # remaining channels span every K panel and use distinct channel scales.
     weights = torch.randint(-127, 128, (columns, HIDDEN), dtype=torch.int8)
@@ -50,9 +49,9 @@ def check_projection(worker, rows, columns):
     integer = (x.float() * 127 / maximum).round().int()
     accum = integer @ weights.int().T
     expected = (accum.float() * channel * (maximum * (1.0 / 127))).bfloat16()
-    tensors = [Resident(t.to(worker.device)) for t in (x, panel_weight(weights), channel)]
-    observed = torch.empty(expected.shape, dtype=expected.dtype, device=worker.device)
-    worker.register(build_test_projection(rows, columns))(*tensors, Resident(observed))
+    tensors = [t.to(device) for t in (x, panel_weight(weights), channel)]
+    observed = torch.empty(expected.shape, dtype=expected.dtype, device=device)
+    build_test_projection(rows, columns)(*tensors, observed)
     torch.testing.assert_close(observed.cpu(), expected, rtol=0, atol=0)
     print(f"All {expected.numel()} projection outputs matched at {rows} rows and {columns} columns.")
 
@@ -66,13 +65,13 @@ def main():
     torch.testing.assert_close(tiles[:, :128].reshape(256, 96), weights[:256], rtol=0, atol=0)
     torch.testing.assert_close(tiles[:, 128:].reshape(256, 96), weights[256:], rtol=0, atol=0)
 
-    worker = CaptureWorker(0)
-    try:
-        # Exercise the narrow fallback, mixed decode and the full 128 KiB L0C tile.
-        for rows, columns in ((ROW_TILE, 128), (1, 256), (256, 512)):
-            check_projection(worker, rows, columns)
-    finally:
-        worker.close()
+    torch.npu.set_device(0)
+    pypto.torch.init(device=0, runtime="host_build_graph")
+    device = torch.device("npu", 0)
+    # Exercise the narrow fallback, mixed decode and the full 128 KiB L0C tile.
+    for rows, columns in ((ROW_TILE, 128), (1, 256), (8, 256), (DECODE_TILE, 49 * 256), (256, 512)):
+        check_projection(device, rows, columns)
+
 
 
 if __name__ == "__main__":

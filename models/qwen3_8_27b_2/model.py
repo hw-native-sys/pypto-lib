@@ -11,13 +11,21 @@ import json
 from pathlib import Path
 
 import torch
-from pypto.pypto_core import passes
-from pypto.runtime import ExecutionMode, RunConfig
 
-from models.qwen3_5_0_8b.model import Model as ResidentModel
+from models.qwen3_5_0_8b.model import ResidentModel
 from models.qwen3_8_27b.config import QWEN3_8_27B as CONFIG
-from models.qwen3_8_27b_2.forward import build_forward, clear_owner, fork_owner, forward, prefill
 from models.qwen3_8_27b.weights import load_text_weights
+from models.qwen3_8_27b_2.forward import (
+    INDEPENDENT,
+    INTERLEAVED,
+    MAX_SEGMENTS,
+    MIN_BLOCK,
+    PREFILL_WAVE,
+    build_forward,
+    forward,
+    prefill,
+)
+from models.qwen3_8_27b_2.projection import DECODE_TILE, ROW_TILE
 
 
 def panel_weight(weight, paired=False):
@@ -100,12 +108,13 @@ def load_weights(path):
 
 
 class Model(ResidentModel):
-    # Bound the host-built graph when each row can select a different recurrent state.
+    capture_prefill_with_decode = True
+    # Bound temporary storage for one wave of up to four blocked prompts.
+    heap_bytes = 4 * 1024**3
+    decode_tile = DECODE_TILE
     packed_prefill_limit = 16
     wide_prefill_kernel = staticmethod(prefill)
     forward_kernel = staticmethod(forward)
-    clear_kernel = staticmethod(clear_owner)
-    fork_kernel = staticmethod(fork_owner)
     load_weights = staticmethod(load_weights)
     linear_layers, attention_layers = CONFIG.num_linear_layers, CONFIG.num_full_attention_layers
     conv_width, state_width, kv_heads = CONFIG.qkv_width, CONFIG.value_width, CONFIG.num_key_value_heads
@@ -115,95 +124,107 @@ class Model(ResidentModel):
         # preserves the pre-optimization FP32 reduction order for replay.
         self.ordered_prefill = ordered_prefill
         if capacity <= 2048:
+            self.packed_prefill_limit = 128
             self.wide_prefill_kernel = build_forward(128, grouped=True, ordered_prefill=ordered_prefill)
         elif ordered_prefill:
             self.wide_prefill_kernel = build_forward(64, ordered_prefill=True)
         super().__init__(checkpoint, capacity, device, **kwargs)
-        self._device_id = device
-        self._packed_programs = {}
+        self._kernels = {ROW_TILE: self.forward_kernel}
 
-    def _select_row_program(self, owners, shared_owner):
-        if len(owners) == 1:
-            return self._program_for_tile(1), shared_owner
-        if 2 <= len(owners) <= 8 and len(set(owners.tolist())) == len(owners):
-            return self._program_for_tile(8), 2
-        if shared_owner and len(owners) > 16:
-            return self.wide_program, shared_owner
-        if len(owners) <= 16 and len(set(owners.tolist())) == len(owners):
-            return self.program, 2
-        return self.program, shared_owner
+    def prepare(self, max_batch_size, max_prefill_tokens):
+        """Register reachable decode and prefill kernels before accepting requests."""
+        self.execution.prepare(self._kernel(1))
+        if max_batch_size > 1:
+            self.execution.prepare(self._kernel(8))
+        if max_prefill_tokens > 1 or max_batch_size > 8:
+            self.execution.prepare(self.forward_kernel)
+        if max_batch_size > ROW_TILE:
+            self.execution.prepare(self._kernel(DECODE_TILE))
+        # The limit is per request. Even page-sized chunks can fill a wider
+        # projection when the scheduler admits several prompts together.
+        packed_rows = min(max_batch_size, ROW_TILE) * max_prefill_tokens
+        if max_prefill_tokens > ROW_TILE or min(packed_rows, self.packed_prefill_limit) > ROW_TILE:
+            self.execution.prepare(self.wide_prefill_kernel)
+        if max_batch_size > 1 and max_prefill_tokens >= MIN_BLOCK:
+            self.execution.prepare(self._kernel(PREFILL_WAVE))
 
-    def close(self):
-        super().close()
-        # The raw HBG allocator and Torch share HBM. Release the checkpoint
-        # and cache storage even if the caller keeps the closed Model alive.
-        getattr(self, "weights", []).clear()
-        getattr(self, "caches", []).clear()
-        if self.graph or self.prefill_graph:
-            torch.npu.empty_cache()
+    def _kernel(self, tile):
+        if tile not in self._kernels:
+            packed = tile == PREFILL_WAVE
+            grouped = (packed and self.capacity <= 2048) or tile in (8, DECODE_TILE)
+            self._kernels[tile] = build_forward(
+                tile, batch_prefill=packed, grouped=grouped, ordered_prefill=self.ordered_prefill,
+            )
+        return self._kernels[tile]
 
-    def _program_for_tile(self, tile):
-        if tile not in self._packed_programs:
-            config = RunConfig(execution_mode=ExecutionMode.ONBOARD, device_id=self._device_id)
-            packed = tile > 128
-            grouped = (packed or tile == 8) and self.capacity <= 2048
-            with passes.PassContext([], runtime=passes.runtime_kind_from_name("host_build_graph")):
-                program = build_forward(
-                    tile, batch_prefill=packed, grouped=grouped, ordered_prefill=self.ordered_prefill,
-                )
-                compiled = program.compile(config=config)
-            self._packed_programs[tile] = self.worker.register(compiled)
-        return self._packed_programs[tile]
+    def _dispatch(self, tokens, positions, owners, rows, mode, prefill, logits, sampled):
+        count = len(tokens)
+        unique = len(set(owners.tolist()))
+        # Only contiguous sequences need a host-side state slice. Independent
+        # and interleaved rows resolve the current owner on the device.
+        if unique == count and count <= (ROW_TILE if prefill else DECODE_TILE):
+            kernel = self._kernel(next(t for t in (1, 8, ROW_TILE, DECODE_TILE) if count <= t))
+            spans = (INDEPENDENT,) + (0,) * (2 * MAX_SEGMENTS - 1)
+        elif unique == 1:
+            kernel = self.wide_prefill_kernel if count > ROW_TILE else self.forward_kernel
+            spans = (1, int(owners[0])) + (0,) * (2 * MAX_SEGMENTS - 2)
+        else:
+            wide = prefill and ROW_TILE < count <= self.packed_prefill_limit
+            kernel = self.wide_prefill_kernel if wide else self.forward_kernel
+            spans = (INTERLEAVED,) + (0,) * (2 * MAX_SEGMENTS - 1)
+        self._execute(kernel, tokens, positions, owners, rows, mode, prefill, logits, sampled, spans)
 
-    def _prefill_group(self, chunks, tile, greedy):
+    def _prefill_group(self, chunks, greedy):
         if self.failed:
             raise RuntimeError("Cache state is indeterminate after an execution failure")
         if torch.any((self.table < 0) | (self.table >= self.num_pages)):
             raise ValueError("Page table references a row outside the physical pool")
-        ids, positions, owners, selected = [], [], [], []
-        # Keep each request contiguous. Independent groups can overlap in one graph.
-        waves = [[]]
-        occupied = 0
-        for chunk in chunks:
-            count = len(chunk[0])
-            if occupied + count > tile:
-                waves.append([])
-                occupied = 0
-            waves[-1].append(chunk)
-            occupied += count
+        # Keep each captured prefill within one projection tile. The host graph
+        # otherwise grows with both the wave count and the number of segments.
+        results = []
+        start, occupied = 0, 0
+        for i, (tokens, *_) in enumerate(chunks):
+            if occupied + len(tokens) > PREFILL_WAVE:
+                results.append(self._prefill_wave(chunks[start:i], greedy))
+                start, occupied = i, 0
+            occupied += len(tokens)
+        results.append(self._prefill_wave(chunks[start:], greedy))
+        emitted = [result for result in results if result is not None]
+        if len(emitted) > 1:
+            return torch.cat(emitted)
+        return emitted[0] if emitted else None
 
-        host_owners = torch.zeros((len(waves), tile), dtype=torch.int32)
-        for wave, group in enumerate(waves):
-            cursor = 0
-            metadata = host_owners[wave]
-            metadata[1] = len(group)
-            for i, (tokens, start, owner, emit) in enumerate(group):
-                count = len(tokens)
-                ids.append(torch.as_tensor(tokens, dtype=torch.int32, device="cpu"))
-                positions.append(torch.arange(start, start + count, dtype=torch.int32))
-                owners.append(torch.full((count,), owner, dtype=torch.int32))
-                metadata[2 + 3 * i:5 + 3 * i] = torch.tensor([cursor, cursor + count, owner])
-                cursor += count
-                if emit:
-                    selected.append(wave * tile + cursor - 1)
-            metadata[0] = cursor
-            if cursor < tile:
-                for arrays in (ids, positions, owners):
-                    arrays.append(torch.zeros(tile - cursor, dtype=torch.int32))
+    def _prefill_wave(self, group, greedy):
+        count = sum(len(chunk[0]) for chunk in group)
+        ids = torch.empty(count, dtype=torch.int32)
+        positions = torch.empty_like(ids)
+        owners = torch.empty_like(ids)
+        # HBG host orchestration accepts scalars. Supply the segment count,
+        # then alternating owners and exclusive ends. The last bound is the
+        # input extent, so four sequences require only three interior ends.
+        spans = [0] * (2 * MAX_SEGMENTS)
+        spans[0] = len(group)
+        cursor = 0
+        selected = []
+        for i, (tokens, start, owner, emit) in enumerate(group):
+            end = cursor + len(tokens)
+            ids[cursor:end] = torch.as_tensor(tokens, dtype=torch.int32, device="cpu")
+            positions[cursor:end] = torch.arange(start, start + len(tokens), dtype=torch.int32)
+            owners[cursor:end] = owner
+            spans[2 * i + 1] = owner
+            if i + 1 < MAX_SEGMENTS:
+                spans[2 * i + 2] = end
+            if emit:
+                selected.append(end - 1)
+            cursor = end
         rows = torch.tensor(selected or [0], dtype=torch.int32)
-        # One captured prefill graph can return either output for the same selected rows.
-        mode = 3 if selected else 0
-        logits = torch.empty(len(rows), CONFIG.vocab_size if mode else 16, dtype=torch.bfloat16)
+        mode = (2 if greedy else 1) if selected else 0
+        logits = torch.empty(len(rows), CONFIG.vocab_size if mode == 1 else 16, dtype=torch.bfloat16)
         sampled = torch.empty(len(rows), 16, dtype=torch.int32)
-        options = {}
-        if self.graph or self.prefill_graph:
-            slot = (1 if mode else 2) if self.prefill_graph else -1
-            options = dict(graph_slot=slot, result=(sampled if greedy else logits) if mode else None)
-        program = self._program_for_tile(tile)
         try:
-            program(torch.cat(ids), torch.cat(positions), host_owners.flatten(), torch.cat(owners),
-                    self.table, self.page_size, mode, len(chunks), rows, *self.weights,
-                    *self.caches, logits, sampled, **options)
+            self._execute(
+                self._kernel(PREFILL_WAVE), ids, positions, owners, rows, mode, True, logits, sampled, tuple(spans),
+            )
         except BaseException:
             self.failed = True
             raise
@@ -212,7 +233,7 @@ class Model(ResidentModel):
         return logits.float() if mode else None
 
     def prefill_packed(self, chunks, *, greedy=False):
-        if len(chunks) <= 1 or all(len(tokens) < 64 for tokens, *_ in chunks):
+        if len(chunks) <= 1 or all(len(tokens) < MIN_BLOCK for tokens, *_ in chunks):
             return super().prefill_packed(chunks, greedy=greedy)
         if len(chunks) > 16 or len({chunk[2] for chunk in chunks}) != len(chunks):
             raise ValueError("A packed prefill requires at most 16 distinct owners")
@@ -225,29 +246,28 @@ class Model(ResidentModel):
         # Match the independent append boundary. Splitting off the last token would
         # change the FP32 accumulation order for a blocked recurrent prefill.
         span = 128 if self.capacity <= 2048 else 64
-        if all(64 <= len(tokens) <= span for tokens, *_ in chunks):
-            return self._prefill_group(chunks, 256, greedy)
+        if all(MIN_BLOCK <= len(tokens) <= span for tokens, *_ in chunks):
+            return self._prefill_group(chunks, greedy)
         results = {}
         for offset in range(0, max(len(chunk[0]) for chunk in chunks), span):
-            wide = []
+            wide, short = [], []
             for tokens, start, owner, emit in chunks:
                 if offset >= len(tokens):
                     continue
                 part = tokens[offset : offset + span]
                 publish = emit and offset + len(part) == len(tokens)
-                if len(part) >= 64:
-                    wide.append((part, start + offset, owner, publish))
+                group = wide if len(part) >= MIN_BLOCK else short
+                group.append((part, start + offset, owner, publish))
+            # Short tails use the chronological recurrence. Pack them without
+            # splitting any sequence that uses the blocked FP32 solve.
+            for group in (wide, short):
+                if not group:
+                    continue
+                if len(group) == 1 or len(group[0][0]) < MIN_BLOCK:
+                    values = super().prefill_packed(group, greedy=greedy)
                 else:
-                    value = self.extend_slot(part, start + offset, owner, greedy=greedy, emit_last=publish)
-                    if publish:
-                        results[owner] = value
-            if wide:
-                if len(wide) == 1:
-                    part, start, owner, publish = wide[0]
-                    values = self.extend_slot(part, start, owner, greedy=greedy, emit_last=publish)
-                else:
-                    values = self._prefill_group(wide, 256, greedy)
-                emitted = [owner for _, _, owner, publish in wide if publish]
+                    values = self._prefill_group(group, greedy)
+                emitted = [owner for _, _, owner, publish in group if publish]
                 for i, owner in enumerate(emitted):
                     results[owner] = values[i : i + 1]
         selected = [results[owner] for _, _, owner, emit in chunks if emit]

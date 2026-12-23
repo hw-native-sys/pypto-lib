@@ -12,12 +12,10 @@ from math import prod
 from pathlib import Path
 
 import torch
-from pypto.pypto_core import passes
-from pypto.runtime import ChipWorker, ExecutionMode, RunConfig
 from safetensors import safe_open
 
-from models.qwen3_5_0_8b.forward import OWNER_RUN_STRIDE, VOCAB, clear_owner, fork_owner, forward
-from models.qwen3_5_0_8b.projection import ROW_TILE
+from models.qwen3_5_0_8b.forward import VOCAB, forward
+from models.qwen3_5_0_8b.projection import MAX_ROWS, ROW_TILE
 
 # tiling
 PREFILL_TILE = 128
@@ -61,34 +59,39 @@ def load_weights(path):
     def scale(v):
         return v.float() + 1
 
+    def panels(weight):
+        # The tied embedding keeps its row-major layout. Pack only the
+        # per-layer projections into contiguous 32-byte K fragments.
+        n, k = weight.shape
+        channels = 64 if k == 1024 and n % 64 == 0 else 32
+        return weight.reshape(n // channels, channels, k // 16, 16).transpose(1, 2).reshape(n, k)
+
     all_layers = range(24)
     linear = [i for i in all_layers if i % 4 != 3]
     full = range(3, 24, 4)
     yield collect("input_layernorm.weight", all_layers, scale)
     yield collect("post_attention_layernorm.weight", all_layers, scale)
-    yield collect("mlp.gate_proj.weight mlp.up_proj.weight", all_layers)
-    yield collect("mlp.down_proj.weight", all_layers)
-    yield collect(" ".join(f"linear_attn.in_proj_{n}.weight" for n in ("qkv", "z", "b", "a")), linear)
+    yield collect("mlp.gate_proj.weight mlp.up_proj.weight", all_layers, panels)
+    yield collect("mlp.down_proj.weight", all_layers, panels)
+    yield collect(" ".join(f"linear_attn.in_proj_{n}.weight" for n in ("qkv", "z", "b", "a")), linear, panels)
     yield collect("linear_attn.conv1d.weight", linear, lambda v: v[:, 0].T)
     yield collect("linear_attn.A_log", linear, lambda v: -v.float().exp())
     yield collect("linear_attn.dt_bias", linear, lambda v: v.float())
     yield collect("linear_attn.norm.weight", linear)
-    yield collect("linear_attn.out_proj.weight", linear)
-    yield collect(" ".join(f"self_attn.{n}_proj.weight" for n in ("q", "k", "v")), full)
+    yield collect("linear_attn.out_proj.weight", linear, panels)
+    yield collect(" ".join(f"self_attn.{n}_proj.weight" for n in ("q", "k", "v")), full, panels)
     yield collect("self_attn.q_norm.weight", full, scale)
     yield collect("self_attn.k_norm.weight", full, scale)
-    yield collect("self_attn.o_proj.weight", full)
+    yield collect("self_attn.o_proj.weight", full, panels)
     yield scale(weights.pop("norm.weight"))[None]
 
 
-class Model:
-    wide_prefill_kernel = None
+class ResidentModel:
+    capture_prefill_with_decode = False
+    heap_bytes = 512 * 1024**2
+    decode_tile = ROW_TILE
+    projection_rows = ROW_TILE
     packed_prefill_limit = PREFILL_TILE
-    forward_kernel = staticmethod(forward)
-    clear_kernel = staticmethod(clear_owner)
-    fork_kernel = staticmethod(fork_owner)
-    load_weights = staticmethod(load_weights)
-    linear_layers, attention_layers, conv_width, state_width, kv_heads = 18, 6, 6144, 2048, 2
 
     def __init__(
         self, checkpoint, capacity, device=0, *, slots=1, page_size=32, num_pages=None,
@@ -109,25 +112,10 @@ class Model:
         self.capacity = capacity
         self.position = 0
         self.failed = False
-        config = RunConfig(execution_mode=ExecutionMode.ONBOARD, device_id=device)
-        runtime = "host_build_graph"
-        with passes.PassContext([], runtime=passes.runtime_kind_from_name(runtime)):
-            compiled = self.forward_kernel.compile(config=config)
-            wide = self.wide_prefill_kernel.compile(config=config) if self.wide_prefill_kernel else None
-            clear = self.clear_kernel.compile(config=config)
-            fork = self.fork_kernel.compile(config=config) if forkable else None
         self.graph = graph
-        self.prefill_graph = prefill_graph
-        if graph or prefill_graph:
-            from models.qwen3_5_0_8b.capture import CaptureWorker
-            self.worker = CaptureWorker(device)
-        else:
-            self.worker = ChipWorker(config=config, runtime=runtime)
+        self.prefill_graph = (graph and self.capture_prefill_with_decode) if prefill_graph is None else prefill_graph
+        self._init_execution(device, forkable)
         try:
-            self.program = self.worker.register(compiled)
-            self.wide_program = self.worker.register(wide) if wide is not None else None
-            self.clear = self.worker.register(clear)
-            self.fork = self.worker.register(fork) if fork is not None else None
             self.weights = [self.upload(t) for t in self.load_weights(checkpoint)]
             inv = 1.0 / (10000000 ** (torch.arange(0, 64, 2).float() / 64))
             angles = torch.outer(torch.arange(capacity).float(), inv)
@@ -157,12 +145,6 @@ class Model:
             self.close()
             raise
 
-    def upload(self, tensor):
-        return self.worker.alloc_tensor(tensor.shape, tensor.dtype, init=tensor.contiguous())
-
-    def close(self):
-        self.worker.close()
-
     def append(self, tokens, *, greedy=False):
         result = self.extend_slot(tokens, self.position, 0, greedy=greedy)
         self.position += len(tokens)
@@ -181,12 +163,14 @@ class Model:
             token = int(self.append([token], greedy=True).item())
             yield token
 
-    def extend_slot(self, tokens, start, owner, *, greedy=False, emit_last=True):
+    def extend_slot(self, tokens, start, owner, *, greedy=False, emit_last=True, prefill=None):
         ids = torch.as_tensor(tokens, device="cpu")
         if ids.dtype not in (torch.int32, torch.int64) or ids.ndim != 1 or ids.numel() == 0:
             raise ValueError("Expected a nonempty vector of integer token IDs")
         if not 0 <= start <= self.capacity - len(ids) or torch.any((ids < 0) | (ids >= VOCAB)):
             raise ValueError("Token or position outside model bounds")
+        if prefill is None:
+            prefill = start == 0 or len(ids) > 1
         ids = ids.to(torch.int32).contiguous()
         for offset in range(0, len(ids), PREFILL_TILE):
             tile = ids[offset:offset + PREFILL_TILE]
@@ -195,7 +179,7 @@ class Model:
             owners = torch.full((count,), owner, dtype=torch.int32)
             emit = emit_last and offset + count == len(ids)
             result = self.run_rows(tile, positions, owners, [count - 1], emit=emit, greedy=greedy,
-                                   prefill=start == 0 or len(ids) > 1)
+                                   prefill=prefill)
         return result
 
     def prefill_packed(self, chunks, *, greedy=False):
@@ -204,7 +188,7 @@ class Model:
             raise ValueError("A packed prefill group must contain 1..16 requests")
         if len(chunks) == 1:
             tokens, start, owner, emit = chunks[0]
-            return self.extend_slot(tokens, start, owner, greedy=greedy, emit_last=emit)
+            return self.extend_slot(tokens, start, owner, greedy=greedy, emit_last=emit, prefill=True)
         body = []
         selected = []
         owners_seen = set()
@@ -230,66 +214,44 @@ class Model:
         return self.run_rows(*packed[:, split:].contiguous(), output_rows, greedy=greedy,
                              emit=bool(selected), prefill=True)
 
-    def _select_row_program(self, owners, shared_owner):
-        if shared_owner and len(owners) >= 64 and self.wide_program:
-            return self.wide_program, shared_owner
-        return self.program, shared_owner
-
     def run_rows(self, tokens, positions, owners, output_rows, *, emit=True, greedy=False, prefill=False):
-        """Consume packed rows. Select logits or greedy tokens from the final 16-row tile."""
+        """Consume packed rows and select logits or greedy tokens from the final tile."""
         if self.failed:
             raise RuntimeError("Cache state is indeterminate after an execution failure")
         count = len(tokens)
-        for vector, bound in ((tokens, VOCAB), (positions, self.capacity), (owners, self.slots)):
-            if (not 1 <= count <= PREFILL_TILE or vector.shape != (count,) or vector.dtype != torch.int32
-                    or vector.device.type != "cpu" or not vector.is_contiguous()
-                    or torch.any((vector < 0) | (vector >= bound))):
+        if not 1 <= count <= PREFILL_TILE:
+            raise ValueError("Invalid packed token, position or owner vector")
+        for vector in (tokens, positions, owners):
+            if (vector.shape != (count,) or vector.dtype != torch.int32
+                    or vector.device.type != "cpu" or not vector.is_contiguous()):
                 raise ValueError("Invalid packed token, position or owner vector")
-        if count > 1:
-            order = torch.argsort(owners, stable=True)
-            grouped = owners[order]
-            ordered = positions[order]
-            if torch.any((grouped[:-1] == grouped[1:]) & (ordered[:-1] >= ordered[1:])):
+        # These are short, bounded host vectors. Validate in arrival order so
+        # interleaved requests retain the same per-owner causality check.
+        previous = {}
+        for token, pos, owner in zip(tokens.tolist(), positions.tolist(), owners.tolist(), strict=True):
+            if not (0 <= token < VOCAB and 0 <= pos < self.capacity and 0 <= owner < self.slots):
+                raise ValueError("Invalid packed token, position or owner vector")
+            if pos <= previous.get(owner, -1):
                 raise ValueError("Positions must increase within each cache owner")
+            previous[owner] = pos
+        last_tile = (count - 1) // self.projection_rows * self.projection_rows
+        if not prefill and self.projection_rows < count <= self.decode_tile and len(previous) == count:
+            last_tile = 0
         rows = torch.as_tensor(output_rows)
-        last_tile = (count - 1) // ROW_TILE * ROW_TILE
         if (rows.ndim != 1 or rows.dtype not in (torch.int32, torch.int64) or not 1 <= len(rows) <= count
-                or torch.any((rows < last_tile) | (rows >= count))):
+                or any(row < last_tile or row >= count for row in rows.tolist())):
             raise ValueError("Invalid output rows")
-        if torch.any((self.table < 0) | (self.table >= self.num_pages)):
+        lower, upper = torch.aminmax(self.table)
+        if lower.item() < 0 or upper.item() >= self.num_pages:
             raise ValueError("Page table references a row outside the physical pool")
-        rows = (rows - last_tile).to(dtype=torch.int32, device="cpu").contiguous()
+        rows = rows.to(dtype=torch.int32, device="cpu").contiguous()
+        if last_tile:
+            rows = rows - last_tile
         mode = (2 if greedy else 1) if emit else 0
         logits = torch.empty(len(rows), VOCAB if mode == 1 else 16, dtype=torch.bfloat16)
         sampled = torch.empty(len(rows), 16, dtype=torch.int32)
-        shared_owner = int(count == 1 or bool((owners == owners[0]).all()))
-        # Host orchestration consumes same-owner spans. Attention still reads the device owner IDs.
-        host_owners = owners
-        if not shared_owner:
-            packed = [0] * count
-            owner_ids = owners.tolist()
-            for start in range(0, count, ROW_TILE):
-                end = min(start + ROW_TILE, count)
-                i = start
-                while i < end:
-                    j = i + 1
-                    while j < end and owner_ids[j] == owner_ids[i]:
-                        j += 1
-                    packed[i] = owner_ids[i] * OWNER_RUN_STRIDE + j - i
-                    i = j
-            host_owners = torch.tensor(packed, dtype=torch.int32)
         try:
-            options = {}
-            if self.graph or self.prefill_graph:
-                graph_slot = -1
-                if prefill and self.prefill_graph:
-                    graph_slot = 1 if emit else 2
-                elif not prefill and self.graph:
-                    graph_slot = 0
-                options = dict(graph_slot=graph_slot, result=(sampled if greedy else logits) if emit else None)
-            program, shared_owner = self._select_row_program(owners, shared_owner)
-            program(tokens, positions, host_owners, owners, self.table, self.page_size, mode, shared_owner, rows,
-                         *self.weights, *self.caches, logits, sampled, **options)
+            self._dispatch(tokens, positions, owners, rows, mode, prefill, logits, sampled)
         except BaseException:
             self.failed = True
             raise
@@ -298,11 +260,7 @@ class Model:
         return logits.float() if emit else None
 
     def snapshot(self):
-        buffers = []
-        for cache in self.caches:
-            saved = torch.empty(cache.shape, dtype=cache.dtype)
-            self.worker.copy_from(saved.data_ptr(), cache.data_ptr, cache.nbytes)
-            buffers.append(saved)
+        buffers = [self._download(cache) for cache in self.caches]
         return self.position, buffers
 
     def restore(self, snapshot):
@@ -314,9 +272,64 @@ class Model:
                     or not saved.is_contiguous() or saved.device.type != "cpu"):
                 raise ValueError("Incompatible cache snapshot buffer")
         for cache, saved in zip(self.caches, buffers):
-            self.worker.copy_to(cache.data_ptr, saved.data_ptr(), cache.nbytes)
+            self._restore_cache(cache, saved)
         self.position = position
 
     def reset(self):
         self.clear(self.caches[0], self.caches[1], 0)
         self.position = 0
+
+    def _init_execution(self, device, forkable):
+        from models.qwen3_5_0_8b.execution import Execution
+
+        self.execution = Execution(device, self.heap_bytes)
+        self.fork = self._fork if forkable else None
+
+    def prepare(self, max_batch_size, max_prefill_tokens):
+        """Resolve the serving workload before the first live request."""
+        self.execution.prepare(self.forward_kernel)
+
+    def clear(self, history, state, owner):
+        with torch.npu.stream(self.execution.stream):
+            history[:, owner].zero_()
+            state[:, owner].zero_()
+            self.execution.stream.synchronize()
+
+    def _fork(self, history, state, source, destination):
+        with torch.npu.stream(self.execution.stream):
+            history[:, destination].copy_(history[:, source])
+            state[:, destination].copy_(state[:, source])
+            self.execution.stream.synchronize()
+
+    def upload(self, tensor):
+        return tensor.contiguous().to(self.execution.device)
+
+    def _download(self, cache):
+        return cache.cpu()
+
+    def _restore_cache(self, cache, saved):
+        cache.copy_(saved)
+
+    def _dispatch(self, tokens, positions, owners, rows, mode, prefill, logits, sampled):
+        self._execute(self.forward_kernel, tokens, positions, owners, rows, mode, prefill, logits, sampled)
+
+    def _execute(self, kernel, tokens, positions, owners, rows, mode, prefill, logits, sampled, extra_scalars=()):
+        capture = self.prefill_graph if prefill else self.graph
+        # A scheduler batch wider than the decode tile alternates full tiles and
+        # a partial tail. Keep both bindings warm with bounded graph storage.
+        slot = ("prefill", bool(mode)) if prefill else ("decode", len(tokens) == self.decode_tile)
+        self.execution.forward(kernel, (tokens, positions, owners, self.table, rows),
+                               self.page_size, mode, self.weights, self.caches, logits, sampled, slot, capture, extra_scalars)
+
+    def close(self):
+        self.execution.close()
+        getattr(self, "weights", []).clear()
+        getattr(self, "caches", []).clear()
+
+
+class Model(ResidentModel):
+    projection_rows = MAX_ROWS
+    decode_tile = MAX_ROWS
+    forward_kernel = staticmethod(forward)
+    load_weights = staticmethod(load_weights)
+    linear_layers, attention_layers, conv_width, state_width, kv_heads = 18, 6, 6144, 2048, 2

@@ -13,6 +13,7 @@ from models.qwen3_8_27b_2.attention import attention_rows, grouped_rows, matrix_
 from models.qwen3_5_0_8b.forward import greedy
 from models.qwen3_8_27b_2.projection import (
     HIDDEN,
+    DECODE_TILE,
     PACKED_MLP,
     ROW_TILE,
     build_norm,
@@ -22,7 +23,7 @@ from models.qwen3_8_27b_2.projection import (
     normalize_quantize,
     projection,
 )
-from models.qwen3_8_27b_2.recurrent import gdn_sequence, gdn_steps, ordered_sequence
+from models.qwen3_8_27b_2.recurrent import gdn_sequence, gdn_steps, interleaved_steps, ordered_sequence
 
 # Dynamic shape variables.
 CAPACITY = pl.dynamic("capacity")
@@ -38,21 +39,50 @@ VOCAB = 248320
 
 # tiling
 LOGIT_TILE = 64
-HISTORY_TILE = 256
-STATE_TILE = 32
+# Each wave holds at most four sequences of at least 64 rows.
+PREFILL_WAVE = 256
+MIN_BLOCK = 64
+MAX_SEGMENTS = PREFILL_WAVE // MIN_BLOCK
 
-# Packed owner and run-length encoding.
-OWNER_RUN_STRIDE = ROW_TILE + 1
+# Positive counts describe contiguous sequences with explicit state slices.
+# Other layouts select the owner for each token from the device tensor.
+INDEPENDENT = 0
+INTERLEAVED = -1
+
+
+@pl.jit.inline
+def segment_bounds(
+    segment: pl.Scalar[pl.INDEX],
+    tokens: pl.Scalar[pl.INDEX],
+    end0: pl.Scalar[pl.INT32],
+    end1: pl.Scalar[pl.INT32],
+    end2: pl.Scalar[pl.INT32],
+):
+    if segment == 0:
+        start = pl.cast(0, pl.INDEX)
+        stop = pl.cast(end0, pl.INDEX)
+    elif segment == 1:
+        start = pl.cast(end0, pl.INDEX)
+        stop = pl.cast(end1, pl.INDEX)
+    elif segment == 2:
+        start = pl.cast(end1, pl.INDEX)
+        stop = pl.cast(end2, pl.INDEX)
+    else:
+        start = pl.cast(end2, pl.INDEX)
+        stop = tokens
+    return start, stop
 
 
 def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=False):
-    sequence = ordered_sequence if ordered_prefill else gdn_sequence
+    sequence = ordered_sequence if ordered_prefill or row_tile < MIN_BLOCK else gdn_sequence
     matrix_prefill = grouped and not ordered_prefill
     attend = attention_rows
     if grouped:
         attend = matrix_rows if matrix_prefill and row_tile == 128 and not batch_prefill else grouped_rows
     scratch_size = max(row_tile * PACKED_MLP if batch_prefill else 1, 48 * max(16, min(128, row_tile)) * 256)
-    head_rows = min(row_tile, ROW_TILE)
+    embedding_workers = min(48, row_tile)
+    solve_width = 196736 if row_tile >= MIN_BLOCK and not ordered_prefill else 1
+    head_rows = row_tile if row_tile <= DECODE_TILE else ROW_TILE
     head_projection = projection(HIDDEN, VOCAB, head_rows)
     head_norm = build_norm(head_rows)
     ab_projection = projection(HIDDEN, 96, row_tile)
@@ -67,11 +97,17 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
         ids: pl.Tensor[[TOKENS], pl.INT32],
         positions: pl.Tensor[[TOKENS], pl.INT32],
         owners: pl.Tensor[[TOKENS], pl.INT32],
-        device_owners: pl.Tensor[[TOKENS], pl.INT32],
         table: pl.Tensor[[SLOTS, BLOCKS], pl.INT32],
         page_size: pl.Scalar[pl.INDEX],
         emit: pl.Scalar[pl.INT32],
-        shared_owner: pl.Scalar[pl.INT32],
+        segments: pl.Scalar[pl.INDEX],
+        owner0: pl.Scalar[pl.INT32],
+        end0: pl.Scalar[pl.INT32],
+        owner1: pl.Scalar[pl.INT32],
+        end1: pl.Scalar[pl.INT32],
+        owner2: pl.Scalar[pl.INT32],
+        end2: pl.Scalar[pl.INT32],
+        owner3: pl.Scalar[pl.INT32],
         output_rows: pl.Tensor[[OUTPUTS], pl.INT32],
         embed: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
         lm_head: pl.Tensor[[VOCAB, HIDDEN], pl.BF16],
@@ -108,7 +144,6 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
         ids.bind_dynamic(0, TOKENS)
         positions.bind_dynamic(0, TOKENS)
         owners.bind_dynamic(0, TOKENS)
-        device_owners.bind_dynamic(0, TOKENS)
         table.bind_dynamic(0, SLOTS)
         table.bind_dynamic(1, BLOCKS)
         output_rows.bind_dynamic(0, OUTPUTS)
@@ -123,23 +158,26 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
         sampled.bind_dynamic(0, OUTPUTS)
 
         total = pl.tensor.dim(ids, 0)
+        # Only one state update is live at a time. Reuse its large temporary
+        # across all value-head solves, prompt segments and recurrent layers.
+        solve_workspace = pl.create_tensor([48, solve_width], dtype=pl.FP32)
         gathered = pl.create_tensor([head_rows, HIDDEN], dtype=pl.BF16)
         for base in pl.range(0, total, row_tile):
-            if batch_prefill:
-                tokens = pl.cast(pl.read(owners, [base]), pl.INDEX)
-                segments = pl.cast(pl.read(owners, [base + 1]), pl.INDEX)
-            else:
-                segments = 0
-                tokens = pl.min(row_tile, total - base)
+            tokens = pl.min(row_tile, total - base)
 
             hidden = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
-            for r in pl.spmd(row_tile, name_hint="embedding"):
-                token = pl.cast(pl.read(ids, [base + pl.min(r, tokens - 1)]), pl.INDEX)
-                hidden[r:r + 1, :] = embed[token:token + 1, :]
+            # All layers share the same active prefix. Initialize the unused
+            # rows once, alongside the embedding, before reading full tiles.
+            lanes_buf = pl.create_tensor([row_tile, 6144], dtype=pl.BF16)
+            for worker in pl.spmd(embedding_workers, name_hint="embedding"):
+                for r in pl.range(worker, row_tile, embedding_workers):
+                    token = pl.cast(pl.read(ids, [base + pl.min(r, tokens - 1)]), pl.INDEX)
+                    hidden[r:r + 1, :] = embed[token:token + 1, :]
+                    if r >= tokens:
+                        lanes_buf[r:r + 1, :] = pl.full([1, 6144], dtype=pl.BF16, value=0.0)
             # Every layer can reuse the same integer projection accumulator.
             workspace = pl.create_tensor([scratch_size], dtype=pl.INT32)
             normed_buf = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
-            lanes_buf = pl.create_tensor([row_tile, 6144], dtype=pl.BF16)
             mixed_buf = pl.create_tensor([row_tile, HIDDEN], dtype=pl.BF16)
             packed_buf = pl.create_tensor([row_tile, 16384], dtype=pl.BF16)
             ab_buf = pl.create_tensor([row_tile, 96], dtype=pl.BF16)
@@ -157,9 +195,6 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
                     )
 
                 lanes = lanes_buf
-                if tokens < row_tile:
-                    for lane_row in pl.spmd(row_tile - tokens, name_hint="init_lanes"):
-                        lanes[tokens + lane_row:tokens + lane_row + 1, :] = pl.full([1, 6144], dtype=pl.BF16, value=0.0)
                 group = layer // 4
 
                 mixed = mixed_buf
@@ -174,42 +209,38 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
                     ab = ab_buf
                     ab = ab_projection(normed, ab_weights[j], ab)
                     if batch_prefill:
-                        # The host provides contiguous owner spans as (start, exclusive end, owner) triples.
                         for segment in pl.range(segments):
-                            start = pl.cast(pl.read(owners, [base + 2 + segment * 3]), pl.INDEX)
-                            stop = pl.cast(pl.read(owners, [base + 3 + segment * 3]), pl.INDEX)
-                            owner = pl.cast(pl.read(owners, [base + 4 + segment * 3]), pl.INDEX)
+                            start, stop = segment_bounds(segment, tokens, end0, end1, end2)
+                            if segment == 0:
+                                owner = pl.cast(owner0, pl.INDEX)
+                            elif segment == 1:
+                                owner = pl.cast(owner1, pl.INDEX)
+                            elif segment == 2:
+                                owner = pl.cast(owner2, pl.INDEX)
+                            else:
+                                owner = pl.cast(owner3, pl.INDEX)
                             block_lanes, block_history, block_state = sequence(
                                 packed[start:stop, :], ab[start:stop, :],
                                 taps[j], rate[j:j + 1, :], bias[j:j + 1, :], gn[j:j + 1, :],
-                                history[j, owner], state[j, owner], lanes[start:stop, :],
+                                history[j, owner], state[j, owner], lanes[start:stop, :], solve_workspace,
                             )
-                    elif shared_owner == 2:
+                    elif segments == INDEPENDENT:
                         separate, hs, ss = gdn_steps(
                             packed[:tokens, :], ab[:tokens, :], taps[j], rate[j:j + 1, :], bias[j:j + 1, :],
-                            gn[j:j + 1, :], history[j], state[j], lanes[:tokens, :], device_owners[base:base + tokens],
+                            gn[j:j + 1, :], history[j], state[j], lanes[:tokens, :], owners[base:base + tokens],
                         )
-                    elif shared_owner != 0:
-                        owner = pl.cast(pl.read(owners, [base]), pl.INDEX)
+                    elif segments == 1:
                         lane, hist, st = sequence(
                             packed[0:tokens, :], ab[0:tokens, :],
                             taps[j], rate[j:j + 1, :], bias[j:j + 1, :], gn[j:j + 1, :],
-                            history[j, owner], state[j, owner],
-                            lanes[0:tokens, :],
+                            history[j, pl.cast(owner0, pl.INDEX)], state[j, pl.cast(owner0, pl.INDEX)],
+                            lanes[0:tokens, :], solve_workspace,
                         )
                     else:
-                        for token_row in pl.range(tokens):
-                            owner_run = pl.read(owners, [base + token_row])
-                            run_length = pl.cast(owner_run % OWNER_RUN_STRIDE, pl.INDEX)
-                            if run_length > 0:
-                                owner = pl.cast(owner_run // OWNER_RUN_STRIDE, pl.INDEX)
-                                stop = token_row + run_length
-                                single, h_single, s_single = sequence(
-                                    packed[token_row:stop, :], ab[token_row:stop, :],
-                                    taps[j], rate[j:j + 1, :], bias[j:j + 1, :], gn[j:j + 1, :],
-                                    history[j, owner], state[j, owner],
-                                    lanes[token_row:stop, :],
-                                )
+                        ordered, h_ordered, s_ordered = interleaved_steps(
+                            packed[:tokens, :], ab[:tokens, :], taps[j], rate[j:j + 1, :], bias[j:j + 1, :],
+                            gn[j:j + 1, :], history[j], state[j], lanes[:tokens, :], owners[base:base + tokens],
+                        )
                     mixed = out_projection(lanes, lin_out[j], mixed)
                 else:
                     packed_attn = packed_attn_buf
@@ -224,17 +255,16 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
                     # Use the same attention arithmetic for a request inside a wave and in isolation.
                     if batch_prefill and matrix_prefill:
                         for seg in pl.range(segments):
-                            begin = pl.cast(pl.read(owners, [base + 2 + 3 * seg]), pl.INDEX)
-                            end = pl.cast(pl.read(owners, [base + 3 + 3 * seg]), pl.INDEX)
+                            begin, end = segment_bounds(seg, tokens, end0, end1, end2)
                             attention_out, keys_out, values_out = matrix_rows(
                                 packed_attn[begin:end,:],qn[group:group+1,:],kn[group:group+1,:],cos,sin,
-                                positions[base+begin:base+end],device_owners[base+begin:base+end],table,page_size,
+                                positions[base+begin:base+end],owners[base+begin:base+end],table,page_size,
                                 keys[group],values[group],lanes[begin:end,:],
                             )
                     else:
                         lanes, kc, vc = attend(
                             packed_attn, qn[group:group + 1, :], kn[group:group + 1, :], cos, sin,
-                            positions[base:base + tokens], device_owners[base:base + tokens], table, page_size,
+                            positions[base:base + tokens], owners[base:base + tokens], table, page_size,
                             keys[group], values[group],
                             lanes,
                         )
@@ -301,40 +331,5 @@ def build_forward(row_tile, batch_prefill=False, grouped=False, ordered_prefill=
     return forward
 
 
-forward = build_forward(ROW_TILE)
+forward = build_forward(ROW_TILE, grouped=True)
 prefill = build_forward(64)
-
-
-@pl.jit
-def clear_owner(
-    history: pl.InOut[pl.Tensor[[48, SLOTS, 4, 10240], pl.BF16]],
-    state: pl.InOut[pl.Tensor[[48, SLOTS, 6144, 128], pl.FP32]],
-    owner: pl.Scalar[pl.INDEX],
-):
-    history.bind_dynamic(1, SLOTS)
-    state.bind_dynamic(1, SLOTS)
-
-    for layer in pl.spmd(48, name_hint="clear_owner"):
-        for chunk in pl.range(0, 10240, HISTORY_TILE):
-            empty_history = pl.full([4, HISTORY_TILE], dtype=pl.BF16, value=0.0)
-            history[layer, owner, :, chunk:chunk + HISTORY_TILE] = empty_history
-        for r in pl.range(0, 6144, STATE_TILE):
-            state[layer, owner, r:r + STATE_TILE, :] = pl.full([STATE_TILE, 128], dtype=pl.FP32, value=0.0)
-    return history, state
-
-
-@pl.jit
-def fork_owner(
-    history: pl.InOut[pl.Tensor[[48, SLOTS, 4, 10240], pl.BF16]],
-    state: pl.InOut[pl.Tensor[[48, SLOTS, 6144, 128], pl.FP32]],
-    source: pl.Scalar[pl.INDEX],
-    destination: pl.Scalar[pl.INDEX],
-):
-    history.bind_dynamic(1, SLOTS)
-    state.bind_dynamic(1, SLOTS)
-    for layer in pl.spmd(48, name_hint="fork_owner"):
-        for chunk in pl.range(0, 10240, HISTORY_TILE):
-            history[layer, destination, :, chunk:chunk + HISTORY_TILE] = history[layer, source, :, chunk:chunk + HISTORY_TILE]
-        for r in pl.range(0, 6144, STATE_TILE):
-            state[layer, destination, r:r + STATE_TILE, :] = state[layer, source, r:r + STATE_TILE, :]
-    return history, state

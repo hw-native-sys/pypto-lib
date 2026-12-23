@@ -29,7 +29,7 @@ def main(model_type=Model):
                                             enable_thinking=False, return_dict=True)
     ids = encoded["input_ids"]
     model = model_type(args.model, len(ids) + args.max_new_tokens, args.device,
-                       graph=args.graph, prefill_graph=args.graph)
+                       graph=args.graph)
     try:
         answer = list(model.generate(ids, args.max_new_tokens, tokenizer.eos_token_id))
         print(tokenizer.decode(answer, skip_special_tokens=True))

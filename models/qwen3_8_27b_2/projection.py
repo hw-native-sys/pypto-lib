@@ -15,6 +15,7 @@ from pypto.runtime import pto_isa_include_dir
 HIDDEN = 5120
 INTERMEDIATE = 17408
 ROW_TILE = 16
+DECODE_TILE = 32
 RMS_TILE = 1
 MLP_TILE = 256
 PACKED_MLP = 2 * INTERMEDIATE

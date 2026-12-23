@@ -13,11 +13,13 @@ __aicore__ inline __gm__ T *ptr(__gm__ int64_t *args, int i) {
 template <class T, int N>
 using Row = GlobalTensor<T, Shape<1, 1, 1, 1, N>, pto::Stride<1, 1, 1, N, 1>>;
 
-template <int W> __aicore__ inline void quant(__gm__ int64_t *args) {
+template <int W, int Panels = 1>
+__aicore__ inline void quant(__gm__ int64_t *args) {
   auto x = ptr<bfloat16_t>(args, 0);
   auto q = ptr<int8_t>(args, 1);
   auto s = ptr<float>(args, 2);
-  int width = args[3], r = get_block_idx(args);
+  int width = args[3];
+  int r = get_block_idx(args);
   Tile<TileType::Vec, bfloat16_t, 1, W> src;
   Tile<TileType::Vec, float, 1, W> vals, mag, tmp;
   Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, 1> peak;
@@ -25,17 +27,21 @@ template <int W> __aicore__ inline void quant(__gm__ int64_t *args) {
   Tile<TileType::Vec, int32_t, 1, W> ints;
   Tile<TileType::Vec, half, 1, W> halfs;
   Tile<TileType::Vec, int8_t, 1, W> dst;
-  TASSIGN(src, 0);
-  TASSIGN(vals, 2 * W);
-  TASSIGN(mag, 6 * W);
-  TASSIGN(tmp, 10 * W);
-  TASSIGN(peak, 14 * W);
-  TASSIGN(scale, 14 * W + 32);
-  TASSIGN(ints, 6 * W);
-  TASSIGN(halfs, 10 * W);
-  TASSIGN(dst, 12 * W);
+  // Keep the complete MLP row in FP32 while finding the common scale.
+  // Limit each reduction to one panel so all scratch still fits in UB.
+  constexpr int work = 4 * W * Panels;
+  static_assert(work + 10 * W + 64 <= 192 * 1024);
+  TASSIGN(src, work);
+  TASSIGN(mag, work + 2 * W);
+  TASSIGN(tmp, work + 6 * W);
+  TASSIGN(peak, work + 10 * W);
+  TASSIGN(scale, work + 10 * W + 32);
+  TASSIGN(ints, work + 2 * W);
+  TASSIGN(halfs, work + 6 * W);
+  TASSIGN(dst, work + 8 * W);
   float mx = 1e-4f;
   for (int c = 0; c < width; c += W) {
+    TASSIGN(vals, Panels > 1 ? c * sizeof(float) : 0);
     Row<bfloat16_t, W> input(x + r * width + c);
     TLOAD(src, input);
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -57,7 +63,8 @@ template <int W> __aicore__ inline void quant(__gm__ int64_t *args) {
   TSTORE(scales, scale);
   pipe_barrier(PIPE_ALL);
   for (int c = 0; c < width; c += W) {
-    if (width != W) {
+    TASSIGN(vals, Panels > 1 ? c * sizeof(float) : 0);
+    if (Panels == 1 && width != W) {
       Row<bfloat16_t, W> input(x + r * width + c);
       TLOAD(src, input);
       set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
@@ -143,7 +150,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
   if (!args[3])
     normalize(args);
   else if (args[3] == 17408)
-    quant<4352>(args);
+    quant<8704, 2>(args);
   else if (args[3] == 6144)
     quant<6144>(args);
   else if (args[3] == 5120)

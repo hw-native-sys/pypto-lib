@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Qwen3.5 recurrent mixer for consecutive tokens sharing a cache owner."""
+"""Qwen3.5 recurrent mixer for packed tokens with device-selected cache owners."""
 import pypto.language as pl
 
 from models.qwen3_5_0_8b.gated_delta import recurrent
@@ -28,31 +28,38 @@ def gdn_sequence(
     rate: pl.Tensor,
     bias: pl.Tensor,
     norm_weight: pl.Tensor,
+    owner_ids: pl.Tensor,
     history: pl.Tensor,
     state: pl.Tensor,
     dest: pl.Tensor,
 ):
     length = pl.tensor.dim(packed, 0)
     mixed = pl.create_tensor([length, 48, 128], dtype=pl.BF16)
-    for head in pl.spmd(16, name_hint="causal_conv"):
-        for group in pl.range(3):
-            row = group * 16 + head
-            c = row * 128
-            for t in pl.range(length):
-                current = packed[t:t + 1, c:c + 128]
-                acc = pl.full([1, 128], dtype=pl.FP32, value=0.0)
-                for j in pl.unroll(3):
-                    tap = pl.cast(taps[j:j + 1, c:c + 128], target_type=pl.FP32)
-                    old = history[j + 1:j + 2, c:c + 128]
-                    acc = pl.add(acc, pl.mul(pl.cast(old, target_type=pl.FP32), tap))
-                    history[j:j + 1, c:c + 128] = old
-                last = pl.cast(taps[3:4, c:c + 128], target_type=pl.FP32)
-                val = pl.add(acc, pl.mul(pl.cast(current, target_type=pl.FP32), last))
-                rounded = pl.cast(val, target_type=pl.BF16, mode="rint")
-                f = pl.cast(rounded, target_type=pl.FP32)
-                activated = pl.div(f, pl.add(pl.exp(pl.neg(f)), 1.0))
-                mixed[t, row:row + 1, :] = pl.cast(activated, target_type=pl.BF16, mode="rint")
-                history[3:4, c:c + 128] = current
+    for row in pl.spmd(48, name_hint="causal_conv"):
+        c = row * 128
+        tap0 = pl.cast(taps[0:1, c:c + 128], target_type=pl.FP32)
+        tap1 = pl.cast(taps[1:2, c:c + 128], target_type=pl.FP32)
+        tap2 = pl.cast(taps[2:3, c:c + 128], target_type=pl.FP32)
+        tap3 = pl.cast(taps[3:4, c:c + 128], target_type=pl.FP32)
+        for t in pl.range(length):
+            owner = pl.cast(pl.read(owner_ids, [t]), pl.INDEX)
+            current = packed[t:t + 1, c:c + 128]
+            prev0 = history[owner, 1:2, c:c + 128]
+            prev1 = history[owner, 2:3, c:c + 128]
+            prev2 = history[owner, 3:4, c:c + 128]
+            term0 = pl.mul(pl.cast(prev0, target_type=pl.FP32), tap0)
+            term1 = pl.mul(pl.cast(prev1, target_type=pl.FP32), tap1)
+            term2 = pl.mul(pl.cast(prev2, target_type=pl.FP32), tap2)
+            term3 = pl.mul(pl.cast(current, target_type=pl.FP32), tap3)
+            val = pl.add(pl.add(pl.add(term0, term1), term2), term3)
+            history[owner, 0:1, c:c + 128] = prev0
+            history[owner, 1:2, c:c + 128] = prev1
+            history[owner, 2:3, c:c + 128] = prev2
+            rounded = pl.cast(val, target_type=pl.BF16, mode="rint")
+            f = pl.cast(rounded, target_type=pl.FP32)
+            activated = pl.div(f, pl.add(pl.exp(pl.neg(f)), 1.0))
+            mixed[t, row:row + 1, :] = pl.cast(activated, target_type=pl.BF16, mode="rint")
+            history[owner, 3:4, c:c + 128] = current
 
     q = pl.create_tensor([length, 16, 128], dtype=pl.FP32)
     k = pl.create_tensor([length, 16, 128], dtype=pl.FP32)
@@ -77,7 +84,7 @@ def gdn_sequence(
         decay[t:t + 1, :] = pl.exp(pl.mul(softplus, rate[:, :]))
 
     core = pl.create_tensor([length, 16, 128], dtype=pl.FP32)
-    state, core = recurrent(q, k, v, decay, beta, state, core)
+    state, core = recurrent(q, k, v, decay, beta, state, owner_ids, core)
     for t in pl.spmd(length, name_hint="gated_rms"):
         core_flat = core[t, :, :]
         core_bf = pl.cast(core_flat[:, :], target_type=pl.BF16, mode="rint")

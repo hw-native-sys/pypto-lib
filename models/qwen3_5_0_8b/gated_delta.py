@@ -27,7 +27,8 @@ def recurrent(
     v: pl.Tensor[[TOKENS, HEADS, DIM], pl.BF16],
     decay: pl.Tensor[[TOKENS, HEADS], pl.FP32],
     beta: pl.Tensor[[TOKENS, HEADS], pl.FP32],
-    state: pl.Tensor[[HEADS * DIM, DIM], pl.FP32],
+    state: pl.Tensor,
+    owner_ids: pl.Tensor,
     out: pl.Tensor[[TOKENS, HEADS, DIM], pl.FP32],
 ):
     tokens = pl.tensor.dim(q, 0)
@@ -39,8 +40,17 @@ def recurrent(
         head = worker // (DIM // VALUE_TILE)
         r = head * DIM
         col = (worker % (DIM // VALUE_TILE)) * VALUE_TILE
-        seed = state[r:r + DIM, col:col + VALUE_TILE]
-        for t, (carry,) in pl.range(tokens, init_values=(seed,)):
+        # Carry consecutive prompt rows locally. At an owner boundary flush
+        # the previous request and load the incoming request's recurrent tile.
+        first_owner = pl.cast(pl.read(owner_ids, [0]), pl.INDEX)
+        seed = state[first_owner, r:r + DIM, col:col + VALUE_TILE]
+        for t, (carried,) in pl.range(tokens, init_values=(seed,)):
+            owner = pl.cast(pl.read(owner_ids, [t]), pl.INDEX)
+            previous = pl.cast(pl.read(owner_ids, [pl.max(0, t - 1)]), pl.INDEX)
+            if owner != previous:
+                carry = state[owner, r:r + DIM, col:col + VALUE_TILE]
+            else:
+                carry = carried
             row = t * HEADS + head
             key = pl.reshape(keys[row:row + 1, :], [DIM, 1])
             query = pl.mul(queries[row:row + 1, :], DIM ** -0.5)
@@ -54,8 +64,10 @@ def recurrent(
             update = pl.row_expand_mul(pl.col_expand_mul(ones, delta), key)
             next_state = pl.add(decayed, update)
             result[row:row + 1, col:col + VALUE_TILE] = pl.col_sum(pl.row_expand_mul(next_state, query_col))
+            following = pl.cast(pl.read(owner_ids, [pl.min(t + 1, tokens - 1)]), pl.INDEX)
+            if t + 1 == tokens or owner != following:
+                state[owner, r:r + DIM, col:col + VALUE_TILE] = next_state
             final, = pl.yield_(next_state)
-        state[r:r + DIM, col:col + VALUE_TILE] = final
     return state, out
 
 
@@ -76,7 +88,13 @@ def gated_delta(
     beta.bind_dynamic(0, TOKENS)
     out.bind_dynamic(0, TOKENS)
 
-    return recurrent(q, k, v, decay, beta, state, out)
+    owners = pl.create_tensor([TOKENS], dtype=pl.INT32)
+    with pl.at(level=pl.Level.CORE_GROUP):
+        for t in pl.range(TOKENS):
+            pl.write(owners, [t], pl.cast(0, pl.INT32))
+    states = pl.reshape(state, [1, HEADS * DIM, DIM])
+    updated, out = recurrent(q, k, v, decay, beta, states, owners, out)
+    return state, out
 
 
 def reference(data):

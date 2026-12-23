@@ -54,8 +54,10 @@ __aicore__ inline void normalize_qk(Local<float, 128> &x, int n) {
   TROWEXPANDMUL(x, x, col);
   pipe_barrier(PIPE_V);
 }
-__aicore__ inline void update(__gm__ int64_t *args, int head, int start,
-                              int end, int owner) {
+// A head loads its Q/K/V rows and applies gated normalization in groups
+// of 16. Independent decode rows must load and store their own FP32 state.
+template <bool Independent>
+__aicore__ inline void update(__gm__ int64_t *args, int head, int end) {
   constexpr int D = 128, S = 16;
   using Matrix = Tile<TileType::Vec, float, D, D>;
   using Vector = Tile<TileType::Vec, float, 1, D>;
@@ -75,10 +77,12 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int start,
   Broadcast bk, bq;
   TASSIGN(bk, 169984);
   TASSIGN(bq, 174080);
-  State sg(state + (int64_t(owner) * 48 + head) * D * D);
-  TLOAD(carry, sg);
-  for (int base = start; base < end; base += S) {
-    int n = min(S, end - base), voff = (base * 48 + head) * D, doff = base * 48 + head / 8 * 8;
+  State sg(state + head * D * D);
+  if constexpr (!Independent)
+    TLOAD(carry, sg);
+  for (int base = 0; base < end; base += S) {
+    int n = min(S, end - base), voff = (base * 48 + head) * D,
+        doff = base * 48 + head / 8 * 8;
     Local<float, D> qt(n), kt(n), vt(n), result(n);
     Local<bfloat16_t, D> vb(n);
     Local<float, 8> dt(n), bt(n);
@@ -115,6 +119,12 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int start,
     TCVT(vt, vb, RoundMode::CAST_NONE);
     pipe_barrier(PIPE_V);
     for (int t = 0; t < n; ++t) {
+      int owner = 0;
+      if constexpr (Independent) {
+        owner = ptr<int32_t>(args, 7)[base + t];
+        State current(state + (int64_t(owner) * 48 + head) * D * D);
+        TLOAD(carry, current);
+      }
       Vector val, output;
       TASSIGN(val, 147456 + t * 512);
       TASSIGN(output, 159744 + t * 512);
@@ -122,6 +132,10 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int start,
             (__ubuf__ uint32_t *)(kt.data() + t * D), 1, 8, 16);
       vbrcb((__ubuf__ uint32_t *)bq.data(),
             (__ubuf__ uint32_t *)(qt.data() + t * D), 1, 8, 16);
+      if constexpr (Independent) {
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+      }
       TMULS(carry, carry, dt.GetValue(t * 8 + head % 8));
       pipe_barrier(PIPE_V);
       for (int col = 0; col < D; col += 64)
@@ -136,14 +150,23 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int start,
       for (int col = 0; col < D; col += 64)
         vmla(carry.data() + col, delta.data() + col, bk.data(), 128, 1, 1, 0,
              16, 0, 1);
+      if constexpr (Independent) {
+        State current(state + (int64_t(owner) * 48 + head) * D * D);
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        TSTORE(current, carry);
+      }
       pipe_barrier(PIPE_V);
       for (int col = 0; col < D; col += 64)
         vmul(prod.data() + col, carry.data() + col, bq.data(), 128, 1, 1, 0, 16,
              16, 1);
       pipe_barrier(PIPE_V);
       ordered_sum(output, prod);
+      if constexpr (Independent)
+        pipe_barrier(PIPE_ALL);
     }
-    // Finish the recurrent vector writes before reusing product storage for gate DMA.
+    // Finish the recurrent vector writes before reusing product storage for
+    // gate DMA.
     pipe_barrier(PIPE_ALL);
     set_mask_norm();
     set_vector_mask(-1, -1);
@@ -211,19 +234,19 @@ __aicore__ inline void update(__gm__ int64_t *args, int head, int start,
     TSTORE(og, bf);
     pipe_barrier(PIPE_ALL);
   }
-  TSTORE(sg, carry);
+  if constexpr (!Independent)
+    TSTORE(sg, carry);
   pipe_barrier(PIPE_ALL);
 }
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
+  // The head update can be the first task on a core. Initialize the
+  // vector mask before the first dynamic conversion.
+  set_mask_norm();
+  set_vector_mask(-1, -1);
   if (args[9] == 0) {
-    update(args, get_block_idx(args), 0, args[8], 0);
+    update<false>(args, get_block_idx(args), args[8]);
     return;
   }
-  auto owners = ptr<int32_t>(args, 7);
-  for (int task = get_block_idx(args); task < args[8] * 48;
-       task += get_block_num(args)) {
-    const int row = task / 48;
-    update(args, task % 48, row, row + 1, owners[row]);
-  }
+  update<true>(args, get_block_idx(args), args[8]);
 }

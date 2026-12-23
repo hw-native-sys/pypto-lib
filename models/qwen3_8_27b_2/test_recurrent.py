@@ -10,11 +10,10 @@
 
 import torch
 import pypto.language as pl
-from pypto.pypto_core import passes
-from pypto.runtime import ExecutionMode, RunConfig
+import pypto.torch
+import torch_npu  # noqa: F401 - registers the NPU device.
 
-from models.qwen3_5_0_8b.capture import CaptureWorker, Resident
-from models.qwen3_8_27b_2.recurrent import solve_delta_block
+from models.qwen3_8_27b_2.recurrent import head_segments, solve_delta_block
 
 
 @pl.jit
@@ -31,8 +30,51 @@ def run(
 ):
     scratch = pl.create_tensor([48, 196736], dtype=pl.FP32)
     with pl.spmd(24, name_hint="delta_rule_test"):
-        out = solve_delta_block(stacked, mixed, decay, beta, out, state, scratch, 0, count, gates, weight)
+        written = solve_delta_block(stacked, mixed, decay, beta, out, state, scratch, 0, count, gates, weight)
     return out, state
+
+
+@pl.jit
+def independent(
+    mixed: pl.Tensor[[20, 80, 128], pl.BF16],
+    decay: pl.Tensor[[20, 48], pl.FP32],
+    beta: pl.Tensor[[20, 48], pl.FP32],
+    gates: pl.Tensor[[327680], pl.BF16],
+    weight: pl.Tensor[[1, 128], pl.BF16],
+    owners: pl.Tensor[[20], pl.INT32],
+    state: pl.InOut[pl.Tensor[[24, 6144, 128], pl.FP32]],
+    out: pl.Out[pl.Tensor[[20, 6144], pl.BF16]],
+    count: pl.Scalar[pl.INDEX],
+):
+    with pl.spmd(48, name_hint="independent_heads"):
+        written = head_segments(mixed, decay, beta, out, state, gates, weight, owners, count, 1)
+    return out, state
+
+
+def check_independent(device):
+    # Cross the 16-row boundary, skipping four nonadjacent owners. Zero keys
+    # isolate the per-owner decay. Each query selects the first state row.
+    owners = torch.randperm(24, dtype=torch.int32)[:20]
+    signs = 2 * torch.randint(0, 2, (24, 48, 128)).float() - 1
+    initial = torch.ones(24, 48, 128, 128)
+    initial[:, :, 0] = 32 * signs
+    mixed = torch.zeros(20, 80, 128, dtype=torch.bfloat16)
+    mixed[:, :16, 0] = 1
+    decay = torch.randint(1, 4, (20, 48)).float() * 0.25
+    gates = torch.ones(20 * 16384, dtype=torch.bfloat16)
+    weight = torch.ones(1, 128, dtype=torch.bfloat16)
+    values = (mixed, decay, torch.ones_like(decay), gates, weight, owners)
+    inputs = [t.to(device) for t in values]
+    gated = (torch.nn.functional.silu(torch.tensor(1.0)) * signs[owners]).bfloat16()
+    for count in (1, 16, 17, 20):
+        state = initial.view(24, 6144, 128).to(device)
+        output = torch.zeros(20, 6144, dtype=torch.bfloat16, device=device)
+        independent(*inputs, state, output, count)
+        expected = initial.clone()
+        expected[owners[:count]] *= decay[:count, :, None, None]
+        torch.testing.assert_close(state.cpu().view_as(expected), expected, atol=0, rtol=0)
+        torch.testing.assert_close(output.cpu().view_as(gated)[:count], gated[:count], atol=0, rtol=0)
+        print(f"Independent decode matched {count} outputs and all 24 recurrent states.")
 
 
 def main():
@@ -53,33 +95,31 @@ def main():
     weights = torch.ones(1, 128, dtype=torch.bfloat16)
     heads = torch.arange(48)
     row = key_rows[:, heads // 3]
-    with passes.PassContext([], runtime=passes.runtime_kind_from_name("host_build_graph")):
-        compiled = run.compile(config=RunConfig(execution_mode=ExecutionMode.ONBOARD, device_id=0))
-    worker = CaptureWorker(0)
-    try:
-        program = worker.register(compiled)
-        inputs = [Resident(t.to(worker.device)) for t in
-                  (stacked.reshape(4096, 128), mixed.reshape(128, 10240), decay, beta, gates, weights)]
-        for count, prior in ((64, "zero"), (64, "sparse"), (127, "dense")):
-            initial = torch.zeros(48, 128, 128)
-            if prior == "dense":
-                initial[heads, row] = 0.5 * values
-            elif prior == "sparse":
-                # This row is orthogonal to the first 64 keys. Preserve the final
-                # element of the last head even when every other state bit is zero.
-                initial[-1, -1, -1] = -0.5
-            expected = initial.clone()
-            expected[heads, row[:count]] = (0.75 if prior == "dense" else 0.5) * values[:count]
-            state = initial.reshape(6144, 128).to(worker.device)
-            output = torch.zeros(128, 6144, dtype=torch.bfloat16, device=worker.device)
-            program(*inputs, Resident(state), Resident(output), count)
-            torch.testing.assert_close(state.cpu().reshape_as(expected), expected, atol=0, rtol=0)
-            # All channels have equal magnitude. RMSNorm rounds to signed one in BF16.
-            gated = (torch.nn.functional.silu(torch.tensor(1.0)) * values[:count]).bfloat16()
-            torch.testing.assert_close(output.cpu()[:count].reshape_as(gated), gated, atol=0, rtol=0)
-            print(f"{count} tokens, initial state={prior}: state and gated output matched exactly.")
-    finally:
-        worker.close()
+    torch.npu.set_device(0)
+    pypto.torch.init(device=0, runtime="host_build_graph")
+    device = torch.device("npu", 0)
+    check_independent(device)
+    inputs = [t.to(device) for t in
+              (stacked.reshape(4096, 128), mixed.reshape(128, 10240), decay, beta, gates, weights)]
+    for count, prior in ((64, "zero"), (64, "sparse"), (127, "dense")):
+        initial = torch.zeros(48, 128, 128)
+        if prior == "dense":
+            initial[heads, row] = 0.5 * values
+        elif prior == "sparse":
+            # This row is orthogonal to the first 64 keys. Preserve the final
+            # element of the last head even when every other state bit is zero.
+            initial[-1, -1, -1] = -0.5
+        expected = initial.clone()
+        expected[heads, row[:count]] = (0.75 if prior == "dense" else 0.5) * values[:count]
+        state = initial.reshape(6144, 128).to(device)
+        output = torch.zeros(128, 6144, dtype=torch.bfloat16, device=device)
+        run(*inputs, state, output, count)
+        torch.testing.assert_close(state.cpu().reshape_as(expected), expected, atol=0, rtol=0)
+        # All channels have equal magnitude. RMSNorm rounds to signed one in BF16.
+        gated = (torch.nn.functional.silu(torch.tensor(1.0)) * values[:count]).bfloat16()
+        torch.testing.assert_close(output.cpu()[:count].reshape_as(gated), gated, atol=0, rtol=0)
+        print(f"{count} tokens, initial state={prior}: state and gated output matched exactly.")
+
 
 
 if __name__ == "__main__":

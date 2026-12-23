@@ -141,6 +141,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
     scale<16, 256, 8>(args);
   else if (args[9] == 16)
     scale<16, 256>(args);
+  else if (args[9] == 32)
+    scale<32, 256>(args);
   else if (args[9] == 64)
     scale<64, 256>(args);
   else

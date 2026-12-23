@@ -112,51 +112,29 @@ __aicore__ inline void project(__gm__ int64_t *args) {
   pipe_barrier(PIPE_ALL);
 }
 
+template <int M, int Active = M>
+__aicore__ inline void project_rows(__gm__ int64_t *args) {
+  if (!args[5] && args[4] % 256 == 0)
+    project<int8_t, int32_t, int32_t, M, 256, 512, Active>(args);
+  else if (!args[5])
+    project<int8_t, int32_t, int32_t, M, 128, 1024, Active>(args);
+  else if (args[4] % 128 == 0)
+    project<bfloat16_t, float, bfloat16_t, M, 128, 512, Active>(args);
+  else
+    project<bfloat16_t, float, bfloat16_t, M, 32, 512, Active>(args);
+}
+
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
-  if (args[6] == 1) {
-    if (!args[5] && args[4] % 256 == 0)
-      project<int8_t, int32_t, int32_t, 16, 256, 512, 1>(args);
-    else if (!args[5])
-      project<int8_t, int32_t, int32_t, 16, 128, 1024, 1>(args);
-    else if (args[4] % 128 == 0)
-      project<bfloat16_t, float, bfloat16_t, 16, 128, 512, 1>(args);
-    else
-      project<bfloat16_t, float, bfloat16_t, 16, 32, 512, 1>(args);
-  } else if (args[6] == 8) {
-    if (!args[5] && args[4] % 256 == 0)
-      project<int8_t, int32_t, int32_t, 16, 256, 512, 8>(args);
-    else if (!args[5])
-      project<int8_t, int32_t, int32_t, 16, 128, 1024, 8>(args);
-    else if (args[4] % 128 == 0)
-      project<bfloat16_t, float, bfloat16_t, 16, 128, 512, 8>(args);
-    else
-      project<bfloat16_t, float, bfloat16_t, 16, 32, 512, 8>(args);
-  } else if (args[6] >= 128) {
-    if (!args[5] && args[4] % 256 == 0)
-      project<int8_t, int32_t, int32_t, 128, 256, 512>(args);
-    else if (!args[5])
-      project<int8_t, int32_t, int32_t, 128, 128, 1024>(args);
-    else if (args[4] % 128 == 0)
-      project<bfloat16_t, float, bfloat16_t, 128, 128, 512>(args);
-    else
-      project<bfloat16_t, float, bfloat16_t, 128, 32, 512>(args);
-  } else if (args[6] == 64) {
-    if (!args[5] && args[4] % 256 == 0)
-      project<int8_t, int32_t, int32_t, 64, 256, 512>(args);
-    else if (!args[5])
-      project<int8_t, int32_t, int32_t, 64, 128, 1024>(args);
-    else if (args[4] % 128 == 0)
-      project<bfloat16_t, float, bfloat16_t, 64, 128, 512>(args);
-    else
-      project<bfloat16_t, float, bfloat16_t, 64, 32, 512>(args);
-  } else {
-    if (!args[5] && args[4] % 256 == 0)
-      project<int8_t, int32_t, int32_t, 16, 256, 512>(args);
-    else if (!args[5])
-      project<int8_t, int32_t, int32_t, 16, 128, 1024>(args);
-    else if (args[4] % 128 == 0)
-      project<bfloat16_t, float, bfloat16_t, 16, 128, 512>(args);
-    else
-      project<bfloat16_t, float, bfloat16_t, 16, 32, 512>(args);
-  }
+  if (args[6] == 1)
+    project_rows<16, 1>(args);
+  else if (args[6] == 8)
+    project_rows<16, 8>(args);
+  else if (args[6] >= 128)
+    project_rows<128>(args);
+  else if (args[6] == 64)
+    project_rows<64>(args);
+  else if (args[6] == 32)
+    project_rows<32>(args);
+  else
+    project_rows<16>(args);
 }

@@ -32,7 +32,8 @@ constexpr int SoftTmp = Scores + Heads * 4 * Window,
               Rounded = SoftTmp + 4 * Window;
 constexpr int Mass = Rounded + 2 * Window,
               RowTmp = Mass + Heads * (Window / R) * 32 + 32;
-static_assert(RowTmp + 8 * D < 192 * 1024);
+constexpr int Totals = RowTmp + 4 * D;
+static_assert(Totals + Heads * 32 <= 192 * 1024);
 
 __aicore__ inline void load_panel(__gm__ bfloat16_t *cache, int valid,
                                   int stride) {
@@ -57,45 +58,69 @@ __aicore__ inline void load_panel(__gm__ bfloat16_t *cache, int valid,
   TLOAD(src, input);
   SetWaitFlag<PIPE_MTE2, PIPE_V>(0);
   TCVT(f, all, RoundMode::CAST_NONE);
+  // The next panel can replace BF once conversion finishes.
+  SetWaitFlag<PIPE_V, PIPE_MTE2>(1);
   PipeBarrierVec();
 }
 
 __aicore__ inline void dot_products(uint32_t start) {
-  Vec<float, R, D> keys, product, tmp;
+  // Pair adjacent query heads in contiguous scratch. Keep the 16 x 256
+  // FP32 row sum tree: (lanes 0+64) + (128+192), then vcadd.
+  Vec<float, R, D> keys, left, right;
+  Vec<float, 2 * R, D> both;
   TASSIGN(keys, KV);
-  TASSIGN(product, Product);
-  TASSIGN(tmp, Temp);
-  for (int h = 0; h < Heads; ++h) {
-    Vec<float, 1, D> q;
-    Tile<TileType::Vec, float, R, 1, BLayout::ColMajor, R, 1> dots;
-    TASSIGN(q, Query + h * 4 * D);
-    TASSIGN(dots, Scores + (h * Window + start) * 4);
-    TCOLEXPANDMUL(product, keys, q);
+  TASSIGN(left, Product);
+  TASSIGN(right, Temp);
+  TASSIGN(both, Product);
+  static_assert(Temp == Product + R * D * sizeof(float));
+  for (int h = 0; h < Heads; h += 2) {
+    Vec<float, 1, D> q0, q1;
+    Vec<float, 1, R> a, b;
+    TASSIGN(q0, Query + h * 4 * D);
+    TASSIGN(q1, Query + (h + 1) * 4 * D);
+    TASSIGN(a, Scores + (h * Window + start) * 4);
+    TASSIGN(b, Scores + ((h + 1) * Window + start) * 4);
+    TCOLEXPANDMUL(left, keys, q0);
+    TCOLEXPANDMUL(right, keys, q1);
     PipeBarrierVec();
-    TROWSUM(dots, product, tmp);
+    auto x = both.data();
+    vadd(x, x, x + 64, 4 * R, 1, 1, 1, 16, 16, 16);
+    PipeBarrierVec();
+    vadd(x, x, x + 128, 2 * R, 1, 1, 1, 32, 32, 32);
+    PipeBarrierVec();
+    vcadd(a.data(), left.data(), R, 1, 1, 32, false);
+    vcadd(b.data(), right.data(), R, 1, 1, 32, false);
     PipeBarrierVec();
   }
 }
 
-__aicore__ inline void softmax(int h, uint32_t valid) {
-  uint32_t padded = (valid + R - 1) / R * R, groups = padded / R;
-  Wide scores(valid), tmp(valid), out(padded);
-  Narrow rounded(valid);
-  Tile<TileType::Vec, int16_t, 1, Window, BLayout::RowMajor, 1, DYNAMIC> zero(
-      padded);
+__aicore__ inline float scale_and_peak(int h, uint32_t valid, bool need_peak) {
+  Wide scores(valid), tmp(valid);
   Scalar maximum;
-  unsigned addr = Scores + h * Window * 4;
-  TASSIGN(scores, addr);
-  TASSIGN(out, addr);
+  TASSIGN(scores, Scores + h * Window * 4);
   TASSIGN(tmp, SoftTmp);
-  TASSIGN(rounded, Rounded);
-  TASSIGN(zero, Rounded);
   TASSIGN(maximum, RowTmp);
   TMULS(scores, scores, 0.0625f);
   PipeBarrierVec();
+  if (!need_peak)
+    return 0.f;
   TROWMAX(maximum, scores, tmp);
   SetWaitFlag<PIPE_V, PIPE_S>(0);
-  TADDS(scores, scores, -maximum.GetValue(0));
+  return maximum.GetValue(0);
+}
+
+__aicore__ inline void softmax(int h, uint32_t valid, float peak) {
+  uint32_t padded = (valid + R - 1) / R * R, groups = padded / R;
+  Wide scores(valid), out(padded);
+  Narrow rounded(valid);
+  Tile<TileType::Vec, int16_t, 1, Window, BLayout::RowMajor, 1, DYNAMIC> zero(
+      padded);
+  unsigned addr = Scores + h * Window * 4;
+  TASSIGN(scores, addr);
+  TASSIGN(out, addr);
+  TASSIGN(rounded, Rounded);
+  TASSIGN(zero, Rounded);
+  TADDS(scores, scores, -peak);
   PipeBarrierVec();
   TEXP(scores, scores);
   PipeBarrierVec();
@@ -137,24 +162,24 @@ __aicore__ inline void softmax(int h, uint32_t valid) {
 
 // A vector lane per head preserves the sequential order of the block sums
 // without a scalar read and add for every head and every 16 keys.
-__aicore__ inline void inverse_masses(uint32_t groups,
+__aicore__ inline void inverse_masses(uint32_t groups, bool last,
                                       float (&reciprocal)[Heads]) {
   constexpr int Blocks = Window / R;
   Vec<float, 1, Heads * 8> totals;
   Tile<TileType::Vec, float, Heads, Blocks * 8> mass_blocks;
-  TASSIGN(totals, RowTmp);
+  TASSIGN(totals, Totals);
   TASSIGN(mass_blocks, Mass);
-  TEXPANDS(totals, 0.f);
-  PipeBarrierVec();
   // Each vcadd result occupies lane zero of a 32-byte block. One vadd
   // accumulates the same block index across all six heads.
   set_vector_mask(0, 0x010101010101ULL);
-  for (uint32_t i = 0; i < groups; ++i) {
-    vadd(totals.data(), totals.data(), mass_blocks.data() + 8 * i, 1, 1, 1,
-         Blocks, 0, 0, 0);
-    PipeBarrierVec();
-  }
+  // Zero repeat stride on the second operand retains the running
+  // total. The first operand advances by one block per 16 keys.
+  vadd(totals.data(), mass_blocks.data(), totals.data(), groups, 1, Blocks, 1,
+       0, 1, 0);
+  PipeBarrierVec();
   set_vector_mask(-1, -1);
+  if (!last)
+    return;
   Vec<float, 1, Heads * 8> inverse;
   TASSIGN(inverse, SoftTmp);
   TRECIP(inverse, totals);
@@ -164,26 +189,34 @@ __aicore__ inline void inverse_masses(uint32_t groups,
 }
 
 __aicore__ inline void accumulate_values(uint32_t start) {
-  Vec<float, R, D> values, product, tmp;
-  Vec<float, 1, D> block;
+  // Reuse the QK scratch for a second head. Accumulate in the first
+  // product row, preserving the original sequential 16-key sum.
+  Vec<float, R, D> values, left, right;
+  Vec<float, 1, D> first, second;
   TASSIGN(values, KV);
-  TASSIGN(product, Product);
-  TASSIGN(tmp, Temp);
-  TASSIGN(block, RowTmp);
-  for (int h = 0; h < Heads; ++h) {
-    Tile<TileType::Vec, float, R, 1, BLayout::ColMajor, R, 1> p;
-    Vec<float, 1, D> sum;
+  TASSIGN(left, Product);
+  TASSIGN(right, Temp);
+  TASSIGN(first, Product);
+  TASSIGN(second, Temp);
+  for (int h = 0; h < Heads; h += 2) {
+    Tile<TileType::Vec, float, R, 1, BLayout::ColMajor, R, 1> p, q;
+    Vec<float, 1, D> a, b;
     TASSIGN(p, Scores + (h * Window + start) * 4);
-    TASSIGN(sum, Sum + h * 4 * D);
-    TROWEXPANDMUL(product, values, p);
+    TASSIGN(q, Scores + ((h + 1) * Window + start) * 4);
+    TASSIGN(a, Sum + h * 4 * D);
+    TASSIGN(b, Sum + (h + 1) * 4 * D);
+    TROWEXPANDMUL(left, values, p);
+    TROWEXPANDMUL(right, values, q);
     PipeBarrierVec();
-    pto_copy_ubuf_to_ubuf(block.data(), product.data(), 1, D / 8, 0, 0);
-    PipeBarrierVec();
-    for (int c = 0; c < D; c += 64)
-      vadd(block.data() + c, product.data() + D + c, block.data() + c, R - 1, 1,
+    for (int c = 0; c < D; c += 64) {
+      vadd(first.data() + c, left.data() + D + c, first.data() + c, R - 1, 1, 1,
+           1, 0, D / 8, 0);
+      vadd(second.data() + c, right.data() + D + c, second.data() + c, R - 1, 1,
            1, 1, 0, D / 8, 0);
+    }
     PipeBarrierVec();
-    TADD(sum, sum, block);
+    TADD(a, a, first);
+    TADD(b, b, second);
     PipeBarrierVec();
   }
 }
@@ -247,6 +280,9 @@ __aicore__ inline void grouped_attention(__gm__ int64_t *args) {
     Vec<float, Heads, D> sums;
     TASSIGN(sums, Sum);
     TEXPANDS(sums, 0.f);
+    Vec<float, 1, Heads * 8> totals;
+    TASSIGN(totals, Totals);
+    TEXPANDS(totals, 0.f);
     for (int h = 0; h < Heads; ++h) {
       Vec<bfloat16_t, 1, D> bf;
       Vec<float, 1, D> f;
@@ -258,25 +294,39 @@ __aicore__ inline void grouped_attention(__gm__ int64_t *args) {
       TCVT(f, bf, RoundMode::CAST_NONE);
     }
     pipe_barrier(PIPE_ALL);
-    float reciprocal[Heads];
-    for (int pass = 0; pass < 2; ++pass) {
-      for (uint32_t j = 0; j < valid; j += R) {
-        int page = table[owners[t] * pages_per_request + j / page_size];
+    float reciprocal[Heads], peaks[Heads];
+    // Walk the windows backwards for the global maxima. The first window's
+    // scores remain in UB and need no second dot product pass.
+    const int last = (valid - 1) / Window;
+    auto pages = table + owners[t] * pages_per_request;
+    for (int window = -last; window <= last; ++window) {
+      int start = (window < 0 ? -window : window) * Window;
+      int count = min(Window, valid - start);
+      for (int j = 0; j < count; j += R) {
+        int position = start + j;
+        int page = pages[position / page_size];
         uint64_t off =
-            (uint64_t(kv) * pool + page * page_size + j % page_size) * D;
-        int stride = D;
-        int live = min(uint32_t(R), valid - j);
-        load_panel((pass ? v : k) + off, live, stride);
-        if (pass)
-          accumulate_values(j);
-        else
-          dot_products(j);
-        pipe_barrier(PIPE_ALL);
+            (uint64_t(kv) * pool + page * page_size + position % page_size) * D;
+        load_panel(k + off, min(R, count - j), D);
+        dot_products(j);
       }
-      if (!pass) {
-        for (int h = 0; h < Heads; ++h)
-          softmax(h, valid);
-        inverse_masses((valid + R - 1) / R, reciprocal);
+      for (int h = 0; h < Heads; ++h) {
+        float peak = scale_and_peak(h, count, window <= 0);
+        if (window <= 0)
+          peaks[h] = window == -last ? peak : max(peaks[h], peak);
+      }
+      if (window < 0)
+        continue;
+      for (int h = 0; h < Heads; ++h)
+        softmax(h, count, peaks[h]);
+      inverse_masses((count + R - 1) / R, window == last, reciprocal);
+      for (int j = 0; j < count; j += R) {
+        int position = start + j;
+        int page = pages[position / page_size];
+        uint64_t off =
+            (uint64_t(kv) * pool + page * page_size + position % page_size) * D;
+        load_panel(v + off, min(R, count - j), D);
+        accumulate_values(j);
       }
     }
     uint64_t row = t;
