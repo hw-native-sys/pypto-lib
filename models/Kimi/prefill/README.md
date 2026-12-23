@@ -10,9 +10,10 @@ rows for TP16. Each rank projects six local heads.
 
 1. `project_inputs` consumes BF16 `[T,7168]` and packed [weights](../utils.py).
    It computes the output gate, QKV, two decay projections and beta.
-   The first decay projection and beta share one read of the input.
-   Their weights remain separate. The kernel combines both panels in L1
-   and writes the two results separately. The causal convolution reads three preceding BF16 QKV rows of width 2304
+   On short inputs the first decay projection and beta occupy separate
+   column strips. Longer inputs share one activation read and combine
+   the two weight panels in L1. FIX writes just the six live beta columns.
+   The causal convolution reads three preceding BF16 QKV rows of width 2304
    and returns three rows for the next shard. Supply zeros at the start
    of a sequence.
 2. [`preprocess`](../cp.py) produces two FP32 state summaries and six
@@ -32,9 +33,15 @@ the additive state term. The incoming tensors stay unchanged.
 The host selects projection tiles using the number of available workers,
 the number of rounds of tiles and the compute and transfer cost of each
 tile. This allows short sequences and long CP shards to share a binary.
-The preprocessing kernel fetches the next head or chunk while it solves
-the current chunk. The scan starts the next state update before writing
-the current output.
+The Q and K Vector workers form a stacked K then Q tile. Cube returns
+KK to the Q worker for triangular solve and QK to the K worker for masking.
+The next tile can start while Cube writes U and W for the current tile.
+Only reuse of the first shared L1 panel waits for that write.
+
+The scan partitions each of six heads into four 32-row chains. The
+summary has two independent components per head, each with two 64-row
+chains. Both grids therefore have 24 independent work items. Each worker
+takes a stride over these items if the device exposes fewer core pairs.
 
 ## Context-parallel interface
 
@@ -50,7 +57,10 @@ for `C = ceil(T / 64)`.
 
 The scan converts its carry to BF16 at chunk boundaries. For each
 chunk it rounds `U + W @ S.T` to BF16, then uses the corrected values
-both for the output and for the FP32 state update.
+both for the output and for the FP32 state update. Cube accumulates
+`I @ U` into the FP32 product before FIX rounds the result and sends it
+directly to L1. The identity is loaded into L0A once per chain. The linear
+part of the summary has no additive input and skips this multiply.
 
 ## Precision check
 

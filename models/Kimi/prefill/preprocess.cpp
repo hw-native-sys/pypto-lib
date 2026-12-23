@@ -11,7 +11,9 @@
 namespace cp {
 namespace prep {
 // Each mixed block owns one head in one 64-token chunk. The two vector
-// lanes produce the query and key halves of the stacked [Q;K] products.
+// lanes produce Q and K, respectively. Stacking [K;Q] in L1 sends the
+// KK result to the Q lane for the solve. The K lane builds the right
+// panels and the key transform, then applies the causal mask to QK.
 constexpr int Left = 0, Right = 65536, Values = 81920, Keys = 98304, Inverse = 114688;
 constexpr int Gram = 0, Result = 32768;
 constexpr int Data = 0, Gate = 16384, Norm = 32768, Log = 65536, Fix = 98304, Rows = 114688;
@@ -104,7 +106,15 @@ __aicore__ inline void panel(__ubuf__ float *x, __ubuf__ float *log, __ubuf__ BF
         vector_f32 pivot[2];
         vlds(pivot[0], log, (Start + 15) * Dim, NORM);
         vlds(pivot[1], log, (Start + 15) * Dim + 64, NORM);
-        for (uint16_t r = 0; r < static_cast<uint16_t>(Height); ++r) {
+        if constexpr (!RHS && Start > 0) {
+            vector_u16 zero;
+            vbr(zero, (uint16_t)0);
+            for (uint16_t r = 0; r < static_cast<uint16_t>(Start); ++r) {
+                auto ptr = (__ubuf__ uint16_t *)dst + r * 16;
+                vsstb(zero, ptr, uint32_t((Height + 1) << 16), full, POST_UPDATE);
+            }
+        }
+        for (uint16_t r = (!RHS ? Start : 0); r < static_cast<uint16_t>(Height); ++r) {
             vector_bf16 piece[2], packed, tmp;
 #pragma unroll
             for (uint16_t j = 0; j < 2; ++j) {
@@ -115,8 +125,6 @@ __aicore__ inline void panel(__ubuf__ float *x, __ubuf__ float *log, __ubuf__ BF
                     vsub(d, pivot[j], d, all, MODE_ZEROING);
                 else
                     vsub(d, d, pivot[j], all, MODE_ZEROING);
-                if constexpr (!RHS && Start > 0)
-                    vmins(d, d, 80.f, all, MODE_ZEROING);
                 vexp(d, d, all, MODE_ZEROING);
                 vmul(a, a, d, all, MODE_ZEROING);
                 vcvt(piece[j], a, all, ROUND_R, RS_DISABLE, PART_EVEN);
@@ -266,8 +274,6 @@ __aicore__ inline void solve(__ubuf__ float *gram, __ubuf__ float *weight, __ubu
     }
 }
 
-// Raw Q/K is reused for the solve output. A second 16 KiB buffer
-// accommodates the next job without overwriting the current result.
 constexpr int Next = 220 * 1024;
 static_assert(Next + Chunk * Dim * sizeof(BF) <= 248 * 1024 && Factor + Dim * sizeof(float) <= Next);
 __aicore__ inline void load_input(__ubuf__ BF *raw, __ubuf__ BF *gate, __gm__ BF *q, __gm__ BF *k, __gm__ BF *g,
@@ -277,7 +283,7 @@ __aicore__ inline void load_input(__ubuf__ BF *raw, __ubuf__ BF *gate, __gm__ BF
     int row = index / Heads * Chunk;
     int n = tokens - row < Chunk ? tokens - row : Chunk;
     int pos = row * Width + head * Dim;
-    if (lane && n < Chunk) {
+    if (!lane && n < Chunk) {
         auto dst = ub<uint16_t>(Beta);
         __VEC_SCOPE__ {
             vector_u16 blank;
@@ -290,7 +296,7 @@ __aicore__ inline void load_input(__ubuf__ BF *raw, __ubuf__ BF *gate, __gm__ BF
     load(gate, g + pos, n, Dim, Width);
     load(ub<float>(Bias), bias + head * Dim, 1, Dim, Dim);
     load(ub<float>(Rate), log_a + head, 1, 1, 1);
-    if (lane)
+    if (!lane)
         load(ub<BF>(Beta), beta + row * Heads + head, n, 1, Heads);
 }
 #endif
@@ -315,16 +321,13 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
     to_vec<2 * Chunk, 32>(Fix + 128, Gram + 16384, Chunk);
     both<PIPE_FIX>(2);
 
-    // Stage V and the transformed K separately. The key lane signals
-    // K on event 5, then the solved matrix on event 3. Both products
-    // consume that matrix without another L1-to-L0A transfer.
     auto iv = (__ca__ uint16_t *)0;
     auto vb = (__cb__ uint16_t *)0;
     auto kb = (__cb__ uint16_t *)16384;
     load_cbuf_to_cb(vb, l1(Values), 0, 0, Chunk / 16, Dim / 16, Chunk / 16, Dim / 16, true);
     wait_intra_block(PIPE_MTE1, 21);
     load_cbuf_to_cb(kb, l1(Keys), 0, 0, Chunk / 16, Dim / 16, Chunk / 16, Dim / 16, true);
-    wait_intra_block(PIPE_MTE1, 19);
+    wait_intra_block(PIPE_MTE1, 3);
     load_cbuf_to_ca(iv, l1(Inverse), 0, 0, Chunk / 16, Chunk / 16, Chunk / 16, Chunk / 16, false);
     sync<PIPE_MTE1, PIPE_M>();
     mad((__cc__ float *)Result, (__ca__ BF *)iv, (__cb__ BF *)vb, Chunk, Chunk, Dim, 0, false, false, true);
@@ -347,13 +350,11 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
     if (index < get_block_num())
         load_input(raw, gate, q, k, g, beta, bias, log_a, index, tokens, lane);
     sync<PIPE_MTE2, PIPE_V>();
-    if (lane)
+    if (!lane)
         beta_sigmoid(ub<BF>(Beta), ub<float>(Weight), n);
     normalize(raw, norm, n);
     prefix(gate, ub<float>(Bias), ub<float>(Rate), log, ub<float>(Factor), n, lower);
     pipe_barrier(PIPE_ALL);
-    // Gate, bias, rate and beta are dead after prefix and normalization.
-    // Start the next MTE2 read before computing the current Gram blocks.
     int next = index + get_block_num();
     if (next / Heads * Chunk < tokens)
         load_input(ub<BF>(bank ? Data : Next), gate, q, k, g, beta, bias, log_a, next, tokens, lane);
@@ -361,7 +362,11 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
     if (lane)
         panel<0, true>(norm, log, right);
     sync<PIPE_V, PIPE_MTE3>();
-    to_l1(Left + lane * 2048, left, Dim / 16, Chunk, 1, Chunk);
+    // Start the next tile while Cube drains U and W. Wait for the
+    // previous tile just before reusing its first shared L1 panel.
+    if (index >= get_block_num())
+        wait_intra_block(PIPE_MTE3, 4);
+    to_l1(Left + (1 - lane) * 2048, left, Dim / 16, Chunk, 1, Chunk);
     if (lane)
         to_l1(Right, right, Dim / 16, 32, 1, 0);
     set_intra_block(PIPE_MTE3, 0);
@@ -369,7 +374,7 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
     if (lane)
         panel<32, true>(norm, log, right + 8 * 33 * 16);
     sync<PIPE_V, PIPE_MTE3>();
-    to_l1(Left + 32768 + lane * 2048, left + 8 * 65 * 16, Dim / 16, Chunk, 1, Chunk);
+    to_l1(Left + 32768 + (1 - lane) * 2048, left + 8 * 65 * 16, Dim / 16, Chunk, 1, Chunk);
     if (lane)
         to_l1(Right + 8192, right + 8 * 33 * 16, Dim / 16, 32, 1, 0);
     set_intra_block(PIPE_MTE3, 1);
@@ -385,7 +390,7 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
     } else
         store(decay + part * Dim, ub<float>(Factor), 1, Dim, Dim);
     wait_intra_block(PIPE_V, 2);
-    if (lane) {
+    if (!lane) {
         solve(ub<float>(Fix), ub<float>(Weight), ub<float>(Rows), raw);
         sync<PIPE_V, PIPE_MTE3>();
         to_l1(Inverse, raw, 4, Chunk, 1, 0);
@@ -395,9 +400,15 @@ __aicore__ inline void chunk(__gm__ BF *q, __gm__ BF *k, __gm__ BF *v, __gm__ BF
         sync<PIPE_V, PIPE_MTE3>();
         store(mqk + part * Chunk * Chunk, raw, 1, Chunk * Chunk, Chunk * Chunk);
     }
-    wait_intra_block(PIPE_MTE3, 4);
+    // Drain the last producer even when this worker owns a partial tile.
+    if (next / Heads * Chunk >= tokens) {
+        wait_intra_block(PIPE_MTE3, 4);
+        pipe_barrier(PIPE_ALL);
+    }
 #endif
+#ifdef __DAV_CUBE__
     pipe_barrier(PIPE_ALL);
+#endif
 }
 } // namespace prep
 } // namespace cp

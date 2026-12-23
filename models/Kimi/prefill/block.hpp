@@ -43,18 +43,24 @@ __aicore__ inline void product(int dst, int left, int right, bool initialize = t
     sync<PIPE_M, PIPE_MTE1>();
 }
 
-template <int M, int N, int Split = 1>
-__aicore__ inline void to_vec(int dst, int src, int stride = Split == 2 ? N / 2 : N) {
-    sync<PIPE_M, PIPE_FIX>();
-    copy_matrix_cc_to_ub(ub<float>(dst), (__cc__ float *)(uintptr_t)src, 0, N, M, stride, M, Split, false, 0, 0,
-                         QuantMode_t::NoQuant, 0, false, true, 0, 0, false, false, 0, false, false, false, false,
-                         false, false);
+// Unit flags order MAD and FIX directly on the scan path. The preparation
+// kernel uses explicit synchronization before each store.
+template <int M, int N, bool Unit = false> __aicore__ inline void to_vec(int dst, int src, int stride = N) {
+    if constexpr (!Unit)
+        sync<PIPE_M, PIPE_FIX>();
+    copy_matrix_cc_to_ub(ub<float>(dst), (__cc__ float *)(uintptr_t)src, 0, N, M, stride, M, 1, false, 0,
+                         Unit ? 3 : 0, QuantMode_t::NoQuant, 0, false, true, 0, 0, false, false, 0, false, false,
+                         false, false, false, false);
 }
-template <int M, int N> __aicore__ inline void publish(__gm__ BF *dst, int src, int stride, int rows = M) {
-    sync<PIPE_M, PIPE_FIX>();
+
+template <int M, int N, bool Unit = false>
+__aicore__ inline void publish(__gm__ BF *dst, int src, int stride, int rows = M) {
+    if constexpr (!Unit)
+        sync<PIPE_M, PIPE_FIX>();
     uint64_t shape = (uint64_t(stride) << 32) | (uint64_t(rows) << 16) | (uint64_t(N) << 4);
     constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
-    constexpr uint64_t ctrl = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | M;
+    constexpr uint64_t ctrl =
+        (1ULL << 43) | (Unit ? (3ULL << 32) : 0) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | M;
     copy_matrix_cc_to_gm(dst, (__cc__ float *)(uintptr_t)src, shape, ctrl);
 }
 

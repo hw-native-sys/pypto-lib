@@ -66,12 +66,11 @@ def project_inputs(kernels: Kernels, x, w: Weights, previous):
     q, k, v = [torch.empty((tokens, HEADS, DIM), device=device, dtype=BF) for _ in range(3)]
     history = torch.empty_like(previous)
     kernels.launch("conv", [raw, w.conv, previous, q, k, v, history], tokens)
-    # The two narrow projections share the read of the 7168-wide activations.
+    # Fixpipe writes only the six live beta columns to the TND input.
     bottleneck = torch.empty((tokens, DIM), device=device, dtype=BF)
-    padded_beta = torch.empty((tokens, 16), device=device, dtype=BF)
-    kernels.launch("projection_pair", [x, w.decay_a, w.beta, bottleneck, padded_beta], tokens)
+    beta = torch.empty((tokens, HEADS), device=device, dtype=BF)
+    kernels.launch("projection_pair", [x, w.decay_a, w.beta, bottleneck, beta], tokens)
     g = _linear(kernels, bottleneck, w.decay_b)
-    beta = padded_beta[:, :HEADS].contiguous()
     return Inputs(q, k, v, g.view_as(q), beta), gate, history
 
 
