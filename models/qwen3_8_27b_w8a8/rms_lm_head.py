@@ -29,12 +29,8 @@ ROWS = 16               # rows logits are produced for; one per sequence
 # tiling
 ROW_TILE = 16
 RMS_K_TILE = 128        # hidden elements per norm pass step
-LM_K_TILE = 512         # contraction step; 512 BF16 columns is one L2 line
-# The L1 Mat buffer is 512 KiB and the K pipeline double-buffers both operands,
-# so (ROW_TILE + VOCAB_TILE) * LM_K_TILE * 2 bytes * 2 must fit: VOCAB_TILE
-# stays under 240. 160 is the largest multiple of 16 under that which divides
-# 248320 = 2^9 * 5 * 97 -- 192, the qwen3_14b value, does not.
-VOCAB_TILE = 160
+LM_K_TILE = 512         # contraction step
+VOCAB_TILE = 128        # Two 128 x 128 BF16 weight fragments fill the 64 KiB A5 L0B.
 LM_CORES = 24           # one per cube core
 
 # host only: bands that keep the oracle and the input draw off the peak

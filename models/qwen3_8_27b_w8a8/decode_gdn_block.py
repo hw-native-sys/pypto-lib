@@ -73,7 +73,7 @@ DEFAULT_CASES = ((16, 0), (32, 0), (16, 10), (64, 15))
 # tiling, each the decode value its own module measured or `decode_projection` carries
 QUANT_GROUPS = 4        # quant_x column groups
 AB_M_TILE = 16          # in_proj_ab at a padded batch (decode_projection)
-AB_K_TILE = 1024
+AB_K_TILE = 512         # For 27B, two 128 x 96 BF16 weight fragments use 48 KiB of A5 L0B.
 CONV_C_TILE = 2048      # decode_short_conv
 CONV_TOK_TILE = 4
 GATE_TOK_TILE = 16
