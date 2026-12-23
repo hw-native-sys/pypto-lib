@@ -136,27 +136,45 @@ class PrefillPublication(unittest.TestCase):
         )
 
     def test_device_span_and_preview(self):
+        self.pins["init_memref_patch"] = True
+        (self.work / "versions.json").write_text(json.dumps(self.pins))
         with patch.object(publish, "api") as api:
             body = publish.render(self.work)
             api.assert_not_called()
-        self.assertTrue(body.startswith(publish.MARKER + "\n"))
+        heading, table, versions = body.split("\n\n")
+        title = f"### 整网 Prefill · EP8 · 128K · {self.pins['date']} · 8 × A5"
+        self.assertEqual(heading, f"{publish.MARKER}\n{title}")
+        self.assertEqual(len(table.splitlines()), len(publish.SIZES) + 2)
+        for line in table.splitlines():
+            self.assertRegex(line, r"^\|(?:[^|]+\|){8}$")
+        *links, ptoas = versions.split(" · ")
+        self.assertEqual(ptoas, "PTOAS 0.80")
+        self.assertEqual(len(links), 6)
+        for link in links:
+            self.assertRegex(link, r"^\[[^\]]+ `a{8}`\]\(https://github.com/[^/]+/[^/]+/commit/a{40}\)$")
+        report = publish.render(self.work, include_inputs=True)
+        self.assertIn(table, report)
+        self.assertIn("追新 · " + versions, report)
+        self.assertIn("init_memref.patch", report)
         self.assertIn("2K | 1 × 2048 | 开 | 80.00 | 100.00 | -20.00% | 25,600 | 20,480", body)
         self.assertIn("32K | 8 × 4096 | 关 | 1280.00 | 1600.00", body)
         self.assertNotIn("SECRET", body)
 
     def test_accuracy(self):
-        self.assertIn("首字符精度 · 通过", publish.render(self.work))
+        comment = publish.render(self.work)
+        self.assertIn("首字符精度 · 通过", publish.render(self.work, include_inputs=True))
         self.accuracy["ranks"][1]["pypto"] = dict(id=22, char="4")
         self.accuracy["ranks"][0]["pypto"] = dict(id=99, char="3")
         data = self.work / "accuracy.json"
         data.write_text(json.dumps(self.accuracy))
-        body = publish.render(self.work)
+        self.assertEqual(publish.render(self.work), comment)
+        body = publish.render(self.work, include_inputs=True)
         self.assertIn("首字符精度 · 未通过", body)
         self.assertIn("首字符一致 7/8，首 token ID 一致 6/8", body)
         self.accuracy["ranks"][1]["pypto"] = dict(id=99, char=None)
         self.accuracy["ranks"][1]["deepinfer"] = dict(id=99, char=None)
         data.write_text(json.dumps(self.accuracy))
-        self.assertIn("首字符一致 7/8", publish.render(self.work))
+        self.assertIn("首字符一致 7/8", publish.render(self.work, include_inputs=True))
         for change in (
             {"routing": "forced"},
             {"engram_checkpoint_rows": 0},
@@ -175,12 +193,13 @@ class PrefillPublication(unittest.TestCase):
         dest.mkdir()
         daily.save_logs(self.work, dest)
         body = publish.render(dest)
-        self.assertIn("首字符精度 · 通过", body)
-        self.assertIn("期望 `3`", body)
+        report = publish.render(dest, include_inputs=True)
+        self.assertIn("首字符精度 · 通过", report)
+        self.assertIn("期望 `3`", report)
         self.assertNotIn(self.manifest["dataset_id"][:12], body)
         self.assertNotIn("private question", body)
-        self.assertNotRegex(body, "题库|题号|自然语言输入|旧输入")
-        self.assertIn(self.manifest["dataset_id"], publish.render(dest, include_inputs=True))
+        self.assertNotRegex(body, "首字符|期望|题库|题号|自然语言输入|旧输入")
+        self.assertIn(self.manifest["dataset_id"], report)
         self.assertTrue(body.startswith(publish.MARKER + "\n"))
         (dest / "real-di/prompt-7.json").write_text("[]")
         with patch.object(publish, "api") as api, self.assertRaises(ValueError):

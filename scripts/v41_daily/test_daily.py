@@ -141,31 +141,37 @@ class DailyTests(unittest.TestCase):
                 os.umask(mask)
             measure.assert_not_called()
 
-    def test_comment_swimlanes(self):
+    def test_compact_comments_link_to_detailed_reports(self):
         pins = {k: "a"*40 for k in ("driver", "pypto", "pypto_lib", "simpler", "pto_isa", "pypto_serving")}
-        info = dict(**pins, cann="9.3", ptoas="0.80", version_mode="latest")
         base = "https://github.com/example/repository/blob/" + "a"*40
-        for suite, rows, label, early in (
-            ("throughput", [(8, 64, 7., 8., 2., 500., 4000., 3.25, 4, 9)], "b8", "4/9"),
-            ("lowlat", [("128K", 7., 8., 2., 500., 3.25, 0, 99)], "128k", "0/99"),
+        for suite, rows, title in (
+            ("throughput", [(8, 64, 7., 8., 2., 500., 4000., 3.25, 4, 9)], "高吞吐 · 128K · 等效 EP64"),
+            ("lowlat", [("128K", 7., 8., 2., 500., 3.25, 0, 99)], "低延迟 · TP8 · Batch 1"),
         ):
-            info.update(reports.input_versions(suite))
-            body = reports.comment(suite, rows, info, base, 1_800_000_000)
-            self.assertNotIn(info["dataset_id"][:12], body)
-            self.assertNotRegex(body, "题库|书摘|自然语言输入|旧输入")
+            info = dict(**pins, cann="9.3", ptoas="0.80", **reports.input_versions(suite))
+            for mode in ("fixed", "latest"):
+                with self.subTest(suite=suite, mode=mode):
+                    body = reports.comment(suite, rows, dict(info, version_mode=mode), base, 1_800_000_000)
+                    heading, table, versions = body.split("\n\n")
+                    marker = reports.MARKER.format(suite=suite)
+                    self.assertEqual(heading, f"{marker}\n### [{title} · 2027-01-15 16:00 北京时间 · 8 × A5]({base}/report.md)")
+                    header, line, values = table.splitlines()
+                    self.assertIn("步间隔 ms", header)
+                    self.assertIn("3.250", values)
+                    self.assertEqual(header.count("|"), line.count("|"))
+                    self.assertEqual(header.count("|"), values.count("|"))
+                    parts = versions.split(" · ")
+                    self.assertEqual(parts[-2:], ["CANN 9.3", "PTOAS 0.80"])
+                    labels = ["pypto-lib", "PyPTO", "Simpler", "PTO ISA"]
+                    if suite == "throughput" or mode == "latest":
+                        labels.append("回放脚本")
+                    for label, part in zip([*labels, "Serving", "KV 模型"], parts[:-2], strict=True):
+                        self.assertRegex(part, rf"^\[{label} `[a-f0-9]{{8}}`\]"
+                                         r"\(https://github\.com/\S+/commit/[a-f0-9]{40}\)$")
+                    self.assertNotIn(info["dataset_id"][:12], body)
+                    self.assertNotRegex(body, "题库|书摘|自然语言输入|旧输入|DeepInfer")
             with self.assertRaisesRegex(ValueError, "natural dataset"):
                 reports.comment(suite, rows, dict(info, dataset_id="0" * 64), base, 1_800_000_000)
-            if suite == "lowlat":
-                self.assertIn("TP8 NZ", body)
-            self.assertIn("步间隔 ms", body)
-            self.assertIn("3.250", body)
-            self.assertIn(early, body)
-            self.assertIn(f"]({base}/host-{label}.svg?raw=1)", body)
-            self.assertIn(f"]({base}/host-{label}.json?raw=1)", body)
-            self.assertIn(f"]({base}/host-gaps.csv)", body)
-            header, line, values = [s for s in body.splitlines() if s.startswith("|")]
-            self.assertEqual(header.count("|"), line.count("|"))
-            self.assertEqual(header.count("|"), values.count("|"))
 
     def test_lowlat_driver_selection_preserves_shared_lock(self):
         home = self.root / "lowlat"
@@ -261,7 +267,11 @@ class DailyTests(unittest.TestCase):
         self.assertEqual(len(files["host-gaps.csv"].splitlines()), 199)
         self.assertIn("device_gap_ms", files["report.csv"])
         self.assertIn(versions["dataset_id"][:12], files["report.md"])
-        self.assertIn("host-16k.svg", files["report.md"])
+        self.assertIn("[Per-rank gaps and Host deltas](host-gaps.csv)", files["report.md"])
+        for case in ("16K", "128K"):
+            self.assertIn(f"| {case} | 2.4000 | 0/99 |", files["report.md"])
+            self.assertIn(f"![{case} Host swimlane](host-{case.lower()}.svg)", files["report.md"])
+            self.assertIn(f"[Perfetto JSON](host-{case.lower()}.json)", files["report.md"])
         self.assertIn("<svg", files["host-128k.svg"])
         trace = json.loads(files["host-16k.json"])
         self.assertEqual(sum(e["ph"]=="X" for e in trace["traceEvents"]), 4000)

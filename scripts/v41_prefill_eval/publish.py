@@ -181,22 +181,24 @@ def accuracy_line(work):
 
 
 def render(work: Path, *, include_inputs: bool = False) -> str:
-    """Render the PR comment or include the input provenance for the local report."""
+    """Check all evidence for both the compact PR comment and the detailed local report."""
     pins = versions(work)
     results = verify(work)
-    lines = [
-        MARKER,
-        "### 整网 Prefill · EP8 · 128K",
-        "",
-    ]
+    accuracy = accuracy_line(work)
+    title = "### 整网 Prefill · EP8 · 128K"
     if include_inputs:
-        lines += [
+        lines = [
+            MARKER,
+            title,
+            "",
             f"**自然语言输入基线** · 题库 `{pins['dataset_id']}`。性能档按卡使用题号 0–7，"
             "精度档八卡统一使用题号 0。此前使用旧输入的结果需单独比较。",
             "",
+            f"{pins['date']} 北京时间 · 8 × A5 · DP8 · CP1 · LM Head TP1 · EPLB · 均衡路由",
         ]
+    else:
+        lines = [MARKER, f"{title} · {pins['date']} · 8 × A5"]
     lines += [
-        f"{pins['date']} 北京时间 · 8 × A5 · DP8 · CP1 · LM Head TP1 · EPLB · 均衡路由",
         "",
         "| 新增 token/卡 | 请求数 × 新增 token | DSpark/DFlash | PyPTO ms | DeepInfer ms | "
         "耗时变化 | PyPTO tok/s/卡 | DeepInfer tok/s/卡 |",
@@ -208,10 +210,10 @@ def render(work: Path, *, include_inputs: bool = False) -> str:
             f"| {n // 1024}K | {n // q} × {q} | {'开' if n <= 8192 else '关'} | "
             f"{pto:.2f} | {di:.2f} | {delta:+.2f}% | {1000 * n / pto:,.0f} | {1000 * n / di:,.0f} |"
         )
-    lines.extend(
-        [
-            "",
-            accuracy_line(work),
+    lines.append("")
+    if include_inputs:
+        lines += [
+            accuracy,
             "",
             "两端各取五轮，每轮取八卡中最慢一张的设备耗时，再取五轮中位数。"
             "PyPTO 丢弃首轮，计首个 AICore 任务开始到末个任务结束。"
@@ -223,8 +225,7 @@ def render(work: Path, *, include_inputs: bool = False) -> str:
             "PyPTO 回放 DeepInfer 输入及历史 KV。已检查输入对齐、路由、有限值和草稿 KV 写入范围，首字符检查不覆盖后续生成。",
             "",
         ]
-    )
-    links = []
+    links = ["追新"] if include_inputs else []
     for key, label, repo in (
         ("pypto_lib", "PyPTO-Lib", REPO),
         ("pypto", "PyPTO", "hw-native-sys/pypto"),
@@ -235,8 +236,8 @@ def render(work: Path, *, include_inputs: bool = False) -> str:
     ):
         sha = pins[key]
         links.append(f"[{label} `{sha[:8]}`](https://github.com/{repo}/commit/{sha})")
-    lines.append(" · ".join(["追新", *links, f"PTOAS {pins['ptoas']}"]))
-    if pins.get("init_memref_patch"):
+    lines.append(" · ".join([*links, f"PTOAS {pins['ptoas']}"]))
+    if include_inputs and pins.get("init_memref_patch"):
         link = f"https://github.com/{FORK}/blob/{pins['driver']}/scripts/v41_prefill_eval/patches/init_memref.patch"
         lines.extend(["", f"本次 PyPTO 构建使用 [InitMemRef 动态形状兼容补丁]({link})，保留编译校验。"])
     return "\n".join(lines)

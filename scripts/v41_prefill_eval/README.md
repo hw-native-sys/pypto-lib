@@ -195,8 +195,8 @@ After preparation and weight staging, run
 `python3 eval.py accuracy --workdir "$WORK"` to compile, capture and replay
 the accuracy pair alone. Inspect the eight rows in `accuracy.json`. The
 full sweep includes this check automatically. The balanced comparison is
-logged separately when available. A mismatch is reported as a failure
-alongside the measurements. Missing or mismatched input evidence blocks
+logged separately when available. The local report records a mismatch
+as a failed accuracy check. Missing or mismatched input evidence blocks
 publication.
 
 ## Measurements and checks
@@ -255,6 +255,10 @@ the summary in `$STATE/run/YYYY-MM-DD`. Temporary weights, raw traces and KV are
 after processing. A failure preserves the last published comparison.
 
 Preview a complete same-day run with `python3 publish.py "$WORK"`.
+The PR comment contains only the dated title, performance table and
+component versions. Publication still verifies the accuracy evidence.
+See `result.md` for the first-character results, measurement details
+and build notes.
 Use `python3 publish.py "$WORK" --state "$STATE" --create` once to install
 the marked comment or recover its ID. For a same-day retry use `--refresh`.
 Publication recomputes the comparison from 400 samples, checks the open PR,

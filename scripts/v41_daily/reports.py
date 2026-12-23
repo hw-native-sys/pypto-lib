@@ -262,30 +262,19 @@ def comment(suite, rows, versions, base, measured):
     high = suite == "throughput"
     when = datetime.fromtimestamp(measured, BEIJING).strftime("%Y-%m-%d %H:%M")
     name = "高吞吐 · 128K · 等效 EP64" if high else "低延迟 · TP8 · Batch 1"
-    scenario = "K=3 · 平均接受 3.5 · EPLB · 均衡路由" if high else "K=7 · 固定接受 5"
-    if not high:
-        scenario += " · TP8 NZ" if versions.get("version_mode") == "latest" else " · TP8 native"
-    lines = [MARKER.format(suite=suite), f"### {name}", "", f"{when} 北京时间 · 8 × A5 · 真实权重与 KV 回放 · {scenario}", ""]
-    images = []
-    for row in rows:
-        key = f"B{row[0]}" if high else row[0]
-        stem = f"{base}/host-{key.lower()}"
-        images += [f"**{key}** · [大图]({stem}.svg) · [Perfetto JSON]({stem}.json?raw=1)",
-                   "", f"![{key} Host 泳道图]({stem}.svg?raw=1)", ""]
+    lines = [MARKER.format(suite=suite), f"### [{name} · {when} 北京时间 · 8 × A5]({base}/report.md)", ""]
     if high:
         lines += ["| B/卡 | GB | AICore ms | Device ms | 步间隔 ms | ms/token | tok/s/用户 | tok/s/卡 | tok/s/8卡 |",
                   "|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
         for batch, gb, core, device, tpot, user, card, gap, _, _ in rows:
             lines.append(f"| {batch} | {gb} | {core:.4f} | {device:.4f} | {gap:.4f} | {tpot:.4f} | {user:,.2f} | {card:,.2f} | {8 * card:,.2f} |")
-        note = "每步时延取各卡中位数的最小值，速率按该 Device 值折算。原报告另列慢卡口径。"
     else:
         lines += ["| 上下文 | AICore ms | Device ms | 步间隔 ms | 整组 TPOT ms | 单请求 tok/s |", "|---:|---:|---:|---:|---:|---:|"]
         for context, core, device, tpot, rate, gap, _, _ in rows:
             lines.append(f"| {context} | {core:.3f} | {device:.3f} | {gap:.3f} | {tpot:.3f} | {rate:,.2f} |")
-        note = "每步时延取各卡中位数的最小值，整组 TPOT 和速率按每步最慢卡的 Device 耗时计算。"
     latest = versions.get("version_mode") == "latest"
     repo = "hw-native-sys/pypto-lib" if high or latest else "lwDavid/pypto-lib"
-    parts = ["追新" if latest else "固定版本", link("pypto-lib", repo, versions["pypto_lib"]),
+    parts = [link("pypto-lib", repo, versions["pypto_lib"]),
              link("PyPTO", "hw-native-sys/pypto", versions["pypto"]),
              link("Simpler", "hw-native-sys/simpler", versions["simpler"]),
              link("PTO ISA", "hw-native-sys/pto-isa", versions["pto_isa"])]
@@ -294,14 +283,6 @@ def comment(suite, rows, versions, base, measured):
     serving = versions["serving"]
     parts.append(link("Serving", "hw-native-sys/pypto-serving", serving["pypto_serving"]))
     parts.append(link("KV 模型", "hw-native-sys/pypto-lib", serving["pypto_lib"]))
-    samples = "samples.csv" if high else "raw.json"
-    ahead, total = sum(row[-2] for row in rows), sum(row[-1] for row in rows)
-    lines += ["", note, "",
-              "步间隔按同卡本步结束到下一步开始计算，每步取八卡最大值，再取中位数。排除预热及跨场景间隔。"
-              f"下一步首次 Submit 早于上一步八卡最后一个 Host Complete 结束的次数为 **{ahead}/{total}**。"
-              "间隔包含回读、校验和调度，不能单独判定卡内异步执行。",
-              "", "<details>", "<summary>Host 泳道图 · 展开查看所有场景</summary>", "", *images, "</details>", "",
-              " · ".join(parts), "", f"CANN {versions['cann']} · PTOAS {versions['ptoas']} · "
-              f"[Raw report]({base}/report.md) · [逐卡样本]({base}/{samples}) · [Display]({base}/display.log) · "
-              f"[步间隔明细]({base}/host-gaps.csv) · [完整版本]({base}/versions.json)"]
+    parts.extend([f"CANN {versions['cann']}", f"PTOAS {versions['ptoas']}"])
+    lines += ["", " · ".join(parts)]
     return clean("\n".join(lines))
