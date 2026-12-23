@@ -74,6 +74,23 @@ def test_rank_signature_and_pinned_layout(layout):
         argv = sys.argv
         fused = specialize(layout)
         assert sys.argv is argv
+        import decode_fwd as target
+
+        # Packed EPLB compositions pass all tensor operands positionally.
+        for entry, count, payload, l2p in (
+            (fused._decode_fwd_dspark_body, 160, 13, 155),
+            (target.decode_fwd, 67, 1, 65),
+            (target.decode_encoder, 69, 1, 67),
+        ):
+            signature = inspect.signature(entry._func)
+            call = signature.bind(*range(count), use_eplb=True)
+            call.apply_defaults()
+            assert call.arguments["engram_payload"] == payload
+            assert call.arguments["eplb_l2p"] == l2p
+            assert call.arguments["eplb_rc"] == l2p + 1
+            assert call.arguments["use_eplb"] is True
+            assert "native_engram" not in signature.parameters
+
         program = inspect.signature(fused.l2_decode_fwd_dspark._func).parameters
         kernel = inspect.signature(fused.l2_decode_fwd_dspark_kernel._func).parameters
         assert program.keys() - kernel.keys() == {"group_rows"}

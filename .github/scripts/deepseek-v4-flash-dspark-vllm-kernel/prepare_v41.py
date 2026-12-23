@@ -132,7 +132,11 @@ def compile_kernel(directory: Path, layout: str) -> str:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--routed-w13-layout", choices=LAYOUTS, default="banked")
+    parser.add_argument(
+        "--routed-w13-layout", choices=LAYOUTS, default="banked",
+        help="Use banked (default) for compilation and PyPTO reference loading only. "
+             "The A5 vLLM worker requires native_w13 and the pinned manifest digest.",
+    )
     args = parser.parse_args()
     print(compile_kernel(args.output / "decode", args.routed_w13_layout))
 
