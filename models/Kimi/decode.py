@@ -1,0 +1,214 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Single-rank Kimi K3.1 ReplaySSM with a fixed TP16, eight-position verification window."""
+# ci: no-sim
+
+import argparse
+import ctypes as ct
+from pathlib import Path
+from typing import NamedTuple
+
+import torch
+import torch.nn.functional as F
+
+from golden import validate_golden
+from models.Kimi.config import DIM, HEADS, P, TP, WIDTH
+from models.Kimi.utils import Kernels, Weights, check, check_weights, pack_weights, random_weights
+
+MAX_REQUESTS_PER_RANK = 32
+STEPS = 8
+BF = torch.bfloat16
+
+
+def scratch_shape(batch):
+    """Size BF16 storage for FP32 QKV, mixed QKV, two decay stages, beta, gates and attention."""
+    return batch * STEPS, 14 * P + DIM + 16
+
+
+class Replay(NamedTuple):
+    u: torch.Tensor
+    k: torch.Tensor
+    decay: torch.Tensor
+
+
+def check_records(kernels, state, replay):
+    batch = state.size(0)
+    if batch % TP or not TP <= batch <= TP * MAX_REQUESTS_PER_RANK:
+        raise ValueError("Expected 1 to 32 requests per TP16 rank")
+    check(state, (batch, HEADS, DIM, DIM), torch.float32, kernels.device)
+    for t, dt in zip(replay, (torch.float16, torch.float16, torch.float32), strict=True):
+        check(t, (batch, STEPS, HEADS, DIM), dt, kernels.device)
+    return batch
+
+
+def verify(
+    kernels: Kernels,
+    x,
+    w: Weights,
+    pool,
+    state,
+    replay: Replay,
+    indices,
+    conv_accepted,
+    scratch,
+    *,
+    lower_bound=-5.0,
+    norm_eps=1e-5,
+):
+    """Consume the gathered batch and write the local output immediately before ReduceScatter.
+
+    Verify reads the FP32 checkpoint and replaces the eight replay records.
+    Slot zero is immutable. Live slot IDs must be distinct within 1..batch.
+    Conv counts (0..8) select history independently of the Commit counts.
+    """
+    device = kernels.device
+    batch = check_records(kernels, state, replay)
+    check(x, (batch, STEPS, WIDTH), BF, device)
+    check(pool, (batch + 1, STEPS + 2, 3 * P), BF, device)
+    check(scratch, scratch_shape(batch), BF, device)
+    for t in (indices, conv_accepted):
+        check(t, (batch,), torch.int32, device)
+    check_weights(w, device)
+    if not -5 <= lower_bound <= 0 or not 0 < norm_eps < float("inf"):
+        raise ValueError("Invalid decay lower bound or normalization epsilon")
+    out = torch.empty_like(x)
+    tensors = [x, *w[:8], pool, state, *replay, indices, conv_accepted, w.log_a, w.bias, out, scratch]
+    kernels.launch("mega", tensors, ct.c_float(lower_bound), ct.c_float(norm_eps), batch // TP)
+    return out
+
+
+def golden_verify(x, w, pool, state, ids, counts, lower_bound, norm_eps):
+    """Unpacked Torch reference. Use FP32 for the current tap and BF16 for earlier taps."""
+
+    def linear(x, weight):
+        return F.linear(x.float(), weight.float()).bfloat16()
+
+    def unit(x):
+        return x * torch.rsqrt(x.square().sum(-1, keepdim=True) + 1e-6)
+
+    projected = F.linear(x.float(), w.qkv.float())
+    mixed = torch.zeros_like(projected, dtype=BF)
+    taps = w.conv.flatten(1).float()
+    pool = pool.clone()
+    for batch, slot in enumerate(ids.tolist()):
+        if not slot:
+            continue
+        start = max(int(counts[batch]) - 1, 0)
+        previous = pool[slot, start : start + 3].clone()
+        history = torch.cat((previous, projected[batch].bfloat16()))
+        acc = sum(history[i : i + STEPS].float() * taps[i] for i in range(3))
+        mixed[batch] = F.silu(acc + projected[batch] * taps[-1])
+        pool[slot] = history[1:]
+    record = (x.size(0), STEPS, HEADS, DIM)
+    q, k, v = mixed.float().reshape(x.size(0), STEPS, 3, HEADS, DIM).unbind(2)
+    q, k = unit(q), unit(k)
+    raw = linear(linear(x, w.decay_a), w.decay_b).view(record).float()
+    decay = (lower_bound * torch.sigmoid(w.log_a.exp()[:, None] * (raw + w.bias))).exp()
+    beta = linear(x, w.beta).float().sigmoid().unsqueeze(-1)
+    cur = state.clone()
+    values, updates = [], []
+    for t in range(STEPS):
+        cur *= decay[:, t].unsqueeze(-2)
+        key = k[:, t].unsqueeze(-2)
+        du = beta[:, t] * (v[:, t] - (cur * key).sum(-1))
+        cur += du.unsqueeze(-1) * key
+        values.append((cur * q[:, t].unsqueeze(-2)).sum(-1) * DIM**-0.5)
+        updates.append(du)
+    attention = torch.stack(values, 1)
+    normalized = attention * torch.rsqrt(attention.square().mean(-1, keepdim=True) + norm_eps) * w.norm
+    gate = linear(x, w.gate).view(record).float().sigmoid()
+    y = linear((normalized * gate).flatten(2).bfloat16(), w.output)
+    return y, pool, Replay(torch.stack(updates, 1).half(), k.half(), decay)
+
+
+def fixture(seed, requests):
+    batch = requests * TP
+    gen = torch.Generator().manual_seed(seed)
+
+    def sample(*shape, dtype=BF, scale=0.02):
+        return (torch.randn(shape, generator=gen) * scale).to(dtype)
+
+    x = sample(batch, STEPS, WIDTH)
+    w = random_weights(sample)
+    pool = sample(batch + 1, STEPS + 2, 3 * P)
+    state = sample(batch, HEADS, DIM, DIM, dtype=torch.float32, scale=0.002)
+    slots = torch.randperm(batch, generator=gen).int() + 1
+    slots[::7] = 0
+    counts = torch.arange(batch, dtype=torch.int32) % (STEPS + 1)
+    out, cache, records = golden_verify(x, w, pool, state, slots, counts, -5.0, 1e-5)
+    return dict(
+        x=x,
+        weights=list(pack_weights(w)),
+        pool=pool,
+        state=state,
+        slots=slots,
+        counts=counts,
+        out=out,
+        cache=cache,
+        records=list(records),
+    )
+
+
+def validate(kernels, case):
+    batch = case["state"].size(0)
+    device = kernels.device
+    weights = Weights(*(x.to(device) for x in case["weights"]))
+    state = case["state"].to(device).clone()
+    pool = case["pool"].to(device).clone()
+    replay = Replay(*(torch.full_like(x, float("nan"), device=device) for x in case["records"]))
+    scratch = torch.empty(scratch_shape(batch), dtype=BF, device=device)
+    out = verify(
+        kernels,
+        case["x"].to(device),
+        weights,
+        pool,
+        state,
+        replay,
+        case["slots"].to(device),
+        case["counts"].to(device),
+        scratch,
+    )
+    validate_golden({"checkpoint": state}, {"checkpoint": case["state"]}, atol=0, rtol=0)
+    validate_golden({"out": out}, {"out": case["out"]}, atol=5e-5, rtol=0.005)
+    validate_golden(
+        {"conv": pool, **replay._asdict()},
+        {"conv": case["cache"], **Replay(*case["records"])._asdict()},
+        atol=0.005,
+        rtol=0.005,
+    )
+    untouched = sorted(set(range(batch + 1)) - (set(case["slots"].tolist()) - {0}))
+    torch.testing.assert_close(pool.cpu()[untouched], case["pool"][untouched], rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    modes = parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--save-data", type=Path)
+    modes.add_argument("--device", "-d", type=int)
+    modes.add_argument("--sim", action="store_true")
+    parser.add_argument("--golden-data", type=Path)
+    parser.add_argument("--library", type=Path, default=Path("build_output/Kimi/decode.so"))
+    parser.add_argument("--seed", type=int, default=31)
+    parser.add_argument("--requests-per-rank", type=int, choices=range(1, MAX_REQUESTS_PER_RANK + 1))
+    args = parser.parse_args()
+    if args.save_data and args.golden_data:
+        parser.error("--save-data and --golden-data are mutually exclusive")
+    if args.save_data:
+        args.save_data.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(fixture(args.seed, args.requests_per_rank or 1), args.save_data)
+    else:
+        kernels = Kernels(args.library, args.device)
+        case = (
+            torch.load(args.golden_data, weights_only=True, map_location="cpu", mmap=True)
+            if args.golden_data
+            else fixture(args.seed, args.requests_per_rank or 1)
+        )
+        if args.requests_per_rank and case["x"].size(0) != args.requests_per_rank * TP:
+            parser.error("Saved batch and --requests-per-rank differ")
+        validate(kernels, case)
