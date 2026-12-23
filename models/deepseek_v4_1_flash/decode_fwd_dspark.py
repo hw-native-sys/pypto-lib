@@ -771,16 +771,16 @@ def l3_decode_fwd_dspark(
     pre_mix: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[PADDED_ROWS, HC_MULT], pl.FP32]]],
     position_ids: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[PADDED_ROWS], pl.INT32]]],
     request_ids: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[PADDED_ROWS], pl.INT32]]],
-    window_slots: pl.Out[pl.Tensor[[EP_SIZE, PADDED_ROWS], pl.INT64]],
+    window_slots: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[PADDED_ROWS], pl.INT64]]],
     window_indices: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[PADDED_ROWS, WINDOW], pl.INT32]]],
     c2a_slots: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[PADDED_ROWS], pl.INT64]]],
     c1a_slots: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[PADDED_ROWS], pl.INT64]]],
     query_starts: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[DECODE_BATCH + 1], pl.INT32]]],
     target_hidden_padded: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[TARGET_FWD_T_DYN, TARGET_FWD_DSPARK_MAIN_IN], pl.BF16]]],
-    target_sampled_ids: pl.Out[pl.Tensor[[EP_SIZE, TARGET_ROWS, TARGET_FWD_SAMPLED_IDS_PAD], pl.INT32]],
+    target_sampled_ids: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[TARGET_ROWS, TARGET_FWD_SAMPLED_IDS_PAD], pl.INT32]]],
     accepted_ids: pl.Out[pl.Tensor[[EP_SIZE, DECODE_BATCH, STATE_OPS_ROWS], pl.INT32]],
     accepted_counts: pl.Out[pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.INT32]],
-    num_sampled: pl.Out[pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.INT32]],
+    num_sampled: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]]],
     last_sampled: pl.Out[pl.Tensor[[EP_SIZE, DECODE_BATCH], pl.INT64]],
     anchor_ids: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT64]]],
     first_query_positions: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]]],
@@ -790,14 +790,13 @@ def l3_decode_fwd_dspark(
     query_rope_cos: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[DECODE_BATCH * STATE_OPS_DSPARK_QUERY_WIDTH, STATE_OPS_ROPE_HALF], pl.FP32]]],
     query_rope_sin: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[DECODE_BATCH * STATE_OPS_DSPARK_QUERY_WIDTH, STATE_OPS_ROPE_HALF], pl.FP32]]],
     draft_head_hidden: pl.Out[pl.Array[DRAFT_EP_SIZE, pl.Tensor[[DRAFT_B_DYN, DRAFT_DSPARK_QUERY_WIDTH, D], pl.BF16]]],
-    draft_ids: pl.Out[pl.Tensor[[EP_SIZE, MARKOV_B_DYN, MARKOV_DSPARK_QUERY_WIDTH], pl.INT32]],
+    draft_ids: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[MARKOV_B_DYN, MARKOV_DSPARK_QUERY_WIDTH], pl.INT32]]],
     confidences: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[MARKOV_B_DYN, MARKOV_DSPARK_QUERY_WIDTH], pl.FP32]]],
     committed: pl.Out[pl.Array[EP_SIZE, pl.Tensor[[DECODE_BATCH], pl.INT32]]],
 ):
     """Propose this round, hash its verification rows on device, then verify and publish valid context KV."""
     output_requests = pl.dynamic("DRAFT_B_DYN")
     draft_head_hidden.bind_dynamic(0, output_requests)
-    draft_ids.bind_dynamic(1, MARKOV_B_DYN)
     target_fwd_moe_workspace_buffer = pld.alloc_window_buffer([TARGET_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     draft_moe_workspace_buf = pld.alloc_window_buffer([DRAFT_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     sample_hidden_buffer = pld.alloc_window_buffer([TARGET_FWD_GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
