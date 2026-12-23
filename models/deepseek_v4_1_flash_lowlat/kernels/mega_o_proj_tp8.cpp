@@ -9,6 +9,7 @@
 // TP8 split attention merge, inverse RoPE and MXFP8 output projections.
 #include <cstdint>
 #include <pto/pto-inst.hpp>
+#include "mega_sync.hpp"
 #include "tensor.h"
 #include "intrinsic.h"
 #include "mega_o_proj_vf.hpp"
@@ -30,10 +31,11 @@ using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitc
 using OAPipe = TPipe<0, Direction::DIR_C2V, 4096, 2, 2, true>;
 constexpr auto ONE = TileSplitAxis::TILE_NO_SPLIT;
 
-__aicore__ inline void sync_mix() {
-    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
-    SYNCALL<SyncCoreType::Mix>();
-}
+// Fine-grained AIV -> AIC ticket IDs for standalone merge + O-A + O-B (zero SYNCALL<Mix>).
+constexpr uint16_t OPROJ_AIV_MERGE_DONE = 0;
+constexpr uint16_t OPROJ_AIV_OA_DONE = 1;
+constexpr int OPROJ_LOCAL_MERGE_READY = 8; // V0 -> C (all clusters)
+constexpr int OPROJ_LOCAL_OA_READY = 9;    // V0 -> C (all clusters, fuse_ob only)
 
 #if defined(__DAV_CUBE__)
 template <int R, int C, Layout L>
@@ -148,11 +150,16 @@ __aicore__ inline void cube(Args args, int worker, int workers, bool fuse_ob, OA
     TASSIGN(sb, SWB_BASE);
 
     // Preload one weight panel per cluster during the merge.
-    if (worker < 16)
+    if (worker < 16) {
         load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
-    else if (fuse_ob && worker < 32)
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+    } else if (fuse_ob && worker < 32) {
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
-    sync_mix();
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+    }
+    mega_sync::aic_wait_aiv0<OPROJ_LOCAL_MERGE_READY, PIPE_MTE2>();
+    if (worker < 16)
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
 
     for (int tile = worker; tile < 16; tile += workers) {
         if (tile >= workers) {
@@ -173,13 +180,19 @@ __aicore__ inline void cube(Args args, int worker, int workers, bool fuse_ob, OA
     }
     if (!fuse_ob)
         return;
-    sync_mix();
+    if (worker < 16) {
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+    }
+    mega_sync::aic_wait_aiv0<OPROJ_LOCAL_OA_READY, PIPE_MTE2>();
 
     for (int block = worker; block < 32; block += workers) {
         if (block >= workers) {
             pipe_barrier(PIPE_ALL);
             load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), block);
-        } else if (worker < 16) {
+        } else if (worker < 32) {
             wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
         }
         Mat<16, 1024> x;
@@ -289,7 +302,8 @@ __aicore__ inline void vector_project(Args args, int worker, int workers, bool f
             merge<false>(args, merged, w, rows);
         quantize<4096>(merged, data<int8_t>(args, PAYLOAD), data<uint8_t>(args, SCALES), w);
     }
-    sync_mix();
+    mega_sync::aiv_signal<OPROJ_AIV_MERGE_DONE>();
+    mega_sync::aiv_forward_to_aic<OPROJ_AIV_MERGE_DONE, OPROJ_LOCAL_MERGE_READY>(lane == 0);
 
     if (lane == 0) {
         for (int tile = worker; tile < 16; tile += workers) {
@@ -300,9 +314,14 @@ __aicore__ inline void vector_project(Args args, int worker, int workers, bool f
             quantize<1024>(acc, data<int8_t>(args, QUANT), data<uint8_t>(args, SCALES_B), tile);
             TFREE<OAPipe, ONE>(pipe);
         }
+        if (fuse_ob) {
+            mega_sync::aiv_signal<OPROJ_AIV_OA_DONE>();
+            mega_sync::aiv_forward_to_aic<OPROJ_AIV_OA_DONE, OPROJ_LOCAL_OA_READY>(true);
+        }
+    } else if (fuse_ob) {
+        mega_sync::aiv_signal<OPROJ_AIV_OA_DONE>();
+        mega_sync::aiv_wait<OPROJ_AIV_OA_DONE, PIPE_MTE3>();
     }
-    if (fuse_ob)
-        sync_mix();
 }
 #endif
 } // namespace

@@ -10,6 +10,7 @@
 
 // TP8 sparse attention, inverse RoPE and MXFP8 output projections.
 #include "dspark_width.hpp"
+#include "mega_sync.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -35,10 +36,40 @@ using ProjectionPipe = TPipe<0, Direction::DIR_C2V, R * 64 * sizeof(float), 2, 2
 using OAPipe = ProjectionPipe<16>;
 constexpr auto ONE = TileSplitAxis::TILE_NO_SPLIT;
 
+// Fine-grained FFTS and intra-cluster ticket map for Reuse MLA / Gather / O-Proj.
+// AIV FFTS [0..10] (0..2 owned by mega_hc_mesh.hpp), AIC FFTS [0..1].
+constexpr uint16_t ATTN_AIV_QA_DONE = 3;
+constexpr uint16_t ATTN_AIV_KV_DONE = 4;
+constexpr uint16_t ATTN_AIV_QBNORM_DONE = 5;
+constexpr uint16_t ATTN_AIV_WINDOW_DONE = 6;
+constexpr uint16_t ATTN_AIV_QUERY_DONE = 7;
+constexpr uint16_t ATTN_AIV_PARTS_DONE = 8;
+constexpr uint16_t ATTN_AIV_MERGE_DONE = 9;
+constexpr uint16_t ATTN_AIV_OA_DONE = 10;
+constexpr uint16_t ATTN_AIC_HC_DONE = 0;
+constexpr uint16_t ATTN_AIC_PARTS_DONE = 1;
+
+// Intra-block [0..15] (+16 for AIV1):
+// IDs 2 and 6 are completely unused by both gather (0,3..5,7..15) and ProjectionPipe/QBPipe (0,1 on V0).
+constexpr int ATTN_LOCAL_QUERY_READY = 2;    // V0 -> C (all 32, before gather::start)
+constexpr int ATTN_LOCAL_HC_READY = 2;       // C -> V1 (all 32, flag 18 on C; survives gather)
+constexpr int ATTN_LOCAL_KV_STAGED = 6;      // V0 & V1 -> C (all 32, 6 & 22, before gather::finish)
+// Pre-gather only (fully drained on all cores before gather begins):
+constexpr int ATTN_LOCAL_RESIDUAL_READY = 8; // V0 -> C (HC clusters 28..31 only)
+constexpr int ATTN_LOCAL_NORM_READY = 9;     // V0 -> C (Q-A/KV clusters 0..27 only)
+constexpr int ATTN_LOCAL_QKV_L1_FREE = 10;   // C -> V0 & V1 (all 32, 10 & 26)
+constexpr int ATTN_LOCAL_QBNORM_READY = 11;  // V0 -> C (all 32)
+// Post-gather only (strictly after gather::finish / attend_vector drain):
+constexpr int ATTN_LOCAL_PARTS_C2V = 8;      // C -> V0 & V1 (all 32, 8 & 24, paired/direct only)
+constexpr int ATTN_LOCAL_MERGE_READY = 9;    // V0 -> C (all 32)
+constexpr int ATTN_LOCAL_OA_READY = 10;      // V0 -> C (all 32)
+
+#ifndef MEGA_NO_LEGACY_MESH_NORMALIZE
 __aicore__ inline void sync_mix() {
     // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
     SYNCALL<SyncCoreType::Mix>();
 }
+#endif
 
 // Low clusters keep O-A throughout gather. High clusters can preload O-B below Q.
 constexpr int WOA_BASE = 0;
@@ -917,7 +948,7 @@ __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, 
 }
 
 #ifndef MEGA_PROLOG_ONLY
-template <int LiveRows = 16>
+template <int LiveRows = 16, bool HasProlog = false>
 __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode,
                             __gm__ float* parts = nullptr) {
     Mat<4096, 64> wa;
@@ -929,21 +960,42 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
     TASSIGN(wb, worker < 16 ? WOB_BASE_LO : WOB_BASE_HI);
     TASSIGN(sb, worker < 16 ? SWB_BASE_LO : SWB_BASE_HI);
 
-    // Phase 0. Queue Q and its MTE2 events ahead of the weight transfers.
+    // Phase 0. Queue Q and its MTE2 events ahead of the weight transfers (or preload weights
+    // ahead of ATTN_LOCAL_QUERY_READY when HasProlog overlaps Q-B query_rope and prepare_kv).
     const bool active = worker < args[TOKENS] * PART_COUNT;
     const bool early_b = preload_mode == 1 && worker >= 16 && worker < 32;
     const uint64_t saved_ctrl = get_ctrl();
     constexpr bool staged = dspark::WIDTH == 7 && LiveRows == 8;
-    const bool paired = LiveRows == 8 && pair_windows(args[TOKENS], workers);
-    if (active)
-        gather::start<staged>(args, first_partition(worker, paired) / PART_COUNT);
-    if (worker < 16)
-        load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
-    else if (early_b)
-        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
-    if (active)
-        gather::finish<staged>(has_window(worker, paired), paired ? parts : nullptr,
-                               first_partition(worker, paired));
+    const bool paired = LiveRows == 8 && HasProlog && pair_windows(args[TOKENS], workers);
+    if constexpr (HasProlog) {
+        if (worker < 16) {
+            load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+        } else if (early_b) {
+            load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        }
+        mega_sync::aic_wait_aiv0<ATTN_LOCAL_QUERY_READY, PIPE_MTE2>();
+        if (active)
+            gather::start<staged>(args, first_partition(worker, paired) / PART_COUNT);
+        mega_sync::aic_wait_both<ATTN_LOCAL_KV_STAGED, PIPE_MTE1>();
+        if (active)
+            gather::finish<staged>(has_window(worker, paired), paired ? parts : nullptr,
+                                   first_partition(worker, paired));
+    } else {
+        if (active)
+            gather::start<staged>(args, first_partition(worker, paired) / PART_COUNT);
+        if (worker < 16) {
+            load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+        } else if (early_b) {
+            load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        }
+        if (active)
+            gather::finish<staged>(has_window(worker, paired), paired ? parts : nullptr,
+                                   first_partition(worker, paired));
+    }
     if constexpr (dspark::WIDTH == 7) {
         if (!paired && worker + workers < args[TOKENS] * PART_COUNT) {
             gather::start(args, (worker + workers) / PART_COUNT);
@@ -951,17 +1003,29 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
         }
     }
     set_ctrl(sbitset0(saved_ctrl, pto::MAD_MODE_BIT));
-    sync_mix();
+    if (paired) {
+        // Publish direct Fixpipe PARTS numerators to AIV merge without waiting on WOB preloads.
+        mega_sync::aic_signal<ATTN_AIC_PARTS_DONE>();
+        mega_sync::aic_forward_to_aiv<ATTN_AIC_PARTS_DONE, ATTN_LOCAL_PARTS_C2V, true, true>();
+    }
 
-    // Phase 1. Gather L1 is free. Load the remaining O-B panels during the merge.
-    if (worker < 32 && !early_b)
+    // Phase 1. Gather L1 is free on this cluster. Load remaining O-B panels concurrently with merge.
+    if (worker < 32 && !early_b) {
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
-    sync_mix();
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    }
 
-    // Phase 2. Reuse gather flags only after both AIVs have retired FINISH_READY.
+    // Phase 2. One-way AIV -> AIC merge release; reuse gather flags after all AIVs retired gather.
+    mega_sync::aic_wait_aiv0<ATTN_LOCAL_MERGE_READY, PIPE_MTE2>();
+    set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
     ProjectionPipe<LiveRows> pipe(nullptr, 0, 0);
     set_intra_block(PIPE_MTE1, 14);
     set_intra_block(PIPE_MTE1, 30);
+    if (worker < 16)
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
     for (int tile = worker; tile < 16; tile += workers) {
         if (tile >= workers) {
             pipe_barrier(PIPE_ALL);
@@ -978,9 +1042,17 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
         TASSIGN(live, 0);
         TPUSH<ProjectionPipe<LiveRows>, LiveAcc, ONE>(pipe, live);
     }
-    sync_mix();
+    if (worker < 16) {
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+    }
 
-    // Phase 3. Only smaller allocations need a second wave of weight loads.
+    // Phase 3. One-way AIV -> AIC O-A release; only smaller allocations need a second weight wave.
+    mega_sync::aic_wait_aiv0<ATTN_LOCAL_OA_READY, PIPE_MTE2>();
+    if (worker < 32)
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     for (int block = worker; block < 32; block += workers) {
         if (block >= workers) {
             pipe_barrier(PIPE_ALL);
@@ -1108,7 +1180,10 @@ __aicore__ inline void vector_project(Args args, int worker, int workers) {
         if (!paired && worker + workers < rows * PART_COUNT)
             gather::attend_vector<false>(args, worker + workers, lane);
     }
-    sync_mix();
+    if (paired)
+        wait_intra_block(PIPE_MTE3, ATTN_LOCAL_PARTS_C2V);
+    mega_sync::aiv_signal<ATTN_AIV_PARTS_DONE>();
+    mega_sync::aiv_wait<ATTN_AIV_PARTS_DONE, PIPE_MTE2>();
 
     // Phase 1. Merge five partitions, inverse-rotate the final strip and quantize.
     set_ctrl(sbitset1(get_ctrl(), 60));
@@ -1125,9 +1200,10 @@ __aicore__ inline void vector_project(Args args, int worker, int workers) {
         TASSIGN(live, MERGED_BASE);
         quantize<4096, LiveRows>(live, data<int8_t>(args, PAYLOAD), data<uint8_t>(args, SCALES), w);
     }
-    sync_mix();
+    mega_sync::aiv_signal<ATTN_AIV_MERGE_DONE>();
+    mega_sync::aiv_forward_to_aic<ATTN_AIV_MERGE_DONE, ATTN_LOCAL_MERGE_READY>(lane == 0);
 
-    // Phase 2. Lane 0 consumes the unsplit O-A accumulator while lane 1 is free for idle work.
+    // Phase 2. Lane 0 consumes the unsplit O-A accumulator while lane 1 runs idle work (e.g. Sinkhorn).
     ProjectionPipe<LiveRows> pipe(nullptr, 0, 0);
     wait_intra_block(PIPE_MTE3, 14);
     if (lane == 0) {
@@ -1139,10 +1215,14 @@ __aicore__ inline void vector_project(Args args, int worker, int workers) {
             quantize<1024, LiveRows>(acc, data<int8_t>(args, QUANT), data<uint8_t>(args, SCALES_B), tile);
             TFREE<ProjectionPipe<LiveRows>, ONE>(pipe);
         }
+        mega_sync::aiv_signal<ATTN_AIV_OA_DONE>();
+        mega_sync::aiv_forward_to_aic<ATTN_AIV_OA_DONE, ATTN_LOCAL_OA_READY>(true);
     } else {
+        // Lane 1 writes no O-A quantized inputs; pre-arrive ATTN_AIV_OA_DONE ahead of Sinkhorn.
+        mega_sync::aiv_signal<ATTN_AIV_OA_DONE>();
         OnIdleOA::run(args, worker, lane);
+        mega_sync::aiv_wait<ATTN_AIV_OA_DONE, PIPE_MTE3>();
     }
-    sync_mix();
 }
 #endif
 } // namespace

@@ -54,6 +54,7 @@ __aicore__ inline int64_t row_stride(__gm__ int64_t*, Field) { return 4096; }
 } // namespace gather
 #endif
 } // namespace
+#define MEGA_NO_LEGACY_MESH_NORMALIZE
 #include "mega_attn_impl.hpp"
 #include "mega_hc_mesh.hpp"
 #include "mega_reuse_qkv_vf.hpp"
@@ -84,7 +85,7 @@ __aicore__ inline void preload(Args args, Arg weight, Arg scale, int panel) {
     load_panel<K, N, Width>(w, sw, data<F8>(args, weight), data<E8>(args, scale), panel);
 }
 
-template <int FullK, int K, int N, int Base, class Pipe, int WeightBase = 0>
+template <int FullK, int K, int N, int Base, class Pipe, int WeightBase = 0, bool WaitPreloadEv2 = false>
 __aicore__ inline void project_panel(Args args, int worker, Field input, Field scales) {
     Mat<FullK, N> w;
     ScaleB<FullK, N> sw;
@@ -94,6 +95,8 @@ __aicore__ inline void project_panel(Args args, int worker, Field input, Field s
     ScaleA<FullK> sx;
     load_activation<FullK, Base, Base + 16 * FullK, 8>(
         x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
+    if constexpr (WaitPreloadEv2)
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
     Acc<N> acc;
     project<FullK, K, N>(x, sx, w, sw, acc, true);
     // Drain the local pipe's free credit before gather reuses the intra-block flags.
@@ -106,38 +109,59 @@ __aicore__ inline void project_panel(Args args, int worker, Field input, Field s
 }
 
 __aicore__ inline void reuse_cube(Args args, int worker, int active) {
-    // The four HC accumulators remain in L0C across normalization and Q-A/KV.
+    // The four HC accumulators remain in L0C across all 10 continuous HC slices.
     const auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
     HcAcc acc(active);
     TASSIGN(acc, 0);
-    if (worker < 20)
-        preload<5120, 64, 1280>(args, WQA, SQA, worker);
-    else if (worker < 28)
-        preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
-    else {
+    if (worker < 28) {
+        // Non-HC Cubes pre-arrive ATTN_AIC_HC_DONE upfront.
+        mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
+        if (worker < 20)
+            preload<5120, 64, 1280>(args, WQA, SQA, worker);
+        else
+            preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        mega_sync::aic_wait_aiv0<ATTN_LOCAL_NORM_READY, PIPE_MTE2>();
+        project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>, 0, true>(args, worker, X, SX);
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+        // Release QKV L1 immediately so AIVs (especially dual clusters 16..23) can insert KV.
+        mega_sync::aic_signal_both<ATTN_LOCAL_QKV_L1_FREE, PIPE_MTE1>();
+        preload<1280, 128, 4096>(args, WQB, SQB, worker);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        mega_sync::aic_wait_aiv0<ATTN_LOCAL_QBNORM_READY, PIPE_MTE2>();
+        project_panel<1280, 256, 128, QB_X_BASE, QBPipe, 0, true>(args, worker, QB_X, QB_SX);
+        mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, ATTN_LOCAL_HC_READY, false, true>();
+    } else {
         preload<1280, 128, 4096>(args, WQB, SQB, worker);
         if (active > 0)
             preload_hc<0, 4, HC_PRELOAD>(args, worker - 28);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        mega_sync::aic_wait_aiv0<ATTN_LOCAL_RESIDUAL_READY, PIPE_MTE2>();
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        // Run all 10 HC slices continuously without mid-projection SYNCALL interruptions.
+        if (active > 0) {
+            hc_slice<HC_PRELOAD, HC_SCRATCH>(args, worker - 28, active, acc, 0, 4, false);
+            hc_slice<-1, HC_SCRATCH>(args, worker - 28, active, acc, 4, 10, true);
+        }
+        mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
+        mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, ATTN_LOCAL_HC_READY, false, true>();
+        mega_sync::aic_signal_both<ATTN_LOCAL_QKV_L1_FREE, PIPE_MTE1>();
+        if (active > 0) {
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        }
+        mega_sync::aic_wait_aiv0<ATTN_LOCAL_QBNORM_READY, PIPE_MTE2>();
+        project_panel<1280, 256, 128, QB_X_BASE, QBPipe, 0, false>(args, worker, QB_X, QB_SX);
     }
-    sync_mix();
-
-    if (worker >= 28 && active > 0)
-        hc_slice<HC_PRELOAD, HC_SCRATCH>(args, worker - 28, active, acc, 0, 4, false);
-    sync_mix();
-
-    if (worker < 28) {
-        project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>>(args, worker, X, SX);
-        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-        preload<1280, 128, 4096>(args, WQB, SQB, worker);
-    } else if (active > 0) {
-        hc_slice<-1, HC_SCRATCH>(args, worker - 28, active, acc, 4, 10, true);
-    }
-    sync_mix();
-
-    project_panel<1280, 256, 128, QB_X_BASE, QBPipe>(args, worker, QB_X, QB_SX);
-    sync_mix();
+    // Retire Q-B L1 reads and QBPipe L0C reads before cube<8> loads WOA/WOB and starts gather.
+    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+    set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
     set_ctrl(saved);
 }
 #endif
@@ -234,52 +258,88 @@ __aicore__ inline void query_rope(Args args, int worker) {
 __aicore__ inline void reuse_vector(Args args, int worker, int active) {
     const int lane = get_sub_block_id(args);
     auto mix = data<float>(args, MOE_MIX);
-    mesh_normalize(args, worker * 2 + lane, active, mix, mix + 64, mix + 128);
+    mesh_normalize_tickets<28, 32, 0, 28, ATTN_LOCAL_RESIDUAL_READY, ATTN_LOCAL_NORM_READY>(
+        args, worker * 2 + lane, active, mix, mix + 64, mix + 128);
 
     // QKV uses low UB addresses. Keep the immutable compressed rows and their
     // IDs above that scratch through both barriers. Window rows are still live.
     static_assert(gather::RAW_UB >= 34304);
-    const int part = dspark::WIDTH == 5 ? worker : first_partition(worker, pair_windows(active, 32));
-    if (worker < active * PART_COUNT && part % PART_COUNT != 0)
+    const bool paired = dspark::WIDTH == 7 && pair_windows(active, 32);
+    const int part = dspark::WIDTH == 5 ? worker : first_partition(worker, paired);
+    const bool has_part = worker < active * PART_COUNT;
+    const bool is_window_part = has_part && part % PART_COUNT == 0;
+    const bool dual = has_window(worker, paired);
+    if (has_part && !is_window_part)
         gather::gather_compressed(args, part, lane);
 
-    if (lane == 0 && worker < 28)
+    // Separate Q-A (workers 0..19) and KV (workers 20..27) publication into independent FFTS tickets.
+    if (lane == 0 && worker < 20) {
+        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
         store_qkv(args, worker, active);
-    // A5 SYNCALL drains all pipes before publishing DMA and Fixpipe results.
-    SYNCALL<SyncCoreType::AIVOnly>();
+        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
+    } else if (lane == 0 && worker < 28) {
+        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
+        store_qkv(args, worker, active);
+        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
+    } else {
+        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
+        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
+    }
 
-    const bool dual = has_window(worker, pair_windows(active, 32));
-    // Both Q-A and KV have reached the vector cores before the AIV
-    // barrier. Workers 16..23 have no HC slices and need only low L1
-    // for Q-B. Decode their compressed partition during normalization.
+    // Decouple query_norm_quant (depends only on Q-A) from publish_window_row (depends only on KV).
+    if (lane == 0 && worker < 10) {
+        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
+        mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE2>();
+        query_norm_quant(args, worker, active);
+        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
+        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
+    } else if (lane == 1 && worker < active) {
+        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
+        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE2>();
+        publish_window_row(args, worker, active);
+        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
+        mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
+    } else {
+        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
+        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
+        mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
+        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
+    }
+    mega_sync::aiv_forward_to_aic<ATTN_AIV_QBNORM_DONE, ATTN_LOCAL_QBNORM_READY>(lane == 0);
+
+    // Wait only for this cluster's own QKV/HC L1 release before decoding KV into L1.
+    wait_intra_block(PIPE_MTE3, ATTN_LOCAL_QKV_L1_FREE);
     if (dual) {
         set_ctrl(sbitset1(get_ctrl(), 60));
         gather::prepare_kv(args, part, lane);
+        mega_sync::aiv_wait<ATTN_AIV_WINDOW_DONE, PIPE_MTE2>();
+        gather::prepare_kv<true>(args, part / PART_COUNT * PART_COUNT, lane);
         set_ctrl(sbitset0(get_ctrl(), 60));
-    }
-    if (lane == 0 && worker < 10)
-        query_norm_quant(args, worker, active);
-    else if (lane == 1 && worker < active)
-        publish_window_row(args, worker, active);
-    sync_mix();
-
-    if (worker < active * PART_COUNT) {
+    } else if (has_part) {
+        if (is_window_part)
+            mega_sync::aiv_wait<ATTN_AIV_WINDOW_DONE, PIPE_MTE2>();
         set_ctrl(sbitset1(get_ctrl(), 60));
-        if (dual)
-            gather::prepare_kv<true>(args, part / PART_COUNT * PART_COUNT, lane);
-        else
-            gather::prepare_kv(args, part, lane);
+        gather::prepare_kv(args, part, lane);
         set_ctrl(sbitset0(get_ctrl(), 60));
+        if (!is_window_part)
+            mega_sync::aiv_wait<ATTN_AIV_WINDOW_DONE, PIPE_MTE3>();
+    } else {
+        mega_sync::aiv_wait<ATTN_AIV_WINDOW_DONE, PIPE_MTE3>();
     }
+    // Notify only this cluster's Cube that its private L1 KV tiles are staged.
+    set_intra_block(PIPE_MTE3, ATTN_LOCAL_KV_STAGED);
+
     if (lane == 0)
         query_rope(args, worker);
-    sync_mix();
+    mega_sync::aiv_signal<ATTN_AIV_QUERY_DONE>();
+    mega_sync::aiv_forward_to_aic<ATTN_AIV_QUERY_DONE, ATTN_LOCAL_QUERY_READY>(lane == 0);
 }
 
 // Run four 64-byte-aligned Sinkhorn strips on idle lane-1 AIVs during O-A so both K=5
 // and K=7 hide Sinkhorn completely behind O-A instead of extending past O-B.
 struct OASinkhorn {
     __aicore__ static inline void run(Args args, int worker, int) {
+        wait_intra_block(PIPE_MTE2, ATTN_LOCAL_HC_READY);
         if (worker < 4) {
             const auto saved = get_ctrl();
             set_ctrl(sbitset0(saved, 60));
@@ -298,9 +358,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #if defined(__DAV_CUBE__)
     reuse_cube(args, worker, active);
     if constexpr (dspark::WIDTH == 7)
-        cube<8>(args, worker, 32, 2, data<float>(args, PARTS));
+        cube<8, true>(args, worker, 32, 2, data<float>(args, PARTS));
     else
-        cube<8>(args, worker, 32, 2);
+        cube<8, true>(args, worker, 32, 2);
 #elif defined(__DAV_VEC__)
     set_mask_norm();
     set_vector_mask(-1, -1);
