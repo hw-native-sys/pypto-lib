@@ -516,7 +516,6 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     __gm__ int32_t* completion = nullptr;
     if constexpr (MESH_GROUPS == 4) {
         if (strip < 7) {
-            pipe_barrier(PIPE_ALL);
             TASSIGN(stamp, STAMP_UB);
             TEXPANDS(stamp, epoch);
             set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
@@ -595,9 +594,13 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     TEXPANDS(sums, 0.0f);
     if constexpr (MESH_GROUPS == 4) {
         if (strip < 7) {
-            // Complete the remote pair before publishing its epoch.
-            pipe_barrier(PIPE_ALL);
+            // Order the remote payload write ahead of its epoch stamp without stalling
+            // on the overlapped local residual and coefficient MTE2 loads.
+            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
             dsb(DSB_DDR);
+            set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
             ND<int32_t, 1, 8> dst(completion);
             wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
             TSTORE(dst, stamp);
@@ -631,7 +634,7 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
     GlobalTensor<BF, Shape<1, 1, 8, Rows, 256>, pto::Stride<655360, 655360, 81920, 5120, 1>> ranks(
         window + laneRow * 5120 + start * 5120 + col);
     TASSIGN(strips, 20480 + 10240 * stride);
-    TLOAD(strips, ranks);
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(strips, ranks);
     TASSIGN(hidden, 20480 + 18432 * stride);
     TASSIGN(collapsed, 20480 + 26624 * stride);
     loaded();
