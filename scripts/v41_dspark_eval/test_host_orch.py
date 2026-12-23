@@ -258,10 +258,29 @@ class CountAdapterTest(unittest.TestCase):
         with patch.dict(os.environ, V41_EVAL_VERSION_MODE="fixed"):
             self.assertEqual(runtime._entry_source(), Path(runtime.__file__).with_name("entries.py").read_bytes())
 
+    def test_engram_signature_matches_the_tracked_model(self):
+        source = Path(runtime.__file__).with_name("entries.py").read_bytes()
+        split = b"def _decode_fwd_dspark_body(engram_scales: pld.DistributedTensor, engram_payload: pld.DistributedTensor): pass"
+        self.assertEqual(runtime._adapt_engram_entry(source, split), source)
+        merged = b"def _decode_fwd_dspark_body(engram_payload: pld.DistributedTensor, workspace: pld.DistributedTensor): pass"
+        with self.assertRaisesRegex(ValueError, "Engram ABI"):
+            runtime._adapt_engram_entry(source, merged)
+        result = runtime._adapt_engram_entry(source, merged + b"\nTARGET_FWD_ENGRAM_ROW_BYTES = 264")
+        self.assertNotIn(b"engram_scales", result)
+        self.assertEqual(result.count(b"engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 264]"), 2)
+        for function in ast.parse(result).body:
+            if not isinstance(function, ast.FunctionDef):
+                continue
+            for call in (node for node in ast.walk(function) if isinstance(node, ast.Call)):
+                if ast.unparse(call.func) in ("_decode_fwd_dspark_body", "l2_decode_fwd_dspark_eval"):
+                    self.assertEqual(sum(ast.unparse(arg) == "engram_payload" for arg in call.args), 1)
+
     def test_weight_admission_is_directional_and_keeps_contract_checks(self):
         for routed, producer, consumer in (
             (False, weight_cache._SHARED_4C1CEBCC, weight_cache._SHARED_E269E776),
             (True, weight_cache._ROUTED_5623019E, weight_cache._ROUTED_E269E776),
+            (False, weight_cache._SHARED_4C1CEBCC, weight_cache._SHARED_FEC02A5D),
+            (True, weight_cache._ROUTED_5623019E, weight_cache._ROUTED_FEC02A5D),
         ):
             old = dict(abi=1, layout=producer, pypto_serving="tested", world_size=8)
             new = dict(old, layout=consumer)

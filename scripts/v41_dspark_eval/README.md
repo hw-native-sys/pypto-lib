@@ -43,6 +43,11 @@ measures the time between those returns, starting at the first submission
 for step zero. Fixed mode measures `run_duration`. Device wall time and
 the same-card gap use the existing hardware counters.
 
+Models with a single Engram window receive 264-byte rows. The uploader
+combines the 256 payload bytes and eight scale bytes for each checkpoint
+row before dispatch. Models with two windows keep their separate uploads.
+The projection and expert weight packs are unaffected by this input layout.
+
 ## Quick start and terminal logs
 
 The operator display and Markdown report default to Chinese. Use `--lang en`

@@ -71,6 +71,7 @@ ENGRAM_N_HEADS = 8
 ENGRAM_HASH_COLS = ENGRAM_HISTORY * ENGRAM_N_HEADS  # 24
 ENGRAM_HEAD_DIM = 256
 ENGRAM_SCALE_DIM = ENGRAM_HEAD_DIM // 32  # 8
+ENGRAM_ROW_BYTES = ENGRAM_HEAD_DIM + ENGRAM_SCALE_DIM
 
 CACHE_POOL_NAMES = (
     "window_cache_pool",
@@ -1416,6 +1417,7 @@ class ResidentDeviceEngram:
         world_size: int = WORLD_SIZE,
         zero_fill: bool = False,
         chunk_rows: int = 262_144,
+        packed: bool = False,
     ) -> None:
         validate_engram_tables(tables, mode="device-full")
         if world_size != WORLD_SIZE or chunk_rows <= 0:
@@ -1447,10 +1449,13 @@ class ResidentDeviceEngram:
                 f"source={'zero-fill' if zero_fill else 'real checkpoint'})",
             ),
         )
-        specs = (
-            DomainBufferSpec("engram_scales", (total_rows, ENGRAM_SCALE_DIM), DataType.UINT8),
-            DomainBufferSpec("engram_payload", (total_rows, ENGRAM_HEAD_DIM), DataType.UINT8),
-        )
+        if packed:
+            specs = (DomainBufferSpec("engram_payload", (total_rows, ENGRAM_ROW_BYTES), DataType.UINT8),)
+        else:
+            specs = (
+                DomainBufferSpec("engram_scales", (total_rows, ENGRAM_SCALE_DIM), DataType.UINT8),
+                DomainBufferSpec("engram_payload", (total_rows, ENGRAM_HEAD_DIM), DataType.UINT8),
+            )
         self._domain = worker.create_comm_domain(
             members=tuple(range(world_size)),
             buffers=specs,
@@ -1460,9 +1465,9 @@ class ResidentDeviceEngram:
         )
         t0 = time.perf_counter()
         try:
-            self.scales = self._domain.tensor("engram_scales")
+            self.scales = None if packed else self._domain.tensor("engram_scales")
             self.payload = self._domain.tensor("engram_payload")
-            self._populate(spans, chunk_rows=chunk_rows, total_8card_bytes=total_8card_bytes)
+            self._populate(spans, chunk_rows=chunk_rows, total_8card_bytes=total_8card_bytes, packed=packed)
         except BaseException:
             self.close()
             raise
@@ -1497,15 +1502,22 @@ class ResidentDeviceEngram:
         *,
         chunk_rows: int,
         total_8card_bytes: int,
+        packed: bool = False,
     ) -> None:
         worker = self.worker._w
         started = time.perf_counter()
         source = LOG.text("合成零值", "Synthetic zeros") if spans is None else LOG.text("完整权重", "Checkpoint")
         upload = LOG.transfer("ENGRAM", total_8card_bytes, source, start_time=started)
-        for name, width, synthetic_byte in (
+        fields = (
             ("engram_payload", ENGRAM_HEAD_DIM, 0),
             ("engram_scales", ENGRAM_SCALE_DIM, 127),
-        ):
+        )
+        # Both ABIs read the same checkpoint. The packed ABI interleaves the
+        # payload and scales in the staging buffer before one copy per chunk.
+        groups = (fields,) if packed else tuple((field,) for field in fields)
+        for columns in groups:
+            name = columns[0][0]
+            width = sum(size for _, size, _ in columns)
             # One buffer per shard is reused only after each synchronous transfer completes.
             targets = [_resolve_domain_buffer(self._domain, rank, name) for rank in range(self.world_size)]
             with ExitStack() as buffers:
@@ -1517,33 +1529,43 @@ class ResidentDeviceEngram:
 
                 def upload_shard(shard: int) -> None:
                     buf = staging[shard]
-                    data = buf.shm.buf
+                    data = np.ndarray((chunk_rows, width), dtype=np.uint8, buffer=buf.shm.buf)
+                    # Split windows support reading directly into shared memory.
+                    # Packed windows reuse one contiguous scratch array per shard.
+                    scratch = np.empty(chunk_rows * ENGRAM_HEAD_DIM, np.uint8) if packed else data.reshape(-1)
                     peers = range(shard, self.world_size, self.group_size)
                     first_row = shard * self.shard_rows
-                    if spans is None:
-                        data[:chunk_rows * width] = bytes([synthetic_byte]) * (chunk_rows * width)
                     for slot, layer in enumerate(ENGRAM_LAYER_IDS):
                         label = f"{source}  ·  {name}  ·  L{layer}"
                         with ExitStack() as files:
-                            stream = None
-                            if spans is not None:
-                                path, base, rows = spans[name][slot]
-                                stream = files.enter_context(path.open("rb", buffering=0))
-                                stream.seek(base + first_row * width)
+                            sources = []
+                            start = 0
+                            for field, stride, synthetic_byte in columns:
+                                dest = data[:, start:start + stride]
+                                if spans is None:
+                                    dest.fill(synthetic_byte)
+                                else:
+                                    path, base, rows = spans[field][slot]
+                                    stream = files.enter_context(path.open("rb", buffering=0))
+                                    stream.seek(base + first_row * stride)
+                                    sources.append((stream, path, rows, dest))
+                                start += stride
                             for offset in range(0, self.shard_rows, chunk_rows):
                                 count = min(chunk_rows, self.shard_rows - offset)
                                 size = count * width
-                                if stream is not None:
-                                    valid = max(0, min(count, rows - first_row - offset)) * width
+                                for stream, path, rows, dest in sources:
+                                    stride = dest.shape[1]
+                                    valid = max(0, min(count, rows - first_row - offset)) * stride
                                     received = 0
                                     while received < valid:
-                                        n = stream.readinto(data[received:valid])
+                                        n = stream.readinto(scratch[received:valid])
                                         if not n:
                                             raise EOFError(f"Truncated Engram layer {layer} in {path}")
                                         received += n
                                     # Both layers have the same physical stride, but distinct real row counts.
-                                    if valid < size:
-                                        data[valid:size] = bytes(size - valid)
+                                    scratch[valid:count * stride].fill(0)
+                                    if packed:
+                                        dest[:count] = scratch[:count * stride].reshape(count, stride)
                                 dst = (slot * self.shard_rows + offset) * width
                                 for rank in peers:
                                     worker.copy_to(targets[rank], buf, dst_offset=dst, nbytes=size)
@@ -1587,7 +1609,8 @@ def _test_engram_upload() -> None:
         spans[name], expected[name] = [], []
         for slot, count in enumerate((32, 38)):
             path = Path(f"{name}.{slot}")
-            raw = b"".join(bytes([1 + slot * 50 + row]) * width for row in range(count))
+            seed = 1 if name == "engram_payload" else 128
+            raw = b"".join(bytes([seed + slot * 50 + row]) * width for row in range(count))
             files[path] = b"prefix" + raw + b"trailing bytes"
             spans[name].append((path, 6, count))
             expected[name].append(raw.ljust(WORLD_SIZE * rows * width, b"\0"))
@@ -1598,8 +1621,9 @@ def _test_engram_upload() -> None:
     with patch.object(os, "geteuid", return_value=-1), patch.object(os, "access", return_value=False):
         assert file_page_cache_pct(Path(__file__)) is None
 
-    for synthetic in (False, True):
-        targets = [{k: bytearray([255]) * (2 * rows * width) for k, width in widths.items()}
+    for packed, synthetic in ((False, False), (False, True), (True, False), (True, True)):
+        output = {"engram_payload": ENGRAM_ROW_BYTES} if packed else widths
+        targets = [{k: bytearray([255]) * (2 * rows * width) for k, width in output.items()}
                    for _ in range(WORLD_SIZE)]
         released = []
         worker = SimpleNamespace(
@@ -1614,15 +1638,21 @@ def _test_engram_upload() -> None:
         resident._domain = SimpleNamespace(_native=SimpleNamespace(contexts=contexts))
         total = 2 * WORLD_SIZE * rows * sum(widths.values())
         with patch.object(Path, "open", lambda path, *a, **kw: ShortReader(files[path])), patch.object(LOG, "progress"):
-            resident._populate(None if synthetic else spans, chunk_rows=3, total_8card_bytes=total)
-        assert len(released) == 2 * WORLD_SIZE
+            resident._populate(None if synthetic else spans, chunk_rows=3, total_8card_bytes=total, packed=packed)
+        assert len(released) == len(output) * WORLD_SIZE
         for rank, target in enumerate(targets):
+            columns = {}
             for name, width in widths.items():
                 size = rows * width
                 reference = b"".join(bank[rank * size:(rank + 1) * size] for bank in expected[name])
                 if synthetic:
                     reference = bytes([127 if name == "engram_scales" else 0]) * (2 * size)
-                assert target[name] == reference, (rank, name, synthetic)
+                columns[name] = reference
+            if packed:
+                combined = b"".join(columns[key][i * width:(i + 1) * width]
+                                    for i in range(rows * 2) for key, width in widths.items())
+                columns = {"engram_payload": combined}
+            assert target == columns, (rank, packed, synthetic)
 
 
 @contextmanager
@@ -1633,12 +1663,16 @@ def open_engram_domain(
     *,
     world_size: int = WORLD_SIZE,
     zero_fill: bool = False,
+    packed: bool = False,
 ):
-    """Context manager yielding ``(engram_scales, engram_payload, telemetry_dict)``."""
+    """Yield scales, payload and telemetry. Packed rows have no separate scales tensor."""
     if world_size != WORLD_SIZE:
         raise ValueError(f"Engram requires {WORLD_SIZE} physical ranks")
+    if packed and tables.mode != "device-full":
+        raise ValueError("Packed Engram rows require device-full windows")
     if tables.mode == "device-full":
-        engram = ResidentDeviceEngram(worker, model_dir, tables, world_size=world_size, zero_fill=zero_fill)
+        engram = ResidentDeviceEngram(worker, model_dir, tables, world_size=world_size, zero_fill=zero_fill,
+                                      packed=packed)
         try:
             yield engram.scales, engram.payload, engram.telemetry
         finally:

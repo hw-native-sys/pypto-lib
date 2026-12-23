@@ -42,6 +42,7 @@ from scripts.v41_dspark_eval.data_io import (
     ENGRAM_MODES,
     ENGRAM_HEAD_DIM,
     ENGRAM_SCALE_DIM,
+    ENGRAM_ROW_BYTES,
     ENGRAM_LAYER_ROWS,
     engram_hash_identity,
     validate_engram_inputs,
@@ -1027,6 +1028,24 @@ def _adapt_count_abi(source: bytes, model: bytes, *, uniform_counts: bool = Fals
     return text.encode()
 
 
+def _adapt_engram_entry(source: bytes, model: bytes) -> bytes:
+    """Match the two evaluation signatures to the model's distributed Engram windows."""
+    body, = [node for node in ast.parse(model).body
+             if isinstance(node, ast.FunctionDef) and node.name == "_decode_fwd_dspark_body"]
+    windows = [param.arg for param in body.args.args
+               if param.arg.startswith("engram_") and ast.unparse(param.annotation) == "pld.DistributedTensor"]
+    if windows == ["engram_scales", "engram_payload"]:
+        return source
+    if windows != ["engram_payload"] or b"TARGET_FWD_ENGRAM_ROW_BYTES" not in model:
+        raise ValueError(f"Unknown distributed Engram ABI: {windows}")
+    decl = b"    engram_scales: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 8], pl.UINT8],\n"
+    width = b"engram_payload: pld.DistributedTensor[[2 * TARGET_FWD_ENGRAM_SHARD_ROWS, 256],"
+    if source.count(decl) != 2 or source.count(width) != 2 or source.count(b"engram_scales, engram_payload,") != 2:
+        raise ValueError("Unexpected DSpark Engram entry")
+    source = source.replace(decl, b"").replace(b"engram_scales, engram_payload,", b"engram_payload,")
+    return source.replace(width, width.replace(b"256", str(ENGRAM_ROW_BYTES).encode()))
+
+
 def _entry_source(*, uniform_counts: bool = False) -> bytes:
     """Specialize the driver's draft output to its allocated capacity in tracking builds."""
     source = Path(__file__).with_name("entries.py").read_bytes()
@@ -1043,7 +1062,9 @@ def _entry_source(*, uniform_counts: bool = False) -> bytes:
 
     source = source.replace(dim, b"DECODE_BATCH, DRAFT_DSPARK_QUERY_WIDTH").replace(bind, b"")
     model = repo_root() / "models/deepseek_v4_1_flash/decode_fwd_dspark.py"
-    return _adapt_count_abi(source, model.read_bytes(), uniform_counts=uniform_counts)
+    model_source = model.read_bytes()
+    source = _adapt_engram_entry(source, model_source)
+    return _adapt_count_abi(source, model_source, uniform_counts=uniform_counts)
 
 
 def _compile_entries(artifact_dir: Path, *, uniform_counts: bool = False):
@@ -1153,7 +1174,12 @@ def validate_artifact(
     # Verify the actual external window ABI as well as the case key. Neither
     # shape can be inferred from the checkpoint's per-head vocabulary size.
     by_name = {item["name"]: item for item in metadata}
-    for name, width in (("engram_payload", ENGRAM_HEAD_DIM), ("engram_scales", ENGRAM_SCALE_DIM)):
+    windows = {"engram_payload": ENGRAM_HEAD_DIM, "engram_scales": ENGRAM_SCALE_DIM}
+    if b"engram_scales:" not in _entry_source():
+        if "engram_scales" in by_name:
+            raise ValueError(f"Stale split Engram windows at {artifact_dir}")
+        windows = {"engram_payload": ENGRAM_ROW_BYTES}
+    for name, width in windows.items():
         meta = by_name.get(name, {})
         if meta.get("shape") != [len(ENGRAM_LAYER_ROWS) * cfg.engram_shard_rows, width] or meta.get("dtype") != "uint8":
             raise ValueError(f"Incorrect full Engram window for {name} at {artifact_dir}. Rerun prepare.")
@@ -1933,6 +1959,7 @@ class StandaloneDSparkSession:
                 open_engram_domain(
                     self.worker, self.model_dir, self.engram_tables,
                     world_size=WORLD_SIZE, zero_fill=self.zero_engram,
+                    packed="engram_scales" not in self.param_names,
                 )
             )
         self.telemetry["engram"] = eng_tel

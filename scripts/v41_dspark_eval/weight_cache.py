@@ -41,6 +41,10 @@ _SHARED_5623019E = "c7a28e62cbef7c52191916736f7efd46d838f2bf5158b6e56e8ea7539fdd
 _SHARED_E269E776 = "146fb7d39b7c7df81722fcff21b35e83deb09eb28b68d0d2b4ad2512e9727e86"
 _ROUTED_5623019E = "d8eb508ef970f0b501e337fa212ec1ac94fe2a916234cc00adea21833f4d9b1e"
 _ROUTED_E269E776 = "a23721d247d081fae68c4babe890fd21adc3174e84630e9a7c129f5f9dce60ab"
+# The new Engram row layout is assembled from checkpoint slices at upload.
+# The cached projection, expert packing, and Decode topology are unchanged.
+_SHARED_FEC02A5D = "ed76d3008890b6bf402744fd0dea5fa51477076ee31c243a61694223ba5b8196"
+_ROUTED_FEC02A5D = "0e5ad304d04ac55cf46f0adc214301f6612bd5e6a15c9e777d261b542bd7b186"
 _GENERATION = ".generation-"
 _PACKERS = {
     False: (io.prepack_shared_backbone, io._pack_target_engram_weights),
@@ -110,8 +114,9 @@ def _compatible_contract(saved: object, current: dict, *, routed: bool) -> bool:
     if saved == current:
         return True
     if routed:
-        return current["layout"] == _ROUTED_E269E776 and saved == dict(current, layout=_ROUTED_5623019E)
-    return (current["layout"] in (_SHARED_5B9CB874, _SHARED_5623019E, _SHARED_E269E776)
+        return (current["layout"] in (_ROUTED_E269E776, _ROUTED_FEC02A5D)
+                and saved == dict(current, layout=_ROUTED_5623019E))
+    return (current["layout"] in (_SHARED_5B9CB874, _SHARED_5623019E, _SHARED_E269E776, _SHARED_FEC02A5D)
             and saved == dict(current, layout=_SHARED_4C1CEBCC))
 
 
