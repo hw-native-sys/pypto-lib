@@ -31,7 +31,9 @@ from config import (
     FLASH as M, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN,
     ORI_BLOCKS_DYN, TABLE_DYN, T_DYN, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
-from compressor import C1A_PROJ_M_TILE, C1A_PROJ_N_TILE, c1a_compressor_project, c1a_compressor_publish
+from compressor import (
+    C1A_PROJ_K_TILE, C1A_PROJ_M_GROUP, C1A_PROJ_M_TILE, PROJ_NARROW_N, c1a_compressor_project, c1a_compressor_publish,
+)
 
 # model config
 LOCAL_H = M.num_attention_heads
@@ -112,8 +114,8 @@ def decode_c1a_full(
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_project(
         x_norm, compressor_wkv, projected, num_tokens,
-        m_tile=C1A_PROJ_M_TILE, n_tile=C1A_PROJ_N_TILE,
-        weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+        m_tile=C1A_PROJ_M_TILE, n_tile=PROJ_NARROW_N, k_tile=C1A_PROJ_K_TILE,
+        m_group=C1A_PROJ_M_GROUP, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
     latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_publish(
