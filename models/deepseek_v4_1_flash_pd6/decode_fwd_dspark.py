@@ -598,7 +598,11 @@ def l2_decode_fwd_dspark_kernel(
     rank: pl.Scalar[pl.INT32],
 ) -> None:
     """Bind rank-local launch counts for the Engram-disabled PD6 serving graph."""
-    pl.static_assert(EP_SIZE == 8 and LM_HEAD_TP_SIZE == 1 and TARGET_ROWS == 60 and PADDED_ROWS == 64, "Expected EP8 TP1 and 60 rows padded to 64")
+    pl.static_assert(EP_SIZE == 8 and LM_HEAD_TP_SIZE == 1, "Expected EP8 TP1")
+    pl.static_assert(
+        (ROWS == 4 and DECODE_BATCH == 8) or (ROWS == 6 and DECODE_BATCH == 10),
+        "Expected K3 B8 or K5 B10",
+    )
     pl.static_assert(TARGET_FWD_WEIGHT_BANK_SIZE == 40 and DRAFT_WEIGHT_BANK_SIZE == 3, "Expected full banks")
     pl.static_assert(TARGET_FWD_N_LOCAL_EXPERTS == 48 and DRAFT_N_LOCAL_EXPERTS == 16, "Expected EP8 weights")
     _decode_fwd_dspark_body(

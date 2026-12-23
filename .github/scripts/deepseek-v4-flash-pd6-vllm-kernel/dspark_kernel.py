@@ -57,10 +57,13 @@ def load_dspark_kernel(
         # Require a separate pin for the graph that consumes address tables.
         if phase != "decode":
             raise ValueError("Native W13 is available only for A5 decode")
+        from pd6_geometry import serving_geometry
+
+        width, batch = serving_geometry()
         platform = "a5"
         request = {
             "model": "DeepseekV41ForCausalLM", "ranks": V41NativeW13.RANKS,
-            "cp_size": 1, "lm_head_tp_size": 1, "decode_batch": 10, "draft_tokens": 5,
+            "cp_size": 1, "lm_head_tp_size": 1, "decode_batch": batch, "draft_tokens": width,
             "engram_table_rows": [], "packed_routed_weights": False,
         }
     pointer = json.loads((directory / "kernel.json").read_text())

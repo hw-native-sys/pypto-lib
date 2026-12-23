@@ -2057,7 +2057,6 @@ inline constexpr uint32_t LANES = 64;
 inline constexpr uint32_t VOCAB = 129280;
 inline constexpr uint32_t MARKOV_RANK = 256;
 inline constexpr uint32_t POOL_SLOTS = 65;
-inline constexpr uint32_t QUERY_WIDTH = 5;
 inline constexpr uint64_t SEED_OFFSET = 1000000007ULL;
 inline constexpr int64_t POSITION_STEP = 10000019LL;
 
@@ -2137,7 +2136,8 @@ __aicore__ inline void sample_publish_gather_ub(
     __gm__ float* prob_pool,
     __gm__ uint16_t* next_emb,
     uint32_t row,
-    uint32_t step) {
+    uint32_t step,
+    uint32_t query_width) {
     __ubuf__ Ub* ub_ptr = reinterpret_cast<__ubuf__ Ub*>(0);
     __ubuf__ Ub& ub = *ub_ptr;
 
@@ -2153,7 +2153,7 @@ __aicore__ inline void sample_publish_gather_ub(
         set_flag(PIPE_V, PIPE_MTE3, idx_ready);
         wait_flag(PIPE_V, PIPE_MTE3, idx_ready);
         topk_select_ascend_fp32::pto_store_dynamic_notalloc<int32_t, TOPK>(
-            index_pool + (static_cast<uint32_t>(slot) * QUERY_WIDTH + step) * TOPK,
+            index_pool + (static_cast<uint32_t>(slot) * query_width + step) * TOPK,
             reinterpret_cast<__ubuf__ int32_t*>(ub.candidate_index),
             TOPK);
     }
@@ -2175,7 +2175,7 @@ __aicore__ inline void sample_publish_gather_ub(
     wait_flag(PIPE_V, PIPE_MTE3, event_t(1));
     if (write_pool) {
         topk_select_ascend_fp32::pto_store_dynamic_notalloc<float, TOPK>(
-            prob_pool + (static_cast<uint32_t>(slot) * QUERY_WIDTH + step) * TOPK,
+            prob_pool + (static_cast<uint32_t>(slot) * query_width + step) * TOPK,
             logs,
             TOPK);
     }
@@ -2203,19 +2203,19 @@ __aicore__ inline void sample_publish_gather_ub(
         }
         if (left >= TOPK) left = TOPK - 1u;
         sampled_token = static_cast<int32_t>(ub.candidate_index[left]);
-        write_gm_bypass(tokens + row * QUERY_WIDTH + step, sampled_token);
+        write_gm_bypass(tokens + row * query_width + step, sampled_token);
         if (write_pool) {
-            write_gm_bypass(token_pool + static_cast<uint32_t>(slot) * QUERY_WIDTH + step, sampled_token);
+            write_gm_bypass(token_pool + static_cast<uint32_t>(slot) * query_width + step, sampled_token);
         }
     } else {
-        sampled_token = read_gm_coherent(tokens + row * QUERY_WIDTH + step);
+        sampled_token = read_gm_coherent(tokens + row * query_width + step);
         if (write_pool) {
-            write_gm_bypass(token_pool + static_cast<uint32_t>(slot) * QUERY_WIDTH + step, sampled_token);
+            write_gm_bypass(token_pool + static_cast<uint32_t>(slot) * query_width + step, sampled_token);
         }
     }
 
     // Fused next-step W1 embedding gather (512B, L2-warm NormalFirstVictim for immediate W2 read).
-    if (step + 1u < QUERY_WIDTH) {
+    if (step + 1u < query_width) {
         if (sampled_token >= 0 && sampled_token < static_cast<int32_t>(VOCAB)) {
             topk_select_ascend_fp32::pto_load_dynamic<uint16_t, MARKOV_RANK>(
                 emb_ub, w1 + static_cast<uint64_t>(sampled_token) * MARKOV_RANK, MARKOV_RANK);
@@ -2241,9 +2241,10 @@ static __aicore__ __attribute__((noinline)) void run_direct(__gm__ int64_t* args
 
     const uint32_t row = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
+    const uint32_t query_width = static_cast<uint32_t>(args[19]);
 
     RowArgs r;
-    r.row_in = sampling_data<float>(args, 0) + (row * QUERY_WIDTH + step) * VOCAB;
+    r.row_in = sampling_data<float>(args, 0) + (row * query_width + step) * VOCAB;
     r.row_out_value = nullptr;
     r.row_out_index = nullptr;
     r.output_idx_offset = 0;
@@ -2271,7 +2272,7 @@ static __aicore__ __attribute__((noinline)) void run_direct(__gm__ int64_t* args
         sampling_data<float>(args, 12),    // prob_pool
         sampling_data<uint16_t>(args, 13), // next_emb
         row,
-        step);
+        step, query_width);
 }
 
 static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args) {
@@ -2279,6 +2280,7 @@ static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args)
 
     const uint32_t worker = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
+    const uint32_t query_width = static_cast<uint32_t>(args[19]);
     const uint32_t shards = static_cast<uint32_t>(args[17]);
     const uint32_t row = worker / shards;
     const uint32_t shard = worker % shards;
@@ -2286,7 +2288,7 @@ static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args)
     const uint32_t shard_offset = shard * shard_len;
 
     RowArgs r;
-    r.row_in = sampling_data<float>(args, 0) + (row * QUERY_WIDTH + step) * VOCAB + shard_offset;
+    r.row_in = sampling_data<float>(args, 0) + (row * query_width + step) * VOCAB + shard_offset;
     r.row_out_value = sampling_data<float>(args, 14) + worker * TOPK;
     r.row_out_index = sampling_data<int32_t>(args, 15) + worker * TOPK;
     r.output_idx_offset = static_cast<int32_t>(shard_offset);
@@ -2305,6 +2307,7 @@ static __aicore__ __attribute__((noinline)) void run_merge(__gm__ int64_t* args)
 
     const uint32_t row = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
+    const uint32_t query_width = static_cast<uint32_t>(args[19]);
     const uint32_t shards = static_cast<uint32_t>(args[17]);
     const uint32_t total_cand = shards * TOPK;
 
@@ -2328,7 +2331,7 @@ static __aicore__ __attribute__((noinline)) void run_merge(__gm__ int64_t* args)
         sampling_data<float>(args, 12),    // prob_pool
         sampling_data<uint16_t>(args, 13), // next_emb
         row,
-        step);
+        step, query_width);
 }
 
 }  // namespace markov_fused

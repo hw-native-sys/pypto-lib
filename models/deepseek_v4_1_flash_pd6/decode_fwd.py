@@ -107,11 +107,12 @@ PANEL_ROWS = FP4_PANEL_ROWS if PACK_ROUTED_WEIGHTS else 1
 WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 NATIVE_W13 = _shape_options.routed_w13_layout == "native_w13"
 if NATIVE_W13 and (
-    (EP_SIZE, C.CP_SIZE, LM_HEAD_TP_SIZE, C.DECODE_BATCH, C.DECODE_SEQ) != (8, 1, 1, 10, 6)
-    or (WEIGHT_BANK_SIZE, N_LOCAL_EXPERTS, TOPK, MOE_TOKENS) != (40, 48, 6, 64)
+    (EP_SIZE, C.CP_SIZE, LM_HEAD_TP_SIZE) != (8, 1, 1)
+    or (C.DECODE_BATCH, C.DECODE_SEQ, MOE_TOKENS) not in ((8, 4, 32), (10, 6, 64))
+    or (WEIGHT_BANK_SIZE, N_LOCAL_EXPERTS, TOPK) != (40, 48, 6)
     or _shape_options.packed_routed_weights or PACK_ROUTED_WEIGHTS or _replay_shapes
 ):
-    raise ValueError("Native W13 requires full EP8/TP1/CP1 decode with 10 x 6 rows padded to 64 and unpanelled W2")
+    raise ValueError("Native W13 requires full EP8/TP1/CP1 decode with K3 B8 or K5 B10 and unpanelled W2")
 W1_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W3_PACKED_ROWS // PANEL_ROWS

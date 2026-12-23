@@ -24,9 +24,12 @@ def specialize(layout: str):
     """Set import-time geometry for both the compiler and the vLLM rank."""
     if layout not in LAYOUTS:
         raise ValueError(f"Unknown routed W13 layout {layout!r}")
+    from pd6_geometry import serving_geometry
+
+    width, batch = serving_geometry()
     argv = sys.argv
     try:
-        sys.argv = [argv[0], "--ep", "8", "--cp", "1", "--lm-head-tp", "1", "--decode-batch", "10"]
+        sys.argv = [argv[0], "--ep", "8", "--cp", "1", "--lm-head-tp", "1", "--decode-batch", str(batch)]
         import config as model
 
         if Path(model.__file__).resolve().parent != MODEL_DIR:
@@ -52,7 +55,7 @@ def specialize(layout: str):
     draft = fused.draft
     if (
         (model.EP_SIZE, model.CP_SIZE, model.LM_HEAD_TP_SIZE, model.DECODE_BATCH, model.DSPARK_SPEC_TOKENS)
-        != (8, 1, 1, 10, 5)
+        != (8, 1, 1, batch, width)
         or (target.WEIGHT_BANK_SIZE, target.N_LOCAL_EXPERTS) != (40, 48)
         or (draft.DRAFT_WEIGHT_BANK_SIZE, draft.N_LOCAL_EXPERTS) != (3, 16)
         or target.NATIVE_W13 != (layout == "native_w13")

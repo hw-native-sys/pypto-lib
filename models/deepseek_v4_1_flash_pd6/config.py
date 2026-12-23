@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from typing import Literal, Optional, Tuple
 
 import pypto.language as pl
+from pd6_geometry import draft_width
 
 CACHE_ROWS_DYN = pl.dynamic("CACHE_ROWS_DYN")
 
@@ -241,8 +242,8 @@ FLASH = DeepSeekV41Config(
 
 DECODE_BATCH = 16
 MAX_DECODE_BATCH = 256
-DECODE_SEQ = 6
-DSPARK_SPEC_TOKENS = DECODE_SEQ - 1
+DSPARK_SPEC_TOKENS = draft_width()
+DECODE_SEQ = DSPARK_SPEC_TOKENS + 1
 BLOCK_SIZE = 128
 C2A_STORAGE_ROWS = 64
 C1A_STORAGE_ROWS = 128
@@ -351,7 +352,7 @@ def _apply_runtime_decode_batch() -> None:
     if not 1 <= requested <= 64 and requested not in (128, MAX_DECODE_BATCH):
         raise ValueError(f"--decode-batch must be in [1, 64] or one of 128, {MAX_DECODE_BATCH}, got {requested}")
     if requested > 64:
-        raise ValueError("PD6 K5 sampling supports at most 64 requests")
+        raise ValueError("PD6 sampling supports at most 64 requests")
     max_tokens = requested * DECODE_SEQ
     moe_tokens = (max_tokens + 15) // 16 * 16
     globals()["DECODE_BATCH"] = requested

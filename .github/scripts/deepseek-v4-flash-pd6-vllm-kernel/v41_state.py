@@ -13,11 +13,12 @@ import json
 from pathlib import Path
 
 import torch
+from pd6_geometry import draft_width
 from v41_kv import CONTEXT, MAX_PROMPT, PAGE_SIZE, transfer_prompt
 
 VOCAB = 129280
 RANKS = 8
-ROWS = 6
+ROWS = draft_width() + 1
 
 
 def check_request(prompt, limit):

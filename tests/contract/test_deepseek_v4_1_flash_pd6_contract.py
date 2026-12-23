@@ -9,11 +9,14 @@
 """Check the A5 serving boundary in a fresh model specialization."""
 
 import ast
+import inspect
+import json
 from importlib.util import find_spec
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import unittest
 
 
@@ -25,12 +28,21 @@ ADAPTER = ROOT / ".github/scripts/deepseek-v4-flash-pd6-vllm-kernel"
 def test_pd6_serving_contract():
     # Other models also import top-level modules named config and decode_fwd.
     env = dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="0", ASCEND_RT_VISIBLE_DEVICES="-1")
-    subprocess.run([sys.executable, "-B", __file__], cwd=ROOT, env=env, check=True, timeout=180)
+    for width in ("3", "5"):
+        env.update(PYPTO_V41_DSPARK_K=width, PYPTO_V41_DECODE_BATCH="8" if width == "3" else "10")
+        subprocess.run([sys.executable, "-B", __file__], cwd=ROOT, env=env, check=True, timeout=180)
 
 
 if __name__ == "__main__":
     sys.path[:0] = [str(ADAPTER), str(MODEL), str(ROOT)]
+    from unittest.mock import patch
+
+    from pd6_geometry import serving_geometry
     from prepare_v41 import specialize
+
+    WIDTH = int(os.environ.get("PYPTO_V41_DSPARK_K", "5"))
+    BATCH = 8 if WIDTH == 3 else 10
+    ROWS = WIDTH + 1
 
     class PD6Contract(unittest.TestCase):
         def check_inputs(self, names):
@@ -46,6 +58,19 @@ if __name__ == "__main__":
             self.assertNotIn("forced_accept_counts", names)
             self.assertFalse(any(name.startswith("engram_") for name in names))
 
+        def test_profile_selection(self):
+            with patch.dict(os.environ):
+                os.environ.pop("PYPTO_V41_DECODE_BATCH", None)
+                os.environ.pop("PYPTO_V41_DSPARK_K", None)
+                self.assertEqual(serving_geometry(), (5, 10))
+                os.environ["PYPTO_V41_DSPARK_K"] = "4"
+                with self.assertRaisesRegex(ValueError, "must be 3 or 5"):
+                    serving_geometry()
+                os.environ["PYPTO_V41_DSPARK_K"] = str(WIDTH)
+                os.environ["PYPTO_V41_DECODE_BATCH"] = "10" if WIDTH == 3 else "8"
+                with self.assertRaisesRegex(ValueError, "requires"):
+                    specialize("native_w13")
+
         def test_source_signature(self):
             # The generic CPU job has Torch but no PyPTO compiler.
             tree = ast.parse((MODEL / "decode_fwd_dspark.py").read_text(encoding="utf-8"))
@@ -59,10 +84,35 @@ if __name__ == "__main__":
         def test_decode_inputs_and_outputs(self):
             model = specialize("native_w13")
             self.check_inputs(set(model.l2_decode_fwd_dspark_kernel.param_names))
-            self.assertEqual(model.ROWS, 6)
-            self.assertEqual(model.DECODE_BATCH, 10)
+            self.assertEqual(model.ROWS, ROWS)
+            self.assertEqual(model.DECODE_BATCH, BATCH)
+            params = inspect.signature(model.l2_decode_fwd_dspark_kernel._func).parameters
+            self.assertEqual(tuple(params["accepted_ids"].annotation.shape), (BATCH, ROWS))
+            self.assertEqual(tuple(params["accepted_counts"].annotation.shape), (BATCH,))
+            self.assertEqual(params["draft_ids"].annotation.shape[-1], WIDTH)
+            self.assertEqual(params["target_hidden_padded"].annotation.shape[0], 32 if WIDTH == 3 else 64)
+            with patch.dict(os.environ, PYPTO_V41_DSPARK_K="5" if WIDTH == 3 else "3",
+                            PYPTO_V41_DECODE_BATCH="10" if WIDTH == 3 else "8"):
+                with self.assertRaisesRegex(ValueError, "fresh process"):
+                    specialize("native_w13")
             self.assertEqual(model.draft.STATE_DRAFT_WRITE_START, 9)
             self.assertTrue(callable(model.engram_projection_codegen))
+
+        @unittest.skipUnless(find_spec("pypto"), "Kernel restore imports PyPTO")
+        def test_mismatched_graph_rejected_before_restore(self):
+            from dspark_kernel import load_dspark_kernel
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                request = {
+                    "model": "DeepseekV41ForCausalLM", "ranks": 8, "cp_size": 1, "lm_head_tp_size": 1,
+                    "decode_batch": BATCH, "draft_tokens": 5 if WIDTH == 3 else 3,
+                    "engram_table_rows": [], "packed_routed_weights": False,
+                }
+                pointer = root / "kernel.json"
+                pointer.write_text(json.dumps({"request": request}), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "Incompatible DSpark request layout"):
+                    load_dspark_kernel(root, root / "scratch", "decode", native_w13_sha256="test")
 
         @unittest.skipUnless(find_spec("pypto"), "KV quantization imports PyPTO")
         def test_compressed_rows_do_not_modify_borrowed_pages(self):
@@ -89,8 +139,10 @@ if __name__ == "__main__":
             from v41_state import accepted_tokens
 
             self.assertEqual(accepted_tokens(1, [7, -1, -1]), [7])
-            self.assertEqual(accepted_tokens(6, list(range(6))), list(range(6)))
-            for count in (0, 7):
+            for count in range(1, ROWS + 1):
+                tokens = list(range(count)) + [-1] * (ROWS - count)
+                self.assertEqual(accepted_tokens(count, tokens), list(range(count)))
+            for count in (0, ROWS + 1):
                 with self.assertRaises(ValueError):
                     accepted_tokens(count, list(range(7)))
 
