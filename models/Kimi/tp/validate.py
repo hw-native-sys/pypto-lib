@@ -23,14 +23,16 @@ from models.Kimi.tp.transport import run_pair
 
 def _case(pair, op, group, rows, width, rounds):
     r = pair.rank
-    count = 1 if op in ("gather", "exchange") else group
+    count = 1 if op in ("gather", "exchange", "all_reduce") else group
     # Each row and source slot has its own fingerprint. Generate expanded
     # inputs on-device so a long context does not need a host weight image.
     gen = torch.Generator().manual_seed(rows * 97 + group * 13 + width)
     data = torch.randn((2, count, min(rows, 37), width), generator=gen).bfloat16()
     other = data[1 - r]
     local = data[r]
-    if op in ("gather", "exchange"):
+    if op == "all_reduce":
+        truth = (local.float() + other.float()).bfloat16()
+    elif op in ("gather", "exchange"):
         truth = other.expand(group if op == "gather" else 1, -1, -1).clone()
         if op == "gather":
             truth[r] = local[0]
@@ -49,8 +51,8 @@ def _case(pair, op, group, rows, width, rounds):
         x = x.flatten(0, 1)
 
     def execute():
-        if op == "exchange":
-            return pair.exchange(x)
+        if op in ("exchange", "all_reduce"):
+            return getattr(pair, op)(x)
         return getattr(pair, op)(x, group)
 
     def check(actual):
@@ -67,7 +69,24 @@ def _case(pair, op, group, rows, width, rounds):
 
     name = f"{op}.tp{group}.m{rows}.n{width}"
     pair.barrier()
-    check(execute())
+    first = execute()
+    check(first)
+    pair.barrier()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=pair.stream):
+        repeated = execute()
+    pair.barrier()
+    x.neg_()
+    graph.replay()
+    pair.check()
+    if not torch.equal(repeated, -first):
+        raise AssertionError(f"{name} did not consume the changed input")
+    x.neg_()
+    graph.replay()
+    pair.check()
+    if not torch.equal(repeated.view(torch.int16), first.view(torch.int16)):
+        raise AssertionError(f"{name} is not bitwise repeatable")
+    del first, repeated, graph
     if not rounds:
         return {}
     actual, result = measure(pair, name, execute, rounds)
@@ -78,7 +97,8 @@ def _case(pair, op, group, rows, width, rounds):
 
 
 def _run(pair, sizes, rounds, output):
-    cases = [(kind, 2, 3, 192) for kind in ("gather", "scatter", "transpose", "exchange")]
+    cases = [(kind, 2, 3, 192) for kind in ("gather", "scatter", "transpose", "exchange", "all_reduce")]
+    cases += [("all_reduce", 2, rows, 7168) for rows in sizes]
     cases += [(kind, group, rows, 7168) for group in (8, 16) for rows in sizes for kind in ("gather", "scatter")]
     cases += [("transpose", 16, rows, 768) for rows in sizes]
     results = []
@@ -93,7 +113,7 @@ def _run(pair, sizes, rounds, output):
         torch.testing.assert_close(y.cpu(), torch.full((n,), 2 - pair.rank, dtype=torch.uint8))
     pair.barrier()
     if pair.rank == 0:
-        print(f"PASS {len(cases)} BF16 cases and 3 byte exchanges", flush=True)
+        print(f"PASS {len(cases)} BF16 eager, changed-input and bitwise replay checks, 3 byte exchanges", flush=True)
         if output:
             output.write_text(json.dumps(results, indent=2))
 

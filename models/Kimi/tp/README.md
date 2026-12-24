@@ -1,22 +1,43 @@
-# Kimi K3.1 two-device tensor-parallel transport
+# Kimi K3.1 tensor-parallel communication
 
-The CCE Vector kernel moves real data through two mapped Simpler A5
-communication windows. It implements row AllGather, BF16 ReduceScatter,
-packed AllToAll and a same-sized byte exchange for CP and other peers.
-All calls use one ordered stream per rank. Use identical operation order,
-shape and group size on both ranks. Keep graphs, inputs and the window
-alive until both streams have completed. A failed rank invalidates the pair.
+The two-device harness moves real activations on Ascend 950. Both ranks
+must issue the same operations in the same order with matching shapes,
+on the stream that owns their `Pair`. Keep the pair, input tensors and
+captured graphs alive until both streams finish. A transport error
+invalidates the pair.
+
+## Operations
+
+| Call | Input on each rank | Output on each rank | Arithmetic |
+| --- | --- | --- | --- |
+| `gather(x, P)` | [S, D] | [P × S, D] | Copy |
+| `scatter(x, P)` | [P × S, D] | [S, D] | Sum in FP32, round once to BF16 |
+| `transpose(x, P)` | [P, S, D] | [P × S, D] | Copy prepacked destination blocks |
+| `all_reduce(x)` | [S, D] | [S, D] | Sum two BF16 inputs in FP32 and round to BF16 |
+| `exchange(x)` | Contiguous tensor | Same shape | Copy from the other rank |
+
+HCCL provides rank discovery, channel allocation and memory registration.
+The transport uses UB_CTP. CCU programs submit remote writes and local
+copies for short messages. For larger transfers, Vector workers issue
+batched Ascend C writes over the channels discovered on the two devices.
+The reduction runs on Vector cores in a fixed order. CP exchange uses
+the mapped Simpler windows, which also handle transfers outside the CCU
+loop limits. The mapped control words protect the reuse of each window.
+The TP communicator is separate from the Simpler communicator.
+Each batch writes disjoint ranges. The final write waits for the earlier
+writes on the same channel and produces the completion record. The sender
+waits for this record before signalling the peer.
+
+`borrow_gather` is reserved for fused KDA Decode. It lends the registered
+receive buffer for the immediate consumer on the same stream. A later
+collective may overwrite the buffer. The public collectives above return
+independent output tensors.
 
 ## Workload
 
 For a logical group of size P and B bytes per destination, each physical
-rank writes and receives exactly (P - 1) B bytes of tensor payload. This
-excludes control words, protocol headers and physical link overhead. Every
-worker also signals two 32-bit words to its peer and polls local memory.
-The worker cap is the smaller Vector allocation on the two devices, up to
-64. A device-resident generation advances on each invocation, including
-graph replay. Each worker waits for peer entry before reusing a region and
-for completion of peer writes before consuming the matching stripe.
+rank sends and receives (P - 1) × B bytes of tensor payload. The count
+excludes notifications, protocol headers and local copies.
 
 With P = 2, the results are exact two-rank collectives. For P = 8 or 16,
 slots 0 and 1 belong to physical ranks 0 and 1. Each rank sends its other
@@ -39,10 +60,19 @@ S is the local number of rows. At DSpark width eight, S = 8R for R
 requests per rank. With TP16 and CP2, a prefill of 102400 tokens has
 S = 3200. The window must fit the maximum payload of one collective.
 
+## Physical process groups
+
+`groups.AttentionGroups` borrows existing HCCL input TP and output TP
+process groups, plus an optional CP2 process group. These groups follow
+the deployed rank layout and use PyTorch collectives. Their members
+provide distinct inputs. The caller owns initialization and teardown.
+Use this interface separately from the two-device volume experiment.
+
 ## Validation
 
-Use a matched Simpler checkout and its A5 onboard host runtime. By
-default the loader uses the host_build_graph library under SIMPLER_ROOT.
+Build with CANN 9.3 headers that expose `hcomm::ccu` and `asc::asccomm`
+(tested with weekly-20261223.01). Use a matched Simpler checkout and
+its A5 onboard host runtime. By default the loader uses the host_build_graph library under SIMPLER_ROOT.
 KIMI_HOST_RUNTIME can select an equivalent build with the same
 communication ABI. Load the compiler's matching C++ runtime before
 importing Torch. Use a torch_npu build compatible with CANN and with
@@ -59,6 +89,8 @@ python -m models.Kimi.tp.validate --device "$TASK_DEVICE" \
 ```
 
 Both devices check all output slots against an independent source map.
+The validation includes fractional BF16 inputs, graph replay with changed
+inputs, bitwise replay after restoring the inputs and byte exchange.
 The optional benchmark captures one graph per shape. A 32-byte exchange
 before each interval aligns the ranks outside timing. After ten warmups,
 take the maximum across ranks in each round and the median of these
