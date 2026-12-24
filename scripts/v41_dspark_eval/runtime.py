@@ -2470,6 +2470,10 @@ def _test_runtime() -> None:
         (compiled / "distributed_meta.json").touch()
         (compiled / "orchestration/host_orch.py").touch()
         (root / "ready.txt").write_text(f"OK {cfg.artifact_case_key}\n", encoding="utf-8")
+        # Exercise the external window ABI of the selected model, including packed rows.
+        windows = [("engram_payload", 264)]
+        if b"engram_scales:" in _entry_source():
+            windows = [("engram_payload", 256), ("engram_scales", 8)]
         manifest = {
             "format": _ARTIFACT_FORMAT, "entry_name": _entry_name(cfg), "config": cfg16.to_dict(),
             "build_pins": pinned_sources(*_BUILD_INPUTS),
@@ -2487,8 +2491,7 @@ def _test_runtime() -> None:
                 {"name": "mtp_confidence_pool", "shape": [8, 195], "dtype": "fp32"},
                 {"name": "mtp_logprobs_index_pool", "shape": [8, 195, 1024], "dtype": "int32"},
                 {"name": "mtp_logprobs_pool", "shape": [8, 195, 1024], "dtype": "fp32"},
-                {"name": "engram_payload", "shape": [96_004_172, 256], "dtype": "uint8"},
-                {"name": "engram_scales", "shape": [96_004_172, 8], "dtype": "uint8"},
+                *({"name": name, "shape": [96_004_172, width], "dtype": "uint8"} for name, width in windows),
             ],
         }
         manifest["param_names"] = [item["name"] for item in manifest["param_meta"]]
@@ -2522,13 +2525,13 @@ def _test_runtime() -> None:
                 archive.write_bytes(b"unverified")
                 import_site_program(output.parent / "bad", cfg, optimize_host_orch=True)
                 check.assertFalse((output.parent / "bad").exists())
-        for param in manifest["param_meta"][:-2]:
+        for param in manifest["param_meta"][:-len(windows)]:
             param["shape"][1] += 1
             save_json(root / "manifest.json", manifest)
             with check.assertRaisesRegex(ValueError, "native"):
                 validate_artifact(root, cfg)
             param["shape"][1] -= 1
-        for param in manifest["param_meta"][-2:]:
+        for param in manifest["param_meta"][-len(windows):]:
             param["shape"][0] = 8_000_000
             save_json(root / "manifest.json", manifest)
             with check.assertRaisesRegex(ValueError, "Engram window"):
