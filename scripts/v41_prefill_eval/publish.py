@@ -353,6 +353,30 @@ def update(state, body, create, *, links=None):
     return f"https://github.com/{REPO}/pull/{PR}#issuecomment-{number}"
 
 
+def overnight_period(work, pins, now):
+    """Verify the original dated receipts of a manual run that finished after midnight."""
+    folders = [work / ("pypto-real-4k" if size == 4096 else f"pypto-real-{size}") for size in SIZES]
+    folders += [work / "natural" / "pypto-real-4k", work / "natural" / "real-di" / "real-4096"]
+    start, end, ids = [], [], set()
+    for folder in folders:
+        path = folder / "task-status"
+        task = (folder / "task-id").read_text().strip()
+        require(re.fullmatch(r"task_\d{8}_\d{6}_\d+", task) and task not in ids
+                and path.read_text().strip() == "completed (exit=0)", "Invalid task receipt")
+        ids.add(task)
+        stamp = datetime.strptime(task[5:20], "%Y%m%d_%H%M%S").replace(tzinfo=BEIJING)
+        finish = datetime.fromtimestamp(path.stat().st_mtime, BEIJING)
+        require(stamp <= finish <= now, "Invalid task period")
+        start.append(stamp)
+        end.append(finish)
+    first, last = min(start), max(end)
+    require(first.date().isoformat() == pins["date"] and last.date() == now.date() and first.date() < last.date()
+            and (now - first).total_seconds() <= 12 * 3600, "Refusing stale Prefill measurements")
+    checked = datetime.fromtimestamp((work / "accuracy.json").stat().st_mtime, BEIJING)
+    require(max(end[-2:]) <= checked <= now, "Accuracy is not from this run")
+    return f"{first:%Y-%m-%d %H:%M} 至 {last:%Y-%m-%d %H:%M}"
+
+
 def publish(work: Path, state: Path, *, create=False, upload_only=False):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "publish.lock").open("a") as lock:
@@ -362,20 +386,32 @@ def publish(work: Path, state: Path, *, create=False, upload_only=False):
             not pins.get("local_comparison") and "comparison_arm" not in pins,
             "Local comparisons cannot update the daily comment",
         )
-        today = datetime.now(BEIJING).date().isoformat()
+        now = datetime.now(BEIJING)
+        today = now.date().isoformat()
+        period = pins["date"]
+        if period != today and upload_only:
+            period = overnight_period(work, pins, now)
         require(
-            pins["date"] == today
+            (pins["date"] == today or period != pins["date"])
             and all(
                 datetime.fromtimestamp((work / name).stat().st_mtime, BEIJING).date().isoformat() == today
-                for name in REPORTS
+                for name in REPORTS if period == pins["date"] or name != "accuracy.json"
             ),
             "Refusing to publish stale prefill measurements",
         )
         body = render(work)
         files = artifacts(work)
 
+        if period != pins["date"]:
+            body = body.replace(f" · {pins['date']} · 8 × A5", f" · {period} · 8 × A5", 1)
+            require(period in body, "Missing Prefill dates")
+            report = files["report.md"].decode().replace(pins["date"] + " 北京时间", period + " 北京时间", 1)
+            require(period in report, "Missing Prefill report dates")
+            files["report.md"] = report.encode()
+            (work / "publication/report.md").write_bytes(files["report.md"])
+
         def linked():
-            revision = upload(state, files, FORK, pins["date"])
+            revision = upload(state, files, FORK, today)
             comment = attach(body, work, revision)
             (work / "publication/comment.md").write_text(comment + "\n")
             return comment

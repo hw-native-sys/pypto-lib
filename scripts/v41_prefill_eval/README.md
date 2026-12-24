@@ -260,7 +260,10 @@ The publisher writes immutable revision links to the report, terminal
 log, ZIP and six individual Perfetto views after a verified push to
 `reports/pr-2198-prefill` in the fork. To upload the attachments and
 write the linked comment to `publication/comment.md` without changing
-the installed comment, use `--upload --state "$STATE"`.
+the installed comment, use `--upload --state "$STATE"`. For an overnight
+manual upload, all seven original task receipts must match one run of at
+most twelve hours. The last task and the timing reports must finish on
+the day of publication. The title shows both dates.
 
 The selected model determines whether Engram stores separate payload and
 scale windows or one packed 264-byte row. Both layouts retain the same

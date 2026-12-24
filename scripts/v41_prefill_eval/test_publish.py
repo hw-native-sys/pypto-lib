@@ -286,6 +286,29 @@ class PrefillPublication(unittest.TestCase):
         self.enterContext(patch.object(publish, "upload", return_value="b" * 40))
         return publish.attach(publish.render(self.work), self.work, "b" * 40)
 
+    def test_overnight_manual_upload_requires_a_fresh_completion(self):
+        with TemporaryDirectory() as directory:
+            work = Path(directory)
+            now = datetime(2026, 12, 25, 1, tzinfo=publish.BEIJING)
+            names = ["pypto-real-" + size for size in ("2048", "4k", "8192", "16384", "32768")]
+            names += ["natural/pypto-real-4k", "natural/real-di/real-4096"]
+            for i, name in enumerate(names):
+                folder = work / name
+                folder.mkdir(parents=True)
+                (folder / "task-id").write_text(f"task_20261224_230000_{i}")
+                status = folder / "task-status"
+                status.write_text("completed (exit=0)")
+                os.utime(status, (now.timestamp(), now.timestamp()))
+            (work / "accuracy.json").write_text("{}")
+            os.utime(work / "accuracy.json", (now.timestamp(), now.timestamp()))
+            pins = {"date": "2026-12-24"}
+            self.assertEqual(publish.overnight_period(work, pins, now), "2026-12-24 23:00 至 2026-12-25 01:00")
+            with self.assertRaises(ValueError):
+                publish.overnight_period(work, pins, now.replace(hour=15))
+            status.write_text("pending")
+            with self.assertRaises(ValueError):
+                publish.overnight_period(work, pins, now)
+
     def test_upload_only_keeps_comment_untouched(self):
         expected = self._mock_bundle()
         with patch.object(publish, "api") as api:
