@@ -255,7 +255,10 @@ absolute clock values and local paths. Only known progress and verification
 lines from the replay transcripts are shared. The ZIP archive contains
 all five performance recordings and the natural-routing accuracy trace.
 The publisher writes immutable revision links to the report, terminal
-log and ZIP after a verified push to `reports/pr-2198-prefill` in the fork.
+log, ZIP and six individual Perfetto views after a verified push to
+`reports/pr-2198-prefill` in the fork. To upload the attachments and
+write the linked comment to `publication/comment.md` without changing
+the installed comment, use `--upload --state "$STATE"`.
 
 The selected model determines whether Engram stores separate payload and
 scale windows or one packed 264-byte row. Both layouts retain the same

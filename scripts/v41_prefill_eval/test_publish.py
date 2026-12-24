@@ -286,6 +286,14 @@ class PrefillPublication(unittest.TestCase):
         self.enterContext(patch.object(publish, "upload", return_value="b" * 40))
         return publish.attach(publish.render(self.work), self.work, "b" * 40)
 
+    def test_upload_only_keeps_comment_untouched(self):
+        expected = self._mock_bundle()
+        with patch.object(publish, "api") as api:
+            self.assertEqual(publish.publish(self.work, self.state, upload_only=True), expected)
+            api.assert_not_called()
+        for key in ("2K", "4K", "8K", "16K", "32K", "accuracy"):
+            self.assertIn("b" * 40 + f"/HostTrace-{key}.json", expected)
+
     def test_create_once_and_refresh_only_this_comment(self):
         body = self._mock_bundle()
         self.assertIn("| 4K | `3` | `3` / 8/8 | `3` / 8/8 | 8/8 |", body)

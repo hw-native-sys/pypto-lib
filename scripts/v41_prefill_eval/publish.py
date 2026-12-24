@@ -286,13 +286,18 @@ def attach(body, work, revision):
 
     hits = [sum(row[engine]["char"] == answer for row in ranks) for engine in ("pypto", "deepinfer")]
     same = sum(row["pypto"]["id"] == row["deepinfer"]["id"] for row in ranks)
+    views = []
+    for key in [*(f"{n // 1024}K" for n in SIZES), "accuracy"]:
+        label = "精度" if key == "accuracy" else key
+        views.append(f"[{label}](https://ui.perfetto.dev/#!/?url={raw}/HostTrace-{key}.json)")
     table, components = body.rsplit("\n\n", 1)
     return "\n".join([
         table, "", "| 自然路由精度 | 期望首字符 | PyPTO 首字符 / 命中 | DeepInfer 首字符 / 命中 | 首 token ID 一致 |",
         "|---|:---:|---:|---:|---:|",
         f"| 4K | `{answer}` | `{first_char('pypto')}` / {hits[0]}/8 | "
         f"`{first_char('deepinfer')}` / {hits[1]}/8 | {same}/8 |", "", components, "",
-        f"[报告]({page}/report.md) · [终端打屏]({page}/terminal.log) · [原始 Host 泳道图 · Perfetto ZIP]({raw}/HostTrace.zip)",
+        f"[报告]({page}/report.md) · [终端打屏]({page}/terminal.log) · [原始 Host 泳道图 · ZIP]({raw}/HostTrace.zip)",
+        " · Perfetto " + " · ".join(views),
     ])
 
 
@@ -348,7 +353,7 @@ def update(state, body, create, *, links=None):
     return f"https://github.com/{REPO}/pull/{PR}#issuecomment-{number}"
 
 
-def publish(work: Path, state: Path, *, create=False):
+def publish(work: Path, state: Path, *, create=False, upload_only=False):
     state.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (state / "publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -375,6 +380,8 @@ def publish(work: Path, state: Path, *, create=False):
             (work / "publication/comment.md").write_text(comment + "\n")
             return comment
 
+        if upload_only:
+            return linked()
         return update(state, body, create, links=linked)
 
 
@@ -386,12 +393,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--create", action="store_true", help="Install the comment once or recover its ID")
     mode.add_argument("--refresh", action="store_true", help="Update the installed comment in place")
+    mode.add_argument("--upload", action="store_true", help="Upload verified reports without editing the comment")
     mode.add_argument("--bundle", action="store_true", help="Verify and save the public attachments locally")
     args = parser.parse_args()
-    if args.create or args.refresh:
+    if args.create or args.refresh or args.upload:
         if args.state is None:
             parser.error("--state is required for publication")
-        print(publish(args.work, args.state, create=args.create))
+        print(publish(args.work, args.state, create=args.create, upload_only=args.upload))
     else:
         if args.bundle:
             artifacts(args.work)
