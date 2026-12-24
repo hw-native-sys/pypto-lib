@@ -928,7 +928,8 @@ def markov_proposal_test(
                    token_pool, confidence_pool, index_pool, prob_pool)
 
 
-_TEST_NUCLEUS_TOKEN_B = VOCAB - 3
+_TEST_STABLE_TOPK = (EP_SIZE, LM_HEAD_TP_SIZE, DSPARK_QUERY_WIDTH) == (8, 1, 5) and DECODE_BATCH <= 16
+_TEST_NUCLEUS_TOKEN_B = 16416 if _TEST_STABLE_TOPK else VOCAB - 3
 _TEST_NUCLEUS_TOKEN_C = VOCAB - 2
 _TEST_NUCLEUS_WEIGHTS = (4.0, 3.984375, 3.875)
 
@@ -940,6 +941,9 @@ def build_proposal_specs():
     batch = DECODE_BATCH
     proposals = DSPARK_QUERY_WIDTH
     anchors = torch.arange(batch, dtype=torch.int32) * (proposals + 1)
+    if _TEST_STABLE_TOPK:
+        # The final proposal visits 16416 before 10272 with four shards and after it with eight.
+        anchors[-1] = 10272 - proposals
     w1 = torch.zeros(VOCAB, MARKOV_RANK, dtype=torch.bfloat16)
     w2 = torch.zeros_like(w1)
     # Dominant successor per step, except (batch - 1, final step) exercises multi-candidate nucleus search.
@@ -982,7 +986,7 @@ def build_proposal_specs():
         TensorSpec("confidence_weight", list(confidence_weight.shape), torch.bfloat16, confidence_weight),
         TensorSpec("temperatures", [batch], torch.float32, 0.7),
         TensorSpec("top_ps", [batch], torch.float32, top_ps),
-        TensorSpec("seeds", [batch], torch.int64, 71),
+        TensorSpec("seeds", [batch], torch.int64, 4 if _TEST_STABLE_TOPK else 71),
         TensorSpec("offsets", [batch], torch.int32, 0),
         TensorSpec("slots", [batch], torch.int32, torch.arange(batch, 0, -1, dtype=torch.int32)),
         TensorSpec("stopped", [batch], torch.int8, 0),
@@ -1054,6 +1058,14 @@ def validate_proposal_test(tensors):
     # Multi-candidate nucleus row: verify kept and excluded candidates by token ID independent of order.
     nuc_idx = indices[nucleus_flat]
     nuc_lp = logprobs[nucleus_flat]
+    if _TEST_STABLE_TOPK:
+        # Seed 4 at position 2, step 4 draws 0.329, below either candidate's retained probability.
+        order = nuc_idx[torch.isfinite(nuc_lp)].tolist()
+        sampled = int(draft_ids[nucleus_req, nucleus_step])
+        if order != [tok_b, tok_a] or sampled != tok_b:
+            raise AssertionError(
+                f"Expected four-shard order {[tok_b, tok_a]} and token {tok_b}, got {order} and {sampled}"
+            )
     temp = float(tensors["temperatures"][nucleus_req])
     top_p = float(tensors["top_ps"][nucleus_req])
     cand_logits = torch.tensor([-40.0 + 16.0 * w for w in _TEST_NUCLEUS_WEIGHTS], dtype=torch.float32)
@@ -1080,6 +1092,9 @@ def validate_proposal_test(tensors):
 
 if __name__ == "__main__":
     import argparse
+    import os
+    import subprocess
+    import sys
     from golden import run
 
     parser = argparse.ArgumentParser(allow_abbrev=False, description="V4.1 DSpark Markov sampling validation")
@@ -1095,6 +1110,13 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if (args.lm_head_tp, args.dp, args.ep) != (LM_HEAD_TP_SIZE, DP_SIZE, EP_SIZE):
         parser.error("--lm-head-tp/--dp/--ep must match the import-time configuration")
+    # Import-time geometry requires a fresh process for the capacity-8 sampling regression.
+    flags = {arg.split("=")[0] for arg in sys.argv[1:]}
+    explicit = flags & {"--ep", "--dp", "--lm-head-tp", "--decode-batch", "--decode-seq", "--runtime-dir"}
+    profile = ("PYPTO_V41_DSPARK_K", "PYPTO_V41_DECODE_SEQ", "PYPTO_V41_DECODE_BATCH")
+    if not args.compile_only and not explicit and not any(os.getenv(key) for key in profile):
+        case = ["--ep", "8", "--lm-head-tp", "1", "--decode-batch", "8", "--decode-seq", "6"]
+        subprocess.run([sys.executable, __file__, *sys.argv[1:], *case], check=True)
     result = run(
         a5_default_runtime="host_build_graph",
         fn=markov_proposal_test,
