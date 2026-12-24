@@ -264,49 +264,53 @@ def validate_aligned(outputs, tensors, audit, sentinel):
     print("[FWD] Aligned output sanity checks passed.", flush=True)
 
 
-def protect_history(tensors):
+def protect_history(tensors, *, diagnostic):
+    """Restore the captured KV before each timed call or diagnostic pass."""
+    updates = []
+    for r in range(8):
+        v = {k: t[r] for k, t in tensors.items()}
+
+        def watch(key, ids):
+            x = v[key]
+            y = x.view(torch.uint8).reshape(len(x), -1, x.shape[-1])
+            rows = ids.long().flatten()
+            rows = rows[rows >= 0].unique()
+            updates.append((y, rows))
+
+        watch("window_cache", torch.cat([v["window_slots"].flatten(), v["history_slots"].flatten()]))
+        if "draft_window_cache" in v:
+            watch("draft_window_cache", v["draft_context_slots"])
+        for key in ["compressed_cache", "index_cache", "index_scales"]:
+            a = v[key]
+            y = a.view(torch.uint8)
+            for arr, idx in [(y[:3], v["c2a_compressed_slots"]), (y[3:], v["c1a_compressed_slots"])]:
+                rows = idx.long().flatten()
+                updates.append(
+                    (arr.view(1 if arr.shape[0] == 2 else 3, -1, a.shape[-1]), rows[rows >= 0].unique())
+                )
+        y = v["state_cache"].view(torch.uint8).reshape(1, 1, -1)
+        updates.append((y, torch.tensor([0])))
+    back = Path("initial-writes.pt")
+    if back.exists():
+        saved = torch.load(back, weights_only=True, map_location="cpu", mmap=True)
+    else:
+        saved = [y.index_select(1, idx) for y, idx in updates]
+        torch.save(saved, back)
+
+    def restore():
+        for (y, rows), original in zip(updates, saved, strict=True):
+            y.index_copy_(1, rows, original)
+            assert torch.equal(y.index_select(1, rows), original)
+        print("[INPUT] restored all active cache slots", sum(x.nbytes for x in saved), flush=True)
+
+    if not diagnostic:
+        return restore
+
     from pypto.runtime import distributed_runner as dr
 
     wrapped = dr._run_l3_swimlane_two_pass
 
     def run(dc, config, dfx_base, run_pass):
-        updates = []
-        for r in range(8):
-            v = {k: t[r] for k, t in tensors.items()}
-
-            def watch(key, ids):
-                x = v[key]
-                y = x.view(torch.uint8).reshape(len(x), -1, x.shape[-1])
-                rows = ids.long().flatten()
-                rows = rows[rows >= 0].unique()
-                updates.append((y, rows))
-
-            watch("window_cache", torch.cat([v["window_slots"].flatten(), v["history_slots"].flatten()]))
-            if "draft_window_cache" in v:
-                watch("draft_window_cache", v["draft_context_slots"])
-            for key in ["compressed_cache", "index_cache", "index_scales"]:
-                a = v[key]
-                y = a.view(torch.uint8)
-                for arr, idx in [(y[:3], v["c2a_compressed_slots"]), (y[3:], v["c1a_compressed_slots"])]:
-                    rows = idx.long().flatten()
-                    updates.append(
-                        (arr.view(1 if arr.shape[0] == 2 else 3, -1, a.shape[-1]), rows[rows >= 0].unique())
-                    )
-            y = v["state_cache"].view(torch.uint8).reshape(1, 1, -1)
-            updates.append((y, torch.tensor([0])))
-        back = Path("initial-writes.pt")
-        if back.exists():
-            saved = torch.load(back, weights_only=True, map_location="cpu", mmap=True)
-        else:
-            saved = [y.index_select(1, idx) for y, idx in updates]
-            torch.save(saved, back)
-
-        def restore():
-            for (y, rows), original in zip(updates, saved, strict=True):
-                y.index_copy_(1, rows, original)
-                assert torch.equal(y.index_select(1, rows), original)
-            print("[INPUT] restored all active cache slots", sum(x.nbytes for x in saved), flush=True)
-
         def dispatch(*args, **kwargs):
             restore()
             return run_pass(*args, **kwargs)
@@ -314,6 +318,7 @@ def protect_history(tensors):
         return wrapped(dc, config, dfx_base, dispatch)
 
     dr._run_l3_swimlane_two_pass = run
+    return None
 
 
 def sampling(tensors):

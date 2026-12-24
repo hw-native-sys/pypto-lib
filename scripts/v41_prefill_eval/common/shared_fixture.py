@@ -9,6 +9,7 @@
 """Prepare a private shared-memory input bank for six device calls."""
 
 import argparse
+import os
 import pickle
 import sys
 import time
@@ -74,6 +75,16 @@ def main():
     sys.path.insert(0, str(Path.cwd()))
     sys.path.insert(0, str(entry.parent))
     sys.argv = [str(entry), *args]
+
+    diagnostic = os.getenv("PREFILL_CHIP_SWIMLANE") == "1"
+    if cli.mode == "run" and not diagnostic:
+        from simpler import task_interface
+
+        capture = (Path.cwd() / "host").resolve()
+        capture.mkdir(mode=0o700)
+        capture.chmod(0o700)
+        if task_interface._native_set_host_log_directory(str(capture)) != str(capture):
+            raise RuntimeError("Host logging already attached to another replay")
 
     import golden
     from golden import TensorSpec, runner
@@ -159,7 +170,8 @@ def main():
             print(f"Raw swimlane ready: {records}", flush=True)
 
         runner._setup_runtime_dir = verified_runtime_dir
-        runtime_runner._generate_swimlane = defer_swimlane_conversion
+        if diagnostic:
+            runtime_runner._generate_swimlane = defer_swimlane_conversion
 
         with (stage_dir / "inputs.pkl").open("rb") as stream:
             tensors, schema = pickle.load(stream)
@@ -172,20 +184,22 @@ def main():
         audit = install_engram_initializer()
         from align import protect_history
 
-        protect_history(tensors)
+        restore = protect_history(tensors, diagnostic=diagnostic)
         from pypto.runtime.distributed_runner import DistributedWorker
 
         original_call = DistributedWorker.__call__
 
-        def measure_six(self, *args, **kwargs):
-            for step in range(1, 7):
+        def replay(self, *args, **kwargs):
+            count = 1 if Path("accuracy-only").exists() else 6
+            for step in range(1, count + 1):
+                if restore is not None:
+                    restore()
                 print(f"[REPEAT] begin step {step}", flush=True)
                 result = original_call(self, *args, **kwargs)
                 print(f"[REPEAT] end step {step}", flush=True)
             return result
 
-        if not Path("accuracy-only").exists():
-            DistributedWorker.__call__ = measure_six
+        DistributedWorker.__call__ = replay
         assert all(t.is_shared() and t.is_contiguous() for t in (*tensors.values(), *packed.values()))
 
         def prepare_inputs(
@@ -294,6 +308,8 @@ def main():
     )
     namespace.update(validate_aligned=validate_aligned, tensors=tensors, audit=audit)
     exec(compile(source, str(entry), "exec"), namespace)
+    if not diagnostic and not task_interface._flush_host_log(5000):
+        raise RuntimeError("Prefill Host trace did not flush")
 
 
 if __name__ == "__main__":

@@ -39,4 +39,5 @@ for a case, for example `$v41-device-swimlane throughput EP64 B64`,
 The private report includes an AIC/AIV SVG per rank, raw records and a
 selected Perfetto trace. Ordinary runs and daily jobs never invoke the
 skill. Decode uses a separate diagnostic replay whose timings are excluded
-from performance comparisons. Prefill reuses its existing device-span records.
+from performance comparisons. Prefill also needs a separate diagnostic replay with
+`PREFILL_CHIP_SWIMLANE=1`. Daily measurements use Host traces by default.

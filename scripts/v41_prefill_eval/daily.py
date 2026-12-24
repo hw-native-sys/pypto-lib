@@ -42,6 +42,7 @@ def save_logs(work, out):
         "natural/pypto-real-4k/task-*",
         "versions.json",
         "result.md",
+        "host-traces/*.json",
         *REPORTS,
         "deepinfer-megamoe.csv",
     ):
@@ -102,6 +103,7 @@ def daily(args):
             ):
                 work = Path(tmp) / "work"
                 env = {**os.environ, "PREFILL_STAGE_ROOT": bank, "PYTHONDONTWRITEBYTECODE": "1"}
+                env.pop("PREFILL_CHIP_SWIMLANE", None)
                 try:
                     actions = (
                         ["prepare"]

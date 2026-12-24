@@ -139,18 +139,13 @@ def measurements(engine, directory):
     if engine == "DeepInfer":
         files.extend(directory / f"prefill-rank{rank}.json" for rank in range(8))
     else:
-        captures = pto_records(directory)
-        files.extend([directory / "build-dir", directory / "task.log"])
-        files.extend(records for _, records in captures)
+        raise ValueError("Expected a DeepInfer timing capture")
     stamps = fingerprint(files)
     saved = cached_result(cache)
     if saved.get("inputs") == stamps and saved.get("task") == task:
         ranks = {int(k): v for k, v in saved["ranks"].items()}
     else:
-        if engine == "DeepInfer":
-            ranks = {rank: di_trace(directory, rank) for rank in range(8)}
-        else:
-            ranks = pto_trace(directory, captures)
+        ranks = {rank: di_trace(directory, rank) for rank in range(8)}
         if stamps != fingerprint(files) or (directory / "task-id").read_text().strip() != task:
             raise RuntimeError(f"Capture changed during analysis: {directory}")
         with atomic_text(cache) as stream:
@@ -220,17 +215,16 @@ def completed(directory):
 
 
 def main():
+    from host_evidence import capture
+
+    output = ROOT / "host-traces"
+    evidence = {}
     with (
         atomic_text(ROOT / "real-comparison.csv") as summary,
         atomic_text(ROOT / "real-samples.csv") as samples,
-        atomic_text(ROOT / "real-swimlanes.csv") as swimlanes,
     ):
         main = csv.writer(summary, lineterminator="\n")
         per = csv.writer(samples, lineterminator="\n")
-        selected = csv.writer(swimlanes, lineterminator="\n")
-        selected.writerow(
-            ["tokens_per_rank", "engine", "median_round", "max_rank", "device_span_ms", "trace_path"]
-        )
         main.writerow(
             [
                 "tokens_per_rank",
@@ -250,17 +244,19 @@ def main():
                 if not completed(path):
                     result.append(None)
                     continue
-                ranks = measurements(engine, path)
+                if engine == "PyPTO":
+                    key = f"{n // 1024}K"
+                    evidence[key] = capture(path, output / f"host-{key}.json")
+                    ranks = {r: [] for r in range(8)}
+                    for sample in evidence[key]["samples"]:
+                        ranks[sample["rank"]].append(sample["aicore_ms"])
+                else:
+                    ranks = measurements(engine, path)
                 for rank, rank_samples in ranks.items():
                     for sample, ms in enumerate(rank_samples, 1):
                         per.writerow([n, engine, sample, rank, f"{ms:.6f}"])
                 duration, step, rank = select_sample(ranks)
                 result.append(duration)
-                if engine == "DeepInfer":
-                    trace = path / f"prefill-rank{rank}.json"
-                else:
-                    trace = export_swimlane(path, n, step, rank)
-                selected.writerow([n, engine, step + 1, rank, f"{duration:.6f}", trace])
             di_ms, pto_ms = result
             delta = 100 * (pto_ms / di_ms - 1) if di_ms is not None and pto_ms is not None else None
             main.writerow(
@@ -271,6 +267,9 @@ def main():
                     "matched" if delta is not None else "incomplete",
                 ]
             )
+        evidence["accuracy"] = capture(ROOT / "natural/pypto-real-4k", output / "host-accuracy.json", accuracy=True)
+        with atomic_text(output / "evidence.json") as stream:
+            json.dump(evidence, stream, sort_keys=True)
 
 
 if __name__ == "__main__":

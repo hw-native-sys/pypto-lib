@@ -139,6 +139,28 @@ def _native_capacity(model):
     return True
 
 
+def _adapt_gate(text):
+    """Keep either upstream gate path, then replace only the physical dispatch IDs."""
+    gate = "n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS"
+    if text.count(gate) != 2:
+        raise ValueError("Unknown full or padded prefill gate")
+    text = text.replace(gate, "n_experts=N_EXPERTS, topk=TOPK, capacity=MOE_TOKENS")
+    # The fused path consumes logical gate weights, independently of replica count.
+    text = text.replace("local_experts * EP_SIZE == GATE_SPLITK_EXPERTS", "N_EXPERTS == GATE_SPLITK_EXPERTS")
+    for result, source in (("ready", "normalized"), ("moe_ready", "padded_input")):
+        call = f"                {result} = prefill_megamoe(\n                    indices, {source}, weights,"
+        if text.count(call) != 1:
+            raise ValueError(f"Unknown prefill dispatch for {source}")
+        select = """                if FORCE_PHYSICAL_ROUTING:
+                    routes = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
+                    dispatch_indices = force_prefill_physical_routes(routes, active, rank, local_experts)
+                else:
+                    dispatch_indices = indices
+"""
+        text = text.replace(call, select + call.replace("indices,", "dispatch_indices,"))
+    return text
+
+
 def _adapt_forward(text, n):
     """Select the checkpoint vocabulary and the exact measured graph in the private CLI."""
     changes = [("vocab_rows = max(1, CAPACITY) + 17", "vocab_rows = VOCAB")]
@@ -171,7 +193,7 @@ def provision(work, lib, revision, checkpoint):
     shutil.copy2(HERE / "common/checkpoint_io.py", work / "real-di")
     shutil.copy2(HERE / "common/prompt_bank.py", work / "real-di")
     metadata(checkpoint.resolve(strict=True), work / "real-di/checkpoint-engram-div4")
-    for name in ("compare.py", "check_pairs.py", "summarize-deepinfer-megamoe.py"):
+    for name in ("compare.py", "check_pairs.py", "summarize-deepinfer-megamoe.py", "host_evidence.py"):
         shutil.copy2(HERE / name, work)
     for n in ORDER:
         case = case_dir(work, n)
@@ -205,6 +227,8 @@ def provision(work, lib, revision, checkpoint):
             env={**os.environ, "GIT_CEILING_DIRECTORIES": str(case)},
             check=True,
         )
+        moe = model / "prefill_moe.py"
+        moe.write_text(_adapt_gate(moe.read_text()))
         entry = model / "prefill_fwd.py"
         entry.write_text(_adapt_forward(entry.read_text(), n))
 

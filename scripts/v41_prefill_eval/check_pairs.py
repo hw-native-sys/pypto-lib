@@ -144,14 +144,15 @@ def inspect(n):
             assert not a["draft_rows"]
     log = (pto / "task.log").read_text()
     assert "[INPUT] Exact replay sampling controls loaded" in log
-    assert log.count("[INPUT] restored all active cache slots") == 12
+    assert log.count("[INPUT] restored all active cache slots") == 6
     assert "[FWD] Aligned output sanity checks passed." in log
     row.update(
         pypto=True,
         pypto_task=(pto / "task-id").read_text().strip(),
         aligned_ranks=len(aligned),
         real_weight_layers=40,
-        history_restores=12,
+        history_restores=6,
+        timing_source="aicore_wall",
     )
     return row
 

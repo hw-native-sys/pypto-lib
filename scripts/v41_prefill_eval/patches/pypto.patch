@@ -1,22 +1,15 @@
 --- a/models/deepseek_v4_1_flash/prefill_fwd.py
 +++ b/models/deepseek_v4_1_flash/prefill_fwd.py
-@@ -82,6 +82,6 @@
- from sample import SAMPLING_EPS, sample
- from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
--from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS
-+from prefill_moe import N_EXPERTS, N_LOCAL_EXPERTS as LOCAL_EXPERTS
- from prefill_moe import local_active_rows, prefill_moe, replay_moe_rows
- from compressor import STATE_WIDTH
- from o_proj import retire_prefill_signals
-@@ -125,7 +125,6 @@
+@@ -125,7 +125,7 @@
  LOCAL_O_WIDTH = LOCAL_O_GROUPS * M.o_lora_rank
  MIX_HC = M.mix_hc
  MOE_INTER = M.moe_intermediate_size
 -N_EXPERTS = RANKS * LOCAL_EXPERTS
++N_EXPERTS = min(RANKS * LOCAL_EXPERTS, M.n_routed_experts)
  O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
  O_LORA = M.o_lora_rank
  Q_LORA = M.q_lora_rank
-@@ -1158,7 +1157,7 @@
+@@ -1158,7 +1158,7 @@
              layer_routed_w3, layer_routed_w3_scale,
              layer_shared_w1, layer_shared_w1_scale, layer_shared_w2, layer_shared_w2_scale,
              layer_shared_w3, layer_shared_w3_scale,
@@ -25,7 +18,7 @@
              payload_offset=MOE_INPUT_PAYLOAD_OFFSET, scale_offset=MOE_INPUT_SCALE_OFFSET,
              capacity=LOCAL_CAPACITY, local_experts=LOCAL_EXPERTS, active_prefix_only=True,
          )
-@@ -1901,7 +1900,7 @@
+@@ -1901,7 +1901,7 @@
      local_groups = M.o_groups
      o_width = local_groups * M.o_lora_rank
      o_group_in = M.num_attention_heads * M.head_dim // M.o_groups
@@ -34,7 +27,7 @@
      packed_rows = d * inter // 256
      kv_sources = len(M.kv_source_layer_ids)
      index_sources = len(M.index_source_layer_ids)
-@@ -2517,7 +2516,11 @@
+@@ -2517,7 +2517,11 @@
      parser.add_argument("--cp", type=int, default=CP_SIZE, choices=[1, 2, 4, 8])
      parser.add_argument("--ep", type=int, default=RANKS, choices=[2, 4, 8])
      parser.add_argument("--dp", type=int, default=DP_SIZE, choices=[1, 2, 4, 8])
@@ -47,7 +40,7 @@
      bank_help = "layer weight sets except per-layer WKV (default: 1 for smoke, full layer count for --compile-only)"
      parser.add_argument("--weight-bank-size", type=int, choices=(1, N_LAYERS), default=WEIGHT_BANK_SIZE, help=bank_help)
      parser.add_argument("--requests", type=int, default=1)
-@@ -2527,7 +2530,10 @@
+@@ -2527,7 +2531,10 @@
      parser.add_argument("--capacity", type=int, default=CAPACITY)
      parser.add_argument("--max-requests", type=int, default=PREFILL_REQUEST_CAPACITY)
      parser.add_argument("--max-seq-len", type=int, help="reserved history length per request, shared by all chunks")
@@ -103,7 +96,7 @@
  TOPK = M.num_experts_per_tok
  MOE_INTER = M.moe_intermediate_size
  MX_GROUP = M.weight_block_size[0]
-@@ -172,6 +180,49 @@
+@@ -172,6 +180,29 @@
 
 
  @pl.jit.inline(auto_scope=False)
@@ -130,30 +123,10 @@
 +
 +
 +@pl.jit.inline(auto_scope=False)
-+def route_prefill_megamoe(
-+    normalized: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
-+    active: pl.Scalar[pl.INT32], rank: pl.Scalar[pl.INT32], local_experts: pl.constexpr,
-+):
-+    """Keep the logical gate weights and optionally replace the dispatch IDs."""
-+    indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-+    weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
-+    mega_gate(
-+        normalized, gate_weight, correction_bias, active, indices, weights,
-+        n_experts=N_EXPERTS, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
-+    )
-+    if FORCE_PHYSICAL_ROUTING:
-+        routes = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
-+        dispatch_indices = force_prefill_physical_routes(routes, active, rank, local_experts)
-+    else:
-+        dispatch_indices = indices
-+    return dispatch_indices, weights
-+
-+
-+@pl.jit.inline(auto_scope=False)
  def prefill_moe(
      previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
      post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
-@@ -187,6 +238,7 @@
+@@ -187,6 +218,7 @@
      output: pl.Tensor,
      moe_workspace: pld.DistributedTensor, num_tokens: pl.Scalar[pl.INT32],
      ep_rows: pl.Scalar[pl.INT32], prev_ready: pl.Scalar[pl.TASK_ID],
@@ -161,34 +134,7 @@
      payload_offset: pl.constexpr, scale_offset: pl.constexpr,
      capacity: pl.constexpr, local_experts: pl.constexpr,
      active_prefix_only: pl.constexpr,
-@@ -216,12 +268,9 @@
-         with pl.scope():
-             rows = pl.min(capacity, pl.min(ffn_rows, pl.tensor.dim(output, 0)))
-             active = pl.max(0, pl.min(rows, num_tokens))
--            indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
--            weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
-             if rows == MOE_TOKENS:
--                mega_gate(
--                    normalized, gate_weight, correction_bias, active, indices, weights,
--                    n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
-+                indices, weights = route_prefill_megamoe(
-+                    normalized, gate_weight, correction_bias, active, rank, local_experts,
-                 )
-                 ready = prefill_megamoe(
-                     indices, normalized, weights, output,
-@@ -241,9 +290,8 @@
-                             padded_input[row:row + 1, :] = normalized[row:row + 1, :]
-                         else:
-                             padded_input[row:row + 1, :] = pl.full([1, D], dtype=pl.BF16, value=0.0)
--                mega_gate(
--                    padded_input, gate_weight, correction_bias, active, indices, weights,
--                    n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
-+                indices, weights = route_prefill_megamoe(
-+                    padded_input, gate_weight, correction_bias, active, rank, local_experts,
-                 )
-                 moe_ready = prefill_megamoe(
-                     indices, padded_input, weights, padded_output,
-@@ -303,7 +351,7 @@
+@@ -303,7 +335,7 @@
          gate_weight, correction_bias,
          routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
          shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,

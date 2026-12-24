@@ -460,7 +460,7 @@ def prefill(source, candidate):
                 deepinfer=True,
                 dflash=n <= 8192,
                 aligned_ranks=8,
-                history_restores=12,
+                history_restores=6 if audit[index].get("timing_source") == "aicore_wall" else 12,
                 route_audit_records=640,
                 real_weight_layers=40,
                 dflash_stores_per_rank_per_step=3 if n <= 8192 else 0,

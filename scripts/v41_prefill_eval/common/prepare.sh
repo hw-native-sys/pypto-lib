@@ -23,7 +23,7 @@ for ((i=0; i<${#flags[@]}; ++i)); do
         *) compile_flags+=("${flags[i]}");;
     esac
 done
-"$PREFILL_PTO_PYTHON" -u "$entry" "${compile_flags[@]}" --query-lens 16 --replay-lens 16 --max-seq-len 16 --enable-chip-swimlane 1 --compile-only > compile.log 2>&1
+"$PREFILL_PTO_PYTHON" -u "$entry" "${compile_flags[@]}" --query-lens 16 --replay-lens 16 --max-seq-len 16 --compile-only > compile.log 2>&1
 shopt -s nullglob
 artifacts=("$out"/build_output/_jit_l3_prefill_fwd_*)
 [[ ${#artifacts[@]} == 1 ]]

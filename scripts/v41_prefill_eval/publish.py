@@ -23,6 +23,7 @@ from statistics import median
 import subprocess
 from zoneinfo import ZoneInfo
 
+from attachments import bundle, upload
 from common.prompt_bank import VOCAB, identity, load_manifest, verify_bank
 
 SIZES = (2048, 4096, 8192, 16384, 32768)
@@ -86,7 +87,7 @@ def verify(work: Path):
             route_audit_records=640,
             aligned_ranks=8,
             real_weight_layers=40,
-            history_restores=12,
+            history_restores=6 if audit.get("timing_source") == "aicore_wall" else 12,
             dflash_stores_per_rank_per_step=3 if draft else 0,
         )
         require(
@@ -267,7 +268,45 @@ def check_comment(comment, number):
     )
 
 
-def update(state, body, create):
+def attach(body, work, revision):
+    """Append compact measurements after any site-specific baseline conversion."""
+    require(re.fullmatch(r"[0-9a-f]{40}", revision), "Invalid report revision")
+    page = f"https://github.com/{FORK}/blob/{revision}"
+    raw = f"https://raw.githubusercontent.com/{FORK}/{revision}"
+    accuracy = json.loads((work / "accuracy.json").read_text())
+    ranks = accuracy["ranks"]
+    answer = accuracy["expected_char"]
+    require(answer == "3" and len(ranks) == 8, "Unexpected fixed input")
+
+    def first_char(engine):
+        char = ranks[0][engine]["char"]
+        if not char:
+            return "—"
+        return char if char.isalnum() else f"U+{ord(char):04X}"
+
+    hits = [sum(row[engine]["char"] == answer for row in ranks) for engine in ("pypto", "deepinfer")]
+    same = sum(row["pypto"]["id"] == row["deepinfer"]["id"] for row in ranks)
+    table, components = body.rsplit("\n\n", 1)
+    return "\n".join([
+        table, "", "| 自然路由精度 | 期望首字符 | PyPTO 首字符 / 命中 | DeepInfer 首字符 / 命中 | 首 token ID 一致 |",
+        "|---|:---:|---:|---:|---:|",
+        f"| 4K | `{answer}` | `{first_char('pypto')}` / {hits[0]}/8 | "
+        f"`{first_char('deepinfer')}` / {hits[1]}/8 | {same}/8 |", "", components, "",
+        f"[报告]({page}/report.md) · [终端打屏]({page}/terminal.log) · [原始 Host 泳道图 · Perfetto ZIP]({raw}/HostTrace.zip)",
+    ])
+
+
+def artifacts(work):
+    """Generate a complete sanitized local bundle without invoking any remote command."""
+    files = bundle(work, render(work, include_inputs=True), rows(work / "real-samples.csv"), SIZES)
+    root = work / "publication"
+    root.mkdir(mode=0o700, exist_ok=True)
+    for name, payload in files.items():
+        (root / name).write_bytes(payload)
+    return files
+
+
+def update(state, body, create, *, links=None):
     """Hold the state lock across discovery, a possible first POST, and readback."""
     pr = api(f"repos/{REPO}/pulls/{PR}")
     require(
@@ -285,6 +324,9 @@ def update(state, body, create):
         pages = api(f"{ISSUE}/comments?per_page=100", paginate=True)
         matches = [c for page in pages for c in page if c["body"].startswith(MARKER)]
         require(len(matches) <= 1, "Multiple prefill comments found")
+        if not matches and links:
+            body = links()
+            links = None
         comment = matches[0] if matches else api(f"{ISSUE}/comments", "POST", body)
         number = comment["id"]
         check_comment(comment, number)
@@ -292,6 +334,8 @@ def update(state, body, create):
     path = f"repos/{REPO}/issues/comments/{number}"
     current = api(path)
     check_comment(current, number)
+    if links:
+        body = links()
     if current["body"] != body:
         check_comment(api(path, "PATCH", body), number)
         current = api(path)
@@ -322,7 +366,16 @@ def publish(work: Path, state: Path, *, create=False):
             ),
             "Refusing to publish stale prefill measurements",
         )
-        return update(state, render(work), create)
+        body = render(work)
+        files = artifacts(work)
+
+        def linked():
+            revision = upload(state, files, FORK, pins["date"])
+            comment = attach(body, work, revision)
+            (work / "publication/comment.md").write_text(comment + "\n")
+            return comment
+
+        return update(state, body, create, links=linked)
 
 
 def main():
@@ -333,12 +386,15 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--create", action="store_true", help="Install the comment once or recover its ID")
     mode.add_argument("--refresh", action="store_true", help="Update the installed comment in place")
+    mode.add_argument("--bundle", action="store_true", help="Verify and save the public attachments locally")
     args = parser.parse_args()
     if args.create or args.refresh:
         if args.state is None:
             parser.error("--state is required for publication")
         print(publish(args.work, args.state, create=args.create))
     else:
+        if args.bundle:
+            artifacts(args.work)
         print(render(args.work))
 
 

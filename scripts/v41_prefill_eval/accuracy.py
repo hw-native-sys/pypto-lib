@@ -162,7 +162,7 @@ def main():
         "DI_ACCURACY_ONLY=1 " not in (ref / "command").read_text()
         or "--force-physical-routing" in (case / "flags").read_text()
         or not (case / "accuracy-only").is_file()
-        or (case / "task.log").read_text().count("[INPUT] restored all active cache slots") != 2
+        or (case / "task.log").read_text().count("[INPUT] restored all active cache slots") != 1
     ):
         raise ValueError("Expected a dedicated natural-routing replay")
     if (

@@ -55,11 +55,11 @@ python "$S/render.py" decode "$OUT"
 
 ## Prefill
 
-The [prefill replay](../../../scripts/v41_prefill_eval/README.md) already
-collects the raw records required for its device-span metric and restores
-cache state between passes. Use a completed PyPTO replay with its DFX
-session still present. If necessary run the suite's preparation, capture
-and replay stages first. Its driver submits its own jobs. Before cleanup,
+Run a dedicated [prefill replay](../../../scripts/v41_prefill_eval/README.md)
+in a fresh workspace with `PREFILL_CHIP_SWIMLANE=1`. Keep its DFX session
+for rendering and exclude the diagnostic replay from performance reports.
+Run the suite's preparation and capture stages first. Its driver submits
+its own jobs. Before cleanup,
 use that run's trusted environment to render the requested token count
 per card to a new private directory on CPU.
 

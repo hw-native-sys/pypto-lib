@@ -22,7 +22,8 @@ read -r artifact < build-dir
 if [[ "$mode" == run ]]; then
     IFS=, read -r -a cards <<< "$TASK_DEVICE"
     [[ "${#cards[@]}" -eq 8 ]]
-    flags+=(-d "${TASK_DEVICE:?Expected eight allocated devices}")
+    export SIMPLER_DEVICE_STRACE_ENABLE=1 PYPTO_RUNTIME_LOG=timing
+    flags+=(--log-level timing -d "${TASK_DEVICE:?Expected eight allocated devices}")
     printf "%s\n" "$TASK_DEVICE" > allocated-devices
 fi
-exec "$PREFILL_PTO_PYTHON" -u "$out/shared_fixture.py" "$mode" "$out/shared" "$entry" -- "${flags[@]}" --runtime-dir "$artifact" --enable-chip-swimlane 1
+exec "$PREFILL_PTO_PYTHON" -u "$out/shared_fixture.py" "$mode" "$out/shared" "$entry" -- "${flags[@]}" --runtime-dir "$artifact" --enable-chip-swimlane "${PREFILL_CHIP_SWIMLANE:-0}"

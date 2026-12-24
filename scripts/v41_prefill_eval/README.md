@@ -214,13 +214,14 @@ for FP8 quantization. This checks contents even if ring indices still match.
 All five performance cases use the real 40-layer checkpoint
 with a fixed Engram lookup table at one quarter vocabulary and four-way
 sharding. Two warmup steps audit every layer's receive counts.
-PyPTO restores overwritten cache rows before every dependency and timing
-pass. It checks input alignment, finite outputs and draft cache writes.
+PyPTO restores overwritten cache rows before every invocation. It checks input alignment, finite outputs and draft cache writes.
 These checks do not establish agreement of final model outputs.
 
 For each of five measured steps, take the maximum of eight device spans.
 Report the median of those maxima. PyPTO discards one initial iteration
-and measures the first through last AICore tasks in the clean pass.
+and measures the per-invocation AICore wall from Simpler timing records.
+The report lists Device wall separately. The latter covers full device
+execution and can include work outside the AI Core interval.
 DeepInfer measures the first through last device kernels, including sampling
 and final mapping and EPLB. The comment reports trace-derived tokens/s/card
 and `100 × (PyPTO ms / DeepInfer ms − 1)`. Negative values mean lower PyPTO
@@ -228,10 +229,40 @@ latency. The separate DeepInfer steady host samples in the shape files
 use a different interval.
 
 Manual runs retain `result.md`, `real-comparison.csv`, `real-samples.csv`,
-`alignment-summary.json`, `real-swimlanes.csv` and `deepinfer-megamoe.csv`.
+`alignment-summary.json`, `host-traces/` and `deepinfer-megamoe.csv`.
 After failure, confirm the queue job has stopped before retrying. Archive
 the failed case including its task ID, status, log, DFX session and initial
 cache writes. Use a fresh work directory when changing inputs or sources.
+
+### HostTrace downloads
+
+Normal performance and accuracy replays enable the Simpler Host timing
+and device counters. The default leaves chip swimlanes disabled. The
+performance capture contains one warmup and five measured executions on
+each rank. Accuracy uses one independent execution. After releasing the
+devices, `report` exports each recording with Simpler's `host_trace` CLI
+and matches every device interval against its original process and invocation.
+Missing events, incomplete logs and mismatched timings stop publication.
+For a separate diagnostic replay only, set `PREFILL_CHIP_SWIMLANE=1` in
+a new workspace. That replay cannot supply the performance report.
+
+Run `python3 publish.py "$WORK" --bundle` to preview the public files in
+`$WORK/publication/` without contacting GitHub. The original HostTrace
+files in `host-traces/` are private. The public Perfetto JSON files keep
+all captured tracks, events, relative times and flow edges, including
+warmup. They replace machine identities with logical numbers and omit
+absolute clock values and local paths. Only known progress and verification
+lines from the replay transcripts are shared. The ZIP archive contains
+all five performance recordings and the natural-routing accuracy trace.
+The publisher writes immutable revision links to the report, terminal
+log and ZIP after a verified push to `reports/pr-2198-prefill` in the fork.
+
+The selected model determines whether Engram stores separate payload and
+scale windows or one packed 264-byte row. Both layouts retain the same
+256 payload bytes followed logically by eight scale bytes. The accuracy
+check reads back all used rows from both replicas. For forced routing,
+the driver preserves the model's fused or standalone gate and replaces
+only the physical dispatch IDs.
 
 ## Daily operation
 
@@ -251,12 +282,12 @@ requesting cards. The second requires an authenticated GitHub CLI and
 the prefill comment ID. Omit both switches for a private daily run.
 One lock and one dated directory prevent overlapping or duplicate attempts.
 The job keeps logs, the version lock, frozen prompts, verified samples and
-the summary in `$STATE/run/YYYY-MM-DD`. Temporary weights, raw traces and KV are released
+the summary in `$STATE/run/YYYY-MM-DD`. Temporary weights, per-process logs and KV are released
 after processing. A failure preserves the last published comparison.
 
 Preview a complete same-day run with `python3 publish.py "$WORK"`.
-The PR comment contains only the dated title, performance table and
-component versions. Publication still verifies the accuracy evidence.
+The PR comment contains the dated title, performance and accuracy data,
+component versions and links to the report, terminal output and full Host traces.
 See `result.md` for the first-character results, measurement details
 and build notes.
 Use `python3 publish.py "$WORK" --state "$STATE" --create` once to install

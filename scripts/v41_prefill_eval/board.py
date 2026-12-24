@@ -62,7 +62,7 @@ def submit(directory, cmd):
                         "--timeout",
                         "3600",
                         "--max-time",
-                        "180",
+                        "179",
                         cmd,
                     ],
                     capture_output=True,
@@ -183,6 +183,8 @@ def replay(work, n):
             if not (ref / f"{stem}{rank}.pt").stat().st_size:
                 raise ValueError(f"Incomplete capture for {n} rank {rank}")
     env = replay_env(work)
+    if os.getenv("PREFILL_CHIP_SWIMLANE") == "1" and not (case / "accuracy-only").is_file():
+        env["PREFILL_CHIP_SWIMLANE"] = "1"
     with staged(case, env):
         submit(case, command(case / "replay.sh", env, "run"))
     if "[FWD] Aligned output sanity checks passed." not in (case / "task.log").read_text():

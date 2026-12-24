@@ -280,8 +280,18 @@ class PrefillPublication(unittest.TestCase):
                 publish.publish(self.work, self.state, create=True)
             api.assert_not_called()
 
+    def _mock_bundle(self):
+        (self.work / "publication").mkdir()
+        self.enterContext(patch.object(publish, "artifacts", return_value={"report.md": b"fixture"}))
+        self.enterContext(patch.object(publish, "upload", return_value="b" * 40))
+        return publish.attach(publish.render(self.work), self.work, "b" * 40)
+
     def test_create_once_and_refresh_only_this_comment(self):
-        body = publish.render(self.work)
+        body = self._mock_bundle()
+        self.assertIn("| 4K | `3` | `3` / 8/8 | `3` / 8/8 | 8/8 |", body)
+        for attachment in ("HostTrace.zip", "terminal.log", "report.md"):
+            self.assertIn("b" * 40 + "/" + attachment, body)
+        self.assertNotIn("SECRET", body)
         saved = dict(self.comment, body=body)
         other = dict(self.comment, id=456, body="<!-- pypto-lib-2198-lowlat -->\nold")
         responses = [self.pr, self.owner, [[other]], saved, saved]
@@ -306,6 +316,7 @@ class PrefillPublication(unittest.TestCase):
             self.assertEqual(record.read_text().strip(), "123")
 
     def test_no_creation_on_refresh_or_ambiguous_discovery(self):
+        self._mock_bundle()
         for create, responses in (
             (False, [self.pr, self.owner]),
             (True, [self.pr, self.owner, [[self.comment, self.comment]]]),
@@ -316,6 +327,7 @@ class PrefillPublication(unittest.TestCase):
                 publish.publish(self.work, self.state, create=create)
 
     def test_wrong_target_or_unconfirmed_patch(self):
+        self._mock_bundle()
         self.state.mkdir()
         (self.state / "comment-id").write_text("123")
         for change in ({"id": 456}, {"body": "other"}, {"issue_url": "other"}, {"user": {"login": "other"}}):
