@@ -61,7 +61,7 @@ SOFTWARE.
 #define DG_IS_AIV ASCEND_IS_AIV
 #endif
 
-#ifdef MHC_PREFILL_REUSE
+#if defined(MHC_PREFILL_REUSE) || defined(MHC_PREFILL_GATE)
 namespace prefill_reuse {
 constexpr unsigned kPrefixReady = 11;
 // Split only at a complete wave of 32 AIVs x 16 rows per transform.
@@ -2003,7 +2003,7 @@ struct NormQuantEpilogue {
             store_sf_ub2gm(m_idx + num_rows - 1, h_idx, sf_stage_idx);
 
         norm_quant_step_idx += num_rows;
-#ifdef MHC_PREFILL_REUSE
+#if defined(MHC_PREFILL_REUSE) || defined(MHC_PREFILL_GATE)
         // H slices are distributed round-robin. A complete prefix has the
         // same number of norm steps on every AIV, including the last SF store.
         if constexpr (kFixedAIVs == kNumAIVs) {
@@ -2751,7 +2751,7 @@ __aicore__ __attribute__((always_inline)) inline void mega_mhc_kernel(
     constexpr uint32_t kIntraL1XFlagOffset = kIntraL1NewResidualFlagOffset + kNumL1NewResidualStages;
     constexpr uint32_t kIntraUBNewResidualFlagOffset = kIntraL1XFlagOffset + kNumL1XStages;
     constexpr uint32_t kIntraPrenormFlagOffset = kIntraUBNewResidualFlagOffset + kNumPostVFBlocks * kNumUBNewResidualStages;
-#if defined(MHC_PREFILL_REUSE)
+#if defined(MHC_PREFILL_REUSE) || defined(MHC_PREFILL_GATE)
     static_assert(kIntraPrenormFlagOffset + kNumChunkStages <= 11);
 #else
     static_assert(kIntraPrenormFlagOffset + kNumChunkStages <= 16);
@@ -3508,7 +3508,10 @@ using namespace deep_gemm::layout::mega_mhc;
 
 // The mixed entries insert inputs before the HC outputs.
 // Only the gate appends results before the window offsets and mode.
-#if defined(MHC_PREFILL_REUSE)
+#if defined(MHC_PREFILL_GATE)
+constexpr int kExtraInputs = 2;
+constexpr int kGateResults = 3;
+#elif defined(MHC_PREFILL_REUSE)
 constexpr int kExtraInputs = 14;
 constexpr int kGateResults = 0;
 #elif defined(MHC_QKV)
@@ -3881,7 +3884,7 @@ __aicore__ inline void normalize_mhc(__gm__ int64_t* slots, uint32_t rows) {
     set_ctrl(ctrl);
 }
 
-#if defined(MHC_QKV) || defined(MEGA_MHC_GATE)
+#if defined(MHC_QKV) || defined(MEGA_MHC_GATE) || defined(MHC_PREFILL_GATE)
 constexpr unsigned kProjectionRowsReady = 11;
 constexpr unsigned kProjectionInputReady = 12;
 #if defined(MHC_PREFILL_REUSE)
@@ -3891,6 +3894,45 @@ constexpr unsigned kProjectionInputReady = 12;
 #else
 #include "mega_gate.cpp"
 #endif
+#endif
+
+#ifdef MHC_PREFILL_GATE
+__aicore__ inline void project_prefill_gate(__gm__ int64_t* slots, uint32_t rows) {
+    using namespace deepseek_v41_gate;
+    // Slots 9 and 10 are the extra inputs. Partial scores and routes follow HC scratch.
+    static_assert(ActiveConfig::Large && ActiveConfig::InputExperts == 384);
+    static_assert(kHcWorkspace == 17 && kHcOffsets == 21);
+    static_assert(MHC_FIXED_ROWS > 0 && MHC_FIXED_ROWS % (ActiveConfig::WaveRows * 2) == 0);
+    const auto ctrl = get_ctrl();
+    const int worker = get_block_idx(slots);
+    auto* partials = mhc_data<float>(slots, kHcWorkspace + 1);
+    set_atomic_none();
+#ifdef __DAV_CUBE__
+    set_ctrl(sbitset0(ctrl, pto::MAD_MODE_BIT));
+    auto* act = mhc_tensor(slots, kHcWorkspace - 1);
+    auto* gate = mhc_tensor(slots, 9);
+    using G = CubeGate<ActiveConfig>;
+    constexpr int width = ActiveConfig::Hidden;
+    if (RowStride(act) != width || RowStride(gate) != width) trap();
+    G::Project<true>(TensorData<bfloat16_t>(act), TensorData<bfloat16_t>(gate), partials,
+                     rows, rows, rows, worker, {width, width});
+#else
+    const int sub = get_sub_block_id(slots);
+    asc_sync_intra_arrive(PIPE_MTE3, kProjectionInputReady + 16 * sub);
+    set_mask_norm();
+    set_vector_mask(-1, -1);
+    set_ctrl(sbitset1(ctrl, 60));
+    auto* bias = mhc_tensor(slots, 10);
+    auto* indices = mhc_tensor(slots, 19);
+    auto* weights = mhc_tensor(slots, 20);
+    deepseek_v41_gate_aiv::Route<ActiveConfig>(
+        TensorData<float>(bias), partials, TensorData<int32_t>(indices),
+        TensorData<float>(weights), rows, rows, bias->shapes[0], worker * 2 + sub, RowStride(bias),
+        RowStride(indices), RowStride(weights));
+#endif
+    pipe_barrier(PIPE_ALL);
+    set_ctrl(ctrl);
+}
 #endif
 
 #if defined(MEGA_MHC_FFN)
@@ -3925,6 +3967,9 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     if (rows == 0)
         return;
     normalize_mhc(slots, rows);
+#endif
+#ifdef MHC_PREFILL_GATE
+    project_prefill_gate(slots, rows);
 #endif
 #if defined(MHC_QKV) || defined(MEGA_MHC_GATE)
 #if defined(__DAV_VEC__)

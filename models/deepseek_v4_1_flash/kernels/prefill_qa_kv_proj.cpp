@@ -213,6 +213,16 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     const int worker = get_block_idx(args);
     const int workers = get_block_num(args);
     auto* scales = reinterpret_cast<__gm__ Sf*>(tensor_data<uint16_t>(args, 1));
-    Projection<256, 224, 128>::project(payload, scales, scale_pitch, qa, window, output, active, worker, workers);
+    // A short replay fits two groups of 14 columns, with no tile straddling QA and KV.
+    // TLOAD reads a full M tile, so check that the last tile fits the padded HC input.
+    if (active <= 160 && (active + 79) / 80 * 80 <= scale_pitch) {
+        Projection<80, 128, 256>::project(payload, scales, scale_pitch, qa, window, output, active, worker, workers);
+    } else if (active <= 288 && (active + 143) / 144 * 144 <= scale_pitch) {
+        Projection<144, 128, 128>::project(payload, scales, scale_pitch, qa, window, output, active, worker, workers);
+    } else if (active <= 512) {
+        Projection<256, 128, 128>::project(payload, scales, scale_pitch, qa, window, output, active, worker, workers);
+    } else {
+        Projection<256, 224, 128>::project(payload, scales, scale_pitch, qa, window, output, active, worker, workers);
+    }
 }
 #endif

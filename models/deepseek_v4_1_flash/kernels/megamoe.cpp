@@ -722,7 +722,13 @@ struct SymBuffer {
 namespace deep_gemm::mega_moe::layout {
 
 constexpr uint32_t BLOCK_M = 256, BLOCK_N = 256;
-constexpr uint32_t kNumCompletionMBlocks = 16;
+constexpr uint32_t kRingAlignment = 16;
+#if defined(MOE_PREFILL_ROWS)
+constexpr uint32_t kNumCompletionMBlocks = 1;
+#else
+constexpr uint32_t kNumCompletionMBlocks = kRingAlignment;
+#endif
+static_assert(kRingAlignment % kNumCompletionMBlocks == 0);
 constexpr uint32_t kNumProgressShards = 4;
 constexpr uint8_t kMetadataPrefixesReady = 1, kMetadataComplete = 2;
 constexpr uint32_t kNumMaxExperts = 1024, kNumMaxLocalExperts = 512;
@@ -808,8 +814,8 @@ struct Config : TopkField<kNumTopk> {
     static constexpr uint32_t kMaxRingBlocks = aligned(
         1 + ceil_div(kNumAICores, hidden / BLOCK_N) +
         ceil_div(3 * kNumAICores, intermediate_hidden / (BLOCK_N / 2)) +
-        2 * kNumCompletionMBlocks,
-        kNumCompletionMBlocks);
+        2 * kRingAlignment,
+        kRingAlignment);
 
     constexpr __aicore__ __attribute__((always_inline)) Config(
         uint32_t num_ranks_, uint32_t num_experts_, uint32_t num_max_tokens_per_rank_, uint32_t num_topk_ = kNumTopk
@@ -853,6 +859,19 @@ struct Config : TopkField<kNumTopk> {
     constexpr __aicore__ __attribute__((always_inline)) uint64_t get_num_max_m_blocks() const {
         return num_max_m_blocks;
     }
+
+#if defined(MOE_PREFILL_ROWS)
+    // When both halves of a two-block expert would exceed the 128-row
+    // Cube tile, keep one at 128 and alternate its position across experts.
+    // The dispatch map and each compute cursor must use the same split.
+    static constexpr __aicore__ __attribute__((always_inline)) uint32_t split_two_blocks(
+        uint32_t expert, uint32_t blocks, uint32_t fracs) {
+        constexpr uint32_t half = BLOCK_M / 2 / FRAC_MN;
+        if (blocks == 2 && fracs >= 2 * half + 2 && fracs <= 3 * half)
+            return (expert & 1) ? fracs - half : half;
+        return 0;
+    }
+#endif
 
     template <bool kLowLatency>
     constexpr __aicore__ __attribute__((always_inline)) uint32_t get_routed_m_blocks(uint32_t num_tokens) const {
@@ -1210,6 +1229,11 @@ void build_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_idx, __gm
             const uint64_t prev_meta_end = asc_ldcg(const_cast<__gm__ uint64_t*>(&retired_ptr->metadata_end));
             next_epoch = prev_epoch + 1;
             const bool metadata_reusable = prev_epoch == 0 or (
+#if defined(MOE_PREFILL_ROWS)
+                // A short replay can follow a full Prefill layer. Preserve the large
+                // workspace's retirement wait before publishing the next counts.
+                kConfig.num_max_tokens_per_rank <= layout::kLowLatencyTokenLimit and
+#endif
                 kLowLatency and prev_experts == kConfig.num_experts and
                 kWorkspace.src_token_metadata.offset + kConfig.num_src_indices * sizeof(uint64_t) <= prev_meta_end);
             for (uint32_t peer_idx = dst_rank_begin + thread_idx;
@@ -1351,9 +1375,16 @@ void build_metadata(__gm__ uint8_t* buffer, __gm__ const RouteId* topk_idx, __gm
             const uint32_t num_m_fracs = simt::ceil_div(num_expert_tokens, FRAC_MN);
             const uint32_t num_m_fracs_per_block = num_m_fracs / num_expert_m_blocks;
             const uint32_t num_larger_m_blocks = num_m_fracs % num_expert_m_blocks;
+#if defined(MOE_PREFILL_ROWS)
+            const uint32_t first = kConfig.split_two_blocks(local_expert_idx, num_expert_m_blocks, num_m_fracs);
+#endif
             for (uint32_t m_idx = threadIdx.x * cohort_cores + core_idx; m_idx < num_expert_tokens; m_idx += layout::kNumDispatchThreads * cohort_cores) {
                 const uint32_t m_frac_idx = m_idx / FRAC_MN;
-                const uint32_t expert_m_block_idx = m_frac_idx < num_larger_m_blocks * (num_m_fracs_per_block + 1) ?
+                const uint32_t expert_m_block_idx =
+#if defined(MOE_PREFILL_ROWS)
+                    first ? static_cast<uint32_t>(m_frac_idx >= first) :
+#endif
+                    m_frac_idx < num_larger_m_blocks * (num_m_fracs_per_block + 1) ?
                     m_frac_idx / (num_m_fracs_per_block + 1) : (m_frac_idx - num_larger_m_blocks) / num_m_fracs_per_block;
                 const uint32_t src_m_idx = static_cast<uint64_t>(m_idx) * src_m_stride % num_expert_tokens;
                 uint32_t src_rank_idx = 0;
@@ -1416,6 +1447,15 @@ struct ExpertCursor {
         }
         const uint32_t expert_m_block_idx = pool_block_idx + num_expert_m_blocks - pool_block_end;
         const uint32_t num_m_fracs = ceil_div(num_expert_tokens, FRAC_MN);
+#if defined(MOE_PREFILL_ROWS)
+        const uint32_t first = kConfig.split_two_blocks(local_expert_idx, num_expert_m_blocks, num_m_fracs);
+        if (first) {
+            const uint32_t boundary = first * FRAC_MN;
+            if (expert_m_begin != nullptr)
+                *expert_m_begin = expert_m_block_idx == 0 ? 0 : boundary;
+            return expert_m_block_idx == 0 ? boundary : num_expert_tokens - boundary;
+        }
+#endif
         const uint32_t num_m_fracs_per_block = num_m_fracs / num_expert_m_blocks;
         const uint32_t num_larger_m_blocks = num_m_fracs % num_expert_m_blocks;
 
@@ -1432,7 +1472,7 @@ __aicore__ __attribute__((always_inline)) inline uint32_t take_linear_task(
     uint32_t num_shared_tokens, uint32_t num_routed_m_blocks,
                                             LinearTaskState& state, uint32_t core_idx,
                                             BlockPhase& block_phase, CoreTopology<kFullTopology> topology,
-                                            bool metadata_ready = true, bool low_latency = kLowLatency) {
+                                            bool metadata_ready = true, bool low_latency = kLowLatency, uint32_t topk = kNumTopk) {
     using ConfigT = layout::Config<kNumTopk>;
     const uint32_t domains = topology.domains();
     const uint32_t cores_per_domain = topology.cores_per_domain();
@@ -1451,13 +1491,29 @@ __aicore__ __attribute__((always_inline)) inline uint32_t take_linear_task(
     auto& [l1_base, l2_base, shared_l1_base, shared_l2_base] = state.task_base;
     const uint32_t domain_idx = core_idx / cores_per_domain;
     const uint32_t local_core_idx = core_idx % cores_per_domain;
+#if defined(MOE_PREFILL_ROWS)
+    // A fragmented pool mixes full blocks and short blocks. Keep several
+    // ready M blocks available to cover unequal times at a dependency wave.
+    const bool fragmented = num_routed_m_blocks > ceil_div(num_shared_tokens * topk, layout::BLOCK_M);
+    // The shared up projection uses 20 K panels vs 9 on the way down.
+    // Give the first two down rounds to the workers that skipped the
+    // partial up round. Always leave a full down round for the ordinary
+    // per-worker completion signal.
+    const uint32_t shared_tail = kFullTopology && !low_latency && num_shared_l2_tasks >= 3 * cores_per_domain
+        ? num_shared_l1_tasks % cores_per_domain : 0;
+    const uint32_t l1_lookahead = low_latency ? 2 * num_local_n_blocks[0] :
+        (fragmented ? 4 * num_local_n_blocks[0] : cores_per_domain);
+#else
     const uint32_t l1_lookahead = low_latency ? 2 * num_local_n_blocks[0] : cores_per_domain;
+    constexpr uint32_t shared_tail = 0;
+#endif
 
     while (true) {
         BlockPhase phase;
         if (shared_l1_base < num_shared_l1_tasks) {
             phase = BlockPhase::kSharedLinear1;
-        } else if (metadata_ready and shared_l2_base < num_shared_l2_tasks and (not low_latency or (l1_base >= num_l1_tasks and l2_base >= num_l2_tasks))) {
+        } else if (metadata_ready and shared_l2_base < num_shared_l2_tasks + 2 * shared_tail and
+                   (not low_latency or (l1_base >= num_l1_tasks and l2_base >= num_l2_tasks))) {
             phase = BlockPhase::kSharedLinear2;
         } else {
             block_phase = metadata_ready ? BlockPhase::kDone : BlockPhase::kNone;
@@ -1468,16 +1524,44 @@ __aicore__ __attribute__((always_inline)) inline uint32_t take_linear_task(
             if (not is_linear1 and l1_base < num_l1_tasks) {
                 const uint32_t required_linear1_task_end = ceil_div(min(l2_base + cores_per_domain, num_l2_tasks),
                     num_local_n_blocks[1]) * num_local_n_blocks[0];
-                is_linear1 = l1_base < required_linear1_task_end + l1_lookahead;
+                uint32_t release = required_linear1_task_end + l1_lookahead;
+#if defined(MOE_PREFILL_ROWS)
+                // Without ring wrap, adjacent up-projection waves can run together.
+                // AIC and both vector lanes make this decision from the same block count.
+                if (kFullTopology && low_latency && num_routed_m_blocks <= ConfigT::kMaxRingBlocks &&
+                    num_shared_tokens * topk <= 64 * num_routed_m_blocks) {
+                    const uint32_t waves = 8u * cores_per_domain;
+                    release = ceil_div(release, waves) * waves;
+                }
+#endif
+                is_linear1 = l1_base < release;
             }
             phase = is_linear1 ? BlockPhase::kLinear1 : BlockPhase::kLinear2;
         }
 
         const uint32_t phase_offsets[]{num_shared_l1_tasks, num_shared_l1_tasks + num_l1_tasks, 0, num_shared_l1_tasks + num_l1_tasks + num_l2_tasks};
         const uint32_t phase_idx = static_cast<uint32_t>(phase) - 1;
-        const uint32_t local_task_idx = state.task_base[phase_idx] +
-            (local_core_idx + cores_per_domain - phase_offsets[phase_idx] % cores_per_domain) % cores_per_domain;
+        const uint32_t wave = state.task_base[phase_idx];
+        uint32_t worker = local_core_idx;
+#if defined(MOE_PREFILL_ROWS)
+        if constexpr (kFullTopology) {
+            if (!low_latency && fragmented && phase_idx < 2) {
+                // Rotate workers within a single wave only. Each cursor
+                // continues to visit its own M blocks monotonically.
+                if (phase_idx == 1)
+                    worker = 1u + num_l1_tasks + cores_per_domain - worker;
+                worker += 2 * (wave / cores_per_domain);
+            }
+        }
+#endif
         state.task_base[phase_idx] += cores_per_domain;
+        uint32_t local_task_idx = wave +
+            (worker + cores_per_domain - phase_offsets[phase_idx] % cores_per_domain) % cores_per_domain;
+        if (phase == BlockPhase::kSharedLinear2 && shared_tail) {
+            if (wave < 2 * cores_per_domain && local_core_idx < shared_tail)
+                continue;
+            local_task_idx = wave + local_core_idx - (wave == 0 ? shared_tail : 2 * shared_tail);
+        }
         if (local_task_idx < num_tasks[phase_idx]) {
             block_phase = phase;
             const uint32_t local_n = num_local_n_blocks[phase_idx];
@@ -1614,6 +1698,7 @@ __simd_vf__ inline void vf_swiglu_quant(__ubuf__ bfloat16_t* input, __ubuf__ flo
     }
 }
 
+template <uint32_t kFullInputs = 0>
 __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, uint32_t num_inputs, uint32_t num_channels) {
     constexpr uint32_t kNumChannelsPerVector = sizeof(vector_bfloat16_t) / sizeof(bfloat16_t);
     const auto mask_b16 = asc_create_mask_b16(PAT_ALL);
@@ -1622,6 +1707,8 @@ __simd_vf__ inline void vf_combine_reduce(__ubuf__ bfloat16_t* inputs, uint32_t 
     asc_duplicate_scalar(zero_bf16, 0);
     auto output_ptr = inputs;
 
+    if constexpr (kFullInputs > 0)
+        num_inputs = kFullInputs;
     for (uint32_t channel_idx = 0; channel_idx < num_channels; channel_idx += kNumChannelsPerVector) {
         vector_float sum0, sum1;
         asc_duplicate_scalar(sum0, 0.0f);
@@ -2042,6 +2129,27 @@ constexpr PipeEvent<PIPE_MTE1, PIPE_MTE2> kL1AEmpty{0}, kSFEmpty{kNumL1AStages};
 static_assert(kNumL1AStages + kNumSFStages <= 8);
 constexpr IntraBlockEvent<0> kL1BFull{0}, kL1BEmpty{0};
 
+// Replay assigns selected K panels to the epilogue subblock. Keep its private
+// intra-block event separate from both linear-output rings.
+#if defined(MOE_PREFILL_ROWS)
+constexpr bool kSplitB = true;
+#else
+constexpr bool kSplitB = false;
+#endif
+// Below this tile height R1 spends more cycles fetching weights
+// than issuing MX products. Give the epilogue lane a share of K.
+constexpr uint32_t kAssistMaxRows = 96;
+constexpr IntraBlockEvent<1> kAuxFull{6}, kAuxEmpty{6};
+constexpr uint32_t kAssistFirst = 9, kAssistEnd = 19, kAssistStep = 3;
+__aicore__ inline bool is_aux_panel(uint32_t k_idx) {
+    const uint32_t i = k_idx / BLOCK_K;
+    return i >= kAssistFirst && i < kAssistEnd && (i - kAssistFirst) % kAssistStep == 0;
+}
+constexpr PipeEvent<PIPE_MTE2, PIPE_V> kAuxRawFull{2};
+constexpr PipeEvent<PIPE_V, PIPE_MTE2> kAuxRawEmpty{2};
+constexpr PipeEvent<PIPE_V, PIPE_MTE3> kAuxNZFull{2};
+constexpr PipeEvent<PIPE_MTE3, PIPE_V> kAuxNZEmpty{2};
+
 constexpr PipeEvent<PIPE_MTE2, PIPE_V> kFP4Full{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE2> kFP4Empty{0};
 constexpr PipeEvent<PIPE_V, PIPE_MTE3> kNZFull{0};
@@ -2220,7 +2328,12 @@ __aicore__ __attribute__((always_inline)) inline bool advance_combine_reduce(
         (void)hc_parity;
         (void)hc_prefetch_tok;
         wait<PIPE_MTE2, PIPE_V>(kReduceFull, reduce_stage_idx);
-        vf_combine_reduce(ub_inputs, num_inputs, num_channels);
+#if defined(MOE_PREFILL_ROWS)
+        if (num_inputs == kNumInputs)
+            vf_combine_reduce<kNumInputs>(ub_inputs, kNumInputs, num_channels);
+        else
+#endif
+            vf_combine_reduce(ub_inputs, num_inputs, num_channels);
         notify<PIPE_V, PIPE_MTE3>(kReduceOutputFull, reduce_stage_idx);
         wait<PIPE_V, PIPE_MTE3>(kReduceOutputFull, reduce_stage_idx);
         copy_ub_to_gm(output + static_cast<uint64_t>(token_idx) * kConfig.hidden + channel_base,
@@ -2360,18 +2473,27 @@ __aicore__ __attribute__((always_inline)) inline bool advance_combine_reduce(
         return false;
 
     while (state.num_remaining_tokens > 0) {
-        const uint32_t token_idx = state.token_idx;
-        const uint32_t next_token_idx = token_idx + vectors < num_tokens ? token_idx + vectors : token_idx % vectors;
-        const uint32_t word_idx = token_idx / (vectors * state.kNumBitsPerWord);
-        const uint32_t token_bit = 1u << (token_idx / vectors % state.kNumBitsPerWord);
+        const uint32_t cursor = state.token_idx;
+        const uint32_t next_token_idx = cursor + vectors < num_tokens ? cursor + vectors : cursor % vectors;
+        const uint32_t word_idx = cursor / (vectors * state.kNumBitsPerWord);
+        const uint32_t token_bit = 1u << (cursor / vectors % state.kNumBitsPerWord);
 
         const uint32_t completed_mask = state.reduced_token_mask[word_idx];
         if (completed_mask & token_bit) {
             const uint32_t next_bit_idx = asc_ffz(static_cast<uint64_t>(completed_mask | (token_bit - 1u)));
-            const uint32_t next_pending_token_idx = (word_idx * state.kNumBitsPerWord + next_bit_idx) * vectors + token_idx % vectors;
-            state.token_idx = next_pending_token_idx < num_tokens ? next_pending_token_idx : token_idx % vectors;
+            const uint32_t next_pending_token_idx = (word_idx * state.kNumBitsPerWord + next_bit_idx) * vectors + cursor % vectors;
+            state.token_idx = next_pending_token_idx < num_tokens ? next_pending_token_idx : cursor % vectors;
             continue;
         }
+        uint32_t token_idx = cursor;
+#if defined(MOE_PREFILL_ROWS)
+        // Vary each vector lane's row within a full stripe. This evens out the
+        // work left after the last expert publishes a completion prefix.
+        if constexpr (kFullTopology && !kLowLatency) {
+            if (cursor < num_tokens / vectors * vectors)
+                token_idx ^= (cursor / vectors * 11u) & (vectors - 1);
+        }
+#endif
 
         bool all_routes_valid = state.channel_idx == 0;
         if (state.channel_idx == 0) {
@@ -2623,6 +2745,8 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
     uint32_t fp4_stage_idx = 0, nz_stage_idx = 0;
     uint32_t l1b_stage_idx = 0;
     uint32_t dummy_parity = 0;
+    static_assert(kNumL1BStages == 3);
+    constexpr bool split_b = kSplitB && kFullTopology && kLowLatency && kNumTopk == 6;
     bool had_routed_task = false;
 
     while (true) {
@@ -2640,7 +2764,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
         const uint32_t pool_block_idx = task_idx / num_n_blocks;
         const uint32_t n_block_idx = task_idx % num_n_blocks;
         const uint32_t layer_idx = is_linear1 ? 0 : 1;
-        expert_cursors[layer_idx].advance_to(kWorkspace, buffer, pool_block_idx, topology);
+        const uint32_t valid_m = expert_cursors[layer_idx].advance_to(kWorkspace, buffer, pool_block_idx, topology);
         const auto weight_l2_hint = pool_block_idx + 1 < expert_cursors[layer_idx].pool_block_end ?
             asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : (expert_cursors[layer_idx].num_expert_m_blocks > 1 ?
                 asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP);
@@ -2649,6 +2773,12 @@ __aicore__ __attribute__((always_inline)) inline void aiv0_weight_pipeline(
         const auto up_weight = weights.l1_up.data;
 
         for (uint32_t k_idx = 0; k_idx < num_k; k_idx += BLOCK_K) {
+            if constexpr (split_b) {
+                if (is_linear1 && valid_m <= kAssistMaxRows && is_aux_panel(k_idx)) {
+                    l1b_stage_idx = (l1b_stage_idx + 1) % kNumL1BStages;
+                    continue;
+                }
+            }
             wait<PIPE_V, PIPE_MTE2>(kFP4Empty, fp4_stage_idx);
 #ifdef __DAV_VEC__
             cann_weights::load_routed_panel<BLOCK_K>(
@@ -2737,6 +2867,7 @@ __aicore__ __attribute__((always_inline)) inline void aic_gemm_pipeline(
     uint32_t l1_stage_idx = 0;
     uint32_t sf_stage_idx = 0;
     uint32_t num_issued_gemms = 0;
+    const bool split_b = kSplitB && kFullTopology && low_latency && kConfig.num_topk == 6;
     bool routed_l1b_initialized = false;
     uint32_t l0a_stage_idx = 0, l0b_stage_idx = 0;
     bool wait_before_l0a_load = true;
@@ -2747,7 +2878,7 @@ __aicore__ __attribute__((always_inline)) inline void aic_gemm_pipeline(
     while (true) {
         sched::BlockPhase block_phase;
         const auto task_idx = sched::take_linear_task<kNumTopk, kLowLatency>(
-            num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, topology, metadata_ready, low_latency);
+            num_tokens, num_routed_m_blocks, schedule, core_idx, block_phase, topology, metadata_ready, low_latency, kConfig.num_topk);
         if (block_phase == sched::BlockPhase::kDone)
             break;
         if (block_phase == sched::BlockPhase::kNone) {
@@ -2851,8 +2982,12 @@ __aicore__ __attribute__((always_inline)) inline void aic_gemm_pipeline(
                 }
 
                 wait<PIPE_MTE2, PIPE_MTE1>(kL1AFull, l1_stage_idx);
-                if (not is_shared)
-                    wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
+                if (not is_shared) {
+                    if (split_b && is_linear1 && valid_m <= kAssistMaxRows && is_aux_panel(k_idx))
+                        wait_intra_block<PIPE_MTE1, 1>(kAuxFull, l1_stage_idx);
+                    else
+                        wait_intra_block<PIPE_MTE1, 0>(kL1BFull, l1_stage_idx);
+                }
 
                 for (uint32_t k_mad_idx = 0; k_mad_idx < valid_k; k_mad_idx += MAD_K) {
                     const uint32_t sf_pair_idx_in_chunk = (sf_pair_idx + k_mad_idx / MX_SF_DIVISOR) % kNumSFPairsPerChunk;
@@ -2919,8 +3054,12 @@ __aicore__ __attribute__((always_inline)) inline void aic_gemm_pipeline(
                     l0a_stage_idx = (l0a_stage_idx + 1) % kNumL0Stages;
                 }
 
-                if (not is_shared)
-                    notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, l1_stage_idx);
+                if (not is_shared) {
+                    if (split_b && is_linear1 && valid_m <= kAssistMaxRows && is_aux_panel(k_idx + kNumL1BStages * BLOCK_K))
+                        notify_intra_block<PIPE_MTE1, 1>(kAuxEmpty, l1_stage_idx);
+                    else
+                        notify_intra_block<PIPE_MTE1, 0>(kL1BEmpty, l1_stage_idx);
+                }
                 notify<PIPE_MTE1, PIPE_MTE2>(kL1AEmpty, l1_stage_idx);
                 l1_stage_idx = (l1_stage_idx + 1) % kNumL1AStages;
                 if ((sf_pair_idx + BLOCK_K / MX_SF_DIVISOR) % kNumSFPairsPerChunk == 0 or k_idx + valid_k == num_k) {
@@ -2989,7 +3128,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
                                           const layout::SymBuffer<>& sym_buffer,
                                           CoreTopology<kFullTopology> topology,
                                           const hc_epilogue::HcPostArgs& hc_args,
-                                          const layout::FP8Buffer& input_acts) {
+                                          const layout::FP8Buffer& input_acts, const layout::Weights& weights) {
     using ConfigT = layout::Config<kNumTopk>;
     const auto& kConfig = kWorkspace.config;
     constexpr bool kHasSharedExperts = ConfigT::num_shared_experts > 0;
@@ -3011,7 +3150,13 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
     static_assert(ub_push_token.offset(kNumPushStagesWithEarlyReduce) <= UBSizeBytes, "AIV1 push UB overflow");
     constexpr auto ub_reduce_inputs = make_reduce_buffer<kNumTopk>(ub_push_token.offset(kNumPushStagesWithEarlyReduce));
     constexpr uint32_t num_push_stages_in_ub = (UBSizeBytes - ub_push_token.addr) / ub_push_token.size_per_stage();
-    constexpr uint32_t num_push_stages = kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
+    constexpr bool split_b = kSplitB && kFullTopology && kLowLatency && kNumTopk == 6;
+    constexpr uint32_t aux_raw = ub_push_token.offset(4);
+    constexpr uint32_t aux_nz = ub_accum.addr;
+    constexpr uint32_t aux_raw_stages = 2;
+    static_assert(!split_b || aux_raw + aux_raw_stages * (L0BSizeBytes / 2) <= UBSizeBytes);
+    static_assert(2 * L0BSizeBytes <= ub_accum.offset(kNumEpilogueStages));
+    constexpr uint32_t num_push_stages = split_b ? 4 : kLowLatency ? (num_push_stages_in_ub < kNumPushStages ? num_push_stages_in_ub : kNumPushStages) : kNumPushStagesWithEarlyReduce;
     static_assert(kLowLatency or (ub_reduce_inputs.offset(kNumReduceStages) <= UBSizeBytes and ub_reduce_inputs.shape_n > 0), "AIV1 UB overflow");
 
     const uint32_t num_shared_m_blocks = kHasSharedExperts ? ceil_div(num_tokens, BLOCK_M) : 0;
@@ -3176,6 +3321,21 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
         uint32_t num_completed_gemms = 0;
     };
     EpilogueState epi{};
+    bool aux_sent = false;
+    uint32_t aux_base = 0, buf = 0;
+    if constexpr (split_b) {
+        notify<PIPE_V, PIPE_MTE2, aux_raw_stages>(kAuxRawEmpty);
+        notify<PIPE_MTE3, PIPE_V, 2>(kAuxNZEmpty);
+    }
+
+    const auto fetch_route_weights = [&](uint32_t block, uint32_t begin, uint32_t count) __aicore__ {
+        const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
+            buffer, static_cast<uint64_t>(block) * BLOCK_M + begin);
+        wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
+        copy_gm_to_ub(ub_route_weights.ptr(), route_weights, 1, count,
+                      count * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
+        notify<PIPE_MTE2, PIPE_V>(kTopkFull);
+    };
 
     const auto advance_epilogue = [&](bool routed_push_submitted) __aicore__ -> void {
         if (epi.phase == sched::BlockPhase::kNone)
@@ -3195,9 +3355,6 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
                 (epi.phase == sched::BlockPhase::kSharedLinear2 and not routed_push_submitted)))
             return;
 
-        if (epi.m_idx_in_block == 0 and asc_load_dev(num_issued_gemms_ptr) == epi.num_completed_gemms)
-            return;
-
         const bool is_shared = epi.phase == sched::BlockPhase::kSharedLinear1 or epi.phase == sched::BlockPhase::kSharedLinear2;
         const bool is_linear1 = epi.phase == sched::BlockPhase::kLinear1 or epi.phase == sched::BlockPhase::kSharedLinear1;
         const uint32_t num_n_blocks = is_linear1 ?
@@ -3205,6 +3362,65 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
             kConfig.get_num_linear2_n_blocks();
         const uint32_t pool_block_idx = epi.task_idx / num_n_blocks;
 
+        if constexpr (split_b) {
+            // Linear 2 always consumes nine panels, an integral number of L1B rotations.
+            static_assert(ConfigT::intermediate_hidden % (kNumL1BStages * BLOCK_K) == 0);
+            if (!is_shared && is_linear1 && !aux_sent) {
+                // Do not queue an L1 wait on MTE3 until the whole row block is
+                // ready. AIV1 must still be able to dispatch the Cube's inputs.
+                if (!comm::is_block_ready(kWorkspace, buffer,
+                        layout::kDispatched,
+                        num_shared_m_blocks + pool_block_idx,
+                        topology.cores()))
+                    return;
+                epi.valid_m = epi.expert.advance_to(kWorkspace, buffer, pool_block_idx, topology);
+                constexpr uint32_t k = ConfigT::hidden;
+                constexpr uint32_t n = ConfigT::intermediate_hidden;
+                if (epi.valid_m <= kAssistMaxRows) {
+                    // The previous SwiGLU has retired its UB reads before the first
+                    // expansion. The last L1B handoff precedes this GEMM's FIX.
+                    constexpr PipeEvent<PIPE_MTE3, PIPE_V> accum_idle{5};
+                    notify<PIPE_MTE3, PIPE_V>(accum_idle);
+                    wait<PIPE_MTE3, PIPE_V>(accum_idle);
+                    for (uint32_t block = kAssistFirst; block < kAssistEnd; block += kAssistStep) {
+                        const uint32_t phase = (aux_base + block) % kNumL1BStages;
+                        const uint32_t slot = (kNumL1AStages + phase) * L0ASizeBytes;
+                        const uint32_t raw = aux_raw + buf * (L0BSizeBytes / 2);
+                        wait<PIPE_V, PIPE_MTE2>(kAuxRawEmpty, buf);
+#ifdef __DAV_VEC__
+                        cann_weights::load_routed_panel<BLOCK_K>(raw, weights.l1.data, weights.l1_up.data, true,
+                            epi.expert.local_expert_idx, k, n, epi.task_idx % num_n_blocks, block * BLOCK_K,
+                            asc_load_l2_cache_mode::NOTALLOC_KEEP);
+#endif
+                        notify<PIPE_MTE2, PIPE_V>(kAuxRawFull);
+                        wait<PIPE_MTE2, PIPE_V>(kAuxRawFull);
+                        wait<PIPE_MTE3, PIPE_V>(kAuxNZEmpty, buf);
+#ifdef __DAV_VEC__
+                        cann_weights::decode_routed_panel<BLOCK_K>(raw, aux_nz, buf);
+#endif
+                        notify<PIPE_V, PIPE_MTE2>(kAuxRawEmpty, buf);
+                        notify<PIPE_V, PIPE_MTE3>(kAuxNZFull);
+                        wait<PIPE_V, PIPE_MTE3>(kAuxNZFull);
+                        wait_intra_block<PIPE_MTE3, 1>(kAuxEmpty, phase);
+#ifdef __DAV_VEC__
+                        cann_weights::store_routed_panel<BLOCK_K>(slot, aux_nz, buf);
+#endif
+                        notify_intra_block<PIPE_MTE3, 1>(kAuxFull, phase);
+                        notify<PIPE_MTE3, PIPE_V>(kAuxNZEmpty, buf);
+                        buf ^= 1;
+                    }
+                }
+                aux_base = (aux_base + k / BLOCK_K) % kNumL1BStages;
+                fetch_route_weights(pool_block_idx, 0, min(STORE_BLOCK_M, epi.valid_m));
+                aux_sent = true;
+            }
+        }
+        // Assisted R1 has already passed the dispatch fence. No ring
+        // slot can need a local push. FIX->V is the data-ready event.
+        const bool direct_wait = split_b && aux_sent && epi.valid_m <= kAssistMaxRows &&
+            num_routed_m_blocks <= kConfig.get_num_ring_blocks() && pull.pool_block_idx == num_routed_m_blocks;
+        if (epi.m_idx_in_block == 0 && !direct_wait && asc_load_dev(num_issued_gemms_ptr) == epi.num_completed_gemms)
+            return;
         if (not is_linear1) {
             wait_intra_block<PIPE_S, 1>(kLinear2Full, epi.num_completed_gemms % kNumEpilogueStages);
             notify_intra_block<PIPE_S, 1>(kLinear2Empty, epi.num_completed_gemms % kNumEpilogueStages);
@@ -3215,19 +3431,14 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
                                              ConfigT::get_num_linear2_n_blocks()))
                 return;
 
-            if (epi.m_idx_in_block == 0)
+            if (epi.m_idx_in_block == 0 && (!split_b || is_shared))
                 epi.valid_m = is_shared ? min(num_tokens - pool_block_idx * BLOCK_M, BLOCK_M) :
                     epi.expert.advance_to(kWorkspace, buffer, pool_block_idx, topology);
             const uint32_t stage_idx = epi.m_idx_in_block / STORE_BLOCK_M;
             const uint32_t stage_m_begin = stage_idx * STORE_BLOCK_M;
             const uint32_t stage_valid_m = min(STORE_BLOCK_M, epi.valid_m - stage_m_begin);
-            if (not is_shared) {
-                const auto route_weights = kWorkspace.routed.topk_weights.get_ptr(
-                    buffer, static_cast<uint64_t>(pool_block_idx) * BLOCK_M + stage_m_begin);
-                wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
-                copy_gm_to_ub(ub_route_weights.ptr(), route_weights, 1, stage_valid_m,
-                              stage_valid_m * sizeof(float), asc_load_l2_cache_mode::NORMAL_FIRST_VICTIM);
-                notify<PIPE_MTE2, PIPE_V>(kTopkFull);
+            if (!is_shared && (!split_b || stage_idx != 0)) {
+                fetch_route_weights(pool_block_idx, stage_m_begin, stage_valid_m);
             }
             wait_intra_block<PIPE_V, 1>(kLinear1Full, stage_idx);
             if (not is_shared)
@@ -3274,6 +3485,7 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
         }
 
         ++ epi.num_completed_gemms;
+        aux_sent = false;
 
         if (is_linear1) {
             publish_block_progress(layout::kLinear1Ready, (is_shared ? 0 : num_shared_m_blocks) + pool_block_idx);
@@ -3396,6 +3608,10 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
         return false;
     }, [&]() __aicore__ { comm::print_local_timeout(rank_idx); });
 
+    if constexpr (split_b) {
+        wait<PIPE_V, PIPE_MTE2, aux_raw_stages>(kAuxRawEmpty);
+        wait<PIPE_MTE3, PIPE_V, 2>(kAuxNZEmpty);
+    }
     wait<PIPE_MTE3, PIPE_MTE2, kNumPullStages>(kPullEmpty);
     wait<PIPE_V, PIPE_MTE2>(kTopkEmpty);
 
@@ -3538,7 +3754,7 @@ __aicore__ __attribute__((always_inline)) inline void mega_moe_device(
 #endif
         aiv1_epilogue_comm<kNumTopk, kLowLatency>(
             kWorkspace, buffer, output, num_tokens, rank_idx, reduce, activation_clamp, core_idx, sym_buffer, topology,
-            hc_args, input_acts);
+            hc_args, input_acts, weights);
     }
 
     // Release AIC workspace cleanup once local workspace reads have retired.
@@ -4053,18 +4269,27 @@ __aicore__ __attribute__((always_inline)) inline void run(__gm__ int64_t* args, 
     if (topk_raw != 3 && topk_raw != 6)
         trap();
     const uint32_t topk = static_cast<uint32_t>(topk_raw);
+#if defined(MOE_PREFILL_ROWS)
+    // Prepared rows bound the live prefix across EP, including peers with no local queries.
+    // Keep the physical capacity for workspace layout and use the bound for scheduling only.
+    const int64_t prepared_rows = args[kPreparedRowsArg];
+    const bool low_latency = max_tokens <= kLowLatencyTokenLimit ||
+                             (prepared_rows > 0 && prepared_rows <= kLowLatencyTokenLimit);
+#else
+    const bool low_latency = max_tokens <= kLowLatencyTokenLimit;
+#endif
     if (total_experts < topk || total_experts > kNumMaxExperts)
         trap();
 #ifdef __DAV_CUBE__
-    run_variant<0, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores, topk, max_tokens <= kLowLatencyTokenLimit);
+    run_variant<0, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores, topk, low_latency);
 #else
     if (topk == 3) {
-        if (max_tokens <= kLowLatencyTokenLimit)
+        if (low_latency)
             run_variant<3, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
         else
             run_variant<3, false, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
     } else {
-        if (max_tokens <= kLowLatencyTokenLimit)
+        if (low_latency)
             run_variant<6, true, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);
         else
             run_variant<6, false, kFullTopology>(args, num_ranks, local_experts, max_tokens, active_cores);

@@ -159,9 +159,9 @@ struct QbTilePipeline {
 };
 
 // All 32 AICs keep one padded row tile in L1. Each AIC owns 1024 output columns.
-// Alternating 256- and 128-column stripes fit two L0C buffers (144 KiB + 72 KiB).
+// Stripes of 224 and 192 columns keep both L0C buffers busy (126 KiB + 108 KiB).
 struct QbColumnSplit {
-    static constexpr int Rows = 144, MaxWidth = 256, Depth = QA;
+    static constexpr int Rows = 144, MaxWidth = 224, Depth = QA;
     static constexpr int Panel = 256, KStep = 128, Pitch = 32768, Groups = Depth / 32;
     static constexpr int Stages = 4, Panels = 5, Waves = 5, Buffers = 2;
     static constexpr int Columns = 1024;
@@ -169,9 +169,9 @@ struct QbColumnSplit {
     static constexpr int AS = BBase + Stages * Panel * MaxWidth;
     static constexpr int BS = AS + Rows * Groups;
     static_assert(Depth == Panels * Panel && Panel == 2 * KStep);
-    static_assert(Columns == 3 * MaxWidth + 2 * 128 && Columns * 32 == Pitch);
+    static_assert(Columns == 2 * MaxWidth + 3 * 192 && Columns * 32 == Pitch);
     static_assert(BS + 2 * MaxWidth * Groups <= 512 * 1024);
-    static_assert(Rows * (MaxWidth + (Buffers - 1) * 128) * 4 <= 256 * 1024);
+    static_assert(Rows * (MaxWidth + (Buffers - 1) * 192) * sizeof(float) <= 256 * 1024);
     static_assert(2 * KStep * MaxWidth <= 64 * 1024 && 2 * KStep * Rows <= 64 * 1024);
     using A = Nz<Rows, Depth>;
     using SA = Scale<Rows, Groups, TileType::Mat, true>;
@@ -271,7 +271,7 @@ struct QbColumnSplit {
         // Fill the four L1 weight slots while the AIVs normalize Q. Keep the
         // prefetch running across column stripes without draining the ring.
         for (int i = 0; i < Stages; ++i) {
-            load_b<256>(w, col, i, 0);
+            load_b<224>(w, col, i, 0);
         }
         asc_sync_intra_wait(PIPE_FIX, prefill_reuse::kQueryReady);
         asc_sync_inter_arrive(PIPE_FIX, prefill_reuse::kFirstQueryBarrier);
@@ -281,11 +281,11 @@ struct QbColumnSplit {
         load_qb_a<Rows>(x, xs, AS, a, sa);
         for (int i = 0; i < Stages; ++i)
             set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(i));
-        stripe<0, 256, 128>(w, q, col, live);
-        stripe<1, 128, 256>(w, q, col + 256, live);
-        stripe<2, 256, 128>(w, q, col + 384, live);
-        stripe<3, 128, 256>(w, q, col + 640, live);
-        stripe<4, 256, 256>(w, q, col + 768, live);
+        stripe<0, 224, 192>(w, q, col, live);
+        stripe<1, 192, 224>(w, q, col + 224, live);
+        stripe<2, 224, 192>(w, q, col + 416, live);
+        stripe<3, 192, 192>(w, q, col + 640, live);
+        stripe<4, 192, 224>(w, q, col + 832, live);
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
         asc_sync_pipe(PIPE_ALL);
@@ -457,11 +457,15 @@ __aicore__ inline void cube(__gm__ int64_t* a, unsigned core, unsigned prefix) {
     // tiles only when they fit both the worker budget and the padded HC pitch.
     const unsigned waves = ((rows + 255) / 256 * 8 + workers - 1) / workers;
     const unsigned m80 = (rows + 79) / 80;
+    const unsigned m128 = (rows + 127) / 128;
     const unsigned m144 = (rows + 143) / 144;
     if (preload)
         ShortDown::project(x, scale, pitch, qa, kv, down, rows, core, workers);
     else if (m80 * 8 <= workers && m80 * 80 <= pitch)
         Projection<80, 224, 128>::project(x, scale, pitch, qa, kv, down, rows, core, workers);
+    // Four M128 tiles cover a 512-row pitch and use all 32 workers in one wave.
+    else if (m128 * 8 <= workers && m128 * 128 <= pitch)
+        Projection<128, 224, 128>::project(x, scale, pitch, qa, kv, down, rows, core, workers);
     else if (m144 * 8 <= waves * workers && m144 * 144 <= pitch)
         Projection<144, 224, 128>::project(x, scale, pitch, qa, kv, down, rows, core, workers);
     else

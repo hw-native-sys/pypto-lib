@@ -1146,6 +1146,7 @@ def q_proj(
 
 
 PREFILL_QKV_M_TILE = 256
+PREFILL_QB_SHORT_M_TILE = 144
 
 
 MHC_ROWS_DYN = pl.dynamic("QA_WINDOW_MHC_ROWS_DYN")
@@ -1172,8 +1173,8 @@ def qa_kv_proj(
     kv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN], kv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
     projected: pl.Tensor, active: pl.Scalar[pl.INT32], worker_limit: pl.Scalar[pl.INDEX],
 ):
-    tiles = ((active + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE) * (QKV_WIDTH // 224)
-    workers = pl.min(tiles, pl.min(worker_limit, pl.system.available_cluster_count()))
+    # The native kernel chooses both tile dimensions from the active prefix.
+    workers = pl.min(worker_limit, pl.system.available_cluster_count())
     scale_pitch = pl.cast(pl.tensor.dim(scales, 1), pl.INT32)
     with pl.spmd(workers, name_hint="qa_kv_proj"):
         _qa_kv_proj(payload, scales, qa, qa_scale, kv, kv_scale, projected, active, scale_pitch)
@@ -1954,10 +1955,18 @@ def qb_proj(
     n_tiles = width // N_TILE
     # Narrow outputs spread single panels across workers before grouping four for prefetch.
     if n_tiles % 4 == 0 and n_tiles >= 4 * max_workers:
-        output = _qb_proj_wave(
-            payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
-            M_TILE, N_TILE, K_TILE, max_workers, 4, ready,
-        )
+        # A taller tile saves one weight pass on short grids. Halve N to fit both accumulators.
+        passes = (rows + PREFILL_QB_SHORT_M_TILE - 1) // PREFILL_QB_SHORT_M_TILE
+        if M_TILE == 128 and N_TILE == 256 and passes <= 2 and rows > passes * M_TILE:
+            output = _qb_proj_wave(
+                payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
+                PREFILL_QB_SHORT_M_TILE, 128, K_TILE, max_workers, 4, ready,
+            )
+        else:
+            output = _qb_proj_wave(
+                payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
+                M_TILE, N_TILE, K_TILE, max_workers, 4, ready,
+            )
     else:
         output = _qb_proj_wave(
             payload, packed_weight, activation_scale, weight_scale, output, rows, width, row_start,
@@ -2014,19 +2023,20 @@ def _qb_proj_wave(
             scale_a = pl.load(scale_view, [0, 0], [M_TILE, 40], valid_shape=[load_rows, 40],
                               target_memory=pl.Mem.Mat)
             scale_a = pl.set_validshape(scale_a, M_TILE, 40)
-            # Keep the first two K fragments in dedicated L0 slots across all N panels.
-            a_k0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a0"), pl.Mem.Left] = pl.tile.extract(
-                activation, 0, 0, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
-            )
-            sa_k0: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("qb_sa0"), pl.Mem.LeftScale] = pl.tile.extract(
-                scale_a, 0, 0, [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale,
-            )
-            a_k1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a3"), pl.Mem.Left] = pl.tile.extract(
-                activation, 0, K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
-            )
-            sa_k1: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("qb_sa3"), pl.Mem.LeftScale] = pl.tile.extract(
-                scale_a, 0, K_TILE // 32, [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale,
-            )
+            # Keep the first pair resident when four K fragments fit in L0A.
+            if M_TILE <= 128:
+                a_k0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a0"), pl.Mem.Left] = pl.tile.extract(
+                    activation, 0, 0, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
+                )
+                sa_k0: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("qb_sa0"), pl.Mem.LeftScale] = pl.tile.extract(
+                    scale_a, 0, 0, [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale,
+                )
+                a_k1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a3"), pl.Mem.Left] = pl.tile.extract(
+                    activation, 0, K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
+                )
+                sa_k1: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("qb_sa3"), pl.Mem.LeftScale] = pl.tile.extract(
+                    scale_a, 0, K_TILE // 32, [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale,
+                )
             for wave in pl.range(first_wave, last_wave):
                 col_base = wave * panels_per_wave * N_TILE
                 band = pl.tensor.view(b_packed, [N_TILE // 16, 16 * 40], offsets=[col_base // 16, 0])
@@ -2050,6 +2060,20 @@ def _qb_proj_wave(
                     next_col = col + N_TILE
                     next_scale = scale_b
                     w = w0
+                    if M_TILE > 128:
+                        # Reuse the two streaming slots for the first pair on every panel.
+                        a_k0: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a1"), pl.Mem.Left] = pl.tile.extract(
+                            activation, 0, 0, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
+                        )
+                        sa_k0: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("qb_sa1"), pl.Mem.LeftScale] = pl.tile.extract(
+                            scale_a, 0, 0, [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale,
+                        )
+                        a_k1: pl.Tile[[M_TILE, K_TILE], pl.FP8E4M3FN, pl.MemRef("qb_a2"), pl.Mem.Left] = pl.tile.extract(
+                            activation, 0, K_TILE, [M_TILE, K_TILE], target_memory=pl.Mem.Left,
+                        )
+                        sa_k1: pl.Tile[[M_TILE, K_TILE // 32], pl.FP8E8M0, pl.MemRef("qb_sa2"), pl.Mem.LeftScale] = pl.tile.extract(
+                            scale_a, 0, K_TILE // 32, [M_TILE, K_TILE // 32], target_memory=pl.Mem.LeftScale,
+                        )
                     b0: pl.Tile[[K_TILE, N_TILE], pl.FP8E4M3FN, pl.MemRef("qb_b0"), pl.Mem.Right] = pl.tile.extract(
                         w, 0, 0, [K_TILE, N_TILE], target_memory=pl.Mem.Right,
                     )

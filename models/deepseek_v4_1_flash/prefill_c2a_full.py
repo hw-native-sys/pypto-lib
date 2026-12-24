@@ -82,13 +82,14 @@ INDEX_TOPK = M.index_topk
 
 
 @pl.jit.inline(auto_scope=False)
-def c2a_score_rows(main_slots: pl.Tensor, index_cache: pl.Tensor, index_block_table: pl.Tensor):
-    """Return the KV gather size and the per-query score bound."""
-    total = pl.tensor.dim(main_slots, 0)
+def c2a_workspace_rows(main_slots: pl.Tensor, index_cache: pl.Tensor, index_block_table: pl.Tensor):
+    """Bound the packed KV gathers by the batch and each score row by one request."""
     max_row_keys = dense_prefill_keys(main_slots, index_cache, index_block_table)
-    # The direct mapper needs no gather. Keep one row for the scratch allocation.
-    gather_rows = pl.max(1, total * pl.cast(max_row_keys > INDEX_TOPK, pl.INDEX))
-    return gather_rows, max_row_keys
+    # C1A and C2A share the slot capacity, but C2A can address fewer keys.
+    main_rows = pl.min(pl.tensor.dim(main_slots, 0), pl.tensor.dim(index_block_table, 0) * max_row_keys)
+    # Direct mapping skips Index-K scoring while attention still reads the main KV.
+    gather_rows = pl.max(1, main_rows * pl.cast(max_row_keys > INDEX_TOPK, pl.INDEX))
+    return main_rows, gather_rows, max_row_keys
 
 
 @pl.jit.inline(auto_scope=False)
@@ -223,7 +224,7 @@ def prefill_c2a_full(
 ):
     """Publish the window, compressed KV and index keys, then attend to all active queries."""
     capacity = pl.tensor.dim(kv_hidden, 0)
-    index_total_k, max_row_keys = c2a_score_rows(main_slots, index_cache, index_block_table)
+    main_rows, index_total_k, max_row_keys = c2a_workspace_rows(main_slots, index_cache, index_block_table)
     zero_bf16_padding(kv_hidden, kv_token_count)
     if kv_token_count > 0:
         # Small projections share the Cube cores with the index projection.
@@ -253,7 +254,7 @@ def prefill_c2a_full(
             index_cache, pair_count, compressed,
             index_scales=index_scales, positions=pair_metadata[2],
         )
-        _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
+        _main = prepare_prefill_main(compressed_cache, main_slots, main_rows, kv_work, main_offset)
 
         index_kv, index_kv_sf = load_prefill_kv_native(
             main_slots, index_cache, index_total_k, sparse=False,
@@ -786,7 +787,7 @@ def prefill_c2a_full_cp(
 ):
     """Exchange compressor tails, pooled rows and window KV in consecutive CP epochs."""
     capacity = pl.tensor.dim(q_hidden, 0)
-    index_total_k, max_row_keys = c2a_score_rows(main_slots, index_cache, index_block_table)
+    main_rows, index_total_k, max_row_keys = c2a_workspace_rows(main_slots, index_cache, index_block_table)
     main_offset = pl.tensor.dim(history_slots, 0) + kv_token_count
     padded_rows = (capacity + 255) // 256 * 256
     projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
@@ -853,7 +854,7 @@ def prefill_c2a_full_cp(
     window_ready[0] = gathered
 
     if kv_token_count > 0:
-        _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
+        _main = prepare_prefill_main(compressed_cache, main_slots, main_rows, kv_work, main_offset)
 
     if q_token_count > 0:
         index_kv, index_kv_sf = load_prefill_kv_native(
@@ -1607,10 +1608,10 @@ def _index_bytes(chunk, keys):
     return scales + payload + weights + max(projected, logits), 0
 
 
-def c2a_full_workspace(local, current, count, active, keys, max_row_keys):
+def c2a_full_workspace(local, current, count, active, keys, max_row_keys, requests):
     compressor = _compressor_bytes(local, current, count)
-    # c2a_score_rows keeps one scratch row when the direct mapper can return every key.
-    gather_rows = 1 if max_row_keys <= INDEX_TOPK else keys
+    # Match the batch-wide Index-K gather in c2a_workspace_rows.
+    gather_rows = 1 if max_row_keys <= INDEX_TOPK else min(keys, requests * max_row_keys)
     # CP1 projects Q and Index-Q once for the batch. Only CP splits the outer query loop.
     query_tile = max(1, active) if CP_SIZE == 1 else prefill_dense_tile(max_row_keys)
     indexed = prefill_indexed_bytes(
@@ -1623,9 +1624,10 @@ def c2a_full_workspace(local, current, count, active, keys, max_row_keys):
 def prefill_c2a_full_ring_heap(specs, args):
     inputs = PrefillAttentionInputs(specs, args, "main_slots", "index_cache", "index_block_table")
     max_row_keys = prefill_max_row_keys(inputs.by_name)
+    requests = inputs.by_name["index_block_table"].shape[-2]
     peak = 0
     for count, active in inputs.workloads:
-        work = c2a_full_workspace(inputs.local, inputs.current, count, active, inputs.keys, max_row_keys)
+        work = c2a_full_workspace(inputs.local, inputs.current, count, active, inputs.keys, max_row_keys, requests)
         peak = max(peak, inputs.entry + work)
     return inputs.indexed_heap(peak)
 
