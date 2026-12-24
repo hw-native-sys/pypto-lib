@@ -65,7 +65,7 @@ def decode_c1a_reindex(
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
-    window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
+    window_indices: pl.Tensor,
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     request_ids: pl.Tensor[[T_DYN], pl.INT32],
@@ -93,7 +93,10 @@ def decode_c1a_reindex(
 ):
     """Run native QKV, sparse attention and O projection."""
     tokens = pl.tensor.dim(payload, 0)
-    index_query = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
+    # Bound the index views by both the window capacity and the allocated payload rows.
+    max_token = pl.min(pl.tensor.dim(window_indices, 0), tokens)
+    index_query_storage = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
+    index_query = index_query_storage[:max_token, :]
     index_query_scale = pl.create_tensor([tokens * INDEX_H, 4], dtype=pl.FP8E8M0)
     index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
     projected_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH], dtype=pl.BF16)
@@ -251,7 +254,8 @@ def l2_decode_c1a_reindex(
             compressed_cache, request_ids, compressed_lens, index_cache, index_block_table,
             pool_block_ids, index_weights_proj,
             mapping, physical, kv_splits, compact, stats, range_costs, compact_lens, True,
-            topk_indices, warmup_out, num_tokens, pl.tensor.dim(index_block_table, 1), pl.tensor.dim(index_block_table, 1),
+            topk_indices, warmup_out, num_tokens,
+            pl.tensor.dim(index_block_table, 1), pl.tensor.dim(index_block_table, 1),
             index_scales=index_cache_scale,
         )
     decode_c1a_reindex(
@@ -260,7 +264,8 @@ def l2_decode_c1a_reindex(
         compressed_cache, request_ids, compressed_lens, index_cache, index_block_table,
         pool_block_ids, index_weights_proj,
         mapping, physical, kv_splits, compact, stats, range_costs, compact_lens, not validate_reuse,
-        topk_indices, output, num_tokens, pl.tensor.dim(index_block_table, 1), pl.tensor.dim(index_block_table, 1),
+        topk_indices, output, num_tokens,
+        pl.tensor.dim(index_block_table, 1), pl.tensor.dim(index_block_table, 1),
         index_scales=index_cache_scale,
     )
 

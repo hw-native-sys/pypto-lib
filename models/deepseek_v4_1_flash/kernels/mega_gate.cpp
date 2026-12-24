@@ -437,6 +437,10 @@ struct CubeGate {
         __gm__ bfloat16_t* x, __gm__ bfloat16_t* weight, __gm__ float* partials,
         int active, int input_rows, int plane_rows, int worker, InputStrides strides)
     {
+        // With no waves, single-panel Replay cannot release the prefetch events.
+        if (active <= 0) {
+            return;
+        }
         const int tiles = (active + TokenTile - 1) / TokenTile;
         PrimeEvents();
 
@@ -524,6 +528,9 @@ struct CubeGate {
         __gm__ bfloat16_t* x, __gm__ bfloat16_t* weight, __gm__ float* logits,
         int active, int input_rows, int experts, int worker, int workers, InputStrides strides)
     {
+        if (active <= 0) {
+            return;
+        }
         const int row_tiles = (active + TokenTile - 1) / TokenTile;
         const int expert_tiles = (experts + ExpertTile - 1) / ExpertTile;
         PrimeEvents();
@@ -1066,6 +1073,9 @@ __aicore__ __attribute__((always_inline)) inline void RouteGeneral(
     int active, int experts, int bias_rows, int topk, int worker, int workers,
     int bias_stride, int index_stride, int weight_stride)
 {
+    if (active <= 0) {
+        return;
+    }
     constexpr int Rows = Config::VectorRows;
     using Workspace = VectorWorkspace<Config>;
 
@@ -1255,6 +1265,9 @@ __aicore__ __attribute__((always_inline)) inline void Route(
     int active, int plane_rows, int bias_rows, int worker, int bias_stride, int index_stride,
     int weight_stride)
 {
+    if (active <= 0) {
+        return;
+    }
     constexpr int Rows = Config::VectorRows;
     constexpr int Experts = Config::Experts;
     constexpr int Slices = Config::Slices;
@@ -2465,17 +2478,18 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     const uint32_t shape_n = static_cast<uint32_t>(gate_dim(slots, gate_weight, 0));
     const uint32_t full_k = static_cast<uint32_t>(gate_dim(slots, gate_weight, 1));
     const int64_t bias_rows_raw = gate_dim(slots, gate_bias, 0);
+    const int32_t requested = static_cast<int32_t>(slots[active_arg]);
 #ifdef MEGA_MHC_FFN
     const int64_t scratch_raw = ffn_scratch_size(slots);
 #ifdef MHC_FIXED_ROWS
-    constexpr uint32_t live_rows = MHC_FIXED_ROWS;
+    constexpr uint32_t max_token = MHC_FIXED_ROWS;
 #else
-    // Short batches consume the live HC rows. Keep route buffers at
+    // Short batches use the planned HC rows. Keep route buffers at
     // full capacity so the expert kernel always finds the same offsets.
-    const uint32_t live_rows = static_cast<uint32_t>(gate_dim(slots, 0, 0));
+    const uint32_t max_token = static_cast<uint32_t>(gate_dim(slots, 0, 0));
 #endif
     if (x_rows != kFfnRows || shape_n != kFfnExperts || full_k != 5120 || bias_rows_raw != 1 ||
-        static_cast<int32_t>(slots[active_arg]) != static_cast<int32_t>(live_rows))
+        requested < 0 || static_cast<uint32_t>(requested) > max_token)
         trap();
     constexpr uint32_t capacity = kFfnRows;
     constexpr uint32_t num_topk = kFfnTopK;
@@ -2486,7 +2500,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     const uint32_t capacity = static_cast<uint32_t>(gate_dim(slots, scratch + 1, 0));
     const uint32_t num_topk = static_cast<uint32_t>(gate_dim(slots, scratch + 1, 1));
 #endif
-    const int32_t requested = static_cast<int32_t>(slots[active_arg]);
     const uint32_t rank = static_cast<uint32_t>(slots[active_arg + 3]);
     const uint32_t peers = static_cast<uint32_t>(slots[active_arg + 4]);
     const uint32_t local_slots = static_cast<uint32_t>(slots[active_arg + 5]);
@@ -2535,7 +2548,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
         out_indices,
         out_weights,
         capacity,
-        live_rows,
+        active,
         kFfnExperts,
         5120,
 #else

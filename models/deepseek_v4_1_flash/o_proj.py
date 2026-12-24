@@ -39,6 +39,7 @@ O_SCALE_ROWS = pl.dynamic("O_SCALE_ROWS")
 # tiling
 WORKERS = 32
 ROW_TILE = 256
+STAGED_OUTPUT_ROWS_DYN = pl.dynamic("STAGED_OUTPUT_ROWS_DYN")
 FULL_PANEL_M_TILE = ROW_TILE // 4
 PREFILL_N_TILE = 256
 
@@ -192,7 +193,7 @@ def _compact_slot(slot: pl.Scalar[pl.INDEX], ROWS: pl.constexpr, release: pl.con
                 pl.system.wait_intra_block(flag, pipe=pl.PipeType.MTE1)
 
 
-@pl.jit.incore(level=pl.Level.AIC)
+@pl.jit.inline(auto_scope=False)
 def o_proj_fused_m128_cube(
     x: pl.Tensor,
     xs: pl.Tensor,
@@ -448,12 +449,29 @@ def o_proj_fused_m128_cube(
     return mid, ms, y
 
 
-@pl.jit.incore(level=pl.Level.AIV)
+@pl.jit.inline
+def _clear_empty_output(y: pl.Tensor, active: pl.Scalar[pl.INDEX]):
+    if active == 0:
+        worker = 2 * pl.tile.get_block_idx() + pl.tile.get_subblock_idx()
+        workers = 2 * pl.tile.get_block_num()
+        CLEAR_TILE = 256
+        zeros = pl.full([1, CLEAR_TILE], dtype=pl.BF16, value=0.0)
+        # Publish the zero tile once before MTE3 reuses it for every output store.
+        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+        for row in pl.range(worker, pl.tensor.dim(y, 0), workers):
+            for column in pl.range(0, D, CLEAR_TILE):
+                y[row:row + 1, column:column + CLEAR_TILE] = zeros
+    return y
+
+
+@pl.jit.inline(auto_scope=False)
 def o_proj_fused_m128_vector(
     wv: pl.Tensor,
     wo: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
+    y: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
     ROWS: pl.constexpr,
     WIDTH: pl.constexpr,
@@ -461,7 +479,6 @@ def o_proj_fused_m128_vector(
     UNROLL: pl.constexpr,
     READS: pl.constexpr,
 ):
-    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     pl.static_assert(READS == 2 or (READS == 4 and WIDTH == 160), "four reads require full O-B panels")
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
@@ -634,10 +651,10 @@ def o_proj_fused_m128_vector(
     for stage in pl.unroll(STRIPES + 1):
         pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, stage)
     pl.system.set_intra_block(pl.cast(15 + lane * 16, pl.INT32), pipe=pl.PipeType.MTE3)
-    return mid, ms
+    return mid, ms, y
 
 
-@pl.jit.incore(level=pl.Level.AIC)
+@pl.jit.inline(auto_scope=False)
 def o_proj_fused_m256_cube(
     x: pl.Tensor,
     xs: pl.Tensor,
@@ -1069,16 +1086,16 @@ def o_proj_fused_m256_cube(
     return mid, ms, y
 
 
-@pl.jit.incore(level=pl.Level.AIV)
+@pl.jit.inline(auto_scope=False)
 def o_proj_fused_m256_vector(
     wv: pl.Tensor,
     wo: pl.Tensor,
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
+    y: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
     ROWS: pl.constexpr,
 ):
-    pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
     worker = pl.tile.get_block_idx()
     lane = pl.tile.get_subblock_idx()
     # The mailbox starts at peer UB offset zero. Both cores use the same L1 ring layout.
@@ -1199,7 +1216,7 @@ def o_proj_fused_m256_vector(
         if step + 3 < 32:
             pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, step % 3 + 3)
 
-    return mid, ms
+    return mid, ms, y
 
 
 @pl.jit.incore(level=pl.Level.AIC)
@@ -1226,9 +1243,8 @@ def o_proj_fused_tail_cube(
     weight scales. The complete layout fits in 512 KiB.
     """
     worker = pl.tile.get_block_idx()
-    # Only ordered prefill can reach this pipeline with one row tile.
-    # Wv can prefetch O-B weights, but the activations need the final AIV publication.
-    single = ordered and active <= ROWS
+    # A one-tile prefix publishes only the final AIV event.
+    single = active <= ROWS
     # Prime both L0 banks once and retire their last releases before the final FIX drain.
     for bank in pl.unroll(2):
         pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
@@ -1436,12 +1452,12 @@ def o_proj_fused_tail_cube(
             ob_acc_raw: pl.Tile[[ROWS, 160], pl.FP32, pl.MemRef("proj_acc"), pl.Mem.Acc, pl.TileView(compact=pl.CompactMode.normal)] = pl.create_tile([ROWS, 160], dtype=pl.FP32, target_memory=pl.Mem.Acc, compact=True)
             ob_acc = pl.set_validshape(ob_acc_raw, pl.min((live + 15) // 16 * 16, ROWS), 160)
             if single:
-                # Wv left K panels 0, 1 and 2 in the weight ring. Pair their
-                # activations with the same slots after loading the scales.
+                # Pair each prefetched weight with the activation at its rotated K panel.
                 first_band = pl.tensor.view(mid, [ROWS, 8192], offsets=[0, 0])
                 first_nz = pl.tensor.view(first_band, [ROWS * 2048, 4], layout=pl.MX_A_ZZ)
                 for seed in pl.unroll(3):
-                    oa_start: pl.Tile[[ROWS * 64, 4], pl.FP8E8M0, pl.MemRef("proj_a", slots=3)[seed], pl.Mem.Mat] = pl.load(first_nz, [seed * ROWS * 64, 0], [ROWS * 64, 4], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
+                    panel_offset = (origin + seed) % 32 * ROWS * 64
+                    oa_start: pl.Tile[[ROWS * 64, 4], pl.FP8E8M0, pl.MemRef("proj_a", slots=3)[seed], pl.Mem.Mat] = pl.load(first_nz, [panel_offset, 0], [ROWS * 64, 4], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM)
                     pl.tile.set_validshape(oa_start, ROWS * 64, 4)
                     pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, seed, core_type=pl.KernelType.AIC)
             elif row > 0:
@@ -1525,12 +1541,12 @@ def o_proj_fused_tail_cube(
             pl.system.wait_flag(pl.PipeType.FIX, pl.PipeType.M, 5, core_type=pl.KernelType.AIC)
     for bank in pl.unroll(2):
         pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, bank, core_type=pl.KernelType.AIC)
-    # No later L1 refill consumes the three releases from the final O-B row.
-    for stage in pl.unroll(3):
-        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, stage, core_type=pl.KernelType.AIC)
-    # Publish the last GM store to both vector lanes of this worker.
-    pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
-    pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
+    if active > 0:
+        # Retire the final O-B releases and publish the last GM store to both lanes.
+        for stage in pl.unroll(3):
+            pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, stage, core_type=pl.KernelType.AIC)
+        pl.system.set_intra_block(12, pipe=pl.PipeType.FIX)
+        pl.system.set_intra_block(28, pipe=pl.PipeType.FIX)
     # Drain all AIC pipes before returning to the calendar loop.
     pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return mid, ms, y
@@ -1540,6 +1556,7 @@ def o_proj_fused_tail_cube(
 def o_proj_a_requant(
     mid: pl.InOut[pl.Tensor],
     ms: pl.InOut[pl.Tensor],
+    y: pl.InOut[pl.Tensor],
     active: pl.Scalar[pl.INDEX],
     ROWS: pl.constexpr,
     PACKED: pl.constexpr,
@@ -1601,15 +1618,51 @@ def o_proj_a_requant(
             if SYNC and ((PACKED and row == 0 and active > ROWS) or (not PACKED and row == ROWS)):
                 pl.system.syncall(core_type=pl.KernelType.AIV)
                 pl.system.set_intra_block(9, pipe=pl.PipeType.MTE3)
-    if SYNC:
+    if SYNC and active > 0:
         pl.system.syncall(core_type=pl.KernelType.AIV)
         pl.system.set_intra_block(10, pipe=pl.PipeType.MTE3)
         pl.system.wait_intra_block(12, pipe=pl.PipeType.V)
-    return mid, ms
+    y = _clear_empty_output(y, active)
+    return mid, ms, y
 
 
 def _make_single_kernel(cube, vector):
-    """Bind the two halves of a single-pass kernel before PyPTO specialization."""
+    """Bind the single-pass peers and skip their pipeline for an empty prefix."""
+    @pl.jit.incore(level=pl.Level.AIC)
+    def single_pass_cube(
+        x: pl.Tensor,
+        xs: pl.Tensor,
+        wv: pl.Tensor,
+        wvs: pl.Tensor,
+        wo: pl.Tensor,
+        wos: pl.Tensor,
+        mid: pl.InOut[pl.Tensor],
+        ms: pl.InOut[pl.Tensor],
+        active: pl.Scalar[pl.INDEX],
+        y: pl.Out[pl.Tensor],
+        ROWS: pl.constexpr,
+    ):
+        if active > 0:
+            mid, ms, y = cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS)
+        return mid, ms, y
+
+    @pl.jit.incore(level=pl.Level.AIV)
+    def single_pass_vector(
+        wv: pl.Tensor,
+        wo: pl.Tensor,
+        mid: pl.InOut[pl.Tensor],
+        ms: pl.InOut[pl.Tensor],
+        y: pl.InOut[pl.Tensor],
+        active: pl.Scalar[pl.INDEX],
+        ROWS: pl.constexpr,
+    ):
+        pl.func_attr({"split_aiv": True, "dual_aiv_dispatch": True})
+        if active > 0:
+            mid, ms, y = vector(wv, wo, mid, ms, y, active, ROWS)
+        else:
+            y = _clear_empty_output(y, 0)
+        return mid, ms, y
+
     @pl.jit.incore(level=pl.Level.CORE_GROUP)
     def o_proj_fused_decode_group(
         x: pl.Tensor,
@@ -1624,8 +1677,8 @@ def _make_single_kernel(cube, vector):
         y: pl.Out[pl.Tensor],
         ROWS: pl.constexpr,
     ):
-        mid, ms, y = cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS)
-        mid, ms = vector(wv, wo, mid, ms, active, ROWS)
+        mid, ms, y = single_pass_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS)
+        mid, ms, y = single_pass_vector(wv, wo, mid, ms, y, active, ROWS)
         return mid, ms, y
 
     return o_proj_fused_decode_group
@@ -1652,7 +1705,7 @@ def _make_stream_kernel(*, ordered):
         ROWS: pl.constexpr,
     ):
         mid, ms, y = o_proj_fused_tail_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, ROWS, ordered, ob_unroll)
-        mid, ms = o_proj_a_requant(mid, ms, active, ROWS, True, True)
+        mid, ms, y = o_proj_a_requant(mid, ms, y, active, ROWS, True, True)
         return mid, ms, y
 
     return o_proj_fused_tail_group
@@ -1664,16 +1717,17 @@ def _compact_dispatch(
     wo: pl.Tensor,
     mid: pl.Tensor,
     ms: pl.Tensor,
+    y: pl.Tensor,
     active: pl.Scalar[pl.INDEX],
     ROWS: pl.constexpr,
 ):
     # Alternate full N160 panels or split each panel into two N80 stripes.
     # Each unrolled group completes both buffer cycles.
     if ROWS <= FULL_PANEL_M_TILE:
-        mid, ms = o_proj_fused_m128_vector(wv, wo, mid, ms, active, ROWS, 160, 1, 8, 4)
+        mid, ms, y = o_proj_fused_m128_vector(wv, wo, mid, ms, y, active, ROWS, 160, 1, 8, 4)
     else:
-        mid, ms = o_proj_fused_m128_vector(wv, wo, mid, ms, active, ROWS, 80, 2, 6, 2)
-    return mid, ms
+        mid, ms, y = o_proj_fused_m128_vector(wv, wo, mid, ms, y, active, ROWS, 80, 2, 6, 2)
+    return mid, ms, y
 
 
 _compact = _make_single_kernel(o_proj_fused_m128_cube, _compact_dispatch)
@@ -1708,10 +1762,12 @@ def _make_row_dispatch(tiles, *, sync_start=True):
             clusters = pl.system.available_cluster_count()
             if sync_start:
                 with pl.spmd(clusters, sync_start=True, name_hint="o_proj_fused") as done:
-                    mid, ms, y = kernel(x, xs, wv, wvs, wo, wos, mid, ms, active, y, rows)
+                    active_index = pl.cast(active, pl.INDEX)
+                    mid, ms, y = kernel(x, xs, wv, wvs, wo, wos, mid, ms, active_index, y, rows)
             else:
                 with pl.spmd(clusters, sync_start=False, name_hint="o_proj_a") as done:
-                    mid, ms, y = kernel(x, xs, wv, wvs, wo, wos, mid, ms, active, y, rows)
+                    active_index = pl.cast(active, pl.INDEX)
+                    mid, ms, y = kernel(x, xs, wv, wvs, wo, wos, mid, ms, active_index, y, rows)
             return done
 
         return launch
@@ -2573,7 +2629,7 @@ def _make_prefill_rows(rows, tails, *, joined):
         TAIL: pl.constexpr,
     ):
         mid, ms, y = o_proj_a_cube(x, xs, wv, wvs, wo, wos, mid, ms, active, y, rows, joined, TAIL)
-        mid, ms = o_proj_a_requant(mid, ms, active, rows, False, joined)
+        mid, ms, y = o_proj_a_requant(mid, ms, y, active, rows, False, joined)
         return mid, ms, y
 
     return _make_row_dispatch(tuple((m, o_proj_a_group) for m in tails), sync_start=joined)
@@ -2604,7 +2660,8 @@ def _staged_ob(
     ROWS: pl.constexpr,
 ):
     with pl.spmd(pl.system.available_cluster_count(), sync_start=False, name_hint="o_proj_b", deps=[deps[0]]) as done:
-        mid, ms, y = o_proj_b_cube(x, storage, wv, wvs, wo, wos, mid, ms, active, y, ROWS)
+        active_index = pl.cast(active, pl.INDEX)
+        mid, ms, y = o_proj_b_cube(x, storage, wv, wvs, wo, wos, mid, ms, active_index, y, ROWS)
     return done
 
 
@@ -2619,23 +2676,26 @@ def _staged(
     y: pl.Tensor,
     active: pl.Scalar[pl.INDEX],
     rows: pl.Scalar[pl.INDEX],
+    launch_rows: pl.Scalar[pl.INDEX],
 ):
     """Launch Wv and O-B separately when the grid cannot synchronize all workers."""
+    # O-B's row tiles can exceed the backing extent of a short output.
+    y.bind_dynamic(0, STAGED_OUTPUT_ROWS_DYN)
     # The input scale pitch may exceed the active row count. Preserve it in
     # a contiguous storage view for both launches.
     padded = pl.max(ROW_TILE, (rows + ROW_TILE - 1) // ROW_TILE * ROW_TILE)
     ms = pl.create_tensor([padded // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
     mid = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
     storage = pl.reshape(xs, [512 * pl.tensor.dim(xs, 1)])
-    if active <= 2 * ROW_TILE:
-        tail = (active - 1) % (ROW_TILE // 2) + 1
+    if launch_rows <= 2 * ROW_TILE:
+        tail = (launch_rows - 1) % (ROW_TILE // 2) + 1
         ready = _stage_short(x, storage, wv, wvs, wo, wos, mid, ms, active, y, tail)
     else:
-        tail = (active - 1) % ROW_TILE + 1
+        tail = (launch_rows - 1) % ROW_TILE + 1
         ready = _stage_long(x, storage, wv, wvs, wo, wos, mid, ms, active, y, tail)
     dep = pl.array.create(1, pl.TASK_ID)
     dep[0] = ready
-    if active <= 4 * ROW_TILE:
+    if launch_rows <= 4 * ROW_TILE:
         done = _staged_ob(x, storage, wv, wvs, wo, wos, mid, ms, active, y, dep, ROW_TILE // 2)
     else:
         done = _staged_ob(x, storage, wv, wvs, wo, wos, mid, ms, active, y, dep, ROW_TILE)
@@ -2659,20 +2719,18 @@ def _mixed(
     """Bind Wv and O-B to one full-cluster launch and share the intermediate storage."""
     padded = passes * ROW_TILE
     ms = pl.create_tensor([padded // 16, LOCAL_O_WIDTH // 2], dtype=pl.FP8E8M0)
-    # Each N256 worker processes one panel per wave. Its longest path either
-    # ends on a full tile or includes the last, 16-row aligned tile.
-    panels = D // PREFILL_N_TILE
-    full_waves = ((passes - 1) * panels + WORKERS - 1) // WORKERS
-    last_wave = (passes * panels - 1) // WORKERS
-    tail_rows = (active - (passes - 1) * ROW_TILE + 15) // 16 * 16
-    longest = pl.max(full_waves * ROW_TILE, last_wave * ROW_TILE + tail_rows)
-    # Compare the N256 grid capacity with N160's padded work. Also accept
-    # a grid with at most one worker of unused capacity.
-    packed_rows = passes * ((per_pass + 15) // 16 * 16)
-    if prefill and (
-        WORKERS * longest <= packed_rows * panels
-        or (WORKERS - 1) * longest <= active * panels
-    ):
+    tail_rows = pl.cast(0, pl.INDEX)
+    use_prefill_panel = False
+    if prefill:
+        # Compare the aligned N256 and N160 projection grids.
+        panels = D // PREFILL_N_TILE
+        full_waves = ((passes - 1) * panels + WORKERS - 1) // WORKERS
+        last_wave = (passes * panels - 1) // WORKERS
+        tail_rows = (active - (passes - 1) * ROW_TILE + 15) // 16 * 16
+        longest = pl.max(full_waves * ROW_TILE, last_wave * ROW_TILE + tail_rows)
+        packed_rows = passes * ((per_pass + 15) // 16 * 16)
+        use_prefill_panel = WORKERS * longest <= packed_rows * panels or (WORKERS - 1) * longest <= active * panels
+    if use_prefill_panel:
         mid = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E4M3FN)
         # Preserve the caller's scale pitch, including any inactive rows.
         storage = pl.reshape(xs, [512 * pl.tensor.dim(xs, 1)])
@@ -2682,8 +2740,8 @@ def _mixed(
         packed = pl.create_tensor([padded, LOCAL_O_WIDTH], dtype=pl.FP8E8M0)
         if prefill:
             ready = _ordered_pass(x, xs, wv, wvs, wo, wos, packed, ms, active, y, per_pass)
-        elif active <= ROW_TILE:
-            ready = _single_pass(x, xs, wv, wvs, wo, wos, packed, ms, active, y, active)
+        elif passes == 1:
+            ready = _single_pass(x, xs, wv, wvs, wo, wos, packed, ms, active, y, per_pass)
         else:
             ready = _multi_pass(x, xs, wv, wvs, wo, wos, packed, ms, active, y, per_pass)
     return ready
@@ -2701,24 +2759,26 @@ def o_proj(
     active_rows: pl.Scalar[pl.INT32],
     prefill: pl.constexpr,
 ):
-    """Project Wv, requantize to MXFP8 and project O-B. Return y and the completion task.
-
-    A mixed launch synchronizes all 32 clusters. Smaller grids use two
-    dependent launches. Nonempty projections keep the suffix of y intact.
-    An empty projection zeroes every row.
-    """
+    """Project the live prefix using the selected launch geometry."""
     rows = pl.tensor.dim(y, 0)
-    active = pl.cast(active_rows, pl.INDEX)
+    if prefill:
+        active = pl.cast(active_rows, pl.INDEX)
+        launch_rows = active
+    else:
+        active = active_rows
+        launch_rows = pl.tensor.dim(x, 0)
     # Graph replay computes the mixed launch geometry even for an empty prefix.
-    passes = pl.max(1, (active + ROW_TILE - 1) // ROW_TILE)
-    per_pass = (active + passes - 1) // passes
-    if active > 0:
-        # Limit every schedule to the runtime prefix of the caller's output.
-        target = pl.slice(y, [active, D], [0, 0])
+    passes = pl.max(1, (launch_rows + ROW_TILE - 1) // ROW_TILE)
+    per_pass = (launch_rows + passes - 1) // passes
+    if not prefill or active > 0:
+        if prefill:
+            target = pl.slice(y, [active, D], [0, 0])
+        else:
+            target = y
         if pl.system.available_cluster_count() == WORKERS:
             done = _mixed(x, xs, wv, wvs, wo, wos, target, active, passes, per_pass, prefill)
         else:
-            done = _staged(x, xs, wv, wvs, wo, wos, target, active, rows)
+            done = _staged(x, xs, wv, wvs, wo, wos, target, active, rows, launch_rows)
     else:
         # Clear all output rows on an empty projection.
         clusters = pl.system.available_cluster_count()

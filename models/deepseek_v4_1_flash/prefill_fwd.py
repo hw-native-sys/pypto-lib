@@ -1106,10 +1106,16 @@ def prefill_fwd(
                 # The all-cluster MoE launch must leave room for the peer CP tap to publish.
                 prev_ready = cp_tap_ready
                 restored_residual = pl.reshape(restored_hc, [CAPACITY, HC_DIM])
-                hc_capture(restored_residual, dspark_target_hidden, active, target_column)
+                hc_capture(
+                    restored_residual, dspark_target_hidden, active, target_column,
+                    pl.tensor.dim(restored_residual, 0), False,
+                )
             else:
                 local_residual = pl.reshape(attn_residual, [CAPACITY, HC_DIM])
-                hc_capture(local_residual, dspark_target_hidden, active, target_column)
+                hc_capture(
+                    local_residual, dspark_target_hidden, active, target_column,
+                    pl.tensor.dim(local_residual, 0), False,
+                )
 
         with pl.scope():
             attention_restore = identity_rows

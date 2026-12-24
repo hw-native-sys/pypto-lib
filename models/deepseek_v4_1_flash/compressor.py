@@ -16,7 +16,7 @@ import torch
 from rope_tables import rope_row_ids
 from config import (
     FLASH as M, STATE_CAPACITY, B_DYN, Q_START_DYN, STATE_BLOCKS_DYN, T_DYN, CMP_BLOCKS_DYN,
-    COMPRESSED_CACHE_BYTES, C2A_STORAGE_ROWS,
+    COMPRESSED_CACHE_BYTES, C2A_STORAGE_ROWS, DECODE_MAX_TOKENS,
 )
 from quant import unpack_bf16_nz
 from rmsnorm import golden_rms_norm
@@ -177,11 +177,16 @@ def c1a_compressor_project(
     weight_cache: pl.constexpr,
 ):
     """Project the active rows using the available Cube clusters."""
-    width, height, tasks, workers = _projection_grid(num_tokens, 1, m_tile, n_tile, m_group)
+    if n_tile == PROJ_NARROW_N:
+        launch_rows = pl.cast(pl.tensor.dim(source, 0), pl.INT32)
+    else:
+        launch_rows = num_tokens
+    width, height, _, workers = _projection_grid(launch_rows, 1, m_tile, n_tile, m_group)
     columns = HEAD_DIM // width
     with pl.spmd(workers, name_hint="proj_cmp") as projected:
         with pl.at(level=pl.Level.CORE_GROUP):
             worker = pl.tile.get_block_idx()
+            tasks = (num_tokens + height - 1) // height * columns
             for block in pl.range(worker, tasks, workers):
                 row = block // columns * height
                 rows = pl.min(height, num_tokens - row)
@@ -475,10 +480,10 @@ def c1a_compressor_publish(
     positions: pl.Tensor,
 ):
     """Normalize and publish MXFP4 rows while retaining the unrotated latent."""
-    active_tokens = pl.cast(num_tokens, pl.INT32)
-    group_rows = C1A_PROJ_M_GROUP * C1A_PROJ_M_TILE
-    row_groups = (active_tokens + group_rows - 1) // group_rows
-    workers = pl.max(pl.min(pl.min(active_tokens, row_groups * 8), pl.system.available_cluster_count()), 1)
+    launch_rows = pl.min(pl.tensor.dim(source, 0), DECODE_MAX_TOKENS)
+    row_group = C1A_PROJ_M_GROUP * C1A_PROJ_M_TILE
+    row_groups = (launch_rows + row_group - 1) // row_group
+    workers = pl.max(1, pl.min(pl.min(launch_rows, row_groups * 8), pl.system.available_cluster_count()))
     flat_cache = pl.reshape(cache, [pl.tensor.dim(cache, 0) * 128, COMPRESSED_CACHE_BYTES])
     # Both fields share the physical cache row pitch.
     scale_cache = flat_cache
@@ -487,7 +492,7 @@ def c1a_compressor_publish(
             source, slots,
             cosine, sine, norm_weight, positions,
             flat_cache, scale_cache,
-            latent, active_tokens,
+            latent, num_tokens,
         )
     return cache
 
@@ -507,10 +512,15 @@ def c2a_compressor_project(
     weight_cache: pl.constexpr,
 ):
     """Distribute KV and Gate over one grid without combining their weights."""
-    width, height, tasks, workers = _projection_grid(num_tokens, 2, m_tile, n_tile, m_group)
+    if n_tile == PROJ_NARROW_N:
+        launch_rows = pl.cast(pl.tensor.dim(x, 0), pl.INT32)
+    else:
+        launch_rows = num_tokens
+    width, height, _, workers = _projection_grid(launch_rows, 2, m_tile, n_tile, m_group)
     columns = HEAD_DIM // width
     with pl.spmd(workers, name_hint="proj_cmp"):
         worker = pl.tile.get_block_idx()
+        tasks = (num_tokens + height - 1) // height * (2 * columns)
         for block in pl.range(worker, tasks, workers):
             panel = block % (2 * columns)
             row = block // (2 * columns) * height
@@ -876,12 +886,11 @@ def c2a_compressor_publish(
     cache: pl.Tensor[[CMP_BLOCKS_DYN, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     rope_positions: pl.Tensor,
     rope_position_offset: pl.constexpr,
+    planned_requests: pl.Scalar[pl.INDEX],
 ):
     """Publish decode spans by request and commit the latest state slots."""
-    active_tokens = pl.cast(num_tokens, pl.INT32)
     blocks = pl.cast(pl.tensor.dim(state_cache, 0), pl.INT32)
-    requests = pl.tensor.dim(state_block_table, 0)
-    workers = pl.max(1, pl.min(requests, pl.system.available_aiv_count()))
+    workers = pl.max(1, pl.min(planned_requests, pl.system.available_aiv_count()))
     state_rows = pl.tensor.dim(state_cache, 0) * STATE_CAPACITY
     state_flat = pl.reshape(state_cache, [state_rows, STATE_WIDTH])
     cache_blocks = pl.tensor.dim(cache, 0)
@@ -892,7 +901,7 @@ def c2a_compressor_publish(
             kv_proj, score_proj, position_ids, norm_weight,
             query_start_loc, token_to_req_indices, state_block_table,
             slots, cosine, sine, rope_positions,
-            state_flat, latent, cache_flat, active_tokens, blocks,
+            state_flat, latent, cache_flat, num_tokens, blocks,
             rope_position_offset=rope_position_offset,
         )
     return completed
@@ -1548,7 +1557,7 @@ def c2a_compressor_test(
         kv, score, query_starts, positions, request_ids, state_table,
         state_cache, norm_weight, latent, pl.cast(6, pl.INT32),
         cosine, sine, slots, cache,
-        rope_positions=rope_positions, rope_position_offset=0,
+        rope_positions=rope_positions, rope_position_offset=0, planned_requests=pl.tensor.dim(state_table, 0),
     )
     return state_cache, latent, cache
 

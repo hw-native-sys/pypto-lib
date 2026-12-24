@@ -77,10 +77,12 @@ def decode_mla(
     angles: pl.Tensor, positions: pl.Tensor, active: pl.Scalar[pl.INT32], extra_keys: pl.constexpr,
 ):
     """Run decode FlashMLA and return its MXFP8 activations and scale backing."""
-    payload = pl.create_tensor([pl.max(1, active), WIDTH], dtype=pl.FP8E4M3FN)
-    scale_rows = pl.max(16, (active + 15) // 16 * 16)
+    # The window index view covers the planned queries. Q can include padding.
+    rows = pl.tensor.dim(wi, 0)
+    payload = pl.create_tensor([rows, WIDTH], dtype=pl.FP8E4M3FN)
+    scale_rows = pl.max(16, (rows + 15) // 16 * 16)
     scales = pl.create_tensor([WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
-    scratch = pl.create_tensor([pl.max(active, 1), WIDTH // MX_GROUP], dtype=pl.UINT8)
+    scratch = pl.create_tensor([rows, WIDTH // MX_GROUP], dtype=pl.UINT8)
     with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="flash_mla"):
         decode_mla_kernel(q, sink, window, wi, angles, positions, extra, ci, payload, scales, scratch, active, extra_keys)
     return payload, scales

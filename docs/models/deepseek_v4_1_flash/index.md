@@ -101,9 +101,10 @@ tables alone would select the wrong experts.
 The stock decode and DSpark runners disable EPLB. In an EPLB-enabled
 composition, pass the target tables as `eplb_l2p` and `eplb_rc` to
 `decode_fwd`, which forwards them to both `decode_encoder` and
-`decode_decoder`. For DSpark, pass those tables and `draft_eplb_l2p` and
-`draft_eplb_rc` to `_decode_fwd_dspark_body`. Set `use_eplb=True` in the
-composition. Independently planned layers require separate weight banks.
+`decode_decoder`. For DSpark, also pass the draft tables as
+`draft_eplb_l2p` and `draft_eplb_rc` to `dspark_query`. In your L2
+composition, set `use_eplb=True` on both `decode_fwd` and `dspark_query`.
+Independently planned layers require separate weight banks.
 Layers sharing one bank must share its placement and packed weights.
 
 Leave `--balanced-routing` off for model inference. This benchmark option

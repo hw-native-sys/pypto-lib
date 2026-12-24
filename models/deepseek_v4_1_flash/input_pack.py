@@ -35,18 +35,29 @@ def prepare_compressed_lens(
     position_ids: pl.Tensor[[TOKEN_DYN], pl.INT32],
     lengths: pl.Tensor[[TOKEN_DYN], pl.INT32],
     compression_shift: pl.constexpr,
+    attention_output: pl.Tensor[[TOKEN_DYN, D], pl.BF16],
+    local_attn_tokens: pl.Scalar[pl.INT32],
+    max_token: pl.Scalar[pl.INDEX],
 ):
-    """Derive visible C1A (shift 0) or C2A (shift 1) lengths; position -1 gives zero."""
+    """Derive compressed lengths and initialize the inactive attention rows."""
     rows = pl.tensor.dim(position_ids, 0)
     positions_row = pl.reshape(position_ids, [1, rows])
     lengths_row = pl.reshape(lengths, [1, rows])
-    for row in pl.parallel(0, rows, LENGTH_TILE):
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="prepare_compressed_lens"):
-            active = pl.min(LENGTH_TILE, rows - row)
-            positions = pl.load(positions_row, [0, row], [1, LENGTH_TILE], valid_shape=[1, active])
+    tiles = (rows + LENGTH_TILE - 1) // LENGTH_TILE
+    workers = pl.max(1, pl.min(tiles, pl.system.available_aiv_count()))
+    for worker in pl.spmd(workers, name_hint="prepare_compressed_lens"):
+        stride = pl.tile.get_block_num() * LENGTH_TILE
+        for row in pl.range(worker * LENGTH_TILE, rows, stride):
+            tile_rows = pl.min(LENGTH_TILE, rows - row)
+            positions = pl.load(positions_row, [0, row], [1, LENGTH_TILE], valid_shape=[1, tile_rows])
             visible = pl.add(positions, 1)
             compressed = pl.shrs(visible, compression_shift)
             pl.store(compressed, [0, row], lengths_row)
+            tail_start = pl.max(row, local_attn_tokens)
+            tail_end = pl.min(row + tile_rows, max_token)
+            for tail_row in pl.range(tail_start, tail_end):
+                zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
+                pl.store(zero, [tail_row, 0], attention_output)
     return lengths
 
 

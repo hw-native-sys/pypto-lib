@@ -1606,36 +1606,6 @@ def dspark_rejection_sample(
     return sampled_ids
 
 
-@pl.jit.inline(auto_scope=False)
-def pad_logits(
-    logits: pl.Tensor,
-    start_row: pl.Scalar[pl.INDEX],
-    end_row: pl.Scalar[pl.INDEX],
-    *,
-    ordered: pl.constexpr = True,
-):
-    """Initialize padded rows [start_row, end_row) of an FP32 logit buffer."""
-    workers = pl.min(64, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="compact_pad_logits"):
-        worker = pl.tile.get_block_idx()
-        # Touch an untouched live tile via MTE2/MTE3 so the graph builder
-        # orders overlapping padding writes after the upstream LM head gather.
-        if ordered and worker == 0 and start_row > 0:
-            anchor = pl.load(logits, [0, 0], [1, 16])
-            logits = pl.store(anchor, [0, 0], logits)
-        row_count = pl.max(0, end_row - start_row)
-        tiles_per_row = (VOCAB + 4095) // 4096
-        total_tiles = row_count * tiles_per_row
-        zeros = pl.tile.full([1, 4096], pl.FP32, 0.0)
-        for work in pl.range(worker, total_tiles, workers):
-            row = start_row + work // tiles_per_row
-            col = (work % tiles_per_row) * 4096
-            count = pl.min(4096, VOCAB - col)
-            logits = pl.store(pl.set_validshape(zeros, 1, count), [row, col], logits)
-        pl.system.barrier(pipe=pl.PipeType.ALL)
-    return logits
-
-
 def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixture=False):
     import torch
 
