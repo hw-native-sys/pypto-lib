@@ -53,16 +53,22 @@ def _linear(kernels, x, weight):
 
 
 def project_inputs(kernels: Kernels, x, w: Weights, previous):
-    """Project a single TND shard. The caller supplies the three preceding QKV rows."""
+    """Project one TND shard and use the three preceding QKV rows.
+
+    A CP caller may supply a function of the projected QKV tensor. It can
+    exchange the last three rows before convolution without a second GEMM.
+    """
     tokens = x.size(0)
     device = kernels.device
     if not 1 <= tokens <= 51200:
         raise ValueError("Expected 1..51200 local tokens")
     check(x, (tokens, WIDTH), BF, device)
     check_weights(w, device)
-    check(previous, (3, 3 * P), BF, device)
     gate = _linear(kernels, x, w.gate)
     raw = _linear(kernels, x, w.qkv)
+    if callable(previous):
+        previous = previous(raw)
+    check(previous, (3, 3 * P), BF, device)
     q, k, v = [torch.empty((tokens, HEADS, DIM), device=device, dtype=BF) for _ in range(3)]
     history = torch.empty_like(previous)
     kernels.launch("conv", [raw, w.conv, previous, q, k, v, history], tokens)
