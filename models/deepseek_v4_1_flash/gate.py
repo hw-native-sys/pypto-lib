@@ -473,6 +473,25 @@ def _gate_vector(
 ):
     """Select logical or physical experts from token-major partial sums."""
     pl.func_attr({"split_aiv": dual, "split": pl.SplitMode.NONE})
+    return gate_route_rows(
+        logits, gate_bias, l2p, rc, indices, weights, active, start, seed,
+        experts, capacity, columns, splits, batch, route_width, route_bits,
+        rank, peers, balanced_slots, logical_k, route_mode, shared, dual, 0,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def gate_route_rows(
+    logits: pl.Tensor, gate_bias: pl.Tensor, l2p: pl.Tensor, rc: pl.Tensor,
+    indices: pl.Tensor, weights: pl.Tensor,
+    active: pl.Scalar[pl.INDEX], start: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
+    experts: pl.constexpr, capacity: pl.constexpr, columns: pl.constexpr,
+    splits: pl.constexpr, batch: pl.constexpr, route_width: pl.constexpr, route_bits: pl.constexpr,
+    rank: pl.Scalar[pl.INT32], peers: pl.constexpr, balanced_slots: pl.Scalar[pl.INT32],
+    logical_k: pl.constexpr, route_mode: pl.constexpr, shared: pl.constexpr,
+    dual: pl.constexpr, wave_rows: pl.constexpr,
+):
+    """Select routes from full logits or successive Cube waves in the HC fusion."""
     if dual:
         worker = pl.tile.get_block_idx() * 2 + pl.tile.get_subblock_idx()
         workers = pl.tile.get_block_num() * 2
@@ -516,11 +535,11 @@ def _gate_vector(
                 bias_input, [0, 0], [batch, columns], valid_shape=[1, experts], target_memory=pl.Mem.Vec,
             )
             common_bias = pl.set_validshape(pl.tile.fillpad_inplace(shared_bias), batch, columns)
-        # The standalone selection task depends on the completed projection.
-        # Only EPLB consumes ready events from the paired Cube kernel.
-        if route_mode != _LOGICAL:
+        if route_mode != _LOGICAL and not wave_rows:
             pl.system.wait_intra_block(9, pipe=pl.PipeType.MTE2)
         for row in pl.range(first, active, workers * batch):
+            if wave_rows:
+                pl.system.wait_intra_block(pl.cast(8 + row // wave_rows, pl.INT32), pipe=pl.PipeType.MTE2)
             valid_rows = pl.min(batch, active - row)
             raw = pl.load(
                 flat_logits, [row * splits, 0], [batch * splits, columns],
@@ -607,8 +626,13 @@ def _gate_vector(
                     route = selected
                 _physical = pl.reg.store(physical, 0, route, full)
             _gate_write_pairs(physical, values, indices, weights, row, valid_rows, topk, route_width)
-    elif route_mode != _LOGICAL:
+    elif route_mode != _LOGICAL and not wave_rows:
         pl.system.wait_intra_block(9, pipe=pl.PipeType.MTE2)
+    if wave_rows:
+        # Every lane must consume the final ready event, including idle lanes.
+        remainder = active % wave_rows
+        if remainder > 0 and first >= remainder:
+            pl.system.wait_intra_block(pl.cast(8 + active // wave_rows, pl.INT32), pipe=pl.PipeType.MTE2)
     return indices, weights
 
 

@@ -3514,13 +3514,6 @@ constexpr int kGateResults = 3;
 #elif defined(MHC_PREFILL_REUSE)
 constexpr int kExtraInputs = 14;
 constexpr int kGateResults = 0;
-#elif defined(MHC_QKV)
-constexpr int kExtraInputs = 6;
-constexpr int kGateResults = 0;
-#elif defined(MEGA_MHC_FFN)
-// Twelve expert tensors follow the four gate inputs. Routes stay in scratch.
-constexpr int kExtraInputs = 16;
-constexpr int kGateResults = 0;
 #elif defined(MHC_REPLAY)
 constexpr int kExtraInputs = 1;
 constexpr int kGateResults = 0;
@@ -3529,12 +3522,8 @@ constexpr int kReplayResidual = kReplayRows + 1;
 constexpr int kQuery = kReplayResidual + 8;
 constexpr int kEncoderCount = kQuery + 1;
 constexpr int kDecoderCount = kEncoderCount + 1;
-#elif defined(MEGA_MHC_GATE)
-constexpr int kExtraInputs = 4;
-constexpr int kGateResults = 2;
 #else
-constexpr int kExtraInputs = 0;
-constexpr int kGateResults = 0;
+#error "Expected a Prefill or replay entry"
 #endif
 constexpr int kHcOffsets = 16 + kExtraInputs + kGateResults;
 constexpr int kHcWorkspace = 15 + kExtraInputs;
@@ -3545,7 +3534,7 @@ constexpr int kHcScales = 16 + kExtraInputs;
 #endif
 
 __aicore__ inline bool is_moe_window(__gm__ int64_t* slots) {
-#if defined(MHC_QKV) || defined(MHC_REPLAY)
+#if defined(MHC_PREFILL_REUSE) || defined(MHC_REPLAY)
     return false;
 #else
     return slots[kHcOffsets + 2] != 0;
@@ -3802,11 +3791,7 @@ __aicore__ inline void dispatch(
 
 __aicore__ inline void normalize_mhc(__gm__ int64_t* slots, uint32_t rows) {
     constexpr uint32_t hidden = 5120;
-#ifdef MEGA_MHC_FFN
-    constexpr bool moe_input = true;
-#else
     const bool moe_input = is_moe_window(slots);
-#endif
     if (moe_input) {
         // The payload and scale regions belong to a fixed-capacity window.
         const int64_t payload_bytes = slots[kHcOffsets + 1] - slots[kHcOffsets];
@@ -3884,13 +3869,11 @@ __aicore__ inline void normalize_mhc(__gm__ int64_t* slots, uint32_t rows) {
     set_ctrl(ctrl);
 }
 
-#if defined(MHC_QKV) || defined(MEGA_MHC_GATE) || defined(MHC_PREFILL_GATE)
+#if defined(MHC_PREFILL_REUSE) || defined(MHC_PREFILL_GATE)
 constexpr unsigned kProjectionRowsReady = 11;
 constexpr unsigned kProjectionInputReady = 12;
 #if defined(MHC_PREFILL_REUSE)
 #include "prefill_reuse_qkv.hpp"
-#elif defined(MHC_QKV)
-#include "qkv.cpp"
 #else
 #include "mega_gate.cpp"
 #endif
@@ -3935,11 +3918,7 @@ __aicore__ inline void project_prefill_gate(__gm__ int64_t* slots, uint32_t rows
 }
 #endif
 
-#if defined(MEGA_MHC_FFN)
-__aicore__ inline void prepare_ffn_routes(__gm__ int64_t* slots) {
-#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
-#endif
     // Empty launches skip both sides of the normalization-to-projection handoff.
     const auto* prev_tensor = mhc_tensor(slots, 0);
     const auto* res_tensor = mhc_tensor(slots, 1);
@@ -3970,8 +3949,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
 #endif
 #ifdef MHC_PREFILL_GATE
     project_prefill_gate(slots, rows);
-#endif
-#if defined(MHC_QKV) || defined(MEGA_MHC_GATE)
+#elif defined(MHC_PREFILL_REUSE)
 #if defined(__DAV_VEC__)
     // Publish all normalized rows before projection reuses the HC workspace.
     asc_sync_inter_arrive(PIPE_MTE3, kProjectionRowsReady);
@@ -3981,12 +3959,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     // Prefetch the projection code after the normalization handoff.
     const int64_t projection_pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
     asc_icache_preload(reinterpret_cast<void*>(projection_pc), 4);
-#if defined(MHC_PREFILL_REUSE)
     prepare_reuse_qkv(slots, prefill_reuse::prefix_rows(rows, get_block_num(slots)));
-#elif defined(MHC_QKV)
-    project_query(slots);
-#else
-    project_gate(slots);
-#endif
 #endif
 }

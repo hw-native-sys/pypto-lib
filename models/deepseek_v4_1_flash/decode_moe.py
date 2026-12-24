@@ -112,15 +112,13 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= _test_experts
 
 
 from config import FLASH as M, DSPARK_NUM_EXPERTS_PER_TOK, EP_SIZE, MOE_TOKENS, MOE_RECV_MAX, T_DYN
-from gate import GATE_NATIVE_DECODE_ROWS, GATE_NATIVE_SUPPORTED, MEGA_GATE_MAX_SPLITS, mega_gate, mega_gate_eplb
-from kernel_source import materialize_kernel_source
+from gate import EPLB_TOPK_PAD, GATE_NATIVE_DECODE_ROWS, GATE_NATIVE_SUPPORTED, mega_gate, mega_gate_eplb
 from mega_moe import (
-    MEGAMOE_INCLUDES, MEGAMOE_SOURCE,
     FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
     forward_routed_weight_spec,
     megamoe, use_packed_decode_weights, workspace_layout,
 )
-from hc import mega_mhc_moe
+from hc import mega_mhc_moe, mhc_gate
 
 
 # model config
@@ -138,9 +136,9 @@ MX_GROUP = M.weight_block_size[0]
 BALANCED_ROUTING = "--balanced-routing" in sys.argv
 # The balanced gate uses the decode projection's accumulation order and
 # a vector quotient for up to eight peers. Keep the general map otherwise.
-EPLB_NATIVE_ROWS = min(GATE_NATIVE_DECODE_ROWS, 1024) if BALANCED_ROUTING else 512
-NATIVE_EPLB_DECODE = (
-    GATE_NATIVE_SUPPORTED and EPLB_MAX_REPLICAS <= 8 and MOE_TOKENS <= EPLB_NATIVE_ROWS
+EPLB_DECODE_ROWS = min(GATE_NATIVE_DECODE_ROWS, 1024) if BALANCED_ROUTING else 512
+FUSE_EPLB_DECODE = (
+    GATE_NATIVE_SUPPORTED and EPLB_MAX_REPLICAS <= 8 and MOE_TOKENS <= EPLB_DECODE_ROWS
     and (not BALANCED_ROUTING or EP_SIZE <= 8)
 )
 
@@ -149,47 +147,6 @@ N_RANKS = EP_SIZE
 
 
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
-
-
-def _decode_ffn_abi(
-    attention: pl.Tensor, residual: pl.Tensor, pre: pl.Tensor, post: pl.Tensor, mix: pl.Tensor,
-    function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
-    gate_weight: pl.Tensor, bias: pl.Tensor, l2p: pl.Tensor, counts: pl.Tensor,
-    w1: pl.Tensor, w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN], w3: pl.Tensor, w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    w2: pl.Tensor, w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN], shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    window: pl.InOut[pld.DistributedTensor],
-    next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor],
-    next_post: pl.Out[pl.Tensor], next_mix: pl.Out[pl.Tensor],
-    output: pl.Out[pl.Tensor], scratch: pl.Out[pl.Tensor],
-    payload_offset: pl.Scalar[pl.INT64], scale_offset: pl.Scalar[pl.INT64], moe_input: pl.Scalar[pl.INT64],
-    active: pl.Scalar[pl.INT32], table_offset: pl.Scalar[pl.INT32], seed: pl.Scalar[pl.INT32],
-    rank: pl.Scalar[pl.INT32], peers: pl.Scalar[pl.INT32], balanced_slots: pl.Scalar[pl.INT32],
-):
-    ...
-
-
-def decode_ffn_kernel(
-    name: str, rows: int, experts: int, local: int, topk: int, *, fixed_rows: int,
-):
-    """Specialize the shared HC, EPLB gate and expert kernel for one decode slab."""
-    source = materialize_kernel_source(
-        '#define MEGA_MHC_GATE\n#define MEGA_MHC_FFN\n'
-        + (f"#define MHC_FIXED_ROWS {fixed_rows}\n" if fixed_rows else "")
-        + '#define deep_gemm v41_mhc_gemm\n'
-        f'constexpr unsigned kFfnRows = {rows}, kFfnExperts = {experts}, kFfnTopK = {topk};\n'
-        f'constexpr unsigned kFfnPeers = {EP_SIZE}, kFfnLocal = {local};\n'
-        '#include "mhc.cpp"\n#undef deep_gemm\n#include "megamoe.cpp"\n',
-        MEGAMOE_SOURCE.parent / "mhc.cpp", MEGAMOE_SOURCE.parent / "mega_gate.cpp",
-        MEGAMOE_SOURCE, MEGAMOE_SOURCE.parent / "mx_quant.hpp",
-    )
-    kernel = pl.jit.extern(
-        core_type="mixed", aic_source=source, aiv_source=source,
-        dual_aiv_dispatch=True, include_dirs=MEGAMOE_INCLUDES,
-    )(_decode_ffn_abi)
-    kernel.__name__ = name
-    return kernel
 
 
 @pl.jit.inline(auto_scope=False)
@@ -366,7 +323,7 @@ def route_decode_megamoe_eplb(
     indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
     weights = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.FP32)
     # Bound the resident score tile and both replica tables.
-    if NATIVE_EPLB_DECODE and n_logical <= 384 and topk <= 16:
+    if FUSE_EPLB_DECODE and n_logical <= 384 and topk <= EPLB_TOPK_PAD:
         bias = pl.reshape(correction_bias, [pl.tensor.dim(correction_bias, 0) // n_logical, n_logical])
         table_start = pl.cast((layer_id % bank_layers) * n_logical, pl.INT32)
         replica_seed = pl.cast(rank * 7 + layer_id * 11, pl.INT32)
@@ -1085,7 +1042,7 @@ def _golden_eplb_validation(tensors):
 
 
 # The validation program uses four requests, including a 12-row draft
-# in a 16-row slab. Both calls use the production extern and MX layouts.
+# in a 16-row slab. Both calls use the production MX layouts.
 _FFN_LOGICAL = _EPLB_TEST_RANKS * _EPLB_TEST_LOCAL
 _DRAFT_TOPK = DSPARK_NUM_EXPERTS_PER_TOK
 _TARGET_BYTES, _TARGET_X, _TARGET_S = workspace_layout(
@@ -1093,12 +1050,6 @@ _TARGET_BYTES, _TARGET_X, _TARGET_S = workspace_layout(
 )
 _DRAFT_BYTES, _DRAFT_X, _DRAFT_S = workspace_layout(
     EP_SIZE, _EPLB_TEST_LOCAL, _EPLB_TEST_CAPACITY, _DRAFT_TOPK, D, MOE_INTER,
-)
-_check_target = decode_ffn_kernel(
-    "_decode_target_ffn", _EPLB_TEST_CAPACITY, _FFN_LOGICAL, _EPLB_TEST_LOCAL, TOPK, fixed_rows=_EPLB_TEST_CAPACITY,
-)
-_check_draft = decode_ffn_kernel(
-    "_decode_draft_ffn", _EPLB_TEST_CAPACITY, _FFN_LOGICAL, _EPLB_TEST_LOCAL, _DRAFT_TOPK, fixed_rows=_EPLB_TEST_ACTIVE,
 )
 
 
@@ -1140,34 +1091,16 @@ def _compare_ffn_paths(
         indices, normalized, weights, split, w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
         window, active, prepared_input=True, native_w13_layer=0,
     )
-    # Match target and draft dispatch. The fused kernel requires all 32
-    # clusters. On smaller devices compare HC-prepared MXFP8 with MegaMoE's
-    # own quantization of the same normalized BF16 rows.
-    if pl.system.available_cluster_count() == 32:
-        hc_size = 64 * 8 * (MIX_HC + 2)
-        gate_size = _EPLB_TEST_CAPACITY * MEGA_GATE_MAX_SPLITS * _FFN_LOGICAL
-        scratch_size = pl.max(hc_size, gate_size) + 2 * _EPLB_TEST_CAPACITY * topk
-        scratch = pl.create_tensor([scratch_size], dtype=pl.FP32)
-        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="fused_ffn"):
-            if topk == TOPK:
-                _check_target(
-                    live, residual, pre, post, mix, function, scale, base, norm, gate, gate_bias, l2p, counts,
-                    w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
-                    window, state, next_pre, next_post, next_mix, fused, scratch,
-                    payload_offset, scale_offset, 1, active, 0, seed, rank, EP_SIZE, 0,
-                )
-            else:
-                _check_draft(
-                    live, residual, pre, post, mix, function, scale, base, norm, gate, gate_bias, l2p, counts,
-                    w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
-                    window, state, next_pre, next_post, next_mix, fused, scratch,
-                    payload_offset, scale_offset, 1, active, 0, seed, rank, EP_SIZE, 0,
-                )
-    else:
-        megamoe(
-            indices, normalized, weights, fused, w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
-            window, active, prepared_input=False, native_w13_layer=0,
-        )
+    mhc_gate(
+        live, residual, pre, post, mix, function, scale, base, norm,
+        state, next_pre, next_post, next_mix, normalized, window, payload_offset, scale_offset,
+        gate, gate_bias, l2p, counts, indices, weights, active, 0, seed,
+        _FFN_LOGICAL, _EPLB_TEST_CAPACITY, rank, EP_SIZE, 0, topk,
+    )
+    megamoe(
+        indices, normalized, weights, fused, w1, s1, w3, s3, w2, s2, sw1, ss1, sw3, ss3, sw2, ss2,
+        window, active, prepared_input=True, native_w13_layer=0,
+    )
 
 
 @pl.jit
@@ -1467,7 +1400,7 @@ if __name__ == "__main__":
 
 
         if EP_SIZE == _EPLB_TEST_RANKS and not BALANCED_ROUTING:
-            print("[MegaMoE] target and draft FFNs with EPLB (fused on 32 clusters)", flush=True)
+            print("[MegaMoE] target and draft FFNs with fused HC and EPLB gate", flush=True)
             fused_result = run(
                 a5_default_runtime="host_build_graph",
                 fn=_check_fused_ffn,
