@@ -178,6 +178,9 @@ __aicore__ inline void triangular_solve(__ubuf__ float *dots, __ubuf__ float *kk
     __VEC_SCOPE__ {
         mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
+        // Unroll the two 64-lane halves so the compiler does not hoist
+        // all eight steps of broadcast coefficients across a vector loop.
+#pragma unroll
         for (uint16_t i = 0; i < 2; ++i) {
             // Constant loop bounds let CCE keep the updates in registers.
             vector_f32 u[S];

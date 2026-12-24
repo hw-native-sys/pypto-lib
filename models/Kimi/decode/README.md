@@ -105,6 +105,11 @@ a time. Normalization and substitution write FP16 replay copies of
 keys and updates directly, keeping their FP32 values for computation.
 The caller receives these copies and the FP32 decay factors.
 
+The solve explicitly unrolls its two 64-channel halves. This keeps
+the coefficient broadcasts local to each half and avoids exceeding
+the Vector function stack during compilation. Both halves visit the
+eight positions in the same order.
+
 ## State ownership
 
 - The first call after Prefill uses one real token and seven placeholders.
