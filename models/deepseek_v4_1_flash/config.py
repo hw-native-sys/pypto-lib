@@ -241,7 +241,14 @@ FLASH = DeepSeekV41Config(
 
 DECODE_BATCH = 16
 MAX_DECODE_BATCH = 256
+# Keep the default ABI visible to serving clients that inspect literal assignments.
 DECODE_SEQ = 4
+DSPARK_SUPPORTED_K = (3, 5)
+_draft_width = os.environ.get("PYPTO_V41_DSPARK_K")
+if _draft_width is not None:
+    if _draft_width not in tuple(map(str, DSPARK_SUPPORTED_K)):
+        raise ValueError("PYPTO_V41_DSPARK_K must be 3 or 5")
+    DECODE_SEQ = int(_draft_width) + 1
 DSPARK_SPEC_TOKENS = DECODE_SEQ - 1
 BLOCK_SIZE = 128
 C2A_STORAGE_ROWS = 64

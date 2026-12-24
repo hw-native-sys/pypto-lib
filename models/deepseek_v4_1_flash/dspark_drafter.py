@@ -501,7 +501,7 @@ def dspark_query(
         layer_shared_w2 = shared_w2[weight_layer]
         layer_shared_w3 = shared_w3[weight_layer]
 
-        # The draft produces three rows per request. Keep HC and the gate
+        # The draft produces K rows per request. Keep HC and the gate
         # on the live prefix and let the expert kernel clear the output tail.
         with pl.graph("draft_megamoe", calendar_hash=query_tokens):
             if (use_eplb and FUSE_DRAFT_FFN and query_tokens == DRAFT_FFN_ROWS
