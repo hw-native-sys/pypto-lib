@@ -51,6 +51,7 @@ from config import (
 )
 from decode_c1a_full import decode_c1a_full
 from decode_c1a_reindex import decode_c1a_reindex
+from decode_indexer import reindex_workspace
 from decode_c1a_reuse import decode_c1a_reuse, decode_c2a_reuse
 from decode_c2a_full import decode_c2a_full
 from decode_swa import decode_swa
@@ -596,6 +597,9 @@ def decode_decoder(
     pool_block_capacity = pl.min(CANDIDATE_TOPK_BLOCKS, pl.max(32, (pool_blocks_raw + 31) // 32 * 32))
     pool_block_ids = pl.create_tensor([global_tokens, pool_block_capacity], dtype=pl.INT32)
     pool_block_counts = pl.create_tensor([global_tokens], dtype=pl.INT32)
+    # L25/29/33/37 share L21's candidate K. Keep it outside the per-layer scope.
+    pool_k, pool_scales, pool_valid, pool_route = reindex_workspace(pool_block_ids, attention_count)
+    pool_ready = pl.array.create(1, pl.TASK_ID)
     x_mixed = pl.create_tensor([tokens, D], dtype=pl.BF16)
     local_moe_tokens = pl.read(moe_num_tokens, [rank])
     source_mask, route_signals, all_two_rows = _moe_source_mask(moe_num_tokens)
@@ -660,7 +664,9 @@ def decode_decoder(
                     reindex_index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.INT8] = index_wq_b[reindex_index_source_id]
                     reindex_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND] = index_weights_proj[reindex_index_source_id]
                     decode_c1a_reindex(
-                        x_hc, pre_mix, layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight, layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale, layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink, layer_wo_a, layer_wo_b, compressed_token_rope_cos, compressed_token_rope_sin, window_slots, window_indices, layer_window_cache, layer_window_cache_scale, layer_compressed_cache, layer_compressed_cache_scale, token_to_req_indices, c1a_compressed_lens, reindex_index_cache, reindex_index_cache_scale, c1a_index_block_table, pool_block_ids, pool_block_counts, reindex_index_wq_b, reindex_index_wq_b_scale, reindex_index_weights_proj, topk_indices, attention_hidden, attention_pre_mix, ffn_input, attention_count, output_window, output_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, layer + 1,
+                        x_hc, pre_mix, layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight, layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale, layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink, layer_wo_a, layer_wo_b, compressed_token_rope_cos, compressed_token_rope_sin, window_slots, window_indices, layer_window_cache, layer_window_cache_scale, layer_compressed_cache, layer_compressed_cache_scale, token_to_req_indices, c1a_compressed_lens, reindex_index_cache, reindex_index_cache_scale, c1a_index_block_table, pool_block_ids, pool_block_counts,
+                        pool_k, pool_scales, pool_valid, pool_route, pool_ready,
+                        reindex_index_wq_b, reindex_index_wq_b_scale, reindex_index_weights_proj, topk_indices, attention_hidden, attention_pre_mix, ffn_input, attention_count, output_window, output_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, layer + 1,
                         selected_kv, selected_indices, route_signals,
                     )
                 else:

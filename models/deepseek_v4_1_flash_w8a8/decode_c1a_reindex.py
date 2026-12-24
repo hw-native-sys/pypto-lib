@@ -15,7 +15,7 @@ from config import (
     B_DYN, CMP_BLOCKS_DYN, COMPRESSED_CACHE_GROUP, INDEX_BLOCKS_DYN, INDEX_CACHE_GROUP, INDEX_POOL_BLOCKS_DYN,
     LOCAL_T_DYN, ORI_BLOCKS_DYN, QA_KV_DTYPE, T_DYN, TABLE_DYN, TP_SIZE, WINDOW_CACHE_GROUP, FLASH as M,
 )
-from decode_indexer import c1a_index, score_reindex, select_pool_index_topk
+from decode_indexer import c1a_index, prepare_reindex, score_reindex, select_pool_index_topk
 from hc import hc_decode_mixes, hc_head_norm_qkv_decode
 from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
 from qkv_proj_rope import decode_qkv_proj_rope
@@ -77,6 +77,11 @@ def decode_c1a_reindex(
     index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
     pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
+    pool_k: pl.Tensor,
+    pool_scales: pl.Tensor,
+    pool_valid: pl.Tensor,
+    pool_route: pl.Tensor,
+    pool_ready: pl.Array[1, pl.TASK_ID],
     index_wq_b: pl.Tensor[[Q_LORA, INDEX_H * INDEX_DIM], pl.INT8],
     index_wq_b_scale: pl.Tensor[[1, INDEX_H * INDEX_DIM], pl.FP32, pl.ND],
     index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.ND],
@@ -117,10 +122,15 @@ def decode_c1a_reindex(
         num_tokens, score_width, x_ready,
         qb_payload, qb_scales,
     )
+    if attention_epoch == 25:
+        pool_ready[0] = prepare_reindex(
+            index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens,
+            pool_block_ids, pool_block_counts, pool_k, pool_scales, pool_valid, pool_route, num_tokens, x_ready,
+        )
     scores_tid = score_reindex(
         index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
-        index_block_table, request_ids, compressed_lens, pool_block_ids, pool_block_counts,
-        scores, num_tokens, x_ready, query_tid, weights_tid, x_ready,
+        index_block_table, request_ids, compressed_lens, pool_block_counts, pool_k, pool_scales, pool_valid,
+        pool_route, scores, num_tokens, query_tid, weights_tid, pool_ready[0],
     )
     selection_ready = select_pool_index_topk(
         scores, pool_block_ids, pool_block_counts, index_block_table, request_ids, compressed_lens,
