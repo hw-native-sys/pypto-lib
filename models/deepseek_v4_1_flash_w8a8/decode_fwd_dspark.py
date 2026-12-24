@@ -111,7 +111,7 @@ from lm_head import (
 from sample import dspark_rejection_sample
 from decode_moe import META_COLS, META_ROWS
 from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer
-from o_proj import ATTN_PARTIAL_WIDTH, decode_local_tp_post, draft_o_proj_nz, retire_prefill_signals
+from o_proj import ATTN_PARTIAL_WIDTH, decode_local_tp_post, decode_o_proj_nz, retire_prefill_signals
 from qkv_proj_rope import ROPE_ROWS_DYN, decode_qkv_proj_rope, normalize_rotate_kv
 from rmsnorm import rms_norm_tiled
 
@@ -337,7 +337,7 @@ def _draft_sublayer_layered(
         num_tokens,
     )
     if num_tokens > 0:
-        draft_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, attention_output, num_tokens)
+        decode_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, attention_output, num_tokens)
     decode_local_tp_post(
         attention_output, x_hc, post_mix, residual_mix, attention_pre_mix,
         attention_hidden, ffn_input, num_tokens, False,

@@ -2021,18 +2021,18 @@ def attend_decode_selected(
     rope_cos: pl.Tensor[[T_DYN, 32], pl.FP32],
     rope_sin: pl.Tensor[[T_DYN, 32], pl.FP32],
 ):
-    """Fuse inverse RoPE for one row or a full TP1 two-row tile."""
+    """Rotate the BF16 attention result in place on the TP1 multi-row path."""
     tokens = pl.tensor.dim(query, 0)
-    if TP_SIZE == 1 and num_tokens == 2 and tokens == 2:
+    if TP_SIZE == 1 and num_tokens >= 2:
         cache_rows = pl.tensor.dim(selected, 0) * SELECTED_KEYS
         qflat = pl.reshape(query, [tokens * LOCAL_H, HEAD_DIM])
         kflat = pl.reshape(selected, [cache_rows, HEAD_DIM])
         oflat = pl.reshape(output, [tokens * LOCAL_H, HEAD_DIM])
         sink_row = pl.reshape(sink, [1, LOCAL_H])
         head_tiles = LOCAL_H // HEAD_TILE
-        tasks = 2 * head_tiles
+        tasks = num_tokens * head_tiles
         workers = pl.min(pl.min(tasks, worker_limit), pl.system.available_cluster_count())
-        with pl.spmd(workers, name_hint="sparse_online_two_row_rope", deps=[selected_ready],
+        with pl.spmd(workers, name_hint="sparse_online_rope", deps=[selected_ready],
                      optimizations=[pl.cross_core_slot(slot_num=1)]) as attended:
             worker = pl.tile.get_block_idx()
             for block in pl.range(worker, tasks, workers):

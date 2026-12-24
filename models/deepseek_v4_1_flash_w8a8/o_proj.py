@@ -318,7 +318,7 @@ def project_two_row_reference_reduce(
 
 
 @pl.jit.inline(auto_scope=False)
-def project_draft_groups(
+def project_decode_groups(
     rotated: pl.Tensor,
     weights: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
     projected: pl.Tensor,
@@ -328,7 +328,7 @@ def project_draft_groups(
     panels = O_LORA // O_A_N_TILE
     tiles = (num_tokens + 15) // 16 * LOCAL_O_GROUPS * panels
     workers = pl.max(1, pl.min(tiles, pl.system.available_cluster_count()))
-    with pl.spmd(workers, name_hint="draft_o_a_groups"):
+    with pl.spmd(workers, name_hint="decode_o_a_groups"):
         worker = pl.tile.get_block_idx()
         for tile in pl.range(worker, tiles, workers):
             row = tile // (LOCAL_O_GROUPS * panels) * 16
@@ -346,7 +346,7 @@ def project_draft_groups(
     return projected
 
 
-def make_native_project_output(*, prefill, b1_rotated, draft=False):
+def make_native_project_output(*, prefill, already_rotated):
     project_a = make_gemm_bf16_native(k_subtile=0, weight_k=O_GROUP_IN, weight_n=O_LORA)
     project_b = make_gemm_bf16_native(k_subtile=0, weight_k=LOCAL_O_WIDTH, weight_n=D)
     prefill_a = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE, weight_k=O_GROUP_IN, weight_n=O_LORA)
@@ -393,7 +393,7 @@ def make_native_project_output(*, prefill, b1_rotated, draft=False):
         tokens = pl.tensor.dim(output, 0)
         if prefill:
             rotated = rotate_output(attended, rope_cos, rope_sin, attended, num_tokens)
-        elif b1_rotated:
+        elif already_rotated:
             rotated = attended
         else:
             rotated = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
@@ -405,12 +405,12 @@ def make_native_project_output(*, prefill, b1_rotated, draft=False):
                     LOCAL_H, HEAD_DIM, "inverse_rope_o", True, True,
                 )
         projected = pl.create_tensor([tokens, LOCAL_O_WIDTH], dtype=pl.BF16)
-        if draft:
-            projected = project_draft_groups(rotated, wo_a, projected, num_tokens)
-        elif not prefill and TP_SIZE == 1 and num_tokens == 1:
+        if not prefill and TP_SIZE == 1 and num_tokens == 1:
             projected = project_one_row_groups(rotated, wo_a, projected)
         elif not prefill and TP_SIZE == 1 and num_tokens == 2:
             projected = project_two_row_groups(rotated, wo_a, projected)
+        elif not prefill and TP_SIZE == 1:
+            projected = project_decode_groups(rotated, wo_a, projected, num_tokens)
         elif not PACKED_ROUTED_WEIGHTS and not prefill and TP_SIZE == 2 and num_tokens == 1:
             projected = project_tp2_row_groups(
                 rotated, wo_a, projected, 1, DECODE_B1_O_A_K_TILE, 2, "proj_o_a_tp2_one_row",
@@ -493,10 +493,9 @@ def make_native_project_output(*, prefill, b1_rotated, draft=False):
     return project_output
 
 
-prefill_o_proj_nz = make_native_project_output(prefill=True, b1_rotated=False)
-_decode_o_proj_nz_rotated = make_native_project_output(prefill=False, b1_rotated=True)
-decode_o_proj_nz = make_native_project_output(prefill=False, b1_rotated=False)
-draft_o_proj_nz = make_native_project_output(prefill=False, b1_rotated=False, draft=True)
+prefill_o_proj_nz = make_native_project_output(prefill=True, already_rotated=False)
+_decode_o_proj_nz_rotated = make_native_project_output(prefill=False, already_rotated=True)
+decode_o_proj_nz = make_native_project_output(prefill=False, already_rotated=False)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -509,9 +508,8 @@ def decode_o_proj_nz_from_attention(
     output: pl.Tensor[[T_DYN, ATTN_PARTIAL_WIDTH], pl.BF16],
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    # Sparse attention has already rotated these rows.
-    tokens = pl.tensor.dim(attended, 0)
-    if num_tokens == 1 or (TP_SIZE == 1 and num_tokens == 2 and tokens == 2):
+    # Match attend_decode_selected. SWA and drafter callers still rotate in O-A.
+    if TP_SIZE == 1 or num_tokens == 1:
         _decode_o_proj_nz_rotated(attended, wo_a, wo_b, rope_cos, rope_sin, output, num_tokens)
     else:
         decode_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, output, num_tokens)
@@ -955,9 +953,9 @@ def decode_tp_output_post(
     collapsed: pl.Tensor[[T_DYN, D], pl.BF16],
     local_b4: pl.Scalar[pl.BOOL] = False,
 ):
-    """Fuse one Decode token's local TP reduction and mHC Post."""
+    """Keep multi-row TP1 output local and preserve the specialized single-token path."""
     tokens = pl.tensor.dim(output_partial, 0)
-    if TP_SIZE == 1 and num_tokens == 2:
+    if TP_SIZE == 1 and num_tokens >= 2:
         decode_local_tp_post(output_partial, residual, post_mix, residual_mix, incoming,
                              output, collapsed, num_tokens, False)
     elif num_tokens == 1:
