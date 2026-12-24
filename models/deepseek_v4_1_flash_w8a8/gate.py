@@ -14,7 +14,7 @@ import pypto.language as pl
 import torch
 import torch.nn.functional as F
 
-from config import EP_SIZE, N_LOCAL_EXPERTS, SLAB_T_DYN, FLASH as M
+from config import SLAB_T_DYN, FLASH as M
 from quant import quantize_projection_activation_5120
 
 
@@ -23,7 +23,7 @@ FP32_NEG_INF = -3.4028234663852886e38
 
 # model config
 D = M.hidden_size
-N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
+N_EXPERTS = M.n_routed_experts
 TOPK = M.num_experts_per_tok
 ROUTE_SCALE = M.routed_scaling_factor
 VOCAB = M.vocab_size

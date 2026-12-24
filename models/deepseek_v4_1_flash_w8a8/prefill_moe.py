@@ -10,11 +10,12 @@
 
 import pypto.language as pl
 
+from config import N_EXPERTS_GLOBAL
 from gate import gate_from_fp32
 from moe import (
     AUX_WIDTH,
     D,
-    EP_SIZE,
+    META_SLOTS,
     N_LOCAL_EXPERTS,
     SIGNAL_PAD,
     TOPK,
@@ -42,6 +43,7 @@ def prepare_prefill_routes(
     capacity: pl.constexpr,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
+    logical_experts: pl.constexpr = N_EXPERTS_GLOBAL,
 ):
     """Normalize and route the layer's interleaved TP owner rows."""
     local_tokens = _local_token_count(num_tokens, tp_rank)
@@ -51,12 +53,13 @@ def prepare_prefill_routes(
         prefill_ffn_norm_quant(source, norm_weight, normed, payload, row_scales, gate_input, local_tokens, tp_rank, capacity)
         gate_from_fp32(
             gate_input, gate_weight, correction_bias, local_tokens, indices, weights, capacity,
-            decode=False, n_experts=local_experts * EP_SIZE, top_k=top_k,
+            decode=False, n_experts=logical_experts, top_k=top_k,
         )
 
 
 __all__ = [
     "AUX_WIDTH",
+    "META_SLOTS",
     "SIGNAL_PAD",
     "clear_moe_signals",
     "moe_sublayer",
