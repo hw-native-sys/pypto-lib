@@ -18,7 +18,7 @@ from config import (
     COMPRESSED_CACHE_BYTES, C2A_STORAGE_ROWS,
 )
 from quant import unpack_bf16_nz
-from rmsnorm import golden_rms_norm
+from models.deepseek_v4_1_flash.rmsnorm import golden_rms_norm
 
 
 # model config

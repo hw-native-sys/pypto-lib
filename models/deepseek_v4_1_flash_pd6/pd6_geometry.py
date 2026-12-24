@@ -20,9 +20,10 @@ def draft_width():
 
 
 def serving_geometry():
-    """The two native graph profiles have different padded row counts."""
+    """Return the native graph profile shared by the compiler and worker."""
     width = draft_width()
-    batch = 8 if width == 3 else 10
-    if os.environ.get("PYPTO_V41_DECODE_BATCH", str(batch)) != str(batch):
-        raise ValueError(f"PD6 K={width} requires PYPTO_V41_DECODE_BATCH={batch}")
-    return width, batch
+    allowed = ("8",) if width == 3 else ("8", "10")
+    batch = os.environ.get("PYPTO_V41_DECODE_BATCH", allowed[-1])
+    if batch not in allowed:
+        raise ValueError(f"PD6 K={width} requires PYPTO_V41_DECODE_BATCH={' or '.join(allowed)}")
+    return width, int(batch)

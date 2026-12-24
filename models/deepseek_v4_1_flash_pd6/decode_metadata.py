@@ -12,8 +12,8 @@ import pypto.language as pl
 
 from config import BLOCK_SIZE, C2A_STORAGE_ROWS, DECODE_BATCH, DECODE_SEQ
 from config import DSPARK_QUERY_WIDTH, DSPARK_DRAFT_LAYERS, FLASH, TABLE_DYN
-from lm_head import SAMPLED_IDS_PAD
-from input_pack import VOCAB_DYN, pack_x_hc
+from models.deepseek_v4_1_flash.lm_head import SAMPLED_IDS_PAD
+from models.deepseek_v4_1_flash.input_pack import VOCAB_DYN, pack_x_hc
 
 
 # Dynamic shape variables.

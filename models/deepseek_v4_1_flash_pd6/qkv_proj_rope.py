@@ -23,7 +23,7 @@ from gemm import (
     MX_M_TILE, MX_K_TILE,
     golden_gemm_bf16_via_mxfp8_to_bf16_sequential, golden_mxfp8_linear_grouped_sum,
 )
-from rmsnorm import EPS, golden_rms_norm
+from models.deepseek_v4_1_flash.rmsnorm import EPS, golden_rms_norm
 
 
 # Dynamic shape variables.

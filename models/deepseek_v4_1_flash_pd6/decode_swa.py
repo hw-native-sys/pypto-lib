@@ -22,7 +22,7 @@ from qkv_proj_rope import (
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from models.deepseek_v4_1_flash.o_proj import o_proj
 from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
@@ -80,7 +80,7 @@ def decode_swa(
         q, window_indices, window_cache, window_indices, window_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, 0,
     )
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output
@@ -190,7 +190,7 @@ def build_swa_specs(args, param_names=None):
     from golden import ScalarSpec, TensorSpec
     import torch
     from functools import partial
-    from utils import packed_query_lengths, window_metadata
+    from models.deepseek_v4_1_flash.utils import packed_query_lengths, window_metadata
     from quant import generate_quantized_cache, quantize_mxfp8_cache
     import math
     from quant import pack_fp8_nz, pack_mx_b_scale
@@ -381,7 +381,7 @@ def golden_swa(tensors, *, input_scale_alg=0):
     import torch
     from flashmla import golden_gather_sparse_attention
     from qkv_proj_rope import golden_qkv_proj_rope
-    from o_proj import golden_o_proj
+    from models.deepseek_v4_1_flash.o_proj import golden_o_proj
     from quant import quantize_mxfp8_cache
     from quant import _publish_quantized_cache
     from hc import golden_hc_collapse, golden_hc_norm, golden_hc_mixes, golden_hc_post
@@ -437,7 +437,7 @@ if __name__ == "__main__":
     from golden import ratio_allclose
 
     from config import DECODE_SEQ
-    from utils import DECODE_FIXTURE_PREFIX
+    from models.deepseek_v4_1_flash.utils import DECODE_FIXTURE_PREFIX
 
     import argparse
 

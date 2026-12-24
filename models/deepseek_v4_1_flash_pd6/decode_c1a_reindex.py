@@ -31,7 +31,7 @@ from qkv_proj_rope import (
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from models.deepseek_v4_1_flash.o_proj import o_proj
 
 # model config
 LOCAL_H = M.num_attention_heads
@@ -113,7 +113,7 @@ def decode_c1a_reindex(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
     )
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output
@@ -323,7 +323,7 @@ if __name__ == "__main__":
     from decode_c1a_full import build_c1a_specs, compare_c1a_topk, golden_c1a
     from golden import ratio_allclose, run
 
-    from utils import DECODE_FIXTURE_PREFIX
+    from models.deepseek_v4_1_flash.utils import DECODE_FIXTURE_PREFIX
 
     import argparse
 

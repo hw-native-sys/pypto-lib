@@ -28,8 +28,8 @@ ADAPTER = ROOT / ".github/scripts/deepseek-v4-flash-pd6-vllm-kernel"
 def test_pd6_serving_contract():
     # Other models also import top-level modules named config and decode_fwd.
     env = dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="0", ASCEND_RT_VISIBLE_DEVICES="-1")
-    for width in ("3", "5"):
-        env.update(PYPTO_V41_DSPARK_K=width, PYPTO_V41_DECODE_BATCH="8" if width == "3" else "10")
+    for width, batch in (("3", "8"), ("5", "8"), ("5", "10")):
+        env.update(PYPTO_V41_DSPARK_K=width, PYPTO_V41_DECODE_BATCH=batch)
         subprocess.run([sys.executable, "-B", __file__], cwd=ROOT, env=env, check=True, timeout=180)
 
 
@@ -41,14 +41,14 @@ if __name__ == "__main__":
     from prepare_v41 import specialize
 
     WIDTH = int(os.environ.get("PYPTO_V41_DSPARK_K", "5"))
-    BATCH = 8 if WIDTH == 3 else 10
+    BATCH = int(os.environ.get("PYPTO_V41_DECODE_BATCH", "8" if WIDTH == 3 else "10"))
     ROWS = WIDTH + 1
 
     class PD6Contract(unittest.TestCase):
         @unittest.skipUnless(find_spec("pypto"), "HOST tensor annotations require PyPTO")
         def test_stacked_host_weights(self):
             import decode_moe
-            import lm_head
+            from models.deepseek_v4_1_flash import lm_head
             import mega_moe
             import pypto.language as pl
 
@@ -90,7 +90,8 @@ if __name__ == "__main__":
                 with self.assertRaisesRegex(ValueError, "must be 3 or 5"):
                     serving_geometry()
                 os.environ["PYPTO_V41_DSPARK_K"] = str(WIDTH)
-                os.environ["PYPTO_V41_DECODE_BATCH"] = "10" if WIDTH == 3 else "8"
+                self.assertEqual(serving_geometry(), (WIDTH, 8 if WIDTH == 3 else 10))
+                os.environ["PYPTO_V41_DECODE_BATCH"] = "10" if WIDTH == 3 else "9"
                 with self.assertRaisesRegex(ValueError, "requires"):
                     specialize("native_w13")
 
@@ -113,7 +114,13 @@ if __name__ == "__main__":
             self.assertEqual(tuple(params["accepted_ids"].annotation.shape), (BATCH, ROWS))
             self.assertEqual(tuple(params["accepted_counts"].annotation.shape), (BATCH,))
             self.assertEqual(params["draft_ids"].annotation.shape[-1], WIDTH)
-            self.assertEqual(params["target_hidden_padded"].annotation.shape[0], 32 if WIDTH == 3 else 64)
+            padded = (BATCH * ROWS + 15) // 16 * 16
+            for name in ("target_hidden_padded", "sample_logits_buf"):
+                self.assertEqual(params[name].annotation.shape[0], padded)
+            if WIDTH == 5:
+                with patch.dict(os.environ, PYPTO_V41_DECODE_BATCH="10" if BATCH == 8 else "8"):
+                    with self.assertRaisesRegex(ValueError, "fresh process"):
+                        specialize("native_w13")
             with patch.dict(os.environ, PYPTO_V41_DSPARK_K="5" if WIDTH == 3 else "3",
                             PYPTO_V41_DECODE_BATCH="10" if WIDTH == 3 else "8"):
                 with self.assertRaisesRegex(ValueError, "fresh process"):
@@ -130,7 +137,7 @@ if __name__ == "__main__":
 
             output = SimpleNamespace(
                 name="accepted_ids", direction=ParamDirection.Out, is_distributed=False,
-                shape=(10, 6) if WIDTH == 3 else (8, 4), dtype=DataType.INT32,
+                shape=(10 if BATCH == 8 else 8, ROWS), dtype=DataType.INT32,
             )
             metadata = SimpleNamespace(parameters=[output], comm_context_bindings=())
             with self.assertRaisesRegex(ValueError, "accepted_ids"):
@@ -264,8 +271,7 @@ if __name__ == "__main__":
             import torch
             from v41_state import _bind_private_index, _profile_view
 
-            # Serving allocates sixteen request slots. K=5 pads only some
-            # graph outputs from sixty target rows to sixty-four.
+            # Only the ten-slot K=5 graph rounds its sixty target rows up to sixty-four.
             rows = BATCH * ROWS
             padded = (rows + 15) // 16 * 16
             shapes = {

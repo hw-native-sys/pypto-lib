@@ -769,6 +769,7 @@ def dspark_rejection_sample(
     index_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
     prob_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
     sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    submitted_rows: pl.Scalar[pl.INDEX],
 ):
     """Produce raw target decisions; decode_accept owns prefix and cache commit."""
     read_rows = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
@@ -786,8 +787,21 @@ def dspark_rejection_sample(
     local = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
     identity = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
     outside = pl.create_tensor([COMPACT_ROWS], dtype=pl.INT32)
-    with pl.spmd(pl.min(COMPACT_ROWS, pl.system.available_aiv_count()), name_hint="sample_topk"):
-        topk_values, target_ids = sample_topk(logits, topk_values, target_ids)
+    # The external kernel iterates over the row extent of its first output.
+    # Restrict that extent as well as the worker count to the local prefix.
+    if submitted_rows > 0:
+        with pl.spmd(pl.min(submitted_rows, pl.system.available_aiv_count()), name_hint="sample_topk"):
+            sample_topk(logits[:submitted_rows, :], topk_values[:submitted_rows, :], target_ids[:submitted_rows, :])
+    # Remap and rejection sampling still consume fixed-size compact buffers.
+    if submitted_rows < COMPACT_ROWS:
+        tail_rows = COMPACT_ROWS - submitted_rows
+        with pl.spmd(pl.min(tail_rows, pl.system.available_aiv_count()), name_hint="clear_inactive_topk"):
+            first = submitted_rows + pl.tile.get_block_idx()
+            for row in pl.range(first, COMPACT_ROWS, pl.tile.get_block_num()):
+                no_value = pl.tile.full([1, COMPACT_TOPK], pl.FP32, 0.0)
+                no_id = pl.tile.full([1, COMPACT_TOPK], pl.INT32, 0)
+                topk_values = pl.store(no_value, [row, 0], topk_values)
+                target_ids = pl.store(no_id, [row, 0], target_ids)
     with pl.spmd(COMPACT_WORKERS, name_hint="sample_remap"):
         aligned, local, identity, outside = sample_remap(index_pool, prob_pool, token_pool, read_rows,
                                                         target_ids, aligned, local, identity, outside)
@@ -1018,15 +1032,16 @@ def rejection_sample_test(
     index_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
     prob_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
     sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
+    submitted_rows: pl.Scalar[pl.INT32],
 ):
     return dspark_rejection_sample(logits, proposals, active_widths, temperatures, top_ps, seeds,
-                                   positions, token_pool, index_pool, prob_pool, sampled_ids)
+                                   positions, token_pool, index_pool, prob_pool, sampled_ids, pl.cast(submitted_rows, pl.INDEX))
 
 
-def build_rejection_specs():
+def build_rejection_specs(submitted_requests=DECODE_BATCH):
     """Cover accepted, corrected, bonus and inactive rows with deterministic candidate distributions."""
     import torch
-    from golden import TensorSpec
+    from golden import ScalarSpec, TensorSpec
 
     rows = COMPACT_ROWS
     logits = torch.full((rows, VOCAB), -40.0)
@@ -1034,6 +1049,7 @@ def build_rejection_specs():
     logits[torch.arange(rows), winners] = 10.0
     proposals = torch.full((rows, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
     widths = torch.arange(DECODE_BATCH, dtype=torch.int32) % (DECODE_SEQ + 1)
+    widths[submitted_requests:] = 0
     token_pool = torch.full((COMPACT_POOL_ROWS,), VOCAB - 1, dtype=torch.int32)
     index_pool = torch.arange(COMPACT_TOPK, dtype=torch.int32).repeat(COMPACT_POOL_ROWS, 1)
     index_pool[:, 0] = VOCAB - 1
@@ -1060,6 +1076,7 @@ def build_rejection_specs():
         TensorSpec("index_pool", list(index_pool.shape), torch.int32, index_pool),
         TensorSpec("prob_pool", list(prob_pool.shape), torch.float32, prob_pool),
         TensorSpec("sampled_ids", [rows, SAMPLED_IDS_PAD], torch.int32),
+        ScalarSpec("submitted_rows", torch.int32, submitted_requests * DECODE_SEQ, compile_runtime=True),
     ]
 
 
@@ -1095,11 +1112,14 @@ if __name__ == "__main__":
     parser.add_argument("--top-k", type=int, default=None)
     parser.add_argument("--top-p", type=float, default=None)
     parser.add_argument("--dspark-fixture", action="store_true", help="Use the DSpark decode smoke sampling parameters")
+    parser.add_argument("--submitted-requests", type=int, choices=range(DECODE_BATCH + 1))
     parser.add_argument("--rejection", action="store_true", help="Validate DSpark rejection sampling")
     parser.add_argument("--save-data", action="store_true", default=False)
     parser.add_argument("--golden-data", type=str, default=None)
     args = parser.parse_args()
 
+    if args.submitted_requests is not None and not args.rejection:
+        parser.error("--submitted-requests requires --rejection")
     if args.rows != SAMPLE_ROWS:
         parser.error(f"--rows has conflicting values; the entry compiled {SAMPLE_ROWS} rows")
     overrides = (args.temperature, args.top_k, args.top_p)
@@ -1121,7 +1141,8 @@ if __name__ == "__main__":
     uses_custom_inputs = args.dspark_fixture or any(value is not None for value in overrides)
     uses_artifact = args.runtime_dir or args.golden_data or args.save_data
     if args.rejection or not (uses_custom_inputs or uses_artifact):
-        cases.append((rejection_sample_test, build_rejection_specs(), golden_rejection_sample))
+        count = DECODE_BATCH if args.submitted_requests is None else args.submitted_requests
+        cases.append((rejection_sample_test, build_rejection_specs(count), golden_rejection_sample))
 
     for fn, specs, golden_fn in cases:
         result = run(

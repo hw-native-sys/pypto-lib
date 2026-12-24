@@ -27,12 +27,12 @@ from decode_metadata import (
     REJECTION_STATE_META_WIDTH, ROPE_ROWS_DYN, STATE_ANCHOR, STATE_DRAFT_COUNT, STATE_GENERATION, STATE_LIMIT,
     STATE_TOKEN_WIDTH, STATE_VALID, STATE_DRAFT_WRITE_START,
 )
-from rmsnorm import rms_norm
+from models.deepseek_v4_1_flash.rmsnorm import rms_norm
 from mega_moe import FP4_PANEL_ROWS, megamoe, use_packed_decode_weights, workspace_layout
 from expert_routed import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
 )
-from input_pack import pack_x_hc
+from models.deepseek_v4_1_flash.input_pack import pack_x_hc
 from decode_moe import (
     BALANCED_ROUTING, REQUESTED_DRAFT_LOGICAL_EXPERTS,
     initialize_balanced_routes, resolve_logical_experts,
@@ -44,7 +44,7 @@ from qkv_proj_rope import NATIVE_WEIGHT_BYTES
 from dspark_attn import dspark_attn
 from qkv_proj_rope import PROJ_M_TILE as KV_M_TILE
 from qkv_proj_rope import WINDOW_ROW_TILE, WINDOW_HEAD_DIM, _window_transform, qkv_quant
-from utils import forward_replay_weight_shapes
+from models.deepseek_v4_1_flash.utils import forward_replay_weight_shapes
 
 
 # Dynamic shape variables.
@@ -1390,7 +1390,7 @@ def build_context_kv_specs():
 def golden_context_kv(values):
     from quant import decode_e8m0, pack_quantized_cache, quantize_mxfp8_cache, unpack_fp8_nz, unpack_mx_b_scale
     from qkv_proj_rope import golden_rope_interleave
-    from rmsnorm import golden_rms_norm
+    from models.deepseek_v4_1_flash.rmsnorm import golden_rms_norm
 
     cache = values["window_cache"]
     for rank, count in enumerate(values["num_tokens"].flatten().tolist()):

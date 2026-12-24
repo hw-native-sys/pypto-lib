@@ -901,7 +901,7 @@ def build_tensor_specs(num_tokens=T, *, token_bias=False, experts=N_EXPERTS):
     from golden import ScalarSpec, TensorSpec
 
     def init_x_normed():
-        from rmsnorm import golden_rms_norm
+        from models.deepseek_v4_1_flash.rmsnorm import golden_rms_norm
 
         value = golden_rms_norm(torch.randn(T_PAD, D).to(torch.bfloat16), torch.ones(D))
         value[max(0, min(T, num_tokens)):] = 0

@@ -1,9 +1,9 @@
 # DeepSeek V4.1 Flash PD6 decode on A5
 
 This adapter consumes native prefill pages in a rank-local PyPTO KERNEL
-graph on A5. Use a fresh process for the PD6 model. The standard Flash
-model and PD6 define modules with the same import names and different
-tensor contracts.
+graph on A5. Use a fresh process for the PD6 model. PD6 shares the V4.1 projection, normalization and quantization operators.
+Its graph configuration, native KV pages and W13 bindings are specific to the
+PD6 adapter. Keep the adapter and PD6 model first on the module search path.
 
 ## Graph setup
 
@@ -18,6 +18,11 @@ export PYPTO_V41_DSPARK_K=5 PYPTO_V41_DECODE_BATCH=10
 python "$adapter/prepare_v41.py" --routed-w13-layout native_w13 --output build_output/pd6
 ```
 
+For K=5 with at most eight concurrent requests per rank, set
+`PYPTO_V41_DECODE_BATCH=8` before compiling and use a separate output directory.
+The worker must load the matching graph. The eight-slot graph uses 48 rows for
+both verification and the native MoE workspace. The default stays at ten slots.
+
 For three proposals, run the following in a fresh process with the same
 adapter and model paths. Use a separate output directory for each profile.
 
@@ -29,12 +34,13 @@ python "$adapter/prepare_v41.py" --routed-w13-layout native_w13 --output build_o
 | Draft tokens (K) | Graph slots per rank | Verification rows per request | Padded rows per rank |
 | --- | --- | --- | --- |
 | 3 | 8 | 4 | 32 |
+| 5 | 8 | 6 | 48 |
 | 5 (default) | 10 | 6 | 64 |
 
 Set the same variables before importing the worker and set the service's
 `num_speculative_tokens` to K. The adapter derives the slot capacity if
 `PYPTO_V41_DECODE_BATCH` is unset and rejects mismatched profiles. Changing
-K requires a new process and a matching manifest and digest.
+K or the compiled slot count requires a new process and a matching manifest and digest.
 
 The compiler writes a decode manifest pointer under the output directory.
 Use the generated digest when restoring the graph. Rebuild when the

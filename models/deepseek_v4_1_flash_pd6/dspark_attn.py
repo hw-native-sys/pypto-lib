@@ -27,7 +27,7 @@ from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, NATIVE_WEIGHT_BYTES, decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from models.deepseek_v4_1_flash.o_proj import o_proj
 
 
 # model config
@@ -78,7 +78,7 @@ def dspark_attn(
         attn_sink, rope_cos, rope_sin, num_tokens, 0,
     )
 
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output
@@ -140,7 +140,7 @@ def l2_dspark_attn(
 def golden_dspark_attn(tensors):
     """Compose QKV, shared-history attention, output projection and HC references."""
     from hc import golden_hc_head_norm, golden_hc_mixes, golden_hc_post
-    from o_proj import golden_o_proj
+    from models.deepseek_v4_1_flash.o_proj import golden_o_proj
     from qkv_proj_rope import golden_qkv_proj_rope
     from quant import quantize_mxfp8_cache
     from flashmla import golden_gather_sparse_attention
@@ -194,7 +194,7 @@ def build_attention_specs(seed: int = 43, *, param_names=None):
     from quant import quantize_mxfp8_upward_reference, quantize_o_projection_weight
     from quant import quantize_mxfp8_cache
     from rope_tables import precompute_rope_tables
-    from utils import DECODE_FIXTURE_PREFIX, compact_window_table, paged_slots
+    from models.deepseek_v4_1_flash.utils import DECODE_FIXTURE_PREFIX, compact_window_table, paged_slots
 
     gen = torch.Generator().manual_seed(seed)
 

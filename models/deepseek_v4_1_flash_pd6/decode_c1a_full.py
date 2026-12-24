@@ -25,7 +25,7 @@ from decode_indexer import (
 )
 from lightning_indexer import pack_projected_index_query
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from models.deepseek_v4_1_flash.o_proj import o_proj
 from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
@@ -140,7 +140,7 @@ def decode_c1a_full(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
     )
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output
@@ -306,7 +306,7 @@ def golden_c1a(tensors, mode="full", *, qa_scale_alg=0, input_scale_alg=0):
 
     from compressor import golden_c1a_compressor
     from qkv_proj_rope import golden_qkv_proj_rope, golden_rope_tail
-    from o_proj import golden_o_proj
+    from models.deepseek_v4_1_flash.o_proj import golden_o_proj
     from decode_indexer import (
         golden_index_key, golden_c1a_index_scores,
         golden_pool_index_scores, golden_c1a_index_topk,
@@ -455,7 +455,7 @@ def build_c1a_specs(
     from golden import ScalarSpec, TensorSpec
     from decode_indexer import index_pool_block_capacity
     from quant import generate_quantized_cache, quantize_o_projection_weight, quantize_mxfp4_cache, quantize_mxfp8_cache
-    from utils import compact_window_table, packed_query_lengths
+    from models.deepseek_v4_1_flash.utils import compact_window_table, packed_query_lengths
     from rope_tables import precompute_rope_tables
     import math
 
@@ -521,7 +521,7 @@ def build_c1a_specs(
     values["compressed_lens"] = torch.tensor([PAGES * 128 - t for t in range(TOKENS)], dtype=torch.int32)
     values["index_block_table"] = torch.randperm(PAGES).int().view(1, PAGES).expand(REQUESTS, -1).contiguous()
     if start_pos is not None:
-        from utils import window_metadata
+        from models.deepseek_v4_1_flash.utils import window_metadata
 
         table = torch.arange(cache_pages, dtype=torch.int32).reshape(REQUESTS, PAGES)
         slots, indices, _ = window_metadata(positions, token_to_req, window_table)
@@ -644,7 +644,7 @@ if __name__ == "__main__":
     from config import BLOCK_SIZE, DECODE_BATCH, DECODE_SEQ
 
     from decode_indexer import mapped_fp4_cache_compare
-    from utils import DECODE_FIXTURE_PREFIX
+    from models.deepseek_v4_1_flash.utils import DECODE_FIXTURE_PREFIX
 
     import argparse
     import os

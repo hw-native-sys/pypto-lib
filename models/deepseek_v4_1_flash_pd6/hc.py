@@ -20,7 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from config import FLASH as M, T_DYN
-from rmsnorm import _rms_norm_rows, golden_rms_norm
+from models.deepseek_v4_1_flash.rmsnorm import _rms_norm_rows, golden_rms_norm
 
 
 # Dynamic shape variables.
@@ -47,7 +47,7 @@ PROJECTION_K_TILE = 256
 PROJECTION_L0_K_TILE = 64
 
 
-MHC_SOURCE = Path(__file__).parent / "kernels" / "mhc.cpp"
+MHC_SOURCE = Path(__file__).parents[1] / "deepseek_v4_1_flash" / "kernels" / "mhc.cpp"
 _CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
 MHC_INCLUDES = tuple(dict.fromkeys(
     path.resolve()

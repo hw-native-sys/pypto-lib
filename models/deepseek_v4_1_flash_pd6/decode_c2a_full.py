@@ -35,7 +35,7 @@ from qkv_proj_rope import (
 from decode_indexer import decode_c2a_indexer, prepare_score_metadata, project_index_weights
 from lightning_indexer import pack_projected_index_query
 from flashmla import decode_mla
-from o_proj import mx_o_projection
+from models.deepseek_v4_1_flash.o_proj import o_proj
 
 # model config
 LOCAL_H = M.num_attention_heads
@@ -143,7 +143,7 @@ def decode_c2a_full(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
         attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
     )
-    mx_o_projection(
+    o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
     )
     return output
@@ -318,7 +318,7 @@ def _golden_c2a_publish(t, x, qr, *, qa_scale_alg=0):
     from functools import partial
     from compressor import golden_c2a_compressor
     from qkv_proj_rope import golden_rope_tail
-    from rmsnorm import golden_rms_norm
+    from models.deepseek_v4_1_flash.rmsnorm import golden_rms_norm
     from decode_indexer import golden_c2a_index
     from quant import _publish_quantized_cache, quantize_mxfp4_cache, unpack_bf16_nz
 
@@ -358,7 +358,7 @@ def golden_c2a(tensors, mode="full", *, qa_scale_alg=0, input_scale_alg=0):
     from hc import golden_hc_mixes, golden_hc_collapse, golden_hc_norm, golden_hc_post
     from qkv_proj_rope import golden_qkv_proj_rope
     from flashmla import golden_gather_sparse_attention
-    from o_proj import golden_o_proj
+    from models.deepseek_v4_1_flash.o_proj import golden_o_proj
     from quant import quantize_mxfp8_cache
     from quant import _publish_quantized_cache
 
@@ -442,7 +442,7 @@ def build_c2a_specs(
     import torch
     import math
     from config import BLOCK_SIZE
-    from utils import compact_window_table, packed_query_lengths, paged_slots, window_metadata
+    from models.deepseek_v4_1_flash.utils import compact_window_table, packed_query_lengths, paged_slots, window_metadata
     from quant import (
         generate_quantized_cache, pack_bf16_nz, pack_fp8_nz,
         quantize_o_projection_weight, quantize_mxfp4_cache, quantize_mxfp8_cache,
@@ -617,7 +617,7 @@ def build_c2a_specs(
     if mode == "reuse":
         source = values
         from gemm import golden_gemm_bf16_via_mxfp8_to_bf16_sequential
-        from rmsnorm import golden_rms_norm
+        from models.deepseek_v4_1_flash.rmsnorm import golden_rms_norm
         from quant import unpack_fp8_nz
 
         published = dict(source)
@@ -682,7 +682,7 @@ if __name__ == "__main__":
     from golden import ratio_allclose, mapped_pool_ratio_allclose, run
 
     from decode_indexer import mapped_fp4_cache_compare
-    from utils import DECODE_FIXTURE_PREFIX
+    from models.deepseek_v4_1_flash.utils import DECODE_FIXTURE_PREFIX
 
     import argparse
     from pypto.ir import DistributedConfig

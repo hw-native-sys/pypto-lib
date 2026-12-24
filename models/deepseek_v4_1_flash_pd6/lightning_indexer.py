@@ -38,7 +38,7 @@ CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit
 WORKERS = 32
 
 
-LI_INCLUDES = (pto_isa_include_dir(), CANN / "asc", CANN / "asc/include",
+LI_INCLUDES = (KERNEL_DIR, pto_isa_include_dir(), CANN / "asc", CANN / "asc/include",
                CANN / "asc/include/basic_api", CANN / "include")
 # Stage tags in the lightning_indexer.cpp task ABI.
 (
@@ -88,7 +88,7 @@ def _score(
 
 
 @pl.jit.extern(core_type="mixed", aic_source=LI_SOURCE, aiv_source=KERNEL_DIR / "prefill_lightning_indexer.cpp",
-               dual_aiv_dispatch=True, include_dirs=(*LI_INCLUDES, KERNEL_DIR))
+               dual_aiv_dispatch=True, include_dirs=LI_INCLUDES)
 def _prefill_score(
     query: pl.Tensor,
     query_scale: pl.Tensor,

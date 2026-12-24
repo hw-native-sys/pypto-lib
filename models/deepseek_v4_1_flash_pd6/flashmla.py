@@ -20,7 +20,7 @@ from config import (
     CMP_BLOCKS_DYN, COMPRESSED_CACHE_BYTES, FLASH, ORI_BLOCKS_DYN, T_DYN,
     WINDOW_CACHE_BYTES,
 )
-from o_proj import mx_o_projection
+from models.deepseek_v4_1_flash.o_proj import o_proj
 from quant import MX_GROUP
 
 LOCAL_H, HEAD_DIM = FLASH.num_attention_heads, FLASH.head_dim
@@ -154,7 +154,7 @@ def prefill_attention_projection(
     scale_rows = pl.max(16, (active + 15) // 16 * 16)
     scales = pl.create_tensor([WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
     prefill_mla(q, indices, kv, sink, cos, sin, payload, scales, active)
-    return mx_o_projection(payload, scales, wa, sa, wb, sb, output, active, prefill=True)
+    return o_proj(payload, scales, wa, sa, wb, sb, output, active, prefill=True)
 
 
 @pl.jit(auto_scope=False)

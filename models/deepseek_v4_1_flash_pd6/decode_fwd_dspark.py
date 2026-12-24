@@ -10,6 +10,29 @@
 """Run a proposal-first DSpark decode step for DeepSeek V4.1 Flash."""
 
 
+# The standalone sparse check replays a single-device artifact. Run it
+# before the full forward imports parse distributed weight metadata.
+if __name__ == "__main__":
+    import argparse
+
+    from golden import run
+    from sparse_graph import build_native_index_specs, golden_native_index, sparse_verify
+
+    parser = argparse.ArgumentParser(description="Check PD6 native index publication, selection and reuse")
+    parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
+    parser.add_argument("-d", "--device", type=int, default=0)
+    parser.add_argument("--runtime-dir")
+    parser.add_argument("--compile-only", action="store_true")
+    args = parser.parse_args()
+    result = run(
+        fn=sparse_verify, specs=build_native_index_specs(), golden_fn=golden_native_index,
+        runtime_dir=args.runtime_dir, compile_only=args.compile_only,
+        config=dict(backend_type=args.platform, execution_mode=False, device_id=args.device),
+        a5_default_runtime="host_build_graph", rtol=0, atol=0,
+    )
+    raise SystemExit(0 if result.passed else result.error or 1)
+
+
 import pypto.language as pl
 RAW_COUNT_2 = pl.dynamic("RAW_COUNT_2")
 RAW_COUNT_8 = pl.dynamic("RAW_COUNT_8")
@@ -34,10 +57,10 @@ import dspark_drafter as draft
 import markov
 import decode_metadata as state_ops
 from decode_fwd import decode_fwd
-from engram import engram_projection_codegen as engram_projection_codegen
 from hc import hc_head_norm, hc_head_norm_store
-from lm_head import VOCAB, lm_head
-import lm_head as head
+from models.deepseek_v4_1_flash.engram import engram_projection_codegen as engram_projection_codegen
+from models.deepseek_v4_1_flash.lm_head import LM_HEAD_LOCAL_K_TILE, LM_HEAD_ONCE, VOCAB, lm_head, lm_head_project
+from models.deepseek_v4_1_flash import lm_head as head
 from dspark_drafter import DRAFT_WEIGHT_BANK_SIZE, dspark_kv, dspark_query
 from sample import COMPACT_POOL_ROWS as POOL_ROWS, COMPACT_TOPK as COMPACT_K
 from sample import dspark_rejection_sample, pad_logits
@@ -46,7 +69,7 @@ from markov import markov_propose, pad_proposal_hidden
 from qkv_proj_rope import (
     KV_BALANCED_M_TILE, NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES, PROJ_M_TILE,
 )
-from input_pack import VOCAB_DYN
+from models.deepseek_v4_1_flash.input_pack import VOCAB_DYN
 from decode_metadata import (
     WINDOW_TABLE_DYN, REJECTION_STATE_META_WIDTH,
     decode_prepare, decode_accept, decode_publish,
@@ -154,6 +177,38 @@ MARKOV_COPY_TILE = (MARKOV_COMPACT_ROWS + 7) // 8 * 8
 
 TARGET_MOE_WORKSPACE_BYTES = target_fwd.MOE_WORKSPACE_BYTES
 DRAFT_MOE_WORKSPACE_BYTES = draft.MOE_WORKSPACE_BYTES
+
+
+SMALL_HEAD_ROWS = 16
+SMALL_HEAD_WIDTH = head.LM_HEAD_LOCAL_WIDTHS[32]
+SMALL_HEAD_SLOT_BYTES = SMALL_HEAD_ROWS * SMALL_HEAD_WIDTH * 2
+
+
+@pl.jit.inline(auto_scope=False)
+def _decode_lm_head(
+    hidden_states: pl.Tensor,
+    lm_head_weight: pl.Tensor[[D, TARGET_FWD_VOCAB_PER_TP], pl.BF16, pl.NZ],
+    logit_row_indices: pl.Tensor,
+    logits: pl.Tensor,
+    hidden_window: pld.DistributedTensor,
+    hidden_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+    logits_window: pld.DistributedTensor,
+    logits_done: pld.DistributedTensor[[LM_HEAD_TP_SIZE, 1], pl.INT32],
+    rank: pl.Scalar[pl.INT32],
+    num_rows: pl.constexpr,
+):
+    """Use one 16-row panel for small TP1 batches and the shared dispatcher otherwise."""
+    if LM_HEAD_TP_SIZE == 1 and pl.tensor.dim(logits, 0) <= SMALL_HEAD_ROWS:
+        lm_head_project(
+            hidden_states, lm_head_weight, logit_row_indices, logits,
+            SMALL_HEAD_ROWS, LM_HEAD_LOCAL_K_TILE, SMALL_HEAD_SLOT_BYTES, SMALL_HEAD_WIDTH, 3,
+            False, LM_HEAD_ONCE,
+        )
+    else:
+        lm_head(
+            hidden_states, lm_head_weight, logit_row_indices, logits,
+            hidden_window, hidden_done, logits_window, logits_done, rank, num_rows,
+        )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -268,7 +323,7 @@ def _decode_fwd_dspark_body(
     compact_logits = markov_logits[:MARKOV_COMPACT_ROWS, :]
     if markov_panel_rows < MARKOV_COMPACT_ROWS:
         compact_logits = pad_logits(compact_logits, markov_panel_rows, MARKOV_COMPACT_ROWS, ordered=False)
-    lm_head(
+    _decode_lm_head(
         markov_normalized, markov_lm_head_weight, proposal_row_indices, markov_logits[:markov_panel_rows, :],
         markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
         rank, MARKOV_MAX_LOGIT_ROWS,
@@ -392,20 +447,15 @@ def _decode_fwd_dspark_body(
     sample_normalized = pl.create_tensor([head_rows, D], dtype=pl.BF16)
     hc_head_norm(sample_hidden, sample_pre_mix, final_norm_weight, sample_normalized, worker_limit=64)
     sample_logits = sample_logits_buf[:TARGET_ROWS, :]
-    if head_rows < TARGET_ROWS:
-        sample_logits = pad_logits(sample_logits, head_rows, TARGET_ROWS, ordered=False)
-    lm_head(
+    _decode_lm_head(
         sample_normalized, lm_head_weight, sample_row_indices, sample_logits_buf[:head_rows, :],
         sampling_hidden_window, sampling_hidden_done, sampling_logits_window, sampling_logits_done,
         rank, PADDED_ROWS,
     )
-    sample_overlap_end = pl.min(head_rows, TARGET_ROWS)
-    if submitted_rows < sample_overlap_end:
-        sample_logits = pad_logits(sample_logits, submitted_rows, sample_overlap_end, ordered=True)
     dspark_rejection_sample(
         sample_logits, proposals, active_widths, sampling_temperatures, sampling_top_ps,
         sampling_seeds, local_sampling_positions, mtp_token_ids_pool,
-        mtp_logprobs_index_pool, mtp_logprobs_pool, target_sampled_ids,
+        mtp_logprobs_index_pool, mtp_logprobs_pool, target_sampled_ids, submitted_rows,
     )
     target_hidden = decode_accept(
         slot_ids, generations, active_widths, target_sampled_ids,
@@ -600,8 +650,8 @@ def l2_decode_fwd_dspark_kernel(
     """Bind rank-local launch counts for the Engram-disabled PD6 serving graph."""
     pl.static_assert(EP_SIZE == 8 and LM_HEAD_TP_SIZE == 1, "Expected EP8 TP1")
     pl.static_assert(
-        (ROWS == 4 and DECODE_BATCH == 8) or (ROWS == 6 and DECODE_BATCH == 10),
-        "Expected K3 B8 or K5 B10",
+        (ROWS == 4 and DECODE_BATCH == 8) or (ROWS == 6 and (DECODE_BATCH == 8 or DECODE_BATCH == 10)),
+        "Expected K3 B8, K5 B8 or K5 B10",
     )
     pl.static_assert(TARGET_FWD_WEIGHT_BANK_SIZE == 40 and DRAFT_WEIGHT_BANK_SIZE == 3, "Expected full banks")
     pl.static_assert(TARGET_FWD_N_LOCAL_EXPERTS == 48 and DRAFT_N_LOCAL_EXPERTS == 16, "Expected EP8 weights")
@@ -648,25 +698,3 @@ def l2_decode_fwd_dspark_kernel(
         slot_ids, slot_ids, slot_ids, slot_ids, slot_ids,
         use_eplb=False, use_accept_control=False,
     )
-
-
-if __name__ == "__main__":
-    import argparse
-
-    from golden import run
-    from sparse_graph import build_native_index_specs, golden_native_index, sparse_verify
-
-    parser = argparse.ArgumentParser(description="Check PD6 native index publication, selection and reuse")
-    parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
-    parser.add_argument("-d", "--device", type=int, default=0)
-    parser.add_argument("--runtime-dir")
-    parser.add_argument("--compile-only", action="store_true")
-    args = parser.parse_args()
-    result = run(
-        fn=sparse_verify, specs=build_native_index_specs(), golden_fn=golden_native_index,
-        runtime_dir=args.runtime_dir, compile_only=args.compile_only,
-        config=dict(backend_type=args.platform, execution_mode=False, device_id=args.device),
-        a5_default_runtime="host_build_graph", rtol=0, atol=0,
-    )
-    if not result.passed:
-        raise SystemExit(result.error or 1)

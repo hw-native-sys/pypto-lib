@@ -40,7 +40,6 @@ def specialize(layout: str):
             "--experts-per-rank", str(model.FLASH.n_routed_experts // model.EP_SIZE),
             "--draft-experts-per-rank", str(model.DSPARK_N_ROUTED_EXPERTS // model.EP_SIZE),
             "--no-packed-routed-weights", "--routed-w13-layout", layout,
-            "--engram-storage", "device", "--engram-table-rows", str(max(model.FLASH.engram_num_embeddings)),
         ])
         import decode_fwd_dspark as fused
         for module in (fused, fused.target_fwd, fused.draft):
@@ -60,7 +59,6 @@ def specialize(layout: str):
         or (draft.DRAFT_WEIGHT_BANK_SIZE, draft.N_LOCAL_EXPERTS) != (3, 16)
         or target.NATIVE_W13 != (layout == "native_w13")
         or target.PACK_ROUTED_WEIGHTS or draft.PACK_ROUTED_WEIGHTS
-        or target.ENGRAM_ROWS < max(model.FLASH.engram_num_embeddings)
     ):
         raise ValueError("V4.1 was imported with incompatible geometry or weights. Use a fresh process.")
     return fused

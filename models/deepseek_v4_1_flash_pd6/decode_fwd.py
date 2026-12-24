@@ -15,7 +15,7 @@ import pypto.language as pl
 
 import pypto.language.distributed as pld
 import config as C
-from utils import forward_replay_weight_shapes
+from models.deepseek_v4_1_flash.utils import forward_replay_weight_shapes
 
 if C.EP_SIZE % C.LM_HEAD_TP_SIZE:
     raise ValueError("EP must be divisible by LM head TP")
@@ -58,10 +58,6 @@ from lightning_indexer import alloc_sparse_reindex_plan, prepare_sparse_reindex_
 from decode_swa import decode_swa
 from qkv_proj_rope import NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES
 from hc import hc_capture, mega_mhc, hc_post, hc_pre, mega_mhc_moe
-from engram import (
-    ENGRAM_K as ENGRAM_K, ENGRAM_ROWS as ENGRAM_ROWS, ENGRAM_SHARD_ROWS as ENGRAM_SHARD_ROWS,
-    ENGRAM_WEIGHT_N as ENGRAM_WEIGHT_N, N_HASH_COLS as N_HASH_COLS,
-)
 from input_pack import prepare_compressed_lens
 from rope_tables import ROPE_ROWS_DYN, materialize_packed_rope_rows
 from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
@@ -108,11 +104,11 @@ WEIGHT_PANEL_BYTES = PANEL_ROWS * MX_PACKED_LANE_COLS
 NATIVE_W13 = _shape_options.routed_w13_layout == "native_w13"
 if NATIVE_W13 and (
     (EP_SIZE, C.CP_SIZE, LM_HEAD_TP_SIZE) != (8, 1, 1)
-    or (C.DECODE_BATCH, C.DECODE_SEQ, MOE_TOKENS) not in ((8, 4, 32), (10, 6, 64))
+    or (C.DECODE_BATCH, C.DECODE_SEQ, MOE_TOKENS) not in ((8, 4, 32), (8, 6, 48), (10, 6, 64))
     or (WEIGHT_BANK_SIZE, N_LOCAL_EXPERTS, TOPK) != (40, 48, 6)
     or _shape_options.packed_routed_weights or PACK_ROUTED_WEIGHTS or _replay_shapes
 ):
-    raise ValueError("Native W13 requires full EP8/TP1/CP1 decode with K3 B8 or K5 B10 and unpanelled W2")
+    raise ValueError("Native W13 requires full EP8/TP1/CP1 decode with K3 B8, K5 B8 or K5 B10 and unpanelled W2")
 W1_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W1_PACKED_ROWS // PANEL_ROWS
 W2_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W2_PACKED_ROWS // PANEL_ROWS
 W3_DEVICE_ROWS = 1 if NATIVE_W13 else MX_W3_PACKED_ROWS // PANEL_ROWS

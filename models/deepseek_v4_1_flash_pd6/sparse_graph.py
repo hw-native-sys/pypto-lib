@@ -17,7 +17,7 @@ from lightning_indexer import (
     alloc_sparse_reindex_plan, prepare_sparse_reindex_plan,
 )
 
-FIRST = Path(__file__).resolve().with_name("first.cpp")
+FIRST = Path(__file__).parent / "kernels" / "first.cpp"
 NATIVE = pl.dynamic("NATIVE")
 @pl.jit.extern(core_type="mixed", aic_source=FIRST, aiv_source=FIRST,
                dual_aiv_dispatch=True, include_dirs=LI_INCLUDES)
