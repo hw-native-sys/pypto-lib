@@ -230,7 +230,9 @@ use a different interval.
 
 Manual runs retain `result.md`, `real-comparison.csv`, `real-samples.csv`,
 `alignment-summary.json`, `host-traces/` and `deepinfer-megamoe.csv`.
-After failure, confirm the queue job has stopped before retrying. Archive
+Each allocation can wait for up to four hours in the queue. The board
+runtime limit remains 179 seconds. After failure, confirm the queue job
+has stopped before retrying. Archive
 the failed case including its task ID, status, log, DFX session and initial
 cache writes. Use a fresh work directory when changing inputs or sources.
 

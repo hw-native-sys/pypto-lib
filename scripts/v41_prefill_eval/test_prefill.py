@@ -178,6 +178,20 @@ class PrefillTests(unittest.TestCase):
         self.assertEqual(run.call_count, 4)
         self.assertEqual(run.call_args_list[0].args[0][1:5], ["--device", "auto", "--device-num", "8"])
         self.assertEqual((self.root / "task-id").read_text().strip(), "task_123_456")
+        options = run.call_args_list[0].args[0]
+        self.assertEqual(options[options.index("--timeout") + 1], "14400")
+        self.assertEqual(options[options.index("--max-time") + 1], "179")
+
+    def test_queue_budget_excludes_board_runtime(self):
+        with (
+            patch.object(board.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "task_123")),
+            patch.object(board, "query", side_effect=["pending", "pending", "cancelled"]),
+            patch.object(board.time, "monotonic", side_effect=[0, 3601, 14400]),
+            patch.object(board.time, "sleep") as sleep,
+            self.assertRaisesRegex(RuntimeError, "cancelled"),
+        ):
+            board.submit(self.root, "run")
+        sleep.assert_called_once_with(8)
 
     def test_status_timeout_reuses_pending_id(self):
         with (

@@ -21,6 +21,7 @@ import time
 from provision import case_dir
 
 OK = "completed (exit=0)"
+QUEUE_SECONDS = 4 * 60 * 60
 
 
 def command(script, variables, *args):
@@ -60,7 +61,7 @@ def submit(directory, cmd):
                         "--device-num",
                         "8",
                         "--timeout",
-                        "3600",
+                        str(QUEUE_SECONDS),
                         "--max-time",
                         "179",
                         cmd,
@@ -80,7 +81,7 @@ def submit(directory, cmd):
         if not re.fullmatch(r"task_[0-9_]+", task):
             raise ValueError(f"Invalid task ID for {directory}")
         print(f"{directory.name} {task}", flush=True)
-        deadline = time.monotonic() + 3600
+        deadline = time.monotonic() + QUEUE_SECONDS
         while True:
             status = query("--status", task)
             if status.startswith("pending") and time.monotonic() >= deadline:
