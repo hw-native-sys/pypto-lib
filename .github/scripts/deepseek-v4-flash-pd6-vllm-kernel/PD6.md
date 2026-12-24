@@ -55,7 +55,10 @@ signature, weight layout, compiler or runtime changes.
   via `iter_decode_weight_slices(..., ep_rank=rank)`. The vLLM worker
   owns request scheduling, long-context pools, KV exchange and sampling
   of the first token. The small single-request helper in `v41_state.py`
-  is for short handoff checks only.
+  is for short handoff checks only. It copies all live index rows into
+  private pools and binds zero native page counts and lookup entries.
+  The C1A reindex lookup uses zero for private pages. A caller borrowing
+  C1A pages must reserve native ID zero or copy that page into the private pool.
 
 ## CPU contract check
 

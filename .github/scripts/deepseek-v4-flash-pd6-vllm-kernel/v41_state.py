@@ -13,12 +13,15 @@ import json
 from pathlib import Path
 
 import torch
-from pd6_geometry import draft_width
+from pd6_geometry import serving_geometry
 from v41_kv import CONTEXT, MAX_PROMPT, PAGE_SIZE, transfer_prompt
 
 VOCAB = 129280
 RANKS = 8
-ROWS = draft_width() + 1
+WIDTH, BATCH = serving_geometry()
+ROWS = WIDTH + 1
+TARGET_ROWS = BATCH * ROWS
+PADDED_ROWS = (TARGET_ROWS + 15) // 16 * 16
 
 
 def check_request(prompt, limit):
@@ -37,6 +40,41 @@ def accepted_tokens(count, tokens):
     return accepted
 
 
+def _profile_view(name, tensor):
+    """Narrow Serving's rank-local allocation to the selected PD6 graph."""
+    if not tensor.ndim or name.startswith("mtp_"):
+        return tensor
+    if name == "context_slots":
+        return tensor.narrow(1, 0, TARGET_ROWS).contiguous()
+    if name == "draft_table":
+        return tensor.narrow(1, 0, BATCH).contiguous()
+    if name in (
+        "x_hc", "pre_mix", "position_ids", "request_ids", "window_slots", "window_indices",
+        "c2a_slots", "c1a_slots", "target_hidden_padded",
+    ):
+        rows = PADDED_ROWS
+    elif name in ("target_sampled_ids", "context_rope_cos", "context_rope_sin", "sampling_positions"):
+        rows = TARGET_ROWS
+    elif name in ("query_rope_cos", "query_rope_sin"):
+        rows = BATCH * WIDTH
+    elif name == "query_starts":
+        rows = BATCH + 1
+    else:
+        rows = BATCH
+    return tensor.narrow(0, 0, rows)
+
+
+def _bind_private_index(values, pages, device):
+    # transfer_prompt copies every live index row into the private pools.
+    # No complete native pages are borrowed, including physical page zero.
+    values["native_complete"] = torch.zeros(BATCH, dtype=torch.int32, device=device)
+    values["native_c1a_lookup"] = torch.zeros(pages, dtype=torch.int32, device=device)
+    for layer in (2, 8, 14, 20):
+        family, stride = ("c1a", 58368) if layer == 20 else ("c2a", 65536)
+        values[f"native_history_{layer}"] = torch.zeros_like(values[family + "_index_block_table"])
+        values[f"native_raw_{layer}"] = torch.zeros((1, stride), dtype=torch.uint8, device=device)
+
+
 def _reserve(checkpoint, rank, device):
     import decode_fwd as abi
     from pypto_serving.model.deepseek_v41.cache_pools import plan_decode_cache_pools
@@ -51,7 +89,7 @@ def _reserve(checkpoint, rank, device):
         layers, groups, max_seq_len=CONTEXT, request_slots=1, primary_num_blocks=groups[0].max_blocks_per_seq,
         abi=abi, max_prefill_tokens=CONTEXT,
     )
-    layout = DSparkResourceLayout(RANKS, CONTEXT, vocab_size=VOCAB)
+    layout = DSparkResourceLayout(RANKS, CONTEXT, vocab_size=VOCAB, draft_tokens=WIDTH)
     resources = allocate_dspark_host_resources(layout, pipeline_slots=1)
     slot = resources.decode_slot(0)
     slot.workspace["state_block_table"].fill_(-1)
@@ -65,19 +103,21 @@ def _reserve(checkpoint, rank, device):
             slot.cache_tables["target_" + name][0, 0, :pages] = torch.arange(pages, dtype=torch.int32)
         slot.cache_tables["draft"][0, :, 0] = torch.arange(3, dtype=torch.int32)
 
-    values = {name: tensor[rank].to(device) for name, tensor in slot.workspace.items()}
+    values = {name: _profile_view(name, tensor[rank]).to(device) for name, tensor in slot.workspace.items()}
     for name in layout.state_shapes:
-        values[name] = resources.state[name][rank].to(device)
+        values[name] = _profile_view(name, resources.state[name][rank]).to(device)
     for key, table in slot.cache_tables.items():
-        values[key + "_table"] = table[rank].to(device)
+        values[key + "_table"] = _profile_view(key + "_table", table[rank]).to(device)
     values["c2a_index_block_table"] = values["target_c2a_table"]
     values["c1a_index_block_table"] = values["target_c1a_table"]
+    _bind_private_index(values, plan.physical_group_blocks[plan.family_groups.c1a], device)
+    values["sample_logits_buf"] = torch.zeros((PADDED_ROWS, VOCAB), dtype=torch.float32, device=device)
     values["qkv_rope_tables"] = prepare_decode_rope_tables(CONTEXT).to(device)
     values["draft_rope_table"] = values["qkv_rope_tables"][0]
     values["rank"] = rank
     values["local_moe_tokens"] = values["attention_count"] = ROWS if rank == 0 else 0
     values["draft_window_cache"] = torch.zeros((3, 48, PAGE_SIZE, 1, 528), device=device, dtype=torch.uint8)
-    pools = {"draft_window_cache"}
+    pools = {"draft_window_cache", "sample_logits_buf"}
     for spec in plan.buffers:
         dtype = torch.uint8 if spec.dtype == torch.float8_e8m0fnu else spec.dtype
         values[spec.name] = torch.zeros(spec.shape[1:], dtype=dtype, device=device).view(spec.dtype)
@@ -138,7 +178,7 @@ class RequestState:
                 position_limit=CONTEXT, engram_history=list(reversed(prompt[-self.history:])),
             )
             for name in ("state_tokens", "state_meta", "generations"):
-                self.values[name].copy_(self.host[name][0])
+                self.values[name].copy_(_profile_view(name, self.host[name][0]))
         self.active = True
 
     def finish(self, generation):

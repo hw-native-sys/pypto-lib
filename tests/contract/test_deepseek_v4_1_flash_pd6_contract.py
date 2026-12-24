@@ -260,6 +260,39 @@ if __name__ == "__main__":
                 self.assertEqual(rank.step(), [])
                 self.assertEqual(rank.launch.call_count, 2)
 
+        def test_request_buffers_match_graph_capacity(self):
+            import torch
+            from v41_state import _bind_private_index, _profile_view
+
+            # Serving allocates sixteen request slots. K=5 pads only some
+            # graph outputs from sixty target rows to sixty-four.
+            rows = BATCH * ROWS
+            padded = (rows + 15) // 16 * 16
+            shapes = {
+                "state_tokens": ((16, ROWS), (BATCH, ROWS)),
+                "query_starts": ((17,), (BATCH + 1,)),
+                "target_hidden_padded": ((16 * ROWS, 8), (padded, 8)),
+                "target_sampled_ids": ((16 * ROWS, 8), (rows, 8)),
+                "context_slots": ((3, 16 * ROWS), (3, rows)),
+                "draft_table": ((3, 16, 3), (3, BATCH, 3)),
+                "query_rope_cos": ((16 * WIDTH, 32), (BATCH * WIDTH, 32)),
+                "mtp_token_ids_pool": ((65 * WIDTH,), (65 * WIDTH,)),
+            }
+            for name, (capacity, expected) in shapes.items():
+                value = _profile_view(name, torch.empty(capacity))
+                self.assertEqual(tuple(value.shape), expected, name)
+                self.assertTrue(value.is_contiguous(), name)
+
+            tables = {f"{family}_index_block_table": torch.zeros(BATCH, 2, dtype=torch.int32)
+                      for family in ("c1a", "c2a")}
+            _bind_private_index(tables, 3, "cpu")
+            self.assertEqual(tuple(tables["native_c1a_lookup"].shape), (3,))
+            self.assertFalse(tables["native_c1a_lookup"].any())
+            self.assertFalse(tables["native_complete"].any())
+            for layer in (2, 8, 14, 20):
+                self.assertEqual(tuple(tables[f"native_history_{layer}"].shape), (BATCH, 2))
+                self.assertEqual(tuple(tables[f"native_raw_{layer}"].shape), (1, 58368 if layer == 20 else 65536))
+
         def test_acceptance_ignores_stale_rows(self):
             from v41_state import accepted_tokens
 
