@@ -12,6 +12,8 @@
 // Packed weights are [K/16, N, 16] BF16. After the last input
 // panel, the lower 320 KiB are free for the decay bottleneck.
 constexpr int ExpansionBase = 320 * 1024;
+// On dav-3510, bypass L2 for weights read only once from GM.
+constexpr int BypassL2 = 4;
 
 // Use the prefetched decay expansion. Alternate 128-column L0B and L0C
 // tiles while the preceding result is published.
@@ -55,7 +57,7 @@ constexpr int ONCols = Hidden / LastTiles;
 static_assert(Hidden == LastTiles * ONCols);
 __aicore__ inline void cache_weight(__gm__ BF *w, int tile) {
     copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)0, (__gm__ uint8_t *)(w + tile * ONCols * 16), 0, P / 16,
-                             ONCols * 32, 0, 0, false, 0, Hidden * 32, ONCols * 32);
+                             ONCols * 32, 0, 0, false, BypassL2, Hidden * 32, ONCols * 32);
 }
 
 // Stream the last output waves through a stationary Wo panel.
@@ -86,12 +88,12 @@ __aicore__ inline void last_projection(__gm__ BF *x, __gm__ BF *w, __gm__ BF *ou
             auto a = weight + N * P + slot * Height * K;
             wait_flag(PIPE_MTE1, PIPE_MTE2, ev);
 
-            copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(input + k), 0, P * 2, 0, Height, K, 0, false);
-
             if (fill && !i)
                 copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)(weight + k * N),
                                          (__gm__ uint8_t *)(w + tile * N * 16 + k * Hidden), 0, K / 16, N * 32, 0,
-                                         0, false, 0, Hidden * 32, N * 32);
+                                         0, false, (first == 0 ? BypassL2 : 0), Hidden * 32, N * 32);
+
+            copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(input + k), 0, P * 2, 0, Height, K, 0, false);
 
             set_flag(PIPE_MTE2, PIPE_MTE1, ev);
             wait_flag(PIPE_MTE2, PIPE_MTE1, ev);
@@ -143,7 +145,7 @@ __aicore__ inline void fetch_rows(__cbuf__ uint16_t *panel, __gm__ BF *x, event_
 
 // Separate X and W ring events let MTE2 refill a panel as soon as
 // its last corresponding L0A or L0B load has completed.
-template <int N, int Height = M, bool Local = false, class T>
+template <int N, int Height = M, bool Local = false, class T, int Depth = Hidden>
 __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, int width, int tile, int reuse = 0,
                                      __gm__ BF *expansion = nullptr, __gm__ BF *beta_weight = nullptr,
                                      __gm__ BF *beta_output = nullptr, __gm__ BF *end_weight = nullptr,
@@ -151,6 +153,8 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
     constexpr int K = N > 128 || Height > 128 ? 64 : 128;
     // Keep the two narrow projections together in L1. Three banks
     // leave enough space for the subsequent expansion on tall tiles.
+    static_assert(Depth == Hidden || (Depth == Hidden / 2 && !Local && Height == M && sizeof(T) == 4));
+    constexpr bool Partial = Depth != Hidden;
     constexpr bool End = N == D + 32;
     constexpr bool Narrow = N == D + 16 || End;
     static_assert(!Narrow || Local);
@@ -163,13 +167,17 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
     constexpr int XSlots = Short ? 5 : Banks, WSlots = Short ? 3 : Banks;
     constexpr int Events = XSlots + WSlots;
     constexpr int PanelBytes = (Height * Step * XSlots + N * WeightStep * WSlots) * sizeof(BF);
-    static_assert(Hidden % WeightStep == 0 && (!Short || K == Step));
+    static_assert(Depth % WeightStep == 0 && (!Short || K == Step));
     static_assert(Events <= 8);
     constexpr bool Wide = Height == 256 && N >= 192;
-    constexpr bool Carry = Wide;
-    constexpr int Panels = 3;
+    // The 224-column tiles cover half the rows of a 256-row wave.
+    // Its last 96 columns cover all rows. Both advance by 256 rows.
+    constexpr bool Paired = (!Partial && Height == M && N == 224) || (Height == 2 * M && N == 96);
+    constexpr bool Carry = Wide || Paired;
+    constexpr int RowStep = Paired ? 2 * M : Wave * Height;
+    constexpr int Panels = Paired ? 4 : 3;
     static_assert(!Carry || Banks >= Panels);
-    static_assert(Hidden % Step == 0 && Step % K == 0);
+    static_assert(Depth % Step == 0 && Step % K == 0);
     static_assert(PanelBytes <= 512 * 1024);
     static_assert(!Carry || (!Short && XSlots == WSlots));
     static_assert(2 * sizeof(BF) * K * (Height > N ? Height : N) <= 65536);
@@ -179,7 +187,7 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
         set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
     for (int i = 0; i < 2; ++i)
         set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(i));
-    for (int k = 0; k < Hidden; k += Step) {
+    for (int k = 0; k < Depth; k += Step) {
         int bx = (k / Step) % XSlots, bw = (k / WeightStep) % WSlots;
         auto xev = static_cast<event_t>(bx);
         auto wev = static_cast<event_t>(XSlots + bw);
@@ -206,7 +214,8 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
                                          WeightStep * N * 2);
             else if (read_weight)
                 copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * width + tile * N * 16),
-                                         0, WeightStep / 16, N * 32, 0, 0, false, 0, width * 32, N * 32);
+                                         0, WeightStep / 16, N * 32, 0, 0, false, Partial ? BypassL2 : 0,
+                                         width * 32, N * 32);
             set_flag(PIPE_MTE2, PIPE_MTE1, wev);
         }
         if constexpr (!Short)
@@ -241,7 +250,7 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
             set_flag(PIPE_MTE1, PIPE_M, id);
             wait_flag(PIPE_MTE1, PIPE_M, id);
             mad((__cc__ float *)0, (__ca__ BF *)a0, (__cb__ BF *)b0, Height, K, N,
-                Wide ? (pos + K == Hidden ? 3 : 2) : 0, false, false, pos == 0);
+                Wide ? (pos + K == Depth ? 3 : 2) : 0, false, false, pos == 0);
             set_flag(PIPE_M, PIPE_MTE1, id);
         }
     }
@@ -280,8 +289,8 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
             auto b = (__cbuf__ uint16_t *)(uintptr_t)((Banks * Height + bank * N) * Step * 2);
             wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(bank));
             if (bank < Panels && (reuse & (ReadAhead | NextX))) {
-                copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(x + Wave * Height * Hidden + k), 0, Hidden * 2,
-                                            0, Height, Step, 0, false);
+                copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(x + RowStep * Hidden + k), 0, Hidden * 2, 0,
+                                            Height, Step, 0, false);
             }
             wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(bank + Banks));
             if (bank < Panels && (reuse & ReadAhead)) {

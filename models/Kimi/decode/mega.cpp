@@ -18,10 +18,36 @@ static_assert(P % (2 * D) == 0 && Hidden % (2 * D) == 0);
 #ifdef __DAV_VEC__
 #include "recurrent.hpp"
 
+// One Vector worker owns a request and head. Add low K to high K
+// in a fixed order. Round the gate once and keep raw QKV in FP32.
+template <int Rows>
+__aicore__ inline void combine_partials(__ubuf__ float *x, __ubuf__ float *y, __ubuf__ float *a, __ubuf__ float *b,
+                                        __ubuf__ BF *go) {
+    __VEC_SCOPE__ {
+        auto all = pset_b32(PAT_ALL);
+        for (uint16_t t = 0; t < static_cast<uint16_t>(Rows * D / 64); ++t) {
+            vector_f32 l, h, val;
+            vlds(l, x, t * 64, NORM);
+            vlds(h, y, t * 64, NORM);
+            vadd(val, l, h, all, MODE_ZEROING);
+            vsts(val, x, t * 64, NORM_B32, all);
+        }
+        for (uint16_t t = 0; t < static_cast<uint16_t>(S * D / 64); ++t) {
+            vector_f32 l, h, val;
+            vector_bf16 dst;
+            vlds(l, a, t * 64, NORM);
+            vlds(h, b, t * 64, NORM);
+            vadd(val, l, h, all, MODE_ZEROING);
+            vcvt(dst, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vsts(dst, go, t * 64, PK_B32, all);
+        }
+    }
+}
 // Three depthwise filters use BF16 history. Only the current tap
 // consumes the unrounded projection. The next history includes raw QKV.
 __aicore__ inline void mix(__ubuf__ float *x, __ubuf__ BF *hist, __ubuf__ BF *f, __ubuf__ BF *out) {
     __VEC_SCOPE__ {
+        mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
         vector_f32 one;
         vbr(one, 1.f);
@@ -175,13 +201,31 @@ __aicore__ inline void vector_wave(int first, int count, int capacity, __gm__ fl
         }
         if constexpr (Prepare)
             continue;
-        load(go, gate + off, S, D, P);
+        // For R=1, stage the second QKV partial in the 12 KiB used
+        // later by normalized Q, normalized K and decay. Stage both
+        // gate partials in the 8 KiB used later for state projections.
+        static_assert(100416 + 3 * S * D * sizeof(float) == 112704);
+        static_assert(112704 + 2 * S * D * sizeof(float) <= 120896);
+        const bool partial = capacity == TP;
+        if (partial) {
+            load(u_values, (__gm__ float *)gate + off, S, D, P);
+            load(attention, (__gm__ float *)(beta + M * 16) + off, S, D, P);
+            if (live)
+                load(qn, (__gm__ float *)(g - M * 6 * P) + local * 3 * P + head * D, 3 * S, D, P);
+        } else
+            load(go, gate + off, S, D, P);
         load(raw_g, g + off, S, D, P);
         load(br, beta + local * 16, 1, S * 16, S * 16);
         if (live)
             load(x, raw + local * 3 * P + head * D, 3 * S, D, P);
         set_flag(PIPE_MTE2, PIPE_V, ev);
         wait_flag(PIPE_MTE2, PIPE_V, ev);
+        if (partial) {
+            if (live)
+                combine_partials<3 * S>(x, qn, u_values, attention, go);
+            else
+                combine_partials<0>(x, qn, u_values, attention, go);
+        }
         if (live) {
             mix(x, hist, f, qkv);
             set_flag(PIPE_V, PIPE_MTE3, ev);
@@ -222,7 +266,7 @@ __aicore__ inline void vector_wave(int first, int count, int capacity, __gm__ fl
 #elif defined(__DAV_CUBE__)
 #include "projection.hpp"
 
-// Before the first output, distribute Q, K, V and the gate over
+// For unsplit startup tiles, distribute Q, K, V and the gate over
 // seven workers each. One row block uses 6 x 112 + 96 columns.
 // With two row blocks, the first six jobs each cover twice the
 // columns and half the rows. The last job uses all rows.
@@ -233,32 +277,32 @@ static_assert(InputWorkers == FullGrid);
 static_assert(P == (PanelWorkers - 1) * 112 + 96);
 
 template <int Rows, class T>
-__aicore__ inline void input_panel(__gm__ BF *in, __gm__ BF *w, __gm__ T *out, int width, int id) {
+__aicore__ inline void input_panel(__gm__ BF *in, __gm__ BF *w, __gm__ T *out, int width, int id, int reuse) {
     int unit = id / PanelWorkers, panel = id % PanelWorkers;
     if (panel == PanelWorkers - 1) {
         int col = unit * P + 6 * 112;
-        project_input<96, Rows>(in, w + col * 16, out + col, width, 0);
+        project_input<96, Rows>(in, w + col * 16, out + col, width, 0, reuse);
     } else if constexpr (Rows == 2 * M) {
         int row = (panel % 2) * (Rows / 2);
         int col = unit * P + (panel / 2) * 224;
-        project_input<224, Rows / 2>(in + row * Hidden, w + col * 16, out + col + row * width, width, 0);
+        project_input<224, Rows / 2>(in + row * Hidden, w + col * 16, out + col + row * width, width, 0, reuse);
     } else {
         int col = unit * P + panel * 112;
-        project_input<112, Rows>(in, w + col * 16, out + col, width, 0);
+        project_input<112, Rows>(in, w + col * 16, out + col, width, 0, reuse);
     }
 }
 
 template <int Rows>
 __aicore__ inline void full_input(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, __gm__ BF *wb, __gm__ BF *wbeta,
                                   __gm__ BF *wg, __gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate,
-                                  int first, int lane) {
+                                  int first, int lane, int reuse = 0) {
     static_assert(Rows == M || Rows == 2 * M);
     constexpr int Part = Rows / 2;
     int row = first * M, workspace = row % RingRows;
     if (lane < 3 * PanelWorkers) {
-        input_panel<Rows>(x + row * Hidden, wqkv, raw + workspace * 3 * P, 3 * P, lane);
+        input_panel<Rows>(x + row * Hidden, wqkv, raw + workspace * 3 * P, 3 * P, lane, reuse);
     } else if (lane < ProjectionWorkers) {
-        input_panel<Rows>(x + row * Hidden, wg, gate + workspace * P, P, lane - 3 * PanelWorkers);
+        input_panel<Rows>(x + row * Hidden, wg, gate + workspace * P, P, lane - 3 * PanelWorkers, reuse);
     } else {
         row += (lane % 2) * Part;
         workspace = row % RingRows;
@@ -295,6 +339,31 @@ __aicore__ inline void expanded_input(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *
                                                 wqkv + end * 16, raw + local * 3 * P + end);
         decay_b<Height>(g + local * P);
     }
+}
+
+// Give each adjacent pair of logical jobs half of K and the same
+// output columns. The two results occupy disjoint FP32 buffers.
+// A worker may own several jobs on a smaller device partition.
+__aicore__ inline void split_input(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, __gm__ BF *wb, __gm__ BF *wbeta,
+                                   __gm__ BF *wg, __gm__ float *raw, __gm__ BF *g, __gm__ BF *beta, __gm__ BF *gate,
+                                   __gm__ BF *out, int slot) {
+    if (slot >= ProjectionWorkers) {
+        full_input<M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, 0, slot);
+        return;
+    }
+    static_assert(Hidden % 2 == 0 && 10 * 208 + 224 == 3 * P && 3 * 256 == P);
+    constexpr int KPart = Hidden / 2;
+    int tile = slot / 2;
+    int k = (slot % 2) * KPart;
+    auto xin = x + k;
+    auto q = k ? (__gm__ float *)out : raw;
+    auto o = (__gm__ float *)(k ? beta + M * 16 : gate);
+    if (tile < 10)
+        project_input<208, M, false, float, KPart>(xin, wqkv + k * 3 * P, q, 3 * P, tile);
+    else if (tile == 10)
+        project_input<224, M, false, float, KPart>(xin, wqkv + k * 3 * P + 10 * 208 * 16, q + 10 * 208, 3 * P, 0);
+    else
+        project_input<256, M, false, float, KPart>(xin, wg + k * P, o, P, tile - 11);
 }
 
 template <int Cols, int Height = M>
@@ -348,10 +417,15 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
     groups /= factor;
     int rows = groups * height < ring_rows ? groups * height : ring_rows;
     auto raw = (__gm__ float *)scratch;
-    auto g = scratch + rows * 6 * P;
+    // For R=1 the output buffer can stage data until the final phase.
+    // Scratch holds the first QKV and gate partials and the gated result.
+    // Out holds the remaining partials, decay and beta until Vector finishes.
+    const bool two_parts = groups == 1;
+    static_assert(9 * P + 16 <= Hidden);
+    auto g = (two_parts ? out : scratch) + rows * 6 * P;
     auto beta = g + rows * P;
-    auto gate = beta + rows * 16;
-    auto gated = gate + rows * P;
+    auto gate = two_parts ? scratch + rows * 6 * P : beta + rows * 16;
+    auto gated = gate + (two_parts ? 2 : 1) * rows * P;
     int workers = get_block_num();
     int id = get_block_idx();
     int rounds = (groups + Wave - 1) / Wave;
@@ -379,13 +453,17 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
         int rank_id = tall && output >= 0 && active && id < tasks ? (id % 2) * InputTiles + id / 2 : id;
         int job = rank_id;
         // Use the extra Cube workers only when they have no simultaneous output.
-        if (output < 0 && workers == FullGrid && active == 2 && tall) {
+        if (two_parts && wave == 0) {
+            for (int slot = id; slot < InputWorkers; slot += workers)
+                split_input(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, out, slot);
+        } else if (output < 0 && workers == FullGrid && active == 2 && tall) {
             expanded_input<2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id, rounds > 2);
         } else if (!tall && output < 0 && workers == InputWorkers && active > 0) {
             if (active == 1)
                 full_input<M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id);
             else
-                full_input<2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id);
+                full_input<2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id,
+                                  groups >= 4 ? (wave == 0 ? ReadAhead : FromL1) : 0);
         } else {
             for (; job < tasks; job += workers) {
                 if (tall)

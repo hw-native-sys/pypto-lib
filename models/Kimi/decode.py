@@ -47,6 +47,9 @@ def scratch_shape(batch):
     Decay's 128-column bottleneck is exchanged directly through L1.
     Input projections and the preceding scan use opposite halves of the
     buffer. The earlier wave's output occupies disjoint channels.
+    For one TP group, the first FP32 partials use scratch. The other
+    partials and the narrow projections fit in the output buffer until
+    Vector completes its deterministic sum and consumes them.
     """
     return min(batch, 8 * TP) * STEPS, 9 * P + 16
 

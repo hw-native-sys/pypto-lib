@@ -41,12 +41,27 @@ with at most 1024 rows in total.
 
 Cube prepares the input for one wave while it projects the gated
 output from two waves earlier. Vector consumes the intervening wave.
-Before an output is available, the 128-row path on 32 cores dedicates
-21 workers to QKV, seven to the gate, and two each to decay and beta.
-When the input wave has only 128 rows, two successive 128-wide
-activation reads share one weight transfer of depth 256. Five L1
-slots hold activations and three hold weights. This halves the weight
-transfer count without changing the MMAD accumulation order.
+
+For `R = 1`, 14 pairs of Cube jobs split the K dimension of QKV and
+the gate into two contiguous intervals of 3584. Ten pairs own 208 QKV
+columns each, one owns 224, and three own 256 gate columns each. The
+last four jobs divide decay and beta by rows. The assignments stay
+fixed when a smaller allocation runs multiple jobs per worker.
+
+Each pair writes two disjoint FP32 partials. The first goes to scratch
+and the second uses space in the output buffer before its final write.
+After the producer barrier, exactly one Vector worker per request and
+head adds the lower and upper K contributions in that order. No atomic
+addition is used. The gate is rounded to BF16 once after the sum. QKV
+stays in FP32 until the convolution consumes it. Splitting K changes
+the FP32 reduction order relative to a single accumulation. Repeated
+execution for fixed inputs and state uses the same reduction order.
+
+For 256-row startup waves on 32 cores, 21 workers project QKV, seven
+project the gate and two each handle decay and beta. When the next
+wave has the same assignment, the QKV and gate workers stage the
+first four K panels of inputs and weights in L1. Short tiles use
+one 256-wide weight read per two 128-wide activation reads.
 
 Each initial 256-row tile uses 16 workers. Eleven workers handle
 208 QKV columns each, and four compute 192 gate columns each. The
@@ -68,8 +83,11 @@ In a full steady wave on 32 Cube workers, the narrow projection
 worker also produces two output tiles of width 128 per row group.
 Three additional workers each produce 18 tiles for that group.
 During the output-only phases, 28 workers reuse their 256-column
-weight panels across row tiles. Smaller grids can process multiple
-projection jobs with a stride equal to the worker count.
+weight panels across row tiles. Input weights for the two K intervals
+bypass L2. Output weights bypass L2 when all their uses fit in the
+output-only stages. Repeated input activations keep normal caching.
+Smaller grids process multiple projection jobs with a stride equal
+to the worker count.
 
 For the final 512-row wave, Vector first computes 256 request-head
 pairs. This completes all six heads for 42 requests, plus four heads
