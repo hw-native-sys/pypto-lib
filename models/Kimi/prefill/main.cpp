@@ -312,32 +312,40 @@ __aicore__ inline void recurse(__gm__ BF *qg, __gm__ BF *kg, __gm__ BF *u, __gm_
 extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_main(__gm__ BF *qg, __gm__ BF *kg, __gm__ BF *u,
                                                               __gm__ BF *w, __gm__ BF *mqk, __gm__ float *decay,
                                                               __gm__ float *start, __gm__ BF *out,
-                                                              __gm__ float *final_state, int tokens) {
-    for (int i = get_block_idx(); i < 24; i += get_block_num())
-        cp::recurse<32, false, false>(qg, kg, u, w, mqk, decay, start, out, final_state, tokens, i);
+                                                              __gm__ float *final_state, int tokens, int first) {
+    cp::recurse<32, false, false>(qg, kg, u, w, mqk, decay, start, out, final_state, tokens,
+                                  first + get_block_idx());
 }
 
 extern "C" void run_main(void *stream, BF *qg, BF *kg, BF *u, BF *w, BF *mqk, float *decay, float *start, BF *out,
                          float *final_state, int tokens, int workers) {
-    int blocks = workers < 24 ? workers : 24;
-    kimi_main<<<blocks, nullptr, stream>>>(qg, kg, u, w, mqk, decay, start, out, final_state, tokens);
+    // Keep each recurrence in a separate mixed block. On smaller grids
+    // start the remaining chains with fresh MAD and FIX synchronization.
+    constexpr int chains = cp::Heads * (cp::Dim / 32);
+    for (int first = 0; first < chains; first += workers) {
+        int blocks = workers < chains - first ? workers : chains - first;
+        kimi_main<<<blocks, nullptr, stream>>>(qg, kg, u, w, mqk, decay, start, out, final_state, tokens, first);
+    }
 }
 // The two independent affine components use the same transition as the
 // output scan, starting from I with no input, and from 0 with input U.
 extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_summary(__gm__ BF *kg, __gm__ BF *u, __gm__ BF *w,
                                                                  __gm__ float *decay, __gm__ float *transition,
-                                                                 __gm__ float *extension, int tokens) {
-    for (int i = get_block_idx(); i < 24; i += get_block_num()) {
-        if (i < 12)
-            cp::recurse<64, true, true>(nullptr, kg, nullptr, w, nullptr, decay, nullptr, nullptr, transition,
-                                        tokens, i);
-        else
-            cp::recurse<64, true, false>(nullptr, kg, u, w, nullptr, decay, nullptr, nullptr, extension, tokens,
-                                         i - 12);
-    }
+                                                                 __gm__ float *extension, int tokens, int first) {
+    constexpr int per_component = cp::Heads * (cp::Dim / 64);
+    int i = first + get_block_idx();
+    if (i < per_component)
+        cp::recurse<64, true, true>(nullptr, kg, nullptr, w, nullptr, decay, nullptr, nullptr, transition, tokens,
+                                    i);
+    else
+        cp::recurse<64, true, false>(nullptr, kg, u, w, nullptr, decay, nullptr, nullptr, extension, tokens,
+                                     i - per_component);
 }
 extern "C" void run_summary(void *stream, BF *kg, BF *u, BF *w, float *decay, float *transition, float *extension,
                             int tokens, int workers) {
-    int blocks = workers < 24 ? workers : 24;
-    kimi_summary<<<blocks, nullptr, stream>>>(kg, u, w, decay, transition, extension, tokens);
+    constexpr int chains = 2 * cp::Heads * (cp::Dim / 64);
+    for (int first = 0; first < chains; first += workers) {
+        int blocks = workers < chains - first ? workers : chains - first;
+        kimi_summary<<<blocks, nullptr, stream>>>(kg, u, w, decay, transition, extension, tokens, first);
+    }
 }

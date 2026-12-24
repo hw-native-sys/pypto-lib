@@ -40,8 +40,10 @@ Only reuse of the first shared L1 panel waits for that write.
 
 The scan partitions each of six heads into four 32-row chains. The
 summary has two independent components per head, each with two 64-row
-chains. Both grids therefore have 24 independent work items. Each worker
-takes a stride over these items if the device exposes fewer core pairs.
+chains. Both grids therefore have 24 independent work items. When the
+device exposes fewer core pairs, the host launches disjoint ranges on
+the same stream. Each mixed block processes one whole chain. The
+32-core configuration still uses a single launch per scan.
 
 ## Context-parallel interface
 
