@@ -213,6 +213,8 @@ def throughput(source, candidate):
     samples = device_samples(source)
     for b in BATCHES:
         row = source.json(f"ep64/gb{8 * b}.json")
+        require(not row.get("device_gap") and not row.get("run_options", {}).get("device_gap"),
+                "Input comparisons require unpaced replay")
         fields(
             row,
             status="measured",

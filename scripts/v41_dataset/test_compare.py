@@ -279,6 +279,14 @@ class ComparisonTests(unittest.TestCase):
         save(row, original)
         self.assertEqual(c.compare("throughput", self.pair, 5)["status"], "invalid")
 
+    def test_reject_paced_throughput(self):
+        high(self.pair[0], False)
+        high(self.pair[1], True)
+        path = self.pair[1] / "ep64/gb64.json"
+        data = json.loads(path.read_text())
+        save(path, dict(data, device_gap="auto"))
+        self.assertEqual(c.compare("throughput", self.pair, 5)["status"], "invalid")
+
     def test_throughput_pins_and_provenance(self):
         for i, p in enumerate(self.pair):
             high(p, i)

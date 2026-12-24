@@ -8,6 +8,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """CPU checks for Host slot reuse in the throughput replay."""
 
+import csv
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -102,3 +106,94 @@ class ThroughputReplayTest(unittest.TestCase):
             driver._replay_perf(session, plan, warmup=0)
         session.worker.run.assert_called_once()
         session.worker.submit.assert_not_called()
+
+    def test_cli_and_config(self):
+        parser = driver.build_parser()
+        for command in ("perf", "run"):
+            for flags, expected in (([], None), (["--device-gap"], "auto"), (["--device-gap", "0"], "off"),
+                                    (["--device-gap", "1.5"], "1.5")):
+                args = parser.parse_args([command, *flags])
+                self.assertEqual(args.device_gap, expected)
+                value = driver._option(args, {"device_gap": 2}, "device_gap", "off")
+                self.assertEqual(driver.parse_device_gap(value), expected or "2.0")
+        self.assertFalse(hasattr(parser.parse_args(["prepare"]), "device_gap"))
+
+    @patch.object(driver, "LOG")
+    def test_gap_preserves_feedback_and_host_intervals(self, log):
+        log.text.side_effect = lambda _, en: en
+        plan = torch.tensor([3, 4, 3, 4], dtype=torch.int32)[:, None, None].expand(-1, 8, 1)
+        for pipelined in (True, False):
+            session = _session(pipelined)
+            clock = 0
+
+            def delay(seconds):
+                nonlocal clock
+                clock += round(1e9 * seconds)
+
+            def step(program, ids, state, forced, counts, widths, *, config):
+                def result():
+                    nonlocal clock
+                    clock += 2_000_000
+                    counts.copy_(forced)
+                    widths[:, 0].fill_(driver.DECODE_SEQ)
+                if pipelined:
+                    return SimpleNamespace(result=result)
+                result()
+
+            session.worker.submit.side_effect = session.worker.run.side_effect = step
+            with patch("scripts.v41_dspark_eval.replay.sleep", delay), \
+                    patch("scripts.v41_dspark_eval.replay.monotonic_ns", lambda: clock), \
+                    patch.object(driver.time, "monotonic_ns", lambda: clock):
+                times, rates, widths, ready = driver._replay_perf(session, plan, 1, gap=driver.ReplayGap(1, 3))
+            self.assertEqual(times, [5.0] * 3)
+            self.assertEqual(ready, [2_000_000, 7_000_000, 12_000_000, 17_000_000])
+            self.assertEqual(rates, [4, 3, 4])
+            self.assertEqual(widths, [4.0] * 3)
+            self.assertEqual(session.worker.submit.call_count, 4 if pipelined else 0)
+            self.assertEqual(session.worker.run.call_count, 0 if pipelined else 4)
+
+    def test_pacing_in_reports_and_resume(self):
+        row = dict(
+            global_batch=64, per_rank_batch=8, per_rank_verify_rows=32, ep_mode=64, eplb=True,
+            verified_requests=64, compiled_per_rank_batch=8, decode_calls_per_step=1,
+            engram_mode="device-full", batch_unit="per_card", routing_mode="balanced",
+            mtp_pool_rows_per_rank=195, measured_active_width=4, accept_control=True,
+            target_accept_rate=3.5, planned_accept_rate=3.5, measured_accept_rate=3.5,
+            timing_source="aicore_wall_us", slowest_rank_median_ms=7, fastest_rank_median_ms=6,
+            warmup=3, rounds=10, run_identity="fixture", host_wall_median_ms=12,
+            strace={"per_rank_dispatches_per_round": {str(i): [1] * 10 for i in range(8)},
+                    "device_wall_per_rank_median_ms": {str(i): 8.0 for i in range(8)}},
+        )
+        paced = dict(row, device_gap="3.0", gap_burst_steps=1, gap_pause_ms=3.0, replay_mode="paced_single",
+                     host_buffer_slots=2,
+                     host_timing="result_interval", host_step_mean_ms=12.5, run_options={"device_gap": "3.0"})
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "raw.json"
+            driver.save_json(cache, paced)
+            self.assertIsNone(driver._resume_result(cache, "fixture"))
+            self.assertEqual(driver._resume_result(cache, "fixture", "3.0"), paced)
+            with self.assertRaisesRegex(ValueError, "matching device gap"):
+                driver.generate_timestamped_report(root, provenance={}, perf_results=[paced],
+                                                   compare_perf_results=[row])
+            with self.assertRaisesRegex(ValueError, "Mixed device gap"):
+                driver._check_sweep([row, paced])
+            with self.assertRaisesRegex(ValueError, "gap schedule"):
+                driver._check_sweep([dict(paced, gap_pause_ms=0)])
+            with self.assertRaisesRegex(ValueError, "Device wall"):
+                driver._check_sweep([dict(paced, timing_source="host_wall_ms")])
+            auto = dict(paced, device_gap="auto", gap_burst_steps=0, gap_pause_ms=0.0,
+                        replay_mode="ordered_two_inflight", run_options={"device_gap": "auto"})
+            fixed = dict(auto, host_buffer_slots=1, replay_mode="synchronous")
+            with self.assertRaisesRegex(ValueError, "different paced submission modes"):
+                driver.generate_timestamped_report(root, provenance={}, perf_results=[auto],
+                                                   compare_perf_results=[fixed])
+            paths = driver.generate_timestamped_report(root, provenance={}, perf_results=[paced])
+            with Path(paths["csv"]).open() as stream:
+                result, = csv.DictReader(stream)
+            self.assertEqual(float(result["host_step_mean_ms"]), 12.5)
+            self.assertEqual(float(result["device_wall_median_ms"]), 8)
+            self.assertEqual(result["device_gap"], "3.0")
+            self.assertIn("paced_single", Path(paths["markdown"]).read_text())
+            report = json.loads(Path(paths["json"]).read_text())
+            self.assertEqual(report["performance"]["primary"][0]["gap_pause_ms"], 3)

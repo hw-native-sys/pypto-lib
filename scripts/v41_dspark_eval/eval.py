@@ -30,6 +30,7 @@ import hashlib
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -56,6 +57,7 @@ import torch
 
 from scripts.v41_dataset import dataset as prompt_bank
 from scripts.v41_dspark_eval import dataset_kv, public_cache
+from scripts.v41_dspark_eval.replay import ReplayGap, parse_device_gap, replay_gap
 from scripts.v41_dspark_eval.token_check import TokenCheck, select_accuracy
 from scripts.v41_dspark_eval.data_io import (
     BLOCK_SIZE,
@@ -310,6 +312,7 @@ def default_config_template(
             "routing_mode": {"8": "real", "64": "balanced"},
             "ep8_prompts_file": None,
             "per_rank_batches": list(DEFAULT_PER_RANK_BATCHES),
+            "device_gap": "off",
             "accept_control": True,
             "target_accept_rate": DEFAULT_TARGET_ACCEPT_RATE,
             "lm_head_tp": 1,
@@ -1518,7 +1521,8 @@ def _check_perf_slots(initial: torch.Tensor, final: torch.Tensor, accepted: torc
 
 
 def _replay_perf(
-    session: StandaloneDSparkSession, accept_plan: torch.Tensor, warmup: int,
+    session: StandaloneDSparkSession, accept_plan: torch.Tensor, warmup: int, *,
+    gap: ReplayGap | None = None,
 ) -> tuple[list[float], list[float], list[float], list[int]]:
     """Validate each result before its Host buffers can be reused."""
     total_steps, ranks, batch = accept_plan.shape
@@ -1528,7 +1532,7 @@ def _replay_perf(
     widths: list[float] = []
     t = LOG.text
     pipelined = len(session.host_slots) == 2
-    label = t("结果间隔 ", "Result interval ") if pipelined else t("主机 ", "Host ")
+    label = t("结果间隔 ", "Result interval ") if pipelined or gap is not None else t("主机 ", "Host ")
     started = time.perf_counter()
 
     def prepare(index, slot):
@@ -1570,7 +1574,19 @@ def _replay_perf(
     if pipelined:
         from scripts.v41_dspark_eval.replay import replay_steps
 
-        results = replay_steps(total_steps, submit, consume)
+        results = replay_steps(total_steps, submit, consume, gap=gap or ReplayGap())
+    elif gap is not None:
+        results = []
+        previous = time.monotonic_ns()
+        for index in range(total_steps):
+            if gap.starts_burst(index):
+                gap.wait_after(previous)
+            prepare(index, 0)
+            session.step()
+            ready = time.monotonic_ns()
+            results.append(ready)
+            consume(index, 0, (ready - previous) / 1e6)
+            previous = ready
     else:
         results = []
         for index in range(total_steps):
@@ -1600,6 +1616,7 @@ def run_single_batch_perf(
     enable_chip_swimlane: int = 0,
     warmup: int = 3,
     rounds: int = 10,
+    device_gap: str = "off",
     snapshot_dir: Path | None = None,
     dataset_dir: str | None = None,
     custom_prompt_sha256: str | None = None,
@@ -1631,6 +1648,8 @@ def run_single_batch_perf(
     art_root = (artifacts_root or (wd / "artifacts")).resolve()
     devices = parse_device_ids(device, WORLD_SIZE)
     per_rank_batch = global_batch // WORLD_SIZE
+    device_gap = parse_device_gap(device_gap)
+    gap = replay_gap(device_gap, per_rank_batch)
 
     cfg = EvalCaseConfig(
         ep_mode=ep_mode,
@@ -1754,7 +1773,7 @@ def run_single_batch_perf(
 
     pipelined = os.getenv("V41_EVAL_VERSION_MODE") == "latest"
     case_info = {
-        "replay_mode": "ordered_two_inflight" if pipelined else "synchronous",
+        "replay_mode": gap.mode(pipelined),
         "host_buffer_slots": 2 if pipelined else 1,
         "host_timing": "result_interval" if pipelined else "run_duration",
         "case_key": cfg.case_key,
@@ -1804,6 +1823,11 @@ def run_single_batch_perf(
         "hbm_budget_bytes": hbm_gib_per_card * (1 << 30),
     }
 
+    if device_gap != "off":
+        case_info.update(device_gap=device_gap, gap_burst_steps=gap.burst_steps, gap_pause_ms=gap.pause_ms,
+                         host_timing="result_interval")
+        LOG.info("CONFIG", _gap_label(case_info))
+
     session_telemetry: dict[str, Any] = {}
 
     prior_level = current_level()
@@ -1851,7 +1875,9 @@ def run_single_batch_perf(
 
                         LOG.detail("RUN", t("输入已就绪，开始解码。预热轮不计入统计。",
                                             "Inputs ready. Starting decode. Warmup is excluded from statistics."))
-                        replay = _replay_perf(session, accept_plan, warmup)
+                        replay = _replay_perf(
+                            session, accept_plan, warmup, gap=gap if device_gap != "off" else None,
+                        )
                         host_round_ms, measured_accepted_counts, measured_active_widths, results = replay
                         if results:
                             case_info["host_result_monotonic_ns"] = results
@@ -1888,6 +1914,8 @@ def run_single_batch_perf(
     actual_accept_rate = sum(measured_accepted_counts) / max(1, len(measured_accepted_counts))
     actual_width = sum(measured_active_widths) / max(1, len(measured_active_widths))
     host_median_ms = median(host_round_ms)
+    if device_gap != "off":
+        case_info["host_step_mean_ms"] = round(sum(host_round_ms) / rounds, 4)
 
     if strace_timing.get("source") != "none":
         fastest_ms = float(strace_timing["fastest_rank_median_ms"])
@@ -1935,6 +1963,8 @@ def run_single_batch_perf(
         "case_elapsed_sec": round(time.perf_counter() - t_case, 2),
     }
 
+    if device_gap != "off" and not _device_metrics(result):
+        raise RuntimeError("Device gap experiment requires complete Device wall timing")
     if LOG.verbose:
         _show_rounds(result, include_medians=False)
     LOG.info("SUMMARY", _perf_line(result))
@@ -2280,11 +2310,26 @@ def _routing_label(row: dict[str, Any]) -> str:
     return mode or "—"
 
 
+def _gap_label(row: dict[str, Any]) -> str:
+    t = LOG.text
+    label = t("步间隔策略 ", "Device gap policy ") + str(row["device_gap"])
+    if row["gap_burst_steps"]:
+        label += t(f" · 每 {row['gap_burst_steps']} 步等待 {row['gap_pause_ms']} ms",
+                   f" · {row['gap_pause_ms']} ms after each {row['gap_burst_steps']}-step burst")
+    else:
+        label += t(" · 原生提交", " · normal submission")
+    if "host_step_mean_ms" in row:
+        label += t(" · Host 平均 ", " · Host mean ") + str(row["host_step_mean_ms"]) + " ms"
+    return label
+
+
 def _perf_profile(row: dict[str, Any]) -> str:
     sources = row.get("snapshot_requests_per_rank")
     profile = f"{_ep_label(row)}  ·  {_routing_label(row)}  ·  EPLB {_report_switch(row.get('eplb'))}"
     if sources is not None:
         profile += LOG.text(f"  ·  每卡原始请求 {sources}", f"  ·  Source requests/card {sources}")
+    if row.get("device_gap"):
+        profile += "  ·  " + _gap_label(row)
     return profile
 
 
@@ -2352,9 +2397,31 @@ def _check_ep8_snapshot(native: dict[str, Any], shared: dict[str, Any]) -> None:
             raise ValueError(f"Separate KV snapshots must have the same {field}")
 
 
+def _check_device_gap(row: dict[str, Any], policy: str) -> None:
+    options = row.get("run_options") or {}
+    if row.get("device_gap", "off") != policy or options.get("device_gap", policy) != policy:
+        raise ValueError("Mixed device gap policies. Use a separate output directory for each sweep.")
+    if policy == "off":
+        if "gap_burst_steps" in row or "gap_pause_ms" in row or row.get("replay_mode") in ("paced_single", "paced_bursts"):
+            raise ValueError("Missing device gap policy")
+        return
+    gap = replay_gap(policy, row["per_rank_batch"])
+    slots = row.get("host_buffer_slots")
+    if (slots not in (1, 2) or row.get("replay_mode") != gap.mode(slots == 2)
+            or (row.get("gap_burst_steps"), row.get("gap_pause_ms")) != gap):
+        raise ValueError("Inconsistent device gap schedule")
+    if row.get("status") != "skipped_hbm":
+        host = row.get("host_step_mean_ms")
+        if (row.get("host_timing") != "result_interval" or type(host) not in (int, float)
+                or not math.isfinite(host) or host <= 0 or not _device_metrics(row)):
+            raise ValueError("Device gap replay requires measured Host intervals and Device wall")
+
+
 def _check_sweep(rows: list[dict[str, Any]]) -> None:
     """Require one environment and validate each EP's own routing and captured inputs."""
+    policy = parse_device_gap(rows[0].get("device_gap", "off")) if rows else "off"
     for row in rows:
+        _check_device_gap(row, policy)
         if "per_rank_batch" in row and (type(row["per_rank_batch"]) is not int
                                        or row["per_rank_batch"] * WORLD_SIZE != row["global_batch"]):
             raise ValueError(f"Per-card batch does not match global batch for {_row_key(row)}")
@@ -2711,6 +2778,17 @@ def _report_performance(lines: list[str], perf: dict[str, Any]) -> None:
             "GB 8 每卡启用 1 个请求，编译容量为 2，第二个槽位停用。",
             "GB 8 uses one active request per card and leaves the second compiled slot inactive.",
         ), ""])
+    if first.get("device_gap"):
+        lines.extend([t("### 回放步间隔", "### Replay pacing"), "", t(
+            "Device wall 及其换算的吞吐不含步间等待。Host 平均耗时包含提交、校验及等待。",
+            "Device wall and rates derived from it exclude inter-step waits. "
+            "Mean Host intervals include submission, feedback checks and any waits.",
+        ), ""])
+        _report_table(lines, t(
+            "EP|每卡 B|策略|提交方式|每组步数|等待预算 (ms)|Host 平均 (ms/步)",
+            "EP|B/card|Policy|Replay|Burst steps|Pause budget (ms)|Host mean (ms/step)",
+        ), [[_ep_label(r), r["per_rank_batch"], r["device_gap"], r["replay_mode"],
+             r["gap_burst_steps"] or "—", r["gap_pause_ms"], r["host_step_mean_ms"]] for r in primary], 1)
     if any(_device_metrics(row) for row in primary):
         lines.extend([t("### 转测性能（Device wall）", "### Device performance (Device wall)"), "",
                       t("本表用 Device wall 除以实测接受数得到 TPOT，按未舍入的 TPOT 换算单用户速度、单卡与八卡吞吐。"
@@ -2792,6 +2870,8 @@ def _report_performance(lines: list[str], perf: dict[str, Any]) -> None:
             other = by_case.get(_row_key(row))
             if other is None:
                 continue
+            if row.get("device_gap") and row["replay_mode"] != other["replay_mode"]:
+                raise ValueError(f"Cannot compare {_row_key(row)} with different paced submission modes")
             for field in (
                 "timing_source", "context_tokens", "warmup", "rounds", "target_accept_rate", "routing_mode", "eplb",
                 "snapshot_requests_per_rank", "lm_head_tp", "synthetic_weights", "zero_engram", "accept_control",
@@ -3016,6 +3096,8 @@ def generate_timestamped_report(
     cmp_sorted = sorted(map(_report_perf_row, compare_perf_results or []), key=_row_key)
     _check_sweep(perf_sorted)
     _check_sweep(cmp_sorted)
+    if perf_sorted and cmp_sorted and perf_sorted[0].get("device_gap") != cmp_sorted[0].get("device_gap"):
+        raise ValueError("Comparison requires matching device gap policies")
     if accuracy_result is not None and int(accuracy_result.get("verified_steps", 0)) <= 0:
         raise ValueError("Cannot report an accuracy verdict with no verified steps")
 
@@ -3097,6 +3179,8 @@ def generate_timestamped_report(
             "tpot_fastest_ms", "tpot_slowest_ms",
             "per_card_tok_per_s_slowest", "per_card_tok_per_s_fastest",
         ]
+        if requested[0].get("device_gap"):
+            csv_fields.extend(["device_gap", "replay_mode", "gap_burst_steps", "gap_pause_ms", "host_step_mean_ms"])
         paths_out["csv"] = str(csv_path)
 
     payload = {
@@ -3997,6 +4081,13 @@ def _test_evaluation_pipeline() -> None:
             save_json(artifact, {"version": 2})
             _cmd_perf(args)
             assert result.call_count == 4
+            args.device_gap = "auto"
+            with check.assertRaisesRegex(ValueError, "Different device gap policy"):
+                _cmd_perf(args)
+            args.output_dir = wd / "paced"
+            _cmd_perf(args)
+            assert result.call_args.args[0]["device_gap"] == "auto"
+            assert load_json(args.output_dir / "ep64" / "gb64.json")["run_identity"] != load_json(cache)["run_identity"]
 
             snap = Path(cfg["paths"]["snapshot_dir"])
             native_snap = Path(cfg["paths"]["ep8_snapshot_dir"])
@@ -4353,7 +4444,7 @@ def _file_identity(path: Path, *, logical: Path | None = None) -> str:
     return digest.hexdigest()
 
 
-def _resume_result(path: Path, identity: str) -> dict[str, Any] | None:
+def _resume_result(path: Path, identity: str, device_gap: str = "off") -> dict[str, Any] | None:
     if not path.is_file():
         return None
     try:
@@ -4362,7 +4453,12 @@ def _resume_result(path: Path, identity: str) -> dict[str, Any] | None:
         return None
     if (isinstance(result, dict) and result.get("run_identity") == identity and _matches_perf_acceptance(result)
             and _is_native_result(result)):
-        return result
+        try:
+            _check_device_gap(result, device_gap)
+        except ValueError:
+            pass
+        else:
+            return result
     LOG.info("PERF", LOG.text("旧结果不匹配，重新测量  ", "Stale result, rerunning  ") + path.name)
     return None
 
@@ -4381,6 +4477,7 @@ def _cmd_perf(args: argparse.Namespace) -> int:
     config = _load_optional_config(args.config)
     paths = config.get("paths", {})
     perf = config.get("perf", {})
+    device_gap = parse_device_gap(_option(args, perf, "device_gap", "off"))
     mdir = Path(args.model_dir or paths.get("model_dir") or default_model_dir()).resolve()
     wd = Path(args.workdir or paths.get("workdir") or default_workdir()).resolve()
     sdir_raw = args.serving_dir or paths.get("serving_dir")
@@ -4395,7 +4492,17 @@ def _cmd_perf(args: argparse.Namespace) -> int:
     profiles = dict.fromkeys((c.ep_mode, c.routing_mode, c.eplb) for c in cases)
     label = "-".join(f"ep{ep}_eplb{int(lb)}_{routing}" for ep, routing, lb in profiles)
     default_out = wd / "results" / f"perf_{label}_{first.engram_mode}_per_card"
+    if device_gap != "off":
+        default_out = default_out.with_name(f"{default_out.name}_gap_{device_gap}")
     out_dir = Path(args.output_dir or default_out).resolve()
+    for path in (*out_dir.glob("gb[0-9]*.json"), *out_dir.glob("ep[0-9]*/gb[0-9]*.json")):
+        try:
+            saved = load_json(path)
+        except ValueError:
+            # An interrupted write is a cache miss, as in _resume_result.
+            continue
+        if isinstance(saved, dict) and saved.get("device_gap", "off") != device_gap:
+            raise ValueError("Different device gap policy in output directory. Use a separate --output-dir.")
     if args.zero_engram and first.engram_storage != "device":
         raise ValueError("--zero-engram is only supported for synthetic device table benchmarks")
     LOG.detail("CONFIG", LOG.text(f"共 {len(cases)} 个性能用例，逐项核验输入和编译产物。",
@@ -4424,6 +4531,8 @@ def _cmd_perf(args: argparse.Namespace) -> int:
         hbm_gib_per_card=_option(args, config.get("hardware", {}), "hbm_gib_per_card", DEFAULT_HBM_GIB_PER_CARD),
         warmup=int(_option(args, perf, "warmup", 3)), rounds=int(_option(args, perf, "rounds", 10)),
     )
+    if device_gap != "off":
+        options["device_gap"] = device_gap
     if type(options["hbm_gib_per_card"]) is not int or options["hbm_gib_per_card"] <= 0:
         raise ValueError("hbm_gib_per_card must be a positive integer")
     if options["warmup"] < 0 or options["rounds"] <= 0:
@@ -4475,7 +4584,7 @@ def _cmd_perf(args: argparse.Namespace) -> int:
         identity = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
         case_dir = out_dir / f"ep{case.ep_mode}"
         res_json = case_dir / f"gb{case.global_batch}.json"
-        result = _resume_result(res_json, identity) if args.resume else None
+        result = _resume_result(res_json, identity, device_gap) if args.resume else None
         if result is not None:
             LOG.info("PERF", f"[{idx}/{len(cases)}] " + LOG.text("复用已核验结果  ", "Verified cache hit  ")
                      + _perf_line(result))
@@ -4573,6 +4682,9 @@ def _run_with_weights(args: argparse.Namespace, stack: ExitStack) -> int:
     dump = _dump_options(args, cfg_file)
     if not args.snapshot_dir and dump.get("question_only") and dump.get("sample_question"):
         snap_dir = question_snapshot_dir(wd, dump["sample_question"])
+    if args.skip_perf and getattr(args, "device_gap", None) not in (None, "off"):
+        raise ValueError("--device-gap requires performance replay")
+    policy = "off" if args.skip_perf else parse_device_gap(_option(args, perf_cfg, "device_gap", "off"))
     cases = [] if args.skip_perf else _perf_cases(args, perf_cfg)
     prov = collect_environment_provenance(model_dir=mdir, workdir=wd, serving_dir=sdir)
     if not args.skip_accuracy:
@@ -4671,7 +4783,10 @@ def _run_with_weights(args: argparse.Namespace, stack: ExitStack) -> int:
     if need_ep8 and not ensure_snapshot(ep8_dir, ep8_dump, dedicated=True):
         return 0
     ts_tag = datetime.now().strftime("%Y%m%d_%H%M%S")
-    run_out_dir = Path(args.output_dir or (wd / "reports" / ("run_resume" if args.resume else f"run_{ts_tag}"))).resolve()
+    name = "run_resume" if args.resume else f"run_{ts_tag}"
+    if policy != "off":
+        name += f"_gap_{policy}"
+    run_out_dir = Path(args.output_dir or (wd / "reports" / name)).resolve()
     run_out_dir.mkdir(parents=True, exist_ok=True)
     acc_res = None
     if not args.skip_accuracy:
@@ -4963,6 +5078,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--skip-perf", action="store_true")
     p_run.add_argument("--dump-if-missing", action="store_true")
     p_run.add_argument("--resume", action="store_true")
+    for command in (p_perf, p_run):
+        command.add_argument("--device-gap", nargs="?", const="auto", type=parse_device_gap, metavar="auto|off|MS",
+                             help=LOG.text("按每卡批量调整提交间隔，或在上一步返回后等待指定毫秒数（默认关闭）",
+                                           "Pace replay by per-card batch, or wait MS after each result (default off)"))
     for command in (p_init, p_doc, p_prep, p_dump, p_acc, p_perf, p_run):
         command.add_argument("--weight-cache-dir", type=Path, help=LOG.text(
             "按 checkpoint 指纹共享的权重缓存根目录", "Shared weight cache root, indexed by checkpoint fingerprint",

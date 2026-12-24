@@ -200,6 +200,21 @@ class DailyTests(unittest.TestCase):
                 self.assertIn(f"[Perfetto JSON]({stem}.json?raw=1)", section)
                 self.assertIn(f"![{key} Host 泳道图]({stem}.svg?raw=1)", section)
 
+    def test_daily_rejects_paced_sweep(self):
+        report = self.root / "report"
+        report.mkdir()
+        (self.root / "ep64").mkdir()
+        (self.root / "ep64/gb64.json").write_text('{"run_options":{"device_gap":"auto"}}')
+        entries = [dict(per_rank_batch=b) for b in reports.BATCHES]
+        (report / "summary.json").write_text(json.dumps(dict(
+            report_id="daily", overall_status="COMPLETED", environment={"hostname": "host"},
+            performance={"primary": entries, "skipped": []},
+        )))
+        (report / "summary.md").write_text("daily snapshot")
+        (report / "summary.csv").write_text("batch\n8\n")
+        with self.assertRaisesRegex(ValueError, "unpaced"):
+            reports._throughput(self.root, {"snapshot_id": "snapshot"})
+
     def test_throughput_comment_uses_measured_host_timing(self):
         pins = dict.fromkeys(("driver", "pypto", "pypto_lib", "simpler", "pto_isa"), "a" * 40)
         info = dict(**pins, cann="9.3", ptoas="0.80", version_mode="latest", **reports.input_versions("throughput"))

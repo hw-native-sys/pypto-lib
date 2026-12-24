@@ -124,6 +124,8 @@ def _throughput(folder, versions):
     logs, rows, identities, hosts = {}, [], set(), {raw["environment"]["hostname"]}
     for batch, entry, exported in zip(BATCHES, entries, csv_rows, strict=True):
         row = json.loads(read(folder / "ep64" / f"gb{8 * batch}.json"))
+        require(all(not r.get("device_gap") and not r.get("run_options", {}).get("device_gap")
+                    for r in (row, entry)), "Daily throughput requires unpaced replay")
         dataset.check_capture(row, 131072)
         dataset.check_capture(entry, 131072)
         require(row["run_identity"] == entry["run_identity"] and row["strace"] == entry["strace"]

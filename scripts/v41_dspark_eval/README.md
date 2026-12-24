@@ -13,7 +13,7 @@ Legacy KV cannot be used as natural input.
 
 ## Host feedback during performance replay
 
-With the latest components, `perf` uses `replay_mode=ordered_two_inflight`.
+By default with the latest components, `perf` uses `replay_mode=ordered_two_inflight`.
 It submits step zero alone and checks its result. In steady state it
 submits step N+1 before waiting for N. It validates N before reusing
 that Host slot for N+2. Each step executes its own HOST entry. The last
@@ -47,6 +47,59 @@ Models with a single Engram window receive 264-byte rows. The uploader
 combines the 256 payload bytes and eight scale bytes for each checkpoint
 row before dispatch. Models with two windows keep their separate uploads.
 The projection and expert weight packs are unaffected by this input layout.
+
+## Optional gaps between Decode steps
+
+Use `--device-gap` on `perf` or `run` to investigate Device wall time on
+A5 boards that reduce their AI Core frequency under sustained load. The
+option affects throughput performance replay only. It does not set hardware
+clocks, change the acceptance plan, or change accuracy replay.
+
+```bash
+python scripts/v41_dspark_eval/eval.py perf --config eval_config.json --device-gap auto
+```
+
+The flag alone selects `auto`. It uses per-card batch size to choose how
+many steps to submit before draining the pipeline and how long to wait
+before submitting again. The first step runs alone. The same cadence
+continues through warmup and measurement. The wait starts when the last
+result of a burst returns. Time spent checking that result counts toward
+the budget. A burst of one prevents early submission even with a zero
+pause budget.
+
+The automatic preset is calibrated for the A5 eight-card 128K throughput
+sweep with balanced EPLB, equivalent EP64, three warmups and ten timed
+steps. It uses a static schedule and leaves hardware clock management to
+the driver. It does not guarantee constant clocks under different power,
+cooling, model or load conditions.
+
+| Requests per card | Submission pattern after step zero | Pause budget |
+|---|---|---:|
+| 1–32 | Keep the default submission pattern | None |
+| 33–64 | Drain every three steps | 6 ms |
+| 65–128 | Wait for each result | 7 ms |
+| Above 128 | Wait for each result | 23 ms |
+
+The latest runtime can still overlap submissions within a burst. Fixed
+mode keeps its synchronous calls. There is no wait after the final step.
+
+To tune for different hardware, use a positive millisecond value such as
+`--device-gap 12.5` to wait after every result. `--device-gap off` or
+`--device-gap 0` restores normal submission. The equivalent configuration
+field is `perf.device_gap` and defaults to `"off"`. Command-line values
+take precedence. Reuse the same compiled artifacts and input snapshots.
+
+Device wall and the rates derived from it exclude gaps. Use
+`host_step_mean_ms` for the mean result interval including gaps. An
+improvement in Device wall can come at the expense of continuous throughput.
+The configured pause is a Host budget. The measured device gap can be
+longer due to submission overhead. Check actual clocks on every card
+before drawing conclusions about constant-frequency performance.
+
+Use separate output directories for different gap policies. The default
+output paths are separated automatically. The raw results, CSV and report
+record the policy and resolved schedule when enabled. Unpaced daily reports
+and input comparisons reject paced measurements.
 
 ## Quick start and terminal logs
 
