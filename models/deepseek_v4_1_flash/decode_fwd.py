@@ -75,7 +75,7 @@ from mega_moe import (
 from decode_moe import (
     BALANCED_ROUTING, EP_SIZE, N_LOCAL_EXPERTS, NATIVE_EPLB_DECODE,
     REQUESTED_LOGICAL_EXPERTS, decode_ffn_kernel, initialize_balanced_routes, resolve_logical_experts,
-    route_decode_megamoe, route_decode_megamoe_eplb,
+    route_decode_megamoe, route_decode_megamoe_eplb, validate_eplb_tables,
 )
 
 
@@ -953,6 +953,7 @@ def decode_fwd(
     use_eplb: pl.constexpr = False,
 ):
     """Run the decode backbone and retain final HC state in the input buffers."""
+    validate_eplb_tables(eplb_l2p, eplb_rc, WEIGHT_BANK_SIZE, N_EXPERTS, use_eplb)
     engram_ids.bind_dynamic(0, ENGRAM_LOOKUPS_DYN)
     moe_tokens = pl.cast(pl.max(0, pl.min(local_moe_tokens, max_token)), pl.INT32)
     attn_tokens = pl.cast(pl.max(0, pl.min(local_attn_tokens, max_token)), pl.INT32)
@@ -1101,6 +1102,8 @@ def l2_decode_fwd(
     x_hc = pl.reshape(x_hc, [MOE_TOKENS, HC_MULT, D])
     pre_mix = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT])
     window_indices = pl.reshape(window_indices, [MOE_TOKENS, BLOCK_SIZE])
+    # Keep the captured EPLB replica table rank two when routing is disabled.
+    unused_l2p = pl.reshape(position_ids, [pl.tensor.dim(position_ids, 0), 1])
     decode_fwd(
         engram_ids, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
         wqkv, wqkv_indexed,
@@ -1123,8 +1126,7 @@ def l2_decode_fwd(
         wo_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
-        # MoE graphs capture both EPLB placeholders. Keep the host token count out of device inputs.
-        position_ids, position_ids, pl.tensor.dim(x_hc, 0), use_eplb=False,
+        unused_l2p, position_ids, pl.tensor.dim(x_hc, 0), use_eplb=False,
     )
 
 

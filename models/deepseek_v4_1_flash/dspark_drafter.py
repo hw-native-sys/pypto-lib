@@ -34,7 +34,7 @@ from input_pack import pack_x_hc
 from decode_moe import (
     BALANCED_ROUTING, NATIVE_EPLB_DECODE, REQUESTED_DRAFT_LOGICAL_EXPERTS, decode_ffn_kernel,
     initialize_balanced_routes, resolve_logical_experts,
-    route_decode_megamoe, route_decode_megamoe_eplb,
+    route_decode_megamoe, route_decode_megamoe_eplb, validate_eplb_tables,
 )
 
 from gate import MEGA_GATE_MAX_SPLITS
@@ -407,6 +407,7 @@ def dspark_query(
     draft_eplb_rc: pl.Tensor,
     use_eplb: pl.constexpr = False,
 ):
+    validate_eplb_tables(draft_eplb_l2p, draft_eplb_rc, DRAFT_WEIGHT_BANK_SIZE, N_EXPERTS, use_eplb)
     # MOE_TOKENS must cover batch * DSPARK_QUERY_WIDTH query rows.
     padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
     padded_slots = pl.create_tensor([DSPARK_DRAFT_LAYERS, MOE_TOKENS], dtype=pl.INT32)

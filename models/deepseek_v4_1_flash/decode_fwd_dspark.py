@@ -319,6 +319,9 @@ def l2_decode_fwd_dspark(
     attn_tokens = pl.max(0, pl.min(local_attn_tokens, MAX_TOKEN))
     local_batch = (attn_tokens + DECODE_SEQ - 1) // DECODE_SEQ
 
+    # Reuse the rank-two replica table placeholder for the draft and target.
+    unused_l2p = pl.reshape(slot_ids, [DECODE_BATCH, 1])
+
     # Propose the current draft block.
     proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
     draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.BF16)
@@ -342,8 +345,7 @@ def l2_decode_fwd_dspark(
         draft_routed_w2, draft_routed_w2_scale, draft_routed_w3, draft_routed_w3_scale, draft_shared_w1,
         draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale,
         draft_x_hc, draft_pre_mix, draft_moe_workspace, rank, local_batch,
-        # Reuse the device slot IDs as placeholders for disabled EPLB and acceptance control.
-        slot_ids, slot_ids, use_eplb=False,
+        unused_l2p, slot_ids, use_eplb=False,
     )
     draft_tokens = local_batch * DSPARK_QUERY_WIDTH
     markov_hidden = draft_x_hc[:DRAFT_TOKEN, :, :]
@@ -437,7 +439,7 @@ def l2_decode_fwd_dspark(
         wo_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
-        slot_ids, slot_ids, pl.cast(MAX_TOKEN, pl.INDEX), use_eplb=False,
+        unused_l2p, slot_ids, pl.cast(MAX_TOKEN, pl.INDEX), use_eplb=False,
     )
     decode_publish(
         local_x_hc, local_pre_mix, local_target_hidden_padded, moe_tokens,
