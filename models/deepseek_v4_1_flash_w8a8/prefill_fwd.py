@@ -30,7 +30,13 @@ from engram import (
 from hc import hc_head, hc_post, hc_pre_prefill, zero_bf16_padding
 from input_pack import HIDDEN_TILE, VOCAB_DYN, gather_rows, pack_x_hc, prepare_compressed_lens
 from lm_head import GROUP_LOGIT_ROWS, prefill_final_output
-from prefill_moe import AUX_WIDTH, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore, prepare_prefill_routes
+from moe import (
+    EPLB_ABI_VERSION as EPLB_ABI_VERSION, EPLB_BANK_ROWS, EPLB_ENABLED, EPLB_LAYERS,
+    N_EXPERTS_GLOBAL, N_LOCAL as N_LOCAL, N_RANKS,
+)
+from prefill_moe import (
+    AUX_WIDTH, META_SLOTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore, prepare_prefill_routes,
+)
 from o_proj import (
     ATTN_PARTIAL_WIDTH, prefill_o_proj_nz as o_proj, prefill_tp_output_all_reduce, retire_prefill_signals,
 )
@@ -74,7 +80,7 @@ LOCAL_O_GROUPS = M.o_groups // C.TP_SIZE
 LOCAL_O_WIDTH = LOCAL_O_GROUPS * M.o_lora_rank
 MIX_HC = M.mix_hc
 MOE_INTER = M.moe_intermediate_size
-N_EXPERTS = RANKS * LOCAL_EXPERTS
+N_EXPERTS = N_EXPERTS_GLOBAL
 O_GROUP_IN = M.num_attention_heads * M.head_dim // M.o_groups
 O_LORA = M.o_lora_rank
 Q_LORA = M.q_lora_rank
@@ -471,7 +477,7 @@ def _prefill_moe(
     ],
     next_pre_mix: pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
     x_next: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
-    recv_meta: pld.DistributedTensor[[RANKS, LOCAL_EXPERTS], pl.INT32],
+    recv_meta: pld.DistributedTensor[[RANKS, META_SLOTS], pl.INT32],
     recv_x: pld.DistributedTensor[[ROUTED_RECV_ROWS, D], pl.INT8],
     recv_weights: pld.DistributedTensor[
         [ROUTED_RECV_ROWS, AUX_WIDTH], pl.FP32
@@ -501,6 +507,11 @@ def _prefill_moe(
     moe_epoch: pl.Scalar[pl.INT32],
     ffn_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
     ffn_arrived: pld.DistributedTensor[[C.TP_SIZE, 1], pl.INT32],
+    layer_id: pl.Scalar[pl.INT32],
+    eplb_mapping: pl.Tensor[[EPLB_BANK_ROWS, N_RANKS], pl.INT32],
+    eplb_replicas: pl.Tensor[[EPLB_BANK_ROWS], pl.INT32],
+    eplb_load: pl.Tensor[[EPLB_LAYERS, META_SLOTS], pl.INT32],
+    eplb_control: pl.Tensor[[2], pl.INT32],
 ):
     """Execute one interleaved TP slab per EP round."""
     capacity = pl.tensor.dim(x_hc, 0)
@@ -521,6 +532,7 @@ def _prefill_moe(
             ffn_input_rows, norm_weight, gate_weight, correction_bias,
             gate_inputs, owner_payload, owner_scales, gate_indices, gate_weights,
             num_tokens, ep_rank % TP_SIZE, LOCAL_MOE_ROWS, local_experts=LOCAL_EXPERTS, top_k=TOPK,
+            logical_experts=N_EXPERTS,
         )
     for round_id in pl.range(rounds):
         with pl.scope():
@@ -560,7 +572,10 @@ def _prefill_moe(
                 local_gate_inputs, local_gate_indices, local_gate_weights,
                 active, ep_rank, ep_rank % TP_SIZE, epoch, completion, completion, True, True, MOE_TOKENS,
                 local_payload, local_scales, pl.const(0, pl.INDEX), False, False, pl.const(0, pl.INDEX),
-                local_experts=LOCAL_EXPERTS, top_k=TOPK,
+                local_experts=LOCAL_EXPERTS, top_k=TOPK, logical_experts=N_EXPERTS, meta_cols=META_SLOTS,
+                enable_eplb=EPLB_ENABLED, eplb_mapping=eplb_mapping, eplb_replicas=eplb_replicas,
+                eplb_load=eplb_load, eplb_control=eplb_control,
+                eplb_layer=layer_id, eplb_wave=pl.cast(round_id, pl.INT32),
             )
             with pl.at(level=pl.Level.CORE_GROUP, name_hint="prefill_moe_counts") as counts_ready:
                 for counter in pl.range(3):
@@ -681,7 +696,7 @@ def l2_prefill_fwd(
     sampling_top_ps: pl.Tensor[[16], pl.FP32],
     sampling_seeds: pl.Tensor[[16], pl.INT64],
     sampling_positions: pl.Tensor[[16], pl.INT32],
-    recv_meta: pld.DistributedTensor[[RANKS, LOCAL_EXPERTS], pl.INT32],
+    recv_meta: pld.DistributedTensor[[RANKS, META_SLOTS], pl.INT32],
     recv_x: pld.DistributedTensor[[ROUTED_RECV_ROWS, D], pl.INT8],
     recv_weights: pld.DistributedTensor[[ROUTED_RECV_ROWS, AUX_WIDTH], pl.FP32],
     arrived: pld.DistributedTensor[[RANKS, 128], pl.INT32],
@@ -697,6 +712,9 @@ def l2_prefill_fwd(
     ffn_window: pld.DistributedTensor[[C.PREFILL_MAX_TOKENS, D], pl.BF16],
     ffn_arrived: pld.DistributedTensor[[C.TP_SIZE, 1], pl.INT32],
     tap_row_indices: pl.Tensor[[TAP_ROWS_DYN], pl.INT32],
+    eplb_mapping: pl.Tensor[[EPLB_BANK_ROWS, N_RANKS], pl.INT32],
+    eplb_replicas: pl.Tensor[[EPLB_BANK_ROWS], pl.INT32],
+    eplb_control: pl.Tensor[[2], pl.INT32],
     target_hidden: pl.InOut[pl.Tensor[[TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
     engram_lookup: pl.InOut[pl.Tensor[[2, CAPACITY, ENGRAM_K], pl.BF16]],
     window_cache: pl.InOut[pl.Tensor[[40, WINDOW_PAGES, 128, 1, 512], pl.UINT8]],
@@ -707,6 +725,7 @@ def l2_prefill_fwd(
     index_scales: pl.InOut[pl.Tensor[[BANKS, PAGES, 128, 1, 4], pl.UINT8]],
     state_cache: pl.InOut[pl.Tensor[[3, STATE_BLOCKS_DYN, C.STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
     x_hc_out: pl.InOut[pl.Tensor[[CAPACITY, HC_MULT, D], pl.FP32]],
+    eplb_load: pl.InOut[pl.Tensor[[EPLB_LAYERS, META_SLOTS], pl.INT32]],
     attn_hc_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT, D], pl.FP32]],
     pre_mix_out: pl.Out[pl.Tensor[[CAPACITY, HC_MULT], pl.FP32]],
     logits: pl.Out[pl.Tensor[[16, VOCAB], pl.FP32]],
@@ -970,6 +989,7 @@ def l2_prefill_fwd(
             ffn_input_rows, ffn_post_rows, ffn_residual_rows, moe_statistics[layer],
             moe_gate_inputs, owner_payload, owner_scales, moe_route_indices[layer], moe_route_weights[layer],
             moe_ready, active, padding_limit, rank, layer - first_layer + 1, ffn_window, ffn_arrived,
+            layer, eplb_mapping, eplb_replicas, eplb_load, eplb_control,
         )
     final_slot = _hidden_slot(last_layer, first_layer, last_layer - 1, CAPACITY)
     final_hidden = pl.slice(hidden_pair, [CAPACITY, HC_MULT, D], [final_slot, 0, 0])
@@ -1161,7 +1181,7 @@ def l3_prefill_fwd(
     c1a_index_block_table.bind_dynamic(1, B_DYN)
     c1a_index_block_table.bind_dynamic(2, C1A_TABLE_DYN)
     query_start_loc.bind_dynamic(2, Q_START_DYN)
-    recv_meta_buffer = pld.alloc_window_buffer([RANKS, LOCAL_EXPERTS], dtype=pl.INT32)
+    recv_meta_buffer = pld.alloc_window_buffer([RANKS, META_SLOTS], dtype=pl.INT32)
     recv_x_buffer = pld.alloc_window_buffer([ROUTED_RECV_ROWS, D], dtype=pl.INT8)
     recv_weights_buffer = pld.alloc_window_buffer([ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
     arrived_buffer = pld.alloc_window_buffer([RANKS, 128], dtype=pl.INT32)
@@ -1176,8 +1196,12 @@ def l3_prefill_fwd(
     head_hidden_done_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     head_logits_buffer = pld.alloc_window_buffer([16, VOCAB], dtype=pl.FP32)
     head_logits_done_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    eplb_mapping_ph = pl.create_tensor([EPLB_BANK_ROWS, N_RANKS], dtype=pl.INT32)
+    eplb_replicas_ph = pl.create_tensor([EPLB_BANK_ROWS], dtype=pl.INT32)
+    eplb_load_ph = pl.create_tensor([RANKS, EPLB_LAYERS, META_SLOTS], dtype=pl.INT32)
+    eplb_control_ph = pl.create_tensor([2], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        recv_meta = pld.window(recv_meta_buffer, [RANKS, LOCAL_EXPERTS], dtype=pl.INT32)
+        recv_meta = pld.window(recv_meta_buffer, [RANKS, META_SLOTS], dtype=pl.INT32)
         recv_x = pld.window(recv_x_buffer, [ROUTED_RECV_ROWS, D], dtype=pl.INT8)
         recv_weights = pld.window(recv_weights_buffer, [ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
         arrived = pld.window(arrived_buffer, [RANKS, 128], dtype=pl.INT32)
@@ -1226,13 +1250,213 @@ def l3_prefill_fwd(
                 attention_window, attention_arrived,
                 head_hidden, head_hidden_done, head_logits, head_logits_done,
                 ffn_window, ffn_arrived,
-                tap_row_indices[rank], target_hidden[rank],
+                tap_row_indices[rank],
+                eplb_mapping_ph, eplb_replicas_ph, eplb_control_ph,
+                target_hidden[rank],
                 engram_lookup[rank],
                 window_cache[rank], window_scales[rank], compressed_cache[rank], compressed_scales[rank],
                 index_cache[rank], index_scales[rank], state_cache[rank],
-                x_hc_out[rank], attn_hc_out[rank], pre_mix_out[rank],
+                x_hc_out[rank], eplb_load_ph[rank], attn_hc_out[rank], pre_mix_out[rank],
                 logits[rank], sampled_ids[rank],
-                rank, sample_dp_mask, device=rank,
+                rank, sample_dp_mask,
+                device=rank,
+            )
+
+
+@pl.jit.host
+def l3_prefill_fwd_eplb(
+    embedding: pl.Tensor[[RANKS, VOCAB_DYN, D], pl.BF16],
+    engram_unique: pl.Tensor[[RANKS, CAPACITY * DICT_ROWS_PER_TOKEN, ENGRAM_WIDTH], pl.BF16],
+    engram_inverse: pl.Tensor[[RANKS, 1 + 2 * CAPACITY * ENGRAM_HEADS], pl.INT32],
+    engram_wkv: pl.Tensor[[RANKS, 2, ENGRAM_K, KV_OUT], pl.BF16, pl.NZ],
+    engram_weight: pl.Tensor[[RANKS, 2, HC_MULT, D], pl.FP32],
+    engram_rotation: pl.Tensor[[RANKS, D // 32, 32, 32], pl.FP32],
+    embedding_ids: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
+    initial_pre: pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32],
+    identity_rows: pl.Tensor[[RANKS, CAPACITY], pl.INT32],
+    hc_attn_fn: pl.Tensor[[RANKS, N_LAYERS * MIX_HC, HC_DIM], pl.FP32],
+    hc_attn_scale: pl.Tensor[[RANKS, N_LAYERS * 3], pl.FP32],
+    hc_attn_base: pl.Tensor[[RANKS, N_LAYERS * MIX_HC], pl.FP32],
+    attn_norm_weight: pl.Tensor[[RANKS, N_LAYERS * D], pl.BF16],
+    wq_a: pl.Tensor[[RANKS, N_LAYERS, D, Q_LORA], QA_KV_DTYPE, pl.NZ],
+    wq_a_scale: pl.Tensor[[RANKS, N_LAYERS * (1), Q_LORA], pl.FP32],
+    q_norm_weight: pl.Tensor[[RANKS, N_LAYERS * Q_LORA], pl.BF16],
+    wq_b: pl.Tensor[[RANKS, N_LAYERS, Q_LORA, LOCAL_H * HEAD_DIM], pl.INT8, pl.NZ],
+    wq_b_scale: pl.Tensor[[RANKS, N_LAYERS * (1), LOCAL_H * HEAD_DIM], pl.FP32],
+    wkv: pl.Tensor[[RANKS, N_LAYERS, D, HEAD_DIM], QA_KV_DTYPE, pl.NZ],
+    wkv_scale: pl.Tensor[[RANKS, N_LAYERS * (1), HEAD_DIM], pl.FP32],
+    kv_norm_weight: pl.Tensor[[RANKS, N_LAYERS * HEAD_DIM], pl.BF16],
+    attn_sink: pl.Tensor[[RANKS, N_LAYERS * LOCAL_H], pl.FP32],
+    wo_a: pl.Tensor[[RANKS, N_LAYERS * LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
+    wo_b: pl.Tensor[[RANKS, N_LAYERS, LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
+    c2a_compressor_wkv: pl.Tensor[[RANKS, C2A_SOURCE_COUNT, D, HEAD_DIM], pl.BF16],
+    c2a_compressor_wgate: pl.Tensor[[RANKS, C2A_SOURCE_COUNT, D, HEAD_DIM], pl.BF16],
+    c1a_compressor_wkv: pl.Tensor[[RANKS, D, HEAD_DIM], pl.BF16],
+    compressor_norm_weight: pl.Tensor[[RANKS, KV_SOURCE_COUNT * HEAD_DIM], pl.BF16],
+    index_wk: pl.Tensor[[RANKS, INDEX_SOURCE_COUNT, HEAD_DIM, INDEX_DIM], pl.BF16],
+    index_norm_weight: pl.Tensor[[RANKS, INDEX_SOURCE_COUNT * INDEX_DIM], pl.BF16],
+    index_wq_b: pl.Tensor[[RANKS, INDEX_SOURCE_COUNT, Q_LORA, INDEX_H * INDEX_DIM], pl.INT8],
+    index_wq_b_scale: pl.Tensor[[RANKS, INDEX_SOURCE_COUNT * (1), INDEX_H * INDEX_DIM], pl.FP32],
+    index_weights_proj: pl.Tensor[[RANKS, INDEX_SOURCE_COUNT, D, INDEX_H], pl.BF16],
+    hc_ffn_fn: pl.Tensor[[RANKS, N_LAYERS * MIX_HC, HC_DIM], pl.FP32],
+    hc_ffn_scale: pl.Tensor[[RANKS, N_LAYERS * 3], pl.FP32],
+    hc_ffn_base: pl.Tensor[[RANKS, N_LAYERS * MIX_HC], pl.FP32],
+    ffn_norm_weight: pl.Tensor[[RANKS, N_LAYERS * D], pl.BF16],
+    gate_weight: pl.Tensor[[RANKS, N_LAYERS * N_EXPERTS, D], pl.FP32],
+    correction_bias: pl.Tensor[[RANKS, N_LAYERS * N_EXPERTS], pl.FP32],
+    routed_w1: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
+    routed_w1_scale: pl.Tensor[[RANKS, N_LAYERS * (LOCAL_EXPERTS * (1)), MOE_INTER], pl.FP32],
+    routed_w2: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, ROUTED_DOWN_K, ROUTED_DOWN_N], pl.INT8, ROUTED_LAYOUT],
+    routed_w2_scale: pl.Tensor[[RANKS, N_LAYERS * (LOCAL_EXPERTS * (1)), D], pl.FP32],
+    routed_w3: pl.Tensor[[RANKS, N_LAYERS * LOCAL_EXPERTS, ROUTED_UP_K, ROUTED_UP_N], pl.INT8, ROUTED_LAYOUT],
+    routed_w3_scale: pl.Tensor[[RANKS, N_LAYERS * (LOCAL_EXPERTS * (1)), MOE_INTER], pl.FP32],
+    shared_w13: pl.Tensor[[RANKS, N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ],
+    shared_w1_scale: pl.Tensor[[RANKS, N_LAYERS * (1), MOE_INTER], pl.FP32],
+    shared_w2: pl.Tensor[[RANKS, N_LAYERS, MOE_INTER, D], pl.INT8, pl.NZ],
+    shared_w2_scale: pl.Tensor[[RANKS, N_LAYERS * (1), D], pl.FP32],
+    shared_w3_scale: pl.Tensor[[RANKS, N_LAYERS * (1), MOE_INTER], pl.FP32],
+    layer_range: pl.Tensor[[RANKS, 2], pl.INT32],
+    counts: pl.Tensor[[RANKS, 2], pl.INT32],
+    replay_rows: pl.Tensor[[RANKS, CAPACITY], pl.INT32],
+    position_ids: pl.Tensor[[RANKS, 2, CAPACITY], pl.INT32],
+    freqs_cos: pl.Tensor[[RANKS, 2, ROPE_ROWS_DYN, 32], pl.FP32],
+    freqs_sin: pl.Tensor[[RANKS, 2, ROPE_ROWS_DYN, 32], pl.FP32],
+    window_slots: pl.Tensor[[RANKS, 2, CAPACITY], pl.INT64],
+    window_indices: pl.Tensor[[RANKS, 2, CAPACITY, 128], pl.INT32],
+    c2a_compressed_slots: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
+    c1a_compressed_slots: pl.Tensor[[RANKS, CAPACITY], pl.INT64],
+    token_to_req_indices: pl.Tensor[[RANKS, 2, CAPACITY], pl.INT32],
+    query_start_loc: pl.Tensor[[RANKS, 2, Q_START_DYN], pl.INT32],
+    c2a_index_block_table: pl.Tensor[[RANKS, B_DYN, C2A_TABLE_DYN], pl.INT32],
+    c1a_index_block_table: pl.Tensor[[RANKS, B_DYN, C1A_TABLE_DYN], pl.INT32],
+    state_block_table: pl.Tensor[[RANKS, B_DYN, 1], pl.INT32],
+    final_norm_weight: pl.Tensor[[RANKS, D], pl.BF16],
+    lm_head_weight: pl.Tensor[[RANKS, VOCAB_PER_TP, D], pl.BF16],
+    logit_rows: pl.Tensor[[RANKS, 16], pl.INT32],
+    sampling_temperatures: pl.Tensor[[RANKS, 16], pl.FP32],
+    sampling_top_ks: pl.Tensor[[RANKS, 16], pl.INT32],
+    sampling_top_ps: pl.Tensor[[RANKS, 16], pl.FP32],
+    sampling_seeds: pl.Tensor[[RANKS, 16], pl.INT64],
+    sampling_positions: pl.Tensor[[RANKS, 16], pl.INT32],
+    tap_row_indices: pl.Tensor[[RANKS, TAP_ROWS_DYN], pl.INT32],
+    eplb_mapping: pl.Tensor[[RANKS, EPLB_BANK_ROWS, N_RANKS], pl.INT32],
+    eplb_replicas: pl.Tensor[[RANKS, EPLB_BANK_ROWS], pl.INT32],
+    eplb_control: pl.Tensor[[RANKS, 2], pl.INT32],
+    engram_lookup: pl.InOut[pl.Tensor[[RANKS, 2, CAPACITY, ENGRAM_K], pl.BF16]],
+    topk_indices: pl.InOut[pl.Tensor[[RANKS, CAPACITY, INDEX_TOPK], pl.INT32]],
+    pool_block_ids: pl.InOut[pl.Tensor[[RANKS, CAPACITY, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
+    pool_block_counts: pl.InOut[pl.Tensor[[RANKS, CAPACITY], pl.INT32]],
+    moe_statistics: pl.InOut[pl.Tensor[[RANKS, N_LAYERS, MOE_ROUNDS, 3], pl.INT32]],
+    moe_gate_inputs: pl.InOut[pl.Tensor[[RANKS, LOCAL_MOE_ROWS, D], pl.BF16]],
+    moe_route_indices: pl.InOut[pl.Tensor[[RANKS, N_LAYERS, LOCAL_MOE_ROWS, ROUTE_WIDTH], pl.INT32]],
+    moe_route_weights: pl.InOut[pl.Tensor[[RANKS, N_LAYERS, LOCAL_MOE_ROWS, ROUTE_WIDTH], pl.FP32]],
+    window_cache: pl.InOut[pl.Tensor[[RANKS, 40, WINDOW_PAGES, 128, 1, 512], pl.UINT8]],
+    window_scales: pl.InOut[pl.Tensor[[RANKS, 40, WINDOW_PAGES, 128, 1, 16], pl.BF16]],
+    compressed_cache: pl.InOut[pl.Tensor[[RANKS, BANKS, PAGES, 128, 1, 256], pl.UINT8]],
+    compressed_scales: pl.InOut[pl.Tensor[[RANKS, BANKS, PAGES, 128, 1, 32], pl.BF16]],
+    index_cache: pl.InOut[pl.Tensor[[RANKS, BANKS, PAGES, 128, 1, 64], pl.UINT8]],
+    index_scales: pl.InOut[pl.Tensor[[RANKS, BANKS, PAGES, 128, 1, 4], pl.UINT8]],
+    state_cache: pl.InOut[pl.Tensor[[RANKS, 3, STATE_BLOCKS_DYN, C.STATE_CAPACITY, STATE_WIDTH], pl.FP32]],
+    x_hc_out: pl.InOut[pl.Tensor[[RANKS, CAPACITY, HC_MULT, D], pl.FP32]],
+    target_hidden: pl.InOut[pl.Tensor[[RANKS, TAP_ROWS_DYN, TAP_WIDTH], pl.BF16]],
+    eplb_load: pl.InOut[pl.Tensor[[RANKS, EPLB_LAYERS, META_SLOTS], pl.INT32]],
+    attn_hc_out: pl.Out[pl.Tensor[[RANKS, CAPACITY, HC_MULT, D], pl.FP32]],
+    pre_mix_out: pl.Out[pl.Tensor[[RANKS, CAPACITY, HC_MULT], pl.FP32]],
+    logits: pl.Out[pl.Tensor[[RANKS, 16, VOCAB], pl.FP32]],
+    sampled_ids: pl.Out[pl.Tensor[[RANKS, 16, 8], pl.INT32]],
+    execute_layers: pl.constexpr = 1,
+    sample_dp_mask: pl.constexpr = (1 << C.DP_SIZE) - 1,
+):
+    """EPLB HOST ABI v2 entry for 40-layer A3 W8A8 prefill."""
+    embedding.bind_dynamic(1, VOCAB_DYN)
+    freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
+    freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
+    window_cache.bind_dynamic(2, WINDOW_PAGES)
+    compressed_cache.bind_dynamic(1, BANKS)
+    compressed_cache.bind_dynamic(2, PAGES)
+    pool_block_ids.bind_dynamic(2, INDEX_POOL_BLOCKS_DYN)
+    state_cache.bind_dynamic(2, STATE_BLOCKS_DYN)
+    state_block_table.bind_dynamic(1, B_DYN)
+    c2a_index_block_table.bind_dynamic(1, B_DYN)
+    c2a_index_block_table.bind_dynamic(2, C2A_TABLE_DYN)
+    c1a_index_block_table.bind_dynamic(1, B_DYN)
+    c1a_index_block_table.bind_dynamic(2, C1A_TABLE_DYN)
+    query_start_loc.bind_dynamic(2, Q_START_DYN)
+    recv_meta_buffer = pld.alloc_window_buffer([RANKS, META_SLOTS], dtype=pl.INT32)
+    recv_x_buffer = pld.alloc_window_buffer([ROUTED_RECV_ROWS, D], dtype=pl.INT8)
+    recv_weights_buffer = pld.alloc_window_buffer([ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
+    arrived_buffer = pld.alloc_window_buffer([RANKS, 128], dtype=pl.INT32)
+    data_arrived_buffer = pld.alloc_window_buffer([RANKS, LOCAL_EXPERTS, 128], dtype=pl.INT32)
+    routed_output_buffer = pld.alloc_window_buffer([MOE_TOKENS * TOPK, D], dtype=pl.BF16)
+    combine_arrived_buffer = pld.alloc_window_buffer([RANKS, LOCAL_EXPERTS, 128], dtype=pl.INT32)
+    attention_window_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
+    attention_arrived_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    ffn_window_buffer = pld.alloc_window_buffer([PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+    ffn_arrived_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    head_hidden_buffer = pld.alloc_window_buffer([GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
+    head_hidden_done_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    head_logits_buffer = pld.alloc_window_buffer([16, VOCAB], dtype=pl.FP32)
+    head_logits_done_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    for rank in pl.range(pld.world_size()):
+        recv_meta = pld.window(recv_meta_buffer, [RANKS, META_SLOTS], dtype=pl.INT32)
+        recv_x = pld.window(recv_x_buffer, [ROUTED_RECV_ROWS, D], dtype=pl.INT8)
+        recv_weights = pld.window(recv_weights_buffer, [ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
+        arrived = pld.window(arrived_buffer, [RANKS, 128], dtype=pl.INT32)
+        data_arrived = pld.window(data_arrived_buffer, [RANKS, LOCAL_EXPERTS, 128], dtype=pl.INT32)
+        routed_output = pld.window(routed_output_buffer, [MOE_TOKENS * TOPK, D], dtype=pl.BF16)
+        combine_arrived = pld.window(combine_arrived_buffer, [RANKS, LOCAL_EXPERTS, 128], dtype=pl.INT32)
+        attention_window = pld.window(attention_window_buffer, [PREFILL_MAX_TOKENS, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
+        attention_arrived = pld.window(attention_arrived_buffer, [TP_SIZE, 1], dtype=pl.INT32)
+        ffn_window = pld.window(ffn_window_buffer, [PREFILL_MAX_TOKENS, D], dtype=pl.BF16)
+        ffn_arrived = pld.window(ffn_arrived_buffer, [TP_SIZE, 1], dtype=pl.INT32)
+        head_hidden = pld.window(head_hidden_buffer, [GROUP_LOGIT_ROWS, D], dtype=pl.BF16)
+        head_hidden_done = pld.window(head_hidden_done_buffer, [TP_SIZE, 1], dtype=pl.INT32)
+        head_logits = pld.window(head_logits_buffer, [16, VOCAB], dtype=pl.FP32)
+        head_logits_done = pld.window(head_logits_done_buffer, [TP_SIZE, 1], dtype=pl.INT32)
+        if execute_layers != 0:
+            l2_prefill_fwd(
+                embedding[rank], engram_unique[rank], engram_inverse[rank],
+                engram_wkv[rank], engram_weight[rank], engram_rotation[rank],
+                embedding_ids[rank], initial_pre[rank], identity_rows[rank],
+                hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank], attn_norm_weight[rank],
+                wq_a[rank], wq_a_scale[rank], q_norm_weight[rank], wq_b[rank],
+                wq_b_scale[rank], wkv[rank], wkv_scale[rank], kv_norm_weight[rank],
+                attn_sink[rank], wo_a[rank], wo_b[rank],
+                c2a_compressor_wkv[rank], c2a_compressor_wgate[rank],
+                c1a_compressor_wkv[rank], compressor_norm_weight[rank],
+                index_wk[rank], index_norm_weight[rank], index_wq_b[rank],
+                index_wq_b_scale[rank], index_weights_proj[rank],
+                hc_ffn_fn[rank], hc_ffn_scale[rank], hc_ffn_base[rank],
+                ffn_norm_weight[rank], gate_weight[rank], correction_bias[rank],
+                routed_w1[rank], routed_w1_scale[rank], routed_w2[rank],
+                routed_w2_scale[rank], routed_w3[rank], routed_w3_scale[rank],
+                shared_w13[rank], shared_w1_scale[rank], shared_w2[rank],
+                shared_w2_scale[rank], shared_w3_scale[rank],
+                layer_range[rank], topk_indices[rank], pool_block_ids[rank], pool_block_counts[rank],
+                moe_statistics[rank], moe_gate_inputs[rank], moe_route_indices[rank], moe_route_weights[rank],
+                counts[rank], replay_rows[rank], position_ids[rank],
+                freqs_cos[rank], freqs_sin[rank],
+                window_slots[rank], window_indices[rank], c2a_compressed_slots[rank],
+                c1a_compressed_slots[rank], token_to_req_indices[rank],
+                query_start_loc[rank], c2a_index_block_table[rank],
+                c1a_index_block_table[rank], state_block_table[rank],
+                final_norm_weight[rank], lm_head_weight[rank], logit_rows[rank],
+                sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank],
+                sampling_seeds[rank], sampling_positions[rank],
+                recv_meta, recv_x, recv_weights, arrived, data_arrived, routed_output, combine_arrived,
+                attention_window, attention_arrived,
+                head_hidden, head_hidden_done, head_logits, head_logits_done,
+                ffn_window, ffn_arrived,
+                tap_row_indices[rank],
+                eplb_mapping[rank], eplb_replicas[rank], eplb_control[rank],
+                target_hidden[rank],
+                engram_lookup[rank],
+                window_cache[rank], window_scales[rank], compressed_cache[rank], compressed_scales[rank],
+                index_cache[rank], index_scales[rank], state_cache[rank],
+                x_hc_out[rank], eplb_load[rank], attn_hc_out[rank], pre_mix_out[rank],
+                logits[rank], sampled_ids[rank],
+                rank, sample_dp_mask,
+                device=rank,
             )
 
 

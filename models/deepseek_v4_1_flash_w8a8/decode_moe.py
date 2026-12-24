@@ -69,7 +69,7 @@ if __name__ == "__main__":
     req_slots = 8 if (args.tp == 4 and args.rows <= 8) else 1
     C.configure(tp=args.tp, dp=dp, ep=C.EP_SIZE, decode_capacity=capacity, request_slots=req_slots, fused_moe=args.fused)
 
-from config import DECODE_CAPACITY, FUSED_MOE, ROUTE_T_DYN, SLAB_T_DYN, T_DYN
+from config import DECODE_CAPACITY, FUSED_MOE, META_SLOTS, ROUTE_T_DYN, SLAB_T_DYN, T_DYN
 from gate import gate_from_fp32
 from hc import hc_ffn_decode_mixes
 from moe import (
@@ -125,7 +125,7 @@ def validate_fused_rows(rows: int, tp: int = TP_SIZE, max_owned: int = 64) -> No
 
 FDM_DATA_MIB, FDM_SCRATCH_MIB, FDM_TOTAL_MIB = _fdm_window_mib(FDM_MAX_OWNED)
 _FDM_STATE_ROW = FDM_DATA_MIB * _FDM_ROWS_PER_MIB
-META_ROWS, META_COLS = (FDM_TOTAL_MIB * _FDM_ROWS_PER_MIB, FDM_WORDS) if FUSED_MOE else (EP_SIZE, N_LOCAL_EXPERTS)
+META_ROWS, META_COLS = (FDM_TOTAL_MIB * _FDM_ROWS_PER_MIB, FDM_WORDS) if FUSED_MOE else (EP_SIZE, META_SLOTS)
 
 # Per-launch local counter slices inside the 2 MiB state bank (offsets match kernels/fuseddeepmoe.cpp).
 FDM_NOTIFY_GMM2_ROW = _FDM_STATE_ROW + 802 // _FDM_ROW_KIB
@@ -279,6 +279,15 @@ def _fused_moe_sublayer(
     all_two_rows: pl.Scalar[pl.INDEX] = 0,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
+    logical_experts: pl.constexpr = N_EXPERTS,
+    meta_cols: pl.constexpr = META_SLOTS,
+    enable_eplb: pl.constexpr = False,
+    eplb_mapping: pl.Tensor = None,
+    eplb_replicas: pl.Tensor = None,
+    eplb_load: pl.Tensor = None,
+    eplb_control: pl.Tensor = None,
+    eplb_layer: pl.Scalar[pl.INT32] = 0,
+    eplb_wave: pl.Scalar[pl.INT32] = 0,
 ):
     """Fused Decode MoE sublayer with the same interface and mHC side outputs as moe_sublayer."""
     # 1. Update mHC decode mixes (skip TP1 idle ranks with uninitialized attention_hidden).
@@ -441,6 +450,9 @@ def l2_decode_moe(
     scales = pl.create_tensor([1, T], dtype=pl.FP32)
     reuse_deps = pl.array.create(1, pl.TASK_ID)
     next_deps = pl.array.create(1, pl.TASK_ID)
+    eplb_1d_ph = pl.create_tensor([2], dtype=pl.INT32)
+    eplb_map_ph = pl.create_tensor([1, E], dtype=pl.INT32)
+    eplb_load_ph = pl.create_tensor([1, META_SLOTS], dtype=pl.INT32)
     up: pl.Tensor[[D, 2 * I], pl.INT8, pl.NZ] = shared13[0]
     down: pl.Tensor[[I, D], pl.INT8, pl.NZ] = shared2[0]
     for step in pl.range(rounds):
@@ -452,6 +464,10 @@ def l2_decode_moe(
             num_tokens, rank, rank % TP_SIZE, pl.cast(step + 1, pl.INT32), reuse_deps, next_deps,
             False, True, T, codes, scales, pl.const(SOURCE_MASK, pl.INDEX), False, False,
             all_two_rows=pl.const(ALL_TWO_ROWS, pl.INDEX), local_experts=L, top_k=K,
+            logical_experts=N_EXPERTS, meta_cols=META_SLOTS, enable_eplb=False,
+            eplb_mapping=eplb_map_ph, eplb_replicas=eplb_1d_ph,
+            eplb_load=eplb_load_ph, eplb_control=eplb_1d_ph,
+            eplb_layer=pl.cast(0, pl.INT32), eplb_wave=pl.cast(0, pl.INT32),
         )
         reuse_deps[0] = next_deps[0]
     clear_moe_signals(output, arrived, data_ready, combined, (0, 0), False)

@@ -12,9 +12,11 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 from config import (
-    EP_SIZE, N_LOCAL_EXPERTS, PACKED_ROUTED_WEIGHTS, ROUTE_T_DYN, SLAB_T_DYN, T_DYN,
-    TP1_COMPACT_RECV_MIN_ROWS, TP_SIZE, FLASH as M,
+    EP_SIZE, EPLB_BANK_ROWS as EPLB_BANK_ROWS, EPLB_ENABLED as EPLB_ENABLED, EPLB_LAYERS,
+    META_SLOTS as META_SLOTS, N_EXPERTS_GLOBAL, N_LOCAL_EXPERTS,
+    PACKED_ROUTED_WEIGHTS, ROUTE_T_DYN, SLAB_T_DYN, T_DYN, TP1_COMPACT_RECV_MIN_ROWS, TP_SIZE, FLASH as M,
 )
+from eplb import EPLB_ABI_VERSION as EPLB_ABI_VERSION, make_load_publisher, make_replica_lookup
 from expert_routed import expert_routed_scatter, grouped_decode_experts
 from expert_shared import expert_shared_nz
 from gate import gate_from_fp32, gate_normalized as npu_gate
@@ -37,7 +39,7 @@ D = M.hidden_size
 HC_MULT = M.hc_mult
 HC_DIM = M.hc_dim
 MIX_HC = M.mix_hc
-N_EXPERTS = EP_SIZE * N_LOCAL_EXPERTS
+N_EXPERTS = N_EXPERTS_GLOBAL
 TOPK = M.num_experts_per_tok
 MOE_INTER = M.moe_intermediate_size
 MX_GROUP = M.weight_block_size[0]
@@ -61,6 +63,18 @@ WIDE_TOTAL_TILE = 16
 # buffer limit.
 LOCAL_ROW_TILE = 8
 COMBINE_TOKEN_TILE = 2
+
+_replica_lookup = make_replica_lookup(
+    logical_experts=N_EXPERTS_GLOBAL,
+    ranks=N_RANKS,
+    bank_layers=EPLB_LAYERS,
+    single_replica=(N_LOCAL * N_RANKS == N_EXPERTS_GLOBAL),
+)
+_publish_load_counts = make_load_publisher(
+    local_slots=N_LOCAL,
+    bank_layers=EPLB_LAYERS,
+    count_cols=2,
+)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -103,6 +117,13 @@ def _publish_wide_route_counts(
     count_shards: pl.constexpr,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
+    meta_cols: pl.constexpr = META_SLOTS,
+    enable_eplb: pl.constexpr = False,
+    eplb_mapping: pl.Tensor = None,
+    eplb_replicas: pl.Tensor = None,
+    eplb_control: pl.Tensor = None,
+    eplb_layer: pl.Scalar[pl.INT32] = 0,
+    eplb_wave: pl.Scalar[pl.INT32] = 0,
 ):
     """Assign stable route slots per token block and publish expert counts by destination."""
     partial = pl.create_tensor([count_shards, N_RANKS * WIDE_PEER_TILE], dtype=pl.INT32)
@@ -110,6 +131,8 @@ def _publish_wide_route_counts(
     count_workers = pl.max(1, pl.min(count_tiles, pl.system.available_aiv_count()))
     with pl.spmd(count_workers, name_hint="dispatch_meta_count", deps=[ready], allow_early_resolve=False) as counted:
         count_worker = pl.tile.get_block_idx()
+        if enable_eplb:
+            route_epoch = pl.read(eplb_control, [0])
         for shard in pl.range(count_worker, count_tiles, count_workers):
             begin = shard * DISPATCH_COUNT_TILE
             active = pl.max(0, pl.min(DISPATCH_COUNT_TILE, num_tokens - begin))
@@ -123,9 +146,21 @@ def _publish_wide_route_counts(
             for token in pl.range(active):
                 for choice in pl.range(top_k):
                     expert_id = pl.tile.read(ids, [token, choice])
+                    if enable_eplb:
+                        seed = (
+                            pl.cast(begin + token, pl.INDEX)
+                            + pl.cast(my_rank, pl.INDEX)
+                            + pl.cast(eplb_wave, pl.INDEX) * 17
+                            + choice
+                            + pl.cast(route_epoch, pl.INDEX)
+                        )
+                        expert_id = _replica_lookup(eplb_mapping, eplb_replicas, eplb_layer, expert_id, seed)
+                        pl.tile.write(ids, [token, choice], expert_id)
                     slot = cursor[expert_id]
                     pl.tile.write(slots, [token, choice], slot)
                     cursor[expert_id] = slot + 1
+            if enable_eplb:
+                pl.store(ids, [begin, 0], indices)
             pl.store(slots, [begin, 0], route_slots)
             shard_counts = pl.tile.full([1, N_RANKS * WIDE_PEER_TILE], dtype=pl.INT32, value=0)
             for dst in pl.range(N_RANKS):
@@ -155,7 +190,7 @@ def _publish_wide_route_counts(
             pl.write(send_totals, [peer * WIDE_TOTAL_TILE], total)
             pld.tensor.put(
                 dst=recv_meta, peer=peer, src=meta_stage,
-                dst_offsets=[my_rank, 0], src_offsets=[peer, 0], shape=[1, local_experts],
+                dst_offsets=[my_rank, 0], src_offsets=[peer, 0], shape=[1, meta_cols],
             )
             if peer != my_rank:
                 pld.system.notify(target=arrived, peer=peer, offsets=[my_rank, 0], value=moe_epoch, op=pld.NotifyOp.Set)
@@ -173,6 +208,11 @@ def _finalize_dispatch_counts(
     prefill: pl.constexpr,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
+    enable_eplb: pl.constexpr = False,
+    eplb_load: pl.Tensor = None,
+    eplb_control: pl.Tensor = None,
+    eplb_layer: pl.Scalar[pl.INT32] = 0,
+    eplb_wave: pl.Scalar[pl.INT32] = 0,
 ):
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_meta_finalize",
                deps=[ready], allow_early_resolve=True) as finalized:
@@ -196,6 +236,8 @@ def _finalize_dispatch_counts(
             pl.write(recv_count_out, [e, 0], acc)
             pl.write(recv_count_out, [e, 1], expert_prefix)
             expert_prefix = expert_prefix + pl.cast((acc + 15) // 16 * 16, pl.INT32)
+        if enable_eplb:
+            _publish_load_counts(recv_count_out, eplb_load, eplb_control, eplb_layer, eplb_wave)
     return finalized
 
 
@@ -225,6 +267,14 @@ def dispatch(
     source_mask: pl.Scalar[pl.INDEX] = 0,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
+    meta_cols: pl.constexpr = META_SLOTS,
+    enable_eplb: pl.constexpr = False,
+    eplb_mapping: pl.Tensor = None,
+    eplb_replicas: pl.Tensor = None,
+    eplb_load: pl.Tensor = None,
+    eplb_control: pl.Tensor = None,
+    eplb_layer: pl.Scalar[pl.INT32] = 0,
+    eplb_wave: pl.Scalar[pl.INT32] = 0,
 ):
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_reuse_wait", deps=[reuse_deps]) as _reuse_tid:
         _anchor = pl.read(indices, [0, 0])
@@ -232,13 +282,16 @@ def dispatch(
     send_starts = pl.create_tensor([count_shards * N_RANKS, WIDE_PEER_TILE], dtype=pl.INT32)
     route_slots = pl.create_tensor([slab_rows, ROUTE_WIDTH], dtype=pl.INT32)
     send_totals = pl.create_tensor([N_RANKS * WIDE_TOTAL_TILE], dtype=pl.INT32)
-    meta_stage = pl.create_tensor([N_RANKS, local_experts], dtype=pl.INT32)
+    meta_stage = pl.create_tensor([N_RANKS, meta_cols], dtype=pl.INT32)
     meta_tids = pl.array.create(1, pl.TASK_ID)
     if count_shards > 1:
         counted = _publish_wide_route_counts(
             indices, route_slots, send_starts, send_totals, recv_meta, arrived,
             num_tokens, my_rank, moe_epoch, _reuse_tid, count_shards,
-            local_experts=local_experts, top_k=top_k)
+            local_experts=local_experts, top_k=top_k, meta_cols=meta_cols,
+            enable_eplb=enable_eplb, eplb_mapping=eplb_mapping, eplb_replicas=eplb_replicas,
+            eplb_control=eplb_control, eplb_layer=eplb_layer, eplb_wave=eplb_wave,
+        )
         meta_tids[0] = counted
     else:
         # Stage per-destination route counts and publish them immediately for Prefill.
@@ -258,15 +311,29 @@ def dispatch(
                         cursor[d * local_experts + e] = 0
                 indices_tile = pl.tile.load(indices, [0, 0], [slab_rows, ROUTE_WIDTH], valid_shape=[slab_rows, top_k])
                 slot_tile = pl.tile.full([slab_rows, ROUTE_WIDTH], dtype=pl.INT32, value=0)
+                if enable_eplb:
+                    route_epoch = pl.read(eplb_control, [0])
                 for t in pl.range(active_tokens):
                     for k in pl.range(top_k):
                         eid = pl.tile.read(indices_tile, [t, k])
+                        if enable_eplb:
+                            seed = (
+                                t
+                                + pl.cast(my_rank, pl.INDEX)
+                                + pl.cast(eplb_wave, pl.INDEX) * 17
+                                + k
+                                + pl.cast(route_epoch, pl.INDEX)
+                            )
+                            eid = _replica_lookup(eplb_mapping, eplb_replicas, eplb_layer, eid, seed)
+                            pl.tile.write(indices_tile, [t, k], eid)
                         slot = cursor[eid]
                         pl.tile.write(slot_tile, [t, k], slot)
                         cursor[eid] = slot + 1
+                if enable_eplb:
+                    pl.store(indices_tile, [0, 0], indices)
                 pl.store(slot_tile, [0, 0], route_slots)
 
-                meta_tile = pl.tile.full([1, (local_experts + 7) // 8 * 8], dtype=pl.INT32, value=0)
+                meta_tile = pl.tile.full([1, meta_cols], dtype=pl.INT32, value=0)
                 for dst in pl.range(N_RANKS):
                     prefix = pl.const(0, pl.INT32)
                     for e in pl.range(local_experts):
@@ -274,12 +341,11 @@ def dispatch(
                         pl.write(send_starts, [dst, e], prefix)
                         pl.tile.write(meta_tile, [0, e], count)
                         prefix = prefix + count
-                    meta_valid = pl.tile.set_validshape(meta_tile, 1, local_experts)
-                    meta_stage = pl.store(meta_valid, [dst, 0], meta_stage)
+                    meta_stage = pl.store(meta_tile, [dst, 0], meta_stage)
                     if prefill:
                         pld.tensor.put(
                             dst=recv_meta, peer=dst, src=meta_stage,
-                            dst_offsets=[my_rank, 0], src_offsets=[dst, 0], shape=[1, local_experts],
+                            dst_offsets=[my_rank, 0], src_offsets=[dst, 0], shape=[1, meta_cols],
                         )
                     pl.write(send_totals, [dst * WIDE_TOTAL_TILE], prefix)
                     if prefill and dst != my_rank:
@@ -309,7 +375,10 @@ def dispatch(
         finalized[0] = _finalize_dispatch_counts(
             recv_meta, recv_meta_local, recv_starts, recv_count_out,
             source_mask, meta_ready, prefill,
-            local_experts=local_experts, top_k=top_k)
+            local_experts=local_experts, top_k=top_k,
+            enable_eplb=enable_eplb, eplb_load=eplb_load, eplb_control=eplb_control,
+            eplb_layer=eplb_layer, eplb_wave=eplb_wave,
+        )
 
     recv_rows = pl.cast(N_RANKS * rows_per_rank + local_experts * RECV_TILE, pl.INDEX)
     if prefill and TP_SIZE == 1 and slab_rows >= TP1_COMPACT_RECV_MIN_ROWS:
@@ -379,7 +448,7 @@ def dispatch(
             if not prefill and active_tokens > 0:
                 pld.tensor.put(
                     dst=recv_meta, peer=dst, src=meta_stage,
-                    dst_offsets=[my_rank, 0], src_offsets=[dst, 0], shape=[1, local_experts],
+                    dst_offsets=[my_rank, 0], src_offsets=[dst, 0], shape=[1, meta_cols],
                 )
                 if dst != my_rank:
                     pld.system.notify(
@@ -419,7 +488,10 @@ def dispatch(
         finalized[0] = _finalize_dispatch_counts(
             recv_meta, recv_meta_local, recv_starts, recv_count_out,
             source_mask, meta_ready, prefill,
-            local_experts=local_experts, top_k=top_k)
+            local_experts=local_experts, top_k=top_k,
+            enable_eplb=enable_eplb, eplb_load=eplb_load, eplb_control=eplb_control,
+            eplb_layer=eplb_layer, eplb_wave=eplb_wave,
+        )
     _meta_tid = finalized[0]
 
     # Gather aligned row tiles into compact expert buffers.
@@ -708,19 +780,37 @@ def dispatch_decode_pair(
     experts: pl.constexpr,
     slab_rows: pl.constexpr,
     top_k: pl.constexpr = TOPK,
+    meta_cols: pl.constexpr = META_SLOTS,
+    enable_eplb: pl.constexpr = False,
+    eplb_mapping: pl.Tensor = None,
+    eplb_replicas: pl.Tensor = None,
+    eplb_load: pl.Tensor = None,
+    eplb_control: pl.Tensor = None,
+    eplb_layer: pl.Scalar[pl.INT32] = 0,
 ):
     rows_per_rank = slab_rows * top_k
-    ids = pl.create_tensor([1, experts], dtype=pl.INT32)
+    ids = pl.create_tensor([1, meta_cols], dtype=pl.INT32)
     aux = pl.create_tensor([2, AUX_WIDTH], dtype=pl.FP32)
     masks = pl.create_tensor([1, PEER_MASK_WIDTH], dtype=pl.INT32)
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="dispatch_pair_stage",
                deps=[reuse_deps], allow_early_resolve=False) as staged:
         masks_tile = pl.tile.full([1, PEER_MASK_WIDTH], dtype=pl.INT32, value=0)
-        ids_tile = pl.tile.full([1, experts], dtype=pl.INT32, value=-1)
+        ids_tile = pl.tile.full([1, meta_cols], dtype=pl.INT32, value=-1)
+        if enable_eplb:
+            route_epoch = pl.read(eplb_control, [0])
         for token in pl.range(2):
             aux_tile = pl.tile.full([1, AUX_WIDTH], dtype=pl.FP32, value=0.0)
             for choice in pl.range(top_k):
                 eid = pl.read(indices, [token, choice])
+                if enable_eplb:
+                    seed = (
+                        token
+                        + pl.cast(rank, pl.INDEX)
+                        + choice
+                        + pl.cast(route_epoch, pl.INDEX)
+                    )
+                    eid = _replica_lookup(eplb_mapping, eplb_replicas, eplb_layer, eid, seed)
+                    pl.write(indices, [token, choice], eid)
                 dst = eid // experts
                 mask = pl.tile.read(masks_tile, [0, dst])
                 if token == 0:
@@ -748,7 +838,7 @@ def dispatch_decode_pair(
                 pld.tensor.put(dst=recv_aux, peer=dst, src=aux, dst_offsets=[offset, 0],
                                src_offsets=[first, 0], shape=[transfer_rows, AUX_WIDTH], chunk_rows=2)
             pld.tensor.put(dst=recv_meta, peer=dst, src=ids, dst_offsets=[rank, 0],
-                           src_offsets=[0, 0], shape=[1, experts], chunk_rows=1)
+                           src_offsets=[0, 0], shape=[1, meta_cols], chunk_rows=1)
             if dst != rank:
                 pld.system.notify(target=arrived, peer=dst, offsets=[rank, 0, 0],
                                   value=epoch, op=pld.NotifyOp.Set)
@@ -781,6 +871,8 @@ def dispatch_decode_pair(
             pl.write(counts_out, [expert, 0], expert_count)
             pl.write(counts_out, [expert, 1], prefix)
             prefix = prefix + pl.cast((expert_count + RECV_TILE - 1) // RECV_TILE * RECV_TILE, pl.INT32)
+        if enable_eplb:
+            _publish_load_counts(counts_out, eplb_load, eplb_control, eplb_layer, pl.cast(0, pl.INT32))
 
     last = experts - 1
     last_start = pl.cast(pl.read(counts_out, [last, 1]), pl.INDEX)
@@ -845,11 +937,20 @@ def _return_paired_experts(
     routed_output: pld.DistributedTensor,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
+    meta_cols: pl.constexpr = META_SLOTS,
+    enable_eplb: pl.constexpr = False,
+    eplb_mapping: pl.Tensor = None,
+    eplb_replicas: pl.Tensor = None,
+    eplb_load: pl.Tensor = None,
+    eplb_control: pl.Tensor = None,
+    eplb_layer: pl.Scalar[pl.INT32] = 0,
 ):
     ready, compact = dispatch_decode_pair(
         indices, payload, scales, weights, recv_scale, recv_weight, recv_route, recv_count,
         recv_meta, recv_x, recv_weights, data_arrived,
-        ep_rank, moe_epoch, reuse_deps, EP_SIZE, local_experts, slab_rows, top_k=top_k,
+        ep_rank, moe_epoch, reuse_deps, EP_SIZE, local_experts, slab_rows, top_k=top_k, meta_cols=meta_cols,
+        enable_eplb=enable_eplb, eplb_mapping=eplb_mapping, eplb_replicas=eplb_replicas,
+        eplb_load=eplb_load, eplb_control=eplb_control, eplb_layer=eplb_layer,
     )
     return grouped_decode_experts(
         compact, recv_scale_column, recv_weight, recv_count,
@@ -886,6 +987,13 @@ def _no_paired_experts(
     routed_output: pld.DistributedTensor,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
+    meta_cols: pl.constexpr = META_SLOTS,
+    enable_eplb: pl.constexpr = False,
+    eplb_mapping: pl.Tensor = None,
+    eplb_replicas: pl.Tensor = None,
+    eplb_load: pl.Tensor = None,
+    eplb_control: pl.Tensor = None,
+    eplb_layer: pl.Scalar[pl.INT32] = 0,
 ):
     return reuse_deps[0]
 
@@ -949,6 +1057,15 @@ def moe_sublayer(
     all_two_rows: pl.Scalar[pl.INDEX] = 0,
     local_experts: pl.constexpr = N_LOCAL_EXPERTS,
     top_k: pl.constexpr = TOPK,
+    logical_experts: pl.constexpr = N_EXPERTS_GLOBAL,
+    meta_cols: pl.constexpr = META_SLOTS,
+    enable_eplb: pl.constexpr = False,
+    eplb_mapping: pl.Tensor = None,
+    eplb_replicas: pl.Tensor = None,
+    eplb_load: pl.Tensor = None,
+    eplb_control: pl.Tensor = None,
+    eplb_layer: pl.Scalar[pl.INT32] = 0,
+    eplb_wave: pl.Scalar[pl.INT32] = 0,
 ):
     """Collapse mHC streams, normalize compact TP owner rows, and run the EP MoE."""
     if not hc_precomputed:
@@ -980,7 +1097,7 @@ def moe_sublayer(
                     _quantize_projection_activation_into_5120(
                         local_ffn_normed, x_norm_mx, row_scales, 1, slab_rows, D, True, False,
                     )
-                    gate_from_fp32(gate_input, gate_weight, correction_bias, 1, indices, weights, slab_rows, decode=True, n_experts=local_experts * EP_SIZE, top_k=top_k)
+                    gate_from_fp32(gate_input, gate_weight, correction_bias, 1, indices, weights, slab_rows, decode=True, n_experts=logical_experts, top_k=top_k)
                 else:
                     _decode_ffn_owner_norm(
                         ffn_input, ffn_norm_weight, local_ffn_normed, num_tokens, tp_rank, local_num_tokens,
@@ -988,7 +1105,7 @@ def moe_sublayer(
                     npu_gate(
                         local_ffn_normed, gate_weight, correction_bias, local_num_tokens,
                         x_norm_mx, x_norm_scale, indices, weights, slab_rows,
-                        n_experts=local_experts * EP_SIZE, top_k=top_k)
+                        n_experts=logical_experts, top_k=top_k)
 
             expert_shared_nz(
                 x_norm_mx, x_norm_scale,
@@ -1026,7 +1143,9 @@ def moe_sublayer(
                 ep_rank, moe_epoch, reuse_deps, slab_rows,
                 routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
                 routed_w2, routed_w2_scale, routed_output,
-                local_experts=local_experts, top_k=top_k,
+                local_experts=local_experts, top_k=top_k, meta_cols=meta_cols,
+                enable_eplb=enable_eplb, eplb_mapping=eplb_mapping, eplb_replicas=eplb_replicas,
+                eplb_load=eplb_load, eplb_control=eplb_control, eplb_layer=eplb_layer,
             )
         else:
             input_ready, recv_x_local = dispatch(
@@ -1037,7 +1156,9 @@ def moe_sublayer(
                 arrived, data_arrived, local_num_tokens, ep_rank, moe_epoch, reuse_deps, prefill, slab_rows,
                 slab_rows // DISPATCH_COUNT_TILE if prefill and slab_rows >= 512 and slab_rows % DISPATCH_COUNT_TILE == 0
                 else 1,
-                source_mask, local_experts=local_experts, top_k=top_k,
+                source_mask, local_experts=local_experts, top_k=top_k, meta_cols=meta_cols,
+                enable_eplb=enable_eplb, eplb_mapping=eplb_mapping, eplb_replicas=eplb_replicas,
+                eplb_load=eplb_load, eplb_control=eplb_control, eplb_layer=eplb_layer, eplb_wave=eplb_wave,
             )
             legacy_done = expert_routed_scatter(
                 recv_x_local, recv_scale_local_backing,

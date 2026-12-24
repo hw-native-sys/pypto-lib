@@ -128,3 +128,27 @@ to replay a four-request TP1 Decode capture in the golden harness format.
 The LM head checks greedy sampling against Torch, including ties across
 vocabulary chunks. To validate the full distributed LM head, pass all 16
 allocated device IDs as a comma-separated list to `lm_head.py -d`.
+
+## EPLB (Expert Parallelism Load Balancing, ABI v2)
+
+Pass `enable_eplb=True` and `num_redundant_experts=<r>` (with
+`(n_routed_experts + r) % EP_SIZE == 0`) to `config.configure(...)` before
+importing the forward operators to compile EPLB-enabled graphs (`N_LOCAL_EXPERTS
+= (384 + r) // 16`, `META_SLOTS = ceil16(N_LOCAL_EXPERTS)`). `enable_eplb=True`
+is mutually exclusive with `fused_moe=True`.
+
+When `EPLB_ENABLED=True`, callers must invoke the dedicated ABI v2 entries
+`prefill_fwd.l3_prefill_fwd_eplb`, `decode_fwd.l3_decode_fwd_eplb`, and
+`decode_fwd_dspark.l3_decode_fwd_dspark_eplb` (not the legacy `l3_*` or
+`l3_device_step` entries, which pass uninitialized placeholders) and supply
+`eplb_mapping`, `eplb_replicas`, `eplb_control`, and `pl.InOut` `eplb_load`.
+Online in-place migration uses `eplb.make_eplb_transfer(...)`, whose six
+resident weight/scale inputs use `pl.InOut[pl.Array[R, pl.Tensor[[C, ...]]]]`
+and advance per-call completion barriers via `epoch >= 1`.
+
+Validate EPLB routing, load publication (sampled, unsampled, and multi-wave
+accumulation), and two-round persistent migration on two A3 devices:
+
+```bash
+python "$model/eplb.py" -p a2a3 -d "$TASK_DEVICES_2"
+```

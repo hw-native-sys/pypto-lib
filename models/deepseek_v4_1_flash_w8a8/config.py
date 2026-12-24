@@ -24,21 +24,34 @@ _bound = False
 
 
 def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, request_slots=1,
-              decode_capacity=None, capture_decode_taps=False, engram_storage="host", fused_moe=False):
-    """Select the graph topology, attention format and Decode tap mode before importing operators.
+              decode_capacity=None, capture_decode_taps=False, engram_storage="host", fused_moe=False,
+              enable_eplb=False, num_redundant_experts=0):
+    """Select the graph topology, attention format, Decode tap mode, and EPLB capacity before importing operators.
 
     Enabling fused_moe also sets PACKED_ROUTED_WEIGHTS=True (Ascend INT8 NZ) for shared routed
     weights across both Decode and Prefill; Prefill callers in the same process must supply
     NZ-packed routed weights matching ROUTED_LAYOUT.
     """
     global _attention, FUSED_MOE, TP_SIZE, DP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY, CAPTURE_DECODE_TAPS
-    global ENGRAM_STORAGE
+    global ENGRAM_STORAGE, EPLB_ENABLED, NUM_REDUNDANT_EXPERTS, N_LOCAL_EXPERTS, META_SLOTS
     if not isinstance(capture_decode_taps, bool):
         raise ValueError("capture_decode_taps must be a boolean")
     if not isinstance(fused_moe, bool):
         raise ValueError("fused_moe must be a boolean")
+    if not isinstance(enable_eplb, bool):
+        raise ValueError("enable_eplb must be a boolean")
+    if isinstance(num_redundant_experts, bool) or not isinstance(num_redundant_experts, int) or num_redundant_experts < 0:
+        raise ValueError("num_redundant_experts must be a non-negative integer")
+    if num_redundant_experts > 0 and not enable_eplb:
+        raise ValueError("num_redundant_experts requires enable_eplb=True")
+    if fused_moe and enable_eplb:
+        raise ValueError("fused_moe=True is not compatible with enable_eplb=True")
     if tp not in SUPPORTED_TP_SIZES or ep != EP_SIZE or dp not in (None, EP_SIZE // tp):
         raise ValueError("A3 requires TP1/2/4 and DP * TP = EP = 16")
+    physical_experts = _DEFAULT_FLASH.n_routed_experts + num_redundant_experts
+    if physical_experts % ep or physical_experts // ep > _DEFAULT_FLASH.n_routed_experts:
+        raise ValueError("Invalid EPLB physical expert capacity for EP16")
+    local_experts = physical_experts // ep
     if not 1 <= request_slots <= MAX_PACKED_REQUESTS_PER_DP:
         raise ValueError("request_slots must be between 1 and 32")
     capacity = DECODE_INPUT_MAX_TOKENS if decode_capacity is None else decode_capacity
@@ -51,6 +64,8 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
         or (tp, packed, capacity) != (TP_SIZE, PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY)
         or capture_decode_taps != CAPTURE_DECODE_TAPS
         or engram_storage != ENGRAM_STORAGE
+        or enable_eplb != EPLB_ENABLED
+        or num_redundant_experts != NUM_REDUNDANT_EXPERTS
     ):
         raise ValueError("Configure the graph before importing the model operators")
     if input_dtype not in ("I8", "BF16"):
@@ -65,6 +80,10 @@ def configure(*, input_dtype="I8", rms_norm_eps=1e-6, tp=4, dp=None, ep=16, requ
     FUSED_MOE = fused_moe
     CAPTURE_DECODE_TAPS = capture_decode_taps
     ENGRAM_STORAGE = engram_storage
+    EPLB_ENABLED = enable_eplb
+    NUM_REDUNDANT_EXPERTS = num_redundant_experts
+    N_LOCAL_EXPERTS = local_experts
+    META_SLOTS = (local_experts + 15) // 16 * 16
     _attention = requested
     TP_SIZE, DP_SIZE = tp, EP_SIZE // tp
     PACKED_ROUTED_WEIGHTS, DECODE_CAPACITY = packed, capacity
@@ -323,7 +342,13 @@ ENGRAM_STORAGE = "host"
 TP_SIZE = 4
 DP_SIZE = 4
 EP_SIZE = DP_SIZE * TP_SIZE
+EPLB_ENABLED = False
+NUM_REDUNDANT_EXPERTS = 0
+N_EXPERTS_GLOBAL = _DEFAULT_FLASH.n_routed_experts
 N_LOCAL_EXPERTS = _DEFAULT_FLASH.n_routed_experts // EP_SIZE
+EPLB_LAYERS = _DEFAULT_FLASH.num_hidden_layers
+EPLB_BANK_ROWS = EPLB_LAYERS * N_EXPERTS_GLOBAL
+META_SLOTS = (N_LOCAL_EXPERTS + 15) // 16 * 16
 DECODE_INPUT_MAX_TOKENS = (DECODE_MAX_TOKENS + 15) // 16 * 16
 DECODE_CAPACITIES = (16, MAX_PACKED_REQUESTS_PER_DP, DECODE_INPUT_MAX_TOKENS)
 DECODE_CAPACITY = DECODE_INPUT_MAX_TOKENS

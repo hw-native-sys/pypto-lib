@@ -15,7 +15,7 @@ from config import EP_SIZE, LOCAL_T_DYN, QA_KV_DTYPE, T_DYN, TP_SIZE, DSPARK as 
 from dspark_attention import draft_attention
 from hc import hc_decode_mixes, hc_head, hc_head_norm_qkv_decode
 from lm_head import GROUP_LOGIT_ROWS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD, _final_norm, lm_head_with_sampling
-from moe import clear_moe_signals, moe_sublayer, prefill_ffn_restore
+from moe import META_SLOTS, clear_moe_signals, moe_sublayer, prefill_ffn_restore
 from o_proj import decode_o_proj_nz, decode_tp_output_post, retire_prefill_signals
 from qkv_proj_rope import decode_qkv_proj_rope
 
@@ -252,6 +252,9 @@ def l2_drafter(
             ffn_reuse_deps = pl.array.create(1, pl.TASK_ID)
             route_payload = pl.create_tensor([MOE_TOKENS, D], dtype=pl.INT8)
             route_scales = pl.create_tensor([1, MOE_TOKENS], dtype=pl.FP32)
+            eplb_1d_ph = pl.create_tensor([2], dtype=pl.INT32)
+            eplb_map_ph = pl.create_tensor([1, EP_SIZE], dtype=pl.INT32)
+            eplb_load_ph = pl.create_tensor([1, META_SLOTS], dtype=pl.INT32)
             moe_sublayer(
                 attention_hidden, attention_pre_mix, ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                 layer_ffn_norm, ffn_gate_weight, ffn_correction_bias,
@@ -265,6 +268,10 @@ def l2_drafter(
                 local_moe_tokens, rank, rank % TP_SIZE, layer + 1, ffn_reuse_deps, ffn_reuse_deps,
                 False, False, MOE_TOKENS, route_payload, route_scales, source_mask,
                 False, False, pl.const(0, pl.INDEX), local_experts=N_LOCAL_EXPERTS, top_k=TOPK,
+                logical_experts=N_EXPERTS, meta_cols=N_LOCAL_EXPERTS, enable_eplb=False,
+                eplb_mapping=eplb_map_ph, eplb_replicas=eplb_1d_ph,
+                eplb_load=eplb_load_ph, eplb_control=eplb_1d_ph,
+                eplb_layer=pl.cast(0, pl.INT32), eplb_wave=pl.cast(0, pl.INT32),
             )
             prefill_ffn_restore(
                 attention_hidden, ffn_owned, ffn_post, ffn_residual,
