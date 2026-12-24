@@ -90,7 +90,8 @@ def score_paged(
     candidates: pl.constexpr = False,
 ):
     active_rows = pl.cast(active, pl.INT64)
-    with pl.spmd(WORKERS, name_hint="qli_score"):
+    workers = pl.min(WORKERS, pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2))
+    with pl.spmd(pl.max(1, workers), name_hint="qli_score"):
         if candidates:
             _score_candidates(query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata, raw, history, complete, scores, block_scores, SCORE_CANDIDATES, active_rows)
         else:

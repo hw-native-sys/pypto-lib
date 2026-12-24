@@ -114,15 +114,10 @@ if N_LOCAL_EXPERTS <= 0 or not config.FLASH.num_experts_per_tok <= _test_experts
 
 
 from config import FLASH as M, EP_SIZE, MOE_TOKENS, MOE_RECV_MAX, T_DYN
-from gate import gate, route_tokens
-from expert_shared import SWIGLU_WORKER_TILE, W13_WORKER_TILE, W2_WORKER_TILE, expert_shared
+from gate import route_tokens
 from mega_moe import (
-    FP4_PANEL_ROWS, forward_routed_weight_spec,
-    megamoe, use_packed_decode_weights, workspace_layout,
-)
-from expert_routed import (
-    ROUTED_CUBE_WORKER_TILE, ROUTED_VECTOR_WORKER_TILE, dispatch,
-    MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, expert_routed_scatter,
+    FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+    forward_routed_weight_spec, megamoe, use_packed_decode_weights, workspace_layout,
 )
 from hc import mega_mhc_moe
 
@@ -143,28 +138,7 @@ BALANCED_ROUTING = "--balanced-routing" in sys.argv
 
 # EP transport layout
 RECV_MAX = MOE_RECV_MAX
-ROUTE_WIDTH = 8
-T = MOE_TOKENS
 N_RANKS = EP_SIZE
-N_LOCAL = N_LOCAL_EXPERTS
-K_SCALE = D // MX_GROUP
-MAX_PER_SRC = T
-IDX_PAD = ROUTE_WIDTH
-SIGNAL_PAD = 128  # 512-byte padded monotonic counter lane
-
-# tiling
-COMBINE_T_TILE = 2
-
-# Main decode worker budgets, ordered as W13 Cube, W2 Cube, SwiGLU Vector.
-FULL_ROUTED_CUBES, FULL_ROUTED_VECTORS = 32, 64
-SHORT_SHARED_W13, SHORT_SHARED_W2, SHORT_SHARED_ACT = 18, 10, 32
-SHORT_TOKEN_LIMIT = 80
-LONG_TOKEN_MIN = 256
-SHORT_EXPERT_ROWS_MIN = 32
-LONG_EXPERT_ROWS_MIN = 64
-DENSE_EXPERT_ROWS = 128
-
-
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
 
 
@@ -178,11 +152,12 @@ def initialize_balanced_routes(
 ):
     """Write the equal-token balanced-routing fixture used by the MoE entry."""
     capacity = pl.tensor.dim(routes, 0)
-    with pl.spmd(32, name_hint="initialize_balanced_routes"):
+    workers = pl.max(1, pl.min(32, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="initialize_balanced_routes"):
         core = pl.tile.get_block_idx()
         expanded = num_tokens * topk
         rank_offset = rank * expanded + rank
-        for row in pl.range(core, capacity, 32):
+        for row in pl.range(core, capacity, workers):
             values = pl.tile.full([1, 8], dtype=pl.INT32, value=0)
             for lane in pl.unroll(topk):
                 offset = row * topk + lane + rank_offset
@@ -193,199 +168,6 @@ def initialize_balanced_routes(
             valid_values = pl.set_validshape(values, 1, topk)
             routes = pl.store(valid_values, [row, 0], routes)
     return routes
-
-
-@pl.jit.inline(auto_scope=False)
-def clear_moe_signals(
-    completion_anchor: pl.Tensor,
-    data_arrived: pld.DistributedTensor,
-    combine_arrived: pld.DistributedTensor,
-    anchor_indices: pl.constexpr,
-):
-    """Clear a completed entry's MoE arrival signals."""
-    with pl.at(level=pl.Level.CORE_GROUP, name_hint="moe_signal_clear", allow_early_resolve=False):
-        anchor = pl.read(completion_anchor, anchor_indices)
-        zero = pl.cast(0, pl.INT32)
-        for peer in pl.range(EP_SIZE):
-            pl.write(data_arrived, [peer, 0, 0], zero)
-            pl.write(combine_arrived, [peer, 0, 0], zero)
-        pl.write(completion_anchor, anchor_indices, anchor)
-    return completion_anchor
-
-
-@pl.jit.inline
-def combine_scattered(
-    shared_output: pl.Tensor[[T, D], pl.BF16],
-    ffn_out: pl.Tensor[[T, D], pl.BF16],
-    routed_output: pld.DistributedTensor,
-    combine_arrived: pld.DistributedTensor,
-    scatter_done: pl.Scalar[pl.TASK_ID],
-    num_tokens: pl.Scalar[pl.INT32],
-    my_rank: pl.Scalar[pl.INT32],
-    moe_epoch: pl.Scalar[pl.INT32],
-    topk: pl.constexpr = TOPK,
-):
-    with pl.spmd(N_RANKS, name_hint="combine_notify", deps=[scatter_done], allow_early_resolve=False) as notify_tid:
-        peer = pl.tile.get_block_idx()
-        if peer != my_rank:
-            pld.system.notify(target=combine_arrived, peer=peer, offsets=[my_rank, 0, 0], value=moe_epoch, op=pld.NotifyOp.Set)
-
-    peer_waits = pl.array.create(N_RANKS, pl.TASK_ID)
-    for src in pl.range(N_RANKS):
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="combine_wait", deps=[scatter_done], no_dep_args=[combine_arrived]) as peer_wait:
-            if src != my_rank:
-                pld.system.defer_wait(signal=combine_arrived, offsets=[src, 0, 0], expected=moe_epoch, cmp=pld.WaitCmp.Ge)
-        peer_waits[src] = peer_wait
-    _cwait_tid = pl.system.task_dummy(deps=[peer_waits])
-
-    # Wait for local and peer routed-output stores.
-    routed_rows = pl.tensor.view(routed_output, [T, topk * D])
-    with pl.spmd(pl.min((T + COMBINE_T_TILE - 1) // COMBINE_T_TILE, 64), name_hint="combine_reduce", deps=[_cwait_tid, notify_tid]) as ready:
-        core = pl.tile.get_block_idx()
-        for t in pl.range(core * COMBINE_T_TILE, T, 64 * COMBINE_T_TILE):
-            rows = pl.min(COMBINE_T_TILE, T - t)
-            active_rows = pl.min(rows, pl.max(num_tokens - t, 0))
-            result = pl.tile.full([COMBINE_T_TILE, D], dtype=pl.BF16, value=0.0)
-            if active_rows > 0:
-                shared_row = pl.load(shared_output, [t, 0], [COMBINE_T_TILE, D], valid_shape=[active_rows, D])
-                acc = pl.cast(shared_row, target_type=pl.FP32)
-                for k in pl.pipeline(topk, stage=2):
-                    routed_row = pl.load(routed_rows, [t, k * D], [COMBINE_T_TILE, D], valid_shape=[active_rows, D])
-                    routed_fp32 = pl.cast(routed_row, target_type=pl.FP32)
-                    acc = pl.add(acc, routed_fp32)
-                ffn_row = pl.cast(acc, target_type=pl.BF16, mode="rint")
-                result = pl.tile.assemble(result, ffn_row, [0, 0])
-            result_valid = pl.set_validshape(result, rows, D)
-            ffn_out = pl.store(result_valid, [t, 0], ffn_out)
-    return ready
-
-
-@pl.jit.inline(auto_scope=False)
-def _decode_ffn_workers(num_tokens: pl.Scalar[pl.INT32], local_experts: pl.constexpr, topk: pl.constexpr):
-    """Select launch sizes from the active rows on this rank and the balanced expert workload."""
-    rw13 = pl.cast(ROUTED_CUBE_WORKER_TILE, pl.INT32)
-    rw2 = pl.cast(ROUTED_CUBE_WORKER_TILE, pl.INT32)
-    ract = pl.cast(ROUTED_VECTOR_WORKER_TILE, pl.INT32)
-    sw13 = pl.cast(W13_WORKER_TILE, pl.INT32)
-    sw2 = pl.cast(W2_WORKER_TILE, pl.INT32)
-    sact = pl.cast(SWIGLU_WORKER_TILE, pl.INT32)
-    if topk == 6:
-        routed_rows = num_tokens * topk
-        if num_tokens <= SHORT_TOKEN_LIMIT:
-            if routed_rows >= local_experts * SHORT_EXPERT_ROWS_MIN:
-                rw13 = pl.cast(FULL_ROUTED_CUBES, pl.INT32)
-                rw2 = pl.cast(FULL_ROUTED_CUBES, pl.INT32)
-                ract = pl.cast(FULL_ROUTED_VECTORS, pl.INT32)
-                sw13 = pl.cast(SHORT_SHARED_W13, pl.INT32)
-                sw2 = pl.cast(SHORT_SHARED_W2, pl.INT32)
-                sact = pl.cast(SHORT_SHARED_ACT, pl.INT32)
-        elif (num_tokens >= LONG_TOKEN_MIN) and (routed_rows >= local_experts * LONG_EXPERT_ROWS_MIN):
-            rw13 = pl.cast(FULL_ROUTED_CUBES, pl.INT32)
-            rw2 = pl.cast(FULL_ROUTED_CUBES, pl.INT32)
-            ract = pl.cast(FULL_ROUTED_VECTORS, pl.INT32)
-            sw13 = pl.cast(18, pl.INT32)
-            sw2 = pl.cast(20, pl.INT32)
-            sact = pl.cast(8, pl.INT32)
-            if routed_rows >= local_experts * DENSE_EXPERT_ROWS:
-                sw13 = pl.cast(16, pl.INT32)
-                sw2 = pl.cast(16, pl.INT32)
-    return rw13, rw2, ract, sw13, sw2, sact
-
-
-@pl.jit.inline(auto_scope=False)
-def decode_moe(
-    x_norm: pl.Tensor[[T_DYN, D], pl.BF16],
-    gate_weight: pl.Tensor,
-    correction_bias: pl.Tensor,
-    routed_w1: pl.Tensor,
-    routed_w1_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    routed_w2: pl.Tensor,
-    routed_w2_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    routed_w3: pl.Tensor,
-    routed_w3_scale: pl.Tensor[None, pl.FP8E8M0, pl.MX_B_NN],
-    shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
-    shared_w2: pl.Tensor[[MOE_INTER, D], pl.FP8E4M3FN],
-    shared_w2_scale: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN],
-    shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN],
-    shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN],
-    output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
-    recv_meta: pld.DistributedTensor,
-    recv_x: pld.DistributedTensor,
-    recv_routes: pld.DistributedTensor,
-    data_arrived: pld.DistributedTensor,
-    routed_output: pld.DistributedTensor,
-    combine_arrived: pld.DistributedTensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    ep_rank: pl.Scalar[pl.INT32],
-    moe_epoch: pl.Scalar[pl.INT32],
-    force_topk: pl.Tensor,
-    recv_x_local: pl.Tensor,
-    recv_x_last_use: pl.Array[1, pl.TASK_ID],
-    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
-    topk: pl.constexpr = TOPK,
-    dispatch_worker_limit: pl.constexpr = 0,
-) -> pl.Scalar[pl.TASK_ID]:
-    """Route normalized BF16 tokens through separate dispatch, expert and combine kernels."""
-    pl.static_assert(gate_weight.shape[0] == EP_SIZE * local_experts, "Split MoE requires one slot per expert")
-    t = MOE_TOKENS
-    rw13, rw2, ract, sw13, sw2, sact = _decode_ffn_workers(num_tokens, local_experts, topk)
-    # MoE transport and routed-result scope.
-    with pl.scope():
-        x_norm_mx = pl.create_tensor([t, D], dtype=pl.FP8E4M3FN)
-        x_norm_scale = pl.create_tensor([1, t * (D // MX_GROUP)], dtype=pl.FP8E8M0)
-        indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
-        weights = pl.create_tensor([t, topk], dtype=pl.FP32)
-        gate(
-            x_norm, gate_weight, correction_bias, num_tokens,
-            x_norm_mx, x_norm_scale, indices, weights, n_experts=EP_SIZE * local_experts, topk=topk,
-        )
-        if BALANCED_ROUTING:
-            dispatch_indices = force_topk
-        else:
-            dispatch_indices = indices
-
-        shared_output = pl.create_tensor([t, D], dtype=pl.BF16)
-        shared_result = expert_shared(
-            x_norm_mx, x_norm_scale,
-            shared_w1, shared_w1_scale,
-            shared_w3, shared_w3_scale,
-            shared_w2, shared_w2_scale,
-            shared_output, sw13, sw2, sact,
-        )
-
-        # Contiguous ND backing for the routed-expert MX_A_ZZ view.
-        recv_scale_local_backing = pl.create_tensor([1, local_experts * RECV_MAX * (D // MX_GROUP)], dtype=pl.FP8E8M0)
-        recv_weight_local = pl.create_tensor([local_experts, RECV_MAX], dtype=pl.FP32)
-        recv_route_local = pl.create_tensor([local_experts, RECV_MAX], dtype=pl.INT32)
-        recv_count_local = pl.create_tensor([local_experts, 1], dtype=pl.INT32)
-        recv_meta_local = pl.create_tensor([EP_SIZE, local_experts], dtype=pl.INT32)
-        dispatch(
-            dispatch_indices, x_norm_mx, x_norm_scale, weights,
-            recv_x_local, recv_scale_local_backing,
-            recv_weight_local, recv_route_local, recv_count_local, recv_meta_local,
-            recv_meta, recv_x, recv_routes,
-            data_arrived, num_tokens, ep_rank, moe_epoch, recv_x_last_use[0],
-            local_experts=local_experts, topk=topk, dispatch_worker_limit=dispatch_worker_limit,
-        )
-
-        scatter_done = expert_routed_scatter(
-            recv_x_local, recv_scale_local_backing,
-            recv_weight_local, recv_count_local,
-            routed_w1, routed_w1_scale, routed_w3, routed_w3_scale,
-            routed_w2, routed_w2_scale,
-            recv_route_local, recv_meta_local,
-            routed_output, local_experts=local_experts, topk=topk,
-            w13_workers=rw13, w2_workers=rw2, swiglu_workers=ract,
-        )
-        ready = combine_scattered(
-            shared_result, output,
-            routed_output, combine_arrived,
-            scatter_done,
-            num_tokens, ep_rank, moe_epoch, topk=topk,
-        )
-        recv_x_last_use[0] = scatter_done
-    return ready
 
 
 # The standalone entry owns the resident upload. Layer/forward callers
@@ -692,7 +474,7 @@ def build_moe_specs(num_tokens=MOE_TOKENS, *, initialize=True, lazy_hc=False):
     import torch
     from functools import partial
     from golden import ScalarSpec, TensorSpec
-    from expert_routed import ROUTED_DEQUANT_STD, gen_routed_mxfp4_weights
+    from mega_moe import ROUTED_DEQUANT_STD, gen_routed_mxfp4_weights
     from quant import generate_mxfp8_weight_kn
 
     counts = _normalise_num_tokens(num_tokens)
@@ -828,8 +610,7 @@ def golden_moe(tensors):
     tensors = golden_weight_views(tensors)
     from hc import golden_mega_mhc, golden_hc_mixes, golden_hc_collapse, golden_hc_norm, golden_hc_post
     from gate import golden_gate_normalized_core
-    from expert_shared import golden_expert_shared
-    from expert_routed import golden_expert_routed
+    from mega_moe import golden_expert_shared, golden_expert_routed
     from quant import pack_mx_a_scale, unpack_mx_a_scale
 
     lazy_hc = "previous" in tensors
@@ -987,78 +768,6 @@ def golden_moe(tensors):
     for rank in range(EP_SIZE):
         x_next[rank] = golden_hc_post(sublayer[rank], x_hc[rank], post_mix[rank], residual_mix[rank])
     tensors["x_next"][:] = x_next
-
-
-def _local_hc_compare(num_tokens):
-    """Compare the complete local-token output for every EP rank."""
-    import torch
-    from golden.validation import ratio_reldiff
-
-    counts = _normalise_num_tokens(num_tokens)
-    base_compare = ratio_reldiff(diff_thd=3e-3, pct_thd=0.02)
-    max_abs_diff = 0.25
-
-    def compare_region(actual, expected, **kwargs):
-        ok, message = base_compare(actual, expected, **kwargs)
-        if not ok:
-            return False, message
-        actual_f = actual.float()
-        expected_f = expected.float()
-        abs_diff = (actual_f - expected_f).abs()
-        worst_flat = int(abs_diff.flatten().argmax().item())
-        worst_abs = float(abs_diff.flatten()[worst_flat].item())
-        if worst_abs > max_abs_diff:
-            actual_value = float(actual_f.flatten()[worst_flat].item())
-            expected_value = float(expected_f.flatten()[worst_flat].item())
-            return False, (
-                f"    worst absolute diff={worst_abs:.6g} at flat index "
-                f"{worst_flat}: actual={actual_value:.8g}, "
-                f"expected={expected_value:.8g}; exceeds "
-                f"max_abs_diff={max_abs_diff:.6g}"
-            )
-        return True, ""
-
-    def compare(actual, expected, **kwargs):
-        if actual.shape != expected.shape:
-            return False, (
-                f"    output shape mismatch: actual={tuple(actual.shape)} "
-                f"expected={tuple(expected.shape)}"
-            )
-        # Validate the active prefixes against the fixture counts.
-        inputs = kwargs.get("inputs", {})
-        if "num_tokens" in inputs:
-            try:
-                runtime_counts = _normalise_num_tokens(inputs["num_tokens"])
-            except (TypeError, ValueError) as exc:
-                return False, f"    invalid num_tokens: {exc}"
-            if not torch.equal(runtime_counts, counts):
-                return False, (
-                    "    num_tokens changed between fixture and comparator: "
-                    f"expected={counts.tolist()} actual={runtime_counts.tolist()}"
-                )
-        for rank, active in enumerate(counts.tolist()):
-            if active:
-                ok, message = compare_region(actual[rank:rank + 1, :active], expected[rank:rank + 1, :active], **kwargs)
-                if not ok:
-                    return False, (
-                        f"    rank {rank} active rows [:{active}] left the "
-                        f"MoE budget\n{message}"
-                    )
-            for row in range(active, MOE_TOKENS):
-                ok, message = compare_region(
-                    actual[rank:rank + 1, row:row + 1],
-                    expected[rank:rank + 1, row:row + 1],
-                    **kwargs,
-                )
-                if not ok:
-                    return False, (
-                        f"    rank {rank} padded row {row} left the "
-                        f"padding budget\n{message}"
-                    )
-        return True, ""
-
-    compare.__name__ = f"local_hc_compare(num_tokens={counts.tolist()})"
-    return compare
 
 
 _EPLB_TEST_CAPACITY = 16

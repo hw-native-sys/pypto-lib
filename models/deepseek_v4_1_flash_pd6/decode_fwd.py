@@ -49,10 +49,10 @@ from config import (
     DSPARK_LAST_TARGET_LAYER, DSPARK_TARGET_LAYER_IDS, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
 from compressor import STATE_WIDTH
-from native_c1a_full import decode_c1a_full
-from native_c1a_reindex import decode_c1a_reindex
+from decode_c1a_full import decode_c1a_full
+from decode_c1a_reindex import decode_c1a_reindex
 from decode_c1a_reuse import decode_c1a_reuse
-from native_c2a_full import decode_c2a_full
+from decode_c2a_full import decode_c2a_full
 from decode_c2a_reuse import decode_c2a_reuse
 from lightning_indexer import alloc_sparse_reindex_plan, prepare_sparse_reindex_plan
 from decode_swa import decode_swa
@@ -60,8 +60,10 @@ from qkv_proj_rope import NATIVE_INDEXED_WEIGHT_BYTES, NATIVE_WEIGHT_BYTES
 from hc import hc_capture, mega_mhc, hc_post, hc_pre, mega_mhc_moe
 from input_pack import prepare_compressed_lens
 from rope_tables import ROPE_ROWS_DYN, materialize_packed_rope_rows
-from expert_routed import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS
-from mega_moe import FP4_PANEL_ROWS, megamoe, use_packed_decode_weights, workspace_layout
+from mega_moe import (
+    FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+    megamoe, use_packed_decode_weights, workspace_layout,
+)
 from decode_moe import (
     BALANCED_ROUTING, EP_SIZE, FORWARD_LOCAL_EXPERTS as N_LOCAL_EXPERTS,
     REQUESTED_LOGICAL_EXPERTS, initialize_balanced_routes, resolve_logical_experts,
@@ -337,7 +339,7 @@ def decode_encoder(
                     hc_pre(
                         layer_residual, boundary_pre, layer_hc_fn, layer_hc_scale, layer_hc_base,
                         layer_norm_weight, attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
-                        HC_PRE_ROW_TILE,
+                        HC_PRE_ROW_TILE, False,
                     )
                 else:
                     mega_mhc(
@@ -388,7 +390,7 @@ def decode_encoder(
                                 full_compressed_cache,
                                 token_to_req_indices, c2a_compressed_lens,
                                 full_index_cache, full_index_cache_scale,
-                                c2a_index_block_table, native_raw_2, native_history_2, native_complete, position_ids,
+                                c2a_index_block_table, position_ids,
                                 c2a_rope_cos, c2a_rope_sin,
                                 full_c2a_compressor_wkv, full_c2a_compressor_wgate,
                                 query_start_loc, state_block_table,
@@ -398,6 +400,8 @@ def decode_encoder(
                                 full_index_weights_proj,
                                 topk_indices,
                                 attention_output, attention_count,
+                                native_pages=True, native_raw=native_raw_2, native_history=native_history_2,
+                                native_complete=native_complete,
                             )
                     elif layer == 8:
                         with pl.graph("c2a_full_attention_8", calendar_hash=attention_count):
@@ -414,7 +418,7 @@ def decode_encoder(
                                 full_compressed_cache,
                                 token_to_req_indices, c2a_compressed_lens,
                                 full_index_cache, full_index_cache_scale,
-                                c2a_index_block_table, native_raw_8, native_history_8, native_complete, position_ids,
+                                c2a_index_block_table, position_ids,
                                 c2a_rope_cos, c2a_rope_sin,
                                 full_c2a_compressor_wkv, full_c2a_compressor_wgate,
                                 query_start_loc, state_block_table,
@@ -424,6 +428,8 @@ def decode_encoder(
                                 full_index_weights_proj,
                                 topk_indices,
                                 attention_output, attention_count,
+                                native_pages=True, native_raw=native_raw_8, native_history=native_history_8,
+                                native_complete=native_complete,
                             )
                     else:
                         with pl.graph("c2a_full_attention_14", calendar_hash=attention_count):
@@ -440,7 +446,7 @@ def decode_encoder(
                                 full_compressed_cache,
                                 token_to_req_indices, c2a_compressed_lens,
                                 full_index_cache, full_index_cache_scale,
-                                c2a_index_block_table, native_raw_14, native_history_14, native_complete, position_ids,
+                                c2a_index_block_table, position_ids,
                                 c2a_rope_cos, c2a_rope_sin,
                                 full_c2a_compressor_wkv, full_c2a_compressor_wgate,
                                 query_start_loc, state_block_table,
@@ -450,6 +456,8 @@ def decode_encoder(
                                 full_index_weights_proj,
                                 topk_indices,
                                 attention_output, attention_count,
+                                native_pages=True, native_raw=native_raw_14, native_history=native_history_14,
+                                native_complete=native_complete,
                             )
                 else:
                     reuse_source_id = (layer - 2) // 6
@@ -678,7 +686,7 @@ def decode_decoder(
                     active_rows = pl.cast(pl.min(local_moe_tokens, tokens), pl.INT32)
                     target_column = pl.cast((layer - DSPARK_TARGET_LAYER_IDS[0]) * D, pl.INT32)
                     residual_rows = pl.reshape(attn_residual, [tokens, HC_MULT * D])
-                    hc_capture(residual_rows, dspark_target_hidden, active_rows, target_column)
+                    hc_capture(residual_rows, dspark_target_hidden, active_rows, target_column, active_rows, False)
                 if layer == 20:
                     full_index_source_id = 3
                     full_index_cache_units = pl.slice(index_cache_pool, [2 * index_blocks_per_source, COMPRESSED_POOL_UNIT_ROWS, 1, INDEX_DIM // 2], [full_index_source_id * index_blocks_per_source, 0, 0, 0])
@@ -704,7 +712,7 @@ def decode_decoder(
                             layer_compressed_cache,
                             token_to_req_indices, c1a_compressed_lens,
                             full_index_cache, full_index_cache_scale,
-                            c1a_index_block_table, native_raw_20, native_history_20, native_complete,
+                            c1a_index_block_table,
                             compressed_token_rope_cos, compressed_token_rope_sin,
                             c1a_compressor_wkv, full_compressor_norm,
                             c1a_compressed_slots,
@@ -712,6 +720,8 @@ def decode_decoder(
                             full_index_weights_proj,
                             topk_indices, pool_block_ids, pool_block_counts,
                             attention_output, attention_count,
+                            native_pages=True, native_raw=native_raw_20, native_history=native_history_20,
+                            native_complete=native_complete,
                         )
                 elif (layer - 20) % 4 == 0:
                     reindex_index_source_id = (layer - 24) // 4 + 4
@@ -742,13 +752,14 @@ def decode_decoder(
                                 layer_compressed_cache,
                                 token_to_req_indices, c1a_compressed_lens,
                                 reindex_index_cache, reindex_index_cache_scale,
-                                c1a_index_block_table, native_raw_20, native_c1a_lookup,
+                                c1a_index_block_table,
                                 reindex_pool_ids, reindex_pool_counts,
                                 reindex_index_weights_proj,
                                 topk_indices,
                                 attention_output,
                                 reindex_phys_starts, reindex_mapping, reindex_kv_splits, reindex_compact,
                                 attention_count, True,
+                                native_pages=True, native_raw=native_raw_20, native_c1a_lookup=native_c1a_lookup,
                             )
                     else:
                         with pl.graph("c1a_reindex_reuse_attention", calendar_hash=attention_count):
@@ -765,13 +776,14 @@ def decode_decoder(
                                 layer_compressed_cache,
                                 token_to_req_indices, c1a_compressed_lens,
                                 reindex_index_cache, reindex_index_cache_scale,
-                                c1a_index_block_table, native_raw_20, native_c1a_lookup,
+                                c1a_index_block_table,
                                 reindex_pool_ids, reindex_pool_counts,
                                 reindex_index_weights_proj,
                                 topk_indices,
                                 attention_output,
                                 reindex_phys_starts, reindex_mapping, reindex_kv_splits, reindex_compact,
                                 attention_count, False,
+                                native_pages=True, native_raw=native_raw_20, native_c1a_lookup=native_c1a_lookup,
                             )
                 else:
                     indexed_layers_before = C2A_SOURCE_COUNT + 1 + (layer - 20) // 4

@@ -10,23 +10,19 @@
 """Greedy, stochastic, and rejection sampling for DeepSeek-V4.1 logits."""
 
 import os
-import sys
 from pathlib import Path
 
 import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
+from models.deepseek_v4_1_flash.sample import (
+    _parse_int_argv as _parse_int_argv,
+    validate_sample as validate_sample,
+    validate_seeded_sample as validate_seeded_sample,
+    golden_rejection_sample as golden_rejection_sample,
+)
 from config import DECODE_BATCH, DECODE_MAX_TOKENS, DECODE_SEQ, DSPARK_QUERY_WIDTH
 from config import FLASH as M
-
-
-def _parse_int_argv(name, default=None):
-    for i, tok in enumerate(sys.argv):
-        if tok == name and i + 1 < len(sys.argv):
-            return int(sys.argv[i + 1])
-        if tok.startswith(f"{name}="):
-            return int(tok.split("=", 1)[1])
-    return default
 
 
 # model config
@@ -941,71 +937,6 @@ def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixtu
     ]
 
 
-def validate_sample(tensors):
-    """Check fresh samples against the compact top-p/top-k support."""
-    import torch
-
-    logits = tensors["logits"]
-    sampled = tensors["sampled_ids"]
-    if bool(sampled[:, 1:].any()):
-        raise ValueError("Fresh sampling must zero the decision padding")
-    for row in range(logits.shape[0]):
-        token = int(sampled[row, 0])
-        temperature = float(tensors["temperatures"][row])
-        top_k = int(tensors["top_ks"][row])
-        top_p = float(tensors["top_ps"][row])
-        if token < 0 or token >= VOCAB:
-            raise ValueError(f"Invalid sampled token {token} at row {row}")
-        candidates = torch.topk(logits[row], COMPACT_TOPK, sorted=True).values
-        probabilities = torch.softmax((candidates - candidates[0]) / temperature, dim=0)
-        p_limit = int((probabilities.cumsum(0) - probabilities <= top_p).sum())
-        k_limit = min(top_k, COMPACT_TOPK) if top_k > 0 else COMPACT_TOPK
-        limit = max(1, min(k_limit, p_limit))
-        if logits[row, token] < candidates[limit - 1]:
-            raise ValueError(f"Sampled token {token} outside top-p/top-k support at row {row}")
-    print("[SAMPLE] Fresh sampling support passed.", flush=True)
-
-
-def validate_seeded_sample(tensors):
-    """Check Philox decisions on identical logits with two nonzero masses."""
-    import torch
-
-    def philox_first_word(seed, position):
-        mask = (1 << 32) - 1
-        sequence = (position * 3) & ((1 << 64) - 1)
-        counter = (0, 0, sequence & mask, sequence >> 32)
-        key = (seed & mask, (seed >> 32) & mask)
-        for _ in range(10):
-            a, b, c, d = counter
-            m0 = a * 0xD2511F53
-            m1 = c * 0xCD9E8D57
-            counter = (m1 >> 32 ^ b ^ key[0], m1 & mask,
-                       m0 >> 32 ^ d ^ key[1], m0 & mask)
-            key = ((key[0] + 0x9E3779B9) & mask, (key[1] + 0xBB67AE85) & mask)
-        return counter[0]
-
-    candidates = torch.tensor([17, 60000])
-    expected = [[], []]
-    for row in range(8, 16):
-        logits = tensors["logits"][row, candidates].double()
-        temperature = float(tensors["temperatures"][row])
-        probability = torch.softmax(logits / temperature, dim=0)
-        word = philox_first_word(int(tensors["seeds"][row]), int(tensors["positions"][row]))
-        # Fixture words lie below the quantized CDF total and away from
-        # the two-candidate probability boundary.
-        draw = word / COMPACT_SCALE
-        for order in range(2):
-            first = order
-            second = 1 - order
-            expected[order].append(int(candidates[first if draw < probability[first] else second]))
-    actual = tensors["sampled_ids"][8:16, 0].tolist()
-    # Equal input rows have the same native TopK order, which need not be
-    # sorted. Accept either consistent candidate ordering.
-    if actual not in expected:
-        raise ValueError(f"Seeded fresh sampling mismatch: got {actual}, expected one of {expected}")
-    print("[SAMPLE] Seeded stochastic decisions passed.", flush=True)
-
-
 @pl.jit(auto_scope=False)
 def sample_test(
     logits: pl.Tensor[[SAMPLE_ROWS, VOCAB], pl.FP32],
@@ -1078,21 +1009,6 @@ def build_rejection_specs(submitted_requests=DECODE_BATCH):
         TensorSpec("sampled_ids", [rows, SAMPLED_IDS_PAD], torch.int32),
         ScalarSpec("submitted_rows", torch.int32, submitted_requests * DECODE_SEQ, compile_runtime=True),
     ]
-
-
-def golden_rejection_sample(tensors):
-    """Expected raw decisions for single-token target and draft distributions."""
-    decisions = tensors["sampled_ids"]
-    decisions.zero_()
-    winners = tensors["logits"].argmax(dim=1)
-    for req, width in enumerate(tensors["active_widths"].tolist()):
-        for step in range(width):
-            row = req * DECODE_SEQ + step
-            token = winners[row]
-            decisions[row, 0] = token
-            if step < width - 1:
-                pool_row = tensors["proposals"][row, 2]
-                decisions[row, 1] = 1 if tensors["token_pool"][pool_row] == token else -1
 
 
 if __name__ == "__main__":

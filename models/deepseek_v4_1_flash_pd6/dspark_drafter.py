@@ -28,9 +28,9 @@ from decode_metadata import (
     STATE_TOKEN_WIDTH, STATE_VALID, STATE_DRAFT_WRITE_START,
 )
 from models.deepseek_v4_1_flash.rmsnorm import rms_norm
-from mega_moe import FP4_PANEL_ROWS, megamoe, use_packed_decode_weights, workspace_layout
-from expert_routed import (
-    MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+from mega_moe import (
+    FP4_PANEL_ROWS, MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
+    megamoe, use_packed_decode_weights, workspace_layout,
 )
 from models.deepseek_v4_1_flash.input_pack import pack_x_hc
 from decode_moe import (
@@ -865,7 +865,7 @@ def dspark_query(
                 hc_pre(
                     layer_residual, pre_mix, hc_attn_fn[weight_layer], hc_attn_scale[weight_layer], hc_attn_base[weight_layer],
                     attn_norm_weight[weight_layer], attn_pre, attn_post, attn_mix, attn_norm, payload, scales,
-                    64 if MOE_TOKENS <= 128 else 128,
+                    64 if MOE_TOKENS <= 128 else 128, False,
                 )
             else:
                 mega_mhc(
@@ -1075,7 +1075,7 @@ def context_norm_rope_publish(
         cos = pl.reshape(pl.set_validshape(c, WINDOW_ROW_TILE, 32), [WINDOW_ROW_TILE * 32])
         sin = pl.reshape(pl.set_validshape(s, WINDOW_ROW_TILE, 32), [WINDOW_ROW_TILE * 32])
         # Keep the two-row RoPE tile. Each encoding scope processes one whole row.
-        rounded_rows = _window_transform(raw, gamma, cos, sin, row_tile)
+        rounded_rows = _window_transform(raw, gamma, cos, sin, row_tile, WINDOW_ROW_TILE)
         packed = pl.tile.create([WINDOW_ROW_TILE * WINDOW_HEAD_DIM], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
         factors = pl.tile.create([WINDOW_ROW_TILE * 32], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
         for encode_row in pl.unroll(row_tile):

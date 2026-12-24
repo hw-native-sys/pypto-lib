@@ -11,14 +11,22 @@
 
 import pypto.language as pl
 
-import torch
 
 from config import (
     FLASH as M, STATE_CAPACITY, B_DYN, Q_START_DYN, STATE_BLOCKS_DYN, T_DYN, CMP_BLOCKS_DYN,
     COMPRESSED_CACHE_BYTES, C2A_STORAGE_ROWS,
 )
-from quant import unpack_bf16_nz
-from models.deepseek_v4_1_flash.rmsnorm import golden_rms_norm
+from models.deepseek_v4_1_flash.compressor import (
+    _c1a_publish_normalize as _c1a_publish_normalize,
+    _c1a_publish_rotate as _c1a_publish_rotate,
+    _rotate_quantize as _rotate_quantize,
+    golden_c1a_compressor as golden_c1a_compressor,
+    golden_c2a_compressor as golden_c2a_compressor,
+    golden_c1a_compressor_test as golden_c1a_compressor_test,
+    golden_c2a_state_feedback as golden_c2a_state_feedback,
+    build_c1a_compressor_specs as build_c1a_compressor_specs,
+    build_c2a_state_feedback_specs as build_c2a_state_feedback_specs,
+)
 
 
 # model config
@@ -77,59 +85,6 @@ def c1a_compressor_project(
                 value = pl.set_validshape(acc, rows, n_tile)
                 output = pl.store(value, [row, col], output)
     return output
-
-
-@pl.jit.inline(auto_scope=False)
-def _c1a_publish_normalize(
-    source: pl.Tile[[4096], pl.BF16, pl.Mem.Vec],
-    weight: pl.Tile[[512], pl.BF16, pl.Mem.Vec],
-    rows: pl.Scalar[pl.INDEX],
-):
-    with pl.reg_scope(auto_sync=False):
-        full = pl.reg.full_mask(lanes=64)
-        for row in pl.hardware_loop(rows):
-            summed = pl.reg.broadcast(0.0, lanes=64, dtype=pl.FP32)
-            # Sum squared values by segment.
-            for segment in pl.hardware_loop(8):
-                value = pl.reg.convert(pl.reg.load(source, row * 512 + segment * 64, lanes=64), dtype=pl.FP32)
-                summed = pl.reg.add(summed, pl.reg.mul(value, value, full), full)
-            sum_one = pl.reg.reduce_sum(summed, full, reassoc=True)
-            scalar_mask = pl.reg.full_mask(lanes=1)
-            mean = pl.reg.muls(sum_one, 1.0 / 512.0, scalar_mask)
-            rms = pl.reg.sqrt(pl.reg.adds(mean, 1e-6, scalar_mask), scalar_mask)
-            inverse_one = pl.reg.div(pl.reg.broadcast(1.0, lanes=1, dtype=pl.FP32), rms, scalar_mask)
-            inverse = pl.reg.broadcast(inverse_one, lanes=64, dtype=pl.FP32)
-            for segment in pl.hardware_loop(8):
-                value = pl.reg.convert(pl.reg.load(source, row * 512 + segment * 64, lanes=64), dtype=pl.FP32)
-                gain = pl.reg.convert(pl.reg.load(weight, segment * 64, lanes=64), dtype=pl.FP32)
-                value = pl.reg.mul(pl.reg.mul(value, inverse, full), gain, full)
-                bf = pl.reg.convert(value, dtype=pl.BF16, rounding="R", saturate=False)
-                _source_write = pl.reg.store(source, row * 512 + segment * 64, bf)
-    return source
-
-
-@pl.jit.inline(auto_scope=False)
-def _c1a_publish_rotate(
-    source: pl.Tile[[4096], pl.BF16, pl.Mem.Vec],
-    cosine: pl.Tile[[512], pl.FP32, pl.Mem.Vec],
-    sine: pl.Tile[[512], pl.FP32, pl.Mem.Vec],
-    rows: pl.Scalar[pl.INDEX],
-):
-    with pl.reg_scope(auto_sync=False):
-        full = pl.reg.full_mask(lanes=64)
-        lower = pl.reg.active_mask(32, lanes=64)
-        for row in pl.hardware_loop(rows):
-            value = pl.reg.convert(pl.reg.load(source, row * 512 + 448, lanes=64), dtype=pl.FP32)
-            cosv = pl.reg.load(cosine, row * 64, lanes=64)
-            sinv = pl.reg.load(sine, row * 64, lanes=64)
-            even, odd = pl.reg.dintlv(value, value, full)
-            real = pl.reg.sub(pl.reg.mul(even, cosv, lower), pl.reg.mul(odd, sinv, lower), lower)
-            imag = pl.reg.add(pl.reg.mul(even, sinv, lower), pl.reg.mul(odd, cosv, lower), lower)
-            interleaved, unused = pl.reg.intlv(real, imag, full)
-            bf = pl.reg.convert(interleaved, dtype=pl.BF16, rounding="R", saturate=False)
-            _source_write = pl.reg.store(source, row * 512 + 448, bf)
-        pl.reg.mem_bar("VST_VLD")
-    return source
 
 
 @pl.jit.inline(auto_scope=False)
@@ -522,98 +477,6 @@ def _pool_normalize(
     return (output, rotated)
 
 
-@pl.jit.inline(auto_scope=False)
-def _rotate_quantize(
-    raw: pl.Tile[[512], pl.BF16, pl.Mem.Vec],
-    cosine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
-    sine: pl.Tile[[32], pl.FP32, pl.Mem.Vec],
-):
-    packed = pl.create_tile([256], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-    factors = pl.create_tile([64], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-    scale_storage = pl.create_tile([512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-    with pl.reg_scope(auto_sync=False):
-        # Order the preceding _pool_normalize stores into raw before loading the RoPE tail.
-        pl.reg.mem_bar("VST_VLD")
-        full = pl.reg.full_mask(lanes=64)
-        lower = pl.reg.active_mask(32, lanes=64)
-        lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-        rope_bf = pl.reg.load(raw, 448, lanes=64)
-        value = pl.reg.convert(rope_bf, dtype=pl.FP32)
-        even, odd = pl.reg.dintlv(value, value, full)
-        cosv = pl.reg.gather(cosine, lane, lower)
-        sinv = pl.reg.gather(sine, lane, lower)
-        even_cos = pl.reg.mul(even, cosv, lower)
-        odd_sin = pl.reg.mul(odd, sinv, lower)
-        real = pl.reg.sub(even_cos, odd_sin, lower)
-        even_sin = pl.reg.mul(even, sinv, lower)
-        odd_cos = pl.reg.mul(odd, cosv, lower)
-        imag = pl.reg.add(even_sin, odd_cos, lower)
-        interleaved, unused = pl.reg.intlv(real, imag, full)
-        bf = pl.reg.convert(interleaved, dtype=pl.BF16, rounding="R", saturate=False)
-        _raw_written = pl.reg.store(raw, 448, bf)
-        pl.reg.mem_bar("VST_VLD")
-        for chunk in pl.hardware_loop(8):
-            bf_values = pl.reg.load(raw, chunk * 64, lanes=64)
-            values = pl.reg.convert(bf_values, dtype=pl.FP32)
-            # Unsigned BF16 magnitudes reduce in groups of sixteen.
-            magnitude_bits = pl.reg.interpret_cast(bf_values, dtype=pl.UINT16)
-            mask16 = pl.reg.full_mask(lanes=64)
-            sign_mask = pl.reg.broadcast(32767, lanes=64, dtype=pl.UINT16)
-            magnitude_bits = pl.reg.bitwise_and(magnitude_bits, sign_mask, mask16)
-            group_maximum = pl.reg.reduce_max(magnitude_bits, mask16, group_size=16)
-            repeated_maximum = pl.reg.group_broadcast(group_maximum, lanes=64)
-            bf_maximum = pl.reg.interpret_cast(repeated_maximum, dtype=pl.BF16)
-            maximum = pl.reg.convert(bf_maximum, dtype=pl.FP32)
-            raw_scale = pl.reg.muls(maximum, 1.0 / 6.0, full)
-            scale = pl.reg.maximums(raw_scale, 0.001953125, full)
-            scale = pl.reg.minimums(scale, 448.0, full)
-            stored_scale = pl.reg.convert(scale, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
-            rounded_scale = pl.reg.convert(stored_scale, dtype=pl.FP32)
-            _scale_written = pl.reg.store(scale_storage, chunk * 64, rounded_scale)
-            normalized = pl.reg.div(values, rounded_scale, full)
-            magnitude = pl.reg.abs(normalized, full)
-            codes = pl.reg.broadcast(0, lanes=64, dtype=pl.INT32)
-            # Strict E2M1 midpoint comparisons (RoundEven=false).
-            selected = pl.reg.compares(magnitude, 0.25, full, predicate="gt")
-            code_one = pl.reg.broadcast(1, lanes=64, dtype=pl.INT32)
-            codes = pl.reg.select(selected, code_one, codes)
-            selected = pl.reg.compares(magnitude, 0.75, full, predicate="gt")
-            code_two = pl.reg.broadcast(2, lanes=64, dtype=pl.INT32)
-            codes = pl.reg.select(selected, code_two, codes)
-            selected = pl.reg.compares(magnitude, 1.25, full, predicate="gt")
-            code_three = pl.reg.broadcast(3, lanes=64, dtype=pl.INT32)
-            codes = pl.reg.select(selected, code_three, codes)
-            selected = pl.reg.compares(magnitude, 1.75, full, predicate="gt")
-            code_four = pl.reg.broadcast(4, lanes=64, dtype=pl.INT32)
-            codes = pl.reg.select(selected, code_four, codes)
-            selected = pl.reg.compares(magnitude, 2.5, full, predicate="gt")
-            code_five = pl.reg.broadcast(5, lanes=64, dtype=pl.INT32)
-            codes = pl.reg.select(selected, code_five, codes)
-            selected = pl.reg.compares(magnitude, 3.5, full, predicate="gt")
-            code_six = pl.reg.broadcast(6, lanes=64, dtype=pl.INT32)
-            codes = pl.reg.select(selected, code_six, codes)
-            selected = pl.reg.compares(magnitude, 5.0, full, predicate="gt")
-            code_seven = pl.reg.broadcast(7, lanes=64, dtype=pl.INT32)
-            codes = pl.reg.select(selected, code_seven, codes)
-            bits = pl.reg.interpret_cast(normalized, dtype=pl.INT32)
-            sign_shifted = pl.reg.shift_rights(bits, 28, full)
-            sign_mask32 = pl.reg.broadcast(8, lanes=64, dtype=pl.INT32)
-            sign = pl.reg.bitwise_and(sign_shifted, sign_mask32, full)
-            codes = pl.reg.bitwise_or(codes, sign, full)
-            even_code, odd_code = pl.reg.dintlv(codes, codes, full)
-            high_nibble = pl.reg.shift_lefts(odd_code, 4, lower)
-            byte_code = pl.reg.bitwise_or(even_code, high_nibble, lower)
-            bytes8 = pl.reg.convert(byte_code, dtype=pl.INT8, saturate=False)
-            bytes8 = pl.reg.interpret_cast(bytes8, dtype=pl.UINT8)
-            _packed_written = pl.reg.store(packed, chunk * 32, bytes8, lower)
-        pl.reg.mem_bar("VST_VLD")
-        group_indices = pl.reg.shift_lefts(lane, 4, full)
-        group_scale = pl.reg.gather(scale_storage, group_indices, lower)
-        group_code = pl.reg.convert(group_scale, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
-        _factors_written = pl.reg.store(factors, 0, pl.reg.interpret_cast(group_code, dtype=pl.UINT8), lower)
-    return (packed, factors)
-
-
 @pl.jit.incore
 def _c2a_compress(
     kv_proj: pl.Tensor,
@@ -917,190 +780,6 @@ def c2a_compressor_test(
         cosine, sine, slots, cache, partition="request",
     )
     return state_cache, latent, cache
-
-
-def golden_c1a_compressor(
-    x: torch.Tensor,
-    wkv: torch.Tensor,
-    norm_weight: torch.Tensor,
-) -> torch.Tensor:
-    """Compute C1A projection with K-tile FP32 accumulation followed by RMSNorm."""
-    weight = unpack_bf16_nz(wkv).float()
-    source = x.float()
-    projected = torch.zeros((*x.shape[:-1], weight.shape[-1]), dtype=torch.float32, device=x.device)
-    for begin in range(0, x.shape[-1], C1A_PROJ_K_TILE):
-        end = begin + C1A_PROJ_K_TILE
-        projected.add_(torch.matmul(source[..., begin:end], weight[begin:end]))
-    projected = projected.to(x.dtype)
-    return golden_rms_norm(projected, norm_weight)
-
-
-def golden_c2a_compressor(
-    x: torch.Tensor,
-    query_start_loc: torch.Tensor,
-    position_ids: torch.Tensor,
-    token_to_req_indices: torch.Tensor,
-    state_block_table: torch.Tensor,
-    state_cache: torch.Tensor,
-    wkv: torch.Tensor,
-    wgate: torch.Tensor,
-    norm_weight: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute C2A compression with request-owned FP32 ring state.
-
-    Query boundaries count valid packed tokens; any tensor tail is padding.
-    Negative/out-of-range request or block indices suppress state access and
-    publication. Valid chunks contain consecutive absolute positions.
-    """
-    kv = torch.matmul(x.float(), unpack_bf16_nz(wkv).float())
-    score = torch.matmul(x.float(), unpack_bf16_nz(wgate).float())
-    latent = torch.zeros_like(kv, dtype=x.dtype)
-    publish = torch.zeros(x.shape[0], dtype=torch.bool, device=x.device)
-    blocks, capacity, width = state_cache.shape
-    if capacity < 1 or width != 2 * kv.shape[-1] or state_cache.dtype != torch.float32:
-        raise ValueError("state_cache must be FP32 [blocks, positive capacity, 2 * head_dim]")
-    head_dim = kv.shape[-1]
-    for request in range(state_block_table.shape[0]):
-        start = int(query_start_loc[request])
-        end = min(int(query_start_loc[request + 1]), x.shape[0])
-        block = int(state_block_table[request, 0])
-        if start >= end or not 0 <= block < blocks:
-            continue
-        for token in range(start, end):
-            position = int(position_ids[token])
-            if int(token_to_req_indices[token]) != request or position < 0:
-                continue
-            if position % 2:
-                if token > start:
-                    previous_kv, previous_score = kv[token - 1], score[token - 1]
-                else:
-                    previous = state_cache[block, (position - 1) % capacity]
-                    previous_kv, previous_score = previous[:head_dim], previous[head_dim:]
-                pair_kv = torch.stack((previous_kv, kv[token]))
-                pair_score = torch.stack((previous_score, score[token]))
-                pooled = (pair_kv * pair_score.softmax(dim=0)).sum(dim=0)
-                latent[token] = golden_rms_norm(pooled.to(x.dtype), norm_weight)
-                publish[token] = True
-        for token in range(max(start, end - capacity), end):
-            position = int(position_ids[token])
-            if int(token_to_req_indices[token]) == request and position >= 0:
-                state_cache[block, position % capacity, :head_dim] = kv[token]
-                state_cache[block, position % capacity, head_dim:] = score[token]
-    return latent, publish
-
-
-def _golden_compressor_cache(values, *, round_to_even):
-    from qkv_proj_rope import golden_rope_tail
-    from quant import pack_quantized_cache, quantize_mxfp4_cache
-
-    published = values["slots"] >= 0
-    rotated = golden_rope_tail(values["latent"][published], values["cosine"][published], values["sine"][published])
-    payload, factors = quantize_mxfp4_cache(rotated, 16, "e4m3", round_to_even=round_to_even)
-    flat = values["cache"].view(-1, COMPRESSED_CACHE_BYTES)
-    flat[values["slots"][published]] = pack_quantized_cache(payload, factors)
-
-
-def golden_c1a_compressor_test(values):
-    """Project, normalize, and publish the active C1A rows."""
-    active = int(values["num_tokens"])
-    latent = golden_c1a_compressor(values["x"][:active], values["weight"], values["norm_weight"])
-    values["latent"][:active].copy_(latent)
-    _golden_compressor_cache(values, round_to_even=True)
-
-
-def golden_c2a_state_feedback(values, *, start_position, accepted):
-    """Publish the C2A fixture and check the retained speculative predecessor."""
-    from quant import pack_bf16_nz
-
-    weight = pack_bf16_nz(torch.eye(HEAD_DIM, dtype=torch.bfloat16))
-    gate = torch.zeros_like(weight)
-    latent, _publish = golden_c2a_compressor(
-        values["kv"].bfloat16(), values["query_starts"], values["positions"],
-        values["request_ids"], values["state_blocks"].unsqueeze(1), values["state_cache"],
-        weight, gate, values["norm_weight"],
-    )
-    values["latent"].copy_(latent)
-    _golden_compressor_cache(values, round_to_even=False)
-
-    next_position = start_position + accepted
-    if next_position % 2:
-        block = int(values["state_blocks"][0])
-        predecessor = next_position - 1
-        retained = values["state_cache"][block, predecessor % STATE_CAPACITY]
-        accepted_row = accepted - 1
-        required = torch.cat((values["kv"][accepted_row], values["score"][accepted_row]))
-        if not torch.equal(retained, required):
-            raise ValueError(f"Golden state cache did not retain accepted predecessor position {predecessor}")
-
-
-def build_c1a_compressor_specs():
-    """Build two projection tiles, skipped slots, and padded output rows."""
-    from golden import ScalarSpec, TensorSpec
-    from quant import pack_bf16_nz
-
-    generator = torch.Generator().manual_seed(41)
-    active = C1A_PROJ_M_TILE + 1
-    capacity = active + 7
-    x = torch.randn(capacity, D, generator=generator).bfloat16()
-    weight = torch.randn(D, HEAD_DIM, generator=generator).mul_(D ** -0.5).bfloat16()
-    positions = torch.arange(capacity, dtype=torch.float32) + 127
-    frequencies = 10000 ** (-torch.arange(0, ROPE_DIM, 2, dtype=torch.float32) / ROPE_DIM)
-    angles = positions[:, None] * frequencies
-    slots = torch.full((capacity,), -1, dtype=torch.int64)
-    slots[:active] = torch.arange(127, 127 + active)
-    slots[::7] = -1
-    return [
-        TensorSpec("x", [capacity, D], torch.bfloat16, init_value=x),
-        TensorSpec("weight", [D, HEAD_DIM], torch.bfloat16, init_value=pack_bf16_nz(weight)),
-        TensorSpec("norm_weight", [HEAD_DIM], torch.bfloat16, init_value=1.0),
-        TensorSpec("cosine", [capacity, ROPE_DIM // 2], torch.float32, init_value=angles.cos()),
-        TensorSpec("sine", [capacity, ROPE_DIM // 2], torch.float32, init_value=angles.sin()),
-        TensorSpec("slots", [capacity], torch.int64, init_value=slots),
-        TensorSpec("latent", [capacity, HEAD_DIM], torch.bfloat16, init_value=0.0),
-        TensorSpec("cache", [2, 128, 1, COMPRESSED_CACHE_BYTES], torch.uint8, init_value=173),
-        ScalarSpec("num_tokens", torch.int32, active),
-    ]
-
-
-def build_c2a_state_feedback_specs(start_position):
-    """Build the C2A speculative prefix and packed-cache fixtures."""
-    from golden import TensorSpec
-
-    generator = torch.Generator().manual_seed(42)
-    kv = (torch.randint(0, 2, (8, HEAD_DIM), generator=generator) * 2 - 1).float()
-    positions = torch.full((8,), -1, dtype=torch.int32)
-    positions[:6] = torch.arange(start_position, start_position + 6)
-    request_ids = torch.tensor([0] * 6 + [-1] * 2, dtype=torch.int32)
-    query_starts = torch.tensor([0] + [6] * 15, dtype=torch.int32)
-    state_blocks = torch.tensor([1] + [-1] * 7, dtype=torch.int32)
-    state = torch.full((3, STATE_CAPACITY, STATE_WIDTH), 0.25)
-    state[1].zero_()
-    state[2].fill_(0.75)
-    state[1, (start_position - 1) % STATE_CAPACITY, :HEAD_DIM] = 1.0
-    slots = torch.full((8,), -1, dtype=torch.int64)
-    pages = (3, 1, 0, 2)
-    for token in range(6):
-        position = start_position + token
-        if position % 2:
-            logical = position // 2
-            page = pages[logical // C2A_STORAGE_ROWS % len(pages)]
-            slots[token] = page * C2A_STORAGE_ROWS + logical % C2A_STORAGE_ROWS
-
-    return [
-        TensorSpec("kv", [8, HEAD_DIM], torch.float32, init_value=kv),
-        TensorSpec("score", [8, HEAD_DIM], torch.float32, init_value=0.0),
-        TensorSpec("positions", [8], torch.int32, init_value=positions),
-        TensorSpec("request_ids", [8], torch.int32, init_value=request_ids),
-        TensorSpec("query_starts", [16], torch.int32, init_value=query_starts),
-        TensorSpec("state_blocks", [8], torch.int32, init_value=state_blocks),
-        TensorSpec("slots", [8], torch.int64, init_value=slots),
-        TensorSpec("norm_weight", [HEAD_DIM], torch.bfloat16, init_value=1.0),
-        TensorSpec("cosine", [8, ROPE_DIM // 2], torch.float32, init_value=1.0),
-        TensorSpec("sine", [8, ROPE_DIM // 2], torch.float32, init_value=0.0),
-        TensorSpec("state_cache", [3, STATE_CAPACITY, STATE_WIDTH], torch.float32, init_value=state),
-        TensorSpec("latent", [8, HEAD_DIM], torch.bfloat16, init_value=0.0),
-        TensorSpec("cache", [4, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], torch.uint8, init_value=173),
-    ]
 
 
 if __name__ == "__main__":

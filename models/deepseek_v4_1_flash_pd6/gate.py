@@ -14,8 +14,8 @@ from pathlib import Path
 
 import pypto.language as pl
 import torch
-import torch.nn.functional as F
 
+from models.deepseek_v4_1_flash.gate import mxfp8_activation_value_compare, quantize_expert_input
 from config import FLASH as M
 
 from config import MOE_TOKENS, EP_SIZE, N_LOCAL_EXPERTS
@@ -42,12 +42,8 @@ GATE_REPLAY_M_TILE = 32
 GATE_REPLAY_N_TILE = 192
 GATE_REPLAY_MAX_ROWS = 512
 T_PAD = ((T + GATE_M_TILE - 1) // GATE_M_TILE) * GATE_M_TILE
-QUANT_TILE = 256
-QUANT_TASK_TILE = QUANT_TILE
-assert D % QUANT_TASK_TILE == 0
 MX_GROUP = 32
 MX_SCALE_GROUPS = D // MX_GROUP
-QUANT_WORKER_TILE = 24 if T > 80 else 64
 TOPK_PAD = 8
 SORT_PAD = TOPK_PAD * 2
 
@@ -78,40 +74,6 @@ def _mega_gate(
     clear_tail: pl.Scalar[pl.INT32],
 ) -> None:
     ...
-
-
-@pl.jit.inline
-def gather_routing_bias(
-    source: pl.Tensor,
-    row_ids: pl.Tensor,
-    output: pl.Tensor,
-    ready: pl.Scalar[pl.TASK_ID],
-    n_experts: pl.constexpr,
-    refresh_row_ids: pl.constexpr = False,
-):
-    """Gather token routing biases or copy one broadcast expert vector."""
-    source_rows = pl.tensor.dim(source, 0) // n_experts
-    output_rows = pl.tensor.dim(output, 0) // n_experts
-    source_matrix = pl.reshape(source, [source_rows, n_experts])
-    output_matrix = pl.reshape(output, [output_rows, n_experts])
-    workers = pl.min(output_rows, pl.system.available_aiv_count())
-    for worker in pl.spmd(workers, name_hint="gate_bias_gather", deps=[ready]):
-        if refresh_row_ids:
-            if source_rows > 1:
-                pl.system.cacheinvalid()
-        for row in pl.range(worker, output_rows, workers):
-            source_row = pl.cast(0, pl.INT32)
-            if source_rows > 1:
-                source_row = pl.read(row_ids, [row])
-            for column in pl.range(0, n_experts, 32):
-                valid_columns = pl.min(32, n_experts - column)
-                if source_row >= 0 and source_row < source_rows:
-                    value = pl.load(source_matrix, [source_row, column], [1, 32], valid_shape=[1, valid_columns])
-                    pl.store(value, [row, column], output_matrix)
-                else:
-                    zero = pl.tile.full([1, 32], dtype=pl.FP32, value=0.0)
-                    pl.store(pl.set_validshape(zero, 1, valid_columns), [row, column], output_matrix)
-    return output
 
 
 @pl.jit.inline(auto_scope=False)
@@ -341,145 +303,6 @@ def _gate_select_routes(
             raw_scores, gate_bias, indices, weights, active_tokens, topk, columns, experts, clear_tail,
         )
     return indices, weights
-
-
-@pl.jit.incore
-def _gate_quant_vf(
-    x: pl.Tensor,
-    payload: pl.Out[pl.Tensor],
-    scales: pl.Out[pl.Tensor],
-) -> tuple[pl.Tensor, pl.Tensor]:
-    """Quantize normalized input into group-32 FP8 and MX_A_ZZ scale bytes."""
-    rows = pl.tensor.dim(x, 0)
-    width = pl.tensor.dim(x, 1)
-    chunks = width // QUANT_TILE
-    worker = pl.tile.get_block_idx()
-    workers = pl.tile.get_block_num()
-    iterations = ((rows // GATE_M_TILE) * chunks + workers - 1 - worker) // workers
-    for iteration in pl.range(iterations):
-        block = worker + iteration * workers
-        row = block // chunks * GATE_M_TILE
-        column = block % chunks * QUANT_TILE
-        source = pl.load(x, [row, column], [GATE_M_TILE, QUANT_TILE], target_memory=pl.Mem.Vec)
-        source = pl.reshape(source, [GATE_M_TILE * QUANT_TILE])
-        quantized = pl.create_tile([GATE_M_TILE * QUANT_TILE], dtype=pl.INT8, target_memory=pl.Mem.Vec)
-        scale_pairs = pl.create_tile([128], dtype=pl.UINT16, target_memory=pl.Mem.Vec)
-        with pl.reg_scope(auto_sync=False):
-            full = pl.reg.full_mask(lanes=64)
-            lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
-            first_group = pl.reg.broadcast(0, lanes=64, dtype=pl.UINT32)
-            second_group = pl.reg.broadcast(32, lanes=64, dtype=pl.UINT32)
-            one_pair = pl.reg.active_mask(1, lanes=128)
-            floor = pl.reg.broadcast(1e-4, lanes=64, dtype=pl.FP32)
-            lower = pl.reg.broadcast(-448.0, lanes=64, dtype=pl.FP32)
-            upper = pl.reg.broadcast(448.0, lanes=64, dtype=pl.FP32)
-            bit16 = pl.reg.broadcast(16, lanes=64, dtype=pl.UINT32)
-            bit8 = pl.reg.broadcast(8, lanes=64, dtype=pl.UINT32)
-            bit4 = pl.reg.broadcast(4, lanes=64, dtype=pl.UINT32)
-            bit2 = pl.reg.broadcast(2, lanes=64, dtype=pl.UINT32)
-            bit1 = pl.reg.broadcast(1, lanes=64, dtype=pl.UINT32)
-            index16 = pl.reg.bitwise_xor(lane, bit16, full)
-            index8 = pl.reg.bitwise_xor(lane, bit8, full)
-            index4 = pl.reg.bitwise_xor(lane, bit4, full)
-            index2 = pl.reg.bitwise_xor(lane, bit2, full)
-            index1 = pl.reg.bitwise_xor(lane, bit1, full)
-            for local in pl.hardware_loop(GATE_M_TILE):
-                for segment in pl.hardware_loop(QUANT_TILE // 64):
-                    offset = local * QUANT_TILE + segment * 64
-                    raw = pl.reg.load(source, offset, lanes=64)
-                    value = pl.reg.convert(raw, dtype=pl.FP32)
-                    maximum = pl.reg.abs(value, full)
-                    shuffled = pl.reg.gather_lanes(maximum, index16)
-                    maximum = pl.reg.maximum(maximum, shuffled, full)
-                    shuffled = pl.reg.gather_lanes(maximum, index8)
-                    maximum = pl.reg.maximum(maximum, shuffled, full)
-                    shuffled = pl.reg.gather_lanes(maximum, index4)
-                    maximum = pl.reg.maximum(maximum, shuffled, full)
-                    shuffled = pl.reg.gather_lanes(maximum, index2)
-                    maximum = pl.reg.maximum(maximum, shuffled, full)
-                    shuffled = pl.reg.gather_lanes(maximum, index1)
-                    maximum = pl.reg.maximum(maximum, shuffled, full)
-                    maximum = pl.reg.maximum(maximum, floor, full)
-                    maximum = pl.reg.muls(maximum, 1.0 / 448.0, full)
-                    bits = pl.reg.interpret_cast(maximum, dtype=pl.INT32)
-                    exponent = pl.reg.adds(bits, 8388607, full)
-                    exponent = pl.reg.shift_rights(exponent, 23, full)
-                    divisor_bits = pl.reg.shift_lefts(exponent, 23, full)
-                    divisor = pl.reg.interpret_cast(divisor_bits, dtype=pl.FP32)
-                    value = pl.reg.div(value, divisor, full)
-                    value = pl.reg.maximum(value, lower, full)
-                    value = pl.reg.minimum(value, upper, full)
-                    value = pl.reg.convert(value, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
-                    payload_bytes = pl.reg.interpret_cast(value, dtype=pl.INT8)
-                    _payload_written = pl.reg.store(quantized, offset, payload_bytes, full)
-                    even_code = pl.reg.gather_lanes(exponent, first_group)
-                    odd_code = pl.reg.gather_lanes(exponent, second_group)
-                    odd_code = pl.reg.shift_lefts(odd_code, 8, full)
-                    pair = pl.reg.bitwise_or(even_code, odd_code, full)
-                    pair_position = segment * GATE_M_TILE + local
-                    pair_halves = pl.reg.interpret_cast(pair, dtype=pl.UINT16)
-                    scalar_pair = pl.reg.reduce_max(pair_halves, one_pair)
-                    _scale_written = pl.reg.store(scale_pairs, pair_position, scalar_pair)
-            # Complete the vector loads and stores at the VF boundary.
-            pl.reg.mem_bar("VV_ALL")
-        quantized = pl.reshape(quantized, [GATE_M_TILE, QUANT_TILE])
-        quantized = pl.reinterpret_view(quantized, pl.FP8E4M3FN)
-        pl.store(quantized, [row, column], payload)
-        scale_pairs = pl.reshape(scale_pairs, [1, 128])
-        scale_prefix = pl.tile.slice(scale_pairs, [1, GATE_M_TILE * (QUANT_TILE // 64)], [0, 0])
-        scale_prefix = pl.reinterpret_view(scale_prefix, pl.UINT8)
-        packed = pl.reinterpret_view(scale_prefix, pl.FP8E8M0)
-        scale_column = row * (width // MX_GROUP) + (column // MX_GROUP) * GATE_M_TILE
-        pl.store(packed, [0, scale_column], scales)
-        pl.system.barrier(pipe=pl.PipeType.ALL)
-    return payload, scales
-
-
-
-
-def golden_gate_reference(
-    x: torch.Tensor,
-    weight: torch.Tensor,
-    correction_bias: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute sqrt-softplus routing, with bias affecting selection only."""
-    scores = F.softplus(F.linear(x.float(), weight.to(torch.bfloat16).float()) / M.gate_temperature).sqrt()
-    bias = correction_bias.float().reshape(-1, weight.shape[0])[:x.shape[0]]
-    indices = (scores + bias).topk(M.num_experts_per_tok, dim=-1).indices
-    weights = scores.gather(-1, indices)
-    weights = weights / (weights.sum(dim=-1, keepdim=True) + 1e-20)
-    return weights * M.routed_scaling_factor, indices.to(torch.int32)
-
-
-def prepare_routing_bias(text_bias, vision_bias, image_mask, capacity):
-    """Flatten per-layer token biases in encoder input order, padding with text bias."""
-    if text_bias.ndim not in (1, 2) or text_bias.shape != vision_bias.shape:
-        raise ValueError("text and vision biases must have matching [experts] or [layers, experts] shapes")
-    if text_bias.dtype != torch.float32 or vision_bias.dtype != torch.float32:
-        raise ValueError("routing biases must have FP32 dtype")
-    if text_bias.device.type != "cpu" or vision_bias.device.type != "cpu":
-        raise ValueError("routing bias preparation requires CPU weights")
-    mask = torch.as_tensor(image_mask, device="cpu")
-    if mask.ndim != 1 or mask.dtype != torch.bool:
-        raise ValueError("image_mask must be a one-dimensional boolean sequence")
-    if type(capacity) is not int or capacity < max(1, mask.numel()):
-        raise ValueError("capacity must be a positive integer covering the image mask")
-    padded_mask = torch.zeros(capacity, dtype=torch.bool)
-    padded_mask[:mask.numel()] = mask
-    text = text_bias.reshape(-1, 1, text_bias.shape[-1])
-    vision = vision_bias.reshape_as(text)
-    return torch.where(padded_mask[None, :, None], vision, text).flatten().contiguous()
-
-
-@pl.jit.inline
-def quantize_expert_input(
-    xg_buf: pl.Tensor[[T_PAD, D], pl.BF16],
-    x_norm_mx: pl.Tensor[[T_PAD, D], pl.FP8E4M3FN],
-    x_norm_scale: pl.Tensor[[1, T_PAD * MX_SCALE_GROUPS], pl.FP8E8M0],
-):
-    with pl.spmd(pl.min((T_PAD // GATE_M_TILE) * (D // QUANT_TASK_TILE), QUANT_WORKER_TILE), name_hint="x_norm_mx_quant"):
-        x_norm_mx, x_norm_scale = _gate_quant_vf(xg_buf, x_norm_mx, x_norm_scale)
-    return x_norm_mx, x_norm_scale
 
 
 def _decode_gate_tile(capacity: int, n_experts: int) -> tuple[int, int, int]:
@@ -1082,34 +905,6 @@ def gate_indices_compare(
         f"gate_indices_compare(score_atol={score_atol},score_rtol={score_rtol})"
     )
     return cmp
-
-
-def mxfp8_activation_value_compare(actual, expected, *, actual_outputs, expected_outputs, **kwargs):
-    """Compare MXFP8 activations by dequantised value, not by non-unique bytes.
-
-    quant_mx may scale the payload and the E8M0 scale by the same power of two
-    while keeping the dequantised value identical, so the V4.1 gate cannot reuse
-    the V4 dual-bitwise comparison.
-    """
-    import torch
-
-    from quant import decode_e8m0, unpack_mx_a_scale
-
-    def decode(outputs, payload_name):
-        payload = outputs[payload_name].cpu().float()
-        scale_bytes = outputs["x_norm_scale"].cpu().contiguous().view(torch.uint8)
-        scale = unpack_mx_a_scale(scale_bytes.reshape(T_PAD, MX_SCALE_GROUPS))
-        scale = decode_e8m0(scale).repeat_interleave(MX_GROUP, dim=-1)
-        return payload * scale
-
-    actual_value = decode(actual_outputs, "x_norm_mx")
-    expected_value = decode(expected_outputs, "x_norm_mx")
-    from golden import ratio_allclose
-
-    check = ratio_allclose(atol=2e-3, rtol=2e-3, max_error_ratio=0.0, max_show=8)
-    return check(
-        actual_value, expected_value, actual_outputs=actual_outputs, expected_outputs=expected_outputs, **kwargs,
-    )
 
 
 def _prefill_weights_compare(actual, expected, *, inputs, rtol, atol, **kwargs):

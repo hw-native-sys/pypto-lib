@@ -30,6 +30,7 @@ from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES,
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
+from sparse_graph import score_sparse_reindex as native_score_sparse_reindex
 from flashmla import decode_mla
 from models.deepseek_v4_1_flash.o_proj import o_proj
 
@@ -87,7 +88,10 @@ def decode_c1a_reindex(
     kv_splits: pl.Tensor,
     compact: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    is_first: pl.constexpr = True,
+    is_first: pl.constexpr,
+    native_pages: pl.constexpr,
+    native_raw: pl.Tensor,
+    native_c1a_lookup: pl.Tensor,
 ):
     """Run native QKV, planned sparse reindex attention, and O projection."""
     tokens = pl.tensor.dim(payload, 0)
@@ -103,15 +107,22 @@ def decode_c1a_reindex(
         projected_query, rope_cos, rope_sin, index_query, index_query_scale, num_tokens,
     )
     project_index_weights(x_norm, index_weights_proj, index_weights, num_tokens)
-    score_sparse_reindex(
-        index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
-        index_block_table, request_ids, compressed_lens, pool_block_ids, pool_block_counts,
-        phys_starts, mapping, kv_splits, compact, topk_indices, num_tokens, is_first,
-    )
+    if native_pages:
+        native_score_sparse_reindex(
+            index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
+            index_block_table, request_ids, compressed_lens, pool_block_ids, pool_block_counts,
+            phys_starts, mapping, kv_splits, native_raw, native_c1a_lookup, compact, topk_indices, num_tokens, is_first,
+        )
+    else:
+        score_sparse_reindex(
+            index_query, index_query_scale, index_weights, index_cache, index_cache_scale,
+            index_block_table, request_ids, compressed_lens, pool_block_ids, pool_block_counts,
+            phys_starts, mapping, kv_splits, compact, topk_indices, num_tokens, is_first,
+        )
 
     attn_payload, attn_scales = decode_mla(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
+        attn_sink, qkv_rope_table, qkv_positions, num_tokens, INDEX_TOPK,
     )
     o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
@@ -218,6 +229,8 @@ def l2_decode_c1a_reindex(
         index_block_table, index_cache,
         clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, num_tokens,
     )
+    # PyPTO specializes all tensor parameters before pruning the native branch.
+    # Bind the existing private buffers for this fixture without allocating native pages.
     if validate_reuse:
         # First pass builds compacted NZ KV using negated query RoPE and head weights so the
         # reuse pass must score the real query/weights against compact rather than pass-1 state.
@@ -233,6 +246,7 @@ def l2_decode_c1a_reindex(
             compressed_cache, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table,
             clean_pool_ids, clean_pool_counts, index_weights_proj, warmup_topk, warmup_out,
             phys_starts, mapping, kv_splits, compact, num_tokens, True,
+            native_pages=False, native_raw=index_cache, native_c1a_lookup=index_block_table,
         )
         decode_c1a_reindex(
             x_norm, payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
@@ -240,6 +254,7 @@ def l2_decode_c1a_reindex(
             compressed_cache, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table,
             clean_pool_ids, clean_pool_counts, index_weights_proj, topk_indices, output,
             phys_starts, mapping, kv_splits, compact, num_tokens, False,
+            native_pages=False, native_raw=index_cache, native_c1a_lookup=index_block_table,
         )
     else:
         decode_c1a_reindex(
@@ -248,6 +263,7 @@ def l2_decode_c1a_reindex(
             compressed_cache, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table,
             clean_pool_ids, clean_pool_counts, index_weights_proj, topk_indices, output,
             phys_starts, mapping, kv_splits, compact, num_tokens, True,
+            native_pages=False, native_raw=index_cache, native_c1a_lookup=index_block_table,
         )
 
 

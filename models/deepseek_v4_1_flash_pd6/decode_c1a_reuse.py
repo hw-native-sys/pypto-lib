@@ -79,7 +79,7 @@ def decode_c1a_reuse(
 
     attn_payload, attn_scales = decode_mla(
         query, window_indices, window_cache, compressed_indices, compressed_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
+        attn_sink, qkv_rope_table, qkv_positions, num_tokens, INDEX_TOPK,
     )
     o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,

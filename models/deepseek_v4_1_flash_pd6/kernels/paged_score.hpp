@@ -62,7 +62,70 @@ __aicore__ inline PagedMQARequestInfo make_paged_mqa_request(uint32_t q, uint32_
     };
 }
 
-template <uint32_t kNumQTokensPerBlock, uint32_t kSplitKV, uint32_t kPageSizeValue, uint32_t kNumHeads>
+// Input pages are leased by the caller. The private table owns all MLA row IDs.
+template <uint32_t Rows, bool kNative>
+struct PageSource {
+    __gm__ uint32_t* history;
+    __gm__ uint32_t* complete;
+    uint32_t history_width;
+    uint64_t raw_base;
+    uint64_t raw_stride;
+
+    // Private-only callers have no raw-page arguments in their ABI.
+    static __aicore__ PageSource bind(__gm__ int64_t* args) {
+        if constexpr (kNative) {
+            return {data<uint32_t>(args, 10), data<uint32_t>(args, 11),
+                    static_cast<uint32_t>(reinterpret_cast<__gm__ Tensor*>(args[10])->strides[0]),
+                    reinterpret_cast<uintptr_t>(data<uint8_t>(args, 9)),
+                    static_cast<uint64_t>(reinterpret_cast<__gm__ Tensor*>(args[9])->strides[0])};
+        }
+        return {};
+    }
+
+    struct Page {
+        uint32_t id;
+        bool native;
+    };
+    struct Batch {
+        Page first;
+        uint32_t count;
+        uint32_t gap;
+    };
+    struct Address {
+        uint64_t k, s, dk, ds;
+    };
+    __aicore__ Page page(uint32_t row, __gm__ uint32_t* target, uint32_t width, uint32_t col) const {
+        if constexpr (kNative) {
+            if (col < complete[row])
+                return {history[static_cast<uint64_t>(row) * history_width + col], true};
+        }
+        return {target[static_cast<uint64_t>(row) * width + col], false};
+    }
+    __aicore__ Batch batch(uint32_t row, __gm__ uint32_t* target, uint32_t width,
+                           uint32_t col, uint32_t end) const {
+        const Page a = page(row, target, width, col);
+        // A singleton after the native/private boundary must not start a shifted pair.
+        if ((col & 1u) || col + 1 >= end) return {a, 1, 0};
+        const Page b = page(row, target, width, col + 1);
+        if (a.native != b.native) return {a, 1, 0};
+        if (a.id > b.id) return {b, 2, a.id - b.id};
+        return {a, 2, b.id - a.id};
+    }
+    __aicore__ bool reverse(uint32_t row, __gm__ uint32_t* target, uint32_t width, uint32_t col) const {
+        const Page a = page(row, target, width, col);
+        const Page b = page(row, target, width, col + 1);
+        return a.native == b.native && a.id > b.id;
+    }
+    __aicore__ Address address(Page p, uint64_t k, uint64_t s, uint64_t dk, uint64_t ds) const {
+        if (p.native) {
+            const uint64_t base = raw_base + p.id * raw_stride;
+            return {base + Rows * 320u, base + Rows * 384u, raw_stride, raw_stride};
+        }
+        return {k + p.id * dk, s + p.id * ds, dk, ds};
+    }
+};
+
+template <uint32_t kNumQTokensPerBlock, uint32_t kSplitKV, uint32_t kPageSizeValue, uint32_t kNumHeads, bool kNative>
 struct PagedMQALogitsScheduler {
     static constexpr uint32_t kPageSize = kPageSizeValue;
 
@@ -73,6 +136,7 @@ struct PagedMQALogitsScheduler {
     uint32_t block_table_row_stride;
     uint64_t kv_page_stride_bytes;
     uint64_t sf_page_stride_bytes;
+    PageSource<kPageSize, kNative> pages;
     uint32_t q_token_idx;
     uint32_t kv_split_idx;
     uint32_t end_q_token_idx;
@@ -81,10 +145,10 @@ struct PagedMQALogitsScheduler {
     uint32_t current_q_block_idx = 0;
 
     __aicore__ PagedMQALogitsScheduler(
-        uint32_t core_id, uint32_t num_q_tokens,
+        uint32_t core_id, uint32_t workers, uint32_t num_q_tokens,
         __gm__ uint32_t* context_lens, __gm__ uint32_t* indices,
         __gm__ uint32_t* metadata, __gm__ uint32_t* block_table,
-        uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes, uint64_t sf_page_stride_bytes
+        uint32_t block_table_row_stride, uint64_t kv_page_stride_bytes, uint64_t sf_page_stride_bytes, PageSource<kPageSize, kNative> split_pages
     ):
         num_q_tokens(num_q_tokens),
         context_lens(context_lens),
@@ -92,12 +156,15 @@ struct PagedMQALogitsScheduler {
         block_table(block_table),
         block_table_row_stride(block_table_row_stride),
         kv_page_stride_bytes(kv_page_stride_bytes),
-        sf_page_stride_bytes(sf_page_stride_bytes) {
-        const uint32_t metadata_idx = core_id * 2;
+        sf_page_stride_bytes(sf_page_stride_bytes), pages(split_pages) {
+        // The metadata producer always emits 32 ranges. Assign consecutive
+        // ranges to the available MIX workers, retaining all original boundaries on a full device.
+        const uint32_t metadata_idx = 2 * (core_id * kNumAICores / workers);
+        const uint32_t next = 2 * ((core_id + 1) * kNumAICores / workers);
         q_token_idx = metadata[metadata_idx];
         kv_split_idx = metadata[metadata_idx + 1];
-        end_q_token_idx = metadata[metadata_idx + 2];
-        end_kv_split_idx = metadata[metadata_idx + 3];
+        end_q_token_idx = metadata[next];
+        end_kv_split_idx = metadata[next + 1];
         if (!done())
             request = make_paged_mqa_request<kNumQTokensPerBlock>(q_token_idx, num_q_tokens, context_lens, indices);
     }
@@ -146,28 +213,17 @@ struct PagedMQALogitsScheduler {
         const uint32_t offset = get_kv_token_offset(kv_token_base, split_idx);
         return offset < request.context_len ? min(kSplitKV, request.context_len - offset) : 0;
     }
-    __aicore__ uint32_t get_physical_page(uint32_t kv_token_base, uint32_t split_idx, uint32_t compact_page) const {
-        const uint32_t logical_page_idx = get_kv_token_offset(kv_token_base, split_idx) / kPageSize + compact_page;
-        return block_table[static_cast<uint64_t>(indices[request.q_token_start]) * block_table_row_stride +
-                           logical_page_idx];
+
+    __aicore__ auto route(uint32_t base, uint32_t split, uint32_t i, uint32_t n) const {
+        const uint32_t first = get_kv_token_offset(base, split) / kPageSize;
+        return pages.batch(indices[request.q_token_start], block_table, block_table_row_stride,
+                           first + i, first + n);
     }
-    // Adjacent logical pages start at the smaller physical page; AIV restores reversed pairs.
-    __aicore__ uint32_t get_physical_page_batch(uint32_t kv_token_base, uint32_t split_idx, uint32_t compact_page,
-                                                uint32_t num_pages, uint32_t& first_page,
-                                                uint32_t& page_gap) const {
-        const uint32_t num_batch = min(2u, num_pages - compact_page);
-        const uint32_t page0 = get_physical_page(kv_token_base, split_idx, compact_page);
-        const uint32_t page1 = num_batch == 2 ? get_physical_page(kv_token_base, split_idx, compact_page + 1) : page0;
-        first_page = min(page0, page1);
-        page_gap = page0 > page1 ? page0 - page1 : page1 - page0;
-        return num_batch;
+    __aicore__ bool reversed(uint32_t base, uint32_t split, uint32_t i) const {
+        const uint32_t first = get_kv_token_offset(base, split) / kPageSize;
+        return pages.reverse(indices[request.q_token_start], block_table, block_table_row_stride, first + i);
     }
-    __aicore__ uint64_t get_sf_page_offset_bytes(uint32_t physical_page) const {
-        return physical_page * sf_page_stride_bytes;
-    }
-    __aicore__ uint64_t get_kv_page_offset_bytes(uint32_t physical_page) const {
-        return physical_page * kv_page_stride_bytes;
-    }
+
 };
 
 } // namespace deep_gemm
@@ -638,15 +694,16 @@ __aicore__ inline void mqa_logits_core_impl(
                     const asc_load_l2_cache_mode kv_load_hint = scheduler.has_multiple_q_blocks()
                         ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
                     const uint32_t num_pages = ceil_div(actual_kv, kPageSize);
-                    for (uint32_t compact_page = 0; compact_page < num_pages; compact_page += 2) {
-                        uint32_t first_page, page_gap;
-                        const uint32_t num_batch = scheduler.get_physical_page_batch(kv_token_base, kv_split_idx, compact_page, num_pages, first_page, page_gap);
-                        const auto page_src = kv_t + scheduler.get_kv_page_offset_bytes(first_page);
+                    for (uint32_t compact_page = 0; compact_page < num_pages;) {
+                        const auto batch = scheduler.route(kv_token_base, kv_split_idx, compact_page, num_pages);
+                        auto page_src = kv_t;
+                        const auto addr = scheduler.pages.address(batch.first, kv_t.addr, 0, scheduler.kv_page_stride_bytes, 0);
+                        page_src.addr = addr.k;
                         const auto page_dst = l1kv[kv_stage_idx].offset_bytes(compact_page * kPageSize * 32u);
                         const uint32_t valid_rows = min(kPageSize, actual_kv - compact_page * kPageSize);
                         copy_gm_to_l1<kUseAscendKVLayout>(page_dst, page_src, valid_rows, kHeadDim, kv_load_hint,
-                                                          num_batch, kPageSize,
-                                                          page_gap * scheduler.kv_page_stride_bytes);
+                                                          batch.count, kPageSize, batch.gap * addr.dk);
+                        compact_page += batch.count;
                     }
                 } else {
                     const gm_ptr<int16_t, Major::MN> sf_kv_t(scheduler.get_kv_sf_stride(), reinterpret_cast<uintptr_t>(sf_kv));
@@ -742,15 +799,14 @@ __aicore__ inline void mqa_logits_core_impl(
                 const asc_load_l2_cache_mode sf_load_hint = sf_scheduler.has_multiple_q_blocks()
                     ? asc_load_l2_cache_mode::NORMAL_LAST_VICTIM : asc_load_l2_cache_mode::NOTALLOC_KEEP;
                 asc_sync_wait(PIPE_MTE3, PIPE_MTE2, static_cast<event_t>(kSFLoadEventIdx + sf_stage_idx));
-                for (uint32_t compact_page = 0; compact_page < num_pages; compact_page += 2) {
-                    uint32_t first_page, page_gap;
-                    const uint32_t num_batch = sf_scheduler.get_physical_page_batch(
-                        sf_kv_token_base, kv_split_idx, compact_page, num_pages, first_page, page_gap);
-                    const auto sf_page_src = reinterpret_cast<__gm__ int16_t*>(
-                        reinterpret_cast<uintptr_t>(sf_kv) + sf_scheduler.get_sf_page_offset_bytes(first_page));
+                for (uint32_t compact_page = 0; compact_page < num_pages;) {
+                    const auto batch = sf_scheduler.route(sf_kv_token_base, kv_split_idx, compact_page, num_pages);
+                    const auto addr = sf_scheduler.pages.address(batch.first, 0, reinterpret_cast<uintptr_t>(sf_kv),
+                                                                 0, sf_scheduler.sf_page_stride_bytes);
+                    const auto sf_page_src = reinterpret_cast<__gm__ int16_t*>(addr.s);
                     copy_gm_to_ub(ub_sf_kv[sf_stage_idx].ptr() + compact_page * kPageSize * kSFPairs,
-                        sf_page_src, num_batch, kPageSize * kSFPairs,
-                        page_gap * sf_scheduler.sf_page_stride_bytes, sf_load_hint);
+                        sf_page_src, batch.count, kPageSize * kSFPairs, batch.gap * addr.ds, sf_load_hint);
+                    compact_page += batch.count;
                 }
                 asc_sync_notify(PIPE_MTE2, PIPE_V, static_cast<event_t>(kSFLoadEventIdx + sf_stage_idx));
             }
@@ -838,9 +894,7 @@ __aicore__ inline void mqa_logits_core_impl(
                 if constexpr (kIsPaged) {
                     const uint32_t num_pages = ceil_div(actual_kv, kPageSize);
                     for (uint32_t compact_page = 0; compact_page + 1 < num_pages; compact_page += 2) {
-                        const uint32_t physical_page = scheduler.get_physical_page(kv_token_base, kv_split_idx, compact_page);
-                        const uint32_t partner_physical_page = scheduler.get_physical_page(kv_token_base, kv_split_idx, compact_page + 1);
-                        reversed_pairs |= static_cast<uint32_t>(physical_page > partner_physical_page)
+                        reversed_pairs |= static_cast<uint32_t>(scheduler.reversed(kv_token_base, kv_split_idx, compact_page))
                                           << (compact_page / 2);
                     }
                 }
@@ -930,29 +984,31 @@ __aicore__ inline void mqa_logits_core_impl(
 } // namespace deep_gemm
 
 namespace {
-template <uint32_t kPageRows, bool kEmitBlockMax>
+template <uint32_t kPageRows, bool kEmitBlockMax, bool kNative>
 __aicore__ inline void score_pages(__gm__ int64_t* args, uint32_t active,
                                   uint32_t core_id, uint32_t subblock_id) {
     using namespace deep_gemm;
     auto key = reinterpret_cast<__gm__ Tensor*>(args[3]);
     auto scale = reinterpret_cast<__gm__ Tensor*>(args[4]);
     auto table = reinterpret_cast<__gm__ Tensor*>(args[5]);
-    auto output = reinterpret_cast<__gm__ Tensor*>(args[9]);
+    constexpr uint32_t out = kNative ? 12 : 9;
+    auto output = reinterpret_cast<__gm__ Tensor*>(args[out]);
     constexpr uint32_t heads = 32, dim = 128, split = 512, mad_m = 64;
     const auto make_scheduler = [&](uint32_t id) __aicore__ {
-        return PagedMQALogitsScheduler<8 * mad_m / heads, split, kPageRows, heads>(
-            id, active, data<uint32_t>(args, 7), data<uint32_t>(args, 6),
+        return PagedMQALogitsScheduler<8 * mad_m / heads, split, kPageRows, heads, kNative>(
+            id, get_block_num(args), active, data<uint32_t>(args, 7), data<uint32_t>(args, 6),
             data<uint32_t>(args, 8), data<uint32_t>(args, 5), table->strides[0],
-            key->strides[0], scale->strides[0]);
+            key->strides[0], scale->strides[0],
+            PageSource<kPageRows, kNative>::bind(args));
     };
     const gm_ptr<uint8_t, Major::K> q(dim / 2, reinterpret_cast<uintptr_t>(data<uint8_t>(args, 0)));
     const gm_ptr<uint8_t, Major::K> kv(dim / 2, reinterpret_cast<uintptr_t>(data<uint8_t>(args, 3)));
     const gm_ptr<bfloat16_t, Major::K> weights(heads, reinterpret_cast<uintptr_t>(data<bfloat16_t>(args, 2)));
-    const gm_ptr<bfloat16_t, Major::K> logits(output->strides[0], reinterpret_cast<uintptr_t>(data<bfloat16_t>(args, 9)));
-    const auto block_output = kEmitBlockMax ? reinterpret_cast<__gm__ Tensor*>(args[10]) : nullptr;
+    const gm_ptr<bfloat16_t, Major::K> logits(output->strides[0], reinterpret_cast<uintptr_t>(data<bfloat16_t>(args, out)));
+    const auto block_output = kEmitBlockMax ? reinterpret_cast<__gm__ Tensor*>(args[out + 1]) : nullptr;
     const gm_ptr<bfloat16_t, Major::K> block_scores(
         kEmitBlockMax ? block_output->strides[0] : 0,
-        kEmitBlockMax ? reinterpret_cast<uintptr_t>(data<bfloat16_t>(args, 10)) : 0);
+        kEmitBlockMax ? reinterpret_cast<uintptr_t>(data<bfloat16_t>(args, out + 1)) : 0);
     mqa_logits_core_impl<true, heads, dim, split, mad_m, 2, 2, 4, 3, 3, kPageRows, false, kEmitBlockMax>(
         q, kv, reinterpret_cast<__gm__ int16_t*>(data<uint8_t>(args, 1)),
         reinterpret_cast<__gm__ int16_t*>(data<uint8_t>(args, 4)),
@@ -960,11 +1016,13 @@ __aicore__ inline void score_pages(__gm__ int64_t* args, uint32_t active,
 }
 }
 
-template <bool kEmitBlockMax>
+template <bool kEmitBlockMax, bool kNative = false>
 static __aicore__ __attribute__((noinline)) void score(__gm__ int64_t* args) {
     using namespace deep_gemm;
     auto key = reinterpret_cast<__gm__ Tensor*>(args[3]);
-    const uint32_t active = args[kEmitBlockMax ? 12 : 10];
+    // The private score ABI places active before mode, the other three place it last.
+    constexpr uint32_t active_slot = kNative ? (kEmitBlockMax ? 15 : 14) : (kEmitBlockMax ? 12 : 10);
+    const uint32_t active = args[active_slot];
     const uint32_t core_id = get_block_idx(args);
     uint32_t subblock_id = 0;
 #if defined(__DAV_VEC__)
@@ -986,8 +1044,8 @@ static __aicore__ __attribute__((noinline)) void score(__gm__ int64_t* args) {
 #endif
     const uint64_t saved_ctrl = get_ctrl();
     asc_init();
-    if (key->shapes[1] == 64) score_pages<64, kEmitBlockMax>(args, active, core_id, subblock_id);
-    else score_pages<128, kEmitBlockMax>(args, active, core_id, subblock_id);
+    if (key->shapes[1] == 64) score_pages<64, kEmitBlockMax, kNative>(args, active, core_id, subblock_id);
+    else score_pages<128, kEmitBlockMax, kNative>(args, active, core_id, subblock_id);
     // Consume free pipeline slots before the persistent runtime reuses the core.
 #if defined(__DAV_CUBE__)
     wait_flags<PIPE_M, PIPE_MTE1, 2>();

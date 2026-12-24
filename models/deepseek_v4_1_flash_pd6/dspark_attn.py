@@ -24,10 +24,9 @@ from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
 from qkv_proj_rope import (
-    DECODE_ROPE_ROWS_DYN, NATIVE_WEIGHT_BYTES, decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
+    DECODE_ROPE_ROWS_DYN, NATIVE_WEIGHT_BYTES, decode_qkv_fixture_names, prepare_decode_qkv_specs,
 )
-from flashmla import decode_mla
-from models.deepseek_v4_1_flash.o_proj import o_proj
+from decode_swa import decode_swa as dspark_attn
 
 
 # model config
@@ -43,45 +42,6 @@ O_GROUP_IN = FLASH.num_attention_heads * HEAD_DIM // FLASH.o_groups
 O_LORA = FLASH.o_lora_rank
 Q_LORA = FLASH.q_lora_rank
 ROPE_DIM = FLASH.qk_rope_head_dim
-
-
-@pl.jit.inline(auto_scope=False)
-def dspark_attn(
-    payload: pl.Tensor[[T_DYN, D], pl.FP8E4M3FN],
-    scales: pl.Tensor,
-    wqkv: pl.Tensor[[NATIVE_WEIGHT_BYTES], pl.UINT8],
-    kv_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
-    attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
-    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
-    rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
-    qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
-    qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
-    window_slots: pl.Tensor[[T_DYN], pl.INT32],
-    window_indices: pl.Tensor[[T_DYN, DSPARK_SWA_INDEX_WIDTH], pl.INT32],
-    window_cache: pl.InOut[pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8]],
-    output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
-    num_tokens: pl.Scalar[pl.INT32],
-):
-    """Run native QKV, sparse attention and O projection."""
-    tokens = pl.tensor.dim(payload, 0)
-    q = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    qkv_proj(
-        payload, scales, kv_norm_weight, wqkv, qkv_rope_table, qkv_positions,
-        window_slots, window_cache, tokens, q,
-    )
-    attn_payload, attn_scales = decode_mla(
-        q, window_indices, window_cache, window_indices, window_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, 0,
-    )
-
-    o_proj(
-        attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
-    )
-    return output
 
 
 @pl.jit(auto_scope=False)

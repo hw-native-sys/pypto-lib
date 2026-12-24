@@ -34,6 +34,7 @@ from qkv_proj_rope import (
 )
 from decode_indexer import decode_c2a_indexer, prepare_score_metadata, project_index_weights
 from lightning_indexer import pack_projected_index_query
+from full_index import decode_c2a_indexer as native_decode_c2a_indexer
 from flashmla import decode_mla
 from models.deepseek_v4_1_flash.o_proj import o_proj
 
@@ -102,6 +103,10 @@ def decode_c2a_full(
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
+    native_pages: pl.constexpr,
+    native_raw: pl.Tensor,
+    native_history: pl.Tensor,
+    native_complete: pl.Tensor,
 ):
     """Run native QKV, sparse attention and O projection."""
     metadata = prepare_score_metadata(token_to_req_indices, compressed_lens, num_tokens)
@@ -132,16 +137,24 @@ def decode_c2a_full(
         compressed_rope_cos, compressed_rope_sin, compressed_slots, compressed_cache, partition="request",
     )
 
-    decode_c2a_indexer(
-        index_query, index_query_scale, index_weights, latent, index_wk, index_norm_weight,
-        compressed_rope_cos, compressed_rope_sin,
-        compressed_slots, index_cache, index_cache_scale, index_block_table, token_to_req_indices,
-        compressed_lens, metadata, topk_indices, num_tokens,
-    )
+    if native_pages:
+        native_decode_c2a_indexer(
+            index_query, index_query_scale, index_weights, latent, index_wk, index_norm_weight,
+            compressed_rope_cos, compressed_rope_sin,
+            compressed_slots, index_cache, index_cache_scale, index_block_table, token_to_req_indices,
+            compressed_lens, metadata, native_raw, native_history, native_complete, topk_indices, num_tokens,
+        )
+    else:
+        decode_c2a_indexer(
+            index_query, index_query_scale, index_weights, latent, index_wk, index_norm_weight,
+            compressed_rope_cos, compressed_rope_sin,
+            compressed_slots, index_cache, index_cache_scale, index_block_table, token_to_req_indices,
+            compressed_lens, metadata, topk_indices, num_tokens,
+        )
 
     attn_payload, attn_scales = decode_mla(
         projected_query, window_indices, window_cache, topk_indices, compressed_cache,
-        attn_sink, rope_cos, rope_sin, num_tokens, INDEX_TOPK,
+        attn_sink, qkv_rope_table, qkv_positions, num_tokens, INDEX_TOPK,
     )
     o_proj(
         attn_payload, attn_scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill=False,
@@ -224,6 +237,8 @@ def l2_decode_c2a_full(
         next_residual, next_pre_mix, next_post_mix, next_residual_mix,
         x_norm, payload, scales,
     )
+    # PyPTO specializes all tensor parameters before pruning the native branch.
+    # Bind the existing private buffers for this fixture without allocating native pages.
     decode_c2a_full(
         x_norm, payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
         rope_cos, rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
@@ -232,6 +247,8 @@ def l2_decode_c2a_full(
         compressor_wgate, query_start_loc, state_block_table, state_cache, compressor_norm_weight,
         compressed_slots, index_wk, index_norm_weight, index_weights_proj, topk_indices, output,
         num_tokens,
+        native_pages=False, native_raw=index_cache, native_history=index_block_table,
+        native_complete=compressed_lens,
     )
 
 
