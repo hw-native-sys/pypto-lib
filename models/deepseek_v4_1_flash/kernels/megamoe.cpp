@@ -3402,7 +3402,8 @@ __aicore__ __attribute__((always_inline)) inline void aiv1_epilogue_comm(
                         const uint32_t raw = aux_raw + buf * (L0BSizeBytes / 2);
                         wait<PIPE_V, PIPE_MTE2>(kAuxRawEmpty, buf);
 #ifdef __DAV_VEC__
-                        cann_weights::load_routed_panel<BLOCK_K>(raw, weights.l1.data, weights.l1_up.data, true,
+                        cann_weights::load_routed_panel<BLOCK_K>(
+                            raw, weights.l1.data, weights.l1_up.data, true, /*native_w13=*/false,
                             epi.expert.local_expert_idx, k, n, epi.task_idx % num_n_blocks, block * BLOCK_K,
                             asc_load_l2_cache_mode::NOTALLOC_KEEP);
 #endif
