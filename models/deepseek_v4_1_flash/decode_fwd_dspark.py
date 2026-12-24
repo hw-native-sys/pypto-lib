@@ -41,7 +41,7 @@ import decode_fwd as target_fwd
 import dspark_drafter as draft
 import markov
 import decode_metadata as state_ops
-from decode_fwd import _decode_fwd_impl
+from decode_fwd import decode_fwd, _decode_fwd_impl
 from engram import (
     ENGRAM_STORAGE,
     ENGRAM_GROUP_SIZE, ENGRAM_HISTORY,
@@ -161,82 +161,23 @@ DRAFT_MOE_WORKSPACE_BYTES = draft.MOE_WORKSPACE_BYTES
 
 
 @pl.jit.inline(auto_scope=False)
-def _decode_fwd_dspark_step(
-    slot_ids: pl.Tensor, generations: pl.Tensor, wqkv: pl.Tensor, wqkv_indexed: pl.Tensor, draft_wqkv: pl.Tensor,
-    target_embedding_weight: pl.Tensor, target_window_table: pl.Tensor, target_c2a_table: pl.Tensor, target_c1a_table: pl.Tensor,
-    engram_token_map: pl.Tensor, engram_multipliers: pl.Tensor, engram_primes: pl.Tensor, engram_offsets: pl.Tensor,
-    engram_window_payload: pld.DistributedTensor,
-    engram_scales: pl.Tensor, engram_payload: pl.Tensor,
-    engram_scales_layer14: pl.Tensor, engram_payload_layer14: pl.Tensor, native_engram: pl.constexpr,
-    engram_wkv: pl.Tensor, engram_wkv_scale: pl.Tensor, engram_weight: pl.Tensor,
-    hc_attn_fn: pl.Tensor, hc_attn_scale: pl.Tensor, hc_attn_base: pl.Tensor, attn_norm_weight: pl.Tensor, kv_norm_weight: pl.Tensor, attn_sink: pl.Tensor,
-    wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor, qkv_rope_tables: pl.Tensor,
-    c2a_index_block_table: pl.Tensor, c1a_index_block_table: pl.Tensor, c2a_compressor_wkv: pl.Tensor, c2a_compressor_wgate: pl.Tensor,
-    c1a_compressor_wkv: pl.Tensor, state_block_table: pl.Tensor, compressor_norm_weight: pl.Tensor,
-    index_wk: pl.Tensor, index_norm_weight: pl.Tensor, index_weights_proj: pl.Tensor,
-    hc_ffn_fn: pl.Tensor, hc_ffn_scale: pl.Tensor, hc_ffn_base: pl.Tensor, ffn_norm_weight: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
-    routed_w1: pl.Tensor, routed_w1_scale: pl.Tensor, routed_w2: pl.Tensor, routed_w2_scale: pl.Tensor, routed_w3: pl.Tensor, routed_w3_scale: pl.Tensor,
-    shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor, shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor, shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
-    local_moe_tokens: pl.Scalar[pl.INT32], local_attn_tokens: pl.Scalar[pl.INT32],
-    final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor,
-    sampling_temperatures: pl.Tensor, sampling_top_ps: pl.Tensor, sampling_seeds: pl.Tensor,
-    draft_table: pl.Tensor, draft_rope_table: pl.Tensor,
-    draft_main_proj_weight: pl.Tensor, draft_main_proj_scale: pl.Tensor, draft_main_norm_weight: pl.Tensor, draft_embedding_weight: pl.Tensor,
-    draft_hc_attn_fn: pl.Tensor, draft_hc_attn_scale: pl.Tensor, draft_hc_attn_base: pl.Tensor, draft_attn_norm_weight: pl.Tensor,
-    draft_wkv: pl.Tensor, draft_wkv_scale: pl.Tensor, draft_kv_norm_weight: pl.Tensor, draft_attn_sink: pl.Tensor,
-    draft_wo_a: pl.Tensor, draft_wo_a_scale: pl.Tensor, draft_wo_b: pl.Tensor, draft_wo_b_scale: pl.Tensor,
-    draft_hc_ffn_fn: pl.Tensor, draft_hc_ffn_scale: pl.Tensor, draft_hc_ffn_base: pl.Tensor, draft_ffn_norm_weight: pl.Tensor,
-    draft_gate_weight: pl.Tensor, draft_correction_bias: pl.Tensor,
-    draft_routed_w1: pl.Tensor, draft_routed_w1_scale: pl.Tensor, draft_routed_w2: pl.Tensor, draft_routed_w2_scale: pl.Tensor,
-    draft_routed_w3: pl.Tensor, draft_routed_w3_scale: pl.Tensor,
-    draft_shared_w1: pl.Tensor, draft_shared_w1_scale: pl.Tensor, draft_shared_w2: pl.Tensor, draft_shared_w2_scale: pl.Tensor,
-    draft_shared_w3: pl.Tensor, draft_shared_w3_scale: pl.Tensor,
-    markov_final_norm_weight: pl.Tensor, markov_lm_head_weight: pl.Tensor,
+def dspark_prepare_target(
+    local_batch: pl.Scalar[pl.INDEX], draft_x_hc: pl.Tensor, draft_pre_mix: pl.Tensor, draft_head_hidden: pl.Tensor,
+    markov_final_norm_weight: pl.Tensor, markov_lm_head_weight: pl.Tensor, proposal_row_indices: pl.Tensor,
+    markov_hidden_window: pld.DistributedTensor, markov_hidden_done: pld.DistributedTensor,
+    markov_logits_window: pld.DistributedTensor, markov_logits_done: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], markov_initial: pl.Tensor, first_query_positions: pl.Tensor,
     markov_markov_w1: pl.Tensor, markov_markov_w2: pl.Tensor, markov_confidence_weight: pl.Tensor,
-    target_fwd_moe_workspace: pld.DistributedTensor, draft_moe_workspace: pld.DistributedTensor,
-    markov_hidden_window: pld.DistributedTensor, markov_hidden_done: pld.DistributedTensor, markov_logits_window: pld.DistributedTensor, markov_logits_done: pld.DistributedTensor,
-    sampling_hidden_window: pld.DistributedTensor, sampling_hidden_done: pld.DistributedTensor, sampling_logits_window: pld.DistributedTensor, sampling_logits_done: pld.DistributedTensor,
-    state_tokens: pl.Tensor, state_meta: pl.Tensor,
-    mtp_token_ids_pool: pl.Tensor, mtp_confidence_pool: pl.Tensor, mtp_logprobs_index_pool: pl.Tensor, mtp_logprobs_pool: pl.Tensor,
-    window_cache_pool: pl.Tensor, compressed_cache_pool: pl.Tensor, index_cache_pool: pl.Tensor, index_cache_scale_pool: pl.Tensor,
-    state_cache_pool: pl.Tensor, draft_window_cache: pl.Tensor,
-    active_widths: pl.Tensor, x_hc: pl.Tensor, pre_mix: pl.Tensor, position_ids: pl.Tensor, request_ids: pl.Tensor,
-    window_slots: pl.Tensor, window_indices: pl.Tensor, c2a_slots: pl.Tensor, c1a_slots: pl.Tensor, query_starts: pl.Tensor,
-    target_hidden_padded: pl.Tensor, target_sampled_ids: pl.Tensor, accepted_ids: pl.Tensor, accepted_counts: pl.Tensor,
-    num_sampled: pl.Tensor, last_sampled: pl.Tensor, anchor_ids: pl.Tensor, first_query_positions: pl.Tensor,
-    context_slots: pl.Tensor, context_rope_cos: pl.Tensor, context_rope_sin: pl.Tensor, query_rope_cos: pl.Tensor, query_rope_sin: pl.Tensor,
-    draft_head_hidden: pl.Tensor, draft_ids: pl.Tensor, confidences: pl.Tensor, committed: pl.Tensor,
-    rank: pl.Scalar[pl.INT32],
-) -> None:
-    attn_tokens = pl.max(0, pl.min(local_attn_tokens, MAX_TOKEN))
-    local_batch = (attn_tokens + DECODE_SEQ - 1) // DECODE_SEQ
-
-    # Propose the current draft block.
-    proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
-    draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.BF16)
-    draft_pre_mix = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT], dtype=pl.FP32)
-    markov_initial = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
-    markov_offsets = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
-    markov_slots = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
-    markov_stopped = pl.create_tensor([DECODE_BATCH], dtype=pl.INT8)
-    proposal_owner = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
-    dspark_query(
-        slot_ids, generations, state_tokens, state_meta, draft_table, draft_rope_table,
-        anchor_ids, first_query_positions, proposal_row_indices,
-        markov_initial,
-        markov_offsets, markov_slots, markov_stopped, proposal_owner,
-        draft_embedding_weight, draft_hc_attn_fn, draft_hc_attn_scale, draft_hc_attn_base,
-        draft_attn_norm_weight,
-        draft_wqkv,
-        draft_kv_norm_weight, draft_attn_sink, draft_wo_a, draft_wo_a_scale,
-        draft_wo_b, draft_wo_b_scale, draft_window_cache, draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base,
-        draft_ffn_norm_weight, draft_gate_weight, draft_correction_bias, draft_routed_w1, draft_routed_w1_scale,
-        draft_routed_w2, draft_routed_w2_scale, draft_routed_w3, draft_routed_w3_scale, draft_shared_w1,
-        draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale,
-        draft_x_hc, draft_pre_mix, draft_moe_workspace, rank, local_batch,
-        # Reuse the device slot IDs as placeholders for disabled EPLB and acceptance control.
-        slot_ids, slot_ids, use_eplb=False,
-    )
+    sampling_temperatures: pl.Tensor, sampling_top_ps: pl.Tensor, sampling_seeds: pl.Tensor,
+    markov_offsets: pl.Tensor, markov_slots: pl.Tensor, markov_stopped: pl.Tensor, draft_ids: pl.Tensor,
+    confidences: pl.Tensor, mtp_token_ids_pool: pl.Tensor, mtp_confidence_pool: pl.Tensor,
+    mtp_logprobs_index_pool: pl.Tensor, mtp_logprobs_pool: pl.Tensor, target_embedding_weight: pl.Tensor,
+    target_window_table: pl.Tensor, target_c2a_table: pl.Tensor, target_c1a_table: pl.Tensor, slot_ids: pl.Tensor,
+    generations: pl.Tensor, state_tokens: pl.Tensor, state_meta: pl.Tensor, proposal_owner: pl.Tensor,
+    committed: pl.Tensor, active_widths: pl.Tensor, attn_tokens: pl.Scalar[pl.INDEX], engram_token_map: pl.Tensor,
+    engram_multipliers: pl.Tensor, engram_primes: pl.Tensor, engram_offsets: pl.Tensor,
+):
+    """Sample draft tokens and prepare target rows and Engram IDs for verification."""
     draft_tokens = local_batch * DSPARK_QUERY_WIDTH
     markov_hidden = draft_x_hc[:DRAFT_TOKEN, :, :]
     markov_pre_mix = draft_pre_mix[:DRAFT_TOKEN, :]
@@ -292,47 +233,30 @@ def _decode_fwd_dspark_step(
         engram_token_map, engram_multipliers, engram_primes, engram_offsets,
         DECODE_SEQ, MAX_TOKEN, MAX_TOKEN_PADDED, STATE_OPS_STATE_TOKEN_WIDTH, STATE_ENGRAM_HISTORY_START,
     )
-
-    # Verify the draft block with the target model.
-    moe_tokens = pl.cast(pl.max(0, pl.min(local_moe_tokens, MAX_TOKEN)), pl.INT32)
-    local_target_hidden_padded = pl.create_tensor([MAX_TOKEN_PADDED, TARGET_FWD_DSPARK_MAIN_IN], dtype=pl.BF16)
-    qkv_rope_tables.bind_dynamic(1, TARGET_FWD_ROPE_ROWS_DYN)
-    window_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_ORI_BLOCKS_DYN)
-    compressed_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_CMP_BLOCKS_DYN)
-    index_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_INDEX_BLOCKS_DYN)
-    index_cache_scale_pool.bind_dynamic(0, TARGET_FWD_FWD_INDEX_BLOCKS_DYN)
-    c2a_index_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
-    c2a_index_block_table.bind_dynamic(1, TARGET_FWD_FWD_C2A_TABLE_DYN)
-    c1a_index_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
-    c1a_index_block_table.bind_dynamic(1, TARGET_FWD_FWD_C1A_TABLE_DYN)
-    state_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
-    state_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_STATE_BLOCKS_DYN)
-    draft_table.bind_dynamic(2, STATE_OPS_TABLE_DYN)
-    draft_rope_table.bind_dynamic(0, STATE_OPS_ROPE_ROWS_DYN)
-    _decode_fwd_impl(
-        engram_ids, engram_window_payload,
-        engram_scales, engram_payload, engram_scales_layer14, engram_payload_layer14, native_engram,
-        engram_wkv, engram_wkv_scale, engram_weight,
-        wqkv, wqkv_indexed,
-        local_x_hc, local_pre_mix, local_target_hidden_padded, hc_attn_fn,
-        hc_attn_scale, hc_attn_base, attn_norm_weight,
-        kv_norm_weight,
-        attn_sink, wo_a, wo_a_scale, wo_b,
-        qkv_rope_tables, local_window_slots, local_window_indices[:MAX_TOKEN, :],
-        window_cache_pool, compressed_cache_pool, local_request_ids, local_position_ids,
-        index_cache_pool, index_cache_scale_pool, c2a_index_block_table, c1a_index_block_table,
-        c2a_compressor_wkv, c2a_compressor_wgate, c1a_compressor_wkv, local_query_starts,
-        state_block_table, state_cache_pool, compressor_norm_weight, local_c2a_slots,
-        local_c1a_slots, index_wk, index_norm_weight,
-        index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
-        ffn_norm_weight, gate_weight, correction_bias, routed_w1,
-        routed_w2, routed_w3, shared_w1, shared_w2,
-        shared_w3, target_fwd_moe_workspace, moe_tokens, pl.cast(attn_tokens, pl.INT32), rank,
-        wo_b_scale,
-        routed_w1_scale, routed_w2_scale, routed_w3_scale,
-        shared_w1_scale, shared_w2_scale, shared_w3_scale,
-        slot_ids, slot_ids, pl.cast(MAX_TOKEN, pl.INDEX), use_eplb=False,
+    return (
+        local_x_hc, local_pre_mix, local_position_ids, local_request_ids, local_window_slots, local_window_indices,
+        local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices, proposals,
+        local_sampling_positions, engram_ids,
     )
+
+
+@pl.jit.inline(auto_scope=False)
+def dspark_sample_target(
+    local_x_hc: pl.Tensor, local_pre_mix: pl.Tensor, local_target_hidden_padded: pl.Tensor,
+    moe_tokens: pl.Scalar[pl.INT32], local_position_ids: pl.Tensor, local_request_ids: pl.Tensor,
+    local_window_slots: pl.Tensor, local_window_indices: pl.Tensor, local_c2a_slots: pl.Tensor,
+    local_c1a_slots: pl.Tensor, local_query_starts: pl.Tensor, x_hc: pl.Tensor, pre_mix: pl.Tensor,
+    target_hidden_padded: pl.Tensor, position_ids: pl.Tensor, request_ids: pl.Tensor, window_slots: pl.Tensor,
+    window_indices: pl.Tensor, c2a_slots: pl.Tensor, c1a_slots: pl.Tensor, query_starts: pl.Tensor,
+    final_norm_weight: pl.Tensor, lm_head_weight: pl.Tensor, sample_row_indices: pl.Tensor,
+    sampling_hidden_window: pld.DistributedTensor, sampling_hidden_done: pld.DistributedTensor,
+    sampling_logits_window: pld.DistributedTensor, sampling_logits_done: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32], proposals: pl.Tensor, active_widths: pl.Tensor, sampling_temperatures: pl.Tensor,
+    sampling_top_ps: pl.Tensor, sampling_seeds: pl.Tensor, local_sampling_positions: pl.Tensor,
+    mtp_token_ids_pool: pl.Tensor, mtp_logprobs_index_pool: pl.Tensor, mtp_logprobs_pool: pl.Tensor,
+    target_sampled_ids: pl.Tensor,
+):
+    """Publish target state and sample the verified rows against the draft pool."""
     decode_publish(
         local_x_hc, local_pre_mix, local_target_hidden_padded, moe_tokens,
         local_position_ids, local_request_ids, local_window_slots, local_window_indices,
@@ -358,32 +282,6 @@ def _decode_fwd_dspark_step(
         # LM head expansion and zero padding both leave the low two bytes clear.
         lm_head_logits=True,
     )
-    target_hidden = decode_accept(
-        slot_ids, generations, active_widths, target_sampled_ids,
-        state_tokens, state_meta, accepted_ids, accepted_counts,
-        num_sampled, last_sampled, anchor_ids, first_query_positions,
-        local_target_hidden_padded, draft_table, draft_rope_table,
-        context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
-        slot_ids, use_accept_control=False,
-    )
-
-    # Write draft KV for the accepted context.
-    decode_dspark_kv(
-        target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
-        attn_tokens, context_slots, context_rope_cos, context_rope_sin,
-        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
-        DRAFT_WEIGHT_BANK_SIZE,
-    )
-    if LM_HEAD_TP_SIZE > 1:
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):
-            anchor = pl.read(accepted_counts, [0])
-            zero = pl.cast(0, pl.INT32)
-            for peer in pl.range(LM_HEAD_TP_SIZE):
-                pl.write(sampling_hidden_done, [peer, 0], zero)
-                pl.write(sampling_logits_done, [peer, 0], zero)
-                pl.write(markov_hidden_done, [peer, 0], zero)
-                pl.write(markov_logits_done, [peer, 0], zero)
-            pl.write(accepted_counts, [0], anchor)
 
 
 @pl.jit(auto_scope=False)
@@ -543,50 +441,123 @@ def l2_decode_fwd_dspark(
     committed: pl.Out[pl.Tensor[[DECODE_BATCH], pl.INT32]],
     rank: pl.Scalar[pl.INT32],
 ) -> None:
-    _decode_fwd_dspark_step(
-        slot_ids, generations, wqkv, wqkv_indexed, draft_wqkv,
-        target_embedding_weight, target_window_table, target_c2a_table, target_c1a_table,
-        engram_token_map, engram_multipliers, engram_primes, engram_offsets,
-        engram_payload, slot_ids, slot_ids, slot_ids, slot_ids, False,
-        engram_wkv, engram_wkv_scale, engram_weight,
-        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, kv_norm_weight, attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale, qkv_rope_tables,
-        c2a_index_block_table, c1a_index_block_table, c2a_compressor_wkv, c2a_compressor_wgate,
-        c1a_compressor_wkv, state_block_table, compressor_norm_weight,
-        index_wk, index_norm_weight, index_weights_proj,
-        hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight, gate_weight, correction_bias,
-        routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
-        shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-        local_moe_tokens, local_attn_tokens, final_norm_weight, lm_head_weight,
-        sampling_temperatures, sampling_top_ps, sampling_seeds,
-        draft_table, draft_rope_table,
-        draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight, draft_embedding_weight,
-        draft_hc_attn_fn, draft_hc_attn_scale, draft_hc_attn_base, draft_attn_norm_weight,
-        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_attn_sink,
-        draft_wo_a, draft_wo_a_scale, draft_wo_b, draft_wo_b_scale,
-        draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base, draft_ffn_norm_weight,
-        draft_gate_weight, draft_correction_bias,
-        draft_routed_w1, draft_routed_w1_scale, draft_routed_w2, draft_routed_w2_scale,
-        draft_routed_w3, draft_routed_w3_scale,
-        draft_shared_w1, draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale,
-        draft_shared_w3, draft_shared_w3_scale,
-        markov_final_norm_weight, markov_lm_head_weight,
-        markov_markov_w1, markov_markov_w2, markov_confidence_weight,
-        target_fwd_moe_workspace, draft_moe_workspace,
-        markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
-        sampling_hidden_window, sampling_hidden_done, sampling_logits_window, sampling_logits_done,
-        state_tokens, state_meta,
-        mtp_token_ids_pool, mtp_confidence_pool, mtp_logprobs_index_pool, mtp_logprobs_pool,
-        window_cache_pool, compressed_cache_pool, index_cache_pool, index_cache_scale_pool,
-        state_cache_pool, draft_window_cache,
-        active_widths, x_hc, pre_mix, position_ids, request_ids,
-        window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
-        target_hidden_padded, target_sampled_ids, accepted_ids, accepted_counts,
-        num_sampled, last_sampled, anchor_ids, first_query_positions,
-        context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
-        draft_head_hidden, draft_ids, confidences, committed,
-        rank,
+    attn_tokens = pl.max(0, pl.min(local_attn_tokens, MAX_TOKEN))
+    local_batch = (attn_tokens + DECODE_SEQ - 1) // DECODE_SEQ
+
+    # Propose the current draft block.
+    proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
+    draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.BF16)
+    draft_pre_mix = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT], dtype=pl.FP32)
+    markov_initial = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_offsets = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_slots = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_stopped = pl.create_tensor([DECODE_BATCH], dtype=pl.INT8)
+    proposal_owner = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    dspark_query(
+        slot_ids, generations, state_tokens, state_meta, draft_table, draft_rope_table,
+        anchor_ids, first_query_positions, proposal_row_indices,
+        markov_initial,
+        markov_offsets, markov_slots, markov_stopped, proposal_owner,
+        draft_embedding_weight, draft_hc_attn_fn, draft_hc_attn_scale, draft_hc_attn_base,
+        draft_attn_norm_weight,
+        draft_wqkv,
+        draft_kv_norm_weight, draft_attn_sink, draft_wo_a, draft_wo_a_scale,
+        draft_wo_b, draft_wo_b_scale, draft_window_cache, draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base,
+        draft_ffn_norm_weight, draft_gate_weight, draft_correction_bias, draft_routed_w1, draft_routed_w1_scale,
+        draft_routed_w2, draft_routed_w2_scale, draft_routed_w3, draft_routed_w3_scale, draft_shared_w1,
+        draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale,
+        draft_x_hc, draft_pre_mix, draft_moe_workspace, rank, local_batch,
+        # Reuse the device slot IDs as placeholders for disabled EPLB and acceptance control.
+        slot_ids, slot_ids, use_eplb=False,
     )
+    (
+        local_x_hc, local_pre_mix, local_position_ids, local_request_ids, local_window_slots, local_window_indices,
+        local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices, proposals,
+        local_sampling_positions, engram_ids,
+    ) = dspark_prepare_target(
+        local_batch, draft_x_hc, draft_pre_mix, draft_head_hidden, markov_final_norm_weight, markov_lm_head_weight,
+        proposal_row_indices, markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
+        rank, markov_initial, first_query_positions, markov_markov_w1, markov_markov_w2, markov_confidence_weight,
+        sampling_temperatures, sampling_top_ps, sampling_seeds, markov_offsets, markov_slots, markov_stopped,
+        draft_ids, confidences, mtp_token_ids_pool, mtp_confidence_pool, mtp_logprobs_index_pool, mtp_logprobs_pool,
+        target_embedding_weight, target_window_table, target_c2a_table, target_c1a_table, slot_ids, generations,
+        state_tokens, state_meta, proposal_owner, committed, active_widths, attn_tokens, engram_token_map,
+        engram_multipliers, engram_primes, engram_offsets,
+    )
+
+    # Verify the draft block with the target model.
+    moe_tokens = pl.cast(pl.max(0, pl.min(local_moe_tokens, MAX_TOKEN)), pl.INT32)
+    local_target_hidden_padded = pl.create_tensor([MAX_TOKEN_PADDED, TARGET_FWD_DSPARK_MAIN_IN], dtype=pl.BF16)
+    qkv_rope_tables.bind_dynamic(1, TARGET_FWD_ROPE_ROWS_DYN)
+    window_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_ORI_BLOCKS_DYN)
+    compressed_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_CMP_BLOCKS_DYN)
+    index_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_INDEX_BLOCKS_DYN)
+    index_cache_scale_pool.bind_dynamic(0, TARGET_FWD_FWD_INDEX_BLOCKS_DYN)
+    c2a_index_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
+    c2a_index_block_table.bind_dynamic(1, TARGET_FWD_FWD_C2A_TABLE_DYN)
+    c1a_index_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
+    c1a_index_block_table.bind_dynamic(1, TARGET_FWD_FWD_C1A_TABLE_DYN)
+    state_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
+    state_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_STATE_BLOCKS_DYN)
+    draft_table.bind_dynamic(2, STATE_OPS_TABLE_DYN)
+    draft_rope_table.bind_dynamic(0, STATE_OPS_ROPE_ROWS_DYN)
+    decode_fwd(
+        engram_ids, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
+        wqkv, wqkv_indexed,
+        local_x_hc, local_pre_mix, local_target_hidden_padded, hc_attn_fn,
+        hc_attn_scale, hc_attn_base, attn_norm_weight,
+        kv_norm_weight,
+        attn_sink, wo_a, wo_a_scale, wo_b,
+        qkv_rope_tables, local_window_slots, local_window_indices[:MAX_TOKEN, :],
+        window_cache_pool, compressed_cache_pool, local_request_ids, local_position_ids,
+        index_cache_pool, index_cache_scale_pool, c2a_index_block_table, c1a_index_block_table,
+        c2a_compressor_wkv, c2a_compressor_wgate, c1a_compressor_wkv, local_query_starts,
+        state_block_table, state_cache_pool, compressor_norm_weight, local_c2a_slots,
+        local_c1a_slots, index_wk, index_norm_weight,
+        index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
+        ffn_norm_weight, gate_weight, correction_bias, routed_w1,
+        routed_w2, routed_w3, shared_w1, shared_w2,
+        shared_w3, target_fwd_moe_workspace, moe_tokens, pl.cast(attn_tokens, pl.INT32), rank,
+        wo_b_scale,
+        routed_w1_scale, routed_w2_scale, routed_w3_scale,
+        shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        slot_ids, slot_ids, pl.cast(MAX_TOKEN, pl.INDEX), use_eplb=False,
+    )
+    dspark_sample_target(
+        local_x_hc, local_pre_mix, local_target_hidden_padded, moe_tokens, local_position_ids, local_request_ids,
+        local_window_slots, local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, x_hc,
+        pre_mix, target_hidden_padded, position_ids, request_ids, window_slots, window_indices, c2a_slots,
+        c1a_slots, query_starts, final_norm_weight, lm_head_weight, sample_row_indices, sampling_hidden_window,
+        sampling_hidden_done, sampling_logits_window, sampling_logits_done, rank, proposals, active_widths,
+        sampling_temperatures, sampling_top_ps, sampling_seeds, local_sampling_positions, mtp_token_ids_pool,
+        mtp_logprobs_index_pool, mtp_logprobs_pool, target_sampled_ids,
+    )
+    target_hidden = decode_accept(
+        slot_ids, generations, active_widths, target_sampled_ids,
+        state_tokens, state_meta, accepted_ids, accepted_counts,
+        num_sampled, last_sampled, anchor_ids, first_query_positions,
+        local_target_hidden_padded, draft_table, draft_rope_table,
+        context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
+        slot_ids, use_accept_control=False,
+    )
+
+    # Write draft KV for the accepted context.
+    decode_dspark_kv(
+        target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
+        attn_tokens, context_slots, context_rope_cos, context_rope_sin,
+        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
+        DRAFT_WEIGHT_BANK_SIZE,
+    )
+    if LM_HEAD_TP_SIZE > 1:
+        with pl.at(level=pl.Level.CORE_GROUP, name_hint="all_signal_clear", allow_early_resolve=False):
+            anchor = pl.read(accepted_counts, [0])
+            zero = pl.cast(0, pl.INT32)
+            for peer in pl.range(LM_HEAD_TP_SIZE):
+                pl.write(sampling_hidden_done, [peer, 0], zero)
+                pl.write(sampling_logits_done, [peer, 0], zero)
+                pl.write(markov_hidden_done, [peer, 0], zero)
+                pl.write(markov_logits_done, [peer, 0], zero)
+            pl.write(accepted_counts, [0], anchor)
 
 
 @pl.jit(auto_scope=False)
@@ -753,51 +724,115 @@ def l2_decode_fwd_dspark_kernel(
     pl.static_assert(EP_SIZE == 8 and LM_HEAD_TP_SIZE == 1 and MAX_TOKEN == 64, "Expected EP8 TP1 and 64 rows")
     pl.static_assert(TARGET_FWD_WEIGHT_BANK_SIZE == 40 and DRAFT_WEIGHT_BANK_SIZE == 3, "Expected full banks")
     pl.static_assert(TARGET_FWD_N_LOCAL_EXPERTS == 48 and DRAFT_N_LOCAL_EXPERTS == 16, "Expected EP8 weights")
-    # The native specialization drops the unused packed Engram window.
-    _decode_fwd_dspark_step(
-        slot_ids, generations, wqkv, wqkv_indexed, draft_wqkv,
-        target_embedding_weight, target_window_table, target_c2a_table, target_c1a_table,
-        engram_token_map, engram_multipliers, engram_primes, engram_offsets,
-        target_fwd_moe_workspace,
+    attn_tokens = pl.max(0, pl.min(attention_count, MAX_TOKEN))
+    local_batch = (attn_tokens + DECODE_SEQ - 1) // DECODE_SEQ
+
+    # Propose the current draft block.
+    proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
+    draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.BF16)
+    draft_pre_mix = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT], dtype=pl.FP32)
+    markov_initial = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_offsets = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_slots = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    markov_stopped = pl.create_tensor([DECODE_BATCH], dtype=pl.INT8)
+    proposal_owner = pl.create_tensor([DECODE_BATCH], dtype=pl.INT32)
+    dspark_query(
+        slot_ids, generations, state_tokens, state_meta, draft_table, draft_rope_table,
+        anchor_ids, first_query_positions, proposal_row_indices,
+        markov_initial,
+        markov_offsets, markov_slots, markov_stopped, proposal_owner,
+        draft_embedding_weight, draft_hc_attn_fn, draft_hc_attn_scale, draft_hc_attn_base,
+        draft_attn_norm_weight,
+        draft_wqkv,
+        draft_kv_norm_weight, draft_attn_sink, draft_wo_a, draft_wo_a_scale,
+        draft_wo_b, draft_wo_b_scale, draft_window_cache, draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base,
+        draft_ffn_norm_weight, draft_gate_weight, draft_correction_bias, draft_routed_w1, draft_routed_w1_scale,
+        draft_routed_w2, draft_routed_w2_scale, draft_routed_w3, draft_routed_w3_scale, draft_shared_w1,
+        draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale,
+        draft_x_hc, draft_pre_mix, draft_moe_workspace, rank, local_batch,
+        # Reuse the device slot IDs as placeholders for disabled EPLB and acceptance control.
+        slot_ids, slot_ids, use_eplb=False,
+    )
+    (
+        local_x_hc, local_pre_mix, local_position_ids, local_request_ids, local_window_slots, local_window_indices,
+        local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices, proposals,
+        local_sampling_positions, engram_ids,
+    ) = dspark_prepare_target(
+        local_batch, draft_x_hc, draft_pre_mix, draft_head_hidden, markov_final_norm_weight, markov_lm_head_weight,
+        proposal_row_indices, markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
+        rank, markov_initial, first_query_positions, markov_markov_w1, markov_markov_w2, markov_confidence_weight,
+        sampling_temperatures, sampling_top_ps, sampling_seeds, markov_offsets, markov_slots, markov_stopped,
+        draft_ids, confidences, mtp_token_ids_pool, mtp_confidence_pool, mtp_logprobs_index_pool, mtp_logprobs_pool,
+        target_embedding_weight, target_window_table, target_c2a_table, target_c1a_table, slot_ids, generations,
+        state_tokens, state_meta, proposal_owner, committed, active_widths, attn_tokens, engram_token_map,
+        engram_multipliers, engram_primes, engram_offsets,
+    )
+
+    # Verify the draft block with the target model.
+    moe_tokens = pl.cast(pl.max(0, pl.min(local_moe_tokens, MAX_TOKEN)), pl.INT32)
+    local_target_hidden_padded = pl.create_tensor([MAX_TOKEN_PADDED, TARGET_FWD_DSPARK_MAIN_IN], dtype=pl.BF16)
+    qkv_rope_tables.bind_dynamic(1, TARGET_FWD_ROPE_ROWS_DYN)
+    window_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_ORI_BLOCKS_DYN)
+    compressed_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_CMP_BLOCKS_DYN)
+    index_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_INDEX_BLOCKS_DYN)
+    index_cache_scale_pool.bind_dynamic(0, TARGET_FWD_FWD_INDEX_BLOCKS_DYN)
+    c2a_index_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
+    c2a_index_block_table.bind_dynamic(1, TARGET_FWD_FWD_C2A_TABLE_DYN)
+    c1a_index_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
+    c1a_index_block_table.bind_dynamic(1, TARGET_FWD_FWD_C1A_TABLE_DYN)
+    state_block_table.bind_dynamic(0, TARGET_FWD_B_DYN)
+    state_cache_pool.bind_dynamic(0, TARGET_FWD_FWD_STATE_BLOCKS_DYN)
+    draft_table.bind_dynamic(2, STATE_OPS_TABLE_DYN)
+    draft_rope_table.bind_dynamic(0, STATE_OPS_ROPE_ROWS_DYN)
+    # Native Engram reads local tables, leaving the distributed payload unused.
+    _decode_fwd_impl(
+        engram_ids, target_fwd_moe_workspace,
         engram_scales, engram_payload, engram_scales_layer14, engram_payload_layer14, True,
         engram_wkv, engram_wkv_scale, engram_weight,
-        hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, kv_norm_weight, attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale, qkv_rope_tables,
-        c2a_index_block_table, c1a_index_block_table, c2a_compressor_wkv, c2a_compressor_wgate,
-        c1a_compressor_wkv, state_block_table, compressor_norm_weight,
-        index_wk, index_norm_weight, index_weights_proj,
-        hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight, gate_weight, correction_bias,
-        routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
-        shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-        local_moe_tokens, attention_count, final_norm_weight, lm_head_weight,
-        sampling_temperatures, sampling_top_ps, sampling_seeds,
-        draft_table, draft_rope_table,
-        draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight, draft_embedding_weight,
-        draft_hc_attn_fn, draft_hc_attn_scale, draft_hc_attn_base, draft_attn_norm_weight,
-        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_attn_sink,
-        draft_wo_a, draft_wo_a_scale, draft_wo_b, draft_wo_b_scale,
-        draft_hc_ffn_fn, draft_hc_ffn_scale, draft_hc_ffn_base, draft_ffn_norm_weight,
-        draft_gate_weight, draft_correction_bias,
-        draft_routed_w1, draft_routed_w1_scale, draft_routed_w2, draft_routed_w2_scale,
-        draft_routed_w3, draft_routed_w3_scale,
-        draft_shared_w1, draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale,
-        draft_shared_w3, draft_shared_w3_scale,
-        markov_final_norm_weight, markov_lm_head_weight,
-        markov_markov_w1, markov_markov_w2, markov_confidence_weight,
-        target_fwd_moe_workspace, draft_moe_workspace,
-        markov_hidden_window, markov_hidden_done, markov_logits_window, markov_logits_done,
-        sampling_hidden_window, sampling_hidden_done, sampling_logits_window, sampling_logits_done,
-        state_tokens, state_meta,
-        mtp_token_ids_pool, mtp_confidence_pool, mtp_logprobs_index_pool, mtp_logprobs_pool,
-        window_cache_pool, compressed_cache_pool, index_cache_pool, index_cache_scale_pool,
-        state_cache_pool, draft_window_cache,
-        active_widths, x_hc, pre_mix, position_ids, request_ids,
-        window_slots, window_indices, c2a_slots, c1a_slots, query_starts,
-        target_hidden_padded, target_sampled_ids, accepted_ids, accepted_counts,
+        wqkv, wqkv_indexed,
+        local_x_hc, local_pre_mix, local_target_hidden_padded, hc_attn_fn,
+        hc_attn_scale, hc_attn_base, attn_norm_weight,
+        kv_norm_weight,
+        attn_sink, wo_a, wo_a_scale, wo_b,
+        qkv_rope_tables, local_window_slots, local_window_indices[:MAX_TOKEN, :],
+        window_cache_pool, compressed_cache_pool, local_request_ids, local_position_ids,
+        index_cache_pool, index_cache_scale_pool, c2a_index_block_table, c1a_index_block_table,
+        c2a_compressor_wkv, c2a_compressor_wgate, c1a_compressor_wkv, local_query_starts,
+        state_block_table, state_cache_pool, compressor_norm_weight, local_c2a_slots,
+        local_c1a_slots, index_wk, index_norm_weight,
+        index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base,
+        ffn_norm_weight, gate_weight, correction_bias, routed_w1,
+        routed_w2, routed_w3, shared_w1, shared_w2,
+        shared_w3, target_fwd_moe_workspace, moe_tokens, pl.cast(attn_tokens, pl.INT32), rank,
+        wo_b_scale,
+        routed_w1_scale, routed_w2_scale, routed_w3_scale,
+        shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        slot_ids, slot_ids, pl.cast(MAX_TOKEN, pl.INDEX), use_eplb=False,
+    )
+    dspark_sample_target(
+        local_x_hc, local_pre_mix, local_target_hidden_padded, moe_tokens, local_position_ids, local_request_ids,
+        local_window_slots, local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, x_hc,
+        pre_mix, target_hidden_padded, position_ids, request_ids, window_slots, window_indices, c2a_slots,
+        c1a_slots, query_starts, final_norm_weight, lm_head_weight, sample_row_indices, sampling_hidden_window,
+        sampling_hidden_done, sampling_logits_window, sampling_logits_done, rank, proposals, active_widths,
+        sampling_temperatures, sampling_top_ps, sampling_seeds, local_sampling_positions, mtp_token_ids_pool,
+        mtp_logprobs_index_pool, mtp_logprobs_pool, target_sampled_ids,
+    )
+    target_hidden = decode_accept(
+        slot_ids, generations, active_widths, target_sampled_ids,
+        state_tokens, state_meta, accepted_ids, accepted_counts,
         num_sampled, last_sampled, anchor_ids, first_query_positions,
+        local_target_hidden_padded, draft_table, draft_rope_table,
         context_slots, context_rope_cos, context_rope_sin, query_rope_cos, query_rope_sin,
-        draft_head_hidden, draft_ids, confidences, committed,
-        rank,
+        slot_ids, use_accept_control=False,
+    )
+
+    # Write draft KV for the accepted context.
+    decode_dspark_kv(
+        target_hidden, draft_main_proj_weight, draft_main_proj_scale, draft_main_norm_weight,
+        attn_tokens, context_slots, context_rope_cos, context_rope_sin,
+        draft_wkv, draft_wkv_scale, draft_kv_norm_weight, draft_window_cache,
+        DRAFT_WEIGHT_BANK_SIZE,
     )
 
 
