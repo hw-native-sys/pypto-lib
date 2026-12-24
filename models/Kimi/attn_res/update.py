@@ -11,24 +11,21 @@
 
 from __future__ import annotations
 
-import os
 from functools import cache
-from pathlib import Path
 
 import pypto.language as pl
 
 if __package__:
     from .config import HIDDEN_SIZE as D, RMS_NORM_EPS
+    from .utils import AIV_INCLUDES, KERNEL_DIR
 else:
     from config import HIDDEN_SIZE as D, RMS_NORM_EPS
+    from utils import AIV_INCLUDES, KERNEL_DIR
 
 T = pl.dynamic("tokens")
-_SOURCE = Path(__file__).with_name("update.cpp")
-_CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
-_INCLUDES = (_CANN / "asc", _CANN / "asc/include", _CANN / "asc/include/basic_api", _CANN / "include")
 
 
-@pl.jit.extern(core_type="aiv", aiv_source=_SOURCE, include_dirs=_INCLUDES)
+@pl.jit.extern(core_type="aiv", aiv_source=KERNEL_DIR / "update.cpp", include_dirs=AIV_INCLUDES)
 def _update_rows(
     delta: pl.Tensor, query: pl.Tensor, numerator: pl.Tensor, logit_max: pl.Tensor, exp_sum: pl.Tensor,
     gamma: pl.Tensor, partial: pl.InOut[pl.Tensor], y: pl.Out[pl.Tensor],

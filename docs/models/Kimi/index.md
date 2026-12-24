@@ -1,19 +1,58 @@
 # Kimi K3.1 Pro on A5
 
-The current implementation covers one **Block Attention Residuals update with
-fused RMSNorm**. It consumes the previous sublayer's output and prepares the
-input of the next attention or FFN sublayer in the same block. Each token
-attends over residuals at different depths. Tokens never attend to each other
-in this operation.
+Kimi uses attention over residuals at different depths for each token.
+**Prepare** scores the completed history once for all sublayers in a block.
+**Update** merges the running residual into one sublayer's history and
+applies the receiving sublayer's input RMSNorm. **Output AttnRes** aggregates
+the eight block inputs and the last exit, then applies the final model RMSNorm.
 
 ## Development priorities
 
 - **Performance target** — Single-card A5 latency for decode and verification,
   with a complete hidden vector on each rank.
-- **Deferred performance work** — The current entry covers one operator.
-  Full-block scheduling and prefill require their own measurements.
+- **Deferred performance work** — Prefill and integration with the attention
+  and FFN kernels require their own measurements.
 - **Compatibility requirements** — Contiguous rows of width 7168, an FP32
   running residual, and a BF16 rounding step before output normalization.
+
+## Preparing one block
+
+Write the block input into the next history position before calling
+[`block_attn_res_prepare`](../../../models/Kimi/attn_res/prepare.py).
+The caller supplies the folded queries in attention, FFN order. A full
+block has 24 slots and the final block has 18. A smaller contiguous query
+slice can be prepared separately. All tensor arguments use contiguous FP32
+storage with local token count `T`, slot count `S` and width `D = 7168`.
+
+| Argument | Shape and type | Meaning |
+| --- | --- | --- |
+| `history` | `[T,8,D]` | Block inputs including the current block entry |
+| `queries` | `[S,D]` | Scoring RMSNorm weights folded into each projection vector |
+| `valid_blocks` | INT32 scalar | One-based block count, from 1 through 8 in the model |
+| `score_eps` | FP32 scalar | Same stabilizer used to score the running residual in Update |
+| `numerator` | `[S,T,D]` | Unnormalized weighted sum of the original history vectors |
+| `logit_max`, `exp_sum` | Each `[S,T]` | History maximum and sum of shifted exponentials |
+
+For a fixed token and query `q`, each valid history vector `vᵢ` contributes
+one score. Entries beyond the valid prefix are never read.
+
+```text
+cᵢ = dot(vᵢ, q) / sqrt(mean(vᵢ²) + score_eps)
+M = max(cᵢ)
+wᵢ = exp(cᵢ - M)
+Z = sum(wᵢ)
+O = sum(wᵢ * vᵢ)
+```
+
+The [A5 kernel](../../../models/Kimi/attn_res/prepare.cpp) computes
+`O, M, Z` in FP32 from the valid history. A single candidate gives `O = v₀`,
+`M = c₀` and `Z = 1`. The standalone zero-history case returns zero,
+the lowest finite FP32 value and one, respectively.
+
+For the first attention sublayer, use `bf16(O[0] / Z[0, :, None])` followed
+by its input RMSNorm. The caller initializes the running residual to zero.
+For each subsequent slot `s`, pass `queries[s]`, `O[s]`, `M[s]` and `Z[s]`
+to Update with the previous sublayer's delta. These slices are contiguous.
 
 ## Calling the update
 
@@ -37,8 +76,8 @@ occupies its own contiguous storage.
 
 ## Following one row
 
-Start with `golden_update`, then follow `kernel_entry` in the
-[A5 vector kernel](../../../models/Kimi/attn_res/update.cpp).
+Start with `golden_update`, then follow `update_rows` in the
+[shared A5 vector kernel](../../../models/Kimi/attn_res/update_rows.h).
 For a prepared history with maximum score `M`, exponential sum `Z` and
 weighted sum `O`, the new candidate changes the maximum to `r`. Scaling
 **both** history sums by `exp(M - r)` puts every candidate on the same scale.
@@ -58,22 +97,130 @@ on chip. For example, if the history contains one vector and the new score
 ties its score, then `Z = a = b = 1`. The mixture is the average of the two
 vectors, while the next update still receives the original FP32 sum `p`.
 
-The [model reference](https://gitcode.com/cann/cann-recipes-infer/blob/7bef572ad84c594e0a7faf55f8089bb135c6d36c/models/kimi_k3_1/models/modeling_kimi_k3.py)
-also needs block entry, preparation of history statistics, block exit and
-final aggregation. Those operations belong to the caller. At block entry a
-zero candidate would still contribute to the softmax denominator, so the
-first attention input must come from history alone. After a fused update the
-receiving sublayer skips its usual input RMSNorm. A caller that needs to
-capture the pre-normalization mixture must use a separate path.
+Each AIV starts loading the first row of `partial` and `delta` before
+setting up its row loop. The vector unit waits for MTE2 event 0 before
+computing `p` and `c`. It waits for event 1 before reading the prepared
+history and `gamma`. Later rows alternate between two on-chip buffers.
+Before reusing either buffer, MTE2 waits for MTE3 to finish writing the
+previous `partial` and `y` from that buffer.
+
+After a fused update the receiving sublayer skips its usual input RMSNorm.
+A caller that needs to capture the pre-normalization mixture must use a
+separate path.
+
+## Running the AttnRes part of a block
+
+[`attn_res_block`](../../../models/Kimi/attn_res/block.py) runs one Prepare
+and consumes the results in slot order. The caller supplies `history` and
+`queries` as above, plus BF16 sublayer outputs `deltas[S,T,D]` and RMSNorm
+weights `gammas[S,D]`. The block requires a current entry in history
+(`1 <= valid_blocks <= 8`) and supports `1 <= S <= 24`.
+
+1. Slot zero normalizes history alone. Adding a zero candidate would change
+   the denominator.
+2. Slot `s > 0` adds `deltas[s-1]` to the running FP32 residual and computes
+   the normalized input for sublayer `s`.
+3. The last delta completes `partial[T,D]`. The block returns this FP32 sum,
+   all normalized BF16 inputs `y[S,T,D]` and `carry[T,D] = bf16(partial)`.
+   The single-slot case still includes the last delta.
+
+Use the A5 `host_build_graph` runtime for this entry. Prepare refreshes
+task metadata on every available AIV. Its dependent tasks share that refresh
+within the same invocation. Standalone Prepare and Update refresh separately.
+
+## Managing history across 93 layers
+
+[`attn_res_forward`](../../../models/Kimi/attn_res/forward.py) runs the
+AttnRes part of the [Kimi text model](https://gitcode.com/cann/cann-recipes-infer/blob/7bef572ad84c594e0a7faf55f8089bb135c6d36c/models/kimi_k3_1/models/modeling_kimi_k3.py)
+on the local token shard. It takes seven blocks of 24 slots and a final
+block of 18. Each layer uses two slots in attention, FFN order.
+
+| Input | Shape and type | Meaning |
+| --- | --- | --- |
+| `embedding` | `[T,D]` BF16 | Entry to block 0 |
+| `queries` | `[186,D]` FP32 | Folded scoring weights in slot order |
+| `deltas` | `[186,T,D]` BF16 | Supplied attention and FFN outputs |
+| `gammas` | `[186,D]` BF16 | Weights for the 186 input RMSNorms |
+| `output_query` | `[D]` FP32 | Folded scoring weight for Output AttnRes |
+| `output_gamma` | `[D]` BF16 | Final model RMSNorm weight |
+| `history` | `[T,8,D]` FP32, in-place | Caller-owned contiguous storage |
+| `score_eps`, `norm_eps` | FP32 scalars | Stabilizers used throughout the forward |
+
+For a fixed token, let `exit[b]` be the BF16-rounded FP32 sum of all deltas
+in block `b`. No residual crosses the block boundary in FP32.
+
+```text
+history = float([embedding, exit[0], exit[1], ..., exit[6]])
+carry   = exit[7]
+```
+
+Each call starts by overwriting entry zero. Block `b` reads only entries
+`0..b`. The next entry becomes valid after the preceding block finishes.
+The buffer can therefore be reused without clearing its unused suffix.
+Use separate buffers for concurrent forwards.
+
+The full graph [closes the first seven blocks](../../../models/Kimi/attn_res/end_rows.h)
+by adding the last FFN delta in FP32, rounding to BF16 and widening that
+rounded value into the next FP32 history entry. This saves a separate
+carry write, read and scatter at each boundary. For manual composition,
+`append_history(entry, history, index)` writes one BF16 entry at a zero-based
+index. Pass `index + 1` as the subsequent block's valid count.
+
+The forward returns the updated history, all 186 normalized BF16 sublayer
+inputs `y[186,T,D]`, the final `carry`, the output mixture and the normalized
+output. The last three tensors each have shape `[T,D]` and BF16 elements.
+The supplied deltas let the harness exercise the full residual path without
+running the attention and FFN networks, communication or the LM head.
+
+## Output AttnRes
+
+[`attn_res_output`](../../../models/Kimi/attn_res/output.py) also runs on
+its own. Its `query` is the elementwise FP32 product of the output scoring
+norm's weight and the output projection vector. Its `gamma` is the separate
+weight for the final model RMSNorm. Given `n = valid_blocks` in `0..8`,
+the last carry is always included exactly once.
+
+```text
+v        = [history[:, 0], ..., history[:, n-1], float(carry)]
+score[i] = dot(v[i], query) / sqrt(mean(v[i]²) + score_eps)
+mixture  = bf16(sum(softmax(score)[i] * v[i]))
+output   = bf16(rms_norm(float(mixture), float(gamma), norm_eps))
+```
+
+With zero valid entries, `mixture` equals `carry`. With eight entries and
+equal scores, the mixture is the BF16-rounded average of nine vectors.
+The last exit never replaces a history entry.
+
+The [Output kernel](../../../models/Kimi/attn_res/output.cpp) assigns a
+whole token to one AIV. It [streams the valid history](../../../models/Kimi/attn_res/prepare_stream.h)
+through two on-chip buffers. The running maximum, denominator and weighted
+sum stay in the unified buffer until the final merge. The caller receives
+both the rounded mixture and its normalized value from one launch.
 
 ## Validation
 
-The entry uses a Torch reference for both outputs. It checks FP32 residuals
-exactly and permits up to 0.1% of BF16 values to exceed relative error
-`1e-3` with zero absolute tolerance. The A5 kernel uses CCE vector intrinsics.
-The CPU command below checks code generation only. Device execution also
+Prepare checks all three outputs against a direct Torch reduction with
+`rtol=atol=1e-5`. Update checks FP32 residuals exactly and permits up to
+0.1% of BF16 values to exceed relative error `1e-3` with zero absolute
+tolerance. The block applies this budget separately to each slot and
+checks `partial` and `carry` exactly. The full forward also checks history
+exactly. Both output tensors have their own BF16 error budget. The direct
+Torch output reference stacks the active candidates and applies softmax.
+The A5 kernels use CCE vector intrinsics.
+
+The forward validation entry accepts separate `--score-eps` and `--norm-eps`
+values. Pass `--poison-history` to start with NaNs in every history entry
+and check that each block reads only the initialized prefix.
+
+The CPU commands below check code generation only. Device execution also
 requires the compiled kernel, orchestration binary and prepared input data.
 
 ```bash
+python models/Kimi/attn_res/prepare.py -p a5 --tokens 8 --slots 24 --valid-blocks 4 --compile-only
+python models/Kimi/attn_res/prepare.py -p a5 --tokens 8 --slots 18 --valid-blocks 8 --compile-only
 python models/Kimi/attn_res/update.py -p a5 --tokens 8 --compile-only
+python models/Kimi/attn_res/block.py -p a5 --tokens 8 --slots 24 --valid-blocks 4 --compile-only
+python models/Kimi/attn_res/block.py -p a5 --tokens 1 --slots 18 --valid-blocks 8 --compile-only
+python models/Kimi/attn_res/output.py -p a5 --tokens 8 --valid-blocks 8 --compile-only
+python models/Kimi/attn_res/forward.py -p a5 --tokens 8 --compile-only
 ```
