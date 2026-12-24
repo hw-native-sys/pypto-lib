@@ -239,10 +239,14 @@ def _golden_a5_mx_group_dot(left, right):
 def golden_gemm_bf16_via_mxfp8_to_bf16_sequential(x, weight, packed_scale, *, scale_alg=0, align_products=False):
     """Apply MXFP8 activation quantization and sequential group-32 FP32 accumulation."""
     payload, scale_a = _quantize_mxfp8_activation(x, scale_alg=scale_alg)
-    activation, weights = payload.flatten(-2).float(), weight.float()
     scale_b = decode_e8m0(unpack_mx_b_scale(packed_scale))
-    result = torch.zeros(x.shape[0], weight.shape[1], dtype=torch.float32)
-    for group in range(weight.shape[0] // MX_GROUP):
+    result = _golden_mx_sequential(payload.flatten(-2).float(), scale_a, weight.float(), scale_b, align_products)
+    return result.bfloat16()
+
+
+def _golden_mx_sequential(activation, scale_a, weights, scale_b, align_products):
+    result = torch.zeros(activation.shape[0], weights.shape[1], dtype=torch.float32)
+    for group in range(weights.shape[0] // MX_GROUP):
         start = group * MX_GROUP
         left = activation[:, start : start + MX_GROUP]
         right = weights[start : start + MX_GROUP]
@@ -250,13 +254,15 @@ def golden_gemm_bf16_via_mxfp8_to_bf16_sequential(x, weight, packed_scale, *, sc
         scaled = product * scale_a[:, group : group + 1]
         scaled = scaled * scale_b[group : group + 1]
         result = result + scaled
-    return result.bfloat16()
+    return result
 
 
-def golden_gemm_mxfp8_to_fp32_dequantized(a, a_scale, b, b_scale):
+def golden_gemm_mxfp8_to_fp32_dequantized(a, a_scale, b, b_scale, *, align_products=False):
     """Evaluate the FP32 MX matmul golden using logical E8M0 scales."""
     a_codes = a_scale.contiguous().view(torch.uint8)
     b_codes = b_scale.contiguous().view(torch.uint8)
+    if align_products:
+        return _golden_mx_sequential(a.float(), decode_e8m0(a_codes), b.float(), decode_e8m0(b_codes), True)
     a_f = a.float() * decode_e8m0(a_codes).repeat_interleave(MX_GROUP, -1)
     b_f = b.float() * decode_e8m0(b_codes).repeat_interleave(MX_GROUP, -2)
     return torch.matmul(a_f.to(torch.float32), b_f.to(torch.float32))

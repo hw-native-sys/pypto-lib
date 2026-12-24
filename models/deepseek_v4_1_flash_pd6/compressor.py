@@ -138,13 +138,13 @@ def _c1a_publish_quantize(
     rows: pl.Scalar[pl.INDEX],
 ):
     packed = pl.tile.create([4096], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-    maxima = pl.tile.create([256], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+    # A 64-lane load reads a full row even when only the first 32 groups are live.
+    maxima = pl.tile.create([512], dtype=pl.BF16, target_memory=pl.Mem.Vec)
     rounded = pl.tile.create([512], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     factors = pl.tile.create([512], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
     with pl.reg_scope(auto_sync=False):
         full = pl.reg.full_mask(lanes=64)
         lower = pl.reg.active_mask(32, lanes=64)
-        scale_mask = pl.reg.full_mask(lanes=32)
         full16 = pl.reg.full_mask(lanes=128)
         lane = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
         group_indices = pl.reg.shift_rights(lane, 4, full)
@@ -155,15 +155,15 @@ def _c1a_publish_quantize(
                 abs_bits = pl.reg.bitwise_and(bits, pl.reg.broadcast(32767, lanes=128, dtype=pl.UINT16), full16)
                 group_max_bits = pl.reg.reduce_max(abs_bits, full16, group_size=16)
                 bf_max = pl.reg.interpret_cast(group_max_bits, dtype=pl.BF16)
-                _maxima_write = pl.reg.store(maxima, row * 32 + chunk * 8, bf_max)
+                _maxima_write = pl.reg.store(maxima, row * 64 + chunk * 8, bf_max)
             pl.reg.mem_bar("VST_VLD")
-            maximum = pl.reg.convert(pl.reg.load(maxima, row * 32, lanes=32), dtype=pl.FP32)
-            scale32 = pl.reg.maximums(pl.reg.muls(maximum, 1.0 / 6.0, scale_mask), 0.001953125, scale_mask)
-            scale32 = pl.reg.minimums(scale32, 448.0, scale_mask)
+            maximum = pl.reg.convert(pl.reg.load(maxima, row * 64, lanes=64), dtype=pl.FP32)
+            scale32 = pl.reg.maximums(pl.reg.muls(maximum, 1.0 / 6.0, lower), 0.001953125, lower)
+            scale32 = pl.reg.minimums(scale32, 448.0, lower)
             stored_scale = pl.reg.convert(scale32, dtype=pl.FP8E4M3FN, rounding="R", saturate=False)
-            _factors_write = pl.reg.store(factors, row * 64, pl.reg.interpret_cast(stored_scale, dtype=pl.UINT8))
+            _factors_write = pl.reg.store(factors, row * 64, pl.reg.interpret_cast(stored_scale, dtype=pl.UINT8), lower)
             rounded_scale = pl.reg.convert(stored_scale, dtype=pl.FP32)
-            _rounded_write = pl.reg.store(rounded, row * 64, rounded_scale)
+            _rounded_write = pl.reg.store(rounded, row * 64, rounded_scale, lower)
             pl.reg.mem_bar("VST_VLD")
             for segment in pl.hardware_loop(8):
                 value = pl.reg.convert(pl.reg.load(source, row * 512 + segment * 64, lanes=64), dtype=pl.FP32)

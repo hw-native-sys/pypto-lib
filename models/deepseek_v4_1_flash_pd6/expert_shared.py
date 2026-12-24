@@ -636,14 +636,16 @@ def golden_expert_shared(tensors):
     w2_fp8 = tensors["shared_w2"]
     w2_scale = decode_e8m0_codes(tensors["shared_w2_scale"], side="b")
 
-    sh_gate = matmul_mx_golden(x_fp8, x_scale, w1_fp8, w1_scale).bfloat16().float()
-    sh_up = matmul_mx_golden(x_fp8, x_scale, w3_fp8, w3_scale).bfloat16().float()
+    # Align A5 products before BF16 rounding. One rounding difference in
+    # the gate or up projection can change the FP8 input to every W2 column.
+    sh_gate = matmul_mx_golden(x_fp8, x_scale, w1_fp8, w1_scale, align_products=True).bfloat16().float()
+    sh_up = matmul_mx_golden(x_fp8, x_scale, w3_fp8, w3_scale, align_products=True).bfloat16().float()
     if SWIGLU_LIMIT > 0:
         sh_gate = sh_gate.clamp(max=SWIGLU_LIMIT)
         sh_up = sh_up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
     sh_h = F.silu(sh_gate) * sh_up
     sh_h_fp8, sh_h_scale = host_quant_mxfp8(sh_h)
-    sh = matmul_mx_golden(sh_h_fp8, sh_h_scale, w2_fp8, w2_scale)
+    sh = matmul_mx_golden(sh_h_fp8, sh_h_scale, w2_fp8, w2_scale, align_products=True)
 
     tensors["sh"][:] = sh.to(torch.bfloat16)
 

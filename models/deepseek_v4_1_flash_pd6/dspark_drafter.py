@@ -144,7 +144,7 @@ def _quantize_payload(
     inv_buf: pl.Tile[[QUANT_M_TILE * QUANT_K_TILE // MX_GROUP], pl.BF16, pl.Mem.Vec],
 ):
     flat = pl.reshape(source, [QUANT_M_TILE * QUANT_K_TILE])
-    quant_words = pl.reinterpret_view(quant_bytes, pl.UINT32, shape=[QUANT_M_TILE * QUANT_K_TILE // 4])
+    scale_bytes = pl.reinterpret_view(row_pairs, pl.UINT8, shape=[QUANT_M_TILE * QUANT_K_TILE // MX_GROUP])
     with pl.reg_scope(auto_sync=False):
         mask128 = pl.reg.full_mask(lanes=128)
         mask8 = pl.reg.full_mask(lanes=8)
@@ -163,25 +163,23 @@ def _quantize_payload(
             amax = pl.reg.convert(amax_bf16, dtype=pl.FP32)
             _max = pl.reg.store(maxima_buf, offset=j * 8, value=amax, mask=mask8)
         pl.reg.mem_bar("VST_VLD")
-        mask32 = pl.reg.full_mask(lanes=32)
-        mask16 = pl.reg.full_mask(lanes=16)
-        exp_offset = pl.reg.broadcast(4229955583, lanes=32, dtype=pl.UINT32)
-        exp_mask = pl.reg.broadcast(2139095040, lanes=32, dtype=pl.UINT32)
-        inverse_base = pl.reg.broadcast(2130706432, lanes=32, dtype=pl.UINT32)
-        for row in pl.hardware_loop(32):
-            maxima_row = pl.reg.load(maxima_buf, offset=row * 32, lanes=32)
-            bounded = pl.reg.maximums(maxima_row, 1e-4, mask32)
+        mask64 = pl.reg.full_mask(lanes=64)
+        exp_offset = pl.reg.broadcast(4229955583, lanes=64, dtype=pl.UINT32)
+        exp_mask = pl.reg.broadcast(2139095040, lanes=64, dtype=pl.UINT32)
+        inverse_base = pl.reg.broadcast(2130706432, lanes=64, dtype=pl.UINT32)
+        for row in pl.hardware_loop(16):
+            maxima_row = pl.reg.load(maxima_buf, offset=row * 64, lanes=64)
+            bounded = pl.reg.maximums(maxima_row, 1e-4, mask64)
             bounded_bits = pl.reg.interpret_cast(bounded, dtype=pl.UINT32)
             exponent = pl.reg.add(bounded_bits, exp_offset)
             shared = pl.reg.bitwise_and(exponent, exp_mask)
             inverse_bits = pl.reg.sub(inverse_base, shared)
             inverse = pl.reg.interpret_cast(inverse_bits, dtype=pl.FP32)
             inverse_bf16 = pl.reg.convert(inverse, dtype=pl.BF16, rounding="R", saturate=True)
-            _inv = pl.reg.store(inv_buf, offset=row * 32, value=inverse_bf16, mask=mask32)
-            codes = pl.reg.shift_rights(shared, 23, mask32)
+            _inv = pl.reg.store(inv_buf, offset=row * 64, value=inverse_bf16, mask=mask64)
+            codes = pl.reg.shift_rights(shared, 23, mask64)
             packed = pl.reg.convert(codes, dtype=pl.UINT8, saturate=False)
-            packed16 = pl.reg.interpret_cast(packed, dtype=pl.UINT16)
-            _s = pl.reg.store(row_pairs, offset=row * 16, value=packed16, mask=mask16)
+            _s = pl.reg.store(scale_bytes, offset=row * 64, value=packed, mask=mask64)
         pl.reg.mem_bar("VST_VLD")
         for j in pl.hardware_loop(128):
             lo = pl.reg.load(flat, offset=j * 256, lanes=128)
@@ -200,10 +198,8 @@ def _quantize_payload(
             qe_bytes = pl.reg.interpret_cast(qe8, dtype=pl.UINT8)
             qo_bytes = pl.reg.interpret_cast(qo8, dtype=pl.UINT8)
             qlo, qhi = pl.reg.intlv(qe_bytes, qo_bytes)
-            qlo_words = pl.reg.interpret_cast(qlo, dtype=pl.UINT32)
-            qhi_words = pl.reg.interpret_cast(qhi, dtype=pl.UINT32)
-            _q0 = pl.reg.store(quant_words, offset=j * 64, value=qlo_words)
-            _q1 = pl.reg.store(quant_words, offset=j * 64 + 32, value=qhi_words)
+            _q0 = pl.reg.store(quant_bytes, offset=j * 256, value=pl.reg.interpret_cast(qlo, dtype=pl.INT8))
+            _q1 = pl.reg.store(quant_bytes, offset=j * 256 + 128, value=pl.reg.interpret_cast(qhi, dtype=pl.INT8))
     payload = pl.reinterpret_view(pl.reshape(quant_bytes, [QUANT_M_TILE, QUANT_K_TILE]), pl.FP8E4M3FN)
     return payload
 
