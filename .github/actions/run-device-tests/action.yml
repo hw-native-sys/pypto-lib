@@ -1,5 +1,5 @@
 name: Run device tests
-description: Run selected device entries with common correctness defaults and deadlines.
+description: Run selected device entries in one four-card allocation per runner.
 
 inputs:
   platform:
@@ -9,7 +9,7 @@ inputs:
     description: Space-separated entry paths from detect_changes.py; empty runs no cases.
     required: true
   workers:
-    description: Concurrent golden workers. Up to twice this many entries can hold prepared tensors.
+    description: Concurrent host workers preparing Golden inputs for the four-card sweep.
     required: false
     default: '2'
   compile-workers:
