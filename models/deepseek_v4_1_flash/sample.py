@@ -52,7 +52,8 @@ COMPACT_POOL_ROWS = COMPACT_POOL_SLOTS * DSPARK_QUERY_WIDTH
 
 # Compact target sampling geometry.
 COMPACT_REQUEST_TILE = 8
-COMPACT_ROW_TILE = COMPACT_REQUEST_TILE * DECODE_SEQ
+# The INT8 verification mask needs 32-byte rows. Stores trim the padded lanes.
+COMPACT_ROW_TILE = (COMPACT_REQUEST_TILE * DECODE_SEQ + 31) // 32 * 32
 COMPACT_ROWS = DECODE_BATCH * DECODE_SEQ
 COMPACT_LANES_TILE = 64
 COMPACT_SEARCH_ROUNDS = 16
@@ -1900,6 +1901,7 @@ if __name__ == "__main__":
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--rows", type=int, default=SAMPLE_ROWS)
     parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH, help="Requests per rank for DSpark rejection")
+    parser.add_argument("--decode-seq", type=int, default=DECODE_SEQ, help="Verification positions per request (K + 1)")
     parser.add_argument("--compile-only", action="store_true", default=False)
     parser.add_argument("--runtime-dir", type=str, default=None)
     parser.add_argument("--enable-chip-swimlane", nargs="?", const=1, type=int, choices=(1, 2, 3, 4), default=0)

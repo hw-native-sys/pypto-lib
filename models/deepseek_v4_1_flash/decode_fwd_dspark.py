@@ -1149,10 +1149,12 @@ def _validate_compact_metadata(tensors, active_requests):
             if accepted[count - 1] != decisions[count - 1, 0] or torch.any(accepted[count:] != -1):
                 raise AssertionError("Compact final token or padding differs from target decisions")
             meta = tensors["state_meta"][rank, slot]
-            history_size = min(count - 1, state_ops.STATE_ENGRAM_HISTORY_WIDTH)
+            # The final token becomes the new anchor. History starts with the last matched draft.
+            matched = count - 1
+            history_size = min(matched, state_ops.STATE_ENGRAM_HISTORY_WIDTH)
             history = meta[STATE_ENGRAM_HISTORY_START:STATE_ENGRAM_HISTORY_START + history_size]
-            if not torch.equal(history, accepted[:history_size].flip(0)):
-                raise AssertionError("Engram history differs from the accepted proposal prefix")
+            if not torch.equal(history, accepted[matched - history_size:matched].flip(0)):
+                raise AssertionError("Engram history differs from the most recent accepted proposals")
             expected_position = tensors["position_ids"][rank, first] + count
             if meta[state_ops.STATE_ANCHOR] != expected_position or meta[state_ops.STATE_COMMITTED] != expected_position:
                 raise AssertionError("Compact committed position differs from accepted prefix")
@@ -1180,6 +1182,7 @@ if __name__ == "__main__":
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("--lm-head-tp", type=int, default=LM_HEAD_TP_SIZE, choices=SUPPORTED_LM_HEAD_TP_SIZES)
     parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
+    parser.add_argument("--decode-seq", type=int, default=DECODE_SEQ, help="Verification positions per request (K + 1)")
     parser.add_argument("--active-requests", type=int, default=1, help="number of active requests per rank in the fixture")
     parser.add_argument("--start-pos", type=int, default=2, help="committed prefix length in the fixture")
     parser.add_argument("--ep", type=int, default=EP_SIZE)

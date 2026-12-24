@@ -61,7 +61,7 @@ attention work across context-parallel ranks. MoE distributes experts across
 ranks in both phases, and the vocabulary projection can be sharded independently.
 
 [DSpark](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) uses a draft
-model to propose three tokens. The target model verifies the draft and applies
+model to propose one to seven tokens. The target model verifies the draft and applies
 rejection sampling.
 
 ### Static EPLB placement for decode
@@ -140,7 +140,23 @@ sampled IDs. The caller pads the LM-head row-index list with -1 to its aligned
 capacity. Select the rank-local request capacity with `--max-requests`; the
 LM-head row capacity is rounded up to a multiple of 16.
 
-DSpark proposes three tokens per request. Its batch capacity `B` is
+Set `PYPTO_V41_DSPARK_K` to the number of proposals per request before
+importing the model. K ranges from 1 to 7 and defaults to 3. The target
+verifies one anchor and K proposals. The equivalent `PYPTO_V41_DECODE_SEQ`
+or `--decode-seq` value is K + 1, from 2 to 8. Empty environment values
+are ignored. All explicit settings must agree.
+
+Use the same K for compilation and serving (`num_speculative_tokens`).
+Start a fresh process and rebuild the graph and recurrent state when
+changing K. Keep artifacts for different widths in separate directories.
+For K=5, the following commands select the same six-row graph.
+
+```bash
+PYPTO_V41_DSPARK_K=5 python models/deepseek_v4_1_flash/decode_fwd_dspark.py --compile-only --active-requests 2
+python models/deepseek_v4_1_flash/decode_fwd_dspark.py --decode-seq 6 --compile-only --active-requests 2
+```
+
+The batch capacity `B` is
 configured in [`config.py`](../../../models/deepseek_v4_1_flash/config.py).
 Draft and target sampling share the per-request temperatures, top-p
 thresholds, and seeds of shape `[B]`. DSpark uses the fixed candidate width
@@ -149,15 +165,14 @@ without an additional per-request top-k limit. The caller supplies logical
 in recurrent state. Markov confidence weights use BF16.
 
 Set `--decode-batch` to the request capacity **per rank**. Supported
-capacities are 1 through 64, 128 and 256. Each request has space for four
+capacities are 1 through 64, 128 and 256. Each request has space for `K + 1`
 verification rows. In the standalone `decode_fwd_dspark.py` fixture,
 `--active-requests` selects the number submitted per rank and defaults to 1.
 With `--decode-batch 256 --active-requests 256` on eight physical cards,
-one call submits 2,048 requests with 8,192 verification rows.
+one call submits 2,048 requests with 8,192 rows at K=3 or 12,288 rows at K=5.
 
 The per-rank persistent MTP pool uses `max(65, B + 1)` slots, including
-reserved slot 0. Each slot has three rows. The row count `P` is 195 for
-B up to 64, 387 for B=128 and 771 for B=256.
+reserved slot 0. Each slot has K rows. The row count is `P = max(65, B + 1) * K`.
 
 | Tensor | Shape | Dtype |
 |---|---|---|
@@ -167,7 +182,7 @@ B up to 64, 387 for B=128 and 771 for B=256.
 | `mtp_logprobs_pool` | `[P, 1024]` | FP32 |
 
 Logical slot `s` maps to physical slot `s+1`; zero-based proposal `j` is stored
-at row `(s+1)*3+j`. Initialize each reserved slot-0 row with token
+at row `(s+1)*K+j`. Initialize each reserved slot-0 row with token
 `vocab_size-1`, confidence 1, candidate IDs `[vocab_size-1, 1, ..., 1023]`,
 and log probabilities `[0, -inf, ...]`. Other rows hold the proposal
 tokens, confidence scores, unsorted candidate IDs, and normalized log probabilities.

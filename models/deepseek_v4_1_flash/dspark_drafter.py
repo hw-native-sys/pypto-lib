@@ -499,7 +499,7 @@ def dspark_query(
         layer_shared_w2 = shared_w2[weight_layer]
         layer_shared_w3 = shared_w3[weight_layer]
 
-        # The draft produces three rows per request. Keep HC and the gate
+        # The draft produces K rows per request. Keep HC and the gate
         # on the live prefix and let the expert kernel clear the output tail.
         with pl.graph("draft_megamoe", calendar_hash=0):
             if use_eplb and FUSE_DRAFT_FFN and pl.system.available_cluster_count() == 32:
@@ -688,6 +688,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(description="V4.1 DSpark context KV validation", allow_abbrev=False)
     parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
+    parser.add_argument("--decode-seq", type=int, default=C.DECODE_SEQ, help="Verification positions per request (K + 1)")
     parser.add_argument("--ep", type=int, default=C.EP_SIZE, choices=C.SUPPORTED_EP_SIZES)
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("-d", "--device", default=",".join(str(rank) for rank in range(EP_SIZE)))
