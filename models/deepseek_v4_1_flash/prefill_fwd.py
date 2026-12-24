@@ -2617,6 +2617,10 @@ if __name__ == "__main__":
         # Exercise both a full request and a bounded suffix in the default forward check.
         args.replay_lens = [[CAPACITY], [CAPACITY // 4]]
     specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)
+    if _bench_enabled():
+        # Replay uses a fixed embedding table and reads the hidden taps only after the last run.
+        for name in ("embedding_weight", "dspark_target_hidden"):
+            specs[DSPARK_PREFILL_TENSORS.index(name)].resident = "stacked"
     heap = prefill_forward_ring_heap(specs)
     config = dict(
         backend_type=args.backend_type, execution_mode=args.execution_mode,
