@@ -124,14 +124,25 @@ __aicore__ inline void last_projection(__gm__ BF *x, __gm__ BF *w, __gm__ BF *ou
     pipe_barrier(PIPE_ALL);
 }
 
-// Keep a panel in local L1 only if the next wave has the same row
-// stride, weight strip and owner. A change of tile layout breaks the chain.
+// Reuse both L1 panels between waves with the same row stride,
+// weight strip and worker assignment.
 constexpr int ReadAhead = 2;
 constexpr int FromL1 = 1;
+// The first steady wave changes the column split. Only the
+// activation panels have identical shapes on the two sides.
+constexpr int NextX = 4;
+constexpr int PreviousX = 8;
 
-// QKV and gate consume four L1 panels in rotation. Independent event
-// ranges let MTE2 refill a weight panel as soon as its own L0B load
-// finishes. MTE1 can continue loading the corresponding activations.
+template <int Rows, int Depth>
+__aicore__ inline void fetch_rows(__cbuf__ uint16_t *panel, __gm__ BF *x, event_t ev, bool read) {
+    wait_flag(PIPE_MTE1, PIPE_MTE2, ev);
+    if (read)
+        copy_gm_to_cbuf_multi_nd2nz(panel, (__gm__ uint16_t *)x, 0, Hidden * 2, 0, Rows, Depth, 0, false);
+    set_flag(PIPE_MTE2, PIPE_MTE1, ev);
+}
+
+// Separate X and W ring events let MTE2 refill a panel as soon as
+// its last corresponding L0A or L0B load has completed.
 template <int N, int Height = M, bool Local = false, class T>
 __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, int width, int tile, int reuse = 0,
                                      __gm__ BF *expansion = nullptr, __gm__ BF *beta_weight = nullptr,
@@ -145,14 +156,22 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
     static_assert(!Narrow || Local);
     constexpr int Step = 128;
     constexpr int Banks = (Narrow && Height == 256) ? 3 : 4;
-    constexpr int Events = 2 * Banks;
+    // A short tile uses one weight transfer per two K iterations.
+    // Keep the 128-wide activation reads and MMAD order unchanged.
+    constexpr bool Short = Height == M / 2 || (Height == M && (N == 112 || N == 96));
+    constexpr int WeightStep = Short ? 2 * Step : Step;
+    constexpr int XSlots = Short ? 5 : Banks, WSlots = Short ? 3 : Banks;
+    constexpr int Events = XSlots + WSlots;
+    constexpr int PanelBytes = (Height * Step * XSlots + N * WeightStep * WSlots) * sizeof(BF);
+    static_assert(Hidden % WeightStep == 0 && (!Short || K == Step));
     static_assert(Events <= 8);
     constexpr bool Wide = Height == 256 && N >= 192;
     constexpr bool Carry = Wide;
     constexpr int Panels = 3;
     static_assert(!Carry || Banks >= Panels);
     static_assert(Hidden % Step == 0 && Step % K == 0);
-    static_assert(Banks * Step * (Height + N) * sizeof(BF) <= 512 * 1024);
+    static_assert(PanelBytes <= 512 * 1024);
+    static_assert(!Carry || (!Short && XSlots == WSlots));
     static_assert(2 * sizeof(BF) * K * (Height > N ? Height : N) <= 65536);
     set_loop3_para(1);
     set_mte2_nz_para((uint64_t(Height) << 32) | (1ULL << 16) | 1);
@@ -161,37 +180,41 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
     for (int i = 0; i < 2; ++i)
         set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(i));
     for (int k = 0; k < Hidden; k += Step) {
-        int bank = (k / Step) % Banks;
-        auto xev = static_cast<event_t>(bank);
-        auto wev = static_cast<event_t>(Banks + bank);
-        auto a = (__cbuf__ uint16_t *)(uintptr_t)(bank * Height * Step * 2);
-        auto b = (__cbuf__ uint16_t *)(uintptr_t)((Banks * Height + bank * N) * Step * 2);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, wev);
-        if constexpr (Narrow) {
-            copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * D), 0, Step / 16, D * 32, 0,
-                                     0, false, 0, D * 32, N * 32);
-            copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)(b + D * 16), (__gm__ uint8_t *)(beta_weight + k * 16), 0,
-                                     Step / 16, 16 * 32, 0, 0, false, 0, 16 * 32, N * 32);
-            if constexpr (End)
-                copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)(b + (D + 16) * 16),
-                                         (__gm__ uint8_t *)(end_weight + k * (3 * P)), 0, Step / 16, 16 * 32, 0, 0,
-                                         false, 0, 3 * P * 32, N * 32);
-        } else if constexpr (Local || N == 16)
-            copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * width), 0, 1, Step * N * 2,
-                                     0, 0, false, 0, Step * N * 2, Step * N * 2);
-        else if (!Carry || !(reuse & FromL1) || k >= Panels * Step)
-            copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * width + tile * N * 16), 0,
-                                     Step / 16, N * 32, 0, 0, false, 0, width * 32, N * 32);
-        set_flag(PIPE_MTE2, PIPE_MTE1, wev);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, xev);
-        if (!Carry || !(reuse & FromL1) || k >= Panels * Step)
-            copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(x + k), 0, Hidden * 2, 0, Height, Step, 0, false);
-        set_flag(PIPE_MTE2, PIPE_MTE1, xev);
+        int bx = (k / Step) % XSlots, bw = (k / WeightStep) % WSlots;
+        auto xev = static_cast<event_t>(bx);
+        auto wev = static_cast<event_t>(XSlots + bw);
+        auto a = (__cbuf__ uint16_t *)(uintptr_t)(bx * Height * Step * 2);
+        auto b = (__cbuf__ uint16_t *)(uintptr_t)((XSlots * Height * Step + bw * N * WeightStep) * 2);
+        bool read_weight = !Carry || !(reuse & FromL1) || k >= Panels * Step;
+        bool read_x = !Carry || !(reuse & (FromL1 | PreviousX)) || k >= Panels * Step;
+        if constexpr (Short)
+            fetch_rows<Height, Step>(a, x + k, xev, read_x);
+        if (k % WeightStep == 0) {
+            wait_flag(PIPE_MTE1, PIPE_MTE2, wev);
+            if constexpr (Narrow) {
+                copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * D), 0, WeightStep / 16,
+                                         D * 32, 0, 0, false, 0, D * 32, N * 32);
+                copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)(b + D * 16), (__gm__ uint8_t *)(beta_weight + k * 16),
+                                         0, WeightStep / 16, 16 * 32, 0, 0, false, 0, 16 * 32, N * 32);
+                if constexpr (End)
+                    copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)(b + (D + 16) * 16),
+                                             (__gm__ uint8_t *)(end_weight + k * (3 * P)), 0, WeightStep / 16,
+                                             16 * 32, 0, 0, false, 0, 3 * P * 32, N * 32);
+            } else if constexpr (Local || N == 16)
+                copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * width), 0, 1,
+                                         WeightStep * N * 2, 0, 0, false, 0, WeightStep * N * 2,
+                                         WeightStep * N * 2);
+            else if (read_weight)
+                copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * width + tile * N * 16),
+                                         0, WeightStep / 16, N * 32, 0, 0, false, 0, width * 32, N * 32);
+            set_flag(PIPE_MTE2, PIPE_MTE1, wev);
+        }
+        if constexpr (!Short)
+            fetch_rows<Height, Step>(a, x + k, xev, read_x);
         if constexpr (Local) {
             // Store Wb above both panel rings. Only its first consumer waits for it.
-            static_assert((Height + N) * Banks * Step * 2 <= ExpansionBase &&
-                          ExpansionBase + P * D * 2 <= 512 * 1024);
-            if (k + 3 * Step == Hidden) {
+            static_assert(PanelBytes <= ExpansionBase && ExpansionBase + P * D * 2 <= 512 * 1024);
+            if (k + (Short ? 2 : 3) * Step == Hidden) {
                 auto wb = (__cbuf__ uint8_t *)ExpansionBase;
                 copy_gm_to_cbuf_align_v2(wb, (__gm__ uint8_t *)expansion, 0, 1, P * D * 2, 0, 0, false, 0,
                                          P * D * 2, P * D * 2);
@@ -210,10 +233,10 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
             load_cbuf_to_ca(a0, a + j * Height, 0, 0, Height / 16, K / 16, Height / 16, Height / 16, false);
             if (j + K == Step)
                 set_flag(PIPE_MTE1, PIPE_MTE2, xev);
-            if (j == 0)
+            if (pos % WeightStep == 0)
                 wait_flag(PIPE_MTE2, PIPE_MTE1, wev);
-            load_cbuf_to_cb(b0, b + j * N, 0, 0, N / 16, K / 16, N / 16, N / 16, false);
-            if (j + K == Step)
+            load_cbuf_to_cb(b0, b + (pos % WeightStep) * N, 0, 0, N / 16, K / 16, N / 16, N / 16, false);
+            if ((pos + K) % WeightStep == 0)
                 set_flag(PIPE_MTE1, PIPE_MTE2, wev);
             set_flag(PIPE_MTE1, PIPE_M, id);
             wait_flag(PIPE_MTE1, PIPE_M, id);
@@ -256,7 +279,7 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
             auto a = (__cbuf__ uint16_t *)(uintptr_t)(bank * Height * Step * 2);
             auto b = (__cbuf__ uint16_t *)(uintptr_t)((Banks * Height + bank * N) * Step * 2);
             wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(bank));
-            if (bank < Panels && (reuse & ReadAhead)) {
+            if (bank < Panels && (reuse & (ReadAhead | NextX))) {
                 copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(x + Wave * Height * Hidden + k), 0, Hidden * 2,
                                             0, Height, Step, 0, false);
             }

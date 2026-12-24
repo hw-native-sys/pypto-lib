@@ -275,17 +275,20 @@ __aicore__ inline void full_input(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, 
 template <int Height>
 __aicore__ inline void expanded_input(__gm__ BF *x, __gm__ BF *wqkv, __gm__ BF *wa, __gm__ BF *wb, __gm__ BF *wbeta,
                                       __gm__ BF *wg, __gm__ float *raw, __gm__ BF *g, __gm__ BF *beta,
-                                      __gm__ BF *gate, int first, int lane) {
+                                      __gm__ BF *gate, int first, int lane, bool more) {
     int row = (first + lane % 2) * Height;
     int local = row % (4 * Height);
     auto in = x + row * Hidden;
     int tile = lane / 2;
+    // The first 12 column jobs keep the same row assignment when
+    // the steady wave switches to 256-column weight strips.
+    int reuse = first == 0 ? ReadAhead : FromL1 | (more && tile < 12 ? NextX : 0);
     constexpr int end = 11 * 208;
     static_assert(end + 16 == 3 * P && 4 * 192 == P);
     if (tile < 11) {
-        project_input<208, Height>(in, wqkv, raw + local * 3 * P, 3 * P, tile, first == 0 ? ReadAhead : FromL1);
+        project_input<208, Height>(in, wqkv, raw + local * 3 * P, 3 * P, tile, reuse);
     } else if (tile < 15)
-        project_input<192, Height>(in, wg, gate + local * P, P, tile - 11, first == 0 ? ReadAhead : FromL1);
+        project_input<192, Height>(in, wg, gate + local * P, P, tile - 11, reuse);
     else {
         // Issue the last 16 QKV columns alongside beta and A with the same activation tile.
         project_input<D + 32, Height, true, BF>(in, wa, nullptr, D + 32, 0, 0, wb, wbeta, beta + local * 16,
@@ -377,7 +380,7 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
         int job = rank_id;
         // Use the extra Cube workers only when they have no simultaneous output.
         if (output < 0 && workers == FullGrid && active == 2 && tall) {
-            expanded_input<2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id);
+            expanded_input<2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id, rounds > 2);
         } else if (!tall && output < 0 && workers == InputWorkers && active > 0) {
             if (active == 1)
                 full_input<M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, id);
@@ -387,7 +390,7 @@ extern "C" __global__ __aicore__ __mix__(1, 2) void kimi_mega(
             for (; job < tasks; job += workers) {
                 if (tall)
                     input_tile<2 * D, 2 * M>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job,
-                                             (wave > 2 ? FromL1 : 0) | (wave + 1 < rounds ? ReadAhead : 0));
+                                             (wave > 2 ? FromL1 : PreviousX) | (wave + 1 < rounds ? ReadAhead : 0));
                 else if (split)
                     input_tile<D>(x, wqkv, wa, wb, wbeta, wg, raw, g, beta, gate, input, job);
                 else

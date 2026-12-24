@@ -43,6 +43,10 @@ Cube prepares the input for one wave while it projects the gated
 output from two waves earlier. Vector consumes the intervening wave.
 Before an output is available, the 128-row path on 32 cores dedicates
 21 workers to QKV, seven to the gate, and two each to decay and beta.
+When the input wave has only 128 rows, two successive 128-wide
+activation reads share one weight transfer of depth 256. Five L1
+slots hold activations and three hold weights. This halves the weight
+transfer count without changing the MMAD accumulation order.
 
 Each initial 256-row tile uses 16 workers. Eleven workers handle
 208 QKV columns each, and four compute 192 gate columns each. The
@@ -54,10 +58,11 @@ On a 512-row wave, adjacent input workers handle the same weight panel
 with different row groups. When the next wave keeps the same assignment,
 a worker can load its first three 128-column K panels of input and
 weights into L1 as the previous matching slots become free. At the
-transition to the steady schedule, column ownership changes and the
-workers load fresh panels. Within the timed kernel, idle Vector
-workers also read the first 2048 columns of the following input wave
-to warm the cache. This read uses the unused second UB region.
+transition to the steady schedule, the 24 QKV and gate workers keep
+their row assignments. They reuse the first three activation panels
+but load fresh weights for their new columns. Within the timed kernel,
+idle Vector workers also read the first 2048 columns of the following
+input wave to warm the cache. This read uses the second UB region.
 
 In a full steady wave on 32 Cube workers, the narrow projection
 worker also produces two output tiles of width 128 per row group.
