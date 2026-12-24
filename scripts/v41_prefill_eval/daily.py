@@ -79,7 +79,7 @@ def daily(args):
     with (state / "daily.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if git(HERE, "rev-parse", "HEAD") != (state / "driver.sha").read_text().strip() or git(
-            HERE, "status", "--porcelain", "--", ".", "../v41_dataset"
+            HERE, "status", "--porcelain", "--", ".", "../v41_dataset", "../v41_runtime.py"
         ):
             raise RuntimeError("Unexpected prefill driver revision or local changes")
         stamp = datetime.now(BEIJING)

@@ -198,6 +198,7 @@ def provision(work, lib, revision, checkpoint):
     for n in ORDER:
         case = case_dir(work, n)
         shutil.copytree(HERE / "common", case, ignore=ignore)
+        shutil.copy2(HERE.parent / "v41_runtime.py", case)
         history = "4k" if n == 4096 else str(min(n, 8192))
         shutil.copy2(HERE / "history" / f"{history}.py", case / "inject_kv.py")
         (case / "tokens").write_text(f"{n}\n")
@@ -243,6 +244,7 @@ def natural_case(work):
     for src in (HERE / "common").iterdir():
         if src.is_file():
             shutil.copy2(src, case)
+    shutil.copy2(HERE.parent / "v41_runtime.py", case)
     for name in ("inject_kv.py", "tokens", "tmp-dir"):
         shutil.copy2(template / name, case)
     # The first 384 slots are the logical experts. The final 32 are replicas.

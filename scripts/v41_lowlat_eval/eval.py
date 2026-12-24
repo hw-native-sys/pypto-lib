@@ -364,6 +364,7 @@ def _run(args):
 
     from pypto.runtime import distributed_runner
     from scripts.v41_dspark_eval.runtime import worker_capacity_at_init
+    from scripts.v41_runtime import registered_orchestration
     from .session import run_cases
 
     output = _result_directory(args)
@@ -373,6 +374,7 @@ def _run(args):
     # capacities in runtime_env at worker startup.
     startup = getattr(distributed_runner, "_init_local_worker", None)
     with ExitStack() as stack:
+        stack.enter_context(registered_orchestration())
         if startup and "prewarm_config" in inspect.signature(startup).parameters:
             stack.enter_context(worker_capacity_at_init())
         records = run_cases(

@@ -307,7 +307,10 @@ def main():
 """
     )
     namespace.update(validate_aligned=validate_aligned, tensors=tensors, audit=audit)
-    exec(compile(source, str(entry), "exec"), namespace)
+    from v41_runtime import registered_orchestration
+
+    with registered_orchestration():
+        exec(compile(source, str(entry), "exec"), namespace)
     if not diagnostic and not task_interface._flush_host_log(5000):
         raise RuntimeError("Prefill Host trace did not flush")
 

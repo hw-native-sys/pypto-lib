@@ -5252,6 +5252,10 @@ def main(argv: list[str] | None = None) -> int:
             stack.enter_context(a5_text_only_assertions())
         if pair in LEGACY_ALIGNMENT_PAIRS:
             stack.enter_context(a5_kernel_alignment())
+        if args.command in ("accuracy", "perf", "run", "_perf_worker"):
+            from scripts.v41_runtime import registered_orchestration
+
+            stack.enter_context(registered_orchestration())
         if pair in WORKER_CAPACITY_PAIRS:
             stack.enter_context(worker_capacity_at_init())
         if (args.command in ("doctor", "accuracy", "perf", "dump")
