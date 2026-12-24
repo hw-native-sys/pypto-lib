@@ -54,3 +54,18 @@ def throughput_log(tasks: Path | None, batch: int):
     tasks.mkdir(mode=0o700, parents=True, exist_ok=True)
     directory = Path(tempfile.mkdtemp(prefix="traces-", dir=tasks))
     yield directory / f"b{batch}.strace.log"
+
+
+@contextmanager
+def accuracy_log(path: Path):
+    """Collect Host records for the accuracy session without enabling chip profiling."""
+    from pypto.runtime.bench import _STRACE_LOG_LEVEL
+    from pypto.runtime.log_config import configure_log, current_level
+
+    previous = current_level()
+    configure_log(_STRACE_LOG_LEVEL)
+    try:
+        with timing_log(path):
+            yield
+    finally:
+        configure_log(previous)

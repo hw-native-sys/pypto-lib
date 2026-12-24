@@ -23,6 +23,7 @@ from reports import BEIJING, MARKER, SUITES, bundle, check_inputs, clean, commen
 REPO = "hw-native-sys/pypto-lib"
 FORK = "lwDavid/pypto-lib"
 PR = 2198
+THREE_GROUPS = True
 REF = "refs/heads/reports/pr-2198-daily"
 REMOTE = f"https://github.com/{FORK}.git"
 
@@ -129,6 +130,23 @@ def revisions(home, suite):
     return info
 
 
+def check_links(body, files, suite):
+    """Require every local evidence link to match a generated non-empty artifact."""
+    import re
+
+    clean(body)
+    require(len(body) < 65536, "Comment exceeds GitHub limit")
+    links = re.findall(rf"/PREVIEW/{suite}/([a-zA-Z0-9_.-]+)", body)
+    require(links and all(files.get(name) for name in links), "Missing comment artifact")
+    for name, text in files.items():
+        require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", name), "Unsafe artifact name")
+        clean(text)
+        if name.endswith(".md"):
+            for link in re.findall(r"\]\(([^)]+)\)", text):
+                if not link.startswith(("https://", "#")):
+                    require(link.split("#")[0] in files, f"Missing report target in {name}: {link}")
+
+
 def publish(state, suite, source, *, operation="preview"):
     """First installation uses 'upload' and an explicit one-time comment creation."""
     require(not os.environ.get("PYTHONOPTIMIZE"), "Trace verification requires Python assertions")
@@ -139,7 +157,9 @@ def publish(state, suite, source, *, operation="preview"):
     home = (state / "tracking" if mode == "latest" else state) / suite
     if operation == "refresh":
         path, old = target(state, suite)
-    subprocess.run(["bash", home / "verify-run.sh", source], check=True, timeout=300)
+    grouped = suite == "throughput" and mode == "latest"
+    for group in (("host", "device") if grouped else ("",)):
+        subprocess.run(["bash", home / "verify-run.sh", source / group], check=True, timeout=300)
     if mode == "latest":
         info = tracking_revisions(home, suite, source.parent / "latest.json")
     else:
@@ -147,11 +167,19 @@ def publish(state, suite, source, *, operation="preview"):
     # A fixed measurement may predate the exporter. Its trace is still
     # interpreted by the independently pinned tracking toolchain.
     exporter = home / "env.sh" if mode == "latest" else state / "tracking/shared.sh"
-    rows, files = bundle(suite, source, info, env=exporter)
-    sources = list((source / "ep64").glob("gb*.json")) if suite == "throughput" else [source / "results.json"]
+    if grouped:
+        import throughput
+
+        rows, files = throughput.prepare(source, info, exporter)
+        sources = [source / "accuracy" / "accuracy_result.json"]
+        sources.extend(p for group in ("host", "device") for p in (source / group / "ep64").glob("gb*.json"))
+    else:
+        rows, files = bundle(suite, source, info, env=exporter)
+        sources = list((source / "ep64").glob("gb*.json")) if suite == "throughput" else [source / "results.json"]
     dates = [datetime.fromtimestamp(p.stat().st_mtime, BEIJING) for p in sources]
-    require(len(dates) == (6 if suite == "throughput" else 1) and len({d.date() for d in dates}) == 1,
-            "Expected only this sweep's measurements from a single Beijing day")
+    expected = 13 if grouped else (6 if suite == "throughput" else 1)
+    require(len(dates) == expected and len({d.date() for d in dates}) == 1,
+            "Expected one complete sweep from a single Beijing day")
     measured = max(dates).timestamp()
     when = max(dates).date().isoformat()
     info["measured_at"] = datetime.fromtimestamp(measured, BEIJING).isoformat(timespec="seconds")
@@ -162,11 +190,23 @@ def publish(state, suite, source, *, operation="preview"):
         (dest / name).write_text(text, encoding="utf-8")
     # Validate every link target and the complete body before any push.
     base = f"https://github.com/{FORK}/blob"
-    body = comment(suite, rows, info, f"{base}/PREVIEW/{suite}", measured)
+    preview = f"{base}/PREVIEW/{suite}"
+    if grouped:
+        body = throughput.comment(rows, info, preview, measured)
+    else:
+        body = comment(suite, rows, info, preview, measured)
+        if suite == "lowlat":
+            from throughput import trace_links
+
+            links = f"[报告]({preview}/report.md) · [打屏]({preview}/display.log) · 原始 Host 泳道图 " + trace_links(
+                preview, "HostTrace-TP8.json")
+            body = body.replace("\n\n", " · " + links + "\n\n", 1)
+    check_links(body, files, suite)
     if operation != "preview":
         require(when == datetime.now(BEIJING).date().isoformat(), "Refusing to publish stale measurements")
         revision = git_publish(state, suite, files, when)
-        body = body.replace(f"{base}/PREVIEW/", f"{base}/{revision}/")
+        body = body.replace("/PREVIEW/", f"/{revision}/")
+        require("PREVIEW" not in body, "Unresolved report URL")
     (dest / "comment.md").write_text(body, encoding="utf-8")
     if operation == "refresh":
         require(target(state, suite) == (path, old), "Comment changed during publication")

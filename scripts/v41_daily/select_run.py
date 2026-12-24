@@ -36,6 +36,8 @@ def main():
     require(all(env[k]["actual"] == v and env[k]["status"] == "ok"
                 for k, v in pins.items() if k != "ptoas"), "Unverified component selection")
     tools = PTOAS_HOME / pins["ptoas"]
+    if not tools.is_dir() and os.environ.get("V41_PTOAS_HOME"):
+        tools = Path(os.environ["V41_PTOAS_HOME"]).resolve() / pins["ptoas"]
     require(tools.is_dir(), "Selected PTOAS missing")
     inputs = json.loads(read(base / "inputs.json"))
     home = base / "throughput"

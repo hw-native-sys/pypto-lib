@@ -751,7 +751,7 @@ def _compatible_snapshot(
 
 
 def _snapshot_input(args, config: dict, wd: Path, model_dir: Path, *, perf_only: bool) -> Path:
-    """Only the locked natural inputs may cross model versions, and only for performance."""
+    """Share reviewed inputs for performance and comparisons to a fixed reference token stream."""
     dump = _dump_options(args, config)
     length = dump.get("prompt_tokens", PERF_CONTEXT_TOKENS)
     width = dump.get("requests_per_rank", 1)
@@ -767,7 +767,8 @@ def _snapshot_input(args, config: dict, wd: Path, model_dir: Path, *, perf_only:
     shared = dataset_kv.path_for(prompt_bank.default_directory().name, checkpoint_identity(model_dir), length)
     if snapshot_ready(shared, require_trace=not perf_only):
         manifest = load_json(shared / "manifest.json")
-        if _compatible_snapshot(shared, manifest, model_dir, performance=perf_only, dataset_dir=dump["dataset_dir"]):
+        token = (getattr(args, "accuracy_mode", None) or config.get("accuracy", {}).get("mode")) == "token"
+        if _compatible_snapshot(shared, manifest, model_dir, performance=perf_only or token, dataset_dir=dump["dataset_dir"]):
             LOG.info("KVCACHE", LOG.text("复用公共快照  ", "Using site snapshot  ") + str(shared))
             return shared
     return local
@@ -795,6 +796,7 @@ def _snapshot_tables(
 
 def _check_existing_snapshot(
     directory: Path, model_dir: Path, dump: dict, *, performance: bool, accuracy: bool = False,
+    token_reference: bool = False,
 ) -> None:
     """Reject incompatible snapshots before compiling a sweep or accepting a cached result."""
     if not (directory / "manifest.json").is_file():
@@ -806,8 +808,8 @@ def _check_existing_snapshot(
     if (directory / "host_meta.pt").is_file() and (directory / "dspark_state.pt").is_file():
         _, state, host = load_snapshot_metadata(directory)
         _check_decode_positions(manifest, state, host)
-        _snapshot_tables(model_dir, manifest, host, mode, directory=directory, performance=performance and not accuracy,
-                         dataset_dir=dump.get("dataset_dir"))
+        _snapshot_tables(model_dir, manifest, host, mode, directory=directory,
+                         performance=token_reference or (performance and not accuracy), dataset_dir=dump.get("dataset_dir"))
 
 
 def run_accuracy_eval(
@@ -827,6 +829,7 @@ def run_accuracy_eval(
     max_steps: int | None = None,
     conf_atol: float = 1e-4,
     accuracy_mode: str = "strict",
+    host_trace: bool = False,
     emit_report: bool = True,
     command_line: str | None = None,
 ) -> dict[str, Any]:
@@ -843,6 +846,8 @@ def run_accuracy_eval(
         raise ValueError("conf_atol must be finite and nonnegative")
     t0 = time.perf_counter()
     os.environ.setdefault("PYPTO_RUNTIME_LOG", "WARNING")
+    if host_trace:
+        os.environ["SIMPLER_DEVICE_STRACE_ENABLE"] = "1"
     wd = (workdir or default_workdir()).resolve()
     mdir = (model_dir or default_model_dir()).resolve()
     pp_dir = (prepacked_dir or (wd / "prepacked")).resolve()
@@ -868,8 +873,11 @@ def run_accuracy_eval(
         raise ValueError(f"Snapshot requires LM-head TP={resolved_tp}, got {lm_head_tp}")
     if engram_mode is not None and resolved_engram != engram_mode:
         raise ValueError(f"Snapshot requires Engram mode {resolved_engram}, got {engram_mode}")
+    # Token-mode regression tests compare new consumers to the original signed-off
+    # token stream. Keep strict numerical replay tied to the producing source.
     tables, hash_identity = _snapshot_tables(mdir, manifest, host_meta, resolved_engram, directory=snap_dir,
-                                              performance=False, dataset_dir=request_config.get("dataset_dir"))
+                                              performance=accuracy_mode == "token",
+                                              dataset_dir=request_config.get("dataset_dir"))
     expected_checkpoint = manifest.get("dump_config", {}).get("checkpoint_identity")
     context = ref_trace.get("sample_context") if check_state and expected_checkpoint else None
     if context and (
@@ -945,7 +953,11 @@ def run_accuracy_eval(
     step0_hidden_metrics: dict[str, Any] = {}
     session_telemetry: dict[str, Any] = {}
 
-    with StandaloneDSparkSession(
+    from scripts.v41_dspark_eval.host_log import accuracy_log
+
+    trace_path = out_dir / "accuracy.strace.log"
+    capture = accuracy_log(trace_path) if host_trace else nullcontext()
+    with capture, StandaloneDSparkSession(
         resolved_art,
         devices=devices,
         model_dir=mdir,
@@ -1109,6 +1121,22 @@ def run_accuracy_eval(
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
 
+    if host_trace:
+        report_data["trace_sha256"] = hashlib.sha256(trace_path.read_bytes()).hexdigest()
+    report_data["expert_counts"] = {"target": cfg.expert_topology.target_logical_experts,
+                                    "draft": cfg.expert_topology.draft_logical_experts}
+    report_data["consumer_identity"] = source_tree_identity(repo_root() / "models/deepseek_v4_1_flash")
+    if accuracy_mode == "token":
+        # Capture the actual emitted IDs even when strict diagnostics disagree.
+        # Neither the prompt nor the reference IDs are needed in the public sample.
+        report_data["emitted_ids"] = tokens.actual
+        if sample_enabled(True) and report_data["token_check"]["passed"]:
+            from tokenizers import Tokenizer
+
+            tokenizer = Tokenizer.from_file(str(mdir / "tokenizer.json"))
+            for index, ids in enumerate(tokens.actual):
+                text = sample_line(tokenizer.decode(ids))
+                LOG.info("TOKENS", f"rank {index // reqs_per_rank} / request {index % reqs_per_rank} · {text or ids}")
     report_data = select_accuracy(report_data, accuracy_mode)
     if sample:
         report_data["generation_sample"] = sample
@@ -2014,7 +2042,7 @@ def _accuracy_summary(record: dict[str, Any]) -> dict[str, Any]:
     """Keep developer-only numerical checks in the raw accuracy_result.json."""
     diagnostics = {
         "steps", "passed_steps", "exact_match_steps", "strict_passed", "step0_hidden_metrics",
-        "post_state_checked", "conf_atol",
+        "post_state_checked", "conf_atol", "emitted_ids",
     }
     return {key: value for key, value in record.items() if key not in diagnostics}
 
@@ -3287,18 +3315,26 @@ def run_cpu_self_tests(*, model_dir: Path, workdir: Path, serving_dir: Path | No
     # 1) AST SignatureContractValid check on entries.py (latest PyPTO ParamDirectionOrder 1005 & ReturnWritableContract 1006).
     from scripts.v41_dspark_eval.runtime import _entry_source
 
-    entries_src = _entry_source().decode()
+    entries_src = _entry_source(uniform_counts=True).decode()
     if os.getenv("V41_EVAL_VERSION_MODE") == "latest":
-        assert entries_src.count("DECODE_BATCH, DRAFT_DSPARK_QUERY_WIDTH, D]") == 2
+        if "NATIVE_ARRAYS = True" in entries_src:
+            assert "DECODE_BATCH, DSPARK_QUERY_WIDTH, D]" in entries_src
+        else:
+            assert entries_src.count("DECODE_BATCH, DRAFT_DSPARK_QUERY_WIDTH, D]") == 2
         assert "draft_head_hidden.bind_dynamic" not in entries_src
     tree = ast.parse(entries_src)
     checked_fns = 0
     for node in tree.body:
         if isinstance(node, ast.FunctionDef) and node.name in ("l2_decode_fwd_dspark_eval", "l3_decode_fwd_dspark_eval"):
             checked_fns += 1
-            assert node.returns is not None and ast.unparse(node.returns) == "None", (
-                f"{node.name} must annotate -> None for ReturnWritableContract (1006)"
-            )
+            # The tracked array HOST entry has implicit None and no return
+            # statement. The CHIP entry still requires an explicit annotation.
+            if node.name.startswith("l3_") and "NATIVE_ARRAYS = True" in entries_src and node.returns is None:
+                assert not any(isinstance(x, ast.Return) for x in ast.walk(node))
+            else:
+                assert node.returns is not None and ast.unparse(node.returns) == "None", (
+                    f"{node.name} must annotate -> None for ReturnWritableContract (1006)"
+                )
             order_rank = {"In": 0, "InOut": 1, "Out": 2}
             max_seen = 0
             for arg in node.args.args:
@@ -3353,7 +3389,7 @@ def run_cpu_self_tests(*, model_dir: Path, workdir: Path, serving_dir: Path | No
             "from scripts.v41_dspark_eval.data_io import bootstrap_python_paths; bootstrap_python_paths(); "
             "from scripts.v41_dspark_eval.runtime import _compile_entries; "
             "import pathlib, tempfile; tmp = tempfile.TemporaryDirectory(); "
-            "m = _compile_entries(pathlib.Path(tmp.name)); "
+            f"m = _compile_entries(pathlib.Path(tmp.name), uniform_counts={eplb or acc!r}); "
             "e = m.select_dspark_entry(); "
             "print(json.dumps({"
             "'entry': e.__name__, 'batch': m.DECODE_BATCH, 'pool_rows': m.POOL_ROWS, 't_log': m.TARGET_FWD_N_EXPERTS, "
@@ -4425,6 +4461,7 @@ def _cmd_accuracy(args: argparse.Namespace) -> int:
         max_steps=args.max_steps if args.max_steps is not None else acc_cfg.get("max_steps"),
         accuracy_mode=args.accuracy_mode or acc_cfg.get("mode", "strict"),
         conf_atol=float(args.conf_atol if args.conf_atol is not None else acc_cfg.get("conf_atol", 1e-4)),
+        host_trace=args.host_trace,
         emit_report=not args.no_report,
         command_line=_command_line(),
     )
@@ -4723,7 +4760,8 @@ def _run_with_weights(args: argparse.Namespace, stack: ExitStack) -> int:
     LOG.detail("RUN", "  →  ".join(stages))
     if need_shared:
         LOG.info("ASSETS", t("精度或等效 EP 快照  ", "Accuracy or equivalent EP snapshot  ") + str(snap_dir))
-        _check_existing_snapshot(snap_dir, mdir, dump, performance=shared_perf, accuracy=not args.skip_accuracy)
+        _check_existing_snapshot(snap_dir, mdir, dump, performance=shared_perf, accuracy=not args.skip_accuracy,
+                                 token_reference=(args.accuracy_mode or acc_cfg.get("mode")) == "token")
     if need_ep8:
         ep8_dir = _ep8_snapshot(args, cfg_file, wd)
         if ep8_dir == snap_dir:
@@ -5001,6 +5039,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_acc.add_argument("--max-steps", type=int, default=None)
     p_acc.add_argument("--conf-atol", type=float, default=None)
     p_acc.add_argument("--no-report", action="store_true")
+    p_acc.add_argument("--host-trace", action="store_true", help="Retain a full Simpler Host trace in the output directory")
     p_acc.set_defaults(func=_cmd_accuracy)
 
     # perf

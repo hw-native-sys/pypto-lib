@@ -8,7 +8,7 @@ Choose the suite by the model entry being measured. Each one owns its command li
 | Command | `python scripts/v41_dspark_eval/eval.py` | `python scripts/v41_lowlat_eval/eval.py` |
 | Workload | Requests per card, native or equivalent EP | One request shared by eight TP ranks |
 | Draft width | 3 | 7 |
-| Performance | Controlled acceptance and per-card throughput | Five tokens per steady step at 16K and 128K, step latency and time per output token |
+| Performance | Separate unpaced Host and paced Device sweeps, plus full-expert EP8 token checks | Five tokens per steady step at 16K and 128K, step latency and time per output token |
 | Weight format | Shared backbone and EP expert banks | Native rank-major TP8 checkpoint pack |
 
 [Whole-model prefill](v41_prefill_eval/README.md) runs a separate eight-card

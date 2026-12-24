@@ -111,7 +111,23 @@ def dataset_note(suite, versions):
             "切换前的旧输入数据单独比较。")
 
 
-def _throughput(folder, versions):
+def host_interval(row, entry, median_ms, batch):
+    """Charge all ten return intervals including feedback, wait and Host submission."""
+    stamps = row.get("host_result_monotonic_ns")
+    require(row["host_timing"] == "result_interval" and row["host_buffer_slots"] == 2
+            and row["enable_chip_swimlane"] == 0
+            and isinstance(stamps, list) and len(stamps) == 13 and stamps == entry.get("host_result_monotonic_ns")
+            and all(type(x) is int for x in stamps) and all(y > x for x, y in zip(stamps, stamps[1:])),
+            f"Missing ordered result times for B{batch}")
+    values = [(y - x) / 1e6 for x, y in zip(stamps[2:], stamps[3:])]
+    require(abs(median(values) - median_ms) < .0001, f"Host median mismatch for B{batch}")
+    elapsed = (stamps[-1] - stamps[2]) / 1e6 / len(values)
+    if "host_step_mean_ms" in row:
+        require(abs(row["host_step_mean_ms"] - elapsed) < .0001, f"Host interval mismatch for B{batch}")
+    return elapsed
+
+
+def _throughput(folder, versions, group="legacy"):
     report = folder / "report"
     raw = json.loads(one(report, "*.json"))
     require(raw["overall_status"] == "COMPLETED" and not raw.get("accuracy") and not raw["performance"]["skipped"],
@@ -124,8 +140,21 @@ def _throughput(folder, versions):
     logs, rows, identities, hosts = {}, [], set(), {raw["environment"]["hostname"]}
     for batch, entry, exported in zip(BATCHES, entries, csv_rows, strict=True):
         row = json.loads(read(folder / "ep64" / f"gb{8 * batch}.json"))
-        require(all(not r.get("device_gap") and not r.get("run_options", {}).get("device_gap")
-                    for r in (row, entry)), "Daily throughput requires unpaced replay")
+        if group == "device":
+            from scripts.v41_dspark_eval.replay import replay_gap
+
+            plan = replay_gap("auto", batch)
+            for item in (row, entry):
+                require(item.get("device_gap") == item["run_options"].get("device_gap") == "auto"
+                        and item.get("gap_burst_steps") == plan.burst_steps
+                        and item.get("gap_pause_ms") == plan.pause_ms
+                        and item.get("replay_mode") == plan.mode(True), f"B{batch} has the wrong device schedule")
+        else:
+            require(all(not r.get("device_gap") and not r.get("run_options", {}).get("device_gap")
+                        for r in (row, entry)), "Daily throughput requires unpaced replay")
+            if group == "host":
+                require(row["replay_mode"] == entry["replay_mode"] == "ordered_two_inflight",
+                        f"Host replay must keep ordered submission for B{batch}")
         dataset.check_capture(row, 131072)
         dataset.check_capture(entry, 131072)
         require(row["run_identity"] == entry["run_identity"] and row["strace"] == entry["strace"]
@@ -166,6 +195,8 @@ def _throughput(folder, versions):
         require(positive(host), f"Missing or invalid Host step time for B{batch}")
         timing = row.get("host_timing")
         require(timing in HOST_LABELS and timing == entry.get("host_timing"), f"Invalid Host timing for B{batch}")
+        if group != "legacy":
+            host = host_interval(row, entry, host, batch)
         tpot = device / row["measured_accept_rate"]
         rows.append((batch, batch * 8, core, device, host, timing, tpot, batch * 1000 / tpot))
         log = Path(env["terminal_log"])
@@ -217,16 +248,21 @@ def _lowlat(folder, versions):
         rows.append((f"{row['prompt_tokens'] // 1024}K", *medians, tpot, 1000 / tpot))
         row.pop("step_digests", None)
         row.pop("replay_digests", None)
-    display = read(folder.with_name(folder.name + ".log"))
+    transcript = folder / "display-lowlat.log"
+    display = read(transcript if transcript.is_file() else folder.with_name(folder.name + ".log"))
     start = re.search(r"^(?:Lowlat Simpler [a-f0-9]{40}|TP8 · real · A5)", display, re.M)
     end = re.search(r"^Report · .*?$", display, re.M)
     require(start and end and start.start() < end.start(), "Incomplete lowlat display")
-    return rows, records, read(folder / "report.md"), read(folder / "report.csv"), display[start.start():end.end()]+"\n", ()
+    screen = display if transcript.is_file() else display[start.start():end.end()] + "\n"
+    return rows, records, read(folder / "report.md"), read(folder / "report.csv"), screen, ()
 
 
-def bundle(suite, folder, versions, *, env):
+def bundle(suite, folder, versions, *, env, group="legacy"):
     check_inputs(suite, versions)
-    rows, raw, md, csv_text, screen, hosts = (_throughput if suite == "throughput" else _lowlat)(folder, versions)
+    if suite == "throughput":
+        rows, raw, md, csv_text, screen, hosts = _throughput(folder, versions, group)
+    else:
+        rows, raw, md, csv_text, screen, hosts = _lowlat(folder, versions)
     require(len(list(csv.DictReader(io.StringIO(csv_text)))) == (6 if suite == "throughput" else 4),
             "Wrong number of report CSV rows")
     md = md.rstrip() + "\n\n" + dataset_note(suite, versions) + "\n"
@@ -254,6 +290,9 @@ def bundle(suite, folder, versions, *, env):
     files["raw.json"] = encode(raw)
     files = {name: clean(value, hosts) for name, value in files.items()}
     json.loads(files["raw.json"])
+    from original_trace import originals
+
+    files.update(originals(suite, folder, files))
     return [(*row, *extra) for row, extra in zip(rows, metrics, strict=True)], files
 
 
@@ -294,6 +333,14 @@ def comment(suite, rows, versions, base, measured):
         lines += ["| 上下文 | AICore ms | Device ms | 步间隔 ms | 整组 TPOT ms | 单请求 tok/s |", "|---:|---:|---:|---:|---:|---:|"]
         for context, core, device, tpot, rate, gap, _, _ in rows:
             lines.append(f"| {context} | {core:.3f} | {device:.3f} | {gap:.3f} | {tpot:.3f} | {rate:,.2f} |")
+    lines += ["", comment_swimlanes(suite, (row[0] for row in rows), base), "", components(suite, versions)]
+    return clean("\n".join(lines))
+
+
+def components(suite, versions):
+    high = suite == "throughput"
+    require(all(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", versions[k]) for k in ("cann", "ptoas")),
+            "Invalid CANN or PTOAS version")
     latest = versions.get("version_mode") == "latest"
     repo = "hw-native-sys/pypto-lib" if high or latest else "lwDavid/pypto-lib"
     parts = [link("pypto-lib", repo, versions["pypto_lib"]),
@@ -306,5 +353,4 @@ def comment(suite, rows, versions, base, measured):
     parts.append(link("Serving", "hw-native-sys/pypto-serving", serving["pypto_serving"]))
     parts.append(link("KV 模型", "hw-native-sys/pypto-lib", serving["pypto_lib"]))
     parts.extend([f"CANN {versions['cann']}", f"PTOAS {versions['ptoas']}"])
-    lines += ["", comment_swimlanes(suite, (row[0] for row in rows), base), "", " · ".join(parts)]
-    return clean("\n".join(lines))
+    return " · ".join(parts)

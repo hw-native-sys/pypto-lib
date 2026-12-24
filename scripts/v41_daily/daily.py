@@ -73,7 +73,9 @@ def warmed(state, suite, work, deadline, mode="fixed"):
     paths = deployment(state, mode) / "inputs.json"
     inputs = json.loads(read(paths if paths.exists() else state / "inputs.json"))
     ready = work / f"{suite}.ready"
-    argv = [sys.executable, "-u", Path(__file__).with_name("warm.py"), suite, "--ready", ready,
+    site = deployment(state, mode) / suite / "warm.sh"
+    warmer = ["bash", site] if site.is_file() else [sys.executable, "-u", Path(__file__).with_name("warm.py")]
+    argv = [*warmer, suite, "--ready", ready,
             "--timeout", str(max(1, deadline - time.monotonic())), "--checkpoint", inputs["checkpoint"],
             "--weights", inputs[suite]]
     with (work / f"{suite}-warm.log").open("a") as stream:
@@ -114,7 +116,7 @@ def submit(board, work, label, gate, deadline):
     )
     while True:
         wait()
-        queue = min(2700, int(deadline - time.monotonic()) - 210)
+        queue = int(deadline - time.monotonic()) - 210
         require(queue > 0, "Insufficient time for another allocation")
         result = subprocess.run(["task-submit", "--device", "auto", "--device-num", "8",
                                  "--timeout", str(queue), "--max-time", "179", command],
@@ -145,20 +147,33 @@ def submit(board, work, label, gate, deadline):
     return True
 
 
+def stages(home, suite, source, mode):
+    """Plan immutable, separately named measurements under a common component lock."""
+    launcher = ["bash", home / "board.sh"]
+    if suite == "lowlat":
+        yield suite, [*launcher, "perf", source]
+        return
+    if mode == "latest":
+        yield "accuracy", [*launcher, "accuracy", source / "accuracy"]
+    for group in (("host", "device") if mode == "latest" else ("perf",)):
+        for batches in ("8,16", "32,64", "128,256"):
+            label = group + "_" + batches.replace(",", "_")
+            path = source if group == "perf" else source / group
+            yield label, [*launcher, group, path, batches]
+
+
 def measure(state, suite, work, budget, mode):
     home, source = deployment(state, mode) / suite, work / suite
     preflight(state, suite, work, mode, prepare=True)
     deadline = time.monotonic() + budget
     with warmed(state, suite, work, deadline, mode) as gate:
-        board = ["bash", home / "board.sh", "perf", source]
-        groups = ("8,16", "32,64", "128,256") if suite == "throughput" else ("",)
-        for batches in groups:
-            label = "ep64_" + batches.replace(",", "_") if batches else suite
-            while not submit(board + ([batches] if batches else []), work, label, gate, deadline):
+        for label, board in stages(home, suite, source, mode):
+            while not submit(board, work, label, gate, deadline):
                 log("Inputs cooled in queue, waiting for another complete scan", label)
                 time.sleep(15)
     if suite == "throughput":
-        run(["bash", home / "report.sh", source], work / "report.log", 300)
+        for group in (("host", "device") if mode == "latest" else ("",)):
+            run(["bash", home / "report.sh", source / group], work / f"report{group}.log", 300)
     with (state / "publish.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         publish(state, suite, source, operation="refresh")
@@ -169,7 +184,7 @@ def main():
     parser.add_argument("--state", type=Path, required=True)
     parser.add_argument("--version-mode", choices=("latest", "fixed"))
     parser.add_argument("--check-only", action="store_true", help="Offline preflight and GitHub read checks only")
-    parser.add_argument("--budget", type=int, default=7200, help="Seconds per suite, including queue time")
+    parser.add_argument("--budget", type=int, default=21600, help="Seconds per suite, including queue time")
     args = parser.parse_args()
     state = args.state.resolve()
     os.umask(0o077)

@@ -11,6 +11,30 @@ input flag. To read a verified private copy of the same release, set
 workspace when migrating. Clear any old question file or snapshot paths.
 Legacy KV cannot be used as natural input.
 
+## Daily throughput groups
+
+The [daily runner](../v41_daily/README.md) measures three separate groups
+under one component lock. Accuracy uses native EP8 with every expert,
+real routing, natural acceptance and LM-head TP8. Performance uses two
+independent six-batch replays of the same 128K state. Host intervals come
+from the unpaced run and Device wall from the automatic gap run.
+
+On a prepared system with eight assigned devices, run the following
+commands with the same configuration, snapshot and weight directory.
+
+```bash
+python "$EVAL" accuracy --config eval_config.json --accuracy-mode token --max-steps 40 --host-trace --show-sample --output-dir "$OUT/accuracy" -d "$TASK_DEVICE"
+python "$EVAL" perf --config eval_config.json --device-gap off --output-dir "$OUT/host" -d "$TASK_DEVICE"
+python "$EVAL" perf --config eval_config.json --device-gap auto --output-dir "$OUT/device" -d "$TASK_DEVICE"
+```
+
+A token regression can compare an audited consumer with the immutable
+reference on the public release. The check verifies the checkpoint,
+snapshot, prompt bank and all input fingerprints. Private captures and
+strict numerical checks still require identical model sources. The raw
+token result includes each request's live accepted IDs, up to 64 or EOS.
+The Host capture does not enable device profiling.
+
 ## Host feedback during performance replay
 
 By default with the latest components, `perf` uses `replay_mode=ordered_two_inflight`.

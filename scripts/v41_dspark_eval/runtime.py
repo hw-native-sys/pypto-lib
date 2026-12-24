@@ -1063,6 +1063,11 @@ def _entry_source(*, uniform_counts: bool = False) -> bytes:
     source = source.replace(dim, b"DECODE_BATCH, DRAFT_DSPARK_QUERY_WIDTH").replace(bind, b"")
     model = repo_root() / "models/deepseek_v4_1_flash/decode_fwd_dspark.py"
     model_source = model.read_bytes()
+    if b"def _decode_fwd_dspark_body(" not in model_source:
+        from scripts.v41_dspark_eval.native_entry import specialize
+
+        return specialize(model_source, source, HOST_STEP_INPUT_NAMES | HOST_STEP_OUTPUT_NAMES,
+                          uniform_counts=uniform_counts)
     source = _adapt_engram_entry(source, model_source)
     return _adapt_count_abi(source, model_source, uniform_counts=uniform_counts)
 
@@ -1243,7 +1248,7 @@ def compile_single_in_process(
 
     eval_mod = _compile_entries(artifact_dir, uniform_counts=cfg.accept_control)
     entry = eval_mod.select_dspark_entry()
-    if os.getenv("V41_EVAL_VERSION_MODE") == "latest":
+    if os.getenv("V41_EVAL_VERSION_MODE") == "latest" and not getattr(eval_mod, "NATIVE_ARRAYS", False):
         from scripts.v41_dspark_eval.resident_abi import as_rank_arrays
 
         entry = as_rank_arrays(entry, HOST_STEP_INPUT_NAMES | HOST_STEP_OUTPUT_NAMES, group=cfg.accept_control)

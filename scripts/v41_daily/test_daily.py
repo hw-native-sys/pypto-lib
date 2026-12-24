@@ -315,7 +315,7 @@ class DailyTests(unittest.TestCase):
             reports.bundle("lowlat", raw, versions, env=env)
         timings = {name: dict(steps=steps(100, 8), gap_ms=2.4, uncertainty_us=100, gaps_us=[[2400]*8]*99)
                    for name in ("16K", "128K")}
-        with patch.object(reports, "collect", return_value=timings):
+        with patch.object(reports, "collect", return_value=timings), patch("original_trace.originals", return_value={}):
             rows, files = reports.bundle("lowlat", raw, versions, env=env)
         self.assertEqual(rows[0], ("16K", 1.0, 1.0, 0.8, 1250.0, 2.4, 0, 99))
         self.assertEqual(len(files["host-gaps.csv"].splitlines()), 199)

@@ -45,6 +45,10 @@ _ROUTED_E269E776 = "a23721d247d081fae68c4babe890fd21adc3174e84630e9a7c129f5f9dce
 # The cached projection, expert packing, and Decode topology are unchanged.
 _SHARED_FEC02A5D = "ed76d3008890b6bf402744fd0dea5fa51477076ee31c243a61694223ba5b8196"
 _ROUTED_FEC02A5D = "0e5ad304d04ac55cf46f0adc214301f6612bd5e6a15c9e777d261b542bd7b186"
+# The tracked model adds a configurable draft count and launch bounds to
+# the gate. These do not change checkpoint packing or the expert map.
+_SHARED_687BDC51 = "4b1827e65ee4664f69ea09ba1bfb03b5f7a2c0c91d2a83310d31ba16a58b0230"
+_ROUTED_687BDC51 = "3dc9e2321f82d06c6564bdc60438fd21a5fa4c1a40a5e153c9adfc5bfa109345"
 _GENERATION = ".generation-"
 _PACKERS = {
     False: (io.prepack_shared_backbone, io._pack_target_engram_weights),
@@ -114,9 +118,10 @@ def _compatible_contract(saved: object, current: dict, *, routed: bool) -> bool:
     if saved == current:
         return True
     if routed:
-        return (current["layout"] in (_ROUTED_E269E776, _ROUTED_FEC02A5D)
+        return (current["layout"] in (_ROUTED_E269E776, _ROUTED_FEC02A5D, _ROUTED_687BDC51)
                 and saved == dict(current, layout=_ROUTED_5623019E))
-    return (current["layout"] in (_SHARED_5B9CB874, _SHARED_5623019E, _SHARED_E269E776, _SHARED_FEC02A5D)
+    return (current["layout"] in (_SHARED_5B9CB874, _SHARED_5623019E, _SHARED_E269E776, _SHARED_FEC02A5D,
+                                  _SHARED_687BDC51)
             and saved == dict(current, layout=_SHARED_4C1CEBCC))
 
 

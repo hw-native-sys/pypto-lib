@@ -10,7 +10,7 @@
 
 import math
 
-_CASES = {"B8", "B16", "B32", "B64", "B128", "B256", "16K", "128K"}
+_CASES = {"EP8", "B8", "B16", "B32", "B64", "B128", "B256", "16K", "128K"}
 _LABELS = {
     "submit": "Submit",
     "dispatch": "Dispatch",
@@ -68,6 +68,8 @@ def render_svg(case: str, steps: list[dict], gap_ms: float, uncertainty_us: floa
     left = min(a for a, _ in windows[first:stop])
     right = max(b for _, b in windows[first:stop])
     name = f"Throughput · {case} per card" if high else f"Low latency · {case} context"
+    if case == "EP8":
+        name = "Accuracy · native EP8"
     parts = [
         '<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="944" viewBox="0 0 1120 944" '
         'font-family="Arial, Helvetica, sans-serif" role="img">',

@@ -17,19 +17,34 @@ Both modes require the same [natural input release](../v41_dataset/README.md).
 A failed sync stops both tracking jobs. Later failures affect only the
 suite that failed and leave its previous measurement visible.
 
-| Suite | Cases | Clock and rate |
-|---|---|---|
-| Throughput | 128K, equivalent EP64, balanced EPLB, K=3, 3.5 tokens per step, B8/16/32/64/128/256 per card, 3+10 steps | Minimum per-rank median. Rates use this Device wall time. The raw suite report also shows slowest-rank results. |
-| Lowlat | TP8, batch one, 16K and 128K with separate real snapshots, K=7, fixed five tokens, 10+100 steps | Minimum per-rank median. Group TPOT uses the sum of step maxima divided by 500 tokens. |
+## Tracking measurements
 
-The throughput comment labels `host_wall_median_ms` according to
-`host_timing` across all six batches. Synchronous replay measures
-the duration of `session.step()` (`run_duration`), excluding work outside
-the call. Pipelined replay measures the time between consecutive Host
-result returns (`result_interval`). The publisher rejects mixed timing
-modes. Both use the median over the ten measured steps. The per-card
-rate and milliseconds per token still use Device wall time. The full
-report retains per-user and eight-card rates.
+The throughput comment requires three independent groups. The two timing
+groups replay the same immutable weights, 128K snapshot, component lock,
+EPLB mapping and acceptance plan. Each uses B8/16/32/64/128/256 per card,
+equivalent EP64 with balanced EPLB on eight devices, three warmups and
+ten measured steps, K=3 and 3.5 accepted tokens per request per step.
+
+| Group | Configuration | Reported result |
+|---|---|---|
+| Accuracy | Physical EP8, all 384 target and 128 draft experts, LM-head TP8, real routing, no EPLB or forced counts | Compare the first 64 emitted IDs for each of eight requests with the locked Serving reference, allowing matching early EOS. |
+| Host overlap | Ordered submission with two feedback slots and no artificial gap | Mean Host result interval from warmup return 3 through measured return 10, including all submission, synchronization and feedback costs. |
+| Device performance | A separate sweep with `--device-gap auto` | Minimum of eight per-rank median Device wall times. This clock excludes time between steps. |
+
+The [DeepInfer references](baselines/deepinfer.md) are verified independently.
+The Host baseline comes from three continuous return windows per batch.
+The Device baseline preserves the original unpaced measurements. Each
+table uses its own clock for latency and rates. A Device advantage need
+not imply higher continuous output. Each group has a report, a terminal
+transcript and original Host timelines with private fields removed.
+The publisher rejects missing groups, duplicate measurements and mismatched
+inputs. The earlier fixed-mode captures remain separate from this protocol.
+
+Low latency stays independent. It measures TP8, batch one, 16K and 128K,
+K=7 and five tokens per steady step over 10+100 steps. Device wall is the
+minimum per-rank median. Group TPOT is the sum of step maxima divided by
+500 tokens. Low latency has its own report, terminal log and full trace.
+The Prefill job publishes [its separate evidence](../v41_prefill_eval/README.md).
 
 ## Natural input baseline
 
@@ -50,7 +65,7 @@ The title links to the full report with the same swimlanes and earlier
 submission counts. Each figure shows all measured steps and four
 consecutive steps in detail.
 Download the adjacent JSON and open it in Perfetto to zoom into any
-step. The public trace uses relative time and logical tracks for Submit,
+step. The compact trace uses relative time and logical tracks for Submit,
 Dispatch, Native Prepare, Device execution and Complete. Its track IDs
 are synthetic. Actual OS IDs and raw log attributes stay private.
 
@@ -126,14 +141,19 @@ select prompt files or unversioned snapshots.
 The scripts under the state directory are trusted site adapters. On the
 deployment host the following interfaces are used.
 
-- `throughput/preflight.sh perf 8,16,32,64,128,256` checks all six
-  compiled programs, runtime and snapshot with `throughput/config.json`.
-  `throughput/board.sh perf OUT 8,16 "$TASK_DEVICE"` runs a pair at a
-  time in a single output tree. It retains per-case traces privately and
-  saves `display-8_16.log` there. Repeat for 32,64 and 128,256.
-  `throughput/report.sh OUT` creates the stock report under `OUT/report`.
-  `throughput/verify-run.sh OUT` checks each raw dispatch against the
-  saved JSON and emits `verified-traces.csv` for all 480 measured calls.
+- Tracking throughput preparation builds one EP8 accuracy program and six
+  EP64 performance programs. `throughput/board.sh accuracy OUT/accuracy "$TASK_DEVICE"`
+  runs `accuracy --accuracy-mode token --max-steps 40 --host-trace`
+  and saves `display-accuracy.log`. For each pair of batches, run
+  `throughput/board.sh host OUT/host 8,16 "$TASK_DEVICE"` with
+  `--device-gap off`, then the independent `device` stage in `OUT/device`
+  with `--device-gap auto`. Repeat for 32,64 and 128,256. Each side saves
+  `display-8_16.log` and its counterparts, plus one trace per case.
+  `throughput/report.sh DIR` creates each performance report in `DIR/report`.
+  `throughput/verify-run.sh DIR` checks all 480 dispatches per group against
+  saved results and emits `verified-traces.csv`. Boards must use a private
+  temporary directory. An optional `warm.sh` accepts the arguments of
+  `warm.py` and maintains a readiness marker for the entire selected suite.
 - `lowlat/preflight.sh` checks the native extension, inputs and compiled
   program against `lowlat/versions.json`. `lowlat/board.sh perf OUT
   "$TASK_DEVICE"` runs both lengths in one allocation with a fresh output
@@ -186,7 +206,7 @@ An advisory lock prevents overlapping instances. A dated directory
 `run/YYYY-MM-DD` prevents duplicate daily attempts. Inputs are warmed in
 evictable host file mappings before requesting cards. The queued worker
 rechecks readiness before running. Each job has a 179-second wall limit.
-The default budget for warming and device work is two hours per suite
+The default budget for warming and device work is six hours per suite
 including queue time. Offline builds run before that budget starts. An unavailable device, wrong revision, invalid trace, missing batch,
 failed upload or changed comment prevents that update. The other suite is
 still attempted. Check `status.json` and the logs in the date directory.

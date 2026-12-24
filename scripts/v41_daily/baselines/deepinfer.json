@@ -1,0 +1,47 @@
+{
+  "inputs": {
+    "dataset_id": "047d69583934ecb69753f208264ce6bf0980392826ae380e7fd30cfe91ad240e",
+    "snapshot_id": "4493c1a4bed24a6cade404c864f075af",
+    "checkpoint_identity": "d7695d5e35774fff0a50a9d1d99f12781654fd11e5011a19a7c859955d57b114",
+    "prompt_sha256": "c488e708d2e2984bd0d100bbd21b61dd8456644d9d4f3d2eae08d9fd688466cb",
+    "capture_manifest_sha256": "9a794f3500eaaf1aa9213019d892171f7469283a81940884a1aa343270acfe1a",
+    "capture_source_identity": "77a9385222c21e1811026a3e13b77794674ff74b440a525c5e21052929b6bf68",
+    "serving_build": "8bc4316ca8de16b005a2315924d93d99160fe0f5f2139317197ba2d04e4c08d6"
+  },
+  "workload": {
+    "physical_ep": 8,
+    "equivalent_ep": 64,
+    "context": 131072,
+    "eplb": true,
+    "routing": "balanced",
+    "warmup": 3,
+    "rounds": 10,
+    "verification_width": 4,
+    "mean_accepted": 3.5
+  },
+  "components": {
+    "DeepInfer": "68f0edbe7f273b2465303b014a5b763b0d3643df",
+    "DeepGEMM-Ascend": "fd5d22d85e17d6b47bab5587a53cde4a7c3c7cf7",
+    "DeepSelect": "e90f113014a2b8ad49082ecc4829c4511b1e9c13",
+    "TileKernels": "370fc7fcc09a6f7ea04679ee65c9a9f3b50f4a18",
+    "FlashMLA": "bfba1fdfafc28fd9eb9b8e91319033976339940c",
+    "DeepEP-Ascend": "3b25377d04b24fc6154698ded78a2bcb2c59afff"
+  },
+  "runtime": {
+    "cann": "cann-9.3.0",
+    "python": "3.11.6",
+    "torch": "2.10.0",
+    "torch_npu": "2.10.0.post7",
+    "tilelang": "0.1.15",
+    "safetensors": "0.8.0"
+  },
+  "host": {
+    "date": "2026-12-24",
+    "groups": 3
+  },
+  "device": {
+    "date": "2026-12-22",
+    "groups": 3,
+    "extra_groups_through_batch_64": 6
+  }
+}
