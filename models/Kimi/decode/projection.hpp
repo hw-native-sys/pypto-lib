@@ -124,25 +124,39 @@ __aicore__ inline void last_projection(__gm__ BF *x, __gm__ BF *w, __gm__ BF *ou
     pipe_barrier(PIPE_ALL);
 }
 
+// Keep a panel in local L1 only if the next wave has the same row
+// stride, weight strip and owner. A change of tile layout breaks the chain.
+constexpr int ReadAhead = 2;
+constexpr int FromL1 = 1;
+
 // QKV and gate consume four L1 panels in rotation. Independent event
 // ranges let MTE2 refill a weight panel as soon as its own L0B load
 // finishes. MTE1 can continue loading the corresponding activations.
 template <int N, int Height = M, bool Local = false, class T>
-__aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, int width, int tile,
+__aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, int width, int tile, int reuse = 0,
                                      __gm__ BF *expansion = nullptr, __gm__ BF *beta_weight = nullptr,
-                                     __gm__ BF *beta_output = nullptr) {
+                                     __gm__ BF *beta_output = nullptr, __gm__ BF *end_weight = nullptr,
+                                     __gm__ float *end_raw = nullptr) {
     constexpr int K = N > 128 || Height > 128 ? 64 : 128;
     // Keep the two narrow projections together in L1. Three banks
     // leave enough space for the subsequent expansion on tall tiles.
-    static_assert(N != D + 16 || Local);
-    constexpr int Step = 128, Banks = (N == D + 16 && Height == 256) ? 3 : 4;
+    constexpr bool End = N == D + 32;
+    constexpr bool Narrow = N == D + 16 || End;
+    static_assert(!Narrow || Local);
+    constexpr int Step = 128;
+    constexpr int Banks = (Narrow && Height == 256) ? 3 : 4;
+    constexpr int Events = 2 * Banks;
+    static_assert(Events <= 8);
     constexpr bool Wide = Height == 256 && N >= 192;
+    constexpr bool Carry = Wide;
+    constexpr int Panels = 3;
+    static_assert(!Carry || Banks >= Panels);
     static_assert(Hidden % Step == 0 && Step % K == 0);
     static_assert(Banks * Step * (Height + N) * sizeof(BF) <= 512 * 1024);
     static_assert(2 * sizeof(BF) * K * (Height > N ? Height : N) <= 65536);
     set_loop3_para(1);
     set_mte2_nz_para((uint64_t(Height) << 32) | (1ULL << 16) | 1);
-    for (int i = 0; i < 2 * Banks; ++i)
+    for (int i = 0; i < Events; ++i)
         set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
     for (int i = 0; i < 2; ++i)
         set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(i));
@@ -153,26 +167,31 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
         auto a = (__cbuf__ uint16_t *)(uintptr_t)(bank * Height * Step * 2);
         auto b = (__cbuf__ uint16_t *)(uintptr_t)((Banks * Height + bank * N) * Step * 2);
         wait_flag(PIPE_MTE1, PIPE_MTE2, wev);
-        if constexpr (N == D + 16) {
+        if constexpr (Narrow) {
             copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * D), 0, Step / 16, D * 32, 0,
                                      0, false, 0, D * 32, N * 32);
             copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)(b + D * 16), (__gm__ uint8_t *)(beta_weight + k * 16), 0,
                                      Step / 16, 16 * 32, 0, 0, false, 0, 16 * 32, N * 32);
+            if constexpr (End)
+                copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)(b + (D + 16) * 16),
+                                         (__gm__ uint8_t *)(end_weight + k * (3 * P)), 0, Step / 16, 16 * 32, 0, 0,
+                                         false, 0, 3 * P * 32, N * 32);
         } else if constexpr (Local || N == 16)
             copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * width), 0, 1, Step * N * 2,
                                      0, 0, false, 0, Step * N * 2, Step * N * 2);
-        else
+        else if (!Carry || !(reuse & FromL1) || k >= Panels * Step)
             copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * width + tile * N * 16), 0,
                                      Step / 16, N * 32, 0, 0, false, 0, width * 32, N * 32);
         set_flag(PIPE_MTE2, PIPE_MTE1, wev);
         wait_flag(PIPE_MTE1, PIPE_MTE2, xev);
-        copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(x + k), 0, Hidden * 2, 0, Height, Step, 0, false);
+        if (!Carry || !(reuse & FromL1) || k >= Panels * Step)
+            copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(x + k), 0, Hidden * 2, 0, Height, Step, 0, false);
         set_flag(PIPE_MTE2, PIPE_MTE1, xev);
         if constexpr (Local) {
             // Store Wb above both panel rings. Only its first consumer waits for it.
             static_assert((Height + N) * Banks * Step * 2 <= ExpansionBase &&
                           ExpansionBase + P * D * 2 <= 512 * 1024);
-            if (k + Step == Hidden) {
+            if (k + 3 * Step == Hidden) {
                 auto wb = (__cbuf__ uint8_t *)ExpansionBase;
                 copy_gm_to_cbuf_align_v2(wb, (__gm__ uint8_t *)expansion, 0, 1, P * D * 2, 0, 0, false, 0,
                                          P * D * 2, P * D * 2);
@@ -206,11 +225,17 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
     if constexpr (!Wide)
         sync<PIPE_M, PIPE_FIX>();
     if constexpr (Local) {
-        if constexpr (N == D + 16) {
+        if constexpr (Narrow) {
             constexpr uint64_t shape = (uint64_t(16) << 32) | (uint64_t(Height) << 16) | (uint64_t(16) << 4);
             constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
             constexpr uint64_t ctrl = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | Height;
             copy_matrix_cc_to_gm(beta_output, (__cc__ float *)(uintptr_t)(D * Height * 4), shape, ctrl);
+        }
+        if constexpr (End) {
+            constexpr uint64_t shape = (uint64_t(3 * P) << 32) | (uint64_t(Height) << 16) | (uint64_t(16) << 4);
+            constexpr uint64_t ctrl = (1ULL << 43) | Height;
+            copy_matrix_cc_to_gm(end_raw, (__cc__ float *)(uintptr_t)((D + 16) * Height * sizeof(float)), shape,
+                                 ctrl);
         }
         // Preserve the BF16 rounding point between the two projections.
         copy_matrix_cc_to_cbuf((__cbuf__ BF *)0, (__cc__ float *)0, 0, D, Height, Height * 16, Height, 0, 0, 0,
@@ -223,8 +248,28 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
             (1ULL << 43) | (Wide ? (3ULL << 32) : 0) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | Height;
         copy_matrix_cc_to_gm(out + tile * N, (__cc__ float *)0, shape, ctrl);
     }
-    for (int i = 0; i < 2 * Banks; ++i)
-        wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
+    if constexpr (Carry) {
+        // Each ring slot is free once its last L0 load has completed.
+        // Do not wait for the other panels before refilling that slot.
+        for (int bank = 0; bank < Banks; ++bank) {
+            int k = bank * Step;
+            auto a = (__cbuf__ uint16_t *)(uintptr_t)(bank * Height * Step * 2);
+            auto b = (__cbuf__ uint16_t *)(uintptr_t)((Banks * Height + bank * N) * Step * 2);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(bank));
+            if (bank < Panels && (reuse & ReadAhead)) {
+                copy_gm_to_cbuf_multi_nd2nz(a, (__gm__ uint16_t *)(x + Wave * Height * Hidden + k), 0, Hidden * 2,
+                                            0, Height, Step, 0, false);
+            }
+            wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(bank + Banks));
+            if (bank < Panels && (reuse & ReadAhead)) {
+                copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * width + tile * N * 16),
+                                         0, Step / 16, N * 32, 0, 0, false, 0, width * 32, N * 32);
+            }
+        }
+    } else {
+        for (int i = 0; i < Events; ++i)
+            wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(i));
+    }
     for (int i = 0; i < 2; ++i)
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(i));
     if constexpr (Local)

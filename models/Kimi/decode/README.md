@@ -44,11 +44,20 @@ output from two waves earlier. Vector consumes the intervening wave.
 Before an output is available, the 128-row path on 32 cores dedicates
 21 workers to QKV, seven to the gate, and two each to decay and beta.
 
-Each initial 256-row tile uses 16 workers. QKV occupies 11 workers
-with ten 208-column tiles and one 224-column tile. The gate uses four
-192-column tiles. The last worker combines decay A with beta, passes
-the rounded bottleneck to the expansion in L1, and writes beta to the
-workspace.
+Each initial 256-row tile uses 16 workers. Eleven workers handle
+208 QKV columns each, and four compute 192 gate columns each. The
+remaining worker shares one activation read across decay A, beta
+and the last 16 columns of QKV. FIX keeps QKV in FP32, writes the
+rounded bottleneck to L1 for decay B, and stores beta in the workspace.
+
+On a 512-row wave, adjacent input workers handle the same weight panel
+with different row groups. When the next wave keeps the same assignment,
+a worker can load its first three 128-column K panels of input and
+weights into L1 as the previous matching slots become free. At the
+transition to the steady schedule, column ownership changes and the
+workers load fresh panels. Within the timed kernel, idle Vector
+workers also read the first 2048 columns of the following input wave
+to warm the cache. This read uses the unused second UB region.
 
 In a full steady wave on 32 Cube workers, the narrow projection
 worker also produces two output tiles of width 128 per row group.
@@ -68,8 +77,10 @@ products with the incoming checkpoint. Two lower triangular matrices
 describe how earlier updates affect each later position. An eight-step
 forward substitution then yields the updates and outputs without
 writing a full state matrix for each draft. All intermediate state
-products and the solve use FP32. The caller receives FP16 replay updates
-and keys and FP32 decay factors.
+products and the solve use FP32. Vector reuses four checkpoint rows at
+a time. Normalization and substitution write FP16 replay copies of
+keys and updates directly, keeping their FP32 values for computation.
+The caller receives these copies and the FP32 decay factors.
 
 ## State ownership
 

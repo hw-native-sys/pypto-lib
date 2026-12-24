@@ -11,7 +11,9 @@
 
 // A single group of 64 lanes covers two halves of a key. The only horizontal
 // operations are the row norms and the two state/vector products.
-__aicore__ inline void normalize(__ubuf__ BF *raw, __ubuf__ float *out, uint16_t n, float scale) {
+template <bool Emit = false>
+__aicore__ inline void normalize(__ubuf__ BF *raw, __ubuf__ float *out, uint16_t n, float scale,
+                                 __ubuf__ half *record = nullptr) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         vector_f32 one;
@@ -36,6 +38,13 @@ __aicore__ inline void normalize(__ubuf__ BF *raw, __ubuf__ float *out, uint16_t
             vmul(y, y, r, all, MODE_ZEROING);
             vsts(x, out, t * D, NORM_B32, all);
             vsts(y, out, t * D + 64, NORM_B32, all);
+            if constexpr (Emit) {
+                vector_f16 lo, hi;
+                vcvt(lo, x, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(hi, y, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vsts(lo, record, t * D, PK_B32, all);
+                vsts(hi, record, t * D + 64, PK_B32, all);
+            }
         }
     }
 }
@@ -129,13 +138,13 @@ __aicore__ inline void coefficients(__ubuf__ float *q, __ubuf__ float *k, __ubuf
 }
 
 // Sixteen dot products per state row cover both the eight predictions
-// and the eight outputs. Keep eight checkpoint rows live across all of them.
+// and the eight outputs. Keep four checkpoint rows live across all of them.
 __aicore__ inline void project_state(__ubuf__ float *state, __ubuf__ float *p, __ubuf__ float *dots) {
     __VEC_SCOPE__ {
         mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
         auto first = pset_b32(PAT_VL1);
-        constexpr int R = 8;
+        constexpr int R = 4;
         for (uint16_t g = 0; g < static_cast<uint16_t>(D / R); ++g) {
             int row = g * R;
             vector_f32 lo[R], hi[R];
@@ -163,9 +172,9 @@ __aicore__ inline void project_state(__ubuf__ float *state, __ubuf__ float *p, _
 
 // Forward substitution in time, parallel across value channels. Dots
 // holds the key products in rows 0..7 and the query products in rows 8..15.
-// Overwrite them with U and the attention output, respectively.
+// Keep the FP32 updates in registers and emit FP16 copies for replay.
 __aicore__ inline void triangular_solve(__ubuf__ float *dots, __ubuf__ float *kk, __ubuf__ float *kq,
-                                        __ubuf__ float *beta, __ubuf__ float *val) {
+                                        __ubuf__ float *beta, __ubuf__ BF *val, __ubuf__ half *updates) {
     __VEC_SCOPE__ {
         mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
@@ -175,7 +184,9 @@ __aicore__ inline void triangular_solve(__ubuf__ float *dots, __ubuf__ float *kk
 #pragma unroll
             for (uint16_t t = 0; t < static_cast<uint16_t>(S); ++t) {
                 vector_f32 a, b, c, w, y;
-                vlds(a, val, t * D + i * 64, NORM);
+                vector_bf16 mix;
+                vlds(mix, val, t * D + i * 64, UNPK_B16);
+                vcvt(a, mix, all, PART_EVEN);
                 vlds(b, dots, t * D + i * 64, NORM);
                 vlds(y, dots, (t + S) * D + i * 64, NORM);
                 vlds(w, beta, t, BRC_B32);
@@ -192,34 +203,11 @@ __aicore__ inline void triangular_solve(__ubuf__ float *dots, __ubuf__ float *kk
                 vmul(u[t], u[t], w, all, MODE_ZEROING);
                 vlds(c, kq, t * (S + 1), BRC_B32);
                 vmula(y, c, u[t], all);
-                vsts(u[t], dots, t * D + i * 64, NORM_B32, all);
+                vector_f16 update;
+                vcvt(update, u[t], all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vsts(update, updates, t * D + i * 64, PK_B32, all);
                 vsts(y, dots, (t + S) * D + i * 64, NORM_B32, all);
             }
-        }
-    }
-}
-__aicore__ inline void expand_value(__ubuf__ BF *v, __ubuf__ float *value) {
-    __VEC_SCOPE__ {
-        auto all = pset_b32(PAT_ALL);
-        for (uint16_t j = 0; j < static_cast<uint16_t>(D * S / 64); ++j) {
-            vector_bf16 raw;
-            vector_f32 x;
-            vlds(raw, v, j * 64, UNPK_B16);
-            vcvt(x, raw, all, PART_EVEN);
-            vsts(x, value, j * 64, NORM_B32, all);
-        }
-    }
-}
-__aicore__ inline void pack(__ubuf__ half *dst, __ubuf__ float *src, uint16_t parts) {
-    __VEC_SCOPE__ {
-        auto all = pset_b32(PAT_ALL);
-        mem_bar(VST_VLD);
-        for (uint16_t i = 0; i < parts; ++i) {
-            vector_f32 x;
-            vector_f16 y;
-            vlds(x, src, i * 64, NORM);
-            vcvt(y, x, all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vsts(y, dst, i * 64, PK_B32, all);
         }
     }
 }
