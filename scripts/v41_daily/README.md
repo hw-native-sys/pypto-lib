@@ -27,9 +27,13 @@ ten measured steps, K=3 and 3.5 accepted tokens per request per step.
 
 | Group | Configuration | Reported result |
 |---|---|---|
-| Accuracy | Physical EP8, all 384 target and 128 draft experts, LM-head TP8, real routing, no EPLB or forced counts | Compare the first 64 emitted IDs for each of eight requests with the locked Serving reference, allowing matching early EOS. |
+| Accuracy | Physical EP8, all 384 target and 128 draft experts, LM-head TP8, real routing, no EPLB or forced counts | Decode from the last prompt ID, verify the generated digit and EOS against the answer key and locked Serving trace, then report all eight answers. |
 | Host overlap | Ordered submission with two feedback slots and no artificial gap | Mean Host result interval from warmup return 3 through measured return 10, including all submission, synchronization and feedback costs. |
 | Device performance | A separate sweep with `--device-gap auto` | Minimum of eight per-rank median Device wall times. This clock excludes time between steps. |
+
+The [EP8 answer capture](../v41_dspark_eval/README.md#daily-ep8-generated-answers)
+has zero warmup steps. The publisher checks the dedicated snapshot ID and
+all eight answers independently of the two warmed timing captures.
 
 The [DeepInfer references](baselines/deepinfer.md) are verified independently.
 The Host baseline comes from three continuous return windows per batch.
@@ -38,7 +42,9 @@ table uses its own clock for latency and rates. A Device advantage need
 not imply higher continuous output. Each group has a report, a terminal
 transcript and original Host timelines with private fields removed.
 The publisher rejects missing groups, duplicate measurements and mismatched
-inputs. The earlier fixed-mode captures remain separate from this protocol.
+inputs. When queued work crosses midnight, all three groups must still
+share one lock, span at most twelve hours and finish on the publication
+day in Beijing. The title records both dates. The earlier fixed-mode captures remain separate from this protocol.
 
 Low latency stays independent. It measures TP8, batch one, 16K and 128K,
 K=7 and five tokens per steady step over 10+100 steps. Device wall is the
@@ -143,7 +149,7 @@ deployment host the following interfaces are used.
 
 - Tracking throughput preparation builds one EP8 accuracy program and six
   EP64 performance programs. `throughput/board.sh accuracy OUT/accuracy "$TASK_DEVICE"`
-  runs `accuracy --accuracy-mode token --max-steps 40 --host-trace`
+  runs `accuracy --snapshot-dir "$ANSWER_SNAPSHOT" --accuracy-mode token --max-steps 40 --host-trace`
   and saves `display-accuracy.log`. For each pair of batches, run
   `throughput/board.sh host OUT/host 8,16 "$TASK_DEVICE"` with
   `--device-gap off`, then the independent `device` stage in `OUT/device`

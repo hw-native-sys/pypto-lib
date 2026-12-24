@@ -147,6 +147,16 @@ def check_links(body, files, suite):
                     require(link.split("#")[0] in files, f"Missing report target in {name}: {link}")
 
 
+def measurement_window(dates, expected, grouped):
+    """A locked three-group run may queue across midnight. Keep both dates in its record."""
+    require(len(dates) == expected, "Incomplete measurement sweep")
+    start, end = min(dates), max(dates)
+    if start.date() != end.date():
+        require(grouped and (end - start).total_seconds() <= 12 * 3600,
+                "Measurements span different daily runs")
+    return start, end
+
+
 def publish(state, suite, source, *, operation="preview"):
     """First installation uses 'upload' and an explicit one-time comment creation."""
     require(not os.environ.get("PYTHONOPTIMIZE"), "Trace verification requires Python assertions")
@@ -178,10 +188,10 @@ def publish(state, suite, source, *, operation="preview"):
         sources = list((source / "ep64").glob("gb*.json")) if suite == "throughput" else [source / "results.json"]
     dates = [datetime.fromtimestamp(p.stat().st_mtime, BEIJING) for p in sources]
     expected = 13 if grouped else (6 if suite == "throughput" else 1)
-    require(len(dates) == expected and len({d.date() for d in dates}) == 1,
-            "Expected one complete sweep from a single Beijing day")
-    measured = max(dates).timestamp()
-    when = max(dates).date().isoformat()
+    first, last = measurement_window(dates, expected, grouped)
+    measured = last.timestamp()
+    when = last.date().isoformat()
+    info["measured_from"] = first.isoformat(timespec="seconds")
     info["measured_at"] = datetime.fromtimestamp(measured, BEIJING).isoformat(timespec="seconds")
     files["versions.json"] = clean(encode(info))
     dest = source / "publication"

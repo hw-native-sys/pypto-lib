@@ -159,16 +159,26 @@ def snapshot_record(path, data, checkpoint, length):
     )
 
 
-def verified_snapshot(directory, checkpoint, length, *, path=None, manifest=None):
+def answer_path(dataset_id, checkpoint):
+    return path_for(dataset_id, checkpoint, 131072).with_name("answers_128k_r1")
+
+
+def verified_snapshot(directory, checkpoint, length, *, path=None, manifest=None, answers=False):
     """An untrusted capture cannot opt itself into cross-version replay."""
     data = dataset(directory, length)
-    expected = path_for(data["dataset_id"], checkpoint, length)
+    if answers:
+        from scripts.v41_dataset.dataset import answer_snapshot
+
+        expected = answer_path(data["dataset_id"], checkpoint)
+        record = answer_snapshot()
+    else:
+        expected = path_for(data["dataset_id"], checkpoint, length)
+        lock = json.loads(LOCK.read_bytes())
+        if lock.get("format") != "v41_dataset_snapshots_v1":
+            raise ValueError("Unsupported dataset snapshot lock")
+        record = lock["snapshots"].get(str(length))
     if expected.resolve() != expected or (path is not None and Path(path).resolve() != expected):
         raise ValueError("Unexpected dataset snapshot location")
-    lock = json.loads(LOCK.read_bytes())
-    if lock.get("format") != "v41_dataset_snapshots_v1":
-        raise ValueError("Unsupported dataset snapshot lock")
-    record = lock["snapshots"].get(str(length))
     if (record is None or record != snapshot_record(expected, data, checkpoint, length)
             or (manifest is not None and manifest != json.loads((expected / "manifest.json").read_bytes()))):
         raise ValueError("Unapproved dataset snapshot or modified serving artifacts")

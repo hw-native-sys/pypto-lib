@@ -143,7 +143,8 @@ def add_swimlanes(files, suite, raw, traces):
         stem = "host-" + key.lower()
         files[stem + ".svg"] = render_svg(key, steps, data["gap_ms"], data["uncertainty_us"])
         files[stem + ".json"] = _perfetto(data)
-        row.update(device_gap_ms=data["gap_ms"], host_swimlane=stem + ".svg",
+        row.update(device_gap_ms=data["gap_ms"], max_device_gap_ms=max(max(gap) for gap in values) / 1000,
+                   host_swimlane=stem + ".svg",
                    early_submits=ahead, step_boundaries=len(values))
         summary.append(f"| {key} | {data['gap_ms']:.4f} | {ahead}/{len(values)} | "
                        f"{data['uncertainty_us']:.3f} | [SVG]({stem}.svg) · [Perfetto JSON]({stem}.json) |")

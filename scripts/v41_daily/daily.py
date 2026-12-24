@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 
@@ -108,9 +109,14 @@ def submit(board, work, label, gate, deadline):
     """Only the device step belongs in the allocator. Gate again when the job really starts."""
     ready, pid, wait = gate
     marker = shlex.quote(str(ready))
+    # A complete page scan may temporarily withdraw the marker just as the
+    # previous owner releases all eight cards. Wait briefly within the same
+    # 179-second budget, then decline the allocation if still cold.
     command = (
-        f'if ! kill -0 {pid} 2>/dev/null || ! test -s {marker} || '
-        f'! test "$(find {marker} -mmin -3 -print 2>/dev/null)" = {marker}; '
+        f'left=35; while kill -0 {pid} 2>/dev/null && test "$left" -gt 0; do '
+        f'if test -s {marker} && test "$(find {marker} -mmin -3 -print 2>/dev/null)" = {marker}; '
+        'then break; fi; left=$((left-1)); sleep 1; done; '
+        f'if test "$left" -eq 0 || ! kill -0 {pid} 2>/dev/null; '
         'then echo "daily: cold inputs before launch"; exit 74; fi; '
         + shlex.join(list(map(str, board))) + ' "$TASK_DEVICE"'
     )
@@ -162,6 +168,30 @@ def stages(home, suite, source, mode):
             yield label, [*launcher, group, path, batches]
 
 
+def retire_cold_attempt(work, board):
+    """Archive only the interrupted stage. Never resume a pair from a failed launch."""
+    if len(board) == 4 and board[2] == "accuracy":
+        folder = board[3]
+        require(folder == work / "throughput" / "accuracy", "Unexpected EP8 retry")
+        if folder.exists():
+            folder.rename(Path(tempfile.mkdtemp(dir=work, prefix="cold-ep8-")) / "accuracy")
+        return
+    if len(board) != 5 or board[2] not in ("host", "device"):
+        return
+    _, _, group, folder, pair = board
+    require(folder == work / "throughput" / group and pair in ("8,16", "32,64", "128,256"),
+            "Unexpected throughput retry")
+    paths = [folder / f"display-{pair.replace(',', '_')}.log"]
+    for batch in pair.split(","):
+        paths.append(folder / "ep64" / f"gb{8 * int(batch)}.json")
+        paths.extend(p.parent for p in (folder / "tasks").glob(f"traces-*/b{batch}.strace.log"))
+    if any(p.exists() for p in paths):
+        target = Path(tempfile.mkdtemp(dir=work, prefix=f"cold-{group}-"))
+        for item in paths:
+            if item.exists():
+                item.rename(target / item.name)
+
+
 def measure(state, suite, work, budget, mode):
     home, source = deployment(state, mode) / suite, work / suite
     preflight(state, suite, work, mode, prepare=True)
@@ -169,6 +199,7 @@ def measure(state, suite, work, budget, mode):
     with warmed(state, suite, work, deadline, mode) as gate:
         for label, board in stages(home, suite, source, mode):
             while not submit(board, work, label, gate, deadline):
+                retire_cold_attempt(work, board)
                 log("Inputs cooled in queue, waiting for another complete scan", label)
                 time.sleep(15)
     if suite == "throughput":

@@ -20,12 +20,14 @@ independent six-batch replays of the same 128K state. Host intervals come
 from the unpaced run and Device wall from the automatic gap run.
 
 On a prepared system with eight assigned devices, run the following
-commands with the same configuration, snapshot and weight directory.
+commands with the same configuration and weight directory. Set
+`ANSWER_SNAPSHOT` to the reviewed `answers_128k_r1` directory and
+`PERF_SNAPSHOT` to the warmed `full_128k_r1` directory.
 
 ```bash
-python "$EVAL" accuracy --config eval_config.json --accuracy-mode token --max-steps 40 --host-trace --show-sample --output-dir "$OUT/accuracy" -d "$TASK_DEVICE"
-python "$EVAL" perf --config eval_config.json --device-gap off --output-dir "$OUT/host" -d "$TASK_DEVICE"
-python "$EVAL" perf --config eval_config.json --device-gap auto --output-dir "$OUT/device" -d "$TASK_DEVICE"
+python "$EVAL" accuracy --config eval_config.json --snapshot-dir "$ANSWER_SNAPSHOT" --accuracy-mode token --max-steps 40 --host-trace --show-sample --output-dir "$OUT/accuracy" -d "$TASK_DEVICE"
+python "$EVAL" perf --config eval_config.json --snapshot-dir "$PERF_SNAPSHOT" --enable-chip-swimlane 0 --device-gap off --output-dir "$OUT/host" -d "$TASK_DEVICE"
+python "$EVAL" perf --config eval_config.json --snapshot-dir "$PERF_SNAPSHOT" --enable-chip-swimlane 0 --device-gap auto --output-dir "$OUT/device" -d "$TASK_DEVICE"
 ```
 
 A token regression can compare an audited consumer with the immutable
@@ -80,7 +82,7 @@ option affects throughput performance replay only. It does not set hardware
 clocks, change the acceptance plan, or change accuracy replay.
 
 ```bash
-python scripts/v41_dspark_eval/eval.py perf --config eval_config.json --device-gap auto
+python scripts/v41_dspark_eval/eval.py perf --config eval_config.json --snapshot-dir "$PERF_SNAPSHOT" --enable-chip-swimlane 0 --device-gap auto
 ```
 
 The flag alone selects `auto`. It uses per-card batch size to choose how
@@ -660,6 +662,37 @@ Restart old in-progress checkpoints without this information in a new directory.
 The final manifest is published only after the six KV pools, host metadata, device state
 and matching nonempty reference trace are saved.
 
+### Daily EP8 generated answers
+
+The accuracy capture has its own directory and [content lock](answer_snapshot.json).
+It preserves the ordered 131,072 input IDs of all eight requests. The Serving
+producer fills the KV for the first 131,071 tokens of each input. The decoder
+receives the final prompt token with no draft proposals and no warmup.
+The live full-expert EP8 run emits the answer digit and EOS for each request.
+The driver verifies the answer key and EOS in the reference, then compares
+the live IDs up to and including EOS. It captures all 40 reference steps for
+diagnostics. Only the accepted output through EOS counts towards the verdict.
+
+The performance snapshot has two warmup steps. These one-digit responses
+can already have finished by that point. Using that state for question
+accuracy would measure continuation beyond EOS.
+
+For a fresh offline capture, use the pinned Serving producer with the
+dataset and an explicit private output directory. Preserve the default
+chunk size of 2048 and use the same invocation for a paused capture.
+
+```bash
+python scripts/v41_dspark_eval/eval.py dump --config "$CFG" --output-dir "$CAPTURE" \
+  --last-prompt-token --warmup-steps 0 --verify-steps 40 --resumable --lm-head-tp 8
+```
+
+An independent reviewer can reproduce the full record with
+`dataset_kv.snapshot_record`. Cross-version replay verifies all shards,
+the committed reference, tensor layouts, checkpoint and consumer identities.
+Use the reviewed `answers_128k_r1` directory with `accuracy --snapshot-dir`,
+`--accuracy-mode token --max-steps 40 --show-sample --host-trace`.
+Keep the separate warmed snapshot for performance replay.
+
 ### Native EP8 accuracy criteria
 
 For output-token acceptance, add `--accuracy-mode token` to the 40-step
@@ -675,7 +708,8 @@ The default `--accuracy-mode strict` retains the developer checks.
 Only the selected criterion controls the accuracy verdict and exit status.
 Invalid inputs and execution errors still stop the run. Both modes keep
 numerical diagnostics in the raw `accuracy_result.json` for troubleshooting.
-Sample text is streamed only while the developer checks pass.
+Strict sample text requires the developer checks to pass. Token mode can
+show the live accepted IDs decoded for each request.
 
 The draft diagnostic ranks the saved MTP candidates by log probability.
 It averages unordered Top-10 set overlap over published positions with

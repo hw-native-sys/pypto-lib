@@ -642,6 +642,8 @@ def _check_request_config(
     geometry = manifest["pool_geometry"] if manifest else {}
     recorded = manifest.get("dump_config", {}) if manifest else {}
     directory = dump.get("dataset_dir")
+    if performance and "decode_anchor" in recorded:
+        raise ValueError("The pre-answer capture is reserved for EP8 accuracy")
     if directory and (dump.get("sample_question") or dump.get("question_only") or dump.get("prompts_file")):
         raise ValueError("Cannot mix dataset and custom prompts")
     direct = dump.get("question_only", False)
@@ -695,7 +697,26 @@ def _check_request_config(
                                   "Question differs from snapshot. Capture fresh KV for this question."))
 
 
-def _check_decode_positions(manifest: dict, state: dict, host: dict) -> None:
+def _check_answer_anchor(manifest, state, slots, live, directory):
+    """Validate all eight ungenerated answers at the exact prompt boundary."""
+    cfg = manifest["dump_config"]
+    geom = manifest["pool_geometry"]
+    if (cfg["decode_anchor"] != "last_prompt_token" or cfg["prefill_tokens"] != 131071
+            or geom["prompt_tokens"] != 131072 or geom["requests_per_rank"] != 1
+            or geom["dump_seq_lens"] != [131072] * WORLD_SIZE
+            or cfg["warmup_steps"] != 0 or manifest["warmup_steps"] != 0
+            or not bool((live[:, 0, STATE_DRAFT_COUNT] == 0).all())):
+        raise ValueError("Expected a fresh prompt without generated tokens or proposals")
+    bank = dataset_kv.dataset(directory or prompt_bank.default_directory(), 131072)
+    held = state["state_tokens"][torch.arange(WORLD_SIZE), slots[:, 0], 0]
+    history = live[:, 0, STATE_ENGRAM_HISTORY_START:STATE_ENGRAM_HISTORY_START + STATE_ENGRAM_HISTORY_WIDTH]
+    for rank, prompt in enumerate(bank["prompts"]):
+        if (held[rank].item() != prompt[-1]
+                or history[rank].tolist() != prompt[-2:-2 - STATE_ENGRAM_HISTORY_WIDTH:-1]):
+            raise ValueError(f"Rank {rank} is not at the last prompt token")
+
+
+def _check_decode_positions(manifest: dict, state: dict, host: dict, dataset_dir=None) -> None:
     """Confirm that live slot positions agree with the recorded prompt and serving warmup."""
     geom = manifest["pool_geometry"]
     width = int(geom["requests_per_rank"])
@@ -726,8 +747,11 @@ def _check_decode_positions(manifest: dict, state: dict, host: dict) -> None:
     if not torch.equal(live[:, :, STATE_GENERATION], host["generations"][:, :width]):
         raise ValueError("Snapshot slot generations differ from serving inputs")
     anchors = live[:, :, STATE_ANCHOR]
+    answers = "decode_anchor" in manifest.get("dump_config", {})
+    if answers:
+        _check_answer_anchor(manifest, state, slots, live, dataset_dir)
     if (not bool((live[:, :, STATE_VALID] == 1).all()) or not torch.equal(anchors, live[:, :, STATE_COMMITTED])
-            or bool((anchors < geom["prompt_tokens"]).any())
+            or bool((anchors < geom["prompt_tokens"] - int(answers)).any())
             or (anchors + 1).flatten().tolist() != geom["dump_seq_lens"]):
         raise ValueError("Snapshot decode positions do not match the prepared KV and sequence lengths")
 
@@ -746,6 +770,7 @@ def _compatible_snapshot(
     dataset_kv.verified_snapshot(
         dataset_dir or prompt_bank.default_directory(), checkpoint_identity(model_dir),
         manifest["pool_geometry"]["prompt_tokens"], path=directory, manifest=manifest,
+        answers="decode_anchor" in config,
     )
     return True
 
@@ -807,7 +832,7 @@ def _check_existing_snapshot(
     _check_request_config(dump, manifest, performance=performance)
     if (directory / "host_meta.pt").is_file() and (directory / "dspark_state.pt").is_file():
         _, state, host = load_snapshot_metadata(directory)
-        _check_decode_positions(manifest, state, host)
+        _check_decode_positions(manifest, state, host, dump.get("dataset_dir"))
         _snapshot_tables(model_dir, manifest, host, mode, directory=directory,
                          performance=token_reference or (performance and not accuracy), dataset_dir=dump.get("dataset_dir"))
 
@@ -860,7 +885,7 @@ def run_accuracy_eval(
     request_config = request_config or {}
     _check_request_config(request_config, manifest, performance=False)
     resolved_engram = snapshot_engram_mode(manifest)
-    _check_decode_positions(manifest, dspark_state, host_meta)
+    _check_decode_positions(manifest, dspark_state, host_meta, request_config.get("dataset_dir"))
     LOG.detail("ACCURACY", LOG.text("核验参考轨迹的快照标识、步数与顺序", "Checking the reference trace ID, step count and order"))
     ref_trace = load_reference_trace(snap_dir, manifest)
     ref_steps = ref_trace["steps"]
@@ -1130,7 +1155,17 @@ def run_accuracy_eval(
         # Capture the actual emitted IDs even when strict diagnostics disagree.
         # Neither the prompt nor the reference IDs are needed in the public sample.
         report_data["emitted_ids"] = tokens.actual
-        if sample_enabled(True) and report_data["token_check"]["passed"]:
+        if "decode_anchor" in manifest["dump_config"]:
+            from tokenizers import Tokenizer
+
+            tokenizer = Tokenizer.from_file(str(mdir / "tokenizer.json"))
+            expected = prompt_bank.question_answers()
+            for answer_text, ids in zip(expected, tokens.reference, strict=True):
+                if len(ids) != 2 or ids[-1] not in tokens.eos or tokenizer.decode(ids[:1]) != answer_text:
+                    raise ValueError("Serving reference must emit the expected digit and EOS")
+            report_data["answers"] = [tokenizer.decode(ids[:1]) for ids in tokens.actual]
+            report_data["decode_anchor"] = "last_prompt_token"
+        if sample_enabled(True):
             from tokenizers import Tokenizer
 
             tokenizer = Tokenizer.from_file(str(mdir / "tokenizer.json"))
@@ -1140,7 +1175,7 @@ def run_accuracy_eval(
     report_data = select_accuracy(report_data, accuracy_mode)
     if sample:
         report_data["generation_sample"] = sample
-    elif not context:
+    elif not context and not (accuracy_mode == "token" and sample_enabled(True)):
         LOG.detail("OUTPUT", t("没有可展示的提示词记录或已关闭展示，报告将跳过生成示例。",
                                "Prompt metadata is unavailable or display is disabled. Omitting the output example."))
     report_data["environment"] = collect_environment_provenance(model_dir=mdir, workdir=wd)
@@ -2700,6 +2735,12 @@ def _report_accuracy(lines: list[str], acc: dict[str, Any]) -> None:
         [t("快照标识", "Snapshot ID"), acc.get("snapshot_id")],
         [t("验证耗时", "Verification time"), fmt_duration(acc["elapsed_sec"]) if acc.get("elapsed_sec") is not None else None],
     ])
+    if acc.get("decode_anchor") == "last_prompt_token":
+        lines.extend([t("### 逐卡吐词", "### Generated answers by rank"), ""])
+        _report_table(lines, t("卡号|参考答案|实际首字符|答案及 EOS 一致", "Rank|Answer key|Generated digit|Answer and EOS match"),
+                      [[i, key, value, r["passed"]] for i, (key, value, r) in enumerate(zip(
+                          prompt_bank.question_answers(), acc["answers"], acc["token_check"]["requests"], strict=True
+                      ))], 0)
     if check := acc.get("token_check"):
         limit = check["limit"]
         lines.extend([t("### 转测精度", "### Token agreement"), "", _token_line(check), "",
@@ -4390,6 +4431,8 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         args.output_dir or configured or (wd / "snapshots" / f"full_{prompt_tokens // 1024}k_r{requests_per_rank}")
     ).resolve()
     question = dump_cfg.get("sample_question")
+    if args.last_prompt_token and not args.output_dir:
+        raise ValueError("--last-prompt-token requires a separate explicit output directory")
     if question_only and not question:
         raise ValueError("--question-only requires --sample-question")
     if question_only and not args.output_dir:
@@ -4414,7 +4457,9 @@ def _cmd_dump(args: argparse.Namespace) -> int:
         prompt_tokens=prompt_tokens,
         prefill_chunk_tokens=int(args.prefill_chunk_tokens if args.prefill_chunk_tokens is not None else dump_cfg.get("prefill_chunk_tokens", 2048)),
         requests_per_rank=requests_per_rank,
-        warmup_steps=int(args.warmup_steps if args.warmup_steps is not None else (0 if question_only else dump_cfg.get("warmup_steps", 2))),
+        decode_anchor="last_prompt_token" if args.last_prompt_token else "prefill_output",
+        warmup_steps=int(args.warmup_steps if args.warmup_steps is not None else (
+            0 if question_only or args.last_prompt_token else dump_cfg.get("warmup_steps", 2))),
         verify_steps=int(args.verify_steps if args.verify_steps is not None else dump_cfg.get("verify_steps", 16)),
         lm_head_tp=lm_head_tp,
         engram_mode=engram_mode,
@@ -5009,6 +5054,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_dump.add_argument("--prefill-chunk-tokens", type=int, default=None)
     p_dump.add_argument("--requests-per-rank", type=int, default=None)
     p_dump.add_argument("--warmup-steps", type=int, default=None)
+    p_dump.add_argument("--last-prompt-token", action="store_true",
+                        help="Keep the final prompt ID as the decode input for natural EP8 answer checks")
     p_dump.add_argument("--verify-steps", type=int, default=None)
     p_dump.add_argument("--lm-head-tp", type=int, choices=[1, 2, 4, 8], default=None)
     p_dump.add_argument("--engram-mode", choices=ENGRAM_MODES, default=None)

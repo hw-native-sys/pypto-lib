@@ -207,6 +207,37 @@ def snapshot_records():
     return records
 
 
+def _answer_lock():
+    lock = json.loads((HERE.parent / "v41_dspark_eval" / "answer_snapshot.json").read_bytes())
+    pairs = lock["expected_ids"]
+    _require(lock["tokenizer_sha256"] == TOKENIZER and len(pairs) == 8
+             and all(len(row) == 2 and all(type(i) is int and i >= 0 for i in row) for row in pairs)
+             and len({row[0] for row in pairs}) == 8 and len({row[1] for row in pairs}) == 1,
+             "Invalid digit and EOS reference")
+    return lock
+
+
+def expected_answer_ids():
+    return _answer_lock()["expected_ids"]
+
+
+def answer_snapshot():
+    """The decoder must start at the final prompt ID, before the answer and EOS."""
+    reference = snapshot_records()["131072"]
+    record = _answer_lock()["snapshot"]
+    _require(all(record[k] == reference[k] for k in (
+        "dataset_id", "checkpoint_identity", "prompt_sha256", "prompt_tokens", "capture_pins",
+        "serving_build", "model_source_identity",
+    )) and re.fullmatch("[0-9a-f]{32}", record["snapshot_id"])
+             and record["snapshot_id"] != reference["snapshot_id"], "Invalid answer snapshot")
+    return record
+
+
+def question_answers():
+    release()
+    return [item["answer"] for item in _books()]
+
+
 def check_capture(row, length, *, producer=False):
     """Check measured identities against the release. The runtime separately verifies all KV files."""
     _require(type(length) is int and length in LENGTHS, "Unknown Serving context")

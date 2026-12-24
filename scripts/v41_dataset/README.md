@@ -88,6 +88,9 @@ Do not reuse an output directory containing retired inputs.
 
 * [Throughput](../v41_dspark_eval/README.md) uses the 128K bank on
   `perf`. Each rank expands its own request into independent KV pages.
+  [Native EP8 accuracy](../v41_dspark_eval/README.md#daily-ep8-generated-answers)
+  uses the same 128K prompts with a separately locked pre-answer capture.
+  Each rank must generate its own answer and EOS.
 * [Low latency](../v41_lowlat_eval/README.md) uses rank 0, request 0 at
   16K and 128K. Use the same release for `prepare` and `perf`.
 * [Prefill](../v41_prefill_eval/README.md) consumes the 128K prompts on

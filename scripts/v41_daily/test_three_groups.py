@@ -8,8 +8,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """Exercise native token checks and separate Host and Device publication contracts."""
 
+from datetime import datetime, timedelta
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -22,6 +24,15 @@ import throughput
 
 
 class ThreeGroupTest(unittest.TestCase):
+    def test_no_merging_separate_sweeps_across_dates(self):
+        start = datetime(2026, 12, 24, 20, tzinfo=reports.BEIJING)
+        end = start + timedelta(hours=5)
+        self.assertEqual(publish.measurement_window([end, start], 2, True), (start, end))
+        for dates, grouped in (([start], True), ([start, end], False),
+                               ([start, start + timedelta(days=1)], True)):
+            with self.assertRaises(ValueError):
+                publish.measurement_window(dates, 2, grouped)
+
     def test_assignment(self):
         source = Path("run/throughput")
         plan = list(daily.stages(Path("site"), "throughput", source, "latest"))
@@ -31,6 +42,36 @@ class ThreeGroupTest(unittest.TestCase):
             for offset, group in ((1, "host"), (4, "device")):
                 self.assertEqual(plan[index + offset][1][2:], [group, source / group, case])
         self.assertEqual(len(list(daily.stages(Path("site"), "lowlat", Path("tp8"), "latest"))), 1)
+
+    def test_cold_after_opening_accuracy_log(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            folder = work / "throughput" / "accuracy"
+            folder.mkdir(parents=True)
+            (folder / "display-accuracy.log").write_text("gate failed")
+            daily.retire_cold_attempt(work, ["bash", "board.sh", "accuracy", folder])
+            self.assertFalse(folder.exists())
+            log, = work.glob("cold-ep8-*/accuracy/display-accuracy.log")
+            self.assertEqual(log.read_text(), "gate failed")
+
+    def test_cold_between_workers_discards_only_the_interrupted_pair(self):
+        with TemporaryDirectory() as temp:
+            work = Path(temp)
+            folder = work / "throughput" / "host"
+            (folder / "ep64").mkdir(parents=True)
+            target = folder / "tasks" / "traces-case"
+            target.mkdir(parents=True)
+            (target / "b128.strace.log").write_text("first worker")
+            earlier = folder / "ep64" / "gb512.json"
+            earlier.write_text("complete")
+            (folder / "ep64" / "gb1024.json").write_text("incomplete pair")
+            (folder / "display-128_256.log").write_text("interrupted")
+            daily.retire_cold_attempt(work, ["bash", "board.sh", "host", folder, "128,256"])
+            self.assertEqual(list((folder / "ep64").iterdir()), [earlier])
+            self.assertFalse(target.exists())
+            self.assertFalse((folder / "display-128_256.log").exists())
+            archive, = work.glob("cold-host-*")
+            self.assertEqual((archive / "gb1024.json").read_text(), "incomplete pair")
 
     def test_host_takes_the_full_interval_and_validates_median(self):
         times = [1_000_000 * k for k in (*range(12), 32)]
@@ -48,7 +89,8 @@ class ThreeGroupTest(unittest.TestCase):
         info = dict(**reports.input_versions("throughput"), cann="9.3", ptoas="0.85", version_mode="latest",
                     **dict.fromkeys(("driver", "pypto", "pypto_lib", "simpler", "pto_isa"), "a" * 40))
         baseline = deepinfer.load(info)
-        data = dict(accuracy=dict(passed_requests=8, total_requests=8, matched_tokens=512, required_tokens=512))
+        data = dict(accuracy=dict(passed_requests=8, total_requests=8, matched_tokens=16, required_tokens=16,
+                                  answers=reports.dataset.question_answers()))
         files = {"report.md": "# Test", "accuracy-HostTrace-EP8.json": "{}", "accuracy.svg": "<svg/>"}
         for stage in ("accuracy", "host", "device"):
             files[stage + "-report.md"] = "# Measurement"
@@ -57,7 +99,7 @@ class ThreeGroupTest(unittest.TestCase):
             data[stage] = []
             for b in reports.BATCHES:
                 ref = baseline[b][stage + "_ms"]
-                data[stage].append(dict(batch=b, pypto_ms=ref * .75, deepinfer_ms=ref, gap_ms=1))
+                data[stage].append(dict(batch=b, pypto_ms=ref * .75, deepinfer_ms=ref, gap_ms=1, max_gap_ms=2))
                 files[f"{stage}-HostTrace-B{b}.json"] = "{}"
                 files[f"{stage}-host-b{b}.svg"] = "<svg/>"
         base = f"https://github.com/{publish.FORK}/blob/PREVIEW/throughput"
@@ -72,6 +114,15 @@ class ThreeGroupTest(unittest.TestCase):
         del files["host-HostTrace-B256.json"]
         with self.assertRaisesRegex(ValueError, "Missing comment artifact"):
             publish.check_links(text, files, "throughput")
+
+    def test_device_report_charges_wait_separately(self):
+        rows = [dict(batch=8, pypto_ms=8, host_ms=10, deepinfer_ms=12, gap_ms=2, max_gap_ms=8)]
+        text = throughput._timing_report("device", rows, "Measured")
+        self.assertIn("| 8 | 64 | 8.0000 | 12.0000 | -33.33%", text)
+        self.assertIn("| 8 | 8.0000 | 10.0000 | 2,800 |", text)
+        self.assertIn("device-HostTrace-B8.json", text)
+        self.assertIn("2.0000 / 8.0000", text)
+        self.assertIn("2.0000 / 8.0000", throughput._console("device", rows))
 
     def test_report_links_are_scoped_to_one_stage(self):
         raw = {"report.md": "![plot](host-b8.svg)", "host-b8.svg": "image"}
