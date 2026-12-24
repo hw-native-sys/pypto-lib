@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from copy import copy
 import hashlib
+import inspect
 import json
 import os
 from pathlib import Path
@@ -95,6 +96,18 @@ def rank_arrays(storage):
     return storage == "device" and os.environ.get("V41_EVAL_VERSION_MODE") == "latest"
 
 
+def _rank_entry(entry):
+    """Keep the native SPMD entry when the model already declares per-rank tensors."""
+    from scripts.v41_dspark_eval.resident_abi import as_rank_arrays
+
+    slots = inspect.signature(entry._func).parameters["slot_ids"].annotation
+    if getattr(slots, "extent", None) is None:
+        return as_rank_arrays(entry, frozenset(HOST_FEEDBACK))
+    if slots.extent != TP:
+        raise ValueError(f"Expected {TP} slot_id shards, got {slots.extent}")
+    return entry
+
+
 def build_key(tp: int, mode: str, storage="host", *, layout="native") -> str:
     from pypto.jit._toolchain import capture_toolchain
 
@@ -106,6 +119,7 @@ def build_key(tp: int, mode: str, storage="host", *, layout="native") -> str:
     if rank_arrays(storage):
         from scripts.v41_dspark_eval import resident_abi
 
+        digest.update(inspect.getsource(_rank_entry).encode())
         digest.update(Path(resident_abi.__file__).read_bytes())
         digest.update(repr(HOST_FEEDBACK).encode())
     elif os.environ.get("V41_EVAL_VERSION_MODE") == "latest":
@@ -173,9 +187,7 @@ def compile_model(workdir: Path, model, key: str, tp: int) -> Path:
 
                     entry = get_entry(model)
                 if rank_arrays(model.ENGRAM_STORAGE):
-                    from scripts.v41_dspark_eval.resident_abi import as_rank_arrays
-
-                    entry = as_rank_arrays(entry, frozenset(HOST_FEEDBACK))
+                    entry = _rank_entry(entry)
                 compiled = entry.compile(config=cfg)
             if Path(compiled.output_dir).resolve() != program.resolve():
                 raise RuntimeError(f"Unexpected build location {compiled.output_dir}")
@@ -241,10 +253,18 @@ def validate_abi(compiled, specs, storage):
     from golden.runner import _check_param_abi, _l3_pure_out_names, _stamp_directions
 
     infos = [info for info in compiled._get_metadata()[0] if not info.is_distributed]
-    _check_param_abi(infos, _element_specs(infos, specs))
-    _stamp_directions(specs, infos)
-    if not set(HOST_FEEDBACK).issubset(_l3_pure_out_names(compiled)):
-        raise ValueError("Decode feedback must use write-only chip outputs")
+    native = all(info.array_extent == TP for info in infos)
+    if native:
+        # Native array-aware Golden validates the rank count and the full stacked upload shape.
+        _validate_compiled_spec_abi(compiled, specs)
+    else:
+        _check_param_abi(infos, _element_specs(infos, specs))
+        _stamp_directions(specs, infos)
+    # The native CHIP reads its own draft IDs and commit flag before returning.
+    # These InOut arrays stay resident and are read back after each dispatch.
+    resident = {s.name for s in specs if native and s.name in ("draft_ids", "committed") and s.direction == "inout"}
+    if not set(HOST_FEEDBACK).issubset(_l3_pure_out_names(compiled) | resident):
+        raise ValueError("Unexpected decode feedback directions")
 
 
 def open_program(directory: Path, config, key: str, specs, storage="device"):

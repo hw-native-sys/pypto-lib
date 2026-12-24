@@ -28,7 +28,12 @@ for testing agreement with serving. A failed check invalidates the run.
 
 In `latest` mode with Device Engram, preparation declares resident shards
 as `pl.Array` inputs and lowers one `pld.spmd` scope to a native TP8 Group.
-Host feedback keeps its dense tensor shape and Engram uses read-only
+If the model already declares rank arrays, preparation keeps its original
+entry. Golden binds each write-only Host feedback tensor as an ordered
+view of its eight rows for that ABI. Older entries retain dense Host
+feedback. If a CHIP reads its own draft IDs or commit flag, synchronous
+replay reads those arrays back from resident storage after each step.
+Pipelining requires all feedback to be write-only. Engram uses read-only
 windows. Each step executes its own HOST orchestration. Rerun `prepare`
 to rebuild the program with the new cache key.
 
@@ -214,8 +219,14 @@ compares a second pass with the first, timing only the first pass.
 
 ## Read results
 
-Each run writes `results.json`, `strace.log`, `report.md` and `report.csv` to
-a new directory under `$WORK/runs`. Each measured step needs exactly one
+The `perf` and `run` commands write `results.json`, `strace.log`, `report.md`,
+`report.csv` and `display-lowlat.log` to a new directory under `$WORK/runs`
+or to the new directory passed with `--output-dir`. The private terminal
+log records standard output and standard error, including the report and
+any failure messages. The separate Host trace retains the dispatch and
+timing events used for the Host swimlanes. Device swimlanes are disabled.
+
+Each measured step needs exactly one
 call per physical rank with valid AICore wall and Device wall timings.
 The fastest rank column is the minimum of eight per-rank medians. Step
 percentiles and mean use the slowest rank in each step. TPOT divides the sum

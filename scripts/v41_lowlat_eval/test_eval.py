@@ -207,6 +207,104 @@ class DriverTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "8 resident shards"):
             eval.program._element_specs(infos, [device, host])
 
+    def test_lowlat_cli_captures_output_and_preserves_failed_transcripts(self):
+        with tempfile.TemporaryDirectory() as root, contextlib.redirect_stdout(io.StringIO()) as screen:
+            work = Path(root)
+            child = work / "runner.py"
+            child.write_text(
+                "import sys\n"
+                "print('TP8 initialization')\n"
+                "print('worker diagnostics', file=sys.stderr)\n"
+                "sys.exit(3 if sys.argv[1] == 'run' else 0)\n"
+            )
+            for command, code in (("perf", 0), ("run", 3)):
+                output = work / command
+                argv = [command, "--output-dir", str(output), "--lang", "en"]
+                self.assertEqual(eval.launch_cli(child, argv), code)
+                log = output / "display-lowlat.log"
+                transcript = log.read_text()
+                self.assertIn("TP8 initialization", transcript)
+                self.assertIn("worker diagnostics", transcript)
+                self.assertIn(transcript, screen.getvalue())
+                if code:
+                    self.assertIn("Run stopped with exit code 3", transcript)
+                with self.assertRaises(FileExistsError):
+                    eval.launch_cli(child, argv)
+                self.assertEqual(log.read_text(), transcript)
+
+    def test_result_dir_accepts_only_active_private_transcript(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "result"
+            output.mkdir()
+            log = output / "display-lowlat.log"
+            log.touch()
+            args = eval.parser().parse_args(["perf", "--output-dir", str(output), "--log-file", str(log)])
+            with patch.dict(os.environ, V41_EVAL_LOG_FILE=str(log.resolve())):
+                self.assertEqual(eval._result_directory(args), output)
+                (output / "results.json").touch()
+                with self.assertRaisesRegex(ValueError, "active transcript"):
+                    eval._result_directory(args)
+            with patch.dict(os.environ, V41_EVAL_LOG_FILE=""):
+                with self.assertRaisesRegex(ValueError, "active transcript"):
+                    eval._result_directory(args)
+
+    def test_native_tp8_entry_keeps_array_annotations_and_existing_spmd(self):
+        def host(slot_ids):
+            return slot_ids
+
+        entry = SimpleNamespace(_func=host)
+        with patch("scripts.v41_dspark_eval.resident_abi.as_rank_arrays") as convert:
+            host.__annotations__["slot_ids"] = SimpleNamespace(extent=8)
+            self.assertIs(eval.program._rank_entry(entry), entry)
+            host.__annotations__["slot_ids"] = SimpleNamespace(extent=4)
+            with self.assertRaisesRegex(ValueError, "8 slot_id shards"):
+                eval.program._rank_entry(entry)
+            convert.assert_not_called()
+            host.__annotations__["slot_ids"] = SimpleNamespace(shape=[8, 1])
+            self.assertIs(eval.program._rank_entry(entry), convert.return_value)
+
+    def test_bind_only_array_feedback_and_keep_host_slot_for_validation(self):
+        from scripts.v41_lowlat_eval import session
+
+        worker, resident, drafts = object(), object(), object()
+        host = torch.arange(8).reshape(8, 1).share_memory_()
+        values = {"slot_ids": resident, "accepted_counts": host, "committed": host, "draft_ids": drafts}
+        infos = [SimpleNamespace(name=name, array_extent=extent)
+                 for name, extent in (("slot_ids", 8), ("accepted_counts", 8), ("committed", None), ("draft_ids", 8))]
+        compiled = SimpleNamespace(_get_metadata=lambda: (infos, None, None))
+        runner = SimpleNamespace(_strip_ssa_suffix=lambda name: name)
+        golden = SimpleNamespace(bind_host_array=lambda owner, value: tuple(value.unbind(0)))
+        with patch.dict(sys.modules, {"golden": golden, "golden.runner": runner}):
+            device, bound, dense, resident_drafts = session._dispatch_args(worker, compiled, values)
+        self.assertIs(device, resident)
+        self.assertIs(resident_drafts, drafts)
+        self.assertIs(dense, host)
+        self.assertIs(values["accepted_counts"], host)
+        self.assertEqual([row.data_ptr() for row in bound], [row.data_ptr() for row in host])
+
+    def test_native_tp8_reads_chip_temporaries_only_after_dispatch(self):
+        from scripts.v41_lowlat_eval import session
+
+        resident = {"draft_ids", "committed"}
+        pure = set(session._FEEDBACK) - resident
+        specs = [SimpleNamespace(name=name, direction="out" if name in pure else "inout")
+                 for name in session._FEEDBACK]
+        metadata = [SimpleNamespace(is_distributed=False, array_extent=8) for _ in specs]
+        compiled = SimpleNamespace(_get_metadata=lambda: (metadata, None, None))
+        runner = SimpleNamespace(_validate_compiled_spec_abi=lambda *args: None, _check_param_abi=None,
+                                 _stamp_directions=None, _l3_pure_out_names=lambda entry: pure)
+        config = SimpleNamespace(distributed_config=SimpleNamespace(device_ids=list(range(8))))
+        model = SimpleNamespace(ENGRAM_STORAGE="device", decode_fwd_lowlat=None)
+        pack = SimpleNamespace(names=set(), aliases={})
+        with patch.dict(sys.modules, {"golden.runner": runner}), patch.dict(os.environ, V41_EVAL_VERSION_MODE="latest"):
+            eval.program.validate_abi(compiled, specs, "device")
+            with patch.object(session, "_resident_outputs", return_value=resident):
+                with self.assertRaisesRegex(ValueError, "Pipelined decode feedback"):
+                    session.run_cases(model, compiled, config, [], pack, None, Path("unused"), pipelined=True)
+            next(s for s in specs if s.name == "committed").direction = "in"
+            with self.assertRaisesRegex(ValueError, "feedback directions"):
+                eval.program.validate_abi(compiled, specs, "device")
+
     def test_synchronous_array_feedback_uses_host_slot_and_reads_state(self):
         from scripts.v41_lowlat_eval import session
 

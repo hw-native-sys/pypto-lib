@@ -88,6 +88,7 @@ def parser():
             run.set_defaults(two_inflight=False)
         run.add_argument("--cases", type=_integers, help="Run only these zero-based prepared case indices")
         run.add_argument("--output-dir", type=Path, help="New result directory")
+        run.add_argument("--log-file", type=Path, help=argparse.SUPPRESS)
         run.add_argument("--lang", choices=("zh", "en"), default="zh")
         run.add_argument("--temperature", type=float)
         run.add_argument("--seed", type=int)
@@ -287,6 +288,39 @@ def _check_dataset_plan(plan, directory=None):
             raise ValueError("TP8 plan differs from the locked dataset capture")
 
 
+def _output(args):
+    return args.output_dir or args.workdir.resolve() / "runs" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+
+
+def _result_directory(args):
+    output = _output(args)
+    if args.log_file is None:
+        output.mkdir(parents=True, exist_ok=False)
+    else:
+        # Only the launcher may have created this directory, solely for its private log.
+        log = output / "display-lowlat.log"
+        if (args.log_file != log or os.environ.get("V41_EVAL_LOG_FILE") != str(log.resolve())
+                or output.is_symlink() or log.is_symlink() or not log.is_file() or list(output.iterdir()) != [log]):
+            raise ValueError("Expected a new lowlat output directory with only the active transcript")
+    return output
+
+
+def launch_cli(script: Path, argv: list[str]):
+    """Keep logging in a separate process so worker forks have no log-draining thread."""
+    if not argv or argv[0] not in ("perf", "run"):
+        return main(argv)
+    from scripts.v41_dspark_eval.terminal import launch
+
+    args = parser().parse_args(argv)
+    if args.log_file is not None:
+        return main(argv)
+    output = _output(args)
+    output.mkdir(parents=True, mode=0o700, exist_ok=False)
+    if args.output_dir is None:
+        argv = [*argv, "--output-dir", str(output)]
+    return launch(script, [*argv, "--log-file", str(output / "display-lowlat.log")])
+
+
 def _run(args):
     work = args.workdir.resolve()
     plan = json.loads((work / "plan.json").read_text())
@@ -332,8 +366,7 @@ def _run(args):
     from scripts.v41_dspark_eval.runtime import worker_capacity_at_init
     from .session import run_cases
 
-    output = args.output_dir or work / "runs" / datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-    output.mkdir(parents=True, exist_ok=False)
+    output = _result_directory(args)
     trace = output / "strace.log"
     print(f"TP{tp} · {mode} · A5 {args.device} · routed {layout} · trace {trace}", flush=True)
     # Older PyPTO workers pass prewarm_config. Simpler now takes the ring
@@ -391,4 +424,4 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(launch_cli(Path(__file__).resolve(), sys.argv[1:]))

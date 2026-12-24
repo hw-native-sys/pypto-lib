@@ -124,12 +124,26 @@ def _case_calendar(worker, specs):
     return dispatch_calendar(worker, layout)
 
 
-def _decode(model, worker, compiled, config, buffers, host, data, diag):
+def _dispatch_args(worker, compiled, buffers):
+    """Bind shared feedback rows once per slot, keeping the dense tensors for validation."""
     from golden.runner import _strip_ssa_suffix
 
+    args = []
+    for param in compiled._get_metadata()[0]:
+        name = _strip_ssa_suffix(param.name)
+        value = buffers[name]
+        if name in _FEEDBACK and isinstance(value, torch.Tensor) and getattr(param, "array_extent", None) is not None:
+            from golden import bind_host_array
+
+            value = bind_host_array(worker, value)
+        args.append(value)
+    return tuple(args)
+
+
+def _decode(model, worker, compiled, config, buffers, host, data, diag):
     inputs = data["tensors"]
     meta = data["metadata"]
-    args = tuple(buffers[_strip_ssa_suffix(param.name)] for param in compiled._get_metadata()[0])
+    args = _dispatch_args(worker, compiled, buffers)
     history = []
     digests = []
     counts = []
@@ -177,11 +191,9 @@ def _decode(model, worker, compiled, config, buffers, host, data, diag):
 
 def _decode_feedback(model, worker, compiled, config, buffers, host, data, slots):
     """Save completed feedback before slot reuse and check every step in order."""
-    from golden.runner import _strip_ssa_suffix
     from scripts.v41_dspark_eval.replay import replay_steps
 
-    names = [_strip_ssa_suffix(param.name) for param in compiled._get_metadata()[0]]
-    args = [tuple(slot[name] if name in slot else buffers[name] for name in names) for slot in slots]
+    args = [_dispatch_args(worker, compiled, {**buffers, **slot}) for slot in slots]
     inputs = data["tensors"]
     meta = data["metadata"]
     anchor = meta["anchor"]
@@ -294,10 +306,13 @@ def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, 
     aliases = pack.aliases
     names = pack.names
     arrays = rank_arrays(model.ENGRAM_STORAGE)
+    host_feedback = outputs.intersection(_FEEDBACK) if arrays else set()
     if arrays:
-        if not set(_FEEDBACK).issubset(outputs):
-            raise ValueError("Decode feedback must use write-only chip outputs")
         outputs = outputs | _resident_outputs(model.decode_fwd_lowlat)
+        if not set(_FEEDBACK).issubset(outputs):
+            raise ValueError("Decode feedback must be produced by the current step")
+        if pipelined and not set(_FEEDBACK).issubset(host_feedback):
+            raise ValueError("Pipelined decode feedback must use write-only chip outputs")
         for source, specs in cases:
             missing = {spec.name for spec in specs} - outputs - names - set(aliases) - source["tensors"].keys()
             if missing:
@@ -351,10 +366,10 @@ def run_cases(model, compiled, config, cases, pack, checkpoint, trace: Path, *, 
             print(f"Restoring single request at position {data['metadata']['anchor']}", flush=True)
             with ExitStack() as case:
                 dynamic = [spec for spec in specs if spec.name not in shared
-                           and not (arrays and spec.name in _FEEDBACK)]
+                           and spec.name not in host_feedback]
                 buffers = {**shared, **_allocate(case, worker, dynamic)}
                 if arrays and not overlap:
-                    buffers.update((name, host[name]) for name in _FEEDBACK)
+                    buffers.update((name, host[name]) for name in host_feedback)
                 for spec in dynamic:
                     if spec.name in outputs:
                         continue
