@@ -20,9 +20,7 @@ from golden import validate_golden
 from models.Kimi.config import P, TP, WIDTH
 from models.Kimi.cp import STATE
 from models.Kimi.decode import STEPS, golden_verify
-from models.Kimi.kda_dense.layer import DENSE, EPS, FirstLayer, make_cache, seed_request
-from models.Kimi.megamoe.layer import FeedForward, pack_linear
-from models.Kimi.megamoe.reference import dense_golden
+from models.Kimi.kda_dense.kda import EPS, KdaAttention, make_cache, seed_request
 from models.Kimi.prefill import golden_prefill
 from models.Kimi.tp.benchmark import measure
 from models.Kimi.tp.transport import run_pair
@@ -84,16 +82,39 @@ def _attention(first, raw, w):
     records = [None, None]
     pools = [pool.clone(), pool.clone()]
     states = [state.clone(), state.clone()]
-    for step in range(2):
-        accepted = torch.arange(TP, dtype=torch.int32) % 9 if step else torch.zeros_like(slots)
-        conv = accepted.clamp_min(1) if step else torch.full_like(slots, STEPS)
-        if step:
-            # The previous record can still be valid on a newly padded row.
+    # Capture once. Replay with new activations, convolution slots, and
+    # acceptance counts on every step, keeping the prior step's live state.
+    x = torch.zeros(STEPS, WIDTH, device=p.device, dtype=BF)
+    ids = slots.to(p.device)
+    taps = torch.full_like(ids, STEPS)
+    counts = torch.zeros_like(ids)
+    p.barrier()
+    graph = torch.npu.NPUGraph()
+    with torch.npu.graph(graph, stream=p.stream):
+        out = first.decode(x, w, cache, ids, taps, counts)
+    p.barrier()
+    cache.conv.copy_(pool)
+    cache.checkpoint.copy_(state)
+    for step in range(4):
+        if step == 0:
+            accepted = torch.zeros_like(slots)
+            conv = torch.full_like(slots, STEPS)
+        elif step == 1:
+            # A row that has just become padding can still owe a Commit.
             slots[::5] = 0
+            accepted = torch.arange(TP, dtype=torch.int32) % (STEPS + 1)
+            conv = accepted.clamp_min(1)
+        else:
+            length = STEPS if step == 2 else 1
+            accepted = torch.where(slots == 0, 0, torch.full_like(slots, length))
+            conv = accepted.clamp_min(1)
         inputs = draw(2, STEPS, WIDTH, scale=0.2)
+        x.copy_(inputs[p.rank])
+        ids.copy_(slots)
+        taps.copy_(conv)
+        counts.copy_(accepted)
         p.barrier()
-        out = first.decode(inputs[p.rank].to(p.device), w, cache, slots.to(p.device), conv.to(p.device),
-                           accepted.to(p.device))
+        graph.replay()
         p.check()
         outputs = []
         for rank in range(2):
@@ -115,15 +136,18 @@ def _attention(first, raw, w):
 
 
 def dense_weights(rank):
+    from models.Kimi.kda_dense.layer import DENSE
+    from models.Kimi.megamoe.layer import FeedForward
+
     draw = sample(400 + rank)
     return FeedForward(draw(2 * DENSE, WIDTH, scale=0.009), draw(WIDTH, DENSE, scale=0.012))
 
 
-def _run(p, rounds, path):
-    first = FirstLayer(p)
-    raw = random_weights(sample(77))
-    w = to_device(raw, p.device)
-    _attention(first, raw, w)
+def _dense(first):
+    from models.Kimi.megamoe.layer import FeedForward, pack_linear
+    from models.Kimi.megamoe.reference import dense_golden
+
+    p = first.pair
     local = dense_weights(p.rank)
     ff = FeedForward(*(pack_linear(t, p.device) for t in local))
     x = sample(81 + p.rank)(8, WIDTH, scale=0.6)
@@ -132,6 +156,22 @@ def _run(p, rounds, path):
     actual = first.dense(x.to(p.device), ff)
     p.check()
     validate_golden({"dense": actual}, {"dense": expected}, rtol=0.02, atol=0.002)
+    return ff
+
+
+def _run(p, rounds, path, attention_only):
+    if attention_only:
+        first = KdaAttention(p)
+    else:
+        from models.Kimi.kda_dense.layer import FirstLayer
+
+        first = FirstLayer(p)
+    raw = random_weights(sample(77))
+    w = to_device(raw, p.device)
+    _attention(first, raw, w)
+    ff = None if attention_only else _dense(first)
+    if not p.rank:
+        print("PASS CP2 Prefill and four TP16 Decode graph replays with first, mixed, padded and full acceptance", flush=True)
     if not rounds:
         return
     result = []
@@ -160,7 +200,10 @@ def _run(p, rounds, path):
                 cache.replay.k.zero_()
                 cache.replay.decay.fill_(1.0)
 
-        for name, fn, restore in (("attention", attention, reset), ("dense", lambda: first.dense(x, ff), None)):
+        cases = [("prefill" if rows == 3200 else "decode", attention, reset)]
+        if ff is not None:
+            cases.append(("dense", lambda: first.dense(x, ff), None))
+        for name, fn, restore in cases:
             p.barrier()
             if restore:
                 restore()
@@ -176,7 +219,9 @@ def _run(p, rounds, path):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", help="Two allocated devices separated by a comma")
+    parser.add_argument("--attention-only", action="store_true", help="Run KDA without loading FFN code or weights")
     parser.add_argument("--rounds", type=int, default=0)
     parser.add_argument("--output", help="JSON timing results")
     args = parser.parse_args()
-    run_pair(_run, args.rounds, args.output, capacity=(672 if args.rounds else 16) << 20, devices=args.device)
+    size = (672 if args.rounds else 16) << 20
+    run_pair(_run, args.rounds, args.output, args.attention_only, capacity=size, devices=args.device)
