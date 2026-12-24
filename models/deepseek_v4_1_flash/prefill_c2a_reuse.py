@@ -12,10 +12,7 @@
 
 from hc import golden_prefill_attention_hc
 from config import CP_SIZE, PREFILL_MAX_TOKENS
-from prefill_c1a_reuse import l3_prefill_c1a_reuse, l3_prefill_c1a_reuse_cp
-
-
-PREFILL_ATTN_RING_HEAP = (1024 * 1024 * 1024,) * 4
+from prefill_c1a_reuse import l3_prefill_c1a_reuse, l3_prefill_c1a_reuse_cp, prefill_reuse_bytes
 
 
 if __name__ == "__main__":
@@ -29,7 +26,7 @@ if __name__ == "__main__":
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import parse_prefill_groups
+    from utils import parse_prefill_groups, prefill_ring_heap
 
     parser = argparse.ArgumentParser(description="DeepSeek V4.1 prefill C2A reuse")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
@@ -60,10 +57,11 @@ if __name__ == "__main__":
             parser.error("dp-tokens must contain one count per DP group, each in [0, tokens]")
     torch.set_num_threads(8)
     entry = l3_prefill_c1a_reuse if CP_SIZE == 1 else l3_prefill_c1a_reuse_cp
+    specs = build_c2a_specs(args, entry, mode="reuse")
     result = run(
         a5_default_runtime="host_build_graph",
         fn=entry,
-        specs=build_c2a_specs(args, entry, mode="reuse"),
+        specs=specs,
         golden_fn=lambda tensors: golden_prefill_attention_hc(tensors, functools.partial(golden_c2a_prefill, mode="reuse")),
         compile_only=args.compile_only,
         save_data=args.save_data,
@@ -74,7 +72,7 @@ if __name__ == "__main__":
             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0),
             enable_chip_swimlane=args.enable_chip_swimlane,
             enable_dep_gen=args.enable_dep_gen,
-            ring_heap=PREFILL_ATTN_RING_HEAP,
+            ring_heap=prefill_ring_heap(prefill_reuse_bytes(specs, args)),
         ),
         compare_fn={
             "kv_hidden": ratio_allclose(atol=1e-4, rtol=1.0 / 128),

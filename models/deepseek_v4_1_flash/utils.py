@@ -11,11 +11,13 @@
 import errno
 import hashlib
 import os
+from bisect import insort
 from contextlib import suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
 import numpy as np
+import pypto.language as pl
 import torch
 
 import config as C
@@ -23,6 +25,13 @@ from config import BLOCK_SIZE, FLASH as M
 
 
 DECODE_FIXTURE_PREFIX = 8192
+MX_GROUP = M.weight_block_size[0]
+D = M.hidden_size
+HEAD_DIM = M.head_dim
+Q_LORA = M.q_lora_rank
+Q_WIDTH = M.num_attention_heads * HEAD_DIM
+O_WIDTH = M.o_groups * M.o_lora_rank
+GIB = 1 << 30
 
 
 def materialize_kernel_source(text: str, *dependencies: Path) -> Path:
@@ -60,13 +69,23 @@ def materialize_kernel_source(text: str, *dependencies: Path) -> Path:
         return publish(build_root / "native_sources" / key)
 
 
+def forward_tensor_annotation(annotation):
+    """Return the local tensor declaration and the corresponding host fixture shape."""
+    if isinstance(annotation, pl.Array):
+        return annotation.dtype, (annotation.extent, *annotation.dtype.shape)
+    return annotation, getattr(annotation, "shape", None)
+
+
 def forward_replay_weight_shapes(runtime_dir):
     """Read tensor shapes from a saved distributed forward before specializing its inputs."""
     from pypto.ir.distributed_compiled_program import DistributedCompiledProgram
 
     compiled = DistributedCompiledProgram.from_dir(runtime_dir)
     parameters, _, _ = compiled._get_metadata()
-    return {p.name.removesuffix("__ssa_v0"): tuple(p.shape) for p in parameters if p.shape is not None}
+    return {
+        p.name.removesuffix("__ssa_v0"): (p.array_extent, *p.shape) if p.array_extent is not None else tuple(p.shape)
+        for p in parameters if p.shape is not None
+    }
 
 
 def parse_prefill_groups(value):
@@ -315,28 +334,6 @@ def index_candidate_pool_fixture(lengths: torch.Tensor) -> torch.Tensor:
     return pool
 
 
-def prefill_index_ring_heap(specs, default, *, reindex=False):
-    """Budget the whole HBG graph and the shared Prefill entry scope in TMR."""
-    sizes = {
-        spec.name: spec.shape[1] for spec in specs
-        if spec.name in ("history_slots", "main_slots", "kv_write_slots", "index_ks")
-    }
-    rows = sizes["history_slots"] + sizes["main_slots"] + sizes["kv_write_slots"]
-    width = (min(sizes["main_slots"], M.max_position_embeddings) + 255) // 256 * 256
-    if reindex:
-        width = M.candidate_topk_blocks * M.candidate_block_size
-    # KV, merged INT32 indices, the FP8 mHC payload and its INT16 scale
-    # pairs stay live together. Round up the row pitch and allow alignment
-    # space for each allocation even at an exact power-of-two boundary.
-    queries = sizes["index_ks"]
-    pitch = (max(queries, sizes["kv_write_slots"]) + 3) // 4 * 4
-    entry = 2 * rows * M.head_dim + 4 * queries * (M.sliding_window + M.index_topk)
-    entry += pitch * (M.hidden_size + 2 * (M.hidden_size // 64)) + 4 * 512
-    # HBG allocates the graph in ring zero. TMR assigns scopes by depth.
-    graph = entry + 2 * queries * (width + 2 * M.num_attention_heads * M.head_dim)
-    return (max(default[0], 1 << graph.bit_length()), *(max(size, 1 << entry.bit_length()) for size in default[1:]))
-
-
 def prefill_store_tail(slots, query_lens, window=128):
     """Only the last window of each request is needed in the persistent pool."""
     result = slots.clone()
@@ -377,6 +374,291 @@ def prefill_head_tail_rows(query_lengths, cp_size):
                 rows[rank].extend(range(offset + begin, offset + end))
         offset += length
     return [torch.tensor(rank_rows, dtype=torch.int32) for rank_rows in rows]
+
+
+def heap_align(n, unit=1024):
+    """HBG aligns allocations to 1 KiB. Operators also pad individual row extents."""
+    return (n + unit - 1) // unit * unit
+
+
+def _qkv_rows(rows):
+    from qkv_proj_rope import PREFILL_QKV_M_TILE
+
+    return heap_align(rows, PREFILL_QKV_M_TILE)
+
+
+def _mx_bytes(rows, width):
+    return heap_align(rows * width) + heap_align(rows * (width // MX_GROUP))
+
+
+def _mhc_scratch(rows):
+    return heap_align(heap_align(rows, 64) * 8 * (M.mix_hc + 2) * 4)
+
+
+def prefill_ring_heap(peak, minimum=GIB, *, entry=None):
+    # HBG plans the whole graph in ring zero. TMR assigns scopes by depth.
+    heap = max(minimum, 1 << (peak - 1).bit_length())
+    if entry is None:
+        return (heap,) * 4
+    scope = max(minimum, 1 << (entry - 1).bit_length())
+    return (heap, scope, scope, scope)
+
+
+def prefill_local_tokens(count):
+    """Use the busiest head/tail shard of this stage, including a partially filled tail."""
+    if C.CP_SIZE == 1:
+        return count
+    return max(rows.numel() for rows in prefill_head_tail_rows([count], C.CP_SIZE))
+
+
+def prefill_attention_peak(local, projected_rows, live_rows, *, full_rows=0, indexed=0):
+    # MegaMHC writes the padded FP8 input consumed directly by the Q-A and window projection.
+    padded = _qkv_rows(local)
+    packed = _mx_bytes(padded, D)
+    mhc = _mhc_scratch(local)
+    projected = heap_align(_qkv_rows(projected_rows) * (Q_LORA + HEAD_DIM) * 2)
+    # Delayed cache publication retains a separate KV source.
+    window = heap_align(max(1, live_rows) * HEAD_DIM * 2)
+    if C.CP_SIZE > 1:
+        window += heap_align(local * HEAD_DIM * 2) + heap_align(local * C.CP_SIZE * HEAD_DIM * 2)
+    # Indexed attention needs the projection again for later chunks. SWA and Reuse read it once.
+    full = _query_bytes(full_rows, projected, window, heap_align(padded * D)) if full_rows else 0
+    return max(packed + mhc, packed + projected, window + projected + indexed, full)
+
+
+def _mla_buffers(active):
+    from o_proj import ROW_TILE as O_ROW_TILE
+
+    payload = heap_align(active * Q_WIDTH)
+    scales = heap_align(heap_align(active, 16) * (Q_WIDTH // MX_GROUP))
+    scratch = heap_align(active * (Q_WIDTH // MX_GROUP))
+    rows = heap_align(active, O_ROW_TILE)
+    return payload, scales, scratch, heap_align(rows * (O_WIDTH // MX_GROUP)), heap_align(rows * O_WIDTH)
+
+
+def _query_bytes(active, projected, window, mhc_payload):
+    # The full-row Q normalization releases the projection before MLA allocates its payload.
+    rows = _qkv_rows(active)
+    q = heap_align(rows * Q_WIDTH * 2)
+    qb = _mx_bytes(rows, Q_LORA)
+    mla_payload, scales, scratch, out_scales, out = _mla_buffers(active)
+    payload = mla_payload + scales
+    live = window + max(projected + q + qb, q + payload + scratch, payload + out_scales + out)
+    # Q can occupy the old MegaMHC payload slot. If the remaining gap before the
+    # live indices cannot hold the MLA payload, HBG places it beyond the indices.
+    if q < mhc_payload < q + mla_payload:
+        return max(live, mhc_payload + mla_payload)
+    return live
+
+
+def prefill_index_query_buffers(chunk):
+    """Allocations shared by the dense and sparse Index-Q projections."""
+    projected = heap_align(heap_align(chunk, 128) * M.index_n_heads * M.index_head_dim * 2)
+    heads = chunk * M.index_n_heads
+    return projected, heap_align(heads * 4), heap_align(heads * (M.index_head_dim // 2)), heap_align(heads * 2)
+
+
+def prefill_max_row_keys(by_name, table="index_block_table", *, page_rows=None):
+    """Match dense_prefill_keys. Scores span one request while the gather spans the batch."""
+    if page_rows is None:
+        page_rows = by_name["index_cache"].shape[-3]
+    return min(by_name["main_slots"].shape[-1], by_name[table].shape[-1] * page_rows)
+
+
+def prefill_dense_width(keys):
+    return heap_align(min(keys, M.max_position_embeddings), 256)
+
+
+def prefill_dense_tile(keys):
+    # dense_prefill_tile caps each chunk's BF16 logits at 512 MiB.
+    width = max(256, prefill_dense_width(keys))
+    return 256 * min(4, max(1, (512 * 1024**2 // (256 * 2)) // width))
+
+
+def prefill_indexed_bytes(active, gather_rows, tile, index_bytes, *, max_row_keys=None, compressor=0):
+    if not active:
+        return compressor
+    # Index-K is gathered once after publication. C1A Full can still be
+    # building its block pool while MLA and O projection consume token TopK.
+    gathered = heap_align(gather_rows * (M.index_head_dim // 2)) + heap_align(gather_rows * 4)
+    if max_row_keys is None:
+        max_row_keys = gather_rows
+    pending = 0
+    for start in range(0, active, tile):
+        chunk = min(tile, active - start)
+        rows = _qkv_rows(chunk)
+        q = heap_align(rows * Q_WIDTH * 2)
+        qb = _mx_bytes(rows, Q_LORA)
+        index, concurrent = index_bytes(chunk, max_row_keys)
+        payload, scales, scratch, out_scales, out = _mla_buffers(chunk)
+        output = payload + scales + max(q + scratch, out_scales + out)
+        pending += max(q + qb + index, concurrent + output)
+    return max(compressor, gathered) + pending
+
+
+def _attention_inputs(specs, args, extra_inputs):
+    """Match the harness's input source while keeping pure outputs at their spec shapes."""
+    by_name = {spec.name: spec for spec in specs}
+    if not getattr(args, "golden_data", None) or getattr(args, "compile_only", False):
+        lengths, _ = prefill_batch_layout(args)
+        counts = {sum(group) for group in lengths}
+        return by_name, {(count, prefill_local_tokens(count)) for count in counts}
+
+    # Only the counts need values. Inspect other shapes without reading their storage.
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    inputs = Path(args.golden_data) / "in"
+    counts = torch.load(inputs / "kv_token_count.pt", map_location="cpu", weights_only=True)
+    active = counts
+    names = ["history_slots", "q_window_indices"]
+    if C.CP_SIZE > 1:
+        active = torch.load(inputs / "q_token_count.pt", map_location="cpu", weights_only=True)
+        names.append("kv_write_slots")
+    with FakeTensorMode():
+        for name in (*names, *extra_inputs):
+            by_name[name] = torch.load(inputs / f"{name}.pt", map_location="cpu", weights_only=True)
+    return by_name, set(zip(counts.flatten().tolist(), active.flatten().tolist(), strict=True))
+
+
+class PrefillAttentionInputs:
+    """Standalone capacities and paired global/local token counts for each DP group."""
+
+    def __init__(self, specs, args, *extra_inputs):
+        self.by_name, self.workloads = _attention_inputs(specs, args, extra_inputs)
+        hidden = self.by_name["kv_hidden"]
+        self.current = hidden.shape[1] if C.CP_SIZE == 1 else self.by_name["kv_write_slots"].shape[1]
+        indices = self.by_name["q_window_indices"]
+        self.local = indices.shape[1]
+        self.keys = self.by_name["main_slots"].shape[1] if "main_slots" in extra_inputs else 0
+        kv_rows = self.by_name["history_slots"].shape[1] + self.current + self.keys
+        self.kv = heap_align(kv_rows * HEAD_DIM * hidden.dtype.itemsize)
+        self.merged = 0
+        if "main_slots" in extra_inputs:
+            self.merged = heap_align(self.local * (indices.shape[2] + M.index_topk) * indices.dtype.itemsize)
+        # rope_row_ids covers the full local table. CP Full also indexes the
+        # global compressed table with a separate INT32 allocation.
+        self.positions = heap_align(self.local * 4)
+        self.global_positions = 0
+        if C.CP_SIZE > 1 and "compressed_rope_cos" in self.by_name:
+            self.global_positions = heap_align(self.current * 4)
+        self.entry = self.kv + self.merged + self.positions + self.global_positions
+
+    def indexed_heap(self, peak):
+        entry = self.entry + _mx_bytes(_qkv_rows(max(self.local, self.current)), D)
+        return prefill_ring_heap(max(peak, entry), entry=entry)
+
+
+class PrefillIndexWorkspace:
+    """Track the buffer users and dependencies that determine the standalone HBG span.
+
+    A buffer can reuse a range only if every user of its previous contents has
+    completed before every new user. Task creation order alone is insufficient.
+    """
+
+    def __init__(self, inputs):
+        self.before = []
+        self.buffers = []
+        self.mhc = self.task()
+        self.qa = self.task(self.mhc)
+        self.positions = self.task()
+        self.kv_users = self.buffer(inputs.kv)
+        if C.CP_SIZE == 1:
+            history = self.task()
+            self.window = self.task(history, self.qa, self.positions)
+            self.publish = self.task(self.window)
+            self.kv_users.update((history, self.window))
+        else:
+            # CP first writes a local shard. Only the restore task writes the shared KV.
+            self.window = self.task(self.qa, self.positions)
+        self.merged_users = self.buffer(inputs.merged)
+        self.padded = _qkv_rows(inputs.local)
+        self.buffer(self.padded * D, self.mhc, self.qa)
+        self.buffer(self.padded * (D // MX_GROUP), self.mhc, self.qa)
+        self.buffer(_mhc_scratch(inputs.local), self.mhc)
+        self.position_users = self.buffer(inputs.positions, self.positions, self.window)
+
+    def gather_keys(self, keys, *deps):
+        self.gather = self.task(*deps)
+        self.key_users = self.buffer(keys * (M.index_head_dim // 2), self.gather)
+        self.scale_users = self.buffer(keys * 4, self.gather)
+        self.projection = self.buffer(self.padded * (Q_LORA + HEAD_DIM) * 2, self.qa, self.window)
+        # Each MLA chunk depends on the KV producers, not on earlier MLA readers.
+        self.kv_ready = tuple(self.kv_users)
+
+    def query(self, chunk):
+        rows = _qkv_rows(chunk)
+        norm = self.task(self.qa)
+        self.projection.add(norm)
+        self.qb = self.task(norm)
+        self.index_q = self.task(norm)
+        self.pack = self.task(self.index_q, self.positions)
+        self.position_users.add(self.pack)
+        self.weights = self.task(self.mhc)
+        self.q_users = self.buffer(rows * Q_WIDTH * 2, self.qb)
+        self.buffer(rows * Q_LORA, norm, self.qb, self.index_q)
+        self.buffer(rows * (Q_LORA // MX_GROUP), norm, self.qb, self.index_q)
+
+    def output(self, chunk, score, select):
+        self.key_users.add(score)
+        self.scale_users.add(score)
+        merge = self.task(select)
+        mla = self.task(self.qb, merge, *self.kv_ready)
+        self.merged_users.update((merge, mla))
+        self.q_users.add(mla)
+        self.kv_users.add(mla)
+        self.position_users.add(mla)
+        output = self.task(mla)
+        payload, scales, scratch, out_scales, out = _mla_buffers(chunk)
+        self.buffer(payload, mla, output)
+        self.buffer(scales, mla, output)
+        self.buffer(scratch, mla)
+        self.buffer(out_scales, output)
+        self.buffer(out, output)
+
+    def task(self, *deps):
+        task = len(self.before)
+        self.before.append(set(deps).union(*(self.before[dep] for dep in deps)))
+        return task
+
+    def buffer(self, size, *tasks):
+        users = set(tasks)
+        self.buffers.append((heap_align(size), users))
+        return users
+
+    def span(self):
+        # HBG breaks equal-size ties by allocation order. Independent chunks can overlap.
+        placed = []
+        for size, users in sorted(self.buffers, key=lambda item: -item[0]):
+            if not users:
+                continue
+            before = set.intersection(*(self.before[t] for t in users))
+            offset = 0
+            for start, end, other, earlier in placed:
+                if offset + size <= start:
+                    break
+                if end > offset and not (other <= before or users <= earlier):
+                    offset = end
+            insort(placed, (offset, offset + size, users, before), key=lambda item: item[0])
+        return max(end for _, end, _, _ in placed)
+
+
+def check_prefill_heaps(args, launch, boundaries, *, cp=1):
+    """Check launch configs against known HBG boundaries without materializing fixtures."""
+    from copy import copy
+
+    if C.CP_SIZE != cp or args.dp != 1:
+        return
+    for capacity, lengths, prefix, rings in boundaries:
+        case = copy(args)
+        case.golden_data = None
+        case.tokens, case.dp_tokens = capacity, None
+        case.query_lens, case.start_pos = [lengths], [[prefix] * len(lengths)]
+        _, config = launch(case)
+        expected = tuple(gib * GIB for gib in rings)
+        if config["ring_heap"] != expected:
+            raise AssertionError(
+                f"Capacity {capacity}, {lengths} at prefix {prefix}: expected {expected}, got {config['ring_heap']}"
+            )
 
 
 def _eplb_route_histograms(ids, total, prefixes):

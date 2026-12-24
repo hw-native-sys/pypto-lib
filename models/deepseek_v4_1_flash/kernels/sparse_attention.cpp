@@ -342,7 +342,7 @@ __aicore__ inline void transpose_scales(const Params& p, unsigned worker, unsign
 // the unused rows of its last 16-row output panel. Input scratch has the
 // order [row, fragment, head, pair]. The destination is [head, fragment,
 // pair, row]. Every fragment contains two uint16 scale pairs per head.
-__aicore__ inline void decode_scales(const Params& p, unsigned worker, unsigned lane) {
+__aicore__ inline void striped_scales(const Params& p, unsigned worker, unsigned lane) {
     constexpr unsigned Rows = 16, Groups = 4;
     constexpr unsigned Heads = Kernel<false>::H_Q;
     constexpr unsigned Pairs = Kernel<false>::NUM_SCALES_PER_TOKEN / 2;
@@ -1336,6 +1336,22 @@ __simd_vf__ inline void rotate_query_tail(__ubuf__ bf16* cur_q_frag_ptr, __ubuf_
     }
 }
 
+// A common valid column is enough to prove that every row uses the
+// last tile. A missing witness falls back to the exact, per-row scan.
+__simd_vf__ inline void last_tile_witness(__ubuf__ uint32_t* rows, __ubuf__ uint32_t* witness, uint32_t count) {
+    auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_uint32_t upper;
+    asc_duplicate_scalar(upper, 0u);
+    #pragma unroll 1
+    for (uint16_t i = 0; i < count; ++i) {
+        vector_uint32_t value;
+        asc_loadalign_postupdate(value, rows, 64);
+        asc_max(upper, upper, value, mask);
+    }
+    asc_reduce_min(upper, upper, mask);
+    asc_storealign_1st(witness, upper);
+}
+
 // Ascend mixed-core prefill: compute the last nonempty compressed tile on-device, preserving interior holes.
 __simd_vf__ inline void scan_tail_tiles(__ubuf__ uint32_t *rows, __ubuf__ uint32_t *ends, uint32_t count,uint32_t kvrows) {
     auto full=asc_create_mask_b32(PAT_ALL);
@@ -1383,7 +1399,7 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
     // Longer queues or callers supplying lengths use the ordinary pipeline.
     constexpr uint32_t MaxTrimJobs=64;
     const uint32_t my_jobs = (params.b-1u-worker)/workers+1u;
-    const bool trim_rows = !IS_DECODE && !SWA && params.topk==640 && !params.extra_topk && my_jobs<=MaxTrimJobs;
+    bool trim_rows = !IS_DECODE && !SWA && params.topk==640 && !params.extra_topk && my_jobs<=MaxTrimJobs;
     uint32_t live[MaxTrimJobs];
     auto _get_outer_loop_args = [&](uint32_t job_idx, uint32_t s_q_idx) __aicore__ -> OuterLoopArgs {
         if constexpr (SWA) return {job_idx,s_q_idx,2u,128u,2u,0u};
@@ -1428,30 +1444,61 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
 
     volatile __ssbuf__ SSBufferMemoryPlan& ss_buf = *(volatile __ssbuf__ SSBufferMemoryPlan*)(AscendC::GetSsbufBaseAddr());
 
-    if(trim_rows){
+    if (trim_rows) {
         if ASC_IS_AIV {
-            for(unsigned base_job=0;base_job<my_jobs;base_job+=8) {
-                unsigned chunk=min(8u,my_jobs-base_job);
-            __ubuf__ uint32_t* scratch=(__ubuf__ uint32_t*)ub_buf.output_accum[0];
-            __gm__ uint32_t* idx=(__gm__ uint32_t*)params.indices+(uint64_t)worker*params.stride_indices_b+128+(uint64_t)base_job*workers*params.stride_indices_b;
-            asc_copy_gm2ub_align(scratch,idx,chunk,512u*4u,0u,0u,false,asc_load_l2_cache_mode::NORMAL_LAST_VICTIM,(uint64_t)workers*params.stride_indices_b*4u,512u*4u);
-            set_flag(PIPE_MTE2,PIPE_V,EVENT_ID7);
-            wait_flag(PIPE_MTE2,PIPE_V,EVENT_ID7);
-            scan_tail_tiles(scratch,ub_buf.live_ends,chunk,params.rows);
-            set_flag(PIPE_V,PIPE_S,EVENT_ID7);
-            wait_flag(PIPE_V,PIPE_S,EVENT_ID7);
-            asc_ub_dcci_single(ub_buf.live_ends);
-            #pragma unroll 1
-            for(unsigned j=0;j<chunk;++j){
-                live[j+base_job]=ub_buf.live_ends[j];
-                if(lane==0) ss_buf.live_ends[j+base_job]=live[j+base_job];
+            // Reuse the output scratch space before the first attention tile.
+            auto* scratch = reinterpret_cast<__ubuf__ uint32_t*>(ub_buf.output_accum[0]);
+            auto* start = reinterpret_cast<__gm__ uint32_t*>(params.indices)
+                + static_cast<uint64_t>(worker) * params.stride_indices_b;
+            const uint64_t stride = static_cast<uint64_t>(workers) * params.stride_indices_b;
+            auto load_indices = [&](uint64_t offset, uint32_t count, uint32_t cols) __aicore__ {
+                const auto bytes = cols * sizeof(uint32_t);
+                asc_copy_gm2ub_align(scratch, start + offset, count, bytes, 0u, 0u, false,
+                    asc_load_l2_cache_mode::NORMAL_LAST_VICTIM, stride * sizeof(uint32_t), bytes);
+                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID7);
+                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID7);
+            };
+            auto wait_results = [&]() __aicore__ {
+                set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+                wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
+                asc_ub_dcci_single(ub_buf.live_ends);
+            };
+            constexpr uint32_t batch = 8;
+            static_assert(MaxTrimJobs * B_TOPK * sizeof(uint32_t) <= sizeof(ub_buf.output_accum[0]));
+            if (my_jobs >= 17) {
+                load_indices(INDEX_BLOCK_SIZE - B_TOPK, my_jobs, B_TOPK);
+                last_tile_witness(scratch, ub_buf.live_ends, my_jobs);
+                wait_results();
+                // Exact scan lengths include two SWA tiles, so zero is unambiguous.
+                if (ub_buf.live_ends[0] < params.rows) {
+                    trim_rows = false;
+                    if (lane == 0)
+                        ss_buf.live_ends[0] = 0;
+                }
             }
+            if (trim_rows) {
+                for (uint32_t base = 0; base < my_jobs; base += batch) {
+                    const uint32_t count = min(batch, my_jobs - base);
+                    load_indices(base * stride + 128, count, 512);
+                    scan_tail_tiles(scratch, ub_buf.live_ends, count, params.rows);
+                    wait_results();
+                    #pragma unroll 1
+                    for (unsigned j = 0; j < count; ++j) {
+                        live[base + j] = ub_buf.live_ends[j];
+                        if (lane == 0)
+                            ss_buf.live_ends[base + j] = live[base + j];
+                    }
+                }
             }
-            AscendC::CrossCoreSetFlag<4,PIPE_S>(CrossCoreFlags::SS_BUFFER_FULL_V2C);
+            AscendC::CrossCoreSetFlag<4, PIPE_S>(CrossCoreFlags::SS_BUFFER_FULL_V2C);
         } else {
             cross_core_wait_flag_2aiv<PIPE_S>(CrossCoreFlags::SS_BUFFER_FULL_V2C);
-            #pragma unroll 1
-            for(unsigned j=0;j<my_jobs;++j) live[j]=ss_buf.live_ends[j];
+            trim_rows = ss_buf.live_ends[0] != 0;
+            if (trim_rows) {
+                #pragma unroll 1
+                for (unsigned j = 0; j < my_jobs; ++j)
+                    live[j] = ss_buf.live_ends[j];
+            }
         }
     }
     if ASC_IS_AIV {
@@ -2032,8 +2079,15 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
 
             ACTIVATE(7, run_issue_index_fetch);
             ACTIVATE(5, run_kv_nd2nz_and_push_to_cube);
-            ACTIVATE(7, run_process_index);
-            ACTIVATE(3, run_softmax);
+            // In prefill, issue the score update while the index fetch
+            // for a later block is still in flight.
+            if constexpr (!IS_DECODE) {
+                ACTIVATE(3, run_softmax);
+                ACTIVATE(7, run_process_index);
+            } else {
+                ACTIVATE(7, run_process_index);
+                ACTIVATE(3, run_softmax);
+            }
 
             if constexpr (NUM_PARTIAL_COPY_OUT_STAGES >= 2) {
                 ACTIVATE(1, run_o_copy_out);
@@ -2152,7 +2206,12 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
             set_flag(PIPE_MTE2, PIPE_MTE1, event_t(CubeCoreFlags::L1_Q_FULL+q_l1_buf_idx));
         };
 
-        uint32_t cur_qk_gemm_l0a_buf_idx = 0u; // self-incremental
+        // Each prefill query spans four L0A tiles. Keep tiles 1 and 2
+        // across KV blocks. Slots 0 and 3 alternate as the score buffer
+        // so the next QK can start while SV still reads the other slot.
+        constexpr bool retain_q = !IS_DECODE && !SWA;
+        static_assert(!retain_q || (NUM_L0A_BUFS == 4 && D_QK == 4 * L12L0_TILE_SIZE));
+        uint32_t cur_qk_gemm_l0a_buf_idx = 0u;
         uint32_t cur_qk_gemm_kv_l1_buf_idx = 0u;
         auto run_qk_gemm = [&](const OuterLoopArgs &args, uint32_t kv_block_idx) __aicore__ {
             // asc_sync_pipe(PIPE_ALL); if (get_block_idx() == 0) printf("QK %d, %d\n", args.batch_or_s_q_idx, kv_block_idx);
@@ -2198,35 +2257,43 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                 );
                 rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
 
-                // Load Q to L0B
-                uint32_t q_l0a_buf_idx = cur_qk_gemm_l0a_buf_idx;
-                advance_ring<NUM_L0A_BUFS>(cur_qk_gemm_l0a_buf_idx);
+                // Load each retained Q tile once per query.
+                const bool rotating = tile_idx == 0 || tile_idx == 3;
+                const bool reload = !retain_q || rotating || is_first_block;
+                const uint32_t q_l0a_buf_idx = retain_q
+                    ? (rotating ? tile_idx ^ cur_qk_gemm_l0a_buf_idx : tile_idx)
+                    : cur_qk_gemm_l0a_buf_idx;
+                if constexpr (!retain_q)
+                    advance_ring<NUM_L0A_BUFS>(cur_qk_gemm_l0a_buf_idx);
 
                 if (is_first_block && is_last_tile)
                     cross_core_wait_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_Q_ROPE_FRAG_FULL);
-                get_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
-                asc_copy_l12l0a(
-                    l0a_buf + q_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE),
-                    l1_q_buf_lo + q_l1_buf_idx * (MMA_M_PER_V * D_QK),
-                    0, tile_idx * (L12L0_TILE_SIZE/FRACTAL_W),
-                    MMA_M_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
-                    MMA_M_PER_V / FRACTAL_H, MMA_M / FRACTAL_H
-                );
-                asc_copy_l12l0a(
-                    l0a_buf + q_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE) + MMA_M_PER_V * FRACTAL_W,
-                    l1_q_buf_hi + q_l1_buf_idx * (MMA_M_PER_V * D_QK),
-                    0, tile_idx * (L12L0_TILE_SIZE/FRACTAL_W),
-                    MMA_M_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
-                    MMA_M_PER_V / FRACTAL_H, MMA_M / FRACTAL_H
-                );
-                rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
+                if (reload) {
+                    get_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
+                    asc_copy_l12l0a(
+                        l0a_buf + q_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE),
+                        l1_q_buf_lo + q_l1_buf_idx * (MMA_M_PER_V * D_QK),
+                        0, tile_idx * (L12L0_TILE_SIZE/FRACTAL_W),
+                        MMA_M_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
+                        MMA_M_PER_V / FRACTAL_H, MMA_M / FRACTAL_H
+                    );
+                    asc_copy_l12l0a(
+                        l0a_buf + q_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE) + MMA_M_PER_V * FRACTAL_W,
+                        l1_q_buf_hi + q_l1_buf_idx * (MMA_M_PER_V * D_QK),
+                        0, tile_idx * (L12L0_TILE_SIZE/FRACTAL_W),
+                        MMA_M_PER_V / FRACTAL_H, L12L0_TILE_SIZE / FRACTAL_W,
+                        MMA_M_PER_V / FRACTAL_H, MMA_M / FRACTAL_H
+                    );
+                    rls_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
+                }
 
                 if (is_last_tile && kv_block_idx+1 == args.num_topk_blocks) {
                     set_flag(PIPE_MTE1, PIPE_MTE2, event_t(CubeCoreFlags::L1_Q_EMPTY+q_l1_buf_idx));
                 }
 
                 // Issue QK^T MMA
-                get_buf(PIPE_M, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
+                if (reload)
+                    get_buf(PIPE_M, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
                 get_buf(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
                 asc_mmad(
                     l0c_p_buf,
@@ -2236,7 +2303,8 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                     is_last_tile ? 3 : 2,
                     true, false, tile_idx == 0
                 );
-                rls_buf(PIPE_M, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
+                if (!retain_q || rotating || kv_block_idx + 1 == args.num_topk_blocks)
+                    rls_buf(PIPE_M, CubeCoreBufIDs::L0A_BUF+q_l0a_buf_idx, false);
                 rls_buf(PIPE_M, CubeCoreBufIDs::L0B_BUF+kv_l0b_buf_idx, false);
             }
 
@@ -2320,7 +2388,7 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
             asc_set_mmad_direction_n();
             uint32_t kv_l1_buf_idx = cur_sv_gemm_kv_l1_buf_idx;
             advance_ring<NUM_L1_KV_BUFS>(cur_sv_gemm_kv_l1_buf_idx);
-            uint32_t s_l0a_buf_idx = cur_qk_gemm_l0a_buf_idx;
+            const uint32_t s_l0a_buf_idx = cur_qk_gemm_l0a_buf_idx;
             __ca__ bf16* s_l0a_buf_ptr = l0a_buf + s_l0a_buf_idx * (MMA_M * L12L0_TILE_SIZE);
             bool should_trigger_o_copy_out_before_mma;  // Will be postponed until we've issued copy for KV[0] and S, since it relies on SS_BUFFER_FULL_V2C and blocks scalar core
 
@@ -2352,7 +2420,10 @@ __aicore__ __attribute__((always_inline)) inline void Kernel<IS_DECODE,SWA>::run
                 if (tile_idx == 0) {
                     // Load S to L0A
                     cross_core_wait_flag_2aiv<PIPE_MTE1>(CrossCoreFlags::L1_S_FULL);
-                    advance_ring<NUM_L0A_BUFS>(cur_qk_gemm_l0a_buf_idx);
+                    if constexpr (retain_q)
+                        cur_qk_gemm_l0a_buf_idx ^= 3u;
+                    else
+                        advance_ring<NUM_L0A_BUFS>(cur_qk_gemm_l0a_buf_idx);
                     get_buf(PIPE_MTE1, CubeCoreBufIDs::L0A_BUF+s_l0a_buf_idx, false);
                     asc_copy_l12l0a(
                         s_l0a_buf_ptr,
@@ -2507,12 +2578,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
     pipe_barrier(PIPE_ALL);
 #if defined(__DAV_VEC__)
-    // The decode path needs at most one scale tile per AIV. Use the
+    // Short batches need at most one scale tile per AIV. Use the
     // original transpose for a different launch size, pitch or row count.
-    const bool striped = packed && workers == 32 && p.b > 0 && p.b <= 256 &&
+    const bool striped = workers == 32 && p.b > 0 && p.b <= 256 &&
                          p.scale_pitch == (p.b + 15) / 16 * 16;
     const unsigned lane = get_sub_block_id(args);
-    if (striped) output::decode_scales(p, worker, lane);
+    if (striped) output::striped_scales(p, worker, lane);
     else if (packed) output::transpose_scales<16>(p, worker, workers, lane);
     else output::transpose_scales<32>(p, worker, workers, lane);
     output::pad(p, worker, workers, lane, striped);

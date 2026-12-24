@@ -782,16 +782,19 @@ def _make_expert_routed_compute(packed_weights):
 
     run_wide = _prefill_wide_expert if packed_weights else run_wide_nd
 
+    up_k, up_n = (D, MOE_INTER) if packed_weights else (MOE_INTER, D)
+    layout = pl.NZ if packed_weights else pl.ND
+
     @pl.jit.inline(auto_scope=False)
     def expert_routed_compute(
         source: pl.Tensor[[EXPERT_ROWS_DYN, D], pl.INT8],
         source_scale: pl.Tensor[[EXPERT_ROWS_DYN, 1], pl.FP32],
         route_weights: pl.Tensor[[1, EXPERT_ROWS_DYN], pl.FP32],
-        w1: pl.Tensor,
+        w1: pl.Tensor[[up_k, up_n], pl.INT8, layout],
         scale1: pl.Tensor[[1, MOE_INTER], pl.FP32],
-        w3: pl.Tensor,
+        w3: pl.Tensor[[up_k, up_n], pl.INT8, layout],
         scale3: pl.Tensor[[1, MOE_INTER], pl.FP32],
-        w2: pl.Tensor,
+        w2: pl.Tensor[[up_n, up_k], pl.INT8, layout],
         scale2: pl.Tensor[[1, D], pl.FP32],
         output: pl.Tensor[[EXPERT_ROWS_DYN, D], pl.BF16],
         count: pl.Scalar[pl.INT32],
@@ -845,7 +848,7 @@ def _make_expert_routed_compute(packed_weights):
 
 _expert_routed_nd = _make_expert_routed_compute(False)
 _expert_routed_nz = _make_expert_routed_compute(True)
-_scatter_routed_compute = _expert_routed_nz if PACKED_ROUTED_WEIGHTS else _expert_routed_nd
+_target_expert = _expert_routed_nz if PACKED_ROUTED_WEIGHTS else _expert_routed_nd
 
 
 @pl.jit.inline(auto_scope=False)
@@ -888,11 +891,18 @@ def expert_routed_scatter(
             output = pl.create_tensor([padded_count, D], dtype=pl.BF16)
             scale2 = pl.slice(routed_w2_scale, [1, D], [expert, 0])
             route_weights = pl.slice(recv_weights, [1, padded_count], [0, offset])
-            _scatter_routed_compute(
-                source, source_scale, route_weights,
-                routed_w1[expert], scale1, routed_w3[expert], scale3, routed_w2[expert], scale2,
-                output, count, prefill,
-            )
+            if local_experts == N_LOCAL_EXPERTS:
+                _target_expert(
+                    source, source_scale, route_weights,
+                    routed_w1[expert], scale1, routed_w3[expert], scale3, routed_w2[expert], scale2,
+                    output, count, prefill,
+                )
+            else:
+                _expert_routed_nd(
+                    source, source_scale, route_weights,
+                    routed_w1[expert], scale1, routed_w3[expert], scale3, routed_w2[expert], scale2,
+                    output, count, prefill,
+                )
             workers = pl.min(pl.min(32, (count + 3) // 4), pl.system.available_aiv_count())
             with pl.spmd(workers, name_hint="routed_return") as returned:
                 worker = pl.tile.get_block_idx()
@@ -1105,7 +1115,7 @@ def _group_activation(
                 pl.store(pl.set_validshape(factor, valid, 1), [scratch_row, 0], scale)
                 for inter in pl.range(0, MOE_INTER, PREFILL_ACT_TILE):
                     panel = pl.tile.slice(cached, [VEC_M_TILE, PREFILL_ACT_TILE], [0, inter])
-                    codes = _checkpoint_codes(pl.cast(panel, pl.FP32), denominator, inverse)
+                    codes = _checkpoint_codes(pl.tile.cast(panel, pl.FP32), denominator, inverse)
                     pl.store(pl.set_validshape(codes, valid, PREFILL_ACT_TILE), [scratch_row, inter], payload)
     return ready
 

@@ -26,9 +26,6 @@ from config import FLASH
 from utils import materialize_kernel_source
 
 
-# model config
-ATTENTION_QUERY_WIDTH = FLASH.num_attention_heads * FLASH.head_dim
-
 INDEX_DIM = FLASH.index_head_dim
 INDEX_H = FLASH.index_n_heads
 INDEX_TOPK = FLASH.index_topk
@@ -38,353 +35,17 @@ CANDIDATE_TOKENS = CANDIDATE_TOPK_BLOCKS * CANDIDATE_BLOCK_SIZE
 
 
 KERNEL_DIR = Path(__file__).parent / "kernels"
-LI_SOURCE = KERNEL_DIR / "lightning_indexer.cpp"
 CANN = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
-WORKERS = 32
-
 
 LI_INCLUDES = (
     pto_isa_include_dir(), KERNEL_DIR,
     CANN / "asc", CANN / "asc/include/basic_api", CANN / "asc/include", CANN / "include",
 )
-# Stage tags in the lightning_indexer.cpp task ABI.
-(
-    METADATA,
-    ATTENTION,
-    SCORE,
-    POOL,
-    SCORE_CANDIDATES,
-    REINDEX_SELECT,
-    INDEX_Q_ROPE_FP4,
-    REINDEX_PLAN,
-    REINDEX_BUILD,
-    REINDEX_FIRST,
-    REINDEX_REUSE,
-) = range(11)
-SPARSE_REINDEX_SCRATCH_WORDS = 8448 + 68 * 3 * 128 + 4096
-
-
-@pl.jit.extern(core_type="aiv", aiv_source=LI_SOURCE, include_dirs=LI_INCLUDES)
-def _score_prepare(
-    request_ids: pl.Tensor,
-    lengths: pl.Tensor,
-    metadata: pl.Out[pl.Tensor],
-    mode: pl.Scalar[pl.INT64],
-    active: pl.Scalar[pl.INT64],
-) -> pl.Tensor:
-    ...
-
-
-@pl.jit.extern(core_type="mixed", aic_source=LI_SOURCE, aiv_source=LI_SOURCE,
-               dual_aiv_dispatch=True, include_dirs=LI_INCLUDES)
-def _score(
-    query: pl.Tensor,
-    query_scale: pl.Tensor,
-    weights: pl.Tensor,
-    key: pl.Tensor,
-    key_scale: pl.Tensor,
-    table: pl.Tensor,
-    request_ids: pl.Tensor,
-    lengths: pl.Tensor,
-    metadata: pl.Tensor,
-    scores: pl.Out[pl.Tensor],
-    active: pl.Scalar[pl.INT64],
-    mode: pl.Scalar[pl.INT64],
-) -> pl.Tensor:
-    ...
-
-
-@pl.jit.extern(core_type="mixed", aic_source=LI_SOURCE, aiv_source=LI_SOURCE,
-               dual_aiv_dispatch=True, include_dirs=LI_INCLUDES)
-def _score_candidates(
-    query: pl.Tensor,
-    query_scale: pl.Tensor,
-    weights: pl.Tensor,
-    key: pl.Tensor,
-    key_scale: pl.Tensor,
-    table: pl.Tensor,
-    request_ids: pl.Tensor,
-    lengths: pl.Tensor,
-    metadata: pl.Tensor,
-    scores: pl.Out[pl.Tensor],
-    block_scores: pl.Out[pl.Tensor],
-    mode: pl.Scalar[pl.INT64],
-    active: pl.Scalar[pl.INT64],
-) -> None:
-    ...
-
-
-@pl.jit.inline(auto_scope=False)
-def prepare_score_metadata(
-    request_ids: pl.Tensor,
-    lengths: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-):
-    active_rows = pl.cast(num_tokens, pl.INT64)
-    metadata = pl.create_tensor([33, 2], dtype=pl.INT32)
-    with pl.spmd(1, name_hint="qli_score_metadata"):
-        _score_prepare(request_ids, lengths, metadata, METADATA, active_rows)
-    return metadata
-
-
-@pl.jit.inline(auto_scope=False)
-def score_paged(
-    query: pl.Tensor,
-    query_scale: pl.Tensor,
-    weights: pl.Tensor,
-    key: pl.Tensor,
-    key_scale: pl.Tensor,
-    table: pl.Tensor,
-    request_ids: pl.Tensor,
-    lengths: pl.Tensor,
-    metadata: pl.Tensor,
-    scores: pl.Tensor,
-    active: pl.Scalar[pl.INT32],
-    block_scores: pl.Tensor,
-    candidates: pl.constexpr = False,
-):
-    active_rows = pl.cast(active, pl.INT64)
-    with pl.spmd(WORKERS, name_hint="qli_score"):
-        if candidates:
-            _score_candidates(query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata, scores, block_scores, SCORE_CANDIDATES, active_rows)
-        else:
-            _score(query, query_scale, weights, key, key_scale, table, request_ids, lengths, metadata, scores, active_rows, SCORE)
-
-
-@pl.jit.extern(core_type="aiv", aiv_source=LI_SOURCE, include_dirs=LI_INCLUDES)
-def _sparse_reindex_plan(
-    pool_ids: pl.Tensor,
-    pool_counts: pl.Tensor,
-    lengths: pl.Tensor,
-    request_ids: pl.Tensor,
-    table: pl.Tensor,
-    key: pl.Tensor,
-    clean_pool_ids: pl.Out[pl.Tensor],
-    clean_pool_counts: pl.Out[pl.Tensor],
-    q_block_stats: pl.Out[pl.Tensor],
-    range_costs: pl.Out[pl.Tensor],
-    active: pl.Scalar[pl.INT64],
-    mode: pl.Scalar[pl.INT64],
-) -> None:
-    ...
-
-
-@pl.jit.extern(core_type="aiv", aiv_source=LI_SOURCE, include_dirs=LI_INCLUDES)
-def _sparse_reindex_build(
-    pool_ids: pl.Tensor,
-    request_ids: pl.Tensor,
-    table: pl.Tensor,
-    q_block_stats: pl.Tensor,
-    range_costs: pl.Tensor,
-    key: pl.Tensor,
-    phys_starts: pl.Out[pl.Tensor],
-    mapping: pl.Out[pl.Tensor],
-    kv_splits: pl.Out[pl.Tensor],
-    scratch: pl.Out[pl.Tensor],
-    active: pl.Scalar[pl.INT64],
-    mode: pl.Scalar[pl.INT64],
-) -> None:
-    ...
-
-
-@pl.jit.extern(core_type="mixed", aic_source=LI_SOURCE, aiv_source=LI_SOURCE,
-               dual_aiv_dispatch=True, include_dirs=LI_INCLUDES)
-def _sparse_reindex_score_first(
-    query: pl.Tensor,
-    query_scale: pl.Tensor,
-    weights: pl.Tensor,
-    key: pl.Tensor,
-    key_scale: pl.Tensor,
-    phys_starts: pl.Tensor,
-    mapping: pl.Tensor,
-    kv_splits: pl.Tensor,
-    compact: pl.Out[pl.Tensor],
-    logits: pl.Out[pl.Tensor],
-    active: pl.Scalar[pl.INT64],
-    mode: pl.Scalar[pl.INT64],
-) -> None:
-    ...
-
-
-@pl.jit.extern(core_type="mixed", aic_source=LI_SOURCE, aiv_source=LI_SOURCE,
-               dual_aiv_dispatch=True, include_dirs=LI_INCLUDES)
-def _sparse_reindex_score_reuse(
-    query: pl.Tensor,
-    query_scale: pl.Tensor,
-    weights: pl.Tensor,
-    key: pl.Tensor,
-    key_scale: pl.Tensor,
-    phys_starts: pl.Tensor,
-    mapping: pl.Tensor,
-    kv_splits: pl.Tensor,
-    compact: pl.Tensor,
-    logits: pl.Out[pl.Tensor],
-    active: pl.Scalar[pl.INT64],
-    mode: pl.Scalar[pl.INT64],
-) -> None:
-    ...
-
-
-@pl.jit.extern(core_type="aiv", aiv_source=LI_SOURCE, include_dirs=LI_INCLUDES)
-def _deepseek_reindex_select(
-    scores: pl.Tensor,
-    lengths: pl.Tensor,
-    table: pl.Tensor,
-    request_ids: pl.Tensor,
-    pool_ids: pl.Tensor,
-    pool_counts: pl.Tensor,
-    indices: pl.Out[pl.Tensor],
-    mode: pl.Scalar[pl.INT64],
-    active: pl.Scalar[pl.INT64],
-    page_rows: pl.Scalar[pl.INT64],
-) -> None:
-    ...
-
-
-@pl.jit.extern(core_type="aiv", aiv_source=LI_SOURCE, include_dirs=LI_INCLUDES)
-def _index_q_rope_fp4(
-    projected: pl.Tensor,
-    angles: pl.Tensor,
-    positions: pl.Tensor,
-    output: pl.Out[pl.Tensor],
-    output_scale: pl.Out[pl.Tensor],
-    mode: pl.Scalar[pl.INT64],
-    num_tokens: pl.Scalar[pl.INT64],
-    col_offset: pl.Scalar[pl.INT64],
-) -> None:
-    ...
-
-
-@pl.jit.inline(auto_scope=False)
-def alloc_sparse_reindex_plan(
-    tokens: pl.Scalar[pl.INDEX],
-    pool_cap: pl.Scalar[pl.INDEX],
-):
-    """Allocate cross-layer sparse reindex schedule and compacted KV cache buffers."""
-    phys_cap = (pool_cap + 7) // 8 * 8
-    max_splits_per_q = (4 * phys_cap + 63) // 64 + 15
-    num_records = 64 * ((tokens + 63) // 64) * max_splits_per_q + 32 * 16
-    num_phys_blocks = (tokens * (phys_cap + 32) + 32 * 128 + 7) // 8 * 8
-    clean_pool_ids = pl.create_tensor([tokens, pool_cap], dtype=pl.INT32)
-    clean_pool_counts = pl.create_tensor([tokens], dtype=pl.INT32)
-    phys_starts = pl.create_tensor([num_phys_blocks], dtype=pl.INT32)
-    mapping = pl.create_tensor([tokens, 2048], dtype=pl.INT16)
-    kv_splits = pl.create_tensor([64 * 2 + num_records * 10], dtype=pl.INT32)
-    compact = pl.create_tensor([num_phys_blocks * 8 * 68], dtype=pl.UINT8)
-    return clean_pool_ids, clean_pool_counts, phys_starts, mapping, kv_splits, compact
-
-
-@pl.jit.inline(auto_scope=False)
-def prepare_sparse_reindex_plan(
-    pool_ids: pl.Tensor,
-    pool_counts: pl.Tensor,
-    lengths: pl.Tensor,
-    request_ids: pl.Tensor,
-    table: pl.Tensor,
-    key: pl.Tensor,
-    clean_pool_ids: pl.Tensor,
-    clean_pool_counts: pl.Tensor,
-    phys_starts: pl.Tensor,
-    mapping: pl.Tensor,
-    kv_splits: pl.Tensor,
-    active: pl.Scalar[pl.INT32],
-    ready: pl.Scalar[pl.TASK_ID],
-):
-    """Wait for the published pool and an optional scheduling predecessor."""
-    tokens = pl.tensor.dim(pool_ids, 0)
-    active_rows = pl.cast(active, pl.INT64)
-    aiv_workers = pl.max(1, pl.min(WORKERS * 2, pl.system.available_aiv_count()))
-    q_block_stats = pl.create_tensor([tokens, 4], dtype=pl.INT32)
-    range_costs = pl.create_tensor([64], dtype=pl.INT64)
-    scratch = pl.create_tensor([aiv_workers * SPARSE_REINDEX_SCRATCH_WORDS], dtype=pl.INT32)
-    with pl.spmd(aiv_workers, name_hint="sparse_reindex_plan", deps=[ready]):
-        _sparse_reindex_plan(
-            pool_ids, pool_counts, lengths, request_ids, table, key,
-            clean_pool_ids, clean_pool_counts, q_block_stats, range_costs,
-            active_rows, REINDEX_PLAN,
-        )
-    with pl.spmd(aiv_workers, name_hint="sparse_reindex_build"):
-        _sparse_reindex_build(
-            clean_pool_ids, request_ids, table, q_block_stats, range_costs, key,
-            phys_starts, mapping, kv_splits, scratch, active_rows, REINDEX_BUILD,
-        )
-
-
-@pl.jit.inline(auto_scope=False)
-def score_sparse_reindex(
-    query: pl.Tensor,
-    query_scale: pl.Tensor,
-    weights: pl.Tensor,
-    key: pl.Tensor,
-    key_scale: pl.Tensor,
-    table: pl.Tensor,
-    request_ids: pl.Tensor,
-    lengths: pl.Tensor,
-    pool_ids: pl.Tensor,
-    pool_counts: pl.Tensor,
-    phys_starts: pl.Tensor,
-    mapping: pl.Tensor,
-    kv_splits: pl.Tensor,
-    compact: pl.Tensor,
-    output: pl.Tensor,
-    active: pl.Scalar[pl.INT32],
-    is_first: pl.constexpr,
-):
-    """Score candidate pool using compacted NZ KV cache and select exact Top-512 physical rows."""
-    tokens = pl.tensor.dim(query, 0)
-    pool_cap = pl.tensor.dim(pool_ids, 1)
-    page_rows = pl.cast(pl.tensor.dim(key, 1), pl.INT64)
-    active_rows = pl.cast(active, pl.INT64)
-    mixed_workers = pl.max(
-        1,
-        pl.min(
-            WORKERS,
-            pl.min(pl.system.available_cluster_count(), pl.system.available_aiv_count() // 2),
-        ),
-    )
-    logits_cols = (pool_cap * 8 + 127) // 128 * 128
-    logits = pl.create_tensor([tokens, logits_cols], dtype=pl.BF16)
-    if is_first:
-        with pl.spmd(mixed_workers, name_hint="sparse_reindex_score_first"):
-            _sparse_reindex_score_first(
-                query, query_scale, weights, key, key_scale,
-                phys_starts, mapping, kv_splits, compact, logits, active_rows, REINDEX_FIRST,
-            )
-    else:
-        with pl.spmd(mixed_workers, name_hint="sparse_reindex_score_reuse"):
-            _sparse_reindex_score_reuse(
-                query, query_scale, weights, key, key_scale,
-                phys_starts, mapping, kv_splits, compact, logits, active_rows, REINDEX_REUSE,
-            )
-    select_workers = pl.max(1, pl.min(tokens, pl.system.available_aiv_count()))
-    with pl.spmd(select_workers, name_hint="deepseek_reindex_select"):
-        _deepseek_reindex_select(
-            logits, lengths, table, request_ids, pool_ids, pool_counts,
-            output, REINDEX_SELECT, active_rows, page_rows,
-        )
-
-
-@pl.jit.inline(auto_scope=False)
-def pack_projected_index_query(
-    projected: pl.Tensor, angles: pl.Tensor, positions: pl.Tensor,
-    output: pl.Tensor, output_scale: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
-):
-    """Apply index RoPE and MXFP4 quantization directly to the appended BF16 Q_B slice."""
-    tokens = pl.tensor.dim(output, 0)
-    active_rows = pl.cast(num_tokens, pl.INT64)
-    col_offset = pl.cast(ATTENTION_QUERY_WIDTH, pl.INT64)
-    workers = pl.max(1, pl.min(tokens * 2, pl.system.available_aiv_count()))
-    with pl.spmd(workers, name_hint="index_q_rope_fp4"):
-        _index_q_rope_fp4(
-            projected, angles, positions, output, output_scale,
-            INDEX_Q_ROPE_FP4, active_rows, col_offset,
-        )
-    return output, output_scale
 
 
 def indexer_source(section: str) -> Path:
-    """Compile a single stage from the prefill Lightning Indexer source."""
-    kernel = KERNEL_DIR / "prefill_lightning_indexer.cpp"
+    """Compile a single stage from the shared Lightning Indexer source."""
+    kernel = KERNEL_DIR / "lightning_indexer.cpp"
     return materialize_kernel_source(f'#define INDEXER_{section}\n#include "{kernel.name}"\n', kernel)
 
 
@@ -404,10 +65,13 @@ def _index_project(
 
 
 @pl.jit.inline(auto_scope=False)
-def index_projection(source: pl.Tensor, weight: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+def index_projection(
+    source: pl.Tensor, weight: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+):
     """Project index keys or head weights with one 64-row tile per worker."""
     cores = pl.min(16, pl.system.available_cluster_count())
-    workers = pl.max(1, pl.min(cores, (num_tokens + 63) // 64))
+    launch_rows = pl.tensor.dim(output, 0)
+    workers = pl.max(1, pl.min(cores, (launch_rows + 63) // 64))
     with pl.spmd(workers, name_hint="index_projection"):
         output = _index_project(source, weight, output, num_tokens)
     return output
@@ -425,6 +89,7 @@ def publish_index_rows(
     index_cache: pl.InOut[pl.Tensor],
     num_tokens: pl.Scalar[pl.INT32],
     page_rows: pl.Scalar[pl.INDEX],
+    pair_start: pl.Scalar[pl.INT32],
 ) -> None:
     ...
 
@@ -456,7 +121,7 @@ def index_q_postprocess(
 ):
     """Trailing RoPE on the index-Q second half-head, group-32 UE8M0 scaling, and FP4 publication."""
     # Each group owns 16 heads and a full 32-byte segment of each dense scale plane.
-    groups = num_tokens * (INDEX_H // 16)
+    groups = pl.tensor.dim(output, 0) * (INDEX_H // 16)
     workers = pl.max(1, pl.min(groups, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_q_publish"):
         _index_q_publish(q_b, cosine, sine, positions, output, output_scale, num_tokens, q_b_row_stride)
@@ -493,8 +158,6 @@ def _select_row(bits, keep, sorted_index):
     keys = bits ^ np.where((bits & 0x8000) != 0, 0xffff, 0x8000).astype(np.uint16)
     if keep <= 512:
         warmup, capacity, filtered = 2, 512, 4096 if length <= 32832 else 1536
-    elif keep <= 1024:
-        warmup, capacity, filtered = 3, 1024, 3072 if length <= 36800 else 2560
     else:
         warmup, capacity, filtered = 4, 4096, 2560 if length <= 10432 else 3072
     page_size = 2048
@@ -552,6 +215,30 @@ def golden_select(scores, lengths, keep=512, sorted_index=False, num_tokens=None
         length = max(0, min(int(lengths[row]), values.shape[1]))
         result[row] = _select_row(values[row, :length], keep, sorted_index)
     return torch.from_numpy(result)
+
+
+def golden_select_candidate_block_pool(scores, lengths):
+    """Rank causal blocks with the same BF16 selector as Decode, keeping the newest block."""
+    tokens, width = scores.shape
+    pool = torch.full((tokens, CANDIDATE_TOPK_BLOCKS), -1, dtype=torch.int32)
+    if not width:
+        return pool
+    columns = torch.arange(width)
+    # Bound temporary storage for long prefill requests.
+    for begin in range(0, tokens, 16):
+        rows = slice(begin, begin + 16)
+        visible = lengths[rows].long().clamp(0, width)
+        masked = scores[rows].masked_fill(columns >= visible[:, None], -torch.inf)
+        padded = torch.nn.functional.pad(masked, (0, -width % CANDIDATE_BLOCK_SIZE), value=-torch.inf)
+        maxima = padded.unflatten(-1, (-1, CANDIDATE_BLOCK_SIZE)).amax(dim=-1).bfloat16()
+        maxima.clamp_max_(torch.finfo(torch.bfloat16).max)
+        counts = (visible + CANDIDATE_BLOCK_SIZE - 1) // CANDIDATE_BLOCK_SIZE
+        live = torch.where(counts > 0)[0]
+        last = counts[live] - 1
+        newest = maxima[live, last]
+        maxima[live, last] = torch.where(newest.isnan(), newest, torch.inf)
+        pool[rows] = golden_select(maxima, counts, CANDIDATE_TOPK_BLOCKS, sorted_index=True)
+    return pool
 
 
 def golden_index_key(

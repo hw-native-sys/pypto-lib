@@ -8,7 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 # ci: devices=2
 # ci: no-sim
-"""V4.1 Engram FP8 lookup, dequantization, projection and residual gating."""
+"""V4.1 Engram n-gram hashing, FP8 lookup, dequantization, projection and residual gating."""
 
 if __name__ == "__main__" and not __package__:
     import sys
@@ -27,7 +27,7 @@ import torch
 
 from .comm_mesh import clear_mesh_signals
 from .config import FLASH as M
-from .config import T_DYN, T_PAD, TP_SIZE
+from .config import DECODE_BATCH, DECODE_SEQ, T_DYN, T_PAD, TP_SIZE
 from .quant import pack_mx_b_scale, unpack_mx_b_scale
 
 # Dynamic shape variables.
@@ -36,7 +36,11 @@ ENGRAM_LOOKUPS_DYN = pl.dynamic("ENGRAM_LOOKUPS_DYN")
 # model config
 D = M.hidden_size
 HC_MULT = M.hc_mult
-N_HASH_COLS = (M.engram_max_ngram_size - 1) * M.engram_n_heads  # 24
+VOCAB = M.vocab_size
+NGRAM_SIZE = M.engram_max_ngram_size
+ENGRAM_PAD_ID = M.engram_pad_token_id
+N_HASH_HEADS = M.engram_n_heads
+N_HASH_COLS = (NGRAM_SIZE - 1) * N_HASH_HEADS
 HEAD_DIM = M.engram_head_dim  # 256
 ENGRAM_K = N_HASH_COLS * HEAD_DIM  # 6144 flattened lookup width
 KV_OUT = (HC_MULT + 1) * D  # 5 * 5120 = 25600
@@ -48,6 +52,7 @@ D_INV = 1.0 / D
 DOT_SCALE = D**-0.5
 
 # tiling
+COPY_ROWS_TILE = 128
 ENGRAM_QUANT_M_TILE = 16
 ENGRAM_QUANT_K_TILE = 256
 ENGRAM_QUANT_SCALE_TILE = 128
@@ -58,18 +63,111 @@ PROJECTION_N_TILE = 128
 PROJECTION_K_TILE = 256
 SCALE_TILE = 32
 
-# Host-window shape.
+# Retained table layout.
 _shape_parser = argparse.ArgumentParser(add_help=False)
 _shape_parser.add_argument("--engram-table-rows", type=int, default=4096)
-_shape_parser.add_argument("--engram-storage", "--engram-lookup", choices=("host", "device"), default="host")
+_shape_parser.add_argument("--engram-storage", "--engram-lookup", choices=("host", "device"), default="device")
 _shape_options = _shape_parser.parse_known_args()[0]
 if _shape_options.engram_table_rows <= 0:
     _shape_parser.error("--engram-table-rows must be positive")
 ENGRAM_STORAGE = _shape_options.engram_storage
-ENGRAM_PAYLOAD_INIT = "engram_payload" if ENGRAM_STORAGE == "host" else None
-ENGRAM_SCALE_INIT = "engram_scale" if ENGRAM_STORAGE == "host" else None
 ENGRAM_ROWS = (_shape_options.engram_table_rows + TP_SIZE - 1) // TP_SIZE * TP_SIZE
 ENGRAM_SHARD_ROWS = ENGRAM_ROWS // TP_SIZE
+
+
+@pl.jit
+def copy_engram_rank(
+    host_scales: pld.DistributedTensor,
+    host_payload: pld.DistributedTensor,
+    scales: pl.InOut[pld.DistributedTensor],
+    payload: pl.InOut[pld.DistributedTensor],
+    total_rows: pl.constexpr,
+):
+    """Populate one device shard, including a partial final row tile."""
+    tiles = (total_rows + COPY_ROWS_TILE - 1) // COPY_ROWS_TILE
+    workers = pl.min(tiles, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="copy_engram_table"):
+        worker = pl.tile.get_block_idx()
+        for tile in pl.range(worker, tiles, workers):
+            row = tile * COPY_ROWS_TILE
+            rows = pl.min(total_rows - row, COPY_ROWS_TILE)
+            data = pl.load(host_payload, [row, 0], [COPY_ROWS_TILE, HEAD_DIM], valid_shape=[rows, HEAD_DIM])
+            codes = pl.load(host_scales, [row, 0], [COPY_ROWS_TILE, SCALE_TILE], valid_shape=[rows, HEAD_DIM // 32])
+            payload = pl.store(data, [row, 0], payload)
+            scales = pl.store(codes, [row, 0], scales)
+    return scales, payload
+
+
+@pl.jit.host
+def init_engram_tables(
+    host_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
+    host_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, HEAD_DIM], pl.UINT8],
+    scales: pl.InOut[pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8]],
+    payload: pl.InOut[pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, HEAD_DIM], pl.UINT8]],
+):
+    """Run once on retained domains before the first decode reads any rank's table."""
+    for rank in pl.range(pld.world_size()):
+        scales, payload = copy_engram_rank(
+            host_scales, host_payload, scales, payload, 2 * ENGRAM_SHARD_ROWS, device=rank,
+        )
+
+
+@pl.jit.inline(auto_scope=False)
+def engram_hash(
+    tokens: pl.Tensor,
+    meta: pl.Tensor,
+    slots: pl.Tensor,
+    widths: pl.Tensor,
+    token_map: pl.Tensor,
+    multipliers: pl.Tensor,
+    primes: pl.Tensor,
+    offsets: pl.Tensor,
+    history_start: pl.constexpr,
+):
+    """Hash the active verification rows of both banks, with newest-first slot history."""
+    ids = pl.create_tensor([2 * T_PAD, N_HASH_COLS], dtype=pl.INT32)
+    workers = pl.min(2 * T_PAD, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="engram_hash"):
+        core = pl.tile.get_block_idx()
+        for work in pl.range(core, 2 * T_PAD, workers):
+            layer = work // T_PAD
+            row = work % T_PAD
+            result = pl.tile.full([1, N_HASH_COLS], dtype=pl.INT32, value=-1)
+            if row < DECODE_BATCH * DECODE_SEQ:
+                request = row // DECODE_SEQ
+                offset = row % DECODE_SEQ
+                slot = pl.read(slots, [request])
+                width = pl.read(widths, [request])
+                if slot >= 0 and slot < DECODE_BATCH and offset < width:
+                    pad = pl.read(token_map, [ENGRAM_PAD_ID])
+                    factors = pl.load(multipliers, [layer, 0], [1, NGRAM_SIZE])
+                    moduli = pl.load(primes, [layer, 0], [1, N_HASH_COLS])
+                    bases = pl.load(offsets, [layer, 0], [1, N_HASH_COLS])
+                    rolling = pl.cast(0, pl.INT64)
+                    blocked = False
+                    for shift in pl.unroll(NGRAM_SIZE):
+                        if offset >= shift:
+                            raw = pl.read(tokens, [slot, offset - shift])
+                        else:
+                            prior = pl.read(meta, [slot, history_start + shift - offset - 1])
+                            raw = pl.cast(prior, pl.INT64)
+                        blocked = blocked or raw < 0 or raw >= VOCAB
+                        mapped = pad
+                        if not blocked:
+                            mapped = pl.read(token_map, [raw])
+                        factor = pl.tile.read(factors, [0, shift])
+                        rolling = rolling ^ (pl.cast(mapped, pl.INT64) * factor)
+                        if shift > 0:
+                            for head in pl.range(N_HASH_HEADS):
+                                col = (shift - 1) * N_HASH_HEADS + head
+                                prime = pl.cast(pl.tile.read(moduli, [0, col]), pl.INT64)
+                                residue = rolling % prime
+                                if residue < 0:
+                                    residue = residue + prime
+                                value = pl.cast(residue, pl.INT32) + pl.tile.read(bases, [0, col])
+                                pl.tile.write(result, [0, col], value)
+            pl.store(result, [work, 0], ids)
+    return pl.reshape(ids, [2 * T_PAD * N_HASH_COLS, 1])
 
 
 @pl.jit.inline(auto_scope=False)
@@ -636,18 +734,8 @@ def zero_engram_window_sources(rank_count, shard_rows, *, compile_only=False):
     with TemporaryFile() as payload, TemporaryFile() as scales:
         payload.truncate(rows * HEAD_DIM)
         scales.truncate(rows * (HEAD_DIM // 32))
-        yield {"engram_payload": [payload] * rank_count, "engram_scale": [scales] * rank_count}
+        yield {"engram_payload": [payload] * rank_count, "engram_scales": [scales] * rank_count}
 
-
-def build_random_engram_ids(ranks, capacity, active_tokens, table_rows):
-    """Build reproducible layer-major lookup IDs with negative padding."""
-    layers = len(M.engram_layer_ids)
-    ids = torch.full((ranks, layers, capacity, N_HASH_COLS), -1, dtype=torch.int32)
-    generator = torch.Generator().manual_seed(166)
-    active_shape = (ranks, layers, active_tokens, N_HASH_COLS)
-    active = torch.randint(table_rows, active_shape, generator=generator, dtype=torch.int32)
-    ids[:, :, :active_tokens] = active
-    return ids.reshape(ranks, layers * capacity * N_HASH_COLS, 1)
 
 @pl.jit.inline(auto_scope=False)
 def _engram_gate_row(
@@ -859,15 +947,29 @@ def engram_gate_pairs(
     return out
 
 
-def golden_engram_projection(activation, weights, packed_scales):
-    """Gather BF16 column projections from each rank's FP8 weights and MX_B_NN scale bank."""
-    shards = []
-    for weight, packed in zip(weights, packed_scales, strict=True):
-        groups = weight.shape[-2] // 32
-        codes = unpack_mx_b_scale(packed.view(torch.uint8).reshape(-1, groups, weight.shape[-1]))
-        scales = (codes.float() - 127).exp2().repeat_interleave(32, dim=-2)
-        shards.append((activation.float() @ (weight.float() * scales)).bfloat16())
-    return torch.cat(shards, dim=-1)
+# Exercise a full copy tile followed by a two-row tail across both banks.
+TEST_SHARD_ROWS = COPY_ROWS_TILE // 2 + 1
+
+
+@pl.jit
+def hash_test(
+    tokens: pl.Tensor[[DECODE_BATCH, DECODE_SEQ], pl.INT64],
+    history: pl.Tensor[[DECODE_BATCH, NGRAM_SIZE - 1], pl.INT32],
+    slots: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    widths: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    token_map: pl.Tensor[[VOCAB], pl.INT32],
+    multipliers: pl.Tensor[[2, NGRAM_SIZE], pl.INT64],
+    primes: pl.Tensor[[2, N_HASH_COLS], pl.INT32],
+    offsets: pl.Tensor[[2, N_HASH_COLS], pl.INT32],
+    output: pl.Out[pl.Tensor[[2 * T_PAD, N_HASH_COLS], pl.INT32]],
+):
+    ids = engram_hash(tokens, history, slots, widths, token_map, multipliers, primes, offsets, 0)
+    rows = pl.reshape(ids, [2 * T_PAD, N_HASH_COLS])
+    with pl.spmd(2, name_hint="publish_hash"):
+        row = pl.tile.get_block_idx() * T_PAD
+        values = pl.load(rows, [row, 0], [T_PAD, N_HASH_COLS])
+        pl.store(values, [row, 0], output)
+    return output
 
 
 @pl.jit
@@ -884,8 +986,10 @@ def engram_rank(
 ):
     ready = pl.system.task_invalid()
     for bank in pl.unroll(2):
-        ready = engram(ids, table, scales, bank, 1, projection, projection_scale, gain, hidden, output[bank],
-                       window, signal, rank, ready, pl.system.task_invalid(), mask_zero_rows=False)
+        ready = engram(
+            ids, table, scales, bank, TEST_SHARD_ROWS, projection, projection_scale, gain, hidden, output[bank],
+            window, signal, rank, ready, pl.system.task_invalid(), mask_zero_rows=False,
+        )
     anchor = pl.reshape(output[1], [T_PAD * HC_MULT * D])
     clear_mesh_signals(anchor, signal, TP_SIZE)
     return output
@@ -893,32 +997,116 @@ def engram_rank(
 
 @pl.jit.host
 def engram_test(
+    tokens: pl.Tensor[[DECODE_BATCH, DECODE_SEQ], pl.INT64],
+    history: pl.Tensor[[DECODE_BATCH, NGRAM_SIZE - 1], pl.INT32],
+    slots: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    widths: pl.Tensor[[DECODE_BATCH], pl.INT32],
+    token_map: pl.Tensor[[VOCAB], pl.INT32],
+    multipliers: pl.Tensor[[2, NGRAM_SIZE], pl.INT64],
+    primes: pl.Tensor[[2, N_HASH_COLS], pl.INT32],
+    offsets: pl.Tensor[[2, N_HASH_COLS], pl.INT32],
     ids: pl.Tensor[[2 * T_PAD * N_HASH_COLS, 1], pl.INT32],
     projection: pl.Tensor[[TP_SIZE, ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
     projection_scale: pl.Tensor[[TP_SIZE, ENGRAM_K // 32, KV_OUT_LOCAL], pl.FP8E8M0],
     gain: pl.Tensor[[HC_MULT, D], pl.FP32],
     hidden: pl.Tensor[[T_PAD, HC_MULT, D], pl.FP32],
+    hash_ids: pl.Out[pl.Tensor[[TP_SIZE, 2 * T_PAD, N_HASH_COLS], pl.INT32]],
+    host_output: pl.Out[pl.Tensor[[TP_SIZE, 2, T_PAD, HC_MULT, D], pl.FP32]],
     output: pl.Out[pl.Tensor[[TP_SIZE, 2, T_PAD, HC_MULT, D], pl.FP32]],
 ):
-    table_buf = pld.alloc_window_buffer([2, HEAD_DIM], dtype=pl.UINT8, memory_source="host", init="payload")
-    scales_buf = pld.alloc_window_buffer([2, HEAD_DIM // 32], dtype=pl.UINT8, memory_source="host", init="scales")
-    kv_buf = pld.alloc_window_buffer([ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
-    signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    host_table_buf = pld.alloc_window_buffer(
+        [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8, memory_source="host", init="payload",
+    )
+    host_scales_buf = pld.alloc_window_buffer(
+        [2 * TEST_SHARD_ROWS, HEAD_DIM // 32], dtype=pl.UINT8, memory_source="host", init="scales",
+    )
+    table_buf = pld.alloc_window_buffer([2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
+    scales_buf = pld.alloc_window_buffer([2 * TEST_SHARD_ROWS, HEAD_DIM // 32], dtype=pl.UINT8)
     for rank in pl.range(TP_SIZE):
-        table = pld.window(table_buf, [2, HEAD_DIM], dtype=pl.UINT8)
-        scales = pld.window(scales_buf, [2, HEAD_DIM // 32], dtype=pl.UINT8)
+        host_table = pld.window(host_table_buf, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
+        host_scales = pld.window(host_scales_buf, [2 * TEST_SHARD_ROWS, HEAD_DIM // 32], dtype=pl.UINT8)
+        table = pld.window(table_buf, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
+        scales = pld.window(scales_buf, [2 * TEST_SHARD_ROWS, HEAD_DIM // 32], dtype=pl.UINT8)
+        copy_engram_rank(host_scales, host_table, scales, table, 2 * TEST_SHARD_ROWS, device=rank)
+
+    # Finish all device copies before any rank reads a peer shard.
+    signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    barrier = pld.window(signal_buf, [TP_SIZE], dtype=pl.INT32)
+    pld.tensor.barrier(barrier)
+
+    kv_buf = pld.alloc_window_buffer([ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
+    host_signal_buf = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
+    host_kv_buf = pld.alloc_window_buffer([ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
+    for rank in pl.range(TP_SIZE):
+        hash_test(
+            tokens, history, slots, widths, token_map, multipliers, primes, offsets,
+            hash_ids[rank], device=rank,
+        )
+        host_table = pld.window(host_table_buf, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
+        host_scales = pld.window(host_scales_buf, [2 * TEST_SHARD_ROWS, HEAD_DIM // 32], dtype=pl.UINT8)
+        table = pld.window(table_buf, [2 * TEST_SHARD_ROWS, HEAD_DIM], dtype=pl.UINT8)
+        scales = pld.window(scales_buf, [2 * TEST_SHARD_ROWS, HEAD_DIM // 32], dtype=pl.UINT8)
         kv = pld.window(kv_buf, [ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
         signal = pld.window(signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
-        engram_rank(ids, projection[rank], projection_scale[rank], gain, hidden, table, scales,
-                    kv, signal, output[rank], rank, device=rank)
+        host_signal = pld.window(host_signal_buf, [TP_SIZE, 1], dtype=pl.INT32)
+        host_kv = pld.window(host_kv_buf, [ENGRAM_WINDOW_ROWS, KV_OUT_LOCAL], dtype=pl.BF16)
+        engram_rank(
+            ids, projection[rank], projection_scale[rank], gain, hidden, host_table, host_scales,
+            host_kv, host_signal, host_output[rank], rank, device=rank,
+        )
+        engram_rank(
+            ids, projection[rank], projection_scale[rank], gain, hidden, table, scales,
+            kv, signal, output[rank], rank, device=rank,
+        )
+
+
+def golden_engram_projection(activation, weights, packed_scales):
+    """Gather BF16 column projections from each rank's FP8 weights and MX_B_NN scale bank."""
+    shards = []
+    for weight, packed in zip(weights, packed_scales, strict=True):
+        groups = weight.shape[-2] // 32
+        codes = unpack_mx_b_scale(packed.view(torch.uint8).reshape(-1, groups, weight.shape[-1]))
+        scales = (codes.float() - 127).exp2().repeat_interleave(32, dim=-2)
+        shards.append((activation.float() @ (weight.float() * scales)).bfloat16())
+    return torch.cat(shards, dim=-1)
+
+
+def golden_hash(tensors):
+    """Compute normalized sliding n-grams with PyTorch signed INT64 arithmetic."""
+    output = tensors["hash_ids"].view(TP_SIZE, 2, T_PAD, N_HASH_COLS)
+    output.fill_(-1)
+    for request, slot in enumerate(tensors["slots"].tolist()):
+        if not 0 <= slot < DECODE_BATCH:
+            continue
+        width = int(tensors["widths"][request])
+        prefix = tensors["history"][slot].long().flip(0)
+        stream = torch.cat((prefix, tensors["tokens"][slot, :width]))
+        if not width:
+            continue
+        windows = stream.unfold(0, NGRAM_SIZE, 1).flip(1)
+        blocked = ((windows < 0) | (windows >= VOCAB)).cumsum(1) > 0
+        ids = tensors["token_map"][windows.masked_fill(blocked, ENGRAM_PAD_ID)].long()
+        products = ids[:, None, :] * tensors["multipliers"]
+        rolling = products[..., 0]
+        columns = []
+        for shift in range(1, NGRAM_SIZE):
+            rolling = rolling ^ products[..., shift]
+            start = (shift - 1) * N_HASH_HEADS
+            primes = tensors["primes"][:, start:start + N_HASH_HEADS]
+            columns.append(rolling.unsqueeze(-1) % primes)
+        first = request * DECODE_SEQ
+        rows = torch.cat(columns, dim=-1) + tensors["offsets"]
+        output[:, :, first:first + width] = rows.transpose(0, 1)
 
 
 def golden_engram_update(tensors, payload, scales):
     """Gather each lookup row and apply the sharded MX projection before residual gating."""
     ids = tensors["ids"].reshape(2, T_PAD, -1).long()
-    banks = torch.arange(2)[:, None, None]
-    values = payload[ids, banks].view(torch.float8_e4m3fn).float()
-    codes = scales[ids, banks].int().repeat_interleave(32, dim=-1)
+    shard_rows = payload.shape[1] // 2
+    owner = ids // shard_rows
+    row = torch.arange(2)[:, None, None] * shard_rows + ids % shard_rows
+    values = payload[owner, row].view(torch.float8_e4m3fn).float()
+    codes = scales[owner, row].int().repeat_interleave(32, dim=-1)
     lookup = torch.ldexp(values, codes - 127).flatten(-2)
     projected = golden_engram_projection(lookup, tensors["projection"], tensors["projection_scale"]).float()
     keys = projected[..., :HC_MULT * D].unflatten(-1, (HC_MULT, D))
@@ -930,17 +1118,39 @@ def golden_engram_update(tensors, payload, scales):
     tensors["output"][:] = (x + value * gate[..., None]).bfloat16().float()
 
 
+def hash_inputs():
+    """Exercise negative products, a history boundary and padded verification rows."""
+    generator = torch.Generator().manual_seed(166)
+    primes = torch.arange(2 * N_HASH_COLS, dtype=torch.int32).reshape(2, -1) * 2 + 16000057
+    return dict(
+        tokens=torch.arange(DECODE_SEQ).reshape(1, -1),
+        history=torch.tensor([[39, -1, 24]], dtype=torch.int32),
+        slots=torch.zeros(1, dtype=torch.int32),
+        widths=torch.tensor([DECODE_SEQ - 1], dtype=torch.int32),
+        token_map=torch.randperm(VOCAB, generator=generator, dtype=torch.int32),
+        multipliers=torch.randint(-(1 << 60), 1 << 60, (2, NGRAM_SIZE), generator=generator),
+        primes=primes,
+        offsets=primes.cumsum(1, dtype=torch.int32) - primes,
+    )
+
+
 def validate():
-    from functools import partial
+    from golden import ratio_allclose
 
     from .validation import operator_specs, run_operator
 
-    # Each rank owns one row per bank. Alternating owners exercise remote reads on every rank.
-    ids = (torch.arange(T_PAD) + torch.arange(2)[:, None]) % TP_SIZE
-    ids = ((ids[..., None] + torch.arange(N_HASH_COLS)) % TP_SIZE).reshape(-1, 1)
-    values = torch.arange(1, TP_SIZE + 1)[:, None] * torch.tensor([[1, -1]])
+    # Read each bank on every rank, including both rows in the last copy tile.
+    index = torch.arange(T_PAD)[:, None] + torch.arange(N_HASH_COLS)
+    owner = (index + torch.arange(2)[:, None, None]) % TP_SIZE
+    row = torch.tensor([0, TEST_SHARD_ROWS - 2, TEST_SHARD_ROWS - 1])[index // TP_SIZE % 3]
+    ids = (owner * TEST_SHARD_ROWS + row).reshape(-1, 1).int()
+    rank = torch.arange(TP_SIZE)[:, None]
+    rows = torch.arange(2 * TEST_SHARD_ROWS)
+    bank = rows // TEST_SHARD_ROWS
+    values = (1 + rank + rows % 5) * (1 - 2 * bank)
     payload = values[..., None].expand(-1, -1, HEAD_DIM).to(torch.float8_e4m3fn).contiguous().view(torch.uint8)
-    scales = torch.tensor([127, 128], dtype=torch.uint8).reshape(1, 2, 1).expand(TP_SIZE, 2, HEAD_DIM // 32).contiguous()
+    group = torch.arange(HEAD_DIM // 32)
+    scales = (125 + (rank[..., None] + rows[:, None] + group) % 3).to(torch.uint8)
 
     def projection():
         data = torch.zeros(TP_SIZE, ENGRAM_K, KV_OUT_LOCAL, dtype=torch.float8_e4m3fn)
@@ -954,11 +1164,21 @@ def validate():
         codes = 123 + torch.arange(ENGRAM_K // 32).remainder(5)
         codes = codes.view(1, -1, 1).expand(TP_SIZE, -1, KV_OUT_LOCAL).to(torch.uint8)
         packed = pack_mx_b_scale(codes).view(torch.float8_e8m0fnu)
-        return operator_specs(engram_test, dict(ids=ids, projection=projection, projection_scale=packed,
-                                                gain=torch.rand, hidden=torch.randn))
+        inputs = hash_inputs()
+        inputs.update(ids=ids, projection=projection, projection_scale=packed, gain=torch.rand, hidden=torch.randn)
+        return operator_specs(engram_test, inputs)
 
-    run_operator(engram_test, specs, partial(golden_engram_update, payload=payload, scales=scales),
-                 rtol=0.008, atol=0.001, window_sources={"payload": list(payload), "scales": list(scales)})
+    def golden(tensors):
+        golden_hash(tensors)
+        golden_engram_update(tensors, payload, scales)
+        tensors["host_output"].copy_(tensors["output"])
+
+    compare = ratio_allclose(rtol=0.008, atol=0.001, max_error_ratio=0)
+    run_operator(
+        engram_test, specs, golden, rtol=0, atol=0,
+        compare_fn={"output": compare, "host_output": compare},
+        window_sources={"payload": list(payload), "scales": list(scales)},
+    )
 
 
 if __name__ == "__main__":

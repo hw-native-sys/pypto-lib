@@ -12,8 +12,8 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 from config import (
-    EP_SIZE, N_LOCAL_EXPERTS, PACKED_ROUTED_WEIGHTS, ROUTE_T_DYN, SLAB_T_DYN, T_DYN, TP1_COMPACT_RECV_MIN_ROWS,
-    TP_SIZE, FLASH as M,
+    EP_SIZE, N_LOCAL_EXPERTS, PACKED_ROUTED_WEIGHTS, ROUTE_T_DYN, SLAB_T_DYN, T_DYN,
+    TP1_COMPACT_RECV_MIN_ROWS, TP_SIZE, FLASH as M,
 )
 from expert_routed import expert_routed_scatter, grouped_decode_experts
 from expert_shared import expert_shared_nz
@@ -24,7 +24,7 @@ from o_proj import (
     prefill_tp_gather_ffn_rows, prefill_tp_output_all_reduce,
 )
 from quant import _quantize_projection_activation_into_5120
-from rmsnorm import decode_ffn_norm_gate_input, decode_rms_norm_owner_row, prefill_ffn_norm_quant, rms_norm_tiled
+from rmsnorm import decode_ffn_norm_gate_input, decode_rms_norm_owner_row, rms_norm_tiled
 
 
 if EP_SIZE % TP_SIZE:
@@ -632,32 +632,6 @@ def _compact_local_tokens(
                 shapes=[LOCAL_ROW_TILE, D],
             )
     return compact
-
-
-@pl.jit.inline
-def prepare_prefill_routes(
-    source: pl.Tensor,
-    norm_weight: pl.Tensor,
-    gate_weight: pl.Tensor,
-    correction_bias: pl.Tensor,
-    normed: pl.Tensor,
-    payload: pl.Tensor,
-    scales: pl.Tensor,
-    indices: pl.Tensor,
-    weights: pl.Tensor,
-    num_tokens: pl.Scalar[pl.INT32],
-    tp_rank: pl.Scalar[pl.INT32],
-    capacity: pl.constexpr,
-    local_experts: pl.constexpr = N_LOCAL_EXPERTS,
-    top_k: pl.constexpr = TOPK,
-):
-    """Normalize and route the layer's interleaved TP owner rows."""
-    local_tokens = _local_token_count(num_tokens, tp_rank)
-    if local_tokens > 0:
-        gate_input = pl.create_tensor([capacity, D], dtype=pl.FP32)
-        row_scales = pl.reshape(scales, [capacity, 1])
-        prefill_ffn_norm_quant(source, norm_weight, normed, payload, row_scales, gate_input, local_tokens, tp_rank, capacity)
-        gate_from_fp32(gate_input, gate_weight, correction_bias, local_tokens, indices, weights, capacity, decode=False, n_experts=local_experts * EP_SIZE, top_k=top_k)
 
 
 @pl.jit.inline

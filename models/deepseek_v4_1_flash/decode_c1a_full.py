@@ -19,22 +19,21 @@ from qkv_proj_rope import (
     DECODE_ROPE_ROWS_DYN, INDEX_QUERY_WIDTH, NATIVE_INDEXED_WEIGHT_BYTES,
     decode_qkv_fixture_names, prepare_decode_qkv_specs, qkv_proj,
 )
-from decode_indexer import (
-    golden_select_qli, prepare_score_metadata, project_index_key, project_index_weights,
-    publish_index_rows, select_qli,
-)
-from lightning_indexer import pack_projected_index_query
+from decode_indexer import index_k_publish, prepare_dense_decode, score_dense_native
+from lightning_indexer import index_projection, index_q_postprocess
 from flashmla import decode_mla
 from o_proj import o_proj
 from hc import (
     build_decode_attention_hc_specs, decode_attention_fixture_inputs, golden_decode_attention_hc, mega_mhc,
 )
 from config import (
-    CACHE_ROWS_DYN,
-    INDEX_CACHE_GROUP, FLASH as M, B_DYN, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN,
-    INDEX_POOL_BLOCKS_DYN, ORI_BLOCKS_DYN, TABLE_DYN, T_DYN, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
+    B_DYN, CACHE_ROWS_DYN, INDEX_CACHE_GROUP,
+    FLASH as M, CMP_BLOCKS_DYN, INDEX_BLOCKS_DYN,
+    ORI_BLOCKS_DYN, TABLE_DYN, T_DYN, WINDOW_CACHE_BYTES, COMPRESSED_CACHE_BYTES,
 )
-from compressor import C1A_PROJ_M_TILE, C1A_PROJ_N_TILE, c1a_compressor_project, c1a_compressor_publish
+from compressor import (
+    C1A_PROJ_K_TILE, C1A_PROJ_M_GROUP, C1A_PROJ_M_TILE, PROJ_NARROW_N, c1a_compressor_project, c1a_compressor_publish,
+)
 
 # model config
 LOCAL_H = M.num_attention_heads
@@ -52,7 +51,7 @@ MIX_HC = M.mix_hc
 INDEX_H = M.index_n_heads
 INDEX_DIM = M.index_head_dim
 INDEX_TOPK = M.index_topk
-
+INDEX_POOL_BLOCKS = M.candidate_topk_blocks
 
 
 @pl.jit.inline(auto_scope=False)
@@ -70,31 +69,37 @@ def decode_c1a_full(
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
-    window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
+    window_indices: pl.Tensor,
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     request_ids: pl.Tensor[[T_DYN], pl.INT32],
     compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
-    index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8],
-    index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0],
-    index_block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
+    index_cache: pl.Tensor,
+    index_block_table: pl.Tensor,
     compressor_wkv: pl.Tensor[[D, HEAD_DIM], pl.BF16, pl.NZ],
     compressor_norm_weight: pl.Tensor[[HEAD_DIM], pl.BF16],
     compressed_slots: pl.Tensor[[T_DYN], pl.INT64],
-    index_wk: pl.Tensor[[HEAD_DIM, INDEX_DIM], pl.BF16, pl.NZ],
+    index_wk: pl.Tensor,
     index_norm_weight: pl.Tensor[[INDEX_DIM], pl.BF16],
-    index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ],
+    index_weights_proj: pl.Tensor,
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
-    pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
-    pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
+    pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS], pl.INT32],
     output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     num_tokens: pl.Scalar[pl.INT32],
+    # Table pitches are evaluated by the caller outside the graph scope: a live tensor.dim inside a Spmd
+    # wrapper is not traceable as a Group argument.
+    table_stride: pl.Scalar[pl.INDEX],
+    table_width: pl.Scalar[pl.INDEX],
+    index_scales: pl.Tensor,
 ):
     """Run native QKV, sparse attention and O projection."""
-    metadata = prepare_score_metadata(request_ids, compressed_lens, num_tokens)
     tokens = pl.tensor.dim(payload, 0)
-    index_query = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
-    index_query_scale = pl.create_tensor([tokens, INDEX_H * (INDEX_DIM // 32)], dtype=pl.FP8E8M0)
+    # Bound the index views by both the window capacity and the allocated payload rows.
+    max_token = pl.min(pl.tensor.dim(window_indices, 0), tokens)
+    index_schedule = prepare_dense_decode(compressed_lens, request_ids, num_tokens, True)
+    index_query_storage = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
+    index_query = index_query_storage[:max_token, :]
+    index_query_scale = pl.create_tensor([2 * tokens * INDEX_H, 2], dtype=pl.FP8E8M0)
     index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
     projected_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH], dtype=pl.BF16)
     qkv_proj(
@@ -102,16 +107,18 @@ def decode_c1a_full(
         window_slots, window_cache, tokens, projected_query, None, 0,
         query_width=LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH,
     )
-    pack_projected_index_query(
-        projected_query, qkv_rope_table, qkv_positions, index_query, index_query_scale, num_tokens,
+    index_q_b = pl.slice(projected_query, [tokens, INDEX_H * INDEX_DIM], [0, LOCAL_H * HEAD_DIM])
+    index_q_postprocess(
+        index_q_b, qkv_rope_table, qkv_rope_table, index_query, index_query_scale,
+        num_tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH, qkv_positions,
     )
-    project_index_weights(x_norm, index_weights_proj, index_weights, num_tokens)
+    index_projection(x_norm, index_weights_proj, index_weights, num_tokens)
 
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_project(
         x_norm, compressor_wkv, projected, num_tokens,
-        m_tile=C1A_PROJ_M_TILE, n_tile=C1A_PROJ_N_TILE,
-        weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
+        m_tile=C1A_PROJ_M_TILE, n_tile=PROJ_NARROW_N, k_tile=C1A_PROJ_K_TILE,
+        m_group=C1A_PROJ_M_GROUP, weight_cache=pl.CachePolicy.NOT_ALLOC_KEEP,
     )
     latent = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_publish(
@@ -120,22 +127,30 @@ def decode_c1a_full(
         num_tokens,
         positions=qkv_positions,
     )
-    projected_key = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
-    project_index_key(latent, index_wk, projected_key, num_tokens, max_workers=8)
-    publish_index_rows(
-        projected_key, index_norm_weight, qkv_rope_table, qkv_positions, compressed_slots,
-        index_cache, index_cache_scale, num_tokens, pair_start=False,
+    projected_key_storage = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
+    projected_key = projected_key_storage[:max_token, :]
+    index_projection(latent, index_wk, projected_key, num_tokens)
+    # Share the flat cache view between publication and scoring.
+    page_rows = pl.tensor.dim(index_cache, 1)
+    cache_bytes = pl.tensor.dim(index_cache, 0) * page_rows * pl.tensor.dim(index_cache, 3)
+    index_cache_view = pl.reshape(index_cache, [cache_bytes])
+    index_k_publish(
+        projected_key, index_norm_weight, qkv_rope_table, qkv_positions,
+        compressed_slots, index_cache_view, num_tokens, page_rows,
+        index_scales=index_scales, pair_start=0,
     )
-
-    select_qli(
-        index_query, index_query_scale, index_weights,
-        index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens, metadata,
-        topk_indices, pool_block_ids, pool_block_counts,
-        num_tokens, True, False,
+    score_table_view = pl.reshape(
+        index_block_table, [pl.tensor.dim(index_block_table, 0) * pl.tensor.dim(index_block_table, 1)],
+    )
+    selected_indices = score_dense_native(
+        index_query, index_query_scale, index_weights, index_cache_view,
+        score_table_view, request_ids, compressed_lens, pool_block_ids,
+        topk_indices, num_tokens, page_rows, table_stride, table_width, True, index_schedule,
+        index_scales=index_scales,
     )
 
     attn_payload, attn_scales = decode_mla(
-        projected_query, window_indices, window_cache, topk_indices, compressed_cache,
+        projected_query, window_indices, window_cache, selected_indices, compressed_cache,
         attn_sink, qkv_rope_table, qkv_positions, num_tokens, INDEX_TOPK,
     )
     o_proj(
@@ -184,8 +199,7 @@ def l2_decode_c1a_full(
     index_cache: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // 2], pl.UINT8]],
     index_cache_scale: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
     topk_indices: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
-    pool_block_ids: pl.Out[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
-    pool_block_counts: pl.Out[pl.Tensor[[T_DYN], pl.INT32]],
+    pool_block_ids: pl.Out[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS], pl.INT32]],
     output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
     next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
@@ -203,7 +217,6 @@ def l2_decode_c1a_full(
     index_cache_scale.bind_dynamic(1, CACHE_ROWS_DYN)
     index_block_table.bind_dynamic(0, B_DYN)
     index_block_table.bind_dynamic(1, TABLE_DYN)
-    pool_block_ids.bind_dynamic(1, INDEX_POOL_BLOCKS_DYN)
     mhc_rows = pl.tensor.dim(previous, 0)
     x_norm = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
     payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
@@ -218,10 +231,11 @@ def l2_decode_c1a_full(
     decode_c1a_full(
         x_norm, payload, scales, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
         qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache,
-        compressed_cache, request_ids, compressed_lens, index_cache, index_cache_scale, index_block_table,
+        compressed_cache, request_ids, compressed_lens, index_cache, index_block_table,
         compressor_wkv, compressor_norm_weight,
         compressed_slots, index_wk, index_norm_weight, index_weights_proj, topk_indices, pool_block_ids,
-        pool_block_counts, output, num_tokens,
+        output, num_tokens, pl.tensor.dim(index_block_table, 1), pl.tensor.dim(index_block_table, 1),
+        index_scales=index_cache_scale,
     )
 
 
@@ -266,8 +280,7 @@ def l3_decode_c1a_full(
     index_cache_scale: pl.InOut[pl.Tensor[[INDEX_BLOCKS_DYN, CACHE_ROWS_DYN, 1, INDEX_DIM // INDEX_CACHE_GROUP], pl.FP8E8M0]],
     output: pl.Out[pl.Tensor[[T_DYN, D], pl.BF16]],
     topk_indices: pl.Out[pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32]],
-    pool_block_ids: pl.Out[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32]],
-    pool_block_counts: pl.Out[pl.Tensor[[T_DYN], pl.INT32]],
+    pool_block_ids: pl.Out[pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS], pl.INT32]],
     next_residual: pl.Out[pl.Tensor[[T_DYN, HC_MULT, D], pl.BF16]],
     next_post_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, 1], pl.FP32]],
     next_residual_mix: pl.Out[pl.Tensor[[T_DYN, HC_MULT, HC_MULT], pl.FP32]],
@@ -285,7 +298,6 @@ def l3_decode_c1a_full(
     index_cache_scale.bind_dynamic(1, CACHE_ROWS_DYN)
     index_block_table.bind_dynamic(0, B_DYN)
     index_block_table.bind_dynamic(1, TABLE_DYN)
-    pool_block_ids.bind_dynamic(1, INDEX_POOL_BLOCKS_DYN)
     l2_decode_c1a_full(
         previous, residual, prev_post_mix, prev_residual_mix, pre_mix, hc_attn_fn, hc_attn_scale,
         hc_attn_base, attn_norm_weight, wqkv, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b,
@@ -293,7 +305,7 @@ def l3_decode_c1a_full(
         request_ids, compressed_lens, index_block_table, compressed_rope_cos, compressed_rope_sin, compressor_wkv,
         compressor_norm_weight, compressed_slots, index_wk, index_norm_weight,
         index_weights_proj, window_cache, compressed_cache, index_cache, index_cache_scale,
-        topk_indices, pool_block_ids, pool_block_counts, output, next_residual, next_post_mix,
+        topk_indices, pool_block_ids, output, next_residual, next_post_mix,
         next_residual_mix, next_pre_mix, num_tokens, device=0,
     )
 
@@ -307,14 +319,14 @@ def golden_c1a(tensors, mode="full", *, qa_scale_alg=0, input_scale_alg=0):
     from o_proj import golden_o_proj
     from lightning_indexer import golden_index_key
     from decode_indexer import (
-        golden_c1a_index_scores,
+        golden_c1a_index_scores, golden_select_qli,
         golden_pool_index_scores, golden_c1a_index_topk,
     )
     from flashmla import golden_gather_sparse_attention
     from quant import quantize_mxfp4_cache, quantize_mxfp8_cache
     from quant import _publish_quantized_cache
 
-    from hc import golden_hc_mixes, golden_hc_collapse, golden_hc_norm, golden_hc_post
+    from hc import golden_hc_mixes, golden_mega_hc_collapse, golden_hc_norm, golden_hc_post
 
     a = dict(tensors)
     a["window_cache"], a["window_cache_scale"] = unpack_quantized_cache(tensors["window_cache"], False, head_dim=tensors["kv_norm_weight"].numel())
@@ -323,7 +335,7 @@ def golden_c1a(tensors, mode="full", *, qa_scale_alg=0, input_scale_alg=0):
     next_pre_mix, post_mix, residual_mix = golden_hc_mixes(
         x_hc, a["hc_attn_fn"], a["hc_attn_scale"], a["hc_attn_base"],
     )
-    attention_input = golden_hc_collapse(x_hc, a["pre_mix"]).to(torch.bfloat16)
+    attention_input = golden_mega_hc_collapse(x_hc, a["pre_mix"])
     x = golden_hc_norm(attention_input, a["attn_norm_weight"])
     a["x"] = x
     q, kv, qr = golden_qkv_proj_rope(
@@ -355,21 +367,20 @@ def golden_c1a(tensors, mode="full", *, qa_scale_alg=0, input_scale_alg=0):
             lambda value: quantize_mxfp4_cache(value, 16, "e4m3", round_to_even=True),
         )
     pool_block_ids = a.get("pool_block_ids") if mode == "reindex" else None
-    pool_block_counts = a.get("pool_block_counts") if mode == "reindex" else None
     topk = a.get("compressed_indices")
     if mode != "reuse":
         lengths = a["compressed_lens"]
         scores, physical = golden_c1a_index_scores(a, qr, index, index_scale, qa_scale_alg=qa_scale_alg)
         if mode == "reindex":
-            if pool_block_ids is None or pool_block_counts is None:
+            if pool_block_ids is None:
                 raise ValueError("C1A Reindex requires compact block-pool metadata")
-            scores, physical = golden_pool_index_scores(scores, physical, pool_block_ids, pool_block_counts)
+            scores, physical = golden_pool_index_scores(scores, physical, pool_block_ids)
         if mode == "full":
-            topk, pool_block_ids, pool_block_counts = golden_select_qli(
-                scores, physical, lengths, pool_capacity=a["pool_block_ids"].shape[1], num_tokens=a.get("num_tokens"),
+            topk, pool_block_ids = golden_select_qli(
+                scores, physical, lengths, produce_pool=True, num_tokens=a.get("num_tokens"),
             )
         else:
-            topk = golden_c1a_index_topk(scores, physical, lengths, pool_block_counts)
+            topk = golden_c1a_index_topk(scores, physical, lengths, pool_block_ids)
     packed_window = pack_quantized_cache(window, window_scale)
     packed_compressed = pack_quantized_cache(compressed, compressed_scale)
     attn_out = golden_gather_sparse_attention(
@@ -386,8 +397,7 @@ def golden_c1a(tensors, mode="full", *, qa_scale_alg=0, input_scale_alg=0):
         ("window_cache", packed_window),
         ("compressed_cache", packed_compressed),
         ("index_cache", index), ("index_cache_scale", index_scale),
-        ("state_cache", None), ("topk_indices", topk), ("candidate_mask", None),
-        ("pool_block_ids", pool_block_ids), ("pool_block_counts", pool_block_counts),
+        ("state_cache", None), ("topk_indices", topk), ("pool_block_ids", pool_block_ids),
     ):
         if value is None:
             tensors[name] = None
@@ -416,8 +426,8 @@ def compare_c1a_topk(actual, expected, *, inputs, actual_outputs, reindex=False,
         total += wanted.numel()
         if torch.equal(selected, wanted):
             continue
-        request = int(inputs["request_ids"][row])
         length = int(inputs["compressed_lens"][row])
+        request = int(inputs["request_ids"][row])
         table = inputs["index_block_table"][request, :(length + page_rows - 1) // page_rows].tolist()
         inverse = {page: logical for logical, page in enumerate(table)}
         logical = [inverse.get(slot // page_rows, -1) * page_rows + slot % page_rows for slot in selected.tolist()]
@@ -425,11 +435,10 @@ def compare_c1a_topk(actual, expected, *, inputs, actual_outputs, reindex=False,
             return False, f"row {row}: noncausal Top-K member"
         if len(set(logical)) != len(logical):
             return False, f"row {row}: duplicate Top-K member"
-        if reindex and any(a > b for a, b in zip(logical, logical[1:])):
-            return False, f"row {row}: misordered reindex Top-K member"
+        if any(a > b for a, b in zip(logical, logical[1:])):
+            return False, f"row {row}: misordered logical Top-K member"
         if reindex:
-            count = int(actual_outputs["pool_block_counts"][row])
-            pool = set(actual_outputs["pool_block_ids"][row, :count].tolist())
+            pool = {block for block in actual_outputs["pool_block_ids"][row].tolist() if block >= 0}
             if any(position // M.candidate_block_size not in pool for position in logical):
                 return False, f"row {row}: Top-K member outside the reindex candidate pool"
         missed += int((~torch.isin(wanted, selected)).sum())
@@ -450,7 +459,7 @@ def build_c1a_specs(
 
     from functools import partial
     from golden import ScalarSpec, TensorSpec
-    from decode_indexer import index_pool_block_capacity
+    from utils import index_candidate_pool_fixture
     from quant import generate_quantized_cache, quantize_o_projection_weight, quantize_mxfp4_cache, quantize_mxfp8_cache
     from utils import compact_window_table, packed_query_lengths
     from rope_tables import precompute_rope_tables
@@ -530,7 +539,6 @@ def build_c1a_specs(
         valid = selected < values["compressed_lens"][:, None]
         physical = token_to_req[:, None] * PAGES * 128 + selected
         values["compressed_indices"] = physical.masked_fill(~valid, -1).int()
-        values["compressed_indices"] = values["compressed_indices"]
 
     if mode != "reuse":
         # Page-level index-key magnitude ladder.
@@ -569,8 +577,15 @@ def build_c1a_specs(
             request_rows = values["request_ids"][:, None].long().expand(-1, PAGES)
             token_tables = values["index_block_table"].gather(0, request_rows)
             physical_pages = token_tables.gather(1, (safe // 128)[:, None]).squeeze(-1).long()
-            values["compressed_slots"] = physical_pages * 128 + safe % 128
-            values["compressed_slots"][positions < 0] = -1
+            slots = physical_pages * 128 + safe % 128
+            slots[positions < 0] = -1
+            # Keep the last writer when the ragged fixture clips rows to the same slot.
+            last = {}
+            for row, slot in enumerate(slots.tolist()):
+                if slot in last:
+                    slots[last[slot]] = -1
+                last[slot] = row
+            values["compressed_slots"] = slots
     elif case == "masked":
         values["window_indices"].fill_(-1)
         values["compressed_indices"].fill_(-1)
@@ -586,26 +601,7 @@ def build_c1a_specs(
         values["index_cache"][PAGES - 2::PAGES].fill_(0x44)
         values["index_cache_scale"].view(torch.uint8).fill_(127)
 
-    # Build sorted complete-block fixtures with the newest causal block.
-    pool_capacity = index_pool_block_capacity(PAGES * 128)
-    pool_ids = torch.full((TOKENS, pool_capacity), -1, dtype=torch.int32)
-    pool_counts = torch.zeros((TOKENS), dtype=torch.int32)
-    for token in range(TOKENS):
-        visible = max(0, min(int(values["compressed_lens"][token]), PAGES * 128))
-        block_count = (visible + M.candidate_block_size - 1) // M.candidate_block_size
-        selected = min(block_count, pool_capacity)
-        if selected == 0:
-            continue
-        if selected == block_count:
-            chosen = torch.arange(selected, dtype=torch.int32)
-        else:
-            previous_blocks = torch.arange(selected - 1, dtype=torch.int32)
-            newest_block = torch.tensor([block_count - 1], dtype=torch.int32)
-            chosen = torch.cat((previous_blocks, newest_block))
-        pool_ids[token, :selected] = chosen
-        pool_counts[token] = selected
-    values["pool_block_ids"] = pool_ids
-    values["pool_block_counts"] = pool_counts
+    values["pool_block_ids"] = index_candidate_pool_fixture(values["compressed_lens"].clamp_max(PAGES * 128))
     del values["x"]
     generator = torch.Generator().manual_seed(seed)
     local_tokens = tokens
@@ -738,7 +734,6 @@ if __name__ == "__main__":
             compare_fn={
                 "topk_indices": compare_c1a_topk,
                 "pool_block_ids": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=pool_error_ratio),
-                "pool_block_counts": ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.0),
                 "next_pre_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
                 "next_post_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
                 "next_residual_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),

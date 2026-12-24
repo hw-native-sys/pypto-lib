@@ -125,7 +125,7 @@ def tp_embedding_test(input_ids: pl.Tensor[[T], pl.INT64], embed_weight: pl.Tens
 @pl.jit.host
 def l3_tp_embedding(
     input_ids: pl.Tensor[[N_RANKS, T], pl.INT64],
-    embed_weight: pl.Tensor[[N_RANKS, VOCAB_PER_TP, D], pl.BF16],
+    embed_weight: pl.Array[N_RANKS, pl.Tensor[[VOCAB_PER_TP, D], pl.BF16]],
     hidden_states: pl.Out[pl.Tensor[[N_RANKS, T, D], pl.BF16]],
 ):
     gather_window_buf = pld.alloc_window_buffer([T, D], dtype=pl.BF16)

@@ -281,8 +281,10 @@ def mega_mhc(
     return ready
 
 
+# Standalone HC accepts dynamic lengths up to 8K. The full Prefill entry
+# specializes MOE_TOKENS to its aligned local capacity before importing HC.
 MHC_REPLAY_SOURCE = materialize_kernel_source(
-    '#define MHC_REPLAY\n#include "mhc.cpp"\n', MHC_SOURCE,
+    f'#define MHC_REPLAY\n#define MHC_REPLAY_ROWS {max(MOE_TOKENS, 8192)}\n#include "mhc.cpp"\n', MHC_SOURCE,
 )
 
 
@@ -590,6 +592,8 @@ def _hc_collapse_rows(
                 else:
                     zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
                     pl.store(zero, [row, 0], output)
+                    if store_raw:
+                        pl.store(zero, [row, 0], raw_output)
     return output
 
 
@@ -619,7 +623,7 @@ def hc_head_norm_store(
     num_tokens: pl.Scalar[pl.INT32],
     worker_limit: pl.constexpr,
 ):
-    """Collapse all rows, normalize active rows, and zero normalized padding."""
+    """Store collapsed and normalized active rows and zero both padded tails."""
     tokens = pl.tensor.dim(x_hc, 0)
     active_rows = pl.max(pl.min(pl.cast(num_tokens, pl.INDEX), tokens), 0)
     return _hc_collapse_rows(
@@ -650,6 +654,8 @@ def _hc_capture(
     captured: pl.InOut[pl.Tensor[[T_DYN, 3 * D], pl.BF16]],
     active_rows: pl.Scalar[pl.INT32],
     column: pl.Scalar[pl.INT32],
+    launch_rows: pl.Scalar[pl.INDEX],
+    clear_suffix: pl.constexpr,
 ):
     """Average the four BF16 residual streams into one captured column."""
     block = pl.tile.get_block_idx()
@@ -676,6 +682,10 @@ def _hc_capture(
                 bf16 = pl.reg.convert(average, dtype=pl.BF16, rounding="R", saturate=False)
                 _stored = pl.reg.store(mean, offset, bf16, mask)
         pl.store(pl.reshape(mean, [1, D]), [row, column], captured)
+    if clear_suffix:
+        for row in pl.range(active_rows + block, launch_rows, workers):
+            zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
+            pl.store(zero, [row, column], captured)
     return residual, captured
 
 
@@ -683,11 +693,12 @@ def _hc_capture(
 def hc_capture(
     residual: pl.InOut[pl.Tensor], captured: pl.InOut[pl.Tensor],
     active_rows: pl.Scalar[pl.INT32], column: pl.Scalar[pl.INT32],
+    launch_rows: pl.Scalar[pl.INDEX], clear_suffix: pl.constexpr,
 ):
-    """Capture the active residual rows."""
-    workers = pl.max(1, pl.min(active_rows, pl.system.available_aiv_count()))
+    """Capture active residual rows and optionally initialize the planned suffix."""
+    workers = pl.max(1, pl.min(launch_rows, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="hc_capture"):
-        _hc_capture(residual, captured, active_rows, column)
+        _hc_capture(residual, captured, active_rows, column, launch_rows, clear_suffix)
 
 
 @pl.jit.inline
@@ -1525,6 +1536,7 @@ def _project_cube(weight: pl.Tensor, partials: pl.Out[pl.Tensor], rows: pl.Scala
     pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 3)
     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 0)
     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, 1)
+    pl.system.barrier(pipe=pl.PipeType.ALL, core_type=pl.KernelType.AIC)
     return partials
 
 
@@ -1915,9 +1927,36 @@ def build_decode_attention_hc_specs(specs, fixture_names, seed, *, trim_rows=Non
     return [by_name[name] for name in fixture_names]
 
 
+def _golden_mega_hc_post(previous, residual, post_mix, residual_mix):
+    """Match the two K fragments of each of the three BF16 MADs in mhc.cpp."""
+    streams = residual.double()
+    x = previous.float().unsqueeze(-2)
+    mix = residual_mix.float()
+    post = post_mix.float()
+    value = torch.zeros_like(residual, dtype=torch.float32)
+    for _ in range(3):
+        mix_part = mix.bfloat16().float()
+        post_part = post.bfloat16().float()
+        mix = mix - mix_part
+        post = post - post_part
+        # Round after the four-stream dot, then accumulate the previous sublayer.
+        value += (mix_part.transpose(-1, -2).double() @ streams).float()
+        value += post_part.unsqueeze(-1) * x
+    return value.to(residual.dtype)
+
+
+def golden_mega_hc_collapse(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
+    """Round each Mega HC route FMA once, then round the RMS input to BF16."""
+    value = torch.zeros_like(x[..., 0, :], dtype=torch.float32)
+    for stream in range(M.hc_mult):
+        coefficient = pre_mix[..., stream].double().unsqueeze(-1)
+        value = (value.double() + x[..., stream, :].double() * coefficient).float()
+    return value.bfloat16()
+
+
 def golden_mega_mhc(tensors, weights):
     """Validate the incoming BF16 post and next FP32 mixes for local or stacked ranks."""
-    residual = golden_hc_post(
+    residual = _golden_mega_hc_post(
         tensors["previous"], tensors["residual"], tensors["prev_post_mix"].squeeze(-1),
         tensors["prev_residual_mix"],
     )

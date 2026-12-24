@@ -35,11 +35,11 @@ if __name__ == "__main__":
     C.configure(tp=4 if args.drafter else 1, input_dtype="BF16" if args.drafter else "I8", decode_capacity=16)
 
 from config import (
-    CAPTURE_DECODE_TAPS, PACKED_ROUTED_WEIGHTS, ROUTED_DOWN_K, ROUTED_DOWN_N, ROUTED_LAYOUT, ROUTED_UP_K,
+    CAPTURE_DECODE_TAPS, FUSED_MOE, PACKED_ROUTED_WEIGHTS, ROUTED_DOWN_K, ROUTED_DOWN_N, ROUTED_LAYOUT, ROUTED_UP_K,
     ROUTED_UP_N, SWA_LAYER_COUNT, TP_SIZE,
 )
 from dspark_context import TAP_ROWS_DYN, TAP_WIDTH, capture_tap
-from lm_head import _clear_output, local_final_output
+from lm_head import _clear_output, local_final_output, local_final_output_with_sampling
 from o_proj import ATTN_PARTIAL_WIDTH
 DECODE_CAPACITY = C.DECODE_CAPACITY
 MOE_TOKENS = min(64, DECODE_CAPACITY)
@@ -56,9 +56,18 @@ from decode_c2a_full import decode_c2a_full
 from decode_swa import decode_swa
 from engram import ENGRAM_K, KV_OUT, engram_from_rows
 from input_pack import prepare_compressed_lens
-from lm_head import GROUP_LOGIT_ROWS, MAX_LOGIT_ROWS, SAMPLED_IDS_PAD, VOCAB, VOCAB_PER_TP, final_output
+from lm_head import (
+    GROUP_LOGIT_ROWS,
+    MAX_LOGIT_ROWS,
+    SAMPLED_IDS_PAD,
+    VOCAB,
+    VOCAB_PER_TP,
+    final_output,
+    final_output_with_sampling,
+)
+from decode_moe import META_COLS, META_ROWS, decode_moe_sublayer
 from moe import (
-    AUX_WIDTH, EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore,
+    AUX_WIDTH, EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, prefill_ffn_restore,
 )
 from o_proj import retire_prefill_signals
 from qkv_proj_rope import ROPE_ROWS_DYN, materialize_rope_rows
@@ -148,6 +157,29 @@ def _try_single_row_output(
 
 
 @pl.jit.inline(auto_scope=False)
+def _try_single_row_output_with_sampling(
+    hidden: pl.Tensor, pre_mix: pl.Tensor, norm: pl.Tensor, weight: pl.Tensor, rows: pl.Tensor,
+    sampling_temperatures: pl.Tensor, sampling_top_ks: pl.Tensor, sampling_top_ps: pl.Tensor,
+    sampling_seeds: pl.Tensor, sampling_positions: pl.Tensor,
+    logits: pl.Tensor, sampled_ids: pl.Tensor, rank: pl.Scalar[pl.INT32], counts: pl.Tensor,
+):
+    source_mask, single_row_b4, _ = _moe_source_mask(counts)
+    if single_row_b4:
+        bits = source_mask
+        for _rank in pl.range(rank):
+            bits = bits // 2
+        if bits % 2 != 0:
+            local_final_output_with_sampling(
+                hidden, pre_mix, norm, weight, rows,
+                sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+                logits, sampled_ids,
+            )
+        else:
+            _clear_output(logits, sampled_ids)
+    return single_row_b4
+
+
+@pl.jit.inline(auto_scope=False)
 def _idle_round_entry(x_hc: pl.Tensor):
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="idle_round_entry", allow_early_resolve=False) as ready:
         anchor = pl.read(x_hc, [0, 0, 0])
@@ -157,6 +189,7 @@ def _idle_round_entry(x_hc: pl.Tensor):
 
 @pl.jit.inline(auto_scope=False)
 def decode_encoder(
+    engram_released: pl.Array[1, pl.TASK_ID],
     engram_lookup: pl.Tensor[[2, LOCAL_T_DYN, ENGRAM_K], pl.BF16],
     engram_wkv: pl.Tensor[[2, ENGRAM_K, KV_OUT], pl.BF16, pl.NZ],
     engram_weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
@@ -216,7 +249,7 @@ def decode_encoder(
 
     shared_w13: pl.Tensor[[N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ],
     shared_w2: pl.Tensor[[N_LAYERS, MOE_INTER, D], pl.INT8, pl.NZ],
-    recv_meta: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS], pl.INT32],
+    recv_meta: pld.DistributedTensor[[META_ROWS, META_COLS], pl.INT32],
     recv_x: pld.DistributedTensor[[ROUTED_RECV_ROWS, D], pl.INT8],
     recv_weights: pld.DistributedTensor[[ROUTED_RECV_ROWS, AUX_WIDTH], pl.FP32],
     arrived: pld.DistributedTensor[[EP_SIZE, SIGNAL_PAD], pl.INT32],
@@ -303,7 +336,18 @@ def decode_encoder(
     use_overlap = TP_SIZE == 1 and all_two_rows == 0
     prior_round = pl.array.create(1, pl.TASK_ID)
     idle_reuse = pl.array.create(1, pl.TASK_ID)
-    if TP_SIZE == 1:
+    # Layer 0 does not consume Engram. Before the full-chip EP collective,
+    # every rank must have serviced its peers, including ranks without tokens.
+    if FUSED_MOE:
+        if idle_rank:
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="fdm_idle_entry",
+                       deps=[engram_released], allow_early_resolve=False) as ready:
+                anchor = pl.read(x_hc, [0, 0, 0])
+                pl.write(x_hc, [0, 0, 0], anchor)
+            idle_reuse[0] = ready
+        else:
+            idle_reuse[0] = engram_released[0]
+    elif TP_SIZE == 1:
         if idle_rank:
             idle_reuse[0] = _idle_round_entry(x_hc)
     ffn_input = pl.create_tensor([tokens, D], dtype=pl.BF16)
@@ -398,14 +442,16 @@ def decode_encoder(
             ffn_shared_w2_scale: pl.Tensor[[1, D], pl.FP32, pl.ND] = pl.slice(shared_w2_scale, [1, D], [layer * (1), 0])
             ffn_shared_w3_scale: pl.Tensor[[1, MOE_INTER], pl.FP32, pl.ND] = pl.slice(shared_w3_scale, [1, MOE_INTER], [layer * (1), 0])
             ffn_reuse_deps = pl.array.create(1, pl.TASK_ID)
-            if use_overlap:
+            if FUSED_MOE and layer == 0:
+                ffn_reuse_deps[0] = idle_reuse[0]
+            elif use_overlap:
                 if idle_rank and layer == 0:
                     ffn_reuse_deps[0] = idle_reuse[0]
                 elif layer > 0:
                     ffn_reuse_deps[0] = prior_round[0]
             route_payload = pl.create_tensor([MOE_TOKENS, D], dtype=pl.INT8)
             route_scales = pl.create_tensor([1, MOE_TOKENS], dtype=pl.FP32)
-            _, round_counts = moe_sublayer(
+            _, round_counts = decode_moe_sublayer(
                 attention_hidden, attention_pre_mix, ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                 layer_ffn_norm, ffn_gate_weight, ffn_correction_bias,
                 ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w2, ffn_routed_w2_scale,
@@ -490,7 +536,7 @@ def decode_decoder(
 
     shared_w13: pl.Tensor[[N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ],
     shared_w2: pl.Tensor[[N_LAYERS, MOE_INTER, D], pl.INT8, pl.NZ],
-    recv_meta: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS], pl.INT32],
+    recv_meta: pld.DistributedTensor[[META_ROWS, META_COLS], pl.INT32],
     recv_x: pld.DistributedTensor[[ROUTED_RECV_ROWS, D], pl.INT8],
     recv_weights: pld.DistributedTensor[[ROUTED_RECV_ROWS, AUX_WIDTH], pl.FP32],
     arrived: pld.DistributedTensor[[EP_SIZE, SIGNAL_PAD], pl.INT32],
@@ -652,7 +698,7 @@ def decode_decoder(
                     ffn_reuse_deps[0] = prior_round[0]
             route_payload = pl.create_tensor([MOE_TOKENS, D], dtype=pl.INT8)
             route_scales = pl.create_tensor([1, MOE_TOKENS], dtype=pl.FP32)
-            _, round_counts = moe_sublayer(
+            _, round_counts = decode_moe_sublayer(
                 attention_hidden, attention_pre_mix, ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
                 layer_ffn_norm, ffn_gate_weight, ffn_correction_bias,
                 ffn_routed_w1, ffn_routed_w1_scale, ffn_routed_w2, ffn_routed_w2_scale,
@@ -737,7 +783,7 @@ def l2_decode_fwd(
 
     shared_w13: pl.Tensor[[N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ],
     shared_w2: pl.Tensor[[N_LAYERS, MOE_INTER, D], pl.INT8, pl.NZ],
-    recv_meta: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS], pl.INT32],
+    recv_meta: pld.DistributedTensor[[META_ROWS, META_COLS], pl.INT32],
     recv_x: pld.DistributedTensor[[ROUTED_RECV_ROWS, D], pl.INT8],
     recv_weights: pld.DistributedTensor[[ROUTED_RECV_ROWS, AUX_WIDTH], pl.FP32],
     arrived: pld.DistributedTensor[[EP_SIZE, SIGNAL_PAD], pl.INT32],
@@ -764,6 +810,11 @@ def l2_decode_fwd(
     final_norm_weight: pl.Tensor[[D], pl.BF16],
     lm_head_weight: pl.Tensor[[VOCAB_PER_TP, D], pl.BF16],
     logit_row_indices: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[MAX_LOGIT_ROWS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[MAX_LOGIT_ROWS], pl.FP32],
+    sampling_seeds: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT64],
+    sampling_positions: pl.Tensor[[MAX_LOGIT_ROWS], pl.INT32],
     hidden_window: pld.DistributedTensor[[GROUP_LOGIT_ROWS, D], pl.BF16],
     hidden_done: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     logits_window: pld.DistributedTensor[[MAX_LOGIT_ROWS, VOCAB], pl.FP32],
@@ -794,7 +845,9 @@ def l2_decode_fwd(
 ):
     compressed_token_rope_cos = pl.create_tensor([DECODE_CAPACITY, ROPE_DIM // 2], dtype=pl.FP32)
     compressed_token_rope_sin = pl.create_tensor([DECODE_CAPACITY, ROPE_DIM // 2], dtype=pl.FP32)
+    engram_released = pl.array.create(1, pl.TASK_ID)
     encoder_hidden, encoder_pre_mix, token_cos, token_sin = decode_encoder(
+        engram_released,
                                                                 engram_lookup, engram_wkv, engram_weight, engram_rotation, x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, q_norm_weight, wq_b, wkv, kv_norm_weight, attn_sink, wo_a, wo_b, swa_wo_a, swa_wo_b, freqs_cos, freqs_sin, compressed_token_rope_cos, compressed_token_rope_sin, window_slots, window_indices, window_cache_pool, window_cache_scale_pool, compressed_cache_pool, compressed_cache_scale_pool, token_to_req_indices, position_ids, index_cache_pool, index_cache_scale_pool, c2a_index_block_table, c2a_compressor_wkv, c2a_compressor_wgate, c1a_compressor_wkv, query_start_loc, state_block_table, state_cache_pool, compressor_norm_weight, c2a_compressed_slots, index_wk, index_norm_weight, index_wq_b, index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight, gate_weight, correction_bias, routed_w1, routed_w2, routed_w3,  shared_w13, shared_w2, recv_meta, recv_x, recv_weights, arrived, data_arrived, routed_output, combine_arrived, moe_num_tokens, attention_num_tokens, rank, wq_a_scale, wq_b_scale, wkv_scale, index_wq_b_scale, routed_w1_scale, routed_w2_scale, routed_w3_scale, shared_w1_scale, shared_w2_scale, shared_w3_scale, output_window, output_arrived, ffn_window, ffn_arrived,
                                                             )
     result = decode_decoder(
@@ -804,18 +857,26 @@ def l2_decode_fwd(
     retire_prefill_signals(result, output_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     retire_prefill_signals(result, ffn_arrived, rank // TP_SIZE * TP_SIZE, rank % TP_SIZE)
     if TP_SIZE == 1:
-        handled = _try_single_row_output(result, encoder_pre_mix, final_norm_weight, lm_head_weight,
-                                         logit_row_indices, logits, sampled_ids, rank, moe_num_tokens)
+        handled = _try_single_row_output_with_sampling(
+            result, encoder_pre_mix, final_norm_weight, lm_head_weight,
+            logit_row_indices,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+            logits, sampled_ids, rank, moe_num_tokens,
+        )
         if not handled:
-            final_output(
+            final_output_with_sampling(
                 result, encoder_pre_mix, final_norm_weight, lm_head_weight,
-                logit_row_indices, logits, sampled_ids,
+                logit_row_indices,
+                sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+                logits, sampled_ids,
                 hidden_window, hidden_done, logits_window, logits_done, rank, pl.cast(0, pl.INT32), 1, 1,
             )
     else:
-        final_output(
+        final_output_with_sampling(
             result, encoder_pre_mix, final_norm_weight, lm_head_weight,
-            logit_row_indices, logits, sampled_ids,
+            logit_row_indices,
+            sampling_temperatures, sampling_top_ks, sampling_top_ps, sampling_seeds, sampling_positions,
+            logits, sampled_ids,
             hidden_window, hidden_done, logits_window, logits_done,
             rank // TP_SIZE * TP_SIZE, rank % TP_SIZE, 1, 1,
         )
@@ -900,6 +961,11 @@ def l3_decode_fwd(
     final_norm_weight: pl.Tensor[[EP_SIZE, D], pl.BF16],
     lm_head_weight: pl.Tensor[[EP_SIZE, VOCAB_PER_TP, D], pl.BF16],
     logit_row_indices: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT32],
+    sampling_temperatures: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.FP32],
+    sampling_top_ks: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT32],
+    sampling_top_ps: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.FP32],
+    sampling_seeds: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT64],
+    sampling_positions: pl.Tensor[[EP_SIZE, MAX_LOGIT_ROWS], pl.INT32],
     tap_row_indices: pl.Tensor[[EP_SIZE, TAP_ROWS_DYN], pl.INT32],
     x_hc: pl.InOut[pl.Tensor[[EP_SIZE, LOCAL_T_DYN, HC_MULT, D], pl.FP32]],
     pre_mix: pl.InOut[pl.Tensor[[EP_SIZE, LOCAL_T_DYN, HC_MULT], pl.FP32]],
@@ -966,7 +1032,8 @@ def l3_decode_fwd(
     prefill caches alias these pools by flattening their source/page dimensions.
 
     attention_num_tokens is per rank; TP peers supply equal group counts.
-    Each TP4 group uses padded 80-row x_hc/pre_mix slabs and equal valid counts.
+    Fused Decode (config.configure(fused_moe=True)) runs EP16 TP1/2/4 with NZ
+    routed weights and up to 64 owned rows per rank (including 0 on idle ranks).
     Idle ranks use zero counts, -1 publication slots and empty query ranges;
     they still participate in EP collectives. Each new token starts from its
     embedding and identity pre-mix. After layer 39, final HC collapse and
@@ -999,7 +1066,7 @@ def l3_decode_fwd(
     position_ids.bind_dynamic(1, T_DYN)
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
-    recv_meta_buffer = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
+    recv_meta_buffer = pld.alloc_window_buffer([META_ROWS, META_COLS], dtype=pl.INT32)
     recv_x_buffer = pld.alloc_window_buffer([ROUTED_RECV_ROWS, D], dtype=pl.INT8)
     recv_weights_buffer = pld.alloc_window_buffer([ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
     arrived_buffer = pld.alloc_window_buffer([EP_SIZE, SIGNAL_PAD], dtype=pl.INT32)
@@ -1019,7 +1086,7 @@ def l3_decode_fwd(
     head_logits_buffer = pld.alloc_window_buffer([MAX_LOGIT_ROWS, VOCAB], dtype=pl.FP32)
     head_logits_done_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        recv_meta = pld.window(recv_meta_buffer, [EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
+        recv_meta = pld.window(recv_meta_buffer, [META_ROWS, META_COLS], dtype=pl.INT32)
         recv_x = pld.window(recv_x_buffer, [ROUTED_RECV_ROWS, D], dtype=pl.INT8)
         recv_weights = pld.window(recv_weights_buffer, [ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
         arrived = pld.window(arrived_buffer, [EP_SIZE, SIGNAL_PAD], dtype=pl.INT32)
@@ -1066,6 +1133,8 @@ def l3_decode_fwd(
                 routed_w1_scale[rank], routed_w2_scale[rank], routed_w3_scale[rank],
                 shared_w1_scale[rank], shared_w2_scale[rank], shared_w3_scale[rank],
                 final_norm_weight[rank], lm_head_weight[rank], logit_row_indices[rank],
+                sampling_temperatures[rank], sampling_top_ks[rank], sampling_top_ps[rank],
+                sampling_seeds[rank], sampling_positions[rank],
                 head_hidden, head_hidden_done, head_logits, head_logits_done,
                 output_window, output_arrived,
                 ffn_window, ffn_arrived,
@@ -1215,7 +1284,7 @@ def l2_device_step(
 
     shared_w13: pl.Tensor[[N_LAYERS, D, 2 * MOE_INTER], pl.INT8, pl.NZ],
     shared_w2: pl.Tensor[[N_LAYERS, MOE_INTER, D], pl.INT8, pl.NZ],
-    recv_meta: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS], pl.INT32],
+    recv_meta: pld.DistributedTensor[[META_ROWS, META_COLS], pl.INT32],
     recv_x: pld.DistributedTensor[[ROUTED_RECV_ROWS, D], pl.INT8],
     recv_weights: pld.DistributedTensor[[ROUTED_RECV_ROWS, AUX_WIDTH], pl.FP32],
     arrived: pld.DistributedTensor[[EP_SIZE, SIGNAL_PAD], pl.INT32],
@@ -1266,7 +1335,9 @@ def l2_device_step(
     single_paged_rows(positions, c1a_index_block_table, c2a_index_block_table,
                       pl.cast(pl.tensor.dim(window_cache_pool, 0) // N_LAYERS - 1, pl.INT32),
                       win_slot, win_indices, full_slot, half_slot)
+    engram_released = pl.array.create(1, pl.TASK_ID)
     encoder_hidden, encoder_pre_mix, token_cos, token_sin = decode_encoder(
+        engram_released,
                                                                 engram_lookup, engram_wkv, engram_weight, engram_rotation, x_hc, pre_mix, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight, wq_a, q_norm_weight, wq_b, wkv, kv_norm_weight, attn_sink, wo_a, wo_b, swa_wo_a, swa_wo_b, freqs_cos, freqs_sin, compressed_token_rope_cos, compressed_token_rope_sin, win_slot, win_indices, window_cache_pool, window_cache_scale_pool, compressed_cache_pool, compressed_cache_scale_pool, token_to_req_indices, positions, index_cache_pool, index_cache_scale_pool, c2a_index_block_table, c2a_compressor_wkv, c2a_compressor_wgate, c1a_compressor_wkv, query_start_loc, state_block_table, state_cache_pool, compressor_norm_weight, half_slot, index_wk, index_norm_weight, index_wq_b, index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight, gate_weight, correction_bias, routed_w1, routed_w2, routed_w3,  shared_w13, shared_w2, recv_meta, recv_x, recv_weights, arrived, data_arrived, routed_output, combine_arrived, moe_num_tokens, attention_num_tokens, rank, wq_a_scale, wq_b_scale, wkv_scale, index_wq_b_scale, routed_w1_scale, routed_w2_scale, routed_w3_scale, shared_w1_scale, shared_w2_scale, shared_w3_scale, output_window, output_arrived, ffn_window, ffn_arrived,
                                                             )
     result = decode_decoder(
@@ -1431,7 +1502,8 @@ def l3_device_step(
     prefill caches alias these pools by flattening their source/page dimensions.
 
     attention_num_tokens is per rank; TP peers supply equal group counts.
-    Each TP4 group uses padded 80-row x_hc/pre_mix slabs and equal valid counts.
+    Fused Decode (config.configure(fused_moe=True)) runs EP16 TP1/2/4 with NZ
+    routed weights and up to 64 owned rows per rank (including 0 on idle ranks).
     Idle ranks use zero counts, -1 publication slots and empty query ranges;
     they still participate in EP collectives. Each new token starts from its
     embedding and identity pre-mix. After layer 39, final HC collapse and
@@ -1464,7 +1536,7 @@ def l3_device_step(
     position_ids.bind_dynamic(1, T_DYN)
     freqs_cos.bind_dynamic(2, ROPE_ROWS_DYN)
     freqs_sin.bind_dynamic(2, ROPE_ROWS_DYN)
-    recv_meta_buffer = pld.alloc_window_buffer([EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
+    recv_meta_buffer = pld.alloc_window_buffer([META_ROWS, META_COLS], dtype=pl.INT32)
     recv_x_buffer = pld.alloc_window_buffer([ROUTED_RECV_ROWS, D], dtype=pl.INT8)
     recv_weights_buffer = pld.alloc_window_buffer([ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
     arrived_buffer = pld.alloc_window_buffer([EP_SIZE, SIGNAL_PAD], dtype=pl.INT32)
@@ -1484,7 +1556,7 @@ def l3_device_step(
     head_logits_buffer = pld.alloc_window_buffer([MAX_LOGIT_ROWS, VOCAB], dtype=pl.FP32)
     head_logits_done_buffer = pld.alloc_window_buffer([TP_SIZE, 1], dtype=pl.INT32)
     for rank in pl.range(pld.world_size()):
-        recv_meta = pld.window(recv_meta_buffer, [EP_SIZE, N_LOCAL_EXPERTS], dtype=pl.INT32)
+        recv_meta = pld.window(recv_meta_buffer, [META_ROWS, META_COLS], dtype=pl.INT32)
         recv_x = pld.window(recv_x_buffer, [ROUTED_RECV_ROWS, D], dtype=pl.INT8)
         recv_weights = pld.window(recv_weights_buffer, [ROUTED_RECV_ROWS, AUX_WIDTH], dtype=pl.FP32)
         arrived = pld.window(arrived_buffer, [EP_SIZE, SIGNAL_PAD], dtype=pl.INT32)
@@ -1615,10 +1687,15 @@ def validate_single_row_output(device, sim):
 
 def validate_decode_capture(directory, devices, *, sim=False):
     """Replay all 40 layers on a saved B4/TP1 input and compare the resulting state, logits and IDs."""
+    import contextlib
     import inspect
+    from pathlib import Path
+    import tempfile
     import torch
     from golden import TensorSpec, run
     from pypto.ir import DistributedConfig
+
+    directory = Path(directory)
 
     def read(subdir, name, **kwargs):
         return torch.load(directory / subdir / f"{name}.pt", weights_only=True, mmap=True, **kwargs)
@@ -1632,22 +1709,52 @@ def validate_decode_capture(directory, devices, *, sim=False):
             raise ValueError(f"The capture must include reference {name}")
 
     specs = []
+    default_sampling = {
+        "sampling_temperatures": torch.zeros((EP_SIZE, MAX_LOGIT_ROWS), dtype=torch.float32),
+        "sampling_top_ks": torch.full((EP_SIZE, MAX_LOGIT_ROWS), -1, dtype=torch.int32),
+        "sampling_top_ps": torch.ones((EP_SIZE, MAX_LOGIT_ROWS), dtype=torch.float32),
+        "sampling_seeds": torch.zeros((EP_SIZE, MAX_LOGIT_ROWS), dtype=torch.int64),
+        "sampling_positions": torch.zeros((EP_SIZE, MAX_LOGIT_ROWS), dtype=torch.int32),
+    }
+    missing_sampling = {}
     for name in inspect.signature(l3_decode_fwd._func).parameters:
         if name == "execute_layers":
             continue
-        side = "in" if (directory / "in" / f"{name}.pt").is_file() else "out"
-        tensor = read(side, name, map_location="meta")
-        specs.append(TensorSpec(name, list(tensor.shape), tensor.dtype))
+        if (directory / "in" / f"{name}.pt").is_file():
+            tensor = read("in", name, map_location="meta")
+            specs.append(TensorSpec(name, list(tensor.shape), tensor.dtype))
+        elif (directory / "out" / f"{name}.pt").is_file():
+            tensor = read("out", name, map_location="meta")
+            specs.append(TensorSpec(name, list(tensor.shape), tensor.dtype))
+        elif name in default_sampling:
+            default = default_sampling[name]
+            missing_sampling[name] = default
+            specs.append(TensorSpec(name, list(default.shape), default.dtype))
+        else:
+            raise FileNotFoundError(f"Missing capture tensor {name!r} in {directory}")
     def exact_ids(actual, expected, **kwargs):
         return torch.equal(actual, expected), "sampled token IDs"
 
     from pypto.runtime import RunConfig
 
     program = l3_decode_fwd.lower(execute_layers=1, config=RunConfig(platform="a2a3"))
-    result = run(program, specs, golden_data=str(directory), rtol=0.01, atol=0.003,
-                 compare_fn={"sampled_ids": exact_ids},
-                 config=dict(backend_type="a2a3", execution_mode=sim,
-                             distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0)))
+    with contextlib.ExitStack() as stack:
+        replay_dir = directory
+        if missing_sampling:
+            staged = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="decode-capture-replay-")))
+            in_dir = staged / "in"
+            in_dir.mkdir()
+            for src in (directory / "in").iterdir():
+                (in_dir / src.name).symlink_to(src.resolve())
+            for name, default in missing_sampling.items():
+                torch.save(default, in_dir / f"{name}.pt")
+            if (directory / "out").is_dir():
+                (staged / "out").symlink_to((directory / "out").resolve(), target_is_directory=True)
+            replay_dir = staged
+        result = run(program, specs, golden_data=str(replay_dir), rtol=0.01, atol=0.003,
+                     compare_fn={"sampled_ids": exact_ids},
+                     config=dict(backend_type="a2a3", execution_mode=sim,
+                                 distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0)))
     if not result.passed:
         raise RuntimeError(result.error)
 

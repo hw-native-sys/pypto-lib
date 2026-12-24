@@ -31,7 +31,8 @@ Runnable entries have a script guard and a platform CLI or a validation entry
 that delegates argument parsing. Golden-only helpers and checkpoint-specific drivers are excluded.
 Simulator selection additionally excludes ``# ci: no-sim`` entries.
 
-Imports resolve two ways. A bare module name (``from qkv_proj_rope import ...``)
+Relative imports resolve against the importing package. A bare module name
+(``from qkv_proj_rope import ...``)
 resolves against the importer's own directory, so that part of the graph is
 keyed by file basename. A repository-rooted name
 (``from models.deepseek_v4_1_flash.config import ...``, or
@@ -48,6 +49,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+from importlib.util import resolve_name
 import json
 import os
 import re
@@ -148,7 +150,11 @@ def _candidates(dotted):
     head = dotted.partition(".")[0]
     found = {("sibling", head)}
     if head in SOURCE_ROOTS:
-        found.add(("rooted", os.path.join(*dotted.split(".")) + ".py"))
+        module = dotted.replace(".", "/")
+        found.add(("rooted", module + ".py"))
+        while module:
+            found.add(("rooted", module + "/__init__.py"))
+            module = os.path.dirname(module)
     return found
 
 
@@ -163,55 +169,79 @@ def _imported_names(path):
         tree = ast.parse(_read(path))
     except SyntaxError:
         return set()
+    package = os.path.dirname(path).replace(os.sep, ".")
     found = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 found |= _candidates(alias.name)
-        elif isinstance(node, ast.ImportFrom) and node.module and not node.level:
-            found |= _candidates(node.module)
+        elif isinstance(node, ast.ImportFrom):
+            name = "." * node.level + (node.module or "")
+            try:
+                module = resolve_name(name, package)
+            except ImportError as exc:
+                print(f"{path}:{node.lineno}: warning: skipping {name!r}: {exc}", file=sys.stderr)
+                continue
+            found |= _candidates(module)
             for alias in node.names:
-                found |= _candidates(f"{node.module}.{alias.name}")
+                found |= _candidates(f"{module}.{alias.name}")
     return found
 
 
-def has_platform_cli(path):
-    """Recognize the platform argument required by the generic script runners."""
-    try:
-        tree = ast.parse(_read(path))
-    except SyntaxError:
-        return False
+def imports_run_operator(tree):
+    """The shared validation helper parses the platform and calls golden.run."""
     return any(
-        isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
+        isinstance(node, ast.ImportFrom) and node.module == "validation"
+        and any(alias.name == "run_operator" for alias in node.names)
+        for node in ast.walk(tree)
+    )
+
+
+def _is_main_guard(test):
+    if isinstance(test, ast.BoolOp) and isinstance(test.op, ast.And):
+        test = test.values[0]
+    match test:
+        case (
+            ast.Compare(left=ast.Name(id="__name__"), ops=[ast.Eq()],
+                        comparators=[ast.Constant(value="__main__")])
+            | ast.Compare(left=ast.Constant(value="__main__"), ops=[ast.Eq()],
+                          comparators=[ast.Name(id="__name__")])
+        ):
+            return True
+    return False
+
+
+def _has_main(path):
+    source = _read(path)
+    if "__main__" not in source:
+        return False
+    tree = ast.parse(source, filename=path)
+    if not any(isinstance(node, ast.If) and _is_main_guard(node.test) for node in tree.body):
+        return False
+    return imports_run_operator(tree) or any(
+        isinstance(node, ast.FunctionDef) and node.name == "validate"
+        or isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
         and node.func.attr == "add_argument"
         and any(isinstance(arg, ast.Constant) and arg.value == "--platform" for arg in node.args)
         for node in ast.walk(tree)
     )
 
 
-def _has_main(path):
-    source = _read(path)
-    script_guard = "__main__" in source or "if __name__ == _SCRIPT_ENTRY_POINT:" in source
-    return script_guard and (has_platform_cli(path) or bool(
-        re.search(r"^def validate\(", source, re.MULTILINE)
-    ))
-
-
-def build_reverse_graph():
+def build_reverse_graph(changed=()):
     """Map each source file -> set of files that import it.
 
     A bare import of ``foo`` from a file in ``dir`` resolves to ``dir/foo.py``;
     a rooted import of ``models.pkg.foo`` resolves to ``models/pkg/foo.py`` from
     anywhere in the tree.
     """
-    files = list(_iter_source_files())
+    files = set(_iter_source_files())
+    # Deleted modules may still have live importers.
+    rooted = files.union(changed)
     # (dir, basename-without-.py) -> file path, for resolving sibling imports.
     module_of = {
         (os.path.dirname(f), os.path.splitext(os.path.basename(f))[0]): f
-        for f in files
+        for f in rooted
     }
-    rooted = set(files)
     shadowed = _root_names()
     reverse = defaultdict(set)
     for f in files:
@@ -254,9 +284,8 @@ def select_runnable(changed, platform="a2a3"):
     """Select affected entries, then filter by directory platform ownership."""
     changed = [path for path in changed if path]
     seeds = [path for path in changed if path.startswith(SOURCE_PREFIXES)
-             and path.endswith(".py") and not path.endswith("_draft.py")
-             and os.path.isfile(path)]
-    selected = closure(seeds, build_reverse_graph())
+             and path.endswith(".py") and not path.endswith("_draft.py")]
+    selected = closure(seeds, build_reverse_graph(seeds)) if seeds else set()
     for path in changed:
         if path.startswith(SOURCE_PREFIXES) and path.endswith("/conftest.py"):
             selected.update(f for f in _iter_source_files()
@@ -295,4 +324,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SyntaxError as exc:
+        sys.exit(f"{exc.filename}:{exc.lineno}: cannot parse CI entry: {exc.msg}")

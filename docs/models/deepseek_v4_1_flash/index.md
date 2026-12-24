@@ -61,7 +61,7 @@ attention work across context-parallel ranks. MoE distributes experts across
 ranks in both phases, and the vocabulary projection can be sharded independently.
 
 [DSpark](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) uses a draft
-model to propose three tokens. The target model verifies the draft and applies
+model to propose one to seven tokens. The target model verifies the draft and applies
 rejection sampling.
 
 ### Static EPLB placement for decode
@@ -101,9 +101,10 @@ tables alone would select the wrong experts.
 The stock decode and DSpark runners disable EPLB. In an EPLB-enabled
 composition, pass the target tables as `eplb_l2p` and `eplb_rc` to
 `decode_fwd`, which forwards them to both `decode_encoder` and
-`decode_decoder`. For DSpark, pass those tables and `draft_eplb_l2p` and
-`draft_eplb_rc` to `_decode_fwd_dspark_body`. Set `use_eplb=True` in the
-composition. Independently planned layers require separate weight banks.
+`decode_decoder`. For DSpark, also pass the draft tables as
+`draft_eplb_l2p` and `draft_eplb_rc` to `dspark_query`. In your L2
+composition, set `use_eplb=True` on both `decode_fwd` and `dspark_query`.
+Independently planned layers require separate weight banks.
 Layers sharing one bank must share its placement and packed weights.
 
 Leave `--balanced-routing` off for model inference. This benchmark option
@@ -111,6 +112,11 @@ replaces valid physical IDs with synthetic slots independently of the
 selected logical experts.
 
 ### Sampling ABI
+
+The PyPTO TopK kernels require logits without NaNs. They do not trap on
+NaN inputs. DSpark target sampling uses the upper 16 bits of FP32 logits
+expanded from BF16 by the LM head. General FP32 and Markov sampling use
+all 32 bits.
 
 Prefill and the ordinary generation head share compact sampling with a fixed
 TopK candidate width of 1,024. The sampling inputs are per request:
@@ -134,7 +140,23 @@ sampled IDs. The caller pads the LM-head row-index list with -1 to its aligned
 capacity. Select the rank-local request capacity with `--max-requests`; the
 LM-head row capacity is rounded up to a multiple of 16.
 
-DSpark proposes three tokens per request. Its batch capacity `B` is
+Set `PYPTO_V41_DSPARK_K` to the number of proposals per request before
+importing the model. K ranges from 1 to 7 and defaults to 3. The target
+verifies one anchor and K proposals. The equivalent `PYPTO_V41_DECODE_SEQ`
+or `--decode-seq` value is K + 1, from 2 to 8. Empty environment values
+are ignored. All explicit settings must agree.
+
+Use the same K for compilation and serving (`num_speculative_tokens`).
+Start a fresh process and rebuild the graph and recurrent state when
+changing K. Keep artifacts for different widths in separate directories.
+For K=5, the following commands select the same six-row graph.
+
+```bash
+PYPTO_V41_DSPARK_K=5 python models/deepseek_v4_1_flash/decode_fwd_dspark.py --compile-only --active-requests 2
+python models/deepseek_v4_1_flash/decode_fwd_dspark.py --decode-seq 6 --compile-only --active-requests 2
+```
+
+The batch capacity `B` is
 configured in [`config.py`](../../../models/deepseek_v4_1_flash/config.py).
 Draft and target sampling share the per-request temperatures, top-p
 thresholds, and seeds of shape `[B]`. DSpark uses the fixed candidate width
@@ -143,15 +165,14 @@ without an additional per-request top-k limit. The caller supplies logical
 in recurrent state. Markov confidence weights use BF16.
 
 Set `--decode-batch` to the request capacity **per rank**. Supported
-capacities are 1 through 64, 128 and 256. Each request has space for four
+capacities are 1 through 64, 128 and 256. Each request has space for `K + 1`
 verification rows. In the standalone `decode_fwd_dspark.py` fixture,
 `--active-requests` selects the number submitted per rank and defaults to 1.
 With `--decode-batch 256 --active-requests 256` on eight physical cards,
-one call submits 2,048 requests with 8,192 verification rows.
+one call submits 2,048 requests with 8,192 rows at K=3 or 12,288 rows at K=5.
 
 The per-rank persistent MTP pool uses `max(65, B + 1)` slots, including
-reserved slot 0. Each slot has three rows. The row count `P` is 195 for
-B up to 64, 387 for B=128 and 771 for B=256.
+reserved slot 0. Each slot has K rows. The row count is `P = max(65, B + 1) * K`.
 
 | Tensor | Shape | Dtype |
 |---|---|---|
@@ -161,7 +182,7 @@ B up to 64, 387 for B=128 and 771 for B=256.
 | `mtp_logprobs_pool` | `[P, 1024]` | FP32 |
 
 Logical slot `s` maps to physical slot `s+1`; zero-based proposal `j` is stored
-at row `(s+1)*3+j`. Initialize each reserved slot-0 row with token
+at row `(s+1)*K+j`. Initialize each reserved slot-0 row with token
 `vocab_size-1`, confidence 1, candidate IDs `[vocab_size-1, 1, ..., 1023]`,
 and log probabilities `[0, -inf, ...]`. Other rows hold the proposal
 tokens, confidence scores, unsorted candidate IDs, and normalized log probabilities.
@@ -175,12 +196,16 @@ INT32 seed interface.
 ### Engram storage
 
 `--engram-lookup host|device` selects Host or NPU memory for Engram tables.
-Host is the default. `--engram-storage` is an alias. The projection uses
-the table's original MXFP8 values and scales. Pack weights with
-`engram.pack_engram_projection` before upload.
+Host is the default. `--engram-storage` is an alias. Both backing modes share a
+single distributed window `engram_payload` of shape
+`[2 * ENGRAM_SHARD_ROWS, 264]` (`UINT8`), storing each row as
+`[256B MXFP8 payload | 8B UE8M0 scales]` with no separate `engram_scales`
+window. Pack logical payload and scale tables with `engram.pack_engram_table`
+and projection weights with `engram.pack_engram_projection` before upload.
 
 Recompile when changing lookup backing, `--engram-parallel-size`, or
-`--engram-table-rows`.
+`--engram-table-rows`, and when migrating from the previous two-window
+(`engram_scales` + `engram_payload`) Engram ABI.
 Lookup IDs are relative to each contiguous Engram group when grouping is enabled.
 
 ## Vision

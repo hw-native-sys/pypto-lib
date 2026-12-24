@@ -2508,6 +2508,7 @@ def qwen3_prefill_host(  # noqa: PLR0913 — HOST entry over prefill_fwd for ser
         k_cache,
         v_cache,
         out,
+        worker=0,
     )
 
 
@@ -2569,6 +2570,7 @@ def qwen3_prefill_hbg_host(  # noqa: PLR0913 — separate HOST control tensors f
         k_cache,
         v_cache,
         out,
+        worker=0,
     )
 
 
