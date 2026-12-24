@@ -7,13 +7,14 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 
-"""Pass one prepared golden dispatch to the PR/nightly device allocator."""
+"""Submit prepared golden dispatches to the PR/nightly device allocator."""
 
 import argparse
 import fcntl
 import mmap
 import os
 import shutil
+import socket
 import subprocess
 import tempfile
 import time
@@ -65,30 +66,20 @@ def _stage_windows(sources, directory, live):
 
 
 @contextmanager
-def _slot(directory, count=1):
+def _slot(directory):
     slots = list(directory.iterdir())
-    if not 1 <= count <= len(slots):
-        raise ValueError(f"cannot reserve {count} of {len(slots)} slots")
+    if not slots:
+        raise ValueError(f"no slots in {directory}")
     while True:
-        # Release a partial reservation before waiting for another attempt.
-        with ExitStack() as held:
-            remaining = count
-            for path in slots:
-                slot = held.enter_context(path.open("rb"))
+        for path in slots:
+            with path.open("rb") as slot:
                 try:
                     fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
                     continue
-                remaining -= 1
-                if not remaining:
-                    yield held
-                    return
+                yield slot
+                return
         time.sleep(0.1)
-
-
-def inflight_slots(slots, devices):
-    """A5 counts cards per sweep. A2/A3 counts concurrent entries."""
-    return _slot(slots / "inflight", devices if os.environ["PLATFORM"] == "a5" else 1)
 
 
 def _assemble(compiled, cfg):
@@ -110,6 +101,16 @@ def _assemble(compiled, cfg):
     return None
 
 
+def _exchange(channel, message):
+    channel.sendall(message)
+    reply = channel.recv(4096)
+    if not reply:
+        raise RuntimeError("device sweep disconnected")
+    if reply.startswith(b"error:"):
+        raise RuntimeError(reply.decode(errors="replace"))
+    return reply
+
+
 @contextmanager
 def prepare_dispatch(count):
     """Bound compilation, golden generation, and the lifetime of prepared tensors separately."""
@@ -119,16 +120,19 @@ def prepare_dispatch(count):
             distributed = _assemble(compiled, cfg)
             compiler.close()
             # Take capacity for the tensors before generating any harness inputs.
-            live.enter_context(inflight_slots(slots, count))
+            # Connect per dispatch so subprocess and exec callers need no inherited descriptors.
+            channel = live.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+            channel.connect(os.environ["PYPTO_CI_DISPATCH_SOCKET"])
+            directory = Path(os.fsdecode(_exchange(channel, str(count).encode())))
             golden = live.enter_context(_slot(slots / "golden"))
-            return partial(submit_dispatch, count, golden.close, distributed)
+            return partial(submit_dispatch, count, golden.close, distributed, reservation=(channel, directory))
 
         yield prepare_golden
 
 
 def submit_dispatch(
     count, release_golden, distributed, compiled, specs, tensors, scalars, cfg, *,
-    readback_outputs, window_sources, window_memory_source="host", persistent, reset_persistent_windows,
+    readback_outputs, window_sources, window_memory_source="host", persistent, reset_persistent_windows, reservation=None,
 ):
     work_dir = Path(compiled.output_dir).resolve()
     packed = _packed_resident_inputs(compiled, specs, tensors)
@@ -145,11 +149,13 @@ def submit_dispatch(
             args.append((spec.name, list(value.shape), spec.dtype, spec.resident, initial))
     options = asdict(cfg.run_options())
     options.update(options.pop("dfx"))
-    # Keep files visible to both the CI runner and task-submit's checkout.
-    scratch = Path.cwd() / "build_output"
-    scratch.mkdir(exist_ok=True)
-    with ExitStack() as live, tempfile.TemporaryDirectory(prefix="ci-dispatch-", dir=scratch) as temp:
-        directory = Path(temp)
+    with ExitStack() as live:
+        if reservation:
+            channel, directory = reservation
+        else:
+            scratch = Path.cwd() / "build_output"
+            scratch.mkdir(exist_ok=True)
+            directory = Path(live.enter_context(tempfile.TemporaryDirectory(prefix="ci-dispatch-", dir=scratch)))
         request = {
             "work_dir": str(work_dir),
             "args": args,
@@ -166,10 +172,14 @@ def submit_dispatch(
             torch.save(request, stream)
         release_golden()
         print(f"[device] {work_dir.name} ready, requesting {count} device(s)", flush=True)
-        subprocess.run([
-            "bash", ".github/scripts/run_device_tests.sh", "--submit", str(count),
-            ".github/scripts/ci_device.py", str(directory),
-        ], check=True)
+        if reservation:
+            if _exchange(channel, b"ready") != b"ok":
+                raise RuntimeError("unexpected device sweep response")
+        else:
+            subprocess.run([
+                "bash", ".github/scripts/run_device_tests.sh", "--submit", str(count),
+                ".github/scripts/ci_device.py", str(directory),
+            ], check=True)
         # Require the allocated worker's actual outputs before reporting success.
         outputs = torch.load(directory / "outputs.pt", weights_only=True, mmap=True)
         prepared_worker = window_sources is not None or any(

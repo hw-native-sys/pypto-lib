@@ -96,19 +96,39 @@ jobs:
           platform: ${{ matrix.platform }}
           files: ${{ steps.selection.outputs.files }}
 
-  model-tests-device:
-    name: Model tests (${{ matrix.platform }})
+  select-device-models:
     if: ${{ !inputs.performance_only && !inputs.qwen_kernel_performance && github.event.schedule != '17 18 * * *' }}
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.selection.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Restore daily model timings
+        uses: actions/cache/restore@v4
+        continue-on-error: true
+        with:
+          path: device-times.json
+          key: device-times-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: device-times-v1-
+      - name: Split device models across runners
+        id: selection
+        run: |
+          a2a3=$(python3 .github/scripts/detect_changes.py --all --root models --platform a2a3)
+          a5=$(python3 .github/scripts/detect_changes.py --all --root models --platform a5)
+          matrix=$(python3 .github/scripts/run_device_tests.py --matrix a2a3 "$a2a3" a5 "$a5")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  model-tests-device:
+    name: Model tests (${{ matrix.platform }}) shard ${{ matrix.shard }}
+    needs: select-device-models
+    if: needs.select-device-models.outputs.matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: a2a3
-            runner: [self-hosted, linux, npu, a3]
-          - platform: a5
-            runner: [self-hosted, linux, npu-a5]
-    runs-on: ${{ matrix.runner }}
-    # Prepared dispatches borrow the number of cards declared by each entry.
+        include: ${{ fromJSON(needs.select-device-models.outputs.matrix) }}
+    runs-on: ${{ fromJSON(matrix.platform == 'a5' && '["self-hosted", "linux", "npu-a5"]' || '["self-hosted", "linux", "npu", "a3"]') }}
     # The job budget covers setup, host preparation and the device queue.
     timeout-minutes: 120
     defaults:
@@ -179,21 +199,15 @@ jobs:
           # A5 MXFP8 entries require float8_e8m0fnu from newer Torch.
           torch-version: 'torch==2.10.0'
 
-      - name: Select all device models
-        id: selection
-        env:
-          PLATFORM: ${{ matrix.platform }}
-        run: |
-          source activate.sh
-          files=$(python .github/scripts/detect_changes.py --all --root models --platform "$PLATFORM")
-          echo "files=$files" >> "$GITHUB_OUTPUT"
-
       - name: Run device tests
         id: sweep
         uses: ./.github/actions/run-device-tests
+        env:
+          # Leave room for queue wait and setup within the two-hour job limit.
+          PYPTO_CI_DEVICE_MAX_TIME: '3300'
         with:
           platform: ${{ matrix.platform }}
-          files: ${{ steps.selection.outputs.files }}
+          files: ${{ matrix.files }}
 
       - name: Kill orphaned task-submit tasks
         if: always()
@@ -216,7 +230,7 @@ jobs:
         if: ${{ always() && steps.sweep.outcome != 'skipped' }}
         uses: ./.github/actions/upload-results
         with:
-          name: results-${{ matrix.platform }}
+          name: results-${{ matrix.platform }}-${{ matrix.shard }}
           path: checkout/results.tsv
 
   operator-performance:
@@ -347,7 +361,7 @@ jobs:
     name: Aggregate results summary
     # Wait for all model and performance jobs to finish before summarizing.
     # `always()` keeps the summary running when any sweep fails.
-    needs: [model-tests-sim, model-tests-device, operator-performance]
+    needs: [select-device-models, model-tests-sim, model-tests-device, operator-performance]
     if: ${{ always() && !inputs.performance_only && !inputs.qwen_kernel_performance && github.event.schedule != '17 18 * * *' }}
     runs-on: ubuntu-latest
     steps:
@@ -357,8 +371,12 @@ jobs:
           path: results
 
       - name: Build combined summary table
+        env:
+          DEVICE_MATRIX: ${{ needs.select-device-models.outputs.matrix }}
         run: |
           python3 - <<'EOF' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          import os
           import pathlib
 
           # One table per model family: a2a3 with a2a3sim, and the two A5 legs
@@ -366,18 +384,27 @@ jobs:
           ICON = {"pass": ":white_check_mark:", "fail": ":x:", "missing": ":heavy_minus_sign:"}
           ROOT = pathlib.Path("results")
 
+          jobs = json.loads(os.environ["DEVICE_MATRIX"] or "[]")
+          timings = {}
+
           def load(platform):
-              """Case statuses, or None if the job wrote no artifact."""
-              tsv = ROOT / f"results-{platform}" / "results.tsv"
-              if not tsv.exists():
-                  return None
-              status = {}
-              for line in tsv.read_text().splitlines():
-                  if not line.strip():
+              shards = [job for job in jobs if job["platform"] == platform]
+              artifacts = [f"results-{platform}-{job['shard']}" for job in shards]
+              if platform.endswith("sim"):
+                  artifacts = [f"results-{platform}"]
+              status = {case: "missing" for job in shards for case in job["files"].split()}
+              for artifact in artifacts:
+                  tsv = ROOT / artifact / "results.tsv"
+                  if not tsv.exists():
+                      print(f":warning: Missing artifact `{artifact}`")
                       continue
-                  parts = line.split("\t")
-                  status[parts[0]] = parts[1]
-              return status
+                  for line in tsv.read_text().splitlines():
+                      if line.strip():
+                          case, result, *seconds = line.split("\t")
+                          status[case] = result
+                          if shards and result == "pass" and seconds and float(seconds[0]) > 0:
+                              timings.setdefault(platform, {})[case] = float(seconds[0])
+              return status or None
 
           def no_artifact(platforms):
               names = ", ".join(f"`{p}`" for p in platforms)
@@ -421,4 +448,14 @@ jobs:
           print()
           table("a2a3 and a2a3sim", ["a2a3", "a2a3sim"])
           table("a5 and a5sim", ["a5", "a5sim"])
+          if timings:
+              pathlib.Path("device-times.json").write_text(json.dumps(timings))
           EOF
+
+      - name: Save daily model timings
+        if: hashFiles('device-times.json') != ''
+        uses: actions/cache/save@v4
+        continue-on-error: true
+        with:
+          path: device-times.json
+          key: device-times-v1-${{ github.run_id }}-${{ github.run_attempt }}
