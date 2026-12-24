@@ -607,10 +607,9 @@ __aicore__ inline void sample_publish_gather_ub(
 
 namespace markov_fused {
 
-static __aicore__ __attribute__((noinline)) void run_direct(__gm__ int64_t* args) {
+static __aicore__ __attribute__((noinline)) void run_direct(__gm__ int64_t* args, uint32_t row) {
     using namespace topk_select_ascend_fp32;
 
-    const uint32_t row = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
     const uint32_t query_width = static_cast<uint32_t>(args[19]);
 
@@ -646,10 +645,9 @@ static __aicore__ __attribute__((noinline)) void run_direct(__gm__ int64_t* args
         step, query_width);
 }
 
-static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args) {
+static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args, uint32_t worker) {
     using namespace topk_select_ascend_fp32;
 
-    const uint32_t worker = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
     const uint32_t query_width = static_cast<uint32_t>(args[19]);
     const uint32_t shards = static_cast<uint32_t>(args[17]);
@@ -673,10 +671,9 @@ static __aicore__ __attribute__((noinline)) void run_shard(__gm__ int64_t* args)
     Kernel<SAMPLING_CONFIG>::run(r);
 }
 
-static __aicore__ __attribute__((noinline)) void run_merge(__gm__ int64_t* args) {
+static __aicore__ __attribute__((noinline)) void run_merge(__gm__ int64_t* args, uint32_t row) {
     using namespace topk_select_ascend_fp32;
 
-    const uint32_t row = get_block_idx(args);
     const uint32_t step = static_cast<uint32_t>(args[16]);
     const uint32_t query_width = static_cast<uint32_t>(args[19]);
     const uint32_t shards = static_cast<uint32_t>(args[17]);
@@ -713,12 +710,19 @@ static __aicore__ void markov_topk_dispatch(__gm__ int64_t* args) {
     const int64_t pc = asc_get_program_counter() & 0xFFFFFFFFFFFF;
     asc_icache_preload(reinterpret_cast<void*>(pc), 8);
     const uint32_t mode = static_cast<uint32_t>(args[18]);
-    if (mode == 0u) {
-        markov_fused::run_direct(args);
-    } else if (mode == 1u) {
-        markov_fused::run_shard(args);
-    } else {
-        markov_fused::run_merge(args);
+    // One task per shard buffer row in stage 1, otherwise one per request.
+    // Preserve the vocabulary partitions and merge order on smaller allocations.
+    const auto* rows = reinterpret_cast<__gm__ Tensor*>(args[mode == 1u ? 14 : 1]);
+    const uint32_t tasks = static_cast<uint32_t>(rows->shapes[0]);
+    const uint32_t workers = get_block_num(args);
+    for (uint32_t task = get_block_idx(args); task < tasks; task += workers) {
+        if (mode == 0u) {
+            markov_fused::run_direct(args, task);
+        } else if (mode == 1u) {
+            markov_fused::run_shard(args, task);
+        } else {
+            markov_fused::run_merge(args, task);
+        }
+        asc_sync_pipe(PIPE_ALL);
     }
-    asc_sync_pipe(PIPE_ALL);
 }

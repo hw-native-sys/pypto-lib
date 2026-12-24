@@ -9,5 +9,10 @@
 """Shared V4.1 utils imports for direct operator entry points."""
 
 from models.deepseek_v4_1_flash.utils import (
+    DECODE_FIXTURE_PREFIX as DECODE_FIXTURE_PREFIX,
+    compact_window_table as compact_window_table,
     materialize_kernel_source as materialize_kernel_source,
+    packed_query_lengths as packed_query_lengths,
+    paged_slots as paged_slots,
+    window_metadata as window_metadata,
 )

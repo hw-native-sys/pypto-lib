@@ -12,12 +12,12 @@
 from __future__ import annotations
 
 import pypto.language as pl
-import torch
 
-from quant import decode_window_cache_compare, pack_quantized_cache, unpack_quantized_cache
+from quant import decode_window_cache_compare
+from models.deepseek_v4_1_flash.dspark_attn import build_attention_specs, golden_dspark_attn
 
 from config import (
-    BLOCK_SIZE, DECODE_BATCH, DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, MOE_TOKENS, ORI_BLOCKS_DYN, T_DYN,
+    DECODE_BATCH, DSPARK_QUERY_WIDTH, DSPARK_SWA_INDEX_WIDTH, FLASH, ORI_BLOCKS_DYN, T_DYN,
     WINDOW_CACHE_BYTES,
 )
 from hc import (
@@ -40,7 +40,6 @@ LOCAL_O_GROUPS = FLASH.o_groups
 LOCAL_O_WIDTH = LOCAL_O_GROUPS * FLASH.o_lora_rank
 O_GROUP_IN = FLASH.num_attention_heads * HEAD_DIM // FLASH.o_groups
 O_LORA = FLASH.o_lora_rank
-Q_LORA = FLASH.q_lora_rank
 ROPE_DIM = FLASH.qk_rope_head_dim
 
 
@@ -95,131 +94,6 @@ def l2_dspark_attn(
         rope_sin, qkv_rope_table, qkv_positions, window_slots, window_indices, window_cache, output,
         num_tokens,
     )
-
-
-def golden_dspark_attn(tensors):
-    """Compose QKV, shared-history attention, output projection and HC references."""
-    from hc import golden_hc_head_norm, golden_hc_mixes, golden_hc_post
-    from models.deepseek_v4_1_flash.o_proj import golden_o_proj
-    from qkv_proj_rope import golden_qkv_proj_rope
-    from quant import quantize_mxfp8_cache
-    from flashmla import golden_gather_sparse_attention
-    from quant import _publish_quantized_cache
-
-    active = int(tensors["num_tokens"])
-    pre, post, residual = golden_hc_mixes(
-        tensors["x_hc"], tensors["hc_attn_fn"], tensors["hc_attn_scale"], tensors["hc_attn_base"],
-    )
-    tensors["attention_pre_mix"].copy_(pre)
-    normalized = golden_hc_head_norm(tensors["x_hc"], tensors["incoming_pre_mix"], tensors["attn_norm_weight"])
-    payload, factors = unpack_quantized_cache(tensors["window_cache"], False)
-    inputs = dict(tensors, x=normalized, window_cache=payload, window_cache_scale=factors)
-    for name in ("x", "rope_cos", "rope_sin", "window_slots", "window_indices"):
-        inputs[name] = inputs[name][:active]
-    projection = torch.zeros_like(tensors["x_hc"][:, 0], dtype=torch.bfloat16)
-    packed_cache = tensors["window_cache"]
-    if active:
-        query, window_kv, _ = golden_qkv_proj_rope(
-            inputs["x"], inputs["wq_a"], inputs["wq_a_scale"], inputs["q_norm_weight"],
-            inputs["wq_b"], inputs["wq_b_scale"], inputs["wkv"], inputs["wkv_scale"], inputs["kv_norm_weight"],
-            inputs["rope_cos"], inputs["rope_sin"], sequential_query=True, qa_scale_alg=1, input_scale_alg=1,
-        )
-        cache, scale = _publish_quantized_cache(
-            inputs["window_cache"], inputs["window_cache_scale"],
-            window_kv, inputs["window_slots"], quantize_mxfp8_cache,
-        )
-        packed_cache = pack_quantized_cache(cache, scale)
-        indices = inputs["window_indices"]
-        attention_output = golden_gather_sparse_attention(
-            query, indices, packed_cache, indices, packed_cache, inputs["attn_sink"],
-            compressed_keys=0, key_tile=64,
-        )
-        projected = golden_o_proj(
-            attention_output, inputs["rope_cos"], inputs["rope_sin"], inputs["wo_a"], inputs["wo_b"], inputs["wo_b_scale"],
-            wo_a_scale=inputs["wo_a_scale"], sequential_projection=True,
-        )
-        projection[:active].copy_(projected)
-    tensors["attention_output"] = projection
-    tensors["attention_hidden"].copy_(golden_hc_post(projection, tensors["x_hc"], post, residual))
-    tensors["window_cache"].copy_(packed_cache)
-
-
-def build_attention_specs(seed: int = 43, *, param_names=None):
-    """Build shared-history queries, HC inputs and runtime specifications."""
-    import torch
-    from golden import ScalarSpec, TensorSpec
-    from hc import make_hc_inputs
-    import math
-    from quant import pack_fp8_nz, pack_mx_b_scale
-    from quant import quantize_mxfp8_upward_reference, quantize_o_projection_weight
-    from quant import quantize_mxfp8_cache
-    from rope_tables import precompute_rope_tables
-    from models.deepseek_v4_1_flash.utils import DECODE_FIXTURE_PREFIX, compact_window_table, paged_slots
-
-    gen = torch.Generator().manual_seed(seed)
-
-    def rand(*shape):
-        return torch.randn(*shape, generator=gen)
-
-    def weight(k, n):
-        payload, scales = quantize_mxfp8_upward_reference(rand(n, k) / math.sqrt(k))
-        packed_scales = pack_mx_b_scale(scales.T.contiguous()).view(torch.float8_e8m0fnu)
-        return payload.T.contiguous(), packed_scales
-
-    qa, qas = weight(D, Q_LORA)
-    qb, qbs = weight(Q_LORA, LOCAL_H * HEAD_DIM)
-    kv, kvs = weight(D, HEAD_DIM)
-    ob, obs = quantize_o_projection_weight(rand(D, LOCAL_O_WIDTH) / math.sqrt(LOCAL_O_WIDTH))
-    qa = pack_fp8_nz(qa)
-    qb = pack_fp8_nz(qb)
-    kv = pack_fp8_nz(kv)
-    prefix = DECODE_FIXTURE_PREFIX
-    query_width = DSPARK_QUERY_WIDTH
-    active = DECODE_BATCH * query_width
-    table, pages = compact_window_table([prefix] * DECODE_BATCH, [query_width] * DECODE_BATCH)
-    cache, cache_scale = quantize_mxfp8_cache(rand(pages, BLOCK_SIZE, 1, HEAD_DIM).to(torch.bfloat16))
-    hc_inputs = make_hc_inputs(MOE_TOKENS, seed, "random")
-    hc_inputs["x_hc"][active:] = 0
-    values = dict(
-        x_hc=hc_inputs["x_hc"], incoming_pre_mix=hc_inputs["pre_mix"],
-        hc_attn_fn=hc_inputs["hc_attn_fn"], hc_attn_scale=hc_inputs["hc_attn_scale"],
-        hc_attn_base=hc_inputs["hc_attn_base"], attn_norm_weight=hc_inputs["attn_norm_weight"],
-        wq_a=qa, wq_a_scale=qas, q_norm_weight=(rand(Q_LORA) * 0.1 + 1).to(torch.bfloat16),
-        wq_b=qb, wq_b_scale=qbs,
-        wkv=kv, wkv_scale=kvs, kv_norm_weight=(rand(HEAD_DIM) * 0.1 + 1).to(torch.bfloat16),
-        attn_sink=rand(LOCAL_H) * 2,
-    )
-    wo_a = (rand(LOCAL_O_GROUPS, O_LORA, O_GROUP_IN) / math.sqrt(O_GROUP_IN)).to(torch.bfloat16)
-    values["wo_a"], values["wo_a_scale"] = quantize_o_projection_weight(wo_a)
-    values.update(wo_b=ob, wo_b_scale=obs)
-    end = prefix + query_width
-    positions = torch.arange(prefix, end).repeat(DECODE_BATCH)
-    requests = torch.arange(DECODE_BATCH).repeat_interleave(query_width)
-    cos, sin = precompute_rope_tables(end, compressed_attention=False)
-    values["rope_cos"] = cos[positions]
-    values["rope_sin"] = sin[positions]
-    values["window_slots"] = paged_slots(positions, requests, table)
-    visible_start = max(0, prefix - FLASH.sliding_window)
-    visible = torch.arange(visible_start, end).expand(DECODE_BATCH, -1)
-    owners = torch.arange(DECODE_BATCH).unsqueeze(1).expand_as(visible)
-    shared_slots = paged_slots(visible.flatten(), owners.flatten(), table)
-    shared_indices = shared_slots.reshape_as(visible).to(torch.int32)
-    indices = torch.full((active, DSPARK_SWA_INDEX_WIDTH), -1, dtype=torch.int32)
-    indices[:, :visible.shape[1]] = shared_indices.repeat_interleave(query_width, dim=0)
-    values["window_indices"] = indices
-    for name in ("rope_cos", "rope_sin", "window_slots", "window_indices"):
-        current = values[name]
-        fill = -1 if name in ("window_slots", "window_indices") else 0
-        padded = torch.full((MOE_TOKENS, *current.shape[1:]), fill, dtype=current.dtype)
-        padded[:active] = current
-        values[name] = padded
-    values["window_cache"] = pack_quantized_cache(cache, cache_scale)
-    specs = [TensorSpec(name, list(value.shape), value.dtype, init_value=value) for name, value in values.items()]
-    specs.append(TensorSpec("attention_pre_mix", [MOE_TOKENS, HC_MULT], torch.float32))
-    specs.append(TensorSpec("attention_hidden", [MOE_TOKENS, HC_MULT, D], torch.float32))
-    specs.append(ScalarSpec("num_tokens", torch.int32, active, compile_runtime=True))
-    by_name = {spec.name: spec for spec in specs}
-    return [by_name[name] for name in param_names] if param_names is not None else specs
 
 
 if __name__ == "__main__":

@@ -416,7 +416,8 @@ def deepseek_select_attention(
 ):
     active = pl.cast(num_tokens, pl.INT64)
     native_sorted = pl.cast(sorted_index, pl.INT64)
-    with pl.spmd(64, name_hint="qli_deepseek_attention_select"):
+    workers = pl.max(1, pl.min(pl.tensor.dim(scores, 0), pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="qli_deepseek_attention_select"):
         _deepseek_select(
             scores, lengths, table, request_ids, physical,
             ATTENTION, active, native_sorted, page_rows,
@@ -475,7 +476,8 @@ def deepseek_select_pool(
     num_tokens: pl.Scalar[pl.INT32],
 ):
     active = pl.cast(num_tokens, pl.INT64)
-    with pl.spmd(64, name_hint="qli_deepseek_pool_select"):
+    workers = pl.max(1, pl.min(pl.tensor.dim(block_scores, 0), pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="qli_deepseek_pool_select"):
         pool_ids = _rank_truncated_pool(block_scores, token_lengths, pool_ids, POOL, active)
     _publish_pool_rows(token_lengths, pool_ids, pool_counts, num_tokens, True)
 

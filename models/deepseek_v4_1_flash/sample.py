@@ -1607,30 +1607,32 @@ def dspark_rejection_sample(
     return sampled_ids
 
 
-def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixture=False):
+def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixture=False, rows=SAMPLE_ROWS):
     import torch
 
     from golden import TensorSpec
 
+    if rows <= 0 or (dspark_fixture and rows % DECODE_SEQ):
+        raise ValueError("Sampling needs positive rows and complete requests for the DSpark fixture")
     rng_fixture = (
-        SAMPLE_ROWS >= 16 and not dspark_fixture
+        rows >= 16 and not dspark_fixture
         and temperature is None and top_k is None and top_p is None
     )
 
     def init_logits():
         generator = torch.Generator().manual_seed(20260821)
-        logits = torch.randn(SAMPLE_ROWS, VOCAB, generator=generator, dtype=torch.float32)
+        logits = torch.randn(rows, VOCAB, generator=generator, dtype=torch.float32)
         logits[0, 7] = 20.0
-        if SAMPLE_ROWS > 2:
+        if rows > 2:
             logits[2].zero_()
-        if SAMPLE_ROWS > 3:
+        if rows > 3:
             logits[3].fill_(-1.0)
             logits[3, [17, 60000, VOCAB - 1]] = 1.0
-        if SAMPLE_ROWS > 4:
+        if rows > 4:
             logits[4, 42] = 20.0
-        if SAMPLE_ROWS > 5:
+        if rows > 5:
             logits[5, 0:1200] = 10.0
-        if SAMPLE_ROWS > 6:
+        if rows > 6:
             logits[6] = torch.linspace(-1e-10, 1e-10, VOCAB)
             logits[6, 0] = 1.0
         if rng_fixture:
@@ -1640,8 +1642,8 @@ def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixtu
         return logits
 
     def repeat_rows(values, dtype):
-        repeats = (SAMPLE_ROWS + len(values) - 1) // len(values)
-        return torch.tensor(values, dtype=dtype).repeat(repeats)[:SAMPLE_ROWS]
+        repeats = (rows + len(values) - 1) // len(values)
+        return torch.tensor(values, dtype=dtype).repeat(repeats)[:rows]
 
     temperatures = temperature
     top_ks = top_k
@@ -1655,16 +1657,16 @@ def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixtu
     if top_ps is None:
         top_ps = repeat_rows([1.0, 0.9, 0.95, 0.5, 1.0, 0.99, 0.8, 0.999], torch.float32)
     if dspark_fixture:
-        batch = SAMPLE_ROWS // DECODE_SEQ
+        batch = rows // DECODE_SEQ
         seeds = torch.arange(batch, dtype=torch.int64).repeat_interleave(DECODE_SEQ)
         temperatures = torch.where(seeds % 2 == 0, 0.7, 0.0)
         positions = torch.arange(DECODE_SEQ, dtype=torch.int32).repeat(batch)
         top_ks = -1
         top_ps = 1.0
 
-    temperatures = torch.as_tensor(temperatures, dtype=torch.float32).expand(SAMPLE_ROWS).clone()
-    top_ks = torch.as_tensor(top_ks, dtype=torch.int32).expand(SAMPLE_ROWS).clone()
-    top_ps = torch.as_tensor(top_ps, dtype=torch.float32).expand(SAMPLE_ROWS).clone()
+    temperatures = torch.as_tensor(temperatures, dtype=torch.float32).expand(rows).clone()
+    top_ks = torch.as_tensor(top_ks, dtype=torch.int32).expand(rows).clone()
+    top_ps = torch.as_tensor(top_ps, dtype=torch.float32).expand(rows).clone()
     if rng_fixture:
         # Keep the candidate order constant while varying the seed,
         # position, and probability of the two nonzero fixed-point masses.
@@ -1678,13 +1680,13 @@ def build_tensor_specs(temperature=None, top_k=None, top_p=None, *, dspark_fixtu
     top_ps[low_temperature] = 1.0
 
     return [
-        TensorSpec("logits", [SAMPLE_ROWS, VOCAB], torch.float32, init_value=init_logits),
-        TensorSpec("temperatures", [SAMPLE_ROWS], torch.float32, init_value=temperatures),
-        TensorSpec("top_ks", [SAMPLE_ROWS], torch.int32, init_value=top_ks),
-        TensorSpec("top_ps", [SAMPLE_ROWS], torch.float32, init_value=top_ps),
-        TensorSpec("seeds", [SAMPLE_ROWS], torch.int64, init_value=seeds),
-        TensorSpec("positions", [SAMPLE_ROWS], torch.int32, init_value=positions),
-        TensorSpec("sampled_ids", [SAMPLE_ROWS, SAMPLED_IDS_PAD], torch.int32),
+        TensorSpec("logits", [rows, VOCAB], torch.float32, init_value=init_logits),
+        TensorSpec("temperatures", [rows], torch.float32, init_value=temperatures),
+        TensorSpec("top_ks", [rows], torch.int32, init_value=top_ks),
+        TensorSpec("top_ps", [rows], torch.float32, init_value=top_ps),
+        TensorSpec("seeds", [rows], torch.int64, init_value=seeds),
+        TensorSpec("positions", [rows], torch.int32, init_value=positions),
+        TensorSpec("sampled_ids", [rows, SAMPLED_IDS_PAD], torch.int32),
     ]
 
 
@@ -1832,18 +1834,25 @@ def rejection_sample_test(
                                    positions, token_pool, index_pool, prob_pool, sampled_ids, lm_head_logits=False)
 
 
-def build_rejection_specs():
+def build_rejection_specs(*, submitted_requests=None):
     """Cover accepted, corrected, bonus and inactive rows with deterministic candidate distributions."""
     import torch
     from golden import TensorSpec
 
+    if submitted_requests is not None and not 0 <= submitted_requests <= DECODE_BATCH:
+        raise ValueError(f"submitted_requests must be in [0, {DECODE_BATCH}]")
     rows = COMPACT_ROWS
     logits = torch.full((rows, VOCAB), -40.0)
     winners = torch.arange(rows) + 10000
     logits[torch.arange(rows), winners] = 10.0
     proposals = torch.full((rows, SAMPLED_IDS_PAD), -1, dtype=torch.int32)
     widths = torch.arange(DECODE_BATCH, dtype=torch.int32) % (DECODE_SEQ + 1)
-    if DECODE_BATCH > 64:
+    if submitted_requests is not None:
+        widths[submitted_requests:] = 0
+        # Expose the final submitted row even when the allocation needs multiple waves.
+        if submitted_requests:
+            widths[submitted_requests - 1] = DECODE_SEQ
+    elif DECODE_BATCH > 64:
         # Reversed slot assignment puts the last three proposal rows on request zero.
         widths[0] = DECODE_SEQ
     token_pool = torch.full((COMPACT_POOL_ROWS,), VOCAB - 1, dtype=torch.int32)

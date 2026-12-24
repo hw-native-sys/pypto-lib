@@ -70,19 +70,20 @@ def markov_gather_step0(
     embedding: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
     output: pl.Tensor[[DECODE_BATCH, MARKOV_RANK], pl.BF16],
 ):
-    """Parallel per-request initial Markov embedding lookup (1 AIV core per request)."""
-    with pl.spmd(DECODE_BATCH, name_hint="markov_gather_vector"):
-        row = pl.tile.get_block_idx()
-        stage = pl.tile.full([1, MARKOV_RANK], pl.BF16, 0)
-        idx = pl.read(initial, [0, row])
-        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
-        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
-        if idx >= 0 and idx < VOCAB:
-            stage = pl.tile.gather_row(stage, embedding, [0, 0], [idx, 0], [1, MARKOV_RANK])
-        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE3, 0)
-        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE3, 0)
-        output = pl.tile.store(stage, [row, 0], output, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-        pl.system.barrier(pipe=pl.PipeType.ALL)
+    """Gather the initial Markov embedding for each request."""
+    workers = pl.min(DECODE_BATCH, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="markov_gather_vector"):
+        for row in pl.range(pl.tile.get_block_idx(), DECODE_BATCH, pl.tile.get_block_num()):
+            stage = pl.tile.full([1, MARKOV_RANK], pl.BF16, 0)
+            idx = pl.read(initial, [0, row])
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+            if idx >= 0 and idx < VOCAB:
+                stage = pl.tile.gather_row(stage, embedding, [0, 0], [idx, 0], [1, MARKOV_RANK])
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE3, 0)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE3, 0)
+            output = pl.tile.store(stage, [row, 0], output, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+            pl.system.barrier(pipe=pl.PipeType.ALL)
     return output
 
 
@@ -99,7 +100,9 @@ def markov_w2(
     pl.static_assert(VOCAB % COMPACT_W2_N_TILE == 0, "VOCAB must be divisible by 256")
     pl.static_assert(MARKOV_RANK == 256, "MARKOV_RANK must be 256")
     total_panels = VOCAB // COMPACT_W2_N_TILE
-    with pl.spmd(COMPACT_AIC_WORKERS, name_hint="markov_w2_cube"):
+    workers = pl.min(COMPACT_AIC_WORKERS, pl.system.available_cluster_count())
+    with pl.spmd(workers, name_hint="markov_w2_cube"):
+        stride = pl.tile.get_block_num()
         worker = pl.tile.get_block_idx()
         output = pl.tensor.view(logits, [DECODE_BATCH, VOCAB], offsets=[step, 0], steps=[DSPARK_QUERY_WIDTH, 1])
         # Load activation once into L1 and pin all 4 K-chunks in L0A for the whole kernel.
@@ -133,13 +136,13 @@ def markov_w2(
         pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 0)
         pl.system.set_flag(pl.PipeType.FIX, pl.PipeType.M, 1)
 
-        n_panels = (total_panels - 1 - worker) // COMPACT_AIC_WORKERS + 1
+        n_panels = (total_panels - 1 - worker) // stride + 1
         for tick in pl.range(n_panels + COMPACT_W2_PREFETCH):
             if tick < n_panels:
                 write_slot = tick % COMPACT_W2_STAGES
                 if tick >= COMPACT_W2_STAGES:
                     pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, write_slot)
-                col_w = (worker + tick * COMPACT_AIC_WORKERS) * COMPACT_W2_N_TILE
+                col_w = (worker + tick * stride) * COMPACT_W2_N_TILE
                 b_in: pl.Tile[[COMPACT_W2_N_TILE, COMPACT_W2_K_TILE], pl.BF16, pl.MemRef("w2_b_l1", slots=COMPACT_W2_STAGES)[write_slot], pl.Mem.Mat] = pl.load(
                     weights, [col_w, 0], [COMPACT_W2_N_TILE, COMPACT_W2_K_TILE],
                     target_memory=pl.Mem.Mat, cache=weight_cache,
@@ -150,7 +153,7 @@ def markov_w2(
                 p = tick - COMPACT_W2_PREFETCH
                 read_slot = p % COMPACT_W2_STAGES
                 acc_slot = p % 2
-                col_r = (worker + p * COMPACT_AIC_WORKERS) * COMPACT_W2_N_TILE
+                col_r = (worker + p * stride) * COMPACT_W2_N_TILE
                 pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, read_slot)
                 b_read: pl.Tile[[COMPACT_W2_N_TILE, COMPACT_W2_K_TILE], pl.BF16, pl.MemRef("w2_b_l1", slots=COMPACT_W2_STAGES)[read_slot], pl.Mem.Mat] = pl.tile.create(
                     [COMPACT_W2_N_TILE, COMPACT_W2_K_TILE], pl.BF16, target_memory=pl.Mem.Mat,
@@ -238,115 +241,116 @@ def markov_confidence_all(
     inv_temperature: pl.Scalar[pl.FP32],
 ):
     """Compute all proposal confidences alongside the final W2 projection."""
-    with pl.spmd(DECODE_BATCH, name_hint="markov_confidence_vector"):
-        row = pl.tile.get_block_idx()
-        weight = pl.load(weights, [0, 0], [1, COMPACT_FEATURES], target_memory=pl.Mem.Vec)
-        stage = pl.tile.create([DSPARK_QUERY_WIDTH, COMPACT_FEATURES], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-        stage = pl.tile.gather_row(stage, hidden, [0, 0], [row * DSPARK_QUERY_WIDTH + 0, 0], [1, D])
-        stage = pl.tile.gather_row(stage, emb0, [0, D], [row, 0], [1, MARKOV_RANK])
-        stage = pl.tile.gather_row(stage, hidden, [1, 0], [row * DSPARK_QUERY_WIDTH + 1, 0], [1, D])
-        stage = pl.tile.gather_row(stage, emb1, [1, D], [row, 0], [1, MARKOV_RANK])
-        stage = pl.tile.gather_row(stage, hidden, [2, 0], [row * DSPARK_QUERY_WIDTH + 2, 0], [1, D])
-        stage = pl.tile.gather_row(stage, emb2, [2, D], [row, 0], [1, MARKOV_RANK])
-        if DSPARK_QUERY_WIDTH == 5:
-            stage = pl.tile.gather_row(stage, hidden, [3, 0], [row * DSPARK_QUERY_WIDTH + 3, 0], [1, D])
-            stage = pl.tile.gather_row(stage, emb3, [3, D], [row, 0], [1, MARKOV_RANK])
-            stage = pl.tile.gather_row(stage, hidden, [4, 0], [row * DSPARK_QUERY_WIDTH + 4, 0], [1, D])
-            stage = pl.tile.gather_row(stage, emb4, [4, D], [row, 0], [1, MARKOV_RANK])
-        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
-        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+    workers = pl.min(DECODE_BATCH, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="markov_confidence_vector"):
+        for row in pl.range(pl.tile.get_block_idx(), DECODE_BATCH, pl.tile.get_block_num()):
+            weight = pl.load(weights, [0, 0], [1, COMPACT_FEATURES], target_memory=pl.Mem.Vec)
+            stage = pl.tile.create([DSPARK_QUERY_WIDTH, COMPACT_FEATURES], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+            stage = pl.tile.gather_row(stage, hidden, [0, 0], [row * DSPARK_QUERY_WIDTH + 0, 0], [1, D])
+            stage = pl.tile.gather_row(stage, emb0, [0, D], [row, 0], [1, MARKOV_RANK])
+            stage = pl.tile.gather_row(stage, hidden, [1, 0], [row * DSPARK_QUERY_WIDTH + 1, 0], [1, D])
+            stage = pl.tile.gather_row(stage, emb1, [1, D], [row, 0], [1, MARKOV_RANK])
+            stage = pl.tile.gather_row(stage, hidden, [2, 0], [row * DSPARK_QUERY_WIDTH + 2, 0], [1, D])
+            stage = pl.tile.gather_row(stage, emb2, [2, D], [row, 0], [1, MARKOV_RANK])
+            if DSPARK_QUERY_WIDTH == 5:
+                stage = pl.tile.gather_row(stage, hidden, [3, 0], [row * DSPARK_QUERY_WIDTH + 3, 0], [1, D])
+                stage = pl.tile.gather_row(stage, emb3, [3, D], [row, 0], [1, MARKOV_RANK])
+                stage = pl.tile.gather_row(stage, hidden, [4, 0], [row * DSPARK_QUERY_WIDTH + 4, 0], [1, D])
+                stage = pl.tile.gather_row(stage, emb4, [4, D], [row, 0], [1, MARKOV_RANK])
+            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
 
-        scores = pl.tile.create([1, COMPACT_LANES_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-        weight_flat = pl.reshape(weight, [COMPACT_FEATURES])
-        stage_flat = pl.reshape(stage, [DSPARK_QUERY_WIDTH * COMPACT_FEATURES])
-        scores_flat = pl.reshape(scores, [COMPACT_LANES_TILE])
+            scores = pl.tile.create([1, COMPACT_LANES_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
+            weight_flat = pl.reshape(weight, [COMPACT_FEATURES])
+            stage_flat = pl.reshape(stage, [DSPARK_QUERY_WIDTH * COMPACT_FEATURES])
+            scores_flat = pl.reshape(scores, [COMPACT_LANES_TILE])
 
-        with pl.reg_scope():
-            full = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
-            zeros = pl.reg.broadcast(0.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
-            ones = pl.reg.broadcast(1.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
-            low = pl.reg.broadcast(-60.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
-            high = pl.reg.broadcast(60.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
-            inverse = pl.reg.broadcast(inv_temperature, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
-            if DSPARK_QUERY_WIDTH == 3:
-                for part, (a0, a1, a2) in pl.hardware_loop(COMPACT_FEATURES // COMPACT_LANES_TILE, init_values=(zeros, zeros, zeros)):
-                    col = part * COMPACT_LANES_TILE
-                    w = pl.reg.convert(pl.reg.load(weight_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x0 = pl.reg.convert(pl.reg.load(stage_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x1 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x2 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES * 2 + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    up0 = pl.reg.mula(a0, w, x0, full)
-                    up1 = pl.reg.mula(a1, w, x1, full)
-                    up2 = pl.reg.mula(a2, w, x2, full)
-                    sum0, sum1, sum2 = pl.yield_(up0, up1, up2)
-                reduced0 = pl.reg.reduce_sum(sum0, full, reassoc=True)
-                reduced1 = pl.reg.reduce_sum(sum1, full, reassoc=True)
-                reduced2 = pl.reg.reduce_sum(sum2, full, reassoc=True)
-                proposal_lanes = pl.reg.active_mask(DSPARK_QUERY_WIDTH, lanes=COMPACT_LANES_TILE)
-                lane_idx = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
-                is_lane0 = pl.reg.compares(lane_idx, pl.cast(0, pl.INT32), full, predicate="eq")
-                is_lane1 = pl.reg.compares(lane_idx, pl.cast(1, pl.INT32), full, predicate="eq")
-                total = pl.reg.group_broadcast(reduced2, lanes=COMPACT_LANES_TILE)
-                total = pl.reg.select(is_lane1, pl.reg.group_broadcast(reduced1, lanes=COMPACT_LANES_TILE), total)
-                total = pl.reg.select(is_lane0, pl.reg.group_broadcast(reduced0, lanes=COMPACT_LANES_TILE), total)
+            with pl.reg_scope():
+                full = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
+                zeros = pl.reg.broadcast(0.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                ones = pl.reg.broadcast(1.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                low = pl.reg.broadcast(-60.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                high = pl.reg.broadcast(60.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                inverse = pl.reg.broadcast(inv_temperature, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                if DSPARK_QUERY_WIDTH == 3:
+                    for part, (a0, a1, a2) in pl.hardware_loop(COMPACT_FEATURES // COMPACT_LANES_TILE, init_values=(zeros, zeros, zeros)):
+                        col = part * COMPACT_LANES_TILE
+                        w = pl.reg.convert(pl.reg.load(weight_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        x0 = pl.reg.convert(pl.reg.load(stage_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        x1 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        x2 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES * 2 + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        up0 = pl.reg.mula(a0, w, x0, full)
+                        up1 = pl.reg.mula(a1, w, x1, full)
+                        up2 = pl.reg.mula(a2, w, x2, full)
+                        sum0, sum1, sum2 = pl.yield_(up0, up1, up2)
+                    reduced0 = pl.reg.reduce_sum(sum0, full, reassoc=True)
+                    reduced1 = pl.reg.reduce_sum(sum1, full, reassoc=True)
+                    reduced2 = pl.reg.reduce_sum(sum2, full, reassoc=True)
+                    proposal_lanes = pl.reg.active_mask(DSPARK_QUERY_WIDTH, lanes=COMPACT_LANES_TILE)
+                    lane_idx = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                    is_lane0 = pl.reg.compares(lane_idx, pl.cast(0, pl.INT32), full, predicate="eq")
+                    is_lane1 = pl.reg.compares(lane_idx, pl.cast(1, pl.INT32), full, predicate="eq")
+                    total = pl.reg.group_broadcast(reduced2, lanes=COMPACT_LANES_TILE)
+                    total = pl.reg.select(is_lane1, pl.reg.group_broadcast(reduced1, lanes=COMPACT_LANES_TILE), total)
+                    total = pl.reg.select(is_lane0, pl.reg.group_broadcast(reduced0, lanes=COMPACT_LANES_TILE), total)
+                else:
+                    for part, (a0, a1, a2, a3, a4) in pl.hardware_loop(COMPACT_FEATURES // COMPACT_LANES_TILE, init_values=(zeros, zeros, zeros, zeros, zeros)):
+                        col = part * COMPACT_LANES_TILE
+                        w = pl.reg.convert(pl.reg.load(weight_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        x0 = pl.reg.convert(pl.reg.load(stage_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        x1 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        x2 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES * 2 + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        x3 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES * 3 + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        x4 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES * 4 + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        up0 = pl.reg.mula(a0, w, x0, full)
+                        up1 = pl.reg.mula(a1, w, x1, full)
+                        up2 = pl.reg.mula(a2, w, x2, full)
+                        up3 = pl.reg.mula(a3, w, x3, full)
+                        up4 = pl.reg.mula(a4, w, x4, full)
+                        sum0, sum1, sum2, sum3, sum4 = pl.yield_(up0, up1, up2, up3, up4)
+                    reduced0 = pl.reg.reduce_sum(sum0, full, reassoc=True)
+                    reduced1 = pl.reg.reduce_sum(sum1, full, reassoc=True)
+                    reduced2 = pl.reg.reduce_sum(sum2, full, reassoc=True)
+                    reduced3 = pl.reg.reduce_sum(sum3, full, reassoc=True)
+                    reduced4 = pl.reg.reduce_sum(sum4, full, reassoc=True)
+                    proposal_lanes = pl.reg.active_mask(DSPARK_QUERY_WIDTH, lanes=COMPACT_LANES_TILE)
+                    lane_idx = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                    is_lane0 = pl.reg.compares(lane_idx, pl.cast(0, pl.INT32), full, predicate="eq")
+                    is_lane1 = pl.reg.compares(lane_idx, pl.cast(1, pl.INT32), full, predicate="eq")
+                    is_lane2 = pl.reg.compares(lane_idx, pl.cast(2, pl.INT32), full, predicate="eq")
+                    is_lane3 = pl.reg.compares(lane_idx, pl.cast(3, pl.INT32), full, predicate="eq")
+                    total = pl.reg.group_broadcast(reduced4, lanes=COMPACT_LANES_TILE)
+                    total = pl.reg.select(is_lane3, pl.reg.group_broadcast(reduced3, lanes=COMPACT_LANES_TILE), total)
+                    total = pl.reg.select(is_lane2, pl.reg.group_broadcast(reduced2, lanes=COMPACT_LANES_TILE), total)
+                    total = pl.reg.select(is_lane1, pl.reg.group_broadcast(reduced1, lanes=COMPACT_LANES_TILE), total)
+                    total = pl.reg.select(is_lane0, pl.reg.group_broadcast(reduced0, lanes=COMPACT_LANES_TILE), total)
+                scaled = pl.reg.mul(total, inverse, proposal_lanes)
+                clamped = pl.reg.minimum(pl.reg.maximum(scaled, low, proposal_lanes), high, proposal_lanes)
+                exponential = pl.reg.exp(pl.reg.neg(clamped, proposal_lanes), proposal_lanes)
+                denom = pl.reg.add(exponential, ones, proposal_lanes)
+                reciprocal = pl.reg.div(ones, denom, proposal_lanes)
+                residual = pl.reg.mula(ones, pl.reg.neg(denom, proposal_lanes), reciprocal, proposal_lanes)
+                confidence = pl.reg.mula(reciprocal, reciprocal, residual, proposal_lanes)
+                _stored = pl.reg.store(scores_flat, 0, confidence, proposal_lanes)
+
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+            slot = pl.read(slots, [0, row])
+            stop = pl.read(stopped, [0, row])
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
+            live = pl.set_validshape(scores, 1, DSPARK_QUERY_WIDTH)
+            if slot > 0 and slot < COMPACT_POOL_SLOTS:
+                confidence_pool = pl.tile.store(live, [slot, 0], confidence_pool, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+            if stop != 0:
+                pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+                pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
+                cleared = pl.tile.full([1, COMPACT_ITEMS_TILE], pl.FP32, 0.0)
+                live_zero = pl.set_validshape(cleared, 1, DSPARK_QUERY_WIDTH)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
+                out = pl.tile.store(live_zero, [row, 0], out, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
             else:
-                for part, (a0, a1, a2, a3, a4) in pl.hardware_loop(COMPACT_FEATURES // COMPACT_LANES_TILE, init_values=(zeros, zeros, zeros, zeros, zeros)):
-                    col = part * COMPACT_LANES_TILE
-                    w = pl.reg.convert(pl.reg.load(weight_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x0 = pl.reg.convert(pl.reg.load(stage_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x1 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x2 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES * 2 + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x3 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES * 3 + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x4 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES * 4 + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    up0 = pl.reg.mula(a0, w, x0, full)
-                    up1 = pl.reg.mula(a1, w, x1, full)
-                    up2 = pl.reg.mula(a2, w, x2, full)
-                    up3 = pl.reg.mula(a3, w, x3, full)
-                    up4 = pl.reg.mula(a4, w, x4, full)
-                    sum0, sum1, sum2, sum3, sum4 = pl.yield_(up0, up1, up2, up3, up4)
-                reduced0 = pl.reg.reduce_sum(sum0, full, reassoc=True)
-                reduced1 = pl.reg.reduce_sum(sum1, full, reassoc=True)
-                reduced2 = pl.reg.reduce_sum(sum2, full, reassoc=True)
-                reduced3 = pl.reg.reduce_sum(sum3, full, reassoc=True)
-                reduced4 = pl.reg.reduce_sum(sum4, full, reassoc=True)
-                proposal_lanes = pl.reg.active_mask(DSPARK_QUERY_WIDTH, lanes=COMPACT_LANES_TILE)
-                lane_idx = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
-                is_lane0 = pl.reg.compares(lane_idx, pl.cast(0, pl.INT32), full, predicate="eq")
-                is_lane1 = pl.reg.compares(lane_idx, pl.cast(1, pl.INT32), full, predicate="eq")
-                is_lane2 = pl.reg.compares(lane_idx, pl.cast(2, pl.INT32), full, predicate="eq")
-                is_lane3 = pl.reg.compares(lane_idx, pl.cast(3, pl.INT32), full, predicate="eq")
-                total = pl.reg.group_broadcast(reduced4, lanes=COMPACT_LANES_TILE)
-                total = pl.reg.select(is_lane3, pl.reg.group_broadcast(reduced3, lanes=COMPACT_LANES_TILE), total)
-                total = pl.reg.select(is_lane2, pl.reg.group_broadcast(reduced2, lanes=COMPACT_LANES_TILE), total)
-                total = pl.reg.select(is_lane1, pl.reg.group_broadcast(reduced1, lanes=COMPACT_LANES_TILE), total)
-                total = pl.reg.select(is_lane0, pl.reg.group_broadcast(reduced0, lanes=COMPACT_LANES_TILE), total)
-            scaled = pl.reg.mul(total, inverse, proposal_lanes)
-            clamped = pl.reg.minimum(pl.reg.maximum(scaled, low, proposal_lanes), high, proposal_lanes)
-            exponential = pl.reg.exp(pl.reg.neg(clamped, proposal_lanes), proposal_lanes)
-            denom = pl.reg.add(exponential, ones, proposal_lanes)
-            reciprocal = pl.reg.div(ones, denom, proposal_lanes)
-            residual = pl.reg.mula(ones, pl.reg.neg(denom, proposal_lanes), reciprocal, proposal_lanes)
-            confidence = pl.reg.mula(reciprocal, reciprocal, residual, proposal_lanes)
-            _stored = pl.reg.store(scores_flat, 0, confidence, proposal_lanes)
-
-        pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-        slot = pl.read(slots, [0, row])
-        stop = pl.read(stopped, [0, row])
-        pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
-        live = pl.set_validshape(scores, 1, DSPARK_QUERY_WIDTH)
-        if slot > 0 and slot < COMPACT_POOL_SLOTS:
-            confidence_pool = pl.tile.store(live, [slot, 0], confidence_pool, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-        if stop != 0:
-            pl.system.set_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
-            pl.system.wait_flag(pl.PipeType.MTE3, pl.PipeType.V, 1)
-            cleared = pl.tile.full([1, COMPACT_ITEMS_TILE], pl.FP32, 0.0)
-            live_zero = pl.set_validshape(cleared, 1, DSPARK_QUERY_WIDTH)
-            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
-            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE3, 1)
-            out = pl.tile.store(live_zero, [row, 0], out, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-        else:
-            out = pl.tile.store(live, [row, 0], out, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-        pl.system.barrier(pipe=pl.PipeType.ALL)
+                out = pl.tile.store(live, [row, 0], out, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
+            pl.system.barrier(pipe=pl.PipeType.ALL)
     return out, confidence_pool
 
 
@@ -397,15 +401,17 @@ def _markov_sample_step(
     step: pl.constexpr,
 ):
     """Dispatch either 2-stage Split-N (B <= 16) or 1-stage fused sampling via markov_topk."""
+    workers = pl.min(DECODE_BATCH, pl.system.available_aiv_count())
     if SPLIT_N_SHARDS > 1:
-        with pl.spmd(DECODE_BATCH * SPLIT_N_SHARDS, name_hint="markov_topk_shard"):
+        shard_workers = pl.min(SHARD_BUF_ROWS, pl.system.available_aiv_count())
+        with pl.spmd(shard_workers, name_hint="markov_topk_shard"):
             markov_topk(
                 logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
                 draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids,
                 pl.cast(step, pl.INT64), pl.cast(SPLIT_N_SHARDS, pl.INT64), pl.cast(_MARKOV_MODE_SHARD, pl.INT64),
                 pl.cast(DSPARK_QUERY_WIDTH, pl.INT64),
             )
-        with pl.spmd(DECODE_BATCH, name_hint="markov_topk_merge_sample"):
+        with pl.spmd(workers, name_hint="markov_topk_merge_sample"):
             markov_topk(
                 logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
                 draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids,
@@ -413,7 +419,7 @@ def _markov_sample_step(
                 pl.cast(DSPARK_QUERY_WIDTH, pl.INT64),
             )
     else:
-        with pl.spmd(DECODE_BATCH, name_hint="markov_topk_sample"):
+        with pl.spmd(workers, name_hint="markov_topk_sample"):
             markov_topk(
                 logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
                 draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids,
@@ -528,12 +534,13 @@ def pad_proposal_hidden(
     copy_live: pl.constexpr,
 ):
     """Copy live rows when needed and initialize the padded proposal rows."""
-    with pl.spmd(pl.min(DECODE_BATCH * DSPARK_QUERY_WIDTH, 64), name_hint="compact_pad_hidden"):
+    workers = pl.min(DECODE_BATCH * DSPARK_QUERY_WIDTH, pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="compact_pad_hidden"):
         worker = pl.tile.get_block_idx()
         if not copy_live and worker == 0 and live_rows > 0:
             anchor = pl.load(hidden, [0, 0], [1, 32], target_memory=pl.Mem.Vec)
             hidden = pl.store(anchor, [0, 0], hidden)
-        for row in pl.range(worker, DECODE_BATCH * DSPARK_QUERY_WIDTH, pl.min(DECODE_BATCH * DSPARK_QUERY_WIDTH, 64)):
+        for row in pl.range(worker, DECODE_BATCH * DSPARK_QUERY_WIDTH, pl.tile.get_block_num()):
             if row < live_rows:
                 if copy_live:
                     source_row = pl.load(source, [row, 0], [1, D], target_memory=pl.Mem.Vec)

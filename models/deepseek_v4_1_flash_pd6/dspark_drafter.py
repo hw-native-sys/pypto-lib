@@ -42,6 +42,10 @@ from decode_moe import (
 from hc import hc_post, mega_mhc, hc_pre, mega_mhc_moe
 from qkv_proj_rope import NATIVE_WEIGHT_BYTES
 from dspark_attn import dspark_attn
+from models.deepseek_v4_1_flash.dspark_attn import (
+    PROJ_MAX_M_TILE, PROJ_N_TILE, QUANT_M_TILE, QUANT_K_TILE,
+    _pack_projection_scale, _project, dspark_proj_tiling as dspark_proj_tiling,
+)
 from qkv_proj_rope import PROJ_M_TILE as KV_M_TILE
 from qkv_proj_rope import WINDOW_ROW_TILE, WINDOW_HEAD_DIM, _window_transform, qkv_quant
 from models.deepseek_v4_1_flash.utils import forward_replay_weight_shapes
@@ -116,12 +120,6 @@ CONTEXT_DECODE_N_TILE = 64 if CONTEXT_DECODE_ROWS <= 64 else 128
 WINDOW_CONTEXT_SMALL_ROW_TILE = 2
 WINDOW_CONTEXT_ROW_TILE = 4
 CONTEXT_DECODE_PUBLISH_ROW_TILE = WINDOW_CONTEXT_SMALL_ROW_TILE if CONTEXT_DECODE_ROWS <= 128 else WINDOW_CONTEXT_ROW_TILE
-
-# Projection tiles.
-PROJ_MAX_M_TILE = 256
-PROJ_N_TILE = 160
-QUANT_M_TILE = 32
-QUANT_K_TILE = 1024
 
 
 MOE_WORKSPACE_BYTES, MOE_INPUT_PAYLOAD_OFFSET, MOE_INPUT_SCALE_OFFSET = workspace_layout(EP_SIZE, N_LOCAL_EXPERTS, MOE_TOKENS, TOPK, D, MOE_INTER)
@@ -204,35 +202,6 @@ def _quantize_payload(
     return payload
 
 
-@pl.jit.inline
-def _pack_projection_scale(
-    row_pairs: pl.Tile[[QUANT_M_TILE * QUANT_K_TILE // 64], pl.UINT16, pl.Mem.Vec],
-    pairs: pl.Tile[[QUANT_M_TILE * QUANT_K_TILE // 64], pl.UINT16, pl.Mem.Vec],
-):
-    with pl.reg_scope(auto_sync=False):
-        lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
-        full = pl.reg.full_mask(lanes=128)
-        row_id_zz = pl.reg.bitwise_and(lane, pl.reg.broadcast(15, lanes=128, dtype=pl.UINT16))
-        row_offset_zz = pl.reg.shift_lefts(row_id_zz, 4, full)
-        pair_zz = pl.reg.shift_rights(lane, 4, full)
-        gather_idx_zz = pl.reg.bitwise_or(row_offset_zz, pair_zz)
-        for panel in pl.unroll(2):
-            for group in pl.unroll(2):
-                gathered_zz = pl.reg.gather(row_pairs, gather_idx_zz, full, base_offset=panel * 256 + group * 8)
-                _out_zz = pl.reg.store(pairs, offset=panel * 256 + group * 128, value=gathered_zz)
-    # The returned byte vector is reshaped by the caller for its GM layout.
-    scale_bytes = pl.reinterpret_view(pairs, pl.UINT8, shape=[QUANT_M_TILE * QUANT_K_TILE // MX_GROUP])
-    return pl.reinterpret_view(scale_bytes, pl.FP8E8M0)
-
-
-def dspark_proj_tiling(rows: int) -> tuple[int, int, int, int]:
-    m_tile = min(PROJ_MAX_M_TILE, max(QUANT_M_TILE, 1 << (rows - 1).bit_length()))
-    mad_n_tile = 80 if m_tile == 256 else 160
-    n_pad_tile = (mad_n_tile + 31) // 32 * 32
-    scale_k_tile = 64 if m_tile == 256 else 392 if m_tile == 128 else 480
-    return m_tile, mad_n_tile, n_pad_tile, scale_k_tile
-
-
 @pl.jit.inline(auto_scope=False)
 def _quantize_context(
     target_hidden: pl.Tensor,
@@ -295,205 +264,6 @@ def _quantize_context(
 
 
 @pl.jit.inline(auto_scope=False)
-def _project(
-    M_TILE: pl.constexpr,
-    MAD_N: pl.constexpr,
-    N_PAD: pl.constexpr,
-    SCALE_K: pl.constexpr,
-    SINGLE_M: pl.constexpr,
-    payload: pl.Tensor,
-    scales: pl.Tensor,
-    main_proj_weight: pl.Tensor[[D, MAIN_IN], pl.FP8E4M3FN],
-    main_proj_scale: pl.Tensor,
-    projected: pl.Tensor,
-    padded_rows: pl.Scalar[pl.INDEX],
-    worker: pl.Scalar[pl.INDEX],
-):
-    weight_scale = pl.tensor.view(main_proj_scale, [MAIN_IN // MX_GROUP, D], layout=pl.MX_B_NN)
-    workers = pl.tile.get_block_num()
-    for column_tile in pl.range(worker, D // PROJ_N_TILE, workers):
-        col = column_tile * PROJ_N_TILE
-        row_extent = M_TILE
-        if not SINGLE_M:
-            row_extent = padded_rows
-        for row in pl.range(0, row_extent, M_TILE):
-            # Reinterpret a static M tile within the dynamic packed scale backing.
-            scale_window = pl.tensor.view(scales, [M_TILE // 16, 16 * (MAIN_IN // MX_GROUP)], offsets=[row // 16, 0])
-            activation_scale = pl.tensor.view(scale_window, [M_TILE, MAIN_IN // MX_GROUP], layout=pl.MX_A_ZZ)
-            acc0 = pl.set_validshape(pl.tile.create([M_TILE, N_PAD], dtype=pl.FP32, target_memory=pl.Mem.Acc), M_TILE, MAD_N)
-            if MAD_N == 80:
-                acc1 = pl.set_validshape(pl.tile.create([M_TILE, N_PAD], dtype=pl.FP32, target_memory=pl.Mem.Acc), M_TILE, MAD_N)
-            for e in pl.unroll(4):
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, e)
-            for e in pl.unroll(2):
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, e + 4)
-            for e in pl.unroll(2):
-                pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, e)
-            for chunk in pl.range((MAIN_IN // MX_GROUP + SCALE_K - 1) // SCALE_K):
-                sfslot = chunk % 2
-                sg = chunk * SCALE_K
-                live = pl.min(SCALE_K, MAIN_IN // MX_GROUP - sg)
-                group = chunk * (SCALE_K // 8)
-                slot = group % 4
-                k = group * 256
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, slot)
-                a_l1_first_write: pl.Tile[[M_TILE, 256], pl.FP8E4M3FN, pl.MemRef("a_l1", slots=4)[slot], pl.Mem.Mat] = pl.load(
-                    payload, [row, k], [M_TILE, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM
-                )
-                b_panel0_first_write: pl.Tile[[N_PAD, 256], pl.FP8E4M3FN, pl.MemRef("b_l1_0", slots=4)[slot], pl.Mem.Mat] = pl.load(
-                    main_proj_weight,
-                    [col, k],
-                    [N_PAD, 256],
-                    valid_shape=[MAD_N, 256],
-                    target_memory=pl.Mem.Mat,
-                    cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                )
-                if MAD_N == 80:
-                    b_panel1_first_write: pl.Tile[[N_PAD, 256], pl.FP8E4M3FN, pl.MemRef("b_l1_1", slots=4)[slot], pl.Mem.Mat] = pl.load(
-                        main_proj_weight,
-                        [col + 80, k],
-                        [N_PAD, 256],
-                        valid_shape=[MAD_N, 256],
-                        target_memory=pl.Mem.Mat,
-                        cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                    )
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, slot)
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, sfslot + 4)
-                sa_l1: pl.Tile[[M_TILE, SCALE_K], pl.FP8E8M0, pl.MemRef("a_s", slots=2)[sfslot], pl.Mem.Mat] = pl.load(
-                    activation_scale, [0, sg], [M_TILE, SCALE_K], valid_shape=[M_TILE, live], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM
-                )
-                sb_panel0: pl.Tile[[SCALE_K, N_PAD], pl.FP8E8M0, pl.MemRef("b_s0", slots=2)[sfslot], pl.Mem.Mat] = pl.load(
-                    weight_scale, [sg, col], [SCALE_K, N_PAD], valid_shape=[live, MAD_N], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP
-                )
-                if MAD_N == 80:
-                    sb_panel1: pl.Tile[[SCALE_K, N_PAD], pl.FP8E8M0, pl.MemRef("b_s1", slots=2)[sfslot], pl.Mem.Mat] = pl.load(
-                        weight_scale, [sg, col + 80], [SCALE_K, N_PAD], valid_shape=[live, MAD_N], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NOT_ALLOC_KEEP
-                    )
-                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, sfslot + 4)
-                for sub in pl.range(pl.min(SCALE_K // 8, MAIN_IN // 256 - chunk * (SCALE_K // 8))):
-                    group = chunk * (SCALE_K // 8) + sub
-                    slot = group % 4
-                    k = group * 256
-                    if sub > 0:
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, slot)
-                        a_l1_write: pl.Tile[[M_TILE, 256], pl.FP8E4M3FN, pl.MemRef("a_l1", slots=4)[slot], pl.Mem.Mat] = pl.load(
-                            payload, [row, k], [M_TILE, 256], target_memory=pl.Mem.Mat, cache=pl.CachePolicy.NORMAL_FIRST_VICTIM
-                        )
-                        b_panel0_write: pl.Tile[[N_PAD, 256], pl.FP8E4M3FN, pl.MemRef("b_l1_0", slots=4)[slot], pl.Mem.Mat] = pl.load(
-                            main_proj_weight,
-                            [col, k],
-                            [N_PAD, 256],
-                            valid_shape=[MAD_N, 256],
-                            target_memory=pl.Mem.Mat,
-                            cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                        )
-                        if MAD_N == 80:
-                            b_panel1_write: pl.Tile[[N_PAD, 256], pl.FP8E4M3FN, pl.MemRef("b_l1_1", slots=4)[slot], pl.Mem.Mat] = pl.load(
-                                main_proj_weight,
-                                [col + 80, k],
-                                [N_PAD, 256],
-                                valid_shape=[MAD_N, 256],
-                                target_memory=pl.Mem.Mat,
-                                cache=pl.CachePolicy.NOT_ALLOC_KEEP,
-                            )
-                        pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, slot)
-                    a_l1: pl.Tile[[M_TILE, 256], pl.FP8E4M3FN, pl.MemRef("a_l1", slots=4)[slot], pl.Mem.Mat] = pl.tile.create(
-                        [M_TILE, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                    )
-                    b_panel0: pl.Tile[[N_PAD, 256], pl.FP8E4M3FN, pl.MemRef("b_l1_0", slots=4)[slot], pl.Mem.Mat] = pl.tile.create(
-                        [N_PAD, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                    )
-                    b_panel0_read = pl.set_validshape(b_panel0, MAD_N, 256)
-                    if MAD_N == 80:
-                        b_panel1: pl.Tile[[N_PAD, 256], pl.FP8E4M3FN, pl.MemRef("b_l1_1", slots=4)[slot], pl.Mem.Mat] = pl.tile.create(
-                            [N_PAD, 256], dtype=pl.FP8E4M3FN, target_memory=pl.Mem.Mat,
-                        )
-                        b_panel1_read = pl.set_validshape(b_panel1, MAD_N, 256)
-                    pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, slot)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
-                    a0: pl.Tile[[M_TILE, 128], pl.FP8E4M3FN, pl.MemRef("a_l0_0"), pl.Mem.Left] = pl.tile.extract(
-                        a_l1, 0, 0, [M_TILE, 128], target_memory=pl.Mem.Left
-                    )
-                    b00: pl.Tile[[128, N_PAD], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(
-                        pl.tile.transpose_view(b_panel0_read), 0, 0, [128, N_PAD], target_memory=pl.Mem.Right
-                    )
-                    if sub == 0:
-                        pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, sfslot + 4)
-                    sa0: pl.Tile[[M_TILE, 4], pl.FP8E8M0, pl.MemRef("a_s_l0", slots=2)[0], pl.Mem.LeftScale] = pl.tile.extract(sa_l1, 0, sub * 8 + 0, [M_TILE, 4], target_memory=pl.Mem.LeftScale)
-                    sb00: pl.Tile[[4, N_PAD], pl.FP8E8M0, pl.MemRef("b_s_l0", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(
-                        sb_panel0, sub * 8 + 0, 0, [4, N_PAD], target_memory=pl.Mem.RightScale
-                    )
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0)
-                    if group == 0:
-                        acc0 = pl.matmul_mx(a0, sa0, b00, sb00, acc_phase=pl.AccPhase.Partial)
-                    else:
-                        acc0 = pl.matmul_mx_acc(acc0, a0, sa0, b00, sb00, acc_phase=pl.AccPhase.Partial)
-                    pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
-                    pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
-                    a1: pl.Tile[[M_TILE, 128], pl.FP8E4M3FN, pl.MemRef("a_l0_1"), pl.Mem.Left] = pl.tile.extract(
-                        a_l1, 0, 128, [M_TILE, 128], target_memory=pl.Mem.Left
-                    )
-                    b01: pl.Tile[[128, N_PAD], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(
-                        pl.tile.transpose_view(b_panel0_read), 128, 0, [128, N_PAD], target_memory=pl.Mem.Right
-                    )
-                    sa1: pl.Tile[[M_TILE, 4], pl.FP8E8M0, pl.MemRef("a_s_l0", slots=2)[1], pl.Mem.LeftScale] = pl.tile.extract(sa_l1, 0, sub * 8 + 4, [M_TILE, 4], target_memory=pl.Mem.LeftScale)
-                    sb01: pl.Tile[[4, N_PAD], pl.FP8E8M0, pl.MemRef("b_s_l0", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(
-                        sb_panel0, sub * 8 + 4, 0, [4, N_PAD], target_memory=pl.Mem.RightScale
-                    )
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1)
-                    pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1)
-                    if group == MAIN_IN // 256 - 1:
-                        acc0 = pl.matmul_mx_acc(acc0, a1, sa1, b01, sb01, acc_phase=pl.AccPhase.Final)
-                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
-                        projected = pl.store(acc0, [row, col], projected, st_phase=pl.STPhase.Final, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-                    else:
-                        acc0 = pl.matmul_mx_acc(acc0, a1, sa1, b01, sb01, acc_phase=pl.AccPhase.Partial)
-                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
-                    if MAD_N == 80:
-                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
-                        b10: pl.Tile[[128, N_PAD], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[0], pl.Mem.Right] = pl.tile.extract(
-                            pl.tile.transpose_view(b_panel1_read), 0, 0, [128, N_PAD], target_memory=pl.Mem.Right
-                        )
-                        sb10: pl.Tile[[4, N_PAD], pl.FP8E8M0, pl.MemRef("b_s_l0", slots=2)[0], pl.Mem.RightScale] = pl.tile.extract(
-                            sb_panel1, sub * 8 + 0, 0, [4, N_PAD], target_memory=pl.Mem.RightScale
-                        )
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 0)
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 0)
-                        if group == 0:
-                            acc1 = pl.matmul_mx(a0, sa0, b10, sb10, acc_phase=pl.AccPhase.Partial)
-                        else:
-                            acc1 = pl.matmul_mx_acc(acc1, a0, sa0, b10, sb10, acc_phase=pl.AccPhase.Partial)
-                        pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 0)
-                        pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
-                        b11: pl.Tile[[128, N_PAD], pl.FP8E4M3FN, pl.MemRef("b_l0", slots=2)[1], pl.Mem.Right] = pl.tile.extract(
-                            pl.tile.transpose_view(b_panel1_read), 128, 0, [128, N_PAD], target_memory=pl.Mem.Right
-                        )
-                        sb11: pl.Tile[[4, N_PAD], pl.FP8E8M0, pl.MemRef("b_s_l0", slots=2)[1], pl.Mem.RightScale] = pl.tile.extract(
-                            sb_panel1, sub * 8 + 4, 0, [4, N_PAD], target_memory=pl.Mem.RightScale
-                        )
-                        pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.M, 1)
-                        pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.M, 1)
-                        if group == MAIN_IN // 256 - 1:
-                            acc1 = pl.matmul_mx_acc(acc1, a1, sa1, b11, sb11, acc_phase=pl.AccPhase.Final)
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
-                            projected = pl.store(acc1, [row, col + 80], projected, st_phase=pl.STPhase.Final, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-                        else:
-                            acc1 = pl.matmul_mx_acc(acc1, a1, sa1, b11, sb11, acc_phase=pl.AccPhase.Partial)
-                            pl.system.set_flag(pl.PipeType.M, pl.PipeType.MTE1, 1)
-                    pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, slot)
-                pl.system.set_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, sfslot + 4)
-            for e in pl.unroll(4):
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, e)
-            for e in pl.unroll(2):
-                pl.system.wait_flag(pl.PipeType.MTE1, pl.PipeType.MTE2, e + 4)
-            for e in pl.unroll(2):
-                pl.system.wait_flag(pl.PipeType.M, pl.PipeType.MTE1, e)
-            pl.system.barrier(pipe=pl.PipeType.ALL)
-    return projected
-
-
-@pl.jit.inline(auto_scope=False)
 def dspark_proj(
     target_hidden: pl.Tensor[[T_DYN, MAIN_IN], pl.BF16],
     main_proj_weight: pl.Tensor[[D, MAIN_IN], pl.FP8E4M3FN],
@@ -512,7 +282,9 @@ def dspark_proj(
         padded_rows = (num_tokens + m_tile - 1) // m_tile * m_tile
     payload = pl.create_tensor([padded_rows, MAIN_IN], dtype=pl.FP8E4M3FN)
     scales = pl.create_tensor([padded_rows // 16, 16 * (MAIN_IN // MX_GROUP)], dtype=pl.FP8E8M0)
-    with pl.spmd(64, name_hint="dspark_quant"):
+    tasks = padded_rows // QUANT_M_TILE * (MAIN_IN // QUANT_K_TILE)
+    workers = pl.max(1, pl.min(tasks, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="dspark_quant"):
         worker = pl.tile.get_block_idx()
         _quantize_context(target_hidden, payload, scales, num_tokens, padded_rows, worker)
     with pl.spmd(pl.min(pl.system.available_cluster_count(), D // PROJ_N_TILE), name_hint="dspark_proj"):
@@ -567,36 +339,39 @@ def dspark_metadata(
     flat_generations = pl.reshape(generations, [1, DECODE_BATCH])
     flat_padded_ids = pl.reshape(padded_ids, [1, MOE_TOKENS])
     flat_indices = pl.reshape(padded_indices, [DSPARK_DRAFT_LAYERS * MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH])
-    for core in pl.spmd(64, name_hint="dspark_metadata"):
-        for start in pl.range(core * 64, proposal_rows, 64 * 64):
+    layer_requests = request_groups * DSPARK_DRAFT_LAYERS
+    workers = pl.min(layer_requests, pl.system.available_aiv_count())
+    for worker in pl.spmd(workers, name_hint="dspark_metadata"):
+        stride = pl.tile.get_block_num()
+        for start in pl.range(worker * 64, proposal_rows, stride * 64):
             columns = pl.tile.arange(pl.cast(start, pl.INT32), [1, 64], dtype=pl.INT32)
             mask = pl.tile.cmps(columns, pl.cast(query_rows, pl.INT32), cmp_type=2)
             row_ids = pl.tile.select(mask, columns, -1)
             valid = pl.min(64, proposal_rows - start)
             pl.store(pl.set_validshape(row_ids, 1, valid), [0, start], flat_proposal_rows)
 
-        if core == 0:
+        if worker == 0:
             offsets = pl.tile.full([1, (DECODE_BATCH + 7) // 8 * 8], pl.INT32, 0)
             stopped = pl.tile.full([1, (DECODE_BATCH + 31) // 32 * 32], pl.INT8, 0)
             pl.store(pl.set_validshape(offsets, 1, DECODE_BATCH), [0, 0], flat_offsets)
             pl.store(pl.set_validshape(stopped, 1, DECODE_BATCH), [0, 0], flat_stopped)
 
         # Per-request anchor and unique physical pool write slot.
-        if core < DECODE_BATCH:
+        for req in pl.range(worker, DECODE_BATCH, stride):
             request_slots = pl.load(flat_request_slots, [0, 0], [1, 64], [1, DECODE_BATCH], target_memory=pl.Mem.Vec)
             request_generations = pl.load(flat_generations, [0, 0], [1, 64], [1, DECODE_BATCH], target_memory=pl.Mem.Vec)
             request_slots_full = pl.tile.fillpad(request_slots, 0)
             request_generations_full = pl.tile.fillpad(request_generations, 0)
             request_slots_vec = pl.reshape(pl.set_validshape(request_slots_full, 1, 64), [64])
             request_generations_vec = pl.reshape(pl.set_validshape(request_generations_full, 1, 64), [64])
-            mk_request_slot = pl.tile.read(request_slots, [0, core])
+            mk_request_slot = pl.tile.read(request_slots, [0, req])
             mk_anchor = pl.cast(0, pl.INT64)
             mk_position = pl.cast(0, pl.INT32)
             mk_write_slot = pl.cast(0, pl.INT32)
 
             # Both slot-indexed ownership and request-indexed write admission.
             for kind in pl.range(2):
-                mk_slot = pl.cast(core, pl.INT32)
+                mk_slot = pl.cast(req, pl.INT32)
                 if kind == 1:
                     mk_slot = mk_request_slot
                 mk_owner = pl.cast(-1, pl.INT32)
@@ -629,10 +404,10 @@ def dspark_metadata(
                             owner_index = pl.tile.read(owner_tile, [0])
                             if owner_index < DECODE_BATCH:
                                 mk_owner = owner_index
-                        if kind == 1 and core < submitted_requests:
-                            mk_expected = pl.tile.read(request_generations, [0, core])
+                        if kind == 1 and req < submitted_requests:
+                            mk_expected = pl.tile.read(request_generations, [0, req])
                             if mk_generation == mk_expected:
-                                if mk_owner == core:
+                                if mk_owner == req:
                                     mk_write_slot = pl.cast(mk_slot + 1, pl.INT32)
                                 if mk_pos > 0 and mk_pos + DSPARK_QUERY_WIDTH <= rope_rows:
                                     mk_anchor = pl.read(state_tokens, [mk_slot, 0])
@@ -640,22 +415,22 @@ def dspark_metadata(
                 if kind == 0:
                     owner_element = pl.tile.create([1, 8], pl.INT32)
                     pl.tile.write(owner_element, [0, 0], mk_owner)
-                    pl.store(pl.set_validshape(owner_element, 1, 1), [0, core], flat_owners)
+                    pl.store(pl.set_validshape(owner_element, 1, 1), [0, req], flat_owners)
 
-            if core < batch:
+            if req < batch:
                 anchor_element = pl.tile.create([1, 4], pl.INT64)
                 pl.tile.write(anchor_element, [0, 0], mk_anchor)
-                pl.store(pl.set_validshape(anchor_element, 1, 1), [0, core], flat_anchor_ids)
+                pl.store(pl.set_validshape(anchor_element, 1, 1), [0, req], flat_anchor_ids)
                 position_element = pl.tile.create([1, 8], pl.INT32)
                 pl.tile.write(position_element, [0, 0], mk_position)
-                pl.store(pl.set_validshape(position_element, 1, 1), [0, core], flat_first_positions)
+                pl.store(pl.set_validshape(position_element, 1, 1), [0, req], flat_first_positions)
             initial_element = pl.tile.create([1, 8], pl.INT32)
             pl.tile.write(initial_element, [0, 0], pl.cast(mk_anchor, pl.INT32))
-            pl.store(pl.set_validshape(initial_element, 1, 1), [0, core], flat_initial)
+            pl.store(pl.set_validshape(initial_element, 1, 1), [0, req], flat_initial)
             slot_element = pl.tile.create([1, 8], pl.INT32)
             pl.tile.write(slot_element, [0, 0], mk_write_slot)
-            pl.store(pl.set_validshape(slot_element, 1, 1), [0, core], flat_write_slots)
-        for work in pl.range(core, request_groups * DSPARK_DRAFT_LAYERS, 64):
+            pl.store(pl.set_validshape(slot_element, 1, 1), [0, req], flat_write_slots)
+        for work in pl.range(worker, layer_requests, stride):
             layer = work % DSPARK_DRAFT_LAYERS
             request = work // DSPARK_DRAFT_LAYERS
             first = pl.cast(0, pl.INT32)
