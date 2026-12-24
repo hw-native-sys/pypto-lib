@@ -28,6 +28,7 @@ LABELS = {
     'node.scheduler_loop', 'node.complete', 'chip.run.claim_release', 'chip.run.validate',
     'chip.run.bind.compatibility', 'chip.run.bind.calendar.plan', 'chip.run.bind.calendar.assemble',
     'chip.run.bind.calendar.outer_seed', 'chip.run.bind.calendar.graph_seed',
+    'chip.spmd_read', 'chip.run.bind.calendar.layout',
 }
 SOURCES = LABELS | {
     'node.graph_build', 'node.submit', 'node.dispatch', 'node.frame_submit', 'chip.run.bind',

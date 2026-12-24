@@ -62,6 +62,20 @@ class OriginalTraceTests(unittest.TestCase):
             for name in ("name", "ph", "ts", "dur", "id", "bind_id"):
                 self.assertEqual(old.get(name), new.get(name))
 
+    def test_keep_spmd_and_calendar_layout_spans_without_native_attributes(self):
+        trace, _ = _capture()
+        labels = ("chip.spmd_read", "chip.run.bind.calendar.layout")
+        for index, label in enumerate(labels):
+            trace["traceEvents"].append(dict(
+                ph="X", name=label, pid=100, tid=102, ts=41, dur=0.75, id=f"host_block_{9000 + index}",
+                cat="host_operation", cname="cq_build_running",
+                args=dict(source_event_name=label, attrs="private", run_id=3),
+            ))
+        events = json.loads(original_accuracy(trace, DEVICES))["traceEvents"]
+        for event, label in zip(events[-2:], labels, strict=True):
+            self.assertEqual(event["name"], label)
+            self.assertEqual(event["args"], dict(source_event_name=label, run_id=3, rank=0))
+
     def test_reject_unknown_or_incomplete_events(self):
         for invalid in (dict(name="private"), dict(dur=float("nan")), dict(id="private")):
             trace, _ = _capture()
