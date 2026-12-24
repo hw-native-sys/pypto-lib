@@ -107,6 +107,7 @@ nav:
       - DeepSeek V4.1-Flash W8A8 (A3):
           - Model overview: models/deepseek_v4_1_flash_w8a8/index.md
       - GLM-5.3-Flash: models/glm5_3_flash/index.md
+      - Kimi K3.1 Pro (AttnRes): models/Kimi/index.md
       - Qwen3.8-27B (GDN):
           - Model overview: models/qwen3_8_27b_w8a8/index.md
           - Decode optimization: models/qwen3_8_27b_w8a8/optimization.md
