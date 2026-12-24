@@ -13,13 +13,24 @@ from pathlib import Path
 
 import pytest
 
-from models.qwen3_8_27b import config
-from models.qwen3_8_27b.serving_contract import QWEN3_8_27B_SERVING_CONTRACT as CONTRACT
+from models.qwen3_8_27b_w8a8 import config
+from models.qwen3_8_27b_w8a8.serving_contract import QWEN3_8_27B_SERVING_CONTRACT as CONTRACT
+from models.qwen3_8_27b_w8a8.serving_contract import make_serving_contract
 
 
 @pytest.mark.parametrize("num_tokens", [2048, 4096, 32768])
 def test_fused_prefill_accepts_complete_extents(num_tokens):
     CONTRACT.validate_prefill_tokens(num_tokens)
+
+
+def test_0_8b_packed_prefill_capacity():
+    contract = make_serving_contract(config.QWEN3_5_0_8B)
+    assert contract.max_prefill_tokens_per_request == 4096
+    for tokens in (2048, 4096):
+        contract.validate_prefill_tokens(tokens)
+    for tokens in (6144, 32768):
+        with pytest.raises(ValueError):
+            contract.validate_prefill_tokens(tokens)
 
 
 @pytest.mark.parametrize("num_tokens", [0, -1, 1, 2047, 2049, 32769, 34816])
