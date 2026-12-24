@@ -798,6 +798,7 @@ def l2_decode_fwd_dspark(
     attn_sink: pl.Tensor[[N_LAYERS * LOCAL_H], pl.FP32],
     wo_a: pl.Tensor[[N_LAYERS * LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
     wo_b: pl.Tensor[[N_LAYERS, LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
+    # Keep the ND inputs in the public ABI for existing Serving weight bindings.
     swa_wo_a: pl.Tensor[[SWA_LAYER_COUNT * LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16],
     swa_wo_b: pl.Tensor[[SWA_LAYER_COUNT, LOCAL_O_WIDTH, D], pl.BF16],
     freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_HALF], pl.FP32],
@@ -1057,7 +1058,7 @@ def l2_decode_fwd_dspark(
         engram_lookup, engram_wkv, engram_weight, engram_rotation,
         target_x_hc, target_pre_mix,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
-        wq_a, q_norm_weight, wq_b, wkv, kv_norm_weight, attn_sink, wo_a, wo_b, swa_wo_a, swa_wo_b,
+        wq_a, q_norm_weight, wq_b, wkv, kv_norm_weight, attn_sink, wo_a, wo_b,
         freqs_cos, freqs_sin, compressed_token_rope_cos, compressed_token_rope_sin,
         window_slots, window_indices, window_cache_pool, window_cache_scale_pool,
         compressed_cache_pool, compressed_cache_scale_pool,
