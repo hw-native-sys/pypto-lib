@@ -1222,6 +1222,7 @@ if __name__ == "__main__":
 
     parser = argparse.ArgumentParser(allow_abbrev=False, description="V4.1 DSpark non-causal SWA validation")
     parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
+    parser.add_argument("--decode-seq", type=int, default=DECODE_SEQ, help="Verification positions per request (K + 1)")
     parser.add_argument("-p", "--platform", dest="backend_type", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
     parser.add_argument("-d", "--device", type=int, default=0)

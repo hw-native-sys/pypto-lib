@@ -61,7 +61,7 @@ attention work across context-parallel ranks. MoE distributes experts across
 ranks in both phases, and the vocabulary projection can be sharded independently.
 
 [DSpark](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) uses a draft
-model to propose three or five tokens. The target model verifies the draft and applies
+model to propose one to seven tokens. The target model verifies the draft and applies
 rejection sampling.
 
 ### Static EPLB placement for decode
@@ -139,15 +139,20 @@ sampled IDs. The caller pads the LM-head row-index list with -1 to its aligned
 capacity. Select the rank-local request capacity with `--max-requests`; the
 LM-head row capacity is rounded up to a multiple of 16.
 
-Set `PYPTO_V41_DSPARK_K` before importing the model. An unset or empty
-value selects K=3.
-K=3 verifies one anchor and three proposals. K=5 verifies one anchor and
-five proposals. Use the same K for compilation and serving
-(`num_speculative_tokens`). Start a fresh process and rebuild the graph
-and recurrent state when changing K. Keep the two artifact directories separate.
+Set `PYPTO_V41_DSPARK_K` to the number of proposals per request before
+importing the model. K ranges from 1 to 7 and defaults to 3. The target
+verifies one anchor and K proposals. The equivalent `PYPTO_V41_DECODE_SEQ`
+or `--decode-seq` value is K + 1, from 2 to 8. Empty environment values
+are ignored. All explicit settings must agree.
+
+Use the same K for compilation and serving (`num_speculative_tokens`).
+Start a fresh process and rebuild the graph and recurrent state when
+changing K. Keep artifacts for different widths in separate directories.
+For K=5, the following commands select the same six-row graph.
 
 ```bash
 PYPTO_V41_DSPARK_K=5 python models/deepseek_v4_1_flash/decode_fwd_dspark.py --compile-only --active-requests 2
+python models/deepseek_v4_1_flash/decode_fwd_dspark.py --decode-seq 6 --compile-only --active-requests 2
 ```
 
 The batch capacity `B` is
