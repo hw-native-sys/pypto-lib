@@ -60,13 +60,13 @@ def _index(x, normalized, weights, rotate, scores):
 
 
 def _latent(latent, aux):
-    import torch_npu
-
-    kv, scales = torch_npu.npu_dynamic_block_quant(
-        latent, dst_type=FP8, row_block_size=1, col_block_size=128,
-    )
-    return torch.cat((kv.view(torch.uint8), aux.contiguous().view(torch.uint8),
-                      scales.view(torch.uint8)), dim=1)
+    # Pack the four FP32 descales explicitly. Each covers 128 latent
+    # channels and the 64 auxiliary channels stay in BF16.
+    groups = latent.float().reshape(-1, 4, 128)
+    scales = (groups.abs().amax(dim=-1) / 448.0).clamp_min(1.0e-30)
+    kv = (groups / scales.unsqueeze(-1)).clamp(-448, 448).to(FP8)
+    return torch.cat((kv.view(torch.uint8).flatten(1), aux.contiguous().view(torch.uint8),
+                      scales.contiguous().view(torch.uint8)), dim=1)
 
 
 def select(q, qs, scores, cache: Cache, step: Step):
@@ -87,8 +87,10 @@ def sparse_attention(query, cache: Cache, indices, step: Step):
     import torch_npu
 
     heads = query.size(1)
-    if heads == LOCAL:
-        query = F.pad(query, (0, 0, 0, 8 - LOCAL))
+    # The 950 CANN 9.3 sparse kernel accepts 8 or 128 heads but rejects
+    # unpadded groups of 6 and 96. Remove the extra lanes before V.
+    padded = 8 if heads == LOCAL else 128
+    query = F.pad(query, (0, 0, 0, padded - heads))
     kv = cache.kv.view(FP8)
     result = torch_npu.npu_kv_quant_sparse_flash_attention(
         query=query.contiguous(), key=kv, value=kv, sparse_indices=indices.contiguous(),
@@ -98,7 +100,7 @@ def sparse_attention(query, cache: Cache, indices, step: Step):
         block_table=step.table, sparse_block_size=1, layout_query="TND", layout_kv="PA_BSND",
         sparse_mode=3, attention_mode=2,
     )
-    return result[:, :heads, :]
+    return result[:, :heads, :].contiguous()
 
 
 class DSA:

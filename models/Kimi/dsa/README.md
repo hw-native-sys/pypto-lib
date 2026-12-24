@@ -20,8 +20,10 @@ The indexer maintains separate key and scale pages.
   [0, 3] and [1, 2]. Six attention heads are padded to eight for
   sparse attention. The inverse permutation restores token order.
 * `DSA.decode` processes eight positions per live request. It performs
-  projections and cache writes on the request owner with 96 heads,
-  then transposes packed value shards across the folded TP16 group.
+  projections and cache writes on the request owner with 96 heads.
+  Pad to 128 for the CANN 9.3 sparse operator and remove padding before
+  the value projection. Transpose the packed value shards across the
+  folded TP16 group.
   The gate input uses a separate TP16 AllGather. The CCE gate rounds
   sigmoid to BF16 before multiplication. The output projection in both
   phases ends with a TP16 ReduceScatter.
