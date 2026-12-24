@@ -245,7 +245,7 @@ MAX_DECODE_BATCH = 256
 DECODE_SEQ = 4
 DSPARK_SUPPORTED_K = (3, 5)
 _draft_width = os.environ.get("PYPTO_V41_DSPARK_K")
-if _draft_width is not None:
+if _draft_width not in (None, ""):
     if _draft_width not in tuple(map(str, DSPARK_SUPPORTED_K)):
         raise ValueError("PYPTO_V41_DSPARK_K must be 3 or 5")
     DECODE_SEQ = int(_draft_width) + 1

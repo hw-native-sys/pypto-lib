@@ -40,7 +40,7 @@ def read_config(monkeypatch):
     return read
 
 
-@pytest.mark.parametrize("k", [None, "3", "5"])
+@pytest.mark.parametrize("k", [None, "", "3", "5"])
 @pytest.mark.parametrize("batch", [1, 8, 10, 16, 64, 128, 256])
 def test_dspark_extents(read_config, k, batch):
     config = read_config(k, batch)
@@ -53,7 +53,7 @@ def test_dspark_extents(read_config, k, batch):
     assert config["DSPARK_DRAFT_LAYERS"] == 3
 
 
-@pytest.mark.parametrize("k", ["", "0", "4", "5.0", "05"])
+@pytest.mark.parametrize("k", [" ", "0", "4", "5.0", "05"])
 def test_invalid_width(read_config, k):
     with pytest.raises(ValueError, match="PYPTO_V41_DSPARK_K"):
         read_config(k, 16)

@@ -139,7 +139,8 @@ sampled IDs. The caller pads the LM-head row-index list with -1 to its aligned
 capacity. Select the rank-local request capacity with `--max-requests`; the
 LM-head row capacity is rounded up to a multiple of 16.
 
-Set `PYPTO_V41_DSPARK_K` before importing the model. The default is 3.
+Set `PYPTO_V41_DSPARK_K` before importing the model. An unset or empty
+value selects K=3.
 K=3 verifies one anchor and three proposals. K=5 verifies one anchor and
 five proposals. Use the same K for compilation and serving
 (`num_speculative_tokens`). Start a fresh process and rebuild the graph
