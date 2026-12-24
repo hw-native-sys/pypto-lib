@@ -50,24 +50,23 @@ template <int Height = M> __aicore__ inline void decay_b(__gm__ BF *out) {
 }
 
 // A lone wave can prefetch Wo while the Vector workers run.
-// Longer pipelines keep Wo resident between the last two outputs.
-constexpr int ONCols = 2 * D;
+// Longer pipelines reuse Wo throughout the output-only stages.
+constexpr int ONCols = Hidden / LastTiles;
+static_assert(Hidden == LastTiles * ONCols);
 __aicore__ inline void cache_weight(__gm__ BF *w, int tile) {
     copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)0, (__gm__ uint8_t *)(w + tile * ONCols * 16), 0, P / 16,
                              ONCols * 32, 0, 0, false, 0, Hidden * 32, ONCols * 32);
 }
 
-// Stream the final two output waves through a stationary Wo panel.
+// Stream the last output waves through a stationary Wo panel.
 // Each assigned worker owns all M tiles for its N panel in these waves.
-template <int Height>
+template <int Height, int Window = 4 * Height, bool Tail = false>
 __aicore__ inline void last_projection(__gm__ BF *x, __gm__ BF *w, __gm__ BF *out, int first, int count, int tile,
                                        bool fill) {
-    constexpr int Window = 2 * Wave * Height;
-    constexpr int N = ONCols, K = 64, Banks = 1024 / Height;
-    // A 256 by 256 FP32 result occupies all of L0C. Order reuse
-    // with the MAD and FIX unit flags when only one result fits.
-    constexpr bool Unit = Height == 256;
-    static_assert(Height == 128 || Height == 256);
+    static_assert(Window > 0);
+    constexpr int N = ONCols, K = 64, Banks = Height > 128 ? 4 : 8;
+    // Use the M/FIX unit flags when two FP32 accumulators do not fit.
+    constexpr bool Unit = Height > 128;
     static_assert(Wave == 2 && P % K == 0);
     static_assert((N * P + Height * K * Banks) * sizeof(BF) <= 512 * 1024);
     set_loop3_para(1);
@@ -78,7 +77,7 @@ __aicore__ inline void last_projection(__gm__ BF *x, __gm__ BF *w, __gm__ BF *ou
     for (int b = 0; b < 2; ++b)
         set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(b));
     for (int i = 0; i < count; ++i) {
-        int row = (first + i) * Height;
+        int row = (Tail ? first : first * Height) + i * Height;
         auto input = x + (row % Window) * P;
         auto c = (__cc__ float *)(uintptr_t)((Unit ? 0 : (i & 1) * Height * N * 4));
         for (int k = 0; k < P; k += K) {
@@ -133,12 +132,11 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
                                      __gm__ BF *expansion = nullptr, __gm__ BF *beta_weight = nullptr,
                                      __gm__ BF *beta_output = nullptr) {
     constexpr int K = N > 128 || Height > 128 ? 64 : 128;
-    // The 144-column bottleneck includes beta's padded 16-column panel.
-    // Three banks leave the top 192 KiB of L1 for the expansion weight.
-    constexpr bool Pair = N == D + 16;
-    constexpr int Step = 128, Banks = (Pair && Height == 256) ? 3 : 4;
-    static_assert(!Pair || Local);
-    constexpr bool Wide = Height == 256 && N == 256;
+    // Keep the two narrow projections together in L1. Three banks
+    // leave enough space for the subsequent expansion on tall tiles.
+    static_assert(N != D + 16 || Local);
+    constexpr int Step = 128, Banks = (N == D + 16 && Height == 256) ? 3 : 4;
+    constexpr bool Wide = Height == 256 && N >= 192;
     static_assert(Hidden % Step == 0 && Step % K == 0);
     static_assert(Banks * Step * (Height + N) * sizeof(BF) <= 512 * 1024);
     static_assert(2 * sizeof(BF) * K * (Height > N ? Height : N) <= 65536);
@@ -155,7 +153,7 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
         auto a = (__cbuf__ uint16_t *)(uintptr_t)(bank * Height * Step * 2);
         auto b = (__cbuf__ uint16_t *)(uintptr_t)((Banks * Height + bank * N) * Step * 2);
         wait_flag(PIPE_MTE1, PIPE_MTE2, wev);
-        if constexpr (Pair) {
+        if constexpr (N == D + 16) {
             copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)b, (__gm__ uint8_t *)(w + k * D), 0, Step / 16, D * 32, 0,
                                      0, false, 0, D * 32, N * 32);
             copy_gm_to_cbuf_align_v2((__cbuf__ uint8_t *)(b + D * 16), (__gm__ uint8_t *)(beta_weight + k * 16), 0,
@@ -208,7 +206,7 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
     if constexpr (!Wide)
         sync<PIPE_M, PIPE_FIX>();
     if constexpr (Local) {
-        if constexpr (Pair) {
+        if constexpr (N == D + 16) {
             constexpr uint64_t shape = (uint64_t(16) << 32) | (uint64_t(Height) << 16) | (uint64_t(16) << 4);
             constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
             constexpr uint64_t ctrl = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | Height;
@@ -235,15 +233,13 @@ __aicore__ inline void project_input(__gm__ BF *x, __gm__ BF *w, __gm__ T *out, 
         pipe_barrier(PIPE_ALL);
 }
 
-// Reuse one 128 x 768 activation tile across a strip of output columns.
+// Reuse a full activation tile across a strip of output columns.
 template <int Height = M>
 __aicore__ inline void output_strip(__gm__ BF *x, __gm__ BF *w, __gm__ BF *out, int start, int count) {
-    constexpr int N = 256, K = 64, Panel = 128;
-    constexpr int Banks = 512 / Height;
-    // A 256 by 256 FP32 result occupies all of L0C. Order reuse
-    // with the MAD and FIX unit flags when only one result fits.
-    constexpr bool Unit = Height == 256;
-    static_assert(Height == 128 || Height == 256);
+    constexpr int N = Hidden / OutputTiles, K = 64, Panel = 128;
+    static_assert(N * OutputTiles == Hidden);
+    constexpr int Banks = 1024 / Height;
+    static_assert(2 * Height * N * sizeof(float) <= 256 * 1024);
     static_assert(sizeof(BF) * (P * Height + Banks * Panel * N) <= 512 * 1024);
     static_assert(P % Panel == 0 && Panel % K == 0);
     auto a1 = (__cbuf__ uint16_t *)0;
@@ -253,11 +249,10 @@ __aicore__ inline void output_strip(__gm__ BF *x, __gm__ BF *w, __gm__ BF *out, 
         set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(b));
     for (int b = 0; b < 2; ++b) {
         set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(b));
-        if constexpr (!Unit)
-            set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(b));
+        set_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(b));
     }
     for (int tile = 0; tile < count; ++tile) {
-        auto c0 = (__cc__ float *)(uintptr_t)((Unit ? 0 : (tile & 1) * Height * N * 4));
+        auto c0 = (__cc__ float *)(uintptr_t)(((tile & 1) * Height * N * 4));
         auto publish = static_cast<event_t>(tile & 1);
         for (int k = 0; k < P; k += Panel) {
             int bank = (tile * (P / Panel) + k / Panel) % Banks;
@@ -285,29 +280,24 @@ __aicore__ inline void output_strip(__gm__ BF *x, __gm__ BF *w, __gm__ BF *out, 
                     set_flag(PIPE_MTE1, PIPE_MTE2, ev);
                 set_flag(PIPE_MTE1, PIPE_M, id);
                 wait_flag(PIPE_MTE1, PIPE_M, id);
-                if (!Unit && k + j == 0)
+                if (k + j == 0)
                     wait_flag(PIPE_FIX, PIPE_M, publish);
-                mad(c0, (__ca__ BF *)a0, (__cb__ BF *)b0, Height, K, N, Unit ? (k + j + K == P ? 3 : 2) : 0, false,
-                    false, k + j == 0);
+                mad(c0, (__ca__ BF *)a0, (__cb__ BF *)b0, Height, K, N, 0, false, false, k + j == 0);
                 set_flag(PIPE_M, PIPE_MTE1, id);
             }
         }
-        if constexpr (!Unit)
-            sync<PIPE_M, PIPE_FIX>();
+        sync<PIPE_M, PIPE_FIX>();
         constexpr uint64_t shape = (uint64_t(Hidden) << 32) | (uint64_t(Height) << 16) | (uint64_t(N) << 4);
         constexpr uint64_t mode = uint64_t(QuantMode_t::F322BF16);
-        constexpr uint64_t ctrl =
-            (1ULL << 43) | (Unit ? (3ULL << 32) : 0) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | Height;
+        constexpr uint64_t ctrl = (1ULL << 43) | ((mode & 31) << 34) | (((mode >> 5) & 1) << 29) | Height;
         copy_matrix_cc_to_gm(out + (start + tile) * N, c0, shape, ctrl);
-        if constexpr (!Unit)
-            set_flag(PIPE_FIX, PIPE_M, publish);
+        set_flag(PIPE_FIX, PIPE_M, publish);
     }
     for (int b = 0; b < Banks; ++b)
         wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(b));
     for (int b = 0; b < 2; ++b) {
         wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(b));
-        if constexpr (!Unit)
-            wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(b));
+        wait_flag(PIPE_FIX, PIPE_M, static_cast<event_t>(b));
     }
     pipe_barrier(PIPE_ALL);
 }
