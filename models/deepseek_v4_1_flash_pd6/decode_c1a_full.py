@@ -332,7 +332,7 @@ def golden_c1a(tensors, mode="full", *, qa_scale_alg=0, input_scale_alg=0):
     from quant import quantize_mxfp4_cache, quantize_mxfp8_cache
     from quant import _publish_quantized_cache
 
-    from hc import golden_hc_mixes, golden_hc_collapse, golden_hc_norm, golden_hc_post
+    from models.deepseek_v4_1_flash.hc import golden_hc_mixes, golden_mega_hc_collapse, golden_hc_norm, golden_hc_post
 
     a = dict(tensors)
     a["window_cache"], a["window_cache_scale"] = unpack_quantized_cache(tensors["window_cache"], False, head_dim=tensors["kv_norm_weight"].numel())
@@ -341,7 +341,7 @@ def golden_c1a(tensors, mode="full", *, qa_scale_alg=0, input_scale_alg=0):
     next_pre_mix, post_mix, residual_mix = golden_hc_mixes(
         x_hc, a["hc_attn_fn"], a["hc_attn_scale"], a["hc_attn_base"],
     )
-    attention_input = golden_hc_collapse(x_hc, a["pre_mix"], fused=True).to(torch.bfloat16)
+    attention_input = golden_mega_hc_collapse(x_hc, a["pre_mix"])
     x = golden_hc_norm(attention_input, a["attn_norm_weight"])
     a["x"] = x
     q, kv, qr = golden_qkv_proj_rope(
