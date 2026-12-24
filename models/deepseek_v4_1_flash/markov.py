@@ -55,9 +55,11 @@ COMPACT_FEATURES = D + MARKOV_RANK
 COMPACT_LANES_TILE = 64
 COMPACT_ITEMS_TILE = 8
 
-# Split-N TopK saturates all 64 AIVs at small DECODE_BATCH (strict net win for B <= 16).
+# The Markov CDF consumes TopK candidates in shard order. Keep the four
+# EP8/TP1/K5 vocabulary partitions stable across small decode capacities.
 if DECODE_BATCH <= 16:
-    SPLIT_N_SHARDS = min(8, max(1, COMPACT_AIV_WORKERS // DECODE_BATCH))
+    shard_limit = 4 if (EP_SIZE, LM_HEAD_TP_SIZE, DSPARK_QUERY_WIDTH) == (8, 1, 5) else 8
+    SPLIT_N_SHARDS = min(shard_limit, max(1, COMPACT_AIV_WORKERS // DECODE_BATCH))
     while 64 % SPLIT_N_SHARDS != 0:
         SPLIT_N_SHARDS -= 1
 else:
