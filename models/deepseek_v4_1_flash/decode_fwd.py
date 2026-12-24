@@ -330,7 +330,7 @@ def decode_encoder(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     moe_workspace: pld.DistributedTensor,
     local_moe_tokens: pl.Scalar[pl.INT32],
-    attention_count: pl.Scalar[pl.INT32],
+    local_attn_tokens: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
     wo_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // 64), D], pl.INT16],
     routed_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (N_LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0],
@@ -341,10 +341,9 @@ def decode_encoder(
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     eplb_l2p: pl.Tensor,
     eplb_rc: pl.Tensor,
+    max_token: pl.Scalar[pl.INDEX],
     use_eplb: pl.constexpr = False,
 ):
-    """Read launch capacity from the packed input for existing EPLB compositions."""
-    max_token = pl.tensor.dim(x_hc, 0)
     result = _decode_encoder_impl(
         engram_ids, engram_payload, engram_ids, engram_ids, engram_ids, engram_ids, False, engram_wkv,
         engram_wkv_scale, engram_weight, wqkv, wqkv_indexed, x_hc, pre_mix, hc_attn_fn, hc_attn_scale,
@@ -355,7 +354,7 @@ def decode_encoder(
         c1a_compressor_wkv, query_start_loc, state_block_table, state_cache_pool, compressor_norm_weight,
         c2a_compressed_slots, index_wk, index_norm_weight, index_weights_proj, hc_ffn_fn, hc_ffn_scale,
         hc_ffn_base, ffn_norm_weight, gate_weight, correction_bias, routed_w1, routed_w2, routed_w3, shared_w1,
-        shared_w2, shared_w3, moe_workspace, local_moe_tokens, attention_count, rank, wo_b_scale, routed_w1_scale,
+        shared_w2, shared_w3, moe_workspace, local_moe_tokens, local_attn_tokens, rank, wo_b_scale, routed_w1_scale,
         routed_w2_scale, routed_w3_scale, shared_w1_scale, shared_w2_scale, shared_w3_scale, eplb_l2p, eplb_rc, max_token,
         use_eplb=use_eplb,
     )
@@ -1058,7 +1057,7 @@ def decode_fwd(
     shared_w3: pl.Tensor[[WEIGHT_BANK_SIZE, D, MOE_INTER], pl.FP8E4M3FN],
     moe_workspace: pld.DistributedTensor,
     local_moe_tokens: pl.Scalar[pl.INT32],
-    attention_count: pl.Scalar[pl.INT32],
+    local_attn_tokens: pl.Scalar[pl.INT32],
     rank: pl.Scalar[pl.INT32],
     wo_b_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (LOCAL_O_WIDTH // 64), D], pl.INT16],
     routed_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (N_LOCAL_EXPERTS * (D // MX_GROUP)), MOE_INTER], pl.FP8E8M0],
@@ -1069,10 +1068,9 @@ def decode_fwd(
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     eplb_l2p: pl.Tensor,
     eplb_rc: pl.Tensor,
+    max_token: pl.Scalar[pl.INDEX],
     use_eplb: pl.constexpr = False,
 ):
-    """Read launch capacity from the packed input for existing EPLB compositions."""
-    max_token = pl.tensor.dim(x_hc, 0)
     result, mix = _decode_fwd_impl(
         engram_ids, engram_payload, engram_ids, engram_ids, engram_ids, engram_ids, False, engram_wkv,
         engram_wkv_scale, engram_weight, wqkv, wqkv_indexed, x_hc, pre_mix, dspark_target_hidden, hc_attn_fn,
@@ -1083,7 +1081,7 @@ def decode_fwd(
         state_block_table, state_cache_pool, compressor_norm_weight, c2a_compressed_slots, c1a_compressed_slots,
         index_wk, index_norm_weight, index_weights_proj, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight,
         gate_weight, correction_bias, routed_w1, routed_w2, routed_w3, shared_w1, shared_w2, shared_w3,
-        moe_workspace, local_moe_tokens, attention_count, rank, wo_b_scale, routed_w1_scale, routed_w2_scale,
+        moe_workspace, local_moe_tokens, local_attn_tokens, rank, wo_b_scale, routed_w1_scale, routed_w2_scale,
         routed_w3_scale, shared_w1_scale, shared_w2_scale, shared_w3_scale, eplb_l2p, eplb_rc, max_token, use_eplb=use_eplb,
     )
     return result, mix
@@ -1317,8 +1315,7 @@ def l2_decode_fwd(
     pre_mix = pl.reshape(pre_mix, [MOE_TOKENS, HC_MULT])
     window_indices = pl.reshape(window_indices, [MOE_TOKENS, BLOCK_SIZE])
     decode_fwd(
-        engram_ids, engram_payload,
-        engram_wkv, engram_wkv_scale, engram_weight,
+        engram_ids, engram_payload, engram_wkv, engram_wkv_scale, engram_weight,
         wqkv, wqkv_indexed,
         x_hc, pre_mix, dspark_target_hidden,
         hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
@@ -1340,7 +1337,7 @@ def l2_decode_fwd(
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
         # MoE graphs capture both EPLB placeholders. Keep the host token count out of device inputs.
-        position_ids, position_ids, use_eplb=False,
+        position_ids, position_ids, pl.tensor.dim(x_hc, 0), use_eplb=False,
     )
 
 

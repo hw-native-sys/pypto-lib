@@ -217,9 +217,7 @@ LM-head TP1, 16 request slots, four rows per slot and three draft layers.
 PROGRAM reads the count vectors on the host and passes each rank's live
 attention and MoE token counts to L2. The TP1 KERNEL accepts these counts
 directly. Both use fixed launch capacities. PROGRAM retains its sharded
-Engram windows. Existing packed EPLB compositions can still call
-`_decode_fwd_dspark_body` with the same argument order. Its `group_rows`
-argument is retained for compatibility and no longer sizes the LM heads.
+Engram windows. Both L2 entries disable EPLB and forced acceptance.
 
 Prepare the HBG kernel on the host in an environment with PyPTO, Simpler,
 PTOAS and the A5 toolchain. Run each specialization in a fresh process from
