@@ -61,8 +61,11 @@ npu-smi info
 The toolkit is what PyPTO-Lib builds against, and a plain user can install it.
 Download `Ascend-cann-toolkit_<version>_linux-<arch>.run` from the
 [community release page](https://www.hiascend.com/developer/download/community/result?module=cann),
-matching the driver above (`cat /usr/local/Ascend/driver/version.info`); device
-runs in this repository currently use CANN 9.0.0.
+matching the driver above (`cat /usr/local/Ascend/driver/version.info`).
+We recommend the following CANN versions for each target platform.
+
+- **A2/A3** — CANN 9.0.0
+- **A5** — CANN 9.3.0
 
 ```bash
 # Packages the .run installer checks for
@@ -194,7 +197,10 @@ Then proceed to [Run your first kernel](first-kernel.md).
 | `ModuleNotFoundError: golden` | Run from the repository root and export that root in `PYTHONPATH`. |
 | `ModuleNotFoundError: pypto` | Activate the intended environment and reinstall the selected PyPTO checkout. |
 | `RuntimeError: pybind11 pip package not found`, from a `pypto` under `$CANN_ROOT/python/site-packages` | CANN 9.2 and newer ship their own `pypto`, and `set_env.sh` puts that directory on `PYTHONPATH` ahead of your environment. Check with `python -c 'import pypto; print(pypto.__file__)'`, then put your own `site-packages` first on `PYTHONPATH` — the selected checkout is the only `pypto` this repository builds against. |
+| The device smoke test loads CANN's `pypto` again | With the PyPTO venv active, run `pypto_site=$(python -c 'import sysconfig; print(sysconfig.get_path("purelib"))')` and `export PYTHONPATH="$pypto_site:$PYTHONPATH"` after each `source "$CANN_ROOT/set_env.sh"`. Retry just the `python` command in the same shell. |
+| The PTOAS wheel loads CANN's `ptoas` even with `PTOAS_ROOT` set | Use the same CPython major and minor version in both venvs. After sourcing CANN, set `pypto_site` as above and `ptoas_site=$("$PTOAS_ROOT/bin/python" -c 'import sysconfig; print(sysconfig.get_path("purelib"))')`. Use `export PYTHONPATH="$pypto_site:$ptoas_site:$PYTHONPATH"` instead of the PyPTO-only export. |
 | PTOAS cannot be found | `PTOAS_ROOT` must be exported and hold `ptoas.sh` (bundle) or `bin/ptoas` (wheel venv). |
 | The first device build stalls on a `git clone` | It is fetching pto-isa. On a blocked network, seed the checkout the error names, or symlink an existing clone. |
 | Simulator compilation cannot find `g++-15` | Install GCC 15, or provide `gcc-15` / `g++-15` wrappers for the active compiler. |
+| `A5 onboard build requires CANN HCCL channel-config APIs` | If you only need A2/A3, explicitly select `build_package_a2a3` to avoid building A5. For A5, older CANN versions may lack `HcclChannelAcquireWithConfig`. Repeat the [CANN setup](#cann-real-devices-only) with 9.3.0, then reinstall `$PYPTO_ROOT/runtime`. |
 | A device platform is rejected, or the onboard runtime will not initialize, while `a2a3sim` works | simpler was installed without CANN. Source `set_env.sh`, confirm the two compilers above, then reinstall `$PYPTO_ROOT/runtime`. |
