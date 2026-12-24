@@ -592,6 +592,8 @@ def _hc_collapse_rows(
                 else:
                     zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
                     pl.store(zero, [row, 0], output)
+                    if store_raw:
+                        pl.store(zero, [row, 0], raw_output)
     return output
 
 
@@ -621,7 +623,7 @@ def hc_head_norm_store(
     num_tokens: pl.Scalar[pl.INT32],
     worker_limit: pl.constexpr,
 ):
-    """Collapse all rows, normalize active rows, and zero normalized padding."""
+    """Store collapsed and normalized active rows and zero both padded tails."""
     tokens = pl.tensor.dim(x_hc, 0)
     active_rows = pl.max(pl.min(pl.cast(num_tokens, pl.INDEX), tokens), 0)
     return _hc_collapse_rows(
@@ -652,6 +654,8 @@ def _hc_capture(
     captured: pl.InOut[pl.Tensor[[T_DYN, 3 * D], pl.BF16]],
     active_rows: pl.Scalar[pl.INT32],
     column: pl.Scalar[pl.INT32],
+    launch_rows: pl.Scalar[pl.INDEX],
+    clear_suffix: pl.constexpr,
 ):
     """Average the four BF16 residual streams into one captured column."""
     block = pl.tile.get_block_idx()
@@ -678,6 +682,10 @@ def _hc_capture(
                 bf16 = pl.reg.convert(average, dtype=pl.BF16, rounding="R", saturate=False)
                 _stored = pl.reg.store(mean, offset, bf16, mask)
         pl.store(pl.reshape(mean, [1, D]), [row, column], captured)
+    if clear_suffix:
+        for row in pl.range(active_rows + block, launch_rows, workers):
+            zero = pl.tile.full([1, D], dtype=pl.BF16, value=0.0)
+            pl.store(zero, [row, column], captured)
     return residual, captured
 
 
@@ -685,11 +693,12 @@ def _hc_capture(
 def hc_capture(
     residual: pl.InOut[pl.Tensor], captured: pl.InOut[pl.Tensor],
     active_rows: pl.Scalar[pl.INT32], column: pl.Scalar[pl.INT32],
+    launch_rows: pl.Scalar[pl.INDEX], clear_suffix: pl.constexpr,
 ):
-    """Capture the active residual rows."""
-    workers = pl.max(1, pl.min(active_rows, pl.system.available_aiv_count()))
+    """Capture active residual rows and optionally initialize the planned suffix."""
+    workers = pl.max(1, pl.min(launch_rows, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="hc_capture"):
-        _hc_capture(residual, captured, active_rows, column)
+        _hc_capture(residual, captured, active_rows, column, launch_rows, clear_suffix)
 
 
 @pl.jit.inline

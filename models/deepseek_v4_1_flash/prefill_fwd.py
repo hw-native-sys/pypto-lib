@@ -69,7 +69,9 @@ from config import (
 from dspark_attn import prefill_dspark_kv
 from prefill_cp_allgather import prefill_cp_gather_hc
 from hc import hc_capture, hc_head_norm, mega_mhc, mega_mhc_replay, hc_post, hc_pre, zero_bf16_padding
-from input_pack import pack_c2a_metadata, pack_cp_prefill_inputs, pack_x_hc, prepare_prefill_query_ranges
+from input_pack import (
+    pack_c2a_metadata, pack_cp_prefill_inputs, pack_x_hc, prepare_prefill_query_ranges, prepare_window_writers,
+)
 from rope_tables import ROPE_ROWS_DYN, prepare_forward_rope_tables
 from engram import (
     ENGRAM_STORAGE,
@@ -82,7 +84,7 @@ from lm_head import clear_lm_head_signals, lm_head_after
 from sample import SAMPLING_EPS, sample
 from mega_moe import MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS, workspace_layout
 from prefill_moe import N_LOCAL_EXPERTS as LOCAL_EXPERTS
-from prefill_moe import local_active_rows, prefill_moe, replay_moe_rows
+from prefill_moe import local_active_rows, prefill_moe, stage_moe_rows
 from compressor import STATE_WIDTH
 from o_proj import retire_prefill_signals
 from qkv_proj_rope import PREFILL_QKV_M_TILE
@@ -92,11 +94,12 @@ from prefill_c1a_full import (
     prefill_c1a_full, prefill_c1a_full_cp, prefill_c1a_store_slots, prefill_publish_decoder, prefill_publish_decoder_cp,
 )
 from prefill_c1a_reindex import allocate_reindex_metadata, prefill_c1a_reindex, prefill_c1a_reindex_cp
-from prefill_c1a_reuse import prefill_c1a_reuse, prefill_c1a_reuse_cp
+from prefill_c1a_reuse import LOCAL_SLOT_ROWS, prefill_c1a_reuse, prefill_c1a_reuse_cp
 
 # Dynamic shape variables.
 VOCAB_DYN = pl.dynamic("PREFILL_VOCAB_DYN")
 PAGES = pl.dynamic("PREFILL_HISTORY_PAGES")
+STAGE_REUSE_SLOTS = CP_SIZE == 1 and CAPACITY > LOCAL_SLOT_ROWS
 WINDOW_PAGES = pl.dynamic("PREFILL_WINDOW_PAGES")
 HIDDEN_ROWS_DYN = pl.dynamic("PREFILL_HIDDEN_ROWS")
 C2A_TABLE_DYN = pl.dynamic("PREFILL_C2A_TABLE")
@@ -293,18 +296,6 @@ def prefill_attention(
                 index_scales=index_cache_scale,
                 rope_positions=position_ids,
             )
-        elif mode == 2:
-            prefill_c1a_reuse(
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
-                wo_a, wo_a_scale, wo_b, wo_b_scale,
-                history_slots, kv_work, merged_work,
-                rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                output,
-                mhc_payload=attn_payload, mhc_scales=attn_scales,
-                positions=position_ids,
-            )
-            zero_bf16_padding(output, num_tokens)
     else:
         if mode == 3:
             prefill_c1a_full(
@@ -343,18 +334,6 @@ def prefill_attention(
                 q_hidden, output,
                 topk_indices,
                 pad_outputs=False,
-                mhc_payload=attn_payload, mhc_scales=attn_scales,
-                positions=position_ids,
-            )
-        elif mode == 5:
-            # Replay MoE reads only the valid attention rows.
-            prefill_c1a_reuse(
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale,
-                wkv, wkv_scale, kv_norm_weight, attn_sink,
-                wo_a, wo_a_scale, wo_b, wo_b_scale,
-                history_slots, kv_work, merged_work,
-                rope_cos, rope_sin, window_slots, num_tokens, window_cache,
-                output,
                 mhc_payload=attn_payload, mhc_scales=attn_scales,
                 positions=position_ids,
             )
@@ -793,6 +772,14 @@ def prefill_fwd(
     q_window_indices = pl.create_tensor([2, LOCAL_CAPACITY, 128], dtype=pl.INT32)
     q_index_metadata = pl.create_tensor([2, 3, LOCAL_CAPACITY], dtype=pl.INT32)
     row_workers = pl.min(pl.system.available_aiv_count(), (CAPACITY + 255) // 256)
+    if STAGE_REUSE_SLOTS:
+        reuse_slots = pl.create_tensor([2, CAPACITY], dtype=pl.INT32)
+        if encoder_count > 0 or decoder_count > 0:
+            window_rows = pl.tensor.dim(window_cache, 1) * pl.tensor.dim(window_cache, 2)
+            flat_slots = pl.reshape(window_slots, [2 * CAPACITY])
+            _writers = prepare_window_writers(flat_slots, encoder_count, decoder_count, window_rows, reuse_slots)
+    else:
+        reuse_slots = window_slots
     if CP_SIZE == 1:
         q_window_indices = pl.slice(window_indices, [2, LOCAL_CAPACITY, 128], [0, 0, 0])
         encoder_pairs = pl.create_tensor([CAPACITY], dtype=pl.INT32)
@@ -887,13 +874,16 @@ def prefill_fwd(
     c1a_keys = pl.create_tensor([index_rows, INDEX_DIM // 2], dtype=pl.UINT8)
     c1a_key_scales = pl.create_tensor([4 * index_rows, 2], dtype=pl.UINT8)
     sparse_metadata, compact_lens = allocate_reindex_metadata(local_decoder_active)
-    replay_rows_ep = replay_moe_rows(counts)
+    # A partial encoder chunk can be just as short as decoder replay.
+    # Keep the workspace capacity fixed and agree on one schedule per EP group.
+    encoder_rows_ep = stage_moe_rows(counts, 0)
+    replay_rows_ep = stage_moe_rows(counts, 1)
     for layer in pl.range(N_LAYERS):
         prev_ready = pl.system.task_invalid()
         stage = layer // 20
         active = encoder_count
         local_active = local_encoder_active
-        moe_rows = pl.cast(LOCAL_CAPACITY, pl.INT32)
+        moe_rows = encoder_rows_ep
         if stage == 1:
             active = decoder_count
             local_active = local_decoder_active
@@ -976,6 +966,19 @@ def prefill_fwd(
         attn_rows = (LOCAL_CAPACITY + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
         attn_payload = pl.create_tensor([attn_rows, D], dtype=pl.FP8E4M3FN)
         attn_scales = pl.create_tensor([D // 64, attn_rows], dtype=pl.INT16)
+        mode = 0
+        if layer >= 20:
+            mode = 5
+            if layer == 20:
+                mode = 3
+            elif layer % 4 == 0:
+                mode = 4
+        elif layer >= 2:
+            mode = 2
+            if (layer - 2) % 6 == 0:
+                mode = 1
+
+        cp1_reuse = CP_SIZE == 1 and (mode == 2 or mode == 5)
         if layer == 0 or layer == 1 or layer == 14:
             if layer == 0:
                 if CP_SIZE > 1:
@@ -1060,7 +1063,26 @@ def prefill_fwd(
                     cp_group_base, cp_rank, hc_epoch, local_encoder_active, local_active,
                 )
 
-            if local_active > 0:
+            # Resolve CP at compile time so only CP1 builds the local Reuse graph.
+            if CP_SIZE == 1:
+                if cp1_reuse:
+                    with pl.scope():
+                        if local_active > 0:
+                            prefill_c1a_reuse(
+                                mhc_previous[:local_active, :], mhc_residual, mhc_pre, mhc_post, mhc_mix,
+                                layer_attn_fn, layer_attn_scale, layer_attn_base, layer_attn_norm,
+                                layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                                layer_wkv, layer_wkv_scale, layer_kv_norm, layer_attn_sink,
+                                layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+                                history_slots[stage], kv_work, merged_work, compressed_cos, compressed_sin, position_ids[stage],
+                                reuse_slots[stage], active, window_cache[layer],
+                                attn_residual, attn_pre, attn_post, attn_mix, q_hidden,
+                                attn_payload, attn_output, STAGE_REUSE_SLOTS,
+                            )
+                        # Replay MoE reads only the valid rows.
+                        if mode == 2:
+                            zero_bf16_padding(attn_output, active)
+            if not cp1_reuse and local_active > 0:
                 # Per-layer graph boundaries reuse A5 calendar notification counters.
                 with pl.graph("prefill_mega_mhc"):
                     mega_mhc(
@@ -1084,28 +1106,24 @@ def prefill_fwd(
                 # The all-cluster MoE launch must leave room for the peer CP tap to publish.
                 prev_ready = cp_tap_ready
                 restored_residual = pl.reshape(restored_hc, [CAPACITY, HC_DIM])
-                hc_capture(restored_residual, dspark_target_hidden, active, target_column)
+                hc_capture(
+                    restored_residual, dspark_target_hidden, active, target_column,
+                    pl.tensor.dim(restored_residual, 0), False,
+                )
             else:
                 local_residual = pl.reshape(attn_residual, [CAPACITY, HC_DIM])
-                hc_capture(local_residual, dspark_target_hidden, active, target_column)
+                hc_capture(
+                    local_residual, dspark_target_hidden, active, target_column,
+                    pl.tensor.dim(local_residual, 0), False,
+                )
 
         with pl.scope():
-            mode = 0
-            if layer >= 20:
-                mode = 5
-                if layer == 20:
-                    mode = 3
-                elif layer % 4 == 0:
-                    mode = 4
-            elif layer >= 2:
-                mode = 2
-                if (layer - 2) % 6 == 0:
-                    mode = 1
-
             attention_restore = identity_rows
             if CP_SIZE > 1:
                 attention_restore = restore_indices[stage]
-            if layer >= 20:
+            if cp1_reuse:
+                window_epoch = attention_epoch
+            elif layer >= 20:
                 _attn, window_epoch = prefill_attention_entry(
                     q_hidden,
                     layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
@@ -2503,6 +2521,7 @@ def prefill_forward_ring_heap(specs):
     """Budget one shared KV buffer and the largest layer workspace across the forward."""
     from prefill_c1a_full import c1a_full_workspace
     from prefill_c1a_reindex import c1a_reindex_workspace
+    from prefill_c1a_reuse import reuse_projection_bytes
     from prefill_c2a_full import c2a_full_workspace
     from utils import heap_align, prefill_attention_peak, prefill_local_tokens, prefill_max_row_keys, prefill_ring_heap
 
@@ -2514,10 +2533,15 @@ def prefill_forward_ring_heap(specs):
     # The forward reshapes two 64-row cache units into each logical C1A page.
     c1a_width = prefill_max_row_keys(by_name, "c1a_index_block_table", page_rows=BLOCK_SIZE)
     c2a_width = prefill_max_row_keys(by_name, "c2a_index_block_table")
+    requests = by_name["c2a_index_block_table"].shape[-2]
     # Retain both HC residuals, local hidden and outputs, global KV hidden and selection metadata.
     window = by_name["window_indices"].shape[-1]
     hidden = heap_align((local * (3 + 2 * HC_MULT) + CAPACITY) * D * 2)
     indices = heap_align(local * (3 * window + 2 * INDEX_TOPK + INDEX_POOL_BLOCKS) * 4)
+    if STAGE_REUSE_SLOTS:
+        # Both stages share their write maps across layers.
+        pages, rows = by_name["window_cache"].shape[-4:-2]
+        indices += heap_align(2 * CAPACITY * 4) + heap_align(2 * pages * rows * 4)
     # Replay compacts the previous output and residuals in BF16. Only CP exchanges FP32 hidden rows.
     streams = HC_MULT + 1
     replay = heap_align(local * streams * D * 2) + heap_align(local * MIX_HC * 4)
@@ -2535,7 +2559,7 @@ def prefill_forward_ring_heap(specs):
     for encoder, decoder in by_name["counts"].init_value[::CP_SIZE].tolist():
         enc = prefill_local_tokens(encoder)
         dec = prefill_local_tokens(decoder)
-        c2a = c2a_full_workspace(local, CAPACITY, encoder, enc, keys, c2a_width)
+        c2a = c2a_full_workspace(local, CAPACITY, encoder, enc, keys, c2a_width, requests)
         swa_reuse = prefill_attention_peak(local, local, encoder, full_rows=enc)
 
         # Layer 20 publishes all encoder rows before C1A attends to the replay suffix.
@@ -2543,6 +2567,10 @@ def prefill_forward_ring_heap(specs):
         full = c1a_full_workspace(local, CAPACITY, decoder, dec, keys, c1a_width, publish_bytes=publish)
         reindex = c1a_reindex_workspace(local, decoder, dec, keys)
         reuse = prefill_attention_peak(local, local, decoder, full_rows=dec)
+        if CP_SIZE == 1:
+            # The forward slices the HC input to the live rows of each stage.
+            swa_reuse = max(swa_reuse, reuse_projection_bytes(local, enc, enc))
+            reuse = max(reuse, reuse_projection_bytes(local, dec, dec))
         attention = max(attention, swa_reuse, c2a, replay + max(full, reindex, reuse))
     peak = kv + hidden + indices + moe + attention
     return prefill_ring_heap(max(peak, SMOKE_RING_HEAP_BYTES))
@@ -2599,6 +2627,10 @@ if __name__ == "__main__":
         # Exercise both a full request and a bounded suffix in the default forward check.
         args.replay_lens = [[CAPACITY], [CAPACITY // 4]]
     specs = build_tensor_specs(args, dspark=True, max_seq_len=max_seq_len)
+    if _bench_enabled():
+        # Replay uses a fixed embedding table and reads the hidden taps only after the last run.
+        for name in ("embedding_weight", "dspark_target_hidden"):
+            specs[DSPARK_PREFILL_TENSORS.index(name)].resident = "stacked"
     heap = prefill_forward_ring_heap(specs)
     config = dict(
         backend_type=args.backend_type, execution_mode=args.execution_mode,

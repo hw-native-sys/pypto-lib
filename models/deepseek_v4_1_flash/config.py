@@ -241,7 +241,40 @@ FLASH = DeepSeekV41Config(
 
 DECODE_BATCH = 16
 MAX_DECODE_BATCH = 256
+# Keep the default ABI visible to serving clients that inspect literal assignments.
 DECODE_SEQ = 4
+DSPARK_SUPPORTED_K = (1, 2, 3, 4, 5, 6, 7)
+
+
+def _decode_seq_override() -> Optional[int]:
+    """Resolve draft count K and verification length K+1 before deriving tensor shapes."""
+    requested = []
+    width = os.environ.get("PYPTO_V41_DSPARK_K")
+    if width:
+        if width not in tuple(map(str, DSPARK_SUPPORTED_K)):
+            raise ValueError("PYPTO_V41_DSPARK_K must be an integer from 1 to 7")
+        requested.append(int(width) + 1)
+    seq = os.environ.get("PYPTO_V41_DECODE_SEQ")
+    lengths = [seq] if seq else []
+    for index, arg in enumerate(sys.argv):
+        if arg == "--decode-seq":
+            if index + 1 == len(sys.argv):
+                raise ValueError("--decode-seq requires an integer")
+            lengths.append(sys.argv[index + 1])
+        elif arg.startswith("--decode-seq="):
+            lengths.append(arg.split("=", 1)[1])
+    for length in lengths:
+        if length not in tuple(str(k + 1) for k in DSPARK_SUPPORTED_K):
+            raise ValueError("PYPTO_V41_DECODE_SEQ or --decode-seq must be an integer from 2 to 8")
+        requested.append(int(length))
+    if len(set(requested)) > 1:
+        raise ValueError("Conflicting DSpark settings: decode sequence length must equal K + 1")
+    return requested[0] if requested else None
+
+
+_requested_seq = _decode_seq_override()
+if _requested_seq is not None:
+    DECODE_SEQ = _requested_seq
 DSPARK_SPEC_TOKENS = DECODE_SEQ - 1
 BLOCK_SIZE = 128
 C2A_STORAGE_ROWS = 64

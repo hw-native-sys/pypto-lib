@@ -76,7 +76,7 @@ def decode_c2a_full(
     qkv_rope_table: pl.Tensor[[DECODE_ROPE_ROWS_DYN, ROPE_DIM], pl.FP32],
     qkv_positions: pl.Tensor[[T_DYN], pl.INT32],
     window_slots: pl.Tensor[[T_DYN], pl.INT32],
-    window_indices: pl.Tensor[[T_DYN, 128], pl.INT32],
+    window_indices: pl.Tensor,
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     compressed_cache: pl.Tensor[[CMP_BLOCKS_DYN, CACHE_ROWS_DYN, 1, COMPRESSED_CACHE_BYTES], pl.UINT8],
     token_to_req_indices: pl.Tensor[[T_DYN], pl.INT32],
@@ -106,7 +106,10 @@ def decode_c2a_full(
 ):
     """Run native QKV, sparse attention and O projection."""
     tokens = pl.tensor.dim(payload, 0)
-    index_query = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
+    # Bound the index views by both the window capacity and the allocated payload rows.
+    max_token = pl.min(pl.tensor.dim(window_indices, 0), tokens)
+    index_query_storage = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
+    index_query = index_query_storage[:max_token, :]
     index_query_scale = pl.create_tensor([2 * tokens * INDEX_H, 2], dtype=pl.FP8E8M0)
     index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
     projected_query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM + INDEX_QUERY_WIDTH], dtype=pl.BF16)
@@ -135,9 +138,11 @@ def decode_c2a_full(
         state_block_table, state_cache, compressor_norm_weight, latent, num_tokens,
         qkv_rope_table, qkv_rope_table, compressed_slots, compressed_cache,
         rope_positions=position_ids, rope_position_offset=-1,
+        planned_requests=pl.tensor.dim(query_start_loc, 0) - 1,
     )
 
-    projected_key = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
+    projected_key_storage = pl.create_tensor([tokens, INDEX_DIM], dtype=pl.BF16)
+    projected_key = projected_key_storage[:max_token, :]
     index_projection(latent, index_wk, projected_key, num_tokens)
     # Share the flat cache view between publication and scoring.
     page_rows = pl.tensor.dim(index_cache, 1)

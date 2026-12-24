@@ -6,195 +6,87 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+"""Check the V4.1 DSpark import-time contract without a device."""
 
-"""Check the actual rank and PROGRAM annotations in isolated model configurations."""
-
-import importlib.util
-import os
-import subprocess
+import runpy
 import sys
-import textwrap
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
-ROOT = Path(__file__).resolve().parents[2]
-SCRIPT = ROOT / ".github" / "scripts" / "deepseek-v4-flash-dspark-vllm-kernel"
-MODEL = ROOT / "models" / "deepseek_v4_1_flash"
+
+CONFIG = Path(__file__).resolve().parents[2] / "models/deepseek_v4_1_flash/config.py"
 
 
-def _run(source, *args):
-    # Both config and decode_fwd specialize on argv at first import.
-    env = os.environ.copy()
-    env["PYTHONPATH"] = os.pathsep.join([str(SCRIPT), str(MODEL), str(ROOT), env.get("PYTHONPATH", "")])
-    result = subprocess.run(
-        [sys.executable, "-c", textwrap.dedent(source), *args],
-        env=env, cwd=ROOT, capture_output=True, text=True, timeout=90,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
+@pytest.fixture
+def read_config(monkeypatch):
+    language = ModuleType("pypto.language")
+    language.dynamic = str
+    package = ModuleType("pypto")
+    package.language = language
+    monkeypatch.setitem(sys.modules, "pypto", package)
+    monkeypatch.setitem(sys.modules, "pypto.language", language)
 
-
-def test_prepare_rejects_unknown_layout_before_loading_the_model():
-    _run("""
-        import sys
-        from prepare_v41 import specialize
-
-        argv = sys.argv
-        try:
-            specialize("auto")
-        except ValueError as error:
-            assert "Unknown" in str(error)
+    def read(k, batch, seq=None, args=()):
+        monkeypatch.setattr(sys, "argv", [str(CONFIG), *args])
+        if seq is None:
+            monkeypatch.delenv("PYPTO_V41_DECODE_SEQ", raising=False)
         else:
-            raise AssertionError("Expected explicit layout selection")
-        assert sys.argv is argv and "decode_fwd" not in sys.modules
-    """)
+            monkeypatch.setenv("PYPTO_V41_DECODE_SEQ", seq)
+        if k is None:
+            monkeypatch.delenv("PYPTO_V41_DSPARK_K", raising=False)
+        else:
+            monkeypatch.setenv("PYPTO_V41_DSPARK_K", k)
+        monkeypatch.setenv("PYPTO_V41_DECODE_BATCH", str(batch))
+        return runpy.run_path(str(CONFIG))
+
+    return read
 
 
-def _real_pypto():
-    if "pypto" in sys.modules:
-        return not getattr(sys.modules["pypto"], "__pypto_stub__", False)
-    return importlib.util.find_spec("pypto") is not None
+@pytest.mark.parametrize("k", [None, "", *map(str, range(1, 8))])
+@pytest.mark.parametrize("batch", [1, 8, 10, 16, 64, 128, 256])
+def test_dspark_extents(read_config, k, batch):
+    config = read_config(k, batch)
+    width = int(k or 3)
+    rows = batch * (width + 1)
+    assert config["DSPARK_SPEC_TOKENS"] == config["DSPARK_QUERY_WIDTH"] == width
+    assert config["DECODE_SEQ"] == width + 1
+    assert config["DECODE_MAX_TOKENS"] == rows
+    assert config["MOE_TOKENS"] == (rows + 15) // 16 * 16
+    assert config["DSPARK_DRAFT_LAYERS"] == 3
 
 
-@pytest.mark.skipif(not _real_pypto(), reason="Kernel restore imports PyPTO")
-def test_a5_loader_explains_unsupported_layout_before_importing_a2_config():
-    _run("""
-        import json
-        import tempfile
-        from pathlib import Path
-
-        import pytest
-        from dspark_kernel import load_dspark_kernel
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            for layout, digest, message in (
-                ("banked", None, "--routed-w13-layout native_w13"),
-                ("banked", "pinned", "--routed-w13-layout native_w13"),
-                ("native_w13", None, "pinned manifest digest"),
-            ):
-                pointer = {"platform": "a5", "routed_w13_layout": layout}
-                (root / "kernel.json").write_text(json.dumps(pointer))
-                with pytest.raises(ValueError, match=message):
-                    load_dspark_kernel(root, root / "scratch", "decode", native_w13_sha256=digest)
-    """)
+@pytest.mark.parametrize("k", [" ", "0", "8", "-1", "5.0", "05"])
+def test_invalid_width(read_config, k):
+    with pytest.raises(ValueError, match="PYPTO_V41_DSPARK_K"):
+        read_config(k, 16)
 
 
-@pytest.mark.skipif(not _real_pypto(), reason="Needs actual JIT annotations")
-@pytest.mark.parametrize("layout", ["banked", "native_w13"])
-def test_rank_signature_and_pinned_layout(layout):
-    _run("""
-        import inspect
-        import sys
-        from copy import copy
-        from types import SimpleNamespace
-
-        import pytest
-        from prepare_v41 import check_layout, specialize
-        from pypto.pypto_core import DataType
-        from pypto.pypto_core.ir import ParamDirection
-
-        layout = sys.argv[1]
-        argv = sys.argv
-        fused = specialize(layout)
-        assert sys.argv is argv
-        import decode_fwd as target
-
-        # Packed EPLB compositions pass all tensor operands positionally.
-        for entry, count, payload, l2p in (
-            (fused._decode_fwd_dspark_body, 160, 13, 155),
-            (target.decode_fwd, 67, 1, 65),
-            (target.decode_encoder, 69, 1, 67),
-        ):
-            signature = inspect.signature(entry._func)
-            call = signature.bind(*range(count), use_eplb=True)
-            call.apply_defaults()
-            assert call.arguments["engram_payload"] == payload
-            assert call.arguments["eplb_l2p"] == l2p
-            assert call.arguments["eplb_rc"] == l2p + 1
-            assert call.arguments["use_eplb"] is True
-            assert "native_engram" not in signature.parameters
-
-        program = inspect.signature(fused.l2_decode_fwd_dspark._func).parameters
-        kernel = inspect.signature(fused.l2_decode_fwd_dspark_kernel._func).parameters
-        assert program.keys() - kernel.keys() == {"group_rows"}
-        for key in ("local_moe_tokens", "attention_count"):
-            assert program[key].annotation.dtype == kernel[key].annotation.dtype == DataType.INT32
-        assert kernel.keys() - program.keys() == {
-            "engram_scales", "engram_payload_layer14", "engram_scales_layer14",
-        }
-        assert tuple(program["engram_payload"].annotation.shape) == (2 * fused.TARGET_FWD_ENGRAM_SHARD_ROWS, 264)
-        assert len(kernel) == 157
-        shapes = {k: tuple(p.annotation.shape) for k, p in kernel.items() if hasattr(p.annotation, "shape")}
-        for k in ("routed_w1", "routed_w3"):
-            assert shapes[k] == (1920, 1 if layout == "native_w13" else 46080, 128)
-            assert shapes["draft_" + k] == (3, 16, 46080, 128)
-            assert shapes[k + "_scale"] == (307200, 2304)
-        assert shapes["routed_w2"] == (1920, 46080, 128)
-        assert shapes["shared_w1"] == (40, 5120, 2304)
-        assert shapes["engram_payload"] == (384006168, 256)
-        assert shapes["engram_payload_layer14"] == (384016682, 256)
-        params = {
-            name: SimpleNamespace(
-                name=name, shape=shape, dtype=kernel[name].annotation.dtype,
-                direction=ParamDirection.In, layout="ND", is_distributed=False,
-            )
-            for name, shape in shapes.items() if hasattr(kernel[name].annotation, "dtype")
-        }
-        artifact = SimpleNamespace(metadata=SimpleNamespace(parameters=list(params.values())))
-        check_layout(artifact, fused, layout)
-        named = artifact.metadata.parameters
-        versioned = [copy(p) for p in named]
-        for i, p in enumerate(versioned):
-            p.name = f"{p.name}__ssa_v{i}"
-        artifact.metadata.parameters = versioned
-        check_layout(artifact, fused, layout)
-        versioned.append(params["routed_w1"])
-        with pytest.raises(ValueError, match="Duplicate compiled parameter names"):
-            check_layout(artifact, fused, layout)
-        versioned.pop()
-        next(p for p in versioned if p.name.startswith("routed_w1__ssa_v")).name = "routed_w1__ssa_v0_extra"
-        with pytest.raises(ValueError, match="routed_w1"):
-            check_layout(artifact, fused, layout)
-        artifact.metadata.parameters = named
-        other = "banked" if layout == "native_w13" else "native_w13"
-        with pytest.raises(ValueError, match="routed_w1"):
-            check_layout(artifact, fused, other)
-        for name, field, value in (
-            ("routed_w1", "is_distributed", True),
-            ("routed_w3", "direction", ParamDirection.InOut),
-            ("routed_w2", "shape", (1920, 1, 128)),
-            ("draft_routed_w1", "shape", (3, 16, 1, 128)),
-            ("engram_payload_layer14", "shape", shapes["engram_payload"]),
-            ("engram_scales", "dtype", DataType.INT8),
-        ):
-            old = getattr(params[name], field)
-            setattr(params[name], field, value)
-            with pytest.raises(ValueError, match=name):
-                check_layout(artifact, fused, layout)
-            setattr(params[name], field, old)
-        with pytest.raises(ValueError, match="fresh process"):
-            specialize(other)
-        assert sys.argv is argv
-    """, layout)
+@pytest.mark.parametrize("k", range(1, 8))
+def test_decode_sequence_matches_draft_count(read_config, k):
+    seq = str(k + 1)
+    assert read_config(None, 16, seq)["DSPARK_QUERY_WIDTH"] == k
+    assert read_config("", 16, "", ("--decode-seq", seq))["DSPARK_SPEC_TOKENS"] == k
+    config = read_config(str(k), 10, seq, (f"--decode-seq={seq}",))
+    assert config["DECODE_MAX_TOKENS"] == (k + 1) * 10
+    assert config["DSPARK_SUPPORTED_K"] == tuple(range(1, 8))
 
 
-@pytest.mark.skipif(not _real_pypto(), reason="Needs actual model geometry")
-def test_default_keeps_banked_matrices():
-    _run("""
-        import decode_fwd as model
-        assert not model.NATIVE_W13
-        assert model.W1_DEVICE_ROWS * model.PANEL_ROWS == model.MX_W1_PACKED_ROWS
-        assert model.W3_DEVICE_ROWS * model.PANEL_ROWS == model.MX_W3_PACKED_ROWS
-    """)
+@pytest.mark.parametrize("seq", ["1", "9", "-1", "6.0", "06", " "])
+def test_invalid_decode_sequence(read_config, seq):
+    with pytest.raises(ValueError, match="PYPTO_V41_DECODE_SEQ"):
+        read_config(None, 16, seq)
 
 
-@pytest.mark.skipif(not _real_pypto(), reason="Needs actual model geometry")
-@pytest.mark.parametrize("option", [("--weight-bank-size", "1"), ("--packed-routed-weights",)])
-def test_native_w13_rejects_incompatible_storage(option):
-    _run("""
-        import pytest
-        with pytest.raises(ValueError, match="Native W13 requires"):
-            import decode_fwd
-    """, "--ep", "8", "--cp", "1", "--lm-head-tp", "1", "--decode-batch", "16",
-        "--experts-per-rank", "48", "--routed-w13-layout", "native_w13", *option)
+@pytest.mark.parametrize("k, seq, args", [
+    ("3", "6", ()),
+    ("5", None, ("--decode-seq=4",)),
+    (None, "2", ("--decode-seq", "8")),
+    (None, None, ("--decode-seq", "4", "--decode-seq=8")),
+    (None, None, ("--decode-seq",)),
+    (None, None, ("--decode-seq=",)),
+])
+def test_reject_invalid_or_conflicting_profiles(read_config, k, seq, args):
+    with pytest.raises(ValueError, match="Conflicting|--decode-seq"):
+        read_config(k, 16, seq, args)

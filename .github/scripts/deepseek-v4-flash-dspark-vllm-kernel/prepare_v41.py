@@ -119,7 +119,7 @@ def compile_kernel(directory: Path, layout: str) -> str:
         "request": {
             "model": "DeepseekV41ForCausalLM", "ranks": fused.EP_SIZE, "cp_size": 1,
             "lm_head_tp_size": fused.LM_HEAD_TP_SIZE, "decode_batch": fused.DECODE_BATCH,
-            "draft_tokens": fused.ROWS - 1, "engram_table_rows": list(fused.FLASH.engram_num_embeddings),
+            "draft_tokens": fused.DECODE_SEQ - 1, "engram_table_rows": list(fused.FLASH.engram_num_embeddings),
             "packed_routed_weights": False,
         },
     }

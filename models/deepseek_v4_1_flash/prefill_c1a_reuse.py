@@ -23,11 +23,13 @@ from rope_tables import rope_row_ids
 from qkv_proj_rope import (
     NATIVE_CORES,
     qa_kv_proj, prefill_q_norm, qb_proj,
-    PREFILL_QKV_M_TILE, prefill_cp_window_kv, prefill_window_kv, prepare_prefill_main,
+    PREFILL_QKV_M_TILE, prefill_cp_window_kv, prepare_prefill_main,
 )
 from quant import MX_GROUP
+from input_pack import prepare_window_writers
 from o_proj import o_proj, retire_prefill_signals
-from hc import golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
+from hc import MHC_INCLUDES, MHC_SOURCE, golden_prefill_attention_hc, mega_mhc, zero_bf16_padding
+from utils import materialize_kernel_source
 
 
 # model config
@@ -47,81 +49,125 @@ MIX_HC = M.mix_hc
 INDEX_TOPK = M.index_topk
 Q_WIDTH = LOCAL_H * HEAD_DIM
 
+# The private INT64 slots and half-full UINT16 hash need 12 bytes per row.
+# After KV scratch, 16K is the largest power of two that fits in the 256 KiB UB.
+LOCAL_SLOT_ROWS = 16384
+# The standalone graph accepts the full dynamic range, independent of any fixed forward graph.
+USE_STAGE_WRITERS = PREFILL_MAX_TOKENS > LOCAL_SLOT_ROWS
+
+
+def _mhc_project(
+    previous: pl.Tensor, residual: pl.Tensor, pre: pl.Tensor, post: pl.Tensor, mix: pl.Tensor,
+    fn: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm: pl.Tensor,
+    qa: pl.Tensor, sa: pl.Tensor, kv: pl.Tensor, sk: pl.Tensor, qnorm: pl.Tensor,
+    qb: pl.Tensor, sb: pl.Tensor, knorm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    slots: pl.Tensor, history: pl.Tensor, positions: pl.Tensor, window: pl.InOut[pl.Tensor],
+    next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor], next_post: pl.Out[pl.Tensor],
+    next_mix: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
+    scratch: pl.Out[pl.Tensor], query: pl.Out[pl.Tensor],
+    kv_work: pl.Out[pl.Tensor],
+):
+    ...
+
+
+def _bind_mhc_project(layout: str):
+    source = materialize_kernel_source(
+        f'#define MHC_QKV\n#define MHC_PREFILL_REUSE\n{layout}#include "mhc.cpp"\n',
+        *(MHC_SOURCE.parent / name for name in (
+            "mhc.cpp", "qkv.cpp", "prefill_qa_kv_proj.cpp", "prefill_reuse_qkv.hpp",
+        )),
+    )
+    return pl.jit.extern(
+        core_type="mixed", aic_source=source, aiv_source=source,
+        dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+    )(_mhc_project)
+
+
+# Each graph binds one slot ABI. The private table only clears buckets for live rows.
+_project_local = _bind_mhc_project(f"#define REUSE_MAX_ROWS {LOCAL_SLOT_ROWS}\n")
+_project_staged = _bind_mhc_project("")
+
+
+@pl.jit.inline(auto_scope=False)
+def mhc_project(
+    previous: pl.Tensor, residual: pl.Tensor, pre: pl.Tensor, post: pl.Tensor, mix: pl.Tensor,
+    fn: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm: pl.Tensor,
+    qa: pl.Tensor, sa: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
+    kv: pl.Tensor, sk: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    qnorm: pl.Tensor, qb: pl.Tensor, sb: pl.Tensor[[Q_LORA // 32, Q_WIDTH], pl.FP8E8M0, pl.MX_B_NN],
+    knorm: pl.Tensor, cos: pl.Tensor, sin: pl.Tensor,
+    slots: pl.Tensor, history: pl.Tensor, positions: pl.Tensor, window: pl.InOut[pl.Tensor],
+    next_residual: pl.Out[pl.Tensor], next_pre: pl.Out[pl.Tensor], next_post: pl.Out[pl.Tensor],
+    next_mix: pl.Out[pl.Tensor], payload: pl.Out[pl.Tensor], normalized: pl.Out[pl.Tensor],
+    query: pl.Out[pl.Tensor], kv_work: pl.Out[pl.Tensor], stage_writers: pl.constexpr,
+):
+    """Share HC's padded scale pitch and recycle the statistics workspace for Q-A and KV."""
+    rows = pl.tensor.dim(previous, 0)
+    pitch = (rows + 255) // 256 * 256
+    scratch = pl.create_tensor([D // 64 + Q_LORA + HEAD_DIM, pitch], dtype=pl.INT16)
+    # Inter-core barriers require every cluster assigned to this run.
+    if stage_writers:
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mhc_project"):
+            _project_staged(
+                previous, residual, pre, post, mix, fn, scale, base, norm,
+                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, positions, window,
+                next_residual, next_pre, next_post, next_mix, payload, normalized, scratch, query, kv_work,
+            )
+    else:
+        with pl.spmd(pl.system.available_cluster_count(), sync_start=True, name_hint="mhc_project"):
+            _project_local(
+                previous, residual, pre, post, mix, fn, scale, base, norm,
+                qa, sa, kv, sk, qnorm, qb, sb, knorm, cos, sin, slots, history, positions, window,
+                next_residual, next_pre, next_post, next_mix, payload, normalized, scratch, query, kv_work,
+            )
+
 
 @pl.jit.inline(auto_scope=False)
 def prefill_c1a_reuse(
-    # Q projection weights.
-    wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN],
-    wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
-    wq_norm: pl.Tensor[[Q_LORA], pl.BF16],
-    wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN],
-    wq_b_scale: pl.Tensor[[Q_LORA // 32, LOCAL_H * HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    # KV projection weights and attention sink.
-    wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
-    wkv_norm: pl.Tensor[[HEAD_DIM], pl.BF16],
-    attn_sink: pl.Tensor[[LOCAL_H], pl.FP32],
-    # Output projection weights.
-    wo_a: pl.Tensor[[LOCAL_O_GROUPS, O_LORA, O_GROUP_IN], pl.FP8E4M3FN],
-    wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN // 64, O_LORA], pl.INT16],
-    wo_b: pl.Tensor[[D, LOCAL_O_WIDTH], pl.FP8E4M3FN],
-    wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // 64, D], pl.INT16],
-    history_slots: pl.Tensor[[HIST_DYN], pl.INT32],
-    kv_work: pl.Tensor,
-    merged_work: pl.Tensor,
-    # Global KV metadata and cache.
-    kv_rope_cos: pl.Tensor,
-    kv_rope_sin: pl.Tensor,
-    kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
-    kv_token_count: pl.Scalar[pl.INT32],
-    window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
-    # Outputs.
-    output: pl.Tensor[[T_DYN, D], pl.BF16],
-    mhc_payload: pl.Tensor,
-    mhc_scales: pl.Tensor,
-    positions: pl.Tensor,
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor, post_mix: pl.Tensor, residual_mix: pl.Tensor,
+    fn: pl.Tensor, scale: pl.Tensor, base: pl.Tensor, norm: pl.Tensor,
+    wq_a: pl.Tensor, wq_a_scale: pl.Tensor[[D // 32, Q_LORA], pl.FP8E8M0, pl.MX_B_NN],
+    wq_norm: pl.Tensor, wq_b: pl.Tensor,
+    wq_b_scale: pl.Tensor[[Q_LORA // 32, Q_WIDTH], pl.FP8E8M0, pl.MX_B_NN],
+    wkv: pl.Tensor, wkv_scale: pl.Tensor[[D // 32, HEAD_DIM], pl.FP8E8M0, pl.MX_B_NN],
+    wkv_norm: pl.Tensor, attn_sink: pl.Tensor,
+    wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
+    history_slots: pl.Tensor, kv_work: pl.Tensor, merged_work: pl.Tensor,
+    kv_rope_cos: pl.Tensor, kv_rope_sin: pl.Tensor, positions: pl.Tensor,
+    reuse_slots: pl.Tensor,
+    kv_token_count: pl.Scalar[pl.INT32], window_cache: pl.InOut[pl.Tensor],
+    next_residual: pl.Tensor, next_pre_mix: pl.Tensor, next_post_mix: pl.Tensor, next_residual_mix: pl.Tensor,
+    kv_hidden: pl.Tensor, mhc_payload: pl.Tensor, output: pl.Tensor,
+    stage_writers: pl.constexpr,
 ):
-    """Project Q and window KV and attend to the previously selected main KV rows."""
+    """Produce HC state, query and window KV, then attend to the selected main KV rows."""
+    # HC covers physical rows even when this rank has no live KV. MLA also reads the main KV rows.
+    window_rows = pl.tensor.dim(history_slots, 0) + kv_token_count
+    q_rows = (kv_token_count + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
+    query = pl.create_tensor([pl.max(q_rows, 1), Q_WIDTH], dtype=pl.BF16)
+    mhc_project(
+        previous, residual, pre_mix, post_mix, residual_mix, fn, scale, base, norm,
+        wq_a, wq_a_scale, wkv, wkv_scale, wq_norm, wq_b, wq_b_scale, wkv_norm,
+        kv_rope_cos, kv_rope_sin, reuse_slots, history_slots, positions, window_cache,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, mhc_payload, kv_hidden,
+        query, kv_work[:window_rows, :], stage_writers,
+    )
+
     if kv_token_count > 0:
-        q_rows = (kv_token_count + 255) // 256 * 256
-        projected = pl.create_tensor([q_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
-        qa_kv_proj(
-            mhc_payload, mhc_scales, wq_a, wq_a_scale, wkv, wkv_scale,
-            projected, kv_token_count, 32,
-        )
-        history_rows = pl.tensor.dim(history_slots, 0)
-        _window = prefill_window_kv(
-            window_cache, history_slots, history_rows, projected, wkv_norm,
-            kv_rope_cos, kv_rope_sin, kv_write_slots, kv_token_count, kv_work, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX),
-            rope_positions=positions,
-        )
-
-        q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
-        _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, kv_token_count, write_latent=False)
-        query = qb_proj(
-            qb_payload, wq_b, qb_scales, wq_b_scale, q, kv_token_count, Q_WIDTH, 0,
-            128, 256, 128, 32, pl.system.task_invalid(),
-        )
-
         # Keep Q and the full MLA payload in separate scope-depth rings.
         with pl.scope():
             payload = pl.create_tensor([kv_token_count, Q_WIDTH], dtype=pl.FP8E4M3FN)
             scale_rows = (kv_token_count + 15) // 16 * 16
             scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
-            cos = kv_rope_cos
-            sin = kv_rope_sin
-            chunk_positions = positions[0:0 + kv_token_count]
             prefill_mla(
                 query[:kv_token_count, :], merged_work[:kv_token_count, :], kv_work, attn_sink,
-                cos, sin, chunk_positions, payload, scales, kv_token_count,
+                kv_rope_cos, kv_rope_sin, positions[:kv_token_count], payload, scales, kv_token_count,
             )
             output_rows = pl.cast(kv_token_count, pl.INDEX)
             o_proj(
                 payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
                 output[:output_rows, :], kv_token_count, prefill=True,
             )
-
-    return output
 
 
 @pl.jit
@@ -183,33 +229,31 @@ def l2_prefill_c1a_reuse(
     mhc_rows = pl.tensor.dim(previous, 0)
     mhc_padded = (mhc_rows + PREFILL_QKV_M_TILE - 1) // PREFILL_QKV_M_TILE * PREFILL_QKV_M_TILE
     mhc_payload = pl.create_tensor([mhc_padded, D], dtype=pl.FP8E4M3FN)
-    mhc_scales = pl.create_tensor([D // 64, mhc_padded], dtype=pl.INT16)
-    mega_mhc(
-        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
-        hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
-        next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
-        mhc_payload, mhc_scales,
-    )
     main_offset = pl.tensor.dim(history_slots, 0) + active
     if active > 0:
         _main = prepare_prefill_main(compressed_cache, main_slots, pl.tensor.dim(main_slots, 0), kv_work, main_offset)
-    if active > 0:
         _merged = merge_prefill_indices(
             merged_work, q_window_indices, q_gathered_indices, main_offset, active,
         )
-    zero_bf16_padding(kv_hidden, active)
     positions = rope_row_ids(pl.tensor.dim(kv_rope_cos, 0))
+    if USE_STAGE_WRITERS:
+        cache_rows = pl.tensor.dim(window_cache, 0) * pl.tensor.dim(window_cache, 1)
+        writers = pl.create_tensor([1, mhc_rows], dtype=pl.INT32)
+        if active > 0:
+            _writers = prepare_window_writers(kv_write_slots, active, active, cache_rows, writers)
+        reuse_slots = writers[0]
+    else:
+        reuse_slots = kv_write_slots
     prefill_c1a_reuse(
-        wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
-        wkv, wkv_scale, wkv_norm, attn_sink,
-        wo_a, wo_a_scale, wo_b, wo_b_scale,
-        history_slots, kv_work, merged_work,
-        kv_rope_cos, kv_rope_sin, kv_write_slots, active,
-        window_cache,
-        output,
-        mhc_payload=mhc_payload, mhc_scales=mhc_scales,
-        positions=positions,
+        previous, residual, pre_mix, prev_post_mix, prev_residual_mix,
+        hc_attn_fn, hc_attn_scale, hc_attn_base, w_attn_norm,
+        wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale, wkv, wkv_scale, wkv_norm, attn_sink,
+        wo_a, wo_a_scale, wo_b, wo_b_scale, history_slots, kv_work, merged_work,
+        kv_rope_cos, kv_rope_sin, positions, reuse_slots, active, window_cache,
+        next_residual, next_pre_mix, next_post_mix, next_residual_mix, kv_hidden,
+        mhc_payload, output, USE_STAGE_WRITERS,
     )
+    zero_bf16_padding(kv_hidden, active)
     zero_bf16_padding(output, active)
 
 
@@ -566,17 +610,38 @@ def l3_prefill_c1a_reuse_cp(
         )
 
 
+def reuse_projection_bytes(capacity, hc_rows, active):
+    """Peak simultaneous FP8 payload, HC/QKV scratch and BF16 query for CP1."""
+    from utils import heap_align
+
+    if not hc_rows:
+        return 0
+    payload = heap_align(capacity, PREFILL_QKV_M_TILE) * D
+    scratch = heap_align(hc_rows, PREFILL_QKV_M_TILE) * (D // 64 + Q_LORA + HEAD_DIM) * 2
+    query = max(heap_align(active, PREFILL_QKV_M_TILE), 1) * Q_WIDTH * 2
+    return heap_align(payload) + heap_align(scratch) + heap_align(query)
+
+
 def prefill_reuse_bytes(specs, args):
     """C1A and C2A Reuse share this kernel and its standalone workspace."""
-    from utils import PrefillAttentionInputs, prefill_attention_peak
+    from utils import PrefillAttentionInputs, heap_align, prefill_attention_peak
 
-    inputs = PrefillAttentionInputs(specs, args, "main_slots")
+    inputs = PrefillAttentionInputs(specs, args, "main_slots", "window_cache")
+    writers = 0
     peak = 0
+    if CP_SIZE == 1 and USE_STAGE_WRITERS:
+        pages, rows = inputs.by_name["window_cache"].shape[-4:-2]
+        writers = heap_align(inputs.local * 4)
+        # The owner table retires before projection. Only the final write slots stay live.
+        peak = writers + heap_align(pages * rows * 4)
     for count, active in inputs.workloads:
         projected = active if CP_SIZE == 1 else inputs.local
         work = prefill_attention_peak(inputs.local, projected, count, full_rows=active)
-        peak = max(peak, inputs.entry + work)
-    return peak
+        if CP_SIZE == 1:
+            # Standalone HC covers all physical rows, including padding.
+            work = max(work, writers + reuse_projection_bytes(inputs.local, inputs.local, active))
+        peak = max(peak, work)
+    return inputs.entry + peak
 
 
 if __name__ == "__main__":
@@ -586,11 +651,11 @@ if __name__ == "__main__":
 
     from config import SUPPORTED_CP_SIZES
     from golden import mapped_pool_ratio_allclose, ratio_allclose, run
-    from prefill_c1a_full import build_c1a_specs, golden_c1a_prefill
+    from prefill_c1a_full import build_c1a_specs, golden_c1a_prefill, prefill_c1a_store_slots
     from quant import packed_cache_compare
     from pypto.ir import DistributedConfig
 
-    from utils import check_prefill_heaps, parse_prefill_groups, prefill_ring_heap
+    from utils import check_prefill_heaps, parse_prefill_groups, prefill_batch_layout, prefill_ring_heap
 
     output_close = ratio_allclose(atol=1e-2, rtol=1.0 / 128)
 
@@ -621,7 +686,7 @@ if __name__ == "__main__":
     parser.add_argument("--requests", type=int, default=1, help="request count per DP when query-lens is omitted")
     parser.add_argument("--query-lens", type=parse_prefill_groups, help="request lengths, e.g. '17,15;32'")
     parser.add_argument("--start-pos", type=parse_prefill_groups, help="request prefix lengths, e.g. '127,0;256'")
-    parser.add_argument("--case", default="normal", choices=["normal", "prefix"])
+    parser.add_argument("--case", default="normal", choices=["normal", "prefix", "slot-conflicts"])
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--save-data", action="store_true")
@@ -648,19 +713,91 @@ if __name__ == "__main__":
         enable_chip_swimlane=args.enable_chip_swimlane,
         enable_dep_gen=args.enable_dep_gen,
     )
-    attention_golden = functools.partial(golden_c1a_prefill, mode="reuse")
 
     def launch(case):
         specs = build_c1a_specs(case, entry, mode="reuse")
         return specs, dict(config, ring_heap=prefill_ring_heap(prefill_reuse_bytes(specs, case)))
 
+    padded_prefix = 114329 if USE_STAGE_WRITERS else 114333
     check_prefill_heaps(args, launch, (
         (2048, [2048], 817151, (1,) * 4), (2049, [2049], 817151, (1,) * 4), (2049, [2049], 821247, (2,) * 4),
         (8192, [4096, 4096], 61440, (1,) * 4), (8192, [4096, 4096], 126976, (2,) * 4),
-        (8192, [64] * 8, 120000, (1,) * 4), (8192, [64] * 8, 120125, (1,) * 4),
-        (8192, [64] * 8, 120126, (2,) * 4), (8192, [64] * 8, 120832, (2,) * 4),
+        (8192, [64] * 8, padded_prefix, (1,) * 4), (8192, [64] * 8, padded_prefix + 1, (2,) * 4),
+        (8192, [64] * 8, 120125, (2,) * 4), (8192, [64] * 8, 120832, (2,) * 4),
     ))
     specs, config = launch(args)
+    check_cache = packed_cache_compare(
+        mapped_pool_ratio_allclose(
+            "kv_write_slots", pool_name="window_cache",
+            mapping_shape=(len(devices), args.tokens), block_size=128, leading_rank_axis=True,
+            atol=0.0, rtol=0.0, max_error_ratio=0.01,
+        ),
+        mapped_pool_ratio_allclose(
+            "kv_write_slots", pool_name="window_cache scale",
+            mapping_shape=(len(devices), args.tokens), block_size=128, leading_rank_axis=True,
+            atol=0.0, rtol=0.0, max_error_ratio=0.0,
+        ),
+        fp4=False,
+    )
+
+    if args.case == "slot-conflicts":
+        lengths, _ = prefill_batch_layout(args)
+        active = sum(lengths[0])
+        if len(devices) != 1 or active < 8:
+            parser.error("slot-conflicts requires CP1, DP1 and at least eight active rows")
+        pages = next(spec.shape[1] for spec in specs if spec.name == "window_cache")
+        # Place two tails at matching offsets a power of two pages apart.
+        # Earlier duplicates must lose, and even valid-looking padding must not write.
+        width = min(128, (active - 4) // 2)
+        far_page = 1 << ((pages - 1).bit_length() - 1)
+        slots = torch.full((1, args.tokens), -1, dtype=torch.int64)
+        slots[0, active - 2 * width:active - width] = torch.arange(width)
+        slots[0, active - width:active] = far_page * 128 + torch.arange(width)
+        slots[0, :2] = slots[0, active - 2:active]
+        slots[0, active:] = 0
+        next(spec for spec in specs if spec.name == "kv_write_slots").init_value = lambda: slots.clone()
+
+        def final_writes(inputs, cache):
+            # Replay loads its own live count and slot map instead of the generated fixture.
+            raw = inputs["kv_write_slots"][0].clone()
+            count = int(inputs["kv_token_count"][0, 0])
+            if not 0 <= count <= raw.numel():
+                raise ValueError(f"invalid kv_token_count {count} for {raw.numel()} slots")
+            raw[count:] = -1
+            cache_rows = cache.shape[1] * cache.shape[2]
+            rows, counts = raw[(raw >= 0) & (raw < cache_rows)].unique(return_counts=True)
+            conflicts = rows[counts > 1]
+            if not conflicts.numel():
+                raise ValueError("slot-conflicts requires a repeated in-range slot among active KV rows")
+            writers = prefill_c1a_store_slots(raw, cache_rows)
+            return dict(inputs, kv_write_slots=writers.long().unsqueeze(0)), conflicts
+
+        check_row = ratio_allclose(atol=0.0, rtol=0.0, max_error_ratio=0.01)
+
+        def compare_cache(actual, expected, *, inputs, **kwargs):
+            try:
+                mapped, conflicts = final_writes(inputs, actual)
+            except ValueError as error:
+                return False, str(error)
+            passed, detail = check_cache(actual, expected, inputs=mapped, **kwargs)
+            if not passed:
+                return passed, detail
+            # A whole overwritten row can fit inside the pool-wide error budget.
+            for slot in conflicts.tolist():
+                got = actual.reshape(-1, WINDOW_CACHE_BYTES)[slot, :HEAD_DIM]
+                want = expected.reshape(-1, WINDOW_CACHE_BYTES)[slot, :HEAD_DIM]
+                ok, error = check_row(got, want, inputs=inputs, **kwargs)
+                if not ok:
+                    return False, f"overwritten window slot {slot}: {error}"
+            return passed, detail
+
+        def attention_golden(tensors):
+            mapped, _ = final_writes(tensors, tensors["window_cache"])
+            golden_c1a_prefill(mapped, mode="reuse")
+    else:
+        compare_cache = check_cache
+        attention_golden = functools.partial(golden_c1a_prefill, mode="reuse")
+
     result = run(
         a5_default_runtime="host_build_graph",
         fn=entry,
@@ -678,19 +815,7 @@ if __name__ == "__main__":
             "next_residual_mix": ratio_allclose(atol=2.5e-5, rtol=5e-3),
             "next_residual": ratio_allclose(atol=5e-4, rtol=8e-3),
             "output": compare_reuse_output,
-            "window_cache": packed_cache_compare(
-                mapped_pool_ratio_allclose(
-                    "kv_write_slots", pool_name="window_cache",
-                    mapping_shape=(len(devices), args.tokens), block_size=128, leading_rank_axis=True,
-                    atol=0.0, rtol=0.0, max_error_ratio=0.01,
-                ),
-                mapped_pool_ratio_allclose(
-                    "kv_write_slots", pool_name="window_cache scale",
-                    mapping_shape=(len(devices), args.tokens), block_size=128, leading_rank_axis=True,
-                    atol=0.0, rtol=0.0, max_error_ratio=0.0,
-                ),
-                fp4=False,
-            ),
+            "window_cache": compare_cache,
         },
     )
     if not result.passed:

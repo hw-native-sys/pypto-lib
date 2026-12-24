@@ -32,6 +32,11 @@ SOFTWARE.
 #include <c_api/asc_simd.h>
 
 namespace qkv_device {
+#ifdef QKV_TRANSFORM_ONLY
+constexpr bool kPrefillReuse = true;
+#else
+constexpr bool kPrefillReuse = false;
+#endif
 
 template <typename T1, typename T2>
 __aicore__ constexpr auto ceil_div(T1 a, T2 b) -> decltype(a + b) { return (a + b - 1) / b; }
@@ -532,8 +537,9 @@ __simd_callee__ inline void norm_quant_row(
 
         // Round to BF16 before RoPE, preserving the original tail layout and arithmetic
         if constexpr (BLOCK_H == kKVLatentDim) {
-            if (h_idx == kKVLatentDim - 2 * kVectorLenB16) {
+            if (kPrefillReuse || h_idx == kKVLatentDim - 2 * kVectorLenB16)
                 asc_storealign_intlv(input + h_idx, normalized[0], normalized[1]);
+            if (h_idx == kKVLatentDim - 2 * kVectorLenB16) {
                 asc_mem_bar(VST_VLD);
                 rope(input, cos_sin);
                 asc_mem_bar(VST_VLD);
@@ -556,14 +562,30 @@ __simd_callee__ inline void norm_quant_row(
     // Derive UE8M0 exponent E_g = ceil(log2(max_g / 448)) + 127 and inverse scale 2^(127 - E_g)
     vector_uint16_t scale_exponent = quant_abs_max;
     vector_bfloat16_t inverse_scale_table;
-    math::get_ue8m0_sf_exp(scale_exponent);
-    math::get_ue8m0_sf_inv(inverse_scale_table, scale_exponent);
+    // Prefill Q-B uses OCP floor(log2(amax))-8. Cache quantization uses the upward rule.
+    if constexpr (kPrefillReuse && BLOCK_H == kQLoraDim) {
+        asc_shiftright_scalar(scale_exponent, quant_abs_max, uint16_t(7), mask_b16);
+        asc_max_scalar(scale_exponent, scale_exponent, uint16_t(8), mask_b16);
+        asc_add_scalar(scale_exponent, scale_exponent, uint16_t(-8), mask_b16);
+        math::get_ue8m0_sf_inv(inverse_scale_table, scale_exponent);
+        vector_bool empty;
+        vector_uint16_t zero;
+        asc_duplicate_scalar(zero, uint16_t(0), mask_b16);
+        asc_eq_scalar(empty, scale_exponent, uint16_t(0), mask_b16);
+        auto& bits = reinterpret_cast<vector_uint16_t&>(inverse_scale_table);
+        asc_select(bits, zero, bits, empty);
+    } else {
+        math::get_ue8m0_sf_exp(scale_exponent);
+        math::get_ue8m0_sf_inv(inverse_scale_table, scale_exponent);
+    }
 
     // Pack adjacent group exponents into uint16: packed_sf[p] = E_{2p} | (E_{2p+1} << 8)
     vector_uint8_t packed_sf;
     asc_pack_to_low(packed_sf, scale_exponent);
     vector_int16_t sf_idx;
     asc_arange(sf_idx, int16_t(0));
+    if constexpr (kPrefillReuse && BLOCK_H == kQLoraDim)
+        asc_shiftleft_scalar(sf_idx, sf_idx, uint16_t(4), mask_b16);
     asc_add_scalar(sf_idx, sf_idx, int16_t(sf_offset), mask_b16);
     uint32_t num_sf_pairs = BLOCK_H / MX_SF_DIVISOR;
     const auto sf_pair_mask_b16 = asc_update_mask_b16(num_sf_pairs);
@@ -588,6 +610,14 @@ __simd_callee__ inline void norm_quant_row(
         asc_bfloat162float(y[1], scaled_odd, mask_b16);
         asc_bfloat162float_v2(y[2], scaled_even, mask_b16);
         asc_bfloat162float_v2(y[3], scaled_odd, mask_b16);
+        if constexpr (kPrefillReuse && BLOCK_H == kQLoraDim) {
+            // The OCP exponent allows normalized magnitudes up to 512.
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                asc_max_scalar(y[j], y[j], -448.0f, mask_b32);
+                asc_min_scalar(y[j], y[j], 448.0f, mask_b32);
+            }
+        }
         vector_fp8_e4m3fn_t fp8[4];
         auto& fp8_u8 = reinterpret_cast<vector_uint8_t(&)[4]>(fp8);
         vector_uint8_t packed;
@@ -718,7 +748,7 @@ __simd_vf__ inline void vf_transform(uint16_t num_rows, float eps_hi, float eps_
         vector_float sums;
         asc_loadalign(sums, rms_scale);
         auto scales = rstd_from_sum<Layout::kLatentDim>(sums, eps_hi, eps_lo);
-        if constexpr (kIsQ)
+        if constexpr (kIsQ && !kPrefillReuse)
             asc_mul_scalar(scales, scales, 2.0f, mask);
         vector_int32_t lane;
         vector_uint32_t index;
@@ -736,10 +766,15 @@ __simd_vf__ inline void vf_transform(uint16_t num_rows, float eps_hi, float eps_
         auto row_scale = rms_scale + row_idx * kVectorLenB32;
         if constexpr (kIsQ) {
             auto sf = reinterpret_cast<__ubuf__ uint16_t*>(Layout::kSF.addr);
-            constexpr uint32_t kSFBase = Layout::kNumRows * (H_BEGIN / MX_SF_DIVISOR);
-            norm_quant_row<BLOCK_H>(
-                row_input, row_scale, weight + H_BEGIN, output + H_BEGIN * pitch_rows + row_idx * kDataBlockBytes,
-                sf, kSFBase + row_idx * (BLOCK_H / MX_SF_DIVISOR), nullptr, pitch_rows);
+            if constexpr (kPrefillReuse) {
+                norm_quant_row<BLOCK_H>(row_input, row_scale, weight, output + row_idx * kQLoraDim,
+                                        sf, row_idx, nullptr, 1);
+            } else {
+                constexpr uint32_t kSFBase = Layout::kNumRows * (H_BEGIN / MX_SF_DIVISOR);
+                norm_quant_row<BLOCK_H>(
+                    row_input, row_scale, weight + H_BEGIN, output + H_BEGIN * pitch_rows + row_idx * kDataBlockBytes,
+                    sf, kSFBase + row_idx * (BLOCK_H / MX_SF_DIVISOR), nullptr, pitch_rows);
+            }
         } else {
             auto cos_sin = reinterpret_cast<__ubuf__ float*>(Layout::kCosSin.addr);
             auto row_output = output + row_idx * Layout::kOutputStride;
@@ -749,6 +784,9 @@ __simd_vf__ inline void vf_transform(uint16_t num_rows, float eps_hi, float eps_
     }
 }
 
+#ifdef QKV_TRANSFORM_ONLY
+} // namespace qkv_device
+#else
 // Repack ND tiles into padded NZ columns without writing the padded row
 template <uint32_t kNumRows, uint32_t kCols>
 __simd_vf__ inline void vf_nd_to_nz(__ubuf__ uint8_t* src, __ubuf__ uint8_t* dst) {
@@ -1633,3 +1671,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
     set_ctrl(ctrl);
 }
+#endif

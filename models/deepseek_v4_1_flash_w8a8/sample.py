@@ -416,7 +416,7 @@ def sample_rows(
     with pl.spmd(merge_workers, name_hint="a3_sample_merge_draw"):
         worker = pl.tile.get_block_idx()
         stride = pl.tile.get_block_num()
-        pos_f = pl.cast(pl.tile.arange(0, [1, COMPACT_TOPK], dtype=pl.INT32), pl.FP32)
+        pos_f = pl.tile.cast(pl.tile.arange(0, [1, COMPACT_TOPK], dtype=pl.INT32), pl.FP32)
         tmp_32x32 = pl.create_tile([SAMPLE_TOPK_BLOCKS, SAMPLE_TOPK_BLOCK_LEN], dtype=pl.FP32)
         for row in pl.range(worker, rows, stride):
             row_idx = pl.read(logit_row_indices, [row])
@@ -431,7 +431,7 @@ def sample_rows(
                     seed = pl.read(sampling_seeds, [row])
                     pos = pl.read(sampling_positions, [row])
                     top_vals, top_ids = _merge_leaves_to_top1024(arena, row)
-                    ids_f = pl.cast(top_ids, pl.FP32)
+                    ids_f = pl.tile.cast(top_ids, pl.FP32)
                     weights, block_sums, total_w = _prepare_top1024_weights(
                         top_vals, ids_f, pos_f, tmp_32x32, temperature, top_k, top_p
                     )
@@ -491,7 +491,7 @@ def dspark_rejection_sample(
         with pl.spmd(merge_workers, name_hint="a3_dspark_merge_reject"):
             worker = pl.tile.get_block_idx()
             stride = pl.tile.get_block_num()
-            pos_f = pl.cast(pl.tile.arange(0, [1, COMPACT_TOPK], dtype=pl.INT32), pl.FP32)
+            pos_f = pl.tile.cast(pl.tile.arange(0, [1, COMPACT_TOPK], dtype=pl.INT32), pl.FP32)
             tmp_32x32 = pl.create_tile([SAMPLE_TOPK_BLOCKS, SAMPLE_TOPK_BLOCK_LEN], dtype=pl.FP32)
             for row in pl.range(worker, active_rows, stride):
                 req = row // DSPARK_VERIFY_ROWS
@@ -510,7 +510,7 @@ def dspark_rejection_sample(
                         seed = pl.read(sampling_seeds, [req])
                         pos = pl.read(position_ids, [row])
                         top_vals, top_ids = _merge_leaves_to_top1024(arena, row)
-                        ids_f = pl.cast(top_ids, pl.FP32)
+                        ids_f = pl.tile.cast(top_ids, pl.FP32)
                         weights, block_sums, total_w = _prepare_top1024_weights(
                             top_vals, ids_f, pos_f, tmp_32x32, temperature, top_k, top_p
                         )

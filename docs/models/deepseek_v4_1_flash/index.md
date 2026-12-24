@@ -61,7 +61,7 @@ attention work across context-parallel ranks. MoE distributes experts across
 ranks in both phases, and the vocabulary projection can be sharded independently.
 
 [DSpark](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py) uses a draft
-model to propose three tokens. The target model verifies the draft and applies
+model to propose one to seven tokens. The target model verifies the draft and applies
 rejection sampling.
 
 ### Static EPLB placement for decode
@@ -101,9 +101,10 @@ tables alone would select the wrong experts.
 The stock decode and DSpark runners disable EPLB. In an EPLB-enabled
 composition, pass the target tables as `eplb_l2p` and `eplb_rc` to
 `decode_fwd`, which forwards them to both `decode_encoder` and
-`decode_decoder`. For DSpark, pass those tables and `draft_eplb_l2p` and
-`draft_eplb_rc` to `_decode_fwd_dspark_body`. Set `use_eplb=True` in the
-composition. Independently planned layers require separate weight banks.
+`decode_decoder`. For DSpark, also pass the draft tables as
+`draft_eplb_l2p` and `draft_eplb_rc` to `dspark_query`. In your L2
+composition, set `use_eplb=True` on both `decode_fwd` and `dspark_query`.
+Independently planned layers require separate weight banks.
 Layers sharing one bank must share its placement and packed weights.
 
 Leave `--balanced-routing` off for model inference. This benchmark option
@@ -139,7 +140,23 @@ sampled IDs. The caller pads the LM-head row-index list with -1 to its aligned
 capacity. Select the rank-local request capacity with `--max-requests`; the
 LM-head row capacity is rounded up to a multiple of 16.
 
-DSpark proposes three tokens per request. Its batch capacity `B` is
+Set `PYPTO_V41_DSPARK_K` to the number of proposals per request before
+importing the model. K ranges from 1 to 7 and defaults to 3. The target
+verifies one anchor and K proposals. The equivalent `PYPTO_V41_DECODE_SEQ`
+or `--decode-seq` value is K + 1, from 2 to 8. Empty environment values
+are ignored. All explicit settings must agree.
+
+Use the same K for compilation and serving (`num_speculative_tokens`).
+Start a fresh process and rebuild the graph and recurrent state when
+changing K. Keep artifacts for different widths in separate directories.
+For K=5, the following commands select the same six-row graph.
+
+```bash
+PYPTO_V41_DSPARK_K=5 python models/deepseek_v4_1_flash/decode_fwd_dspark.py --compile-only --active-requests 2
+python models/deepseek_v4_1_flash/decode_fwd_dspark.py --decode-seq 6 --compile-only --active-requests 2
+```
+
+The batch capacity `B` is
 configured in [`config.py`](../../../models/deepseek_v4_1_flash/config.py).
 Draft and target sampling share the per-request temperatures, top-p
 thresholds, and seeds of shape `[B]`. DSpark uses the fixed candidate width
@@ -148,15 +165,14 @@ without an additional per-request top-k limit. The caller supplies logical
 in recurrent state. Markov confidence weights use BF16.
 
 Set `--decode-batch` to the request capacity **per rank**. Supported
-capacities are 1 through 64, 128 and 256. Each request has space for four
+capacities are 1 through 64, 128 and 256. Each request has space for `K + 1`
 verification rows. In the standalone `decode_fwd_dspark.py` fixture,
 `--active-requests` selects the number submitted per rank and defaults to 1.
 With `--decode-batch 256 --active-requests 256` on eight physical cards,
-one call submits 2,048 requests with 8,192 verification rows.
+one call submits 2,048 requests with 8,192 rows at K=3 or 12,288 rows at K=5.
 
 The per-rank persistent MTP pool uses `max(65, B + 1)` slots, including
-reserved slot 0. Each slot has three rows. The row count `P` is 195 for
-B up to 64, 387 for B=128 and 771 for B=256.
+reserved slot 0. Each slot has K rows. The row count is `P = max(65, B + 1) * K`.
 
 | Tensor | Shape | Dtype |
 |---|---|---|
@@ -166,7 +182,7 @@ B up to 64, 387 for B=128 and 771 for B=256.
 | `mtp_logprobs_pool` | `[P, 1024]` | FP32 |
 
 Logical slot `s` maps to physical slot `s+1`; zero-based proposal `j` is stored
-at row `(s+1)*3+j`. Initialize each reserved slot-0 row with token
+at row `(s+1)*K+j`. Initialize each reserved slot-0 row with token
 `vocab_size-1`, confidence 1, candidate IDs `[vocab_size-1, 1, ..., 1023]`,
 and log probabilities `[0, -inf, ...]`. Other rows hold the proposal
 tokens, confidence scores, unsorted candidate IDs, and normalized log probabilities.
@@ -198,9 +214,12 @@ The `l2_decode_fwd_dspark_kernel` entry shares decoding and sampling with
 `l2_decode_fwd_dspark`. It accepts scalar counts for the local rank and the two
 complete Engram tables for layers 1 and 14. Its configuration is EP8, CP1,
 LM-head TP1, 16 request slots, four rows per slot and three draft layers.
-The PROGRAM host reads the count vectors and passes local counts and the TP group row count to L2.
-The TP1 KERNEL derives the group row count locally, keeping one row for idle ranks.
-PROGRAM retains its sharded Engram windows.
+PROGRAM reads the count vectors on the host and passes each rank's live
+attention and MoE token counts to L2. The TP1 KERNEL accepts these counts
+directly. Both use fixed launch capacities. PROGRAM retains its sharded
+Engram windows. Existing packed EPLB compositions can still call
+`_decode_fwd_dspark_body` with the same argument order. Its `group_rows`
+argument is retained for compatibility and no longer sizes the LM heads.
 
 Prepare the HBG kernel on the host in an environment with PyPTO, Simpler,
 PTOAS and the A5 toolchain. Run each specialization in a fresh process from

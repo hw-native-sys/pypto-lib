@@ -124,6 +124,12 @@ struct GateConfig {
     static constexpr bool Mid = Mode == GateMode::Mid;
     static constexpr bool Large = Mode == GateMode::Large;
     static constexpr bool General = Mode == GateMode::General;
+    // Split-K starts while HC still owns the lower intra-block flags.
+#ifdef MHC_PREFILL_GATE
+    static constexpr int Projected = 15, Consumed = 14;
+#else
+    static constexpr int Projected = 4, Consumed = 5;
+#endif
     static constexpr int Hidden = 5120;
     static constexpr int InputExperts = FUSED_GATE_REPLAY_EXPERTS;
     static constexpr int Experts = (InputExperts + 63) / 64 * 64;
@@ -172,6 +178,19 @@ struct InputStrides {
     int weight;
     int weight_rows = 0;
 };
+
+#ifdef MHC_PREFILL_GATE
+template <int Ready>
+__aicore__ __attribute__((always_inline)) inline void WaitHcRows()
+{
+    // Every AIV contributes H slices. Release MTE2 only after both lanes
+    // on every cluster have completed their MTE3 stores for this half.
+    asc_sync_intra_wait(PIPE_MTE2, Ready);
+    asc_sync_intra_wait(PIPE_MTE2, Ready + 16);
+    asc_sync_inter_arrive(PIPE_MTE2, 4);
+    asc_sync_inter_wait(PIPE_MTE2, 4);
+}
+#endif
 
 template <typename Config>
 struct CubeGate {
@@ -418,6 +437,10 @@ struct CubeGate {
         __gm__ bfloat16_t* x, __gm__ bfloat16_t* weight, __gm__ float* partials,
         int active, int input_rows, int plane_rows, int worker, InputStrides strides)
     {
+        // With no waves, single-panel Replay cannot release the prefetch events.
+        if (active <= 0) {
+            return;
+        }
         const int tiles = (active + TokenTile - 1) / TokenTile;
         PrimeEvents();
 
@@ -433,11 +456,16 @@ struct CubeGate {
         const bool has_experts = Config::InputExperts == Experts || column < Config::InputExperts;
         auto* w = has_experts ? weight + column * strides.weight + k : weight;
 
-        if (has_experts && (single_panel || panel < tiles)) {
-            const int row = panel * TokenTile;
-            const int rows = load_rows - row < TokenTile ? load_rows - row : TokenTile;
+        auto prime = [&](int row, int rows) __aicore__ {
             Prefetch<Dense, 0, 0, true>(x + row * strides.activation + k, w, rows, strides);
             Prefetch<Dense, 1, 1, true>(x + row * strides.activation + k + LoadK, w + LoadK, rows, strides);
+        };
+#ifdef MHC_PREFILL_GATE
+        WaitHcRows<prefill_reuse::kPrefixReady>();
+#endif
+        if (has_experts && (single_panel || panel < tiles)) {
+            const int row = panel * TokenTile;
+            prime(row, load_rows - row < TokenTile ? load_rows - row : TokenTile);
         }
         for (int wave = 0; wave < waves; ++wave) {
             const int tile = wave * panels_per_wave + panel;
@@ -445,7 +473,16 @@ struct CubeGate {
                 const int row = tile * TokenTile;
                 const int rows = load_rows - row < TokenTile ? load_rows - row : TokenTile;
                 const int next_row = row + panels_per_wave * TokenTile;
-                const bool has_next = tile + panels_per_wave < tiles;
+                bool has_next = tile + panels_per_wave < tiles;
+#ifdef MHC_PREFILL_GATE
+                // Do not prefetch a second-half row across the HC handoff.
+                if (wave + 1 == waves / 2)
+                    has_next = false;
+                if (wave == waves / 2) {
+                    WaitHcRows<kProjectionInputReady>();
+                    prime(row, rows);
+                }
+#endif
                 const int next_rows = has_next ? (load_rows - next_row < TokenTile ? load_rows - next_row : TokenTile) : 0;
                 auto* current_x = x + row * strides.activation + k;
                 auto* next_x = next_rows > 0 ? x + next_row * strides.activation + k : (Config::Replay ? current_x : x);
@@ -474,14 +511,14 @@ struct CubeGate {
             ffts_cross_core_sync(PIPE_FIX, getFFTSMsg(0, 10));
             wait_flag_dev(PIPE_FIX, 10);
             if (wave > 0) {
-                wait_intra_block(PIPE_FIX, 5);
+                wait_intra_block(PIPE_FIX, Config::Consumed);
                 if constexpr (Config::DualSplitKAiv) {
-                    wait_intra_block(PIPE_FIX, 21);
+                    wait_intra_block(PIPE_FIX, Config::Consumed + 16);
                 }
             }
-            set_intra_block(PIPE_FIX, 4);
+            set_intra_block(PIPE_FIX, Config::Projected);
             if constexpr (Config::DualSplitKAiv) {
-                set_intra_block(PIPE_FIX, 20);
+                set_intra_block(PIPE_FIX, Config::Projected + 16);
             }
         }
         DrainEvents();
@@ -491,6 +528,9 @@ struct CubeGate {
         __gm__ bfloat16_t* x, __gm__ bfloat16_t* weight, __gm__ float* logits,
         int active, int input_rows, int experts, int worker, int workers, InputStrides strides)
     {
+        if (active <= 0) {
+            return;
+        }
         const int row_tiles = (active + TokenTile - 1) / TokenTile;
         const int expert_tiles = (experts + ExpertTile - 1) / ExpertTile;
         PrimeEvents();
@@ -551,6 +591,7 @@ struct CubeGate {
 
 } // namespace deepseek_v41_gate
 
+#ifndef MHC_PREFILL_GATE
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
     using namespace deepseek_v41_gate;
@@ -565,6 +606,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     pipe_barrier(PIPE_ALL);
     set_ctrl(saved_ctrl);
 }
+#endif
 
 #elif defined(__DAV_VEC__)
 
@@ -1031,6 +1073,9 @@ __aicore__ __attribute__((always_inline)) inline void RouteGeneral(
     int active, int experts, int bias_rows, int topk, int worker, int workers,
     int bias_stride, int index_stride, int weight_stride)
 {
+    if (active <= 0) {
+        return;
+    }
     constexpr int Rows = Config::VectorRows;
     using Workspace = VectorWorkspace<Config>;
 
@@ -1180,7 +1225,7 @@ __aicore__ __attribute__((always_inline)) inline void RouteLarge(
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
     const int waves = (active + Config::WaveRows - 1) / Config::WaveRows;
     for (int wave = 0; wave < waves; ++wave) {
-        wait_intra_block(PIPE_MTE2, 4);
+        wait_intra_block(PIPE_MTE2, Config::Projected);
         const int first = wave * Config::WaveRows + worker * RowsPerWorker;
         const int end = first + RowsPerWorker < active ? first + RowsPerWorker : active;
         if (first < end) {
@@ -1206,7 +1251,7 @@ __aicore__ __attribute__((always_inline)) inline void RouteLarge(
             }
         }
         if (wave + 1 < waves) {
-            set_intra_block(PIPE_MTE3, 5);
+            set_intra_block(PIPE_MTE3, Config::Consumed);
         }
     }
     wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID0);
@@ -1220,6 +1265,9 @@ __aicore__ __attribute__((always_inline)) inline void Route(
     int active, int plane_rows, int bias_rows, int worker, int bias_stride, int index_stride,
     int weight_stride)
 {
+    if (active <= 0) {
+        return;
+    }
     constexpr int Rows = Config::VectorRows;
     constexpr int Experts = Config::Experts;
     constexpr int Slices = Config::Slices;
@@ -1335,6 +1383,7 @@ __aicore__ __attribute__((always_inline)) inline void Route(
 }
 } // namespace deepseek_v41_gate_aiv
 
+#ifndef MHC_PREFILL_GATE
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
 {
     using namespace deepseek_v41_gate;
@@ -1374,6 +1423,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
     pipe_barrier(PIPE_ALL);
     set_ctrl(saved_ctrl);
 }
+#endif
 
 #endif
 
@@ -2428,17 +2478,18 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     const uint32_t shape_n = static_cast<uint32_t>(gate_dim(slots, gate_weight, 0));
     const uint32_t full_k = static_cast<uint32_t>(gate_dim(slots, gate_weight, 1));
     const int64_t bias_rows_raw = gate_dim(slots, gate_bias, 0);
+    const int32_t requested = static_cast<int32_t>(slots[active_arg]);
 #ifdef MEGA_MHC_FFN
     const int64_t scratch_raw = ffn_scratch_size(slots);
 #ifdef MHC_FIXED_ROWS
-    constexpr uint32_t live_rows = MHC_FIXED_ROWS;
+    constexpr uint32_t max_token = MHC_FIXED_ROWS;
 #else
-    // Short batches consume the live HC rows. Keep route buffers at
+    // Short batches use the planned HC rows. Keep route buffers at
     // full capacity so the expert kernel always finds the same offsets.
-    const uint32_t live_rows = static_cast<uint32_t>(gate_dim(slots, 0, 0));
+    const uint32_t max_token = static_cast<uint32_t>(gate_dim(slots, 0, 0));
 #endif
     if (x_rows != kFfnRows || shape_n != kFfnExperts || full_k != 5120 || bias_rows_raw != 1 ||
-        static_cast<int32_t>(slots[active_arg]) != static_cast<int32_t>(live_rows))
+        requested < 0 || static_cast<uint32_t>(requested) > max_token)
         trap();
     constexpr uint32_t capacity = kFfnRows;
     constexpr uint32_t num_topk = kFfnTopK;
@@ -2449,7 +2500,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
     const uint32_t capacity = static_cast<uint32_t>(gate_dim(slots, scratch + 1, 0));
     const uint32_t num_topk = static_cast<uint32_t>(gate_dim(slots, scratch + 1, 1));
 #endif
-    const int32_t requested = static_cast<int32_t>(slots[active_arg]);
     const uint32_t rank = static_cast<uint32_t>(slots[active_arg + 3]);
     const uint32_t peers = static_cast<uint32_t>(slots[active_arg + 4]);
     const uint32_t local_slots = static_cast<uint32_t>(slots[active_arg + 5]);
@@ -2498,7 +2548,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
         out_indices,
         out_weights,
         capacity,
-        live_rows,
+        active,
         kFfnExperts,
         5120,
 #else

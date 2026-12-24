@@ -2686,60 +2686,17 @@ def l3_engram_device(
         l2_engram(ids[rank], table, wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
 
 
-@pl.jit
-def l2_engram_native(
-    ids: pl.Tensor[[TEST_LOOKUPS_DYN, 1], pl.INT32],
-    payload: pl.Tensor[[2, TEST_SHARD_ROWS, HEAD_DIM], pl.UINT8],
-    scales: pl.Tensor[[2, TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], pl.UINT8],
-    wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
-    weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
-    x: pl.Tensor[[2, T_DYN, HC_MULT, D], pl.BF16],
-    out: pl.Out[pl.Tensor[[2, T_DYN, HC_MULT, D], pl.BF16]],
-):
-    """Exercise the rank kernel's two independent layer-local lookups and gates."""
-    tokens = pl.tensor.dim(x, 1)
-    kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
-    kv1 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
-    engram_native_project(ids, payload[0], scales[0], payload[1], scales[1], wkv, wkv_scale, kv0, kv1, tokens)
-    engram_gate_apply(kv0, weight[0], x[0], out[0], tokens)
-    engram_gate_apply(kv1, weight[1], x[1], out[1], tokens)
-    return out
-
-
-@pl.jit.host
-def l3_engram_native(
-    ids: pl.Tensor[[RANKS_DYN, TEST_LOOKUPS_DYN, 1], pl.INT32],
-    payload: pl.Tensor[[RANKS_DYN, 2, TEST_SHARD_ROWS, HEAD_DIM], pl.UINT8],
-    scales: pl.Tensor[[RANKS_DYN, 2, TEST_SHARD_ROWS, HEAD_DIM // MX_GROUP], pl.UINT8],
-    wkv: pl.Tensor[[2, ENGRAM_K, ENGRAM_WEIGHT_N], pl.FP8E4M3FN],
-    wkv_scale: pl.Tensor[[2 * (ENGRAM_K // 32), ENGRAM_WEIGHT_N], pl.FP8E8M0],
-    weight: pl.Tensor[[2, HC_MULT, D], pl.FP32],
-    x: pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.BF16],
-    out: pl.Out[pl.Tensor[[RANKS_DYN, 2, T_DYN, HC_MULT, D], pl.BF16]],
-):
-    """Each rank owns complete, bounded tables for layers 1 and 14."""
-    for rank in pl.range(pld.world_size()):
-        l2_engram_native(ids[rank], payload[rank], scales[rank], wkv, wkv_scale, weight, x[rank], out[rank], device=rank)
-
-
-def build_tensor_specs(ranks, tokens, *, weight_slots=1, native=False, prefill=False):
+def build_tensor_specs(ranks, tokens, *, weight_slots=1, prefill=False):
     """Build the validation tensors and their sharded window payload."""
     from golden import TensorSpec
     from quant import pack_mx_b_scale
 
     generator = torch.Generator().manual_seed(17)
-    group_size = 1 if native else ENGRAM_PARALLEL_SIZE or ranks
+    group_size = ENGRAM_PARALLEL_SIZE or ranks
     active = tokens - TEST_PREFILL_PAD if prefill else tokens
-    if native:
-        active = min(4, tokens)
     ids = build_random_engram_ids(ranks, tokens, active, group_size * TEST_SHARD_ROWS)
     heads = ids.view(ranks, len(M.engram_layer_ids), tokens, N_HASH_COLS)
-    if native:
-        # A mixed panel covers the first and last rows alongside invalid heads.
-        panel = torch.tensor([0, -1, TEST_SHARD_ROWS - 1, -1], dtype=torch.int32)
-        heads[:, :, 0, :HEADS_PER_TILE] = panel
-    elif active > 1:
+    if active > 1:
         heads[:, :, 0] = -1
     payload_shape = (ranks, 2 * TEST_SHARD_ROWS, HEAD_DIM)
     payload = torch.randint(-16, 17, payload_shape, generator=generator).to(torch.float8_e4m3fn).view(torch.uint8)
@@ -2750,13 +2707,6 @@ def build_tensor_specs(ranks, tokens, *, weight_slots=1, native=False, prefill=F
         heads[:, :, active - 1, ::2] = -1
     scale_shape = (ranks, 2 * TEST_SHARD_ROWS, HEAD_DIM // 32)
     scales = torch.randint(124, 131, scale_shape, generator=generator, dtype=torch.uint8)
-    if native:
-        # Leave the remaining rows random. Distinct nonzero first rows make
-        # swaps of either the payload or the scale tables observable.
-        payload[:, 0] = torch.tensor(4.0, dtype=torch.float8_e4m3fn).view(torch.uint8)
-        payload[:, TEST_SHARD_ROWS] = torch.tensor(-8.0, dtype=torch.float8_e4m3fn).view(torch.uint8)
-        scales[:, 0] = 126
-        scales[:, TEST_SHARD_ROWS] = 128
     channels = torch.arange(0, ENGRAM_K, TEST_CHANNEL_STEP)
     if weight_slots == 1:
         # Include one nonzero weight channel in each K128 slice.
@@ -2797,13 +2747,6 @@ def build_tensor_specs(ranks, tokens, *, weight_slots=1, native=False, prefill=F
         gate_spec,
         TensorSpec("x", [ranks, 2, tokens, HC_MULT, D], torch.bfloat16, init_value=init_x),
     ]
-    if native:
-        payload = payload.unflatten(1, (2, TEST_SHARD_ROWS))
-        scales = scales.unflatten(1, (2, TEST_SHARD_ROWS))
-        specs[1:1] = [
-            TensorSpec("payload", list(payload.shape), payload.dtype, init_value=payload),
-            TensorSpec("scales", list(scales.shape), scales.dtype, init_value=scales),
-        ]
     if prefill:
         specs.append(TensorSpec("pre_mix", [ranks, 2, tokens, HC_MULT], torch.float32, init_value=1.0))
     else:
@@ -2821,17 +2764,12 @@ def golden_engram(tensors, *, payload, scales):
     valid = row_ids >= 0
     layers = torch.arange(layers_count).reshape(1, layers_count, 1, 1).expand_as(row_ids)[valid]
     selected = row_ids[valid]
-    if payload.ndim == 4:
-        owner = torch.arange(ranks).reshape(ranks, 1, 1, 1).expand_as(row_ids)[valid]
-        rows = tensors["payload"][owner, layers, selected].view(torch.float8_e4m3fn).float()
-        codes = tensors["scales"][owner, layers, selected].int() - 127
-    else:
-        group_size = ENGRAM_PARALLEL_SIZE or ranks
-        group_base = torch.arange(ranks).reshape(ranks, 1, 1, 1) // group_size * group_size
-        owner = selected // TEST_SHARD_ROWS + group_base.expand_as(row_ids)[valid]
-        address = layers * TEST_SHARD_ROWS + selected % TEST_SHARD_ROWS
-        rows = payload[owner, address].view(torch.float8_e4m3fn).float()
-        codes = scales[owner, address].int() - 127
+    group_size = ENGRAM_PARALLEL_SIZE or ranks
+    group_base = torch.arange(ranks).reshape(ranks, 1, 1, 1) // group_size * group_size
+    owner = selected // TEST_SHARD_ROWS + group_base.expand_as(row_ids)[valid]
+    address = layers * TEST_SHARD_ROWS + selected % TEST_SHARD_ROWS
+    rows = payload[owner, address].view(torch.float8_e4m3fn).float()
+    codes = scales[owner, address].int() - 127
     values = rows[:, ::TEST_CHANNEL_STEP]
     exponents = codes[:, ::TEST_CHANNEL_STEP // MX_GROUP]
     active = torch.zeros((*row_ids.shape, HEAD_DIM // TEST_CHANNEL_STEP), dtype=torch.float32)
@@ -2895,21 +2833,6 @@ def compare_engram_prefill(actual, expected, **kwargs):
     return compare_engram_output(actual[:, :, :active], expected[:, :, :active], **kwargs)
 
 
-def compare_native_output(actual, expected, *, inputs, **kwargs):
-    """Budget each projection separately and require exact bypass on padded rows."""
-    live = inputs["ids"].reshape(*actual.shape[:3], N_HASH_COLS).ge(0).any(-1)
-    if not torch.equal(actual[~live], inputs["x"][~live]):
-        return False, "Padded Engram rows changed"
-    for slot, layer in enumerate(M.engram_layer_ids):
-        mask = live[:, slot]
-        observed = actual[:, slot][mask]
-        reference = expected[:, slot][mask]
-        ok, detail = compare_engram_output(observed[None, None], reference[None, None], inputs=inputs, **kwargs)
-        if not ok:
-            return False, f"Engram layer {layer}: {detail}"
-    return True, ""
-
-
 def compare_engram_output(actual, expected, **kwargs):
     """Check the final token separately from the full Engram output."""
     from golden import ratio_allclose
@@ -2940,7 +2863,6 @@ if __name__ == "__main__":
     parser.add_argument("--save-data", action="store_true")
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--two-bank", action="store_true", help="validate distinct two-bank weights and scales")
-    parser.add_argument("--native-tables", action="store_true", help="validate both layer-local KERNEL lookups")
     parser.add_argument("--prefill", action="store_true", help="validate masked prefill with seven padded rows")
     parser.add_argument("--enable-chip-swimlane", type=int, nargs="?", const=1, default=0, choices=range(5))
     add_engram_arguments(parser, table_rows=False)
@@ -2956,12 +2878,10 @@ if __name__ == "__main__":
         parser.error("--tokens must be positive")
     if args.two_bank and ENGRAM_STORAGE == "device":
         parser.error("--two-bank requires host lookup storage")
-    if args.prefill and (args.native_tables or args.two_bank or ENGRAM_STORAGE != "host"):
+    if args.prefill and (args.two_bank or ENGRAM_STORAGE != "host"):
         parser.error("--prefill uses one weight bank and host lookup storage")
 
-    if args.native_tables and (args.tokens or 0) > 64:
-        parser.error("--native-tables supports at most 64 token rows")
-    weight_slots = 2 if args.two_bank or args.native_tables else 1
+    weight_slots = 2 if args.two_bank else 1
     if args.tokens is not None:
         token_counts = (args.tokens,)
     elif args.prefill:
@@ -2969,8 +2889,6 @@ if __name__ == "__main__":
         token_counts = (PREFILL_PROJ_TILE // 2 + 17,)
     elif args.runtime_dir or args.golden_data:
         token_counts = (8,)
-    elif args.native_tables:
-        token_counts = (16, 32, 64)
     elif args.two_bank:
         token_counts = (16, 64, 129, 257)
     else:
@@ -2979,7 +2897,7 @@ if __name__ == "__main__":
         print(f"[ENGRAM] Validating {tokens} token rows per layer and rank (weight_slots={weight_slots})", flush=True)
         capacity = tokens + TEST_PREFILL_PAD if args.prefill else tokens
         specs, payload, scales = build_tensor_specs(
-            len(device_ids), capacity, weight_slots=weight_slots, native=args.native_tables, prefill=args.prefill,
+            len(device_ids), capacity, weight_slots=weight_slots, prefill=args.prefill,
         )
         entry = l3_engram_two_bank if args.two_bank else l3_engram
         golden = golden_engram
@@ -2990,10 +2908,7 @@ if __name__ == "__main__":
             compare = {"x": compare_engram_prefill, "pre_mix": ratio_allclose(atol=0, rtol=0, max_error_ratio=0)}
         packed_table = pack_engram_table(payload, scales)
         sources = None
-        if args.native_tables:
-            entry = l3_engram_native
-            compare = {"out": compare_native_output}
-        elif ENGRAM_STORAGE == "device":
+        if ENGRAM_STORAGE == "device":
             entry = l3_engram_device
             specs[1:1] = [
                 TensorSpec("payload", list(packed_table.shape), packed_table.dtype, init_value=packed_table),
@@ -3036,7 +2951,6 @@ if __name__ == "__main__":
         and args.golden_data is None
         and not args.save_data
         and not args.two_bank
-        and not args.native_tables
         and not args.prefill
         and not args.enable_chip_swimlane
         and not _bench_enabled()
@@ -3046,7 +2960,6 @@ if __name__ == "__main__":
         for extra_args in (
             ("--prefill",),
             ("--two-bank",),
-            ("--native-tables", "--tokens", "64"),
             ("--tokens", "257", "--engram-lookup", "device"),
         ):
             command = [

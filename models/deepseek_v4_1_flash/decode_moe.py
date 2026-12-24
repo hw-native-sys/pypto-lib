@@ -313,6 +313,7 @@ def route_decode_megamoe(
     x_norm: pl.Tensor, gate_weight: pl.Tensor, correction_bias: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32], force_topk: pl.Tensor,
     local_experts: pl.constexpr, topk: pl.constexpr, n_logical: pl.constexpr,
+    max_token: pl.Scalar[pl.INDEX],
 ):
     """Select the routes and weights for the native MegaMoE launch."""
     pl.static_assert(
@@ -323,7 +324,7 @@ def route_decode_megamoe(
     weights = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.FP32)
     mega_gate(
         x_norm, gate_weight, correction_bias, num_tokens, indices, weights,
-        n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
+        n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False, max_token=max_token,
     )
     if BALANCED_ROUTING:
         dispatch_indices = force_topk
@@ -340,6 +341,7 @@ def route_decode_megamoe_eplb(
     rank: pl.Scalar[pl.INT32], layer_id: pl.Scalar[pl.INT32],
     local_experts: pl.constexpr, topk: pl.constexpr,
     n_logical: pl.constexpr, bank_layers: pl.constexpr,
+    max_token: pl.Scalar[pl.INDEX],
 ):
     """Route over logical experts and map selected IDs to physical EP slots via EPLB."""
     indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
@@ -362,7 +364,7 @@ def route_decode_megamoe_eplb(
     else:
         mega_gate(
             x_norm, gate_weight, correction_bias, num_tokens, indices, weights,
-            n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False,
+            n_experts=n_logical, topk=topk, capacity=MOE_TOKENS, fused_prefill=False, max_token=max_token,
         )
         mapped_indices = pl.create_tensor([MOE_TOKENS, topk], dtype=pl.INT32)
         dispatch_indices = eplb_map_routes(
@@ -420,7 +422,7 @@ def l2_megamoe(
     )
     moe_indices, moe_weights = route_decode_megamoe(
         x_norm, gate_weight, correction_bias, local_num_tokens, force_topk,
-        N_LOCAL_EXPERTS, TOPK, N_EXPERTS,
+        N_LOCAL_EXPERTS, TOPK, N_EXPERTS, MOE_TOKENS,
     )
     decode_megamoe(
         moe_indices, x_norm, moe_weights, output,

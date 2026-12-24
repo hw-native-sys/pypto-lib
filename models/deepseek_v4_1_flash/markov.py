@@ -15,7 +15,7 @@ import torch
 from config import (
     B_DYN as B_DYN, DP_SIZE,
     DSPARK_MARKOV_RANK, DSPARK_QUERY_WIDTH,
-    EP_SIZE, FLASH, DECODE_BATCH, MAX_DECODE_BATCH,
+    EP_SIZE, FLASH, DECODE_BATCH, DECODE_SEQ, MAX_DECODE_BATCH,
     SUPPORTED_EP_SIZES, SUPPORTED_LM_HEAD_TP_SIZES, LM_HEAD_TP_SIZE,
 )
 from sample import (
@@ -64,7 +64,7 @@ else:
     SPLIT_N_SHARDS = 1
 SHARD_BUF_ROWS = DECODE_BATCH * SPLIT_N_SHARDS if SPLIT_N_SHARDS > 1 else 1
 
-# L2 cache policy: pin W2 across steps 0->1, hit L2 and demote on step 2, keep logits L2-warm for TopK.
+# L2 cache policy: pin W2 across early steps, hit L2 and demote on the final step, keep logits L2-warm for TopK.
 W2_CACHE_EARLY = pl.CachePolicy.NORMAL_PERSISTENT
 W2_CACHE_FINAL = pl.CachePolicy.NORMAL_FIRST_VICTIM
 W2_OUT_CACHE = pl.CachePolicy.NORMAL_FIRST_VICTIM
@@ -74,9 +74,9 @@ W2_OUT_CACHE = pl.CachePolicy.NORMAL_FIRST_VICTIM
 def markov_gather_step0(
     initial: pl.Tensor[[1, DECODE_BATCH], pl.INT32],
     embedding: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
-    output: pl.Tensor[[DECODE_BATCH, MARKOV_RANK], pl.BF16],
+    output: pl.Tensor[[DSPARK_QUERY_WIDTH * DECODE_BATCH, MARKOV_RANK], pl.BF16],
 ):
-    """Gather the initial Markov embeddings for all requests."""
+    """Gather the initial Markov embeddings into step 0 of the stacked embedding buffer."""
     workers = pl.min(DECODE_BATCH, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="markov_gather_vector"):
         for row in pl.range(pl.tile.get_block_idx(), DECODE_BATCH, pl.tile.get_block_num()):
@@ -95,7 +95,7 @@ def markov_gather_step0(
 
 @pl.jit.inline(auto_scope=False)
 def markov_w2(
-    activation: pl.Tensor[[DECODE_BATCH, MARKOV_RANK], pl.BF16],
+    activation: pl.Tensor[[DSPARK_QUERY_WIDTH * DECODE_BATCH, MARKOV_RANK], pl.BF16],
     weights: pl.Tensor[[VOCAB, MARKOV_RANK], pl.BF16],
     logits: pl.Tensor[[DECODE_BATCH * DSPARK_QUERY_WIDTH, VOCAB], pl.FP32],
     step: pl.Scalar[pl.INT32],
@@ -111,6 +111,7 @@ def markov_w2(
     with pl.spmd(workers, name_hint="markov_w2_cube"):
         worker = pl.tile.get_block_idx()
         output = pl.tensor.view(logits, [DECODE_BATCH, VOCAB], offsets=[step, 0], steps=[DSPARK_QUERY_WIDTH, 1])
+        act_base = pl.cast(step, pl.INDEX) * DECODE_BATCH
         # Interleave the row tiles across Cube workers in a single projection launch.
         cores = pl.tile.get_block_num()
         groups = pl.min(COMPACT_W2_ROW_TILES, cores)
@@ -120,7 +121,7 @@ def markov_w2(
         for tile in pl.range(group, COMPACT_W2_ROW_TILES, groups):
             row = tile * COMPACT_M_TILE
             resident: pl.Tile[[COMPACT_M_TILE, MARKOV_RANK], pl.BF16, pl.MemRef("w2_a_l1"), pl.Mem.Mat] = pl.load(
-                activation, [row, 0], [COMPACT_M_TILE, MARKOV_RANK],
+                activation, [act_base + row, 0], [COMPACT_M_TILE, MARKOV_RANK],
                 valid_shape=[COMPACT_W2_ROWS, MARKOV_RANK], target_memory=pl.Mem.Mat,
             )
             pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.MTE1, 7)
@@ -241,9 +242,7 @@ def markov_w2(
 @pl.jit.inline(auto_scope=False)
 def markov_confidence_all(
     hidden: pl.Tensor[[DECODE_BATCH * DSPARK_QUERY_WIDTH, D], pl.BF16],
-    emb0: pl.Tensor[[DECODE_BATCH, MARKOV_RANK], pl.BF16],
-    emb1: pl.Tensor[[DECODE_BATCH, MARKOV_RANK], pl.BF16],
-    emb2: pl.Tensor[[DECODE_BATCH, MARKOV_RANK], pl.BF16],
+    embs: pl.Tensor[[DSPARK_QUERY_WIDTH * DECODE_BATCH, MARKOV_RANK], pl.BF16],
     weights: pl.Tensor[[1, COMPACT_FEATURES], pl.BF16],
     slots: pl.Tensor[[1, DECODE_BATCH], pl.INT32],
     stopped: pl.Tensor[[1, DECODE_BATCH], pl.INT8],
@@ -251,61 +250,58 @@ def markov_confidence_all(
     confidence_pool: pl.Tensor[[COMPACT_POOL_SLOTS, DSPARK_QUERY_WIDTH], pl.FP32],
     inv_temperature: pl.Scalar[pl.FP32],
 ):
-    """Compute all 3 steps' Markov confidence in one pass per request, overlapped with step-2 W2."""
+    """Compute all steps' Markov confidence in one pass per request, overlapped with final-step W2."""
     workers = pl.min(DECODE_BATCH, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="markov_confidence_vector"):
         weight = pl.load(weights, [0, 0], [1, COMPACT_FEATURES], target_memory=pl.Mem.Vec)
+        weight_flat = pl.reshape(weight, [COMPACT_FEATURES])
         for row in pl.range(pl.tile.get_block_idx(), DECODE_BATCH, pl.tile.get_block_num()):
-            stage = pl.tile.create([DSPARK_QUERY_WIDTH, COMPACT_FEATURES], dtype=pl.BF16, target_memory=pl.Mem.Vec)
-            stage = pl.tile.gather_row(stage, hidden, [0, 0], [row * DSPARK_QUERY_WIDTH + 0, 0], [1, D])
-            stage = pl.tile.gather_row(stage, emb0, [0, D], [row, 0], [1, MARKOV_RANK])
-            stage = pl.tile.gather_row(stage, hidden, [1, 0], [row * DSPARK_QUERY_WIDTH + 1, 0], [1, D])
-            stage = pl.tile.gather_row(stage, emb1, [1, D], [row, 0], [1, MARKOV_RANK])
-            stage = pl.tile.gather_row(stage, hidden, [2, 0], [row * DSPARK_QUERY_WIDTH + 2, 0], [1, D])
-            stage = pl.tile.gather_row(stage, emb2, [2, D], [row, 0], [1, MARKOV_RANK])
-            pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
-            pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
-
+            stage = pl.tile.create([1, COMPACT_FEATURES], dtype=pl.BF16, target_memory=pl.Mem.Vec)
+            stage_flat = pl.reshape(stage, [COMPACT_FEATURES])
+            raw_scores = pl.tile.full([1, COMPACT_LANES_TILE], dtype=pl.FP32, value=0.0)
+            raw_scores_flat = pl.reshape(raw_scores, [COMPACT_LANES_TILE])
             scores = pl.tile.create([1, COMPACT_LANES_TILE], dtype=pl.FP32, target_memory=pl.Mem.Vec)
-            weight_flat = pl.reshape(weight, [COMPACT_FEATURES])
-            stage_flat = pl.reshape(stage, [DSPARK_QUERY_WIDTH * COMPACT_FEATURES])
             scores_flat = pl.reshape(scores, [COMPACT_LANES_TILE])
+            pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+            for step in pl.unroll(DSPARK_QUERY_WIDTH):
+                pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+                stage = pl.tile.gather_row(stage, hidden, [0, 0], [row * DSPARK_QUERY_WIDTH + step, 0], [1, D])
+                stage = pl.tile.gather_row(stage, embs, [0, D], [step * DECODE_BATCH + row, 0], [1, MARKOV_RANK])
+                pl.system.set_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+                pl.system.wait_flag(pl.PipeType.MTE2, pl.PipeType.V, 0)
+                with pl.reg_scope():
+                    full = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
+                    zeros = pl.reg.broadcast(0.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                    for part, (acc,) in pl.hardware_loop(COMPACT_FEATURES // COMPACT_LANES_TILE, init_values=(zeros,)):
+                        col = part * COMPACT_LANES_TILE
+                        w = pl.reg.convert(pl.reg.load(weight_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        x = pl.reg.convert(pl.reg.load(stage_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
+                        up = pl.reg.mula(acc, w, x, full)
+                        (total_sum,) = pl.yield_(up)
+                    reduced = pl.reg.reduce_sum(total_sum, full, reassoc=True)
+                    lane_idx = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
+                    is_step = pl.reg.compares(lane_idx, pl.cast(step, pl.INT32), full, predicate="eq")
+                    cur = pl.reg.load(raw_scores_flat, 0, lanes=COMPACT_LANES_TILE)
+                    updated = pl.reg.select(is_step, pl.reg.group_broadcast(reduced, lanes=COMPACT_LANES_TILE), cur)
+                    _raw_stored = pl.reg.store(raw_scores_flat, 0, updated, full)
+                pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
+            pl.system.wait_flag(pl.PipeType.V, pl.PipeType.MTE2, 0)
 
             with pl.reg_scope():
-                full = pl.reg.full_mask(lanes=COMPACT_LANES_TILE)
-                zeros = pl.reg.broadcast(0.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
+                active_lanes = pl.reg.active_mask(DSPARK_QUERY_WIDTH, lanes=COMPACT_LANES_TILE)
                 ones = pl.reg.broadcast(1.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
                 low = pl.reg.broadcast(-60.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
                 high = pl.reg.broadcast(60.0, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
                 inverse = pl.reg.broadcast(inv_temperature, lanes=COMPACT_LANES_TILE, dtype=pl.FP32)
-                for part, (a0, a1, a2) in pl.hardware_loop(COMPACT_FEATURES // COMPACT_LANES_TILE, init_values=(zeros, zeros, zeros)):
-                    col = part * COMPACT_LANES_TILE
-                    w = pl.reg.convert(pl.reg.load(weight_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x0 = pl.reg.convert(pl.reg.load(stage_flat, col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x1 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    x2 = pl.reg.convert(pl.reg.load(stage_flat, COMPACT_FEATURES * 2 + col, lanes=COMPACT_LANES_TILE), dtype=pl.FP32)
-                    up0 = pl.reg.mula(a0, w, x0, full)
-                    up1 = pl.reg.mula(a1, w, x1, full)
-                    up2 = pl.reg.mula(a2, w, x2, full)
-                    sum0, sum1, sum2 = pl.yield_(up0, up1, up2)
-                reduced0 = pl.reg.reduce_sum(sum0, full, reassoc=True)
-                reduced1 = pl.reg.reduce_sum(sum1, full, reassoc=True)
-                reduced2 = pl.reg.reduce_sum(sum2, full, reassoc=True)
-                three_lanes = pl.reg.active_mask(DSPARK_QUERY_WIDTH, lanes=COMPACT_LANES_TILE)
-                lane_idx = pl.reg.index_gen(0, lanes=COMPACT_LANES_TILE, dtype=pl.INT32)
-                is_lane0 = pl.reg.compares(lane_idx, pl.cast(0, pl.INT32), full, predicate="eq")
-                is_lane1 = pl.reg.compares(lane_idx, pl.cast(1, pl.INT32), full, predicate="eq")
-                total = pl.reg.group_broadcast(reduced2, lanes=COMPACT_LANES_TILE)
-                total = pl.reg.select(is_lane1, pl.reg.group_broadcast(reduced1, lanes=COMPACT_LANES_TILE), total)
-                total = pl.reg.select(is_lane0, pl.reg.group_broadcast(reduced0, lanes=COMPACT_LANES_TILE), total)
-                scaled = pl.reg.mul(total, inverse, three_lanes)
-                clamped = pl.reg.minimum(pl.reg.maximum(scaled, low, three_lanes), high, three_lanes)
-                exponential = pl.reg.exp(pl.reg.neg(clamped, three_lanes), three_lanes)
-                denom = pl.reg.add(exponential, ones, three_lanes)
-                reciprocal = pl.reg.div(ones, denom, three_lanes)
-                residual = pl.reg.mula(ones, pl.reg.neg(denom, three_lanes), reciprocal, three_lanes)
-                confidence = pl.reg.mula(reciprocal, reciprocal, residual, three_lanes)
-                _stored = pl.reg.store(scores_flat, 0, confidence, three_lanes)
+                total = pl.reg.load(raw_scores_flat, 0, lanes=COMPACT_LANES_TILE)
+                scaled = pl.reg.mul(total, inverse, active_lanes)
+                clamped = pl.reg.minimum(pl.reg.maximum(scaled, low, active_lanes), high, active_lanes)
+                exponential = pl.reg.exp(pl.reg.neg(clamped, active_lanes), active_lanes)
+                denom = pl.reg.add(exponential, ones, active_lanes)
+                reciprocal = pl.reg.div(ones, denom, active_lanes)
+                residual = pl.reg.mula(ones, pl.reg.neg(denom, active_lanes), reciprocal, active_lanes)
+                confidence = pl.reg.mula(reciprocal, reciprocal, residual, active_lanes)
+                _stored = pl.reg.store(scores_flat, 0, confidence, active_lanes)
 
             pl.system.set_flag(pl.PipeType.V, pl.PipeType.MTE3, 0)
             slot = pl.read(slots, [0, row])
@@ -789,15 +785,16 @@ def markov_topk(
         if publish:
             pl.tensor.write(token_pool, [dest], token, cache=pl.CachePolicy.DCACHE_BYPASS)
 
-        # Gather the next W1 row only when another proposal step follows.
+        # Gather the next W1 row into step (col + 1) when another proposal step follows.
         if col + 1 < DSPARK_QUERY_WIDTH:
+            next_row = (col + 1) * DECODE_BATCH + row
             if token >= 0 and token < VOCAB:
                 idx = pl.cast(token, pl.INDEX)
                 emb = pl.tile.load(w1, [idx, 0], [1, MARKOV_RANK], target_memory=pl.Mem.Vec)
-                next_emb = pl.tile.store(emb, [row, 0], next_emb)
+                next_emb = pl.tile.store(emb, [next_row, 0], next_emb)
             else:
                 empty = pl.tile.full([1, MARKOV_RANK], pl.BF16, 0)
-                next_emb = pl.tile.store(empty, [row, 0], next_emb)
+                next_emb = pl.tile.store(empty, [next_row, 0], next_emb)
         pl.system.barrier(pipe=pl.PipeType.ALL)
     return tokens, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids
 
@@ -817,10 +814,10 @@ def _markov_sample_step(
     token_pool: pl.Tensor[[COMPACT_POOL_ROWS], pl.INT32],
     index_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.INT32],
     prob_pool: pl.Tensor[[COMPACT_POOL_ROWS, COMPACT_TOPK], pl.FP32],
-    next_emb: pl.Tensor[[DECODE_BATCH, MARKOV_RANK], pl.BF16],
+    next_emb: pl.Tensor[[DSPARK_QUERY_WIDTH * DECODE_BATCH, MARKOV_RANK], pl.BF16],
     shard_vals: pl.Tensor[[SHARD_BUF_ROWS, COMPACT_TOPK], pl.FP32],
     shard_ids: pl.Tensor[[SHARD_BUF_ROWS, COMPACT_TOPK], pl.INT32],
-    step: pl.constexpr,
+    step: pl.Scalar[pl.INT32],
 ):
     """Dispatch either 2-stage Split-N (B <= 16) or 1-stage fused sampling via markov_topk."""
     workers = pl.min(DECODE_BATCH, pl.system.available_aiv_count())
@@ -836,6 +833,7 @@ def _markov_sample_step(
             draft_ids, token_pool, index_pool, prob_pool, next_emb, shard_vals, shard_ids,
             pl.cast(step, pl.INT64), SPLIT_N_SHARDS,
         )
+    return next_emb
 
 
 @pl.jit.inline(auto_scope=False)
@@ -865,75 +863,40 @@ def markov_propose(
     pl.static_assert(MARKOV_RANK == 256, "Markov projection requires rank 256")
     pl.static_assert(COMPACT_TOPK == 1024, "Markov sampling requires 1024 candidates")
     pl.static_assert(COMPACT_POOL_SLOTS > DECODE_BATCH, "Markov needs one reserved slot and one per request")
-    pl.static_assert(DSPARK_QUERY_WIDTH == 3, "Markov recurrence requires three proposals")
+    pl.static_assert(1 <= DSPARK_QUERY_WIDTH <= 7, "Markov recurrence supports 1..7 proposals")
     pl.static_assert(1 <= DECODE_BATCH <= MAX_DECODE_BATCH, "Invalid Markov decode batch")
     with pl.scope():
         initial_view = pl.reshape(initial, [1, DECODE_BATCH])
         slot_view = pl.reshape(slots, [1, DECODE_BATCH])
         stopped_view = pl.reshape(stopped, [1, DECODE_BATCH])
-        emb0 = pl.create_tensor([DECODE_BATCH, MARKOV_RANK], dtype=pl.BF16)
-        emb1 = pl.create_tensor([DECODE_BATCH, MARKOV_RANK], dtype=pl.BF16)
-        emb2 = pl.create_tensor([DECODE_BATCH, MARKOV_RANK], dtype=pl.BF16)
-        emb_unused = pl.create_tensor([DECODE_BATCH, MARKOV_RANK], dtype=pl.BF16)
+        embs = pl.create_tensor([DSPARK_QUERY_WIDTH * DECODE_BATCH, MARKOV_RANK], dtype=pl.BF16)
+        emb_unused = pl.create_tensor([DSPARK_QUERY_WIDTH * DECODE_BATCH, MARKOV_RANK], dtype=pl.BF16)
         shard_vals = pl.create_tensor([SHARD_BUF_ROWS, COMPACT_TOPK], dtype=pl.FP32)
         shard_ids = pl.create_tensor([SHARD_BUF_ROWS, COMPACT_TOPK], dtype=pl.INT32)
         confidence_pool_view = pl.reshape(confidence_pool, [COMPACT_POOL_SLOTS, DSPARK_QUERY_WIDTH])
 
-        emb0 = markov_gather_step0(initial_view, w1, emb0)
+        embs = markov_gather_step0(initial_view, w1, embs)
 
-        # Step 0
-        logits = markov_w2(emb0, w2, logits, 0, W2_CACHE_EARLY, W2_OUT_CACHE)
-        _markov_sample_step(
-            logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
-            draft_ids, token_pool, index_pool, prob_pool, emb1, shard_vals, shard_ids, 0,
-        )
+        if DSPARK_QUERY_WIDTH > 1:
+            for step in pl.unroll(DSPARK_QUERY_WIDTH - 1):
+                logits = markov_w2(embs, w2, logits, step, W2_CACHE_EARLY, W2_OUT_CACHE)
+                embs = _markov_sample_step(
+                    logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
+                    draft_ids, token_pool, index_pool, prob_pool, embs, shard_vals, shard_ids, step,
+                )
 
-        # Step 1
-        logits = markov_w2(emb1, w2, logits, 1, W2_CACHE_EARLY, W2_OUT_CACHE)
-        _markov_sample_step(
-            logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
-            draft_ids, token_pool, index_pool, prob_pool, emb2, shard_vals, shard_ids, 1,
-        )
-
-        # Step 2: overlap all-3-steps confidence with step-2 W2 on AIC, anchored before final sample.
-        logits = markov_w2(emb2, w2, logits, 2, W2_CACHE_FINAL, W2_OUT_CACHE)
+        # Final step: overlap all-steps confidence with final W2 on AIC, anchored before final sample.
+        final_step = DSPARK_QUERY_WIDTH - 1
+        logits = markov_w2(embs, w2, logits, final_step, W2_CACHE_FINAL, W2_OUT_CACHE)
         confidence, confidence_pool_view = markov_confidence_all(
-            hidden, emb0, emb1, emb2, confidence_weight, slot_view, stopped_view,
+            hidden, embs, confidence_weight, slot_view, stopped_view,
             confidence, confidence_pool_view, 1.0,
         )
-        _markov_sample_step(
+        _emb_out = _markov_sample_step(
             logits, temperatures, top_ps, offsets, positions, seeds, slots, w1, confidence,
-            draft_ids, token_pool, index_pool, prob_pool, emb_unused, shard_vals, shard_ids, 2,
+            draft_ids, token_pool, index_pool, prob_pool, emb_unused, shard_vals, shard_ids, final_step,
         )
     return draft_ids, confidence, token_pool, confidence_pool, index_pool, prob_pool
-
-
-@pl.jit.inline(auto_scope=False)
-def pad_proposal_hidden(
-    source: pl.Tensor,
-    hidden: pl.Tensor[[DECODE_BATCH * DSPARK_QUERY_WIDTH, D], pl.BF16],
-    live_rows: pl.Scalar[pl.INDEX],
-    copy_live: pl.constexpr,
-):
-    """Copy live rows when needed and initialize the padded proposal rows."""
-    workers = pl.min(DECODE_BATCH * DSPARK_QUERY_WIDTH, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="compact_pad_hidden"):
-        worker = pl.tile.get_block_idx()
-        if not copy_live and worker == 0 and live_rows > 0:
-            anchor = pl.load(hidden, [0, 0], [1, 32], target_memory=pl.Mem.Vec)
-            hidden = pl.store(anchor, [0, 0], hidden)
-        for row in pl.range(worker, DECODE_BATCH * DSPARK_QUERY_WIDTH, pl.tile.get_block_num()):
-            if row < live_rows:
-                if copy_live:
-                    source_row = pl.load(source, [row, 0], [1, D], target_memory=pl.Mem.Vec)
-                    hidden = pl.store(source_row, [row, 0], hidden)
-                    pl.system.barrier(pipe=pl.PipeType.ALL)
-            else:
-                zero_bits = pl.tile.full([1, D], pl.UINT16, 0)
-                zeros = pl.reinterpret_view(zero_bits, pl.BF16)
-                hidden = pl.store(zeros, [row, 0], hidden)
-                pl.system.barrier(pipe=pl.PipeType.ALL)
-    return hidden
 
 
 @pl.jit(auto_scope=False)
@@ -977,7 +940,7 @@ def build_proposal_specs():
     anchors = torch.arange(batch, dtype=torch.int32) * (proposals + 1)
     w1 = torch.zeros(VOCAB, MARKOV_RANK, dtype=torch.bfloat16)
     w2 = torch.zeros_like(w1)
-    # Dominant successor per step, except (batch - 1, step 2) exercises multi-candidate nucleus search.
+    # Dominant successor per step, except (batch - 1, final step) exercises multi-candidate nucleus search.
     nucleus_req = batch - 1
     nucleus_step = proposals - 1
     for request in range(batch):
@@ -993,16 +956,15 @@ def build_proposal_specs():
                 w2[_TEST_NUCLEUS_TOKEN_C, pair] = _TEST_NUCLEUS_WEIGHTS[2] / 2
             else:
                 w2[token + 1, pair] = 2
-    # Nonzero hidden and confidence weights produce three distinct per-step sigmoid scores.
+    # Nonzero hidden and confidence weights produce distinct per-step sigmoid scores.
     hidden = torch.zeros(batch * proposals, D, dtype=torch.bfloat16)
-    step_hidden = (-1.0, 0.5, 2.0)
-    for step, value in enumerate(step_hidden):
-        hidden[step::proposals, 0] = value
+    for step in range(proposals):
+        hidden[step::proposals, 0] = -1.0 + 1.5 * step
     confidence_weight = torch.zeros(1, D + MARKOV_RANK, dtype=torch.bfloat16)
     confidence_weight[0, 0] = 0.5
     step_emb_weights = (0.0625, 0.125, -0.125, 0.0)
     for coord in range(MARKOV_RANK):
-        confidence_weight[0, D + coord] = step_emb_weights[coord % (proposals + 1)]
+        confidence_weight[0, D + coord] = step_emb_weights[coord % len(step_emb_weights)]
     top_ps = torch.full((batch,), 0.95, dtype=torch.float32)
     top_ps[nucleus_req] = 0.9
     indices = torch.arange(COMPACT_TOPK, dtype=torch.int32).repeat(COMPACT_POOL_ROWS, 1)
@@ -1062,12 +1024,12 @@ def validate_proposal_test(tensors):
     features = torch.cat([hid, emb], dim=-1)
     cw = tensors["confidence_weight"].float().view(1, 1, D + MARKOV_RANK)
     expected_conf = torch.sigmoid((features * cw).sum(dim=-1))
-    if not (
-        (expected_conf[:, 0] != expected_conf[:, 1]).all()
-        and (expected_conf[:, 1] != expected_conf[:, 2]).all()
-        and (expected_conf[:, 0] != expected_conf[:, 2]).all()
-    ):
-        raise AssertionError("Fixture must exercise three distinct confidence scores per request")
+    for left in range(proposals):
+        for right in range(left + 1, proposals):
+            if not (expected_conf[:, left] != expected_conf[:, right]).all():
+                raise AssertionError(
+                    f"Fixture must exercise {proposals} distinct confidence scores per request"
+                )
     slots = tensors["slots"].long()
     rows = (slots[:, None] * proposals + torch.arange(proposals)).flatten()
     torch.testing.assert_close(tensors["confidence"], expected_conf, rtol=0, atol=1e-5)
@@ -1125,6 +1087,7 @@ if __name__ == "__main__":
     parser.add_argument("-p", "--platform", choices=("a5",), default="a5")
     parser.add_argument("-d", "--device", type=int, default=0)
     parser.add_argument("--decode-batch", type=int, default=DECODE_BATCH)
+    parser.add_argument("--decode-seq", type=int, default=DECODE_SEQ)
     parser.add_argument("--compile-only", action="store_true")
     parser.add_argument("--runtime-dir")
     args = parser.parse_args()

@@ -65,10 +65,13 @@ def _index_project(
 
 
 @pl.jit.inline(auto_scope=False)
-def index_projection(source: pl.Tensor, weight: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32]):
+def index_projection(
+    source: pl.Tensor, weight: pl.Tensor, output: pl.Tensor, num_tokens: pl.Scalar[pl.INT32],
+):
     """Project index keys or head weights with one 64-row tile per worker."""
     cores = pl.min(16, pl.system.available_cluster_count())
-    workers = pl.max(1, pl.min(cores, (num_tokens + 63) // 64))
+    launch_rows = pl.tensor.dim(output, 0)
+    workers = pl.max(1, pl.min(cores, (launch_rows + 63) // 64))
     with pl.spmd(workers, name_hint="index_projection"):
         output = _index_project(source, weight, output, num_tokens)
     return output
@@ -118,7 +121,7 @@ def index_q_postprocess(
 ):
     """Trailing RoPE on the index-Q second half-head, group-32 UE8M0 scaling, and FP4 publication."""
     # Each group owns 16 heads and a full 32-byte segment of each dense scale plane.
-    groups = num_tokens * (INDEX_H // 16)
+    groups = pl.tensor.dim(output, 0) * (INDEX_H // 16)
     workers = pl.max(1, pl.min(groups, pl.system.available_aiv_count()))
     with pl.spmd(workers, name_hint="index_q_publish"):
         _index_q_publish(q_b, cosine, sine, positions, output, output_scale, num_tokens, q_b_row_stride)
