@@ -53,10 +53,13 @@ from mega_moe import (
     MX_PACKED_LANE_COLS, MX_W1_PACKED_ROWS, MX_W2_PACKED_ROWS, MX_W3_PACKED_ROWS,
     MEGAMOE_INCLUDES, MEGAMOE_SOURCE, forward_routed_weight_spec, workspace_layout,
 )
-from gate import prepare_routing_bias, mega_gate
+from gate import (
+    GATE_LARGE_BIG_CAPACITY, GATE_SPLITK_CLUSTERS, GATE_SPLITK_EXPERTS,
+    GATE_SPLITK_LARGE_M_TILE, GATE_SPLITK_WIDE_M_TILE, mega_gate, prepare_routing_bias,
+)
 from utils import materialize_kernel_source
 from hc import (
-    build_stacked_hc_specs, golden_hc_norm, golden_mega_mhc, mega_mhc_moe,
+    MHC_INCLUDES, MHC_SOURCE, build_stacked_hc_specs, golden_hc_norm, golden_mega_mhc, mega_mhc_moe,
 )
 
 
@@ -170,6 +173,58 @@ def prefill_megamoe(
     return ready
 
 
+# The full chunk has two equal halves, each covering whole Large Gate waves.
+_GATE_TILE = GATE_SPLITK_WIDE_M_TILE if MOE_TOKENS >= GATE_LARGE_BIG_CAPACITY else GATE_SPLITK_LARGE_M_TILE
+_GATE_WAVE = _GATE_TILE * (GATE_SPLITK_CLUSTERS // 4)
+_FFN_GATE_SOURCE = materialize_kernel_source(
+    f'#define MHC_FIXED_ROWS {MOE_TOKENS}\n#define MHC_PREFILL_GATE\n'
+    f'#define MOE_GATE_MODE Large\n#define FUSED_GATE_LARGE_TOKEN_TILE {_GATE_TILE}\n#include "mhc.cpp"\n',
+    MHC_SOURCE, MHC_SOURCE.parent / "mega_gate.cpp",
+)
+
+
+@pl.jit.extern(
+    core_type="mixed", aic_source=_FFN_GATE_SOURCE, aiv_source=_FFN_GATE_SOURCE,
+    dual_aiv_dispatch=True, include_dirs=MHC_INCLUDES,
+)
+def _prefill_mhc_gate(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    gate_weight: pl.Tensor, gate_bias: pl.Tensor,
+    moe_workspace: pl.InOut[pl.Tensor],
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
+    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], workspace: pl.Out[pl.Tensor],
+    partials: pl.Out[pl.Tensor], indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+    payload_offset: pl.Scalar[pl.INT64], scale_offset: pl.Scalar[pl.INT64], moe_input: pl.Scalar[pl.INT64],
+):
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def _mhc_gate_group(
+    previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
+    post_mix: pl.Tensor, residual_mix: pl.Tensor, function: pl.Tensor,
+    scale: pl.Tensor, base: pl.Tensor, norm_weight: pl.Tensor,
+    gate_weight: pl.Tensor, bias: pl.Tensor,
+    next_residual: pl.Out[pl.Tensor], next_pre_mix: pl.Out[pl.Tensor],
+    next_post_mix: pl.Out[pl.Tensor], next_residual_mix: pl.Out[pl.Tensor],
+    normalized: pl.Out[pl.Tensor], indices: pl.Out[pl.Tensor], weights: pl.Out[pl.Tensor],
+    moe_workspace: pl.InOut[pl.Tensor], payload_offset: pl.constexpr, scale_offset: pl.constexpr,
+):
+    """Start the first Gate wave once the first half of the normalized rows is ready."""
+    work = pl.create_tensor([MOE_TOKENS * 8 * (MIX_HC + 2)], dtype=pl.FP32)
+    partials = pl.create_tensor([MOE_TOKENS * 2, GATE_SPLITK_EXPERTS], dtype=pl.FP32)
+    with pl.spmd(GATE_SPLITK_CLUSTERS, sync_start=True, name_hint="prefill_mhc_gate"):
+        _prefill_mhc_gate(
+            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+            gate_weight, bias, moe_workspace, next_residual, next_pre_mix,
+            next_post_mix, next_residual_mix, normalized, work, partials, indices, weights,
+            payload_offset, scale_offset, 1,
+        )
+
+
 @pl.jit.inline(auto_scope=False)
 def prefill_moe(
     previous: pl.Tensor, residual: pl.Tensor, pre_mix: pl.Tensor,
@@ -193,21 +248,33 @@ def prefill_moe(
     """Normalize the local chunk and issue one MegaMoE on every participating rank."""
     ffn_rows = pl.tensor.dim(previous, 0)
     normalized = pl.create_tensor([ffn_rows, D], dtype=pl.BF16)
-    if active_prefix_only:
-        active_mhc_rows = pl.min(num_tokens, ffn_rows)
-        if active_mhc_rows > 0:
+    fused_eligible = (
+        local_experts * EP_SIZE == GATE_SPLITK_EXPERTS and capacity == MOE_TOKENS
+        and MOE_TOKENS % (2 * _GATE_WAVE) == 0
+    )
+    join_gate = (
+        fused_eligible and num_tokens == MOE_TOKENS and ffn_rows == MOE_TOKENS
+        and pl.tensor.dim(output, 0) == MOE_TOKENS and pl.tensor.dim(residual, 0) >= MOE_TOKENS
+        and pl.system.available_cluster_count() == GATE_SPLITK_CLUSTERS
+        and pl.system.available_aiv_count() >= 2 * GATE_SPLITK_CLUSTERS
+        and ep_rows > 0
+    )
+    if not join_gate:
+        if active_prefix_only:
+            active_mhc_rows = pl.min(num_tokens, ffn_rows)
+            if active_mhc_rows > 0:
+                mega_mhc_moe(
+                    previous[:active_mhc_rows, :], residual, pre_mix, post_mix, residual_mix,
+                    function, scale, base, norm_weight,
+                    next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+                    normalized, moe_workspace, payload_offset, scale_offset,
+                )
+        else:
             mega_mhc_moe(
-                previous[:active_mhc_rows, :], residual, pre_mix, post_mix, residual_mix,
-                function, scale, base, norm_weight,
+                previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
                 next_residual, next_pre_mix, next_post_mix, next_residual_mix,
                 normalized, moe_workspace, payload_offset, scale_offset,
             )
-    else:
-        mega_mhc_moe(
-            previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
-            next_residual, next_pre_mix, next_post_mix, next_residual_mix,
-            normalized, moe_workspace, payload_offset, scale_offset,
-        )
 
     ready = pl.system.task_invalid()
     # Locally idle ranks still serve remote experts.
@@ -218,10 +285,19 @@ def prefill_moe(
             indices = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.INT32)
             weights = pl.create_tensor([MOE_TOKENS, TOPK], dtype=pl.FP32)
             if rows == MOE_TOKENS:
-                mega_gate(
-                    normalized, gate_weight, correction_bias, active, indices, weights,
-                    n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
-                )
+                if join_gate:
+                    bias_rows = pl.tensor.dim(correction_bias, 0) // GATE_SPLITK_EXPERTS
+                    bias = pl.reshape(correction_bias, [bias_rows, GATE_SPLITK_EXPERTS])
+                    _mhc_gate_group(
+                        previous, residual, pre_mix, post_mix, residual_mix, function, scale, base, norm_weight,
+                        gate_weight, bias, next_residual, next_pre_mix, next_post_mix, next_residual_mix,
+                        normalized, indices, weights, moe_workspace, payload_offset, scale_offset,
+                    )
+                else:
+                    mega_gate(
+                        normalized, gate_weight, correction_bias, active, indices, weights,
+                        n_experts=EP_SIZE * local_experts, topk=TOPK, capacity=MOE_TOKENS, fused_prefill=True,
+                    )
                 ready = prefill_megamoe(
                     indices, normalized, weights, output,
                     routed_w1, routed_w1_scale, routed_w2, routed_w2_scale, routed_w3, routed_w3_scale,
