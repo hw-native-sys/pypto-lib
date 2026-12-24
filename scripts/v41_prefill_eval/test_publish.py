@@ -160,6 +160,17 @@ class PrefillPublication(unittest.TestCase):
         self.assertIn("32K | 8 × 4096 | 关 | 1280.00 | 1600.00", body)
         self.assertNotIn("SECRET", body)
 
+    def test_16k_adapter_pin_is_visible(self):
+        self.pins["writer_16k_driver"] = "c" * 40
+        (self.work / "versions.json").write_text(json.dumps(self.pins))
+        self.assertIn("16K 分阶段写入适配 `cccccccc`", publish.render(self.work))
+        self.assertIn("c" * 40 + "/scripts/v41_prefill_eval/provision.py",
+                      publish.render(self.work, include_inputs=True))
+        self.pins["writer_16k_driver"] = "broken"
+        (self.work / "versions.json").write_text(json.dumps(self.pins))
+        with self.assertRaises(ValueError):
+            publish.render(self.work)
+
     def test_accuracy(self):
         comment = publish.render(self.work)
         self.assertIn("首字符精度 · 通过", publish.render(self.work, include_inputs=True))

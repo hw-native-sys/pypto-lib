@@ -104,8 +104,10 @@ def prepare(work, cache, dataset_dir=None):
         pypto_runtime_pin=git(path("PYPTO_ROOT"), "rev-parse", "HEAD:runtime"),
         manifest_sha256=hashlib.sha256(manifest.read_bytes()).hexdigest(),
     )
+    if provision(work, lib, pins["pypto_lib"], path("PREFILL_CHECKPOINT")):
+        pins["writer_16k_driver"] = pins["driver"]
+        print("16K CP1 replay uses the staged slot writer at the local capacity boundary.", flush=True)
     (work / "versions.json").write_text(json.dumps(pins, indent=2, sort_keys=True) + "\n")
-    provision(work, lib, pins["pypto_lib"], path("PREFILL_CHECKPOINT"))
     options = ["--dataset-dir", dataset_dir] if dataset_dir is not None else []
     cpu(work, path("PREFILL_PTO_PYTHON"), HERE / "accuracy.py", "prepare", *options)
     pins = versions(work)

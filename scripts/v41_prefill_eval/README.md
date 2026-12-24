@@ -30,6 +30,16 @@ the earlier 8K source layout needs the extra capacity patch. An unknown
 layout stops preparation. Replay keeps the A5 graph heap at 16 GiB for
 8K and 16K and 18 GiB for 32K, using the linear host-built graph heap.
 
+At exactly 16K tokens per card, two known upstream source layouts hit
+an AIV exception in the local slot writer during CP1 prefill. For those
+layouts only, [provisioning](provision.py) selects the existing staged
+writer at the capacity boundary. It verifies the joint source digest of
+the forward entry, reuse bindings and writer kernel before changing the
+CP1 selector in the private 16K copy. The kernel source, request count,
+capacity and replay lengths stay unchanged. The version record identifies
+this adaptation with `writer_16k_driver`. Other batches and unrecognized
+source combinations use the upstream selector.
+
 ## Prerequisites
 
 Use Linux, Python 3.11, Git, CMake, Ninja, CANN 9.3, the matching standalone

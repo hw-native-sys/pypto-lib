@@ -117,6 +117,8 @@ def versions(work):
     for name in ("driver", "pypto_lib", "pypto", "simpler", "deepinfer", "pto_isa"):
         require(re.fullmatch(r"[a-f0-9]{40}", pins[name]), f"Invalid revision for {name}")
     require(re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", pins["ptoas"]), "Invalid PTOAS version")
+    if "writer_16k_driver" in pins:
+        require(re.fullmatch(r"[a-f0-9]{40}", pins["writer_16k_driver"]), "Invalid 16K writer revision")
     return pins
 
 
@@ -237,7 +239,14 @@ def render(work: Path, *, include_inputs: bool = False) -> str:
     ):
         sha = pins[key]
         links.append(f"[{label} `{sha[:8]}`](https://github.com/{repo}/commit/{sha})")
+    if "writer_16k_driver" in pins:
+        sha = pins["writer_16k_driver"]
+        links.append(f"[16K 分阶段写入适配 `{sha[:8]}`](https://github.com/{FORK}/commit/{sha})")
     lines.append(" · ".join([*links, f"PTOAS {pins['ptoas']}"]))
+    if include_inputs and "writer_16k_driver" in pins:
+        link = f"https://github.com/{FORK}/blob/{pins['writer_16k_driver']}/scripts/v41_prefill_eval/provision.py"
+        lines.extend(["", f"16K 档使用[分阶段写入适配]({link})，在本地槽位容量边界选择分阶段写入，"
+                      "其他档位沿用各自的写入路径。"])
     if include_inputs and pins.get("init_memref_patch"):
         link = f"https://github.com/{FORK}/blob/{pins['driver']}/scripts/v41_prefill_eval/patches/init_memref.patch"
         lines.extend(["", f"本次 PyPTO 构建使用 [InitMemRef 动态形状兼容补丁]({link})，保留编译校验。"])

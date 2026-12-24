@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from common.init_engram import adapt_worker
 import board
+import provision
 import check_pairs
 import daily
 from provision import ORDER, _adapt_forward, _native_capacity, case_dir, flags, metadata, natural_case
@@ -101,6 +102,34 @@ class PrefillTests(unittest.TestCase):
         config.write_text("PREFILL_MAX_TOKENS = 327680\n")
         with self.assertRaisesRegex(ValueError, "token limit"):
             _native_capacity(self.root)
+
+    def test_16k_writer_is_source_and_capacity_specific(self):
+        from hashlib import sha256
+
+        (self.root / "kernels").mkdir()
+        entry = self.root / "prefill_fwd.py"
+        selector = "STAGE_REUSE_SLOTS = CP_SIZE == 1 and CAPACITY > LOCAL_SLOT_ROWS"
+        entry.write_text(selector)
+        binding = self.root / "prefill_c1a_reuse.py"
+        binding.write_text("LOCAL_SLOT_ROWS = 16384")
+        kernel = self.root / "kernels/prefill_reuse_qkv.hpp"
+        kernel.write_text("writer")
+        self.assertFalse(provision._stage_writer_at_limit(self.root, 16384))
+        hashes = [sha256(f.read_bytes()).digest() for f in (entry, binding, kernel)]
+        with patch.object(provision, "_STAGED_WRITER_16K", {sha256(b"".join(hashes)).hexdigest()}):
+            for n in ORDER:
+                if n != 16384:
+                    self.assertFalse(provision._stage_writer_at_limit(self.root, n))
+            for item in (entry, binding, kernel):
+                original = item.read_bytes()
+                item.write_bytes(original + b"\n")
+                self.assertFalse(provision._stage_writer_at_limit(self.root, 16384))
+                item.write_bytes(original)
+            self.assertEqual(entry.read_text(), selector)
+            self.assertTrue(provision._stage_writer_at_limit(self.root, 16384))
+            self.assertEqual(entry.read_text(), selector.replace(" > ", " >= "))
+            self.assertFalse(provision._stage_writer_at_limit(self.root, 16384))
+            self.assertEqual(kernel.read_text(), "writer")
 
     def test_overlay_preserves_draft_matrix_and_full_vocabulary(self):
         entry = (

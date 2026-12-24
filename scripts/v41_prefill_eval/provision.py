@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Prepare isolated model copies and a reduced Engram metadata view for EP8 prefill."""
 
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -184,7 +185,32 @@ def _adapt_forward(text, n):
     return text
 
 
+# These are the two observed combinations of selector, bindings and native writer.
+_WRITER_SOURCES = ("prefill_fwd.py", "prefill_c1a_reuse.py", "kernels/prefill_reuse_qkv.hpp")
+_STAGED_WRITER_16K = {
+    "33290e1179e344a7a83431523e66cf361d759435ceeffd2d3594e3d9c29fcd1e",  # a0044b21
+    "3a4bc11a25bb227145e61e5ea11a502217e49dee3b7d73cee6c9054915b1ced2",  # 687bdc51
+}
+
+
+def _stage_writer_at_limit(model, tokens):
+    """At the 16K boundary the affected CP1 local writer faults in prepare_slots."""
+    if tokens != 16384 or not all((model / name).is_file() for name in _WRITER_SOURCES):
+        return False
+    hashes = (sha256((model / name).read_bytes()).digest() for name in _WRITER_SOURCES)
+    if sha256(b"".join(hashes)).hexdigest() not in _STAGED_WRITER_16K:
+        return False
+    entry = model / "prefill_fwd.py"
+    source = entry.read_text()
+    selector = "STAGE_REUSE_SLOTS = CP_SIZE == 1 and CAPACITY > LOCAL_SLOT_ROWS"
+    if source.count(selector) != 1:
+        raise ValueError("Unexpected CP1 slot writer selector")
+    entry.write_text(source.replace(selector, selector.replace(" > ", " >= ")))
+    return True
+
+
 def provision(work, lib, revision, checkpoint):
+    """Prepare each independent case and report whether the 16K selector was adapted."""
     if git(lib, "rev-parse", "HEAD") != revision:
         raise ValueError("Source selection changed before provisioning")
     work.mkdir(parents=True, exist_ok=True)
@@ -195,6 +221,7 @@ def provision(work, lib, revision, checkpoint):
     metadata(checkpoint.resolve(strict=True), work / "real-di/checkpoint-engram-div4")
     for name in ("compare.py", "check_pairs.py", "summarize-deepinfer-megamoe.py", "host_evidence.py"):
         shutil.copy2(HERE / name, work)
+    adapted = False
     for n in ORDER:
         case = case_dir(work, n)
         shutil.copytree(HERE / "common", case, ignore=ignore)
@@ -213,6 +240,8 @@ def provision(work, lib, revision, checkpoint):
             if archive.wait():
                 raise RuntimeError("Failed to export PyPTO-Lib")
         model = dst / "models/deepseek_v4_1_flash"
+        if _stage_writer_at_limit(model, n):
+            adapted = True
         data = (HERE / "patches/pypto.patch").read_text()
         if n > 8192 and not _native_capacity(model):
             # Only the original 8K model needs larger kernels and the per-request Indexer bound.
@@ -232,6 +261,7 @@ def provision(work, lib, revision, checkpoint):
         moe.write_text(_adapt_gate(moe.read_text()))
         entry = model / "prefill_fwd.py"
         entry.write_text(_adapt_forward(entry.read_text(), n))
+    return adapted
 
 
 def natural_case(work):
