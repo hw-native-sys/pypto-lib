@@ -219,6 +219,47 @@ if __name__ == "__main__":
             with self.assertRaisesRegex(AssertionError, "accepted length"):
                 _check_decode_step(values, expected)
 
+        @unittest.skipUnless(find_spec("pypto"), "Rank handoff imports PyPTO")
+        def test_readback_failure_requires_retiring_the_request(self):
+            from contextlib import nullcontext
+            from unittest.mock import Mock
+            import torch
+            from v41_rank import DecodeRank
+            from v41_state import RequestState
+
+            rank = DecodeRank.__new__(DecodeRank)
+            rank.rank = rank.leader = 0
+            rank.group = rank.limit = None
+            rank.launch = Mock()
+            rank.request = RequestState.__new__(RequestState)
+            rank.request.active = False
+            rank.request.generation = 1
+            rank.request.reencoded = 0
+            rank.request.values = {
+                "accepted_counts": torch.tensor([1]),
+                "accepted_ids": torch.full((1, ROWS), 7),
+            }
+            rank.start(3)
+            rank.request.active = True
+            with (
+                patch("v41_rank.rank_local_stage", return_value=nullcontext()),
+                patch("v41_rank.torch.npu", create=True) as npu,
+                patch("v41_rank.dist.broadcast"),
+            ):
+                npu.synchronize.side_effect = [RuntimeError("readback failed"), None]
+                with self.assertRaisesRegex(RuntimeError, "readback failed"):
+                    rank.step()
+                with self.assertRaisesRegex(RuntimeError, "retire"):
+                    rank.step()
+                rank.launch.assert_called_once()
+                self.assertEqual(rank.finish()["accepted_counts"], [])
+                rank.start(2)
+                rank.request.active = True
+                rank.request.generation += 1
+                self.assertEqual(rank.step(), [7])
+                self.assertEqual(rank.step(), [])
+                self.assertEqual(rank.launch.call_count, 2)
+
         def test_acceptance_ignores_stale_rows(self):
             from v41_state import accepted_tokens
 

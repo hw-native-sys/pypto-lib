@@ -69,8 +69,10 @@ For a deterministic short prompt, call `validate_two_steps(decode_rank, referenc
 from `v41_rank` on every EP rank after a fresh native handoff, in place of
 the ordinary decode loop. Reserve at least `1 + 2 * (K + 1)` output tokens.
 Use a prompt far enough from the context limit to allow both draft writes.
-Retire the request with `finish()` after the check. No service request runs
-this validation automatically.
+Retire the request with `finish()` after the check. If `step()` fails, the
+device may have advanced the request before delivering its tokens. Retire
+that request on every rank before a fresh handoff. No service request
+runs this validation automatically.
 
 On rank zero supply two CPU tensor dictionaries from a known-good run with
 the same weights, layout, prompt, sampling seeds and page allocation. Other

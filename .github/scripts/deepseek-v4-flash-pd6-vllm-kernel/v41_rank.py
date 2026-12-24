@@ -94,6 +94,7 @@ class DecodeRank:
             raise RuntimeError("A V4.1 request is already active")
         self.limit = limit
         self.delivered = 1
+        self._step_pending = False
         self.accepted = []
 
     def _verify_model(self):
@@ -169,8 +170,15 @@ class DecodeRank:
         return result
 
     def step(self):
+        if self.limit is None:
+            raise RuntimeError("No active V4.1 request")
+        if self._step_pending:
+            raise RuntimeError("Previous decode result is missing. Call finish() to retire the request.")
         if self.delivered >= self.limit:
             return []
+        # The graph can advance the anchor before readback or broadcast fails.
+        # Keep this request blocked until delivery succeeds or it is retired.
+        self._step_pending = True
         self.launch()
         with rank_local_stage(self.group, "read V4.1 accepted tokens"):
             torch.npu.synchronize()
@@ -178,7 +186,9 @@ class DecodeRank:
             if self.rank == 0:
                 payload[0].copy_(self.request.values["accepted_counts"][0])
                 payload[1:].copy_(self.request.values["accepted_ids"][0, :ROWS])
-        return self.receive(self.group, payload, self.request.generation)
+        result = self.receive(self.group, payload, self.request.generation)
+        self._step_pending = False
+        return result
 
     def finish(self):
         if self.limit is None:
