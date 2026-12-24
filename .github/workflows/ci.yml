@@ -11,8 +11,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# A5 jobs use the `pr` runner pool for pull requests, main pushes, and manual runs.
-# CPU and A3 jobs keep their existing shared runner selection.
+# A5 device jobs use the `pr` runner pool; `serving-v41-a5` uses the `dt` pool
+# where the V4.1 checkpoint and sidecar weights live. CPU and A3 jobs keep
+# their existing shared runner selection.
 jobs:
   pre-commit:
     runs-on: ubuntu-latest
@@ -67,6 +68,7 @@ jobs:
       run_qwen_vllm_eager: ${{ steps.check.outputs.run_qwen_vllm_eager }}
       run_deepseek_serving_tests: ${{ steps.check.outputs.run_deepseek_serving_tests }}
       run_dspark_serving_tests: ${{ steps.check.outputs.run_dspark_serving_tests }}
+      run_v41_a5_serving_tests: ${{ steps.check.outputs.run_v41_a5_serving_tests }}
       a5_files: ${{ steps.check.outputs.a5_files }}
     steps:
       - uses: actions/checkout@v4
@@ -84,6 +86,7 @@ jobs:
           echo "run_qwen_vllm_eager=false" >> "$GITHUB_OUTPUT"
           echo "run_deepseek_serving_tests=false" >> "$GITHUB_OUTPUT"
           echo "run_dspark_serving_tests=false" >> "$GITHUB_OUTPUT"
+          echo "run_v41_a5_serving_tests=false" >> "$GITHUB_OUTPUT"
           select_all=false
           if [ "${{ github.event_name }}" = "push" ] ||
              [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
@@ -151,6 +154,10 @@ jobs:
           if [ "${{ github.event_name }}" = "pull_request" ] &&
              grep -qE '^models/deepseek_v4_flash_dspark/' <<< "$CHANGED_FILES"; then
             echo "run_dspark_serving_tests=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ "${{ github.event_name }}" = "pull_request" ] &&
+             grep -qE '^models/deepseek_v4_1_flash/' <<< "$CHANGED_FILES"; then
+            echo "run_v41_a5_serving_tests=true" >> "$GITHUB_OUTPUT"
           fi
 
   sim:
@@ -521,3 +528,92 @@ jobs:
       - name: Clean up build artifacts
         if: always()
         run: rm -rf serving-checkout/build_output
+
+  serving-v41-a5:
+    needs: detect-changes
+    # Runs on PRs touching models/deepseek_v4_1_flash/ and on manual
+    # workflow_dispatch. Executes pypto-serving's DeepSeek V4.1 A5 DP4 DSpark
+    # K=3 HTTP guard on the DT A5 runner pool, which carries
+    # PYPTO_DSV41_MODEL_DIR and optional prepacked weights.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+      needs.detect-changes.outputs.run_v41_a5_serving_tests == 'true')
+    runs-on: [self-hosted, linux, npu-a5, dt]
+    # Covers setup, CPU precompile, and one task-submit worst case
+    # (--timeout 4500 queue + --max-time 4500 run).
+    timeout-minutes: 180
+    env:
+      PYPTO_DSV41_DIAGNOSTICS_DIR: ${{ github.workspace }}/v41-ci-diagnostics/${{ github.run_id }}-${{ github.run_attempt }}
+      PTOAS_ROOT: ${{ github.workspace }}/checkout/ptoas-bin
+      CMAKE_BUILD_PARALLEL_LEVEL: 16
+      CMAKE_C_COMPILER_LAUNCHER: ccache
+      CMAKE_CXX_COMPILER_LAUNCHER: ccache
+      CCACHE_MAXSIZE: 30G
+      # The cache paths are exported by setup-ci-job from the runner config's
+      # CI_CACHE_ROOT — a static job-level env: cannot see a step's output.
+      CCACHE_UMASK: '000'
+
+    steps:
+      - name: Fetch composite action definitions
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/actions
+          clean: false
+          persist-credentials: false
+
+      - name: Resolve duplicated CANN root for this job
+        # Match pypto-serving's v41-a5-smoke workaround until A5 runner
+        # CANN_ROOT values are repaired.
+        run: |
+          root="${CANN_ROOT:-}"
+          parent="${root%/*}"
+          if [ ! -d "$root" ] && [ -n "$parent" ] && \
+             [ "${root##*/}" = "${parent##*/}" ] && [ -f "$parent/set_env.sh" ]; then
+            printf 'Using installed CANN root for this job: %s\n' "$parent"
+            printf 'CANN_ROOT=%s\n' "$parent" >> "$GITHUB_ENV"
+          fi
+
+      - name: Setup CI job
+        uses: ./.github/actions/setup-ci-job
+        with:
+          checkout-path: checkout
+          needs-device: 'true'
+          runtime-platform: a5
+          build-namespace: serving-v41-a5
+          toolchain: bundle
+          # Serving uses PyPTO/simpler for NPU execution; it does not need
+          # torch_npu. Use CPU Torch 2.10 matching pypto-serving's A5 baseline.
+          install-torch-npu: 'false'
+          torch-version: 'torch==2.10.0'
+          # Share serving's dedicated ccache so device/sim entries are not evicted.
+          ccache-name: ccache-serving
+          pip-cache-name: pip-serving-v41-a5
+
+      - name: Run pypto-serving DeepSeek V4.1 A5 tests
+        uses: ./.github/actions/pypto-serving-tests
+        with:
+          pypto-lib-checkout-path: checkout
+          pypto-serving-checkout-path: serving-checkout
+          model-name: deepseek-v41-a5
+          deepseek-v41-a5-cases: k3
+          v41-diagnostics-dir: ${{ env.PYPTO_DSV41_DIAGNOSTICS_DIR }}
+
+      - name: Upload V4.1 failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v41-a5-serving-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: v41-ci-diagnostics/${{ github.run_id }}-${{ github.run_attempt }}/
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Kill orphaned task-submit tasks
+        if: always()
+        uses: ./.github/actions/kill-orphaned-tasks
+        with:
+          checkout-path: checkout
+
+      - name: Clean up build and diagnostic artifacts
+        if: always()
+        run: rm -rf serving-checkout/build_output "${{ env.PYPTO_DSV41_DIAGNOSTICS_DIR }}"
