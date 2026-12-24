@@ -317,7 +317,36 @@ def project_two_row_reference_reduce(
     return output
 
 
-def make_native_project_output(*, prefill, b1_rotated):
+@pl.jit.inline(auto_scope=False)
+def project_draft_groups(
+    rotated: pl.Tensor,
+    weights: pl.Tensor[[LOCAL_O_GROUPS, O_GROUP_IN, O_LORA], pl.BF16, pl.NZ],
+    projected: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+):
+    """Assign each live row tile and group column to one worker in a single O-A launch."""
+    panels = O_LORA // O_A_N_TILE
+    tiles = (num_tokens + 15) // 16 * LOCAL_O_GROUPS * panels
+    workers = pl.max(1, pl.min(tiles, pl.system.available_cluster_count()))
+    with pl.spmd(workers, name_hint="draft_o_a_groups"):
+        worker = pl.tile.get_block_idx()
+        for tile in pl.range(worker, tiles, workers):
+            row = tile // (LOCAL_O_GROUPS * panels) * 16
+            group = tile // panels % LOCAL_O_GROUPS
+            column = tile % panels * O_A_N_TILE
+            rows = pl.min(16, num_tokens - row)
+            seed = pl.tile.create([16, O_A_N_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Acc, compact=True)
+            acc = pl.set_validshape(seed, rows, O_A_N_TILE)
+            for k in pl.pipeline(0, O_GROUP_IN, K_TILE, stage=2):
+                left = pl.load(rotated, [row, group * O_GROUP_IN + k], [16, K_TILE], valid_shape=[rows, K_TILE])
+                block = pl.load(weights, [group, k, column], [1, K_TILE, O_A_N_TILE], target_memory=pl.MemorySpace.Mat)
+                right = pl.reshape(block, [K_TILE, O_A_N_TILE])
+                acc = pl.matmul_acc(acc, left, right, init_cond=(k == 0))
+            projected = pl.store(pl.set_validshape(acc, rows, O_A_N_TILE), [row, group * O_LORA + column], projected)
+    return projected
+
+
+def make_native_project_output(*, prefill, b1_rotated, draft=False):
     project_a = make_gemm_bf16_native(k_subtile=0, weight_k=O_GROUP_IN, weight_n=O_LORA)
     project_b = make_gemm_bf16_native(k_subtile=0, weight_k=LOCAL_O_WIDTH, weight_n=D)
     prefill_a = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE, weight_k=O_GROUP_IN, weight_n=O_LORA)
@@ -376,7 +405,9 @@ def make_native_project_output(*, prefill, b1_rotated):
                     LOCAL_H, HEAD_DIM, "inverse_rope_o", True, True,
                 )
         projected = pl.create_tensor([tokens, LOCAL_O_WIDTH], dtype=pl.BF16)
-        if not prefill and TP_SIZE == 1 and num_tokens == 1:
+        if draft:
+            projected = project_draft_groups(rotated, wo_a, projected, num_tokens)
+        elif not prefill and TP_SIZE == 1 and num_tokens == 1:
             projected = project_one_row_groups(rotated, wo_a, projected)
         elif not prefill and TP_SIZE == 1 and num_tokens == 2:
             projected = project_two_row_groups(rotated, wo_a, projected)
@@ -465,6 +496,7 @@ def make_native_project_output(*, prefill, b1_rotated):
 prefill_o_proj_nz = make_native_project_output(prefill=True, b1_rotated=False)
 _decode_o_proj_nz_rotated = make_native_project_output(prefill=False, b1_rotated=True)
 decode_o_proj_nz = make_native_project_output(prefill=False, b1_rotated=False)
+draft_o_proj_nz = make_native_project_output(prefill=False, b1_rotated=False, draft=True)
 
 
 @pl.jit.inline(auto_scope=False)

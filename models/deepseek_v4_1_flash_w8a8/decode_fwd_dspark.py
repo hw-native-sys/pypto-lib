@@ -110,8 +110,8 @@ from lm_head import (
 )
 from sample import dspark_rejection_sample
 from decode_moe import META_COLS, META_ROWS
-from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer, prefill_ffn_restore
-from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz, decode_tp_output_post, retire_prefill_signals
+from moe import AUX_WIDTH, N_LOCAL_EXPERTS, SIGNAL_PAD, clear_moe_signals, moe_sublayer
+from o_proj import ATTN_PARTIAL_WIDTH, decode_local_tp_post, draft_o_proj_nz, retire_prefill_signals
 from qkv_proj_rope import ROPE_ROWS_DYN, decode_qkv_proj_rope, normalize_rotate_kv
 from rmsnorm import rms_norm_tiled
 
@@ -309,11 +309,6 @@ def _draft_sublayer_layered(
     attention_pre_mix: pl.Tensor,
     ffn_input: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    output_window: pld.DistributedTensor,
-    output_arrived: pld.DistributedTensor,
-    group_base: pl.Scalar[pl.INT32],
-    tp_rank: pl.Scalar[pl.INT32],
-    attention_epoch: pl.Scalar[pl.INT32],
 ):
     """Run one multi-request drafter SWA attention sublayer over flat slot-major draft_cache."""
     tokens = pl.tensor.dim(x_hc, 0)
@@ -342,10 +337,10 @@ def _draft_sublayer_layered(
         num_tokens,
     )
     if num_tokens > 0:
-        decode_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, attention_output, num_tokens)
-    decode_tp_output_post(
-        attention_output, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
-        x_hc, post_mix, residual_mix, attention_pre_mix, attention_hidden, ffn_input, False,
+        draft_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, attention_output, num_tokens)
+    decode_local_tp_post(
+        attention_output, x_hc, post_mix, residual_mix, attention_pre_mix,
+        attention_hidden, ffn_input, num_tokens, False,
     )
     return attention_hidden, attention_pre_mix
 
@@ -400,10 +395,6 @@ def _dspark_drafter_stage(
     draft_data_arrived: pld.DistributedTensor,
     draft_routed_output: pld.DistributedTensor,
     draft_combine_arrived: pld.DistributedTensor,
-    draft_output_window: pld.DistributedTensor,
-    draft_output_arrived: pld.DistributedTensor,
-    draft_ffn_window: pld.DistributedTensor,
-    draft_ffn_arrived: pld.DistributedTensor,
     propose_num_tokens: pl.Tensor,
     rank: pl.Scalar[pl.INT32],
     draft_hidden_out: pl.Tensor,
@@ -476,7 +467,6 @@ def _dspark_drafter_stage(
                         draft_rope_cos, draft_rope_sin, draft_slots, draft_indices, draft_cache_flat,
                         pl.cast(layer * DRAFT_LAYER_STRIDE, pl.INDEX),
                         attention_output, attention_hidden, attention_pre_mix, ffn_input, local_tokens,
-                        draft_output_window, draft_output_arrived, rank, pl.cast(0, pl.INT32), layer + 1,
                     )
                 ffn_routed_base = layer * DRAFT_LOCAL_EXPERTS
                 ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(
@@ -544,11 +534,9 @@ def _dspark_drafter_stage(
                     local_experts=DRAFT_LOCAL_EXPERTS, top_k=DRAFT_TOPK,
                 )
                 if not idle:
-                    prefill_ffn_restore(
-                        attention_hidden, ffn_owned, ffn_post, ffn_residual,
-                        draft_ffn_window, draft_ffn_arrived, x_mixed, draft_x_hc,
-                        rank, pl.cast(0, pl.INT32), local_tokens, layer + 1,
-                        prefill=False, local_b4=False,
+                    decode_local_tp_post(
+                        ffn_owned, attention_hidden, ffn_post, ffn_residual, ffn_post,
+                        draft_x_hc, x_mixed, local_tokens, True,
                     )
         if idle:
             with pl.at(
@@ -560,8 +548,6 @@ def _dspark_drafter_stage(
         clear_moe_signals(
             draft_x_hc, draft_arrived, draft_data_arrived, draft_combine_arrived, (0, 0, 0), False,
         )
-        retire_prefill_signals(draft_x_hc, draft_output_arrived, rank, pl.cast(0, pl.INT32))
-        retire_prefill_signals(draft_x_hc, draft_ffn_arrived, rank, pl.cast(0, pl.INT32))
         if not idle:
             hc_head(draft_x_hc, draft_pre_mix, draft_hidden_out)
             normalized = pl.create_tensor([DRAFT_CAPACITY, D], dtype=pl.BF16)
@@ -891,6 +877,7 @@ def l2_decode_fwd_dspark(
     draft_data_arrived: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32],
     draft_routed_output: pld.DistributedTensor[[TARGET_MOE_TOKENS * TARGET_TOPK, D], pl.BF16],
     draft_combine_arrived: pld.DistributedTensor[[EP_SIZE, N_LOCAL_EXPERTS, SIGNAL_PAD], pl.INT32],
+    # Retain the L2 window ABI. The TP1 drafter only communicates through the EP buffers above.
     draft_output_window: pld.DistributedTensor[[DRAFT_CAPACITY, D], pl.BF16],
     draft_output_arrived: pld.DistributedTensor[[TP_SIZE, 1], pl.INT32],
     draft_ffn_window: pld.DistributedTensor[[DRAFT_CAPACITY, D], pl.BF16],
@@ -1001,7 +988,6 @@ def l2_decode_fwd_dspark(
         draft_final_norm_weight, draft_lm_head_weight,
         draft_recv_meta, draft_recv_x, draft_recv_weights, draft_arrived, draft_data_arrived,
         draft_routed_output, draft_combine_arrived,
-        draft_output_window, draft_output_arrived, draft_ffn_window, draft_ffn_arrived,
         propose_num_tokens, rank, draft_hidden, draft_logits,
     )
     _batched_markov_stage(
