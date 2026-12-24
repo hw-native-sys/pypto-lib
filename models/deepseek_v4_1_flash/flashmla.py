@@ -1128,7 +1128,7 @@ def _mla_group(
 
 @pl.jit.inline(auto_scope=False)
 def _transpose_scales(scratch: pl.Tensor, scales: pl.Tensor, rows: pl.constexpr, heads: pl.constexpr):
-    """Gather [token, fragment, head, pair] into [head, fragment, pair, token]."""
+    """Transpose [token, fragment, head, pair] to [head, fragment, pair, token]."""
     pitch = pl.tensor.dim(scales, 1)
     panels = (pitch + rows - 1) // rows * (LOCAL_H // heads)
     lanes = pl.min(panels, pl.system.available_aiv_count())
@@ -1136,31 +1136,46 @@ def _transpose_scales(scratch: pl.Tensor, scales: pl.Tensor, rows: pl.constexpr,
         for panel in pl.range(worker, panels, lanes):
             row = panel // (LOCAL_H // heads) * rows
             head = panel % (LOCAL_H // heads) * heads
-            src = pl.load(scratch, [row * 4, head * 2], [rows * 4, heads * 2],
-                          target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_CLEAN)
-            src_flat = pl.tile.reshape(src, [rows * heads * 8])
-            dest = pl.tile.create([rows * heads * 8], dtype=pl.INT16, target_memory=pl.Mem.Vec)
+            # Each UINT32 holds both pairs for one head. Pad only the UB pitch.
+            packed = pl.load(
+                scratch, [row * 4, head * 2], [rows * 4, (heads + 8) * 2],
+                valid_shape=[rows * 4, heads * 2],
+                target_memory=pl.Mem.Vec, cache=pl.CachePolicy.NOT_ALLOC_CLEAN,
+            )
+            src = pl.tile.reinterpret_view(packed, pl.UINT32)
+            dst = pl.tile.create([heads * 8, rows], dtype=pl.INT16, target_memory=pl.Mem.Vec)
             with pl.reg_scope():
-                mask = pl.reg.full_mask(lanes=128)
-                pos = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
-                tokens = pl.reg.bitwise_and(pos, pl.reg.broadcast(rows - 1, lanes=128, dtype=pl.UINT16), mask)
-                if rows == 16:
-                    pairs = pl.reg.shift_rights(pos, 4, mask)
+                m32 = pl.reg.full_mask(lanes=64)
+                m16 = pl.reg.full_mask(lanes=128)
+                seq = pl.reg.index_gen(0, lanes=64, dtype=pl.UINT32)
+                idx = pl.reg.muls(seq, heads + 8, m32)
+                lane = pl.reg.index_gen(0, lanes=128, dtype=pl.UINT16)
+                if rows == 32:
+                    frag = pl.reg.bitwise_and(lane, pl.reg.broadcast(64, lanes=128, dtype=pl.UINT16), m16)
+                    token = pl.reg.bitwise_and(lane, pl.reg.broadcast(31, lanes=128, dtype=pl.UINT16), m16)
+                    fp = pl.reg.shift_rights(lane, 5, m16)
+                    pair = pl.reg.bitwise_and(fp, pl.reg.broadcast(1, lanes=128, dtype=pl.UINT16), m16)
+                    offset = pl.reg.add(frag, pl.reg.muls(token, 2, m16), m16)
+                    perm = pl.reg.add(offset, pair, m16)
                 else:
-                    pairs = pl.reg.shift_rights(pos, 5, mask)
-                frag = pl.reg.shift_rights(pairs, 1, mask)
-                pair = pl.reg.bitwise_and(pairs, pl.reg.broadcast(1, lanes=128, dtype=pl.UINT16), mask)
-                index = pl.reg.add(pl.reg.muls(tokens, heads * 8, mask), pl.reg.muls(frag, heads * 2, mask), mask)
-                offsets = pl.reg.add(index, pair, mask)
-                for group in pl.hardware_loop(rows * heads * 8 // 128):
-                    if rows == 16:
-                        base = group * 2
+                    token = pl.reg.bitwise_and(lane, pl.reg.broadcast(15, lanes=128, dtype=pl.UINT16), m16)
+                    fp = pl.reg.shift_rights(lane, 4, m16)
+                    perm = pl.reg.add(pl.reg.muls(token, 8, m16), fp, m16)
+                for h in pl.hardware_loop(heads):
+                    a = pl.reg.gather(src, idx, m32, base_offset=h)
+                    if rows == 32:
+                        b = pl.reg.gather(src, idx, m32, base_offset=h + 64 * (heads + 8))
+                        # Separate the four fragments before permuting the two INT16 pairs.
+                        even, odd = pl.reg.dintlv(a, b)
+                        x, y = pl.reg.dintlv(even, odd)
+                        z = pl.reg.gather_lanes(pl.reg.interpret_cast(x, dtype=pl.INT16), perm)
+                        w = pl.reg.gather_lanes(pl.reg.interpret_cast(y, dtype=pl.INT16), perm)
+                        lo = pl.reg.store(dst, h * 256, z, m16, block_stride=1)
+                        _hi = pl.reg.store(lo, h * 256 + 128, w, m16, block_stride=1)
                     else:
-                        base = group // 2 * 2 + group % 2 * (4 * heads)
-                    packed = pl.reg.gather(src_flat, offsets, mask, base_offset=base)
-                    _write = pl.reg.store(dest, group * 128, packed)
-            transposed = pl.tile.reshape(dest, [heads * 8, rows])
-            valid = pl.set_validshape(transposed, heads * 8, pl.min(rows, pitch - row))
+                        z = pl.reg.gather_lanes(pl.reg.interpret_cast(a, dtype=pl.INT16), perm)
+                        _write = pl.reg.store(dst, h * 128, z, m16, block_stride=1)
+            valid = pl.set_validshape(dst, heads * 8, pl.min(rows, pitch - row))
             pl.store(valid, [head * 8, row], scales, cache=pl.CachePolicy.NORMAL_LAST_VICTIM)
     return scales
 
