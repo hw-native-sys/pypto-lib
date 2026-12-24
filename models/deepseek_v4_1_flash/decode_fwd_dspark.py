@@ -1311,10 +1311,12 @@ def _validate_compact_metadata(tensors, active_requests):
             if accepted[count - 1] != decisions[count - 1, 0] or torch.any(accepted[count:] != -1):
                 raise AssertionError("Compact final token or padding differs from target decisions")
             meta = tensors["state_meta"][rank, slot]
-            history_size = min(count - 1, state_ops.STATE_ENGRAM_HISTORY_WIDTH)
+            # The final token becomes the new anchor. History starts with the last matched draft.
+            matched = count - 1
+            history_size = min(matched, state_ops.STATE_ENGRAM_HISTORY_WIDTH)
             history = meta[STATE_ENGRAM_HISTORY_START:STATE_ENGRAM_HISTORY_START + history_size]
-            if not torch.equal(history, accepted[:history_size].flip(0)):
-                raise AssertionError("Engram history differs from the accepted proposal prefix")
+            if not torch.equal(history, accepted[matched - history_size:matched].flip(0)):
+                raise AssertionError("Engram history differs from the most recent accepted proposals")
             expected_position = tensors["position_ids"][rank, first] + count
             if meta[state_ops.STATE_ANCHOR] != expected_position or meta[state_ops.STATE_COMMITTED] != expected_position:
                 raise AssertionError("Compact committed position differs from accepted prefix")
