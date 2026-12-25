@@ -259,6 +259,25 @@ def decode_megamoe(
     )
 
 
+# Check every rank-local weight bank during graph specialization, before any expert exchange.
+@pl.jit.inline(auto_scope=False)
+def validate_eplb_tables(
+    l2p: pl.Tensor,
+    counts: pl.Tensor,
+    bank_layers: pl.constexpr,
+    n_logical: pl.constexpr,
+    use_eplb: pl.constexpr,
+):
+    if use_eplb:
+        pl.static_assert(len(l2p.shape) == 2, "EPLB mapping must be a matrix")
+        pl.static_assert(len(counts.shape) == 1, "EPLB replica counts must be a vector")
+        mapping_rows, replicas = l2p.shape
+        (count_rows,) = counts.shape
+        pl.static_assert(replicas == EPLB_MAX_REPLICAS, "EPLB mapping width must match the replica limit")
+        pl.static_assert(mapping_rows >= bank_layers * n_logical, "EPLB mapping is missing a weight bank")
+        pl.static_assert(count_rows >= bank_layers * n_logical, "EPLB replica counts are missing a weight bank")
+
+
 @pl.jit.inline(auto_scope=False)
 def eplb_map_routes(
     logical_ids: pl.Tensor,
@@ -920,6 +939,26 @@ _EPLB_TEST_BANK_LAYERS = 2
 _EPLB_TEST_MAX_REPLICAS = 4
 
 
+def _check_eplb_table_extents():
+    """Reject either missing bank during specialization, before any device dispatch."""
+    import torch
+    from pypto.language.diagnostics import ParserError
+
+    banks = config.DSPARK_DRAFT_LAYERS
+    experts = config.DSPARK_N_ROUTED_EXPERTS
+    mapping = torch.empty((banks * experts, EPLB_MAX_REPLICAS), dtype=torch.int32)
+    counts = torch.empty(banks * experts, dtype=torch.int32)
+    validate_eplb_tables.specialize(mapping, counts, banks, experts, True)
+    for l2p, rc in ((mapping[:-experts], counts), (mapping, counts[:-experts])):
+        try:
+            validate_eplb_tables.specialize(l2p, rc, banks, experts, True)
+        except ParserError as error:
+            if "missing a weight bank" not in str(error):
+                raise
+        else:
+            raise AssertionError("EPLB accepted an incomplete draft weight bank")
+
+
 @pl.jit
 def _validate_eplb_map_routes(
     logical_ids: pl.Tensor[[_EPLB_TEST_CAPACITY, TOPK], pl.INT32],
@@ -1348,6 +1387,10 @@ if __name__ == "__main__":
         raise SystemExit(str(exc)) from exc
     from golden.runner import _bench_enabled
 
+    check_eplb = args.runtime_dir is None and not args.golden_data and not _bench_enabled()
+    if check_eplb:
+        _check_eplb_table_extents()
+
     count_cases = [counts]
     if (args.num_tokens is None and args.num_tokens_per_rank is None
             and not (args.compile_only or args.golden_data or args.runtime_dir or args.save_data or _bench_enabled())):
@@ -1399,7 +1442,7 @@ if __name__ == "__main__":
         if not result.passed:
             raise SystemExit(result.error or 1)
 
-    if args.runtime_dir is None and not args.golden_data and not _bench_enabled():
+    if check_eplb:
         eplb_result = run(
             a5_default_runtime="host_build_graph",
             fn=_validate_eplb_map_routes,

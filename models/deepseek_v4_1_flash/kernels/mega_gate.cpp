@@ -24,8 +24,6 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 */
 
-// Specialize the wave and scratch layout at build time.
-// Replay uses token-major partials. Mid and Large use strided planes.
 // Copyright (c) PyPTO Contributors.
 // This program is free software, you can redistribute it and/or modify it under the terms and conditions of
 // CANN Open Software License Agreement Version 2.0 (the "License").
@@ -35,7 +33,8 @@ SOFTWARE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
 
-#if defined(MEGA_GATE_EPLB) || defined(MEGA_MHC_GATE)
+// Private to the fused HC kernels in mhc.cpp. Standalone routing lives in gate.py.
+#if defined(MEGA_MHC_GATE)
 #define ASCENDC_DUMP 0
 #define ASCENDC_TILING_KEY_VAR_IMPL 0
 #endif
@@ -90,7 +89,7 @@ __simd_callee__ inline vector_f32 SqrtSoftplus(vector_f32 logits, vector_f32 zer
 } // namespace deepseek_v41_gate_math
 #endif
 
-#if !defined(MEGA_GATE_EPLB) && !defined(MEGA_MHC_GATE)
+#ifdef MHC_PREFILL_GATE
 #ifndef FUSED_GATE_REPLAY_EXPERTS
 #define FUSED_GATE_REPLAY_EXPERTS 384
 #endif
@@ -125,11 +124,7 @@ struct GateConfig {
     static constexpr bool Large = Mode == GateMode::Large;
     static constexpr bool General = Mode == GateMode::General;
     // Split-K starts while HC still owns the lower intra-block flags.
-#ifdef MHC_PREFILL_GATE
     static constexpr int Projected = 15, Consumed = 14;
-#else
-    static constexpr int Projected = 4, Consumed = 5;
-#endif
     static constexpr int Hidden = 5120;
     static constexpr int InputExperts = FUSED_GATE_REPLAY_EXPERTS;
     static constexpr int Experts = (InputExperts + 63) / 64 * 64;
@@ -179,7 +174,6 @@ struct InputStrides {
     int weight_rows = 0;
 };
 
-#ifdef MHC_PREFILL_GATE
 template <int Ready>
 __aicore__ __attribute__((always_inline)) inline void WaitHcRows()
 {
@@ -190,7 +184,6 @@ __aicore__ __attribute__((always_inline)) inline void WaitHcRows()
     asc_sync_inter_arrive(PIPE_MTE2, 4);
     asc_sync_inter_wait(PIPE_MTE2, 4);
 }
-#endif
 
 template <typename Config>
 struct CubeGate {
@@ -460,9 +453,7 @@ struct CubeGate {
             Prefetch<Dense, 0, 0, true>(x + row * strides.activation + k, w, rows, strides);
             Prefetch<Dense, 1, 1, true>(x + row * strides.activation + k + LoadK, w + LoadK, rows, strides);
         };
-#ifdef MHC_PREFILL_GATE
         WaitHcRows<prefill_reuse::kPrefixReady>();
-#endif
         if (has_experts && (single_panel || panel < tiles)) {
             const int row = panel * TokenTile;
             prime(row, load_rows - row < TokenTile ? load_rows - row : TokenTile);
@@ -474,7 +465,6 @@ struct CubeGate {
                 const int rows = load_rows - row < TokenTile ? load_rows - row : TokenTile;
                 const int next_row = row + panels_per_wave * TokenTile;
                 bool has_next = tile + panels_per_wave < tiles;
-#ifdef MHC_PREFILL_GATE
                 // Do not prefetch a second-half row across the HC handoff.
                 if (wave + 1 == waves / 2)
                     has_next = false;
@@ -482,7 +472,6 @@ struct CubeGate {
                     WaitHcRows<kProjectionInputReady>();
                     prime(row, rows);
                 }
-#endif
                 const int next_rows = has_next ? (load_rows - next_row < TokenTile ? load_rows - next_row : TokenTile) : 0;
                 auto* current_x = x + row * strides.activation + k;
                 auto* next_x = next_rows > 0 ? x + next_row * strides.activation + k : (Config::Replay ? current_x : x);
@@ -523,90 +512,10 @@ struct CubeGate {
         }
         DrainEvents();
     }
-
-    static __aicore__ __attribute__((always_inline)) inline void ProjectGeneral(
-        __gm__ bfloat16_t* x, __gm__ bfloat16_t* weight, __gm__ float* logits,
-        int active, int input_rows, int experts, int worker, int workers, InputStrides strides)
-    {
-        if (active <= 0) {
-            return;
-        }
-        const int row_tiles = (active + TokenTile - 1) / TokenTile;
-        const int expert_tiles = (experts + ExpertTile - 1) / ExpertTile;
-        PrimeEvents();
-        for (int task = worker; task < row_tiles * expert_tiles; task += workers) {
-            const int row = task / expert_tiles * TokenTile;
-            const int column = task % expert_tiles * ExpertTile;
-            const int rows = input_rows - row < TokenTile ? input_rows - row : TokenTile;
-            strides.weight_rows = experts - column < ExpertTile ? experts - column : ExpertTile;
-            auto* x_tile = x + row * strides.activation;
-            auto* weight_tile = weight + column * strides.weight;
-            Prefetch<false, 0, 0, true>(x_tile, weight_tile, rows, strides);
-            Prefetch<false, 1, 1, true>(x_tile + LoadK, weight_tile + LoadK, rows, strides);
-            Wave<false, 0, 0, false>(x_tile, weight_tile, logits + row * Experts + column,
-                                    rows, x_tile, 0, strides);
-        }
-        DrainEvents();
-    }
-
-    static __aicore__ __attribute__((always_inline)) inline void RunGeneral(__gm__ int64_t* args)
-    {
-        auto activation = reinterpret_cast<__gm__ Tensor*>(args[0]);
-        auto weight = reinterpret_cast<__gm__ Tensor*>(args[1]);
-        auto logits = reinterpret_cast<__gm__ Tensor*>(args[2]);
-        const int active = static_cast<int>(args[3]);
-        const int input_rows = activation->shapes[0];
-        const int load_rows = input_rows < logits->shapes[0] ? input_rows : logits->shapes[0];
-        ProjectGeneral(TensorData<bfloat16_t>(activation), TensorData<bfloat16_t>(weight),
-                       TensorData<float>(logits), active, load_rows, weight->shapes[0],
-                       get_block_idx(args), get_block_num(args), {RowStride(activation), RowStride(weight)});
-    }
-
-    static __aicore__ __attribute__((always_inline)) inline void Run(__gm__ int64_t* args)
-    {
-        auto activation = reinterpret_cast<__gm__ Tensor*>(args[0]);
-        auto weight = reinterpret_cast<__gm__ Tensor*>(args[1]);
-        auto partials = reinterpret_cast<__gm__ Tensor*>(args[3]);
-        auto* x = TensorData<bfloat16_t>(activation);
-        auto* w = TensorData<bfloat16_t>(weight);
-        auto* y = TensorData<float>(partials);
-        const int active = static_cast<int>(args[6]);
-        const int worker = get_block_idx(args);
-        const int plane_rows = partials->shapes[0] / (Config::Replay ? 1 : Slices);
-        if constexpr (Config::Replay && TokenTile == 96) {
-            Project<true>(x, w, y, active, plane_rows, plane_rows, worker, {Hidden, Hidden});
-        } else {
-            const int input_rows = activation->shapes[0];
-            const int activation_stride = RowStride(activation);
-            const int weight_stride = RowStride(weight);
-            if (activation_stride == Hidden && weight_stride == Hidden) {
-                Project<true>(x, w, y, active, input_rows, plane_rows, worker, {Hidden, Hidden});
-            } else {
-                Project<false>(x, w, y, active, input_rows, plane_rows, worker,
-                               {activation_stride, weight_stride});
-            }
-        }
-    }
 };
 
 } // namespace deepseek_v41_gate
 
-#ifndef MHC_PREFILL_GATE
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
-{
-    using namespace deepseek_v41_gate;
-    const auto saved_ctrl = get_ctrl();
-    set_atomic_none();
-    set_ctrl(sbitset0(get_ctrl(), pto::MAD_MODE_BIT));
-    if constexpr (ActiveConfig::General) {
-        CubeGate<ActiveConfig>::RunGeneral(args);
-    } else {
-        CubeGate<ActiveConfig>::Run(args);
-    }
-    pipe_barrier(PIPE_ALL);
-    set_ctrl(saved_ctrl);
-}
-#endif
 
 #elif defined(__DAV_VEC__)
 
@@ -1048,76 +957,6 @@ __aicore__ __attribute__((always_inline)) inline void SortAndStoreRoutes(
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
 }
 
-template <int Rows>
-__aicore__ __attribute__((always_inline)) inline void LoadGeneralScoreTile(
-    uint64_t address, __gm__ float* source, int rows, int experts, int stride)
-{
-    ScoreTile<Rows> loaded(rows, experts);
-    TASSIGN(loaded, address);
-    Global<float, -1, -1> input(
-        source, Shape<1, 1, 1, -1, -1>(1, 1, 1, rows, experts),
-        pto::Stride<1, 1, 1, -1, 1>(1, 1, 1, stride, 1));
-    TLOAD(loaded, input);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    if (rows != Rows || experts != Experts) {
-        Vec<float, Rows, Experts, PadValue::Zero> padded(Rows, Experts);
-        TASSIGN(padded, address);
-        TFILLPAD<pto::TFillPadMode::InPlace>(padded, loaded);
-    }
-}
-
-template <typename Config>
-__aicore__ __attribute__((always_inline)) inline void RouteGeneral(
-    __gm__ float* bias, __gm__ float* logits, __gm__ int32_t* indices, __gm__ float* weights,
-    int active, int experts, int bias_rows, int topk, int worker, int workers,
-    int bias_stride, int index_stride, int weight_stride)
-{
-    if (active <= 0) {
-        return;
-    }
-    constexpr int Rows = Config::VectorRows;
-    using Workspace = VectorWorkspace<Config>;
-
-    InitExpertIds<Config>();
-    ScoreTile<Rows> route_bias(Rows, Experts);
-    ScoreTile<Rows> scores(Rows, Experts), biased(Rows, Experts);
-    PartialTile<Rows, true, 1> raw(Rows, Experts);
-    TASSIGN(route_bias, Workspace::SharedBiasAddress);
-    TASSIGN(scores, Workspace::ScoreAddress);
-    TASSIGN(biased, Workspace::BiasedAddress);
-    TASSIGN(raw, Workspace::PartialAddress);
-
-    if (bias_rows == 1) {
-        LoadGeneralScoreTile<1>(Workspace::OneRowAddress, bias, 1, experts, bias_stride);
-        ScoreTile<1> one_row(1, Experts);
-        TASSIGN(one_row, Workspace::OneRowAddress);
-        TCOLEXPAND(route_bias, one_row);
-    }
-    set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-    for (int row = worker * Rows; row < active; row += workers * Rows) {
-        const int valid = active - row < Rows ? active - row : Rows;
-        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-        LoadGeneralScoreTile<Rows>(Workspace::PartialAddress, logits + row * Experts, valid, experts, Experts);
-        if (bias_rows != 1) {
-            if (row < bias_rows) {
-                const int bias_valid = bias_rows - row < valid ? bias_rows - row : valid;
-                LoadGeneralScoreTile<Rows>(
-                    Workspace::SharedBiasAddress, bias + row * bias_stride, bias_valid, experts, bias_stride);
-            } else {
-                TEXPANDS(route_bias, 0.0f);
-            }
-        }
-        Score<Rows, true, 1>(raw.data(), route_bias.data(), scores.data(), biased.data(), experts);
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-        SortAndStoreRoutes<Config>(
-            scores, biased, indices, weights, row, valid, index_stride, weight_stride, topk);
-    }
-    wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID1);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-}
-
 template <typename Config, int Slot, bool SharedBias>
 __aicore__ __attribute__((always_inline)) inline void PrefetchLargeTile(
     __gm__ float* partials, __gm__ float* bias, int row, int plane_rows, int bias_rows, int bias_stride)
@@ -1383,53 +1222,12 @@ __aicore__ __attribute__((always_inline)) inline void Route(
 }
 } // namespace deepseek_v41_gate_aiv
 
-#ifndef MHC_PREFILL_GATE
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args)
-{
-    using namespace deepseek_v41_gate;
-    const auto saved_ctrl = get_ctrl();
-    set_atomic_none();
-    set_mask_norm();
-    set_vector_mask(-1, -1);
-    set_ctrl(sbitset1(get_ctrl(), 60));
-
-    if constexpr (ActiveConfig::General) {
-        auto bias = reinterpret_cast<__gm__ Tensor*>(args[0]);
-        auto logits = reinterpret_cast<__gm__ Tensor*>(args[1]);
-        auto indices = reinterpret_cast<__gm__ Tensor*>(args[2]);
-        auto weights = reinterpret_cast<__gm__ Tensor*>(args[3]);
-        const int active = static_cast<int>(args[4]);
-        const int topk = static_cast<int>(args[5]);
-        deepseek_v41_gate_aiv::RouteGeneral<ActiveConfig>(
-            TensorData<float>(bias), TensorData<float>(logits), TensorData<int32_t>(indices),
-            TensorData<float>(weights), active, bias->shapes[1], bias->shapes[0], topk,
-            get_block_idx(args), get_block_num(args), RowStride(bias), RowStride(indices), RowStride(weights));
-    } else {
-        auto bias = reinterpret_cast<__gm__ Tensor*>(args[2]);
-        auto partials = reinterpret_cast<__gm__ Tensor*>(args[3]);
-        auto indices = reinterpret_cast<__gm__ Tensor*>(args[4]);
-        auto weights = reinterpret_cast<__gm__ Tensor*>(args[5]);
-        const int plane_rows = partials->shapes[0] / (ActiveConfig::Replay ? 1 : ActiveConfig::Slices);
-        int worker = get_block_idx(args);
-        if constexpr (ActiveConfig::DualSplitKAiv) {
-            worker = worker * 2 + get_sub_block_id(args);
-        }
-        const int active = static_cast<int>(args[6]);
-        deepseek_v41_gate_aiv::Route<ActiveConfig>(
-            TensorData<float>(bias), TensorData<float>(partials), TensorData<int32_t>(indices),
-            TensorData<float>(weights), active, plane_rows, bias->shapes[0], worker, RowStride(bias),
-            RowStride(indices), RowStride(weights));
-    }
-    pipe_barrier(PIPE_ALL);
-    set_ctrl(saved_ctrl);
-}
-#endif
 
 #endif
 
 #undef GATE_SLOT_EVENT
 
-#else // MEGA_GATE_EPLB or MEGA_MHC_GATE
+#elif defined(MEGA_MHC_GATE)
 
 #include <type_traits>
 #include <utility>
@@ -1451,9 +1249,7 @@ constexpr bool kCompactFfn = false;
 
 namespace deep_gemm::mega_gate_pypto {
 
-// Decode-only EPLB routing. The standalone entry is used by draft
-// layers and idle ranks. The mixed entry receives its HC workspace
-// and produces the same physical IDs without a second launch.
+// EPLB routing fused with HC normalization and the optional FFN.
 
 template <typename T1, typename T2>
 __aicore__ constexpr auto ceil_div(T1 a, T2 b) -> decltype(a + b) { return (a + b - 1) / b; }
@@ -2154,7 +1950,6 @@ __aicore__ inline void run_mega_gate(
         uint32_t l0a_stage_idx = 0;
         uint32_t l0b_stage_idx = 0;
 
-#ifdef MEGA_MHC_GATE
         // A cube can keep one complete gate panel if each subsequent
         // wave assigns it the same N block and K split. Activations can
         // still advance through the normal four-stage L1 ring.
@@ -2168,9 +1963,6 @@ __aicore__ inline void run_mega_gate(
         // Retire both credits on idle clusters as well.
         if (block_idx >= num_tasks)
             wait_for_normalized();
-#else
-        constexpr bool keep_panel = false;
-#endif
 
         const auto run_task = [&](uint32_t task_idx) __aicore__ {
             uint32_t m_block_idx, n_block_idx, k_split_idx;
@@ -2196,7 +1988,6 @@ __aicore__ inline void run_mega_gate(
             const auto b = gm_b.batch(k_split_idx).index(n_idx, 0);
             const auto d = gm_d.batch(k_split_idx).index(m_idx, n_idx);
 
-#ifdef MEGA_MHC_GATE
             if (task_idx == block_idx) {
                 if (keep_panel) {
                     const l1_ptr<bfloat16_t> panel(aligned_n, shape_k, l1b_pool.addr);
@@ -2204,7 +1995,6 @@ __aicore__ inline void run_mega_gate(
                 }
                 wait_for_normalized();
             }
-#endif
 
             for (uint32_t n_sub = 0; n_sub < num_n_subs; ++n_sub)
                 wait<PIPE_FIX, PIPE_M>(kL0CEmpty, n_sub);
@@ -2443,12 +2233,6 @@ __aicore__ inline int64_t gate_dim(__gm__ int64_t* slots, uint32_t index, uint32
 
 } // namespace
 
-// Signature:
-// 0: x [x_rows, hidden] BF16
-// 1: gate_w [n_experts, hidden] BF16
-// 2: bias [bias_rows, n_experts] FP32
-// EPLB adds two inputs before scratch and passes a layer offset and seed after num_tokens.
-
 #ifdef MEGA_MHC_FFN
 // Sharing the output slab and keeping both route arrays at the end
 // of scratch puts the entire target FFN within the 32-tensor core ABI.
@@ -2461,19 +2245,11 @@ __aicore__ inline __gm__ uint32_t* ffn_routes(__gm__ int64_t* slots) {
 }
 #endif
 
-#ifdef MEGA_MHC_GATE
 __aicore__ inline void project_gate(__gm__ int64_t* slots) {
     constexpr uint32_t normalized = 14 + kExtraInputs, gate_weight = 9, gate_bias = 10;
     constexpr uint32_t replica_table = 11, counts_table = 12;
     constexpr uint32_t scratch = kHcWorkspace, active_arg = kHcOffsets + 3;
     static_assert(scratch == normalized + 1 && active_arg == scratch + 4 + kGateResults);
-#else
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
-    constexpr uint32_t normalized = 0, gate_weight = 1, gate_bias = 2;
-    constexpr uint32_t replica_table = 3, counts_table = 4;
-    constexpr uint32_t scratch = 5;
-    constexpr uint32_t active_arg = scratch + 3;
-#endif
     const int64_t x_rows = gate_dim(slots, normalized, 0);
     const uint32_t shape_n = static_cast<uint32_t>(gate_dim(slots, gate_weight, 0));
     const uint32_t full_k = static_cast<uint32_t>(gate_dim(slots, gate_weight, 1));
@@ -2577,5 +2353,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* slots) {
 #endif
     set_ctrl(saved_ctrl);
 }
-
-#endif // MEGA_GATE_EPLB or MEGA_MHC_GATE
+#endif
