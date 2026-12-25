@@ -46,6 +46,7 @@ from quant import (
     pack_bf16_nz, pack_fp8_nz, pack_mx_b_scale, pack_quantized_cache, unpack_quantized_cache,
     quantize_mxfp4_cache, dequantize_mxfp4_cache, packed_cache_compare,
 )
+from input_pack import standalone_window_writers
 from rope_tables import precompute_rope_tables, rope_row_ids
 from flashmla import merge_prefill_indices, prefill_mla
 from utils import (
@@ -262,7 +263,7 @@ def prefill_c1a_full(
     # Global KV metadata and cache.
     kv_rope_cos: pl.Tensor,
     kv_rope_sin: pl.Tensor,
-    kv_write_slots: pl.Tensor[[T_DYN], pl.INT64],
+    kv_write_slots: pl.Tensor[[T_DYN], pl.INT32],
     kv_token_count: pl.Scalar[pl.INT32],
     window_cache: pl.Tensor[[ORI_BLOCKS_DYN, 128, 1, WINDOW_CACHE_BYTES], pl.UINT8],
     # Compressed cache publication.
@@ -467,6 +468,7 @@ def l2_prefill_c1a_full(
     index_rows = pl.tensor.dim(main_slots, 0)
     index_kv = pl.create_tensor([index_rows, 64], dtype=pl.UINT8)
     index_kv_sf = pl.create_tensor([2 * index_rows, 2], dtype=pl.UINT8)
+    writers = standalone_window_writers(kv_write_slots, kv_tokenactive, window_cache)
     prefill_c1a_full(
         wq_a, wq_a_scale, wq_norm, wq_b, wq_b_scale,
         wkv, wkv_scale, wkv_norm, attn_sink,
@@ -476,7 +478,7 @@ def l2_prefill_c1a_full(
         w_index_q, w_index_q_scale, w_index_score,
         history_slots, main_slots, kv_work, merged_work, q_window_indices,
         index_ks, index_ke, index_klen,
-        kv_rope_cos, kv_rope_sin, kv_write_slots, kv_tokenactive,
+        kv_rope_cos, kv_rope_sin, writers, kv_tokenactive,
         window_cache,
         compressed_rope_cos, compressed_rope_sin, compressed_write_slots,
         compressed_cache,
@@ -1171,7 +1173,8 @@ def build_c1a_specs(args, entry, *, mode="full"):
     import math
 
     from golden import ScalarSpec, TensorSpec
-    from quant import quantize_o_projection_weight, quantize_mxfp8_cache, quantize_mxfp8_upward_reference
+    from quant import quantize_grouped_mxfp8_weight, quantize_o_projection_weight
+    from quant import quantize_mxfp8_cache, quantize_mxfp8_upward_reference
     from utils import index_candidate_pool_fixture, packed_query_lengths, window_metadata
 
     if mode not in ("full", "reindex", "reuse"):
@@ -1301,9 +1304,9 @@ def build_c1a_specs(args, entry, *, mode="full"):
                 inputs["w_compressor_norm"] = torch.ones(M.head_dim, dtype=torch.bfloat16)
                 inputs["w_index_norm"] = torch.ones(M.index_head_dim, dtype=torch.bfloat16)
                 index_q = torch.randn(M.q_lora_rank, M.index_n_heads * M.index_head_dim, generator=generator)
-                inputs["w_index_q"] = pack_fp8_nz((index_q / M.q_lora_rank**0.5).to(torch.float8_e4m3fn))
-                scale_codes = torch.full((M.q_lora_rank // 32, M.index_n_heads * M.index_head_dim), 127, dtype=torch.uint8)
-                inputs["w_index_q_scale"] = pack_mx_b_scale(scale_codes).view(torch.float8_e8m0fnu)
+                # Per-group scales distinguish the Index-Q column stripes in the joint projection.
+                index_q, index_scale = quantize_grouped_mxfp8_weight(index_q.T / math.sqrt(M.q_lora_rank))
+                inputs["w_index_q"], inputs["w_index_q_scale"] = index_q, index_scale
                 ks, ke, klen = prefill_index_metadata(lengths, start_pos, 1, tokens)
                 inputs["index_ks"], inputs["index_ke"], inputs["index_klen"] = ks, ke, klen
                 inputs["q_pool_block_ids"] = index_candidate_pool_fixture(klen)
@@ -1546,7 +1549,7 @@ def prefill_c1a_full_ring_heap(specs, args):
             peak = max(peak, _full_span(inputs, count, active, max_row_keys))
             continue
         work = c1a_full_workspace(inputs.local, inputs.current, count, active, inputs.keys, max_row_keys)
-        peak = max(peak, inputs.entry + work)
+        peak = max(peak, inputs.entry + inputs.writers + inputs.owners + work)
     return inputs.indexed_heap(peak)
 
 
@@ -1661,8 +1664,9 @@ if __name__ == "__main__":
         return specs, dict(run_kwargs["config"], ring_heap=prefill_c1a_full_ring_heap(specs, case))
 
     check_prefill_heaps(args, launch, (
-        (8192, [64] * 8, 57344, (1,) * 4), (8192, [64] * 8, 101479, (1,) * 4),
-        (8192, [64] * 8, 101480, (2, 1, 1, 1)),
+        (8192, [64] * 8, 57344, (1,) * 4), (8192, [64] * 8, 100469, (1,) * 4),
+        (8192, [64] * 8, 100470, (2, 1, 1, 1)),
+        (8192, [64] * 8, 101470, (1,) * 4), (8192, [64] * 8, 101471, (2, 1, 1, 1)),
         (8192, [4096, 4096], 4352, (1,) * 4), (8192, [4096, 4096], 4353, (2, 1, 1, 1)),
         (8192, [4096, 4096], 7168, (2, 1, 1, 1)), (8192, [4096, 4096], 126976, (4, 1, 1, 1)),
         (32768, [4096] * 8, 126976, (16, 2, 2, 2)),

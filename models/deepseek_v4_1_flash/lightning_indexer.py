@@ -23,7 +23,7 @@ import pypto.language as pl
 from pypto.runtime import pto_isa_include_dir
 
 from config import FLASH
-from utils import materialize_kernel_source
+from kernel_source import materialize_kernel_source
 
 
 INDEX_DIM = FLASH.index_head_dim
