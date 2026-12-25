@@ -258,7 +258,6 @@ def hca_publish_owner_caches(
             if peer != rank:
                 pld.system.defer_wait(signal=signal, offsets=[peer, 0], expected=pl.cast(1, pl.INT32), cmp=pld.WaitCmp.Ge)
 
-    raw_flat = pl.reshape(raw_cache, [pl.tensor.dim(raw_cache, 0) * BLOCK_SIZE, HEAD_DIM])
     raw_pages = total // BLOCK_SIZE
     cmp_rows = total // COMPRESS_RATIO
     with pl.spmd(
@@ -269,7 +268,7 @@ def hca_publish_owner_caches(
             first = page * BLOCK_SIZE
             slot = pl.cast(pl.read(raw_slots, [first]), pl.INDEX)
             rows = pl.load(window, [first, 0], [BLOCK_SIZE, HEAD_DIM])
-            pl.store(rows, [slot, 0], raw_flat)
+            pl.store(pl.reshape(rows, [1, BLOCK_SIZE, 1, HEAD_DIM]), [slot // BLOCK_SIZE, 0, 0, 0], raw_cache)
     with pl.spmd(
         pl.min(cmp_rows, aiv_count), name_hint="hca_cp_owner_cmp_read", deps=[publish_tid, arrival_tid]
     ) as cmp_done:
@@ -277,7 +276,7 @@ def hca_publish_owner_caches(
         for row in pl.range(worker, cmp_rows, pl.tile.get_block_num()):
             slot = pl.cast(pl.read(cmp_slots, [(row + 1) * COMPRESS_RATIO - 1]), pl.INDEX)
             value = pl.load(window, [row, COMPRESSED_COL], [1, HEAD_DIM])
-            pl.store(value, [slot, 0], cmp_flat)
+            pl.store(pl.reshape(value, [1, 1, 1, HEAD_DIM]), [slot, 0, 0, 0], cmp_cache)
     with pl.spmd(
         pl.min(state_group_pages, aiv_count), name_hint="hca_cp_owner_state_read", deps=[publish_tid, arrival_tid]
     ) as state_done:
