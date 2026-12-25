@@ -58,6 +58,7 @@ def attn_res_output(
     score_eps: pl.Scalar[pl.FP32],
     norm_eps: pl.Scalar[pl.FP32],
 ):
+    pl.system.set_outer_calendar_hash(carry.shape[0])
     return output_attn_res(history, carry, query, gamma, mixture, output, valid_blocks, score_eps, norm_eps)
 
 

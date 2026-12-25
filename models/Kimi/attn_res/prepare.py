@@ -58,6 +58,7 @@ def attn_res_prepare(
     logit_max: pl.Out[pl.Tensor[[S, T], pl.FP32]], exp_sum: pl.Out[pl.Tensor[[S, T], pl.FP32]],
     valid_blocks: pl.Scalar[pl.INT32], score_eps: pl.Scalar[pl.FP32],
 ):
+    pl.system.set_outer_calendar_hash(history.shape[0] * SLOTS_PER_BLOCK + queries.shape[0])
     numerator, logit_max, exp_sum = block_attn_res_prepare(
         history, queries, numerator, logit_max, exp_sum, valid_blocks, score_eps,
     )

@@ -154,6 +154,7 @@ def attn_res_block(
     History includes the block input. There is one BF16 delta and RMSNorm
     weight per slot. The caller supplies between one and eight valid rows.
     """
+    pl.system.set_outer_calendar_hash(history.shape[0] * SLOTS_PER_BLOCK + queries.shape[0])
     return run_attn_res_block(
         history, queries, deltas, gammas, partial, y, carry, valid_blocks, score_eps, norm_eps,
     )

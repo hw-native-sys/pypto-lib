@@ -62,6 +62,7 @@ def attn_res_update(
     partial: pl.InOut[pl.Tensor[[T, D], pl.FP32]], y: pl.Out[pl.Tensor[[T, D], pl.BF16]],
     score_eps: pl.Scalar[pl.FP32], norm_eps: pl.Scalar[pl.FP32],
 ):
+    pl.system.set_outer_calendar_hash(delta.shape[0])
     partial, y = block_attn_res_update_rms_norm(
         delta, query, numerator, logit_max, exp_sum, gamma, partial, y, score_eps, norm_eps,
     )

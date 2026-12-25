@@ -67,6 +67,7 @@ def attn_res_forward(
 ):
     """Rebuild history from the embedding and seven exits, then merge the eighth exit once."""
     rows = embedding.shape[0]
+    pl.system.set_outer_calendar_hash(rows)
     workers = pl.min(rows, pl.system.available_aiv_count())
     append_history(embedding, history, 0)
     # The first seven blocks have the same number of slots and feed the next history entry.

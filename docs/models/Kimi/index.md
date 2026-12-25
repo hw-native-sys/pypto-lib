@@ -152,6 +152,13 @@ within the same invocation. Standalone Prepare and Update refresh separately.
 Regular block Updates rely on the A5 executor to initialize the vector
 registers before dispatch. Direct Torch launches initialize their own state.
 
+The five top-level graph entries use `pl.system.set_outer_calendar_hash`
+to select a schedule for each token count. Prepare and Block also include
+the slot count in the key because it can change the launch width or the
+number of Updates. The valid history length only changes work inside the
+kernels. When composing the inline functions, set the key once in the
+enclosing orchestration.
+
 The block and forward scripts size the graph heap for the requested shape.
 For a persistent worker, set `ring_heap` when creating the worker using
 `block_ring_heap(max_tokens, max_slots)` from `block.py`. For the eight-block
