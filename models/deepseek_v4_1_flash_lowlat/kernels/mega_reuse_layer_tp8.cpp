@@ -6,7 +6,7 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-// Reuse O-B and the following MoE share one 32-cluster launch.
+// A source attention tail and its reuse layers share one 32-cluster launch.
 #include "mega_reuse_pair_layout.hpp"
 #include "routed_nz_vf.hpp"
 #include "mega_moe_prolog_vf.hpp"
@@ -31,7 +31,10 @@ __aicore__ inline void reuse_layer(reuse_pair::LayerArgs args) {
     dcci(weights + 15, cache_line_t::SINGLE_CACHE_LINE);
     dsb(DSB_DDR);
 #if defined(__DAV_CUBE__)
-    reuse_v2::cube_layer(args, worker);
+    if (args.source)
+        attn_v2::standalone_cube(args, worker, PARTS, OUT, hc_output(args));
+    else
+        reuse_v2::cube_layer(args, worker);
     mega_sync::aic_signal<ObDone>();
     mega_sync::aic_wait<ObDone, PIPE_FIX>();
     if (worker == reuse_pair::Publisher / 2)
@@ -45,7 +48,10 @@ __aicore__ inline void reuse_layer(reuse_pair::LayerArgs args) {
     set_mask_norm();
     set_vector_mask(-1, -1);
     set_ctrl(sbitset0(get_ctrl(), 60));
-    reuse_v2::vector_layer(args, worker);
+    if (args.source)
+        attn_v2::standalone_vector(args, worker, PARTS, OUT, COMPRESSED, COMPRESSED_INDICES);
+    else
+        reuse_v2::vector_layer(args, worker);
     // Retire this lane's merge, latent and mix stores before reusing UB.
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
@@ -56,18 +62,24 @@ __aicore__ inline void reuse_layer(reuse_pair::LayerArgs args) {
 }
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+    if (dspark::WIDTH != 7 || args[TOKENS] != 8 || args[38] != 48 || get_block_num(args) != 32) {
+        trap();
+        return;
+    }
     const int start = static_cast<int>(args[EPOCH]) / 2;
     const int count = static_cast<int>(args[39]);
     const int banks = static_cast<int>(args[40]);
 #pragma unroll 1
     for (int i = 0; i < count; ++i) {
-        reuse_layer({args, i, banks == 1 ? 0 : start + i, count});
+        // Only the two final single-layer groups start without a source.
+        reuse_layer({args, i, banks == 1 ? 0 : start + i, count, i == 0 && count > 1});
         if (i + 1 == count)
             break;
 #if defined(__DAV_CUBE__)
-        // Retire the previous generation of Cube tickets before reusing the IDs.
+        // The next layer signals its Cube quorums on FIX. Keep them behind
+        // this wait while MTE2 primes the next layer's private L1 banks.
         mega_sync::aic_signal<reuse_pair::LayerDone>();
-        mega_sync::aic_wait<reuse_pair::LayerDone, PIPE_S>();
+        mega_sync::aic_wait<reuse_pair::LayerDone, PIPE_FIX>();
 #elif defined(__DAV_VEC__)
         // Publish every W2 panel, residual and HC coefficient before the next pull.
         mega_sync::aiv_signal<reuse_pair::LayerDone>();

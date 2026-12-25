@@ -136,6 +136,7 @@ from models.deepseek_v4_1_flash_lowlat.target_layers import (
     COMPRESSED_SOURCE_UNITS,
     DSPARK_MAIN_IN,
     FUSE_ATTN_MESH_MOE,
+    FUSE_TARGET_ENTRY,
     FUSE_MOE_MESH_REUSE_ATTN,
     FWD_C1A_TABLE_DYN,
     FWD_C2A_TABLE_DYN,
@@ -373,13 +374,13 @@ def decode_fwd_rank(
     draft_ids.bind_dynamic(0, B_DYN)
     confidences.bind_dynamic(0, B_DYN)
     sample_row_indices = pl.create_tensor([PADDED_ROWS], dtype=pl.INT32)
-    decode_prepare(
+    _embedded, _prepared_mix, _widths, target_ids = decode_prepare(
         slot_ids, generations, state_tokens, state_meta,
         active_widths, target_embedding_weight,
         target_window_table, target_c2a_table, target_c1a_table, local_x_hc,
         local_pre_mix, local_position_ids, local_request_ids, local_window_slots,
         local_window_indices, local_c2a_slots, local_c1a_slots, local_query_starts, sample_row_indices,
-        mesh_window, mesh_signal, rank,
+        mesh_window, mesh_signal, rank, defer_embed=FUSE_TARGET_ENTRY,
     )
     engram_ids = engram_hash(
         state_tokens, state_meta, slot_ids, active_widths, engram_token_map,
@@ -407,6 +408,7 @@ def decode_fwd_rank(
         index_wq_b_scale, routed_w13_scale, routed_w2_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
         defer_final_mesh=FUSE_FINAL_TARGET_MESH_TP8,
+        target_ids=target_ids, embedding_weight=target_embedding_weight,
     )
     if GREEDY_DECODE:
         if FUSE_FINAL_TARGET_MESH_TP8:

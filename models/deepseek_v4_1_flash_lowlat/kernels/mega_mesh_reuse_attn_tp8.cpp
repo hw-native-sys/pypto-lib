@@ -858,6 +858,12 @@ __aicore__ inline void vector_layer(Args args, int block) {
     auto* mix = data<float>(args, MOE_MIX);
     mesh_normalize_tickets<0, 32, 0, 32, L_RESIDUAL_READY, L_NORM_READY>(
         args, v, 8, mix, mix + 64, mix + 128, nullptr, true);
+#ifdef PAIRED_REUSE
+    // Hidden-state RMS is consumed by Sinkhorn after V_JOINT_STATS.
+    // Release QKV first and overlap this reduction with Cube projection.
+    if (v == 0)
+        compute_inv_rms(args, 8);
+#endif
     // Drain prior normalize() UB stores/reads before front reuses UB.
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);

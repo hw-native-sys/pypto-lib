@@ -21,6 +21,7 @@ struct LayerArgs {
     int iteration;
     int bank;
     int count;
+    bool source;
 
     __aicore__ inline operator __gm__ int64_t*() const { return raw; }
     __aicore__ inline int64_t operator[](int index) const {
@@ -29,6 +30,7 @@ struct LayerArgs {
 };
 
 constexpr uint16_t LayerDone = 10;
+constexpr int SourceMix = 18;
 constexpr int Publisher = 7;
 constexpr int ObTicket = 14;
 static_assert(Publisher % 2 == 1);

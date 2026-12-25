@@ -49,7 +49,11 @@ constexpr int WORKSPACE_BYTES = MIXES + 64 * 32 * 4 + 512;
 static_assert(QUERY == 349696 && KV_STAGE == 480768 && ATTN_OUT == 677376);
 static_assert(ATTN_OUT - KV_STAGE == 196608 && PAYLOAD == 808448 && MIXES == 892928);
 static_assert(WORKSPACE_BYTES == 901632 && WORKSPACE_BYTES <= 1080832);
+#ifdef GROUP_DRAFT_ATTN
+template <class T> __aicore__ inline __gm__ T* data(draft_group::Layer<false> args, Field field);
+#else
 template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field field);
+#endif
 
 #if defined(__DAV_CUBE__)
 constexpr Arg PARTIAL = OUT;
@@ -68,7 +72,9 @@ constexpr Field PARTS = ATTN_OUT;
 #endif
 } // namespace
 #include "mega_attn_impl.hpp"
+#define DSPARK_HC_PRODUCER
 #include "mega_hc_mesh.hpp"
+#undef DSPARK_HC_PRODUCER
 #include "mega_reuse_qkv_vf.hpp"
 
 namespace {
@@ -1564,7 +1570,11 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
 #endif
 } // namespace
 
+#ifdef GROUP_DRAFT_ATTN
+__aicore__ inline void run_draft_attention(Args args) {
+#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+#endif
     set_atomic_none();
     const int worker = get_block_idx(args);
     const int tokens = static_cast<int>(args[TOKENS]);
@@ -1572,6 +1582,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #if defined(__DAV_CUBE__)
     reuse_cube(args, worker, active);
     draft_cube(args, worker, active);
+    publish_draft_hc(args, worker);
 #elif defined(__DAV_VEC__)
     set_mask_norm();
     set_vector_mask(-1, -1);

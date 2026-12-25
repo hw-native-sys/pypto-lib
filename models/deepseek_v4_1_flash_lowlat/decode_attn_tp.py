@@ -14,7 +14,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 from pypto.runtime import pto_isa_include_dir
 
-from .comm_mesh import mesh_local_buffers
+from .comm_mesh import MESH_DIRECT, mesh_local_buffers
 from .compressor import (
     C1A_PROJ_M_TILE,
     C1A_PROJ_N_TILE,
@@ -42,6 +42,7 @@ from .config import (
     STATE_BLOCKS_DYN,
     STATE_CAPACITY,
     T_DYN,
+    T_PAD,
     TABLE_DYN,
     WINDOW_CACHE_BYTES,
     T,
@@ -322,15 +323,16 @@ def decode_c2a_full(
             topk_indices, topk_indices, compressed_lens,
             num_tokens, False, False, force_select=True,
         )
-        src_attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-        mega_sparse_attn_o_proj_hc_post(
-            src_query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink, src_attn_out,
-            wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
-            x_hc, out_post_mix, out_residual_mix, output, num_tokens,
-            mesh_window, mesh_signal, rank, epoch, T,
-            next_pre_mix, moe_collapsed, moe_sq, active_only=True, compressed_keys=INDEX_TOPK,
-            skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
-        )
+        if not MESH_DIRECT:
+            src_attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+            mega_sparse_attn_o_proj_hc_post(
+                src_query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink, src_attn_out,
+                wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+                x_hc, out_post_mix, out_residual_mix, output, num_tokens,
+                mesh_window, mesh_signal, rank, epoch, T,
+                next_pre_mix, moe_collapsed, moe_sq, active_only=True, compressed_keys=INDEX_TOPK,
+                skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
+            )
         return output, next_pre_mix
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
@@ -503,15 +505,16 @@ def decode_c1a_full(
             topk_indices, pool_block_ids, pool_block_counts,
             num_tokens, True, False, force_select=True,
         )
-        src_attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-        mega_sparse_attn_o_proj_hc_post(
-            src_query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink, src_attn_out,
-            wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
-            x_hc, out_post_mix, out_residual_mix, output, num_tokens,
-            mesh_window, mesh_signal, rank, epoch, T,
-            next_pre_mix, moe_collapsed, moe_sq, active_only=True, compressed_keys=INDEX_TOPK,
-            skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
-        )
+        if not MESH_DIRECT:
+            src_attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+            mega_sparse_attn_o_proj_hc_post(
+                src_query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink, src_attn_out,
+                wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+                x_hc, out_post_mix, out_residual_mix, output, num_tokens,
+                mesh_window, mesh_signal, rank, epoch, T,
+                next_pre_mix, moe_collapsed, moe_sq, active_only=True, compressed_keys=INDEX_TOPK,
+                skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
+            )
         return output
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
@@ -694,7 +697,7 @@ def mega_mesh_index_prolog_tp8(
     mesh_signal: pl.InOut[pl.Tensor],
     out_partial: pl.InOut[pl.Tensor],
     x_hc: pl.InOut[pl.Tensor],
-    query: pl.Out[pl.Tensor],
+    query: pl.Out[pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16]],
     index_query: pl.Out[pl.Tensor],
     index_query_scale: pl.Out[pl.Tensor],
     index_weights: pl.Out[pl.Tensor],
@@ -736,7 +739,12 @@ def _fused_source_prolog(
 ]:
     tokens = pl.tensor.dim(x_hc, 0)
     rope_sin_row = pl.cast(pl.tensor.dim(rope_cs, 0) // 2, pl.INT32)
-    query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    if MESH_DIRECT:
+        # W2 is in its own ring slot. Keep Q in the partial across the index tasks.
+        query_buffer = pl.reshape(out_partial, [T_PAD * D // (LOCAL_H * HEAD_DIM), LOCAL_H * HEAD_DIM])
+        query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16] = pl.slice(query_buffer, [tokens, LOCAL_H * HEAD_DIM], [0, 0])
+    else:
+        query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     index_query = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
     index_query_scale = pl.create_tensor([tokens, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], dtype=pl.FP8E8M0)
     index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
@@ -782,7 +790,12 @@ def _reindex_prolog(
 ]:
     tokens = pl.tensor.dim(x_hc, 0)
     rope_sin_row = pl.cast(pl.tensor.dim(rope_cs, 0) // 2, pl.INT32)
-    query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+    if MESH_DIRECT:
+        # W2 is in its own ring slot. Keep Q in the partial across the index tasks.
+        query_buffer = pl.reshape(out_partial, [T_PAD * D // (LOCAL_H * HEAD_DIM), LOCAL_H * HEAD_DIM])
+        query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16] = pl.slice(query_buffer, [tokens, LOCAL_H * HEAD_DIM], [0, 0])
+    else:
+        query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
     index_query = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
     index_query_scale = pl.create_tensor([tokens, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], dtype=pl.FP8E8M0)
     index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
@@ -916,15 +929,16 @@ def decode_c1a_reindex(
             post_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
             residual_mix = pl.create_tensor([tokens, HC_MULT, HC_MULT], dtype=pl.FP32)
         hc_sinkhorn(inv_rms, partials, hc_attn_scale, hc_attn_base, next_pre_mix, post_mix, residual_mix)
-    attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    mega_sparse_attn_o_proj_hc_post(
-        query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink, attn_out,
-        wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
-        x_hc, post_mix, residual_mix, output, num_tokens,
-        mesh_window, mesh_signal, rank, epoch, T,
-        next_pre_mix, moe_collapsed, moe_sq, active_only=True, compressed_keys=INDEX_TOPK,
-        skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
-    )
+    if not MESH_DIRECT:
+        attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+        mega_sparse_attn_o_proj_hc_post(
+            query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink, attn_out,
+            wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+            x_hc, post_mix, residual_mix, output, num_tokens,
+            mesh_window, mesh_signal, rank, epoch, T,
+            next_pre_mix, moe_collapsed, moe_sq, active_only=True, compressed_keys=INDEX_TOPK,
+            skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
+        )
     return output
 
 

@@ -66,7 +66,11 @@ static_assert(C_MAIN_W == 0 && C_WS == 4 && C_BANK_SIZE == 5 && C_MODE == 6);
 
 template <class T>
 __aicore__ inline __gm__ T* c_data(Args args, CubeArg arg) {
+#ifdef GROUP_DRAFT_CTX
+    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg == C_WS ? 5 : arg]);
+#else
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
+#endif
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
@@ -239,15 +243,22 @@ __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int wor
     Scale<D / 32, NT, Layout::MX_B_NN> gsw(
         c_data<E8>(args, C_SWKV) + static_cast<int64_t>(weight_layer) * ((D / 32) * HEAD_DIM) + panel * (D / 32) * NT);
     ND<F8, T_PAD, D> ga(c_ws<F8>(args, KV_PAYLOAD));
-    TLOAD(a, ga);
-    // Convert 80 consecutive exponent pairs per row to MX_A_ZZ on ingress.
-    constexpr uint64_t pairs = D / 64;
-    set_mte2_nz_para((pairs << 48) | (pairs << 32) | (1ULL << 16) | 1);
-    pto::A5LoadOp<>::template TLoadCubeInstr<pto::Layout::DN>(
-        reinterpret_cast<__cbuf__ uint16_t*>(SA_BASE),
-        reinterpret_cast<__gm__ uint16_t*>(c_ws<E8>(args, KV_SCALES)), D / 32, pairs, T_PAD, 512);
+    auto load_input = [&]() __aicore__ {
+        TLOAD(a, ga);
+        // Convert 80 consecutive exponent pairs per row to MX_A_ZZ on ingress.
+        constexpr uint64_t pairs = D / 64;
+        set_mte2_nz_para((pairs << 48) | (pairs << 32) | (1ULL << 16) | 1);
+        pto::A5LoadOp<>::template TLoadCubeInstr<pto::Layout::DN>(
+            reinterpret_cast<__cbuf__ uint16_t*>(SA_BASE),
+            reinterpret_cast<__gm__ uint16_t*>(c_ws<E8>(args, KV_SCALES)), D / 32, pairs, T_PAD, 512);
+    };
+#ifndef GROUP_DRAFT_CTX
+    load_input();
+#endif
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sw, gsw);
+#ifndef GROUP_DRAFT_CTX
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+#endif
 
     auto issue_w = [&](int step, int slot) __aicore__ {
         Mat<KT, NT> w_tile;
@@ -261,6 +272,13 @@ __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int wor
 
     for (int s = 0; s < RING_SLOTS; ++s)
         issue_w(s, s);
+#ifdef GROUP_DRAFT_CTX
+    // The four weight slots and their scales are independent of the
+    // preceding projection. Only X and SX require the normalization grant.
+    mega_sync::aic_wait<4, PIPE_MTE2>();
+    load_input();
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+#endif
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
 
     Acc<NT> acc;
@@ -333,7 +351,11 @@ static_assert(V_TARGET_HIDDEN == 0 && V_WIN_CACHE == 6 && V_WS == 7 && V_TOKENS 
 
 template <class T>
 __aicore__ inline __gm__ T* v_data(Args args, VecArg arg) {
+#ifdef GROUP_DRAFT_CTX
+    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg == V_MAIN_NORM ? 4 : 5]);
+#else
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
+#endif
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
@@ -586,6 +608,7 @@ __aicore__ inline void run_ctx_window_publish(Args args, int v, int active, int 
 #endif
 } // namespace
 
+#ifndef GROUP_DRAFT_CTX
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
@@ -627,3 +650,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
     pipe_barrier(PIPE_ALL);
 }
+#endif

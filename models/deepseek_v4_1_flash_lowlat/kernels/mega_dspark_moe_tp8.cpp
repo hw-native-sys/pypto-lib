@@ -59,12 +59,20 @@ enum Field {
 constexpr int WORKSPACE_BYTES = ROW_WEIGHTS + aligned(ROUTE_LANES * 4) + 512;
 static_assert(WORKSPACE_BYTES == (dspark::WIDTH == 5 ? 563712 : 606720) && LOGITS % 512 == 0 && MIXES % 512 == 0);
 static_assert(2 * 16 * 512 * 2 <= 65536 && 2 * 512 * 32 * 2 <= 65536);
+#ifdef GROUP_DRAFT_MOE
+template <class T> __aicore__ inline __gm__ T* data(draft_group::Layer<true> args, Field field);
+#else
 template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field field);
+#endif
 } // namespace
 #include "routed_nz_impl.hpp"
 
 #if defined(__DAV_VEC__)
+#ifdef GROUP_DRAFT_MOE
+namespace {
+#else
 namespace pto {
+#endif
 template <class Row, class Ids, class Weights>
 __tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
 void routeRowDraftVF(typename Ids::TileDType __out__ ids, typename Weights::TileDType __out__ weights,
@@ -246,10 +254,12 @@ void compactDraftVF(typename Active::TileDType __out__ ids, typename Coeff::Tile
         vsts(prefix, size, 0, NORM_B32, all);
     }
 }
-} // namespace pto
+} // namespace
 #endif
 
+#define DSPARK_HC_PRODUCER
 #include "mega_hc_mesh.hpp"
+#undef DSPARK_HC_PRODUCER
 
 namespace {
 #if defined(__DAV_CUBE__)
@@ -709,7 +719,11 @@ __aicore__ inline bool vector_prolog(Args args, int worker, int active, int slot
 
 } // namespace
 
+#ifdef GROUP_DRAFT_MOE
+__aicore__ inline void run_draft_moe(Args args) {
+#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+#endif
     set_atomic_none();
     int worker = get_block_idx(args);
     int workers = get_block_num(args);
@@ -749,6 +763,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #elif defined(__DAV_VEC__)
     wait_intra_block(PIPE_MTE3, 14);
     activate(args, worker, workers, used, w13, y, out, hc_output(args), active, w13_preloaded);
+    publish_draft_hc(args, worker * 2 + get_sub_block_id(args));
 #endif
     pipe_barrier(PIPE_ALL);
 }

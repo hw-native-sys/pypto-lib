@@ -22,18 +22,35 @@ using namespace pto;
 namespace {
 using F8 = float8_e4m3_t;
 using E8 = float8_e8m0_t;
-#ifdef PAIRED_FFN
+#ifdef GROUP_DRAFT_MOE
+using Args = draft_group::Layer<true>;
+#elif defined(PAIRED_FFN)
 using Args = reuse_pair::LayerArgs;
 #else
 using Args = __gm__ int64_t*;
 #endif
 template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
-#ifdef PAIRED_FFN
+#ifdef GROUP_DRAFT_MOE
+    if (arg >= NORM_WEIGHT && arg <= S3_SHARED) {
+        auto table = draft_group::weights(args, draft_group::Workspace, args.layer);
+        return reinterpret_cast<__gm__ T*>(table[arg - NORM_WEIGHT]);
+    }
+    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
+    if (arg >= ATTN_PRE && arg <= ATTN_COMB) {
+        auto mix = reinterpret_cast<__gm__ float*>(tensor->buffer.addr) + tensor->start_offset;
+        return reinterpret_cast<__gm__ T*>(mix + (arg - ATTN_PRE) * 16 * 4);
+    }
+#elif defined(PAIRED_FFN)
     if (arg >= NORM_WEIGHT && arg <= S3_SHARED) {
         const int layer = static_cast<int>(args[EPOCH]) / 2 - 1;
         return reinterpret_cast<__gm__ T*>(reuse_pair::weights(args, WORKSPACE, layer)[arg - NORM_WEIGHT]);
     }
     if (arg >= ATTN_PRE && arg <= ATTN_COMB) {
+        if (args.source) {
+            auto mix = reinterpret_cast<__gm__ Tensor*>(args[reuse_pair::SourceMix]);
+            auto base = reinterpret_cast<__gm__ float*>(mix->buffer.addr) + mix->start_offset;
+            return reinterpret_cast<__gm__ T*>(base + (arg - ATTN_PRE) * 16 * 4);
+        }
         auto mix = reuse_pair::workspace(args, WORKSPACE) + reuse_pair::MixOffset;
         return reinterpret_cast<__gm__ T*>(mix + (arg - ATTN_PRE) * 256);
     }
@@ -115,9 +132,29 @@ static_assert(OutPipe::SyncPeriod == OUT_DEPTH / 2);
 constexpr auto BOTH = TileSplitAxis::TILE_UP_DOWN;
 constexpr auto ONE = TileSplitAxis::TILE_NO_SPLIT;
 
-// Schedule four full panels per slot, then pair the remaining half panels.
+#ifdef PAIRED_FFN
+constexpr bool SPLIT_TAIL = dspark::WIDTH == 7;
+#else
+constexpr bool SPLIT_TAIL = false;
+#endif
+
+// Leave the first six experts complete in wave zero. When all full
+// panels and these three twins fit before the final wave, give each
+// remaining expert a 64-column job instead of leaving half the grid idle.
+__aicore__ inline int single_tail_start(int used) {
+#ifdef PAIRED_FFN
+    const int full = 4 * used;
+    const int boundary = (full + (used + 1) / 2) & ~31;
+    const int first = 2 * (boundary - full);
+    if (first >= 6 && first < used && used - first <= 32)
+        return first;
+#endif
+    return used;
+}
+
 __aicore__ inline int w13_jobs(int used) {
-    return 4 * used + (used + 1) / 2;
+    const int paired = single_tail_start(used);
+    return 4 * used + (paired + 1) / 2 + used - paired;
 }
 
 // Twin panels issue four scale loads and two gate stores. Swap the tail
@@ -128,7 +165,19 @@ __aicore__ inline int w13_panel_order(int job, int used) {
         constexpr int clusters = 32;
         const int twins = (used + 1) / 2;
         const int full = 4 * used;
-        const int first = clusters + w13_jobs(used) % clusters;
+        const int paired = single_tail_start(used);
+        if (paired < used) {
+            if (job < 29)
+                return job;
+            if (job < 32)
+                return full + job - 29;
+            const int boundary = full + paired / 2;
+            // Negative indices encode the complement of a single slot.
+            if (job >= boundary)
+                return ~(paired + job - boundary);
+            return job < full + 3 ? job - 3 : job;
+        }
+        const int first = clusters + (full + twins) % clusters;
         if (first + twins <= full) {
             // Complete the first six experts in wave zero without moving
             // preloaded jobs 0..23. Jobs 29..31 trade with the first three twins.
@@ -360,7 +409,13 @@ __aicore__ inline void load_s13(Args args, int job, int used, int bank) {
     job = w13_panel_order(job, used);
     auto scales = data<E8>(args, S13);
     int dst = SB_BASE + bank * S13_BYTES;
-    if (job < 4 * used) {
+    if (SPLIT_TAIL && job < 0) {
+        const int panel = data<int32_t>(args, IDS)[~job] * 5 + 4;
+        const int quarter = 160 * 32;
+        auto src = scales + panel * S13_BYTES;
+        load_s13_quarter(src, dst);
+        load_s13_quarter(src + 2 * quarter, dst + quarter);
+    } else if (job < 4 * used) {
         int panel = full_w13_panel(args, job);
         ScaleB<5120, 128> sw;
         TASSIGN(sw, dst);
@@ -410,15 +465,16 @@ __aicore__ inline void load_a_packet(Mat<16, 5120>& x, ScaleA<5120>& sx, int k) 
     }
 }
 
+template <int N>
 __aicore__ inline void w13_mad(int k, int a_step, int weight_base, ScaleB<5120, 128>& sw,
-                                Acc<128>& acc) {
+                                Acc<N>& acc) {
     int bank = k & 1;
     auto ev = static_cast<event_t>(bank);
     W13Left<256> a;
     W13LeftScale<256> sa;
-    Mat<256, 128> w;
-    Tile<TileType::Right, F8, 256, 128, BLayout::RowMajor, 256, 128, SLayout::ColMajor, 512> b;
-    Tile<TileType::ScaleRight, E8, 8, 128, BLayout::ColMajor, 8, 128, SLayout::ColMajor, 32> sb;
+    Mat<256, N> w;
+    Tile<TileType::Right, F8, 256, N, BLayout::RowMajor, 256, N, SLayout::ColMajor, 512> b;
+    Tile<TileType::ScaleRight, E8, 8, N, BLayout::ColMajor, 8, N, SLayout::ColMajor, 32> sb;
     TASSIGN(a, a_step * A_STEP);
     TASSIGN(sa, a_step * SA_STEP);
     TASSIGN(w, weight_base);
@@ -435,6 +491,48 @@ __aicore__ inline void w13_mad(int k, int a_step, int weight_base, ScaleB<5120, 
     else
         TMATMUL_MX(acc, acc, a, sa, b, sb);
     set_flag(PIPE_M, PIPE_MTE1, ev);
+}
+
+template <int N>
+__aicore__ inline void project_w13_panel(Args args, int worker, int bank, bool last, W13Pipe& w13, YPipe& y,
+                                          Mat<16, 5120>& x, ScaleA<5120>& sx, ScaleB<5120, 128>& sw) {
+    const auto ev = static_cast<event_t>(bank);
+    Acc<N> acc;
+    TASSIGN(acc, bank * ACC_STRIDE);
+    wait_flag(PIPE_FIX, PIPE_M, ev);
+#pragma unroll 1
+    for (int group = 0; group < W13_GROUPS; ++group) {
+        // Each FIFO entry contains four independent NZ matrices.
+        int base = (w13.cons.tileIndex++ % W13_DEPTH) * W13_CHUNK;
+        int first = group * W13_GROUP;
+        int a_base = resident_step(first);
+        w13.cons.wait<BOTH>();
+#pragma unroll
+        for (int sub = 0; sub < W13_GROUP; ++sub) {
+            int k = first + sub;
+            wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(sub & 1));
+            if (sub == 0 && group >= 2) {
+                // At k=16 the bank-zero wait has retired MAD 14 and all packet 2 users.
+                load_a_packet(x, sx, k);
+                if (group == 3 && last && worker < 32) {
+                    // Only packet 4 and the separate X scales remain live in L1.
+                    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+                    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+                    stage_shared_w2(args, worker, true);
+                }
+            }
+            w13_mad<N>(k, a_base + sub, base + sub * 256 * N, sw, acc);
+        }
+        TFREE<W13Pipe, BOTH>(w13);
+    }
+    set_flag(PIPE_MTE1, PIPE_MTE2, ev);
+    set_flag(PIPE_M, PIPE_FIX, ev);
+    wait_flag(PIPE_M, PIPE_FIX, ev);
+    using GateAcc = Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, OUT_ROWS, N, SLayout::RowMajor, 1024>;
+    GateAcc live;
+    TASSIGN(live, bank * ACC_STRIDE);
+    TPUSH<YPipe, GateAcc, ONE>(y, live);
+    set_flag(PIPE_FIX, PIPE_M, ev);
 }
 
 __aicore__ inline void project(Args args, int worker, int workers, int used, W13Pipe& w13, YPipe& y,
@@ -479,42 +577,11 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
             wait_flag(PIPE_MTE1, PIPE_MTE2, next_ev);
             load_s13(args, next_job, used, next_bank);
         }
-        Acc<128> acc;
-        TASSIGN(acc, bank * ACC_STRIDE);
-        wait_flag(PIPE_FIX, PIPE_M, ev);
-#pragma unroll 1
-        for (int group = 0; group < W13_GROUPS; ++group) {
-            // Each FIFO entry contains four independent NZ matrices.
-            int base = (w13.cons.tileIndex++ % W13_DEPTH) * W13_CHUNK;
-            int first = group * W13_GROUP;
-            int a_base = resident_step(first);
-            w13.cons.wait<BOTH>();
-#pragma unroll
-            for (int sub = 0; sub < W13_GROUP; ++sub) {
-                int k = first + sub;
-                wait_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(sub & 1));
-                if (sub == 0 && group >= 2) {
-                    // At k=16 the bank-zero wait has retired MAD 14 and all packet 2 users.
-                    load_a_packet(x, sx, k);
-                    if (group == 3 && next_job >= total_jobs && worker < 32) {
-                        // Only packet 4 and the separate X scales remain live in L1.
-                        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-                        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-                        stage_shared_w2(args, worker, true);
-                    }
-                }
-                w13_mad(k, a_base + sub, base + sub * W13_BYTES, sw, acc);
-            }
-            TFREE<W13Pipe, BOTH>(w13);
-        }
-        set_flag(PIPE_MTE1, PIPE_MTE2, ev);
-        set_flag(PIPE_M, PIPE_FIX, ev);
-        wait_flag(PIPE_M, PIPE_FIX, ev);
-        using GateAcc = Tile<TileType::Acc, float, 16, 128, BLayout::ColMajor, OUT_ROWS, 128, SLayout::RowMajor, 1024>;
-        GateAcc live;
-        TASSIGN(live, bank * ACC_STRIDE);
-        TPUSH<YPipe, GateAcc, ONE>(y, live);
-        set_flag(PIPE_FIX, PIPE_M, ev);
+        const bool last = next_job >= total_jobs;
+        if (SPLIT_TAIL && w13_panel_order(job, used) < 0)
+            project_w13_panel<64>(args, worker, bank, last, w13, y, x, sx, sw);
+        else
+            project_w13_panel<128>(args, worker, bank, last, w13, y, x, sx, sw);
     }
     if (worker < total_jobs) {
         // The last job releases its bank and leaves the other bank free.
@@ -617,6 +684,14 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
 #endif
 
 #if defined(__DAV_VEC__)
+// The eight-row gate uses only half of the 4096 bytes before MAX_BASE.
+// For sixteen rows use the free space above the last output FIFO slot.
+using RoutedTables = Vec<uint8_t, 1, 512>;
+constexpr int TABLE_BASE = PRELOADED ? GATE_BASE + 2048 : OUT_PIPE_END;
+static_assert(TABLE_BASE >= GATE_BASE + OUT_ROWS * 64 * sizeof(float));
+static_assert(!PRELOADED || TABLE_BASE + 512 <= GATE_BASE + 4096);
+static_assert(TABLE_BASE + 512 <= 240 * 1024);
+
 using W13Raw = Vec<uint8_t, 1, W13_RAW_BYTES>;
 using W13Expand = Vec<uint8_t, 16, 4096>;
 static_assert(W13Expand::StorageBytes == W13_EXPAND_BYTES);
@@ -624,16 +699,18 @@ static_assert(W13Expand::StorageBytes == W13_EXPAND_BYTES);
 __aicore__ inline void w13_job_bases(Args args, int job, int used, int lane, __gm__ uint8_t*& base0,
                                      __gm__ uint8_t*& base1, bool& twin) {
     job = w13_panel_order(job, used);
-    twin = job >= 4 * used;
+    twin = (SPLIT_TAIL && job < 0) || job >= 4 * used;
     int p0, p1;
-    if (twin)
+    if (SPLIT_TAIL && job < 0)
+        p0 = p1 = data<int32_t>(args, IDS)[~job] * 5 + 4;
+    else if (twin)
         twin_w13_panels(args, job, used, p0, p1);
     else
         p0 = p1 = full_w13_panel(args, job);
     auto weights = data<uint8_t>(args, W13);
     constexpr int LaneBytes = W13_GROUPS * W13_RAW_BYTES;
     base0 = weights + (p0 * 2 + lane) * LaneBytes;
-    base1 = weights + (p1 * 2 + lane) * LaneBytes;
+    base1 = SPLIT_TAIL && job < 0 ? nullptr : weights + (p1 * 2 + lane) * LaneBytes;
 }
 
 // In the K=7 preloaded kernels the W2 output slots remain idle until
@@ -654,9 +731,12 @@ __aicore__ inline void fetch_w13(__gm__ uint8_t* base0, __gm__ uint8_t* base1, i
         Vec<uint8_t, 8, 2048> raw0, raw1;
         TASSIGN(raw0, raw_addr(bank));
         TASSIGN(raw1, raw_addr(bank) + W13_RAW_BYTES / 2);
-        ND<uint8_t, 8, 2048, 4096> gm0(base0 + offset), gm1(base1 + offset);
+        ND<uint8_t, 8, 2048, 4096> gm0(base0 + offset);
         TLOAD<pto::TLoadL2Hint::NotAllocKeep>(raw0, gm0);
-        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(raw1, gm1);
+        if (!SPLIT_TAIL || base1) {
+            ND<uint8_t, 8, 2048, 4096> gm1(base1 + offset);
+            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(raw1, gm1);
+        }
     } else {
         W13Raw raw;
         TASSIGN(raw, raw_addr(bank));
@@ -666,7 +746,7 @@ __aicore__ inline void fetch_w13(__gm__ uint8_t* base0, __gm__ uint8_t* base1, i
     set_flag(PIPE_MTE2, PIPE_V, ev);
 }
 
-__aicore__ inline void feed_w13(W13Pipe& pipe, int index, int lane, bool twin) {
+__aicore__ inline void feed_w13(W13Pipe& pipe, int index, int lane, bool twin, bool single) {
     const int bank = index % RAW_SLOTS;
     const int output = index & 1;
     auto dest_ev = static_cast<event_t>(output);
@@ -678,10 +758,14 @@ __aicore__ inline void feed_w13(W13Pipe& pipe, int index, int lane, bool twin) {
     auto ev = static_cast<event_t>(bank);
     wait_flag(PIPE_MTE2, PIPE_V, ev);
     wait_flag(PIPE_MTE3, PIPE_V, dest_ev);
-    if (twin)
-        widenW13<true, W13Expand, W13Raw>(nz.data(), raw.data());
+    RoutedTables tables;
+    TASSIGN(tables, TABLE_BASE);
+    if (single)
+        widenW13<false, W13Expand, W13Raw, RoutedTables, 8>(nz.data(), raw.data(), tables.data());
+    else if (twin)
+        widenW13<true, W13Expand, W13Raw, RoutedTables>(nz.data(), raw.data(), tables.data());
     else
-        widenW13<false, W13Expand, W13Raw>(nz.data(), raw.data());
+        widenW13<false, W13Expand, W13Raw, RoutedTables>(nz.data(), raw.data(), tables.data());
     set_flag(PIPE_V, PIPE_MTE2, ev);
     set_flag(PIPE_V, PIPE_MTE3, dest_ev);
     wait_flag(PIPE_V, PIPE_MTE3, dest_ev);
@@ -690,7 +774,7 @@ __aicore__ inline void feed_w13(W13Pipe& pipe, int index, int lane, bool twin) {
         pipe.prod.allocate<BOTH>();
     int ring = pipe.prod.tileIndex++ % W13_DEPTH;
     auto dst = (__cbuf__ uint8_t*)(uint64_t)(ring * W13_CHUNK + lane * 4096);
-    copy_ubuf_to_cbuf(dst, (__ubuf__ uint8_t*)(uint64_t)expanded, 0, 16, 128, 0, 128);
+    copy_ubuf_to_cbuf(dst, (__ubuf__ uint8_t*)(uint64_t)expanded, 0, single ? 8 : 16, 128, 0, 128);
     pipe.prod.record<BOTH>();
     set_flag(PIPE_MTE3, PIPE_V, dest_ev);
 }
@@ -767,7 +851,9 @@ __aicore__ inline void feed_w2(Args args, W2Pipe& pipe, int panel, int slot, int
     wait_flag(PIPE_MTE2, PIPE_V, raw_ev);
     if (slot >= EXPAND_BANKS)
         wait_flag(PIPE_MTE3, PIPE_V, expand_ev);
-    widenNz<NZ, Raw>(nz.data(), raw.data());
+    RoutedTables tables;
+    TASSIGN(tables, TABLE_BASE);
+    widenNz<NZ, Raw, RoutedTables>(nz.data(), raw.data(), tables.data());
     if (slot + W2_DEPTH < used) {
         set_flag(PIPE_V, PIPE_MTE2, raw_ev);
         wait_flag(PIPE_V, PIPE_MTE2, raw_ev);
@@ -811,17 +897,24 @@ __aicore__ inline void finish_gate(Args args, int job, int used, YPipe& y, int a
     TASSIGN(inverse, INV_BASE);
     TASSIGN(packed, PACKED_BASE);
     TASSIGN(exponents, EXP_BASE);
-    TPOP<YPipe, Vec<float, OUT_ROWS, 128>, ONE>(y, pair);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
-    gateMx(pair, scratch, max_values, inverse, packed, exponents, active);
+    if (SPLIT_TAIL && job < 0) {
+        Vec<float, OUT_ROWS, 64> single;
+        TPOP<YPipe, Vec<float, OUT_ROWS, 64>, ONE>(y, single);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+        gateMx(single, scratch, max_values, inverse, packed, exponents, active);
+    } else {
+        TPOP<YPipe, Vec<float, OUT_ROWS, 128>, ONE>(y, pair);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
+        gateMx(pair, scratch, max_values, inverse, packed, exponents, active);
+    }
     TFREE<YPipe, ONE>(y);
-    if (job < 4 * used) {
+    if ((!SPLIT_TAIL || job >= 0) && job < 4 * used) {
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
         store_gate(args, job / 4, job % 4, packed, exponents);
     } else {
-        int s0 = 2 * (job - 4 * used);
-        int s1 = s0 + 1;
+        int s0 = SPLIT_TAIL && job < 0 ? ~job : 2 * (job - 4 * used);
+        int s1 = SPLIT_TAIL && job < 0 ? used : s0 + 1;
         GateBytes out0, out1;
         GateExponents exp0, exp1;
         TASSIGN(out0, OUT0);
@@ -846,6 +939,9 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
                                 OutPipe& out, __gm__ bfloat16_t* output, int active = 16,
                                 bool w13_preloaded = false) {
     int lane = get_sub_block_id(args);
+    RoutedTables tables;
+    TASSIGN(tables, TABLE_BASE);
+    buildRoutedTables<RoutedTables>(tables.data());
     int live_rows = lane == 0 ? (active < PER_LANE ? active : PER_LANE)
                               : (active > PER_LANE ? (active - PER_LANE < PER_LANE ? active - PER_LANE : PER_LANE) : 0);
     for (int i = 0; i < 2; ++i) {
@@ -882,7 +978,7 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
             for (int g = 0; g < W13_GROUPS; ++g) {
                 // Rotate raw and expanded packets independently across job boundaries.
                 const int global_g = iter * W13_GROUPS + g;
-                feed_w13(w13, global_g, lane, twin);
+                feed_w13(w13, global_g, lane, twin, SPLIT_TAIL && base1 == nullptr);
                 if (g + RAW_SLOTS < W13_GROUPS)
                     fetch_w13(base0, base1, g + RAW_SLOTS, global_g % RAW_SLOTS, twin);
                 else if (next_job < total_jobs)

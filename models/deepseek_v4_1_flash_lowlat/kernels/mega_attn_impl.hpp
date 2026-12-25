@@ -23,7 +23,9 @@ using namespace pto;
 namespace {
 using F8 = float8_e4m3_t;
 using E8 = float8_e8m0_t;
-#ifdef PAIRED_REUSE
+#ifdef GROUP_DRAFT_ATTN
+using Args = draft_group::Layer<false>;
+#elif defined(PAIRED_REUSE)
 using Args = reuse_pair::LayerArgs;
 #else
 using Args = __gm__ int64_t*;
@@ -32,6 +34,12 @@ template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
 #ifdef PAIRED_REUSE
     if (arg == HC_MIX)
         return reinterpret_cast<__gm__ T*>(reuse_pair::workspace(args, WORKSPACE) + reuse_pair::MixOffset);
+    // Slot 17 carries both 16-row tables, leaving slot 18 for the source prolog.
+    static_assert(SINE == reuse_pair::SourceMix);
+    if (arg == SINE) {
+        auto cs = reinterpret_cast<__gm__ Tensor*>(args[COSINE]);
+        return reinterpret_cast<__gm__ T*>(cs->buffer.addr) + cs->start_offset + 16 * 32;
+    }
 #endif
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
     auto ptr = reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
@@ -40,6 +48,11 @@ template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
         ptr += static_cast<uint64_t>(tensor->shapes[0] / 40) * tensor->strides[0] * args.bank;
     if (arg == WINDOW)
         ptr += static_cast<uint64_t>(tensor->shapes[0] / args.count) * tensor->strides[0] * args.iteration;
+#elif defined(GROUP_DRAFT_ATTN)
+    if (arg >= NORM_WEIGHT && arg <= SWB)
+        ptr += static_cast<uint64_t>(tensor->strides[0]) * args.bank;
+    if (arg == WINDOW || arg == WINDOW_SLOTS || arg == WINDOW_INDICES)
+        ptr += static_cast<uint64_t>(tensor->strides[0]) * args.layer;
 #endif
     return ptr;
 }
@@ -1408,7 +1421,8 @@ __aicore__ inline void compute_pv16(__gm__ float* target) {
 }
 
 template <class PartsTag, class PartialTag>
-__aicore__ inline void standalone_cube(Args args, int block, PartsTag parts_tag, PartialTag partial_tag) {
+__aicore__ inline void standalone_cube(Args args, int block, PartsTag parts_tag, PartialTag partial_tag,
+                                         __gm__ BF* output) {
     const uint64_t saved_ctrl = get_ctrl();
     const bool oa = oa_owner(block);
     const bool has_win = standalone_has_window(block);
@@ -1533,7 +1547,7 @@ __aicore__ inline void standalone_cube(Args args, int block, PartsTag parts_tag,
     load_group<1024, 1, C_LATENT_HI, 16>(data<F8>(args, QUANT), data<E8>(args, SCALES_B));
     Acc<160> acc;
     project_resident<1024, 128, 160, true>(x, sx, wb, sb, acc);
-    ND<BF, 16, 160, 5120> out(data<BF>(args, partial_tag) + block * 160);
+    ND<BF, 16, 160, 5120> out(output + block * 160);
     TSTORE(out, acc);
 }
 #endif
@@ -2058,7 +2072,7 @@ struct HasStandaloneArgs<
 template <class A>
 __aicore__ inline void dispatch_standalone_cube(Args args, int block) {
     if constexpr (HasStandaloneArgs<A>::value)
-        standalone_cube(args, block, A::PARTS, A::PARTIAL);
+        standalone_cube(args, block, A::PARTS, A::PARTIAL, data<BF>(args, A::PARTIAL));
 }
 #endif
 #if defined(__DAV_VEC__)

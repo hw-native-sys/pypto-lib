@@ -39,7 +39,11 @@ enum PrepField {
 constexpr int PREP_WS_BYTES = aligned(Q_SCALES + T_PAD * (ENGRAM_K / 32));
 static_assert(PAYLOAD == 0 && Q_SCALES == 98304 && PREP_WS_BYTES == 101376);
 
+#ifdef GROUP_TARGET_ENTRY
+using Args = EntryArgs;
+#else
 using Args = __gm__ int64_t*;
+#endif
 using BF = bfloat16_t;
 using F8 = float8_e4m3_t;
 using E8 = float8_e8m0_t;
@@ -49,14 +53,17 @@ using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitc
 
 #if defined(__DAV_CUBE__)
 enum CubeArg {
-    // In (0..3) -> Out (4)
     C_PREP_WS,
     C_WKV,
     C_SWKV,
     C_DEP_ANCHOR,
-    C_LOCAL_KV
+#ifdef GROUP_ENGRAM_GATE
+    C_LOCAL_KV = 13
+#else
+    C_LOCAL_KV = 4
+#endif
 };
-static_assert(C_PREP_WS == 0 && C_WKV == 1 && C_SWKV == 2 && C_DEP_ANCHOR == 3 && C_LOCAL_KV == 4);
+static_assert(C_PREP_WS == 0 && C_WKV == 1 && C_SWKV == 2 && C_DEP_ANCHOR == 3);
 
 template <class T>
 __aicore__ inline __gm__ T* c_data(Args args, CubeArg arg) {
@@ -118,10 +125,14 @@ __aicore__ __attribute__((noinline)) void project_panel_k512(Args args, int col)
     ND<F8, T_PAD, ENGRAM_K> a_src(a_gm);
     Scale<T_PAD, ENGRAM_K / 32, Layout::MX_A_ZZ> sa_src(sa_gm);
     Scale<ENGRAM_K / 32, NT, Layout::MX_B_NN> sb_src(sw_gm + static_cast<int64_t>(col) * (ENGRAM_K / 32));
+#ifndef GROUP_TARGET_ENTRY
     TLOAD(a_l1, a_src);
     TLOAD(sa_l1, sa_src);
+#endif
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sb_l1, sb_src);
+#ifndef GROUP_TARGET_ENTRY
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+#endif
 
     auto issue_w = [&](int step, int slot) __aicore__ {
         Mat<KT, NT> w_tile;
@@ -133,7 +144,13 @@ __aicore__ __attribute__((noinline)) void project_panel_k512(Args args, int col)
 
     for (int s = 0; s < RING_SLOTS; ++s)
         issue_w(s, s);
-
+#ifdef GROUP_TARGET_ENTRY
+    // Only the activation depends on lookup. Prime the disjoint W ring first.
+    mega_sync::aic_wait_aiv0<9, PIPE_MTE2>();
+    TLOAD(a_l1, a_src);
+    TLOAD(sa_l1, sa_src);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+#endif
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
 
     Acc<NT> acc;
@@ -1005,6 +1022,7 @@ __aicore__ inline void engram_vector(Args args, int worker) {
 #endif
 } // namespace
 
+#ifndef GROUP_TARGET_ENTRY
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
@@ -1014,7 +1032,14 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_mask_norm();
     set_vector_mask(-1, -1);
     set_ctrl(sbitset0(get_ctrl(), 60));
+#ifdef GROUP_ENGRAM_GATE
+    // The Cube computes the second bank. Its result has no readers until
+    // the next Engram layer, so the first gate needs no Cube ticket.
+    engram_mesh_and_gate(args, worker * 2 + get_sub_block_id(args));
+#else
     engram_vector(args, worker);
+#endif
 #endif
     pipe_barrier(PIPE_ALL);
 }
+#endif

@@ -502,6 +502,12 @@ __aicore__ inline bool vector_prolog(Args args, int worker, int active, int slot
     } else {
         // Lane 1 never runs route_row or compact; pre-arrive both before waiting on Shared W13.
         mega_sync::aiv_signal<MOE_AIV_ROUTE_DONE>();
+#ifdef PAIRED_FFN
+        // The last lane has no shared panel or prefetch. Publish the hidden
+        // RMS through PLAN_DONE before any routed Sinkhorn consumer starts.
+        if (v == 63)
+            compute_inv_rms(args, active);
+#endif
         mega_sync::aiv_signal<MOE_AIV_PLAN_DONE>();
         wait_intra_block(PIPE_MTE2, MOE_LOCAL_SHARED_READY);
         if (worker < 5) {
@@ -538,10 +544,17 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
     set_atomic_none();
     int worker = get_block_idx(args);
+#ifdef PAIRED_FFN
+    // The grouped K7 entry validates this layout once for the whole stack.
+    constexpr int workers = 32;
+    constexpr int active = 8;
+    constexpr int slots = TARGET_SLOTS;
+#else
     int workers = get_block_num(args);
     int active = static_cast<int>(args[TOKENS]);
     int slots = static_cast<int>(args[SLOTS]);
     active = active < 0 ? 0 : (active > dspark::WIDTH + 1 ? dspark::WIDTH + 1 : active);
+#endif
 #if defined(__DAV_CUBE__)
     const bool s13_preloaded = cube_prolog(args, worker, active, slots);
 #elif defined(__DAV_VEC__)

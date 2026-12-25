@@ -156,8 +156,8 @@ def mega_reuse_layer_tp8(
     wo_a_scale: pl.Tensor,
     wo_b: pl.Tensor,
     wo_b_scale: pl.Tensor,
-    rope_cos: pl.Tensor,
-    rope_sin: pl.Tensor,
+    rope_cs: pl.Tensor,
+    source_mix: pl.Tensor,
     window_slots: pl.Tensor,
     window_indices: pl.Tensor,
     compressed_indices: pl.Tensor,
@@ -181,7 +181,7 @@ def mega_reuse_layer_tp8(
     layers: pl.Scalar[pl.INT32],
     banks: pl.Scalar[pl.INT32],
 ):
-    """Run reuse attention, its HC exchange and the following packed TP8 MoE."""
+    """Run a source tail or reuse attention and the packed TP8 MoE for each layer."""
     ...
 
 
