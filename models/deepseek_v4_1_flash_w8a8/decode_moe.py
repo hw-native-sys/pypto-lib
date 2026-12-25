@@ -28,9 +28,9 @@ import config as C
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-p", "--platform", choices=["a2a3"], default="a2a3")
-    parser.add_argument("-d", "--device", default=",".join(map(str, range(16))))
-    parser.add_argument("--tp", type=int, choices=C.SUPPORTED_TP_SIZES, default=4,
-                        help="tensor-parallel size (DP = EP16 // TP; default 4)")
+    parser.add_argument("-d", "--device", default="0")
+    parser.add_argument("--tp", type=int, choices=C.SUPPORTED_TP_SIZES, default=None,
+                        help="tensor-parallel size (single-device gate: 1, EP16 default: 4)")
     parser.add_argument("--rows", type=int, default=8,
                         help="live token rows per DP group (default 8; e.g. 6/12/24/48 for TP1 DSpark BS16/32/64/128)")
     parser.add_argument("--fused", action=argparse.BooleanOptionalAction, default=True,
@@ -42,20 +42,25 @@ if __name__ == "__main__":
     mode.add_argument("--compile-only", action="store_true", help="generate the graph only")
     mode.add_argument("--prepare", action="store_true", help="also build chip binaries without dispatch")
     args = parser.parse_args()
+    devices = [int(device) for device in args.device.split(",")]
+    build_only = args.compile_only or args.prepare
+    single = len(devices) == 1 and not build_only
+    if min(devices) < 0 or len(devices) != len(set(devices)) or len(devices) not in (1, C.EP_SIZE):
+        parser.error("provide one device or sixteen distinct nonnegative device IDs")
+    if single and (args.wait or args.runtime_dir or args.repeat_experts or not args.fused or args.tp not in (None, 1)):
+        parser.error("distributed validation requires an explicit EP16 device list")
+    args.tp = args.tp or (1 if single else 4)
+    if build_only:
+        if args.wait:
+            parser.error("build-only mode does not reserve devices")
+        print("BUILD ONLY - no numerical validation")
+        devices = list(range(C.EP_SIZE))
     if args.runtime_dir:
         cfg_text = (args.runtime_dir / "next_levels/l2_decode_moe/kernel_config.py").read_text()
         if ("fuseddeepmoe_aic" in cfg_text) != args.fused:
             parser.error("The selected artifact and --fused must match")
         if not args.fused and ("dispatch_pair" in cfg_text) != (args.rows == 2 * args.tp):
             parser.error("The selected artifact row mode and --rows must match")
-    devices = [int(device) for device in args.device.split(",")]
-    if len(devices) == 1 and devices[0] >= 0 and not args.wait and not args.runtime_dir:
-        # CI device runners allocate 1-2 cards; validate lowering and chip binary build on single-device runs.
-        if not args.compile_only:
-            args.prepare = True
-        devices = list(range(C.EP_SIZE))
-    elif len(devices) != 16 or len(set(devices)) != 16 or min(devices) < 0:
-        parser.error("EP16 requires sixteen distinct nonnegative device IDs")
     if args.wait and devices != list(range(C.EP_SIZE)):
         parser.error("--wait requires the full physical device range 0-15")
     dp = C.EP_SIZE // args.tp
@@ -727,10 +732,69 @@ def max_rank_samples(bench):
     return bench.per_round("effective")
 
 
+@pl.jit(auto_scope=False)
+def _validate_gate(
+    source: pl.Tensor[[ROWS, D], pl.BF16],
+    norm: pl.Tensor[[D], pl.BF16],
+    gate_w: pl.Tensor[[N_EXPERTS, D], pl.FP32],
+    bias: pl.Tensor[[N_EXPERTS], pl.FP32],
+    gate_x: pl.Out[pl.Tensor[[FDM_GATE_CAP, D], pl.FP32]],
+    ids: pl.Out[pl.Tensor[[FDM_GATE_CAP, TOPK], pl.INT32]],
+    weights: pl.Out[pl.Tensor[[FDM_GATE_CAP, TOPK], pl.FP32]],
+):
+    normalized = pl.create_tensor([ROWS, D], dtype=pl.BF16)
+    _prepare_fdm_gate(source, norm, normalized, gate_x, ROWS)
+    gate_from_fp32(gate_x, gate_w, bias, ROWS, ids, weights, FDM_GATE_CAP,
+                   decode=True, n_experts=N_EXPERTS, top_k=TOPK)
+    return gate_x, ids, weights
+
+
+def validate_local_gate(device):
+    """Check the TP1 fused path up to the EP dispatch boundary."""
+    import torch
+    from gate import golden_gate_reference
+    from golden import TensorSpec, run
+    from rmsnorm import golden_rms_norm_tiled
+
+    # Vary the RMS independently of the one-hot features used for routing.
+    background = (torch.arange(ROWS) % 8 + 3) / 8
+    source = background[:, None].expand(ROWS, D).to(torch.bfloat16).contiguous()
+    source[:, :ROWS] = torch.eye(ROWS)
+    norm = torch.tensor([0.5, 1.5], dtype=torch.bfloat16).repeat(D // 2)
+    gate = torch.zeros(N_EXPERTS, D)
+    for row in range(ROWS):
+        gate[(row * TOPK + torch.arange(TOPK)) % N_EXPERTS, row] = torch.arange(TOPK, 0, -1).float()
+    bias = torch.zeros(N_EXPERTS)
+
+    def reference(tensors):
+        rounded = golden_rms_norm_tiled(source, norm)
+        tensors["gate_x"].zero_()[:ROWS].copy_(rounded)
+        weights, ids = golden_gate_reference(rounded, gate, bias)
+        tensors["ids"].zero_()[:ROWS].copy_(ids)
+        tensors["weights"].zero_()[:ROWS].copy_(weights)
+
+    result = run(fn=_validate_gate, specs=[
+        TensorSpec("source", [ROWS, D], torch.bfloat16, init_value=source),
+        TensorSpec("norm", [D], torch.bfloat16, init_value=norm),
+        TensorSpec("gate_w", [N_EXPERTS, D], torch.float32, init_value=gate),
+        TensorSpec("bias", [N_EXPERTS], torch.float32, init_value=bias),
+        TensorSpec("gate_x", [FDM_GATE_CAP, D], torch.float32),
+        TensorSpec("ids", [FDM_GATE_CAP, TOPK], torch.int32),
+        TensorSpec("weights", [FDM_GATE_CAP, TOPK], torch.float32),
+    ], golden_fn=reference, config=dict(backend_type="a2a3", execution_mode=False, device_id=device),
+        rtol=0.001, atol=0.0001)
+    if not result.passed:
+        raise RuntimeError(result.error or "Decode MoE routing failed")
+
+
 if __name__ == "__main__":
     from pypto.ir import DistributedCompiledProgram, DistributedConfig
     from golden import run, validate_golden
     from golden.runner import _bench_enabled
+
+    if single:
+        validate_local_gate(devices[0])
+        raise SystemExit(0)
 
     if C.FUSED_MOE:
         validate_fused_rows(ROWS, tp=TP_SIZE)
