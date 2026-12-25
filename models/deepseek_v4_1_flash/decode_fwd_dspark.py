@@ -724,6 +724,10 @@ def l2_decode_fwd_dspark_kernel(
     pl.static_assert(EP_SIZE == 8 and LM_HEAD_TP_SIZE == 1 and MAX_TOKEN == 64, "Expected EP8 TP1 and 64 rows")
     pl.static_assert(TARGET_FWD_WEIGHT_BANK_SIZE == 40 and DRAFT_WEIGHT_BANK_SIZE == 3, "Expected full banks")
     pl.static_assert(TARGET_FWD_N_LOCAL_EXPERTS == 48 and DRAFT_N_LOCAL_EXPERTS == 16, "Expected EP8 weights")
+    # The rank-local KERNEL takes scalar counts directly, including during capture.
+    attn_empty = pl.cast(attention_count <= 0, pl.INT64)
+    moe_empty = pl.cast(local_moe_tokens <= 0, pl.INT64)
+    pl.system.set_outer_calendar_hash(attn_empty * 2 + moe_empty)
     attn_tokens = pl.max(0, pl.min(attention_count, MAX_TOKEN))
     local_batch = (attn_tokens + DECODE_SEQ - 1) // DECODE_SEQ
 
