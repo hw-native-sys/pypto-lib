@@ -44,7 +44,7 @@ Z = sum(wᵢ)
 O = sum(wᵢ * vᵢ)
 ```
 
-The [A5 kernel](../../../models/Kimi/attn_res/prepare.cpp) computes
+The [A5 kernel](../../../models/Kimi/attn_res/prepare_rows.h) computes
 `O, M, Z` in FP32 from the valid history. A single candidate gives `O = v₀`,
 `M = c₀` and `Z = 1`. The standalone zero-history case returns zero,
 the lowest finite FP32 value and one, respectively.
@@ -97,12 +97,21 @@ on chip. For example, if the history contains one vector and the new score
 ties its score, then `Z = a = b = 1`. The mixture is the average of the two
 vectors, while the next update still receives the original FP32 sum `p`.
 
-Each AIV starts loading the first row of `partial` and `delta` before
-setting up its row loop. The vector unit waits for MTE2 event 0 before
-computing `p` and `c`. It waits for event 1 before reading the prepared
-history and `gamma`. Later rows alternate between two on-chip buffers.
-Before reusing either buffer, MTE2 waits for MTE3 to finish writing the
-previous `partial` and `y` from that buffer.
+Each AIV owns complete rows. When every worker has just one row, it can
+skip buffer reuse. For inputs below 2,048 tokens, worker `i` starts at
+row `i` and advances by the worker count. From 2,048 tokens onward,
+each worker processes a contiguous range. The first workers take one
+extra row each to cover any remainder. At 2,048 tokens, `delta`,
+`numerator`, `partial` and `y` occupy 168 MiB together. For this schedule
+the A5 kernel avoids allocating new L2 lines for `delta` and `numerator`
+and keeps `partial` cacheable.
+
+In standalone Update, each AIV queues `query`, the first `partial` and
+`delta` before signaling MTE2 event 0. The vector unit can then compute
+`p` and `c` while MTE2 loads `gamma` once for the worker. Event 1 makes the
+prepared history and `gamma` available for the merge. Later rows alternate between two
+on-chip buffers. Before reusing either buffer, MTE2 waits for MTE3 to
+finish writing the previous `partial` and `y` from that buffer.
 
 After a fused update the receiving sublayer skips its usual input RMSNorm.
 A caller that needs to capture the pre-normalization mixture must use a
@@ -116,13 +125,18 @@ and consumes the results in slot order. The caller supplies `history` and
 weights `gammas[S,D]`. The block requires a current entry in history
 (`1 <= valid_blocks <= 8`) and supports `1 <= S <= 24`.
 
-1. Slot zero normalizes history alone. Adding a zero candidate would change
-   the denominator.
-2. Slot `s > 0` adds `deltas[s-1]` to the running FP32 residual and computes
-   the normalized input for sublayer `s`.
+1. Prepare computes the normalized input for slot zero directly from history.
+   Adding a zero candidate would change the denominator.
+2. For `S > 1`, the first Update starts the FP32 residual with
+   `float(deltas[0])`. Later Updates add `deltas[s-1]` in FP32. Each Update
+   merges the residual with the history for its slot and applies RMSNorm.
 3. The last delta completes `partial[T,D]`. The block returns this FP32 sum,
    all normalized BF16 inputs `y[S,T,D]` and `carry[T,D] = bf16(partial)`.
    The single-slot case still includes the last delta.
+
+The block keeps `O`, `M` and `Z` together in a private workspace for slots
+`1..S-1`. Slot zero is consumed on chip. Standalone Prepare and Update still
+exchange the three separate tensors described above.
 
 Use the A5 `host_build_graph` runtime for this entry. Prepare refreshes
 task metadata on every available AIV. Its dependent tasks share that refresh

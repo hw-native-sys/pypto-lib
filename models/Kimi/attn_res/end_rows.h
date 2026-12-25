@@ -64,7 +64,7 @@ __aicore__ inline void end_rows(__gm__ int64_t* args) {
             store(data<float>(args, 1) + pos, partial, FP);
             store(data<bfloat16_t>(args, 2) + pos, carry, BF);
         }
-        asc_sync_pipe(PIPE_ALL);
+        if (row + get_block_num(args) < rows) asc_sync_pipe(PIPE_ALL);
     }
     asc_sync();
     set_ctrl(ctrl);

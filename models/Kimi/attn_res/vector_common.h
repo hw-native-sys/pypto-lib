@@ -15,6 +15,9 @@
 
 namespace {
 constexpr uint32_t D = 7168;
+// The block workspace stores a numerator followed by its maximum and weight sum.
+constexpr uint32_t PREPARED_WIDTH = D + 2;
+constexpr uint32_t PREPARED_BYTES = PREPARED_WIDTH * sizeof(float);
 constexpr uint32_t VL = 64;
 constexpr uint32_t FP = D * sizeof(float);
 constexpr uint32_t BF = D * sizeof(bfloat16_t);

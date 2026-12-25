@@ -15,31 +15,43 @@ import pypto.language as pl
 
 if __package__:
     from .config import HIDDEN_SIZE as D, HISTORY_CAPACITY, RMS_NORM_EPS, SLOTS_PER_BLOCK
-    from .prepare import _prepare_rows, build_specs as prepare_specs, golden_prepare
+    from .prepare import build_specs as prepare_specs, golden_prepare
     from .update import golden_update
     from .utils import AIV_INCLUDES, KERNEL_DIR
 else:
     from config import HIDDEN_SIZE as D, HISTORY_CAPACITY, RMS_NORM_EPS, SLOTS_PER_BLOCK
-    from prepare import _prepare_rows, build_specs as prepare_specs, golden_prepare
+    from prepare import build_specs as prepare_specs, golden_prepare
     from update import golden_update
     from utils import AIV_INCLUDES, KERNEL_DIR
 
+# The private row holds the numerator, maximum and weight sum in vector_common.h.
+PREPARED_WIDTH = D + 2
 T = pl.dynamic("tokens")
 S = pl.dynamic("slots")
 
 
-@pl.jit.extern(core_type="aiv", aiv_source=KERNEL_DIR / "begin.cpp", include_dirs=AIV_INCLUDES)
-def _begin(
-    numerator: pl.Tensor, exp_sum: pl.Tensor, gamma: pl.Tensor,
-    partial: pl.Out[pl.Tensor], y: pl.Out[pl.Tensor], norm_eps: pl.Scalar[pl.FP32],
+@pl.jit.extern(core_type="aiv", aiv_source=KERNEL_DIR / "block_prepare.cpp", include_dirs=AIV_INCLUDES)
+def _block_prepare(
+    history: pl.Tensor, queries: pl.Tensor, gamma: pl.Tensor, prepared: pl.Out[pl.Tensor],
+    y: pl.Out[pl.Tensor],
+    valid_blocks: pl.Scalar[pl.INT32], score_eps: pl.Scalar[pl.FP32], norm_eps: pl.Scalar[pl.FP32],
+) -> None:
+    ...
+
+
+@pl.jit.extern(core_type="aiv", aiv_source=KERNEL_DIR / "initial_update.cpp", include_dirs=AIV_INCLUDES)
+def _initial_update(
+    delta: pl.Tensor, query: pl.Tensor, prepared: pl.Tensor, gamma: pl.Tensor,
+    partial: pl.Out[pl.Tensor], y: pl.Out[pl.Tensor],
+    score_eps: pl.Scalar[pl.FP32], norm_eps: pl.Scalar[pl.FP32],
 ) -> None:
     ...
 
 
 @pl.jit.extern(core_type="aiv", aiv_source=KERNEL_DIR / "block_update.cpp", include_dirs=AIV_INCLUDES)
 def _block_update(
-    delta: pl.Tensor, query: pl.Tensor, numerator: pl.Tensor, logit_max: pl.Tensor, exp_sum: pl.Tensor,
-    gamma: pl.Tensor, partial: pl.InOut[pl.Tensor], y: pl.Out[pl.Tensor],
+    delta: pl.Tensor, query: pl.Tensor, prepared: pl.Tensor, gamma: pl.Tensor,
+    partial: pl.InOut[pl.Tensor], y: pl.Out[pl.Tensor],
     score_eps: pl.Scalar[pl.FP32], norm_eps: pl.Scalar[pl.FP32],
 ) -> None:
     ...
@@ -52,22 +64,24 @@ def _end(delta: pl.Tensor, partial: pl.InOut[pl.Tensor], carry: pl.Out[pl.Tensor
 
 @pl.jit.inline(auto_scope=False)
 def _update_slot(
-    deltas: pl.Tensor, queries: pl.Tensor, numerator: pl.Tensor, logit_max: pl.Tensor, exp_sum: pl.Tensor,
-    gammas: pl.Tensor, partial: pl.InOut[pl.Tensor], y: pl.InOut[pl.Tensor], slot: pl.Scalar[pl.INT64],
-    score_eps: pl.Scalar[pl.FP32], norm_eps: pl.Scalar[pl.FP32],
+    deltas: pl.Tensor, queries: pl.Tensor, prepared: pl.Tensor, gammas: pl.Tensor,
+    partial: pl.InOut[pl.Tensor], y: pl.InOut[pl.Tensor], slot: pl.Scalar[pl.INT64],
+    score_eps: pl.Scalar[pl.FP32], norm_eps: pl.Scalar[pl.FP32], first: pl.constexpr,
 ):
     """Bind one sublayer's views of the prepared tensors and the shared running residual."""
     rows = partial.shape[0]
     workers = pl.min(rows, pl.system.available_aiv_count())
     delta = pl.reshape(deltas[slot - 1:slot, :, :], [rows, D])
     query = pl.reshape(queries[slot:slot + 1, :], [D])
-    o = pl.reshape(numerator[slot:slot + 1, :, :], [rows, D])
-    m = pl.reshape(logit_max[slot:slot + 1, :], [rows])
-    z = pl.reshape(exp_sum[slot:slot + 1, :], [rows])
+    state = pl.reshape(prepared[slot:slot + 1, :, :], [rows, PREPARED_WIDTH])
     gamma = pl.reshape(gammas[slot:slot + 1, :], [D])
     target = pl.reshape(y[slot:slot + 1, :, :], [rows, D])
-    with pl.spmd(workers, name_hint="attn_res_update"):
-        _block_update(delta, query, o, m, z, gamma, partial, target, score_eps, norm_eps)
+    if first:
+        with pl.spmd(workers, name_hint="attn_res_initial_update"):
+            _initial_update(delta, query, state, gamma, partial, target, score_eps, norm_eps)
+    else:
+        with pl.spmd(workers, name_hint="attn_res_update"):
+            _block_update(delta, query, state, gamma, partial, target, score_eps, norm_eps)
     return partial, y
 
 
@@ -81,27 +95,29 @@ def run_block_slots(
     rows = history.shape[0]
     slots = queries.shape[0]
     workers = pl.min(rows, pl.system.available_aiv_count())
-    numerator = pl.create_tensor([slots, rows, D], dtype=pl.FP32)
-    logit_max = pl.create_tensor([slots, rows], dtype=pl.FP32)
-    exp_sum = pl.create_tensor([slots, rows], dtype=pl.FP32)
     # The host publishes one immutable dispatch image for this call. A synchronized
     # Prepare refreshes the scalar cache on every available AIV before any consumer.
-    with pl.spmd(pl.system.available_aiv_count(), sync_start=True, name_hint="attn_res_prepare"):
-        _prepare_rows(history, queries, numerator, logit_max, exp_sum, valid_blocks, score_eps)
-
-    # Slot zero attends only to history. Its residual starts empty.
-    o0 = pl.reshape(numerator[0:1, :, :], [rows, D])
-    z0 = pl.reshape(exp_sum[0:1, :], [rows])
+    # Slot zero is normalized in UB. Only slots 1 through S - 1 need a GM row.
+    prepared = pl.create_tensor([slots, rows, PREPARED_WIDTH], dtype=pl.FP32)
     g0 = pl.reshape(gammas[0:1, :], [D])
     y0 = pl.reshape(y[0:1, :, :], [rows, D])
-    with pl.spmd(workers, name_hint="attn_res_begin"):
-        _begin(o0, z0, g0, partial, y0, norm_eps)
+    with pl.spmd(pl.system.available_aiv_count(), sync_start=True, name_hint="attn_res_prepare"):
+        _block_prepare(history, queries, g0, prepared, y0, valid_blocks, score_eps, norm_eps)
 
-    # Each task reads and writes the same FP32 partial in place.
-    for slot in pl.range(1, slots):
+    # The first Update widens deltas[0] directly. Later slots accumulate in place.
+    if slots > 1:
+        _update_slot(deltas, queries, prepared, gammas, partial, y, 1, score_eps, norm_eps, True)
+    else:
+        # End adds the only delta in a single-slot block.
+        with pl.spmd(workers, name_hint="attn_res_zero"):
+            worker = pl.tile.get_block_idx()
+            for row in pl.range(worker, rows, workers):
+                partial[row:row + 1, :] = pl.full([1, D], dtype=pl.FP32, value=0.0)
+
+    for slot in pl.range(2, slots):
         _update_slot(
-            deltas, queries, numerator, logit_max, exp_sum, gammas,
-            partial, y, slot, score_eps, norm_eps,
+            deltas, queries, prepared, gammas,
+            partial, y, slot, score_eps, norm_eps, False,
         )
 
     return partial, y

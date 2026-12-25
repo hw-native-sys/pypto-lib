@@ -10,5 +10,7 @@
 
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     refresh_task_args(args);
+    // Fetch the first argument line while update_rows initializes the vector unit.
+    dc_preload(reinterpret_cast<__gm__ uint64_t*>(args), 0);
     update_rows</*InBlock=*/false>(args);
 }

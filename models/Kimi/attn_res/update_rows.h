@@ -23,7 +23,7 @@ __simd_callee__ inline void accumulate(__ubuf__ float* p, __ubuf__ bfloat16_t* d
         asc_loadalign(x, p);
         asc_add(x, x, widen(delta, mask), mask);
     } else {
-        // The final candidate is already the complete BF16 carry.
+        // The first delta or the final carry already gives the whole candidate.
         x = widen(delta, mask);
     }
     asc_storealign(p, x, mask);
@@ -62,15 +62,16 @@ __simd_vf__ inline void update_score(__ubuf__ float* p, __ubuf__ bfloat16_t* del
     asc_storealign_1st(score, c);
 }
 
-// Stats occupy separate 32-byte lines for M, Z and the current score.
-template <bool SaveMixture>
+// In a block, Z follows M immediately. Standalone loads put Z on the next UB line.
+// The current score has its own line at stats + 16.
+template <bool SaveMixture, uint32_t SumOffset = 8>
 __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* numerator, __ubuf__ float* stats,
                                             __ubuf__ bfloat16_t* h, __ubuf__ bfloat16_t* y,
                                             __ubuf__ bfloat16_t* gamma, float eps) {
     auto mask = asc_create_mask_b32(PAT_ALL);
     vector_float m, z, c, shift, a, b;
     asc_loadalign_brc(m, stats);
-    asc_loadalign_brc(z, stats + 8);
+    asc_loadalign_brc(z, stats + SumOffset);
     asc_loadalign_brc(c, stats + 16);
     asc_max(shift, m, c, mask);
     asc_exp_sub(a, m, shift, mask);
@@ -128,80 +129,155 @@ __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* n
     }
 }
 
-template <bool InBlock>
-__aicore__ inline void update_rows(__gm__ int64_t* args) {
-    const uint32_t rows = reinterpret_cast<__gm__ Tensor*>(args[0])->shapes[0];
-    const float score_eps = __builtin_bit_cast(float, static_cast<uint32_t>(args[8]));
-    const float norm_eps = __builtin_bit_cast(float, static_cast<uint32_t>(args[9]));
-    const uint64_t ctrl = get_ctrl();
-    asc_sync_pipe(PIPE_ALL);
-    asc_init();
+// Delta and the prepared numerator are consumed once. For large inputs,
+// avoid allocating new L2 lines for them and keep the partial cacheable.
+enum class RowSchedule { Single, Strided, Streaming };
 
+template <RowSchedule Schedule, typename T>
+__aicore__ inline void load_input(__ubuf__ T* dst, __gm__ T* src, uint32_t bytes) {
+    if constexpr (Schedule == RowSchedule::Streaming) {
+        asc_copy_gm2ub_align(dst, src, 1, bytes, 0, 0, false, asc_load_l2_cache_mode::NOTALLOC_KEEP, 0, 0);
+    } else {
+        asc_copy_gm2ub_align(dst, src, bytes);
+    }
+}
+
+template <bool InBlock, RowSchedule Schedule, bool Initialize>
+__aicore__ inline void update_range(__gm__ int64_t* args, uint32_t total) {
     auto* query = reinterpret_cast<__ubuf__ float*>(0);
     auto* gamma = reinterpret_cast<__ubuf__ bfloat16_t*>(FP);
+    // The block launches exactly min(rows, available AIVs) workers. In the
+    // single-row schedule every lane owns exactly one row. The loop exits
+    // after its store, so it needs no lane guard or second worker-count read.
+    constexpr bool single_block_row = InBlock && Schedule == RowSchedule::Single;
+    // Offset the block's row buffers from the shared weights by one FP32 vector.
+    constexpr uint32_t row_start = FP + BF + (InBlock ? VL * sizeof(float) : 0);
     constexpr uint32_t row_bytes = 2 * FP + BF + 96;
-    static_assert(FP + BF + 2 * row_bytes <= 240 * 1024);
-    asc_copy_gm2ub_align(query, data<float>(args, 1), FP);
+    static_assert(row_start + 2 * row_bytes <= 240 * 1024);
 
     // Prepare has already refreshed the block's tensor descriptors. Resolve the
     // row bases while the query is in flight. Standalone Update refreshes its
     // own cache and loads these descriptors as each transfer is issued.
-    auto* partial_base = InBlock ? data<float>(args, 6) : nullptr;
+    constexpr int gamma_arg = InBlock ? 3 : 5;
+    constexpr int partial_arg = gamma_arg + 1;
+    auto* partial_base = InBlock ? data<float>(args, partial_arg) : nullptr;
     auto* delta_base = InBlock ? data<bfloat16_t>(args, 0) : nullptr;
-    auto* numerator_base = InBlock ? data<float>(args, 2) : nullptr;
-    const uint32_t first = get_block_idx(args);
+    auto* prepared = InBlock ? data<float>(args, 2) : nullptr;
+    const uint32_t lane = get_block_idx(args);
+    uint32_t first = lane;
+    uint32_t rows = total;
+    uint32_t step = single_block_row ? total : get_block_num(args);
+    if constexpr (Schedule == RowSchedule::Streaming) {
+        // Assign consecutive rows and distribute the remainder over the first lanes.
+        const uint32_t per_worker = total / step;
+        const uint32_t extra = total - step * per_worker;
+        first = lane * per_worker + (lane < extra ? lane : extra);
+        rows = first + per_worker + (lane < extra);
+        step = 1;
+    }
 
-    // Start the first residual and delta transfers before setting up the row loop.
-    // The single-burst overloads take byte counts and need no stride descriptors.
-    if (first < rows) {
-        const uint32_t base = FP + BF;
+    // Slot one initializes p directly from the first BF16 delta. Subsequent
+    // slots and standalone Update load the running FP32 residual as well.
+    // Event 0 only covers score inputs. Gamma is shared by all rows and covered by event 1.
+    if (single_block_row || first < rows) {
+        const uint32_t base = row_start;
         auto* p = reinterpret_cast<__ubuf__ float*>(base);
         auto* h = reinterpret_cast<__ubuf__ bfloat16_t*>(base + FP);
         const uint64_t offset = static_cast<uint64_t>(first) * D;
-        auto* partial = (InBlock ? partial_base : data<float>(args, 6)) + offset;
-        asc_copy_gm2ub_align(p, partial, FP);
-        asc_copy_gm2ub_align(h, (InBlock ? delta_base : data<bfloat16_t>(args, 0)) + offset, BF);
+        auto* partial = (InBlock ? partial_base : data<float>(args, partial_arg)) + offset;
+        if constexpr (!Initialize) asc_copy_gm2ub_align(p, partial, FP);
+        load_input<Schedule>(h, (InBlock ? delta_base : data<bfloat16_t>(args, 0)) + offset, BF);
         asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+        // Every lane reads the same gamma but a different prepared row.
+        // After initialization, the first two lanes issue gamma first to
+        // stagger requests. Event 1 covers both transfers in either order.
+        const bool history_first = single_block_row && (Initialize || lane >= 2);
+        if (single_block_row && !history_first) asc_copy_gm2ub_align(gamma, data<bfloat16_t>(args, gamma_arg), BF);
+        if constexpr (single_block_row) {
+            auto* numerator = reinterpret_cast<__ubuf__ float*>(base + FP + BF);
+            const uint64_t start = static_cast<uint64_t>(first) * PREPARED_WIDTH;
+            load_input<Schedule>(numerator, prepared + start, PREPARED_BYTES);
+        }
+        if (!single_block_row || history_first) asc_copy_gm2ub_align(gamma, data<bfloat16_t>(args, gamma_arg), BF);
     }
-    const uint32_t step = get_block_num(args);
+
+    // Fetch the epsilons while the first row is in flight.
+    const float score_eps = __builtin_bit_cast(float, static_cast<uint32_t>(args[gamma_arg + 3]));
+    const float norm_eps = __builtin_bit_cast(float, static_cast<uint32_t>(args[gamma_arg + 4]));
     uint32_t tile = 0;
-    for (uint32_t row = first; row < rows; row += step, ++tile) {
+    for (uint32_t row = first; single_block_row || row < rows; row += step, ++tile) {
         const auto slot = static_cast<event_t>(tile & 1);
-        const uint32_t base = FP + BF + (tile & 1) * row_bytes;
+        const uint32_t base = row_start + (tile & 1) * row_bytes;
         auto* p = reinterpret_cast<__ubuf__ float*>(base);
         auto* h = reinterpret_cast<__ubuf__ bfloat16_t*>(base + FP);
         auto* numerator = reinterpret_cast<__ubuf__ float*>(base + FP + BF);
         auto* stats = reinterpret_cast<__ubuf__ float*>(base + 2 * FP + BF);
         const uint64_t offset = static_cast<uint64_t>(row) * D;
-        auto* partial = (InBlock ? partial_base : data<float>(args, 6)) + offset;
+        auto* partial = (InBlock ? partial_base : data<float>(args, partial_arg)) + offset;
         // The first row has already queued event 0. Reuse each buffer only
         // after MTE3 has written both outputs for its previous row.
         if (tile != 0) {
             if (tile >= 2) asc_sync_wait(PIPE_MTE3, PIPE_MTE2, slot);
-            asc_copy_gm2ub_align(p, partial, FP);
-            asc_copy_gm2ub_align(h, (InBlock ? delta_base : data<bfloat16_t>(args, 0)) + offset, BF);
+            if constexpr (!Initialize) asc_copy_gm2ub_align(p, partial, FP);
+            load_input<Schedule>(h, (InBlock ? delta_base : data<bfloat16_t>(args, 0)) + offset, BF);
             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
         }
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        update_score<true>(p, h, query, stats + 16, score_eps);
+        update_score<!Initialize>(p, h, query, stats + 16, score_eps);
 
         // MTE3 and the merge both read p. No GM round trip for the mixed h.
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
         asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
         asc_copy_ub2gm_align(partial, p, FP);
-        if (tile == 0) asc_copy_gm2ub_align(gamma, data<bfloat16_t>(args, 5), BF);
-        asc_copy_gm2ub_align(numerator, (InBlock ? numerator_base : data<float>(args, 2)) + offset, FP);
-        asc_copy_gm2ub_align(stats, data<float>(args, 3) + row, sizeof(float));
-        asc_copy_gm2ub_align(stats + 8, data<float>(args, 4) + row, sizeof(float));
+        if constexpr (InBlock && !single_block_row) {
+            const uint64_t start = static_cast<uint64_t>(row) * PREPARED_WIDTH;
+            load_input<Schedule>(numerator, prepared + start, PREPARED_BYTES);
+        } else if constexpr (!InBlock) {
+            load_input<Schedule>(numerator, data<float>(args, 2) + offset, FP);
+            asc_copy_gm2ub_align(stats, data<float>(args, 3) + row, sizeof(float));
+            asc_copy_gm2ub_align(stats + 8, data<float>(args, 4) + row, sizeof(float));
+        }
         asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID1);
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID1);
         asc_sync_pipe(PIPE_V);
-        merge_and_normalize</*SaveMixture=*/false>(p, numerator, stats, h, h, gamma, norm_eps);
+        merge_and_normalize</*SaveMixture=*/false, InBlock ? 1 : 8>(p, numerator, stats, h, h, gamma, norm_eps);
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID1);
         asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID1);
-        asc_copy_ub2gm_align(data<bfloat16_t>(args, 7) + offset, h, BF);
+        asc_copy_ub2gm_align(data<bfloat16_t>(args, gamma_arg + 2) + offset, h, BF);
+        if constexpr (Schedule == RowSchedule::Single) break;
         if (row + 2 * step < rows) asc_sync_notify(PIPE_MTE3, PIPE_MTE2, slot);
     }
+}
+
+template <bool InBlock, bool Initialize = false>
+__aicore__ inline void update_rows(__gm__ int64_t* args) {
+    const uint64_t ctrl = get_ctrl();
+    asc_sync_pipe(PIPE_ALL);
+    asc_init();
+
+    // Prefetch the query and partial descriptors after refreshing standalone task metadata.
+    if constexpr (!InBlock) {
+        dc_preload(reinterpret_cast<__gm__ uint64_t*>(args[1]), 0);
+        dc_preload(reinterpret_cast<__gm__ uint64_t*>(args[6]), 0);
+    }
+    const uint32_t total = reinterpret_cast<__gm__ Tensor*>(args[0])->shapes[0];
+    auto* query = reinterpret_cast<__ubuf__ float*>(0);
+    asc_copy_gm2ub_align(query, data<float>(args, 1), FP);
+
+    // At D=7168 the two read-only inputs, partial and y total 168 MiB at 2048 rows.
+    // A5 measurements favor streaming at this size and normal allocation at 1536 rows.
+    constexpr uint32_t stream_rows = 2048;
+    // Favor the one-row case in the block without changing standalone scheduling.
+    const bool single = total <= get_block_num(args);
+    if (InBlock ? __builtin_expect(single, true) : single) {
+        update_range<InBlock, RowSchedule::Single, Initialize>(args, total);
+    } else if (total >= stream_rows) {
+        update_range<InBlock, RowSchedule::Streaming, Initialize>(args, total);
+    } else {
+        update_range<InBlock, RowSchedule::Strided, Initialize>(args, total);
+    }
+
     // asc_sync drains all pipelines before restoring the caller's control register.
     asc_sync();
     set_ctrl(ctrl);
