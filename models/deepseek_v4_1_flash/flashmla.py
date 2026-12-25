@@ -235,14 +235,22 @@ def _cube_pv(
     flags: pl.Tensor, stamp: pl.Scalar[pl.INT32], worker: pl.Scalar[pl.INDEX], block: pl.Scalar[pl.INDEX], width: pl.constexpr,
 ):
     """Flush L0C before adding a panel in a new reference frame on either AIV."""
+    pl.static_assert(4 * width == HEAD_DIM, "Four PV fragments must cover the head dimension")
+    pl.static_assert(KEY_TILE * HEAD_DIM * 2 <= 64 * 1024, "PV fragments exceed A5 L0B capacity")
+    # Keep all four L0B slots live from the start. A fresh allocation at
+    # each extract can reuse the previous slot and serialize MTE1 with MMAD.
+    b0 = pl.tile.create([KEY_TILE, width], pl.BF16, target_memory=pl.Mem.Right)
+    b1 = pl.tile.create([KEY_TILE, width], pl.BF16, target_memory=pl.Mem.Right)
+    b2 = pl.tile.create([KEY_TILE, width], pl.BF16, target_memory=pl.Mem.Right)
+    b3 = pl.tile.create([KEY_TILE, width], pl.BF16, target_memory=pl.Mem.Right)
     prob = pl.system.tpop_from_aiv(shape=[LOCAL_H, KEY_TILE], dtype=pl.BF16, split=1, id=2)
     lhs = pl.tile.move(prob, target_memory=pl.Mem.Left)
     pl.system.tfree_to_aiv(prob, id=2)
-    # Load the four L0B fragments while the two lanes publish their flags.
-    v0 = pl.tile.extract(kv, kbase, 0, [KEY_TILE, width], target_memory=pl.Mem.Right)
-    v1 = pl.tile.extract(kv, kbase, width, [KEY_TILE, width], target_memory=pl.Mem.Right)
-    v2 = pl.tile.extract(kv, kbase, 2 * width, [KEY_TILE, width], target_memory=pl.Mem.Right)
-    v3 = pl.tile.extract(kv, kbase, 3 * width, [KEY_TILE, width], target_memory=pl.Mem.Right)
+    # Prefetch V while the two AIVs publish their flags.
+    v0 = pl.tile.extract_into(b0, kv, kbase, 0)
+    v1 = pl.tile.extract_into(b1, kv, kbase, width)
+    v2 = pl.tile.extract_into(b2, kv, kbase, 2 * width)
+    v3 = pl.tile.extract_into(b3, kv, kbase, 3 * width)
     reset = pl.cast(1, pl.INT32)
     if block > 0:
         pl.system.wait_intra_block(RESCALE_EVENT, pipe=pl.PipeType.S)
@@ -1237,6 +1245,12 @@ def _mla_vector(
         if not packed:
             _post_first_kv(kv_ring, kv, ids, bases, lane, pl.cast(0, pl.INDEX), packed)
     for token in pl.range(first, last, step):
+        if not packed:
+            # Prefill always has two window panels. Start KV1 before reading
+            # the sparse tail bound so the two loads can overlap. The KV1
+            # publication still follows the rescale counter initialization.
+            second = pl.tile.read(bases, [1])
+            pending_bf = _gather_rows(kv, ids, KEY_TILE, lane, second, HEAD_DIM, HEAD_DIM, packed)
         count = _key_count(bounds, token, keys, packed)
         cosine = next_cosine
         sine = next_sine
@@ -1266,9 +1280,6 @@ def _mla_vector(
             pl.system.fence()
         if packed:
             pending = pl.tile.create([KEY_TILE // 2, COMPRESSED_CACHE_BYTES], dtype=pl.UINT8, target_memory=pl.Mem.Vec)
-        else:
-            second = pl.tile.read(bases, [1])
-            pending_bf = _gather_rows(kv, ids, KEY_TILE, lane, second, HEAD_DIM, HEAD_DIM, packed)
         # KV[0] is already in L1. Pack KV[k+1] before softmax[k] and start
         # the next DMA into the released buffer. Both modes have two window panels.
         # Save the previous alpha so the peer-flag wait can overlap the current softmax.
