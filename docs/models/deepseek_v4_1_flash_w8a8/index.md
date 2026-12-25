@@ -128,3 +128,63 @@ to replay a four-request TP1 Decode capture in the golden harness format.
 The LM head checks greedy sampling against Torch, including ties across
 vocabulary chunks. To validate the full distributed LM head, pass all 16
 allocated device IDs as a comma-separated list to `lm_head.py -d`.
+
+
+### A3 numerical CI
+
+The ordinary A3 device job runs the following entries with the allocated IDs
+passed via `-d`. The collective cases each use one TP2 group.
+
+| Entry | Devices | Reference check |
+| --- | ---: | --- |
+| `decode_moe.py` | 1 | TP1 RMSNorm, BF16 rounding, top-k expert IDs and routing weights before EP dispatch |
+| `prefill_cp_allgather.py` | 2 | Contiguous shards on both ranks, including a partially filled tile and zero padding |
+| `prefill_c2a_reuse.py` | 2 | Standalone compressed row selection, attention, residual, window bytes and scales |
+
+Decode MoE defaults to device 0 for manual runs. Use `--compile-only` for graph
+generation or `--prepare` for binaries. Neither mode validates device results.
+Distributed execution requires all 16 allocated IDs. The standalone C2A reuse
+entry takes one TP group, with inputs before writable buffers and returns in
+buffer order. The full Prefill graph uses a separate attention path.
+
+### EP16 numerical checks
+
+The full **Daily CI** run includes **V4.1 A3 EP16 numerical validation**
+after the operator performance suite. A manual Daily CI run with both
+performance options unchecked also runs it. PR checks and performance-only
+runs do not reserve 16 devices for this job.
+
+The A3 runner checks for 400 GiB of available RAM, 400 GiB of free space
+in `/tmp` and 189 GiB in `/dev/shm` before preparing the graphs. Insufficient
+capacity fails the job. The job runs both distributed Decode MoE variants.
+It prepares graph binaries on CPU and requests 16 logical devices separately
+for each case.
+
+| Case | Topology | Checks |
+| --- | --- | --- |
+| `chain` | TP1, I8, Host Engram | 40-layer Prefill and Decode, then two device steps. Check the active logits, greedy IDs, position and all seven cache tensors. |
+| `drafter` | TP4, BF16 | Three layers with nonzero attention and routed experts, five active rows per DP group. Check hidden states, mixing weights, cache, logits and IDs. |
+| `dspark` | TP1, BF16, device lookup with Host Engram windows | K5 greedy proposals, target verification, full acceptance, slot updates and cache publication. |
+
+The CPU reference uses controlled weights. The chain passes actual cache
+buffers from a 16-token prompt to Decode and both device steps. This checks
+the short, single-page path. It does not measure checkpoint quality or
+exercise speculative rejection.
+
+To prepare manually, use a fresh local scratch directory on the runner.
+Run each device case only with 16 allocated IDs in `TASK_DEVICE`.
+
+```bash
+export PYTHONPATH="$PWD" PYPTO_BENCH=0
+model=models/deepseek_v4_1_flash_w8a8
+work=$(mktemp -d /tmp/v41-ep16.XXXXXXXX)
+for stage in prefill decode step drafter dspark; do
+  python "$model/graph_replay.py" --prepare --case "$stage" --work-dir "$work"
+done
+for stage in chain drafter dspark; do
+  python "$model/graph_replay.py" --case "$stage" --work-dir "$work" -d "$TASK_DEVICE"
+done
+```
+
+Remove the scratch directory after validation. Preparation alone does not
+check numerical results.
