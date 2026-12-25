@@ -74,6 +74,18 @@ class TestNativeEntry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "state parameters"):
             specialize(MODEL, wrapper, {"ids"}, uniform_counts=False, capture_state=True)
 
+    def test_disabled_mapping_matrix_only(self):
+        model = MODEL.replace(b"    dspark_query(",
+                              b"    unused_l2p = pl.reshape(slot_ids, [DECODE_BATCH, 1])\n    dspark_query(")
+        model = model.replace(b"slot_ids, slot_ids,", b"unused_l2p, slot_ids,")
+        self.assertIn("unused_l2p = pl.reshape", self.source(False, model))
+        self.assertEqual(self.source(True, model), self.source(True))
+        for old, new in ((b"DECODE_BATCH, 1", b"1, DECODE_BATCH"),
+                         (b"decode_accept(slot_ids", b"decode_accept(unused_l2p"),
+                         (b"decode_fwd(unused_l2p", b"decode_fwd(slot_ids")):
+            with self.assertRaises(ValueError):
+                self.source(True, model.replace(old, new))
+
     def test_reject_changed_dummy_input(self):
         with self.assertRaisesRegex(ValueError, "control point"):
             self.source(True, MODEL.replace(b"decode_accept(slot_ids", b"decode_accept(proposals"))

@@ -48,6 +48,15 @@ def _control(chip):
         "decode_fwd": (-3, ["eplb_l2p", "eplb_rc"], "use_eplb", "EPLB_ENABLED"),
         "decode_accept": (-1, ["forced_accept_counts"], "use_accept_control", "ACCEPT_CONTROL_ENABLED"),
     }
+    # Newer entries keep the dummy mapping rank two for specialization.
+    # Accept only that exact view and only where the two replica tables belong.
+    matrix = "slot_ids"
+    aliases = [n for n in ast.walk(chip) if isinstance(n, ast.Name) and n.id == "unused_l2p"]
+    if aliases:
+        view = [s for s in chip.body if ast.unparse(s) == "unused_l2p = pl.reshape(slot_ids, [DECODE_BATCH, 1])"]
+        if len(view) != 1 or len(aliases) != 3:
+            raise ValueError("Unexpected disabled EPLB mapping")
+        matrix = "unused_l2p"
     for call in ast.walk(chip):
         if not isinstance(call, ast.Call) or ast.unparse(call.func) not in hooks:
             continue
@@ -57,9 +66,12 @@ def _control(chip):
             raise ValueError(f"Expected disabled {key} on the native entry")
         arg.value = ast.Name(flag, ast.Load())
         for index, name in enumerate(names, offset):
-            if ast.unparse(call.args[index]) != "slot_ids":
+            placeholder = matrix if name.endswith("_l2p") else "slot_ids"
+            if ast.unparse(call.args[index]) != placeholder:
                 raise ValueError(f"Unexpected argument at {name} control point")
             call.args[index] = ast.Name(name, ast.Load())
+    if aliases:
+        chip.body.remove(view[0])
     if hooks:
         raise ValueError(f"Missing DSpark control points: {sorted(hooks)}")
 

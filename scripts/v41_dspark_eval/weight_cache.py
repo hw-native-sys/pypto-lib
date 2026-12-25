@@ -49,6 +49,9 @@ _ROUTED_FEC02A5D = "0e5ad304d04ac55cf46f0adc214301f6612bd5e6a15c9e777d261b542bd7
 # the gate. These do not change checkpoint packing or the expert map.
 _SHARED_687BDC51 = "4b1827e65ee4664f69ea09ba1bfb03b5f7a2c0c91d2a83310d31ba16a58b0230"
 _ROUTED_687BDC51 = "3dc9e2321f82d06c6564bdc60438fd21a5fa4c1a40a5e153c9adfc5bfa109345"
+# Gate implementation and disabled-EPLB placeholders changed. The routed
+# checkpoint matrices, projection scales and expert order are unchanged.
+_ROUTED_C987AF5C = "9947270cda8b3e6e183966511070c80d72cc25b78e3f547664bfe8e7364a0d7e"
 _GENERATION = ".generation-"
 _PACKERS = {
     False: (io.prepack_shared_backbone, io._pack_target_engram_weights),
@@ -118,7 +121,8 @@ def _compatible_contract(saved: object, current: dict, *, routed: bool) -> bool:
     if saved == current:
         return True
     if routed:
-        return (current["layout"] in (_ROUTED_E269E776, _ROUTED_FEC02A5D, _ROUTED_687BDC51)
+        return (current["layout"] in (_ROUTED_E269E776, _ROUTED_FEC02A5D, _ROUTED_687BDC51,
+                                      _ROUTED_C987AF5C)
                 and saved == dict(current, layout=_ROUTED_5623019E))
     return (current["layout"] in (_SHARED_5B9CB874, _SHARED_5623019E, _SHARED_E269E776, _SHARED_FEC02A5D,
                                   _SHARED_687BDC51)
