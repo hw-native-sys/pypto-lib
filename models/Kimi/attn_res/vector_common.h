@@ -8,9 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 #pragma once
 
-#include <cstdint>
-#include <tensor.h>
-#include <intrinsic.h>
+#include "arguments.h"
 #include <c_api/asc_simd.h>
 
 namespace {
@@ -21,19 +19,6 @@ constexpr uint32_t PREPARED_BYTES = PREPARED_WIDTH * sizeof(float);
 constexpr uint32_t VL = 64;
 constexpr uint32_t FP = D * sizeof(float);
 constexpr uint32_t BF = D * sizeof(bfloat16_t);
-
-// A5 host graphs can reuse the same GM addresses for different shapes and
-// scalar arguments. Refresh the scalar cache before reading any task metadata.
-__aicore__ inline void refresh_task_args(__gm__ int64_t* args) {
-    dcci(args, ENTIRE_DATA_CACHE);
-    dsb(DSB_ALL);
-}
-
-template <typename T>
-__aicore__ inline __gm__ T* data(__gm__ int64_t* args, int slot) {
-    auto* tensor = reinterpret_cast<__gm__ Tensor*>(args[slot]);
-    return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
-}
 
 template <typename T>
 __aicore__ inline void load(__ubuf__ T* dst, __gm__ T* src, uint32_t bytes) {

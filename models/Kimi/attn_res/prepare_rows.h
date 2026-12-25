@@ -142,7 +142,7 @@ __simd_vf__ inline void combine_rows(__ubuf__ float* values, __ubuf__ float* sco
 // Standalone Prepare returns three tensors. A block keeps the statistics
 // beside each numerator so Update can read the row with one transfer.
 template <bool InBlock>
-__aicore__ inline void store_stats(__gm__ int64_t* args, uint64_t pos, __ubuf__ float* stats) {
+__aicore__ inline void store_stats(TaskArgs args, uint64_t pos, __ubuf__ float* stats) {
     if constexpr (InBlock) {
         auto* dst = data<float>(args, 3) + pos * PREPARED_WIDTH + D;
         asc_copy_ub2gm_align(dst, stats, 2, sizeof(float), asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM,
@@ -154,7 +154,7 @@ __aicore__ inline void store_stats(__gm__ int64_t* args, uint64_t pos, __ubuf__ 
 }
 
 template <bool InBlock>
-__aicore__ inline void store_slot(__gm__ int64_t* args, uint64_t pos, __ubuf__ float* output, __ubuf__ float* stats) {
+__aicore__ inline void store_slot(TaskArgs args, uint64_t pos, __ubuf__ float* output, __ubuf__ float* stats) {
     constexpr uint32_t stride = InBlock ? PREPARED_WIDTH : D;
     store(data<float>(args, InBlock ? 3 : 2) + pos * stride, output, FP);
     store_stats<InBlock>(args, pos, stats);
@@ -162,9 +162,8 @@ __aicore__ inline void store_slot(__gm__ int64_t* args, uint64_t pos, __ubuf__ f
 
 // One worker per output row in slot-major order. Keep the history and reuse the query buffer for O.
 template <bool InBlock>
-__aicore__ inline void prepare_cached(__gm__ int64_t* args, uint32_t pos, uint32_t count, float eps) {
-    auto* history = reinterpret_cast<__gm__ Tensor*>(args[0]);
-    const uint32_t rows = history->shapes[0];
+__aicore__ inline void prepare_cached(TaskArgs args, uint32_t pos, uint32_t count, float eps) {
+    const uint32_t rows = token_count(args, 0);
     const uint32_t slot = pos / rows;
     const uint32_t row = pos % rows;
     // One 28 KiB query and up to seven 28 KiB history rows, followed by M, Z and one score per row.
@@ -174,7 +173,7 @@ __aicore__ inline void prepare_cached(__gm__ int64_t* args, uint32_t pos, uint32
     auto* stats = reinterpret_cast<__ubuf__ float*>((CACHE_ROWS + 1) * FP);
     auto* scores = stats + STATS;
     load(query, data<float>(args, 1) + slot * D, FP);
-    auto* src = data<float>(args, 0) + row * history->shapes[1] * D;
+    auto* src = data<float>(args, 0) + row * history_capacity(args, 0) * D;
     // MTE2 fills a fresh buffer for each row while V scores previously loaded rows.
     for (uint32_t i = 0; i < count; ++i) {
         load(values + i * D, src + i * D, FP);
@@ -201,7 +200,7 @@ __aicore__ inline void prepare_cached(__gm__ int64_t* args, uint32_t pos, uint32
 }
 
 template <uint32_t Slots, bool InBlock>
-__aicore__ inline void prepare_group(__gm__ int64_t* args, uint32_t row, uint32_t slot, uint32_t count,
+__aicore__ inline void prepare_group(TaskArgs args, uint32_t row, uint32_t slot, uint32_t count,
                                      float eps) {
     // Three queries, three accumulators and two alternating history rows.
     static_assert((2 * GROUP + 2) * FP + GROUP * STATS * sizeof(float) <= 240 * 1024);
@@ -209,9 +208,8 @@ __aicore__ inline void prepare_group(__gm__ int64_t* args, uint32_t row, uint32_
     auto* output = reinterpret_cast<__ubuf__ float*>(GROUP * FP);
     auto* values = reinterpret_cast<__ubuf__ float*>(2 * GROUP * FP);
     auto* stats = reinterpret_cast<__ubuf__ float*>((2 * GROUP + 2) * FP);
-    auto* history = reinterpret_cast<__gm__ Tensor*>(args[0]);
-    const uint64_t rows = history->shapes[0];
-    const uint64_t base = static_cast<uint64_t>(row) * history->shapes[1] * D;
+    const uint64_t rows = token_count(args, 0);
+    const uint64_t base = static_cast<uint64_t>(row) * history_capacity(args, 0) * D;
 
     // Finish slot zero in UB after the group has consumed all its queries.
     // Keep the remaining slots at their original indices in the workspace.
@@ -282,24 +280,24 @@ __aicore__ inline void prepare_group(__gm__ int64_t* args, uint32_t row, uint32_
 }
 
 template <bool InBlock>
-__aicore__ inline void prepare_rows(__gm__ int64_t* args) {
+__aicore__ inline void prepare_rows(TaskArgs args) {
     refresh_task_args(args);
     const auto ctrl = get_ctrl();
     asc_sync_pipe(PIPE_ALL);
     asc_init();
-    const auto* history = reinterpret_cast<__gm__ Tensor*>(args[0]);
-    const uint32_t slots = reinterpret_cast<__gm__ Tensor*>(args[1])->shapes[0];
+    const uint32_t slots = query_count(args);
     // Both ABIs have five tensors. A block passes gamma, packed rows and
     // the first normalized output in place of the three standalone results.
     constexpr uint32_t valid_arg = 5;
     const uint32_t valid = static_cast<uint32_t>(args[valid_arg]);
-    const uint32_t count = valid < history->shapes[1] ? valid : history->shapes[1];
+    const uint32_t capacity = history_capacity(args, 0);
+    const uint32_t count = valid < capacity ? valid : capacity;
     const float eps = __builtin_bit_cast(float, static_cast<uint32_t>(args[valid_arg + 1]));
 
-    const uint64_t pairs = static_cast<uint64_t>(history->shapes[0]) * slots;
-    const uint32_t rank = get_block_idx(args);
+    const uint64_t pairs = static_cast<uint64_t>(token_count(args, 0)) * slots;
+    const uint32_t rank = worker_id(args);
     // All lanes in the block refresh their cache. Only active lanes own token-slot pairs.
-    const uint32_t lanes = get_block_num(args);
+    const uint32_t lanes = worker_count(args);
     const uint32_t workers = pairs < lanes ? static_cast<uint32_t>(pairs) : lanes;
     if (rank >= workers) {
         asc_sync();
@@ -307,7 +305,7 @@ __aicore__ inline void prepare_rows(__gm__ int64_t* args) {
         return;
     }
     // Preserve the cached reduction for single-token inputs on smaller AIV allocations.
-    if ((pairs == workers || history->shapes[0] == 1) && count >= 2 && count <= CACHE_ROWS) {
+    if ((pairs == workers || token_count(args, 0) == 1) && count >= 2 && count <= CACHE_ROWS) {
         for (uint32_t pos = rank; pos < pairs; pos += workers) {
             prepare_cached<InBlock>(args, pos, count, eps);
             // MTE3 reads the same UB span that MTE2 uses for the next query.

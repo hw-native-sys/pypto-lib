@@ -41,7 +41,7 @@ __simd_vf__ inline void first_slot(__ubuf__ float* o, __ubuf__ float* z, __ubuf_
 // Reuse a consumed history row (cached path) or query buffer (grouped path).
 // Wait for the last vector read before MTE2 overwrites its first half with
 // gamma. The other half holds the BF16 mixture and then the normalized result.
-__aicore__ inline void begin_slot(__gm__ int64_t* args, uint64_t row, __ubuf__ float* o,
+__aicore__ inline void begin_slot(TaskArgs args, uint64_t row, __ubuf__ float* o,
                                   __ubuf__ float* stats, __ubuf__ float* scratch) {
     static_assert(2 * BF == FP);
     auto* z = stats + LINE;

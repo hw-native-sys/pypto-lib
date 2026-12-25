@@ -205,11 +205,59 @@ With zero valid entries, `mixture` equals `carry`. With eight entries and
 equal scores, the mixture is the BF16-rounded average of nine vectors.
 The last exit never replaces a history entry.
 
-The [Output kernel](../../../models/Kimi/attn_res/output.cpp) assigns a
+The [Output kernel](../../../models/Kimi/attn_res/output_rows.h) assigns a
 whole token to one AIV. It [streams the valid history](../../../models/Kimi/attn_res/prepare_stream.h)
 through two on-chip buffers. The running maximum, denominator and weighted
 sum stay in the unified buffer until the final merge. The caller receives
 both the rounded mixture and its normalized value from one launch.
+
+## Consuming live sublayer outputs on Torch NPU
+
+Use [`AttnRes`](../../../models/Kimi/attn_res/torch_api.py) when the next
+attention or FFN delta depends on the normalized input just computed.
+The Torch and PyPTO entries share the vector kernels. The Torch entry
+passes device addresses directly on the current stream. Build its CCE
+library once with `bash models/Kimi/attn_res/build.sh` in a CANN 9.3
+environment. It loads `Kimi/attn_res.so` under `PYPTO_PROG_BUILD_DIR`
+(default `build_output` at the repository root).
+
+Set `TASK_QUEUE_ENABLE=0` before importing `torch_npu`. On the target
+device and stream, allocate a contiguous FP32 history of shape
+`[T,8,7168]` and construct one instance outside graph capture. Local
+tensors use contiguous dense storage. Each rank holds the full width
+for its own tokens. Provide the BF16 delta after ReduceScatter in the
+same local row order. AttnRes performs no collective.
+
+```python
+from models.Kimi.attn_res.torch_api import AttnRes
+
+residual = AttnRes(history)
+
+
+def run_block(queries, gammas, valid_blocks, sublayers, *, append):
+    x = residual.prepare(queries, gammas, valid_blocks)
+    for slot, sublayer in enumerate(sublayers):
+        delta = sublayer(x)
+        if slot + 1 < len(sublayers):
+            x = residual.update(delta, slot=slot + 1)
+    return residual.end(delta, append=append)
+```
+
+Call `residual.append_history(embedding)` at the start of each forward.
+Supply one folded query and input RMSNorm weight per sublayer, in
+attention then FFN order. Each sublayer receives a normalized input
+and returns a BF16 delta with shape `[T,7168]`. Skip the sublayer's
+own input RMSNorm. For blocks 0 through 6, use `valid_blocks=block+1`
+and `append=True`. The rounded exit goes into the next history column.
+For block 7, use `append=False` and pass the returned carry to
+`residual.output(carry, output_query, output_gamma)`.
+
+The instance owns the FP32 partial and packed scratch for 24 slots.
+Each call to Prepare or Update returns a distinct normalized tensor.
+Keep the workspace, captured input buffers, weights and outputs alive
+through replay. Update inputs in place on the owning stream. Capture
+a separate graph for a different token count, slot sequence or set of
+scalar arguments. The supported local token range is 1 through 3200.
 
 ## Validation
 
@@ -238,3 +286,40 @@ python models/Kimi/attn_res/block.py -p a5 --tokens 1 --slots 18 --valid-blocks 
 python models/Kimi/attn_res/output.py -p a5 --tokens 8 --valid-blocks 8 --compile-only
 python models/Kimi/attn_res/forward.py -p a5 --tokens 8 --compile-only
 ```
+
+### Two-device Torch replay
+
+The [pair validation entry](../../../models/Kimi/attn_res/validate_pair.py)
+uses the transport and timing utilities from
+[Kimi TP](https://github.com/hw-native-sys/pypto-lib/pull/2371). Make
+its source available on `PYTHONPATH` and build `models/Kimi/tp/build.sh`
+into the same `PYPTO_PROG_BUILD_DIR`. Set `SIMPLER_ROOT` to the matching
+A5 runtime checkout. The Torch operator itself has no TP dependency.
+
+Generate inputs and Torch references on CPU before requesting devices.
+The default case is eight local tokens. Set the same row list on all
+three commands for a sweep. Use a separate data directory for each run.
+
+```bash
+export TASK_QUEUE_ENABLE=0
+export PYTHONPATH="$PWD:${PYTHONPATH:-}"
+export DATA="$PWD/build_output/Kimi/pair"
+export ENTRY=models.Kimi.attn_res.validate_pair
+export ROWS="8 16 32 64 128 256"
+python -m "$ENTRY" prepare --data "$DATA" --rows $ROWS
+task-submit --device auto --device-num 2 --run \
+    'python -m "$ENTRY" device --data "$DATA" --device "$TASK_DEVICE" --rows $ROWS --rounds 100'
+python -m "$ENTRY" check --data "$DATA" --rows $ROWS --rounds 100
+```
+
+The eight-token case also exercises live deltas between Torch operations
+and CCE kernels, swaps the two input shards in place and checks the
+restored graph output against eager execution. Each rank uses the same
+weights and its own history. The full replay uses supplied BF16 deltas
+for all 186 slots. It excludes attention, FFN and communication. A
+32-byte peer exchange aligns each round before the first NPU event.
+The timed sweep covers the complete residual path, block 4 with 24
+slots and block 8 with 18 slots. Both isolated blocks read prefilled
+history and return a carry. After ten warmups, `results.json` records
+both ranks' event durations and the median of the per-round maxima in
+microseconds.

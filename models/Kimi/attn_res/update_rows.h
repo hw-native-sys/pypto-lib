@@ -143,7 +143,7 @@ __aicore__ inline void load_input(__ubuf__ T* dst, __gm__ T* src, uint32_t bytes
 }
 
 template <bool InBlock, RowSchedule Schedule, bool Initialize>
-__aicore__ inline void update_range(__gm__ int64_t* args, uint32_t total) {
+__aicore__ inline void update_range(TaskArgs args, uint32_t total) {
     auto* query = reinterpret_cast<__ubuf__ float*>(0);
     auto* gamma = reinterpret_cast<__ubuf__ bfloat16_t*>(FP);
     // The block launches exactly min(rows, available AIVs) workers. In the
@@ -163,10 +163,10 @@ __aicore__ inline void update_range(__gm__ int64_t* args, uint32_t total) {
     auto* partial_base = InBlock ? data<float>(args, partial_arg) : nullptr;
     auto* delta_base = InBlock ? data<bfloat16_t>(args, 0) : nullptr;
     auto* prepared = InBlock ? data<float>(args, 2) : nullptr;
-    const uint32_t lane = get_block_idx(args);
+    const uint32_t lane = worker_id(args);
     uint32_t first = lane;
     uint32_t rows = total;
-    uint32_t step = single_block_row ? total : get_block_num(args);
+    uint32_t step = single_block_row ? total : worker_count(args);
     if constexpr (Schedule == RowSchedule::Streaming) {
         // Assign consecutive rows and distribute the remainder over the first lanes.
         const uint32_t per_worker = total / step;
@@ -251,7 +251,7 @@ __aicore__ inline void update_range(__gm__ int64_t* args, uint32_t total) {
 }
 
 template <bool InBlock, bool Initialize = false>
-__aicore__ inline void update_rows(__gm__ int64_t* args) {
+__aicore__ inline void update_rows(TaskArgs args) {
     const uint64_t ctrl = get_ctrl();
     asc_sync_pipe(PIPE_ALL);
     asc_init();
@@ -261,7 +261,7 @@ __aicore__ inline void update_rows(__gm__ int64_t* args) {
         dc_preload(reinterpret_cast<__gm__ uint64_t*>(args[1]), 0);
         dc_preload(reinterpret_cast<__gm__ uint64_t*>(args[6]), 0);
     }
-    const uint32_t total = reinterpret_cast<__gm__ Tensor*>(args[0])->shapes[0];
+    const uint32_t total = token_count(args, 0);
     auto* query = reinterpret_cast<__ubuf__ float*>(0);
     asc_copy_gm2ub_align(query, data<float>(args, 1), FP);
 
@@ -269,7 +269,7 @@ __aicore__ inline void update_rows(__gm__ int64_t* args) {
     // A5 measurements favor streaming at this size and normal allocation at 1536 rows.
     constexpr uint32_t stream_rows = 2048;
     // Favor the one-row case in the block without changing standalone scheduling.
-    const bool single = total <= get_block_num(args);
+    const bool single = total <= worker_count(args);
     if (InBlock ? __builtin_expect(single, true) : single) {
         update_range<InBlock, RowSchedule::Single, Initialize>(args, total);
     } else if (total >= stream_rows) {
