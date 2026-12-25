@@ -77,10 +77,13 @@ namespace {
 constexpr int SCORE_READY = 4;
 constexpr int PROB_READY = 5;
 constexpr int VALUE_READY = 6;
+constexpr uint16_t DSPARK_AIC_KV_DONE = 1;
+constexpr uint16_t DSPARK_AIC_QB_DONE = 2;
 constexpr uint16_t DSPARK_AIV_KV_STAGE_DONE = 8;
 constexpr uint16_t DSPARK_AIV_ATTN_OUT_DONE = 9;
 constexpr uint16_t DSPARK_AIV_PAYLOAD_DONE = 10;
 constexpr uint16_t DSPARK_AIV_OA_DONE = 11;
+constexpr int DSPARK_LOCAL_KV_READY = 2;        // C -> V1 (workers 20..27 only, 18 on C)
 constexpr int DSPARK_LOCAL_RESIDUAL_READY = 7;  // V0 -> C (HC clusters 28..31 only)
 constexpr int DSPARK_LOCAL_NORM_READY = 8;      // V0 -> C (Q-A/KV clusters 0..27 only)
 constexpr int DSPARK_LOCAL_QBNORM_READY = 9;    // V0 -> C (all 32)
@@ -149,6 +152,27 @@ __aicore__ inline void project_panel(Args args, int worker, Field input, Field s
     TPUSH<Pipe, LiveAcc, ONE>(pipe, live);
 }
 
+template <int FullK, int K, int N, int Base, int OutPitch, int WeightBase = 0, bool WaitPreloadEv2 = false>
+__aicore__ inline void project_direct(Args args, int worker, Field input, Field scales, __gm__ BF* dst) {
+    Mat<FullK, N> w;
+    ScaleB<FullK, N> sw;
+    TASSIGN(w, WeightBase);
+    TASSIGN(sw, WeightBase + FullK * N);
+    Mat<16, FullK> x;
+    ScaleA<FullK> sx;
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(
+        x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
+    if constexpr (WaitPreloadEv2)
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+    Acc<N> acc;
+    project<FullK, K, N>(x, sx, w, sw, acc, true);
+    using LiveAcc = Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 8, N, SLayout::RowMajor, 1024>;
+    LiveAcc live;
+    TASSIGN(live, 0);
+    ND<BF, 8, N, OutPitch> gm(dst);
+    TSTORE(gm, live);
+}
+
 __aicore__ inline void reuse_cube(Args args, int worker, int active) {
     // The four HC accumulators remain in L0C across all 10 continuous HC slices.
     const auto saved = get_ctrl();
@@ -157,13 +181,22 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
     TASSIGN(acc, 0);
     if (worker < 28) {
         mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
-        if (worker < 20)
+        if (worker < 20) {
+            mega_sync::aic_signal<DSPARK_AIC_KV_DONE>();
             preload<5120, 64, 1280>(args, WQA, SQA, worker);
-        else
+        } else {
             preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
+        }
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_NORM_READY, PIPE_MTE2>();
-        project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>, 0, true>(args, worker, X, SX);
+        if (worker < 20) {
+            project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>, 0, true>(args, worker, X, SX);
+        } else {
+            project_direct<5120, 512, 64, QKV_X_BASE, 512, 0, true>(
+                args, worker, X, SX, data<BF>(args, KV_PROJ) + (worker - 20) * 64);
+            mega_sync::aic_signal<DSPARK_AIC_KV_DONE>();
+            mega_sync::aic_forward_to_aiv<DSPARK_AIC_KV_DONE, DSPARK_LOCAL_KV_READY, false, true>();
+        }
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         preload<1280, 128, 4096>(args, WQB, SQB, worker);
@@ -171,8 +204,16 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QBNORM_READY, PIPE_MTE2>();
-        project_panel<1280, 256, 128, QB_X_BASE, QBPipe, 0, true>(args, worker, QB_X, QB_SX);
+        if (worker % 4 == 3)
+            project_panel<1280, 256, 128, QB_X_BASE, QBPipe, 0, true>(args, worker, QB_X, QB_SX);
+        else
+            project_direct<1280, 256, 128, QB_X_BASE, 4096, 0, true>(
+                args, worker, QB_X, QB_SX, data<BF>(args, QUERY) + worker * 128);
+        mega_sync::aic_signal<DSPARK_AIC_QB_DONE>();
+        if (worker < 20)
+            mega_sync::aic_wait<DSPARK_AIC_KV_DONE, PIPE_FIX>();
     } else {
+        mega_sync::aic_signal<DSPARK_AIC_KV_DONE>();
         preload<1280, 128, 4096, WQB_HC_BASE>(args, WQB, SQB, worker);
         if (active > 0)
             preload_hc<0, 4>(args, worker - 28);
@@ -180,8 +221,9 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_RESIDUAL_READY, PIPE_MTE2>();
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
         if (active > 0) {
-            hc_slice<HC_WEIGHT_BASE>(args, worker - 28, active, acc, 0, 4, false);
-            hc_slice(args, worker - 28, active, acc, 4, 10, true);
+            auto hc_src = args[DO_MESH] ? data<float>(args, RESIDUAL) : data<float>(args, X_HC_IN);
+            hc_slice<HC_WEIGHT_BASE>(args, worker - 28, active, acc, 0, 4, false, hc_src);
+            hc_slice(args, worker - 28, active, acc, 4, 10, true, hc_src);
         }
         mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
         // Release Sinkhorn (v = 60..63 on workers 30..31) immediately after HC finishes.
@@ -191,7 +233,13 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
             wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         }
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QBNORM_READY, PIPE_MTE2>();
-        project_panel<1280, 256, 128, QB_X_HC_BASE, QBPipe, WQB_HC_BASE, false>(args, worker, QB_X, QB_SX);
+        if (worker % 4 == 3)
+            project_panel<1280, 256, 128, QB_X_HC_BASE, QBPipe, WQB_HC_BASE, false>(args, worker, QB_X, QB_SX);
+        else
+            project_direct<1280, 256, 128, QB_X_HC_BASE, 4096, WQB_HC_BASE, false>(
+                args, worker, QB_X, QB_SX, data<BF>(args, QUERY) + worker * 128);
+        mega_sync::aic_signal<DSPARK_AIC_QB_DONE>();
+        mega_sync::aic_wait<DSPARK_AIC_KV_DONE, PIPE_FIX>();
     }
     // Retire Q-B L1 and QBPipe L0C before draft_cube preloads WOA/WOB/QUERY_L1.
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
@@ -218,20 +266,15 @@ __aicore__ inline void pop_projection(Vec<BF, 8, N>& rounded) {
     TFREE<Pipe, ONE>(pipe);
 }
 
-__aicore__ inline void store_qkv(Args args, int worker, int active) {
+__aicore__ inline void store_qa(Args args, int worker, int active) {
     Vec<BF, 8, 64> rounded;
     pop_projection<64, ProjectionPipe<8>>(rounded);
-    if (worker < 20) {
-        Vec<float, 1, 16> sums;
-        TASSIGN(sums, 18432);
-        querySquaresVF<decltype(rounded), decltype(sums)>(sums.data(), rounded.data(), active);
-        computed();
-        store_vec<BF, 8, 64, 1280>(data<BF>(args, Q_PROJ) + worker * 64, rounded);
-        store_vec<float, 1, 16>(data<float>(args, Q_SQ) + worker * 16, sums);
-    } else {
-        computed();
-        store_vec<BF, 8, 64, 512>(data<BF>(args, KV_PROJ) + (worker - 20) * 64, rounded);
-    }
+    Vec<float, 1, 16> sums;
+    TASSIGN(sums, 18432);
+    querySquaresVF<decltype(rounded), decltype(sums)>(sums.data(), rounded.data(), active);
+    computed();
+    store_vec<BF, 8, 64, 1280>(data<BF>(args, Q_PROJ) + worker * 64, rounded);
+    store_vec<float, 1, 16>(data<float>(args, Q_SQ) + worker * 16, sums);
 }
 
 __aicore__ inline void query_norm_quant(Args args, int strip, int active) {
@@ -419,29 +462,24 @@ __aicore__ inline void embedding_head_norm(Args args, int row, __gm__ float* pre
     store_vec<BF, 1, 5120>(data<BF>(args, COLLAPSED) + row * 5120, normalized);
 }
 
-__aicore__ inline void embedding_residual(Args args, int tile) {
-    const int offset = (tile / 20) * 8 * 20480 + (tile % 20) * 1024;
-    Vec<float, 8, 1024> streams;
+__aicore__ inline void embedding_hc_sq(Args args, int tile) {
+    // Compute HC sum-of-squares directly from X_HC_IN without copying 1.28 MB to RESIDUAL.
+    const int offset = tile * 1024;
+    Vec<float, 8, 1024> streams, squares, tmp;
+    Tile<TileType::Vec, float, 8, 1, BLayout::ColMajor> sums;
+    Vec<float, 1, 8> flat;
+    constexpr int bytes = 8 * 1024 * 4;
+    static_assert(DRAFT_T <= 8 && 3 * bytes + 8 * 4 <= 240 * 1024);
     load_vec<float, 8, 1024, 20480>(streams, 0, data<float>(args, X_HC_IN) + offset);
-    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    store_vec<float, 8, 1024, 20480>(data<float>(args, RESIDUAL) + offset, streams);
-    if (tile < 20) {
-        Vec<float, 8, 1024> squares, tmp;
-        Tile<TileType::Vec, float, 8, 1, BLayout::ColMajor> sums;
-        Vec<float, 1, 8> flat;
-        constexpr int bytes = 8 * 1024 * 4;
-        static_assert(DRAFT_T <= 8 && 3 * bytes + 8 * 4 <= 240 * 1024);
-        TASSIGN(squares, bytes);
-        TASSIGN(tmp, 2 * bytes);
-        TASSIGN(sums, 3 * bytes);
-        TASSIGN(flat, 3 * bytes);
-        loaded();
-        TMUL(squares, streams, streams);
-        TROWSUM(sums, squares, tmp);
-        computed();
-        store_vec<float, 1, 8>(data<float>(args, SQ) + tile * 8, flat);
-    }
+    TASSIGN(squares, bytes);
+    TASSIGN(tmp, 2 * bytes);
+    TASSIGN(sums, 3 * bytes);
+    TASSIGN(flat, 3 * bytes);
+    loaded();
+    TMUL(squares, streams, streams);
+    TROWSUM(sums, squares, tmp);
+    computed();
+    store_vec<float, 1, 8>(data<float>(args, SQ) + tile * 8, flat);
 }
 
 template <class Sums, class Variance>
@@ -490,8 +528,8 @@ __aicore__ inline void embedding_inv_rms(Args args, int active) {
 __aicore__ inline void embedding_normalize(Args args, int v, int active, __gm__ float* pre) {
     if (v < active) {
         embedding_head_norm(args, v, pre);
-    } else if (v >= DRAFT_T && v < DRAFT_T + 40) {
-        embedding_residual(args, v - DRAFT_T);
+    } else if (v >= DRAFT_T && v < DRAFT_T + 20) {
+        embedding_hc_sq(args, v - DRAFT_T);
     } else if (v >= 60) {
         Vec<float, 16, 32> zero;
         TASSIGN(zero, 0);
@@ -544,60 +582,68 @@ __aicore__ inline void embedding_normalize(Args args, int v, int active, __gm__ 
 
 __aicore__ inline void reuse_vector(Args args, int worker, int active) {
     const int lane = get_sub_block_id(args);
+    const int v = worker * 2 + lane;
     auto mix = data<float>(args, MOE_MIX);
     if (args[DO_MESH])
         mesh_normalize_tickets<28, 32, 0, 28, DSPARK_LOCAL_RESIDUAL_READY, DSPARK_LOCAL_NORM_READY>(
-            args, worker * 2 + lane, active, mix, mix + 64, mix + 128);
+            args, v, active, mix, mix + 64, mix + 128);
     else
-        embedding_normalize(args, worker * 2 + lane, active, mix);
+        embedding_normalize(args, v, active, mix);
 
-    // Separate Q-A (workers 0..19) and KV (workers 20..27) publication into independent FFTS tickets.
-    if (lane == 0 && worker < 20) {
-        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
-        store_qkv(args, worker, active);
-        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
-    } else if (lane == 0 && worker < 28) {
-        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
-        store_qkv(args, worker, active);
-        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
-    } else {
-        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
-        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
-    }
+    // WKV uses direct Cube Fixpipe TSTORE; only Q-A (workers 0..19 lane 0) pops ProjectionPipe.
+    if (lane == 0 && worker < 20)
+        store_qa(args, worker, active);
+    mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
 
-    // Decouple query_norm_quant (Q-A) from publish_window_row (KV).
-    if (lane == 0 && worker < 20) {
+    // 20-AIV query_norm_quant (v = 0..19, 64 cols each) overlaps with direct-KV publish_window_row
+    // (workers 20..27 lane 1, waiting only on DSPARK_LOCAL_KV_READY from their own WKV Cubes).
+    if (v < 20) {
         mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
         mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE2>();
-        query_norm_quant(args, worker, active);
+        query_norm_quant(args, v, active);
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
         set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
         wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
-    } else if (lane == 1 && worker < active) {
+    } else if (lane == 1 && worker >= 20 && worker < 28) {
+        const int row = worker - 20;
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
-        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE2>();
-        publish_window_row(args, worker, active);
-        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
+        if (row < active) {
+            wait_intra_block(PIPE_MTE2, DSPARK_LOCAL_KV_READY);
+            publish_window_row(args, row, active);
+            mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        } else {
+            mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
+            wait_intra_block(PIPE_MTE3, DSPARK_LOCAL_KV_READY);
+        }
         mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
     } else {
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
         mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
         mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
-        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
     }
     mega_sync::aiv_forward_to_aic<ATTN_AIV_QBNORM_DONE, DSPARK_LOCAL_QBNORM_READY>(lane == 0);
 
-    if (lane == 0)
+    // Only the 8 RoPE tail heads (worker % 4 == 3) pop QBPipe and run query_rope on AIV0.
+    if (lane == 0 && worker % 4 == 3)
         query_rope(args, worker);
     mega_sync::aiv_signal<ATTN_AIV_QUERY_DONE>();
     mega_sync::aiv_forward_to_aic<ATTN_AIV_QUERY_DONE, DSPARK_LOCAL_QUERY_READY>(lane == 0);
 }
 
 __aicore__ inline void sinkhorn_job(Args args, int job) {
+    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
     const auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, 60));
     packed_sinkhorn<4>(args, job * 4);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
     set_ctrl(saved);
 }
 
@@ -904,10 +950,10 @@ __aicore__ inline void draft_vector(Args args, int worker, int active) {
     const int v = worker * 2 + lane;
     // stage_keys reads only WINDOW (ready at ATTN_AIV_WINDOW_DONE); lane 1 starts ahead of query_rope.
     mega_sync::aiv_wait<ATTN_AIV_WINDOW_DONE, PIPE_MTE2>();
-    if (lane == 0) {
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-    }
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
     stage_keys(args, v);
     mega_sync::aiv_signal<DSPARK_AIV_KV_STAGE_DONE>();
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
@@ -1076,6 +1122,7 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
     if (worker < active) {
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        mega_sync::aic_wait<DSPARK_AIC_QB_DONE, PIPE_MTE2>();
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QUERY_READY, PIPE_MTE2>();
         gather::QLoad<512> query(8);
         TASSIGN(query, QUERY_L1);
@@ -1096,11 +1143,13 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        mega_sync::aic_wait<DSPARK_AIC_QB_DONE, PIPE_MTE2>();
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QUERY_READY, PIPE_MTE2>();
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_MTE2>();
     } else {
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        mega_sync::aic_wait<DSPARK_AIC_QB_DONE, PIPE_MTE2>();
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QUERY_READY, PIPE_MTE2>();
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_MTE2>();
     }
@@ -1154,6 +1203,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_vector_mask(-1, -1);
     set_ctrl(sbitset0(get_ctrl(), 60));
     reuse_vector(args, worker, active);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
     set_ctrl(sbitset1(get_ctrl(), 60));
     set_mask_norm();
     set_vector_mask(-1, -1);

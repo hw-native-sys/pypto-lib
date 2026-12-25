@@ -141,19 +141,22 @@ constexpr uint16_t MOE_AIV_ROUTE_DONE = 3;
 constexpr uint16_t MOE_AIV_PLAN_DONE = 4;
 constexpr uint16_t MOE_AIV_SHARED_X_DONE = 5;
 constexpr uint16_t MOE_AIV_W13_Y_DONE = 6;
+constexpr uint16_t MOE_AIV_BF16_NORM_DONE = 7;
 constexpr uint16_t MOE_AIC_GATE_DONE = 0;
 constexpr uint16_t MOE_AIC_SHARED_DONE = 1;
 constexpr uint16_t MOE_AIC_HC_DONE = 2;
-constexpr int MOE_LOCAL_RESIDUAL_READY = 8; // V0 -> C (HC clusters only)
+constexpr int MOE_LOCAL_RESIDUAL_READY = 8; // V0 -> C (HC clusters 22..25 only)
+constexpr int MOE_LOCAL_BF16_NORM_READY = 8; // V0 -> C (Gate clusters 0..11 only, disjoint from 22..25)
 constexpr int MOE_LOCAL_NORM_READY = 9;     // V0 -> C (all 32 clusters)
-constexpr int MOE_LOCAL_GATE_READY = 10;    // C -> V0 (all 32 clusters)
+constexpr int MOE_LOCAL_GATE_READY = 10;    // C -> V0 (all 32 clusters, drained before route_row)
+constexpr int MOE_LOCAL_ROUTE_READY = 10;   // V0 -> C (clusters 0..23 only, strictly after GATE_READY drained)
 constexpr int MOE_LOCAL_SHARED_READY = 10;  // C -> V1 (all 32 clusters, +16 on C)
 constexpr int MOE_LOCAL_PLAN_READY = 11;    // V0 -> C (all 32 clusters)
 constexpr int MOE_LOCAL_HC_READY = 11;      // C -> V1 (all 32 clusters, +16 on C)
 constexpr int MOE_LOCAL_SHARED_X_READY = 12; // V0 -> C (all 32 clusters)
 constexpr int MOE_LOCAL_W13_L1_FREE = 13;   // C -> V0 & V1 (all 32 clusters, 13 & 29)
 constexpr int MOE_LOCAL_Y_READY = 15;       // V0 -> C (all 32 clusters)
-static_assert(MOE_AIV_ROUTE_DONE > mega_sync::AIV_NORM_DONE && MOE_AIV_W13_Y_DONE < 16);
+static_assert(MOE_AIV_ROUTE_DONE > mega_sync::AIV_NORM_DONE && MOE_AIV_BF16_NORM_DONE < 16);
 static_assert(MOE_LOCAL_RESIDUAL_READY >= 8 && MOE_LOCAL_Y_READY < 16);
 static_assert(MOE_LOCAL_W13_L1_FREE != 14 && MOE_LOCAL_Y_READY != 14);
 
@@ -397,7 +400,8 @@ __aicore__ inline void w13_mad(int k, int a_step, int weight_base, ScaleB<5120, 
 }
 
 __aicore__ inline void project(Args args, int worker, int workers, int used, W13Pipe& w13, YPipe& y,
-                               OutPipe& out, bool x_preloaded = false, bool a_preloaded = false) {
+                               OutPipe& out, bool x_preloaded = false, bool a_preloaded = false,
+                               bool s13_preloaded = false) {
     Mat<16, 5120> x;
     ScaleA<5120> sx;
     TASSIGN(x, X_BASE);
@@ -412,7 +416,8 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
             load_x(args, x, sx);
             set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         }
-        load_s13(args, worker, used, 0);
+        if (!s13_preloaded)
+            load_s13(args, worker, used, 0);
         if (!x_preloaded)
             wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         // The first half of L0A stays resident across every W13 job.
@@ -797,26 +802,31 @@ template <int R>
 __aicore__ inline void sinkhorn(Args args, int start);
 
 __aicore__ inline void activate(Args args, int worker, int workers, int used, W13Pipe& w13, YPipe& y,
-                                OutPipe& out, int active = 16) {
+                                OutPipe& out, int active = 16, bool w13_preloaded = false) {
     int lane = get_sub_block_id(args);
     int live_rows = lane == 0 ? (active < PER_LANE ? active : PER_LANE)
                               : (active > PER_LANE ? (active - PER_LANE < PER_LANE ? active - PER_LANE : PER_LANE) : 0);
     for (int i = 0; i < 2; ++i) {
-        set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(i));
+        if (!w13_preloaded)
+            set_flag(PIPE_V, PIPE_MTE2, static_cast<event_t>(i));
         set_flag(PIPE_MTE3, PIPE_V, static_cast<event_t>(i));
     }
-    if constexpr (RAW_SLOTS == 3)
-        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+    if constexpr (RAW_SLOTS == 3) {
+        if (!w13_preloaded)
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID2);
+    }
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
     const int total_jobs = w13_jobs(used);
     if (worker < total_jobs) {
         __gm__ uint8_t *base0, *base1;
         bool twin;
         w13_job_bases(args, worker, used, lane, base0, base1, twin);
-        fetch_w13(base0, base1, 0, 0, twin);
-        fetch_w13(base0, base1, 1, 1, twin);
-        if constexpr (RAW_SLOTS == 3)
-            fetch_w13(base0, base1, 2, 2, twin);
+        if (!w13_preloaded) {
+            fetch_w13(base0, base1, 0, 0, twin);
+            fetch_w13(base0, base1, 1, 1, twin);
+            if constexpr (RAW_SLOTS == 3)
+                fetch_w13(base0, base1, 2, 2, twin);
+        }
         for (int iter = 0, job = worker; job < total_jobs; ++iter, job += workers) {
             const int next_job = job + workers;
             auto next_base0 = base0;

@@ -359,7 +359,7 @@ def dspark_drafter(
                         attn_window, attn_signal, partial_bf16, layer0_x_hc, attn_hc_mix, attn_workspace,
                         win_ctx, sig_ctx, rank, 82, DRAFT_T, 0,
                     )
-                moe_input = layer0_x_hc
+                moe_input = x_hc
             else:
                 moe_epoch = pl.cast(82 + 2 * layer, pl.INT32)
                 with pl.spmd(32, name_hint="mega_dspark_attn_tp8", sync_start=True, allow_early_resolve=True):

@@ -1,0 +1,755 @@
+// Copyright (c) PyPTO Contributors.
+// This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+// CANN Open Software License Agreement Version 2.0 (the "License").
+// Please refer to the License for details. You may not use this file except in compliance with the License.
+// THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+// INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+// See LICENSE in the root of the software repository for the full text of the License.
+// -----------------------------------------------------------------------------------------------------------
+// Fused TP8 device Engram layer: pipelined remote lookup + MXFP8 quantize -> 32-Cube BW-balanced
+// K=512 4-slot ring projection -> single-hop publish + 7-observer wait + direct window gate/apply.
+// Launch 32 mixed clusters with sync_start=True (zero SYNCALL, zero intermediate kv allgather copy).
+#include "mega_sync.hpp"
+#include <cstdint>
+#include <pto/pto-inst.hpp>
+#include "tensor.h"
+#include "intrinsic.h"
+
+using namespace pto;
+
+namespace {
+enum Arg {
+    IDS, TABLE, SCALES, WKV, SWKV, WEIGHT, WINDOW, SIGNAL, X_HC, WORKSPACE,
+    TABLE_CTX, SCALES_CTX, WIN_CTX, SIG_CTX, RANK, SLOT, SHARD_ROWS, TOKENS
+};
+static_assert(X_HC == 8 && WORKSPACE == 9 && TABLE_CTX == 10 && TOKENS == 17);
+
+constexpr int D = 5120;
+constexpr int HC_MULT = 4;
+constexpr int N_HASH_COLS = 24;
+constexpr int HEAD_DIM = 256;
+constexpr int ENGRAM_K = N_HASH_COLS * HEAD_DIM; // 6144
+constexpr int KV_OUT_LOCAL = 3200;               // 25600 / 8
+constexpr int T_PAD = 16;
+constexpr int TP_SIZE = 8;
+
+constexpr int aligned(int bytes) { return (bytes + 511) & ~511; }
+enum Field {
+    PAYLOAD = 0,                                         // [16, 6144] FP8 = 98304 B
+    Q_SCALES = PAYLOAD + T_PAD * ENGRAM_K,               // [16, 192] MX_A_ZZ = 3072 B
+    LOCAL_KV = aligned(Q_SCALES + T_PAD * (ENGRAM_K / 32)) // [16, 3200] BF16 = 102400 B
+};
+constexpr int WORKSPACE_BYTES = aligned(LOCAL_KV + T_PAD * KV_OUT_LOCAL * 2);
+static_assert(PAYLOAD == 0 && Q_SCALES == 98304 && LOCAL_KV == 101376);
+static_assert(WORKSPACE_BYTES == 203776);
+
+using Args = __gm__ int64_t*;
+using BF = bfloat16_t;
+using F8 = float8_e4m3_t;
+using E8 = float8_e8m0_t;
+
+template <class T>
+__aicore__ inline __gm__ T* data(Args args, Arg arg) {
+    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
+    return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
+}
+
+template <class T>
+__aicore__ inline __gm__ T* data(Args args, Field field) {
+    return reinterpret_cast<__gm__ T*>(data<uint8_t>(args, WORKSPACE) + static_cast<int>(field));
+}
+
+__aicore__ inline int64_t row_stride(Args args, Arg arg) {
+    return reinterpret_cast<__gm__ Tensor*>(args[arg])->strides[0];
+}
+
+template <class T, int R, int C, int Pitch = C>
+using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitch, R * Pitch, Pitch, 1>>;
+
+// Ticket IDs (strictly single-generation, 100% drained before exit).
+constexpr uint16_t ENGRAM_AIV_QUANT_DONE = 0;
+constexpr uint16_t ENGRAM_AIV_GATHER_DONE = 1;
+constexpr uint16_t ENGRAM_AIC_PROJ_DONE = 0;
+constexpr int ENGRAM_LOCAL_QUANT_READY = 0; // V0 -> C (all 32)
+constexpr int ENGRAM_LOCAL_PROJ_READY = 1;  // C -> V0 & V1 (all 32, 1 & 17)
+
+#if defined(__DAV_CUBE__)
+template <int R, int C, Layout L>
+using Scale = GlobalTensor<E8, TileShape2D<E8, R, C, L>, BaseShape2D<E8, R, C, L>, L>;
+template <int R, int C> using Mat = Tile<TileType::Mat, F8, R, C, BLayout::ColMajor, R, C, SLayout::RowMajor, 512>;
+template <int K>
+using ScaleA = Tile<TileType::Mat, E8, 16, K / 32, BLayout::RowMajor, 16, K / 32, SLayout::RowMajor, 32>;
+template <int K, int N>
+using ScaleB = Tile<TileType::Mat, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32>;
+template <int N> using Acc = Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 16, N, SLayout::RowMajor, 1024>;
+
+// L1 layout (512 KiB):
+//   [0, 98304)         : A_L1 [16, 6144] FP8 (96 KiB)
+//   [98304, 101376)    : SA_L1 [16, 192] MX_A_ZZ (3 KiB)
+//   [102400, 126976)   : SB_L1 [192, NT] MX_B_NN (<= 24 KiB)
+//   [131072, 393216)   : 4-slot W_RING of [512, NT] FP8 (<= 4 * 64 KiB = 256 KiB)
+constexpr int A_L1_BASE = 0;
+constexpr int SA_L1_BASE = A_L1_BASE + T_PAD * ENGRAM_K;
+constexpr int SB_L1_BASE = 102400;
+constexpr int W_RING_BASE = 131072;
+constexpr int W_SLOT_BYTES = 65536;
+constexpr int KT = 512;
+constexpr int INNER_K = 256;
+constexpr int K_STEPS = ENGRAM_K / KT; // 12
+constexpr int RING_SLOTS = 4;
+static_assert(SA_L1_BASE + T_PAD * (ENGRAM_K / 32) <= SB_L1_BASE);
+static_assert(SB_L1_BASE + (ENGRAM_K / 32) * 128 <= W_RING_BASE);
+static_assert(W_RING_BASE + RING_SLOTS * W_SLOT_BYTES <= 512 * 1024);
+
+template <int NT>
+__aicore__ __attribute__((noinline)) void project_panel_k512(Args args, int col) {
+    constexpr int A_BYTES = T_PAD * INNER_K; // 4096
+    constexpr int B_BYTES = INNER_K * NT;    // 16384 / 24576 / 32768
+    static_assert(2 * A_BYTES <= 65536 && 2 * B_BYTES <= 65536);
+    static_assert(2 * (A_BYTES / 16) <= 4096 && 2 * (B_BYTES / 16) <= 4096);
+
+    auto w_gm = data<F8>(args, WKV);
+    auto sw_gm = data<E8>(args, SWKV);
+    auto a_gm = data<F8>(args, PAYLOAD);
+    auto sa_gm = data<E8>(args, Q_SCALES);
+    auto dst_gm = data<BF>(args, LOCAL_KV);
+
+    // Preload full [192, NT] MX_B_NN scales and first 4 K=512 weight tiles while AIVs run lookup+quant!
+    ScaleB<ENGRAM_K, NT> sb_l1;
+    TASSIGN(sb_l1, SB_L1_BASE);
+    Scale<ENGRAM_K / 32, NT, Layout::MX_B_NN> sb_src(sw_gm + static_cast<int64_t>(col) * (ENGRAM_K / 32));
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sb_l1, sb_src);
+
+    auto issue_w = [&](int step, int slot) __aicore__ {
+        Mat<KT, NT> w_tile;
+        TASSIGN(w_tile, W_RING_BASE + slot * W_SLOT_BYTES);
+        ND<F8, KT, NT, KV_OUT_LOCAL> w_src(w_gm + static_cast<int64_t>(step * KT) * KV_OUT_LOCAL + col);
+        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(w_tile, w_src);
+        set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+    };
+
+    for (int s = 0; s < RING_SLOTS; ++s)
+        issue_w(s, s);
+
+    // Wait for AIV lookup+quant to publish PAYLOAD and Q_SCALES, then load full A and SA into L1.
+    mega_sync::aic_wait_aiv0<ENGRAM_LOCAL_QUANT_READY, PIPE_MTE2>();
+    Mat<T_PAD, ENGRAM_K> a_l1;
+    ScaleA<ENGRAM_K> sa_l1;
+    TASSIGN(a_l1, A_L1_BASE);
+    TASSIGN(sa_l1, SA_L1_BASE);
+    ND<F8, T_PAD, ENGRAM_K> a_src(a_gm);
+    Scale<T_PAD, ENGRAM_K / 32, Layout::MX_A_ZZ> sa_src(sa_gm);
+    TLOAD(a_l1, a_src);
+    TLOAD(sa_l1, sa_src);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+
+    Acc<NT> acc;
+    TASSIGN(acc, 0);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+
+    for (int step = 0; step < K_STEPS; ++step) {
+        const int slot = step & (RING_SLOTS - 1);
+        Mat<KT, NT> w_tile;
+        TASSIGN(w_tile, W_RING_BASE + slot * W_SLOT_BYTES);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int bank = sub;
+            const auto ev = static_cast<event_t>(bank);
+            const int global_k = step * KT + sub * INNER_K;
+            Tile<TileType::Left, F8, T_PAD, INNER_K, BLayout::ColMajor, T_PAD, INNER_K, SLayout::RowMajor, 512> la;
+            Tile<TileType::Right, F8, INNER_K, NT, BLayout::RowMajor, INNER_K, NT, SLayout::ColMajor, 512> lb;
+            Tile<TileType::ScaleLeft, E8, T_PAD, INNER_K / 32, BLayout::RowMajor, T_PAD, INNER_K / 32,
+                 SLayout::RowMajor, 32> lsa;
+            Tile<TileType::ScaleRight, E8, INNER_K / 32, NT, BLayout::ColMajor, INNER_K / 32, NT,
+                 SLayout::ColMajor, 32> lsb;
+            TASSIGN(la, bank * A_BYTES);
+            TASSIGN(lb, bank * B_BYTES);
+            TASSIGN(lsa, bank * (A_BYTES / 16));
+            TASSIGN(lsb, bank * (B_BYTES / 16));
+            wait_flag(PIPE_M, PIPE_MTE1, ev);
+            TEXTRACT(la, a_l1, 0, global_k);
+            TEXTRACT(lsa, sa_l1, 0, global_k / 32);
+            TExtractToB<decltype(lb), Mat<KT, NT>, true, false>(lb.data(), w_tile.data(), sub * INNER_K, 0);
+            TEXTRACT(lsb, sb_l1, global_k / 32, 0);
+            set_flag(PIPE_MTE1, PIPE_M, ev);
+            wait_flag(PIPE_MTE1, PIPE_M, ev);
+            if (step == 0 && sub == 0)
+                TMATMUL_MX(acc, la, lsa, lb, lsb);
+            else
+                TMATMUL_MX(acc, acc, la, lsa, lb, lsb);
+            set_flag(PIPE_M, PIPE_MTE1, ev);
+        }
+
+        if (step + RING_SLOTS < K_STEPS) {
+            set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(slot));
+            wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(slot));
+            issue_w(step + RING_SLOTS, slot);
+        }
+    }
+
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    ND<BF, T_PAD, NT, KV_OUT_LOCAL> out(dst_gm + col);
+    TSTORE(out, acc);
+    set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+}
+
+__aicore__ inline void engram_cube(Args args, int worker) {
+    const auto saved = get_ctrl();
+    set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
+    // 8-card HBM-bandwidth-aware N split across all 32 Cubes (9x64 + 10x96 + 13x128 = 3200):
+    if (worker < 9) {
+        project_panel_k512<64>(args, worker * 64);
+    } else if (worker < 16) {
+        project_panel_k512<96>(args, 576 + (worker - 9) * 96);
+    } else if (worker < 22) {
+        project_panel_k512<128>(args, 1248 + (worker - 16) * 128);
+    } else if (worker == 22) {
+        project_panel_k512<96>(args, 2016);
+    } else if (worker == 23) {
+        project_panel_k512<128>(args, 2112);
+    } else if (worker < 26) {
+        project_panel_k512<96>(args, 2240 + (worker - 24) * 96);
+    } else {
+        project_panel_k512<128>(args, 2432 + (worker - 26) * 128);
+    }
+    mega_sync::aic_signal<ENGRAM_AIC_PROJ_DONE>();
+    mega_sync::aic_forward_to_aiv<ENGRAM_AIC_PROJ_DONE, ENGRAM_LOCAL_PROJ_READY, true, true>();
+    set_ctrl(saved);
+}
+#endif
+
+#if defined(__DAV_VEC__)
+template <class T, int R, int C> using Vec = Tile<TileType::Vec, T, R, C>;
+
+__aicore__ inline void refresh_peers(int64_t handle, int rank, int peer) {
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
+    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 2 + rank, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 2 + peer, cache_line_t::SINGLE_CACHE_LINE);
+}
+
+__aicore__ inline void refresh_all_peers(int64_t handle) {
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
+    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 8, cache_line_t::SINGLE_CACHE_LINE);
+}
+
+template <class T>
+__aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int peer) {
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
+    int myRank = static_cast<int>(ctx[0]);
+    int64_t delta = ctx[2 + peer] - ctx[2 + myRank];
+    return local + delta / static_cast<int64_t>(sizeof(T));
+}
+
+__aicore__ inline float decode_e8m0(uint8_t code) {
+    uint32_t bits;
+    if (code == 0)
+        bits = 0x00400000u;
+    else if (code == 255)
+        bits = 0x7FC00000u;
+    else
+        bits = static_cast<uint32_t>(code) << 23;
+    return __builtin_bit_cast(float, bits);
+}
+
+// Decode one 256-elem FP8 row with 8 group-32 scales into 4 contiguous [16, 64] BF16 panels.
+template <class RawRow, class BfPanel>
+__tf__ PTO_INTERNAL OP_NAME(TCVT) OP_TYPE(element_wise)
+void decodeFeatureRowVF(typename BfPanel::TileDType __out__ panels, typename RawRow::TileDType __in__ raw,
+                        uint16_t row, float s0, float s1, float s2, float s3,
+                        float s4, float s5, float s6, float s7) {
+    auto src = (__ubuf__ uint8_t*)__cce_get_tile_ptr(raw);
+    auto dst = (__ubuf__ BF*)__cce_get_tile_ptr(panels);
+    __VEC_SCOPE__ {
+        const MaskReg all = pset_b32(PAT_ALL);
+        const MaskReg low = pset_b32(PAT_VL32);
+        const MaskReg bytes = pset_b8(PAT_ALL);
+        const uint32_t row_off = static_cast<uint32_t>(row) * 64u;
+        vector_f8e4m3 in;
+        vector_f32 val, sa, sb;
+        vector_bf16 out;
+
+        // Panel 0 (cols 0..63)
+        vlds((vector_u8&)in, src, 0, UNPK4_B8);
+        vcvt(val, in, bytes, PART_P0);
+        vbr(sa, s0);
+        vbr(sb, s1);
+        vsel(sa, sa, sb, low);
+        vmul(val, val, sa, all, MODE_ZEROING);
+        vcvt(out, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
+        vsts(out, dst, 0u * 1024u + row_off, PK_B32, all);
+
+        // Panel 1 (cols 64..127)
+        vlds((vector_u8&)in, src, 64, UNPK4_B8);
+        vcvt(val, in, bytes, PART_P0);
+        vbr(sa, s2);
+        vbr(sb, s3);
+        vsel(sa, sa, sb, low);
+        vmul(val, val, sa, all, MODE_ZEROING);
+        vcvt(out, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
+        vsts(out, dst, 1u * 1024u + row_off, PK_B32, all);
+
+        // Panel 2 (cols 128..191)
+        vlds((vector_u8&)in, src, 128, UNPK4_B8);
+        vcvt(val, in, bytes, PART_P0);
+        vbr(sa, s4);
+        vbr(sb, s5);
+        vsel(sa, sa, sb, low);
+        vmul(val, val, sa, all, MODE_ZEROING);
+        vcvt(out, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
+        vsts(out, dst, 2u * 1024u + row_off, PK_B32, all);
+
+        // Panel 3 (cols 192..255)
+        vlds((vector_u8&)in, src, 192, UNPK4_B8);
+        vcvt(val, in, bytes, PART_P0);
+        vbr(sa, s6);
+        vbr(sb, s7);
+        vsel(sa, sa, sb, low);
+        vmul(val, val, sa, all, MODE_ZEROING);
+        vcvt(out, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
+        vsts(out, dst, 3u * 1024u + row_off, PK_B32, all);
+    }
+}
+
+__aicore__ inline void lookup_and_quant_feature(Args args, int feature) {
+    const int rank = static_cast<int>(args[RANK]);
+    const int slot = static_cast<int>(args[SLOT]);
+    const int64_t shard_rows = args[SHARD_ROWS];
+    const int tokens = static_cast<int>(args[TOKENS]);
+    const int64_t table_stride = row_stride(args, TABLE);
+    const int64_t scale_stride = row_stride(args, SCALES);
+    const int64_t table_ctx = args[TABLE_CTX];
+    const int64_t scales_ctx = args[SCALES_CTX];
+    auto ids_gm = data<int32_t>(args, IDS) + static_cast<int64_t>(slot) * T_PAD * N_HASH_COLS;
+    auto table_local = data<uint8_t>(args, TABLE);
+    auto scales_local = data<uint8_t>(args, SCALES);
+
+    refresh_all_peers(table_ctx);
+    refresh_all_peers(scales_ctx);
+    dsb(DSB_DDR);
+
+    // UB layout (all < 24 KiB):
+    //   [0, 1536)      : IDs [T_PAD * 24] int32 = 1536 B
+    //   [2048, 6144)   : Raw FP8 rows [16, 256] uint8 = 4096 B
+    //   [6144, 6656)   : Scale pages [16, 32] uint8 = 512 B
+    //   [8192, 16384)  : 4x BF16 panels [4 * 16, 64] BF16 = 8192 B
+    //   [16384, 20480) : 4x Packed FP8 [4 * 16, 64] int8 = 4096 B
+    //   [20480, 21504) : Quant scratch (max/scale/exponents)
+    constexpr int IDS_UB = 0;
+    constexpr int RAW_UB = 2048;
+    constexpr int SCALE_UB = 6144;
+    constexpr int BF_UB = 8192;
+    constexpr int PACK_UB = 16384;
+    constexpr int MAX_UB = 20480;
+    constexpr int SCL_UB = 20736;
+    constexpr int EXP_UB = 20992;
+
+    Vec<int32_t, 1, T_PAD * N_HASH_COLS> ids_ub;
+    TASSIGN(ids_ub, IDS_UB);
+    ND<int32_t, 1, T_PAD * N_HASH_COLS> ids_src(ids_gm);
+    TLOAD(ids_ub, ids_src);
+    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+
+    // Pre-zero BF16 panels concurrently with ID load.
+    Vec<BF, 4 * T_PAD, 64> bf_all;
+    TASSIGN(bf_all, BF_UB);
+    TEXPANDS(bf_all, static_cast<BF>(0.0f));
+    set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+
+    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+
+    int active_rows[T_PAD];
+    int scale_lanes[T_PAD];
+    int n_active = 0;
+    for (int r = 0; r < tokens && r < T_PAD; ++r) {
+        const int32_t id = ids_ub.GetValue(r * N_HASH_COLS + feature);
+        if (id >= 0)
+            active_rows[n_active++] = r;
+    }
+
+    auto issue_range = [&](int lo, int hi, event_t ev) __aicore__ {
+        for (int idx = lo; idx < hi; ++idx) {
+            const int r = active_rows[idx];
+            const int32_t id = ids_ub.GetValue(r * N_HASH_COLS + feature);
+            const int owner = static_cast<int>(id / shard_rows);
+            const int64_t src_row = static_cast<int64_t>(slot) * shard_rows + (id % shard_rows);
+            __gm__ uint8_t* t_ptr = (owner == rank ? table_local : peer_address(table_local, table_ctx, owner))
+                                    + src_row * table_stride;
+            __gm__ uint8_t* s_base = (owner == rank ? scales_local : peer_address(scales_local, scales_ctx, owner));
+            const int64_t s_byte = src_row * scale_stride;
+            const int64_t s_aligned = s_byte & ~int64_t{31};
+            scale_lanes[idx] = static_cast<int>(s_byte - s_aligned);
+
+            Vec<uint8_t, 1, HEAD_DIM> raw_tile;
+            Vec<uint8_t, 1, 32> spage_tile;
+            TASSIGN(raw_tile, RAW_UB + r * HEAD_DIM);
+            TASSIGN(spage_tile, SCALE_UB + r * 32);
+            ND<uint8_t, 1, HEAD_DIM> t_src(t_ptr);
+            ND<uint8_t, 1, 32> s_src(s_base + s_aligned);
+            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(raw_tile, t_src);
+            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(spage_tile, s_src);
+        }
+        set_flag(PIPE_MTE2, PIPE_S, ev);
+        set_flag(PIPE_MTE2, PIPE_V, ev);
+    };
+
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+    const int half = n_active > 1 ? (n_active >> 1) : n_active;
+    if (n_active > 0)
+        issue_range(0, half, EVENT_ID1);
+    if (half < n_active)
+        issue_range(half, n_active, EVENT_ID2);
+
+    auto process_range = [&](int lo, int hi, event_t ev) __aicore__ {
+        wait_flag(PIPE_MTE2, PIPE_S, ev);
+        wait_flag(PIPE_MTE2, PIPE_V, ev);
+        for (int idx = lo; idx < hi; ++idx) {
+            const int r = active_rows[idx];
+            const int sl = scale_lanes[idx];
+            Vec<uint8_t, 1, HEAD_DIM> raw_tile;
+            Vec<uint8_t, 1, 32> spage_tile;
+            TASSIGN(raw_tile, RAW_UB + r * HEAD_DIM);
+            TASSIGN(spage_tile, SCALE_UB + r * 32);
+            decodeFeatureRowVF<decltype(raw_tile), decltype(bf_all)>(
+                bf_all.data(), raw_tile.data(), static_cast<uint16_t>(r),
+                decode_e8m0(spage_tile.GetValue(sl + 0)), decode_e8m0(spage_tile.GetValue(sl + 1)),
+                decode_e8m0(spage_tile.GetValue(sl + 2)), decode_e8m0(spage_tile.GetValue(sl + 3)),
+                decode_e8m0(spage_tile.GetValue(sl + 4)), decode_e8m0(spage_tile.GetValue(sl + 5)),
+                decode_e8m0(spage_tile.GetValue(sl + 6)), decode_e8m0(spage_tile.GetValue(sl + 7)));
+        }
+    };
+
+    if (n_active > 0)
+        process_range(0, half, EVENT_ID1);
+    if (half < n_active)
+        process_range(half, n_active, EVENT_ID2);
+
+    // Quantize all 4 [16, 64] panels directly to MXFP8 payload + MX_A_ZZ exponents (zero TMOV transpose!).
+    auto payload_gm = data<int8_t>(args, PAYLOAD);
+    auto qscales_gm = data<uint8_t>(args, Q_SCALES);
+    const int base_panel = feature * 4;
+    for (int p = 0; p < 4; ++p) {
+        Vec<BF, T_PAD, 64> panel_bf;
+        Vec<int8_t, T_PAD, 64> packed;
+        Vec<BF, 1, 32> maximum, scale;
+        Tile<TileType::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, 32, SLayout::NoneBox, 32> exponents;
+        TASSIGN(panel_bf, BF_UB + p * T_PAD * 64 * 2);
+        TASSIGN(packed, PACK_UB + p * T_PAD * 64);
+        TASSIGN(maximum, MAX_UB);
+        TASSIGN(scale, SCL_UB);
+        TASSIGN(exponents, EXP_UB + p * 32);
+        TQUANT<1, MxQuantAlg::OcpMxFp8E4M3>(packed, panel_bf, &exponents, &maximum, &scale);
+    }
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+#pragma unroll
+    for (int p = 0; p < 4; ++p) {
+        Vec<int8_t, T_PAD, 64> packed;
+        TASSIGN(packed, PACK_UB + p * T_PAD * 64);
+        ND<int8_t, T_PAD, 64, ENGRAM_K> p_dst(payload_gm + (base_panel + p) * 64);
+        TSTORE(p_dst, packed);
+    }
+    Vec<uint8_t, 1, 128> all_exp;
+    TASSIGN(all_exp, EXP_UB);
+    ND<uint8_t, 1, 128> e_dst(qscales_gm + base_panel * 32);
+    TSTORE(e_dst, all_exp);
+}
+
+// High-precision rsqrt refinement matching engram.py _engram_gate_row (eps = 1e-20).
+__simd_callee__ inline void engramInverse(vector_f32& inverse, vector_f32 variance, MaskReg all) {
+    vector_f32 one, reciprocal, root, product, factor, negative, correction, error, half;
+    vbr(one, 1.0f);
+    vdiv(reciprocal, one, variance, all, MODE_ZEROING);
+    vsqrt(root, reciprocal, all, MODE_ZEROING);
+    vmuls(product, variance, -0.5f, all, MODE_ZEROING);
+    vmul(product, product, root, all, MODE_ZEROING);
+    vbr(factor, 1.5f);
+    vmula(factor, product, root, all, MODE_ZEROING);
+    vmul(inverse, root, factor, all, MODE_ZEROING);
+    vmuls(negative, variance, -1.0f, all, MODE_ZEROING);
+    vbr(correction, 1.0f);
+    vmula(correction, negative, reciprocal, all, MODE_ZEROING);
+    vmuls(negative, inverse, -1.0f, all, MODE_ZEROING);
+    error = reciprocal;
+    vmula(error, negative, inverse, all, MODE_ZEROING);
+    vmula(correction, variance, error, all, MODE_ZEROING);
+    vmul(correction, correction, inverse, all, MODE_ZEROING);
+    vbr(half, 0.5f);
+    vmula(inverse, correction, half, all, MODE_ZEROING);
+    MaskReg inf;
+    vcmps_eq(inf, (vector_u32&)variance, 0x7f800000u, all);
+    vector_f32 zeros;
+    vbr(zeros, 0.0f);
+    vsel(inverse, zeros, inverse, inf);
+}
+
+template <class HiddenT, class KvT>
+__tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
+void engramGateRowVF(typename HiddenT::TileDType __out__ out_arg, typename HiddenT::TileDType __in__ hid_arg,
+                     typename KvT::TileDType __in__ key_arg, typename KvT::TileDType __in__ val_arg,
+                     typename HiddenT::TileDType __in__ gain_arg) {
+    auto hidden = (__ubuf__ float*)__cce_get_tile_ptr(hid_arg);
+    auto key = (__ubuf__ BF*)__cce_get_tile_ptr(key_arg);
+    auto value = (__ubuf__ BF*)__cce_get_tile_ptr(val_arg);
+    auto weight = (__ubuf__ float*)__cce_get_tile_ptr(gain_arg);
+    auto out = (__ubuf__ float*)__cce_get_tile_ptr(out_arg);
+    __VEC_SCOPE__ {
+        const MaskReg all = pset_b32(PAT_ALL);
+        vector_f32 sx, sk, dot;
+        vbr(sx, 0.0f);
+        vbr(sk, 0.0f);
+        vbr(dot, 0.0f);
+        for (uint16_t chunk = 0; chunk < static_cast<uint16_t>(D / 64); ++chunk) {
+            const uint32_t off = static_cast<uint32_t>(chunk) * 64u;
+            vector_f32 xv, kv, wv, sq, prod;
+            vector_bf16 kb;
+            vlds(xv, hidden, off, NORM);
+            vlds(kb, key, off, UNPK_B16);
+            vcvt(kv, kb, all, PART_EVEN);
+            vlds(wv, weight, off, NORM);
+            vmul(sq, xv, xv, all, MODE_ZEROING);
+            vadd(sx, sx, sq, all, MODE_ZEROING);
+            vmul(sq, kv, kv, all, MODE_ZEROING);
+            vadd(sk, sk, sq, all, MODE_ZEROING);
+            vmul(prod, xv, wv, all, MODE_ZEROING);
+            vmul(prod, prod, kv, all, MODE_ZEROING);
+            vadd(dot, dot, prod, all, MODE_ZEROING);
+        }
+        vcadd(sx, sx, all, MODE_ZEROING);
+        vcadd(sk, sk, all, MODE_ZEROING);
+        vcadd(dot, dot, all, MODE_ZEROING);
+        vdup(sx, sx, all, POS_LOWEST, MODE_ZEROING);
+        vdup(sk, sk, all, POS_LOWEST, MODE_ZEROING);
+        vdup(dot, dot, all, POS_LOWEST, MODE_ZEROING);
+
+        constexpr float D_INV = 1.0f / 5120.0f;
+        constexpr float NORM_EPS = 1.0e-20f;
+        constexpr float DOT_SCALE = 0.013975424859373686f; // 5120^-0.5
+        constexpr float CLAMP = 1.0e-6f;
+        vmuls(sx, sx, D_INV, all, MODE_ZEROING);
+        vmuls(sk, sk, D_INV, all, MODE_ZEROING);
+        vadds(sx, sx, NORM_EPS, all, MODE_ZEROING);
+        vadds(sk, sk, NORM_EPS, all, MODE_ZEROING);
+        vector_f32 x_inv, k_inv, root, neg_root, one, gate;
+        engramInverse(x_inv, sx, all);
+        engramInverse(k_inv, sk, all);
+        vmul(dot, dot, x_inv, all, MODE_ZEROING);
+        vmul(dot, dot, k_inv, all, MODE_ZEROING);
+        vmuls(dot, dot, DOT_SCALE, all, MODE_ZEROING);
+        vabs(root, dot, all);
+        vmaxs(root, root, CLAMP, all, MODE_ZEROING);
+        vsqrt(root, root, all, MODE_ZEROING);
+        MaskReg nonneg;
+        vcmps_ge(nonneg, dot, 0.0f, all);
+        vmuls(neg_root, root, -1.0f, all, MODE_ZEROING);
+        vsel(root, root, neg_root, nonneg);
+        vmuls(root, root, -1.0f, all, MODE_ZEROING);
+        vexp(root, root, all, MODE_ZEROING);
+        vadds(root, root, 1.0f, all, MODE_ZEROING);
+        vbr(one, 1.0f);
+        vdiv(gate, one, root, all, MODE_ZEROING);
+
+        for (uint16_t chunk = 0; chunk < static_cast<uint16_t>(D / 64); ++chunk) {
+            const uint32_t off = static_cast<uint32_t>(chunk) * 64u;
+            vector_f32 xv, vv, y;
+            vector_bf16 vb, rounded;
+            vlds(xv, hidden, off, NORM);
+            vlds(vb, value, off, UNPK_B16);
+            vcvt(vv, vb, all, PART_EVEN);
+            vmul(y, vv, gate, all, MODE_ZEROING);
+            vadd(y, xv, y, all, MODE_ZEROING);
+            vcvt(rounded, y, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(y, rounded, all, PART_EVEN);
+            vsts(y, out, off, NORM_B32, all);
+        }
+    }
+}
+
+__aicore__ inline void load_kv_slice_from_window(int ub_base, __gm__ BF* local_kv, __gm__ BF* window,
+                                                 int rank, int slot, int row, int global_col) {
+    // Load 5120 BF16 elements starting at global_col directly from the covering 3200-col shards.
+    // Every piece length is a multiple of 640 BF16 (1280 B = 40 x 32B aligned).
+    const int lane_rows = slot * TP_SIZE * T_PAD;
+    int rem = D;
+    int col = global_col;
+    int dst_elem = 0;
+    while (rem > 0) {
+        const int shard = col / KV_OUT_LOCAL;
+        const int off = col % KV_OUT_LOCAL;
+        const int take = (KV_OUT_LOCAL - off) < rem ? (KV_OUT_LOCAL - off) : rem;
+        __gm__ BF* src_ptr = (shard == rank)
+            ? (local_kv + row * KV_OUT_LOCAL + off)
+            : (window + (lane_rows + shard * T_PAD + row) * KV_OUT_LOCAL + off);
+        // Dispatch by the exact 640-multiple piece widths (640, 1280, 1920, 2560, 3200).
+        if (take == 3200) {
+            Vec<BF, 1, 3200> t;
+            TASSIGN(t, ub_base + dst_elem * 2);
+            ND<BF, 1, 3200> gm(src_ptr);
+            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
+        } else if (take == 2560) {
+            Vec<BF, 1, 2560> t;
+            TASSIGN(t, ub_base + dst_elem * 2);
+            ND<BF, 1, 2560> gm(src_ptr);
+            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
+        } else if (take == 1920) {
+            Vec<BF, 1, 1920> t;
+            TASSIGN(t, ub_base + dst_elem * 2);
+            ND<BF, 1, 1920> gm(src_ptr);
+            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
+        } else if (take == 1280) {
+            Vec<BF, 1, 1280> t;
+            TASSIGN(t, ub_base + dst_elem * 2);
+            ND<BF, 1, 1280> gm(src_ptr);
+            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
+        } else {
+            Vec<BF, 1, 640> t;
+            TASSIGN(t, ub_base + dst_elem * 2);
+            ND<BF, 1, 640> gm(src_ptr);
+            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
+        }
+        col += take;
+        dst_elem += take;
+        rem -= take;
+    }
+}
+
+__aicore__ inline void engram_vector(Args args, int worker) {
+    const int lane = get_sub_block_id(args);
+    const int v = worker * 2 + lane;
+    const int rank = static_cast<int>(args[RANK]);
+    const int slot = static_cast<int>(args[SLOT]);
+    const int tokens = static_cast<int>(args[TOKENS]);
+
+    // Stage 1: 24 AIVs perform pipelined remote lookup + restore + MXFP8 quantize.
+    if (v < N_HASH_COLS)
+        lookup_and_quant_feature(args, v);
+    mega_sync::aiv_signal<ENGRAM_AIV_QUANT_DONE>();
+    mega_sync::aiv_forward_to_aic<ENGRAM_AIV_QUANT_DONE, ENGRAM_LOCAL_QUANT_READY>(lane == 0);
+
+    // Stage 2: Wait for 32-Cube projection into LOCAL_KV.
+    wait_intra_block(PIPE_MTE2, ENGRAM_LOCAL_PROJ_READY);
+
+    // Stage 3A: 7 AIVs publish LOCAL_KV to peers + AtomicAdd notify; 7 observers wait on peers.
+    const int64_t sig_stride = row_stride(args, SIGNAL);
+    auto local_kv = data<BF>(args, LOCAL_KV);
+    auto window_gm = data<BF>(args, WINDOW);
+    auto signal_gm = data<int32_t>(args, SIGNAL);
+    const int lane_rows = slot * TP_SIZE * T_PAD;
+
+    if (v < TP_SIZE - 1) {
+        const int peer = v >= rank ? v + 1 : v;
+        refresh_peers(args[WIN_CTX], rank, peer);
+        refresh_peers(args[SIG_CTX], rank, peer);
+        dsb(DSB_DDR);
+        auto remote_win = peer_address(window_gm, args[WIN_CTX], peer) + (lane_rows + rank * T_PAD) * KV_OUT_LOCAL;
+        // Double-buffered 4-row chunks (4 * 3200 * 2 = 25600 B per bank).
+        constexpr int CHUNK_ROWS = 4;
+        constexpr int CHUNK_BYTES = CHUNK_ROWS * KV_OUT_LOCAL * 2;
+        const int n_chunks = (tokens + CHUNK_ROWS - 1) / CHUNK_ROWS;
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+        for (int c = 0; c < n_chunks; ++c) {
+            const int bank = c & 1;
+            const auto ev = static_cast<event_t>(bank);
+            const int r0 = c * CHUNK_ROWS;
+            const int rows = (tokens - r0) < CHUNK_ROWS ? (tokens - r0) : CHUNK_ROWS;
+            Tile<TileType::Vec, BF, CHUNK_ROWS, KV_OUT_LOCAL, BLayout::RowMajor, -1, KV_OUT_LOCAL> stage(rows);
+            TASSIGN(stage, bank * CHUNK_BYTES);
+            using Dims = Shape<1, 1, 1, -1, KV_OUT_LOCAL>;
+            using Steps = pto::Stride<CHUNK_ROWS * KV_OUT_LOCAL, CHUNK_ROWS * KV_OUT_LOCAL,
+                                      CHUNK_ROWS * KV_OUT_LOCAL, KV_OUT_LOCAL, 1>;
+            GlobalTensor<BF, Dims, Steps> src(local_kv + r0 * KV_OUT_LOCAL, Dims(1, 1, 1, rows, KV_OUT_LOCAL), Steps());
+            GlobalTensor<BF, Dims, Steps> dst(remote_win + r0 * KV_OUT_LOCAL, Dims(1, 1, 1, rows, KV_OUT_LOCAL), Steps());
+            wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+            TLOAD(stage, src);
+            set_flag(PIPE_MTE2, PIPE_MTE3, ev);
+            wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
+            TSTORE(dst, stage);
+            set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+        }
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+        dsb(DSB_DDR);
+        ND<int32_t, 1, 1, 32> remote_sig(peer_address(signal_gm, args[SIG_CTX], peer) + rank * sig_stride);
+        pto::comm::TNOTIFY(remote_sig, 1, pto::comm::NotifyOp::AtomicAdd);
+        mega_sync::aiv_signal_after_scalar<ENGRAM_AIV_GATHER_DONE, EVENT_ID6>();
+    } else if (v < 2 * (TP_SIZE - 1)) {
+        const int idx = v - (TP_SIZE - 1);
+        const int src = idx >= rank ? idx + 1 : idx;
+        ND<int32_t, 1, 1, 32> local_sig(signal_gm + src * sig_stride);
+        pto::comm::TWAIT(local_sig, slot + 1, pto::comm::WaitCmp::GE);
+        mega_sync::aiv_signal_after_scalar<ENGRAM_AIV_GATHER_DONE, EVENT_ID6>();
+    } else {
+        mega_sync::aiv_signal<ENGRAM_AIV_GATHER_DONE>();
+    }
+
+    mega_sync::aiv_wait<ENGRAM_AIV_GATHER_DONE, PIPE_S>();
+    dsb(DSB_DDR);
+    set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
+
+    // Stage 3B: All 64 AIVs gate & update up to 16 x 4 = 64 (row, stream) slices directly from WINDOW/LOCAL_KV!
+    const int row = v / HC_MULT;
+    const int stream = v % HC_MULT;
+    if (row < tokens) {
+        constexpr int HID_UB = 0;                       // 20480 B
+        constexpr int GAIN_UB = HID_UB + D * 4;         // 20480 B -> 40960
+        constexpr int KEY_UB = GAIN_UB + D * 4;         // 10240 B -> 51200
+        constexpr int VAL_UB = KEY_UB + D * 2;          // 10240 B -> 61440
+        constexpr int OUT_UB = VAL_UB + D * 2;          // 20480 B -> 81920
+        static_assert(OUT_UB + D * 4 <= 240 * 1024);
+
+        Vec<float, 1, D> hidden, gain, output;
+        Vec<BF, 1, D> key, value;
+        TASSIGN(hidden, HID_UB);
+        TASSIGN(gain, GAIN_UB);
+        TASSIGN(key, KEY_UB);
+        TASSIGN(value, VAL_UB);
+        TASSIGN(output, OUT_UB);
+
+        const int64_t x_off = (static_cast<int64_t>(row) * HC_MULT + stream) * D;
+        ND<float, 1, D> hid_gm(data<float>(args, X_HC) + x_off);
+        ND<float, 1, D> gain_gm(data<float>(args, WEIGHT) + static_cast<int64_t>(stream) * D);
+        TLOAD(hidden, hid_gm);
+        TLOAD(gain, gain_gm);
+        load_kv_slice_from_window(KEY_UB, local_kv, window_gm, rank, slot, row, stream * D);
+        load_kv_slice_from_window(VAL_UB, local_kv, window_gm, rank, slot, row, HC_MULT * D);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+
+        engramGateRowVF<decltype(hidden), decltype(key)>(
+            output.data(), hidden.data(), key.data(), value.data(), gain.data());
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+
+        ND<float, 1, D> out_gm(data<float>(args, X_HC) + x_off);
+        TSTORE(out_gm, output);
+    }
+}
+#endif
+} // namespace
+
+extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+    set_atomic_none();
+    const int worker = get_block_idx(args);
+#if defined(__DAV_CUBE__)
+    engram_cube(args, worker);
+#elif defined(__DAV_VEC__)
+    set_mask_norm();
+    set_vector_mask(-1, -1);
+    set_ctrl(sbitset0(get_ctrl(), 60));
+    engram_vector(args, worker);
+#endif
+    pipe_barrier(PIPE_ALL);
+}

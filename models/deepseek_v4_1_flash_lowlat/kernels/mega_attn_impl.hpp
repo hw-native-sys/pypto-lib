@@ -48,6 +48,8 @@ constexpr uint16_t ATTN_AIV_MERGE_DONE = 9;
 constexpr uint16_t ATTN_AIV_OA_DONE = 10;
 constexpr uint16_t ATTN_AIC_HC_DONE = 0;
 constexpr uint16_t ATTN_AIC_PARTS_DONE = 1;
+constexpr uint16_t ATTN_AIC_KV_DONE = 2;
+constexpr uint16_t ATTN_AIC_QB_DONE = 3;
 
 // Intra-block [0..15] (+16 for AIV1):
 // IDs 2 and 6 are completely unused by both gather (0,3..5,7..15) and ProjectionPipe/QBPipe (0,1 on V0).
@@ -59,6 +61,7 @@ constexpr int ATTN_LOCAL_RESIDUAL_READY = 8; // V0 -> C (HC clusters 28..31 only
 constexpr int ATTN_LOCAL_NORM_READY = 9;     // V0 -> C (Q-A/KV clusters 0..27 only)
 constexpr int ATTN_LOCAL_QKV_L1_FREE = 10;   // C -> V0 & V1 (all 32, 10 & 26)
 constexpr int ATTN_LOCAL_QBNORM_READY = 11;  // V0 -> C (all 32)
+constexpr int ATTN_LOCAL_KV_READY = 12;      // C -> V1 (workers 20..27 only, 28 on C)
 // Post-gather only (strictly after gather::finish / attend_vector drain):
 constexpr int ATTN_LOCAL_PARTS_C2V = 8;      // C -> V0 & V1 (all 32, 8 & 24, paired/direct only)
 constexpr int ATTN_LOCAL_MERGE_READY = 9;    // V0 -> C (all 32)
@@ -938,6 +941,9 @@ __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, 
     }
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    // Retire final Banks TMATMUL_MX reads of L0A/L0B before any subsequent weight_ready L0B extract.
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
 }
 
 #ifndef MEGA_PROLOG_ONLY
@@ -968,6 +974,7 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
             load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
             set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
         }
+        mega_sync::aic_wait<ATTN_AIC_QB_DONE, PIPE_MTE2>();
         mega_sync::aic_wait_aiv0<ATTN_LOCAL_QUERY_READY, PIPE_MTE2>();
         if (active)
             gather::start<staged>(args, first_partition(worker, paired) / PART_COUNT);
@@ -1003,6 +1010,10 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
     }
 
     // Phase 1. Gather L1 is free on this cluster. Load remaining O-B panels concurrently with merge.
+    // For !HasProlog K=7 (two-wave gather), wait for AIVs to finish Wave 1 gather before loading
+    // 5.2 MB of cold-HBM WOB so workers 8..31 never contend with Wave 1 AIV MTE2 KV reads.
+    if constexpr (!HasProlog && dspark::WIDTH == 7)
+        mega_sync::aic_wait_aiv0<ATTN_LOCAL_PARTS_C2V, PIPE_MTE2>();
     if (worker < 32 && !early_b) {
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
@@ -1177,6 +1188,11 @@ __aicore__ inline void vector_project(Args args, int worker, int workers) {
         wait_intra_block(PIPE_MTE3, ATTN_LOCAL_PARTS_C2V);
     mega_sync::aiv_signal<ATTN_AIV_PARTS_DONE>();
     mega_sync::aiv_wait<ATTN_AIV_PARTS_DONE, PIPE_MTE2>();
+    if constexpr (!KvReady && dspark::WIDTH == 7) {
+        // Release Cube Phase 1 WOB preload right as merge starts (after Wave 1 gather finishes).
+        if (lane == 0)
+            set_intra_block(PIPE_MTE2, ATTN_LOCAL_PARTS_C2V);
+    }
 
     // Phase 1. Merge five partitions, inverse-rotate the final strip and quantize.
     set_ctrl(sbitset1(get_ctrl(), 60));

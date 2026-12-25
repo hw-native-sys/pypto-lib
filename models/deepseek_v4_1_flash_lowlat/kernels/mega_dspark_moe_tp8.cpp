@@ -552,6 +552,9 @@ __aicore__ inline void vector_prolog(Args args, int worker, int active) {
         mega_sync::aiv_signal<MOE_AIV_ROUTE_DONE>();
         if (worker == 0) {
             mega_sync::aiv_wait<MOE_AIV_ROUTE_DONE, PIPE_MTE2>();
+            // Retire worker 0's own route_row TSTORE before compact's TEXPANDS(coeff, 0) writes UB.
+            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
             compact<DRAFT_SLOTS>(args, active);
             mega_sync::aiv_signal<MOE_AIV_PLAN_DONE>();
         } else {
@@ -596,6 +599,10 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_mask_norm();
     set_vector_mask(-1, -1);
     vector_prolog(args, worker, active);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
     set_ctrl(sbitset1(get_ctrl(), 60));
 #endif
     // MTE3 published these fields. Invalidate only the lines read by the scalar pipes.

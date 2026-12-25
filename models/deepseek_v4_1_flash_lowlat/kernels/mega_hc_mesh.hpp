@@ -400,14 +400,14 @@ __aicore__ inline void preload_hc(Args args, int split) {
 }
 
 template <int Base, int Scratch>
-__aicore__ inline void load_hc_tile(Args args, int split, int active, int kb) {
+__aicore__ inline void load_hc_tile(Args args, int split, int active, int kb, __gm__ float* residual_src) {
     int k = split * 5120 + kb * 512;
     int bank = kb & 1;
     auto event = static_cast<event_t>(bank);
     NZMat<float, 16, 512> a(active);
     TASSIGN(a, Scratch + bank * HC_INPUT_BYTES);
     wait_flag(PIPE_MTE1, PIPE_MTE2, event);
-    load_rows<float, 512, 20480>(a, data<float>(args, RESIDUAL) + k, active);
+    load_rows<float, 512, 20480>(a, residual_src + k, active);
     if constexpr (Base < 0)
         load_hc_weight(args, k, Scratch + HC_WEIGHT_BASE + bank * HC_WEIGHT_BYTES);
     set_flag(PIPE_MTE2, PIPE_MTE1, event);
@@ -415,17 +415,19 @@ __aicore__ inline void load_hc_tile(Args args, int split, int active, int kb) {
 
 template <int Base = -1, int Scratch = 0>
 __aicore__ inline void hc_slice(Args args, int split, int active, HcAcc& acc, int begin, int end,
-                                bool store_after) {
+                                bool store_after, __gm__ float* residual_src = nullptr) {
+    if (!residual_src)
+        residual_src = data<float>(args, RESIDUAL);
     auto saved = get_ctrl();
     set_ctrl(sbitset1(sbitset1(saved, 46), 47));
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID1);
-    load_hc_tile<Base, Scratch>(args, split, active, begin);
+    load_hc_tile<Base, Scratch>(args, split, active, begin, residual_src);
     for (int kb = begin; kb < end; ++kb) {
         if (kb + 1 < end)
-            load_hc_tile<Base, Scratch>(args, split, active, kb + 1);
+            load_hc_tile<Base, Scratch>(args, split, active, kb + 1, residual_src);
         int bank = kb & 1;
         auto event = static_cast<event_t>(bank);
         NZMat<float, 16, 512> a(active);
@@ -619,6 +621,10 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
             st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(flag), 0);
             mega_sync::aiv_signal_after_scalar<mega_sync::AIV_MESH_READY, EVENT_ID6>();
         } else if (strip == 14) {
+            // Drain local window TSTORE ahead of progress notify and AIV_MESH_READY.
+            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            dsb(DSB_DDR);
             // Preserve the cumulative count expected by unfused
             // exchanges. This bank cannot be reused before all seven
             // receivers have reached the barrier below.
@@ -694,6 +700,7 @@ __aicore__ inline void quantize_norm(Args args, int col, Field x, Field sx) {
     store_vec<uint8_t, 1, 64>(data<uint8_t>(args, sx) + col / 2, flat);
 }
 
+template <int EarlyBf16Flag = -1, int LocalBf16Flag = -1, int Bf16CubeEnd = 0>
 __aicore__ inline void normalize(Args args, int strip, int active, __gm__ BF* bf16) {
     int col = strip * 128;
     Vec<BF, 16, 128> source, normalized;
@@ -715,6 +722,14 @@ __aicore__ inline void normalize(Args args, int strip, int active, __gm__ BF* bf
     computed();
     if (bf16)
         store_vec<BF, 16, 128, 5120>(bf16 + col, normalized);
+    if constexpr (EarlyBf16Flag >= 0) {
+        mega_sync::aiv_signal<static_cast<uint16_t>(EarlyBf16Flag)>();
+        const int worker = strip >> 1;
+        const int lane = strip & 1;
+        mega_sync::aiv_wait<static_cast<uint16_t>(EarlyBf16Flag), PIPE_MTE3>();
+        if (lane == 0 && worker < Bf16CubeEnd)
+            set_intra_block(PIPE_MTE3, LocalBf16Flag);
+    }
     quantize_norm<5120, 25088>(args, col, X, SX);
 }
 
@@ -762,7 +777,8 @@ __aicore__ inline void packed_sinkhorn(Args args, int start, __gm__ float* next_
 // Releases RESIDUAL one-way to HC Cubes [HcStart, HcEnd) on LocalResidualFlag while AIVs immediately
 // start normalize() without waiting for cold Cube weight preloads, then releases X/SX one-way to
 // Cubes [NormCubeStart, NormCubeEnd) on LocalNormFlag.
-template <int HcStart, int HcEnd, int NormCubeStart, int NormCubeEnd, int LocalResidualFlag, int LocalNormFlag>
+template <int HcStart, int HcEnd, int NormCubeStart, int NormCubeEnd, int LocalResidualFlag, int LocalNormFlag,
+          int EarlyBf16Flag = -1, int LocalBf16Flag = -1, int Bf16CubeEnd = 0>
 __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm__ float* pre, __gm__ float* post,
                                               __gm__ float* comb, __gm__ BF* bf16 = nullptr) {
     if (v < 60) {
@@ -803,15 +819,27 @@ __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm
         mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
     }
 
-    if (v < 40)
-        normalize(args, v, active, bf16);
-    else if (v == 40)
-        compute_inv_rms(args, active);
+    if (v < 40) {
+        normalize<EarlyBf16Flag, LocalBf16Flag, Bf16CubeEnd>(args, v, active, bf16);
+    } else {
+        if constexpr (EarlyBf16Flag >= 0) {
+            mega_sync::aiv_signal<static_cast<uint16_t>(EarlyBf16Flag)>();
+            mega_sync::aiv_wait<static_cast<uint16_t>(EarlyBf16Flag), PIPE_MTE3>();
+        }
+        if (v == 40)
+            compute_inv_rms(args, active);
+    }
     mega_sync::aiv_signal<mega_sync::AIV_NORM_DONE>();
     const bool fwd_norm = lane == 0 && worker >= NormCubeStart && worker < NormCubeEnd;
     if (fwd_norm) {
         mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE3>();
         set_intra_block(PIPE_MTE3, LocalNormFlag);
+        // Retire normalize/compute_inv_rms UB reads on PIPE_V before any downstream PIPE_MTE2 load
+        // (e.g. v=40's compute_inv_rms SQ buffer [0, 20480) vs index_query Cos/Sin at [8192, 12288)).
+        if (v <= 40) {
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
+        }
     } else {
         mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE2>();
     }

@@ -137,6 +137,9 @@ __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, 
     }
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    // Retire final Banks TMATMUL_MX reads of L0A/L0B before any subsequent weight_ready L0B extract.
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
 }
 
 __aicore__ inline void cube(Args args, int worker, int workers, bool fuse_ob, OAPipe& pipe) {

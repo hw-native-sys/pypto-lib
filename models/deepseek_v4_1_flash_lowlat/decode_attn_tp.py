@@ -83,6 +83,46 @@ INDEX_TOPK = M.index_topk
 MX_GROUP = M.weight_block_size[0]
 
 
+_SWA_ATTN_SOURCE = Path(__file__).parent / "kernels" / "mega_swa_attn_tp8.cpp"
+SWA_ATTN_WORKSPACE_BYTES = 705024
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_SWA_ATTN_SOURCE, aiv_source=_SWA_ATTN_SOURCE,
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
+def mega_swa_attn_tp8(
+    x_hc: pl.Tensor,
+    pre_mix: pl.Tensor,
+    attn_norm_weight: pl.Tensor,
+    hc_attn_fn: pl.Tensor,
+    hc_attn_scale: pl.Tensor,
+    hc_attn_base: pl.Tensor,
+    wq_a: pl.Tensor,
+    wq_a_scale: pl.Tensor,
+    q_norm_weight: pl.Tensor,
+    wq_b: pl.Tensor,
+    wq_b_scale: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    attn_sink: pl.Tensor,
+    wo_a: pl.Tensor,
+    wo_a_scale: pl.Tensor,
+    wo_b: pl.Tensor,
+    wo_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    window_slots: pl.Tensor,
+    window_indices: pl.Tensor,
+    window_cache: pl.InOut[pl.Tensor],
+    out_partial: pl.Out[pl.Tensor],
+    attn_hc_mix: pl.Out[pl.Tensor],
+    workspace: pl.Out[pl.Tensor],
+    tokens: pl.Scalar[pl.INT32],
+):
+    """Run fresh TP8 128-key causal SWA attention through the O-B partial."""
+    ...
+
+
 @pl.jit.inline(auto_scope=False)
 def decode_swa(
     x_hc: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
@@ -121,8 +161,21 @@ def decode_swa(
     out_partial: pl.Tensor = None,
     out_post_mix: pl.Tensor = None,
     out_residual_mix: pl.Tensor = None,
+    fuse_swa: pl.constexpr = False,
+    attn_hc_mix: pl.Tensor = None,
 ):
     """Run one SWA attention sublayer and emit the staggered mix for the next sublayer."""
+    if fuse_swa:
+        workspace = pl.create_tensor([SWA_ATTN_WORKSPACE_BYTES], dtype=pl.UINT8)
+        with pl.spmd(32, name_hint="mega_swa_attn_tp8", sync_start=True, allow_early_resolve=True):
+            mega_swa_attn_tp8(
+                x_hc, incoming_pre_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                rope_cos, rope_sin, window_slots, window_indices, window_cache,
+                out_partial, attn_hc_mix, workspace, num_tokens,
+            )
+        return attention_hidden, attention_pre_mix
     tokens = pl.tensor.dim(x_hc, 0)
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
@@ -224,8 +277,56 @@ def decode_c2a_full(
     out_partial: pl.Tensor = None,
     out_post_mix: pl.Tensor = None,
     out_residual_mix: pl.Tensor = None,
+    fuse_source: pl.constexpr = False,
+    fuse_moe_mesh: pl.constexpr = False,
+    moe_hc_mix: pl.Tensor = None,
+    attn_hc_mix: pl.Tensor = None,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
+    if fuse_source:
+        x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
+        if fuse_moe_mesh:
+            query, index_query, index_query_scale, index_weights = _reindex_prolog(
+                output, moe_hc_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                index_wq_b, index_wq_b_scale, index_weights_proj, rope_cos, rope_sin, window_slots, window_cache,
+                mesh_window, mesh_signal, out_partial, x_hc, attn_hc_mix, rank, epoch, num_tokens,
+                x_norm_out=x_norm, do_mesh=True,
+            )
+        else:
+            query, index_query, index_query_scale, index_weights = _reindex_prolog(
+                x_hc, pre_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                index_wq_b, index_wq_b_scale, index_weights_proj, rope_cos, rope_sin, window_slots, window_cache,
+                mesh_window, mesh_signal, out_partial, x_hc, attn_hc_mix, rank, epoch, num_tokens,
+                x_norm_out=x_norm, do_mesh=False,
+            )
+        _source_compress_index(
+            x_norm, compressor_wkv, compressor_wgate, compressor_norm_weight,
+            index_wk, index_norm_weight, compressed_rope_cos, compressed_rope_sin,
+            compressed_slots, query_start_loc, position_ids, token_to_req_indices,
+            state_block_table, compressed_cache, state_cache, index_cache, index_cache_scale,
+            num_tokens, is_c2a=1,
+        )
+        metadata = prepare_score_metadata(token_to_req_indices, compressed_lens, num_tokens)
+        select_qli(
+            index_query, index_query_scale, index_weights,
+            index_cache, index_cache_scale, index_block_table, token_to_req_indices, compressed_lens, metadata,
+            topk_indices, topk_indices, compressed_lens,
+            num_tokens, False, False, force_select=True,
+        )
+        post_mix = out_post_mix
+        residual_mix = out_residual_mix
+        attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+        mega_sparse_attn_o_proj_hc_post(
+            query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink, attn_out,
+            wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+            x_hc, post_mix, residual_mix, output, num_tokens,
+            mesh_window, mesh_signal, rank, epoch, T,
+            next_pre_mix, moe_collapsed, moe_sq, active_only=True, compressed_keys=INDEX_TOPK,
+            skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
+        )
+        return output, next_pre_mix
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
@@ -351,8 +452,57 @@ def decode_c1a_full(
     out_partial: pl.Tensor = None,
     out_post_mix: pl.Tensor = None,
     out_residual_mix: pl.Tensor = None,
+    fuse_source: pl.constexpr = False,
+    fuse_moe_mesh: pl.constexpr = False,
+    moe_hc_mix: pl.Tensor = None,
+    attn_hc_mix: pl.Tensor = None,
 ):
     tokens = pl.tensor.dim(x_hc, 0)
+    if fuse_source:
+        x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
+        if fuse_moe_mesh:
+            query, index_query, index_query_scale, index_weights = _reindex_prolog(
+                output, moe_hc_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                index_wq_b, index_wq_b_scale, index_weights_proj, rope_cos, rope_sin, window_slots, window_cache,
+                mesh_window, mesh_signal, out_partial, x_hc, attn_hc_mix, rank, epoch, num_tokens,
+                x_norm_out=x_norm, do_mesh=True,
+            )
+        else:
+            query, index_query, index_query_scale, index_weights = _reindex_prolog(
+                x_hc, pre_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                index_wq_b, index_wq_b_scale, index_weights_proj, rope_cos, rope_sin, window_slots, window_cache,
+                mesh_window, mesh_signal, out_partial, x_hc, attn_hc_mix, rank, epoch, num_tokens,
+                x_norm_out=x_norm, do_mesh=False,
+            )
+        dummy_state = pl.create_tensor([1, STATE_CAPACITY, STATE_WIDTH], dtype=pl.FP32)
+        _source_compress_index(
+            x_norm, compressor_wkv, compressor_wkv, compressor_norm_weight,
+            index_wk, index_norm_weight, compressed_rope_cos, compressed_rope_sin,
+            compressed_slots, request_ids, request_ids, request_ids,
+            request_ids, compressed_cache, dummy_state, index_cache, index_cache_scale,
+            num_tokens, is_c2a=0,
+        )
+        metadata = prepare_score_metadata(request_ids, compressed_lens, num_tokens)
+        select_qli(
+            index_query, index_query_scale, index_weights,
+            index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens, metadata,
+            topk_indices, pool_block_ids, pool_block_counts,
+            num_tokens, True, False, force_select=True,
+        )
+        post_mix = out_post_mix
+        residual_mix = out_residual_mix
+        attn_out = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
+        mega_sparse_attn_o_proj_hc_post(
+            query, window_indices, window_cache, topk_indices, compressed_cache, attn_sink, attn_out,
+            wo_a, wo_a_scale, wo_b, wo_b_scale, rope_cos, rope_sin,
+            x_hc, post_mix, residual_mix, output, num_tokens,
+            mesh_window, mesh_signal, rank, epoch, T,
+            next_pre_mix, moe_collapsed, moe_sq, active_only=True, compressed_keys=INDEX_TOPK,
+            skip_mesh=skip_mesh, out_partial=out_partial, out_post_mix=out_post_mix, out_residual_mix=out_residual_mix,
+        )
+        return output
     partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)
     x_norm = pl.create_tensor([tokens, D], dtype=pl.BF16)
     proj_payload, proj_scales, inv_rms = attention_norm_quant(
@@ -401,7 +551,7 @@ def decode_c1a_full(
         index_query, index_query_scale, index_weights,
         index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens, metadata,
         topk_indices, pool_block_ids, pool_block_counts,
-        num_tokens, True, False,
+        num_tokens, True, False, force_select=False,
     )
     if FUSE_QB_TOPK:
         query_topk(
@@ -434,7 +584,75 @@ def decode_c1a_full(
 
 
 _MESH_INDEX_SOURCE = Path(__file__).parent / "kernels" / "mega_mesh_index_prolog_tp8.cpp"
-MESH_INDEX_WORKSPACE_BYTES = 522240
+MESH_INDEX_WORKSPACE_BYTES = 358400
+_SOURCE_COMPRESS_SOURCE = Path(__file__).parent / "kernels" / "mega_source_compress_index_tp8.cpp"
+SOURCE_COMPRESS_WORKSPACE_BYTES = 86528
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_SOURCE_COMPRESS_SOURCE, aiv_source=_SOURCE_COMPRESS_SOURCE,
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
+def mega_source_compress_index_tp8(
+    x_norm: pl.Tensor,
+    compressor_wkv: pl.Tensor,
+    compressor_wgate: pl.Tensor,
+    compressor_norm_weight: pl.Tensor,
+    index_wk: pl.Tensor,
+    index_norm_weight: pl.Tensor,
+    compressed_rope_cos: pl.Tensor,
+    compressed_rope_sin: pl.Tensor,
+    compressed_slots: pl.Tensor,
+    query_start_loc: pl.Tensor,
+    position_ids: pl.Tensor,
+    request_ids: pl.Tensor,
+    state_block_table: pl.Tensor,
+    compressed_cache: pl.InOut[pl.Tensor],
+    state_cache: pl.InOut[pl.Tensor],
+    index_cache: pl.InOut[pl.Tensor],
+    index_cache_scale: pl.InOut[pl.Tensor],
+    workspace: pl.Out[pl.Tensor],
+    tokens: pl.Scalar[pl.INT32],
+    state_blocks: pl.Scalar[pl.INT32],
+    is_c2a: pl.Scalar[pl.INT32],
+):
+    """Run fused source compressor projection, cache publish, and index key projection/publish."""
+    ...
+
+
+@pl.jit.inline(auto_scope=False)
+def _source_compress_index(
+    x_norm: pl.Tensor,
+    compressor_wkv: pl.Tensor,
+    compressor_wgate: pl.Tensor,
+    compressor_norm_weight: pl.Tensor,
+    index_wk: pl.Tensor,
+    index_norm_weight: pl.Tensor,
+    compressed_rope_cos: pl.Tensor,
+    compressed_rope_sin: pl.Tensor,
+    compressed_slots: pl.Tensor,
+    query_start_loc: pl.Tensor,
+    position_ids: pl.Tensor,
+    request_ids: pl.Tensor,
+    state_block_table: pl.Tensor,
+    compressed_cache: pl.Tensor,
+    state_cache: pl.Tensor,
+    index_cache: pl.Tensor,
+    index_cache_scale: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    is_c2a: pl.constexpr = 1,
+):
+    workspace = pl.create_tensor([SOURCE_COMPRESS_WORKSPACE_BYTES], dtype=pl.UINT8)
+    if is_c2a:
+        state_blocks = pl.cast(pl.tensor.dim(state_cache, 0), pl.INT32)
+    else:
+        state_blocks = pl.cast(0, pl.INT32)
+    with pl.spmd(32, name_hint="mega_source_compress_index_tp8", sync_start=True, allow_early_resolve=True):
+        mega_source_compress_index_tp8(
+            x_norm, compressor_wkv, compressor_wgate, compressor_norm_weight,
+            index_wk, index_norm_weight, compressed_rope_cos, compressed_rope_sin,
+            compressed_slots, query_start_loc, position_ids, request_ids,
+            state_block_table, compressed_cache, state_cache, index_cache, index_cache_scale,
+            workspace, num_tokens, state_blocks, pl.cast(is_c2a, pl.INT32),
+        )
 
 
 @pl.jit.extern(core_type="mixed", aic_source=_MESH_INDEX_SOURCE, aiv_source=_MESH_INDEX_SOURCE,
@@ -471,13 +689,15 @@ def mega_mesh_index_prolog_tp8(
     index_weights: pl.Out[pl.Tensor],
     attn_hc_mix: pl.Out[pl.Tensor],
     workspace: pl.Out[pl.Tensor],
+    x_norm_out: pl.Out[pl.Tensor],
     win_ctx: pl.Scalar[pl.INT64],
     sig_ctx: pl.Scalar[pl.INT64],
     rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
     tokens: pl.Scalar[pl.INT32],
+    do_mesh: pl.Scalar[pl.INT32],
 ):
-    """Reduce the previous MoE partial and project C1A attention and index queries."""
+    """Reduce the previous MoE partial and project attention and index queries."""
     ...
 
 
@@ -492,6 +712,7 @@ def _reindex_prolog(
     mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
     out_partial: pl.Tensor, x_hc: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32], attn_hc_mix: pl.Tensor,
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32], num_tokens: pl.Scalar[pl.INT32],
+    x_norm_out: pl.Tensor, do_mesh: pl.constexpr = True,
 ) -> tuple[
     pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16],
     pl.Tensor[[T_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
@@ -508,14 +729,18 @@ def _reindex_prolog(
     sig_ctx = pld.get_comm_ctx(mesh_signal)
     local_window, local_signal = mesh_local_buffers(mesh_window, mesh_signal)
     moe_epoch = pl.cast(epoch - 1, pl.INT32)
+    if do_mesh:
+        do_mesh_i32 = pl.cast(1, pl.INT32)
+    else:
+        do_mesh_i32 = pl.cast(0, pl.INT32)
     with pl.spmd(32, name_hint="mega_mesh_index_prolog_tp8", sync_start=True, allow_early_resolve=True):
         mega_mesh_index_prolog_tp8(
             attention_hidden, moe_hc_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
             wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
             index_wq_b, index_wq_b_scale, index_weights_proj, rope_cos, rope_sin, window_slots,
             window_cache, local_window, local_signal, out_partial, x_hc,
-            query, index_query, index_query_scale, index_weights, attn_hc_mix, workspace,
-            win_ctx, sig_ctx, rank, moe_epoch, num_tokens,
+            query, index_query, index_query_scale, index_weights, attn_hc_mix, workspace, x_norm_out,
+            win_ctx, sig_ctx, rank, moe_epoch, num_tokens, do_mesh_i32,
         )
     return query, index_query, index_query_scale, index_weights
 
@@ -597,11 +822,13 @@ def decode_c1a_reindex(
         )
 
     if fuse_moe_mesh:
+        x_norm_unused = pl.create_tensor([tokens, D], dtype=pl.BF16)
         query, index_query, index_query_scale, index_weights = _reindex_prolog(
             output, moe_hc_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
             wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
             index_wq_b, index_wq_b_scale, index_weights_proj, rope_cos, rope_sin, window_slots, window_cache,
             mesh_window, mesh_signal, out_partial, x_hc, attn_hc_mix, rank, epoch, num_tokens,
+            x_norm_out=x_norm_unused, do_mesh=True,
         )
         post_mix = out_post_mix
         residual_mix = out_residual_mix

@@ -17,11 +17,11 @@ enum Arg {
     WQA, SQA, Q_NORM, WQB, SQB, WKV, SKV, KV_NORM,
     INDEX_WQB, INDEX_SQB, INDEX_W, COSINE, SINE, WINDOW_SLOTS,
     WINDOW, MESH_WINDOW, MESH_SIGNAL, OUT, RESIDUAL,
-    QUERY, INDEX_QUERY, INDEX_QUERY_SCALE, INDEX_WEIGHTS, HC_MIX, WORKSPACE,
-    WIN_CTX, SIG_CTX, RANK, EPOCH, TOKENS
+    QUERY, INDEX_QUERY, INDEX_QUERY_SCALE, INDEX_WEIGHTS, HC_MIX, WORKSPACE, X_NORM_OUT,
+    WIN_CTX, SIG_CTX, RANK, EPOCH, TOKENS, DO_MESH
 };
-static_assert(WINDOW == 20 && OUT == 23 && RESIDUAL == 24 && QUERY == 25 && WORKSPACE == 30);
-static_assert(WIN_CTX == 31 && SIG_CTX == 32 && RANK == 33 && EPOCH == 34 && TOKENS == 35);
+static_assert(WINDOW == 20 && OUT == 23 && RESIDUAL == 24 && QUERY == 25 && WORKSPACE == 30 && X_NORM_OUT == 31);
+static_assert(WIN_CTX == 32 && SIG_CTX == 33 && RANK == 34 && EPOCH == 35 && TOKENS == 36 && DO_MESH == 37);
 constexpr int MAX_T = dspark::WIDTH + 1;
 static_assert(MAX_T <= 8);
 constexpr int aligned(int bytes) { return (bytes + 511) & ~511; }
@@ -36,11 +36,10 @@ enum Field {
     QB_X = Q_SQ + aligned(20 * 16 * 4),
     QB_SX = QB_X + 16 * 1280,
     KV_PROJ = QB_SX + aligned(16 * 40),
-    X_NORM = KV_PROJ + 16 * 512 * 2,
-    MIXES = X_NORM + 16 * 5120 * 2
+    MIXES = KV_PROJ + 16 * 512 * 2
 };
-static_assert(X_NORM == 349696 && MIXES == 513536);
-static_assert(MIXES + 64 * 32 * 4 + 512 == 522240);
+static_assert(MIXES == 349696);
+static_assert(MIXES + 64 * 32 * 4 + 512 == 358400);
 } // namespace
 
 #define MEGA_PROLOG_ONLY
@@ -175,7 +174,7 @@ __aicore__ inline void index_weight(Args args, int tile) {
     NZMat<BF, 16, Dim> x(16);
     TASSIGN(x, 0);
     TASSIGN(w, B);
-    ND<BF, 16, Dim> source(data<BF>(args, X_NORM));
+    ND<BF, 16, Dim> source(data<BF>(args, X_NORM_OUT));
     GlobalTensor<BF, Shape<1, 1, Dim / 16, 16, 16>,
                  pto::Stride<Dim * 32, Dim * 16, 256, 16, 1>, Layout::NZ> weight(
         data<BF>(args, INDEX_W) + tile * Dim * Cols);
@@ -210,6 +209,9 @@ __aicore__ inline void index_weight(Args args, int tile) {
     }
     set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
     wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    // Retire final TMATMUL reads of L0A/L0B before subsequent Q-B / Index Q-B extracts.
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
     Acc<64> parts;
     Vec<float, 16, 64> dst;
     TASSIGN(parts, 0);
@@ -542,12 +544,241 @@ __aicore__ inline void index_query(Args args, int head, int active) {
     }
 }
 
+template <class Streams, class Mix, class Row>
+__tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
+void collapseFreshVF(typename Row::TileDType __out__ collapsed, typename Streams::TileDType __in__ streams,
+                     typename Mix::TileDType __in__ pre) {
+    auto x = (__ubuf__ float*)__cce_get_tile_ptr(streams);
+    auto weights = (__ubuf__ float*)__cce_get_tile_ptr(pre);
+    auto dst = (__ubuf__ float*)__cce_get_tile_ptr(collapsed);
+    __VEC_SCOPE__ {
+        MaskReg all = pset_b32(PAT_ALL);
+        vector_f32 weight[4];
+#pragma unroll
+        for (uint16_t h = 0; h < 4; ++h)
+            vlds(weight[h], weights, h, BRC_B32);
+        for (uint16_t chunk = 0; chunk < 80; ++chunk) {
+            vector_f32 combined;
+#pragma unroll
+            for (uint16_t h = 0; h < 4; ++h) {
+                vector_f32 value, product;
+                vlds(value, x, h * 5120 + chunk * 64, NORM);
+                vmul(product, value, weight[h], all, MODE_ZEROING);
+                if (h == 0)
+                    combined = product;
+                else
+                    vadd(combined, combined, product, all, MODE_ZEROING);
+            }
+            vector_bf16 rounded;
+            vcvt(rounded, combined, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vcvt(combined, rounded, all, PART_EVEN);
+            vsts(combined, dst, chunk * 64, NORM_B32, all);
+        }
+    }
+}
+
+template <class Row, class Output>
+__tf__ PTO_INTERNAL OP_NAME(TCVT) OP_TYPE(element_wise)
+void freshNormVF(typename Output::TileDType __out__ normalized, typename Row::TileDType __in__ collapsed,
+                 typename Row::TileDType __in__ squares, typename Output::TileDType __in__ gamma) {
+    auto src = (__ubuf__ float*)__cce_get_tile_ptr(collapsed);
+    auto folded = (__ubuf__ float*)__cce_get_tile_ptr(squares);
+    auto gain = (__ubuf__ BF*)__cce_get_tile_ptr(gamma);
+    auto dst = (__ubuf__ BF*)__cce_get_tile_ptr(normalized);
+    __VEC_SCOPE__ {
+        MaskReg all = pset_b32(PAT_ALL);
+        vector_u32 lane;
+        vci((vector_s32&)lane, 0, INC_ORDER);
+        vector_f32 partials, total, inverse;
+        vbr(partials, 0.0f);
+        for (uint16_t chunk = 0; chunk < 64; ++chunk) {
+            vector_f32 square, partial;
+            MaskReg slot;
+            vlds(square, folded, chunk * 64, NORM);
+            vcadd(partial, square, all, MODE_ZEROING);
+            vdup(partial, partial, all, POS_LOWEST, MODE_ZEROING);
+            vcmps_eq(slot, lane, uint32_t(chunk), all);
+            vsel(partials, partial, partials, slot);
+        }
+        vcadd(total, partials, all, MODE_ZEROING);
+        vdup(total, total, all, POS_LOWEST, MODE_ZEROING);
+        vmuls(total, total, 1.0f / 5120, all, MODE_ZEROING);
+        vadds(total, total, 1.e-6f, all, MODE_ZEROING);
+        windowInverse(inverse, total, all);
+        for (uint16_t chunk = 0; chunk < 80; ++chunk) {
+            vector_f32 value, g;
+            vector_bf16 weight, rounded;
+            vlds(value, src, chunk * 64, NORM);
+            vlds(weight, gain, chunk * 64, UNPK_B16);
+            vcvt(g, weight, all, PART_EVEN);
+            vmul(value, value, inverse, all, MODE_ZEROING);
+            vmul(value, value, g, all, MODE_ZEROING);
+            vcvt(rounded, value, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vsts(rounded, dst, chunk * 64, PK_B32, all);
+        }
+    }
+}
+
+__aicore__ inline void fresh_head_norm(Args args, int row, __gm__ float* pre) {
+    Vec<float, 4, 5120> streams;
+    Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, 4> mix;
+    Vec<BF, 1, 5120> gamma, normalized;
+    Vec<float, 1, 5120> collapsed, squares;
+    Vec<float, 1, 1024> leading, trailing;
+    constexpr int gammaBase = 4 * 5120 * 4;
+    constexpr int rowBase = gammaBase + 5120 * 2;
+    constexpr int squareBase = rowBase + 5120 * 4;
+    constexpr int normBase = squareBase + 5120 * 4;
+    constexpr int mixBase = normBase + 5120 * 2;
+    load_vec<float, 4, 5120>(streams, 0, data<float>(args, RESIDUAL) + row * 20480);
+    load_vec<float, 1, 4>(mix, mixBase, pre + row * 4);
+    load_vec<BF, 1, 5120>(gamma, gammaBase, data<BF>(args, NORM_WEIGHT));
+    TASSIGN(collapsed, rowBase);
+    TASSIGN(squares, squareBase);
+    TASSIGN(leading, squareBase);
+    TASSIGN(trailing, squareBase + 4096 * 4);
+    TASSIGN(normalized, normBase);
+    loaded();
+    collapseFreshVF<decltype(streams), decltype(mix), decltype(collapsed)>(
+        collapsed.data(), streams.data(), mix.data());
+    TMUL(squares, collapsed, collapsed);
+    TADD(leading, leading, trailing);
+    freshNormVF<decltype(collapsed), decltype(normalized)>(
+        normalized.data(), collapsed.data(), squares.data(), gamma.data());
+    computed();
+    store_vec<BF, 1, 5120>(data<BF>(args, X_NORM_OUT) + row * 5120, normalized);
+}
+
+__aicore__ inline void fresh_hc_sq(Args args, int tile) {
+    const int offset = tile * 1024;
+    Vec<float, 8, 1024> streams, squares, tmp;
+    Tile<TileType::Vec, float, 8, 1, BLayout::ColMajor> sums;
+    Vec<float, 1, 8> flat;
+    constexpr int bytes = 8 * 1024 * 4;
+    load_vec<float, 8, 1024, 20480>(streams, 0, data<float>(args, RESIDUAL) + offset);
+    TASSIGN(squares, bytes);
+    TASSIGN(tmp, 2 * bytes);
+    TASSIGN(sums, 3 * bytes);
+    TASSIGN(flat, 3 * bytes);
+    loaded();
+    TMUL(squares, streams, streams);
+    TROWSUM(sums, squares, tmp);
+    computed();
+    store_vec<float, 1, 8>(data<float>(args, SQ) + tile * 8, flat);
+}
+
+template <class Sums, class Variance>
+__tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
+void freshVarianceVF(typename Variance::TileDType __out__ variance, typename Sums::TileDType __in__ sums) {
+    auto src = (__ubuf__ float*)__cce_get_tile_ptr(sums);
+    auto dst = (__ubuf__ float*)__cce_get_tile_ptr(variance);
+    __VEC_SCOPE__ {
+        MaskReg rows = pset_b32(PAT_VL8);
+        vector_f32 total;
+        vbr(total, 0.0f);
+        for (uint16_t kb = 0; kb < 20; ++kb) {
+            vector_f32 part;
+            vlds(part, src, kb * 8, NORM);
+            vadd(total, total, part, rows, MODE_ZEROING);
+        }
+        vmuls(total, total, 1.0f / 20480, rows, MODE_ZEROING);
+        vadds(total, total, 1.e-6f, rows, MODE_ZEROING);
+        vsts(total, dst, 0, NORM_B32, rows);
+    }
+}
+
+__aicore__ inline void fresh_inv_rms(Args args, int active) {
+    Vec<float, 20, 8> sums;
+    Vec<float, 1, 8> variance, tmp;
+    Vec<float, 1, 16> padded;
+    TASSIGN(padded, 1536);
+    TEXPANDS(padded, 1000.0f);
+    if (active > 0) {
+        load_vec<float, 20, 8>(sums, 0, data<float>(args, SQ));
+        TASSIGN(variance, 1024);
+        TASSIGN(tmp, 1280);
+        loaded();
+        freshVarianceVF<decltype(sums), decltype(variance)>(variance.data(), sums.data());
+        Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, -1> live(active), inverse(active);
+        TASSIGN(live, 1024);
+        TASSIGN(inverse, 1536);
+        TRSQRT<RsqrtAlgorithm::HIGH_PRECISION>(inverse, live, tmp);
+    }
+    computed();
+    store_vec<float, 1, 16>(data<float>(args, INV_RMS), padded);
+}
+
+__aicore__ inline void fresh_normalize_tickets(Args args, int v, int active, __gm__ float* pre) {
+    if (v < active) {
+        fresh_head_norm(args, v, pre);
+    } else if (v < 16) {
+        Vec<BF, 1, 5120> zero;
+        TASSIGN(zero, 0);
+        TEXPANDS(zero, BF(0));
+        computed();
+        store_vec<BF, 1, 5120>(data<BF>(args, X_NORM_OUT) + v * 5120, zero);
+    } else if (v < 36) {
+        fresh_hc_sq(args, v - 16);
+    } else if (v >= 60) {
+        Vec<float, 16, 32> zero;
+        TASSIGN(zero, 0);
+        TEXPANDS(zero, 0.0f);
+        computed();
+        store_vec<float, 16, 32>(data<float>(args, MIXES) + (v - 60) * 512, zero);
+    }
+    mega_sync::aiv_signal<mega_sync::AIV_MESH_DONE>();
+    const int worker = v >> 1;
+    const int lane = v & 1;
+    const bool fwd_hc = lane == 0 && worker >= 28 && worker < 32;
+    if (fwd_hc) {
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
+        set_intra_block(PIPE_MTE3, ATTN_LOCAL_RESIDUAL_READY);
+    } else if (v <= 40) {
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE2>();
+    } else {
+        mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
+    }
+
+    if (v < 40) {
+        const int col = v * 128;
+        Tile<TileType::Vec, BF, 16, 128, BLayout::RowMajor, -1, 128> source(active);
+        Tile<TileType::Vec, BF, 16, 128, BLayout::RowMajor, 16, 128, SLayout::NoneBox, 512,
+             PadValue::Zero> padded;
+        TASSIGN(source, 0);
+        TASSIGN(padded, 0);
+        if (active > 0)
+            load_rows<BF, 128, 5120>(source, data<BF>(args, X_NORM_OUT) + col, active);
+        loaded();
+        TFILLPAD<TFillPadMode::InPlace>(padded, source);
+        quantize_norm<5120, 0>(args, col, X, SX);
+    } else if (v == 40) {
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        fresh_inv_rms(args, active);
+    }
+    mega_sync::aiv_signal<mega_sync::AIV_NORM_DONE>();
+    const bool fwd_norm = lane == 0 && worker < 28;
+    if (fwd_norm) {
+        mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE3>();
+        set_intra_block(PIPE_MTE3, ATTN_LOCAL_NORM_READY);
+        if (v <= 40) {
+            set_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
+            wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
+        }
+    } else {
+        mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE2>();
+    }
+}
+
 __aicore__ inline void prolog_vector(Args args, int worker, int active) {
     const int lane = get_sub_block_id(args);
     const int v = worker * 2 + lane;
     auto mix = data<float>(args, MOE_MIX);
-    mesh_normalize_tickets<28, 32, 0, 28, ATTN_LOCAL_RESIDUAL_READY, ATTN_LOCAL_NORM_READY>(
-        args, v, active, mix, mix + 64, mix + 128, data<BF>(args, X_NORM));
+    if (args[DO_MESH])
+        mesh_normalize_tickets<28, 32, 0, 28, ATTN_LOCAL_RESIDUAL_READY, ATTN_LOCAL_NORM_READY>(
+            args, v, active, mix, mix + 64, mix + 128, data<BF>(args, X_NORM_OUT));
+    else
+        fresh_normalize_tickets(args, v, active, mix);
 
     // Separate Q-A (workers 0..19) and KV (workers 20..27) publication; reduce_weight writes only
     // kernel output INDEX_WEIGHTS so it pre-arrives both QA and KV completions.
@@ -597,6 +828,12 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
     if (worker < 16) {
         attention_query(args, v);
     } else {
+        // Retire prior PIPE_V (compute_inv_rms, normalize, store_qkv, reduce_weight) before
+        // PIPE_S flips CTRL[60] and before index_query's PIPE_MTE2 loads Cos/Sin into UB [8192, 12288).
+        set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+        wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
+        set_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
         set_ctrl(sbitset1(get_ctrl(), 60));
         index_query(args, v - 32, active);
     }
@@ -619,6 +856,8 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, 60));
     prolog_vector(args, worker, active);
+    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
     set_ctrl(saved);
 #endif
     pipe_barrier(PIPE_ALL);

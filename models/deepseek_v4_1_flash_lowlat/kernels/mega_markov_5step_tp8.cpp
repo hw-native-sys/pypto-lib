@@ -215,7 +215,6 @@ __aicore__ inline void cube(Args args, int worker, int rank) {
                 mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE, PIPE_S>();
             else
                 mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE + 1, PIPE_S>();
-            dsb(DSB_DDR);
         }
     }
     set_ctrl(saved);
@@ -677,22 +676,60 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                 scratch->selected[step].token = sample_step(args, step, draw);
                 flush_line(&scratch->selected[step]);
             }
-        } else if (lane == 1 && worker == 2 * (TP - 1)) {
-            // Overlap each greedy step's confidence dot product with cross-rank max exchange.
-            store_confidence(args, scratch, step);
-        }
-
-        // Order all step MTE3 stores (send_exp_row) and scalar updates (selected/confidence),
-        // then forward one-way to Cube only when another step follows.
-        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-        const bool forward_cube = lane == 0 && step + 1 < STEPS;
-        if (even) {
-            mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE>();
-            mega_sync::aiv_forward_to_aic_scalar<MARKOV_AIV_STEP_BASE, MARKOV_LOCAL_STEP_BASE>(forward_cube);
+            // Only id == 0 wrote selected[step] via scalar; all other AIVs signal directly on PIPE_MTE3
+            // (ordering prior send_exp_row MTE3 stores) and forward to Cube without 64-way PIPE_S/DDR stalls.
+            const bool forward_cube = lane == 0 && step + 1 < STEPS;
+            const bool need_scalar_wait = step == STEPS - 1 || (lane == 1 && worker == 2 * (TP - 1));
+            if (even) {
+                if (id == 0)
+                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE>();
+                else
+                    mega_sync::aiv_signal<MARKOV_AIV_STEP_BASE>();
+                if (need_scalar_wait) {
+                    mega_sync::aiv_wait<MARKOV_AIV_STEP_BASE, PIPE_S>();
+                    dsb(DSB_DDR);
+                } else {
+                    mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE, MARKOV_LOCAL_STEP_BASE>(forward_cube);
+                }
+            } else {
+                if (id == 0)
+                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE + 1>();
+                else
+                    mega_sync::aiv_signal<MARKOV_AIV_STEP_BASE + 1>();
+                if (need_scalar_wait) {
+                    mega_sync::aiv_wait<MARKOV_AIV_STEP_BASE + 1, PIPE_S>();
+                    dsb(DSB_DDR);
+                } else {
+                    mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE + 1, MARKOV_LOCAL_STEP_BASE + 1>(forward_cube);
+                }
+            }
         } else {
-            mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE + 1>();
-            mega_sync::aiv_forward_to_aic_scalar<MARKOV_AIV_STEP_BASE + 1, MARKOV_LOCAL_STEP_BASE + 1>(forward_cube);
+            // Greedy mode: only id == 0 wrote selected[step]. Lane 1 pre-arrives MARKOV_AIV_STEP_BASE
+            // ahead of store_confidence(step) so confidence never blocks Cube from starting step + 1.
+            const bool forward_cube = lane == 0 && step + 1 < STEPS;
+            if (even) {
+                if (id == 0)
+                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE>();
+                else
+                    mega_sync::aiv_signal<MARKOV_AIV_STEP_BASE>();
+                if (lane == 1 && worker == 2 * (TP - 1)) {
+                    store_confidence(args, scratch, step);
+                    mega_sync::aiv_wait<MARKOV_AIV_STEP_BASE, PIPE_S>();
+                } else {
+                    mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE, MARKOV_LOCAL_STEP_BASE>(forward_cube);
+                }
+            } else {
+                if (id == 0)
+                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE + 1>();
+                else
+                    mega_sync::aiv_signal<MARKOV_AIV_STEP_BASE + 1>();
+                if (lane == 1 && worker == 2 * (TP - 1)) {
+                    store_confidence(args, scratch, step);
+                    mega_sync::aiv_wait<MARKOV_AIV_STEP_BASE + 1, PIPE_S>();
+                } else {
+                    mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE + 1, MARKOV_LOCAL_STEP_BASE + 1>(forward_cube);
+                }
+            }
         }
     }
 
