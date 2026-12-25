@@ -36,7 +36,10 @@ has zero warmup steps. The publisher checks the dedicated snapshot ID and
 all eight answers independently of the two warmed timing captures.
 
 The [DeepInfer references](baselines/deepinfer.md) are verified independently.
-The Host baseline comes from three continuous return windows per batch.
+The Host baseline uses DeepInfer's native zero-overhead scheduling in
+the completion engine. Each batch has three continuous return windows,
+including the final drain. The loader checks per-rank submission order
+against the preceding result on all twelve transitions per window.
 The Device baseline preserves the original unpaced measurements. Each
 table uses its own clock for latency and rates. A Device advantage need
 not imply higher continuous output. Each group has a report, a terminal

@@ -35,7 +35,7 @@ class DeepInferTests(unittest.TestCase):
         self.assertTrue(all(set(row) == {"device_ms", "host_ms"} for row in rows.values()))
         self.assertEqual(
             [row["host_ms"] for row in rows.values()],
-            [18.0070469, 21.1562764, 27.9927225, 44.8723857, 75.9472773, 112.4370514],
+            [12.3038393, 13.158347, 16.510165, 24.5863729, 44.2068557, 82.2428994],
         )
         self.assertEqual(
             [row["device_ms"] for row in rows.values()],
@@ -66,6 +66,35 @@ class DeepInferTests(unittest.TestCase):
             means.append(sum(t - returns[i] for i, t in enumerate(returns[1:])) / 10_000_000)
         self.assertEqual(deepinfer.load(self.versions)[128]["host_ms"], median(means))
         self.assertNotEqual(min(means), median(means))
+
+    def test_require_forward_before_previous_result_for_each_rank(self):
+        files = deepinfer.files()
+        rows = list(csv.DictReader(io.StringIO(files["deepinfer-host.csv"])))
+        for rank in (0, 7):
+            for step in (1, 12):
+                with self.subTest(rank=rank, step=step):
+                    changed = rows.copy()
+                    changed[step] = dict(rows[step])
+                    changed[step][f"r{rank}_forward_ns"] = rows[step - 1][f"r{rank}_ns"]
+                    buf = io.StringIO()
+                    writer = csv.DictWriter(buf, fieldnames=rows[0].keys())
+                    writer.writeheader()
+                    writer.writerows(changed)
+                    with patch.object(deepinfer, "files", return_value={**files, "deepinfer-host.csv": buf.getvalue()}):
+                        with self.assertRaisesRegex(ValueError, "missing ZOS overlap"):
+                            deepinfer.load(self.versions)
+
+    def test_serial_control_rejects_early_submission(self):
+        files = deepinfer.files()
+        rows = list(csv.DictReader(io.StringIO(files["deepinfer-host.csv"])))
+        rows[3]["serial_r1_forward_ns"] = rows[2]["serial_r1_ns"]
+        buf = io.StringIO()
+        writer = csv.DictWriter(buf, fieldnames=rows[0].keys())
+        writer.writeheader()
+        writer.writerows(rows)
+        with patch.object(deepinfer, "files", return_value={**files, "deepinfer-host.csv": buf.getvalue()}):
+            with self.assertRaisesRegex(ValueError, "serial control overlaps"):
+                deepinfer.load(self.versions)
 
     def test_device_uses_complete_historical_trials(self):
         rows = list(csv.DictReader(io.StringIO(deepinfer.files()["deepinfer-device.csv"])))
@@ -117,7 +146,7 @@ class DeepInferTests(unittest.TestCase):
                     deepinfer, "files", return_value={**data, name: "".join(changed)}
                 ), self.assertRaises(ValueError):
                     deepinfer.load(self.versions)
-        for value in ("18.0070469", "9.53406572341919", "17.8079575"):
+        for value in ("12.3038393", "9.53406572341919", "9.4873545"):
             stale = data["deepinfer.csv"].replace(value, "1.0")
             with self.subTest(value=value), patch.object(
                 deepinfer, "files", return_value={**data, "deepinfer.csv": stale}
