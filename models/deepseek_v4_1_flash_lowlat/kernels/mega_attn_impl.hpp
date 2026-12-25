@@ -10,7 +10,9 @@
 
 // TP8 sparse attention, inverse RoPE and MXFP8 output projections.
 #include "dspark_width.hpp"
-#include "mega_sync.hpp"
+#define MEGA_SYNC_ONLY
+#include "mega_tp8_args.hpp"
+#undef MEGA_SYNC_ONLY
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -185,61 +187,7 @@ using NzChunk = Tile<TileType::Vec, bfloat16_t, 16, DIM, BLayout::ColMajor, 16, 
                      PadValue::Null, CompactMode::RowPlusOne>;
 using ChunkIds = Vec<int32_t, 1, 16>;
 
-template <bool FP4>
-__aicore__ inline void gather_rows(__gm__ uint8_t* cache, __gm__ const int32_t* indices, int raw_base) {
-    constexpr int row_bytes = FP4 ? 320 : 544;
-    constexpr uint64_t cache_line_bytes = 64;
-    const uint64_t first_line = reinterpret_cast<uint64_t>(indices) & ~(cache_line_bytes - 1);
-    const uint64_t last_line = reinterpret_cast<uint64_t>(indices + VEC_KEYS - 1) & ~(cache_line_bytes - 1);
-    // Refresh every scalar index cache line, including unaligned tensor views.
-    for (uint64_t line = first_line; line <= last_line; line += cache_line_bytes) {
-        dcci(reinterpret_cast<__gm__ void*>(line), cache_line_t::SINGLE_CACHE_LINE);
-    }
-    dsb(DSB_DDR);
-    const int first_index = indices[0];
-    const int64_t index_step = static_cast<int64_t>(indices[1]) - first_index;
-    bool strided = first_index >= 0 && index_step > 0;
-    // Coalesce a fully valid arithmetic run into one 32-row transfer.
-    for (int row = 2; row < VEC_KEYS && strided; ++row) {
-        strided = indices[row] == (int64_t)first_index + (int64_t)row * index_step;
-    }
-    if (strided) {
-        Tile<TileType::Vec, uint8_t, VEC_KEYS, 544, BLayout::RowMajor, VEC_KEYS, row_bytes> rows;
-        TASSIGN(rows, raw_base);
-        using RowsStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
-        using RowsShape = Shape<1, 1, 1, VEC_KEYS, row_bytes>;
-        GlobalTensor<uint8_t, RowsShape, RowsStride> input(
-            cache + (int64_t)first_index * row_bytes, RowsShape(),
-            RowsStride(1, 1, 1, (int64_t)index_step * row_bytes, 1));
-        TLOAD(rows, input);
-        return;
-    }
-    for (int row = 0; row < VEC_KEYS; row += 2) {
-        const int a = indices[row];
-        const int b = indices[row + 1];
-        const int first = a < b ? a : b;
-        const int second = a < b ? b : a;
-        if (first >= 0 && second > first) {
-            Tile<TileType::Vec, uint8_t, 2, 544, BLayout::RowMajor, 2, row_bytes> pair;
-            TASSIGN(pair, raw_base + row * 544);
-            using PairStride = pto::Stride<1, 1, 1, DYNAMIC, 1>;
-            using PairShape = Shape<1, 1, 1, 2, row_bytes>;
-            GlobalTensor<uint8_t, PairShape, PairStride> input(
-                cache + (int64_t)first * row_bytes, PairShape(),
-                PairStride(1, 1, 1, (int64_t)(second - first) * row_bytes, 1));
-            TLOAD(pair, input);
-        } else {
-            for (int index = 0; index < 2; ++index) {
-                const int physical = index == 0 ? a : b;
-                if (physical < 0) continue;
-                Vec<uint8_t, 1, row_bytes> value;
-                TASSIGN(value, raw_base + (row + index) * 544);
-                GM<uint8_t, 1, row_bytes> input(cache + (int64_t)physical * row_bytes);
-                TLOAD(value, input);
-            }
-        }
-    }
-}
+using sparse_dequant::gather_rows;
 
 __aicore__ inline void gather_half(__gm__ uint8_t* cache, __gm__ int32_t* indices, bool compressed, int half) {
     const int raw_base = RAW_UB + half * RAW_STRIDE;
@@ -1167,6 +1115,42 @@ __tf__ __aicore__ inline void jointFactors_vf(
     }
 }
 
+__simd_callee__ inline void encodeOcp64(__ubuf__ uint8_t* dst, __ubuf__ uint16_t* sc, vector_f32 value,
+                                        vector_s32 exp_mask, vector_s32 emax8, vector_s32 exp_max254,
+                                        vector_s32 zero_i32, uint16_t idx, MaskReg all, MaskReg low,
+                                        MaskReg high, MaskReg one16) {
+    vector_bf16 rounded;
+    vcvt(rounded, value, all, ROUND_R, RS_DISABLE, PART_EVEN);
+    vcvt(value, rounded, all, PART_EVEN);
+    vector_f32 mag, lo, hi, mx, scaled;
+    vabs(mag, value, all);
+    vcmax(lo, mag, low);
+    vcmax(hi, mag, high);
+    vdup(lo, lo, all, POS_LOWEST, MODE_ZEROING);
+    vdup(hi, hi, all, POS_LOWEST, MODE_ZEROING);
+    vsel(mx, lo, hi, low);
+    vector_s32 exp_raw, sh_exp, recip;
+    MaskReg is_zero;
+    vand(exp_raw, (vector_s32&)mx, exp_mask, all, MODE_ZEROING);
+    vshrs(exp_raw, exp_raw, 23, all, MODE_ZEROING);
+    vsub(sh_exp, exp_raw, emax8, all);
+    vsub(recip, exp_max254, sh_exp, all);
+    vshls(recip, recip, 23, all);
+    vcmps_le(is_zero, exp_raw, 8, all);
+    vsel(sh_exp, zero_i32, sh_exp, is_zero);
+    vsel(recip, zero_i32, recip, is_zero);
+    vmul(scaled, value, (vector_f32&)recip, all, MODE_ZEROING);
+    vector_f8e4m3 fp8;
+    vcvt(fp8, scaled, all, ROUND_R, RS_ENABLE, PART_P0);
+    vsts((vector_u8&)fp8, dst, idx * 64, PK4_B32, all);
+    vector_u32 e0, e1;
+    vdup(e0, (vector_u32&)sh_exp, all, POS_LOWEST, MODE_ZEROING);
+    vdup(e1, (vector_u32&)sh_exp, all, POS_HIGHEST, MODE_ZEROING);
+    vshls(e1, e1, 8u, all, MODE_ZEROING);
+    vor(e0, e0, e1, all);
+    vsts((RegTensor<uint16_t>&)e0, sc, idx, ONEPT_B16, one16);
+}
+
 // Merge Splits x 512 contiguous numerators, apply inverse RoPE on [448..512), and encode OCP MXFP8 in registers.
 template <int Splits, class Factors, class Values, class Trig, class OutPayload, class OutScales>
 __tf__ __aicore__ inline void mergeRopeQuant512_vf(
@@ -1227,45 +1211,14 @@ __tf__ __aicore__ inline void mergeRopeQuant512_vf(
             vsel(acc[7], real, imag, even);
         }
 
-        // In-register OCP MXFP8 quantization (f32Emax=8, sign-only zero for shared_exp==0).
         vector_s32 exp_mask, emax8, exp_max254, zero_i32;
         vbr(exp_mask, 0x7F800000);
         vbr(emax8, 8);
         vbr(exp_max254, 254);
         vbr(zero_i32, 0);
 #pragma unroll
-        for (uint16_t t = 0; t < 8; ++t) {
-            vector_bf16 rounded;
-            vcvt(rounded, acc[t], all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vcvt(acc[t], rounded, all, PART_EVEN);
-            vector_f32 mag, lo, hi, mx, scaled;
-            vabs(mag, acc[t], all);
-            vcmax(lo, mag, low);
-            vcmax(hi, mag, high);
-            vdup(lo, lo, all, POS_LOWEST, MODE_ZEROING);
-            vdup(hi, hi, all, POS_LOWEST, MODE_ZEROING);
-            vsel(mx, lo, hi, low);
-            vector_s32 exp_raw, sh_exp, recip;
-            MaskReg is_zero;
-            vand(exp_raw, (vector_s32&)mx, exp_mask, all, MODE_ZEROING);
-            vshrs(exp_raw, exp_raw, 23, all, MODE_ZEROING);
-            vsub(sh_exp, exp_raw, emax8, all);
-            vsub(recip, exp_max254, sh_exp, all);
-            vshls(recip, recip, 23, all);
-            vcmps_le(is_zero, exp_raw, 8, all);
-            vsel(sh_exp, zero_i32, sh_exp, is_zero);
-            vsel(recip, zero_i32, recip, is_zero);
-            vmul(scaled, acc[t], (vector_f32&)recip, all, MODE_ZEROING);
-            vector_f8e4m3 fp8;
-            vcvt(fp8, scaled, all, ROUND_R, RS_ENABLE, PART_P0);
-            vsts((vector_u8&)fp8, dst, t * 64, PK4_B32, all);
-            vector_u32 e0, e1;
-            vdup(e0, (vector_u32&)sh_exp, all, POS_LOWEST, MODE_ZEROING);
-            vdup(e1, (vector_u32&)sh_exp, all, POS_HIGHEST, MODE_ZEROING);
-            vshls(e1, e1, 8u, all, MODE_ZEROING);
-            vor(e0, e0, e1, all);
-            vsts((RegTensor<uint16_t>&)e0, sc, t, ONEPT_B16, one16);
-        }
+        for (uint16_t t = 0; t < 8; ++t)
+            encodeOcp64(dst, sc, acc[t], exp_mask, emax8, exp_max254, zero_i32, t, all, low, high, one16);
     }
 }
 
@@ -1287,37 +1240,9 @@ __tf__ __aicore__ inline void encodeOcp8x64_vf(
         vbr(exp_max254, 254);
         vbr(zero_i32, 0);
         for (uint16_t r = 0; r < 8; ++r) {
-            vector_f32 value, mag, lo, hi, mx, scaled;
-            vector_bf16 rounded;
+            vector_f32 value;
             vlds(value, src, r * 64, NORM);
-            vcvt(rounded, value, all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vcvt(value, rounded, all, PART_EVEN);
-            vabs(mag, value, all);
-            vcmax(lo, mag, low);
-            vcmax(hi, mag, high);
-            vdup(lo, lo, all, POS_LOWEST, MODE_ZEROING);
-            vdup(hi, hi, all, POS_LOWEST, MODE_ZEROING);
-            vsel(mx, lo, hi, low);
-            vector_s32 exp_raw, sh_exp, recip;
-            MaskReg is_zero;
-            vand(exp_raw, (vector_s32&)mx, exp_mask, all, MODE_ZEROING);
-            vshrs(exp_raw, exp_raw, 23, all, MODE_ZEROING);
-            vsub(sh_exp, exp_raw, emax8, all);
-            vsub(recip, exp_max254, sh_exp, all);
-            vshls(recip, recip, 23, all);
-            vcmps_le(is_zero, exp_raw, 8, all);
-            vsel(sh_exp, zero_i32, sh_exp, is_zero);
-            vsel(recip, zero_i32, recip, is_zero);
-            vmul(scaled, value, (vector_f32&)recip, all, MODE_ZEROING);
-            vector_f8e4m3 fp8;
-            vcvt(fp8, scaled, all, ROUND_R, RS_ENABLE, PART_P0);
-            vsts((vector_u8&)fp8, dst, r * 64, PK4_B32, all);
-            vector_u32 e0, e1;
-            vdup(e0, (vector_u32&)sh_exp, all, POS_LOWEST, MODE_ZEROING);
-            vdup(e1, (vector_u32&)sh_exp, all, POS_HIGHEST, MODE_ZEROING);
-            vshls(e1, e1, 8u, all, MODE_ZEROING);
-            vor(e0, e0, e1, all);
-            vsts((RegTensor<uint16_t>&)e0, sc, r, ONEPT_B16, one16);
+            encodeOcp64(dst, sc, value, exp_mask, emax8, exp_max254, zero_i32, r, all, low, high, one16);
         }
         // Zero-pad rows 8..15 for payload and scales (so 16-row O-B never sees uninitialized padding).
         vector_u32 z32;

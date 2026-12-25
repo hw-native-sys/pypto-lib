@@ -10,80 +10,6 @@
 
 #if defined(__DAV_VEC__)
 namespace pto {
-template <class Projection, class Sums>
-__tf__ PTO_INTERNAL OP_NAME(TCVT) OP_TYPE(element_wise)
-void querySquaresVF(typename Sums::TileDType __out__ sums, typename Projection::TileDType __in__ rounded,
-                    uint16_t rows) {
-    auto src = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(rounded);
-    auto dst = (__ubuf__ float*)__cce_get_tile_ptr(sums);
-    __VEC_SCOPE__ {
-        MaskReg all = pset_b32(PAT_ALL);
-        for (uint16_t row = 0; row < rows; ++row) {
-            vector_bf16 raw;
-            vector_f32 x, sum;
-            vlds(raw, src, row * 64, UNPK_B16);
-            vcvt(x, raw, all, PART_EVEN);
-            vmul(x, x, x, all, MODE_ZEROING);
-            vcadd(sum, x, all, MODE_ZEROING);
-            vsts(sum, dst, row, ONEPT_B32, all);
-        }
-        vector_f32 zero;
-        vbr(zero, 0.0f);
-        for (uint16_t row = rows; row < 16; ++row)
-            vsts(zero, dst, row, ONEPT_B32, all);
-    }
-}
-
-template <class Strip, class Sums, class Gamma>
-__tf__ PTO_INTERNAL OP_NAME(TCVT) OP_TYPE(element_wise)
-void queryNormVF(typename Strip::TileDType __out__ normalized, typename Strip::TileDType __in__ projection,
-                 typename Sums::TileDType __in__ sums, typename Gamma::TileDType __in__ gamma, uint16_t rows) {
-    auto src = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(projection);
-    auto dst = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(normalized);
-    auto sq = (__ubuf__ float*)__cce_get_tile_ptr(sums);
-    auto gain = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(gamma);
-    __VEC_SCOPE__ {
-        MaskReg all = pset_b32(PAT_ALL);
-        uint32_t strips = 20;
-        MaskReg used = CreatePredicate<float>(strips);
-        vector_u32 lane, offsets, first;
-        vci((vector_s32&)lane, 0, INC_ORDER);
-        vshls(offsets, lane, 4, all, MODE_ZEROING);
-        vbr(first, 0u);
-        vector_f32 one;
-        vbr(one, 1.0f);
-        for (uint16_t row = 0; row < rows; ++row) {
-            vector_f32 values, total, rms;
-            vgather2(values, sq + row, offsets, used);
-            vcadd(total, values, used, MODE_ZEROING);
-            vselr((vector_u32&)total, (vector_u32&)total, first);
-            vmuls(total, total, 1.0f / 1280, all, MODE_ZEROING);
-            vadds(total, total, 1.e-6f, all, MODE_ZEROING);
-            vdiv(rms, one, total, all, MODE_ZEROING);
-            vsqrt(rms, rms, all, MODE_ZEROING);
-#pragma unroll
-            for (uint16_t chunk = 0; chunk < static_cast<uint16_t>(Strip::Cols / 64); ++chunk) {
-                vector_bf16 x, g, rounded;
-                vector_f32 value, weight;
-                uint32_t off = row * Strip::Cols + chunk * 64;
-                vlds(x, src, off, UNPK_B16);
-                vlds(g, gain, chunk * 64, UNPK_B16);
-                vcvt(value, x, all, PART_EVEN);
-                vcvt(weight, g, all, PART_EVEN);
-                vmul(value, value, rms, all, MODE_ZEROING);
-                vmul(value, value, weight, all, MODE_ZEROING);
-                vcvt(rounded, value, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vsts(rounded, dst, off, PK_B32, all);
-            }
-        }
-        vector_bf16 zero;
-        vbr(zero, bfloat16_t(0));
-        MaskReg pad = Strip::Cols == 64 ? pset_b16(PAT_VL64) : pset_b16(PAT_ALL);
-        for (uint16_t row = rows; row < Strip::Rows; ++row)
-            vsts(zero, dst, row * Strip::Cols, NORM_B16, pad);
-    }
-}
-
 __simd_callee__ inline void rotateTail(vector_f32& x0, vector_f32& x1, vector_f32 c, vector_f32 s,
                                       MaskReg mask) {
     vector_f32 even, odd, ec, os, es, oc, real, imag;
@@ -383,13 +309,14 @@ __tf__ __aicore__ inline void queryRowOcpVF(typename Input::TileDType __in__ pro
     }
 }
 
-template <class Streams, class Mix, class Row>
+template <class Streams, class Mix, class Row, bool WriteBf16 = false, class BfRow = Row>
 __tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
 void collapseStreamsVF(typename Row::TileDType __out__ collapsed, typename Streams::TileDType __in__ streams,
-                       typename Mix::TileDType __in__ pre) {
+                       typename Mix::TileDType __in__ pre, typename BfRow::TileDType __out__ col_bf = {}) {
     auto x = (__ubuf__ float*)__cce_get_tile_ptr(streams);
     auto weights = (__ubuf__ float*)__cce_get_tile_ptr(pre);
     auto dst = (__ubuf__ float*)__cce_get_tile_ptr(collapsed);
+    auto bf_dst = WriteBf16 ? (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(col_bf) : nullptr;
     __VEC_SCOPE__ {
         MaskReg all = pset_b32(PAT_ALL);
         vector_f32 weight[4];
@@ -410,13 +337,15 @@ void collapseStreamsVF(typename Row::TileDType __out__ collapsed, typename Strea
             }
             vector_bf16 rounded;
             vcvt(rounded, combined, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            if constexpr (WriteBf16)
+                vsts(rounded, bf_dst, chunk * 64, PK_B32, all);
             vcvt(combined, rounded, all, PART_EVEN);
             vsts(combined, dst, chunk * 64, NORM_B32, all);
         }
     }
 }
 
-template <class Row, class Output>
+template <class Row, class Output, bool FoldInReg = false>
 __tf__ PTO_INTERNAL OP_NAME(TCVT) OP_TYPE(element_wise)
 void rowRmsNorm5120VF(typename Output::TileDType __out__ normalized, typename Row::TileDType __in__ collapsed,
                       typename Row::TileDType __in__ squares, typename Output::TileDType __in__ gamma) {
@@ -433,7 +362,20 @@ void rowRmsNorm5120VF(typename Output::TileDType __out__ normalized, typename Ro
         for (uint16_t chunk = 0; chunk < 64; ++chunk) {
             vector_f32 square, partial;
             MaskReg slot;
-            vlds(square, folded, chunk * 64, NORM);
+            if constexpr (FoldInReg) {
+                const uint32_t off = chunk * 64u;
+                vector_f32 v;
+                vlds(v, src, off, NORM);
+                vmul(square, v, v, all, MODE_ZEROING);
+                if (chunk < 16) {
+                    vector_f32 vr, sqr;
+                    vlds(vr, src, 4096u + off, NORM);
+                    vmul(sqr, vr, vr, all, MODE_ZEROING);
+                    vadd(square, square, sqr, all, MODE_ZEROING);
+                }
+            } else {
+                vlds(square, folded, chunk * 64, NORM);
+            }
             vcadd(partial, square, all, MODE_ZEROING);
             vdup(partial, partial, all, POS_LOWEST, MODE_ZEROING);
             vcmps_eq(slot, lane, uint32_t(chunk), all);
@@ -520,6 +462,179 @@ void attnStripVF(typename StripT::TileDType __out__ result, typename Input::Tile
         for (uint16_t t = rows; t < 16; ++t)
             vsts(zero, y, t * 64, NORM_B32, all);
     }
+}
+
+// Rank-ordered BF16 mesh all-reduce + HC post (+ optional HC pre-mix collapse).
+template <bool Collapse, class StripsT, class StreamsT, class MixT, class CombT, class ColT>
+__tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
+void meshHcPostCollapseVF(typename StreamsT::TileDType __out__ hidden_arg,
+                          typename ColT::TileDType __out__ col_arg,
+                          typename StripsT::TileDType __in__ strips_arg,
+                          typename StreamsT::TileDType __in__ res_arg,
+                          typename MixT::TileDType __in__ post_arg,
+                          typename CombT::TileDType __in__ comb_arg,
+                          typename MixT::TileDType __in__ pre_arg) {
+    auto src = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(strips_arg);
+    auto x = (__ubuf__ float*)__cce_get_tile_ptr(res_arg);
+    auto p = (__ubuf__ float*)__cce_get_tile_ptr(post_arg);
+    auto c = (__ubuf__ float*)__cce_get_tile_ptr(comb_arg);
+    auto weights = (__ubuf__ float*)__cce_get_tile_ptr(pre_arg);
+    auto dst = (__ubuf__ float*)__cce_get_tile_ptr(hidden_arg);
+    auto out = (__ubuf__ bfloat16_t*)__cce_get_tile_ptr(col_arg);
+    constexpr uint16_t Rows = CombT::Rows;
+    __VEC_SCOPE__ {
+        const MaskReg all = pset_b32(PAT_ALL);
+#pragma unroll
+        for (uint16_t row = 0; row < Rows; ++row) {
+            for (uint16_t segment = 0; segment < 4u; ++segment) {
+                const uint32_t off = row * 256u + segment * 64u;
+                vector_f32 total, attention;
+                vbr(total, 0.0f);
+#pragma unroll
+                for (uint16_t r = 0; r < 8u; ++r) {
+                    vector_bf16 part;
+                    vector_f32 wide;
+                    vlds(part, src, r * (Rows * 256u) + off, UNPK_B16);
+                    vcvt(wide, part, all, PART_EVEN);
+                    vadd(total, total, wide, all, MODE_ZEROING);
+                }
+                vector_bf16 rounded;
+                vcvt(rounded, total, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                vcvt(attention, rounded, all, PART_EVEN);
+
+                const uint32_t base = row * 1024u + segment * 64u;
+                vector_f32 r0, r1, r2, r3, combined;
+                vlds(r0, x, base, NORM);
+                vlds(r1, x, base + 256u, NORM);
+                vlds(r2, x, base + 512u, NORM);
+                vlds(r3, x, base + 768u, NORM);
+                if constexpr (Collapse)
+                    vbr(combined, 0.0f);
+#pragma unroll
+                for (uint16_t h = 0; h < 4u; ++h) {
+                    vector_f32 gain, c0, c1, c2, c3, value;
+                    vlds(gain, p, row * 8u + h, BRC_B32);
+                    vlds(c0, c, row * 16u + h, BRC_B32);
+                    vlds(c1, c, row * 16u + 4u + h, BRC_B32);
+                    vlds(c2, c, row * 16u + 8u + h, BRC_B32);
+                    vlds(c3, c, row * 16u + 12u + h, BRC_B32);
+                    vmul(value, attention, gain, all, MODE_ZEROING);
+                    vmula(value, r0, c0, all, MODE_ZEROING);
+                    vmula(value, r1, c1, all, MODE_ZEROING);
+                    vmula(value, r2, c2, all, MODE_ZEROING);
+                    vmula(value, r3, c3, all, MODE_ZEROING);
+                    vsts(value, dst, base + h * 256u, NORM_B32, all);
+                    if constexpr (Collapse) {
+                        vector_f32 weight, product;
+                        vlds(weight, weights, row * 8u + h, BRC_B32);
+                        vmul(product, value, weight, all, MODE_ZEROING);
+                        vadd(combined, combined, product, all, MODE_ZEROING);
+                    }
+                }
+                if constexpr (Collapse) {
+                    vcvt(rounded, combined, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                    vsts(rounded, out, off, PK_B32, all);
+                }
+            }
+        }
+    }
+}
+
+template <int Rows, bool Collapse, bool WriteXhc, bool StoreCollapsed>
+__aicore__ inline void mesh_hc_post_strip(__gm__ float* mix, __gm__ bfloat16_t* window, __gm__ float* residual_gm,
+                                          __gm__ float* x_hc_gm, __gm__ bfloat16_t* ws_col_gm,
+                                          __gm__ bfloat16_t* col_out_gm, int start, int col, int laneRow) {
+    constexpr int D = 5120;
+    using BF = bfloat16_t;
+    Tile<TileType::Vec, float, Rows * 4, 256> residual, hidden;
+    Tile<TileType::Vec, float, Rows, 8, BLayout::RowMajor, Rows, 4> post, pre;
+    Tile<TileType::Vec, float, Rows, 16> comb;
+    Tile<TileType::Vec, BF, 8 * Rows, 256> strips;
+    Tile<TileType::Vec, BF, Rows, 256> collapsed;
+    constexpr int RES_UB = 0;
+    constexpr int POST_UB = 12288;
+    constexpr int COMB_UB = 12800;
+    constexpr int PRE_UB = 13312;
+    constexpr int STRIPS_UB = 13824;
+    constexpr int HID_UB = 26624;
+    constexpr int COL_UB = 39424;
+    static_assert(Rows <= 3 && COL_UB + 3 * 256 * 2 <= 240 * 1024);
+
+    TASSIGN(residual, RES_UB);
+    TASSIGN(post, POST_UB);
+    TASSIGN(comb, COMB_UB);
+    TASSIGN(pre, PRE_UB);
+    TASSIGN(strips, STRIPS_UB);
+    TASSIGN(hidden, HID_UB);
+    TASSIGN(collapsed, Collapse ? COL_UB : HID_UB);
+
+    mega_sync::load_vec<float, Rows * 4, 256, D>(residual, RES_UB, residual_gm + start * 20480 + col);
+    mega_sync::load_vec<float, Rows, 4>(post, POST_UB, mix + 64 + start * 4);
+    mega_sync::load_vec<float, Rows, 16>(comb, COMB_UB, mix + 128 + start * 16);
+    if constexpr (Collapse)
+        mega_sync::load_vec<float, Rows, 4>(pre, PRE_UB, mix + start * 4);
+    GlobalTensor<BF, Shape<1, 1, 8, Rows, 256>, pto::Stride<655360, 655360, 81920, D, 1>> ranks(
+        window + (laneRow + start) * D + col);
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(strips, ranks);
+    mega_sync::loaded();
+    meshHcPostCollapseVF<Collapse, decltype(strips), decltype(hidden), decltype(post), decltype(comb),
+                         decltype(collapsed)>(
+        hidden.data(), collapsed.data(), strips.data(), residual.data(), post.data(), comb.data(),
+        Collapse ? pre.data() : post.data());
+    mega_sync::computed();
+
+    if constexpr (WriteXhc)
+        mega_sync::store_vec<float, Rows * 4, 256, D>(x_hc_gm + start * 20480 + col, hidden);
+    if constexpr (Collapse) {
+        mega_sync::store_vec<BF, Rows, 256, D>(ws_col_gm + start * D + col, collapsed);
+        if constexpr (StoreCollapsed)
+            mega_sync::store_vec<BF, Rows, 256, D>(col_out_gm + start * D + col, collapsed);
+    }
+    mega_sync::drain_mte3<EVENT_ID7>();
+}
+
+__simd_callee__ inline void rotatePair64(vector_f32& z, __ubuf__ float* c, __ubuf__ float* s,
+                                         uint32_t off, MaskReg lo) {
+    vector_f32 even, odd, cv, sv, ra, rb, ia, ib, real, imag, unused;
+    vlds(cv, c, off, NORM);
+    vlds(sv, s, off, NORM);
+    vdintlv(even, odd, z, z);
+    vmul(ra, even, cv, lo, MODE_ZEROING);
+    vmul(rb, odd, sv, lo, MODE_ZEROING);
+    vsub(real, ra, rb, lo, MODE_ZEROING);
+    vmul(ia, even, sv, lo, MODE_ZEROING);
+    vmul(ib, odd, cv, lo, MODE_ZEROING);
+    vadd(imag, ia, ib, lo, MODE_ZEROING);
+    vintlv(z, unused, real, imag);
+}
+
+template <bool RoundEven>
+__simd_callee__ inline void quantizeMxfp4Pack64(vector_f32 norm, __ubuf__ uint8_t* payload, uint32_t out_off,
+                                                MaskReg full, MaskReg lo) {
+    vector_f32 amag;
+    vector_s32 codes, c1, c2, c3, c4, c5, c6, c7, sign, smask, even_c, odd_c, packed;
+    MaskReg sel;
+    vabs(amag, norm, full, MODE_ZEROING);
+    vbr(codes, 0);
+    vbr(c1, 1); vbr(c2, 2); vbr(c3, 3); vbr(c4, 4); vbr(c5, 5); vbr(c6, 6); vbr(c7, 7);
+    vcmps_gt(sel, amag, 0.25f, full); vsel(codes, c1, codes, sel);
+    if constexpr (RoundEven) { vcmps_ge(sel, amag, 0.75f, full); } else { vcmps_gt(sel, amag, 0.75f, full); }
+    vsel(codes, c2, codes, sel);
+    vcmps_gt(sel, amag, 1.25f, full); vsel(codes, c3, codes, sel);
+    if constexpr (RoundEven) { vcmps_ge(sel, amag, 1.75f, full); } else { vcmps_gt(sel, amag, 1.75f, full); }
+    vsel(codes, c4, codes, sel);
+    vcmps_gt(sel, amag, 2.5f, full); vsel(codes, c5, codes, sel);
+    if constexpr (RoundEven) { vcmps_ge(sel, amag, 3.5f, full); } else { vcmps_gt(sel, amag, 3.5f, full); }
+    vsel(codes, c6, codes, sel);
+    vcmps_gt(sel, amag, 5.0f, full); vsel(codes, c7, codes, sel);
+    vshrs(sign, (vector_s32&)norm, (uint16_t)28, full, MODE_ZEROING);
+    vbr(smask, 8);
+    vand(sign, sign, smask, full, MODE_ZEROING);
+    vor(codes, codes, sign, full, MODE_ZEROING);
+    vdintlv(even_c, odd_c, codes, codes);
+    vshls(odd_c, odd_c, (uint16_t)4, lo, MODE_ZEROING);
+    vor(packed, even_c, odd_c, lo, MODE_ZEROING);
+    vsts((vector_u8&)packed, payload, out_off, PK4_B32, lo);
 }
 } // namespace pto
 
@@ -914,6 +1029,29 @@ __aicore__ inline void send_heads(int ub, int l0c) {
     TINSERT<decltype(dst), Live, AccToVecMode::DualModeSplitM>(dst, src, 0, 0);
 }
 
+template <class QBPipeT, int WqbBase, int SqbBase, int QbxBase>
+__aicore__ inline void qkv_prolog_qb_tail(Args args, int worker, bool rope_tail) {
+    Mat<1280, 128> wqb;
+    ScaleB<1280, 128> sqb;
+    TASSIGN(wqb, WqbBase);
+    TASSIGN(sqb, SqbBase);
+    Mat<16, 1280> qbx;
+    ScaleA<1280> qbsx;
+    load_qb_activation<QbxBase>(data<F8>(args, QB_X), data<E8>(args, QB_SX), worker, qbx, qbsx);
+    Acc<128> qb_acc;
+    project_resident<1280, 256, 128>(qbx, qbsx, wqb, sqb, qb_acc);
+    using LiveAcc128 = Tile<TileType::Acc, float, 16, 128, BLayout::ColMajor, 8, 128, SLayout::RowMajor, 1024>;
+    LiveAcc128 live128;
+    TASSIGN(live128, 0);
+    if (rope_tail) {
+        QBPipeT pipe(nullptr, 0, 0);
+        TPUSH<QBPipeT, LiveAcc128, ONE>(pipe, live128);
+    } else {
+        ND<BF, 8, 128, 4096> out(data<BF>(args, QUERY) + worker * 128);
+        TSTORE(out, live128);
+    }
+}
+
 template <class QBPipeT, uint16_t KvDone, uint16_t QueryDone, int LocalQaReady, int LocalKvReady,
           int LocalNormReady, int LocalQbNormReady, int LocalResReady, int LocalHcReady,
           int LocalRopeDone, int LocalQbL1Free = -1>
@@ -994,25 +1132,7 @@ __aicore__ inline void qkv_prolog_cube(Args args, int worker, int active, __gm__
         stage_rhs_nz<1280, 256, 128, 0, SQB_HI_BASE>();
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         mega_sync::aic_wait_aiv0<LocalQbNormReady, PIPE_MTE2>();
-        Mat<1280, 128> wqb;
-        ScaleB<1280, 128> sqb;
-        TASSIGN(wqb, 0);
-        TASSIGN(sqb, SQB_HI_BASE);
-        Mat<16, 1280> qbx;
-        ScaleA<1280> qbsx;
-        load_qb_activation<QB_X_BASE>(data<F8>(args, QB_X), data<E8>(args, QB_SX), worker, qbx, qbsx);
-        Acc<128> qb_acc;
-        project_resident<1280, 256, 128>(qbx, qbsx, wqb, sqb, qb_acc);
-        using LiveAcc128 = Tile<TileType::Acc, float, 16, 128, BLayout::ColMajor, 8, 128, SLayout::RowMajor, 1024>;
-        LiveAcc128 live128;
-        TASSIGN(live128, 0);
-        if (rope_tail) {
-            QBPipeT pipe(nullptr, 0, 0);
-            TPUSH<QBPipeT, LiveAcc128, ONE>(pipe, live128);
-        } else {
-            ND<BF, 8, 128, 4096> out(data<BF>(args, QUERY) + worker * 128);
-            TSTORE(out, live128);
-        }
+        qkv_prolog_qb_tail<QBPipeT, 0, SQB_HI_BASE, QB_X_BASE>(args, worker, rope_tail);
     } else {
         mega_sync::aic_signal<KvDone>();
         mega_sync::aic_signal<ATTN_AIC_QB_DONE>();
@@ -1038,25 +1158,7 @@ __aicore__ inline void qkv_prolog_cube(Args args, int worker, int active, __gm__
         }
         stage_rhs_nz<1280, 256, 128, WQB_HC_BASE, WQB_HC_BASE + 1280 * 128>();
         mega_sync::aic_wait_aiv0<LocalQbNormReady, PIPE_MTE2>();
-        Mat<1280, 128> wqb;
-        ScaleB<1280, 128> sqb;
-        TASSIGN(wqb, WQB_HC_BASE);
-        TASSIGN(sqb, WQB_HC_BASE + 1280 * 128);
-        Mat<16, 1280> qbx;
-        ScaleA<1280> qbsx;
-        load_qb_activation<QB_X_HC_BASE>(data<F8>(args, QB_X), data<E8>(args, QB_SX), worker, qbx, qbsx);
-        Acc<128> qb_acc;
-        project_resident<1280, 256, 128>(qbx, qbsx, wqb, sqb, qb_acc);
-        using LiveAcc128 = Tile<TileType::Acc, float, 16, 128, BLayout::ColMajor, 8, 128, SLayout::RowMajor, 1024>;
-        LiveAcc128 live128;
-        TASSIGN(live128, 0);
-        if (rope_tail) {
-            QBPipeT pipe(nullptr, 0, 0);
-            TPUSH<QBPipeT, LiveAcc128, ONE>(pipe, live128);
-        } else {
-            ND<BF, 8, 128, 4096> out(data<BF>(args, QUERY) + worker * 128);
-            TSTORE(out, live128);
-        }
+        qkv_prolog_qb_tail<QBPipeT, WQB_HC_BASE, WQB_HC_BASE + 1280 * 128, QB_X_HC_BASE>(args, worker, rope_tail);
     }
     if constexpr (LocalQbL1Free >= 0) {
         if (worker < active)

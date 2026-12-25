@@ -116,12 +116,8 @@ __aicore__ inline void preload_panels_split(Args args, int block, Arg weight, Ar
     preload<FullK, N, Width, PanelBytes<FullK, N>>(args, weight, scale, block * 2 + 1);
 }
 
-template <int FullK, int K, int N, int W0Base, int W1Base, int ActBase>
-__aicore__ inline void panels_preloaded_split_bases(Args args, int worker) {
-    Mat<16, FullK> x;
-    ScaleA<FullK> sx;
-    load_qb_activation<ActBase>(data<F8>(args, QB_X), data<E8>(args, QB_SX), worker, x, sx);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+template <int FullK, int K, int N, int W0Base, int W1Base, bool LoadIndexX>
+__aicore__ inline void project_dual_panels(Args args, int worker, Mat<16, FullK>& x, ScaleA<FullK>& sx) {
     Mat<FullK, N> w0, w1;
     ScaleB<FullK, N> sw0, sw1;
     TASSIGN(w0, W0Base);
@@ -139,11 +135,29 @@ __aicore__ inline void panels_preloaded_split_bases(Args args, int worker) {
     set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    if constexpr (LoadIndexX) {
+        if (worker == 16 || worker == 17) {
+            NZMat<BF, 16, 5120> index_input(16);
+            TASSIGN(index_input, 0);
+            ND<BF, 16, 5120> source(data<BF>(args, X_NORM_WS));
+            TLOAD(index_input, source);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+        }
+    }
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     project<FullK, K, N>(x, sx, w1, sw1, acc, false);
     TMOV<decltype(dst), Acc<N>, AccToVecMode::SingleModeVec1>(dst, acc);
     set_intra_block(PIPE_FIX, 16 + QB_FLAG);
+}
+
+template <int FullK, int K, int N, int W0Base, int W1Base, int ActBase, bool LoadIndexX = false>
+__aicore__ inline void panels_preloaded_split_bases(Args args, int worker) {
+    Mat<16, FullK> x;
+    ScaleA<FullK> sx;
+    load_qb_activation<ActBase>(data<F8>(args, QB_X), data<E8>(args, QB_SX), worker, x, sx);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+    project_dual_panels<FullK, K, N, W0Base, W1Base, LoadIndexX>(args, worker, x, sx);
 }
 
 template <int FullK, int K, int N, int Pitch, int Base, bool WaitPreloadEv2 = false>
@@ -171,43 +185,6 @@ __aicore__ inline void preload_panels(Args args, int block, Arg weight, Arg scal
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
     preload<FullK, N, Width>(args, weight, scale, block * 2);
     preload<FullK, N, Width, PanelBytes<FullK, N>>(args, weight, scale, block * 2 + 1);
-}
-
-template <int FullK, int K, int N, bool Preloaded = false>
-__aicore__ inline void project_panels(Args args, int worker, Mat<16, FullK>& x, ScaleA<FullK>& sx) {
-    Mat<FullK, N> w0, w1;
-    ScaleB<FullK, N> sw0, sw1;
-    TASSIGN(w0, 0);
-    TASSIGN(sw0, FullK * N);
-    TASSIGN(w1, PanelBytes<FullK, N>);
-    TASSIGN(sw1, PanelBytes<FullK, N> + FullK * N);
-
-    Acc<N> acc;
-    Vec<float, 16, N> dst;
-    TASSIGN(dst, QB_ACC);
-    project<FullK, K, N>(x, sx, w0, sw0, acc, Preloaded);
-    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-    TMOV<decltype(dst), Acc<N>, AccToVecMode::SingleModeVec0>(dst, acc);
-    set_intra_block(PIPE_FIX, QB_FLAG);
-    set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-    // Retire the activation event before reusing its ID for the second weight.
-    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    // The first QB panel has retired. Load X into its slot while the second
-    // panel uses the upper weight bank and the resident QB activation.
-    if (worker == 16 || worker == 17) {
-        NZMat<BF, 16, 5120> index_input(16);
-        TASSIGN(index_input, 0);
-        ND<BF, 16, 5120> source(data<BF>(args, X_NORM_WS));
-        TLOAD(index_input, source);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
-    }
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-    project<FullK, K, N>(x, sx, w1, sw1, acc, false);
-    TMOV<decltype(dst), Acc<N>, AccToVecMode::SingleModeVec1>(dst, acc);
-    set_intra_block(PIPE_FIX, 16 + QB_FLAG);
 }
 
 // Direct Fixpipe TSTORE for all non-RoPE attention Q-B panels (all 16 w0 panels and 8 even-worker
@@ -257,12 +234,7 @@ __aicore__ inline void panels_preloaded(Args args, int worker) {
     constexpr int Base = 2 * PanelBytes<FullK, N>;
     static_assert(N == 128 && Width == 32 * N);
     static_assert(Base + 16 * (FullK + FullK / 32) <= 512 * 1024);
-    Mat<16, FullK> x;
-    ScaleA<FullK> sx;
-    // Wait EVENT_ID2 after queuing activation MTE2 so preload_panels completes before L0B staging.
-    load_qb_activation<Base>(data<F8>(args, QB_X), data<E8>(args, QB_SX), worker, x, sx);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-    project_panels<FullK, K, N, true>(args, worker, x, sx);
+    panels_preloaded_split_bases<FullK, K, N, 0, PanelBytes<FullK, N>, Base, true>(args, worker);
 }
 
 // Four consecutive NZ accumulators appear as one [16,64] tile to FIX.
@@ -606,19 +578,8 @@ __aicore__ inline void encode(__ubuf__ float *accum, __ubuf__ float *c, __ubuf__
             for (uint16_t half = 0; half < 2; ++half) {
                 vector_f32 z;
                 vlds(z, accum, t * 128 + half * 64, NORM);
-                if (half) {
-                    vector_f32 co, si, a, b, x0, x1, y0, y1, real, imag, unused;
-                    vlds(co, c, t * 32, NORM);
-                    vlds(si, s, t * 32, NORM);
-                    vdintlv(a, b, z, z);
-                    vmul(x0, a, co, lo, MODE_ZEROING);
-                    vmul(x1, b, si, lo, MODE_ZEROING);
-                    vmul(y0, a, si, lo, MODE_ZEROING);
-                    vmul(y1, b, co, lo, MODE_ZEROING);
-                    vsub(real, x0, x1, lo, MODE_ZEROING);
-                    vadd(imag, y0, y1, lo, MODE_ZEROING);
-                    vintlv(z, unused, real, imag);
-                }
+                if (half)
+                    rotatePair64(z, c, s, t * 32, lo);
                 vector_f32 magnitude, l, h;
                 vector_s32 lcode, hcode, el, eh, exponent, inv;
                 vabs(magnitude, z, p, MODE_ZEROING);
@@ -717,10 +678,7 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
         auto sin_gm = cos_gm + static_cast<int64_t>(args[ROPE_SIN_ROW]) * 32;
         publish_window_row_gm(data<int64_t>(args, WINDOW_SLOTS), data<BF>(args, KV_PROJ),
                               data<BF>(args, KV_NORM), cos_gm, sin_gm, data<uint8_t>(args, WINDOW), v - 20, active);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        mega_sync::drain_mte3<EVENT_ID7>();
     } else {
         wait_intra_block(PIPE_MTE3, PROLOG_LOCAL_KV_READY);
     }

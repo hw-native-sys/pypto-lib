@@ -14,7 +14,9 @@
 //   Pure AIV (mode 3, 24 AIVs): all 3 draft layers' window_publish (RMSNorm + RoPE + FP8 -> WIN_CACHE).
 #include <cstdint>
 #include <pto/pto-inst.hpp>
-#include "mega_sync.hpp"
+#define MEGA_SYNC_ONLY
+#include "mega_tp8_args.hpp"
+#undef MEGA_SYNC_ONLY
 #include "tensor.h"
 #include "intrinsic.h"
 #include "mega_reuse_qkv_vf.hpp"
@@ -365,18 +367,10 @@ __aicore__ inline __gm__ T* v_ws(Args args, CtxField field) {
 
 template <class T, int R, int C> using Vec = Tile<TileType::Vec, T, R, C>;
 
-template <class T, int R, int C, int Pitch = C, class TileT>
-__aicore__ inline void load_vec(TileT& tile, int addr, __gm__ T* ptr) {
-    TASSIGN(tile, addr);
-    ND<T, R, C, Pitch> gm(ptr);
-    TLOAD(tile, gm);
-}
-
-template <class T, int R, int C, int Pitch = C, class TileT>
-__aicore__ inline void store_vec(__gm__ T* ptr, TileT& tile) {
-    ND<T, R, C, Pitch> gm(ptr);
-    TSTORE(gm, tile);
-}
+using mega_sync::load_vec;
+using mega_sync::store_vec;
+using mega_sync::loaded;
+using mega_sync::computed;
 
 template <class T, int C, int Pitch, class TileT>
 __aicore__ inline void load_rows(TileT& tile, __gm__ T* ptr, int rows) {
@@ -384,16 +378,6 @@ __aicore__ inline void load_rows(TileT& tile, __gm__ T* ptr, int rows) {
     using Steps = pto::Stride<T_PAD * Pitch, T_PAD * Pitch, T_PAD * Pitch, Pitch, 1>;
     GlobalTensor<T, Dims, Steps> gm(ptr, Dims(1, 1, 1, rows, C), Steps());
     TLOAD(tile, gm);
-}
-
-__aicore__ inline void loaded() {
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-}
-
-__aicore__ inline void computed() {
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
 }
 
 // Quantize one [active, 128] BF16 strip into [16, 128] FP8 + [1, 64] MX_A_ZZ scales.
@@ -434,10 +418,7 @@ __aicore__ inline void quantize_strip_128(__gm__ BF* src_gm, __gm__ int8_t* dst_
     computed();
     store_vec<int8_t, T_PAD, 128, Pitch>(dst_x + col, packed);
     store_vec<uint8_t, 1, 64>(dst_sx + col / 2, flat);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+    mega_sync::drain_mte3<EVENT_ID7>();
 }
 
 // Mode 0: 40 AIVs x 384 cols = 15360 cols (leaves 24 AIVs free for accept_state/accept_rows).
@@ -494,12 +475,8 @@ __aicore__ inline void run_ctx_rms_norm(Args args, int v, int active, int norm_a
         computed();
         store_vec<int8_t, 1, D>(v_ws<int8_t>(args, KV_PAYLOAD) + row * D, packed);
         store_vec<uint8_t, 1, D / 32>(v_ws<uint8_t>(args, KV_SCALES) + row * (D / 32), codes);
-        if (row + 8 < T_PAD) {
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        }
+        if (row + 8 < T_PAD)
+            mega_sync::drain_mte3<EVENT_ID7>();
     }
 }
 
@@ -547,12 +524,8 @@ __aicore__ inline void run_ctx_window_publish(Args args, int v, int active, int 
             packed.data(), kv.data(), gamma.data(), cosv.data(), sinv.data(), 1);
         computed();
         store_vec<uint8_t, 1, WIN_BYTES>(cache_layer + slot * WIN_BYTES, packed);
-        if (row + 8 < active) {
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        }
+        if (row + 8 < active)
+            mega_sync::drain_mte3<EVENT_ID7>();
     }
 }
 #endif

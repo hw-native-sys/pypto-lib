@@ -15,7 +15,9 @@
 //   mode 4: mode 2 + fused Draft-L2 MoE one-hop mesh all-reduce & HC-post (writes COLLAPSED_OUT + ws->norm_x)
 // Launch 32 mixed clusters with sync_start=True (zero SYNCALL).
 #include "dspark_width.hpp"
-#include "mega_sync.hpp"
+#define MEGA_SYNC_ONLY
+#include "mega_tp8_args.hpp"
+#undef MEGA_SYNC_ONLY
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -324,99 +326,6 @@ __aicore__ inline T fresh(__gm__ T* ptr) {
 using mega_sync::peer_address;
 using mega_sync::refresh_peers;
 
-// Collapse four FP32 HC streams into BF16 and widened FP32 (bit-exact with hc.py _hc_collapse_rows).
-template <class StreamsT, class PreT, class ColT, class F32T>
-__tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
-void hcCollapseVF(typename ColT::TileDType __out__ col_arg, typename F32T::TileDType __out__ f32_arg,
-                  typename StreamsT::TileDType __in__ x_arg, typename PreT::TileDType __in__ pre_arg) {
-    auto x = (__ubuf__ float*)__cce_get_tile_ptr(x_arg);
-    auto pre = (__ubuf__ float*)__cce_get_tile_ptr(pre_arg);
-    auto col = (__ubuf__ BF*)__cce_get_tile_ptr(col_arg);
-    auto f32 = (__ubuf__ float*)__cce_get_tile_ptr(f32_arg);
-    __VEC_SCOPE__ {
-        const MaskReg all = pset_b32(PAT_ALL);
-        vector_f32 p0, p1, p2, p3;
-        vlds(p0, pre, 0, BRC_B32);
-        vlds(p1, pre, 1, BRC_B32);
-        vlds(p2, pre, 2, BRC_B32);
-        vlds(p3, pre, 3, BRC_B32);
-        for (uint16_t c = 0; c < static_cast<uint16_t>(K / 64); ++c) {
-            const uint32_t off = static_cast<uint32_t>(c) * 64u;
-            vector_f32 s0, s1, s2, s3, widened;
-            vector_bf16 rounded;
-            vlds(s0, x, off, NORM);
-            vlds(s1, x, 5120u + off, NORM);
-            vlds(s2, x, 10240u + off, NORM);
-            vlds(s3, x, 15360u + off, NORM);
-            vmul(s0, s0, p0, all, MODE_ZEROING);
-            vmul(s1, s1, p1, all, MODE_ZEROING);
-            vmul(s2, s2, p2, all, MODE_ZEROING);
-            vmul(s3, s3, p3, all, MODE_ZEROING);
-            vadd(s0, s0, s1, all, MODE_ZEROING);
-            vadd(s0, s0, s2, all, MODE_ZEROING);
-            vadd(s0, s0, s3, all, MODE_ZEROING);
-            vcvt(rounded, s0, all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vsts(rounded, col, off, PK_B32, all);
-            vcvt(widened, rounded, all, PART_EVEN);
-            vsts(widened, f32, off, NORM_B32, all);
-        }
-    }
-}
-
-// Folded-square RMSNorm with Newton inverse-root refinement (bit-exact with rmsnorm.py _rms_norm_rows).
-template <class F32T, class GammaT, class OutT>
-__tf__ PTO_INTERNAL OP_NAME(TMUL) OP_TYPE(element_wise)
-void rmsNormFoldedVF(typename OutT::TileDType __out__ out_arg, typename F32T::TileDType __in__ f32_arg,
-                     typename GammaT::TileDType __in__ gamma_arg) {
-    auto f32 = (__ubuf__ float*)__cce_get_tile_ptr(f32_arg);
-    auto gamma = (__ubuf__ BF*)__cce_get_tile_ptr(gamma_arg);
-    auto out = (__ubuf__ BF*)__cce_get_tile_ptr(out_arg);
-    __VEC_SCOPE__ {
-        const MaskReg all = pset_b32(PAT_ALL);
-        vector_u32 lane;
-        vci((vector_s32&)lane, 0, INC_ORDER);
-        vector_f32 partials;
-        vbr(partials, 0.0f);
-        // fold = 5120 * 4 / 5 = 4096 (64 chunks of 64; first 16 chunks fold in trailing 1024).
-        for (uint16_t chunk = 0; chunk < 64u; ++chunk) {
-            const uint32_t off = static_cast<uint32_t>(chunk) * 64u;
-            vector_f32 v, sq, part;
-            vlds(v, f32, off, NORM);
-            vmul(sq, v, v, all, MODE_ZEROING);
-            if (chunk < 16u) {
-                vector_f32 vr, sqr;
-                vlds(vr, f32, 4096u + off, NORM);
-                vmul(sqr, vr, vr, all, MODE_ZEROING);
-                vadd(sq, sq, sqr, all, MODE_ZEROING);
-            }
-            vcadd(part, sq, all, MODE_ZEROING);
-            vdup(part, part, all, POS_LOWEST, MODE_ZEROING);
-            MaskReg slot;
-            vcmps_eq(slot, lane, static_cast<uint32_t>(chunk), all);
-            vsel(partials, part, partials, slot);
-        }
-        vector_f32 total, variance, inverse;
-        vcadd(total, partials, all, MODE_ZEROING);
-        vdup(total, total, all, POS_LOWEST, MODE_ZEROING);
-        vmuls(variance, total, 1.0f / 5120.0f, all, MODE_ZEROING);
-        vadds(variance, variance, 1.0e-6f, all, MODE_ZEROING);
-        windowInverse(inverse, variance, all);
-
-        for (uint16_t c = 0; c < static_cast<uint16_t>(K / 64); ++c) {
-            const uint32_t off = static_cast<uint32_t>(c) * 64u;
-            vector_f32 val, gain;
-            vector_bf16 gb, rounded;
-            vlds(val, f32, off, NORM);
-            vlds(gb, gamma, off, UNPK_B16);
-            vcvt(gain, gb, all, PART_EVEN);
-            vmul(val, val, inverse, all, MODE_ZEROING);
-            vmul(val, val, gain, all, MODE_ZEROING);
-            vcvt(rounded, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vsts(rounded, out, off, PK_B32, all);
-        }
-    }
-}
-
 // NaN-safe per-row argmax over a [TARGET_ROWS, N] BF16 tile (N in {32, 128}), lowest global ID on ties.
 template <int N, class TileT, class ResT>
 __tf__ PTO_INTERNAL OP_NAME(TROWARGMAX) OP_TYPE(reduce)
@@ -480,32 +389,6 @@ void tileRowMaxVF(typename ResT::TileDType __out__ res_arg, typename TileT::Tile
     }
 }
 
-// Each cluster emits a token and the bits of its BF16-rounded peak. Fold
-// the 32 pairs in registers, preserving the lowest token on equal scores.
-template <class Pairs, class Result>
-__tf__ PTO_INTERNAL OP_NAME(TROWARGMAX) OP_TYPE(reduce)
-void foldClusterWinnersVF(typename Result::TileDType __out__ result, typename Pairs::TileDType __in__ pairs) {
-    auto src = (__ubuf__ uint32_t*)__cce_get_tile_ptr(pairs);
-    auto dst = (__ubuf__ uint32_t*)__cce_get_tile_ptr(result);
-    __VEC_SCOPE__ {
-        const auto live = pset_b32(PAT_VL32);
-        const auto one = pset_b32(PAT_VL1);
-        vector_u32 offsets, ids, winner;
-        vector_f32 scores, peak, level;
-        vci((vector_s32&)offsets, 0, INC_ORDER);
-        vshls(offsets, offsets, 1, live, MODE_ZEROING);
-        vgather2(ids, src, offsets, live);
-        vgather2((vector_u32&)scores, src + 1, offsets, live);
-        vcmax(peak, scores, live, MODE_ZEROING);
-        vdup(level, peak, live, POS_LOWEST, MODE_ZEROING);
-        MaskReg ties;
-        vcmp_eq(ties, scores, level, live);
-        vcmin(winner, ids, ties, MODE_ZEROING);
-        vsts(winner, dst, 0, ONEPT_B32, one);
-        vsts((vector_u32&)peak, dst, 1, ONEPT_B32, one);
-    }
-}
-
 __aicore__ inline void merge_winner(float& best_v, int32_t& best_id, float cand_v, int32_t cand_id) {
     if (cand_id == NO_TOKEN)
         return;
@@ -542,179 +425,28 @@ __aicore__ inline void run_hc_head_norm(Args args, int v, int active_rows, bool 
         TASSIGN(f32, FP32_UB);
         TASSIGN(out, OUT_UB);
 
-        ND<float, HC_MULT, K> x_src(tensor_data<float>(args, X_HC) + static_cast<int64_t>(v) * HC_MULT * K);
-        ND<BF, 1, K> g_src(tensor_data<BF>(args, NORM_WEIGHT));
-        ND<float, 1, HC_MULT> p_src(tensor_data<float>(args, PRE_MIX) + static_cast<int64_t>(v) * HC_MULT);
-        TLOAD(x_hc, x_src);
-        TLOAD(gamma, g_src);
-        TLOAD(pre, p_src);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        mega_sync::load_vec<float, HC_MULT, K>(x_hc, X_HC_UB, tensor_data<float>(args, X_HC) + static_cast<int64_t>(v) * HC_MULT * K);
+        mega_sync::load_vec<BF, 1, K>(gamma, GAMMA_UB, tensor_data<BF>(args, NORM_WEIGHT));
+        mega_sync::load_vec<float, 1, HC_MULT>(pre, PRE_UB, tensor_data<float>(args, PRE_MIX) + static_cast<int64_t>(v) * HC_MULT);
+        mega_sync::loaded();
 
-        hcCollapseVF<decltype(x_hc), decltype(pre), decltype(collapsed), decltype(f32)>(
-            collapsed.data(), f32.data(), x_hc.data(), pre.data());
-        pipe_barrier(PIPE_ALL);
-        rmsNormFoldedVF<decltype(f32), decltype(gamma), decltype(out)>(
-            out.data(), f32.data(), gamma.data());
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        collapseStreamsVF<decltype(x_hc), decltype(pre), decltype(f32), true, decltype(collapsed)>(
+            f32.data(), x_hc.data(), pre.data(), collapsed.data());
+        rowRmsNorm5120VF<decltype(f32), decltype(out), true>(out.data(), f32.data(), f32.data(), gamma.data());
+        mega_sync::computed();
 
-        if (store_collapsed) {
-            ND<BF, 1, K> col_dst(tensor_data<BF>(args, COLLAPSED_OUT) + static_cast<int64_t>(v) * K);
-            TSTORE(col_dst, collapsed);
-        }
-        ND<BF, 1, K> norm_dst(ws->norm_x + static_cast<int64_t>(v) * K);
-        TSTORE(norm_dst, out);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        if (store_collapsed)
+            mega_sync::store_vec<BF, 1, K>(tensor_data<BF>(args, COLLAPSED_OUT) + static_cast<int64_t>(v) * K, collapsed);
+        mega_sync::store_vec<BF, 1, K>(ws->norm_x + static_cast<int64_t>(v) * K, out);
+        mega_sync::drain_mte3<EVENT_ID0>();
     } else if (v < M) {
         Vec<BF, 1, K> zero;
         TASSIGN(zero, 0);
         TEXPANDS(zero, static_cast<BF>(0.0f));
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        ND<BF, 1, K> norm_dst(ws->norm_x + static_cast<int64_t>(v) * K);
-        TSTORE(norm_dst, zero);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        mega_sync::computed();
+        mega_sync::store_vec<BF, 1, K>(ws->norm_x + static_cast<int64_t>(v) * K, zero);
+        mega_sync::drain_mte3<EVENT_ID0>();
     }
-}
-
-// Rank-ordered BF16 mesh all-reduce + HC post + HC collapse (bit-exact with mega_hc_mesh.hpp::meshHcPairVF).
-template <class StripsT, class StreamsT, class MixT, class CombT, class ColT>
-__tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
-void meshHcCollapseVF(typename StreamsT::TileDType __out__ hidden_arg, typename ColT::TileDType __out__ col_arg,
-                      typename StripsT::TileDType __in__ strips_arg, typename StreamsT::TileDType __in__ res_arg,
-                      typename MixT::TileDType __in__ post_arg, typename CombT::TileDType __in__ comb_arg,
-                      typename MixT::TileDType __in__ pre_arg) {
-    auto src = (__ubuf__ BF*)__cce_get_tile_ptr(strips_arg);
-    auto x = (__ubuf__ float*)__cce_get_tile_ptr(res_arg);
-    auto p = (__ubuf__ float*)__cce_get_tile_ptr(post_arg);
-    auto c = (__ubuf__ float*)__cce_get_tile_ptr(comb_arg);
-    auto weights = (__ubuf__ float*)__cce_get_tile_ptr(pre_arg);
-    auto dst = (__ubuf__ float*)__cce_get_tile_ptr(hidden_arg);
-    auto out = (__ubuf__ BF*)__cce_get_tile_ptr(col_arg);
-    __VEC_SCOPE__ {
-        const MaskReg all = pset_b32(PAT_ALL);
-#pragma unroll
-        for (uint16_t row = 0; row < ColT::Rows; ++row) {
-            for (uint16_t segment = 0; segment < 4u; ++segment) {
-                const uint32_t off = row * 256u + segment * 64u;
-                vector_f32 total, attention;
-                vbr(total, 0.0f);
-#pragma unroll
-                for (uint16_t r = 0; r < 8u; ++r) {
-                    vector_bf16 part;
-                    vector_f32 wide;
-                    vlds(part, src, r * (ColT::Rows * 256u) + off, UNPK_B16);
-                    vcvt(wide, part, all, PART_EVEN);
-                    vadd(total, total, wide, all, MODE_ZEROING);
-                }
-                vector_bf16 rounded;
-                vcvt(rounded, total, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vcvt(attention, rounded, all, PART_EVEN);
-
-                const uint32_t base = row * 1024u + segment * 64u;
-                vector_f32 r0, r1, r2, r3, combined;
-                vlds(r0, x, base, NORM);
-                vlds(r1, x, base + 256u, NORM);
-                vlds(r2, x, base + 512u, NORM);
-                vlds(r3, x, base + 768u, NORM);
-                vbr(combined, 0.0f);
-#pragma unroll
-                for (uint16_t h = 0; h < 4u; ++h) {
-                    vector_f32 gain, c0, c1, c2, c3, value, weight, product;
-                    vlds(gain, p, row * 8u + h, BRC_B32);
-                    vlds(c0, c, row * 16u + h, BRC_B32);
-                    vlds(c1, c, row * 16u + 4u + h, BRC_B32);
-                    vlds(c2, c, row * 16u + 8u + h, BRC_B32);
-                    vlds(c3, c, row * 16u + 12u + h, BRC_B32);
-                    vmul(value, attention, gain, all, MODE_ZEROING);
-                    vmula(value, r0, c0, all, MODE_ZEROING);
-                    vmula(value, r1, c1, all, MODE_ZEROING);
-                    vmula(value, r2, c2, all, MODE_ZEROING);
-                    vmula(value, r3, c3, all, MODE_ZEROING);
-                    vsts(value, dst, base + h * 256u, NORM_B32, all);
-
-                    vlds(weight, weights, row * 8u + h, BRC_B32);
-                    vmul(product, value, weight, all, MODE_ZEROING);
-                    vadd(combined, combined, product, all, MODE_ZEROING);
-                }
-                vcvt(rounded, combined, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vsts(rounded, out, off, PK_B32, all);
-            }
-        }
-    }
-}
-
-template <int Rows, bool WriteXhc, bool StoreCollapsed>
-__aicore__ inline void mesh_hc_collapse_strip(Args args, int start, int col, int laneRow) {
-    auto ws = workspace_ptr(args);
-    auto mix = tensor_data<float>(args, MESH_HC_MIX);
-    auto pre_mix = mix;
-    auto post_mix = mix + 64;
-    auto comb_mix = mix + 128;
-    auto window = tensor_data<BF>(args, MESH_WINDOW);
-
-    Vec<float, Rows * 4, 256> residual, hidden;
-    Tile<TileType::Vec, float, Rows, 8, BLayout::RowMajor, Rows, 4> post, pre;
-    Vec<float, Rows, 16> comb;
-    Vec<BF, 8 * Rows, 256> strips;
-    Vec<BF, Rows, 256> collapsed;
-    constexpr int RES_UB = 0;
-    constexpr int POST_UB = 12288;
-    constexpr int COMB_UB = 12800;
-    constexpr int PRE_UB = 13312;
-    constexpr int STRIPS_UB = 13824;
-    constexpr int HID_UB = 26624;
-    constexpr int COL_UB = 39424;
-    static_assert(Rows <= 3 && COL_UB + 3 * 256 * 2 <= 240 * 1024);
-
-    TASSIGN(residual, RES_UB);
-    TASSIGN(post, POST_UB);
-    TASSIGN(comb, COMB_UB);
-    TASSIGN(pre, PRE_UB);
-    TASSIGN(strips, STRIPS_UB);
-    TASSIGN(hidden, HID_UB);
-    TASSIGN(collapsed, COL_UB);
-
-    ND<float, Rows * 4, 256, K> res_src(tensor_data<float>(args, MESH_RESIDUAL) + start * 20480 + col);
-    ND<float, Rows, 4> post_src(post_mix + start * 4);
-    ND<float, Rows, 16> comb_src(comb_mix + start * 16);
-    ND<float, Rows, 4> pre_src(pre_mix + start * 4);
-    GlobalTensor<BF, Shape<1, 1, 8, Rows, 256>, pto::Stride<655360, 655360, 81920, K, 1>> ranks(
-        window + (laneRow + start) * K + col);
-    TLOAD(residual, res_src);
-    TLOAD(post, post_src);
-    TLOAD(comb, comb_src);
-    TLOAD(pre, pre_src);
-    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(strips, ranks);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-
-    meshHcCollapseVF<decltype(strips), decltype(hidden), decltype(post), decltype(comb), decltype(collapsed)>(
-        hidden.data(), collapsed.data(), strips.data(), residual.data(), post.data(), comb.data(), pre.data());
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-
-    if constexpr (WriteXhc) {
-        ND<float, Rows * 4, 256, K> x_dst(tensor_data<float>(args, X_HC) + start * 20480 + col);
-        TSTORE(x_dst, hidden);
-    }
-    ND<BF, Rows, 256, K> ws_dst(ws->collapsed + start * K + col);
-    TSTORE(ws_dst, collapsed);
-    if constexpr (StoreCollapsed) {
-        ND<BF, Rows, 256, K> col_dst(tensor_data<BF>(args, COLLAPSED_OUT) + start * K + col);
-        TSTORE(col_dst, collapsed);
-    }
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
 }
 
 template <bool WriteXhc, bool StoreCollapsed>
@@ -722,151 +454,64 @@ __aicore__ inline void run_fused_mesh_head_norm(Args args, int v, int active_row
     auto ws = workspace_ptr(args);
     const int rank = static_cast<int>(args[RANK]);
     const int epoch = static_cast<int>(args[MESH_EPOCH]);
-    const int bank = (epoch - 1) & 1;
-    const int laneRow = bank * 128;
-    constexpr int STAMP_ROW = 8;
-    constexpr int STAMP_UB = 24576;
-    using MeshSignal = ND<int32_t, 1, 1, 32>;
-
-    auto window = tensor_data<BF>(args, MESH_WINDOW);
-    auto signals = tensor_data<int32_t>(args, MESH_SIGNAL);
-    auto partial_base = tensor_data<BF>(args, MESH_PARTIAL);
-
-    if (v < 60) {
-        const int group = v / 15;
-        const int strip = v % 15;
-        const int send_start = group * 2;
-        const int signalOffset = (bank * 4 + group) * 32;
-        auto partial = partial_base + send_start * K;
-        if (strip < 7) {
-            Vec<int32_t, 1, 8> stamp;
-            TASSIGN(stamp, STAMP_UB);
-            TEXPANDS(stamp, epoch);
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
-            const int peer = strip >= rank ? strip + 1 : strip;
-            refresh_peers(args[MESH_WIN_CTX], rank, peer);
-            dsb(DSB_DDR);
-            Vec<BF, 2, K> stage;
-            TASSIGN(stage, 0);
-            ND<BF, 2, K> src(partial);
-            TLOAD(stage, src);
-            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-            const int myRow = laneRow + rank * 16 + send_start;
-            auto row = peer_address(window, args[MESH_WIN_CTX], peer) + myRow * K;
-            ND<BF, 2, K> dst(row);
-            auto completion = reinterpret_cast<__gm__ int32_t*>(row + STAMP_ROW * K);
-            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-            TSTORE(dst, stage);
-            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            dsb(DSB_DDR);
-            set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            ND<int32_t, 1, 8> sdst(completion);
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
-            TSTORE(sdst, stamp);
-            mega_sync::aiv_signal<LM_AIV_MESH_READY>();
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        } else if (strip < 14) {
-            const int index = strip - 7;
-            const int peer = index >= rank ? index + 1 : index;
-            const int row = laneRow + peer * 16 + STAMP_ROW + send_start;
-            auto flag = reinterpret_cast<__gm__ int32_t*>(window + row * K);
-            MeshSignal ready(flag);
-            pto::comm::TWAIT(ready, epoch, pto::comm::WaitCmp::EQ);
-            st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(flag), 0);
-            mega_sync::aiv_signal_after_scalar<LM_AIV_MESH_READY, EVENT_ID6>();
-        } else {
-            const int myRow = laneRow + rank * 16 + send_start;
-            Vec<BF, 2, K> stage;
-            TASSIGN(stage, 0);
-            ND<BF, 2, K> src(partial);
-            ND<BF, 2, K> dst(window + myRow * K);
-            TLOAD(stage, src);
-            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-            TSTORE(dst, stage);
-            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            dsb(DSB_DDR);
-            MeshSignal progress(signals + signalOffset);
-            pto::comm::TNOTIFY(progress, 7, pto::comm::NotifyOp::AtomicAdd);
-            mega_sync::aiv_signal_after_scalar<LM_AIV_MESH_READY, EVENT_ID6>();
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        }
-    } else {
-        mega_sync::aiv_signal<LM_AIV_MESH_READY>();
-    }
-    mega_sync::aiv_wait<LM_AIV_MESH_READY, PIPE_S>();
-    dsb(DSB_DDR);
-    set_flag(PIPE_S, PIPE_MTE2, EVENT_ID5);
-    wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID5);
+    const int laneRow = ((epoch - 1) & 1) * 128;
+    mega_sync::one_hop_mesh_exchange<LM_AIV_MESH_READY>(
+        v, rank, epoch, args[MESH_WIN_CTX], tensor_data<BF>(args, MESH_PARTIAL),
+        tensor_data<BF>(args, MESH_WINDOW), tensor_data<int32_t>(args, MESH_SIGNAL));
 
     if (v < 60) {
         const int row_group = v / 20;
         const int col = (v % 20) * 256;
-        if (row_group < 2) {
-            mesh_hc_collapse_strip<3, WriteXhc, StoreCollapsed>(args, row_group * 3, col, laneRow);
-        } else if (active_rows >= 8) {
-            mesh_hc_collapse_strip<2, WriteXhc, StoreCollapsed>(args, 6, col, laneRow);
-        } else {
-            mesh_hc_collapse_strip<1, WriteXhc, StoreCollapsed>(args, 6, col, laneRow);
-        }
+        auto mix = tensor_data<float>(args, MESH_HC_MIX);
+        auto win = tensor_data<BF>(args, MESH_WINDOW);
+        auto res = tensor_data<float>(args, MESH_RESIDUAL);
+        auto xhc = tensor_data<float>(args, X_HC);
+        auto col_out = tensor_data<BF>(args, COLLAPSED_OUT);
+        if (row_group < 2)
+            mesh_hc_post_strip<3, true, WriteXhc, StoreCollapsed>(mix, win, res, xhc, ws->collapsed, col_out, row_group * 3, col, laneRow);
+        else if (active_rows >= 8)
+            mesh_hc_post_strip<2, true, WriteXhc, StoreCollapsed>(mix, win, res, xhc, ws->collapsed, col_out, 6, col, laneRow);
+        else
+            mesh_hc_post_strip<1, true, WriteXhc, StoreCollapsed>(mix, win, res, xhc, ws->collapsed, col_out, 6, col, laneRow);
     } else {
         // Overlap pad-row zeroing of ws->norm_x onto idle AIVs 60..63 during mesh_hc_collapse.
         Vec<BF, 1, K> zero;
         TASSIGN(zero, 0);
         TEXPANDS(zero, static_cast<BF>(0.0f));
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        for (int r = active_rows + (v - 60); r < M; r += 4) {
-            ND<BF, 1, K> norm_dst(ws->norm_x + static_cast<int64_t>(r) * K);
-            TSTORE(norm_dst, zero);
-        }
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        mega_sync::computed();
+        for (int r = active_rows + (v - 60); r < M; r += 4)
+            mega_sync::store_vec<BF, 1, K>(ws->norm_x + static_cast<int64_t>(r) * K, zero);
+        mega_sync::drain_mte3<EVENT_ID7>();
     }
     mega_sync::aiv_signal<LM_AIV_MESH_DONE>();
     mega_sync::aiv_wait<LM_AIV_MESH_DONE, PIPE_MTE2>();
 
     // Stage 0B: per-row folded-square Newton RMSNorm from ws->collapsed -> ws->norm_x.
     if (v < active_rows) {
-        constexpr int COL_UB = 0;            // 10,240 B
-        constexpr int GAMMA_UB = 10240;      // 10,240 B
-        constexpr int F32_UB = 20480;        // 20,480 B
-        constexpr int OUT_UB = 40960;        // 10,240 B
         Vec<BF, 1, K> col_bf, gamma, out;
         Vec<float, 1, K> f32;
-        TASSIGN(col_bf, COL_UB);
-        TASSIGN(gamma, GAMMA_UB);
-        TASSIGN(f32, F32_UB);
-        TASSIGN(out, OUT_UB);
-        ND<BF, 1, K> c_src(ws->collapsed + static_cast<int64_t>(v) * K);
-        ND<BF, 1, K> g_src(tensor_data<BF>(args, NORM_WEIGHT));
-        TLOAD(col_bf, c_src);
-        TLOAD(gamma, g_src);
-        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        TASSIGN(f32, 20480);
+        TASSIGN(out, 40960);
+        mega_sync::load_vec<BF, 1, K>(col_bf, 0, ws->collapsed + static_cast<int64_t>(v) * K);
+        mega_sync::load_vec<BF, 1, K>(gamma, 10240, tensor_data<BF>(args, NORM_WEIGHT));
+        mega_sync::loaded();
         TCVT(f32, col_bf, RoundMode::CAST_NONE);
-        rmsNormFoldedVF<decltype(f32), decltype(gamma), decltype(out)>(
-            out.data(), f32.data(), gamma.data());
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        ND<BF, 1, K> norm_dst(ws->norm_x + static_cast<int64_t>(v) * K);
-        TSTORE(norm_dst, out);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+        rowRmsNorm5120VF<decltype(f32), decltype(out), true>(out.data(), f32.data(), f32.data(), gamma.data());
+        mega_sync::computed();
+        mega_sync::store_vec<BF, 1, K>(ws->norm_x + static_cast<int64_t>(v) * K, out);
+        mega_sync::drain_mte3<EVENT_ID0>();
     }
+}
+
+template <int N>
+__aicore__ inline void scan_logit_tile(__gm__ BF* shard, int tile, int32_t base_tok, Vec<uint32_t, 1, 16>& res) {
+    Vec<BF, TARGET_ROWS, N> buf;
+    TASSIGN(buf, 0);
+    ND<BF, TARGET_ROWS, N, WIDTH> src(shard + tile * N_TILE);
+    TLOAD(buf, src);
+    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+    tileRowMaxVF<N, decltype(buf), Vec<uint32_t, 1, 16>>(res.data(), buf.data(), base_tok);
 }
 
 __aicore__ inline void aiv_greedy(Args args, int worker, int workers, int lane, bool fuse_mesh) {
@@ -904,26 +549,12 @@ __aicore__ inline void aiv_greedy(Args args, int worker, int workers, int lane, 
 
         for (int iter = 0; iter < num_tiles; ++iter) {
             const int tile = worker + iter * workers;
-            const bool is_tail = (tile == FULL_TILES);
             const int32_t base_tok = rank * WIDTH + tile * N_TILE;
             wait_intra_block(PIPE_MTE2, LM_LOCAL_TILE_BASE + iter);
-            if (is_tail) {
-                Vec<BF, TARGET_ROWS, TAIL> buf;
-                TASSIGN(buf, TILE_UB);
-                ND<BF, TARGET_ROWS, TAIL, WIDTH> src(shard + tile * N_TILE);
-                TLOAD(buf, src);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                tileRowMaxVF<TAIL, decltype(buf), decltype(res)>(res.data(), buf.data(), base_tok);
-            } else {
-                Vec<BF, TARGET_ROWS, N_TILE> buf;
-                TASSIGN(buf, TILE_UB);
-                ND<BF, TARGET_ROWS, N_TILE, WIDTH> src(shard + tile * N_TILE);
-                TLOAD(buf, src);
-                set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-                tileRowMaxVF<N_TILE, decltype(buf), decltype(res)>(res.data(), buf.data(), base_tok);
-            }
+            if (tile == FULL_TILES)
+                scan_logit_tile<TAIL>(shard, tile, base_tok, res);
+            else
+                scan_logit_tile<N_TILE>(shard, tile, base_tok, res);
             set_flag(PIPE_V, PIPE_S, EVENT_ID0);
             wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
             for (int r = 0; r < TARGET_ROWS; ++r) {
@@ -952,7 +583,7 @@ __aicore__ inline void aiv_greedy(Args args, int worker, int workers, int lane, 
         TASSIGN(winner, 256);
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        foldClusterWinnersVF<decltype(pairs), decltype(winner)>(winner.data(), pairs.data());
+        foldWinnerPairsVF<decltype(pairs), decltype(winner)>(winner.data(), pairs.data());
         set_flag(PIPE_V, PIPE_S, EVENT_ID0);
         wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
         const uint64_t word = (uint64_t(winner.GetValue(1)) << 32) | winner.GetValue(0);

@@ -9,7 +9,9 @@
 // The paired task instantiates the argument-dependent helpers in two
 // namespaces. Both share the same vector functions.
 #include "dspark_width.hpp"
-#include "mega_sync.hpp"
+#define MEGA_SYNC_ONLY
+#include "mega_tp8_args.hpp"
+#undef MEGA_SYNC_ONLY
 #ifndef MEGA_HC_MESH_LOADED
 #define MEGA_HC_MESH_LOADED
 #endif
@@ -535,28 +537,10 @@ __aicore__ inline void hc_slice(Args args, int split, int active, HcAcc& acc, in
 }
 
 #elif defined(__DAV_VEC__)
-template <class T, int R, int C, int Pitch = C, class TileT>
-__aicore__ inline void load_vec(TileT& tile, int address, __gm__ T* ptr) {
-    TASSIGN(tile, address);
-    ND<T, R, C, Pitch> gm(ptr);
-    TLOAD(tile, gm);
-}
-
-template <class T, int R, int C, int Pitch = C, class TileT>
-__aicore__ inline void store_vec(__gm__ T* ptr, TileT& tile) {
-    ND<T, R, C, Pitch> gm(ptr);
-    TSTORE(gm, tile);
-}
-
-__aicore__ inline void loaded() {
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-}
-
-__aicore__ inline void computed() {
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-}
+using mega_sync::load_vec;
+using mega_sync::store_vec;
+using mega_sync::loaded;
+using mega_sync::computed;
 
 using Signal = ND<int32_t, 1, 1, 32>;
 

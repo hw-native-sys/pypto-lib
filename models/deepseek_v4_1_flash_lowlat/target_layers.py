@@ -77,7 +77,6 @@ from .engram import (
     N_HASH_COLS,
     engram,
     engram_apply_mesh_gate,
-    engram_fused_mesh_tp8,
     engram_fused_tp8,
     engram_prefetch_lookup,
     engram_prefetch_proj_pub_into,
@@ -243,6 +242,86 @@ def bind_reuse_weights(
 ):
     """Bind the external FFN weight bases for the lifetime of the reuse stack."""
     ...
+
+
+@pl.jit.inline(auto_scope=False)
+def _alloc_hc_mix_views(tokens: pl.Scalar[pl.INDEX], attn_sq: pl.Tensor):
+    if FUSE_ATTN_MESH_MOE:
+        attn_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
+        attention_pre_mix = pl.slice(attn_hc_mix, [tokens, HC_MULT], [0, 0])
+        attn_post_mix = attn_hc_mix[T_PAD : 2 * T_PAD, :]
+        attn_residual_mix = pl.reshape(attn_hc_mix[2 * T_PAD : 6 * T_PAD, :], [T_PAD, HC_MULT, HC_MULT])
+        moe_sq = attn_sq
+    else:
+        attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
+        attn_hc_mix = attention_pre_mix
+        moe_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
+        attn_post_mix = attention_pre_mix
+        attn_residual_mix = moe_sq
+    return attn_hc_mix, attention_pre_mix, attn_post_mix, attn_residual_mix, moe_sq
+
+
+@pl.jit.inline(auto_scope=False)
+def _slice_attn_weights(
+    wl: pl.Scalar[pl.INDEX],
+    hc_attn_fn: pl.Tensor, hc_attn_scale: pl.Tensor, hc_attn_base: pl.Tensor, attn_norm_weight: pl.Tensor,
+    wq_a: pl.Tensor, wq_a_scale: pl.Tensor, q_norm_weight: pl.Tensor, wq_b: pl.Tensor, wq_b_scale: pl.Tensor,
+    wkv: pl.Tensor, wkv_scale: pl.Tensor, kv_norm_weight: pl.Tensor, attn_sink: pl.Tensor,
+    wo_a: pl.Tensor, wo_a_scale: pl.Tensor, wo_b: pl.Tensor, wo_b_scale: pl.Tensor,
+):
+    l_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_attn_fn, [MIX_HC, HC_DIM], [wl * MIX_HC, 0])
+    l_hc_sc: pl.Tensor[[3], pl.FP32] = pl.slice(hc_attn_scale, [3], [wl * 3])
+    l_hc_bs: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_attn_base, [MIX_HC], [wl * MIX_HC])
+    l_norm: pl.Tensor[[D], pl.BF16] = pl.slice(attn_norm_weight, [D], [wl * D])
+    l_wqa: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN] = wq_a[wl]
+    l_sqa: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0] = pl.slice(wq_a_scale, [D // MX_GROUP, Q_LORA], [wl * (D // MX_GROUP), 0])
+    l_qn: pl.Tensor[[Q_LORA], pl.BF16] = pl.slice(q_norm_weight, [Q_LORA], [wl * Q_LORA])
+    l_wqb: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN] = wq_b[wl]
+    l_sqb: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0] = pl.slice(wq_b_scale, [Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], [wl * (Q_LORA // MX_GROUP), 0])
+    l_wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN] = wkv[wl]
+    l_skv: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = pl.slice(wkv_scale, [D // MX_GROUP, HEAD_DIM], [wl * (D // MX_GROUP), 0])
+    l_kvn: pl.Tensor[[HEAD_DIM], pl.BF16] = pl.slice(kv_norm_weight, [HEAD_DIM], [wl * HEAD_DIM])
+    l_sink: pl.Tensor[[LOCAL_H], pl.FP32] = pl.slice(attn_sink, [LOCAL_H], [wl * LOCAL_H])
+    l_woa: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN] = wo_a[wl]
+    l_soa: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN // 32, O_LORA], pl.FP8E8M0] = wo_a_scale[wl]
+    l_wob: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN] = wo_b[wl]
+    l_sob: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // MX_GROUP, D], [wl * (LOCAL_O_WIDTH // MX_GROUP), 0])
+    return (
+        l_hc_fn, l_hc_sc, l_hc_bs, l_norm, l_wqa, l_sqa, l_qn, l_wqb, l_sqb,
+        l_wkv, l_skv, l_kvn, l_sink, l_woa, l_soa, l_wob, l_sob,
+    )
+
+
+@pl.jit.inline(auto_scope=False)
+def _slice_ffn_weights(
+    wl: pl.Scalar[pl.INDEX],
+    hc_ffn_fn: pl.Tensor, hc_ffn_scale: pl.Tensor, hc_ffn_base: pl.Tensor, ffn_norm_weight: pl.Tensor,
+    gate_weight: pl.Tensor, correction_bias: pl.Tensor,
+    routed_w13: pl.Tensor, routed_w13_scale: pl.Tensor, routed_w2: pl.Tensor, routed_w2_scale: pl.Tensor,
+    shared_w1: pl.Tensor, shared_w1_scale: pl.Tensor, shared_w2: pl.Tensor, shared_w2_scale: pl.Tensor,
+    shared_w3: pl.Tensor, shared_w3_scale: pl.Tensor,
+):
+    base = wl * N_EXPERTS
+    f_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [wl * MIX_HC, 0])
+    f_sc: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [wl * 3])
+    f_bs: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_ffn_base, [MIX_HC], [wl * MIX_HC])
+    f_norm: pl.Tensor[[D], pl.BF16] = pl.slice(ffn_norm_weight, [D], [wl * D])
+    f_gate: pl.Tensor[[N_EXPERTS, D], pl.BF16] = pl.slice(gate_weight, [N_EXPERTS, D], [base, 0])
+    f_bias: pl.Tensor[[N_EXPERTS], pl.FP32] = pl.slice(correction_bias, [N_EXPERTS], [base])
+    f_w13: pl.Tensor[[N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [base, 0, 0, 0, 0])
+    f_s13: pl.Tensor[[N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [base, 0])
+    f_w2: pl.Tensor[[N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [base, 0, 0, 0])
+    f_s2: pl.Tensor[[N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [N_EXPERTS, (W2_K // MX_GROUP) * D], [base, 0])
+    f_sw1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w1[wl]
+    f_ss1: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w1_scale, [D // MX_GROUP, MOE_INTER], [wl * (D // MX_GROUP), 0])
+    f_sw2: pl.Tensor[[W2_K, D], pl.FP8E4M3FN] = shared_w2[wl]
+    f_ss2: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [wl * (W2_K // MX_GROUP), 0])
+    f_sw3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[wl]
+    f_ss3: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [wl * (D // MX_GROUP), 0])
+    return (
+        f_fn, f_sc, f_bs, f_norm, f_gate, f_bias, f_w13, f_s13, f_w2, f_s2,
+        f_sw1, f_ss1, f_sw2, f_ss2, f_sw3, f_ss3,
+    )
 
 
 @pl.jit.inline(auto_scope=False)
@@ -531,22 +610,8 @@ def decode_encoder(
     if not FUSE_TARGET_ENTRY:
         clear_hc_padding(attention_hidden, T)
     attn_partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    if FUSE_ATTN_MESH_MOE:
-        moe_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
-        attn_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
-        attention_pre_mix = pl.slice(attn_hc_mix, [tokens, HC_MULT], [0, 0])
-        attn_post_mix = attn_hc_mix[T_PAD : 2 * T_PAD, :]
-        attn_comb = attn_hc_mix[2 * T_PAD : 6 * T_PAD, :]
-        attn_residual_mix = pl.reshape(attn_comb, [T_PAD, HC_MULT, HC_MULT])
-        moe_sq = attn_sq
-    else:
-        attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
-        # Match the six-block interface even when the mesh coefficients are unused.
-        moe_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
-        attn_hc_mix = attention_pre_mix
-        moe_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-        attn_post_mix = attention_pre_mix
-        attn_residual_mix = moe_sq
+    moe_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
+    attn_hc_mix, attention_pre_mix, attn_post_mix, attn_residual_mix, moe_sq = _alloc_hc_mix_views(tokens, attn_sq)
     moe_collapsed = attn_partial
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     previous_engram_gate = pl.system.task_invalid()
@@ -643,26 +708,12 @@ def decode_encoder(
                 elif FUSE_ENGRAM_TP8:
                     engram_slot = layer // 14
                     layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [engram_slot * (ENGRAM_K // 32), 0])
-                    if FUSE_ENGRAM_MESH_TP8:
-                        previous_engram_gate = engram_fused_mesh_tp8(
-                            engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
-                            engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
-                            x_hc, x_hc, engram_kv_window, engram_signal, rank,
-                            previous_engram_gate,
-                            mesh_residual=attention_hidden,
-                            mesh_partial=attn_partial,
-                            mesh_hc_mix=moe_hc_mix,
-                            mesh_window=mesh_window,
-                            mesh_signal=mesh_signal,
-                            mesh_epoch=pl.cast(3 + 2 * (layer - 1), pl.INT32),
-                        )
-                    else:
-                        previous_engram_gate = engram_fused_tp8(
-                            engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
-                            engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
-                            x_hc, x_hc, engram_kv_window, engram_signal, rank,
-                            previous_engram_gate, previous_mesh_done,
-                        )
+                    previous_engram_gate = engram_fused_tp8(
+                        engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
+                        engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
+                        x_hc, x_hc, engram_kv_window, engram_signal, rank,
+                        previous_engram_gate, previous_mesh_done,
+                    )
                 else:
                     engram_slot = layer // 14
                     layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [engram_slot * (ENGRAM_K // 32), 0])
@@ -675,23 +726,16 @@ def decode_encoder(
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
             layer_window_cache = pl.slice(window_cache_pool, [window_blocks_per_layer, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], [layer * window_blocks_per_layer, 0, 0, 0])
-            layer_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_attn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
-            layer_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_attn_scale, [3], [weight_layer * 3])
-            layer_hc_base: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_attn_base, [MIX_HC], [weight_layer * MIX_HC])
-            layer_norm_weight: pl.Tensor[[D], pl.BF16] = pl.slice(attn_norm_weight, [D], [weight_layer * D])
-            layer_wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN] = wq_a[weight_layer]
-            layer_wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0] = pl.slice(wq_a_scale, [D // MX_GROUP, Q_LORA], [weight_layer * (D // MX_GROUP), 0])
-            layer_q_norm: pl.Tensor[[Q_LORA], pl.BF16] = pl.slice(q_norm_weight, [Q_LORA], [weight_layer * Q_LORA])
-            layer_wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN] = wq_b[weight_layer]
-            layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0] = pl.slice(wq_b_scale, [Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], [weight_layer * (Q_LORA // MX_GROUP), 0])
-            layer_wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN] = wkv[weight_layer]
-            layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = pl.slice(wkv_scale, [D // MX_GROUP, HEAD_DIM], [weight_layer * (D // MX_GROUP), 0])
-            layer_kv_norm: pl.Tensor[[HEAD_DIM], pl.BF16] = pl.slice(kv_norm_weight, [HEAD_DIM], [weight_layer * HEAD_DIM])
-            layer_sink: pl.Tensor[[LOCAL_H], pl.FP32] = pl.slice(attn_sink, [LOCAL_H], [weight_layer * LOCAL_H])
-            layer_wo_a: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN] = wo_a[weight_layer]
-            layer_wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN // 32, O_LORA], pl.FP8E8M0] = wo_a_scale[weight_layer]
-            layer_wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN] = wo_b[weight_layer]
-            layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // MX_GROUP, D], [weight_layer * (LOCAL_O_WIDTH // MX_GROUP), 0])
+            (
+                layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
+                layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
+                layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+            ) = _slice_attn_weights(
+                weight_layer, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink,
+                wo_a, wo_a_scale, wo_b, wo_b_scale,
+            )
             if layer < 2:
                 decode_swa(
                     x_hc, pre_mix,
@@ -731,81 +775,45 @@ def decode_encoder(
                 full_index_weights_proj: pl.Tensor[[D, INDEX_H], pl.BF16, pl.NZ] = index_weights_proj[full_source_id]
                 if layer == ENGRAM_LAYERS[1]:
                     decode_c2a_full(
-                        x_hc, pre_mix,
-                        layer_hc_fn, layer_hc_scale, layer_hc_base,
-                        layer_norm_weight,
-                        layer_wq_a, layer_wq_a_scale,
-                        layer_q_norm,
-                        layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale,
-                        layer_kv_norm,
-                        layer_sink,
-                        layer_wo_a, layer_wo_a_scale,
-                        layer_wo_b, layer_wo_b_scale,
-                        compressed_token_rope_cos, compressed_token_rope_sin,
-                        window_slots, window_indices,
-                        layer_window_cache,
-                        full_compressed_cache,
-                        token_to_req_indices, c2a_compressed_lens,
-                        full_index_cache, full_index_cache_scale,
-                        c2a_index_block_table, position_ids,
-                        c2a_rope_cos, c2a_rope_sin,
-                        full_c2a_compressor_wkv, full_c2a_compressor_wgate,
-                        query_start_loc, state_block_table,
-                        full_state_cache, full_compressor_norm,
-                        c2a_compressed_slots,
-                        full_index_wk, full_index_norm,
-                        full_index_wq_b, full_index_wq_b_scale, full_index_weights_proj,
-                        topk_indices,
-                        attention_hidden, attention_pre_mix, active_tokens,
-                        mesh_window, mesh_signal, rank, 2 + 2 * layer,
-                        attn_collapsed, attn_sq, False, moe_collapsed, moe_sq,
+                        x_hc, pre_mix, layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
+                        layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                        layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
+                        layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+                        compressed_token_rope_cos, compressed_token_rope_sin, window_slots, window_indices,
+                        layer_window_cache, full_compressed_cache, token_to_req_indices, c2a_compressed_lens,
+                        full_index_cache, full_index_cache_scale, c2a_index_block_table, position_ids,
+                        c2a_rope_cos, c2a_rope_sin, full_c2a_compressor_wkv, full_c2a_compressor_wgate,
+                        query_start_loc, state_block_table, full_state_cache, full_compressor_norm,
+                        c2a_compressed_slots, full_index_wk, full_index_norm,
+                        full_index_wq_b, full_index_wq_b_scale, full_index_weights_proj, topk_indices,
+                        attention_hidden, attention_pre_mix, active_tokens, mesh_window, mesh_signal, rank,
+                        2 + 2 * layer, attn_collapsed, attn_sq, False, moe_collapsed, moe_sq,
                         skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
                         out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
-                        fuse_source=FUSE_SOURCE_FULL,
-                        fuse_moe_mesh=False,
+                        fuse_source=FUSE_SOURCE_FULL, fuse_moe_mesh=False,
                         moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
-                        precomputed_metadata=c2a_metadata, has_precomputed_metadata=True,
-                        rope_cs=token_rope_cs,
+                        precomputed_metadata=c2a_metadata, has_precomputed_metadata=True, rope_cs=token_rope_cs,
                     )
                 else:
                     decode_c2a_full(
-                        x_hc, pre_mix,
-                        layer_hc_fn, layer_hc_scale, layer_hc_base,
-                        layer_norm_weight,
-                        layer_wq_a, layer_wq_a_scale,
-                        layer_q_norm,
-                        layer_wq_b, layer_wq_b_scale,
-                        layer_wkv, layer_wkv_scale,
-                        layer_kv_norm,
-                        layer_sink,
-                        layer_wo_a, layer_wo_a_scale,
-                        layer_wo_b, layer_wo_b_scale,
-                        compressed_token_rope_cos, compressed_token_rope_sin,
-                        window_slots, window_indices,
-                        layer_window_cache,
-                        full_compressed_cache,
-                        token_to_req_indices, c2a_compressed_lens,
-                        full_index_cache, full_index_cache_scale,
-                        c2a_index_block_table, position_ids,
-                        c2a_rope_cos, c2a_rope_sin,
-                        full_c2a_compressor_wkv, full_c2a_compressor_wgate,
-                        query_start_loc, state_block_table,
-                        full_state_cache, full_compressor_norm,
-                        c2a_compressed_slots,
-                        full_index_wk, full_index_norm,
-                        full_index_wq_b, full_index_wq_b_scale, full_index_weights_proj,
-                        topk_indices,
-                        attention_hidden, attention_pre_mix, active_tokens,
-                        mesh_window, mesh_signal, rank, 2 + 2 * layer,
-                        attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                        x_hc, pre_mix, layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
+                        layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                        layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
+                        layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+                        compressed_token_rope_cos, compressed_token_rope_sin, window_slots, window_indices,
+                        layer_window_cache, full_compressed_cache, token_to_req_indices, c2a_compressed_lens,
+                        full_index_cache, full_index_cache_scale, c2a_index_block_table, position_ids,
+                        c2a_rope_cos, c2a_rope_sin, full_c2a_compressor_wkv, full_c2a_compressor_wgate,
+                        query_start_loc, state_block_table, full_state_cache, full_compressor_norm,
+                        c2a_compressed_slots, full_index_wk, full_index_norm,
+                        full_index_wq_b, full_index_wq_b_scale, full_index_weights_proj, topk_indices,
+                        attention_hidden, attention_pre_mix, active_tokens, mesh_window, mesh_signal, rank,
+                        2 + 2 * layer, attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
                         skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
                         out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
-                        fuse_source=FUSE_SOURCE_FULL,
-                        fuse_moe_mesh=FUSE_SOURCE_FULL,
+                        fuse_source=FUSE_SOURCE_FULL, fuse_moe_mesh=FUSE_SOURCE_FULL,
                         moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
-                        precomputed_metadata=c2a_metadata, has_precomputed_metadata=True,
-                        rope_cs=token_rope_cs,
+                        precomputed_metadata=c2a_metadata, has_precomputed_metadata=True, rope_cs=token_rope_cs,
                     )
             else:
                 reuse_source_id = (layer - 2) // 6
@@ -846,23 +854,16 @@ def decode_encoder(
                         out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                         fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
                     )
-            ffn_routed_base = weight_layer * N_EXPERTS
-            ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
-            ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
-            ffn_hc_base: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_ffn_base, [MIX_HC], [weight_layer * MIX_HC])
-            layer_ffn_norm: pl.Tensor[[D], pl.BF16] = pl.slice(ffn_norm_weight, [D], [weight_layer * D])
-            ffn_gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16] = pl.slice(gate_weight, [N_EXPERTS, D], [weight_layer * N_EXPERTS, 0])
-            ffn_correction_bias: pl.Tensor[[N_EXPERTS], pl.FP32] = pl.slice(correction_bias, [N_EXPERTS], [weight_layer * N_EXPERTS])
-            ffn_routed_w13: pl.Tensor[[N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [ffn_routed_base, 0, 0, 0, 0])
-            ffn_routed_w13_scale: pl.Tensor[[N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [ffn_routed_base, 0])
-            ffn_routed_w2: pl.Tensor[[N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [ffn_routed_base, 0, 0, 0])
-            ffn_routed_w2_scale: pl.Tensor[[N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [N_EXPERTS, (W2_K // MX_GROUP) * D], [ffn_routed_base, 0])
-            ffn_shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w1[weight_layer]
-            ffn_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w1_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            ffn_shared_w2: pl.Tensor[[W2_K, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
-            ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
-            ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
-            ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
+            (
+                ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm, ffn_gate_weight, ffn_correction_bias,
+                ffn_routed_w13, ffn_routed_w13_scale, ffn_routed_w2, ffn_routed_w2_scale,
+                ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w2, ffn_shared_w2_scale,
+                ffn_shared_w3, ffn_shared_w3_scale,
+            ) = _slice_ffn_weights(
+                weight_layer, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight,
+                gate_weight, correction_bias, routed_w13, routed_w13_scale, routed_w2, routed_w2_scale,
+                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+            )
             next_is_fused_reuse = FUSE_MOE_MESH_REUSE_ATTN and 2 <= layer and layer < 19 and (layer - 2) % 6 < 5
             next_is_fused_source = FUSE_SOURCE_FULL and (layer == 1 or layer == 7 or layer == 19)
             next_is_fused_engram = FUSE_ENGRAM_MESH_TP8 and (layer == 0 or layer == 13)
@@ -1001,25 +1002,11 @@ def decode_decoder(
         attention_hidden = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
         clear_hc_padding(attention_hidden, T)
         attn_partial = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
-    if FUSE_ATTN_MESH_MOE:
-        if FUSE_SOURCE_FULL:
-            moe_hc_mix = prev_moe_hc_mix
-        else:
-            moe_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
-        attn_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
-        attention_pre_mix = pl.slice(attn_hc_mix, [tokens, HC_MULT], [0, 0])
-        attn_post_mix = attn_hc_mix[T_PAD : 2 * T_PAD, :]
-        attn_comb = attn_hc_mix[2 * T_PAD : 6 * T_PAD, :]
-        attn_residual_mix = pl.reshape(attn_comb, [T_PAD, HC_MULT, HC_MULT])
-        moe_sq = attn_sq
+    if FUSE_ATTN_MESH_MOE and FUSE_SOURCE_FULL:
+        moe_hc_mix = prev_moe_hc_mix
     else:
-        attention_pre_mix = pl.create_tensor([tokens, HC_MULT], dtype=pl.FP32)
-        # Match the six-block interface even when the mesh coefficients are unused.
         moe_hc_mix = pl.create_tensor([6 * T_PAD, HC_MULT], dtype=pl.FP32)
-        attn_hc_mix = attention_pre_mix
-        moe_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-        attn_post_mix = attention_pre_mix
-        attn_residual_mix = moe_sq
+    attn_hc_mix, attention_pre_mix, attn_post_mix, attn_residual_mix, moe_sq = _alloc_hc_mix_views(tokens, attn_sq)
     moe_collapsed = attn_partial
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     pool_blocks_raw = pl.tensor.dim(c1a_index_block_table, 1) * (BLOCK_SIZE // CANDIDATE_BLOCK_SIZE)
@@ -1050,23 +1037,16 @@ def decode_decoder(
             layer_source_id = 3
             layer_compressed_cache_units = pl.slice(compressed_cache_pool, [2 * compressed_blocks_per_source, COMPRESSED_POOL_UNIT_ROWS, 1, COMPRESSED_CACHE_BYTES], [layer_source_id * compressed_blocks_per_source, 0, 0, 0])
             layer_compressed_cache = pl.reshape(layer_compressed_cache_units, [compressed_blocks_per_source, C1A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES])
-            layer_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_attn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
-            layer_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_attn_scale, [3], [weight_layer * 3])
-            layer_hc_base: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_attn_base, [MIX_HC], [weight_layer * MIX_HC])
-            layer_norm_weight: pl.Tensor[[D], pl.BF16] = pl.slice(attn_norm_weight, [D], [weight_layer * D])
-            layer_wq_a: pl.Tensor[[D, Q_LORA], pl.FP8E4M3FN] = wq_a[weight_layer]
-            layer_wq_a_scale: pl.Tensor[[D // MX_GROUP, Q_LORA], pl.FP8E8M0] = pl.slice(wq_a_scale, [D // MX_GROUP, Q_LORA], [weight_layer * (D // MX_GROUP), 0])
-            layer_q_norm: pl.Tensor[[Q_LORA], pl.BF16] = pl.slice(q_norm_weight, [Q_LORA], [weight_layer * Q_LORA])
-            layer_wq_b: pl.Tensor[[Q_LORA, LOCAL_H * HEAD_DIM], pl.FP8E4M3FN] = wq_b[weight_layer]
-            layer_wq_b_scale: pl.Tensor[[Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], pl.FP8E8M0] = pl.slice(wq_b_scale, [Q_LORA // MX_GROUP, LOCAL_H * HEAD_DIM], [weight_layer * (Q_LORA // MX_GROUP), 0])
-            layer_wkv: pl.Tensor[[D, HEAD_DIM], pl.FP8E4M3FN] = wkv[weight_layer]
-            layer_wkv_scale: pl.Tensor[[D // MX_GROUP, HEAD_DIM], pl.FP8E8M0] = pl.slice(wkv_scale, [D // MX_GROUP, HEAD_DIM], [weight_layer * (D // MX_GROUP), 0])
-            layer_kv_norm: pl.Tensor[[HEAD_DIM], pl.BF16] = pl.slice(kv_norm_weight, [HEAD_DIM], [weight_layer * HEAD_DIM])
-            layer_sink: pl.Tensor[[LOCAL_H], pl.FP32] = pl.slice(attn_sink, [LOCAL_H], [weight_layer * LOCAL_H])
-            layer_wo_a: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN, O_LORA], pl.FP8E4M3FN] = wo_a[weight_layer]
-            layer_wo_a_scale: pl.Tensor[[LOCAL_O_GROUPS * O_GROUP_IN // 32, O_LORA], pl.FP8E8M0] = wo_a_scale[weight_layer]
-            layer_wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.FP8E4M3FN] = wo_b[weight_layer]
-            layer_wo_b_scale: pl.Tensor[[LOCAL_O_WIDTH // MX_GROUP, D], pl.FP8E8M0] = pl.slice(wo_b_scale, [LOCAL_O_WIDTH // MX_GROUP, D], [weight_layer * (LOCAL_O_WIDTH // MX_GROUP), 0])
+            (
+                layer_hc_fn, layer_hc_scale, layer_hc_base, layer_norm_weight,
+                layer_wq_a, layer_wq_a_scale, layer_q_norm, layer_wq_b, layer_wq_b_scale,
+                layer_wkv, layer_wkv_scale, layer_kv_norm, layer_sink,
+                layer_wo_a, layer_wo_a_scale, layer_wo_b, layer_wo_b_scale,
+            ) = _slice_attn_weights(
+                weight_layer, hc_attn_fn, hc_attn_scale, hc_attn_base, attn_norm_weight,
+                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight, attn_sink,
+                wo_a, wo_a_scale, wo_b, wo_b_scale,
+            )
             if layer == 20:
                 full_index_source_id = 3
                 full_index_cache_units = pl.slice(index_cache_pool, [2 * index_blocks_per_source, COMPRESSED_POOL_UNIT_ROWS, 1, INDEX_DIM // 2], [full_index_source_id * index_blocks_per_source, 0, 0, 0])
@@ -1216,23 +1196,16 @@ def decode_decoder(
                         out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                         fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
                     )
-            ffn_routed_base = weight_layer * N_EXPERTS
-            ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
-            ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
-            ffn_hc_base: pl.Tensor[[MIX_HC], pl.FP32] = pl.slice(hc_ffn_base, [MIX_HC], [weight_layer * MIX_HC])
-            layer_ffn_norm: pl.Tensor[[D], pl.BF16] = pl.slice(ffn_norm_weight, [D], [weight_layer * D])
-            ffn_gate_weight: pl.Tensor[[N_EXPERTS, D], pl.BF16] = pl.slice(gate_weight, [N_EXPERTS, D], [weight_layer * N_EXPERTS, 0])
-            ffn_correction_bias: pl.Tensor[[N_EXPERTS], pl.FP32] = pl.slice(correction_bias, [N_EXPERTS], [weight_layer * N_EXPERTS])
-            ffn_routed_w13: pl.Tensor[[N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w13, [N_EXPERTS, ROUTED_W13_PANELS, 2, D // 2, ROUTED_W13_PANEL_BYTES], [ffn_routed_base, 0, 0, 0, 0])
-            ffn_routed_w13_scale: pl.Tensor[[N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], pl.FP8E8M0] = pl.slice(routed_w13_scale, [N_EXPERTS, (D // MX_GROUP) * (2 * W2_K)], [ffn_routed_base, 0])
-            ffn_routed_w2: pl.Tensor[[N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], pl.UINT8] = pl.slice(routed_w2, [N_EXPERTS, ROUTED_W2_PANELS, W2_K, ROUTED_W2_PANEL_BYTES], [ffn_routed_base, 0, 0, 0])
-            ffn_routed_w2_scale: pl.Tensor[[N_EXPERTS, (W2_K // MX_GROUP) * D], pl.FP8E8M0] = pl.slice(routed_w2_scale, [N_EXPERTS, (W2_K // MX_GROUP) * D], [ffn_routed_base, 0])
-            ffn_shared_w1: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w1[weight_layer]
-            ffn_shared_w1_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w1_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
-            ffn_shared_w2: pl.Tensor[[W2_K, D], pl.FP8E4M3FN] = shared_w2[weight_layer]
-            ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
-            ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
-            ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
+            (
+                ffn_hc_fn, ffn_hc_scale, ffn_hc_base, layer_ffn_norm, ffn_gate_weight, ffn_correction_bias,
+                ffn_routed_w13, ffn_routed_w13_scale, ffn_routed_w2, ffn_routed_w2_scale,
+                ffn_shared_w1, ffn_shared_w1_scale, ffn_shared_w2, ffn_shared_w2_scale,
+                ffn_shared_w3, ffn_shared_w3_scale,
+            ) = _slice_ffn_weights(
+                weight_layer, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, ffn_norm_weight,
+                gate_weight, correction_bias, routed_w13, routed_w13_scale, routed_w2, routed_w2_scale,
+                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+            )
             if FUSE_MOE_MESH_REUSE_ATTN and layer == DSPARK_TARGET_LAYER_IDS[0]:
                 moe_x_hc_in = x_hc_cap0
             elif FUSE_MOE_MESH_REUSE_ATTN and layer == DSPARK_TARGET_LAYER_IDS[1]:

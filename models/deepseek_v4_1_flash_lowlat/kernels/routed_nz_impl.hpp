@@ -10,7 +10,9 @@
 
 // The three entry points supply their argument indices and FP8 payload offsets.
 #include "dspark_width.hpp"
-#include "mega_sync.hpp"
+#define MEGA_SYNC_ONLY
+#include "mega_tp8_args.hpp"
+#undef MEGA_SYNC_ONLY
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"

@@ -15,7 +15,9 @@
 //   Mode 4: publish the second slot from the gate after the initial mesh exchange.
 //   Mode 5 (mixed): first gate (dual AIV) overlapped with second projection (AIC).
 //   Mode 6 (mixed): target embedding exchange overlapped with both Engram lookups & first projection.
-#include "mega_sync.hpp"
+#define MEGA_SYNC_ONLY
+#include "mega_tp8_args.hpp"
+#undef MEGA_SYNC_ONLY
 #include "mega_reuse_qkv_vf.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
@@ -298,54 +300,26 @@ void decodeFeatureRowVF(typename BfPanel::TileDType __out__ panels, typename Raw
                         float s4, float s5, float s6, float s7) {
     auto src = (__ubuf__ uint8_t*)__cce_get_tile_ptr(raw);
     auto dst = (__ubuf__ BF*)__cce_get_tile_ptr(panels);
+    const float sc[8] = {s0, s1, s2, s3, s4, s5, s6, s7};
     __VEC_SCOPE__ {
         const MaskReg all = pset_b32(PAT_ALL);
         const MaskReg low = pset_b32(PAT_VL32);
         const MaskReg bytes = pset_b8(PAT_ALL);
         const uint32_t row_off = static_cast<uint32_t>(row) * 64u;
-        vector_f8e4m3 in;
-        vector_f32 val, sa, sb;
-        vector_bf16 out;
-
-        // Panel 0 (cols 0..63)
-        vlds((vector_u8&)in, src, 0, UNPK4_B8);
-        vcvt(val, in, bytes, PART_P0);
-        vbr(sa, s0);
-        vbr(sb, s1);
-        vsel(sa, sa, sb, low);
-        vmul(val, val, sa, all, MODE_ZEROING);
-        vcvt(out, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
-        vsts(out, dst, 0u * 1024u + row_off, PK_B32, all);
-
-        // Panel 1 (cols 64..127)
-        vlds((vector_u8&)in, src, 64, UNPK4_B8);
-        vcvt(val, in, bytes, PART_P0);
-        vbr(sa, s2);
-        vbr(sb, s3);
-        vsel(sa, sa, sb, low);
-        vmul(val, val, sa, all, MODE_ZEROING);
-        vcvt(out, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
-        vsts(out, dst, 1u * 1024u + row_off, PK_B32, all);
-
-        // Panel 2 (cols 128..191)
-        vlds((vector_u8&)in, src, 128, UNPK4_B8);
-        vcvt(val, in, bytes, PART_P0);
-        vbr(sa, s4);
-        vbr(sb, s5);
-        vsel(sa, sa, sb, low);
-        vmul(val, val, sa, all, MODE_ZEROING);
-        vcvt(out, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
-        vsts(out, dst, 2u * 1024u + row_off, PK_B32, all);
-
-        // Panel 3 (cols 192..255)
-        vlds((vector_u8&)in, src, 192, UNPK4_B8);
-        vcvt(val, in, bytes, PART_P0);
-        vbr(sa, s6);
-        vbr(sb, s7);
-        vsel(sa, sa, sb, low);
-        vmul(val, val, sa, all, MODE_ZEROING);
-        vcvt(out, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
-        vsts(out, dst, 3u * 1024u + row_off, PK_B32, all);
+#pragma unroll
+        for (uint16_t p = 0; p < 4u; ++p) {
+            vector_f8e4m3 in;
+            vector_f32 val, sa, sb;
+            vector_bf16 out;
+            vlds((vector_u8&)in, src, static_cast<uint32_t>(p) * 64u, UNPK4_B8);
+            vcvt(val, in, bytes, PART_P0);
+            vbr(sa, sc[2u * p]);
+            vbr(sb, sc[2u * p + 1u]);
+            vsel(sa, sa, sb, low);
+            vmul(val, val, sa, all, MODE_ZEROING);
+            vcvt(out, val, all, ROUND_R, RS_DISABLE, PART_EVEN);
+            vsts(out, dst, static_cast<uint32_t>(p) * 1024u + row_off, PK_B32, all);
+        }
     }
 }
 
@@ -569,6 +543,14 @@ void engramGateRowVF(typename HiddenT::TileDType __out__ out_arg, typename Hidde
     }
 }
 
+template <int W>
+__aicore__ inline void load_kv_chunk(int ub_addr, __gm__ BF* src_ptr) {
+    Vec<BF, 1, W> t;
+    TASSIGN(t, ub_addr);
+    ND<BF, 1, W> gm(src_ptr);
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
+}
+
 __aicore__ inline void load_kv_slice_from_window(int ub_base, __gm__ BF* local_kv, __gm__ BF* window,
                                                  int rank, int slot, int row, int global_col) {
     const int lane_rows = slot * TP_SIZE * T_PAD;
@@ -582,32 +564,12 @@ __aicore__ inline void load_kv_slice_from_window(int ub_base, __gm__ BF* local_k
         __gm__ BF* src_ptr = (shard == rank)
             ? (local_kv + row * KV_OUT_LOCAL + off)
             : (window + (lane_rows + shard * T_PAD + row) * KV_OUT_LOCAL + off);
-        if (take == 3200) {
-            Vec<BF, 1, 3200> t;
-            TASSIGN(t, ub_base + dst_elem * 2);
-            ND<BF, 1, 3200> gm(src_ptr);
-            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
-        } else if (take == 2560) {
-            Vec<BF, 1, 2560> t;
-            TASSIGN(t, ub_base + dst_elem * 2);
-            ND<BF, 1, 2560> gm(src_ptr);
-            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
-        } else if (take == 1920) {
-            Vec<BF, 1, 1920> t;
-            TASSIGN(t, ub_base + dst_elem * 2);
-            ND<BF, 1, 1920> gm(src_ptr);
-            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
-        } else if (take == 1280) {
-            Vec<BF, 1, 1280> t;
-            TASSIGN(t, ub_base + dst_elem * 2);
-            ND<BF, 1, 1280> gm(src_ptr);
-            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
-        } else {
-            Vec<BF, 1, 640> t;
-            TASSIGN(t, ub_base + dst_elem * 2);
-            ND<BF, 1, 640> gm(src_ptr);
-            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(t, gm);
-        }
+        const int ub_addr = ub_base + dst_elem * 2;
+        if (take == 3200) load_kv_chunk<3200>(ub_addr, src_ptr);
+        else if (take == 2560) load_kv_chunk<2560>(ub_addr, src_ptr);
+        else if (take == 1920) load_kv_chunk<1920>(ub_addr, src_ptr);
+        else if (take == 1280) load_kv_chunk<1280>(ub_addr, src_ptr);
+        else load_kv_chunk<640>(ub_addr, src_ptr);
         col += take;
         dst_elem += take;
         rem -= take;
@@ -736,204 +698,14 @@ __aicore__ inline void engram_gate_direct(Args args, int v) {
     TSTORE(out_gm, output);
 }
 
-// Rank-ordered BF16 mesh all-reduce + HC post (bit-exact with mega_hc_mesh.hpp::meshHcPairVF).
-template <class StripsT, class StreamsT, class MixT, class CombT>
-__tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
-void engramMeshHcPostVF(typename StreamsT::TileDType __out__ hidden_arg,
-                        typename StripsT::TileDType __in__ strips_arg,
-                        typename StreamsT::TileDType __in__ res_arg,
-                        typename MixT::TileDType __in__ post_arg,
-                        typename CombT::TileDType __in__ comb_arg) {
-    auto src = (__ubuf__ BF*)__cce_get_tile_ptr(strips_arg);
-    auto x = (__ubuf__ float*)__cce_get_tile_ptr(res_arg);
-    auto p = (__ubuf__ float*)__cce_get_tile_ptr(post_arg);
-    auto c = (__ubuf__ float*)__cce_get_tile_ptr(comb_arg);
-    auto dst = (__ubuf__ float*)__cce_get_tile_ptr(hidden_arg);
-    constexpr uint16_t Rows = CombT::Rows;
-    __VEC_SCOPE__ {
-        const MaskReg all = pset_b32(PAT_ALL);
-#pragma unroll
-        for (uint16_t row = 0; row < Rows; ++row) {
-            for (uint16_t segment = 0; segment < 4u; ++segment) {
-                const uint32_t off = row * 256u + segment * 64u;
-                vector_f32 total, attention;
-                vbr(total, 0.0f);
-#pragma unroll
-                for (uint16_t r = 0; r < 8u; ++r) {
-                    vector_bf16 part;
-                    vector_f32 wide;
-                    vlds(part, src, r * (Rows * 256u) + off, UNPK_B16);
-                    vcvt(wide, part, all, PART_EVEN);
-                    vadd(total, total, wide, all, MODE_ZEROING);
-                }
-                vector_bf16 rounded;
-                vcvt(rounded, total, all, ROUND_R, RS_DISABLE, PART_EVEN);
-                vcvt(attention, rounded, all, PART_EVEN);
-
-                const uint32_t base = row * 1024u + segment * 64u;
-                vector_f32 r0, r1, r2, r3;
-                vlds(r0, x, base, NORM);
-                vlds(r1, x, base + 256u, NORM);
-                vlds(r2, x, base + 512u, NORM);
-                vlds(r3, x, base + 768u, NORM);
-#pragma unroll
-                for (uint16_t h = 0; h < 4u; ++h) {
-                    vector_f32 gain, c0, c1, c2, c3, value;
-                    vlds(gain, p, row * 8u + h, BRC_B32);
-                    vlds(c0, c, row * 16u + h, BRC_B32);
-                    vlds(c1, c, row * 16u + 4u + h, BRC_B32);
-                    vlds(c2, c, row * 16u + 8u + h, BRC_B32);
-                    vlds(c3, c, row * 16u + 12u + h, BRC_B32);
-                    vmul(value, attention, gain, all, MODE_ZEROING);
-                    vmula(value, r0, c0, all, MODE_ZEROING);
-                    vmula(value, r1, c1, all, MODE_ZEROING);
-                    vmula(value, r2, c2, all, MODE_ZEROING);
-                    vmula(value, r3, c3, all, MODE_ZEROING);
-                    vsts(value, dst, base + h * 256u, NORM_B32, all);
-                }
-            }
-        }
-    }
-}
-
-template <int Rows>
-__aicore__ inline void engram_mesh_hc_post_strip(Args args, int start, int col, int laneRow) {
-    auto mix = v_data<float>(args, V_MESH_HC_MIX);
-    auto post_mix = mix + 64;
-    auto comb_mix = mix + 128;
-    auto window = v_data<BF>(args, V_MESH_WINDOW);
-
-    Vec<float, Rows * 4, 256> residual, hidden;
-    Tile<TileType::Vec, float, Rows, 8, BLayout::RowMajor, Rows, 4> post;
-    Vec<float, Rows, 16> comb;
-    Vec<BF, 8 * Rows, 256> strips;
-    constexpr int RES_UB = 0;
-    constexpr int POST_UB = 12288;
-    constexpr int COMB_UB = 12800;
-    constexpr int STRIPS_UB = 13312;
-    constexpr int HID_UB = 26112;
-    static_assert(Rows <= 3 && HID_UB + 12 * 256 * 4 <= 240 * 1024);
-
-    TASSIGN(residual, RES_UB);
-    TASSIGN(post, POST_UB);
-    TASSIGN(comb, COMB_UB);
-    TASSIGN(strips, STRIPS_UB);
-    TASSIGN(hidden, HID_UB);
-
-    ND<float, Rows * 4, 256, D> res_src(v_data<float>(args, V_MESH_RESIDUAL) + start * 20480 + col);
-    ND<float, Rows, 4> post_src(post_mix + start * 4);
-    ND<float, Rows, 16> comb_src(comb_mix + start * 16);
-    GlobalTensor<BF, Shape<1, 1, 8, Rows, 256>, pto::Stride<655360, 655360, 81920, D, 1>> ranks(
-        window + (laneRow + start) * D + col);
-    TLOAD(residual, res_src);
-    TLOAD(post, post_src);
-    TLOAD(comb, comb_src);
-    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(strips, ranks);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-
-    engramMeshHcPostVF<decltype(strips), decltype(hidden), decltype(post), decltype(comb)>(
-        hidden.data(), strips.data(), residual.data(), post.data(), comb.data());
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-
-    ND<float, Rows * 4, 256, D> x_dst(v_data<float>(args, V_X_HC) + start * 20480 + col);
-    TSTORE(x_dst, hidden);
-    set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-    wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-    set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-    wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-}
-
 // Mode 3: Fused 8-row MoE one-hop mesh + HC-post -> hot L2 X_HC -> direct Engram gate/apply.
 __aicore__ inline void engram_mesh_and_gate(Args args, int v) {
     const int rank = static_cast<int>(args[V_RANK]);
     const int epoch = static_cast<int>(args[V_MESH_EPOCH]);
-    const int bank = (epoch - 1) & 1;
-    const int laneRow = bank * 128;
-    constexpr int STAMP_ROW = 8;
-    constexpr int STAMP_UB = 24576;
-    using MeshSignal = ND<int32_t, 1, 1, 32>;
-
-    auto window = v_data<BF>(args, V_MESH_WINDOW);
-    auto signals = v_data<int32_t>(args, V_MESH_SIGNAL);
-    auto partial_base = v_data<BF>(args, V_MESH_PARTIAL);
-
-    if (v < 60) {
-        const int group = v / 15;
-        const int strip = v % 15;
-        const int send_start = group * 2;
-        const int signalOffset = (bank * 4 + group) * 32;
-        auto partial = partial_base + send_start * D;
-        if (strip < 7) {
-            Vec<int32_t, 1, 8> stamp;
-            TASSIGN(stamp, STAMP_UB);
-            TEXPANDS(stamp, epoch);
-            set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
-            const int peer = strip >= rank ? strip + 1 : strip;
-            mega_sync::refresh_peers(args[V_MESH_WIN_CTX], rank, peer);
-            dsb(DSB_DDR);
-            Vec<BF, 2, D> stage;
-            TASSIGN(stage, 0);
-            ND<BF, 2, D> src(partial);
-            TLOAD(stage, src);
-            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-            const int myRow = laneRow + rank * 16 + send_start;
-            auto row = mega_sync::peer_address(window, args[V_MESH_WIN_CTX], peer) + myRow * D;
-            ND<BF, 2, D> dst(row);
-            auto completion = reinterpret_cast<__gm__ int32_t*>(row + STAMP_ROW * D);
-            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-            TSTORE(dst, stage);
-            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            dsb(DSB_DDR);
-            set_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_S, PIPE_MTE3, EVENT_ID0);
-            ND<int32_t, 1, 8> sdst(completion);
-            wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
-            TSTORE(sdst, stamp);
-            mega_sync::aiv_signal<ENGRAM_AIV_MESH_READY>();
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        } else if (strip < 14) {
-            const int index = strip - 7;
-            const int peer = index >= rank ? index + 1 : index;
-            const int row = laneRow + peer * 16 + STAMP_ROW + send_start;
-            auto flag = reinterpret_cast<__gm__ int32_t*>(window + row * D);
-            MeshSignal ready(flag);
-            pto::comm::TWAIT(ready, epoch, pto::comm::WaitCmp::EQ);
-            st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(flag), 0);
-            mega_sync::aiv_signal_after_scalar<ENGRAM_AIV_MESH_READY, EVENT_ID6>();
-        } else {
-            const int myRow = laneRow + rank * 16 + send_start;
-            Vec<BF, 2, D> stage;
-            TASSIGN(stage, 0);
-            ND<BF, 2, D> src(partial);
-            ND<BF, 2, D> dst(window + myRow * D);
-            TLOAD(stage, src);
-            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-            TSTORE(dst, stage);
-            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-            dsb(DSB_DDR);
-            MeshSignal progress(signals + signalOffset);
-            pto::comm::TNOTIFY(progress, 7, pto::comm::NotifyOp::AtomicAdd);
-            mega_sync::aiv_signal_after_scalar<ENGRAM_AIV_MESH_READY, EVENT_ID6>();
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        }
-    } else {
-        mega_sync::aiv_signal<ENGRAM_AIV_MESH_READY>();
-    }
-    mega_sync::aiv_wait<ENGRAM_AIV_MESH_READY, PIPE_S>();
-    dsb(DSB_DDR);
-    set_flag(PIPE_S, PIPE_MTE2, EVENT_ID5);
-    wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID5);
+    const int laneRow = ((epoch - 1) & 1) * 128;
+    mega_sync::one_hop_mesh_exchange<ENGRAM_AIV_MESH_READY>(
+        v, rank, epoch, args[V_MESH_WIN_CTX], v_data<BF>(args, V_MESH_PARTIAL),
+        v_data<BF>(args, V_MESH_WINDOW), v_data<int32_t>(args, V_MESH_SIGNAL));
 
     // The second projection has long since completed. Use the four spare
     // lanes and three final strips instead of a separate seven-block launch.
@@ -945,10 +717,14 @@ __aicore__ inline void engram_mesh_and_gate(Args args, int v) {
     if (v < 60) {
         const int row_group = v / 20;
         const int col = (v % 20) * 256;
+        auto mix = v_data<float>(args, V_MESH_HC_MIX);
+        auto win = v_data<BF>(args, V_MESH_WINDOW);
+        auto res = v_data<float>(args, V_MESH_RESIDUAL);
+        auto xhc = v_data<float>(args, V_X_HC);
         if (row_group < 2)
-            engram_mesh_hc_post_strip<3>(args, row_group * 3, col, laneRow);
+            mesh_hc_post_strip<3, false, true, false>(mix, win, res, xhc, nullptr, nullptr, row_group * 3, col, laneRow);
         else
-            engram_mesh_hc_post_strip<2>(args, 6, col, laneRow);
+            mesh_hc_post_strip<2, false, true, false>(mix, win, res, xhc, nullptr, nullptr, 6, col, laneRow);
     }
     mega_sync::aiv_signal<ENGRAM_AIV_MESH_DONE>();
     mega_sync::aiv_wait<ENGRAM_AIV_MESH_DONE, PIPE_MTE2>();

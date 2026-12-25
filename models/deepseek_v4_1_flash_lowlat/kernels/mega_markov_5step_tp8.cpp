@@ -19,75 +19,6 @@
 
 #if defined(__DAV_VEC__)
 namespace pto {
-// Track the earliest maximum of (base + product) in each lane without UB roundtrip.
-template <class Base, class Prod, class Result>
-__tf__ PTO_INTERNAL OP_NAME(TROWARGMAX) OP_TYPE(reduce)
-void fusedAddFirstMaxVF(typename Result::TileDType __out__ result,
-                        typename Base::TileDType __in__ base_arg,
-                        typename Prod::TileDType __in__ prod_arg,
-                        int width, int col_base) {
-    auto bv = (__ubuf__ float*)__cce_get_tile_ptr(base_arg);
-    auto pv = (__ubuf__ float*)__cce_get_tile_ptr(prod_arg);
-    auto out = (__ubuf__ uint32_t*)__cce_get_tile_ptr(result);
-    __VEC_SCOPE__ {
-        auto all = pset_b32(PAT_ALL);
-        auto one = pset_b32(PAT_VL1);
-        vector_f32 b0, p0, best, peak, level;
-        vector_s32 ids, winner, first;
-        vlds(b0, bv, 0, NORM);
-        vlds(p0, pv, 0, NORM);
-        vadd(best, b0, p0, all, MODE_ZEROING);
-        vci(ids, 0, INC_ORDER);
-        vci(winner, 0, INC_ORDER);
-        const uint16_t chunks = static_cast<uint16_t>((width + 63) / 64);
-        for (uint16_t j = 1; j < chunks; ++j) {
-            vector_f32 bj, pj, current;
-            MaskReg active, improved;
-            vlds(bj, bv, j * 64, NORM);
-            vlds(pj, pv, j * 64, NORM);
-            vadd(current, bj, pj, all, MODE_ZEROING);
-            vadds(ids, ids, 64, all, MODE_ZEROING);
-            vcmps_lt(active, ids, width, all);
-            vcmp_gt(improved, current, best, active);
-            vsel(best, current, best, improved);
-            vsel(winner, ids, winner, improved);
-        }
-        vcmax(peak, best, all, MODE_ZEROING);
-        vdup(level, peak, all, POS_LOWEST, MODE_ZEROING);
-        MaskReg equal;
-        vcmp_eq(equal, best, level, all);
-        vcmin(first, winner, equal, MODE_ZEROING);
-        vadds(first, first, col_base, one, MODE_ZEROING);
-        vsts((vector_u32&)peak, out, 0, ONEPT_B32, one);
-        vsts((vector_u32&)first, out, 1, ONEPT_B32, one);
-    }
-}
-
-// Panel pairs are stored as [global ID, maximum bits].
-template <class Pairs, class Result>
-__tf__ PTO_INTERNAL OP_NAME(TROWARGMAX) OP_TYPE(reduce)
-void panelMaxVF(typename Result::TileDType __out__ result, typename Pairs::TileDType __in__ pairs) {
-    auto src = (__ubuf__ uint32_t*)__cce_get_tile_ptr(pairs);
-    auto dst = (__ubuf__ uint32_t*)__cce_get_tile_ptr(result);
-    __VEC_SCOPE__ {
-        auto live = pset_b32(PAT_VL32);
-        auto one = pset_b32(PAT_VL1);
-        vector_u32 offsets, ids, first;
-        vector_f32 scores, maximum, level;
-        MaskReg equal;
-        vci((vector_s32&)offsets, 0, INC_ORDER);
-        vshls(offsets, offsets, 1, live, MODE_ZEROING);
-        vgather2(ids, src, offsets, live);
-        vgather2((vector_u32&)scores, src + 1, offsets, live);
-        vcmax(maximum, scores, live, MODE_ZEROING);
-        vdup(level, maximum, live, POS_LOWEST, MODE_ZEROING);
-        vcmp_eq(equal, scores, level, live);
-        vcmin(first, ids, equal, MODE_ZEROING);
-        vsts(first, dst, 0, ONEPT_B32, one);
-        vsts((vector_u32&)maximum, dst, 1, ONEPT_B32, one);
-    }
-}
-
 template <class Input, class Weight, class Result>
 __tf__ PTO_INTERNAL OP_NAME(TMUL) OP_TYPE(element_wise)
 void confidenceVF(typename Result::TileDType __out__ result, typename Input::TileDType __in__ input,
@@ -244,46 +175,53 @@ __aicore__ inline void cube(Args args, int worker, int rank) {
     int first = rank * SHARD_SIZE + worker * PANEL;
     auto w2_gm = tensor_data<BF>(args, MARKOV_W2);
     auto w1_gm = tensor_data<BF>(args, MARKOV_W1);
-
+    Tile<TileType::Mat, BF, 16, K, BLayout::ColMajor, 1, K, SLayout::RowMajor, 512> embedding;
+    TASSIGN(embedding, EMBED_BASE);
+    Transposed<HALF_PANEL> weight0, weight1;
+    Transposed<N> full_weight;
     if constexpr (N == PANEL) {
         Tile<TileType::Mat, BF, HALF_PANEL, K, BLayout::ColMajor, HALF_PANEL, K, SLayout::RowMajor, 512> panel0, panel1;
-        Transposed<HALF_PANEL> weight0, weight1;
         TASSIGN(panel0, 0);
         TASSIGN(weight0, 0);
         TASSIGN(panel1, HALF_W2_BYTES);
         TASSIGN(weight1, HALF_W2_BYTES);
-
-        // Issue first 128 KiB W2 half + step-0 W1 embedding ahead of second 128 KiB W2 half so
-        // step-0 multiply(col=0..255) overlaps cold HBM load of W2(col=256..511).
+        // Issue first 128 KiB W2 half + step-0 W1 ahead of second W2 half to overlap cold HBM load.
         ND<BF, HALF_PANEL, K> w2_0(w2_gm + first * K);
         TLOAD<pto::TLoadL2Hint::NotAllocKeep>(panel0, w2_0);
-        int token0 = previous(args, scratch, 0);
-        ND<BF, 1, K> w1_0(w1_gm + token0 * K);
-        Tile<TileType::Mat, BF, 16, K, BLayout::ColMajor, 1, K, SLayout::RowMajor, 512> embedding;
-        TASSIGN(embedding, EMBED_BASE);
+        ND<BF, 1, K> w1_0(w1_gm + previous(args, scratch, 0) * K);
         TLOAD(embedding, w1_0);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-
         ND<BF, HALF_PANEL, K> w2_1(w2_gm + (first + HALF_PANEL) * K);
         TLOAD<pto::TLoadL2Hint::NotAllocKeep>(panel1, w2_1);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
+    } else {
+        Tile<TileType::Mat, BF, N, K, BLayout::ColMajor, N, K, SLayout::RowMajor, 512> panel;
+        TASSIGN(panel, 0);
+        TASSIGN(full_weight, 0);
+        ND<BF, N, K> w2(w2_gm + first * K);
+        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(panel, w2);
+    }
 
-        for (int step = 0; step < STEPS; ++step) {
-            if (step > 0) {
-                int token = previous(args, scratch, step);
-                ND<BF, 1, K> w1(w1_gm + token * K);
-                TLOAD(embedding, w1);
-                set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-            }
-            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-            Left left[4];
-            for (int s = 0; s < 4; ++s) {
-                TASSIGN(left[s], s * 2048);
-                TEXTRACT(left[s], embedding, 0, s * 64);
-            }
-            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
-            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+    for (int step = 0; step < STEPS; ++step) {
+        if constexpr (N != PANEL) {
+            ND<BF, 1, K> w1(w1_gm + previous(args, scratch, step) * K);
+            TLOAD(embedding, w1);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        } else if (step > 0) {
+            ND<BF, 1, K> w1(w1_gm + previous(args, scratch, step) * K);
+            TLOAD(embedding, w1);
+            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        }
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        Left left[4];
+        for (int s = 0; s < 4; ++s) {
+            TASSIGN(left[s], s * 2048);
+            TEXTRACT(left[s], embedding, 0, s * 64);
+        }
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+        if constexpr (N == PANEL) {
             if (step == 0)
                 multiply<HALF_PANEL, HALF_PANEL, false>(left, weight0, 0, 0);
             else
@@ -291,80 +229,38 @@ __aicore__ inline void cube(Args args, int worker, int rank) {
             if (step == 0)
                 wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID1);
             multiply<HALF_PANEL, HALF_PANEL, false>(left, weight1, 0, HALF_PANEL);
-            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
+        } else {
+            static_assert(N == 288);
+            multiply<256, N>(left, full_weight, 0, 0);
+            multiply<32, N>(left, full_weight, N - 32, N - 32);
+        }
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
 
-            Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 1, N, SLayout::RowMajor, 1024> first_row;
-            TASSIGN(first_row, 0);
-            Row<N> product;
-            TASSIGN(product, PRODUCT);
-            set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-            TINSERT<decltype(product), decltype(first_row), AccToVecMode::SingleModeVec0>(product, first_row, 0, 0);
-            set_intra_block(PIPE_FIX, PRODUCT_READY);
-            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
-            if (step + 1 < STEPS) {
-                // Pre-stage next step's first two K=64 L0B banks of weight0 during the HCCS wait.
+        Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 1, N, SLayout::RowMajor, 1024> first_row;
+        TASSIGN(first_row, 0);
+        Row<N> product;
+        TASSIGN(product, PRODUCT);
+        set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+        TINSERT<decltype(product), decltype(first_row), AccToVecMode::SingleModeVec0>(product, first_row, 0, 0);
+        set_intra_block(PIPE_FIX, PRODUCT_READY);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
+        if (step + 1 < STEPS) {
+            if constexpr (N == PANEL) {
                 Tile<TileType::Right, BF, 64, HALF_PANEL, BLayout::RowMajor, 64, HALF_PANEL, SLayout::ColMajor, 512>
                     r0, r1;
                 TASSIGN(r0, 0);
                 TASSIGN(r1, 32768);
                 TEXTRACT(r0, weight0, 0, 0);
                 TEXTRACT(r1, weight0, 64, 0);
-                set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-                wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-                if ((step & 1) == 0)
-                    mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE, PIPE_S>();
-                else
-                    mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE + 1, PIPE_S>();
             }
-        }
-    } else {
-        Tile<TileType::Mat, BF, N, K, BLayout::ColMajor, N, K, SLayout::RowMajor, 512> panel;
-        Transposed<N> weight;
-        TASSIGN(panel, 0);
-        TASSIGN(weight, 0);
-        ND<BF, N, K> w2(w2_gm + first * K);
-        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(panel, w2);
-        for (int step = 0; step < STEPS; ++step) {
-            int token = previous(args, scratch, step);
-            ND<BF, 1, K> w1(w1_gm + token * K);
-            Tile<TileType::Mat, BF, 16, K, BLayout::ColMajor, 1, K, SLayout::RowMajor, 512> embedding;
-            TASSIGN(embedding, EMBED_BASE);
-            TLOAD(embedding, w1);
-            set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-            Left left[4];
-            for (int s = 0; s < 4; ++s) {
-                TASSIGN(left[s], s * 2048);
-                TEXTRACT(left[s], embedding, 0, s * 64);
-            }
-            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
-            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-            static_assert(N == 288);
-            multiply<256, N>(left, weight, 0, 0);
-            multiply<32, N>(left, weight, N - 32, N - 32);
-            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-
-            Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 1, N, SLayout::RowMajor, 1024> first_row;
-            TASSIGN(first_row, 0);
-            Row<N> product;
-            TASSIGN(product, PRODUCT);
-            set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-            wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-            TINSERT<decltype(product), decltype(first_row), AccToVecMode::SingleModeVec0>(product, first_row, 0, 0);
-            set_intra_block(PIPE_FIX, PRODUCT_READY);
-            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID2);
-            if (step + 1 < STEPS) {
-                set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-                wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-                if ((step & 1) == 0)
-                    mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE, PIPE_S>();
-                else
-                    mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE + 1, PIPE_S>();
-            }
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+            if ((step & 1) == 0)
+                mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE, PIPE_S>();
+            else
+                mega_sync::aic_wait_aiv0<MARKOV_LOCAL_STEP_BASE + 1, PIPE_S>();
         }
     }
     set_ctrl(saved);
@@ -475,7 +371,7 @@ __aicore__ inline void score_panel_cached(__gm__ Scratch* scratch, int panel, in
         TADD(scores, base_row, product);
         firstMaxVF<decltype(vectors), decltype(result)>(result.data(), vectors.data(), N, rank * SHARD_SIZE + col);
     } else {
-        fusedAddFirstMaxVF<decltype(base_vec), decltype(prod_vec), decltype(result)>(
+        firstMaxImplVF<true, decltype(base_vec), decltype(prod_vec), decltype(result)>(
             result.data(), base_vec.data(), prod_vec.data(), N, rank * SHARD_SIZE + col);
     }
     scalar_ready();
@@ -493,7 +389,7 @@ __aicore__ inline void exchange_max(Args args, __gm__ Scratch* scratch, int id, 
     ND<uint32_t, 1, 64> src(reinterpret_cast<__gm__ uint32_t*>(scratch->panels));
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(pairs, src);
     loaded();
-    panelMaxVF<decltype(pairs), decltype(result)>(result.data(), pairs.data());
+    foldWinnerPairsVF<decltype(pairs), decltype(result)>(result.data(), pairs.data());
     auto slot = reinterpret_cast<__gm__ uint32_t*>(mailbox(args, MAX_MAILBOX_BASE, step, rank));
     int peer = (rank + id) % TP;
     ND<uint32_t, 1, 8> dst(id == 0 ? slot : peer_address(slot, args[WIN_CTX], peer));
@@ -561,7 +457,7 @@ __aicore__ inline void exchange_and_reduce_max_greedy(Args args, __gm__ Scratch*
     ND<uint32_t, 1, 64> src(reinterpret_cast<__gm__ uint32_t*>(scratch->panels));
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(pairs, src);
     loaded();
-    panelMaxVF<decltype(pairs), decltype(result)>(result.data(), pairs.data());
+    foldWinnerPairsVF<decltype(pairs), decltype(result)>(result.data(), pairs.data());
     scalar_ready();
     const uint32_t local_tok = result.GetValue(0);
     const uint32_t local_score_bits = result.GetValue(1);
@@ -801,34 +697,49 @@ __aicore__ inline void store_probs(Args args, __gm__ Scratch* scratch, int id, b
     }
 }
 
-__aicore__ inline void clear_prior_signals(Args args, int worker) {
-    if (worker == 1) {
-        auto ptr = tensor_data<int32_t>(args, MESH_SIG);
-        const int64_t stride = row_stride(args, MESH_SIG);
-        for (int i = 0; i < MESH_SIGNAL_ROWS; ++i)
-            st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(ptr + i * stride), 0);
-        dsb(DSB_DDR);
-    } else if (worker == 2) {
-        auto ptr = tensor_data<int32_t>(args, ENGRAM_SIG);
-        const int64_t stride = row_stride(args, ENGRAM_SIG);
-        for (int i = 0; i < TP; ++i)
-            st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(ptr + i * stride), 0);
-        dsb(DSB_DDR);
-    } else if (worker == 3) {
-        auto ptr = tensor_data<int32_t>(args, TARGET_SIG);
-        const int64_t stride = row_stride(args, TARGET_SIG);
-        for (int i = 0; i < TP; ++i)
-            st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(ptr + i * stride), 0);
-        dsb(DSB_DDR);
-    }
-}
-
-__aicore__ inline void clear_markov_signal(Args args) {
-    auto ptr = tensor_data<int32_t>(args, SIGNAL);
-    const int64_t stride = row_stride(args, SIGNAL);
-    for (int i = 0; i < STEPS * TP; ++i)
+__aicore__ inline void clear_signal_rows(Args args, Arg arg, int rows) {
+    auto ptr = tensor_data<int32_t>(args, arg);
+    const int64_t stride = row_stride(args, arg);
+    for (int i = 0; i < rows; ++i)
         st_dev(uint32_t{0}, reinterpret_cast<__gm__ uint32_t*>(ptr + i * stride), 0);
     dsb(DSB_DDR);
+}
+
+__aicore__ inline void clear_prior_signals(Args args, int worker) {
+    if (worker == 1) clear_signal_rows(args, MESH_SIG, MESH_SIGNAL_ROWS);
+    else if (worker == 2) clear_signal_rows(args, ENGRAM_SIG, TP);
+    else if (worker == 3) clear_signal_rows(args, TARGET_SIG, TP);
+}
+
+template <uint16_t Base>
+__aicore__ inline void aiv_signal_pp(bool even) {
+    if (even) mega_sync::aiv_signal<Base>();
+    else mega_sync::aiv_signal<Base + 1>();
+}
+
+template <uint16_t Base>
+__aicore__ inline void aiv_signal_scalar_pp(bool even) {
+    if (even) mega_sync::aiv_signal_after_scalar<Base>();
+    else mega_sync::aiv_signal_after_scalar<Base + 1>();
+}
+
+template <uint16_t Base, pipe_t Pipe>
+__aicore__ inline void aiv_wait_pp(bool even) {
+    if (even) mega_sync::aiv_wait<Base, Pipe>();
+    else mega_sync::aiv_wait<Base + 1, Pipe>();
+}
+
+__aicore__ inline void step_release_pp(bool even, bool wrote_scalar, bool need_scalar_wait, bool forward_cube) {
+    if (wrote_scalar) aiv_signal_scalar_pp<MARKOV_AIV_STEP_BASE>(even);
+    else aiv_signal_pp<MARKOV_AIV_STEP_BASE>(even);
+    if (need_scalar_wait) {
+        aiv_wait_pp<MARKOV_AIV_STEP_BASE, PIPE_S>(even);
+        dsb(DSB_DDR);
+    } else if (even) {
+        mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE, MARKOV_LOCAL_STEP_BASE>(forward_cube);
+    } else {
+        mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE + 1, MARKOV_LOCAL_STEP_BASE + 1>(forward_cube);
+    }
 }
 
 __aicore__ inline void publish(Args args, __gm__ Scratch* scratch, bool commit, bool compact_point_mass) {
@@ -913,15 +824,9 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                 score_panel_cached<TAIL>(scratch, worker, step, rank, stochastic);
             else
                 score_panel_cached<PANEL>(scratch, worker, step, rank, stochastic);
-            if (even)
-                mega_sync::aiv_signal_after_scalar<MARKOV_AIV_PANELS_BASE>();
-            else
-                mega_sync::aiv_signal_after_scalar<MARKOV_AIV_PANELS_BASE + 1>();
+            aiv_signal_scalar_pp<MARKOV_AIV_PANELS_BASE>(even);
             if (worker < TP) {
-                if (even)
-                    mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE, PIPE_MTE2>();
-                else
-                    mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE + 1, PIPE_MTE2>();
+                aiv_wait_pp<MARKOV_AIV_PANELS_BASE, PIPE_MTE2>(even);
                 if (stochastic) {
                     exchange_max(args, scratch, worker, rank, step);
                     if (worker == 0) {
@@ -932,79 +837,46 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                     exchange_and_reduce_max_greedy(args, scratch, worker, rank, step);
                 }
             } else {
-                if (even)
-                    mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE, PIPE_MTE3>();
-                else
-                    mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE + 1, PIPE_MTE3>();
+                aiv_wait_pp<MARKOV_AIV_PANELS_BASE, PIPE_MTE3>(even);
             }
         } else {
-            // Lane 1 writes no panel scores; pre-arrive so send_exp_row(step-1), confidence(step),
-            // and prior decode signal clears overlap Cube cold W2 load and HCCS exchange!
-            if (even)
-                mega_sync::aiv_signal<MARKOV_AIV_PANELS_BASE>();
-            else
-                mega_sync::aiv_signal<MARKOV_AIV_PANELS_BASE + 1>();
+            // Lane 1 writes no panel scores; pre-arrive so send_exp_row, confidence, and signal clears overlap.
+            aiv_signal_pp<MARKOV_AIV_PANELS_BASE>(even);
             if (step == 0 && clear_signals && worker >= 1 && worker <= 3)
                 clear_prior_signals(args, worker);
             if (stochastic && step > 0)
                 send_exp_row(args, rank, worker, step - 1);
             if (!stochastic && is_conf_worker)
                 store_confidence_cached(args, scratch, step);
-            if (even)
-                mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE, PIPE_MTE3>();
-            else
-                mega_sync::aiv_wait<MARKOV_AIV_PANELS_BASE + 1, PIPE_MTE3>();
+            aiv_wait_pp<MARKOV_AIV_PANELS_BASE, PIPE_MTE3>(even);
         }
 
         if (stochastic) {
-            if (even)
-                mega_sync::aiv_barrier_ddr<MARKOV_AIV_MAX_BASE>();
-            else
-                mega_sync::aiv_barrier_ddr<MARKOV_AIV_MAX_BASE + 1>();
+            if (even) mega_sync::aiv_barrier_ddr<MARKOV_AIV_MAX_BASE>();
+            else mega_sync::aiv_barrier_ddr<MARKOV_AIV_MAX_BASE + 1>();
             if (lane == 0) {
                 auto dst = exp_row(args, step) + rank * SHARD_SIZE;
                 float maximum = __builtin_bit_cast(
                     float,
                     static_cast<uint32_t>(ld_dev(reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step].maximum), 0)));
-                if (worker == 31)
-                    exponentiate<TAIL>(scratch, dst, worker, maximum, temp);
-                else
-                    exponentiate<PANEL>(scratch, dst, worker, maximum, temp);
-                if (even)
-                    mega_sync::aiv_signal<MARKOV_AIV_EXP_BASE>();
-                else
-                    mega_sync::aiv_signal<MARKOV_AIV_EXP_BASE + 1>();
-            } else {
-                if (even)
-                    mega_sync::aiv_signal<MARKOV_AIV_EXP_BASE>();
-                else
-                    mega_sync::aiv_signal<MARKOV_AIV_EXP_BASE + 1>();
+                if (worker == 31) exponentiate<TAIL>(scratch, dst, worker, maximum, temp);
+                else exponentiate<PANEL>(scratch, dst, worker, maximum, temp);
             }
+            aiv_signal_pp<MARKOV_AIV_EXP_BASE>(even);
             if (lane == 0 && worker < TP) {
-                if (even)
-                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE, PIPE_MTE2>();
-                else
-                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE + 1, PIPE_MTE2>();
+                aiv_wait_pp<MARKOV_AIV_EXP_BASE, PIPE_MTE2>(even);
                 auto payload = mailbox(args, MASS_MAILBOX_BASE, step, rank);
                 int peer = (rank + worker) % TP;
                 auto dst = worker == 0 ? payload : peer_address(payload, args[WIN_CTX], peer);
                 pack_masses(scratch->sub_sums, dst, rank);
                 stores_ready();
-                if (worker == 0)
-                    dsb(DSB_DDR);
-                else
-                    notify(args, 2 * step + 1, peer);
+                if (worker == 0) dsb(DSB_DDR);
+                else notify(args, 2 * step + 1, peer);
             } else if (lane == 1 && step == STEPS - 1 && worker < 2 * (TP - 1)) {
-                if (even)
-                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE, PIPE_MTE2>();
-                else
-                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE + 1, PIPE_MTE2>();
+                aiv_wait_pp<MARKOV_AIV_EXP_BASE, PIPE_MTE2>(even);
                 send_exp_row(args, rank, worker, step);
             } else {
-                if (even)
-                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE, PIPE_MTE3>();
-                else
-                    mega_sync::aiv_wait<MARKOV_AIV_EXP_BASE + 1, PIPE_MTE3>();
+                aiv_wait_pp<MARKOV_AIV_EXP_BASE, PIPE_MTE3>(even);
             }
             if (is_conf_worker)
                 store_confidence_cached(args, scratch, step);
@@ -1016,64 +888,15 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                        reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step].token), 0);
                 dsb(DSB_DDR);
             }
-            const bool forward_cube = lane == 0 && step + 1 < STEPS;
-            const bool wrote_scalar = id == 0 || (is_conf_worker && step == STEPS - 1);
-            const bool need_scalar_wait = step == STEPS - 1 || is_conf_worker;
-            if (even) {
-                if (wrote_scalar)
-                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE>();
-                else
-                    mega_sync::aiv_signal<MARKOV_AIV_STEP_BASE>();
-                if (need_scalar_wait) {
-                    mega_sync::aiv_wait<MARKOV_AIV_STEP_BASE, PIPE_S>();
-                    dsb(DSB_DDR);
-                } else {
-                    mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE, MARKOV_LOCAL_STEP_BASE>(forward_cube);
-                }
-            } else {
-                if (wrote_scalar)
-                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE + 1>();
-                else
-                    mega_sync::aiv_signal<MARKOV_AIV_STEP_BASE + 1>();
-                if (need_scalar_wait) {
-                    mega_sync::aiv_wait<MARKOV_AIV_STEP_BASE + 1, PIPE_S>();
-                    dsb(DSB_DDR);
-                } else {
-                    mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE + 1, MARKOV_LOCAL_STEP_BASE + 1>(forward_cube);
-                }
-            }
+            step_release_pp(even, id == 0 || (is_conf_worker && step == STEPS - 1),
+                            step == STEPS - 1 || is_conf_worker, lane == 0 && step + 1 < STEPS);
         } else {
-            // Greedy mode: lane 0 worker == TP - 1 published the selected token.
-            // confidence(step) ran overlapped on lane 1 during score_panel/exchange!
-            const bool forward_cube = lane == 0 && step + 1 < STEPS;
             const bool wrote_scalar = (lane == 0 && worker == TP - 1) ||
                                       (is_conf_worker && step == STEPS - 1) ||
                                       (step == 0 && clear_signals && lane == 1 && worker >= 1 && worker <= 3);
             const bool need_scalar_wait =
                 (step == STEPS - 1 && (id == 0 || !compact_greedy)) || (is_conf_worker && step + 1 < STEPS);
-            if (even) {
-                if (wrote_scalar)
-                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE>();
-                else
-                    mega_sync::aiv_signal<MARKOV_AIV_STEP_BASE>();
-                if (need_scalar_wait) {
-                    mega_sync::aiv_wait<MARKOV_AIV_STEP_BASE, PIPE_S>();
-                    dsb(DSB_DDR);
-                } else {
-                    mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE, MARKOV_LOCAL_STEP_BASE>(forward_cube);
-                }
-            } else {
-                if (wrote_scalar)
-                    mega_sync::aiv_signal_after_scalar<MARKOV_AIV_STEP_BASE + 1>();
-                else
-                    mega_sync::aiv_signal<MARKOV_AIV_STEP_BASE + 1>();
-                if (need_scalar_wait) {
-                    mega_sync::aiv_wait<MARKOV_AIV_STEP_BASE + 1, PIPE_S>();
-                    dsb(DSB_DDR);
-                } else {
-                    mega_sync::aiv_forward_to_aic<MARKOV_AIV_STEP_BASE + 1, MARKOV_LOCAL_STEP_BASE + 1>(forward_cube);
-                }
-            }
+            step_release_pp(even, wrote_scalar, need_scalar_wait, lane == 0 && step + 1 < STEPS);
         }
     }
 
@@ -1092,7 +915,7 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
         store_probs(args, scratch, id, stochastic);
     }
     if (stochastic && clear_signals && id == 4)
-        clear_markov_signal(args);
+        clear_signal_rows(args, SIGNAL, STEPS * TP);
     if (stochastic || (commit && !compact_point_mass))
         sync_vec();
     if (id == 0)

@@ -9,7 +9,9 @@
 // TP8 split attention merge, inverse RoPE and MXFP8 output projections.
 #include <cstdint>
 #include <pto/pto-inst.hpp>
-#include "mega_sync.hpp"
+#define MEGA_SYNC_ONLY
+#include "mega_tp8_args.hpp"
+#undef MEGA_SYNC_ONLY
 #include "tensor.h"
 #include "intrinsic.h"
 #include "mega_o_proj_vf.hpp"

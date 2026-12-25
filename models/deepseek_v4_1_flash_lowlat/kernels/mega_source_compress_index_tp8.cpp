@@ -9,7 +9,9 @@
 // Fused TP8 source layer compressor projection, C2A/C1A cache publication, index key projection,
 // and MXFP4 index key publication in one 32-cluster mixed kernel (zero SYNCALL).
 #include "dspark_width.hpp"
-#include "mega_sync.hpp"
+#define MEGA_SYNC_ONLY
+#include "mega_tp8_args.hpp"
+#undef MEGA_SYNC_ONLY
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -57,20 +59,13 @@ template <class T> __aicore__ inline __gm__ T* ws(Args args, Field field) {
     return reinterpret_cast<__gm__ T*>(alignedBase + field);
 }
 
-template <class T> __aicore__ inline __gm__ T* cmp_kv_ptr(Args args, bool precomputed) {
+template <class T, int PrologOff, Field WsField>
+__aicore__ inline __gm__ T* cmp_ptr(Args args, bool precomputed) {
     if (precomputed) {
         auto base = reinterpret_cast<uint64_t>(data<uint8_t>(args, X_NORM));
-        return reinterpret_cast<__gm__ T*>(((base + 511) & ~uint64_t(511)) + PROLOG_CMP_KV_OFFSET);
+        return reinterpret_cast<__gm__ T*>(((base + 511) & ~uint64_t(511)) + PrologOff);
     }
-    return ws<T>(args, CMP_KV);
-}
-
-template <class T> __aicore__ inline __gm__ T* cmp_score_ptr(Args args, bool precomputed) {
-    if (precomputed) {
-        auto base = reinterpret_cast<uint64_t>(data<uint8_t>(args, X_NORM));
-        return reinterpret_cast<__gm__ T*>(((base + 511) & ~uint64_t(511)) + PROLOG_CMP_SCORE_OFFSET);
-    }
-    return ws<T>(args, CMP_SCORE);
+    return ws<T>(args, WsField);
 }
 
 template <class T, int R, int C, int Pitch = C>
@@ -194,28 +189,10 @@ __aicore__ inline void source_cube(Args args, int worker, bool is_c2a, bool prec
 #endif
 
 #if defined(__DAV_VEC__)
-template <class T, int R, int C, int Pitch = C, class TileT>
-__aicore__ inline void load_vec(TileT& tile, int addr, __gm__ T* ptr) {
-    TASSIGN(tile, addr);
-    ND<T, R, C, Pitch> gm(ptr);
-    TLOAD(tile, gm);
-}
-
-template <class T, int R, int C, int Pitch = C, class TileT>
-__aicore__ inline void store_vec(__gm__ T* ptr, TileT& tile) {
-    ND<T, R, C, Pitch> gm(ptr);
-    TSTORE(gm, tile);
-}
-
-__aicore__ inline void loaded() {
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-}
-
-__aicore__ inline void computed() {
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-}
+using mega_sync::load_vec;
+using mega_sync::store_vec;
+using mega_sync::loaded;
+using mega_sync::computed;
 
 // Match compressor.py::_pool_normalize: 2-element softmax pooling, BF16 round, RMSNorm (eps=1e-6).
 __tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
@@ -373,20 +350,11 @@ void cmpRotateQuantVF(Vec<uint8_t, 1, 256>::TileDType __out__ payload_arg,
         }
         {
             vector_bf16 rbf, out_bf;
-            vector_f32 val, even, odd, cv, sv, real_a, real_b, imag_a, imag_b, real, imag, rot, unused;
+            vector_f32 val;
             vlds(rbf, src, 448, UNPK_B16);
             vcvt(val, rbf, full, PART_EVEN);
-            vdintlv(even, odd, val, val);
-            vlds(cv, c, 0, NORM);
-            vlds(sv, s, 0, NORM);
-            vmul(real_a, even, cv, lo, MODE_ZEROING);
-            vmul(real_b, odd, sv, lo, MODE_ZEROING);
-            vsub(real, real_a, real_b, lo, MODE_ZEROING);
-            vmul(imag_a, even, sv, lo, MODE_ZEROING);
-            vmul(imag_b, odd, cv, lo, MODE_ZEROING);
-            vadd(imag, imag_a, imag_b, lo, MODE_ZEROING);
-            vintlv(rot, unused, real, imag);
-            vcvt(out_bf, rot, full, ROUND_R, RS_DISABLE, PART_EVEN);
+            rotatePair64(val, c, s, 0, lo);
+            vcvt(out_bf, val, full, ROUND_R, RS_DISABLE, PART_EVEN);
             vsts(out_bf, work, 448, PK_B32, full);
         }
         mem_bar(VST_VLD);
@@ -437,29 +405,7 @@ void cmpRotateQuantVF(Vec<uint8_t, 1, 256>::TileDType __out__ payload_arg,
             vsel(all_scales, s3, all_scales, slot3);
 
             vdiv(norm, val, sc, full, MODE_ZEROING);
-            vabs(amag, norm, full, MODE_ZEROING);
-            vector_s32 codes, c1, c2, c3, c4, c5, c6, c7, sign, smask, even_c, odd_c, packed;
-            vbr(codes, 0);
-            vbr(c1, 1); vbr(c2, 2); vbr(c3, 3); vbr(c4, 4); vbr(c5, 5); vbr(c6, 6); vbr(c7, 7);
-            MaskReg sel;
-            vcmps_gt(sel, amag, 0.25f, full); vsel(codes, c1, codes, sel);
-            if constexpr (RoundEven) { vcmps_ge(sel, amag, 0.75f, full); } else { vcmps_gt(sel, amag, 0.75f, full); }
-            vsel(codes, c2, codes, sel);
-            vcmps_gt(sel, amag, 1.25f, full); vsel(codes, c3, codes, sel);
-            if constexpr (RoundEven) { vcmps_ge(sel, amag, 1.75f, full); } else { vcmps_gt(sel, amag, 1.75f, full); }
-            vsel(codes, c4, codes, sel);
-            vcmps_gt(sel, amag, 2.5f, full); vsel(codes, c5, codes, sel);
-            if constexpr (RoundEven) { vcmps_ge(sel, amag, 3.5f, full); } else { vcmps_gt(sel, amag, 3.5f, full); }
-            vsel(codes, c6, codes, sel);
-            vcmps_gt(sel, amag, 5.0f, full); vsel(codes, c7, codes, sel);
-            vshrs(sign, (vector_s32&)norm, (uint16_t)28, full, MODE_ZEROING);
-            vbr(smask, 8);
-            vand(sign, sign, smask, full, MODE_ZEROING);
-            vor(codes, codes, sign, full, MODE_ZEROING);
-            vdintlv(even_c, odd_c, codes, codes);
-            vshls(odd_c, odd_c, (uint16_t)4, lo, MODE_ZEROING);
-            vor(packed, even_c, odd_c, lo, MODE_ZEROING);
-            vsts((vector_u8&)packed, payload, seg * 32, PK4_B32, lo);
+            quantizeMxfp4Pack64<RoundEven>(norm, payload, seg * 32, full, lo);
         }
         vector_bf16 fbf;
         vcvt(fbf, all_scales, lo, ROUND_R, RS_DISABLE, PART_EVEN);
@@ -509,8 +455,6 @@ void indexKeyPublishVF(Vec<uint8_t, 1, 64>::TileDType __out__ payload_arg,
         vdiv(inv, one, denom, full, MODE_ZEROING);
 
         vector_s32 exp_pair[2];
-        vector_s32 c1, c2, c3, c4, c5, c6, c7, smask;
-        vbr(c1, 1); vbr(c2, 2); vbr(c3, 3); vbr(c4, 4); vbr(c5, 5); vbr(c6, 6); vbr(c7, 7); vbr(smask, 8);
 #pragma unroll
         for (uint16_t half = 0; half < 2; ++half) {
             vector_f32 z = half == 0 ? v0 : v1;
@@ -521,22 +465,12 @@ void indexKeyPublishVF(Vec<uint8_t, 1, 64>::TileDType __out__ payload_arg,
             vcvt(zbf, z, full, ROUND_R, RS_DISABLE, PART_EVEN);
             vcvt(z, zbf, full, PART_EVEN);
             if (half == 1) {
-                vector_f32 even, odd, cv, sv, ra, rb, ia, ib, real, imag, rot, unused;
-                vlds(cv, c, 0, NORM);
-                vlds(sv, s, 0, NORM);
-                vdintlv(even, odd, z, z);
-                vmul(ra, even, cv, lo, MODE_ZEROING);
-                vmul(rb, odd, sv, lo, MODE_ZEROING);
-                vsub(real, ra, rb, lo, MODE_ZEROING);
-                vmul(ia, even, sv, lo, MODE_ZEROING);
-                vmul(ib, odd, cv, lo, MODE_ZEROING);
-                vadd(imag, ia, ib, lo, MODE_ZEROING);
-                vintlv(rot, unused, real, imag);
-                vcvt(zbf, rot, full, ROUND_R, RS_DISABLE, PART_EVEN);
+                rotatePair64(z, c, s, 0, lo);
+                vcvt(zbf, z, full, ROUND_R, RS_DISABLE, PART_EVEN);
                 vcvt(z, zbf, full, PART_EVEN);
             }
-            vector_f32 mag, l, h, factor, norm, amag;
-            vector_s32 lc, hc, el, eh, expv, fbits, codes, sign, ec, oc, packed;
+            vector_f32 mag, l, h, factor, norm;
+            vector_s32 lc, hc, el, eh, expv, fbits;
             vabs(mag, z, full, MODE_ZEROING);
             vcmax(l, mag, lo, MODE_ZEROING);
             vcmax(h, mag, hi, MODE_ZEROING);
@@ -556,23 +490,7 @@ void indexKeyPublishVF(Vec<uint8_t, 1, 64>::TileDType __out__ payload_arg,
             vshls(fbits, expv, (uint16_t)23, full, MODE_ZEROING);
             factor = (vector_f32&)fbits;
             vdiv(norm, z, factor, full, MODE_ZEROING);
-            vabs(amag, norm, full, MODE_ZEROING);
-            vbr(codes, 0);
-            MaskReg sel;
-            vcmps_gt(sel, amag, 0.25f, full); vsel(codes, c1, codes, sel);
-            vcmps_ge(sel, amag, 0.75f, full); vsel(codes, c2, codes, sel);
-            vcmps_gt(sel, amag, 1.25f, full); vsel(codes, c3, codes, sel);
-            vcmps_ge(sel, amag, 1.75f, full); vsel(codes, c4, codes, sel);
-            vcmps_gt(sel, amag, 2.5f, full);  vsel(codes, c5, codes, sel);
-            vcmps_ge(sel, amag, 3.5f, full);  vsel(codes, c6, codes, sel);
-            vcmps_gt(sel, amag, 5.0f, full);  vsel(codes, c7, codes, sel);
-            vshrs(sign, (vector_s32&)norm, (uint16_t)28, full, MODE_ZEROING);
-            vand(sign, sign, smask, full, MODE_ZEROING);
-            vor(codes, codes, sign, full, MODE_ZEROING);
-            vdintlv(ec, oc, codes, codes);
-            vshls(oc, oc, (uint16_t)4, lo, MODE_ZEROING);
-            vor(packed, ec, oc, lo, MODE_ZEROING);
-            vsts((vector_u8&)packed, payload, half * 32, PK4_B32, lo);
+            quantizeMxfp4Pack64<true>(norm, payload, half * 32, full, lo);
         }
         vector_s32 word;
         vshls(exp_pair[1], exp_pair[1], (uint16_t)16, full, MODE_ZEROING);
@@ -581,11 +499,37 @@ void indexKeyPublishVF(Vec<uint8_t, 1, 64>::TileDType __out__ payload_arg,
     }
 }
 
+__aicore__ inline int64_t unique_slot(Vec<int64_t, 1, 8>& slots_t, int token, int active) {
+    int64_t target = slots_t.GetValue(token);
+    for (int r = token + 1; r < active && target >= 0; ++r) {
+        if (slots_t.GetValue(r) == target)
+            target = -1;
+    }
+    return target;
+}
+
+template <bool RoundEven>
+__aicore__ inline void commit_compressed_slot(Args args, int64_t target, int factors_ub,
+                                              Vec<uint8_t, 1, 256>& payload, Vec<BF, 1, 64>& factors,
+                                              Vec<BF, 1, 512>& latent, Vec<float, 1, 32>& cosv,
+                                              Vec<float, 1, 32>& sinv, Vec<BF, 1, 512>& work) {
+    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    set_ctrl(sbitset1(get_ctrl(), 60));
+    cmpRotateQuantVF<RoundEven>(payload.data(), factors.data(), latent.data(), cosv.data(), sinv.data(), work.data());
+    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    set_ctrl(sbitset0(get_ctrl(), 60));
+    computed();
+    store_vec<uint8_t, 1, 256>(data<uint8_t>(args, COMPRESSED) + target * 320, payload);
+    Vec<uint8_t, 1, 64> fbytes;
+    TASSIGN(fbytes, factors_ub);
+    store_vec<uint8_t, 1, 64>(data<uint8_t>(args, COMPRESSED) + target * 320 + 256, fbytes);
+}
+
 __aicore__ inline void c2a_publish_token(Args args, int token, int active, int state_blocks, bool precomputed,
                                          bool& valid_out, int& state_row_out) {
-    // Load small metadata arrays into UB once so scalar checks never read stale GM cache lines.
-    Vec<int32_t, 1, 8> pos_t, req_t;
-    Vec<int32_t, 1, 8> qstart_t, stable_t;
+    Vec<int32_t, 1, 8> pos_t, req_t, qstart_t, stable_t;
     Vec<int64_t, 1, 8> slots_t;
     load_vec<int32_t, 1, 8>(pos_t, 0, data<int32_t>(args, POS_IDS));
     load_vec<int32_t, 1, 8>(req_t, 64, data<int32_t>(args, REQ_IDS));
@@ -610,8 +554,8 @@ __aicore__ inline void c2a_publish_token(Args args, int token, int active, int s
         Vec<float, 1, 32> cosv, sinv;
         Vec<uint8_t, 1, 256> payload;
         Vec<BF, 1, 64> factors;
-        auto kv_base = cmp_kv_ptr<float>(args, precomputed);
-        auto score_base = cmp_score_ptr<float>(args, precomputed);
+        auto kv_base = cmp_ptr<float, PROLOG_CMP_KV_OFFSET, CMP_KV>(args, precomputed);
+        auto score_base = cmp_ptr<float, PROLOG_CMP_SCORE_OFFSET, CMP_SCORE>(args, precomputed);
         load_vec<float, 1, 512>(ck, 1024, kv_base + token * 512);
         load_vec<float, 1, 512>(cs, 3072, score_base + token * 512);
         if (token > start) {
@@ -643,19 +587,7 @@ __aicore__ inline void c2a_publish_token(Args args, int token, int active, int s
             load_vec<float, 1, 32>(cosv, 14848, data<float>(args, CMP_COSINE) + token * 32);
             load_vec<float, 1, 32>(sinv, 15104, data<float>(args, CMP_SINE) + token * 32);
             loaded();
-            set_flag(PIPE_V, PIPE_S, EVENT_ID7);
-            wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
-            set_ctrl(sbitset1(get_ctrl(), 60));
-            cmpRotateQuantVF<false>(payload.data(), factors.data(), latent.data(), cosv.data(), sinv.data(),
-                                    work.data());
-            set_flag(PIPE_V, PIPE_S, EVENT_ID7);
-            wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
-            set_ctrl(sbitset0(get_ctrl(), 60));
-            computed();
-            store_vec<uint8_t, 1, 256>(data<uint8_t>(args, COMPRESSED) + target * 320, payload);
-            Vec<uint8_t, 1, 64> fbytes;
-            TASSIGN(fbytes, 14592);
-            store_vec<uint8_t, 1, 64>(data<uint8_t>(args, COMPRESSED) + target * 320 + 256, fbytes);
+            commit_compressed_slot<false>(args, target, 14592, payload, factors, latent, cosv, sinv, work);
         }
     } else {
         Vec<BF, 1, 512> zero;
@@ -673,7 +605,7 @@ __aicore__ inline void c1a_publish_token(Args args, int token, int active, bool 
     Vec<float, 1, 32> cosv, sinv;
     Vec<uint8_t, 1, 256> payload;
     Vec<BF, 1, 64> factors;
-    load_vec<BF, 1, 512>(src, 1024, cmp_kv_ptr<BF>(args, precomputed) + token * 512);
+    load_vec<BF, 1, 512>(src, 1024, cmp_ptr<BF, PROLOG_CMP_KV_OFFSET, CMP_KV>(args, precomputed) + token * 512);
     load_vec<BF, 1, 512>(gamma, 2048, data<BF>(args, CMP_NORM));
     load_vec<float, 1, 32>(cosv, 3072, data<float>(args, CMP_COSINE) + token * 32);
     load_vec<float, 1, 32>(sinv, 3328, data<float>(args, CMP_SINE) + token * 32);
@@ -687,43 +619,19 @@ __aicore__ inline void c1a_publish_token(Args args, int token, int active, bool 
     computed();
     store_vec<BF, 1, 512>(ws<BF>(args, LATENT) + token * 512, latent);
     wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-
-    int64_t target = slots_t.GetValue(token);
-    for (int r = token + 1; r < active && target >= 0; ++r) {
-        if (slots_t.GetValue(r) == target)
-            target = -1;
-    }
-    if (target >= 0) {
-        set_flag(PIPE_V, PIPE_S, EVENT_ID7);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
-        set_ctrl(sbitset1(get_ctrl(), 60));
-        cmpRotateQuantVF<true>(payload.data(), factors.data(), latent.data(), cosv.data(), sinv.data(), work.data());
-        set_flag(PIPE_V, PIPE_S, EVENT_ID7);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
-        set_ctrl(sbitset0(get_ctrl(), 60));
-        computed();
-        store_vec<uint8_t, 1, 256>(data<uint8_t>(args, COMPRESSED) + target * 320, payload);
-        Vec<uint8_t, 1, 64> fbytes;
-        TASSIGN(fbytes, 6400);
-        store_vec<uint8_t, 1, 64>(data<uint8_t>(args, COMPRESSED) + target * 320 + 256, fbytes);
-    }
+    const int64_t target = unique_slot(slots_t, token, active);
+    if (target >= 0)
+        commit_compressed_slot<true>(args, target, 6400, payload, factors, latent, cosv, sinv, work);
 }
 
 __aicore__ inline void publish_one_index_key(Args args, int token, int active) {
-    // Run up to 8 tokens in parallel across AIV0s: each writes its own 64-byte cache-line
-    // INDEX_CACHE payload directly and stages its 4-byte E8M0 scale into a disjoint 64-byte
-    // workspace line so worker 0 can commit all scales without adjacent-store tearing.
     Vec<int64_t, 1, 8> slots_t;
     Vec<BF, 1, 128> gamma;
     load_vec<int64_t, 1, 8>(slots_t, 0, data<int64_t>(args, CMP_SLOTS));
     load_vec<BF, 1, 128>(gamma, 256, data<BF>(args, INDEX_NORM));
     set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-    int64_t slot = slots_t.GetValue(token);
-    for (int r = token + 1; r < active && slot >= 0; ++r) {
-        if (slots_t.GetValue(r) == slot)
-            slot = -1;
-    }
+    const int64_t slot = unique_slot(slots_t, token, active);
     if (slot < 0)
         return;
     Vec<BF, 1, 128> key;
@@ -758,11 +666,7 @@ __aicore__ inline void commit_index_key_scales(Args args, int active) {
     set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
     for (int token = 0; token < active; ++token) {
-        int64_t slot = slots_t.GetValue(token);
-        for (int r = token + 1; r < active && slot >= 0; ++r) {
-            if (slots_t.GetValue(r) == slot)
-                slot = -1;
-        }
+        const int64_t slot = unique_slot(slots_t, token, active);
         if (slot < 0)
             continue;
         copy_ubuf_to_gm_align_v2(data<uint8_t>(args, INDEX_CACHE_SCALE) + slot * 4,
@@ -796,8 +700,8 @@ __aicore__ inline void source_vector(Args args, int worker, int active, int stat
     // Commit C2A state rows only after every odd token has read prior STATE_CACHE history.
     if (is_c2a && lane == 0 && worker < active && valid && state_row >= 0) {
         Vec<float, 1, 512> kv, sc;
-        load_vec<float, 1, 512>(kv, 0, cmp_kv_ptr<float>(args, precomputed) + worker * 512);
-        load_vec<float, 1, 512>(sc, 2048, cmp_score_ptr<float>(args, precomputed) + worker * 512);
+        load_vec<float, 1, 512>(kv, 0, cmp_ptr<float, PROLOG_CMP_KV_OFFSET, CMP_KV>(args, precomputed) + worker * 512);
+        load_vec<float, 1, 512>(sc, 2048, cmp_ptr<float, PROLOG_CMP_SCORE_OFFSET, CMP_SCORE>(args, precomputed) + worker * 512);
         set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
         store_vec<float, 1, 512>(data<float>(args, STATE_CACHE) + state_row * 1024, kv);
