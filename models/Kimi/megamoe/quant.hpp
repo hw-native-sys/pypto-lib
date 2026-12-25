@@ -69,7 +69,7 @@ template <int K, bool Activate, bool Split = true>
 __aicore__ inline void quantize(__gm__ BF *src, Bytes dst, Bytes scales, int rows, int worker, int step) {
     constexpr int Region = 81920;
     constexpr int Gap = kimi_activation::TileSlots;
-    constexpr int Pairs = K / 64;
+    static_assert(K % 128 == 0);
     for (int row = worker; row < rows; row += step) {
         int bank = (row / step) & 1;
         auto ev = static_cast<event_t>(bank);
@@ -87,7 +87,7 @@ __aicore__ inline void quantize(__gm__ BF *src, Bytes dst, Bytes scales, int row
         set_flag(PIPE_MTE2, PIPE_V, ev);
         wait_flag(PIPE_MTE2, PIPE_V, ev);
         if constexpr (Activate) {
-            kimi_activation::activate<Split>(input, Pairs);
+            kimi_activation::activate<Split>(input, K / 128);
             sync<PIPE_V, PIPE_S>(5);
             sync<PIPE_S, PIPE_V>(5);
             pack<K>(input + 2 * Gap, output, codes);
