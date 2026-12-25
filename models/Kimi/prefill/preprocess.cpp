@@ -19,18 +19,26 @@ constexpr int Gram = 0, Result = 32768;
 constexpr int Data = 0, Gate = 16384, Norm = 32768, Log = 65536, Fix = 98304, Rows = 114688;
 constexpr int Packed = 131072, LeftBuf = 147968, RightBuf = 181760, Extra = 198656, Aux = 215552;
 constexpr int Bias = Aux, Rate = Bias + 512, Beta = Rate + 32, Weight = Beta + 128, Factor = Weight + 256;
+constexpr int RowScales = Factor + Dim * sizeof(float);
 constexpr float Scale = 0.08838834764831845f;
 
 #ifdef __DAV_VEC__
 __aicore__ inline void normalize(__ubuf__ BF *raw, __ubuf__ float *norm, uint16_t n) {
+    // A single vector holds all squared norms in the chunk. Keep the reduction
+    // order within a row, then apply the same FP32 sqrt and division to 64 rows.
+    static_assert(Chunk == 64);
+    auto scales = ub<float>(RowScales);
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         vector_f32 one, zero;
         vbr(one, 1.f);
         vbr(zero, 0.f);
+        auto first = pset_b32(PAT_VL1);
+        vsts(zero, scales, 0, NORM_B32, all);
+        mem_bar(VST_VST);
         for (uint16_t i = 0; i < n; ++i) {
             vector_bf16 a, b;
-            vector_f32 x, y, s, r;
+            vector_f32 x, y, s;
             vlds(a, raw, i * Dim, UNPK_B16);
             vlds(b, raw, i * Dim + 64, UNPK_B16);
             vcvt(x, a, all, PART_EVEN);
@@ -38,10 +46,26 @@ __aicore__ inline void normalize(__ubuf__ BF *raw, __ubuf__ float *norm, uint16_
             vmul(s, x, x, all, MODE_ZEROING);
             vmula(s, y, y, all);
             vcadd(s, s, all, MODE_ZEROING);
-            vdup(r, s, all, POS_LOWEST, MODE_ZEROING);
+            vsts(s, scales, i, ONEPT_B32, first);
+        }
+        mem_bar(VST_VLD);
+        {
+            vector_f32 r;
+            vlds(r, scales, 0, NORM);
             vadds(r, r, 1.e-6f, all, MODE_ZEROING);
             vsqrt(r, r, all, MODE_ZEROING);
             vdiv(r, one, r, all, MODE_ZEROING);
+            vsts(r, scales, 0, NORM_B32, all);
+        }
+        mem_bar(VST_VLD);
+        for (uint16_t i = 0; i < n; ++i) {
+            vector_bf16 a, b;
+            vector_f32 x, y, r;
+            vlds(a, raw, i * Dim, UNPK_B16);
+            vlds(b, raw, i * Dim + 64, UNPK_B16);
+            vcvt(x, a, all, PART_EVEN);
+            vcvt(y, b, all, PART_EVEN);
+            vlds(r, scales, i, BRC_B32);
             vmul(x, x, r, all, MODE_ZEROING);
             vmul(y, y, r, all, MODE_ZEROING);
             vcvt(a, x, all, ROUND_R, RS_DISABLE, PART_EVEN);
@@ -181,6 +205,7 @@ __aicore__ inline void mask_query(__ubuf__ float *gram, __ubuf__ BF *mqk) {
         vector_f32 zero;
         vci(col, 0, INC_ORDER);
         vbr(zero, 0.f);
+#pragma unroll 4
         for (uint16_t i = 0; i < static_cast<uint16_t>(Chunk); ++i) {
             vector_f32 x;
             vector_bf16 b;
@@ -275,7 +300,7 @@ __aicore__ inline void solve(__ubuf__ float *gram, __ubuf__ float *weight, __ubu
 }
 
 constexpr int Next = 220 * 1024;
-static_assert(Next + Chunk * Dim * sizeof(BF) <= 248 * 1024 && Factor + Dim * sizeof(float) <= Next);
+static_assert(Next + Chunk * Dim * sizeof(BF) <= 248 * 1024 && RowScales + Chunk * sizeof(float) <= Next);
 __aicore__ inline void load_input(__ubuf__ BF *raw, __ubuf__ BF *gate, __gm__ BF *q, __gm__ BF *k, __gm__ BF *g,
                                   __gm__ BF *beta, __gm__ float *bias, __gm__ float *log_a, int index, int tokens,
                                   int lane) {

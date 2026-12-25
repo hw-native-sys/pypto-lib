@@ -38,6 +38,18 @@ KK to the Q worker for triangular solve and QK to the K worker for masking.
 The next tile can start while Cube writes U and W for the current tile.
 Only reuse of the first shared L1 panel waits for that write.
 
+The convolution uses four overlapping windows from seven consecutive
+samples. Each group carries the final three inputs into the next group.
+The remaining one to three rows use the same four taps in order.
+
+Normalization reduces each row to one FP32 square sum in UB. A vector
+of 64 independent sums shares one FP32 square root and division
+instruction pair. Q and K use the sum plus epsilon. The output gate
+divides the sum by the head dimension before adding epsilon. It uses
+two vectors for a full 128-row tile. Unused lanes start at zero, and
+each live row reads its own inverse scale. The row reduction order
+and the BF16 rounding points stay fixed.
+
 The scan partitions each of six heads into four 32-row chains. The
 summary has two independent components per head, each with two 64-row
 chains. Both grids therefore have 24 independent work items. When the

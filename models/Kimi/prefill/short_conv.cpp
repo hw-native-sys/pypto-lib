@@ -12,6 +12,10 @@ namespace cp {
 constexpr int Tile = 128;
 constexpr int Channels = 3 * Width;
 constexpr int Tail = 3;
+constexpr int GateSlotBytes = 3 * Tile * Dim * sizeof(BF);
+constexpr int GateScales = 2 * GateSlotBytes;
+constexpr int GateWeights = 204800;
+static_assert(Tile == 128 && GateScales + Tile * sizeof(float) <= GateWeights);
 __aicore__ inline void mix(__ubuf__ BF *x, __ubuf__ BF *taps, __ubuf__ BF *mixed, uint16_t rows) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
@@ -32,7 +36,42 @@ __aicore__ inline void mix(__ubuf__ BF *x, __ubuf__ BF *taps, __ubuf__ BF *mixed
                 vlds(raw, taps, j * Dim + side * 64, UNPK_B16);
                 vcvt(filter[j], raw, all, PART_EVEN);
             }
-            for (uint16_t t = 0; t < rows; ++t) {
+            // Share three preceding samples across four successive convolution windows.
+            // Keep each window explicit so the unrolled lanes read distinct histories.
+            constexpr uint16_t Window = 4;
+            for (uint16_t g = 0; g < static_cast<uint16_t>(rows / Window); ++g) {
+                uint16_t start = g * Window;
+                vector_f32 sample[Window + 3];
+#pragma unroll
+                for (uint16_t j = 0; j < 3; ++j)
+                    sample[j] = history[j];
+#pragma unroll
+                for (uint16_t j = 3; j < Window + 3; ++j) {
+                    vector_bf16 raw;
+                    vlds(raw, x, (start + j) * Dim + side * 64, UNPK_B16);
+                    vcvt(sample[j], raw, all, PART_EVEN);
+                }
+#pragma unroll
+                for (uint16_t j = 0; j < Window; ++j) {
+                    vector_bf16 packed;
+                    vector_f32 a, b, y;
+                    vmul(a, sample[j], filter[0], all, MODE_ZEROING);
+                    vmula(a, sample[j + 1], filter[1], all);
+                    vmul(b, sample[j + 2], filter[2], all, MODE_ZEROING);
+                    vmula(b, sample[j + 3], filter[3], all);
+                    vadd(y, a, b, all, MODE_ZEROING);
+                    vmuls(b, y, -1.f, all, MODE_ZEROING);
+                    vexp(b, b, all, MODE_ZEROING);
+                    vadd(b, b, one, all, MODE_ZEROING);
+                    vdiv(y, y, b, all, MODE_ZEROING);
+                    vcvt(packed, y, all, ROUND_R, RS_DISABLE, PART_EVEN);
+                    vsts(packed, mixed, (start + j) * Dim + side * 64, PK_B32, all);
+                }
+#pragma unroll
+                for (uint16_t j = 0; j < 3; ++j)
+                    history[j] = sample[Window + j];
+            }
+            for (uint16_t t = rows / Window * Window; t < rows; ++t) {
                 vector_bf16 raw, packed;
                 vector_f32 cur, a, b, y;
                 vlds(raw, x, (t + 3) * Dim + side * 64, UNPK_B16);
@@ -58,6 +97,9 @@ __aicore__ inline void mix(__ubuf__ BF *x, __ubuf__ BF *taps, __ubuf__ BF *mixed
 
 __aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ float *norm, __ubuf__ BF *out,
                                    uint16_t n, float eps) {
+    // Scratch occupies the gap after the two DMA slots and before the norm weights.
+    // The per-row sums are packed into two FP32 vectors for sqrt and division.
+    auto scales = ub<float>(GateScales);
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         vector_f32 one, weight[2];
@@ -69,10 +111,16 @@ __aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ floa
             vcvt(r, weight[j], all, ROUND_R, RS_DISABLE, PART_EVEN);
             vcvt(weight[j], r, all, PART_EVEN);
         }
+        auto first = pset_b32(PAT_VL1);
+        // Initialize inactive lanes so partial tiles do not read stale data.
+        vector_f32 zeros;
+        vbr(zeros, 0.f);
+        vsts(zeros, scales, 0, NORM_B32, all);
+        vsts(zeros, scales, 64, NORM_B32, all);
+        mem_bar(VST_VST);
         for (uint16_t t = 0; t < n; ++t) {
             vector_bf16 a, b;
-            vector_f32 part[2], sum, inv;
-            vector_bf16 left[2], right[2], normed, sigmoid, unused, result;
+            vector_f32 part[2], sum;
             vlds(a, x, t * Dim, UNPK_B16);
             vlds(b, x, t * Dim + 64, UNPK_B16);
             vcvt(part[0], a, all, PART_EVEN);
@@ -80,11 +128,29 @@ __aicore__ inline void gate_output(__ubuf__ BF *x, __ubuf__ BF *g, __ubuf__ floa
             vmul(sum, part[0], part[0], all, MODE_ZEROING);
             vmula(sum, part[1], part[1], all);
             vcadd(sum, sum, all, MODE_ZEROING);
-            vdup(inv, sum, all, POS_LOWEST, MODE_ZEROING);
+            vsts(sum, scales, t, ONEPT_B32, first);
+        }
+        mem_bar(VST_VLD);
+#pragma unroll
+        for (uint16_t j = 0; j < 2; ++j) {
+            vector_f32 inv;
+            vlds(inv, scales, j * 64, NORM);
             vmuls(inv, inv, 1.f / Dim, all, MODE_ZEROING);
             vadds(inv, inv, eps, all, MODE_ZEROING);
             vsqrt(inv, inv, all, MODE_ZEROING);
             vdiv(inv, one, inv, all, MODE_ZEROING);
+            vsts(inv, scales, j * 64, NORM_B32, all);
+        }
+        mem_bar(VST_VLD);
+        for (uint16_t t = 0; t < n; ++t) {
+            vector_bf16 a, b;
+            vector_f32 part[2], inv;
+            vector_bf16 left[2], right[2], normed, sigmoid, unused, result;
+            vlds(a, x, t * Dim, UNPK_B16);
+            vlds(b, x, t * Dim + 64, UNPK_B16);
+            vcvt(part[0], a, all, PART_EVEN);
+            vcvt(part[1], b, all, PART_EVEN);
+            vlds(inv, scales, t, BRC_B32);
 #pragma unroll
             for (uint16_t j = 0; j < 2; ++j) {
                 vector_bf16 gate;
@@ -155,7 +221,7 @@ extern "C" __global__ __vector__ void kimi_short_conv(__gm__ BF *x, __gm__ BF *t
 extern "C" __global__ __vector__ void kimi_gate(__gm__ BF *x, __gm__ BF *gate, __gm__ float *norm, __gm__ BF *out,
                                                 int tokens, float eps) {
     using namespace cp;
-    auto gamma = ub<float>(204800);
+    auto gamma = ub<float>(GateWeights);
     load(gamma, norm, 1, Dim, Dim);
     int count = (tokens * Heads + Tile - 1) / Tile;
     for (int i = get_block_idx(); i < count; i += get_block_num()) {
@@ -163,7 +229,7 @@ extern "C" __global__ __vector__ void kimi_gate(__gm__ BF *x, __gm__ BF *gate, _
         int n = tokens * Heads - start < Tile ? tokens * Heads - start : Tile;
         int slot = (i / get_block_num()) & 1;
         auto ev = static_cast<event_t>(slot);
-        auto input = ub<BF>(slot * 98304);
+        auto input = ub<BF>(slot * GateSlotBytes);
         auto g = input + Tile * Dim;
         auto y = g + Tile * Dim;
         if (i >= 2 * get_block_num())
