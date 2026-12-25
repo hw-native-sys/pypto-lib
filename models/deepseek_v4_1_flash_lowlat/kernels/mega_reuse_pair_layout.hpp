@@ -14,6 +14,24 @@
 #include "intrinsic.h"
 
 namespace reuse_pair {
+// The host graph payload is immutable. Each iteration advances only the
+// two HC epochs, the weight bank and the window-cache origin.
+struct LayerArgs {
+    __gm__ int64_t* raw;
+    int iteration;
+    int bank;
+    int count;
+
+    __aicore__ inline operator __gm__ int64_t*() const { return raw; }
+    __aicore__ inline int64_t operator[](int index) const {
+        return raw[index] + ((index == 35 || index == 37) ? 2 * iteration : 0);
+    }
+};
+
+constexpr uint16_t LayerDone = 10;
+constexpr int Publisher = 7;
+constexpr int ObTicket = 14;
+static_assert(Publisher % 2 == 1);
 constexpr int MixOffset = 1249792;
 constexpr int WeightsOffset = MixOffset + 6 * 16 * 4 * sizeof(float);
 constexpr int WeightCount = 16;

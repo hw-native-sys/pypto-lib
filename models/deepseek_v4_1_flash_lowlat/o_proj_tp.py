@@ -178,6 +178,8 @@ def mega_reuse_layer_tp8(
     tokens: pl.Scalar[pl.INT32],
     attn_epoch: pl.Scalar[pl.INT32],
     slots: pl.Scalar[pl.INT32],
+    layers: pl.Scalar[pl.INT32],
+    banks: pl.Scalar[pl.INT32],
 ):
     """Run reuse attention, its HC exchange and the following packed TP8 MoE."""
     ...

@@ -64,7 +64,11 @@ static_assert(PARTS % 512 == 0 && PARTS_V2 % 512 == 0 && STATS_V2 % 512 == 0 && 
 static_assert(dspark::WIDTH != 7 || (OA_SCALES_V2 + 8 * 8 * 64 <= QUERY && PARTS_V2 >= KV_PROJ + 16 * 512 * 2));
 static_assert(WORKSPACE_END + 512 <= (dspark::WIDTH == 5 ? 1080832 : 1249792));
 #endif
+#ifdef PAIRED_REUSE
+template <class T> __aicore__ inline __gm__ T* data(reuse_pair::LayerArgs args, Field field);
+#else
 template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field field);
+#endif
 
 #if defined(__DAV_CUBE__)
 constexpr Arg PARTIAL = OUT;

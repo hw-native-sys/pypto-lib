@@ -339,6 +339,7 @@ using BF = bfloat16_t;
 
 // The first 256 rows retain the two pair-exchange banks. Each direct edge owns
 // two 16-row FIX destinations and separate cache lines for release and local generation.
+constexpr uint16_t HC_SQUARES_READY = 9;
 constexpr int HC_HOPS = 88;
 constexpr int HC_SLOT_ROWS = 16;
 constexpr int HC_TAG_ROW = 256 + 2 * HC_HOPS * HC_SLOT_ROWS;
@@ -564,12 +565,24 @@ __aicore__ inline void pull_hc(Args args, int v, int epoch, bool retain, __gm__ 
     dcci(ctx + 7, cache_line_t::SINGLE_CACHE_LINE);
     dcci(ctx + 9, cache_line_t::SINGLE_CACHE_LINE);
 
-    // The producer task has retired all FIX/MTE3 writes. Publish locally once.
-    if (v == 7) {
+#ifdef PAIRED_REUSE
+    const int observer = v - (args.iteration ? 24 : 0);
+#else
+    const int observer = v;
+#endif
+#ifndef PAIRED_FFN
+    // The first layer enters after producer retirement. Later layers consume
+    // their W2 ticket here on the publisher and on MTE2 for all other lanes.
+    if (observer == 7) {
+#ifdef PAIRED_REUSE
+        if (args.iteration)
+            mega_sync::aiv_wait<reuse_pair::LayerDone, PIPE_S>();
+#endif
         dsb(DSB_DDR);
         st_dev(generation + 1, ready, 0);
         dsb(DSB_DDR);
     }
+#endif
     Vec<float, 4, cols> residual, hidden;
     Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, 4> post, pre;
     Vec<float, 1, 16> comb;
@@ -577,25 +590,42 @@ __aicore__ inline void pull_hc(Args args, int v, int epoch, bool retain, __gm__ 
     Vec<BF, Strips, 256> collapsed;
     Vec<BF, 8 * Strips, 256> strips;
     load_vec<float, 4, cols, 5120>(residual, 0, data<float>(args, X_HC_IN) + row * 20480 + col);
+#ifdef PAIRED_REUSE
+    if (args.iteration && observer != 7)
+        mega_sync::aiv_wait<reuse_pair::LayerDone, PIPE_MTE2>();
+#endif
+#ifndef PAIRED_FFN
     load_vec<float, 1, 4>(post, 12288, post_mix + row * 4);
     load_vec<float, 1, 4>(pre, 12352, pre_mix + row * 4);
     load_vec<float, 1, 16>(comb, 12416, residual_mix + row * 16);
+#endif
     TASSIGN(sums, 12544);
     TEXPANDS(sums, 0.0f);
     TASSIGN(strips, 16384);
     Vec<BF, 1, cols> own;
     TASSIGN(own, 16384 + rank * cols * sizeof(BF));
     ND<BF, 1, cols> source(local);
+#ifndef PAIRED_FFN
     TLOAD(own, source);
+#endif
     if (retain) {
         Vec<BF, 1, cols> gamma;
         load_vec<BF, 1, cols>(gamma, 49152, data<BF>(args, NORM_WEIGHT) + col);
     }
 
+#ifdef PAIRED_FFN
+    // The publisher orders O-B. The AIV ready ticket also covers the
+    // attention mix writes from the four coefficient owners.
+    if (v == reuse_pair::Publisher) {
+        wait_intra_block(PIPE_S, reuse_pair::ObTicket);
+        dsb(DSB_DDR);
+        st_dev(generation + 1, ready, 0);
+    }
+#endif
     dsb(DSB_DDR);
     const int64_t self = ctx[2 + rank];
-    if (v < 7) {
-        const int peer = rank ^ (v + 1);
+    if (static_cast<unsigned>(observer) < 7) {
+        const int peer = rank ^ (observer + 1);
         auto tag = reinterpret_cast<__gm__ uint64_t*>(reinterpret_cast<int64_t>(ready) + ctx[2 + peer] - self);
         for (unsigned attempt = 0; ld_dev(tag, 0) != generation + 1; ++attempt) {
             if (attempt == 8000000)
@@ -607,8 +637,14 @@ __aicore__ inline void pull_hc(Args args, int v, int epoch, bool retain, __gm__ 
     }
     mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_S>();
     dsb(DSB_DDR);
+#ifdef PAIRED_FFN
+    TLOAD(own, source);
+    load_vec<float, 1, 4>(post, 12288, post_mix + row * 4);
+    load_vec<float, 1, 4>(pre, 12352, pre_mix + row * 4);
+    load_vec<float, 1, 16>(comb, 12416, residual_mix + row * 16);
+#endif
     // Each lane has sampled generation. Only the next invocation reads the new value.
-    if (v == 7) {
+    if (observer == 7) {
         st_dev(generation + 1, ready + 16, 0);
         dsb(DSB_DDR);
     }
@@ -649,6 +685,8 @@ __aicore__ inline void pull_hc(Args args, int v, int epoch, bool retain, __gm__ 
     if (!retain)
         store_vec<BF, Strips, 256>(data<BF>(args, COLLAPSED) + row * 5120 + col, collapsed);
     store_vec<float, Strips, 16>(data<float>(args, SQ) + row * 320 + col / 16, sums);
+    if (retain)
+        mega_sync::aiv_signal<HC_SQUARES_READY>();
     store_vec<float, 4, cols, 5120>(data<float>(args, RESIDUAL) + row * 20480 + col, hidden);
 }
 
@@ -911,8 +949,9 @@ __aicore__ inline void normalize_retained(Args args, int v, __gm__ BF* bf16) {
     TASSIGN(inverse, 53248);
     load_vec<float, 1, 320>(sums, 53760, data<float>(args, SQ) + row * 320);
     loaded();
+    const uint16_t owner = (v & 7) == 0;
     normVF<decltype(source), decltype(sums), decltype(gamma), decltype(inverse)>(
-        normalized.data(), inverse.data(), source.data(), sums.data(), gamma.data(), 1, 0, 0);
+        normalized.data(), inverse.data(), source.data(), sums.data(), gamma.data(), 1, owner, owner);
     if constexpr (EarlyFlag >= 0) {
         computed();
         store_vec<BF, 1, Cols>(bf16 + row * 5120 + col, normalized);
@@ -934,6 +973,17 @@ __aicore__ inline void normalize_retained(Args args, int v, __gm__ BF* bf16) {
     Tile<TileType::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, Cols / 32> codes;
     TASSIGN(codes, 57344);
     store_vec<uint8_t, 1, Cols / 32>(data<uint8_t>(args, SX) + row * 160 + col / 32, codes);
+    if (owner) {
+        Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, 1> value;
+        TASSIGN(value, 53248);
+        store_vec<float, 1, 1>(data<float>(args, INV_RMS) + row, value);
+    } else if (v == 2) {
+        Vec<float, 1, 8> padding;
+        TASSIGN(padding, 53248);
+        TEXPANDS(padding, 1000.0f);
+        computed();
+        store_vec<float, 1, 8>(data<float>(args, INV_RMS) + 8, padding);
+    }
 }
 
 template <int R>
@@ -974,6 +1024,10 @@ __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm
                                               bool row_scales = false) {
     const int epoch = static_cast<int>(args[EPOCH]);
     const bool direct = direct_hc(args, epoch);
+#if defined(PAIRED_FFN) || defined(PAIRED_REUSE)
+    if (!direct)
+        trap();
+#endif
     const bool retain = row_scales && direct && active == 8;
     if (direct) {
         if (v & 1)
@@ -1004,15 +1058,20 @@ __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm
     const int worker = v >> 1;
     const int lane = v & 1;
     const bool fwd_hc = lane == 0 && worker >= HcStart && worker < HcEnd;
-    if (fwd_hc) {
-        if (retain || v <= 40) {
+    if (retain) {
+        // The retained collapse is disjoint from the residual DMA. The inverse
+        // and quantization reads need only the row's completed square sums.
+        mega_sync::aiv_wait<HC_SQUARES_READY, PIPE_MTE2>();
+        mega_sync::aiv_forward_to_aic<mega_sync::AIV_MESH_DONE, LocalResidualFlag>(fwd_hc);
+    } else if (fwd_hc) {
+        if (v <= 40) {
             mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_S>();
             set_intra_block(PIPE_S, LocalResidualFlag);
         } else {
             mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
             set_intra_block(PIPE_MTE3, LocalResidualFlag);
         }
-    } else if (retain || v <= 40) {
+    } else if (v <= 40) {
         mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE2>();
     } else {
         mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
@@ -1023,8 +1082,6 @@ __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm
             normalize_retained<768, EarlyBf16Flag, LocalBf16Flag, Bf16CubeEnd>(args, v, bf16);
         else
             normalize_retained<512, EarlyBf16Flag, LocalBf16Flag, Bf16CubeEnd>(args, v, bf16);
-        if (v == 40)
-            compute_inv_rms(args, active);
     } else if (v < 40) {
         normalize<EarlyBf16Flag, LocalBf16Flag, Bf16CubeEnd>(args, v, active, bf16);
     } else {

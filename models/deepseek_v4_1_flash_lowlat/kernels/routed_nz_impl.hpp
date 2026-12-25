@@ -22,7 +22,11 @@ using namespace pto;
 namespace {
 using F8 = float8_e4m3_t;
 using E8 = float8_e8m0_t;
+#ifdef PAIRED_FFN
+using Args = reuse_pair::LayerArgs;
+#else
 using Args = __gm__ int64_t*;
+#endif
 template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
 #ifdef PAIRED_FFN
     if (arg >= NORM_WEIGHT && arg <= S3_SHARED) {

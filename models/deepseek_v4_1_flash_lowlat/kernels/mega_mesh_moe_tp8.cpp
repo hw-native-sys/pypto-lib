@@ -58,7 +58,11 @@ enum Field {
     ROW_WEIGHTS = ROW_IDS + aligned(ROUTE_LANES * 4)
 };
 static_assert(ROW_WEIGHTS + aligned(ROUTE_LANES * 4) + 511 <= (dspark::WIDTH == 5 ? 737280 : 780288));
+#ifdef PAIRED_FFN
+template <class T> __aicore__ inline __gm__ T* data(reuse_pair::LayerArgs args, Field field);
+#else
 template <class T> __aicore__ inline __gm__ T* data(__gm__ int64_t* args, Field field);
+#endif
 } // namespace
 #include "routed_nz_impl.hpp"
 #include "mega_moe_prolog_vf.hpp"
@@ -528,7 +532,7 @@ __aicore__ inline bool vector_prolog(Args args, int worker, int active, int slot
 } // namespace
 
 #ifdef PAIRED_FFN
-__aicore__ inline void run_moe(__gm__ int64_t* args) {
+__aicore__ inline void run_moe(Args args) {
 #else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif

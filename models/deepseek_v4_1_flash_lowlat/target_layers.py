@@ -16,7 +16,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 
 from .compressor import STATE_WIDTH
-from .comm_mesh import MESH_DIRECT
+from .comm_mesh import MESH_DIRECT, mesh_local_buffers
 from .config import (
     DSPARK_INCLUDE_DIR,
     B_DYN,
@@ -86,7 +86,7 @@ from .input_pack import prepare_compressed_lens
 from .hc import HC_COL_TILE, HC_PARTIAL_STRIDE, clear_hc_padding
 from .lightning_indexer import prepare_score_metadata
 from .moe_tp import moe_tp
-from .o_proj_tp import MEGA_ATTN_TP8
+from .o_proj_tp import MEGA_ATTN_TP8, mega_reuse_layer_tp8
 from .rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
 
 # model config
@@ -162,6 +162,37 @@ def bind_reuse_weights(
 ):
     """Bind the external FFN weight bases for the lifetime of the reuse stack."""
     ...
+
+
+@pl.jit.inline(auto_scope=False)
+def _reuse_group(
+    norm: pl.Tensor, function: pl.Tensor, scale: pl.Tensor, base: pl.Tensor,
+    wqa: pl.Tensor, sqa: pl.Tensor, q_norm: pl.Tensor, wqb: pl.Tensor, sqb: pl.Tensor,
+    wkv: pl.Tensor, skv: pl.Tensor, kv_norm: pl.Tensor, sink: pl.Tensor,
+    woa: pl.Tensor, soa: pl.Tensor, wob: pl.Tensor, sob: pl.Tensor,
+    cosine: pl.Tensor, sine: pl.Tensor, slots: pl.Tensor, indices: pl.Tensor,
+    topk: pl.Tensor, compressed: pl.Tensor, attention_hidden: pl.Tensor, moe_hc_mix: pl.Tensor,
+    windows: pl.Tensor, mesh_window: pld.DistributedTensor, mesh_signal: pld.DistributedTensor,
+    x_hc: pl.Tensor, partial: pl.Tensor, pre_mix: pl.Tensor, workspace: pl.Tensor,
+    rank: pl.Scalar[pl.INT32], layer: pl.Scalar[pl.INDEX], layers: pl.Scalar[pl.INDEX],
+):
+    per_layer = pl.tensor.dim(windows, 0) // N_LAYERS
+    group_window = pl.slice(
+        windows, [per_layer * layers, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], [per_layer * layer, 0, 0, 0],
+    )
+    win_ctx = pld.get_comm_ctx(mesh_window)
+    sig_ctx = pld.get_comm_ctx(mesh_signal)
+    window, signal = mesh_local_buffers(mesh_window, mesh_signal)
+    with pl.spmd(32, name_hint="mega_reuse_layer_tp8", sync_start=True, allow_early_resolve=True):
+        mega_reuse_layer_tp8(
+            norm, function, scale, base,
+            wqa, sqa, q_norm, wqb, sqb, wkv, skv, kv_norm, sink, woa, soa, wob, sob,
+            cosine, sine, slots, indices, topk, compressed,
+            attention_hidden, moe_hc_mix, group_window, window, signal, x_hc, partial, pre_mix, workspace,
+            win_ctx, sig_ctx, rank, pl.cast(2 * layer + 1, pl.INT32), T, pl.cast(2 * layer + 2, pl.INT32),
+            TARGET_ROUTE_SLOTS, pl.cast(layers, pl.INT32), WEIGHT_BANK_SIZE,
+        )
+    return attention_hidden, moe_hc_mix
 
 
 @pl.jit.incore
@@ -660,31 +691,42 @@ def decode_encoder(
             else:
                 reuse_source_id = (layer - 2) // 6
                 reuse_compressed_cache = pl.slice(compressed_cache_pool, [compressed_blocks_per_source, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], [reuse_source_id * compressed_blocks_per_source, 0, 0, 0])
-                decode_c2a_reuse(
-                    x_hc, pre_mix,
-                    layer_hc_fn, layer_hc_scale, layer_hc_base,
-                    layer_norm_weight,
-                    layer_wq_a, layer_wq_a_scale,
-                    layer_q_norm,
-                    layer_wq_b, layer_wq_b_scale,
-                    layer_wkv, layer_wkv_scale,
-                    layer_kv_norm,
-                    layer_sink,
-                    layer_wo_a, layer_wo_a_scale,
-                    layer_wo_b, layer_wo_b_scale,
-                    compressed_token_rope_cos, compressed_token_rope_sin,
-                    window_slots, window_indices,
-                    layer_window_cache,
-                    reuse_compressed_cache,
-                    topk_indices,
-                    attention_hidden, attention_pre_mix, active_tokens,
-                    mesh_window, mesh_signal, rank, 2 + 2 * layer,
-                    attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
-                    pair_workspace,
-                    skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
-                    out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
-                    fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
-                )
+                if MESH_DIRECT:
+                    if (layer - 3) % 6 == 0:
+                        _reuse_group(
+                            attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                            wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                            attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                            compressed_token_rope_cos, compressed_token_rope_sin, window_slots, window_indices,
+                            topk_indices, reuse_compressed_cache, attention_hidden, moe_hc_mix,
+                            window_cache_pool, mesh_window, mesh_signal,
+                            x_hc, attn_partial, pre_mix, pair_workspace, rank, layer, 5,
+                        )
+                else:
+                    decode_c2a_reuse(
+                        x_hc, pre_mix,
+                        layer_hc_fn, layer_hc_scale, layer_hc_base,
+                        layer_norm_weight,
+                        layer_wq_a, layer_wq_a_scale,
+                        layer_q_norm,
+                        layer_wq_b, layer_wq_b_scale,
+                        layer_wkv, layer_wkv_scale,
+                        layer_kv_norm,
+                        layer_sink,
+                        layer_wo_a, layer_wo_a_scale,
+                        layer_wo_b, layer_wo_b_scale,
+                        compressed_token_rope_cos, compressed_token_rope_sin,
+                        window_slots, window_indices,
+                        layer_window_cache,
+                        reuse_compressed_cache,
+                        topk_indices,
+                        attention_hidden, attention_pre_mix, active_tokens,
+                        mesh_window, mesh_signal, rank, 2 + 2 * layer,
+                        attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                        skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
+                        out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
+                        fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
+                    )
             ffn_routed_base = weight_layer * N_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
@@ -1013,31 +1055,45 @@ def decode_decoder(
                     layer_x_hc = x_hc_cap2
                 else:
                     layer_x_hc = x_hc_view
-                decode_c1a_reuse(
-                    layer_x_hc, pre_mix,
-                    layer_hc_fn, layer_hc_scale, layer_hc_base,
-                    layer_norm_weight,
-                    layer_wq_a, layer_wq_a_scale,
-                    layer_q_norm,
-                    layer_wq_b, layer_wq_b_scale,
-                    layer_wkv, layer_wkv_scale,
-                    layer_kv_norm,
-                    layer_sink,
-                    layer_wo_a, layer_wo_a_scale,
-                    layer_wo_b, layer_wo_b_scale,
-                    compressed_token_rope_cos, compressed_token_rope_sin,
-                    window_slots, window_indices,
-                    layer_window_cache,
-                    layer_compressed_cache,
-                    topk_indices,
-                    attention_hidden, attention_pre_mix, active_tokens,
-                    mesh_window, mesh_signal, rank, 2 + 2 * layer,
-                    attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
-                    pair_workspace,
-                    skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
-                    out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
-                    fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
-                )
+                if MESH_DIRECT:
+                    if (layer - 21) % 4 == 0 or layer >= 37:
+                        group_layers = pl.cast(3, pl.INDEX)
+                        if layer >= 37:
+                            group_layers = pl.cast(1, pl.INDEX)
+                        _reuse_group(
+                            attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                            wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                            attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                            compressed_token_rope_cos, compressed_token_rope_sin, window_slots, window_indices,
+                            topk_indices, layer_compressed_cache, attention_hidden, moe_hc_mix,
+                            window_cache_pool, mesh_window, mesh_signal,
+                            layer_x_hc, attn_partial, pre_mix, pair_workspace, rank, layer, group_layers,
+                        )
+                else:
+                    decode_c1a_reuse(
+                        layer_x_hc, pre_mix,
+                        layer_hc_fn, layer_hc_scale, layer_hc_base,
+                        layer_norm_weight,
+                        layer_wq_a, layer_wq_a_scale,
+                        layer_q_norm,
+                        layer_wq_b, layer_wq_b_scale,
+                        layer_wkv, layer_wkv_scale,
+                        layer_kv_norm,
+                        layer_sink,
+                        layer_wo_a, layer_wo_a_scale,
+                        layer_wo_b, layer_wo_b_scale,
+                        compressed_token_rope_cos, compressed_token_rope_sin,
+                        window_slots, window_indices,
+                        layer_window_cache,
+                        layer_compressed_cache,
+                        topk_indices,
+                        attention_hidden, attention_pre_mix, active_tokens,
+                        mesh_window, mesh_signal, rank, 2 + 2 * layer,
+                        attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                        skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
+                        out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
+                        fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
+                    )
             ffn_routed_base = weight_layer * N_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])

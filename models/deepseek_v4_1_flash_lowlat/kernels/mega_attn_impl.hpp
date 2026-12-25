@@ -23,14 +23,25 @@ using namespace pto;
 namespace {
 using F8 = float8_e4m3_t;
 using E8 = float8_e8m0_t;
+#ifdef PAIRED_REUSE
+using Args = reuse_pair::LayerArgs;
+#else
 using Args = __gm__ int64_t*;
+#endif
 template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
 #ifdef PAIRED_REUSE
     if (arg == HC_MIX)
         return reinterpret_cast<__gm__ T*>(reuse_pair::workspace(args, WORKSPACE) + reuse_pair::MixOffset);
 #endif
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
-    return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
+    auto ptr = reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
+#ifdef PAIRED_REUSE
+    if (arg <= SWB && args.bank)
+        ptr += static_cast<uint64_t>(tensor->shapes[0] / 40) * tensor->strides[0] * args.bank;
+    if (arg == WINDOW)
+        ptr += static_cast<uint64_t>(tensor->shapes[0] / args.count) * tensor->strides[0] * args.iteration;
+#endif
+    return ptr;
 }
 
 template <class T, int R, int C, int Pitch = C>
