@@ -8,7 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 #include "update_rows.h"
 
-extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+extern "C" __aicore__ __attribute__((aligned(1024))) void kernel_entry(__gm__ int64_t* args) {
     // The block Prepare has already refreshed every participating AIV.
     update_rows</*InBlock=*/true>(args);
 }

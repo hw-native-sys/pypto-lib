@@ -133,6 +133,12 @@ __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* n
 // avoid allocating new L2 lines for them and keep the partial cacheable.
 enum class RowSchedule { Single, Strided, Streaming };
 
+#if defined(__NPU_ARCH__) && __NPU_ARCH__ == 3510 && !defined(KIMI_DIRECT_LAUNCH)
+constexpr bool A5_GRAPH = true;
+#else
+constexpr bool A5_GRAPH = false;
+#endif
+
 template <RowSchedule Schedule, typename T>
 __aicore__ inline void load_input(__ubuf__ T* dst, __gm__ T* src, uint32_t bytes) {
     if constexpr (Schedule == RowSchedule::Streaming) {
@@ -189,10 +195,12 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
         load_input<Schedule>(h, (InBlock ? delta_base : data<bfloat16_t>(args, 0)) + offset, BF);
         asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
-        // Every lane reads the same gamma but a different prepared row.
-        // After initialization, the first two lanes issue gamma first to
-        // stagger requests. Event 1 covers both transfers in either order.
-        const bool history_first = single_block_row && (Initialize || lane >= 2);
+        // For up to 12 graph rows, only the first two lanes fetch gamma
+        // before the numerator. Larger single-row groups fetch gamma first.
+        // Initial Update always reads history first. Event 1 covers both.
+        constexpr uint32_t stagger_limit = 12;
+        const bool stagger = !A5_GRAPH || total <= stagger_limit;
+        const bool history_first = single_block_row && (Initialize || (stagger && lane >= 2));
         if (single_block_row && !history_first) asc_copy_gm2ub_align(gamma, data<bfloat16_t>(args, gamma_arg), BF);
         if constexpr (single_block_row) {
             auto* numerator = reinterpret_cast<__ubuf__ float*>(base + FP + BF);
@@ -252,9 +260,12 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
 
 template <bool InBlock, bool Initialize = false>
 __aicore__ inline void update_rows(TaskArgs args) {
-    const uint64_t ctrl = get_ctrl();
+    // The A5 graph executor calls init_incore_registers before dispatch.
+    // Regular Update leaves CTRL unchanged and keeps both pipe barriers.
+    constexpr bool use_graph_setup = A5_GRAPH && InBlock && !Initialize;
+    const uint64_t ctrl = use_graph_setup ? 0 : get_ctrl();
     asc_sync_pipe(PIPE_ALL);
-    asc_init();
+    if constexpr (!use_graph_setup) asc_init();
 
     // Prefetch the query and partial descriptors after refreshing standalone task metadata.
     if constexpr (!InBlock) {
@@ -278,8 +289,7 @@ __aicore__ inline void update_rows(TaskArgs args) {
         update_range<InBlock, RowSchedule::Strided, Initialize>(args, total);
     }
 
-    // asc_sync drains all pipelines before restoring the caller's control register.
     asc_sync();
-    set_ctrl(ctrl);
+    if constexpr (!use_graph_setup) set_ctrl(ctrl);
 }
 }  // namespace
