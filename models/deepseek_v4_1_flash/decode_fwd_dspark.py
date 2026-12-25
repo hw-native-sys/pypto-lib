@@ -727,6 +727,10 @@ def l2_decode_fwd_dspark_kernel(
     attn_tokens = pl.max(0, pl.min(attention_count, MAX_TOKEN))
     local_batch = (attn_tokens + DECODE_SEQ - 1) // DECODE_SEQ
 
+    # The compiler checks full expert tiles even with EPLB disabled.
+    # Reuse an existing INT32 vector large enough for both Gate placeholders.
+    unused_l2p = pl.reshape(engram_token_map, [VOCAB, 1])
+
     # Propose the current draft block.
     proposal_row_indices = pl.create_tensor([MARKOV_MAX_LOGIT_ROWS], dtype=pl.INT32)
     draft_x_hc = pl.create_tensor([DRAFT_MOE_TOKENS, HC_MULT, D], dtype=pl.BF16)
@@ -750,8 +754,7 @@ def l2_decode_fwd_dspark_kernel(
         draft_routed_w2, draft_routed_w2_scale, draft_routed_w3, draft_routed_w3_scale, draft_shared_w1,
         draft_shared_w1_scale, draft_shared_w2, draft_shared_w2_scale, draft_shared_w3, draft_shared_w3_scale,
         draft_x_hc, draft_pre_mix, draft_moe_workspace, rank, local_batch,
-        # Reuse the device slot IDs as placeholders for disabled EPLB and acceptance control.
-        slot_ids, slot_ids, use_eplb=False,
+        unused_l2p, engram_token_map, use_eplb=False,
     )
     (
         local_x_hc, local_pre_mix, local_position_ids, local_request_ids, local_window_slots, local_window_indices,
@@ -807,7 +810,7 @@ def l2_decode_fwd_dspark_kernel(
         wo_b_scale,
         routed_w1_scale, routed_w2_scale, routed_w3_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
-        slot_ids, slot_ids, pl.cast(MAX_TOKEN, pl.INDEX), use_eplb=False,
+        unused_l2p, engram_token_map, pl.cast(MAX_TOKEN, pl.INDEX), use_eplb=False,
     )
     dspark_sample_target(
         local_x_hc, local_pre_mix, local_target_hidden_padded, moe_tokens, local_position_ids, local_request_ids,
