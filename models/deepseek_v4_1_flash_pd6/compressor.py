@@ -747,6 +747,8 @@ def c1a_compressor_test(
 ):
     """Validate C1A projection, latent retention, and packed cache publication."""
     tokens = pl.tensor.dim(x, 0)
+    bucket = pl.cast(tokens, pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     projected = pl.create_tensor([tokens, HEAD_DIM], dtype=pl.BF16)
     c1a_compressor_project(
         x, weight, projected, num_tokens, m_tile=C1A_PROJ_M_TILE, n_tile=C1A_PROJ_N_TILE,
@@ -773,6 +775,7 @@ def c2a_compressor_test(
     cache: pl.InOut[pl.Tensor[[4, C2A_STORAGE_ROWS, 1, COMPRESSED_CACHE_BYTES], pl.UINT8]],
 ):
     """Validate compact page publication and the retained speculative state ring."""
+    pl.system.set_outer_calendar_hash(0)
     state_table = pl.reshape(state_blocks, [8, 1])
     c2a_compressor_publish(
         kv, score, query_starts, positions, request_ids, state_table,

@@ -624,6 +624,10 @@ def qli_validation(
     table.bind_dynamic(0, B_DYN)
     table.bind_dynamic(1, TABLE_DYN)
     pool_ids.bind_dynamic(1, INDEX_POOL_BLOCKS_DYN)
+    bucket = pl.cast(num_tokens, pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(query, 0), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(table, 1), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(pool_ids, 1), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     metadata = prepare_score_metadata(request_ids, lengths, num_tokens)
     select_qli(
         query, query_scale, raw_weights, key, key_scale, table, request_ids, lengths, metadata,

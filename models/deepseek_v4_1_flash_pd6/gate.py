@@ -575,6 +575,8 @@ def l2_gate(
     weights: pl.Out[pl.Tensor[[T, TOPK], pl.FP32]],
 ):
     gate_bias.bind_dynamic(0, BIAS_DYN)
+    bucket = pl.cast(pl.tensor.dim(gate_bias, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     gate(
         x_normed, gate_w, gate_bias,
         num_tokens,
@@ -595,6 +597,8 @@ def _draft_gate_validation(
     weights: pl.Out[pl.Tensor[[T, TOPK], pl.FP32]],
 ):
     gate_bias.bind_dynamic(0, BIAS_DYN)
+    bucket = pl.cast(pl.tensor.dim(gate_bias, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     gate(
         x_normed, gate_w, gate_bias,
         num_tokens,
@@ -617,6 +621,7 @@ def _prefill_route_validation(
     indices: pl.InOut[pl.Tensor[[_PREFILL_VALIDATION_CAPACITY, TOPK], pl.INT32]],
     weights: pl.InOut[pl.Tensor[[_PREFILL_VALIDATION_CAPACITY, TOPK], pl.FP32]],
 ):
+    pl.system.set_outer_calendar_hash(num_tokens)
     route_tokens(
         x_normed, gate_w, gate_bias, num_tokens, indices, weights,
         _PREFILL_VALIDATION_EXPERTS, TOPK, _PREFILL_VALIDATION_CAPACITY, True,
@@ -633,6 +638,7 @@ def _pipelined_mega_gate_validation(
     indices: pl.InOut[pl.Tensor[[_PIPELINED_MEGA_GATE_CAPACITY, TOPK], pl.INT32]],
     weights: pl.InOut[pl.Tensor[[_PIPELINED_MEGA_GATE_CAPACITY, TOPK], pl.FP32]],
 ):
+    pl.system.set_outer_calendar_hash(num_tokens)
     route_tokens(
         x_normed, gate_w, gate_bias, num_tokens, indices, weights,
         _PREFILL_VALIDATION_EXPERTS, TOPK, _PIPELINED_MEGA_GATE_CAPACITY, False,

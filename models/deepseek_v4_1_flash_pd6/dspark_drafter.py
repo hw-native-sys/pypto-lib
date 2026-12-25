@@ -1204,6 +1204,8 @@ def _validate_draft_metadata(
     block_tables.bind_dynamic(2, TABLE_DYN)
     draft_rope_table.bind_dynamic(0, ROPE_ROWS_DYN)
     request_rows = pl.tensor.dim(block_tables, 1)
+    bucket = pl.cast(request_rows, pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(submitted_requests, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     anchor_ids = pl.create_tensor([request_rows], dtype=pl.INT64)
     first_positions = pl.create_tensor([request_rows], dtype=pl.INT32)
     proposal_rows = pl.create_tensor([MOE_TOKENS], dtype=pl.INT32)

@@ -655,6 +655,9 @@ def l2_decode_fwd_dspark_kernel(
     )
     pl.static_assert(TARGET_FWD_WEIGHT_BANK_SIZE == 40 and DRAFT_WEIGHT_BANK_SIZE == 3, "Expected full banks")
     pl.static_assert(TARGET_FWD_N_LOCAL_EXPERTS == 48 and DRAFT_N_LOCAL_EXPERTS == 16, "Expected EP8 weights")
+    bucket = pl.cast(attention_count, pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(local_moe_tokens, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(draft_head_hidden, 0), pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     _decode_fwd_dspark_body(
         slot_ids, generations, wqkv, wqkv_indexed, draft_wqkv,
         target_embedding_weight, target_window_table, target_c2a_table, target_c1a_table,

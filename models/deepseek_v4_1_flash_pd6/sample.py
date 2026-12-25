@@ -223,6 +223,7 @@ def sample_test(
     positions: pl.Tensor[[SAMPLE_ROWS], pl.INT32],
     sampled_ids: pl.Out[pl.Tensor[[SAMPLE_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
 ):
+    pl.system.set_outer_calendar_hash(0)
     return sample(logits, temperatures, top_ks, top_ps, seeds, positions, sampled_ids)
 
 
@@ -241,6 +242,7 @@ def rejection_sample_test(
     sampled_ids: pl.Out[pl.Tensor[[COMPACT_ROWS, SAMPLED_IDS_PAD], pl.INT32]],
     submitted_rows: pl.Scalar[pl.INT32],
 ):
+    pl.system.set_outer_calendar_hash(submitted_rows)
     return dspark_rejection_sample(logits, proposals, active_widths, temperatures, top_ps, seeds,
                                    positions, token_pool, index_pool, prob_pool, sampled_ids, pl.cast(submitted_rows, pl.INDEX))
 

@@ -791,6 +791,7 @@ def _validate_eplb_map_routes(
     balanced_ids: pl.Out[pl.Tensor[[_EPLB_TEST_CAPACITY, TOPK], pl.INT32]],
 ):
     """Standalone device entry that validates EPLB replica mapping."""
+    pl.system.set_outer_calendar_hash(num_tokens)
     physical_ids = eplb_map_routes(
         logical_ids, logical_to_physical, replica_count, physical_ids,
         num_tokens, rank, layer_id,

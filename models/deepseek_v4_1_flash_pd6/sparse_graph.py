@@ -131,6 +131,10 @@ def sparse_verify(
     pool_ids.bind_dynamic(1, INDEX_POOL_BLOCKS_DYN)
     tokens = pl.tensor.dim(query, 0)
     cap = pl.tensor.dim(pool_ids, 1)
+    bucket = pl.cast(num_tokens, pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(tokens, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(pl.tensor.dim(table, 1), pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(cap, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     metadata = prepare_score_metadata(request_ids, lengths, num_tokens)
     publish_index_rows(source, gamma, cosine, sine, slots, key, key_scale, num_tokens)
     select_qli(
