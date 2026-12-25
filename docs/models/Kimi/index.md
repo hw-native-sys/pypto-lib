@@ -138,12 +138,13 @@ The block keeps `O`, `M` and `Z` together in a private workspace for slots
 `1..S-1`. Slot zero is consumed on chip. Standalone Prepare and Update still
 exchange the three separate tensors described above.
 
-In regular A5 graph Updates, the dot product rounds each FP32 product
-before accumulation. When two or more tokens each have a dedicated AIV,
-the merge can start as soon as the prepared history arrives. Only the
-final scaling pass waits for `gamma`. The kernel reuses the consumed score
-in UB for the inverse RMS and writes the updated partial in parallel with
-the merge. A single token keeps the merge and scaling in one vector function.
+Regular block Updates round each FP32 query product before accumulation
+on both the A5 host graph and the Torch direct path. In the host graph,
+when two or more tokens each have a dedicated AIV, the merge starts
+once the prepared history arrives. Only the final scaling pass waits
+for `gamma`. The kernel reuses the consumed score in UB for the inverse
+RMS and writes the updated partial in parallel with the merge. A single
+token keeps the merge and scaling in one vector function.
 
 Use the A5 `host_build_graph` runtime for this entry. Prepare refreshes
 task metadata on every available AIV. Its dependent tasks share that refresh
@@ -320,7 +321,7 @@ export TASK_QUEUE_ENABLE=0
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 export DATA="$PWD/build_output/Kimi/pair"
 export ENTRY=models.Kimi.attn_res.validate_pair
-export ROWS="8 16 32 64 128 256"
+export ROWS="2 8 16 32 64 128 256"
 python -m "$ENTRY" prepare --data "$DATA" --rows $ROWS
 task-submit --device auto --device-num 2 --run \
     'python -m "$ENTRY" device --data "$DATA" --device "$TASK_DEVICE" --rows $ROWS --rounds 100'

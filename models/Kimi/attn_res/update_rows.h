@@ -204,8 +204,8 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
     // slots and standalone Update load the running FP32 residual as well.
     // Event 0 protects score inputs. In the split path, event 1 releases
     // the merge as soon as history arrives and event 2 protects gamma.
-    constexpr bool regular_graph = A5_GRAPH && InBlock && !Initialize;
-    constexpr bool can_split = regular_graph && single_block_row;
+    constexpr bool regular_update = InBlock && !Initialize;
+    constexpr bool can_split = A5_GRAPH && regular_update && single_block_row;
     // For one token the extra vector function costs more than the overlap saves.
     const bool split = can_split && total > 1;
     if (single_block_row || first < rows) {
@@ -264,7 +264,7 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
         }
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        update_score<!Initialize, regular_graph>(p, h, query, stats + 16, score_eps);
+        update_score<!Initialize, regular_update>(p, h, query, stats + 16, score_eps);
 
         // MTE3 and the merge both read p. No GM round trip for the mixed h.
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);

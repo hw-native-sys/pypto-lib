@@ -34,7 +34,9 @@ def _save_case(root, rows, rank):
 
     # Replicate weights. Each rank has its own local token shard.
     specs = build_specs(rows, poison_history=True)
-    local = {s.name: s for s in build_specs(rows, seed=131 + rank)}
+    # Replay the full-forward slot 80 regression on the first two-token shard.
+    seed = 83 if (rows, rank) == (2, 0) else 131 + rank
+    local = {s.name: s for s in build_specs(rows, seed=seed)}
     values = {}
     for spec in specs:
         if spec.name in ("embedding", "deltas"):
