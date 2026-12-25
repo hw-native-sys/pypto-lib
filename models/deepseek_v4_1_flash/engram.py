@@ -52,6 +52,10 @@ LOOKUP_K_TILE = HEADS_PER_TILE * HEAD_DIM
 GROUPS_PER_TILE = LOOKUP_K_TILE // MX_GROUP
 MX_ZZ_ROWS = 16
 PREFILL_PROJ_TILE = 2048
+_PRIME_TILE_COUNT = 5
+_PREFILL_HALF_TILE = PREFILL_PROJ_TILE // 2
+_LAST_PRIME_START = (2 * _PRIME_TILE_COUNT - 3) * _PREFILL_HALF_TILE
+_SMALL_PROJ_MAX_ROWS = 128
 # Each four-head panel writes one aligned 32-byte block independently.
 PANEL_SUMS = 8
 ROW_SUMS = N_HASH_COLS // HEADS_PER_TILE * PANEL_SUMS
@@ -2064,6 +2068,81 @@ def engram_gate_apply(
 
 
 @pl.jit.inline(auto_scope=False)
+def _lookup_prime_tile(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    shard_rows: pl.constexpr,
+    start: pl.Scalar[pl.INDEX],
+    rows: pl.Scalar[pl.INDEX],
+):
+    sums = pl.create_tensor([rows, ROW_SUMS], dtype=pl.FP32)
+    payload, scales, ready = engram_gather_activations(
+        ids, table, layer, shard_rows, sums, True, start, rows, PROJ_M_TILE, MX_ZZ_ROWS,
+    )
+    return payload, scales, sums, ready
+
+
+@pl.jit.inline(auto_scope=False)
+def _project_prime_tile(
+    payload: pl.Tensor,
+    scales: pl.Tensor,
+    ready: pl.Scalar[pl.TASK_ID],
+    wkv_weight: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    rows: pl.Scalar[pl.INDEX],
+):
+    kv = pl.create_tensor([rows, KV_OUT], dtype=pl.BF16)
+    with pl.spmd(pl.system.available_cluster_count(), deps=[ready]):
+        kv = engram_mxfp8_project_large(
+            payload, wkv_weight, scales, wkv_scale, kv, rows, PROJ_M_TILE, 3,
+        )
+    return kv
+
+
+@pl.jit.inline(auto_scope=False)
+def _prime_engram_tiles(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    shard_rows: pl.constexpr,
+    wkv_weight: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    weight: pl.Tensor,
+    x: pl.Tensor,
+    out: pl.Tensor,
+    active_rows: pl.Scalar[pl.INDEX],
+):
+    """Submit the startup window without deferring the first two projections."""
+    half_tile = _PREFILL_HALF_TILE
+    last_start = _LAST_PRIME_START
+    rows0 = pl.min(active_rows, half_tile)
+    rows1 = pl.min(active_rows, 3 * half_tile) - half_tile
+    rows2 = pl.min(active_rows, 5 * half_tile) - 3 * half_tile
+    rows3 = pl.min(active_rows, last_start) - 5 * half_tile
+    rows4 = pl.min(PREFILL_PROJ_TILE, active_rows - last_start)
+
+    payload0, scales0, sums0, ready0 = _lookup_prime_tile(ids, table, layer, shard_rows, 0, rows0)
+    kv0 = _project_prime_tile(payload0, scales0, ready0, wkv_weight, wkv_scale, rows0)
+    payload1, scales1, sums1, ready1 = _lookup_prime_tile(ids, table, layer, shard_rows, half_tile, rows1)
+    kv1 = _project_prime_tile(payload1, scales1, ready1, wkv_weight, wkv_scale, rows1)
+
+    # Give the AIVs the remaining lookups before submitting the first gates.
+    payload2, scales2, sums2, ready2 = _lookup_prime_tile(ids, table, layer, shard_rows, 3 * half_tile, rows2)
+    payload3, scales3, sums3, ready3 = _lookup_prime_tile(ids, table, layer, shard_rows, 5 * half_tile, rows3)
+    payload4, scales4, sums4, ready4 = _lookup_prime_tile(ids, table, layer, shard_rows, last_start, rows4)
+
+    out = _engram_gate_masked(kv0, weight, x, out, sums0, 0, rows0)
+    out = _engram_gate_masked(kv1, weight, x, out, sums1, half_tile, rows1)
+    kv2 = _project_prime_tile(payload2, scales2, ready2, wkv_weight, wkv_scale, rows2)
+    out = _engram_gate_masked(kv2, weight, x, out, sums2, 3 * half_tile, rows2)
+    kv3 = _project_prime_tile(payload3, scales3, ready3, wkv_weight, wkv_scale, rows3)
+    out = _engram_gate_masked(kv3, weight, x, out, sums3, 5 * half_tile, rows3)
+    kv4 = _project_prime_tile(payload4, scales4, ready4, wkv_weight, wkv_scale, rows4)
+    return _engram_gate_masked(kv4, weight, x, out, sums4, last_start, rows4)
+
+
+@pl.jit.inline(auto_scope=False)
 def engram(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
@@ -2084,70 +2163,15 @@ def engram(
     blocks = (active_rows + PREFILL_PROJ_TILE // 2 - 1) // PREFILL_PROJ_TILE
     if active_rows > 0:
         blocks = blocks + 1
-    # Prime at most five tiles. Keep the first two projection launches
-    # ahead of the extra lookups, and leave short workloads and small tails
-    # on the regular path. Only the startup window holds extra lookups live.
-    half_tile = PREFILL_PROJ_TILE // 2
-    last_prime_start = 7 * half_tile
-    first_serial_block = 0
-    if active_rows > last_prime_start + 128:
-        rows0 = pl.min(active_rows, half_tile)
-        rows1 = pl.min(active_rows, 3 * half_tile) - half_tile
-        rows2 = pl.min(active_rows, 5 * half_tile) - 3 * half_tile
-        rows3 = pl.min(active_rows, last_prime_start) - 5 * half_tile
-        rows4 = pl.min(PREFILL_PROJ_TILE, active_rows - last_prime_start)
-        sums0 = pl.create_tensor([rows0, ROW_SUMS], dtype=pl.FP32)
-        payload0, scales0, ready0 = engram_gather_activations(
-            ids, table, layer, shard_rows, sums0, True, 0, rows0, PROJ_M_TILE, MX_ZZ_ROWS,
+    # Keep short workloads and small tails on the regular path.
+    first_regular_block = 0
+    if active_rows > _LAST_PRIME_START + _SMALL_PROJ_MAX_ROWS:
+        out = _prime_engram_tiles(
+            ids, table, layer, shard_rows, wkv_weight, wkv_scale, weight, x, out,
+            active_rows,
         )
-        kv0 = pl.create_tensor([rows0, KV_OUT], dtype=pl.BF16)
-        with pl.spmd(pl.system.available_cluster_count(), deps=[ready0]):
-            kv0 = engram_mxfp8_project_large(
-                payload0, wkv_weight, scales0, wkv_scale, kv0, rows0, PROJ_M_TILE, 3,
-            )
-        sums1 = pl.create_tensor([rows1, ROW_SUMS], dtype=pl.FP32)
-        payload1, scales1, ready1 = engram_gather_activations(
-            ids, table, layer, shard_rows, sums1, True, half_tile, rows1, PROJ_M_TILE, MX_ZZ_ROWS,
-        )
-        kv1 = pl.create_tensor([rows1, KV_OUT], dtype=pl.BF16)
-        with pl.spmd(pl.system.available_cluster_count(), deps=[ready1]):
-            kv1 = engram_mxfp8_project_large(
-                payload1, wkv_weight, scales1, wkv_scale, kv1, rows1, PROJ_M_TILE, 3,
-            )
-        sums2 = pl.create_tensor([rows2, ROW_SUMS], dtype=pl.FP32)
-        payload2, scales2, ready2 = engram_gather_activations(
-            ids, table, layer, shard_rows, sums2, True, 3 * half_tile, rows2, PROJ_M_TILE, MX_ZZ_ROWS,
-        )
-        sums3 = pl.create_tensor([rows3, ROW_SUMS], dtype=pl.FP32)
-        payload3, scales3, ready3 = engram_gather_activations(
-            ids, table, layer, shard_rows, sums3, True, 5 * half_tile, rows3, PROJ_M_TILE, MX_ZZ_ROWS,
-        )
-        sums4 = pl.create_tensor([rows4, ROW_SUMS], dtype=pl.FP32)
-        payload4, scales4, ready4 = engram_gather_activations(
-            ids, table, layer, shard_rows, sums4, True, last_prime_start, rows4, PROJ_M_TILE, MX_ZZ_ROWS,
-        )
-        out = _engram_gate_masked(kv0, weight, x, out, sums0, 0, rows0)
-        out = _engram_gate_masked(kv1, weight, x, out, sums1, half_tile, rows1)
-        kv2 = pl.create_tensor([rows2, KV_OUT], dtype=pl.BF16)
-        with pl.spmd(pl.system.available_cluster_count(), deps=[ready2]):
-            kv2 = engram_mxfp8_project_large(
-                payload2, wkv_weight, scales2, wkv_scale, kv2, rows2, PROJ_M_TILE, 3,
-            )
-        out = _engram_gate_masked(kv2, weight, x, out, sums2, 3 * half_tile, rows2)
-        kv3 = pl.create_tensor([rows3, KV_OUT], dtype=pl.BF16)
-        with pl.spmd(pl.system.available_cluster_count(), deps=[ready3]):
-            kv3 = engram_mxfp8_project_large(
-                payload3, wkv_weight, scales3, wkv_scale, kv3, rows3, PROJ_M_TILE, 3,
-            )
-        out = _engram_gate_masked(kv3, weight, x, out, sums3, 5 * half_tile, rows3)
-        kv4 = pl.create_tensor([rows4, KV_OUT], dtype=pl.BF16)
-        with pl.spmd(pl.system.available_cluster_count(), deps=[ready4]):
-            kv4 = engram_mxfp8_project_large(
-                payload4, wkv_weight, scales4, wkv_scale, kv4, rows4, PROJ_M_TILE, 3,
-            )
-        out = _engram_gate_masked(kv4, weight, x, out, sums4, last_prime_start, rows4)
-        first_serial_block = 5
-    for block in pl.range(first_serial_block, blocks):
+        first_regular_block = _PRIME_TILE_COUNT
+    for block in pl.range(first_regular_block, blocks):
         start = pl.max(0, block * PREFILL_PROJ_TILE - PREFILL_PROJ_TILE // 2)
         stop = pl.min(active_rows, block * PREFILL_PROJ_TILE + PREFILL_PROJ_TILE // 2)
         rows = stop - start
@@ -2163,7 +2187,7 @@ def engram(
                 ids, table, layer, shard_rows, wkv_weight, wkv_scale,
                 kv, panel_sums, start, rows, 64, 4,
             )
-        elif rows <= 128:
+        elif rows <= _SMALL_PROJ_MAX_ROWS:
             projected = engram_project_small(
                 ids, table, layer, shard_rows, wkv_weight, wkv_scale,
                 kv, panel_sums, start, rows, 128, 3,
