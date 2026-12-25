@@ -344,7 +344,7 @@ def decode_encoder(
     max_token: pl.Scalar[pl.INDEX],
     use_eplb: pl.constexpr = False,
 ):
-    result = _decode_encoder_impl(
+    _decode_encoder_impl(
         engram_ids, engram_payload, engram_ids, engram_ids, engram_ids, engram_ids, False, engram_wkv,
         engram_wkv_scale, engram_weight, wqkv, wqkv_indexed, x_hc, pre_mix, hc_attn_fn, hc_attn_scale,
         hc_attn_base, attn_norm_weight, kv_norm_weight, attn_sink, wo_a, wo_a_scale, wo_b, qkv_rope_tables,
@@ -358,7 +358,6 @@ def decode_encoder(
         routed_w2_scale, routed_w3_scale, shared_w1_scale, shared_w2_scale, shared_w3_scale, eplb_l2p, eplb_rc, max_token,
         use_eplb=use_eplb,
     )
-    return result
 
 
 @pl.jit.inline(auto_scope=False)
