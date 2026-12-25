@@ -89,39 +89,40 @@ def prefill_swa(
     active = kv_token_count
     zero_bf16_padding(kv_hidden, active)
     if active > 0:
-        padded_rows = (pl.tensor.dim(kv_hidden, 0) + 255) // 256 * 256
-        projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
-        qa_kv_proj(
-            mhc_payload, mhc_scales, wq_a, wq_a_scale, wkv, wkv_scale,
-            projected, active, NATIVE_CORES,
-        )
-        history_rows = pl.tensor.dim(history_slots, 0)
-        _window = prefill_window_kv(
-            window_cache, history_slots, history_rows, projected, wkv_norm,
-            kv_rope_cos, kv_rope_sin, kv_write_slots, active, kv_work, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX),
-            rope_positions=rope_positions,
-        )
-        q_rows = (active + 255) // 256 * 256
-        q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
-        _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, active, write_latent=False)
-        _query = qb_proj(
-            qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
-            128, 256, 128, 32, pl.system.task_invalid(),
-        )
+        with pl.graph("prefill_swa_chunk", calendar_hash=active):
+            padded_rows = (pl.tensor.dim(kv_hidden, 0) + 255) // 256 * 256
+            projected = pl.create_tensor([padded_rows, Q_LORA + HEAD_DIM], dtype=pl.BF16)
+            qa_kv_proj(
+                mhc_payload, mhc_scales, wq_a, wq_a_scale, wkv, wkv_scale,
+                projected, active, NATIVE_CORES,
+            )
+            history_rows = pl.tensor.dim(history_slots, 0)
+            _window = prefill_window_kv(
+                window_cache, history_slots, history_rows, projected, wkv_norm,
+                kv_rope_cos, kv_rope_sin, kv_write_slots, active, kv_work, Q_LORA, pl.cast(pl.system.available_aiv_count(), pl.INDEX),
+                rope_positions=rope_positions,
+            )
+            q_rows = (active + 255) // 256 * 256
+            q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
+            _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, 0, active, write_latent=False)
+            _query = qb_proj(
+                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
+                128, 256, 128, 32, pl.system.task_invalid(),
+            )
 
-        # Keep the full query and attention output in separate scope-depth rings.
-        with pl.scope():
-            payload = pl.create_tensor([pl.max(1, active), Q_WIDTH], dtype=pl.FP8E4M3FN)
-            scale_rows = pl.max(16, (active + 15) // 16 * 16)
-            scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
-            prefill_mla(
-                q, q_window_indices[0:active, :], kv_work, attn_sink,
-                kv_rope_cos, kv_rope_sin, rope_positions, payload, scales, active,
-            )
-            o_proj(
-                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                output[0:active, :], active, prefill=True,
-            )
+            # Keep the full query and attention output in separate scope-depth rings.
+            with pl.scope():
+                payload = pl.create_tensor([pl.max(1, active), Q_WIDTH], dtype=pl.FP8E4M3FN)
+                scale_rows = pl.max(16, (active + 15) // 16 * 16)
+                scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+                prefill_mla(
+                    q, q_window_indices[0:active, :], kv_work, attn_sink,
+                    kv_rope_cos, kv_rope_sin, rope_positions, payload, scales, active,
+                )
+                o_proj(
+                    payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                    output[0:active, :], active, prefill=True,
+                )
 
     capacity = pl.tensor.dim(output, 0)
     if active < capacity:

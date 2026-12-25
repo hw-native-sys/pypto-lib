@@ -205,39 +205,40 @@ def prefill_c1a_reindex(
         for start in pl.range(0, kv_token_count, Q_TILE):
             active = pl.min(Q_TILE, kv_token_count - start)
             end = start + active
-            q_rows = (active + 255) // 256 * 256
-            q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
-            _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
-            _query = qb_proj(
-                qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
-                128, 256, 128, 32, pl.system.task_invalid(),
-            )
+            with pl.graph("prefill_c1a_reindex_chunk", calendar_hash=active * 2 + prepare_candidates):
+                q_rows = (active + 255) // 256 * 256
+                q = pl.create_tensor([q_rows, Q_WIDTH], dtype=pl.BF16)
+                _latent, qb_payload, qb_scales = prefill_q_norm(projected, wq_norm, start, active, write_latent=False)
+                _query = qb_proj(
+                    qb_payload, wq_b, qb_scales, wq_b_scale, q, active, pl.tensor.dim(wq_b, 1), 0,
+                    128, 256, 128, 32, pl.system.task_invalid(),
+                )
 
-            chunk_cos = kv_rope_cos
-            chunk_sin = kv_rope_sin
-            chunk_positions = positions[start:start + active]
-            chunk_topk = q_topk_indices[start:end, :]
-            _selected = prefill_c1a_reindex_index_chunk(
-                qb_payload, qb_scales, kv_hidden[start:end, :], chunk_cos, chunk_sin,
-                w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
-                index_ks[start:end], index_ke[start:end], index_klen[start:end],
-                index_total_k, q_pool_block_ids[start:end, :], chunk_topk,
-                sparse_metadata, compact_lens, prepare_candidates, start, active,
-                positions=chunk_positions,
-            )
-            indices = merged_work[start:end, :]
-            _merged = merge_prefill_indices(indices, q_window_indices[start:end, :], chunk_topk, main_offset, active)
-            payload = pl.create_tensor([pl.max(1, active), Q_WIDTH], dtype=pl.FP8E4M3FN)
-            scale_rows = pl.max(16, (active + 15) // 16 * 16)
-            scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
-            prefill_mla(
-                q, indices, kv_work, attn_sink,
-                chunk_cos, chunk_sin, chunk_positions, payload, scales, active,
-            )
-            _output, _projection_done = o_proj(
-                payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                output[start:end, :], active, prefill=True,
-            )
+                chunk_cos = kv_rope_cos
+                chunk_sin = kv_rope_sin
+                chunk_positions = positions[start:start + active]
+                chunk_topk = q_topk_indices[start:end, :]
+                _selected = prefill_c1a_reindex_index_chunk(
+                    qb_payload, qb_scales, kv_hidden[start:end, :], chunk_cos, chunk_sin,
+                    w_index_q, w_index_q_scale, w_index_score, index_kv, index_kv_sf,
+                    index_ks[start:end], index_ke[start:end], index_klen[start:end],
+                    index_total_k, q_pool_block_ids[start:end, :], chunk_topk,
+                    sparse_metadata, compact_lens, prepare_candidates, start, active,
+                    positions=chunk_positions,
+                )
+                indices = merged_work[start:end, :]
+                _merged = merge_prefill_indices(indices, q_window_indices[start:end, :], chunk_topk, main_offset, active)
+                payload = pl.create_tensor([pl.max(1, active), Q_WIDTH], dtype=pl.FP8E4M3FN)
+                scale_rows = pl.max(16, (active + 15) // 16 * 16)
+                scales = pl.create_tensor([Q_WIDTH // (2 * MX_GROUP), scale_rows], dtype=pl.INT16)
+                prefill_mla(
+                    q, indices, kv_work, attn_sink,
+                    chunk_cos, chunk_sin, chunk_positions, payload, scales, active,
+                )
+                _output, _projection_done = o_proj(
+                    payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                    output[start:end, :], active, prefill=True,
+                )
 
     capacity = pl.tensor.dim(output, 0)
     if pad_outputs and kv_token_count < capacity:
