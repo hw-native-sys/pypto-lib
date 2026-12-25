@@ -1162,7 +1162,7 @@ def prefill_ffn_restore(
             ffn_output, x_hc, post_mix, residual_mix, x_hc_out,
             deps=hc_post_deps, prefill=prefill,
         )
-    elif TP_SIZE == 1 and num_tokens == 2:
+    elif TP_SIZE == 1 and num_tokens >= 2:
         decode_local_tp_post(ffn_owned, x_hc, post_mix, residual_mix, post_mix,
                              x_hc_out, ffn_output, num_tokens, True)
     elif num_tokens == 1:

@@ -72,6 +72,7 @@ if __name__ == "__main__":
 from config import DECODE_CAPACITY, FUSED_MOE, ROUTE_T_DYN, SLAB_T_DYN, T_DYN
 from gate import gate_from_fp32
 from hc import hc_ffn_decode_mixes
+from rmsnorm import _decode_rms_norm_owner_tile
 from moe import (
     AUX_WIDTH, D, EP_SIZE, HC_DIM, HC_MULT, MIX_HC, MOE_INTER, N_EXPERTS, N_LOCAL_EXPERTS,
     ROUTE_WIDTH, SIGNAL_PAD, TOPK, TP_SIZE, _decode_ffn_owner_norm, _local_token_count,
@@ -146,14 +147,21 @@ FDM_SEND_DONE_WORDS = (N_LOCAL_EXPERTS + 1) * N_LOCAL_EXPERTS * 8
 
 
 @pl.jit.inline(auto_scope=False)
-def _prepare_fdm_gate(x: pl.Tensor, gate_x: pl.Tensor, local_tokens: pl.Scalar[pl.INDEX]):
-    """Cast active owned rows to FP32 and zero-pad to FDM_GATE_CAP for gate_from_fp32."""
+def _prepare_fdm_gate(
+    source: pl.Tensor, norm_weight: pl.Tensor, x: pl.Tensor, gate_x: pl.Tensor, local_tokens: pl.Scalar[pl.INDEX],
+):
+    """TP1 owns every row. Feed the same rounded BF16 values to FusedMoE and the FP32 gate."""
+    weight = pl.reshape(norm_weight, [1, D])
     workers = pl.min(FDM_GATE_CAP, pl.system.available_aiv_count())
     with pl.spmd(workers, name_hint="fdm_gate_cast"):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, FDM_GATE_CAP, workers):
             if row < local_tokens:
-                value = pl.tile.load(x, [row, 0], [1, D])
+                if TP_SIZE == 1:
+                    value = _decode_rms_norm_owner_tile(source, weight, pl.cast(row, pl.INT32))
+                    pl.tile.store(value, [row, 0], x)
+                else:
+                    value = pl.tile.load(x, [row, 0], [1, D])
                 pl.tile.store(pl.cast(value, pl.FP32), [row, 0], gate_x)
             else:
                 zero = pl.tile.full([1, D], dtype=pl.FP32, value=0.0)
@@ -292,23 +300,28 @@ def _fused_moe_sublayer(
                 x_hc, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, next_pre_mix, post_mix, residual_mix, one_token=False,
             )
 
-    # 2. Normalize owned rows, run top-k routing, and pack routes from ROUTE_WIDTH to TOPK.
+    # 2. Normalize owner rows and write compact top-k routes for the fused kernel.
     # Bound local_tokens <= FDM_MAX_OWNED before route packing; fuseddeepmoe traps on out-of-range counts.
     # Idle ranks (local_tokens == 0) still enter fuseddeepmoe so EP parity and barriers stay in lockstep.
     local_tokens = _local_token_count(num_tokens, tp_rank)
     route_ids = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.INT32)
     route_weights = pl.create_tensor([FDM_MAX_OWNED, TOPK], dtype=pl.FP32)
     if local_tokens > 0 and local_tokens <= FDM_MAX_OWNED:
-        _decode_ffn_owner_norm(ffn_input, ffn_norm_weight, local_ffn_normed, num_tokens, tp_rank, local_tokens)
+        if TP_SIZE != 1:
+            _decode_ffn_owner_norm(ffn_input, ffn_norm_weight, local_ffn_normed, num_tokens, tp_rank, local_tokens)
         gate_x = pl.create_tensor([FDM_GATE_CAP, D], dtype=pl.FP32)
-        _prepare_fdm_gate(local_ffn_normed, gate_x, local_tokens)
-        gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, indices, weights, FDM_GATE_CAP,
-                       decode=True, n_experts=N_EXPERTS, top_k=TOPK)
-        with pl.at(level=pl.Level.CORE_GROUP, name_hint="fdm_pack_routes"):
-            for row in pl.range(local_tokens):
-                for k in pl.range(TOPK):
-                    pl.write(route_ids, [row, k], pl.read(indices, [row, k]))
-                    pl.write(route_weights, [row, k], pl.read(weights, [row, k]))
+        _prepare_fdm_gate(ffn_input, ffn_norm_weight, local_ffn_normed, gate_x, local_tokens)
+        if TP_SIZE == 1 and FDM_MAX_OWNED == FDM_GATE_CAP:
+            gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, route_ids, route_weights,
+                           FDM_GATE_CAP, decode=True, n_experts=N_EXPERTS, top_k=TOPK)
+        else:
+            gate_from_fp32(gate_x, gate_weight, correction_bias, local_tokens, indices, weights, FDM_GATE_CAP,
+                           decode=True, n_experts=N_EXPERTS, top_k=TOPK)
+            with pl.at(level=pl.Level.CORE_GROUP, name_hint="fdm_pack_routes"):
+                for row in pl.range(local_tokens):
+                    for k in pl.range(TOPK):
+                        pl.write(route_ids, [row, k], pl.read(indices, [row, k]))
+                        pl.write(route_weights, [row, k], pl.read(weights, [row, k]))
 
     # 3. Concatenate gate/up dequant scales into [gate, up] halves; weights stay in native NZ layout.
     s13 = pl.create_tensor([N_LOCAL_EXPERTS, 2 * MOE_INTER], dtype=pl.FP32)
