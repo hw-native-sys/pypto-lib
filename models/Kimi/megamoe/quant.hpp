@@ -16,18 +16,20 @@ using namespace kimi_pair;
 
 // Round after SiTU and form two independent group-32 scales per register.
 // Store a compact row of exponent bytes alongside the E4M3 payload.
-template <int K>
+template <int K, bool AfterActivation = false>
 __aicore__ inline void pack(__ubuf__ BF *src, Buffer dst, __ubuf__ uint16_t *codes) {
     constexpr uint16_t Pairs = K / 64;
-    static_assert(Pairs <= 64);
+    static_assert(K % (4 * 64) == 0);
     __VEC_SCOPE__ {
+        // The compiler can combine SiTU and packing into one vector function.
+        // Finish the BF16 stores before reading the activation from UB.
+        if constexpr (AfterActivation)
+            mem_bar(VST_VLD);
         auto all = pset_b32(PAT_ALL);
         auto first = pset_b32(PAT_VL32);
         vector_bool second;
         pnot(second, first, all);
-        vector_s32 scale_row, index;
-        vbr(scale_row, 0);
-        vci(index, 0, INC_ORDER);
+#pragma unroll 4
         for (uint16_t j = 0; j < Pairs; ++j) {
             vector_bf16 raw;
             vector_f32 value, magnitude, low, high;
@@ -57,11 +59,9 @@ __aicore__ inline void pack(__ubuf__ BF *src, Buffer dst, __ubuf__ uint16_t *cod
             vsts((vector_u8 &)q, dst, j * 64, PK4_B32, all);
             vshls(b, b, (uint16_t)8, all, MODE_ZEROING);
             vor(a, a, b, all, MODE_ZEROING);
-            vector_bool position;
-            vcmps_eq(position, index, (int32_t)j, all);
-            vsel(scale_row, a, scale_row, position);
+            // One halfword holds the two E8M0 scales in channel order.
+            vsts((vector_u16 &)a, codes, j, ONEPT_B16, pset_b16(PAT_VL1));
         }
-        vsts((vector_u16 &)scale_row, codes, 0, PK_B32, all);
     }
 }
 
@@ -88,9 +88,7 @@ __aicore__ inline void quantize(__gm__ BF *src, Bytes dst, Bytes scales, int row
         wait_flag(PIPE_MTE2, PIPE_V, ev);
         if constexpr (Activate) {
             kimi_activation::activate<Split>(input, K / 128);
-            sync<PIPE_V, PIPE_S>(5);
-            sync<PIPE_S, PIPE_V>(5);
-            pack<K>(input + 2 * Gap, output, codes);
+            pack<K, true>(input + 2 * Gap, output, codes);
         } else {
             pack<K>(input, output, codes);
         }
