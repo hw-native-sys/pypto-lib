@@ -2032,7 +2032,7 @@ def attend_decode_selected(
         head_tiles = LOCAL_H // HEAD_TILE
         tasks = num_tokens * head_tiles
         workers = pl.min(pl.min(tasks, worker_limit), pl.system.available_cluster_count())
-        with pl.spmd(workers, name_hint="sparse_online_rope", deps=[selected_ready],
+        with pl.spmd(workers, name_hint="sparse_online_rope", deps=[selected_ready], allow_early_resolve=True,
                      optimizations=[pl.cross_core_slot(slot_num=1)]) as attended:
             worker = pl.tile.get_block_idx()
             for block in pl.range(worker, tasks, workers):
