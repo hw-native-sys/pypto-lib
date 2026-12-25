@@ -142,6 +142,8 @@ def l2_decode_c2a_reuse(
     compressed_cache.bind_dynamic(0, CMP_BLOCKS_DYN)
     compressed_cache.bind_dynamic(1, CACHE_ROWS_DYN)
     mhc_rows = pl.tensor.dim(previous, 0)
+    bucket = pl.cast(mhc_rows, pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     normalized = pl.create_tensor([mhc_rows, D], dtype=pl.BF16)
     payload = pl.create_tensor([mhc_rows, D], dtype=pl.FP8E4M3FN)
     mhc_scale_pitch = (mhc_rows + 3) // 4 * 4

@@ -149,6 +149,9 @@ def l2_decode_mla(
     scales: pl.Out[pl.Tensor[[512, PADDED], pl.INT16]],
     active: pl.Scalar[pl.INT32], start: pl.Scalar[pl.INT32], compressed_keys: pl.Scalar[pl.INT32],
 ):
+    bucket = pl.cast(active, pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(start, pl.UINT64)
+    bucket = bucket * pl.cast(1315423911, pl.UINT64) + pl.cast(compressed_keys, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     # Slice the physical inputs to exercise nonzero offsets and poisoned padding.
     end = start + pl.max(1, active)
     query = q[start:end, :]
@@ -180,6 +183,7 @@ def l2_prefill_mla(
     rows = pl.tensor.dim(q, 0)
     cos.bind_dynamic(0, ROPE_ROWS_DYN)
     sin.bind_dynamic(0, ROPE_ROWS_DYN)
+    pl.system.set_outer_calendar_hash(rows)
     return prefill_mla(q, indices, kv, sink, cos, sin, positions, payload, scales, rows)
 
 

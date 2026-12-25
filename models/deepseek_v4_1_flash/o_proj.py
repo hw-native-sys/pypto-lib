@@ -2896,6 +2896,8 @@ def o_proj_validation(
     payload.bind_dynamic(0, O_PAD_ROWS)
     scales.bind_dynamic(1, O_SCALE_ROWS)
     output.bind_dynamic(0, T_DYN)
+    bucket = pl.cast(pl.tensor.dim(output, 0), pl.UINT64) * pl.cast(1315423911, pl.UINT64) + pl.cast(num_tokens, pl.UINT64)
+    pl.system.set_outer_calendar_hash(bucket)
     projected, _done = o_proj(
         payload, scales, wo_a, wo_a_scale, wo_b, wo_b_scale, output, num_tokens, prefill,
     )
