@@ -287,13 +287,43 @@ def _index_scores_predecoded(
 
 
 @pl.jit.inline(auto_scope=False)
+def _score_coefficients(
+    weights: pl.Tensor, diagonals: pl.Tensor, reducer: pl.Tensor,
+    active: pl.Scalar[pl.INT32], ready: pl.Scalar[pl.TASK_ID], group_size: pl.constexpr,
+):
+    """Prepare one diagonal per pair and one selector row per verification position."""
+    workers = pl.max(1, pl.min(active // 2, pl.system.available_aiv_count()))
+    with pl.spmd(workers, name_hint="idx_score_coefficients", deps=[ready]) as prepared:
+        worker = pl.tile.get_block_idx()
+        cells = pl.tile.arange(0, [1, 4096], dtype=pl.INT32)
+        diagonal = pl.sub(cells, pl.mul(pl.shrs(cells, 6), 65))
+        keep = pl.tile.cmps(pl.cast(diagonal, pl.FP32), 0.0, cmp_type=0)
+        ones = pl.tile.full([64, 64], dtype=pl.FP32, value=1.0)
+        for pair in pl.range(worker, active // 2, workers):
+            raw = pl.load(weights, [2 * pair, 0], [2, INDEX_H])
+            scaled = pl.mul(pl.cast(raw, pl.FP32), 0.015625)
+            factors = pl.reshape(scaled, [64, 1])
+            values = pl.reshape(pl.row_expand_mul(ones, factors), [1, 4096])
+            matrix = pl.reshape(pl.tile.select(keep, values, 0.0), [64, 64])
+            pl.store(pl.cast(matrix, pl.BF16, mode="rint"), [pair * 64, 0], diagonals)
+        if worker == 0:
+            selector = pl.tile.full([16, group_size * INDEX_H], dtype=pl.FP32, value=0.0)
+            ones_row = pl.tile.full([1, INDEX_H], dtype=pl.FP32, value=1.0)
+            for row in pl.unroll(group_size):
+                selector = pl.tile.assemble(selector, ones_row, [row, row * INDEX_H])
+            pl.store(pl.cast(selector, pl.BF16), [0, 0], reducer)
+    return prepared
+
+
+@pl.jit.inline(auto_scope=False)
 def _score_verify_rows(
-    query_values: pl.Tensor, head_weights: pl.Tensor, keys: pl.Tensor, scales: pl.Tensor,
+    query_values: pl.Tensor, head_weights: pl.Tensor, diagonals: pl.Tensor, reducer: pl.Tensor,
+    keys: pl.Tensor, scales: pl.Tensor,
     table: pl.Tensor, requests: pl.Tensor, lengths: pl.Tensor, scores: pl.Tensor, unused: pl.Tensor,
     width: pl.Scalar[pl.INDEX], table_width: pl.Scalar[pl.INDEX],
     skip: pl.Scalar[pl.INT32], active: pl.Scalar[pl.INT32], group_size: pl.constexpr,
 ):
-    """Keep K in L0B for pairs of queries from the same request."""
+    """Reduce a full verification group on Cube for each shared history panel."""
     grouped = pl.cast(1, pl.INT32)
     for base in pl.range(0, active, group_size):
         req = pl.read(requests, [base])
@@ -312,6 +342,8 @@ def _score_verify_rows(
         negative = pl.reinterpret_view(pl.tile.full([1, 64], dtype=pl.INT32, value=-8388608), pl.FP32)
         lanes = pl.cast(pl.tile.arange(0, [1, 64], dtype=pl.INT32), pl.FP32)
         limit = pl.cast(width, pl.INT32)
+        selector = pl.load(reducer, [0, 0], [16, group_size * INDEX_H], target_memory=pl.MemorySpace.Mat)
+        sum_left = pl.move(selector, target_memory=pl.MemorySpace.Left)
         for token in pl.range(0, active, group_size):
             request = pl.read(requests, [token])
             first = pl.min(limit, pl.read(lengths, [token]))
@@ -323,8 +355,7 @@ def _score_verify_rows(
             begin_head = token * INDEX_H
             heads = group_size * INDEX_H
             query_panel = pl.load(query_values, [begin_head, 0], [heads, INDEX_DIM], target_memory=pl.MemorySpace.Mat)
-            wt = pl.load(head_weights, [0, begin_head], [1, heads])
-            weights_f32 = pl.reshape(pl.cast(wt, pl.FP32), [heads, 1])
+            factors = pl.load(diagonals, [begin_head, 0], [heads, 64], target_memory=pl.MemorySpace.Mat)
             for panel in pl.range(worker, (width + 63) // 64, stride):
                 begin = panel * 64
                 valid_cols = pl.min(64, width - begin)
@@ -337,26 +368,29 @@ def _score_verify_rows(
                     scale_codes = pl.load(scales, [0, key_row * 4], [1, 64 * 4])
                     k_value = _index_key_score_tile(codes, scale_codes, pairs, 64)
                     rhs = pl.move(pl.tile.transpose(k_value, 0, 1), target_memory=pl.MemorySpace.Right)
-                    for part in pl.range(group_size // 2):
-                        lhs = pl.tile.extract(query_panel, part * 64, 0, [64, INDEX_DIM], target_memory=pl.MemorySpace.Left)
-                        dot = pl.matmul(lhs, rhs, out_dtype=pl.FP32)
-                        rounded = pl.cast(dot, pl.BF16, mode="rint")
-                        relu = pl.maximum(pl.cast(rounded, pl.FP32), 0.0)
-                        w = pl.tile.slice(weights_f32, [64, 1], [part * 64, 0])
-                        weighted = pl.row_expand_mul(relu, w)
-                        weighted = pl.cast(pl.cast(weighted, pl.BF16, mode="rint"), pl.FP32)
-                        for member in pl.unroll(2):
-                            row = token + part * 2 + member
-                            values = pl.tile.slice(weighted, [INDEX_H, 64], [member * INDEX_H, 0])
-                            reduced = _reduce_index_heads(values)
-                            if first > skip and begin + 64 <= first:
-                                pl.store(pl.set_validshape(reduced, 1, valid_cols), [row, begin], scores)
-                            else:
-                                end = pl.min(limit, pl.read(lengths, [row]))
-                                edge = pl.cast(end > skip, pl.INT32) * end - pl.cast(begin, pl.INT32)
-                                mask = pl.tile.cmps(lanes, pl.cast(edge, pl.FP32), cmp_type=2)
-                                selected = pl.tile.select(mask, reduced, negative)
-                                pl.store(pl.set_validshape(selected, 1, valid_cols), [row, begin], scores)
+                    dot = pl.matmul(query_panel, rhs, out_dtype=pl.FP32)
+                    # Preserve both BF16 roundings and reduce all six queries while still on Cube.
+                    positive = pl.tile.create([group_size * INDEX_H, 64], pl.BF16, target_memory=pl.MemorySpace.Mat)
+                    positive = pl.tile.assemble(positive, dot, [0, 0], pre_relu=True)
+                    weighted = pl.tile.create([group_size * INDEX_H, 64], pl.BF16, target_memory=pl.MemorySpace.Mat)
+                    for part in pl.unroll(group_size // 2):
+                        scale = pl.tile.extract(factors, part * 64, 0, [64, 64], target_memory=pl.MemorySpace.Left)
+                        half = pl.tile.extract(positive, part * 64, 0, [64, 64], target_memory=pl.MemorySpace.Right)
+                        product = pl.matmul(scale, half, out_dtype=pl.FP32)
+                        weighted = pl.tile.assemble(weighted, product, [part * 64, 0])
+                    sums = pl.matmul(sum_left, weighted, out_dtype=pl.FP32)
+                    group_scores = pl.cast(pl.cast(sums, pl.BF16, mode="rint"), pl.FP32)
+                    for member in pl.unroll(group_size):
+                        row = token + member
+                        reduced = pl.tile.slice(group_scores, [1, 64], [member, 0])
+                        if first > skip and begin + 64 <= first:
+                            pl.store(reduced, [row, begin], scores)
+                        else:
+                            end = pl.min(limit, pl.read(lengths, [row]))
+                            edge = pl.cast(end > skip, pl.INT32) * end - pl.cast(begin, pl.INT32)
+                            mask = pl.tile.cmps(lanes, pl.cast(edge, pl.FP32), cmp_type=2)
+                            selected = pl.tile.select(mask, reduced, negative)
+                            pl.store(pl.set_validshape(selected, 1, valid_cols), [row, begin], scores)
                 else:
                     for member in pl.unroll(group_size):
                         pl.store(pl.set_validshape(negative, 1, valid_cols), [token + member, begin], scores)
@@ -1153,13 +1187,19 @@ def make_index_scores(skip_short=False, request_workers=32, query_tile=6):
                 query_decode_tid = _predecode_index_queries(
                     query, query_scale, weights, query_values, head_weights, num_tokens, query_ready, weights_ready,
                 )
+                diagonals = pl.create_tensor([capacity * INDEX_H, 64], dtype=pl.BF16)
+                reducer = pl.create_tensor([16, query_tile * INDEX_H], dtype=pl.BF16)
+                if share_keys:
+                    coeff_tid = _score_coefficients(weights, diagonals, reducer, num_tokens, weights_ready, query_tile)
+                else:
+                    coeff_tid = weights_ready
                 with pl.spmd(
-                    launch_workers, name_hint="idx_score_req", sync_start=True, deps=[cache_ready, query_decode_tid],
+                    launch_workers, name_hint="idx_score_req", sync_start=True, deps=[cache_ready, query_decode_tid, coeff_tid],
                 ) as fallback_tid:
                     _worker = pl.tile.get_block_idx()
                     if share_keys:
                         _score_verify_rows(
-                            query_values, head_weights, payload_flat, scales_flat,
+                            query_values, head_weights, diagonals, reducer, payload_flat, scales_flat,
                             block_table, request_ids, lengths, output, unused_valid,
                             width, table_width, pl.cast(skip_threshold, pl.INT32), num_tokens, query_tile,
                         )
@@ -1214,17 +1254,26 @@ def _use_request_groups(
     return grouped
 
 
-def _make_pool_index_scores(tile_n, panels_per_task, workers):
-    """Gather packed candidate blocks and score them with native FP4."""
+@pl.jit.inline(auto_scope=False)
+def reindex_workspace(pool_block_ids: pl.Tensor, active: pl.Scalar[pl.INT32]):
+    """Keep only the active rows of the shared C1A candidates for one forward."""
+    capacity = pl.tensor.dim(pool_block_ids, 1)
+    rows = pl.max(1, pl.cast(active, pl.INDEX)) * ((capacity + 31) // 32 * 256)
+    payloads = pl.create_tensor([rows, INDEX_DIM // 2], dtype=pl.UINT8)
+    scales = pl.create_tensor([1, rows * _SCALE_COUNT], dtype=pl.UINT8)
+    valid = pl.create_tensor([1, rows], dtype=pl.INT32)
+    route = pl.create_tensor([1, 8], dtype=pl.INT32)
+    return payloads, scales, valid, route
+
+
+def _make_pool_gather(tile_n, panels_per_task, workers):
+    """Gather the selected blocks in pool order, preserving per-query masks."""
     blocks_per_panel = tile_n // 8
     blocks_per_task = blocks_per_panel * panels_per_task
     prefix_row = 0 if tile_n == 128 else panels_per_task
 
     @pl.jit.inline
-    def score(
-        query: pl.Tensor[[T_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
-        query_scale: pl.Tensor[[T_DYN, INDEX_H * _SCALE_COUNT], pl.UINT8],
-        weights: pl.Tensor[[T_DYN, INDEX_H], pl.BF16],
+    def gather(
         index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // 2], pl.UINT8],
         index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, _SCALE_COUNT], pl.UINT8],
         block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
@@ -1233,7 +1282,9 @@ def _make_pool_index_scores(tile_n, panels_per_task, workers):
         pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
         pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
         prefix: pl.Tensor,
-        output: pl.Tensor,
+        payloads: pl.Tensor,
+        scale_rows_flat: pl.Tensor,
+        valid: pl.Tensor,
         num_tokens: pl.Scalar[pl.INT32],
         ready: pl.Scalar[pl.TASK_ID],
     ):
@@ -1242,14 +1293,7 @@ def _make_pool_index_scores(tile_n, panels_per_task, workers):
         cache_rows = cache_pages * 128
         cache_flat = pl.reshape(index_cache, [cache_rows, INDEX_DIM // 2])
         scale_flat = pl.reshape(index_cache_scale, [cache_rows // 8, 32])
-        tokens = pl.tensor.dim(query, 0)
-        gathered_rows = ((capacity + blocks_per_panel - 1) // blocks_per_panel) * tile_n
-        total_rows = tokens * gathered_rows
-        total_scales = total_rows * _SCALE_COUNT
-        payloads = pl.create_tensor([total_rows, INDEX_DIM // 2], dtype=pl.UINT8)
-        scales = pl.create_tensor([total_rows, 4], dtype=pl.UINT8)
-        scale_rows_flat = pl.reshape(scales, [1, total_scales])
-        valid = pl.create_tensor([1, total_rows], dtype=pl.INT32)
+        gathered_rows = (capacity + 31) // 32 * 256
         table_width = pl.tensor.dim(block_table, 1)
         request_count = pl.tensor.dim(block_table, 0)
         gather_workers = pl.max(1, pl.min(workers, pl.system.available_aiv_count()))
@@ -1309,35 +1353,19 @@ def _make_pool_index_scores(tile_n, panels_per_task, workers):
                         pl.store(packed_u8, [row_offset, 0], payloads)
                         pl.store(scale_u8, [0, row_offset * _SCALE_COUNT], scale_rows_flat)
                         pl.store(valid_lanes, [0, row_offset], valid)
-        launch_workers = pl.max(1, pl.min(workers, pl.system.available_cluster_count()))
-        width = pl.tensor.dim(output, 1)
-        query_flat = pl.reshape(query, [tokens * INDEX_H, INDEX_DIM // 2])
-        query_scales_flat = pl.reshape(query_scale, [1, tokens * INDEX_H * 4])
-        with pl.spmd(
-            launch_workers, name_hint="idx_score_pool", sync_start=True, deps=[gather_tid],
-        ) as score_tid:
-            _worker = pl.tile.get_block_idx()
-            _index_scores(
-                query_flat, query_scales_flat, weights, payloads, scale_rows_flat,
-                block_table, request_ids, pool_block_counts, output, valid,
-                width, table_width, pl.cast(0, pl.INT32), gathered_rows, num_tokens,
-            )
-        return score_tid
+        return gather_tid
 
-    return score
+    return gather
 
 
-_pool_page = _make_pool_index_scores(128, 1, 32)
-_pool_page_small = _make_pool_index_scores(128, 1, 16)
-_pool_block = _make_pool_index_scores(256, 1, 32)
-_pool_macro = _make_pool_index_scores(256, 2, 32)
+_pool_page = _make_pool_gather(128, 1, 32)
+_pool_page_small = _make_pool_gather(128, 1, 16)
+_pool_block = _make_pool_gather(256, 1, 32)
+_pool_macro = _make_pool_gather(256, 2, 32)
 
 
 @pl.jit.inline(auto_scope=False)
-def score_reindex(
-    query: pl.Tensor[[T_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
-    query_scale: pl.Tensor[[T_DYN, INDEX_H * _SCALE_COUNT], pl.UINT8],
-    weights: pl.Tensor[[T_DYN, INDEX_H], pl.BF16],
+def prepare_reindex(
     index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // 2], pl.UINT8],
     index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, _SCALE_COUNT], pl.UINT8],
     block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
@@ -1345,19 +1373,17 @@ def score_reindex(
     lengths: pl.Tensor[[T_DYN], pl.INT32],
     pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
-    output: pl.Tensor,
+    payloads: pl.Tensor,
+    scales: pl.Tensor,
+    valid: pl.Tensor,
+    route: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
-    cache_ready: pl.Scalar[pl.TASK_ID],
-    query_ready: pl.Scalar[pl.TASK_ID],
-    weights_ready: pl.Scalar[pl.TASK_ID],
     pool_ready: pl.Scalar[pl.TASK_ID],
 ):
-    """Route identity pools to paged FP4 scoring and sparse pools to gathered FP4 scoring."""
-    tokens = pl.tensor.dim(query, 0)
+    """Plan once for all four reindex layers. Identity pools stay paged."""
+    tokens = pl.tensor.dim(pool_block_ids, 0)
     capacity = pl.tensor.dim(pool_block_ids, 1)
-    width = pl.tensor.dim(output, 1)
     prefix = pl.create_tensor([3, tokens + 1], dtype=pl.INT32)
-    route = pl.create_tensor([1, 8], dtype=pl.INT32)
     workers = pl.max(1, pl.min(pl.min(num_tokens, 4), pl.system.available_aiv_count()))
     chunk_rows = (num_tokens + workers - 1) // workers
     # Worker scratch rows occupy separate 128-byte-aligned regions.
@@ -1439,16 +1465,6 @@ def score_reindex(
             totals = pl.add(totals, summary)
         pl.tile.write(totals, [0, 3], dense)
         pl.store(totals, [0, 0], route)
-    output_panels = (width + 127) // 128
-    clear_workers = pl.max(1, pl.min(pl.min(num_tokens * output_panels, 32), pl.system.available_aiv_count()))
-    with pl.spmd(clear_workers, name_hint="idx_clear_pool", deps=[pool_ready]) as clear_tid:
-        worker = pl.tile.get_block_idx()
-        for work in pl.range(worker, num_tokens * output_panels, clear_workers):
-            token = work // output_panels
-            begin = (work % output_panels) * 128
-            invalid = pl.reinterpret_view(pl.tile.full([1, 128], dtype=pl.INT32, value=-8388608), pl.FP32)
-            pl.store(pl.set_validshape(invalid, 1, pl.min(128, width - begin)), [token, begin], output)
-    ready = pl.system.task_dummy(deps=[cache_ready, query_ready, weights_ready, plan_tid, clear_tid])
     small = pl.read(route, [0, 0])
     block = pl.read(route, [0, 1])
     macro = pl.read(route, [0, 2])
@@ -1459,6 +1475,58 @@ def score_reindex(
         elif block >= 32:
             wide = 1
     dense = pl.read(route, [0, 3])
+    if small == 0 or dense == 1:
+        result = plan_tid
+    elif wide == 2:
+        result = _pool_macro(index_cache, index_cache_scale, block_table,
+                             request_ids, lengths, pool_block_ids, pool_block_counts, prefix, payloads, scales, valid, num_tokens, plan_tid)
+    elif wide == 1:
+        result = _pool_block(index_cache, index_cache_scale, block_table,
+                             request_ids, lengths, pool_block_ids, pool_block_counts, prefix, payloads, scales, valid, num_tokens, plan_tid)
+    elif small <= 16:
+        result = _pool_page_small(index_cache, index_cache_scale, block_table,
+                                  request_ids, lengths, pool_block_ids, pool_block_counts, prefix, payloads, scales, valid, num_tokens, plan_tid)
+    else:
+        result = _pool_page(index_cache, index_cache_scale, block_table,
+                            request_ids, lengths, pool_block_ids, pool_block_counts, prefix, payloads, scales, valid, num_tokens, plan_tid)
+    return result
+
+
+@pl.jit.inline(auto_scope=False)
+def score_reindex(
+    query: pl.Tensor[[T_DYN, INDEX_H * INDEX_DIM // 2], pl.UINT8],
+    query_scale: pl.Tensor[[T_DYN, INDEX_H * _SCALE_COUNT], pl.UINT8],
+    weights: pl.Tensor[[T_DYN, INDEX_H], pl.BF16],
+    index_cache: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, INDEX_DIM // 2], pl.UINT8],
+    index_cache_scale: pl.Tensor[[INDEX_BLOCKS_DYN, 128, 1, _SCALE_COUNT], pl.UINT8],
+    block_table: pl.Tensor[[B_DYN, TABLE_DYN], pl.INT32],
+    request_ids: pl.Tensor[[T_DYN], pl.INT32],
+    lengths: pl.Tensor[[T_DYN], pl.INT32],
+    pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
+    payloads: pl.Tensor,
+    scales: pl.Tensor,
+    valid: pl.Tensor,
+    route: pl.Tensor,
+    output: pl.Tensor,
+    num_tokens: pl.Scalar[pl.INT32],
+    query_ready: pl.Scalar[pl.TASK_ID],
+    weights_ready: pl.Scalar[pl.TASK_ID],
+    pool_ready: pl.Scalar[pl.TASK_ID],
+):
+    """Score fresh queries against the read-only candidate rows of this step."""
+    width = pl.tensor.dim(output, 1)
+    output_panels = (width + 127) // 128
+    clear_workers = pl.max(1, pl.min(pl.min(num_tokens * output_panels, 32), pl.system.available_aiv_count()))
+    with pl.spmd(clear_workers, name_hint="idx_clear_pool", deps=[pool_ready]) as clear_tid:
+        worker = pl.tile.get_block_idx()
+        for work in pl.range(worker, num_tokens * output_panels, clear_workers):
+            token = work // output_panels
+            begin = (work % output_panels) * 128
+            invalid = pl.reinterpret_view(pl.tile.full([1, 128], dtype=pl.INT32, value=-8388608), pl.FP32)
+            pl.store(pl.set_validshape(invalid, 1, pl.min(128, width - begin)), [token, begin], output)
+    ready = pl.system.task_dummy(deps=[query_ready, weights_ready, pool_ready, clear_tid])
+    small = pl.read(route, [0, 0])
+    dense = pl.read(route, [0, 3])
     if small == 0:
         result = ready
     elif dense == 1:
@@ -1466,18 +1534,24 @@ def score_reindex(
             query, query_scale, weights, index_cache, index_cache_scale,
             block_table, request_ids, lengths, output, num_tokens, ready, ready, ready,
         )
-    elif wide == 2:
-        result = _pool_macro(query, query_scale, weights, index_cache, index_cache_scale, block_table,
-                             request_ids, lengths, pool_block_ids, pool_block_counts, prefix, output, num_tokens, ready)
-    elif wide == 1:
-        result = _pool_block(query, query_scale, weights, index_cache, index_cache_scale, block_table,
-                             request_ids, lengths, pool_block_ids, pool_block_counts, prefix, output, num_tokens, ready)
-    elif small <= 16:
-        result = _pool_page_small(query, query_scale, weights, index_cache, index_cache_scale, block_table,
-                                  request_ids, lengths, pool_block_ids, pool_block_counts, prefix, output, num_tokens, ready)
     else:
-        result = _pool_page(query, query_scale, weights, index_cache, index_cache_scale, block_table,
-                            request_ids, lengths, pool_block_ids, pool_block_counts, prefix, output, num_tokens, ready)
+        tokens = pl.tensor.dim(query, 0)
+        table_width = pl.tensor.dim(block_table, 1)
+        gathered_rows = pl.tensor.dim(valid, 1) // pl.max(1, pl.cast(num_tokens, pl.INDEX))
+        workers = pl.min(32, pl.system.available_cluster_count())
+        query_flat = pl.reshape(query, [tokens * INDEX_H, INDEX_DIM // 2])
+        query_scales_flat = pl.reshape(query_scale, [1, tokens * INDEX_H * 4])
+        with pl.spmd(
+            workers, name_hint="idx_score_pool", sync_start=True, deps=[ready],
+        ) as score_tid:
+            _worker = pl.tile.get_block_idx()
+            _index_scores(
+                query_flat, query_scales_flat, weights, payloads, scales,
+                block_table, request_ids, pool_block_counts, output, valid,
+                width, table_width, pl.cast(0, pl.INT32), gathered_rows, num_tokens,
+            )
+        result = score_tid
+
     return result
 
 
@@ -2779,9 +2853,14 @@ def l2_decode_indexer_validation(
         entry, query_tid, weights_tid,
     )
     pool_tid = select_candidate_block_pool(scores, lengths, pool_ids, pool_counts, num_tokens, scores_ready)
+    payloads, scales, valid, route = reindex_workspace(pool_ids, num_tokens)
+    gathered = prepare_reindex(
+        cache, cache_scale, table, request_ids, lengths, pool_ids, pool_counts,
+        payloads, scales, valid, route, num_tokens, pool_tid,
+    )
     score_reindex(
         query, query_scale, weights, cache, cache_scale, table, request_ids, lengths,
-        pool_ids, pool_counts, pool_scores, num_tokens, entry, query_tid, weights_tid, pool_tid,
+        pool_counts, payloads, scales, valid, route, pool_scores, num_tokens, query_tid, weights_tid, gathered,
     )
     return query, query_scale, weights, scores, c2a_scores, c1a, c2a, pool_ids, pool_counts, pool_scores
 
