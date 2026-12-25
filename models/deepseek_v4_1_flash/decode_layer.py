@@ -165,6 +165,12 @@ def l2_decode_layer(
     wqkv.bind_dynamic(0, WQKV_BYTES)
 
     tokens = pl.tensor.dim(previous, 0)
+    # Dense index scoring sets its launch width from the table's total token capacity.
+    score_width = TABLE_DYN * CACHE_ROWS_DYN
+    layer_bucket = score_width * N_LAYERS + layer_id
+    bucket = layer_bucket * (MOE_TOKENS + 1) + tokens
+    bucket = bucket * (MOE_TOKENS + 1) + attention_num_tokens
+    pl.system.set_outer_calendar_hash(bucket * (MOE_TOKENS + 1) + local_moe_tokens)
     # Table pitches for the native indexer kernels, evaluated outside any Spmd scope.
     index_table_stride = pl.tensor.dim(index_block_table, 1)
     index_table_width = pl.tensor.dim(index_block_table, 1)
@@ -404,9 +410,6 @@ def l3_decode_layer(
     index_block_table.bind_dynamic(1, B_DYN)
     index_block_table.bind_dynamic(2, TABLE_DYN)
     state_cache.bind_dynamic(1, STATE_BLOCKS_DYN)
-    # Dense index scoring sets its launch width from the table's total token capacity.
-    score_width = TABLE_DYN * CACHE_ROWS_DYN
-    layer_bucket = score_width * N_LAYERS + layer_id
     moe_workspace_buffer = pld.alloc_window_buffer([MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
     for rank in pl.range(pld.world_size()):
         moe_workspace = pld.window(moe_workspace_buffer, [MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
@@ -416,11 +419,7 @@ def l3_decode_layer(
         shared_w1_scale_rank: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w1_scale[rank]
         shared_w2_scale_rank: pl.Tensor[[MOE_INTER // MX_GROUP, D], pl.FP8E8M0, pl.MX_B_NN] = shared_w2_scale[rank]
         shared_w3_scale_rank: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0, pl.MX_B_NN] = shared_w3_scale[rank]
-        # Each count lies in [0, MOE_TOKENS].
         local_moe_tokens = pl.read(moe_num_tokens, [rank])
-        bucket = layer_bucket * (MOE_TOKENS + 1) + T_DYN
-        bucket = bucket * (MOE_TOKENS + 1) + attention_num_tokens
-        bucket = bucket * (MOE_TOKENS + 1) + local_moe_tokens
         l2_decode_layer(
             previous[rank], residual[rank], prev_post_mix[rank], prev_residual_mix[rank], pre_mix[rank],
             hc_attn_fn[rank], hc_attn_scale[rank], hc_attn_base[rank],
@@ -458,7 +457,7 @@ def l3_decode_layer(
             attention_residual[rank], attention_pre[rank],
             attention_post[rank], attention_mix[rank], output[rank], next_residual[rank], next_pre_mix[rank],
             next_post_mix[rank], next_residual_mix[rank], layer_id, rank, attention_num_tokens,
-            worker=rank, outer_calendar_hash=bucket,
+            worker=rank,
         )
 
 
