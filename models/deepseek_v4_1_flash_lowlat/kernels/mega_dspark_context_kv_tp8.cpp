@@ -14,6 +14,7 @@
 //   Pure AIV (mode 3, 24 AIVs): all 3 draft layers' window_publish (RMSNorm + RoPE + FP8 -> WIN_CACHE).
 #include <cstdint>
 #include <pto/pto-inst.hpp>
+#include "mega_sync.hpp"
 #include "tensor.h"
 #include "intrinsic.h"
 #include "mega_reuse_qkv_vf.hpp"
@@ -53,24 +54,21 @@ using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitc
 
 #if defined(__DAV_CUBE__)
 enum CubeArg {
-    // In (0..3) -> InOut (4) -> Scalar (5..6)
-    C_MAIN_W,
-    C_MAIN_SW,
-    C_WKV,
-    C_SWKV,
-    C_WS,
-    C_BANK_SIZE,
-    C_MODE
+    // In (0..6) -> InOut (7) -> Scalar (8..10)
+    C_MAIN_W = 0,
+    C_MAIN_SW = 1,
+    C_WKV = 2,
+    C_SWKV = 3,
+    C_WS = 7,
+    C_TOKENS = 8,
+    C_BANK_SIZE = 9,
+    C_MODE = 10
 };
-static_assert(C_MAIN_W == 0 && C_WS == 4 && C_BANK_SIZE == 5 && C_MODE == 6);
+static_assert(C_MAIN_W == 0 && C_WS == 7 && C_BANK_SIZE == 9 && C_MODE == 10);
 
 template <class T>
 __aicore__ inline __gm__ T* c_data(Args args, CubeArg arg) {
-#ifdef GROUP_DRAFT_CTX
-    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg == C_WS ? 5 : arg]);
-#else
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
-#endif
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
@@ -210,6 +208,7 @@ __aicore__ __attribute__((noinline)) void run_main_proj(Args args, int worker) {
 
 // Mode 1: 24 Cubes (3 draft layers x 8 N=64 panels) run all 3 layers' kv_proj in parallel
 // with a 4-slot K=512 pipelined W ring so TMATMUL_MX begins after the first 32 KiB weight chunk.
+template <bool Grouped>
 __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int worker, int bank_size) {
     constexpr int NT = 64;
     constexpr int KT = 512;
@@ -252,13 +251,11 @@ __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int wor
             reinterpret_cast<__cbuf__ uint16_t*>(SA_BASE),
             reinterpret_cast<__gm__ uint16_t*>(c_ws<E8>(args, KV_SCALES)), D / 32, pairs, T_PAD, 512);
     };
-#ifndef GROUP_DRAFT_CTX
-    load_input();
-#endif
+    if constexpr (!Grouped)
+        load_input();
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sw, gsw);
-#ifndef GROUP_DRAFT_CTX
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-#endif
+    if constexpr (!Grouped)
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
 
     auto issue_w = [&](int step, int slot) __aicore__ {
         Mat<KT, NT> w_tile;
@@ -272,13 +269,13 @@ __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int wor
 
     for (int s = 0; s < RING_SLOTS; ++s)
         issue_w(s, s);
-#ifdef GROUP_DRAFT_CTX
-    // The four weight slots and their scales are independent of the
-    // preceding projection. Only X and SX require the normalization grant.
-    mega_sync::aic_wait<4, PIPE_MTE2>();
-    load_input();
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-#endif
+    if constexpr (Grouped) {
+        // The four weight slots and their scales are independent of the
+        // preceding projection. Only X and SX require the normalization grant.
+        mega_sync::aic_wait<4, PIPE_MTE2>();
+        load_input();
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    }
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
 
     Acc<NT> acc;
@@ -350,12 +347,8 @@ enum VecArg {
 static_assert(V_TARGET_HIDDEN == 0 && V_WIN_CACHE == 6 && V_WS == 7 && V_TOKENS == 8 && V_MODE == 10);
 
 template <class T>
-__aicore__ inline __gm__ T* v_data(Args args, VecArg arg) {
-#ifdef GROUP_DRAFT_CTX
-    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg == V_MAIN_NORM ? 4 : 5]);
-#else
+__aicore__ inline __gm__ T* v_data(Args args, int arg) {
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
-#endif
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 
@@ -456,51 +449,8 @@ __aicore__ inline void run_dspark_quant(Args args, int v, int active) {
         quantize_strip_128<MAIN_IN>(src, dst_x, dst_sx, v * 384 + sub * 128, active);
 }
 
-// Match rmsnorm.py::_rms_norm_rows (width=5120, fold=4096, eps=1e-6, Newton inverse-root).
-template <class Row, class Output>
-__tf__ PTO_INTERNAL OP_NAME(TCVT) OP_TYPE(element_wise)
-void ctxRmsNormVF(typename Output::TileDType __out__ normalized, typename Row::TileDType __in__ src_f32,
-                  typename Row::TileDType __in__ squares, typename Output::TileDType __in__ gamma) {
-    auto src = (__ubuf__ float*)__cce_get_tile_ptr(src_f32);
-    auto folded = (__ubuf__ float*)__cce_get_tile_ptr(squares);
-    auto gain = (__ubuf__ BF*)__cce_get_tile_ptr(gamma);
-    auto dst = (__ubuf__ BF*)__cce_get_tile_ptr(normalized);
-    __VEC_SCOPE__ {
-        MaskReg all = pset_b32(PAT_ALL);
-        vector_u32 lane;
-        vci((vector_s32&)lane, 0, INC_ORDER);
-        vector_f32 partials, total, inverse;
-        vbr(partials, 0.0f);
-        for (uint16_t chunk = 0; chunk < 64; ++chunk) {
-            vector_f32 square, partial;
-            MaskReg slot;
-            vlds(square, folded, chunk * 64, NORM);
-            vcadd(partial, square, all, MODE_ZEROING);
-            vdup(partial, partial, all, POS_LOWEST, MODE_ZEROING);
-            vcmps_eq(slot, lane, uint32_t(chunk), all);
-            vsel(partials, partial, partials, slot);
-        }
-        vcadd(total, partials, all, MODE_ZEROING);
-        vdup(total, total, all, POS_LOWEST, MODE_ZEROING);
-        vmuls(total, total, 1.0f / 5120.0f, all, MODE_ZEROING);
-        vadds(total, total, 1.e-6f, all, MODE_ZEROING);
-        windowInverse(inverse, total, all);
-        for (uint16_t chunk = 0; chunk < 80; ++chunk) {
-            vector_f32 value, g;
-            vector_bf16 weight, rounded;
-            vlds(value, src, chunk * 64, NORM);
-            vlds(weight, gain, chunk * 64, UNPK_B16);
-            vcvt(g, weight, all, PART_EVEN);
-            vmul(value, value, inverse, all, MODE_ZEROING);
-            vmul(value, value, g, all, MODE_ZEROING);
-            vcvt(rounded, value, all, ROUND_R, RS_DISABLE, PART_EVEN);
-            vsts(rounded, dst, chunk * 64, PK_B32, all);
-        }
-    }
-}
-
-// Mode 1: 8 AIVs (1 per token row; loops by 8 if active > 8).
-__aicore__ inline void run_ctx_rms_norm(Args args, int v, int active) {
+// Mode 1 (norm_arg=1) / Mode 2 grouped (norm_arg=4): 8 AIVs (1 per token row).
+__aicore__ inline void run_ctx_rms_norm(Args args, int v, int active, int norm_arg) {
     Vec<BF, 1, D> raw, gamma, normalized;
     Vec<float, 1, D> src_f32, squares;
     Vec<float, 1, 1024> leading, trailing;
@@ -522,7 +472,7 @@ __aicore__ inline void run_ctx_rms_norm(Args args, int v, int active) {
     TASSIGN(maximum, MAX_BASE);
     TASSIGN(scale, RECIP_BASE);
 
-    load_vec<BF, 1, D>(gamma, GAMMA_BASE, v_data<BF>(args, V_MAIN_NORM));
+    load_vec<BF, 1, D>(gamma, GAMMA_BASE, v_data<BF>(args, norm_arg));
     TASSIGN(src_f32, F32_BASE);
     TASSIGN(squares, SQ_BASE);
     TASSIGN(leading, SQ_BASE);
@@ -535,7 +485,7 @@ __aicore__ inline void run_ctx_rms_norm(Args args, int v, int active) {
             TCVT(src_f32, raw, RoundMode::CAST_NONE);
             TMUL(squares, src_f32, src_f32);
             TADD(leading, leading, trailing);
-            ctxRmsNormVF<decltype(src_f32), decltype(normalized)>(
+            rowRmsNorm5120VF<decltype(src_f32), decltype(normalized)>(
                 normalized.data(), src_f32.data(), squares.data(), gamma.data());
         } else {
             TEXPANDS(normalized, BF(0));
@@ -608,46 +558,74 @@ __aicore__ inline void run_ctx_window_publish(Args args, int v, int active, int 
 #endif
 } // namespace
 
-#ifndef GROUP_DRAFT_CTX
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
-#if defined(__DAV_CUBE__)
     const auto saved = get_ctrl();
+#if defined(__DAV_CUBE__)
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
     const int bank_size = static_cast<int>(args[C_BANK_SIZE]);
     const int mode = static_cast<int>(args[C_MODE]);
-    if (mode == 0) {
+    if (mode == 2) {
+        // Grouped mixed task: main_proj -> AIV0 rms_norm -> 3-layer kv_proj.
+        run_main_proj(args, worker);
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        mega_sync::aic_signal<3>();
+        if (worker < 8) {
+            mega_sync::aic_forward_to_aiv<3, 9, true, false>();
+            mega_sync::aic_wait_aiv0<10, PIPE_FIX>();
+        } else {
+            mega_sync::aic_wait<3, PIPE_FIX>();
+        }
+        mega_sync::aic_signal<4>();
+        if (worker < 24)
+            run_kv_proj_3layers<true>(args, worker, bank_size);
+        else
+            mega_sync::aic_wait<4, PIPE_FIX>();
+    } else if (mode == 0) {
         if (worker < 32)
             run_main_proj(args, worker);
     } else {
         if (worker < 24)
-            run_kv_proj_3layers(args, worker, bank_size);
+            run_kv_proj_3layers<false>(args, worker, bank_size);
     }
+    pipe_barrier(PIPE_ALL);
     set_ctrl(saved);
 #elif defined(__DAV_VEC__)
-    const auto saved = get_ctrl();
-    set_ctrl(sbitset0(saved, 60));
-    set_mask_norm();
-    set_vector_mask(-1, -1);
     const int tokens = static_cast<int>(args[V_TOKENS]);
     const int active = tokens < 0 ? 0 : (tokens > T_PAD ? T_PAD : tokens);
     const int bank_size = static_cast<int>(args[V_BANK_SIZE]);
     const int mode = static_cast<int>(args[V_MODE]);
+    if (mode == 2) {
+        if (worker < 8) {
+            set_ctrl(sbitset0(saved, 60));
+            set_mask_norm();
+            set_vector_mask(-1, -1);
+            wait_intra_block(PIPE_MTE2, 9);
+            run_ctx_rms_norm(args, worker, active, 4);
+            set_intra_block(PIPE_MTE3, 10);
+        }
+        pipe_barrier(PIPE_ALL);
+        set_ctrl(saved);
+        return;
+    }
+    set_ctrl(sbitset0(saved, 60));
+    set_mask_norm();
+    set_vector_mask(-1, -1);
     if (mode == 0) {
         if (worker < 40)
             run_dspark_quant(args, worker, active);
     } else if (mode == 1) {
         if (worker < 8)
-            run_ctx_rms_norm(args, worker, active);
+            run_ctx_rms_norm(args, worker, active, V_MAIN_NORM);
     } else {
         if (worker < 24)
             run_ctx_window_publish(args, worker, active, bank_size);
     }
     set_flag(PIPE_V, PIPE_S, EVENT_ID7);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    pipe_barrier(PIPE_ALL);
     set_ctrl(saved);
 #endif
-    pipe_barrier(PIPE_ALL);
 }
-#endif

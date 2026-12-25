@@ -788,37 +788,14 @@ def _reindex_prolog(
     pl.Tensor[[T_DYN, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], pl.FP8E8M0],
     pl.Tensor[[T_DYN, INDEX_H], pl.BF16],
 ]:
-    tokens = pl.tensor.dim(x_hc, 0)
-    rope_sin_row = pl.cast(pl.tensor.dim(rope_cs, 0) // 2, pl.INT32)
-    if MESH_DIRECT:
-        # W2 is in its own ring slot. Keep Q in the partial across the index tasks.
-        query_buffer = pl.reshape(out_partial, [T_PAD * D // (LOCAL_H * HEAD_DIM), LOCAL_H * HEAD_DIM])
-        query: pl.Tensor[[T_DYN, LOCAL_H * HEAD_DIM], pl.BF16] = pl.slice(query_buffer, [tokens, LOCAL_H * HEAD_DIM], [0, 0])
-    else:
-        query = pl.create_tensor([tokens, LOCAL_H * HEAD_DIM], dtype=pl.BF16)
-    index_query = pl.create_tensor([tokens, INDEX_H * INDEX_DIM // 2], dtype=pl.UINT8)
-    index_query_scale = pl.create_tensor([tokens, INDEX_H * (INDEX_DIM // INDEX_CACHE_GROUP)], dtype=pl.FP8E8M0)
-    index_weights = pl.create_tensor([tokens, INDEX_H], dtype=pl.BF16)
-    workspace = pl.create_tensor([MESH_INDEX_WORKSPACE_BYTES], dtype=pl.UINT8)
-    win_ctx = pld.get_comm_ctx(mesh_window)
-    sig_ctx = pld.get_comm_ctx(mesh_signal)
-    local_window, local_signal = mesh_local_buffers(mesh_window, mesh_signal)
-    moe_epoch = pl.cast(epoch - 1, pl.INT32)
-    if do_mesh:
-        do_mesh_i32 = pl.cast(1, pl.INT32)
-    else:
-        do_mesh_i32 = pl.cast(0, pl.INT32)
     dummy_bf = pl.create_tensor([1], dtype=pl.BF16)
-    with pl.spmd(32, name_hint="mega_mesh_index_prolog_tp8", sync_start=True, allow_early_resolve=True):
-        mega_mesh_index_prolog_tp8(
-            attention_hidden, moe_hc_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
-            wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
-            index_wq_b, index_wq_b_scale, index_weights_proj, rope_cs, window_slots,
-            dummy_bf, dummy_bf,
-            window_cache, local_window, local_signal, out_partial, x_hc,
-            query, index_query, index_query_scale, index_weights, attn_hc_mix, workspace,
-            win_ctx, sig_ctx, rank, moe_epoch, num_tokens, do_mesh_i32, pl.cast(0, pl.INT32), rope_sin_row,
-        )
+    query, index_query, index_query_scale, index_weights, _ws = _fused_source_prolog(
+        attention_hidden, moe_hc_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+        wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+        index_wq_b, index_wq_b_scale, index_weights_proj, rope_cs, window_slots,
+        dummy_bf, dummy_bf, window_cache, mesh_window, mesh_signal, out_partial, x_hc, attn_hc_mix,
+        rank, epoch, num_tokens, do_mesh=do_mesh, source_mode=0,
+    )
     return query, index_query, index_query_scale, index_weights
 
 

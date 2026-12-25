@@ -8,7 +8,6 @@
 // -----------------------------------------------------------------------------------------------------------
 // TP8 MoE mesh, HC update and reuse attention through the O-B partial.
 #include "dspark_width.hpp"
-#include "mega_hc_scale.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 
@@ -169,112 +168,11 @@ enum RLFlag : int {
 
 #if defined(__DAV_CUBE__)
 
-__aicore__ inline void load_qb_activation(Args args, int block, Mat<16, 1280>& x, ScaleA<1280>& sx) {
-    TASSIGN(x, R_QB_X_BASE);
-    TASSIGN(sx, R_QB_SX_BASE);
-    Tile<TileType::Mat, F8, 16, 1280, BLayout::ColMajor, 8, 1280, SLayout::RowMajor, 512> live;
-    TASSIGN(live, R_QB_X_BASE);
-    ND<F8, 8, 1280> gx(data<F8>(args, QB_X));
-    const bool scales_first = (block & 1) != 0;
-    if (!scales_first)
-        TLOAD(live, gx);
-    // 8 rows x 64 B GM row stride, 20 uint16_t scale pairs per row -> MX_A_ZZ directly in L1.
-    constexpr uint64_t pairs = 1280 / 64;
-    set_mte2_nz_para((pairs << 48) | (pairs << 32) | (1ULL << 16) | 1);
-    pto::A5LoadOp<>::template TLoadCubeInstr<pto::Layout::DN>(
-        reinterpret_cast<__cbuf__ uint16_t*>(R_QB_SX_BASE),
-        reinterpret_cast<__gm__ uint16_t*>(data<E8>(args, QB_SX)), 64, pairs, 8, 512);
-    if (scales_first)
-        TLOAD(live, gx);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-}
-
-// Early K1024 activation split for K=5120 WQA/WKV (matches pure-asc-k7 90b9eff).
-__aicore__ inline void load_activation_split_5120(Mat<16, 5120>& a, ScaleA<5120>& sa, __gm__ F8* x,
-                                                  __gm__ E8* scales, bool scales_first, bool row_scales) {
-    TASSIGN(a, R_QKV_X_BASE);
-    TASSIGN(sa, R_QKV_SX_BASE);
-    Tile<TileType::Mat, F8, 16, 1024, BLayout::ColMajor, 8, 1024, SLayout::RowMajor, 512> lead;
-    Tile<TileType::Mat, F8, 16, 4096, BLayout::ColMajor, 8, 4096, SLayout::RowMajor, 512> rest;
-    TASSIGN(lead, R_QKV_X_BASE);
-    TASSIGN(rest, R_QKV_X_BASE + 16 * 1024);
-    ND<F8, 8, 1024, 5120> x0(x);
-    ND<F8, 8, 4096, 5120> x1(x + 1024);
-    Scale<16, 160, Layout::MX_A_ZZ> gs(scales);
-    if (!scales_first)
-        TLOAD(lead, x0);
-    if (row_scales) {
-        load_hc_row_scales<R_QKV_SX_BASE>(scales);
-    } else {
-        TLOAD(sa, gs);
-    }
-    if (scales_first)
-        TLOAD(lead, x0);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    TLOAD(rest, x1);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-}
-
-__aicore__ inline void project_wqa_split(Mat<16, 5120>& x, Mat<5120, 64>& w, ScaleB<5120, 64>& sw, Acc<64>& acc) {
-    constexpr int K = 512;
-    constexpr int N = 64;
-    constexpr int A_BYTES = 16 * K;
-    constexpr int B_BYTES = K * N;
-    TASSIGN(acc, 0);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    for (int step = 0; step < 10; ++step) {
-        const int bank = step & 1;
-        const auto flag = static_cast<event_t>(bank);
-        const int left_slot = (step < 2 ? step : step < 6 ? step + 2 : step - 6) * A_BYTES;
-        Tile<TileType::Left, F8, 16, K, BLayout::ColMajor, 16, K, SLayout::RowMajor, 512> a;
-        Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
-        Tile<TileType::ScaleLeft, E8, 16, K / 32, BLayout::RowMajor, 16, K / 32, SLayout::RowMajor, 32> sa;
-        Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
-        TASSIGN(a, left_slot);
-        TASSIGN(b, bank * B_BYTES);
-        TASSIGN(sa, left_slot / 16);
-        TASSIGN(sb, bank * (B_BYTES / 16));
-        if (step >= 2)
-            wait_flag(PIPE_M, PIPE_MTE1, flag);
-        if (step == 0) {
-            attn_v2::qa_left<0, 1024, 0, R_QKV_SX_BASE>(x);
-        } else if (step == 2) {
-            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-            attn_v2::qa_left<1024, 2048, 32768, R_QKV_SX_BASE>(x);
-        } else if (step == 6) {
-            attn_v2::qa_left<3072, 2048, 0, R_QKV_SX_BASE>(x);
-        }
-        if (step >= 2) {
-            TExtractToB<decltype(b), Mat<5120, N>, true, false>(b.data(), w.data(), step * K, 0);
-            TEXTRACT(sb, sw, step * (K / 32), 0);
-        }
-        // Mat<5120, 64> is ColMajor NZ: n=0 K=[0..2560) occupies [0..81,920) (retired at step 4),
-        // and n=0 K=[2560..5120) occupies [81,920..163,840) (retired at step 9). Split WQB (160 KiB)
-        // into two 80 KiB raw panels so half 0 overlaps WQA steps 5..9 with ZERO L1 aliasing!
-        if (step == 4)
-            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
-        if (step == 9)
-            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
-        set_flag(PIPE_MTE1, PIPE_M, flag);
-        wait_flag(PIPE_MTE1, PIPE_M, flag);
-        if (step == 0)
-            TMATMUL_MX(acc, a, sa, b, sb);
-        else
-            TMATMUL_MX(acc, acc, a, sa, b, sb);
-        if (step + 2 < 10)
-            set_flag(PIPE_M, PIPE_MTE1, flag);
-    }
-    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    // Async L0A/L0B release (waited after queuing WQB DMA!).
-    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
-}
-
 constexpr int R_HC_L0C = 8192; // Disjoint from WQA [0..4096) and WQB [0..8192)!
 
 __aicore__ inline void oa_preload_suffix(Args args, int tile) {
     const int offset = tile * 4096 * 64;
-    attn_v2::raw_panel<65536>(data<F8>(args, WOA) + offset + R_OA_PREFIX, R_OA_PREFIX);
+    raw_panel<65536>(data<F8>(args, WOA) + offset + R_OA_PREFIX, R_OA_PREFIX);
     ScaleB<4096, 64> scales;
     TASSIGN(scales, SWA_BASE);
     Scale<128, 64, Layout::MX_B_NN> src(data<E8>(args, SWA) + offset / 32);
@@ -308,7 +206,7 @@ __aicore__ inline void cube_layer(Args args, int block) {
         TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sqb, gsqb);
     }
     if (hc) {
-        attn_v2::raw_panel<1280 * 128>(data<F8>(args, WQB) + qbp * 1280 * 128, 0);
+        raw_panel<1280 * 128>(data<F8>(args, WQB) + qbp * 1280 * 128, 0);
         preload_hc<0, 4, R_HC_PRELOAD>(args, block >> 3);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
         // Bit-exact 4xK5120 hc_slice starts immediately at L_RESIDUAL_READY overlapped with normalize()+WQA+QNorm!
@@ -335,14 +233,15 @@ __aicore__ inline void cube_layer(Args args, int block) {
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
         mega_sync::aic_wait_aiv0<L_RESIDUAL_READY, PIPE_MTE2>();
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-        attn_v2::stage_rhs_nz<5120, 512, 64, 0, 5120 * 64>();
+        stage_rhs_nz<5120, 512, 64, 0, 5120 * 64>();
         mega_sync::aic_wait_aiv0<L_NORM_READY, PIPE_MTE2>();
         Mat<16, 5120> x;
         ScaleA<5120> sx;
         const bool row_scales = direct_hc(args, static_cast<int>(args[EPOCH]));
-        load_activation_split_5120(x, sx, data<F8>(args, X), data<E8>(args, SX), (block & 1) != 0, row_scales);
+        load_activation_split_5120<R_QKV_X_BASE, R_QKV_SX_BASE, true>(
+            x, sx, data<F8>(args, X), data<E8>(args, SX), (block & 1) != 0, row_scales);
         Acc<64> acc;
-        project_wqa_split(x, w, sw, acc);
+        project_wqa_split<R_QKV_SX_BASE>(x, w, sw, acc);
         mega_sync::aic_signal_both<L_RAW_L1_FREE, PIPE_MTE1>();
         using LiveAcc = Tile<TileType::Acc, float, 16, 64, BLayout::ColMajor, 8, 64, SLayout::RowMajor, 1024>;
         LiveAcc live;
@@ -363,16 +262,16 @@ __aicore__ inline void cube_layer(Args args, int block) {
         // step-9 MMAD, TSTORE, C_ALL_RAW, and V1 QNorm (strictly zero L1 aliasing!).
         auto* wqb_panel = data<F8>(args, WQB) + qbp * 1280 * 128;
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
-        attn_v2::raw_panel<81920>(wqb_panel, 0);
+        raw_panel<81920>(wqb_panel, 0);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
-        attn_v2::raw_panel<81920>(wqb_panel + 81920, 81920);
+        raw_panel<81920>(wqb_panel + 81920, 81920);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
         wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
     }
 
     // Phase 1. Stage WQB L0B banks 0 & 1 ahead of C_ALL_NORM, then run resident-L0A WQB.
-    attn_v2::stage_rhs_nz<1280, 256, 128, 0, R_QB_SCALE_L1>();
+    stage_rhs_nz<1280, 256, 128, 0, R_QB_SCALE_L1>();
     if (norm_owner(block)) {
         wait_intra_block(PIPE_FIX, L_QBNORM_READY + attn_v2::AIV_BANK);
         mega_sync::aic_signal<C_ALL_NORM>();
@@ -385,13 +284,13 @@ __aicore__ inline void cube_layer(Args args, int block) {
         TASSIGN(sqb, R_QB_SCALE_L1);
         Mat<16, 1280> x;
         ScaleA<1280> sx;
-        load_qb_activation(args, block, x, sx);
+        load_qb_activation<R_QB_X_BASE, R_QB_SX_BASE>(data<F8>(args, QB_X), data<E8>(args, QB_SX), block, x, sx);
         if (oa)
             oa_preload_suffix(args, tile);
         if (!hc)
             wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         Acc<128> acc;
-        attn_v2::project_resident<1280, 256, 128, false>(x, sx, wqb, sqb, acc);
+        project_resident<1280, 256, 128, false>(x, sx, wqb, sqb, acc);
         using LiveAcc = Tile<TileType::Acc, float, 16, 128, BLayout::ColMajor, 8, 128, SLayout::RowMajor, 1024>;
         LiveAcc live;
         TASSIGN(live, 0);
@@ -438,7 +337,7 @@ __aicore__ inline void cube_layer(Args args, int block) {
     TASSIGN(wb, oa ? WOB_BASE_LO : WOB_BASE_HI);
     TASSIGN(sb, oa ? SWB_BASE_LO : SWB_BASE_HI);
     if (oa) {
-        attn_v2::raw_panel<R_OA_PREFIX>(data<F8>(args, WOA) + tile * 4096 * 64, WOA_BASE);
+        raw_panel<R_OA_PREFIX>(data<F8>(args, WOA) + tile * 4096 * 64, WOA_BASE);
     } else {
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), block);
     }
@@ -491,9 +390,9 @@ __aicore__ inline void cube_layer(Args args, int block) {
 
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
     if (oa)
-        attn_v2::stage_rhs_nz<4096, 512, 64, WOA_BASE, SWA_BASE>();
+        stage_rhs_nz<4096, 512, 64, WOA_BASE, SWA_BASE>();
     else
-        attn_v2::stage_rhs_nz<1024, 128, 160, WOB_BASE_HI, SWB_BASE_HI>();
+        stage_rhs_nz<1024, 128, 160, WOB_BASE_HI, SWB_BASE_HI>();
 
     mega_sync::aic_wait_both<L_MERGE_READY, PIPE_FIX>();
     if (oa)
@@ -510,7 +409,7 @@ __aicore__ inline void cube_layer(Args args, int block) {
         attn_v2::load_group<4096, 0, C_MERGE_LO, 8>(data<F8>(args, PAYLOAD), data<E8>(args, OA_SCALES_V2));
         attn_v2::load_group<4096, 1, C_MERGE_HI, 8>(data<F8>(args, PAYLOAD), data<E8>(args, OA_SCALES_V2));
         Acc<64> acc;
-        attn_v2::project_resident<4096, 512, 64, true>(x, sx, wa, sa, acc);
+        project_resident<4096, 512, 64, true>(x, sx, wa, sa, acc);
         using LiveAcc = Tile<TileType::Acc, float, 16, 64, BLayout::ColMajor, 8, 64, SLayout::RowMajor, 1024>;
         LiveAcc live;
         TASSIGN(live, 0);
@@ -521,7 +420,7 @@ __aicore__ inline void cube_layer(Args args, int block) {
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-        attn_v2::stage_rhs_nz<1024, 128, 160, WOB_BASE_LO, SWB_BASE_LO>();
+        stage_rhs_nz<1024, 128, 160, WOB_BASE_LO, SWB_BASE_LO>();
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         mega_sync::aic_wait_aiv0<L_LATENT_READY, PIPE_FIX>();
@@ -541,7 +440,7 @@ __aicore__ inline void cube_layer(Args args, int block) {
     attn_v2::load_group<1024, 0, C_LATENT_LO, 16>(data<F8>(args, QUANT), data<E8>(args, SCALES_B));
     attn_v2::load_group<1024, 1, C_LATENT_HI, 16>(data<F8>(args, QUANT), data<E8>(args, SCALES_B));
     Acc<160> acc;
-    attn_v2::project_resident<1024, 128, 160, true>(x, sx, wb, sb, acc);
+    project_resident<1024, 128, 160, true>(x, sx, wb, sb, acc);
     ND<BF, 16, 160, 5120> out(hc_output(args) + block * 160);
     TSTORE(out, acc);
     set_ctrl(saved);
@@ -549,136 +448,6 @@ __aicore__ inline void cube_layer(Args args, int block) {
 #endif
 
 #if defined(__DAV_VEC__)
-// Exact 20-strip in-register QNorm (eps=1e-6) + 4-pair unrolled in-register OCP MXFP8 (f32Emax=8).
-__simd_callee__ inline void qnorm_pair_max(vector_f32& value, vector_f32& mx, __ubuf__ BF* src, __ubuf__ BF* gain,
-                                           vector_f32 inverse, uint16_t i, MaskReg all, MaskReg low, MaskReg high) {
-    vector_bf16 bf, g;
-    vector_f32 weight, mag, lo, hi;
-    vlds(bf, src, i * 64, UNPK_B16);
-    vlds(g, gain, i * 64, UNPK_B16);
-    vcvt(value, bf, all, PART_EVEN);
-    vcvt(weight, g, all, PART_EVEN);
-    vmul(value, value, inverse, all, MODE_ZEROING);
-    vmul(value, value, weight, all, MODE_ZEROING);
-    vcvt(bf, value, all, ROUND_R, RS_DISABLE, PART_EVEN);
-    vcvt(value, bf, all, PART_EVEN);
-    vabs(mag, value, all);
-    vcmax(lo, mag, low);
-    vcmax(hi, mag, high);
-    vdup(lo, lo, all, POS_LOWEST, MODE_ZEROING);
-    vdup(hi, hi, all, POS_LOWEST, MODE_ZEROING);
-    vsel(mx, lo, hi, low);
-}
-
-__simd_callee__ inline void qnorm_pair_pack_ocp(__ubuf__ uint8_t* dst, __ubuf__ uint16_t* scale, vector_f32 value,
-                                                vector_f32 mx, vector_s32 exp_mask, vector_s32 emax8,
-                                                vector_s32 exp_max254, vector_s32 zero_i32, vector_s32 min_recip,
-                                                uint16_t i, MaskReg all, MaskReg one16) {
-    vector_s32 exp_raw, sh_exp, recip;
-    MaskReg is_zero;
-    vand(exp_raw, (vector_s32&)mx, exp_mask, all, MODE_ZEROING);
-    vshrs(exp_raw, exp_raw, 23, all, MODE_ZEROING);
-    vsub(sh_exp, exp_raw, emax8, all);
-    vsub(recip, exp_max254, sh_exp, all);
-    vshls(recip, recip, 23, all);
-    vcmps_le(is_zero, exp_raw, 8, all);
-    vsel(sh_exp, zero_i32, sh_exp, is_zero);
-    vsel(recip, min_recip, recip, is_zero);
-    vmul(value, value, (vector_f32&)recip, all, MODE_ZEROING);
-    vector_f8e4m3 fp8;
-    vcvt(fp8, value, all, ROUND_R, RS_ENABLE, PART_P0);
-    vsts((vector_u8&)fp8, dst, i * 64, PK4_B32, all);
-    vector_u32 e0, e1;
-    vdup(e0, (vector_u32&)sh_exp, all, POS_LOWEST, MODE_ZEROING);
-    vdup(e1, (vector_u32&)sh_exp, all, POS_HIGHEST, MODE_ZEROING);
-    vshls(e1, e1, 8u, all, MODE_ZEROING);
-    vor(e0, e0, e1, all);
-    vsts((RegTensor<uint16_t>&)e0, scale, i, ONEPT_B16, one16);
-}
-
-template <class Input, class Payload, class Codes>
-__tf__ __aicore__ inline void queryRowOcpVF(typename Input::TileDType __in__ projection,
-                                            typename Input::TileDType __in__ gamma,
-                                            typename Payload::TileDType __out__ payload,
-                                            typename Codes::TileDType __out__ codes) {
-    auto* src = (__ubuf__ BF*)__cce_get_tile_ptr(projection);
-    auto* gain = (__ubuf__ BF*)__cce_get_tile_ptr(gamma);
-    auto* dst = (__ubuf__ uint8_t*)__cce_get_tile_ptr(payload);
-    auto* scale = (__ubuf__ uint16_t*)__cce_get_tile_ptr(codes);
-    __VEC_SCOPE__ {
-        const MaskReg all = pset_b32(PAT_ALL);
-        const MaskReg low = pset_b32(PAT_VL32);
-        const MaskReg one16 = pset_b16(PAT_VL1);
-        MaskReg high;
-        pnot(high, low, all);
-        vector_f32 partials, total, one, inverse;
-        vbr(partials, 0.0f);
-        vector_u32 lane;
-        vci((vector_s32&)lane, 0, INC_ORDER);
-        // Exact 20-strip vcadd order matching querySquaresVF + queryNormVF (100% bit-exact!).
-        for (uint16_t s = 0; s < 20; s += 4) {
-            vector_bf16 b0, b1, b2, b3;
-            vector_f32 x0, x1, x2, x3, s0, s1, s2, s3;
-            vlds(b0, src + s * 64, 0, UNPK_B16);
-            vlds(b1, src + s * 64, 64, UNPK_B16);
-            vlds(b2, src + s * 64, 128, UNPK_B16);
-            vlds(b3, src + s * 64, 192, UNPK_B16);
-            vcvt(x0, b0, all, PART_EVEN);
-            vcvt(x1, b1, all, PART_EVEN);
-            vcvt(x2, b2, all, PART_EVEN);
-            vcvt(x3, b3, all, PART_EVEN);
-            vmul(x0, x0, x0, all, MODE_ZEROING);
-            vmul(x1, x1, x1, all, MODE_ZEROING);
-            vmul(x2, x2, x2, all, MODE_ZEROING);
-            vmul(x3, x3, x3, all, MODE_ZEROING);
-            vcadd(s0, x0, all, MODE_ZEROING);
-            vcadd(s1, x1, all, MODE_ZEROING);
-            vcadd(s2, x2, all, MODE_ZEROING);
-            vcadd(s3, x3, all, MODE_ZEROING);
-            vdup(s0, s0, all, POS_LOWEST, MODE_ZEROING);
-            vdup(s1, s1, all, POS_LOWEST, MODE_ZEROING);
-            vdup(s2, s2, all, POS_LOWEST, MODE_ZEROING);
-            vdup(s3, s3, all, POS_LOWEST, MODE_ZEROING);
-            MaskReg m0, m1, m2, m3;
-            vcmps_eq(m0, lane, uint32_t(s + 0), all);
-            vcmps_eq(m1, lane, uint32_t(s + 1), all);
-            vcmps_eq(m2, lane, uint32_t(s + 2), all);
-            vcmps_eq(m3, lane, uint32_t(s + 3), all);
-            vsel(partials, s0, partials, m0);
-            vsel(partials, s1, partials, m1);
-            vsel(partials, s2, partials, m2);
-            vsel(partials, s3, partials, m3);
-        }
-        uint32_t strips = 20;
-        MaskReg used = CreatePredicate<float>(strips);
-        vcadd(total, partials, used, MODE_ZEROING);
-        vdup(total, total, all, POS_LOWEST, MODE_ZEROING);
-        vmuls(total, total, 1.0f / 1280.0f, all, MODE_ZEROING);
-        vadds(total, total, 1.e-6f, all, MODE_ZEROING);
-        vbr(one, 1.0f);
-        vdiv(inverse, one, total, all, MODE_ZEROING);
-        vsqrt(inverse, inverse, all, MODE_ZEROING);
-
-        vector_s32 exp_mask, emax8, exp_max254, zero_i32, min_recip;
-        vbr(exp_mask, 0x7F800000);
-        vbr(emax8, 8);
-        vbr(exp_max254, 254);
-        vbr(zero_i32, 0);
-        vbr(min_recip, 0x7F000000);
-        for (uint16_t i = 0; i < 20; i += 4) {
-            vector_f32 x0, x1, x2, x3, m0, m1, m2, m3;
-            qnorm_pair_max(x0, m0, src, gain, inverse, i + 0, all, low, high);
-            qnorm_pair_max(x1, m1, src, gain, inverse, i + 1, all, low, high);
-            qnorm_pair_max(x2, m2, src, gain, inverse, i + 2, all, low, high);
-            qnorm_pair_max(x3, m3, src, gain, inverse, i + 3, all, low, high);
-            qnorm_pair_pack_ocp(dst, scale, x0, m0, exp_mask, emax8, exp_max254, zero_i32, min_recip, i + 0, all, one16);
-            qnorm_pair_pack_ocp(dst, scale, x1, m1, exp_mask, emax8, exp_max254, zero_i32, min_recip, i + 1, all, one16);
-            qnorm_pair_pack_ocp(dst, scale, x2, m2, exp_mask, emax8, exp_max254, zero_i32, min_recip, i + 2, all, one16);
-            qnorm_pair_pack_ocp(dst, scale, x3, m3, exp_mask, emax8, exp_max254, zero_i32, min_recip, i + 3, all, one16);
-        }
-    }
-}
-
 // Fused FP32 QBPipe -> BF16 (cols 0..63 pass through, cols 64..127 BF16-rounded then RoPE'd).
 template <class Raw, class Trig, class Out>
 __tf__ __aicore__ inline void queryRopeDirectVF(typename Out::TileDType __out__ rotated,
@@ -1088,15 +857,6 @@ static_assert(QB_X_BASE + 16 * (1280 + 40) <= HC_SCRATCH && HC_SCRATCH <= GATHER
 static_assert(HC_PRELOAD + 4 * HC_WEIGHT_BYTES <= 512 * 1024);
 static_assert(QB_X_BASE + 16 * (1280 + 40) <= gather::WINDOW_KV_LO);
 
-template <int K, int N, int Width, int WeightBase = 0>
-__aicore__ inline void preload(Args args, Arg weight, Arg scale, int panel) {
-    Mat<K, N> w;
-    ScaleB<K, N> sw;
-    TASSIGN(w, WeightBase);
-    TASSIGN(sw, WeightBase + K * N);
-    load_panel<K, N, Width>(w, sw, data<F8>(args, weight), data<E8>(args, scale), panel);
-}
-
 template <int FullK, int K, int N, int Base, class Pipe, int WeightBase = 0, bool WaitPreloadEv2 = false>
 __aicore__ inline void project_panel(Args args, int worker, Field input, Field scales) {
     Mat<FullK, N> w;
@@ -1174,16 +934,6 @@ __aicore__ inline void reuse_cube_fallback(Args args, int worker, int active) {
 #endif
 
 #if defined(__DAV_VEC__)
-template <int N, class Pipe>
-__aicore__ inline void pop_projection(Vec<BF, 8, N>& rounded) {
-    Pipe pipe(nullptr, 0, 0);
-    Vec<float, 8, N> acc;
-    TPOP<Pipe, decltype(acc), ONE>(pipe, acc);
-    TASSIGN(rounded, 16384);
-    TCVT(rounded, acc, RoundMode::CAST_RINT, SaturationMode::OFF);
-    TFREE<Pipe, ONE>(pipe);
-}
-
 __aicore__ inline void store_qkv(Args args, int worker, int active) {
     Vec<BF, 8, 64> rounded;
     pop_projection<64, ProjectionPipe<8>>(rounded);
@@ -1218,51 +968,6 @@ __aicore__ inline void query_norm_quant(Args args, int strip, int active) {
     queryNormVF<decltype(source), decltype(sums), decltype(gamma)>(
         normalized.data(), source.data(), sums.data(), gamma.data(), active);
     quantize_norm<1280, 6144>(args, col, QB_X, QB_SX);
-}
-
-__aicore__ inline void publish_window_row(Args args, int row, int active) {
-    Vec<int64_t, 1, 8> slots;
-    load_vec<int64_t, 1, 8>(slots, 3584, data<int64_t>(args, WINDOW_SLOTS));
-    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-    const int64_t slot = slots.GetValue(row);
-    if (slot < 0)
-        return;
-    for (int r = row + 1; r < active; ++r) {
-        if (slots.GetValue(r) == slot)
-            return;
-    }
-    Vec<BF, 1, 512> kv, gamma;
-    Vec<float, 1, 32> cos, sin;
-    Vec<uint8_t, 1, 544> packed;
-    load_vec<BF, 1, 512>(kv, 0, data<BF>(args, KV_PROJ) + row * 512);
-    load_vec<BF, 1, 512>(gamma, 1024, data<BF>(args, KV_NORM));
-    load_vec<float, 1, 32>(cos, 2048, data<float>(args, COSINE) + row * 32);
-    load_vec<float, 1, 32>(sin, 2304, data<float>(args, SINE) + row * 32);
-    TASSIGN(packed, 2560);
-    loaded();
-    windowVF<decltype(packed), decltype(kv), decltype(gamma), decltype(cos)>(
-        packed.data(), kv.data(), gamma.data(), cos.data(), sin.data(), 1);
-    computed();
-    store_vec<uint8_t, 1, 544>(data<uint8_t>(args, WINDOW) + slot * 544, packed);
-}
-
-__aicore__ inline void query_rope(Args args, int worker) {
-    Vec<BF, 8, 128> rounded;
-    pop_projection<128, QBPipe>(rounded);
-    if (worker % 4 == 3) {
-        Vec<float, 8, 32> cos, sin;
-        Vec<BF, 8, 64> tail;
-        load_vec<float, 8, 32>(cos, 20480, data<float>(args, COSINE));
-        load_vec<float, 8, 32>(sin, 22528, data<float>(args, SINE));
-        TASSIGN(tail, 24576);
-        loaded();
-        queryRopeVF<decltype(rounded), decltype(cos), decltype(tail)>(
-            tail.data(), rounded.data(), cos.data(), sin.data());
-        TINSERT(rounded, tail, 0, 64);
-    }
-    computed();
-    store_vec<BF, 8, 128, 4096>(data<BF>(args, QUERY) + worker * 128, rounded);
 }
 
 __aicore__ inline void reuse_vector_fallback(Args args, int worker, int active) {
@@ -1306,7 +1011,9 @@ __aicore__ inline void reuse_vector_fallback(Args args, int worker, int active) 
     } else if (lane == 1 && worker < active) {
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
         mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE2>();
-        publish_window_row(args, worker, active);
+        publish_window_row_gm(data<int64_t>(args, WINDOW_SLOTS), data<BF>(args, KV_PROJ),
+                              data<BF>(args, KV_NORM), data<float>(args, COSINE),
+                              data<float>(args, SINE), data<uint8_t>(args, WINDOW), worker, active);
         mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
         set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
         wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
@@ -1346,7 +1053,8 @@ __aicore__ inline void reuse_vector_fallback(Args args, int worker, int active) 
             set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
             wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
         }
-        query_rope(args, worker);
+        query_rope_row<QBPipe, true>(data<float>(args, COSINE), data<float>(args, SINE),
+                                     data<BF>(args, QUERY), worker);
     }
     mega_sync::aiv_signal<ATTN_AIV_QUERY_DONE>();
     mega_sync::aiv_forward_to_aic<ATTN_AIV_QUERY_DONE, ATTN_LOCAL_QUERY_READY>(lane == 0);

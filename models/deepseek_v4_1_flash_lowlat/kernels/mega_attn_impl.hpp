@@ -21,6 +21,7 @@
 
 using namespace pto;
 namespace {
+using BF = bfloat16_t;
 using F8 = float8_e4m3_t;
 using E8 = float8_e8m0_t;
 #ifdef GROUP_DRAFT_ATTN
@@ -910,11 +911,231 @@ __aicore__ inline void load_activation(Mat<16, K>& a, ScaleA<K>& sa, __gm__ F8* 
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
 }
 
-template <int FullK, int K, class ScaleSrc>
-__tf__ PTO_INTERNAL void stage_resident_left_scales(ScaleSrc& src) {
+template <int FullK, int K, int Offset = 0, class ScaleSrc>
+__tf__ PTO_INTERNAL void stage_left_scales(ScaleSrc& src) {
     static_assert(FullK <= 4096 && FullK % K == 0 && K % 64 == 0);
     auto* base = (__cbuf__ void*)__cce_get_tile_ptr(src.data());
-    load_cbuf_to_ca_mx(0, base, 0, 0, FullK / K, K / 64, K / 64, K / 32);
+    load_cbuf_to_ca_mx(Offset, base, 0, 0, FullK / K, K / 64, K / 64, K / 32);
+}
+
+template <int Bytes>
+__aicore__ inline void raw_panel(__gm__ F8* src, int base) {
+    Tile<TileType::Mat, uint8_t, 1, Bytes, BLayout::RowMajor, 1, Bytes, SLayout::NoneBox> tile;
+    TASSIGN(tile, base);
+    ND<uint8_t, 1, Bytes> input(reinterpret_cast<__gm__ uint8_t*>(src));
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(tile, input);
+}
+
+template <int K, int N, int Width, int WeightBase = 0>
+__aicore__ inline void preload(Args args, Arg weight, Arg scale, int panel) {
+    Mat<K, N> w;
+    ScaleB<K, N> sw;
+    TASSIGN(w, WeightBase);
+    TASSIGN(sw, WeightBase + K * N);
+    load_panel<K, N, Width>(w, sw, data<F8>(args, weight), data<E8>(args, scale), panel);
+}
+
+template <int FullK, int K, int N, int WeightBase, int ScaleBase>
+__aicore__ inline void stage_rhs_nz() {
+    static_assert(2 * K * N <= 65536 && 2 * (K * N / 16) <= 4096);
+    Mat<FullK, N> w;
+    ScaleB<FullK, N> sw;
+    TASSIGN(w, WeightBase);
+    TASSIGN(sw, ScaleBase);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
+        Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
+        TASSIGN(b, i * K * N);
+        TASSIGN(sb, i * (K * N / 16));
+        TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), i * K, 0);
+        TEXTRACT(sb, sw, i * (K / 32), 0);
+    }
+}
+
+// 3-batch L0A extraction for K=5120 WQA/WKV with pre-staged L0B banks 0 & 1.
+template <int Start, int Width, int Base, int ScaleBase>
+__aicore__ inline void qa_left(Mat<16, 5120>& x) {
+    static_assert(16 * Width + Base <= 65536 && Start + Width <= 5120);
+    Tile<TileType::Left, F8, 16, Width, BLayout::ColMajor, 16, Width, SLayout::RowMajor, 512> a;
+    ScaleA<Width> scales;
+    TASSIGN(a, Base);
+    TASSIGN(scales, ScaleBase + Start / 2);
+    TEXTRACT(a, x, 0, Start);
+    stage_left_scales<Width, 512, Base / 16>(scales);
+}
+
+template <int XBase, int SxBase, bool SupportRowScales = false>
+__aicore__ inline void load_activation_split_5120(Mat<16, 5120>& a, ScaleA<5120>& sa, __gm__ F8* x,
+                                                  __gm__ E8* scales, bool scales_first, bool row_scales = false) {
+    TASSIGN(a, XBase);
+    TASSIGN(sa, SxBase);
+    Tile<TileType::Mat, F8, 16, 1024, BLayout::ColMajor, 8, 1024, SLayout::RowMajor, 512> lead;
+    Tile<TileType::Mat, F8, 16, 4096, BLayout::ColMajor, 8, 4096, SLayout::RowMajor, 512> rest;
+    TASSIGN(lead, XBase);
+    TASSIGN(rest, XBase + 16 * 1024);
+    ND<F8, 8, 1024, 5120> x0(x);
+    ND<F8, 8, 4096, 5120> x1(x + 1024);
+    Scale<16, 160, Layout::MX_A_ZZ> gs(scales);
+    if (!scales_first)
+        TLOAD(lead, x0);
+    if constexpr (SupportRowScales) {
+        if (row_scales)
+            mega_sync::load_hc_row_scales<SxBase>(scales);
+        else
+            TLOAD(sa, gs);
+    } else {
+        (void)row_scales;
+        TLOAD(sa, gs);
+    }
+    if (scales_first)
+        TLOAD(lead, x0);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    TLOAD(rest, x1);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+}
+
+template <int SxBase>
+__aicore__ inline void project_wqa_split(Mat<16, 5120>& x, Mat<5120, 64>& w, ScaleB<5120, 64>& sw, Acc<64>& acc) {
+    constexpr int K = 512;
+    constexpr int N = 64;
+    constexpr int A_BYTES = 16 * K;
+    constexpr int B_BYTES = K * N;
+    TASSIGN(acc, 0);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    for (int step = 0; step < 10; ++step) {
+        const int bank = step & 1;
+        const auto flag = static_cast<event_t>(bank);
+        const int left_slot = (step < 2 ? step : step < 6 ? step + 2 : step - 6) * A_BYTES;
+        Tile<TileType::Left, F8, 16, K, BLayout::ColMajor, 16, K, SLayout::RowMajor, 512> a;
+        Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
+        Tile<TileType::ScaleLeft, E8, 16, K / 32, BLayout::RowMajor, 16, K / 32, SLayout::RowMajor, 32> sa;
+        Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
+        TASSIGN(a, left_slot);
+        TASSIGN(b, bank * B_BYTES);
+        TASSIGN(sa, left_slot / 16);
+        TASSIGN(sb, bank * (B_BYTES / 16));
+        if (step >= 2)
+            wait_flag(PIPE_M, PIPE_MTE1, flag);
+        if (step == 0) {
+            qa_left<0, 1024, 0, SxBase>(x);
+        } else if (step == 2) {
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            qa_left<1024, 2048, 32768, SxBase>(x);
+        } else if (step == 6) {
+            qa_left<3072, 2048, 0, SxBase>(x);
+        }
+        if (step >= 2) {
+            TExtractToB<decltype(b), Mat<5120, N>, true, false>(b.data(), w.data(), step * K, 0);
+            TEXTRACT(sb, sw, step * (K / 32), 0);
+        }
+        if (step == 4)
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+        if (step == 9)
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+        set_flag(PIPE_MTE1, PIPE_M, flag);
+        wait_flag(PIPE_MTE1, PIPE_M, flag);
+        if (step == 0)
+            TMATMUL_MX(acc, a, sa, b, sb);
+        else
+            TMATMUL_MX(acc, acc, a, sa, b, sb);
+        if (step + 2 < 10)
+            set_flag(PIPE_M, PIPE_MTE1, flag);
+    }
+    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+}
+
+template <int Base, int SxBase = Base + 16 * 1280>
+__aicore__ inline void load_qb_activation(__gm__ F8* qb_x, __gm__ E8* qb_sx, int block, Mat<16, 1280>& x,
+                                          ScaleA<1280>& sx) {
+    TASSIGN(x, Base);
+    TASSIGN(sx, SxBase);
+    Tile<TileType::Mat, F8, 16, 1280, BLayout::ColMajor, 8, 1280, SLayout::RowMajor, 512> live;
+    TASSIGN(live, Base);
+    ND<F8, 8, 1280> gx(qb_x);
+    const bool scales_first = (block & 1) != 0;
+    if (!scales_first)
+        TLOAD(live, gx);
+    // 8 rows x 64 B GM row stride, 20 uint16_t scale pairs per row -> MX_A_ZZ directly in L1.
+    constexpr uint64_t pairs = 1280 / 64;
+    set_mte2_nz_para((pairs << 48) | (pairs << 32) | (1ULL << 16) | 1);
+    pto::A5LoadOp<>::template TLoadCubeInstr<pto::Layout::DN>(
+        reinterpret_cast<__cbuf__ uint16_t*>(SxBase),
+        reinterpret_cast<__gm__ uint16_t*>(qb_sx), 64, pairs, 8, 512);
+    if (scales_first)
+        TLOAD(live, gx);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+}
+
+template <int FullK, int K, int Half>
+__aicore__ inline void extract_group() {
+    constexpr int Width = FullK / 2;
+    constexpr int Base = Half * 16 * Width;
+    static_assert(Base + 16 * Width <= 65536);
+    Mat<16, Width> source;
+    Tile<TileType::Left, F8, 16, Width, BLayout::ColMajor, 16, Width, SLayout::RowMajor, 512> left;
+    TASSIGN(source, ACT_BASE + Base);
+    TASSIGN(left, Base);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(Half));
+    TEXTRACT(left, source, 0, 0);
+    ScaleA<Width> codes;
+    TASSIGN(codes, SACT_BASE + Half * (FullK == 4096 ? 1024 : 256));
+    stage_left_scales<Width, K, Base / 16>(codes);
+}
+
+// Resident-L0A MXFP8 projection assuming L0B banks 0 & 1 are already staged via stage_rhs_nz.
+template <int FullK, int K, int N, bool Grouped = false>
+__aicore__ inline void project_resident(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, N>& w, ScaleB<FullK, N>& sw,
+                                        Acc<N>& acc) {
+    constexpr int A_BYTES = 16 * K;
+    constexpr int B_BYTES = K * N;
+    static_assert(FullK <= 4096 && FullK % K == 0 && K % 64 == 0);
+    static_assert(2 * B_BYTES <= 65536 && 2 * (B_BYTES / 16) <= 4096);
+    TASSIGN(acc, 0);
+    if constexpr (Grouped) {
+        extract_group<FullK, K, 0>();
+    } else {
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+        Tile<TileType::Left, F8, 16, FullK, BLayout::ColMajor, 16, FullK, SLayout::RowMajor, 512> all_a;
+        TASSIGN(all_a, 0);
+        TEXTRACT(all_a, x, 0, 0);
+        stage_left_scales<FullK, K, 0>(sx);
+    }
+    for (int step = 0; step < FullK / K; ++step) {
+        if constexpr (Grouped) {
+            if (step == FullK / (2 * K))
+                extract_group<FullK, K, 1>();
+        }
+        const int bank = step & 1;
+        const auto flag = static_cast<event_t>(bank);
+        Tile<TileType::Left, F8, 16, K, BLayout::ColMajor, 16, K, SLayout::RowMajor, 512> a;
+        Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
+        Tile<TileType::ScaleLeft, E8, 16, K / 32, BLayout::RowMajor, 16, K / 32, SLayout::RowMajor, 32> sa;
+        Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
+        TASSIGN(a, step * A_BYTES);
+        TASSIGN(b, bank * B_BYTES);
+        TASSIGN(sa, step * (A_BYTES / 16));
+        TASSIGN(sb, bank * (B_BYTES / 16));
+        if (step >= 2) {
+            wait_flag(PIPE_M, PIPE_MTE1, flag);
+            TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), step * K, 0);
+            TEXTRACT(sb, sw, step * (K / 32), 0);
+        }
+        set_flag(PIPE_MTE1, PIPE_M, flag);
+        wait_flag(PIPE_MTE1, PIPE_M, flag);
+        if (step == 0)
+            TMATMUL_MX(acc, a, sa, b, sb);
+        else
+            TMATMUL_MX(acc, acc, a, sa, b, sb);
+        if (step + 2 < FullK / K)
+            set_flag(PIPE_M, PIPE_MTE1, flag);
+    }
+    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
 }
 
 // L0 MX scale addresses track the operand addresses divided by 16.
@@ -950,7 +1171,7 @@ __aicore__ inline void project(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, 
         Tile<TileType::Left, F8, 16, FullK, BLayout::ColMajor, 16, FullK, SLayout::RowMajor, 512> all_a;
         TASSIGN(all_a, 0);
         TEXTRACT(all_a, x, 0, 0);
-        stage_resident_left_scales<FullK, K>(sx);
+        stage_left_scales<FullK, K, 0>(sx);
     }
     for (int step = 0; step < FullK / K; ++step) {
         int bank = step % Banks;
@@ -1056,39 +1277,6 @@ constexpr int WIN_QK_ACC_BASE = QK_ACC_BASE + CUBE_HEADS * TILE_KEYS * sizeof(fl
 static_assert(QUERY_L0A + CUBE_HEADS * DIM * sizeof(BF) <= 64 * 1024);
 static_assert(WIN_QK_ACC_BASE + CUBE_HEADS * TILE_KEYS * sizeof(float) <= 256 * 1024);
 
-template <int Bytes>
-__aicore__ inline void raw_panel(__gm__ F8* src, int base) {
-    Tile<TileType::Mat, uint8_t, 1, Bytes, BLayout::RowMajor, 1, Bytes, SLayout::NoneBox> tile;
-    TASSIGN(tile, base);
-    ND<uint8_t, 1, Bytes> input(reinterpret_cast<__gm__ uint8_t*>(src));
-    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(tile, input);
-}
-
-template <int FullK, int K, int N, int WeightBase, int ScaleBase>
-__aicore__ inline void stage_rhs_nz() {
-    static_assert(2 * K * N <= 65536 && 2 * (K * N / 16) <= 4096);
-    Mat<FullK, N> w;
-    ScaleB<FullK, N> sw;
-    TASSIGN(w, WeightBase);
-    TASSIGN(sw, ScaleBase);
-#pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
-        Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
-        TASSIGN(b, i * K * N);
-        TASSIGN(sb, i * (K * N / 16));
-        TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), i * K, 0);
-        TEXTRACT(sb, sw, i * (K / 32), 0);
-    }
-}
-
-template <int FullK, int K, int Offset = 0, class ScaleSrc>
-__tf__ PTO_INTERNAL void stage_left_scales(ScaleSrc& src) {
-    static_assert(FullK <= 4096 && FullK % K == 0 && K % 64 == 0);
-    auto* base = (__cbuf__ void*)__cce_get_tile_ptr(src.data());
-    load_cbuf_to_ca_mx(Offset, base, 0, 0, FullK / K, K / 64, K / 64, K / 32);
-}
-
 template <int FullK, int Half, uint16_t Ticket, int LiveRows>
 __aicore__ inline void load_group(__gm__ F8* x, __gm__ E8* scales) {
     static_assert(FullK == 4096 || FullK == 1024);
@@ -1120,134 +1308,6 @@ __aicore__ inline void load_group(__gm__ F8* x, __gm__ E8* scales) {
         TLOAD(lines, bytes);
     }
     set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(Half));
-}
-
-template <int FullK, int K, int Half>
-__aicore__ inline void extract_group() {
-    constexpr int Width = FullK / 2;
-    constexpr int Base = Half * 16 * Width;
-    static_assert(Base + 16 * Width <= 65536);
-    Mat<16, Width> source;
-    Tile<TileType::Left, F8, 16, Width, BLayout::ColMajor, 16, Width, SLayout::RowMajor, 512> left;
-    TASSIGN(source, ACT_BASE + Base);
-    TASSIGN(left, Base);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(Half));
-    TEXTRACT(left, source, 0, 0);
-    ScaleA<Width> codes;
-    TASSIGN(codes, SACT_BASE + Half * (FullK == 4096 ? 1024 : 256));
-    stage_left_scales<Width, K, Base / 16>(codes);
-}
-
-// Resident-L0A MXFP8 projection assuming L0B banks 0 & 1 are already staged via stage_rhs_nz.
-template <int FullK, int K, int N, bool Grouped = false>
-__aicore__ inline void project_resident(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, N>& w, ScaleB<FullK, N>& sw,
-                                        Acc<N>& acc) {
-    constexpr int A_BYTES = 16 * K;
-    constexpr int B_BYTES = K * N;
-    static_assert(FullK <= 4096 && FullK % K == 0 && K % 64 == 0);
-    static_assert(2 * B_BYTES <= 65536 && 2 * (B_BYTES / 16) <= 4096);
-    TASSIGN(acc, 0);
-    if constexpr (Grouped) {
-        extract_group<FullK, K, 0>();
-    } else {
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-        Tile<TileType::Left, F8, 16, FullK, BLayout::ColMajor, 16, FullK, SLayout::RowMajor, 512> all_a;
-        TASSIGN(all_a, 0);
-        TEXTRACT(all_a, x, 0, 0);
-        stage_left_scales<FullK, K, 0>(sx);
-    }
-    for (int step = 0; step < FullK / K; ++step) {
-        if constexpr (Grouped) {
-            if (step == FullK / (2 * K))
-                extract_group<FullK, K, 1>();
-        }
-        const int bank = step & 1;
-        const auto flag = static_cast<event_t>(bank);
-        Tile<TileType::Left, F8, 16, K, BLayout::ColMajor, 16, K, SLayout::RowMajor, 512> a;
-        Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
-        Tile<TileType::ScaleLeft, E8, 16, K / 32, BLayout::RowMajor, 16, K / 32, SLayout::RowMajor, 32> sa;
-        Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
-        TASSIGN(a, step * A_BYTES);
-        TASSIGN(b, bank * B_BYTES);
-        TASSIGN(sa, step * (A_BYTES / 16));
-        TASSIGN(sb, bank * (B_BYTES / 16));
-        if (step >= 2) {
-            wait_flag(PIPE_M, PIPE_MTE1, flag);
-            TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), step * K, 0);
-            TEXTRACT(sb, sw, step * (K / 32), 0);
-        }
-        set_flag(PIPE_MTE1, PIPE_M, flag);
-        wait_flag(PIPE_MTE1, PIPE_M, flag);
-        if (step == 0)
-            TMATMUL_MX(acc, a, sa, b, sb);
-        else
-            TMATMUL_MX(acc, acc, a, sa, b, sb);
-        if (step + 2 < FullK / K)
-            set_flag(PIPE_M, PIPE_MTE1, flag);
-    }
-    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
-}
-
-// 3-batch L0A extraction for K=5120 WQA/WKV with pre-staged L0B banks 0 & 1.
-template <int Start, int Width, int Base, int ScaleBase>
-__aicore__ inline void qa_left(Mat<16, 5120>& x) {
-    static_assert(16 * Width + Base <= 65536 && Start + Width <= 5120);
-    Tile<TileType::Left, F8, 16, Width, BLayout::ColMajor, 16, Width, SLayout::RowMajor, 512> a;
-    ScaleA<Width> scales;
-    TASSIGN(a, Base);
-    TASSIGN(scales, ScaleBase + Start / 2);
-    TEXTRACT(a, x, 0, Start);
-    stage_left_scales<Width, 512, Base / 16>(scales);
-}
-
-template <int ActBase, int ScaleBase>
-__aicore__ inline void project_wqa(Mat<16, 5120>& x, Mat<5120, 64>& w, ScaleB<5120, 64>& sw, Acc<64>& acc) {
-    constexpr int K = 512;
-    constexpr int N = 64;
-    constexpr int A_BYTES = 16 * K;
-    constexpr int B_BYTES = K * N;
-    TASSIGN(acc, 0);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    for (int step = 0; step < 10; ++step) {
-        const int bank = step & 1;
-        const auto flag = static_cast<event_t>(bank);
-        const int left_slot = (step < 2 ? step : step < 6 ? step + 2 : step - 6) * A_BYTES;
-        Tile<TileType::Left, F8, 16, K, BLayout::ColMajor, 16, K, SLayout::RowMajor, 512> a;
-        Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
-        Tile<TileType::ScaleLeft, E8, 16, K / 32, BLayout::RowMajor, 16, K / 32, SLayout::RowMajor, 32> sa;
-        Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
-        TASSIGN(a, left_slot);
-        TASSIGN(b, bank * B_BYTES);
-        TASSIGN(sa, left_slot / 16);
-        TASSIGN(sb, bank * (B_BYTES / 16));
-        if (step >= 2)
-            wait_flag(PIPE_M, PIPE_MTE1, flag);
-        if (step == 0)
-            qa_left<0, 1024, 0, ScaleBase>(x);
-        else if (step == 2)
-            qa_left<1024, 2048, 32768, ScaleBase>(x);
-        else if (step == 6)
-            qa_left<3072, 2048, 0, ScaleBase>(x);
-        if (step >= 2) {
-            TExtractToB<decltype(b), Mat<5120, N>, true, false>(b.data(), w.data(), step * K, 0);
-            TEXTRACT(sb, sw, step * (K / 32), 0);
-        }
-        set_flag(PIPE_MTE1, PIPE_M, flag);
-        wait_flag(PIPE_MTE1, PIPE_M, flag);
-        if (step == 0)
-            TMATMUL_MX(acc, a, sa, b, sb);
-        else
-            TMATMUL_MX(acc, acc, a, sa, b, sb);
-        if (step + 2 < 10)
-            set_flag(PIPE_M, PIPE_MTE1, flag);
-    }
-    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
 }
 
 using QKLeft16 = gather::Left<CUBE_HEADS, QK_WIDTH>;

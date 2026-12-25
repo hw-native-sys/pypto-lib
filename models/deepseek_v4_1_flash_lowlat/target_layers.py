@@ -137,11 +137,11 @@ FWD_C2A_TABLE_DYN = pl.dynamic("FWD_C2A_TABLE_DYN")
 FWD_C1A_TABLE_DYN = pl.dynamic("FWD_C1A_TABLE_DYN")
 
 
-_ENTRY_SOURCE = Path(__file__).parent / "kernels" / "mega_target_entry_tp8.cpp"
+_ENGRAM_SOURCE = Path(__file__).parent / "kernels" / "mega_engram_tp8.cpp"
 
 
 @pl.jit.extern(
-    core_type="mixed", aic_source=_ENTRY_SOURCE, aiv_source=_ENTRY_SOURCE,
+    core_type="mixed", aic_source=_ENGRAM_SOURCE, aiv_source=_ENGRAM_SOURCE,
     include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True,
 )
 def mega_target_entry_tp8(
@@ -170,6 +170,7 @@ def mega_target_entry_tp8(
     mesh_sig_ctx: pl.Scalar[pl.INT64],
     rank: pl.Scalar[pl.INT32],
     shard_rows: pl.Scalar[pl.INT64],
+    mode: pl.Scalar[pl.INT32],
     tokens: pl.Scalar[pl.INT32],
     vocab_per_rank: pl.Scalar[pl.INT32],
 ):
@@ -177,11 +178,8 @@ def mega_target_entry_tp8(
     ...
 
 
-_GATE_SOURCE = Path(__file__).parent / "kernels" / "mega_engram_gate_tp8.cpp"
-
-
 @pl.jit.extern(
-    core_type="mixed", aic_source=_GATE_SOURCE, aiv_source=_GATE_SOURCE,
+    core_type="mixed", aic_source=_ENGRAM_SOURCE, aiv_source=_ENGRAM_SOURCE,
     include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True,
 )
 def mega_engram_gate_tp8(
@@ -218,6 +216,7 @@ def mega_engram_gate_tp8(
 
 _PAIR_BIND_SOURCE = Path(__file__).parent / "kernels" / "mega_reuse_bind_tp8.cpp"
 PAIR_BYTES = 1256448 if MESH_DIRECT else 1
+PAIR_WEIGHTS_OFFSET = 1251328
 
 
 @pl.jit.extern(core_type="aiv", source=_PAIR_BIND_SOURCE, include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR))
@@ -240,6 +239,7 @@ def bind_reuse_weights(
     shared_s3: pl.Tensor,
     workspace: pl.Out[pl.Tensor],
     banks: pl.Scalar[pl.INT32],
+    offset: pl.Scalar[pl.INT32],
 ):
     """Bind the external FFN weight bases for the lifetime of the reuse stack."""
     ...
@@ -574,7 +574,8 @@ def decode_encoder(
                 kv_buf, kv_sig, mesh_buf, mesh_sig, x_hc, pre_mix, attention_hidden,
                 engram_l0_ws, engram_l1_ws, engram_l0_kv,
                 table_ctx, scales_ctx, kv_ctx, kv_sig_ctx, mesh_ctx, mesh_sig_ctx, rank,
-                pl.cast(ENGRAM_SHARD_ROWS, pl.INT64), pl.cast(tokens, pl.INT32), pl.cast(VOCAB_PER_TP, pl.INT32),
+                pl.cast(ENGRAM_SHARD_ROWS, pl.INT64), pl.cast(6, pl.INT32),
+                pl.cast(tokens, pl.INT32), pl.cast(VOCAB_PER_TP, pl.INT32),
             )
     elif HOIST_ENGRAM_TP8:
         # Hoist L1 lookup+proj+publish into Pre-L0 (overlapped with idle Pre-L0 AICs and AIV embedding/metadata),
@@ -616,20 +617,20 @@ def decode_encoder(
                                     gate_tab_ctx, gate_sc_ctx, gate_kv_ctx, gate_sig_ctx,
                                     gate_mesh_ctx, gate_signal_ctx, rank,
                                     pl.cast(0, pl.INT32), pl.cast(ENGRAM_SHARD_ROWS, pl.INT64),
-                                    pl.cast(tokens, pl.INT32), pl.cast(3, pl.INT32), pl.cast(3, pl.INT32),
+                                    pl.cast(tokens, pl.INT32), pl.cast(3, pl.INT32), pl.cast(5, pl.INT32),
                                 )
                         else:
                             # Keep the L14 projection independent of the L1 gate. Its own
                             # gate publishes the result after the previous mesh has arrived.
-                            with pl.spmd(32, name_hint="engram_proj_aic"):
-                                mega_engram_proj_aic_tp8(
-                                    engram_l1_ws, engram_wkv[1], engram_l1_scale, attn_partial, engram_l1_kv,
-                                )
+                            mega_engram_proj_aic_tp8(
+                                engram_l1_ws, engram_wkv[1], engram_l1_scale, attn_partial, engram_l1_kv,
+                            )
                             previous_engram_gate = engram_apply_mesh_gate(
                                 engram_payload, engram_scales, engram_weight[0], engram_l0_kv,
                                 engram_kv_window, engram_signal, x_hc, 0, ENGRAM_SHARD_ROWS, tokens, rank,
                                 engram_l0_pub, attention_hidden, attn_partial, moe_hc_mix,
                                 mesh_window, mesh_signal, pl.cast(3 + 2 * (layer - 1), pl.INT32),
+                                fuse_publish=True,
                             )
                     else:
                         previous_engram_gate = engram_apply_mesh_gate(
@@ -637,6 +638,7 @@ def decode_encoder(
                             engram_kv_window, engram_signal, x_hc, 1, ENGRAM_SHARD_ROWS, tokens, rank,
                             engram_l0_pub, attention_hidden, attn_partial, moe_hc_mix,
                             mesh_window, mesh_signal, pl.cast(3 + 2 * (layer - 1), pl.INT32),
+                            fuse_publish=True,
                         )
                 elif FUSE_ENGRAM_TP8:
                     engram_slot = layer // 14
@@ -1377,7 +1379,7 @@ def decode_fwd(
                 ffn_norm_weight, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, gate_weight, correction_bias,
                 routed_w13, routed_w13_scale, routed_w2, routed_w2_scale,
                 shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-                pair_workspace, WEIGHT_BANK_SIZE,
+                pair_workspace, WEIGHT_BANK_SIZE, PAIR_WEIGHTS_OFFSET,
             )
     encoder_hidden, encoder_pre_mix, token_cos, token_sin, enc_attn_hidden, enc_attn_partial, enc_moe_hc_mix, c1a_metadata = decode_encoder(
         attn_collapsed, attn_sq,

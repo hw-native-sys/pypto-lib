@@ -372,11 +372,7 @@ __aicore__ inline void cube(Args args, int worker, int rank) {
 
 #elif defined(__DAV_VEC__)
 
-__aicore__ inline void refresh_all_peers(int64_t handle) {
-    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
-    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
-    dcci(ctx + 8, cache_line_t::SINGLE_CACHE_LINE);
-}
+using mega_sync::refresh_all_peers;
 
 __aicore__ inline void publish_handled(Args args, int value) {
     fence();

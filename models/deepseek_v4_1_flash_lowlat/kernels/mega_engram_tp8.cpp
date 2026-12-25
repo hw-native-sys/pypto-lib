@@ -13,7 +13,10 @@
 //   Pure AIV (mode 2, 64 AIVs): per-shard TWAIT + direct WINDOW/LOCAL_KV gate/apply -> X_HC (zero kv copy).
 //   Pure AIV (mode 3, 64 AIVs, sync_start): fused prior MoE one-hop mesh + HC-post + Engram gate/apply -> X_HC.
 //   Mode 4: publish the second slot from the gate after the initial mesh exchange.
+//   Mode 5 (mixed): first gate (dual AIV) overlapped with second projection (AIC).
+//   Mode 6 (mixed): target embedding exchange overlapped with both Engram lookups & first projection.
 #include "mega_sync.hpp"
+#include "mega_reuse_qkv_vf.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
@@ -39,42 +42,42 @@ enum PrepField {
 constexpr int PREP_WS_BYTES = aligned(Q_SCALES + T_PAD * (ENGRAM_K / 32));
 static_assert(PAYLOAD == 0 && Q_SCALES == 98304 && PREP_WS_BYTES == 101376);
 
-#ifdef GROUP_TARGET_ENTRY
-using Args = EntryArgs;
-#else
 using Args = __gm__ int64_t*;
-#endif
 using BF = bfloat16_t;
 using F8 = float8_e4m3_t;
 using E8 = float8_e8m0_t;
+
+enum EntryArg {
+    E_HASH_IDS = 0, E_TABLE, E_SCALES, E_WKV, E_SWKV, E_TOKEN_IDS, E_EMBEDDING,
+    E_KV_WINDOW, E_KV_SIGNAL, E_MESH_WINDOW, E_MESH_SIGNAL, E_HIDDEN, E_PRE_MIX, E_SCRATCH,
+    E_FIRST_PREP, E_SECOND_PREP, E_LOCAL_KV,
+    E_TABLE_CTX, E_SCALES_CTX, E_KV_CTX, E_KV_SIG_CTX, E_MESH_CTX, E_MESH_SIG_CTX,
+    E_RANK, E_SHARD_ROWS, E_MODE, E_TOKENS, E_VOCAB_PER_RANK
+};
+static_assert(E_MODE == 25 && E_TOKENS == 26 && E_VOCAB_PER_RANK == 27);
+
+template <class T>
+__aicore__ inline __gm__ T* raw_data(Args args, int arg) {
+    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
+    return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
+}
+
+__aicore__ inline int64_t raw_row_stride(Args args, int arg) {
+    return reinterpret_cast<__gm__ Tensor*>(args[arg])->strides[0];
+}
 
 template <class T, int R, int C, int Pitch = C>
 using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitch, R * Pitch, Pitch, 1>>;
 
 #if defined(__DAV_CUBE__)
 enum CubeArg {
-    C_PREP_WS,
-    C_WKV,
-    C_SWKV,
-    C_DEP_ANCHOR,
-#ifdef GROUP_ENGRAM_GATE
-    C_LOCAL_KV = 13
-#else
-    C_LOCAL_KV = 4
-#endif
+    C_PREP_WS = 0,
+    C_WKV = 1,
+    C_SWKV = 2,
+    C_LOCAL_KV = 13,
+    C_MODE = 25
 };
-static_assert(C_PREP_WS == 0 && C_WKV == 1 && C_SWKV == 2 && C_DEP_ANCHOR == 3);
-
-template <class T>
-__aicore__ inline __gm__ T* c_data(Args args, CubeArg arg) {
-    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
-    return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
-}
-
-template <class T>
-__aicore__ inline __gm__ T* c_prep(Args args, PrepField field) {
-    return reinterpret_cast<__gm__ T*>(c_data<uint8_t>(args, C_PREP_WS) + static_cast<int>(field));
-}
+static_assert(C_PREP_WS == 0 && C_WKV == 1 && C_SWKV == 2 && C_LOCAL_KV == 13 && C_MODE == 25);
 
 template <int R, int C, Layout L>
 using Scale = GlobalTensor<E8, TileShape2D<E8, R, C, L>, BaseShape2D<E8, R, C, L>, L>;
@@ -104,17 +107,13 @@ static_assert(SB_L1_BASE + (ENGRAM_K / 32) * 128 <= W_RING_BASE);
 static_assert(W_RING_BASE + RING_SLOTS * W_SLOT_BYTES <= 512 * 1024);
 
 template <int NT>
-__aicore__ __attribute__((noinline)) void project_panel_k512(Args args, int col) {
+__aicore__ __attribute__((noinline)) void project_panel_k512(__gm__ F8* a_gm, __gm__ E8* sa_gm, __gm__ F8* w_gm,
+                                                             __gm__ E8* sw_gm, __gm__ BF* dst_gm, int col,
+                                                             bool wait_entry) {
     constexpr int A_BYTES = T_PAD * INNER_K; // 4096
     constexpr int B_BYTES = INNER_K * NT;    // 16384 / 24576 / 32768
     static_assert(2 * A_BYTES <= 65536 && 2 * B_BYTES <= 65536);
     static_assert(2 * (A_BYTES / 16) <= 4096 && 2 * (B_BYTES / 16) <= 4096);
-
-    auto w_gm = c_data<F8>(args, C_WKV);
-    auto sw_gm = c_data<E8>(args, C_SWKV);
-    auto a_gm = c_prep<F8>(args, PAYLOAD);
-    auto sa_gm = c_prep<E8>(args, Q_SCALES);
-    auto dst_gm = c_data<BF>(args, C_LOCAL_KV);
 
     Mat<T_PAD, ENGRAM_K> a_l1;
     ScaleA<ENGRAM_K> sa_l1;
@@ -125,14 +124,13 @@ __aicore__ __attribute__((noinline)) void project_panel_k512(Args args, int col)
     ND<F8, T_PAD, ENGRAM_K> a_src(a_gm);
     Scale<T_PAD, ENGRAM_K / 32, Layout::MX_A_ZZ> sa_src(sa_gm);
     Scale<ENGRAM_K / 32, NT, Layout::MX_B_NN> sb_src(sw_gm + static_cast<int64_t>(col) * (ENGRAM_K / 32));
-#ifndef GROUP_TARGET_ENTRY
-    TLOAD(a_l1, a_src);
-    TLOAD(sa_l1, sa_src);
-#endif
+    if (!wait_entry) {
+        TLOAD(a_l1, a_src);
+        TLOAD(sa_l1, sa_src);
+    }
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sb_l1, sb_src);
-#ifndef GROUP_TARGET_ENTRY
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-#endif
+    if (!wait_entry)
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
 
     auto issue_w = [&](int step, int slot) __aicore__ {
         Mat<KT, NT> w_tile;
@@ -144,13 +142,13 @@ __aicore__ __attribute__((noinline)) void project_panel_k512(Args args, int col)
 
     for (int s = 0; s < RING_SLOTS; ++s)
         issue_w(s, s);
-#ifdef GROUP_TARGET_ENTRY
-    // Only the activation depends on lookup. Prime the disjoint W ring first.
-    mega_sync::aic_wait_aiv0<9, PIPE_MTE2>();
-    TLOAD(a_l1, a_src);
-    TLOAD(sa_l1, sa_src);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-#endif
+    if (wait_entry) {
+        // Only the activation depends on lookup. Prime the disjoint W ring first.
+        mega_sync::aic_wait_aiv0<9, PIPE_MTE2>();
+        TLOAD(a_l1, a_src);
+        TLOAD(sa_l1, sa_src);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+    }
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
 
     Acc<NT> acc;
@@ -210,24 +208,30 @@ __aicore__ __attribute__((noinline)) void project_panel_k512(Args args, int col)
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
 }
 
-__aicore__ inline void engram_cube(Args args, int worker) {
+__aicore__ inline void engram_cube(Args args, int worker, bool entry) {
     const auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
+    auto* prep_base = raw_data<uint8_t>(args, entry ? static_cast<int>(E_FIRST_PREP) : static_cast<int>(C_PREP_WS));
+    auto* a_gm = reinterpret_cast<__gm__ F8*>(prep_base + static_cast<int>(PAYLOAD));
+    auto* sa_gm = reinterpret_cast<__gm__ E8*>(prep_base + static_cast<int>(Q_SCALES));
+    auto* w_gm = raw_data<F8>(args, entry ? static_cast<int>(E_WKV) : static_cast<int>(C_WKV));
+    auto* sw_gm = raw_data<E8>(args, entry ? static_cast<int>(E_SWKV) : static_cast<int>(C_SWKV));
+    auto* dst_gm = raw_data<BF>(args, entry ? static_cast<int>(E_LOCAL_KV) : static_cast<int>(C_LOCAL_KV));
     // 8-card HBM-bandwidth-aware N split across all 32 Cubes (9x64 + 10x96 + 13x128 = 3200):
     if (worker < 9) {
-        project_panel_k512<64>(args, worker * 64);
+        project_panel_k512<64>(a_gm, sa_gm, w_gm, sw_gm, dst_gm, worker * 64, entry);
     } else if (worker < 16) {
-        project_panel_k512<96>(args, 576 + (worker - 9) * 96);
+        project_panel_k512<96>(a_gm, sa_gm, w_gm, sw_gm, dst_gm, 576 + (worker - 9) * 96, entry);
     } else if (worker < 22) {
-        project_panel_k512<128>(args, 1248 + (worker - 16) * 128);
+        project_panel_k512<128>(a_gm, sa_gm, w_gm, sw_gm, dst_gm, 1248 + (worker - 16) * 128, entry);
     } else if (worker == 22) {
-        project_panel_k512<96>(args, 2016);
+        project_panel_k512<96>(a_gm, sa_gm, w_gm, sw_gm, dst_gm, 2016, entry);
     } else if (worker == 23) {
-        project_panel_k512<128>(args, 2112);
+        project_panel_k512<128>(a_gm, sa_gm, w_gm, sw_gm, dst_gm, 2112, entry);
     } else if (worker < 26) {
-        project_panel_k512<96>(args, 2240 + (worker - 24) * 96);
+        project_panel_k512<96>(a_gm, sa_gm, w_gm, sw_gm, dst_gm, 2240 + (worker - 24) * 96, entry);
     } else {
-        project_panel_k512<128>(args, 2432 + (worker - 26) * 128);
+        project_panel_k512<128>(a_gm, sa_gm, w_gm, sw_gm, dst_gm, 2432 + (worker - 26) * 128, entry);
     }
     set_ctrl(saved);
 }
@@ -270,41 +274,10 @@ constexpr uint16_t ENGRAM_AIV_MESH_DONE = 1;
 
 template <class T>
 __aicore__ inline __gm__ T* v_data(Args args, VecArg arg) {
-    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
-    return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
-}
-
-template <class T>
-__aicore__ inline __gm__ T* v_prep(Args args, PrepField field) {
-    return reinterpret_cast<__gm__ T*>(v_data<uint8_t>(args, V_PREP_WS) + static_cast<int>(field));
-}
-
-__aicore__ inline int64_t v_row_stride(Args args, VecArg arg) {
-    return reinterpret_cast<__gm__ Tensor*>(args[arg])->strides[0];
+    return raw_data<T>(args, static_cast<int>(arg));
 }
 
 template <class T, int R, int C> using Vec = Tile<TileType::Vec, T, R, C>;
-
-__aicore__ inline void refresh_peers(int64_t handle, int rank, int peer) {
-    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
-    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
-    dcci(ctx + 2 + rank, cache_line_t::SINGLE_CACHE_LINE);
-    dcci(ctx + 2 + peer, cache_line_t::SINGLE_CACHE_LINE);
-}
-
-__aicore__ inline void refresh_all_peers(int64_t handle) {
-    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
-    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
-    dcci(ctx + 8, cache_line_t::SINGLE_CACHE_LINE);
-}
-
-template <class T>
-__aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int peer) {
-    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
-    int myRank = static_cast<int>(ctx[0]);
-    int64_t delta = ctx[2 + peer] - ctx[2 + myRank];
-    return local + delta / static_cast<int64_t>(sizeof(T));
-}
 
 __aicore__ inline float decode_e8m0(uint8_t code) {
     uint32_t bits;
@@ -376,21 +349,22 @@ void decodeFeatureRowVF(typename BfPanel::TileDType __out__ panels, typename Raw
     }
 }
 
-__aicore__ inline void lookup_and_quant_feature(Args args, int feature) {
-    const int rank = static_cast<int>(args[V_RANK]);
-    const int slot = static_cast<int>(args[V_SLOT]);
-    const int64_t shard_rows = args[V_SHARD_ROWS];
-    const int tokens = static_cast<int>(args[V_TOKENS]);
-    const int64_t table_stride = v_row_stride(args, V_TABLE);
-    const int64_t scale_stride = v_row_stride(args, V_SCALES);
-    const int64_t table_ctx = args[V_TABLE_CTX];
-    const int64_t scales_ctx = args[V_SCALES_CTX];
-    auto ids_gm = v_data<int32_t>(args, V_IDS) + static_cast<int64_t>(slot) * T_PAD * N_HASH_COLS;
-    auto table_local = v_data<uint8_t>(args, V_TABLE);
-    auto scales_local = v_data<uint8_t>(args, V_SCALES);
+__aicore__ inline void lookup_and_quant_feature(Args args, int feature, bool entry, int entry_slot = 0) {
+    const int rank = static_cast<int>(args[entry ? static_cast<int>(E_RANK) : static_cast<int>(V_RANK)]);
+    const int slot = entry ? entry_slot : static_cast<int>(args[V_SLOT]);
+    const int64_t shard_rows = args[entry ? static_cast<int>(E_SHARD_ROWS) : static_cast<int>(V_SHARD_ROWS)];
+    const int tokens = static_cast<int>(args[entry ? static_cast<int>(E_TOKENS) : static_cast<int>(V_TOKENS)]);
+    const int64_t table_stride = raw_row_stride(args, V_TABLE);
+    const int64_t scale_stride = raw_row_stride(args, V_SCALES);
+    const int64_t table_ctx = args[entry ? static_cast<int>(E_TABLE_CTX) : static_cast<int>(V_TABLE_CTX)];
+    const int64_t scales_ctx = args[entry ? static_cast<int>(E_SCALES_CTX) : static_cast<int>(V_SCALES_CTX)];
+    auto ids_gm = raw_data<int32_t>(args, V_IDS) + static_cast<int64_t>(slot) * T_PAD * N_HASH_COLS;
+    auto table_local = raw_data<uint8_t>(args, V_TABLE);
+    auto scales_local = raw_data<uint8_t>(args, V_SCALES);
+    auto prep_base = raw_data<uint8_t>(args, entry ? (static_cast<int>(E_FIRST_PREP) + entry_slot) : static_cast<int>(V_PREP_WS));
 
-    refresh_all_peers(table_ctx);
-    refresh_all_peers(scales_ctx);
+    mega_sync::refresh_all_peers(table_ctx);
+    mega_sync::refresh_all_peers(scales_ctx);
     dsb(DSB_DDR);
 
     constexpr int IDS_UB = 0;
@@ -431,9 +405,9 @@ __aicore__ inline void lookup_and_quant_feature(Args args, int feature) {
             const int32_t id = ids_ub.GetValue(r * N_HASH_COLS + feature);
             const int owner = static_cast<int>(id / shard_rows);
             const int64_t src_row = static_cast<int64_t>(slot) * shard_rows + (id % shard_rows);
-            __gm__ uint8_t* t_ptr = (owner == rank ? table_local : peer_address(table_local, table_ctx, owner))
+            __gm__ uint8_t* t_ptr = (owner == rank ? table_local : mega_sync::peer_address(table_local, table_ctx, owner))
                                     + src_row * table_stride;
-            __gm__ uint8_t* s_base = (owner == rank ? scales_local : peer_address(scales_local, scales_ctx, owner));
+            __gm__ uint8_t* s_base = (owner == rank ? scales_local : mega_sync::peer_address(scales_local, scales_ctx, owner));
             const int64_t s_byte = src_row * scale_stride;
             const int64_t s_aligned = s_byte & ~int64_t{31};
             scale_lanes[idx] = static_cast<int>(s_byte - s_aligned);
@@ -483,8 +457,8 @@ __aicore__ inline void lookup_and_quant_feature(Args args, int feature) {
         process_range(half, n_active, EVENT_ID2);
 
     // Quantize all 4 [16, 64] panels directly to MXFP8 payload + MX_A_ZZ exponents (zero TMOV transpose).
-    auto payload_gm = v_prep<int8_t>(args, PAYLOAD);
-    auto qscales_gm = v_prep<uint8_t>(args, Q_SCALES);
+    auto payload_gm = reinterpret_cast<__gm__ int8_t*>(prep_base + static_cast<int>(PAYLOAD));
+    auto qscales_gm = reinterpret_cast<__gm__ uint8_t*>(prep_base + static_cast<int>(Q_SCALES));
     const int base_panel = feature * 4;
     for (int p = 0; p < 4; ++p) {
         Vec<BF, T_PAD, 64> panel_bf;
@@ -511,34 +485,6 @@ __aicore__ inline void lookup_and_quant_feature(Args args, int feature) {
     TASSIGN(all_exp, EXP_UB);
     ND<uint8_t, 1, 128> e_dst(qscales_gm + base_panel * 32);
     TSTORE(e_dst, all_exp);
-}
-
-// High-precision rsqrt refinement matching engram.py _engram_gate_row (eps = 1e-6).
-__simd_callee__ inline void engramInverse(vector_f32& inverse, vector_f32 variance, MaskReg all) {
-    vector_f32 one, reciprocal, root, product, factor, negative, correction, error, half;
-    vbr(one, 1.0f);
-    vdiv(reciprocal, one, variance, all, MODE_ZEROING);
-    vsqrt(root, reciprocal, all, MODE_ZEROING);
-    vmuls(product, variance, -0.5f, all, MODE_ZEROING);
-    vmul(product, product, root, all, MODE_ZEROING);
-    vbr(factor, 1.5f);
-    vmula(factor, product, root, all, MODE_ZEROING);
-    vmul(inverse, root, factor, all, MODE_ZEROING);
-    vmuls(negative, variance, -1.0f, all, MODE_ZEROING);
-    vbr(correction, 1.0f);
-    vmula(correction, negative, reciprocal, all, MODE_ZEROING);
-    vmuls(negative, inverse, -1.0f, all, MODE_ZEROING);
-    error = reciprocal;
-    vmula(error, negative, inverse, all, MODE_ZEROING);
-    vmula(correction, variance, error, all, MODE_ZEROING);
-    vmul(correction, correction, inverse, all, MODE_ZEROING);
-    vbr(half, 0.5f);
-    vmula(inverse, correction, half, all, MODE_ZEROING);
-    MaskReg inf;
-    vcmps_eq(inf, (vector_u32&)variance, 0x7f800000u, all);
-    vector_f32 zeros;
-    vbr(zeros, 0.0f);
-    vsel(inverse, zeros, inverse, inf);
 }
 
 template <class HiddenT, class KvT>
@@ -589,8 +535,8 @@ void engramGateRowVF(typename HiddenT::TileDType __out__ out_arg, typename Hidde
         vadds(sx, sx, NORM_EPS, all, MODE_ZEROING);
         vadds(sk, sk, NORM_EPS, all, MODE_ZEROING);
         vector_f32 x_inv, k_inv, root, neg_root, one, gate;
-        engramInverse(x_inv, sx, all);
-        engramInverse(k_inv, sk, all);
+        windowInverse(x_inv, sx, all);
+        windowInverse(k_inv, sk, all);
         vmul(dot, dot, x_inv, all, MODE_ZEROING);
         vmul(dot, dot, k_inv, all, MODE_ZEROING);
         vmuls(dot, dot, DOT_SCALE, all, MODE_ZEROING);
@@ -668,23 +614,26 @@ __aicore__ inline void load_kv_slice_from_window(int ub_base, __gm__ BF* local_k
     }
 }
 
-__aicore__ inline void engram_publish_peer(Args args, int v) {
+__aicore__ inline void engram_publish_peer(Args args, int v, bool entry = false) {
     if (v >= TP_SIZE - 1)
         return;
-    const int rank = static_cast<int>(args[V_RANK]);
-    const int slot = static_cast<int>(args[V_SLOT]);
-    const int tokens = static_cast<int>(args[V_TOKENS]);
+    const int rank = static_cast<int>(args[entry ? static_cast<int>(E_RANK) : static_cast<int>(V_RANK)]);
+    const int slot = entry ? 0 : static_cast<int>(args[V_SLOT]);
+    const int tokens = static_cast<int>(args[entry ? static_cast<int>(E_TOKENS) : static_cast<int>(V_TOKENS)]);
     const int peer = v >= rank ? v + 1 : v;
-    const int64_t sig_stride = v_row_stride(args, V_SIGNAL);
-    auto local_kv = v_data<BF>(args, V_LOCAL_KV);
-    auto window_gm = v_data<BF>(args, V_WINDOW);
-    auto signal_gm = v_data<int32_t>(args, V_SIGNAL);
+    const int sig_arg = entry ? static_cast<int>(E_KV_SIGNAL) : static_cast<int>(V_SIGNAL);
+    const int64_t sig_stride = raw_row_stride(args, sig_arg);
+    auto local_kv = raw_data<BF>(args, entry ? static_cast<int>(E_LOCAL_KV) : static_cast<int>(V_LOCAL_KV));
+    auto window_gm = raw_data<BF>(args, entry ? static_cast<int>(E_KV_WINDOW) : static_cast<int>(V_WINDOW));
+    auto signal_gm = raw_data<int32_t>(args, sig_arg);
+    const int64_t win_ctx = args[entry ? static_cast<int>(E_KV_CTX) : static_cast<int>(V_WIN_CTX)];
+    const int64_t sig_ctx = args[entry ? static_cast<int>(E_KV_SIG_CTX) : static_cast<int>(V_SIG_CTX)];
     const int lane_rows = slot * TP_SIZE * T_PAD;
 
-    refresh_peers(args[V_WIN_CTX], rank, peer);
-    refresh_peers(args[V_SIG_CTX], rank, peer);
+    mega_sync::refresh_peers(win_ctx, rank, peer);
+    mega_sync::refresh_peers(sig_ctx, rank, peer);
     dsb(DSB_DDR);
-    auto remote_win = peer_address(window_gm, args[V_WIN_CTX], peer) + (lane_rows + rank * T_PAD) * KV_OUT_LOCAL;
+    auto remote_win = mega_sync::peer_address(window_gm, win_ctx, peer) + (lane_rows + rank * T_PAD) * KV_OUT_LOCAL;
     constexpr int CHUNK_ROWS = 4;
     constexpr int CHUNK_BYTES = CHUNK_ROWS * KV_OUT_LOCAL * 2;
     const int n_chunks = (tokens + CHUNK_ROWS - 1) / CHUNK_ROWS;
@@ -714,7 +663,7 @@ __aicore__ inline void engram_publish_peer(Args args, int v) {
     set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
     dsb(DSB_DDR);
-    ND<int32_t, 1, 1, 32> remote_sig(peer_address(signal_gm, args[V_SIG_CTX], peer) + rank * sig_stride);
+    ND<int32_t, 1, 1, 32> remote_sig(mega_sync::peer_address(signal_gm, sig_ctx, peer) + rank * sig_stride);
     pto::comm::TNOTIFY(remote_sig, 1, pto::comm::NotifyOp::AtomicAdd);
 }
 
@@ -727,7 +676,7 @@ __aicore__ inline void engram_gate_direct(Args args, int v) {
     if (row >= tokens)
         return;
 
-    const int64_t sig_stride = v_row_stride(args, V_SIGNAL);
+    const int64_t sig_stride = raw_row_stride(args, V_SIGNAL);
     auto local_kv = v_data<BF>(args, V_LOCAL_KV);
     auto window_gm = v_data<BF>(args, V_WINDOW);
     auto signal_gm = v_data<int32_t>(args, V_SIGNAL);
@@ -922,7 +871,7 @@ __aicore__ inline void engram_mesh_and_gate(Args args, int v) {
             TEXPANDS(stamp, epoch);
             set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
             const int peer = strip >= rank ? strip + 1 : strip;
-            refresh_peers(args[V_MESH_WIN_CTX], rank, peer);
+            mega_sync::refresh_peers(args[V_MESH_WIN_CTX], rank, peer);
             dsb(DSB_DDR);
             Vec<BF, 2, D> stage;
             TASSIGN(stage, 0);
@@ -930,7 +879,7 @@ __aicore__ inline void engram_mesh_and_gate(Args args, int v) {
             TLOAD(stage, src);
             set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
             const int myRow = laneRow + rank * 16 + send_start;
-            auto row = peer_address(window, args[V_MESH_WIN_CTX], peer) + myRow * D;
+            auto row = mega_sync::peer_address(window, args[V_MESH_WIN_CTX], peer) + myRow * D;
             ND<BF, 2, D> dst(row);
             auto completion = reinterpret_cast<__gm__ int32_t*>(row + STAMP_ROW * D);
             wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
@@ -1006,40 +955,162 @@ __aicore__ inline void engram_mesh_and_gate(Args args, int v) {
     engram_gate_direct(args, v);
 }
 
+constexpr int ENTRY_ACTIVE = 8;
+constexpr int ENTRY_ROW_BYTES = D * sizeof(BF);
+static_assert(ENTRY_ACTIVE * ENTRY_ROW_BYTES <= 96 * 1024);
+
+__aicore__ inline void entry_send_rows(Args args, int peer_index) {
+    const int rank = static_cast<int>(args[E_RANK]);
+    const int peer = peer_index + (peer_index >= rank);
+    const int64_t width = args[E_VOCAB_PER_RANK];
+    auto ids = raw_data<int64_t>(args, E_TOKEN_IDS);
+    auto weight = raw_data<BF>(args, E_EMBEDDING);
+    dcci(ids, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ids + ENTRY_ACTIVE - 1, cache_line_t::SINGLE_CACHE_LINE);
+    mega_sync::refresh_peers(args[E_MESH_CTX], rank, peer);
+    mega_sync::refresh_peers(args[E_MESH_SIG_CTX], rank, peer);
+    dsb(DSB_DDR);
+    auto remote = mega_sync::peer_address(raw_data<BF>(args, E_MESH_WINDOW), args[E_MESH_CTX], peer) + rank * T_PAD * D;
+    auto counters = mega_sync::peer_address(raw_data<int32_t>(args, E_MESH_SIGNAL), args[E_MESH_SIG_CTX], peer);
+    for (int row = 0; row < ENTRY_ACTIVE; ++row) {
+        const int64_t local = ids[row] - rank * width;
+        if (local >= 0 && local < width) {
+            Vec<BF, 1, D> value;
+            TASSIGN(value, row * ENTRY_ROW_BYTES);
+            ND<BF, 1, D> src(weight + local * D), dst(remote + row * D);
+            TLOAD(value, src);
+            set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+            TSTORE(dst, value);
+        }
+    }
+    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+    dsb(DSB_DDR);
+    for (int group = 0; group < ENTRY_ACTIVE / 2; ++group) {
+        ND<int32_t, 1, 1, 32> progress(counters + group * 32);
+        pto::comm::TNOTIFY(progress, 1, pto::comm::NotifyOp::AtomicAdd);
+    }
+}
+
+__aicore__ inline void entry_receive_row(Args args, int row) {
+    auto ids = raw_data<int64_t>(args, E_TOKEN_IDS);
+    auto hidden = raw_data<float>(args, E_HIDDEN);
+    auto scratch = raw_data<float>(args, E_SCRATCH);
+    const int64_t width = args[E_VOCAB_PER_RANK];
+    dcci(ids + row, cache_line_t::SINGLE_CACHE_LINE);
+    dsb(DSB_DDR);
+    const int64_t token = ids[row];
+    Vec<BF, 1, D> value;
+    Vec<float, 1, D> stream, zero;
+    TASSIGN(value, 0);
+    TASSIGN(stream, 16384);
+    TASSIGN(zero, 40960);
+    TEXPANDS(zero, 0.0f);
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    for (int h = 0; h < HC_MULT; ++h) {
+        const int off = ((row + ENTRY_ACTIVE) * HC_MULT + h) * D;
+        ND<float, 1, D> x(hidden + off), y(scratch + off);
+        TSTORE(x, zero);
+        TSTORE(y, zero);
+    }
+    ND<int32_t, 1, 1, 32> arrived(raw_data<int32_t>(args, E_MESH_SIGNAL) + 2 * 32);
+    pto::comm::TWAIT(arrived, TP_SIZE - 1, pto::comm::WaitCmp::GE);
+    dsb(DSB_DDR);
+    if (token >= 0 && token < TP_SIZE * width) {
+        const int owner = token / width;
+        auto src = owner == args[E_RANK] ? raw_data<BF>(args, E_EMBEDDING) + (token - owner * width) * D
+                                         : raw_data<BF>(args, E_MESH_WINDOW) + (owner * T_PAD + row) * D;
+        ND<BF, 1, D> gm(src);
+        TLOAD(value, gm);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        TCVT(stream, value, RoundMode::CAST_NONE);
+    } else {
+        TEXPANDS(stream, 0.0f);
+    }
+    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+    for (int h = 0; h < HC_MULT; ++h) {
+        ND<float, 1, D> dst(hidden + (row * HC_MULT + h) * D);
+        TSTORE(dst, stream);
+    }
+}
+
+__aicore__ inline void entry_vector(Args args, int worker) {
+    const int lane = get_sub_block_id(args);
+    const int v = worker * 2 + lane;
+    const bool sender = lane == 1 && worker >= 24 && worker < 31;
+    if (!sender)
+        mega_sync::aiv_signal<4>();
+    if (v < N_HASH_COLS)
+        lookup_and_quant_feature(args, v, true, 0);
+    mega_sync::aiv_signal<3>();
+    if (sender) {
+        mega_sync::aiv_wait<3, PIPE_V>();
+        entry_send_rows(args, worker - 24);
+        mega_sync::aiv_signal_after_scalar<4>();
+    } else {
+        mega_sync::aiv_forward_to_aic<3, 9>(lane == 0);
+    }
+    if (lane == 0 && worker >= 24) {
+        mega_sync::aiv_wait<4, PIPE_S>();
+        entry_receive_row(args, worker - 24);
+    } else {
+        mega_sync::aiv_wait<4, PIPE_MTE3>();
+        if (v >= N_HASH_COLS && v < 2 * N_HASH_COLS)
+            lookup_and_quant_feature(args, v - N_HASH_COLS, true, 1);
+        if (lane == 0 && worker < 7) {
+            wait_intra_block(PIPE_MTE2, 10);
+            engram_publish_peer(args, worker, true);
+        }
+        if (v == 63) {
+            auto pre = raw_data<uint32_t>(args, E_PRE_MIX);
+            for (int i = 0; i < T_PAD * HC_MULT; ++i)
+                st_dev(i % HC_MULT == 0 ? 0x3f800000u : 0u, pre + i, 0);
+            dsb(DSB_DDR);
+        }
+    }
+}
+
 __aicore__ inline void engram_vector(Args args, int worker) {
     const int mode = static_cast<int>(args[V_MODE]);
     if (mode == 0) {
         if (worker < N_HASH_COLS)
-            lookup_and_quant_feature(args, worker);
+            lookup_and_quant_feature(args, worker, false);
     } else if (mode == 1) {
         engram_publish_peer(args, worker);
     } else if (mode == 2) {
         engram_gate_direct(args, worker);
+    } else if (mode == 6) {
+        entry_vector(args, worker);
     } else {
-        engram_mesh_and_gate(args, worker);
+        // Mode 5 (mixed gate + second projection) uses dual AIV dispatch; modes 3..4 are pure AIV.
+        engram_mesh_and_gate(args, mode == 5 ? worker * 2 + get_sub_block_id(args) : worker);
     }
 }
 #endif
 } // namespace
 
-#ifndef GROUP_TARGET_ENTRY
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
 #if defined(__DAV_CUBE__)
-    engram_cube(args, worker);
+    const bool entry = args[C_MODE] == 6;
+    engram_cube(args, worker, entry);
+    if (entry) {
+        mega_sync::aic_signal<3>();
+        if (worker < 7)
+            mega_sync::aic_forward_to_aiv<3, 10, true, false>();
+        else
+            mega_sync::aic_wait<3, PIPE_FIX>();
+    }
 #elif defined(__DAV_VEC__)
     set_mask_norm();
     set_vector_mask(-1, -1);
     set_ctrl(sbitset0(get_ctrl(), 60));
-#ifdef GROUP_ENGRAM_GATE
-    // The Cube computes the second bank. Its result has no readers until
-    // the next Engram layer, so the first gate needs no Cube ticket.
-    engram_mesh_and_gate(args, worker * 2 + get_sub_block_id(args));
-#else
     engram_vector(args, worker);
-#endif
 #endif
     pipe_barrier(PIPE_ALL);
 }
-#endif

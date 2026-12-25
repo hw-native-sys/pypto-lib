@@ -10,7 +10,6 @@
 
 // The three entry points supply their argument indices and FP8 payload offsets.
 #include "dspark_width.hpp"
-#include "mega_hc_scale.hpp"
 #include "mega_sync.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
@@ -392,7 +391,7 @@ __aicore__ inline void load_x(Args args, Mat<16, 5120>& x, ScaleA<5120>& sx, boo
     Scale<16, 160, Layout::MX_A_ZZ> gsx(data<E8>(args, SX));
     TLOAD(live, gx);
     if (row_scales) {
-        load_hc_row_scales<Base + 16 * 5120>(data<E8>(args, SX));
+        mega_sync::load_hc_row_scales<Base + 16 * 5120>(data<E8>(args, SX));
     } else {
         TLOAD(sx, gsx);
     }

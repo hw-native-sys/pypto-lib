@@ -205,12 +205,7 @@ __aicore__ inline void sync_vec() {
     mega_sync::aiv_barrier_ddr<pto::SYNC_AIV_ONLY_ALL>();
 }
 
-template <class T>
-__aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int peer) {
-    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
-    int self = static_cast<int>(ctx[0]);
-    return local + (ctx[2 + peer] - ctx[2 + self]) / static_cast<int64_t>(sizeof(T));
-}
+using mega_sync::peer_address;
 
 __aicore__ inline void loaded() {
     set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);

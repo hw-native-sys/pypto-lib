@@ -10,6 +10,9 @@
 // namespaces. Both share the same vector functions.
 #include "dspark_width.hpp"
 #include "mega_sync.hpp"
+#ifndef MEGA_HC_MESH_LOADED
+#define MEGA_HC_MESH_LOADED
+#endif
 
 #if defined(__DAV_VEC__) && !defined(PAIRED_FFN) && !defined(GROUP_DRAFT_MOE)
 namespace pto {
@@ -555,23 +558,6 @@ __aicore__ inline void computed() {
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
 }
 
-// Each TP8 context contains the rank and eight peer bases at words 2..9.
-// Refresh only the words read by the scalar address calculation.
-__aicore__ inline void refresh_peers(int64_t handle, int rank, int peer) {
-    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
-    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
-    dcci(ctx + 2 + rank, cache_line_t::SINGLE_CACHE_LINE);
-    dcci(ctx + 2 + peer, cache_line_t::SINGLE_CACHE_LINE);
-}
-
-template <class T>
-__aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int peer) {
-    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
-    int myRank = static_cast<int>(ctx[0]);
-    int64_t delta = ctx[2 + peer] - ctx[2 + myRank];
-    return local + delta / static_cast<int64_t>(sizeof(T));
-}
-
 using Signal = ND<int32_t, 1, 1, 32>;
 
 constexpr int MESH_GROUPS = (dspark::WIDTH + 1) / 2;
@@ -780,7 +766,7 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
             TEXPANDS(stamp, epoch);
             set_flag(PIPE_V, PIPE_MTE3, EVENT_ID1);
             int peer = strip >= rank ? strip + 1 : strip;
-            refresh_peers(args[WIN_CTX], rank, peer);
+            mega_sync::refresh_peers(args[WIN_CTX], rank, peer);
             dsb(DSB_DDR);
             ND<BF, 2, 5120> src(partial);
             Vec<BF, 2, 5120> stage;
@@ -790,7 +776,7 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
             TLOAD(stage, src);
             set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
             int myRow = laneRow + rank * 16 + start;
-            auto row = peer_address(window, args[WIN_CTX], peer) + myRow * 5120;
+            auto row = mega_sync::peer_address(window, args[WIN_CTX], peer) + myRow * 5120;
             ND<BF, 2, 5120> dst(row);
             completion = reinterpret_cast<__gm__ int32_t*>(row + STAMP_ROW * 5120);
             wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
@@ -798,11 +784,11 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
         }
     } else if (strip < 7) {
         int peer = strip >= rank ? strip + 1 : strip;
-        refresh_peers(args[WIN_CTX], rank, peer);
-        refresh_peers(args[SIG_CTX], rank, peer);
+        mega_sync::refresh_peers(args[WIN_CTX], rank, peer);
+        mega_sync::refresh_peers(args[SIG_CTX], rank, peer);
         dsb(DSB_DDR);
         int myRow = laneRow + rank * 16 + start;
-        ND<BF, 2, 5120> dst(peer_address(window, args[WIN_CTX], peer) + myRow * 5120);
+        ND<BF, 2, 5120> dst(mega_sync::peer_address(window, args[WIN_CTX], peer) + myRow * 5120);
         ND<BF, 2, 5120> src(partial);
         Vec<BF, 2, 5120> stage;
         TASSIGN(stage, 0);
@@ -810,7 +796,7 @@ __aicore__ inline void mesh_pair(Args args, int group, int strip,
         pto::comm::TPUT(dst, src, stage);
         pipe_barrier(PIPE_ALL);
         dsb(DSB_DDR);
-        Signal remote(peer_address(signals, args[SIG_CTX], peer) + signalOffset);
+        Signal remote(mega_sync::peer_address(signals, args[SIG_CTX], peer) + signalOffset);
         pto::comm::TNOTIFY(remote, 1, pto::comm::NotifyOp::AtomicAdd);
     }
 

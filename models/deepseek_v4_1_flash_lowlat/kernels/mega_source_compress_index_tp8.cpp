@@ -14,6 +14,7 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
+#include "mega_reuse_qkv_vf.hpp"
 
 using namespace pto;
 namespace {
@@ -276,34 +277,12 @@ void c2aPoolNormVF(Vec<BF, 1, 512>::TileDType __out__ out_arg,
         }
         uint32_t four = 4;
         MaskReg active4 = plt_b32(four, POST_UPDATE);
-        vector_f32 total, variance, one, recip, root, neg_half, prod, three_halves, factor, inv;
+        vector_f32 total, variance, inv;
         vcadd(total, partials, active4, MODE_ZEROING);
         vdup(total, total, full, POS_LOWEST, MODE_ZEROING);
         vmuls(total, total, 1.0f / 512.0f, full, MODE_ZEROING);
         vadds(variance, total, 1.e-6f, full, MODE_ZEROING);
-        vbr(one, 1.0f);
-        vdiv(recip, one, variance, full, MODE_ZEROING);
-        vsqrt(root, recip, full, MODE_ZEROING);
-        vmuls(neg_half, variance, -0.5f, full, MODE_ZEROING);
-        vmul(prod, neg_half, root, full, MODE_ZEROING);
-        vbr(three_halves, 1.5f);
-        vmula(three_halves, prod, root, full, MODE_ZEROING);
-        vmul(inv, root, three_halves, full, MODE_ZEROING);
-        vector_f32 neg_var, corr, neg_inv, err, half, zero;
-        vmuls(neg_var, variance, -1.0f, full, MODE_ZEROING);
-        corr = one;
-        vmula(corr, neg_var, recip, full, MODE_ZEROING);
-        vmuls(neg_inv, inv, -1.0f, full, MODE_ZEROING);
-        err = recip;
-        vmula(err, neg_inv, inv, full, MODE_ZEROING);
-        vmula(corr, variance, err, full, MODE_ZEROING);
-        vmul(corr, corr, inv, full, MODE_ZEROING);
-        vbr(half, 0.5f);
-        vmula(inv, corr, half, full, MODE_ZEROING);
-        MaskReg is_inf;
-        vcmps_eq(is_inf, (vector_u32&)variance, 0x7f800000u, full);
-        vbr(zero, 0.0f);
-        vsel(inv, zero, inv, is_inf);
+        windowInverse(inv, variance, full);
         for (uint16_t c = 0; c < 8; ++c) {
             vector_f32 val, g;
             vector_bf16 gbf, bf;

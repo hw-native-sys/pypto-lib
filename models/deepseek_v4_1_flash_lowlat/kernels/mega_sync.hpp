@@ -76,9 +76,39 @@ __aicore__ inline void aic_signal_both() {
     set_intra_block(Pipe, LocalFlag);
     set_intra_block(Pipe, LocalFlag + AIV1_OFFSET);
 }
+
+template <int Base, class T>
+__aicore__ inline void load_hc_row_scales(__gm__ T* scales) {
+    // Eight rows of 80 scale pairs in GM, sixteen-row MX_A_ZZ pitch in L1.
+    constexpr uint64_t pairs = 5120 / 64;
+    set_mte2_nz_para((pairs << 48) | (pairs << 32) | (1ULL << 16) | 1);
+    pto::A5LoadOp<>::template TLoadCubeInstr<pto::Layout::DN>(
+        reinterpret_cast<__cbuf__ uint16_t*>(Base),
+        reinterpret_cast<__gm__ uint16_t*>(scales), 160, pairs, 8, 1280);
+}
 #endif
 
 #if defined(__DAV_VEC__)
+__aicore__ inline void refresh_peers(int64_t handle, int rank, int peer) {
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
+    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 2 + rank, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 2 + peer, cache_line_t::SINGLE_CACHE_LINE);
+}
+
+__aicore__ inline void refresh_all_peers(int64_t handle) {
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
+    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 8, cache_line_t::SINGLE_CACHE_LINE);
+}
+
+template <class T>
+__aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int peer) {
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
+    int self = static_cast<int>(ctx[0]);
+    int64_t delta = ctx[2 + peer] - ctx[2 + self];
+    return local + delta / static_cast<int64_t>(sizeof(T));
+}
 template <uint16_t Flag, pipe_t Pipe = PIPE_MTE3>
 __aicore__ inline void aiv_signal() {
     static_assert(Flag < 16);

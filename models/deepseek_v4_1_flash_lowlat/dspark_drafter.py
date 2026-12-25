@@ -91,7 +91,7 @@ _DSPARK_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
 GROUP_DRAFT = FUSE_DSPARK_TP8 and MESH_DIRECT
 EMBED_WORKERS = 32 if GROUP_DRAFT else 36
 _DSPARK_GROUP = _DSPARK_KERNELS_DIR / "mega_dspark_group_tp8.cpp"
-_DSPARK_BIND = _DSPARK_KERNELS_DIR / "mega_dspark_bind_tp8.cpp"
+_DSPARK_BIND = _DSPARK_KERNELS_DIR / "mega_reuse_bind_tp8.cpp"
 DRAFT_GROUP_BYTES = DSPARK_ATTN_WORKSPACE_BYTES + DSPARK_DRAFT_LAYERS * 16 * 8 if GROUP_DRAFT else 1
 
 
@@ -115,6 +115,7 @@ def bind_draft_weights(
     shared_s3: pl.Tensor,
     workspace: pl.Out[pl.Tensor],
     banks: pl.Scalar[pl.INT32],
+    offset: pl.Scalar[pl.INT32],
 ):
     """Bind immutable expert weight bases for the three draft layers."""
     ...
@@ -170,11 +171,8 @@ _DSPARK_CTX_SOURCE = _DSPARK_KERNELS_DIR / "mega_dspark_context_kv_tp8.cpp"
 DSPARK_CTX_WS_BYTES = 551424
 
 
-_CTX_GROUP = _DSPARK_KERNELS_DIR / "mega_dspark_ctx_group_tp8.cpp"
-
-
 @pl.jit.extern(
-    core_type="mixed", aic_source=_CTX_GROUP, aiv_source=_CTX_GROUP,
+    core_type="mixed", aic_source=_DSPARK_CTX_SOURCE, aiv_source=_DSPARK_CTX_SOURCE,
     include_dirs=(pto_isa_include_dir(), C.DSPARK_INCLUDE_DIR),
 )
 def mega_dspark_ctx_group_tp8(
@@ -183,9 +181,12 @@ def mega_dspark_ctx_group_tp8(
     wkv: pl.Tensor,
     wkv_scale: pl.Tensor,
     main_norm_weight: pl.Tensor,
+    unused_in5: pl.Tensor,
+    unused_in6: pl.Tensor,
     ws: pl.InOut[pl.Tensor],
-    bank_size: pl.Scalar[pl.INT32],
     tokens: pl.Scalar[pl.INT32],
+    bank_size: pl.Scalar[pl.INT32],
+    mode: pl.Scalar[pl.INT32],
 ):
     """Project the three captured taps, normalize them and prepare all three layers' KV rows."""
     ...
@@ -201,7 +202,11 @@ def mega_dspark_ctx_aic_tp8(
     main_proj_scale: pl.Tensor,
     wkv: pl.Tensor,
     wkv_scale: pl.Tensor,
+    unused_in4: pl.Tensor,
+    unused_in5: pl.Tensor,
+    unused_in6: pl.Tensor,
     ws: pl.InOut[pl.Tensor],
+    tokens: pl.Scalar[pl.INT32],
     bank_size: pl.Scalar[pl.INT32],
     mode: pl.Scalar[pl.INT32],
 ):
@@ -604,7 +609,7 @@ def dspark_drafter(
                 ffn_norm_weight, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, gate_weight, correction_bias,
                 routed_w13, routed_w13_scale, routed_w2, routed_w2_scale,
                 shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
-                draft_workspace, DRAFT_WEIGHT_BANK_SIZE,
+                draft_workspace, DRAFT_WEIGHT_BANK_SIZE, DSPARK_ATTN_WORKSPACE_BYTES,
             )
     if FUSE_DSPARK_TP8 and DECODE_BATCH == 1:
         # Split pure-unit Path B: pure-AIC main_proj (32 Cubes) & 3-layer kv_proj (24 Cubes) overlap
@@ -625,14 +630,16 @@ def dspark_drafter(
         if GROUP_DRAFT:
             with pl.spmd(32, name_hint="dspark_ctx_group", deps=[proj_after], sync_start=True):
                 mega_dspark_ctx_group_tp8(
-                    main_proj_weight, main_proj_scale, wkv, wkv_scale, main_norm_weight,
-                    ctx_ws, bank_i32, ctx_tokens_i32,
+                    main_proj_weight, main_proj_scale, wkv, wkv_scale,
+                    main_norm_weight, main_norm_weight, main_norm_weight,
+                    ctx_ws, ctx_tokens_i32, bank_i32, 2,
                 )
         else:
             with pl.spmd(32, name_hint="dspark_ctx_main_proj", deps=[proj_after]):
                 mega_dspark_ctx_aic_tp8(
                     main_proj_weight, main_proj_scale, wkv, wkv_scale,
-                    ctx_ws, bank_i32, 0,
+                    main_norm_weight, main_norm_weight, main_norm_weight,
+                    ctx_ws, ctx_tokens_i32, bank_i32, 0,
                 )
             with pl.spmd(8, name_hint="dspark_ctx_rms_norm"):
                 mega_dspark_ctx_aiv_tp8(
@@ -643,7 +650,8 @@ def dspark_drafter(
             with pl.spmd(24, name_hint="dspark_ctx_kv_proj3"):
                 mega_dspark_ctx_aic_tp8(
                     main_proj_weight, main_proj_scale, wkv, wkv_scale,
-                    ctx_ws, bank_i32, 1,
+                    main_norm_weight, main_norm_weight, main_norm_weight,
+                    ctx_ws, ctx_tokens_i32, bank_i32, 1,
                 )
         with pl.spmd(24, name_hint="dspark_ctx_win_pub3"):
             mega_dspark_ctx_aiv_tp8(

@@ -20,6 +20,7 @@
 #include <pto/pto-inst.hpp>
 #include "tensor.h"
 #include "intrinsic.h"
+#include "mega_reuse_qkv_vf.hpp"
 
 using namespace pto;
 
@@ -320,20 +321,8 @@ __aicore__ inline T fresh(__gm__ T* ptr) {
     return *reinterpret_cast<volatile __gm__ T*>(ptr);
 }
 
-__aicore__ inline void refresh_peers(int64_t handle, int rank, int peer) {
-    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
-    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
-    dcci(ctx + 2 + rank, cache_line_t::SINGLE_CACHE_LINE);
-    dcci(ctx + 2 + peer, cache_line_t::SINGLE_CACHE_LINE);
-}
-
-template <class T>
-__aicore__ inline __gm__ T* peer_address(__gm__ T* local, int64_t handle, int peer) {
-    auto ctx = reinterpret_cast<__gm__ int64_t*>(handle);
-    int myRank = static_cast<int>(ctx[0]);
-    int64_t delta = ctx[2 + peer] - ctx[2 + myRank];
-    return local + delta / static_cast<int64_t>(sizeof(T));
-}
+using mega_sync::peer_address;
+using mega_sync::refresh_peers;
 
 // Collapse four FP32 HC streams into BF16 and widened FP32 (bit-exact with hc.py _hc_collapse_rows).
 template <class StreamsT, class PreT, class ColT, class F32T>
@@ -406,34 +395,12 @@ void rmsNormFoldedVF(typename OutT::TileDType __out__ out_arg, typename F32T::Ti
             vcmps_eq(slot, lane, static_cast<uint32_t>(chunk), all);
             vsel(partials, part, partials, slot);
         }
-        vector_f32 total, variance, one, reciprocal, root, product, factor, inverse;
-        vector_f32 negative, correction, error, half, zero;
+        vector_f32 total, variance, inverse;
         vcadd(total, partials, all, MODE_ZEROING);
         vdup(total, total, all, POS_LOWEST, MODE_ZEROING);
         vmuls(variance, total, 1.0f / 5120.0f, all, MODE_ZEROING);
         vadds(variance, variance, 1.0e-6f, all, MODE_ZEROING);
-        vbr(one, 1.0f);
-        vdiv(reciprocal, one, variance, all, MODE_ZEROING);
-        vsqrt(root, reciprocal, all, MODE_ZEROING);
-        vmuls(product, variance, -0.5f, all, MODE_ZEROING);
-        vmul(product, product, root, all, MODE_ZEROING);
-        vbr(factor, 1.5f);
-        vmula(factor, product, root, all, MODE_ZEROING);
-        vmul(inverse, root, factor, all, MODE_ZEROING);
-        vmuls(negative, variance, -1.0f, all, MODE_ZEROING);
-        vbr(correction, 1.0f);
-        vmula(correction, negative, reciprocal, all, MODE_ZEROING);
-        vmuls(negative, inverse, -1.0f, all, MODE_ZEROING);
-        error = reciprocal;
-        vmula(error, negative, inverse, all, MODE_ZEROING);
-        vmula(correction, variance, error, all, MODE_ZEROING);
-        vmul(correction, correction, inverse, all, MODE_ZEROING);
-        vbr(half, 0.5f);
-        vmula(inverse, correction, half, all, MODE_ZEROING);
-        MaskReg inf;
-        vcmps_eq(inf, (vector_u32&)variance, 0x7f800000u, all);
-        vbr(zero, 0.0f);
-        vsel(inverse, zero, inverse, inf);
+        windowInverse(inverse, variance, all);
 
         for (uint16_t c = 0; c < static_cast<uint16_t>(K / 64); ++c) {
             const uint32_t off = static_cast<uint32_t>(c) * 64u;
