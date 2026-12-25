@@ -332,7 +332,7 @@ def dspark_prepare_propose(
             pl.tile.write(an_elem, [0, 0], anchor_tok)
             pl.store(pl.set_validshape(an_elem, 1, 1), [0, req], flat_anchors)
     if draft_active_tokens > 0:
-        pack_x_hc(draft_token_ids, draft_embedding_weight, draft_x_hc)
+        pack_x_hc(draft_token_ids, draft_embedding_weight, draft_x_hc, decode=False)
     init_identity_pre_mix(draft_pre_mix)
     return proposal_active, anchor_tokens
 
@@ -509,7 +509,7 @@ def decode_prepare_verify(
                 pl.store(pl.set_validshape(pad_i32, 1, 1), [0, row], flat_taps)
                 pl.store(pad_w_indices, [row, 0], window_indices)
     if verify_active_tokens > 0:
-        pack_x_hc(padded_ids, target_embedding_weight, x_hc)
+        pack_x_hc(padded_ids, target_embedding_weight, x_hc, decode=True)
     init_identity_pre_mix(pre_mix)
     return active_widths
 

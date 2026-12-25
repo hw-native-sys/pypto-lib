@@ -109,7 +109,7 @@ def hc_sinkhorn(
     if one_token:
         blocks = 1
     workers = pl.max(1, pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count()))
-    with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
+    with pl.spmd(workers, name_hint="mhc_sinkhorn", allow_early_resolve=True) as ready:
         worker = pl.tile.get_block_idx()
         # An 8x8 tile contains the two independent 4x4 matrices on its diagonal.
         lanes = pl.tile.arange(0, [1, HC_PAD * HC_PAD], dtype=pl.INT32)
@@ -252,7 +252,7 @@ def hc_sinkhorn_decode(
     if one_token:
         blocks = 1
     workers = pl.max(1, pl.min(pl.min(blocks, SINKHORN_WORKER_TILE), pl.system.available_aiv_count()))
-    with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
+    with pl.spmd(workers, name_hint="mhc_sinkhorn", allow_early_resolve=True) as ready:
         worker = pl.tile.get_block_idx()
         # An 8x8 tile contains the two independent 4x4 matrices on its diagonal.
         lanes = pl.tile.arange(0, [1, HC_PAD * HC_PAD], dtype=pl.INT32)

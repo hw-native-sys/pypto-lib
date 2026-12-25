@@ -153,7 +153,7 @@ def _prepare_fdm_gate(
     """TP1 owns every row. Feed the same rounded BF16 values to FusedMoE and the FP32 gate."""
     weight = pl.reshape(norm_weight, [1, D])
     workers = pl.min(FDM_GATE_CAP, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="fdm_gate_cast"):
+    with pl.spmd(workers, name_hint="fdm_gate_cast", allow_early_resolve=True):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, FDM_GATE_CAP, workers):
             if row < local_tokens:
@@ -377,7 +377,7 @@ def _fused_moe_sublayer(
 
     # 5. Sum routed + shared outputs in FP32 and scatter back to interleaved TP positions.
     scatter_workers = pl.min(FDM_MAX_OWNED, pl.system.available_aiv_count())
-    with pl.spmd(scatter_workers, name_hint="fdm_add_scatter", deps=[released]):
+    with pl.spmd(scatter_workers, name_hint="fdm_add_scatter", deps=[released], allow_early_resolve=True):
         worker = pl.tile.get_block_idx()
         for row in pl.range(worker, FDM_MAX_OWNED, scatter_workers):
             if row < local_tokens:

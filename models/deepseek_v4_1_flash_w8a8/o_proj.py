@@ -63,13 +63,14 @@ def _combine_reference_panels(
     num_tokens: pl.Scalar[pl.INT32],
     columns: pl.constexpr,
     worker_cap: pl.constexpr,
+    decode: pl.constexpr,
 ):
     """Reproduce the four BF16 attention partials and their TP4 FP32 addition order."""
     tokens = pl.tensor.dim(output, 0)
     rows = pl.reshape(partials, [REFERENCE_TP * tokens, D])
     panel_count = num_tokens * (D // columns)
     workers = pl.max(1, pl.min(pl.min(panel_count, worker_cap), pl.system.available_aiv_count()))
-    with pl.spmd(workers, name_hint="combine_reference_partials"):
+    with pl.spmd(workers, name_hint="combine_reference_partials", allow_early_resolve=decode):
         worker = pl.tile.get_block_idx()
         for panel in pl.range(worker, panel_count, workers):
             row = panel // (D // columns)
@@ -88,7 +89,7 @@ def combine_reference_partials(
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
 ):
-    return _combine_reference_panels(partials, output, num_tokens, 256, 24)
+    return _combine_reference_panels(partials, output, num_tokens, 256, 24, decode=True)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -100,9 +101,9 @@ def combine_prefill_reference_partials(
     # Full rows amortize the four loads on A3. A short tail needs column
     # panels to distribute even a single row across vector workers.
     if num_tokens >= 16:
-        _combine_reference_panels(partials, output, num_tokens, D, 48)
+        _combine_reference_panels(partials, output, num_tokens, D, 48, decode=False)
     else:
-        combine_reference_partials(partials, output, num_tokens)
+        _combine_reference_panels(partials, output, num_tokens, 256, 24, decode=False)
     return output
 
 
@@ -328,7 +329,7 @@ def project_decode_groups(
     panels = O_LORA // O_A_N_TILE
     tiles = (num_tokens + 15) // 16 * LOCAL_O_GROUPS * panels
     workers = pl.max(1, pl.min(tiles, pl.system.available_cluster_count()))
-    with pl.spmd(workers, name_hint="decode_o_a_groups"):
+    with pl.spmd(workers, name_hint="decode_o_a_groups", allow_early_resolve=True):
         worker = pl.tile.get_block_idx()
         for tile in pl.range(worker, tiles, workers):
             row = tile // (LOCAL_O_GROUPS * panels) * 16
@@ -348,7 +349,9 @@ def project_decode_groups(
 
 def make_native_project_output(*, prefill, already_rotated):
     project_a = make_gemm_bf16_native(k_subtile=0, weight_k=O_GROUP_IN, weight_n=O_LORA)
-    project_b = make_gemm_bf16_native(k_subtile=0, weight_k=LOCAL_O_WIDTH, weight_n=D)
+    project_b = make_gemm_bf16_native(
+        k_subtile=0, weight_k=LOCAL_O_WIDTH, weight_n=D, early=not prefill and TP_SIZE == 1,
+    )
     prefill_a = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE, weight_k=O_GROUP_IN, weight_n=O_LORA)
     prefill_b = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE, weight_k=LOCAL_O_WIDTH, weight_n=D)
 
@@ -941,7 +944,7 @@ def decode_local_tp_post(
     panels = D // TP_COLUMNS
     tiles = tokens * panels
     workers = pl.min(tiles, pl.system.available_aiv_count())
-    with pl.spmd(workers, name_hint="decode_local_tp_post"):
+    with pl.spmd(workers, name_hint="decode_local_tp_post", allow_early_resolve=True):
         worker = pl.tile.get_block_idx()
         for tile in pl.range(worker, tiles, workers):
             row = tile // panels
