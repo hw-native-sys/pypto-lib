@@ -28,7 +28,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import Request
 
 from v41_batch_replay import run_replay_window
-from validate_v41_batch_replay import ReplayFixture
+from validate_v41_batch_replay import REFILL_WIDTHS, ReplayFixture
 
 
 class QueueTests(ReplayFixture):
@@ -46,10 +46,12 @@ class QueueTests(ReplayFixture):
         scheduler.max_model_len = 512
         scheduler.current_step = 0
         scheduler._inflight_prefills = set()
+        scheduler.structured_output_manager = SimpleNamespace(trim_spec_tokens=lambda req, ids: ids)
         for rid in self.ids:
             req = Request(rid, [3], SamplingParams(max_tokens=128, ignore_eos=True), None)
             req.append_output_token_ids(7)
             req.num_computed_tokens = 1
+            req.spec_token_ids = [-1] * (self.width - 1)
             scheduler.running.append(req)
         scheduler.requests = {req.request_id: req for req in scheduler.running}
         self.schedules = []
@@ -57,6 +59,7 @@ class QueueTests(ReplayFixture):
 
         def schedule(_throttle):
             batch = deepcopy(self.batch)
+            self.set_reservations(batch, [1 + len(req.spec_token_ids) for req in scheduler.running])
             batch.pending_structured_output_tokens = False
             batch.num_spec_tokens_to_schedule = self.width - 1
             batch.scheduled_cached_reqs.num_output_tokens = [
@@ -73,10 +76,11 @@ class QueueTests(ReplayFixture):
             self.assertEqual(output.req_ids, self.ids)
             self.received.append(output.sampled_token_ids)
             for req, tokens in zip(scheduler.running, output.sampled_token_ids, strict=True):
-                rejected = self.width - len(tokens)
+                reserved = batch.num_scheduled_tokens[req.request_id]
+                rejected = reserved - len(tokens)
                 req.num_computed_tokens -= rejected
                 req.num_output_placeholders -= rejected
-                req.num_in_flight_tokens -= self.width
+                req.num_in_flight_tokens -= reserved
                 _, stopped = scheduler._update_request_with_output(req, tokens)
                 self.assertFalse(stopped)
             return output.sampled_token_ids
@@ -144,6 +148,34 @@ class QueueTests(ReplayFixture):
 
     def test_normal_drain(self):
         self.check_window(5, 6, 128, 5, 5)
+
+    def test_refill_full_step_or_collective_drain(self):
+        for short_peer in (False, True):
+            with self.subTest(short_peer=short_peer):
+                self.stream.trace.clear()
+                core = self.make_core()
+                remaining = 6 if short_peer and dist.get_rank() else 8
+                window = self.open(
+                    group=dist.group.WORLD,
+                    first_widths=REFILL_WIDTHS,
+                    device_remaining=(remaining, 32, 32, 32, 32),
+                )
+                delivered = []
+                core.scheduler.update_draft_token_ids(window.take_draft_token_ids())
+                run_replay_window(core, window, max_steps=5, deliver=delivered.append, handoff=Mock())
+                self.assertEqual(
+                    [b.total_num_scheduled_tokens for b in self.schedules], [25] if short_peer else [25, 30]
+                )
+                self.assertEqual(delivered, self.received)
+                self.assertEqual(delivered[0][-1], [40])
+                if not short_peer:
+                    self.assertEqual(
+                        self.schedules[1].scheduled_cached_reqs.num_output_tokens, [7, 7, 7, 7, 2]
+                    )
+                    self.assertEqual(self.stream.trace[:4], ["replay", "record", "replay", "record"])
+                    self.assertEqual(delivered[1][-1], list(range(140, 146)))
+                self.assertTrue(window.closed and not window.failed)
+                self.assertTrue(all(r.num_output_placeholders == 0 for r in core.scheduler.running))
 
     def test_four_token_drain(self):
         self.check_window(8, 4, 128, 5, 5)
