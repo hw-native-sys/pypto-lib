@@ -2528,6 +2528,7 @@ def l2_engram(
 ):
     """Run both Engram layers through the full device path."""
     tokens = pl.tensor.dim(x, 1)
+    pl.system.set_outer_calendar_hash(tokens)
     kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     kv1 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     engram_dual_project(
@@ -2550,6 +2551,7 @@ def l2_engram_two_bank(
 ):
     """Run both Engram layers with distinct two-bank weights and scales."""
     tokens = pl.tensor.dim(x, 1)
+    pl.system.set_outer_calendar_hash(tokens)
     kv0 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     kv1 = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
     engram_dual_project(
@@ -2608,6 +2610,7 @@ def l2_engram_prefill(
 ):
     """Exercise the in-place prefill path including the masked gate and padding."""
     active = pl.tensor.dim(x, 1) - TEST_PREFILL_PAD
+    pl.system.set_outer_calendar_hash(active)
     for layer in pl.range(2):
         residual = x[layer]
         engram(
@@ -2644,6 +2647,7 @@ def l2_initialize_engram(
     table: pl.InOut[pld.DistributedTensor[[2 * TEST_SHARD_ROWS, ENGRAM_ROW_BYTES], pl.UINT8]],
 ):
     """Populate the Device lookup fixture before any rank gathers from it."""
+    pl.system.set_outer_calendar_hash(0)
     with pl.spmd(pl.system.available_aiv_count()):
         worker = pl.tile.get_block_idx()
         workers = pl.tile.get_block_num()
