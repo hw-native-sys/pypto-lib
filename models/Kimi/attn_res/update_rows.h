@@ -100,9 +100,9 @@ __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* n
     asc_duplicate_scalar(ss0, 0.0f, mask);
     asc_duplicate_scalar(ss1, 0.0f, mask);
 
-    // Issue independent loads and divisions for four vectors at a time.
-    // Keep two independent square sums for the rounded BF16 mixture.
-    constexpr uint32_t vectors = 4;
+    // Two vectors keep the corrected quotient loop small and preserve the
+    // even and odd square sums. Use four to overlap independent divisions.
+    constexpr uint32_t vectors = SingleToken ? 2 : 4;
     static_assert(D % (vectors * VL) == 0);
     for (uint32_t i = 0; i < D; i += vectors * VL) {
         vector_float x[vectors], o[vectors];
@@ -327,7 +327,7 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
     }
 }
 
-template <bool InBlock, bool Initialize = false>
+template <bool InBlock, bool Initialize = false, bool SingleToken = false>
 __aicore__ inline void update_rows(TaskArgs args) {
     // The A5 graph executor calls init_incore_registers before dispatch.
     // Regular Update leaves CTRL unchanged and keeps both pipe barriers.
@@ -350,7 +350,11 @@ __aicore__ inline void update_rows(TaskArgs args) {
     constexpr uint32_t stream_rows = 2048;
     // Favor the one-row case in the block without changing standalone scheduling.
     const bool single = total <= worker_count(args);
-    if (InBlock ? __builtin_expect(single, true) : single) {
+    if constexpr (SingleToken) {
+        // The direct launch already checked the row count on the host.
+        static_assert(InBlock && !Initialize);
+        update_range<InBlock, RowSchedule::Single, Initialize>(args, 1);
+    } else if (InBlock ? __builtin_expect(single, true) : single) {
         update_range<InBlock, RowSchedule::Single, Initialize>(args, total);
     } else if (total >= stream_rows) {
         update_range<InBlock, RowSchedule::Streaming, Initialize>(args, total);

@@ -40,6 +40,10 @@ extern "C" __global__ __vector__ void kimi_output(DirectArgs args) {
     output_rows(args);
 }
 
+extern "C" __global__ __vector__ void kimi_update_one(DirectArgs args) {
+    update_rows</*InBlock=*/true, /*Initialize=*/false, /*SingleToken=*/true>(args);
+}
+
 extern "C" void run_prepare(void* stream, int workers, const DirectArgs* args) {
     kimi_prepare<<<workers, nullptr, stream>>>(*args);
 }
@@ -47,6 +51,8 @@ extern "C" void run_prepare(void* stream, int workers, const DirectArgs* args) {
 extern "C" void run_update(void* stream, int workers, const DirectArgs* args, bool first) {
     if (first) {
         kimi_initial_update<<<workers, nullptr, stream>>>(*args);
+    } else if (args->rows == 1) {
+        kimi_update_one<<<workers, nullptr, stream>>>(*args);
     } else {
         kimi_update<<<workers, nullptr, stream>>>(*args);
     }
