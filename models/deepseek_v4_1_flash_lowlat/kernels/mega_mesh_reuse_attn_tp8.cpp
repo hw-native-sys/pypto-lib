@@ -8,6 +8,7 @@
 // -----------------------------------------------------------------------------------------------------------
 // TP8 MoE mesh, HC update and reuse attention through the O-B partial.
 #include "dspark_width.hpp"
+#include "mega_hc_scale.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
 
@@ -179,7 +180,7 @@ __aicore__ inline void load_qb_activation(Args args, int block, Mat<16, 1280>& x
 
 // Early K1024 activation split for K=5120 WQA/WKV (matches pure-asc-k7 90b9eff).
 __aicore__ inline void load_activation_split_5120(Mat<16, 5120>& a, ScaleA<5120>& sa, __gm__ F8* x,
-                                                  __gm__ E8* scales, bool scales_first) {
+                                                  __gm__ E8* scales, bool scales_first, bool row_scales) {
     TASSIGN(a, R_QKV_X_BASE);
     TASSIGN(sa, R_QKV_SX_BASE);
     Tile<TileType::Mat, F8, 16, 1024, BLayout::ColMajor, 8, 1024, SLayout::RowMajor, 512> lead;
@@ -191,7 +192,11 @@ __aicore__ inline void load_activation_split_5120(Mat<16, 5120>& a, ScaleA<5120>
     Scale<16, 160, Layout::MX_A_ZZ> gs(scales);
     if (!scales_first)
         TLOAD(lead, x0);
-    TLOAD(sa, gs);
+    if (row_scales) {
+        load_hc_row_scales<R_QKV_SX_BASE>(scales);
+    } else {
+        TLOAD(sa, gs);
+    }
     if (scales_first)
         TLOAD(lead, x0);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
@@ -323,7 +328,8 @@ __aicore__ inline void cube_layer(Args args, int block) {
         mega_sync::aic_wait_aiv0<L_NORM_READY, PIPE_MTE2>();
         Mat<16, 5120> x;
         ScaleA<5120> sx;
-        load_activation_split_5120(x, sx, data<F8>(args, X), data<E8>(args, SX), (block & 1) != 0);
+        const bool row_scales = direct_hc(args, static_cast<int>(args[EPOCH]));
+        load_activation_split_5120(x, sx, data<F8>(args, X), data<E8>(args, SX), (block & 1) != 0, row_scales);
         Acc<64> acc;
         project_wqa_split(x, w, sw, acc);
         mega_sync::aic_signal_both<L_RAW_L1_FREE, PIPE_MTE1>();
@@ -525,7 +531,7 @@ __aicore__ inline void cube_layer(Args args, int block) {
     attn_v2::load_group<1024, 1, C_LATENT_HI, 16>(data<F8>(args, QUANT), data<E8>(args, SCALES_B));
     Acc<160> acc;
     attn_v2::project_resident<1024, 128, 160, true>(x, sx, wb, sb, acc);
-    ND<BF, 16, 160, 5120> out(data<BF>(args, OUT) + block * 160);
+    ND<BF, 16, 160, 5120> out(hc_output(args) + block * 160);
     TSTORE(out, acc);
     set_ctrl(saved);
 }
@@ -840,7 +846,7 @@ __aicore__ inline void vector_layer(Args args, int block) {
     // Phase 0. Mesh AllReduce + HC update + RMSNorm/Quant (signals L_RESIDUAL_READY & L_NORM_READY to all 32 Cubes).
     auto* mix = data<float>(args, MOE_MIX);
     mesh_normalize_tickets<0, 32, 0, 32, L_RESIDUAL_READY, L_NORM_READY>(
-        args, v, 8, mix, mix + 64, mix + 128);
+        args, v, 8, mix, mix + 64, mix + 128, nullptr, true);
     // Drain prior normalize() UB stores/reads before front reuses UB.
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
     wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
@@ -1357,7 +1363,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     }
     reuse_cube_fallback(args, worker, active);
     if constexpr (dspark::WIDTH == 7)
-        cube<8, true>(args, worker, 32, 2, data<float>(args, PARTS));
+        cube<8, true>(args, worker, 32, 2, data<float>(args, PARTS), hc_output(args));
     else
         cube<8, true>(args, worker, 32, 2);
 #elif defined(__DAV_VEC__)

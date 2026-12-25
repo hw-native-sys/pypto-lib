@@ -525,6 +525,35 @@ __aicore__ inline void prepare_greedy_mailboxes(Args args, int worker, int rank)
     dsb(DSB_DDR);
 }
 
+// Ordered FP32 magnitude in the high word, smaller token first on ties.
+// Both signed zeros have the same score. The low word omits the ready bit.
+__aicore__ inline uint64_t greedy_key(uint64_t pair) {
+    uint32_t bits = static_cast<uint32_t>(pair >> 32);
+    if (bits == 0x80000000u)
+        bits = 0;
+    const uint32_t flip = (0u - (bits >> 31)) | 0x80000000u;
+    return (static_cast<uint64_t>(bits ^ flip) << 32) | (~static_cast<uint32_t>(pair) & ~GREEDY_VALID_BIT);
+}
+
+__aicore__ inline uint32_t greedy_winner(__gm__ uint64_t* slots, int rank, uint64_t local) {
+    constexpr int stride = SLOT_BYTES / sizeof(uint64_t);
+    uint64_t words[TP - 1];
+#pragma unroll
+    for (int i = 0; i < TP - 1; ++i)
+        words[i] = ld_dev(slots + (rank ^ (i + 1)) * stride, 0);
+
+    uint64_t best = greedy_key(local);
+#pragma unroll
+    for (int i = 0; i < TP - 1; ++i) {
+        uint64_t word = words[i];
+        while (!(word & GREEDY_VALID_BIT))
+            word = ld_dev(slots + (rank ^ (i + 1)) * stride, 0);
+        const uint64_t candidate = greedy_key(word);
+        best = candidate > best ? candidate : best;
+    }
+    return ~static_cast<uint32_t>(best) & ~GREEDY_VALID_BIT;
+}
+
 // One tagged score per step. The first send consumes the receiver's grant.
 __aicore__ inline void exchange_and_reduce_max_greedy(Args args, __gm__ Scratch* scratch, int id, int rank, int step) {
     if (id >= TP)
@@ -555,26 +584,11 @@ __aicore__ inline void exchange_and_reduce_max_greedy(Args args, __gm__ Scratch*
         st_dev(tagged, remote_slot, 0);
         dsb(DSB_DDR);
     } else {
-        float best_val = __builtin_bit_cast(float, local_score_bits);
-        int32_t best_tok = static_cast<int32_t>(local_tok);
-        for (int p = 0; p < TP; ++p) {
-            if (p == rank)
-                continue;
-            auto slot = reinterpret_cast<__gm__ uint64_t*>(mailbox(args, MAX_MAILBOX_BASE, step, p));
-            uint64_t raw = 0;
-            while (((raw = ld_dev(slot, 0)) & static_cast<uint64_t>(GREEDY_VALID_BIT)) == 0) {}
-            st_dev(uint64_t{0}, slot, 0);
-            float val = high_float(raw);
-            int32_t tok = static_cast<int32_t>(raw & ~uint64_t(GREEDY_VALID_BIT));
-            if (val > best_val || (val == best_val && tok < best_tok)) {
-                best_val = val;
-                best_tok = tok;
-            }
-        }
-        st_dev(__builtin_bit_cast(uint32_t, best_val),
-               reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step].maximum), 0);
-        st_dev(static_cast<uint32_t>(best_tok),
-               reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step].token), 0);
+        auto slots = reinterpret_cast<__gm__ uint64_t*>(mailbox(args, MAX_MAILBOX_BASE, step, 0));
+        const uint64_t local = (static_cast<uint64_t>(local_score_bits) << 32) | local_tok;
+        const uint32_t token = greedy_winner(slots, rank, local);
+        // The next invocation clears all seven step-private slots before granting reuse.
+        st_dev(token, reinterpret_cast<__gm__ uint32_t*>(&scratch->selected[step].token), 0);
         dsb(DSB_DDR);
     }
 }
@@ -1033,7 +1047,7 @@ __aicore__ inline void propose(Args args, int worker, int lane, int rank, float 
                 }
             }
         } else {
-            // Greedy mode: lane 0 worker == TP - 1 wrote selected[step] via st_dev and cleared peer slots;
+            // Greedy mode: lane 0 worker == TP - 1 published the selected token.
             // confidence(step) ran overlapped on lane 1 during score_panel/exchange!
             const bool forward_cube = lane == 0 && step + 1 < STEPS;
             const bool wrote_scalar = (lane == 0 && worker == TP - 1) ||

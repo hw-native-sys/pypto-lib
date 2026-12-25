@@ -35,7 +35,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_mask_norm();
     set_vector_mask(-1, -1);
     wait_intra_block(PIPE_MTE3, 14);
-    activate(args, worker, workers, used, w13, y, out);
+    activate(args, worker, workers, used, w13, y, out, data<bfloat16_t>(args, OUT));
 #endif
     pipe_barrier(PIPE_ALL);
 }

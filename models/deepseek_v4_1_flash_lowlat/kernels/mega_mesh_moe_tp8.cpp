@@ -203,6 +203,7 @@ __aicore__ inline bool cube_prolog(Args args, int worker, int active, int slots)
     TASSIGN(acc, 0);
     Mat<16, 5120> x;
     ScaleA<5120> sx;
+    const bool row_scales = active == 8 && direct_hc(args, static_cast<int>(args[EPOCH]));
 
     // Non-producers pre-arrive independent AIC FFTS cohorts upfront so Gate, Shared W13 and HC
     // release their downstream AIV consumers independently without full-chip barriers.
@@ -226,7 +227,7 @@ __aicore__ inline bool cube_prolog(Args args, int worker, int active, int slots)
             wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         }
         mega_sync::aic_wait_aiv0<MOE_LOCAL_NORM_READY, PIPE_MTE2>();
-        load_x(args, x, sx);
+        load_x(args, x, sx, row_scales);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         load_a_packet(x, sx, 0);
@@ -243,7 +244,7 @@ __aicore__ inline bool cube_prolog(Args args, int worker, int active, int slots)
         // Forward Gate completion on PIPE_FIX concurrently with Shared W13 MTE2/MTE1/M.
         mega_sync::aic_forward_to_aiv<MOE_AIC_GATE_DONE, MOE_LOCAL_GATE_READY, true, false>();
         mega_sync::aic_wait_aiv0<MOE_LOCAL_NORM_READY, PIPE_MTE2>();
-        load_x<SHARED_X_TMP>(args, x, sx);
+        load_x<SHARED_X_TMP>(args, x, sx, row_scales);
         if (panel % 5 == 4)
             shared_project<32>(args, panel, x, sx);
         else
@@ -253,7 +254,7 @@ __aicore__ inline bool cube_prolog(Args args, int worker, int active, int slots)
         // SHARED_X_TMP overlaps X_BASE; retire MTE1 reads before loading routed X.
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-        load_x(args, x, sx);
+        load_x(args, x, sx, row_scales);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         load_a_packet(x, sx, 0);
@@ -284,7 +285,7 @@ __aicore__ inline bool cube_prolog(Args args, int worker, int active, int slots)
             set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
             wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         }
-        load_x(args, x, sx);
+        load_x(args, x, sx, row_scales);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         load_a_packet(x, sx, 0);
@@ -295,7 +296,7 @@ __aicore__ inline bool cube_prolog(Args args, int worker, int active, int slots)
         }
     } else if (worker < 32) {
         mega_sync::aic_wait_aiv0<MOE_LOCAL_NORM_READY, PIPE_MTE2>();
-        load_x(args, x, sx);
+        load_x(args, x, sx, row_scales);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID7);
         load_a_packet(x, sx, 0);
@@ -439,7 +440,7 @@ __aicore__ inline bool vector_prolog(Args args, int worker, int active, int slot
         mesh_normalize_tickets<22, 26, 0, 32, MOE_LOCAL_RESIDUAL_READY, MOE_LOCAL_NORM_READY,
                                MOE_AIV_BF16_NORM_DONE, MOE_LOCAL_BF16_NORM_READY, 12>(
             args, v, active, data<float>(args, ATTN_PRE), data<float>(args, ATTN_POST),
-            data<float>(args, ATTN_COMB), data<BF>(args, NORMALIZED));
+            data<float>(args, ATTN_COMB), data<BF>(args, NORMALIZED), true);
     } else {
         mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
         mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_MTE3>();
@@ -557,7 +558,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     project(args, worker, workers, used, w13, y, out, preloaded, preloaded, s13_preloaded);
 #elif defined(__DAV_VEC__)
     wait_intra_block(PIPE_MTE3, 14);
-    activate(args, worker, workers, used, w13, y, out, active, w13_preloaded);
+    activate(args, worker, workers, used, w13, y, out, hc_output(args), active, w13_preloaded);
 #endif
     pipe_barrier(PIPE_ALL);
 }

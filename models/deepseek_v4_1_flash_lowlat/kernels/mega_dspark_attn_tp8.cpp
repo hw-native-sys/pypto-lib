@@ -1555,7 +1555,7 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
         x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B), (worker & 1) != 0);
     Acc<160> acc;
     project_resident<1024, 128, 160>(x, sx, wb, sb, acc);
-    ND<BF, 16, 160, 5120> out(data<BF>(args, OUT) + worker * 160);
+    ND<BF, 16, 160, 5120> out(hc_output(args) + worker * 160);
     TSTORE(out, acc);
     if (worker < 28)
         mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, DSPARK_LOCAL_HC_READY, true, true>();

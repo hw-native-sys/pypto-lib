@@ -21,7 +21,7 @@ if __name__ == "__main__" and not __package__:
 import pypto.language as pl
 import pypto.language.distributed as pld
 
-from .config import D, DRAFT_T, FLASH, T, T_PAD, TP_SIZE
+from .config import D, DECODE_BATCH, DRAFT_T, FLASH, N_EXPERTS, ROUTED_NZ, STATE_CAPACITY, T, T_PAD, TP_SIZE
 from .hc import (
     HC_COL_TILE, HC_PARTIAL_STRIDE, NORM_EPS, ZERO_INV_RMS, golden_hc_head_norm, golden_hc_post,
     hc_norm_quant_from_collapsed, hc_post_tile_collapse,
@@ -29,7 +29,10 @@ from .hc import (
 from .quant import _quantize_mxfp8_activation, golden_mx_a_codes
 
 HC_MULT = FLASH.hc_mult
-MESH_WINDOW_ROWS = 2 * TP_SIZE * T_PAD
+# Two embedding banks, two padded banks per HC exchange and one block of generation words.
+MESH_DIRECT = ROUTED_NZ and TP_SIZE == 8 and T == 8 and N_EXPERTS == 384 and DECODE_BATCH == 1 and STATE_CAPACITY == 8
+MESH_BANKS = 2 * TP_SIZE + (2 * 88 + 1 if MESH_DIRECT else 0)
+MESH_WINDOW_ROWS = MESH_BANKS * T_PAD
 MESH_CHUNK_COLS = 2560
 MESH_ROW_GROUPS = T // 2
 # Each data bank has one completion counter per pair of active rows.
@@ -92,7 +95,7 @@ def _mesh_sum(partial: pl.Tensor, window: pld.DistributedTensor, rank: pl.Scalar
               lane: pl.Scalar[pl.INDEX], t: pl.Scalar[pl.INDEX], d0: pl.Scalar[pl.INDEX], rows: pl.constexpr,
               width: pl.constexpr, valid_rows: pl.Scalar[pl.INDEX]):
     # Gather all rank strips together. The local rank never sends to itself.
-    banks = pl.tensor.view(window, [2 * TP_SIZE, T_PAD, D])
+    banks = pl.tensor.view(window, [MESH_BANKS, T_PAD, D])
     strips = pl.load(banks, [lane // T_PAD, t, d0], [TP_SIZE, rows, width], target_memory=pl.Mem.Vec)
     packed = pl.reshape(strips, [TP_SIZE * rows, width])
     local = pl.load(partial, [t, d0], [rows, width], target_memory=pl.Mem.Vec)
@@ -156,7 +159,7 @@ def _mesh_hc_pair(
     output = pl.tile.create([2 * HC_MULT * width], dtype=pl.FP32, target_memory=pl.Mem.Vec)
     local = pl.load(partial_bf16, [start, d0], [2, width], target_memory=pl.Mem.Vec)
     _mesh_wait(mesh_signal, epoch, start // 2)
-    banks = pl.tensor.view(mesh_window, [2 * TP_SIZE, T_PAD, D])
+    banks = pl.tensor.view(mesh_window, [MESH_BANKS, T_PAD, D])
     strips = pl.load(banks, [lane // T_PAD, start, d0], [TP_SIZE, 2, width], target_memory=pl.Mem.Vec)
     packed = pl.reshape(strips, [TP_SIZE * 2, width])
     packed = pl.tile.assemble(packed, local, [pl.cast(rank, pl.INDEX) * 2, 0])

@@ -10,6 +10,7 @@
 
 // The three entry points supply their argument indices and FP8 payload offsets.
 #include "dspark_width.hpp"
+#include "mega_hc_scale.hpp"
 #include "mega_sync.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
@@ -112,6 +113,14 @@ __aicore__ inline int w13_panel_order(int job, int used) {
         const int full = 4 * used;
         const int first = clusters + w13_jobs(used) % clusters;
         if (first + twins <= full) {
+            // Complete the first six experts in wave zero without moving
+            // preloaded jobs 0..23. Jobs 29..31 trade with the first three twins.
+            if (used >= 16) {
+                if (job >= 29 && job < 32)
+                    return full + job - 29;
+                if (job >= first && job < first + 3)
+                    return 29 + job - first;
+            }
             if (job >= full)
                 return first + job - full;
             if (job >= first && job < first + twins)
@@ -119,6 +128,12 @@ __aicore__ inline int w13_panel_order(int job, int used) {
         }
     }
     return job;
+}
+
+// All workers consume the first gate result during their second job.
+__aicore__ inline bool split_y_release(int used, int workers) {
+    static_assert(W2_DEPTH == 6 && W2_BANKS == W2_DEPTH);
+    return PACK_W2 && workers == 32 && used >= 16;
 }
 
 __aicore__ inline int full_w13_panel(Args args, int job) {
@@ -135,13 +150,14 @@ __aicore__ inline void twin_w13_panels(Args args, int job, int used, int& p0, in
 }
 
 // Fine-grained FFTS and intra-cluster ticket map for routed/shared MoE kernels.
-// AIV FFTS [0..6] (0..2 owned by mega_hc_mesh.hpp), AIC FFTS [0..2].
+// AIV FFTS [0..8] (0..2 owned by mega_hc_mesh.hpp), AIC FFTS [0..2].
 // Intra-block [0..7] owned by W13Pipe/YPipe/W2Pipe/OutPipe; [8..15] (+16 for AIV1) used below.
 constexpr uint16_t MOE_AIV_ROUTE_DONE = 3;
 constexpr uint16_t MOE_AIV_PLAN_DONE = 4;
 constexpr uint16_t MOE_AIV_SHARED_X_DONE = 5;
 constexpr uint16_t MOE_AIV_W13_Y_DONE = 6;
 constexpr uint16_t MOE_AIV_BF16_NORM_DONE = 7;
+constexpr uint16_t MOE_AIV_Y_PREFIX = 8;
 constexpr uint16_t MOE_AIC_GATE_DONE = 0;
 constexpr uint16_t MOE_AIC_SHARED_DONE = 1;
 constexpr uint16_t MOE_AIC_HC_DONE = 2;
@@ -155,6 +171,7 @@ constexpr int MOE_LOCAL_PLAN_READY = 11;    // V0 -> C (all 32 clusters)
 constexpr int MOE_LOCAL_HC_READY = 11;      // C -> V1 (all 32 clusters, +16 on C)
 constexpr int MOE_LOCAL_SHARED_X_READY = 12; // V0 -> C (all 32 clusters)
 constexpr int MOE_LOCAL_W13_L1_FREE = 13;   // C -> V0 & V1 (all 32 clusters, 13 & 29)
+constexpr int MOE_LOCAL_Y_REMAINDER = 10; // V0 -> C after ROUTE_READY has retired
 constexpr int MOE_LOCAL_Y_READY = 15;       // V0 -> C (all 32 clusters)
 static_assert(MOE_AIV_ROUTE_DONE > mega_sync::AIV_NORM_DONE && MOE_AIV_BF16_NORM_DONE < 16);
 static_assert(MOE_LOCAL_RESIDUAL_READY >= 8 && MOE_LOCAL_Y_READY < 16);
@@ -299,7 +316,7 @@ __aicore__ inline void w2_half(W2Left& a, W2LeftScale& sa, Mat<320, 160>& w, Sca
 }
 
 template <int Base = X_BASE>
-__aicore__ inline void load_x(Args args, Mat<16, 5120>& x, ScaleA<5120>& sx) {
+__aicore__ inline void load_x(Args args, Mat<16, 5120>& x, ScaleA<5120>& sx, bool row_scales = false) {
     TASSIGN(x, Base);
     TASSIGN(sx, Base + 16 * 5120);
     // Match W2's eight-row transfer while preserving the 16-row NZ pitch in L1.
@@ -308,7 +325,11 @@ __aicore__ inline void load_x(Args args, Mat<16, 5120>& x, ScaleA<5120>& sx) {
     ND<F8, OUT_ROWS, 5120> gx(data<F8>(args, X));
     Scale<16, 160, Layout::MX_A_ZZ> gsx(data<E8>(args, SX));
     TLOAD(live, gx);
-    TLOAD(sx, gsx);
+    if (row_scales) {
+        load_hc_row_scales<Base + 16 * 5120>(data<E8>(args, SX));
+    } else {
+        TLOAD(sx, gsx);
+    }
 }
 
 __aicore__ inline void load_s13_quarter(__gm__ E8* src, int dst) {
@@ -411,6 +432,7 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
     set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
     set_flag(PIPE_FIX, PIPE_M, EVENT_ID1);
     const int total_jobs = w13_jobs(used);
+    const bool split_y = split_y_release(used, workers);
     if (worker < total_jobs) {
         if (!x_preloaded) {
             load_x(args, x, sx);
@@ -546,6 +568,8 @@ __aicore__ inline void project(Args args, int worker, int workers, int used, W13
             if (slot >= 0 && slot + W2_BANKS < used) {
                 set_flag(PIPE_MTE1, PIPE_MTE2, input_ev);
                 wait_flag(PIPE_MTE1, PIPE_MTE2, input_ev);
+                if (split_y && slot == 0)
+                    mega_sync::aic_wait_aiv0<MOE_LOCAL_Y_REMAINDER, PIPE_MTE2>();
                 load_w2_inputs(args, panel, slot + W2_BANKS);
             }
             // DualModeSplitM sends the first PER_LANE valid rows to lane 0 and the rest to lane 1.
@@ -802,7 +826,8 @@ template <int R>
 __aicore__ inline void sinkhorn(Args args, int start);
 
 __aicore__ inline void activate(Args args, int worker, int workers, int used, W13Pipe& w13, YPipe& y,
-                                OutPipe& out, int active = 16, bool w13_preloaded = false) {
+                                OutPipe& out, __gm__ bfloat16_t* output, int active = 16,
+                                bool w13_preloaded = false) {
     int lane = get_sub_block_id(args);
     int live_rows = lane == 0 ? (active < PER_LANE ? active : PER_LANE)
                               : (active > PER_LANE ? (active - PER_LANE < PER_LANE ? active - PER_LANE : PER_LANE) : 0);
@@ -817,6 +842,9 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
     }
     set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
     const int total_jobs = w13_jobs(used);
+    const bool split_y = split_y_release(used, workers);
+    if (split_y && lane == 1)
+        mega_sync::aiv_signal<MOE_AIV_Y_PREFIX>();
     if (worker < total_jobs) {
         __gm__ uint8_t *base0, *base1;
         bool twin;
@@ -843,8 +871,11 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
                 else if (next_job < total_jobs)
                     fetch_w13(next_base0, next_base1, g + RAW_SLOTS - W13_GROUPS, global_g % RAW_SLOTS, next_twin);
                 // Keep the Cube fed before consuming the previous job on lane zero.
-                if (g == RAW_SLOTS - 1 && lane == 0 && job >= workers)
+                if (g == RAW_SLOTS - 1 && lane == 0 && job >= workers) {
                     finish_gate(args, job - workers, used, y, active);
+                    if (split_y && iter == 1)
+                        mega_sync::aiv_signal<MOE_AIV_Y_PREFIX>();
+                }
             }
             base0 = next_base0;
             base1 = next_base1;
@@ -897,7 +928,10 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
         mega_sync::aiv_signal<MOE_AIV_W13_Y_DONE>();
     }
     // One-way AIV -> AIC Y/SY publication without stalling AIVs on Shared W2.
-    mega_sync::aiv_forward_to_aic<MOE_AIV_W13_Y_DONE, MOE_LOCAL_Y_READY>(lane == 0);
+    if (split_y)
+        mega_sync::aiv_forward_to_aic<MOE_AIV_Y_PREFIX, MOE_LOCAL_Y_READY>(lane == 0);
+    else
+        mega_sync::aiv_forward_to_aic<MOE_AIV_W13_Y_DONE, MOE_LOCAL_Y_READY>(lane == 0);
     // Wait only for this cluster's own W13 L1 release before writing W2 tails / W2Pipe into L1.
     wait_intra_block(PIPE_MTE3, MOE_LOCAL_W13_L1_FREE);
     if (lane == 1 && worker < 32 && used > 0)
@@ -932,6 +966,9 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
                     feed_w2<160>(args, w2, panel, i, used);
                 else
                     feed_w2<128>(args, w2, panel, i, used);
+                // Retire the full-store ticket before the first W2 free-credit wait.
+                if (split_y && i == W2_DEPTH - 1)
+                    mega_sync::aiv_forward_to_aic<MOE_AIV_W13_Y_DONE, MOE_LOCAL_Y_REMAINDER>(lane == 0);
             }
             int slot = i - OUT_DEPTH;
             if (slot < -1)
@@ -984,7 +1021,7 @@ __aicore__ inline void activate(Args args, int worker, int workers, int used, W1
             TCVT(rounded, sum, RoundMode::CAST_RINT, SaturationMode::OFF);
         set_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID4);
-        ND<bfloat16_t, PER_LANE, 160, 5120> gm(data<bfloat16_t>(args, OUT) + lane * PER_LANE * 5120 + panel * 160);
+        ND<bfloat16_t, PER_LANE, 160, 5120> gm(output + lane * PER_LANE * 5120 + panel * 160);
         TSTORE(gm, rounded);
         set_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);
         wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID4);

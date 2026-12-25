@@ -12,7 +12,7 @@
 
 #if defined(__DAV_VEC__)
 namespace pto {
-template <class Strips, class Streams, class Mix, class Matrix, class Pair>
+template <class Strips, class Streams, class Mix, class Matrix, class Pair, bool Horizontal = false>
 __tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)
 void meshHcPairVF(typename Streams::TileDType __out__ hidden, typename Pair::TileDType __out__ collapsed,
                   typename Matrix::TileDType __out__ sums, typename Strips::TileDType __in__ strips,
@@ -49,30 +49,32 @@ void meshHcPairVF(typename Streams::TileDType __out__ hidden, typename Pair::Til
                 vcvt(rounded, total, all, ROUND_R, RS_DISABLE, PART_EVEN);
                 vcvt(attention, rounded, all, PART_EVEN);
 
-                uint32_t base = row * 1024 + segment * 64;
+                constexpr int stream = Horizontal ? Pair::Rows * 256 : 256;
+                uint32_t base = Horizontal ? off : row * 1024 + segment * 64;
+                uint32_t token = Horizontal ? 0 : row;
                 vector_f32 r0, r1, r2, r3, combined;
                 vlds(r0, x, base, NORM);
-                vlds(r1, x, base + 256, NORM);
-                vlds(r2, x, base + 512, NORM);
-                vlds(r3, x, base + 768, NORM);
+                vlds(r1, x, base + stream, NORM);
+                vlds(r2, x, base + 2 * stream, NORM);
+                vlds(r3, x, base + 3 * stream, NORM);
                 vbr(combined, 0.0f);
 #pragma unroll
                 for (uint16_t h = 0; h < 4; ++h) {
                     vector_f32 gain, c0, c1, c2, c3, value, weight, product;
-                    vlds(gain, p, row * 8 + h, BRC_B32);
-                    vlds(c0, c, row * 16 + h, BRC_B32);
-                    vlds(c1, c, row * 16 + 4 + h, BRC_B32);
-                    vlds(c2, c, row * 16 + 8 + h, BRC_B32);
-                    vlds(c3, c, row * 16 + 12 + h, BRC_B32);
+                    vlds(gain, p, token * 8 + h, BRC_B32);
+                    vlds(c0, c, token * 16 + h, BRC_B32);
+                    vlds(c1, c, token * 16 + 4 + h, BRC_B32);
+                    vlds(c2, c, token * 16 + 8 + h, BRC_B32);
+                    vlds(c3, c, token * 16 + 12 + h, BRC_B32);
                     vmul(value, attention, gain, all, MODE_ZEROING);
                     vmula(value, r0, c0, all, MODE_ZEROING);
                     vmula(value, r1, c1, all, MODE_ZEROING);
                     vmula(value, r2, c2, all, MODE_ZEROING);
                     vmula(value, r3, c3, all, MODE_ZEROING);
-                    vsts(value, dst, base + h * 256, NORM_B32, all);
+                    vsts(value, dst, base + h * stream, NORM_B32, all);
 
                     // Collapse and square sums use separate multiply and add instructions.
-                    vlds(weight, weights, row * 8 + h, BRC_B32);
+                    vlds(weight, weights, token * 8 + h, BRC_B32);
                     vmul(product, value, weight, all, MODE_ZEROING);
                     vadd(combined, combined, product, all, MODE_ZEROING);
                     vmul(product, value, value, all, MODE_ZEROING);
@@ -185,10 +187,12 @@ void normVF(typename Strip::TileDType __out__ normalized, typename Inv::TileDTyp
                 vsts(rounded, dst, off, PK_B32, all);
             }
         }
-        vector_bf16 zero;
-        vbr(zero, bfloat16_t(0));
-        for (uint16_t row = rows; row < 16; ++row)
-            vsts(zero, dst, row * 128, NORM_B16, pset_b16(PAT_ALL));
+        if constexpr (Strip::Rows == 16) {
+            vector_bf16 zero;
+            vbr(zero, bfloat16_t(0));
+            for (uint16_t row = rows; row < 16; ++row)
+                vsts(zero, dst, row * 128, NORM_B16, pset_b16(PAT_ALL));
+        }
 
         hcInvRms(inv, sq, offsets, first, one, used, all, rmsRows, rmsEnd);
     }
@@ -331,6 +335,46 @@ void sinkhornVF(typename Pair::TileDType __out__ pre, typename Pair::TileDType _
 
 namespace {
 using BF = bfloat16_t;
+
+// The first 256 rows retain the two pair-exchange banks. Each direct edge owns
+// two 16-row FIX destinations and separate cache lines for release and local generation.
+constexpr int HC_HOPS = 88;
+constexpr int HC_SLOT_ROWS = 16;
+constexpr int HC_TAG_ROW = 256 + 2 * HC_HOPS * HC_SLOT_ROWS;
+constexpr int HC_RING_ROWS = HC_TAG_ROW + HC_SLOT_ROWS;
+static_assert(HC_HOPS * 256 <= HC_SLOT_ROWS * 5120 * sizeof(BF));
+
+__aicore__ inline bool direct_hc(Args args, int epoch) {
+    if constexpr (dspark::WIDTH != 7)
+        return false;
+    if (reinterpret_cast<__gm__ Tensor*>(args[MESH_WINDOW])->shapes[0] != HC_RING_ROWS)
+        return false;
+    if (epoch > 81)
+        return epoch >= 83 && epoch < 88;
+    // W2 to reuse/index, excluding the two Engram gates and the final head.
+    if (epoch & 1)
+        return epoch >= 5 && epoch != 29 && epoch < 81;
+    // O-B to MoE on reuse layers only. SWA and fresh source use the pair exchange.
+    const int layer = epoch / 2 - 1;
+    return layer >= 3 && (layer < 20 ? (layer - 2) % 6 != 0 : layer % 4 != 0);
+}
+
+__aicore__ inline __gm__ uint64_t* hc_tag(Args args, int epoch) {
+    auto tags = reinterpret_cast<__gm__ uint64_t*>(data<BF>(args, MESH_WINDOW) + HC_TAG_ROW * 5120);
+    return tags + (epoch - 1) * 32;
+}
+
+__aicore__ inline __gm__ BF* hc_slot(Args args, int epoch, uint64_t generation) {
+    const int slot = (epoch - 1) * 2 + static_cast<int>(generation & 1);
+    return data<BF>(args, MESH_WINDOW) + (256 + slot * HC_SLOT_ROWS) * 5120;
+}
+
+__aicore__ inline __gm__ BF* hc_output(Args args) {
+    const int epoch = static_cast<int>(args[EPOCH]) + 1;
+    if (!direct_hc(args, epoch))
+        return data<BF>(args, OUT);
+    return hc_slot(args, epoch, ld_dev(hc_tag(args, epoch) + 16, 0));
+}
 
 template <class T> __aicore__ inline __gm__ T* data(Args args, Field field) {
     // Host graph allocations can start at a 64-byte boundary.
@@ -501,6 +545,111 @@ constexpr int MESH_GROUPS = (dspark::WIDTH + 1) / 2;
 constexpr int STAMP_ROW = 8;
 constexpr int STAMP_UB = 88 * 1024;
 static_assert(STAMP_UB >= 20480 + 26624 * 2 + 3 * 256 * sizeof(BF));
+
+// One AIV owns adjacent 256-column strips of a single row. Alternate two
+// and three strips to cover all 5120 columns with eight contiguous reads.
+template <int Strips>
+__aicore__ inline void pull_hc(Args args, int v, int epoch, bool retain, __gm__ float* pre_mix,
+                               __gm__ float* post_mix, __gm__ float* residual_mix) {
+    constexpr int cols = Strips * 256;
+    const int rank = static_cast<int>(args[RANK]);
+    const int row = v / 8;
+    const int col = ((v % 8) * 5 / 2) * 256;
+    auto ready = hc_tag(args, epoch);
+    const uint64_t generation = ld_dev(ready + 16, 0);
+    auto local = hc_slot(args, epoch, generation) + row * 5120 + col;
+    auto ctx = reinterpret_cast<__gm__ int64_t*>(args[WIN_CTX]);
+    dcci(ctx, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 7, cache_line_t::SINGLE_CACHE_LINE);
+    dcci(ctx + 9, cache_line_t::SINGLE_CACHE_LINE);
+
+    // The producer task has retired all FIX/MTE3 writes. Publish locally once.
+    if (v == 7) {
+        dsb(DSB_DDR);
+        st_dev(generation + 1, ready, 0);
+        dsb(DSB_DDR);
+    }
+    Vec<float, 4, cols> residual, hidden;
+    Tile<TileType::Vec, float, 1, 8, BLayout::RowMajor, 1, 4> post, pre;
+    Vec<float, 1, 16> comb;
+    Vec<float, Strips, 16> sums;
+    Vec<BF, Strips, 256> collapsed;
+    Vec<BF, 8 * Strips, 256> strips;
+    load_vec<float, 4, cols, 5120>(residual, 0, data<float>(args, X_HC_IN) + row * 20480 + col);
+    load_vec<float, 1, 4>(post, 12288, post_mix + row * 4);
+    load_vec<float, 1, 4>(pre, 12352, pre_mix + row * 4);
+    load_vec<float, 1, 16>(comb, 12416, residual_mix + row * 16);
+    TASSIGN(sums, 12544);
+    TEXPANDS(sums, 0.0f);
+    TASSIGN(strips, 16384);
+    Vec<BF, 1, cols> own;
+    TASSIGN(own, 16384 + rank * cols * sizeof(BF));
+    ND<BF, 1, cols> source(local);
+    TLOAD(own, source);
+    if (retain) {
+        Vec<BF, 1, cols> gamma;
+        load_vec<BF, 1, cols>(gamma, 49152, data<BF>(args, NORM_WEIGHT) + col);
+    }
+
+    dsb(DSB_DDR);
+    const int64_t self = ctx[2 + rank];
+    if (v < 7) {
+        const int peer = rank ^ (v + 1);
+        auto tag = reinterpret_cast<__gm__ uint64_t*>(reinterpret_cast<int64_t>(ready) + ctx[2 + peer] - self);
+        for (unsigned attempt = 0; ld_dev(tag, 0) != generation + 1; ++attempt) {
+            if (attempt == 8000000)
+                trap();
+        }
+        mega_sync::aiv_signal_after_scalar<mega_sync::AIV_MESH_READY, EVENT_ID6>();
+    } else {
+        mega_sync::aiv_signal<mega_sync::AIV_MESH_READY>();
+    }
+    mega_sync::aiv_wait<mega_sync::AIV_MESH_READY, PIPE_S>();
+    dsb(DSB_DDR);
+    // Each lane has sampled generation. Only the next invocation reads the new value.
+    if (v == 7) {
+        st_dev(generation + 1, ready + 16, 0);
+        dsb(DSB_DDR);
+    }
+    // Rotate issue order across the seven links. UB slots stay in logical rank order.
+    constexpr uint64_t order = 0x76543217654321ULL;
+    const uint64_t schedule = order >> (4 * (v % 7));
+#pragma unroll
+    for (int step = 0; step < 7; ++step) {
+        const int peer = rank ^ static_cast<int>((schedule >> (4 * step)) & 7);
+        auto ptr = reinterpret_cast<__gm__ BF*>(reinterpret_cast<int64_t>(local) + ctx[2 + peer] - self);
+        Vec<BF, 1, cols> part;
+        TASSIGN(part, 16384 + peer * cols * sizeof(BF));
+        ND<BF, 1, cols> remote(ptr);
+        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(part, remote);
+    }
+    // The embedding and non-fused consumers still use cumulative row-pair counters.
+    if (v >= 8 && v < 12) {
+        auto progress = data<int32_t>(args, MESH_SIGNAL) + (((epoch - 1) & 1) * 4 + v - 8) * 32;
+        dcci(progress, cache_line_t::SINGLE_CACHE_LINE);
+        atomicAdd(progress, 7);
+        dcci(progress, cache_line_t::SINGLE_CACHE_LINE);
+        dsb(DSB_DDR);
+    }
+    if (v >= 12 && v < 16) {
+        Vec<float, 16, 32> zero;
+        TASSIGN(zero, 45056);
+        TEXPANDS(zero, 0.0f);
+        computed();
+        store_vec<float, 16, 32>(data<float>(args, MIXES) + (v - 12) * 512, zero);
+    }
+    TASSIGN(hidden, 28672);
+    TASSIGN(collapsed, 40960);
+    loaded();
+    meshHcPairVF<decltype(strips), decltype(hidden), decltype(post), decltype(comb), decltype(collapsed), true>(
+        hidden.data(), collapsed.data(), sums.data(), strips.data(), residual.data(), post.data(),
+        comb.data(), pre.data());
+    computed();
+    if (!retain)
+        store_vec<BF, Strips, 256>(data<BF>(args, COLLAPSED) + row * 5120 + col, collapsed);
+    store_vec<float, Strips, 16>(data<float>(args, SQ) + row * 320 + col / 16, sums);
+    store_vec<float, 4, cols, 5120>(data<float>(args, RESIDUAL) + row * 20480 + col, hidden);
+}
 
 template <int Rows>
 __aicore__ inline void mesh_pair(Args args, int group, int strip,
@@ -746,6 +895,46 @@ __aicore__ inline void compute_inv_rms(Args args, int active) {
     store_vec<float, 1, 16>(data<float>(args, INV_RMS), inverse);
 }
 
+// Direct target stripes retain the BF16 collapse and gamma until the row's
+// twenty square sums are visible. Scale pairs are contiguous within a token.
+template <int Cols, int EarlyFlag, int LocalFlag, int GateEnd>
+__aicore__ inline void normalize_retained(Args args, int v, __gm__ BF* bf16) {
+    const int row = v / 8;
+    const int col = ((v % 8) * 5 / 2) * 256;
+    Vec<BF, 1, Cols> source, gamma, normalized;
+    Vec<float, 1, 320> sums;
+    Vec<float, 1, 16> inverse;
+    TASSIGN(source, 40960);
+    TASSIGN(gamma, 49152);
+    TASSIGN(normalized, 51200);
+    TASSIGN(inverse, 53248);
+    load_vec<float, 1, 320>(sums, 53760, data<float>(args, SQ) + row * 320);
+    loaded();
+    normVF<decltype(source), decltype(sums), decltype(gamma), decltype(inverse)>(
+        normalized.data(), inverse.data(), source.data(), sums.data(), gamma.data(), 1, 0, 0);
+    if constexpr (EarlyFlag >= 0) {
+        computed();
+        store_vec<BF, 1, Cols>(bf16 + row * 5120 + col, normalized);
+        mega_sync::aiv_signal<static_cast<uint16_t>(EarlyFlag)>();
+        mega_sync::aiv_wait<static_cast<uint16_t>(EarlyFlag), PIPE_MTE3>();
+        if ((v & 1) == 0 && v / 2 < GateEnd)
+            set_intra_block(PIPE_MTE3, LocalFlag);
+    }
+    Vec<int8_t, 1, Cols> packed;
+    Vec<BF, 1, 64> maximum, scale;
+    Vec<uint8_t, 1, 64> exponents;
+    TASSIGN(packed, 55296);
+    TASSIGN(maximum, 56320);
+    TASSIGN(scale, 56832);
+    TASSIGN(exponents, 57344);
+    TQUANT<1, MxQuantAlg::OcpMxFp8E4M3>(packed, normalized, &exponents, &maximum, &scale);
+    computed();
+    store_vec<int8_t, 1, Cols>(data<int8_t>(args, X) + row * 5120 + col, packed);
+    Tile<TileType::Vec, uint8_t, 1, 32, BLayout::RowMajor, 1, Cols / 32> codes;
+    TASSIGN(codes, 57344);
+    store_vec<uint8_t, 1, Cols / 32>(data<uint8_t>(args, SX) + row * 160 + col / 32, codes);
+}
+
 template <int R>
 __aicore__ inline void packed_sinkhorn(Args args, int start, __gm__ float* next_mix = nullptr) {
     Vec<float, 64, 32> mix;
@@ -780,8 +969,17 @@ __aicore__ inline void packed_sinkhorn(Args args, int start, __gm__ float* next_
 template <int HcStart, int HcEnd, int NormCubeStart, int NormCubeEnd, int LocalResidualFlag, int LocalNormFlag,
           int EarlyBf16Flag = -1, int LocalBf16Flag = -1, int Bf16CubeEnd = 0>
 __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm__ float* pre, __gm__ float* post,
-                                              __gm__ float* comb, __gm__ BF* bf16 = nullptr) {
-    if (v < 60) {
+                                              __gm__ float* comb, __gm__ BF* bf16 = nullptr,
+                                              bool row_scales = false) {
+    const int epoch = static_cast<int>(args[EPOCH]);
+    const bool direct = direct_hc(args, epoch);
+    const bool retain = row_scales && direct && active == 8;
+    if (direct) {
+        if (v & 1)
+            pull_hc<3>(args, v, epoch, retain, pre, post, comb);
+        else
+            pull_hc<2>(args, v, epoch, retain, pre, post, comb);
+    } else if (v < 60) {
         constexpr int workers = 60 / MESH_GROUPS;
         const int group = v / workers, strip = v % workers;
         if constexpr (MESH_GROUPS == 4) {
@@ -806,20 +1004,27 @@ __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm
     const int lane = v & 1;
     const bool fwd_hc = lane == 0 && worker >= HcStart && worker < HcEnd;
     if (fwd_hc) {
-        if (v <= 40) {
+        if (retain || v <= 40) {
             mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_S>();
             set_intra_block(PIPE_S, LocalResidualFlag);
         } else {
             mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
             set_intra_block(PIPE_MTE3, LocalResidualFlag);
         }
-    } else if (v <= 40) {
+    } else if (retain || v <= 40) {
         mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE2>();
     } else {
         mega_sync::aiv_wait<mega_sync::AIV_MESH_DONE, PIPE_MTE3>();
     }
 
-    if (v < 40) {
+    if (retain) {
+        if (v & 1)
+            normalize_retained<768, EarlyBf16Flag, LocalBf16Flag, Bf16CubeEnd>(args, v, bf16);
+        else
+            normalize_retained<512, EarlyBf16Flag, LocalBf16Flag, Bf16CubeEnd>(args, v, bf16);
+        if (v == 40)
+            compute_inv_rms(args, active);
+    } else if (v < 40) {
         normalize<EarlyBf16Flag, LocalBf16Flag, Bf16CubeEnd>(args, v, active, bf16);
     } else {
         if constexpr (EarlyBf16Flag >= 0) {
@@ -834,9 +1039,9 @@ __aicore__ inline void mesh_normalize_tickets(Args args, int v, int active, __gm
     if (fwd_norm) {
         mega_sync::aiv_wait<mega_sync::AIV_NORM_DONE, PIPE_MTE3>();
         set_intra_block(PIPE_MTE3, LocalNormFlag);
-        // Retire normalize/compute_inv_rms UB reads on PIPE_V before any downstream PIPE_MTE2 load
-        // (e.g. v=40's compute_inv_rms SQ buffer [0, 20480) vs index_query Cos/Sin at [8192, 12288)).
-        if (v <= 40) {
+        // Direct owners above lane 40 also read UB on V. In particular draft
+        // RoPE loads cos/sin at 20480/22528 over the still-live peer strips.
+        if (direct || v <= 40) {
             set_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
             wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
         }

@@ -2060,7 +2060,7 @@ __aicore__ inline void dispatch_standalone_vector(Args args, int block) {
 #ifndef MEGA_PROLOG_ONLY
 template <int LiveRows = 16, bool HasProlog = false>
 __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode,
-                            __gm__ float* parts = nullptr) {
+                            __gm__ float* parts = nullptr, __gm__ bfloat16_t* output = nullptr) {
     if constexpr (!HasProlog && dspark::WIDTH == 7) {
         if (args[TOKENS] == 8 && workers == 32) {
             attn_v2::dispatch_standalone_cube<Arg>(args, worker);
@@ -2187,7 +2187,8 @@ __aicore__ inline void cube(Args args, int worker, int workers, int preload_mode
             x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B), (worker & 1) != 0);
         Acc<160> acc;
         project<1024, 128, 160>(x, sx, wb, sb, acc, block < workers);
-        ND<bfloat16_t, 16, 160, 5120> out(data<bfloat16_t>(args, PARTIAL) + block * 160);
+        auto dst = output ? output : data<bfloat16_t>(args, PARTIAL);
+        ND<bfloat16_t, 16, 160, 5120> out(dst + block * 160);
         TSTORE(out, acc);
     }
 }
