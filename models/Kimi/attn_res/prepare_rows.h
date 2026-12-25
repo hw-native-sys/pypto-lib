@@ -99,10 +99,66 @@ __simd_vf__ inline void score_row(__ubuf__ float* value, __ubuf__ float* query, 
     asc_storealign_1st(score, c);
 }
 
+template <uint32_t Groups, uint32_t Width>
+__simd_callee__ inline vector_float fold_pairs(vector_float x, vector_bool mask) {
+    vector_int32_t lanes;
+    asc_arange(lanes, 0);
+    vector_float sum = x;
+    #pragma unroll
+    for (uint32_t k = 1; k < Groups; ++k) {
+        vector_uint32_t index;
+        vector_float part;
+        asc_add_scalar(index, reinterpret_cast<vector_uint32_t&>(lanes), Width * k, mask);
+        asc_gather(part, x, index);
+        asc_add(sum, sum, part, mask);
+    }
+    return sum;
+}
+
+// A BF16 rounding change before RMSNorm can affect the whole row.
+// Use the FP32 reduction order of the 256-bit Torch CPU reference.
+// Interleaving products and squares gives each reduction 32 lanes.
+__simd_vf__ inline void score_single_token(__ubuf__ float* value, __ubuf__ float* query,
+                                           __ubuf__ float* score, float eps) {
+    auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_float total;
+    asc_duplicate_scalar(total, 0.0f, mask);
+    static_assert(D % (8 * VL) == 0);
+    for (uint32_t i = 0; i < D; i += 8 * VL) {
+        vector_float sum;
+        asc_duplicate_scalar(sum, 0.0f, mask);
+        #pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) {
+            vector_float x, q, lo, hi;
+            asc_loadalign(x, value + i + j * VL);
+            asc_loadalign(q, query + i + j * VL);
+            asc_mul(q, x, q, mask);
+            asc_mul(x, x, x, mask);
+            asc_intlv(lo, hi, q, x);
+            asc_add(sum, sum, lo, mask);
+            asc_add(sum, sum, hi, mask);
+        }
+        asc_add(total, total, sum, mask);
+    }
+    // Fold the four groups of eight pairs, then the eight pairs in order.
+    vector_float group = fold_pairs<4, 16>(total, asc_create_mask_b32(PAT_VL16));
+    vector_float pair = fold_pairs<8, 2>(group, asc_create_mask_b32(PAT_VL2));
+    vector_uint32_t second;
+    vector_float ss, width, c;
+    asc_duplicate_scalar(second, 1u, mask);
+    asc_gather(ss, pair, second);
+    asc_duplicate_scalar(width, static_cast<float>(D), mask);
+    asc_div(ss, ss, width, mask);
+    asc_add_scalar(ss, ss, eps, mask);
+    asc_sqrt(ss, ss, mask);
+    asc_div(c, pair, ss, mask);
+    asc_storealign_1st(score, c);
+}
+
 // The entire valid prefix is still in UB. Compute each element of O only once.
 template <uint32_t Count>
 __simd_vf__ inline void combine_rows(__ubuf__ float* values, __ubuf__ float* scores, __ubuf__ float* output,
-                                    __ubuf__ float* stats) {
+                                    __ubuf__ float* stats, uint32_t single_token) {
     auto mask = asc_create_mask_b32(PAT_ALL);
     vector_float w[Count], m, z;
     asc_loadalign_brc(w[0], scores);
@@ -112,11 +168,22 @@ __simd_vf__ inline void combine_rows(__ubuf__ float* values, __ubuf__ float* sco
         asc_loadalign_brc(w[r], scores + r * LINE);
         asc_max(m, m, w[r], mask);
     }
-    asc_duplicate_scalar(z, 0.0f, mask);
-    #pragma unroll
-    for (uint32_t r = 0; r < Count; ++r) {
-        asc_exp_sub(w[r], w[r], m, mask);
-        asc_add(z, z, w[r], mask);
+    if (single_token) {
+        #pragma unroll
+        for (uint32_t r = 0; r < Count; ++r) w[r] = single_token_weight(w[r], m, mask);
+        // The short Torch sum folds its tail into the first of four accumulators.
+        z = w[0];
+        #pragma unroll
+        for (uint32_t r = 4; r < Count; ++r) asc_add(z, z, w[r], mask);
+        #pragma unroll
+        for (uint32_t r = 1; r < (Count < 4 ? Count : 4); ++r) asc_add(z, z, w[r], mask);
+    } else {
+        asc_duplicate_scalar(z, 0.0f, mask);
+        #pragma unroll
+        for (uint32_t r = 0; r < Count; ++r) {
+            asc_exp_sub(w[r], w[r], m, mask);
+            asc_add(z, z, w[r], mask);
+        }
     }
     asc_storealign_1st(stats, m);
     asc_storealign_1st(stats + LINE, z);
@@ -172,6 +239,7 @@ __aicore__ inline void prepare_cached(TaskArgs args, uint32_t pos, uint32_t coun
     auto* values = reinterpret_cast<__ubuf__ float*>(FP);
     auto* stats = reinterpret_cast<__ubuf__ float*>((CACHE_ROWS + 1) * FP);
     auto* scores = stats + STATS;
+    const bool single_token = InBlock && rows == 1;
     load(query, data<float>(args, 1) + slot * D, FP);
     auto* src = data<float>(args, 0) + row * history_capacity(args, 0) * D;
     // MTE2 fills a fresh buffer for each row while V scores previously loaded rows.
@@ -179,17 +247,21 @@ __aicore__ inline void prepare_cached(TaskArgs args, uint32_t pos, uint32_t coun
         load(values + i * D, src + i * D, FP);
         asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        score_row(values + i * D, query, scores + i * LINE, eps);
+        if (single_token) {
+            score_single_token(values + i * D, query, scores + i * LINE, eps);
+        } else {
+            score_row(values + i * D, query, scores + i * LINE, eps);
+        }
     }
     // Wait for all scores and the last read of the query before overwriting it.
     asc_sync_pipe(PIPE_V);
     auto* output = query;
-    if (count == 2) combine_rows<2>(values, scores, output, stats);
-    if (count == 3) combine_rows<3>(values, scores, output, stats);
-    if (count == 4) combine_rows<4>(values, scores, output, stats);
-    if (count == 5) combine_rows<5>(values, scores, output, stats);
-    if (count == 6) combine_rows<6>(values, scores, output, stats);
-    if (count == 7) combine_rows<7>(values, scores, output, stats);
+    if (count == 2) combine_rows<2>(values, scores, output, stats, single_token);
+    if (count == 3) combine_rows<3>(values, scores, output, stats, single_token);
+    if (count == 4) combine_rows<4>(values, scores, output, stats, single_token);
+    if (count == 5) combine_rows<5>(values, scores, output, stats, single_token);
+    if (count == 6) combine_rows<6>(values, scores, output, stats, single_token);
+    if (count == 7) combine_rows<7>(values, scores, output, stats, single_token);
     asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
     asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID0);
     if (InBlock && slot == 0) {

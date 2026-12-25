@@ -146,6 +146,14 @@ for `gamma`. The kernel reuses the consumed score in UB for the inverse
 RMS and writes the updated partial in parallel with the merge. A single
 token keeps the merge and scaling in one vector function.
 
+For a single token, a change of one BF16 rounding step in the mixture
+can shift the RMS scale enough to affect several outputs. Cached Prepare
+interleaves query products and squares in 32 pairs of FP32 lanes and
+reduces them in groups of 512 elements. Update assigns adjacent vectors
+to four accumulators. Both use reciprocal exponentials for the shifted
+weights. Before converting the mixture to BF16, Update corrects the
+quotient using the remainder from a fused multiply-add.
+
 Use the A5 `host_build_graph` runtime for this entry. Prepare refreshes
 task metadata on every available AIV. Its dependent tasks share that refresh
 within the same invocation. Standalone Prepare and Update refresh separately.
@@ -328,7 +336,7 @@ export TASK_QUEUE_ENABLE=0
 export PYTHONPATH="$PWD:${PYTHONPATH:-}"
 export DATA="$PWD/build_output/Kimi/pair"
 export ENTRY=models.Kimi.attn_res.validate_pair
-export ROWS="2 8 16 32 64 128 256"
+export ROWS="1 2 8 16 32 64 128 256"
 python -m "$ENTRY" prepare --data "$DATA" --rows $ROWS
 task-submit --device auto --device-num 2 --run \
     'python -m "$ENTRY" device --data "$DATA" --device "$TASK_DEVICE" --rows $ROWS --rounds 100'

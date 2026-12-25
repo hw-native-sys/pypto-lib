@@ -31,6 +31,19 @@ __aicore__ inline void store(__gm__ T* dst, __ubuf__ T* src, uint32_t bytes) {
     asc_copy_ub2gm_align(dst, src, 1, bytes, asc_store_l2_cache_mode::NORMAL_FIRST_VICTIM, bytes, bytes);
 }
 
+// Compute the single-token weight as 1 / exp(maximum - score).
+// At a gap of 88 the reciprocal already flushes to zero on A5.
+// Limit the argument so a large gap cannot overflow the exponential.
+__simd_callee__ inline vector_float single_token_weight(vector_float score, vector_float maximum, vector_bool mask) {
+    vector_float gap, one, weight;
+    asc_sub(gap, maximum, score, mask);
+    asc_min_scalar(gap, gap, 88.0f, mask);
+    asc_exp(gap, gap, mask);
+    asc_duplicate_scalar(one, 1.0f, mask);
+    asc_div(weight, one, gap, mask);
+    return weight;
+}
+
 __simd_callee__ inline vector_float rms(vector_float squares, float eps, vector_bool mask) {
     vector_float value;
     asc_reduce_sum(value, squares, mask);

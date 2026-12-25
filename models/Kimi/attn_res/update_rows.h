@@ -37,7 +37,7 @@ __simd_callee__ inline void accumulate(__ubuf__ float* p, __ubuf__ bfloat16_t* d
     asc_mula(squares, x, x, mask);
 }
 
-template <bool AddToPartial, bool RoundProduct = false>
+template <bool AddToPartial, bool RoundProduct = false, bool SingleToken = false>
 __simd_vf__ inline void update_score(__ubuf__ float* p, __ubuf__ bfloat16_t* delta, __ubuf__ float* query,
                                      __ubuf__ float* score, float eps) {
     auto mask = asc_create_mask_b32(PAT_ALL);
@@ -52,7 +52,8 @@ __simd_vf__ inline void update_score(__ubuf__ float* p, __ubuf__ bfloat16_t* del
     for (uint32_t i = 0; i < D / 4; i += VL) {
         #pragma unroll
         for (uint32_t k = 0; k < 4; ++k) {
-            const uint32_t offset = i + k * (D / 4);
+            // For one token, distribute adjacent vectors across the four accumulators.
+            const uint32_t offset = SingleToken ? 4 * i + k * VL : i + k * (D / 4);
             accumulate<AddToPartial, RoundProduct>(p + offset, delta + offset, query + offset, dot[k], ss[k], mask);
         }
     }
@@ -70,7 +71,7 @@ __simd_vf__ inline void update_score(__ubuf__ float* p, __ubuf__ bfloat16_t* del
 
 // In a block, Z follows M immediately. Standalone loads put Z on the next UB line.
 // The current score has its own line at stats + 16.
-template <bool SaveMixture, uint32_t SumOffset = 8, bool DeferNorm = false>
+template <bool SaveMixture, uint32_t SumOffset = 8, bool DeferNorm = false, bool SingleToken = false>
 __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* numerator, __ubuf__ float* stats,
                                             __ubuf__ bfloat16_t* h, __ubuf__ bfloat16_t* y,
                                             __ubuf__ bfloat16_t* gamma, float eps) {
@@ -80,16 +81,27 @@ __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* n
     asc_loadalign_brc(z, stats + SumOffset);
     asc_loadalign_brc(c, stats + 16);
     asc_max(shift, m, c, mask);
-    asc_exp_sub(a, m, shift, mask);
-    asc_exp_sub(b, c, shift, mask);
+    if constexpr (SingleToken) {
+        a = single_token_weight(m, shift, mask);
+        b = single_token_weight(c, shift, mask);
+    } else {
+        asc_exp_sub(a, m, shift, mask);
+        asc_exp_sub(b, c, shift, mask);
+    }
     asc_mul(z, z, a, mask);
     asc_add(z, z, b, mask);
+    vector_float inv, neg_z;
+    if constexpr (SingleToken) {
+        asc_duplicate_scalar(inv, 1.0f, mask);
+        asc_div(inv, inv, z, mask);
+        asc_neg(neg_z, z, mask);
+    }
     vector_float ss0, ss1;
     asc_duplicate_scalar(ss0, 0.0f, mask);
     asc_duplicate_scalar(ss1, 0.0f, mask);
 
     // Issue independent loads and divisions for four vectors at a time.
-    // Keep direct division and two square sums to preserve BF16 rounding.
+    // Keep two independent square sums for the rounded BF16 mixture.
     constexpr uint32_t vectors = 4;
     static_assert(D % (vectors * VL) == 0);
     for (uint32_t i = 0; i < D; i += vectors * VL) {
@@ -108,7 +120,16 @@ __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* n
         }
         #pragma unroll
         for (uint32_t j = 0; j < vectors; ++j) {
-            asc_div(x[j], x[j], z, mask);
+            if constexpr (SingleToken) {
+                // Correct the quotient with the FP32 remainder before rounding to BF16.
+                vector_float q;
+                asc_mul(q, x[j], inv, mask);
+                asc_mula(x[j], q, neg_z, mask);
+                asc_mula(q, x[j], inv, mask);
+                x[j] = q;
+            } else {
+                asc_div(x[j], x[j], z, mask);
+            }
         }
         #pragma unroll
         for (uint32_t j = 0; j < vectors; ++j) {
@@ -208,6 +229,7 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
     constexpr bool can_split = A5_GRAPH && regular_update && single_block_row;
     // For one token the extra vector function costs more than the overlap saves.
     const bool split = can_split && total > 1;
+    const bool single_token = InBlock && single_block_row && total == 1;
     if (single_block_row || first < rows) {
         const uint32_t base = row_start;
         auto* p = reinterpret_cast<__ubuf__ float*>(base);
@@ -264,7 +286,11 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
         }
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        update_score<!Initialize, regular_update>(p, h, query, stats + 16, score_eps);
+        if (single_token) {
+            update_score<!Initialize, regular_update, /*SingleToken=*/true>(p, h, query, stats + 16, score_eps);
+        } else {
+            update_score<!Initialize, regular_update>(p, h, query, stats + 16, score_eps);
+        }
 
         // MTE3 and the merge both read p. No GM round trip for the mixed h.
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -287,6 +313,9 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
             asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID2);
             asc_sync_pipe(PIPE_V);
             finish_norm(numerator, h, gamma, stats + 16);
+        } else if (single_token) {
+            merge_and_normalize<false, 1, /*DeferNorm=*/false, /*SingleToken=*/true>(
+                p, numerator, stats, h, h, gamma, norm_eps);
         } else {
             merge_and_normalize</*SaveMixture=*/false, InBlock ? 1 : 8>(p, numerator, stats, h, h, gamma, norm_eps);
         }
