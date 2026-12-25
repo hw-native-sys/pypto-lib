@@ -138,6 +138,13 @@ The block keeps `O`, `M` and `Z` together in a private workspace for slots
 `1..S-1`. Slot zero is consumed on chip. Standalone Prepare and Update still
 exchange the three separate tensors described above.
 
+In regular A5 graph Updates, the dot product rounds each FP32 product
+before accumulation. When two or more tokens each have a dedicated AIV,
+the merge can start as soon as the prepared history arrives. Only the
+final scaling pass waits for `gamma`. The kernel reuses the consumed score
+in UB for the inverse RMS and writes the updated partial in parallel with
+the merge. A single token keeps the merge and scaling in one vector function.
+
 Use the A5 `host_build_graph` runtime for this entry. Prepare refreshes
 task metadata on every available AIV. Its dependent tasks share that refresh
 within the same invocation. Standalone Prepare and Update refresh separately.

@@ -13,7 +13,7 @@
 
 namespace {
 // Accumulate the next 64 elements of the FP32 residual, its dot product and squared norm.
-template <bool AddToPartial>
+template <bool AddToPartial, bool RoundProduct>
 __simd_callee__ inline void accumulate(__ubuf__ float* p, __ubuf__ bfloat16_t* delta,
                                         __ubuf__ float* query, vector_float& dot, vector_float& squares,
                                         vector_bool mask) {
@@ -27,11 +27,17 @@ __simd_callee__ inline void accumulate(__ubuf__ float* p, __ubuf__ bfloat16_t* d
         x = widen(delta, mask);
     }
     asc_storealign(p, x, mask);
-    asc_mula(dot, x, q, mask);
+    if constexpr (RoundProduct) {
+        // Match the FP32 product rounding in golden_update before summing the score.
+        asc_mul(q, x, q, mask);
+        asc_add(dot, dot, q, mask);
+    } else {
+        asc_mula(dot, x, q, mask);
+    }
     asc_mula(squares, x, x, mask);
 }
 
-template <bool AddToPartial>
+template <bool AddToPartial, bool RoundProduct = false>
 __simd_vf__ inline void update_score(__ubuf__ float* p, __ubuf__ bfloat16_t* delta, __ubuf__ float* query,
                                      __ubuf__ float* score, float eps) {
     auto mask = asc_create_mask_b32(PAT_ALL);
@@ -47,7 +53,7 @@ __simd_vf__ inline void update_score(__ubuf__ float* p, __ubuf__ bfloat16_t* del
         #pragma unroll
         for (uint32_t k = 0; k < 4; ++k) {
             const uint32_t offset = i + k * (D / 4);
-            accumulate<AddToPartial>(p + offset, delta + offset, query + offset, dot[k], ss[k], mask);
+            accumulate<AddToPartial, RoundProduct>(p + offset, delta + offset, query + offset, dot[k], ss[k], mask);
         }
     }
     asc_add(dot[0], dot[0], dot[1], mask);
@@ -64,7 +70,7 @@ __simd_vf__ inline void update_score(__ubuf__ float* p, __ubuf__ bfloat16_t* del
 
 // In a block, Z follows M immediately. Standalone loads put Z on the next UB line.
 // The current score has its own line at stats + 16.
-template <bool SaveMixture, uint32_t SumOffset = 8>
+template <bool SaveMixture, uint32_t SumOffset = 8, bool DeferNorm = false>
 __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* numerator, __ubuf__ float* stats,
                                             __ubuf__ bfloat16_t* h, __ubuf__ bfloat16_t* y,
                                             __ubuf__ bfloat16_t* gamma, float eps) {
@@ -122,11 +128,23 @@ __simd_vf__ inline void merge_and_normalize(__ubuf__ float* p, __ubuf__ float* n
             asc_mula(ss1, x[j + 1], x[j + 1], mask);
         }
     }
-    if constexpr (SaveMixture) {
+    if constexpr (DeferNorm) {
+        // The merge has consumed the score. Reuse its UB line for the inverse RMS.
+        static_assert(!SaveMixture);
+        asc_storealign_1st(stats + 16, inverse_rms(ss0, ss1, eps, mask));
+    } else if constexpr (SaveMixture) {
         normalize(h, y, gamma, ss0, ss1, eps, mask);
     } else {
         normalize(numerator, y, gamma, ss0, ss1, eps, mask);
     }
+}
+
+__simd_vf__ inline void finish_norm(__ubuf__ float* h, __ubuf__ bfloat16_t* y, __ubuf__ bfloat16_t* gamma,
+                                    __ubuf__ float* inv) {
+    auto mask = asc_create_mask_b32(PAT_ALL);
+    vector_float scale;
+    asc_loadalign_brc(scale, inv);
+    scale_mixture(h, y, gamma, scale, mask);
 }
 
 // Delta and the prepared numerator are consumed once. For large inputs,
@@ -184,30 +202,44 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
 
     // Slot one initializes p directly from the first BF16 delta. Subsequent
     // slots and standalone Update load the running FP32 residual as well.
-    // Event 0 only covers score inputs. Gamma is shared by all rows and covered by event 1.
+    // Event 0 protects score inputs. In the split path, event 1 releases
+    // the merge as soon as history arrives and event 2 protects gamma.
+    constexpr bool regular_graph = A5_GRAPH && InBlock && !Initialize;
+    constexpr bool can_split = regular_graph && single_block_row;
+    // For one token the extra vector function costs more than the overlap saves.
+    const bool split = can_split && total > 1;
     if (single_block_row || first < rows) {
         const uint32_t base = row_start;
         auto* p = reinterpret_cast<__ubuf__ float*>(base);
         auto* h = reinterpret_cast<__ubuf__ bfloat16_t*>(base + FP);
         const uint64_t offset = static_cast<uint64_t>(first) * D;
         auto* partial = (InBlock ? partial_base : data<float>(args, partial_arg)) + offset;
-        if constexpr (!Initialize) asc_copy_gm2ub_align(p, partial, FP);
-        load_input<Schedule>(h, (InBlock ? delta_base : data<bfloat16_t>(args, 0)) + offset, BF);
+        // Stagger partial and delta reads across workers on short batches.
+        // A5 measurements favor a uniform order again at 32 rows.
+        constexpr uint32_t stagger_limit = 24;
+        if (can_split && total <= stagger_limit && (lane & 1)) {
+            load_input<Schedule>(h, delta_base + offset, BF);
+            asc_copy_gm2ub_align(p, partial, FP);
+        } else {
+            if constexpr (!Initialize) asc_copy_gm2ub_align(p, partial, FP);
+            load_input<Schedule>(h, (InBlock ? delta_base : data<bfloat16_t>(args, 0)) + offset, BF);
+        }
         asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
 
-        // For up to 12 graph rows, only the first two lanes fetch gamma
-        // before the numerator. Larger single-row groups fetch gamma first.
-        // Initial Update always reads history first. Event 1 covers both.
-        constexpr uint32_t stagger_limit = 12;
-        const bool stagger = !A5_GRAPH || total <= stagger_limit;
-        const bool history_first = single_block_row && (Initialize || (stagger && lane >= 2));
+        // On a single-token graph, gamma comes first and event 1 covers both
+        // reads. Direct launches retain their original lane-dependent order.
+        const bool history_first = single_block_row && (Initialize || (A5_GRAPH ? split : lane >= 2));
         if (single_block_row && !history_first) asc_copy_gm2ub_align(gamma, data<bfloat16_t>(args, gamma_arg), BF);
         if constexpr (single_block_row) {
             auto* numerator = reinterpret_cast<__ubuf__ float*>(base + FP + BF);
             const uint64_t start = static_cast<uint64_t>(first) * PREPARED_WIDTH;
             load_input<Schedule>(numerator, prepared + start, PREPARED_BYTES);
+            if constexpr (can_split) asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID1);
         }
-        if (!single_block_row || history_first) asc_copy_gm2ub_align(gamma, data<bfloat16_t>(args, gamma_arg), BF);
+        if (!single_block_row || history_first) {
+            asc_copy_gm2ub_align(gamma, data<bfloat16_t>(args, gamma_arg), BF);
+            if constexpr (can_split) asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID2);
+        }
     }
 
     // Fetch the epsilons while the first row is in flight.
@@ -232,7 +264,7 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
             asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID0);
         }
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID0);
-        update_score<!Initialize>(p, h, query, stats + 16, score_eps);
+        update_score<!Initialize, regular_graph>(p, h, query, stats + 16, score_eps);
 
         // MTE3 and the merge both read p. No GM round trip for the mixed h.
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID0);
@@ -246,10 +278,18 @@ __aicore__ inline void update_range(TaskArgs args, uint32_t total) {
             asc_copy_gm2ub_align(stats, data<float>(args, 3) + row, sizeof(float));
             asc_copy_gm2ub_align(stats + 8, data<float>(args, 4) + row, sizeof(float));
         }
-        asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID1);
+        if constexpr (!can_split) asc_sync_notify(PIPE_MTE2, PIPE_V, EVENT_ID1);
         asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID1);
         asc_sync_pipe(PIPE_V);
-        merge_and_normalize</*SaveMixture=*/false, InBlock ? 1 : 8>(p, numerator, stats, h, h, gamma, norm_eps);
+        if (split) {
+            merge_and_normalize</*SaveMixture=*/false, 1, /*DeferNorm=*/true>(
+                p, numerator, stats, h, h, gamma, norm_eps);
+            asc_sync_wait(PIPE_MTE2, PIPE_V, EVENT_ID2);
+            asc_sync_pipe(PIPE_V);
+            finish_norm(numerator, h, gamma, stats + 16);
+        } else {
+            merge_and_normalize</*SaveMixture=*/false, InBlock ? 1 : 8>(p, numerator, stats, h, h, gamma, norm_eps);
+        }
         asc_sync_notify(PIPE_V, PIPE_MTE3, EVENT_ID1);
         asc_sync_wait(PIPE_V, PIPE_MTE3, EVENT_ID1);
         asc_copy_ub2gm_align(data<bfloat16_t>(args, gamma_arg + 2) + offset, h, BF);

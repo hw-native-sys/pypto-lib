@@ -64,19 +64,17 @@ __simd_callee__ inline vector_float load_mixture(__ubuf__ bfloat16_t* ptr, vecto
     return widen(ptr, mask);
 }
 
-// RMSNorm always sees the BF16-rounded mixture, regardless of its UB storage.
-template <typename T>
-__simd_callee__ inline void normalize(__ubuf__ T* h, __ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* gamma,
-                                      vector_float ss0, vector_float ss1, float eps, vector_bool mask) {
+__simd_callee__ inline vector_float inverse_rms(vector_float ss0, vector_float ss1, float eps, vector_bool mask) {
     vector_float inv;
     asc_add(ss0, ss0, ss1, mask);
     asc_duplicate_scalar(inv, 1.0f, mask);
     asc_div(inv, inv, rms(ss0, eps, mask), mask);
-    vector_float scale;
-    asc_duplicate(scale, inv, mask);
+    return inv;
+}
 
-    // All stores of h precede the final BF16 read/scale/write pass.
-    asc_mem_bar(VST_VLD);
+template <typename T>
+__simd_callee__ inline void scale_mixture(__ubuf__ T* h, __ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* gamma,
+                                         vector_float scale, vector_bool mask) {
     #pragma unroll 4
     for (uint32_t i = 0; i < D; i += VL) {
         auto x = load_mixture(h + i, mask);
@@ -86,5 +84,18 @@ __simd_callee__ inline void normalize(__ubuf__ T* h, __ubuf__ bfloat16_t* dst, _
         asc_float2bfloat16_rn(y, x, mask);
         store_bf16(dst + i, y, mask);
     }
+}
+
+// RMSNorm always sees the BF16-rounded mixture, regardless of its UB storage.
+template <typename T>
+__simd_callee__ inline void normalize(__ubuf__ T* h, __ubuf__ bfloat16_t* dst, __ubuf__ bfloat16_t* gamma,
+                                      vector_float ss0, vector_float ss1, float eps, vector_bool mask) {
+    vector_float inv = inverse_rms(ss0, ss1, eps, mask);
+    vector_float scale;
+    asc_duplicate(scale, inv, mask);
+
+    // All stores of h precede the final BF16 read/scale/write pass.
+    asc_mem_bar(VST_VLD);
+    scale_mixture(h, dst, gamma, scale, mask);
 }
 }  // namespace
