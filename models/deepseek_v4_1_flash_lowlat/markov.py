@@ -73,6 +73,11 @@ if VOCAB % VOCAB_TILE != 0:
 _MARKOV_SOURCE = Path(__file__).parent / "kernels" / "mega_markov_5step_tp8.cpp"
 
 
+@pl.jit.inline(auto_scope=False)
+def _markov_local_buffer(buf: pl.Tensor):
+    return buf
+
+
 @pl.jit.extern(core_type="mixed", aic_source=_MARKOV_SOURCE, aiv_source=_MARKOV_SOURCE,
                include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
 def mega_markov_5step_tp8(
@@ -93,6 +98,9 @@ def mega_markov_5step_tp8(
     signal: pl.InOut[pl.Tensor],
     state_tokens: pl.InOut[pl.Tensor],
     state_meta: pl.InOut[pl.Tensor],
+    mesh_signal: pl.InOut[pl.Tensor],
+    engram_signal: pl.InOut[pl.Tensor],
+    target_signal: pl.InOut[pl.Tensor],
     workspace: pl.Out[pl.Tensor],
     draft_ids: pl.Out[pl.Tensor],
     confidences: pl.Out[pl.Tensor],
@@ -101,8 +109,9 @@ def mega_markov_5step_tp8(
     win_ctx: pl.Scalar[pl.INT64],
     sig_ctx: pl.Scalar[pl.INT64],
     rank: pl.Scalar[pl.INT32],
+    mode: pl.Scalar[pl.INT32],
 ):
-    """Sample and commit TP8 Markov proposals for unfiltered requests."""
+    """Sample and commit TP8 Markov proposals for unfiltered or greedy requests."""
     ...
 
 
@@ -129,18 +138,26 @@ def markov_propose_fast_tp8(
     state_meta: pl.Tensor,
     committed: pl.Tensor,
     rank: pl.Scalar[pl.INT32],
+    mesh_signal: pld.DistributedTensor,
+    engram_signal: pld.DistributedTensor,
+    target_signal: pld.DistributedTensor,
+    mode: pl.constexpr = 0,
 ):
     workspace = pl.create_tensor([131072], dtype=pl.UINT8)
     handled = pl.create_tensor([8], dtype=pl.INT32)
     win_buf, sig_buf = mesh_local_buffers(window, signal)
+    mesh_sig_buf = _markov_local_buffer(mesh_signal)
+    engram_sig_buf = _markov_local_buffer(engram_signal)
+    target_sig_buf = _markov_local_buffer(target_signal)
     win_ctx = pld.get_comm_ctx(window)
     sig_ctx = pld.get_comm_ctx(signal)
     with pl.spmd(32, name_hint="mega_markov_5step_tp8", sync_start=True, allow_early_resolve=True) as fast_markov:
         mega_markov_5step_tp8(
             base_shard, head_hidden, anchor_ids, markov_w1, markov_w2, confidence_weight,
             temperatures, top_ks, top_ps, seeds, first_positions, slot_ids, generations,
-            win_buf, sig_buf, state_tokens, state_meta, workspace, draft_ids, confidences,
-            committed, handled, win_ctx, sig_ctx, rank,
+            win_buf, sig_buf, state_tokens, state_meta, mesh_sig_buf, engram_sig_buf, target_sig_buf,
+            workspace, draft_ids, confidences, committed, handled,
+            win_ctx, sig_ctx, rank, pl.cast(mode, pl.INT32),
         )
     return fast_markov, handled
 

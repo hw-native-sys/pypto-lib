@@ -98,6 +98,7 @@ FUSE_ATTN_MESH_MOE = (
 
 FUSE_MOE_MESH_REUSE_ATTN = FUSE_ATTN_MESH_MOE and MEGA_ATTN_TP8
 FUSE_SOURCE_FULL = FUSE_MOE_MESH_REUSE_ATTN and DECODE_BATCH == 1 and STATE_CAPACITY == 8
+FUSE_ENGRAM_MESH_TP8 = FUSE_ENGRAM_TP8 and FUSE_ATTN_MESH_MOE and T == 8
 
 MX_GROUP = M.weight_block_size[0]
 
@@ -132,6 +133,92 @@ def capture_dspark_target_hidden(
         hc_mean = pl.mul(pl.col_sum(pl.reshape(hc_row, [HC_MULT, D])), 1.0 / HC_MULT)
         target_hidden[token : token + 1, target_column : target_column + D] = pl.cast(hc_mean, pl.BF16, mode="rint")
     return x_hc, target_hidden
+
+
+@pl.jit.incore
+def capture_dspark_target_hidden_3(
+    x_hc_0: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
+    x_hc_1: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
+    x_hc_2: pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
+    target_hidden: pl.InOut[pl.Tensor[[T_DYN, DSPARK_MAIN_IN], pl.BF16]],
+    active_rows: pl.Scalar[pl.INT32],
+):
+    """Capture all three L37-L39 target hidden taps in one 24-AIV task overlapped with L39 mesh."""
+    block = pl.tile.get_block_idx()
+    tap = block // 8
+    lane = block % 8
+    target_column = tap * D
+    for token in pl.range(lane, pl.min(active_rows, MOE_TOKENS), 8):
+        if tap == 0:
+            hc_row = x_hc_0[token : token + 1, 0:HC_MULT, 0:D]
+        elif tap == 1:
+            hc_row = x_hc_1[token : token + 1, 0:HC_MULT, 0:D]
+        else:
+            hc_row = x_hc_2[token : token + 1, 0:HC_MULT, 0:D]
+        hc_mean = pl.mul(pl.col_sum(pl.reshape(hc_row, [HC_MULT, D])), 1.0 / HC_MULT)
+        target_hidden[token : token + 1, target_column : target_column + D] = pl.cast(hc_mean, pl.BF16, mode="rint")
+    return target_hidden
+
+
+@pl.jit.inline(auto_scope=False)
+def _materialize_rope_and_lens(
+    freqs_cos: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_DIM // 2], pl.FP32],
+    freqs_sin: pl.Tensor[[2, ROPE_ROWS_DYN, ROPE_DIM // 2], pl.FP32],
+    position_ids: pl.Tensor[[T_DYN], pl.INT32],
+    active_tokens: pl.Scalar[pl.INT32],
+    base_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    base_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    compressed_token_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    compressed_token_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    c2a_rope_cos: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    c2a_rope_sin: pl.Tensor[[T_DYN, ROPE_DIM // 2], pl.FP32],
+    c2a_compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
+    c2a_capacity: pl.Scalar[pl.INDEX],
+    c1a_compressed_lens: pl.Tensor[[T_DYN], pl.INT32],
+    c1a_capacity: pl.Scalar[pl.INDEX],
+):
+    """Materialize all three RoPE profiles and both compressed-length vectors in one 8-AIV task."""
+    rows = pl.tensor.dim(position_ids, 0)
+    freqs_cos_0 = freqs_cos[0]
+    freqs_sin_0 = freqs_sin[0]
+    freqs_cos_1 = freqs_cos[1]
+    freqs_sin_1 = freqs_sin[1]
+    positions_row = pl.reshape(position_ids, [1, rows])
+    c2a_row = pl.reshape(c2a_compressed_lens, [1, rows])
+    c1a_row = pl.reshape(c1a_compressed_lens, [1, rows])
+    with pl.spmd(8, name_hint="v41_rope_and_lens"):
+        worker = pl.tile.get_block_idx()
+        ones = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=1.0)
+        zeros = pl.full([1, ROPE_DIM // 2], dtype=pl.FP32, value=0.0)
+        for token in pl.range(worker, active_tokens, 8):
+            pos = pl.cast(pl.read(position_ids, [token]), pl.INDEX)
+            if pos >= 0:
+                base_rope_cos[token : token + 1, :] = freqs_cos_0[pos : pos + 1, :]
+                base_rope_sin[token : token + 1, :] = freqs_sin_0[pos : pos + 1, :]
+                compressed_token_rope_cos[token : token + 1, :] = freqs_cos_1[pos : pos + 1, :]
+                compressed_token_rope_sin[token : token + 1, :] = freqs_sin_1[pos : pos + 1, :]
+            else:
+                base_rope_cos[token : token + 1, :] = ones
+                base_rope_sin[token : token + 1, :] = zeros
+                compressed_token_rope_cos[token : token + 1, :] = ones
+                compressed_token_rope_sin[token : token + 1, :] = zeros
+            if pos >= 0 and (pos + 1) % 2 == 0:
+                pair_pos = pos - 1
+                c2a_rope_cos[token : token + 1, :] = freqs_cos_1[pair_pos : pair_pos + 1, :]
+                c2a_rope_sin[token : token + 1, :] = freqs_sin_1[pair_pos : pair_pos + 1, :]
+            else:
+                c2a_rope_cos[token : token + 1, :] = ones
+                c2a_rope_sin[token : token + 1, :] = zeros
+        if worker == 0:
+            for row in pl.range(0, rows, 16):
+                active = pl.min(16, rows - row)
+                positions = pl.load(positions_row, [0, row], [1, 16], valid_shape=[1, active])
+                visible = pl.add(positions, 1)
+                lower = pl.tile.full([1, 16], dtype=pl.INT32, value=0)
+                c2a_bounded = pl.minimum(pl.maximum(pl.shrs(visible, 1), lower), pl.add(lower, pl.cast(c2a_capacity, pl.INT32)))
+                pl.store(c2a_bounded, [0, row], c2a_row)
+                c1a_bounded = pl.minimum(pl.maximum(visible, lower), pl.add(lower, pl.cast(c1a_capacity, pl.INT32)))
+                pl.store(c1a_bounded, [0, row], c1a_row)
 
 
 @pl.jit.inline(auto_scope=False)
@@ -212,6 +299,9 @@ def decode_encoder(
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (W2_K // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
+    c1a_compressed_lens: pl.Tensor[[T_DYN], pl.INT32] = None,
+    c1a_capacity: pl.Scalar[pl.INDEX] = 0,
+    fuse_c1a_lens: pl.constexpr = False,
 ) -> tuple[
     pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
@@ -241,22 +331,32 @@ def decode_encoder(
     base_rope_sin = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
     c2a_rope_cos = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
     c2a_rope_sin = pl.create_tensor([tokens, ROPE_DIM // 2], dtype=pl.FP32)
-    materialize_rope_rows(
-        freqs_cos[0], freqs_sin[0], position_ids, active_tokens, base_rope_cos, base_rope_sin, False,
-        worker_limit=32,
-    )
-    materialize_rope_rows(
-        freqs_cos[1], freqs_sin[1], position_ids, active_tokens,
-        compressed_token_rope_cos, compressed_token_rope_sin, False,
-        worker_limit=32,
-    )
-    materialize_rope_rows(
-        freqs_cos[1], freqs_sin[1], position_ids, active_tokens, c2a_rope_cos, c2a_rope_sin, True,
-        worker_limit=32,
-    )
     c2a_compressed_lens = pl.create_tensor([tokens], dtype=pl.INT32)
     capacity = pl.tensor.dim(c2a_index_block_table, 1) * C2A_STORAGE_ROWS
-    prepare_compressed_lens(position_ids, c2a_compressed_lens, 1, capacity)
+    if fuse_c1a_lens:
+        _materialize_rope_and_lens(
+            freqs_cos, freqs_sin, position_ids, active_tokens,
+            base_rope_cos, base_rope_sin,
+            compressed_token_rope_cos, compressed_token_rope_sin,
+            c2a_rope_cos, c2a_rope_sin,
+            c2a_compressed_lens, capacity,
+            c1a_compressed_lens, c1a_capacity,
+        )
+    else:
+        materialize_rope_rows(
+            freqs_cos[0], freqs_sin[0], position_ids, active_tokens, base_rope_cos, base_rope_sin, False,
+            worker_limit=8,
+        )
+        materialize_rope_rows(
+            freqs_cos[1], freqs_sin[1], position_ids, active_tokens,
+            compressed_token_rope_cos, compressed_token_rope_sin, False,
+            worker_limit=8,
+        )
+        materialize_rope_rows(
+            freqs_cos[1], freqs_sin[1], position_ids, active_tokens, c2a_rope_cos, c2a_rope_sin, True,
+            worker_limit=8,
+        )
+        prepare_compressed_lens(position_ids, c2a_compressed_lens, 1, capacity)
     window_blocks_per_layer = pl.tensor.dim(window_cache_pool, 0) // N_LAYERS
     compressed_blocks_per_source = pl.tensor.dim(compressed_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
     index_blocks_per_source = pl.tensor.dim(index_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
@@ -294,6 +394,13 @@ def decode_encoder(
                     x_hc, x_hc, engram_kv_window, engram_signal, rank,
                     previous_engram_gate, previous_mesh_done, mask_zero_rows=False,
                     fuse_engram=FUSE_ENGRAM_TP8,
+                    fuse_mesh=FUSE_ENGRAM_MESH_TP8,
+                    mesh_residual=attention_hidden,
+                    mesh_partial=attn_partial,
+                    mesh_hc_mix=moe_hc_mix,
+                    mesh_window=mesh_window,
+                    mesh_signal=mesh_signal,
+                    mesh_epoch=pl.cast(3 + 2 * (layer - 1), pl.INT32),
                 )
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
@@ -472,7 +579,8 @@ def decode_encoder(
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
             next_is_fused_reuse = FUSE_MOE_MESH_REUSE_ATTN and 2 <= layer and layer < 19 and (layer - 2) % 6 < 5
             next_is_fused_source = FUSE_SOURCE_FULL and (layer == 1 or layer == 7 or layer == 19)
-            next_owns_mesh = next_is_fused_reuse or next_is_fused_source
+            next_is_fused_engram = FUSE_ENGRAM_MESH_TP8 and (layer == 0 or layer == 13)
+            next_owns_mesh = next_is_fused_reuse or next_is_fused_source or next_is_fused_engram
             previous_mesh_done = moe_tp(
                 attention_hidden, attention_pre_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
@@ -567,6 +675,9 @@ def decode_decoder(
     prev_attention_hidden: pl.Tensor = None,
     prev_attn_partial: pl.Tensor = None,
     prev_moe_hc_mix: pl.Tensor = None,
+    precomputed_c1a_lens: pl.Tensor = None,
+    has_precomputed_c1a_lens: pl.constexpr = False,
+    defer_final_mesh: pl.constexpr = False,
 ):
     x_hc.bind_dynamic(0, T_DYN)
     pre_mix.bind_dynamic(0, T_DYN)
@@ -583,9 +694,12 @@ def decode_decoder(
     position_ids.bind_dynamic(0, T_DYN)
     compressed_token_rope_cos = pl.slice(token_rope_cos, [tokens, ROPE_DIM // 2], [0, 0])
     compressed_token_rope_sin = pl.slice(token_rope_sin, [tokens, ROPE_DIM // 2], [0, 0])
-    c1a_compressed_lens = pl.create_tensor([tokens], dtype=pl.INT32)
-    capacity = pl.tensor.dim(c1a_index_block_table, 1) * C1A_STORAGE_ROWS
-    prepare_compressed_lens(position_ids, c1a_compressed_lens, 0, capacity)
+    if has_precomputed_c1a_lens:
+        c1a_compressed_lens = precomputed_c1a_lens
+    else:
+        c1a_compressed_lens = pl.create_tensor([tokens], dtype=pl.INT32)
+        capacity = pl.tensor.dim(c1a_index_block_table, 1) * C1A_STORAGE_ROWS
+        prepare_compressed_lens(position_ids, c1a_compressed_lens, 0, capacity)
     window_blocks_per_layer = pl.tensor.dim(window_cache_pool, 0) // N_LAYERS
     compressed_blocks_per_source = pl.tensor.dim(compressed_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
     index_blocks_per_source = pl.tensor.dim(index_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
@@ -624,10 +738,20 @@ def decode_decoder(
     pool_runs = pl.create_tensor([5, tokens + 1], dtype=pl.INT32)
     pool_width = pool_block_capacity * CANDIDATE_BLOCK_SIZE
     pool_dense_width = pl.min(pool_width, pl.tensor.dim(c1a_index_block_table, 1) * 128)
+    x_hc_view = pl.slice(x_hc, [tokens, HC_MULT, D], [0, 0, 0])
+    if FUSE_MOE_MESH_REUSE_ATTN:
+        x_hc_cap0 = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
+        x_hc_cap1 = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
+        x_hc_cap2 = pl.create_tensor([tokens, HC_MULT, D], dtype=pl.FP32)
+    else:
+        x_hc_cap0 = x_hc_view
+        x_hc_cap1 = x_hc_view
+        x_hc_cap2 = x_hc_view
     for layer in pl.range(20, 40):
         next_is_fused_reuse = FUSE_MOE_MESH_REUSE_ATTN and layer + 1 < 40 and (layer + 1 - 20) % 4 != 0
         next_is_fused_reindex = FUSE_MOE_MESH_REUSE_ATTN and layer + 1 < 40 and (layer + 1 - 20) % 4 == 0
-        next_owns_mesh = next_is_fused_reuse or next_is_fused_reindex
+        next_is_final_lm = defer_final_mesh and layer == 39
+        next_owns_mesh = next_is_fused_reuse or next_is_fused_reindex or next_is_final_lm
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
             layer_window_cache = pl.slice(window_cache_pool, [window_blocks_per_layer, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], [layer * window_blocks_per_layer, 0, 0, 0])
@@ -739,8 +863,16 @@ def decode_decoder(
                     fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
                 )
             else:
+                if FUSE_MOE_MESH_REUSE_ATTN and layer == DSPARK_TARGET_LAYER_IDS[0]:
+                    layer_x_hc = x_hc_cap0
+                elif FUSE_MOE_MESH_REUSE_ATTN and layer == DSPARK_TARGET_LAYER_IDS[1]:
+                    layer_x_hc = x_hc_cap1
+                elif FUSE_MOE_MESH_REUSE_ATTN and layer == DSPARK_TARGET_LAYER_IDS[2]:
+                    layer_x_hc = x_hc_cap2
+                else:
+                    layer_x_hc = x_hc_view
                 decode_c1a_reuse(
-                    x_hc, pre_mix,
+                    layer_x_hc, pre_mix,
                     layer_hc_fn, layer_hc_scale, layer_hc_base,
                     layer_norm_weight,
                     layer_wq_a, layer_wq_a_scale,
@@ -763,13 +895,6 @@ def decode_decoder(
                     out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                     fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
                 )
-                if FUSE_MOE_MESH_REUSE_ATTN:
-                    if layer >= DSPARK_TARGET_LAYER_IDS[0] and layer <= DSPARK_LAST_TARGET_LAYER:
-                        reuse_column = (layer - DSPARK_TARGET_LAYER_IDS[0]) * D
-                        (x_hc, dspark_target_hidden), _reuse_tid = pl.spmd_submit(
-                            capture_dspark_target_hidden, x_hc, dspark_target_hidden, active_tokens,
-                            reuse_column, core_num=pl.min(MOE_TOKENS, 64),
-                        )
             ffn_routed_base = weight_layer * N_EXPERTS
             ffn_hc_fn: pl.Tensor[[MIX_HC, HC_DIM], pl.FP32] = pl.slice(hc_ffn_fn, [MIX_HC, HC_DIM], [weight_layer * MIX_HC, 0])
             ffn_hc_scale: pl.Tensor[[3], pl.FP32] = pl.slice(hc_ffn_scale, [3], [weight_layer * 3])
@@ -787,6 +912,14 @@ def decode_decoder(
             ffn_shared_w2_scale: pl.Tensor[[W2_K // MX_GROUP, D], pl.FP8E8M0] = pl.slice(shared_w2_scale, [W2_K // MX_GROUP, D], [weight_layer * (W2_K // MX_GROUP), 0])
             ffn_shared_w3: pl.Tensor[[D, MOE_INTER], pl.FP8E4M3FN] = shared_w3[weight_layer]
             ffn_shared_w3_scale: pl.Tensor[[D // MX_GROUP, MOE_INTER], pl.FP8E8M0] = pl.slice(shared_w3_scale, [D // MX_GROUP, MOE_INTER], [weight_layer * (D // MX_GROUP), 0])
+            if FUSE_MOE_MESH_REUSE_ATTN and layer == DSPARK_TARGET_LAYER_IDS[0]:
+                moe_x_hc_in = x_hc_cap0
+            elif FUSE_MOE_MESH_REUSE_ATTN and layer == DSPARK_TARGET_LAYER_IDS[1]:
+                moe_x_hc_in = x_hc_cap1
+            elif FUSE_MOE_MESH_REUSE_ATTN and layer == DSPARK_TARGET_LAYER_IDS[2]:
+                moe_x_hc_in = x_hc_cap2
+            else:
+                moe_x_hc_in = x_hc_view
             moe_tp(
                 attention_hidden, attention_pre_mix,
                 ffn_hc_fn, ffn_hc_scale, ffn_hc_base,
@@ -802,7 +935,7 @@ def decode_decoder(
                 rank, 3 + 2 * layer, active_tokens, N_EXPERTS, TOPK, T, TARGET_ROUTE_SLOTS,
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq,
                 layer + 1 < N_LAYERS, active_only=True,
-                fuse_attn_mesh=FUSE_ATTN_MESH_MOE, x_hc_in=x_hc, attn_partial=attn_partial,
+                fuse_attn_mesh=FUSE_ATTN_MESH_MOE, x_hc_in=moe_x_hc_in, attn_partial=attn_partial,
                 attn_post_mix=attn_post_mix, attn_residual_mix=attn_residual_mix,
                 moe_hc_mix=moe_hc_mix, skip_moe_mesh=next_owns_mesh,
             )
@@ -814,7 +947,12 @@ def decode_decoder(
                 capture_dspark_target_hidden, x_hc, dspark_target_hidden, active_tokens,
                 target_column, core_num=pl.min(MOE_TOKENS, 64),
             )
-    return x_hc
+    if FUSE_MOE_MESH_REUSE_ATTN:
+        _cap3_out, _cap3_tid = pl.spmd_submit(
+            capture_dspark_target_hidden_3, x_hc_cap0, x_hc_cap1, x_hc_cap2,
+            dspark_target_hidden, active_tokens, core_num=24,
+        )
+    return x_hc, attention_hidden, attn_partial, moe_hc_mix
 
 
 @pl.jit.inline(auto_scope=False)
@@ -895,9 +1033,14 @@ def decode_fwd(
     shared_w1_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
     shared_w2_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (W2_K // MX_GROUP), D], pl.FP8E8M0],
     shared_w3_scale: pl.Tensor[[WEIGHT_BANK_SIZE * (D // MX_GROUP), MOE_INTER], pl.FP8E8M0],
+    defer_final_mesh: pl.constexpr = False,
 ):
     """Run the decode backbone and retain final HC state in the input buffers."""
     engram_ids.bind_dynamic(0, ENGRAM_LOOKUPS_DYN)
+    c1a_index_block_table.bind_dynamic(1, FWD_C1A_TABLE_DYN)
+    tokens_fwd = pl.tensor.dim(x_hc, 0)
+    c1a_compressed_lens = pl.create_tensor([tokens_fwd], dtype=pl.INT32)
+    c1a_capacity = pl.tensor.dim(c1a_index_block_table, 1) * C1A_STORAGE_ROWS
     compressed_token_rope_cos = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     compressed_token_rope_sin = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     attn_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
@@ -936,8 +1079,11 @@ def decode_fwd(
         index_wq_b_scale,
         routed_w13_scale, routed_w2_scale,
         shared_w1_scale, shared_w2_scale, shared_w3_scale,
+        c1a_compressed_lens=c1a_compressed_lens,
+        c1a_capacity=c1a_capacity,
+        fuse_c1a_lens=True,
     )
-    result = decode_decoder(
+    result, final_res, final_partial, final_hc_mix = decode_decoder(
         attn_collapsed, attn_sq,
         encoder_hidden, encoder_pre_mix, dspark_target_hidden,
         hc_attn_fn, hc_attn_scale, hc_attn_base,
@@ -971,5 +1117,8 @@ def decode_fwd(
         prev_attention_hidden=enc_attn_hidden,
         prev_attn_partial=enc_attn_partial,
         prev_moe_hc_mix=enc_moe_hc_mix,
+        precomputed_c1a_lens=c1a_compressed_lens,
+        has_precomputed_c1a_lens=True,
+        defer_final_mesh=defer_final_mesh,
     )
-    return result, encoder_pre_mix
+    return result, encoder_pre_mix, final_res, final_partial, final_hc_mix

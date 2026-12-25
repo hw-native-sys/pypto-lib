@@ -22,8 +22,8 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 from pypto.runtime import pto_isa_include_dir
 
-from .comm_mesh import MESH_SIGNAL_ROWS, clear_mesh_signals
-from .config import D, DSPARK_QUERY_WIDTH, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP
+from .comm_mesh import MESH_SIGNAL_ROWS, clear_mesh_signals, mesh_local_buffers
+from .config import D, DSPARK_INCLUDE_DIR, DSPARK_QUERY_WIDTH, FLASH, T_PAD, TP_SIZE, VOCAB_PER_TP
 from .markov import MARKOV_RANK, _markov_scores
 from .vocab_argmax import WINNER_WORDS, exchange_winners, fold_winner_records, vocab_panel_winner
 
@@ -46,10 +46,56 @@ ARGMAX_SHARDS = 8
 ARGMAX_PANEL = (VOCAB_PER_TP + ARGMAX_SHARDS * 64 - 1) // (ARGMAX_SHARDS * 64) * 64
 
 
-@pl.jit.extern(core_type="aic", source=Path(__file__).parent / "kernels" / "mega_lm_head_project_tp8.cpp",
-               include_dirs=(pto_isa_include_dir(),))
-def _mega_lm_head_project_tp8(selected: pl.Tensor, weight: pl.Tensor, shard: pl.Out[pl.Tensor]):
-    """Project padded hidden rows into one contiguous TP8 vocabulary shard."""
+_LM_HEAD_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
+_LM_HEAD_SOURCE = _LM_HEAD_KERNELS_DIR / "mega_lm_head_project_tp8.cpp"
+LM_HEAD_WORKSPACE_BYTES = 360448
+
+
+@pl.jit.inline(auto_scope=False)
+def _lm_local_buffer(buf: pl.Tensor):
+    return buf
+
+
+@pl.jit.extern(
+    core_type="mixed",
+    aic_source=_LM_HEAD_SOURCE,
+    aiv_source=_LM_HEAD_SOURCE,
+    include_dirs=(pto_isa_include_dir(), _LM_HEAD_KERNELS_DIR, DSPARK_INCLUDE_DIR),
+    dual_aiv_dispatch=True,
+)
+def _mega_lm_head_project_tp8(
+    selected: pl.Tensor,
+    weight: pl.Tensor,
+    pre_mix: pl.Tensor,
+    norm_weight: pl.Tensor,
+    active_widths: pl.Tensor,
+    slot_ids: pl.Tensor,
+    generations: pl.Tensor,
+    state_tokens: pl.Tensor,
+    state_meta: pl.Tensor,
+    mesh_residual: pl.Tensor,
+    mesh_partial: pl.Tensor,
+    mesh_hc_mix: pl.Tensor,
+    mesh_window: pl.Tensor,
+    mesh_signal: pl.Tensor,
+    x_hc: pl.InOut[pl.Tensor],
+    winners_window: pl.InOut[pl.Tensor],
+    logits_window: pl.InOut[pl.Tensor],
+    signal: pl.InOut[pl.Tensor],
+    shard: pl.Out[pl.Tensor],
+    collapsed_out: pl.Out[pl.Tensor],
+    decisions: pl.Out[pl.Tensor],
+    workspace: pl.Out[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    logits_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    mesh_win_ctx: pl.Scalar[pl.INT64],
+    mesh_sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    mesh_epoch: pl.Scalar[pl.INT32],
+    mode: pl.Scalar[pl.INT32],
+):
+    """Project TP8 vocabulary shard with optional fused mesh, HC head norm, argmax, exchange, and verify."""
     ...
 
 
@@ -111,11 +157,160 @@ def lm_head_project_direct(
     shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
     if MEGA_LM_HEAD_TP8:
         project_workers = pl.min(32, pl.system.available_cluster_count())
+        dummy_bf = pl.create_tensor([1], dtype=pl.BF16)
+        dummy_f32 = pl.create_tensor([1], dtype=pl.FP32)
+        dummy_i32 = pl.create_tensor([1], dtype=pl.INT32)
+        dummy_xhc = pl.create_tensor([1], dtype=pl.FP32)
+        dummy_win = pl.create_tensor([1], dtype=pl.INT32)
+        dummy_logits = pl.create_tensor([1], dtype=pl.BF16)
+        dummy_sig = pl.create_tensor([1], dtype=pl.INT32)
+        dummy_col = pl.create_tensor([1], dtype=pl.BF16)
+        dummy_dec = pl.create_tensor([1], dtype=pl.INT32)
+        dummy_ws = pl.create_tensor([1], dtype=pl.UINT8)
+        zero64 = pl.cast(0, pl.INT64)
+        zero32 = pl.cast(0, pl.INT32)
         with pl.spmd(project_workers, name_hint="lm_head_project", allow_early_resolve=True) as proj_done:
-            _mega_lm_head_project_tp8(selected, weight, shard)
+            _mega_lm_head_project_tp8(
+                selected, weight,
+                dummy_f32, dummy_bf,
+                dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
+                dummy_f32, dummy_bf, dummy_f32, dummy_bf, dummy_i32,
+                dummy_xhc, dummy_win, dummy_logits, dummy_sig,
+                shard, dummy_col, dummy_dec, dummy_ws,
+                zero64, zero64, zero64, zero64, zero64, zero32, zero32, zero32,
+            )
     else:
         shard, proj_done = _lm_head_project_into(selected, weight, shard, pl.cast(0, pl.INDEX))
     return shard, proj_done
+
+
+@pl.jit.inline(auto_scope=False)
+def lm_head_target_greedy_tp8(
+    x_hc: pl.Tensor,
+    pre_mix: pl.Tensor,
+    norm_weight: pl.Tensor,
+    weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+    active_widths: pl.Tensor,
+    slot_ids: pl.Tensor,
+    generations: pl.Tensor,
+    state_tokens: pl.Tensor,
+    state_meta: pl.Tensor,
+    winners_window: pld.DistributedTensor,
+    logits_window: pld.DistributedTensor,
+    signal: pld.DistributedTensor,
+    decisions: pl.Tensor,
+    rank: pl.Scalar[pl.INT32],
+    fuse_mesh: pl.constexpr = False,
+    mesh_residual: pl.Tensor = None,
+    mesh_partial: pl.Tensor = None,
+    mesh_hc_mix: pl.Tensor = None,
+    mesh_window: pld.DistributedTensor = None,
+    mesh_signal: pld.DistributedTensor = None,
+    mesh_epoch: pl.Scalar[pl.INT32] = 0,
+):
+    """Fuse target hc_head_norm (and optional L39 mesh), LM head projection, row-0 publish, argmax, exchange, and greedy verify."""
+    shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
+    workspace = pl.create_tensor([LM_HEAD_WORKSPACE_BYTES], dtype=pl.UINT8)
+    dummy_sel = pl.create_tensor([1], dtype=pl.BF16)
+    dummy_col = pl.create_tensor([1], dtype=pl.BF16)
+    win_buf, sig_buf = mesh_local_buffers(winners_window, signal)
+    logits_buf = _lm_local_buffer(logits_window)
+    win_ctx = pld.get_comm_ctx(winners_window)
+    logits_ctx = pld.get_comm_ctx(logits_window)
+    sig_ctx = pld.get_comm_ctx(signal)
+    if fuse_mesh:
+        mw_buf, ms_buf = mesh_local_buffers(mesh_window, mesh_signal)
+        mw_ctx = pld.get_comm_ctx(mesh_window)
+        ms_ctx = pld.get_comm_ctx(mesh_signal)
+        with pl.spmd(32, name_hint="mega_lm_head_target_greedy", sync_start=True, allow_early_resolve=True) as done:
+            _mega_lm_head_project_tp8(
+                dummy_sel, weight,
+                pre_mix, norm_weight,
+                active_widths, slot_ids, generations, state_tokens, state_meta,
+                mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf,
+                x_hc, win_buf, logits_buf, sig_buf,
+                shard, dummy_col, decisions, workspace,
+                win_ctx, logits_ctx, sig_ctx, mw_ctx, ms_ctx,
+                rank, pl.cast(mesh_epoch, pl.INT32), pl.cast(3, pl.INT32),
+            )
+    else:
+        dummy_f32 = pl.create_tensor([1], dtype=pl.FP32)
+        dummy_bf = pl.create_tensor([1], dtype=pl.BF16)
+        dummy_i32 = pl.create_tensor([1], dtype=pl.INT32)
+        zero64 = pl.cast(0, pl.INT64)
+        zero32 = pl.cast(0, pl.INT32)
+        with pl.spmd(32, name_hint="mega_lm_head_target_greedy", sync_start=True, allow_early_resolve=True) as done:
+            _mega_lm_head_project_tp8(
+                dummy_sel, weight,
+                pre_mix, norm_weight,
+                active_widths, slot_ids, generations, state_tokens, state_meta,
+                dummy_f32, dummy_bf, dummy_f32, dummy_bf, dummy_i32,
+                x_hc, win_buf, logits_buf, sig_buf,
+                shard, dummy_col, decisions, workspace,
+                win_ctx, logits_ctx, sig_ctx, zero64, zero64,
+                rank, zero32, pl.cast(1, pl.INT32),
+            )
+    return done
+
+
+@pl.jit.inline(auto_scope=False)
+def lm_head_draft_fused_tp8(
+    x_hc: pl.Tensor,
+    pre_mix: pl.Tensor,
+    norm_weight: pl.Tensor,
+    weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+    collapsed_out: pl.Tensor,
+    fuse_mesh: pl.constexpr = False,
+    mesh_residual: pl.Tensor = None,
+    mesh_partial: pl.Tensor = None,
+    mesh_hc_mix: pl.Tensor = None,
+    mesh_window: pld.DistributedTensor = None,
+    mesh_signal: pld.DistributedTensor = None,
+    rank: pl.Scalar[pl.INT32] = 0,
+    mesh_epoch: pl.Scalar[pl.INT32] = 0,
+):
+    """Fuse draft hc_head_norm_store (and optional Draft-L2 mesh) and LM head projection."""
+    shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
+    workspace = pl.create_tensor([LM_HEAD_WORKSPACE_BYTES], dtype=pl.UINT8)
+    dummy_sel = pl.create_tensor([1], dtype=pl.BF16)
+    dummy_i32 = pl.create_tensor([1], dtype=pl.INT32)
+    dummy_win = pl.create_tensor([1], dtype=pl.INT32)
+    dummy_logits = pl.create_tensor([1], dtype=pl.BF16)
+    dummy_sig = pl.create_tensor([1], dtype=pl.INT32)
+    dummy_dec = pl.create_tensor([1], dtype=pl.INT32)
+    zero64 = pl.cast(0, pl.INT64)
+    zero32 = pl.cast(0, pl.INT32)
+    if fuse_mesh:
+        mw_buf, ms_buf = mesh_local_buffers(mesh_window, mesh_signal)
+        mw_ctx = pld.get_comm_ctx(mesh_window)
+        ms_ctx = pld.get_comm_ctx(mesh_signal)
+        dummy_xhc = pl.create_tensor([1], dtype=pl.FP32)
+        with pl.spmd(32, name_hint="mega_lm_head_draft_fused", sync_start=True, allow_early_resolve=True) as done:
+            _mega_lm_head_project_tp8(
+                dummy_sel, weight,
+                pre_mix, norm_weight,
+                dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
+                mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf,
+                dummy_xhc, dummy_win, dummy_logits, dummy_sig,
+                shard, collapsed_out, dummy_dec, workspace,
+                zero64, zero64, zero64, mw_ctx, ms_ctx,
+                rank, pl.cast(mesh_epoch, pl.INT32), pl.cast(4, pl.INT32),
+            )
+    else:
+        dummy_f32 = pl.create_tensor([1], dtype=pl.FP32)
+        dummy_bf = pl.create_tensor([1], dtype=pl.BF16)
+        with pl.spmd(32, name_hint="mega_lm_head_draft_fused", sync_start=True, allow_early_resolve=True) as done:
+            _mega_lm_head_project_tp8(
+                dummy_sel, weight,
+                pre_mix, norm_weight,
+                dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
+                dummy_f32, dummy_bf, dummy_f32, dummy_bf, dummy_i32,
+                x_hc, dummy_win, dummy_logits, dummy_sig,
+                shard, collapsed_out, dummy_dec, workspace,
+                zero64, zero64, zero64, zero64, zero64,
+                zero32, zero32, pl.cast(2, pl.INT32),
+            )
+    return shard, done
 
 
 @pl.jit.inline
@@ -241,6 +436,30 @@ def clear_decode_signals(
     draft: pld.DistributedTensor,
 ):
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="clear_decode_signals"):
+        anchor = pl.read(committed, [0])
+        for counter in pl.range(MESH_SIGNAL_ROWS):
+            pl.write(mesh_signal, [counter, 0], pl.cast(0, pl.INT32))
+        for peer in pl.range(TP_SIZE):
+            pl.write(engram_signal, [peer, 0], pl.cast(0, pl.INT32))
+            pl.write(target, [peer, 0], pl.cast(0, pl.INT32))
+        for slot in pl.range(DSPARK_QUERY_WIDTH * TP_SIZE):
+            pl.write(draft, [slot, 0], pl.cast(0, pl.INT32))
+        pl.write(committed, [0], anchor)
+    return committed
+
+
+@pl.jit.inline(auto_scope=False)
+def clear_decode_signals_guarded(
+    committed: pl.Tensor,
+    mesh_signal: pld.DistributedTensor,
+    engram_signal: pld.DistributedTensor,
+    target: pld.DistributedTensor,
+    draft: pld.DistributedTensor,
+    handled: pl.Tensor[[8], pl.INT32],
+    guard_task: pl.Scalar[pl.TASK_ID],
+):
+    with pl.spmd(1, name_hint="clear_decode_signals", predicate=(handled[0] == 0), deps=[guard_task]):
+        _core = pl.tile.get_block_idx()
         anchor = pl.read(committed, [0])
         for counter in pl.range(MESH_SIGNAL_ROWS):
             pl.write(mesh_signal, [counter, 0], pl.cast(0, pl.INT32))

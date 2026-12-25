@@ -54,7 +54,9 @@ constexpr int WEIGHT_SUM = 65536;
 constexpr int WEIGHT_FLAG = 7;
 // Use intra-block flag 6 (and 22 for lane 1) for Q-B delivery so it never aliases OAPipe flags 0/1.
 constexpr int QB_FLAG = 6;
+constexpr uint16_t PROLOG_AIC_KV_DONE = 1;
 constexpr int PROLOG_LOCAL_HC_READY = 12; // C -> V0 & V1 (all 32 clusters, 12 & 28)
+constexpr int PROLOG_LOCAL_KV_READY = 13; // C -> V0 & V1 (all 32 clusters, 13 & 29)
 // FIX can deliver Q-B while Sinkhorn is still using UB [0, 9856).
 constexpr int QB_ACC = 32768;
 static_assert(9472 + MAX_T * 16 * 4 <= QB_ACC && QB_ACC + 16 * 128 * 4 <= WEIGHT_SUM);
@@ -97,6 +99,24 @@ __aicore__ inline void project_panel(Args args, int worker, Field input, Field s
     TPUSH<Pipe, Acc<N>, ONE>(pipe, acc);
 }
 
+template <int FullK, int K, int N, int Pitch, int Base, bool WaitPreloadEv2 = false>
+__aicore__ inline void project_direct_bf16(Args args, int worker, Field input, Field scales, __gm__ BF* dst) {
+    Mat<FullK, N> w;
+    ScaleB<FullK, N> sw;
+    TASSIGN(w, 0);
+    TASSIGN(sw, FullK * N);
+    Mat<16, FullK> x;
+    ScaleA<FullK> sx;
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(
+        x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
+    if constexpr (WaitPreloadEv2)
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+    Acc<N> acc;
+    project<FullK, K, N>(x, sx, w, sw, acc, true);
+    ND<BF, 16, N, Pitch> out(dst);
+    TSTORE(out, acc);
+}
+
 template <int FullK, int N, int Width>
 __aicore__ inline void preload_panels(Args args, int block, Arg weight, Arg scale) {
     // The last Q-A or KV extract must finish before MTE2 overwrites its L1 panel.
@@ -134,6 +154,49 @@ __aicore__ inline void project_panels(Mat<16, FullK>& x, ScaleA<FullK>& sx) {
     set_intra_block(PIPE_FIX, 16 + QB_FLAG);
 }
 
+// Direct Fixpipe TSTORE for all non-RoPE attention Q-B panels (all 16 w0 panels and 8 even-worker
+// w1 panels). Only the 8 odd-worker w1 panels (v % 4 == 3) forward FP32 accumulators to AIV1 RoPE.
+template <int FullK, int K, int N, int Width>
+__aicore__ inline void project_attn_qb_preloaded(Args args, int worker, Field input, Field scales) {
+    constexpr int Base = 2 * PanelBytes<FullK, N>;
+    static_assert(N == 128 && Width == 32 * N);
+    static_assert(Base + 16 * (FullK + FullK / 32) <= 512 * 1024);
+    Mat<16, FullK> x;
+    ScaleA<FullK> sx;
+    load_activation<FullK, Base, Base + 16 * FullK, 8>(
+        x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+
+    Mat<FullK, N> w0, w1;
+    ScaleB<FullK, N> sw0, sw1;
+    TASSIGN(w0, 0);
+    TASSIGN(sw0, FullK * N);
+    TASSIGN(w1, PanelBytes<FullK, N>);
+    TASSIGN(sw1, PanelBytes<FullK, N> + FullK * N);
+
+    Acc<N> acc;
+    project<FullK, K, N>(x, sx, w0, sw0, acc, true);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    ND<BF, 16, N, Width> out0(data<BF>(args, QUERY) + (worker * 2) * N);
+    TSTORE(out0, acc);
+    set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+    project<FullK, K, N>(x, sx, w1, sw1, acc, false);
+    if ((worker & 1) != 0) {
+        Vec<float, 16, N> dst;
+        TASSIGN(dst, QB_ACC);
+        TMOV<decltype(dst), Acc<N>, AccToVecMode::SingleModeVec1>(dst, acc);
+        set_intra_block(PIPE_FIX, 16 + QB_FLAG);
+    } else {
+        ND<BF, 16, N, Width> out1(data<BF>(args, QUERY) + (worker * 2 + 1) * N);
+        TSTORE(out1, acc);
+    }
+}
+
 template <int FullK, int K, int N, int Width>
 __aicore__ inline void panels_preloaded(Args args, int worker, Field input, Field scales) {
     constexpr int Base = 2 * PanelBytes<FullK, N>;
@@ -146,20 +209,6 @@ __aicore__ inline void panels_preloaded(Args args, int worker, Field input, Fiel
         x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
     wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
     project_panels<FullK, K, N, true>(x, sx);
-}
-
-// Overlap the second weight load with the first MMADs on workers busy through phase two.
-template <int FullK, int K, int N, int Width>
-__aicore__ inline void panels(Args args, int block, Field input, Field scales, Arg weight, Arg scale) {
-    constexpr int Base = 2 * PanelBytes<FullK, N>;
-    static_assert(N == 128 && Width == 32 * N);
-    static_assert(Base + 16 * (FullK + FullK / 32) <= 512 * 1024);
-    Mat<16, FullK> x;
-    ScaleA<FullK> sx;
-    preload<FullK, N, Width>(args, weight, scale, block * 2);
-    load_activation<FullK, Base, Base + 16 * FullK, 8>(x, sx, data<F8>(args, input), data<E8>(args, scales));
-    preload<FullK, N, Width, PanelBytes<FullK, N>>(args, weight, scale, block * 2 + 1);
-    project_panels<FullK, K, N, false>(x, sx);
 }
 
 // Four consecutive NZ accumulators appear as one [16,64] tile to FIX.
@@ -225,51 +274,53 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active) {
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
     HcAcc hc_acc(active);
     TASSIGN(hc_acc, 0);
-    const bool preload_index = (worker >= 16 && worker < 20) || worker >= 22;
     if (worker < 28) {
         mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
-        if (worker < 20)
+        if (worker < 20) {
+            mega_sync::aic_signal<PROLOG_AIC_KV_DONE>();
             preload<5120, 64, 1280>(args, WQA, SQA, worker);
-        else
+        } else {
             preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
+        }
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
         mega_sync::aic_wait_aiv0<ATTN_LOCAL_NORM_READY, PIPE_MTE2>();
         if (worker < 20) {
             project_panel<5120, 512, 64, QKV_X_BASE, OAPipe, true>(args, worker, X, SX);
         } else {
-            project_panel<5120, 640, 64, QKV_X_BASE, OAPipe, true>(args, worker, X, SX);
-            if (worker < 22) {
-                // KV and the BF16 projection reuse L1, L0A/B and L0C.
-                set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-                set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-                wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-                set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-                wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
-                wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-                index_weight(args, worker - 20);
-            }
+            // Direct Fixpipe store to KV_PROJ skips OAPipe and AIV conversion.
+            project_direct_bf16<5120, 640, 64, 512, QKV_X_BASE, true>(
+                args, worker, X, SX, data<BF>(args, KV_PROJ) + (worker - 20) * 64);
+            mega_sync::aic_signal<PROLOG_AIC_KV_DONE>();
         }
+        mega_sync::aic_forward_to_aiv<PROLOG_AIC_KV_DONE, PROLOG_LOCAL_KV_READY, true, true>();
         if (worker < 16) {
             preload_panels<1280, 128, 4096>(args, worker, WQB, SQB);
             set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-        } else if (preload_index) {
+        } else {
+            // Preload INDEX_WQB on ALL workers 16..27 (including 20..21) to eliminate the cold-load straggler.
             preload_panels<1280, 128, 4096>(args, worker - 16, INDEX_WQB, INDEX_SQB);
             set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-        } else {
-            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
         }
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         mega_sync::aic_wait_aiv0<ATTN_LOCAL_QBNORM_READY, PIPE_MTE2>();
         if (worker < 16)
-            panels_preloaded<1280, 320, 128, 4096>(args, worker, QB_X, QB_SX);
-        else if (preload_index)
-            panels_preloaded<1280, 256, 128, 4096>(args, worker, QB_X, QB_SX);
+            project_attn_qb_preloaded<1280, 320, 128, 4096>(args, worker, QB_X, QB_SX);
         else
-            panels<1280, 256, 128, 4096>(args, worker - 16, QB_X, QB_SX, INDEX_WQB, INDEX_SQB);
+            panels_preloaded<1280, 256, 128, 4096>(args, worker, QB_X, QB_SX);
         mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, PROLOG_LOCAL_HC_READY, true, true>();
+        if (worker >= 20 && worker < 22) {
+            // Run index_weight AFTER INDEX_WQB so it overlaps AIV index_query instead of stalling INDEX_WQB preload.
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
+            set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
+            index_weight(args, worker - 20);
+        }
     } else {
+        mega_sync::aic_signal<PROLOG_AIC_KV_DONE>();
         if (active > 0)
             preload_hc<0, 4>(args, worker - 28);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
@@ -282,6 +333,7 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active) {
         mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
         // Release Sinkhorn (v = 60..63 on workers 30..31) immediately after HC finishes.
         mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, PROLOG_LOCAL_HC_READY, true, true>();
+        mega_sync::aic_forward_to_aiv<PROLOG_AIC_KV_DONE, PROLOG_LOCAL_KV_READY, true, true>();
         preload_panels<1280, 128, 4096>(args, worker - 16, INDEX_WQB, INDEX_SQB);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
         if (active > 0) {
@@ -305,20 +357,15 @@ __aicore__ inline void pop_projection(Vec<BF, 16, N>& rounded) {
     TFREE<Pipe, ONE>(pipe);
 }
 
-__aicore__ inline void store_qkv(Args args, int worker, int active) {
+__aicore__ inline void store_qa(Args args, int worker, int active) {
     Vec<BF, 16, 64> rounded;
     pop_projection<64, OAPipe>(rounded);
-    if (worker < 20) {
-        Vec<float, 1, 16> sums;
-        TASSIGN(sums, 18432);
-        querySquaresVF<decltype(rounded), decltype(sums)>(sums.data(), rounded.data(), active);
-        computed();
-        store_vec<BF, 16, 64, 1280>(data<BF>(args, Q_PROJ) + worker * 64, rounded);
-        store_vec<float, 1, 16>(data<float>(args, Q_SQ) + worker * 16, sums);
-    } else {
-        computed();
-        store_vec<BF, 16, 64, 512>(data<BF>(args, KV_PROJ) + (worker - 20) * 64, rounded);
-    }
+    Vec<float, 1, 16> sums;
+    TASSIGN(sums, 18432);
+    querySquaresVF<decltype(rounded), decltype(sums)>(sums.data(), rounded.data(), active);
+    computed();
+    store_vec<BF, 16, 64, 1280>(data<BF>(args, Q_PROJ) + worker * 64, rounded);
+    store_vec<float, 1, 16>(data<float>(args, Q_SQ) + worker * 16, sums);
 }
 
 __aicore__ inline void query_norm_quant(Args args, int strip, int active) {
@@ -780,32 +827,23 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
     else
         fresh_normalize_tickets(args, v, active, mix);
 
-    // Separate Q-A (workers 0..19) and KV (workers 20..27) publication; reduce_weight writes only
-    // kernel output INDEX_WEIGHTS so it pre-arrives both QA and KV completions.
+    // Only Q-A (workers 0..19) traverses OAPipe; WKV (workers 20..27) writes KV_PROJ directly via Fixpipe.
     if (worker < 20 && lane == 0) {
-        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
-        store_qkv(args, worker, active);
+        store_qa(args, worker, active);
         mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
-    } else if (worker < 28 && lane == 0) {
-        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
-        store_qkv(args, worker, active);
-        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
     } else {
         mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
-        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
-        if (worker >= 20 && worker < 22 && lane == 1)
-            reduce_weight(args, worker - 20, active);
     }
 
-    // query_norm_quant depends only on Q-A; publish_window_row writes only kernel output WINDOW.
+    // query_norm_quant depends only on Q-A; publish_window_row waits on direct Fixpipe PROLOG_LOCAL_KV_READY.
     if (v < 20) {
         mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE2>();
         query_norm_quant(args, v, active);
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
-        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
+        wait_intra_block(PIPE_MTE3, PROLOG_LOCAL_KV_READY);
     } else if (v < 20 + active) {
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
-        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE2>();
+        wait_intra_block(PIPE_MTE2, PROLOG_LOCAL_KV_READY);
         publish_window_row(args, v - 20, active);
         // Retire window TSTORE from UB before attention_query reuses UB on PIPE_V/PIPE_MTE2.
         set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
@@ -816,7 +854,7 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
     } else {
         mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
         mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
-        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
+        wait_intra_block(PIPE_MTE3, PROLOG_LOCAL_KV_READY);
     }
     mega_sync::aiv_forward_to_aic<ATTN_AIV_QBNORM_DONE, ATTN_LOCAL_QBNORM_READY>(lane == 0);
 
@@ -826,16 +864,24 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
         pipe_barrier(PIPE_ALL);
     }
     if (worker < 16) {
-        attention_query(args, v);
+        // 24 of 32 attention Q-B panels were stored directly via Cube Fixpipe; only v % 4 == 3 needs RoPE.
+        if (v % 4 == 3)
+            attention_query(args, v);
     } else {
-        // Retire prior PIPE_V (compute_inv_rms, normalize, store_qkv, reduce_weight) before
-        // PIPE_S flips CTRL[60] and before index_query's PIPE_MTE2 loads Cos/Sin into UB [8192, 12288).
+        // Retire prior PIPE_V (compute_inv_rms, normalize, store_qa) before PIPE_S flips CTRL[60]
+        // and before index_query's PIPE_MTE2 loads Cos/Sin into UB [8192, 12288).
         set_flag(PIPE_V, PIPE_S, EVENT_ID7);
         wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
         set_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
         set_ctrl(sbitset1(get_ctrl(), 60));
         index_query(args, v - 32, active);
+        if (worker >= 20 && worker < 22 && lane == 1) {
+            set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+            wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
+            set_ctrl(sbitset0(get_ctrl(), 60));
+            reduce_weight(args, worker - 20, active);
+        }
     }
     if (v < 60)
         wait_intra_block(PIPE_MTE3, PROLOG_LOCAL_HC_READY);
