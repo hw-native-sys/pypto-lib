@@ -64,6 +64,38 @@ ranks in both phases, and the vocabulary projection can be sharded independently
 model to propose one to seven tokens. The target model verifies the draft and applies
 rejection sampling.
 
+### PTO Pro RMSNorm for DSpark decode
+
+With CANN's PyPTO Pro headers installed, select the checked-in A5 kernel
+before compiling [DSpark decode](../../../models/deepseek_v4_1_flash/decode_fwd_dspark.py)
+in the PTO3 environment. Run from the repository root after sourcing CANN.
+
+```bash
+model=models/deepseek_v4_1_flash
+export PYPTO_DSPARK_RMSNORM_PRO_DIR="$PWD/$model/kernels/dspark_rmsnorm_pro"
+```
+
+[Decode context KV](../../../models/deepseek_v4_1_flash/dspark_attn.py) runs
+RMSNorm after the draft context projection and passes its BF16 output to
+the QKV quantizer. The [CCE adapter](../../../models/deepseek_v4_1_flash/kernels/dspark_rmsnorm_pro.cpp)
+includes [the header](../../../models/deepseek_v4_1_flash/kernels/dspark_rmsnorm_pro/dspark_rmsnorm_pro_generated.h),
+which includes the generated [kernel.cpp](../../../models/deepseek_v4_1_flash/kernels/dspark_rmsnorm_pro/kernel.cpp).
+Prefill retains its fused normalization and quantization.
+
+After editing [the PTO Pro kernel](../../../models/deepseek_v4_1_flash/dspark_rmsnorm_pro.py),
+regenerate the checked-in source in the CANN PyPTO Pro Python environment.
+
+```bash
+model=models/deepseek_v4_1_flash
+python "$model/dspark_rmsnorm_pro.py" --emit "$model/kernels/dspark_rmsnorm_pro"
+```
+
+To export a separate copy with the PyPTO Pro support headers, pass an
+external directory to `--emit` and set `PYPTO_DSPARK_RMSNORM_PRO_DIR` to
+that directory in PTO3. Recompile after changing kernels and keep the
+selected directory available for replay. Unset the variable and recompile
+to restore the default RMSNorm.
+
 ### Static EPLB placement for decode
 
 Call [`plan_eplb_layer`](../../../models/deepseek_v4_1_flash/utils.py)
