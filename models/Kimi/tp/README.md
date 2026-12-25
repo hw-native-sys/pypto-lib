@@ -20,9 +20,12 @@ HCCL provides rank discovery, channel allocation and memory registration.
 The transport uses UB_CTP. CCU programs submit remote writes and local
 copies for short messages. For larger transfers, Vector workers issue
 batched Ascend C writes over the channels discovered on the two devices.
-The reduction runs on Vector cores in a fixed order. CP exchange uses
-the mapped Simpler windows, which also handle transfers outside the CCU
-loop limits. The mapped control words protect the reuse of each window.
+The reduction runs on Vector cores in a fixed order. AllReduce and
+two-rank ReduceScatter use one FP32 add per element. TP8 and TP16
+ReduceScatter start with the local row, add the peer row and then the
+remaining logical rows in order, and round once to BF16. CP exchange
+uses the mapped Simpler windows, which also handle transfers outside
+the CCU loop limits. Control words protect the reuse of each window.
 The TP communicator is separate from the Simpler communicator.
 Each batch writes disjoint ranges. The final write waits for the earlier
 writes on the same channel and produces the completion record. The sender

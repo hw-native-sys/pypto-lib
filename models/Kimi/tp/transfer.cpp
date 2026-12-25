@@ -12,6 +12,8 @@ namespace {
 using namespace kimi_pair;
 constexpr int MaxTile = 8192;
 
+// AR and two-rank RS need one FP32 addition. Keep the rank order for larger groups.
+template <bool Pair>
 __aicore__ inline void sum_rows(__ubuf__ BF *tiles, __ubuf__ BF *output, uint16_t width, uint16_t peers) {
     uint16_t runs = width / 64;
     __VEC_SCOPE__ {
@@ -21,7 +23,7 @@ __aicore__ inline void sum_rows(__ubuf__ BF *tiles, __ubuf__ BF *output, uint16_
             vector_f32 acc, partial;
             vlds(raw, tiles, j * 64, UNPK_B16);
             vcvt(acc, raw, mask, PART_EVEN);
-            for (uint16_t k = 1; k < peers; ++k) {
+            for (uint16_t k = 1; k < static_cast<uint16_t>(Pair ? 2 : peers); ++k) {
                 vlds(raw, tiles, k * width + j * 64, UNPK_B16);
                 vcvt(partial, raw, mask, PART_EVEN);
                 vadd(acc, acc, partial, mask, MODE_ZEROING);
@@ -48,7 +50,12 @@ __aicore__ inline void receive(Bytes x, Bytes y, Bytes received, int rank, int g
             read_rows(tmp, x + (Op == AllReduce ? 0 : rank * bytes) + base, 1, n, n);
             read_rows(tmp + n, received + base, group - 1, n, bytes);
             order<PIPE_MTE2, PIPE_V>();
-            sum_rows((__ubuf__ BF *)tmp, (__ubuf__ BF *)reduced, n / 2, group);
+            auto input = reinterpret_cast<__ubuf__ BF *>(tmp);
+            auto output = reinterpret_cast<__ubuf__ BF *>(reduced);
+            if (group == 2)
+                sum_rows<true>(input, output, n / 2, 2);
+            else
+                sum_rows<false>(input, output, n / 2, group);
             order<PIPE_V, PIPE_MTE3>();
             write_rows(y + base, reduced, 1, n, n);
         } else {
