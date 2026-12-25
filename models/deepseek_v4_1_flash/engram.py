@@ -2174,18 +2174,9 @@ def engram_native_project(
     """Project both native tables for the 16 x 4 rank kernel using the shared AIC implementation."""
     weights = pl.reshape(wkv, [ENGRAM_K, 2 * ENGRAM_WEIGHT_N])
     codes = pl.reshape(wkv_scale, [ENGRAM_K // 32, 2 * ENGRAM_WEIGHT_N])
-    if tokens <= 16:
-        done = _native_project_tile(
-            ids, payload, scales, payload14, scales14, weights, codes, kv0, kv1, tokens, 16, 2, 1,
-        )
-    elif tokens <= 32:
-        done = _native_project_tile(
-            ids, payload, scales, payload14, scales14, weights, codes, kv0, kv1, tokens, 32, 3, 3,
-        )
-    else:
-        done = _native_project_tile(
-            ids, payload, scales, payload14, scales14, weights, codes, kv0, kv1, tokens, 64, 3, 3,
-        )
+    done = _native_project_tile(
+        ids, payload, scales, payload14, scales14, weights, codes, kv0, kv1, tokens, 64, 3, 3,
+    )
     return done
 
 

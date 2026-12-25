@@ -249,16 +249,24 @@ class DSparkRankKernel:
             append_contexts=True,
         )
 
+    def _invoke(self, frame: CallFrame, values: Mapping[str, torch.Tensor | int]) -> None:
+        if self.artifact.platform == "a5" and "attention_count" in values:
+            # Match the two empty-prefix bits of the V4.1 PROGRAM schedule.
+            outer_hash = 2 * (values["attention_count"] <= 0) + (values["local_moe_tokens"] <= 0)
+            launch.invoke(self.artifact, frame, self.config, outer_calendar_hash=outer_hash)
+        else:
+            launch.invoke(self.artifact, frame, self.config)
+
     def submit(self, values: Mapping[str, torch.Tensor | int]) -> None:
         """Agree before and after eager launch. Capture callers coordinate outside recording."""
         if torch.npu.is_current_stream_capturing():
             # The frame binds the recording stream. The caller surrounds the
             # whole recording with rank_local_stage so Gloo runs outside it.
             frame = self._prepare(values)
-            launch.invoke(self.artifact, frame, self.config)
+            self._invoke(frame, values)
             return
         with rank_local_stage(self.group, "prepare DSpark submission"):
             frame = self._prepare(values)
             launch.check_frame(frame, self.config)
         with rank_local_stage(self.group, "launch DSpark kernel"):
-            launch.invoke(self.artifact, frame, self.config)
+            self._invoke(frame, values)
