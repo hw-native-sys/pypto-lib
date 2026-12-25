@@ -88,7 +88,10 @@ def _slot(directory, count=1):
 
 def inflight_slots(slots, devices):
     """A5 counts cards per sweep. A2/A3 counts concurrent entries."""
-    return _slot(slots / "inflight", devices if os.environ["PLATFORM"] == "a5" else 1)
+    directory = slots / "inflight"
+    # A full TP8 job reserves the entire A5 preparation budget.
+    count = min(devices, len(list(directory.iterdir()))) if os.environ["PLATFORM"] == "a5" else 1
+    return _slot(directory, count)
 
 
 def _assemble(compiled, cfg):

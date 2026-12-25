@@ -21,7 +21,7 @@ import torch.nn.functional as F
 
 from .comm_mesh import golden_comm, golden_mesh, mesh_case_inputs
 from .config import (
-    C1A_STORAGE_ROWS, C2A_STORAGE_ROWS, D, DRAFT_T, FLASH, ROUTED_INTER_TILE, ROUTED_NZ, ROUTED_W13_N_TILE,
+    C1A_STORAGE_ROWS, C2A_STORAGE_ROWS, D, DRAFT_T, FLASH, ROUTED_INTER_TILE, ROUTED_W13_N_TILE,
     ROUTED_W2_N_TILE, T, T_PAD, TP_SIZE,
 )
 from .engram import KV_OUT, golden_engram_projection
@@ -33,7 +33,7 @@ from .quant import (
     FP4_VALUES, interleave_w13, pack_fp4_panels, pack_fp4_w13_lanes, pack_fp8_nz, pack_mx_b_scale,
     pack_mx_b_scale_banks, pack_routed_nz, unpack_fp4_panels, unpack_fp4_w13_lanes,
 )
-from .tp_embedding import golden_embedding
+from .tp_embedding import embedding_test_ids, golden_embedding
 from .validation import operator_specs
 
 
@@ -95,7 +95,7 @@ def check_collectives(tp):
 
     vocab = FLASH.vocab_size
     table = (torch.arange(vocab) % 251).bfloat16()[:, None].expand(-1, D)
-    ids = torch.tensor([0, vocab // tp - 1, vocab // tp, vocab - 1, 0, vocab // 2])
+    ids = embedding_test_ids(tp)
     shards = table.unflatten(0, (tp, -1))
     hc, mix = golden_embedding(ids, shards)
     lookup = torch.zeros(T, D)
@@ -178,15 +178,15 @@ def check_moe():
     gate = torch.randn(experts, D).bfloat16() / D**0.5
     bias = torch.linspace(-0.2, 0.2, experts)
 
-    def expert_output(banks, tp):
+    def expert_output(banks):
         w1, w2, w3 = banks
         value = activation(x)
         g = (value @ dense(w1)).bfloat16().float().clamp(max=10)
         u = (value @ dense(w3)).bfloat16().float().clamp(-10, 10)
         hidden = activation(F.silu(g) * u)
-        return torch.stack([a @ b for a, b in zip(hidden.chunk(tp, 1), dense(w2).chunk(tp, 0))])
+        return torch.stack([a @ b for a, b in zip(hidden.chunk(TP_SIZE, 1), dense(w2).chunk(TP_SIZE, 0))])
 
-    for topk, rows in ((FLASH.num_experts_per_tok, T), (3, 5)):
+    for topk, rows in ((FLASH.num_experts_per_tok, T), (3, DRAFT_T)):
         scores = torch.logaddexp(torch.zeros(rows, experts), x[:rows].float() @ gate.float().T).sqrt()
         idx = (scores + bias).topk(topk).indices
         coeff = scores.gather(1, idx)
@@ -196,46 +196,62 @@ def check_moe():
         torch.testing.assert_close(weights, coeff)
         residual = torch.randn(rows, 4, D)
         post, comb = torch.rand(rows, 4), torch.rand(rows, 4, 4)
-        for tp in ((8,) if ROUTED_NZ else (2, 4, 8)):
-            routed_out = torch.stack([expert_output([(w[e], s[e]) for w, s in routed], tp)
-                                      for e in range(experts)], 2)
-            local = expert_output(shared, tp)[:, :rows].clone()
-            for expert in dict.fromkeys(idx.flatten().tolist()):
-                token, route = (idx == expert).nonzero(as_tuple=True)
-                local[:, token] += routed_out[:, token, expert] * coeff[token, route, None]
-            expected = local.bfloat16().float().sum(0).bfloat16().float()
-            ref_hc = torch.einsum("tsi,tso->toi", residual, comb) + expected[:, None] * post[:, :, None]
-            partials = []
-            for rank in range(tp):
-                def shard(banks):
-                    data = []
-                    for proj, (value, scale) in enumerate(banks):
-                        axis = -2 if proj == 1 else -1
-                        w, s = value.chunk(tp, axis)[rank], scale.chunk(tp, axis)[rank]
-                        pad = -(inter // tp) % ROUTED_INTER_TILE
-                        routed_weight = w.dtype == torch.uint8
-                        if pad and (routed_weight or proj == 1):
-                            w_pad = (0, 0, 0, pad) if proj == 1 else (0, pad)
-                            s_pad = (0, 0, 0, pad // 32) if proj == 1 else (0, pad)
-                            w = F.pad(w.view(torch.uint8), w_pad).view(w.dtype)
-                            s = F.pad(s, s_pad, value=127)
-                        if routed_weight:
-                            data.extend((w, s))
-                        else:
-                            data.extend((pack_fp8_nz(w), pack_mx_b_scale(s).view(torch.float8_e8m0fnu)))
-                    if banks is routed:
-                        w1, s1, w2, s2, w3, s3 = data
-                        gate_up = pack_fp4_w13_lanes(w1, w3)
-                        down = pack_fp4_panels(w2, 256)
-                        if ROUTED_NZ:
-                            gate_up, down = pack_routed_nz(gate_up, down)
-                        return (gate_up, pack_mx_b_scale_banks(interleave_w13(s1, s3)), down, pack_mx_b_scale_banks(s2))
-                    return data
-                # Both expert paths consume the independently checked routing coefficients.
-                partials.append(golden_moe_partial(x[:rows], idx, coeff, shard(routed), shard(shared)))
-            actual = golden_mesh(partials).float()
-            torch.testing.assert_close(actual, expected.bfloat16().float(), rtol=0.008, atol=0.0002)
-            torch.testing.assert_close(golden_hc_post(actual, residual, post, comb), ref_hc, rtol=0.008, atol=0.007)
+        routed_out = torch.stack([expert_output([(w[e], s[e]) for w, s in routed])
+                                  for e in range(experts)], 2)
+        local = expert_output(shared)[:, :rows].clone()
+        for expert in dict.fromkeys(idx.flatten().tolist()):
+            token, route = (idx == expert).nonzero(as_tuple=True)
+            local[:, token] += routed_out[:, token, expert] * coeff[token, route, None]
+        expected = local.bfloat16().float().sum(0).bfloat16().float()
+        ref_hc = torch.einsum("tsi,tso->toi", residual, comb) + expected[:, None] * post[:, :, None]
+        partials = []
+        for rank in range(TP_SIZE):
+            def shard(banks):
+                data = []
+                for proj, (value, scale) in enumerate(banks):
+                    axis = -2 if proj == 1 else -1
+                    w, s = value.chunk(TP_SIZE, axis)[rank], scale.chunk(TP_SIZE, axis)[rank]
+                    pad = -(inter // TP_SIZE) % ROUTED_INTER_TILE
+                    routed_weight = w.dtype == torch.uint8
+                    if pad and (routed_weight or proj == 1):
+                        w_pad = (0, 0, 0, pad) if proj == 1 else (0, pad)
+                        s_pad = (0, 0, 0, pad // 32) if proj == 1 else (0, pad)
+                        w = F.pad(w.view(torch.uint8), w_pad).view(w.dtype)
+                        s = F.pad(s, s_pad, value=127)
+                    if routed_weight:
+                        data.extend((w, s))
+                    else:
+                        data.extend((pack_fp8_nz(w), pack_mx_b_scale(s).view(torch.float8_e8m0fnu)))
+                if banks is routed:
+                    w1, s1, w2, s2, w3, s3 = data
+                    gate_up = pack_fp4_w13_lanes(w1, w3)
+                    down = pack_fp4_panels(w2, 256)
+                    gate_up, down = pack_routed_nz(gate_up, down)
+                    return (gate_up, pack_mx_b_scale_banks(interleave_w13(s1, s3)), down, pack_mx_b_scale_banks(s2))
+                return data
+            # Both expert paths consume the independently checked routing coefficients.
+            partials.append(golden_moe_partial(x[:rows], idx, coeff, shard(routed), shard(shared)))
+        actual = golden_mesh(partials).float()
+        torch.testing.assert_close(actual, expected.bfloat16().float(), rtol=0.008, atol=0.0002)
+        torch.testing.assert_close(golden_hc_post(actual, residual, post, comb), ref_hc, rtol=0.008, atol=0.007)
+
+
+def test_routed_layout_options():
+    import argparse
+
+    import pytest
+
+    from .config import ROUTED_NZ, add_tp_arguments
+
+    parser = argparse.ArgumentParser()
+    add_tp_arguments(parser)
+    defaults = parser.parse_args([])
+    assert defaults.tp == TP_SIZE == 8 and defaults.routed_layout == "nz" and ROUTED_NZ
+    assert parser.parse_args(["--tp", "8", "--routed-layout", "nz"]) == defaults
+    for option in (["--tp", "2"], ["--tp", "4"], ["--routed-layout", "native"]):
+        with pytest.raises(SystemExit) as error:
+            parser.parse_args(option)
+        assert error.value.code == 2
 
 
 def test_tp8_routed_nz():
@@ -282,6 +298,9 @@ def test_table_capacities():
     validate_table_capacities(torch.empty(1, 2), torch.empty(3, 1, 2))
     validate_table_capacities(torch.empty(1, 3), torch.empty(3, 1, 4))
     specs = {spec.name: spec for spec in build_tensor_specs()}
+    for prefix in ("routed_", "draft_routed_"):
+        assert tuple(specs[prefix + "w13"].shape[-4:]) == (5, 2, 2560, 64)
+        assert tuple(specs[prefix + "w2"].shape[-3:]) == (32, 320, 80)
     for name in ("target_window_table", "draft_table"):
         pages = specs[name].init_value
         torch.testing.assert_close(pages, torch.tensor([0, 1], dtype=torch.int32).expand_as(pages))
@@ -528,5 +547,4 @@ if __name__ == "__main__":
     check_w13_lanes()
     print("W13 interleaved panels and both lane bursts matched logical weights", flush=True)
     check_moe()
-    layout = "TP8 NZ" if ROUTED_NZ else "TP2/TP4/TP8 native"
-    print(f"{layout} routed and shared experts matched dense Top-6 and Top-3 MoE with HC post", flush=True)
+    print("TP8 NZ routed and shared experts matched dense Top-6 and Top-3 MoE with HC post", flush=True)

@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ci: devices=2
+# ci: devices=8
 # ci: no-sim
 """Project vocabulary-sharded logits and exchange dense logits or greedy winners."""
 
@@ -35,9 +35,8 @@ PUBLISH_TILE = 3232
 K_TILE = 256
 # Gather and project the vocabulary with independent column widths.
 PROJECT_TILE = 128
-# Both arms of the device-dependent exchange are lowered. Keep the TP8
-# tail independent of the wider TP2 and TP4 shards.
-TP8_EXCHANGE_TAIL = VOCAB // 8 - 7 * 2048
+# The exchange publishes seven full tiles before the final TP8 tail.
+TP8_EXCHANGE_TAIL = VOCAB_PER_TP - 7 * 2048
 # Leave a full last tile when the shard divides evenly, so its static width is always positive.
 LAST_TILE = (VOCAB_PER_TP - 1) // PROJECT_TILE
 LAST_WIDTH = VOCAB_PER_TP - LAST_TILE * PROJECT_TILE

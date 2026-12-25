@@ -8,7 +8,7 @@ The model compiles from PyPTO and the C++ files registered with `@pl.jit.extern`
 | --- | --- | --- |
 | Q-A and KV, Q-B and window publication | PyPTO in `qkv_proj_rope.py` | The TP8 NZ target uses the fused reuse kernel described below. On other reuse paths the first mixed launch handles Q-A and KV. After normalization a second mixed launch computes Q-B and publishes KV on separate vector lanes. |
 | Router | PyPTO in `gate.py` | The 384-expert target selects Top6 per row and compacts the routes in order. The TP8 NZ target fuses these steps into the mixed kernel. The draft keeps its own Top3 selection. |
-| Shared and routed experts | PyPTO in `moe_tp.py` and `routed_expert.py` by default | The TP8 NZ layout uses a mixed C++ kernel for routed W13, activation quantization, W2 and accumulation. The six- or eight-row target with 384 experts also includes the router and shared W13 in this launch. |
+| Shared and routed experts | PyPTO in `moe_tp.py` and C++ externs in `routed_expert.py` | The TP8 NZ layout uses a mixed C++ kernel for routed W13, activation quantization, W2 and accumulation. The six- or eight-row target with 384 experts also includes the router and shared W13 in this launch. |
 | Mesh and HC | PyPTO in `comm_mesh.py` | Each row pair waits for its own peer writes. The TP8 NZ target runs the attention reduction and HC update in `mega_mesh_moe_tp8`. For 30 reuse layers (15 C2A and 15 C1A), `mega_mesh_reuse_attn_tp8` combines the MoE reduction, HC update and attention through O-B. Four C1A reindex layers use the fused index prolog. |
 | DSpark draft layers | C++ externs in `dspark_attn.py` and `routed_expert.py` for TP8 NZ with five or seven tokens and 128 draft experts | `mega_dspark_attn_tp8` starts from the embedding on layer 0 and reduces the previous MoE partial on layers 1 and 2. It runs sliding-window attention through O-B. `mega_dspark_moe_tp8` reduces the attention partial and runs Top3 routing and both expert branches. A final mesh reduction updates the residual for the draft head. |
 | LM head, Markov and rejection sampling | PyPTO in `lm_head.py`, `markov.py` and `sample.py` | TP8 exchanges active logit rows when 64 AIVs are available. Markov reduces panel maxima in parallel. Categorical sampling retains the order of block sums. |
@@ -51,9 +51,11 @@ To check the two outputs on one A5 device, run the following command with the de
 python3 -m models.deepseek_v4_1_flash_lowlat.index_topk --tp 8 -p a5 -d "$TASK_DEVICE"
 ```
 
-## Optional TP8 NZ panels
+## Required TP8 NZ panels
 
-Use `--routed-layout nz` at both compile and run time. This selects TP8 when `--tp` is omitted. The default native layout uses TP2 when `--tp` is omitted. Each layout needs its own artifact and matching weights. Total byte counts are identical, so file size alone cannot identify a layout.
+Decode and MoE accept only TP8 with prepacked NZ routed weights. Existing commands with `--tp 8 --routed-layout nz` still work. Omitting both flags selects the same layout. The CLI rejects `--routed-layout native`, `--tp 2` and `--tp 4`.
+
+Recompile older native graphs and rebuild both routed weight banks. Include the layout in checkpoint and artifact cache keys. A loader must check the layout before binding tensors because both formats have the same byte counts and W13 even retains its shape.
 
 Before loading a real checkpoint, convert the target **and** draft routed weights once per rank using the native packed UINT8 tensors. Align their leading layer and expert axes first. Process large banks in expert chunks to bound host memory.
 

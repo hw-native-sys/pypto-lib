@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-# ci: devices=2
+# ci: devices=8
 # ci: no-sim
 """V4.1 DSpark recurrent decode stages for one tensor-parallel request."""
 
@@ -1014,6 +1014,8 @@ def verify_decode_state_outputs(outputs, active_requests=1, start_pos=2, *, gree
 if __name__ == "__main__":
     import argparse
 
+    from .config import add_tp_arguments
+
     parser = argparse.ArgumentParser()
     parser.add_argument("-p", "--platform", choices=["a5"], default="a5")
     parser.add_argument("--sim", dest="execution_mode", action="store_true")
@@ -1021,9 +1023,8 @@ if __name__ == "__main__":
     parser.add_argument("--spec-tokens", type=int, choices=(5, 7), default=DSPARK_QUERY_WIDTH)
     parser.add_argument("--lowlat-fixed-five", action="store_true",
                         help="TP8 latency replay only. Use seven proposals and commit five tokens per full step.")
-    parser.add_argument("--routed-layout", choices=("native", "nz"), default="native")
     parser.add_argument("--fuse-qb-topk", action="store_true", help="Run Q-B and full attention TopK in one mixed kernel")
-    parser.add_argument("--tp", type=int, choices=(2, 4, 8), default=TP_SIZE)
+    add_tp_arguments(parser)
     parser.add_argument("--num-routed-experts", type=int, default=N_EXPERTS)
     parser.add_argument("--draft-routed-experts", type=int, default=DRAFT_EXPERTS)
     parser.add_argument("--weight-bank-size", type=int, choices=(1, FLASH.num_hidden_layers), default=WEIGHT_BANK_SIZE)

@@ -30,7 +30,6 @@ from .config import (
     MOE_TOKENS,
     N_EXPERTS,
     Q_START_DYN,
-    ROUTED_NZ,
     STATE_CAPACITY,
     T_DYN,
     T_PAD,
@@ -91,7 +90,7 @@ CANDIDATE_BLOCK_SIZE = M.candidate_block_size
 CANDIDATE_TOPK_BLOCKS = M.candidate_topk_blocks
 TOPK = M.num_experts_per_tok
 FUSE_ATTN_MESH_MOE = (
-    ROUTED_NZ and TP_SIZE == 8 and T in (6, 8) and T_PAD == 16 and D == 5120 and N_EXPERTS == 384 and TOPK == 6
+    T in (6, 8) and T_PAD == 16 and D == 5120 and N_EXPERTS == 384 and TOPK == 6
 )
 
 FUSE_MOE_MESH_REUSE_ATTN = FUSE_ATTN_MESH_MOE and MEGA_ATTN_TP8
