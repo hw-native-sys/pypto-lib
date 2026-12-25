@@ -19,7 +19,7 @@ from config import (
 )
 from decode_indexer import (
     c1a_index, c1a_norm_rotate_index_key, c1a_project_index_key, publish_index_rows, score_select_c1a_groups,
-    select_candidate_block_pool,
+    prepare_reindex, select_candidate_block_pool,
 )
 from hc import hc_decode_mixes, hc_head_norm_qkv_decode
 from o_proj import ATTN_PARTIAL_WIDTH, decode_o_proj_nz_from_attention as o_proj, decode_tp_output_post
@@ -92,6 +92,11 @@ def decode_c1a_full(
     topk_indices: pl.Tensor[[T_DYN, INDEX_TOPK], pl.INT32],
     pool_block_ids: pl.Tensor[[T_DYN, INDEX_POOL_BLOCKS_DYN], pl.INT32],
     pool_block_counts: pl.Tensor[[T_DYN], pl.INT32],
+    pool_k: pl.Tensor,
+    pool_scales: pl.Tensor,
+    pool_valid: pl.Tensor,
+    pool_route: pl.Tensor,
+    pool_ready: pl.Array[1, pl.TASK_ID],
     output: pl.Tensor[[LOCAL_T_DYN, HC_MULT, D], pl.FP32],
     next_pre_mix: pl.Tensor[[LOCAL_T_DYN, HC_MULT], pl.FP32],
     ffn_input: pl.Tensor[[LOCAL_T_DYN, D], pl.BF16],
@@ -183,5 +188,11 @@ def decode_c1a_full(
     decode_tp_output_post(
         attn_out, output_window, output_arrived, group_base, tp_rank, num_tokens, attention_epoch,
         x_hc, post_mix, residual_mix, next_pre_mix, output, ffn_input, local_b4,
+    )
+    # Candidates are immutable for the remaining layers. Keep this off the L21 attention path.
+    candidates_ready = pl.system.task_dummy(deps=[index_ready, pool_tid])
+    pool_ready[0] = prepare_reindex(
+        index_cache, index_cache_scale, index_block_table, request_ids, compressed_lens,
+        pool_block_ids, pool_block_counts, pool_k, pool_scales, pool_valid, pool_route, num_tokens, candidates_ready,
     )
     return output
