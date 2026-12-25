@@ -143,12 +143,14 @@ def indexer(
         pl.set_cache_policy(wq_b, pl.CachePolicy.BYPASS)
         o_base = ot * Q_OUT_TILE
         for ns in pl.range(0, Q_OUT_TILE, MM_N_TILE):
-            qr_acc = pl.create_tensor([MM_ROW_TILE, MM_N_TILE], dtype=pl.INT32)
-            for kb in pl.pipeline(0, Q_LORA // Q_TILE, stage=2):
+            qr_first = pl.slice(qr, [T_PAD, Q_TILE], [0, 0], valid_shape=[T, Q_TILE])
+            wq_first = wq_b[0:Q_TILE, o_base + ns : o_base + ns + MM_N_TILE]
+            qr_acc = pl.matmul(qr_first, wq_first, out_dtype=pl.INT32)
+            for kb in pl.pipeline(1, Q_LORA // Q_TILE, stage=2):
                 q0 = kb * Q_TILE
                 qr_tile = pl.slice(qr, [T_PAD, Q_TILE], [0, q0], valid_shape=[T, Q_TILE])
                 wq_tile = wq_b[q0 : q0 + Q_TILE, o_base + ns : o_base + ns + MM_N_TILE]
-                qr_acc = pl.matmul_acc(qr_acc, qr_tile, wq_tile, init_cond=(q0 == 0))
+                qr_acc = pl.matmul_acc(qr_acc, qr_tile, wq_tile)
             qr_acc_pad[0:T_PAD, o_base + ns : o_base + ns + MM_N_TILE] = qr_acc
 
     qr_proj = pl.create_tensor([T, IDX_Q_DIM], dtype=pl.FP32)
@@ -224,12 +226,15 @@ def indexer(
         pl.set_cache_policy(weights_proj, pl.CachePolicy.BYPASS)
         kb = pl.tile.get_block_idx()
         k_base = kb * WEIGHTS_K_TILE
-        weights_acc = pl.create_tensor([MM_ROW_TILE, IDX_N_HEADS], dtype=pl.FP32)
-        for db in pl.range(WEIGHTS_K_TILE // D_TILE):
+        w_rows = pl.min(MM_ROW_TILE, T)
+        x_first = pl.slice(x_flat, [MM_ROW_TILE, D_TILE], [0, k_base], valid_shape=[w_rows, D_TILE])
+        weights_proj_first = weights_proj[k_base : k_base + D_TILE, :]
+        weights_acc = pl.matmul(x_first, weights_proj_first, out_dtype=pl.FP32)
+        for db in pl.range(1, WEIGHTS_K_TILE // D_TILE):
             d0 = k_base + db * D_TILE
-            x_tile = pl.slice(x_flat, [MM_ROW_TILE, D_TILE], [0, d0], valid_shape=[pl.min(MM_ROW_TILE, T), D_TILE])
+            x_tile = pl.slice(x_flat, [MM_ROW_TILE, D_TILE], [0, d0], valid_shape=[w_rows, D_TILE])
             weights_proj_tile = weights_proj[d0 : d0 + D_TILE, :]
-            weights_acc = pl.matmul_acc(weights_acc, x_tile, weights_proj_tile, init_cond=(db == 0))
+            weights_acc = pl.matmul_acc(weights_acc, x_tile, weights_proj_tile)
         weights_partial[kb * MM_ROW_TILE : kb * MM_ROW_TILE + MM_ROW_TILE, :] = weights_acc
 
     weights = pl.create_tensor([T_PAD, IDX_N_HEADS], dtype=pl.FP32)
