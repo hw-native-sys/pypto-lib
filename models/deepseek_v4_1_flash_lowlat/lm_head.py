@@ -185,6 +185,56 @@ def lm_head_project_direct(
 
 
 @pl.jit.inline(auto_scope=False)
+def lm_head_target_greedy_mesh_tp8(
+    x_hc: pl.Tensor,
+    pre_mix: pl.Tensor,
+    norm_weight: pl.Tensor,
+    weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+    active_widths: pl.Tensor,
+    slot_ids: pl.Tensor,
+    generations: pl.Tensor,
+    state_tokens: pl.Tensor,
+    state_meta: pl.Tensor,
+    winners_window: pld.DistributedTensor,
+    logits_window: pld.DistributedTensor,
+    signal: pld.DistributedTensor,
+    decisions: pl.Tensor,
+    rank: pl.Scalar[pl.INT32],
+    mesh_residual: pl.Tensor,
+    mesh_partial: pl.Tensor,
+    mesh_hc_mix: pl.Tensor,
+    mesh_window: pld.DistributedTensor,
+    mesh_signal: pld.DistributedTensor,
+    mesh_epoch: pl.Scalar[pl.INT32],
+):
+    """Fuse L39 mesh, target hc_head_norm, LM head projection, row-0 publish, argmax, exchange, and greedy verify."""
+    shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
+    workspace = pl.create_tensor([LM_HEAD_WORKSPACE_BYTES], dtype=pl.UINT8)
+    dummy_sel = pl.create_tensor([1], dtype=pl.BF16)
+    dummy_col = pl.create_tensor([1], dtype=pl.BF16)
+    win_buf, sig_buf = mesh_local_buffers(winners_window, signal)
+    logits_buf = _lm_local_buffer(logits_window)
+    win_ctx = pld.get_comm_ctx(winners_window)
+    logits_ctx = pld.get_comm_ctx(logits_window)
+    sig_ctx = pld.get_comm_ctx(signal)
+    mw_buf, ms_buf = mesh_local_buffers(mesh_window, mesh_signal)
+    mw_ctx = pld.get_comm_ctx(mesh_window)
+    ms_ctx = pld.get_comm_ctx(mesh_signal)
+    with pl.spmd(32, name_hint="mega_lm_head_target_greedy", sync_start=True, allow_early_resolve=True) as done:
+        _mega_lm_head_project_tp8(
+            dummy_sel, weight,
+            pre_mix, norm_weight,
+            active_widths, slot_ids, generations, state_tokens, state_meta,
+            mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf,
+            x_hc, win_buf, logits_buf, sig_buf,
+            shard, dummy_col, decisions, workspace,
+            win_ctx, logits_ctx, sig_ctx, mw_ctx, ms_ctx,
+            rank, pl.cast(mesh_epoch, pl.INT32), pl.cast(3, pl.INT32),
+        )
+    return done
+
+
+@pl.jit.inline(auto_scope=False)
 def lm_head_target_greedy_tp8(
     x_hc: pl.Tensor,
     pre_mix: pl.Tensor,
@@ -200,15 +250,8 @@ def lm_head_target_greedy_tp8(
     signal: pld.DistributedTensor,
     decisions: pl.Tensor,
     rank: pl.Scalar[pl.INT32],
-    fuse_mesh: pl.constexpr = False,
-    mesh_residual: pl.Tensor = None,
-    mesh_partial: pl.Tensor = None,
-    mesh_hc_mix: pl.Tensor = None,
-    mesh_window: pld.DistributedTensor = None,
-    mesh_signal: pld.DistributedTensor = None,
-    mesh_epoch: pl.Scalar[pl.INT32] = 0,
 ):
-    """Fuse target hc_head_norm (and optional L39 mesh), LM head projection, row-0 publish, argmax, exchange, and greedy verify."""
+    """Fuse target hc_head_norm, LM head projection, row-0 publish, argmax, exchange, and greedy verify."""
     shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
     workspace = pl.create_tensor([LM_HEAD_WORKSPACE_BYTES], dtype=pl.UINT8)
     dummy_sel = pl.create_tensor([1], dtype=pl.BF16)
@@ -218,39 +261,66 @@ def lm_head_target_greedy_tp8(
     win_ctx = pld.get_comm_ctx(winners_window)
     logits_ctx = pld.get_comm_ctx(logits_window)
     sig_ctx = pld.get_comm_ctx(signal)
-    if fuse_mesh:
-        mw_buf, ms_buf = mesh_local_buffers(mesh_window, mesh_signal)
-        mw_ctx = pld.get_comm_ctx(mesh_window)
-        ms_ctx = pld.get_comm_ctx(mesh_signal)
-        with pl.spmd(32, name_hint="mega_lm_head_target_greedy", sync_start=True, allow_early_resolve=True) as done:
-            _mega_lm_head_project_tp8(
-                dummy_sel, weight,
-                pre_mix, norm_weight,
-                active_widths, slot_ids, generations, state_tokens, state_meta,
-                mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf,
-                x_hc, win_buf, logits_buf, sig_buf,
-                shard, dummy_col, decisions, workspace,
-                win_ctx, logits_ctx, sig_ctx, mw_ctx, ms_ctx,
-                rank, pl.cast(mesh_epoch, pl.INT32), pl.cast(3, pl.INT32),
-            )
-    else:
-        dummy_f32 = pl.create_tensor([1], dtype=pl.FP32)
-        dummy_bf = pl.create_tensor([1], dtype=pl.BF16)
-        dummy_i32 = pl.create_tensor([1], dtype=pl.INT32)
-        zero64 = pl.cast(0, pl.INT64)
-        zero32 = pl.cast(0, pl.INT32)
-        with pl.spmd(32, name_hint="mega_lm_head_target_greedy", sync_start=True, allow_early_resolve=True) as done:
-            _mega_lm_head_project_tp8(
-                dummy_sel, weight,
-                pre_mix, norm_weight,
-                active_widths, slot_ids, generations, state_tokens, state_meta,
-                dummy_f32, dummy_bf, dummy_f32, dummy_bf, dummy_i32,
-                x_hc, win_buf, logits_buf, sig_buf,
-                shard, dummy_col, decisions, workspace,
-                win_ctx, logits_ctx, sig_ctx, zero64, zero64,
-                rank, zero32, pl.cast(1, pl.INT32),
-            )
+    dummy_f32 = pl.create_tensor([1], dtype=pl.FP32)
+    dummy_bf = pl.create_tensor([1], dtype=pl.BF16)
+    dummy_i32 = pl.create_tensor([1], dtype=pl.INT32)
+    zero64 = pl.cast(0, pl.INT64)
+    zero32 = pl.cast(0, pl.INT32)
+    with pl.spmd(32, name_hint="mega_lm_head_target_greedy", sync_start=True, allow_early_resolve=True) as done:
+        _mega_lm_head_project_tp8(
+            dummy_sel, weight,
+            pre_mix, norm_weight,
+            active_widths, slot_ids, generations, state_tokens, state_meta,
+            dummy_f32, dummy_bf, dummy_f32, dummy_bf, dummy_i32,
+            x_hc, win_buf, logits_buf, sig_buf,
+            shard, dummy_col, decisions, workspace,
+            win_ctx, logits_ctx, sig_ctx, zero64, zero64,
+            rank, zero32, pl.cast(1, pl.INT32),
+        )
     return done
+
+
+@pl.jit.inline(auto_scope=False)
+def lm_head_draft_fused_mesh_tp8(
+    x_hc: pl.Tensor,
+    pre_mix: pl.Tensor,
+    norm_weight: pl.Tensor,
+    weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
+    collapsed_out: pl.Tensor,
+    mesh_residual: pl.Tensor,
+    mesh_partial: pl.Tensor,
+    mesh_hc_mix: pl.Tensor,
+    mesh_window: pld.DistributedTensor,
+    mesh_signal: pld.DistributedTensor,
+    rank: pl.Scalar[pl.INT32],
+    mesh_epoch: pl.Scalar[pl.INT32],
+):
+    """Fuse Draft-L2 mesh, draft hc_head_norm_store, and LM head projection."""
+    shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
+    workspace = pl.create_tensor([LM_HEAD_WORKSPACE_BYTES], dtype=pl.UINT8)
+    dummy_sel = pl.create_tensor([1], dtype=pl.BF16)
+    dummy_i32 = pl.create_tensor([1], dtype=pl.INT32)
+    dummy_win = pl.create_tensor([1], dtype=pl.INT32)
+    dummy_logits = pl.create_tensor([1], dtype=pl.BF16)
+    dummy_sig = pl.create_tensor([1], dtype=pl.INT32)
+    dummy_dec = pl.create_tensor([1], dtype=pl.INT32)
+    zero64 = pl.cast(0, pl.INT64)
+    mw_buf, ms_buf = mesh_local_buffers(mesh_window, mesh_signal)
+    mw_ctx = pld.get_comm_ctx(mesh_window)
+    ms_ctx = pld.get_comm_ctx(mesh_signal)
+    dummy_xhc = pl.create_tensor([1], dtype=pl.FP32)
+    with pl.spmd(32, name_hint="mega_lm_head_draft_fused", sync_start=True, allow_early_resolve=True) as done:
+        _mega_lm_head_project_tp8(
+            dummy_sel, weight,
+            pre_mix, norm_weight,
+            dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
+            mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf,
+            dummy_xhc, dummy_win, dummy_logits, dummy_sig,
+            shard, collapsed_out, dummy_dec, workspace,
+            zero64, zero64, zero64, mw_ctx, ms_ctx,
+            rank, pl.cast(mesh_epoch, pl.INT32), pl.cast(4, pl.INT32),
+        )
+    return shard, done
 
 
 @pl.jit.inline(auto_scope=False)
@@ -260,16 +330,8 @@ def lm_head_draft_fused_tp8(
     norm_weight: pl.Tensor,
     weight: pl.Tensor[[D, VOCAB_PER_TP], pl.BF16, pl.NZ],
     collapsed_out: pl.Tensor,
-    fuse_mesh: pl.constexpr = False,
-    mesh_residual: pl.Tensor = None,
-    mesh_partial: pl.Tensor = None,
-    mesh_hc_mix: pl.Tensor = None,
-    mesh_window: pld.DistributedTensor = None,
-    mesh_signal: pld.DistributedTensor = None,
-    rank: pl.Scalar[pl.INT32] = 0,
-    mesh_epoch: pl.Scalar[pl.INT32] = 0,
 ):
-    """Fuse draft hc_head_norm_store (and optional Draft-L2 mesh) and LM head projection."""
+    """Fuse draft hc_head_norm_store and LM head projection."""
     shard = pl.create_tensor([T_PAD, VOCAB_PER_TP], dtype=pl.BF16)
     workspace = pl.create_tensor([LM_HEAD_WORKSPACE_BYTES], dtype=pl.UINT8)
     dummy_sel = pl.create_tensor([1], dtype=pl.BF16)
@@ -280,36 +342,19 @@ def lm_head_draft_fused_tp8(
     dummy_dec = pl.create_tensor([1], dtype=pl.INT32)
     zero64 = pl.cast(0, pl.INT64)
     zero32 = pl.cast(0, pl.INT32)
-    if fuse_mesh:
-        mw_buf, ms_buf = mesh_local_buffers(mesh_window, mesh_signal)
-        mw_ctx = pld.get_comm_ctx(mesh_window)
-        ms_ctx = pld.get_comm_ctx(mesh_signal)
-        dummy_xhc = pl.create_tensor([1], dtype=pl.FP32)
-        with pl.spmd(32, name_hint="mega_lm_head_draft_fused", sync_start=True, allow_early_resolve=True) as done:
-            _mega_lm_head_project_tp8(
-                dummy_sel, weight,
-                pre_mix, norm_weight,
-                dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
-                mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf,
-                dummy_xhc, dummy_win, dummy_logits, dummy_sig,
-                shard, collapsed_out, dummy_dec, workspace,
-                zero64, zero64, zero64, mw_ctx, ms_ctx,
-                rank, pl.cast(mesh_epoch, pl.INT32), pl.cast(4, pl.INT32),
-            )
-    else:
-        dummy_f32 = pl.create_tensor([1], dtype=pl.FP32)
-        dummy_bf = pl.create_tensor([1], dtype=pl.BF16)
-        with pl.spmd(32, name_hint="mega_lm_head_draft_fused", sync_start=True, allow_early_resolve=True) as done:
-            _mega_lm_head_project_tp8(
-                dummy_sel, weight,
-                pre_mix, norm_weight,
-                dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
-                dummy_f32, dummy_bf, dummy_f32, dummy_bf, dummy_i32,
-                x_hc, dummy_win, dummy_logits, dummy_sig,
-                shard, collapsed_out, dummy_dec, workspace,
-                zero64, zero64, zero64, zero64, zero64,
-                zero32, zero32, pl.cast(2, pl.INT32),
-            )
+    dummy_f32 = pl.create_tensor([1], dtype=pl.FP32)
+    dummy_bf = pl.create_tensor([1], dtype=pl.BF16)
+    with pl.spmd(32, name_hint="mega_lm_head_draft_fused", sync_start=True, allow_early_resolve=True) as done:
+        _mega_lm_head_project_tp8(
+            dummy_sel, weight,
+            pre_mix, norm_weight,
+            dummy_i32, dummy_i32, dummy_i32, dummy_i32, dummy_i32,
+            dummy_f32, dummy_bf, dummy_f32, dummy_bf, dummy_i32,
+            x_hc, dummy_win, dummy_logits, dummy_sig,
+            shard, collapsed_out, dummy_dec, workspace,
+            zero64, zero64, zero64, zero64, zero64,
+            zero32, zero32, pl.cast(2, pl.INT32),
+        )
     return shard, done
 
 

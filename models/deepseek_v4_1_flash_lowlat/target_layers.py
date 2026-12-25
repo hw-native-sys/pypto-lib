@@ -70,6 +70,7 @@ from .engram import (
     N_HASH_COLS,
     engram,
     engram_apply_mesh_gate,
+    engram_fused_tp8,
     engram_prefetch_lookup,
     engram_prefetch_proj_pub_into,
     mega_engram_proj_aic_tp8,
@@ -101,6 +102,7 @@ TOPK = M.num_experts_per_tok
 FUSE_ATTN_MESH_MOE = (
     ROUTED_NZ and TP_SIZE == 8 and T in (6, 8) and T_PAD == 16 and D == 5120 and N_EXPERTS == 384 and TOPK == 6
 )
+MOE_HC_MIX_ROWS = 6 * T_PAD if FUSE_ATTN_MESH_MOE else T_DYN
 
 FUSE_MOE_MESH_REUSE_ATTN = FUSE_ATTN_MESH_MOE and MEGA_ATTN_TP8
 FUSE_SOURCE_FULL = FUSE_MOE_MESH_REUSE_ATTN and DECODE_BATCH == 1 and STATE_CAPACITY == 8
@@ -317,7 +319,7 @@ def decode_encoder(
     pl.Tensor[[DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], pl.FP32],
     pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     pl.Tensor[[T_PAD, D], pl.BF16],
-    pl.Tensor[[6 * T_PAD, HC_MULT], pl.FP32],
+    pl.Tensor[[MOE_HC_MIX_ROWS, HC_MULT], pl.FP32],
     pl.Tensor[[33, 2], pl.INT32],
 ]:
     x_hc.bind_dynamic(0, T_DYN)
@@ -443,6 +445,22 @@ def decode_encoder(
                             engram_l0_pub, attention_hidden, attn_partial, moe_hc_mix,
                             mesh_window, mesh_signal, pl.cast(3 + 2 * (layer - 1), pl.INT32),
                         )
+                elif FUSE_ENGRAM_TP8:
+                    engram_slot = layer // 14
+                    layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [engram_slot * (ENGRAM_K // 32), 0])
+                    previous_engram_gate = engram_fused_tp8(
+                        engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
+                        engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
+                        x_hc, x_hc, engram_kv_window, engram_signal, rank,
+                        previous_engram_gate, previous_mesh_done,
+                        mesh_residual=attention_hidden,
+                        mesh_partial=attn_partial,
+                        mesh_hc_mix=moe_hc_mix,
+                        mesh_window=mesh_window,
+                        mesh_signal=mesh_signal,
+                        mesh_epoch=pl.cast(3 + 2 * (layer - 1), pl.INT32),
+                        fuse_mesh=FUSE_ENGRAM_MESH_TP8,
+                    )
                 else:
                     engram_slot = layer // 14
                     layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [engram_slot * (ENGRAM_K // 32), 0])
@@ -451,14 +469,6 @@ def decode_encoder(
                         engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
                         x_hc, x_hc, engram_kv_window, engram_signal, rank,
                         previous_engram_gate, previous_mesh_done, mask_zero_rows=False,
-                        fuse_engram=FUSE_ENGRAM_TP8,
-                        fuse_mesh=FUSE_ENGRAM_MESH_TP8,
-                        mesh_residual=attention_hidden,
-                        mesh_partial=attn_partial,
-                        mesh_hc_mix=moe_hc_mix,
-                        mesh_window=mesh_window,
-                        mesh_signal=mesh_signal,
-                        mesh_epoch=pl.cast(3 + 2 * (layer - 1), pl.INT32),
                     )
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE

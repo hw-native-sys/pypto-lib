@@ -728,6 +728,119 @@ def engram_allgather(
 
 
 @pl.jit.inline(auto_scope=False)
+def engram_fused_tp8(
+    ids: pl.Tensor,
+    table: pld.DistributedTensor,
+    scales: pld.DistributedTensor,
+    layer: pl.Scalar[pl.INDEX],
+    shard_rows: pl.constexpr,
+    wkv_weight: pl.Tensor[[ENGRAM_K, KV_OUT_LOCAL], pl.FP8E4M3FN],
+    wkv_scale: pl.Tensor[[ENGRAM_K // 32, KV_OUT_LOCAL], pl.FP8E8M0],
+    weight: pl.Tensor[[HC_MULT, D], pl.FP32],
+    x: pl.Tensor,
+    out: pl.Tensor,
+    window: pld.DistributedTensor, signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
+    ready: pl.Scalar[pl.TASK_ID], comm_ready: pl.Scalar[pl.TASK_ID],
+    mesh_residual: pl.Tensor,
+    mesh_partial: pl.Tensor,
+    mesh_hc_mix: pl.Tensor,
+    mesh_window: pld.DistributedTensor,
+    mesh_signal: pld.DistributedTensor,
+    mesh_epoch: pl.Scalar[pl.INT32],
+    fuse_mesh: pl.constexpr = False,
+):
+    """Run the fused TP8 Engram lookup, projection, publish, and residual gate."""
+    tokens = pl.tensor.dim(x, 0)
+    if tokens > 0:
+        table_buf, scales_buf = mesh_local_buffers(table, scales)
+        win_buf, sig_buf = mesh_local_buffers(window, signal)
+        table_ctx = pld.get_comm_ctx(table)
+        scales_ctx = pld.get_comm_ctx(scales)
+        win_ctx = pld.get_comm_ctx(window)
+        sig_ctx = pld.get_comm_ctx(signal)
+        zero64 = pl.cast(0, pl.INT64)
+        zero32 = pl.cast(0, pl.INT32)
+        prep_ws = pl.create_tensor([ENGRAM_PREP_WS_BYTES], dtype=pl.UINT8)
+        local_kv = pl.create_tensor([T_PAD, KV_OUT_LOCAL], dtype=pl.BF16)
+        dummy_w0 = pl.create_tensor([1], dtype=pl.FP32)
+        dummy_lkv0 = pl.create_tensor([1], dtype=pl.BF16)
+        dummy_win0 = pl.create_tensor([1], dtype=pl.BF16)
+        dummy_sig0 = pl.create_tensor([1], dtype=pl.INT32)
+        dummy_x0 = pl.create_tensor([1], dtype=pl.FP32)
+        with pl.spmd(N_HASH_COLS, name_hint="engram_lookup_quant", deps=[ready]):
+            mega_engram_aiv_tp8(
+                ids, table_buf, scales_buf, dummy_w0, dummy_lkv0,
+                dummy_win0, dummy_sig0,
+                dummy_w0, dummy_lkv0, dummy_w0, dummy_win0, dummy_sig0,
+                dummy_x0, prep_ws,
+                table_ctx, scales_ctx, win_ctx, sig_ctx, zero64, zero64,
+                rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
+                zero32, pl.cast(0, pl.INT32),
+            )
+        with pl.spmd(32, name_hint="engram_proj_aic"):
+            mega_engram_proj_aic_tp8(prep_ws, wkv_weight, wkv_scale, ids, local_kv)
+        dummy_ids1 = pl.create_tensor([1], dtype=pl.INT32)
+        dummy_t1 = pl.create_tensor([1], dtype=pl.UINT8)
+        dummy_s1 = pl.create_tensor([1], dtype=pl.UINT8)
+        dummy_w1 = pl.create_tensor([1], dtype=pl.FP32)
+        dummy_x1 = pl.create_tensor([1], dtype=pl.FP32)
+        dummy_ws1 = pl.create_tensor([1], dtype=pl.UINT8)
+        with pl.spmd(TP_SIZE - 1, name_hint="engram_publish") as published:
+            mega_engram_aiv_tp8(
+                dummy_ids1, dummy_t1, dummy_s1, dummy_w1, local_kv,
+                win_buf, sig_buf,
+                dummy_w1, local_kv, dummy_w1, dummy_w1, dummy_ids1,
+                dummy_x1, dummy_ws1,
+                table_ctx, scales_ctx, win_ctx, sig_ctx, zero64, zero64,
+                rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
+                zero32, pl.cast(1, pl.INT32),
+            )
+        dummy_ids2 = pl.create_tensor([1], dtype=pl.INT32)
+        dummy_t2 = pl.create_tensor([1], dtype=pl.UINT8)
+        dummy_s2 = pl.create_tensor([1], dtype=pl.UINT8)
+        dummy_ws2 = pl.create_tensor([1], dtype=pl.UINT8)
+        if fuse_mesh:
+            mw_buf, ms_buf = mesh_local_buffers(mesh_window, mesh_signal)
+            mw_ctx = pld.get_comm_ctx(mesh_window)
+            ms_ctx = pld.get_comm_ctx(mesh_signal)
+            with pl.spmd(
+                pl.min(T_PAD * HC_MULT, pl.system.available_aiv_count()),
+                name_hint="engram_mesh_gate",
+                sync_start=True,
+                deps=[published],
+            ) as result:
+                mega_engram_aiv_tp8(
+                    dummy_ids2, dummy_t2, dummy_s2, weight, local_kv,
+                    win_buf, sig_buf,
+                    mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf,
+                    out, dummy_ws2,
+                    table_ctx, scales_ctx, win_ctx, sig_ctx, mw_ctx, ms_ctx,
+                    rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
+                    pl.cast(mesh_epoch, pl.INT32), pl.cast(3, pl.INT32),
+                )
+        else:
+            dummy_f2 = pl.create_tensor([1], dtype=pl.FP32)
+            dummy_b2 = pl.create_tensor([1], dtype=pl.BF16)
+            with pl.spmd(
+                pl.min(T_PAD * HC_MULT, pl.system.available_aiv_count()),
+                name_hint="engram_gate_direct",
+                deps=[published, comm_ready],
+            ) as result:
+                mega_engram_aiv_tp8(
+                    dummy_ids2, dummy_t2, dummy_s2, weight, local_kv,
+                    win_buf, sig_buf,
+                    dummy_f2, dummy_b2, dummy_f2, dummy_b2, dummy_ids2,
+                    out, dummy_ws2,
+                    table_ctx, scales_ctx, win_ctx, sig_ctx, zero64, zero64,
+                    rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
+                    zero32, pl.cast(2, pl.INT32),
+                )
+    else:
+        result = ready
+    return result
+
+
+@pl.jit.inline(auto_scope=False)
 def engram(
     ids: pl.Tensor,
     table: pld.DistributedTensor,
@@ -741,146 +854,49 @@ def engram(
     out: pl.Tensor,
     window: pld.DistributedTensor, signal: pld.DistributedTensor, rank: pl.Scalar[pl.INT32],
     ready: pl.Scalar[pl.TASK_ID], comm_ready: pl.Scalar[pl.TASK_ID], mask_zero_rows: pl.constexpr,
-    fuse_engram: pl.constexpr = False,
-    fuse_mesh: pl.constexpr = False,
-    mesh_residual: pl.Tensor = None,
-    mesh_partial: pl.Tensor = None,
-    mesh_hc_mix: pl.Tensor = None,
-    mesh_window: pld.DistributedTensor = None,
-    mesh_signal: pld.DistributedTensor = None,
-    mesh_epoch: pl.Scalar[pl.INT32] = 0,
 ):
     """Look up one layer's rows, gather the projected shards, and gate the residual."""
-    if fuse_engram and not mask_zero_rows:
-        tokens = pl.tensor.dim(x, 0)
-        if tokens > 0:
-            table_buf, scales_buf = mesh_local_buffers(table, scales)
-            win_buf, sig_buf = mesh_local_buffers(window, signal)
-            table_ctx = pld.get_comm_ctx(table)
-            scales_ctx = pld.get_comm_ctx(scales)
-            win_ctx = pld.get_comm_ctx(window)
-            sig_ctx = pld.get_comm_ctx(signal)
-            zero64 = pl.cast(0, pl.INT64)
-            zero32 = pl.cast(0, pl.INT32)
-            prep_ws = pl.create_tensor([ENGRAM_PREP_WS_BYTES], dtype=pl.UINT8)
-            local_kv = pl.create_tensor([T_PAD, KV_OUT_LOCAL], dtype=pl.BF16)
-            dummy_w0 = pl.create_tensor([1], dtype=pl.FP32)
-            dummy_lkv0 = pl.create_tensor([1], dtype=pl.BF16)
-            dummy_win0 = pl.create_tensor([1], dtype=pl.BF16)
-            dummy_sig0 = pl.create_tensor([1], dtype=pl.INT32)
-            dummy_x0 = pl.create_tensor([1], dtype=pl.FP32)
-            with pl.spmd(N_HASH_COLS, name_hint="engram_lookup_quant", deps=[ready]):
-                mega_engram_aiv_tp8(
-                    ids, table_buf, scales_buf, dummy_w0, dummy_lkv0,
-                    dummy_win0, dummy_sig0,
-                    dummy_w0, dummy_lkv0, dummy_w0, dummy_win0, dummy_sig0,
-                    dummy_x0, prep_ws,
-                    table_ctx, scales_ctx, win_ctx, sig_ctx, zero64, zero64,
-                    rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
-                    zero32, pl.cast(0, pl.INT32),
-                )
-            with pl.spmd(32, name_hint="engram_proj_aic"):
-                mega_engram_proj_aic_tp8(prep_ws, wkv_weight, wkv_scale, ids, local_kv)
-            dummy_ids1 = pl.create_tensor([1], dtype=pl.INT32)
-            dummy_t1 = pl.create_tensor([1], dtype=pl.UINT8)
-            dummy_s1 = pl.create_tensor([1], dtype=pl.UINT8)
-            dummy_w1 = pl.create_tensor([1], dtype=pl.FP32)
-            dummy_x1 = pl.create_tensor([1], dtype=pl.FP32)
-            dummy_ws1 = pl.create_tensor([1], dtype=pl.UINT8)
-            with pl.spmd(TP_SIZE - 1, name_hint="engram_publish") as published:
-                mega_engram_aiv_tp8(
-                    dummy_ids1, dummy_t1, dummy_s1, dummy_w1, local_kv,
-                    win_buf, sig_buf,
-                    dummy_w1, local_kv, dummy_w1, dummy_w1, dummy_ids1,
-                    dummy_x1, dummy_ws1,
-                    table_ctx, scales_ctx, win_ctx, sig_ctx, zero64, zero64,
-                    rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
-                    zero32, pl.cast(1, pl.INT32),
-                )
-            dummy_ids2 = pl.create_tensor([1], dtype=pl.INT32)
-            dummy_t2 = pl.create_tensor([1], dtype=pl.UINT8)
-            dummy_s2 = pl.create_tensor([1], dtype=pl.UINT8)
-            dummy_ws2 = pl.create_tensor([1], dtype=pl.UINT8)
-            if fuse_mesh:
-                mw_buf, ms_buf = mesh_local_buffers(mesh_window, mesh_signal)
-                mw_ctx = pld.get_comm_ctx(mesh_window)
-                ms_ctx = pld.get_comm_ctx(mesh_signal)
-                with pl.spmd(
-                    pl.min(T_PAD * HC_MULT, pl.system.available_aiv_count()),
-                    name_hint="engram_mesh_gate",
-                    sync_start=True,
-                    deps=[published],
-                ) as result:
-                    mega_engram_aiv_tp8(
-                        dummy_ids2, dummy_t2, dummy_s2, weight, local_kv,
-                        win_buf, sig_buf,
-                        mesh_residual, mesh_partial, mesh_hc_mix, mw_buf, ms_buf,
-                        out, dummy_ws2,
-                        table_ctx, scales_ctx, win_ctx, sig_ctx, mw_ctx, ms_ctx,
-                        rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
-                        pl.cast(mesh_epoch, pl.INT32), pl.cast(3, pl.INT32),
-                    )
-            else:
-                dummy_f2 = pl.create_tensor([1], dtype=pl.FP32)
-                dummy_b2 = pl.create_tensor([1], dtype=pl.BF16)
-                with pl.spmd(
-                    pl.min(T_PAD * HC_MULT, pl.system.available_aiv_count()),
-                    name_hint="engram_gate_direct",
-                    deps=[published, comm_ready],
-                ) as result:
-                    mega_engram_aiv_tp8(
-                        dummy_ids2, dummy_t2, dummy_s2, weight, local_kv,
-                        win_buf, sig_buf,
-                        dummy_f2, dummy_b2, dummy_f2, dummy_b2, dummy_ids2,
-                        out, dummy_ws2,
-                        table_ctx, scales_ctx, win_ctx, sig_ctx, zero64, zero64,
-                        rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
-                        zero32, pl.cast(2, pl.INT32),
-                    )
+    lookup_count = pl.tensor.dim(ids, 0) // 2
+    rows = pl.create_tensor([lookup_count, HEAD_DIM], dtype=pl.BF16)
+    rows = engram_lookup(ids, table, scales, rows, layer, shard_rows, ready)
+    lookup = pl.reshape(rows, [lookup_count // N_HASH_COLS, ENGRAM_K])
+    tokens = pl.tensor.dim(x, 0)
+    if tokens > 0:
+        local = pl.create_tensor([tokens, KV_OUT_LOCAL], dtype=pl.BF16)
+        if tokens <= 16:
+            payload_m16, scales_m16 = engram_quant(lookup, tokens, 16)
+            projected = engram_proj(
+                payload_m16, wkv_weight, scales_m16, wkv_scale, local, tokens, 16, PROJECTION_N_TILE,
+                256, 8, False, 2, 2, 1, 3, 2, k_tile=1024,
+            )
+        elif tokens <= 80:
+            payload_m80, scales_m80 = engram_quant(lookup, tokens, 80)
+            # Slot 7 puts the second K64 tile beyond 32 KiB. Scale slot 14 matches its address >> 4.
+            projected = engram_proj(
+                payload_m80, wkv_weight, scales_m80, wkv_scale, local, tokens, 80, PROJECTION_N_TILE,
+                64, 2, False, 2, 8, 7, 15, 14, k_tile=PROJECTION_K_TILE,
+            )
+        elif tokens <= 128:
+            payload_m128, scales_m128 = engram_quant(lookup, tokens, 128)
+            projected = engram_proj(
+                payload_m128, wkv_weight, scales_m128, wkv_scale, local, tokens, 128, PROJECTION_N_TILE,
+                128, 4, True, 4, 2, 1, 3, 2, k_tile=PROJECTION_K_TILE,
+            )
         else:
-            result = ready
-    else:
-        lookup_count = pl.tensor.dim(ids, 0) // 2
-        rows = pl.create_tensor([lookup_count, HEAD_DIM], dtype=pl.BF16)
-        rows = engram_lookup(ids, table, scales, rows, layer, shard_rows, ready)
-        lookup = pl.reshape(rows, [lookup_count // N_HASH_COLS, ENGRAM_K])
-        tokens = pl.tensor.dim(x, 0)
-        if tokens > 0:
-            local = pl.create_tensor([tokens, KV_OUT_LOCAL], dtype=pl.BF16)
-            if tokens <= 16:
-                payload_m16, scales_m16 = engram_quant(lookup, tokens, 16)
-                projected = engram_proj(
-                    payload_m16, wkv_weight, scales_m16, wkv_scale, local, tokens, 16, PROJECTION_N_TILE,
-                    256, 8, False, 2, 2, 1, 3, 2, k_tile=1024,
-                )
-            elif tokens <= 80:
-                payload_m80, scales_m80 = engram_quant(lookup, tokens, 80)
-                # Slot 7 puts the second K64 tile beyond 32 KiB. Scale slot 14 matches its address >> 4.
-                projected = engram_proj(
-                    payload_m80, wkv_weight, scales_m80, wkv_scale, local, tokens, 80, PROJECTION_N_TILE,
-                    64, 2, False, 2, 8, 7, 15, 14, k_tile=PROJECTION_K_TILE,
-                )
-            elif tokens <= 128:
-                payload_m128, scales_m128 = engram_quant(lookup, tokens, 128)
-                projected = engram_proj(
-                    payload_m128, wkv_weight, scales_m128, wkv_scale, local, tokens, 128, PROJECTION_N_TILE,
-                    128, 4, True, 4, 2, 1, 3, 2, k_tile=PROJECTION_K_TILE,
-                )
-            else:
-                payload_m256, scales_m256 = engram_quant(lookup, tokens, 256)
-                projected = engram_proj(
-                    payload_m256, wkv_weight, scales_m256, wkv_scale, local, tokens, 256, PROJECTION_N_TILE,
-                    128, 4, False, 2, 2, 1, 3, 2, k_tile=PROJECTION_K_TILE,
-                )
+            payload_m256, scales_m256 = engram_quant(lookup, tokens, 256)
+            projected = engram_proj(
+                payload_m256, wkv_weight, scales_m256, wkv_scale, local, tokens, 256, PROJECTION_N_TILE,
+                128, 4, False, 2, 2, 1, 3, 2, k_tile=PROJECTION_K_TILE,
+            )
 
-            kv = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
-            kv = engram_allgather(projected, window, signal, kv, rank, layer, comm_ready)
-            if mask_zero_rows:
-                result = _engram_gate_masked(kv, weight, x, out, lookup)
-            else:
-                result = _engram_gate_unmasked(kv, weight, x, out, tokens)
+        kv = pl.create_tensor([tokens, KV_OUT], dtype=pl.BF16)
+        kv = engram_allgather(projected, window, signal, kv, rank, layer, comm_ready)
+        if mask_zero_rows:
+            result = _engram_gate_masked(kv, weight, x, out, lookup)
         else:
-            result = ready
+            result = _engram_gate_unmasked(kv, weight, x, out, tokens)
+    else:
+        result = ready
     return result
 
 
@@ -1296,7 +1312,6 @@ def engram_rank(
         ready = engram(
             ids, table, scales, bank, TEST_SHARD_ROWS, projection, projection_scale, gain, hidden, output[bank],
             window, signal, rank, ready, pl.system.task_invalid(), mask_zero_rows=False,
-            fuse_engram=False, fuse_mesh=False,
         )
     anchor = pl.reshape(output[1], [T_PAD * HC_MULT * D])
     clear_mesh_signals(anchor, signal, TP_SIZE)

@@ -100,10 +100,12 @@ from .lm_head import (
     clear_decode_signals,
     clear_decode_signals_guarded,
     lm_head,
+    lm_head_draft_fused_mesh_tp8,
     lm_head_draft_fused_tp8,
     lm_head_greedy,
     lm_head_project,
     lm_head_project_direct,
+    lm_head_target_greedy_mesh_tp8,
     lm_head_target_greedy_tp8,
     publish_first_logit,
 )
@@ -408,12 +410,11 @@ def decode_fwd_rank(
     )
     if GREEDY_DECODE:
         if FUSE_FINAL_TARGET_MESH_TP8:
-            sample_proj_done = lm_head_target_greedy_tp8(
+            sample_proj_done = lm_head_target_greedy_mesh_tp8(
                 local_x_hc, local_pre_mix, final_norm_weight, lm_head_weight,
                 active_widths, slot_ids, generations, state_tokens, state_meta,
                 target_winners_window, sampling_logits_window, sampling_logits_done,
                 target_sampled_ids, rank,
-                fuse_mesh=True,
                 mesh_residual=l39_res,
                 mesh_partial=l39_part,
                 mesh_hc_mix=l39_mix,
@@ -426,7 +427,7 @@ def decode_fwd_rank(
                 local_x_hc, local_pre_mix, final_norm_weight, lm_head_weight,
                 active_widths, slot_ids, generations, state_tokens, state_meta,
                 target_winners_window, sampling_logits_window, sampling_logits_done,
-                target_sampled_ids, rank, fuse_mesh=False,
+                target_sampled_ids, rank,
             )
         else:
             sample_proj_done = pl.system.task_invalid()
@@ -521,10 +522,9 @@ def decode_fwd_rank(
     if GREEDY_DECODE:
         if FUSE_MARKOV_TP8 and MEGA_LM_HEAD_TP8:
             if FUSE_FINAL_DRAFT_MESH_TP8:
-                markov_shard, _ = lm_head_draft_fused_tp8(
+                markov_shard, _ = lm_head_draft_fused_mesh_tp8(
                     draft_x_hc, draft_pre_mix, markov_final_norm_weight,
                     markov_lm_head_weight, markov_flat_hidden,
-                    fuse_mesh=True,
                     mesh_residual=d2_res,
                     mesh_partial=d2_part,
                     mesh_hc_mix=d2_mix,
@@ -536,7 +536,7 @@ def decode_fwd_rank(
             else:
                 markov_shard, _ = lm_head_draft_fused_tp8(
                     draft_x_hc, draft_pre_mix, markov_final_norm_weight,
-                    markov_lm_head_weight, markov_flat_hidden, fuse_mesh=False,
+                    markov_lm_head_weight, markov_flat_hidden,
                 )
             if COMPACT_GREEDY_PROPOSALS:
                 markov_propose_fast_tp8(
@@ -590,10 +590,9 @@ def decode_fwd_rank(
     elif FUSE_MARKOV_TP8:
         if MEGA_LM_HEAD_TP8:
             if FUSE_FINAL_DRAFT_MESH_TP8:
-                markov_shard, _ = lm_head_draft_fused_tp8(
+                markov_shard, _ = lm_head_draft_fused_mesh_tp8(
                     draft_x_hc, draft_pre_mix, markov_final_norm_weight,
                     markov_lm_head_weight, markov_flat_hidden,
-                    fuse_mesh=True,
                     mesh_residual=d2_res,
                     mesh_partial=d2_part,
                     mesh_hc_mix=d2_mix,
@@ -605,7 +604,7 @@ def decode_fwd_rank(
             else:
                 markov_shard, _ = lm_head_draft_fused_tp8(
                     draft_x_hc, draft_pre_mix, markov_final_norm_weight,
-                    markov_lm_head_weight, markov_flat_hidden, fuse_mesh=False,
+                    markov_lm_head_weight, markov_flat_hidden,
                 )
         else:
             markov_normalized = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
