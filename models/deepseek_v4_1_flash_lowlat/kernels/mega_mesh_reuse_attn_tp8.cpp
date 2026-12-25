@@ -14,10 +14,17 @@
 
 namespace {
 enum Arg {
-    X_HC_IN, MOE_MIX, NORM_WEIGHT, FUNCTION, HC_SCALE, HC_BASE,
+#ifndef PAIRED_REUSE
+    X_HC_IN, MOE_MIX,
+#endif
+    NORM_WEIGHT, FUNCTION, HC_SCALE, HC_BASE,
     WQA, SQA, Q_NORM, WQB, SQB, WKV, SKV, KV_NORM, SINK,
     WOA, SWA, WOB, SWB, COSINE, SINE, WINDOW_SLOTS, WINDOW_INDICES, COMPRESSED_INDICES,
-    COMPRESSED, WINDOW, MESH_WINDOW, MESH_SIGNAL, RESIDUAL, OUT, HC_MIX, WORKSPACE,
+    COMPRESSED,
+#ifdef PAIRED_REUSE
+    X_HC_IN, MOE_MIX,
+#endif
+    WINDOW, MESH_WINDOW, MESH_SIGNAL, RESIDUAL, OUT, HC_MIX, WORKSPACE,
     WIN_CTX, SIG_CTX, RANK, EPOCH, TOKENS
 };
 static_assert(WINDOW == 25 && RESIDUAL == 28 && OUT == 29 && WORKSPACE == 31);
@@ -1349,6 +1356,7 @@ struct OASinkhorn {
 #endif
 } // namespace
 
+#ifndef PAIRED_REUSE
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
@@ -1385,3 +1393,4 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
 #endif
     pipe_barrier(PIPE_ALL);
 }
+#endif

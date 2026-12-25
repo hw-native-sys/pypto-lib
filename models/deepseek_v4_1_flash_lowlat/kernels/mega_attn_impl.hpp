@@ -25,6 +25,10 @@ using F8 = float8_e4m3_t;
 using E8 = float8_e8m0_t;
 using Args = __gm__ int64_t*;
 template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
+#ifdef PAIRED_REUSE
+    if (arg == HC_MIX)
+        return reinterpret_cast<__gm__ T*>(reuse_pair::workspace(args, WORKSPACE) + reuse_pair::MixOffset);
+#endif
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }

@@ -24,7 +24,20 @@ using F8 = float8_e4m3_t;
 using E8 = float8_e8m0_t;
 using Args = __gm__ int64_t*;
 template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
+#ifdef PAIRED_FFN
+    if (arg >= NORM_WEIGHT && arg <= S3_SHARED) {
+        const int layer = static_cast<int>(args[EPOCH]) / 2 - 1;
+        return reinterpret_cast<__gm__ T*>(reuse_pair::weights(args, WORKSPACE, layer)[arg - NORM_WEIGHT]);
+    }
+    if (arg >= ATTN_PRE && arg <= ATTN_COMB) {
+        auto mix = reuse_pair::workspace(args, WORKSPACE) + reuse_pair::MixOffset;
+        return reinterpret_cast<__gm__ T*>(mix + (arg - ATTN_PRE) * 256);
+    }
+    const int index = arg == X_HC_IN ? 28 : static_cast<int>(arg);
+    auto tensor = reinterpret_cast<__gm__ Tensor*>(args[index]);
+#else
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
+#endif
     return reinterpret_cast<__gm__ T*>(tensor->buffer.addr) + tensor->start_offset;
 }
 

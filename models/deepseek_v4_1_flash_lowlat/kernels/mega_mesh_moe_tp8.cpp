@@ -15,11 +15,18 @@ namespace {
 enum Arg {
     X_HC_IN, ATTN_PRE, ATTN_POST, ATTN_COMB, NORM_WEIGHT, FUNCTION, HC_SCALE, HC_BASE, GATE_W, BIAS,
     W13, S13, W2, S2, W1_SHARED, S1_SHARED, SHARED_W, SHARED_SW, W3_SHARED, S3_SHARED,
+#ifdef PAIRED_FFN
+    MESH_WINDOW = 26, MESH_SIGNAL = 27, RESIDUAL = 23, OUT = 29, NEXT_MIX = 30, HC_MIX = 24, WORKSPACE = 31,
+    WIN_CTX = 32, SIG_CTX = 33, RANK = 34, EPOCH = 37, TOKENS = 36, SLOTS = 38
+#else
     MESH_WINDOW, MESH_SIGNAL, RESIDUAL, OUT, NEXT_MIX, HC_MIX, WORKSPACE,
     WIN_CTX, SIG_CTX, RANK, EPOCH, TOKENS, SLOTS
+#endif
 };
+#ifndef PAIRED_FFN
 static_assert(MESH_WINDOW == 20 && RESIDUAL == 22 && OUT == 23 && WORKSPACE == 26);
 static_assert(WIN_CTX == 27 && SIG_CTX == 28 && SLOTS == 32);
+#endif
 constexpr bool PRELOADED = true;
 constexpr int TARGET_SLOTS = dspark::WIDTH == 5 ? 40 : 48;
 constexpr int ROUTE_LANES = (dspark::WIDTH + 1) * 8;
@@ -520,7 +527,11 @@ __aicore__ inline bool vector_prolog(Args args, int worker, int active, int slot
 
 } // namespace
 
+#ifdef PAIRED_FFN
+__aicore__ inline void run_moe(__gm__ int64_t* args) {
+#else
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
+#endif
     set_atomic_none();
     int worker = get_block_idx(args);
     int workers = get_block_num(args);

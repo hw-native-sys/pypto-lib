@@ -165,23 +165,25 @@ def moe_tp(
     attn_residual_mix: pl.Tensor = None,
     moe_hc_mix: pl.Tensor = None,
     skip_moe_mesh: pl.Scalar[pl.BOOL] = False,
+    projected: pl.Scalar[pl.BOOL] = False,
 ):
     if fuse_attn_mesh:
         partial_bf16 = attn_partial
-        workspace = pl.create_tensor([MESH_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
-        win_ctx = pld.get_comm_ctx(mesh_window)
-        sig_ctx = pld.get_comm_ctx(mesh_signal)
-        local_window, local_signal = mesh_local_buffers(mesh_window, mesh_signal)
-        attn_epoch = pl.cast(epoch - 1, pl.INT32)
-        with pl.spmd(32, name_hint="mega_mesh_moe_tp8", sync_start=True, allow_early_resolve=True):
-            mega_mesh_moe_tp8(
-                x_hc_in, pre_mix, attn_post_mix, attn_residual_mix,
-                norm, function, scale, base, gate_w, bias,
-                w13, s13, w2, s2, shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3,
-                local_window, local_signal, residual, partial_bf16,
-                next_mix, moe_hc_mix, workspace,
-                win_ctx, sig_ctx, rank, attn_epoch, tokens, slots,
-            )
+        if not projected:
+            workspace = pl.create_tensor([MESH_MOE_WORKSPACE_BYTES], dtype=pl.UINT8)
+            win_ctx = pld.get_comm_ctx(mesh_window)
+            sig_ctx = pld.get_comm_ctx(mesh_signal)
+            local_window, local_signal = mesh_local_buffers(mesh_window, mesh_signal)
+            attn_epoch = pl.cast(epoch - 1, pl.INT32)
+            with pl.spmd(32, name_hint="mega_mesh_moe_tp8", sync_start=True, allow_early_resolve=True):
+                mega_mesh_moe_tp8(
+                    x_hc_in, pre_mix, attn_post_mix, attn_residual_mix,
+                    norm, function, scale, base, gate_w, bias,
+                    w13, s13, w2, s2, shared_w1, shared_s1, shared_w2, shared_s2, shared_w3, shared_s3,
+                    local_window, local_signal, residual, partial_bf16,
+                    next_mix, moe_hc_mix, workspace,
+                    win_ctx, sig_ctx, rank, attn_epoch, tokens, slots,
+                )
         post = moe_hc_mix[T_PAD : 2 * T_PAD, :]
         comb = pl.reshape(moe_hc_mix[2 * T_PAD : 6 * T_PAD, :], [T_PAD, HC_MULT, HC_MULT])
     else:
@@ -329,7 +331,7 @@ def moe_rank(
         mesh_window, mesh_signal, rank, 1, T, CASE_EXPERTS, TOPK, T, TARGET_ROUTE_SLOTS,
         collapsed, squares, collapsed, squares, True, active_only=False, fuse_attn_mesh=False,
         x_hc_in=residual, attn_partial=collapsed, attn_post_mix=mix, attn_residual_mix=squares,
-        moe_hc_mix=mix, skip_moe_mesh=False,
+        moe_hc_mix=mix, skip_moe_mesh=False, projected=False,
     )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_expert_routes"):
         route_ids[:, :] = ids[:, :]
@@ -348,7 +350,7 @@ def moe_rank(
         mesh_window, mesh_signal, rank, 2, 1, CASE_EXPERTS, TOPK, 1, TARGET_ROUTE_SLOTS,
         collapsed, squares, decode_collapsed, decode_sq, True, active_only=True, fuse_attn_mesh=False,
         x_hc_in=residual, attn_partial=collapsed, attn_post_mix=mix, attn_residual_mix=squares,
-        moe_hc_mix=mix, skip_moe_mesh=False,
+        moe_hc_mix=mix, skip_moe_mesh=False, projected=False,
     )
     with pl.at(level=pl.Level.CORE_GROUP, name_hint="inspect_decode_collapse"):
         next_collapsed[:, :] = decode_collapsed[0:1, :]

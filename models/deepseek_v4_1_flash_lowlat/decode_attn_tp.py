@@ -14,7 +14,7 @@ import pypto.language as pl
 import pypto.language.distributed as pld
 from pypto.runtime import pto_isa_include_dir
 
-from .comm_mesh import mesh_local_buffers
+from .comm_mesh import MESH_DIRECT, mesh_local_buffers
 from .compressor import (
     C1A_PROJ_M_TILE,
     C1A_PROJ_N_TILE,
@@ -60,7 +60,8 @@ from .decode_indexer import (
 from .hc import HF32_LINEAR_K_L0_TILE, HF32_LINEAR_T_TILE, hc_linear, hc_sinkhorn
 from .lightning_indexer import prepare_score_metadata
 from .o_proj_tp import (
-    MESH_REUSE_WORKSPACE_BYTES, mega_mesh_reuse_attn_tp8, mega_sparse_attn_o_proj_hc_post, o_proj_hc_post,
+    MESH_REUSE_WORKSPACE_BYTES, mega_mesh_reuse_attn_tp8, mega_reuse_layer_tp8,
+    mega_sparse_attn_o_proj_hc_post, o_proj_hc_post,
 )
 from .qkv_proj_rope import attention_norm_quant, qkv_proj_rope, query_proj_rope, query_topk
 from .sparse_attention import gather_sparse_attention
@@ -964,6 +965,7 @@ def decode_c1a_reuse(
     rank: pl.Scalar[pl.INT32], epoch: pl.Scalar[pl.INT32],
     collapsed: pl.Tensor, sq_partials: pl.Tensor, use_collapsed: pl.Scalar[pl.BOOL],
     moe_collapsed: pl.Tensor, moe_sq: pl.Tensor,
+    pair_workspace: pl.Tensor,
     skip_mesh: pl.constexpr = False,
     out_partial: pl.Tensor = None,
     out_post_mix: pl.Tensor = None,
@@ -973,21 +975,33 @@ def decode_c1a_reuse(
     attn_hc_mix: pl.Tensor = None,
 ):
     if fuse_moe_mesh:
-        workspace = pl.create_tensor([MESH_REUSE_WORKSPACE_BYTES], dtype=pl.UINT8)
         win_ctx = pld.get_comm_ctx(mesh_window)
         sig_ctx = pld.get_comm_ctx(mesh_signal)
         local_window, local_signal = mesh_local_buffers(mesh_window, mesh_signal)
         moe_epoch = pl.cast(epoch - 1, pl.INT32)
-        with pl.spmd(32, name_hint="mega_mesh_reuse_attn_tp8", sync_start=True, allow_early_resolve=True):
-            mega_mesh_reuse_attn_tp8(
-                output, moe_hc_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
-                wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
-                attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
-                rope_cos, rope_sin, window_slots, window_indices, compressed_indices,
-                compressed_cache, window_cache, local_window, local_signal,
-                x_hc, out_partial, attn_hc_mix, workspace,
-                win_ctx, sig_ctx, rank, moe_epoch, num_tokens,
-            )
+        if MESH_DIRECT:
+            with pl.spmd(32, name_hint="mega_reuse_layer_tp8", sync_start=True, allow_early_resolve=True):
+                mega_reuse_layer_tp8(
+                    attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                    wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                    attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                    rope_cos, rope_sin, window_slots, window_indices, compressed_indices, compressed_cache,
+                    output, moe_hc_mix, window_cache, local_window, local_signal,
+                    x_hc, out_partial, pre_mix, pair_workspace,
+                    win_ctx, sig_ctx, rank, moe_epoch, num_tokens, pl.cast(epoch, pl.INT32), 48,
+                )
+        else:
+            workspace = pl.create_tensor([MESH_REUSE_WORKSPACE_BYTES], dtype=pl.UINT8)
+            with pl.spmd(32, name_hint="mega_mesh_reuse_attn_tp8", sync_start=True, allow_early_resolve=True):
+                mega_mesh_reuse_attn_tp8(
+                    output, moe_hc_mix, attn_norm_weight, hc_attn_fn, hc_attn_scale, hc_attn_base,
+                    wq_a, wq_a_scale, q_norm_weight, wq_b, wq_b_scale, wkv, wkv_scale, kv_norm_weight,
+                    attn_sink, wo_a, wo_a_scale, wo_b, wo_b_scale,
+                    rope_cos, rope_sin, window_slots, window_indices, compressed_indices,
+                    compressed_cache, window_cache, local_window, local_signal,
+                    x_hc, out_partial, attn_hc_mix, workspace,
+                    win_ctx, sig_ctx, rank, moe_epoch, num_tokens,
+                )
     else:
         tokens = pl.tensor.dim(x_hc, 0)
         partials = hc_linear(x_hc, hc_attn_fn, HF32_LINEAR_T_TILE, HF32_LINEAR_K_L0_TILE)

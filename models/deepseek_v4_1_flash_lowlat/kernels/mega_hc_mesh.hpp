@@ -6,11 +6,12 @@
 // INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 // See LICENSE in the root of the software repository for the full text of the License.
 // -----------------------------------------------------------------------------------------------------------
-#pragma once
+// The paired task instantiates the argument-dependent helpers in two
+// namespaces. Both share the same vector functions.
 #include "dspark_width.hpp"
 #include "mega_sync.hpp"
 
-#if defined(__DAV_VEC__)
+#if defined(__DAV_VEC__) && !defined(PAIRED_FFN)
 namespace pto {
 template <class Strips, class Streams, class Mix, class Matrix, class Pair, bool Horizontal = false>
 __tf__ PTO_INTERNAL OP_NAME(TADD) OP_TYPE(element_wise)

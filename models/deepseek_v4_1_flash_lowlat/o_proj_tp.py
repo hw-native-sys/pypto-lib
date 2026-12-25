@@ -133,6 +133,56 @@ def mega_mesh_reuse_attn_tp8(
     ...
 
 
+_PAIR_SOURCE = Path(__file__).parent / "kernels" / "mega_reuse_layer_tp8.cpp"
+
+
+@pl.jit.extern(core_type="mixed", aic_source=_PAIR_SOURCE, aiv_source=_PAIR_SOURCE,
+               include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR), dual_aiv_dispatch=True)
+def mega_reuse_layer_tp8(
+    attn_norm_weight: pl.Tensor,
+    hc_attn_fn: pl.Tensor,
+    hc_attn_scale: pl.Tensor,
+    hc_attn_base: pl.Tensor,
+    wq_a: pl.Tensor,
+    wq_a_scale: pl.Tensor,
+    q_norm_weight: pl.Tensor,
+    wq_b: pl.Tensor,
+    wq_b_scale: pl.Tensor,
+    wkv: pl.Tensor,
+    wkv_scale: pl.Tensor,
+    kv_norm_weight: pl.Tensor,
+    attn_sink: pl.Tensor,
+    wo_a: pl.Tensor,
+    wo_a_scale: pl.Tensor,
+    wo_b: pl.Tensor,
+    wo_b_scale: pl.Tensor,
+    rope_cos: pl.Tensor,
+    rope_sin: pl.Tensor,
+    window_slots: pl.Tensor,
+    window_indices: pl.Tensor,
+    compressed_indices: pl.Tensor,
+    compressed_cache: pl.Tensor,
+    attention_hidden: pl.InOut[pl.Tensor],
+    moe_hc_mix: pl.InOut[pl.Tensor],
+    window_cache: pl.InOut[pl.Tensor],
+    mesh_window: pl.InOut[pl.Tensor],
+    mesh_signal: pl.InOut[pl.Tensor],
+    x_hc: pl.InOut[pl.Tensor],
+    partial_bf16: pl.InOut[pl.Tensor],
+    pre_mix: pl.InOut[pl.Tensor],
+    workspace: pl.InOut[pl.Tensor],
+    win_ctx: pl.Scalar[pl.INT64],
+    sig_ctx: pl.Scalar[pl.INT64],
+    rank: pl.Scalar[pl.INT32],
+    epoch: pl.Scalar[pl.INT32],
+    tokens: pl.Scalar[pl.INT32],
+    attn_epoch: pl.Scalar[pl.INT32],
+    slots: pl.Scalar[pl.INT32],
+):
+    """Run reuse attention, its HC exchange and the following packed TP8 MoE."""
+    ...
+
+
 _MEGA_ATTN_SOURCE = Path(__file__).parent / "kernels" / "mega_attn_tp8.cpp"
 _MEGA_O_SOURCE = Path(__file__).parent / "kernels" / "mega_o_proj_tp8.cpp"
 

@@ -8,11 +8,17 @@
 # -----------------------------------------------------------------------------------------------------------
 """DeepSeek-V4.1-Flash 40-layer decode backbone with retained HC state."""
 
+from pathlib import Path
+
+from pypto.runtime import pto_isa_include_dir
+
 import pypto.language as pl
 import pypto.language.distributed as pld
 
 from .compressor import STATE_WIDTH
+from .comm_mesh import MESH_DIRECT
 from .config import (
+    DSPARK_INCLUDE_DIR,
     B_DYN,
     BLOCK_SIZE,
     C1A_STORAGE_ROWS,
@@ -127,6 +133,35 @@ FWD_INDEX_BLOCKS_DYN = pl.dynamic("FWD_INDEX_BLOCKS_DYN")
 FWD_STATE_BLOCKS_DYN = pl.dynamic("FWD_STATE_BLOCKS_DYN")
 FWD_C2A_TABLE_DYN = pl.dynamic("FWD_C2A_TABLE_DYN")
 FWD_C1A_TABLE_DYN = pl.dynamic("FWD_C1A_TABLE_DYN")
+
+
+_PAIR_BIND_SOURCE = Path(__file__).parent / "kernels" / "mega_reuse_bind_tp8.cpp"
+PAIR_BYTES = 1256448 if MESH_DIRECT else 1
+
+
+@pl.jit.extern(core_type="aiv", source=_PAIR_BIND_SOURCE, include_dirs=(pto_isa_include_dir(), DSPARK_INCLUDE_DIR))
+def bind_reuse_weights(
+    norm: pl.Tensor,
+    function: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    gate: pl.Tensor,
+    bias: pl.Tensor,
+    w13: pl.Tensor,
+    s13: pl.Tensor,
+    w2: pl.Tensor,
+    s2: pl.Tensor,
+    shared_w1: pl.Tensor,
+    shared_s1: pl.Tensor,
+    shared_w2: pl.Tensor,
+    shared_s2: pl.Tensor,
+    shared_w3: pl.Tensor,
+    shared_s3: pl.Tensor,
+    workspace: pl.Out[pl.Tensor],
+    banks: pl.Scalar[pl.INT32],
+):
+    """Bind the external FFN weight bases for the lifetime of the reuse stack."""
+    ...
 
 
 @pl.jit.incore
@@ -422,6 +457,15 @@ def decode_encoder(
             engram_ids, engram_payload, engram_scales, engram_kv_window, engram_signal,
             engram_l1_ws, 1, ENGRAM_SHARD_ROWS, tokens, rank, engram_l0_lookup,
         )
+    pair_workspace = pl.create_tensor([PAIR_BYTES], dtype=pl.UINT8)
+    if MESH_DIRECT:
+        with pl.spmd(N_LAYERS, name_hint="bind_reuse_weights"):
+            bind_reuse_weights(
+                ffn_norm_weight, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, gate_weight, correction_bias,
+                routed_w13, routed_w13_scale, routed_w2, routed_w2_scale,
+                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+                pair_workspace, WEIGHT_BANK_SIZE,
+            )
     for layer in pl.range(0, 20):
         if layer == ENGRAM_LAYERS[0] or layer == ENGRAM_LAYERS[1]:
             with pl.scope():
@@ -636,6 +680,7 @@ def decode_encoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                    pair_workspace,
                     skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
                     out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                     fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
@@ -679,6 +724,7 @@ def decode_encoder(
                 fuse_attn_mesh=FUSE_ATTN_MESH_MOE, x_hc_in=x_hc, attn_partial=attn_partial,
                 attn_post_mix=attn_post_mix, attn_residual_mix=attn_residual_mix,
                 moe_hc_mix=moe_hc_mix, skip_moe_mesh=next_owns_mesh,
+                projected=MESH_DIRECT and layer >= 3 and (layer - 2) % 6 != 0,
             )
     return x_hc, pre_mix, token_rope_cos, token_rope_sin, attention_hidden, attn_partial, moe_hc_mix, c1a_metadata
 
@@ -830,6 +876,15 @@ def decode_decoder(
         x_hc_cap0 = x_hc_view
         x_hc_cap1 = x_hc_view
         x_hc_cap2 = x_hc_view
+    pair_workspace = pl.create_tensor([PAIR_BYTES], dtype=pl.UINT8)
+    if MESH_DIRECT:
+        with pl.spmd(N_LAYERS, name_hint="bind_reuse_weights"):
+            bind_reuse_weights(
+                ffn_norm_weight, hc_ffn_fn, hc_ffn_scale, hc_ffn_base, gate_weight, correction_bias,
+                routed_w13, routed_w13_scale, routed_w2, routed_w2_scale,
+                shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_w3, shared_w3_scale,
+                pair_workspace, WEIGHT_BANK_SIZE,
+            )
     for layer in pl.range(20, 40):
         next_is_fused_reuse = FUSE_MOE_MESH_REUSE_ATTN and layer + 1 < 40 and (layer + 1 - 20) % 4 != 0
         next_is_fused_reindex = FUSE_MOE_MESH_REUSE_ATTN and layer + 1 < 40 and (layer + 1 - 20) % 4 == 0
@@ -978,6 +1033,7 @@ def decode_decoder(
                     attention_hidden, attention_pre_mix, active_tokens,
                     mesh_window, mesh_signal, rank, 2 + 2 * layer,
                     attn_collapsed, attn_sq, True, moe_collapsed, moe_sq,
+                    pair_workspace,
                     skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
                     out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                     fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
@@ -1025,6 +1081,7 @@ def decode_decoder(
                 fuse_attn_mesh=FUSE_ATTN_MESH_MOE, x_hc_in=moe_x_hc_in, attn_partial=attn_partial,
                 attn_post_mix=attn_post_mix, attn_residual_mix=attn_residual_mix,
                 moe_hc_mix=moe_hc_mix, skip_moe_mesh=next_owns_mesh,
+                projected=MESH_DIRECT and (layer - 20) % 4 != 0,
             )
         # This residual enters the next layer's attention.
         target_layer = layer + 1

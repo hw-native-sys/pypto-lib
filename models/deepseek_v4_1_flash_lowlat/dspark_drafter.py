@@ -737,6 +737,6 @@ def dspark_drafter(
                 moe_collapsed, moe_sq, attn_collapsed, attn_sq, layer + 1 < DSPARK_DRAFT_LAYERS, active_only=True,
                 fuse_attn_mesh=False,
                 x_hc_in=x_hc, attn_partial=moe_collapsed, attn_post_mix=attention_pre_mix, attn_residual_mix=moe_sq,
-                moe_hc_mix=attention_pre_mix, skip_moe_mesh=False,
+                moe_hc_mix=attention_pre_mix, skip_moe_mesh=False, projected=False,
             )
         return attention_hidden, moe_collapsed, pre_mix
