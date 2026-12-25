@@ -2079,38 +2079,91 @@ def engram(
 ):
     """Look up one layer's embeddings, project them, and gate the residual."""
     tokens = pl.tensor.dim(x, 0)
-    # Overlap the next lookup and the previous gate with each projection grid.
-    # A half-sized first block shortens the initial gather.
-    blocks = (active_rows + PREFILL_PROJ_TILE // 2 - 1) // PREFILL_PROJ_TILE
-    if active_rows > 0:
-        blocks = blocks + 1
-    for block in pl.range(blocks):
-        start = pl.max(0, block * PREFILL_PROJ_TILE - PREFILL_PROJ_TILE // 2)
-        stop = pl.min(active_rows, block * PREFILL_PROJ_TILE + PREFILL_PROJ_TILE // 2)
-        rows = stop - start
-        kv = pl.create_tensor([rows, KV_OUT], dtype=pl.BF16)
-        panel_sums = pl.create_tensor([rows, ROW_SUMS], dtype=pl.FP32)
-        if rows <= 32:
-            projected = engram_project_small(
-                ids, table, layer, shard_rows, wkv_weight, wkv_scale,
-                kv, panel_sums, start, rows, 32, 4,
+    # Scope the scheduling experiment to the exact measured 8192-row arm.
+    if active_rows == 8192:
+        sums0 = pl.create_tensor([1024, ROW_SUMS], dtype=pl.FP32)
+        payload0, scales0, ready0 = engram_gather_activations(
+            ids, table, layer, shard_rows, sums0, True, 0, 1024, PROJ_M_TILE, MX_ZZ_ROWS,
+        )
+        kv0 = pl.create_tensor([1024, KV_OUT], dtype=pl.BF16)
+        with pl.spmd(pl.system.available_cluster_count(), deps=[ready0]):
+            kv0 = engram_mxfp8_project_large(
+                payload0, wkv_weight, scales0, wkv_scale, kv0, 1024, PROJ_M_TILE, 3,
             )
-        elif rows <= 64:
-            projected = engram_project_small(
-                ids, table, layer, shard_rows, wkv_weight, wkv_scale,
-                kv, panel_sums, start, rows, 64, 4,
+        sums1 = pl.create_tensor([2048, ROW_SUMS], dtype=pl.FP32)
+        payload1, scales1, ready1 = engram_gather_activations(
+            ids, table, layer, shard_rows, sums1, True, 1024, 2048, PROJ_M_TILE, MX_ZZ_ROWS,
+        )
+        kv1 = pl.create_tensor([2048, KV_OUT], dtype=pl.BF16)
+        with pl.spmd(pl.system.available_cluster_count(), deps=[ready1]):
+            kv1 = engram_mxfp8_project_large(
+                payload1, wkv_weight, scales1, wkv_scale, kv1, 2048, PROJ_M_TILE, 3,
             )
-        elif rows <= 128:
-            projected = engram_project_small(
-                ids, table, layer, shard_rows, wkv_weight, wkv_scale,
-                kv, panel_sums, start, rows, 128, 3,
+        sums2 = pl.create_tensor([2048, ROW_SUMS], dtype=pl.FP32)
+        payload2, scales2, ready2 = engram_gather_activations(
+            ids, table, layer, shard_rows, sums2, True, 3072, 2048, PROJ_M_TILE, MX_ZZ_ROWS,
+        )
+        sums3 = pl.create_tensor([2048, ROW_SUMS], dtype=pl.FP32)
+        payload3, scales3, ready3 = engram_gather_activations(
+            ids, table, layer, shard_rows, sums3, True, 5120, 2048, PROJ_M_TILE, MX_ZZ_ROWS,
+        )
+        sums4 = pl.create_tensor([1024, ROW_SUMS], dtype=pl.FP32)
+        payload4, scales4, ready4 = engram_gather_activations(
+            ids, table, layer, shard_rows, sums4, True, 7168, 1024, PROJ_M_TILE, MX_ZZ_ROWS,
+        )
+        out = _engram_gate_masked(kv0, weight, x, out, sums0, 0, 1024)
+        out = _engram_gate_masked(kv1, weight, x, out, sums1, 1024, 2048)
+        kv2 = pl.create_tensor([2048, KV_OUT], dtype=pl.BF16)
+        with pl.spmd(pl.system.available_cluster_count(), deps=[ready2]):
+            kv2 = engram_mxfp8_project_large(
+                payload2, wkv_weight, scales2, wkv_scale, kv2, 2048, PROJ_M_TILE, 3,
             )
-        else:
-            projected, _ = engram_project_large(
-                ids, table, layer, shard_rows, wkv_weight, wkv_scale,
-                kv, panel_sums, True, start, rows,
+        out = _engram_gate_masked(kv2, weight, x, out, sums2, 3072, 2048)
+        kv3 = pl.create_tensor([2048, KV_OUT], dtype=pl.BF16)
+        with pl.spmd(pl.system.available_cluster_count(), deps=[ready3]):
+            kv3 = engram_mxfp8_project_large(
+                payload3, wkv_weight, scales3, wkv_scale, kv3, 2048, PROJ_M_TILE, 3,
             )
-        out = _engram_gate_masked(projected, weight, x, out, panel_sums, start, rows)
+        out = _engram_gate_masked(kv3, weight, x, out, sums3, 5120, 2048)
+        kv4 = pl.create_tensor([1024, KV_OUT], dtype=pl.BF16)
+        with pl.spmd(pl.system.available_cluster_count(), deps=[ready4]):
+            kv4 = engram_mxfp8_project_large(
+                payload4, wkv_weight, scales4, wkv_scale, kv4, 1024, PROJ_M_TILE, 3,
+            )
+        out = _engram_gate_masked(kv4, weight, x, out, sums4, 7168, 1024)
+    else:
+        # Overlap the next lookup and the previous gate with each projection grid.
+        # A half-sized first block shortens the initial gather.
+        blocks = (active_rows + PREFILL_PROJ_TILE // 2 - 1) // PREFILL_PROJ_TILE
+        if active_rows > 0:
+            blocks = blocks + 1
+        for block in pl.range(blocks):
+            start = pl.max(0, block * PREFILL_PROJ_TILE - PREFILL_PROJ_TILE // 2)
+            stop = pl.min(active_rows, block * PREFILL_PROJ_TILE + PREFILL_PROJ_TILE // 2)
+            rows = stop - start
+            kv = pl.create_tensor([rows, KV_OUT], dtype=pl.BF16)
+            panel_sums = pl.create_tensor([rows, ROW_SUMS], dtype=pl.FP32)
+            if rows <= 32:
+                projected = engram_project_small(
+                    ids, table, layer, shard_rows, wkv_weight, wkv_scale,
+                    kv, panel_sums, start, rows, 32, 4,
+                )
+            elif rows <= 64:
+                projected = engram_project_small(
+                    ids, table, layer, shard_rows, wkv_weight, wkv_scale,
+                    kv, panel_sums, start, rows, 64, 4,
+                )
+            elif rows <= 128:
+                projected = engram_project_small(
+                    ids, table, layer, shard_rows, wkv_weight, wkv_scale,
+                    kv, panel_sums, start, rows, 128, 3,
+                )
+            else:
+                projected, _ = engram_project_large(
+                    ids, table, layer, shard_rows, wkv_weight, wkv_scale,
+                    kv, panel_sums, True, start, rows,
+                )
+            out = _engram_gate_masked(projected, weight, x, out, panel_sums, start, rows)
     if active_rows < tokens:
         output_rows = pl.reshape(out, [tokens * HC_MULT, D])
         pad_workers = pl.min(tokens - active_rows, pl.system.available_aiv_count())
