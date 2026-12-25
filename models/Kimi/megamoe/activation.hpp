@@ -17,18 +17,22 @@ using BF = bfloat16_t;
 constexpr int Columns = 256;
 constexpr int Rows = 32;
 constexpr int TileSlots = Columns * Rows;
+static_assert(Columns % 128 == 0);
 constexpr int Pitch = 3 * TileSlots;
 static_assert(Pitch * sizeof(BF) * 2 <= 192 * 1024);
 
 // K3.1 SiTU uses a bounded tanh on both gate and up and a sigmoid
 // on the original gate. The split MC2 operators round each branch.
+// All supported widths are multiples of 128, including the last tile.
+// Count pairs of 64-element vectors so the unrolled loop has no tail.
 template <bool Split = true>
-__aicore__ inline void activate(__ubuf__ BF *src, uint16_t blocks) {
+__aicore__ inline void activate(__ubuf__ BF *src, uint16_t pairs) {
     __VEC_SCOPE__ {
         auto all = pset_b32(PAT_ALL);
         vector_f32 one;
         vbr(one, 1.f);
-        for (uint16_t i = 0; i < blocks; ++i) {
+#pragma unroll 2
+        for (uint16_t i = 0; i < static_cast<uint16_t>(pairs * 2); ++i) {
             vector_bf16 a, b, packed;
             vector_f32 gate, up, g, u, exp_g, exp_u, denom_g, denom_u, sigmoid;
             vlds(a, src, i * 64, UNPK_B16);

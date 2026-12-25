@@ -30,7 +30,7 @@ extern "C" __global__ __vector__ void kimi_situ(__gm__ BF *src, __gm__ BF *dst, 
         }
         set_flag(PIPE_MTE2, PIPE_V, event);
         wait_flag(PIPE_MTE2, PIPE_V, event);
-        activate(tile, m * n / 64);
+        activate(tile, m * n / 128);
         set_flag(PIPE_V, PIPE_MTE3, event);
         wait_flag(PIPE_V, PIPE_MTE3, event);
         copy_ubuf_to_gm_align_v2((__gm__ uint8_t *)(dst + row * width + col),
