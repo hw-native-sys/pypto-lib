@@ -120,6 +120,7 @@ from scripts.v41_dspark_eval.data_io import (
 )
 from scripts.v41_dspark_eval.runtime import (
     OPT_MARKER,
+    STATE_FEEDBACK,
     PoolAllocationGeometry,
     StandaloneDSparkSession,
     a5_kernel_alignment,
@@ -837,6 +838,61 @@ def _check_existing_snapshot(
                          performance=token_reference or (performance and not accuracy), dataset_dir=dump.get("dataset_dir"))
 
 
+_STEP_INPUTS = (
+    "slot_ids", "generations", "target_window_table", "target_c2a_table", "target_c1a_table",
+    "c2a_index_block_table", "c1a_index_block_table", "state_block_table", "draft_table",
+    "sampling_temperatures", "sampling_top_ps", "sampling_seeds", "attention_num_tokens", "moe_num_tokens",
+)
+_STEP_OUTPUTS = ("active_widths", "accepted_counts", "accepted_ids", "last_sampled", "draft_ids",
+                 "committed", "confidences")
+
+
+def _set_accuracy_inputs(buffers, inputs):
+    for key in _STEP_INPUTS:
+        buffers[key].copy_(inputs[key].to(buffers[key].dtype))
+
+
+def _static_accuracy_inputs(steps):
+    """Require an immutable input set and the native positive-count SPMD launch."""
+    first = steps[0]["inputs"]
+    for name in ("attention_num_tokens", "moe_num_tokens"):
+        counts = first[name]
+        if counts.shape != (WORLD_SIZE,) or counts[0] <= 0 or not torch.equal(counts, counts[:1].expand_as(counts)):
+            return False
+    return all(torch.equal(row["inputs"][key], first[key]) for row in steps[1:] for key in _STEP_INPUTS)
+
+
+def _check_final_feedback(state, live):
+    if not all(_tensor_exact(state[key], live[key]) for key in STATE_FEEDBACK):
+        raise RuntimeError("Accuracy feedback differs from final resident state")
+
+
+def _replay_accuracy(session, steps, width):
+    """Retire snapshots in order. Do not inspect mutable resident state during replay."""
+    from scripts.v41_dspark_eval.replay import replay_steps
+
+    _set_accuracy_inputs(session.host_buffers, steps[0]["inputs"])
+    history = []
+
+    def submit(index, slot):
+        return session.submit_step(slot, capture_first=index == 0)
+
+    def consume(index, slot, interval):
+        # Slots are reused two steps later. Preserve only the active requests.
+        buffers = session.host_slots[slot]
+        outputs = {key: buffers[key][:, :width].clone() for key in _STEP_OUTPUTS}
+        state = {}
+        for name, key in STATE_FEEDBACK.items():
+            value = buffers[key]
+            if name.startswith("mtp_"):
+                value = value.unflatten(1, (-1, DSPARK_SPEC_TOKENS))
+            state[name] = value[:, :width].clone()
+        history.append((outputs, state, interval))
+
+    replay_steps(len(steps), submit, consume)
+    return history
+
+
 def run_accuracy_eval(
     *,
     snapshot_dir: Path,
@@ -928,7 +984,6 @@ def run_accuracy_eval(
         raise ValueError("Snapshot requests per rank must fit the serving batch and be positive")
     tokens = TokenCheck(reqs_per_rank, load_json(mdir / "config.json").get("eos_token_id"))
 
-
     cfg = EvalCaseConfig(
         ep_mode=8,
         eplb=False,
@@ -980,6 +1035,12 @@ def run_accuracy_eval(
 
     from scripts.v41_dspark_eval.host_log import accuracy_log
 
+    pipelined = (
+        os.getenv("V41_EVAL_VERSION_MODE") == "latest" and check_state and steps_to_run > 1
+        and manifest.get("dump_config", {}).get("decode_anchor") == "last_prompt_token"
+        and set(STATE_FEEDBACK.values()) <= set(load_json(resolved_art / "manifest.json")["param_names"])
+        and _static_accuracy_inputs(ref_steps[:steps_to_run])
+    )
     trace_path = out_dir / "accuracy.strace.log"
     capture = accuracy_log(trace_path) if host_trace else nullcontext()
     with capture, StandaloneDSparkSession(
@@ -989,6 +1050,7 @@ def run_accuracy_eval(
         prepacked_dir=pp_dir,
         pool_geom=pool_geom,
         engram_tables=tables,
+        pipelined=pipelined,
     ) as session:
         session.load_exact_snapshot(snap_dir, manifest, dspark_state, host_meta)
         if context:
@@ -996,38 +1058,47 @@ def run_accuracy_eval(
             LOG.info("PROMPT", f"rank 0 / {LOG.text('请求', 'request')} 0 · {kind}  {context['prompt']}")
         LOG.detail("ACCURACY", t("开始解码，逐请求收集有效输出 token。", "Decoding and collecting accepted tokens per request."))
 
+        history = None
+        if pipelined:
+            LOG.info("ACCURACY", t("双缓冲异步提交，逐步保存真实解码状态。",
+                                   "Two ordered submissions with per-step state snapshots."))
+            history = _replay_accuracy(session, ref_steps[:steps_to_run], reqs_per_rank)
+            # Cross-check the final snapshot against all six resident tensors
+            # independently, after the last handle has retired.
+            live = active_decode_state(session.read_device_buffer, ref_steps[steps_to_run - 1]["inputs"]["slot_ids"],
+                                       reqs_per_rank)
+            _check_final_feedback(history[-1][1], live)
+            intervals = [interval for _, _, interval in history[1:]]
+            LOG.info("ACCURACY", t("首步后 Host 结果间隔中位数", "Host result interval after step one, median")
+                     + f" {median(intervals):.3f} ms")
+
         for step_idx in range(steps_to_run):
             rec = ref_steps[step_idx]
             inp = rec["inputs"]
             ref_out = rec["outputs"]
 
-            for k in (
-                "slot_ids", "generations",
-                "target_window_table", "target_c2a_table", "target_c1a_table",
-                "c2a_index_block_table", "c1a_index_block_table",
-                "state_block_table", "draft_table",
-                "sampling_temperatures", "sampling_top_ps", "sampling_seeds",
-                "attention_num_tokens", "moe_num_tokens",
-            ):
-                session.host_buffers[k].copy_(inp[k].to(session.host_buffers[k].dtype))
+            if history is None:
+                _set_accuracy_inputs(session.host_buffers, inp)
+                t_s = time.perf_counter()
+                session.step()
+                step_ms = (time.perf_counter() - t_s) * 1000.0
+                outputs = session.host_buffers
+            else:
+                outputs, state, step_ms = history[step_idx]
 
-            t_s = time.perf_counter()
-            session.step()
-            step_ms = (time.perf_counter() - t_s) * 1000.0
-
-            act_widths = session.host_buffers["active_widths"][:, :reqs_per_rank]
+            act_widths = outputs["active_widths"][:, :reqs_per_rank]
             ref_widths = ref_out["active_widths"][:, :reqs_per_rank]
-            act_counts = session.host_buffers["accepted_counts"][:, :reqs_per_rank]
+            act_counts = outputs["accepted_counts"][:, :reqs_per_rank]
             ref_counts = ref_out["accepted_counts"][:, :reqs_per_rank]
-            act_ids = session.host_buffers["accepted_ids"][:, :reqs_per_rank]
+            act_ids = outputs["accepted_ids"][:, :reqs_per_rank]
             ref_ids = ref_out["accepted_ids"][:, :reqs_per_rank]
-            act_last = session.host_buffers["last_sampled"][:, :reqs_per_rank]
+            act_last = outputs["last_sampled"][:, :reqs_per_rank]
             ref_last = ref_out["last_sampled"][:, :reqs_per_rank]
-            act_draft = session.host_buffers["draft_ids"][:, :reqs_per_rank]
+            act_draft = outputs["draft_ids"][:, :reqs_per_rank]
             ref_draft = ref_out["draft_ids"][:, :reqs_per_rank]
-            act_committed = session.host_buffers["committed"][:, :reqs_per_rank]
+            act_committed = outputs["committed"][:, :reqs_per_rank]
             ref_committed = ref_out["committed"][:, :reqs_per_rank]
-            act_conf = session.host_buffers["confidences"][:, :reqs_per_rank]
+            act_conf = outputs["confidences"][:, :reqs_per_rank]
             ref_conf = ref_out["confidences"][:, :reqs_per_rank]
 
             if (ref_counts < 1).any() or (ref_counts > ref_widths).any() or (ref_widths > DECODE_SEQ).any():
@@ -1045,13 +1116,15 @@ def run_accuracy_eval(
                 for name, rows in (("target_hidden_padded", reqs_per_rank * DECODE_SEQ),
                                    ("draft_head_hidden", reqs_per_rank)):
                     if name in ref_out:
-                        actual = session.read_device_buffer(name)[:, :rows]
+                        read = session.read_first_hidden if pipelined else session.read_device_buffer
+                        actual = read(name)[:, :rows]
                         step0_hidden_metrics[name] = _float_metrics(actual, ref_out[name][:, :rows])
             hidden_ok = step_idx != 0 or all(m["exact"] for m in step0_hidden_metrics.values())
             state_mismatches = []
             state_conf_error = 0.0
             if check_state:
-                state = active_decode_state(session.read_device_buffer, inp["slot_ids"], reqs_per_rank)
+                if history is None:
+                    state = active_decode_state(session.read_device_buffer, inp["slot_ids"], reqs_per_rank)
                 tokens.compare_drafts(rec["post_state"], ref_committed, state, act_committed)
                 for name, actual in state.items():
                     expected = rec["post_state"][name]
@@ -1090,7 +1163,7 @@ def run_accuracy_eval(
                 "committed_exact": committed_ok,
                 "confidences_max_abs_err": conf_m["max_abs_err"],
                 "mean_accepted_tokens": round(float(act_counts.float().mean().item()), 4),
-                "step_wall_ms": round(step_ms, 2),
+                ("host_result_interval_ms" if pipelined else "step_wall_ms"): round(step_ms, 4),
             }
             if not step_ok and sample_enabled(True):
                 step_entry["sample_mismatch"] = {
@@ -1135,6 +1208,9 @@ def run_accuracy_eval(
         "conf_atol": conf_atol,
         "verified_steps": steps_to_run,
         "post_state_checked": check_state,
+        "replay_mode": "ordered_two_inflight" if pipelined else "synchronous",
+        "host_buffer_slots": 2 if pipelined else 1,
+        "post_state_source": "step_feedback" if pipelined else "device_readback" if check_state else None,
         "snapshot_id": manifest.get("snapshot_id"),
         "dataset_id": manifest.get("dump_config", {}).get("dataset_id"),
         "prompt_sha256": manifest.get("dump_config", {}).get("prompt_sha256"),
@@ -1146,6 +1222,8 @@ def run_accuracy_eval(
         "elapsed_sec": round(time.perf_counter() - t0, 2),
     }
 
+    if pipelined:
+        report_data["host_interval_median_ms"] = median(intervals)
     if host_trace:
         report_data["trace_sha256"] = hashlib.sha256(trace_path.read_bytes()).hexdigest()
     report_data["expert_counts"] = {"target": cfg.expert_topology.target_logical_experts,
@@ -2730,6 +2808,10 @@ def _report_accuracy(lines: list[str], acc: dict[str, Any]) -> None:
         [t("提示词长度（token）", "Prompt tokens"), acc.get("prompt_tokens")],
         [t("快照中的序列长度", "Sequence lengths at capture"), acc.get("dump_seq_lens")],
         [t("解码步数", "Decode steps"), acc.get("verified_steps")],
+        [t("提交方式", "Submission mode"), acc.get("replay_mode")],
+        [t("逐步状态来源", "Step state source"), acc.get("post_state_source")],
+        [t("首步后 Host 结果间隔中位数 (ms)", "Median Host interval after step one (ms)"),
+         acc.get("host_interval_median_ms")],
         [t("每卡请求数 / 全局请求数", "Requests per card / total"), [acc.get("requests_per_rank"), acc.get("global_active_requests")]],
         [t("KV 快照", "KV snapshot"), acc.get("snapshot_dir")],
         [t("快照标识", "Snapshot ID"), acc.get("snapshot_id")],

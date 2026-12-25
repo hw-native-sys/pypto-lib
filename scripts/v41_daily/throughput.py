@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 from datetime import datetime
+from statistics import median
 
 import deepinfer
 from host_report import export_trace
@@ -20,6 +21,27 @@ from original_trace import original_accuracy
 from reports import BEIJING, BATCHES, MARKER, bundle, check_inputs, clean, dataset, encode, link, one, read, require
 from swimlane import render_svg
 from trace_data import extract
+
+
+def _accuracy_timing(meta, result):
+    """Separate observed early submissions from the requested replay mode."""
+    steps = meta["steps"]
+    require(result["host_buffer_slots"] == 2 and result["post_state_checked"]
+            and result["post_state_source"] == "step_feedback"
+            and len(steps) == len(result["steps"]) == result["verified_steps"],
+            "Incomplete ordered accuracy replay")
+    intervals = [s["host_result_interval_ms"] for s in result["steps"][1:]]
+    require(all(x > 0 for x in intervals) and
+            abs(median(intervals) - result["host_interval_median_ms"]) < 0.0001,
+            "Invalid Host result intervals")
+    # The first invocation initializes the communication domain in isolation.
+    early = sum(min(s for s, _ in new["submit"]) < max(e for _, e in old["complete"])
+                for old, new in zip(steps[1:-1], steps[2:], strict=True))
+    return ("\n\n## EP8 异步回放\n\n"
+            "| 解码步数 | Host 缓冲区 | 首步后提前提交 | 步间隔 P50 / 最大 ms |\n"
+            "|---:|---:|---:|---:|\n"
+            f"| {len(steps)} | 2 | {early}/{len(steps)-2} | {meta['gap_ms']:.4f} / "
+            f"{max(map(max, meta['gaps_us'])) / 1000:.4f} |\n")
 
 
 def _accuracy(folder, versions, env):
@@ -68,6 +90,8 @@ def _accuracy(folder, versions, env):
     require("Command finished" in display or "命令已结束" in display, "Incomplete accuracy transcript")
     md = one(folder, "v41_dspark_eval_report_*.md")
     require(report["report_id"] in md, "Unrelated EP8 report")
+    if result.get("replay_mode") == "ordered_two_inflight":
+        md += _accuracy_timing(meta, result)
     files = {"accuracy-report.md": md + "\n\n![Host](accuracy.svg)\n\n[HostTrace](accuracy-HostTrace-EP8.json)\n",
              "accuracy.json": encode(summary), "accuracy-display.log": display,
              "accuracy.svg": render_svg("EP8", meta["steps"], meta["gap_ms"], meta["uncertainty_us"]),

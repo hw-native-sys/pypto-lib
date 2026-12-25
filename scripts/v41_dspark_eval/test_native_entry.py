@@ -56,6 +56,24 @@ class TestNativeEntry(unittest.TestCase):
         self.assertIn("forced_accept_counts[rank], target_fwd_moe_workspace", text)
         self.assertIn("with pld.spmd(N)", text)
 
+    def test_accuracy_adds_six_snapshots_without_forced_routing(self):
+        state = ["state_tokens", "state_meta", "mtp_token_ids_pool", "mtp_confidence_pool",
+                 "mtp_logprobs_index_pool", "mtp_logprobs_pool"]
+        model = MODEL.replace(b"target_fwd_moe_workspace):",
+                              ("target_fwd_moe_workspace, " + ", ".join(state) + ", rank):").encode())
+        model = model.replace(b"target_fwd_moe_workspace)",
+                              ("target_fwd_moe_workspace, " + ", ".join(state) + ", rank)").encode())
+        wrapper = Path(__file__).with_name("entries.py").read_bytes()
+        text = specialize(model, wrapper, {"ids"}, uniform_counts=False, capture_state=True).decode()
+        self.assertNotIn("forced_accept_counts", text)
+        self.assertIn("src = (slot + 1) * DSPARK_QUERY_WIDTH + j", text)
+        for name in state:
+            self.assertIn(f"post_{name}[rank]", text)
+        with self.assertRaisesRegex(ValueError, "natural acceptance"):
+            specialize(model, wrapper, {"ids"}, uniform_counts=True, capture_state=True)
+        with self.assertRaisesRegex(ValueError, "state parameters"):
+            specialize(MODEL, wrapper, {"ids"}, uniform_counts=False, capture_state=True)
+
     def test_reject_changed_dummy_input(self):
         with self.assertRaisesRegex(ValueError, "control point"):
             self.source(True, MODEL.replace(b"decode_accept(slot_ids", b"decode_accept(proposals"))

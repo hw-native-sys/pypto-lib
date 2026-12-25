@@ -45,7 +45,8 @@ submits step N+1 before waiting for N. It validates N before reusing
 that Host slot for N+2. Each step executes its own HOST entry. The last
 step drains before the driver checks the final KV positions. A failed
 submission, result or check drains outstanding work and invalidates
-the measurement. Fixed mode and accuracy replay stay synchronous.
+the measurement. Fixed mode stays synchronous. The native EP8 accuracy
+path uses the same ordering on the last-prompt capture as described below.
 
 Only the forced counts and Host outputs alternate between the two slots.
 Each submission reuses the program's communication windows, read-only
@@ -676,6 +677,44 @@ diagnostics. Only the accepted output through EOS counts towards the verdict.
 The performance snapshot has two warmup steps. These one-digit responses
 can already have finished by that point. Using that state for question
 accuracy would measure continuation beyond EOS.
+
+### Ordered EP8 accuracy replay
+
+In tracking mode, the array-based native EP8 entry copies the six
+post-step state fields for each live request to separate output rows
+before the next step can mutate the resident state. The snapshot runs
+on one AIV to keep adjacent scalar stores on the same writer. The
+extra outputs belong only to the natural EP8 program. Run `prepare`
+again after upgrading the driver to rebuild its execution artifact.
+
+For the reviewed last-prompt capture the runner checks all fourteen
+Host inputs against every step before reuse, including both positive,
+rank-uniform token counts. These counts describe verification work.
+The model still makes its own per-request acceptance decisions.
+The first submission initializes the communication domain and keeps
+its hidden outputs in dedicated device buffers. Subsequent submissions
+alternate two complete Host feedback slots. Each completed slot is
+copied before reuse. Once the queue is empty, the driver checks the
+last snapshot against the resident tensors, reads the initial hidden
+states, and runs the usual per-step numerical and token comparisons.
+This retains the original forty steps, starting at the last prompt token.
+
+The raw timing field for pipelined steps is `host_result_interval_ms`.
+The first interval starts before submission. Later intervals start at
+the preceding result. The report shows their median excluding the first
+interval. The linked timeline reports device gaps and observed early
+submissions, excluding the first boundary from the overlap count.
+Changing Host inputs, unequal counts, a single step, or an older entry
+without state feedback use the synchronous path and `step_wall_ms`.
+
+For compiler and runtime pairs that moved the outer Calendar key from
+the Python launch configuration to the native HBG binder, the driver
+checks the generated DSpark launch and moves the same selection to
+the native entry before prebuilding. The generated signature and
+artifact identity include the migration. Unsupported overrides are
+rejected and the PGO mode is preserved.
+
+### Rebuilding the EP8 reference
 
 For a fresh offline capture, use the pinned Serving producer with the
 dataset and an explicit private output directory. Preserve the default

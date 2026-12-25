@@ -34,6 +34,10 @@ ten measured steps, K=3 and 3.5 accepted tokens per request per step.
 The [EP8 answer capture](../v41_dspark_eval/README.md#daily-ep8-generated-answers)
 has zero warmup steps. The publisher checks the dedicated snapshot ID and
 all eight answers independently of the two warmed timing captures.
+For [ordered EP8 replay](../v41_dspark_eval/README.md#ordered-ep8-accuracy-replay)
+the accuracy report includes the median and peak device gap and counts
+how often the next submission starts before the previous step completes.
+The first step initializes the communication domain by itself.
 
 The [DeepInfer references](baselines/deepinfer.md) are verified independently.
 The Host baseline uses DeepInfer's native zero-overhead scheduling in

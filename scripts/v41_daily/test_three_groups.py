@@ -33,6 +33,19 @@ class ThreeGroupTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publish.measurement_window(dates, 2, grouped)
 
+    def test_accuracy_timing_counts_observed_transitions(self):
+        steps = [dict(submit=[[x, x + 1]], complete=[[x + 9, x + 10]]) for x in (0, 11, 19, 32)]
+        meta = dict(steps=steps, gap_ms=0.08, gaps_us=[[1500], [50], [80]])
+        result = dict(host_buffer_slots=2, post_state_checked=True, post_state_source="step_feedback",
+                      steps=[dict(host_result_interval_ms=v) for v in (50, 13, 11, 12)],
+                      verified_steps=4, host_interval_median_ms=12)
+        text = throughput._accuracy_timing(meta, result)
+        self.assertIn("1/2 | 0.0800 / 1.5000", text)
+        for change in (dict(post_state_checked=False), dict(host_buffer_slots=1),
+                       dict(host_interval_median_ms=0)):
+            with self.assertRaises(ValueError):
+                throughput._accuracy_timing(meta, dict(result, **change))
+
     def test_assignment(self):
         source = Path("run/throughput")
         plan = list(daily.stages(Path("site"), "throughput", source, "latest"))

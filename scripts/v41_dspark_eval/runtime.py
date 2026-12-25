@@ -32,7 +32,7 @@ from typing import Any
 
 import torch
 
-from scripts.v41_dspark_eval import public_cache
+from scripts.v41_dspark_eval import calendar_compat, public_cache
 from scripts.v41_dspark_eval.data_io import (
     CACHE_POOL_NAMES,
     DECODE_SEQ,
@@ -681,9 +681,16 @@ def _sync_distributed_meta_digest(host_orch_path: Path) -> bool:
             _host_entry_digest,
         )
 
-        meta = _load_meta(meta_path, filename=_DISTRIBUTED_META_FILENAME, schema=(_META_SCHEMA, _EXTERNAL_META_SCHEMA))
+        schemas = (_META_SCHEMA, _EXTERNAL_META_SCHEMA)
+        if raw.get("schema") == 5:
+            from pypto.ir.distributed_compiled_program import _TENSOR_ARRAY_META_SCHEMA
+
+            schemas += (_TENSOR_ARRAY_META_SCHEMA,)
+        meta = _load_meta(meta_path, filename=_DISTRIBUTED_META_FILENAME, schema=schemas)
         new_digest = _host_entry_digest(host_orch_path, meta["param_infos"])
     except Exception:
+        if raw.get("schema") == 5:
+            raise
         digest = hashlib.sha256(host_orch_path.read_bytes())
         digest.update(json.dumps(raw.get("params", []), sort_keys=True).encode())
         new_digest = digest.hexdigest()
@@ -1046,7 +1053,7 @@ def _adapt_engram_entry(source: bytes, model: bytes) -> bytes:
     return source.replace(width, width.replace(b"256", str(ENGRAM_ROW_BYTES).encode()))
 
 
-def _entry_source(*, uniform_counts: bool = False) -> bytes:
+def _entry_source(*, uniform_counts: bool = False, capture_state: bool = False) -> bytes:
     """Specialize the driver's draft output to its allocated capacity in tracking builds."""
     source = Path(__file__).with_name("entries.py").read_bytes()
     if os.getenv("V41_EVAL_VERSION_MODE") != "latest":
@@ -1067,12 +1074,12 @@ def _entry_source(*, uniform_counts: bool = False) -> bytes:
         from scripts.v41_dspark_eval.native_entry import specialize
 
         return specialize(model_source, source, HOST_STEP_INPUT_NAMES | HOST_STEP_OUTPUT_NAMES,
-                          uniform_counts=uniform_counts)
+                          uniform_counts=uniform_counts, capture_state=capture_state)
     source = _adapt_engram_entry(source, model_source)
     return _adapt_count_abi(source, model_source, uniform_counts=uniform_counts)
 
 
-def _compile_entries(artifact_dir: Path, *, uniform_counts: bool = False):
+def _compile_entries(artifact_dir: Path, *, uniform_counts: bool = False, capture_state: bool = False):
     if os.getenv("V41_EVAL_VERSION_MODE") != "latest":
         from scripts.v41_dspark_eval import entries
 
@@ -1080,7 +1087,7 @@ def _compile_entries(artifact_dir: Path, *, uniform_counts: bool = False):
     # PyPTO inspects Python source during compilation. Keep the exact driver
     # entry with the artifact and bind its bytes into the build identity.
     path = artifact_dir / "capacity_entry.py"
-    path.write_bytes(_entry_source(uniform_counts=uniform_counts))
+    path.write_bytes(_entry_source(uniform_counts=uniform_counts, capture_state=capture_state))
     spec = importlib.util.spec_from_file_location("v41_capacity_entry", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
@@ -1126,7 +1133,22 @@ def suite_build_identity(*, portable: bool = False) -> str:
             hashlib.sha256(_entry_source(uniform_counts=True)).hexdigest(),
             hashlib.sha256(Path(__file__).with_name("resident_abi.py").read_bytes()).hexdigest(),
         )
+        if bridge := calendar_compat.identity():
+            inputs += (bridge,)
     return hashlib.sha256(json.dumps(inputs).encode()).hexdigest()
+
+
+def _capture_accuracy_state(cfg: EvalCaseConfig) -> bool:
+    return (os.getenv("V41_EVAL_VERSION_MODE") == "latest" and cfg.ep_mode == 8
+            and not cfg.accept_control and not cfg.eplb and cfg.routing_mode == "real")
+
+
+def _case_build_identity(cfg: EvalCaseConfig) -> str:
+    base = suite_build_identity()
+    if _capture_accuracy_state(cfg):
+        # Do not invalidate the independent performance kernels or Serving build.
+        return hashlib.sha256(base.encode() + _entry_source(capture_state=True)).hexdigest()
+    return base
 
 
 def _entry_name(cfg: EvalCaseConfig) -> str:
@@ -1167,7 +1189,7 @@ def validate_artifact(
 
     if not compatible_sources(manifest.get("build_pins"), *_BUILD_INPUTS):
         raise ValueError(f"Build revisions changed at {artifact_dir}. Run prepare with the requested pins.")
-    if manifest.get("build_identity") != suite_build_identity():
+    if manifest.get("build_identity") != _case_build_identity(cfg):
         raise ValueError(f"Model, entry or toolchain changed since compilation at {artifact_dir}")
     names, metadata = manifest.get("param_names"), manifest.get("param_meta")
     if (
@@ -1235,7 +1257,7 @@ def compile_single_in_process(
     for key in ("PYPTO_V41_EPLB", "PYPTO_V41_ACCEPT_CONTROL", "PYPTO_V41_DECODE_BATCH"):
         os.environ.pop(key, None)
     sys.argv = cfg.build_model_argv("v41_dspark_eval")
-    build_identity = suite_build_identity()
+    build_identity = _case_build_identity(cfg)
     compiled_dir = artifact_dir / "compiled"
     if compiled_dir.exists():
         shutil.rmtree(compiled_dir)
@@ -1246,7 +1268,7 @@ def compile_single_in_process(
     from pypto.pypto_core import passes
     from pypto.runtime import RunConfig
 
-    eval_mod = _compile_entries(artifact_dir, uniform_counts=cfg.accept_control)
+    eval_mod = _compile_entries(artifact_dir, uniform_counts=cfg.accept_control, capture_state=_capture_accuracy_state(cfg))
     entry = eval_mod.select_dspark_entry()
     if os.getenv("V41_EVAL_VERSION_MODE") == "latest" and not getattr(eval_mod, "NATIVE_ARRAYS", False):
         from scripts.v41_dspark_eval.resident_abi import as_rank_arrays
@@ -1325,6 +1347,9 @@ def _finish_compilation(cfg, artifact_dir, entry, compiled, build_identity, t0, 
     """Build the generated A5 program and publish it after checking the inputs."""
     actual_dir = artifact_dir / "compiled"
     _prepare_graph_calendars(actual_dir, cfg.compiled_per_rank_batch)
+    if calendar_compat.prepare(actual_dir, cfg):
+        if not _sync_distributed_meta_digest(actual_dir / "orchestration/host_orch.py"):
+            raise ValueError("Missing distributed signature after Calendar migration")
     l2_prebuilt = False
     if prebuild_l2:
         t_l2 = time.perf_counter()
@@ -1380,7 +1405,7 @@ def _finish_compilation(cfg, artifact_dir, entry, compiled, build_identity, t0, 
         "host_orch_opt": host_orch_opt_stats,
         "compile_sec": round(time.perf_counter() - t0, 2),
     }
-    if build_identity != suite_build_identity():
+    if build_identity != _case_build_identity(cfg):
         raise RuntimeError("DSpark model or build inputs changed during compilation. Re-run prepare.")
     save_json(artifact_dir / "manifest.json", manifest)
     (artifact_dir / "ready.txt").write_text(f"OK {cfg.artifact_case_key}\n", encoding="utf-8")
@@ -1555,9 +1580,13 @@ HOST_STEP_INPUT_NAMES = frozenset((
     "forced_accept_counts",
 ))
 
+FIRST_HIDDEN = ("target_hidden_padded", "draft_head_hidden")
+STATE_FEEDBACK = {name: f"post_{name}" for name in DEVICE_STATE_NAMES}
+
 HOST_STEP_OUTPUT_NAMES = frozenset((
     "active_widths", "accepted_ids", "accepted_counts",
     "num_sampled", "last_sampled", "draft_ids", "confidences", "committed", "target_sampled_ids",
+    *STATE_FEEDBACK.values(),
 ))
 
 DEVICE_SCRATCH_OUTPUT_NAMES = frozenset((
@@ -1813,6 +1842,8 @@ class StandaloneDSparkSession:
                 self.host_buffers[name] = torch.zeros(shape, dtype=dtype).share_memory_()
 
         self.host_slots = _host_replay_slots(self.host_buffers, pipelined)
+        self._capture_first = pipelined and "post_state_tokens" in self.host_buffers
+        self._first_hidden: dict[str, Any] = {}
         for k, v in self.engram_tables.as_dict().items():
             if k in self.host_buffers:
                 self.host_buffers[k].copy_(v.to(self.host_buffers[k].dtype))
@@ -1897,7 +1928,8 @@ class StandaloneDSparkSession:
                 group = "rope_state_scratch"
             else:
                 group = "weights"
-            sizes[group] += torch.Size(shape[1:]).numel() * torch.empty((), dtype=self.param_dtypes[name]).element_size()
+            copies = 2 if self._capture_first and name in FIRST_HIDDEN else 1
+            sizes[group] += copies * torch.Size(shape[1:]).numel() * torch.empty((), dtype=self.param_dtypes[name]).element_size()
         sizes["resident_tensors_total"] = sum(sizes.values())
         sizes["ring_heap_reserved"] = self.cfg.ring_heap_bytes()[0]
         sizes["estimated_total_with_ring"] = sizes["resident_tensors_total"] + sizes["ring_heap_reserved"]
@@ -1944,6 +1976,7 @@ class StandaloneDSparkSession:
             f"Starting distributed workers with {len(inherited)} inherited tensors…",
         ))
         t_wk = time.perf_counter()
+        self._stack.enter_context(calendar_compat.dispatch(self.artifact_dir / "compiled", self.cfg, self.run_config))
         self.worker = self._stack.enter_context(
             prepare_persistent(self.compiled, self.run_config, inherited_host_tensors=tuple(inherited))
         )
@@ -2058,6 +2091,14 @@ class StandaloneDSparkSession:
                     state_bytes += nb
                 else:
                     scratch_bytes += nb
+
+        if self._capture_first:
+            # Preserve the two step-zero hidden tensors without an inline
+            # readback or an extra copy of either tensor on subsequent steps.
+            for name in FIRST_HIDDEN:
+                hidden = self._alloc_stacked_device(name)
+                self._first_hidden[name] = hidden
+                scratch_bytes += int(hidden.shards[0].nbytes)
 
         w_card = int(self.telemetry["weights"]["bytes_per_card"])
         eng_card = int(eng_tel.get("bytes_per_card", 0))
@@ -2235,12 +2276,20 @@ class StandaloneDSparkSession:
     def step(self) -> None:
         self.worker.run(self.compiled, *self._slot_args[0], config=self.run_config)
 
-    def submit_step(self, slot: int):
+    def submit_step(self, slot: int, *, capture_first: bool = False):
         for name in ("attention_num_tokens", "moe_num_tokens"):
             counts = self.host_buffers[name]
             if counts.shape != (WORLD_SIZE,) or not torch.equal(counts, counts[:1].expand_as(counts)):
                 raise ValueError(f"Group replay requires identical {name} across all ranks")
-        return self.worker.submit(self.compiled, *self._slot_args[slot], config=self.run_config)
+        args = self._slot_args[slot]
+        if capture_first:
+            if not self._first_hidden or slot != 0:
+                raise ValueError("Missing initial accuracy outputs")
+            args = self._assemble_bound_args(self.host_slots[slot] | self._first_hidden)
+        return self.worker.submit(self.compiled, *args, config=self.run_config)
+
+    def read_first_hidden(self, name: str) -> torch.Tensor:
+        return copy_stacked_to_cpu(self._first_hidden[name], self.worker)
 
     def read_device_buffer(self, name: str) -> torch.Tensor:
         return copy_stacked_to_cpu(self.device_buffers[name], self.worker)

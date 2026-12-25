@@ -64,7 +64,56 @@ def _control(chip):
         raise ValueError(f"Missing DSpark control points: {sorted(hooks)}")
 
 
-def specialize(model: bytes, wrapper: bytes, host_names: frozenset[str], *, uniform_counts: bool) -> bytes:
+def _capture_state(chip, host):
+    """Publish each request's own post-step state before the next step can mutate it."""
+    outputs = {
+        "state_tokens": ("DECODE_BATCH, STATE_OPS_STATE_TOKEN_WIDTH", "INT64"),
+        "state_meta": ("DECODE_BATCH, REJECTION_STATE_META_WIDTH", "INT32"),
+        "mtp_token_ids_pool": ("DECODE_BATCH * DSPARK_QUERY_WIDTH", "INT32"),
+        "mtp_confidence_pool": ("DECODE_BATCH * DSPARK_QUERY_WIDTH", "FP32"),
+        "mtp_logprobs_index_pool": ("DECODE_BATCH * DSPARK_QUERY_WIDTH, COMPACT_K", "INT32"),
+        "mtp_logprobs_pool": ("DECODE_BATCH * DSPARK_QUERY_WIDTH, COMPACT_K", "FP32"),
+    }
+    # All six tensors remain resident InOut arguments. The new Out tensors
+    # carry only active rows back through the normal host feedback slots.
+    if chip.args.args[-1].arg != "rank" or not outputs.keys() <= {p.arg for p in chip.args.args}:
+        raise ValueError("Unexpected DSpark state parameters")
+    calls = [c for c in ast.walk(host) if isinstance(c, ast.Call) and ast.unparse(c.func) == chip.name]
+    if not calls or any(ast.unparse(c.args[-1]) != "rank" for c in calls):
+        raise ValueError("Expected rank-local accuracy dispatch")
+    for key, (dims, dtype) in outputs.items():
+        name = f"post_{key}"
+        for func, prefix, offset in ((chip, "", -1), (host, "EP_SIZE, ", len(host.args.args))):
+            ty = ast.parse(f"pl.Out[pl.Tensor[[{prefix}{dims}], pl.{dtype}]]", mode="eval").body
+            func.args.args.insert(offset, ast.arg(arg=name, annotation=ty))
+        for call in calls:
+            call.args.insert(-1, ast.parse(f"{name}[rank]", mode="eval").body)
+    # One writer owns adjacent three-element scalar records in a cache line.
+    chip.body.extend(ast.parse("""
+with pl.at(level=pl.Level.CORE_GROUP, name_hint="accuracy_state", allow_early_resolve=False):
+    for req in pl.range(DECODE_BATCH):
+        slot = pl.read(slot_ids, [req])
+        if slot >= 0 and slot < DECODE_BATCH:
+            tokens = pl.load(state_tokens, [slot, 0], [1, STATE_OPS_STATE_TOKEN_WIDTH])
+            meta = pl.load(state_meta, [slot, 0], [1, REJECTION_STATE_META_WIDTH])
+            pl.store(tokens, [req, 0], post_state_tokens)
+            pl.store(meta, [req, 0], post_state_meta)
+            for j in pl.range(DSPARK_QUERY_WIDTH):
+                src = (slot + 1) * DSPARK_QUERY_WIDTH + j
+                dst = req * DSPARK_QUERY_WIDTH + j
+                pl.write(post_mtp_token_ids_pool, [dst], pl.read(mtp_token_ids_pool, [src]))
+                pl.write(post_mtp_confidence_pool, [dst], pl.read(mtp_confidence_pool, [src]))
+                indices = pl.load(mtp_logprobs_index_pool, [src, 0], [1, COMPACT_K])
+                values = pl.load(mtp_logprobs_pool, [src, 0], [1, COMPACT_K])
+                pl.store(indices, [dst, 0], post_mtp_logprobs_index_pool)
+                pl.store(values, [dst, 0], post_mtp_logprobs_pool)
+""").body)
+    ast.fix_missing_locations(chip)
+    ast.fix_missing_locations(host)
+
+
+def specialize(model: bytes, wrapper: bytes, host_names: frozenset[str], *, uniform_counts: bool,
+               capture_state: bool = False) -> bytes:
     """Use the model's exact current kernel and communication-window signatures."""
     tree, template = ast.parse(model), ast.parse(wrapper)
     chip = _function(tree, "l2_decode_fwd_dspark")
@@ -74,6 +123,10 @@ def specialize(model: bytes, wrapper: bytes, host_names: frozenset[str], *, unif
     for p in host.args.args:
         if p.arg in host_names:
             _rank_array(p, dense=True)
+    if capture_state:
+        if uniform_counts:
+            raise ValueError("Post-step snapshots are reserved for natural acceptance")
+        _capture_state(chip, host)
     if uniform_counts:
         # submit_step checks both vectors before dispatch. Only the uniform
         # path can be taken and all ranks must join the same SPMD launch.
