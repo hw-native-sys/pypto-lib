@@ -101,6 +101,7 @@ def prefill_c1a_index_chunk(
     chunk_topk_indices: pl.Tensor,
     active: pl.Scalar[pl.INT32],
     positions: pl.Tensor,
+    logits_ready: pl.Scalar[pl.TASK_ID],
 ):
     """Native DeepInfer C1A full index scoring for one query chunk: dense logits, candidate blocks, token TopK.
 
@@ -114,11 +115,10 @@ def prefill_c1a_index_chunk(
         w_index_q, w_index_q_scale, w_index_score, index_query_scale, active,
         positions=positions,
     )
-    index_ready = score_prefill_dense_pool_native(
+    return score_prefill_dense_pool_native(
         index_query, index_query_scale, index_weights, index_kv, index_kv_sf, index_ks, index_ke, index_klen,
-        chunk_pool_block_ids, chunk_topk_indices, active, max_row_keys,
+        chunk_pool_block_ids, chunk_topk_indices, active, max_row_keys, logits_ready,
     )
-    return index_ready
 
 
 @pl.jit.inline(auto_scope=False)
@@ -323,6 +323,8 @@ def prefill_c1a_full(
         dense_sf = index_kv_sf[:2 * index_total_k, :]
         max_row_keys = dense_prefill_keys(main_slots, index_cache, index_block_table)
         query_tile = dense_prefill_tile(max_row_keys, max_query_rows=1024, score_budget_mib=512)
+        prev_done = pl.system.task_invalid()
+        prev2_done = pl.system.task_invalid()
         for start in pl.range(0, kv_token_count, query_tile):
             active = pl.min(query_tile, kv_token_count - start)
             chunk_hidden = pl.slice(kv_hidden, [active, D], [start, 0])
@@ -339,13 +341,15 @@ def prefill_c1a_full(
                 qb_payload, wq_b, qb_scales, wq_b_scale, q, active, LOCAL_H * HEAD_DIM, 0,
                 128, 256, 128, 32, pl.system.task_invalid(),
             )
-            _selected = prefill_c1a_index_chunk(
+            logits_done = prefill_c1a_index_chunk(
                 qb_payload, qb_scales, chunk_hidden, chunk_rope_cos, chunk_rope_sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, dense_sf,
                 index_ks[start:start + active], index_ke[start:start + active], index_klen[start:start + active],
                 max_row_keys, chunk_pool_block_ids, chunk_topk_indices, active,
-                positions=chunk_positions,
+                positions=chunk_positions, logits_ready=prev2_done,
             )
+            prev2_done = prev_done
+            prev_done = logits_done
             indices = pl.slice(merged_work, [active, 640], [start, 0])
             _merged = merge_prefill_indices(indices, chunk_window_indices, chunk_topk_indices, main_offset, active)
             payload = pl.create_tensor([pl.max(1, active), Q_WIDTH], dtype=pl.FP8E4M3FN)
@@ -726,6 +730,8 @@ def prefill_c1a_full_cp(
         dense_sf = index_kv_sf[:2 * index_total_k, :]
         max_row_keys = dense_prefill_keys(main_slots, index_cache, index_block_table)
         query_tile = dense_prefill_tile(max_row_keys, max_query_rows=1024, score_budget_mib=512)
+        prev_done = pl.system.task_invalid()
+        prev2_done = pl.system.task_invalid()
         for start in pl.range(0, q_token_count, query_tile):
             active = pl.min(query_tile, q_token_count - start)
             end = start + active
@@ -740,13 +746,15 @@ def prefill_c1a_full_cp(
                 qb_payload, wq_b, qb_scales, wq_b_scale, q, active, LOCAL_H * HEAD_DIM, 0,
                 128, 256, 128, 24, pl.system.task_invalid(),
             )
-            _selected = prefill_c1a_index_chunk(
+            logits_done = prefill_c1a_index_chunk(
                 qb_payload, qb_scales, q_hidden[start:end, :], chunk_cos, chunk_sin,
                 w_index_q, w_index_q_scale, w_index_score, index_kv, dense_sf,
                 index_ks[start:end], index_ke[start:end], index_klen[start:end],
                 max_row_keys, q_pool_block_ids[start:end, :], chunk_topk, active,
-                positions=chunk_positions,
+                positions=chunk_positions, logits_ready=prev2_done,
             )
+            prev2_done = prev_done
+            prev_done = logits_done
             indices = merged_work[start:end, :]
             _merged = merge_prefill_indices(
                 indices, q_window_indices[start:end, :], chunk_topk, main_offset, active,
@@ -1460,9 +1468,9 @@ def _dense_buffers(chunk, keys):
 def _dense_index_bytes(chunk, keys):
     projected, scales, payload, weights = prefill_index_query_buffers(chunk)
     logits, blocks = _dense_buffers(chunk, keys)
-    query = scales + payload + weights
-    # Block maxima can read logits while MLA consumes the independent token selection.
-    return query + max(projected, logits), logits + blocks + heap_align(chunk * 4)
+    query = scales + payload + weights + projected
+    # Double-buffered score chunks reuse logits, block maxima, and valid block counts.
+    return query, 0, logits + blocks + heap_align(chunk * 4)
 
 
 def c1a_full_workspace(local, current, count, active, keys, max_row_keys, *, publish_bytes=0):
@@ -1476,7 +1484,7 @@ def c1a_full_workspace(local, current, count, active, keys, max_row_keys, *, pub
         compressor = publish_bytes + latent + max(projection, heap_align(current * INDEX_DIM * 2))
     indexed = prefill_indexed_bytes(
         active, keys, prefill_dense_tile(max_row_keys), _dense_index_bytes,
-        max_row_keys=max_row_keys, compressor=compressor,
+        max_row_keys=max_row_keys, compressor=compressor, reusable_depth=2,
     )
     return prefill_attention_peak(local, local, count, indexed=indexed)
 
@@ -1520,13 +1528,18 @@ def _full_span(inputs, count, active, max_row_keys):
     plan.gather_keys(inputs.keys, publish_key)
 
     tile = prefill_dense_tile(max_row_keys)
+    prev_done = ()
+    prev2_done = ()
     for start in range(0, active, tile):
         chunk = min(tile, active - start)
         plan.query(chunk)
-        score = plan.task(plan.gather, plan.pack, plan.weights)
+        score = plan.task(plan.gather, plan.pack, plan.weights, *prev2_done)
         select = plan.task(score)
         block_max = plan.task(score)
         pool = plan.task(block_max)
+        done = (select, pool)
+        prev2_done = prev_done
+        prev_done = done
         projected, scales, payload, weights = prefill_index_query_buffers(chunk)
         logits, blocks = _dense_buffers(chunk, max_row_keys)
         plan.buffer(scales, plan.pack, score)
@@ -1667,13 +1680,13 @@ if __name__ == "__main__":
         (8192, [64] * 8, 57344, (1,) * 4), (8192, [64] * 8, 100469, (1,) * 4),
         (8192, [64] * 8, 100470, (2, 1, 1, 1)),
         (8192, [64] * 8, 101470, (1,) * 4), (8192, [64] * 8, 101471, (2, 1, 1, 1)),
-        (8192, [4096, 4096], 4352, (1,) * 4), (8192, [4096, 4096], 4353, (2, 1, 1, 1)),
-        (8192, [4096, 4096], 7168, (2, 1, 1, 1)), (8192, [4096, 4096], 126976, (4, 1, 1, 1)),
-        (32768, [4096] * 8, 126976, (16, 2, 2, 2)),
+        (8192, [4096, 4096], 22784, (1,) * 4), (8192, [4096, 4096], 22785, (2, 1, 1, 1)),
+        (8192, [4096, 4096], 126976, (2, 1, 1, 1)),
+        (32768, [4096] * 8, 126976, (8, 2, 2, 2)),
     ))
     check_prefill_heaps(args, launch, (
-        (8192, [8192], 51712, (1,) * 4), (8192, [8192], 51713, (2, 1, 1, 1)),
-        (8192, [8192], 61440, (2, 1, 1, 1)),
+        (8192, [8192], 100352, (1,) * 4), (8192, [8192], 100353, (2, 1, 1, 1)),
+        (8192, [8192], 122880, (2, 1, 1, 1)),
     ), cp=2)
     for case in prefill_index_validation_cases(args, ratio=1):
         specs, run_kwargs["config"] = launch(case)

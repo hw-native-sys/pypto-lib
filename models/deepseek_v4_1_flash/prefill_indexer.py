@@ -362,6 +362,7 @@ def _prefill_dense_logits(
     num_tokens: pl.Scalar[pl.INT32],
     max_row_keys: pl.Scalar[pl.INDEX],
     split_kv: pl.constexpr,
+    logits_ready: pl.Scalar[pl.TASK_ID],
 ):
     """Run the dense FP4 MQA kernel; returns (logits, scored task id).
 
@@ -379,13 +380,13 @@ def _prefill_dense_logits(
     if split_kv:
         kv_tiles = (num_kv_tokens + 511) // 512
         workers = pl.min(available, pl.max(1, blocks * kv_tiles))
-        with pl.spmd(workers, name_hint="prefill_dense_logits_c1a") as scored:
+        with pl.spmd(workers, name_hint="prefill_dense_logits_c1a", deps=[logits_ready]) as scored:
             logits = _prefill_dense_score_c1a(
                 query, query_scale, kv, kv_sf, weights, ks, ke, logits, num_tokens, num_kv_tokens,
             )
     else:
         workers = pl.min(blocks, available)
-        with pl.spmd(workers, name_hint="prefill_dense_logits") as scored:
+        with pl.spmd(workers, name_hint="prefill_dense_logits", deps=[logits_ready]) as scored:
             logits = _prefill_dense_score(
                 query, query_scale, kv, kv_sf, weights, ks, ke, logits, num_tokens, num_kv_tokens,
             )
@@ -405,18 +406,20 @@ def score_prefill_dense_native(
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     max_row_keys: pl.Scalar[pl.INDEX],
+    logits_ready: pl.Scalar[pl.TASK_ID],
 ):
     """Dense BF16 logits over ``[ks, ke)`` then token TopK returning gathered positions (``offset = ks``).
 
-    Return the score task so a Cube projection can overlap the selection that writes ``output``.
+    Return ``(scored, selected)`` for Cube overlap and double-buffered ``logits`` reuse.
     """
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
     logits, scored = _prefill_dense_logits(
         query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, max_row_keys, split_kv=False,
+        logits_ready=logits_ready,
     )
-    with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]):
+    with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]) as selected:
         _selected_output = deep_select(logits, klen, ks, output, INDEX_TOPK, num_tokens, 1)
-    return scored
+    return scored, selected
 
 
 @pl.jit.inline(auto_scope=False)
@@ -433,14 +436,17 @@ def score_prefill_dense_pool_native(
     output: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
     max_row_keys: pl.Scalar[pl.INDEX],
+    logits_ready: pl.Scalar[pl.TASK_ID],
 ):
     """Select token TopK (``offset = ks``) and the Reindex block pool independently from dense logits.
 
-    Returns the selection task id; ``output`` and ``pool_ids`` are written in place.
+    Returns the task id completing all dense score buffer consumers; ``output`` and ``pool_ids`` are
+    written in place.
     """
     workers = pl.min(num_tokens, pl.system.available_aiv_count())
     logits, scored = _prefill_dense_logits(
         query, query_scale, weights, kv, kv_sf, ks, ke, num_tokens, max_row_keys, split_kv=True,
+        logits_ready=logits_ready,
     )
     # MLA consumes token IDs directly. The independent block pool is first needed by Reindex.
     with pl.spmd(workers, name_hint="prefill_dense_select", deps=[scored]) as selected:
@@ -455,12 +461,12 @@ def score_prefill_dense_pool_native(
         candidate_block_max(
             logits, klen, block_scores, valid_blocks, CANDIDATE_BLOCK_SIZE, num_tokens,
         )
-    with pl.spmd(workers, name_hint="prefill_candidate_select", deps=[blocked]):
+    with pl.spmd(workers, name_hint="prefill_candidate_select", deps=[blocked]) as pooled:
         pool_ids = deep_select(
             block_scores, valid_blocks, valid_blocks, pool_ids,
             CANDIDATE_TOPK_BLOCKS, num_tokens, 0,
         )
-    return selected
+    return pl.system.task_dummy(deps=[selected, pooled])
 
 
 @pl.jit.inline(auto_scope=False)
