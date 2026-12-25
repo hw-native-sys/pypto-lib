@@ -14,12 +14,12 @@ from __future__ import annotations
 import pypto.language as pl
 
 if __package__:
-    from .block import compare_slots, golden_block, run_attn_res_block, run_block_slots
+    from .block import block_ring_heap, compare_slots, golden_block, run_attn_res_block, run_block_slots
     from .config import HIDDEN_SIZE as D, HISTORY_CAPACITY, LAST_BLOCK_SLOTS, RMS_NORM_EPS, SLOTS_PER_BLOCK, TOTAL_SLOTS
     from .output import golden_output, output_attn_res
     from .utils import AIV_INCLUDES, KERNEL_DIR
 else:
-    from block import compare_slots, golden_block, run_attn_res_block, run_block_slots
+    from block import block_ring_heap, compare_slots, golden_block, run_attn_res_block, run_block_slots
     from config import HIDDEN_SIZE as D, HISTORY_CAPACITY, LAST_BLOCK_SLOTS, RMS_NORM_EPS, SLOTS_PER_BLOCK, TOTAL_SLOTS
     from output import golden_output, output_attn_res
     from utils import AIV_INCLUDES, KERNEL_DIR
@@ -182,13 +182,14 @@ if __name__ == "__main__":
     parser.add_argument("--runtime-dir")
     args = parser.parse_args()
     compare = ratio_allclose(atol=0, rtol=1e-3, max_error_ratio=0.001)
+    heap = block_ring_heap(args.tokens, SLOTS_PER_BLOCK, include_partial=True)
     result = run(
         fn=attn_res_forward,
         specs=build_specs(
             args.tokens, score_eps=args.score_eps, norm_eps=args.norm_eps, poison_history=args.poison_history,
         ),
         golden_fn=golden_forward,
-        config=dict(backend_type=args.platform, device_id=args.device, execution_mode=False),
+        config=dict(backend_type=args.platform, device_id=args.device, execution_mode=False, ring_heap=heap),
         rtol=0, atol=0, compare_fn={"y": compare_slots, "mixture": compare, "output": compare},
         compile_only=args.compile_only, save_data=args.save_data, golden_data=args.golden_data,
         runtime_dir=args.runtime_dir, a5_default_runtime="host_build_graph",

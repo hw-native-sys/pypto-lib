@@ -223,6 +223,19 @@ def build_specs(tokens, slots=SLOTS_PER_BLOCK, valid_blocks=4, *, seed=31, score
     ]
 
 
+def block_ring_heap(tokens, slots, *, include_partial=False):
+    """Raise the A5 graph heap cap for the live FP32 scratch tensors."""
+    # A standalone block receives partial from the caller. Forward allocates
+    # it alongside the prepared rows and reuses this space across blocks.
+    elements = slots * PREPARED_WIDTH
+    if include_partial:
+        elements += D
+    required = tokens * elements * 4
+    if required <= 256 * 1024**2:
+        return None
+    return 1 << (required - 1).bit_length()
+
+
 def compare_slots(actual, expected, **kwargs):
     """Enforce the Update outlier budget for each individual sublayer."""
     from golden import ratio_allclose
@@ -252,9 +265,10 @@ if __name__ == "__main__":
     parser.add_argument("--runtime-dir")
     args = parser.parse_args()
     specs = build_specs(args.tokens, args.slots, args.valid_blocks)
+    heap = block_ring_heap(args.tokens, args.slots)
     result = run(
         fn=attn_res_block, specs=specs, golden_fn=golden_block,
-        config=dict(backend_type=args.platform, device_id=args.device, execution_mode=False),
+        config=dict(backend_type=args.platform, device_id=args.device, execution_mode=False, ring_heap=heap),
         rtol=0, atol=0, compare_fn={"y": compare_slots},
         compile_only=args.compile_only, save_data=args.save_data, golden_data=args.golden_data,
         runtime_dir=args.runtime_dir, a5_default_runtime="host_build_graph",

@@ -141,6 +141,14 @@ exchange the three separate tensors described above.
 Use the A5 `host_build_graph` runtime for this entry. Prepare refreshes
 task metadata on every available AIV. Its dependent tasks share that refresh
 within the same invocation. Standalone Prepare and Update refresh separately.
+Regular block Updates rely on the A5 executor to initialize the vector
+registers before dispatch. Direct Torch launches initialize their own state.
+
+The block and forward scripts size the graph heap for the requested shape.
+For a persistent worker, set `ring_heap` when creating the worker using
+`block_ring_heap(max_tokens, max_slots)` from `block.py`. For the eight-block
+forward, use `block_ring_heap(max_tokens, 24, include_partial=True)` to allow
+for the FP32 residual. A return value of `None` keeps the runtime default.
 
 ## Managing history across 93 layers
 
