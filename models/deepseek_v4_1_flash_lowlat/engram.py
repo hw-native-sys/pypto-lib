@@ -199,20 +199,6 @@ def copy_engram_rank(
     return scales, payload
 
 
-@pl.jit.host
-def init_engram_tables(
-    host_scales: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8],
-    host_payload: pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, HEAD_DIM], pl.UINT8],
-    scales: pl.InOut[pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, 8], pl.UINT8]],
-    payload: pl.InOut[pld.DistributedTensor[[2 * ENGRAM_SHARD_ROWS, HEAD_DIM], pl.UINT8]],
-):
-    """Run once on retained domains before the first decode reads any rank's table."""
-    for rank in pl.range(pld.world_size()):
-        scales, payload = copy_engram_rank(
-            host_scales, host_payload, scales, payload, 2 * ENGRAM_SHARD_ROWS, device=rank,
-        )
-
-
 @pl.jit.inline(auto_scope=False)
 def engram_hash(
     tokens: pl.Tensor,

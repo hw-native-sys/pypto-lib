@@ -61,14 +61,6 @@ namespace gather {
 // QUERY is a contiguous workspace field. The index tensors retain their descriptor strides.
 __aicore__ inline int64_t row_stride(__gm__ int64_t*, Field) { return 4096; }
 } // namespace gather
-#else
-// Names required by the unused sparse gather/merge definitions in mega_attn_impl.hpp.
-// DSpark has no compressed-cache arguments or five-way partials.
-namespace gather {
-constexpr Arg COMPRESSED = WINDOW;
-constexpr Arg COMPRESSED_INDICES = WINDOW_INDICES;
-} // namespace gather
-constexpr Field PARTS = ATTN_OUT;
 #endif
 } // namespace
 #include "mega_attn_impl.hpp"
@@ -141,60 +133,8 @@ __aicore__ inline void reuse_vector(Args args, int worker, int active) {
     else
         fresh_hc_normalize<DRAFT_T, false, DSPARK_LOCAL_RESIDUAL_READY, DSPARK_LOCAL_NORM_READY, false>(
             args, v, active, data<float>(args, X_HC_IN), mix, COLLAPSED);
-
-    // Query ownership follows token rows. The other lane publishes KV.
-    if (lane == 0 && worker < 8) {
-        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        query_norm_quant_row<LOCAL_QA_READY>(data<BF>(args, Q_NORM), data<BF>(args, Q_PROJ),
-                                             data<int8_t>(args, QB_X), data<uint8_t>(args, QB_SX), worker, active);
-        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-    } else {
-        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
-        if (lane == 1) {
-            wait_intra_block(PIPE_MTE2, DSPARK_LOCAL_KV_READY);
-            if (worker < active) {
-                publish_window_row_gm(data<int64_t>(args, WINDOW_SLOTS), data<BF>(args, KV_PROJ),
-                                      data<BF>(args, KV_NORM), data<float>(args, COSINE),
-                                      data<float>(args, SINE), data<uint8_t>(args, WINDOW), worker, active);
-                set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-                wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-                set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-                wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            }
-        }
-        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
-    }
-    mega_sync::aiv_forward_to_aic<ATTN_AIV_QBNORM_DONE, DSPARK_LOCAL_QBNORM_READY>(lane == 0);
-
-    // Only the 8 RoPE AIV0s wait on QBPipe; all other 56 AIVs roll directly into stage_keys.
-    if (lane == 0 && (worker & 3) == 3) {
-        query_rope_row<QBPipe, true>(data<float>(args, COSINE), data<float>(args, SINE),
-                                     data<BF>(args, QUERY), worker);
-        set_intra_block(PIPE_MTE3, DSPARK_LOCAL_ROPE_DONE);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-    }
-}
-
-__aicore__ inline void sinkhorn_job(Args args, int job) {
-    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
-    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
-    const auto saved = get_ctrl();
-    set_ctrl(sbitset0(saved, 60));
-    packed_sinkhorn<4>(args, job * 4);
-    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
-    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
-    set_ctrl(saved);
+    qkv_prolog_vector_tail<QBPipe, LOCAL_QA_READY, DSPARK_LOCAL_KV_READY, DSPARK_LOCAL_QBNORM_READY,
+                           DSPARK_LOCAL_ROPE_DONE, true, true>(args, worker, lane, active);
 }
 
 // Construct the positive E4M3FN table in registers, then attach the original sign bit.
@@ -438,51 +378,12 @@ __aicore__ inline void draft_vector(Args args, int worker, int active) {
     }
     mega_sync::aiv_forward_to_aic<DSPARK_AIV_KV_STAGE_DONE, DSPARK_LOCAL_KV_STAGE_READY>(lane == 0);
 
-    if (worker < active) {
+    if (worker < active)
         attend_draft(args, worker, lane);
-        mega_sync::aiv_signal<DSPARK_AIV_ATTN_OUT_DONE>();
-    } else {
-        // Non-attention workers pre-arrive ATTN_OUT completion before Sinkhorn.
-        mega_sync::aiv_signal<DSPARK_AIV_ATTN_OUT_DONE>();
-        if (v >= 60 && v < 64) {
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            wait_intra_block(PIPE_MTE2, DSPARK_LOCAL_HC_READY);
-            sinkhorn_job(args, v - 60);
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        }
-    }
-    mega_sync::aiv_wait<DSPARK_AIV_ATTN_OUT_DONE, PIPE_MTE2>();
-
-    if (v % 8 == 7)
-        quantize_attention_strip<true>(data<BF>(args, ATTN_OUT), data<float>(args, COSINE),
-                                       data<float>(args, SINE), data<int8_t>(args, PAYLOAD),
-                                       data<uint8_t>(args, SCALES), v, active);
-    else
-        quantize_attention_strip<false>(data<BF>(args, ATTN_OUT), data<float>(args, COSINE),
-                                        data<float>(args, SINE), data<int8_t>(args, PAYLOAD),
-                                        data<uint8_t>(args, SCALES), v, active);
-    mega_sync::aiv_signal<DSPARK_AIV_PAYLOAD_DONE>();
-    mega_sync::aiv_forward_to_aic<DSPARK_AIV_PAYLOAD_DONE, DSPARK_LOCAL_PAYLOAD_READY>(lane == 0);
-
-    OAPipe pipe(nullptr, 0, 0);
-    wait_intra_block(PIPE_MTE3, 14);
-    if (lane == 0) {
-        if (worker >= 16) {
-            Strip acc;
-            TPOP<OAPipe, Strip, ONE>(pipe, acc);
-            quantize_latent_row(acc, data<int8_t>(args, QUANT), data<uint8_t>(args, SCALES_B), worker - 16);
-            TFREE<OAPipe, ONE>(pipe);
-        }
-        mega_sync::aiv_signal<DSPARK_AIV_OA_DONE>();
-        mega_sync::aiv_forward_to_aic<DSPARK_AIV_OA_DONE, DSPARK_LOCAL_OA_READY>(true);
-    } else {
-        mega_sync::aiv_signal<DSPARK_AIV_OA_DONE>();
-        mega_sync::aiv_wait<DSPARK_AIV_OA_DONE, PIPE_MTE3>();
-    }
-    if (v < 60)
-        wait_intra_block(PIPE_MTE3, DSPARK_LOCAL_HC_READY);
+    mega_sync::aiv_signal<DSPARK_AIV_ATTN_OUT_DONE>();
+    remapped_oa_ob_vector<DSPARK_AIV_ATTN_OUT_DONE, DSPARK_AIV_PAYLOAD_DONE, DSPARK_AIV_OA_DONE,
+                          DSPARK_LOCAL_PAYLOAD_READY, DSPARK_LOCAL_OA_READY, DSPARK_LOCAL_HC_READY>(
+        args, worker, lane, active, data<BF>(args, ATTN_OUT));
 }
 #endif
 
@@ -496,169 +397,11 @@ static_assert(256 * 64 * 2 == L0_BANK && 2 * L0_BANK <= 64 * 1024);
 static_assert(3 * 16 * 64 * 4 <= PV_BASE && PV_BASE + 3 * 16 * 512 * 4 <= 256 * 1024);
 static_assert(2 * 16 * 256 * 4 <= 64 * 1024 && 2 * 256 * 32 * 4 <= 64 * 1024);
 
-__aicore__ inline void attention_cube(Args args) {
-    // Query was preloaded into QUERY_L1 during stage_keys and drained by sync_mix.
-    gather::Mat<16, 512> padded;
-    TASSIGN(padded, QUERY_L1);
-    gather::KVTile kv[3];
-    for (int j = 0; j < 3; ++j) {
-        TASSIGN(kv[j], KEY_L1 + j * 65536);
-        ND<BF, 64, 512> panel(data<BF>(args, KV_STAGE) + j * 64 * 512);
-        TLOAD(kv[j], panel);
-        set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(j));
-    }
-
-    gather::Left<16, 256> q[2];
-    for (int b = 0; b < 2; ++b) {
-        TASSIGN(q[b], b * 8192);
-        TEXTRACT(q[b], padded, 0, b * 256);
-        set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(b));
-    }
-    for (int j = 0; j < 3; ++j) {
-        wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(j));
-        gather::KVTranspose key;
-        gather::Acc<16, 64> score;
-        TASSIGN(key, KEY_L1 + j * 65536);
-        TASSIGN(score, j * 4096);
-#pragma unroll
-        for (int b = 0; b < 2; ++b) {
-            const auto event = static_cast<event_t>(b);
-            gather::Right<256, 64> k;
-            TASSIGN(k, b * L0_BANK);
-            wait_flag(PIPE_M, PIPE_MTE1, event);
-            TEXTRACT(k, key, b * 256, 0);
-            set_flag(PIPE_MTE1, PIPE_M, event);
-            wait_flag(PIPE_MTE1, PIPE_M, event);
-            if (b == 0)
-                TMATMUL(score, q[b], k);
-            else
-                TMATMUL_ACC(score, score, q[b], k);
-            set_flag(PIPE_M, PIPE_MTE1, event);
-        }
-    }
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    for (int j = 0; j < 3; ++j)
-        send_heads<64>(SCORE_UB + j * 1024, j * 4096);
-    gather::signal_both<PIPE_FIX>(SCORE_READY);
-
-    gather::wait_both<PIPE_MTE1>(PROB_READY);
-    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-    for (int j = 0; j < 3; ++j) {
-        gather::Mat<16, 64> prob;
-        gather::Left<16, 64> p;
-        TASSIGN(prob, PROB_L1 + j * 2048);
-        TASSIGN(p, j * 2048);
-        TEXTRACT(p, prob, 0, 0);
-#pragma unroll
-        for (int b = 0; b < 2; ++b) {
-            const auto event = static_cast<event_t>(b);
-            gather::Right<64, 256> value;
-            gather::Acc<16, 256> pv;
-            TASSIGN(value, b * L0_BANK);
-            TASSIGN(pv, PV_BASE + j * 32768 + b * 16384);
-            wait_flag(PIPE_M, PIPE_MTE1, event);
-            TEXTRACT(value, kv[j], 0, b * 256);
-            set_flag(PIPE_MTE1, PIPE_M, event);
-            wait_flag(PIPE_MTE1, PIPE_M, event);
-            TMATMUL(pv, p, value);
-            set_flag(PIPE_M, PIPE_MTE1, event);
-        }
-    }
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
-    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
-    for (int j = 0; j < 3; ++j)
-        send_heads<512>(VALUE_UB + j * 8192, PV_BASE + j * 32768);
-    gather::signal_both<PIPE_FIX>(VALUE_READY);
-}
-
 __aicore__ inline void draft_cube(Args args, int worker, int active) {
-    const auto saved = get_ctrl();
-    set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
-    Mat<4096, 64> wa;
-    ScaleB<4096, 64> sa;
-    Mat<1024, 160> wb;
-    ScaleB<1024, 160> sb;
-    TASSIGN(wa, WOA_BASE);
-    TASSIGN(sa, SWA_BASE);
-    TASSIGN(wb, WOB_BASE_LO);
-    TASSIGN(sb, SWB_BASE_LO);
-    // Remap O-A from workers 0..15 to workers 16..31 so ALL 16 O-A Cubes preload both
-    // WOA (264 KiB) and WOB (165 KiB) and pre-stage L0B banks completely overlapped with attention!
-    if (worker < active) {
-        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-        mega_sync::aic_wait<DSPARK_AIC_QUERY_DONE, PIPE_MTE2>();
-        gather::QLoad<512> query(8);
-        TASSIGN(query, QUERY_L1);
-        load_rows<BF, 512, 512>(query, data<BF>(args, QUERY) + worker * 4096, 8);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
-        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_MTE2>();
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
-        set_ctrl(sbitset0(get_ctrl(), 51));
-        attention_cube(args);
-        set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
-        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-        stage_rhs_nz<1024, 128, 160, WOB_BASE_LO, SWB_BASE_LO>();
-    } else if (worker >= 16) {
-        load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker - 16);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
-        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
-        stage_rhs_nz<4096, 512, 64, WOA_BASE, SWA_BASE>();
-        mega_sync::aic_wait<DSPARK_AIC_QUERY_DONE, PIPE_FIX>();
-        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_FIX>();
-    } else {
-        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-        stage_rhs_nz<1024, 128, 160, WOB_BASE_LO, SWB_BASE_LO>();
-        mega_sync::aic_wait<DSPARK_AIC_QUERY_DONE, PIPE_FIX>();
-        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_FIX>();
-    }
-
-    mega_sync::aic_wait_aiv0<DSPARK_LOCAL_PAYLOAD_READY, PIPE_MTE2>();
-    OAPipe pipe(nullptr, 0, 0);
-    set_intra_block(PIPE_MTE1, 14);
-    set_intra_block(PIPE_MTE1, 30);
-    if (worker >= 16) {
-        Mat<16, 4096> x;
-        ScaleA<4096> sx;
-        load_activation<4096, ACT_BASE, SACT_BASE, 8>(
-            x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES), (worker & 1) != 0);
-        Acc<64> acc;
-        project_resident<4096, 512, 64>(x, sx, wa, sa, acc);
-        TPUSH<OAPipe, Acc<64>, ONE>(pipe, acc);
-        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-        stage_rhs_nz<1024, 128, 160, WOB_BASE_LO, SWB_BASE_LO>();
-        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-    }
-
-    mega_sync::aic_wait_aiv0<DSPARK_LOCAL_OA_READY, PIPE_MTE2>();
-    Mat<16, 1024> x;
-    ScaleA<1024> sx;
-    load_activation<1024, ACT_BASE, SACT_BASE, 8>(
-        x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B), (worker & 1) != 0);
-    Acc<160> acc;
-    project_resident<1024, 128, 160>(x, sx, wb, sb, acc);
-    ND<BF, 16, 160, 5120> out(hc_output(args) + worker * 160);
-    TSTORE(out, acc);
-    if (worker < 28)
-        mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, DSPARK_LOCAL_HC_READY, true, true>();
-    set_ctrl(saved);
+    remapped_oa_ob_cube<3, true, 8, KEY_L1, QUERY_L1, PROB_L1, SCORE_UB, VALUE_UB,
+                        L0_BANK, PV_BASE, SCORE_READY, PROB_READY, VALUE_READY, DSPARK_AIC_QUERY_DONE,
+                        DSPARK_LOCAL_KV_STAGE_READY, DSPARK_LOCAL_PAYLOAD_READY, DSPARK_LOCAL_OA_READY,
+                        DSPARK_LOCAL_HC_READY, true, KV_STAGE>(args, worker, active);
 }
 #endif
 } // namespace

@@ -30,11 +30,10 @@ static_assert(WINDOW == 25 && RESIDUAL == 28 && OUT == 29 && WORKSPACE == 31);
 static_assert(WIN_CTX == 32 && SIG_CTX == 33 && RANK == 34 && EPOCH == 35 && TOKENS == 36);
 
 constexpr int aligned(int bytes) { return (bytes + 511) & ~511; }
-#if 1
-// For K=7 (1,249,792 B workspace, 1,249,280 B after 512 B base alignment):
-// Zero aliasing across the entire workspace! 5-split bit-exact PARTS_V2 (655,360 B) sits
-// strictly above KV_PROJ, and all Phase A / Attend / Merge / O-A / O-B buffers stay 100%
-// disjoint with ~65 KiB spare.
+constexpr int MAX_TOK = dspark::WIDTH + 1;
+// Zero aliasing across the entire workspace for both K=5 (6 tokens) and K=7 (8 tokens):
+// 5-split bit-exact PARTS_V2 sits strictly above KV_PROJ, and all Phase A / Attend / Merge /
+// O-A / O-B buffers stay 100% disjoint.
 enum Field {
     INV_RMS = 0,
     MIXES = INV_RMS + aligned(16 * 4),
@@ -48,11 +47,10 @@ enum Field {
     QB_SX = QB_X + 16 * 1280,
     KV_PROJ = QB_SX + aligned(16 * 40),
     PARTS = KV_PROJ + 16 * 512 * 2,
-    // K=7 reuse_v2 5-split buffers (strictly disjoint from all Phase A buffers including KV_PROJ!).
     PARTS_V2 = PARTS,
-    STATS_V2 = PARTS_V2 + (dspark::WIDTH == 7 ? 8 * 5 * 8 * 512 * 4 : 0),
-    OA_SCALES_V2 = STATS_V2 + (dspark::WIDTH == 7 ? 8 * 5 * 16 * 4 : 0),
-    QUERY = PARTS + (dspark::WIDTH + 1) * 5 * 4224 * 4,
+    STATS_V2 = PARTS_V2 + MAX_TOK * 5 * 8 * 512 * 4,
+    OA_SCALES_V2 = STATS_V2 + aligned(MAX_TOK * 5 * 16 * 4),
+    QUERY = PARTS + MAX_TOK * 5 * 4224 * 4,
     PAYLOAD = QUERY + (dspark::WIDTH == 7 ? 8 * 4096 * 2 : 16 * 4096 * 2),
     SCALES = PAYLOAD + 16 * 4096,
     QUANT = SCALES + 16 * 128,
@@ -60,9 +58,8 @@ enum Field {
     WORKSPACE_END = SCALES_B + 16 * 32
 };
 static_assert(PARTS % 512 == 0 && PARTS_V2 % 512 == 0 && STATS_V2 % 512 == 0 && QUERY % 512 == 0);
-static_assert(dspark::WIDTH != 7 || (OA_SCALES_V2 + 8 * 8 * 64 <= QUERY && PARTS_V2 >= KV_PROJ + 16 * 512 * 2));
+static_assert(OA_SCALES_V2 + 8 * 8 * 64 <= QUERY && PARTS_V2 >= KV_PROJ + 16 * 512 * 2);
 static_assert(WORKSPACE_END + 512 <= (dspark::WIDTH == 5 ? 1080832 : 1249792));
-#endif
 #ifdef PAIRED_REUSE
 template <class T> __aicore__ inline __gm__ T* data(reuse_pair::LayerArgs args, Field field);
 #else
@@ -179,9 +176,11 @@ __aicore__ inline void oa_preload_suffix(Args args, int tile) {
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(scales, src);
 }
 
-__aicore__ inline void cube_layer(Args args, int block) {
+template <bool FullBatch = true>
+__aicore__ inline void cube_layer(Args args, int block, int active = 8) {
     const uint64_t saved = get_ctrl();
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
+    const int live_rows = FullBatch ? 8 : active;
     const bool hc = hc_owner(block);
     const bool oa = attn_v2::oa_owner(block);
     const bool has_win = win_owner(block);
@@ -191,6 +190,7 @@ __aicore__ inline void cube_layer(Args args, int block) {
     const int tok = attn_v2::token_of(block);
     const int cidx = attn_v2::comp_idx_of(block);
     const int tile = attn_v2::oa_tile(block);
+    const bool live_tok = FullBatch || tok < active;
 
     // Pre-arrive C_ALL_NORM on the 24 non-norm-owner Cubes.
     if (!norm_owner(block))
@@ -207,16 +207,21 @@ __aicore__ inline void cube_layer(Args args, int block) {
     }
     if (hc) {
         raw_panel<1280 * 128>(data<F8>(args, WQB) + qbp * 1280 * 128, 0);
-        preload_hc<0, 4, R_HC_PRELOAD>(args, block >> 3);
+        if constexpr (FullBatch)
+            preload_hc<0, 4, R_HC_PRELOAD>(args, block >> 3);
+        else if (active > 0)
+            preload_hc<0, 4, R_HC_PRELOAD>(args, block >> 3);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
         // Bit-exact 4xK5120 hc_slice starts immediately at L_RESIDUAL_READY overlapped with normalize()+WQA+QNorm!
         mega_sync::aic_wait_aiv0<L_RESIDUAL_READY, PIPE_MTE2>();
         mega_sync::aic_signal<C_ALL_RAW>();
         wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-        HcAcc acc(8);
-        TASSIGN(acc, R_HC_L0C);
-        hc_slice<R_HC_PRELOAD, R_HC_SCRATCH>(args, block >> 3, 8, acc, 0, 4, false);
-        hc_slice<-1, R_HC_SCRATCH>(args, block >> 3, 8, acc, 4, 10, true);
+        if (FullBatch || active > 0) {
+            HcAcc acc(live_rows);
+            TASSIGN(acc, R_HC_L0C);
+            hc_slice<R_HC_PRELOAD, R_HC_SCRATCH>(args, block >> 3, live_rows, acc, 0, 4, false);
+            hc_slice<-1, R_HC_SCRATCH>(args, block >> 3, live_rows, acc, 4, 10, true);
+        }
         mega_sync::aic_signal_both<L_RAW_L1_FREE, PIPE_MTE1>();
         mega_sync::aic_wait<C_ALL_RAW, PIPE_FIX>();
         mega_sync::aic_wait_aiv0<L_NORM_READY, PIPE_MTE2>();
@@ -311,7 +316,10 @@ __aicore__ inline void cube_layer(Args args, int block) {
     auto* q_row = data<BF>(args, QUERY) + tok * 4096;
     mega_sync::aic_signal<C_DIRECT_QUERIES>();
     mega_sync::aic_wait<C_DIRECT_QUERIES, PIPE_MTE2>();
-    attn_v2::admit_query<0, 384, 0>(q_row, GATHER_Q_WIDE);
+    if constexpr (FullBatch)
+        attn_v2::admit_query<0, 384, 0>(q_row, GATHER_Q_WIDE);
+    else if (live_tok)
+        attn_v2::admit_query<0, 384, 0>(q_row, GATHER_Q_WIDE);
     if (tail) {
         wait_intra_block(PIPE_FIX, L_QUERY_READY);
         set_flag(PIPE_FIX, PIPE_MTE1, EVENT_ID0);
@@ -326,7 +334,10 @@ __aicore__ inline void cube_layer(Args args, int block) {
     wait_intra_block(PIPE_MTE1, L_QUERY_READY + attn_v2::AIV_BANK);
 
     // Load Q rotary tail (cols 384..511), then preload WOA prefix (OA) or entire WOB (non-OA).
-    attn_v2::admit_query<384, 128, 1>(q_row, GATHER_Q_WIDE);
+    if constexpr (FullBatch)
+        attn_v2::admit_query<384, 128, 1>(q_row, GATHER_Q_WIDE);
+    else if (live_tok)
+        attn_v2::admit_query<384, 128, 1>(q_row, GATHER_Q_WIDE);
     wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
     Mat<4096, 64> wa;
     ScaleB<4096, 64> sa;
@@ -343,106 +354,37 @@ __aicore__ inline void cube_layer(Args args, int block) {
     }
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
 
-    // 4-chunk compressed QK -> V0 (SplitQ=true overlaps chunks 0..2 with V0 rotary tail!);
-    // 4-chunk bit-exact 1x128 window QK -> V1 on 8 win_owner clusters (reuses resident L0A Q).
-    attn_v2::compute_qk16<false, false, GATHER_KV_LO, GATHER_KV_HI, attn_v2::QK_ACC_BASE, gather::SCORE_UB,
-                          L_SCORE_READY, true>(GATHER_Q_WIDE);
-    if (has_win) {
-        mega_sync::aic_wait_both<L_WIN_KV_STAGED, PIPE_MTE1>();
-        attn_v2::compute_qk16<true, true, R_WIN_KV_LO, R_WIN_KV_HI, attn_v2::WIN_QK_ACC_BASE, gather::SCORE_UB,
-                              L_SCORE_READY, false>(GATHER_Q_WIDE);
+    if (FullBatch || live_tok) {
+        // 4-chunk compressed QK -> V0 (SplitQ=true overlaps chunks 0..2 with V0 rotary tail!);
+        // 4-chunk bit-exact 1x128 window QK -> V1 on 8 win_owner clusters (reuses resident L0A Q).
+        attn_v2::compute_qk16<false, false, GATHER_KV_LO, GATHER_KV_HI, attn_v2::QK_ACC_BASE, gather::SCORE_UB,
+                              L_SCORE_READY, true>(GATHER_Q_WIDE);
+        if (has_win) {
+            mega_sync::aic_wait_both<L_WIN_KV_STAGED, PIPE_MTE1>();
+            attn_v2::compute_qk16<true, true, R_WIN_KV_LO, R_WIN_KV_HI, attn_v2::WIN_QK_ACC_BASE, gather::SCORE_UB,
+                                  L_SCORE_READY, false>(GATHER_Q_WIDE);
+        }
+        // Consume WQB L0C [0..8 KiB) Fixpipe retirement (signaled before compute_qk16 -> zero store_qk16 stall!).
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        auto* parts = data<float>(args, PARTS_V2);
+        attn_v2::compute_pv16<attn_v2::SA_P_L1, GATHER_KV_LO, GATHER_KV_HI, 0, L_P_READY, false>(
+            parts + (tok * SPLITS + 1 + cidx) * SPLIT_STRIDE);
+        if (has_win) {
+            attn_v2::compute_pv16<attn_v2::SA_WIN_P_L1, R_WIN_KV_LO, R_WIN_KV_HI, 32768, L_P_READY, true>(
+                parts + (tok * SPLITS) * SPLIT_STRIDE);
+        }
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID6);
+        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+    } else if constexpr (!FullBatch) {
+        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
     }
-    // Consume WQB L0C [0..8 KiB) Fixpipe retirement (signaled before compute_qk16 -> zero store_qk16 stall!).
-    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-    auto* parts = data<float>(args, PARTS_V2);
-    attn_v2::compute_pv16<attn_v2::SA_P_L1, GATHER_KV_LO, GATHER_KV_HI, 0, L_P_READY, false>(
-        parts + (tok * SPLITS + 1 + cidx) * SPLIT_STRIDE);
-    if (has_win) {
-        attn_v2::compute_pv16<attn_v2::SA_WIN_P_L1, R_WIN_KV_LO, R_WIN_KV_HI, 32768, L_P_READY, true>(
-            parts + (tok * SPLITS) * SPLIT_STRIDE);
-    }
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID4);
-    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID6);
-    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
-    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
-
-    // Retire own PV Fixpipe L0C [0..64 KiB) read BEFORE C_ALL_PARTS, and start OA's cold-HBM WOB_BASE_LO
-    // DMA immediately (overlapped with win_owner's 2nd QK/PV, stage_rhs_nz<4096>, Merge, and O-A!).
-    set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-    if (oa) {
-        load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), block);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-    }
-
-    set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
-    mega_sync::aic_signal<C_ALL_PARTS>();
-    mega_sync::aic_forward_to_aiv<C_ALL_PARTS, L_PARTS_READY, true, true>();
 
     // Phase 3. Back (grouped MergeLow/MergeHigh -> O-A -> LatentLow/LatentHigh -> O-B).
-    if (oa)
-        mega_sync::aic_signal<C_MERGE_HI>();
-    else
-        mega_sync::aic_signal<C_MERGE_LO>();
-    if (!oa || block >= 16)
-        mega_sync::aic_signal<C_LATENT_LO>();
-    if (!oa || block < 16)
-        mega_sync::aic_signal<C_LATENT_HI>();
-
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-    if (oa)
-        stage_rhs_nz<4096, 512, 64, WOA_BASE, SWA_BASE>();
-    else
-        stage_rhs_nz<1024, 128, 160, WOB_BASE_HI, SWB_BASE_HI>();
-
-    mega_sync::aic_wait_both<L_MERGE_READY, PIPE_FIX>();
-    if (oa)
-        mega_sync::aic_signal<C_MERGE_LO>();
-    else
-        mega_sync::aic_signal<C_MERGE_HI>();
-
-    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-    if (oa) {
-        Mat<16, 4096> x;
-        ScaleA<4096> sx;
-        TASSIGN(x, ACT_BASE);
-        TASSIGN(sx, SACT_BASE);
-        attn_v2::load_group<4096, 0, C_MERGE_LO, 8>(data<F8>(args, PAYLOAD), data<E8>(args, OA_SCALES_V2));
-        attn_v2::load_group<4096, 1, C_MERGE_HI, 8>(data<F8>(args, PAYLOAD), data<E8>(args, OA_SCALES_V2));
-        Acc<64> acc;
-        project_resident<4096, 512, 64, true>(x, sx, wa, sa, acc);
-        using LiveAcc = Tile<TileType::Acc, float, 16, 64, BLayout::ColMajor, 8, 64, SLayout::RowMajor, 1024>;
-        LiveAcc live;
-        TASSIGN(live, 0);
-        {
-            ProjectionPipe<8> pipe(nullptr, 0, 0);
-            TPUSH<ProjectionPipe<8>, LiveAcc, ONE>(pipe, live);
-        }
-        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-        stage_rhs_nz<1024, 128, 160, WOB_BASE_LO, SWB_BASE_LO>();
-        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-        mega_sync::aic_wait_aiv0<L_LATENT_READY, PIPE_FIX>();
-        if (block < 16)
-            mega_sync::aic_signal<C_LATENT_LO>();
-        else
-            mega_sync::aic_signal<C_LATENT_HI>();
-    } else {
-        mega_sync::aic_wait<C_MERGE_LO, PIPE_FIX>();
-        mega_sync::aic_wait<C_MERGE_HI, PIPE_FIX>();
-    }
-
-    Mat<16, 1024> x;
-    ScaleA<1024> sx;
-    TASSIGN(x, ACT_BASE);
-    TASSIGN(sx, SACT_BASE);
-    attn_v2::load_group<1024, 0, C_LATENT_LO, 16>(data<F8>(args, QUANT), data<E8>(args, SCALES_B));
-    attn_v2::load_group<1024, 1, C_LATENT_HI, 16>(data<F8>(args, QUANT), data<E8>(args, SCALES_B));
-    Acc<160> acc;
-    project_resident<1024, 128, 160, true>(x, sx, wb, sb, acc);
-    ND<BF, 16, 160, 5120> out(hc_output(args) + block * 160);
-    TSTORE(out, acc);
+    attn_v2::run_oa_ob_cube<C_ALL_PARTS, C_MERGE_LO, C_MERGE_HI, C_LATENT_LO, C_LATENT_HI,
+                            L_PARTS_READY, L_MERGE_READY, L_LATENT_READY>(
+        args, block, saved, OA_SCALES_V2, hc_output(args));
     set_ctrl(saved);
 }
 #endif
@@ -522,14 +464,16 @@ __aicore__ inline void preload_window_meta(Args args, int row) {
     set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
 }
 
-__aicore__ inline void publish_window_row_v2(Args args, int row) {
+template <bool FullBatch>
+__aicore__ inline void publish_window_row_v2(Args args, int row, int active) {
+    const int limit = FullBatch ? 8 : active;
     Vec<int64_t, 1, 8> slots;
     TASSIGN(slots, 3584);
     wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
     const int64_t slot = slots.GetValue(row);
     if (slot < 0)
         return;
-    for (int r = row + 1; r < 8; ++r) {
+    for (int r = row + 1; r < limit; ++r) {
         if (slots.GetValue(r) == slot)
             return;
     }
@@ -548,9 +492,11 @@ __aicore__ inline void publish_window_row_v2(Args args, int row) {
     store_vec<uint8_t, 1, 544>(data<uint8_t>(args, WINDOW) + slot * 544, packed);
 }
 
-// Exact check whether a 32-key window slice is disjoint from all 8 newly published WINDOW_SLOTS
+// Exact check whether a 32-key window slice is disjoint from all active newly published WINDOW_SLOTS
 // (caller already issued dcci + dsb(DSB_DDR) once for both slices).
-__aicore__ inline bool window_slice_clean_cached(__gm__ const int64_t* slots, __gm__ const int32_t* ids) {
+template <bool FullBatch>
+__aicore__ inline bool window_slice_clean_cached(__gm__ const int64_t* slots, __gm__ const int32_t* ids, int active) {
+    const int limit = FullBatch ? 8 : active;
     const int first = ids[0];
     const int last = ids[31];
     if (first < 0 || last < 0)
@@ -560,7 +506,7 @@ __aicore__ inline bool window_slice_clean_cached(__gm__ const int64_t* slots, __
     const bool two_page = !contig && (left < 32 && (last & 127) == 31 - left);
     if (!contig && !two_page)
         return false;
-    for (int r = 0; r < 8; ++r) {
+    for (int r = 0; r < limit; ++r) {
         const int64_t s = slots[r];
         if (s < 0)
             continue;
@@ -576,8 +522,9 @@ __aicore__ inline bool window_slice_clean_cached(__gm__ const int64_t* slots, __
     return true;
 }
 
+template <bool FullBatch>
 __aicore__ inline void check_win_slices_clean(__gm__ const int64_t* slots, __gm__ const int32_t* ids0,
-                                              __gm__ const int32_t* ids1, bool& clean0, bool& clean1) {
+                                              __gm__ const int32_t* ids1, int active, bool& clean0, bool& clean1) {
     dcci(const_cast<__gm__ int64_t*>(slots), cache_line_t::SINGLE_CACHE_LINE);
     dcci(const_cast<__gm__ int64_t*>(slots + 7), cache_line_t::SINGLE_CACHE_LINE);
     dcci(const_cast<__gm__ int32_t*>(ids0), cache_line_t::SINGLE_CACHE_LINE);
@@ -585,8 +532,8 @@ __aicore__ inline void check_win_slices_clean(__gm__ const int64_t* slots, __gm_
     dcci(const_cast<__gm__ int32_t*>(ids1), cache_line_t::SINGLE_CACHE_LINE);
     dcci(const_cast<__gm__ int32_t*>(ids1 + 31), cache_line_t::SINGLE_CACHE_LINE);
     dsb(DSB_DDR);
-    clean0 = window_slice_clean_cached(slots, ids0);
-    clean1 = window_slice_clean_cached(slots, ids1);
+    clean0 = window_slice_clean_cached<FullBatch>(slots, ids0, active);
+    clean1 = window_slice_clean_cached<FullBatch>(slots, ids1, active);
 }
 
 // Parallel V0+V1 1x128 bit-exact window gather/decode on win_owner clusters (local 4, 5).
@@ -611,13 +558,16 @@ __aicore__ inline void stage_window128_v2(Args args, __gm__ int32_t* win_ids, in
         mega_sync::aiv_wait<V_WINDOW_ROWS, PIPE_MTE3>();
 }
 
-__aicore__ inline void vector_layer(Args args, int block) {
+template <bool FullBatch = true>
+__aicore__ inline void vector_layer(Args args, int block, int active = 8) {
+    const int live_rows = FullBatch ? 8 : active;
     const int lane = get_sub_block_id(args);
     const int v = block * 2 + lane;
     const int tok = attn_v2::token_of(block);
     const int cidx = attn_v2::comp_idx_of(block);
     const bool oa = attn_v2::oa_owner(block);
     const bool has_win = win_owner(block);
+    const bool live_tok = FullBatch || tok < active;
     const int qbc = qb_col(block);
     const bool tail = (qbc % 512) == 384;
     const bool writer = (lane == 1) && window_writer(block);
@@ -626,12 +576,12 @@ __aicore__ inline void vector_layer(Args args, int block) {
     // Phase 0. Mesh AllReduce + HC update + RMSNorm/Quant (signals L_RESIDUAL_READY & L_NORM_READY to all 32 Cubes).
     auto* mix = data<float>(args, MOE_MIX);
     mesh_normalize_tickets<0, 32, 0, 32, L_RESIDUAL_READY, L_NORM_READY>(
-        args, v, 8, mix, mix + 64, mix + 128, nullptr, true);
+        args, v, live_rows, mix, mix + 64, mix + 128, nullptr, true);
 #ifdef PAIRED_REUSE
     // Hidden-state RMS is consumed by Sinkhorn after V_JOINT_STATS.
     // Release QKV first and overlap this reduction with Cube projection.
     if (v == 0)
-        compute_inv_rms(args, 8);
+        compute_inv_rms(args, live_rows);
 #endif
     // Drain prior normalize() UB stores/reads before front reuses UB.
     set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
@@ -645,37 +595,37 @@ __aicore__ inline void vector_layer(Args args, int block) {
     // Pre-arrive V_WINDOW_ROWS on the 56 non-writer AIVs.
     if (!writer)
         mega_sync::aiv_signal<V_WINDOW_ROWS>();
-    if (writer)
-        preload_window_meta(args, window_writer_row(block));
-    else if (normer)
+    if (writer) {
+        if constexpr (FullBatch)
+            preload_window_meta(args, window_writer_row(block));
+        else if (window_writer_row(block) < active)
+            preload_window_meta(args, window_writer_row(block));
+    } else if (normer) {
         preload_norm(args);
-    else if (lane == 0 && tail) {
+    } else if (lane == 0 && tail) {
         Vec<float, 8, 32> cos_v, sin_v;
         load_vec<float, 8, 32>(cos_v, 20480, data<float>(args, COSINE));
         load_vec<float, 8, 32>(sin_v, 22528, data<float>(args, SINE));
         set_flag(PIPE_MTE2, PIPE_V, EVENT_ID1);
     }
 
-    // Gather compressed KV rows into high UB [157696..209920) while Cubes run WQA/WKV/HC.
-    // Signal EV_RAW0 immediately after half 0 so half-0 FP4 dequant overlaps with half-1 DMA and WQA!
-    // On the 16 critical-path normer/writer V1s, defer half 1 behind QNorm/WindowPublish so PIPE_MTE2
-    // is drained when Q_PROJ/KV_PROJ arrives, then hide half 1 behind half-0 decode and WQB!
-    // On the 8 dedicated win_owner clusters (local 4, 5), prefetch committed window half 0 into
-    // spare RAW_UB slot 2 (EV_RAW2) overlapped with WQA & compressed KV decode!
     auto* comp_ids = data<int32_t>(args, COMPRESSED_INDICES) + tok * gather::row_stride(args, COMPRESSED_INDICES)
                      + cidx * attn_v2::TILE_KEYS;
     auto* win_ids = data<int32_t>(args, WINDOW_INDICES) + tok * gather::row_stride(args, WINDOW_INDICES);
-    gather::gather_half(data<uint8_t>(args, COMPRESSED), comp_ids + lane * attn_v2::VEC_KEYS, true, 0);
-    set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(gather::EV_RAW0));
-    if (!(lane == 1 && (normer || writer))) {
-        gather::gather_half(data<uint8_t>(args, COMPRESSED), comp_ids + attn_v2::KEY_HALF + lane * attn_v2::VEC_KEYS,
-                            true, 1);
-        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(gather::EV_RAW1));
+    if (FullBatch || live_tok) {
+        gather::gather_half(data<uint8_t>(args, COMPRESSED), comp_ids + lane * attn_v2::VEC_KEYS, true, 0);
+        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(gather::EV_RAW0));
+        if (!(lane == 1 && (normer || writer))) {
+            gather::gather_half(data<uint8_t>(args, COMPRESSED),
+                                comp_ids + attn_v2::KEY_HALF + lane * attn_v2::VEC_KEYS, true, 1);
+            set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(gather::EV_RAW1));
+        }
     }
     bool win_clean0 = false, win_clean1 = false;
-    if (has_win) {
-        check_win_slices_clean(data<int64_t>(args, WINDOW_SLOTS), win_ids + lane * attn_v2::VEC_KEYS,
-                               win_ids + attn_v2::KEY_HALF + lane * attn_v2::VEC_KEYS, win_clean0, win_clean1);
+    if (has_win && (FullBatch || live_tok)) {
+        check_win_slices_clean<FullBatch>(data<int64_t>(args, WINDOW_SLOTS), win_ids + lane * attn_v2::VEC_KEYS,
+                                          win_ids + attn_v2::KEY_HALF + lane * attn_v2::VEC_KEYS, live_rows,
+                                          win_clean0, win_clean1);
         if (win_clean0) {
             gather::window_half(data<uint8_t>(args, WINDOW), win_ids + lane * attn_v2::VEC_KEYS, 2);
             set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(gather::EV_RAW2));
@@ -686,28 +636,44 @@ __aicore__ inline void vector_layer(Args args, int block) {
     if (lane == 1 && (normer || writer)) {
         wait_intra_block(PIPE_MTE2, L_ALL_RAW_V1);
         if (normer) {
-            run_qnorm_row(args, tok, ctrl0);
+            if (FullBatch || live_tok) {
+                run_qnorm_row(args, tok, ctrl0);
+            } else if constexpr (!FullBatch) {
+                Vec<int8_t, 1, 1280> z_pay;
+                Vec<uint8_t, 1, 64> z_sc;
+                TASSIGN(z_pay, 13312);
+                TASSIGN(z_sc, 14592);
+                TEXPANDS(z_pay, int8_t{0});
+                TEXPANDS(z_sc, uint8_t{0});
+                computed();
+                store_vec<int8_t, 1, 1280>(data<int8_t>(args, QB_X) + tok * 1280, z_pay);
+                store_vec<uint8_t, 1, 64>(data<uint8_t>(args, QB_SX) + tok * 64, z_sc);
+            }
             set_intra_block(PIPE_MTE3, L_QBNORM_READY);
             set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
             wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
         } else {
-            publish_window_row_v2(args, window_writer_row(block));
+            if (FullBatch || window_writer_row(block) < active)
+                publish_window_row_v2<FullBatch>(args, window_writer_row(block), live_rows);
             mega_sync::aiv_signal<V_WINDOW_ROWS>();
             set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
             wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
         }
-        gather::gather_half(data<uint8_t>(args, COMPRESSED), comp_ids + attn_v2::KEY_HALF + lane * attn_v2::VEC_KEYS,
-                            true, 1);
-        set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(gather::EV_RAW1));
+        if (FullBatch || live_tok) {
+            gather::gather_half(data<uint8_t>(args, COMPRESSED),
+                                comp_ids + attn_v2::KEY_HALF + lane * attn_v2::VEC_KEYS, true, 1);
+            set_flag(PIPE_MTE2, PIPE_V, static_cast<event_t>(gather::EV_RAW1));
+        }
     }
 
     // Decode half-0 compressed KV into UB overlapped with WQA & half-1 DMA; wait L_RAW_L1_FREE only before L1 TINSERT!
     attn_v2::set_ctrl_safe(ctrl1);
-    attn_v2::decode_pair_to_l1<GATHER_KV_LO, GATHER_KV_HI, L_RAW_L1_FREE, true, 0, 1>(true, lane);
+    if (FullBatch || live_tok)
+        attn_v2::decode_pair_to_l1<GATHER_KV_LO, GATHER_KV_HI, L_RAW_L1_FREE, true, 0, 1>(true, lane);
+    else if constexpr (!FullBatch)
+        wait_intra_block(PIPE_MTE3, L_RAW_L1_FREE);
 
     // V0 runs fused query_rope on the 8 tail blocks (local 6, 7), then signals L_QUERY_READY.
-    // On the 8 dedicated win_owner clusters (local 4, 5), both V0 and V1 signal L_QUERY_READY
-    // immediately and finish the 128-key window (half-0 already prefetched in RAW_UB slot 2!) overlapped with WQB!
     if (lane == 0 && tail) {
         attn_v2::set_ctrl_safe(ctrl0);
         QBPipe pipe(nullptr, 0, 0);
@@ -727,7 +693,7 @@ __aicore__ inline void vector_layer(Args args, int block) {
         attn_v2::set_ctrl_safe(ctrl1);
     }
     set_intra_block(PIPE_MTE3, L_QUERY_READY);
-    if (has_win) {
+    if (has_win && (FullBatch || live_tok)) {
         stage_window128_v2(args, win_ids, lane, win_clean0, win_clean1);
     } else {
         mega_sync::aiv_wait<V_WINDOW_ROWS, PIPE_MTE3>();
@@ -735,379 +701,57 @@ __aicore__ inline void vector_layer(Args args, int block) {
 
     // Phase 2. Parallel Softmax: V0 runs compressed softmax128; V1 on win_owner runs bit-exact window softmax128.
     auto* stats_base = data<float>(args, STATS_V2);
-    if (lane == 0) {
-        attn_v2::publish_softmax128_compact<attn_v2::SA_P_L1, L_SCORE_READY, L_P_READY>(
-            comp_ids, stats_base + (tok * SPLITS + 1 + cidx) * STAT_RECORD);
-    } else if (has_win) {
-        attn_v2::publish_softmax128_compact<attn_v2::SA_WIN_P_L1, L_SCORE_READY, L_P_READY>(
-            win_ids, stats_base + (tok * SPLITS) * STAT_RECORD);
+    if (FullBatch || live_tok) {
+        if (lane == 0) {
+            attn_v2::publish_softmax128_compact<attn_v2::SA_P_L1, L_SCORE_READY, L_P_READY>(
+                comp_ids, stats_base + (tok * SPLITS + 1 + cidx) * STAT_RECORD);
+        } else if (has_win) {
+            attn_v2::publish_softmax128_compact<attn_v2::SA_WIN_P_L1, L_SCORE_READY, L_P_READY>(
+                win_ids, stats_base + (tok * SPLITS) * STAT_RECORD);
+        }
     }
     mega_sync::aiv_signal<V_JOINT_STATS>();
 
-    // Phase 3. 64-AIV contiguous (token, head) Merge (5 splits/token, overlapped with Cube PV!).
-    const int row = tok;
-    const int head = (block & 6) + lane;
-    Vec<float, 1, 8> sink;
-    Vec<float, 1, 32> cos_v, sin_v;
-    Vec<float, 2, 64> factors;
-    TASSIGN(sink, attn_v2::M_SINK_UB);
-    TASSIGN(cos_v, attn_v2::M_COS_UB);
-    TASSIGN(sin_v, attn_v2::M_SIN_UB);
-    TASSIGN(factors, attn_v2::M_FACTORS_UB);
-    {
-        ND<float, 1, 8> gsink(data<float>(args, SINK));
-        ND<float, 1, 32> gcos(data<float>(args, COSINE) + row * 32);
-        ND<float, 1, 32> gsin(data<float>(args, SINE) + row * 32);
-        TLOAD(sink, gsink);
-        TLOAD(cos_v, gcos);
-        TLOAD(sin_v, gsin);
-    }
-    mega_sync::aiv_wait<V_JOINT_STATS, PIPE_MTE2>();
-    Vec<float, SPLITS, STAT_RECORD> stat_rec;
-    TASSIGN(stat_rec, attn_v2::M_STAT_M_UB);
-    {
-        ND<float, SPLITS, STAT_RECORD> gm_st(stats_base + row * SPLITS * STAT_RECORD);
-        TLOAD(stat_rec, gm_st);
-    }
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    attn_v2::jointFactors_vf<SPLITS, true, decltype(stat_rec), decltype(stat_rec), decltype(sink), decltype(factors)>(
-        stat_rec.data(), stat_rec.data(), sink.data(), factors.data(), head);
-
-    wait_intra_block(PIPE_MTE2, L_PARTS_READY);
-    Vec<float, SPLITS, 512> numerators;
-    TASSIGN(numerators, attn_v2::M_PARTS_UB);
-    {
-        using NumGm = GlobalTensor<float, Shape<1, 1, 1, SPLITS, 512>,
-                                   pto::Stride<SPLITS * SPLIT_STRIDE, SPLITS * SPLIT_STRIDE, SPLITS * SPLIT_STRIDE,
-                                               SPLIT_STRIDE, 1>>;
-        NumGm gm_num(data<float>(args, PARTS_V2) + row * SPLITS * SPLIT_STRIDE + head * 512);
-        TLOAD(numerators, gm_num);
-    }
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-
-    Vec<int8_t, 1, 512> pay;
-    Vec<uint8_t, 1, 64> exp_rec;
-    TASSIGN(pay, attn_v2::M_PACK_UB);
-    TASSIGN(exp_rec, attn_v2::M_EXP_UB);
-    TEXPANDS(exp_rec, uint8_t{0});
-    attn_v2::set_ctrl_safe(static_cast<uint64_t>(1) << 50);
-    attn_v2::mergeRopeQuant512_vf<SPLITS, decltype(factors), decltype(numerators), decltype(cos_v),
-                                  decltype(pay), decltype(exp_rec)>(
-        factors.data(), numerators.data(), cos_v.data(), sin_v.data(), pay.data(), exp_rec.data());
-    attn_v2::set_ctrl_safe(ctrl1);
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    {
-        ND<int8_t, 1, 512> out_pay(data<int8_t>(args, PAYLOAD) + row * 4096 + head * 512);
-        ND<uint8_t, 1, 64> out_sc(data<uint8_t>(args, OA_SCALES_V2) + (head * 8 + row) * 64);
-        TSTORE(out_pay, pay);
-        TSTORE(out_sc, exp_rec);
-    }
-    set_intra_block(PIPE_MTE3, L_MERGE_READY);
-
-    // Phase 4. V0 on 16 OA clusters quantizes O-A; V0 on 4 non-OA hc_owner clusters runs Sinkhorn overlapped with O-A/O-B!
+    // Phase 3 & 4. 64-AIV contiguous Merge -> O-A quant (OA V0) / Sinkhorn (hc_owner V0).
+    attn_v2::run_merge_vector<FullBatch, true, V_JOINT_STATS, L_PARTS_READY, L_MERGE_READY>(
+        args, block, lane, active, data<float>(args, PARTS_V2), stats_base, OA_SCALES_V2, ctrl1);
     if (lane == 0 && oa) {
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        ProjectionPipe<8> pipe(nullptr, 0, 0);
-        Vec<float, 8, 64> acc;
-        TPOP<ProjectionPipe<8>, decltype(acc), ONE>(pipe, acc);
-        Vec<int8_t, 16, 64> q_out;
-        Vec<uint8_t, 1, 32> sc_out;
-        TASSIGN(q_out, attn_v2::M_PACK_UB);
-        TASSIGN(sc_out, attn_v2::M_EXP_UB);
-        attn_v2::set_ctrl_safe(static_cast<uint64_t>(1) << 50);
-        attn_v2::encodeOcp8x64_vf<decltype(acc), decltype(q_out), decltype(sc_out)>(
-            acc.data(), q_out.data(), sc_out.data());
-        attn_v2::set_ctrl_safe(ctrl1);
-        TFREE<ProjectionPipe<8>, ONE>(pipe);
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        const int tile = attn_v2::oa_tile(block);
-        ND<int8_t, 16, 64, 1024> gm_q(data<int8_t>(args, QUANT) + tile * 64);
-        ND<uint8_t, 1, 32> gm_sc(data<uint8_t>(args, SCALES_B) + tile * 32);
-        TSTORE(gm_q, q_out);
-        TSTORE(gm_sc, sc_out);
-        set_intra_block(PIPE_MTE3, L_LATENT_READY);
+        attn_v2::run_oa_quant_vector<L_LATENT_READY>(args, block, ctrl1);
     } else if (lane == 0 && hc_owner(block)) {
         // MIXES (4 bit-exact K5120 splits) were published before C_ALL_QUERIES.
         set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
         wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
         attn_v2::set_ctrl_safe(ctrl0);
-        packed_sinkhorn<4>(args, (block >> 3) * 4);
+        if constexpr (FullBatch)
+            packed_sinkhorn<4>(args, (block >> 3) * 4);
+        else if (active > 0)
+            packed_sinkhorn<4>(args, (block >> 3) * 4);
     }
     attn_v2::set_ctrl_safe(ctrl0);
 }
 #endif
 } // namespace reuse_v2
-
-// =================================================================================================
-// Clean fallback path for K=5 and partial-batch (active != 8)
-// =================================================================================================
-#if defined(__DAV_CUBE__)
-constexpr int QKV_X_BASE = 337920;
-constexpr int QB_X_BASE = 172032;
-constexpr int HC_SCRATCH = 192 * 1024;
-constexpr int HC_PRELOAD = HC_SCRATCH + HC_WEIGHT_BASE;
-static_assert(5120 * 64 + 160 * 64 == QKV_X_BASE && QKV_X_BASE + 16 * (5120 + 160) <= 512 * 1024);
-static_assert(1280 * 128 + 40 * 128 <= QB_X_BASE && QB_X_BASE + 16 * (1280 + 40) <= 512 * 1024);
-static_assert(QB_X_BASE + 16 * (1280 + 40) <= HC_SCRATCH && HC_SCRATCH <= GATHER_KV_LO);
-static_assert(HC_PRELOAD + 4 * HC_WEIGHT_BYTES <= 512 * 1024);
-static_assert(QB_X_BASE + 16 * (1280 + 40) <= gather::WINDOW_KV_LO);
-
-template <int FullK, int K, int N, int Base, class Pipe, int WeightBase = 0, bool WaitPreloadEv2 = false>
-__aicore__ inline void project_panel(Args args, int worker, Field input, Field scales) {
-    Mat<FullK, N> w;
-    ScaleB<FullK, N> sw;
-    TASSIGN(w, WeightBase);
-    TASSIGN(sw, WeightBase + FullK * N);
-    Mat<16, FullK> x;
-    ScaleA<FullK> sx;
-    load_activation<FullK, Base, Base + 16 * FullK, 8>(
-        x, sx, data<F8>(args, input), data<E8>(args, scales), (worker & 1) != 0);
-    if constexpr (WaitPreloadEv2)
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-    Acc<N> acc;
-    project<FullK, K, N>(x, sx, w, sw, acc, true);
-    Pipe pipe(nullptr, 0, 0);
-    using LiveAcc = Tile<TileType::Acc, float, 16, N, BLayout::ColMajor, 8, N, SLayout::RowMajor, 1024>;
-    LiveAcc live;
-    TASSIGN(live, 0);
-    TPUSH<Pipe, LiveAcc, ONE>(pipe, live);
-}
-
-__aicore__ inline void reuse_cube_fallback(Args args, int worker, int active) {
-    const auto saved = get_ctrl();
-    set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
-    HcAcc acc(active);
-    TASSIGN(acc, 0);
-    if (worker < 28) {
-        mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
-        if (worker < 20)
-            preload<5120, 64, 1280>(args, WQA, SQA, worker);
-        else
-            preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-        mega_sync::aic_wait_aiv0<ATTN_LOCAL_NORM_READY, PIPE_MTE2>();
-        project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>, 0, true>(args, worker, X, SX);
-        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-        mega_sync::aic_signal_both<ATTN_LOCAL_QKV_L1_FREE, PIPE_MTE1>();
-        preload<1280, 128, 4096>(args, WQB, SQB, worker);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-        set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-        wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-        mega_sync::aic_wait_aiv0<ATTN_LOCAL_QBNORM_READY, PIPE_MTE2>();
-        project_panel<1280, 256, 128, QB_X_BASE, QBPipe, 0, true>(args, worker, QB_X, QB_SX);
-        mega_sync::aic_signal<ATTN_AIC_QB_DONE>();
-        mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, ATTN_LOCAL_HC_READY, false, true>();
-    } else {
-        preload<1280, 128, 4096>(args, WQB, SQB, worker);
-        if (active > 0)
-            preload_hc<0, 4, HC_PRELOAD>(args, worker - 28);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-        mega_sync::aic_wait_aiv0<ATTN_LOCAL_RESIDUAL_READY, PIPE_MTE2>();
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
-        if (active > 0) {
-            hc_slice<HC_PRELOAD, HC_SCRATCH>(args, worker - 28, active, acc, 0, 4, false);
-            hc_slice<-1, HC_SCRATCH>(args, worker - 28, active, acc, 4, 10, true);
-        }
-        mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
-        mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, ATTN_LOCAL_HC_READY, false, true>();
-        mega_sync::aic_signal_both<ATTN_LOCAL_QKV_L1_FREE, PIPE_MTE1>();
-        if (active > 0) {
-            set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-            wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-        }
-        mega_sync::aic_wait_aiv0<ATTN_LOCAL_QBNORM_READY, PIPE_MTE2>();
-        project_panel<1280, 256, 128, QB_X_BASE, QBPipe, 0, false>(args, worker, QB_X, QB_SX);
-        mega_sync::aic_signal<ATTN_AIC_QB_DONE>();
-    }
-    set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-    wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-    set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-    wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-    set_ctrl(saved);
-}
-#endif
-
-#if defined(__DAV_VEC__)
-__aicore__ inline void store_qkv(Args args, int worker, int active) {
-    Vec<BF, 8, 64> rounded;
-    pop_projection<64, ProjectionPipe<8>>(rounded);
-    if (worker < 20) {
-        Vec<float, 1, 16> sums;
-        TASSIGN(sums, 18432);
-        querySquaresVF<decltype(rounded), decltype(sums)>(sums.data(), rounded.data(), active);
-        computed();
-        store_vec<BF, 8, 64, 1280>(data<BF>(args, Q_PROJ) + worker * 64, rounded);
-        store_vec<float, 1, 16>(data<float>(args, Q_SQ) + worker * 16, sums);
-    } else {
-        computed();
-        store_vec<BF, 8, 64, 512>(data<BF>(args, KV_PROJ) + (worker - 20) * 64, rounded);
-    }
-}
-
-__aicore__ inline void query_norm_quant(Args args, int strip, int active) {
-    const int col = strip * 128;
-    Vec<BF, 16, 128> source, normalized;
-    Vec<float, 20, 16> sums;
-    Vec<BF, 1, 128> gamma;
-    TASSIGN(source, 0);
-    if (active > 0) {
-        Tile<TileType::Vec, BF, 16, 128, BLayout::RowMajor, -1, 128> live(active);
-        TASSIGN(live, 0);
-        load_rows<BF, 128, 1280>(live, data<BF>(args, Q_PROJ) + col, active);
-    }
-    load_vec<float, 20, 16>(sums, 4096, data<float>(args, Q_SQ));
-    load_vec<BF, 1, 128>(gamma, 5632, data<BF>(args, Q_NORM) + col);
-    TASSIGN(normalized, 6144);
-    loaded();
-    queryNormVF<decltype(source), decltype(sums), decltype(gamma)>(
-        normalized.data(), source.data(), sums.data(), gamma.data(), active);
-    quantize_norm<1280, 6144>(args, col, QB_X, QB_SX);
-}
-
-__aicore__ inline void reuse_vector_fallback(Args args, int worker, int active) {
-    const int lane = get_sub_block_id(args);
-    auto mix = data<float>(args, MOE_MIX);
-    mesh_normalize_tickets<28, 32, 0, 28, ATTN_LOCAL_RESIDUAL_READY, ATTN_LOCAL_NORM_READY>(
-        args, worker * 2 + lane, active, mix, mix + 64, mix + 128);
-
-    static_assert(gather::RAW_UB >= 34304);
-    const bool paired = dspark::WIDTH == 7 && pair_windows(active, 32);
-    const int part = dspark::WIDTH == 5 ? worker : first_partition(worker, paired);
-    const bool has_part = worker < active * PART_COUNT;
-    const bool is_window_part = has_part && part % PART_COUNT == 0;
-    const bool dual = has_window(worker, paired);
-    if (has_part && !is_window_part)
-        gather::gather_compressed(args, part, lane);
-
-    if (lane == 0 && worker < 20) {
-        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
-        store_qkv(args, worker, active);
-        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
-    } else if (lane == 0 && worker < 28) {
-        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
-        store_qkv(args, worker, active);
-        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
-    } else {
-        mega_sync::aiv_signal<ATTN_AIV_QA_DONE>();
-        mega_sync::aiv_signal<ATTN_AIV_KV_DONE>();
-    }
-
-    if (lane == 0 && worker < 10) {
-        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
-        mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE2>();
-        query_norm_quant(args, worker, active);
-        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
-    } else if (lane == 1 && worker < active) {
-        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
-        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE2>();
-        publish_window_row_gm(data<int64_t>(args, WINDOW_SLOTS), data<BF>(args, KV_PROJ),
-                              data<BF>(args, KV_NORM), data<float>(args, COSINE),
-                              data<float>(args, SINE), data<uint8_t>(args, WINDOW), worker, active);
-        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
-    } else {
-        mega_sync::aiv_signal<ATTN_AIV_QBNORM_DONE>();
-        mega_sync::aiv_signal<ATTN_AIV_WINDOW_DONE>();
-        mega_sync::aiv_wait<ATTN_AIV_QA_DONE, PIPE_MTE3>();
-        mega_sync::aiv_wait<ATTN_AIV_KV_DONE, PIPE_MTE3>();
-    }
-    mega_sync::aiv_forward_to_aic<ATTN_AIV_QBNORM_DONE, ATTN_LOCAL_QBNORM_READY>(lane == 0);
-
-    wait_intra_block(PIPE_MTE3, ATTN_LOCAL_QKV_L1_FREE);
-    if (dual) {
-        attn_v2::set_ctrl_safe(sbitset1(get_ctrl(), 60));
-        gather::prepare_kv(args, part, lane);
-        mega_sync::aiv_wait<ATTN_AIV_WINDOW_DONE, PIPE_MTE2>();
-        gather::prepare_kv<true>(args, part / PART_COUNT * PART_COUNT, lane);
-        attn_v2::set_ctrl_safe(sbitset0(get_ctrl(), 60));
-    } else if (has_part) {
-        if (is_window_part)
-            mega_sync::aiv_wait<ATTN_AIV_WINDOW_DONE, PIPE_MTE2>();
-        attn_v2::set_ctrl_safe(sbitset1(get_ctrl(), 60));
-        gather::prepare_kv(args, part, lane);
-        attn_v2::set_ctrl_safe(sbitset0(get_ctrl(), 60));
-        if (!is_window_part)
-            mega_sync::aiv_wait<ATTN_AIV_WINDOW_DONE, PIPE_MTE3>();
-    } else {
-        mega_sync::aiv_wait<ATTN_AIV_WINDOW_DONE, PIPE_MTE3>();
-    }
-    set_intra_block(PIPE_MTE3, ATTN_LOCAL_KV_STAGED);
-
-    if (lane == 0) {
-        if (dual || has_part) {
-            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        }
-        query_rope_row<QBPipe, true>(data<float>(args, COSINE), data<float>(args, SINE),
-                                     data<BF>(args, QUERY), worker);
-    }
-    mega_sync::aiv_signal<ATTN_AIV_QUERY_DONE>();
-    mega_sync::aiv_forward_to_aic<ATTN_AIV_QUERY_DONE, ATTN_LOCAL_QUERY_READY>(lane == 0);
-}
-
-struct OASinkhorn {
-    __aicore__ static inline void run(Args args, int worker, int) {
-        wait_intra_block(PIPE_MTE2, ATTN_LOCAL_HC_READY);
-        if (worker < 4) {
-            const auto saved = get_ctrl();
-            attn_v2::set_ctrl_safe(sbitset0(saved, 60));
-            packed_sinkhorn<4>(args, worker * 4);
-            attn_v2::set_ctrl_safe(saved);
-        }
-    }
-};
-#endif
 } // namespace
 
 #ifndef PAIRED_REUSE
 extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     set_atomic_none();
     const int worker = get_block_idx(args);
-    const int active = static_cast<int>(args[TOKENS]);
+    const int tokens = static_cast<int>(args[TOKENS]);
+    const int active = tokens < 0 ? 0 : (tokens > MAX_TOK ? MAX_TOK : tokens);
 #if defined(__DAV_CUBE__)
-    if constexpr (dspark::WIDTH == 7) {
-        if (active == 8) {
-            reuse_v2::cube_layer(args, worker);
-            pipe_barrier(PIPE_ALL);
-            return;
-        }
-    }
-    reuse_cube_fallback(args, worker, active);
-    if constexpr (dspark::WIDTH == 7)
-        cube<8, true>(args, worker, 32, 2, data<float>(args, PARTS), hc_output(args));
+    if (dspark::WIDTH == 7 && active == 8)
+        reuse_v2::cube_layer<true>(args, worker, 8);
     else
-        cube<8, true>(args, worker, 32, 2);
+        reuse_v2::cube_layer<false>(args, worker, active);
 #elif defined(__DAV_VEC__)
     set_mask_norm();
     set_vector_mask(-1, -1);
     set_ctrl(sbitset0(get_ctrl(), 60));
-    if constexpr (dspark::WIDTH == 7) {
-        if (active == 8) {
-            reuse_v2::vector_layer(args, worker);
-            pipe_barrier(PIPE_ALL);
-            return;
-        }
-    }
-    reuse_vector_fallback(args, worker, active);
-    attn_v2::set_ctrl_safe(sbitset1(get_ctrl(), 60));
-    set_mask_norm();
-    set_vector_mask(-1, -1);
-    vector_project<NoIdleGather, true, 8, OASinkhorn>(args, worker, 32);
+    if (dspark::WIDTH == 7 && active == 8)
+        reuse_v2::vector_layer<true>(args, worker, 8);
+    else
+        reuse_v2::vector_layer<false>(args, worker, active);
 #endif
     pipe_barrier(PIPE_ALL);
 }
