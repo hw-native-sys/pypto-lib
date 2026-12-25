@@ -496,7 +496,7 @@ __aicore__ inline void lookup_and_quant_feature(Args args, int feature) {
     TSTORE(e_dst, all_exp);
 }
 
-// High-precision rsqrt refinement matching engram.py _engram_gate_row (eps = 1e-20).
+// High-precision rsqrt refinement matching engram.py _engram_gate_row (eps = 1e-6).
 __simd_callee__ inline void engramInverse(vector_f32& inverse, vector_f32 variance, MaskReg all) {
     vector_f32 one, reciprocal, root, product, factor, negative, correction, error, half;
     vbr(one, 1.0f);
@@ -564,7 +564,7 @@ void engramGateRowVF(typename HiddenT::TileDType __out__ out_arg, typename Hidde
         vdup(dot, dot, all, POS_LOWEST, MODE_ZEROING);
 
         constexpr float D_INV = 1.0f / 5120.0f;
-        constexpr float NORM_EPS = 1.0e-20f;
+        constexpr float NORM_EPS = 1.0e-6f;
         constexpr float DOT_SCALE = 0.013975424859373686f; // 5120^-0.5
         constexpr float CLAMP = 1.0e-6f;
         vmuls(sx, sx, D_INV, all, MODE_ZEROING);

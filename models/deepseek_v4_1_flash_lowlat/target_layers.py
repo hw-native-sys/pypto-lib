@@ -70,6 +70,7 @@ from .engram import (
     N_HASH_COLS,
     engram,
     engram_apply_mesh_gate,
+    engram_fused_mesh_tp8,
     engram_fused_tp8,
     engram_prefetch_lookup,
     engram_prefetch_proj_pub_into,
@@ -448,19 +449,26 @@ def decode_encoder(
                 elif FUSE_ENGRAM_TP8:
                     engram_slot = layer // 14
                     layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [engram_slot * (ENGRAM_K // 32), 0])
-                    previous_engram_gate = engram_fused_tp8(
-                        engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
-                        engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
-                        x_hc, x_hc, engram_kv_window, engram_signal, rank,
-                        previous_engram_gate, previous_mesh_done,
-                        mesh_residual=attention_hidden,
-                        mesh_partial=attn_partial,
-                        mesh_hc_mix=moe_hc_mix,
-                        mesh_window=mesh_window,
-                        mesh_signal=mesh_signal,
-                        mesh_epoch=pl.cast(3 + 2 * (layer - 1), pl.INT32),
-                        fuse_mesh=FUSE_ENGRAM_MESH_TP8,
-                    )
+                    if FUSE_ENGRAM_MESH_TP8:
+                        previous_engram_gate = engram_fused_mesh_tp8(
+                            engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
+                            engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
+                            x_hc, x_hc, engram_kv_window, engram_signal, rank,
+                            previous_engram_gate,
+                            mesh_residual=attention_hidden,
+                            mesh_partial=attn_partial,
+                            mesh_hc_mix=moe_hc_mix,
+                            mesh_window=mesh_window,
+                            mesh_signal=mesh_signal,
+                            mesh_epoch=pl.cast(3 + 2 * (layer - 1), pl.INT32),
+                        )
+                    else:
+                        previous_engram_gate = engram_fused_tp8(
+                            engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
+                            engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
+                            x_hc, x_hc, engram_kv_window, engram_signal, rank,
+                            previous_engram_gate, previous_mesh_done,
+                        )
                 else:
                     engram_slot = layer // 14
                     layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [engram_slot * (ENGRAM_K // 32), 0])
