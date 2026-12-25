@@ -33,6 +33,15 @@ class ThreeGroupTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 publish.measurement_window(dates, 2, grouped)
 
+    def test_replay_summary_matches_raw_result(self):
+        throughput._check_replay_summary({}, {})
+        data = dict(replay_mode="ordered_two_inflight", host_buffer_slots=2, post_state_source="step_feedback",
+                    host_interval_median_ms=11.5)
+        throughput._check_replay_summary(data, dict(data))
+        for key in data:
+            with self.subTest(field=key), self.assertRaisesRegex(ValueError, "replay summary"):
+                throughput._check_replay_summary(data, {**data, key: None})
+
     def test_accuracy_timing_counts_observed_transitions(self):
         steps = [dict(submit=[[x, x + 1]], complete=[[x + 9, x + 10]]) for x in (0, 11, 19, 32)]
         meta = dict(steps=steps, gap_ms=0.08, gaps_us=[[1500], [50], [80]])

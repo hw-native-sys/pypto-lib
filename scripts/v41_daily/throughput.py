@@ -23,6 +23,12 @@ from swimlane import render_svg
 from trace_data import extract
 
 
+def _check_replay_summary(result, summary):
+    fields = ("replay_mode", "host_buffer_slots", "post_state_source", "host_interval_median_ms")
+    require(all(result.get(key) == summary.get(key) for key in fields),
+            "EP8 replay summary differs from the raw measurement")
+
+
 def _accuracy_timing(meta, result):
     """Separate observed early submissions from the requested replay mode."""
     steps = meta["steps"]
@@ -49,6 +55,7 @@ def _accuracy(folder, versions, env):
     summary = json.loads(read(folder / "accuracy_report.json"))
     report = json.loads(one(folder, "v41_dspark_eval_report_*.json"))
     require(report["accuracy"] == summary and report["overall_status"] == "PASS", "Unverified EP8 report")
+    _check_replay_summary(result, summary)
     capture = dataset.answer_snapshot()
     require(result["model_source_identity"] == capture["model_source_identity"]
             and capture["capture_pins"] == versions["serving"]

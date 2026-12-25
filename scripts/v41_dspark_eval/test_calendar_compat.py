@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """CPU checks of the two DSpark Calendar contracts and scoped option forwarding."""
 
+from contextlib import ExitStack
 import os
 from pathlib import Path
 import tempfile
@@ -61,7 +62,7 @@ _ta_1.add_scalar(local_moe_tokens__ssa_v0)
 _ta_1.add_scalar(local_attn_tokens__ssa_v0)
 _submit_chip(orch, callables["{chip}"], _ta_1, config, worker=rank__idx_v0, outer_calendar_hash=outer_hash__ssa_v0)
 """
-    host.write_text(group + (rank if cfg.ep_mode == 8 else "") + compat._OLD_SUBMIT)
+    host.write_text(group + ("" if cfg.accept_control else rank) + compat._OLD_SUBMIT)
     native.write_text(compat._ENTRY + "\n" + compat._COUNTS + "    rt_submit_graph(&inner, args, cfg, key);\n}\n")
     return host, native
 
@@ -80,6 +81,39 @@ class CalendarCompatibilityTests(unittest.TestCase):
             self.assertIsNone(compat.identity())
             self.assertFalse(compat.prepare(Path("missing"), _case(8)))
         self.assertFalse(compat.prepare(Path("missing"), _case(16)))
+
+    def test_controlled_replay_has_one_bucket_for_all_expert_topologies(self):
+        for ep in (8, 16, 32, 64):
+            with self.subTest(ep=ep), tempfile.TemporaryDirectory() as tmp, patch.object(compat, "_runner"):
+                cfg = _case(ep)
+                cfg.accept_control = True
+                root = Path(tmp)
+                _, native = _generated(root, cfg)
+                self.assertTrue(compat.prepare(root, cfg))
+                self.assertIn("rt_set_outer_calendar_hash(0);", native.read_text())
+
+    def test_failed_worker_setup_restores_dispatch(self):
+        from scripts.v41_dspark_eval import runtime
+
+        runner = SimpleNamespace(_apply_dispatch_overrides=_legacy_setter)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(compat, "_runner", return_value=runner):
+            session = runtime.StandaloneDSparkSession.__new__(runtime.StandaloneDSparkSession)
+            session.artifact_dir, session.cfg, session.run_config = Path(tmp), _case(8), RunConfig()
+            session.synthetic_weights, session.host_slots, session.devices = True, (), range(8)
+            session.manifest, session._stack, session.compiled = {}, ExitStack(), object()
+            session.worker = session.weights = None
+            directory = session.artifact_dir / "compiled"
+            _generated(directory, session.cfg)
+            self.assertTrue(compat.prepare(directory, session.cfg))
+
+            def fail(*args, **kwargs):
+                self.assertIsNot(runner._apply_dispatch_overrides, _legacy_setter)
+                raise RuntimeError("worker startup failed")
+
+            with patch.object(runtime, "prepare_persistent", fail), self.assertRaisesRegex(RuntimeError, "startup"):
+                with session:
+                    self.fail("Session should not start")
+            self.assertIs(runner._apply_dispatch_overrides, _legacy_setter)
 
     def test_group_and_rank_buckets_move_to_native_entry(self):
         for ep in (8, 64):

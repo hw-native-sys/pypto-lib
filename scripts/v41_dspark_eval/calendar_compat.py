@@ -92,7 +92,9 @@ def _chip(cfg):
         mode = cfg.ep_mode, cfg.eplb, cfg.accept_control, cfg.routing_mode, cfg.lm_head_tp
         if mode == (8, False, False, "real", 8):
             return "l2_decode_fwd_dspark"
-        if mode == (64, True, True, "balanced", 1):
+        # Native control specialization selects the same single uniform
+        # group for each expert topology. Check the actual codegen below.
+        if cfg.accept_control and cfg.ep_mode in (8, 16, 32, 64):
             return "l2_decode_fwd_dspark_eval"
     return None
 
@@ -129,7 +131,7 @@ def _native_source(source, chip):
     if (source.count(_ENTRY) != 1 or source.count(_COUNTS) != 1
             or _COUNTS not in source.partition(_ENTRY)[2] or "rt_set_outer_calendar_hash" in source):
         raise ValueError("Unexpected DSpark native Calendar entry")
-    # The EP64 replay has only a uniform SPMD group, whose explicit bucket is always zero.
+    # Controlled replay has only a uniform SPMD group, whose explicit bucket is always zero.
     return source.replace(_COUNTS, _COUNTS + _native_bucket(chip))
 
 

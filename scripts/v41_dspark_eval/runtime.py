@@ -1948,6 +1948,14 @@ class StandaloneDSparkSession:
         return stacked
 
     def __enter__(self) -> "StandaloneDSparkSession":
+        try:
+            return self._open()
+        except BaseException:
+            # A failed __enter__ never receives a matching __exit__.
+            self.__exit__(*sys.exc_info())
+            raise
+
+    def _open(self) -> "StandaloneDSparkSession":
         t_enter = time.perf_counter()
         t = LOG.text
         LOG.info(
@@ -2307,11 +2315,13 @@ class StandaloneDSparkSession:
                 except Exception:
                     pass
             self._owned_stacked.clear()
+        try:
             if self.weights is not None:
                 self.weights.close()
                 self.weights = None
-        self._stack.close()
-        self.worker = None
+        finally:
+            self._stack.close()
+            self.worker = None
         LOG.detail("SESSION", LOG.text("会话已关闭，用时 ", "Session closed in ") + fmt_duration(time.perf_counter() - started))
 
     def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
