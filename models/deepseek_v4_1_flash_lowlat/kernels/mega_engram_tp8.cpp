@@ -48,13 +48,14 @@ using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitc
 
 #if defined(__DAV_CUBE__)
 enum CubeArg {
-    // In (0..2) -> Out (3)
+    // In (0..3) -> Out (4)
     C_PREP_WS,
     C_WKV,
     C_SWKV,
+    C_DEP_ANCHOR,
     C_LOCAL_KV
 };
-static_assert(C_PREP_WS == 0 && C_WKV == 1 && C_SWKV == 2 && C_LOCAL_KV == 3);
+static_assert(C_PREP_WS == 0 && C_WKV == 1 && C_SWKV == 2 && C_DEP_ANCHOR == 3 && C_LOCAL_KV == 4);
 
 template <class T>
 __aicore__ inline __gm__ T* c_data(Args args, CubeArg arg) {

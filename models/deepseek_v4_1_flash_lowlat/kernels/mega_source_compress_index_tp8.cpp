@@ -31,14 +31,19 @@ constexpr int MAX_T = dspark::WIDTH + 1;
 constexpr int STATE_CAP = 8;
 static_assert(MAX_T <= 8);
 
+// Must match mega_mesh_index_prolog_tp8.cpp Field::CMP_KV and Field::CMP_SCORE offsets.
+constexpr int PROLOG_CMP_KV_OFFSET = 521728;
+constexpr int PROLOG_CMP_SCORE_OFFSET = 554496;
+
 enum Field {
     CMP_KV = 0,
     CMP_SCORE = CMP_KV + 16 * 512 * 4,
     LATENT = CMP_SCORE + 16 * 512 * 4,
-    PROJ_KEY = LATENT + 16 * 512 * 2
+    PROJ_KEY = LATENT + 16 * 512 * 2,
+    IDX_SCALES = PROJ_KEY + 16 * 128 * 2
 };
-constexpr int WORKSPACE_BYTES = PROJ_KEY + 16 * 128 * 2 + 512;
-static_assert(WORKSPACE_BYTES == 86528);
+constexpr int WORKSPACE_BYTES = IDX_SCALES + 8 * 64 + 512;
+static_assert(IDX_SCALES == 86016 && WORKSPACE_BYTES == 87040);
 
 template <class T> __aicore__ inline __gm__ T* data(Args args, Arg arg) {
     auto tensor = reinterpret_cast<__gm__ Tensor*>(args[arg]);
@@ -51,6 +56,22 @@ template <class T> __aicore__ inline __gm__ T* ws(Args args, Field field) {
     return reinterpret_cast<__gm__ T*>(alignedBase + field);
 }
 
+template <class T> __aicore__ inline __gm__ T* cmp_kv_ptr(Args args, bool precomputed) {
+    if (precomputed) {
+        auto base = reinterpret_cast<uint64_t>(data<uint8_t>(args, X_NORM));
+        return reinterpret_cast<__gm__ T*>(((base + 511) & ~uint64_t(511)) + PROLOG_CMP_KV_OFFSET);
+    }
+    return ws<T>(args, CMP_KV);
+}
+
+template <class T> __aicore__ inline __gm__ T* cmp_score_ptr(Args args, bool precomputed) {
+    if (precomputed) {
+        auto base = reinterpret_cast<uint64_t>(data<uint8_t>(args, X_NORM));
+        return reinterpret_cast<__gm__ T*>(((base + 511) & ~uint64_t(511)) + PROLOG_CMP_SCORE_OFFSET);
+    }
+    return ws<T>(args, CMP_SCORE);
+}
+
 template <class T, int R, int C, int Pitch = C>
 using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitch, R * Pitch, Pitch, 1>>;
 template <class T, int R, int C> using Vec = Tile<TileType::Vec, T, R, C>;
@@ -60,6 +81,7 @@ constexpr uint16_t SRC_AIC_CMP_DONE = 0;
 constexpr uint16_t SRC_AIC_IDXK_DONE = 1;
 constexpr uint16_t SRC_AIV_POOL_DONE = 0;
 constexpr uint16_t SRC_AIV_LATENT_DONE = 1;
+constexpr uint16_t SRC_AIV_IDX_SCALES_DONE = 2;
 
 constexpr int SRC_LOCAL_CMP_READY = 2;    // C -> V0 (all 32)
 constexpr int SRC_LOCAL_LATENT_READY = 3; // V0 -> C (0..3)
@@ -126,30 +148,34 @@ __aicore__ inline void bf16_nz_gemm(__gm__ BF* x_ptr, __gm__ BF* w_ptr, __gm__ O
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
 }
 
-__aicore__ inline void source_cube(Args args, int worker, bool is_c2a) {
+__aicore__ inline void source_cube(Args args, int worker, bool is_c2a, bool precomputed) {
     const auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
     if (worker >= 4)
         mega_sync::aic_signal<SRC_AIC_IDXK_DONE>();
 
-    if (is_c2a) {
-        if (worker < 16)
-            bf16_nz_gemm<5120, 32, 512, float>(data<BF>(args, X_NORM), data<BF>(args, CMP_WKV),
-                                               ws<float>(args, CMP_KV), worker);
-        else
-            bf16_nz_gemm<5120, 32, 512, float>(data<BF>(args, X_NORM), data<BF>(args, CMP_WGATE),
-                                               ws<float>(args, CMP_SCORE), worker - 16);
-    } else if (worker < 16) {
-        bf16_nz_gemm<5120, 32, 512, BF>(data<BF>(args, X_NORM), data<BF>(args, CMP_WKV),
-                                        ws<BF>(args, CMP_KV), worker);
+    if (!precomputed) {
+        if (is_c2a) {
+            if (worker < 16)
+                bf16_nz_gemm<5120, 32, 512, float>(data<BF>(args, X_NORM), data<BF>(args, CMP_WKV),
+                                                   ws<float>(args, CMP_KV), worker);
+            else
+                bf16_nz_gemm<5120, 32, 512, float>(data<BF>(args, X_NORM), data<BF>(args, CMP_WGATE),
+                                                   ws<float>(args, CMP_SCORE), worker - 16);
+        } else if (worker < 16) {
+            bf16_nz_gemm<5120, 32, 512, BF>(data<BF>(args, X_NORM), data<BF>(args, CMP_WKV),
+                                            ws<BF>(args, CMP_KV), worker);
+        }
+        mega_sync::aic_signal<SRC_AIC_CMP_DONE>();
+        mega_sync::aic_forward_to_aiv<SRC_AIC_CMP_DONE, SRC_LOCAL_CMP_READY, true, false>();
     }
-    mega_sync::aic_signal<SRC_AIC_CMP_DONE>();
-    mega_sync::aic_forward_to_aiv<SRC_AIC_CMP_DONE, SRC_LOCAL_CMP_READY, true, false>();
 
     if (worker < 4) {
         // Preload INDEX_WK [512, 32] (32 KiB) into L1 while AIVs compress and publish.
-        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        if (!precomputed) {
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+            wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        }
         using WTile = Tile<TileType::Mat, BF, 512, 32, BLayout::ColMajor, 512, 32, SLayout::RowMajor, 512>;
         WTile w;
         TASSIGN(w, 16 * 512 * sizeof(BF));
@@ -576,8 +602,8 @@ void indexKeyPublishVF(Vec<uint8_t, 1, 64>::TileDType __out__ payload_arg,
     }
 }
 
-__aicore__ inline void c2a_publish_token(Args args, int token, int active, int state_blocks, bool& valid_out,
-                                         int& state_row_out) {
+__aicore__ inline void c2a_publish_token(Args args, int token, int active, int state_blocks, bool precomputed,
+                                         bool& valid_out, int& state_row_out) {
     // Load small metadata arrays into UB once so scalar checks never read stale GM cache lines.
     Vec<int32_t, 1, 8> pos_t, req_t;
     Vec<int32_t, 1, 8> qstart_t, stable_t;
@@ -605,11 +631,13 @@ __aicore__ inline void c2a_publish_token(Args args, int token, int active, int s
         Vec<float, 1, 32> cosv, sinv;
         Vec<uint8_t, 1, 256> payload;
         Vec<BF, 1, 64> factors;
-        load_vec<float, 1, 512>(ck, 1024, ws<float>(args, CMP_KV) + token * 512);
-        load_vec<float, 1, 512>(cs, 3072, ws<float>(args, CMP_SCORE) + token * 512);
+        auto kv_base = cmp_kv_ptr<float>(args, precomputed);
+        auto score_base = cmp_score_ptr<float>(args, precomputed);
+        load_vec<float, 1, 512>(ck, 1024, kv_base + token * 512);
+        load_vec<float, 1, 512>(cs, 3072, score_base + token * 512);
         if (token > start) {
-            load_vec<float, 1, 512>(pk, 5120, ws<float>(args, CMP_KV) + (token - 1) * 512);
-            load_vec<float, 1, 512>(ps, 7168, ws<float>(args, CMP_SCORE) + (token - 1) * 512);
+            load_vec<float, 1, 512>(pk, 5120, kv_base + (token - 1) * 512);
+            load_vec<float, 1, 512>(ps, 7168, score_base + (token - 1) * 512);
         } else {
             const int hrow = block * STATE_CAP + ((pos - 1) % STATE_CAP);
             load_vec<float, 1, 512>(pk, 5120, data<float>(args, STATE_CACHE) + hrow * 1024);
@@ -659,14 +687,14 @@ __aicore__ inline void c2a_publish_token(Args args, int token, int active, int s
     }
 }
 
-__aicore__ inline void c1a_publish_token(Args args, int token, int active) {
+__aicore__ inline void c1a_publish_token(Args args, int token, int active, bool precomputed) {
     Vec<int64_t, 1, 8> slots_t;
     load_vec<int64_t, 1, 8>(slots_t, 0, data<int64_t>(args, CMP_SLOTS));
     Vec<BF, 1, 512> src, gamma, latent, work;
     Vec<float, 1, 32> cosv, sinv;
     Vec<uint8_t, 1, 256> payload;
     Vec<BF, 1, 64> factors;
-    load_vec<BF, 1, 512>(src, 1024, ws<BF>(args, CMP_KV) + token * 512);
+    load_vec<BF, 1, 512>(src, 1024, cmp_kv_ptr<BF>(args, precomputed) + token * 512);
     load_vec<BF, 1, 512>(gamma, 2048, data<BF>(args, CMP_NORM));
     load_vec<float, 1, 32>(cosv, 3072, data<float>(args, CMP_COSINE) + token * 32);
     load_vec<float, 1, 32>(sinv, 3328, data<float>(args, CMP_SINE) + token * 32);
@@ -702,59 +730,80 @@ __aicore__ inline void c1a_publish_token(Args args, int token, int active) {
     }
 }
 
-__aicore__ inline void publish_all_index_keys(Args args, int active) {
-    // Run all <= 8 tokens sequentially on one AIV so adjacent 4-byte E8M0 scale stores
-    // on the same cache line never race across cores.
+__aicore__ inline void publish_one_index_key(Args args, int token, int active) {
+    // Run up to 8 tokens in parallel across AIV0s: each writes its own 64-byte cache-line
+    // INDEX_CACHE payload directly and stages its 4-byte E8M0 scale into a disjoint 64-byte
+    // workspace line so worker 0 can commit all scales without adjacent-store tearing.
     Vec<int64_t, 1, 8> slots_t;
     Vec<BF, 1, 128> gamma;
     load_vec<int64_t, 1, 8>(slots_t, 0, data<int64_t>(args, CMP_SLOTS));
     load_vec<BF, 1, 128>(gamma, 256, data<BF>(args, INDEX_NORM));
     set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
     wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    int64_t slot = slots_t.GetValue(token);
+    for (int r = token + 1; r < active && slot >= 0; ++r) {
+        if (slots_t.GetValue(r) == slot)
+            slot = -1;
+    }
+    if (slot < 0)
+        return;
+    Vec<BF, 1, 128> key;
+    Vec<float, 1, 32> cosv, sinv;
+    Vec<uint8_t, 1, 64> payload;
+    Vec<uint32_t, 1, 8> scale_w;
+    load_vec<BF, 1, 128>(key, 512, ws<BF>(args, PROJ_KEY) + token * 128);
+    load_vec<float, 1, 32>(cosv, 768, data<float>(args, CMP_COSINE) + token * 32);
+    load_vec<float, 1, 32>(sinv, 1024, data<float>(args, CMP_SINE) + token * 32);
+    TASSIGN(payload, 1280);
+    TASSIGN(scale_w, 1536);
+    loaded();
+    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    set_ctrl(sbitset1(get_ctrl(), 60));
+    indexKeyPublishVF(payload.data(), scale_w.data(), key.data(), gamma.data(), cosv.data(), sinv.data());
+    set_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
+    set_ctrl(sbitset0(get_ctrl(), 60));
+    computed();
+    store_vec<uint8_t, 1, 64>(data<uint8_t>(args, INDEX_CACHE) + slot * 64, payload);
+    store_vec<uint32_t, 1, 8>(ws<uint32_t>(args, IDX_SCALES) + token * 16, scale_w);
+}
+
+__aicore__ inline void commit_index_key_scales(Args args, int active) {
+    Vec<int64_t, 1, 8> slots_t;
+    Vec<uint32_t, 8, 16> scales_t;
+    load_vec<int64_t, 1, 8>(slots_t, 0, data<int64_t>(args, CMP_SLOTS));
+    load_vec<uint32_t, 8, 16>(scales_t, 256, ws<uint32_t>(args, IDX_SCALES));
+    set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
+    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
     for (int token = 0; token < active; ++token) {
-        const int64_t slot = slots_t.GetValue(token);
+        int64_t slot = slots_t.GetValue(token);
+        for (int r = token + 1; r < active && slot >= 0; ++r) {
+            if (slots_t.GetValue(r) == slot)
+                slot = -1;
+        }
         if (slot < 0)
             continue;
-        Vec<BF, 1, 128> key;
-        Vec<float, 1, 32> cosv, sinv;
-        Vec<uint8_t, 1, 64> payload;
-        Vec<uint32_t, 1, 8> scale_w;
-        load_vec<BF, 1, 128>(key, 512, ws<BF>(args, PROJ_KEY) + token * 128);
-        load_vec<float, 1, 32>(cosv, 768, data<float>(args, CMP_COSINE) + token * 32);
-        load_vec<float, 1, 32>(sinv, 1024, data<float>(args, CMP_SINE) + token * 32);
-        TASSIGN(payload, 1280);
-        TASSIGN(scale_w, 1536);
-        loaded();
-        set_flag(PIPE_V, PIPE_S, EVENT_ID7);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
-        set_ctrl(sbitset1(get_ctrl(), 60));
-        indexKeyPublishVF(payload.data(), scale_w.data(), key.data(), gamma.data(), cosv.data(), sinv.data());
-        set_flag(PIPE_V, PIPE_S, EVENT_ID7);
-        wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
-        set_ctrl(sbitset0(get_ctrl(), 60));
-        computed();
-        store_vec<uint8_t, 1, 64>(data<uint8_t>(args, INDEX_CACHE) + slot * 64, payload);
         copy_ubuf_to_gm_align_v2(data<uint8_t>(args, INDEX_CACHE_SCALE) + slot * 4,
-                                 (__ubuf__ uint8_t*)1536, 0, 1, 4, 0, 0, 0);
-        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+                                 (__ubuf__ uint8_t*)(256 + token * 64), 0, 1, 4, 0, 0, 0);
     }
 }
 
-__aicore__ inline void source_vector(Args args, int worker, int active, int state_blocks, bool is_c2a) {
+__aicore__ inline void source_vector(Args args, int worker, int active, int state_blocks, bool is_c2a,
+                                     bool precomputed) {
     const int lane = get_sub_block_id(args);
-    if (lane == 0)
+    if (!precomputed && lane == 0)
         wait_intra_block(PIPE_MTE2, SRC_LOCAL_CMP_READY);
 
     bool valid = false;
     int state_row = -1;
     if (lane == 0 && worker < active) {
         if (is_c2a)
-            c2a_publish_token(args, worker, active, state_blocks, valid, state_row);
+            c2a_publish_token(args, worker, active, state_blocks, precomputed, valid, state_row);
         else
-            c1a_publish_token(args, worker, active);
+            c1a_publish_token(args, worker, active, precomputed);
     } else if (lane == 0 && worker >= active && worker < 16) {
         Vec<BF, 1, 512> zero;
         TASSIGN(zero, 0);
@@ -768,8 +817,8 @@ __aicore__ inline void source_vector(Args args, int worker, int active, int stat
     // Commit C2A state rows only after every odd token has read prior STATE_CACHE history.
     if (is_c2a && lane == 0 && worker < active && valid && state_row >= 0) {
         Vec<float, 1, 512> kv, sc;
-        load_vec<float, 1, 512>(kv, 0, ws<float>(args, CMP_KV) + worker * 512);
-        load_vec<float, 1, 512>(sc, 2048, ws<float>(args, CMP_SCORE) + worker * 512);
+        load_vec<float, 1, 512>(kv, 0, cmp_kv_ptr<float>(args, precomputed) + worker * 512);
+        load_vec<float, 1, 512>(sc, 2048, cmp_score_ptr<float>(args, precomputed) + worker * 512);
         set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
         wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
         store_vec<float, 1, 512>(data<float>(args, STATE_CACHE) + state_row * 1024, kv);
@@ -780,11 +829,20 @@ __aicore__ inline void source_vector(Args args, int worker, int active, int stat
 
     if (lane == 0) {
         wait_intra_block(PIPE_MTE2, SRC_LOCAL_IDXK_READY);
-        if (worker == 0 && active > 0) {
+        if (worker < active) {
             set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
             wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
-            publish_all_index_keys(args, active);
+            publish_one_index_key(args, worker, active);
         }
+    }
+    mega_sync::aiv_signal<SRC_AIV_IDX_SCALES_DONE>();
+    if (lane == 0 && worker == 0 && active > 0) {
+        mega_sync::aiv_wait<SRC_AIV_IDX_SCALES_DONE, PIPE_MTE2>();
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        commit_index_key_scales(args, active);
+    } else {
+        mega_sync::aiv_wait<SRC_AIV_IDX_SCALES_DONE, PIPE_MTE3>();
     }
 }
 #endif
@@ -796,15 +854,17 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     const int tokens = static_cast<int>(args[TOKENS]);
     const int active = tokens < 0 ? 0 : (tokens > MAX_T ? MAX_T : tokens);
     const int state_blocks = static_cast<int>(args[STATE_BLOCKS]);
-    const bool is_c2a = args[IS_C2A] != 0;
+    const int mode = static_cast<int>(args[IS_C2A]);
+    const bool is_c2a = (mode & 1) != 0;
+    const bool precomputed = mode >= 2;
 #if defined(__DAV_CUBE__)
-    source_cube(args, worker, is_c2a);
+    source_cube(args, worker, is_c2a, precomputed);
 #elif defined(__DAV_VEC__)
     const auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, 60));
     set_mask_norm();
     set_vector_mask(-1, -1);
-    source_vector(args, worker, active, state_blocks, is_c2a);
+    source_vector(args, worker, active, state_blocks, is_c2a, precomputed);
     set_flag(PIPE_V, PIPE_S, EVENT_ID7);
     wait_flag(PIPE_V, PIPE_S, EVENT_ID7);
     set_ctrl(saved);

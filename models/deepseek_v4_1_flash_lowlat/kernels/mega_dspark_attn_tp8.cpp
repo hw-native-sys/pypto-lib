@@ -112,14 +112,177 @@ using QBPipe = TPipe<0, Direction::DIR_C2V, 4096, 2, 2, true>;
 
 #if defined(__DAV_CUBE__)
 constexpr int QKV_X_BASE = 337920;
+constexpr int QKV_SX_BASE = QKV_X_BASE + 16 * 5120;
 constexpr int QB_X_BASE = 172032;
+constexpr int SQB_HI_BASE = 513024;
 constexpr int WQB_HC_BASE = HC_WEIGHT_BASE + 4 * HC_WEIGHT_BYTES;
 constexpr int QB_X_HC_BASE = WQB_HC_BASE + 172032;
-static_assert(5120 * 64 + 160 * 64 == QKV_X_BASE && QKV_X_BASE + 16 * (5120 + 160) <= 512 * 1024);
-static_assert(1280 * 128 + 40 * 128 <= QB_X_BASE && QB_X_BASE + 16 * (1280 + 40) <= 512 * 1024);
+static_assert(5120 * 64 + 160 * 64 == QKV_X_BASE && QKV_SX_BASE + 16 * 160 <= SQB_HI_BASE);
+static_assert(SQB_HI_BASE + 40 * 128 <= 512 * 1024);
+static_assert(1280 * 128 + 40 * 128 <= QB_X_BASE && QB_X_BASE + 16 * (1280 + 40) <= SQB_HI_BASE);
 static_assert(2 * HC_BANK_BYTES <= WQB_HC_BASE);
 static_assert(WQB_HC_BASE + (1280 + 40) * 128 <= QB_X_HC_BASE);
 static_assert(QB_X_HC_BASE + 16 * (1280 + 40) <= 512 * 1024);
+
+template <int Bytes>
+__aicore__ inline void raw_panel(__gm__ F8* src, int base) {
+    Tile<TileType::Mat, uint8_t, 1, Bytes, BLayout::RowMajor, 1, Bytes, SLayout::NoneBox> tile;
+    TASSIGN(tile, base);
+    ND<uint8_t, 1, Bytes> input(reinterpret_cast<__gm__ uint8_t*>(src));
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(tile, input);
+}
+
+template <int FullK, int K, int N, int WeightBase, int ScaleBase>
+__aicore__ inline void stage_rhs_nz() {
+    static_assert(2 * K * N <= 65536 && 2 * (K * N / 16) <= 4096);
+    Mat<FullK, N> w;
+    ScaleB<FullK, N> sw;
+    TASSIGN(w, WeightBase);
+    TASSIGN(sw, ScaleBase);
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
+        Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
+        TASSIGN(b, i * K * N);
+        TASSIGN(sb, i * (K * N / 16));
+        TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), i * K, 0);
+        TEXTRACT(sb, sw, i * (K / 32), 0);
+    }
+}
+
+template <int FullK, int K, int Offset = 0, class ScaleSrc>
+__tf__ PTO_INTERNAL void stage_left_scales(ScaleSrc& src) {
+    static_assert(FullK <= 4096 && FullK % K == 0 && K % 64 == 0);
+    auto* base = (__cbuf__ void*)__cce_get_tile_ptr(src.data());
+    load_cbuf_to_ca_mx(Offset, base, 0, 0, FullK / K, K / 64, K / 64, K / 32);
+}
+
+template <int Start, int Width, int Base, int ScaleBase>
+__aicore__ inline void qa_left(Mat<16, 5120>& x) {
+    static_assert(16 * Width + Base <= 65536 && Start + Width <= 5120);
+    Tile<TileType::Left, F8, 16, Width, BLayout::ColMajor, 16, Width, SLayout::RowMajor, 512> a;
+    ScaleA<Width> scales;
+    TASSIGN(a, Base);
+    TASSIGN(scales, ScaleBase + Start / 2);
+    TEXTRACT(a, x, 0, Start);
+    stage_left_scales<Width, 512, Base / 16>(scales);
+}
+
+__aicore__ inline void load_activation_split_5120(Mat<16, 5120>& a, ScaleA<5120>& sa, __gm__ F8* x,
+                                                  __gm__ E8* scales, bool scales_first) {
+    TASSIGN(a, QKV_X_BASE);
+    TASSIGN(sa, QKV_SX_BASE);
+    Tile<TileType::Mat, F8, 16, 1024, BLayout::ColMajor, 8, 1024, SLayout::RowMajor, 512> lead;
+    Tile<TileType::Mat, F8, 16, 4096, BLayout::ColMajor, 8, 4096, SLayout::RowMajor, 512> rest;
+    TASSIGN(lead, QKV_X_BASE);
+    TASSIGN(rest, QKV_X_BASE + 16 * 1024);
+    ND<F8, 8, 1024, 5120> x0(x);
+    ND<F8, 8, 4096, 5120> x1(x + 1024);
+    Scale<16, 160, Layout::MX_A_ZZ> gs(scales);
+    if (!scales_first)
+        TLOAD(lead, x0);
+    TLOAD(sa, gs);
+    if (scales_first)
+        TLOAD(lead, x0);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    TLOAD(rest, x1);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+}
+
+__aicore__ inline void project_wqa_split(Mat<16, 5120>& x, Mat<5120, 64>& w, ScaleB<5120, 64>& sw, Acc<64>& acc) {
+    constexpr int K = 512;
+    constexpr int N = 64;
+    constexpr int A_BYTES = 16 * K;
+    constexpr int B_BYTES = K * N;
+    TASSIGN(acc, 0);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    for (int step = 0; step < 10; ++step) {
+        const int bank = step & 1;
+        const auto flag = static_cast<event_t>(bank);
+        const int left_slot = (step < 2 ? step : step < 6 ? step + 2 : step - 6) * A_BYTES;
+        Tile<TileType::Left, F8, 16, K, BLayout::ColMajor, 16, K, SLayout::RowMajor, 512> a;
+        Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
+        Tile<TileType::ScaleLeft, E8, 16, K / 32, BLayout::RowMajor, 16, K / 32, SLayout::RowMajor, 32> sa;
+        Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
+        TASSIGN(a, left_slot);
+        TASSIGN(b, bank * B_BYTES);
+        TASSIGN(sa, left_slot / 16);
+        TASSIGN(sb, bank * (B_BYTES / 16));
+        if (step >= 2)
+            wait_flag(PIPE_M, PIPE_MTE1, flag);
+        if (step == 0) {
+            qa_left<0, 1024, 0, QKV_SX_BASE>(x);
+        } else if (step == 2) {
+            wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+            qa_left<1024, 2048, 32768, QKV_SX_BASE>(x);
+        } else if (step == 6) {
+            qa_left<3072, 2048, 0, QKV_SX_BASE>(x);
+        }
+        if (step >= 2) {
+            TExtractToB<decltype(b), Mat<5120, N>, true, false>(b.data(), w.data(), step * K, 0);
+            TEXTRACT(sb, sw, step * (K / 32), 0);
+        }
+        if (step == 4)
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+        if (step == 9)
+            set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+        set_flag(PIPE_MTE1, PIPE_M, flag);
+        wait_flag(PIPE_MTE1, PIPE_M, flag);
+        if (step == 0)
+            TMATMUL_MX(acc, a, sa, b, sb);
+        else
+            TMATMUL_MX(acc, acc, a, sa, b, sb);
+        if (step + 2 < 10)
+            set_flag(PIPE_M, PIPE_MTE1, flag);
+    }
+    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+}
+
+template <int FullK, int K, int N>
+__aicore__ inline void project_resident(Mat<16, FullK>& x, ScaleA<FullK>& sx, Mat<FullK, N>& w, ScaleB<FullK, N>& sw,
+                                        Acc<N>& acc) {
+    constexpr int A_BYTES = 16 * K;
+    constexpr int B_BYTES = K * N;
+    static_assert(FullK <= 4096 && FullK % K == 0 && K % 64 == 0);
+    static_assert(2 * B_BYTES <= 65536 && 2 * (B_BYTES / 16) <= 4096);
+    TASSIGN(acc, 0);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    Tile<TileType::Left, F8, 16, FullK, BLayout::ColMajor, 16, FullK, SLayout::RowMajor, 512> all_a;
+    TASSIGN(all_a, 0);
+    TEXTRACT(all_a, x, 0, 0);
+    stage_left_scales<FullK, K, 0>(sx);
+    for (int step = 0; step < FullK / K; ++step) {
+        const int bank = step & 1;
+        const auto flag = static_cast<event_t>(bank);
+        Tile<TileType::Left, F8, 16, K, BLayout::ColMajor, 16, K, SLayout::RowMajor, 512> a;
+        Tile<TileType::Right, F8, K, N, BLayout::RowMajor, K, N, SLayout::ColMajor, 512> b;
+        Tile<TileType::ScaleLeft, E8, 16, K / 32, BLayout::RowMajor, 16, K / 32, SLayout::RowMajor, 32> sa;
+        Tile<TileType::ScaleRight, E8, K / 32, N, BLayout::ColMajor, K / 32, N, SLayout::ColMajor, 32> sb;
+        TASSIGN(a, step * A_BYTES);
+        TASSIGN(b, bank * B_BYTES);
+        TASSIGN(sa, step * (A_BYTES / 16));
+        TASSIGN(sb, bank * (B_BYTES / 16));
+        if (step >= 2) {
+            wait_flag(PIPE_M, PIPE_MTE1, flag);
+            TExtractToB<decltype(b), Mat<FullK, N>, true, false>(b.data(), w.data(), step * K, 0);
+            TEXTRACT(sb, sw, step * (K / 32), 0);
+        }
+        set_flag(PIPE_MTE1, PIPE_M, flag);
+        wait_flag(PIPE_MTE1, PIPE_M, flag);
+        if (step == 0)
+            TMATMUL_MX(acc, a, sa, b, sb);
+        else
+            TMATMUL_MX(acc, acc, a, sa, b, sb);
+        if (step + 2 < FullK / K)
+            set_flag(PIPE_M, PIPE_MTE1, flag);
+    }
+    set_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    wait_flag(PIPE_M, PIPE_FIX, EVENT_ID0);
+    set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+    wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+}
 
 template <int K, int N, int Width, int WeightBase = 0>
 __aicore__ inline void preload(Args args, Arg weight, Arg scale, int panel) {
@@ -177,6 +340,12 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
     const bool rope_tail = (worker & 3) == 3;
     if (worker < 28) {
         mega_sync::aic_signal<ATTN_AIC_HC_DONE>();
+        {
+            ScaleB<1280, 128> sqb;
+            TASSIGN(sqb, SQB_HI_BASE);
+            Scale<40, 128, Layout::MX_B_NN> gsqb(data<E8>(args, SQB) + worker * 40 * 128);
+            TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sqb, gsqb);
+        }
         if (worker < 20) {
             mega_sync::aic_signal<DSPARK_AIC_KV_DONE>();
             preload<5120, 64, 1280>(args, WQA, SQA, worker);
@@ -184,28 +353,64 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
             preload<5120, 64, 512>(args, WKV, SKV, worker - 20);
         }
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        stage_rhs_nz<5120, 512, 64, 0, 5120 * 64>();
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_NORM_READY, PIPE_MTE2>();
+        Mat<5120, 64> w;
+        ScaleB<5120, 64> sw;
+        TASSIGN(w, 0);
+        TASSIGN(sw, 5120 * 64);
+        Mat<16, 5120> x;
+        ScaleA<5120> sx;
+        load_activation_split_5120(x, sx, data<F8>(args, X), data<E8>(args, SX), (worker & 1) != 0);
+        Acc<64> qkv_acc;
+        project_wqa_split(x, w, sw, qkv_acc);
+        using LiveAcc64 = Tile<TileType::Acc, float, 16, 64, BLayout::ColMajor, 8, 64, SLayout::RowMajor, 1024>;
+        LiveAcc64 live64;
+        TASSIGN(live64, 0);
         if (worker < 20) {
-            project_panel<5120, 512, 64, QKV_X_BASE, ProjectionPipe<8>, 0, true>(args, worker, X, SX);
+            ProjectionPipe<8> pipe(nullptr, 0, 0);
+            TPUSH<ProjectionPipe<8>, LiveAcc64, ONE>(pipe, live64);
         } else {
             // Direct Fixpipe store to KV_PROJ skips ProjectionPipe and AIV conversion.
-            project_direct_bf16<5120, 512, 64, 512, QKV_X_BASE, 0, true>(
-                args, worker, X, SX, data<BF>(args, KV_PROJ) + (worker - 20) * 64);
+            ND<BF, 8, 64, 512> out(data<BF>(args, KV_PROJ) + (worker - 20) * 64);
+            TSTORE(out, live64);
             mega_sync::aic_signal<DSPARK_AIC_KV_DONE>();
         }
         mega_sync::aic_forward_to_aiv<DSPARK_AIC_KV_DONE, DSPARK_LOCAL_KV_READY, false, true>();
-        set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID0);
-        preload<1280, 128, 4096>(args, WQB, SQB, worker);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
+        // Overlap WQB half 0 [0..81,920) with WQA/WKV steps 5..9 and half 1 [81,920..163,840) with
+        // step-9 MMAD, TPUSH/TSTORE, and AIV QNorm (strictly zero L1 aliasing).
+        auto* wqb_panel = data<F8>(args, WQB) + worker * 1280 * 128;
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID3);
+        raw_panel<81920>(wqb_panel, 0);
+        wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID4);
+        raw_panel<81920>(wqb_panel + 81920, 81920);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
+        stage_rhs_nz<1280, 256, 128, 0, SQB_HI_BASE>();
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QBNORM_READY, PIPE_MTE2>();
+        Mat<1280, 128> wqb;
+        ScaleB<1280, 128> sqb;
+        TASSIGN(wqb, 0);
+        TASSIGN(sqb, SQB_HI_BASE);
+        Mat<16, 1280> qbx;
+        ScaleA<1280> qbsx;
+        load_activation<1280, QB_X_BASE, QB_X_BASE + 16 * 1280, 8>(
+            qbx, qbsx, data<F8>(args, QB_X), data<E8>(args, QB_SX), (worker & 1) != 0);
+        Acc<128> qb_acc;
+        project_resident<1280, 256, 128>(qbx, qbsx, wqb, sqb, qb_acc);
+        using LiveAcc128 = Tile<TileType::Acc, float, 16, 128, BLayout::ColMajor, 8, 128, SLayout::RowMajor, 1024>;
+        LiveAcc128 live128;
+        TASSIGN(live128, 0);
         if (rope_tail) {
-            project_panel<1280, 256, 128, QB_X_BASE, QBPipe, 0, true>(args, worker, QB_X, QB_SX);
+            QBPipe pipe(nullptr, 0, 0);
+            TPUSH<QBPipe, LiveAcc128, ONE>(pipe, live128);
         } else {
-            project_direct_bf16<1280, 256, 128, 4096, QB_X_BASE, 0, true>(
-                args, worker, QB_X, QB_SX, data<BF>(args, QUERY) + worker * 128);
+            ND<BF, 8, 128, 4096> out(data<BF>(args, QUERY) + worker * 128);
+            TSTORE(out, live128);
         }
     } else {
         mega_sync::aic_signal<DSPARK_AIC_KV_DONE>();
@@ -225,15 +430,32 @@ __aicore__ inline void reuse_cube(Args args, int worker, int active) {
         mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, DSPARK_LOCAL_HC_READY, true, true>();
         mega_sync::aic_forward_to_aiv<DSPARK_AIC_KV_DONE, DSPARK_LOCAL_KV_READY, false, true>();
         if (active > 0) {
+            set_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
+            wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
             set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
             wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         }
+        stage_rhs_nz<1280, 256, 128, WQB_HC_BASE, WQB_HC_BASE + 1280 * 128>();
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_QBNORM_READY, PIPE_MTE2>();
+        Mat<1280, 128> wqb;
+        ScaleB<1280, 128> sqb;
+        TASSIGN(wqb, WQB_HC_BASE);
+        TASSIGN(sqb, WQB_HC_BASE + 1280 * 128);
+        Mat<16, 1280> qbx;
+        ScaleA<1280> qbsx;
+        load_activation<1280, QB_X_HC_BASE, QB_X_HC_BASE + 16 * 1280, 8>(
+            qbx, qbsx, data<F8>(args, QB_X), data<E8>(args, QB_SX), (worker & 1) != 0);
+        Acc<128> qb_acc;
+        project_resident<1280, 256, 128>(qbx, qbsx, wqb, sqb, qb_acc);
+        using LiveAcc128 = Tile<TileType::Acc, float, 16, 128, BLayout::ColMajor, 8, 128, SLayout::RowMajor, 1024>;
+        LiveAcc128 live128;
+        TASSIGN(live128, 0);
         if (rope_tail) {
-            project_panel<1280, 256, 128, QB_X_HC_BASE, QBPipe, WQB_HC_BASE, false>(args, worker, QB_X, QB_SX);
+            QBPipe pipe(nullptr, 0, 0);
+            TPUSH<QBPipe, LiveAcc128, ONE>(pipe, live128);
         } else {
-            project_direct_bf16<1280, 256, 128, 4096, QB_X_HC_BASE, WQB_HC_BASE, false>(
-                args, worker, QB_X, QB_SX, data<BF>(args, QUERY) + worker * 128);
+            ND<BF, 8, 128, 4096> out(data<BF>(args, QUERY) + worker * 128);
+            TSTORE(out, live128);
         }
     }
     // 24 non-RoPE Cubes wrote QUERY directly on PIPE_FIX; 8 RoPE Cubes wait for V0 query_rope.
@@ -1003,10 +1225,10 @@ __aicore__ inline void draft_vector(Args args, int worker, int active) {
     OAPipe pipe(nullptr, 0, 0);
     wait_intra_block(PIPE_MTE3, 14);
     if (lane == 0) {
-        if (worker < 16) {
+        if (worker >= 16) {
             Strip acc;
             TPOP<OAPipe, Strip, ONE>(pipe, acc);
-            quantize_latent(args, acc, worker);
+            quantize_latent(args, acc, worker - 16);
             TFREE<OAPipe, ONE>(pipe);
         }
         mega_sync::aiv_signal<DSPARK_AIV_OA_DONE>();
@@ -1050,9 +1272,8 @@ __aicore__ inline void attention_cube(Args args) {
         TASSIGN(kv[j], KEY_L1 + j * 65536);
         ND<BF, 64, 512> panel(data<BF>(args, KV_STAGE) + j * 64 * 512);
         TLOAD(kv[j], panel);
+        set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(j));
     }
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
 
     gather::Left<16, 256> q[2];
     for (int b = 0; b < 2; ++b) {
@@ -1061,6 +1282,7 @@ __aicore__ inline void attention_cube(Args args) {
         set_flag(PIPE_M, PIPE_MTE1, static_cast<event_t>(b));
     }
     for (int j = 0; j < 3; ++j) {
+        wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(j));
         gather::KVTranspose key;
         gather::Acc<16, 64> score;
         TASSIGN(key, KEY_L1 + j * 65536);
@@ -1131,10 +1353,10 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
     ScaleB<1024, 160> sb;
     TASSIGN(wa, WOA_BASE);
     TASSIGN(sa, SWA_BASE);
-    TASSIGN(wb, worker < 16 ? WOB_BASE_LO : WOB_BASE_HI);
-    TASSIGN(sb, worker < 16 ? SWB_BASE_LO : SWB_BASE_HI);
-    // Overlap all WOB[0..31], WOA[active..15], and QUERY[0..active-1] preloads with stage_keys.
-    // On active attention workers, WOB at WOB_BASE_LO (270336) is disjoint from KEY/QUERY/PROB L1.
+    TASSIGN(wb, WOB_BASE_LO);
+    TASSIGN(sb, SWB_BASE_LO);
+    // Remap O-A from workers 0..15 to workers 16..31 so ALL 16 O-A Cubes preload both
+    // WOA (264 KiB) and WOB (165 KiB) and pre-stage L0B banks completely overlapped with attention!
     if (worker < active) {
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
@@ -1142,7 +1364,9 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
         gather::QLoad<512> query(8);
         TASSIGN(query, QUERY_L1);
         load_rows<BF, 512, 512>(query, data<BF>(args, QUERY) + worker * 4096, 8);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
         mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_MTE2>();
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
         set_ctrl(sbitset0(get_ctrl(), 51));
         attention_cube(args);
         set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
@@ -1150,50 +1374,53 @@ __aicore__ inline void draft_cube(Args args, int worker, int active) {
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
-        // Load WOA immediately after this cluster's own attention finishes, overlapping quantize_attention.
-        load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
-    } else if (worker < 16) {
-        load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        stage_rhs_nz<1024, 128, 160, WOB_BASE_LO, SWB_BASE_LO>();
+    } else if (worker >= 16) {
+        load_panel<4096, 64, 1024>(wa, sa, data<F8>(args, WOA), data<E8>(args, SWA), worker - 16);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-        mega_sync::aic_wait<DSPARK_AIC_QUERY_DONE, PIPE_MTE2>();
-        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_MTE2>();
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+        stage_rhs_nz<4096, 512, 64, WOA_BASE, SWA_BASE>();
+        mega_sync::aic_wait<DSPARK_AIC_QUERY_DONE, PIPE_FIX>();
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_FIX>();
     } else {
         load_panel<1024, 160, 5120>(wb, sb, data<F8>(args, WOB), data<E8>(args, SWB), worker);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-        mega_sync::aic_wait<DSPARK_AIC_QUERY_DONE, PIPE_MTE2>();
-        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_MTE2>();
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        stage_rhs_nz<1024, 128, 160, WOB_BASE_LO, SWB_BASE_LO>();
+        mega_sync::aic_wait<DSPARK_AIC_QUERY_DONE, PIPE_FIX>();
+        mega_sync::aic_wait_aiv0<DSPARK_LOCAL_KV_STAGE_READY, PIPE_FIX>();
     }
 
     mega_sync::aic_wait_aiv0<DSPARK_LOCAL_PAYLOAD_READY, PIPE_MTE2>();
     OAPipe pipe(nullptr, 0, 0);
     set_intra_block(PIPE_MTE1, 14);
     set_intra_block(PIPE_MTE1, 30);
-    if (worker < 16) {
-        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID3);
+    if (worker >= 16) {
         Mat<16, 4096> x;
         ScaleA<4096> sx;
         load_activation<4096, ACT_BASE, SACT_BASE, 8>(
             x, sx, data<F8>(args, PAYLOAD), data<E8>(args, SCALES), (worker & 1) != 0);
         Acc<64> acc;
-        project<4096, 512, 64>(x, sx, wa, sa, acc, true);
+        project_resident<4096, 512, 64>(x, sx, wa, sa, acc);
         TPUSH<OAPipe, Acc<64>, ONE>(pipe, acc);
         set_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
         wait_flag(PIPE_MTE1, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        stage_rhs_nz<1024, 128, 160, WOB_BASE_LO, SWB_BASE_LO>();
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
         wait_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
     }
 
     mega_sync::aic_wait_aiv0<DSPARK_LOCAL_OA_READY, PIPE_MTE2>();
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
     Mat<16, 1024> x;
     ScaleA<1024> sx;
     load_activation<1024, ACT_BASE, SACT_BASE, 8>(
         x, sx, data<F8>(args, QUANT), data<E8>(args, SCALES_B), (worker & 1) != 0);
     Acc<160> acc;
-    project<1024, 128, 160>(x, sx, wb, sb, acc, true);
+    project_resident<1024, 128, 160>(x, sx, wb, sb, acc);
     ND<BF, 16, 160, 5120> out(data<BF>(args, OUT) + worker * 160);
     TSTORE(out, acc);
     if (worker < 28)

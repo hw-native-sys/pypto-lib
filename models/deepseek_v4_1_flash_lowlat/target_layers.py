@@ -62,15 +62,20 @@ from .decode_indexer import plan_reindex_pool
 from .engram import (
     ENGRAM_K,
     ENGRAM_LOOKUPS_DYN,
+    ENGRAM_PREP_WS_BYTES,
     ENGRAM_SHARD_ROWS,
     ENGRAM_WINDOW_ROWS,
     FUSE_ENGRAM_TP8,
     KV_OUT_LOCAL,
     N_HASH_COLS,
     engram,
+    engram_apply_mesh_gate,
+    engram_prefetch_lookup,
+    engram_prefetch_proj_pub_into,
 )
 from .input_pack import prepare_compressed_lens
 from .hc import HC_COL_TILE, HC_PARTIAL_STRIDE, clear_hc_padding
+from .lightning_indexer import prepare_score_metadata
 from .moe_tp import moe_tp
 from .o_proj_tp import MEGA_ATTN_TP8
 from .rope_tables import ROPE_ROWS_DYN, materialize_rope_rows
@@ -99,6 +104,7 @@ FUSE_ATTN_MESH_MOE = (
 FUSE_MOE_MESH_REUSE_ATTN = FUSE_ATTN_MESH_MOE and MEGA_ATTN_TP8
 FUSE_SOURCE_FULL = FUSE_MOE_MESH_REUSE_ATTN and DECODE_BATCH == 1 and STATE_CAPACITY == 8
 FUSE_ENGRAM_MESH_TP8 = FUSE_ENGRAM_TP8 and FUSE_ATTN_MESH_MOE and T == 8
+HOIST_ENGRAM_TP8 = FUSE_ENGRAM_TP8 and FUSE_ENGRAM_MESH_TP8
 
 MX_GROUP = M.weight_block_size[0]
 
@@ -302,6 +308,7 @@ def decode_encoder(
     c1a_compressed_lens: pl.Tensor[[T_DYN], pl.INT32] = None,
     c1a_capacity: pl.Scalar[pl.INDEX] = 0,
     fuse_c1a_lens: pl.constexpr = False,
+    token_rope_cs: pl.Tensor[[2 * DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], pl.FP32] = None,
 ) -> tuple[
     pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     pl.Tensor[[T_DYN, HC_MULT], pl.FP32],
@@ -310,6 +317,7 @@ def decode_encoder(
     pl.Tensor[[T_DYN, HC_MULT, D], pl.FP32],
     pl.Tensor[[T_PAD, D], pl.BF16],
     pl.Tensor[[6 * T_PAD, HC_MULT], pl.FP32],
+    pl.Tensor[[33, 2], pl.INT32],
 ]:
     x_hc.bind_dynamic(0, T_DYN)
     pre_mix.bind_dynamic(0, T_DYN)
@@ -342,6 +350,8 @@ def decode_encoder(
             c2a_compressed_lens, capacity,
             c1a_compressed_lens, c1a_capacity,
         )
+        c2a_metadata = prepare_score_metadata(token_to_req_indices, c2a_compressed_lens, active_tokens)
+        c1a_metadata = prepare_score_metadata(token_to_req_indices, c1a_compressed_lens, active_tokens)
     else:
         materialize_rope_rows(
             freqs_cos[0], freqs_sin[0], position_ids, active_tokens, base_rope_cos, base_rope_sin, False,
@@ -357,6 +367,8 @@ def decode_encoder(
             worker_limit=8,
         )
         prepare_compressed_lens(position_ids, c2a_compressed_lens, 1, capacity)
+        c2a_metadata = prepare_score_metadata(token_to_req_indices, c2a_compressed_lens, active_tokens)
+        c1a_metadata = c2a_metadata
     window_blocks_per_layer = pl.tensor.dim(window_cache_pool, 0) // N_LAYERS
     compressed_blocks_per_source = pl.tensor.dim(compressed_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
     index_blocks_per_source = pl.tensor.dim(index_cache_pool, 0) // COMPRESSED_SOURCE_UNITS
@@ -383,25 +395,72 @@ def decode_encoder(
     topk_indices = pl.create_tensor([tokens, INDEX_TOPK], dtype=pl.INT32)
     previous_engram_gate = pl.system.task_invalid()
     previous_mesh_done = pl.system.task_invalid()
+    engram_l0_ws = pl.create_tensor([ENGRAM_PREP_WS_BYTES], dtype=pl.UINT8)
+    engram_l1_ws = pl.create_tensor([ENGRAM_PREP_WS_BYTES], dtype=pl.UINT8)
+    engram_l0_kv = pl.create_tensor([T_PAD, KV_OUT_LOCAL], dtype=pl.BF16)
+    engram_l1_kv = pl.create_tensor([T_PAD, KV_OUT_LOCAL], dtype=pl.BF16)
+    engram_l0_pub = pl.system.task_invalid()
+    engram_l1_pub = pl.system.task_invalid()
+    engram_l0_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [0, 0])
+    engram_l1_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [ENGRAM_K // 32, 0])
+    if HOIST_ENGRAM_TP8:
+        # Hoist L1 lookup+proj+publish into Pre-L0 (overlapped with idle Pre-L0 AICs and AIV embedding/metadata),
+        # and hoist L14 lookup right after L1 lookup (overlapped with L1 engram_proj_aic).
+        engram_l0_lookup = engram_prefetch_lookup(
+            engram_ids, engram_payload, engram_scales, engram_kv_window, engram_signal,
+            engram_l0_ws, 0, ENGRAM_SHARD_ROWS, tokens, rank, pl.system.task_invalid(),
+        )
+        engram_l0_pub = engram_prefetch_proj_pub_into(
+            engram_l0_ws, attn_partial, engram_payload, engram_scales,
+            engram_wkv[0], engram_l0_scale, engram_kv_window, engram_signal,
+            engram_l0_kv, 0, ENGRAM_SHARD_ROWS, tokens, rank, pl.system.task_invalid(),
+        )
+        _engram_l1_lookup = engram_prefetch_lookup(
+            engram_ids, engram_payload, engram_scales, engram_kv_window, engram_signal,
+            engram_l1_ws, 1, ENGRAM_SHARD_ROWS, tokens, rank, engram_l0_lookup,
+        )
     for layer in pl.range(0, 20):
         if layer == ENGRAM_LAYERS[0] or layer == ENGRAM_LAYERS[1]:
             with pl.scope():
-                engram_slot = layer // 14
-                layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [engram_slot * (ENGRAM_K // 32), 0])
-                previous_engram_gate = engram(
-                    engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
-                    engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
-                    x_hc, x_hc, engram_kv_window, engram_signal, rank,
-                    previous_engram_gate, previous_mesh_done, mask_zero_rows=False,
-                    fuse_engram=FUSE_ENGRAM_TP8,
-                    fuse_mesh=FUSE_ENGRAM_MESH_TP8,
-                    mesh_residual=attention_hidden,
-                    mesh_partial=attn_partial,
-                    mesh_hc_mix=moe_hc_mix,
-                    mesh_window=mesh_window,
-                    mesh_signal=mesh_signal,
-                    mesh_epoch=pl.cast(3 + 2 * (layer - 1), pl.INT32),
-                )
+                if HOIST_ENGRAM_TP8:
+                    if layer == ENGRAM_LAYERS[0]:
+                        # Launch L14 engram_proj_aic (32 AICs, 0 AIVs) anchored on L0 MoE's attn_partial
+                        # concurrently with L1 engram_mesh_gate (64 AIVs, 0 AICs)!
+                        engram_l1_pub = engram_prefetch_proj_pub_into(
+                            engram_l1_ws, attn_partial, engram_payload, engram_scales,
+                            engram_wkv[1], engram_l1_scale, engram_kv_window, engram_signal,
+                            engram_l1_kv, 1, ENGRAM_SHARD_ROWS, tokens, rank, engram_l0_pub,
+                        )
+                        previous_engram_gate = engram_apply_mesh_gate(
+                            engram_payload, engram_scales, engram_weight[0], engram_l0_kv,
+                            engram_kv_window, engram_signal, x_hc, 0, ENGRAM_SHARD_ROWS, tokens, rank,
+                            engram_l0_pub, attention_hidden, attn_partial, moe_hc_mix,
+                            mesh_window, mesh_signal, pl.cast(3 + 2 * (layer - 1), pl.INT32),
+                        )
+                    else:
+                        previous_engram_gate = engram_apply_mesh_gate(
+                            engram_payload, engram_scales, engram_weight[1], engram_l1_kv,
+                            engram_kv_window, engram_signal, x_hc, 1, ENGRAM_SHARD_ROWS, tokens, rank,
+                            engram_l1_pub, attention_hidden, attn_partial, moe_hc_mix,
+                            mesh_window, mesh_signal, pl.cast(3 + 2 * (layer - 1), pl.INT32),
+                        )
+                else:
+                    engram_slot = layer // 14
+                    layer_engram_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [engram_slot * (ENGRAM_K // 32), 0])
+                    previous_engram_gate = engram(
+                        engram_ids, engram_payload, engram_scales, engram_slot, ENGRAM_SHARD_ROWS,
+                        engram_wkv[engram_slot], layer_engram_scale, engram_weight[engram_slot],
+                        x_hc, x_hc, engram_kv_window, engram_signal, rank,
+                        previous_engram_gate, previous_mesh_done, mask_zero_rows=False,
+                        fuse_engram=FUSE_ENGRAM_TP8,
+                        fuse_mesh=FUSE_ENGRAM_MESH_TP8,
+                        mesh_residual=attention_hidden,
+                        mesh_partial=attn_partial,
+                        mesh_hc_mix=moe_hc_mix,
+                        mesh_window=mesh_window,
+                        mesh_signal=mesh_signal,
+                        mesh_epoch=pl.cast(3 + 2 * (layer - 1), pl.INT32),
+                    )
         with pl.scope():
             weight_layer = layer % WEIGHT_BANK_SIZE
             layer_window_cache = pl.slice(window_cache_pool, [window_blocks_per_layer, BLOCK_SIZE, 1, WINDOW_CACHE_BYTES], [layer * window_blocks_per_layer, 0, 0, 0])
@@ -495,6 +554,8 @@ def decode_encoder(
                         fuse_source=FUSE_SOURCE_FULL,
                         fuse_moe_mesh=False,
                         moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
+                        precomputed_metadata=c2a_metadata, has_precomputed_metadata=True,
+                        rope_cs=token_rope_cs,
                     )
                 else:
                     decode_c2a_full(
@@ -532,6 +593,8 @@ def decode_encoder(
                         fuse_source=FUSE_SOURCE_FULL,
                         fuse_moe_mesh=FUSE_SOURCE_FULL,
                         moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
+                        precomputed_metadata=c2a_metadata, has_precomputed_metadata=True,
+                        rope_cs=token_rope_cs,
                     )
             else:
                 reuse_source_id = (layer - 2) // 6
@@ -600,7 +663,7 @@ def decode_encoder(
                 attn_post_mix=attn_post_mix, attn_residual_mix=attn_residual_mix,
                 moe_hc_mix=moe_hc_mix, skip_moe_mesh=next_owns_mesh,
             )
-    return x_hc, pre_mix, token_rope_cos, token_rope_sin, attention_hidden, attn_partial, moe_hc_mix
+    return x_hc, pre_mix, token_rope_cos, token_rope_sin, attention_hidden, attn_partial, moe_hc_mix, c1a_metadata
 
 
 @pl.jit.inline(auto_scope=False)
@@ -677,7 +740,10 @@ def decode_decoder(
     prev_moe_hc_mix: pl.Tensor = None,
     precomputed_c1a_lens: pl.Tensor = None,
     has_precomputed_c1a_lens: pl.constexpr = False,
+    precomputed_c1a_metadata: pl.Tensor = None,
+    has_precomputed_c1a_metadata: pl.constexpr = False,
     defer_final_mesh: pl.constexpr = False,
+    token_rope_cs: pl.Tensor[[2 * DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], pl.FP32] = None,
 ):
     x_hc.bind_dynamic(0, T_DYN)
     pre_mix.bind_dynamic(0, T_DYN)
@@ -819,6 +885,9 @@ def decode_decoder(
                     out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                     fuse_source=FUSE_SOURCE_FULL, fuse_moe_mesh=FUSE_SOURCE_FULL,
                     moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
+                    precomputed_metadata=precomputed_c1a_metadata,
+                    has_precomputed_metadata=has_precomputed_c1a_metadata,
+                    rope_cs=token_rope_cs,
                 )
                 plan_reindex_pool(
                     full_index_cache, c1a_index_block_table, token_to_req_indices, c1a_compressed_lens,
@@ -861,6 +930,7 @@ def decode_decoder(
                     skip_mesh=FUSE_ATTN_MESH_MOE, out_partial=attn_partial,
                     out_post_mix=attn_post_mix, out_residual_mix=attn_residual_mix,
                     fuse_moe_mesh=FUSE_MOE_MESH_REUSE_ATTN, moe_hc_mix=moe_hc_mix, attn_hc_mix=attn_hc_mix,
+                    rope_cs=token_rope_cs,
                 )
             else:
                 if FUSE_MOE_MESH_REUSE_ATTN and layer == DSPARK_TARGET_LAYER_IDS[0]:
@@ -1041,11 +1111,14 @@ def decode_fwd(
     tokens_fwd = pl.tensor.dim(x_hc, 0)
     c1a_compressed_lens = pl.create_tensor([tokens_fwd], dtype=pl.INT32)
     c1a_capacity = pl.tensor.dim(c1a_index_block_table, 1) * C1A_STORAGE_ROWS
-    compressed_token_rope_cos = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
-    compressed_token_rope_sin = pl.create_tensor([DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
+    compressed_token_rope_cs = pl.create_tensor([2 * DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
+    compressed_token_rope_cos = pl.slice(compressed_token_rope_cs, [DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], [0, 0])
+    compressed_token_rope_sin = pl.slice(
+        compressed_token_rope_cs, [DECODE_INPUT_MAX_TOKENS, ROPE_DIM // 2], [DECODE_INPUT_MAX_TOKENS, 0]
+    )
     attn_collapsed = pl.create_tensor([T_PAD, D], dtype=pl.BF16)
     attn_sq = pl.create_tensor([T_PAD, D // HC_COL_TILE, HC_PARTIAL_STRIDE], dtype=pl.FP32)
-    encoder_hidden, encoder_pre_mix, token_cos, token_sin, enc_attn_hidden, enc_attn_partial, enc_moe_hc_mix = decode_encoder(
+    encoder_hidden, encoder_pre_mix, token_cos, token_sin, enc_attn_hidden, enc_attn_partial, enc_moe_hc_mix, c1a_metadata = decode_encoder(
         attn_collapsed, attn_sq,
         engram_ids, engram_scales, engram_payload,
         engram_wkv, engram_wkv_scale, engram_weight, engram_kv_window, engram_signal,
@@ -1082,6 +1155,7 @@ def decode_fwd(
         c1a_compressed_lens=c1a_compressed_lens,
         c1a_capacity=c1a_capacity,
         fuse_c1a_lens=True,
+        token_rope_cs=compressed_token_rope_cs,
     )
     result, final_res, final_partial, final_hc_mix = decode_decoder(
         attn_collapsed, attn_sq,
@@ -1119,6 +1193,9 @@ def decode_fwd(
         prev_moe_hc_mix=enc_moe_hc_mix,
         precomputed_c1a_lens=c1a_compressed_lens,
         has_precomputed_c1a_lens=True,
+        precomputed_c1a_metadata=c1a_metadata,
+        has_precomputed_c1a_metadata=True,
         defer_final_mesh=defer_final_mesh,
+        token_rope_cs=compressed_token_rope_cs,
     )
     return result, encoder_pre_mix, final_res, final_partial, final_hc_mix

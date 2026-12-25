@@ -206,47 +206,61 @@ __aicore__ __attribute__((noinline)) void run_main_proj(Args args, int worker) {
     wait_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
 }
 
-// Mode 1: 24 Cubes (3 draft layers x 8 N=64 panels) run all 3 layers' kv_proj in parallel.
+// Mode 1: 24 Cubes (3 draft layers x 8 N=64 panels) run all 3 layers' kv_proj in parallel
+// with a 4-slot K=512 pipelined W ring so TMATMUL_MX begins after the first 32 KiB weight chunk.
 __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int worker, int bank_size) {
     constexpr int NT = 64;
-    constexpr int INNER_K = 512;
-    constexpr int STEPS = D / INNER_K; // 10
-    constexpr int W_BASE = 0;
-    constexpr int SW_BASE = D * NT;                // 327,680 B
-    constexpr int A_BASE = SW_BASE + (D / 32) * NT; // 337,920 B
-    constexpr int SA_BASE = A_BASE + T_PAD * D;     // 419,840 B
-    constexpr int A_L0_BYTES = T_PAD * INNER_K;     // 8,192 B
-    constexpr int B_L0_BYTES = INNER_K * NT;        // 32,768 B
-    static_assert(SA_BASE + T_PAD * (D / 32) <= 512 * 1024);
+    constexpr int KT = 512;
+    constexpr int STEPS = D / KT; // 10
+    constexpr int RING_SLOTS = 4;
+    constexpr int A_BASE = 0;                          // 81,920 B ([16, 5120] FP8)
+    constexpr int SA_BASE = A_BASE + T_PAD * D;        // 81,920 + 2,560 -> 84,480
+    constexpr int SW_BASE = 84992;                     // 10,240 B ([160, 64] MX_B_NN)
+    constexpr int W_RING_BASE = 96256;                 // 512-B aligned
+    constexpr int W_SLOT_BYTES = KT * NT;              // 32,768 B
+    constexpr int A_L0_BYTES = T_PAD * KT;             // 8,192 B
+    constexpr int B_L0_BYTES = KT * NT;                // 32,768 B
+    static_assert(SA_BASE + T_PAD * (D / 32) <= SW_BASE);
+    static_assert(SW_BASE + (D / 32) * NT <= W_RING_BASE);
+    static_assert(W_RING_BASE + RING_SLOTS * W_SLOT_BYTES <= 512 * 1024);
     static_assert(2 * A_L0_BYTES <= 65536 && 2 * B_L0_BYTES <= 65536);
 
     const int layer = worker / 8;
     const int panel = worker % 8;
     const int weight_layer = bank_size > 1 ? (layer % bank_size) : 0;
 
-    Mat<D, NT> w;
-    ScaleB<D, NT> sw;
     Mat<T_PAD, D> a;
     ScaleA<D> sa;
-    TASSIGN(w, W_BASE);
-    TASSIGN(sw, SW_BASE);
+    ScaleB<D, NT> sw;
     TASSIGN(a, A_BASE);
     TASSIGN(sa, SA_BASE);
+    TASSIGN(sw, SW_BASE);
 
-    using NZ = GlobalTensor<F8, Shape<1, NT / 32, D / 16, 16, 32>,
-                            pto::Stride<D * HEAD_DIM, D * 32, 512, 32, 1>, Layout::NZ>;
-    NZ gw(c_data<F8>(args, C_WKV) + static_cast<int64_t>(weight_layer) * (D * HEAD_DIM) + panel * D * NT);
+    auto w_base = c_data<F8>(args, C_WKV) + static_cast<int64_t>(weight_layer) * (D * HEAD_DIM) +
+                  static_cast<int64_t>(panel * NT) * D;
     Scale<D / 32, NT, Layout::MX_B_NN> gsw(
         c_data<E8>(args, C_SWKV) + static_cast<int64_t>(weight_layer) * ((D / 32) * HEAD_DIM) + panel * (D / 32) * NT);
     ND<F8, T_PAD, D> ga(c_ws<F8>(args, KV_PAYLOAD));
     Scale<T_PAD, D / 32, Layout::MX_A_ZZ> gsa(c_ws<E8>(args, KV_SCALES));
 
-    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(w, gw);
-    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sw, gsw);
     TLOAD(a, ga);
     TLOAD(sa, gsa);
-    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
+    TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sw, gsw);
+    set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+
+    auto issue_w = [&](int step, int slot) __aicore__ {
+        Mat<KT, NT> w_tile;
+        TASSIGN(w_tile, W_RING_BASE + slot * W_SLOT_BYTES);
+        using NZ = GlobalTensor<F8, Shape<1, NT / 32, KT / 16, 16, 32>,
+                                pto::Stride<D * HEAD_DIM, D * 32, 512, 32, 1>, Layout::NZ>;
+        NZ gw(w_base + static_cast<int64_t>(step * KT) * 32);
+        TLOAD<pto::TLoadL2Hint::NotAllocKeep>(w_tile, gw);
+        set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+    };
+
+    for (int s = 0; s < RING_SLOTS; ++s)
+        issue_w(s, s);
+    wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
 
     Acc<NT> acc;
     TASSIGN(acc, 0);
@@ -254,23 +268,26 @@ __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int wor
     set_flag(PIPE_M, PIPE_MTE1, EVENT_ID1);
 
     for (int step = 0; step < STEPS; ++step) {
+        const int slot = step & (RING_SLOTS - 1);
         const int bank = step & 1;
         const auto ev = static_cast<event_t>(bank);
-        Tile<TileType::Left, F8, T_PAD, INNER_K, BLayout::ColMajor, T_PAD, INNER_K, SLayout::RowMajor, 512> la;
-        Tile<TileType::Right, F8, INNER_K, NT, BLayout::RowMajor, INNER_K, NT, SLayout::ColMajor, 512> lb;
-        Tile<TileType::ScaleLeft, E8, T_PAD, INNER_K / 32, BLayout::RowMajor, T_PAD, INNER_K / 32,
-             SLayout::RowMajor, 32> lsa;
-        Tile<TileType::ScaleRight, E8, INNER_K / 32, NT, BLayout::ColMajor, INNER_K / 32, NT,
-             SLayout::ColMajor, 32> lsb;
+        Mat<KT, NT> w_tile;
+        TASSIGN(w_tile, W_RING_BASE + slot * W_SLOT_BYTES);
+        wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
+
+        Tile<TileType::Left, F8, T_PAD, KT, BLayout::ColMajor, T_PAD, KT, SLayout::RowMajor, 512> la;
+        Tile<TileType::Right, F8, KT, NT, BLayout::RowMajor, KT, NT, SLayout::ColMajor, 512> lb;
+        Tile<TileType::ScaleLeft, E8, T_PAD, KT / 32, BLayout::RowMajor, T_PAD, KT / 32, SLayout::RowMajor, 32> lsa;
+        Tile<TileType::ScaleRight, E8, KT / 32, NT, BLayout::ColMajor, KT / 32, NT, SLayout::ColMajor, 32> lsb;
         TASSIGN(la, bank * A_L0_BYTES);
         TASSIGN(lb, bank * B_L0_BYTES);
         TASSIGN(lsa, bank * (A_L0_BYTES / 16));
         TASSIGN(lsb, bank * (B_L0_BYTES / 16));
         wait_flag(PIPE_M, PIPE_MTE1, ev);
-        TEXTRACT(la, a, 0, step * INNER_K);
-        TEXTRACT(lsa, sa, 0, step * (INNER_K / 32));
-        TExtractToB<decltype(lb), Mat<D, NT>, true, false>(lb.data(), w.data(), step * INNER_K, 0);
-        TEXTRACT(lsb, sw, step * (INNER_K / 32), 0);
+        TEXTRACT(la, a, 0, step * KT);
+        TEXTRACT(lsa, sa, 0, step * (KT / 32));
+        TExtractToB<decltype(lb), Mat<KT, NT>, true, false>(lb.data(), w_tile.data(), 0, 0);
+        TEXTRACT(lsb, sw, step * (KT / 32), 0);
         set_flag(PIPE_MTE1, PIPE_M, ev);
         wait_flag(PIPE_MTE1, PIPE_M, ev);
         if (step == 0)
@@ -278,6 +295,12 @@ __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int wor
         else
             TMATMUL_MX(acc, acc, la, lsa, lb, lsb);
         set_flag(PIPE_M, PIPE_MTE1, ev);
+
+        if (step + RING_SLOTS < STEPS) {
+            set_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(slot));
+            wait_flag(PIPE_MTE1, PIPE_MTE2, static_cast<event_t>(slot));
+            issue_w(step + RING_SLOTS, slot);
+        }
     }
 
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);

@@ -120,7 +120,7 @@ using ND = GlobalTensor<T, Shape<1, 1, 1, R, C>, pto::Stride<R * Pitch, R * Pitc
 #if defined(__DAV_CUBE__)
 constexpr int K_STAGE = 256;
 constexpr int STAGES = K / K_STAGE; // 20
-constexpr int RING_SLOTS = 4;
+constexpr int RING_SLOTS = 5;
 constexpr int X_BYTES = M * K * sizeof(BF);                // 163,840 B
 constexpr int X_STAGE_BYTES = M * K_STAGE * sizeof(BF);    // 8,192 B
 constexpr int B_SLOT_BYTES = K_STAGE * N_TILE * sizeof(BF); // 65,536 B
@@ -198,26 +198,20 @@ __aicore__ inline void compute_stage(Mat<M, K>& x, int stage, int slot, int acc_
     }
 }
 
-template <int N, bool GreedyMode>
+template <int N, int LiveRows, bool SignalAiv>
 __aicore__ inline void store_tile(__gm__ BF* out, int tile, int iter, int acc_bank, event_t acc_ev) {
     set_flag(PIPE_M, PIPE_FIX, acc_ev);
     wait_flag(PIPE_M, PIPE_FIX, acc_ev);
-    if constexpr (GreedyMode) {
-        Tile<TileType::Acc, float, M, N, BLayout::ColMajor, TARGET_ROWS, N, SLayout::RowMajor, 1024> acc;
-        TASSIGN(acc, acc_bank * ACC_BYTES);
-        ND<BF, TARGET_ROWS, N, WIDTH> dst(out + tile * N_TILE);
-        TSTORE(dst, acc);
+    Tile<TileType::Acc, float, M, N, BLayout::ColMajor, LiveRows, N, SLayout::RowMajor, 1024> acc;
+    TASSIGN(acc, acc_bank * ACC_BYTES);
+    ND<BF, LiveRows, N, WIDTH> dst(out + tile * N_TILE);
+    TSTORE(dst, acc);
+    if constexpr (SignalAiv)
         set_intra_block(PIPE_FIX, LM_LOCAL_TILE_BASE + iter);
-    } else {
-        Tile<TileType::Acc, float, M, N, BLayout::ColMajor, M, N, SLayout::RowMajor, 1024> acc;
-        TASSIGN(acc, acc_bank * ACC_BYTES);
-        ND<BF, M, N, WIDTH> dst(out + tile * N_TILE);
-        TSTORE(dst, acc);
-    }
     set_flag(PIPE_FIX, PIPE_M, acc_ev);
 }
 
-template <bool Primed, bool GreedyMode>
+template <bool Primed, int LiveRows, bool SignalAiv>
 __aicore__ inline void cube_project(Args args, int worker, int workers) {
     auto x_gm = Primed ? workspace_ptr(args)->norm_x : tensor_data<BF>(args, X_NORM);
     auto weight = tensor_data<BF>(args, W);
@@ -241,10 +235,10 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
         }
         mega_sync::aic_wait_aiv0<LM_LOCAL_X_READY, PIPE_MTE2>();
         load_x_stage(x_gm, 0);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
         for (int s = 1; s < RING_SLOTS; ++s)
             load_x_stage(x_gm, s);
-        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
+        set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
     } else {
         for (int s = 0; s < RING_SLOTS; ++s) {
             load_x_stage(x_gm, s);
@@ -253,10 +247,10 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
         }
     }
 
+    int slot = 0;
     for (int idx = 0; idx < total_steps; ++idx) {
         const int iter = idx / STAGES;
         const int stage = idx - iter * STAGES;
-        const int slot = idx & (RING_SLOTS - 1);
         const int acc_bank = iter & 1;
         const auto acc_ev = static_cast<event_t>(4 + acc_bank);
         int tile = 0;
@@ -266,9 +260,9 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
         wait_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(slot));
         if constexpr (Primed) {
             if (idx == 0)
-                wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
-            else if (idx == 1)
                 wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
+            else if (idx == 1)
+                wait_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
         }
 
         if (is_tail)
@@ -296,10 +290,12 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
 
         if (stage == STAGES - 1) {
             if (is_tail)
-                store_tile<TAIL, GreedyMode>(out, tile, iter, acc_bank, acc_ev);
+                store_tile<TAIL, LiveRows, SignalAiv>(out, tile, iter, acc_bank, acc_ev);
             else
-                store_tile<N_TILE, GreedyMode>(out, tile, iter, acc_bank, acc_ev);
+                store_tile<N_TILE, LiveRows, SignalAiv>(out, tile, iter, acc_bank, acc_ev);
         }
+        if (++slot == RING_SLOTS)
+            slot = 0;
     }
 
     wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID0);
@@ -828,6 +824,21 @@ __aicore__ inline void run_fused_mesh_head_norm(Args args, int v, int active_row
         } else {
             mesh_hc_collapse_strip<1, WriteXhc, StoreCollapsed>(args, 6, col, laneRow);
         }
+    } else {
+        // Overlap pad-row zeroing of ws->norm_x onto idle AIVs 60..63 during mesh_hc_collapse.
+        Vec<BF, 1, K> zero;
+        TASSIGN(zero, 0);
+        TEXPANDS(zero, static_cast<BF>(0.0f));
+        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
+        for (int r = active_rows + (v - 60); r < M; r += 4) {
+            ND<BF, 1, K> norm_dst(ws->norm_x + static_cast<int64_t>(r) * K);
+            TSTORE(norm_dst, zero);
+        }
+        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
     }
     mega_sync::aiv_signal<LM_AIV_MESH_DONE>();
     mega_sync::aiv_wait<LM_AIV_MESH_DONE, PIPE_MTE2>();
@@ -857,18 +868,6 @@ __aicore__ inline void run_fused_mesh_head_norm(Args args, int v, int active_row
         wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
         ND<BF, 1, K> norm_dst(ws->norm_x + static_cast<int64_t>(v) * K);
         TSTORE(norm_dst, out);
-        set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-    } else if (v < M) {
-        Vec<BF, 1, K> zero;
-        TASSIGN(zero, 0);
-        TEXPANDS(zero, static_cast<BF>(0.0f));
-        set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-        ND<BF, 1, K> norm_dst(ws->norm_x + static_cast<int64_t>(v) * K);
-        TSTORE(norm_dst, zero);
         set_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
         wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID0);
         set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
@@ -969,50 +968,49 @@ __aicore__ inline void aiv_greedy(Args args, int worker, int workers, int lane, 
         set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
         mega_sync::aiv_signal_after_scalar<LM_AIV_FOLD_DONE>();
-    } else if (v >= 8 && v < 8 + TP) {
-        // Overlapped with local winner fold: AIVs 8..15 publish row 0 BF16 shard to all 8 peers'
-        // LOGITS_WIN in five 3232-element (6464 B) chunks using 2-bank ping-pong staging BEFORE
-        // arriving at LM_AIV_FOLD_DONE, so peer SIGNAL=1 guarantees both WINNERS_WIN and LOGITS_WIN!
-        constexpr int PUB_TILE = 3232;
-        constexpr int PUB_CHUNKS = WIDTH / PUB_TILE;
-        static_assert(PUB_CHUNKS * PUB_TILE == WIDTH);
-        const int peer = v - 8;
-        auto shard = tensor_data<BF>(args, OUT);
-        auto logits_win = tensor_data<BF>(args, LOGITS_WIN);
-        __gm__ BF* dst_base = logits_win + rank * WIDTH;
-        if (peer != rank) {
-            refresh_peers(args[LOGITS_CTX], rank, peer);
-            dsb(DSB_DDR);
-            dst_base = peer_address(logits_win, args[LOGITS_CTX], peer) + rank * WIDTH;
-        }
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-        for (int c = 0; c < PUB_CHUNKS; ++c) {
-            const int bank = c & 1;
-            const auto ev = static_cast<event_t>(bank);
-            Vec<BF, 1, PUB_TILE> chunk;
-            TASSIGN(chunk, bank * 8192);
-            wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
-            ND<BF, 1, PUB_TILE> src(shard + c * PUB_TILE);
-            TLOAD(chunk, src);
-            set_flag(PIPE_MTE2, PIPE_MTE3, ev);
-            wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
-            ND<BF, 1, PUB_TILE> dst(dst_base + c * PUB_TILE);
-            TSTORE(dst, chunk);
-            set_flag(PIPE_MTE3, PIPE_MTE2, ev);
-        }
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
-        set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-        dsb(DSB_DDR);
-        mega_sync::aiv_signal_after_scalar<LM_AIV_FOLD_DONE>();
     } else {
         mega_sync::aiv_signal<LM_AIV_FOLD_DONE>();
     }
 
     if (v >= 8) {
         mega_sync::aiv_wait<LM_AIV_FOLD_DONE, PIPE_MTE3>();
+        if (v < 8 + TP) {
+            // Publish row 0 BF16 shard to all 8 peers' LOGITS_WIN completely in parallel with
+            // AIVs 0..7's WINNERS_WIN HCCS exchange + verification (never stalls WINNERS_WIN!).
+            constexpr int PUB_TILE = 3232;
+            constexpr int PUB_CHUNKS = WIDTH / PUB_TILE;
+            static_assert(PUB_CHUNKS * PUB_TILE == WIDTH);
+            const int peer = v - 8;
+            auto shard = tensor_data<BF>(args, OUT);
+            auto logits_win = tensor_data<BF>(args, LOGITS_WIN);
+            __gm__ BF* dst_base = logits_win + rank * WIDTH;
+            if (peer != rank) {
+                refresh_peers(args[LOGITS_CTX], rank, peer);
+                dsb(DSB_DDR);
+                dst_base = peer_address(logits_win, args[LOGITS_CTX], peer) + rank * WIDTH;
+            }
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+            for (int c = 0; c < PUB_CHUNKS; ++c) {
+                const int bank = c & 1;
+                const auto ev = static_cast<event_t>(bank);
+                Vec<BF, 1, PUB_TILE> chunk;
+                TASSIGN(chunk, bank * 8192);
+                wait_flag(PIPE_MTE3, PIPE_MTE2, ev);
+                ND<BF, 1, PUB_TILE> src(shard + c * PUB_TILE);
+                TLOAD(chunk, src);
+                set_flag(PIPE_MTE2, PIPE_MTE3, ev);
+                wait_flag(PIPE_MTE2, PIPE_MTE3, ev);
+                ND<BF, 1, PUB_TILE> dst(dst_base + c * PUB_TILE);
+                TSTORE(dst, chunk);
+                set_flag(PIPE_MTE3, PIPE_MTE2, ev);
+            }
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID1);
+            set_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
+            dsb(DSB_DDR);
+        }
         return;
     }
 
@@ -1111,11 +1109,11 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     const auto saved = get_ctrl();
     set_ctrl(sbitset0(saved, pto::MAD_MODE_BIT));
     if (mode == 1 || mode == 3)
-        cube_project<true, true>(args, worker, workers);
+        cube_project<true, TARGET_ROWS, true>(args, worker, workers);
     else if (mode == 2 || mode == 4)
-        cube_project<true, false>(args, worker, workers);
+        cube_project<true, DRAFT_ROWS, false>(args, worker, workers);
     else
-        cube_project<false, false>(args, worker, workers);
+        cube_project<false, M, false>(args, worker, workers);
     set_ctrl(saved);
 #elif defined(__DAV_VEC__)
     if (mode == 0)

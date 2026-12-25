@@ -263,20 +263,23 @@ def dspark_metadata_and_embed_tp8(
     rope_sin: pl.Tensor[[MOE_TOKENS, ROPE_DIM // 2], pl.FP32],
     x_hc: pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32],
     pre_mix: pl.Tensor[[MOE_TOKENS, HC_MULT], pl.FP32],
+    attention_hidden: pl.Tensor[[MOE_TOKENS, HC_MULT, D], pl.FP32],
     mesh_window: pld.DistributedTensor,
     mesh_signal: pld.DistributedTensor,
     rank: pl.Scalar[pl.INT32],
     epoch: pl.Scalar[pl.INT32],
 ):
-    """Fuse draft metadata, 2-token TP8 embedding publish, and HC broadcast into one 64-AIV task."""
+    """Publish draft metadata, embeddings and padded HC rows in one TP8 task."""
     table_blocks = pl.tensor.dim(block_tables, 2)
     flat_indices = pl.reshape(padded_indices, [DSPARK_DRAFT_LAYERS * MOE_TOKENS, DSPARK_SWA_INDEX_WIDTH])
     flat_x = pl.reshape(x_hc, [MOE_TOKENS * HC_MULT, D])
+    flat_hidden = pl.reshape(attention_hidden, [MOE_TOKENS * HC_MULT, D])
     bank = pl.cast((epoch - 1) % 2, pl.INDEX)
     lane = bank * (TP_SIZE * T_PAD)
     expected = pl.cast(((epoch + 1) // 2) * (TP_SIZE - 1), pl.INT32)
-    # Use 36 AIVs (7 senders + 9 metadata + 20 packers) so 28 AIVs stay free for Path B overlap.
-    with pl.spmd(36, name_hint="dspark_prolog_embed", sync_start=True):
+    # Use 36 AIVs (7 senders + 9 metadata + 20 packers) without sync_start so all 28 remaining
+    # AIVs and all 32 AICs stay 100% free to overlap Path B (dspark_ctx_main_proj / kv_proj3 / rms_norm / qkv_quant).
+    with pl.spmd(36, name_hint="dspark_prolog_embed"):
         v = pl.tile.get_block_idx()
         first = pl.read(first_query_positions, [0])
         valid = first > 0 and table_blocks >= MIN_DRAFT_TABLE_PAGES
@@ -387,7 +390,7 @@ def dspark_metadata_and_embed_tp8(
                 signal=mesh_signal, offsets=[bank * MESH_ROW_GROUPS + MESH_ROW_GROUPS - 1, 0],
                 expected=expected, cmp=pld.WaitCmp.Ge,
             )
-            zero_pad = pl.tile.full([HC_MULT, MESH_REDUCE_TILE], dtype=pl.FP32, value=0.0)
+            zero_pad = pl.tile.full([(MOE_TOKENS - DRAFT_T) * HC_MULT, MESH_REDUCE_TILE], dtype=pl.FP32, value=0.0)
             for half in pl.unroll(2):
                 strip = packer * 2 + half
                 d0 = strip * MESH_REDUCE_TILE
@@ -405,13 +408,14 @@ def dspark_metadata_and_embed_tp8(
                     row1_bf = pl.load(mesh_window, [lane + pl.cast(owner1, pl.INDEX) * T_PAD + 1, d0], [1, MESH_REDUCE_TILE])
                 row0_f32 = pl.cast(row0_bf, pl.FP32)
                 row1_f32 = pl.cast(row1_bf, pl.FP32)
-                for h in pl.unroll(HC_MULT):
-                    pl.store(row0_f32, [h, d0], flat_x)
-                for r in pl.range(1, DRAFT_T):
-                    for h in pl.unroll(HC_MULT):
-                        pl.store(row1_f32, [r * HC_MULT + h, d0], flat_x)
-                for r in pl.range(DRAFT_T, MOE_TOKENS):
-                    pl.store(zero_pad, [r * HC_MULT, d0], flat_x)
+                anchor_rows = pl.tile.full([HC_MULT, MESH_REDUCE_TILE], dtype=pl.FP32, value=0.0)
+                noise_rows = pl.tile.full([(DRAFT_T - 1) * HC_MULT, MESH_REDUCE_TILE], dtype=pl.FP32, value=0.0)
+                anchor_rows = pl.tile.col_expand(anchor_rows, row0_f32)
+                noise_rows = pl.tile.col_expand(noise_rows, row1_f32)
+                pl.store(anchor_rows, [0, d0], flat_x)
+                pl.store(noise_rows, [HC_MULT, d0], flat_x)
+                pl.store(zero_pad, [DRAFT_T * HC_MULT, d0], flat_x)
+                pl.store(zero_pad, [DRAFT_T * HC_MULT, d0], flat_hidden)
             if packer == 0:
                 mix = pl.tile.full([1, 8], dtype=pl.FP32, value=0.0)
                 pl.write(mix, [0, 0], pl.cast(1.0, pl.FP32))
@@ -504,7 +508,9 @@ def dspark_drafter(
         dummy_win = pl.create_tensor([1], dtype=pl.UINT8)
         ctx_tokens_i32 = pl.cast(context_tokens, pl.INT32)
         bank_i32 = pl.cast(DRAFT_WEIGHT_BANK_SIZE, pl.INT32)
-        with pl.spmd(40, name_hint="dspark_ctx_quant", deps=[proj_after]):
+        # Quantize target_hidden as soon as L37-L39 capture finishes (no HBM contention with LM head);
+        # keep main_proj gated on proj_after so it never competes with Target LM head's HBM-bound Cubes.
+        with pl.spmd(40, name_hint="dspark_ctx_quant"):
             mega_dspark_ctx_aiv_tp8(
                 target_hidden, main_norm_weight, kv_norm_weight,
                 main_norm_weight, main_norm_weight, main_norm_weight,
@@ -563,11 +569,12 @@ def dspark_drafter(
     rope_sin = pl.create_tensor([MOE_TOKENS, ROPE_DIM // 2], dtype=pl.FP32)
     pre_mix = pl.reshape(draft_pre_mix, [MOE_TOKENS, HC_MULT])
     x_hc = pl.reshape(draft_x_hc, [MOE_TOKENS, HC_MULT, D])
+    attention_hidden = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
     if FUSE_DSPARK_TP8 and DECODE_BATCH == 1:
         dspark_metadata_and_embed_tp8(
             anchor_ids, first_query_positions, block_tables, query_rope_cos, query_rope_sin,
             embedding_weight, padded_slots, padded_indices, rope_cos, rope_sin,
-            x_hc, pre_mix, mesh_window, mesh_signal, rank, 82,
+            x_hc, pre_mix, attention_hidden, mesh_window, mesh_signal, rank, 82,
         )
     else:
         padded_ids = pl.create_tensor([MOE_TOKENS], dtype=pl.INT64)
@@ -579,15 +586,9 @@ def dspark_drafter(
                      mesh_window, mesh_signal, rank, 82, DRAFT_T)
 
     batch = pl.tensor.dim(num_sampled, 0)
-    attention_hidden = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
     if FUSE_DSPARK_TP8:
-        pad_rows = MOE_TOKENS - DRAFT_T
-        with pl.spmd(pad_rows * HC_MULT, name_hint="clear_hc_padding", deps=[proj_after]):
-            idx = pl.tile.get_block_idx()
-            row = DRAFT_T + idx // HC_MULT
-            stream = idx % HC_MULT
-            zeros = pl.tile.full([1, 1, D], dtype=pl.FP32, value=0.0)
-            pl.store(zeros, [row, stream, 0], attention_hidden)
+        if DECODE_BATCH != 1:
+            clear_hc_padding(attention_hidden, DRAFT_T)
         win_ctx = pld.get_comm_ctx(mesh_window)
         sig_ctx = pld.get_comm_ctx(mesh_signal)
         layer0_x_hc = pl.create_tensor([MOE_TOKENS, HC_MULT, D], dtype=pl.FP32)
