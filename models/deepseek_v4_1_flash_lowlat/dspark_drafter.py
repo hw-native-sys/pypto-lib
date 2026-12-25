@@ -89,7 +89,7 @@ FUSE_DSPARK_TP8 = (
 )
 _DSPARK_KERNELS_DIR = Path(__file__).resolve().parent / "kernels"
 _DSPARK_CTX_SOURCE = _DSPARK_KERNELS_DIR / "mega_dspark_context_kv_tp8.cpp"
-DSPARK_CTX_WS_BYTES = 715264
+DSPARK_CTX_WS_BYTES = 551424
 
 
 @pl.jit.extern(
@@ -503,7 +503,7 @@ def dspark_drafter(
     if FUSE_DSPARK_TP8 and DECODE_BATCH == 1:
         # Split pure-unit Path B: pure-AIC main_proj (32 Cubes) & 3-layer kv_proj (24 Cubes) overlap
         # 100% with Path A AIVs (accept_state/accept_rows/dspark_prolog_embed). Pass ready placeholders
-        # for context_rope/slots/window_cache on modes 0..2 so DAG never stalls Path B on decode_accept.
+        # for context_rope/slots/window_cache on modes 0 and 1 so DAG never stalls Path B on decode_accept.
         ctx_ws = pl.create_tensor([DSPARK_CTX_WS_BYTES], dtype=pl.UINT8)
         dummy_win = pl.create_tensor([1], dtype=pl.UINT8)
         ctx_tokens_i32 = pl.cast(context_tokens, pl.INT32)
@@ -526,12 +526,6 @@ def dspark_drafter(
                 target_hidden, main_norm_weight, kv_norm_weight,
                 main_norm_weight, main_norm_weight, main_norm_weight,
                 dummy_win, ctx_ws, ctx_tokens_i32, bank_i32, 1,
-            )
-        with pl.spmd(20, name_hint="dspark_ctx_qkv_quant"):
-            mega_dspark_ctx_aiv_tp8(
-                target_hidden, main_norm_weight, kv_norm_weight,
-                main_norm_weight, main_norm_weight, main_norm_weight,
-                dummy_win, ctx_ws, ctx_tokens_i32, bank_i32, 2,
             )
         with pl.spmd(24, name_hint="dspark_ctx_kv_proj3"):
             mega_dspark_ctx_aic_tp8(

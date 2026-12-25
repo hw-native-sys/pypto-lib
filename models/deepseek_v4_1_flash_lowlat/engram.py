@@ -997,7 +997,7 @@ def engram_apply_mesh_gate(
     mesh_signal: pld.DistributedTensor,
     mesh_epoch: pl.Scalar[pl.INT32],
 ):
-    """Stage 3: fused prior-MoE one-hop mesh + HC-post + direct Engram gate/apply."""
+    """Apply the mesh and gate, publishing the second slot from the gate workers."""
     if tokens > 0:
         win_buf, sig_buf = mesh_local_buffers(window, signal)
         mw_buf, ms_buf = mesh_local_buffers(mesh_window, mesh_signal)
@@ -1024,7 +1024,7 @@ def engram_apply_mesh_gate(
                 out, dummy_ws2,
                 table_ctx, scales_ctx, win_ctx, sig_ctx, mw_ctx, ms_ctx,
                 rank, pl.cast(layer, pl.INT32), pl.cast(shard_rows, pl.INT64), pl.cast(tokens, pl.INT32),
-                pl.cast(mesh_epoch, pl.INT32), pl.cast(3, pl.INT32),
+                pl.cast(mesh_epoch, pl.INT32), pl.cast(3 + layer, pl.INT32),
             )
     else:
         result = published_dep

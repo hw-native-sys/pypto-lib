@@ -12,6 +12,7 @@
 //   Pure AIV (mode 1,  7 AIVs): double-buffered LOCAL_KV publish -> peers' WINDOW + AtomicAdd SIGNAL.
 //   Pure AIV (mode 2, 64 AIVs): per-shard TWAIT + direct WINDOW/LOCAL_KV gate/apply -> X_HC (zero kv copy).
 //   Pure AIV (mode 3, 64 AIVs, sync_start): fused prior MoE one-hop mesh + HC-post + Engram gate/apply -> X_HC.
+//   Mode 4: publish the second slot from the gate after the initial mesh exchange.
 #include "mega_sync.hpp"
 #include <cstdint>
 #include <pto/pto-inst.hpp>
@@ -968,6 +969,13 @@ __aicore__ inline void engram_mesh_and_gate(Args args, int v) {
     set_flag(PIPE_S, PIPE_MTE2, EVENT_ID5);
     wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID5);
 
+    // The second projection has long since completed. Use the four spare
+    // lanes and three final strips instead of a separate seven-block launch.
+    if (args[V_MODE] == 4 && v >= 57) {
+        engram_publish_peer(args, v - 57);
+        set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+        wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
+    }
     if (v < 60) {
         const int row_group = v / 20;
         const int col = (v % 20) * 256;

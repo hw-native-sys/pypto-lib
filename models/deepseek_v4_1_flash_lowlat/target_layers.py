@@ -72,6 +72,7 @@ from .engram import (
     engram_apply_mesh_gate,
     engram_prefetch_lookup,
     engram_prefetch_proj_pub_into,
+    mega_engram_proj_aic_tp8,
 )
 from .input_pack import prepare_compressed_lens
 from .hc import HC_COL_TILE, HC_PARTIAL_STRIDE, clear_hc_padding
@@ -400,7 +401,6 @@ def decode_encoder(
     engram_l0_kv = pl.create_tensor([T_PAD, KV_OUT_LOCAL], dtype=pl.BF16)
     engram_l1_kv = pl.create_tensor([T_PAD, KV_OUT_LOCAL], dtype=pl.BF16)
     engram_l0_pub = pl.system.task_invalid()
-    engram_l1_pub = pl.system.task_invalid()
     engram_l0_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [0, 0])
     engram_l1_scale = pl.slice(engram_wkv_scale, [ENGRAM_K // 32, KV_OUT_LOCAL], [ENGRAM_K // 32, 0])
     if HOIST_ENGRAM_TP8:
@@ -424,13 +424,12 @@ def decode_encoder(
             with pl.scope():
                 if HOIST_ENGRAM_TP8:
                     if layer == ENGRAM_LAYERS[0]:
-                        # Launch L14 engram_proj_aic (32 AICs, 0 AIVs) anchored on L0 MoE's attn_partial
-                        # concurrently with L1 engram_mesh_gate (64 AIVs, 0 AICs)!
-                        engram_l1_pub = engram_prefetch_proj_pub_into(
-                            engram_l1_ws, attn_partial, engram_payload, engram_scales,
-                            engram_wkv[1], engram_l1_scale, engram_kv_window, engram_signal,
-                            engram_l1_kv, 1, ENGRAM_SHARD_ROWS, tokens, rank, engram_l0_pub,
-                        )
+                        # Keep the L14 projection independent of the L1 gate. Its own
+                        # gate publishes the result after the previous mesh has arrived.
+                        with pl.spmd(32, name_hint="engram_proj_aic"):
+                            mega_engram_proj_aic_tp8(
+                                engram_l1_ws, engram_wkv[1], engram_l1_scale, attn_partial, engram_l1_kv,
+                            )
                         previous_engram_gate = engram_apply_mesh_gate(
                             engram_payload, engram_scales, engram_weight[0], engram_l0_kv,
                             engram_kv_window, engram_signal, x_hc, 0, ENGRAM_SHARD_ROWS, tokens, rank,
@@ -441,7 +440,7 @@ def decode_encoder(
                         previous_engram_gate = engram_apply_mesh_gate(
                             engram_payload, engram_scales, engram_weight[1], engram_l1_kv,
                             engram_kv_window, engram_signal, x_hc, 1, ENGRAM_SHARD_ROWS, tokens, rank,
-                            engram_l1_pub, attention_hidden, attn_partial, moe_hc_mix,
+                            engram_l0_pub, attention_hidden, attn_partial, moe_hc_mix,
                             mesh_window, mesh_signal, pl.cast(3 + 2 * (layer - 1), pl.INT32),
                         )
                 else:

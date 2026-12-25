@@ -10,8 +10,7 @@
 //   Pure AIC (mode 0, 32 Cubes): 4-slot K=512 ring main_proj [16, 15360] x [15360, 5120] -> PROJ_BF16.
 //   Pure AIC (mode 1, 24 Cubes): all 3 draft layers' wkv [16, 5120] x [5120, 512] in parallel -> KV_PROJ_ALL.
 //   Pure AIV (mode 0, 40 AIVs): target_hidden [active, 15360] BF16 -> MXFP8 MAIN_PAYLOAD + MAIN_SCALES.
-//   Pure AIV (mode 1,  8 AIVs): parallel per-row folded-square Newton RMSNorm -> NORM_BF16.
-//   Pure AIV (mode 2, 20 AIVs): NORM_BF16 [active, 5120] -> MXFP8 KV_PAYLOAD + KV_SCALES.
+//   Pure AIV (mode 1, 8 AIVs): per-row Newton RMSNorm, BF16 rounding and MXFP8 KV quantization.
 //   Pure AIV (mode 3, 24 AIVs): all 3 draft layers' window_publish (RMSNorm + RoPE + FP8 -> WIN_CACHE).
 #include <cstdint>
 #include <pto/pto-inst.hpp>
@@ -35,15 +34,14 @@ enum CtxField {
     MAIN_PAYLOAD = 0,                                  // [16, 15360] FP8 = 245,760 B
     MAIN_SCALES = MAIN_PAYLOAD + T_PAD * MAIN_IN,      // [16, 480] MX_A_ZZ = 7,680 B
     PROJ_BF16 = MAIN_SCALES + aligned(T_PAD * (MAIN_IN / 32)),
-    NORM_BF16 = PROJ_BF16 + T_PAD * D * 2,             // [16, 5120] BF16 = 163,840 B
-    KV_PAYLOAD = NORM_BF16 + T_PAD * D * 2,            // [16, 5120] FP8 = 81,920 B
-    KV_SCALES = KV_PAYLOAD + T_PAD * D,                // [16, 160] MX_A_ZZ = 2,560 B
+    KV_PAYLOAD = PROJ_BF16 + T_PAD * D * 2,            // [16, 5120] FP8 = 81,920 B
+    KV_SCALES = KV_PAYLOAD + T_PAD * D,                // [16, 160] exponent bytes
     KV_PROJ_ALL = KV_SCALES + aligned(T_PAD * (D / 32))
 };
 constexpr int CTX_WS_BYTES = aligned(KV_PROJ_ALL + DRAFT_LAYERS * T_PAD * HEAD_DIM * 2) + 512;
-static_assert(MAIN_SCALES == 245760 && PROJ_BF16 == 253440 && NORM_BF16 == 417280);
-static_assert(KV_PAYLOAD == 581120 && KV_SCALES == 663040 && KV_PROJ_ALL == 665600);
-static_assert(CTX_WS_BYTES == 715264);
+static_assert(MAIN_SCALES == 245760 && PROJ_BF16 == 253440);
+static_assert(KV_PAYLOAD == 417280 && KV_SCALES == 499200 && KV_PROJ_ALL == 501760);
+static_assert(CTX_WS_BYTES == 551424);
 
 using Args = __gm__ int64_t*;
 using BF = bfloat16_t;
@@ -241,10 +239,13 @@ __aicore__ __attribute__((noinline)) void run_kv_proj_3layers(Args args, int wor
     Scale<D / 32, NT, Layout::MX_B_NN> gsw(
         c_data<E8>(args, C_SWKV) + static_cast<int64_t>(weight_layer) * ((D / 32) * HEAD_DIM) + panel * (D / 32) * NT);
     ND<F8, T_PAD, D> ga(c_ws<F8>(args, KV_PAYLOAD));
-    Scale<T_PAD, D / 32, Layout::MX_A_ZZ> gsa(c_ws<E8>(args, KV_SCALES));
-
     TLOAD(a, ga);
-    TLOAD(sa, gsa);
+    // Convert 80 consecutive exponent pairs per row to MX_A_ZZ on ingress.
+    constexpr uint64_t pairs = D / 64;
+    set_mte2_nz_para((pairs << 48) | (pairs << 32) | (1ULL << 16) | 1);
+    pto::A5LoadOp<>::template TLoadCubeInstr<pto::Layout::DN>(
+        reinterpret_cast<__cbuf__ uint16_t*>(SA_BASE),
+        reinterpret_cast<__gm__ uint16_t*>(c_ws<E8>(args, KV_SCALES)), D / 32, pairs, T_PAD, 512);
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(sw, gsw);
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID4);
 
@@ -486,7 +487,18 @@ __aicore__ inline void run_ctx_rms_norm(Args args, int v, int active) {
     constexpr int F32_BASE = GAMMA_BASE + D * 2;         // 20,480
     constexpr int SQ_BASE = F32_BASE + D * 4;            // 40,960
     constexpr int NORM_BASE = SQ_BASE + D * 4;           // 61,440
-    static_assert(NORM_BASE + D * 2 <= 240 * 1024);
+    constexpr int PACKED_BASE = NORM_BASE + D * 2;
+    constexpr int SCALE_BASE = PACKED_BASE + D;
+    constexpr int MAX_BASE = SCALE_BASE + 256;
+    constexpr int RECIP_BASE = MAX_BASE + 512;
+    static_assert(RECIP_BASE + 512 <= 240 * 1024);
+    Vec<int8_t, 1, D> packed;
+    Vec<BF, 1, D / 32> maximum, scale;
+    Tile<TileType::Vec, uint8_t, 1, D / 32, BLayout::RowMajor, 1, D / 32, SLayout::NoneBox, 32> codes;
+    TASSIGN(packed, PACKED_BASE);
+    TASSIGN(codes, SCALE_BASE);
+    TASSIGN(maximum, MAX_BASE);
+    TASSIGN(scale, RECIP_BASE);
 
     load_vec<BF, 1, D>(gamma, GAMMA_BASE, v_data<BF>(args, V_MAIN_NORM));
     TASSIGN(src_f32, F32_BASE);
@@ -494,32 +506,29 @@ __aicore__ inline void run_ctx_rms_norm(Args args, int v, int active) {
     TASSIGN(leading, SQ_BASE);
     TASSIGN(trailing, SQ_BASE + 4096 * 4);
     TASSIGN(normalized, NORM_BASE);
-    for (int row = v; row < active; row += 8) {
-        load_vec<BF, 1, D>(raw, RAW_BASE, v_ws<BF>(args, PROJ_BF16) + row * D);
-        loaded();
-        TCVT(src_f32, raw, RoundMode::CAST_NONE);
-        TMUL(squares, src_f32, src_f32);
-        TADD(leading, leading, trailing);
-        ctxRmsNormVF<decltype(src_f32), decltype(normalized)>(
-            normalized.data(), src_f32.data(), squares.data(), gamma.data());
+    for (int row = v; row < T_PAD; row += 8) {
+        if (row < active) {
+            load_vec<BF, 1, D>(raw, RAW_BASE, v_ws<BF>(args, PROJ_BF16) + row * D);
+            loaded();
+            TCVT(src_f32, raw, RoundMode::CAST_NONE);
+            TMUL(squares, src_f32, src_f32);
+            TADD(leading, leading, trailing);
+            ctxRmsNormVF<decltype(src_f32), decltype(normalized)>(
+                normalized.data(), src_f32.data(), squares.data(), gamma.data());
+        } else {
+            TEXPANDS(normalized, BF(0));
+        }
+        TQUANT<1, MxQuantAlg::OcpMxFp8E4M3>(packed, normalized, &codes, &maximum, &scale);
         computed();
-        store_vec<BF, 1, D>(v_ws<BF>(args, NORM_BF16) + row * D, normalized);
-        if (row + 8 < active) {
+        store_vec<int8_t, 1, D>(v_ws<int8_t>(args, KV_PAYLOAD) + row * D, packed);
+        store_vec<uint8_t, 1, D / 32>(v_ws<uint8_t>(args, KV_SCALES) + row * (D / 32), codes);
+        if (row + 8 < T_PAD) {
             set_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
             wait_flag(PIPE_MTE3, PIPE_MTE2, EVENT_ID7);
             set_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
             wait_flag(PIPE_MTE3, PIPE_V, EVENT_ID7);
         }
     }
-}
-
-// Mode 2: 20 AIVs x 256 cols = 5120 cols.
-__aicore__ inline void run_ctx_qkv_quant(Args args, int v, int active) {
-    auto src = v_ws<BF>(args, NORM_BF16);
-    auto dst_x = v_ws<int8_t>(args, KV_PAYLOAD);
-    auto dst_sx = v_ws<uint8_t>(args, KV_SCALES);
-    for (int sub = 0; sub < 2; ++sub)
-        quantize_strip_128<D>(src, dst_x, dst_sx, v * 256 + sub * 128, active);
 }
 
 // Mode 3: 24 AIVs (3 layers x 8 rows) fuse all 3 layers' window_publish in parallel.
@@ -608,9 +617,6 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t* args) {
     } else if (mode == 1) {
         if (worker < 8)
             run_ctx_rms_norm(args, worker, active);
-    } else if (mode == 2) {
-        if (worker < 20)
-            run_ctx_qkv_quant(args, worker, active);
     } else {
         if (worker < 24)
             run_ctx_window_publish(args, worker, active, bank_size);

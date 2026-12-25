@@ -156,10 +156,11 @@ __aicore__ inline void load_w_stage(__gm__ BF* weight, int tile, int stage, int 
     TLOAD<pto::TLoadL2Hint::NotAllocKeep>(w, src);
 }
 
+template <int LiveRows>
 __aicore__ inline void load_x_stage(__gm__ BF* x_gm, int stage) {
-    Mat<M, K_STAGE> x_stage;
+    Tile<TileType::Mat, BF, M, K_STAGE, BLayout::ColMajor, LiveRows, K_STAGE, SLayout::RowMajor> x_stage;
     TASSIGN(x_stage, stage * X_STAGE_BYTES);
-    ND<BF, M, K_STAGE, K> x_src(x_gm + stage * K_STAGE);
+    ND<BF, LiveRows, K_STAGE, K> x_src(x_gm + stage * K_STAGE);
     TLOAD(x_stage, x_src);
 }
 
@@ -234,14 +235,14 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
             set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(s));
         }
         mega_sync::aic_wait_aiv0<LM_LOCAL_X_READY, PIPE_MTE2>();
-        load_x_stage(x_gm, 0);
+        load_x_stage<LiveRows>(x_gm, 0);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID5);
         for (int s = 1; s < RING_SLOTS; ++s)
-            load_x_stage(x_gm, s);
+            load_x_stage<LiveRows>(x_gm, s);
         set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID6);
     } else {
         for (int s = 0; s < RING_SLOTS; ++s) {
-            load_x_stage(x_gm, s);
+            load_x_stage<LiveRows>(x_gm, s);
             load_w_stage<N_TILE>(weight, worker, s, s);
             set_flag(PIPE_MTE2, PIPE_MTE1, static_cast<event_t>(s));
         }
@@ -280,7 +281,7 @@ __aicore__ inline void cube_project(Args args, int worker, int workers) {
             bool n_tail = false;
             tile_info(worker, workers, n_iter, n_tile, n_tail);
             if (n_iter == 0)
-                load_x_stage(x_gm, n_stage);
+                load_x_stage<LiveRows>(x_gm, n_stage);
             if (n_tail)
                 load_w_stage<TAIL>(weight, n_tile, n_stage, slot);
             else
@@ -509,6 +510,32 @@ void tileRowMaxVF(typename ResT::TileDType __out__ res_arg, typename TileT::Tile
             vsts((vector_u32&)peak, dst, r * 2u, ONEPT_B32, one);
             vsts((vector_u32&)first, dst, r * 2u + 1u, ONEPT_B32, one);
         }
+    }
+}
+
+// Each cluster emits a token and the bits of its BF16-rounded peak. Fold
+// the 32 pairs in registers, preserving the lowest token on equal scores.
+template <class Pairs, class Result>
+__tf__ PTO_INTERNAL OP_NAME(TROWARGMAX) OP_TYPE(reduce)
+void foldClusterWinnersVF(typename Result::TileDType __out__ result, typename Pairs::TileDType __in__ pairs) {
+    auto src = (__ubuf__ uint32_t*)__cce_get_tile_ptr(pairs);
+    auto dst = (__ubuf__ uint32_t*)__cce_get_tile_ptr(result);
+    __VEC_SCOPE__ {
+        const auto live = pset_b32(PAT_VL32);
+        const auto one = pset_b32(PAT_VL1);
+        vector_u32 offsets, ids, winner;
+        vector_f32 scores, peak, level;
+        vci((vector_s32&)offsets, 0, INC_ORDER);
+        vshls(offsets, offsets, 1, live, MODE_ZEROING);
+        vgather2(ids, src, offsets, live);
+        vgather2((vector_u32&)scores, src + 1, offsets, live);
+        vcmax(peak, scores, live, MODE_ZEROING);
+        vdup(level, peak, live, POS_LOWEST, MODE_ZEROING);
+        MaskReg ties;
+        vcmp_eq(ties, scores, level, live);
+        vcmin(winner, ids, ties, MODE_ZEROING);
+        vsts(winner, dst, 0, ONEPT_B32, one);
+        vsts((vector_u32&)peak, dst, 1, ONEPT_B32, one);
     }
 }
 
@@ -954,17 +981,15 @@ __aicore__ inline void aiv_greedy(Args args, int worker, int workers, int lane, 
         TASSIGN(pairs, 0);
         ND<uint32_t, 1, 64> src(reinterpret_cast<__gm__ uint32_t*>(ws->cluster_win[v]));
         TLOAD<pto::TLoadL2Hint::NotAllocKeep>(pairs, src);
-        set_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-        wait_flag(PIPE_MTE2, PIPE_S, EVENT_ID0);
-        float best_v = __builtin_bit_cast(float, NEG_INF_BITS);
-        int32_t best_id = NO_TOKEN;
-        for (int c = 0; c < 32; ++c) {
-            // Little-endian uint64_t: low32 = token_id, high32 = score_bits.
-            int32_t cid = static_cast<int32_t>(pairs.GetValue(c * 2));
-            float cv = __builtin_bit_cast(float, pairs.GetValue(c * 2 + 1));
-            merge_winner(best_v, best_id, cv, cid);
-        }
-        st_dev(pack_winner(best_v, best_id), &ws->local_win[v], 0);
+        Vec<uint32_t, 1, 8> winner;
+        TASSIGN(winner, 256);
+        set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
+        foldClusterWinnersVF<decltype(pairs), decltype(winner)>(winner.data(), pairs.data());
+        set_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        wait_flag(PIPE_V, PIPE_S, EVENT_ID0);
+        const uint64_t word = (uint64_t(winner.GetValue(1)) << 32) | winner.GetValue(0);
+        st_dev(word, &ws->local_win[v], 0);
         set_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
         wait_flag(PIPE_S, PIPE_MTE2, EVENT_ID0);
         mega_sync::aiv_signal_after_scalar<LM_AIV_FOLD_DONE>();

@@ -57,7 +57,7 @@ static_assert(CMP_SCORE + 16 * 512 * 4 + 512 <= 587776);
 #include "mega_reuse_qkv_vf.hpp"
 
 namespace {
-// Place WEIGHT_SUM above QB_ACC (32768..40960) so reduce_weight on workers 20..21 lane 1
+// Place WEIGHT_SUM above QB_ACC (32768..40960) so reduce_weight on workers 16..17 lane 1
 // never aliases Q-B's UB destination across decoupled FFTS tickets.
 constexpr int WEIGHT_SUM = 65536;
 constexpr int WEIGHT_FLAG = 7;
@@ -343,7 +343,7 @@ __aicore__ inline void project_panels(Args args, int worker, Mat<16, FullK>& x, 
     set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID0);
     // The first QB panel has retired. Load X into its slot while the second
     // panel uses the upper weight bank and the resident QB activation.
-    if (worker == 20 || worker == 21) {
+    if (worker == 16 || worker == 17) {
         NZMat<BF, 16, 5120> index_input(16);
         TASSIGN(index_input, 0);
         ND<BF, 16, 5120> source(data<BF>(args, X_NORM_WS));
@@ -608,13 +608,13 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active, int source
             wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
         } else if (worker < 20) {
             preload_panels_split<1280, 128, 4096>(args, worker - 16, INDEX_WQB, INDEX_SQB);
+            // Keep the two extra BF16 projections off the slower KV owners.
+            if (worker == 16 || worker == 17)
+                preload_index_weight(args, worker - 16);
             set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
             wait_flag(PIPE_M, PIPE_MTE1, EVENT_ID7);
         } else {
-            // Preload INDEX_WQB on ALL workers 20..27 (including 20..21) to eliminate the cold-load straggler.
             preload_panels<1280, 128, 4096>(args, worker - 16, INDEX_WQB, INDEX_SQB);
-            if (worker == 20 || worker == 21)
-                preload_index_weight(args, worker - 20);
             set_flag(PIPE_MTE2, PIPE_MTE1, EVENT_ID2);
         }
         set_flag(PIPE_FIX, PIPE_M, EVENT_ID7);
@@ -625,7 +625,7 @@ __aicore__ inline void prolog_cube(Args args, int worker, int active, int source
         else
             panels_preloaded<1280, 256, 128, 4096>(args, worker);
         mega_sync::aic_forward_to_aiv<ATTN_AIC_HC_DONE, PROLOG_LOCAL_HC_READY, true, true>();
-        if (worker >= 20 && worker < 22) {
+        if (worker >= 16 && worker < 18) {
             // The second panel has retired both input banks. Only its FIX
             // reader still needs the accumulator before the next multiply.
             set_flag(PIPE_FIX, PIPE_M, EVENT_ID0);
@@ -1300,8 +1300,8 @@ __aicore__ inline void prolog_vector(Args args, int worker, int active) {
         wait_flag(PIPE_V, PIPE_MTE2, EVENT_ID7);
         set_ctrl(sbitset1(get_ctrl(), 60));
         index_query(args, v - 32, active);
-        if (worker >= 20 && worker < 22 && lane == 1)
-            reduce_weight(args, worker - 20, active);
+        if (worker >= 16 && worker < 18 && lane == 1)
+            reduce_weight(args, worker - 16, active);
     }
     if (v < 60)
         wait_intra_block(PIPE_MTE3, PROLOG_LOCAL_HC_READY);
