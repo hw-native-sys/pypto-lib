@@ -55,6 +55,8 @@ rotate_decode_b1 = make_pipelined_rope(
     T_DYN, LOCAL_H, HEAD_DIM, inverse=True, name_hint="inverse_rope_o_b1", allow_early_resolve=False,
 )
 REFERENCE_TP = 4
+LOCAL_PARTS = REFERENCE_TP // TP_SIZE
+STACKED_PARTS = LOCAL_PARTS // ATTN_SHARDS_PER_RANK
 REFERENCE_O_WIDTH = M.o_groups * O_LORA // REFERENCE_TP
 
 
@@ -240,35 +242,39 @@ def project_decode_reference_parts(
     wo_b: pl.Tensor[[LOCAL_O_WIDTH, D], pl.BF16, pl.NZ],
     partials: pl.Tensor,
     num_tokens: pl.Scalar[pl.INT32],
+    row_tile: pl.constexpr,
+    k_tile: pl.constexpr,
 ):
-    """Share one worker grid across four BF16 shards for 17 to 32 active rows."""
-    tokens = pl.tensor.dim(partials, 1)
+    """Project local BF16 shards with their TP1 stacked or TP2 interleaved output stride."""
+    tokens = pl.tensor.dim(projected, 0)
     panels = D // DECODE_O_B_N_TILE
-    tiles = REFERENCE_TP * panels
+    tiles = LOCAL_PARTS * panels
     workers = pl.min(tiles, pl.system.available_cluster_count())
-    rows = pl.reshape(partials, [REFERENCE_TP * tokens, D])
+    rows = pl.reshape(partials, [STACKED_PARTS * tokens, ATTN_PARTIAL_WIDTH])
     with pl.spmd(workers, name_hint="decode_o_b_groups", allow_early_resolve=True):
         worker = pl.tile.get_block_idx()
         live_rows = pl.cast(num_tokens, pl.INDEX)
-        for shard in pl.range(REFERENCE_TP):
+        for shard in pl.range(LOCAL_PARTS):
+            row_offset = (shard // ATTN_SHARDS_PER_RANK) * tokens
+            col_offset = (shard % ATTN_SHARDS_PER_RANK) * D
             first = (worker + workers - (shard * panels) % workers) % workers
             for panel in pl.range(pl.max(0, first), panels, pl.max(1, workers)):
                 column = panel * DECODE_O_B_N_TILE
                 seed = pl.tile.create(
-                    [32, DECODE_O_B_N_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Acc, compact=True,
+                    [row_tile, DECODE_O_B_N_TILE], dtype=pl.FP32, target_memory=pl.MemorySpace.Acc, compact=True,
                 )
                 acc = pl.set_validshape(seed, live_rows, DECODE_O_B_N_TILE)
-                for k in pl.pipeline(0, REFERENCE_O_WIDTH, DECODE_O_B_K_TILE, stage=2):
+                for k in pl.pipeline(0, REFERENCE_O_WIDTH, k_tile, stage=2):
                     offset = shard * REFERENCE_O_WIDTH + k
                     left = pl.load(
-                        projected, [0, offset], [32, DECODE_O_B_K_TILE], valid_shape=[live_rows, DECODE_O_B_K_TILE],
+                        projected, [0, offset], [row_tile, k_tile], valid_shape=[live_rows, k_tile],
                     )
                     right = pl.load(
-                        wo_b, [offset, column], [DECODE_O_B_K_TILE, DECODE_O_B_N_TILE], target_memory=pl.MemorySpace.Mat,
+                        wo_b, [offset, column], [k_tile, DECODE_O_B_N_TILE], target_memory=pl.MemorySpace.Mat,
                     )
                     acc = pl.matmul_acc(acc, left, right, init_cond=(k == 0))
                 rows = pl.store(
-                    pl.set_validshape(acc, live_rows, DECODE_O_B_N_TILE), [shard * tokens, column], rows,
+                    pl.set_validshape(acc, live_rows, DECODE_O_B_N_TILE), [row_offset, col_offset + column], rows,
                 )
     return partials
 
@@ -344,10 +350,10 @@ def project_decode_groups(
 
 
 def make_native_project_output(*, prefill, already_rotated):
-    reference_stages = 2 if not prefill and TP_SIZE == 1 else 1
+    reference_stages = 2 if not prefill and TP_SIZE <= 2 else 1
     project_a = make_gemm_bf16_native(k_subtile=0, weight_k=O_GROUP_IN, weight_n=O_LORA)
     project_b = make_gemm_bf16_native(
-        k_subtile=0, weight_k=LOCAL_O_WIDTH, weight_n=D, early=not prefill and TP_SIZE == 1,
+        k_subtile=0, weight_k=LOCAL_O_WIDTH, weight_n=D, early=not prefill and TP_SIZE <= 2,
     )
     prefill_a = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE, weight_k=O_GROUP_IN, weight_n=O_LORA)
     prefill_b = make_gemm_bf16_native(k_subtile=PREFILL_BF16_K_SUBTILE, weight_k=LOCAL_O_WIDTH, weight_n=D)
@@ -409,8 +415,12 @@ def make_native_project_output(*, prefill, already_rotated):
             projected = project_one_row_groups(rotated, wo_a, projected)
         elif not prefill and TP_SIZE == 1 and num_tokens == 2:
             projected = project_two_row_groups(rotated, wo_a, projected)
-        elif not prefill and TP_SIZE == 1:
-            if num_tokens >= 17 and num_tokens <= 32:
+        elif not prefill and (TP_SIZE == 1 or (TP_SIZE == 2 and num_tokens >= 5)):
+            if TP_SIZE == 2 and num_tokens > 48:
+                projected = project_decode_groups(rotated, wo_a, projected, num_tokens, 80, K_TILE)
+            elif TP_SIZE == 2 and num_tokens > 32:
+                projected = project_decode_groups(rotated, wo_a, projected, num_tokens, 48, 256)
+            elif num_tokens >= 17 and num_tokens <= 32:
                 projected = project_decode_groups(rotated, wo_a, projected, num_tokens, 32, 256)
             else:
                 projected = project_decode_groups(rotated, wo_a, projected, num_tokens, 16, K_TILE)
@@ -456,7 +466,7 @@ def make_native_project_output(*, prefill, already_rotated):
             else:
                 partials = pl.create_tensor([REFERENCE_TP, tokens, ATTN_PARTIAL_WIDTH], dtype=pl.BF16)
                 if not prefill and num_tokens >= 17 and num_tokens <= 32:
-                    project_decode_reference_parts(projected, wo_b, partials, num_tokens)
+                    project_decode_reference_parts(projected, wo_b, partials, num_tokens, 32, DECODE_O_B_K_TILE)
                 else:
                     reference_part(projected, wo_b, partials[0], num_tokens, 0, 0)
                     reference_part(projected, wo_b, partials[1], num_tokens, 2048, 0)
@@ -468,8 +478,15 @@ def make_native_project_output(*, prefill, already_rotated):
                     combine_reference_partials(partials, output, num_tokens)
         elif TP_SIZE == 2:
             # Both partials share the full 2*D row stride.
-            reference_part(projected, wo_b, output, num_tokens, 0, 0)
-            reference_part(projected, wo_b, output, num_tokens, REFERENCE_O_WIDTH, D)
+            if not prefill and num_tokens > 48:
+                project_decode_reference_parts(projected, wo_b, output, num_tokens, 80, K_TILE)
+            elif not prefill and num_tokens > 32:
+                project_decode_reference_parts(projected, wo_b, output, num_tokens, 48, DECODE_O_B_K_TILE)
+            elif not prefill and num_tokens >= 17:
+                project_decode_reference_parts(projected, wo_b, output, num_tokens, 32, DECODE_O_B_K_TILE)
+            else:
+                reference_part(projected, wo_b, output, num_tokens, 0, 0)
+                reference_part(projected, wo_b, output, num_tokens, REFERENCE_O_WIDTH, D)
         else:
             if not prefill and num_tokens == 1:
                 project_b(
@@ -515,7 +532,7 @@ def decode_o_proj_nz_from_attention(
     num_tokens: pl.Scalar[pl.INT32],
 ):
     # Match attend_decode_selected. SWA and drafter callers still rotate in O-A.
-    if TP_SIZE == 1 or num_tokens == 1:
+    if TP_SIZE == 1 or TP_SIZE == 2 or num_tokens == 1:
         _decode_o_proj_nz_rotated(attended, wo_a, wo_b, rope_cos, rope_sin, output, num_tokens)
     else:
         decode_o_proj_nz(attended, wo_a, wo_b, rope_cos, rope_sin, output, num_tokens)
