@@ -52,10 +52,10 @@ PREFILL_RMS_D_TILE = D // 2
 PREFILL_COLLAPSE_ROWS = D // PREFILL_RMS_D_TILE
 PREFILL_RMS_ROWS = HC_DIM // PREFILL_RMS_D_TILE
 PREFILL_RMS_T_TILE = 8
-PREFILL_PROJ_T_TILE = 32
-PREFILL_PROJ_N_TILE = 32
+PREFILL_PROJ_T_TILE = 16
+PREFILL_PROJ_N_TILE = 16
 PREFILL_PROJ_K_TILE = 1024
-PREFILL_SINKHORN_T_TILE = 16
+PREFILL_SINKHORN_T_TILE = 8
 PREFILL_SINKHORN_WIDE_T_TILE = 64
 PREFILL_SINKHORN_LANE_BITS = (PREFILL_SINKHORN_T_TILE * HC_MULT - 1).bit_length()
 PREFILL_SINKHORN_WIDE_LANE_BITS = (PREFILL_SINKHORN_WIDE_T_TILE * HC_MULT - 1).bit_length()
@@ -920,6 +920,116 @@ def hc_sinkhorn_prefill(
     return ready
 
 
+@pl.jit.inline
+def hc_sinkhorn_prefill_joint(
+    inv_rms: pl.Tensor,
+    projected: pl.Tensor,
+    scale: pl.Tensor,
+    base: pl.Tensor,
+    pre_mix: pl.Tensor,
+    post_mix: pl.Tensor,
+    residual_mix: pl.Tensor,
+    token_tile: pl.constexpr,
+    lane_bits: pl.constexpr,
+    lanes_per_stream: pl.constexpr,
+    matrix_elements: pl.constexpr,
+):
+    """Normalize the compact live channels together for short Prefill blocks."""
+    tokens = pl.tensor.dim(pre_mix, 0)
+    residual_flat = pl.reshape(residual_mix, [tokens, HC_MULT * HC_MULT])
+    pre_flat = pl.reshape(pre_mix, [1, tokens * HC_MULT])
+    post_flat = pl.reshape(post_mix, [1, tokens * HC_MULT])
+    bias = pl.reshape(base, [1, MIX_HC])
+    scale0 = pl.read(scale, [0])
+    scale1 = pl.read(scale, [1])
+    scale2 = pl.read(scale, [2])
+    blocks = (tokens + token_tile - 1) // token_tile
+    workers = pl.min(pl.min(blocks, PREFILL_WORKER_TILE), pl.system.available_aiv_count())
+    with pl.spmd(workers, name_hint="mhc_sinkhorn") as ready:
+        worker = pl.tile.get_block_idx()
+        # Pack [token, row, column] as [column, token * HC_MULT + row].
+        lanes = pl.tile.arange(0, [1, matrix_elements], dtype=pl.INT32)
+        axis = pl.shrs(lanes, lane_bits)
+        lane = pl.sub(lanes, pl.shls(axis, lane_bits))
+        pack_index = pl.add(pl.shls(lane, PREFILL_SINKHORN_STREAM_BITS), axis)
+        # Swap the two matrix axes independently for every token.
+        lane_token = pl.shrs(lane, PREFILL_SINKHORN_STREAM_BITS)
+        token_base = pl.shls(lane_token, PREFILL_SINKHORN_STREAM_BITS)
+        stream = pl.sub(lane, token_base)
+        transpose_index = pl.add(pl.shls(stream, lane_bits), token_base)
+        transpose_index = pl.add(transpose_index, axis)
+        # The final column normalization leaves [row, token * HC_MULT + column].
+        output_row = pl.shrs(lanes, PREFILL_SINKHORN_STREAM_BITS)
+        output_column = pl.sub(lanes, pl.shls(output_row, PREFILL_SINKHORN_STREAM_BITS))
+        output_token = pl.shrs(output_row, PREFILL_SINKHORN_STREAM_BITS)
+        output_token_base = pl.shls(output_token, PREFILL_SINKHORN_STREAM_BITS)
+        output_stream = pl.sub(output_row, output_token_base)
+        unpack_index = pl.add(pl.shls(output_stream, lane_bits), output_token_base)
+        unpack_index = pl.add(unpack_index, output_column)
+        gather_tmp = pl.create_tile([1, matrix_elements], dtype=pl.INT32)
+        residual_offset = pl.add(pl.shls(lane_token, 3), 2 * HC_MULT)
+        residual_index = pl.add(pack_index, residual_offset)
+        gate_lanes = pl.tile.arange(0, [1, lanes_per_stream], dtype=pl.INT32)
+        gate_token = pl.shrs(gate_lanes, PREFILL_SINKHORN_STREAM_BITS)
+        gate_offset = pl.add(pl.shls(gate_token, 4), pl.shls(gate_token, 2))
+        pre_indices = pl.add(gate_lanes, gate_offset)
+        post_indices = pl.add(pre_indices, HC_MULT)
+        gate_tmp = pl.create_tile([1, lanes_per_stream], dtype=pl.INT32)
+        for block in pl.range(worker, blocks, workers):
+            token = block * token_tile
+            rows = pl.min(token_tile, tokens - token)
+            inverse_group = pl.load(inv_rms, [token, 0], [token_tile, PREFILL_RMS_T_TILE], valid_shape=[rows, PREFILL_RMS_T_TILE])
+            inverse_tmp = pl.create_tile([token_tile, PREFILL_RMS_T_TILE], dtype=pl.FP32)
+            inverse = pl.row_min(inverse_group, tmp_tile=inverse_tmp)
+
+            raw = pl.load(projected, [token, 0], [token_tile, MIX_HC], valid_shape=[rows, MIX_HC])
+            mix_bias = pl.load(bias, [0, 0], [1, MIX_HC])
+            normalized = pl.row_expand_mul(raw, inverse)
+
+            pre_all = pl.col_expand_add(pl.mul(normalized, scale0), mix_bias)
+            pre_all = pl.fillpad(pre_all, pad_value=pl.PadValue.zero)
+            pre_all = pl.set_validshape(pre_all, token_tile, MIX_HC)
+            pre_all_flat = pl.reshape(pre_all, [1, token_tile * MIX_HC])
+            pre_logits = pl.tile.gather(pre_all_flat, pre_indices, gate_tmp)
+            pre = pl.add(pl.recip(pl.add(pl.exp(pl.neg(pre_logits)), 1.0)), HC_EPS)
+            pre = pl.set_validshape(pre, 1, rows * HC_MULT)
+            pl.store(pre, [0, token * HC_MULT], pre_flat)
+
+            post_all = pl.col_expand_add(pl.mul(normalized, scale1), mix_bias)
+            post_all = pl.fillpad(post_all, pad_value=pl.PadValue.zero)
+            post_all = pl.set_validshape(post_all, token_tile, MIX_HC)
+            post_all_flat = pl.reshape(post_all, [1, token_tile * MIX_HC])
+            post_logits = pl.tile.gather(post_all_flat, post_indices, gate_tmp)
+            post = pl.mul(pl.recip(pl.add(pl.exp(pl.neg(post_logits)), 1.0)), 2.0)
+            post = pl.set_validshape(post, 1, rows * HC_MULT)
+            pl.store(post, [0, token * HC_MULT], post_flat)
+
+            logits = pl.col_expand_add(pl.mul(normalized, scale2), mix_bias)
+            logits = pl.fillpad(logits, pad_value=pl.PadValue.zero)
+            logits = pl.set_validshape(logits, token_tile, MIX_HC)
+            logits_flat = pl.reshape(logits, [1, token_tile * MIX_HC])
+            packed = pl.tile.gather(logits_flat, residual_index, gather_tmp)
+            packed = pl.reshape(packed, [HC_MULT, lanes_per_stream])
+            maximum = pl.col_max(packed)
+            exp_values = pl.exp(pl.col_expand_sub(packed, maximum))
+            denominator = pl.col_sum(exp_values)
+            probability = pl.add(pl.col_expand_div(exp_values, denominator), HC_EPS)
+
+            # Alternate the axes by transposing each token's four-by-four matrix.
+            for _ in pl.unroll(2 * HC_SINKHORN_ITER - 1):
+                flat = pl.reshape(probability, [1, matrix_elements])
+                rearranged = pl.tile.gather(flat, transpose_index, gather_tmp)
+                transposed = pl.reshape(rearranged, [HC_MULT, lanes_per_stream])
+                denominator = pl.add(pl.col_sum(transposed), HC_EPS)
+                probability = pl.col_expand_div(transposed, denominator)
+            flat = pl.reshape(probability, [1, matrix_elements])
+            compact = pl.tile.gather(flat, unpack_index, gather_tmp)
+            compact = pl.reshape(compact, [token_tile, HC_MULT * HC_MULT])
+            compact = pl.set_validshape(compact, rows, HC_MULT * HC_MULT)
+            pl.store(compact, [token, 0], residual_flat)
+    return ready
+
+
 @pl.jit.inline(auto_scope=False)
 def _hc_head_row(x_flat: pl.Tensor, pre_mix: pl.Tensor, output: pl.Tensor,
                  src: pl.Scalar[pl.INDEX], dst: pl.Scalar[pl.INDEX]):
@@ -1284,7 +1394,7 @@ def hc_pre_prefill(
             PREFILL_SINKHORN_WIDE_T_TILE * HC_MULT, PREFILL_SINKHORN_WIDE_T_TILE * HC_MULT * HC_MULT,
         )
     else:
-        mixes_ready = hc_sinkhorn_prefill(
+        mixes_ready = hc_sinkhorn_prefill_joint(
             prefill_inv_rms, prefill_projected, scale, base, next_pre_mix, post_mix, residual_mix,
             PREFILL_SINKHORN_T_TILE, PREFILL_SINKHORN_LANE_BITS,
             PREFILL_SINKHORN_T_TILE * HC_MULT, PREFILL_SINKHORN_T_TILE * HC_MULT * HC_MULT,
